@@ -326,7 +326,7 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 		}
 
 		if idempotentTarget == nil && in.TargetMemoryID != nil && *in.TargetMemoryID != "" {
-			if cur, gErr := tx.GetMemoryByID(ctx, in.UserID, *in.TargetMemoryID); gErr == nil && cur.Status == protocol.MemoryStatusActive {
+			if cur, gErr := tx.GetMemoryByID(ctx, in.UserID, *in.TargetMemoryID); gErr == nil && cur.Status == protocol.MemoryStatusActive && sameBotScope(cur.BotID, scopeBotID) {
 				idempotentTarget = &cur
 			}
 		}
@@ -714,6 +714,19 @@ func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req
 			}
 			return err
 		}
+
+		if err := tx.AcquireMemoryScopeLock(ctx, userID, cur.BotID); err != nil {
+			return err
+		}
+
+		// Re-read inside the scope lock before validating version to avoid TOCTOU races.
+		cur, err = tx.GetMemoryByID(ctx, userID, memoryID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "memory not found")
+			}
+			return err
+		}
 		if cur.Version != req.Version {
 			return httpx.NewErrorWithDetails(
 				http.StatusConflict,
@@ -724,10 +737,6 @@ func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req
 					Latest:          cur.ToDTO(),
 				},
 			)
-		}
-
-		if err := tx.AcquireMemoryScopeLock(ctx, userID, cur.BotID); err != nil {
-			return err
 		}
 
 		beforeRaw, _ := json.Marshal(cur)

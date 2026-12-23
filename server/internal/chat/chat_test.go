@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -269,5 +270,217 @@ func TestRegenerate_LatestOnlyPreservesQuoteAndMemoryIdempotency(t *testing.T) {
 	}
 	if len(mems.Memories) != 1 {
 		t.Fatalf("expected regenerate memory idempotency (1 memory, not duplicate), got %d", len(mems.Memories))
+	}
+}
+
+type delayedReleaseStateCache struct {
+	*realtime.MemoryStateCache
+	releaseDelay time.Duration
+}
+
+func (c *delayedReleaseStateCache) ReleaseBotRunLock(ctx context.Context, botID, runID string) error {
+	if c.releaseDelay > 0 {
+		time.Sleep(c.releaseDelay)
+	}
+	return c.MemoryStateCache.ReleaseBotRunLock(ctx, botID, runID)
+}
+
+func TestTerminalSSE_ReleasesSingleFlightBeforeEvent_ZeroBotBusy(t *testing.T) {
+	var currentCase atomic.Value
+	currentCase.Store("")
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		mode, _ := currentCase.Load().(string)
+		switch mode {
+		case "case-error":
+			return llm.FakeStreamStep{Err: errors.New("simulated upstream failure")}
+		case "case-stop-empty":
+			return llm.FakeStreamStep{WaitOnCancel: true}
+		case "case-stop-partial":
+			return llm.FakeStreamStep{Chunks: []string{"partial-1 ", "partial-2 ", "partial-3 ", "partial-4 ", "partial-5 "}, ChunkDelay: 40 * time.Millisecond}
+		default:
+			return llm.FakeStreamStep{Chunks: []string{"ok"}, Usage: llm.TokenUsage{InputTokens: 10, OutputTokens: 5}}
+		}
+	}
+
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := &delayedReleaseStateCache{
+		MemoryStateCache: realtime.NewMemoryStateCache(),
+		releaseDelay:     8 * time.Millisecond,
+	}
+	usageSvc := usage.NewService(st, 7.2)
+	router := llm.NewRouter(st, usageSvc, nil)
+	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.SetEmbedder(llm.NewFakeEmbedder(16))
+	memSvc := memory.NewService(st, bus, router)
+	asm := chatctx.NewAssembler(st, memSvc, router)
+	svc := NewService(st, bus, cache, router, memSvc, usageSvc, asm)
+
+	ctx := context.Background()
+	mod, err := st.CreateModel(ctx, store.Model{
+		ID:              "model-r2",
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4",
+		DisplayName:     "Claude Sonnet 4",
+		SupportsTools:   true,
+		ContextWindow:   200000,
+		MaxOutputTokens: 4096,
+		IsDefault:       true,
+		IsEnabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, store.Bot{
+		ID:           "bot-r2",
+		UserID:       "user-1",
+		Name:         "Fairy",
+		SystemPrompt: "You are Fairy.",
+		ModelID:      &mod.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	cases := []struct {
+		prompt    string
+		wantEvent protocol.SSEEventType
+		trigger   string
+	}{
+		{"case-done-1", protocol.SSEEventDone, ""},
+		{"case-error", protocol.SSEEventError, ""},
+		{"case-stop-empty", protocol.SSEEventStopped, "stop-immediate"},
+		{"case-stop-partial", protocol.SSEEventStopped, "stop-after-delta"},
+		{"case-done-2", protocol.SSEEventDone, ""},
+		{"case-error", protocol.SSEEventError, ""},
+		{"case-stop-empty", protocol.SSEEventStopped, "stop-immediate"},
+		{"case-done-3", protocol.SSEEventDone, ""},
+		{"case-stop-partial", protocol.SSEEventStopped, "stop-after-delta"},
+		{"case-done-4", protocol.SSEEventDone, ""},
+	}
+
+	for i, tc := range cases {
+		currentCase.Store(tc.prompt)
+		// Send immediately at 0ms after previous terminal SSE event!
+		resp, err := svc.SendMessage(ctx, "user-1", bot.ID, protocol.SendMessageRequest{
+			ClientMsgID: uuid.NewString(),
+			Content:     tc.prompt,
+		})
+		if err != nil {
+			t.Fatalf("round %d (%s): unexpected SendMessage error (expected 0 ERR_BOT_BUSY): %v", i, tc.prompt, err)
+		}
+
+		rs, err := svc.getRunForUser("user-1", resp.RunID)
+		if err != nil {
+			t.Fatalf("round %d: getRunForUser: %v", i, err)
+		}
+		history, ch, unsub, finished := rs.snapshotAndSubscribe(0)
+
+		var gotTerminal protocol.SSEEventType
+		for _, ev := range history {
+			if ev.envelope.Event == protocol.SSEEventDone || ev.envelope.Event == protocol.SSEEventStopped || ev.envelope.Event == protocol.SSEEventError {
+				gotTerminal = ev.envelope.Event
+			}
+		}
+
+		if gotTerminal == "" && !finished {
+			if tc.trigger == "stop-immediate" {
+				go func(runID string) {
+					time.Sleep(15 * time.Millisecond)
+					_, _ = svc.StopRun(context.Background(), "user-1", runID)
+				}(resp.RunID)
+			}
+			timeout := time.After(4 * time.Second)
+			stopTriggered := false
+			for gotTerminal == "" {
+				select {
+				case ev, ok := <-ch:
+					if !ok {
+						unsub()
+						t.Fatalf("round %d (%s): SSE channel closed before terminal event", i, tc.prompt)
+					}
+					if tc.trigger == "stop-after-delta" && !stopTriggered && ev.envelope.Event == protocol.SSEEventDelta {
+						stopTriggered = true
+						go func(runID string) {
+							_, _ = svc.StopRun(context.Background(), "user-1", runID)
+						}(resp.RunID)
+					}
+					if ev.envelope.Event == protocol.SSEEventDone || ev.envelope.Event == protocol.SSEEventStopped || ev.envelope.Event == protocol.SSEEventError {
+						gotTerminal = ev.envelope.Event
+					}
+				case <-timeout:
+					unsub()
+					t.Fatalf("round %d (%s): timed out waiting for terminal SSE event %s", i, tc.prompt, tc.wantEvent)
+				}
+			}
+		}
+		unsub()
+
+		if gotTerminal != tc.wantEvent {
+			t.Fatalf("round %d (%s): terminal event = %q, want %q", i, tc.prompt, gotTerminal, tc.wantEvent)
+		}
+	}
+}
+
+func TestCrossInstanceStopRun_ZeroCharReturnsEmptyCanceled(t *testing.T) {
+	fp := llm.NewFakeProvider(llm.FakeStreamStep{WaitOnCancel: true})
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	usageSvc := usage.NewService(st, 7.2)
+	router := llm.NewRouter(st, usageSvc, nil)
+	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.SetEmbedder(llm.NewFakeEmbedder(16))
+	memSvc := memory.NewService(st, bus, router)
+	asm := chatctx.NewAssembler(st, memSvc, router)
+
+	// Two stateless API replicas sharing store, bus, and cache.
+	svcA := NewService(st, bus, cache, router, memSvc, usageSvc, asm)
+	svcB := NewService(st, bus, cache, router, memSvc, usageSvc, asm)
+
+	ctx := context.Background()
+	mod, err := st.CreateModel(ctx, store.Model{
+		ID:              "model-xinst",
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4",
+		DisplayName:     "Claude Sonnet 4",
+		IsDefault:       true,
+		IsEnabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, store.Bot{
+		ID:           "bot-xinst",
+		UserID:       "user-1",
+		Name:         "Fairy",
+		SystemPrompt: "You are Fairy.",
+		ModelID:      &mod.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	resp, err := svcA.SendMessage(ctx, "user-1", bot.ID, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "Hold on instance A",
+	})
+	if err != nil {
+		t.Fatalf("svcA.SendMessage: %v", err)
+	}
+	// Give executeRun a moment to subscribe to RunCancelChannel and seed RunMeta.
+	time.Sleep(30 * time.Millisecond)
+
+	// Instance B does NOT own the run in memory -> uses cross-instance pub/sub + RunMeta polling!
+	stopResp, err := svcB.StopRun(ctx, "user-1", resp.RunID)
+	if err != nil {
+		t.Fatalf("svcB.StopRun: %v", err)
+	}
+	if !stopResp.EmptyCanceled {
+		t.Fatalf("expected cross-instance 0-char stop EmptyCanceled=true, got %+v", stopResp)
+	}
+	if stopResp.Status != protocol.MessageStatusStopped {
+		t.Fatalf("expected cross-instance stop Status=stopped, got %+v", stopResp)
 	}
 }

@@ -28,6 +28,7 @@ const (
 // ActiveRunStream holds live reactive signals for one streaming assistant generation.
 // Keyed per bot_id so multiple bots stream concurrently while each bot enforces single-flight.
 type ActiveRunStream struct {
+	mu             sync.RWMutex
 	BotID          string
 	RunID          string
 	UserMsgID      string
@@ -41,15 +42,45 @@ type ActiveRunStream struct {
 	finishedCh     chan struct{}
 }
 
+// UpdateMessageIDs fills in non-empty user/assistant message IDs in-place safely.
+func (r *ActiveRunStream) UpdateMessageIDs(userMsgID, assistantMsgID string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	changed := false
+	if userMsgID != "" && r.UserMsgID != userMsgID {
+		r.UserMsgID = userMsgID
+		changed = true
+	}
+	if assistantMsgID != "" && r.AssistantMsgID != assistantMsgID {
+		r.AssistantMsgID = assistantMsgID
+		changed = true
+	}
+	r.mu.Unlock()
+	return changed
+}
+
+// GetMessageIDs safely reads userMsgID and assistantMsgID.
+func (r *ActiveRunStream) GetMessageIDs() (userMsgID, assistantMsgID string) {
+	if r == nil {
+		return "", ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.UserMsgID, r.AssistantMsgID
+}
+
 // MemoryConflictDraft preserves the user's unsaved edit alongside the server's latest snapshot on 409 Conflict.
 type MemoryConflictDraft struct {
-	MemoryID       string
-	Scope          protocol.MemoryScope
-	BotID          *string
-	DraftContent   string
-	DraftPinned    bool
-	DraftExpiresAt *time.Time
-	ServerLatest   protocol.MemoryDTO
+	MemoryID         string
+	Scope            protocol.MemoryScope
+	BotID            *string
+	DraftContent     string
+	DraftPinned      bool
+	DraftExpiresAt   *time.Time
+	DraftClearExpiry bool
+	ServerLatest     protocol.MemoryDTO
 }
 
 // MemoryPanelState holds reactive data for either Global or Bot memory views.
@@ -966,14 +997,16 @@ func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunR
 	select {
 	case <-run.finishedCh:
 		if resp.EmptyCanceled {
-			s.handleEmptyCanceled(botID, run.UserMsgID, run.AssistantMsgID)
+			uID, aID := run.GetMessageIDs()
+			s.handleEmptyCanceled(botID, uID, aID)
 		}
 	case <-timer.C:
 		if run.Cancel != nil {
 			run.Cancel()
 		}
 		if resp.EmptyCanceled {
-			s.handleEmptyCanceled(botID, run.UserMsgID, run.AssistantMsgID)
+			uID, aID := run.GetMessageIDs()
+			s.handleEmptyCanceled(botID, uID, aID)
 		} else {
 			s.markStreamingAssistantStopped(botID, run)
 		}
@@ -982,7 +1015,8 @@ func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunR
 			run.Cancel()
 		}
 		if resp.EmptyCanceled {
-			s.handleEmptyCanceled(botID, run.UserMsgID, run.AssistantMsgID)
+			uID, aID := run.GetMessageIDs()
+			s.handleEmptyCanceled(botID, uID, aID)
 		} else {
 			s.markStreamingAssistantStopped(botID, run)
 		}
@@ -991,7 +1025,8 @@ func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunR
 }
 
 func (s *AppState) markStreamingAssistantStopped(botID string, run *ActiveRunStream) {
-	if run == nil || run.AssistantMsgID == "" {
+	_, asstID := run.GetMessageIDs()
+	if run == nil || asstID == "" {
 		return
 	}
 	var updated *protocol.MessageDTO
@@ -1005,7 +1040,7 @@ func (s *AppState) markStreamingAssistantStopped(botID string, run *ActiveRunStr
 		}
 		msgs := append([]protocol.MessageDTO(nil), s.Messages.Peek()...)
 		for i := range msgs {
-			if msgs[i].ID == run.AssistantMsgID && msgs[i].Status == protocol.MessageStatusStreaming {
+			if msgs[i].ID == asstID && msgs[i].Status == protocol.MessageStatusStreaming {
 				msgs[i].Status = protocol.MessageStatusStopped
 				if msgs[i].Content == "" && streamedText != "" {
 					msgs[i].Content = streamedText
@@ -1059,6 +1094,16 @@ func (s *AppState) RegenerateLatest(ctx context.Context, botID, assistantMsgID s
 
 // AttachRunStream attaches a background goroutine to stream a bot run with Last-Event-ID auto-resume.
 func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID string) *ActiveRunStream {
+	s.mu.Lock()
+	if prev := s.activeRuns[botID]; prev != nil && prev.RunID == runID {
+		changed := prev.UpdateMessageIDs(userMsgID, assistantMsgID)
+		s.mu.Unlock()
+		if changed {
+			s.syncStreamingFlags()
+		}
+		return prev
+	}
+
 	streamCtx, cancel := context.WithCancel(context.Background())
 	run := &ActiveRunStream{
 		BotID:          botID,
@@ -1073,12 +1118,16 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 		finishedCh:     make(chan struct{}),
 	}
 
-	s.mu.Lock()
+	var prevCancel context.CancelFunc
 	if prev := s.activeRuns[botID]; prev != nil && prev.Cancel != nil {
-		prev.Cancel()
+		prevCancel = prev.Cancel
 	}
 	s.activeRuns[botID] = run
 	s.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
 	s.syncStreamingFlags()
 
 	go s.consumeRunStream(streamCtx, run)
@@ -1089,7 +1138,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 	defer func() {
 		s.dispatch(func() { run.Done.Set(true) })
 		s.mu.Lock()
-		if cur, ok := s.activeRuns[run.BotID]; ok && cur.RunID == run.RunID {
+		if cur, ok := s.activeRuns[run.BotID]; ok && cur == run {
 			delete(s.activeRuns, run.BotID)
 		}
 		s.mu.Unlock()
@@ -1146,7 +1195,8 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				var p protocol.SSEStoppedPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					if p.EmptyCanceled || p.Message == nil {
-						s.handleEmptyCanceled(run.BotID, run.UserMsgID, run.AssistantMsgID)
+						uID, aID := run.GetMessageIDs()
+						s.handleEmptyCanceled(run.BotID, uID, aID)
 					} else {
 						s.finalizeAssistantMessage(run.BotID, *p.Message)
 					}
@@ -1155,8 +1205,9 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				terminal = true
 				var p protocol.SSEErrorPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
-					if run.UserMsgID != "" {
-						s.setRetryable(run.UserMsgID, true)
+					uID, _ := run.GetMessageIDs()
+					if uID != "" {
+						s.setRetryable(uID, true)
 					}
 					s.toast("生成失败", p.Message, "error")
 				}
@@ -1354,13 +1405,14 @@ func (s *AppState) UpdateMemory(ctx context.Context, mem protocol.MemoryDTO, new
 			// Preserve the user's draft completely and surface the latest server snapshot for comparison!
 			s.dispatch(func() {
 				s.MemoryConflict.Set(&MemoryConflictDraft{
-					MemoryID:       mem.ID,
-					Scope:          mem.Scope,
-					BotID:          mem.BotID,
-					DraftContent:   newContent,
-					DraftPinned:    isPinned,
-					DraftExpiresAt: expiresAt,
-					ServerLatest:   conflictErr.Latest,
+					MemoryID:         mem.ID,
+					Scope:            mem.Scope,
+					BotID:            mem.BotID,
+					DraftContent:     newContent,
+					DraftPinned:      isPinned,
+					DraftExpiresAt:   expiresAt,
+					DraftClearExpiry: clearExpiry,
+					ServerLatest:     conflictErr.Latest,
 				})
 			})
 			return protocol.MemoryDTO{}, conflictErr
@@ -1378,7 +1430,7 @@ func (s *AppState) ResolveMemoryConflictSubmit(ctx context.Context, mergedConten
 	if draft == nil {
 		return nil
 	}
-	_, err := s.UpdateMemory(ctx, draft.ServerLatest, mergedContent, draft.DraftPinned, draft.DraftExpiresAt, draft.DraftExpiresAt == nil)
+	_, err := s.UpdateMemory(ctx, draft.ServerLatest, mergedContent, draft.DraftPinned, draft.DraftExpiresAt, draft.DraftClearExpiry)
 	if err == nil {
 		s.dispatch(func() { s.MemoryConflict.Set(nil) })
 	}

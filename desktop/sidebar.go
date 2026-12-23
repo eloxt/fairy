@@ -293,7 +293,7 @@ func renderNewBotDialog(sh *ShellUI) {
 					req.ModelID = &id
 				}
 				go func() {
-					bot, err := sh.App.CreateBot(context.Background(), req)
+					_, err := sh.App.CreateBot(context.Background(), req)
 					sh.App.RunOnUI(func() {
 						saving.Set(false)
 						if err != nil {
@@ -305,7 +305,6 @@ func renderNewBotDialog(sh *ShellUI) {
 						sysPrompt.Set("")
 						sh.NewBotDialogOpen.Set(false)
 						sh.ActiveRoute.Set(RouteChat)
-						go func() { _ = sh.App.SelectBot(context.Background(), bot.ID) }()
 					})
 				}()
 			})
