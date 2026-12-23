@@ -1,0 +1,369 @@
+package llm
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+)
+
+const defaultOpenAIBaseURL = "https://api.openai.com/v1"
+
+type OpenAICompatProvider struct {
+	Client *http.Client
+}
+
+func NewOpenAICompatProvider(client *http.Client) *OpenAICompatProvider {
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Minute}
+	}
+	return &OpenAICompatProvider{Client: client}
+}
+
+func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<-chan StreamChunk, error) {
+	baseURL := defaultOpenAIBaseURL
+	if req.Model.BaseURL != nil && strings.TrimSpace(*req.Model.BaseURL) != "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(*req.Model.BaseURL), "/")
+	}
+	endpoint := baseURL + "/chat/completions"
+
+	msgs := make([]map[string]any, 0, len(req.Messages)+1)
+	if strings.TrimSpace(req.SystemPrefix) != "" {
+		msgs = append(msgs, map[string]any{
+			"role":    "system",
+			"content": req.SystemPrefix,
+		})
+	}
+	for _, m := range req.Messages {
+		switch m.Role {
+		case RoleUser:
+			msgs = append(msgs, map[string]any{"role": "user", "content": m.Content})
+		case RoleAssistant:
+			item := map[string]any{"role": "assistant", "content": m.Content}
+			if len(m.ToolCalls) > 0 {
+				tcs := make([]map[string]any, 0, len(m.ToolCalls))
+				for _, tc := range m.ToolCalls {
+					tcs = append(tcs, map[string]any{
+						"id":   tc.ID,
+						"type": "function",
+						"function": map[string]any{
+							"name":      tc.Name,
+							"arguments": string(tc.Arguments),
+						},
+					})
+				}
+				item["tool_calls"] = tcs
+			}
+			msgs = append(msgs, item)
+		case RoleTool:
+			if m.ToolResult == nil {
+				continue
+			}
+			msgs = append(msgs, map[string]any{
+				"role":         "tool",
+				"tool_call_id": m.ToolResult.CallID,
+				"content":      m.ToolResult.Content,
+			})
+		}
+	}
+
+	payload := map[string]any{
+		"model":          req.Model.ProviderModelID,
+		"messages":       msgs,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
+	}
+	if req.MaxTokens > 0 {
+		payload["max_tokens"] = req.MaxTokens
+	} else if req.Model.MaxOutputTokens > 0 {
+		payload["max_tokens"] = req.Model.MaxOutputTokens
+	}
+	if req.Temperature != nil {
+		payload["temperature"] = *req.Temperature
+	}
+	if req.Model.SupportsTools && len(req.Tools) > 0 {
+		tools := make([]map[string]any, 0, len(req.Tools))
+		for _, td := range req.Tools {
+			tools = append(tools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        td.Name,
+					"description": td.Description,
+					"parameters":  td.InputSchema,
+				},
+			})
+		}
+		payload["tools"] = tools
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal openai request: %w", err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if apiKey := ResolveAPIKey(req.Model.APIKeyRef); apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	resp, err := p.Client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("openai-compat API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	out := make(chan StreamChunk, 32)
+	go func() {
+		defer close(out)
+		defer resp.Body.Close()
+		parseOpenAISSE(ctx, resp.Body, out)
+	}()
+	return out, nil
+}
+
+func parseOpenAISSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	type tcAcc struct {
+		id   string
+		name string
+		args strings.Builder
+	}
+	toolAccs := make(map[int]*tcAcc)
+	var usage TokenUsage
+	var stopReason string
+
+	send := func(c StreamChunk) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case out <- c:
+			return true
+		}
+	}
+
+	flushTools := func() bool {
+		if len(toolAccs) == 0 {
+			return true
+		}
+		idxs := make([]int, 0, len(toolAccs))
+		for idx := range toolAccs {
+			idxs = append(idxs, idx)
+		}
+		sort.Ints(idxs)
+		for _, idx := range idxs {
+			acc := toolAccs[idx]
+			rawArgs := strings.TrimSpace(acc.args.String())
+			if rawArgs == "" {
+				rawArgs = "{}"
+			}
+			if !send(StreamChunk{ToolCall: &ToolCall{
+				ID:        acc.id,
+				Name:      acc.name,
+				Arguments: json.RawMessage(rawArgs),
+			}}) {
+				return false
+			}
+		}
+		toolAccs = make(map[int]*tcAcc)
+		return true
+	}
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			if !flushTools() {
+				return
+			}
+			u := usage
+			send(StreamChunk{Usage: &u, StopReason: stopReason, Done: true})
+			return
+		}
+
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content   string `json:"content"`
+					ToolCalls []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens        int64 `json:"prompt_tokens"`
+				CompletionTokens    int64 `json:"completion_tokens"`
+				PromptTokensDetails *struct {
+					CachedTokens int64 `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			continue
+		}
+
+		if chunk.Usage != nil {
+			cached := int64(0)
+			if chunk.Usage.PromptTokensDetails != nil {
+				cached = chunk.Usage.PromptTokensDetails.CachedTokens
+			}
+			nonCached := chunk.Usage.PromptTokens - cached
+			if nonCached < 0 {
+				nonCached = 0
+			}
+			usage.InputTokens = nonCached
+			usage.CacheReadTokens = cached
+			usage.OutputTokens = chunk.Usage.CompletionTokens
+		}
+
+		for _, ch := range chunk.Choices {
+			if ch.Delta.Content != "" {
+				if !send(StreamChunk{Delta: ch.Delta.Content}) {
+					return
+				}
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				acc := toolAccs[tc.Index]
+				if acc == nil {
+					acc = &tcAcc{}
+					toolAccs[tc.Index] = acc
+				}
+				if tc.ID != "" {
+					acc.id = tc.ID
+				}
+				if tc.Function.Name != "" {
+					acc.name = tc.Function.Name
+				}
+				if tc.Function.Arguments != "" {
+					acc.args.WriteString(tc.Function.Arguments)
+				}
+			}
+			if ch.FinishReason != "" {
+				stopReason = ch.FinishReason
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		send(StreamChunk{Err: err})
+		return
+	}
+	if !flushTools() {
+		return
+	}
+	u := usage
+	send(StreamChunk{Usage: &u, StopReason: stopReason, Done: true})
+}
+
+// OpenAIEmbedder calls OpenAI-compatible /embeddings endpoint.
+type OpenAIEmbedder struct {
+	Client *http.Client
+}
+
+func NewOpenAIEmbedder(client *http.Client) *OpenAIEmbedder {
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	return &OpenAIEmbedder{Client: client}
+}
+
+func (e *OpenAIEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResponse, error) {
+	if len(req.Texts) == 0 {
+		return EmbedResponse{}, nil
+	}
+	baseURL := defaultOpenAIBaseURL
+	if strings.TrimSpace(req.Config.BaseURL) != "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(req.Config.BaseURL), "/")
+	}
+	endpoint := baseURL + "/embeddings"
+
+	payload := map[string]any{
+		"model": req.Config.ProviderModelID,
+		"input": req.Texts,
+	}
+	if req.Config.Dimensions > 0 {
+		payload["dimensions"] = req.Config.Dimensions
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return EmbedResponse{}, err
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return EmbedResponse{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if apiKey := ResolveAPIKey(req.Config.APIKeyRef); apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	resp, err := e.Client.Do(httpReq)
+	if err != nil {
+		return EmbedResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return EmbedResponse{}, fmt.Errorf("embedding API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	var parsed struct {
+		Data []struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+		Usage struct {
+			PromptTokens int64 `json:"prompt_tokens"`
+			TotalTokens  int64 `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return EmbedResponse{}, err
+	}
+	sort.Slice(parsed.Data, func(i, j int) bool { return parsed.Data[i].Index < parsed.Data[j].Index })
+	vecs := make([][]float32, len(parsed.Data))
+	for i, d := range parsed.Data {
+		vecs[i] = d.Embedding
+	}
+	tokens := parsed.Usage.PromptTokens
+	if tokens == 0 {
+		tokens = parsed.Usage.TotalTokens
+	}
+	return EmbedResponse{
+		Vectors:     vecs,
+		InputTokens: tokens,
+		Provider:    string(req.Config.Provider),
+		ModelName:   req.Config.ProviderModelID,
+	}, nil
+}

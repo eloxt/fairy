@@ -1,0 +1,339 @@
+package llm
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const defaultAnthropicBaseURL = "https://api.anthropic.com"
+
+type AnthropicProvider struct {
+	Client *http.Client
+}
+
+func NewAnthropicProvider(client *http.Client) *AnthropicProvider {
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Minute}
+	}
+	return &AnthropicProvider{Client: client}
+}
+
+func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-chan StreamChunk, error) {
+	baseURL := defaultAnthropicBaseURL
+	if req.Model.BaseURL != nil && strings.TrimSpace(*req.Model.BaseURL) != "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(*req.Model.BaseURL), "/")
+	}
+	endpoint := baseURL + "/v1/messages"
+
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = req.Model.MaxOutputTokens
+		if maxTokens <= 0 {
+			maxTokens = 4096
+		}
+	}
+
+	payload := map[string]any{
+		"model":      req.Model.ProviderModelID,
+		"max_tokens": maxTokens,
+		"stream":     true,
+		"messages":   buildAnthropicMessages(req.Messages),
+	}
+	if req.Temperature != nil {
+		payload["temperature"] = *req.Temperature
+	}
+
+	if strings.TrimSpace(req.SystemPrefix) != "" {
+		sysBlock := map[string]any{
+			"type": "text",
+			"text": req.SystemPrefix,
+		}
+		if req.Model.SupportsCaching {
+			sysBlock["cache_control"] = map[string]string{"type": "ephemeral"}
+		}
+		payload["system"] = []map[string]any{sysBlock}
+	}
+
+	if req.Model.SupportsTools && len(req.Tools) > 0 {
+		tools := make([]map[string]any, 0, len(req.Tools))
+		for i, td := range req.Tools {
+			item := map[string]any{
+				"name":         td.Name,
+				"description":  td.Description,
+				"input_schema": td.InputSchema,
+			}
+			if req.Model.SupportsCaching && i == len(req.Tools)-1 {
+				item["cache_control"] = map[string]string{"type": "ephemeral"}
+			}
+			tools = append(tools, item)
+		}
+		payload["tools"] = tools
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal anthropic request: %w", err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("anthropic-version", "2023-06-01")
+	if apiKey := ResolveAPIKey(req.Model.APIKeyRef); apiKey != "" {
+		httpReq.Header.Set("x-api-key", apiKey)
+	}
+
+	resp, err := p.Client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("anthropic API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	out := make(chan StreamChunk, 32)
+	go func() {
+		defer close(out)
+		defer resp.Body.Close()
+		parseAnthropicSSE(ctx, resp.Body, out)
+	}()
+	return out, nil
+}
+
+func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
+	out := make([]map[string]any, 0, len(msgs))
+	appendUserBlock := func(block map[string]any) {
+		if len(out) > 0 && out[len(out)-1]["role"] == "user" {
+			last := out[len(out)-1]
+			switch c := last["content"].(type) {
+			case []map[string]any:
+				last["content"] = append(c, block)
+			case string:
+				blocks := make([]map[string]any, 0, 2)
+				if c != "" {
+					blocks = append(blocks, map[string]any{"type": "text", "text": c})
+				}
+				blocks = append(blocks, block)
+				last["content"] = blocks
+			default:
+				last["content"] = []map[string]any{block}
+			}
+			return
+		}
+		out = append(out, map[string]any{
+			"role":    "user",
+			"content": []map[string]any{block},
+		})
+	}
+	for _, m := range msgs {
+		switch m.Role {
+		case RoleUser:
+			if len(out) > 0 && out[len(out)-1]["role"] == "user" {
+				if m.Content != "" {
+					appendUserBlock(map[string]any{"type": "text", "text": m.Content})
+				}
+			} else {
+				out = append(out, map[string]any{
+					"role":    "user",
+					"content": m.Content,
+				})
+			}
+		case RoleAssistant:
+			if len(m.ToolCalls) == 0 {
+				out = append(out, map[string]any{
+					"role":    "assistant",
+					"content": m.Content,
+				})
+				continue
+			}
+			blocks := make([]map[string]any, 0, len(m.ToolCalls)+1)
+			if m.Content != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
+			}
+			for _, tc := range m.ToolCalls {
+				var inputObj any = map[string]any{}
+				if len(tc.Arguments) > 0 {
+					_ = json.Unmarshal(tc.Arguments, &inputObj)
+				}
+				blocks = append(blocks, map[string]any{
+					"type":  "tool_use",
+					"id":    tc.ID,
+					"name":  tc.Name,
+					"input": inputObj,
+				})
+			}
+			out = append(out, map[string]any{
+				"role":    "assistant",
+				"content": blocks,
+			})
+		case RoleTool:
+			if m.ToolResult == nil {
+				continue
+			}
+			appendUserBlock(map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": m.ToolResult.CallID,
+				"content":     m.ToolResult.Content,
+				"is_error":    m.ToolResult.IsError,
+			})
+		}
+	}
+	return out
+}
+
+func parseAnthropicSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	var (
+		usage      TokenUsage
+		stopReason string
+		curToolID  string
+		curTool    string
+		toolArgs   strings.Builder
+		inTool     bool
+	)
+
+	send := func(c StreamChunk) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case out <- c:
+			return true
+		}
+	}
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+
+		var evt struct {
+			Type    string `json:"type"`
+			Message *struct {
+				Usage struct {
+					InputTokens              int64 `json:"input_tokens"`
+					CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+					CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+					OutputTokens             int64 `json:"output_tokens"`
+				} `json:"usage"`
+			} `json:"message"`
+			ContentBlock *struct {
+				Type  string          `json:"type"`
+				ID    string          `json:"id"`
+				Name  string          `json:"name"`
+				Input json.RawMessage `json:"input"`
+			} `json:"content_block"`
+			Delta *struct {
+				Type        string `json:"type"`
+				Text        string `json:"text"`
+				PartialJSON string `json:"partial_json"`
+				StopReason  string `json:"stop_reason"`
+			} `json:"delta"`
+			Usage *struct {
+				OutputTokens int64 `json:"output_tokens"`
+			} `json:"usage"`
+			Error *struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(data), &evt); err != nil {
+			continue
+		}
+
+		switch evt.Type {
+		case "message_start":
+			if evt.Message != nil {
+				usage.InputTokens = evt.Message.Usage.InputTokens
+				usage.CacheWriteTokens = evt.Message.Usage.CacheCreationInputTokens
+				usage.CacheReadTokens = evt.Message.Usage.CacheReadInputTokens
+				usage.OutputTokens = evt.Message.Usage.OutputTokens
+			}
+		case "content_block_start":
+			if evt.ContentBlock != nil && evt.ContentBlock.Type == "tool_use" {
+				inTool = true
+				curToolID = evt.ContentBlock.ID
+				curTool = evt.ContentBlock.Name
+				toolArgs.Reset()
+				if len(evt.ContentBlock.Input) > 0 && string(evt.ContentBlock.Input) != "{}" {
+					toolArgs.Write(evt.ContentBlock.Input)
+				}
+			}
+		case "content_block_delta":
+			if evt.Delta == nil {
+				continue
+			}
+			switch evt.Delta.Type {
+			case "text_delta":
+				if evt.Delta.Text != "" && !send(StreamChunk{Delta: evt.Delta.Text}) {
+					return
+				}
+			case "input_json_delta":
+				if inTool {
+					toolArgs.WriteString(evt.Delta.PartialJSON)
+				}
+			}
+		case "content_block_stop":
+			if inTool {
+				rawArgs := strings.TrimSpace(toolArgs.String())
+				if rawArgs == "" {
+					rawArgs = "{}"
+				}
+				tc := &ToolCall{
+					ID:        curToolID,
+					Name:      curTool,
+					Arguments: json.RawMessage(rawArgs),
+				}
+				inTool = false
+				if !send(StreamChunk{ToolCall: tc}) {
+					return
+				}
+			}
+		case "message_delta":
+			if evt.Delta != nil && evt.Delta.StopReason != "" {
+				stopReason = evt.Delta.StopReason
+			}
+			if evt.Usage != nil && evt.Usage.OutputTokens > 0 {
+				usage.OutputTokens = evt.Usage.OutputTokens
+			}
+		case "message_stop":
+			u := usage
+			send(StreamChunk{Usage: &u, StopReason: stopReason, Done: true})
+			return
+		case "error":
+			msg := "anthropic stream error"
+			if evt.Error != nil && evt.Error.Message != "" {
+				msg = evt.Error.Message
+			}
+			send(StreamChunk{Err: fmt.Errorf("%s", msg)})
+			return
+		}
+	}
+
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		send(StreamChunk{Err: err})
+		return
+	}
+	u := usage
+	send(StreamChunk{Usage: &u, StopReason: stopReason, Done: true})
+}

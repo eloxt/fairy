@@ -1,0 +1,340 @@
+package llm
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/eloxt/fairy/server/internal/store"
+)
+
+const defaultGeminiBaseURL = "https://generativelanguage.googleapis.com"
+
+type GeminiProvider struct {
+	Client *http.Client
+}
+
+func NewGeminiProvider(client *http.Client) *GeminiProvider {
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Minute}
+	}
+	return &GeminiProvider{Client: client}
+}
+
+func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan StreamChunk, error) {
+	baseURL := defaultGeminiBaseURL
+	if req.Model.BaseURL != nil && strings.TrimSpace(*req.Model.BaseURL) != "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(*req.Model.BaseURL), "/")
+	}
+	apiKey := ResolveAPIKey(req.Model.APIKeyRef)
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", baseURL, url.PathEscape(req.Model.ProviderModelID))
+	if apiKey != "" {
+		endpoint += "&key=" + url.QueryEscape(apiKey)
+	}
+
+	payload := map[string]any{
+		"contents": buildGeminiContents(req.Messages),
+	}
+	if strings.TrimSpace(req.SystemPrefix) != "" {
+		payload["system_instruction"] = map[string]any{
+			"parts": []map[string]any{{"text": req.SystemPrefix}},
+		}
+	}
+	genCfg := map[string]any{}
+	if req.MaxTokens > 0 {
+		genCfg["maxOutputTokens"] = req.MaxTokens
+	} else if req.Model.MaxOutputTokens > 0 {
+		genCfg["maxOutputTokens"] = req.Model.MaxOutputTokens
+	}
+	if req.Temperature != nil {
+		genCfg["temperature"] = *req.Temperature
+	}
+	if len(genCfg) > 0 {
+		payload["generationConfig"] = genCfg
+	}
+	if req.Model.SupportsTools && len(req.Tools) > 0 {
+		decls := make([]map[string]any, 0, len(req.Tools))
+		for _, td := range req.Tools {
+			decls = append(decls, map[string]any{
+				"name":        td.Name,
+				"description": td.Description,
+				"parameters":  td.InputSchema,
+			})
+		}
+		payload["tools"] = []map[string]any{{"function_declarations": decls}}
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal gemini request: %w", err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := p.Client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("gemini API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	out := make(chan StreamChunk, 32)
+	go func() {
+		defer close(out)
+		defer resp.Body.Close()
+		parseGeminiSSE(ctx, resp.Body, out)
+	}()
+	return out, nil
+}
+
+func buildGeminiContents(msgs []ChatMessage) []map[string]any {
+	out := make([]map[string]any, 0, len(msgs))
+	appendUserPart := func(part map[string]any) {
+		if len(out) > 0 && out[len(out)-1]["role"] == "user" {
+			if parts, ok := out[len(out)-1]["parts"].([]map[string]any); ok {
+				out[len(out)-1]["parts"] = append(parts, part)
+				return
+			}
+		}
+		out = append(out, map[string]any{
+			"role":  "user",
+			"parts": []map[string]any{part},
+		})
+	}
+	for _, m := range msgs {
+		switch m.Role {
+		case RoleUser:
+			appendUserPart(map[string]any{"text": m.Content})
+		case RoleAssistant:
+			parts := make([]map[string]any, 0, len(m.ToolCalls)+1)
+			if m.Content != "" {
+				parts = append(parts, map[string]any{"text": m.Content})
+			}
+			for _, tc := range m.ToolCalls {
+				var argsObj any = map[string]any{}
+				if len(tc.Arguments) > 0 {
+					_ = json.Unmarshal(tc.Arguments, &argsObj)
+				}
+				parts = append(parts, map[string]any{
+					"functionCall": map[string]any{
+						"name": tc.Name,
+						"args": argsObj,
+					},
+				})
+			}
+			out = append(out, map[string]any{"role": "model", "parts": parts})
+		case RoleTool:
+			if m.ToolResult == nil {
+				continue
+			}
+			appendUserPart(map[string]any{
+				"functionResponse": map[string]any{
+					"name":     m.ToolResult.Name,
+					"response": map[string]any{"result": m.ToolResult.Content, "is_error": m.ToolResult.IsError},
+				},
+			})
+		}
+	}
+	return out
+}
+
+// GeminiEmbedder calls the Google Gemini batchEmbedContents endpoint.
+type GeminiEmbedder struct {
+	Client *http.Client
+}
+
+func NewGeminiEmbedder(client *http.Client) *GeminiEmbedder {
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	return &GeminiEmbedder{Client: client}
+}
+
+func (e *GeminiEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResponse, error) {
+	if len(req.Texts) == 0 {
+		return EmbedResponse{}, nil
+	}
+	baseURL := defaultGeminiBaseURL
+	if strings.TrimSpace(req.Config.BaseURL) != "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(req.Config.BaseURL), "/")
+	}
+	modelID := strings.TrimSpace(req.Config.ProviderModelID)
+	if modelID == "" {
+		modelID = "text-embedding-004"
+	}
+	modelResource := modelID
+	if !strings.HasPrefix(modelResource, "models/") {
+		modelResource = "models/" + modelResource
+	}
+	apiKey := ResolveAPIKey(req.Config.APIKeyRef)
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:batchEmbedContents", baseURL, url.PathEscape(strings.TrimPrefix(modelResource, "models/")))
+	if apiKey != "" {
+		endpoint += "?key=" + url.QueryEscape(apiKey)
+	}
+
+	items := make([]map[string]any, 0, len(req.Texts))
+	var estTokens int64
+	for _, t := range req.Texts {
+		estTokens += int64(store.EstimateTokens(t))
+		entry := map[string]any{
+			"model": modelResource,
+			"content": map[string]any{
+				"parts": []map[string]any{{"text": t}},
+			},
+		}
+		if req.Config.Dimensions > 0 {
+			entry["outputDimensionality"] = req.Config.Dimensions
+		}
+		items = append(items, entry)
+	}
+
+	bodyBytes, err := json.Marshal(map[string]any{"requests": items})
+	if err != nil {
+		return EmbedResponse{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return EmbedResponse{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := e.Client.Do(httpReq)
+	if err != nil {
+		return EmbedResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return EmbedResponse{}, fmt.Errorf("gemini embedding API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	var parsed struct {
+		Embeddings []struct {
+			Values []float32 `json:"values"`
+		} `json:"embeddings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return EmbedResponse{}, err
+	}
+	vecs := make([][]float32, len(parsed.Embeddings))
+	for i, emb := range parsed.Embeddings {
+		vecs[i] = emb.Values
+	}
+	return EmbedResponse{
+		Vectors:     vecs,
+		InputTokens: estTokens,
+		Provider:    "gemini",
+		ModelName:   modelID,
+	}, nil
+}
+
+func parseGeminiSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	var usage TokenUsage
+	var stopReason string
+	callSeq := 0
+
+	send := func(c StreamChunk) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case out <- c:
+			return true
+		}
+	}
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var resp struct {
+			Candidates []struct {
+				Content struct {
+					Parts []struct {
+						Text         string `json:"text"`
+						FunctionCall *struct {
+							Name string          `json:"name"`
+							Args json.RawMessage `json:"args"`
+						} `json:"functionCall"`
+					} `json:"parts"`
+				} `json:"content"`
+				FinishReason string `json:"finishReason"`
+			} `json:"candidates"`
+			UsageMetadata *struct {
+				PromptTokenCount        int64 `json:"promptTokenCount"`
+				CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+				CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+			} `json:"usageMetadata"`
+		}
+		if err := json.Unmarshal([]byte(data), &resp); err != nil {
+			continue
+		}
+		if resp.UsageMetadata != nil {
+			cached := resp.UsageMetadata.CachedContentTokenCount
+			nonCached := resp.UsageMetadata.PromptTokenCount - cached
+			if nonCached < 0 {
+				nonCached = 0
+			}
+			usage.InputTokens = nonCached
+			usage.CacheReadTokens = cached
+			usage.OutputTokens = resp.UsageMetadata.CandidatesTokenCount
+		}
+		for _, cand := range resp.Candidates {
+			for _, part := range cand.Content.Parts {
+				if part.Text != "" {
+					if !send(StreamChunk{Delta: part.Text}) {
+						return
+					}
+				}
+				if part.FunctionCall != nil {
+					callSeq++
+					rawArgs := part.FunctionCall.Args
+					if len(rawArgs) == 0 {
+						rawArgs = json.RawMessage("{}")
+					}
+					if !send(StreamChunk{ToolCall: &ToolCall{
+						ID:        fmt.Sprintf("gemini_call_%d", callSeq),
+						Name:      part.FunctionCall.Name,
+						Arguments: rawArgs,
+					}}) {
+						return
+					}
+				}
+			}
+			if cand.FinishReason != "" {
+				stopReason = cand.FinishReason
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		send(StreamChunk{Err: err})
+		return
+	}
+	u := usage
+	send(StreamChunk{Usage: &u, StopReason: stopReason, Done: true})
+}

@@ -1,0 +1,112 @@
+package realtime
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func TestMemoryBus_PublishSubscribeAndUserEvent(t *testing.T) {
+	bus := NewMemoryBus()
+	defer bus.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sub, err := bus.Subscribe(ctx, UserEventsChannel("user-1"))
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	defer sub.Close()
+
+	err = PublishUserEvent(ctx, bus, protocol.UserEventEnvelope{
+		Event:  protocol.UserEventAccountRevoked,
+		UserID: "user-1",
+		Data: protocol.AccountRevokedEventData{
+			Reason:       "disabled",
+			Status:       protocol.UserStatusDisabled,
+			TokenVersion: 2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	select {
+	case raw := <-sub.Messages():
+		var env protocol.UserEventEnvelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if env.Event != protocol.UserEventAccountRevoked || env.UserID != "user-1" {
+			t.Fatalf("unexpected envelope: %+v", env)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for realtime event")
+	}
+}
+
+func TestMemoryStateCache_AuthStateLocksAndRateLimit(t *testing.T) {
+	cache := NewMemoryStateCache()
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	cache.nowFn = func() time.Time { return now }
+
+	ctx := context.Background()
+
+	// AuthState & TokenVersion
+	if err := cache.SetAuthState(ctx, AuthState{
+		UserID:       "u1",
+		Role:         protocol.RoleUser,
+		Status:       protocol.UserStatusActive,
+		TokenVersion: 3,
+	}, 5*time.Minute); err != nil {
+		t.Fatalf("SetAuthState: %v", err)
+	}
+	tv, ok, err := cache.TokenVersion(ctx, "u1")
+	if err != nil || !ok || tv != 3 {
+		t.Fatalf("TokenVersion() = (%d, %v, %v), want (3, true, nil)", tv, ok, err)
+	}
+
+	// Expiry
+	now = now.Add(6 * time.Minute)
+	if _, ok, _ := cache.TokenVersion(ctx, "u1"); ok {
+		t.Fatal("expected auth state to expire")
+	}
+
+	// Single-flight bot run lock
+	acquired, err := cache.AcquireBotRunLock(ctx, "bot-1", "run-1", 30*time.Second)
+	if err != nil || !acquired {
+		t.Fatalf("expected initial lock acquisition, got (%v, %v)", acquired, err)
+	}
+	acquired2, err := cache.AcquireBotRunLock(ctx, "bot-1", "run-2", 30*time.Second)
+	if err != nil || acquired2 {
+		t.Fatalf("expected concurrent run lock to be rejected, got (%v, %v)", acquired2, err)
+	}
+	if err := cache.ReleaseBotRunLock(ctx, "bot-1", "run-1"); err != nil {
+		t.Fatalf("ReleaseBotRunLock: %v", err)
+	}
+	acquired3, err := cache.AcquireBotRunLock(ctx, "bot-1", "run-2", 30*time.Second)
+	if err != nil || !acquired3 {
+		t.Fatalf("expected lock acquisition after release, got (%v, %v)", acquired3, err)
+	}
+
+	// Rate limiting
+	for i := 1; i <= 2; i++ {
+		allowed, count, err := cache.AllowRateLimit(ctx, "login:ip", 2, time.Minute)
+		if err != nil || !allowed || count != i {
+			t.Fatalf("attempt %d: got (%v, %d, %v)", i, allowed, count, err)
+		}
+	}
+	allowed, count, err := cache.AllowRateLimit(ctx, "login:ip", 2, time.Minute)
+	if err != nil || allowed || count != 3 {
+		t.Fatalf("attempt 3 expected denied: got (%v, %d, %v)", allowed, count, err)
+	}
+	now = now.Add(61 * time.Second)
+	allowed, count, err = cache.AllowRateLimit(ctx, "login:ip", 2, time.Minute)
+	if err != nil || !allowed || count != 1 {
+		t.Fatalf("after window reset expected allowed: got (%v, %d, %v)", allowed, count, err)
+	}
+}

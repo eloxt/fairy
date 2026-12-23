@@ -1,0 +1,56 @@
+package migrations
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestEmbeddedV1MigrationContainsAllSchemaObjects(t *testing.T) {
+	raw, err := Files.ReadFile("0001_v1_schema.sql")
+	if err != nil {
+		t.Fatalf("read 0001_v1_schema.sql: %v", err)
+	}
+	sql := string(raw)
+
+	required := []string{
+		"CREATE EXTENSION IF NOT EXISTS pgcrypto",
+		"CREATE EXTENSION IF NOT EXISTS citext",
+		"CREATE EXTENSION IF NOT EXISTS pg_trgm",
+		"CREATE EXTENSION IF NOT EXISTS vector",
+		"CREATE TABLE IF NOT EXISTS users",
+		"CREATE TABLE IF NOT EXISTS user_sessions",
+		"CREATE TABLE IF NOT EXISTS password_reset_codes",
+		"CREATE TABLE IF NOT EXISTS models",
+		"CREATE TABLE IF NOT EXISTS system_settings",
+		"CREATE TABLE IF NOT EXISTS bots",
+		"CREATE TABLE IF NOT EXISTS topic_segments",
+		"CREATE TABLE IF NOT EXISTS messages",
+		"CREATE TABLE IF NOT EXISTS memories",
+		"CREATE TABLE IF NOT EXISTS memory_revisions",
+		"CREATE TABLE IF NOT EXISTS memory_blocklist",
+		"CREATE TABLE IF NOT EXISTS usage_ledger",
+		"CREATE TABLE IF NOT EXISTS sync_events",
+		"CREATE TABLE IF NOT EXISTS bg_jobs",
+		"USING hnsw (embedding vector_cosine_ops)",
+		"gin_trgm_ops",
+		"to_tsvector('simple'",
+		"uq_messages_bot_seq",
+		"uq_messages_bot_client_msg_id",
+		"idx_bg_jobs_active_dedupe",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0001_v1_schema.sql missing expected DDL fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0002BotExtractCursor(t *testing.T) {
+	raw, err := Files.ReadFile("0002_bot_extract_cursor.sql")
+	if err != nil {
+		t.Fatalf("read 0002_bot_extract_cursor.sql: %v", err)
+	}
+	if !strings.Contains(string(raw), "last_extracted_seq") {
+		t.Fatalf("expected last_extracted_seq in 0002_bot_extract_cursor.sql")
+	}
+}

@@ -1,0 +1,333 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+var (
+	ErrNotFound         = errors.New("record not found")
+	ErrDuplicateEmail   = errors.New("email already exists")
+	ErrInvalidResetCode = errors.New("invalid or expired password reset code")
+	ErrConflict         = errors.New("conflict")
+)
+
+type User struct {
+	ID           string
+	Email        string
+	PasswordHash string
+	Nickname     string
+	SignupNote   string
+	Role         protocol.UserRole
+	Status       protocol.UserStatus
+	TokenVersion int
+	ReviewedBy   *string
+	ReviewedAt   *time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+func (u User) ToDTO() protocol.UserDTO {
+	return protocol.UserDTO{
+		ID:           u.ID,
+		Email:        u.Email,
+		Nickname:     u.Nickname,
+		SignupNote:   u.SignupNote,
+		Role:         u.Role,
+		Status:       u.Status,
+		TokenVersion: u.TokenVersion,
+		ReviewedBy:   u.ReviewedBy,
+		ReviewedAt:   u.ReviewedAt,
+		CreatedAt:    u.CreatedAt,
+		UpdatedAt:    u.UpdatedAt,
+	}
+}
+
+type UserSession struct {
+	ID               string
+	UserID           string
+	RefreshTokenHash string
+	DeviceID         string
+	Platform         protocol.DevicePlatform
+	ExpiresAt        time.Time
+	RevokedAt        *time.Time
+	LastSeenAt       time.Time
+	CreatedAt        time.Time
+}
+
+type PasswordResetCode struct {
+	ID               string
+	UserID           string
+	CodeHash         string
+	CreatedByAdminID string
+	ExpiresAt        time.Time
+	UsedAt           *time.Time
+	CreatedAt        time.Time
+}
+
+type Model struct {
+	ID                    string
+	Provider              protocol.ModelProvider
+	ProviderModelID       string
+	BaseURL               *string
+	APIKeyRef             string
+	DisplayName           string
+	SupportsTools         bool
+	SupportsCaching       bool
+	ContextWindow         int
+	MaxOutputTokens       int
+	PriceInputMicros      int64
+	PriceCacheWriteMicros int64
+	PriceCacheReadMicros  int64
+	PriceOutputMicros     int64
+	IsDefault             bool
+	IsEnabled             bool
+	SortOrder             int
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+}
+
+func (m Model) ToDTO() protocol.ModelDTO {
+	return protocol.ModelDTO{
+		ID:                    m.ID,
+		Provider:              m.Provider,
+		ProviderModelID:       m.ProviderModelID,
+		DisplayName:           m.DisplayName,
+		SupportsTools:         m.SupportsTools,
+		SupportsCaching:       m.SupportsCaching,
+		ContextWindow:         m.ContextWindow,
+		MaxOutputTokens:       m.MaxOutputTokens,
+		PriceInputMicros:      m.PriceInputMicros,
+		PriceCacheWriteMicros: m.PriceCacheWriteMicros,
+		PriceCacheReadMicros:  m.PriceCacheReadMicros,
+		PriceOutputMicros:     m.PriceOutputMicros,
+		IsDefault:             m.IsDefault,
+		IsEnabled:             m.IsEnabled,
+		SortOrder:             m.SortOrder,
+		CreatedAt:             m.CreatedAt,
+		UpdatedAt:             m.UpdatedAt,
+	}
+}
+
+func (m Model) ToAdminDTO() protocol.AdminModelDTO {
+	return protocol.AdminModelDTO{
+		ModelDTO:  m.ToDTO(),
+		BaseURL:   m.BaseURL,
+		APIKeyRef: m.APIKeyRef,
+	}
+}
+
+type SettingRecord struct {
+	Key       string
+	ValueJSON []byte
+	UpdatedAt time.Time
+}
+
+type Bot struct {
+	ID                 string
+	UserID             string
+	Name               string
+	Avatar             string
+	Bio                string
+	SystemPrompt       string
+	ModelID            *string
+	AutoMemoryEnabled  bool
+	IsPinned           bool
+	IsDefault          bool
+	LastMessageSeq     int64
+	LastMessageAt      *time.Time
+	LastMessagePreview string
+	LastReadSeq        int64
+	LastExtractedSeq   int64
+	ActiveRunID        *string
+	DeletedAt          *time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+func (b Bot) ToDTO() protocol.BotDTO {
+	unread := b.LastMessageSeq - b.LastReadSeq
+	if unread < 0 {
+		unread = 0
+	}
+	return protocol.BotDTO{
+		ID:                 b.ID,
+		UserID:             b.UserID,
+		Name:               b.Name,
+		Avatar:             b.Avatar,
+		Bio:                b.Bio,
+		SystemPrompt:       b.SystemPrompt,
+		ModelID:            b.ModelID,
+		AutoMemoryEnabled:  b.AutoMemoryEnabled,
+		IsPinned:           b.IsPinned,
+		IsDefault:          b.IsDefault,
+		LastMessageSeq:     b.LastMessageSeq,
+		LastMessageAt:      b.LastMessageAt,
+		LastMessagePreview: b.LastMessagePreview,
+		LastReadSeq:        b.LastReadSeq,
+		UnreadCount:        unread,
+		ActiveRunID:        b.ActiveRunID,
+		CreatedAt:          b.CreatedAt,
+		UpdatedAt:          b.UpdatedAt,
+	}
+}
+
+type UsageEntry struct {
+	ID               string
+	UserID           string
+	BotID            *string
+	MessageID        *string
+	JobID            *string
+	CallType         protocol.UsageCallType
+	ModelID          *string
+	Provider         string
+	ModelName        string
+	InputTokens      int64
+	CacheWriteTokens int64
+	CacheReadTokens  int64
+	OutputTokens     int64
+	CostUSDMicros    int64
+	CreatedAt        time.Time
+}
+
+type UsageQueryFilter struct {
+	UserID    *string
+	BotID     *string
+	ModelID   *string
+	CallTypes []protocol.UsageCallType
+	From      *time.Time
+	To        *time.Time
+}
+
+type SyncEvent struct {
+	ChangeSeq  int64
+	UserID     string
+	EntityType protocol.SyncEntityType
+	EntityID   string
+	Op         protocol.SyncOp
+	Payload    []byte
+	CreatedAt  time.Time
+}
+
+// DefaultFairyBotPrompt is the initial system prompt for the auto-provisioned default assistant Fairy.
+const DefaultFairyBotPrompt = "You are Fairy, a warm, concise, and capable personal AI assistant."
+
+// Store defines the persistence boundary shared across Phase 1 and Phase 2 services.
+type Store interface {
+	InTx(ctx context.Context, fn func(ctx context.Context, tx Store) error) error
+
+	// Users
+	CreateUser(ctx context.Context, u User) (User, error)
+	GetUserByID(ctx context.Context, id string) (User, error)
+	GetUserByEmail(ctx context.Context, email string) (User, error)
+	ListUsers(ctx context.Context, statusFilter string) ([]User, error)
+	UpdateUserStatus(ctx context.Context, userID string, status protocol.UserStatus, reviewedBy *string, reviewedAt *time.Time, bumpTokenVersion bool) (User, error)
+	UpdateUserPasswordAndBumpTokenVersion(ctx context.Context, userID, passwordHash string) (User, error)
+	BumpUserTokenVersion(ctx context.Context, userID string) (User, error)
+
+	// Sessions
+	CreateSession(ctx context.Context, s UserSession) (UserSession, error)
+	GetSessionByRefreshHash(ctx context.Context, refreshTokenHash string) (UserSession, error)
+	RevokeSessionByID(ctx context.Context, sessionID string) error
+	RevokeSessionByRefreshHash(ctx context.Context, refreshTokenHash string) error
+	RevokeAllUserSessions(ctx context.Context, userID string) error
+
+	// Password reset codes
+	CreatePasswordResetCode(ctx context.Context, rc PasswordResetCode) (PasswordResetCode, error)
+	ConsumePasswordResetCode(ctx context.Context, userID, codeHash string, now time.Time) (PasswordResetCode, error)
+
+	// Models
+	CreateModel(ctx context.Context, m Model) (Model, error)
+	GetModelByID(ctx context.Context, id string) (Model, error)
+	GetDefaultModel(ctx context.Context) (*Model, error)
+	ListModels(ctx context.Context, enabledOnly bool) ([]Model, error)
+	UpdateModel(ctx context.Context, m Model) (Model, error)
+	DeleteModel(ctx context.Context, id string) error
+
+	// System settings
+	GetSetting(ctx context.Context, key string) (SettingRecord, bool, error)
+	SetSetting(ctx context.Context, key string, valueJSON []byte) (SettingRecord, error)
+	ListSettings(ctx context.Context) (map[string]SettingRecord, error)
+
+	// Bots
+	CreateBot(ctx context.Context, b Bot) (Bot, error)
+	EnsureDefaultBot(ctx context.Context, userID string, defaultModelID *string) (Bot, bool, error)
+	GetBotByID(ctx context.Context, userID, botID string) (Bot, error)
+	GetBotByIDAnyStatus(ctx context.Context, userID, botID string) (Bot, error)
+	ListBots(ctx context.Context, userID, searchQuery string) ([]Bot, error)
+	UpdateBot(ctx context.Context, b Bot) (Bot, error)
+	DeleteBotIsolated(ctx context.Context, userID, botID string) error
+	MarkBotRead(ctx context.Context, userID, botID string, lastReadSeq int64) (Bot, error)
+
+	// Usage ledger
+	InsertUsageEntry(ctx context.Context, entry UsageEntry) (UsageEntry, error)
+	ListUsageEntries(ctx context.Context, filter UsageQueryFilter) ([]UsageEntry, error)
+
+	// Bot runtime metadata updates
+	UpdateBotActiveRun(ctx context.Context, userID, botID string, activeRunID *string) error
+	GetBotByActiveRunID(ctx context.Context, runID string) (Bot, error)
+	UpdateBotLastMessage(ctx context.Context, userID, botID string, seq int64, at *time.Time, preview string) error
+	UpdateBotExtractCursor(ctx context.Context, userID, botID string, lastExtractedSeq int64) error
+
+	// Messages
+	CreateMessage(ctx context.Context, msg Message) (Message, error)
+	GetMessageByClientID(ctx context.Context, userID, botID, clientMsgID string) (Message, error)
+	GetMessageByID(ctx context.Context, userID, botID, msgID string) (Message, error)
+	GetMessageByIDForUser(ctx context.Context, userID, msgID string) (Message, error)
+	UpdateMessage(ctx context.Context, msg Message) (Message, error)
+	DeleteMessage(ctx context.Context, userID, botID, msgID string) error
+	GetLatestMessage(ctx context.Context, userID, botID string) (Message, error)
+	GetLatestAssistantMessage(ctx context.Context, userID, botID string) (Message, error)
+	ListMessages(ctx context.Context, filter MessageListFilter) ([]Message, bool, bool, error)
+	ListMessagesBySeqRange(ctx context.Context, userID, botID string, startSeq, endSeq int64) ([]Message, error)
+	ListRecentMessagesInSegment(ctx context.Context, userID, botID, segmentID string, limit int) ([]Message, error)
+	SearchMessages(ctx context.Context, userID string, botID *string, query string, limit int) ([]MessageSearchHit, error)
+
+	// Topic segments
+	CreateTopicSegment(ctx context.Context, seg TopicSegment) (TopicSegment, error)
+	GetOpenTopicSegment(ctx context.Context, userID, botID string) (*TopicSegment, error)
+	GetTopicSegmentByID(ctx context.Context, userID, segmentID string) (TopicSegment, error)
+	UpdateTopicSegment(ctx context.Context, seg TopicSegment) (TopicSegment, error)
+	ListClosedTopicSegments(ctx context.Context, userID, botID string, limit int) ([]TopicSegment, error)
+	SearchTopicSegmentsHybrid(ctx context.Context, userID, botID, query string, queryVec []float32, topK int) ([]ScoredTopicSegment, error)
+
+	// Memories
+	AcquireMemoryScopeLock(ctx context.Context, userID string, botID *string) error
+	CreateMemory(ctx context.Context, mem Memory) (Memory, error)
+	GetMemoryByID(ctx context.Context, userID, memoryID string) (Memory, error)
+	ListMemories(ctx context.Context, filter MemoryFilter) ([]Memory, error)
+	UpdateMemoryOptimistic(ctx context.Context, mem Memory, expectedVersion int) (Memory, error)
+	UpdateMemoryForce(ctx context.Context, mem Memory) (Memory, error)
+	SearchColdMemoriesHybrid(ctx context.Context, userID string, botID *string, query string, queryVec []float32, now time.Time, topK int) ([]ScoredMemory, error)
+	SweepExpiredMemories(ctx context.Context, now time.Time) (int64, error)
+
+	// Memory revisions
+	CreateMemoryRevision(ctx context.Context, rev MemoryRevision) (MemoryRevision, error)
+	GetMemoryRevisionByID(ctx context.Context, userID, revisionID string) (MemoryRevision, error)
+	ListMemoryRevisions(ctx context.Context, userID string, botID *string, limit int) ([]MemoryRevision, error)
+	ListMemoryRevisionsByTriggerMessage(ctx context.Context, userID, triggerMessageID string) ([]MemoryRevision, error)
+	MarkRevisionReverted(ctx context.Context, userID, revisionID, revertedByRevisionID string) error
+
+	// Memory blocklist
+	CreateBlocklistItem(ctx context.Context, item MemoryBlocklistItem) (MemoryBlocklistItem, error)
+	GetBlocklistItemByID(ctx context.Context, userID, itemID string) (MemoryBlocklistItem, error)
+	ListBlocklistItems(ctx context.Context, userID string, botID *string, activeOnly bool) ([]MemoryBlocklistItem, error)
+	ListBlocklistItemsStrict(ctx context.Context, userID string, botID *string, activeOnly bool) ([]MemoryBlocklistItem, error)
+	SetBlocklistItemActive(ctx context.Context, userID, itemID string, active bool) (MemoryBlocklistItem, error)
+
+	// Sync events
+	AppendSyncEvent(ctx context.Context, evt SyncEvent) (int64, error)
+	GetLatestSyncSeq(ctx context.Context, userID string) (int64, error)
+	GetOldestSyncSeq(ctx context.Context, userID string) (int64, error)
+	ListSyncEvents(ctx context.Context, userID string, sinceSeq int64, limit int) ([]SyncEvent, bool, error)
+
+	// Background jobs (PG SKIP LOCKED queue)
+	EnqueueJob(ctx context.Context, job BGJob) (BGJob, error)
+	ClaimNextJob(ctx context.Context, now time.Time) (*BGJob, error)
+	CompleteJob(ctx context.Context, jobID string) error
+	FailJob(ctx context.Context, jobID string, errMsg string, retryAfter *time.Time) error
+	ListJobs(ctx context.Context, statusFilter BGJobStatus) ([]BGJob, error)
+}

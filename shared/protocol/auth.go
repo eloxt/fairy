@@ -1,0 +1,106 @@
+package protocol
+
+import "time"
+
+type UserRole string
+
+const (
+	RoleOwner UserRole = "owner"
+	RoleAdmin UserRole = "admin"
+	RoleUser  UserRole = "user"
+)
+
+func (r UserRole) IsAdmin() bool {
+	return r == RoleOwner || r == RoleAdmin
+}
+
+type UserStatus string
+
+const (
+	UserStatusPending  UserStatus = "pending"
+	UserStatusActive   UserStatus = "active"
+	UserStatusRejected UserStatus = "rejected"
+	UserStatusDisabled UserStatus = "disabled"
+)
+
+type DevicePlatform string
+
+const (
+	PlatformMacOS   DevicePlatform = "macos"
+	PlatformWindows DevicePlatform = "windows"
+	PlatformLinux   DevicePlatform = "linux"
+	PlatformIOS     DevicePlatform = "ios"
+	PlatformAndroid DevicePlatform = "android"
+	PlatformWeb     DevicePlatform = "web"
+	PlatformUnknown DevicePlatform = "unknown"
+)
+
+func NormalizePlatform(p DevicePlatform) DevicePlatform {
+	switch p {
+	case PlatformMacOS, PlatformWindows, PlatformLinux, PlatformIOS, PlatformAndroid, PlatformWeb:
+		return p
+	default:
+		return PlatformUnknown
+	}
+}
+
+type UserDTO struct {
+	ID           string     `json:"id"`
+	Email        string     `json:"email"`
+	Nickname     string     `json:"nickname"`
+	SignupNote   string     `json:"signup_note,omitempty"`
+	Role         UserRole   `json:"role"`
+	Status       UserStatus `json:"status"`
+	TokenVersion int        `json:"token_version"`
+	ReviewedBy   *string    `json:"reviewed_by,omitempty"`
+	ReviewedAt   *time.Time `json:"reviewed_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
+type RegisterRequest struct {
+	Email      string `json:"email"`
+	Password   string `json:"password"`
+	Nickname   string `json:"nickname"`
+	SignupNote string `json:"signup_note,omitempty"`
+}
+
+type RegisterResponse struct {
+	User UserDTO `json:"user"`
+}
+
+type LoginRequest struct {
+	Email    string         `json:"email"`
+	Password string         `json:"password"`
+	DeviceID string         `json:"device_id,omitempty"`
+	Platform DevicePlatform `json:"platform,omitempty"`
+}
+
+type AuthTokenResponse struct {
+	AccessToken      string    `json:"access_token"`
+	AccessExpiresAt  time.Time `json:"access_expires_at"`
+	RefreshToken     string    `json:"refresh_token"`
+	RefreshExpiresAt time.Time `json:"refresh_expires_at"`
+	User             UserDTO   `json:"user"`
+}
+
+type RefreshRequest struct {
+	RefreshToken string         `json:"refresh_token"`
+	DeviceID     string         `json:"device_id,omitempty"`
+	Platform     DevicePlatform `json:"platform,omitempty"`
+}
+
+type LogoutRequest struct {
+	RefreshToken string `json:"refresh_token,omitempty"`
+	AllDevices   bool   `json:"all_devices,omitempty"`
+}
+
+type ResetPasswordRequest struct {
+	Email       string `json:"email"`
+	Code        string `json:"code"`
+	NewPassword string `json:"new_password"`
+}
+
+type MeResponse struct {
+	User UserDTO `json:"user"`
+}

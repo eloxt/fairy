@@ -1,0 +1,561 @@
+package store_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/server/internal/store"
+	"github.com/eloxt/fairy/server/migrations"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func makeUnitVector(dim int, firstVal float32) []float32 {
+	v := make([]float32, dim)
+	v[0] = firstVal
+	return v
+}
+
+func TestPostgresStore_Integration(t *testing.T) {
+	dsn := os.Getenv("FAIRY_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("FAIRY_TEST_DATABASE_URL not set; skipping real PostgreSQL integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	// 1. Migrations must run cleanly and idempotently (0001 + 0002)
+	if err := migrations.Run(ctx, pool); err != nil {
+		t.Fatalf("migrations.Run 1: %v", err)
+	}
+	if err := migrations.Run(ctx, pool); err != nil {
+		t.Fatalf("migrations.Run 2 (idempotent): %v", err)
+	}
+
+	st := store.NewPostgresStore(pool)
+
+	// Create unique test user
+	email := "pgit-" + uuid.NewString() + "@fairy.test"
+	user, err := st.CreateUser(ctx, store.User{
+		Email:        email,
+		PasswordHash: "hashed-pw",
+		Nickname:     "PG Tester",
+		Role:         protocol.RoleUser,
+		Status:       protocol.UserStatusActive,
+		TokenVersion: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// 2. Concurrent EnsureDefaultBot inside parallel transactions (must not hit SQLSTATE 25P02)
+	const workers = 6
+	botIDs := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			err := st.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
+				b, _, e := tx.EnsureDefaultBot(txCtx, user.ID, nil)
+				if e != nil {
+					return e
+				}
+				botIDs[idx] = b.ID
+				return nil
+			})
+			errs[idx] = err
+		}(i)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("concurrent EnsureDefaultBot worker %d failed: %v", i, e)
+		}
+		if botIDs[i] == "" || botIDs[i] != botIDs[0] {
+			t.Fatalf("concurrent EnsureDefaultBot returned mismatched IDs: %v", botIDs)
+		}
+	}
+	defaultBotID := botIDs[0]
+	bots, err := st.ListBots(ctx, user.ID, "")
+	if err != nil || len(bots) != 1 {
+		t.Fatalf("expected 1 default bot after concurrent EnsureDefaultBot, got len=%d err=%v", len(bots), err)
+	}
+
+	// 3. Transactional message creation + UUID active_run_id + rollback leaves zero orphans (P0-1)
+	rollbackErr := errors.New("intentional rollback")
+	badRunID := uuid.NewString()
+	err = st.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
+		if _, e := tx.CreateMessage(txCtx, store.Message{
+			BotID:   defaultBotID,
+			UserID:  user.ID,
+			Role:    protocol.MessageRoleUser,
+			Content: "should roll back",
+			Status:  protocol.MessageStatusCompleted,
+		}); e != nil {
+			return e
+		}
+		if e := tx.UpdateBotActiveRun(txCtx, user.ID, defaultBotID, &badRunID); e != nil {
+			return e
+		}
+		return rollbackErr
+	})
+	if !errors.Is(err, rollbackErr) {
+		t.Fatalf("expected intentional rollback error, got %v", err)
+	}
+	msgsAfterRollback, _, _, err := st.ListMessages(ctx, store.MessageListFilter{
+		UserID: user.ID,
+		BotID:  defaultBotID,
+		Limit:  20,
+	})
+	if err != nil || len(msgsAfterRollback) != 0 {
+		t.Fatalf("expected 0 orphan messages after rollback, got %d err=%v", len(msgsAfterRollback), err)
+	}
+	if _, err := st.GetBotByActiveRunID(ctx, "not-a-valid-uuid"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetBotByActiveRunID with invalid UUID should return ErrNotFound, got %v", err)
+	}
+
+	// Commit valid UUID active_run_id and verify lookup
+	activeRunID := uuid.NewString()
+	if err := st.UpdateBotActiveRun(ctx, user.ID, defaultBotID, &activeRunID); err != nil {
+		t.Fatalf("UpdateBotActiveRun: %v", err)
+	}
+	foundBot, err := st.GetBotByActiveRunID(ctx, activeRunID)
+	if err != nil || foundBot.ID != defaultBotID {
+		t.Fatalf("GetBotByActiveRunID mismatch: bot=%+v err=%v", foundBot, err)
+	}
+	_ = st.UpdateBotActiveRun(ctx, user.ID, defaultBotID, nil)
+
+	// 4. ListMessages accurate hasMoreBefore / hasMoreAfter + SearchMessages JSONB (P1-12)
+	var createdMsgs []store.Message
+	for i := 1; i <= 5; i++ {
+		content := "regular message"
+		if i == 3 {
+			content = "unique_jsonb_search_token_xyz"
+		}
+		m, err := st.CreateMessage(ctx, store.Message{
+			BotID:   defaultBotID,
+			UserID:  user.ID,
+			Role:    protocol.MessageRoleUser,
+			Content: content,
+			Status:  protocol.MessageStatusCompleted,
+		})
+		if err != nil {
+			t.Fatalf("CreateMessage %d: %v", i, err)
+		}
+		createdMsgs = append(createdMsgs, m)
+	}
+	// Attach RecallMeta & MemoryEvents JSONB to message 3
+	msg3 := createdMsgs[2]
+	msg3.RecallMeta = &protocol.RecallMetaDTO{
+		Summary:         "Recalled 1 cold memory",
+		ColdMemoryCount: 1,
+		QuotePairAdded:  true,
+	}
+	msg3.MemoryEvents = []protocol.MemoryEventDTO{{
+		Action:     protocol.MemoryActionCreate,
+		Scope:      protocol.MemoryScopeBot,
+		RevisionID: uuid.NewString(),
+		Summary:    "Saved 1 preference",
+		CanRevert:  true,
+	}}
+	if _, err := st.UpdateMessage(ctx, msg3); err != nil {
+		t.Fatalf("UpdateMessage JSONB: %v", err)
+	}
+
+	afterSeq := createdMsgs[1].Seq // seq 2 -> returns seq 3, 4
+	pageAfter, hasBefore, hasAfter, err := st.ListMessages(ctx, store.MessageListFilter{
+		UserID:   user.ID,
+		BotID:    defaultBotID,
+		AfterSeq: &afterSeq,
+		Limit:    2,
+	})
+	if err != nil || len(pageAfter) != 2 || !hasBefore || !hasAfter {
+		t.Fatalf("ListMessages(AfterSeq=2, Limit=2) = len %d hasBefore=%v hasAfter=%v err=%v (want 2, true, true)",
+			len(pageAfter), hasBefore, hasAfter, err)
+	}
+
+	beforeSeq := createdMsgs[3].Seq // seq 4 -> returns seq 2, 3
+	pageBefore, hasBefore, hasAfter, err := st.ListMessages(ctx, store.MessageListFilter{
+		UserID:    user.ID,
+		BotID:     defaultBotID,
+		BeforeSeq: &beforeSeq,
+		Limit:     2,
+	})
+	if err != nil || len(pageBefore) != 2 || !hasBefore || !hasAfter {
+		t.Fatalf("ListMessages(BeforeSeq=4, Limit=2) = len %d hasBefore=%v hasAfter=%v err=%v (want 2, true, true)",
+			len(pageBefore), hasBefore, hasAfter, err)
+	}
+
+	hits, err := st.SearchMessages(ctx, user.ID, &defaultBotID, "unique_jsonb_search_token_xyz", 10)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("SearchMessages failed: len=%d err=%v", len(hits), err)
+	}
+	if hits[0].Message.RecallMeta == nil || hits[0].Message.RecallMeta.Summary != "Recalled 1 cold memory" {
+		t.Fatalf("SearchMessages did not unmarshal RecallMeta JSONB: %+v", hits[0].Message.RecallMeta)
+	}
+	if len(hits[0].Message.MemoryEvents) != 1 || hits[0].Message.MemoryEvents[0].Summary != "Saved 1 preference" {
+		t.Fatalf("SearchMessages did not unmarshal MemoryEvents JSONB: %+v", hits[0].Message.MemoryEvents)
+	}
+
+	// 5. Hybrid RRF < 0.8 cosine distance threshold for topic_segments and cold memories (P1-3)
+	segClose, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID:       defaultBotID,
+		UserID:      user.ID,
+		StartSeq:    1,
+		EndSeq:      2,
+		Summary:     "Close vector segment alpha",
+		KeyEntities: []string{"alpha"},
+		Embedding:   makeUnitVector(1536, 1.0), // cosine distance = 0.0 < 0.8
+		Status:      store.TopicSegmentClosed,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment close: %v", err)
+	}
+	segFar, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID:       defaultBotID,
+		UserID:      user.ID,
+		StartSeq:    3,
+		EndSeq:      4,
+		Summary:     "Far vector segment omega",
+		KeyEntities: []string{"omega"},
+		Embedding:   makeUnitVector(1536, -1.0), // cosine distance = 2.0 >= 0.8
+		Status:      store.TopicSegmentClosed,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment far: %v", err)
+	}
+	segHits, err := st.SearchTopicSegmentsHybrid(ctx, user.ID, defaultBotID, "zzz_unmatched_fts_term", makeUnitVector(1536, 1.0), 5)
+	if err != nil {
+		t.Fatalf("SearchTopicSegmentsHybrid: %v", err)
+	}
+	var sawSegClose, sawSegFar bool
+	for _, h := range segHits {
+		if h.Segment.ID == segClose.ID {
+			sawSegClose = true
+		}
+		if h.Segment.ID == segFar.ID {
+			sawSegFar = true
+		}
+	}
+	if !sawSegClose || sawSegFar {
+		t.Fatalf("SearchTopicSegmentsHybrid cosine < 0.8 threshold failed: sawClose=%v sawFar=%v hits=%+v", sawSegClose, sawSegFar, segHits)
+	}
+
+	memClose, err := st.CreateMemory(ctx, store.Memory{
+		UserID:        user.ID,
+		BotID:         &defaultBotID,
+		Tier:          protocol.MemoryTierCold,
+		Status:        protocol.MemoryStatusActive,
+		Content:       "Close cold memory alpha",
+		Source:        protocol.MemorySourceAuto,
+		Version:       1,
+		ContentHash:   "hash-close-" + uuid.NewString(),
+		TokenEstimate: 6,
+		Embedding:     makeUnitVector(1536, 1.0),
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory close: %v", err)
+	}
+	memFar, err := st.CreateMemory(ctx, store.Memory{
+		UserID:        user.ID,
+		BotID:         &defaultBotID,
+		Tier:          protocol.MemoryTierCold,
+		Status:        protocol.MemoryStatusActive,
+		Content:       "Far cold memory omega",
+		Source:        protocol.MemorySourceAuto,
+		Version:       1,
+		ContentHash:   "hash-far-" + uuid.NewString(),
+		TokenEstimate: 6,
+		Embedding:     makeUnitVector(1536, -1.0),
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory far: %v", err)
+	}
+	memHits, err := st.SearchColdMemoriesHybrid(ctx, user.ID, &defaultBotID, "zzz_unmatched_fts_term", makeUnitVector(1536, 1.0), time.Now().UTC(), 5)
+	if err != nil {
+		t.Fatalf("SearchColdMemoriesHybrid: %v", err)
+	}
+	var sawMemClose, sawMemFar bool
+	for _, h := range memHits {
+		if h.Memory.ID == memClose.ID {
+			sawMemClose = true
+		}
+		if h.Memory.ID == memFar.ID {
+			sawMemFar = true
+		}
+	}
+	if !sawMemClose || sawMemFar {
+		t.Fatalf("SearchColdMemoriesHybrid cosine < 0.8 threshold failed: sawClose=%v sawFar=%v hits=%+v", sawMemClose, sawMemFar, memHits)
+	}
+
+	// 6. Strict vs Combined Blocklist queries (P1-8)
+	_, err = st.CreateBlocklistItem(ctx, store.MemoryBlocklistItem{
+		UserID:             user.ID,
+		BotID:              nil,
+		IntentText:         "global caffeine",
+		NormalizedKeywords: []string{"caffeine"},
+		IsActive:           true,
+	})
+	if err != nil {
+		t.Fatalf("CreateBlocklistItem global: %v", err)
+	}
+	_, err = st.CreateBlocklistItem(ctx, store.MemoryBlocklistItem{
+		UserID:             user.ID,
+		BotID:              &defaultBotID,
+		IntentText:         "bot docker",
+		NormalizedKeywords: []string{"docker"},
+		IsActive:           true,
+	})
+	if err != nil {
+		t.Fatalf("CreateBlocklistItem bot: %v", err)
+	}
+	strictBotBL, err := st.ListBlocklistItemsStrict(ctx, user.ID, &defaultBotID, true)
+	if err != nil || len(strictBotBL) != 1 || strictBotBL[0].BotID == nil {
+		t.Fatalf("ListBlocklistItemsStrict(bot) failed: len=%d items=%+v err=%v", len(strictBotBL), strictBotBL, err)
+	}
+	strictGlobalBL, err := st.ListBlocklistItemsStrict(ctx, user.ID, nil, true)
+	if err != nil || len(strictGlobalBL) != 1 || strictGlobalBL[0].BotID != nil {
+		t.Fatalf("ListBlocklistItemsStrict(global) failed: len=%d items=%+v err=%v", len(strictGlobalBL), strictGlobalBL, err)
+	}
+	combinedBL, err := st.ListBlocklistItems(ctx, user.ID, &defaultBotID, true)
+	if err != nil || len(combinedBL) != 2 {
+		t.Fatalf("ListBlocklistItems(combined) expected 2, got %d err=%v", len(combinedBL), err)
+	}
+
+	// 7. UpdateBotExtractCursor persistence (P1-6)
+	if err := st.UpdateBotExtractCursor(ctx, user.ID, defaultBotID, 42); err != nil {
+		t.Fatalf("UpdateBotExtractCursor: %v", err)
+	}
+	cursorBot, err := st.GetBotByID(ctx, user.ID, defaultBotID)
+	if err != nil || cursorBot.LastExtractedSeq != 42 {
+		t.Fatalf("expected LastExtractedSeq=42, got %d err=%v", cursorBot.LastExtractedSeq, err)
+	}
+
+	// 8. DeleteBotIsolated cleans bot memory_revisions while preserving global revisions (P2-6)
+	customBot, err := st.CreateBot(ctx, store.Bot{
+		UserID: user.ID,
+		Name:   "DisposableBot",
+	})
+	if err != nil {
+		t.Fatalf("CreateBot custom: %v", err)
+	}
+	if _, err := st.CreateMemoryRevision(ctx, store.MemoryRevision{
+		UserID: user.ID,
+		BotID:  nil,
+		Action: protocol.MemoryActionCreate,
+		Actor:  protocol.MemoryActorUser,
+	}); err != nil {
+		t.Fatalf("CreateMemoryRevision global: %v", err)
+	}
+	if _, err := st.CreateMemoryRevision(ctx, store.MemoryRevision{
+		UserID: user.ID,
+		BotID:  &customBot.ID,
+		Action: protocol.MemoryActionCreate,
+		Actor:  protocol.MemoryActorUser,
+	}); err != nil {
+		t.Fatalf("CreateMemoryRevision bot: %v", err)
+	}
+	if err := st.DeleteBotIsolated(ctx, user.ID, customBot.ID); err != nil {
+		t.Fatalf("DeleteBotIsolated: %v", err)
+	}
+	botRevs, err := st.ListMemoryRevisions(ctx, user.ID, &customBot.ID, 20)
+	if err != nil || len(botRevs) != 0 {
+		t.Fatalf("expected 0 bot memory_revisions after DeleteBotIsolated, got %d err=%v", len(botRevs), err)
+	}
+	globalRevs, err := st.ListMemoryRevisions(ctx, user.ID, nil, 20)
+	if err != nil || len(globalRevs) == 0 {
+		t.Fatalf("expected global memory_revisions preserved, got %d err=%v", len(globalRevs), err)
+	}
+
+	// 9. ListModels(enabledOnly=true) & GetDefaultModel exclude provider='embedding' (PM #5)
+	embModel, err := st.CreateModel(ctx, store.Model{
+		Provider:        protocol.ProviderEmbedding,
+		ProviderModelID: "legacy-pg-emb-" + uuid.NewString(),
+		DisplayName:     "Legacy PG Emb",
+		ContextWindow:   8192,
+		MaxOutputTokens: 1024,
+		IsEnabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel embedding: %v", err)
+	}
+	chatModel, err := st.CreateModel(ctx, store.Model{
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-pg-test-" + uuid.NewString(),
+		DisplayName:     "Claude PG Test",
+		ContextWindow:   200000,
+		MaxOutputTokens: 4096,
+		IsDefault:       true,
+		IsEnabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel chat: %v", err)
+	}
+	enabledModels, err := st.ListModels(ctx, true)
+	if err != nil {
+		t.Fatalf("ListModels(true): %v", err)
+	}
+	for _, m := range enabledModels {
+		if m.ID == embModel.ID || m.Provider == protocol.ProviderEmbedding {
+			t.Fatalf("ListModels(enabledOnly=true) must exclude provider=embedding, got %+v", m)
+		}
+	}
+	defModel, err := st.GetDefaultModel(ctx)
+	if err != nil || defModel == nil || defModel.Provider == protocol.ProviderEmbedding {
+		t.Fatalf("GetDefaultModel must return chat model, got %+v err=%v", defModel, err)
+	}
+	_ = chatModel
+
+	// 10. bg_jobs dedupe + SKIP LOCKED ClaimNextJob + CompleteJob
+	dedupeKey := "pg-it-job-" + uuid.NewString()
+	now := time.Now().UTC()
+	j1, err := st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindTTLSweep,
+		DedupeKey: dedupeKey,
+		Payload:   json.RawMessage(`{}`),
+		RunAfter:  now.Add(-time.Second),
+	})
+	if err != nil {
+		t.Fatalf("EnqueueJob 1: %v", err)
+	}
+	j2, err := st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindTTLSweep,
+		DedupeKey: dedupeKey,
+		Payload:   json.RawMessage(`{}`),
+		RunAfter:  now.Add(-time.Second),
+	})
+	if err != nil || j2.ID != j1.ID {
+		t.Fatalf("EnqueueJob dedupe failed: j1=%s j2=%s err=%v", j1.ID, j2.ID, err)
+	}
+	claimed, err := st.ClaimNextJob(ctx, now)
+	if err != nil || claimed == nil || claimed.ID != j1.ID {
+		t.Fatalf("ClaimNextJob failed: claimed=%+v err=%v", claimed, err)
+	}
+	if err := st.CompleteJob(ctx, claimed.ID); err != nil {
+		t.Fatalf("CompleteJob: %v", err)
+	}
+}
+
+func TestRedisRealtime_Integration(t *testing.T) {
+	redisURL := os.Getenv("FAIRY_TEST_REDIS_URL")
+	if redisURL == "" {
+		t.Skip("FAIRY_TEST_REDIS_URL not set; skipping real Redis integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	client, err := realtime.NewRedisClient(redisURL)
+	if err != nil {
+		t.Fatalf("NewRedisClient: %v", err)
+	}
+	defer client.Close()
+
+	bus := realtime.NewRedisBus(client)
+	cache := realtime.NewRedisStateCache(client)
+
+	// 1. Pub/Sub delivery
+	chName := "fairy:test:ch:" + uuid.NewString()
+	sub, err := bus.Subscribe(ctx, chName)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Close()
+
+	if err := bus.Publish(ctx, chName, []byte("hello-redis")); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	select {
+	case msg := <-sub.Messages():
+		if string(msg) != "hello-redis" {
+			t.Fatalf("unexpected pubsub payload: %q", string(msg))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for Redis Pub/Sub message")
+	}
+
+	// 2. AuthState cache
+	uid := uuid.NewString()
+	if err := cache.SetAuthState(ctx, realtime.AuthState{UserID: uid, Role: protocol.RoleUser, Status: protocol.UserStatusActive, TokenVersion: 3}, time.Minute); err != nil {
+		t.Fatalf("SetAuthState: %v", err)
+	}
+	as, ok, err := cache.GetAuthState(ctx, uid)
+	if err != nil || !ok || as == nil || as.Status != protocol.UserStatusActive || as.TokenVersion != 3 {
+		t.Fatalf("GetAuthState mismatch: as=%+v ok=%v err=%v", as, ok, err)
+	}
+
+	// 3. BotRunLock single-flight
+	botID := uuid.NewString()
+	runID := uuid.NewString()
+	acquired, err := cache.AcquireBotRunLock(ctx, botID, runID, time.Minute)
+	if err != nil || !acquired {
+		t.Fatalf("TryAcquireBotRunLock 1: acquired=%v err=%v", acquired, err)
+	}
+	acquired2, err := cache.AcquireBotRunLock(ctx, botID, uuid.NewString(), time.Minute)
+	if err != nil || acquired2 {
+		t.Fatalf("TryAcquireBotRunLock 2 must fail while locked: acquired=%v err=%v", acquired2, err)
+	}
+	if err := cache.ReleaseBotRunLock(ctx, botID, runID); err != nil {
+		t.Fatalf("ReleaseBotRunLock: %v", err)
+	}
+
+	// 4. RateLimit counter
+	rlKey := "rl:" + uuid.NewString()
+	for i := 1; i <= 3; i++ {
+		allowed, _, err := cache.AllowRateLimit(ctx, rlKey, 2, time.Minute)
+		if err != nil {
+			t.Fatalf("AllowRateLimit %d: %v", i, err)
+		}
+		if i <= 2 && !allowed {
+			t.Fatalf("attempt %d should be allowed", i)
+		}
+		if i == 3 && allowed {
+			t.Fatalf("attempt 3 should be rate limited")
+		}
+	}
+
+	// 5. Cross-instance RunMeta & BufferedRunEvent replay with afterID (P1-7)
+	meta := realtime.RunMeta{
+		RunID:    runID,
+		UserID:   uid,
+		BotID:    botID,
+		Finished: false,
+	}
+	if err := cache.SetRunMeta(ctx, meta, time.Minute); err != nil {
+		t.Fatalf("SetRunMeta: %v", err)
+	}
+	gotMeta, ok, err := cache.GetRunMeta(ctx, runID)
+	if err != nil || !ok || gotMeta.UserID != uid || gotMeta.BotID != botID {
+		t.Fatalf("GetRunMeta mismatch: meta=%+v ok=%v err=%v", gotMeta, ok, err)
+	}
+	for i := int64(1); i <= 3; i++ {
+		if err := cache.AppendRunEvent(ctx, runID, realtime.BufferedRunEvent{
+			ID:    i,
+			Event: string(protocol.SSEEventDelta),
+			Data:  map[string]any{"seq": i},
+		}, time.Minute); err != nil {
+			t.Fatalf("AppendRunEvent %d: %v", i, err)
+		}
+	}
+	replayed, err := cache.ListRunEvents(ctx, runID, 1)
+	if err != nil || len(replayed) != 2 || replayed[0].ID != 2 || replayed[1].ID != 3 {
+		t.Fatalf("ListRunEvents(afterID=1) mismatch: %+v err=%v", replayed, err)
+	}
+}

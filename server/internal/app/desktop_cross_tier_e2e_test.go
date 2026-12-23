@@ -1,0 +1,241 @@
+package app_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func newDesktopStateForServer(t *testing.T, baseURL, deviceID string) *model.AppState {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), deviceID+".db")
+	localStore, err := model.OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(baseURL, deviceID, secrets, nil)
+	state := model.NewAppState(localStore, client, secrets)
+	t.Cleanup(func() {
+		state.Shutdown()
+		_ = localStore.Close()
+	})
+	return state
+}
+
+// TestCrossTier_DesktopModelAgainstRealServer verifies real wire contracts between
+// desktop/model (Client + AppState + LocalStore) and server/internal/app (httptest.Server)
+// without mocking the HTTP layer:
+// 1. POST /v1/memories (CreateMemoryResponse with RedactedSecrets & SoftLengthWarn)
+// 2. POST /v1/bots/{id}/messages/{msg_id}/retry (failed turn -> retry without duplicate user msg)
+// 3. GET/PUT /v1/admin/embedding-config (encrypted key, mask, empty-key preservation)
+// 4. rejected -> active restore + ERR_EMAIL_EXISTS + ERR_ACCOUNT_REJECTED login gate
+func TestCrossTier_DesktopModelAgainstRealServer(t *testing.T) {
+	fp := llm.NewFakeProvider(
+		// Step 1: initial send fails -> marks user message retryable
+		llm.FakeStreamStep{Err: errors.New("upstream transient 502")},
+		// Step 2: retry succeeds
+		llm.FakeStreamStep{
+			Chunks: []string{"Cross-tier ", "retry succeeded!"},
+			Usage:  llm.TokenUsage{InputTokens: 32, OutputTokens: 10},
+		},
+	)
+	env, _, _, _ := newPhase2TestEnv(t, fp, nil)
+	ctx := context.Background()
+
+	// --- Owner Desktop Client logs into real server ---
+	ownerDesktop := newDesktopStateForServer(t, env.server.URL, "desktop-owner")
+	if err := ownerDesktop.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("ownerDesktop.Login: %v", err)
+	}
+	if ownerDesktop.Gate.Peek() != model.GateReady {
+		t.Fatalf("expected GateReady for owner, got %s", ownerDesktop.Gate.Peek())
+	}
+	bots := ownerDesktop.Bots.Peek()
+	if len(bots) == 0 {
+		t.Fatalf("expected owner default bot after BootstrapAndSync")
+	}
+	botID := bots[0].ID
+
+	// --- Contract 1: POST /v1/memories -> CreateMemoryResponse ---
+	secretLongText := "My token is sk-1234567890abcdefghijklmnop and " + strings.Repeat("durable preference note ", 22)
+	createMemResp, err := ownerDesktop.CreateMemory(ctx, protocol.CreateMemoryRequest{
+		Scope:   protocol.MemoryScopeGlobal,
+		Content: secretLongText,
+	})
+	if err != nil {
+		t.Fatalf("ownerDesktop.CreateMemory: %v", err)
+	}
+	if createMemResp.Memory.ID == "" || createMemResp.Revision.ID == "" {
+		t.Fatalf("expected Memory and Revision IDs from real server, got %+v", createMemResp)
+	}
+	if !createMemResp.RedactedSecrets {
+		t.Fatalf("expected RedactedSecrets=true from real server")
+	}
+	if !createMemResp.SoftLengthWarn {
+		t.Fatalf("expected SoftLengthWarn=true from real server")
+	}
+	if !strings.Contains(ownerDesktop.GlobalMemory.Warning.Peek(), "脱敏") ||
+		!strings.Contains(ownerDesktop.GlobalMemory.Warning.Peek(), "400") {
+		t.Fatalf("expected desktop warning banner for both redaction and >400 chars, got %q", ownerDesktop.GlobalMemory.Warning.Peek())
+	}
+
+	// --- Contract 2: POST /v1/bots/{id}/messages/{msg_id}/retry ---
+	sendResp, err := ownerDesktop.SendMessage(ctx, botID, "Please retry me cleanly", nil)
+	if err != nil {
+		t.Fatalf("ownerDesktop.SendMessage: %v", err)
+	}
+	// Wait until the initial failing run settles and marks user message retryable.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if ownerDesktop.ActiveRunForBot(botID) == nil && ownerDesktop.RetryableMsgIDs.Peek()[sendResp.UserMessage.ID] {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ownerDesktop.RetryableMsgIDs.Peek()[sendResp.UserMessage.ID] {
+		t.Fatalf("expected failed user message %s to be marked retryable", sendResp.UserMessage.ID)
+	}
+
+	retryResp, err := ownerDesktop.RetryUserMessage(ctx, botID, sendResp.UserMessage)
+	if err != nil {
+		t.Fatalf("ownerDesktop.RetryMessage: %v", err)
+	}
+	if retryResp.UserMessage.ID != sendResp.UserMessage.ID {
+		t.Fatalf("retry must reuse user message %s, got %s", sendResp.UserMessage.ID, retryResp.UserMessage.ID)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if ownerDesktop.ActiveRunForBot(botID) == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Confirm server timeline has exactly 1 user message and completed assistant reply.
+	listResp, err := ownerDesktop.Client.ListMessages(ctx, botID, model.ListMessagesOptions{Limit: 20})
+	if err != nil {
+		t.Fatalf("Client.ListMessages: %v", err)
+	}
+	userCount := 0
+	sawRecovered := false
+	for _, m := range listResp.Messages {
+		if m.Role == protocol.MessageRoleUser {
+			userCount++
+		}
+		if m.Role == protocol.MessageRoleAssistant && m.Status == protocol.MessageStatusCompleted && m.Content == "Cross-tier retry succeeded!" {
+			sawRecovered = true
+		}
+	}
+	if userCount != 1 || !sawRecovered {
+		t.Fatalf("expected 1 user message + recovered assistant reply, got userCount=%d sawRecovered=%v msgs=%+v", userCount, sawRecovered, listResp.Messages)
+	}
+
+	// --- Contract 3: GET/PUT /v1/admin/embedding-config ---
+	if err := ownerDesktop.LoadAdminEmbeddingConfig(ctx); err != nil {
+		t.Fatalf("LoadAdminEmbeddingConfig: %v", err)
+	}
+	savedEmb, err := ownerDesktop.SaveAdminEmbeddingConfig(ctx, model.UpdateAdminEmbeddingConfigRequest{
+		Provider:         string(protocol.ProviderOpenAICompat),
+		BaseURL:          "https://api.openai.com/v1",
+		ProviderModelID:  "text-embedding-3-small",
+		DisplayName:      "OpenAI Emb 3 Small",
+		APIKey:           "sk-cross-tier-secret-4321",
+		Dimensions:       1536,
+		PriceInputMicros: 20000,
+		Enabled:          true,
+	})
+	if err != nil {
+		t.Fatalf("SaveAdminEmbeddingConfig 1: %v", err)
+	}
+	if !savedEmb.HasAPIKey || savedEmb.APIKeyMasked == "" || strings.Contains(savedEmb.APIKeyMasked, "cross-tier-secret") {
+		t.Fatalf("unexpected embedding config DTO: %+v", savedEmb)
+	}
+	// Empty api_key preserves existing encrypted key across real HTTP PUT
+	savedEmb2, err := ownerDesktop.SaveAdminEmbeddingConfig(ctx, model.UpdateAdminEmbeddingConfigRequest{
+		Provider:         string(protocol.ProviderOpenAICompat),
+		BaseURL:          "https://api.openai.com/v1",
+		ProviderModelID:  "text-embedding-3-small",
+		DisplayName:      "OpenAI Emb 3 Small Updated",
+		APIKey:           "",
+		Dimensions:       1536,
+		PriceInputMicros: 20000,
+		Enabled:          true,
+	})
+	if err != nil {
+		t.Fatalf("SaveAdminEmbeddingConfig 2: %v", err)
+	}
+	if !savedEmb2.HasAPIKey || savedEmb2.APIKeyMasked != savedEmb.APIKeyMasked {
+		t.Fatalf("empty APIKey must preserve masked key: before=%+v after=%+v", savedEmb, savedEmb2)
+	}
+
+	// --- Contract 4: rejected -> active restore & ERR_EMAIL_EXISTS ---
+	memberDesktop := newDesktopStateForServer(t, env.server.URL, "desktop-member")
+	regUser, err := memberDesktop.Register(ctx, protocol.RegisterRequest{
+		Email:    "carol@fairy.test",
+		Password: "CarolPassword123!",
+		Nickname: "Carol",
+	})
+	if err != nil {
+		t.Fatalf("memberDesktop.Register: %v", err)
+	}
+	if memberDesktop.Gate.Peek() != model.GatePending {
+		t.Fatalf("expected GatePending after register, got %s", memberDesktop.Gate.Peek())
+	}
+
+	// Owner rejects Carol
+	if _, err := ownerDesktop.Client.AdminRejectUser(ctx, regUser.ID); err != nil {
+		t.Fatalf("AdminRejectUser: %v", err)
+	}
+
+	// Carol tries to re-register with same email -> 409 ERR_EMAIL_EXISTS + desktop UX message
+	_, dupErr := memberDesktop.Register(ctx, protocol.RegisterRequest{
+		Email:    "carol@fairy.test",
+		Password: "CarolPassword123!",
+		Nickname: "Carol Retry",
+	})
+	var apiErr *model.APIError
+	if !errors.As(dupErr, &apiErr) || apiErr.StatusCode != http.StatusConflict || apiErr.Code != protocol.ErrEmailExists {
+		t.Fatalf("expected 409 ERR_EMAIL_EXISTS on duplicate register, got %v", dupErr)
+	}
+	if !strings.Contains(memberDesktop.AuthError.Peek(), "该邮箱已注册") {
+		t.Fatalf("expected friendly duplicate email message, got %q", memberDesktop.AuthError.Peek())
+	}
+
+	// Carol tries to login while rejected -> 403 ERR_ACCOUNT_REJECTED -> GateRejected
+	rejLoginErr := memberDesktop.Login(ctx, "carol@fairy.test", "CarolPassword123!")
+	if !errors.As(rejLoginErr, &apiErr) || apiErr.Code != protocol.ErrAccountRejected {
+		t.Fatalf("expected ERR_ACCOUNT_REJECTED on rejected login, got %v", rejLoginErr)
+	}
+	if memberDesktop.Gate.Peek() != model.GateRejected {
+		t.Fatalf("expected GateRejected, got %s", memberDesktop.Gate.Peek())
+	}
+
+	// Owner restores rejected Carol -> active + default Fairy bot provisioned atomically
+	restoredUser, err := ownerDesktop.Client.AdminRestoreUser(ctx, regUser.ID)
+	if err != nil {
+		t.Fatalf("AdminRestoreUser: %v", err)
+	}
+	if restoredUser.Status != protocol.UserStatusActive {
+		t.Fatalf("expected restored status=active, got %s", restoredUser.Status)
+	}
+
+	// Carol logs in again -> GateReady with default Fairy bot!
+	if err := memberDesktop.Login(ctx, "carol@fairy.test", "CarolPassword123!"); err != nil {
+		t.Fatalf("restored Carol login failed: %v", err)
+	}
+	if memberDesktop.Gate.Peek() != model.GateReady {
+		t.Fatalf("expected GateReady for restored Carol, got %s", memberDesktop.Gate.Peek())
+	}
+	carolBots := memberDesktop.Bots.Peek()
+	if len(carolBots) != 1 || !carolBots[0].IsDefault {
+		t.Fatalf("expected 1 auto-provisioned default Fairy bot for restored Carol, got %+v", carolBots)
+	}
+}

@@ -1,0 +1,152 @@
+package sync
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/server/internal/store"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+type Service struct {
+	store store.Store
+	bus   realtime.RealtimeBus
+	nowFn func() time.Time
+}
+
+func NewService(st store.Store, bus realtime.RealtimeBus) *Service {
+	return &Service{
+		store: st,
+		bus:   bus,
+		nowFn: time.Now,
+	}
+}
+
+func (s *Service) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Service) Bootstrap(ctx context.Context, userID string) (protocol.SyncBootstrapResponse, error) {
+	now := s.now()
+	user, err := s.store.GetUserByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.SyncBootstrapResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "user not found")
+		}
+		return protocol.SyncBootstrapResponse{}, err
+	}
+
+	bots, err := s.store.ListBots(ctx, userID, "")
+	if err != nil {
+		return protocol.SyncBootstrapResponse{}, err
+	}
+	botDTOs := make([]protocol.BotDTO, 0, len(bots))
+	for _, b := range bots {
+		botDTOs = append(botDTOs, b.ToDTO())
+	}
+
+	models, err := s.store.ListModels(ctx, true)
+	if err != nil {
+		return protocol.SyncBootstrapResponse{}, err
+	}
+	modelDTOs := make([]protocol.ModelDTO, 0, len(models))
+	for _, m := range models {
+		modelDTOs = append(modelDTOs, m.ToDTO())
+	}
+
+	hot := protocol.MemoryTierHot
+	globalMems, err := s.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:   userID,
+		Scope:    protocol.MemoryScopeGlobal,
+		Tier:     &hot,
+		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		Now:      now,
+	})
+	if err != nil {
+		return protocol.SyncBootstrapResponse{}, err
+	}
+	memDTOs := make([]protocol.MemoryDTO, 0, len(globalMems))
+	for _, m := range globalMems {
+		memDTOs = append(memDTOs, m.ToDTO())
+	}
+
+	latestSeq, err := s.store.GetLatestSyncSeq(ctx, userID)
+	if err != nil {
+		return protocol.SyncBootstrapResponse{}, err
+	}
+
+	return protocol.SyncBootstrapResponse{
+		User:           user.ToDTO(),
+		Bots:           botDTOs,
+		Models:         modelDTOs,
+		GlobalMemories: memDTOs,
+		ChangeSeq:      latestSeq,
+		ServerTime:     now,
+	}, nil
+}
+
+func (s *Service) ListChanges(ctx context.Context, userID string, sinceSeq int64, limit int) (protocol.SyncChangesResponse, error) {
+	if sinceSeq < 0 {
+		sinceSeq = 0
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	events, hasMore, err := s.store.ListSyncEvents(ctx, userID, sinceSeq, limit)
+	if err != nil {
+		return protocol.SyncChangesResponse{}, err
+	}
+	latestSeq, err := s.store.GetLatestSyncSeq(ctx, userID)
+	if err != nil {
+		return protocol.SyncChangesResponse{}, err
+	}
+	oldestSeq, err := s.store.GetOldestSyncSeq(ctx, userID)
+	if err != nil {
+		return protocol.SyncChangesResponse{}, err
+	}
+
+	resetNeeded := sinceSeq > 0 && oldestSeq > 0 && sinceSeq < oldestSeq-1
+
+	dtos := make([]protocol.SyncEventDTO, 0, len(events))
+	for _, e := range events {
+		var payload any
+		if len(e.Payload) > 0 {
+			_ = json.Unmarshal(e.Payload, &payload)
+		}
+		dtos = append(dtos, protocol.SyncEventDTO{
+			ChangeSeq:  e.ChangeSeq,
+			UserID:     e.UserID,
+			EntityType: e.EntityType,
+			EntityID:   e.EntityID,
+			Op:         e.Op,
+			Payload:    payload,
+			CreatedAt:  e.CreatedAt,
+		})
+	}
+
+	return protocol.SyncChangesResponse{
+		Events:      dtos,
+		LatestSeq:   latestSeq,
+		HasMore:     hasMore,
+		ResetNeeded: resetNeeded,
+	}, nil
+}
+
+func (s *Service) SubscribeUserEvents(ctx context.Context, userID string) (realtime.Subscription, error) {
+	if s.bus == nil {
+		return nil, httpx.NewError(http.StatusServiceUnavailable, protocol.ErrInternal, "realtime bus unavailable")
+	}
+	return s.bus.Subscribe(ctx, realtime.UserEventsChannel(userID))
+}

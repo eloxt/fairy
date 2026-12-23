@@ -1,0 +1,113 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+
+	"github.com/eloxt/fairy/server/internal/store"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+type Role string
+
+const (
+	RoleSystem    Role = "system"
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+	RoleTool      Role = "tool"
+)
+
+type ToolDefinition struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"input_schema"`
+}
+
+type ToolCall struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type ToolResult struct {
+	CallID  string `json:"call_id"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+	IsError bool   `json:"is_error,omitempty"`
+}
+
+type ChatMessage struct {
+	Role       Role        `json:"role"`
+	Content    string      `json:"content"`
+	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
+	ToolResult *ToolResult `json:"tool_result,omitempty"`
+}
+
+// TokenUsage captures 4-dimensional token usage for exact micro-USD billing and cache-hit reporting.
+type TokenUsage struct {
+	InputTokens      int64 `json:"input_tokens"`
+	CacheWriteTokens int64 `json:"cache_write_tokens"`
+	CacheReadTokens  int64 `json:"cache_read_tokens"`
+	OutputTokens     int64 `json:"output_tokens"`
+}
+
+func (u TokenUsage) IsZero() bool {
+	return u.InputTokens == 0 && u.CacheWriteTokens == 0 && u.CacheReadTokens == 0 && u.OutputTokens == 0
+}
+
+type StreamRequest struct {
+	Model        store.Model
+	SystemPrefix string
+	Tools        []ToolDefinition
+	Messages     []ChatMessage
+	MaxTokens    int
+	Temperature  *float64
+}
+
+type StreamChunk struct {
+	Delta      string
+	ToolCall   *ToolCall
+	Usage      *TokenUsage
+	StopReason string
+	Done       bool
+	Err        error
+}
+
+// Provider streams completion tokens and tool calls from a backing LLM API.
+type Provider interface {
+	Stream(ctx context.Context, req StreamRequest) (<-chan StreamChunk, error)
+}
+
+type EmbedRequest struct {
+	Texts  []string
+	Config protocol.EmbeddingModelConfig
+}
+
+type EmbedResponse struct {
+	Vectors     [][]float32
+	InputTokens int64
+	Provider    string
+	ModelName   string
+}
+
+// Embedder computes dense vector embeddings for hybrid recall, topic segmentation, and blocklist gating.
+type Embedder interface {
+	Embed(ctx context.Context, req EmbedRequest) (EmbedResponse, error)
+}
+
+// ResolveAPIKey resolves api_key_ref using "ENV:VAR_NAME", plain env var name, or literal fallback.
+func ResolveAPIKey(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	if strings.HasPrefix(ref, "ENV:") {
+		return strings.TrimSpace(os.Getenv(strings.TrimPrefix(ref, "ENV:")))
+	}
+	if v := strings.TrimSpace(os.Getenv(ref)); v != "" {
+		return v
+	}
+	return ref
+}

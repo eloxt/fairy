@@ -1,0 +1,1561 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func strPtr(s string) *string { return &s }
+
+func newTestShell(t *testing.T) *ShellUI {
+	t.Helper()
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "ui_test.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient("http://127.0.0.1:1", "dev-test", secrets, nil)
+	app := model.NewAppState(st, client, secrets)
+	t.Cleanup(func() { app.Shutdown() })
+	return NewShellUI(app)
+}
+
+func TestHeadlessAuthLoginRegisterAndPendingGate(t *testing.T) {
+	sh := newTestShell(t)
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1200, 800)
+
+	if !tt.HasText("登录") || !tt.HasText("注册") || !tt.HasText("重置") {
+		t.Fatalf("expected V3 login segmented control on initial GateLogin, texts=%v", tt.Texts())
+	}
+
+	// Switch to open registration mode -> MUST NOT have email/SMS verification code UI
+	if err := tt.Click("注册"); err != nil {
+		t.Fatalf("click 注册: %v", err)
+	}
+	if !tt.HasText("提交申请") || !tt.HasText("申请说明（选填）") {
+		t.Fatalf("expected open registration form without email verification, texts=%v", tt.Texts())
+	}
+	if tt.HasText("获取验证码") || tt.HasText("短信验证码") || tt.HasText("邮箱验证码") {
+		t.Fatalf("registration form must not contain email/SMS verification UI")
+	}
+
+	// Transition to GatePending -> blocks all chat/bot UI
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-pending",
+		Email:    "pending@fairy.test",
+		Nickname: "Waiter",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusPending,
+	})
+	sh.App.Gate.Set(model.GatePending)
+	tt.Frame()
+
+	if !tt.HasText("等待管理员审核") || !tt.HasText("刷新状态") {
+		t.Fatalf("expected pending approval gate UI, texts=%v", tt.Texts())
+	}
+	if tt.HasText("新建助手") || tt.HasText("管理后台") {
+		t.Fatalf("pending user must not see main chat shell")
+	}
+
+	// Transition to GateDisabled
+	sh.App.Gate.Set(model.GateDisabled)
+	tt.Frame()
+	if !tt.HasText("账号已被停用") || !tt.HasText("返回登录") {
+		t.Fatalf("expected disabled gate UI, texts=%v", tt.Texts())
+	}
+}
+
+func TestHeadlessMainWindowContinuousChatRecallMemoryAndQuote(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-normal",
+		Email:    "alice@fairy.test",
+		Nickname: "Alice",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Models.Set([]protocol.ModelDTO{
+		{ID: "m1", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true},
+	})
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-normal", Name: "Fairy", Bio: "你的个人贴心助手", ModelID: strPtr("m1"), AutoMemoryEnabled: true, IsPinned: true, IsDefault: true, UnreadCount: 3, LastMessagePreview: "上次聊到了东京行程", LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-normal", Name: "Go 架构师", Bio: "专注高并发与纯 Go", ModelID: strPtr("m1"), AutoMemoryEnabled: true, LastMessagePreview: "正在分析锁竞争", LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+	sh.App.StreamingBotIDs.Set(map[string]bool{"bot-2": true})
+	sh.App.RetryableMsgIDs.Set(map[string]bool{"m-u2": true})
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{
+			ID:        "m-u1",
+			BotID:     "bot-1",
+			Seq:       1,
+			Role:      protocol.MessageRoleUser,
+			Content:   "我下个月要去东京出差",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: now.Add(-10 * time.Minute),
+		},
+		{
+			ID:      "m-a1",
+			BotID:   "bot-1",
+			Seq:     2,
+			Role:    protocol.MessageRoleAssistant,
+			Content: "好的，已记住你下个月的东京出差计划。",
+			Status:  protocol.MessageStatusCompleted,
+			RecallMeta: &protocol.RecallMetaDTO{
+				Summary:             "已召回 1 条冷记忆 · 1 段历史对话",
+				ColdMemoryCount:     1,
+				HistorySegmentCount: 1,
+			},
+			MemoryEvents: []protocol.MemoryEventDTO{
+				{
+					Action:     protocol.MemoryActionCreate,
+					Scope:      protocol.MemoryScopeGlobal,
+					MemoryID:   strPtr("mem-tokyo"),
+					RevisionID: "rev-tokyo",
+					Summary:    "用户下个月去东京出差",
+					CanRevert:  true,
+				},
+			},
+			CreatedAt: now.Add(-9 * time.Minute),
+		},
+		{
+			ID:               "m-u2",
+			BotID:            "bot-1",
+			Seq:              3,
+			Role:             protocol.MessageRoleUser,
+			Content:          "帮我推荐品川附近的酒店",
+			Status:           protocol.MessageStatusCompleted,
+			ReplyToMessageID: strPtr("m-u1"),
+			ReplyToPreview: &protocol.QuoteReplyPreviewDTO{
+				MessageID: "m-u1",
+				Seq:       1,
+				Role:      protocol.MessageRoleUser,
+				Snippet:   "我下个月要去东京出差",
+			},
+			CreatedAt: now.Add(-1 * time.Minute),
+		},
+	})
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
+
+	// 1. Sidebar & continuous chat assertions
+	if !tt.HasText("Fairy") || !tt.HasText("Go 架构师") {
+		t.Fatalf("expected both bots in sidebar, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("我下个月要去东京出差") || !tt.HasText("帮我推荐品川附近的酒店") {
+		t.Fatalf("expected continuous timeline messages")
+	}
+	// Strictly NO "New Session / History Sessions" UI!
+	for _, forbidden := range []string{"新建会话", "新会话", "历史会话", "切换会话"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("continuous chat must NEVER render session UI %q", forbidden)
+		}
+	}
+	// Strictly NO Admin button for normal RoleUser!
+	if tt.HasText("管理后台") || tt.HasText("管理员后台") {
+		t.Fatalf("normal user must NEVER see 管理后台 entry")
+	}
+	// V3 de-noising: zero decorative badges on header/memory
+	if tt.HasText("自动记忆中") || tt.HasText("你的个人贴心助手") {
+		t.Fatalf("V3 chat header must not render decorative auto-memory badge or bio subtitle")
+	}
+
+	// 2. Recall indicator, Memory single-line whisper + Revert, Quote preview, Retry & Regenerate
+	if !tt.HasText("已召回 1 条冷记忆") {
+		t.Fatalf("expected collapsible recall_meta indicator")
+	}
+	if !tt.HasText("用户下个月去东京出差") || !tt.HasText("撤销") || !tt.HasText("查看") {
+		t.Fatalf("expected memory_event single-line whisper with 查看/撤销, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("引用 我 (#1)") {
+		t.Fatalf("expected quote reply preview badge on m-u2")
+	}
+	if !tt.HasText("重试") {
+		t.Fatalf("expected 重试 button on retryable user message m-u2")
+	}
+	if !tt.HasText("重新生成") {
+		t.Fatalf("expected 重新生成 button on latest assistant message m-a1")
+	}
+
+	// 3. Clicking 引用 sets QuoteTarget and displays composer quote preview strip
+	if err := tt.Click("引用"); err != nil {
+		t.Fatalf("click 引用: %v", err)
+	}
+	if !tt.HasText("正在引用") || !tt.HasText("取消引用") {
+		t.Fatalf("expected quote preview strip in composer after clicking 引用, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("取消引用"); err != nil {
+		t.Fatalf("click 取消引用: %v", err)
+	}
+	if tt.HasText("取消引用") {
+		t.Fatalf("expected quote preview strip dismissed after 取消引用")
+	}
+}
+
+func TestHeadlessMemoryPanelBudgetSoftBufferAnd409Conflict(t *testing.T) {
+	sh := newTestShell(t)
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u1",
+		Email:    "u1@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u1", Name: "Fairy", AutoMemoryEnabled: true, IsDefault: true},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+	sh.App.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{
+		UsedTokens:        2750,
+		MaxTokens:         2500,
+		SoftMaxTokens:     3000,
+		UsedCount:         105,
+		MaxCount:          100,
+		SoftMaxCount:      120,
+		UsageRatio:        1.1,
+		Warning:           true,
+		InSoftBuffer:      true,
+		AutoExtractPaused: true,
+	})
+	sh.App.BotMemory.Memories.Set([]protocol.MemoryDTO{
+		{ID: "mem-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Source: protocol.MemorySourceManual, Content: "偏好使用简洁的 Go 代码风格", IsPinned: true, Version: 2},
+	})
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
+
+	// Soft-buffer red banner + memory item rendered in Inspector
+	if !tt.HasText("2750 / 2500 tokens") || !tt.HasText("热记忆已超预算，已暂停后台自动学习，请精简或取消部分置顶后恢复") {
+		t.Fatalf("expected soft-buffer capacity warning in Bot Inspector, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("偏好使用简洁的 Go 代码风格") {
+		t.Fatalf("expected bot memory item rendered in Inspector")
+	}
+
+	// Trigger 409 Optimistic Lock Conflict -> preserves draft & displays side-by-side comparison
+	sh.App.MemoryConflict.Set(&model.MemoryConflictDraft{
+		MemoryID:     "mem-1",
+		Scope:        protocol.MemoryScopeBot,
+		BotID:        strPtr("bot-1"),
+		DraftContent: "我精心编辑的新草稿内容",
+		ServerLatest: protocol.MemoryDTO{
+			ID:      "mem-1",
+			Scope:   protocol.MemoryScopeBot,
+			Content: "手机端刚刚修改的 v4 版本",
+			Version: 4,
+		},
+	})
+	tt.Frame()
+
+	for _, want := range []string{
+		"记忆保存冲突（409 版本冲突）",
+		"我精心编辑的新草稿内容",
+		"服务端最新版本 (v4)",
+		"手机端刚刚修改的 v4 版本",
+		"基于 v4 覆盖提交我的草稿",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("409 conflict modal missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+}
+
+func TestHeadlessSettingsUsageAndAdminRBAC(t *testing.T) {
+	sh := newTestShell(t)
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-owner",
+		Email:    "owner@fairy.test",
+		Nickname: "Owner",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-owner", Name: "Fairy", IsDefault: true},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+	sh.App.MyUsage.Set(&protocol.UserUsageResponse{
+		USDToCNYRate: 7.2,
+		Today: protocol.UsagePeriodSummary{
+			Total: protocol.TokenUsageSummary{RequestCount: 5, InputTokens: 2000, CacheReadTokens: 8000, OutputTokens: 1000, CacheHitRate: 0.8, CostUSDMicros: 250000, CostCNYMicros: 1800000},
+		},
+		ThisMonth: protocol.UsagePeriodSummary{
+			Total:      protocol.TokenUsageSummary{RequestCount: 42, InputTokens: 20000, CacheReadTokens: 80000, OutputTokens: 10000, CacheHitRate: 0.8, CostUSDMicros: 1500000, CostCNYMicros: 10800000},
+			ChatMain:   protocol.TokenUsageSummary{CostUSDMicros: 1200000, CostCNYMicros: 8640000},
+			Background: protocol.TokenUsageSummary{CostUSDMicros: 300000, CostCNYMicros: 2160000},
+			ByBot: []protocol.BotUsageSummary{
+				{BotID: strPtr("bot-1"), BotName: "Fairy", Summary: protocol.TokenUsageSummary{RequestCount: 42, CostUSDMicros: 1500000, CostCNYMicros: 10800000, CacheHitRate: 0.8}},
+			},
+		},
+		AllTime: protocol.UsagePeriodSummary{
+			Total: protocol.TokenUsageSummary{RequestCount: 100, CostUSDMicros: 3000000, CostCNYMicros: 21600000},
+		},
+	})
+	sh.App.AdminUsers.Set([]protocol.UserDTO{
+		{ID: "u-p1", Email: "newfriend@fairy.test", Nickname: "NewFriend", SignupNote: "Hi I am Alice's friend", Role: protocol.RoleUser, Status: protocol.UserStatusPending},
+	})
+	sh.App.AdminModels.Set([]protocol.AdminModelDTO{
+		{ModelDTO: protocol.ModelDTO{ID: "m1", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true, PriceInputMicros: 3000000, PriceOutputMicros: 15000000}, APIKeyRef: "ANTHROPIC_API_KEY"},
+	})
+	sh.App.AdminUsage.Set(&protocol.AdminUsageResponse{
+		USDToCNYRate: 7.2,
+		Total:        protocol.TokenUsageSummary{RequestCount: 120, CostUSDMicros: 4500000, CostCNYMicros: 32400000, CacheHitRate: 0.75},
+		ByCallGroup: []protocol.AdminCallGroupUsageRow{
+			{Group: protocol.CallGroupChat, Summary: protocol.TokenUsageSummary{CostUSDMicros: 3800000}},
+			{Group: protocol.CallGroupBackgroundMemory, Summary: protocol.TokenUsageSummary{CostUSDMicros: 700000}},
+		},
+		ByUser:  []protocol.AdminUserUsageRow{{UserID: "u-owner", Nickname: "Owner", Email: "owner@fairy.test", Summary: protocol.TokenUsageSummary{RequestCount: 120, CostUSDMicros: 4500000, CostCNYMicros: 32400000}}},
+		ByModel: []protocol.AdminModelUsageRow{{Provider: "anthropic", ModelName: "claude-sonnet-4", Summary: protocol.TokenUsageSummary{RequestCount: 120, CostUSDMicros: 4500000, CostCNYMicros: 32400000}}},
+	})
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
+
+	// Owner sees 管理后台 entry
+	if !tt.HasText("管理后台") {
+		t.Fatalf("owner must see 管理后台 entry")
+	}
+
+	// Open Settings -> Personal Usage tab (full-width 2-column layout)
+	sh.SettingsTab.Set(SettingsTabUsage)
+	sh.ActiveRoute.Set(RouteSettings)
+	tt.Frame()
+	if !tt.HasText("$1.50") || !tt.HasText("费用构成") || !tt.HasText("按助手") {
+		t.Fatalf("expected personal usage strip, cost bars and per-bot table, texts=%v", tt.Texts())
+	}
+
+	// Open Admin Dashboard -> Users tab (AdminTabUsers = 1)
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabUsers)
+	tt.Frame()
+	if !tt.HasText("NewFriend") || !tt.HasText("通过") || !tt.HasText("Hi I am Alice's friend") {
+		t.Fatalf("expected pending user approval controls in Admin view, texts=%v", tt.Texts())
+	}
+
+	// Switch Admin Dashboard -> Models tab (AdminTabModels = 0)
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Frame()
+	if !tt.HasText("Claude Sonnet 4") || !tt.HasText("ANTHROPIC_API_KEY") {
+		t.Fatalf("expected platform model pricing row in Admin view, texts=%v", tt.Texts())
+	}
+
+	// Switch Admin Dashboard -> Global Usage tab (AdminTabUsage = 3)
+	sh.AdminTab.Set(AdminTabUsage)
+	tt.Frame()
+	if !tt.HasText("$4.50") || !tt.HasText("按调用分类") || !tt.HasText("按用户") || !tt.HasText("按模型") {
+		t.Fatalf("expected admin global usage analytics, texts=%v", tt.Texts())
+	}
+	// Verify no webview / JS leakage
+	for _, txt := range tt.Texts() {
+		if strings.Contains(strings.ToLower(txt), "webview") {
+			t.Fatalf("unexpected webview reference in UI: %q", txt)
+		}
+	}
+}
+
+func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u1",
+		Email:    "u1@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+
+	// Mount BEFORE Bots load -> initially shows empty state
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
+	if !tt.HasText("选择或新建一个助手开始对话") || !tt.HasText("未选择助手") {
+		t.Fatalf("expected initial empty bot state before bootstrap, texts=%v", tt.Texts())
+	}
+
+	// Simulate first login bootstrap populating Fairy & Go 架构师 + selecting Fairy
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-fairy", UserID: "u1", Name: "Fairy", Bio: "默认贴心助手", AutoMemoryEnabled: true, IsDefault: true, LastMessageAt: &now},
+		{ID: "bot-go", UserID: "u1", Name: "Go 架构师", Bio: "专注高并发", AutoMemoryEnabled: true, LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-fairy")
+	tt.Frame()
+
+	if !tt.HasText("Fairy") || !tt.HasText("热记忆容量") || !tt.HasText("新增记忆") {
+		t.Fatalf("expected Fairy chat & inspector auto-mounted after first login, texts=%v", tt.Texts())
+	}
+
+	// Open "新增记忆" dialog in Inspector, then flood Bots with unread updates -> dialog MUST stay open!
+	if err := tt.Click("新增记忆"); err != nil {
+		t.Fatalf("click 新增记忆: %v", err)
+	}
+	if !tt.HasText("新增记忆 · 助手记忆") {
+		t.Fatalf("expected create memory dialog open, texts=%v", tt.Texts())
+	}
+	for i := int64(1); i <= 5; i++ {
+		sh.App.Bots.Set([]protocol.BotDTO{
+			{ID: "bot-fairy", UserID: "u1", Name: "Fairy", Bio: "默认贴心助手", AutoMemoryEnabled: true, IsDefault: true, UnreadCount: i, LastMessageAt: &now},
+			{ID: "bot-go", UserID: "u1", Name: "Go 架构师", Bio: "专注高并发", AutoMemoryEnabled: true, UnreadCount: i * 2, LastMessageAt: &now},
+		})
+		tt.Frame()
+	}
+	if !tt.HasText("新增记忆 · 助手记忆") {
+		t.Fatalf("background Bots unread updates must NOT tear down open memory dialog, texts=%v", tt.Texts())
+	}
+	_ = tt.Click("取消")
+
+	// Switch SelectedBotID to bot-go -> chat area & inspector switch reactively!
+	sh.App.SelectedBotID.Set("bot-go")
+	sh.InspectorTab.Set(1)
+	tt.Frame()
+	if !tt.HasText("Go 架构师") || !tt.HasText("专注高并发") {
+		t.Fatalf("expected chat & inspector switched to Go 架构师, texts=%v", tt.Texts())
+	}
+}
+
+func TestHeadlessMessageCopyButtonAndToast(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SelectedBotID.Set("bot-1")
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{ID: "m1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "请帮我总结今天的会议纪要", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+	})
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
+	if !tt.HasText("复制") {
+		t.Fatalf("expected explicit 复制 button on message bubble, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("复制"); err != nil {
+		t.Fatalf("click 复制: %v", err)
+	}
+	if got := tt.Clipboard(); got != "请帮我总结今天的会议纪要" {
+		t.Fatalf("expected clipboard text copied, got %q", got)
+	}
+	if !tt.HasText("已复制") {
+		t.Fatalf("expected copy confirmation toast, texts=%v", tt.Texts())
+	}
+}
+
+func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
+	var createCalls atomic.Int32
+	var mu sync.Mutex
+	var patchVersion int
+	var patchContent string
+	var return422 atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/memories":
+			createCalls.Add(1)
+			if return422.Load() {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrMemoryBudgetExceeded, "hot memory full", nil))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(protocol.OK(model.CreateMemoryResponse{
+				Memory: protocol.MemoryDTO{ID: "m-ok", Scope: protocol.MemoryScopeBot, Content: "ok", Version: 1},
+			}))
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/memories/mem-1":
+			var req protocol.UpdateMemoryRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			patchVersion = req.Version
+			if req.Content != nil {
+				patchContent = *req.Content
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.MemoryDTO{
+				ID: "mem-1", Scope: protocol.MemoryScopeBot, Content: patchContent, Version: req.Version + 1,
+			}))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "mem_ui.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// 1. Test 422 budget exceeded inline error inside Create Memory dialog (visible, NOT blocked by backdrop!)
+	return422.Store(true)
+	if err := tt.Click("新增记忆"); err != nil {
+		t.Fatalf("click 新增记忆: %v", err)
+	}
+	if !tt.HasText("0 / 1000") {
+		t.Fatalf("expected live char counter 0 / 1000, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("记忆内容"); err != nil {
+		t.Fatalf("focus 记忆内容: %v", err)
+	}
+	tt.Type("一条短记忆触发422")
+	tt.Frame()
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存 for 422: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("热记忆容量已满") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("热记忆容量已满") || !tt.HasText("新增记忆 · 助手记忆") {
+		t.Fatalf("expected inline 422 error inside open create memory dialog, texts=%v", tt.Texts())
+	}
+
+	// 2. Type >400 chars -> live soft warning appears; then >1000 chars -> hard interception with 0 extra HTTP calls!
+	beforeCalls := createCalls.Load()
+	if err := tt.Click("记忆内容"); err != nil {
+		t.Fatalf("focus 记忆内容: %v", err)
+	}
+	tt.Type(strings.Repeat("记", 405))
+	tt.Frame()
+	if !tt.HasText("当前已超过 400 字") || !tt.HasText("建议精简") {
+		t.Fatalf("expected >400 char soft warning, texts=%v", tt.Texts())
+	}
+	tt.Type(strings.Repeat("超", 600))
+	tt.Frame()
+	if !tt.HasText("已超出 1,000 字符上限") {
+		t.Fatalf("expected >1000 char hard error, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+	if createCalls.Load() != beforeCalls {
+		t.Fatalf("expected >1000 char submission intercepted client-side, got extra HTTP calls")
+	}
+	if !tt.HasText("单条记忆不能超过 1,000 字符") {
+		t.Fatalf("expected inline >1000 error inside dialog, texts=%v", tt.Texts())
+	}
+	_ = tt.Click("取消")
+
+	// 3. Test 409 Conflict Dialog editable TextArea merge & submission with latest version (v4)
+	app.MemoryConflict.Set(&model.MemoryConflictDraft{
+		MemoryID:     "mem-1",
+		Scope:        protocol.MemoryScopeBot,
+		BotID:        strPtr("bot-1"),
+		DraftContent: "本地草稿",
+		ServerLatest: protocol.MemoryDTO{
+			ID:      "mem-1",
+			Scope:   protocol.MemoryScopeBot,
+			BotID:   strPtr("bot-1"),
+			Content: "服务端补充",
+			Version: 4,
+		},
+	})
+	tt.Frame()
+
+	if err := tt.Click("追加到草稿"); err != nil {
+		t.Fatalf("click 追加到草稿: %v", err)
+	}
+	if err := tt.Click("合并后的记忆内容"); err != nil {
+		t.Fatalf("focus editable conflict TextArea: %v", err)
+	}
+	tt.Type(" + 手动合并")
+	tt.Frame()
+
+	if err := tt.Click("基于 v4 覆盖提交我的草稿"); err != nil {
+		t.Fatalf("click submit merged conflict: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		v := patchVersion
+		mu.Unlock()
+		if v == 4 && app.MemoryConflict.Peek() == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	gotV, gotC := patchVersion, patchContent
+	mu.Unlock()
+	if gotV != 4 || !strings.Contains(gotC, "本地草稿") || !strings.Contains(gotC, "服务端补充") || !strings.Contains(gotC, "手动合并") {
+		t.Fatalf("expected editable 409 merged submission with v4, got v=%d content=%q", gotV, gotC)
+	}
+}
+
+func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsageFilter(t *testing.T) {
+	var mu sync.Mutex
+	var restoredUserID string
+	var embPutReq model.UpdateAdminEmbeddingConfigRequest
+	var embPutCalled atomic.Bool
+	var usageQuery string
+
+	seededModels := []protocol.AdminModelDTO{
+		{ModelDTO: protocol.ModelDTO{ID: "m-chat", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true, PriceInputMicros: 3000000}, APIKeyRef: "ANTHROPIC_API_KEY"},
+		{ModelDTO: protocol.ModelDTO{ID: "m-emb-legacy", Provider: protocol.ProviderEmbedding, ProviderModelID: "text-embedding-3-small", DisplayName: "Legacy Embedding Hidden", IsEnabled: true}},
+	}
+	seededEmb := model.AdminEmbeddingConfigDTO{
+		Provider:         "openai_compat",
+		BaseURL:          "https://api.openai.com/v1",
+		ProviderModelID:  "text-embedding-3-small",
+		DisplayName:      "OpenAI Embedding",
+		APIKeyMasked:     "sk-****abcd",
+		HasAPIKey:        true,
+		Dimensions:       1536,
+		PriceInputMicros: 130000,
+		Enabled:          true,
+	}
+	seededSettings := protocol.SystemSettingsDTO{
+		USDToCNYRate: 7.35,
+		MemoryBudget: protocol.MemoryBudgetConfig{HotMaxTokens: 3200, HotMaxCount: 120, SoftBufferRatio: 0.25},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/users":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminListUsersResponse{
+				Users: []protocol.UserDTO{{ID: "u-rej", Email: "rej@fairy.test", Nickname: "RejectedGuy", Role: protocol.RoleUser, Status: protocol.UserStatusActive}},
+			}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/users/u-rej/restore":
+			mu.Lock()
+			restoredUserID = "u-rej"
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.UserDTO{ID: "u-rej", Status: protocol.UserStatusActive}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/models":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminListModelsResponse{Models: seededModels}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/settings":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(seededSettings))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/embedding-config":
+			mu.Lock()
+			cfg := seededEmb
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(cfg))
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/embedding-config":
+			var req model.UpdateAdminEmbeddingConfigRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			embPutReq = req
+			seededEmb.Provider = req.Provider
+			seededEmb.BaseURL = req.BaseURL
+			seededEmb.ProviderModelID = req.ProviderModelID
+			seededEmb.DisplayName = req.DisplayName
+			seededEmb.Dimensions = req.Dimensions
+			seededEmb.PriceInputMicros = req.PriceInputMicros
+			seededEmb.Enabled = req.Enabled
+			cfg := seededEmb
+			mu.Unlock()
+			embPutCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(cfg))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/usage":
+			mu.Lock()
+			if r.URL.RawQuery != "" {
+				usageQuery = r.URL.RawQuery
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminUsageResponse{
+				USDToCNYRate: 7.35,
+				Total:        protocol.TokenUsageSummary{RequestCount: 3, CostUSDMicros: 500000, CostCNYMicros: 3675000},
+			}))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "admin_ui.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	// First check GateRejected clear copy (PM #1)
+	app.Gate.Set(model.GateRejected)
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 960)
+	if !tt.HasText("注册申请未通过") || !tt.HasText("如需开通请联系管理员处理") {
+		t.Fatalf("expected clear GateRejected copy, texts=%v", tt.Texts())
+	}
+
+	// Switch to Owner in Admin Dashboard
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-owner", Email: "owner@fairy.test", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	app.AdminUsers.Set([]protocol.UserDTO{
+		{ID: "u-rej", Email: "rej@fairy.test", Nickname: "RejectedGuy", Role: protocol.RoleUser, Status: protocol.UserStatusRejected},
+	})
+	app.AdminModels.Set(seededModels)
+	embCopy := seededEmb
+	app.AdminEmbeddingConfig.Set(&embCopy)
+	stCopy := seededSettings
+	app.AdminSettings.Set(&stCopy)
+	app.AdminUsage.Set(&protocol.AdminUsageResponse{
+		USDToCNYRate: 7.35,
+		Total:        protocol.TokenUsageSummary{RequestCount: 10, CostUSDMicros: 1000000, CostCNYMicros: 7350000},
+	})
+	app.Gate.Set(model.GateReady)
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabUsers)
+	tt.Frame()
+
+	// PM #1: rejected user shows "恢复通过" button calling restore API
+	if !tt.HasText("RejectedGuy") || !tt.HasText("恢复通过") {
+		t.Fatalf("expected 恢复通过 button for rejected user, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("恢复通过"); err != nil {
+		t.Fatalf("click 恢复通过: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		rid := restoredUserID
+		mu.Unlock()
+		if rid == "u-rej" && len(app.AdminUsers.Peek()) == 1 && app.AdminUsers.Peek()[0].Status == protocol.UserStatusActive {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	rid := restoredUserID
+	mu.Unlock()
+	if rid != "u-rej" {
+		t.Fatalf("expected restore API called for u-rej, got %q", rid)
+	}
+
+	// PM #5 & P1-11b: Models tab -> 2 sections (Chat excludes ProviderEmbedding + has 编辑; Embedding section with switch warning)
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Frame()
+	if !tt.HasText("对话模型") || !tt.HasText("全局向量检索模型（Embedding）") {
+		t.Fatalf("expected two distinct sections in Admin Models tab, texts=%v", tt.Texts())
+	}
+	if tt.HasText("Legacy Embedding Hidden") {
+		t.Fatalf("chat models list MUST NOT display embedding models")
+	}
+	if !tt.HasText("编辑") || !tt.HasText("sk-****abcd") {
+		t.Fatalf("expected 编辑 button on chat model and masked embedding key, texts=%v", tt.Texts())
+	}
+	// Clicking 编辑 opens Edit Model Dialog
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("click 编辑 model: %v", err)
+	}
+	if !tt.HasText("编辑对话模型") || !tt.HasText("保存模型修改") {
+		t.Fatalf("expected edit chat model dialog, texts=%v", tt.Texts())
+	}
+	_ = tt.Click("取消")
+
+	// Modify embedding model name -> live switch warning appears + confirmation dialog on save
+	if err := tt.Click("向量模型名"); err != nil {
+		t.Fatalf("focus 向量模型名: %v", err)
+	}
+	tt.Type("-v2")
+	tt.Frame()
+	if !tt.HasText("切换向量模型可能影响已有历史记忆与对话的向量检索匹配度") {
+		t.Fatalf("expected embedding switch warning banner, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("保存向量模型配置"); err != nil {
+		t.Fatalf("click 保存向量模型配置: %v", err)
+	}
+	if !tt.HasText("确认切换全局向量检索模型？") {
+		t.Fatalf("expected embedding switch confirmation dialog, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("确认保存"); err != nil {
+		t.Fatalf("click 确认保存: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if embPutCalled.Load() && tt.HasText("向量检索模型配置已更新") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !embPutCalled.Load() {
+		t.Fatalf("expected PUT /v1/admin/embedding-config to be called")
+	}
+	mu.Lock()
+	gotEmb := embPutReq
+	mu.Unlock()
+	if !strings.HasSuffix(gotEmb.ProviderModelID, "-v2") || gotEmb.APIKey != "" {
+		t.Fatalf("unexpected embedding PUT payload: %+v", gotEmb)
+	}
+
+	// P1-11c: System Settings tab mounts with real preloaded values (7.3500 / 3200), NOT hardcoded 7.2
+	sh.AdminTab.Set(AdminTabSystem)
+	tt.Frame()
+	if !tt.HasText("7.3500") || !tt.HasText("3200") {
+		t.Fatalf("expected Admin Settings hydrated on mount from AdminSettings.Peek(), texts=%v", tt.Texts())
+	}
+	if tt.HasText("全局向量检索模型") {
+		t.Fatalf("Embedding config must live in Models tab, NOT System Settings tab")
+	}
+
+	// P2-6: Global Usage tab has from/to date range inputs & 查询 button
+	sh.AdminTab.Set(AdminTabUsage)
+	tt.Frame()
+	if !tt.HasText("开始日期 (from)") || !tt.HasText("结束日期 (to)") || !tt.HasText("查询") {
+		t.Fatalf("expected from/to date filter controls on Admin Usage tab, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("开始日期 (from)"); err != nil {
+		t.Fatalf("focus from input: %v", err)
+	}
+	tt.Type("2026-02-01")
+	if err := tt.Click("结束日期 (to)"); err != nil {
+		t.Fatalf("focus to input: %v", err)
+	}
+	tt.Type("2026-02-28")
+	if err := tt.Click("查询"); err != nil {
+		t.Fatalf("click 查询: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		q := usageQuery
+		mu.Unlock()
+		if q != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	gotQ := usageQuery
+	mu.Unlock()
+	if !strings.Contains(gotQ, "from=2026-02-01") || !strings.Contains(gotQ, "to=2026-02-28") {
+		t.Fatalf("expected /v1/admin/usage queried with from/to range, got %q", gotQ)
+	}
+}
+
+
+func TestHeadlessV3FullWidthNavigationRBACAndNaming(t *testing.T) {
+	sh := newTestShell(t)
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-normal",
+		Email:    "user@fairy.test",
+		Nickname: "NormalUser",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-normal", Name: "Fairy", IsDefault: true},
+		{ID: "bot-2", UserID: "u-normal", Name: "专属科研助手"},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// Chat route shows Bot list & unified "遗忘屏蔽列表" naming (zero "黑名单" anywhere)
+	if !tt.HasText("专属科研助手") || !tt.HasText("遗忘屏蔽列表") {
+		t.Fatalf("expected 3-col chat layout with bot list and 遗忘屏蔽列表, texts=%v", tt.Texts())
+	}
+	if tt.HasText("黑名单") {
+		t.Fatalf("V3 must rename 黑名单 to 遗忘屏蔽列表 everywhere, texts=%v", tt.Texts())
+	}
+
+	// Switch to RouteSettings via sidebar button -> full-width 2-column layout hides Bot list
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("click 设置: %v", err)
+	}
+	if sh.ActiveRoute.Peek() != RouteSettings {
+		t.Fatalf("expected RouteSettings, got %v", sh.ActiveRoute.Peek())
+	}
+	if tt.HasText("专属科研助手") {
+		t.Fatalf("V3 RouteSettings must hide Bot sidebar list for full-width 2-col layout")
+	}
+	if !tt.HasText("通用") || !tt.HasText("全局画像") || !tt.HasText("用量") || !tt.HasText("返回") {
+		t.Fatalf("expected full-width Settings nav items, texts=%v", tt.Texts())
+	}
+
+	// Clicking "返回" returns cleanly to RouteChat
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("click 返回: %v", err)
+	}
+	if sh.ActiveRoute.Peek() != RouteChat || !tt.HasText("专属科研助手") {
+		t.Fatalf("expected return to RouteChat with Bot list restored, texts=%v", tt.Texts())
+	}
+
+	// RBAC Double Guard: even if ActiveRoute is forcibly set to RouteAdmin for RoleUser, access is blocked
+	sh.ActiveRoute.Set(RouteAdmin)
+	tt.Frame()
+	if !tt.HasText("无权限访问管理后台") {
+		t.Fatalf("RBAC guard must block non-admin users on RouteAdmin, texts=%v", tt.Texts())
+	}
+
+	// Owner can enter RouteAdmin -> full-width 2-column layout hides Bot list & has ← 返回
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-owner",
+		Email:    "owner@fairy.test",
+		Nickname: "Owner",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	tt.Frame()
+	if tt.HasText("专属科研助手") {
+		t.Fatalf("V3 RouteAdmin must hide Bot sidebar list for full-width 2-col layout")
+	}
+	if !tt.HasText("模型") || !tt.HasText("用户") || !tt.HasText("系统") || !tt.HasText("全站用量") {
+		t.Fatalf("expected full-width Admin nav items, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("click 返回 from Admin: %v", err)
+	}
+	if sh.ActiveRoute.Peek() != RouteChat {
+		t.Fatalf("expected return to RouteChat from Admin")
+	}
+}
+
+func TestHeadlessV3WindowsNonVibrancyFallbackAndAppearanceToggle(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "windows"
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-win",
+		Email:    "win@fairy.test",
+		Nickname: "WinUser",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-win", Name: "Fairy", IsDefault: true},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+	// Simulate Windows 10 (no Mica vibrancy) + Windows title bar inset
+	tt.SetVibrancy(false)
+	tt.SetTitleBar(ui.TitleBar{Height: 36, Right: 138})
+	tt.Frame()
+
+	// Windows shortcut hint uses Ctrl+K (not ⌘K) and sidebar shows "助手" heading
+	if !tt.HasText("Ctrl+K") || !tt.HasText("助手") {
+		t.Fatalf("expected Windows shortcut label Ctrl+K and 助手 heading, texts=%v", tt.Texts())
+	}
+	// Draggable integrated title bar region is present at top-left
+	if !tt.DragRegionAt(ui.Point{X: 80, Y: 18}) {
+		t.Fatalf("expected draggable Win11 titlebar region at (80, 18)")
+	}
+	// Verify sidebarSurfaceColor returns opaque Win10 fallback color when vibrancy is off
+	if c := sidebarSurfaceColor(false, false); c == s.Transparent {
+		t.Fatalf("Win10 non-vibrancy fallback must not be transparent")
+	}
+	if c := sidebarSurfaceColor(true, false); c != s.Transparent {
+		t.Fatalf("Win11 Mica vibrancy sidebar must be transparent so Mica shows through")
+	}
+
+	// Open Settings -> General and switch Appearance Segmented control ("深色" -> "浅色" -> "自动")
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabGeneral)
+	tt.Frame()
+
+	if !tt.HasText("外观") || !tt.HasText("自动") || !tt.HasText("浅色") || !tt.HasText("深色") {
+		t.Fatalf("expected Appearance segmented control in Settings -> General, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("深色"); err != nil {
+		t.Fatalf("click 深色: %v", err)
+	}
+	if got := sh.App.Appearance.Peek(); got != "dark" {
+		t.Fatalf("expected Appearance='dark' after clicking 深色, got %q", got)
+	}
+	if err := tt.Click("浅色"); err != nil {
+		t.Fatalf("click 浅色: %v", err)
+	}
+	if got := sh.App.Appearance.Peek(); got != "light" {
+		t.Fatalf("expected Appearance='light' after clicking 浅色, got %q", got)
+	}
+	if err := tt.Click("自动"); err != nil {
+		t.Fatalf("click 自动: %v", err)
+	}
+	if got := sh.App.Appearance.Peek(); got != "auto" {
+		t.Fatalf("expected Appearance='auto' after clicking 自动, got %q", got)
+	}
+}
+
+func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T) {
+	var mu sync.Mutex
+	var putReq protocol.UpdateSystemSettingsRequest
+	var putCalled atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/admin/settings" {
+			var req protocol.UpdateSystemSettingsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			putReq = req
+			mu.Unlock()
+			putCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+			resp := protocol.SystemSettingsDTO{
+				ExtractModelID:        req.ExtractModelID,
+				ContextCompactModelID: req.ContextCompactModelID,
+			}
+			if req.USDToCNYRate != nil {
+				resp.USDToCNYRate = *req.USDToCNYRate
+			}
+			if req.MemoryBudget != nil {
+				resp.MemoryBudget = *req.MemoryBudget
+			}
+			_ = json.NewEncoder(w).Encode(protocol.OK(resp))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v3_sys.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-owner", Email: "o@fairy.test", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u-owner", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+	app.AdminModels.Set([]protocol.AdminModelDTO{
+		{ModelDTO: protocol.ModelDTO{ID: "m-fast", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "gpt-4o-mini", DisplayName: "GPT-4o Mini", IsEnabled: true}},
+		{ModelDTO: protocol.ModelDTO{ID: "m-pro", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4", DisplayName: "Claude Sonnet 4", IsEnabled: true}},
+	})
+	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		USDToCNYRate:          7.2,
+		MemoryBudget:          protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+		ExtractModelID:        strPtr("m-fast"),
+		ContextCompactModelID: strPtr("m-pro"),
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// 1. Inspector starts open at 1360px, auto-collapses when resized below 1080px
+	if !sh.InspectorOpen.Peek() {
+		t.Fatalf("expected Inspector open at 1360px")
+	}
+	tt.Resize(1000, 860)
+	tt.Frame()
+	if sh.InspectorOpen.Peek() {
+		t.Fatalf("expected Inspector auto-collapsed when window width < 1080px")
+	}
+
+	// 2. Admin System Settings hydrates extract_model_id & context_compact_model_id and submits them
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabSystem)
+	tt.Frame()
+	if !tt.HasText("记忆提取模型") || !tt.HasText("上下文压缩模型") || !tt.HasText("GPT-4o Mini") || !tt.HasText("Claude Sonnet 4") {
+		t.Fatalf("expected Admin System Settings hydrated with extract/compact model selects, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("保存系统设置"); err != nil {
+		t.Fatalf("click 保存设置: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if putCalled.Load() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !putCalled.Load() {
+		t.Fatalf("expected PUT /v1/admin/settings called")
+	}
+	mu.Lock()
+	gotReq := putReq
+	mu.Unlock()
+	if gotReq.ExtractModelID == nil || *gotReq.ExtractModelID != "m-fast" || gotReq.ContextCompactModelID == nil || *gotReq.ContextCompactModelID != "m-pro" {
+		t.Fatalf("expected extract_model_id=m-fast and context_compact_model_id=m-pro, got %+v", gotReq)
+	}
+}
+
+
+func TestHeadlessV3P1_ReactiveMessageRowRetryHighlightAndStreaming(t *testing.T) {
+	now := time.Now().UTC()
+	deltaReady := make(chan struct{})
+	releaseStream := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-dyn-1/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			payload, _ := json.Marshal(protocol.SSEEnvelope{
+				ID:        "1",
+				Event:     protocol.SSEEventDelta,
+				RunID:     "run-dyn-1",
+				Timestamp: time.Now().UTC(),
+				Data:      protocol.SSEDeltaPayload{Text: "流式动态增量输出"},
+			})
+			_, _ = fmt.Fprintf(w, "id: 1\nevent: %s\ndata: %s\n\n", protocol.SSEEventDelta, payload)
+			flusher.Flush()
+			close(deltaReady)
+			select {
+			case <-releaseStream:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+	defer close(releaseStream)
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "p1_reactive.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+	app.Messages.Set([]protocol.MessageDTO{
+		{ID: "m-u1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "帮我检查响应性", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "m-a1", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "", Status: protocol.MessageStatusStreaming, CreatedAt: now},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// Initially RetryableMsgIDs is empty -> "重试" must NOT appear
+	if tt.HasText("重试") {
+		t.Fatalf("did not expect 重试 button before RetryableMsgIDs is set")
+	}
+
+	// Dynamically populate RetryableMsgIDs AFTER mount -> "重试" must appear reactively!
+	app.RetryableMsgIDs.Set(map[string]bool{"m-u1": true})
+	tt.Frame()
+	if !tt.HasText("重试") {
+		t.Fatalf("expected 重试 button to appear reactively on mounted row, texts=%v", tt.Texts())
+	}
+
+	// Dynamically toggle HighlightedSeq AFTER mount -> reactive style update without crashing or losing rows
+	app.HighlightedSeq.Set(1)
+	tt.Frame()
+	app.HighlightedSeq.Set(2)
+	tt.Frame()
+	if !tt.HasText("帮我检查响应性") {
+		t.Fatalf("expected message preserved across dynamic HighlightedSeq updates")
+	}
+
+	// Dynamically attach live run AFTER mount -> assistant row switches to markdown.Stream via ActiveRunVersion!
+	app.AttachRunStream("bot-1", "run-dyn-1", "m-u1", "m-a1")
+	select {
+	case <-deltaReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE delta")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("流式动态增量输出") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("流式动态增量输出") {
+		t.Fatalf("expected assistant row to reactively switch to markdown.Stream on ActiveRunVersion, texts=%v", tt.Texts())
+	}
+
+	// P2-5: ChatSearchOpen closes on Escape key
+	sh.ChatSearchOpen.Set(true)
+	tt.Frame()
+	if !tt.HasText("关闭查找") {
+		t.Fatalf("expected in-chat search open")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if sh.ChatSearchOpen.Peek() {
+		t.Fatalf("expected Escape key to close ChatSearchOpen")
+	}
+}
+
+func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T) {
+	var mu sync.Mutex
+	var patchReqs []protocol.UpdateSystemSettingsRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/admin/settings" {
+			var req protocol.UpdateSystemSettingsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			patchReqs = append(patchReqs, req)
+			mu.Unlock()
+			resp := protocol.SystemSettingsDTO{
+				ExtractModelID:        req.ExtractModelID,
+				ContextCompactModelID: req.ContextCompactModelID,
+			}
+			if req.USDToCNYRate != nil {
+				resp.USDToCNYRate = *req.USDToCNYRate
+			}
+			if req.MemoryBudget != nil {
+				resp.MemoryBudget = *req.MemoryBudget
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(resp))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "p1_sys_reset.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-owner", Email: "o@fairy.test", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u-owner", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+	app.AdminModels.Set([]protocol.AdminModelDTO{
+		{ModelDTO: protocol.ModelDTO{ID: "m-fast", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "gpt-4o-mini", DisplayName: "GPT-4o Mini", IsEnabled: true}},
+		{ModelDTO: protocol.ModelDTO{ID: "m-pro", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4", DisplayName: "Claude Sonnet 4", IsEnabled: true}},
+	})
+	// Initially configured to an unlisted/deleted UUID to also verify P2-3 friendly label ("已禁用模型", NOT raw UUID!)
+	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		USDToCNYRate:          7.2,
+		MemoryBudget:          protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+		ExtractModelID:        strPtr("uuid-deleted-model-999"),
+		ContextCompactModelID: strPtr("m-pro"),
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabSystem)
+	tt.Frame()
+
+	// P2-3: Unlisted model ID displays friendly label instead of raw UUID
+	if tt.HasText("uuid-deleted-model-999") || !tt.HasText("已禁用模型") {
+		t.Fatalf("expected friendly disabled label instead of raw UUID, texts=%v", tt.Texts())
+	}
+
+	// Switch both selects back to "跟随平台默认" via dropdown click
+	if err := tt.Click("记忆提取模型"); err != nil {
+		t.Fatalf("open extract model select: %v", err)
+	}
+	if err := tt.Click("跟随平台默认"); err != nil {
+		t.Fatalf("pick default extract model: %v", err)
+	}
+	if err := tt.Click("上下文压缩模型"); err != nil {
+		t.Fatalf("open compact model select: %v", err)
+	}
+	if err := tt.Click("跟随平台默认"); err != nil {
+		t.Fatalf("pick default compact model: %v", err)
+	}
+
+	if err := tt.Click("保存系统设置"); err != nil {
+		t.Fatalf("click 保存系统设置: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		n := len(patchReqs)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	reqs := append([]protocol.UpdateSystemSettingsRequest(nil), patchReqs...)
+	mu.Unlock()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 PATCH /v1/admin/settings request, got %d", len(reqs))
+	}
+	if reqs[0].ExtractModelID == nil || *reqs[0].ExtractModelID != "" {
+		t.Fatalf("V3-P1-2: expected non-nil empty ExtractModelID, got %v", reqs[0].ExtractModelID)
+	}
+	if reqs[0].ContextCompactModelID == nil || *reqs[0].ContextCompactModelID != "" {
+		t.Fatalf("V3-P1-2: expected non-nil empty ContextCompactModelID, got %v", reqs[0].ContextCompactModelID)
+	}
+
+	// P2-3: Invalid rate input shows explicit Chinese error and does NOT send PATCH
+	var rateBounds ui.Rect
+	foundRate := false
+	for _, ai := range tt.AccessAll() {
+		if ai.Focusable && ai.Name == "USD / CNY 汇率" {
+			rateBounds = ai.Bounds
+			foundRate = true
+			break
+		}
+	}
+	if !foundRate {
+		t.Fatalf("could not find focusable USD / CNY 汇率 input")
+	}
+	tt.ClickAt(ui.Point{X: rateBounds.X + rateBounds.W/2, Y: rateBounds.Y + rateBounds.H/2})
+	tt.Type("abc")
+	if err := tt.Click("保存系统设置"); err != nil {
+		t.Fatalf("click save with invalid rate: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("请输入有效的正数汇率") {
+		t.Fatalf("expected explicit Chinese rate validation error, texts=%v", tt.Texts())
+	}
+	mu.Lock()
+	afterCount := len(patchReqs)
+	mu.Unlock()
+	if afterCount != 1 {
+		t.Fatalf("invalid rate input must not send PATCH, got %d requests", afterCount)
+	}
+}
+
+func TestHeadlessV3P1_ConflictDismissedClearsStateAndNext422ShowsInlineError(t *testing.T) {
+	var patchCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/memories/mem-1" {
+			n := patchCount.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrConflict, "version conflict", map[string]any{
+					"latest": protocol.MemoryDTO{
+						ID:      "mem-1",
+						Scope:   protocol.MemoryScopeBot,
+						BotID:   strPtr("bot-1"),
+						Content: "服务端 v2 新内容",
+						Version: 2,
+					},
+				}))
+				return
+			}
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrMemoryBudgetExceeded, "hot memory full", nil))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "p1_conflict_esc.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+	app.BotMemory.Memories.Set([]protocol.MemoryDTO{
+		{ID: "mem-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Content: "旧记忆内容", Version: 1},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// 1. Open Edit Memory dialog and trigger 409 conflict
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("click 编辑: %v", err)
+	}
+	if err := tt.Click("保存修改"); err != nil {
+		t.Fatalf("click 保存修改 (409): %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("记忆保存冲突（409 版本冲突）") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("记忆保存冲突（409 版本冲突）") {
+		t.Fatalf("expected 409 conflict dialog open, texts=%v", tt.Texts())
+	}
+
+	// 2. Dismiss 409 conflict dialog via Escape -> MemoryConflict MUST be cleared to nil!
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if app.MemoryConflict.Peek() != nil {
+		t.Fatalf("V3-P1-4: dismissing 409 conflict dialog via Escape must clear MemoryConflict")
+	}
+
+	// 3. Re-open Edit Memory dialog and save -> 2nd PATCH returns 422 -> dialog MUST stay open & show inline error!
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("re-open 编辑: %v", err)
+	}
+	if err := tt.Click("保存修改"); err != nil {
+		t.Fatalf("click 保存修改 (422): %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("热记忆容量已满") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("编辑记忆") || !tt.HasText("热记忆容量已满") {
+		t.Fatalf("V3-P1-4: edit dialog must stay open with inline 422 error, texts=%v", tt.Texts())
+	}
+}
+
+func TestHeadlessV3P2_SettingsMountNoCallbackAndGateLeaveResetsOverlays(t *testing.T) {
+	sh := newTestShell(t)
+	var autoUpdateCallbacks atomic.Int32
+	sh.OnAutoUpdateSet = func(bool) {
+		autoUpdateCallbacks.Add(1)
+	}
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.AutoUpdate.Set(true)
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// P2-4: Mounting Settings -> General with AutoUpdate=true MUST NOT fire OnAutoUpdateSet!
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabGeneral)
+	tt.Frame()
+	if got := autoUpdateCallbacks.Load(); got != 0 {
+		t.Fatalf("P2-4: opening Settings -> General must not invoke OnAutoUpdateSet, got %d calls", got)
+	}
+
+	// P2-1: Leaving GateReady (logout / account_revoked) resets ActiveRoute & closes transient overlays
+	sh.PaletteState.Open.Set(true)
+	sh.NewBotDialogOpen.Set(true)
+	sh.ChatSearchOpen.Set(true)
+	tt.Frame()
+
+	sh.App.Gate.Set(model.GateLogin)
+	tt.Frame()
+	if sh.ActiveRoute.Peek() != RouteChat {
+		t.Fatalf("P2-1: expected ActiveRoute reset to RouteChat on leaving GateReady, got %v", sh.ActiveRoute.Peek())
+	}
+	if sh.PaletteState.Open.Peek() || sh.NewBotDialogOpen.Peek() || sh.ChatSearchOpen.Peek() {
+		t.Fatalf("P2-1: expected all transient overlays closed on leaving GateReady")
+	}
+}
