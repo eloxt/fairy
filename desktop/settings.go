@@ -134,17 +134,28 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 	}
 	shortcutSig := ui.NewSignal(initialKey)
 	statusMsg := ui.NewSignal("")
+	errMsg := ui.NewSignal("")
 	logoutAllConfirm := ui.NewSignal(false)
 
-	// Persist Appearance immediately when Segmented changes
+	// Persist Appearance immediately when Segmented changes (skip initial mount callback)
+	appearanceInit := false
 	ui.Watch(appearanceIdx.Get, func(idx, prev int) {
+		if !appearanceInit {
+			appearanceInit = true
+			return
+		}
 		if idx == prev {
 			return
 		}
 		_ = sh.App.SetAppearance(appearanceIndexToMode(idx))
 	})
-	// Persist AutoUpdate immediately when Switch changes
+	// Persist AutoUpdate immediately when Switch changes (skip initial mount callback)
+	autoUpdateInit := false
 	ui.Watch(autoUpdate.Get, func(on, prev bool) {
+		if !autoUpdateInit {
+			autoUpdateInit = true
+			return
+		}
 		if on == prev {
 			return
 		}
@@ -183,23 +194,31 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 
 		// Save row
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(16, 0)).Children(func() {
-			ui.Show(func() bool { return statusMsg.Get() != "" }, func() {
-				ui.Text(statusMsg).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
-			}, func() {
+			ui.Dynamic(func() {
+				if em := errMsg.Get(); em != "" {
+					ui.Text(em).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+					return
+				}
+				if sm := statusMsg.Get(); sm != "" {
+					ui.Text(sm).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+					return
+				}
 				ui.Box()
 			})
 			primaryActionBtn(sh, "保存偏好", nil, func() {
+				errMsg.Set("")
+				statusMsg.Set("")
 				acc := shortcutSig.Peek().Accelerator()
 				if acc == "" {
 					acc = "CommandOrControl+Shift+F"
 				}
 				if err := sh.App.UpdatePrefs(strings.TrimSpace(serverInput.Peek()), acc, autoUpdate.Peek()); err != nil {
-					statusMsg.Set("保存失败：" + err.Error())
+					errMsg.Set("保存失败：" + err.Error())
 					return
 				}
 				if sh.OnShortcutChanged != nil {
 					if err := sh.OnShortcutChanged(acc); err != nil {
-						statusMsg.Set("已保存，快捷键提示：" + err.Error())
+						errMsg.Set("已保存偏好，但快捷键注册失败：" + err.Error())
 						return
 					}
 				}
@@ -209,9 +228,17 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 
 		hairlineDivider()
 
+		resetOverlays := func() {
+			sh.ActiveRoute.Set(RouteChat)
+			sh.PaletteState.Open.Set(false)
+			sh.NewBotDialogOpen.Set(false)
+			sh.ChatSearchOpen.Set(false)
+		}
+
 		// Session sign-out actions (secondary confirm on Logout All Devices)
 		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.PaddingTop(18)).Children(func() {
 			ghostActionBtn(sh, "退出当前设备", func() {
+				resetOverlays()
 				go sh.App.Logout(context.Background(), false)
 			})
 			dangerSoftBtn(sh, "退出全部设备", func() {
@@ -230,6 +257,10 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			Label:       "确认退出全部",
 			Destructive: true,
 			OnClick: func() {
+				sh.ActiveRoute.Set(RouteChat)
+				sh.PaletteState.Open.Set(false)
+				sh.NewBotDialogOpen.Set(false)
+				sh.ChatSearchOpen.Set(false)
 				go sh.App.Logout(context.Background(), true)
 			},
 		},

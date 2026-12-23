@@ -37,7 +37,7 @@ func renderInspector(sh *ShellUI) {
 		s.BorderColor(s.Palette.Border),
 	).Children(func() {
 		// Docked top segmented switch: 记忆 (default) | 设置
-		ui.Row().Style(
+		topBar := ui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(48),
 			s.NoShrink(true),
@@ -45,7 +45,11 @@ func renderInspector(sh *ShellUI) {
 			s.Align(s.Center),
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(s.Palette.Border),
-		).Children(func() {
+		)
+		if sh.IsMacOS() {
+			topBar.DragWindow()
+		}
+		topBar.Children(func() {
 			ui.Segmented(sh.InspectorTab, "记忆", "设置").
 				FillEqually().
 				Label("右侧栏视图").
@@ -78,11 +82,12 @@ func renderInspector(sh *ShellUI) {
 				selectedModelID := ui.NewSignal(initialModelID)
 				saving := ui.NewSignal(false)
 				saveNote := ui.NewSignal("")
+				saveErr := ui.NewSignal("")
 
 				ui.Box().Style(s.Width(s.Fill), s.Padding(12, 14)).Children(func() {
 					ui.Dynamic(func() {
 						if sh.InspectorTab.Get() == InspectorTabConfig {
-							renderInspectorConfigTab(sh, b, nameSig, avatarSig, bioSig, promptSig, selectedModelID, autoMemSig, pinnedSig, saving, saveNote, deleteConfirmOpen)
+							renderInspectorConfigTab(sh, b, nameSig, avatarSig, bioSig, promptSig, selectedModelID, autoMemSig, pinnedSig, saving, saveNote, saveErr, deleteConfirmOpen)
 							return
 						}
 						botIDCopy := b.ID
@@ -115,7 +120,7 @@ func renderInspectorConfigTab(
 	b protocol.BotDTO,
 	nameSig, avatarSig, bioSig, promptSig, selectedModelID *ui.Signal[string],
 	autoMemSig, pinnedSig, saving *ui.Signal[bool],
-	saveNote *ui.Signal[string],
+	saveNote, saveErr *ui.Signal[string],
 	deleteConfirmOpen *ui.Signal[bool],
 ) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
@@ -158,6 +163,9 @@ func renderInspectorConfigTab(
 			ui.Switch(pinnedSig, "")
 		})
 
+		ui.Show(func() bool { return saveErr.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), saveErr)
+		})
 		ui.Show(func() bool { return saveNote.Get() != "" }, func() {
 			ui.Text(saveNote).Style(s.FontSize(11.5), s.TextColor(s.Palette.Success))
 		})
@@ -173,8 +181,12 @@ func renderInspectorConfigTab(
 			primaryActionBtn(sh, "保存", saving, func() {
 				n := strings.TrimSpace(nameSig.Peek())
 				if n == "" {
+					saveNote.Set("")
+					saveErr.Set("助手名称不能为空")
 					return
 				}
+				saveErr.Set("")
+				saveNote.Set("")
 				saving.Set(true)
 				av := strings.TrimSpace(avatarSig.Peek())
 				bio := strings.TrimSpace(bioSig.Peek())
@@ -198,9 +210,12 @@ func renderInspectorConfigTab(
 					_, err := sh.App.UpdateBot(context.Background(), b.ID, req)
 					sh.App.RunOnUI(func() {
 						saving.Set(false)
-						if err == nil {
-							saveNote.Set("已保存")
+						if err != nil {
+							saveErr.Set("保存失败：" + err.Error())
+							return
 						}
+						saveErr.Set("")
+						saveNote.Set("已保存")
 					})
 				}()
 			})

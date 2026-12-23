@@ -99,11 +99,13 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	editTTLDays := ui.NewSignal("")
 	editClearExpiry := ui.NewSignal(false)
 	editErr := ui.NewSignal("")
+	editSaving := ui.NewSignal(false)
 
 	createContent := ui.NewSignal("")
 	createPinned := ui.NewSignal(false)
 	createTTLDays := ui.NewSignal("")
 	createErr := ui.NewSignal("")
+	createSaving := ui.NewSignal(false)
 
 	scopeTitle := "助手记忆"
 	if scope == protocol.MemoryScopeGlobal {
@@ -378,7 +380,10 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				})
 			},
 			func() {
-				primaryActionBtn(sh, "保存", nil, func() {
+				primaryActionBtn(sh, "保存", createSaving, func() {
+					if createSaving.Peek() {
+						return
+					}
 					text := strings.TrimSpace(createContent.Peek())
 					if text == "" {
 						createErr.Set("记忆内容不能为空")
@@ -401,9 +406,11 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						IsPinned:  createPinned.Peek(),
 						ExpiresAt: exp,
 					}
+					createSaving.Set(true)
 					go func() {
 						_, err := sh.App.CreateMemory(context.Background(), req)
 						sh.App.RunOnUI(func() {
+							createSaving.Set(false)
 							if err != nil {
 								createErr.Set(formatMemoryActionError(err))
 								return
@@ -456,7 +463,10 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				})
 			},
 			func() {
-				primaryActionBtn(sh, "保存修改", nil, func() {
+				primaryActionBtn(sh, "保存修改", editSaving, func() {
+					if editSaving.Peek() {
+						return
+					}
 					mem := editingMem.Peek()
 					if mem == nil {
 						return
@@ -478,10 +488,13 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 					}
 					clearExp := editClearExpiry.Peek()
 					pinned := editPinned.Peek()
+					editSaving.Set(true)
 					go func() {
 						_, err := sh.App.UpdateMemory(context.Background(), *mem, draftText, pinned, exp, clearExp)
 						sh.App.RunOnUI(func() {
-							if err == nil || sh.App.MemoryConflict.Peek() != nil {
+							editSaving.Set(false)
+							var conflictErr *model.MemoryConflictError
+							if err == nil || errors.As(err, &conflictErr) {
 								editErr.Set("")
 								editOpen.Set(false)
 								return
@@ -607,11 +620,13 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 	open := ui.NewSignal(false)
 	mergedDraft := ui.NewSignal("")
 	conflictErr := ui.NewSignal("")
+	submitting := ui.NewSignal(false)
 
 	syncFromConflict := func(c *model.MemoryConflictDraft) {
 		if c != nil {
 			mergedDraft.Set(c.DraftContent)
 			conflictErr.Set("")
+			submitting.Set(false)
 			open.Set(true)
 		} else {
 			open.Set(false)
@@ -621,6 +636,18 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 
 	ui.Watch(func() *model.MemoryConflictDraft { return sh.App.MemoryConflict.Get() }, func(c, _ *model.MemoryConflictDraft) {
 		syncFromConflict(c)
+	})
+
+	// Clear stale MemoryConflict when user dismisses the dialog via Escape or backdrop click (V3-P1-4)
+	openInit := false
+	ui.Watch(open.Get, func(on, _ bool) {
+		if !openInit {
+			openInit = true
+			return
+		}
+		if !on && sh.App.MemoryConflict.Peek() != nil {
+			sh.App.MemoryConflict.Set(nil)
+		}
 	})
 
 	ui.Dialog(open, func(el ui.Element) {
@@ -683,7 +710,10 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 					})
 				},
 				func() {
-					primaryActionBtn(sh, fmt.Sprintf("基于 v%d 覆盖提交我的草稿", c.ServerLatest.Version), nil, func() {
+					primaryActionBtn(sh, fmt.Sprintf("基于 v%d 覆盖提交我的草稿", c.ServerLatest.Version), submitting, func() {
+						if submitting.Peek() {
+							return
+						}
 						trimmed := strings.TrimSpace(mergedDraft.Peek())
 						if trimmed == "" {
 							conflictErr.Set("记忆内容不能为空")
@@ -694,10 +724,15 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 							return
 						}
 						conflictErr.Set("")
+						submitting.Set(true)
 						go func() {
-							if err := sh.App.ResolveMemoryConflictSubmit(context.Background(), trimmed); err != nil {
-								sh.App.RunOnUI(func() { conflictErr.Set(formatMemoryActionError(err)) })
-							}
+							err := sh.App.ResolveMemoryConflictSubmit(context.Background(), trimmed)
+							sh.App.RunOnUI(func() {
+								submitting.Set(false)
+								if err != nil {
+									conflictErr.Set(formatMemoryActionError(err))
+								}
+							})
 						}()
 					})
 				},

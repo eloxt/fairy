@@ -61,7 +61,7 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 		shellUI.NewBotDialogOpen.Set(true)
 	}
 	toggleInspector := func(_ *mygo.MenuItem, _ *mygo.Window) {
-		if shellUI.App.Gate.Peek() != model.GateReady {
+		if shellUI.App.Gate.Peek() != model.GateReady || shellUI.ActiveRoute.Peek() != RouteChat {
 			return
 		}
 		shellUI.InspectorOpen.Set(!shellUI.InspectorOpen.Peek())

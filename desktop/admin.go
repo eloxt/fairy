@@ -128,6 +128,24 @@ func renderAdminView(sh *ShellUI) {
 	})
 }
 
+func refreshAdminAndUserModels(ctx context.Context, sh *ShellUI) {
+	_ = sh.App.LoadAdminAll(ctx)
+	userModels, err := sh.App.Client.ListModels(ctx)
+	sh.App.RunOnUI(func() {
+		var enabledFromAdmin []protocol.ModelDTO
+		for _, m := range sh.App.AdminModels.Peek() {
+			if m.IsEnabled && m.Provider != protocol.ProviderEmbedding {
+				enabledFromAdmin = append(enabledFromAdmin, m.ModelDTO)
+			}
+		}
+		if err == nil && (len(userModels) > 0 || len(enabledFromAdmin) == 0) {
+			sh.App.Models.Set(userModels)
+			return
+		}
+		sh.App.Models.Set(enabledFromAdmin)
+	})
+}
+
 func renderAdminModelsTab(sh *ShellUI) {
 	// --- Section 1: Chat Models state ---
 	addOpen := ui.NewSignal(false)
@@ -147,6 +165,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 	isDefault := ui.NewSignal(false)
 	isEnabled := ui.NewSignal(true)
 	addErr := ui.NewSignal("")
+	addSaving := ui.NewSignal(false)
 
 	editOpen := ui.NewSignal(false)
 	editingID := ui.NewSignal("")
@@ -165,6 +184,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 	editIsDefault := ui.NewSignal(false)
 	editIsEnabled := ui.NewSignal(true)
 	editErr := ui.NewSignal("")
+	editSaving := ui.NewSignal(false)
 
 	deleteConfirmOpen := ui.NewSignal(false)
 	pendingDeleteModel := ui.NewSignalFunc[*protocol.AdminModelDTO](nil, nil)
@@ -182,6 +202,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 	embEnabled := ui.NewSignal(false)
 	embErr := ui.NewSignal("")
 	embSavedNote := ui.NewSignal("")
+	embSaving := ui.NewSignal(false)
 	embSwitchConfirmOpen := ui.NewSignal(false)
 
 	applyEmbeddingConfig := func(cfg *model.AdminEmbeddingConfigDTO) {
@@ -230,8 +251,31 @@ func renderAdminModelsTab(sh *ShellUI) {
 	}
 
 	commitEmbeddingSave := func(wasSwitched bool) {
-		dims, _ := strconv.Atoi(strings.TrimSpace(embDimensions.Peek()))
-		priceIn, _ := strconv.ParseInt(strings.TrimSpace(embPriceInput.Peek()), 10, 64)
+		if embSaving.Peek() {
+			return
+		}
+		embErr.Set("")
+		embSavedNote.Set("")
+		dimsStr := strings.TrimSpace(embDimensions.Peek())
+		dims := 0
+		if dimsStr != "" {
+			v, err := strconv.Atoi(dimsStr)
+			if err != nil || v <= 0 {
+				embErr.Set("向量维度必须为正整数")
+				return
+			}
+			dims = v
+		}
+		priceStr := strings.TrimSpace(embPriceInput.Peek())
+		var priceIn int64
+		if priceStr != "" {
+			v, err := strconv.ParseInt(priceStr, 10, 64)
+			if err != nil || v < 0 {
+				embErr.Set("向量模型输入单价必须为非负整数")
+				return
+			}
+			priceIn = v
+		}
 		req := model.UpdateAdminEmbeddingConfigRequest{
 			Provider:         strings.TrimSpace(embProvider.Peek()),
 			BaseURL:          strings.TrimSpace(embBaseURL.Peek()),
@@ -242,11 +286,11 @@ func renderAdminModelsTab(sh *ShellUI) {
 			PriceInputMicros: priceIn,
 			Enabled:          embEnabled.Peek(),
 		}
-		embErr.Set("")
-		embSavedNote.Set("")
+		embSaving.Set(true)
 		go func() {
 			_, err := sh.App.SaveAdminEmbeddingConfig(context.Background(), req)
 			sh.App.RunOnUI(func() {
+				embSaving.Set(false)
 				if err != nil {
 					embErr.Set("保存失败：" + err.Error())
 					return
@@ -310,7 +354,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					ui.Text("名称").Style(s.Grow(1), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()))
 					ui.Text("供应商").Style(s.Width(96), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()))
 					ui.Text("输入 / 输出（1M）").Style(s.Width(136), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()), s.TextAlign(s.End))
-					ui.Box().Style(s.Width(132))
+					ui.Box().Style(s.Width(184))
 				})
 
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
@@ -357,7 +401,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 								s.Width(136), s.FontSize(12.5), s.TextAlign(s.End), s.TextColor(s.Palette.Text), tnumAttr(), s.NoShrink(true),
 							)
 
-							ui.Row().Style(s.Width(132), s.Align(s.Center), s.Justify(s.End), s.Gap(6), s.NoShrink(true)).Children(func() {
+							ui.Row().Style(s.Width(184), s.Align(s.Center), s.Justify(s.End), s.Gap(6), s.NoShrink(true)).Children(func() {
 								textLinkBtn("编辑", s.Palette.Accent, func() {
 									editingID.Set(m.ID)
 									editDisplayName.Set(m.DisplayName)
@@ -389,7 +433,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 												sh.App.RunOnUI(func() { errMsg.Set(err.Error()) })
 												return
 											}
-											_ = sh.App.LoadAdminAll(context.Background())
+											refreshAdminAndUserModels(context.Background(), sh)
 										}()
 									})
 								}
@@ -404,7 +448,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 											sh.App.RunOnUI(func() { errMsg.Set(err.Error()) })
 											return
 										}
-										_ = sh.App.LoadAdminAll(context.Background())
+										refreshAdminAndUserModels(context.Background(), sh)
 									}()
 								})
 								textLinkBtn("删除", s.Palette.Danger, func() {
@@ -499,7 +543,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			})
 
 			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
-				primaryActionBtn(sh, "保存向量模型配置", nil, func() {
+				primaryActionBtn(sh, "保存向量模型配置", embSaving, func() {
 					if isEmbeddingSwitched(false) {
 						embSwitchConfirmOpen.Set(true)
 						return
@@ -530,7 +574,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 						sh.App.RunOnUI(func() { errMsg.Set(err.Error()) })
 						return
 					}
-					_ = sh.App.LoadAdminAll(context.Background())
+					refreshAdminAndUserModels(context.Background(), sh)
 				}(m.ID)
 			},
 		},
@@ -613,23 +657,56 @@ func renderAdminModelsTab(sh *ShellUI) {
 		dialogFooter(sh,
 			func() { ghostActionBtn(sh, "取消", func() { addOpen.Set(false) }) },
 			func() {
-				primaryActionBtn(sh, "创建模型", nil, func() {
-					cw, _ := strconv.Atoi(strings.TrimSpace(ctxWindow.Peek()))
-					mo, _ := strconv.Atoi(strings.TrimSpace(maxOut.Peek()))
-					inM, _ := strconv.ParseInt(strings.TrimSpace(pIn.Peek()), 10, 64)
-					cwM, _ := strconv.ParseInt(strings.TrimSpace(pCW.Peek()), 10, 64)
-					crM, _ := strconv.ParseInt(strings.TrimSpace(pCR.Peek()), 10, 64)
-					outM, _ := strconv.ParseInt(strings.TrimSpace(pOut.Peek()), 10, 64)
+				primaryActionBtn(sh, "创建模型", addSaving, func() {
+					if addSaving.Peek() {
+						return
+					}
+					dn := strings.TrimSpace(displayName.Peek())
+					pmID := strings.TrimSpace(providerModelID.Peek())
+					if dn == "" || pmID == "" {
+						addErr.Set("展示名称和模型 ID 不能为空")
+						return
+					}
+					cw, err := strconv.Atoi(strings.TrimSpace(ctxWindow.Peek()))
+					if err != nil || cw <= 0 {
+						addErr.Set("上下文窗口必须为正整数")
+						return
+					}
+					mo, err := strconv.Atoi(strings.TrimSpace(maxOut.Peek()))
+					if err != nil || mo <= 0 {
+						addErr.Set("最大输出必须为正整数")
+						return
+					}
+					inM, err := strconv.ParseInt(strings.TrimSpace(pIn.Peek()), 10, 64)
+					if err != nil || inM < 0 {
+						addErr.Set("输入单价必须为非负整数")
+						return
+					}
+					cwM, err := strconv.ParseInt(strings.TrimSpace(pCW.Peek()), 10, 64)
+					if err != nil || cwM < 0 {
+						addErr.Set("缓存写入单价必须为非负整数")
+						return
+					}
+					crM, err := strconv.ParseInt(strings.TrimSpace(pCR.Peek()), 10, 64)
+					if err != nil || crM < 0 {
+						addErr.Set("缓存读取单价必须为非负整数")
+						return
+					}
+					outM, err := strconv.ParseInt(strings.TrimSpace(pOut.Peek()), 10, 64)
+					if err != nil || outM < 0 {
+						addErr.Set("输出单价必须为非负整数")
+						return
+					}
 					var bURL *string
 					if u := strings.TrimSpace(baseURL.Peek()); u != "" {
 						bURL = &u
 					}
 					req := protocol.CreateModelRequest{
 						Provider:              protocol.ModelProvider(provider.Peek()),
-						ProviderModelID:       strings.TrimSpace(providerModelID.Peek()),
+						ProviderModelID:       pmID,
 						BaseURL:               bURL,
 						APIKeyRef:             strings.TrimSpace(apiKeyRef.Peek()),
-						DisplayName:           strings.TrimSpace(displayName.Peek()),
+						DisplayName:           dn,
 						SupportsTools:         supportsTools.Peek(),
 						SupportsCaching:       supportsCaching.Peek(),
 						ContextWindow:         cw,
@@ -641,13 +718,33 @@ func renderAdminModelsTab(sh *ShellUI) {
 						IsDefault:             isDefault.Peek(),
 						IsEnabled:             isEnabled.Peek(),
 					}
+					addErr.Set("")
+					addSaving.Set(true)
 					go func() {
 						if _, err := sh.App.Client.AdminCreateModel(context.Background(), req); err != nil {
-							sh.App.RunOnUI(func() { addErr.Set(err.Error()) })
+							sh.App.RunOnUI(func() {
+								addSaving.Set(false)
+								addErr.Set(err.Error())
+							})
 							return
 						}
-						_ = sh.App.LoadAdminAll(context.Background())
+						refreshAdminAndUserModels(context.Background(), sh)
 						sh.App.RunOnUI(func() {
+							addSaving.Set(false)
+							displayName.Set("")
+							providerModelID.Set("")
+							apiKeyRef.Set("")
+							baseURL.Set("")
+							ctxWindow.Set("200000")
+							maxOut.Set("8192")
+							pIn.Set("0")
+							pCW.Set("0")
+							pCR.Set("0")
+							pOut.Set("0")
+							supportsTools.Set(true)
+							supportsCaching.Set(true)
+							isDefault.Set(false)
+							isEnabled.Set(true)
 							addErr.Set("")
 							addOpen.Set(false)
 						})
@@ -710,21 +807,52 @@ func renderAdminModelsTab(sh *ShellUI) {
 		dialogFooter(sh,
 			func() { ghostActionBtn(sh, "取消", func() { editOpen.Set(false) }) },
 			func() {
-				primaryActionBtn(sh, "保存模型修改", nil, func() {
+				primaryActionBtn(sh, "保存模型修改", editSaving, func() {
+					if editSaving.Peek() {
+						return
+					}
 					mid := editingID.Peek()
 					if mid == "" {
 						return
 					}
 					dn := strings.TrimSpace(editDisplayName.Peek())
 					pmID := strings.TrimSpace(editProviderModelID.Peek())
+					if dn == "" || pmID == "" {
+						editErr.Set("展示名称和模型 ID 不能为空")
+						return
+					}
 					akRef := strings.TrimSpace(editAPIKeyRef.Peek())
 					bURL := strings.TrimSpace(editBaseURL.Peek())
-					cw, _ := strconv.Atoi(strings.TrimSpace(editCtxWindow.Peek()))
-					mo, _ := strconv.Atoi(strings.TrimSpace(editMaxOut.Peek()))
-					inM, _ := strconv.ParseInt(strings.TrimSpace(editPIn.Peek()), 10, 64)
-					cwM, _ := strconv.ParseInt(strings.TrimSpace(editPCW.Peek()), 10, 64)
-					crM, _ := strconv.ParseInt(strings.TrimSpace(editPCR.Peek()), 10, 64)
-					outM, _ := strconv.ParseInt(strings.TrimSpace(editPOut.Peek()), 10, 64)
+					cw, err := strconv.Atoi(strings.TrimSpace(editCtxWindow.Peek()))
+					if err != nil || cw <= 0 {
+						editErr.Set("上下文窗口必须为正整数")
+						return
+					}
+					mo, err := strconv.Atoi(strings.TrimSpace(editMaxOut.Peek()))
+					if err != nil || mo <= 0 {
+						editErr.Set("最大输出必须为正整数")
+						return
+					}
+					inM, err := strconv.ParseInt(strings.TrimSpace(editPIn.Peek()), 10, 64)
+					if err != nil || inM < 0 {
+						editErr.Set("输入单价必须为非负整数")
+						return
+					}
+					cwM, err := strconv.ParseInt(strings.TrimSpace(editPCW.Peek()), 10, 64)
+					if err != nil || cwM < 0 {
+						editErr.Set("缓存写入单价必须为非负整数")
+						return
+					}
+					crM, err := strconv.ParseInt(strings.TrimSpace(editPCR.Peek()), 10, 64)
+					if err != nil || crM < 0 {
+						editErr.Set("缓存读取单价必须为非负整数")
+						return
+					}
+					outM, err := strconv.ParseInt(strings.TrimSpace(editPOut.Peek()), 10, 64)
+					if err != nil || outM < 0 {
+						editErr.Set("输出单价必须为非负整数")
+						return
+					}
 					tools := editSupportsTools.Peek()
 					caching := editSupportsCaching.Peek()
 					def := editIsDefault.Peek()
@@ -746,13 +874,19 @@ func renderAdminModelsTab(sh *ShellUI) {
 						IsDefault:             &def,
 						IsEnabled:             &en,
 					}
+					editErr.Set("")
+					editSaving.Set(true)
 					go func() {
 						if _, err := sh.App.Client.AdminUpdateModel(context.Background(), mid, req); err != nil {
-							sh.App.RunOnUI(func() { editErr.Set(err.Error()) })
+							sh.App.RunOnUI(func() {
+								editSaving.Set(false)
+								editErr.Set(err.Error())
+							})
 							return
 						}
-						_ = sh.App.LoadAdminAll(context.Background())
+						refreshAdminAndUserModels(context.Background(), sh)
 						sh.App.RunOnUI(func() {
+							editSaving.Set(false)
 							editErr.Set("")
 							editOpen.Set(false)
 						})
@@ -991,6 +1125,8 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	hotCountSig := ui.NewSignal("100")
 	softRatioSig := ui.NewSignal("0.2")
 	savedNote := ui.NewSignal("")
+	errNote := ui.NewSignal("")
+	saving := ui.NewSignal(false)
 
 	applySettings := func(cfg *protocol.SystemSettingsDTO) {
 		if cfg == nil {
@@ -1027,17 +1163,23 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		applySettings(cfg)
 	})
 
-	// Build chat model options from enabled chat models (excludes Embedding)
+	// Build chat model options without subscribing to sig.Get() so user picks never rebuild the Select (P2-3)
 	buildModelSelect := func(sig *ui.Signal[string], label string) {
 		ui.Dynamic(func() {
 			ids := []string{""}
 			idToName := map[string]string{"": "跟随平台默认"}
+			disabledNames := map[string]string{}
 			seen := map[string]bool{"": true}
 			for _, m := range sh.App.AdminModels.Get() {
-				if m.IsEnabled && m.Provider != protocol.ProviderEmbedding && !seen[m.ID] {
+				if m.Provider == protocol.ProviderEmbedding {
+					continue
+				}
+				if m.IsEnabled && !seen[m.ID] {
 					ids = append(ids, m.ID)
 					idToName[m.ID] = m.DisplayName
 					seen[m.ID] = true
+				} else if !m.IsEnabled {
+					disabledNames[m.ID] = m.DisplayName
 				}
 			}
 			// Fallback to user-visible Models list if AdminModels wasn't loaded yet
@@ -1050,11 +1192,29 @@ func renderAdminSettingsTab(sh *ShellUI) {
 					}
 				}
 			}
-			// Preserve an already-configured model ID even if currently disabled/unlisted
-			if cur := sig.Get(); cur != "" && !seen[cur] {
-				ids = append(ids, cur)
-				idToName[cur] = cur
+			// Track server settings reload (not sig.Get) so disabled/legacy IDs appear with friendly label
+			appendFallback := func(id string) {
+				if id == "" || seen[id] {
+					return
+				}
+				ids = append(ids, id)
+				seen[id] = true
+				if dn, ok := disabledNames[id]; ok && dn != "" {
+					idToName[id] = dn + "（已禁用）"
+				} else {
+					idToName[id] = "已禁用模型"
+				}
 			}
+			if cfg := sh.App.AdminSettings.Get(); cfg != nil {
+				if cfg.ExtractModelID != nil && sig == extractModelID {
+					appendFallback(*cfg.ExtractModelID)
+				}
+				if cfg.ContextCompactModelID != nil && sig == compactModelID {
+					appendFallback(*cfg.ContextCompactModelID)
+				}
+			}
+			appendFallback(sig.Peek())
+
 			ui.SelectNamed(sig, ids, func(v string) string {
 				if name, ok := idToName[v]; ok {
 					return name
@@ -1089,40 +1249,69 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.PaddingTop(16)).Children(func() {
-			ui.Show(func() bool { return savedNote.Get() != "" }, func() {
-				ui.Text(savedNote).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
-			}, func() {
+			ui.Dynamic(func() {
+				if en := errNote.Get(); en != "" {
+					ui.Text(en).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+					return
+				}
+				if sn := savedNote.Get(); sn != "" {
+					ui.Text(sn).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+					return
+				}
 				ui.Box()
 			})
-			primaryActionBtn(sh, "保存系统设置", nil, func() {
-				req := protocol.UpdateSystemSettingsRequest{}
-				if r, err := strconv.ParseFloat(strings.TrimSpace(rateSig.Peek()), 64); err == nil && r > 0 {
-					req.USDToCNYRate = &r
+			primaryActionBtn(sh, "保存系统设置", saving, func() {
+				if saving.Peek() {
+					return
 				}
-				if em := strings.TrimSpace(extractModelID.Peek()); em != "" {
-					req.ExtractModelID = &em
+				errNote.Set("")
+				savedNote.Set("")
+
+				r, err := strconv.ParseFloat(strings.TrimSpace(rateSig.Peek()), 64)
+				if err != nil || r <= 0 {
+					errNote.Set("请输入有效的正数汇率")
+					return
 				}
-				if cm := strings.TrimSpace(compactModelID.Peek()); cm != "" {
-					req.ContextCompactModelID = &cm
+				ht, err := strconv.Atoi(strings.TrimSpace(hotTokensSig.Peek()))
+				if err != nil || ht <= 0 {
+					errNote.Set("请输入有效的热记忆 Token 上限（正整数）")
+					return
 				}
-				ht, _ := strconv.Atoi(strings.TrimSpace(hotTokensSig.Peek()))
-				hc, _ := strconv.Atoi(strings.TrimSpace(hotCountSig.Peek()))
-				sr, _ := strconv.ParseFloat(strings.TrimSpace(softRatioSig.Peek()), 64)
-				if ht > 0 && hc > 0 {
-					req.MemoryBudget = &protocol.MemoryBudgetConfig{
+				hc, err := strconv.Atoi(strings.TrimSpace(hotCountSig.Peek()))
+				if err != nil || hc <= 0 {
+					errNote.Set("请输入有效的热记忆条数上限（正整数）")
+					return
+				}
+				sr, err := strconv.ParseFloat(strings.TrimSpace(softRatioSig.Peek()), 64)
+				if err != nil || sr < 0 || sr > 1 {
+					errNote.Set("请输入有效的软缓冲比例（0 到 1 之间）")
+					return
+				}
+
+				// Always assign pointers (including &"" for "跟随平台默认") so server can clear overrides (V3-P1-2)
+				em := strings.TrimSpace(extractModelID.Peek())
+				cm := strings.TrimSpace(compactModelID.Peek())
+				req := protocol.UpdateSystemSettingsRequest{
+					USDToCNYRate:          &r,
+					ExtractModelID:        &em,
+					ContextCompactModelID: &cm,
+					MemoryBudget: &protocol.MemoryBudgetConfig{
 						HotMaxTokens:    ht,
 						HotMaxCount:     hc,
 						SoftBufferRatio: sr,
-					}
+					},
 				}
+				saving.Set(true)
 				go func() {
 					updated, err := sh.App.Client.AdminUpdateSettings(context.Background(), req)
 					sh.App.RunOnUI(func() {
+						saving.Set(false)
 						if err != nil {
-							savedNote.Set("保存失败：" + err.Error())
+							errNote.Set("保存失败：" + err.Error())
 							return
 						}
 						sh.App.AdminSettings.Set(&updated)
+						errNote.Set("")
 						savedNote.Set("系统设置已更新")
 					})
 				}()

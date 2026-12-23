@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1145,5 +1146,416 @@ func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T)
 	mu.Unlock()
 	if gotReq.ExtractModelID == nil || *gotReq.ExtractModelID != "m-fast" || gotReq.ContextCompactModelID == nil || *gotReq.ContextCompactModelID != "m-pro" {
 		t.Fatalf("expected extract_model_id=m-fast and context_compact_model_id=m-pro, got %+v", gotReq)
+	}
+}
+
+
+func TestHeadlessV3P1_ReactiveMessageRowRetryHighlightAndStreaming(t *testing.T) {
+	now := time.Now().UTC()
+	deltaReady := make(chan struct{})
+	releaseStream := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-dyn-1/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			payload, _ := json.Marshal(protocol.SSEEnvelope{
+				ID:        "1",
+				Event:     protocol.SSEEventDelta,
+				RunID:     "run-dyn-1",
+				Timestamp: time.Now().UTC(),
+				Data:      protocol.SSEDeltaPayload{Text: "流式动态增量输出"},
+			})
+			_, _ = fmt.Fprintf(w, "id: 1\nevent: %s\ndata: %s\n\n", protocol.SSEEventDelta, payload)
+			flusher.Flush()
+			close(deltaReady)
+			select {
+			case <-releaseStream:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+	defer close(releaseStream)
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "p1_reactive.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+	app.Messages.Set([]protocol.MessageDTO{
+		{ID: "m-u1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "帮我检查响应性", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "m-a1", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "", Status: protocol.MessageStatusStreaming, CreatedAt: now},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// Initially RetryableMsgIDs is empty -> "重试" must NOT appear
+	if tt.HasText("重试") {
+		t.Fatalf("did not expect 重试 button before RetryableMsgIDs is set")
+	}
+
+	// Dynamically populate RetryableMsgIDs AFTER mount -> "重试" must appear reactively!
+	app.RetryableMsgIDs.Set(map[string]bool{"m-u1": true})
+	tt.Frame()
+	if !tt.HasText("重试") {
+		t.Fatalf("expected 重试 button to appear reactively on mounted row, texts=%v", tt.Texts())
+	}
+
+	// Dynamically toggle HighlightedSeq AFTER mount -> reactive style update without crashing or losing rows
+	app.HighlightedSeq.Set(1)
+	tt.Frame()
+	app.HighlightedSeq.Set(2)
+	tt.Frame()
+	if !tt.HasText("帮我检查响应性") {
+		t.Fatalf("expected message preserved across dynamic HighlightedSeq updates")
+	}
+
+	// Dynamically attach live run AFTER mount -> assistant row switches to markdown.Stream via ActiveRunVersion!
+	app.AttachRunStream("bot-1", "run-dyn-1", "m-u1", "m-a1")
+	select {
+	case <-deltaReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE delta")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("流式动态增量输出") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("流式动态增量输出") {
+		t.Fatalf("expected assistant row to reactively switch to markdown.Stream on ActiveRunVersion, texts=%v", tt.Texts())
+	}
+
+	// P2-5: ChatSearchOpen closes on Escape key
+	sh.ChatSearchOpen.Set(true)
+	tt.Frame()
+	if !tt.HasText("关闭查找") {
+		t.Fatalf("expected in-chat search open")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if sh.ChatSearchOpen.Peek() {
+		t.Fatalf("expected Escape key to close ChatSearchOpen")
+	}
+}
+
+func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T) {
+	var mu sync.Mutex
+	var patchReqs []protocol.UpdateSystemSettingsRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/admin/settings" {
+			var req protocol.UpdateSystemSettingsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			patchReqs = append(patchReqs, req)
+			mu.Unlock()
+			resp := protocol.SystemSettingsDTO{
+				ExtractModelID:        req.ExtractModelID,
+				ContextCompactModelID: req.ContextCompactModelID,
+			}
+			if req.USDToCNYRate != nil {
+				resp.USDToCNYRate = *req.USDToCNYRate
+			}
+			if req.MemoryBudget != nil {
+				resp.MemoryBudget = *req.MemoryBudget
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(resp))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "p1_sys_reset.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-owner", Email: "o@fairy.test", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u-owner", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+	app.AdminModels.Set([]protocol.AdminModelDTO{
+		{ModelDTO: protocol.ModelDTO{ID: "m-fast", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "gpt-4o-mini", DisplayName: "GPT-4o Mini", IsEnabled: true}},
+		{ModelDTO: protocol.ModelDTO{ID: "m-pro", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4", DisplayName: "Claude Sonnet 4", IsEnabled: true}},
+	})
+	// Initially configured to an unlisted/deleted UUID to also verify P2-3 friendly label ("已禁用模型", NOT raw UUID!)
+	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		USDToCNYRate:          7.2,
+		MemoryBudget:          protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+		ExtractModelID:        strPtr("uuid-deleted-model-999"),
+		ContextCompactModelID: strPtr("m-pro"),
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabSystem)
+	tt.Frame()
+
+	// P2-3: Unlisted model ID displays friendly label instead of raw UUID
+	if tt.HasText("uuid-deleted-model-999") || !tt.HasText("已禁用模型") {
+		t.Fatalf("expected friendly disabled label instead of raw UUID, texts=%v", tt.Texts())
+	}
+
+	// Switch both selects back to "跟随平台默认" via dropdown click
+	if err := tt.Click("记忆提取模型"); err != nil {
+		t.Fatalf("open extract model select: %v", err)
+	}
+	if err := tt.Click("跟随平台默认"); err != nil {
+		t.Fatalf("pick default extract model: %v", err)
+	}
+	if err := tt.Click("上下文压缩模型"); err != nil {
+		t.Fatalf("open compact model select: %v", err)
+	}
+	if err := tt.Click("跟随平台默认"); err != nil {
+		t.Fatalf("pick default compact model: %v", err)
+	}
+
+	if err := tt.Click("保存系统设置"); err != nil {
+		t.Fatalf("click 保存系统设置: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		n := len(patchReqs)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	reqs := append([]protocol.UpdateSystemSettingsRequest(nil), patchReqs...)
+	mu.Unlock()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 PATCH /v1/admin/settings request, got %d", len(reqs))
+	}
+	if reqs[0].ExtractModelID == nil || *reqs[0].ExtractModelID != "" {
+		t.Fatalf("V3-P1-2: expected non-nil empty ExtractModelID, got %v", reqs[0].ExtractModelID)
+	}
+	if reqs[0].ContextCompactModelID == nil || *reqs[0].ContextCompactModelID != "" {
+		t.Fatalf("V3-P1-2: expected non-nil empty ContextCompactModelID, got %v", reqs[0].ContextCompactModelID)
+	}
+
+	// P2-3: Invalid rate input shows explicit Chinese error and does NOT send PATCH
+	var rateBounds ui.Rect
+	foundRate := false
+	for _, ai := range tt.AccessAll() {
+		if ai.Focusable && ai.Name == "USD / CNY 汇率" {
+			rateBounds = ai.Bounds
+			foundRate = true
+			break
+		}
+	}
+	if !foundRate {
+		t.Fatalf("could not find focusable USD / CNY 汇率 input")
+	}
+	tt.ClickAt(ui.Point{X: rateBounds.X + rateBounds.W/2, Y: rateBounds.Y + rateBounds.H/2})
+	tt.Type("abc")
+	if err := tt.Click("保存系统设置"); err != nil {
+		t.Fatalf("click save with invalid rate: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("请输入有效的正数汇率") {
+		t.Fatalf("expected explicit Chinese rate validation error, texts=%v", tt.Texts())
+	}
+	mu.Lock()
+	afterCount := len(patchReqs)
+	mu.Unlock()
+	if afterCount != 1 {
+		t.Fatalf("invalid rate input must not send PATCH, got %d requests", afterCount)
+	}
+}
+
+func TestHeadlessV3P1_ConflictDismissedClearsStateAndNext422ShowsInlineError(t *testing.T) {
+	var patchCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/memories/mem-1" {
+			n := patchCount.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrConflict, "version conflict", map[string]any{
+					"latest": protocol.MemoryDTO{
+						ID:      "mem-1",
+						Scope:   protocol.MemoryScopeBot,
+						BotID:   strPtr("bot-1"),
+						Content: "服务端 v2 新内容",
+						Version: 2,
+					},
+				}))
+				return
+			}
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrMemoryBudgetExceeded, "hot memory full", nil))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "p1_conflict_esc.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+	app.BotMemory.Memories.Set([]protocol.MemoryDTO{
+		{ID: "mem-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Content: "旧记忆内容", Version: 1},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// 1. Open Edit Memory dialog and trigger 409 conflict
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("click 编辑: %v", err)
+	}
+	if err := tt.Click("保存修改"); err != nil {
+		t.Fatalf("click 保存修改 (409): %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("记忆保存冲突（409 版本冲突）") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("记忆保存冲突（409 版本冲突）") {
+		t.Fatalf("expected 409 conflict dialog open, texts=%v", tt.Texts())
+	}
+
+	// 2. Dismiss 409 conflict dialog via Escape -> MemoryConflict MUST be cleared to nil!
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if app.MemoryConflict.Peek() != nil {
+		t.Fatalf("V3-P1-4: dismissing 409 conflict dialog via Escape must clear MemoryConflict")
+	}
+
+	// 3. Re-open Edit Memory dialog and save -> 2nd PATCH returns 422 -> dialog MUST stay open & show inline error!
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("re-open 编辑: %v", err)
+	}
+	if err := tt.Click("保存修改"); err != nil {
+		t.Fatalf("click 保存修改 (422): %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("热记忆容量已满") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("编辑记忆") || !tt.HasText("热记忆容量已满") {
+		t.Fatalf("V3-P1-4: edit dialog must stay open with inline 422 error, texts=%v", tt.Texts())
+	}
+}
+
+func TestHeadlessV3P2_SettingsMountNoCallbackAndGateLeaveResetsOverlays(t *testing.T) {
+	sh := newTestShell(t)
+	var autoUpdateCallbacks atomic.Int32
+	sh.OnAutoUpdateSet = func(bool) {
+		autoUpdateCallbacks.Add(1)
+	}
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.AutoUpdate.Set(true)
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// P2-4: Mounting Settings -> General with AutoUpdate=true MUST NOT fire OnAutoUpdateSet!
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabGeneral)
+	tt.Frame()
+	if got := autoUpdateCallbacks.Load(); got != 0 {
+		t.Fatalf("P2-4: opening Settings -> General must not invoke OnAutoUpdateSet, got %d calls", got)
+	}
+
+	// P2-1: Leaving GateReady (logout / account_revoked) resets ActiveRoute & closes transient overlays
+	sh.PaletteState.Open.Set(true)
+	sh.NewBotDialogOpen.Set(true)
+	sh.ChatSearchOpen.Set(true)
+	tt.Frame()
+
+	sh.App.Gate.Set(model.GateLogin)
+	tt.Frame()
+	if sh.ActiveRoute.Peek() != RouteChat {
+		t.Fatalf("P2-1: expected ActiveRoute reset to RouteChat on leaving GateReady, got %v", sh.ActiveRoute.Peek())
+	}
+	if sh.PaletteState.Open.Peek() || sh.NewBotDialogOpen.Peek() || sh.ChatSearchOpen.Peek() {
+		t.Fatalf("P2-1: expected all transient overlays closed on leaving GateReady")
 	}
 }

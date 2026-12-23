@@ -24,6 +24,21 @@ func renderRootView(sh *ShellUI) {
 		}
 	})
 
+	// Reset route and transient overlays whenever leaving GateReady (logout or account_revoked).
+	gateInit := false
+	ui.Watch(sh.App.Gate.Get, func(g, _ model.AuthGate) {
+		if !gateInit {
+			gateInit = true
+			return
+		}
+		if g != model.GateReady {
+			sh.ActiveRoute.Set(RouteChat)
+			sh.PaletteState.Open.Set(false)
+			sh.NewBotDialogOpen.Set(false)
+			sh.ChatSearchOpen.Set(false)
+		}
+	})
+
 	// Auto-collapse right Inspector when window narrows below 1080px.
 	if ctx != nil {
 		if w := ctx.Size().Peek().Width; w > 0 && w < inspectorAutoCollapseWidth {
@@ -67,6 +82,11 @@ func renderRootView(sh *ShellUI) {
 			return
 		}
 		sh.ChatSearchOpen.Set(!sh.ChatSearchOpen.Peek())
+	})
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if sh.ChatSearchOpen.Peek() {
+			sh.ChatSearchOpen.Set(false)
+		}
 	})
 
 	ui.ToastViewport(func(v ui.Element) {

@@ -428,11 +428,12 @@ func dangerSoftBtn(sh *ShellUI, label string, onClick func()) ui.Element {
 			s.Padding(5, 12),
 			s.Radius(sh.PillRadius()),
 			s.Background(dangerSoftColor()),
+			s.TextColor(s.Palette.Danger),
 			s.Hover(s.Background(s.Palette.Danger), s.TextColor(s.Palette.AccentText)),
 		).
 		OnClick(onClick).
 		Children(func() {
-			ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Danger))
+			ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Medium))
 		})
 }
 

@@ -59,6 +59,14 @@ func renderChatArea(sh *ShellUI) {
 			botID := activeBotID.Get()
 			bot := sh.App.BotByID(botID)
 			if bot == nil {
+				if isMac {
+					ui.Box().Style(
+						s.Position(s.Absolute),
+						s.Top(0), s.Left(0), s.Right(0),
+						s.Height(48),
+						s.ZIndex(5),
+					).DragWindow()
+				}
 				ui.Column().Style(
 					s.Width(s.Fill),
 					s.Height(s.Fill),
@@ -89,6 +97,14 @@ func renderChatArea(sh *ShellUI) {
 					s.Height(68),
 					s.ZIndex(4),
 				).PassThrough(true).Material(glass.ScrollEdge{})
+
+				// Top 48px draggable window strip behind floating header capsules
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Top(0), s.Left(0), s.Right(0),
+					s.Height(48),
+					s.ZIndex(5),
+				).DragWindow()
 
 				// Floating Liquid Glass Header Capsules
 				renderMacFloatingChatHeader(sh, b)
@@ -196,8 +212,8 @@ func renderMacFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 				streaming := sh.App.StreamingBotIDs.Get()[botID]
 
 				renderBotAvatar(sh, meta.ID, meta.Avatar, meta.Name, 24, true)
-				ui.Text(meta.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-				ui.Text(modelLabel).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
+				ui.Text(meta.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true), s.MaxWidth(220))
+				ui.Text(modelLabel).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), s.SingleLine(true), s.MaxWidth(160))
 				if streaming {
 					statusDot(s.Palette.Accent).Tooltip("生成中")
 				}
@@ -300,10 +316,10 @@ func renderWindowsChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 				modelLabel := botDisplayModelName(snap, models)
 				streaming := sh.App.StreamingBotIDs.Get()[botID]
 
-				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0), s.Grow(1)).Children(func() {
 					renderBotAvatar(sh, meta.ID, meta.Avatar, meta.Name, 24, true)
-					ui.Text(meta.Name).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-					ui.Text(modelLabel).Style(s.FontSize(12), s.TextColor(textTertiaryColor()))
+					ui.Text(meta.Name).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+					ui.Text(modelLabel).Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.SingleLine(true))
 					if streaming {
 						statusDot(s.Palette.Accent).Tooltip("生成中")
 					}
@@ -479,7 +495,13 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, floatingChrome bool) {
 			list.EstimatedRowHeight(88).FollowEnd().Style(
 				s.Grow(1),
 				s.Width(s.Fill),
-				s.Padding(topPad, 26, botPad, 26),
+				s.Dynamic(func() s.Attr {
+					padT := topPad
+					if sh.App.HasMoreBefore.Get() {
+						padT = 8
+					}
+					return s.Padding(padT, 26, botPad, 26)
+				}),
 			)
 		})
 	})
@@ -489,17 +511,19 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 	m := msg
 	isUser := m.Role == protocol.MessageRoleUser
 	isMac := sh.IsMacOS()
-	highlighted := sh.App.HighlightedSeq.Get() == m.Seq && m.Seq > 0
 
-	_ = sh.App.ActiveRunVersion.Get()
-	var liveRun *model.ActiveRunStream
-	if run := sh.App.ActiveRunForBot(bot.ID); run != nil {
-		if _, asstID := run.GetMessageIDs(); asstID == m.ID {
-			liveRun = run
+	peekLiveRun := func() *model.ActiveRunStream {
+		if run := sh.App.ActiveRunForBot(bot.ID); run != nil {
+			if _, asstID := run.GetMessageIDs(); asstID == m.ID {
+				return run
+			}
 		}
+		return nil
 	}
-
-	isRetryable := isUser && sh.App.RetryableMsgIDs.Get()[m.ID]
+	liveRunForMsg := func() *model.ActiveRunStream {
+		_ = sh.App.ActiveRunVersion.Get()
+		return peekLiveRun()
+	}
 
 	align := s.Start
 	if isUser {
@@ -517,31 +541,33 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 			sh.App.QuoteTarget.Set(&cp)
 		})
 		menu.Item("复制").OnClick(func() {
-			copyMessageToClipboard(sh, m, liveRun)
+			copyMessageToClipboard(sh, m, peekLiveRun())
 		})
-		if isLatestAssistant && liveRun == nil && !sh.App.StreamingBotIDs.Peek()[bot.ID] {
+		if isLatestAssistant && peekLiveRun() == nil && !sh.App.StreamingBotIDs.Peek()[bot.ID] {
 			menu.Item("重新生成").OnClick(func() {
 				go func() { _, _ = sh.App.RegenerateLatest(context.Background(), bot.ID, m.ID) }()
 			})
 		}
 	}).Children(func() {
 		if isUser {
-			// User message: soft accent-tinted bubble, NO border
+			// User message: soft accent-tinted bubble, NO border unless highlighted reactively
 			rad := s.Radius(8, 8, 2, 8)
 			if isMac {
 				rad = s.Radius(16, 16, 5, 16)
 			}
-			bubble := ui.Column().Style(
+			ui.Column().Style(
 				s.MaxWidth(560),
 				s.Background(userBubbleColor(isMac)),
 				rad,
 				s.Padding(9, 14),
 				s.Gap(6),
-			)
-			if highlighted {
-				bubble.Style(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
-			}
-			bubble.Children(func() {
+				s.Dynamic(func() s.Attr {
+					if sh.App.HighlightedSeq.Get() == m.Seq && m.Seq > 0 {
+						return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
+					}
+					return s.BorderWidth(0)
+				}),
+			).Children(func() {
 				if m.ReplyToPreview != nil {
 					renderQuotePreviewInline(sh, bot, *m.ReplyToPreview)
 				}
@@ -557,20 +583,22 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 				}
 			})
 
-			renderMessageHoverBar(sh, bot, m, liveRun, isUser, isLatestAssistant, isRetryable)
+			renderMessageHoverBar(sh, bot, m, liveRunForMsg, peekLiveRun, isUser, isLatestAssistant)
 			return
 		}
 
-		// Assistant message: Borderless open document layout (NO box/card/border!)
-		row := ui.Row().Style(
+		// Assistant message: Borderless open document layout (reactive highlight via HighlightedSeq)
+		ui.Row().Style(
 			s.MaxWidth(740),
 			s.Align(s.Start),
 			s.Gap(11),
-		)
-		if highlighted {
-			row.Style(s.BorderWidth(0, 0, 0, 2), s.BorderColor(s.Palette.Accent), s.PaddingLeft(10))
-		}
-		row.Children(func() {
+			s.Dynamic(func() s.Attr {
+				if sh.App.HighlightedSeq.Get() == m.Seq && m.Seq > 0 {
+					return s.Of(s.BorderWidth(0, 0, 0, 2), s.BorderColor(s.Palette.Accent), s.PaddingLeft(10))
+				}
+				return s.Of(s.BorderWidth(0), s.PaddingLeft(0))
+			}),
+		).Children(func() {
 			ui.Box().Style(s.MarginTop(2), s.NoShrink(true)).Children(func() {
 				renderBotAvatar(sh, bot.ID, bot.Avatar, bot.Name, 24, true)
 			})
@@ -579,10 +607,10 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 					renderQuotePreviewInline(sh, bot, *m.ReplyToPreview)
 				}
 
-				// Minimal collapsible recall indicator (borderless quiet text)
+				// Minimal collapsible recall indicator (borderless quiet text, reactively tracks liveRun)
 				ui.Dynamic(func() {
 					meta := m.RecallMeta
-					if liveRun != nil {
+					if liveRun := liveRunForMsg(); liveRun != nil {
 						if lm := liveRun.RecallMeta.Get(); lm != nil {
 							meta = lm
 						}
@@ -638,7 +666,7 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 					})
 				})
 
-				// Markdown body (streaming or completed)
+				// Markdown body (reactively switches between markdown.Stream and markdown.View on ActiveRunVersion)
 				mdOpts := &markdown.Options{
 					PreserveLineBreaks: true,
 					Menu: func(menu *ui.Menu, _ string) {
@@ -648,11 +676,13 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 						})
 					},
 				}
-				if liveRun != nil {
-					markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
-				} else {
-					markdown.View(m.Content, mdOpts)
-				}
+				ui.Dynamic(func() {
+					if liveRun := liveRunForMsg(); liveRun != nil {
+						markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
+					} else {
+						markdown.View(m.Content, mdOpts)
+					}
+				})
 
 				// Exception status only when Stopped or Failed
 				if m.Status == protocol.MessageStatusStopped {
@@ -661,10 +691,10 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 					ui.Text("生成失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
 				}
 
-				// Single-line quiet memory whisper (NO box/banner!)
+				// Single-line quiet memory whisper (NO box/banner, reactively tracks liveRun)
 				ui.Dynamic(func() {
 					events := m.MemoryEvents
-					if liveRun != nil {
+					if liveRun := liveRunForMsg(); liveRun != nil {
 						if le := liveRun.MemoryEvents.Get(); len(le) > 0 {
 							events = le
 						}
@@ -711,7 +741,7 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 					})
 				})
 
-				renderMessageHoverBar(sh, bot, m, liveRun, isUser, isLatestAssistant, false)
+				renderMessageHoverBar(sh, bot, m, liveRunForMsg, peekLiveRun, isUser, isLatestAssistant)
 			})
 		})
 	})
@@ -739,20 +769,28 @@ func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.Quot
 	})
 }
 
-func renderMessageHoverBar(sh *ShellUI, bot protocol.BotDTO, m protocol.MessageDTO, liveRun *model.ActiveRunStream, isUser, isLatestAssistant, isRetryable bool) {
+func renderMessageHoverBar(
+	sh *ShellUI,
+	bot protocol.BotDTO,
+	m protocol.MessageDTO,
+	liveRunForMsg func() *model.ActiveRunStream,
+	peekLiveRun func() *model.ActiveRunStream,
+	isUser, isLatestAssistant bool,
+) {
 	isMac := sh.IsMacOS()
-	visibility := s.Of(s.Opacity(0), s.GroupHover(s.Opacity(1)))
-	if isRetryable {
-		// Retryable failed / 0-char stopped user message stays immediately visible
-		visibility = s.Opacity(1)
-	}
 
 	bar := ui.Row().Style(
 		s.Align(s.Center),
 		s.Gap(2),
 		s.Padding(2, 4),
 		s.Radius(sh.PillRadius()),
-		visibility,
+		s.Dynamic(func() s.Attr {
+			if isUser && sh.App.RetryableMsgIDs.Get()[m.ID] {
+				// Retryable failed / 0-char stopped user message stays immediately visible
+				return s.Opacity(1)
+			}
+			return s.Of(s.Opacity(0), s.GroupHover(s.Opacity(1)))
+		}),
 	)
 	if isMac {
 		bar.Material(glass.Glass{})
@@ -784,15 +822,19 @@ func renderMessageHoverBar(sh *ShellUI, bot protocol.BotDTO, m protocol.MessageD
 			sh.App.QuoteTarget.Set(&cp)
 		})
 		miniAct("复制", s.Palette.TextMuted, func() {
-			copyMessageToClipboard(sh, m, liveRun)
+			copyMessageToClipboard(sh, m, peekLiveRun())
 		})
-		if isRetryable {
-			miniAct("重试", s.Palette.Accent, func() {
-				go func() { _, _ = sh.App.RetryUserMessage(context.Background(), bot.ID, m) }()
+		if isUser {
+			ui.Show(func() bool { return sh.App.RetryableMsgIDs.Get()[m.ID] }, func() {
+				miniAct("重试", s.Palette.Accent, func() {
+					go func() { _, _ = sh.App.RetryUserMessage(context.Background(), bot.ID, m) }()
+				})
 			})
 		}
-		if isLatestAssistant && liveRun == nil {
-			ui.Show(func() bool { return !sh.App.StreamingBotIDs.Get()[bot.ID] }, func() {
+		if isLatestAssistant {
+			ui.Show(func() bool {
+				return liveRunForMsg() == nil && !sh.App.StreamingBotIDs.Get()[bot.ID]
+			}, func() {
 				miniAct("重新生成", s.Palette.TextMuted, func() {
 					go func() { _, _ = sh.App.RegenerateLatest(context.Background(), bot.ID, m.ID) }()
 				})
