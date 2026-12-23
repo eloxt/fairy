@@ -1,0 +1,199 @@
+package realtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// RedisBus implements RealtimeBus backed by Redis Pub/Sub.
+type RedisBus struct {
+	client *redis.Client
+}
+
+type redisSub struct {
+	pubsub *redis.PubSub
+	ch     chan []byte
+	once   sync.Once
+}
+
+func NewRedisClient(redisURL string) (*redis.Client, error) {
+	opts, err := redis.ParseURL(redisURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse redis url: %w", err)
+	}
+	return redis.NewClient(opts), nil
+}
+
+func NewRedisBus(client *redis.Client) *RedisBus {
+	return &RedisBus{client: client}
+}
+
+func (b *RedisBus) Publish(ctx context.Context, channel string, payload []byte) error {
+	return b.client.Publish(ctx, channel, payload).Err()
+}
+
+func (b *RedisBus) Subscribe(ctx context.Context, channel string) (Subscription, error) {
+	ps := b.client.Subscribe(ctx, channel)
+	if _, err := ps.Receive(ctx); err != nil {
+		_ = ps.Close()
+		return nil, fmt.Errorf("redis subscribe %s: %w", channel, err)
+	}
+	sub := &redisSub{
+		pubsub: ps,
+		ch:     make(chan []byte, 64),
+	}
+	go func() {
+		defer sub.once.Do(func() { close(sub.ch) })
+		msgCh := ps.Channel()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = ps.Close()
+				return
+			case msg, ok := <-msgCh:
+				if !ok {
+					return
+				}
+				payload := []byte(msg.Payload)
+				select {
+				case sub.ch <- payload:
+				default:
+				}
+			}
+		}
+	}()
+	return sub, nil
+}
+
+func (b *RedisBus) Close() error {
+	return nil
+}
+
+func (s *redisSub) Messages() <-chan []byte {
+	return s.ch
+}
+
+func (s *redisSub) Close() error {
+	err := s.pubsub.Close()
+	s.once.Do(func() {
+		close(s.ch)
+	})
+	return err
+}
+
+// RedisStateCache implements StateCache backed by Redis.
+type RedisStateCache struct {
+	client *redis.Client
+}
+
+func NewRedisStateCache(client *redis.Client) *RedisStateCache {
+	return &RedisStateCache{client: client}
+}
+
+func authStateKey(userID string) string {
+	return "fairy:auth_state:" + userID
+}
+
+func botLockKey(botID string) string {
+	return "fairy:bot_lock:" + botID
+}
+
+func rateLimitKey(key string) string {
+	return "fairy:rate:" + key
+}
+
+func (c *RedisStateCache) GetAuthState(ctx context.Context, userID string) (*AuthState, bool, error) {
+	raw, err := c.client.Get(ctx, authStateKey(userID)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var state AuthState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return nil, false, err
+	}
+	return &state, true, nil
+}
+
+func (c *RedisStateCache) SetAuthState(ctx context.Context, state AuthState, ttl time.Duration) error {
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return c.client.Set(ctx, authStateKey(state.UserID), raw, ttl).Err()
+}
+
+func (c *RedisStateCache) DeleteAuthState(ctx context.Context, userID string) error {
+	return c.client.Del(ctx, authStateKey(userID)).Err()
+}
+
+func (c *RedisStateCache) TokenVersion(ctx context.Context, userID string) (int, bool, error) {
+	state, ok, err := c.GetAuthState(ctx, userID)
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	return state.TokenVersion, true, nil
+}
+
+func (c *RedisStateCache) AcquireBotRunLock(ctx context.Context, botID, runID string, ttl time.Duration) (bool, error) {
+	return c.client.SetNX(ctx, botLockKey(botID), runID, ttl).Result()
+}
+
+var renewLockScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("PEXPIRE", KEYS[1], ARGV[2])
+else
+	return 0
+end
+`)
+
+func (c *RedisStateCache) RenewBotRunLock(ctx context.Context, botID, runID string, ttl time.Duration) (bool, error) {
+	res, err := renewLockScript.Run(ctx, c.client, []string{botLockKey(botID)}, runID, ttl.Milliseconds()).Int()
+	if err != nil {
+		return false, err
+	}
+	return res == 1, nil
+}
+
+var releaseLockScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+else
+	return 0
+end
+`)
+
+func (c *RedisStateCache) ReleaseBotRunLock(ctx context.Context, botID, runID string) error {
+	return releaseLockScript.Run(ctx, c.client, []string{botLockKey(botID)}, runID).Err()
+}
+
+var rateLimitScript = redis.NewScript(`
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+	redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+return current
+`)
+
+func (c *RedisStateCache) AllowRateLimit(ctx context.Context, key string, limit int, window time.Duration) (bool, int, error) {
+	if limit <= 0 {
+		return true, 0, nil
+	}
+	n, err := rateLimitScript.Run(ctx, c.client, []string{rateLimitKey(key)}, window.Milliseconds()).Int()
+	if err != nil {
+		return false, 0, err
+	}
+	return n <= limit, n, nil
+}
+
+func (c *RedisStateCache) Close() error {
+	return nil
+}

@@ -1,0 +1,805 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eloxt/fairy/shared/protocol"
+	"github.com/google/uuid"
+)
+
+// MemoryRecord is a lightweight representation stored in MemoryStore to verify bot-delete isolation in Phase 1 tests.
+type MemoryRecord struct {
+	ID      string
+	UserID  string
+	BotID   *string // nil => global personal profile memory
+	Content string
+}
+
+type MessageRecord struct {
+	ID      string
+	UserID  string
+	BotID   string
+	Content string
+}
+
+type TopicSegmentRecord struct {
+	ID     string
+	UserID string
+	BotID  string
+}
+
+type BlocklistRecord struct {
+	ID         string
+	UserID     string
+	BotID      *string // nil => global blocklist entry
+	IntentText string
+}
+
+type memState struct {
+	users         map[string]User
+	sessions      map[string]UserSession
+	resetCodes    map[string]PasswordResetCode
+	models        map[string]Model
+	settings      map[string]SettingRecord
+	bots          map[string]Bot
+	usage         []UsageEntry
+	syncEvents    []SyncEvent
+	nextSyncSeq   int64
+	memories      map[string]MemoryRecord
+	messages      map[string]MessageRecord
+	topicSegments map[string]TopicSegmentRecord
+	blocklist     map[string]BlocklistRecord
+}
+
+func newMemState() *memState {
+	now := time.Now().UTC()
+	return &memState{
+		users:      make(map[string]User),
+		sessions:   make(map[string]UserSession),
+		resetCodes: make(map[string]PasswordResetCode),
+		models:     make(map[string]Model),
+		settings: map[string]SettingRecord{
+			"usd_to_cny_rate": {
+				Key:       "usd_to_cny_rate",
+				ValueJSON: []byte("7.2"),
+				UpdatedAt: now,
+			},
+			"memory_budget": {
+				Key:       "memory_budget",
+				ValueJSON: []byte(`{"hot_max_tokens":2500,"hot_max_count":100,"soft_buffer_ratio":0.2}`),
+				UpdatedAt: now,
+			},
+		},
+		bots:          make(map[string]Bot),
+		usage:         make([]UsageEntry, 0),
+		syncEvents:    make([]SyncEvent, 0),
+		nextSyncSeq:   0,
+		memories:      make(map[string]MemoryRecord),
+		messages:      make(map[string]MessageRecord),
+		topicSegments: make(map[string]TopicSegmentRecord),
+		blocklist:     make(map[string]BlocklistRecord),
+	}
+}
+
+func (s *memState) clone() *memState {
+	cp := &memState{
+		users:         make(map[string]User, len(s.users)),
+		sessions:      make(map[string]UserSession, len(s.sessions)),
+		resetCodes:    make(map[string]PasswordResetCode, len(s.resetCodes)),
+		models:        make(map[string]Model, len(s.models)),
+		settings:      make(map[string]SettingRecord, len(s.settings)),
+		bots:          make(map[string]Bot, len(s.bots)),
+		usage:         append([]UsageEntry(nil), s.usage...),
+		syncEvents:    append([]SyncEvent(nil), s.syncEvents...),
+		nextSyncSeq:   s.nextSyncSeq,
+		memories:      make(map[string]MemoryRecord, len(s.memories)),
+		messages:      make(map[string]MessageRecord, len(s.messages)),
+		topicSegments: make(map[string]TopicSegmentRecord, len(s.topicSegments)),
+		blocklist:     make(map[string]BlocklistRecord, len(s.blocklist)),
+	}
+	for k, v := range s.users {
+		cp.users[k] = v
+	}
+	for k, v := range s.sessions {
+		cp.sessions[k] = v
+	}
+	for k, v := range s.resetCodes {
+		cp.resetCodes[k] = v
+	}
+	for k, v := range s.models {
+		cp.models[k] = v
+	}
+	for k, v := range s.settings {
+		v.ValueJSON = append([]byte(nil), v.ValueJSON...)
+		cp.settings[k] = v
+	}
+	for k, v := range s.bots {
+		cp.bots[k] = v
+	}
+	for k, v := range s.memories {
+		cp.memories[k] = v
+	}
+	for k, v := range s.messages {
+		cp.messages[k] = v
+	}
+	for k, v := range s.topicSegments {
+		cp.topicSegments[k] = v
+	}
+	for k, v := range s.blocklist {
+		cp.blocklist[k] = v
+	}
+	return cp
+}
+
+// MemoryStore implements Store in memory with full transactional rollback semantics for fast tests.
+type MemoryStore struct {
+	mu    *sync.Mutex
+	state *memState
+	inTx  bool
+}
+
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		mu:    &sync.Mutex{},
+		state: newMemState(),
+	}
+}
+
+func (m *MemoryStore) lock() func() {
+	if m.inTx {
+		return func() {}
+	}
+	m.mu.Lock()
+	return m.mu.Unlock
+}
+
+func (m *MemoryStore) InTx(ctx context.Context, fn func(ctx context.Context, tx Store) error) error {
+	if m.inTx {
+		return fn(ctx, m)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	txStore := &MemoryStore{
+		mu:    m.mu,
+		state: m.state.clone(),
+		inTx:  true,
+	}
+	if err := fn(ctx, txStore); err != nil {
+		return err
+	}
+	m.state = txStore.state
+	return nil
+}
+
+// Test helpers for seeding and asserting bot-delete isolation in Phase 1 tests.
+
+func (m *MemoryStore) SeedMemory(rec MemoryRecord) MemoryRecord {
+	unlock := m.lock()
+	defer unlock()
+	if rec.ID == "" {
+		rec.ID = uuid.NewString()
+	}
+	m.state.memories[rec.ID] = rec
+	return rec
+}
+
+func (m *MemoryStore) SeedMessage(rec MessageRecord) MessageRecord {
+	unlock := m.lock()
+	defer unlock()
+	if rec.ID == "" {
+		rec.ID = uuid.NewString()
+	}
+	m.state.messages[rec.ID] = rec
+	return rec
+}
+
+func (m *MemoryStore) SeedTopicSegment(rec TopicSegmentRecord) TopicSegmentRecord {
+	unlock := m.lock()
+	defer unlock()
+	if rec.ID == "" {
+		rec.ID = uuid.NewString()
+	}
+	m.state.topicSegments[rec.ID] = rec
+	return rec
+}
+
+func (m *MemoryStore) SeedBlocklist(rec BlocklistRecord) BlocklistRecord {
+	unlock := m.lock()
+	defer unlock()
+	if rec.ID == "" {
+		rec.ID = uuid.NewString()
+	}
+	m.state.blocklist[rec.ID] = rec
+	return rec
+}
+
+func (m *MemoryStore) SnapshotIsolationCounts(userID string) (globalMemories, botMemories, messages, segments, globalBlocklist, botBlocklist int) {
+	unlock := m.lock()
+	defer unlock()
+	for _, r := range m.state.memories {
+		if r.UserID != userID {
+			continue
+		}
+		if r.BotID == nil {
+			globalMemories++
+		} else {
+			botMemories++
+		}
+	}
+	for _, r := range m.state.messages {
+		if r.UserID == userID {
+			messages++
+		}
+	}
+	for _, r := range m.state.topicSegments {
+		if r.UserID == userID {
+			segments++
+		}
+	}
+	for _, r := range m.state.blocklist {
+		if r.UserID != userID {
+			continue
+		}
+		if r.BotID == nil {
+			globalBlocklist++
+		} else {
+			botBlocklist++
+		}
+	}
+	return
+}
+
+func (m *MemoryStore) CreateUser(_ context.Context, u User) (User, error) {
+	unlock := m.lock()
+	defer unlock()
+	emailKey := strings.ToLower(strings.TrimSpace(u.Email))
+	for _, existing := range m.state.users {
+		if strings.ToLower(strings.TrimSpace(existing.Email)) == emailKey {
+			return User{}, ErrDuplicateEmail
+		}
+	}
+	now := time.Now().UTC()
+	if u.ID == "" {
+		u.ID = uuid.NewString()
+	}
+	if u.TokenVersion <= 0 {
+		u.TokenVersion = 1
+	}
+	if u.CreatedAt.IsZero() {
+		u.CreatedAt = now
+	}
+	if u.UpdatedAt.IsZero() {
+		u.UpdatedAt = now
+	}
+	u.Email = strings.TrimSpace(u.Email)
+	m.state.users[u.ID] = u
+	return u, nil
+}
+
+func (m *MemoryStore) GetUserByID(_ context.Context, id string) (User, error) {
+	unlock := m.lock()
+	defer unlock()
+	u, ok := m.state.users[id]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	return u, nil
+}
+
+func (m *MemoryStore) GetUserByEmail(_ context.Context, email string) (User, error) {
+	unlock := m.lock()
+	defer unlock()
+	target := strings.ToLower(strings.TrimSpace(email))
+	for _, u := range m.state.users {
+		if strings.ToLower(strings.TrimSpace(u.Email)) == target {
+			return u, nil
+		}
+	}
+	return User{}, ErrNotFound
+}
+
+func (m *MemoryStore) ListUsers(_ context.Context, statusFilter string) ([]User, error) {
+	unlock := m.lock()
+	defer unlock()
+	out := make([]User, 0, len(m.state.users))
+	for _, u := range m.state.users {
+		if statusFilter != "" && string(u.Status) != statusFilter {
+			continue
+		}
+		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateUserStatus(_ context.Context, userID string, status protocol.UserStatus, reviewedBy *string, reviewedAt *time.Time, bumpTokenVersion bool) (User, error) {
+	unlock := m.lock()
+	defer unlock()
+	u, ok := m.state.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	u.Status = status
+	if reviewedBy != nil {
+		u.ReviewedBy = reviewedBy
+	}
+	if reviewedAt != nil {
+		u.ReviewedAt = reviewedAt
+	}
+	if bumpTokenVersion {
+		u.TokenVersion++
+	}
+	u.UpdatedAt = time.Now().UTC()
+	m.state.users[userID] = u
+	return u, nil
+}
+
+func (m *MemoryStore) UpdateUserPasswordAndBumpTokenVersion(_ context.Context, userID, passwordHash string) (User, error) {
+	unlock := m.lock()
+	defer unlock()
+	u, ok := m.state.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	u.PasswordHash = passwordHash
+	u.TokenVersion++
+	u.UpdatedAt = time.Now().UTC()
+	m.state.users[userID] = u
+	return u, nil
+}
+
+func (m *MemoryStore) CreateSession(_ context.Context, s UserSession) (UserSession, error) {
+	unlock := m.lock()
+	defer unlock()
+	now := time.Now().UTC()
+	if s.ID == "" {
+		s.ID = uuid.NewString()
+	}
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = now
+	}
+	if s.LastSeenAt.IsZero() {
+		s.LastSeenAt = now
+	}
+	m.state.sessions[s.ID] = s
+	return s, nil
+}
+
+func (m *MemoryStore) GetSessionByRefreshHash(_ context.Context, refreshTokenHash string) (UserSession, error) {
+	unlock := m.lock()
+	defer unlock()
+	for _, s := range m.state.sessions {
+		if s.RefreshTokenHash == refreshTokenHash {
+			return s, nil
+		}
+	}
+	return UserSession{}, ErrNotFound
+}
+
+func (m *MemoryStore) RevokeSessionByID(_ context.Context, sessionID string) error {
+	unlock := m.lock()
+	defer unlock()
+	s, ok := m.state.sessions[sessionID]
+	if !ok {
+		return nil
+	}
+	now := time.Now().UTC()
+	s.RevokedAt = &now
+	m.state.sessions[sessionID] = s
+	return nil
+}
+
+func (m *MemoryStore) RevokeSessionByRefreshHash(_ context.Context, refreshTokenHash string) error {
+	unlock := m.lock()
+	defer unlock()
+	now := time.Now().UTC()
+	for id, s := range m.state.sessions {
+		if s.RefreshTokenHash == refreshTokenHash && s.RevokedAt == nil {
+			s.RevokedAt = &now
+			m.state.sessions[id] = s
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) RevokeAllUserSessions(_ context.Context, userID string) error {
+	unlock := m.lock()
+	defer unlock()
+	now := time.Now().UTC()
+	for id, s := range m.state.sessions {
+		if s.UserID == userID && s.RevokedAt == nil {
+			s.RevokedAt = &now
+			m.state.sessions[id] = s
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) CreatePasswordResetCode(_ context.Context, rc PasswordResetCode) (PasswordResetCode, error) {
+	unlock := m.lock()
+	defer unlock()
+	if rc.ID == "" {
+		rc.ID = uuid.NewString()
+	}
+	if rc.CreatedAt.IsZero() {
+		rc.CreatedAt = time.Now().UTC()
+	}
+	m.state.resetCodes[rc.ID] = rc
+	return rc, nil
+}
+
+func (m *MemoryStore) ConsumePasswordResetCode(_ context.Context, userID, codeHash string, now time.Time) (PasswordResetCode, error) {
+	unlock := m.lock()
+	defer unlock()
+	for id, rc := range m.state.resetCodes {
+		if rc.UserID == userID && rc.CodeHash == codeHash && rc.UsedAt == nil && now.Before(rc.ExpiresAt) {
+			t := now.UTC()
+			rc.UsedAt = &t
+			m.state.resetCodes[id] = rc
+			return rc, nil
+		}
+	}
+	return PasswordResetCode{}, ErrInvalidResetCode
+}
+
+func (m *MemoryStore) CreateModel(_ context.Context, mod Model) (Model, error) {
+	unlock := m.lock()
+	defer unlock()
+	now := time.Now().UTC()
+	if mod.ID == "" {
+		mod.ID = uuid.NewString()
+	}
+	if mod.CreatedAt.IsZero() {
+		mod.CreatedAt = now
+	}
+	mod.UpdatedAt = now
+	if mod.IsDefault {
+		for id, existing := range m.state.models {
+			if existing.IsDefault {
+				existing.IsDefault = false
+				existing.UpdatedAt = now
+				m.state.models[id] = existing
+			}
+		}
+	}
+	m.state.models[mod.ID] = mod
+	return mod, nil
+}
+
+func (m *MemoryStore) GetModelByID(_ context.Context, id string) (Model, error) {
+	unlock := m.lock()
+	defer unlock()
+	mod, ok := m.state.models[id]
+	if !ok {
+		return Model{}, ErrNotFound
+	}
+	return mod, nil
+}
+
+func (m *MemoryStore) GetDefaultModel(_ context.Context) (*Model, error) {
+	unlock := m.lock()
+	defer unlock()
+	for _, mod := range m.state.models {
+		if mod.IsDefault && mod.IsEnabled {
+			cp := mod
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (m *MemoryStore) ListModels(_ context.Context, enabledOnly bool) ([]Model, error) {
+	unlock := m.lock()
+	defer unlock()
+	out := make([]Model, 0, len(m.state.models))
+	for _, mod := range m.state.models {
+		if enabledOnly && !mod.IsEnabled {
+			continue
+		}
+		out = append(out, mod)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateModel(_ context.Context, mod Model) (Model, error) {
+	unlock := m.lock()
+	defer unlock()
+	if _, ok := m.state.models[mod.ID]; !ok {
+		return Model{}, ErrNotFound
+	}
+	now := time.Now().UTC()
+	if mod.IsDefault {
+		for id, existing := range m.state.models {
+			if id != mod.ID && existing.IsDefault {
+				existing.IsDefault = false
+				existing.UpdatedAt = now
+				m.state.models[id] = existing
+			}
+		}
+	}
+	mod.UpdatedAt = now
+	m.state.models[mod.ID] = mod
+	return mod, nil
+}
+
+func (m *MemoryStore) DeleteModel(_ context.Context, id string) error {
+	unlock := m.lock()
+	defer unlock()
+	if _, ok := m.state.models[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.state.models, id)
+	for botID, b := range m.state.bots {
+		if b.ModelID != nil && *b.ModelID == id {
+			b.ModelID = nil
+			m.state.bots[botID] = b
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) GetSetting(_ context.Context, key string) (SettingRecord, bool, error) {
+	unlock := m.lock()
+	defer unlock()
+	rec, ok := m.state.settings[key]
+	if !ok {
+		return SettingRecord{}, false, nil
+	}
+	rec.ValueJSON = append([]byte(nil), rec.ValueJSON...)
+	return rec, true, nil
+}
+
+func (m *MemoryStore) SetSetting(_ context.Context, key string, valueJSON []byte) (SettingRecord, error) {
+	unlock := m.lock()
+	defer unlock()
+	if !json.Valid(valueJSON) {
+		return SettingRecord{}, ErrConflict
+	}
+	rec := SettingRecord{
+		Key:       key,
+		ValueJSON: append([]byte(nil), valueJSON...),
+		UpdatedAt: time.Now().UTC(),
+	}
+	m.state.settings[key] = rec
+	return rec, nil
+}
+
+func (m *MemoryStore) ListSettings(_ context.Context) (map[string]SettingRecord, error) {
+	unlock := m.lock()
+	defer unlock()
+	out := make(map[string]SettingRecord, len(m.state.settings))
+	for k, v := range m.state.settings {
+		v.ValueJSON = append([]byte(nil), v.ValueJSON...)
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) CreateBot(_ context.Context, b Bot) (Bot, error) {
+	unlock := m.lock()
+	defer unlock()
+	now := time.Now().UTC()
+	if b.ID == "" {
+		b.ID = uuid.NewString()
+	}
+	if b.CreatedAt.IsZero() {
+		b.CreatedAt = now
+	}
+	b.UpdatedAt = now
+	m.state.bots[b.ID] = b
+	return b, nil
+}
+
+func (m *MemoryStore) EnsureDefaultBot(_ context.Context, userID string, defaultModelID *string) (Bot, bool, error) {
+	unlock := m.lock()
+	defer unlock()
+	for _, existing := range m.state.bots {
+		if existing.UserID == userID && existing.IsDefault && existing.DeletedAt == nil {
+			return existing, false, nil
+		}
+	}
+	now := time.Now().UTC()
+	b := Bot{
+		ID:                uuid.NewString(),
+		UserID:            userID,
+		Name:              "Fairy",
+		Avatar:            "sparkles",
+		Bio:               "Your default personal AI assistant",
+		SystemPrompt:      DefaultFairyBotPrompt,
+		ModelID:           defaultModelID,
+		AutoMemoryEnabled: true,
+		IsPinned:          true,
+		IsDefault:         true,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	m.state.bots[b.ID] = b
+	return b, true, nil
+}
+
+func (m *MemoryStore) GetBotByID(_ context.Context, userID, botID string) (Bot, error) {
+	unlock := m.lock()
+	defer unlock()
+	b, ok := m.state.bots[botID]
+	if !ok || b.UserID != userID || b.DeletedAt != nil {
+		return Bot{}, ErrNotFound
+	}
+	return b, nil
+}
+
+func (m *MemoryStore) GetBotByIDAnyStatus(_ context.Context, userID, botID string) (Bot, error) {
+	unlock := m.lock()
+	defer unlock()
+	b, ok := m.state.bots[botID]
+	if !ok || b.UserID != userID {
+		return Bot{}, ErrNotFound
+	}
+	return b, nil
+}
+
+func (m *MemoryStore) ListBots(_ context.Context, userID, searchQuery string) ([]Bot, error) {
+	unlock := m.lock()
+	defer unlock()
+	q := strings.ToLower(strings.TrimSpace(searchQuery))
+	out := make([]Bot, 0)
+	for _, b := range m.state.bots {
+		if b.UserID != userID || b.DeletedAt != nil {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(b.Name), q) {
+			continue
+		}
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsPinned != out[j].IsPinned {
+			return out[i].IsPinned
+		}
+		if out[i].LastMessageAt != nil && out[j].LastMessageAt != nil {
+			if !out[i].LastMessageAt.Equal(*out[j].LastMessageAt) {
+				return out[i].LastMessageAt.After(*out[j].LastMessageAt)
+			}
+		} else if out[i].LastMessageAt != nil {
+			return true
+		} else if out[j].LastMessageAt != nil {
+			return false
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateBot(_ context.Context, b Bot) (Bot, error) {
+	unlock := m.lock()
+	defer unlock()
+	existing, ok := m.state.bots[b.ID]
+	if !ok || existing.UserID != b.UserID || existing.DeletedAt != nil {
+		return Bot{}, ErrNotFound
+	}
+	b.UpdatedAt = time.Now().UTC()
+	m.state.bots[b.ID] = b
+	return b, nil
+}
+
+func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string) error {
+	unlock := m.lock()
+	defer unlock()
+	b, ok := m.state.bots[botID]
+	if !ok || b.UserID != userID || b.DeletedAt != nil {
+		return ErrNotFound
+	}
+	// Clean ONLY bot-scoped records; strictly preserve bot_id == nil global personal profile & global blocklist.
+	for id, msg := range m.state.messages {
+		if msg.UserID == userID && msg.BotID == botID {
+			delete(m.state.messages, id)
+		}
+	}
+	for id, seg := range m.state.topicSegments {
+		if seg.UserID == userID && seg.BotID == botID {
+			delete(m.state.topicSegments, id)
+		}
+	}
+	for id, mem := range m.state.memories {
+		if mem.UserID == userID && mem.BotID != nil && *mem.BotID == botID {
+			delete(m.state.memories, id)
+		}
+	}
+	for id, bl := range m.state.blocklist {
+		if bl.UserID == userID && bl.BotID != nil && *bl.BotID == botID {
+			delete(m.state.blocklist, id)
+		}
+	}
+	now := time.Now().UTC()
+	b.DeletedAt = &now
+	b.UpdatedAt = now
+	m.state.bots[botID] = b
+	return nil
+}
+
+func (m *MemoryStore) MarkBotRead(_ context.Context, userID, botID string, lastReadSeq int64) (Bot, error) {
+	unlock := m.lock()
+	defer unlock()
+	b, ok := m.state.bots[botID]
+	if !ok || b.UserID != userID || b.DeletedAt != nil {
+		return Bot{}, ErrNotFound
+	}
+	if lastReadSeq > b.LastReadSeq {
+		b.LastReadSeq = lastReadSeq
+	}
+	b.UpdatedAt = time.Now().UTC()
+	m.state.bots[botID] = b
+	return b, nil
+}
+
+func (m *MemoryStore) InsertUsageEntry(_ context.Context, entry UsageEntry) (UsageEntry, error) {
+	unlock := m.lock()
+	defer unlock()
+	if entry.ID == "" {
+		entry.ID = uuid.NewString()
+	}
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = time.Now().UTC()
+	}
+	m.state.usage = append(m.state.usage, entry)
+	return entry, nil
+}
+
+func (m *MemoryStore) ListUsageEntries(_ context.Context, filter UsageQueryFilter) ([]UsageEntry, error) {
+	unlock := m.lock()
+	defer unlock()
+	callTypeSet := make(map[protocol.UsageCallType]struct{}, len(filter.CallTypes))
+	for _, ct := range filter.CallTypes {
+		callTypeSet[ct] = struct{}{}
+	}
+	out := make([]UsageEntry, 0)
+	for _, e := range m.state.usage {
+		if filter.UserID != nil && e.UserID != *filter.UserID {
+			continue
+		}
+		if filter.BotID != nil && (e.BotID == nil || *e.BotID != *filter.BotID) {
+			continue
+		}
+		if filter.ModelID != nil && (e.ModelID == nil || *e.ModelID != *filter.ModelID) {
+			continue
+		}
+		if len(callTypeSet) > 0 {
+			if _, ok := callTypeSet[e.CallType]; !ok {
+				continue
+			}
+		}
+		if filter.From != nil && e.CreatedAt.Before(*filter.From) {
+			continue
+		}
+		if filter.To != nil && !e.CreatedAt.Before(*filter.To) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) AppendSyncEvent(_ context.Context, evt SyncEvent) (int64, error) {
+	unlock := m.lock()
+	defer unlock()
+	m.state.nextSyncSeq++
+	evt.ChangeSeq = m.state.nextSyncSeq
+	if evt.CreatedAt.IsZero() {
+		evt.CreatedAt = time.Now().UTC()
+	}
+	m.state.syncEvents = append(m.state.syncEvents, evt)
+	return evt.ChangeSeq, nil
+}

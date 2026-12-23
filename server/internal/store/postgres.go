@@ -1,0 +1,754 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+type dbtx interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// PostgresStore implements Store backed by pgx/v5 PostgreSQL pool and transactions.
+type PostgresStore struct {
+	pool *pgxpool.Pool
+	db   dbtx
+	inTx bool
+}
+
+func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
+	return &PostgresStore{
+		pool: pool,
+		db:   pool,
+	}
+}
+
+func (s *PostgresStore) InTx(ctx context.Context, fn func(ctx context.Context, tx Store) error) error {
+	if s.inTx {
+		return fn(ctx, s)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	txStore := &PostgresStore{
+		pool: s.pool,
+		db:   tx,
+		inTx: true,
+	}
+	if err := fn(ctx, txStore); err != nil {
+		_ = tx.Rollback(ctx)
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit tx: %w", err)
+	}
+	return nil
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
+func scanUser(row pgx.Row) (User, error) {
+	var u User
+	var role, status string
+	err := row.Scan(
+		&u.ID, &u.Email, &u.PasswordHash, &u.Nickname, &u.SignupNote,
+		&role, &status, &u.TokenVersion, &u.ReviewedBy, &u.ReviewedAt,
+		&u.CreatedAt, &u.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	if err != nil {
+		return User{}, err
+	}
+	u.Role = protocol.UserRole(role)
+	u.Status = protocol.UserStatus(status)
+	return u, nil
+}
+
+const userSelectCols = `id::text, email::text, password_hash, nickname, signup_note, role, status, token_version, reviewed_by::text, reviewed_at, created_at, updated_at`
+
+func (s *PostgresStore) CreateUser(ctx context.Context, u User) (User, error) {
+	if u.ID == "" {
+		u.ID = uuid.NewString()
+	}
+	if u.TokenVersion <= 0 {
+		u.TokenVersion = 1
+	}
+	row := s.db.QueryRow(ctx, `
+		INSERT INTO users (id, email, password_hash, nickname, signup_note, role, status, token_version, reviewed_by, reviewed_at)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10)
+		RETURNING `+userSelectCols,
+		u.ID, strings.TrimSpace(u.Email), u.PasswordHash, u.Nickname, u.SignupNote,
+		string(u.Role), string(u.Status), u.TokenVersion, u.ReviewedBy, u.ReviewedAt,
+	)
+	created, err := scanUser(row)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return User{}, ErrDuplicateEmail
+		}
+		return User{}, err
+	}
+	return created, nil
+}
+
+func (s *PostgresStore) GetUserByID(ctx context.Context, id string) (User, error) {
+	return scanUser(s.db.QueryRow(ctx, `SELECT `+userSelectCols+` FROM users WHERE id = $1::uuid`, id))
+}
+
+func (s *PostgresStore) GetUserByEmail(ctx context.Context, email string) (User, error) {
+	return scanUser(s.db.QueryRow(ctx, `SELECT `+userSelectCols+` FROM users WHERE email = $1`, strings.TrimSpace(email)))
+}
+
+func (s *PostgresStore) ListUsers(ctx context.Context, statusFilter string) ([]User, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if statusFilter != "" {
+		rows, err = s.db.Query(ctx, `SELECT `+userSelectCols+` FROM users WHERE status = $1 ORDER BY created_at DESC`, statusFilter)
+	} else {
+		rows, err = s.db.Query(ctx, `SELECT `+userSelectCols+` FROM users ORDER BY created_at DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var users []User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		users = append(users, u)
+	}
+	return users, rows.Err()
+}
+
+func (s *PostgresStore) UpdateUserStatus(ctx context.Context, userID string, status protocol.UserStatus, reviewedBy *string, reviewedAt *time.Time, bumpTokenVersion bool) (User, error) {
+	bump := 0
+	if bumpTokenVersion {
+		bump = 1
+	}
+	row := s.db.QueryRow(ctx, `
+		UPDATE users
+		SET status = $2,
+		    reviewed_by = COALESCE($3::uuid, reviewed_by),
+		    reviewed_at = COALESCE($4, reviewed_at),
+		    token_version = token_version + $5,
+		    updated_at = now()
+		WHERE id = $1::uuid
+		RETURNING `+userSelectCols,
+		userID, string(status), reviewedBy, reviewedAt, bump,
+	)
+	return scanUser(row)
+}
+
+func (s *PostgresStore) UpdateUserPasswordAndBumpTokenVersion(ctx context.Context, userID, passwordHash string) (User, error) {
+	row := s.db.QueryRow(ctx, `
+		UPDATE users
+		SET password_hash = $2,
+		    token_version = token_version + 1,
+		    updated_at = now()
+		WHERE id = $1::uuid
+		RETURNING `+userSelectCols,
+		userID, passwordHash,
+	)
+	return scanUser(row)
+}
+
+func (s *PostgresStore) CreateSession(ctx context.Context, sess UserSession) (UserSession, error) {
+	if sess.ID == "" {
+		sess.ID = uuid.NewString()
+	}
+	var platform string
+	err := s.db.QueryRow(ctx, `
+		INSERT INTO user_sessions (id, user_id, refresh_token_hash, device_id, platform, expires_at)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6)
+		RETURNING id::text, user_id::text, refresh_token_hash, device_id, platform, expires_at, revoked_at, last_seen_at, created_at`,
+		sess.ID, sess.UserID, sess.RefreshTokenHash, sess.DeviceID, string(protocol.NormalizePlatform(sess.Platform)), sess.ExpiresAt,
+	).Scan(
+		&sess.ID, &sess.UserID, &sess.RefreshTokenHash, &sess.DeviceID,
+		&platform, &sess.ExpiresAt, &sess.RevokedAt, &sess.LastSeenAt, &sess.CreatedAt,
+	)
+	if err != nil {
+		return UserSession{}, err
+	}
+	sess.Platform = protocol.DevicePlatform(platform)
+	return sess, nil
+}
+
+func (s *PostgresStore) GetSessionByRefreshHash(ctx context.Context, refreshTokenHash string) (UserSession, error) {
+	var sess UserSession
+	var platform string
+	err := s.db.QueryRow(ctx, `
+		SELECT id::text, user_id::text, refresh_token_hash, device_id, platform, expires_at, revoked_at, last_seen_at, created_at
+		FROM user_sessions
+		WHERE refresh_token_hash = $1`, refreshTokenHash,
+	).Scan(
+		&sess.ID, &sess.UserID, &sess.RefreshTokenHash, &sess.DeviceID,
+		&platform, &sess.ExpiresAt, &sess.RevokedAt, &sess.LastSeenAt, &sess.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserSession{}, ErrNotFound
+	}
+	if err != nil {
+		return UserSession{}, err
+	}
+	sess.Platform = protocol.DevicePlatform(platform)
+	return sess, nil
+}
+
+func (s *PostgresStore) RevokeSessionByID(ctx context.Context, sessionID string) error {
+	_, err := s.db.Exec(ctx, `UPDATE user_sessions SET revoked_at = now() WHERE id = $1::uuid AND revoked_at IS NULL`, sessionID)
+	return err
+}
+
+func (s *PostgresStore) RevokeSessionByRefreshHash(ctx context.Context, refreshTokenHash string) error {
+	_, err := s.db.Exec(ctx, `UPDATE user_sessions SET revoked_at = now() WHERE refresh_token_hash = $1 AND revoked_at IS NULL`, refreshTokenHash)
+	return err
+}
+
+func (s *PostgresStore) RevokeAllUserSessions(ctx context.Context, userID string) error {
+	_, err := s.db.Exec(ctx, `UPDATE user_sessions SET revoked_at = now() WHERE user_id = $1::uuid AND revoked_at IS NULL`, userID)
+	return err
+}
+
+func (s *PostgresStore) CreatePasswordResetCode(ctx context.Context, rc PasswordResetCode) (PasswordResetCode, error) {
+	if rc.ID == "" {
+		rc.ID = uuid.NewString()
+	}
+	err := s.db.QueryRow(ctx, `
+		INSERT INTO password_reset_codes (id, user_id, code_hash, created_by_admin_id, expires_at)
+		VALUES ($1::uuid, $2::uuid, $3, $4::uuid, $5)
+		RETURNING id::text, user_id::text, code_hash, created_by_admin_id::text, expires_at, used_at, created_at`,
+		rc.ID, rc.UserID, rc.CodeHash, rc.CreatedByAdminID, rc.ExpiresAt,
+	).Scan(&rc.ID, &rc.UserID, &rc.CodeHash, &rc.CreatedByAdminID, &rc.ExpiresAt, &rc.UsedAt, &rc.CreatedAt)
+	if err != nil {
+		return PasswordResetCode{}, err
+	}
+	return rc, nil
+}
+
+func (s *PostgresStore) ConsumePasswordResetCode(ctx context.Context, userID, codeHash string, now time.Time) (PasswordResetCode, error) {
+	var rc PasswordResetCode
+	err := s.db.QueryRow(ctx, `
+		UPDATE password_reset_codes
+		SET used_at = $3
+		WHERE id = (
+			SELECT id FROM password_reset_codes
+			WHERE user_id = $1::uuid AND code_hash = $2 AND used_at IS NULL AND expires_at > $3
+			ORDER BY created_at DESC
+			LIMIT 1
+			FOR UPDATE
+		)
+		RETURNING id::text, user_id::text, code_hash, created_by_admin_id::text, expires_at, used_at, created_at`,
+		userID, codeHash, now.UTC(),
+	).Scan(&rc.ID, &rc.UserID, &rc.CodeHash, &rc.CreatedByAdminID, &rc.ExpiresAt, &rc.UsedAt, &rc.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PasswordResetCode{}, ErrInvalidResetCode
+	}
+	if err != nil {
+		return PasswordResetCode{}, err
+	}
+	return rc, nil
+}
+
+const modelSelectCols = `id::text, provider, provider_model_id, base_url, api_key_ref, display_name, supports_tools, supports_caching, context_window, max_output_tokens, price_input_micros, price_cache_write_micros, price_cache_read_micros, price_output_micros, is_default, is_enabled, sort_order, created_at, updated_at`
+
+func scanModel(row pgx.Row) (Model, error) {
+	var m Model
+	var provider string
+	err := row.Scan(
+		&m.ID, &provider, &m.ProviderModelID, &m.BaseURL, &m.APIKeyRef,
+		&m.DisplayName, &m.SupportsTools, &m.SupportsCaching,
+		&m.ContextWindow, &m.MaxOutputTokens,
+		&m.PriceInputMicros, &m.PriceCacheWriteMicros, &m.PriceCacheReadMicros, &m.PriceOutputMicros,
+		&m.IsDefault, &m.IsEnabled, &m.SortOrder, &m.CreatedAt, &m.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Model{}, ErrNotFound
+	}
+	if err != nil {
+		return Model{}, err
+	}
+	m.Provider = protocol.ModelProvider(provider)
+	return m, nil
+}
+
+func (s *PostgresStore) CreateModel(ctx context.Context, m Model) (Model, error) {
+	if m.ID == "" {
+		m.ID = uuid.NewString()
+	}
+	if m.IsDefault {
+		if _, err := s.db.Exec(ctx, `UPDATE models SET is_default = false, updated_at = now() WHERE is_default = true`); err != nil {
+			return Model{}, err
+		}
+	}
+	row := s.db.QueryRow(ctx, `
+		INSERT INTO models (
+			id, provider, provider_model_id, base_url, api_key_ref, display_name,
+			supports_tools, supports_caching, context_window, max_output_tokens,
+			price_input_micros, price_cache_write_micros, price_cache_read_micros, price_output_micros,
+			is_default, is_enabled, sort_order
+		)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		RETURNING `+modelSelectCols,
+		m.ID, string(m.Provider), m.ProviderModelID, m.BaseURL, m.APIKeyRef, m.DisplayName,
+		m.SupportsTools, m.SupportsCaching, m.ContextWindow, m.MaxOutputTokens,
+		m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros,
+		m.IsDefault, m.IsEnabled, m.SortOrder,
+	)
+	return scanModel(row)
+}
+
+func (s *PostgresStore) GetModelByID(ctx context.Context, id string) (Model, error) {
+	return scanModel(s.db.QueryRow(ctx, `SELECT `+modelSelectCols+` FROM models WHERE id = $1::uuid`, id))
+}
+
+func (s *PostgresStore) GetDefaultModel(ctx context.Context) (*Model, error) {
+	m, err := scanModel(s.db.QueryRow(ctx, `SELECT `+modelSelectCols+` FROM models WHERE is_default = true AND is_enabled = true LIMIT 1`))
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (s *PostgresStore) ListModels(ctx context.Context, enabledOnly bool) ([]Model, error) {
+	q := `SELECT ` + modelSelectCols + ` FROM models`
+	if enabledOnly {
+		q += ` WHERE is_enabled = true`
+	}
+	q += ` ORDER BY sort_order ASC, created_at ASC`
+	rows, err := s.db.Query(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Model
+	for rows.Next() {
+		m, err := scanModel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpdateModel(ctx context.Context, m Model) (Model, error) {
+	if m.IsDefault {
+		if _, err := s.db.Exec(ctx, `UPDATE models SET is_default = false, updated_at = now() WHERE is_default = true AND id <> $1::uuid`, m.ID); err != nil {
+			return Model{}, err
+		}
+	}
+	row := s.db.QueryRow(ctx, `
+		UPDATE models
+		SET provider = $2,
+		    provider_model_id = $3,
+		    base_url = $4,
+		    api_key_ref = $5,
+		    display_name = $6,
+		    supports_tools = $7,
+		    supports_caching = $8,
+		    context_window = $9,
+		    max_output_tokens = $10,
+		    price_input_micros = $11,
+		    price_cache_write_micros = $12,
+		    price_cache_read_micros = $13,
+		    price_output_micros = $14,
+		    is_default = $15,
+		    is_enabled = $16,
+		    sort_order = $17,
+		    updated_at = now()
+		WHERE id = $1::uuid
+		RETURNING `+modelSelectCols,
+		m.ID, string(m.Provider), m.ProviderModelID, m.BaseURL, m.APIKeyRef, m.DisplayName,
+		m.SupportsTools, m.SupportsCaching, m.ContextWindow, m.MaxOutputTokens,
+		m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros,
+		m.IsDefault, m.IsEnabled, m.SortOrder,
+	)
+	return scanModel(row)
+}
+
+func (s *PostgresStore) DeleteModel(ctx context.Context, id string) error {
+	tag, err := s.db.Exec(ctx, `DELETE FROM models WHERE id = $1::uuid`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) GetSetting(ctx context.Context, key string) (SettingRecord, bool, error) {
+	var rec SettingRecord
+	err := s.db.QueryRow(ctx, `SELECT key, value_json, updated_at FROM system_settings WHERE key = $1`, key).
+		Scan(&rec.Key, &rec.ValueJSON, &rec.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SettingRecord{}, false, nil
+	}
+	if err != nil {
+		return SettingRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+func (s *PostgresStore) SetSetting(ctx context.Context, key string, valueJSON []byte) (SettingRecord, error) {
+	var rec SettingRecord
+	err := s.db.QueryRow(ctx, `
+		INSERT INTO system_settings (key, value_json, updated_at)
+		VALUES ($1, $2::jsonb, now())
+		ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = now()
+		RETURNING key, value_json, updated_at`,
+		key, string(valueJSON),
+	).Scan(&rec.Key, &rec.ValueJSON, &rec.UpdatedAt)
+	if err != nil {
+		return SettingRecord{}, err
+	}
+	return rec, nil
+}
+
+func (s *PostgresStore) ListSettings(ctx context.Context) (map[string]SettingRecord, error) {
+	rows, err := s.db.Query(ctx, `SELECT key, value_json, updated_at FROM system_settings`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]SettingRecord)
+	for rows.Next() {
+		var rec SettingRecord
+		if err := rows.Scan(&rec.Key, &rec.ValueJSON, &rec.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out[rec.Key] = rec
+	}
+	return out, rows.Err()
+}
+
+const botSelectCols = `id::text, user_id::text, name, avatar, bio, system_prompt, model_id::text, auto_memory_enabled, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, active_run_id::text, deleted_at, created_at, updated_at`
+
+func scanBot(row pgx.Row) (Bot, error) {
+	var b Bot
+	err := row.Scan(
+		&b.ID, &b.UserID, &b.Name, &b.Avatar, &b.Bio, &b.SystemPrompt, &b.ModelID,
+		&b.AutoMemoryEnabled, &b.IsPinned, &b.IsDefault,
+		&b.LastMessageSeq, &b.LastMessageAt, &b.LastMessagePreview, &b.LastReadSeq,
+		&b.ActiveRunID, &b.DeletedAt, &b.CreatedAt, &b.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Bot{}, ErrNotFound
+	}
+	if err != nil {
+		return Bot{}, err
+	}
+	return b, nil
+}
+
+func (s *PostgresStore) CreateBot(ctx context.Context, b Bot) (Bot, error) {
+	if b.ID == "" {
+		b.ID = uuid.NewString()
+	}
+	row := s.db.QueryRow(ctx, `
+		INSERT INTO bots (
+			id, user_id, name, avatar, bio, system_prompt, model_id,
+			auto_memory_enabled, is_pinned, is_default
+		)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::uuid, $8, $9, $10)
+		RETURNING `+botSelectCols,
+		b.ID, b.UserID, b.Name, b.Avatar, b.Bio, b.SystemPrompt, b.ModelID,
+		b.AutoMemoryEnabled, b.IsPinned, b.IsDefault,
+	)
+	return scanBot(row)
+}
+
+func (s *PostgresStore) EnsureDefaultBot(ctx context.Context, userID string, defaultModelID *string) (Bot, bool, error) {
+	existing, err := scanBot(s.db.QueryRow(ctx, `
+		SELECT `+botSelectCols+` FROM bots
+		WHERE user_id = $1::uuid AND is_default = true AND deleted_at IS NULL
+		LIMIT 1`, userID))
+	if err == nil {
+		return existing, false, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return Bot{}, false, err
+	}
+
+	b, err := s.CreateBot(ctx, Bot{
+		ID:                uuid.NewString(),
+		UserID:            userID,
+		Name:              "Fairy",
+		Avatar:            "sparkles",
+		Bio:               "Your default personal AI assistant",
+		SystemPrompt:      DefaultFairyBotPrompt,
+		ModelID:           defaultModelID,
+		AutoMemoryEnabled: true,
+		IsPinned:          true,
+		IsDefault:         true,
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			existing, getErr := scanBot(s.db.QueryRow(ctx, `
+				SELECT `+botSelectCols+` FROM bots
+				WHERE user_id = $1::uuid AND is_default = true AND deleted_at IS NULL
+				LIMIT 1`, userID))
+			if getErr == nil {
+				return existing, false, nil
+			}
+		}
+		return Bot{}, false, err
+	}
+	return b, true, nil
+}
+
+func (s *PostgresStore) GetBotByID(ctx context.Context, userID, botID string) (Bot, error) {
+	return scanBot(s.db.QueryRow(ctx, `
+		SELECT `+botSelectCols+` FROM bots
+		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL`, botID, userID))
+}
+
+func (s *PostgresStore) GetBotByIDAnyStatus(ctx context.Context, userID, botID string) (Bot, error) {
+	return scanBot(s.db.QueryRow(ctx, `
+		SELECT `+botSelectCols+` FROM bots
+		WHERE id = $1::uuid AND user_id = $2::uuid`, botID, userID))
+}
+
+func (s *PostgresStore) ListBots(ctx context.Context, userID, searchQuery string) ([]Bot, error) {
+	q := strings.TrimSpace(searchQuery)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if q != "" {
+		rows, err = s.db.Query(ctx, `
+			SELECT `+botSelectCols+` FROM bots
+			WHERE user_id = $1::uuid AND deleted_at IS NULL AND name ILIKE '%' || $2 || '%'
+			ORDER BY is_pinned DESC, last_message_at DESC NULLS LAST, created_at DESC`, userID, q)
+	} else {
+		rows, err = s.db.Query(ctx, `
+			SELECT `+botSelectCols+` FROM bots
+			WHERE user_id = $1::uuid AND deleted_at IS NULL
+			ORDER BY is_pinned DESC, last_message_at DESC NULLS LAST, created_at DESC`, userID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Bot
+	for rows.Next() {
+		b, err := scanBot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpdateBot(ctx context.Context, b Bot) (Bot, error) {
+	row := s.db.QueryRow(ctx, `
+		UPDATE bots
+		SET name = $3,
+		    avatar = $4,
+		    bio = $5,
+		    system_prompt = $6,
+		    model_id = $7::uuid,
+		    auto_memory_enabled = $8,
+		    is_pinned = $9,
+		    updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
+		RETURNING `+botSelectCols,
+		b.ID, b.UserID, b.Name, b.Avatar, b.Bio, b.SystemPrompt, b.ModelID,
+		b.AutoMemoryEnabled, b.IsPinned,
+	)
+	return scanBot(row)
+}
+
+// DeleteBotIsolated removes ONLY records scoped to (user_id, bot_id) while strictly preserving
+// bot_id IS NULL global personal profile memories and global blocklist entries.
+func (s *PostgresStore) DeleteBotIsolated(ctx context.Context, userID, botID string) error {
+	return s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		ptx := tx.(*PostgresStore)
+		var exists bool
+		if err := ptx.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bots WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL)`, botID, userID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid`, userID, botID); err != nil {
+			return err
+		}
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM topic_segments WHERE user_id = $1::uuid AND bot_id = $2::uuid`, userID, botID); err != nil {
+			return err
+		}
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM memories WHERE user_id = $1::uuid AND bot_id IS NOT NULL AND bot_id = $2::uuid`, userID, botID); err != nil {
+			return err
+		}
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM memory_blocklist WHERE user_id = $1::uuid AND bot_id IS NOT NULL AND bot_id = $2::uuid`, userID, botID); err != nil {
+			return err
+		}
+		_, err := ptx.db.Exec(ctx, `UPDATE bots SET deleted_at = now(), updated_at = now() WHERE id = $1::uuid AND user_id = $2::uuid`, botID, userID)
+		return err
+	})
+}
+
+func (s *PostgresStore) MarkBotRead(ctx context.Context, userID, botID string, lastReadSeq int64) (Bot, error) {
+	row := s.db.QueryRow(ctx, `
+		UPDATE bots
+		SET last_read_seq = GREATEST(last_read_seq, $3),
+		    updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
+		RETURNING `+botSelectCols,
+		botID, userID, lastReadSeq,
+	)
+	return scanBot(row)
+}
+
+func (s *PostgresStore) InsertUsageEntry(ctx context.Context, e UsageEntry) (UsageEntry, error) {
+	if e.ID == "" {
+		e.ID = uuid.NewString()
+	}
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = time.Now().UTC()
+	}
+	var callType string
+	err := s.db.QueryRow(ctx, `
+		INSERT INTO usage_ledger (
+			id, user_id, bot_id, message_id, job_id, call_type,
+			model_id, provider, model_name,
+			input_tokens, cache_write_tokens, cache_read_tokens, output_tokens,
+			cost_usd_micros, created_at
+		)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, $7::uuid, $8, $9, $10, $11, $12, $13, $14, $15)
+		RETURNING id::text, user_id::text, bot_id::text, message_id::text, job_id::text, call_type,
+		          model_id::text, provider, model_name,
+		          input_tokens, cache_write_tokens, cache_read_tokens, output_tokens,
+		          cost_usd_micros, created_at`,
+		e.ID, e.UserID, e.BotID, e.MessageID, e.JobID, string(e.CallType),
+		e.ModelID, e.Provider, e.ModelName,
+		e.InputTokens, e.CacheWriteTokens, e.CacheReadTokens, e.OutputTokens,
+		e.CostUSDMicros, e.CreatedAt,
+	).Scan(
+		&e.ID, &e.UserID, &e.BotID, &e.MessageID, &e.JobID, &callType,
+		&e.ModelID, &e.Provider, &e.ModelName,
+		&e.InputTokens, &e.CacheWriteTokens, &e.CacheReadTokens, &e.OutputTokens,
+		&e.CostUSDMicros, &e.CreatedAt,
+	)
+	if err != nil {
+		return UsageEntry{}, err
+	}
+	e.CallType = protocol.UsageCallType(callType)
+	return e, nil
+}
+
+func (s *PostgresStore) ListUsageEntries(ctx context.Context, filter UsageQueryFilter) ([]UsageEntry, error) {
+	var (
+		clauses []string
+		args    []any
+		idx     = 1
+	)
+	if filter.UserID != nil {
+		clauses = append(clauses, fmt.Sprintf("user_id = $%d::uuid", idx))
+		args = append(args, *filter.UserID)
+		idx++
+	}
+	if filter.BotID != nil {
+		clauses = append(clauses, fmt.Sprintf("bot_id = $%d::uuid", idx))
+		args = append(args, *filter.BotID)
+		idx++
+	}
+	if filter.ModelID != nil {
+		clauses = append(clauses, fmt.Sprintf("model_id = $%d::uuid", idx))
+		args = append(args, *filter.ModelID)
+		idx++
+	}
+	if len(filter.CallTypes) > 0 {
+		types := make([]string, len(filter.CallTypes))
+		for i, ct := range filter.CallTypes {
+			types[i] = string(ct)
+		}
+		clauses = append(clauses, fmt.Sprintf("call_type = ANY($%d::text[])", idx))
+		args = append(args, types)
+		idx++
+	}
+	if filter.From != nil {
+		clauses = append(clauses, fmt.Sprintf("created_at >= $%d", idx))
+		args = append(args, filter.From.UTC())
+		idx++
+	}
+	if filter.To != nil {
+		clauses = append(clauses, fmt.Sprintf("created_at < $%d", idx))
+		args = append(args, filter.To.UTC())
+		idx++
+	}
+
+	q := `SELECT id::text, user_id::text, bot_id::text, message_id::text, job_id::text, call_type,
+	             model_id::text, provider, model_name,
+	             input_tokens, cache_write_tokens, cache_read_tokens, output_tokens,
+	             cost_usd_micros, created_at
+	      FROM usage_ledger`
+	if len(clauses) > 0 {
+		q += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	q += " ORDER BY created_at DESC"
+
+	rows, err := s.db.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []UsageEntry
+	for rows.Next() {
+		var e UsageEntry
+		var callType string
+		if err := rows.Scan(
+			&e.ID, &e.UserID, &e.BotID, &e.MessageID, &e.JobID, &callType,
+			&e.ModelID, &e.Provider, &e.ModelName,
+			&e.InputTokens, &e.CacheWriteTokens, &e.CacheReadTokens, &e.OutputTokens,
+			&e.CostUSDMicros, &e.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		e.CallType = protocol.UsageCallType(callType)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) AppendSyncEvent(ctx context.Context, evt SyncEvent) (int64, error) {
+	payload := evt.Payload
+	if len(payload) == 0 {
+		payload = []byte("{}")
+	}
+	var seq int64
+	err := s.db.QueryRow(ctx, `
+		INSERT INTO sync_events (user_id, entity_type, entity_id, op, payload)
+		VALUES ($1::uuid, $2, $3::uuid, $4, $5::jsonb)
+		RETURNING change_seq`,
+		evt.UserID, string(evt.EntityType), evt.EntityID, string(evt.Op), string(payload),
+	).Scan(&seq)
+	return seq, err
+}
