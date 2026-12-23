@@ -974,16 +974,19 @@ func TestRound1_P2_ShutdownCancelsSSE(t *testing.T) {
 	env := &testEnv{app: application, store: memStore, bus: memBus, cache: memCache, server: ts}
 	token := env.loginOwner(t).AccessToken
 
+	connectedCh := make(chan int, 1)
 	doneCh := make(chan struct{})
 	go func() {
 		defer close(doneCh)
-		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/sync/stream", nil)
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/sync/events", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
+			connectedCh <- 0
 			return
 		}
 		defer resp.Body.Close()
+		connectedCh <- resp.StatusCode
 		buf := make([]byte, 1024)
 		for {
 			if _, err := resp.Body.Read(buf); err != nil {
@@ -992,7 +995,11 @@ func TestRound1_P2_ShutdownCancelsSSE(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	statusCode := <-connectedCh
+	if statusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /v1/sync/events SSE stream, got %d", statusCode)
+	}
+	time.Sleep(50 * time.Millisecond)
 	shutdownCancel()
 
 	select {
