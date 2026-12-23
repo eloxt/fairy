@@ -128,8 +128,16 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			})
 		}
 
-		// Flat Hairline Capacity Meter (ZERO card wrapper, ZERO "正常" decorative badge!)
-		ui.Dynamic(func() {
+		// Flat Hairline Capacity Meter (persistent track & fill Box so 240ms Width/Colors transition animates cleanly)
+		type memoryBudgetView struct {
+			UsedTokens   int
+			MaxTokens    int
+			UsedCount    int
+			FillPercent  float32
+			InSoftBuffer bool
+			Warning      bool
+		}
+		budgetMemo := ui.NewMemo(func() memoryBudgetView {
 			b := panel.Budget.Get()
 			maxTok := b.MaxTokens
 			if maxTok <= 0 {
@@ -146,71 +154,99 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			if fillPct > 1.0 {
 				fillPct = 1.0
 			}
-
-			barCol := s.Palette.Accent
-			if scope == protocol.MemoryScopeBot && botID != nil && *botID != "" {
-				isDef := false
-				if bot := sh.App.BotByID(*botID); bot != nil {
-					isDef = bot.IsDefault
+			return memoryBudgetView{
+				UsedTokens:   b.UsedTokens,
+				MaxTokens:    maxTok,
+				UsedCount:    b.UsedCount,
+				FillPercent:  float32(fillPct * 100),
+				InSoftBuffer: b.InSoftBuffer || ratio >= 1.0,
+				Warning:      b.Warning || ratio >= 0.8,
+			}
+		})
+		botIsDefaultMemo := ui.NewMemo(func() bool {
+			if scope != protocol.MemoryScopeBot || botID == nil || *botID == "" {
+				return false
+			}
+			for _, item := range sh.App.Bots.Get() {
+				if item.ID == *botID {
+					return item.IsDefault
 				}
-				barCol = botAccentColor(sh, *botID, isDef)
 			}
-			if b.InSoftBuffer || ratio >= 1.0 {
-				barCol = s.Palette.Danger
-			} else if b.Warning || ratio >= 0.8 {
-				barCol = s.Palette.Warning
-			}
+			return false
+		})
 
-			ui.Column().Style(
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.PaddingBottom(10),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(s.Palette.Border),
+			s.Gap(6),
+		).Children(func() {
+			// Crisp 4px progress bar (never rebuilt on budget change so animCapBar240 interpolates smoothly)
+			ui.Box().Label("热记忆容量").Style(
 				s.Width(s.Fill),
-				s.PaddingBottom(10),
-				s.BorderWidth(0, 0, 1, 0),
-				s.BorderColor(s.Palette.Border),
-				s.Gap(6),
+				s.Height(4),
+				s.Radius(99),
+				s.Background(subtleFillColor()),
+				s.Overflow(s.Clip),
 			).Children(func() {
-				// Crisp 4px progress bar
-				ui.Box().Label("热记忆容量").Style(
-					s.Width(s.Fill),
-					s.Height(4),
+				ui.Box().Label("热记忆容量进度").Style(
+					s.Height(s.Fill),
 					s.Radius(99),
-					s.Background(subtleFillColor()),
-					s.Overflow(s.Clip),
-				).Children(func() {
-					ui.Box().Style(
-						s.Width(s.Percent(float32(fillPct * 100))),
-						s.Height(s.Fill),
-						s.Radius(99),
-						s.Background(barCol),
-						ui.Animate(&ui.Transition{Width: true, Colors: true, Animation: animCapBar240}),
-					)
-				})
+					ui.Animate(&ui.Transition{Width: true, Colors: true, Animation: animCapBar240}),
+					s.Dynamic(func() s.Attr {
+						bv := budgetMemo.Get()
+						barCol := s.Palette.Accent
+						if scope == protocol.MemoryScopeBot && botID != nil && *botID != "" {
+							barCol = botAccentColor(sh, *botID, botIsDefaultMemo.Get())
+						}
+						if bv.InSoftBuffer {
+							barCol = s.Palette.Danger
+						} else if bv.Warning {
+							barCol = s.Palette.Warning
+						}
+						return s.Of(
+							s.Width(s.Percent(bv.FillPercent)),
+							s.Background(barCol),
+						)
+					}),
+				)
+			})
 
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					ui.Textf("%d / %d tokens", b.UsedTokens, maxTok).Style(
-						s.FontSize(11),
-						s.TextColor(textTertiaryColor()),
-						tnumAttr(),
-					)
-					ui.Textf("%d 条", b.UsedCount).Style(
-						s.FontSize(11),
-						s.TextColor(textTertiaryColor()),
-						tnumAttr(),
-					)
-				})
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				ui.Text(func() string {
+					bv := budgetMemo.Get()
+					return fmt.Sprintf("%d / %d tokens", bv.UsedTokens, bv.MaxTokens)
+				}).Style(
+					s.FontSize(11),
+					s.TextColor(textTertiaryColor()),
+					tnumAttr(),
+				)
+				ui.Text(func() string {
+					return fmt.Sprintf("%d 条", budgetMemo.Get().UsedCount)
+				}).Style(
+					s.FontSize(11),
+					s.TextColor(textTertiaryColor()),
+					tnumAttr(),
+				)
+			})
 
-				if b.InSoftBuffer || ratio >= 1.0 {
-					ui.Text("热记忆已超预算，已暂停后台自动学习，请精简或取消部分置顶后恢复").Style(
-						s.FontSize(11),
-						s.TextColor(s.Palette.Danger),
-						s.LineHeight(1.4),
-					)
-				} else if b.Warning || ratio >= 0.8 {
-					ui.Text("热记忆已达 80% 预警线，建议精简或取消部分置顶").Style(
-						s.FontSize(11),
-						s.TextColor(s.Palette.Warning),
-						s.LineHeight(1.4),
-					)
-				}
+			ui.Show(func() bool { return budgetMemo.Get().InSoftBuffer }, func() {
+				ui.Text("热记忆已超预算，已暂停后台自动学习，请精简或取消部分置顶后恢复").Style(
+					s.FontSize(11),
+					s.TextColor(s.Palette.Danger),
+					s.LineHeight(1.4),
+				)
+			})
+			ui.Show(func() bool {
+				bv := budgetMemo.Get()
+				return !bv.InSoftBuffer && bv.Warning
+			}, func() {
+				ui.Text("热记忆已达 80% 预警线，建议精简或取消部分置顶").Style(
+					s.FontSize(11),
+					s.TextColor(s.Palette.Warning),
+					s.LineHeight(1.4),
+				)
 			})
 		})
 

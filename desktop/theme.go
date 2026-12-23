@@ -74,7 +74,6 @@ type ShellUI struct {
 	ChatSearchOpen    *ui.Signal[bool]
 	SidebarSearchOpen *ui.Signal[bool]
 	SidebarDragging   *ui.Signal[bool]
-	InspectorWidth    *ui.Signal[float32]
 	PaletteState      *command.State
 	GlobalSearchHits  *ui.Signal[[]protocol.SearchMessageHitDTO]
 	NewBotDialogOpen  *ui.Signal[bool]
@@ -106,7 +105,6 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		ChatSearchOpen:    ui.NewSignal(false),
 		SidebarSearchOpen: ui.NewSignal(false),
 		SidebarDragging:   ui.NewSignal(false),
-		InspectorWidth:    ui.NewSignal[float32](272),
 		PaletteState:      pal,
 		GlobalSearchHits:  ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil),
 		NewBotDialogOpen:  ui.NewSignal(false),
@@ -618,7 +616,7 @@ func dialogFooter(sh *ShellUI, secondary func(), primary func()) {
 }
 
 // platformAlertDialog opens a native AlertDialog with platform-ordered buttons.
-func platformAlertDialog(sh *ShellUI, open *ui.Signal[bool], title, msg string, cancel, primary ui.AlertButton) {
+func platformAlertDialog[T, M ui.StringValue](sh *ShellUI, open *ui.Signal[bool], title T, msg M, cancel, primary ui.AlertButton) {
 	if sh != nil && !sh.IsMacOS() {
 		ui.AlertDialog(open, title, msg, primary, cancel)
 		return

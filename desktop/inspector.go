@@ -10,6 +10,13 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
+type inspectorHeroMeta struct {
+	ID        string
+	Name      string
+	Avatar    string
+	IsDefault bool
+}
+
 func renderInspector(sh *ShellUI, animateEnter bool) {
 	deleteConfirmOpen := ui.NewSignal(false)
 
@@ -100,6 +107,27 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 				saveNote := ui.NewSignal("")
 				saveErr := ui.NewSignal("")
 
+				// Fine-grained reactive Hero memo: updates Hero avatar, title, and delete dialog title
+				// on rename/avatar change without tearing down Settings tab form signals on unread refreshes.
+				heroMeta := ui.NewMemo(func() inspectorHeroMeta {
+					for _, item := range sh.App.Bots.Get() {
+						if item.ID == b.ID {
+							return inspectorHeroMeta{
+								ID:        item.ID,
+								Name:      item.Name,
+								Avatar:    item.Avatar,
+								IsDefault: item.IsDefault,
+							}
+						}
+					}
+					return inspectorHeroMeta{
+						ID:        b.ID,
+						Name:      b.Name,
+						Avatar:    b.Avatar,
+						IsDefault: b.IsDefault,
+					}
+				})
+
 				// Centered Hero: 58px multi-color geometric avatar (micro-pop on bot switch) + bold 17px Bot Name
 				ui.Column().Style(
 					s.Width(s.Fill),
@@ -114,13 +142,13 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 						ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPop220}),
 						s.Enter(s.Opacity(0.35), s.Scale(0.86), s.Rotate(-6)),
 					).Children(func() {
-						renderBotAvatar(sh, b.ID, b.Avatar, b.Name, b.IsDefault, 58)
+						ui.Dynamic(func() {
+							hm := heroMeta.Get()
+							renderBotAvatar(sh, hm.ID, hm.Avatar, hm.Name, hm.IsDefault, 58)
+						})
 					})
 					ui.Text(func() string {
-						if cur := sh.App.BotByID(b.ID); cur != nil {
-							return cur.Name
-						}
-						return b.Name
+						return heroMeta.Get().Name
 					}).Style(
 						s.FontSize(17),
 						s.FontWeight(s.Semibold),
@@ -184,11 +212,11 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 					})
 				})
 
-				// Delete custom Bot AlertDialog with exact isolation warning
+				// Delete custom Bot AlertDialog with exact isolation warning (reactively tracks heroMeta.Name)
 				platformAlertDialog(
 					sh,
 					deleteConfirmOpen,
-					"删除助手“"+b.Name+"”？",
+					func() string { return "删除助手“" + heroMeta.Get().Name + "”？" },
 					"删除该助手将同时永久清空其所有聊天记录与该助手专属记忆（不影响您的全局个人画像与其他助手）。此操作不可撤销。",
 					ui.AlertButton{Label: "取消"},
 					ui.AlertButton{

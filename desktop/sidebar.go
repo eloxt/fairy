@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -139,55 +140,72 @@ func renderSidebar(sh *ShellUI, animateEnter bool) {
 		// Centered 48px Fairy Brand Mark + Name
 		renderSidebarBrandCenterpiece(sh)
 
-		// Scrollable Multi-Color Geometric Bot List (pure white floating capsule for selected bot)
-		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-			ui.Dynamic(func() {
-				allBots := sh.App.Bots.Get()
-				selectedID := sh.App.SelectedBotID.Get()
-				activeRoute := sh.ActiveRoute.Get()
-				streamingMap := sh.App.StreamingBotIDs.Get()
-				query := strings.ToLower(strings.TrimSpace(sh.App.BotSearchQuery.Get()))
+		// Scrollable Multi-Color Geometric Bot List (keyed ui.For -> zero row rebuilds on bot switch so 180ms #3 transition animates)
+		botMapMemo := ui.NewMemoFunc(func() map[string]protocol.BotDTO {
+			all := sh.App.Bots.Get()
+			m := make(map[string]protocol.BotDTO, len(all))
+			for _, b := range all {
+				m[b.ID] = b
+			}
+			return m
+		}, nil)
 
-				var pinned, regular []protocol.BotDTO
-				for _, b := range allBots {
-					if query != "" {
-						hay := strings.ToLower(b.Name + " " + b.LastMessagePreview + " " + b.Bio)
-						if !strings.Contains(hay, query) {
-							continue
-						}
-					}
-					if b.IsPinned {
-						pinned = append(pinned, b)
-					} else {
-						regular = append(regular, b)
+		sidebarEntriesMemo := ui.NewMemoFunc(func() []sidebarListEntry {
+			allBots := sh.App.Bots.Get()
+			query := strings.ToLower(strings.TrimSpace(sh.App.BotSearchQuery.Get()))
+
+			var pinned, regular []string
+			for _, b := range allBots {
+				if query != "" {
+					hay := strings.ToLower(b.Name + " " + b.LastMessagePreview + " " + b.Bio)
+					if !strings.Contains(hay, query) {
+						continue
 					}
 				}
+				if b.IsPinned {
+					pinned = append(pinned, b.ID)
+				} else {
+					regular = append(regular, b.ID)
+				}
+			}
 
-				ui.Column().Style(s.Width(s.Fill), s.Padding(0, 8, 10, 8), s.Gap(2)).Children(func() {
-					for _, b := range pinned {
-						renderSidebarBotItem(sh, b, activeRoute == RouteChat && b.ID == selectedID, streamingMap[b.ID])
-					}
-					if len(pinned) > 0 && len(regular) > 0 {
+			entries := make([]sidebarListEntry, 0, len(pinned)+len(regular)+1)
+			for _, id := range pinned {
+				entries = append(entries, sidebarListEntry{Key: "bot:" + id, BotID: id})
+			}
+			if len(pinned) > 0 && len(regular) > 0 {
+				entries = append(entries, sidebarListEntry{Key: "divider", IsDivider: true})
+			}
+			for _, id := range regular {
+				entries = append(entries, sidebarListEntry{Key: "bot:" + id, BotID: id})
+			}
+			return entries
+		}, slices.Equal)
+
+		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 8, 10, 8), s.Gap(2)).Children(func() {
+				ui.For(sidebarEntriesMemo, func(e sidebarListEntry) string { return e.Key }, func(e sidebarListEntry) {
+					if e.IsDivider {
 						ui.Box().Style(s.Width(s.Fill), s.Padding(6, 10)).Children(func() {
 							hairlineDivider()
 						})
+						return
 					}
-					for _, b := range regular {
-						renderSidebarBotItem(sh, b, activeRoute == RouteChat && b.ID == selectedID, streamingMap[b.ID])
-					}
-					if len(pinned) == 0 && len(regular) == 0 {
-						emptyTxt := "暂无助手"
-						if query != "" {
-							emptyTxt = "没有匹配的助手"
+					renderSidebarBotItem(sh, e.BotID, botMapMemo)
+				})
+				ui.Show(func() bool { return len(sidebarEntriesMemo.Get()) == 0 }, func() {
+					ui.Text(func() string {
+						if strings.TrimSpace(sh.App.BotSearchQuery.Get()) != "" {
+							return "没有匹配的助手"
 						}
-						ui.Text(emptyTxt).Style(
-							s.FontSize(12),
-							s.TextColor(textTertiaryColor()),
-							s.Padding(20, 10),
-							s.TextAlign(s.Center),
-							s.Width(s.Fill),
-						)
-					}
+						return "暂无助手"
+					}).Style(
+						s.FontSize(12),
+						s.TextColor(textTertiaryColor()),
+						s.Padding(20, 10),
+						s.TextAlign(s.Center),
+						s.Width(s.Fill),
+					)
 				})
 			})
 		})
@@ -311,9 +329,29 @@ func renderSidebarTopActions(sh *ShellUI) {
 // overlaid with a 6px invisible col-resize drag hotzone, 2px centered accent highlight on hover/drag,
 // live pixel badge during drag, and double-click smooth reset to 240px.
 func renderSidebarResizer(sh *ShellUI) {
+	ctx := ui.Current()
 	hovered := ui.NewSignal(false)
 	var dragging bool
 	var startX, startW float32
+
+	// P2-1: If sidebar collapses (Cmd+\) or route leaves RouteChat mid-drag before pointer release,
+	// always clear SidebarDragging and persist the current clamped width so state never gets stuck.
+	ui.OnCleanup(func() {
+		if !dragging && !sh.SidebarDragging.Peek() {
+			return
+		}
+		dragging = false
+		w := model.ClampSidebarWidth(sh.App.SidebarWidth.Peek())
+		finish := func() {
+			sh.SidebarDragging.Set(false)
+			_ = sh.App.SetSidebarWidth(w)
+		}
+		if ctx != nil {
+			ctx.Post(finish)
+		} else {
+			finish()
+		}
+	})
 
 	accentCol := func() s.Color {
 		if bot := sh.App.SelectedBot(); bot != nil {
@@ -446,13 +484,50 @@ func itoaSimple(n int) string {
 	return string(buf[i:])
 }
 
-func renderSidebarBotItem(sh *ShellUI, bot protocol.BotDTO, selected, streaming bool) {
-	b := bot
+type sidebarListEntry struct {
+	Key       string
+	BotID     string
+	IsDivider bool
+}
+
+type sidebarBotRowMeta struct {
+	ID                 string
+	Name               string
+	Avatar             string
+	Bio                string
+	LastMessagePreview string
+	IsDefault          bool
+	IsPinned           bool
+	UnreadCount        int64
+}
+
+func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[string]protocol.BotDTO]) {
 	isMac := sh.IsMacOS()
-	preview := truncateText(b.LastMessagePreview, 24)
-	if preview == "" {
-		preview = truncateText(b.Bio, 24)
-	}
+
+	metaMemo := ui.NewMemo(func() sidebarBotRowMeta {
+		if b, ok := botMapMemo.Get()[botID]; ok {
+			return sidebarBotRowMeta{
+				ID:                 b.ID,
+				Name:               b.Name,
+				Avatar:             b.Avatar,
+				Bio:                b.Bio,
+				LastMessagePreview: b.LastMessagePreview,
+				IsDefault:          b.IsDefault,
+				IsPinned:           b.IsPinned,
+				UnreadCount:        b.UnreadCount,
+			}
+		}
+		return sidebarBotRowMeta{ID: botID}
+	})
+	selectedMemo := ui.NewMemo(func() bool {
+		return sh.ActiveRoute.Get() == RouteChat && sh.App.SelectedBotID.Get() == botID
+	})
+	streamingMemo := ui.NewMemo(func() bool {
+		return sh.App.StreamingBotIDs.Get()[botID]
+	})
+	isDefaultMemo := ui.NewMemo(func() bool {
+		return metaMemo.Get().IsDefault
+	})
 
 	row := ui.Row().Group().Style(
 		s.Width(s.Fill),
@@ -460,35 +535,44 @@ func renderSidebarBotItem(sh *ShellUI, bot protocol.BotDTO, selected, streaming 
 		s.Radius(12),
 		s.Gap(10),
 		s.Align(s.Center),
-		s.Background(s.Transparent),
 		s.BorderWidth(1),
-		s.BorderColor(s.Transparent),
-		s.Hover(s.Background(sidebarHoverColor())),
 		s.Pressed(s.Scale(0.985)),
 		ui.Animate(&ui.Transition{Colors: true, Shadow: true, Pose: true, Animation: animBotSwitch180}),
+		s.Dynamic(func() s.Attr {
+			if selectedMemo.Get() {
+				return s.Of(
+					sidebarSelectedStyle(),
+					s.Hover(s.Background(sidebarSelectedBg())),
+				)
+			}
+			return s.Of(
+				s.Background(s.Transparent),
+				s.BorderColor(s.Transparent),
+				s.Shadow(s.BoxShadow{}),
+				s.Hover(s.Background(sidebarHoverColor())),
+			)
+		}),
 	)
-	if selected {
-		row.Style(sidebarSelectedStyle(), s.Hover(s.Background(sidebarSelectedBg())))
-	}
 
 	row.OnClick(func() {
 		sh.ActiveRoute.Set(RouteChat)
-		go func() { _ = sh.App.SelectBot(context.Background(), b.ID) }()
+		go func() { _ = sh.App.SelectBot(context.Background(), botID) }()
 	}).ContextMenu(func(m *ui.Menu) {
+		snap := metaMemo.Peek()
 		pinLabel := "置顶助手"
-		if b.IsPinned {
+		if snap.IsPinned {
 			pinLabel = "取消置顶"
 		}
 		m.Item(pinLabel).OnClick(func() {
-			next := !b.IsPinned
+			next := !snap.IsPinned
 			go func() {
-				_, _ = sh.App.UpdateBot(context.Background(), b.ID, protocol.UpdateBotRequest{IsPinned: &next})
+				_, _ = sh.App.UpdateBot(context.Background(), botID, protocol.UpdateBotRequest{IsPinned: &next})
 			}()
 		})
 		m.Item("记忆与设置").OnClick(func() {
 			sh.ActiveRoute.Set(RouteChat)
 			sh.InspectorOpen.Set(true)
-			go func() { _ = sh.App.SelectBot(context.Background(), b.ID) }()
+			go func() { _ = sh.App.SelectBot(context.Background(), botID) }()
 		})
 	}).Children(func() {
 		// Windows 11 3px left accent indicator bar on selected item
@@ -499,8 +583,8 @@ func renderSidebarBotItem(sh *ShellUI, bot protocol.BotDTO, selected, streaming 
 				s.Radius(99),
 				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
-					if selected {
-						return s.Background(botAccentColor(sh, b.ID, b.IsDefault))
+					if selectedMemo.Get() {
+						return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
 					}
 					return s.Background(s.Transparent)
 				}),
@@ -513,39 +597,53 @@ func renderSidebarBotItem(sh *ShellUI, bot protocol.BotDTO, selected, streaming 
 			s.GroupHover(s.Scale(1.05)),
 			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
 		).Children(func() {
-			renderBotAvatar(sh, b.ID, b.Avatar, b.Name, b.IsDefault, 34)
+			ui.Dynamic(func() {
+				isDef := isDefaultMemo.Get()
+				renderBotAvatar(sh, botID, "", "", isDef, 34)
+			})
 		})
 
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
-				ui.Text(b.Name).Style(
+				ui.Text(func() string {
+					return metaMemo.Get().Name
+				}).Style(
 					s.FontSize(13.5),
 					s.FontWeight(s.Semibold),
 					s.TextColor(s.Palette.Text),
 					s.SingleLine(true),
 					s.Grow(1),
 				)
-				if streaming {
+				ui.Show(streamingMemo, func() {
 					ui.Box().Style(
 						s.Size(6.5),
 						s.Radius(999),
 						s.NoShrink(true),
 						s.Dynamic(func() s.Attr {
-							return s.Background(botAccentColor(sh, b.ID, b.IsDefault))
+							return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
 						}),
 					).Tooltip("生成中")
-				} else if b.UnreadCount > 0 {
+				})
+				ui.Show(func() bool {
+					return !streamingMemo.Get() && metaMemo.Get().UnreadCount > 0
+				}, func() {
 					ui.Box().Style(
 						s.Size(6.5),
 						s.Radius(999),
 						s.NoShrink(true),
 						s.Dynamic(func() s.Attr {
-							return s.Background(botAccentColor(sh, b.ID, b.IsDefault))
+							return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
 						}),
 					).Label("未读")
-				}
+				})
 			})
-			ui.Text(preview).Style(
+			ui.Text(func() string {
+				m := metaMemo.Get()
+				if p := truncateText(m.LastMessagePreview, 24); p != "" {
+					return p
+				}
+				return truncateText(m.Bio, 24)
+			}).Style(
 				s.FontSize(11.8),
 				s.TextColor(s.Palette.TextMuted),
 				s.SingleLine(true),

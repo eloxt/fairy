@@ -94,9 +94,9 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 				ui.Box().Style(
 					s.Width(s.Fill),
 					s.Padding(8, 10, 2, 12),
-					ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animQuote180}),
-					s.Enter(s.Opacity(0), s.Y(6)),
-					s.Exit(s.Opacity(0), s.Y(6)),
+					ui.Animate(&ui.Transition{Opacity: true, Animation: animQuote180}),
+					s.Enter(s.Collapse(true), s.Opacity(0)),
+					s.Exit(s.Collapse(true), s.Opacity(0)),
 				).Children(func() {
 					ui.Dynamic(func() {
 						qt := sh.App.QuoteTarget.Get()

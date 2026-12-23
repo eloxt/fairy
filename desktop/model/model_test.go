@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1922,5 +1923,129 @@ func TestLocalPrefsSidebarAndBotAccentPersistence(t *testing.T) {
 	}
 	if app2.SidebarCollapsed.Peek() {
 		t.Fatalf("expected SidebarCollapsed=false after toggle")
+	}
+}
+
+func TestLocalStoreV3LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_v3.db")
+
+	// Seed a pure V3 SQLite database with only V3 meta keys (no V4.1 sidebar_width /
+	// sidebar_collapsed / bot_accent_colors keys).
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy db: %v", err)
+	}
+	v3DDL := []string{
+		`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+		`INSERT INTO meta(key, value) VALUES ('server_url', 'https://v3.fairy.example');`,
+		`INSERT INTO meta(key, value) VALUES ('last_user_id', 'u-legacy-1');`,
+		`INSERT INTO meta(key, value) VALUES ('device_id', 'desktop-v3-legacy');`,
+		`INSERT INTO meta(key, value) VALUES ('global_shortcut', 'CommandOrControl+Alt+F');`,
+		`INSERT INTO meta(key, value) VALUES ('auto_update', '0');`,
+		`INSERT INTO meta(key, value) VALUES ('appearance', 'dark');`,
+	}
+	for _, stmt := range v3DDL {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed legacy v3 stmt %q: %v", stmt, err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy rawDB: %v", err)
+	}
+
+	// Open with V4.1 LocalStore + AppState: must upgrade seamlessly with safe V4.1 defaults
+	// and preserve every legacy V3 preference.
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore on V3 DB: %v", err)
+	}
+	prefs, err := st.LoadPrefs()
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("LoadPrefs on V3 DB: %v", err)
+	}
+	if prefs.ServerURL != "https://v3.fairy.example" ||
+		prefs.LastUserID != "u-legacy-1" ||
+		prefs.DeviceID != "desktop-v3-legacy" ||
+		prefs.GlobalShortcut != "CommandOrControl+Alt+F" ||
+		prefs.AutoUpdate != false ||
+		prefs.Appearance != "dark" {
+		_ = st.Close()
+		t.Fatalf("legacy V3 prefs were not preserved on upgrade: %+v", prefs)
+	}
+	if prefs.SidebarWidth != DefaultSidebarWidth || prefs.SidebarCollapsed || len(prefs.BotAccentColors) != 0 {
+		_ = st.Close()
+		t.Fatalf("unexpected V4.1 defaults on V3 upgrade: width=%.1f collapsed=%v accents=%v",
+			prefs.SidebarWidth, prefs.SidebarCollapsed, prefs.BotAccentColors)
+	}
+
+	secrets := NewMemorySecretStore()
+	client := NewClient(prefs.ServerURL, prefs.DeviceID, secrets, nil)
+	app := NewAppState(st, client, secrets)
+	if app.SidebarWidth.Peek() != DefaultSidebarWidth || app.SidebarCollapsed.Peek() || len(app.BotAccentColors.Peek()) != 0 {
+		app.Shutdown()
+		_ = st.Close()
+		t.Fatalf("AppState V4.1 signals did not initialize cleanly from V3 DB")
+	}
+
+	// Persist V4.1 prefs on top of upgraded DB and verify legacy V3 keys survive intact.
+	if err := app.SetSidebarWidth(276); err != nil {
+		t.Fatalf("SetSidebarWidth: %v", err)
+	}
+	if err := app.SetSidebarCollapsed(true); err != nil {
+		t.Fatalf("SetSidebarCollapsed: %v", err)
+	}
+	if err := app.SetBotAccentColor("bot-v3", "#1A73E8"); err != nil {
+		t.Fatalf("SetBotAccentColor: %v", err)
+	}
+	app.Shutdown()
+	_ = st.Close()
+
+	// Re-open and confirm both V3 legacy prefs and V4.1 prefs persisted cleanly.
+	st2, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen upgraded DB: %v", err)
+	}
+	prefs2, err := st2.LoadPrefs()
+	if err != nil {
+		_ = st2.Close()
+		t.Fatalf("LoadPrefs after V4.1 write: %v", err)
+	}
+	if prefs2.ServerURL != "https://v3.fairy.example" ||
+		prefs2.LastUserID != "u-legacy-1" ||
+		prefs2.DeviceID != "desktop-v3-legacy" ||
+		prefs2.GlobalShortcut != "CommandOrControl+Alt+F" ||
+		prefs2.AutoUpdate != false ||
+		prefs2.Appearance != "dark" {
+		_ = st2.Close()
+		t.Fatalf("legacy V3 prefs clobbered after V4.1 save: %+v", prefs2)
+	}
+	if prefs2.SidebarWidth != 276 || !prefs2.SidebarCollapsed || prefs2.BotAccentColors["bot-v3"] != "#1A73E8" {
+		_ = st2.Close()
+		t.Fatalf("V4.1 prefs not persisted after upgrade: %+v", prefs2)
+	}
+	_ = st2.Close()
+
+	// Corrupt V4.1 meta rows (NaN/invalid width, malformed JSON accents) must gracefully fall back.
+	corruptDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open for corrupt meta test: %v", err)
+	}
+	_, _ = corruptDB.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES ('sidebar_width', 'not-a-number')`)
+	_, _ = corruptDB.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES ('bot_accent_colors', '{invalid-json')`)
+	_ = corruptDB.Close()
+
+	st3, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore with corrupt V4.1 meta: %v", err)
+	}
+	defer st3.Close()
+	prefs3, err := st3.LoadPrefs()
+	if err != nil {
+		t.Fatalf("LoadPrefs with corrupt V4.1 meta: %v", err)
+	}
+	if prefs3.SidebarWidth != DefaultSidebarWidth || len(prefs3.BotAccentColors) != 0 {
+		t.Fatalf("corrupt V4.1 meta did not fall back safely: width=%.1f accents=%v", prefs3.SidebarWidth, prefs3.BotAccentColors)
 	}
 }

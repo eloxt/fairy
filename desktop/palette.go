@@ -125,8 +125,14 @@ func renderCommandPalette(sh *ShellUI) {
 		case id == "action:new_bot":
 			sh.NewBotDialogOpen.Set(true)
 		case id == "action:toggle_sidebar":
+			if sh.ActiveRoute.Peek() != RouteChat {
+				return
+			}
 			sh.ToggleSidebar()
 		case id == "action:toggle_inspector":
+			if sh.ActiveRoute.Peek() != RouteChat {
+				return
+			}
 			sh.InspectorOpen.Set(!sh.InspectorOpen.Peek())
 		case id == "action:settings":
 			sh.ActiveRoute.Set(RouteSettings)

@@ -196,10 +196,11 @@ func TestHeadlessMainWindowContinuousChatRecallMemoryAndQuote(t *testing.T) {
 		t.Fatalf("expected 重新生成 button on latest assistant message m-a1")
 	}
 
-	// 3. Clicking 引用 sets QuoteTarget and displays composer quote preview strip
+	// 3. Clicking 引用 sets QuoteTarget and displays composer quote preview strip (with 180ms s.Collapse expand)
 	if err := tt.Click("引用"); err != nil {
 		t.Fatalf("click 引用: %v", err)
 	}
+	tt.Advance(220 * time.Millisecond)
 	if !tt.HasText("正在引用") || !tt.HasText("取消引用") {
 		t.Fatalf("expected quote preview strip in composer after clicking 引用, texts=%v", tt.Texts())
 	}
@@ -1852,5 +1853,507 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected StaticEffects: %v", se)
+	}
+}
+
+func TestHeadlessV41P1_TimelineZeroRebuildOnStreamFinishAndAppend(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-p11",
+		Email:    "p11@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-p11", Name: "Fairy", IsDefault: true, LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{ID: "m-u1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "第一轮提问", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "m-a1", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "正在生成中…", Status: protocol.MessageStatusStreaming, CreatedAt: now.Add(time.Second)},
+	})
+	sh.App.StreamingBotIDs.Set(map[string]bool{"bot-1": true})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.Advance(300 * time.Millisecond)
+
+	// 1. Stream finishes: m-a1 updates Content, Status, RecallMeta, MemoryEvents -> ZERO ui.List row remakes!
+	beforeFinish := len(tt.Remakes())
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{ID: "m-u1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "第一轮提问", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{
+			ID:      "m-a1",
+			BotID:   "bot-1",
+			Seq:     2,
+			Role:    protocol.MessageRoleAssistant,
+			Content: "第一轮完整回答内容",
+			Status:  protocol.MessageStatusCompleted,
+			RecallMeta: &protocol.RecallMetaDTO{
+				ColdMemoryCount: 1,
+				Summary:         "已召回 1 条冷记忆",
+			},
+			MemoryEvents: []protocol.MemoryEventDTO{
+				{Action: protocol.MemoryActionCreate, Scope: protocol.MemoryScopeBot, Summary: "偏好简洁结论", CanRevert: true, RevisionID: "rev-1"},
+			},
+			CreatedAt: now.Add(time.Second),
+		},
+	})
+	sh.App.StreamingBotIDs.Set(map[string]bool{})
+	sh.App.ActiveRunVersion.Set(sh.App.ActiveRunVersion.Peek() + 1)
+	tt.Frame()
+
+	if !tt.HasText("第一轮完整回答内容") || !tt.HasText("已召回 1 条冷记忆") || !tt.HasText("偏好简洁结论") || !tt.HasText("重新生成") {
+		t.Fatalf("expected finalized assistant message content/recall/memory/regenerate, texts=%v", tt.Texts())
+	}
+	for _, r := range tt.Remakes()[beforeFinish:] {
+		if r.Remade() && (strings.Contains(r.At, "renderChatTimeline") || strings.Contains(r.At, "list.go") || strings.Contains(r.At, "virtual.go")) {
+			t.Fatalf("existing timeline row was rebuilt on stream finish: %+v", r)
+		}
+	}
+
+	// 2. Append a new turn (m-u2, m-a2) -> existing m-u1 & m-a1 rows MUST NOT be rebuilt,
+	// and "重新生成" moves reactively to m-a2 without remaking m-a1!
+	beforeAppend := len(tt.Remakes())
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{ID: "m-u1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "第一轮提问", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{
+			ID:      "m-a1",
+			BotID:   "bot-1",
+			Seq:     2,
+			Role:    protocol.MessageRoleAssistant,
+			Content: "第一轮完整回答内容",
+			Status:  protocol.MessageStatusCompleted,
+			RecallMeta: &protocol.RecallMetaDTO{
+				ColdMemoryCount: 1,
+				Summary:         "已召回 1 条冷记忆",
+			},
+			MemoryEvents: []protocol.MemoryEventDTO{
+				{Action: protocol.MemoryActionCreate, Scope: protocol.MemoryScopeBot, Summary: "偏好简洁结论", CanRevert: true, RevisionID: "rev-1"},
+			},
+			CreatedAt: now.Add(time.Second),
+		},
+		{ID: "m-u2", BotID: "bot-1", Seq: 3, Role: protocol.MessageRoleUser, Content: "第二轮追问", Status: protocol.MessageStatusCompleted, CreatedAt: now.Add(2 * time.Second)},
+		{ID: "m-a2", BotID: "bot-1", Seq: 4, Role: protocol.MessageRoleAssistant, Content: "第二轮回复", Status: protocol.MessageStatusCompleted, CreatedAt: now.Add(3 * time.Second)},
+	})
+	tt.Advance(260 * time.Millisecond)
+
+	if !tt.HasText("第一轮完整回答内容") || !tt.HasText("第二轮追问") || !tt.HasText("第二轮回复") {
+		t.Fatalf("expected all 4 messages rendered after append, texts=%v", tt.Texts())
+	}
+	for _, r := range tt.Remakes()[beforeAppend:] {
+		if r.Remade() && (strings.Contains(r.At, "renderChatTimeline") || strings.Contains(r.At, "list.go") || strings.Contains(r.At, "virtual.go")) {
+			t.Fatalf("existing timeline rows were remade when appending new messages: %+v", r)
+		}
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked reads: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
+	}
+}
+
+func TestHeadlessV41P1_InspectorHeroReactiveUpdatePreservesSettingsForm(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-p12",
+		Email:    "p12@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-c1", UserID: "u-p12", Name: "旧助手名", Avatar: "A", Bio: "原始简介", IsDefault: false, LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-c1")
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabConfig)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.Advance(300 * time.Millisecond)
+
+	// Type an unsaved draft into 简介 in Inspector Settings tab
+	if err := tt.Click("简介"); err != nil {
+		t.Fatalf("click 简介: %v", err)
+	}
+	tt.Type("-草稿中")
+	tt.Frame()
+	if !tt.HasText("原始简介-草稿中") {
+		t.Fatalf("expected unsaved draft in 简介 field, texts=%v", tt.Texts())
+	}
+
+	// Update bot Name & Avatar & UnreadCount in App.Bots (simulating rename/sync)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-c1", UserID: "u-p12", Name: "新助手名", Avatar: "B", Bio: "原始简介", UnreadCount: 4, IsDefault: false, LastMessageAt: &now},
+	})
+	tt.Frame()
+
+	// Hero title updates reactively AND Settings form draft is preserved!
+	if !tt.HasText("新助手名") {
+		t.Fatalf("expected Inspector Hero to reactively display 新助手名, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("原始简介-草稿中") {
+		t.Fatalf("expected Settings form draft preserved across rename/unread update, texts=%v", tt.Texts())
+	}
+
+	// Open delete confirmation dialog -> dialog title must reactively reflect 新助手名
+	if err := tt.Click("删除助手"); err != nil {
+		t.Fatalf("click 删除助手: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("删除助手“新助手名”？") {
+		t.Fatalf("expected delete dialog title to reflect renamed bot 新助手名, texts=%v", tt.Texts())
+	}
+}
+
+func TestHeadlessV41P1_SidebarBotListZeroRebuildOnBotSwitch(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-p13",
+		Email:    "p13@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-p13", Name: "Fairy", IsDefault: true, IsPinned: true, LastMessagePreview: "置顶会话", LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-p13", Name: "Architect", LastMessagePreview: "架构评审", LastMessageAt: &now},
+		{ID: "bot-3", UserID: "u-p13", Name: "Writer", LastMessagePreview: "写作润色", LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	if uiCtx != nil {
+		uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+	}
+	tt.Advance(300 * time.Millisecond)
+
+	// Switch selected bot from bot-1 -> bot-2: sidebar rows MUST NOT be remade!
+	beforeSwitch := len(tt.Remakes())
+	sh.App.SelectedBotID.Set("bot-2")
+	tt.Advance(250 * time.Millisecond)
+
+	for _, r := range tt.Remakes()[beforeSwitch:] {
+		if r.Remade() && strings.Contains(r.At, "sidebar.go") {
+			t.Fatalf("sidebar bot list rebuilt on SelectedBotID switch (breaks #3 180ms transition): %+v", r)
+		}
+	}
+
+	// Verify white floating selected capsule visually moved to bot-2 and left bot-1
+	img := tt.Image()
+	bot1Rect, ok1 := tt.Find("Fairy")
+	bot2Rect, ok2 := tt.Find("Architect")
+	if !ok1 || !ok2 {
+		t.Fatalf("expected Fairy and Architect rows in sidebar, ok1=%v ok2=%v", ok1, ok2)
+	}
+	// Sample inside left edge of bot-2's capsule (between x=10..18 where background is pure #FFFFFF)
+	px2 := img.RGBAAt(14, int(bot2Rect.Y+bot2Rect.H/2))
+	if px2.R != 0xFF || px2.G != 0xFF || px2.B != 0xFF {
+		t.Fatalf("expected selected bot-2 capsule background #FFFFFF in Light theme, got RGBA=%v", px2)
+	}
+	// Unselected bot-1 row should sit on sidebar #F3F4F6
+	px1 := img.RGBAAt(14, int(bot1Rect.Y+bot1Rect.H/2))
+	if px1.R != 0xF3 || px1.G != 0xF4 || px1.B != 0xF6 {
+		t.Fatalf("expected unselected bot-1 row background #F3F4F6 in Light theme, got RGBA=%v", px1)
+	}
+
+	// Updating unread count & preview on bot-3 must also update text with ZERO sidebar row rebuilds
+	beforeUpdate := len(tt.Remakes())
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-p13", Name: "Fairy", IsDefault: true, IsPinned: true, LastMessagePreview: "置顶会话", LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-p13", Name: "Architect", LastMessagePreview: "架构评审", LastMessageAt: &now},
+		{ID: "bot-3", UserID: "u-p13", Name: "Writer", UnreadCount: 2, LastMessagePreview: "最新润色稿", LastMessageAt: &now},
+	})
+	tt.Frame()
+	if !tt.HasText("最新润色稿") {
+		t.Fatalf("expected updated bot-3 preview 最新润色稿, texts=%v", tt.Texts())
+	}
+	for _, r := range tt.Remakes()[beforeUpdate:] {
+		if r.Remade() && strings.Contains(r.At, "sidebar.go") {
+			t.Fatalf("sidebar row rebuilt on unread/preview update: %+v", r)
+		}
+	}
+}
+
+func TestHeadlessV41P1_MemoryCapacityBarZeroRebuildAndReactiveText(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-p14",
+		Email:    "p14@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-p14", Name: "Fairy", IsDefault: true, LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabMemory)
+	sh.App.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{
+		UsedTokens: 500,
+		MaxTokens:  2500,
+		UsedCount:  4,
+		UsageRatio: 0.20,
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.Advance(300 * time.Millisecond)
+
+	if !tt.HasText("500 / 2500 tokens") || !tt.HasText("4 条") {
+		t.Fatalf("expected initial capacity text 500 / 2500 tokens & 4 条, texts=%v", tt.Texts())
+	}
+	fillRect1, ok := tt.Find("热记忆容量进度")
+	if !ok {
+		t.Fatalf("expected persistent capacity bar fill node 热记忆容量进度")
+	}
+
+	// Update budget -> 84% warning; capacity bar & text MUST update with ZERO remakes in sheet_memory.go!
+	beforeWarn := len(tt.Remakes())
+	sh.App.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{
+		UsedTokens: 2100,
+		MaxTokens:  2500,
+		UsedCount:  18,
+		UsageRatio: 0.84,
+		Warning:    true,
+	})
+	tt.Advance(300 * time.Millisecond)
+
+	if !tt.HasText("2100 / 2500 tokens") || !tt.HasText("18 条") || !tt.HasText("热记忆已达 80% 预警线") {
+		t.Fatalf("expected updated warning capacity text, texts=%v", tt.Texts())
+	}
+	fillRect2, ok := tt.Find("热记忆容量进度")
+	if !ok || fillRect2.W <= fillRect1.W {
+		t.Fatalf("expected capacity fill bar width to grow from %.1f, got %.1f (ok=%v)", fillRect1.W, fillRect2.W, ok)
+	}
+	for _, r := range tt.Remakes()[beforeWarn:] {
+		if r.Remade() && strings.Contains(r.At, "sheet_memory.go") {
+			t.Fatalf("memory capacity bar rebuilt on Budget update (breaks 240ms animation): %+v", r)
+		}
+	}
+
+	// Update budget -> 106% soft buffer; red banner appears & bar reaches full track width with ZERO remakes!
+	beforeFull := len(tt.Remakes())
+	sh.App.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{
+		UsedTokens:   2650,
+		MaxTokens:    2500,
+		UsedCount:    24,
+		UsageRatio:   1.06,
+		InSoftBuffer: true,
+	})
+	tt.Advance(300 * time.Millisecond)
+
+	if !tt.HasText("2650 / 2500 tokens") || !tt.HasText("热记忆已超预算") {
+		t.Fatalf("expected soft-buffer banner & 2650 / 2500 tokens, texts=%v", tt.Texts())
+	}
+	for _, r := range tt.Remakes()[beforeFull:] {
+		if r.Remade() && strings.Contains(r.At, "sheet_memory.go") {
+			t.Fatalf("memory capacity bar rebuilt on soft-buffer transition: %+v", r)
+		}
+	}
+}
+
+func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-p2",
+		Email:    "p2@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Models.Set([]protocol.ModelDTO{
+		{ID: "m-long", DisplayName: "Claude Sonnet 4 Extended Thinking", IsDefault: true, IsEnabled: true},
+	})
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-p2", Name: "超级无敌长的架构评审与代码诊断助手", ModelID: strPtr("m-long"), IsDefault: true, LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Advance(300 * time.Millisecond)
+
+	// --- P2-1: Mid-drag collapse (Cmd+\) and route change must clean up SidebarDragging & persist width ---
+	resizerRect, ok := tt.Find("调整侧边栏宽度")
+	if !ok {
+		t.Fatalf("expected sidebar resizer handle")
+	}
+	startPt := ui.Point{X: resizerRect.X + resizerRect.W/2, Y: 300}
+	tt.PressButton(startPt, 0, 1)
+	tt.MoveTo(ui.Point{X: startPt.X + 50, Y: 300})
+	if !sh.SidebarDragging.Peek() {
+		t.Fatalf("expected SidebarDragging=true during active drag")
+	}
+	// Collapse via Cmd+\ WITHOUT releasing mouse button
+	tt.Key(ui.Cmd, ui.KeyBackslash)
+	tt.Advance(300 * time.Millisecond)
+	if sh.SidebarDragging.Peek() {
+		t.Fatalf("expected OnCleanup to clear SidebarDragging when sidebar collapses mid-drag")
+	}
+	if !sh.App.SidebarCollapsed.Peek() {
+		t.Fatalf("expected SidebarCollapsed=true after Cmd+\\")
+	}
+	prefs, err := sh.App.Store.LoadPrefs()
+	if err != nil {
+		t.Fatalf("LoadPrefs after mid-drag collapse: %v", err)
+	}
+	if prefs.SidebarWidth < 285 || prefs.SidebarWidth > 295 {
+		t.Fatalf("expected mid-drag clamped width (~290) persisted on cleanup, got %.1f", prefs.SidebarWidth)
+	}
+
+	// Re-expand, start drag again, and switch route to RouteSettings mid-drag -> must also clear SidebarDragging
+	tt.Key(ui.Cmd, ui.KeyBackslash)
+	tt.Advance(300 * time.Millisecond)
+	resizerRect2, ok := tt.Find("调整侧边栏宽度")
+	if !ok {
+		t.Fatalf("expected sidebar resizer handle after re-expand")
+	}
+	startPt2 := ui.Point{X: resizerRect2.X + resizerRect2.W/2, Y: 300}
+	tt.PressButton(startPt2, 0, 1)
+	tt.MoveTo(ui.Point{X: startPt2.X + 10, Y: 300})
+	if !sh.SidebarDragging.Peek() {
+		t.Fatalf("expected SidebarDragging=true before route switch")
+	}
+	sh.ActiveRoute.Set(RouteSettings)
+	tt.Advance(260 * time.Millisecond)
+	if sh.SidebarDragging.Peek() {
+		t.Fatalf("expected OnCleanup to clear SidebarDragging when leaving RouteChat mid-drag")
+	}
+	// Release pointer cleanly
+	tt.ReleaseButton(ui.Point{X: startPt2.X + 10, Y: 300}, 0)
+
+	// --- P2-3: Command Palette toggle_sidebar / toggle_inspector guarded outside RouteChat ---
+	collapsedBefore := sh.App.SidebarCollapsed.Peek()
+	inspectorBefore := sh.InspectorOpen.Peek()
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Frame()
+	if err := tt.Click("切换左侧栏"); err != nil {
+		t.Fatalf("click palette 切换左侧栏 in RouteSettings: %v", err)
+	}
+	tt.Frame()
+	if sh.App.SidebarCollapsed.Peek() != collapsedBefore {
+		t.Fatalf("palette action:toggle_sidebar must be a no-op outside RouteChat")
+	}
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Frame()
+	if err := tt.Click("切换右侧栏"); err != nil {
+		t.Fatalf("click palette 切换右侧栏 in RouteSettings: %v", err)
+	}
+	tt.Frame()
+	if sh.InspectorOpen.Peek() != inspectorBefore {
+		t.Fatalf("palette action:toggle_inspector must be a no-op outside RouteChat")
+	}
+
+	// Return to RouteChat: palette action:toggle_sidebar works normally
+	sh.ActiveRoute.Set(RouteChat)
+	tt.Advance(260 * time.Millisecond)
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Frame()
+	if err := tt.Click("切换左侧栏"); err != nil {
+		t.Fatalf("click palette 切换左侧栏 in RouteChat: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if sh.App.SidebarCollapsed.Peek() == collapsedBefore {
+		t.Fatalf("expected palette action:toggle_sidebar to toggle sidebar in RouteChat")
+	}
+
+	// --- P2-2: 920px narrow window + 340px sidebar + open Inspector -> ZERO header pill overlap ---
+	_ = sh.App.SetSidebarCollapsed(false)
+	_ = sh.App.SetSidebarWidth(model.MaxSidebarWidth) // 340px
+	tt.Resize(920, 760)
+	// Explicitly keep Inspector open on 920px narrow window (307px center chat column)
+	sh.InspectorOpen.Set(true)
+	tt.Advance(300 * time.Millisecond)
+
+	pillRect, okPill := tt.Find("切换右侧详情")
+	searchRect, okSearch := tt.Find("查找")
+	if !okPill || !okSearch {
+		t.Fatalf("expected floating bot pill & search circle button at 920px, okPill=%v okSearch=%v", okPill, okSearch)
+	}
+	if pillRect.X+pillRect.W > searchRect.X+0.5 {
+		t.Fatalf("narrow header overlap: bot pill right=%.1f overlaps search button left=%.1f (pill=%+v, search=%+v)",
+			pillRect.X+pillRect.W, searchRect.X, pillRect, searchRect)
+	}
+
+	// Also verify zero overlap on BOTH sides when sidebar is collapsed at 920px (reopen button on left, search on right)
+	_ = sh.App.SetSidebarCollapsed(true)
+	tt.Advance(300 * time.Millisecond)
+	reopenRect, okReopen := tt.Find("展开左侧栏")
+	pillRect2, okPill2 := tt.Find("切换右侧详情")
+	searchRect2, okSearch2 := tt.Find("查找")
+	if !okReopen || !okPill2 || !okSearch2 {
+		t.Fatalf("expected reopen, pill, search at 920px collapsed, ok=%v/%v/%v", okReopen, okPill2, okSearch2)
+	}
+	if reopenRect.X+reopenRect.W > pillRect2.X+0.5 {
+		t.Fatalf("narrow collapsed header overlap: reopen right=%.1f overlaps pill left=%.1f",
+			reopenRect.X+reopenRect.W, pillRect2.X)
+	}
+	if pillRect2.X+pillRect2.W > searchRect2.X+0.5 {
+		t.Fatalf("narrow collapsed header overlap: pill right=%.1f overlaps search left=%.1f",
+			pillRect2.X+pillRect2.W, searchRect2.X)
+	}
+
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites in P2 test: %v", ow)
 	}
 }
