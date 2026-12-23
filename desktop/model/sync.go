@@ -1,0 +1,329 @@
+package model
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+// BootstrapAndSync runs initial full bootstrap (or incremental catch-up when cursor exists)
+// and hydrates local SQLite + reactive UI state.
+func (s *AppState) BootstrapAndSync(ctx context.Context) error {
+	boot, err := s.Client.SyncBootstrap(ctx)
+	if err != nil {
+		return err
+	}
+
+	if s.Store != nil {
+		_ = s.Store.SaveUser(boot.User)
+		_ = s.Store.ReplaceModels(boot.Models)
+		_ = s.Store.ReplaceBots(boot.User.ID, boot.Bots)
+		_ = s.Store.ReplaceMemories(boot.User.ID, protocol.MemoryScopeGlobal, "", boot.GlobalMemories)
+		_ = s.Store.SetSyncCursor(boot.User.ID, boot.ChangeSeq)
+	}
+
+	sortedBots := append([]protocol.BotDTO(nil), boot.Bots...)
+	sortBots(sortedBots)
+
+	selectedID := s.SelectedBotID.Peek()
+	validSel := false
+	for _, b := range sortedBots {
+		if b.ID == selectedID {
+			validSel = true
+			break
+		}
+	}
+	if !validSel && len(sortedBots) > 0 {
+		selectedID = sortedBots[0].ID
+	}
+
+	s.dispatch(func() {
+		u := boot.User
+		s.CurrentUser.Set(&u)
+		s.Models.Set(boot.Models)
+		s.Bots.Set(sortedBots)
+		s.GlobalMemory.Memories.Set(boot.GlobalMemories)
+		s.OfflineMode.Set(false)
+		s.emitTotalUnread(sortedBots)
+	})
+
+	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
+	if selectedID != "" {
+		_ = s.SelectBot(ctx, selectedID)
+	}
+	return nil
+}
+
+// SyncChanges pulls incremental deltas from /v1/sync/changes since the locally stored cursor.
+// Automatically falls back to full BootstrapAndSync if the server signals reset_needed.
+func (s *AppState) SyncChanges(ctx context.Context) (int, error) {
+	uid := s.currentUserID()
+	if uid == "" {
+		return 0, nil
+	}
+	var cursor int64
+	if s.Store != nil {
+		cursor, _ = s.Store.GetSyncCursor(uid)
+	}
+
+	totalApplied := 0
+	for {
+		resp, err := s.Client.SyncChanges(ctx, cursor, 200)
+		if err != nil {
+			return totalApplied, err
+		}
+		if resp.ResetNeeded {
+			if err := s.BootstrapAndSync(ctx); err != nil {
+				return totalApplied, err
+			}
+			return totalApplied, nil
+		}
+		for _, evt := range resp.Events {
+			s.applySyncEvent(ctx, evt)
+			if evt.ChangeSeq > cursor {
+				cursor = evt.ChangeSeq
+			}
+			totalApplied++
+		}
+		if resp.LatestSeq > cursor {
+			cursor = resp.LatestSeq
+		}
+		if s.Store != nil {
+			_ = s.Store.SetSyncCursor(uid, cursor)
+		}
+		if !resp.HasMore {
+			break
+		}
+	}
+	return totalApplied, nil
+}
+
+func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO) {
+	uid := s.currentUserID()
+	if uid == "" {
+		return
+	}
+	raw, _ := json.Marshal(evt.Payload)
+
+	switch evt.EntityType {
+	case protocol.SyncEntityBot:
+		if evt.Op == protocol.SyncOpDelete {
+			if s.Store != nil {
+				_ = s.Store.DeleteBot(uid, evt.EntityID)
+			}
+			s.dispatch(func() {
+				old := s.Bots.Peek()
+				next := make([]protocol.BotDTO, 0, len(old))
+				for _, b := range old {
+					if b.ID != evt.EntityID {
+						next = append(next, b)
+					}
+				}
+				s.Bots.Set(next)
+				s.emitTotalUnread(next)
+			})
+			return
+		}
+		var bot protocol.BotDTO
+		if json.Unmarshal(raw, &bot) == nil && bot.ID != "" {
+			s.upsertBotLocal(bot)
+		}
+
+	case protocol.SyncEntityMessage:
+		if evt.Op == protocol.SyncOpDelete {
+			if s.Store != nil {
+				_ = s.Store.DeleteMessage(uid, evt.EntityID)
+			}
+			s.dispatch(func() {
+				s.Messages.Set(removeMessageByID(s.Messages.Peek(), evt.EntityID))
+			})
+			return
+		}
+		var msg protocol.MessageDTO
+		if json.Unmarshal(raw, &msg) == nil && msg.ID != "" {
+			if s.Store != nil {
+				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{msg})
+			}
+			s.dispatch(func() {
+				if s.SelectedBotID.Peek() == msg.BotID {
+					s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{msg}))
+				}
+			})
+		}
+
+	case protocol.SyncEntityMemory, protocol.SyncEntityBlocklist:
+		// Refresh affected scope memories from server to keep budget & revisions authoritative.
+		go func() {
+			_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
+			if curBot := s.SelectedBotID.Peek(); curBot != "" {
+				b := curBot
+				_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeBot, &b)
+			}
+		}()
+	}
+}
+
+// StartRealtimeLoop opens the persistent user-level SSE stream (/v1/sync/events) with automatic reconnect & catch-up.
+func (s *AppState) StartRealtimeLoop(parent context.Context) {
+	s.StopRealtimeLoop()
+	ctx, cancel := context.WithCancel(parent)
+	s.mu.Lock()
+	s.syncCancel = cancel
+	s.mu.Unlock()
+
+	go func() {
+		backoff := 500 * time.Millisecond
+		for ctx.Err() == nil {
+			err := s.Client.StreamUserEvents(ctx, func(env protocol.UserEventEnvelope, rawData json.RawMessage) {
+				backoff = 500 * time.Millisecond
+				s.handleRealtimeUserEvent(ctx, env, rawData)
+			})
+			if ctx.Err() != nil {
+				return
+			}
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && (apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected || apiErr.StatusCode == 401) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 10*time.Second {
+				backoff *= 2
+			}
+			// Catch up any missed events after reconnect.
+			_, _ = s.SyncChanges(ctx)
+		}
+	}()
+}
+
+func (s *AppState) StopRealtimeLoop() {
+	s.mu.Lock()
+	cancel := s.syncCancel
+	s.syncCancel = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.UserEventEnvelope, rawData json.RawMessage) {
+	uid := s.currentUserID()
+	if uid != "" && env.ChangeSeq > 0 && s.Store != nil {
+		_ = s.Store.SetSyncCursor(uid, env.ChangeSeq)
+	}
+
+	switch env.Event {
+	case protocol.UserEventAccountRevoked:
+		var data protocol.AccountRevokedEventData
+		_ = json.Unmarshal(rawData, &data)
+		code := protocol.ErrUnauthorized
+		if data.Status == protocol.UserStatusDisabled {
+			code = protocol.ErrAccountDisabled
+		} else if data.Status == protocol.UserStatusRejected {
+			code = protocol.ErrAccountRejected
+		}
+		msg := data.Reason
+		if msg == "" {
+			msg = "当前会话已被管理员吊销，请重新登录。"
+		}
+		s.HandleAccountRevoked(code, msg)
+
+	case protocol.UserEventBotUpdated:
+		var data protocol.BotUpdatedEventData
+		if json.Unmarshal(rawData, &data) == nil {
+			if data.Deleted {
+				if uid != "" && s.Store != nil {
+					_ = s.Store.DeleteBot(uid, data.BotID)
+				}
+				s.dispatch(func() {
+					old := s.Bots.Peek()
+					next := make([]protocol.BotDTO, 0, len(old))
+					for _, b := range old {
+						if b.ID != data.BotID {
+							next = append(next, b)
+						}
+					}
+					s.Bots.Set(next)
+					s.emitTotalUnread(next)
+				})
+			} else if data.Bot != nil {
+				s.upsertBotLocal(*data.Bot)
+			}
+		}
+
+	case protocol.UserEventRunStarted:
+		var data protocol.RunStartedEventData
+		if json.Unmarshal(rawData, &data) == nil && data.BotID != "" {
+			if b := s.findBot(data.BotID); b != nil {
+				rid := data.RunID
+				b.ActiveRunID = &rid
+				s.upsertBotLocal(*b)
+			}
+			// If user is currently viewing this bot and another device started a run, attach live SSE!
+			if s.SelectedBotID.Peek() == data.BotID && s.ActiveRunForBot(data.BotID) == nil {
+				s.AttachRunStream(data.BotID, data.RunID, "", data.AssistantMessageID)
+			}
+		}
+
+	case protocol.UserEventMessageCreated:
+		var data protocol.MessageCreatedEventData
+		if json.Unmarshal(rawData, &data) == nil && data.Message.ID != "" {
+			if uid != "" && s.Store != nil {
+				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{data.Message})
+			}
+			s.dispatch(func() {
+				if s.SelectedBotID.Peek() == data.BotID {
+					s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{data.Message}))
+				}
+			})
+			if b := s.findBot(data.BotID); b != nil {
+				b.LastMessageSeq = data.Message.Seq
+				at := data.Message.CreatedAt
+				b.LastMessageAt = &at
+				b.LastMessagePreview = data.Message.Content
+				if len(b.LastMessagePreview) > 120 {
+					b.LastMessagePreview = b.LastMessagePreview[:120] + "..."
+				}
+				if s.SelectedBotID.Peek() != data.BotID && data.Message.Role == protocol.MessageRoleAssistant {
+					b.UnreadCount++
+				}
+				s.upsertBotLocal(*b)
+			}
+		}
+
+	case protocol.UserEventRunFinished:
+		var data protocol.RunFinishedEventData
+		if json.Unmarshal(rawData, &data) == nil && data.BotID != "" {
+			var botName string
+			if b := s.findBot(data.BotID); b != nil {
+				botName = b.Name
+				b.ActiveRunID = nil
+				if data.Preview != "" {
+					b.LastMessagePreview = data.Preview
+				}
+				s.upsertBotLocal(*b)
+			}
+			if data.Status == protocol.MessageStatusCompleted && s.OnRunFinishedNotify != nil {
+				s.OnRunFinishedNotify(data.BotID, botName, data.Preview)
+			}
+		}
+
+	case protocol.UserEventMemoryChanged:
+		var data protocol.MemoryChangedEventData
+		if json.Unmarshal(rawData, &data) == nil {
+			go func() {
+				if data.Scope == protocol.MemoryScopeGlobal {
+					_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
+				} else if data.BotID != nil && *data.BotID != "" && s.SelectedBotID.Peek() == *data.BotID {
+					_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeBot, data.BotID)
+				}
+			}()
+		}
+	}
+}

@@ -1,0 +1,867 @@
+package model
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+const refreshTokenSecretKey = "refresh_token"
+
+// APIError represents a structured error returned by Fairy Server.
+type APIError struct {
+	StatusCode int
+	Code       protocol.ErrorCode
+	Message    string
+	RawDetails json.RawMessage
+}
+
+func (e *APIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Code != "" {
+		return fmt.Sprintf("%s: %s", e.Code, e.Message)
+	}
+	return fmt.Sprintf("http %d: %s", e.StatusCode, e.Message)
+}
+
+// MemoryConflictError carries the server's latest memory snapshot on 409 ERR_CONFLICT
+// so the UI preserves the user's draft and offers side-by-side resolution.
+type MemoryConflictError struct {
+	ExpectedVersion int
+	Latest          protocol.MemoryDTO
+	Message         string
+}
+
+func (e *MemoryConflictError) Error() string {
+	return fmt.Sprintf("memory conflict (expected v%d, latest v%d): %s", e.ExpectedVersion, e.Latest.Version, e.Message)
+}
+
+// RunSSEEvent is a parsed event from GET /v1/runs/{run_id}/stream.
+type RunSSEEvent struct {
+	ID      string
+	Event   protocol.SSEEventType
+	RawData json.RawMessage
+}
+
+// Client handles all Fairy V1 REST + SSE network calls with automatic JWT refresh & rotation.
+type Client struct {
+	httpClient   *http.Client
+	streamClient *http.Client
+	secrets      SecretStore
+	deviceID     string
+
+	mu            sync.RWMutex
+	baseURL       string
+	accessToken   string
+	accessExpires time.Time
+	onAuthRevoked func(code protocol.ErrorCode, message string)
+
+	refreshMu sync.Mutex
+}
+
+func NewClient(baseURL, deviceID string, secrets SecretStore, httpClient *http.Client) *Client {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	// Stream client must not enforce a short overall request timeout on long-lived SSE connections.
+	streamClient := &http.Client{
+		Transport: httpClient.Transport,
+	}
+	if secrets == nil {
+		secrets = NewMemorySecretStore()
+	}
+	return &Client{
+		httpClient:   httpClient,
+		streamClient: streamClient,
+		secrets:      secrets,
+		deviceID:     deviceID,
+		baseURL:      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+	}
+}
+
+func (c *Client) SetBaseURL(raw string) {
+	c.mu.Lock()
+	c.baseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+	c.mu.Unlock()
+}
+
+func (c *Client) BaseURL() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.baseURL
+}
+
+func (c *Client) SetOnAuthRevoked(fn func(code protocol.ErrorCode, message string)) {
+	c.mu.Lock()
+	c.onAuthRevoked = fn
+	c.mu.Unlock()
+}
+
+func (c *Client) SetTokens(accessToken string, accessExpires time.Time, refreshToken string) error {
+	c.mu.Lock()
+	c.accessToken = accessToken
+	c.accessExpires = accessExpires
+	c.mu.Unlock()
+	if refreshToken != "" {
+		return c.secrets.Set(refreshTokenSecretKey, refreshToken)
+	}
+	return nil
+}
+
+func (c *Client) ClearTokens() {
+	c.mu.Lock()
+	c.accessToken = ""
+	c.accessExpires = time.Time{}
+	c.mu.Unlock()
+	_ = c.secrets.Delete(refreshTokenSecretKey)
+}
+
+func (c *Client) HasRefreshToken() bool {
+	tok, err := c.secrets.Get(refreshTokenSecretKey)
+	return err == nil && strings.TrimSpace(tok) != ""
+}
+
+func (c *Client) currentPlatform() protocol.DevicePlatform {
+	switch runtime.GOOS {
+	case "darwin":
+		return protocol.PlatformMacOS
+	case "windows":
+		return protocol.PlatformWindows
+	case "linux":
+		return protocol.PlatformLinux
+	default:
+		return protocol.PlatformUnknown
+	}
+}
+
+func (c *Client) getAccessToken(ctx context.Context) (string, error) {
+	c.mu.RLock()
+	tok := c.accessToken
+	exp := c.accessExpires
+	c.mu.RUnlock()
+
+	if tok != "" && (exp.IsZero() || time.Now().UTC().Add(30*time.Second).Before(exp)) {
+		return tok, nil
+	}
+	if !c.HasRefreshToken() {
+		return tok, nil
+	}
+	refreshed, err := c.Refresh(ctx)
+	if err != nil {
+		return "", err
+	}
+	return refreshed.AccessToken, nil
+}
+
+func (c *Client) notifyRevoked(code protocol.ErrorCode, message string) {
+	c.ClearTokens()
+	c.mu.RLock()
+	cb := c.onAuthRevoked
+	c.mu.RUnlock()
+	if cb != nil {
+		cb(code, message)
+	}
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, body any, authRequired bool, out any) error {
+	var bodyBytes []byte
+	if body != nil {
+		var err error
+		bodyBytes, err = json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("marshal request: %w", err)
+		}
+	}
+
+	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
+		var tok string
+		if authRequired {
+			var err error
+			if forceRefresh {
+				res, rErr := c.Refresh(ctx)
+				if rErr != nil {
+					return nil, nil, rErr
+				}
+				tok = res.AccessToken
+			} else {
+				tok, err = c.getAccessToken(ctx)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+
+		var reader io.Reader
+		if len(bodyBytes) > 0 {
+			reader = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.BaseURL()+path, reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(bodyBytes) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return resp, nil, err
+		}
+		return resp, raw, nil
+	}
+
+	resp, raw, err := attempt(false)
+	if err != nil {
+		return err
+	}
+
+	// Retry once on 401 by rotating refresh token.
+	if resp.StatusCode == http.StatusUnauthorized && authRequired && c.HasRefreshToken() {
+		resp2, raw2, err2 := attempt(true)
+		if err2 == nil {
+			resp, raw = resp2, raw2
+		} else {
+			return err2
+		}
+	}
+
+	if resp.StatusCode >= 400 {
+		apiErr := parseAPIError(resp.StatusCode, raw)
+		if authRequired && (apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected) {
+			c.notifyRevoked(apiErr.Code, apiErr.Message)
+		} else if authRequired && resp.StatusCode == http.StatusUnauthorized {
+			c.notifyRevoked(protocol.ErrUnauthorized, apiErr.Message)
+		}
+		return apiErr
+	}
+
+	if out == nil || len(raw) == 0 {
+		return nil
+	}
+	var env struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return fmt.Errorf("decode api envelope: %w", err)
+	}
+	if len(env.Data) == 0 || string(env.Data) == "null" {
+		return nil
+	}
+	if err := json.Unmarshal(env.Data, out); err != nil {
+		return fmt.Errorf("decode response data: %w", err)
+	}
+	return nil
+}
+
+func parseAPIError(status int, raw []byte) *APIError {
+	var env struct {
+		Error *struct {
+			Code    protocol.ErrorCode `json:"code"`
+			Message string             `json:"message"`
+			Details json.RawMessage    `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) == nil && env.Error != nil {
+		return &APIError{
+			StatusCode: status,
+			Code:       env.Error.Code,
+			Message:    env.Error.Message,
+			RawDetails: env.Error.Details,
+		}
+	}
+	return &APIError{
+		StatusCode: status,
+		Code:       protocol.ErrInternal,
+		Message:    strings.TrimSpace(string(raw)),
+	}
+}
+
+// --- Auth ---
+
+func (c *Client) Register(ctx context.Context, req protocol.RegisterRequest) (protocol.RegisterResponse, error) {
+	var out protocol.RegisterResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/auth/register", req, false, &out)
+	return out, err
+}
+
+func (c *Client) Login(ctx context.Context, email, password string) (protocol.AuthTokenResponse, error) {
+	var out protocol.AuthTokenResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/auth/login", protocol.LoginRequest{
+		Email:    email,
+		Password: password,
+		DeviceID: c.deviceID,
+		Platform: c.currentPlatform(),
+	}, false, &out)
+	if err != nil {
+		return out, err
+	}
+	if err := c.SetTokens(out.AccessToken, out.AccessExpiresAt, out.RefreshToken); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func (c *Client) Refresh(ctx context.Context) (protocol.AuthTokenResponse, error) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	refreshTok, err := c.secrets.Get(refreshTokenSecretKey)
+	if err != nil || strings.TrimSpace(refreshTok) == "" {
+		return protocol.AuthTokenResponse{}, &APIError{
+			StatusCode: http.StatusUnauthorized,
+			Code:       protocol.ErrUnauthorized,
+			Message:    "missing refresh token",
+		}
+	}
+
+	var out protocol.AuthTokenResponse
+	err = c.doJSON(ctx, http.MethodPost, "/v1/auth/refresh", protocol.RefreshRequest{
+		RefreshToken: refreshTok,
+		DeviceID:     c.deviceID,
+		Platform:     c.currentPlatform(),
+	}, false, &out)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected) {
+			c.notifyRevoked(apiErr.Code, apiErr.Message)
+		}
+		return out, err
+	}
+	if err := c.SetTokens(out.AccessToken, out.AccessExpiresAt, out.RefreshToken); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func (c *Client) Logout(ctx context.Context, allDevices bool) error {
+	refreshTok, _ := c.secrets.Get(refreshTokenSecretKey)
+	err := c.doJSON(ctx, http.MethodPost, "/v1/auth/logout", protocol.LogoutRequest{
+		RefreshToken: refreshTok,
+		AllDevices:   allDevices,
+	}, true, nil)
+	c.ClearTokens()
+	return err
+}
+
+func (c *Client) ResetPassword(ctx context.Context, req protocol.ResetPasswordRequest) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/auth/reset-password", req, false, nil)
+}
+
+func (c *Client) Me(ctx context.Context) (protocol.UserDTO, error) {
+	var out protocol.MeResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/auth/me", nil, true, &out)
+	return out.User, err
+}
+
+// --- Bots & Models ---
+
+func (c *Client) ListModels(ctx context.Context) ([]protocol.ModelDTO, error) {
+	var out protocol.ListModelsResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/models", nil, true, &out)
+	return out.Models, err
+}
+
+func (c *Client) ListBots(ctx context.Context, query string) ([]protocol.BotDTO, error) {
+	path := "/v1/bots"
+	if strings.TrimSpace(query) != "" {
+		path += "?q=" + url.QueryEscape(strings.TrimSpace(query))
+	}
+	var out protocol.ListBotsResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &out)
+	return out.Bots, err
+}
+
+func (c *Client) CreateBot(ctx context.Context, req protocol.CreateBotRequest) (protocol.BotDTO, error) {
+	var out protocol.BotDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/bots", req, true, &out)
+	return out, err
+}
+
+func (c *Client) UpdateBot(ctx context.Context, botID string, req protocol.UpdateBotRequest) (protocol.BotDTO, error) {
+	var out protocol.BotDTO
+	err := c.doJSON(ctx, http.MethodPatch, "/v1/bots/"+url.PathEscape(botID), req, true, &out)
+	return out, err
+}
+
+func (c *Client) DeleteBot(ctx context.Context, botID string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/bots/"+url.PathEscape(botID), nil, true, nil)
+}
+
+func (c *Client) MarkBotRead(ctx context.Context, botID string, lastReadSeq int64) (protocol.BotDTO, error) {
+	var out protocol.BotDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/bots/"+url.PathEscape(botID)+"/read", protocol.MarkBotReadRequest{
+		LastReadSeq: lastReadSeq,
+	}, true, &out)
+	return out, err
+}
+
+// --- Chat & Streaming ---
+
+func (c *Client) SendMessage(ctx context.Context, botID string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error) {
+	var out protocol.SendMessageResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/bots/"+url.PathEscape(botID)+"/messages", req, true, &out)
+	return out, err
+}
+
+func (c *Client) StopRun(ctx context.Context, runID string) (protocol.StopRunResponse, error) {
+	var out protocol.StopRunResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/runs/"+url.PathEscape(runID)+"/stop", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) RegenerateMessage(ctx context.Context, botID, msgID string) (protocol.RegenerateResponse, error) {
+	var out protocol.RegenerateResponse
+	path := fmt.Sprintf("/v1/bots/%s/messages/%s/regenerate", url.PathEscape(botID), url.PathEscape(msgID))
+	err := c.doJSON(ctx, http.MethodPost, path, nil, true, &out)
+	return out, err
+}
+
+type ListMessagesOptions struct {
+	BeforeSeq *int64
+	AfterSeq  *int64
+	AroundSeq *int64
+	Limit     int
+}
+
+func (c *Client) ListMessages(ctx context.Context, botID string, opts ListMessagesOptions) (protocol.ListMessagesResponse, error) {
+	q := url.Values{}
+	if opts.BeforeSeq != nil {
+		q.Set("before_seq", strconv.FormatInt(*opts.BeforeSeq, 10))
+	}
+	if opts.AfterSeq != nil {
+		q.Set("after_seq", strconv.FormatInt(*opts.AfterSeq, 10))
+	}
+	if opts.AroundSeq != nil {
+		q.Set("around_seq", strconv.FormatInt(*opts.AroundSeq, 10))
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	path := "/v1/bots/" + url.PathEscape(botID) + "/messages"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out protocol.ListMessagesResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &out)
+	return out, err
+}
+
+func (c *Client) SearchMessages(ctx context.Context, query string, botID *string, limit int) (protocol.SearchMessagesResponse, error) {
+	q := url.Values{}
+	q.Set("q", query)
+	if botID != nil && strings.TrimSpace(*botID) != "" {
+		q.Set("bot_id", strings.TrimSpace(*botID))
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out protocol.SearchMessagesResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/search/messages?"+q.Encode(), nil, true, &out)
+	return out, err
+}
+
+// StreamRun consumes SSE events from GET /v1/runs/{run_id}/stream with Last-Event-ID resume support.
+func (c *Client) StreamRun(ctx context.Context, runID, lastEventID string, onEvent func(RunSSEEvent)) error {
+	tok, err := c.getAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL()+"/v1/runs/"+url.PathEscape(runID)+"/stream", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "text/event-stream")
+	if strings.TrimSpace(lastEventID) != "" {
+		req.Header.Set("Last-Event-ID", strings.TrimSpace(lastEventID))
+	}
+
+	resp, err := c.streamClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		apiErr := parseAPIError(resp.StatusCode, raw)
+		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected {
+			c.notifyRevoked(apiErr.Code, apiErr.Message)
+		}
+		return apiErr
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	var curID, curEvent string
+	var dataBuf strings.Builder
+	flush := func() {
+		if curEvent == "" && dataBuf.Len() == 0 {
+			return
+		}
+		var env struct {
+			ID    string                `json:"id"`
+			Event protocol.SSEEventType `json:"event"`
+			Data  json.RawMessage       `json:"data"`
+		}
+		rawStr := dataBuf.String()
+		if json.Unmarshal([]byte(rawStr), &env) == nil {
+			evType := env.Event
+			if evType == "" {
+				evType = protocol.SSEEventType(curEvent)
+			}
+			evID := curID
+			if evID == "" {
+				evID = env.ID
+			}
+			if onEvent != nil {
+				onEvent(RunSSEEvent{
+					ID:      evID,
+					Event:   evType,
+					RawData: env.Data,
+				})
+			}
+		}
+		curID = ""
+		curEvent = ""
+		dataBuf.Reset()
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "id:") {
+			curID = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+		} else if strings.HasPrefix(line, "event:") {
+			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			if dataBuf.Len() > 0 {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	flush()
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		return err
+	}
+	return nil
+}
+
+// --- Memories ---
+
+func (c *Client) ListMemories(ctx context.Context, scope protocol.MemoryScope, botID *string, tier *protocol.MemoryTier) (protocol.ListMemoriesResponse, error) {
+	q := url.Values{}
+	q.Set("scope", string(scope))
+	if botID != nil && *botID != "" {
+		q.Set("bot_id", *botID)
+	}
+	if tier != nil && *tier != "" {
+		q.Set("tier", string(*tier))
+	}
+	var out protocol.ListMemoriesResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/memories?"+q.Encode(), nil, true, &out)
+	return out, err
+}
+
+func (c *Client) CreateMemory(ctx context.Context, req protocol.CreateMemoryRequest) (protocol.MemoryDTO, error) {
+	var out protocol.MemoryDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/memories", req, true, &out)
+	return out, err
+}
+
+func (c *Client) UpdateMemory(ctx context.Context, memoryID string, req protocol.UpdateMemoryRequest) (protocol.MemoryDTO, error) {
+	var out protocol.MemoryDTO
+	err := c.doJSON(ctx, http.MethodPatch, "/v1/memories/"+url.PathEscape(memoryID), req, true, &out)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict && apiErr.Code == protocol.ErrConflict {
+			var details protocol.MemoryConflictDetails
+			if json.Unmarshal(apiErr.RawDetails, &details) == nil && details.Latest.ID != "" {
+				return out, &MemoryConflictError{
+					ExpectedVersion: details.ExpectedVersion,
+					Latest:          details.Latest,
+					Message:         apiErr.Message,
+				}
+			}
+		}
+		return out, err
+	}
+	return out, nil
+}
+
+func (c *Client) DeleteMemory(ctx context.Context, memoryID string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/memories/"+url.PathEscape(memoryID), nil, true, nil)
+}
+
+func (c *Client) ListMemoryRevisions(ctx context.Context, botID *string, limit int) ([]protocol.MemoryRevisionDTO, error) {
+	q := url.Values{}
+	if botID != nil && *botID != "" {
+		q.Set("bot_id", *botID)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/v1/memories/revisions"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out protocol.ListMemoryRevisionsResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &out)
+	return out.Revisions, err
+}
+
+func (c *Client) RevertMemoryRevision(ctx context.Context, revisionID string) (protocol.RevertMemoryRevisionResponse, error) {
+	var out protocol.RevertMemoryRevisionResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/memories/revisions/"+url.PathEscape(revisionID)+"/revert", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) ListMemoryBlocklist(ctx context.Context, scope protocol.MemoryScope, botID *string) ([]protocol.MemoryBlocklistDTO, error) {
+	q := url.Values{}
+	if scope != "" {
+		q.Set("scope", string(scope))
+	}
+	if botID != nil && *botID != "" {
+		q.Set("bot_id", *botID)
+	}
+	path := "/v1/memories/blocklist"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out protocol.ListMemoryBlocklistResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &out)
+	return out.Items, err
+}
+
+func (c *Client) DeleteMemoryBlocklistItem(ctx context.Context, itemID string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/memories/blocklist/"+url.PathEscape(itemID), nil, true, nil)
+}
+
+// --- Sync ---
+
+func (c *Client) SyncBootstrap(ctx context.Context) (protocol.SyncBootstrapResponse, error) {
+	var out protocol.SyncBootstrapResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/sync/bootstrap", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) SyncChanges(ctx context.Context, sinceSeq int64, limit int) (protocol.SyncChangesResponse, error) {
+	q := url.Values{}
+	q.Set("since_seq", strconv.FormatInt(sinceSeq, 10))
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out protocol.SyncChangesResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/sync/changes?"+q.Encode(), nil, true, &out)
+	return out, err
+}
+
+// StreamUserEvents listens to GET /v1/sync/events for real-time cross-device updates and account revocation.
+func (c *Client) StreamUserEvents(ctx context.Context, onEvent func(protocol.UserEventEnvelope, json.RawMessage)) error {
+	tok, err := c.getAccessToken(ctx)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL()+"/v1/sync/events", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := c.streamClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		apiErr := parseAPIError(resp.StatusCode, raw)
+		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected || resp.StatusCode == http.StatusUnauthorized {
+			c.notifyRevoked(apiErr.Code, apiErr.Message)
+		}
+		return apiErr
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var dataBuf strings.Builder
+	flush := func() {
+		if dataBuf.Len() == 0 {
+			return
+		}
+		rawBytes := []byte(dataBuf.String())
+		var rawEnv struct {
+			Event     protocol.UserEventType `json:"event"`
+			UserID    string                 `json:"user_id"`
+			ChangeSeq int64                  `json:"change_seq"`
+			Timestamp time.Time              `json:"timestamp"`
+			Data      json.RawMessage        `json:"data"`
+		}
+		if json.Unmarshal(rawBytes, &rawEnv) == nil && rawEnv.Event != "" {
+			env := protocol.UserEventEnvelope{
+				Event:     rawEnv.Event,
+				UserID:    rawEnv.UserID,
+				ChangeSeq: rawEnv.ChangeSeq,
+				Timestamp: rawEnv.Timestamp,
+			}
+			if onEvent != nil {
+				onEvent(env, rawEnv.Data)
+			}
+		}
+		dataBuf.Reset()
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			if dataBuf.Len() > 0 {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	flush()
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		return err
+	}
+	return nil
+}
+
+// --- Usage ---
+
+func (c *Client) GetMyUsage(ctx context.Context) (protocol.UserUsageResponse, error) {
+	var out protocol.UserUsageResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/usage/me", nil, true, &out)
+	return out, err
+}
+
+// --- Admin ---
+
+func (c *Client) AdminListUsers(ctx context.Context, statusFilter string) ([]protocol.UserDTO, error) {
+	path := "/v1/admin/users"
+	if strings.TrimSpace(statusFilter) != "" {
+		path += "?status=" + url.QueryEscape(strings.TrimSpace(statusFilter))
+	}
+	var out protocol.AdminListUsersResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &out)
+	return out.Users, err
+}
+
+func (c *Client) AdminApproveUser(ctx context.Context, userID string) (protocol.AdminApproveUserResponse, error) {
+	var out protocol.AdminApproveUserResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/users/"+url.PathEscape(userID)+"/approve", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminRejectUser(ctx context.Context, userID string) (protocol.UserDTO, error) {
+	var out protocol.UserDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/users/"+url.PathEscape(userID)+"/reject", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminDisableUser(ctx context.Context, userID string) (protocol.UserDTO, error) {
+	var out protocol.UserDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/users/"+url.PathEscape(userID)+"/disable", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminRestoreUser(ctx context.Context, userID string) (protocol.UserDTO, error) {
+	var out protocol.UserDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/users/"+url.PathEscape(userID)+"/restore", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminGenerateResetCode(ctx context.Context, userID string) (protocol.AdminGenerateResetCodeResponse, error) {
+	var out protocol.AdminGenerateResetCodeResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/users/"+url.PathEscape(userID)+"/reset-code", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminListModels(ctx context.Context) ([]protocol.AdminModelDTO, error) {
+	var out protocol.AdminListModelsResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/admin/models", nil, true, &out)
+	return out.Models, err
+}
+
+func (c *Client) AdminCreateModel(ctx context.Context, req protocol.CreateModelRequest) (protocol.AdminModelDTO, error) {
+	var out protocol.AdminModelDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/models", req, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminUpdateModel(ctx context.Context, modelID string, req protocol.UpdateModelRequest) (protocol.AdminModelDTO, error) {
+	var out protocol.AdminModelDTO
+	err := c.doJSON(ctx, http.MethodPatch, "/v1/admin/models/"+url.PathEscape(modelID), req, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminDeleteModel(ctx context.Context, modelID string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/admin/models/"+url.PathEscape(modelID), nil, true, nil)
+}
+
+func (c *Client) AdminGetSettings(ctx context.Context) (protocol.SystemSettingsDTO, error) {
+	var out protocol.SystemSettingsDTO
+	err := c.doJSON(ctx, http.MethodGet, "/v1/admin/settings", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminUpdateSettings(ctx context.Context, req protocol.UpdateSystemSettingsRequest) (protocol.SystemSettingsDTO, error) {
+	var out protocol.SystemSettingsDTO
+	err := c.doJSON(ctx, http.MethodPatch, "/v1/admin/settings", req, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminGetUsage(ctx context.Context, from, to *time.Time) (protocol.AdminUsageResponse, error) {
+	q := url.Values{}
+	if from != nil {
+		q.Set("from", from.UTC().Format(time.RFC3339))
+	}
+	if to != nil {
+		q.Set("to", to.UTC().Format(time.RFC3339))
+	}
+	path := "/v1/admin/usage"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out protocol.AdminUsageResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &out)
+	return out, err
+}
