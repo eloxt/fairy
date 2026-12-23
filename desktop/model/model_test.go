@@ -1851,3 +1851,76 @@ func TestMemoryConflictResolve_PreservesExpiryWhenNotCleared(t *testing.T) {
 		t.Fatalf("expected Version=2 on conflict retry, got %d", reqs[1].Version)
 	}
 }
+
+
+func TestLocalPrefsSidebarAndBotAccentPersistence(t *testing.T) {
+	if got := ClampSidebarWidth(120); got != MinSidebarWidth {
+		t.Fatalf("ClampSidebarWidth(120)=%.1f, want %.1f", got, MinSidebarWidth)
+	}
+	if got := ClampSidebarWidth(500); got != MaxSidebarWidth {
+		t.Fatalf("ClampSidebarWidth(500)=%.1f, want %.1f", got, MaxSidebarWidth)
+	}
+	if got := ClampSidebarWidth(0); got != DefaultSidebarWidth {
+		t.Fatalf("ClampSidebarWidth(0)=%.1f, want %.1f", got, DefaultSidebarWidth)
+	}
+	if got := ClampSidebarWidth(285); got != 285 {
+		t.Fatalf("ClampSidebarWidth(285)=%.1f, want 285", got)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "v41_prefs.db")
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	secrets := NewMemorySecretStore()
+	client := NewClient("http://127.0.0.1:1", "dev-v41", secrets, nil)
+	app := NewAppState(st, client, secrets)
+
+	// Defaults on fresh store
+	if got := app.SidebarWidth.Peek(); got != DefaultSidebarWidth {
+		t.Fatalf("default SidebarWidth=%.1f, want %.1f", got, DefaultSidebarWidth)
+	}
+	if app.SidebarCollapsed.Peek() {
+		t.Fatalf("default SidebarCollapsed=true, want false")
+	}
+
+	// Persist clamped sidebar width, collapsed state, and bot accent color
+	if err := app.SetSidebarWidth(312); err != nil {
+		t.Fatalf("SetSidebarWidth: %v", err)
+	}
+	if err := app.SetSidebarCollapsed(true); err != nil {
+		t.Fatalf("SetSidebarCollapsed: %v", err)
+	}
+	if err := app.SetBotAccentColor("bot-1", "#7356e8"); err != nil {
+		t.Fatalf("SetBotAccentColor: %v", err)
+	}
+	app.Shutdown()
+	_ = st.Close()
+
+	// Re-open store and confirm persistence across restarts
+	st2, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen OpenLocalStore: %v", err)
+	}
+	defer st2.Close()
+	app2 := NewAppState(st2, client, secrets)
+	defer app2.Shutdown()
+
+	if got := app2.SidebarWidth.Peek(); got != 312 {
+		t.Fatalf("reloaded SidebarWidth=%.1f, want 312", got)
+	}
+	if !app2.SidebarCollapsed.Peek() {
+		t.Fatalf("reloaded SidebarCollapsed=false, want true")
+	}
+	if got := app2.BotAccentColors.Peek()["bot-1"]; got != "#7356E8" {
+		t.Fatalf("reloaded BotAccentColors[bot-1]=%q, want #7356E8", got)
+	}
+
+	// Toggle back to expanded and reset width
+	if err := app2.ToggleSidebarCollapsed(); err != nil {
+		t.Fatalf("ToggleSidebarCollapsed: %v", err)
+	}
+	if app2.SidebarCollapsed.Peek() {
+		t.Fatalf("expected SidebarCollapsed=false after toggle")
+	}
+}

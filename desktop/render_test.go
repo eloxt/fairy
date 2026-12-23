@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -969,7 +970,7 @@ func TestHeadlessV3FullWidthNavigationRBACAndNaming(t *testing.T) {
 	}
 }
 
-func TestHeadlessV3WindowsNonVibrancyFallbackAndAppearanceToggle(t *testing.T) {
+func TestHeadlessV4WindowsPureFlatSurfaceAndAppearanceToggle(t *testing.T) {
 	sh := newTestShell(t)
 	sh.PlatformOS = "windows"
 	sh.App.CurrentUser.Set(&protocol.UserDTO{
@@ -993,34 +994,28 @@ func TestHeadlessV3WindowsNonVibrancyFallbackAndAppearanceToggle(t *testing.T) {
 		}
 		renderRootView(sh)
 	}, 1360, 860)
-	// Simulate Windows 10 (no Mica vibrancy) + Windows title bar inset
-	tt.SetVibrancy(false)
 	tt.SetTitleBar(ui.TitleBar{Height: 36, Right: 138})
 	tt.Frame()
 
-	// Windows shortcut hint uses Ctrl+K (not ⌘K) and sidebar shows "助手" heading
-	if !tt.HasText("Ctrl+K") || !tt.HasText("助手") {
-		t.Fatalf("expected Windows shortcut label Ctrl+K and 助手 heading, texts=%v", tt.Texts())
-	}
-	// Draggable integrated title bar region is present at top-left
+	// Draggable integrated Win11 title bar region is present at top-left
 	if !tt.DragRegionAt(ui.Point{X: 80, Y: 18}) {
 		t.Fatalf("expected draggable Win11 titlebar region at (80, 18)")
 	}
-	// Verify sidebarSurfaceColor returns opaque Win10 fallback color when vibrancy is off
-	if c := sidebarSurfaceColor(false, false); c == s.Transparent {
-		t.Fatalf("Win10 non-vibrancy fallback must not be transparent")
+	// V4.1 pure flat surfaces are never transparent
+	if c := sidebarSurfaceColor(); c == s.Transparent {
+		t.Fatalf("V4.1 sidebar surface must be solid opaque neutral gray")
 	}
-	if c := sidebarSurfaceColor(true, false); c != s.Transparent {
-		t.Fatalf("Win11 Mica vibrancy sidebar must be transparent so Mica shows through")
+	if c := inspectorSurfaceColor(); c == s.Transparent {
+		t.Fatalf("V4.1 inspector surface must be solid opaque soft gray")
 	}
 
-	// Open Settings -> General and switch Appearance Segmented control ("深色" -> "浅色" -> "自动")
+	// Open Settings -> General and verify Windows Ctrl+\ sidebar shortcut hint + Appearance toggle
 	sh.ActiveRoute.Set(RouteSettings)
 	sh.SettingsTab.Set(SettingsTabGeneral)
 	tt.Frame()
 
-	if !tt.HasText("外观") || !tt.HasText("自动") || !tt.HasText("浅色") || !tt.HasText("深色") {
-		t.Fatalf("expected Appearance segmented control in Settings -> General, texts=%v", tt.Texts())
+	if !tt.HasText("外观") || !tt.HasText("自动") || !tt.HasText("浅色") || !tt.HasText("深色") || !tt.HasText("Ctrl+\\") {
+		t.Fatalf("expected Appearance segmented control & Ctrl+\\ hint in Settings -> General, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("深色"); err != nil {
 		t.Fatalf("click 深色: %v", err)
@@ -1561,7 +1556,28 @@ func TestHeadlessV3P2_SettingsMountNoCallbackAndGateLeaveResetsOverlays(t *testi
 }
 
 
-func TestHeadlessV3MacOSVibrancyGlassAlignmentAvatarAndComposer(t *testing.T) {
+func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing.T) {
+	// 0. Guardrail: ensure ZERO plugins/glass or VibrancySidebar/Mica/Glass imports or calls remain in desktop/*.go
+	entries, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob desktop *.go: %v", err)
+	}
+	for _, f := range entries {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("read %s: %v", f, err)
+		}
+		content := string(raw)
+		for _, banned := range []string{"plugins/glass", "VibrancySidebar", "VibrancyMica", "VibrancyGlass", "liquidGlass"} {
+			if strings.Contains(content, banned) {
+				t.Fatalf("desktop/%s still contains banned glass/vibrancy token %q", f, banned)
+			}
+		}
+	}
+
 	sh := newTestShell(t)
 	sh.PlatformOS = "darwin"
 	now := time.Now().UTC()
@@ -1577,15 +1593,15 @@ func TestHeadlessV3MacOSVibrancyGlassAlignmentAvatarAndComposer(t *testing.T) {
 		{ID: "m1", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true},
 	})
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-fairy", UserID: "u-owner", Name: "Fairy", Avatar: "sparkles", ModelID: strPtr("m1"), AutoMemoryEnabled: true, IsDefault: true, LastMessagePreview: "上次聊到了 macOS 毛玻璃", LastMessageAt: &now},
+		{ID: "bot-fairy", UserID: "u-owner", Name: "Fairy", Avatar: "sparkles", ModelID: strPtr("m1"), AutoMemoryEnabled: true, IsDefault: true, LastMessagePreview: "上次聊到了 V4.1 纯净扁平三栏", LastMessageAt: &now},
 		{ID: "bot-custom", UserID: "u-owner", Name: "Architect", Avatar: "custom.unknown.symbol", ModelID: strPtr("m1"), LastMessageAt: &now},
 	})
 	sh.App.SelectedBotID.Set("bot-fairy")
 	sh.App.Messages.Set([]protocol.MessageDTO{
-		{ID: "m1", BotID: "bot-fairy", Seq: 1, Role: protocol.MessageRoleUser, Content: "测试 macOS Liquid Glass 胶囊层次", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "m1", BotID: "bot-fairy", Seq: 1, Role: protocol.MessageRoleUser, Content: "测试 V4.1 纯净实色三栏层次", Status: protocol.MessageStatusCompleted, CreatedAt: now},
 	})
 
-	// 1. Auth Login Gate with macOS Vibrancy active: root pixels outside glass card must be transparent (A == 0)
+	// 1. Auth Login Gate on macOS: solid #F3F4F6 backdrop (A=255), zero transparency
 	sh.App.Gate.Set(model.GateLogin)
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -1598,86 +1614,56 @@ func TestHeadlessV3MacOSVibrancyGlassAlignmentAvatarAndComposer(t *testing.T) {
 	if uiCtx != nil {
 		uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
 	}
-	tt.SetVibrancy(true)
-	tt.SetTitleBar(ui.TitleBar{Height: 48, Left: 72})
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Frame()
 
 	loginImg := tt.Image()
-	if px := loginImg.RGBAAt(20, 400); px.A != 0 {
-		t.Fatalf("macOS GateLogin with vibrancy active must keep root backdrop transparent (A=0), got RGBA=%v", px)
+	if px := loginImg.RGBAAt(20, 400); px.A != 255 || px.R != 0xF3 || px.G != 0xF4 || px.B != 0xF6 {
+		t.Fatalf("macOS GateLogin V4.1 backdrop must be solid #F3F4F6, got RGBA=%v", px)
 	}
 
-	// 2. Main Ready Shell with macOS Vibrancy active (Light theme)
+	// 2. Main Ready Shell (Light): distinct 3-column solid surfaces (#F3F4F6 | #FFFFFF | #F7F7F9)
 	sh.App.Gate.Set(model.GateReady)
-	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
 
 	img := tt.Image()
-	// Top-left outer corner & sidebar empty area must be fully transparent (A=0) so NSVisualEffectView shows through
-	// and CAMetalLayer stays non-opaque (preventing macOS 26/27 4-corner black bleed).
-	if px := img.RGBAAt(2, 2); px.A != 0 {
-		t.Fatalf("macOS vibrant root top-left corner must be transparent (A=0), got RGBA=%v", px)
+	// Top-left corner must be opaque #F3F4F6 (zero black corner bleed)
+	if px := img.RGBAAt(2, 2); px.A != 255 {
+		t.Fatalf("macOS V4.1 root top-left corner must be opaque (A=255), got RGBA=%v", px)
 	}
-	if px := img.RGBAAt(20, 420); px.A != 0 {
-		t.Fatalf("macOS vibrant sidebar area must be transparent (A=0) so NSVisualEffectView shows through, got RGBA=%v", px)
+	sidebarPx := img.RGBAAt(20, 420)
+	if sidebarPx.A != 255 || sidebarPx.R != 0xF3 || sidebarPx.G != 0xF4 || sidebarPx.B != 0xF6 {
+		t.Fatalf("Light left sidebar must be #F3F4F6, got RGBA=%v", sidebarPx)
 	}
-	// Main chat canvas (center) must be opaque and off-white (#F2F4F8), NOT pure #FFFFFF, so Liquid Glass stands out.
 	canvasPx := img.RGBAAt(620, 360)
-	if canvasPx.A != 255 {
-		t.Fatalf("main chat canvas must be opaque (A=255), got RGBA=%v", canvasPx)
+	if canvasPx.A != 255 || canvasPx.R != 0xFF || canvasPx.G != 0xFF || canvasPx.B != 0xFF {
+		t.Fatalf("Light center chat canvas must be pure #FFFFFF, got RGBA=%v", canvasPx)
 	}
-	if canvasPx.R == 255 && canvasPx.G == 255 && canvasPx.B == 255 {
-		t.Fatalf("macOS Light chat canvas must not be pure #FFFFFF so Liquid Glass capsules remain visible, got RGBA=%v", canvasPx)
+	inspectorPx := img.RGBAAt(1260, 760)
+	if inspectorPx.A != 255 || inspectorPx.R != 0xF7 || inspectorPx.G != 0xF7 || inspectorPx.B != 0xF9 {
+		t.Fatalf("Light right Inspector must be #F7F7F9, got RGBA=%v", inspectorPx)
 	}
 
-	// 3. When vibrancy is turned off (e.g. Reduce Transparency), root falls back to opaque sidebar surface color
-	tt.SetVibrancy(false)
-	tt.Frame()
-	fallbackImg := tt.Image()
-	if px := fallbackImg.RGBAAt(20, 420); px.A != 255 {
-		t.Fatalf("macOS non-vibrancy fallback must paint opaque sidebar surface (A=255), got RGBA=%v", px)
+	// 3. All 6 geometric Bot character SVGs parse with zero unsupported features
+	for i, shape := range botGeometricShapes {
+		svg := botGeometricSVG(shape, botAccentSwatches[i%len(botAccentSwatches)].Hex)
+		if u := svg.Unsupported(); len(u) > 0 {
+			t.Fatalf("botGeometricSVG(%q) has unsupported SVG features: %v", shape, u)
+		}
 	}
-	tt.SetVibrancy(true)
-	tt.Frame()
-
-	// 4. Default Fairy bot with Avatar="sparkles" must render sparkles icon, NEVER lowercase "s"
 	if tt.HasExactText("s") {
-		t.Fatalf("bot with Avatar='sparkles' must render sparkles icon, not lowercase 's', texts=%v", tt.Texts())
-	}
-	if sf, fb, ok := botAvatarIcon("sparkles"); !ok || sf != "sparkles" || fb == nil {
-		t.Fatalf("expected botAvatarIcon('sparkles') to resolve SF Symbol + SVG fallback, got sf=%q ok=%v", sf, ok)
-	}
-	if got := botAvatarGlyph("custom.unknown.symbol", "Architect"); got != "A" {
-		t.Fatalf("expected unrecognized ASCII icon name to fall back to bot name initial 'A', got %q", got)
-	}
-	if got := botAvatarGlyph("sparkles", "Fairy"); got != "F" {
-		t.Fatalf("expected icon avatar glyph fallback to bot name initial 'F', got %q", got)
+		t.Fatalf("bot with Avatar='sparkles' must render geometric SVG, not lowercase 's', texts=%v", tt.Texts())
 	}
 
-	// 5. Left sidebar bottom "设置" and "管理后台" labels must both be left-aligned (not centered vs left)
-	settingsRect, ok1 := tt.Find("设置")
-	adminRect, ok2 := tt.Find("管理后台")
-	if !ok1 || !ok2 {
-		t.Fatalf("expected both 设置 and 管理后台 in owner sidebar, ok1=%v ok2=%v", ok1, ok2)
+	// 4. Owner sidebar footer has both account settings trigger ("设置") and admin button ("管理后台")
+	if _, ok := tt.Find("设置"); !ok {
+		t.Fatalf("expected account settings trigger 设置 in sidebar footer")
 	}
-	if settingsRect.X != adminRect.X {
-		t.Fatalf("sidebar 设置 (X=%.1f) and 管理后台 (X=%.1f) must share the same left alignment", settingsRect.X, adminRect.X)
-	}
-	// Also verify "设置" text itself is left-aligned (X < 80px in 240px sidebar, not centered around ~110px)
-	var settingsTextX, adminTextX float32 = -1, -1
-	for _, ai := range tt.AccessAll() {
-		if ai.Name == "设置" && !ai.Focusable && settingsTextX < 0 {
-			settingsTextX = ai.Bounds.X
-		}
-		if ai.Name == "管理后台" && !ai.Focusable && adminTextX < 0 {
-			adminTextX = ai.Bounds.X
-		}
-	}
-	if settingsTextX >= 0 && adminTextX >= 0 && (settingsTextX-adminTextX > 2 || adminTextX-settingsTextX > 2) {
-		t.Fatalf("sidebar text alignment mismatch: 设置 X=%.1f vs 管理后台 X=%.1f", settingsTextX, adminTextX)
+	if _, ok := tt.Find("管理后台"); !ok {
+		t.Fatalf("expected admin button 管理后台 in owner sidebar footer")
 	}
 
-	// 6. Floating composer TextArea starts compact (< 60px, overriding MyGo's default 80px MinHeight)
-	// and has a complete visible top border inside the window bounds.
+	// 5. Floating composer TextArea starts compact (< 60px)
 	var composerBounds ui.Rect
 	foundComposer := false
 	for _, ai := range tt.AccessAll() {
@@ -1694,16 +1680,22 @@ func TestHeadlessV3MacOSVibrancyGlassAlignmentAvatarAndComposer(t *testing.T) {
 		t.Fatalf("empty floating composer textarea should start compact (<60px), got H=%.1f", composerBounds.H)
 	}
 
-	// 7. Switching to Dark theme also keeps vibrant root transparent and renders cleanly
+	// 6. Dark theme: distinct 3-column solid surfaces (#1D1D21 | #131316 | #1A1A1E)
 	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
 	tt.SetDark(true)
-	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
 	darkImg := tt.Image()
-	if px := darkImg.RGBAAt(20, 420); px.A != 0 {
-		t.Fatalf("macOS Dark vibrant sidebar must stay transparent (A=0), got RGBA=%v", px)
+	if px := darkImg.RGBAAt(20, 420); px.A != 255 || px.R != 0x1D || px.G != 0x1D || px.B != 0x21 {
+		t.Fatalf("Dark left sidebar must be #1D1D21, got RGBA=%v", px)
+	}
+	if px := darkImg.RGBAAt(620, 360); px.A != 255 || px.R != 0x13 || px.G != 0x13 || px.B != 0x16 {
+		t.Fatalf("Dark center chat canvas must be #131316, got RGBA=%v", px)
+	}
+	if px := darkImg.RGBAAt(1260, 760); px.A != 255 || px.R != 0x1A || px.G != 0x1A || px.B != 0x1E {
+		t.Fatalf("Dark right Inspector must be #1A1A1E, got RGBA=%v", px)
 	}
 
-	// 8. Verify zero owned-write warnings during render across Ready + Settings + Admin views
+	// 7. Verify zero owned-write / untracked / static-effect warnings across Ready + Settings + Admin
 	sh.ActiveRoute.Set(RouteSettings)
 	tt.Frame()
 	sh.ActiveRoute.Set(RouteAdmin)
@@ -1713,5 +1705,152 @@ func TestHeadlessV3MacOSVibrancyGlassAlignmentAvatarAndComposer(t *testing.T) {
 	tt.Frame()
 	if ow := tt.OwnedWrites(); len(ow) > 0 {
 		t.Fatalf("unexpected signal writes during component render: %v", ow)
+	}
+}
+
+func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-v41",
+		Email:    "v41@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-v41", Name: "Fairy", IsDefault: true, LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-v41", Name: "Architect", Bio: "系统架构师", LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	// 1. Drag sidebar resizer handle from 240px -> 300px, verify clamped update & persistence
+	resizerRect, ok := tt.Find("调整侧边栏宽度")
+	if !ok {
+		t.Fatalf("expected sidebar resizer handle 调整左侧栏宽度")
+	}
+	startPt := ui.Point{X: resizerRect.X + resizerRect.W/2, Y: 300}
+	tt.Drag(startPt, ui.Point{X: startPt.X + 60, Y: 300})
+	tt.Frame()
+
+	if w := sh.App.SidebarWidth.Peek(); w < 295 || w > 305 {
+		t.Fatalf("expected SidebarWidth ~300 after +60px drag, got %.1f", w)
+	}
+
+	// Double-click resizer smoothly resets width back to 240px
+	resizerRect2, ok := tt.Find("调整侧边栏宽度")
+	if !ok {
+		t.Fatalf("expected sidebar resizer handle after drag")
+	}
+	dblPt := ui.Point{X: resizerRect2.X + resizerRect2.W/2, Y: 300}
+	tt.PressButton(dblPt, 0, 2)
+	tt.ReleaseButton(dblPt, 0)
+	tt.Frame()
+	if w := sh.App.SidebarWidth.Peek(); w != model.DefaultSidebarWidth {
+		t.Fatalf("expected SidebarWidth reset to %.1f after double-click, got %.1f", model.DefaultSidebarWidth, w)
+	}
+
+	// 2. Collapse left sidebar via button -> floating reopen button appears next to macOS traffic lights
+	if err := tt.Click("收起左侧栏"); err != nil {
+		t.Fatalf("click 收起左侧栏: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if !sh.App.SidebarCollapsed.Peek() {
+		t.Fatalf("expected SidebarCollapsed=true after clicking 收起左侧栏")
+	}
+	reopenRect, ok := tt.Find("展开左侧栏")
+	if !ok {
+		t.Fatalf("expected floating 展开左侧栏 button when sidebar is collapsed")
+	}
+	if reopenRect.X < 72 || reopenRect.Y > 52 {
+		t.Fatalf("expected floating 展开左侧栏 anchored right of macOS traffic lights (X>=72, Y<=52), got %+v", reopenRect)
+	}
+
+	// Clicking floating reopen button expands sidebar again
+	if err := tt.Click("展开左侧栏"); err != nil {
+		t.Fatalf("click 展开左侧栏: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if sh.App.SidebarCollapsed.Peek() {
+		t.Fatalf("expected SidebarCollapsed=false after clicking 展开左侧栏")
+	}
+
+	// Cmd+\ shortcut toggles left sidebar collapse and back
+	tt.Key(ui.Cmd, ui.KeyBackslash)
+	tt.Frame()
+	if !sh.App.SidebarCollapsed.Peek() {
+		t.Fatalf("expected Cmd+\\ to collapse sidebar")
+	}
+	tt.Key(ui.Cmd, ui.KeyBackslash)
+	tt.Advance(300 * time.Millisecond)
+	if sh.App.SidebarCollapsed.Peek() {
+		t.Fatalf("expected second Cmd+\\ to expand sidebar")
+	}
+
+	// 3. Inline sidebar search bar opens on 🔍 click, filters bot list, and closes on Escape
+	if err := tt.Click("搜索助手"); err != nil {
+		t.Fatalf("click 搜索助手: %v", err)
+	}
+	tt.Frame()
+	if !sh.SidebarSearchOpen.Peek() {
+		t.Fatalf("expected SidebarSearchOpen=true")
+	}
+	sh.App.BotSearchQuery.Set("Architect")
+	tt.Frame()
+	if !tt.HasText("Architect") {
+		t.Fatalf("expected Architect visible when filtering by Architect")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if sh.SidebarSearchOpen.Peek() || sh.App.BotSearchQuery.Peek() != "" {
+		t.Fatalf("expected Escape to close sidebar search and clear query")
+	}
+
+	// 4. Inspector borderless sliding pill tabs (记忆 | 设置) & 6-color bot accent swatch picker
+	if err := tt.Click("助手设置"); err != nil {
+		t.Fatalf("click 助手设置 tab: %v", err)
+	}
+	tt.Frame()
+	if sh.InspectorTab.Peek() != InspectorTabConfig {
+		t.Fatalf("expected InspectorTabConfig after clicking 助手设置")
+	}
+	if err := tt.Click("主题色 柔紫"); err != nil {
+		t.Fatalf("click 主题色 柔紫: %v", err)
+	}
+	tt.Frame()
+	if got := sh.App.BotAccentColors.Peek()["bot-1"]; got != "#7356E8" {
+		t.Fatalf("expected bot-1 accent color #7356E8, got %q", got)
+	}
+	if err := tt.Click("助手记忆"); err != nil {
+		t.Fatalf("click 助手记忆 tab: %v", err)
+	}
+	tt.Frame()
+	if sh.InspectorTab.Peek() != InspectorTabMemory {
+		t.Fatalf("expected InspectorTabMemory after clicking 助手记忆")
+	}
+
+	// 5. Verify zero reactive hygiene violations across all V4.1 interactive motions
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked reads: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
 	}
 }

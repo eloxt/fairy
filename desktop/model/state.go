@@ -129,10 +129,13 @@ type AppState struct {
 	OnUnreadChanged     func(totalUnread int64)
 
 	// --- Reactive Signals ---
-	ServerURL      *ui.Signal[string]
-	GlobalShortcut *ui.Signal[string]
-	AutoUpdate     *ui.Signal[bool]
-	Appearance     *ui.Signal[string]
+	ServerURL        *ui.Signal[string]
+	GlobalShortcut   *ui.Signal[string]
+	AutoUpdate       *ui.Signal[bool]
+	Appearance       *ui.Signal[string]
+	SidebarWidth     *ui.Signal[float32]
+	SidebarCollapsed *ui.Signal[bool]
+	BotAccentColors  *ui.Signal[map[string]string]
 
 	Gate        *ui.Signal[AuthGate]
 	CurrentUser *ui.Signal[*protocol.UserDTO]
@@ -171,15 +174,26 @@ type AppState struct {
 
 func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *AppState {
 	prefs := LocalPrefs{
-		ServerURL:      "http://localhost:8080",
-		GlobalShortcut: "CommandOrControl+Shift+F",
-		AutoUpdate:     true,
-		Appearance:     "auto",
+		ServerURL:        "http://localhost:8080",
+		GlobalShortcut:   "CommandOrControl+Shift+F",
+		AutoUpdate:       true,
+		Appearance:       "auto",
+		SidebarWidth:     DefaultSidebarWidth,
+		SidebarCollapsed: false,
+		BotAccentColors:  map[string]string{},
 	}
 	if localStore != nil {
 		if loaded, err := localStore.LoadPrefs(); err == nil {
 			prefs = loaded
 		}
+	}
+	prefs.SidebarWidth = ClampSidebarWidth(prefs.SidebarWidth)
+	if prefs.BotAccentColors == nil {
+		prefs.BotAccentColors = map[string]string{}
+	}
+	accentCopy := make(map[string]string, len(prefs.BotAccentColors))
+	for k, v := range prefs.BotAccentColors {
+		accentCopy[k] = v
 	}
 	if client == nil {
 		client = NewClient(prefs.ServerURL, prefs.DeviceID, secrets, nil)
@@ -198,6 +212,9 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		GlobalShortcut:       ui.NewSignal(prefs.GlobalShortcut),
 		AutoUpdate:           ui.NewSignal(prefs.AutoUpdate),
 		Appearance:           ui.NewSignal(normalizeAppearance(prefs.Appearance)),
+		SidebarWidth:         ui.NewSignal(prefs.SidebarWidth),
+		SidebarCollapsed:     ui.NewSignal(prefs.SidebarCollapsed),
+		BotAccentColors:      ui.NewSignalFunc(accentCopy, nil),
 		Gate:                 ui.NewSignal(GateLogin),
 		CurrentUser:          ui.NewSignal[*protocol.UserDTO](nil),
 		AuthError:            ui.NewSignal(""),
@@ -393,6 +410,73 @@ func (s *AppState) SetAppearance(mode string) error {
 
 	s.dispatch(func() {
 		s.Appearance.Set(norm)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// SetSidebarWidth clamps and persists the left sidebar width in [200, 340].
+func (s *AppState) SetSidebarWidth(w float32) error {
+	clamped := ClampSidebarWidth(w)
+	s.mu.Lock()
+	s.prefs.SidebarWidth = clamped
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.SidebarWidth.Set(clamped)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// SetSidebarCollapsed persists whether the left sidebar is collapsed.
+func (s *AppState) SetSidebarCollapsed(collapsed bool) error {
+	s.mu.Lock()
+	s.prefs.SidebarCollapsed = collapsed
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.SidebarCollapsed.Set(collapsed)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// ToggleSidebarCollapsed flips and persists the collapsed state of the left sidebar.
+func (s *AppState) ToggleSidebarCollapsed() error {
+	return s.SetSidebarCollapsed(!s.SidebarCollapsed.Peek())
+}
+
+// SetBotAccentColor persists a local theme accent color override for the given bot ID.
+func (s *AppState) SetBotAccentColor(botID, colorHex string) error {
+	botID = strings.TrimSpace(botID)
+	colorHex = strings.ToUpper(strings.TrimSpace(colorHex))
+	if botID == "" || colorHex == "" {
+		return nil
+	}
+	s.mu.Lock()
+	if s.prefs.BotAccentColors == nil {
+		s.prefs.BotAccentColors = map[string]string{}
+	}
+	s.prefs.BotAccentColors[botID] = colorHex
+	cp := make(map[string]string, len(s.prefs.BotAccentColors))
+	for k, v := range s.prefs.BotAccentColors {
+		cp[k] = v
+	}
+	p := s.prefs
+	p.BotAccentColors = cp
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.BotAccentColors.Set(cp)
 	})
 	if s.Store != nil {
 		return s.Store.SavePrefs(p)

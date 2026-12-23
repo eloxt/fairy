@@ -148,6 +148,13 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			}
 
 			barCol := s.Palette.Accent
+			if scope == protocol.MemoryScopeBot && botID != nil && *botID != "" {
+				isDef := false
+				if bot := sh.App.BotByID(*botID); bot != nil {
+					isDef = bot.IsDefault
+				}
+				barCol = botAccentColor(sh, *botID, isDef)
+			}
 			if b.InSoftBuffer || ratio >= 1.0 {
 				barCol = s.Palette.Danger
 			} else if b.Warning || ratio >= 0.8 {
@@ -174,6 +181,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						s.Height(s.Fill),
 						s.Radius(99),
 						s.Background(barCol),
+						ui.Animate(&ui.Transition{Width: true, Colors: true, Animation: animCapBar240}),
 					)
 				})
 
@@ -316,6 +324,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 								s.Gap(6),
 								s.Opacity(0),
 								s.GroupHover(s.Opacity(1)),
+								ui.Animate(&ui.Transition{Opacity: true, Animation: animHover150}),
 							).Children(func() {
 								textLinkBtn("编辑", s.Palette.Accent, func() {
 									cp := mem
@@ -349,7 +358,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 	// Create Memory Dialog (visible ui.Form/ui.Field, live char counter, 1000-char interception, inline error)
 	ui.Dialog(createOpen, func(el ui.Element) {
-		el.Style(s.Width(480), s.MaxHeight(540), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(480, 540))
 		ui.Text("新增记忆 · "+scopeTitle).Style(s.FontSize(16), s.FontWeight(s.Semibold))
 
 		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(390)).Children(func() {
@@ -429,7 +438,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 	// Edit Memory Dialog (visible ui.Field, live char counter, 1000-char interception, 409 triggers ConflictDialog)
 	ui.Dialog(editOpen, func(el ui.Element) {
-		el.Style(s.Width(480), s.MaxHeight(540), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(480, 540))
 		ui.Text("编辑记忆").Style(s.FontSize(16), s.FontWeight(s.Semibold))
 
 		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(390)).Children(func() {
@@ -509,7 +518,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 	// Revisions History Dialog (Flat hairline rows, natural Chinese labels)
 	ui.Dialog(revisionsOpen, func(el ui.Element) {
-		el.Style(s.Width(520), s.MaxHeight(520), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(520, 520))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 			ui.Text("修订历史 · "+scopeTitle).Style(s.FontSize(16), s.FontWeight(s.Semibold))
 			renderIconButton(sh, "关闭", "关闭", "xmark", svgClose, 13, false, func() {
@@ -564,7 +573,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 	// 遗忘屏蔽列表 Dialog (Flat hairline rows, unified V3 naming)
 	ui.Dialog(blocklistOpen, func(el ui.Element) {
-		el.Style(s.Width(500), s.MaxHeight(480), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(500, 480))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 			ui.Text("遗忘屏蔽列表").Style(s.FontSize(16), s.FontWeight(s.Semibold))
 			renderIconButton(sh, "关闭", "关闭", "xmark", svgClose, 13, false, func() {
@@ -655,7 +664,7 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 	})
 
 	ui.Dialog(open, func(el ui.Element) {
-		el.Style(s.Width(640), s.MaxHeight(540), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(640, 540))
 		ui.Dynamic(func() {
 			c := sh.App.MemoryConflict.Get()
 			if c == nil {

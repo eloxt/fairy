@@ -78,9 +78,15 @@ func renderCommandPalette(sh *ShellUI) {
 				Keywords: "new create bot 新建 助手",
 			},
 			command.Item{
+				ID:       "action:toggle_sidebar",
+				Title:    "切换左侧栏",
+				Detail:   sh.ShortcutLabel("⌘\\", "Ctrl+\\"),
+				Keywords: "sidebar collapse 左侧栏 收起 展开",
+			},
+			command.Item{
 				ID:       "action:toggle_inspector",
 				Title:    "切换右侧栏",
-				Detail:   sh.ShortcutLabel("⌘\\", "Ctrl+\\"),
+				Detail:   sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\"),
 				Keywords: "inspector memory 记忆 面板",
 			},
 			command.Item{
@@ -118,6 +124,8 @@ func renderCommandPalette(sh *ShellUI) {
 			}
 		case id == "action:new_bot":
 			sh.NewBotDialogOpen.Set(true)
+		case id == "action:toggle_sidebar":
+			sh.ToggleSidebar()
 		case id == "action:toggle_inspector":
 			sh.InspectorOpen.Set(!sh.InspectorOpen.Peek())
 		case id == "action:settings":

@@ -17,6 +17,12 @@ import (
 const embeddingSwitchWarningText = "切换向量模型可能影响已有历史记忆与对话的向量检索匹配度"
 
 func renderAdminView(sh *ShellUI) {
+	ui.Dynamic(func() {
+		renderAdminViewBody(sh)
+	})
+}
+
+func renderAdminViewBody(sh *ShellUI) {
 	// Strict double RBAC guard inside the view itself
 	u := sh.App.CurrentUser.Get()
 	if u == nil || !u.Role.IsAdmin() {
@@ -39,11 +45,12 @@ func renderAdminView(sh *ShellUI) {
 	isMac := sh.IsMacOS()
 
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		// Left 204px Docked Admin Navigation Rail (hides Bot list!)
+		// Left 208px V4.1 Gray Admin Navigation Rail (hides Bot list)
 		ui.Column().Style(
-			s.Width(204),
+			s.Width(208),
 			s.NoShrink(true),
 			s.Height(s.Fill),
+			s.Background(sidebarSurfaceColor()),
 		).Children(func() {
 			if isMac {
 				ui.Row().Style(s.Dynamic(func() s.Attr {
@@ -53,38 +60,23 @@ func renderAdminView(sh *ShellUI) {
 							left = tb.Left + 10
 						}
 					}
-					return s.Of(s.Width(s.Fill), s.Height(48), s.NoShrink(true), s.Padding(0, 12, 0, left))
+					return s.Of(s.Width(s.Fill), s.Height(52), s.NoShrink(true), s.Padding(0, 12, 0, left), s.Align(s.Center))
 				})).DragWindow()
-			} else {
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Height(42),
-					s.NoShrink(true),
-					s.Padding(0, 14),
-					s.Align(s.Center),
-				).Children(func() {
-					ui.Text("管理后台").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-				})
 			}
 
-			ui.Column().Style(s.Width(s.Fill), s.Padding(4, 8), s.Gap(2)).Children(func() {
-				ui.ButtonBase().
-					Label("返回").
-					Style(
-						s.Width(s.Fill),
-						s.Padding(7, 10),
-						s.Radius(sh.ControlRadius()),
-						s.Align(s.Center),
-						s.Justify(s.Start),
-						s.Gap(6),
-						s.MarginBottom(8),
-						s.Hover(s.Background(s.Palette.SurfaceHover)),
-					).
-					OnClick(func() { sh.ActiveRoute.Set(RouteChat) }).
-					Children(func() {
-						renderIcon(sh, "chevron.left", svgChevronLeft, 13, s.Palette.Accent)
-						ui.Text("返回").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
-					})
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(6, 12, 12, 12),
+				s.Align(s.Center),
+				s.Gap(10),
+			).Children(func() {
+				renderCircleIconBtn(sh, "返回", "返回对话", "chevron.left", svgChevronLeft, 14, false, false, func() {
+					sh.ActiveRoute.Set(RouteChat)
+				})
+				ui.Text("管理后台").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+			})
+
+			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 10), s.Gap(3)).Children(func() {
 
 				ui.Dynamic(func() {
 					active := sh.AdminTab.Get()
@@ -617,7 +609,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 	// Add Chat Model Dialog (ScrollView wrapped to prevent clipping at 620px height!)
 	ui.Dialog(addOpen, func(el ui.Element) {
-		el.Style(s.Width(520), s.MaxHeight(560), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(520, 560))
 		ui.Text("添加对话模型").Style(s.FontSize(16), s.FontWeight(s.Semibold))
 		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(420)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(2, 0)).Children(func() {
@@ -776,7 +768,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 	// Edit Existing Chat Model Dialog (PATCH /v1/admin/models/{id}, wrapped in ScrollView!)
 	ui.Dialog(editOpen, func(el ui.Element) {
-		el.Style(s.Width(520), s.MaxHeight(560), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(520, 560))
 		ui.Text("编辑对话模型").Style(s.FontSize(16), s.FontWeight(s.Semibold))
 		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(420)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(2, 0)).Children(func() {

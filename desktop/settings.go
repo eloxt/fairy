@@ -16,11 +16,12 @@ func renderSettingsView(sh *ShellUI) {
 	isMac := sh.IsMacOS()
 
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		// Left 204px Docked Settings Navigation Rail (hides Bot list!)
+		// Left 208px V4.1 Gray Settings Navigation Rail (hides Bot list)
 		ui.Column().Style(
-			s.Width(204),
+			s.Width(208),
 			s.NoShrink(true),
 			s.Height(s.Fill),
+			s.Background(sidebarSurfaceColor()),
 		).Children(func() {
 			if isMac {
 				ui.Row().Style(s.Dynamic(func() s.Attr {
@@ -30,39 +31,23 @@ func renderSettingsView(sh *ShellUI) {
 							left = tb.Left + 10
 						}
 					}
-					return s.Of(s.Width(s.Fill), s.Height(48), s.NoShrink(true), s.Padding(0, 12, 0, left))
+					return s.Of(s.Width(s.Fill), s.Height(52), s.NoShrink(true), s.Padding(0, 12, 0, left), s.Align(s.Center))
 				})).DragWindow()
-			} else {
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Height(42),
-					s.NoShrink(true),
-					s.Padding(0, 14),
-					s.Align(s.Center),
-				).Children(func() {
-					ui.Text("设置").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-				})
 			}
 
-			ui.Column().Style(s.Width(s.Fill), s.Padding(4, 8), s.Gap(2)).Children(func() {
-				// Back to Chat button
-				ui.ButtonBase().
-					Label("返回").
-					Style(
-						s.Width(s.Fill),
-						s.Padding(7, 10),
-						s.Radius(sh.ControlRadius()),
-						s.Align(s.Center),
-						s.Justify(s.Start),
-						s.Gap(6),
-						s.MarginBottom(8),
-						s.Hover(s.Background(s.Palette.SurfaceHover)),
-					).
-					OnClick(func() { sh.ActiveRoute.Set(RouteChat) }).
-					Children(func() {
-						renderIcon(sh, "chevron.left", svgChevronLeft, 13, s.Palette.Accent)
-						ui.Text("返回").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
-					})
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(6, 12, 12, 12),
+				s.Align(s.Center),
+				s.Gap(10),
+			).Children(func() {
+				renderCircleIconBtn(sh, "返回", "返回对话", "chevron.left", svgChevronLeft, 14, false, false, func() {
+					sh.ActiveRoute.Set(RouteChat)
+				})
+				ui.Text("设置").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+			})
+
+			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 10), s.Gap(3)).Children(func() {
 
 				ui.Dynamic(func() {
 					active := sh.SettingsTab.Get()
@@ -191,6 +176,23 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 
 		kvRow("全局快捷键", func() {
 			ui.ShortcutRecorder(shortcutSig).Label("全局快捷键")
+		})
+
+		kvRow("收起 / 展开左侧栏", func() {
+			ui.Box().Style(
+				s.Padding(4, 10),
+				s.Radius(8),
+				s.Background(sidebarSurfaceColor()),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+			).Children(func() {
+				ui.Text(sh.ShortcutLabel("⌘\\", "Ctrl+\\")).Style(
+					s.FontSize(12),
+					s.FontWeight(s.Medium),
+					s.TextColor(s.Palette.TextMuted),
+					tnumAttr(),
+				)
+			})
 		})
 
 		// Save row

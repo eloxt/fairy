@@ -17,12 +17,14 @@ import (
 
 func buildPlatformWindowOptions(shellUI *ShellUI, onCtx func(*ui.Context)) mygo.WindowOptions {
 	opts := mygo.WindowOptions{
-		Title:     "Fairy",
-		Width:     1280,
-		Height:    820,
-		MinWidth:  920,
-		MinHeight: 620,
-		StateKey:  "fairy-main",
+		Title:           "Fairy",
+		Width:           1280,
+		Height:          820,
+		MinWidth:        920,
+		MinHeight:       620,
+		StateKey:        "fairy-main",
+		Vibrancy:        mygo.VibrancyNone,
+		BackgroundColor: "light-dark(#ffffff, #131316)",
 		Content: ui.View(func() {
 			if onCtx != nil {
 				onCtx(ui.Current())
@@ -32,15 +34,11 @@ func buildPlatformWindowOptions(shellUI *ShellUI, onCtx func(*ui.Context)) mygo.
 	}
 	if runtime.GOOS == "darwin" {
 		opts.TitleBarStyle = mygo.TitleBarHiddenInset
-		opts.TitleBarHeight = 48
-		opts.Vibrancy = mygo.VibrancySidebar
-		opts.BackgroundColor = "light-dark(#f2f4f8, #181a1f)"
+		opts.TitleBarHeight = 52
 	} else {
 		opts.TitleBarStyle = mygo.TitleBarHidden
 		opts.TitleBarHeight = 36
 		opts.AutoHideMenuBar = true
-		opts.Vibrancy = mygo.VibrancyMica
-		opts.BackgroundColor = "light-dark(#ffffff, #202020)"
 	}
 	return opts
 }
@@ -61,6 +59,12 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 			return
 		}
 		shellUI.NewBotDialogOpen.Set(true)
+	}
+	toggleSidebar := func(_ *mygo.MenuItem, _ *mygo.Window) {
+		if shellUI.App.Gate.Peek() != model.GateReady || shellUI.ActiveRoute.Peek() != RouteChat {
+			return
+		}
+		shellUI.ToggleSidebar()
 	}
 	toggleInspector := func(_ *mygo.MenuItem, _ *mygo.Window) {
 		if shellUI.App.Gate.Peek() != model.GateReady || shellUI.ActiveRoute.Peek() != RouteChat {
@@ -132,9 +136,15 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 					Click:       toggleSearch,
 				},
 				{
+					ID:          "menu-sidebar",
+					Label:       "收起/展开左侧栏",
+					Accelerator: "CmdOrCtrl+\\",
+					Click:       toggleSidebar,
+				},
+				{
 					ID:          "menu-inspector",
 					Label:       "切换右侧栏",
-					Accelerator: "CmdOrCtrl+\\",
+					Accelerator: "CmdOrCtrl+Shift+\\",
 					Click:       toggleInspector,
 				},
 				mygo.Separator(),
