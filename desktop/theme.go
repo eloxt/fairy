@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
@@ -119,12 +120,14 @@ func (sh *ShellUI) PillRadius() float32 {
 func buildMacLightTheme(prefs ui.Preferences) *ui.Theme {
 	t := *ui.LightTheme()
 	t.Dark = false
-	t.Background = s.Hex("#FFFFFF")
-	t.Surface = s.Hex("#F4F6FA")
-	t.SurfaceHover = s.RGBA(0, 0, 0, 0.042)
-	t.SurfacePressed = s.RGBA(0, 0, 0, 0.075)
-	t.Border = s.RGBA(0, 0, 0, 0.075)
-	t.BorderStrong = s.RGBA(0, 0, 0, 0.13)
+	// Subtle cool-neutral paper canvas (#F2F4F8) instead of blinding #FFFFFF so Liquid Glass
+	// floating capsules, specular rims, and shadows clearly separate from the canvas.
+	t.Background = s.Hex("#F2F4F8")
+	t.Surface = s.Hex("#E8ECF3")
+	t.SurfaceHover = s.RGBA(15, 23, 42, 0.045)
+	t.SurfacePressed = s.RGBA(15, 23, 42, 0.08)
+	t.Border = s.RGBA(15, 23, 42, 0.085)
+	t.BorderStrong = s.RGBA(15, 23, 42, 0.145)
 	t.Text = s.Hex("#1D1D1F")
 	t.TextMuted = s.Hex("#5C5C63")
 	t.Accent = s.Hex("#007AFF")
@@ -145,12 +148,12 @@ func buildMacLightTheme(prefs ui.Preferences) *ui.Theme {
 func buildMacDarkTheme(prefs ui.Preferences) *ui.Theme {
 	t := *ui.DarkTheme()
 	t.Dark = true
-	t.Background = s.Hex("#1B1C1F")
-	t.Surface = s.Hex("#23252C")
+	t.Background = s.Hex("#181A1F")
+	t.Surface = s.Hex("#22242B")
 	t.SurfaceHover = s.RGBA(255, 255, 255, 0.06)
 	t.SurfacePressed = s.RGBA(255, 255, 255, 0.10)
-	t.Border = s.RGBA(255, 255, 255, 0.085)
-	t.BorderStrong = s.RGBA(255, 255, 255, 0.15)
+	t.Border = s.RGBA(255, 255, 255, 0.09)
+	t.BorderStrong = s.RGBA(255, 255, 255, 0.16)
 	t.Text = s.Hex("#F5F5F7")
 	t.TextMuted = s.Hex("#AEAEB2")
 	t.Accent = s.Hex("#0A84FF")
@@ -264,16 +267,68 @@ func sidebarSurfaceColor(vibrant, isMac bool) s.Color {
 
 func inspectorSurfaceColor(isMac bool) s.Color {
 	if isMac {
-		return s.LightDark(s.Hex("#FAFBFD"), s.Hex("#1D1E22"))
+		return s.LightDark(s.Hex("#ECEFF5"), s.Hex("#1D1F25"))
 	}
 	return s.LightDark(s.Hex("#FAFBFD"), s.Hex("#232428"))
 }
 
 func userBubbleColor(isMac bool) s.Color {
 	if isMac {
-		return s.LightDark(s.RGBA(0, 122, 255, 0.095), s.RGBA(10, 132, 255, 0.20))
+		return s.LightDark(s.RGBA(0, 122, 255, 0.115), s.RGBA(10, 132, 255, 0.22))
 	}
 	return s.LightDark(s.Hex("#EFF6FC"), s.RGBA(96, 205, 255, 0.13))
+}
+
+// --- macOS Liquid Glass Capsule Styling ---
+
+func liquidGlassTint() s.Color {
+	return s.LightDark(s.RGBA(255, 255, 255, 0.44), s.RGBA(44, 48, 58, 0.36))
+}
+
+func liquidGlassBorderColor() s.Color {
+	return s.LightDark(s.RGBA(15, 23, 42, 0.105), s.RGBA(255, 255, 255, 0.16))
+}
+
+// liquidGlassCapsuleStyle adds a 360-degree crisp hairline border, soft ambient floating shadow,
+// and subtle top inner specular highlight so glass capsules remain cleanly defined on both Light
+// and Dark canvases (glass.metal's own rim has l=abs(n.y)=1.0 on horizontal edges and casts no shadow).
+func liquidGlassCapsuleStyle() s.Attr {
+	return s.Of(
+		s.BorderWidth(1),
+		s.BorderColor(liquidGlassBorderColor()),
+		s.Shadow(
+			s.BoxShadow{Y: 4, Blur: 16, Color: s.LightDark(s.RGBA(15, 23, 42, 0.085), s.RGBA(0, 0, 0, 0.38))},
+			s.BoxShadow{Y: 1, Blur: 3, Color: s.LightDark(s.RGBA(15, 23, 42, 0.05), s.RGBA(0, 0, 0, 0.24))},
+			s.BoxShadow{Y: 1, Blur: 0, Color: s.LightDark(s.RGBA(255, 255, 255, 0.88), s.RGBA(255, 255, 255, 0.15)), Inset: true},
+		),
+	)
+}
+
+// frostedLiquidGlass composes a soft backdrop Gaussian blur beneath Liquid Glass refraction
+// (following egoist/lorca's frostedGlass material pattern) so content scrolling behind floating
+// header capsules and the composer frosts softly while preserving edge glass refraction.
+type frostedLiquidGlass struct {
+	tint        s.Color
+	interactive bool
+	blurRadius  float32
+}
+
+func (g frostedLiquidGlass) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
+	if g.blurRadius > 0 {
+		glass.Blur{Radius: g.blurRadius}.PaintMaterial(p, box, radii)
+	}
+	glass.Glass{
+		Tint:        g.tint,
+		Interactive: g.interactive,
+	}.PaintMaterial(p, box, radii)
+}
+
+func applyLiquidGlass(el ui.Element, interactive bool) ui.Element {
+	return el.Style(liquidGlassCapsuleStyle()).Material(frostedLiquidGlass{
+		tint:        liquidGlassTint(),
+		interactive: interactive,
+		blurRadius:  5,
+	})
 }
 
 func activeNavBg() s.Color {
@@ -559,14 +614,54 @@ func botAvatarColor(botID string) s.Color {
 	return botAvatarColors[h%len(botAvatarColors)]
 }
 
+// botAvatarIcon maps preset icon / SF Symbol avatar identifiers (e.g. default bot's "sparkles")
+// to their native SF Symbol name and embedded Lucide SVG fallback.
+func botAvatarIcon(avatar string) (sfName string, fallback *ui.SVG, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(avatar)) {
+	case "sparkles", "sparkle", "✨", "fairy", "star", "wand.and.stars":
+		return "sparkles", svgSparkles, true
+	case "shield", "shield.fill":
+		return "shield", svgShield, true
+	case "gearshape", "settings":
+		return "gearshape", svgSettings, true
+	case "magnifyingglass", "search":
+		return "magnifyingglass", svgSearch, true
+	case "pin", "pin.fill":
+		return "pin", svgPin, true
+	case "pencil", "edit":
+		return "pencil", svgPencil, true
+	default:
+		return "", nil, false
+	}
+}
+
+func isASCIIIdentifier(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func botAvatarGlyph(avatar, name string) string {
 	av := strings.TrimSpace(avatar)
-	if av != "" && av != "✨" {
+	if _, _, isIcon := botAvatarIcon(av); !isIcon && av != "" {
 		r := []rune(av)
-		if len(r) > 2 {
+		// Short explicit avatar text / emoji (1-2 runes) is displayed directly;
+		// longer ASCII icon identifiers (e.g. unrecognized SF symbol names) fall back to Bot name initial.
+		if len(r) <= 2 {
+			if len(r) == 1 && r[0] >= 'a' && r[0] <= 'z' {
+				return strings.ToUpper(av)
+			}
+			return av
+		}
+		if !isASCIIIdentifier(av) {
 			return string(r[:1])
 		}
-		return av
 	}
 	n := strings.TrimSpace(name)
 	if n != "" {
@@ -584,11 +679,6 @@ func renderBotAvatar(sh *ShellUI, botID, avatar, name string, size float32, circ
 	if circular {
 		rad = 999
 	}
-	glyph := botAvatarGlyph(avatar, name)
-	fontSize := size * 0.44
-	if fontSize < 10.5 {
-		fontSize = 10.5
-	}
 	ui.Box().Style(
 		s.Size(size),
 		s.Radius(rad),
@@ -597,6 +687,19 @@ func renderBotAvatar(sh *ShellUI, botID, avatar, name string, size float32, circ
 		s.Justify(s.Center),
 		s.NoShrink(true),
 	).Children(func() {
+		if sfName, fallback, ok := botAvatarIcon(avatar); ok {
+			iconSize := size * 0.54
+			if iconSize < 12 {
+				iconSize = 12
+			}
+			renderIcon(sh, sfName, fallback, iconSize, s.Hex("#FFFFFF"))
+			return
+		}
+		glyph := botAvatarGlyph(avatar, name)
+		fontSize := size * 0.44
+		if fontSize < 10.5 {
+			fontSize = 10.5
+		}
 		ui.Text(glyph).Style(s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
 	})
 }

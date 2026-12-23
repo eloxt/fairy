@@ -87,14 +87,23 @@ func renderChatArea(sh *ShellUI) {
 
 			b := *bot
 			if isMac {
-				// macOS V3: Full-height timeline with Liquid Glass floating top/bottom capsules + ScrollEdge (zero hard dividers)
+				// macOS V3: Full-height timeline with Liquid Glass floating top/bottom capsules + progressive blur & ScrollEdge
 				renderChatTimeline(sh, b, true)
 
-				// Top soft progressive scroll edge behind floating pills
+				// Top progressive backdrop blur + soft scroll edge behind floating pills
 				ui.Box().Style(
 					s.Position(s.Absolute),
 					s.Top(0), s.Left(0), s.Right(0),
-					s.Height(68),
+					s.Height(72),
+					s.ZIndex(3),
+				).PassThrough(true).Material(glass.Blur{
+					Radius: 6,
+					Mask:   &ui.LinearGradient{From: s.RGB(0, 0, 0), To: s.Transparent, Angle: 180, Start: 0.25, End: 1},
+				})
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Top(0), s.Left(0), s.Right(0),
+					s.Height(64),
 					s.ZIndex(4),
 				).PassThrough(true).Material(glass.ScrollEdge{})
 
@@ -109,20 +118,29 @@ func renderChatArea(sh *ShellUI) {
 				// Floating Liquid Glass Header Capsules
 				renderMacFloatingChatHeader(sh, b)
 
-				// Bottom soft progressive scroll edge behind floating glass composer
+				// Bottom progressive backdrop blur + soft scroll edge behind floating glass composer
 				ui.Box().Style(
 					s.Position(s.Absolute),
 					s.Bottom(0), s.Left(0), s.Right(0),
-					s.Height(88),
+					s.Height(86),
+					s.ZIndex(3),
+				).PassThrough(true).Material(glass.Blur{
+					Radius: 6,
+					Mask:   &ui.LinearGradient{From: s.RGB(0, 0, 0), To: s.Transparent, Angle: 0, Start: 0.25, End: 1},
+				})
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Bottom(0), s.Left(0), s.Right(0),
+					s.Height(76),
 					s.ZIndex(4),
 				).PassThrough(true).Material(glass.ScrollEdge{Bottom: true})
 
-				// Floating Liquid Glass Composer
+				// Floating Liquid Glass Composer (top padding preserves full top shadow & 360-degree glass rim)
 				ui.Box().Style(
 					s.Position(s.Absolute),
 					s.Bottom(0), s.Left(0), s.Right(0),
 					s.ZIndex(6),
-					s.Padding(0, 20, 14, 20),
+					s.Padding(8, 20, 14, 20),
 				).PassThrough(true).Children(func() {
 					renderComposer(sh, b, true)
 				})
@@ -187,19 +205,19 @@ func renderMacFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 	ui.Row().Style(
 		s.Position(s.Absolute),
 		s.Top(0), s.Left(0), s.Right(0),
-		s.Height(56),
+		s.Height(60),
 		s.ZIndex(6),
-		s.Padding(10, 16, 0, 20),
+		s.Padding(10, 16, 4, 20),
 		s.Align(s.Center),
 		s.Justify(s.SpaceBetween),
 	).PassThrough(true).Children(func() {
 		// Left Floating Glass Title Capsule: Avatar + Bot Name + Quiet Model Name (zero badges, zero bio subtitle)
-		ui.Row().Style(
+		applyLiquidGlass(ui.Row().Style(
 			s.Padding(5, 13, 5, 6),
 			s.Radius(999),
 			s.Align(s.Center),
 			s.Gap(8),
-		).Material(glass.Glass{}).Children(func() {
+		), false).Children(func() {
 			ui.Dynamic(func() {
 				meta := headerMeta.Get()
 				models := sh.App.Models.Get()
@@ -221,12 +239,12 @@ func renderMacFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 		})
 
 		// Right Floating Glass Tools Capsule: Search + Inspector Toggle
-		ui.Row().Style(
+		applyLiquidGlass(ui.Row().Style(
 			s.Padding(3),
 			s.Radius(999),
 			s.Align(s.Center),
 			s.Gap(2),
-		).Material(glass.Glass{}).Children(func() {
+		), false).Children(func() {
 			ui.Dynamic(func() {
 				sOpen := sh.ChatSearchOpen.Get()
 				iOpen := sh.InspectorOpen.Get()
@@ -248,13 +266,13 @@ func renderMacFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 			s.ZIndex(7),
 			s.Gap(6),
 		).Children(func() {
-			ui.Row().Style(
+			applyLiquidGlass(ui.Row().Style(
 				s.Width(s.Fill),
 				s.Padding(6, 12),
 				s.Radius(999),
 				s.Align(s.Center),
 				s.Gap(8),
-			).Material(glass.Glass{}).Children(func() {
+			), false).Children(func() {
 				renderIcon(sh, "magnifyingglass", svgSearch, 13.5, textTertiaryColor())
 				ui.SearchField(searchQuery).Placeholder("查找消息…").OnSubmit(runLocalSearch).Style(s.Grow(1))
 				ui.Dynamic(func() {
@@ -378,7 +396,7 @@ func renderSearchHitsOverlay(sh *ShellUI, searchHits *ui.Signal[[]protocol.Searc
 			s.Padding(4),
 		)
 		if floatingGlass {
-			box.Material(glass.Glass{})
+			applyLiquidGlass(box, false)
 		} else {
 			box.Style(s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
 		}
@@ -793,7 +811,7 @@ func renderMessageHoverBar(
 		}),
 	)
 	if isMac {
-		bar.Material(glass.Glass{})
+		applyLiquidGlass(bar, false)
 	} else {
 		bar.Style(
 			s.Background(s.Palette.Background),

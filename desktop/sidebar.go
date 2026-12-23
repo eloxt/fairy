@@ -145,7 +145,7 @@ func renderSidebar(sh *ShellUI) {
 			s.Gap(1),
 			s.NoShrink(true),
 		).Children(func() {
-			// Settings entry
+			// Settings entry (explicitly Justify(Start) because ButtonBase defaults to Justify(Center))
 			ui.ButtonBase().
 				Label("设置").
 				Style(
@@ -153,6 +153,7 @@ func renderSidebar(sh *ShellUI) {
 					s.Padding(6, 9),
 					s.Radius(sh.ControlRadius()),
 					s.Align(s.Center),
+					s.Justify(s.Start),
 					s.Gap(8),
 					s.Hover(s.Background(s.Palette.SurfaceHover)),
 				).

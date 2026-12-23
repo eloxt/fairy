@@ -26,6 +26,7 @@ func renderAuthGateView(sh *ShellUI) {
 }
 
 func renderAuthBackdropPanel(sh *ShellUI, content func()) {
+	ctx := ui.Current()
 	isMac := sh.IsMacOS()
 	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		// Top draggable region on macOS so traffic lights area can drag the window
@@ -51,7 +52,22 @@ func renderAuthBackdropPanel(sh *ShellUI, content func()) {
 				s.Gap(14),
 			)
 			if isMac {
-				panel.Style(s.Radius(18)).Material(glass.Glass{})
+				vibrant := ctx != nil && ctx.Vibrancy().Get()
+				nativeGlass := ctx != nil && ctx.NativeGlassSupported()
+				panel.Style(s.Radius(20), liquidGlassCapsuleStyle())
+				switch {
+				case vibrant && nativeGlass:
+					// macOS 26+: native NSGlassEffectView refracting the NSVisualEffectView vibrancy behind the window
+					panel.Material(glass.Glass{
+						Native: true,
+						Tint:   s.LightDark(s.RGBA(255, 255, 255, 0.34), s.RGBA(28, 30, 38, 0.38)),
+					})
+				case vibrant:
+					// Pre-macOS 26 vibrancy fallback: translucent frosted card (shader glass over transparent root would sample empty black)
+					panel.Style(s.Background(s.LightDark(s.RGBA(255, 255, 255, 0.84), s.RGBA(30, 32, 40, 0.82))))
+				default:
+					panel.Material(glass.Glass{Tint: liquidGlassTint()})
+				}
 			} else {
 				panel.Style(
 					s.Radius(8),

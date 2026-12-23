@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -50,7 +49,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO, floatingGlass bool) {
 	boxRadius := float32(8)
 	sendRadius := float32(6)
 	if floatingGlass {
-		boxRadius = 20
+		boxRadius = 22
 		sendRadius = 999
 	}
 
@@ -65,7 +64,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO, floatingGlass bool) {
 			s.Overflow(s.Clip),
 		)
 		if floatingGlass {
-			box.Material(glass.Glass{})
+			applyLiquidGlass(box, false)
 		} else {
 			box.Style(
 				s.Background(s.Palette.Background),
@@ -121,7 +120,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO, floatingGlass bool) {
 				s.Width(s.Fill),
 				s.Align(s.End),
 				s.Gap(8),
-				s.Padding(8, 10, 8, 14),
+				s.Padding(7, 8, 7, 14),
 			).Children(func() {
 				ta := ui.TextArea(sh.App.ComposerText).
 					Lines(1, 5).
@@ -148,6 +147,8 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO, floatingGlass bool) {
 					})
 				ta.Style(
 					s.Grow(1),
+					s.MinHeight(30),
+					s.Padding(5, 2),
 					s.Background(s.Transparent),
 					s.BorderWidth(0),
 				)

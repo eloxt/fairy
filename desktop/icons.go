@@ -50,10 +50,12 @@ var (
 // and directly renders the embedded 1.5px Lucide SVG on Windows / other platforms.
 func renderIcon(sh *ShellUI, sfName string, fallback *ui.SVG, size float32, color s.Color) ui.Element {
 	if sh != nil && sh.IsMacOS() && sfName != "" {
-		return sfsymbols.Symbol(sfName).
-			Size(size).
-			Color(color).
-			Fallback(fallback).Element
+		return ui.Untrack(func() ui.Element {
+			return sfsymbols.Symbol(sfName).
+				Size(size).
+				Color(color).
+				Fallback(fallback).Element
+		})
 	}
 	return ui.Icon(fallback).Style(s.Size(size), s.TextColor(color))
 }

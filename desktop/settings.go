@@ -53,6 +53,7 @@ func renderSettingsView(sh *ShellUI) {
 						s.Padding(7, 10),
 						s.Radius(sh.ControlRadius()),
 						s.Align(s.Center),
+						s.Justify(s.Start),
 						s.Gap(6),
 						s.MarginBottom(8),
 						s.Hover(s.Background(s.Palette.SurfaceHover)),

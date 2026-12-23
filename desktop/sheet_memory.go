@@ -617,8 +617,13 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 // renderMemoryConflictDialog renders the 409 Optimistic Lock Conflict modal with an editable
 // multiline TextArea so the user can merge their draft against the server's latest version.
 func renderMemoryConflictDialog(sh *ShellUI) {
-	open := ui.NewSignal(false)
-	mergedDraft := ui.NewSignal("")
+	initialConflict := sh.App.MemoryConflict.Peek()
+	initialDraft := ""
+	if initialConflict != nil {
+		initialDraft = initialConflict.DraftContent
+	}
+	open := ui.NewSignal(initialConflict != nil)
+	mergedDraft := ui.NewSignal(initialDraft)
 	conflictErr := ui.NewSignal("")
 	submitting := ui.NewSignal(false)
 
@@ -632,7 +637,6 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 			open.Set(false)
 		}
 	}
-	syncFromConflict(sh.App.MemoryConflict.Peek())
 
 	ui.Watch(func() *model.MemoryConflictDraft { return sh.App.MemoryConflict.Get() }, func(c, _ *model.MemoryConflictDraft) {
 		syncFromConflict(c)

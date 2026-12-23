@@ -1559,3 +1559,159 @@ func TestHeadlessV3P2_SettingsMountNoCallbackAndGateLeaveResetsOverlays(t *testi
 		t.Fatalf("P2-1: expected all transient overlays closed on leaving GateReady")
 	}
 }
+
+
+func TestHeadlessV3MacOSVibrancyGlassAlignmentAvatarAndComposer(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-owner",
+		Email:    "owner@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Models.Set([]protocol.ModelDTO{
+		{ID: "m1", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true},
+	})
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-fairy", UserID: "u-owner", Name: "Fairy", Avatar: "sparkles", ModelID: strPtr("m1"), AutoMemoryEnabled: true, IsDefault: true, LastMessagePreview: "上次聊到了 macOS 毛玻璃", LastMessageAt: &now},
+		{ID: "bot-custom", UserID: "u-owner", Name: "Architect", Avatar: "custom.unknown.symbol", ModelID: strPtr("m1"), LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-fairy")
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{ID: "m1", BotID: "bot-fairy", Seq: 1, Role: protocol.MessageRoleUser, Content: "测试 macOS Liquid Glass 胶囊层次", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+	})
+
+	// 1. Auth Login Gate with macOS Vibrancy active: root pixels outside glass card must be transparent (A == 0)
+	sh.App.Gate.Set(model.GateLogin)
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	if uiCtx != nil {
+		uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+	}
+	tt.SetVibrancy(true)
+	tt.SetTitleBar(ui.TitleBar{Height: 48, Left: 72})
+	tt.Frame()
+
+	loginImg := tt.Image()
+	if px := loginImg.RGBAAt(20, 400); px.A != 0 {
+		t.Fatalf("macOS GateLogin with vibrancy active must keep root backdrop transparent (A=0), got RGBA=%v", px)
+	}
+
+	// 2. Main Ready Shell with macOS Vibrancy active (Light theme)
+	sh.App.Gate.Set(model.GateReady)
+	tt.Frame()
+
+	img := tt.Image()
+	// Top-left outer corner & sidebar empty area must be fully transparent (A=0) so NSVisualEffectView shows through
+	// and CAMetalLayer stays non-opaque (preventing macOS 26/27 4-corner black bleed).
+	if px := img.RGBAAt(2, 2); px.A != 0 {
+		t.Fatalf("macOS vibrant root top-left corner must be transparent (A=0), got RGBA=%v", px)
+	}
+	if px := img.RGBAAt(20, 420); px.A != 0 {
+		t.Fatalf("macOS vibrant sidebar area must be transparent (A=0) so NSVisualEffectView shows through, got RGBA=%v", px)
+	}
+	// Main chat canvas (center) must be opaque and off-white (#F2F4F8), NOT pure #FFFFFF, so Liquid Glass stands out.
+	canvasPx := img.RGBAAt(620, 360)
+	if canvasPx.A != 255 {
+		t.Fatalf("main chat canvas must be opaque (A=255), got RGBA=%v", canvasPx)
+	}
+	if canvasPx.R == 255 && canvasPx.G == 255 && canvasPx.B == 255 {
+		t.Fatalf("macOS Light chat canvas must not be pure #FFFFFF so Liquid Glass capsules remain visible, got RGBA=%v", canvasPx)
+	}
+
+	// 3. When vibrancy is turned off (e.g. Reduce Transparency), root falls back to opaque sidebar surface color
+	tt.SetVibrancy(false)
+	tt.Frame()
+	fallbackImg := tt.Image()
+	if px := fallbackImg.RGBAAt(20, 420); px.A != 255 {
+		t.Fatalf("macOS non-vibrancy fallback must paint opaque sidebar surface (A=255), got RGBA=%v", px)
+	}
+	tt.SetVibrancy(true)
+	tt.Frame()
+
+	// 4. Default Fairy bot with Avatar="sparkles" must render sparkles icon, NEVER lowercase "s"
+	if tt.HasExactText("s") {
+		t.Fatalf("bot with Avatar='sparkles' must render sparkles icon, not lowercase 's', texts=%v", tt.Texts())
+	}
+	if sf, fb, ok := botAvatarIcon("sparkles"); !ok || sf != "sparkles" || fb == nil {
+		t.Fatalf("expected botAvatarIcon('sparkles') to resolve SF Symbol + SVG fallback, got sf=%q ok=%v", sf, ok)
+	}
+	if got := botAvatarGlyph("custom.unknown.symbol", "Architect"); got != "A" {
+		t.Fatalf("expected unrecognized ASCII icon name to fall back to bot name initial 'A', got %q", got)
+	}
+	if got := botAvatarGlyph("sparkles", "Fairy"); got != "F" {
+		t.Fatalf("expected icon avatar glyph fallback to bot name initial 'F', got %q", got)
+	}
+
+	// 5. Left sidebar bottom "设置" and "管理后台" labels must both be left-aligned (not centered vs left)
+	settingsRect, ok1 := tt.Find("设置")
+	adminRect, ok2 := tt.Find("管理后台")
+	if !ok1 || !ok2 {
+		t.Fatalf("expected both 设置 and 管理后台 in owner sidebar, ok1=%v ok2=%v", ok1, ok2)
+	}
+	if settingsRect.X != adminRect.X {
+		t.Fatalf("sidebar 设置 (X=%.1f) and 管理后台 (X=%.1f) must share the same left alignment", settingsRect.X, adminRect.X)
+	}
+	// Also verify "设置" text itself is left-aligned (X < 80px in 240px sidebar, not centered around ~110px)
+	var settingsTextX, adminTextX float32 = -1, -1
+	for _, ai := range tt.AccessAll() {
+		if ai.Name == "设置" && !ai.Focusable && settingsTextX < 0 {
+			settingsTextX = ai.Bounds.X
+		}
+		if ai.Name == "管理后台" && !ai.Focusable && adminTextX < 0 {
+			adminTextX = ai.Bounds.X
+		}
+	}
+	if settingsTextX >= 0 && adminTextX >= 0 && (settingsTextX-adminTextX > 2 || adminTextX-settingsTextX > 2) {
+		t.Fatalf("sidebar text alignment mismatch: 设置 X=%.1f vs 管理后台 X=%.1f", settingsTextX, adminTextX)
+	}
+
+	// 6. Floating composer TextArea starts compact (< 60px, overriding MyGo's default 80px MinHeight)
+	// and has a complete visible top border inside the window bounds.
+	var composerBounds ui.Rect
+	foundComposer := false
+	for _, ai := range tt.AccessAll() {
+		if ai.Focusable && strings.Contains(ai.Name, "给 Fairy 发消息") {
+			composerBounds = ai.Bounds
+			foundComposer = true
+			break
+		}
+	}
+	if !foundComposer {
+		t.Fatalf("expected focusable composer textarea for Fairy")
+	}
+	if composerBounds.H >= 60 {
+		t.Fatalf("empty floating composer textarea should start compact (<60px), got H=%.1f", composerBounds.H)
+	}
+
+	// 7. Switching to Dark theme also keeps vibrant root transparent and renders cleanly
+	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+	tt.SetDark(true)
+	tt.Frame()
+	darkImg := tt.Image()
+	if px := darkImg.RGBAAt(20, 420); px.A != 0 {
+		t.Fatalf("macOS Dark vibrant sidebar must stay transparent (A=0), got RGBA=%v", px)
+	}
+
+	// 8. Verify zero owned-write warnings during render across Ready + Settings + Admin views
+	sh.ActiveRoute.Set(RouteSettings)
+	tt.Frame()
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Frame()
+	sh.AdminTab.Set(AdminTabSystem)
+	tt.Frame()
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected signal writes during component render: %v", ow)
+	}
+}

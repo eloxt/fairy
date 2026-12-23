@@ -75,6 +75,7 @@ func renderAdminView(sh *ShellUI) {
 						s.Padding(7, 10),
 						s.Radius(sh.ControlRadius()),
 						s.Align(s.Center),
+						s.Justify(s.Start),
 						s.Gap(6),
 						s.MarginBottom(8),
 						s.Hover(s.Background(s.Palette.SurfaceHover)),
@@ -192,14 +193,34 @@ func renderAdminModelsTab(sh *ShellUI) {
 	errMsg := ui.NewSignal("")
 
 	// --- Section 2: Global Embedding Config state ---
-	embProvider := ui.NewSignal(string(protocol.ProviderOpenAICompat))
-	embBaseURL := ui.NewSignal("")
-	embModelID := ui.NewSignal("")
-	embDisplayName := ui.NewSignal("")
+	initEmbProvider := string(protocol.ProviderOpenAICompat)
+	initEmbBaseURL := ""
+	initEmbModelID := ""
+	initEmbDisplayName := ""
+	initEmbDimensions := "1536"
+	initEmbPriceInput := "130000"
+	initEmbEnabled := false
+	if cfg := sh.App.AdminEmbeddingConfig.Peek(); cfg != nil {
+		if strings.TrimSpace(cfg.Provider) != "" {
+			initEmbProvider = cfg.Provider
+		}
+		initEmbBaseURL = cfg.BaseURL
+		initEmbModelID = cfg.ProviderModelID
+		initEmbDisplayName = cfg.DisplayName
+		if cfg.Dimensions > 0 {
+			initEmbDimensions = strconv.Itoa(cfg.Dimensions)
+		}
+		initEmbPriceInput = strconv.FormatInt(cfg.PriceInputMicros, 10)
+		initEmbEnabled = cfg.Enabled
+	}
+	embProvider := ui.NewSignal(initEmbProvider)
+	embBaseURL := ui.NewSignal(initEmbBaseURL)
+	embModelID := ui.NewSignal(initEmbModelID)
+	embDisplayName := ui.NewSignal(initEmbDisplayName)
 	embAPIKey := ui.NewSignal("")
-	embDimensions := ui.NewSignal("1536")
-	embPriceInput := ui.NewSignal("130000")
-	embEnabled := ui.NewSignal(false)
+	embDimensions := ui.NewSignal(initEmbDimensions)
+	embPriceInput := ui.NewSignal(initEmbPriceInput)
+	embEnabled := ui.NewSignal(initEmbEnabled)
 	embErr := ui.NewSignal("")
 	embSavedNote := ui.NewSignal("")
 	embSaving := ui.NewSignal(false)
@@ -222,7 +243,6 @@ func renderAdminModelsTab(sh *ShellUI) {
 		embPriceInput.Set(strconv.FormatInt(cfg.PriceInputMicros, 10))
 		embEnabled.Set(cfg.Enabled)
 	}
-	applyEmbeddingConfig(sh.App.AdminEmbeddingConfig.Peek())
 	ui.Watch(func() *model.AdminEmbeddingConfigDTO { return sh.App.AdminEmbeddingConfig.Get() }, func(cfg, _ *model.AdminEmbeddingConfigDTO) {
 		applyEmbeddingConfig(cfg)
 	})
@@ -1118,12 +1138,38 @@ func renderAdminUsersTab(sh *ShellUI) {
 }
 
 func renderAdminSettingsTab(sh *ShellUI) {
-	rateSig := ui.NewSignal("7.2")
-	extractModelID := ui.NewSignal("")
-	compactModelID := ui.NewSignal("")
-	hotTokensSig := ui.NewSignal("2500")
-	hotCountSig := ui.NewSignal("100")
-	softRatioSig := ui.NewSignal("0.2")
+	initRate := "7.2"
+	initExtract := ""
+	initCompact := ""
+	initHotTokens := "2500"
+	initHotCount := "100"
+	initSoftRatio := "0.2"
+	if cfg := sh.App.AdminSettings.Peek(); cfg != nil {
+		if cfg.USDToCNYRate > 0 {
+			initRate = fmt.Sprintf("%.4f", cfg.USDToCNYRate)
+		}
+		if cfg.ExtractModelID != nil {
+			initExtract = *cfg.ExtractModelID
+		}
+		if cfg.ContextCompactModelID != nil {
+			initCompact = *cfg.ContextCompactModelID
+		}
+		if cfg.MemoryBudget.HotMaxTokens > 0 {
+			initHotTokens = strconv.Itoa(cfg.MemoryBudget.HotMaxTokens)
+		}
+		if cfg.MemoryBudget.HotMaxCount > 0 {
+			initHotCount = strconv.Itoa(cfg.MemoryBudget.HotMaxCount)
+		}
+		if cfg.MemoryBudget.SoftBufferRatio > 0 {
+			initSoftRatio = fmt.Sprintf("%.2f", cfg.MemoryBudget.SoftBufferRatio)
+		}
+	}
+	rateSig := ui.NewSignal(initRate)
+	extractModelID := ui.NewSignal(initExtract)
+	compactModelID := ui.NewSignal(initCompact)
+	hotTokensSig := ui.NewSignal(initHotTokens)
+	hotCountSig := ui.NewSignal(initHotCount)
+	softRatioSig := ui.NewSignal(initSoftRatio)
 	savedNote := ui.NewSignal("")
 	errNote := ui.NewSignal("")
 	saving := ui.NewSignal(false)
@@ -1155,9 +1201,6 @@ func renderAdminSettingsTab(sh *ShellUI) {
 			softRatioSig.Set(fmt.Sprintf("%.2f", cfg.MemoryBudget.SoftBufferRatio))
 		}
 	}
-
-	// Hydrate immediately on mount from already-loaded AdminSettings (P1-11c)
-	applySettings(sh.App.AdminSettings.Peek())
 
 	ui.Watch(func() *protocol.SystemSettingsDTO { return sh.App.AdminSettings.Get() }, func(cfg, _ *protocol.SystemSettingsDTO) {
 		applySettings(cfg)

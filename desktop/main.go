@@ -34,11 +34,13 @@ func buildPlatformWindowOptions(shellUI *ShellUI, onCtx func(*ui.Context)) mygo.
 		opts.TitleBarStyle = mygo.TitleBarHiddenInset
 		opts.TitleBarHeight = 48
 		opts.Vibrancy = mygo.VibrancySidebar
+		opts.BackgroundColor = "light-dark(#f2f4f8, #181a1f)"
 	} else {
 		opts.TitleBarStyle = mygo.TitleBarHidden
 		opts.TitleBarHeight = 36
 		opts.AutoHideMenuBar = true
 		opts.Vibrancy = mygo.VibrancyMica
+		opts.BackgroundColor = "light-dark(#ffffff, #202020)"
 	}
 	return opts
 }

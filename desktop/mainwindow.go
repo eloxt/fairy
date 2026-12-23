@@ -93,15 +93,21 @@ func renderRootView(sh *ShellUI) {
 		v.Style(s.AlignSelf(s.End), s.Margin(16))
 	})
 
-	// Root window frame: transparent when OS vibrancy shows, native fallback surface when off (e.g. Win10).
-	ui.Column().Style(s.Dynamic(func() s.Attr {
-		vibrant := ctx != nil && ctx.Vibrancy().Get()
-		return s.Of(
-			s.Width(s.Fill),
-			s.Height(s.Fill),
-			s.Background(sidebarSurfaceColor(vibrant, sh.IsMacOS())),
-		)
-	})).Children(func() {
+	// Root element background: MyGo's ui.Context.Root() paints theme.Background (opaque) by default,
+	// which covers NSVisualEffectView / Mica and marks CAMetalLayer opaque (causing macOS 26/27 corner
+	// mask black pixel bleed). Explicitly set Root() to Transparent when OS vibrancy is active, and
+	// gracefully fall back to the native sidebar surface color when vibrancy is off (e.g. Win10).
+	if ctx != nil {
+		vibrant := ctx.Vibrancy()
+		ctx.Root().Style(s.Dynamic(func() s.Attr {
+			return s.Background(sidebarSurfaceColor(vibrant.Get(), sh.IsMacOS()))
+		}))
+	}
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+	).Children(func() {
 		// Windows 11 integrated draggable title bar (reserves native caption controls + Snap Layouts on right).
 		if !sh.IsMacOS() {
 			renderWindowsTitleBar(sh, ctx)
