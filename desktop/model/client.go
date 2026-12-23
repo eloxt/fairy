@@ -51,6 +51,39 @@ func (e *MemoryConflictError) Error() string {
 	return fmt.Sprintf("memory conflict (expected v%d, latest v%d): %s", e.ExpectedVersion, e.Latest.Version, e.Message)
 }
 
+// CreateMemoryResponse matches POST /v1/memories {"data": {...}} envelope.
+type CreateMemoryResponse struct {
+	Memory          protocol.MemoryDTO         `json:"memory"`
+	Revision        protocol.MemoryRevisionDTO `json:"revision"`
+	RedactedSecrets bool                       `json:"redacted_secrets"`
+	SoftLengthWarn  bool                       `json:"soft_length_warn"`
+}
+
+// AdminEmbeddingConfigDTO matches GET/PUT /v1/admin/embedding-config {"data": {...}}.
+type AdminEmbeddingConfigDTO struct {
+	Provider         string `json:"provider"`
+	BaseURL          string `json:"base_url"`
+	ProviderModelID  string `json:"provider_model_id"`
+	DisplayName      string `json:"display_name"`
+	APIKeyMasked     string `json:"api_key_masked"`
+	HasAPIKey        bool   `json:"has_api_key"`
+	Dimensions       int    `json:"dimensions"`
+	PriceInputMicros int64  `json:"price_input_micros"`
+	Enabled          bool   `json:"enabled"`
+}
+
+// UpdateAdminEmbeddingConfigRequest is the PUT /v1/admin/embedding-config body.
+type UpdateAdminEmbeddingConfigRequest struct {
+	Provider         string `json:"provider"`
+	BaseURL          string `json:"base_url"`
+	ProviderModelID  string `json:"provider_model_id"`
+	DisplayName      string `json:"display_name"`
+	APIKey           string `json:"api_key"`
+	Dimensions       int    `json:"dimensions"`
+	PriceInputMicros int64  `json:"price_input_micros"`
+	Enabled          bool   `json:"enabled"`
+}
+
 // RunSSEEvent is a parsed event from GET /v1/runs/{run_id}/stream.
 type RunSSEEvent struct {
 	ID      string
@@ -431,6 +464,13 @@ func (c *Client) StopRun(ctx context.Context, runID string) (protocol.StopRunRes
 	return out, err
 }
 
+func (c *Client) RetryMessage(ctx context.Context, botID, msgID string) (protocol.SendMessageResponse, error) {
+	var out protocol.SendMessageResponse
+	path := fmt.Sprintf("/v1/bots/%s/messages/%s/retry", url.PathEscape(botID), url.PathEscape(msgID))
+	err := c.doJSON(ctx, http.MethodPost, path, struct{}{}, true, &out)
+	return out, err
+}
+
 func (c *Client) RegenerateMessage(ctx context.Context, botID, msgID string) (protocol.RegenerateResponse, error) {
 	var out protocol.RegenerateResponse
 	path := fmt.Sprintf("/v1/bots/%s/messages/%s/regenerate", url.PathEscape(botID), url.PathEscape(msgID))
@@ -593,8 +633,8 @@ func (c *Client) ListMemories(ctx context.Context, scope protocol.MemoryScope, b
 	return out, err
 }
 
-func (c *Client) CreateMemory(ctx context.Context, req protocol.CreateMemoryRequest) (protocol.MemoryDTO, error) {
-	var out protocol.MemoryDTO
+func (c *Client) CreateMemory(ctx context.Context, req protocol.CreateMemoryRequest) (CreateMemoryResponse, error) {
+	var out CreateMemoryResponse
 	err := c.doJSON(ctx, http.MethodPost, "/v1/memories", req, true, &out)
 	return out, err
 }
@@ -623,8 +663,11 @@ func (c *Client) DeleteMemory(ctx context.Context, memoryID string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/v1/memories/"+url.PathEscape(memoryID), nil, true, nil)
 }
 
-func (c *Client) ListMemoryRevisions(ctx context.Context, botID *string, limit int) ([]protocol.MemoryRevisionDTO, error) {
+func (c *Client) ListMemoryRevisions(ctx context.Context, scope protocol.MemoryScope, botID *string, limit int) ([]protocol.MemoryRevisionDTO, error) {
 	q := url.Values{}
+	if scope != "" {
+		q.Set("scope", string(scope))
+	}
 	if botID != nil && *botID != "" {
 		q.Set("bot_id", *botID)
 	}
@@ -835,6 +878,18 @@ func (c *Client) AdminUpdateModel(ctx context.Context, modelID string, req proto
 
 func (c *Client) AdminDeleteModel(ctx context.Context, modelID string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/v1/admin/models/"+url.PathEscape(modelID), nil, true, nil)
+}
+
+func (c *Client) AdminGetEmbeddingConfig(ctx context.Context) (AdminEmbeddingConfigDTO, error) {
+	var out AdminEmbeddingConfigDTO
+	err := c.doJSON(ctx, http.MethodGet, "/v1/admin/embedding-config", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminUpdateEmbeddingConfig(ctx context.Context, req UpdateAdminEmbeddingConfigRequest) (AdminEmbeddingConfigDTO, error) {
+	var out AdminEmbeddingConfigDTO
+	err := c.doJSON(ctx, http.MethodPut, "/v1/admin/embedding-config", req, true, &out)
+	return out, err
 }
 
 func (c *Client) AdminGetSettings(ctx context.Context) (protocol.SystemSettingsDTO, error) {

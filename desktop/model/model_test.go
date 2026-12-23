@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -272,6 +274,7 @@ func TestPendingApprovalGateAndTransitionToReady(t *testing.T) {
 	secrets := NewMemorySecretStore()
 	client := NewClient(srv.URL, "dev-1", secrets, srv.Client())
 	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
 
 	ctx := context.Background()
 	if err := app.Login(ctx, "new@fairy.test", "pw"); err != nil {
@@ -298,6 +301,8 @@ func TestChatSSEResumeStopZeroCharAndCrossBotConcurrency(t *testing.T) {
 	var mu sync.Mutex
 	streamAttempts := map[string]int{}
 	lastEventIDs := map[string]string{}
+	run2Stopped := make(chan struct{})
+	var run2StopOnce sync.Once
 	now := time.Now().UTC()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -361,13 +366,21 @@ func TestChatSSEResumeStopZeroCharAndCrossBotConcurrency(t *testing.T) {
 			})
 			flusher.Flush()
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-2/stream":
-			// Hold open until client calls StopRun
+			// Hold open until client calls StopRun, then emit stopped event
 			w.Header().Set("Content-Type", "text/event-stream")
 			flusher, _ := w.(http.Flusher)
 			fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
-			<-r.Context().Done()
+			select {
+			case <-run2Stopped:
+				writeSSEEnvelope(w, "1", protocol.SSEEventStopped, "run-2", protocol.SSEStoppedPayload{
+					EmptyCanceled: true,
+				})
+				flusher.Flush()
+			case <-r.Context().Done():
+			}
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/runs/run-2/stop":
+			run2StopOnce.Do(func() { close(run2Stopped) })
 			writeOK(w, http.StatusOK, protocol.StopRunResponse{
 				RunID:         "run-2",
 				Status:        protocol.MessageStatusStopped,
@@ -771,5 +784,796 @@ func TestUsageAndAdminLoaders(t *testing.T) {
 	}
 	if len(app.AdminUsers.Peek()) != 1 || len(app.AdminModels.Peek()) != 1 || app.AdminSettings.Peek() == nil || app.AdminUsage.Peek() == nil {
 		t.Fatalf("admin signals not fully populated")
+	}
+}
+
+func TestClientMsgIDPureUUIDAndInPlaceRetry(t *testing.T) {
+	var mu sync.Mutex
+	var gotClientMsgID string
+	var sendCalls int
+	var retryCalls int
+	var retryBody string
+	now := time.Now().UTC()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/bot-1/messages":
+			var req protocol.SendMessageRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			sendCalls++
+			gotClientMsgID = req.ClientMsgID
+			mu.Unlock()
+			writeOK(w, http.StatusCreated, protocol.SendMessageResponse{
+				UserMessage:      protocol.MessageDTO{ID: "u-m1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: req.Content, Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				AssistantMessage: protocol.MessageDTO{ID: "a-m1", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Status: protocol.MessageStatusStreaming, CreatedAt: now},
+				RunID:            "run-init",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/bot-1/messages/u-m1/retry":
+			var raw json.RawMessage
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			mu.Lock()
+			retryCalls++
+			retryBody = strings.TrimSpace(string(raw))
+			mu.Unlock()
+			writeOK(w, http.StatusCreated, protocol.SendMessageResponse{
+				UserMessage:      protocol.MessageDTO{ID: "u-m1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "hello uuid", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				AssistantMessage: protocol.MessageDTO{ID: "a-m2", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Status: protocol.MessageStatusStreaming, CreatedAt: now},
+				RunID:            "run-retry",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-init/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeSSEEnvelope(w, "1", protocol.SSEEventError, "run-init", protocol.SSEErrorPayload{Message: "upstream timeout"})
+			flusher.Flush()
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-retry/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeSSEEnvelope(w, "1", protocol.SSEEventDone, "run-retry", protocol.SSEDonePayload{
+				Message: protocol.MessageDTO{ID: "a-m2", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "Retried reply", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+			})
+			flusher.Flush()
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "retry.db"))
+	defer st.Close()
+	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
+	app := NewAppState(st, client, NewMemorySecretStore())
+	defer app.Shutdown()
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SelectedBotID.Set("bot-1")
+
+	ctx := context.Background()
+	resp, err := app.SendMessage(ctx, "bot-1", "hello uuid", nil)
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// Verify P0-2: client_msg_id is pure UUID (no "cm_" prefix)
+	mu.Lock()
+	cid := gotClientMsgID
+	mu.Unlock()
+	if strings.HasPrefix(cid, "cm_") {
+		t.Fatalf("client_msg_id must not have cm_ prefix, got %q", cid)
+	}
+	if _, err := uuid.Parse(cid); err != nil {
+		t.Fatalf("client_msg_id must be valid UUID, got %q: %v", cid, err)
+	}
+
+	// Wait for run-init error event to finish
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if app.ActiveRunForBot("bot-1") == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Remove failed assistant bubble to simulate clean retry state, then call RetryUserMessage
+	app.RunOnUI(func() {
+		app.Messages.Set([]protocol.MessageDTO{resp.UserMessage})
+	})
+
+	retryResp, err := app.RetryUserMessage(ctx, "bot-1", resp.UserMessage)
+	if err != nil {
+		t.Fatalf("RetryUserMessage: %v", err)
+	}
+	if retryResp.RunID != "run-retry" || retryResp.UserMessage.ID != "u-m1" || retryResp.AssistantMessage.ID != "a-m2" {
+		t.Fatalf("unexpected retry response: %+v", retryResp)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if app.ActiveRunForBot("bot-1") == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	sc, rc, rb := sendCalls, retryCalls, retryBody
+	mu.Unlock()
+	if sc != 1 || rc != 1 || rb != "{}" {
+		t.Fatalf("expected 1 send + 1 retry with '{}', got send=%d retry=%d body=%q", sc, rc, rb)
+	}
+	// Verify NO duplicate user bubble was created
+	var userCount int
+	var gotAssistant string
+	app.RunOnUI(func() {
+		for _, m := range app.Messages.Peek() {
+			if m.Role == protocol.MessageRoleUser {
+				userCount++
+			}
+			if m.ID == "a-m2" {
+				gotAssistant = m.Content
+			}
+		}
+	})
+	if userCount != 1 {
+		t.Fatalf("expected exactly 1 user bubble after in-place retry, got %d", userCount)
+	}
+	if gotAssistant != "Retried reply" {
+		t.Fatalf("expected finalized retried reply, got %q", gotAssistant)
+	}
+}
+
+func TestStopRunWaitsForStoppedSSEAndFallbackTimeout(t *testing.T) {
+	now := time.Now().UTC()
+	run1StopCh := make(chan struct{})
+	var run1StopOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/bot-1/messages":
+			writeOK(w, http.StatusCreated, protocol.SendMessageResponse{
+				UserMessage:      protocol.MessageDTO{ID: "u1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "hi", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				AssistantMessage: protocol.MessageDTO{ID: "a1", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Status: protocol.MessageStatusStreaming, CreatedAt: now},
+				RunID:            "run-partial",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-partial/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeSSEEnvelope(w, "1", protocol.SSEEventDelta, "run-partial", protocol.SSEDeltaPayload{Text: "Partial output"})
+			flusher.Flush()
+			select {
+			case <-run1StopCh:
+				// Simulate slight server delay before delivering terminal stopped event
+				time.Sleep(40 * time.Millisecond)
+				writeSSEEnvelope(w, "2", protocol.SSEEventStopped, "run-partial", protocol.SSEStoppedPayload{
+					EmptyCanceled: false,
+					Message: &protocol.MessageDTO{
+						ID:        "a1",
+						BotID:     "bot-1",
+						Seq:       2,
+						Role:      protocol.MessageRoleAssistant,
+						Content:   "Partial output [finalized]",
+						Status:    protocol.MessageStatusStopped,
+						CreatedAt: now,
+					},
+				})
+				flusher.Flush()
+			case <-r.Context().Done():
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/runs/run-partial/stop":
+			run1StopOnce.Do(func() { close(run1StopCh) })
+			writeOK(w, http.StatusOK, protocol.StopRunResponse{
+				RunID:         "run-partial",
+				Status:        protocol.MessageStatusStopped,
+				EmptyCanceled: false,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/bot-2/messages":
+			writeOK(w, http.StatusCreated, protocol.SendMessageResponse{
+				UserMessage:      protocol.MessageDTO{ID: "u2", BotID: "bot-2", Seq: 1, Role: protocol.MessageRoleUser, Content: "hang", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				AssistantMessage: protocol.MessageDTO{ID: "a2", BotID: "bot-2", Seq: 2, Role: protocol.MessageRoleAssistant, Status: protocol.MessageStatusStreaming, CreatedAt: now},
+				RunID:            "run-hang",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-hang/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeSSEEnvelope(w, "1", protocol.SSEEventDelta, "run-hang", protocol.SSEDeltaPayload{Text: "Buffered text"})
+			flusher.Flush()
+			<-r.Context().Done()
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/runs/run-hang/stop":
+			writeOK(w, http.StatusOK, protocol.StopRunResponse{
+				RunID:         "run-hang",
+				Status:        protocol.MessageStatusStopped,
+				EmptyCanceled: false,
+			})
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "stop.db"))
+	defer st.Close()
+	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
+	app := NewAppState(st, client, NewMemorySecretStore())
+	defer app.Shutdown()
+	app.stopWaitTimeout = 200 * time.Millisecond
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SelectedBotID.Set("bot-1")
+
+	ctx := context.Background()
+	// Case A: server pushes terminal stopped event after HTTP stop -> finalized content preserved, status=stopped
+	if _, err := app.SendMessage(ctx, "bot-1", "hi", nil); err != nil {
+		t.Fatalf("SendMessage bot-1: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if _, err := app.StopRun(ctx, "bot-1"); err != nil {
+		t.Fatalf("StopRun bot-1: %v", err)
+	}
+	var msgA1 protocol.MessageDTO
+	app.RunOnUI(func() {
+		for _, m := range app.Messages.Peek() {
+			if m.ID == "a1" {
+				msgA1 = m
+			}
+		}
+	})
+	if msgA1.Status != protocol.MessageStatusStopped || msgA1.Content != "Partial output [finalized]" {
+		t.Fatalf("expected stopped finalized partial message, got %+v", msgA1)
+	}
+
+	// Case B: server never pushes terminal event -> fallback timeout cancels SSE and marks stopped
+	app.RunOnUI(func() { app.SelectedBotID.Set("bot-2") })
+	if _, err := app.SendMessage(ctx, "bot-2", "hang", nil); err != nil {
+		t.Fatalf("SendMessage bot-2: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if _, err := app.StopRun(ctx, "bot-2"); err != nil {
+		t.Fatalf("StopRun bot-2: %v", err)
+	}
+	var msgA2 protocol.MessageDTO
+	app.RunOnUI(func() {
+		for _, m := range app.Messages.Peek() {
+			if m.ID == "a2" {
+				msgA2 = m
+			}
+		}
+	})
+	if msgA2.Status != protocol.MessageStatusStopped || msgA2.Content != "Buffered text" {
+		t.Fatalf("expected fallback stopped message with buffered text, got %+v", msgA2)
+	}
+}
+
+func TestCreateMemoryEnvelopeUnpackAndGlobalRevisionScope(t *testing.T) {
+	var mu sync.Mutex
+	var revQueries []string
+	now := time.Now().UTC()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/memories":
+			writeOK(w, http.StatusCreated, CreateMemoryResponse{
+				Memory: protocol.MemoryDTO{
+					ID:        "mem-new-1",
+					Scope:     protocol.MemoryScopeGlobal,
+					Tier:      protocol.MemoryTierHot,
+					Status:    protocol.MemoryStatusActive,
+					Content:   "已脱敏后的内容 [REDACTED]",
+					Source:    protocol.MemorySourceManual,
+					Version:   1,
+					CreatedAt: now,
+				},
+				Revision: protocol.MemoryRevisionDTO{
+					ID:     "rev-new-1",
+					Action: protocol.MemoryActionCreate,
+					Actor:  protocol.MemoryActorUser,
+				},
+				RedactedSecrets: true,
+				SoftLengthWarn:  true,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			writeOK(w, http.StatusOK, protocol.ListMemoriesResponse{
+				Scope: protocol.MemoryScopeGlobal,
+				Memories: []protocol.MemoryDTO{
+					{ID: "mem-new-1", Scope: protocol.MemoryScopeGlobal, Tier: protocol.MemoryTierHot, Content: "已脱敏后的内容 [REDACTED]", Version: 1},
+				},
+				Budget: protocol.MemoryBudgetDTO{UsedTokens: 50, MaxTokens: 2500, UsedCount: 1, MaxCount: 100},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/revisions":
+			mu.Lock()
+			revQueries = append(revQueries, r.URL.RawQuery)
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.ListMemoryRevisionsResponse{})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
+			writeOK(w, http.StatusOK, protocol.ListMemoryBlocklistResponse{})
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "mem_env.db"))
+	defer st.Close()
+	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
+	app := NewAppState(st, client, NewMemorySecretStore())
+	defer app.Shutdown()
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+
+	var toastTitle, toastDesc string
+	app.OnToast = func(title, desc, kind string) {
+		toastTitle = title
+		toastDesc = desc
+	}
+
+	res, err := app.CreateMemory(context.Background(), protocol.CreateMemoryRequest{
+		Scope:   protocol.MemoryScopeGlobal,
+		Content: "secret sk-1234567890",
+	})
+	if err != nil {
+		t.Fatalf("CreateMemory: %v", err)
+	}
+	if res.Memory.ID != "mem-new-1" || !res.RedactedSecrets || !res.SoftLengthWarn {
+		t.Fatalf("unexpected CreateMemoryResponse: %+v", res)
+	}
+	if len(app.GlobalMemory.Memories.Peek()) != 1 || app.GlobalMemory.Memories.Peek()[0].ID != "mem-new-1" {
+		t.Fatalf("expected real MemoryDTO written to state, got %+v", app.GlobalMemory.Memories.Peek())
+	}
+	warn := app.GlobalMemory.Warning.Peek()
+	if !strings.Contains(warn, "脱敏") || !strings.Contains(warn, "400") {
+		t.Fatalf("expected redacted_secrets and soft_length_warn in panel Warning, got %q", warn)
+	}
+	if toastTitle == "" || !strings.Contains(toastDesc, "脱敏") {
+		t.Fatalf("expected toast warning, got title=%q desc=%q", toastTitle, toastDesc)
+	}
+
+	// Verify P1-8: global revision query explicitly sends scope=global
+	mu.Lock()
+	queries := append([]string(nil), revQueries...)
+	mu.Unlock()
+	if len(queries) == 0 || !strings.Contains(queries[0], "scope=global") {
+		t.Fatalf("expected scope=global on global revision query, got %v", queries)
+	}
+}
+
+func TestOpenRegisterAutoLoginPendingAndEmailExists(t *testing.T) {
+	var approved atomic.Bool
+	var meAuthHeader string
+	var syncEventsCount atomic.Int32
+	var mu sync.Mutex
+	now := time.Now().UTC()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/auth/register":
+			var req protocol.RegisterRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Email == "dup@fairy.test" {
+				writeErr(w, http.StatusConflict, protocol.ErrEmailExists, "email already registered", nil)
+				return
+			}
+			writeOK(w, http.StatusCreated, protocol.RegisterResponse{
+				User: protocol.UserDTO{ID: "u-reg", Email: req.Email, Nickname: req.Nickname, Role: protocol.RoleUser, Status: protocol.UserStatusPending, CreatedAt: now},
+			})
+		case "/v1/auth/login":
+			var req protocol.LoginRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Email == "rejected@fairy.test" {
+				writeErr(w, http.StatusForbidden, protocol.ErrAccountRejected, "account rejected", nil)
+				return
+			}
+			writeOK(w, http.StatusOK, protocol.AuthTokenResponse{
+				AccessToken:      "pending-access-tok",
+				AccessExpiresAt:  now.Add(15 * time.Minute),
+				RefreshToken:     "pending-refresh-tok",
+				RefreshExpiresAt: now.Add(24 * time.Hour),
+				User:             protocol.UserDTO{ID: "u-reg", Email: req.Email, Nickname: "RegUser", Role: protocol.RoleUser, Status: protocol.UserStatusPending, CreatedAt: now},
+			})
+		case "/v1/auth/me":
+			mu.Lock()
+			meAuthHeader = r.Header.Get("Authorization")
+			mu.Unlock()
+			if r.Header.Get("Authorization") != "Bearer pending-access-tok" {
+				writeErr(w, http.StatusUnauthorized, protocol.ErrUnauthorized, "missing token", nil)
+				return
+			}
+			st := protocol.UserStatusPending
+			if approved.Load() {
+				st = protocol.UserStatusActive
+			}
+			writeOK(w, http.StatusOK, protocol.MeResponse{
+				User: protocol.UserDTO{ID: "u-reg", Email: "reg@fairy.test", Nickname: "RegUser", Role: protocol.RoleUser, Status: st, CreatedAt: now},
+			})
+		case "/v1/sync/bootstrap":
+			writeOK(w, http.StatusOK, protocol.SyncBootstrapResponse{
+				User:      protocol.UserDTO{ID: "u-reg", Email: "reg@fairy.test", Nickname: "RegUser", Role: protocol.RoleUser, Status: protocol.UserStatusActive, CreatedAt: now},
+				Bots:      []protocol.BotDTO{{ID: "bot-fairy", UserID: "u-reg", Name: "Fairy", IsDefault: true, UpdatedAt: now}},
+				ChangeSeq: 1,
+			})
+		case "/v1/sync/events":
+			syncEventsCount.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			fmt.Fprint(w, ": connected\n\n")
+			flusher.Flush()
+			<-r.Context().Done()
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "reg.db"))
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-1", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	ctx := context.Background()
+
+	// PM #1: duplicate email shows clear Chinese prompt
+	if _, err := app.Register(ctx, protocol.RegisterRequest{Email: "dup@fairy.test", Password: "password123", Nickname: "Dup"}); err == nil {
+		t.Fatalf("expected error on duplicate email")
+	}
+	if app.AuthError.Peek() != "该邮箱已注册，请直接登录查看状态或联系管理员" {
+		t.Fatalf("unexpected duplicate email message: %q", app.AuthError.Peek())
+	}
+
+	// PM #1: rejected login transitions to GateRejected
+	if err := app.Login(ctx, "rejected@fairy.test", "password123"); err == nil {
+		t.Fatalf("expected error on rejected login")
+	}
+	if app.Gate.Peek() != GateRejected {
+		t.Fatalf("expected GateRejected, got %s", app.Gate.Peek())
+	}
+
+	// P0-6: open registration auto-logs in to acquire pending token, then RefreshAccountStatus succeeds without 401
+	if _, err := app.Register(ctx, protocol.RegisterRequest{Email: "reg@fairy.test", Password: "password123", Nickname: "RegUser"}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if app.Gate.Peek() != GatePending {
+		t.Fatalf("expected GatePending after register, got %s", app.Gate.Peek())
+	}
+	if !client.HasRefreshToken() {
+		t.Fatalf("expected pending refresh token stored after register auto-login")
+	}
+
+	// Refresh while still pending -> succeeds with Bearer pending-access-tok
+	if err := app.RefreshAccountStatus(ctx); err != nil {
+		t.Fatalf("RefreshAccountStatus while pending: %v", err)
+	}
+	mu.Lock()
+	gotAuth := meAuthHeader
+	mu.Unlock()
+	if gotAuth != "Bearer pending-access-tok" {
+		t.Fatalf("expected Bearer pending-access-tok on /v1/auth/me, got %q", gotAuth)
+	}
+
+	// Approve -> RefreshAccountStatus enters GateReady, selects Fairy, and auto-starts single-instance realtime loop!
+	approved.Store(true)
+	if err := app.RefreshAccountStatus(ctx); err != nil {
+		t.Fatalf("RefreshAccountStatus after approve: %v", err)
+	}
+	if app.Gate.Peek() != GateReady {
+		t.Fatalf("expected GateReady after approval, got %s", app.Gate.Peek())
+	}
+	if app.SelectedBotID.Peek() != "bot-fairy" {
+		t.Fatalf("expected Fairy auto-selected, got %q", app.SelectedBotID.Peek())
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if syncEventsCount.Load() >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if syncEventsCount.Load() != 1 {
+		t.Fatalf("expected realtime loop started once on GateReady, got %d", syncEventsCount.Load())
+	}
+	// Idempotent second call must NOT spawn a duplicate stream
+	app.StartRealtimeLoopIfReady()
+	time.Sleep(50 * time.Millisecond)
+	if syncEventsCount.Load() != 1 {
+		t.Fatalf("expected idempotent single-instance realtime loop, got %d", syncEventsCount.Load())
+	}
+}
+
+func TestRealtimeCursorGapTriggersSyncChangesCatchup(t *testing.T) {
+	var syncChangesSince []string
+	var mu sync.Mutex
+	now := time.Now().UTC()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sync/changes":
+			mu.Lock()
+			syncChangesSince = append(syncChangesSince, r.URL.Query().Get("since_seq"))
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.SyncChangesResponse{
+				Events: []protocol.SyncEventDTO{
+					{
+						ChangeSeq:  12,
+						UserID:     "u1",
+						EntityType: protocol.SyncEntityMessage,
+						EntityID:   "m-missed-12",
+						Op:         protocol.SyncOpUpsert,
+						Payload: protocol.MessageDTO{
+							ID: "m-missed-12", BotID: "bot-1", UserID: "u1", Seq: 12, Role: protocol.MessageRoleAssistant, Content: "missed msg 12", Status: protocol.MessageStatusCompleted, CreatedAt: now,
+						},
+						CreatedAt: now,
+					},
+					{
+						ChangeSeq:  13,
+						UserID:     "u1",
+						EntityType: protocol.SyncEntityMessage,
+						EntityID:   "m-missed-13",
+						Op:         protocol.SyncOpUpsert,
+						Payload: protocol.MessageDTO{
+							ID: "m-missed-13", BotID: "bot-1", UserID: "u1", Seq: 13, Role: protocol.MessageRoleAssistant, Content: "missed msg 13", Status: protocol.MessageStatusCompleted, CreatedAt: now,
+						},
+						CreatedAt: now,
+					},
+				},
+				LatestSeq: 14,
+			})
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "gap.db"))
+	defer st.Close()
+	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
+	app := NewAppState(st, client, NewMemorySecretStore())
+	defer app.Shutdown()
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SelectedBotID.Set("bot-1")
+	_ = st.SetSyncCursor("u1", 10)
+
+	ctx := context.Background()
+	// 1. Contiguous event (seq=11 == cursor+1) -> advances directly without SyncChanges
+	msg11, _ := json.Marshal(protocol.MessageCreatedEventData{
+		BotID:   "bot-1",
+		Message: protocol.MessageDTO{ID: "m-11", BotID: "bot-1", UserID: "u1", Seq: 11, Role: protocol.MessageRoleAssistant, Content: "msg 11", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+	})
+	app.handleRealtimeUserEvent(ctx, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMessageCreated,
+		UserID:    "u1",
+		ChangeSeq: 11,
+	}, msg11)
+	if cur, _ := st.GetSyncCursor("u1"); cur != 11 {
+		t.Fatalf("expected contiguous cursor=11, got %d", cur)
+	}
+	mu.Lock()
+	callsAfter11 := len(syncChangesSince)
+	mu.Unlock()
+	if callsAfter11 != 0 {
+		t.Fatalf("expected 0 SyncChanges calls for contiguous seq=11, got %d", callsAfter11)
+	}
+
+	// 2. Gap event (seq=15 > 11+1) -> MUST pull SyncChanges(since_seq=11) first, then advance to 15
+	msg15, _ := json.Marshal(protocol.MessageCreatedEventData{
+		BotID:   "bot-1",
+		Message: protocol.MessageDTO{ID: "m-15", BotID: "bot-1", UserID: "u1", Seq: 15, Role: protocol.MessageRoleAssistant, Content: "msg 15", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+	})
+	app.handleRealtimeUserEvent(ctx, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMessageCreated,
+		UserID:    "u1",
+		ChangeSeq: 15,
+	}, msg15)
+
+	mu.Lock()
+	sinceCalls := append([]string(nil), syncChangesSince...)
+	mu.Unlock()
+	if len(sinceCalls) != 1 || sinceCalls[0] != "11" {
+		t.Fatalf("expected SyncChanges(since_seq=11) on gap, got %v", sinceCalls)
+	}
+	if cur, _ := st.GetSyncCursor("u1"); cur != 15 {
+		t.Fatalf("expected cursor=15 after catch-up, got %d", cur)
+	}
+	if len(app.Messages.Peek()) != 4 {
+		t.Fatalf("expected all 4 messages (11,12,13,15) applied, got %+v", app.Messages.Peek())
+	}
+}
+
+func TestAdminEmbeddingConfigContractAndUsageDateRange(t *testing.T) {
+	var mu sync.Mutex
+	storedCfg := AdminEmbeddingConfigDTO{
+		Provider:         "openai_compat",
+		BaseURL:          "https://api.openai.com/v1",
+		ProviderModelID:  "text-embedding-3-small",
+		DisplayName:      "OpenAI Small",
+		APIKeyMasked:     "sk-****abcd",
+		HasAPIKey:        true,
+		Dimensions:       1536,
+		PriceInputMicros: 130000,
+		Enabled:          true,
+	}
+	var lastPutReq UpdateAdminEmbeddingConfigRequest
+	var lastUsageQuery string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/admin/embedding-config" && r.Method == http.MethodGet:
+			mu.Lock()
+			cfg := storedCfg
+			mu.Unlock()
+			writeOK(w, http.StatusOK, cfg)
+		case r.URL.Path == "/v1/admin/embedding-config" && r.Method == http.MethodPut:
+			var req UpdateAdminEmbeddingConfigRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			lastPutReq = req
+			storedCfg.Provider = req.Provider
+			storedCfg.BaseURL = req.BaseURL
+			storedCfg.ProviderModelID = req.ProviderModelID
+			storedCfg.DisplayName = req.DisplayName
+			storedCfg.Dimensions = req.Dimensions
+			storedCfg.PriceInputMicros = req.PriceInputMicros
+			storedCfg.Enabled = req.Enabled
+			if req.APIKey != "" {
+				storedCfg.APIKeyMasked = "sk-****9999"
+				storedCfg.HasAPIKey = true
+			}
+			cfg := storedCfg
+			mu.Unlock()
+			writeOK(w, http.StatusOK, cfg)
+		case r.URL.Path == "/v1/admin/usage" && r.Method == http.MethodGet:
+			mu.Lock()
+			lastUsageQuery = r.URL.RawQuery
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.AdminUsageResponse{
+				USDToCNYRate: 7.2,
+				Total:        protocol.TokenUsageSummary{RequestCount: 7, CostUSDMicros: 900000, CostCNYMicros: 6480000},
+			})
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "emb.db"))
+	defer st.Close()
+	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
+	app := NewAppState(st, client, NewMemorySecretStore())
+	defer app.Shutdown()
+
+	ctx := context.Background()
+	if err := app.LoadAdminEmbeddingConfig(ctx); err != nil {
+		t.Fatalf("LoadAdminEmbeddingConfig: %v", err)
+	}
+	cfg := app.AdminEmbeddingConfig.Peek()
+	if cfg == nil || cfg.APIKeyMasked != "sk-****abcd" || !cfg.HasAPIKey || cfg.Dimensions != 1536 {
+		t.Fatalf("unexpected embedding config: %+v", cfg)
+	}
+
+	// PUT with blank api_key preserves existing masked key
+	updated, err := app.SaveAdminEmbeddingConfig(ctx, UpdateAdminEmbeddingConfigRequest{
+		Provider:         "gemini",
+		BaseURL:          "https://generativelanguage.googleapis.com",
+		ProviderModelID:  "gemini-embedding-001",
+		DisplayName:      "Gemini Embedding",
+		APIKey:           "",
+		Dimensions:       768,
+		PriceInputMicros: 100000,
+		Enabled:          true,
+	})
+	if err != nil {
+		t.Fatalf("SaveAdminEmbeddingConfig: %v", err)
+	}
+	mu.Lock()
+	gotReq := lastPutReq
+	mu.Unlock()
+	if gotReq.Provider != "gemini" || gotReq.APIKey != "" || updated.APIKeyMasked != "sk-****abcd" || updated.Dimensions != 768 {
+		t.Fatalf("unexpected PUT result: req=%+v updated=%+v", gotReq, updated)
+	}
+
+	// P2-6: LoadAdminUsage with from & to
+	from := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 1, 31, 23, 59, 59, 0, time.UTC)
+	if err := app.LoadAdminUsage(ctx, &from, &to); err != nil {
+		t.Fatalf("LoadAdminUsage: %v", err)
+	}
+	mu.Lock()
+	uq := lastUsageQuery
+	mu.Unlock()
+	if !strings.Contains(uq, "from=2026-01-01T00%3A00%3A00Z") || !strings.Contains(uq, "to=2026-01-31T23%3A59%3A59Z") {
+		t.Fatalf("expected from & to RFC3339 params, got %q", uq)
+	}
+}
+
+func TestRealtimeLoopAutoStartAllPaths(t *testing.T) {
+	var streamOpens atomic.Int32
+	var activeStreams atomic.Int32
+	now := time.Now().UTC()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/auth/login", "/v1/auth/refresh":
+			writeOK(w, http.StatusOK, protocol.AuthTokenResponse{
+				AccessToken:      "acc-1",
+				AccessExpiresAt:  now.Add(15 * time.Minute),
+				RefreshToken:     "ref-1",
+				RefreshExpiresAt: now.Add(24 * time.Hour),
+				User:             protocol.UserDTO{ID: "u-rt", Email: "rt@fairy.test", Nickname: "RT", Role: protocol.RoleUser, Status: protocol.UserStatusActive, CreatedAt: now},
+			})
+		case "/v1/auth/logout":
+			writeOK(w, http.StatusOK, map[string]any{})
+		case "/v1/sync/bootstrap":
+			writeOK(w, http.StatusOK, protocol.SyncBootstrapResponse{
+				User:      protocol.UserDTO{ID: "u-rt", Email: "rt@fairy.test", Nickname: "RT", Role: protocol.RoleUser, Status: protocol.UserStatusActive, CreatedAt: now},
+				Bots:      []protocol.BotDTO{{ID: "bot-fairy", UserID: "u-rt", Name: "Fairy", IsDefault: true, UpdatedAt: now}},
+				ChangeSeq: 1,
+			})
+		case "/v1/sync/events":
+			streamOpens.Add(1)
+			activeStreams.Add(1)
+			defer activeStreams.Add(-1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			fmt.Fprint(w, ": ready\n\n")
+			flusher.Flush()
+			<-r.Context().Done()
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "rt.db"))
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	_ = secrets.Set(refreshTokenSecretKey, "ref-1")
+	client := NewClient(srv.URL, "dev-1", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	ctx := context.Background()
+	waitOpens := func(want int32) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if streamOpens.Load() >= want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("expected at least %d /v1/sync/events opens, got %d", want, streamOpens.Load())
+	}
+
+	// 1. Cold start RestoreSession auto-starts single realtime loop
+	if err := app.RestoreSession(ctx); err != nil {
+		t.Fatalf("RestoreSession: %v", err)
+	}
+	waitOpens(1)
+	if !app.RealtimeLoopRunning() {
+		t.Fatalf("expected RealtimeLoopRunning=true after RestoreSession")
+	}
+	// Idempotent call must not open a second stream
+	app.StartRealtimeLoopIfReady()
+	time.Sleep(40 * time.Millisecond)
+	if streamOpens.Load() != 1 || activeStreams.Load() != 1 {
+		t.Fatalf("expected single realtime stream, opens=%d active=%d", streamOpens.Load(), activeStreams.Load())
+	}
+
+	// 2. Logout cancels the loop cleanly
+	app.Logout(ctx, false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if activeStreams.Load() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if app.RealtimeLoopRunning() || activeStreams.Load() != 0 {
+		t.Fatalf("expected realtime loop stopped after Logout, running=%v active=%d", app.RealtimeLoopRunning(), activeStreams.Load())
+	}
+
+	// 3. Interactive Login auto-starts a fresh single realtime loop
+	if err := app.Login(ctx, "rt@fairy.test", "password123"); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	waitOpens(2)
+	if !app.RealtimeLoopRunning() || activeStreams.Load() != 1 {
+		t.Fatalf("expected fresh single realtime loop after interactive Login, running=%v active=%d", app.RealtimeLoopRunning(), activeStreams.Load())
 	}
 }

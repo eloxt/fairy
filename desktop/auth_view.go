@@ -60,9 +60,7 @@ func renderLoginRegisterView(sh *ShellUI) {
 		}
 		go func() {
 			defer sh.App.RunOnUI(func() { busy.Set(false) })
-			if _, err := sh.App.Register(context.Background(), req); err == nil {
-				sh.App.RunOnUI(func() { mode.Set("login") })
-			}
+			_, _ = sh.App.Register(context.Background(), req)
 		}()
 	}
 
@@ -230,7 +228,7 @@ func renderBlockedGateView(sh *ShellUI, gate model.AuthGate) {
 	if gate == model.GateRejected {
 		title = "注册申请未通过"
 		badge = "已拒绝"
-		desc = "您的注册申请已被管理员拒绝。请联系管理员或更换账号重新登录。"
+		desc = "您的注册申请未通过审核，暂无法使用 Fairy。如需开通，请联系管理员处理，或更换其他账号重新登录。"
 	}
 
 	ui.Column().Style(

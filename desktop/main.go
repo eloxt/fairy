@@ -111,9 +111,7 @@ func main() {
 		// Silent session restore + realtime sync loop in background
 		go func() {
 			_ = appState.RestoreSession(context.Background())
-			if appState.Gate.Peek() == model.GateReady {
-				appState.StartRealtimeLoop(context.Background())
-			}
+			appState.StartRealtimeLoopIfReady()
 		}()
 	})
 

@@ -17,6 +17,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		return err
 	}
 
+	s.setCachedUserID(boot.User.ID)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(boot.User)
 		_ = s.Store.ReplaceModels(boot.Models)
@@ -45,6 +46,9 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		s.CurrentUser.Set(&u)
 		s.Models.Set(boot.Models)
 		s.Bots.Set(sortedBots)
+		if selectedID != "" {
+			s.SelectedBotID.Set(selectedID)
+		}
 		s.GlobalMemory.Memories.Set(boot.GlobalMemories)
 		s.OfflineMode.Set(false)
 		s.emitTotalUnread(sortedBots)
@@ -167,14 +171,40 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 }
 
 // StartRealtimeLoop opens the persistent user-level SSE stream (/v1/sync/events) with automatic reconnect & catch-up.
+// Idempotent single-instance per active user; stops any prior loop when switching users.
 func (s *AppState) StartRealtimeLoop(parent context.Context) {
-	s.StopRealtimeLoop()
-	ctx, cancel := context.WithCancel(parent)
+	if parent == nil {
+		parent = s.bgCtx
+	}
+	uid := s.currentUserID()
+
 	s.mu.Lock()
+	if s.syncCancel != nil && uid != "" && s.syncUserID == uid {
+		s.mu.Unlock()
+		return
+	}
+	prevCancel := s.syncCancel
+	ctx, cancel := context.WithCancel(parent)
+	s.syncGen++
+	gen := s.syncGen
 	s.syncCancel = cancel
+	s.syncUserID = uid
 	s.mu.Unlock()
 
+	if prevCancel != nil {
+		prevCancel()
+	}
+
 	go func() {
+		defer func() {
+			s.mu.Lock()
+			if s.syncGen == gen {
+				s.syncCancel = nil
+				s.syncUserID = ""
+			}
+			s.mu.Unlock()
+		}()
+
 		backoff := 500 * time.Millisecond
 		for ctx.Err() == nil {
 			err := s.Client.StreamUserEvents(ctx, func(env protocol.UserEventEnvelope, rawData json.RawMessage) {
@@ -202,10 +232,28 @@ func (s *AppState) StartRealtimeLoop(parent context.Context) {
 	}()
 }
 
+// StartRealtimeLoopIfReady safely checks GateReady and starts the single-instance realtime loop.
+func (s *AppState) StartRealtimeLoopIfReady() {
+	var ready bool
+	s.dispatch(func() { ready = s.Gate.Peek() == GateReady })
+	if ready {
+		s.StartRealtimeLoop(s.bgCtx)
+	}
+}
+
+// RealtimeLoopRunning reports whether a realtime SSE loop is currently active.
+func (s *AppState) RealtimeLoopRunning() bool {
+	s.mu.RLock()
+	running := s.syncCancel != nil
+	s.mu.RUnlock()
+	return running
+}
+
 func (s *AppState) StopRealtimeLoop() {
 	s.mu.Lock()
 	cancel := s.syncCancel
 	s.syncCancel = nil
+	s.syncUserID = ""
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -215,7 +263,17 @@ func (s *AppState) StopRealtimeLoop() {
 func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.UserEventEnvelope, rawData json.RawMessage) {
 	uid := s.currentUserID()
 	if uid != "" && env.ChangeSeq > 0 && s.Store != nil {
-		_ = s.Store.SetSyncCursor(uid, env.ChangeSeq)
+		cur, _ := s.Store.GetSyncCursor(uid)
+		if env.ChangeSeq == cur+1 {
+			_ = s.Store.SetSyncCursor(uid, env.ChangeSeq)
+		} else if env.ChangeSeq > cur+1 && env.Event != protocol.UserEventAccountRevoked {
+			// Gap detected: pull missing changes before advancing cursor.
+			if _, err := s.SyncChanges(ctx); err == nil {
+				if afterCur, cErr := s.Store.GetSyncCursor(uid); cErr == nil && env.ChangeSeq == afterCur+1 {
+					_ = s.Store.SetSyncCursor(uid, env.ChangeSeq)
+				}
+			}
+		}
 	}
 
 	switch env.Event {

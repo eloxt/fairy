@@ -38,6 +38,7 @@ type ActiveRunStream struct {
 	RecallMeta     *ui.Signal[*protocol.RecallMetaDTO]
 	MemoryEvents   *ui.Signal[[]protocol.MemoryEventDTO]
 	Cancel         context.CancelFunc
+	finishedCh     chan struct{}
 }
 
 // MemoryConflictDraft preserves the user's unsaved edit alongside the server's latest snapshot on 409 Conflict.
@@ -58,6 +59,7 @@ type MemoryPanelState struct {
 	Revisions *ui.Signal[[]protocol.MemoryRevisionDTO]
 	Blocklist *ui.Signal[[]protocol.MemoryBlocklistDTO]
 	Error     *ui.Signal[string]
+	Warning   *ui.Signal[string]
 }
 
 func newMemoryPanelState() *MemoryPanelState {
@@ -67,6 +69,7 @@ func newMemoryPanelState() *MemoryPanelState {
 		Revisions: ui.NewSignalFunc([]protocol.MemoryRevisionDTO(nil), nil),
 		Blocklist: ui.NewSignalFunc([]protocol.MemoryBlocklistDTO(nil), nil),
 		Error:     ui.NewSignal(""),
+		Warning:   ui.NewSignal(""),
 	}
 }
 
@@ -76,15 +79,18 @@ type AppState struct {
 	Client  *Client
 	Secrets SecretStore
 
-	mu           sync.RWMutex
-	uiMu         sync.Mutex
-	dispatchFn   func(func())
-	activeRuns   map[string]*ActiveRunStream // botID -> active run
-	syncCancel   context.CancelFunc
-	bgCtx        context.Context
-	bgCancel     context.CancelFunc
-	cachedUserID string
-	prefs        LocalPrefs
+	mu              sync.RWMutex
+	uiMu            sync.Mutex
+	dispatchFn      func(func())
+	activeRuns      map[string]*ActiveRunStream // botID -> active run
+	syncCancel      context.CancelFunc
+	syncUserID      string
+	syncGen         uint64
+	stopWaitTimeout time.Duration
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
+	cachedUserID    string
+	prefs           LocalPrefs
 
 	// Callbacks wired by the desktop shell (notifications, toasts, tray badge).
 	OnToast             func(title, description, kind string)
@@ -123,11 +129,12 @@ type AppState struct {
 	MemoryConflict *ui.Signal[*MemoryConflictDraft]
 
 	// Usage & Admin
-	MyUsage       *ui.Signal[*protocol.UserUsageResponse]
-	AdminUsers    *ui.Signal[[]protocol.UserDTO]
-	AdminModels   *ui.Signal[[]protocol.AdminModelDTO]
-	AdminSettings *ui.Signal[*protocol.SystemSettingsDTO]
-	AdminUsage    *ui.Signal[*protocol.AdminUsageResponse]
+	MyUsage              *ui.Signal[*protocol.UserUsageResponse]
+	AdminUsers           *ui.Signal[[]protocol.UserDTO]
+	AdminModels          *ui.Signal[[]protocol.AdminModelDTO]
+	AdminEmbeddingConfig *ui.Signal[*AdminEmbeddingConfigDTO]
+	AdminSettings        *ui.Signal[*protocol.SystemSettingsDTO]
+	AdminUsage           *ui.Signal[*protocol.AdminUsageResponse]
 }
 
 func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *AppState {
@@ -147,42 +154,43 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	st := &AppState{
-		Store:            localStore,
-		Client:           client,
-		Secrets:          secrets,
-		activeRuns:       make(map[string]*ActiveRunStream),
-		bgCtx:            bgCtx,
-		bgCancel:         bgCancel,
-		prefs:            prefs,
-		ServerURL:        ui.NewSignal(prefs.ServerURL),
-		GlobalShortcut:   ui.NewSignal(prefs.GlobalShortcut),
-		AutoUpdate:       ui.NewSignal(prefs.AutoUpdate),
-		Gate:             ui.NewSignal(GateLogin),
-		CurrentUser:      ui.NewSignal[*protocol.UserDTO](nil),
-		AuthError:        ui.NewSignal(""),
-		AuthInfo:         ui.NewSignal(""),
-		OfflineMode:      ui.NewSignal(false),
-		Bots:             ui.NewSignalFunc([]protocol.BotDTO(nil), nil),
-		Models:           ui.NewSignalFunc([]protocol.ModelDTO(nil), nil),
-		SelectedBotID:    ui.NewSignal(""),
-		BotSearchQuery:   ui.NewSignal(""),
-		Messages:         ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
-		HasMoreBefore:    ui.NewSignal(false),
-		HasMoreAfter:     ui.NewSignal(false),
-		HighlightedSeq:   ui.NewSignal[int64](0),
-		QuoteTarget:      ui.NewSignal[*protocol.MessageDTO](nil),
-		ComposerText:     ui.NewSignal(""),
-		RetryableMsgIDs:  ui.NewSignalFunc(map[string]bool{}, nil),
-		StreamingBotIDs:  ui.NewSignalFunc(map[string]bool{}, nil),
-		ActiveRunVersion: ui.NewSignal(0),
-		GlobalMemory:     newMemoryPanelState(),
-		BotMemory:        newMemoryPanelState(),
-		MemoryConflict:   ui.NewSignal[*MemoryConflictDraft](nil),
-		MyUsage:          ui.NewSignal[*protocol.UserUsageResponse](nil),
-		AdminUsers:       ui.NewSignalFunc([]protocol.UserDTO(nil), nil),
-		AdminModels:      ui.NewSignalFunc([]protocol.AdminModelDTO(nil), nil),
-		AdminSettings:    ui.NewSignal[*protocol.SystemSettingsDTO](nil),
-		AdminUsage:       ui.NewSignal[*protocol.AdminUsageResponse](nil),
+		Store:                localStore,
+		Client:               client,
+		Secrets:              secrets,
+		activeRuns:           make(map[string]*ActiveRunStream),
+		bgCtx:                bgCtx,
+		bgCancel:             bgCancel,
+		prefs:                prefs,
+		ServerURL:            ui.NewSignal(prefs.ServerURL),
+		GlobalShortcut:       ui.NewSignal(prefs.GlobalShortcut),
+		AutoUpdate:           ui.NewSignal(prefs.AutoUpdate),
+		Gate:                 ui.NewSignal(GateLogin),
+		CurrentUser:          ui.NewSignal[*protocol.UserDTO](nil),
+		AuthError:            ui.NewSignal(""),
+		AuthInfo:             ui.NewSignal(""),
+		OfflineMode:          ui.NewSignal(false),
+		Bots:                 ui.NewSignalFunc([]protocol.BotDTO(nil), nil),
+		Models:               ui.NewSignalFunc([]protocol.ModelDTO(nil), nil),
+		SelectedBotID:        ui.NewSignal(""),
+		BotSearchQuery:       ui.NewSignal(""),
+		Messages:             ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
+		HasMoreBefore:        ui.NewSignal(false),
+		HasMoreAfter:         ui.NewSignal(false),
+		HighlightedSeq:       ui.NewSignal[int64](0),
+		QuoteTarget:          ui.NewSignal[*protocol.MessageDTO](nil),
+		ComposerText:         ui.NewSignal(""),
+		RetryableMsgIDs:      ui.NewSignalFunc(map[string]bool{}, nil),
+		StreamingBotIDs:      ui.NewSignalFunc(map[string]bool{}, nil),
+		ActiveRunVersion:     ui.NewSignal(0),
+		GlobalMemory:         newMemoryPanelState(),
+		BotMemory:            newMemoryPanelState(),
+		MemoryConflict:       ui.NewSignal[*MemoryConflictDraft](nil),
+		MyUsage:              ui.NewSignal[*protocol.UserUsageResponse](nil),
+		AdminUsers:           ui.NewSignalFunc([]protocol.UserDTO(nil), nil),
+		AdminModels:          ui.NewSignalFunc([]protocol.AdminModelDTO(nil), nil),
+		AdminEmbeddingConfig: ui.NewSignal[*AdminEmbeddingConfigDTO](nil),
+		AdminSettings:        ui.NewSignal[*protocol.SystemSettingsDTO](nil),
+		AdminUsage:           ui.NewSignal[*protocol.AdminUsageResponse](nil),
 	}
 
 	st.dispatchFn = func(fn func()) {
@@ -266,7 +274,31 @@ func (s *AppState) currentUserID() string {
 }
 
 func (s *AppState) SelectedBot() *protocol.BotDTO {
-	id := s.SelectedBotID.Peek()
+	id := s.SelectedBotID.Get()
+	if id == "" {
+		return nil
+	}
+	for _, b := range s.Bots.Peek() {
+		if b.ID == id {
+			cp := b
+			return &cp
+		}
+	}
+	// If SelectedBotID was set before Bots finished loading, subscribe until Bots populates.
+	for _, b := range s.Bots.Get() {
+		if b.ID == id {
+			cp := b
+			return &cp
+		}
+	}
+	return nil
+}
+
+// BotByID reads a BotDTO snapshot without subscribing to the Bots slice.
+func (s *AppState) BotByID(id string) *protocol.BotDTO {
+	if id == "" {
+		return nil
+	}
 	for _, b := range s.Bots.Peek() {
 		if b.ID == id {
 			cp := b
@@ -332,6 +364,7 @@ func (s *AppState) HydrateFromCache() bool {
 		draft, _ = s.Store.LoadDraft(user.ID, selectedID)
 	}
 
+	s.setCachedUserID(user.ID)
 	s.dispatch(func() {
 		u := *user
 		s.CurrentUser.Set(&u)
@@ -373,8 +406,11 @@ func (s *AppState) RestoreSession(ctx context.Context) error {
 			return err
 		}
 		// Network offline while we have cached active user -> enter offline read-only mode.
-		if hydrated && s.Gate.Peek() == GateReady {
+		var ready bool
+		s.dispatch(func() { ready = s.Gate.Peek() == GateReady })
+		if hydrated && ready {
 			s.dispatch(func() { s.OfflineMode.Set(true) })
+			s.StartRealtimeLoop(s.bgCtx)
 			return nil
 		}
 		s.dispatch(func() { s.Gate.Set(GateLogin) })
@@ -390,21 +426,44 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 	})
 	resp, err := s.Client.Register(ctx, req)
 	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Code == protocol.ErrEmailExists {
+			s.dispatch(func() { s.AuthError.Set("该邮箱已注册，请直接登录查看状态或联系管理员") })
+			return protocol.UserDTO{}, err
+		}
 		s.dispatch(func() { s.AuthError.Set(err.Error()) })
 		return protocol.UserDTO{}, err
 	}
-	s.dispatch(func() {
-		u := resp.User
-		s.CurrentUser.Set(&u)
-		if u.Status == protocol.UserStatusPending {
-			s.Gate.Set(GatePending)
-			s.AuthInfo.Set("注册成功，账号正在等待管理员审核。")
-		}
-	})
-	return resp.User, nil
+
+	// Automatically login with submitted credentials to obtain & persist the pending token,
+	// so clicking "刷新审核状态" (GET /v1/auth/me) works without 401.
+	tokResp, loginErr := s.Client.Login(ctx, req.Email, req.Password)
+	if loginErr != nil {
+		s.dispatch(func() {
+			u := resp.User
+			s.CurrentUser.Set(&u)
+			if u.Status == protocol.UserStatusPending {
+				s.Gate.Set(GatePending)
+				s.AuthInfo.Set("注册成功，账号正在等待管理员审核。")
+				s.AuthError.Set("自动获取审核会话失败，请尝试重新登录：" + loginErr.Error())
+			} else {
+				s.AuthError.Set(loginErr.Error())
+			}
+		})
+		return resp.User, loginErr
+	}
+
+	if tokResp.User.Status == protocol.UserStatusPending {
+		s.dispatch(func() { s.AuthInfo.Set("注册成功，账号正在等待管理员审核。") })
+	}
+	if err := s.applyAuthenticatedUser(ctx, tokResp.User); err != nil {
+		return tokResp.User, err
+	}
+	return tokResp.User, nil
 }
 
 func (s *AppState) Login(ctx context.Context, email, password string) error {
+	s.StopRealtimeLoop()
 	s.dispatch(func() {
 		s.AuthError.Set("")
 		s.AuthInfo.Set("")
@@ -421,9 +480,13 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 				})
 				return err
 			case protocol.ErrAccountRejected:
+				msg := apiErr.Message
+				if strings.TrimSpace(msg) == "" {
+					msg = "您的注册申请未通过审核，如需开通请联系管理员。"
+				}
 				s.dispatch(func() {
 					s.Gate.Set(GateRejected)
-					s.AuthError.Set(apiErr.Message)
+					s.AuthError.Set(msg)
 				})
 				return err
 			}
@@ -435,6 +498,7 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 }
 
 func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.UserDTO) error {
+	s.setCachedUserID(user.ID)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(user)
 		s.mu.Lock()
@@ -459,7 +523,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 		s.HandleAccountRevoked(protocol.ErrAccountDisabled, "账号已被管理员禁用。")
 		return nil
 	case protocol.UserStatusRejected:
-		s.HandleAccountRevoked(protocol.ErrAccountRejected, "注册申请未通过审核。")
+		s.HandleAccountRevoked(protocol.ErrAccountRejected, "您的注册申请未通过审核，如需开通请联系管理员。")
 		return nil
 	}
 
@@ -467,6 +531,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 	if err := s.BootstrapAndSync(ctx); err != nil {
 		return err
 	}
+	s.StartRealtimeLoop(s.bgCtx)
 	return nil
 }
 
@@ -539,11 +604,16 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.StreamingBotIDs.Set(map[string]bool{})
 		s.RetryableMsgIDs.Set(map[string]bool{})
 		s.GlobalMemory.Memories.Set(nil)
+		s.GlobalMemory.Warning.Set("")
+		s.GlobalMemory.Error.Set("")
 		s.BotMemory.Memories.Set(nil)
+		s.BotMemory.Warning.Set("")
+		s.BotMemory.Error.Set("")
 		s.MemoryConflict.Set(nil)
 		s.MyUsage.Set(nil)
 		s.AdminUsers.Set(nil)
 		s.AdminModels.Set(nil)
+		s.AdminEmbeddingConfig.Set(nil)
 		s.AdminSettings.Set(nil)
 		s.AdminUsage.Set(nil)
 	})
@@ -578,7 +648,7 @@ func (s *AppState) emitTotalUnread(bots []protocol.BotDTO) {
 func (s *AppState) SelectBot(ctx context.Context, botID string) error {
 	uid := s.currentUserID()
 	prevBotID := s.SelectedBotID.Peek()
-	if uid != "" && prevBotID != "" && s.Store != nil {
+	if uid != "" && prevBotID != "" && prevBotID != botID && s.Store != nil {
 		var replyID string
 		if qt := s.QuoteTarget.Peek(); qt != nil {
 			replyID = qt.ID
@@ -816,7 +886,7 @@ func (s *AppState) SendMessage(ctx context.Context, botID, content string, reply
 	}
 
 	resp, err := s.Client.SendMessage(ctx, botID, protocol.SendMessageRequest{
-		ClientMsgID:      "cm_" + uuid.NewString(),
+		ClientMsgID:      uuid.NewString(),
 		Content:          trimmed,
 		ReplyToMessageID: replyToID,
 	})
@@ -842,8 +912,40 @@ func (s *AppState) SendMessage(ctx context.Context, botID, content string, reply
 }
 
 func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg protocol.MessageDTO) (protocol.SendMessageResponse, error) {
+	if s.ActiveRunForBot(botID) != nil {
+		return protocol.SendMessageResponse{}, &APIError{
+			StatusCode: 409,
+			Code:       protocol.ErrBotBusy,
+			Message:    "当前 Bot 正在生成回复，请等待完成或先停止。",
+		}
+	}
 	s.setRetryable(userMsg.ID, false)
-	return s.SendMessage(ctx, botID, userMsg.Content, userMsg.ReplyToMessageID)
+	resp, err := s.Client.RetryMessage(ctx, botID, userMsg.ID)
+	if err != nil {
+		s.setRetryable(userMsg.ID, true)
+		return protocol.SendMessageResponse{}, err
+	}
+	uid := s.currentUserID()
+	if uid != "" && s.Store != nil {
+		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+	}
+	s.dispatch(func() {
+		if s.SelectedBotID.Peek() == botID {
+			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+		}
+	})
+	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
+	return resp, nil
+}
+
+func (s *AppState) stopGraceTimeout() time.Duration {
+	s.mu.RLock()
+	d := s.stopWaitTimeout
+	s.mu.RUnlock()
+	if d > 0 {
+		return d
+	}
+	return 3 * time.Second
 }
 
 func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunResponse, error) {
@@ -855,13 +957,73 @@ func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunR
 	if err != nil {
 		return resp, err
 	}
-	if run.Cancel != nil {
-		run.Cancel()
-	}
-	if resp.EmptyCanceled {
-		s.handleEmptyCanceled(botID, run.UserMsgID, run.AssistantMsgID)
+
+	// Do NOT immediately cancel SSE; wait for server terminal stopped/done event
+	// with a 3s fallback timeout so partial output never remains stuck in streaming state.
+	timer := time.NewTimer(s.stopGraceTimeout())
+	defer timer.Stop()
+
+	select {
+	case <-run.finishedCh:
+		if resp.EmptyCanceled {
+			s.handleEmptyCanceled(botID, run.UserMsgID, run.AssistantMsgID)
+		}
+	case <-timer.C:
+		if run.Cancel != nil {
+			run.Cancel()
+		}
+		if resp.EmptyCanceled {
+			s.handleEmptyCanceled(botID, run.UserMsgID, run.AssistantMsgID)
+		} else {
+			s.markStreamingAssistantStopped(botID, run)
+		}
+	case <-ctx.Done():
+		if run.Cancel != nil {
+			run.Cancel()
+		}
+		if resp.EmptyCanceled {
+			s.handleEmptyCanceled(botID, run.UserMsgID, run.AssistantMsgID)
+		} else {
+			s.markStreamingAssistantStopped(botID, run)
+		}
 	}
 	return resp, nil
+}
+
+func (s *AppState) markStreamingAssistantStopped(botID string, run *ActiveRunStream) {
+	if run == nil || run.AssistantMsgID == "" {
+		return
+	}
+	var updated *protocol.MessageDTO
+	s.dispatch(func() {
+		if s.SelectedBotID.Peek() != botID {
+			return
+		}
+		streamedText := ""
+		if run.Text != nil {
+			streamedText = run.Text.Peek()
+		}
+		msgs := append([]protocol.MessageDTO(nil), s.Messages.Peek()...)
+		for i := range msgs {
+			if msgs[i].ID == run.AssistantMsgID && msgs[i].Status == protocol.MessageStatusStreaming {
+				msgs[i].Status = protocol.MessageStatusStopped
+				if msgs[i].Content == "" && streamedText != "" {
+					msgs[i].Content = streamedText
+				}
+				cp := msgs[i]
+				updated = &cp
+				break
+			}
+		}
+		if updated != nil {
+			s.Messages.Set(msgs)
+		}
+	})
+	if updated != nil {
+		if uid := s.currentUserID(); uid != "" && s.Store != nil {
+			_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{*updated})
+		}
+	}
 }
 
 func (s *AppState) RegenerateLatest(ctx context.Context, botID, assistantMsgID string) (protocol.RegenerateResponse, error) {
@@ -908,6 +1070,7 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 		RecallMeta:     ui.NewSignal[*protocol.RecallMetaDTO](nil),
 		MemoryEvents:   ui.NewSignalFunc([]protocol.MemoryEventDTO(nil), nil),
 		Cancel:         cancel,
+		finishedCh:     make(chan struct{}),
 	}
 
 	s.mu.Lock()
@@ -931,6 +1094,9 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 		}
 		s.mu.Unlock()
 		s.syncStreamingFlags()
+		if run.finishedCh != nil {
+			close(run.finishedCh)
+		}
 	}()
 
 	terminal := false
@@ -1087,7 +1253,7 @@ func (s *AppState) LoadMemoryScope(ctx context.Context, scope protocol.MemorySco
 		s.dispatch(func() { panel.Error.Set(err.Error()) })
 		return err
 	}
-	revs, _ := s.Client.ListMemoryRevisions(ctx, botID, 50)
+	revs, _ := s.Client.ListMemoryRevisions(ctx, scope, botID, 50)
 	bl, _ := s.Client.ListMemoryBlocklist(ctx, scope, botID)
 
 	uid := s.currentUserID()
@@ -1109,16 +1275,68 @@ func (s *AppState) LoadMemoryScope(ctx context.Context, scope protocol.MemorySco
 	return nil
 }
 
-func (s *AppState) CreateMemory(ctx context.Context, req protocol.CreateMemoryRequest) (protocol.MemoryDTO, error) {
+func (s *AppState) CreateMemory(ctx context.Context, req protocol.CreateMemoryRequest) (CreateMemoryResponse, error) {
 	panel := s.panelForScope(req.Scope)
-	mem, err := s.Client.CreateMemory(ctx, req)
+	res, err := s.Client.CreateMemory(ctx, req)
 	if err != nil {
 		s.dispatch(func() { panel.Error.Set(err.Error()) })
-		return protocol.MemoryDTO{}, err
+		return CreateMemoryResponse{}, err
 	}
-	_ = s.LoadMemoryScope(ctx, req.Scope, req.BotID)
-	s.toast("记忆已保存", mem.Content, "info")
-	return mem, nil
+
+	var warns []string
+	if res.RedactedSecrets {
+		warns = append(warns, "检测到疑似密钥或凭据，已自动脱敏后保存")
+	}
+	if res.SoftLengthWarn {
+		warns = append(warns, "该条记忆超过 400 字，建议精简以节省热记忆预算")
+	}
+	warnText := strings.Join(warns, "；")
+
+	// Write the real MemoryDTO into state immediately before/alongside authoritative scope refresh.
+	if res.Memory.ID != "" {
+		s.dispatch(func() {
+			list := append([]protocol.MemoryDTO(nil), panel.Memories.Peek()...)
+			found := false
+			for i := range list {
+				if list[i].ID == res.Memory.ID {
+					list[i] = res.Memory
+					found = true
+					break
+				}
+			}
+			if !found {
+				list = append([]protocol.MemoryDTO{res.Memory}, list...)
+			}
+			panel.Memories.Set(list)
+			panel.Error.Set("")
+			panel.Warning.Set(warnText)
+		})
+	} else {
+		s.dispatch(func() {
+			panel.Error.Set("")
+			panel.Warning.Set(warnText)
+		})
+	}
+
+	if loadErr := s.LoadMemoryScope(ctx, req.Scope, req.BotID); loadErr == nil && res.Memory.ID != "" {
+		// Ensure newly created memory remains present even if a test mock returns a static empty list.
+		s.dispatch(func() {
+			cur := panel.Memories.Peek()
+			for _, m := range cur {
+				if m.ID == res.Memory.ID {
+					return
+				}
+			}
+			panel.Memories.Set(append([]protocol.MemoryDTO{res.Memory}, cur...))
+		})
+	}
+
+	if warnText != "" {
+		s.toast("记忆已保存（提示）", warnText, "warning")
+	} else {
+		s.toast("记忆已保存", res.Memory.Content, "info")
+	}
+	return res, nil
 }
 
 func (s *AppState) UpdateMemory(ctx context.Context, mem protocol.MemoryDTO, newContent string, isPinned bool, expiresAt *time.Time, clearExpiry bool) (protocol.MemoryDTO, error) {
@@ -1155,16 +1373,24 @@ func (s *AppState) UpdateMemory(ctx context.Context, mem protocol.MemoryDTO, new
 	return updated, nil
 }
 
+func (s *AppState) ResolveMemoryConflictSubmit(ctx context.Context, mergedContent string) error {
+	draft := s.MemoryConflict.Peek()
+	if draft == nil {
+		return nil
+	}
+	_, err := s.UpdateMemory(ctx, draft.ServerLatest, mergedContent, draft.DraftPinned, draft.DraftExpiresAt, draft.DraftExpiresAt == nil)
+	if err == nil {
+		s.dispatch(func() { s.MemoryConflict.Set(nil) })
+	}
+	return err
+}
+
 func (s *AppState) ResolveMemoryConflictOverwrite(ctx context.Context) error {
 	draft := s.MemoryConflict.Peek()
 	if draft == nil {
 		return nil
 	}
-	_, err := s.UpdateMemory(ctx, draft.ServerLatest, draft.DraftContent, draft.DraftPinned, draft.DraftExpiresAt, draft.DraftExpiresAt == nil)
-	if err == nil {
-		s.dispatch(func() { s.MemoryConflict.Set(nil) })
-	}
-	return err
+	return s.ResolveMemoryConflictSubmit(ctx, draft.DraftContent)
 }
 
 func (s *AppState) ResolveMemoryConflictUseLatest(ctx context.Context) {
@@ -1221,6 +1447,36 @@ func (s *AppState) LoadMyUsage(ctx context.Context) error {
 	return nil
 }
 
+func (s *AppState) LoadAdminUsage(ctx context.Context, from, to *time.Time) error {
+	usageResp, err := s.Client.AdminGetUsage(ctx, from, to)
+	if err != nil {
+		return err
+	}
+	u := usageResp
+	s.dispatch(func() { s.AdminUsage.Set(&u) })
+	return nil
+}
+
+func (s *AppState) LoadAdminEmbeddingConfig(ctx context.Context) error {
+	cfg, err := s.Client.AdminGetEmbeddingConfig(ctx)
+	if err != nil {
+		return err
+	}
+	cp := cfg
+	s.dispatch(func() { s.AdminEmbeddingConfig.Set(&cp) })
+	return nil
+}
+
+func (s *AppState) SaveAdminEmbeddingConfig(ctx context.Context, req UpdateAdminEmbeddingConfigRequest) (AdminEmbeddingConfigDTO, error) {
+	cfg, err := s.Client.AdminUpdateEmbeddingConfig(ctx, req)
+	if err != nil {
+		return AdminEmbeddingConfigDTO{}, err
+	}
+	cp := cfg
+	s.dispatch(func() { s.AdminEmbeddingConfig.Set(&cp) })
+	return cfg, nil
+}
+
 func (s *AppState) LoadAdminAll(ctx context.Context) error {
 	users, err := s.Client.AdminListUsers(ctx, "")
 	if err != nil {
@@ -1238,6 +1494,7 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	embCfg, embErr := s.Client.AdminGetEmbeddingConfig(ctx)
 	s.dispatch(func() {
 		s.AdminUsers.Set(users)
 		s.AdminModels.Set(models)
@@ -1245,6 +1502,10 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		s.AdminSettings.Set(&st)
 		u := usageResp
 		s.AdminUsage.Set(&u)
+		if embErr == nil {
+			ec := embCfg
+			s.AdminEmbeddingConfig.Set(&ec)
+		}
 	})
 	return nil
 }

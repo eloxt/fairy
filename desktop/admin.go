@@ -5,13 +5,17 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/chart"
 
+	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
+
+const embeddingSwitchWarningText = "切换向量模型可能影响已有历史记忆与对话的向量检索匹配度"
 
 func renderAdminView(sh *ShellUI) {
 	// Double RBAC guard inside the view itself
@@ -183,8 +187,18 @@ func renderAdminUsersTab(sh *ShellUI) {
 										}()
 									})
 								}
-							case protocol.UserStatusDisabled, protocol.UserStatusRejected:
+							case protocol.UserStatusDisabled:
 								ui.PrimaryButton("恢复启用").OnClick(func() {
+									go func() {
+										if _, err := sh.App.Client.AdminRestoreUser(context.Background(), usr.ID); err != nil {
+											sh.App.RunOnUI(func() { actionErr.Set(err.Error()) })
+											return
+										}
+										refreshUsers()
+									}()
+								})
+							case protocol.UserStatusRejected:
+								ui.PrimaryButton("恢复通过").OnClick(func() {
 									go func() {
 										if _, err := sh.App.Client.AdminRestoreUser(context.Background(), usr.ID); err != nil {
 											sh.App.RunOnUI(func() { actionErr.Set(err.Error()) })
@@ -203,6 +217,7 @@ func renderAdminUsersTab(sh *ShellUI) {
 }
 
 func renderAdminModelsTab(sh *ShellUI) {
+	// --- Section 1: Chat Models state ---
 	addOpen := ui.NewSignal(false)
 	provider := ui.NewSignal(string(protocol.ProviderAnthropic))
 	providerModelID := ui.NewSignal("")
@@ -215,94 +230,345 @@ func renderAdminModelsTab(sh *ShellUI) {
 	pCW := ui.NewSignal("3750000")
 	pCR := ui.NewSignal("300000")
 	pOut := ui.NewSignal("15000000")
+	supportsTools := ui.NewSignal(true)
+	supportsCaching := ui.NewSignal(true)
 	isDefault := ui.NewSignal(false)
 	isEnabled := ui.NewSignal(true)
+	addErr := ui.NewSignal("")
+
+	editOpen := ui.NewSignal(false)
+	editingID := ui.NewSignal("")
+	editDisplayName := ui.NewSignal("")
+	editProviderModelID := ui.NewSignal("")
+	editAPIKeyRef := ui.NewSignal("")
+	editBaseURL := ui.NewSignal("")
+	editCtxWindow := ui.NewSignal("200000")
+	editMaxOut := ui.NewSignal("4096")
+	editPIn := ui.NewSignal("0")
+	editPCW := ui.NewSignal("0")
+	editPCR := ui.NewSignal("0")
+	editPOut := ui.NewSignal("0")
+	editSupportsTools := ui.NewSignal(true)
+	editSupportsCaching := ui.NewSignal(true)
+	editIsDefault := ui.NewSignal(false)
+	editIsEnabled := ui.NewSignal(true)
+	editErr := ui.NewSignal("")
+
 	errMsg := ui.NewSignal("")
 
-	ui.Column().Style(s.Width(s.Fill), s.MaxWidth(920), s.Gap(12), s.Padding(8, 0)).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			sectionTitle("平台 LLM 模型与 4 维微美元定价 (per 1M tokens)")
-			ui.PrimaryButton("+ 添加模型").OnClick(func() { addOpen.Set(true) })
-		})
+	// --- Section 2: Global Embedding Config state ---
+	embProvider := ui.NewSignal(string(protocol.ProviderOpenAICompat))
+	embBaseURL := ui.NewSignal("")
+	embModelID := ui.NewSignal("")
+	embDisplayName := ui.NewSignal("")
+	embAPIKey := ui.NewSignal("")
+	embDimensions := ui.NewSignal("1536")
+	embPriceInput := ui.NewSignal("130000")
+	embEnabled := ui.NewSignal(false)
+	embErr := ui.NewSignal("")
+	embSavedNote := ui.NewSignal("")
+	embSwitchConfirmOpen := ui.NewSignal(false)
 
-		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
-			ui.Text(errMsg).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
-		})
+	applyEmbeddingConfig := func(cfg *model.AdminEmbeddingConfigDTO) {
+		if cfg == nil {
+			return
+		}
+		if strings.TrimSpace(cfg.Provider) != "" {
+			embProvider.Set(cfg.Provider)
+		}
+		embBaseURL.Set(cfg.BaseURL)
+		embModelID.Set(cfg.ProviderModelID)
+		embDisplayName.Set(cfg.DisplayName)
+		embAPIKey.Set("")
+		if cfg.Dimensions > 0 {
+			embDimensions.Set(strconv.Itoa(cfg.Dimensions))
+		}
+		embPriceInput.Set(strconv.FormatInt(cfg.PriceInputMicros, 10))
+		embEnabled.Set(cfg.Enabled)
+	}
+	applyEmbeddingConfig(sh.App.AdminEmbeddingConfig.Peek())
+	ui.Watch(func() *model.AdminEmbeddingConfigDTO { return sh.App.AdminEmbeddingConfig.Get() }, func(cfg, _ *model.AdminEmbeddingConfigDTO) {
+		applyEmbeddingConfig(cfg)
+	})
 
-		ui.Dynamic(func() {
-			models := sh.App.AdminModels.Get()
-			if len(models) == 0 {
-				ui.Text("尚未配置平台模型").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-				return
-			}
-			ui.Column().Style(s.Gap(8)).Children(func() {
-				for _, item := range models {
-					m := item
-					ui.Row().Style(cardStyle(), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-						ui.Column().Style(s.Gap(4), s.Grow(1)).Children(func() {
-							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-								ui.Text(m.DisplayName).Style(s.FontSize(14), s.FontWeight(s.Bold))
-								ui.Badge(string(m.Provider))
-								ui.Text(m.ProviderModelID).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-								if m.IsDefault {
-									ui.Badge("默认模型").Style(s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText))
-								}
-								if !m.IsEnabled {
-									ui.Badge("已禁用").Style(s.Background(s.Palette.Danger), s.TextColor(s.Palette.AccentText))
-								}
+	isEmbeddingSwitched := func(readReactive bool) bool {
+		var orig *model.AdminEmbeddingConfigDTO
+		var curProv, curMod string
+		if readReactive {
+			orig = sh.App.AdminEmbeddingConfig.Get()
+			curProv = strings.TrimSpace(embProvider.Get())
+			curMod = strings.TrimSpace(embModelID.Get())
+		} else {
+			orig = sh.App.AdminEmbeddingConfig.Peek()
+			curProv = strings.TrimSpace(embProvider.Peek())
+			curMod = strings.TrimSpace(embModelID.Peek())
+		}
+		if orig == nil {
+			return false
+		}
+		origProv := strings.TrimSpace(orig.Provider)
+		origMod := strings.TrimSpace(orig.ProviderModelID)
+		if origProv == "" && origMod == "" {
+			return false
+		}
+		return (origProv != "" && curProv != origProv) || (origMod != "" && curMod != origMod)
+	}
+
+	commitEmbeddingSave := func(wasSwitched bool) {
+		dims, _ := strconv.Atoi(strings.TrimSpace(embDimensions.Peek()))
+		priceIn, _ := strconv.ParseInt(strings.TrimSpace(embPriceInput.Peek()), 10, 64)
+		req := model.UpdateAdminEmbeddingConfigRequest{
+			Provider:         strings.TrimSpace(embProvider.Peek()),
+			BaseURL:          strings.TrimSpace(embBaseURL.Peek()),
+			ProviderModelID:  strings.TrimSpace(embModelID.Peek()),
+			DisplayName:      strings.TrimSpace(embDisplayName.Peek()),
+			APIKey:           strings.TrimSpace(embAPIKey.Peek()),
+			Dimensions:       dims,
+			PriceInputMicros: priceIn,
+			Enabled:          embEnabled.Peek(),
+		}
+		embErr.Set("")
+		embSavedNote.Set("")
+		go func() {
+			_, err := sh.App.SaveAdminEmbeddingConfig(context.Background(), req)
+			sh.App.RunOnUI(func() {
+				if err != nil {
+					embErr.Set("保存失败：" + err.Error())
+					return
+				}
+				embAPIKey.Set("")
+				if wasSwitched {
+					embSavedNote.Set("向量检索模型配置已更新（提示：" + embeddingSwitchWarningText + "）")
+				} else {
+					embSavedNote.Set("向量检索模型配置已保存")
+				}
+			})
+		}()
+	}
+
+	ui.Column().Style(s.Width(s.Fill), s.MaxWidth(920), s.Gap(16), s.Padding(8, 0)).Children(func() {
+		// ===== Section 1: Chat Models List (strictly excludes Embedding) =====
+		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				sectionTitle("① 对话模型列表（4 维微美元定价 per 1M tokens）")
+				ui.PrimaryButton("+ 添加模型").OnClick(func() {
+					addErr.Set("")
+					addOpen.Set(true)
+				})
+			})
+
+			ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+				ui.Box().Style(subtleBannerStyle(s.Palette.Danger)).Children(func() {
+					ui.Text(errMsg).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+				})
+			})
+
+			ui.Dynamic(func() {
+				rawModels := sh.App.AdminModels.Get()
+				var models []protocol.AdminModelDTO
+				for _, m := range rawModels {
+					if m.Provider == protocol.ProviderEmbedding {
+						continue
+					}
+					models = append(models, m)
+				}
+				if len(models) == 0 {
+					ui.Text("尚未配置对话模型").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+					return
+				}
+				ui.Column().Style(s.Gap(8)).Children(func() {
+					for _, item := range models {
+						m := item
+						ui.Row().Style(cardStyle(), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+							ui.Column().Style(s.Gap(4), s.Grow(1)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+									ui.Text(m.DisplayName).Style(s.FontSize(14), s.FontWeight(s.Bold))
+									ui.Badge(string(m.Provider))
+									ui.Text(m.ProviderModelID).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									if m.IsDefault {
+										ui.Badge("默认模型").Style(s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText))
+									}
+									if !m.IsEnabled {
+										ui.Badge("已禁用").Style(s.Background(s.Palette.Danger), s.TextColor(s.Palette.AccentText))
+									}
+									if m.SupportsTools {
+										ui.Badge("Tools")
+									}
+									if m.SupportsCaching {
+										ui.Badge("Cache")
+									}
+								})
+								ui.Textf("4D 单价 (micro-USD/1M): In=%d · CacheWrite=%d · CacheRead=%d · Out=%d · KeyRef=%s",
+									m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros, m.APIKeyRef).Style(
+									s.FontSize(11), s.TextColor(s.Palette.TextMuted),
+								)
 							})
-							ui.Textf("4D 单价 (micro-USD/1M): In=%d · CacheWrite=%d · CacheRead=%d · Out=%d · KeyRef=%s",
-								m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros, m.APIKeyRef).Style(
-								s.FontSize(11), s.TextColor(s.Palette.TextMuted),
-							)
-						})
 
-						ui.Row().Style(s.Gap(6)).Children(func() {
-							if !m.IsDefault {
-								ui.Button("设为默认").OnClick(func() {
-									t := true
+							ui.Row().Style(s.Gap(6)).Children(func() {
+								ui.Button("编辑").OnClick(func() {
+									editingID.Set(m.ID)
+									editDisplayName.Set(m.DisplayName)
+									editProviderModelID.Set(m.ProviderModelID)
+									editAPIKeyRef.Set(m.APIKeyRef)
+									if m.BaseURL != nil {
+										editBaseURL.Set(*m.BaseURL)
+									} else {
+										editBaseURL.Set("")
+									}
+									editCtxWindow.Set(strconv.Itoa(m.ContextWindow))
+									editMaxOut.Set(strconv.Itoa(m.MaxOutputTokens))
+									editPIn.Set(strconv.FormatInt(m.PriceInputMicros, 10))
+									editPCW.Set(strconv.FormatInt(m.PriceCacheWriteMicros, 10))
+									editPCR.Set(strconv.FormatInt(m.PriceCacheReadMicros, 10))
+									editPOut.Set(strconv.FormatInt(m.PriceOutputMicros, 10))
+									editSupportsTools.Set(m.SupportsTools)
+									editSupportsCaching.Set(m.SupportsCaching)
+									editIsDefault.Set(m.IsDefault)
+									editIsEnabled.Set(m.IsEnabled)
+									editErr.Set("")
+									editOpen.Set(true)
+								})
+								if !m.IsDefault {
+									ui.Button("设为默认").OnClick(func() {
+										t := true
+										go func() {
+											if _, err := sh.App.Client.AdminUpdateModel(context.Background(), m.ID, protocol.UpdateModelRequest{IsDefault: &t}); err != nil {
+												sh.App.RunOnUI(func() { errMsg.Set(err.Error()) })
+												return
+											}
+											_ = sh.App.LoadAdminAll(context.Background())
+										}()
+									})
+								}
+								toggleTxt := "禁用"
+								if !m.IsEnabled {
+									toggleTxt = "启用"
+								}
+								ui.Button(toggleTxt).OnClick(func() {
+									next := !m.IsEnabled
 									go func() {
-										if _, err := sh.App.Client.AdminUpdateModel(context.Background(), m.ID, protocol.UpdateModelRequest{IsDefault: &t}); err != nil {
+										if _, err := sh.App.Client.AdminUpdateModel(context.Background(), m.ID, protocol.UpdateModelRequest{IsEnabled: &next}); err != nil {
 											sh.App.RunOnUI(func() { errMsg.Set(err.Error()) })
 											return
 										}
 										_ = sh.App.LoadAdminAll(context.Background())
 									}()
 								})
-							}
-							toggleTxt := "禁用"
-							if !m.IsEnabled {
-								toggleTxt = "启用"
-							}
-							ui.Button(toggleTxt).OnClick(func() {
-								next := !m.IsEnabled
-								go func() {
-									if _, err := sh.App.Client.AdminUpdateModel(context.Background(), m.ID, protocol.UpdateModelRequest{IsEnabled: &next}); err != nil {
-										sh.App.RunOnUI(func() { errMsg.Set(err.Error()) })
-										return
-									}
-									_ = sh.App.LoadAdminAll(context.Background())
-								}()
-							})
-							ui.Button("删除").Style(s.TextColor(s.Palette.Danger)).OnClick(func() {
-								go func() {
-									if err := sh.App.Client.AdminDeleteModel(context.Background(), m.ID); err != nil {
-										sh.App.RunOnUI(func() { errMsg.Set(err.Error()) })
-										return
-									}
-									_ = sh.App.LoadAdminAll(context.Background())
-								}()
+								ui.Button("删除").Style(s.TextColor(s.Palette.Danger)).OnClick(func() {
+									go func() {
+										if err := sh.App.Client.AdminDeleteModel(context.Background(), m.ID); err != nil {
+											sh.App.RunOnUI(func() { errMsg.Set(err.Error()) })
+											return
+										}
+										_ = sh.App.LoadAdminAll(context.Background())
+									}()
+								})
 							})
 						})
-					})
-				}
+					}
+				})
+			})
+		})
+
+		ui.Divider()
+
+		// ===== Section 2: Global Embedding Model Config =====
+		ui.Column().Style(cardStyle(), s.Width(s.Fill), s.Gap(12)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				sectionTitle("② 全局向量检索模型（Embedding）")
+				ui.Toggle(embEnabled, "启用全局向量检索模型")
+			})
+			ui.Text("全局唯一向量模型，专用于历史对话与冷记忆的语义检索，不出现在对话模型列表中。").Style(
+				s.FontSize(12), s.TextColor(s.Palette.TextMuted),
+			)
+
+			ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+				ui.Text("服务商").Style(s.FontSize(12))
+				ui.Select(embProvider, []string{
+					string(protocol.ProviderOpenAICompat),
+					string(protocol.ProviderGemini),
+				}).Style(s.Grow(1))
+			})
+
+			ui.Row().Style(s.Gap(8)).Children(func() {
+				ui.TextInput(embModelID).Placeholder("例如：text-embedding-3-small / gemini-embedding-001").Label("向量模型名").Style(s.Grow(1))
+				ui.TextInput(embDisplayName).Placeholder("例如：OpenAI Embedding 3 Small").Label("展示名称").Style(s.Grow(1))
+			})
+
+			ui.TextInput(embBaseURL).Placeholder("例如：https://api.openai.com/v1").Label("Base URL")
+
+			ui.Column().Style(s.Gap(4)).Children(func() {
+				ui.TextInput(embAPIKey).Password(true).Placeholder("输入新 API Key（留空则保持原密钥不变）").Label("API Key")
+				ui.Dynamic(func() {
+					cfg := sh.App.AdminEmbeddingConfig.Get()
+					if cfg != nil && cfg.HasAPIKey {
+						masked := cfg.APIKeyMasked
+						if masked == "" {
+							masked = "已配置"
+						}
+						ui.Textf("当前已配置 API Key：%s（留空不修改原密钥）", masked).Style(
+							s.FontSize(11), s.TextColor(s.Palette.TextMuted),
+						)
+					} else {
+						ui.Text("当前尚未配置 API Key").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+					}
+				})
+			})
+
+			ui.Row().Style(s.Gap(8)).Children(func() {
+				ui.TextInput(embDimensions).Placeholder("1536").Label("向量维度 (Dimensions)").Style(s.Grow(1))
+				ui.TextInput(embPriceInput).Placeholder("130000").Label("Input 单价 (微美元 / 1M tokens)").Style(s.Grow(1))
+			})
+
+			// Live warning when admin changes existing provider or model name
+			ui.Show(func() bool { return isEmbeddingSwitched(true) }, func() {
+				ui.Box().Style(subtleBannerStyle(s.Palette.Warning)).Children(func() {
+					ui.Text("提示："+embeddingSwitchWarningText).Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
+				})
+			})
+
+			ui.Show(func() bool { return embErr.Get() != "" }, func() {
+				ui.Box().Style(subtleBannerStyle(s.Palette.Danger)).Children(func() {
+					ui.Text(embErr).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+				})
+			})
+
+			ui.Show(func() bool { return embSavedNote.Get() != "" }, func() {
+				ui.Box().Style(subtleBannerStyle(s.Palette.Success)).Children(func() {
+					ui.Text(embSavedNote).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+				})
+			})
+
+			ui.Row().Style(s.Justify(s.End), s.Gap(8)).Children(func() {
+				ui.PrimaryButton("保存向量模型配置").OnClick(func() {
+					if isEmbeddingSwitched(false) {
+						embSwitchConfirmOpen.Set(true)
+						return
+					}
+					commitEmbeddingSave(false)
+				})
 			})
 		})
 	})
 
+	// Confirm AlertDialog when switching an existing embedding provider/model
+	ui.AlertDialog(
+		embSwitchConfirmOpen,
+		"确认切换全局向量检索模型？",
+		embeddingSwitchWarningText+"。确认继续保存新配置吗？",
+		ui.AlertButton{Label: "取消"},
+		ui.AlertButton{
+			Label: "确认保存",
+			OnClick: func() {
+				commitEmbeddingSave(true)
+			},
+		},
+	)
+
+	// Add Chat Model Dialog
 	ui.Dialog(addOpen, func(el ui.Element) {
 		el.Style(s.Width(520), s.Padding(20), s.Gap(10))
-		ui.Text("添加平台模型").Style(s.FontSize(16), s.FontWeight(s.Bold))
+		ui.Text("添加对话模型").Style(s.FontSize(16), s.FontWeight(s.Bold))
 		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Text("Provider").Style(s.FontSize(12))
 			ui.Select(provider, []string{
@@ -327,9 +593,16 @@ func renderAdminModelsTab(sh *ShellUI) {
 			ui.TextInput(pCR).Label("CacheRead μ$/1M").Style(s.Grow(1))
 			ui.TextInput(pOut).Label("Output μ$/1M").Style(s.Grow(1))
 		})
-		ui.Row().Style(s.Gap(16)).Children(func() {
+		ui.Row().Style(s.Gap(16), s.Wrap(true)).Children(func() {
+			ui.Checkbox(supportsTools, "支持工具调用 (Tools)")
+			ui.Checkbox(supportsCaching, "支持缓存 (Caching)")
 			ui.Checkbox(isDefault, "设为默认模型")
 			ui.Checkbox(isEnabled, "立即启用")
+		})
+		ui.Show(func() bool { return addErr.Get() != "" }, func() {
+			ui.Box().Style(subtleBannerStyle(s.Palette.Danger)).Children(func() {
+				ui.Text(addErr).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+			})
 		})
 		ui.Row().Style(s.Justify(s.End), s.Gap(8), s.MarginTop(6)).Children(func() {
 			ui.Button("取消").OnClick(func() { addOpen.Set(false) })
@@ -350,8 +623,8 @@ func renderAdminModelsTab(sh *ShellUI) {
 					BaseURL:               bURL,
 					APIKeyRef:             strings.TrimSpace(apiKeyRef.Peek()),
 					DisplayName:           strings.TrimSpace(displayName.Peek()),
-					SupportsTools:         true,
-					SupportsCaching:       true,
+					SupportsTools:         supportsTools.Peek(),
+					SupportsCaching:       supportsCaching.Peek(),
 					ContextWindow:         cw,
 					MaxOutputTokens:       mo,
 					PriceInputMicros:      inM,
@@ -363,11 +636,98 @@ func renderAdminModelsTab(sh *ShellUI) {
 				}
 				go func() {
 					if _, err := sh.App.Client.AdminCreateModel(context.Background(), req); err != nil {
-						sh.App.RunOnUI(func() { errMsg.Set(err.Error()) })
+						sh.App.RunOnUI(func() { addErr.Set(err.Error()) })
 						return
 					}
 					_ = sh.App.LoadAdminAll(context.Background())
-					sh.App.RunOnUI(func() { addOpen.Set(false) })
+					sh.App.RunOnUI(func() {
+						addErr.Set("")
+						addOpen.Set(false)
+					})
+				}()
+			})
+		})
+	})
+
+	// Edit Existing Chat Model Dialog (PATCH /v1/admin/models/{id})
+	ui.Dialog(editOpen, func(el ui.Element) {
+		el.Style(s.Width(520), s.Padding(20), s.Gap(10))
+		ui.Text("编辑对话模型").Style(s.FontSize(16), s.FontWeight(s.Bold))
+		ui.TextInput(editDisplayName).Label("展示名称")
+		ui.TextInput(editProviderModelID).Label("Provider Model ID")
+		ui.TextInput(editAPIKeyRef).Label("API Key Ref")
+		ui.TextInput(editBaseURL).Placeholder("自定义 Base URL（选填）").Label("Base URL")
+		ui.Row().Style(s.Gap(8)).Children(func() {
+			ui.TextInput(editCtxWindow).Label("Context Window").Style(s.Grow(1))
+			ui.TextInput(editMaxOut).Label("Max Output").Style(s.Grow(1))
+		})
+		ui.Row().Style(s.Gap(8)).Children(func() {
+			ui.TextInput(editPIn).Label("Input μ$/1M").Style(s.Grow(1))
+			ui.TextInput(editPCW).Label("CacheWrite μ$/1M").Style(s.Grow(1))
+		})
+		ui.Row().Style(s.Gap(8)).Children(func() {
+			ui.TextInput(editPCR).Label("CacheRead μ$/1M").Style(s.Grow(1))
+			ui.TextInput(editPOut).Label("Output μ$/1M").Style(s.Grow(1))
+		})
+		ui.Row().Style(s.Gap(16), s.Wrap(true)).Children(func() {
+			ui.Checkbox(editSupportsTools, "支持工具调用 (Tools)")
+			ui.Checkbox(editSupportsCaching, "支持缓存 (Caching)")
+			ui.Checkbox(editIsDefault, "设为默认模型")
+			ui.Checkbox(editIsEnabled, "启用模型")
+		})
+		ui.Show(func() bool { return editErr.Get() != "" }, func() {
+			ui.Box().Style(subtleBannerStyle(s.Palette.Danger)).Children(func() {
+				ui.Text(editErr).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+			})
+		})
+		ui.Row().Style(s.Justify(s.End), s.Gap(8), s.MarginTop(6)).Children(func() {
+			ui.Button("取消").OnClick(func() { editOpen.Set(false) })
+			ui.PrimaryButton("保存模型修改").OnClick(func() {
+				mid := editingID.Peek()
+				if mid == "" {
+					return
+				}
+				dn := strings.TrimSpace(editDisplayName.Peek())
+				pmID := strings.TrimSpace(editProviderModelID.Peek())
+				akRef := strings.TrimSpace(editAPIKeyRef.Peek())
+				bURL := strings.TrimSpace(editBaseURL.Peek())
+				cw, _ := strconv.Atoi(strings.TrimSpace(editCtxWindow.Peek()))
+				mo, _ := strconv.Atoi(strings.TrimSpace(editMaxOut.Peek()))
+				inM, _ := strconv.ParseInt(strings.TrimSpace(editPIn.Peek()), 10, 64)
+				cwM, _ := strconv.ParseInt(strings.TrimSpace(editPCW.Peek()), 10, 64)
+				crM, _ := strconv.ParseInt(strings.TrimSpace(editPCR.Peek()), 10, 64)
+				outM, _ := strconv.ParseInt(strings.TrimSpace(editPOut.Peek()), 10, 64)
+				tools := editSupportsTools.Peek()
+				caching := editSupportsCaching.Peek()
+				def := editIsDefault.Peek()
+				en := editIsEnabled.Peek()
+
+				req := protocol.UpdateModelRequest{
+					DisplayName:           &dn,
+					ProviderModelID:       &pmID,
+					APIKeyRef:             &akRef,
+					BaseURL:               &bURL,
+					SupportsTools:         &tools,
+					SupportsCaching:       &caching,
+					ContextWindow:         &cw,
+					MaxOutputTokens:       &mo,
+					PriceInputMicros:      &inM,
+					PriceCacheWriteMicros: &cwM,
+					PriceCacheReadMicros:  &crM,
+					PriceOutputMicros:     &outM,
+					IsDefault:             &def,
+					IsEnabled:             &en,
+				}
+				go func() {
+					if _, err := sh.App.Client.AdminUpdateModel(context.Background(), mid, req); err != nil {
+						sh.App.RunOnUI(func() { editErr.Set(err.Error()) })
+						return
+					}
+					_ = sh.App.LoadAdminAll(context.Background())
+					sh.App.RunOnUI(func() {
+						editErr.Set("")
+						editOpen.Set(false)
+					})
 				}()
 			})
 		})
@@ -382,13 +742,17 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	softRatioSig := ui.NewSignal("0.2")
 	savedNote := ui.NewSignal("")
 
-	ui.Watch(func() *protocol.SystemSettingsDTO { return sh.App.AdminSettings.Get() }, func(cfg, _ *protocol.SystemSettingsDTO) {
+	applySettings := func(cfg *protocol.SystemSettingsDTO) {
 		if cfg == nil {
 			return
 		}
-		rateSig.Set(fmt.Sprintf("%.4f", cfg.USDToCNYRate))
+		if cfg.USDToCNYRate > 0 {
+			rateSig.Set(fmt.Sprintf("%.4f", cfg.USDToCNYRate))
+		}
 		if cfg.ExtractModelID != nil {
 			extractModelSig.Set(*cfg.ExtractModelID)
+		} else {
+			extractModelSig.Set("")
 		}
 		if cfg.MemoryBudget.HotMaxTokens > 0 {
 			hotTokensSig.Set(strconv.Itoa(cfg.MemoryBudget.HotMaxTokens))
@@ -399,6 +763,14 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		if cfg.MemoryBudget.SoftBufferRatio > 0 {
 			softRatioSig.Set(fmt.Sprintf("%.2f", cfg.MemoryBudget.SoftBufferRatio))
 		}
+	}
+
+	// Hydrate immediately on mount from already-loaded AdminSettings so re-entering the tab
+	// never resets fields back to default "7.2" and overwrites server config on save.
+	applySettings(sh.App.AdminSettings.Peek())
+
+	ui.Watch(func() *protocol.SystemSettingsDTO { return sh.App.AdminSettings.Get() }, func(cfg, _ *protocol.SystemSettingsDTO) {
+		applySettings(cfg)
 	})
 
 	ui.Column().Style(cardStyle(), s.MaxWidth(640), s.Gap(12), s.MarginTop(8)).Children(func() {
@@ -448,8 +820,85 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	})
 }
 
+func parseAdminUsageDateRange(fromStr, toStr string) (*time.Time, *time.Time, error) {
+	parseOne := func(raw string, endOfDay bool) (*time.Time, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil, nil
+		}
+		if t, err := time.Parse(time.RFC3339, raw); err == nil {
+			u := t.UTC()
+			return &u, nil
+		}
+		if t, err := time.Parse("2006-01-02", raw); err == nil {
+			if endOfDay {
+				t = t.Add(23*time.Hour + 59*time.Minute + 59*time.Second)
+			}
+			u := t.UTC()
+			return &u, nil
+		}
+		return nil, fmt.Errorf("日期格式无效，请使用 YYYY-MM-DD（例如 2026-01-01）")
+	}
+
+	fromTime, err := parseOne(fromStr, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	toTime, err := parseOne(toStr, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	if fromTime != nil && toTime != nil && fromTime.After(*toTime) {
+		return nil, nil, fmt.Errorf("开始日期不能晚于结束日期")
+	}
+	return fromTime, toTime, nil
+}
+
 func renderAdminUsageTab(sh *ShellUI) {
+	fromInput := ui.NewSignal("")
+	toInput := ui.NewSignal("")
+	filterErr := ui.NewSignal("")
+	loading := ui.NewSignal(false)
+
+	runQuery := func() {
+		fromTime, toTime, err := parseAdminUsageDateRange(fromInput.Peek(), toInput.Peek())
+		if err != nil {
+			filterErr.Set(err.Error())
+			return
+		}
+		filterErr.Set("")
+		loading.Set(true)
+		go func() {
+			err := sh.App.LoadAdminUsage(context.Background(), fromTime, toTime)
+			sh.App.RunOnUI(func() {
+				loading.Set(false)
+				if err != nil {
+					filterErr.Set("查询失败：" + err.Error())
+				}
+			})
+		}()
+	}
+
 	ui.Column().Style(s.Width(s.Fill), s.MaxWidth(960), s.Gap(14), s.Padding(8, 0)).Children(func() {
+		// Date Range Filter Bar (from / to)
+		ui.Column().Style(cardStyle(), s.Width(s.Fill), s.Gap(8)).Children(func() {
+			sectionTitle("按时间范围筛选全局费用")
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(10), s.Wrap(true)).Children(func() {
+				ui.TextInput(fromInput).Placeholder("YYYY-MM-DD（选填）").Label("开始日期 (from)").Style(s.Width(200))
+				ui.TextInput(toInput).Placeholder("YYYY-MM-DD（选填）").Label("结束日期 (to)").Style(s.Width(200))
+				ui.PrimaryButton("查询").Disabled(loading).OnClick(runQuery)
+				ui.Button("重置").Disabled(loading).OnClick(func() {
+					fromInput.Set("")
+					toInput.Set("")
+					filterErr.Set("")
+					runQuery()
+				})
+			})
+			ui.Show(func() bool { return filterErr.Get() != "" }, func() {
+				ui.Text(filterErr).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+			})
+		})
+
 		ui.Dynamic(func() {
 			au := sh.App.AdminUsage.Get()
 			if au == nil {

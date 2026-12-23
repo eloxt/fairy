@@ -255,7 +255,7 @@ func renderNewBotDialog(sh *ShellUI) {
 		modelNames := []string{"系统默认模型"}
 		nameToID := map[string]string{}
 		for _, m := range models {
-			if m.IsEnabled {
+			if m.IsEnabled && m.Provider != protocol.ProviderEmbedding {
 				modelNames = append(modelNames, m.DisplayName)
 				nameToID[m.DisplayName] = m.ID
 			}

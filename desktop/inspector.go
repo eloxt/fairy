@@ -13,6 +13,21 @@ import (
 func renderInspector(sh *ShellUI) {
 	deleteConfirmOpen := ui.NewSignal(false)
 
+	// Subscribe only to active bot ID presence so background unread refreshes on Bots
+	// never tear down active form edits or open memory dialogs.
+	activeBotID := ui.NewMemo(func() string {
+		id := sh.App.SelectedBotID.Get()
+		if id == "" {
+			return ""
+		}
+		for _, b := range sh.App.Bots.Get() {
+			if b.ID == id {
+				return b.ID
+			}
+		}
+		return ""
+	})
+
 	ui.ScrollView().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
@@ -21,7 +36,8 @@ func renderInspector(sh *ShellUI) {
 		s.BorderColor(s.Palette.Border),
 	).Children(func() {
 		ui.Dynamic(func() {
-			bot := sh.App.SelectedBot()
+			botID := activeBotID.Get()
+			bot := sh.App.BotByID(botID)
 			if bot == nil {
 				ui.Box().Style(s.Padding(16)).Children(func() {
 					ui.Text("未选择 Bot").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
@@ -29,7 +45,6 @@ func renderInspector(sh *ShellUI) {
 				return
 			}
 			b := *bot
-			models := sh.App.Models.Get()
 
 			nameSig := ui.NewSignal(b.Name)
 			avatarSig := ui.NewSignal(b.Avatar)
@@ -38,19 +53,14 @@ func renderInspector(sh *ShellUI) {
 			autoMemSig := ui.NewSignal(b.AutoMemoryEnabled)
 			pinnedSig := ui.NewSignal(b.IsPinned)
 
-			modelOptions := []string{"系统默认模型"}
-			nameToID := map[string]string{}
-			currentModelLabel := "系统默认模型"
-			for _, m := range models {
-				if m.IsEnabled {
-					modelOptions = append(modelOptions, m.DisplayName)
-					nameToID[m.DisplayName] = m.ID
-					if b.ModelID != nil && *b.ModelID == m.ID {
-						currentModelLabel = m.DisplayName
-					}
+			initialModelLabel := "系统默认模型"
+			for _, m := range sh.App.Models.Peek() {
+				if m.IsEnabled && m.Provider != protocol.ProviderEmbedding && b.ModelID != nil && *b.ModelID == m.ID {
+					initialModelLabel = m.DisplayName
+					break
 				}
 			}
-			selectedModelSig := ui.NewSignal(currentModelLabel)
+			selectedModelSig := ui.NewSignal(initialModelLabel)
 			saving := ui.NewSignal(false)
 			saveNote := ui.NewSignal("")
 
@@ -67,7 +77,15 @@ func renderInspector(sh *ShellUI) {
 
 					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 						ui.Text("模型").Style(s.FontSize(12))
-						ui.Select(selectedModelSig, modelOptions).Style(s.Grow(1))
+						ui.Dynamic(func() {
+							modelOptions := []string{"系统默认模型"}
+							for _, m := range sh.App.Models.Get() {
+								if m.IsEnabled && m.Provider != protocol.ProviderEmbedding {
+									modelOptions = append(modelOptions, m.DisplayName)
+								}
+							}
+							ui.Select(selectedModelSig, modelOptions).Style(s.Grow(1))
+						})
 					})
 
 					ui.Toggle(autoMemSig, "开启自动记忆提取")
@@ -97,8 +115,16 @@ func renderInspector(sh *ShellUI) {
 								AutoMemoryEnabled: &auto,
 								IsPinned:          &pin,
 							}
-							if id, ok := nameToID[selectedModelSig.Peek()]; ok {
-								req.ModelID = &id
+							selLabel := selectedModelSig.Peek()
+							var matchedID string
+							for _, m := range sh.App.Models.Peek() {
+								if m.IsEnabled && m.Provider != protocol.ProviderEmbedding && m.DisplayName == selLabel {
+									matchedID = m.ID
+									break
+								}
+							}
+							if matchedID != "" {
+								req.ModelID = &matchedID
 							} else {
 								req.ClearModelID = true
 							}

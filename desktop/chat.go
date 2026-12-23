@@ -22,14 +22,39 @@ type timelineRow struct {
 	IsLatestA bool
 }
 
+type chatHeaderMeta struct {
+	ID                string
+	Name              string
+	Avatar            string
+	Bio               string
+	ModelID           string
+	AutoMemoryEnabled bool
+}
+
 func renderChatArea(sh *ShellUI) {
+	// Memoize only the active bot ID presence so background unread updates on Bots
+	// do not tear down the chat header, search strip, timeline, or composer.
+	activeBotID := ui.NewMemo(func() string {
+		id := sh.App.SelectedBotID.Get()
+		if id == "" {
+			return ""
+		}
+		for _, b := range sh.App.Bots.Get() {
+			if b.ID == id {
+				return b.ID
+			}
+		}
+		return ""
+	})
+
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Background(s.Palette.Background),
 	).Children(func() {
 		ui.Dynamic(func() {
-			bot := sh.App.SelectedBot()
+			botID := activeBotID.Get()
+			bot := sh.App.BotByID(botID)
 			if bot == nil {
 				ui.Column().Style(
 					s.Width(s.Fill),
@@ -53,10 +78,38 @@ func renderChatArea(sh *ShellUI) {
 	})
 }
 
-func renderChatHeader(sh *ShellUI, bot protocol.BotDTO) {
-	models := sh.App.Models.Get()
-	modelLabel := botDisplayModelName(bot, models)
-	streaming := sh.App.StreamingBotIDs.Get()[bot.ID]
+func renderChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
+	botID := initialBot.ID
+	headerMeta := ui.NewMemo(func() chatHeaderMeta {
+		for _, b := range sh.App.Bots.Get() {
+			if b.ID == botID {
+				mid := ""
+				if b.ModelID != nil {
+					mid = *b.ModelID
+				}
+				return chatHeaderMeta{
+					ID:                b.ID,
+					Name:              b.Name,
+					Avatar:            b.Avatar,
+					Bio:               b.Bio,
+					ModelID:           mid,
+					AutoMemoryEnabled: b.AutoMemoryEnabled,
+				}
+			}
+		}
+		mid := ""
+		if initialBot.ModelID != nil {
+			mid = *initialBot.ModelID
+		}
+		return chatHeaderMeta{
+			ID:                initialBot.ID,
+			Name:              initialBot.Name,
+			Avatar:            initialBot.Avatar,
+			Bio:               initialBot.Bio,
+			ModelID:           mid,
+			AutoMemoryEnabled: initialBot.AutoMemoryEnabled,
+		}
+	})
 
 	searchOpen := ui.NewSignal(false)
 	searchQuery := ui.NewSignal("")
@@ -68,9 +121,9 @@ func renderChatHeader(sh *ShellUI, bot protocol.BotDTO) {
 			searchHits.Set(nil)
 			return
 		}
-		botID := bot.ID
+		targetBotID := botID
 		go func() {
-			resp, err := sh.App.Client.SearchMessages(context.Background(), q, &botID, 15)
+			resp, err := sh.App.Client.SearchMessages(context.Background(), q, &targetBotID, 15)
 			if err != nil {
 				return
 			}
@@ -87,27 +140,39 @@ func renderChatHeader(sh *ShellUI, bot protocol.BotDTO) {
 			s.Gap(12),
 		).Children(func() {
 			// Left: Bot identity & model (NO session switcher / NO "New Session"!)
-			ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-				avatarText := bot.Avatar
-				if strings.TrimSpace(avatarText) == "" {
-					avatarText = bot.Name
+			ui.Dynamic(func() {
+				meta := headerMeta.Get()
+				models := sh.App.Models.Get()
+				botSnap := protocol.BotDTO{ID: meta.ID, Name: meta.Name, AutoMemoryEnabled: meta.AutoMemoryEnabled}
+				if meta.ModelID != "" {
+					mid := meta.ModelID
+					botSnap.ModelID = &mid
 				}
-				ui.Avatar(avatarText, nil).Style(s.Size(34))
-				ui.Column().Style(s.Gap(2)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Text(bot.Name).Style(s.FontSize(15), s.FontWeight(s.Bold))
-						ui.Badge(modelLabel)
-						if bot.AutoMemoryEnabled {
-							ui.Badge("自动记忆").Style(s.Background(s.Palette.Selection))
-						}
-						if streaming {
-							ui.Spinner().Style(s.Size(13))
-							ui.Text("思考中…").Style(s.FontSize(11), s.TextColor(s.Palette.Accent))
+				modelLabel := botDisplayModelName(botSnap, models)
+				streaming := sh.App.StreamingBotIDs.Get()[botID]
+
+				ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+					avatarText := meta.Avatar
+					if strings.TrimSpace(avatarText) == "" {
+						avatarText = meta.Name
+					}
+					ui.Avatar(avatarText, nil).Style(s.Size(34))
+					ui.Column().Style(s.Gap(2)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+							ui.Text(meta.Name).Style(s.FontSize(15), s.FontWeight(s.Bold))
+							ui.Badge(modelLabel)
+							if meta.AutoMemoryEnabled {
+								ui.Badge("自动记忆").Style(s.Background(s.Palette.Selection))
+							}
+							if streaming {
+								ui.Spinner().Style(s.Size(13))
+								ui.Text("思考中…").Style(s.FontSize(11), s.TextColor(s.Palette.Accent))
+							}
+						})
+						if meta.Bio != "" {
+							ui.Text(truncateText(meta.Bio, 72)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 						}
 					})
-					if bot.Bio != "" {
-						ui.Text(truncateText(bot.Bio, 72)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-					}
 				})
 			})
 
@@ -285,6 +350,9 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 			s.Padding(12, 14),
 			s.Gap(8),
 		).ContextMenu(func(menu *ui.Menu) {
+			menu.Item("复制").OnClick(func() {
+				copyMessageToClipboard(sh, m, liveRun)
+			})
 			menu.Item("引用回复").OnClick(func() {
 				cp := m
 				sh.App.QuoteTarget.Set(&cp)
@@ -448,8 +516,12 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 				})
 			}
 
-			// Footer actions: Quote (all), Retry (retryable user msg), Regenerate (strictly latest assistant only)
+			// Footer actions: Copy (all), Quote (all), Retry (retryable user msg), Regenerate (strictly latest assistant only)
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Button("复制").Style(s.FontSize(11)).OnClick(func() {
+					copyMessageToClipboard(sh, m, liveRun)
+				})
+
 				ui.Button("引用回复").Style(s.FontSize(11)).OnClick(func() {
 					cp := m
 					sh.App.QuoteTarget.Set(&cp)
@@ -473,4 +545,27 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 			})
 		})
 	})
+}
+
+func copyMessageToClipboard(sh *ShellUI, m protocol.MessageDTO, liveRun *model.ActiveRunStream) {
+	content := m.Content
+	if liveRun != nil {
+		if txt := liveRun.Text.Peek(); txt != "" {
+			content = txt
+		}
+	}
+	if ctx := ui.Current(); ctx != nil {
+		ctx.Clipboard().SetText(content)
+		if sh.App.OnToast == nil {
+			ctx.AddToast(ui.Toast{
+				Title:       "已复制",
+				Description: "消息内容已复制到剪贴板",
+				Type:        "info",
+				Timeout:     3 * time.Second,
+			})
+		}
+	}
+	if sh.App.OnToast != nil {
+		sh.App.OnToast("已复制", "消息内容已复制到剪贴板", "info")
+	}
 }
