@@ -140,7 +140,9 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 		switch m.Role {
 		case RoleUser:
 			if len(out) > 0 && out[len(out)-1]["role"] == "user" {
-				appendUserBlock(map[string]any{"type": "text", "text": m.Content})
+				if m.Content != "" {
+					appendUserBlock(map[string]any{"type": "text", "text": m.Content})
+				}
 			} else {
 				out = append(out, map[string]any{
 					"role":    "user",

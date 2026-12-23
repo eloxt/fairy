@@ -308,3 +308,74 @@ func TestOptimisticLockConflictAndZeroLatencyTTL(t *testing.T) {
 		t.Fatalf("expected expired memory to be excluded with zero latency, got %+v", hot)
 	}
 }
+
+func TestUpsertMemory_TargetMemoryIDRejectsCrossScopeOverwrite(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	svc := NewService(st, realtime.NewMemoryBus(), nil)
+
+	globalRes, err := svc.UpsertMemory(ctx, UpsertInput{
+		UserID:  "u1",
+		Scope:   protocol.MemoryScopeGlobal,
+		Content: "User lives in Hangzhou",
+		Source:  protocol.MemorySourceManual,
+		Actor:   protocol.MemoryActorUser,
+	})
+	if err != nil {
+		t.Fatalf("create global memory: %v", err)
+	}
+
+	botA := "bot-a"
+	botB := "bot-b"
+	targetGlobalID := globalRes.Memory.ID
+
+	// Attempt to overwrite global memory from bot-a scope using TargetMemoryID -> MUST NOT overwrite global memory!
+	botARes, err := svc.UpsertMemory(ctx, UpsertInput{
+		UserID:         "u1",
+		Scope:          protocol.MemoryScopeBot,
+		BotID:          &botA,
+		TargetMemoryID: &targetGlobalID,
+		Content:        "Bot A uses Rust",
+		Source:         protocol.MemorySourceAuto,
+		Actor:          protocol.MemoryActorAssistantTool,
+	})
+	if err != nil {
+		t.Fatalf("upsert bot-a memory with cross-scope target: %v", err)
+	}
+	if botARes.Memory.ID == globalRes.Memory.ID {
+		t.Fatalf("cross-scope TargetMemoryID overwrote global memory %s", globalRes.Memory.ID)
+	}
+	if botARes.Memory.Scope() != protocol.MemoryScopeBot || botARes.Memory.BotID == nil || *botARes.Memory.BotID != botA {
+		t.Fatalf("expected new bot-a memory, got %+v", botARes.Memory)
+	}
+
+	reloadedGlobal, err := st.GetMemoryByID(ctx, "u1", globalRes.Memory.ID)
+	if err != nil {
+		t.Fatalf("GetMemoryByID global: %v", err)
+	}
+	if reloadedGlobal.Content != "User lives in Hangzhou" || reloadedGlobal.Version != 1 {
+		t.Fatalf("global memory was unexpectedly modified: %+v", reloadedGlobal)
+	}
+
+	// Also verify bot-b cannot overwrite bot-a's memory via TargetMemoryID.
+	targetBotAID := botARes.Memory.ID
+	botBRes, err := svc.UpsertMemory(ctx, UpsertInput{
+		UserID:         "u1",
+		Scope:          protocol.MemoryScopeBot,
+		BotID:          &botB,
+		TargetMemoryID: &targetBotAID,
+		Content:        "Bot B uses Python",
+		Source:         protocol.MemorySourceAuto,
+		Actor:          protocol.MemoryActorAssistantTool,
+	})
+	if err != nil {
+		t.Fatalf("upsert bot-b memory with cross-bot target: %v", err)
+	}
+	if botBRes.Memory.ID == botARes.Memory.ID {
+		t.Fatalf("cross-bot TargetMemoryID overwrote bot-a memory %s", botARes.Memory.ID)
+	}
+	reloadedBotA, err := st.GetMemoryByID(ctx, "u1", botARes.Memory.ID)
+	if err != nil || reloadedBotA.Content != "Bot A uses Rust" || reloadedBotA.Version != 1 {
+		t.Fatalf("bot-a memory was unexpectedly modified: %+v (err=%v)", reloadedBotA, err)
+	}
+}

@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -374,5 +376,88 @@ func TestGeminiEmbedder_BatchEmbedContents(t *testing.T) {
 	}
 	if res.InputTokens <= 0 {
 		t.Fatalf("expected positive InputTokens, got %d", res.InputTokens)
+	}
+}
+
+type countingRoundTripper struct {
+	calls atomic.Int32
+}
+
+func (rt *countingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.calls.Add(1)
+	return nil, fmt.Errorf("unexpected outbound HTTP call to %s", req.URL.String())
+}
+
+func TestRouterEmbedAndBill_UnconfiguredShortCircuitsZeroOutboundHTTP(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty_system_settings", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		rt := &countingRoundTripper{}
+		router := NewRouter(st, nil, &http.Client{Transport: rt})
+
+		vecs, err := router.EmbedAndBill(ctx, "u1", nil, nil, []string{"hello world"})
+		if err != nil {
+			t.Fatalf("expected nil err when unconfigured, got %v", err)
+		}
+		if vecs != nil {
+			t.Fatalf("expected nil vectors when unconfigured, got %+v", vecs)
+		}
+		if rt.calls.Load() != 0 {
+			t.Fatalf("expected 0 outbound HTTP calls, got %d", rt.calls.Load())
+		}
+	})
+
+	t.Run("embedding_config_disabled", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		raw, _ := json.Marshal(config.StoredEmbeddingConfig{
+			Provider:        "openai_compat",
+			BaseURL:         "https://api.openai.com/v1",
+			ProviderModelID: "text-embedding-3-small",
+			Enabled:         false,
+		})
+		_, _ = st.SetSetting(ctx, "embedding_config", raw)
+		rt := &countingRoundTripper{}
+		router := NewRouter(st, nil, &http.Client{Transport: rt})
+
+		vecs, err := router.EmbedAndBill(ctx, "u1", nil, nil, []string{"hello world"})
+		if err != nil || vecs != nil || rt.calls.Load() != 0 {
+			t.Fatalf("expected nil,nil and 0 HTTP calls when disabled; got vecs=%v err=%v calls=%d", vecs, err, rt.calls.Load())
+		}
+	})
+
+	t.Run("legacy_embedding_model_empty_provider_model_id", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		raw, _ := json.Marshal(protocol.EmbeddingModelConfig{
+			Provider:        "openai_compat",
+			BaseURL:         "https://api.openai.com/v1",
+			ProviderModelID: "",
+		})
+		_, _ = st.SetSetting(ctx, "embedding_model", raw)
+		rt := &countingRoundTripper{}
+		router := NewRouter(st, nil, &http.Client{Transport: rt})
+
+		vecs, err := router.EmbedAndBill(ctx, "u1", nil, nil, []string{"hello world"})
+		if err != nil || vecs != nil || rt.calls.Load() != 0 {
+			t.Fatalf("expected nil,nil and 0 HTTP calls when provider_model_id empty; got vecs=%v err=%v calls=%d", vecs, err, rt.calls.Load())
+		}
+	})
+}
+
+func TestAnthropicProvider_ConsecutiveEmptyUserSkipped(t *testing.T) {
+	msgs := buildAnthropicMessages([]ChatMessage{
+		{Role: RoleUser, Content: "first"},
+		{Role: RoleUser, Content: ""},
+		{Role: RoleUser, Content: "second"},
+	})
+	if len(msgs) != 1 || msgs[0]["role"] != "user" {
+		t.Fatalf("expected 1 merged user turn, got %+v", msgs)
+	}
+	blocks, ok := msgs[0]["content"].([]map[string]any)
+	if !ok || len(blocks) != 2 {
+		t.Fatalf("expected exactly 2 non-empty text blocks, got %+v", msgs[0]["content"])
+	}
+	if blocks[0]["text"] != "first" || blocks[1]["text"] != "second" {
+		t.Fatalf("unexpected text blocks: %+v", blocks)
 	}
 }

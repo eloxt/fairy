@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1578,7 +1579,6 @@ func TestRealtimeLoopAutoStartAllPaths(t *testing.T) {
 	}
 }
 
-
 func TestLocalPrefsAppearancePersistence(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "prefs_appearance.db")
 	st, err := OpenLocalStore(dbPath)
@@ -1632,5 +1632,222 @@ func TestLocalPrefsAppearancePersistence(t *testing.T) {
 	defer app2.Shutdown()
 	if got := app2.Appearance.Peek(); got != "light" {
 		t.Fatalf("expected hydrated AppState.Appearance='light', got %q", got)
+	}
+}
+
+func TestAttachRunStream_SameRunIDRaceReusesStreamAndStopWorks(t *testing.T) {
+	now := time.Now().UTC()
+	var streamCalls atomic.Int32
+	var stopCalls atomic.Int32
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	streamOpened := make(chan struct{}, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-race-1/stream":
+			streamCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeSSEEnvelope(w, "1", protocol.SSEEventDelta, "run-race-1", protocol.SSEDeltaPayload{Text: ""})
+			flusher.Flush()
+			select {
+			case streamOpened <- struct{}{}:
+			default:
+			}
+			select {
+			case <-stopCh:
+				writeSSEEnvelope(w, "2", protocol.SSEEventStopped, "run-race-1", protocol.SSEStoppedPayload{
+					EmptyCanceled: true,
+				})
+				flusher.Flush()
+			case <-r.Context().Done():
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/runs/run-race-1/stop":
+			stopCalls.Add(1)
+			stopOnce.Do(func() { close(stopCh) })
+			writeOK(w, http.StatusOK, protocol.StopRunResponse{
+				RunID:         "run-race-1",
+				Status:        protocol.MessageStatusStopped,
+				EmptyCanceled: true,
+			})
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "race.db"))
+	defer st.Close()
+	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
+	app := NewAppState(st, client, NewMemorySecretStore())
+	defer app.Shutdown()
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SelectedBotID.Set("bot-1")
+	app.Messages.Set([]protocol.MessageDTO{
+		{ID: "u-race-1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "hello", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "a-race-1", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "", Status: protocol.MessageStatusStreaming, CreatedAt: now},
+	})
+
+	// Step 1: run_started SSE arrives first with empty UserMsgID.
+	run1 := app.AttachRunStream("bot-1", "run-race-1", "", "a-race-1")
+	select {
+	case <-streamOpened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial SSE stream open")
+	}
+
+	// Step 2: SendMessage HTTP response returns concurrently with the same runID and full IDs.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	var run2 *ActiveRunStream
+	go func() {
+		defer wg.Done()
+		run2 = app.AttachRunStream("bot-1", "run-race-1", "u-race-1", "a-race-1")
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if active := app.ActiveRunForBot("bot-1"); active != nil {
+				_, _ = active.GetMessageIDs()
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_ = app.AttachRunStream("bot-1", "run-race-1", "u-race-1", "a-race-1")
+	}()
+	wg.Wait()
+
+	if run2 != run1 {
+		t.Fatalf("expected same *ActiveRunStream reused for identical runID, got %p vs %p", run2, run1)
+	}
+	if calls := streamCalls.Load(); calls != 1 {
+		t.Fatalf("expected exactly 1 SSE stream connection (no cancel/reconnect), got %d", calls)
+	}
+	active := app.ActiveRunForBot("bot-1")
+	if active == nil {
+		t.Fatal("expected ActiveRunForBot to remain non-nil after duplicate AttachRunStream")
+	}
+	uID, aID := active.GetMessageIDs()
+	if uID != "u-race-1" || aID != "a-race-1" {
+		t.Fatalf("expected in-place filled IDs (u-race-1, a-race-1), got (%q, %q)", uID, aID)
+	}
+
+	// Step 3: StopRun MUST hit /stop and remove the empty assistant placeholder cleanly.
+	stopResp, err := app.StopRun(context.Background(), "bot-1")
+	if err != nil {
+		t.Fatalf("StopRun failed: %v", err)
+	}
+	if !stopResp.EmptyCanceled || stopCalls.Load() != 1 {
+		t.Fatalf("expected 1 stop call with EmptyCanceled=true, got calls=%d resp=%+v", stopCalls.Load(), stopResp)
+	}
+	if app.ActiveRunForBot("bot-1") != nil {
+		t.Fatal("expected active run cleared after StopRun")
+	}
+	var msgs []protocol.MessageDTO
+	app.RunOnUI(func() { msgs = append([]protocol.MessageDTO(nil), app.Messages.Peek()...) })
+	if len(msgs) != 1 || msgs[0].ID != "u-race-1" {
+		t.Fatalf("expected only user message remaining after 0-char cancel, got %+v", msgs)
+	}
+}
+
+func TestMemoryConflictResolve_PreservesExpiryWhenNotCleared(t *testing.T) {
+	now := time.Now().UTC()
+	exp := now.Add(24 * time.Hour)
+	var mu sync.Mutex
+	var patchReqs []protocol.UpdateMemoryRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/memories/mem-exp-1":
+			var req protocol.UpdateMemoryRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			patchReqs = append(patchReqs, req)
+			n := len(patchReqs)
+			mu.Unlock()
+			if n == 1 {
+				writeErr(w, http.StatusConflict, protocol.ErrConflict, "version conflict", map[string]any{
+					"latest": protocol.MemoryDTO{
+						ID:        "mem-exp-1",
+						Scope:     protocol.MemoryScopeGlobal,
+						Tier:      protocol.MemoryTierHot,
+						Status:    protocol.MemoryStatusActive,
+						Content:   "server latest content",
+						Version:   2,
+						ExpiresAt: &exp,
+						CreatedAt: now,
+						UpdatedAt: now,
+					},
+				})
+				return
+			}
+			writeOK(w, http.StatusOK, protocol.MemoryDTO{
+				ID:        "mem-exp-1",
+				Scope:     protocol.MemoryScopeGlobal,
+				Tier:      protocol.MemoryTierHot,
+				Status:    protocol.MemoryStatusActive,
+				Content:   *req.Content,
+				Version:   3,
+				ExpiresAt: &exp,
+				CreatedAt: now,
+				UpdatedAt: now,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			writeOK(w, http.StatusOK, protocol.ListMemoriesResponse{Scope: protocol.MemoryScopeGlobal})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/revisions":
+			writeOK(w, http.StatusOK, protocol.ListMemoryRevisionsResponse{})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
+			writeOK(w, http.StatusOK, protocol.ListMemoryBlocklistResponse{})
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "conflict_exp.db"))
+	defer st.Close()
+	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
+	app := NewAppState(st, client, NewMemorySecretStore())
+	defer app.Shutdown()
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+
+	orig := protocol.MemoryDTO{
+		ID:        "mem-exp-1",
+		Scope:     protocol.MemoryScopeGlobal,
+		Content:   "original content",
+		Version:   1,
+		ExpiresAt: &exp,
+	}
+
+	// Update with expiresAt=nil and clearExpiry=false -> triggers 409 conflict.
+	_, err := app.UpdateMemory(context.Background(), orig, "user draft", false, nil, false)
+	var conflictErr *MemoryConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("expected MemoryConflictError, got %v", err)
+	}
+	draft := app.MemoryConflict.Peek()
+	if draft == nil || draft.DraftClearExpiry {
+		t.Fatalf("expected DraftClearExpiry=false, got %+v", draft)
+	}
+
+	// Resolving conflict MUST NOT accidentally send clear_expiry=true!
+	if err := app.ResolveMemoryConflictSubmit(context.Background(), "merged content"); err != nil {
+		t.Fatalf("ResolveMemoryConflictSubmit: %v", err)
+	}
+
+	mu.Lock()
+	reqs := append([]protocol.UpdateMemoryRequest(nil), patchReqs...)
+	mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 PATCH requests, got %d", len(reqs))
+	}
+	if reqs[1].ClearExpiry {
+		t.Fatalf("expected ClearExpiry=false on conflict retry, got true: %+v", reqs[1])
+	}
+	if reqs[1].Version != 2 {
+		t.Fatalf("expected Version=2 on conflict retry, got %d", reqs[1].Version)
 	}
 }

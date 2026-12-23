@@ -89,12 +89,13 @@ func (r *Router) EmbedAndBill(ctx context.Context, userID string, botID *string,
 	var (
 		cfg         protocol.EmbeddingModelConfig
 		displayName string
+		configured  bool
 	)
 	if r.store != nil {
 		if rec, ok, err := r.store.GetSetting(ctx, "embedding_config"); err == nil && ok {
 			var stored config.StoredEmbeddingConfig
 			if json.Unmarshal(rec.ValueJSON, &stored) == nil {
-				if !stored.Enabled {
+				if !stored.Enabled || strings.TrimSpace(stored.ProviderModelID) == "" {
 					return nil, nil
 				}
 				plainKey, decErr := config.DecryptSecret(r.secretKey, stored.APIKeyCiphertext)
@@ -110,10 +111,18 @@ func (r *Router) EmbedAndBill(ctx context.Context, userID string, botID *string,
 					PriceInputMicros: stored.PriceInputMicros,
 				}
 				displayName = strings.TrimSpace(stored.DisplayName)
+				configured = true
 			}
 		} else if rec, ok, err := r.store.GetSetting(ctx, "embedding_model"); err == nil && ok {
-			_ = json.Unmarshal(rec.ValueJSON, &cfg)
+			if json.Unmarshal(rec.ValueJSON, &cfg) == nil && strings.TrimSpace(cfg.ProviderModelID) != "" {
+				configured = true
+			}
 		}
+	}
+
+	// Never send outbound embedding HTTP requests with an unconfigured zero-value config.
+	if r.customEmbedder == nil && !configured {
+		return nil, nil
 	}
 
 	resp, err := r.Embed(ctx, EmbedRequest{Texts: texts, Config: cfg})

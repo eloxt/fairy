@@ -649,6 +649,7 @@ func (s *Service) StopRun(ctx context.Context, userID, runID string) (protocol.S
 	if err != nil {
 		return protocol.StopRunResponse{}, err
 	}
+	finalMeta := meta
 	if !meta.Finished && s.bus != nil {
 		_ = s.bus.Publish(ctx, realtime.RunCancelChannel(runID), []byte("stop"))
 		deadline := time.NewTimer(2 * time.Second)
@@ -665,6 +666,7 @@ func (s *Service) StopRun(ctx context.Context, userID, runID string) (protocol.S
 			case <-ticker.C:
 				if s.cache != nil {
 					if latest, found, _ := s.cache.GetRunMeta(ctx, runID); found && latest != nil && latest.Finished {
+						finalMeta = latest
 						break waitLoop
 					}
 				}
@@ -672,10 +674,14 @@ func (s *Service) StopRun(ctx context.Context, userID, runID string) (protocol.S
 		}
 	}
 
+	status := finalMeta.FinalStatus
+	if status == "" {
+		status = protocol.MessageStatusStopped
+	}
 	return protocol.StopRunResponse{
 		RunID:         runID,
-		Status:        protocol.MessageStatusStopped,
-		EmptyCanceled: false,
+		Status:        status,
+		EmptyCanceled: finalMeta.EmptyCanceled,
 	}, nil
 }
 
@@ -899,7 +905,7 @@ func (s *Service) pruneExpiredRunsLocked() {
 func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRegenerate bool) {
 	bgCtx := context.Background()
 	var releaseOnce sync.Once
-	releaseLock := func() {
+	releaseLock := func(finalStatus protocol.MessageStatus, emptyCanceled bool) {
 		releaseOnce.Do(func() {
 			if s.cache != nil {
 				_ = s.cache.SetRunMeta(bgCtx, realtime.RunMeta{
@@ -909,17 +915,19 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 					UserMessageID:      userMsg.ID,
 					AssistantMessageID: assistantMsg.ID,
 					Finished:           true,
+					FinalStatus:        finalStatus,
+					EmptyCanceled:      emptyCanceled,
 				}, completedRunRetainTTL)
 			}
 			s.releaseSingleFlight(bgCtx, bot.UserID, bot.ID, rs.runID)
 		})
 	}
 	rs.mu.Lock()
-	rs.onBeforeDone = releaseLock
+	rs.onBeforeDone = func() { releaseLock(protocol.MessageStatusFailed, false) }
 	rs.mu.Unlock()
 	defer func() {
 		rs.cancel()
-		releaseLock()
+		releaseLock(protocol.MessageStatusFailed, false)
 	}()
 
 	// Listen for cross-instance run cancel and user-disable cancel signals on RealtimeBus.
@@ -994,10 +1002,10 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	})
 	if err != nil {
 		if runCtx.Err() != nil {
-			s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, publishEvent)
+			s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, releaseLock, publishEvent)
 			return
 		}
-		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, "", nil, nil, err, publishEvent)
+		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, "", nil, nil, err, nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -1055,6 +1063,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		return entry.CostUSDMicros, nil
 	}
 
+	var deferredErrPayload *protocol.SSEErrorPayload
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
 		ExecCtx: agent.ExecutionContext{
@@ -1070,17 +1079,25 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		MaxSteps:     2,
 		RecallMeta:   asmOut.RecallMeta,
 		OnEvent: func(evt agent.AgentEvent) {
+			// Defer terminal error SSE event until finalizeFailed releases single-flight lock first.
+			if evt.Type == protocol.SSEEventError {
+				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
+					cp := p
+					deferredErrPayload = &cp
+				}
+				return
+			}
 			publishEvent(evt.Type, evt.Data)
 		},
 	})
 
 	allMemEvents := append(preMemoryEvents, result.MemoryEvents...)
 
-	// Step 4: Finalize message & broadcast terminal events.
+	// Step 4: Finalize message, release single-flight lock FIRST, then broadcast terminal SSE events.
 	switch result.Status {
 	case protocol.MessageStatusStopped:
 		if result.EmptyCanceled {
-			s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, publishEvent)
+			s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, releaseLock, publishEvent)
 			return
 		}
 		assistantMsg.Content = result.Content
@@ -1099,6 +1116,8 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 
 		dto := s.enrichMessageDTO(bgCtx, assistantMsg)
 		seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
+		// Release PG active_run_id, Redis single-flight lock, and persist RunMeta.Finished BEFORE SSE stopped!
+		releaseLock(protocol.MessageStatusStopped, false)
 		publishEvent(protocol.SSEEventStopped, protocol.SSEStoppedPayload{
 			Message:       &dto,
 			EmptyCanceled: false,
@@ -1150,6 +1169,8 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 
 		dto := s.enrichMessageDTO(bgCtx, assistantMsg)
 		seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
+		// Release PG active_run_id, Redis single-flight lock, and persist RunMeta.Finished BEFORE SSE done!
+		releaseLock(protocol.MessageStatusCompleted, false)
 		publishEvent(protocol.SSEEventDone, protocol.SSEDonePayload{
 			Message: dto,
 		})
@@ -1181,7 +1202,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		if runErr == nil {
 			runErr = errors.New("chat execution failed")
 		}
-		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, result.Content, asmOut.RecallMeta, allMemEvents, runErr, publishEvent)
+		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, result.Content, asmOut.RecallMeta, allMemEvents, runErr, deferredErrPayload, releaseLock, publishEvent)
 	}
 }
 
@@ -1190,12 +1211,17 @@ func (s *Service) finalizeEmptyCanceled(
 	rs *runState,
 	bot store.Bot,
 	assistantMsg store.Message,
+	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
 	// 0-char cancel: delete streaming placeholder so no empty AI bubble remains; user message stays intact.
 	_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
 	seq := s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpDelete, map[string]string{"id": assistantMsg.ID, "bot_id": bot.ID})
 
+	// Release single-flight lock & persist FinalStatus/EmptyCanceled BEFORE publishing terminal SSE stopped!
+	if releaseLock != nil {
+		releaseLock(protocol.MessageStatusStopped, true)
+	}
 	publishEvent(protocol.SSEEventStopped, protocol.SSEStoppedPayload{
 		Message:       nil,
 		EmptyCanceled: true,
@@ -1223,6 +1249,8 @@ func (s *Service) finalizeFailed(
 	recallMeta *protocol.RecallMetaDTO,
 	memEvents []protocol.MemoryEventDTO,
 	runErr error,
+	deferredErr *protocol.SSEErrorPayload,
+	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
 	assistantMsg.Content = partialContent
@@ -1236,7 +1264,12 @@ func (s *Service) finalizeFailed(
 	dto := s.enrichMessageDTO(ctx, assistantMsg)
 	seq := s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
 
-	// Ensure at least one terminal error event was published on the SSE stream.
+	// Release single-flight lock & persist FinalStatus BEFORE publishing terminal SSE error!
+	if releaseLock != nil {
+		releaseLock(protocol.MessageStatusFailed, false)
+	}
+
+	// Ensure at least one terminal error event is published on the SSE stream.
 	rs.mu.Lock()
 	hasErrorEvt := false
 	for _, ev := range rs.events {
@@ -1247,11 +1280,15 @@ func (s *Service) finalizeFailed(
 	}
 	rs.mu.Unlock()
 	if !hasErrorEvt {
-		publishEvent(protocol.SSEEventError, protocol.SSEErrorPayload{
+		payload := protocol.SSEErrorPayload{
 			Code:      protocol.ErrInternal,
 			Message:   runErr.Error(),
 			Retryable: true,
-		})
+		}
+		if deferredErr != nil {
+			payload = *deferredErr
+		}
+		publishEvent(protocol.SSEEventError, payload)
 	}
 	rs.markFinished(protocol.MessageStatusFailed, false)
 

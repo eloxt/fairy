@@ -493,8 +493,10 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 
 	_ = sh.App.ActiveRunVersion.Get()
 	var liveRun *model.ActiveRunStream
-	if run := sh.App.ActiveRunForBot(bot.ID); run != nil && run.AssistantMsgID == m.ID {
-		liveRun = run
+	if run := sh.App.ActiveRunForBot(bot.ID); run != nil {
+		if _, asstID := run.GetMessageIDs(); asstID == m.ID {
+			liveRun = run
+		}
 	}
 
 	isRetryable := isUser && sh.App.RetryableMsgIDs.Get()[m.ID]

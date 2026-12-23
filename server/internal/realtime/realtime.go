@@ -19,12 +19,14 @@ type AuthState struct {
 
 // RunMeta stores lightweight run ownership and lifecycle metadata across API instances.
 type RunMeta struct {
-	RunID              string `json:"run_id"`
-	UserID             string `json:"user_id"`
-	BotID              string `json:"bot_id"`
-	UserMessageID      string `json:"user_message_id"`
-	AssistantMessageID string `json:"assistant_message_id"`
-	Finished           bool   `json:"finished"`
+	RunID              string                 `json:"run_id"`
+	UserID             string                 `json:"user_id"`
+	BotID              string                 `json:"bot_id"`
+	UserMessageID      string                 `json:"user_message_id"`
+	AssistantMessageID string                 `json:"assistant_message_id"`
+	Finished           bool                   `json:"finished"`
+	FinalStatus        protocol.MessageStatus `json:"final_status,omitempty"`
+	EmptyCanceled      bool                   `json:"empty_canceled,omitempty"`
 }
 
 // BufferedRunEvent stores a published SSE run event for cross-instance replay and Last-Event-ID recovery.
