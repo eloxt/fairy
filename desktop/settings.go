@@ -7,53 +7,125 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/chart"
 
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
 func renderSettingsView(sh *ShellUI) {
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
-	).Children(func() {
-		// Top header
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Padding(12, 20),
-			s.Background(s.Palette.Surface),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
+	ctx := ui.Current()
+	isMac := sh.IsMacOS()
+
+	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		// Left 204px Docked Settings Navigation Rail (hides Bot list!)
+		ui.Column().Style(
+			s.Width(204),
+			s.NoShrink(true),
+			s.Height(s.Fill),
 		).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(12)).Children(func() {
-				ui.Button("← 返回对话").OnClick(func() { sh.ActiveRoute.Set(RouteChat) })
-				ui.Text("设置与用量").Style(s.FontSize(17), s.FontWeight(s.Bold))
-			})
-			ui.Button("刷新数据").OnClick(func() {
-				go func() {
-					_ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
-					_ = sh.App.LoadMyUsage(context.Background())
-				}()
+			if isMac {
+				ui.Row().Style(s.Dynamic(func() s.Attr {
+					left := float32(78)
+					if ctx != nil {
+						if tb := ctx.TitleBar().Get(); tb.Left > 0 {
+							left = tb.Left + 10
+						}
+					}
+					return s.Of(s.Width(s.Fill), s.Height(48), s.NoShrink(true), s.Padding(0, 12, 0, left))
+				})).DragWindow()
+			} else {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Height(42),
+					s.NoShrink(true),
+					s.Padding(0, 14),
+					s.Align(s.Center),
+				).Children(func() {
+					ui.Text("设置").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				})
+			}
+
+			ui.Column().Style(s.Width(s.Fill), s.Padding(4, 8), s.Gap(2)).Children(func() {
+				// Back to Chat button
+				ui.ButtonBase().
+					Label("返回").
+					Style(
+						s.Width(s.Fill),
+						s.Padding(7, 10),
+						s.Radius(sh.ControlRadius()),
+						s.Align(s.Center),
+						s.Gap(6),
+						s.MarginBottom(8),
+						s.Hover(s.Background(s.Palette.SurfaceHover)),
+					).
+					OnClick(func() { sh.ActiveRoute.Set(RouteChat) }).
+					Children(func() {
+						renderIcon(sh, "chevron.left", svgChevronLeft, 13, s.Palette.Accent)
+						ui.Text("返回").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
+					})
+
+				ui.Dynamic(func() {
+					active := sh.SettingsTab.Get()
+					renderNavSidebarItem(sh, "通用", active == SettingsTabGeneral, 0, func() {
+						sh.SettingsTab.Set(SettingsTabGeneral)
+					})
+					renderNavSidebarItem(sh, "全局画像", active == SettingsTabProfile, 0, func() {
+						sh.SettingsTab.Set(SettingsTabProfile)
+						go func() { _ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil) }()
+					})
+					renderNavSidebarItem(sh, "用量", active == SettingsTabUsage, 0, func() {
+						sh.SettingsTab.Set(SettingsTabUsage)
+						go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
+					})
+				})
 			})
 		})
-		ui.Divider()
 
-		ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Padding(16, 24), s.Gap(14)).Children(func() {
-			ui.Tabs(sh.SettingsTab, "个人设置", "全局个人画像", "用量统计")
-			ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
-				ui.TabPanels(
-					sh.SettingsTab,
-					func() { renderPersonalPrefsTab(sh) },
-					func() { renderGlobalMemoryTab(sh) },
-					func() { renderPersonalUsageTab(sh) },
-				)
+		// Right Flush Content Surface
+		renderMainSurface(sh, func() {
+			ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Padding(26, 34)).Children(func() {
+					ui.Box().Style(s.Width(s.Fill), s.MaxWidth(640)).Children(func() {
+						ui.Dynamic(func() {
+							switch sh.SettingsTab.Get() {
+							case SettingsTabProfile:
+								renderGlobalMemoryTab(sh)
+							case SettingsTabUsage:
+								renderPersonalUsageTab(sh)
+							default:
+								renderPersonalPrefsTab(sh)
+							}
+						})
+					})
+				})
 			})
 		})
 	})
 }
 
+func appearanceModeToIndex(mode string) int {
+	switch mode {
+	case "light":
+		return 1
+	case "dark":
+		return 2
+	default:
+		return 0
+	}
+}
+
+func appearanceIndexToMode(idx int) string {
+	switch idx {
+	case 1:
+		return "light"
+	case 2:
+		return "dark"
+	default:
+		return "auto"
+	}
+}
+
 func renderPersonalPrefsTab(sh *ShellUI) {
+	appearanceIdx := ui.NewSignal(appearanceModeToIndex(sh.App.Appearance.Peek()))
 	serverInput := ui.NewSignal(sh.App.ServerURL.Peek())
 	autoUpdate := ui.NewSignal(sh.App.AutoUpdate.Peek())
 	initialKey, err := ui.ParseKeyShortcut(sh.App.GlobalShortcut.Peek())
@@ -62,245 +134,359 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 	}
 	shortcutSig := ui.NewSignal(initialKey)
 	statusMsg := ui.NewSignal("")
+	logoutAllConfirm := ui.NewSignal(false)
 
-	ui.Column().Style(s.Width(s.Fill), s.MaxWidth(640), s.Gap(16), s.Padding(8, 0)).Children(func() {
-		// Server & Shortcut Card
-		ui.Column().Style(cardStyle(), s.Gap(12)).Children(func() {
-			sectionTitle("连接与全局快捷键")
-			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text("Fairy Server 地址").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-				ui.TextInput(serverInput).Label("服务器地址").Placeholder("https://fairy.example.com")
-			})
+	// Persist Appearance immediately when Segmented changes
+	ui.Watch(appearanceIdx.Get, func(idx, prev int) {
+		if idx == prev {
+			return
+		}
+		_ = sh.App.SetAppearance(appearanceIndexToMode(idx))
+	})
+	// Persist AutoUpdate immediately when Switch changes
+	ui.Watch(autoUpdate.Get, func(on, prev bool) {
+		if on == prev {
+			return
+		}
+		_ = sh.App.UpdatePrefs(sh.App.ServerURL.Peek(), sh.App.GlobalShortcut.Peek(), on)
+		if sh.OnAutoUpdateSet != nil {
+			sh.OnAutoUpdateSet(on)
+		}
+	})
 
-			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text("全局唤起快捷键（默认 Cmd/Ctrl+Shift+F）").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-				ui.ShortcutRecorder(shortcutSig).Label("全局唤起快捷键")
-			})
+	ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
+		ui.Text("通用").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.MarginBottom(16))
 
-			ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-				ui.PrimaryButton("保存偏好设置").OnClick(func() {
-					acc := shortcutSig.Peek().Accelerator()
-					if acc == "" {
-						acc = "CommandOrControl+Shift+F"
-					}
-					if err := sh.App.UpdatePrefs(strings.TrimSpace(serverInput.Peek()), acc, autoUpdate.Peek()); err != nil {
-						statusMsg.Set("保存失败：" + err.Error())
-						return
-					}
-					if sh.OnShortcutChanged != nil {
-						if err := sh.OnShortcutChanged(acc); err != nil {
-							statusMsg.Set("已保存，但系统快捷键注册提示：" + err.Error())
-							return
-						}
-					}
-					statusMsg.Set("偏好设置已保存")
-				})
-				ui.Show(func() bool { return statusMsg.Get() != "" }, func() {
-					ui.Text(statusMsg).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
-				})
-			})
+		// Flat Hairline Key-Value Settings Rows (ZERO cards, ZERO helper subtexts!)
+		kvRow("外观", func() {
+			ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观模式").Style(s.Width(210))
 		})
 
-		// Desktop Auto-Update Card
-		ui.Column().Style(cardStyle(), s.Gap(10)).Children(func() {
-			sectionTitle("桌面端自动更新")
-			ui.Toggle(autoUpdate, "自动在后台检查新版本").OnChange(func() {
-				on := autoUpdate.Peek()
-				_ = sh.App.UpdatePrefs(sh.App.ServerURL.Peek(), sh.App.GlobalShortcut.Peek(), on)
-				if sh.OnAutoUpdateSet != nil {
-					sh.OnAutoUpdateSet(on)
+		kvRow("自动更新", func() {
+			textLinkBtn("检查更新", s.Palette.Accent, func() {
+				if sh.OnCheckUpdates != nil {
+					sh.OnCheckUpdates()
+				} else {
+					statusMsg.Set("当前为开发构建，未配置在线更新签名源")
 				}
 			})
-			ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-				ui.Button("立即检查更新").OnClick(func() {
-					if sh.OnCheckUpdates != nil {
-						sh.OnCheckUpdates()
-					} else {
-						statusMsg.Set("当前为开发构建，未配置在线更新签名源")
+			ui.Switch(autoUpdate, "").Label("自动更新")
+		})
+
+		kvRow("服务器地址", func() {
+			ui.TextInput(serverInput).Label("服务器地址").Placeholder("https://fairy.example.com").Style(s.Width(260))
+		})
+
+		kvRow("全局快捷键", func() {
+			ui.ShortcutRecorder(shortcutSig).Label("全局快捷键")
+		})
+
+		// Save row
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(16, 0)).Children(func() {
+			ui.Show(func() bool { return statusMsg.Get() != "" }, func() {
+				ui.Text(statusMsg).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+			}, func() {
+				ui.Box()
+			})
+			primaryActionBtn(sh, "保存偏好", nil, func() {
+				acc := shortcutSig.Peek().Accelerator()
+				if acc == "" {
+					acc = "CommandOrControl+Shift+F"
+				}
+				if err := sh.App.UpdatePrefs(strings.TrimSpace(serverInput.Peek()), acc, autoUpdate.Peek()); err != nil {
+					statusMsg.Set("保存失败：" + err.Error())
+					return
+				}
+				if sh.OnShortcutChanged != nil {
+					if err := sh.OnShortcutChanged(acc); err != nil {
+						statusMsg.Set("已保存，快捷键提示：" + err.Error())
+						return
 					}
-				})
-				ui.Text("支持基于 GitHub Releases 的跨平台自动更新（开发构建自动降级提示）。").Style(
-					s.FontSize(11),
-					s.TextColor(s.Palette.TextMuted),
-				)
+				}
+				statusMsg.Set("已保存")
 			})
 		})
 
-		// Account Security Card
-		ui.Column().Style(cardStyle(), s.Gap(10)).Children(func() {
-			sectionTitle("账号与多端会话")
-			ui.Text("Refresh Token 仅存储在操作系统原生钥匙串（Keychain / Credential Manager / Secret Service），绝不落盘明文。").Style(
-				s.FontSize(12),
-				s.TextColor(s.Palette.TextMuted),
-			)
-			ui.Row().Style(s.Gap(10)).Children(func() {
-				ui.Button("退出当前设备").OnClick(func() {
-					go sh.App.Logout(context.Background(), false)
-				})
-				ui.Button("退出全部已登录设备").Style(s.TextColor(s.Palette.Danger)).OnClick(func() {
-					go sh.App.Logout(context.Background(), true)
-				})
+		hairlineDivider()
+
+		// Session sign-out actions (secondary confirm on Logout All Devices)
+		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.PaddingTop(18)).Children(func() {
+			ghostActionBtn(sh, "退出当前设备", func() {
+				go sh.App.Logout(context.Background(), false)
+			})
+			dangerSoftBtn(sh, "退出全部设备", func() {
+				logoutAllConfirm.Set(true)
 			})
 		})
 	})
+
+	platformAlertDialog(
+		sh,
+		logoutAllConfirm,
+		"退出全部设备？",
+		"此操作将撤销您在所有已登录设备上的会话令牌，其他设备需要重新登录。",
+		ui.AlertButton{Label: "取消"},
+		ui.AlertButton{
+			Label:       "确认退出全部",
+			Destructive: true,
+			OnClick: func() {
+				go sh.App.Logout(context.Background(), true)
+			},
+		},
+	)
 }
 
 func renderGlobalMemoryTab(sh *ShellUI) {
-	ui.Column().Style(s.Width(s.Fill), s.MaxWidth(780), s.Padding(8, 0)).Children(func() {
-		renderMemoryPanel(sh, protocol.MemoryScopeGlobal, nil, sh.App.GlobalMemory)
-	})
+	renderMemoryPanel(sh, protocol.MemoryScopeGlobal, nil, sh.App.GlobalMemory, false)
 }
 
 func renderPersonalUsageTab(sh *ShellUI) {
-	periodIdx := ui.NewSignal(1) // 0=Today, 1=ThisMonth, 2=AllTime
-	showDetails := ui.NewSignal(false)
+	periodIdx := ui.NewSignal(1) // 0=今日, 1=本月, 2=累计
+	showTokenDetails := ui.NewSignal(false)
 
-	ui.Column().Style(s.Width(s.Fill), s.MaxWidth(880), s.Gap(16), s.Padding(8, 0)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+			ui.Text("用量").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+			renderIconButton(sh, "刷新用量", "刷新用量", "arrow.clockwise", svgRefresh, 14, false, func() {
+				go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
+			})
+		})
+
 		ui.Dynamic(func() {
 			usage := sh.App.MyUsage.Get()
 			if usage == nil {
-				ui.Column().Style(cardStyle(), s.Gap(8)).Children(func() {
-					ui.Text("暂无用量数据").Style(s.FontSize(14), s.FontWeight(s.Medium))
-					ui.Button("加载我的用量").OnClick(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(12), s.Padding(12, 0)).Children(func() {
+					ui.Text("暂无用量数据").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+					ghostActionBtn(sh, "加载用量", func() {
 						go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
 					})
 				})
 				return
 			}
 
-			// Top-level concise 3-period overview cards
-			ui.Row().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-				renderUsageMetricCard("今日费用", usage.Today.Total, periodIdx.Get() == 0, func() { periodIdx.Set(0) })
-				renderUsageMetricCard("本月费用", usage.ThisMonth.Total, periodIdx.Get() == 1, func() { periodIdx.Set(1) })
-				renderUsageMetricCard("历史累计", usage.AllTime.Total, periodIdx.Get() == 2, func() { periodIdx.Set(2) })
+			// Horizontal 3-Column Metric Strip with vertical 1px hairlines & bottom accent underline
+			renderMetricStrip([]metricCellData{
+				{
+					Label:    "今日",
+					Value:    formatUSDMicros(usage.Today.Total.CostUSDMicros),
+					Sub:      formatCNYMicros(usage.Today.Total.CostCNYMicros),
+					Selected: periodIdx.Get() == 0,
+					OnClick:  func() { periodIdx.Set(0) },
+				},
+				{
+					Label:    "本月",
+					Value:    formatUSDMicros(usage.ThisMonth.Total.CostUSDMicros),
+					Sub:      formatCNYMicros(usage.ThisMonth.Total.CostCNYMicros),
+					Selected: periodIdx.Get() == 1,
+					OnClick:  func() { periodIdx.Set(1) },
+				},
+				{
+					Label:    "累计",
+					Value:    formatUSDMicros(usage.AllTime.Total.CostUSDMicros),
+					Sub:      formatCNYMicros(usage.AllTime.Total.CostCNYMicros),
+					Selected: periodIdx.Get() == 2,
+					OnClick:  func() { periodIdx.Set(2) },
+				},
 			})
 
 			var active protocol.UsagePeriodSummary
-			periodName := "本月"
 			switch periodIdx.Get() {
 			case 0:
 				active = usage.Today
-				periodName = "今日"
 			case 2:
 				active = usage.AllTime
-				periodName = "历史累计"
 			default:
 				active = usage.ThisMonth
 			}
 
-			// Chart: Chat vs Background Memory cost comparison
-			ui.Column().Style(cardStyle(), s.Gap(10)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					ui.Textf("%s费用结构：对话主费用 vs 后台记忆费用（汇率 1 USD = %.2f CNY）", periodName, usage.USDToCNYRate).Style(
-						s.FontSize(13), s.FontWeight(s.Bold),
-					)
-					ui.Textf("总计 %s / %s", formatUSDMicros(active.Total.CostUSDMicros), formatCNYMicros(active.Total.CostCNYMicros)).Style(
-						s.FontSize(12), s.TextColor(s.Palette.TextMuted),
+			// Cost Composition Progress Bars (ZERO cards!)
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.PaddingBottom(20),
+				s.BorderWidth(0, 0, 1, 0),
+				s.BorderColor(s.Palette.Border),
+				s.Gap(10),
+			).Children(func() {
+				flatSectionHead("费用构成", func() {
+					ui.Textf("缓存命中 %s", formatPercent(active.Total.CacheHitRate)).Style(
+						s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr(),
 					)
 				})
-
-				chatUSD := float64(active.ChatMain.CostUSDMicros) / 1_000_000.0
-				bgUSD := float64(active.Background.CostUSDMicros) / 1_000_000.0
-				maxVal := chatUSD
-				if bgUSD > maxVal {
-					maxVal = bgUSD
+				totalMicros := active.ChatMain.CostUSDMicros + active.Background.CostUSDMicros
+				chatPct := float32(0)
+				bgPct := float32(0)
+				if totalMicros > 0 {
+					chatPct = float32(active.ChatMain.CostUSDMicros) * 100 / float32(totalMicros)
+					bgPct = float32(active.Background.CostUSDMicros) * 100 / float32(totalMicros)
 				}
-				if maxVal <= 0 {
-					maxVal = 0.01
-				}
-				xScale := chart.NewBand("对话主费用", "后台记忆费用").Padding(0.35, 0.2)
-				yScale := chart.NewLinear(0, maxVal*1.2).Nice(4)
-				yScale.Format = func(v float64) string { return fmt.Sprintf("$%.3f", v) }
-
-				chart.Plot(chart.Axes{Left: yScale.Ticks(4), Bottom: xScale.Ticks(), Gap: 8}, func(area ui.Element) {
-					chart.Rect(xScale.Band(0), yScale.Span(0, chatUSD)).
-						Style(s.Background(s.Palette.Accent), s.Radius(4)).
-						Tooltip("对话主费用：" + formatUSDMicros(active.ChatMain.CostUSDMicros))
-					chart.Rect(xScale.Band(1), yScale.Span(0, bgUSD)).
-						Style(s.Background(s.Palette.Success), s.Radius(4)).
-						Tooltip("后台记忆费用：" + formatUSDMicros(active.Background.CostUSDMicros))
-				}).Style(s.Width(s.Fill), s.Height(150))
-
-				ui.Row().Style(s.Gap(18)).Children(func() {
-					ui.Textf("对话主费用：%s (%s)", formatUSDMicros(active.ChatMain.CostUSDMicros), formatCNYMicros(active.ChatMain.CostCNYMicros)).Style(s.FontSize(12))
-					ui.Textf("后台记忆费用：%s (%s)", formatUSDMicros(active.Background.CostUSDMicros), formatCNYMicros(active.Background.CostCNYMicros)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-				})
+				renderProportionBarRow("对话", chatPct, s.Palette.Accent, formatUSDMicros(active.ChatMain.CostUSDMicros))
+				renderProportionBarRow("记忆与检索", bgPct, s.Palette.Warning, formatUSDMicros(active.Background.CostUSDMicros))
 			})
 
-			// Expandable 4-dimensional Token & Cache Hit Rate details
-			ui.Collapsible("展开 4 维 Token 与 Prompt Cache 命中率明细", showDetails, func() {
-				t := active.Total
-				ui.Row().Style(cardStyle(), s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(12)).Children(func() {
-					renderTokenStat("Input Tokens", formatTokenCount(t.InputTokens))
-					renderTokenStat("Cache Write", formatTokenCount(t.CacheWriteTokens))
-					renderTokenStat("Cache Read", formatTokenCount(t.CacheReadTokens))
-					renderTokenStat("Output Tokens", formatTokenCount(t.OutputTokens))
-					renderTokenStat("缓存命中率", formatPercent(t.CacheHitRate))
-					renderTokenStat("请求次数", fmt.Sprintf("%d", t.RequestCount))
+			// Per-Bot Hairline Table + Expandable 4D Token Breakdown
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				flatSectionHead("按助手", func() {
+					textLinkBtn("4 维 Token 明细", s.Palette.Accent, func() {
+						showTokenDetails.Set(!showTokenDetails.Peek())
+					})
 				})
-			})
 
-			// Per-Bot usage ui.Table
-			ui.Column().Style(cardStyle(), s.Gap(8)).Children(func() {
-				sectionTitle("按 Bot 费用分布（" + periodName + "）")
+				ui.Show(showTokenDetails, func() {
+					t := active.Total
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(10, 0),
+						s.BorderWidth(0, 0, 1, 0),
+						s.BorderColor(s.Palette.Border),
+						s.Justify(s.SpaceBetween),
+						s.Wrap(true),
+						s.Gap(14),
+					).Children(func() {
+						renderTokenStat("输入", formatTokenCount(t.InputTokens))
+						renderTokenStat("缓存写入", formatTokenCount(t.CacheWriteTokens))
+						renderTokenStat("缓存读取", formatTokenCount(t.CacheReadTokens))
+						renderTokenStat("输出", formatTokenCount(t.OutputTokens))
+						renderTokenStat("请求次数", fmt.Sprintf("%d", t.RequestCount))
+					})
+				})
+
 				if len(active.ByBot) == 0 {
-					ui.Text("该周期内暂无 Bot 消耗记录").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.Text("该周期内暂无消耗记录").Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(8, 0))
 				} else {
-					cols := []ui.TableColumn{
-						{Title: "Bot", Width: 200},
-						{Title: "请求数", Width: 80, Align: s.End},
-						{Title: "费用 (USD)", Width: 110, Align: s.End},
-						{Title: "费用 (CNY)", Width: 110, Align: s.End},
-						{Title: "缓存命中率", Width: 100, Align: s.End},
-					}
-					ui.Table(active.ByBot, func(r protocol.BotUsageSummary) string {
-						if r.BotID != nil {
-							return *r.BotID
-						}
-						return r.BotName
-					}, cols, func(r protocol.BotUsageSummary, col int) {
-						switch col {
-						case 0:
-							ui.Text(r.BotName)
-						case 1:
-							ui.Textf("%d", r.Summary.RequestCount)
-						case 2:
-							ui.Text(formatUSDMicros(r.Summary.CostUSDMicros))
-						case 3:
-							ui.Text(formatCNYMicros(r.Summary.CostCNYMicros))
-						case 4:
-							ui.Text(formatPercent(r.Summary.CacheHitRate))
-						}
-					}).Style(s.Width(s.Fill), s.Height(180))
+					renderHairlineUsageBotTable(active.ByBot)
 				}
 			})
 		})
 	})
 }
 
-func renderUsageMetricCard(title string, sum protocol.TokenUsageSummary, selected bool, onClick func()) {
-	border := s.Palette.Border
-	if selected {
-		border = s.Palette.Accent
+type metricCellData struct {
+	Label    string
+	Value    string
+	Sub      string
+	Selected bool
+	OnClick  func()
+}
+
+func renderMetricStrip(cells []metricCellData) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.BorderWidth(1, 0, 1, 0),
+		s.BorderColor(s.Palette.Border),
+	).Children(func() {
+		for idx, c := range cells {
+			cell := c
+			rightBorder := float32(1)
+			if idx == len(cells)-1 {
+				rightBorder = 0
+			}
+			padLeft := float32(16)
+			if idx == 0 {
+				padLeft = 2
+			}
+			col := ui.Column().Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.BorderWidth(0, rightBorder, 0, 0),
+				s.BorderColor(s.Palette.Border),
+			)
+			if cell.OnClick != nil {
+				col.Style(s.Hover(s.Background(s.Palette.SurfaceHover))).OnClick(cell.OnClick)
+			}
+			col.Children(func() {
+				ui.Column().Style(s.Padding(14, 14, 12, padLeft), s.Gap(2)).Children(func() {
+					ui.Text(cell.Label).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+					ui.Text(cell.Value).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), tnumAttr())
+					if cell.Sub != "" {
+						ui.Text(cell.Sub).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr())
+					}
+				})
+				lineCol := s.Transparent
+				if cell.Selected {
+					lineCol = s.Palette.Accent
+				}
+				ui.Box().Style(s.Width(s.Fill), s.Height(2), s.Background(lineCol))
+			})
+		}
+	})
+}
+
+func renderProportionBarRow(label string, pct float32, barColor s.Color, val string) {
+	if pct < 0 {
+		pct = 0
 	}
-	ui.Column().Style(
-		cardStyle(),
-		s.Grow(1),
-		s.BorderColor(border),
-		s.Gap(4),
-		s.Hover(s.Background(s.Palette.SurfaceHover)),
-	).OnClick(onClick).Children(func() {
-		ui.Text(title).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-		ui.Text(formatUSDMicros(sum.CostUSDMicros)).Style(s.FontSize(22), s.FontWeight(s.Bold))
-		ui.Textf("%s · %d 次请求", formatCNYMicros(sum.CostCNYMicros), sum.RequestCount).Style(
-			s.FontSize(11), s.TextColor(s.Palette.TextMuted),
+	if pct > 100 {
+		pct = 100
+	}
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+		ui.Text(label).Style(s.Width(84), s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+		ui.Box().Style(
+			s.Grow(1),
+			s.Height(6),
+			s.Radius(99),
+			s.Background(subtleFillColor()),
+			s.Overflow(s.Clip),
+		).Children(func() {
+			if pct > 0 {
+				ui.Box().Style(
+					s.Width(s.Percent(pct)),
+					s.Height(s.Fill),
+					s.Radius(99),
+					s.Background(barColor),
+				)
+			}
+		})
+		ui.Text(val).Style(
+			s.Width(68),
+			s.FontSize(12.5),
+			s.FontWeight(s.Medium),
+			s.TextAlign(s.End),
+			s.TextColor(s.Palette.Text),
+			tnumAttr(),
+			s.NoShrink(true),
 		)
 	})
 }
 
+func renderHairlineUsageBotTable(rows []protocol.BotUsageSummary) {
+	// Header row
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Padding(6, 0, 8, 0),
+		s.BorderWidth(0, 0, 1, 0),
+		s.BorderColor(s.Palette.Border),
+		s.Gap(8),
+	).Children(func() {
+		ui.Text("助手").Style(s.Grow(1), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()))
+		ui.Text("请求").Style(s.Width(64), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()), s.TextAlign(s.End))
+		ui.Text("缓存命中").Style(s.Width(76), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()), s.TextAlign(s.End))
+		ui.Text("费用").Style(s.Width(96), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()), s.TextAlign(s.End))
+	})
+
+	for idx, r := range rows {
+		bw := s.BorderWidth(0, 0, 1, 0)
+		if idx == len(rows)-1 {
+			bw = s.BorderWidth(0)
+		}
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(10, 0),
+			bw,
+			s.BorderColor(s.Palette.Border),
+			s.Align(s.Center),
+			s.Gap(8),
+		).Children(func() {
+			ui.Text(r.BotName).Style(s.Grow(1), s.FontSize(12.5), s.TextColor(s.Palette.Text), s.SingleLine(true))
+			ui.Textf("%d", r.Summary.RequestCount).Style(s.Width(64), s.FontSize(12.5), s.TextAlign(s.End), tnumAttr())
+			ui.Text(formatPercent(r.Summary.CacheHitRate)).Style(s.Width(76), s.FontSize(12.5), s.TextAlign(s.End), tnumAttr())
+			ui.Text(formatUSDMicros(r.Summary.CostUSDMicros)).Style(s.Width(96), s.FontSize(12.5), s.FontWeight(s.Medium), s.TextAlign(s.End), tnumAttr())
+		})
+	}
+}
+
 func renderTokenStat(label, val string) {
 	ui.Column().Style(s.Gap(2)).Children(func() {
-		ui.Text(label).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-		ui.Text(val).Style(s.FontSize(15), s.FontWeight(s.Bold))
+		ui.Text(label).Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+		ui.Text(val).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), tnumAttr())
 	})
 }

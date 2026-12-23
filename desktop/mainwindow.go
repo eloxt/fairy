@@ -1,55 +1,153 @@
 package main
 
 import (
+	"context"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
-// renderRootView builds the complete Pure Go MyGo Native UI tree.
+const inspectorAutoCollapseWidth float32 = 1080
+
+// renderRootView builds the complete Pure Go MyGo Native UI tree (V3).
 // Kept pure & window-independent so Headless UI tests can mount it directly via ui.NewTester.
 func renderRootView(sh *ShellUI) {
+	ctx := ui.Current()
+
+	// Synchronize platform native Light/Dark theme + user Appearance preference ("auto" | "light" | "dark").
+	ui.Effect(func() {
+		if ctx != nil {
+			applyAppearanceTheme(ctx, sh)
+		}
+	})
+
+	// Auto-collapse right Inspector when window narrows below 1080px.
+	if ctx != nil {
+		if w := ctx.Size().Peek().Width; w > 0 && w < inspectorAutoCollapseWidth {
+			sh.InspectorOpen.Set(false)
+		}
+		ui.Watch(func() bool {
+			w := ctx.Size().Get().Width
+			return w > 0 && w < inspectorAutoCollapseWidth
+		}, func(narrow, prev bool) {
+			if narrow && !prev {
+				sh.InspectorOpen.Set(false)
+			}
+		})
+	}
+
+	// Global keyboard shortcuts matching native system menu.
+	ui.Shortcut(ui.Cmd, ui.KeyComma, func() {
+		if sh.App.Gate.Peek() != model.GateReady {
+			return
+		}
+		sh.ActiveRoute.Set(RouteSettings)
+		go func() {
+			_ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
+			_ = sh.App.LoadMyUsage(context.Background())
+		}()
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyN, func() {
+		if sh.App.Gate.Peek() != model.GateReady {
+			return
+		}
+		sh.NewBotDialogOpen.Set(true)
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyBackslash, func() {
+		if sh.App.Gate.Peek() != model.GateReady || sh.ActiveRoute.Peek() != RouteChat {
+			return
+		}
+		sh.InspectorOpen.Set(!sh.InspectorOpen.Peek())
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyF, func() {
+		if sh.App.Gate.Peek() != model.GateReady || sh.ActiveRoute.Peek() != RouteChat {
+			return
+		}
+		sh.ChatSearchOpen.Set(!sh.ChatSearchOpen.Peek())
+	})
+
 	ui.ToastViewport(func(v ui.Element) {
 		v.Style(s.AlignSelf(s.End), s.Margin(16))
 	})
 
-	ui.Dynamic(func() {
-		if sh.App.Gate.Get() != model.GateReady {
-			renderAuthGateView(sh)
-			return
+	// Root window frame: transparent when OS vibrancy shows, native fallback surface when off (e.g. Win10).
+	ui.Column().Style(s.Dynamic(func() s.Attr {
+		vibrant := ctx != nil && ctx.Vibrancy().Get()
+		return s.Of(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Background(sidebarSurfaceColor(vibrant, sh.IsMacOS())),
+		)
+	})).Children(func() {
+		// Windows 11 integrated draggable title bar (reserves native caption controls + Snap Layouts on right).
+		if !sh.IsMacOS() {
+			renderWindowsTitleBar(sh, ctx)
 		}
 
-		// Main 3-column Pure Go Native Desktop Shell:
-		// Left: Bot Sidebar | Center: Continuous Chat / Settings / Admin | Right: Collapsible Inspector
-		ui.Split(sh.SidebarWidth,
-			func() { renderSidebar(sh) },
-			func() {
-				ui.Dynamic(func() {
-					switch sh.ActiveRoute.Get() {
-					case RouteSettings:
-						renderSettingsView(sh)
-					case RouteAdmin:
-						renderAdminView(sh)
-					default:
-						inspectorCollapsed := ui.NewMemo(func() bool {
-							return !sh.InspectorOpen.Get()
+		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+			ui.Dynamic(func() {
+				if sh.App.Gate.Get() != model.GateReady {
+					renderAuthGateView(sh)
+					return
+				}
+
+				// V3 Full-Width Route Layout:
+				// - RouteSettings / RouteAdmin: 2-column full-width layout (204px nav rail + flush content surface, Bot list hidden)
+				// - RouteChat: 3-column docked layout (232px Bot sidebar + flush chat canvas + collapsible 282px Inspector)
+				switch sh.ActiveRoute.Get() {
+				case RouteSettings:
+					renderSettingsView(sh)
+				case RouteAdmin:
+					renderAdminView(sh)
+				default:
+					ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+						renderSidebar(sh)
+						renderMainSurface(sh, func() {
+							renderChatArea(sh)
+							ui.Show(sh.InspectorOpen, func() {
+								renderInspector(sh)
+							})
 						})
-						ui.Split(sh.InspectorWidth,
-							func() { renderChatArea(sh) },
-							func() { renderInspector(sh) },
-						).Second().
-							Collapsed(inspectorCollapsed).
-							Limits(ui.SplitLimits{SecondMin: 280, SecondMax: 440}).
-							Style(s.Width(s.Fill), s.Height(s.Fill))
-					}
-				})
-			},
-		).Limits(ui.SplitLimits{FirstMin: 220, FirstMax: 360}).
-			Style(s.Width(s.Fill), s.Height(s.Fill))
+					})
+				}
+			})
+		})
 	})
 
-	// Global overlays: Cmd/Ctrl+K Command Palette & 409 Memory Conflict Modal
+	// Global dialogs & overlays: Cmd/Ctrl+K Command Palette, New Bot Dialog, 409 Memory Conflict Modal
 	renderCommandPalette(sh)
+	renderNewBotDialog(sh)
 	renderMemoryConflictDialog(sh)
+}
+
+// renderWindowsTitleBar draws the 36px draggable Win11 title strip while leaving native
+// minimize/maximize/close controls clear via ui.Context.TitleBar().
+func renderWindowsTitleBar(sh *ShellUI, ctx *ui.Context) {
+	ui.Row().Style(s.Dynamic(func() s.Attr {
+		h := float32(36)
+		padRight := float32(136)
+		if ctx != nil {
+			tb := ctx.TitleBar().Get()
+			if tb.Height > 0 {
+				h = tb.Height
+			}
+			if tb.Right > 0 {
+				padRight = tb.Right + 12
+			}
+		}
+		return s.Of(
+			s.Width(s.Fill),
+			s.Height(h),
+			s.NoShrink(true),
+			s.Padding(0, padRight, 0, 14),
+			s.Align(s.Center),
+			s.Gap(8),
+		)
+	})).DragWindow().Children(func() {
+		renderBrandBadge(sh, 16)
+		ui.Text("Fairy").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+	})
 }

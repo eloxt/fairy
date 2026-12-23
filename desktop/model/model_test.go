@@ -1577,3 +1577,60 @@ func TestRealtimeLoopAutoStartAllPaths(t *testing.T) {
 		t.Fatalf("expected fresh single realtime loop after interactive Login, running=%v active=%d", app.RealtimeLoopRunning(), activeStreams.Load())
 	}
 }
+
+
+func TestLocalPrefsAppearancePersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "prefs_appearance.db")
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	secrets := NewMemorySecretStore()
+	client := NewClient("http://127.0.0.1:1", "dev-1", secrets, nil)
+	app := NewAppState(st, client, secrets)
+
+	if got := app.Appearance.Peek(); got != "auto" {
+		t.Fatalf("expected default appearance 'auto', got %q", got)
+	}
+	if err := app.SetAppearance("dark"); err != nil {
+		t.Fatalf("SetAppearance(dark): %v", err)
+	}
+	if got := app.Appearance.Peek(); got != "dark" {
+		t.Fatalf("expected signal 'dark', got %q", got)
+	}
+	// Invalid mode normalizes to auto
+	if err := app.SetAppearance("invalid-mode"); err != nil {
+		t.Fatalf("SetAppearance(invalid): %v", err)
+	}
+	if got := app.Appearance.Peek(); got != "auto" {
+		t.Fatalf("expected invalid mode normalized to 'auto', got %q", got)
+	}
+	// Persist light mode and verify across store reopen
+	if err := app.SetAppearance("light"); err != nil {
+		t.Fatalf("SetAppearance(light): %v", err)
+	}
+	// UpdatePrefs must preserve persisted Appearance
+	if err := app.UpdatePrefs("http://localhost:9090", "Cmd+Shift+F", false); err != nil {
+		t.Fatalf("UpdatePrefs: %v", err)
+	}
+	app.Shutdown()
+	_ = st.Close()
+
+	st2, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen LocalStore: %v", err)
+	}
+	defer st2.Close()
+	prefs, err := st2.LoadPrefs()
+	if err != nil {
+		t.Fatalf("LoadPrefs: %v", err)
+	}
+	if prefs.Appearance != "light" || prefs.ServerURL != "http://localhost:9090" {
+		t.Fatalf("expected persisted appearance 'light' and updated ServerURL, got %+v", prefs)
+	}
+	app2 := NewAppState(st2, client, secrets)
+	defer app2.Shutdown()
+	if got := app2.Appearance.Peek(); got != "light" {
+		t.Fatalf("expected hydrated AppState.Appearance='light', got %q", got)
+	}
+}

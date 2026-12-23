@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -23,17 +24,15 @@ type timelineRow struct {
 }
 
 type chatHeaderMeta struct {
-	ID                string
-	Name              string
-	Avatar            string
-	Bio               string
-	ModelID           string
-	AutoMemoryEnabled bool
+	ID      string
+	Name    string
+	Avatar  string
+	ModelID string
 }
 
 func renderChatArea(sh *ShellUI) {
-	// Memoize only the active bot ID presence so background unread updates on Bots
-	// do not tear down the chat header, search strip, timeline, or composer.
+	// Subscribe only to active bot ID presence so background unread updates on Bots
+	// never tear down the chat header, search bar, timeline, or composer.
 	activeBotID := ui.NewMemo(func() string {
 		id := sh.App.SelectedBotID.Get()
 		if id == "" {
@@ -47,10 +46,14 @@ func renderChatArea(sh *ShellUI) {
 		return ""
 	})
 
-	ui.Column().Style(
-		s.Width(s.Fill),
+	isMac := sh.IsMacOS()
+
+	ui.Box().Style(
+		s.Grow(1),
+		s.MinWidth(0),
 		s.Height(s.Fill),
 		s.Background(s.Palette.Background),
+		s.Overflow(s.Clip),
 	).Children(func() {
 		ui.Dynamic(func() {
 			botID := activeBotID.Get()
@@ -61,57 +64,90 @@ func renderChatArea(sh *ShellUI) {
 					s.Height(s.Fill),
 					s.Align(s.Center),
 					s.Justify(s.Center),
-					s.Gap(10),
+					s.Gap(12),
 				).Children(func() {
-					ui.Text("选择或新建一个 Bot 开始对话").Style(s.FontSize(16), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-					ui.PrimaryButton("+ 新建 Bot").OnClick(func() { sh.NewBotDialogOpen.Set(true) })
+					ui.Text("选择或新建一个助手开始对话").Style(
+						s.FontSize(14),
+						s.TextColor(s.Palette.TextMuted),
+					)
+					primaryActionBtn(sh, "新建助手", nil, func() {
+						sh.NewBotDialogOpen.Set(true)
+					})
 				})
 				return
 			}
 
-			renderChatHeader(sh, *bot)
-			ui.Divider()
-			renderChatTimeline(sh, *bot)
-			ui.Divider()
-			renderComposer(sh, *bot)
+			b := *bot
+			if isMac {
+				// macOS V3: Full-height timeline with Liquid Glass floating top/bottom capsules + ScrollEdge (zero hard dividers)
+				renderChatTimeline(sh, b, true)
+
+				// Top soft progressive scroll edge behind floating pills
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Top(0), s.Left(0), s.Right(0),
+					s.Height(68),
+					s.ZIndex(4),
+				).PassThrough(true).Material(glass.ScrollEdge{})
+
+				// Floating Liquid Glass Header Capsules
+				renderMacFloatingChatHeader(sh, b)
+
+				// Bottom soft progressive scroll edge behind floating glass composer
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Bottom(0), s.Left(0), s.Right(0),
+					s.Height(88),
+					s.ZIndex(4),
+				).PassThrough(true).Material(glass.ScrollEdge{Bottom: true})
+
+				// Floating Liquid Glass Composer
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Bottom(0), s.Left(0), s.Right(0),
+					s.ZIndex(6),
+					s.Padding(0, 20, 14, 20),
+				).PassThrough(true).Children(func() {
+					renderComposer(sh, b, true)
+				})
+				return
+			}
+
+			// Windows 11 V3: Flush 48px docked toolbar + timeline + clean docked composer
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				renderWindowsChatHeader(sh, b)
+				renderChatTimeline(sh, b, false)
+				ui.Box().Style(s.Width(s.Fill), s.Padding(8, 18, 14, 18), s.NoShrink(true)).Children(func() {
+					renderComposer(sh, b, false)
+				})
+			})
 		})
 	})
 }
 
-func renderChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
+func newChatHeaderMetaMemo(sh *ShellUI, initialBot protocol.BotDTO) *ui.Memo[chatHeaderMeta] {
 	botID := initialBot.ID
-	headerMeta := ui.NewMemo(func() chatHeaderMeta {
+	return ui.NewMemo(func() chatHeaderMeta {
 		for _, b := range sh.App.Bots.Get() {
 			if b.ID == botID {
 				mid := ""
 				if b.ModelID != nil {
 					mid = *b.ModelID
 				}
-				return chatHeaderMeta{
-					ID:                b.ID,
-					Name:              b.Name,
-					Avatar:            b.Avatar,
-					Bio:               b.Bio,
-					ModelID:           mid,
-					AutoMemoryEnabled: b.AutoMemoryEnabled,
-				}
+				return chatHeaderMeta{ID: b.ID, Name: b.Name, Avatar: b.Avatar, ModelID: mid}
 			}
 		}
 		mid := ""
 		if initialBot.ModelID != nil {
 			mid = *initialBot.ModelID
 		}
-		return chatHeaderMeta{
-			ID:                initialBot.ID,
-			Name:              initialBot.Name,
-			Avatar:            initialBot.Avatar,
-			Bio:               initialBot.Bio,
-			ModelID:           mid,
-			AutoMemoryEnabled: initialBot.AutoMemoryEnabled,
-		}
+		return chatHeaderMeta{ID: initialBot.ID, Name: initialBot.Name, Avatar: initialBot.Avatar, ModelID: mid}
 	})
+}
 
-	searchOpen := ui.NewSignal(false)
+func renderMacFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
+	botID := initialBot.ID
+	headerMeta := newChatHeaderMetaMemo(sh, initialBot)
 	searchQuery := ui.NewSignal("")
 	searchHits := ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil)
 
@@ -131,114 +167,238 @@ func renderChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 		}()
 	}
 
-	ui.Column().Style(s.Width(s.Fill), s.Background(s.Palette.Surface)).Children(func() {
+	// Floating top bar row (pass-through between left & right pills)
+	ui.Row().Style(
+		s.Position(s.Absolute),
+		s.Top(0), s.Left(0), s.Right(0),
+		s.Height(56),
+		s.ZIndex(6),
+		s.Padding(10, 16, 0, 20),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+	).PassThrough(true).Children(func() {
+		// Left Floating Glass Title Capsule: Avatar + Bot Name + Quiet Model Name (zero badges, zero bio subtitle)
 		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Padding(10, 16),
+			s.Padding(5, 13, 5, 6),
+			s.Radius(999),
 			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.Gap(12),
-		).Children(func() {
-			// Left: Bot identity & model (NO session switcher / NO "New Session"!)
+			s.Gap(8),
+		).Material(glass.Glass{}).Children(func() {
 			ui.Dynamic(func() {
 				meta := headerMeta.Get()
 				models := sh.App.Models.Get()
-				botSnap := protocol.BotDTO{ID: meta.ID, Name: meta.Name, AutoMemoryEnabled: meta.AutoMemoryEnabled}
+				snap := protocol.BotDTO{ID: meta.ID, Name: meta.Name}
 				if meta.ModelID != "" {
 					mid := meta.ModelID
-					botSnap.ModelID = &mid
+					snap.ModelID = &mid
 				}
-				modelLabel := botDisplayModelName(botSnap, models)
+				modelLabel := botDisplayModelName(snap, models)
 				streaming := sh.App.StreamingBotIDs.Get()[botID]
 
-				ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-					avatarText := meta.Avatar
-					if strings.TrimSpace(avatarText) == "" {
-						avatarText = meta.Name
-					}
-					ui.Avatar(avatarText, nil).Style(s.Size(34))
-					ui.Column().Style(s.Gap(2)).Children(func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-							ui.Text(meta.Name).Style(s.FontSize(15), s.FontWeight(s.Bold))
-							ui.Badge(modelLabel)
-							if meta.AutoMemoryEnabled {
-								ui.Badge("自动记忆").Style(s.Background(s.Palette.Selection))
-							}
-							if streaming {
-								ui.Spinner().Style(s.Size(13))
-								ui.Text("思考中…").Style(s.FontSize(11), s.TextColor(s.Palette.Accent))
-							}
-						})
-						if meta.Bio != "" {
-							ui.Text(truncateText(meta.Bio, 72)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-						}
-					})
-				})
+				renderBotAvatar(sh, meta.ID, meta.Avatar, meta.Name, 24, true)
+				ui.Text(meta.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				ui.Text(modelLabel).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
+				if streaming {
+					statusDot(s.Palette.Accent).Tooltip("生成中")
+				}
 			})
+		})
 
-			// Right: In-chat search + Inspector toggle
-			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				ui.Button("搜索对话").OnClick(func() {
-					searchOpen.Set(!searchOpen.Peek())
+		// Right Floating Glass Tools Capsule: Search + Inspector Toggle
+		ui.Row().Style(
+			s.Padding(3),
+			s.Radius(999),
+			s.Align(s.Center),
+			s.Gap(2),
+		).Material(glass.Glass{}).Children(func() {
+			ui.Dynamic(func() {
+				sOpen := sh.ChatSearchOpen.Get()
+				iOpen := sh.InspectorOpen.Get()
+				renderIconButton(sh, "查找", "在当前对话中查找 (⌘F)", "magnifyingglass", svgSearch, 14.5, sOpen, func() {
+					sh.ChatSearchOpen.Set(!sh.ChatSearchOpen.Peek())
 				})
-				ui.Button(func() string {
-					if sh.InspectorOpen.Get() {
-						return "收起面板"
-					}
-					return "Bot 信息与记忆"
-				}).OnClick(func() {
+				renderIconButton(sh, "记忆与设置", "切换右侧栏 (⌘\\)", "sidebar.trailing", svgPanelRight, 14.5, iOpen, func() {
 					sh.InspectorOpen.Set(!sh.InspectorOpen.Peek())
 				})
 			})
 		})
+	})
 
-		// Expandable in-bot message search strip
-		ui.Show(searchOpen, func() {
-			ui.Column().Style(s.Padding(0, 16, 10, 16), s.Gap(6)).Children(func() {
-				ui.Row().Style(s.Gap(8)).Children(func() {
-					ui.SearchField(searchQuery).Placeholder("搜索该 Bot 的全部连续对话记录…").OnSubmit(runLocalSearch).Style(s.Grow(1))
-					ui.Button("查找").OnClick(runLocalSearch)
-					ui.Button("关闭").OnClick(func() {
-						searchOpen.Set(false)
+	// Floating Liquid Glass In-Chat Search Capsule
+	ui.Show(sh.ChatSearchOpen, func() {
+		ui.Column().Style(
+			s.Position(s.Absolute),
+			s.Top(58), s.Left(20), s.Right(20),
+			s.ZIndex(7),
+			s.Gap(6),
+		).Children(func() {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(6, 12),
+				s.Radius(999),
+				s.Align(s.Center),
+				s.Gap(8),
+			).Material(glass.Glass{}).Children(func() {
+				renderIcon(sh, "magnifyingglass", svgSearch, 13.5, textTertiaryColor())
+				ui.SearchField(searchQuery).Placeholder("查找消息…").OnSubmit(runLocalSearch).Style(s.Grow(1))
+				ui.Dynamic(func() {
+					if n := len(searchHits.Get()); n > 0 {
+						ui.Textf("%d 条", n).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr())
+					}
+				})
+				textLinkBtn("查找", s.Palette.Accent, runLocalSearch)
+				renderIconButton(sh, "关闭查找", "关闭", "xmark", svgClose, 12, false, func() {
+					sh.ChatSearchOpen.Set(false)
+					searchHits.Set(nil)
+				})
+			})
+			renderSearchHitsOverlay(sh, searchHits, true)
+		})
+	})
+}
+
+func renderWindowsChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
+	botID := initialBot.ID
+	headerMeta := newChatHeaderMetaMemo(sh, initialBot)
+	searchQuery := ui.NewSignal("")
+	searchHits := ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil)
+
+	runLocalSearch := func() {
+		q := strings.TrimSpace(searchQuery.Peek())
+		if q == "" {
+			searchHits.Set(nil)
+			return
+		}
+		targetBotID := botID
+		go func() {
+			resp, err := sh.App.Client.SearchMessages(context.Background(), q, &targetBotID, 15)
+			if err != nil {
+				return
+			}
+			sh.App.RunOnUI(func() { searchHits.Set(resp.Hits) })
+		}()
+	}
+
+	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(48),
+			s.Padding(0, 14, 0, 20),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(s.Palette.Border),
+		).Children(func() {
+			ui.Dynamic(func() {
+				meta := headerMeta.Get()
+				models := sh.App.Models.Get()
+				snap := protocol.BotDTO{ID: meta.ID, Name: meta.Name}
+				if meta.ModelID != "" {
+					mid := meta.ModelID
+					snap.ModelID = &mid
+				}
+				modelLabel := botDisplayModelName(snap, models)
+				streaming := sh.App.StreamingBotIDs.Get()[botID]
+
+				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					renderBotAvatar(sh, meta.ID, meta.Avatar, meta.Name, 24, true)
+					ui.Text(meta.Name).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+					ui.Text(modelLabel).Style(s.FontSize(12), s.TextColor(textTertiaryColor()))
+					if streaming {
+						statusDot(s.Palette.Accent).Tooltip("生成中")
+					}
+				})
+			})
+
+			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+				ui.Dynamic(func() {
+					sOpen := sh.ChatSearchOpen.Get()
+					iOpen := sh.InspectorOpen.Get()
+					renderIconButton(sh, "查找", "查找 (Ctrl+F)", "magnifyingglass", svgSearch, 14.5, sOpen, func() {
+						sh.ChatSearchOpen.Set(!sh.ChatSearchOpen.Peek())
+					})
+					renderIconButton(sh, "记忆与设置", "切换右侧栏 (Ctrl+\\)", "sidebar.trailing", svgPanelRight, 14.5, iOpen, func() {
+						sh.InspectorOpen.Set(!sh.InspectorOpen.Peek())
+					})
+				})
+			})
+		})
+
+		// Docked Windows 11 In-Chat Search Strip
+		ui.Show(sh.ChatSearchOpen, func() {
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Background(subtleFillColor()),
+				s.BorderWidth(0, 0, 1, 0),
+				s.BorderColor(s.Palette.Border),
+				s.Padding(7, 16),
+				s.Gap(6),
+			).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					renderIcon(sh, "magnifyingglass", svgSearch, 13.5, textTertiaryColor())
+					ui.SearchField(searchQuery).Placeholder("查找消息…").OnSubmit(runLocalSearch).Style(s.Grow(1))
+					textLinkBtn("查找", s.Palette.Accent, runLocalSearch)
+					renderIconButton(sh, "关闭查找", "关闭", "xmark", svgClose, 12, false, func() {
+						sh.ChatSearchOpen.Set(false)
 						searchHits.Set(nil)
 					})
 				})
-				ui.Dynamic(func() {
-					hits := searchHits.Get()
-					if len(hits) == 0 {
-						return
-					}
-					ui.ScrollView().Style(s.MaxHeight(160), s.Width(s.Fill)).Children(func() {
-						ui.Column().Style(s.Gap(4), s.Width(s.Fill)).Children(func() {
-							for _, h := range hits {
-								hit := h
-								ui.Row().Style(
-									s.Padding(6, 10),
-									s.Radius(6),
-									s.Background(s.Palette.Background),
-									s.Hover(s.Background(s.Palette.SurfaceHover)),
-									s.Justify(s.SpaceBetween),
-								).OnClick(func() {
-									go func() {
-										_ = sh.App.JumpToMessage(context.Background(), hit.Message.BotID, hit.Message.Seq)
-									}()
-								}).Children(func() {
-									ui.Textf("#%d · %s", hit.Message.Seq, truncateText(hit.Snippet, 64)).Style(s.FontSize(12))
-									ui.Text(formatShortTime(hit.Message.CreatedAt)).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-								})
-							}
-						})
-					})
-				})
+				renderSearchHitsOverlay(sh, searchHits, false)
 			})
 		})
 	})
 }
 
-func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO) {
+func renderSearchHitsOverlay(sh *ShellUI, searchHits *ui.Signal[[]protocol.SearchMessageHitDTO], floatingGlass bool) {
+	ui.Dynamic(func() {
+		hits := searchHits.Get()
+		if len(hits) == 0 {
+			return
+		}
+		box := ui.ScrollView().Style(
+			s.MaxHeight(160),
+			s.Width(s.Fill),
+			s.Radius(10),
+			s.Padding(4),
+		)
+		if floatingGlass {
+			box.Material(glass.Glass{})
+		} else {
+			box.Style(s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
+		}
+		box.Children(func() {
+			ui.Column().Style(s.Gap(2), s.Width(s.Fill)).Children(func() {
+				for _, h := range hits {
+					hit := h
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(6, 10),
+						s.Radius(6),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(8),
+						s.Hover(s.Background(s.Palette.SurfaceHover)),
+					).OnClick(func() {
+						go func() {
+							_ = sh.App.JumpToMessage(context.Background(), hit.Message.BotID, hit.Message.Seq)
+						}()
+					}).Children(func() {
+						ui.Textf("#%d · %s", hit.Message.Seq, truncateText(hit.Snippet, 64)).Style(
+							s.FontSize(12), s.TextColor(s.Palette.Text), s.Grow(1), s.SingleLine(true),
+						)
+						ui.Text(formatShortTime(hit.Message.CreatedAt)).Style(
+							s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr(),
+						)
+					})
+				}
+			})
+		})
+	})
+}
+
+func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, floatingChrome bool) {
 	rowsMemo := ui.NewMemoFunc(func() []timelineRow {
 		msgs := sh.App.Messages.Get()
-		// Find latest non-superseded assistant message ID so ONLY it shows "重新生成"
 		var latestAssistantID string
 		for i := len(msgs) - 1; i >= 0; i-- {
 			if msgs[i].Role == protocol.MessageRoleAssistant && msgs[i].Status != protocol.MessageStatusSuperseded {
@@ -271,17 +431,14 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO) {
 		return rows
 	}, nil)
 
-	ui.Column().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
-		// Load older messages trigger at top of continuous timeline
-		ui.Show(sh.App.HasMoreBefore, func() {
-			ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(8)).Children(func() {
-				ui.Button("加载更早消息").OnClick(func() {
-					go func() { _ = sh.App.LoadOlderMessages(context.Background(), bot.ID) }()
-				})
-			})
-		})
+	topPad := float32(16)
+	botPad := float32(16)
+	if floatingChrome {
+		topPad = 68
+		botPad = 98
+	}
 
-		// Empty timeline state
+	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
 		ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
 			ui.Column().Style(
 				s.Grow(1),
@@ -289,22 +446,41 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO) {
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Gap(8),
-				s.Padding(24),
+				s.Padding(topPad, 24, botPad, 24),
 			).Children(func() {
-				ui.Textf("与 %s 的连续对话", bot.Name).Style(s.FontSize(16), s.FontWeight(s.Bold))
-				ui.Text("所有消息将在单一时间流中长期沉淀；系统会自动按需召回相关记忆与历史话题。").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+				renderBotAvatar(sh, bot.ID, bot.Avatar, bot.Name, 40, true)
+				ui.Text(bot.Name).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				if strings.TrimSpace(bot.Bio) != "" {
+					ui.Text(bot.Bio).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+				}
 			})
 		}, func() {
+			ui.Show(sh.App.HasMoreBefore, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(topPad, 0, 4, 0)).Children(func() {
+					textLinkBtn("加载更早消息", s.Palette.TextMuted, func() {
+						go func() { _ = sh.App.LoadOlderMessages(context.Background(), bot.ID) }()
+					})
+				})
+			})
+
 			list := ui.List(rowsMemo, func(r timelineRow) string { return r.Key }, func(r timelineRow, _ ui.ListRow) {
 				if r.IsDate {
-					ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(10, 0)).Children(func() {
-						ui.Badge(r.DateLabel).Style(s.Background(s.Palette.Surface), s.TextColor(s.Palette.TextMuted))
+					ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(12, 0, 6, 0)).Children(func() {
+						ui.Text(r.DateLabel).Style(
+							s.FontSize(11),
+							s.TextColor(textTertiaryColor()),
+							tnumAttr(),
+						)
 					})
 					return
 				}
 				renderMessageRow(sh, bot, r.Message, r.IsLatestA)
 			})
-			list.EstimatedRowHeight(96).FollowEnd().Style(s.Grow(1), s.Width(s.Fill), s.Padding(12, 18))
+			list.EstimatedRowHeight(88).FollowEnd().Style(
+				s.Grow(1),
+				s.Width(s.Fill),
+				s.Padding(topPad, 26, botPad, 26),
+			)
 		})
 	})
 }
@@ -312,103 +488,96 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO) {
 func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO, isLatestAssistant bool) {
 	m := msg
 	isUser := m.Role == protocol.MessageRoleUser
+	isMac := sh.IsMacOS()
 	highlighted := sh.App.HighlightedSeq.Get() == m.Seq && m.Seq > 0
 
-	// Check if this message is backed by a live streaming run
 	_ = sh.App.ActiveRunVersion.Get()
 	var liveRun *model.ActiveRunStream
 	if run := sh.App.ActiveRunForBot(bot.ID); run != nil && run.AssistantMsgID == m.ID {
 		liveRun = run
 	}
 
-	alignRow := s.Start
+	isRetryable := isUser && sh.App.RetryableMsgIDs.Get()[m.ID]
+
+	align := s.Start
 	if isUser {
-		alignRow = s.End
+		align = s.End
 	}
 
-	ui.Row().Style(
+	ui.Column().Group().Style(
 		s.Width(s.Fill),
-		s.Justify(alignRow),
-		s.Padding(6, 0),
-	).Children(func() {
-		bubbleBg := s.Palette.Surface
-		borderColor := s.Palette.Border
+		s.Align(align),
+		s.Padding(8, 0),
+		s.Gap(5),
+	).ContextMenu(func(menu *ui.Menu) {
+		menu.Item("引用").OnClick(func() {
+			cp := m
+			sh.App.QuoteTarget.Set(&cp)
+		})
+		menu.Item("复制").OnClick(func() {
+			copyMessageToClipboard(sh, m, liveRun)
+		})
+		if isLatestAssistant && liveRun == nil && !sh.App.StreamingBotIDs.Peek()[bot.ID] {
+			menu.Item("重新生成").OnClick(func() {
+				go func() { _, _ = sh.App.RegenerateLatest(context.Background(), bot.ID, m.ID) }()
+			})
+		}
+	}).Children(func() {
 		if isUser {
-			bubbleBg = s.Palette.Selection
+			// User message: soft accent-tinted bubble, NO border
+			rad := s.Radius(8, 8, 2, 8)
+			if isMac {
+				rad = s.Radius(16, 16, 5, 16)
+			}
+			bubble := ui.Column().Style(
+				s.MaxWidth(560),
+				s.Background(userBubbleColor(isMac)),
+				rad,
+				s.Padding(9, 14),
+				s.Gap(6),
+			)
+			if highlighted {
+				bubble.Style(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
+			}
+			bubble.Children(func() {
+				if m.ReplyToPreview != nil {
+					renderQuotePreviewInline(sh, bot, *m.ReplyToPreview)
+				}
+				ui.Text(m.Content).Selectable().Style(
+					s.FontSize(13),
+					s.LineHeight(1.56),
+					s.TextColor(s.Palette.Text),
+				)
+				if m.Status == protocol.MessageStatusFailed {
+					ui.Text("发送失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+				} else if m.Status == protocol.MessageStatusStopped {
+					ui.Text("已停止").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+				}
+			})
+
+			renderMessageHoverBar(sh, bot, m, liveRun, isUser, isLatestAssistant, isRetryable)
+			return
 		}
+
+		// Assistant message: Borderless open document layout (NO box/card/border!)
+		row := ui.Row().Style(
+			s.MaxWidth(740),
+			s.Align(s.Start),
+			s.Gap(11),
+		)
 		if highlighted {
-			borderColor = s.Palette.Accent
+			row.Style(s.BorderWidth(0, 0, 0, 2), s.BorderColor(s.Palette.Accent), s.PaddingLeft(10))
 		}
-
-		ui.Column().Style(
-			s.MaxWidth(720),
-			s.MinWidth(140),
-			s.Background(bubbleBg),
-			s.BorderWidth(1),
-			s.BorderColor(borderColor),
-			s.Radius(12),
-			s.Padding(12, 14),
-			s.Gap(8),
-		).ContextMenu(func(menu *ui.Menu) {
-			menu.Item("复制").OnClick(func() {
-				copyMessageToClipboard(sh, m, liveRun)
+		row.Children(func() {
+			ui.Box().Style(s.MarginTop(2), s.NoShrink(true)).Children(func() {
+				renderBotAvatar(sh, bot.ID, bot.Avatar, bot.Name, 24, true)
 			})
-			menu.Item("引用回复").OnClick(func() {
-				cp := m
-				sh.App.QuoteTarget.Set(&cp)
-			})
-			if isLatestAssistant && !sh.App.StreamingBotIDs.Peek()[bot.ID] {
-				menu.Item("重新生成").OnClick(func() {
-					go func() { _, _ = sh.App.RegenerateLatest(context.Background(), bot.ID, m.ID) }()
-				})
-			}
-		}).Children(func() {
-			// Header: role + timestamp + status badge
-			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-				sender := bot.Name
-				if isUser {
-					sender = "我"
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
+				if m.ReplyToPreview != nil {
+					renderQuotePreviewInline(sh, bot, *m.ReplyToPreview)
 				}
-				ui.Text(sender).Style(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted))
-				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					if m.Status == protocol.MessageStatusStopped {
-						ui.Badge("已停止")
-					} else if m.Status == protocol.MessageStatusFailed {
-						ui.Badge("发送失败").Style(s.Background(s.Palette.Danger), s.TextColor(s.Palette.AccentText))
-					}
-					if !m.CreatedAt.IsZero() {
-						ui.Text(formatShortTime(m.CreatedAt)).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted))
-					}
-				})
-			})
 
-			// Quote Reply Preview (clickable to jump to around_seq)
-			if m.ReplyToPreview != nil {
-				qp := *m.ReplyToPreview
-				qRole := bot.Name
-				if qp.Role == protocol.MessageRoleUser {
-					qRole = "我"
-				}
-				ui.Row().Style(
-					s.Background(s.Palette.Background),
-					s.BorderWidth(0, 0, 0, 3),
-					s.BorderColor(s.Palette.Accent),
-					s.Radius(6),
-					s.Padding(6, 10),
-					s.Gap(6),
-					s.Hover(s.Background(s.Palette.SurfaceHover)),
-				).OnClick(func() {
-					go func() { _ = sh.App.JumpToMessage(context.Background(), bot.ID, qp.Seq) }()
-				}).Children(func() {
-					ui.Textf("引用 %s (#%d): %s", qRole, qp.Seq, truncateText(qp.Snippet, 68)).Style(
-						s.FontSize(11),
-						s.TextColor(s.Palette.TextMuted),
-					)
-				})
-			}
-
-			// Collapsible Recall Indicator (assistant only)
-			if !isUser {
+				// Minimal collapsible recall indicator (borderless quiet text)
 				ui.Dynamic(func() {
 					meta := m.RecallMeta
 					if liveRun != nil {
@@ -420,49 +589,77 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 						return
 					}
 					open := ui.NewSignal(false)
+					count := meta.ColdMemoryCount + meta.HistorySegmentCount
+					if count == 0 {
+						count = len(meta.Items)
+					}
 					label := meta.Summary
 					if label == "" {
-						label = fmt.Sprintf("已召回 %d 条冷记忆 · %d 段历史对话", meta.ColdMemoryCount, meta.HistorySegmentCount)
+						label = fmt.Sprintf("%d 条上下文", count)
 					}
-					ui.Collapsible("🔍 "+label, open, func() {
-						ui.Column().Style(s.Gap(4), s.Padding(6, 8), s.Background(s.Palette.Background), s.Radius(6)).Children(func() {
-							for _, item := range meta.Items {
-								ui.Textf("[%s] %s", item.SourceType, truncateText(item.Snippet, 100)).Style(
-									s.FontSize(11),
-									s.TextColor(s.Palette.TextMuted),
-								)
-							}
-							if len(meta.Items) == 0 {
-								ui.Textf("冷记忆：%d 条 · 历史片段：%d 段", meta.ColdMemoryCount, meta.HistorySegmentCount).Style(
-									s.FontSize(11),
-									s.TextColor(s.Palette.TextMuted),
-								)
-							}
+					ui.Column().Style(s.Gap(4)).Children(func() {
+						ui.ButtonBase().
+							Label(label).
+							Style(s.Align(s.Center), s.Gap(4), s.Padding(1, 0)).
+							OnClick(func() { open.Set(!open.Peek()) }).
+							Children(func() {
+								ui.Text(label).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr())
+								ui.Text(func() string {
+									if open.Get() {
+										return "▴"
+									}
+									return "▾"
+								}).Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+							})
+						ui.Show(open, func() {
+							ui.Column().Style(
+								s.BorderWidth(0, 0, 0, 2),
+								s.BorderColor(s.Palette.BorderStrong),
+								s.Padding(2, 0, 2, 10),
+								s.Gap(3),
+							).Children(func() {
+								for _, item := range meta.Items {
+									ui.Textf("%s：%s", item.SourceType, truncateText(item.Snippet, 100)).Style(
+										s.FontSize(11.5),
+										s.TextColor(s.Palette.TextMuted),
+									)
+								}
+								if len(meta.Items) == 0 {
+									ui.Textf("冷记忆 %d 条 · 历史对话 %d 段", meta.ColdMemoryCount, meta.HistorySegmentCount).Style(
+										s.FontSize(11.5),
+										s.TextColor(s.Palette.TextMuted),
+										tnumAttr(),
+									)
+								}
+							})
 						})
 					})
 				})
-			}
 
-			// Message Content (streaming or completed Markdown)
-			mdOpts := &markdown.Options{
-				PreserveLineBreaks: true,
-				Menu: func(menu *ui.Menu, _ string) {
-					menu.Item("引用回复").OnClick(func() {
-						cp := m
-						sh.App.QuoteTarget.Set(&cp)
-					})
-				},
-			}
-			if liveRun != nil {
-				markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
-			} else if isUser {
-				ui.Text(m.Content).Selectable().Style(s.FontSize(14), s.LineHeight(1.5))
-			} else {
-				markdown.View(m.Content, mdOpts)
-			}
+				// Markdown body (streaming or completed)
+				mdOpts := &markdown.Options{
+					PreserveLineBreaks: true,
+					Menu: func(menu *ui.Menu, _ string) {
+						menu.Item("引用").OnClick(func() {
+							cp := m
+							sh.App.QuoteTarget.Set(&cp)
+						})
+					},
+				}
+				if liveRun != nil {
+					markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
+				} else {
+					markdown.View(m.Content, mdOpts)
+				}
 
-			// Memory Event Light Banners (assistant only: view + one-click revert)
-			if !isUser {
+				// Exception status only when Stopped or Failed
+				if m.Status == protocol.MessageStatusStopped {
+					ui.Text("已停止").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+				} else if m.Status == protocol.MessageStatusFailed {
+					ui.Text("生成失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+				}
+
+				// Single-line quiet memory whisper (NO box/banner!)
 				ui.Dynamic(func() {
 					events := m.MemoryEvents
 					if liveRun != nil {
@@ -473,77 +670,132 @@ func renderMessageRow(sh *ShellUI, bot protocol.BotDTO, msg protocol.MessageDTO,
 					if len(events) == 0 {
 						return
 					}
-					ui.Column().Style(s.Gap(6)).Children(func() {
+					ui.Column().Style(s.Gap(4), s.MarginTop(2)).Children(func() {
 						for _, ev := range events {
 							e := ev
-							prefix := "✨ 记忆已更新"
+							verb := "已记住"
 							if e.Action == protocol.MemoryActionForget || e.Action == protocol.MemoryActionDelete {
-								prefix = "🧹 已遗忘记忆"
+								verb = "已遗忘"
 							}
-							ui.Row().Style(
-								subtleBannerStyle(s.Palette.Border),
-								s.Align(s.Center),
-								s.Justify(s.SpaceBetween),
-								s.Gap(8),
-							).Children(func() {
-								ui.Textf("%s (%s): %s", prefix, e.Scope, e.Summary).Style(s.FontSize(12), s.Grow(1))
-								ui.Row().Style(s.Gap(6)).Children(func() {
-									ui.Button("查看").OnClick(func() {
-										if e.Scope == protocol.MemoryScopeGlobal {
-											sh.SettingsTab.Set(1)
-											sh.ActiveRoute.Set(RouteSettings)
-											go func() { _ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil) }()
-										} else {
-											sh.InspectorOpen.Set(true)
-											bID := bot.ID
-											go func() { _ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeBot, &bID) }()
-										}
-									})
-									if e.CanRevert && e.RevisionID != "" {
-										ui.Button("一键撤销").OnClick(func() {
-											var bID *string
-											if e.Scope == protocol.MemoryScopeBot {
-												id := bot.ID
-												bID = &id
-											}
-											go func() { _ = sh.App.RevertRevision(context.Background(), e.RevisionID, e.Scope, bID) }()
-										})
+							ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
+								ui.Textf("%s「%s」", verb, truncateText(e.Summary, 48)).Style(
+									s.FontSize(11.5),
+									s.TextColor(textTertiaryColor()),
+								)
+								textLinkBtn("查看", s.Palette.Accent, func() {
+									if e.Scope == protocol.MemoryScopeGlobal {
+										sh.SettingsTab.Set(SettingsTabProfile)
+										sh.ActiveRoute.Set(RouteSettings)
+										go func() { _ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil) }()
+									} else {
+										sh.InspectorTab.Set(InspectorTabMemory)
+										sh.InspectorOpen.Set(true)
+										bID := bot.ID
+										go func() { _ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeBot, &bID) }()
 									}
 								})
+								if e.CanRevert && e.RevisionID != "" {
+									textLinkBtn("撤销", s.Palette.Accent, func() {
+										var bID *string
+										if e.Scope == protocol.MemoryScopeBot {
+											id := bot.ID
+											bID = &id
+										}
+										go func() { _ = sh.App.RevertRevision(context.Background(), e.RevisionID, e.Scope, bID) }()
+									})
+								}
 							})
 						}
 					})
 				})
-			}
 
-			// Footer actions: Copy (all), Quote (all), Retry (retryable user msg), Regenerate (strictly latest assistant only)
-			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				ui.Button("复制").Style(s.FontSize(11)).OnClick(func() {
-					copyMessageToClipboard(sh, m, liveRun)
-				})
-
-				ui.Button("引用回复").Style(s.FontSize(11)).OnClick(func() {
-					cp := m
-					sh.App.QuoteTarget.Set(&cp)
-				})
-
-				if isUser {
-					ui.Show(func() bool { return sh.App.RetryableMsgIDs.Get()[m.ID] }, func() {
-						ui.PrimaryButton("重试").Style(s.FontSize(11)).OnClick(func() {
-							go func() { _, _ = sh.App.RetryUserMessage(context.Background(), bot.ID, m) }()
-						})
-					})
-				}
-
-				if isLatestAssistant && liveRun == nil {
-					ui.Show(func() bool { return !sh.App.StreamingBotIDs.Get()[bot.ID] }, func() {
-						ui.Button("重新生成").Style(s.FontSize(11)).OnClick(func() {
-							go func() { _, _ = sh.App.RegenerateLatest(context.Background(), bot.ID, m.ID) }()
-						})
-					})
-				}
+				renderMessageHoverBar(sh, bot, m, liveRun, isUser, isLatestAssistant, false)
 			})
 		})
+	})
+}
+
+func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.QuoteReplyPreviewDTO) {
+	qRole := bot.Name
+	if qp.Role == protocol.MessageRoleUser {
+		qRole = "我"
+	}
+	ui.Row().Style(
+		s.BorderWidth(0, 0, 0, 2),
+		s.BorderColor(s.Palette.Accent),
+		s.Padding(2, 0, 2, 8),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.Radius(3),
+	).OnClick(func() {
+		go func() { _ = sh.App.JumpToMessage(context.Background(), bot.ID, qp.Seq) }()
+	}).Children(func() {
+		ui.Textf("引用 %s (#%d)：%s", qRole, qp.Seq, truncateText(qp.Snippet, 64)).Style(
+			s.FontSize(11.5),
+			s.TextColor(s.Palette.TextMuted),
+			tnumAttr(),
+		)
+	})
+}
+
+func renderMessageHoverBar(sh *ShellUI, bot protocol.BotDTO, m protocol.MessageDTO, liveRun *model.ActiveRunStream, isUser, isLatestAssistant, isRetryable bool) {
+	isMac := sh.IsMacOS()
+	visibility := s.Of(s.Opacity(0), s.GroupHover(s.Opacity(1)))
+	if isRetryable {
+		// Retryable failed / 0-char stopped user message stays immediately visible
+		visibility = s.Opacity(1)
+	}
+
+	bar := ui.Row().Style(
+		s.Align(s.Center),
+		s.Gap(2),
+		s.Padding(2, 4),
+		s.Radius(sh.PillRadius()),
+		visibility,
+	)
+	if isMac {
+		bar.Material(glass.Glass{})
+	} else {
+		bar.Style(
+			s.Background(s.Palette.Background),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border),
+		)
+	}
+
+	miniAct := func(label string, col s.Color, onClick func()) {
+		ui.ButtonBase().
+			Label(label).
+			Style(
+				s.Padding(3, 8),
+				s.Radius(sh.PillRadius()),
+				s.Hover(s.Background(s.Palette.SurfaceHover)),
+			).
+			OnClick(onClick).
+			Children(func() {
+				ui.Text(label).Style(s.FontSize(11), s.TextColor(col))
+			})
+	}
+
+	bar.Children(func() {
+		miniAct("引用", s.Palette.TextMuted, func() {
+			cp := m
+			sh.App.QuoteTarget.Set(&cp)
+		})
+		miniAct("复制", s.Palette.TextMuted, func() {
+			copyMessageToClipboard(sh, m, liveRun)
+		})
+		if isRetryable {
+			miniAct("重试", s.Palette.Accent, func() {
+				go func() { _, _ = sh.App.RetryUserMessage(context.Background(), bot.ID, m) }()
+			})
+		}
+		if isLatestAssistant && liveRun == nil {
+			ui.Show(func() bool { return !sh.App.StreamingBotIDs.Get()[bot.ID] }, func() {
+				miniAct("重新生成", s.Palette.TextMuted, func() {
+					go func() { _, _ = sh.App.RegenerateLatest(context.Background(), bot.ID, m.ID) }()
+				})
+			})
+		}
 	})
 }
 

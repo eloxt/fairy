@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/eloxt/fairy/desktop/model"
@@ -37,18 +38,18 @@ func TestHeadlessAuthLoginRegisterAndPendingGate(t *testing.T) {
 	sh := newTestShell(t)
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1200, 800)
 
-	if !tt.HasText("登录 Fairy") {
-		t.Fatalf("expected login button on initial GateLogin, texts=%v", tt.Texts())
+	if !tt.HasText("登录") || !tt.HasText("注册") || !tt.HasText("重置") {
+		t.Fatalf("expected V3 login segmented control on initial GateLogin, texts=%v", tt.Texts())
 	}
 
 	// Switch to open registration mode -> MUST NOT have email/SMS verification code UI
-	if err := tt.Click("开放注册"); err != nil {
-		t.Fatalf("click 开放注册: %v", err)
+	if err := tt.Click("注册"); err != nil {
+		t.Fatalf("click 注册: %v", err)
 	}
-	if !tt.HasText("提交注册申请") || !tt.HasText("无需邮箱验证码") {
+	if !tt.HasText("提交申请") || !tt.HasText("申请说明（选填）") {
 		t.Fatalf("expected open registration form without email verification, texts=%v", tt.Texts())
 	}
-	if tt.HasText("获取验证码") || tt.HasText("短信验证码") {
+	if tt.HasText("获取验证码") || tt.HasText("短信验证码") || tt.HasText("邮箱验证码") {
 		t.Fatalf("registration form must not contain email/SMS verification UI")
 	}
 
@@ -63,10 +64,10 @@ func TestHeadlessAuthLoginRegisterAndPendingGate(t *testing.T) {
 	sh.App.Gate.Set(model.GatePending)
 	tt.Frame()
 
-	if !tt.HasText("待管理员审核") || !tt.HasText("刷新审核状态") {
+	if !tt.HasText("等待管理员审核") || !tt.HasText("刷新状态") {
 		t.Fatalf("expected pending approval gate UI, texts=%v", tt.Texts())
 	}
-	if tt.HasText("新建 Bot") || tt.HasText("设置与用量") {
+	if tt.HasText("新建助手") || tt.HasText("管理后台") {
 		t.Fatalf("pending user must not see main chat shell")
 	}
 
@@ -168,16 +169,20 @@ func TestHeadlessMainWindowContinuousChatRecallMemoryAndQuote(t *testing.T) {
 		}
 	}
 	// Strictly NO Admin button for normal RoleUser!
-	if tt.HasText("管理员后台") {
-		t.Fatalf("normal user must NEVER see 管理员后台 entry")
+	if tt.HasText("管理后台") || tt.HasText("管理员后台") {
+		t.Fatalf("normal user must NEVER see 管理后台 entry")
+	}
+	// V3 de-noising: zero decorative badges on header/memory
+	if tt.HasText("自动记忆中") || tt.HasText("你的个人贴心助手") {
+		t.Fatalf("V3 chat header must not render decorative auto-memory badge or bio subtitle")
 	}
 
-	// 2. Recall indicator, Memory light banner + One-Click Revert, Quote preview, Retry & Regenerate
+	// 2. Recall indicator, Memory single-line whisper + Revert, Quote preview, Retry & Regenerate
 	if !tt.HasText("已召回 1 条冷记忆") {
 		t.Fatalf("expected collapsible recall_meta indicator")
 	}
-	if !tt.HasText("用户下个月去东京出差") || !tt.HasText("一键撤销") {
-		t.Fatalf("expected memory_event light banner with 一键撤销")
+	if !tt.HasText("用户下个月去东京出差") || !tt.HasText("撤销") || !tt.HasText("查看") {
+		t.Fatalf("expected memory_event single-line whisper with 查看/撤销, texts=%v", tt.Texts())
 	}
 	if !tt.HasText("引用 我 (#1)") {
 		t.Fatalf("expected quote reply preview badge on m-u2")
@@ -189,17 +194,17 @@ func TestHeadlessMainWindowContinuousChatRecallMemoryAndQuote(t *testing.T) {
 		t.Fatalf("expected 重新生成 button on latest assistant message m-a1")
 	}
 
-	// 3. Clicking 引用回复 sets QuoteTarget and displays composer quote preview strip
-	if err := tt.Click("引用回复"); err != nil {
-		t.Fatalf("click 引用回复: %v", err)
+	// 3. Clicking 引用 sets QuoteTarget and displays composer quote preview strip
+	if err := tt.Click("引用"); err != nil {
+		t.Fatalf("click 引用: %v", err)
 	}
 	if !tt.HasText("正在引用") || !tt.HasText("取消引用") {
-		t.Fatalf("expected quote preview strip in composer after clicking 引用回复, texts=%v", tt.Texts())
+		t.Fatalf("expected quote preview strip in composer after clicking 引用, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("取消引用"); err != nil {
 		t.Fatalf("click 取消引用: %v", err)
 	}
-	if tt.HasText("正在引用") {
+	if tt.HasText("取消引用") {
 		t.Fatalf("expected quote preview strip dismissed after 取消引用")
 	}
 }
@@ -322,38 +327,38 @@ func TestHeadlessSettingsUsageAndAdminRBAC(t *testing.T) {
 
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
 
-	// Owner sees 管理员后台 entry
-	if !tt.HasText("管理员后台") {
-		t.Fatalf("owner must see 管理员后台 entry")
+	// Owner sees 管理后台 entry
+	if !tt.HasText("管理后台") {
+		t.Fatalf("owner must see 管理后台 entry")
 	}
 
-	// Open Settings -> Personal Usage tab
-	sh.SettingsTab.Set(2)
+	// Open Settings -> Personal Usage tab (full-width 2-column layout)
+	sh.SettingsTab.Set(SettingsTabUsage)
 	sh.ActiveRoute.Set(RouteSettings)
 	tt.Frame()
-	if !tt.HasText("$1.50") || !tt.HasText("对话主费用 vs 后台记忆费用") || !tt.HasText("按 Bot 费用分布") {
-		t.Fatalf("expected personal usage charts and USD/CNY summary, texts=%v", tt.Texts())
+	if !tt.HasText("$1.50") || !tt.HasText("费用构成") || !tt.HasText("按助手") {
+		t.Fatalf("expected personal usage strip, cost bars and per-bot table, texts=%v", tt.Texts())
 	}
 
-	// Open Admin Dashboard -> Users tab
+	// Open Admin Dashboard -> Users tab (AdminTabUsers = 1)
 	sh.ActiveRoute.Set(RouteAdmin)
-	sh.AdminTab.Set(0)
+	sh.AdminTab.Set(AdminTabUsers)
 	tt.Frame()
-	if !tt.HasText("NewFriend") || !tt.HasText("通过审核") || !tt.HasText("Hi I am Alice's friend") {
+	if !tt.HasText("NewFriend") || !tt.HasText("通过") || !tt.HasText("Hi I am Alice's friend") {
 		t.Fatalf("expected pending user approval controls in Admin view, texts=%v", tt.Texts())
 	}
 
-	// Switch Admin Dashboard -> Models tab
-	sh.AdminTab.Set(1)
+	// Switch Admin Dashboard -> Models tab (AdminTabModels = 0)
+	sh.AdminTab.Set(AdminTabModels)
 	tt.Frame()
 	if !tt.HasText("Claude Sonnet 4") || !tt.HasText("ANTHROPIC_API_KEY") {
 		t.Fatalf("expected platform model pricing row in Admin view, texts=%v", tt.Texts())
 	}
 
-	// Switch Admin Dashboard -> Global Usage tab
-	sh.AdminTab.Set(3)
+	// Switch Admin Dashboard -> Global Usage tab (AdminTabUsage = 3)
+	sh.AdminTab.Set(AdminTabUsage)
 	tt.Frame()
-	if !tt.HasText("$4.50") || !tt.HasText("按用户费用排行") || !tt.HasText("按模型费用分布") {
+	if !tt.HasText("$4.50") || !tt.HasText("按调用分类") || !tt.HasText("按用户") || !tt.HasText("按模型") {
 		t.Fatalf("expected admin global usage analytics, texts=%v", tt.Texts())
 	}
 	// Verify no webview / JS leakage
@@ -378,7 +383,7 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 
 	// Mount BEFORE Bots load -> initially shows empty state
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
-	if !tt.HasText("选择或新建一个 Bot 开始对话") || !tt.HasText("未选择 Bot") {
+	if !tt.HasText("选择或新建一个助手开始对话") || !tt.HasText("未选择助手") {
 		t.Fatalf("expected initial empty bot state before bootstrap, texts=%v", tt.Texts())
 	}
 
@@ -390,15 +395,15 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 	sh.App.SelectedBotID.Set("bot-fairy")
 	tt.Frame()
 
-	if !tt.HasText("与 Fairy 的连续对话") || !tt.HasText("Bot 专属记忆") {
+	if !tt.HasText("Fairy") || !tt.HasText("热记忆容量") || !tt.HasText("新增记忆") {
 		t.Fatalf("expected Fairy chat & inspector auto-mounted after first login, texts=%v", tt.Texts())
 	}
 
-	// Open "+ 新增" memory dialog in Inspector, then flood Bots with unread updates -> dialog MUST stay open!
-	if err := tt.Click("+ 新增"); err != nil {
-		t.Fatalf("click + 新增: %v", err)
+	// Open "新增记忆" dialog in Inspector, then flood Bots with unread updates -> dialog MUST stay open!
+	if err := tt.Click("新增记忆"); err != nil {
+		t.Fatalf("click 新增记忆: %v", err)
 	}
-	if !tt.HasText("新增记忆 · Bot 专属记忆") {
+	if !tt.HasText("新增记忆 · 助手记忆") {
 		t.Fatalf("expected create memory dialog open, texts=%v", tt.Texts())
 	}
 	for i := int64(1); i <= 5; i++ {
@@ -408,15 +413,16 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 		})
 		tt.Frame()
 	}
-	if !tt.HasText("新增记忆 · Bot 专属记忆") {
+	if !tt.HasText("新增记忆 · 助手记忆") {
 		t.Fatalf("background Bots unread updates must NOT tear down open memory dialog, texts=%v", tt.Texts())
 	}
 	_ = tt.Click("取消")
 
 	// Switch SelectedBotID to bot-go -> chat area & inspector switch reactively!
 	sh.App.SelectedBotID.Set("bot-go")
+	sh.InspectorTab.Set(1)
 	tt.Frame()
-	if !tt.HasText("与 Go 架构师 的连续对话") || !tt.HasText("专注高并发") {
+	if !tt.HasText("Go 架构师") || !tt.HasText("专注高并发") {
 		t.Fatalf("expected chat & inspector switched to Go 架构师, texts=%v", tt.Texts())
 	}
 }
@@ -515,13 +521,13 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 
 	// 1. Test 422 budget exceeded inline error inside Create Memory dialog (visible, NOT blocked by backdrop!)
 	return422.Store(true)
-	if err := tt.Click("+ 新增"); err != nil {
-		t.Fatalf("click + 新增: %v", err)
+	if err := tt.Click("新增记忆"); err != nil {
+		t.Fatalf("click 新增记忆: %v", err)
 	}
 	if !tt.HasText("0 / 1000") {
 		t.Fatalf("expected live char counter 0 / 1000, texts=%v", tt.Texts())
 	}
-	if err := tt.Focus("记忆内容"); err != nil {
+	if err := tt.Click("记忆内容"); err != nil {
 		t.Fatalf("focus 记忆内容: %v", err)
 	}
 	tt.Type("一条短记忆触发422")
@@ -537,18 +543,18 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("热记忆容量已满") || !tt.HasText("新增记忆 · Bot 专属记忆") {
+	if !tt.HasText("热记忆容量已满") || !tt.HasText("新增记忆 · 助手记忆") {
 		t.Fatalf("expected inline 422 error inside open create memory dialog, texts=%v", tt.Texts())
 	}
 
 	// 2. Type >400 chars -> live soft warning appears; then >1000 chars -> hard interception with 0 extra HTTP calls!
 	beforeCalls := createCalls.Load()
-	if err := tt.Focus("记忆内容"); err != nil {
+	if err := tt.Click("记忆内容"); err != nil {
 		t.Fatalf("focus 记忆内容: %v", err)
 	}
 	tt.Type(strings.Repeat("记", 405))
 	tt.Frame()
-	if !tt.HasText("当前内容已超过 400 字") {
+	if !tt.HasText("当前已超过 400 字") || !tt.HasText("建议精简") {
 		t.Fatalf("expected >400 char soft warning, texts=%v", tt.Texts())
 	}
 	tt.Type(strings.Repeat("超", 600))
@@ -588,7 +594,7 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 	if err := tt.Click("追加到草稿"); err != nil {
 		t.Fatalf("click 追加到草稿: %v", err)
 	}
-	if err := tt.Focus("合并后的记忆内容"); err != nil {
+	if err := tt.Click("合并后的记忆内容"); err != nil {
 		t.Fatalf("focus editable conflict TextArea: %v", err)
 	}
 	tt.Type(" + 手动合并")
@@ -725,7 +731,7 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 		}
 		renderRootView(sh)
 	}, 1360, 960)
-	if !tt.HasText("注册申请未通过") || !tt.HasText("如需开通，请联系管理员") {
+	if !tt.HasText("注册申请未通过") || !tt.HasText("如需开通请联系管理员处理") {
 		t.Fatalf("expected clear GateRejected copy, texts=%v", tt.Texts())
 	}
 
@@ -745,7 +751,7 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	})
 	app.Gate.Set(model.GateReady)
 	sh.ActiveRoute.Set(RouteAdmin)
-	sh.AdminTab.Set(0)
+	sh.AdminTab.Set(AdminTabUsers)
 	tt.Frame()
 
 	// PM #1: rejected user shows "恢复通过" button calling restore API
@@ -774,9 +780,9 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	}
 
 	// PM #5 & P1-11b: Models tab -> 2 sections (Chat excludes ProviderEmbedding + has 编辑; Embedding section with switch warning)
-	sh.AdminTab.Set(1)
+	sh.AdminTab.Set(AdminTabModels)
 	tt.Frame()
-	if !tt.HasText("① 对话模型列表") || !tt.HasText("② 全局向量检索模型（Embedding）") {
+	if !tt.HasText("对话模型") || !tt.HasText("全局向量检索模型（Embedding）") {
 		t.Fatalf("expected two distinct sections in Admin Models tab, texts=%v", tt.Texts())
 	}
 	if tt.HasText("Legacy Embedding Hidden") {
@@ -795,7 +801,7 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	_ = tt.Click("取消")
 
 	// Modify embedding model name -> live switch warning appears + confirmation dialog on save
-	if err := tt.Focus("向量模型名"); err != nil {
+	if err := tt.Click("向量模型名"); err != nil {
 		t.Fatalf("focus 向量模型名: %v", err)
 	}
 	tt.Type("-v2")
@@ -831,7 +837,7 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	}
 
 	// P1-11c: System Settings tab mounts with real preloaded values (7.3500 / 3200), NOT hardcoded 7.2
-	sh.AdminTab.Set(2)
+	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()
 	if !tt.HasText("7.3500") || !tt.HasText("3200") {
 		t.Fatalf("expected Admin Settings hydrated on mount from AdminSettings.Peek(), texts=%v", tt.Texts())
@@ -841,16 +847,16 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	}
 
 	// P2-6: Global Usage tab has from/to date range inputs & 查询 button
-	sh.AdminTab.Set(3)
+	sh.AdminTab.Set(AdminTabUsage)
 	tt.Frame()
 	if !tt.HasText("开始日期 (from)") || !tt.HasText("结束日期 (to)") || !tt.HasText("查询") {
 		t.Fatalf("expected from/to date filter controls on Admin Usage tab, texts=%v", tt.Texts())
 	}
-	if err := tt.Focus("开始日期 (from)"); err != nil {
+	if err := tt.Click("开始日期 (from)"); err != nil {
 		t.Fatalf("focus from input: %v", err)
 	}
 	tt.Type("2026-02-01")
-	if err := tt.Focus("结束日期 (to)"); err != nil {
+	if err := tt.Click("结束日期 (to)"); err != nil {
 		t.Fatalf("focus to input: %v", err)
 	}
 	tt.Type("2026-02-28")
@@ -873,5 +879,271 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	mu.Unlock()
 	if !strings.Contains(gotQ, "from=2026-02-01") || !strings.Contains(gotQ, "to=2026-02-28") {
 		t.Fatalf("expected /v1/admin/usage queried with from/to range, got %q", gotQ)
+	}
+}
+
+
+func TestHeadlessV3FullWidthNavigationRBACAndNaming(t *testing.T) {
+	sh := newTestShell(t)
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-normal",
+		Email:    "user@fairy.test",
+		Nickname: "NormalUser",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-normal", Name: "Fairy", IsDefault: true},
+		{ID: "bot-2", UserID: "u-normal", Name: "专属科研助手"},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// Chat route shows Bot list & unified "遗忘屏蔽列表" naming (zero "黑名单" anywhere)
+	if !tt.HasText("专属科研助手") || !tt.HasText("遗忘屏蔽列表") {
+		t.Fatalf("expected 3-col chat layout with bot list and 遗忘屏蔽列表, texts=%v", tt.Texts())
+	}
+	if tt.HasText("黑名单") {
+		t.Fatalf("V3 must rename 黑名单 to 遗忘屏蔽列表 everywhere, texts=%v", tt.Texts())
+	}
+
+	// Switch to RouteSettings via sidebar button -> full-width 2-column layout hides Bot list
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("click 设置: %v", err)
+	}
+	if sh.ActiveRoute.Peek() != RouteSettings {
+		t.Fatalf("expected RouteSettings, got %v", sh.ActiveRoute.Peek())
+	}
+	if tt.HasText("专属科研助手") {
+		t.Fatalf("V3 RouteSettings must hide Bot sidebar list for full-width 2-col layout")
+	}
+	if !tt.HasText("通用") || !tt.HasText("全局画像") || !tt.HasText("用量") || !tt.HasText("返回") {
+		t.Fatalf("expected full-width Settings nav items, texts=%v", tt.Texts())
+	}
+
+	// Clicking "返回" returns cleanly to RouteChat
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("click 返回: %v", err)
+	}
+	if sh.ActiveRoute.Peek() != RouteChat || !tt.HasText("专属科研助手") {
+		t.Fatalf("expected return to RouteChat with Bot list restored, texts=%v", tt.Texts())
+	}
+
+	// RBAC Double Guard: even if ActiveRoute is forcibly set to RouteAdmin for RoleUser, access is blocked
+	sh.ActiveRoute.Set(RouteAdmin)
+	tt.Frame()
+	if !tt.HasText("无权限访问管理后台") {
+		t.Fatalf("RBAC guard must block non-admin users on RouteAdmin, texts=%v", tt.Texts())
+	}
+
+	// Owner can enter RouteAdmin -> full-width 2-column layout hides Bot list & has ← 返回
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-owner",
+		Email:    "owner@fairy.test",
+		Nickname: "Owner",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	tt.Frame()
+	if tt.HasText("专属科研助手") {
+		t.Fatalf("V3 RouteAdmin must hide Bot sidebar list for full-width 2-col layout")
+	}
+	if !tt.HasText("模型") || !tt.HasText("用户") || !tt.HasText("系统") || !tt.HasText("全站用量") {
+		t.Fatalf("expected full-width Admin nav items, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("click 返回 from Admin: %v", err)
+	}
+	if sh.ActiveRoute.Peek() != RouteChat {
+		t.Fatalf("expected return to RouteChat from Admin")
+	}
+}
+
+func TestHeadlessV3WindowsNonVibrancyFallbackAndAppearanceToggle(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "windows"
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-win",
+		Email:    "win@fairy.test",
+		Nickname: "WinUser",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-win", Name: "Fairy", IsDefault: true},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+	// Simulate Windows 10 (no Mica vibrancy) + Windows title bar inset
+	tt.SetVibrancy(false)
+	tt.SetTitleBar(ui.TitleBar{Height: 36, Right: 138})
+	tt.Frame()
+
+	// Windows shortcut hint uses Ctrl+K (not ⌘K) and sidebar shows "助手" heading
+	if !tt.HasText("Ctrl+K") || !tt.HasText("助手") {
+		t.Fatalf("expected Windows shortcut label Ctrl+K and 助手 heading, texts=%v", tt.Texts())
+	}
+	// Draggable integrated title bar region is present at top-left
+	if !tt.DragRegionAt(ui.Point{X: 80, Y: 18}) {
+		t.Fatalf("expected draggable Win11 titlebar region at (80, 18)")
+	}
+	// Verify sidebarSurfaceColor returns opaque Win10 fallback color when vibrancy is off
+	if c := sidebarSurfaceColor(false, false); c == s.Transparent {
+		t.Fatalf("Win10 non-vibrancy fallback must not be transparent")
+	}
+	if c := sidebarSurfaceColor(true, false); c != s.Transparent {
+		t.Fatalf("Win11 Mica vibrancy sidebar must be transparent so Mica shows through")
+	}
+
+	// Open Settings -> General and switch Appearance Segmented control ("深色" -> "浅色" -> "自动")
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabGeneral)
+	tt.Frame()
+
+	if !tt.HasText("外观") || !tt.HasText("自动") || !tt.HasText("浅色") || !tt.HasText("深色") {
+		t.Fatalf("expected Appearance segmented control in Settings -> General, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("深色"); err != nil {
+		t.Fatalf("click 深色: %v", err)
+	}
+	if got := sh.App.Appearance.Peek(); got != "dark" {
+		t.Fatalf("expected Appearance='dark' after clicking 深色, got %q", got)
+	}
+	if err := tt.Click("浅色"); err != nil {
+		t.Fatalf("click 浅色: %v", err)
+	}
+	if got := sh.App.Appearance.Peek(); got != "light" {
+		t.Fatalf("expected Appearance='light' after clicking 浅色, got %q", got)
+	}
+	if err := tt.Click("自动"); err != nil {
+		t.Fatalf("click 自动: %v", err)
+	}
+	if got := sh.App.Appearance.Peek(); got != "auto" {
+		t.Fatalf("expected Appearance='auto' after clicking 自动, got %q", got)
+	}
+}
+
+func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T) {
+	var mu sync.Mutex
+	var putReq protocol.UpdateSystemSettingsRequest
+	var putCalled atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/admin/settings" {
+			var req protocol.UpdateSystemSettingsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			putReq = req
+			mu.Unlock()
+			putCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+			resp := protocol.SystemSettingsDTO{
+				ExtractModelID:        req.ExtractModelID,
+				ContextCompactModelID: req.ContextCompactModelID,
+			}
+			if req.USDToCNYRate != nil {
+				resp.USDToCNYRate = *req.USDToCNYRate
+			}
+			if req.MemoryBudget != nil {
+				resp.MemoryBudget = *req.MemoryBudget
+			}
+			_ = json.NewEncoder(w).Encode(protocol.OK(resp))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v3_sys.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-owner", Email: "o@fairy.test", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u-owner", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+	app.AdminModels.Set([]protocol.AdminModelDTO{
+		{ModelDTO: protocol.ModelDTO{ID: "m-fast", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "gpt-4o-mini", DisplayName: "GPT-4o Mini", IsEnabled: true}},
+		{ModelDTO: protocol.ModelDTO{ID: "m-pro", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4", DisplayName: "Claude Sonnet 4", IsEnabled: true}},
+	})
+	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		USDToCNYRate:          7.2,
+		MemoryBudget:          protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+		ExtractModelID:        strPtr("m-fast"),
+		ContextCompactModelID: strPtr("m-pro"),
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// 1. Inspector starts open at 1360px, auto-collapses when resized below 1080px
+	if !sh.InspectorOpen.Peek() {
+		t.Fatalf("expected Inspector open at 1360px")
+	}
+	tt.Resize(1000, 860)
+	tt.Frame()
+	if sh.InspectorOpen.Peek() {
+		t.Fatalf("expected Inspector auto-collapsed when window width < 1080px")
+	}
+
+	// 2. Admin System Settings hydrates extract_model_id & context_compact_model_id and submits them
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabSystem)
+	tt.Frame()
+	if !tt.HasText("记忆提取模型") || !tt.HasText("上下文压缩模型") || !tt.HasText("GPT-4o Mini") || !tt.HasText("Claude Sonnet 4") {
+		t.Fatalf("expected Admin System Settings hydrated with extract/compact model selects, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("保存系统设置"); err != nil {
+		t.Fatalf("click 保存设置: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if putCalled.Load() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !putCalled.Load() {
+		t.Fatalf("expected PUT /v1/admin/settings called")
+	}
+	mu.Lock()
+	gotReq := putReq
+	mu.Unlock()
+	if gotReq.ExtractModelID == nil || *gotReq.ExtractModelID != "m-fast" || gotReq.ContextCompactModelID == nil || *gotReq.ContextCompactModelID != "m-pro" {
+		t.Fatalf("expected extract_model_id=m-fast and context_compact_model_id=m-pro, got %+v", gotReq)
 	}
 }

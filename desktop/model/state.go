@@ -101,6 +101,7 @@ type AppState struct {
 	ServerURL      *ui.Signal[string]
 	GlobalShortcut *ui.Signal[string]
 	AutoUpdate     *ui.Signal[bool]
+	Appearance     *ui.Signal[string]
 
 	Gate        *ui.Signal[AuthGate]
 	CurrentUser *ui.Signal[*protocol.UserDTO]
@@ -142,6 +143,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		ServerURL:      "http://localhost:8080",
 		GlobalShortcut: "CommandOrControl+Shift+F",
 		AutoUpdate:     true,
+		Appearance:     "auto",
 	}
 	if localStore != nil {
 		if loaded, err := localStore.LoadPrefs(); err == nil {
@@ -164,6 +166,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		ServerURL:            ui.NewSignal(prefs.ServerURL),
 		GlobalShortcut:       ui.NewSignal(prefs.GlobalShortcut),
 		AutoUpdate:           ui.NewSignal(prefs.AutoUpdate),
+		Appearance:           ui.NewSignal(normalizeAppearance(prefs.Appearance)),
 		Gate:                 ui.NewSignal(GateLogin),
 		CurrentUser:          ui.NewSignal[*protocol.UserDTO](nil),
 		AuthError:            ui.NewSignal(""),
@@ -331,6 +334,34 @@ func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) erro
 		s.ServerURL.Set(p.ServerURL)
 		s.GlobalShortcut.Set(p.GlobalShortcut)
 		s.AutoUpdate.Set(p.AutoUpdate)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+func normalizeAppearance(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "light":
+		return "light"
+	case "dark":
+		return "dark"
+	default:
+		return "auto"
+	}
+}
+
+// SetAppearance persists the user's preferred appearance mode ("auto", "light", or "dark").
+func (s *AppState) SetAppearance(mode string) error {
+	norm := normalizeAppearance(mode)
+	s.mu.Lock()
+	s.prefs.Appearance = norm
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.Appearance.Set(norm)
 	})
 	if s.Store != nil {
 		return s.Store.SavePrefs(p)

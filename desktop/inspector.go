@@ -28,146 +28,182 @@ func renderInspector(sh *ShellUI) {
 		return ""
 	})
 
-	ui.ScrollView().Style(
-		s.Width(s.Fill),
+	ui.Column().Style(
+		s.Width(282),
+		s.NoShrink(true),
 		s.Height(s.Fill),
-		s.Background(s.Palette.Surface),
+		s.Background(inspectorSurfaceColor(sh.IsMacOS())),
 		s.BorderWidth(0, 0, 0, 1),
 		s.BorderColor(s.Palette.Border),
 	).Children(func() {
-		ui.Dynamic(func() {
-			botID := activeBotID.Get()
-			bot := sh.App.BotByID(botID)
-			if bot == nil {
-				ui.Box().Style(s.Padding(16)).Children(func() {
-					ui.Text("未选择 Bot").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-				})
-				return
-			}
-			b := *bot
+		// Docked top segmented switch: 记忆 (default) | 设置
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(48),
+			s.NoShrink(true),
+			s.Padding(0, 14),
+			s.Align(s.Center),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(s.Palette.Border),
+		).Children(func() {
+			ui.Segmented(sh.InspectorTab, "记忆", "设置").
+				FillEqually().
+				Label("右侧栏视图").
+				Style(s.Width(s.Fill))
+		})
 
-			nameSig := ui.NewSignal(b.Name)
-			avatarSig := ui.NewSignal(b.Avatar)
-			bioSig := ui.NewSignal(b.Bio)
-			promptSig := ui.NewSignal(b.SystemPrompt)
-			autoMemSig := ui.NewSignal(b.AutoMemoryEnabled)
-			pinnedSig := ui.NewSignal(b.IsPinned)
-
-			initialModelLabel := "系统默认模型"
-			for _, m := range sh.App.Models.Peek() {
-				if m.IsEnabled && m.Provider != protocol.ProviderEmbedding && b.ModelID != nil && *b.ModelID == m.ID {
-					initialModelLabel = m.DisplayName
-					break
+		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+			ui.Dynamic(func() {
+				botID := activeBotID.Get()
+				bot := sh.App.BotByID(botID)
+				if bot == nil {
+					ui.Box().Style(s.Padding(16)).Children(func() {
+						ui.Text("未选择助手").Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
+					})
+					return
 				}
+				b := *bot
+
+				// Local form signals bound once per activeBotID (unaffected by background unread refreshes)
+				nameSig := ui.NewSignal(b.Name)
+				avatarSig := ui.NewSignal(b.Avatar)
+				bioSig := ui.NewSignal(b.Bio)
+				promptSig := ui.NewSignal(b.SystemPrompt)
+				autoMemSig := ui.NewSignal(b.AutoMemoryEnabled)
+				pinnedSig := ui.NewSignal(b.IsPinned)
+				initialModelID := ""
+				if b.ModelID != nil {
+					initialModelID = *b.ModelID
+				}
+				selectedModelID := ui.NewSignal(initialModelID)
+				saving := ui.NewSignal(false)
+				saveNote := ui.NewSignal("")
+
+				ui.Box().Style(s.Width(s.Fill), s.Padding(12, 14)).Children(func() {
+					ui.Dynamic(func() {
+						if sh.InspectorTab.Get() == InspectorTabConfig {
+							renderInspectorConfigTab(sh, b, nameSig, avatarSig, bioSig, promptSig, selectedModelID, autoMemSig, pinnedSig, saving, saveNote, deleteConfirmOpen)
+							return
+						}
+						botIDCopy := b.ID
+						renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, sh.App.BotMemory, true)
+					})
+				})
+
+				// Delete custom Bot AlertDialog with exact isolation warning
+				platformAlertDialog(
+					sh,
+					deleteConfirmOpen,
+					"删除助手“"+b.Name+"”？",
+					"删除该助手将同时永久清空其所有聊天记录与该助手专属记忆（不影响您的全局个人画像与其他助手）。此操作不可撤销。",
+					ui.AlertButton{Label: "取消"},
+					ui.AlertButton{
+						Label:       "确认删除",
+						Destructive: true,
+						OnClick: func() {
+							go func() { _ = sh.App.DeleteBot(context.Background(), b.ID) }()
+						},
+					},
+				)
+			})
+		})
+	})
+}
+
+func renderInspectorConfigTab(
+	sh *ShellUI,
+	b protocol.BotDTO,
+	nameSig, avatarSig, bioSig, promptSig, selectedModelID *ui.Signal[string],
+	autoMemSig, pinnedSig, saving *ui.Signal[bool],
+	saveNote *ui.Signal[string],
+	deleteConfirmOpen *ui.Signal[bool],
+) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+		ui.Field("名称", func() {
+			ui.TextInput(nameSig).Style(s.Width(s.Fill))
+		})
+		ui.Field("头像字符", func() {
+			ui.TextInput(avatarSig).Placeholder("留空则取名称首字").Style(s.Width(s.Fill))
+		})
+		ui.Field("简介", func() {
+			ui.TextInput(bioSig).Placeholder("选填").Style(s.Width(s.Fill))
+		})
+		ui.Field("模型", func() {
+			ui.Dynamic(func() {
+				models := sh.App.Models.Get()
+				ids := []string{""}
+				idToLabel := map[string]string{"": "跟随平台默认"}
+				for _, m := range models {
+					if m.IsEnabled && m.Provider != protocol.ProviderEmbedding {
+						ids = append(ids, m.ID)
+						idToLabel[m.ID] = m.DisplayName
+					}
+				}
+				ui.SelectNamed(selectedModelID, ids, func(v string) string {
+					if lbl, ok := idToLabel[v]; ok {
+						return lbl
+					}
+					return "跟随平台默认"
+				}).Style(s.Width(s.Fill))
+			})
+		})
+		ui.Field("System Prompt", func() {
+			ui.TextArea(promptSig).Lines(4, 7).Style(s.Width(s.Fill))
+		})
+
+		kvRow("自动记忆", func() {
+			ui.Switch(autoMemSig, "")
+		})
+		kvRow("侧栏置顶", func() {
+			ui.Switch(pinnedSig, "")
+		})
+
+		ui.Show(func() bool { return saveNote.Get() != "" }, func() {
+			ui.Text(saveNote).Style(s.FontSize(11.5), s.TextColor(s.Palette.Success))
+		})
+
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.MarginTop(6)).Children(func() {
+			if !b.IsDefault {
+				dangerSoftBtn(sh, "删除助手", func() {
+					deleteConfirmOpen.Set(true)
+				})
+			} else {
+				ui.Box()
 			}
-			selectedModelSig := ui.NewSignal(initialModelLabel)
-			saving := ui.NewSignal(false)
-			saveNote := ui.NewSignal("")
-
-			ui.Column().Style(s.Width(s.Fill), s.Padding(14), s.Gap(16)).Children(func() {
-				// Section 1: Bot Configuration
-				ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-					sectionTitle("Bot 信息与配置")
-					ui.Row().Style(s.Gap(8)).Children(func() {
-						ui.TextInput(avatarSig).Placeholder("✨").Label("头像").Style(s.Width(64))
-						ui.TextInput(nameSig).Label("名称").Style(s.Grow(1))
-					})
-					ui.TextInput(bioSig).Placeholder("简介").Label("简介")
-					ui.TextArea(promptSig).Lines(3, 6).Placeholder("系统提示词 (System Prompt)").Label("System Prompt")
-
-					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.Text("模型").Style(s.FontSize(12))
-						ui.Dynamic(func() {
-							modelOptions := []string{"系统默认模型"}
-							for _, m := range sh.App.Models.Get() {
-								if m.IsEnabled && m.Provider != protocol.ProviderEmbedding {
-									modelOptions = append(modelOptions, m.DisplayName)
-								}
-							}
-							ui.Select(selectedModelSig, modelOptions).Style(s.Grow(1))
-						})
-					})
-
-					ui.Toggle(autoMemSig, "开启自动记忆提取")
-					ui.Checkbox(pinnedSig, "在侧边栏置顶")
-
-					ui.Show(func() bool { return saveNote.Get() != "" }, func() {
-						ui.Text(saveNote).Style(s.FontSize(11), s.TextColor(s.Palette.Success))
-					})
-
-					ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						ui.PrimaryButton("保存配置").Disabled(saving).OnClick(func() {
-							n := strings.TrimSpace(nameSig.Peek())
-							if n == "" {
-								return
-							}
-							saving.Set(true)
-							av := strings.TrimSpace(avatarSig.Peek())
-							bio := strings.TrimSpace(bioSig.Peek())
-							pr := promptSig.Peek()
-							auto := autoMemSig.Peek()
-							pin := pinnedSig.Peek()
-							req := protocol.UpdateBotRequest{
-								Name:              &n,
-								Avatar:            &av,
-								Bio:               &bio,
-								SystemPrompt:      &pr,
-								AutoMemoryEnabled: &auto,
-								IsPinned:          &pin,
-							}
-							selLabel := selectedModelSig.Peek()
-							var matchedID string
-							for _, m := range sh.App.Models.Peek() {
-								if m.IsEnabled && m.Provider != protocol.ProviderEmbedding && m.DisplayName == selLabel {
-									matchedID = m.ID
-									break
-								}
-							}
-							if matchedID != "" {
-								req.ModelID = &matchedID
-							} else {
-								req.ClearModelID = true
-							}
-							go func() {
-								_, err := sh.App.UpdateBot(context.Background(), b.ID, req)
-								sh.App.RunOnUI(func() {
-									saving.Set(false)
-									if err == nil {
-										saveNote.Set("配置已保存")
-									}
-								})
-							}()
-						})
-
-						if !b.IsDefault {
-							ui.Button("删除 Bot").Style(s.TextColor(s.Palette.Danger)).OnClick(func() {
-								deleteConfirmOpen.Set(true)
-							})
+			primaryActionBtn(sh, "保存", saving, func() {
+				n := strings.TrimSpace(nameSig.Peek())
+				if n == "" {
+					return
+				}
+				saving.Set(true)
+				av := strings.TrimSpace(avatarSig.Peek())
+				bio := strings.TrimSpace(bioSig.Peek())
+				pr := promptSig.Peek()
+				auto := autoMemSig.Peek()
+				pin := pinnedSig.Peek()
+				req := protocol.UpdateBotRequest{
+					Name:              &n,
+					Avatar:            &av,
+					Bio:               &bio,
+					SystemPrompt:      &pr,
+					AutoMemoryEnabled: &auto,
+					IsPinned:          &pin,
+				}
+				if mid := strings.TrimSpace(selectedModelID.Peek()); mid != "" {
+					req.ModelID = &mid
+				} else {
+					req.ClearModelID = true
+				}
+				go func() {
+					_, err := sh.App.UpdateBot(context.Background(), b.ID, req)
+					sh.App.RunOnUI(func() {
+						saving.Set(false)
+						if err == nil {
+							saveNote.Set("已保存")
 						}
 					})
-				})
-
-				ui.Divider()
-
-				// Section 2: Bot-Scoped Memory Panel (with Meter, CRUD, 409, Revisions, Blocklist)
-				botIDCopy := b.ID
-				renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, sh.App.BotMemory)
+				}()
 			})
-
-			// Delete Bot AlertDialog with exact isolation warning
-			ui.AlertDialog(
-				deleteConfirmOpen,
-				"删除 Bot“"+b.Name+"”？",
-				"删除该 Bot 将同时永久清空其所有聊天记录与该 Bot 专属记忆（不影响您的全局个人画像与其他 Bot）。此操作不可撤销。",
-				ui.AlertButton{Label: "取消"},
-				ui.AlertButton{
-					Label:       "确认删除",
-					Destructive: true,
-					OnClick: func() {
-						go func() { _ = sh.App.DeleteBot(context.Background(), b.ID) }()
-					},
-				},
-			)
 		})
 	})
 }

@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"net/url"
 	"strings"
 
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -23,9 +25,61 @@ func renderAuthGateView(sh *ShellUI) {
 	}
 }
 
+func renderAuthBackdropPanel(sh *ShellUI, content func()) {
+	isMac := sh.IsMacOS()
+	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		// Top draggable region on macOS so traffic lights area can drag the window
+		if isMac {
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Left(0), s.Right(0),
+				s.Height(48),
+			).DragWindow()
+		}
+
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Padding(24),
+		).Children(func() {
+			panel := ui.Column().Style(
+				s.Width(368),
+				s.MaxWidth(s.Fill),
+				s.Padding(26, 24, 22, 24),
+				s.Gap(14),
+			)
+			if isMac {
+				panel.Style(s.Radius(18)).Material(glass.Glass{})
+			} else {
+				panel.Style(
+					s.Radius(8),
+					s.Background(s.Palette.Background),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.BorderStrong),
+				)
+			}
+			panel.Children(content)
+		})
+	})
+}
+
+func shortServerHost(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "未配置服务器"
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return trimmed
+}
+
 func renderLoginRegisterView(sh *ShellUI) {
-	mode := ui.NewSignal("login") // "login" | "register" | "reset"
+	modeIdx := ui.NewSignal(0) // 0=登录, 1=注册, 2=重置
 	serverURL := ui.NewSignal(sh.App.ServerURL.Peek())
+	serverExpanded := ui.NewSignal(false)
 	email := ui.NewSignal("")
 	password := ui.NewSignal("")
 	nickname := ui.NewSignal("")
@@ -33,6 +87,10 @@ func renderLoginRegisterView(sh *ShellUI) {
 	resetCode := ui.NewSignal("")
 	newPassword := ui.NewSignal("")
 	busy := ui.NewSignal(false)
+
+	ui.Watch(modeIdx.Get, func(_, _ int) {
+		sh.App.AuthError.Set("")
+	})
 
 	submitLogin := func() {
 		if busy.Peek() {
@@ -81,95 +139,92 @@ func renderLoginRegisterView(sh *ShellUI) {
 				sh.App.RunOnUI(func() {
 					resetCode.Set("")
 					newPassword.Set("")
-					mode.Set("login")
+					modeIdx.Set(0)
 				})
 			}
 		}()
 	}
 
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.Padding(24),
-	).Children(func() {
-		ui.Column().Style(
-			cardStyle(),
-			s.Width(420),
-			s.MaxWidth(s.Fill),
-			s.Gap(14),
-			s.Padding(24),
-		).Children(func() {
-			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text("Fairy").Style(s.FontSize(26), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
-				ui.Text("云端多 Bot 个人 AI 助手").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-			})
+	renderAuthBackdropPanel(sh, func() {
+		// Centered Brand Logo + Title (no subtitle noise!)
+		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			renderBrandBadge(sh, 40)
+			ui.Text("Fairy").Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		})
 
-			// Mode switcher: Login / Open Registration / Admin Reset-Code
-			ui.Row().Style(s.Gap(8)).Children(func() {
-				tabBtn := func(id, label string) {
-					ui.Button(label).Style(
-						s.Grow(1),
-						s.When(func() bool { return mode.Get() == id },
-							s.Background(s.Palette.Accent),
-							s.TextColor(s.Palette.AccentText),
-						),
-					).OnClick(func() {
-						sh.App.AuthError.Set("")
-						mode.Set(id)
+		// Mode Segmented Control: 登录 / 注册 / 重置
+		ui.Segmented(modeIdx, "登录", "注册", "重置").
+			FillEqually().
+			Label("登录方式").
+			Style(s.Width(s.Fill))
+
+		// Error / Info notices (exception only)
+		ui.Show(func() bool { return sh.App.AuthError.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), sh.App.AuthError)
+		})
+		ui.Show(func() bool { return sh.App.AuthInfo.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Success, subtleFillColor(), sh.App.AuthInfo)
+		})
+
+		// Mode forms using visible ui.Field labels (zero email verification code UI!)
+		ui.Dynamic(func() {
+			switch modeIdx.Get() {
+			case 1:
+				ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+					ui.Field("邮箱", func() {
+						ui.TextInput(email).Placeholder("you@example.com").Style(s.Width(s.Fill))
 					})
-				}
-				tabBtn("login", "登录")
-				tabBtn("register", "开放注册")
-				tabBtn("reset", "重置密码")
-			})
+					ui.Field("昵称", func() {
+						ui.TextInput(nickname).Placeholder("你的昵称").Style(s.Width(s.Fill))
+					})
+					ui.Field("密码", func() {
+						ui.TextInput(password).Password(true).Placeholder("至少 8 位").Style(s.Width(s.Fill))
+					})
+					ui.Field("申请说明（选填）", func() {
+						ui.TextInput(signupNote).Placeholder("便于管理员审核").OnSubmit(submitRegister).Style(s.Width(s.Fill))
+					})
+					primaryActionBtn(sh, "提交申请", busy, submitRegister).Style(s.Width(s.Fill), s.Padding(8, 12))
+				})
+			case 2:
+				ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+					ui.Field("邮箱", func() {
+						ui.TextInput(email).Placeholder("you@example.com").Style(s.Width(s.Fill))
+					})
+					ui.Field("重置码", func() {
+						ui.TextInput(resetCode).Placeholder("管理员签发的一次性重置码").Style(s.Width(s.Fill))
+					})
+					ui.Field("新密码", func() {
+						ui.TextInput(newPassword).Password(true).Placeholder("至少 8 位").OnSubmit(submitReset).Style(s.Width(s.Fill))
+					})
+					primaryActionBtn(sh, "重置密码", busy, submitReset).Style(s.Width(s.Fill), s.Padding(8, 12))
+				})
+			default:
+				ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+					ui.Field("邮箱", func() {
+						ui.TextInput(email).Placeholder("you@example.com").Style(s.Width(s.Fill))
+					})
+					ui.Field("密码", func() {
+						ui.TextInput(password).Password(true).Placeholder("登录密码").OnSubmit(submitLogin).Style(s.Width(s.Fill))
+					})
+					primaryActionBtn(sh, "登录", busy, submitLogin).Style(s.Width(s.Fill), s.Padding(8, 12))
+				})
+			}
+		})
 
-			// Server URL
-			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text("服务器地址").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-				ui.TextInput(serverURL).Placeholder("https://fairy.example.com").Label("服务器地址")
-			})
-
-			// Error / Info notices
-			ui.Show(func() bool { return sh.App.AuthError.Get() != "" }, func() {
-				ui.Box().Style(subtleBannerStyle(s.Palette.Danger)).Children(func() {
-					ui.Text(sh.App.AuthError).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+		// Collapsed Server URL strip at bottom with "更改" toggle
+		ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.PaddingTop(4)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				ui.Text(func() string { return shortServerHost(serverURL.Get()) }).Style(
+					s.FontSize(11.5), s.TextColor(textTertiaryColor()),
+				)
+				textLinkBtn("更改", s.Palette.Accent, func() {
+					serverExpanded.Set(!serverExpanded.Peek())
 				})
 			})
-			ui.Show(func() bool { return sh.App.AuthInfo.Get() != "" }, func() {
-				ui.Box().Style(subtleBannerStyle(s.Palette.Success)).Children(func() {
-					ui.Text(sh.App.AuthInfo).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+			ui.Show(serverExpanded, func() {
+				ui.Field("服务器地址", func() {
+					ui.TextInput(serverURL).Placeholder("https://fairy.example.com").Style(s.Width(s.Fill))
 				})
-			})
-
-			// Dynamic form body per mode (zero email verification code UI!)
-			ui.Dynamic(func() {
-				switch mode.Get() {
-				case "register":
-					ui.Column().Style(s.Gap(10)).Children(func() {
-						ui.TextInput(email).Placeholder("you@example.com").Label("邮箱")
-						ui.TextInput(nickname).Placeholder("你的昵称").Label("昵称")
-						ui.TextInput(password).Password(true).Placeholder("设置登录密码（至少 8 位）").Label("密码")
-						ui.TextInput(signupNote).Placeholder("申请说明（选填，便于管理员快速通过审核）").Label("申请说明")
-						ui.Text("无需邮箱验证码；提交后将由管理员人工审核开通。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-						ui.PrimaryButton("提交注册申请").Style(s.Width(s.Fill)).Disabled(busy).OnClick(submitRegister)
-					})
-				case "reset":
-					ui.Column().Style(s.Gap(10)).Children(func() {
-						ui.TextInput(email).Placeholder("you@example.com").Label("邮箱")
-						ui.TextInput(resetCode).Placeholder("管理员签发的一次性重置码").Label("重置码")
-						ui.TextInput(newPassword).Password(true).Placeholder("新密码（至少 8 位）").OnSubmit(submitReset).Label("新密码")
-						ui.PrimaryButton("确认重置密码").Style(s.Width(s.Fill)).Disabled(busy).OnClick(submitReset)
-					})
-				default:
-					ui.Column().Style(s.Gap(10)).Children(func() {
-						ui.TextInput(email).Placeholder("you@example.com").Label("邮箱")
-						ui.TextInput(password).Password(true).Placeholder("登录密码").OnSubmit(submitLogin).Label("密码")
-						ui.PrimaryButton("登录 Fairy").Style(s.Width(s.Fill)).Disabled(busy).OnClick(submitLogin)
-					})
-				}
 			})
 		})
 	})
@@ -178,42 +233,43 @@ func renderLoginRegisterView(sh *ShellUI) {
 func renderPendingGateView(sh *ShellUI) {
 	refreshing := ui.NewSignal(false)
 	user := sh.App.CurrentUser.Get()
-	emailStr := ""
-	nickStr := ""
+	accountLine := ""
 	if user != nil {
-		emailStr = user.Email
-		nickStr = user.Nickname
+		accountLine = user.Nickname
+		if user.Email != "" {
+			accountLine += " · " + user.Email
+		}
 	}
 
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.Padding(24),
-	).Children(func() {
-		ui.Column().Style(cardStyle(), s.Width(440), s.Gap(14), s.Padding(28)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-				ui.Badge("待管理员审核").Style(s.Background(s.Palette.Warning), s.TextColor(s.Palette.InverseText))
-				ui.Text("账号审核中").Style(s.FontSize(20), s.FontWeight(s.Bold))
+	renderAuthBackdropPanel(sh, func() {
+		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Padding(6, 0)).Children(func() {
+			renderBrandBadge(sh, 38)
+			ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+				statusDot(s.Palette.Warning)
+				ui.Text("等待管理员审核").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			})
-			ui.Textf("当前账号：%s (%s)", nickStr, emailStr).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-			ui.Text("您的账号正在等待管理员审核。审核通过后，系统将自动为您创建默认助手 Fairy，并开放所有对话与记忆功能。").Style(s.FontSize(13), s.LineHeight(1.5))
+			if accountLine != "" {
+				ui.Text(accountLine).Style(s.FontSize(12), s.TextColor(textTertiaryColor()))
+			}
+			ui.Text("审核通过后即可直接开始对话。").Style(
+				s.FontSize(12.5),
+				s.TextColor(s.Palette.TextMuted),
+				s.TextAlign(s.Center),
+			)
 
 			ui.Show(func() bool { return sh.App.AuthError.Get() != "" }, func() {
-				ui.Text(sh.App.AuthError).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), sh.App.AuthError)
 			})
 
-			ui.Row().Style(s.Gap(10), s.MarginTop(6)).Children(func() {
-				ui.PrimaryButton("刷新审核状态").Style(s.Grow(1)).Disabled(refreshing).OnClick(func() {
+			ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8), s.MarginTop(6)).Children(func() {
+				primaryActionBtn(sh, "刷新状态", refreshing, func() {
 					refreshing.Set(true)
 					go func() {
 						defer sh.App.RunOnUI(func() { refreshing.Set(false) })
 						_ = sh.App.RefreshAccountStatus(context.Background())
 					}()
 				})
-				ui.Button("退出登录").OnClick(func() {
+				ghostActionBtn(sh, "退出", func() {
 					go sh.App.Logout(context.Background(), false)
 				})
 			})
@@ -223,35 +279,32 @@ func renderPendingGateView(sh *ShellUI) {
 
 func renderBlockedGateView(sh *ShellUI, gate model.AuthGate) {
 	title := "账号已被停用"
-	badge := "已停用"
-	desc := "您的账号已被管理员停用，本地令牌与缓存已自动清除。如有疑问请联系管理员恢复。"
+	desc := "您的账号已被管理员停用，本地缓存已清除。如有疑问请联系管理员恢复。"
 	if gate == model.GateRejected {
 		title = "注册申请未通过"
-		badge = "已拒绝"
-		desc = "您的注册申请未通过审核，暂无法使用 Fairy。如需开通，请联系管理员处理，或更换其他账号重新登录。"
+		desc = "您的注册申请未通过审核，如需开通请联系管理员处理，或更换其他账号重新登录。"
 	}
 
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.Padding(24),
-	).Children(func() {
-		ui.Column().Style(cardStyle(), s.Width(440), s.Gap(14), s.Padding(28)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-				ui.Badge(badge).Style(s.Background(s.Palette.Danger), s.TextColor(s.Palette.AccentText))
-				ui.Text(title).Style(s.FontSize(20), s.FontWeight(s.Bold))
+	renderAuthBackdropPanel(sh, func() {
+		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Padding(6, 0)).Children(func() {
+			renderBrandBadge(sh, 38)
+			ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
+				statusDot(s.Palette.Danger)
+				ui.Text(title).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			})
-			ui.Text(desc).Style(s.FontSize(13), s.LineHeight(1.5))
+			ui.Text(desc).Style(
+				s.FontSize(12.5),
+				s.TextColor(s.Palette.TextMuted),
+				s.TextAlign(s.Center),
+				s.LineHeight(1.5),
+			)
 			ui.Show(func() bool { return sh.App.AuthError.Get() != "" }, func() {
-				ui.Text(sh.App.AuthError).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), sh.App.AuthError)
 			})
-			ui.PrimaryButton("返回登录").Style(s.Width(s.Fill)).OnClick(func() {
+			primaryActionBtn(sh, "返回登录", nil, func() {
 				sh.App.AuthError.Set("")
 				sh.App.Gate.Set(model.GateLogin)
-			})
+			}).Style(s.MarginTop(6), s.Padding(7, 20))
 		})
 	})
 }

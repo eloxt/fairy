@@ -9,12 +9,16 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
 
+	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
 func renderCommandPalette(sh *ShellUI) {
 	// Cmd/Ctrl+K opens the quick switcher & global message search palette
 	ui.Shortcut(ui.Cmd, ui.KeyK, func() {
+		if sh.App.Gate.Peek() != model.GateReady {
+			return
+		}
 		sh.PaletteState.Open.Set(!sh.PaletteState.Open.Peek())
 	})
 
@@ -44,7 +48,6 @@ func renderCommandPalette(sh *ShellUI) {
 
 	items := ui.NewMemoFunc(func() []command.Item {
 		var out []command.Item
-		// Bot switching commands
 		for _, b := range sh.App.Bots.Get() {
 			detail := truncateText(b.Bio, 48)
 			if detail == "" {
@@ -54,11 +57,10 @@ func renderCommandPalette(sh *ShellUI) {
 				ID:       "bot:" + b.ID,
 				Title:    "助手 · " + b.Name,
 				Detail:   detail,
-				Keywords: b.Name + " bot " + b.Bio,
+				Keywords: b.Name + " bot 助手 " + b.Bio,
 			})
 		}
 
-		// Global message search hits
 		for _, hit := range sh.GlobalSearchHits.Get() {
 			out = append(out, command.Item{
 				ID:       fmt.Sprintf("msg:%s:%d", hit.Message.BotID, hit.Message.Seq),
@@ -68,33 +70,32 @@ func renderCommandPalette(sh *ShellUI) {
 			})
 		}
 
-		// Core shell actions
 		out = append(out,
 			command.Item{
 				ID:       "action:new_bot",
-				Title:    "新建 Bot",
-				Detail:   "创建拥有独立人设与记忆空间的新助手",
-				Keywords: "new create bot 新建",
+				Title:    "新建助手",
+				Detail:   sh.ShortcutLabel("⌘N", "Ctrl+N"),
+				Keywords: "new create bot 新建 助手",
 			},
 			command.Item{
 				ID:       "action:toggle_inspector",
-				Title:    "切换右侧 Bot 信息与记忆面板",
-				Detail:   "折叠或展开右侧栏",
+				Title:    "切换右侧栏",
+				Detail:   sh.ShortcutLabel("⌘\\", "Ctrl+\\"),
 				Keywords: "inspector memory 记忆 面板",
 			},
 			command.Item{
 				ID:       "action:settings",
-				Title:    "打开设置与用量",
-				Detail:   "个人设置、全局个人画像、费用与 Token 用量",
+				Title:    "打开设置",
+				Detail:   sh.ShortcutLabel("⌘,", "Ctrl+,"),
 				Keywords: "settings usage profile 设置 用量 画像",
 			},
 		)
 		if u := sh.App.CurrentUser.Get(); u != nil && u.Role.IsAdmin() {
 			out = append(out, command.Item{
 				ID:       "action:admin",
-				Title:    "打开管理员后台",
-				Detail:   "用户审核、模型价格、系统设置与全局用量",
-				Keywords: "admin owner 管理员 审核 模型",
+				Title:    "打开管理后台",
+				Detail:   "模型、用户、系统与全站用量",
+				Keywords: "admin owner 管理 后台 审核 模型",
 			})
 		}
 		return out

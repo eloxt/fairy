@@ -1,0 +1,14 @@
+{
+  "name": "Fairy",
+  "slug": "fairy",
+  "identifier": "com.eloxt.fairy",
+  "version": "1.0.0",
+  "copyright": "Copyright © 2026 Fairy",
+  "icon": "assets/icon.png",
+  "main": ".",
+  "out": "dist",
+  "macos": {
+    "minimumSystemVersion": "13.0"
+  },
+  "windows": {}
+}

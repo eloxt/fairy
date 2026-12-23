@@ -31,6 +31,7 @@ type LocalPrefs struct {
 	DeviceID       string
 	GlobalShortcut string
 	AutoUpdate     bool
+	Appearance     string // "auto" | "light" | "dark"
 }
 
 // LocalStore provides zero-cgo SQLite local caching isolated strictly by user_id.
@@ -161,6 +162,7 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 		ServerURL:      "http://localhost:8080",
 		GlobalShortcut: "CommandOrControl+Shift+F",
 		AutoUpdate:     true,
+		Appearance:     "auto",
 	}
 	if v, err := s.getMeta("server_url"); err == nil && strings.TrimSpace(v) != "" {
 		p.ServerURL = strings.TrimSpace(v)
@@ -179,6 +181,12 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 	}
 	if v, err := s.getMeta("auto_update"); err == nil && v != "" {
 		p.AutoUpdate = v == "1" || strings.EqualFold(v, "true")
+	}
+	if v, err := s.getMeta("appearance"); err == nil {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "light", "dark", "auto":
+			p.Appearance = strings.ToLower(strings.TrimSpace(v))
+		}
 	}
 	return p, nil
 }
@@ -206,7 +214,14 @@ func (s *LocalStore) SavePrefs(p LocalPrefs) error {
 	if p.AutoUpdate {
 		au = "1"
 	}
-	return s.setMeta("auto_update", au)
+	if err := s.setMeta("auto_update", au); err != nil {
+		return err
+	}
+	appMode := strings.ToLower(strings.TrimSpace(p.Appearance))
+	if appMode != "light" && appMode != "dark" {
+		appMode = "auto"
+	}
+	return s.setMeta("appearance", appMode)
 }
 
 func (s *LocalStore) SaveUser(u protocol.UserDTO) error {
