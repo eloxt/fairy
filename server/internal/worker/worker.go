@@ -1,0 +1,530 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/memory"
+	"github.com/eloxt/fairy/server/internal/store"
+	"github.com/eloxt/fairy/server/internal/usage"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+const (
+	DefaultPollInterval     = 500 * time.Millisecond
+	DefaultTTLSweepInterval = 1 * time.Hour
+)
+
+// Worker executes asynchronous PostgreSQL SKIP LOCKED background jobs:
+// memory_extract, topic_compact, memory_embed, and ttl_sweep.
+type Worker struct {
+	store        store.Store
+	router       *llm.Router
+	memSvc       *memory.Service
+	usageSvc     *usage.Service
+	logger       *slog.Logger
+	pollInterval time.Duration
+	nowFn        func() time.Time
+
+	mu               sync.Mutex
+	lastExtractedSeq map[string]int64
+}
+
+func New(st store.Store, router *llm.Router, memSvc *memory.Service, usageSvc *usage.Service, logger *slog.Logger) *Worker {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Worker{
+		store:            st,
+		router:           router,
+		memSvc:           memSvc,
+		usageSvc:         usageSvc,
+		logger:           logger,
+		pollInterval:     DefaultPollInterval,
+		nowFn:            time.Now,
+		lastExtractedSeq: make(map[string]int64),
+	}
+}
+
+func (w *Worker) SetNowFunc(fn func() time.Time) {
+	w.nowFn = fn
+}
+
+func (w *Worker) now() time.Time {
+	if w.nowFn != nil {
+		return w.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// Run polls and executes background jobs until ctx is canceled.
+func (w *Worker) Run(ctx context.Context) {
+	pollTicker := time.NewTicker(w.pollInterval)
+	defer pollTicker.Stop()
+
+	ttlTicker := time.NewTicker(DefaultTTLSweepInterval)
+	defer ttlTicker.Stop()
+
+	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindTTLSweep,
+		DedupeKey: "ttl_sweep",
+		Payload:   json.RawMessage(`{}`),
+		RunAfter:  w.now(),
+	})
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ttlTicker.C:
+			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+				Kind:      store.JobKindTTLSweep,
+				DedupeKey: "ttl_sweep",
+				Payload:   json.RawMessage(`{}`),
+				RunAfter:  w.now(),
+			})
+		case <-pollTicker.C:
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				processed, err := w.ProcessOne(ctx, w.now())
+				if err != nil {
+					w.logger.Warn("worker job execution failed", "error", err)
+				}
+				if !processed {
+					break
+				}
+			}
+		}
+	}
+}
+
+// ProcessOne claims and executes at most one due job. Returns (true, err) if a job was claimed.
+func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
+	if now.IsZero() {
+		now = w.now()
+	}
+	job, err := w.store.ClaimNextJob(ctx, now)
+	if err != nil {
+		return false, err
+	}
+	if job == nil {
+		return false, nil
+	}
+
+	var execErr error
+	switch job.Kind {
+	case store.JobKindMemoryExtract:
+		execErr = w.handleMemoryExtract(ctx, *job, now)
+	case store.JobKindTopicCompact:
+		execErr = w.handleTopicCompact(ctx, *job, now)
+	case store.JobKindMemoryEmbed:
+		execErr = w.handleMemoryEmbed(ctx, *job)
+	case store.JobKindTTLSweep:
+		_, execErr = w.store.SweepExpiredMemories(ctx, now)
+	default:
+		execErr = fmt.Errorf("unknown bg_job kind: %s", job.Kind)
+	}
+
+	if execErr != nil {
+		var retryAfter *time.Time
+		if job.Attempts < job.MaxAttempts {
+			backoff := 30 * time.Second * time.Duration(1<<(job.Attempts-1))
+			t := now.Add(backoff)
+			retryAfter = &t
+		}
+		_ = w.store.FailJob(ctx, job.ID, execErr.Error(), retryAfter)
+		return true, execErr
+	}
+	if err := w.store.CompleteJob(ctx, job.ID); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now time.Time) error {
+	var payload struct {
+		UserID string `json:"user_id"`
+		BotID  string `json:"bot_id"`
+	}
+	if err := json.Unmarshal(job.Payload, &payload); err != nil {
+		return fmt.Errorf("decode memory_extract payload: %w", err)
+	}
+	if payload.UserID == "" || payload.BotID == "" {
+		return errors.New("memory_extract payload missing user_id or bot_id")
+	}
+
+	bot, err := w.store.GetBotByID(ctx, payload.UserID, payload.BotID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if !bot.AutoMemoryEnabled {
+		return nil
+	}
+
+	// Skip calling LLM if both global and bot hot budgets have auto-extract paused.
+	if w.memSvc != nil {
+		botID := bot.ID
+		gList, gErr := w.memSvc.ListMemories(ctx, payload.UserID, protocol.MemoryScopeGlobal, nil, nil)
+		bList, bErr := w.memSvc.ListMemories(ctx, payload.UserID, protocol.MemoryScopeBot, &botID, nil)
+		if gErr == nil && bErr == nil && gList.Budget.AutoExtractPaused && bList.Budget.AutoExtractPaused {
+			return nil
+		}
+	}
+
+	cursorKey := payload.UserID + ":" + payload.BotID
+	w.mu.Lock()
+	afterSeq := w.lastExtractedSeq[cursorKey]
+	w.mu.Unlock()
+
+	var afterPtr *int64
+	if afterSeq > 0 {
+		v := afterSeq
+		afterPtr = &v
+	}
+	msgs, _, _, err := w.store.ListMessages(ctx, store.MessageListFilter{
+		UserID:          payload.UserID,
+		BotID:           payload.BotID,
+		AfterSeq:        afterPtr,
+		Limit:           24,
+		ExcludeStatuses: []protocol.MessageStatus{protocol.MessageStatusSuperseded, protocol.MessageStatusFailed},
+	})
+	if err != nil {
+		return err
+	}
+	if len(msgs) == 0 {
+		return nil
+	}
+
+	hasUserMsg := false
+	var maxSeq int64
+	var transcript strings.Builder
+	for _, m := range msgs {
+		if m.Seq > maxSeq {
+			maxSeq = m.Seq
+		}
+		if m.Role == protocol.MessageRoleUser {
+			hasUserMsg = true
+		}
+		transcript.WriteString(fmt.Sprintf("[id=%s role=%s] %s\n", m.ID, m.Role, m.Content))
+	}
+	if !hasUserMsg {
+		return nil
+	}
+
+	model, err := w.resolveTaskModel(ctx, "memory_extract_model")
+	if err != nil {
+		return err
+	}
+	if w.router == nil {
+		return errors.New("llm router not configured")
+	}
+
+	sysPrompt := `You are Fairy's strict background memory extractor.
+Extract ONLY durable, factual user preferences or personal profile statements explicitly stated by the user.
+Return a strict JSON array of objects:
+[{"scope":"global|bot","action":"create|update","content":"...","source_message_id":"...","source_quote":"exact quote from user message","expires_at":"optional RFC3339"}]
+Rules:
+- source_message_id MUST refer to a message with role=user.
+- source_quote MUST be a verbatim substring from that user message.
+- Never invent numbers, dates, URLs, emails, or file paths not present in the user message.
+- If there are no durable facts to extract, return [].`
+
+	botID := payload.BotID
+	jobID := job.ID
+	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeMemoryExtract, model, sysPrompt, transcript.String())
+	if err != nil {
+		return err
+	}
+
+	candidates, err := parseExtractionCandidates(rawText)
+	if err != nil {
+		return fmt.Errorf("parse memory extraction JSON: %w", err)
+	}
+
+	for _, cand := range candidates {
+		ver := memory.VerifyGrounding(cand, msgs)
+		if !ver.Passed {
+			w.logger.Info("rejected ungrounded auto-memory candidate",
+				"user_id", payload.UserID,
+				"bot_id", payload.BotID,
+				"reason", ver.Reason,
+			)
+			continue
+		}
+
+		scope := cand.Scope
+		if scope != protocol.MemoryScopeGlobal && scope != protocol.MemoryScopeBot {
+			scope = protocol.MemoryScopeBot
+		}
+		var targetBotID *string
+		if scope == protocol.MemoryScopeBot {
+			b := payload.BotID
+			targetBotID = &b
+		}
+		var expiresAt *time.Time
+		if cand.ExpiresAt != nil && strings.TrimSpace(*cand.ExpiresAt) != "" {
+			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(*cand.ExpiresAt)); err == nil {
+				utc := t.UTC()
+				expiresAt = &utc
+			}
+		}
+		srcID := cand.SourceMessageID
+
+		_, err := w.memSvc.UpsertMemory(ctx, memory.UpsertInput{
+			UserID:          payload.UserID,
+			Scope:           scope,
+			BotID:           targetBotID,
+			Content:         cand.Content,
+			Source:          protocol.MemorySourceAuto,
+			Actor:           protocol.MemoryActorAsyncWorker,
+			SourceMessageID: &srcID,
+			SourceQuote:     cand.SourceQuote,
+			ExpiresAt:       expiresAt,
+		})
+		if err != nil {
+			w.logger.Info("skipped auto-memory upsert", "reason", err.Error())
+			continue
+		}
+	}
+
+	w.mu.Lock()
+	if maxSeq > w.lastExtractedSeq[cursorKey] {
+		w.lastExtractedSeq[cursorKey] = maxSeq
+	}
+	w.mu.Unlock()
+	_ = now
+	return nil
+}
+
+func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time.Time) error {
+	var payload struct {
+		UserID    string `json:"user_id"`
+		BotID     string `json:"bot_id"`
+		SegmentID string `json:"segment_id"`
+	}
+	if err := json.Unmarshal(job.Payload, &payload); err != nil {
+		return fmt.Errorf("decode topic_compact payload: %w", err)
+	}
+	seg, err := w.store.GetTopicSegmentByID(ctx, payload.UserID, payload.SegmentID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+
+	msgs, err := w.store.ListMessagesBySeqRange(ctx, payload.UserID, payload.BotID, seg.StartSeq, seg.EndSeq)
+	if err != nil {
+		return err
+	}
+	if len(msgs) == 0 {
+		return nil
+	}
+
+	var transcript strings.Builder
+	for _, m := range msgs {
+		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+			continue
+		}
+		transcript.WriteString(fmt.Sprintf("%s: %s\n", m.Role, m.Content))
+	}
+	if strings.TrimSpace(transcript.String()) == "" {
+		return nil
+	}
+
+	model, err := w.resolveTaskModel(ctx, "context_compact_model")
+	if err != nil {
+		return err
+	}
+
+	sysPrompt := `Summarize this closed conversation segment concisely (<= 250 tokens) for future context recall.
+Return strict JSON: {"summary":"concise summary","key_entities":["entity1","entity2"]}.`
+
+	botID := payload.BotID
+	jobID := job.ID
+	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeContextCompact, model, sysPrompt, transcript.String())
+	if err != nil {
+		return err
+	}
+
+	summary, entities := parseTopicCompactResponse(rawText)
+	if summary == "" {
+		summary = strings.TrimSpace(rawText)
+	}
+	seg.Summary = summary
+	seg.KeyEntities = entities
+	seg.Status = store.TopicSegmentClosed
+
+	if w.router != nil && summary != "" {
+		if vecs, err := w.router.EmbedAndBill(ctx, payload.UserID, &botID, &jobID, []string{summary}); err == nil && len(vecs) > 0 {
+			seg.Embedding = vecs[0]
+		}
+	}
+
+	_, err = w.store.UpdateTopicSegment(ctx, seg)
+	return err
+}
+
+func (w *Worker) handleMemoryEmbed(ctx context.Context, job store.BGJob) error {
+	var payload struct {
+		UserID   string `json:"user_id"`
+		MemoryID string `json:"memory_id"`
+	}
+	if err := json.Unmarshal(job.Payload, &payload); err != nil {
+		return fmt.Errorf("decode memory_embed payload: %w", err)
+	}
+	mem, err := w.store.GetMemoryByID(ctx, payload.UserID, payload.MemoryID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if w.router == nil {
+		return errors.New("llm router not configured")
+	}
+	jobID := job.ID
+	vecs, err := w.router.EmbedAndBill(ctx, payload.UserID, mem.BotID, &jobID, []string{mem.Content})
+	if err != nil {
+		return err
+	}
+	if len(vecs) > 0 {
+		mem.Embedding = vecs[0]
+		_, err = w.store.UpdateMemoryForce(ctx, mem)
+		return err
+	}
+	return nil
+}
+
+func (w *Worker) resolveTaskModel(ctx context.Context, settingKey string) (store.Model, error) {
+	if rec, ok, err := w.store.GetSetting(ctx, settingKey); err == nil && ok {
+		var cfg struct {
+			ModelID string `json:"model_id"`
+		}
+		if json.Unmarshal(rec.ValueJSON, &cfg) == nil && strings.TrimSpace(cfg.ModelID) != "" {
+			if mod, err := w.store.GetModelByID(ctx, strings.TrimSpace(cfg.ModelID)); err == nil && mod.IsEnabled {
+				return mod, nil
+			}
+		}
+	}
+	def, err := w.store.GetDefaultModel(ctx)
+	if err != nil {
+		return store.Model{}, err
+	}
+	if def == nil || !def.IsEnabled {
+		return store.Model{}, errors.New("no enabled model configured for background worker")
+	}
+	return *def, nil
+}
+
+func (w *Worker) runLLMAndBill(
+	ctx context.Context,
+	userID string,
+	botID *string,
+	jobID *string,
+	callType protocol.UsageCallType,
+	model store.Model,
+	systemPrompt string,
+	userPrompt string,
+) (string, llm.TokenUsage, error) {
+	stream, err := w.router.Stream(ctx, llm.StreamRequest{
+		Model:        model,
+		SystemPrefix: systemPrompt,
+		Messages:     []llm.ChatMessage{{Role: llm.RoleUser, Content: userPrompt}},
+		MaxTokens:    1024,
+	})
+	if err != nil {
+		return "", llm.TokenUsage{}, err
+	}
+	var sb strings.Builder
+	var u llm.TokenUsage
+	for chunk := range stream {
+		if chunk.Err != nil {
+			return "", u, chunk.Err
+		}
+		sb.WriteString(chunk.Delta)
+		if chunk.Usage != nil {
+			u = *chunk.Usage
+		}
+	}
+	if w.usageSvc != nil && !u.IsZero() {
+		modID := model.ID
+		_, _ = w.usageSvc.RecordUsage(context.Background(), usage.RecordInput{
+			UserID:           userID,
+			BotID:            botID,
+			JobID:            jobID,
+			CallType:         callType,
+			ModelID:          &modID,
+			Provider:         string(model.Provider),
+			ModelName:        model.DisplayName,
+			InputTokens:      u.InputTokens,
+			CacheWriteTokens: u.CacheWriteTokens,
+			CacheReadTokens:  u.CacheReadTokens,
+			OutputTokens:     u.OutputTokens,
+			PriceSnapshot: &usage.PriceSnapshot{
+				InputMicros:      model.PriceInputMicros,
+				CacheWriteMicros: model.PriceCacheWriteMicros,
+				CacheReadMicros:  model.PriceCacheReadMicros,
+				OutputMicros:     model.PriceOutputMicros,
+			},
+		})
+	}
+	return strings.TrimSpace(sb.String()), u, nil
+}
+
+func stripCodeFence(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "```") {
+		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+			s = s[idx+1:]
+		}
+		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
+	}
+	return strings.TrimSpace(s)
+}
+
+func parseExtractionCandidates(raw string) ([]memory.ExtractionCandidate, error) {
+	cleaned := stripCodeFence(raw)
+	if cleaned == "" {
+		return nil, nil
+	}
+	var list []memory.ExtractionCandidate
+	if err := json.Unmarshal([]byte(cleaned), &list); err == nil {
+		return list, nil
+	}
+	var wrapper struct {
+		Candidates []memory.ExtractionCandidate `json:"candidates"`
+		Memories   []memory.ExtractionCandidate `json:"memories"`
+	}
+	if err := json.Unmarshal([]byte(cleaned), &wrapper); err == nil {
+		if len(wrapper.Candidates) > 0 {
+			return wrapper.Candidates, nil
+		}
+		return wrapper.Memories, nil
+	}
+	return nil, fmt.Errorf("invalid extraction JSON: %s", cleaned)
+}
+
+func parseTopicCompactResponse(raw string) (string, []string) {
+	cleaned := stripCodeFence(raw)
+	var parsed struct {
+		Summary     string   `json:"summary"`
+		KeyEntities []string `json:"key_entities"`
+	}
+	if err := json.Unmarshal([]byte(cleaned), &parsed); err == nil && strings.TrimSpace(parsed.Summary) != "" {
+		return strings.TrimSpace(parsed.Summary), parsed.KeyEntities
+	}
+	return strings.TrimSpace(cleaned), nil
+}

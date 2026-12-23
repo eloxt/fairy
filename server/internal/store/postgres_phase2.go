@@ -1,0 +1,1274 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func (s *PostgresStore) UpdateBotActiveRun(ctx context.Context, userID, botID string, activeRunID *string) error {
+	tag, err := s.db.Exec(ctx, `
+		UPDATE bots SET active_run_id = $3::uuid, updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL`,
+		botID, userID, activeRunID,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) UpdateBotLastMessage(ctx context.Context, userID, botID string, seq int64, at *time.Time, preview string) error {
+	_, err := s.db.Exec(ctx, `
+		UPDATE bots
+		SET last_message_seq = GREATEST(last_message_seq, $3),
+		    last_message_at = CASE WHEN $3 >= last_message_seq THEN $4 ELSE last_message_at END,
+		    last_message_preview = CASE WHEN $3 >= last_message_seq THEN $5 ELSE last_message_preview END,
+		    updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL`,
+		botID, userID, seq, at, preview,
+	)
+	return err
+}
+
+const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, recall_meta, memory_events, token_count, created_at, updated_at`
+
+func scanMessage(row pgx.Row) (Message, error) {
+	var msg Message
+	var role, status string
+	var recallRaw, memEventsRaw []byte
+	err := row.Scan(
+		&msg.ID, &msg.BotID, &msg.UserID, &msg.Seq, &msg.ClientMsgID,
+		&role, &msg.Content, &status,
+		&msg.ReplyToMessageID, &msg.ParentUserMessageID, &msg.TopicSegmentID,
+		&recallRaw, &memEventsRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Message{}, ErrNotFound
+	}
+	if err != nil {
+		return Message{}, err
+	}
+	msg.Role = protocol.MessageRole(role)
+	msg.Status = protocol.MessageStatus(status)
+	if len(recallRaw) > 0 && string(recallRaw) != "null" {
+		var rm protocol.RecallMetaDTO
+		if json.Unmarshal(recallRaw, &rm) == nil {
+			msg.RecallMeta = &rm
+		}
+	}
+	if len(memEventsRaw) > 0 && string(memEventsRaw) != "null" {
+		var evts []protocol.MemoryEventDTO
+		if json.Unmarshal(memEventsRaw, &evts) == nil {
+			msg.MemoryEvents = evts
+		}
+	}
+	return msg, nil
+}
+
+func (s *PostgresStore) CreateMessage(ctx context.Context, msg Message) (Message, error) {
+	if msg.ClientMsgID != nil && *msg.ClientMsgID != "" {
+		existing, err := s.GetMessageByClientID(ctx, msg.UserID, msg.BotID, *msg.ClientMsgID)
+		if err == nil {
+			return existing, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return Message{}, err
+		}
+	}
+	if msg.ID == "" {
+		msg.ID = uuid.NewString()
+	}
+	if msg.Seq <= 0 {
+		var nextSeq int64
+		if err := s.db.QueryRow(ctx, `
+			SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE bot_id = $1::uuid`, msg.BotID).Scan(&nextSeq); err != nil {
+			return Message{}, err
+		}
+		msg.Seq = nextSeq
+	}
+	var recallJSON, memEventsJSON any
+	if msg.RecallMeta != nil {
+		raw, _ := json.Marshal(msg.RecallMeta)
+		recallJSON = string(raw)
+	}
+	if len(msg.MemoryEvents) > 0 {
+		raw, _ := json.Marshal(msg.MemoryEvents)
+		memEventsJSON = string(raw)
+	}
+	row := s.db.QueryRow(ctx, `
+		INSERT INTO messages (
+			id, bot_id, user_id, seq, client_msg_id, role, content, status,
+			reply_to_message_id, parent_user_message_id, topic_segment_id,
+			recall_meta, memory_events, token_count
+		)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::jsonb, $13::jsonb, $14)
+		RETURNING `+messageSelectCols,
+		msg.ID, msg.BotID, msg.UserID, msg.Seq, msg.ClientMsgID,
+		string(msg.Role), msg.Content, string(msg.Status),
+		msg.ReplyToMessageID, msg.ParentUserMessageID, msg.TopicSegmentID,
+		recallJSON, memEventsJSON, msg.TokenCount,
+	)
+	created, err := scanMessage(row)
+	if err != nil && isUniqueViolation(err) && msg.ClientMsgID != nil && *msg.ClientMsgID != "" {
+		return s.GetMessageByClientID(ctx, msg.UserID, msg.BotID, *msg.ClientMsgID)
+	}
+	return created, err
+}
+
+func (s *PostgresStore) GetMessageByClientID(ctx context.Context, userID, botID, clientMsgID string) (Message, error) {
+	return scanMessage(s.db.QueryRow(ctx, `
+		SELECT `+messageSelectCols+` FROM messages
+		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND client_msg_id = $3::uuid`,
+		userID, botID, clientMsgID))
+}
+
+func (s *PostgresStore) GetMessageByID(ctx context.Context, userID, botID, msgID string) (Message, error) {
+	return scanMessage(s.db.QueryRow(ctx, `
+		SELECT `+messageSelectCols+` FROM messages
+		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND id = $3::uuid`,
+		userID, botID, msgID))
+}
+
+func (s *PostgresStore) GetMessageByIDForUser(ctx context.Context, userID, msgID string) (Message, error) {
+	return scanMessage(s.db.QueryRow(ctx, `
+		SELECT `+messageSelectCols+` FROM messages
+		WHERE user_id = $1::uuid AND id = $2::uuid`,
+		userID, msgID))
+}
+
+func (s *PostgresStore) UpdateMessage(ctx context.Context, msg Message) (Message, error) {
+	var recallJSON, memEventsJSON any
+	if msg.RecallMeta != nil {
+		raw, _ := json.Marshal(msg.RecallMeta)
+		recallJSON = string(raw)
+	}
+	if len(msg.MemoryEvents) > 0 {
+		raw, _ := json.Marshal(msg.MemoryEvents)
+		memEventsJSON = string(raw)
+	}
+	return scanMessage(s.db.QueryRow(ctx, `
+		UPDATE messages
+		SET content = $4,
+		    status = $5,
+		    topic_segment_id = $6::uuid,
+		    recall_meta = $7::jsonb,
+		    memory_events = $8::jsonb,
+		    token_count = $9,
+		    updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid
+		RETURNING `+messageSelectCols,
+		msg.ID, msg.UserID, msg.BotID, msg.Content, string(msg.Status),
+		msg.TopicSegmentID, recallJSON, memEventsJSON, msg.TokenCount,
+	))
+}
+
+func (s *PostgresStore) DeleteMessage(ctx context.Context, userID, botID, msgID string) error {
+	tag, err := s.db.Exec(ctx, `DELETE FROM messages WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid`, msgID, userID, botID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) GetLatestMessage(ctx context.Context, userID, botID string) (Message, error) {
+	return scanMessage(s.db.QueryRow(ctx, `
+		SELECT `+messageSelectCols+` FROM messages
+		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status <> 'superseded'
+		ORDER BY seq DESC LIMIT 1`, userID, botID))
+}
+
+func (s *PostgresStore) GetLatestAssistantMessage(ctx context.Context, userID, botID string) (Message, error) {
+	return scanMessage(s.db.QueryRow(ctx, `
+		SELECT `+messageSelectCols+` FROM messages
+		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND role = 'assistant' AND status <> 'superseded'
+		ORDER BY seq DESC LIMIT 1`, userID, botID))
+}
+
+func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilter) ([]Message, bool, bool, error) {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	excl := make([]string, len(filter.ExcludeStatuses))
+	for i, st := range filter.ExcludeStatuses {
+		excl[i] = string(st)
+	}
+	exclClause := ""
+	if len(excl) > 0 {
+		exclClause = " AND NOT (status = ANY($4::text[]))"
+	}
+
+	readRows := func(rows pgx.Rows) ([]Message, error) {
+		defer rows.Close()
+		var out []Message
+		for rows.Next() {
+			msg, err := scanMessage(rows)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, msg)
+		}
+		return out, rows.Err()
+	}
+
+	if filter.AroundSeq != nil {
+		half := limit / 2
+		argsBefore := []any{filter.UserID, filter.BotID, *filter.AroundSeq}
+		qBefore := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq <= $3`
+		if len(excl) > 0 {
+			qBefore += exclClause
+			argsBefore = append(argsBefore, excl)
+		}
+		qBefore += fmt.Sprintf(` ORDER BY seq DESC LIMIT %d`, half+2)
+		rowsB, err := s.db.Query(ctx, qBefore, argsBefore...)
+		if err != nil {
+			return nil, false, false, err
+		}
+		before, err := readRows(rowsB)
+		if err != nil {
+			return nil, false, false, err
+		}
+		hasMoreBefore := len(before) > half+1
+		if hasMoreBefore {
+			before = before[:half+1]
+		}
+		for i, j := 0, len(before)-1; i < j; i, j = i+1, j-1 {
+			before[i], before[j] = before[j], before[i]
+		}
+
+		remain := limit - len(before)
+		if remain < 0 {
+			remain = 0
+		}
+		argsAfter := []any{filter.UserID, filter.BotID, *filter.AroundSeq}
+		qAfter := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq > $3`
+		if len(excl) > 0 {
+			qAfter += exclClause
+			argsAfter = append(argsAfter, excl)
+		}
+		qAfter += fmt.Sprintf(` ORDER BY seq ASC LIMIT %d`, remain+1)
+		rowsA, err := s.db.Query(ctx, qAfter, argsAfter...)
+		if err != nil {
+			return nil, false, false, err
+		}
+		after, err := readRows(rowsA)
+		if err != nil {
+			return nil, false, false, err
+		}
+		hasMoreAfter := len(after) > remain
+		if hasMoreAfter {
+			after = after[:remain]
+		}
+		return append(before, after...), hasMoreBefore, hasMoreAfter, nil
+	}
+
+	if filter.AfterSeq != nil {
+		args := []any{filter.UserID, filter.BotID, *filter.AfterSeq}
+		q := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq > $3`
+		if len(excl) > 0 {
+			q += exclClause
+			args = append(args, excl)
+		}
+		q += fmt.Sprintf(` ORDER BY seq ASC LIMIT %d`, limit+1)
+		rows, err := s.db.Query(ctx, q, args...)
+		if err != nil {
+			return nil, false, false, err
+		}
+		out, err := readRows(rows)
+		if err != nil {
+			return nil, false, false, err
+		}
+		hasMoreAfter := len(out) > limit
+		if hasMoreAfter {
+			out = out[:limit]
+		}
+		return out, true, hasMoreAfter, nil
+	}
+
+	if filter.BeforeSeq != nil {
+		args := []any{filter.UserID, filter.BotID, *filter.BeforeSeq}
+		q := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq < $3`
+		if len(excl) > 0 {
+			q += exclClause
+			args = append(args, excl)
+		}
+		q += fmt.Sprintf(` ORDER BY seq DESC LIMIT %d`, limit+1)
+		rows, err := s.db.Query(ctx, q, args...)
+		if err != nil {
+			return nil, false, false, err
+		}
+		out, err := readRows(rows)
+		if err != nil {
+			return nil, false, false, err
+		}
+		hasMoreBefore := len(out) > limit
+		if hasMoreBefore {
+			out = out[:limit]
+		}
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+		return out, hasMoreBefore, true, nil
+	}
+
+	args := []any{filter.UserID, filter.BotID}
+	q := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid`
+	if len(excl) > 0 {
+		q += ` AND NOT (status = ANY($3::text[]))`
+		args = append(args, excl)
+	}
+	q += fmt.Sprintf(` ORDER BY seq DESC LIMIT %d`, limit+1)
+	rows, err := s.db.Query(ctx, q, args...)
+	if err != nil {
+		return nil, false, false, err
+	}
+	out, err := readRows(rows)
+	if err != nil {
+		return nil, false, false, err
+	}
+	hasMoreBefore := len(out) > limit
+	if hasMoreBefore {
+		out = out[:limit]
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, hasMoreBefore, false, nil
+}
+
+func (s *PostgresStore) ListMessagesBySeqRange(ctx context.Context, userID, botID string, startSeq, endSeq int64) ([]Message, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if endSeq > 0 {
+		rows, err = s.db.Query(ctx, `
+			SELECT `+messageSelectCols+` FROM messages
+			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq >= $3 AND seq <= $4
+			  AND status NOT IN ('superseded', 'failed')
+			ORDER BY seq ASC`, userID, botID, startSeq, endSeq)
+	} else {
+		rows, err = s.db.Query(ctx, `
+			SELECT `+messageSelectCols+` FROM messages
+			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq >= $3
+			  AND status NOT IN ('superseded', 'failed')
+			ORDER BY seq ASC`, userID, botID, startSeq)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		msg, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, msg)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ListRecentMessagesInSegment(ctx context.Context, userID, botID, segmentID string, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 24
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if segmentID != "" {
+		rows, err = s.db.Query(ctx, `
+			SELECT `+messageSelectCols+` FROM messages
+			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND topic_segment_id = $3::uuid
+			  AND status NOT IN ('superseded', 'failed')
+			ORDER BY seq DESC LIMIT $4`, userID, botID, segmentID, limit)
+	} else {
+		rows, err = s.db.Query(ctx, `
+			SELECT `+messageSelectCols+` FROM messages
+			WHERE user_id = $1::uuid AND bot_id = $2::uuid
+			  AND status NOT IN ('superseded', 'failed')
+			ORDER BY seq DESC LIMIT $3`, userID, botID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		msg, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, msg)
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID *string, query string, limit int) ([]MessageSearchHit, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	sqlStr := `
+		SELECT m.id::text, m.bot_id::text, m.user_id::text, m.seq, m.client_msg_id::text,
+		       m.role, m.content, m.status, m.reply_to_message_id::text, m.parent_user_message_id::text,
+		       m.topic_segment_id::text, m.recall_meta, m.memory_events, m.token_count,
+		       m.created_at, m.updated_at, b.name,
+		       GREATEST(ts_rank(to_tsvector('simple', m.content), plainto_tsquery('simple', $2)), similarity(m.content, $2)) AS score
+		FROM messages m
+		JOIN bots b ON b.id = m.bot_id AND b.deleted_at IS NULL
+		WHERE m.user_id = $1::uuid
+		  AND m.status NOT IN ('superseded', 'failed')
+		  AND (
+		      to_tsvector('simple', m.content) @@ plainto_tsquery('simple', $2)
+		      OR m.content ILIKE '%' || $2 || '%'
+		      OR m.content % $2
+		  )`
+	args := []any{userID, q}
+	if botID != nil && *botID != "" {
+		sqlStr += ` AND m.bot_id = $3::uuid ORDER BY score DESC, m.created_at DESC LIMIT $4`
+		args = append(args, *botID, limit)
+	} else {
+		sqlStr += ` ORDER BY score DESC, m.created_at DESC LIMIT $3`
+		args = append(args, limit)
+	}
+	rows, err := s.db.Query(ctx, sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var hits []MessageSearchHit
+	for rows.Next() {
+		var msg Message
+		var role, status, botName string
+		var recallRaw, memEventsRaw []byte
+		var score float64
+		if err := rows.Scan(
+			&msg.ID, &msg.BotID, &msg.UserID, &msg.Seq, &msg.ClientMsgID,
+			&role, &msg.Content, &status,
+			&msg.ReplyToMessageID, &msg.ParentUserMessageID, &msg.TopicSegmentID,
+			&recallRaw, &memEventsRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
+			&botName, &score,
+		); err != nil {
+			return nil, err
+		}
+		msg.Role = protocol.MessageRole(role)
+		msg.Status = protocol.MessageStatus(status)
+		hits = append(hits, MessageSearchHit{Message: msg, BotName: botName, Score: score})
+	}
+	return hits, rows.Err()
+}
+
+const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, status, created_at, updated_at`
+
+func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
+	var seg TopicSegment
+	var vecStr *string
+	var status string
+	err := row.Scan(
+		&seg.ID, &seg.BotID, &seg.UserID, &seg.StartSeq, &seg.EndSeq,
+		&seg.Summary, &seg.KeyEntities, &vecStr, &status, &seg.CreatedAt, &seg.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return TopicSegment{}, ErrNotFound
+	}
+	if err != nil {
+		return TopicSegment{}, err
+	}
+	seg.Embedding = ParseVectorLiteral(vecStr)
+	seg.Status = TopicSegmentStatus(status)
+	return seg, nil
+}
+
+func (s *PostgresStore) CreateTopicSegment(ctx context.Context, seg TopicSegment) (TopicSegment, error) {
+	if seg.ID == "" {
+		seg.ID = uuid.NewString()
+	}
+	if seg.Status == "" {
+		seg.Status = TopicSegmentOpen
+	}
+	if seg.KeyEntities == nil {
+		seg.KeyEntities = []string{}
+	}
+	return scanTopicSegment(s.db.QueryRow(ctx, `
+		INSERT INTO topic_segments (id, bot_id, user_id, start_seq, end_seq, summary, key_entities, embedding, status)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::vector, $9)
+		RETURNING `+segmentSelectCols,
+		seg.ID, seg.BotID, seg.UserID, seg.StartSeq, seg.EndSeq,
+		seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding), string(seg.Status),
+	))
+}
+
+func (s *PostgresStore) GetOpenTopicSegment(ctx context.Context, userID, botID string) (*TopicSegment, error) {
+	seg, err := scanTopicSegment(s.db.QueryRow(ctx, `
+		SELECT `+segmentSelectCols+` FROM topic_segments
+		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status = 'open'
+		ORDER BY start_seq DESC LIMIT 1`, userID, botID))
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &seg, nil
+}
+
+func (s *PostgresStore) GetTopicSegmentByID(ctx context.Context, userID, segmentID string) (TopicSegment, error) {
+	return scanTopicSegment(s.db.QueryRow(ctx, `
+		SELECT `+segmentSelectCols+` FROM topic_segments
+		WHERE user_id = $1::uuid AND id = $2::uuid`, userID, segmentID))
+}
+
+func (s *PostgresStore) UpdateTopicSegment(ctx context.Context, seg TopicSegment) (TopicSegment, error) {
+	if seg.KeyEntities == nil {
+		seg.KeyEntities = []string{}
+	}
+	return scanTopicSegment(s.db.QueryRow(ctx, `
+		UPDATE topic_segments
+		SET end_seq = $3, summary = $4, key_entities = $5, embedding = $6::vector, status = $7, updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid
+		RETURNING `+segmentSelectCols,
+		seg.ID, seg.UserID, seg.EndSeq, seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding), string(seg.Status),
+	))
+}
+
+func (s *PostgresStore) ListClosedTopicSegments(ctx context.Context, userID, botID string, limit int) ([]TopicSegment, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT `+segmentSelectCols+` FROM topic_segments
+		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status = 'closed'
+		ORDER BY end_seq DESC LIMIT $3`, userID, botID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TopicSegment
+	for rows.Next() {
+		seg, err := scanTopicSegment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, seg)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) SearchTopicSegmentsHybrid(ctx context.Context, userID, botID, query string, queryVec []float32, topK int) ([]ScoredTopicSegment, error) {
+	if topK <= 0 {
+		topK = 15
+	}
+	rrf := make(map[string]ScoredTopicSegment)
+	const k = 60.0
+
+	if vecLit := FormatVectorLiteral(queryVec); vecLit != nil {
+		rows, err := s.db.Query(ctx, `
+			SELECT `+segmentSelectCols+` FROM topic_segments
+			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status = 'closed'
+			  AND summary <> '' AND embedding IS NOT NULL
+			ORDER BY embedding <=> $3::vector ASC
+			LIMIT $4`, userID, botID, *vecLit, topK)
+		if err != nil {
+			return nil, err
+		}
+		rank := 0
+		for rows.Next() {
+			seg, err := scanTopicSegment(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rank++
+			cur := rrf[seg.ID]
+			cur.Segment = seg
+			cur.Score += 1.0 / (k + float64(rank))
+			rrf[seg.ID] = cur
+		}
+		rows.Close()
+	}
+
+	if q := strings.TrimSpace(query); q != "" {
+		rows, err := s.db.Query(ctx, `
+			SELECT `+segmentSelectCols+` FROM topic_segments
+			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status = 'closed' AND summary <> ''
+			  AND (to_tsvector('simple', summary) @@ plainto_tsquery('simple', $3) OR summary ILIKE '%' || $3 || '%' OR summary % $3)
+			ORDER BY GREATEST(ts_rank(to_tsvector('simple', summary), plainto_tsquery('simple', $3)), similarity(summary, $3)) DESC
+			LIMIT $4`, userID, botID, q, topK)
+		if err != nil {
+			return nil, err
+		}
+		rank := 0
+		for rows.Next() {
+			seg, err := scanTopicSegment(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rank++
+			cur := rrf[seg.ID]
+			cur.Segment = seg
+			cur.Score += 1.0 / (k + float64(rank))
+			rrf[seg.ID] = cur
+		}
+		rows.Close()
+	}
+
+	out := make([]ScoredTopicSegment, 0, len(rrf))
+	for _, v := range rrf {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	if len(out) > topK {
+		out = out[:topK]
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) AcquireMemoryScopeLock(ctx context.Context, userID string, botID *string) error {
+	_, err := s.db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, scopeLockKey(userID, botID))
+	return err
+}
+
+const memorySelectCols = `id::text, user_id::text, bot_id::text, tier, status, content, source, source_message_id::text, source_quote, is_pinned, expires_at, version, content_hash, token_estimate, embedding::text, created_at, updated_at`
+
+func scanMemory(row pgx.Row) (Memory, error) {
+	var mem Memory
+	var tier, status, source string
+	var vecStr *string
+	err := row.Scan(
+		&mem.ID, &mem.UserID, &mem.BotID, &tier, &status, &mem.Content, &source,
+		&mem.SourceMessageID, &mem.SourceQuote, &mem.IsPinned, &mem.ExpiresAt,
+		&mem.Version, &mem.ContentHash, &mem.TokenEstimate, &vecStr, &mem.CreatedAt, &mem.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Memory{}, ErrNotFound
+	}
+	if err != nil {
+		return Memory{}, err
+	}
+	mem.Tier = protocol.MemoryTier(tier)
+	mem.Status = protocol.MemoryStatus(status)
+	mem.Source = protocol.MemorySource(source)
+	mem.Embedding = ParseVectorLiteral(vecStr)
+	return mem, nil
+}
+
+func (s *PostgresStore) CreateMemory(ctx context.Context, mem Memory) (Memory, error) {
+	if mem.ID == "" {
+		mem.ID = uuid.NewString()
+	}
+	if mem.Version <= 0 {
+		mem.Version = 1
+	}
+	if mem.Tier == "" {
+		mem.Tier = protocol.MemoryTierHot
+	}
+	if mem.Status == "" {
+		mem.Status = protocol.MemoryStatusActive
+	}
+	return scanMemory(s.db.QueryRow(ctx, `
+		INSERT INTO memories (
+			id, user_id, bot_id, tier, status, content, source,
+			source_message_id, source_quote, is_pinned, expires_at,
+			version, content_hash, token_estimate, embedding
+		)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::uuid, $9, $10, $11, $12, $13, $14, $15::vector)
+		RETURNING `+memorySelectCols,
+		mem.ID, mem.UserID, mem.BotID, string(mem.Tier), string(mem.Status), mem.Content, string(mem.Source),
+		mem.SourceMessageID, mem.SourceQuote, mem.IsPinned, mem.ExpiresAt,
+		mem.Version, mem.ContentHash, mem.TokenEstimate, FormatVectorLiteral(mem.Embedding),
+	))
+}
+
+func (s *PostgresStore) GetMemoryByID(ctx context.Context, userID, memoryID string) (Memory, error) {
+	return scanMemory(s.db.QueryRow(ctx, `
+		SELECT `+memorySelectCols+` FROM memories WHERE user_id = $1::uuid AND id = $2::uuid`, userID, memoryID))
+}
+
+func (s *PostgresStore) ListMemories(ctx context.Context, filter MemoryFilter) ([]Memory, error) {
+	now := filter.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	clauses := []string{"user_id = $1::uuid"}
+	args := []any{filter.UserID}
+	idx := 2
+
+	switch filter.Scope {
+	case protocol.MemoryScopeGlobal:
+		clauses = append(clauses, "bot_id IS NULL")
+	case protocol.MemoryScopeBot:
+		if filter.BotID == nil {
+			return nil, nil
+		}
+		clauses = append(clauses, fmt.Sprintf("bot_id = $%d::uuid", idx))
+		args = append(args, *filter.BotID)
+		idx++
+	default:
+		if filter.BotID != nil {
+			clauses = append(clauses, fmt.Sprintf("(bot_id IS NULL OR bot_id = $%d::uuid)", idx))
+			args = append(args, *filter.BotID)
+			idx++
+		}
+	}
+
+	if filter.Tier != nil {
+		clauses = append(clauses, fmt.Sprintf("tier = $%d", idx))
+		args = append(args, string(*filter.Tier))
+		idx++
+	}
+	if len(filter.Statuses) > 0 {
+		sts := make([]string, len(filter.Statuses))
+		for i, st := range filter.Statuses {
+			sts[i] = string(st)
+		}
+		clauses = append(clauses, fmt.Sprintf("status = ANY($%d::text[])", idx))
+		args = append(args, sts)
+		idx++
+	}
+	if !filter.IncludeExpired {
+		clauses = append(clauses, fmt.Sprintf("(expires_at IS NULL OR expires_at > $%d)", idx))
+		args = append(args, now.UTC())
+		idx++
+	}
+
+	q := `SELECT ` + memorySelectCols + ` FROM memories WHERE ` + strings.Join(clauses, " AND ") + ` ORDER BY created_at ASC, id ASC`
+	rows, err := s.db.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Memory
+	for rows.Next() {
+		mem, err := scanMemory(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, mem)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpdateMemoryOptimistic(ctx context.Context, mem Memory, expectedVersion int) (Memory, error) {
+	updated, err := scanMemory(s.db.QueryRow(ctx, `
+		UPDATE memories
+		SET tier = $3, status = $4, content = $5, is_pinned = $6, expires_at = $7,
+		    version = version + 1, content_hash = $8, token_estimate = $9,
+		    embedding = COALESCE($10::vector, embedding), updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid AND version = $11
+		RETURNING `+memorySelectCols,
+		mem.ID, mem.UserID, string(mem.Tier), string(mem.Status), mem.Content, mem.IsPinned, mem.ExpiresAt,
+		mem.ContentHash, mem.TokenEstimate, FormatVectorLiteral(mem.Embedding), expectedVersion,
+	))
+	if errors.Is(err, ErrNotFound) {
+		latest, getErr := s.GetMemoryByID(ctx, mem.UserID, mem.ID)
+		if getErr != nil {
+			return Memory{}, getErr
+		}
+		return latest, ErrConflict
+	}
+	return updated, err
+}
+
+func (s *PostgresStore) UpdateMemoryForce(ctx context.Context, mem Memory) (Memory, error) {
+	return scanMemory(s.db.QueryRow(ctx, `
+		UPDATE memories
+		SET tier = $3, status = $4, content = $5, is_pinned = $6, expires_at = $7,
+		    version = version + 1, content_hash = $8, token_estimate = $9,
+		    embedding = COALESCE($10::vector, embedding), updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid
+		RETURNING `+memorySelectCols,
+		mem.ID, mem.UserID, string(mem.Tier), string(mem.Status), mem.Content, mem.IsPinned, mem.ExpiresAt,
+		mem.ContentHash, mem.TokenEstimate, FormatVectorLiteral(mem.Embedding),
+	))
+}
+
+func (s *PostgresStore) SearchColdMemoriesHybrid(ctx context.Context, userID string, botID *string, query string, queryVec []float32, now time.Time, topK int) ([]ScoredMemory, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if topK <= 0 {
+		topK = 15
+	}
+	rrf := make(map[string]ScoredMemory)
+	const k = 60.0
+
+	scopeSQL := "bot_id IS NULL"
+	if botID != nil && *botID != "" {
+		scopeSQL = "(bot_id IS NULL OR bot_id = $5::uuid)"
+	}
+
+	if vecLit := FormatVectorLiteral(queryVec); vecLit != nil {
+		args := []any{userID, now.UTC(), *vecLit, topK}
+		if botID != nil && *botID != "" {
+			args = append(args, *botID)
+		}
+		rows, err := s.db.Query(ctx, `
+			SELECT `+memorySelectCols+` FROM memories
+			WHERE user_id = $1::uuid AND tier = 'cold' AND status = 'active'
+			  AND (expires_at IS NULL OR expires_at > $2)
+			  AND `+scopeSQL+`
+			  AND embedding IS NOT NULL
+			ORDER BY embedding <=> $3::vector ASC
+			LIMIT $4`, args...)
+		if err != nil {
+			return nil, err
+		}
+		rank := 0
+		for rows.Next() {
+			mem, err := scanMemory(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rank++
+			cur := rrf[mem.ID]
+			cur.Memory = mem
+			cur.Score += 1.0 / (k + float64(rank))
+			rrf[mem.ID] = cur
+		}
+		rows.Close()
+	}
+
+	if q := strings.TrimSpace(query); q != "" {
+		args := []any{userID, now.UTC(), q, topK}
+		if botID != nil && *botID != "" {
+			args = append(args, *botID)
+		}
+		rows, err := s.db.Query(ctx, `
+			SELECT `+memorySelectCols+` FROM memories
+			WHERE user_id = $1::uuid AND tier = 'cold' AND status = 'active'
+			  AND (expires_at IS NULL OR expires_at > $2)
+			  AND `+scopeSQL+`
+			  AND (to_tsvector('simple', content) @@ plainto_tsquery('simple', $3) OR content ILIKE '%' || $3 || '%' OR content % $3)
+			ORDER BY GREATEST(ts_rank(to_tsvector('simple', content), plainto_tsquery('simple', $3)), similarity(content, $3)) DESC
+			LIMIT $4`, args...)
+		if err != nil {
+			return nil, err
+		}
+		rank := 0
+		for rows.Next() {
+			mem, err := scanMemory(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			rank++
+			cur := rrf[mem.ID]
+			cur.Memory = mem
+			cur.Score += 1.0 / (k + float64(rank))
+			rrf[mem.ID] = cur
+		}
+		rows.Close()
+	}
+
+	out := make([]ScoredMemory, 0, len(rrf))
+	for _, v := range rrf {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	if len(out) > topK {
+		out = out[:topK]
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) SweepExpiredMemories(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tag, err := s.db.Exec(ctx, `
+		UPDATE memories
+		SET status = 'expired', tier = 'cold', version = version + 1, updated_at = $1
+		WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= $1`, now.UTC())
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+const revisionSelectCols = `id::text, memory_id::text, user_id::text, bot_id::text, action, before_snapshot, after_snapshot, blocklist_ids::text[], actor, trigger_message_id::text, reverted_by_revision_id::text, created_at`
+
+func scanMemoryRevision(row pgx.Row) (MemoryRevision, error) {
+	var rev MemoryRevision
+	var action, actor string
+	var beforeRaw, afterRaw []byte
+	err := row.Scan(
+		&rev.ID, &rev.MemoryID, &rev.UserID, &rev.BotID, &action,
+		&beforeRaw, &afterRaw, &rev.BlocklistIDs, &actor,
+		&rev.TriggerMessageID, &rev.RevertedByRevisionID, &rev.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return MemoryRevision{}, ErrNotFound
+	}
+	if err != nil {
+		return MemoryRevision{}, err
+	}
+	rev.Action = protocol.MemoryRevisionAction(action)
+	rev.Actor = protocol.MemoryRevisionActor(actor)
+	rev.BeforeSnapshot = beforeRaw
+	rev.AfterSnapshot = afterRaw
+	return rev, nil
+}
+
+func (s *PostgresStore) CreateMemoryRevision(ctx context.Context, rev MemoryRevision) (MemoryRevision, error) {
+	if rev.ID == "" {
+		rev.ID = uuid.NewString()
+	}
+	if rev.BlocklistIDs == nil {
+		rev.BlocklistIDs = []string{}
+	}
+	var beforeArg, afterArg any
+	if len(rev.BeforeSnapshot) > 0 {
+		beforeArg = string(rev.BeforeSnapshot)
+	}
+	if len(rev.AfterSnapshot) > 0 {
+		afterArg = string(rev.AfterSnapshot)
+	}
+	return scanMemoryRevision(s.db.QueryRow(ctx, `
+		INSERT INTO memory_revisions (
+			id, memory_id, user_id, bot_id, action, before_snapshot, after_snapshot,
+			blocklist_ids, actor, trigger_message_id, reverted_by_revision_id
+		)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, $6::jsonb, $7::jsonb, $8::uuid[], $9, $10::uuid, $11::uuid)
+		RETURNING `+revisionSelectCols,
+		rev.ID, rev.MemoryID, rev.UserID, rev.BotID, string(rev.Action),
+		beforeArg, afterArg, rev.BlocklistIDs, string(rev.Actor),
+		rev.TriggerMessageID, rev.RevertedByRevisionID,
+	))
+}
+
+func (s *PostgresStore) GetMemoryRevisionByID(ctx context.Context, userID, revisionID string) (MemoryRevision, error) {
+	return scanMemoryRevision(s.db.QueryRow(ctx, `
+		SELECT `+revisionSelectCols+` FROM memory_revisions WHERE user_id = $1::uuid AND id = $2::uuid`, userID, revisionID))
+}
+
+func (s *PostgresStore) ListMemoryRevisions(ctx context.Context, userID string, botID *string, limit int) ([]MemoryRevision, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if botID != nil {
+		if *botID == "" {
+			rows, err = s.db.Query(ctx, `SELECT `+revisionSelectCols+` FROM memory_revisions WHERE user_id = $1::uuid AND bot_id IS NULL ORDER BY created_at DESC LIMIT $2`, userID, limit)
+		} else {
+			rows, err = s.db.Query(ctx, `SELECT `+revisionSelectCols+` FROM memory_revisions WHERE user_id = $1::uuid AND bot_id = $2::uuid ORDER BY created_at DESC LIMIT $3`, userID, *botID, limit)
+		}
+	} else {
+		rows, err = s.db.Query(ctx, `SELECT `+revisionSelectCols+` FROM memory_revisions WHERE user_id = $1::uuid ORDER BY created_at DESC LIMIT $2`, userID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MemoryRevision
+	for rows.Next() {
+		rev, err := scanMemoryRevision(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rev)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ListMemoryRevisionsByTriggerMessage(ctx context.Context, userID, triggerMessageID string) ([]MemoryRevision, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT `+revisionSelectCols+` FROM memory_revisions
+		WHERE user_id = $1::uuid AND trigger_message_id = $2::uuid
+		ORDER BY created_at ASC`, userID, triggerMessageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MemoryRevision
+	for rows.Next() {
+		rev, err := scanMemoryRevision(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rev)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) MarkRevisionReverted(ctx context.Context, userID, revisionID, revertedByRevisionID string) error {
+	tag, err := s.db.Exec(ctx, `
+		UPDATE memory_revisions SET reverted_by_revision_id = $3::uuid
+		WHERE user_id = $1::uuid AND id = $2::uuid`, userID, revisionID, revertedByRevisionID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+const blocklistSelectCols = `id::text, user_id::text, bot_id::text, intent_text, normalized_keywords, embedding::text, source_message_id::text, is_active, created_at, updated_at`
+
+func scanBlocklistItem(row pgx.Row) (MemoryBlocklistItem, error) {
+	var item MemoryBlocklistItem
+	var vecStr *string
+	err := row.Scan(
+		&item.ID, &item.UserID, &item.BotID, &item.IntentText,
+		&item.NormalizedKeywords, &vecStr, &item.SourceMessageID,
+		&item.IsActive, &item.CreatedAt, &item.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return MemoryBlocklistItem{}, ErrNotFound
+	}
+	if err != nil {
+		return MemoryBlocklistItem{}, err
+	}
+	item.Embedding = ParseVectorLiteral(vecStr)
+	return item, nil
+}
+
+func (s *PostgresStore) CreateBlocklistItem(ctx context.Context, item MemoryBlocklistItem) (MemoryBlocklistItem, error) {
+	if item.ID == "" {
+		item.ID = uuid.NewString()
+	}
+	if item.NormalizedKeywords == nil {
+		item.NormalizedKeywords = []string{}
+	}
+	return scanBlocklistItem(s.db.QueryRow(ctx, `
+		INSERT INTO memory_blocklist (id, user_id, bot_id, intent_text, normalized_keywords, embedding, source_message_id, is_active)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6::vector, $7::uuid, $8)
+		RETURNING `+blocklistSelectCols,
+		item.ID, item.UserID, item.BotID, item.IntentText, item.NormalizedKeywords,
+		FormatVectorLiteral(item.Embedding), item.SourceMessageID, item.IsActive,
+	))
+}
+
+func (s *PostgresStore) GetBlocklistItemByID(ctx context.Context, userID, itemID string) (MemoryBlocklistItem, error) {
+	return scanBlocklistItem(s.db.QueryRow(ctx, `
+		SELECT `+blocklistSelectCols+` FROM memory_blocklist WHERE user_id = $1::uuid AND id = $2::uuid`, userID, itemID))
+}
+
+func (s *PostgresStore) ListBlocklistItems(ctx context.Context, userID string, botID *string, activeOnly bool) ([]MemoryBlocklistItem, error) {
+	clauses := []string{"user_id = $1::uuid"}
+	args := []any{userID}
+	idx := 2
+	if activeOnly {
+		clauses = append(clauses, "is_active = true")
+	}
+	if botID != nil {
+		if *botID == "" {
+			clauses = append(clauses, "bot_id IS NULL")
+		} else {
+			clauses = append(clauses, fmt.Sprintf("(bot_id IS NULL OR bot_id = $%d::uuid)", idx))
+			args = append(args, *botID)
+			idx++
+		}
+	}
+	rows, err := s.db.Query(ctx, `SELECT `+blocklistSelectCols+` FROM memory_blocklist WHERE `+strings.Join(clauses, " AND ")+` ORDER BY created_at DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MemoryBlocklistItem
+	for rows.Next() {
+		item, err := scanBlocklistItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) SetBlocklistItemActive(ctx context.Context, userID, itemID string, active bool) (MemoryBlocklistItem, error) {
+	return scanBlocklistItem(s.db.QueryRow(ctx, `
+		UPDATE memory_blocklist SET is_active = $3, updated_at = now()
+		WHERE user_id = $1::uuid AND id = $2::uuid
+		RETURNING `+blocklistSelectCols, userID, itemID, active))
+}
+
+func (s *PostgresStore) GetLatestSyncSeq(ctx context.Context, userID string) (int64, error) {
+	var seq int64
+	err := s.db.QueryRow(ctx, `SELECT COALESCE(MAX(change_seq), 0) FROM sync_events WHERE user_id = $1::uuid`, userID).Scan(&seq)
+	return seq, err
+}
+
+func (s *PostgresStore) GetOldestSyncSeq(ctx context.Context, userID string) (int64, error) {
+	var seq int64
+	err := s.db.QueryRow(ctx, `SELECT COALESCE(MIN(change_seq), 0) FROM sync_events WHERE user_id = $1::uuid`, userID).Scan(&seq)
+	return seq, err
+}
+
+func (s *PostgresStore) ListSyncEvents(ctx context.Context, userID string, sinceSeq int64, limit int) ([]SyncEvent, bool, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT change_seq, user_id::text, entity_type, entity_id::text, op, payload, created_at
+		FROM sync_events
+		WHERE user_id = $1::uuid AND change_seq > $2
+		ORDER BY change_seq ASC
+		LIMIT $3`, userID, sinceSeq, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var out []SyncEvent
+	for rows.Next() {
+		var evt SyncEvent
+		var et, op string
+		if err := rows.Scan(&evt.ChangeSeq, &evt.UserID, &et, &evt.EntityID, &op, &evt.Payload, &evt.CreatedAt); err != nil {
+			return nil, false, err
+		}
+		evt.EntityType = protocol.SyncEntityType(et)
+		evt.Op = protocol.SyncOp(op)
+		out = append(out, evt)
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, rows.Err()
+}
+
+const jobSelectCols = `id::text, kind, dedupe_key, payload, status, run_after, attempts, max_attempts, last_error, locked_at, created_at`
+
+func scanBGJob(row pgx.Row) (BGJob, error) {
+	var j BGJob
+	var kind, status string
+	err := row.Scan(&j.ID, &kind, &j.DedupeKey, &j.Payload, &status, &j.RunAfter, &j.Attempts, &j.MaxAttempts, &j.LastError, &j.LockedAt, &j.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return BGJob{}, ErrNotFound
+	}
+	if err != nil {
+		return BGJob{}, err
+	}
+	j.Kind = BGJobKind(kind)
+	j.Status = BGJobStatus(status)
+	return j, nil
+}
+
+func (s *PostgresStore) EnqueueJob(ctx context.Context, job BGJob) (BGJob, error) {
+	if job.ID == "" {
+		job.ID = uuid.NewString()
+	}
+	if job.RunAfter.IsZero() {
+		job.RunAfter = time.Now().UTC()
+	}
+	if job.MaxAttempts <= 0 {
+		job.MaxAttempts = 3
+	}
+	payload := job.Payload
+	if len(payload) == 0 {
+		payload = json.RawMessage("{}")
+	}
+	// Upsert against partial unique index (dedupe_key) WHERE status IN ('pending','running').
+	// If already pending, update payload & run_after (debounce/early-trigger). If running, leave running row untouched.
+	return scanBGJob(s.db.QueryRow(ctx, `
+		INSERT INTO bg_jobs (id, kind, dedupe_key, payload, status, run_after, max_attempts)
+		VALUES ($1::uuid, $2, $3, $4::jsonb, 'pending', $5, $6)
+		ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running')
+		DO UPDATE SET
+			payload = CASE WHEN bg_jobs.status = 'pending' THEN EXCLUDED.payload ELSE bg_jobs.payload END,
+			run_after = CASE WHEN bg_jobs.status = 'pending' THEN EXCLUDED.run_after ELSE bg_jobs.run_after END
+		RETURNING `+jobSelectCols,
+		job.ID, string(job.Kind), job.DedupeKey, string(payload), job.RunAfter.UTC(), job.MaxAttempts,
+	))
+}
+
+func (s *PostgresStore) ClaimNextJob(ctx context.Context, now time.Time) (*BGJob, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	j, err := scanBGJob(s.db.QueryRow(ctx, `
+		UPDATE bg_jobs
+		SET status = 'running', attempts = attempts + 1, locked_at = $1
+		WHERE id = (
+			SELECT id FROM bg_jobs
+			WHERE status = 'pending' AND run_after <= $1
+			ORDER BY run_after ASC
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1
+		)
+		RETURNING `+jobSelectCols, now.UTC()))
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &j, nil
+}
+
+func (s *PostgresStore) CompleteJob(ctx context.Context, jobID string) error {
+	_, err := s.db.Exec(ctx, `UPDATE bg_jobs SET status = 'done' WHERE id = $1::uuid`, jobID)
+	return err
+}
+
+func (s *PostgresStore) FailJob(ctx context.Context, jobID string, errMsg string, retryAfter *time.Time) error {
+	if retryAfter != nil {
+		_, err := s.db.Exec(ctx, `
+			UPDATE bg_jobs
+			SET last_error = $2,
+			    status = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
+			    run_after = CASE WHEN attempts < max_attempts THEN $3 ELSE run_after END,
+			    locked_at = CASE WHEN attempts < max_attempts THEN NULL ELSE locked_at END
+			WHERE id = $1::uuid`, jobID, errMsg, retryAfter.UTC())
+		return err
+	}
+	_, err := s.db.Exec(ctx, `UPDATE bg_jobs SET status = 'failed', last_error = $2 WHERE id = $1::uuid`, jobID, errMsg)
+	return err
+}
+
+func (s *PostgresStore) ListJobs(ctx context.Context, statusFilter BGJobStatus) ([]BGJob, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if statusFilter != "" {
+		rows, err = s.db.Query(ctx, `SELECT `+jobSelectCols+` FROM bg_jobs WHERE status = $1 ORDER BY created_at ASC`, string(statusFilter))
+	} else {
+		rows, err = s.db.Query(ctx, `SELECT `+jobSelectCols+` FROM bg_jobs ORDER BY created_at ASC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BGJob
+	for rows.Next() {
+		j, err := scanBGJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}

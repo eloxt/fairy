@@ -264,6 +264,65 @@ type Store interface {
 	InsertUsageEntry(ctx context.Context, entry UsageEntry) (UsageEntry, error)
 	ListUsageEntries(ctx context.Context, filter UsageQueryFilter) ([]UsageEntry, error)
 
+	// Bot runtime metadata updates
+	UpdateBotActiveRun(ctx context.Context, userID, botID string, activeRunID *string) error
+	UpdateBotLastMessage(ctx context.Context, userID, botID string, seq int64, at *time.Time, preview string) error
+
+	// Messages
+	CreateMessage(ctx context.Context, msg Message) (Message, error)
+	GetMessageByClientID(ctx context.Context, userID, botID, clientMsgID string) (Message, error)
+	GetMessageByID(ctx context.Context, userID, botID, msgID string) (Message, error)
+	GetMessageByIDForUser(ctx context.Context, userID, msgID string) (Message, error)
+	UpdateMessage(ctx context.Context, msg Message) (Message, error)
+	DeleteMessage(ctx context.Context, userID, botID, msgID string) error
+	GetLatestMessage(ctx context.Context, userID, botID string) (Message, error)
+	GetLatestAssistantMessage(ctx context.Context, userID, botID string) (Message, error)
+	ListMessages(ctx context.Context, filter MessageListFilter) ([]Message, bool, bool, error)
+	ListMessagesBySeqRange(ctx context.Context, userID, botID string, startSeq, endSeq int64) ([]Message, error)
+	ListRecentMessagesInSegment(ctx context.Context, userID, botID, segmentID string, limit int) ([]Message, error)
+	SearchMessages(ctx context.Context, userID string, botID *string, query string, limit int) ([]MessageSearchHit, error)
+
+	// Topic segments
+	CreateTopicSegment(ctx context.Context, seg TopicSegment) (TopicSegment, error)
+	GetOpenTopicSegment(ctx context.Context, userID, botID string) (*TopicSegment, error)
+	GetTopicSegmentByID(ctx context.Context, userID, segmentID string) (TopicSegment, error)
+	UpdateTopicSegment(ctx context.Context, seg TopicSegment) (TopicSegment, error)
+	ListClosedTopicSegments(ctx context.Context, userID, botID string, limit int) ([]TopicSegment, error)
+	SearchTopicSegmentsHybrid(ctx context.Context, userID, botID, query string, queryVec []float32, topK int) ([]ScoredTopicSegment, error)
+
+	// Memories
+	AcquireMemoryScopeLock(ctx context.Context, userID string, botID *string) error
+	CreateMemory(ctx context.Context, mem Memory) (Memory, error)
+	GetMemoryByID(ctx context.Context, userID, memoryID string) (Memory, error)
+	ListMemories(ctx context.Context, filter MemoryFilter) ([]Memory, error)
+	UpdateMemoryOptimistic(ctx context.Context, mem Memory, expectedVersion int) (Memory, error)
+	UpdateMemoryForce(ctx context.Context, mem Memory) (Memory, error)
+	SearchColdMemoriesHybrid(ctx context.Context, userID string, botID *string, query string, queryVec []float32, now time.Time, topK int) ([]ScoredMemory, error)
+	SweepExpiredMemories(ctx context.Context, now time.Time) (int64, error)
+
+	// Memory revisions
+	CreateMemoryRevision(ctx context.Context, rev MemoryRevision) (MemoryRevision, error)
+	GetMemoryRevisionByID(ctx context.Context, userID, revisionID string) (MemoryRevision, error)
+	ListMemoryRevisions(ctx context.Context, userID string, botID *string, limit int) ([]MemoryRevision, error)
+	ListMemoryRevisionsByTriggerMessage(ctx context.Context, userID, triggerMessageID string) ([]MemoryRevision, error)
+	MarkRevisionReverted(ctx context.Context, userID, revisionID, revertedByRevisionID string) error
+
+	// Memory blocklist
+	CreateBlocklistItem(ctx context.Context, item MemoryBlocklistItem) (MemoryBlocklistItem, error)
+	GetBlocklistItemByID(ctx context.Context, userID, itemID string) (MemoryBlocklistItem, error)
+	ListBlocklistItems(ctx context.Context, userID string, botID *string, activeOnly bool) ([]MemoryBlocklistItem, error)
+	SetBlocklistItemActive(ctx context.Context, userID, itemID string, active bool) (MemoryBlocklistItem, error)
+
 	// Sync events
 	AppendSyncEvent(ctx context.Context, evt SyncEvent) (int64, error)
+	GetLatestSyncSeq(ctx context.Context, userID string) (int64, error)
+	GetOldestSyncSeq(ctx context.Context, userID string) (int64, error)
+	ListSyncEvents(ctx context.Context, userID string, sinceSeq int64, limit int) ([]SyncEvent, bool, error)
+
+	// Background jobs (PG SKIP LOCKED queue)
+	EnqueueJob(ctx context.Context, job BGJob) (BGJob, error)
+	ClaimNextJob(ctx context.Context, now time.Time) (*BGJob, error)
+	CompleteJob(ctx context.Context, jobID string) error
+	FailJob(ctx context.Context, jobID string, errMsg string, retryAfter *time.Time) error
+	ListJobs(ctx context.Context, statusFilter BGJobStatus) ([]BGJob, error)
 }

@@ -96,17 +96,29 @@ func main() {
 	defer bus.Close()
 	defer cache.Close()
 
-	application := app.New(cfg, st, bus, cache)
+	application := app.NewWithOptions(cfg, st, bus, cache, app.Options{Logger: logger})
 	if err := application.Bootstrap(ctx); err != nil {
 		slog.Error("bootstrap initial owner failed", "error", err)
 		os.Exit(1)
 	}
 
 	if cfg.Mode == config.ModeWorker {
-		slog.Info("fairy-server started in worker mode (Phase 2 async job workers plug in here)")
-		<-ctx.Done()
+		slog.Info("fairy-server started in worker mode")
+		application.Worker.Run(ctx)
 		slog.Info("fairy-server worker shutting down")
 		return
+	}
+
+	var workerDone chan struct{}
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	defer cancelWorker()
+	if cfg.Mode == config.ModeAll {
+		workerDone = make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			slog.Info("fairy-server background worker started")
+			application.Worker.Run(workerCtx)
+		}()
 	}
 
 	srv := &http.Server{
@@ -127,12 +139,17 @@ func main() {
 	select {
 	case <-ctx.Done():
 		slog.Info("shutting down fairy-server")
+		cancelWorker()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			slog.Error("graceful shutdown failed", "error", err)
 		}
+		if workerDone != nil {
+			<-workerDone
+		}
 	case err := <-errCh:
+		cancelWorker()
 		if err != nil {
 			slog.Error("server exited with error", "error", err)
 			os.Exit(1)

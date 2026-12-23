@@ -1,0 +1,1203 @@
+package memory
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/server/internal/store"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+const (
+	DefaultHotMaxTokens    = 2500
+	DefaultHotMaxCount     = 100
+	DefaultSoftBufferRatio = 0.2
+	SingleItemSoftRunes    = 400
+	SingleItemHardRunes    = 1000
+)
+
+type Service struct {
+	store    store.Store
+	bus      realtime.RealtimeBus
+	embedder *llm.Router
+	nowFn    func() time.Time
+}
+
+func NewService(st store.Store, bus realtime.RealtimeBus, embedder *llm.Router) *Service {
+	return &Service{
+		store:    st,
+		bus:      bus,
+		embedder: embedder,
+		nowFn:    time.Now,
+	}
+}
+
+func (s *Service) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// BudgetConfig loads hot memory budget config from system_settings or defaults (2,500 tokens / 100 items / +20% soft buffer).
+func (s *Service) BudgetConfig(ctx context.Context) protocol.MemoryBudgetConfig {
+	cfg := protocol.MemoryBudgetConfig{
+		HotMaxTokens:    DefaultHotMaxTokens,
+		HotMaxCount:     DefaultHotMaxCount,
+		SoftBufferRatio: DefaultSoftBufferRatio,
+	}
+	if rec, ok, err := s.store.GetSetting(ctx, "memory_budget"); err == nil && ok {
+		var parsed protocol.MemoryBudgetConfig
+		if json.Unmarshal(rec.ValueJSON, &parsed) == nil && parsed.HotMaxTokens > 0 && parsed.HotMaxCount > 0 {
+			cfg = parsed
+		}
+	}
+	return cfg
+}
+
+func computeBudgetDTO(hotMemories []store.Memory, cfg protocol.MemoryBudgetConfig) protocol.MemoryBudgetDTO {
+	var usedTokens int
+	for _, m := range hotMemories {
+		usedTokens += m.TokenEstimate
+	}
+	usedCount := len(hotMemories)
+	softMaxTokens := int(math.Round(float64(cfg.HotMaxTokens) * (1.0 + cfg.SoftBufferRatio)))
+	softMaxCount := int(math.Round(float64(cfg.HotMaxCount) * (1.0 + cfg.SoftBufferRatio)))
+
+	tokenRatio := float64(usedTokens) / float64(cfg.HotMaxTokens)
+	countRatio := float64(usedCount) / float64(cfg.HotMaxCount)
+	ratio := math.Max(tokenRatio, countRatio)
+
+	inSoftBuffer := usedTokens > cfg.HotMaxTokens || usedCount > cfg.HotMaxCount
+	autoPaused := usedTokens >= cfg.HotMaxTokens || usedCount >= cfg.HotMaxCount
+
+	return protocol.MemoryBudgetDTO{
+		UsedTokens:        usedTokens,
+		MaxTokens:         cfg.HotMaxTokens,
+		SoftMaxTokens:     softMaxTokens,
+		UsedCount:         usedCount,
+		MaxCount:          cfg.HotMaxCount,
+		SoftMaxCount:      softMaxCount,
+		UsageRatio:        ratio,
+		Warning:           ratio >= 0.8,
+		InSoftBuffer:      inSoftBuffer,
+		AutoExtractPaused: autoPaused,
+	}
+}
+
+func computeContentHash(content string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(content)))
+	return hex.EncodeToString(sum[:])
+}
+
+func semanticKey(content string) string {
+	kws := ExtractNormalizedKeywords(content)
+	if len(kws) == 0 {
+		return strings.ToLower(strings.TrimSpace(content))
+	}
+	sort.Strings(kws)
+	if len(kws) > 4 {
+		kws = kws[:4]
+	}
+	return strings.Join(kws, "|")
+}
+
+// ListMemories returns non-expired active memories for a scope along with its hot budget telemetry.
+func (s *Service) ListMemories(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string, tier *protocol.MemoryTier) (protocol.ListMemoriesResponse, error) {
+	if scope == "" {
+		if botID != nil && *botID != "" {
+			scope = protocol.MemoryScopeBot
+		} else {
+			scope = protocol.MemoryScopeGlobal
+		}
+	}
+	if scope == protocol.MemoryScopeBot && (botID == nil || strings.TrimSpace(*botID) == "") {
+		return protocol.ListMemoriesResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot_id is required for bot scope")
+	}
+
+	now := s.now()
+	mems, err := s.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:   userID,
+		Scope:    scope,
+		BotID:    botID,
+		Tier:     tier,
+		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		Now:      now,
+	})
+	if err != nil {
+		return protocol.ListMemoriesResponse{}, err
+	}
+
+	hotTier := protocol.MemoryTierHot
+	hotMems, err := s.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:   userID,
+		Scope:    scope,
+		BotID:    botID,
+		Tier:     &hotTier,
+		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		Now:      now,
+	})
+	if err != nil {
+		return protocol.ListMemoriesResponse{}, err
+	}
+
+	dtos := make([]protocol.MemoryDTO, 0, len(mems))
+	for _, m := range mems {
+		dtos = append(dtos, m.ToDTO())
+	}
+	return protocol.ListMemoriesResponse{
+		Scope:    scope,
+		BotID:    botID,
+		Memories: dtos,
+		Budget:   computeBudgetDTO(hotMems, s.BudgetConfig(ctx)),
+	}, nil
+}
+
+// GetHotMemoriesForPrompt returns deterministically ordered (created_at ASC, id ASC) active non-expired hot memories.
+func (s *Service) GetHotMemoriesForPrompt(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string) ([]store.Memory, error) {
+	hot := protocol.MemoryTierHot
+	return s.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:   userID,
+		Scope:    scope,
+		BotID:    botID,
+		Tier:     &hot,
+		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		Now:      s.now(),
+	})
+}
+
+type UpsertInput struct {
+	UserID           string
+	Scope            protocol.MemoryScope
+	BotID            *string
+	Content          string
+	Source           protocol.MemorySource
+	Actor            protocol.MemoryRevisionActor
+	SourceMessageID  *string
+	SourceQuote      string
+	TriggerMessageID *string
+	IsPinned         bool
+	ExpiresAt        *time.Time
+	Embedding        []float32
+	TargetMemoryID   *string
+}
+
+type UpsertOutput struct {
+	Memory           store.Memory
+	Revision         store.MemoryRevision
+	Event            protocol.MemoryEventDTO
+	RedactedSecrets  bool
+	SoftLengthWarn   bool
+	SkippedByUndo    bool
+	BlockedByGate    bool
+	ArchivedToCold   bool
+	DeactivatedBlock []string
+}
+
+// UpsertMemory writes or updates a memory with secret redaction, blocklist gating (for auto) / blocklist release (for manual/explicit),
+// regenerate idempotency by (trigger_message_id, scope, semantic_key), advisory lock, zero-overflow auto-archiving,
+// and +20% soft buffer protection.
+func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutput, error) {
+	content := strings.TrimSpace(in.Content)
+	if content == "" {
+		return UpsertOutput{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "memory content cannot be empty")
+	}
+
+	if in.Scope == "" {
+		if in.BotID != nil && *in.BotID != "" {
+			in.Scope = protocol.MemoryScopeBot
+		} else {
+			in.Scope = protocol.MemoryScopeGlobal
+		}
+	}
+	var scopeBotID *string
+	if in.Scope == protocol.MemoryScopeBot {
+		if in.BotID == nil || strings.TrimSpace(*in.BotID) == "" {
+			return UpsertOutput{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot_id is required for bot memory")
+		}
+		v := strings.TrimSpace(*in.BotID)
+		scopeBotID = &v
+	}
+
+	// Secret redaction gate (all sources).
+	redacted := RedactSecrets(content)
+	content = strings.TrimSpace(redacted.Content)
+	if in.Source == protocol.MemorySourceAuto && redacted.HadSecret {
+		// Drop auto-extracted secrets if content collapses to placeholder/empty.
+		stripped := strings.TrimSpace(strings.ReplaceAll(content, RedactedPlaceholder, ""))
+		if len([]rune(stripped)) < 4 {
+			return UpsertOutput{RedactedSecrets: true, BlockedByGate: true}, nil
+		}
+	}
+
+	runeLen := utf8.RuneCountInString(content)
+	if runeLen > SingleItemHardRunes {
+		return UpsertOutput{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("memory exceeds hard length limit of %d characters", SingleItemHardRunes))
+	}
+	softWarn := runeLen > SingleItemSoftRunes
+
+	// Compute embedding if not provided and embedder is available.
+	vec := in.Embedding
+	if len(vec) == 0 && s.embedder != nil {
+		if vecs, err := s.embedder.EmbedAndBill(ctx, in.UserID, scopeBotID, nil, []string{content}); err == nil && len(vecs) == 1 {
+			vec = vecs[0]
+		}
+	}
+
+	// Blocklist dual gate for background async extraction.
+	if in.Source == protocol.MemorySourceAuto {
+		activeBlocklist, err := s.store.ListBlocklistItems(ctx, in.UserID, scopeBotID, true)
+		if err != nil {
+			return UpsertOutput{}, err
+		}
+		for _, item := range activeBlocklist {
+			if blocked, _ := MatchesBlocklist(item, content, vec); blocked {
+				return UpsertOutput{BlockedByGate: true}, nil
+			}
+		}
+	}
+
+	cfg := s.BudgetConfig(ctx)
+	now := s.now()
+	tokEst := store.EstimateTokens(content)
+	contentHash := computeContentHash(content)
+
+	var (
+		result    UpsertOutput
+		changeSeq int64
+	)
+	result.RedactedSecrets = redacted.HadSecret
+	result.SoftLengthWarn = softWarn
+
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if err := tx.AcquireMemoryScopeLock(ctx, in.UserID, scopeBotID); err != nil {
+			return err
+		}
+
+		// Regenerate idempotency check when triggered synchronously by a user turn.
+		var idempotentTarget *store.Memory
+		if in.TriggerMessageID != nil && *in.TriggerMessageID != "" {
+			prevRevs, err := tx.ListMemoryRevisionsByTriggerMessage(ctx, in.UserID, *in.TriggerMessageID)
+			if err != nil {
+				return err
+			}
+			candKey := semanticKey(content)
+			for _, pr := range prevRevs {
+				if pr.Action != protocol.MemoryActionCreate && pr.Action != protocol.MemoryActionUpdate {
+					continue
+				}
+				if !sameBotScope(pr.BotID, scopeBotID) {
+					continue
+				}
+				var afterMem store.Memory
+				if len(pr.AfterSnapshot) > 0 && json.Unmarshal(pr.AfterSnapshot, &afterMem) == nil {
+					if semanticKey(afterMem.Content) == candKey || strings.EqualFold(strings.TrimSpace(afterMem.Content), content) {
+						// If user manually reverted this memory earlier, NEVER force-restore on regenerate!
+						if pr.RevertedByRevisionID != nil {
+							result.SkippedByUndo = true
+							return nil
+						}
+						if pr.MemoryID != nil {
+							if cur, gErr := tx.GetMemoryByID(ctx, in.UserID, *pr.MemoryID); gErr == nil {
+								idempotentTarget = &cur
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if idempotentTarget == nil && in.TargetMemoryID != nil && *in.TargetMemoryID != "" {
+			if cur, gErr := tx.GetMemoryByID(ctx, in.UserID, *in.TargetMemoryID); gErr == nil && cur.Status == protocol.MemoryStatusActive {
+				idempotentTarget = &cur
+			}
+		}
+
+		// Explicit / manual writes automatically deactivate matching blocklist rules.
+		if in.Source == protocol.MemorySourceManual || in.Source == protocol.MemorySourceExplicit {
+			activeBL, err := tx.ListBlocklistItems(ctx, in.UserID, scopeBotID, true)
+			if err != nil {
+				return err
+			}
+			for _, item := range activeBL {
+				if matched, _ := MatchesBlocklist(item, content, vec); matched {
+					if _, err := tx.SetBlocklistItemActive(ctx, in.UserID, item.ID, false); err != nil {
+						return err
+					}
+					result.DeactivatedBlock = append(result.DeactivatedBlock, item.ID)
+				}
+			}
+		}
+
+		// Update existing memory in-place (regenerate idempotent overwrite or explicit update target).
+		if idempotentTarget != nil {
+			beforeRaw, _ := json.Marshal(idempotentTarget)
+			updated := *idempotentTarget
+			updated.Content = content
+			updated.ContentHash = contentHash
+			updated.TokenEstimate = tokEst
+			updated.ExpiresAt = in.ExpiresAt
+			if in.IsPinned {
+				updated.IsPinned = true
+			}
+			if len(vec) > 0 {
+				updated.Embedding = vec
+			}
+			saved, err := tx.UpdateMemoryForce(ctx, updated)
+			if err != nil {
+				return err
+			}
+			afterRaw, _ := json.Marshal(saved)
+			rev, err := tx.CreateMemoryRevision(ctx, store.MemoryRevision{
+				MemoryID:         &saved.ID,
+				UserID:           in.UserID,
+				BotID:            scopeBotID,
+				Action:           protocol.MemoryActionUpdate,
+				BeforeSnapshot:   beforeRaw,
+				AfterSnapshot:    afterRaw,
+				Actor:            in.Actor,
+				TriggerMessageID: in.TriggerMessageID,
+			})
+			if err != nil {
+				return err
+			}
+			payload, _ := json.Marshal(saved.ToDTO())
+			changeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     in.UserID,
+				EntityType: protocol.SyncEntityMemory,
+				EntityID:   saved.ID,
+				Op:         protocol.SyncOpUpsert,
+				Payload:    payload,
+			})
+			if err != nil {
+				return err
+			}
+			result.Memory = saved
+			result.Revision = rev
+			result.Event = protocol.MemoryEventDTO{
+				Action:     protocol.MemoryActionUpdate,
+				Scope:      in.Scope,
+				MemoryID:   &saved.ID,
+				RevisionID: rev.ID,
+				Summary:    "已更新 1 条记忆",
+				CanRevert:  true,
+			}
+			return nil
+		}
+
+		// Enforce dual-constraint hard budget + zero-overflow auto-archive + +20% soft buffer.
+		targetTier, err := s.enforceHotBudgetInTx(ctx, tx, in.UserID, scopeBotID, tokEst, in.Source, cfg, now)
+		if err != nil {
+			return err
+		}
+		if targetTier == protocol.MemoryTierCold {
+			result.ArchivedToCold = true
+		}
+
+		created, err := tx.CreateMemory(ctx, store.Memory{
+			UserID:          in.UserID,
+			BotID:           scopeBotID,
+			Tier:            targetTier,
+			Status:          protocol.MemoryStatusActive,
+			Content:         content,
+			Source:          in.Source,
+			SourceMessageID: in.SourceMessageID,
+			SourceQuote:     in.SourceQuote,
+			IsPinned:        in.IsPinned,
+			ExpiresAt:       in.ExpiresAt,
+			Version:         1,
+			ContentHash:     contentHash,
+			TokenEstimate:   tokEst,
+			Embedding:       vec,
+		})
+		if err != nil {
+			return err
+		}
+		afterRaw, _ := json.Marshal(created)
+		rev, err := tx.CreateMemoryRevision(ctx, store.MemoryRevision{
+			MemoryID:         &created.ID,
+			UserID:           in.UserID,
+			BotID:            scopeBotID,
+			Action:           protocol.MemoryActionCreate,
+			AfterSnapshot:    afterRaw,
+			Actor:            in.Actor,
+			TriggerMessageID: in.TriggerMessageID,
+		})
+		if err != nil {
+			return err
+		}
+		payload, _ := json.Marshal(created.ToDTO())
+		changeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     in.UserID,
+			EntityType: protocol.SyncEntityMemory,
+			EntityID:   created.ID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    payload,
+		})
+		if err != nil {
+			return err
+		}
+
+		summary := "已记住 1 条记忆"
+		if in.Scope == protocol.MemoryScopeGlobal {
+			summary = "已记住 1 条全局偏好"
+		}
+		result.Memory = created
+		result.Revision = rev
+		result.Event = protocol.MemoryEventDTO{
+			Action:     protocol.MemoryActionCreate,
+			Scope:      in.Scope,
+			MemoryID:   &created.ID,
+			RevisionID: rev.ID,
+			Summary:    summary,
+			CanRevert:  true,
+		}
+		return nil
+	})
+	if err != nil {
+		return UpsertOutput{}, err
+	}
+	if result.SkippedByUndo {
+		return result, nil
+	}
+
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMemoryChanged,
+		UserID:    in.UserID,
+		ChangeSeq: changeSeq,
+		Data: protocol.MemoryChangedEventData{
+			Scope:      in.Scope,
+			BotID:      scopeBotID,
+			Action:     result.Event.Action,
+			MemoryID:   result.Event.MemoryID,
+			RevisionID: result.Revision.ID,
+		},
+	})
+	return result, nil
+}
+
+// enforceHotBudgetInTx archives eligible hot entries in strict priority order:
+//  1. status == superseded
+//  2. expired (expires_at <= now)
+//  3. oldest auto-extracted non-pinned entries (source == auto && !is_pinned)
+//
+// Protected entries (manual, explicit, or pinned) are never auto-evicted.
+// Once in soft buffer (>= 100%), auto extraction pauses hot writes (demotes new auto items to cold).
+// Manual/explicit writes may use up to +20% soft buffer; exceeding soft buffer returns ERR_MEMORY_BUDGET_EXCEEDED.
+func (s *Service) enforceHotBudgetInTx(
+	ctx context.Context,
+	tx store.Store,
+	userID string,
+	scopeBotID *string,
+	incomingTokens int,
+	incomingSource protocol.MemorySource,
+	cfg protocol.MemoryBudgetConfig,
+	now time.Time,
+) (protocol.MemoryTier, error) {
+	scope := protocol.MemoryScopeGlobal
+	if scopeBotID != nil {
+		scope = protocol.MemoryScopeBot
+	}
+	hotTier := protocol.MemoryTierHot
+	// Fetch ALL hot entries including expired/superseded so we can archive them first.
+	allHot, err := tx.ListMemories(ctx, store.MemoryFilter{
+		UserID:         userID,
+		Scope:          scope,
+		BotID:          scopeBotID,
+		Tier:           &hotTier,
+		Statuses:       []protocol.MemoryStatus{protocol.MemoryStatusActive, protocol.MemoryStatusSuperseded, protocol.MemoryStatusExpired},
+		IncludeExpired: true,
+		Now:            now,
+	})
+	if err != nil {
+		return protocol.MemoryTierHot, err
+	}
+
+	// Step 1: Always sweep superseded and expired hot items into cold tier first.
+	var remaining []store.Memory
+	for _, m := range allHot {
+		if m.Status == protocol.MemoryStatusSuperseded {
+			m.Tier = protocol.MemoryTierCold
+			if _, err := tx.UpdateMemoryForce(ctx, m); err != nil {
+				return protocol.MemoryTierHot, err
+			}
+			continue
+		}
+		if m.Status == protocol.MemoryStatusExpired || (m.ExpiresAt != nil && !m.ExpiresAt.After(now)) {
+			m.Status = protocol.MemoryStatusExpired
+			m.Tier = protocol.MemoryTierCold
+			if _, err := tx.UpdateMemoryForce(ctx, m); err != nil {
+				return protocol.MemoryTierHot, err
+			}
+			continue
+		}
+		remaining = append(remaining, m)
+	}
+
+	calcUsage := func(list []store.Memory) (tokens, count int) {
+		for _, m := range list {
+			tokens += m.TokenEstimate
+		}
+		return tokens, len(list)
+	}
+
+	usedTokens, usedCount := calcUsage(remaining)
+
+	// Step 2: If adding incoming item exceeds hard budget, evict oldest unprotected auto memories to cold.
+	if usedTokens+incomingTokens > cfg.HotMaxTokens || usedCount+1 > cfg.HotMaxCount {
+		evictable := make([]store.Memory, 0)
+		protected := make([]store.Memory, 0)
+		for _, m := range remaining {
+			if m.Source == protocol.MemorySourceAuto && !m.IsPinned {
+				evictable = append(evictable, m)
+			} else {
+				protected = append(protected, m)
+			}
+		}
+		sort.Slice(evictable, func(i, j int) bool {
+			if !evictable[i].UpdatedAt.Equal(evictable[j].UpdatedAt) {
+				return evictable[i].UpdatedAt.Before(evictable[j].UpdatedAt)
+			}
+			return evictable[i].CreatedAt.Before(evictable[j].CreatedAt)
+		})
+
+		kept := append([]store.Memory(nil), protected...)
+		evictedCount := 0
+		for _, cand := range evictable {
+			curTok, curCnt := calcUsage(append(kept, evictable[evictedCount:]...))
+			if curTok+incomingTokens <= cfg.HotMaxTokens && curCnt+1 <= cfg.HotMaxCount {
+				break
+			}
+			cand.Tier = protocol.MemoryTierCold
+			if _, err := tx.UpdateMemoryForce(ctx, cand); err != nil {
+				return protocol.MemoryTierHot, err
+			}
+			evictedCount++
+		}
+		remaining = append(kept, evictable[evictedCount:]...)
+		usedTokens, usedCount = calcUsage(remaining)
+	}
+
+	// Step 3: Check hard budget vs +20% soft buffer.
+	if usedTokens+incomingTokens <= cfg.HotMaxTokens && usedCount+1 <= cfg.HotMaxCount {
+		return protocol.MemoryTierHot, nil
+	}
+
+	// In red/soft-buffer state: pause background auto extraction from writing to hot memory -> route to cold!
+	if incomingSource == protocol.MemorySourceAuto {
+		return protocol.MemoryTierCold, nil
+	}
+
+	softMaxTokens := int(math.Round(float64(cfg.HotMaxTokens) * (1.0 + cfg.SoftBufferRatio)))
+	softMaxCount := int(math.Round(float64(cfg.HotMaxCount) * (1.0 + cfg.SoftBufferRatio)))
+	if usedTokens+incomingTokens <= softMaxTokens && usedCount+1 <= softMaxCount {
+		return protocol.MemoryTierHot, nil
+	}
+
+	return "", httpx.NewError(
+		http.StatusUnprocessableEntity,
+		protocol.ErrMemoryBudgetExceeded,
+		"hot memory soft buffer (+20%) is full; please trim or unpin existing memories before adding more",
+	)
+}
+
+// UpdateMemory performs an optimistic-locked panel edit. Version conflicts return 409 ERR_CONFLICT + latest snapshot.
+func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req protocol.UpdateMemoryRequest) (protocol.MemoryDTO, error) {
+	if req.Version <= 0 {
+		return protocol.MemoryDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "version is required for optimistic locking")
+	}
+
+	var (
+		updated   store.Memory
+		revID     string
+		changeSeq int64
+	)
+
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		cur, err := tx.GetMemoryByID(ctx, userID, memoryID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "memory not found")
+			}
+			return err
+		}
+		if cur.Version != req.Version {
+			return httpx.NewErrorWithDetails(
+				http.StatusConflict,
+				protocol.ErrConflict,
+				"memory was modified concurrently; please resolve conflict using latest snapshot",
+				protocol.MemoryConflictDetails{
+					ExpectedVersion: req.Version,
+					Latest:          cur.ToDTO(),
+				},
+			)
+		}
+
+		beforeRaw, _ := json.Marshal(cur)
+		next := cur
+
+		if req.Content != nil {
+			red := RedactSecrets(strings.TrimSpace(*req.Content))
+			trimmed := strings.TrimSpace(red.Content)
+			if trimmed == "" {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "memory content cannot be empty")
+			}
+			if utf8.RuneCountInString(trimmed) > SingleItemHardRunes {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("memory exceeds hard length limit of %d characters", SingleItemHardRunes))
+			}
+			next.Content = trimmed
+			next.ContentHash = computeContentHash(trimmed)
+			next.TokenEstimate = store.EstimateTokens(trimmed)
+			if s.embedder != nil {
+				if vecs, eErr := s.embedder.EmbedAndBill(ctx, userID, next.BotID, nil, []string{trimmed}); eErr == nil && len(vecs) == 1 {
+					next.Embedding = vecs[0]
+				}
+			}
+		}
+		if req.IsPinned != nil {
+			next.IsPinned = *req.IsPinned
+		}
+		if req.ClearExpiry {
+			next.ExpiresAt = nil
+		} else if req.ExpiresAt != nil {
+			next.ExpiresAt = req.ExpiresAt
+		}
+		if req.Tier != nil {
+			next.Tier = *req.Tier
+		}
+
+		saved, err := tx.UpdateMemoryOptimistic(ctx, next, req.Version)
+		if err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return httpx.NewErrorWithDetails(
+					http.StatusConflict,
+					protocol.ErrConflict,
+					"memory was modified concurrently; please resolve conflict using latest snapshot",
+					protocol.MemoryConflictDetails{
+						ExpectedVersion: req.Version,
+						Latest:          saved.ToDTO(),
+					},
+				)
+			}
+			return err
+		}
+		updated = saved
+
+		afterRaw, _ := json.Marshal(saved)
+		rev, err := tx.CreateMemoryRevision(ctx, store.MemoryRevision{
+			MemoryID:       &saved.ID,
+			UserID:         userID,
+			BotID:          saved.BotID,
+			Action:         protocol.MemoryActionUpdate,
+			BeforeSnapshot: beforeRaw,
+			AfterSnapshot:  afterRaw,
+			Actor:          protocol.MemoryActorUser,
+		})
+		if err != nil {
+			return err
+		}
+		revID = rev.ID
+		payload, _ := json.Marshal(saved.ToDTO())
+		changeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     userID,
+			EntityType: protocol.SyncEntityMemory,
+			EntityID:   saved.ID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    payload,
+		})
+		return err
+	})
+	if err != nil {
+		return protocol.MemoryDTO{}, err
+	}
+
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMemoryChanged,
+		UserID:    userID,
+		ChangeSeq: changeSeq,
+		Data: protocol.MemoryChangedEventData{
+			Scope:      updated.Scope(),
+			BotID:      updated.BotID,
+			Action:     protocol.MemoryActionUpdate,
+			MemoryID:   &updated.ID,
+			RevisionID: revID,
+		},
+	})
+	return updated.ToDTO(), nil
+}
+
+// DeleteMemory soft-deletes a memory, records a revision for one-click undo, and emits sync events.
+func (s *Service) DeleteMemory(ctx context.Context, userID, memoryID string) (protocol.MemoryRevisionDTO, error) {
+	var (
+		rev       store.MemoryRevision
+		target    store.Memory
+		changeSeq int64
+	)
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		cur, err := tx.GetMemoryByID(ctx, userID, memoryID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "memory not found")
+			}
+			return err
+		}
+		beforeRaw, _ := json.Marshal(cur)
+		cur.Status = protocol.MemoryStatusDeleted
+		saved, err := tx.UpdateMemoryForce(ctx, cur)
+		if err != nil {
+			return err
+		}
+		target = saved
+		afterRaw, _ := json.Marshal(saved)
+		rev, err = tx.CreateMemoryRevision(ctx, store.MemoryRevision{
+			MemoryID:       &saved.ID,
+			UserID:         userID,
+			BotID:          saved.BotID,
+			Action:         protocol.MemoryActionDelete,
+			BeforeSnapshot: beforeRaw,
+			AfterSnapshot:  afterRaw,
+			Actor:          protocol.MemoryActorUser,
+		})
+		if err != nil {
+			return err
+		}
+		payload, _ := json.Marshal(map[string]any{"id": saved.ID, "deleted": true})
+		changeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     userID,
+			EntityType: protocol.SyncEntityMemory,
+			EntityID:   saved.ID,
+			Op:         protocol.SyncOpDelete,
+			Payload:    payload,
+		})
+		return err
+	})
+	if err != nil {
+		return protocol.MemoryRevisionDTO{}, err
+	}
+
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMemoryChanged,
+		UserID:    userID,
+		ChangeSeq: changeSeq,
+		Data: protocol.MemoryChangedEventData{
+			Scope:      target.Scope(),
+			BotID:      target.BotID,
+			Action:     protocol.MemoryActionDelete,
+			MemoryID:   &target.ID,
+			RevisionID: rev.ID,
+		},
+	})
+	return rev.ToDTO(), nil
+}
+
+type ForgetInput struct {
+	UserID           string
+	Scope            protocol.MemoryScope
+	BotID            *string
+	Query            string
+	Actor            protocol.MemoryRevisionActor
+	SourceMessageID  *string
+	TriggerMessageID *string
+}
+
+type ForgetOutput struct {
+	RemovedMemories []store.Memory
+	BlocklistItem   store.MemoryBlocklistItem
+	Revision        store.MemoryRevision
+	Event           protocol.MemoryEventDTO
+}
+
+// ForgetMemories removes matching memories across hot & cold tiers, creates a blocklist entry with embedding
+// for dual-gate suppression, and records a single atomic revision capturing both snapshots and blocklist_ids.
+func (s *Service) ForgetMemories(ctx context.Context, in ForgetInput) (ForgetOutput, error) {
+	query := strings.TrimSpace(in.Query)
+	if query == "" {
+		return ForgetOutput{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "forget query cannot be empty")
+	}
+	if in.Scope == "" {
+		in.Scope = protocol.MemoryScopeAll
+	}
+	var blockBotID *string
+	if in.Scope == protocol.MemoryScopeBot && in.BotID != nil && *in.BotID != "" {
+		v := *in.BotID
+		blockBotID = &v
+	}
+
+	var queryVec []float32
+	if s.embedder != nil {
+		if vecs, err := s.embedder.EmbedAndBill(ctx, in.UserID, blockBotID, nil, []string{query}); err == nil && len(vecs) == 1 {
+			queryVec = vecs[0]
+		}
+	}
+	keywords := ExtractNormalizedKeywords(query)
+
+	var (
+		out       ForgetOutput
+		changeSeq int64
+	)
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		candidates, err := tx.ListMemories(ctx, store.MemoryFilter{
+			UserID:         in.UserID,
+			Scope:          in.Scope,
+			BotID:          in.BotID,
+			Statuses:       []protocol.MemoryStatus{protocol.MemoryStatusActive},
+			IncludeExpired: true,
+			Now:            s.now(),
+		})
+		if err != nil {
+			return err
+		}
+
+		// Create active blocklist entry first so we can test & attach its ID to revision.
+		blItem, err := tx.CreateBlocklistItem(ctx, store.MemoryBlocklistItem{
+			UserID:             in.UserID,
+			BotID:              blockBotID,
+			IntentText:         query,
+			NormalizedKeywords: keywords,
+			Embedding:          queryVec,
+			SourceMessageID:    in.SourceMessageID,
+			IsActive:           true,
+		})
+		if err != nil {
+			return err
+		}
+		out.BlocklistItem = blItem
+
+		blPayload, _ := json.Marshal(blItem.ToDTO())
+		if _, err := tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     in.UserID,
+			EntityType: protocol.SyncEntityBlocklist,
+			EntityID:   blItem.ID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    blPayload,
+		}); err != nil {
+			return err
+		}
+
+		var removedSnapshots []store.Memory
+		for _, m := range candidates {
+			if matched, _ := MatchesBlocklist(blItem, m.Content, m.Embedding); matched {
+				removedSnapshots = append(removedSnapshots, m)
+				m.Status = protocol.MemoryStatusDeleted
+				if _, err := tx.UpdateMemoryForce(ctx, m); err != nil {
+					return err
+				}
+				delPayload, _ := json.Marshal(map[string]any{"id": m.ID, "deleted": true})
+				if seq, err := tx.AppendSyncEvent(ctx, store.SyncEvent{
+					UserID:     in.UserID,
+					EntityType: protocol.SyncEntityMemory,
+					EntityID:   m.ID,
+					Op:         protocol.SyncOpDelete,
+					Payload:    delPayload,
+				}); err == nil {
+					changeSeq = seq
+				}
+			}
+		}
+		out.RemovedMemories = removedSnapshots
+
+		beforeRaw, _ := json.Marshal(removedSnapshots)
+		rev, err := tx.CreateMemoryRevision(ctx, store.MemoryRevision{
+			UserID:           in.UserID,
+			BotID:            blockBotID,
+			Action:           protocol.MemoryActionForget,
+			BeforeSnapshot:   beforeRaw,
+			BlocklistIDs:     []string{blItem.ID},
+			Actor:            in.Actor,
+			TriggerMessageID: in.TriggerMessageID,
+		})
+		if err != nil {
+			return err
+		}
+		out.Revision = rev
+
+		summary := fmt.Sprintf("已忘掉 %d 条相关记忆并加入屏蔽列表", len(removedSnapshots))
+		if len(removedSnapshots) == 0 {
+			summary = "已记录遗忘屏蔽规则"
+		}
+		out.Event = protocol.MemoryEventDTO{
+			Action:       protocol.MemoryActionForget,
+			Scope:        in.Scope,
+			RevisionID:   rev.ID,
+			Summary:      summary,
+			BlocklistIDs: []string{blItem.ID},
+			CanRevert:    true,
+		}
+		return nil
+	})
+	if err != nil {
+		return ForgetOutput{}, err
+	}
+
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMemoryChanged,
+		UserID:    in.UserID,
+		ChangeSeq: changeSeq,
+		Data: protocol.MemoryChangedEventData{
+			Scope:      in.Scope,
+			BotID:      blockBotID,
+			Action:     protocol.MemoryActionForget,
+			RevisionID: out.Revision.ID,
+		},
+	})
+	return out, nil
+}
+
+// RevertRevision atomically undoes a memory revision.
+// For `forget`, it restores all deleted memories from before_snapshot AND deactivates all associated blocklist_ids.
+func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string) (protocol.RevertMemoryRevisionResponse, error) {
+	var (
+		resp      protocol.RevertMemoryRevisionResponse
+		changeSeq int64
+		scope     protocol.MemoryScope = protocol.MemoryScopeGlobal
+		botID     *string
+	)
+
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		rev, err := tx.GetMemoryRevisionByID(ctx, userID, revisionID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "memory revision not found")
+			}
+			return err
+		}
+		if rev.RevertedByRevisionID != nil {
+			return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "revision has already been reverted")
+		}
+		botID = rev.BotID
+		if botID != nil {
+			scope = protocol.MemoryScopeBot
+		}
+
+		var restoredIDs []string
+		var deactivatedBL []string
+
+		switch rev.Action {
+		case protocol.MemoryActionCreate:
+			if rev.MemoryID != nil {
+				cur, gErr := tx.GetMemoryByID(ctx, userID, *rev.MemoryID)
+				if gErr == nil {
+					cur.Status = protocol.MemoryStatusDeleted
+					if _, err := tx.UpdateMemoryForce(ctx, cur); err != nil {
+						return err
+					}
+					payload, _ := json.Marshal(map[string]any{"id": cur.ID, "deleted": true})
+					changeSeq, _ = tx.AppendSyncEvent(ctx, store.SyncEvent{
+						UserID:     userID,
+						EntityType: protocol.SyncEntityMemory,
+						EntityID:   cur.ID,
+						Op:         protocol.SyncOpDelete,
+						Payload:    payload,
+					})
+				}
+			}
+
+		case protocol.MemoryActionUpdate, protocol.MemoryActionDelete, protocol.MemoryActionArchive, protocol.MemoryActionRestore:
+			if len(rev.BeforeSnapshot) > 0 {
+				var prev store.Memory
+				if err := json.Unmarshal(rev.BeforeSnapshot, &prev); err == nil && prev.ID != "" {
+					saved, err := tx.UpdateMemoryForce(ctx, prev)
+					if err != nil {
+						return err
+					}
+					restoredIDs = append(restoredIDs, saved.ID)
+					payload, _ := json.Marshal(saved.ToDTO())
+					changeSeq, _ = tx.AppendSyncEvent(ctx, store.SyncEvent{
+						UserID:     userID,
+						EntityType: protocol.SyncEntityMemory,
+						EntityID:   saved.ID,
+						Op:         protocol.SyncOpUpsert,
+						Payload:    payload,
+					})
+				}
+			}
+
+		case protocol.MemoryActionForget:
+			// Atomically restore removed memories AND deactivate associated blocklist rules.
+			if len(rev.BeforeSnapshot) > 0 {
+				var removed []store.Memory
+				if err := json.Unmarshal(rev.BeforeSnapshot, &removed); err == nil {
+					for _, prev := range removed {
+						if prev.ID == "" {
+							continue
+						}
+						saved, err := tx.UpdateMemoryForce(ctx, prev)
+						if err != nil {
+							return err
+						}
+						restoredIDs = append(restoredIDs, saved.ID)
+						payload, _ := json.Marshal(saved.ToDTO())
+						if seq, err := tx.AppendSyncEvent(ctx, store.SyncEvent{
+							UserID:     userID,
+							EntityType: protocol.SyncEntityMemory,
+							EntityID:   saved.ID,
+							Op:         protocol.SyncOpUpsert,
+							Payload:    payload,
+						}); err == nil {
+							changeSeq = seq
+						}
+					}
+				}
+			}
+			for _, blID := range rev.BlocklistIDs {
+				updatedBL, err := tx.SetBlocklistItemActive(ctx, userID, blID, false)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+				if err == nil {
+					deactivatedBL = append(deactivatedBL, blID)
+					blPayload, _ := json.Marshal(updatedBL.ToDTO())
+					if seq, err := tx.AppendSyncEvent(ctx, store.SyncEvent{
+						UserID:     userID,
+						EntityType: protocol.SyncEntityBlocklist,
+						EntityID:   blID,
+						Op:         protocol.SyncOpDelete,
+						Payload:    blPayload,
+					}); err == nil {
+						changeSeq = seq
+					}
+				}
+			}
+		}
+
+		revertRev, err := tx.CreateMemoryRevision(ctx, store.MemoryRevision{
+			ID:           uuid.NewString(),
+			MemoryID:     rev.MemoryID,
+			UserID:       userID,
+			BotID:        rev.BotID,
+			Action:       protocol.MemoryActionRevert,
+			BlocklistIDs: deactivatedBL,
+			Actor:        protocol.MemoryActorUser,
+		})
+		if err != nil {
+			return err
+		}
+		if err := tx.MarkRevisionReverted(ctx, userID, rev.ID, revertRev.ID); err != nil {
+			return err
+		}
+
+		resp = protocol.RevertMemoryRevisionResponse{
+			RevertRevision:       revertRev.ToDTO(),
+			RestoredMemoryIDs:    restoredIDs,
+			DeactivatedBlocklist: deactivatedBL,
+		}
+		return nil
+	})
+	if err != nil {
+		return protocol.RevertMemoryRevisionResponse{}, err
+	}
+
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMemoryChanged,
+		UserID:    userID,
+		ChangeSeq: changeSeq,
+		Data: protocol.MemoryChangedEventData{
+			Scope:      scope,
+			BotID:      botID,
+			Action:     protocol.MemoryActionRevert,
+			RevisionID: resp.RevertRevision.ID,
+		},
+	})
+	return resp, nil
+}
+
+func (s *Service) ListRevisions(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string, limit int) (protocol.ListMemoryRevisionsResponse, error) {
+	var filterBotID *string
+	if scope == protocol.MemoryScopeGlobal {
+		empty := ""
+		filterBotID = &empty
+	} else if scope == protocol.MemoryScopeBot && botID != nil {
+		filterBotID = botID
+	}
+	revs, err := s.store.ListMemoryRevisions(ctx, userID, filterBotID, limit)
+	if err != nil {
+		return protocol.ListMemoryRevisionsResponse{}, err
+	}
+	out := make([]protocol.MemoryRevisionDTO, 0, len(revs))
+	for _, r := range revs {
+		out = append(out, r.ToDTO())
+	}
+	return protocol.ListMemoryRevisionsResponse{Revisions: out}, nil
+}
+
+func (s *Service) ListBlocklist(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string) (protocol.ListMemoryBlocklistResponse, error) {
+	var filterBotID *string
+	if scope == protocol.MemoryScopeGlobal {
+		empty := ""
+		filterBotID = &empty
+	} else if scope == protocol.MemoryScopeBot && botID != nil {
+		filterBotID = botID
+	}
+	items, err := s.store.ListBlocklistItems(ctx, userID, filterBotID, true)
+	if err != nil {
+		return protocol.ListMemoryBlocklistResponse{}, err
+	}
+	out := make([]protocol.MemoryBlocklistDTO, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.ToDTO())
+	}
+	return protocol.ListMemoryBlocklistResponse{Items: out}, nil
+}
+
+func (s *Service) DeleteBlocklistItem(ctx context.Context, userID, itemID string) error {
+	var changeSeq int64
+	var updated store.MemoryBlocklistItem
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		var err error
+		updated, err = tx.SetBlocklistItemActive(ctx, userID, itemID, false)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "blocklist item not found")
+			}
+			return err
+		}
+		payload, _ := json.Marshal(updated.ToDTO())
+		changeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     userID,
+			EntityType: protocol.SyncEntityBlocklist,
+			EntityID:   updated.ID,
+			Op:         protocol.SyncOpDelete,
+			Payload:    payload,
+		})
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMemoryChanged,
+		UserID:    userID,
+		ChangeSeq: changeSeq,
+		Data: protocol.MemoryChangedEventData{
+			Scope:  updated.Scope(),
+			BotID:  updated.BotID,
+			Action: protocol.MemoryActionDelete,
+		},
+	})
+	return nil
+}
+
+func sameBotScope(a, b *string) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}

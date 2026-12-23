@@ -41,19 +41,22 @@ type BlocklistRecord struct {
 }
 
 type memState struct {
-	users         map[string]User
-	sessions      map[string]UserSession
-	resetCodes    map[string]PasswordResetCode
-	models        map[string]Model
-	settings      map[string]SettingRecord
-	bots          map[string]Bot
-	usage         []UsageEntry
-	syncEvents    []SyncEvent
-	nextSyncSeq   int64
-	memories      map[string]MemoryRecord
-	messages      map[string]MessageRecord
-	topicSegments map[string]TopicSegmentRecord
-	blocklist     map[string]BlocklistRecord
+	users           map[string]User
+	sessions        map[string]UserSession
+	resetCodes      map[string]PasswordResetCode
+	models          map[string]Model
+	settings        map[string]SettingRecord
+	bots            map[string]Bot
+	usage           []UsageEntry
+	syncEvents      []SyncEvent
+	nextSyncSeq     int64
+	memories        map[string]Memory
+	memoryRevisions map[string]MemoryRevision
+	messages        map[string]Message
+	botNextSeq      map[string]int64
+	topicSegments   map[string]TopicSegment
+	blocklist       map[string]MemoryBlocklistItem
+	jobs            map[string]BGJob
 }
 
 func newMemState() *memState {
@@ -75,32 +78,38 @@ func newMemState() *memState {
 				UpdatedAt: now,
 			},
 		},
-		bots:          make(map[string]Bot),
-		usage:         make([]UsageEntry, 0),
-		syncEvents:    make([]SyncEvent, 0),
-		nextSyncSeq:   0,
-		memories:      make(map[string]MemoryRecord),
-		messages:      make(map[string]MessageRecord),
-		topicSegments: make(map[string]TopicSegmentRecord),
-		blocklist:     make(map[string]BlocklistRecord),
+		bots:            make(map[string]Bot),
+		usage:           make([]UsageEntry, 0),
+		syncEvents:      make([]SyncEvent, 0),
+		nextSyncSeq:     0,
+		memories:        make(map[string]Memory),
+		memoryRevisions: make(map[string]MemoryRevision),
+		messages:        make(map[string]Message),
+		botNextSeq:      make(map[string]int64),
+		topicSegments:   make(map[string]TopicSegment),
+		blocklist:       make(map[string]MemoryBlocklistItem),
+		jobs:            make(map[string]BGJob),
 	}
 }
 
 func (s *memState) clone() *memState {
 	cp := &memState{
-		users:         make(map[string]User, len(s.users)),
-		sessions:      make(map[string]UserSession, len(s.sessions)),
-		resetCodes:    make(map[string]PasswordResetCode, len(s.resetCodes)),
-		models:        make(map[string]Model, len(s.models)),
-		settings:      make(map[string]SettingRecord, len(s.settings)),
-		bots:          make(map[string]Bot, len(s.bots)),
-		usage:         append([]UsageEntry(nil), s.usage...),
-		syncEvents:    append([]SyncEvent(nil), s.syncEvents...),
-		nextSyncSeq:   s.nextSyncSeq,
-		memories:      make(map[string]MemoryRecord, len(s.memories)),
-		messages:      make(map[string]MessageRecord, len(s.messages)),
-		topicSegments: make(map[string]TopicSegmentRecord, len(s.topicSegments)),
-		blocklist:     make(map[string]BlocklistRecord, len(s.blocklist)),
+		users:           make(map[string]User, len(s.users)),
+		sessions:        make(map[string]UserSession, len(s.sessions)),
+		resetCodes:      make(map[string]PasswordResetCode, len(s.resetCodes)),
+		models:          make(map[string]Model, len(s.models)),
+		settings:        make(map[string]SettingRecord, len(s.settings)),
+		bots:            make(map[string]Bot, len(s.bots)),
+		usage:           append([]UsageEntry(nil), s.usage...),
+		syncEvents:      append([]SyncEvent(nil), s.syncEvents...),
+		nextSyncSeq:     s.nextSyncSeq,
+		memories:        make(map[string]Memory, len(s.memories)),
+		memoryRevisions: make(map[string]MemoryRevision, len(s.memoryRevisions)),
+		messages:        make(map[string]Message, len(s.messages)),
+		botNextSeq:      make(map[string]int64, len(s.botNextSeq)),
+		topicSegments:   make(map[string]TopicSegment, len(s.topicSegments)),
+		blocklist:       make(map[string]MemoryBlocklistItem, len(s.blocklist)),
+		jobs:            make(map[string]BGJob, len(s.jobs)),
 	}
 	for k, v := range s.users {
 		cp.users[k] = v
@@ -122,16 +131,31 @@ func (s *memState) clone() *memState {
 		cp.bots[k] = v
 	}
 	for k, v := range s.memories {
+		v.Embedding = append([]float32(nil), v.Embedding...)
 		cp.memories[k] = v
+	}
+	for k, v := range s.memoryRevisions {
+		v.BlocklistIDs = append([]string(nil), v.BlocklistIDs...)
+		cp.memoryRevisions[k] = v
 	}
 	for k, v := range s.messages {
 		cp.messages[k] = v
 	}
+	for k, v := range s.botNextSeq {
+		cp.botNextSeq[k] = v
+	}
 	for k, v := range s.topicSegments {
+		v.KeyEntities = append([]string(nil), v.KeyEntities...)
+		v.Embedding = append([]float32(nil), v.Embedding...)
 		cp.topicSegments[k] = v
 	}
 	for k, v := range s.blocklist {
+		v.NormalizedKeywords = append([]string(nil), v.NormalizedKeywords...)
+		v.Embedding = append([]float32(nil), v.Embedding...)
 		cp.blocklist[k] = v
+	}
+	for k, v := range s.jobs {
+		cp.jobs[k] = v
 	}
 	return cp
 }
@@ -185,7 +209,20 @@ func (m *MemoryStore) SeedMemory(rec MemoryRecord) MemoryRecord {
 	if rec.ID == "" {
 		rec.ID = uuid.NewString()
 	}
-	m.state.memories[rec.ID] = rec
+	now := time.Now().UTC()
+	m.state.memories[rec.ID] = Memory{
+		ID:            rec.ID,
+		UserID:        rec.UserID,
+		BotID:         rec.BotID,
+		Tier:          protocol.MemoryTierHot,
+		Status:        protocol.MemoryStatusActive,
+		Content:       rec.Content,
+		Source:        protocol.MemorySourceManual,
+		Version:       1,
+		TokenEstimate: EstimateTokens(rec.Content),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
 	return rec
 }
 
@@ -195,7 +232,19 @@ func (m *MemoryStore) SeedMessage(rec MessageRecord) MessageRecord {
 	if rec.ID == "" {
 		rec.ID = uuid.NewString()
 	}
-	m.state.messages[rec.ID] = rec
+	now := time.Now().UTC()
+	m.state.botNextSeq[rec.BotID]++
+	m.state.messages[rec.ID] = Message{
+		ID:        rec.ID,
+		UserID:    rec.UserID,
+		BotID:     rec.BotID,
+		Seq:       m.state.botNextSeq[rec.BotID],
+		Role:      protocol.MessageRoleUser,
+		Content:   rec.Content,
+		Status:    protocol.MessageStatusCompleted,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
 	return rec
 }
 
@@ -205,7 +254,15 @@ func (m *MemoryStore) SeedTopicSegment(rec TopicSegmentRecord) TopicSegmentRecor
 	if rec.ID == "" {
 		rec.ID = uuid.NewString()
 	}
-	m.state.topicSegments[rec.ID] = rec
+	now := time.Now().UTC()
+	m.state.topicSegments[rec.ID] = TopicSegment{
+		ID:        rec.ID,
+		UserID:    rec.UserID,
+		BotID:     rec.BotID,
+		Status:    TopicSegmentOpen,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
 	return rec
 }
 
@@ -215,7 +272,16 @@ func (m *MemoryStore) SeedBlocklist(rec BlocklistRecord) BlocklistRecord {
 	if rec.ID == "" {
 		rec.ID = uuid.NewString()
 	}
-	m.state.blocklist[rec.ID] = rec
+	now := time.Now().UTC()
+	m.state.blocklist[rec.ID] = MemoryBlocklistItem{
+		ID:         rec.ID,
+		UserID:     rec.UserID,
+		BotID:      rec.BotID,
+		IntentText: rec.IntentText,
+		IsActive:   true,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
 	return rec
 }
 

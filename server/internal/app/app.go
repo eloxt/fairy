@@ -2,33 +2,56 @@ package app
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 
 	"github.com/eloxt/fairy/server/internal/admin"
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/bot"
+	"github.com/eloxt/fairy/server/internal/chat"
 	"github.com/eloxt/fairy/server/internal/config"
+	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
+	syncsvc "github.com/eloxt/fairy/server/internal/sync"
 	"github.com/eloxt/fairy/server/internal/usage"
+	"github.com/eloxt/fairy/server/internal/worker"
 )
 
-// App composes all domain services and HTTP handlers for Fairy Server.
+// Options allows injecting custom dependencies (such as FakeProvider/FakeEmbedder in tests).
+type Options struct {
+	LLMRouter *llm.Router
+	Logger    *slog.Logger
+}
+
+// App composes all domain services, HTTP/SSE handlers, and async worker for Fairy Server.
 type App struct {
-	Config   config.Config
-	Store    store.Store
-	Bus      realtime.RealtimeBus
-	Cache    realtime.StateCache
-	AuthSvc  *auth.Service
-	AdminSvc *admin.Service
-	BotSvc   *bot.Service
-	UsageSvc *usage.Service
-	mux      *http.ServeMux
-	handler  http.Handler
+	Config    config.Config
+	Store     store.Store
+	Bus       realtime.RealtimeBus
+	Cache     realtime.StateCache
+	Router    *llm.Router
+	AuthSvc   *auth.Service
+	AdminSvc  *admin.Service
+	BotSvc    *bot.Service
+	UsageSvc  *usage.Service
+	MemorySvc *memory.Service
+	Assembler *chatctx.Assembler
+	ChatSvc   *chat.Service
+	SyncSvc   *syncsvc.Service
+	Worker    *worker.Worker
+	mux       *http.ServeMux
+	handler   http.Handler
 }
 
 func New(cfg config.Config, st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache) *App {
+	return NewWithOptions(cfg, st, bus, cache, Options{})
+}
+
+func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache, opts Options) *App {
 	if bus == nil {
 		bus = realtime.NewMemoryBus()
 	}
@@ -47,6 +70,16 @@ func New(cfg config.Config, st store.Store, bus realtime.RealtimeBus, cache real
 	botSvc := bot.NewService(st, bus)
 	adminSvc := admin.NewService(st, authSvc, usageSvc, bus, cfg.DefaultUSDToCNYRate)
 
+	router := opts.LLMRouter
+	if router == nil {
+		router = llm.NewRouter(st, usageSvc, nil)
+	}
+	memSvc := memory.NewService(st, bus, router)
+	assembler := chatctx.NewAssembler(st, memSvc, router)
+	chatSvc := chat.NewService(st, bus, cache, router, memSvc, usageSvc, assembler)
+	syncService := syncsvc.NewService(st, bus)
+	bgWorker := worker.New(st, router, memSvc, usageSvc, opts.Logger)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteOK(w, http.StatusOK, map[string]any{
@@ -59,20 +92,29 @@ func New(cfg config.Config, st store.Store, bus realtime.RealtimeBus, cache real
 	bot.NewHandler(botSvc, authSvc).RegisterRoutes(mux)
 	usage.NewHandler(usageSvc, authSvc).RegisterRoutes(mux)
 	admin.NewHandler(adminSvc, authSvc).RegisterRoutes(mux)
+	memory.NewHandler(memSvc, authSvc).RegisterRoutes(mux)
+	chat.NewHandler(chatSvc, authSvc).RegisterRoutes(mux)
+	syncsvc.NewHandler(syncService, authSvc).RegisterRoutes(mux)
 
 	handler := httpx.Recover(httpx.CORS(cfg.AllowOrigin, mux))
 
 	return &App{
-		Config:   cfg,
-		Store:    st,
-		Bus:      bus,
-		Cache:    cache,
-		AuthSvc:  authSvc,
-		AdminSvc: adminSvc,
-		BotSvc:   botSvc,
-		UsageSvc: usageSvc,
-		mux:      mux,
-		handler:  handler,
+		Config:    cfg,
+		Store:     st,
+		Bus:       bus,
+		Cache:     cache,
+		Router:    router,
+		AuthSvc:   authSvc,
+		AdminSvc:  adminSvc,
+		BotSvc:    botSvc,
+		UsageSvc:  usageSvc,
+		MemorySvc: memSvc,
+		Assembler: assembler,
+		ChatSvc:   chatSvc,
+		SyncSvc:   syncService,
+		Worker:    bgWorker,
+		mux:       mux,
+		handler:   handler,
 	}
 }
 
