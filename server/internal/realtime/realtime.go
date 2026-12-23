@@ -17,6 +17,23 @@ type AuthState struct {
 	TokenVersion int                 `json:"token_version"`
 }
 
+// RunMeta stores lightweight run ownership and lifecycle metadata across API instances.
+type RunMeta struct {
+	RunID              string `json:"run_id"`
+	UserID             string `json:"user_id"`
+	BotID              string `json:"bot_id"`
+	UserMessageID      string `json:"user_message_id"`
+	AssistantMessageID string `json:"assistant_message_id"`
+	Finished           bool   `json:"finished"`
+}
+
+// BufferedRunEvent stores a published SSE run event for cross-instance replay and Last-Event-ID recovery.
+type BufferedRunEvent struct {
+	ID    int64          `json:"id"`
+	Event string         `json:"event"`
+	Data  map[string]any `json:"data"`
+}
+
 // Subscription represents an active subscription to a RealtimeBus channel.
 type Subscription interface {
 	Messages() <-chan []byte
@@ -30,7 +47,7 @@ type RealtimeBus interface {
 	Close() error
 }
 
-// StateCache provides hot caching for auth token versions, single-flight bot locks, and rate limiting.
+// StateCache provides hot caching for auth token versions, single-flight bot locks, run replay buffers, and rate limiting.
 type StateCache interface {
 	GetAuthState(ctx context.Context, userID string) (*AuthState, bool, error)
 	SetAuthState(ctx context.Context, state AuthState, ttl time.Duration) error
@@ -44,6 +61,12 @@ type StateCache interface {
 	RenewBotRunLock(ctx context.Context, botID, runID string, ttl time.Duration) (bool, error)
 	ReleaseBotRunLock(ctx context.Context, botID, runID string) error
 
+	// Cross-instance run state and event replay cache.
+	SetRunMeta(ctx context.Context, meta RunMeta, ttl time.Duration) error
+	GetRunMeta(ctx context.Context, runID string) (*RunMeta, bool, error)
+	AppendRunEvent(ctx context.Context, runID string, evt BufferedRunEvent, ttl time.Duration) error
+	ListRunEvents(ctx context.Context, runID string, afterID int64) ([]BufferedRunEvent, error)
+
 	// AllowRateLimit increments a fixed-window counter and returns whether the request is within limit.
 	AllowRateLimit(ctx context.Context, key string, limit int, window time.Duration) (bool, int, error)
 
@@ -52,6 +75,10 @@ type StateCache interface {
 
 func UserEventsChannel(userID string) string {
 	return fmt.Sprintf("fairy:user:%s:events", userID)
+}
+
+func UserCancelRunsChannel(userID string) string {
+	return fmt.Sprintf("fairy:user:%s:cancel_runs", userID)
 }
 
 func RunStreamChannel(runID string) string {

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
@@ -102,7 +104,7 @@ func TestSingleFlightPerBotAndCrossBotConcurrency(t *testing.T) {
 
 	// Start blocking run on bot1
 	resp1, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
-		ClientMsgID: "c-1",
+		ClientMsgID: uuid.NewString(),
 		Content:     "Hold bot 1",
 	})
 	if err != nil {
@@ -111,7 +113,7 @@ func TestSingleFlightPerBotAndCrossBotConcurrency(t *testing.T) {
 
 	// Second message to same bot1 MUST fail with 409 ERR_BOT_BUSY
 	_, err = svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
-		ClientMsgID: "c-2",
+		ClientMsgID: uuid.NewString(),
 		Content:     "Concurrent on bot 1",
 	})
 	var httpErr *httpx.AppError
@@ -121,7 +123,7 @@ func TestSingleFlightPerBotAndCrossBotConcurrency(t *testing.T) {
 
 	// Message to different bot2 MUST succeed concurrently!
 	resp2, err := svc.SendMessage(ctx, "user-1", bot2.ID, protocol.SendMessageRequest{
-		ClientMsgID: "c-3",
+		ClientMsgID: uuid.NewString(),
 		Content:     "Hello bot 2",
 	})
 	if err != nil {
@@ -157,7 +159,7 @@ func TestStopPartialOutput_SavesStoppedAndBills(t *testing.T) {
 	ctx := context.Background()
 
 	resp, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
-		ClientMsgID: "p-1",
+		ClientMsgID: uuid.NewString(),
 		Content:     "Write a long essay",
 	})
 	if err != nil {
@@ -211,7 +213,7 @@ func TestRegenerate_LatestOnlyPreservesQuoteAndMemoryIdempotency(t *testing.T) {
 
 	// Turn 1
 	r1, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
-		ClientMsgID: "t1",
+		ClientMsgID: uuid.NewString(),
 		Content:     "Hello Fairy",
 	})
 	if err != nil {
@@ -222,7 +224,7 @@ func TestRegenerate_LatestOnlyPreservesQuoteAndMemoryIdempotency(t *testing.T) {
 	// Turn 2 quoting Turn 1's assistant reply
 	qID := r1.AssistantMessage.ID
 	r2, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
-		ClientMsgID:      "t2",
+		ClientMsgID:      uuid.NewString(),
 		Content:          "Remember I love black coffee",
 		ReplyToMessageID: &qID,
 	})

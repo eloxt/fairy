@@ -422,6 +422,19 @@ func (m *MemoryStore) UpdateUserPasswordAndBumpTokenVersion(_ context.Context, u
 	return u, nil
 }
 
+func (m *MemoryStore) BumpUserTokenVersion(_ context.Context, userID string) (User, error) {
+	unlock := m.lock()
+	defer unlock()
+	u, ok := m.state.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	u.TokenVersion++
+	u.UpdatedAt = time.Now().UTC()
+	m.state.users[userID] = u
+	return u, nil
+}
+
 func (m *MemoryStore) CreateSession(_ context.Context, s UserSession) (UserSession, error) {
 	unlock := m.lock()
 	defer unlock()
@@ -554,7 +567,7 @@ func (m *MemoryStore) GetDefaultModel(_ context.Context) (*Model, error) {
 	unlock := m.lock()
 	defer unlock()
 	for _, mod := range m.state.models {
-		if mod.IsDefault && mod.IsEnabled {
+		if mod.IsDefault && mod.IsEnabled && mod.Provider != protocol.ProviderEmbedding {
 			cp := mod
 			return &cp, nil
 		}
@@ -567,7 +580,7 @@ func (m *MemoryStore) ListModels(_ context.Context, enabledOnly bool) ([]Model, 
 	defer unlock()
 	out := make([]Model, 0, len(m.state.models))
 	for _, mod := range m.state.models {
-		if enabledOnly && !mod.IsEnabled {
+		if enabledOnly && (!mod.IsEnabled || mod.Provider == protocol.ProviderEmbedding) {
 			continue
 		}
 		out = append(out, mod)
@@ -782,6 +795,11 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 	for id, mem := range m.state.memories {
 		if mem.UserID == userID && mem.BotID != nil && *mem.BotID == botID {
 			delete(m.state.memories, id)
+		}
+	}
+	for id, rev := range m.state.memoryRevisions {
+		if rev.UserID == userID && rev.BotID != nil && *rev.BotID == botID {
+			delete(m.state.memoryRevisions, id)
 		}
 	}
 	for id, bl := range m.state.blocklist {

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
+	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -14,10 +16,13 @@ import (
 // Router dispatches LLM streaming and embedding calls to the configured provider adapter
 // and optionally records immutable 4-dimensional token usage snapshots into usage_ledger.
 type Router struct {
-	providers map[protocol.ModelProvider]Provider
-	embedder  Embedder
-	store     store.Store
-	usageSvc  *usage.Service
+	providers      map[protocol.ModelProvider]Provider
+	openaiEmbedder Embedder
+	geminiEmbedder Embedder
+	customEmbedder Embedder
+	secretKey      string
+	store          store.Store
+	usageSvc       *usage.Service
 }
 
 func NewRouter(st store.Store, usageSvc *usage.Service, httpClient *http.Client) *Router {
@@ -27,10 +32,15 @@ func NewRouter(st store.Store, usageSvc *usage.Service, httpClient *http.Client)
 			protocol.ProviderOpenAICompat: NewOpenAICompatProvider(httpClient),
 			protocol.ProviderGemini:       NewGeminiProvider(httpClient),
 		},
-		embedder: NewOpenAIEmbedder(httpClient),
-		store:    st,
-		usageSvc: usageSvc,
+		openaiEmbedder: NewOpenAIEmbedder(httpClient),
+		geminiEmbedder: NewGeminiEmbedder(httpClient),
+		store:          st,
+		usageSvc:       usageSvc,
 	}
+}
+
+func (r *Router) SetSecretKey(secretKey string) {
+	r.secretKey = secretKey
 }
 
 func (r *Router) RegisterProvider(kind protocol.ModelProvider, p Provider) {
@@ -41,7 +51,7 @@ func (r *Router) RegisterProvider(kind protocol.ModelProvider, p Provider) {
 }
 
 func (r *Router) SetEmbedder(e Embedder) {
-	r.embedder = e
+	r.customEmbedder = e
 }
 
 func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamChunk, error) {
@@ -53,42 +63,81 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 }
 
 func (r *Router) Embed(ctx context.Context, req EmbedRequest) (EmbedResponse, error) {
-	if r.embedder == nil {
-		return EmbedResponse{}, fmt.Errorf("embedder not configured")
+	if r.customEmbedder != nil {
+		return r.customEmbedder.Embed(ctx, req)
 	}
-	return r.embedder.Embed(ctx, req)
+	switch req.Config.Provider {
+	case protocol.ProviderGemini:
+		if r.geminiEmbedder == nil {
+			return EmbedResponse{}, fmt.Errorf("gemini embedder not configured")
+		}
+		return r.geminiEmbedder.Embed(ctx, req)
+	default:
+		if r.openaiEmbedder == nil {
+			return EmbedResponse{}, fmt.Errorf("openai embedder not configured")
+		}
+		return r.openaiEmbedder.Embed(ctx, req)
+	}
 }
 
-// EmbedAndBill loads the active embedding_model from system_settings, computes embeddings,
-// and records memory_embedding usage into usage_ledger.
+// EmbedAndBill loads the active embedding_config (or legacy embedding_model) from system_settings,
+// computes embeddings, and records memory_embedding usage into usage_ledger with model_id=NULL.
 func (r *Router) EmbedAndBill(ctx context.Context, userID string, botID *string, jobID *string, texts []string) ([][]float32, error) {
-	if len(texts) == 0 || r.embedder == nil {
+	if len(texts) == 0 {
 		return nil, nil
 	}
-	var cfg protocol.EmbeddingModelConfig
+	var (
+		cfg         protocol.EmbeddingModelConfig
+		displayName string
+	)
 	if r.store != nil {
-		if rec, ok, err := r.store.GetSetting(ctx, "embedding_model"); err == nil && ok {
+		if rec, ok, err := r.store.GetSetting(ctx, "embedding_config"); err == nil && ok {
+			var stored config.StoredEmbeddingConfig
+			if json.Unmarshal(rec.ValueJSON, &stored) == nil {
+				if !stored.Enabled {
+					return nil, nil
+				}
+				plainKey, decErr := config.DecryptSecret(r.secretKey, stored.APIKeyCiphertext)
+				if decErr != nil {
+					return nil, fmt.Errorf("decrypt embedding api key: %w", decErr)
+				}
+				cfg = protocol.EmbeddingModelConfig{
+					Provider:         protocol.ModelProvider(strings.TrimSpace(stored.Provider)),
+					ProviderModelID:  strings.TrimSpace(stored.ProviderModelID),
+					BaseURL:          strings.TrimSpace(stored.BaseURL),
+					APIKeyRef:        plainKey,
+					Dimensions:       stored.Dimensions,
+					PriceInputMicros: stored.PriceInputMicros,
+				}
+				displayName = strings.TrimSpace(stored.DisplayName)
+			}
+		} else if rec, ok, err := r.store.GetSetting(ctx, "embedding_model"); err == nil && ok {
 			_ = json.Unmarshal(rec.ValueJSON, &cfg)
 		}
 	}
-	resp, err := r.embedder.Embed(ctx, EmbedRequest{Texts: texts, Config: cfg})
+
+	resp, err := r.Embed(ctx, EmbedRequest{Texts: texts, Config: cfg})
 	if err != nil {
 		return nil, err
 	}
 	if r.usageSvc != nil && resp.InputTokens > 0 && userID != "" {
-		provider := resp.Provider
+		provider := string(cfg.Provider)
 		if provider == "" {
-			provider = string(cfg.Provider)
+			provider = resp.Provider
 		}
-		modelName := resp.ModelName
+		modelName := displayName
 		if modelName == "" {
 			modelName = cfg.ProviderModelID
+		}
+		if modelName == "" {
+			modelName = resp.ModelName
 		}
 		_, _ = r.usageSvc.RecordUsage(ctx, usage.RecordInput{
 			UserID:      userID,
 			BotID:       botID,
 			JobID:       jobID,
 			CallType:    protocol.CallTypeMemoryEmbedding,
+			ModelID:     nil,
 			Provider:    provider,
 			ModelName:   modelName,
 			InputTokens: resp.InputTokens,

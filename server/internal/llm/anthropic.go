@@ -113,13 +113,40 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 
 func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 	out := make([]map[string]any, 0, len(msgs))
+	appendUserBlock := func(block map[string]any) {
+		if len(out) > 0 && out[len(out)-1]["role"] == "user" {
+			last := out[len(out)-1]
+			switch c := last["content"].(type) {
+			case []map[string]any:
+				last["content"] = append(c, block)
+			case string:
+				blocks := make([]map[string]any, 0, 2)
+				if c != "" {
+					blocks = append(blocks, map[string]any{"type": "text", "text": c})
+				}
+				blocks = append(blocks, block)
+				last["content"] = blocks
+			default:
+				last["content"] = []map[string]any{block}
+			}
+			return
+		}
+		out = append(out, map[string]any{
+			"role":    "user",
+			"content": []map[string]any{block},
+		})
+	}
 	for _, m := range msgs {
 		switch m.Role {
 		case RoleUser:
-			out = append(out, map[string]any{
-				"role":    "user",
-				"content": m.Content,
-			})
+			if len(out) > 0 && out[len(out)-1]["role"] == "user" {
+				appendUserBlock(map[string]any{"type": "text", "text": m.Content})
+			} else {
+				out = append(out, map[string]any{
+					"role":    "user",
+					"content": m.Content,
+				})
+			}
 		case RoleAssistant:
 			if len(m.ToolCalls) == 0 {
 				out = append(out, map[string]any{
@@ -152,14 +179,11 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 			if m.ToolResult == nil {
 				continue
 			}
-			out = append(out, map[string]any{
-				"role": "user",
-				"content": []map[string]any{{
-					"type":        "tool_result",
-					"tool_use_id": m.ToolResult.CallID,
-					"content":     m.ToolResult.Content,
-					"is_error":    m.ToolResult.IsError,
-				}},
+			appendUserBlock(map[string]any{
+				"type":        "tool_result",
+				"tool_use_id": m.ToolResult.CallID,
+				"content":     m.ToolResult.Content,
+				"is_error":    m.ToolResult.IsError,
 			})
 		}
 	}

@@ -127,7 +127,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 
 	// --- Segment 2: Topic Segmentation & Recent Fidelity Window ---
-	segID, topicSwitched, recentMsgs, err := a.resolveTopicAndRecent(ctx, in, now, queryVec)
+	segID, topicSwitched, recentMsgs, prevFallbackSummary, err := a.resolveTopicAndRecent(ctx, in, now, queryVec)
 	if err != nil {
 		return AssembleOutput{}, err
 	}
@@ -148,10 +148,10 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 
 	// 3A. Quote Reply Anchor (budget 2,000 tokens, strictly prioritizing complete quoted body).
 	if in.UserMessage.ReplyToMessageID != nil && strings.TrimSpace(*in.UserMessage.ReplyToMessageID) != "" {
-		qb, items, err := a.buildQuoteAnchor(ctx, in.UserID, in.Bot.ID, strings.TrimSpace(*in.UserMessage.ReplyToMessageID))
+		qb, items, pairAdded, err := a.buildQuoteAnchor(ctx, in.UserID, in.Bot.ID, strings.TrimSpace(*in.UserMessage.ReplyToMessageID))
 		if err == nil && qb != "" {
 			quoteBlock = qb
-			recallMeta.QuotePairAdded = true
+			recallMeta.QuotePairAdded = pairAdded
 			recallMeta.Items = append(recallMeta.Items, items...)
 			for _, it := range items {
 				recentIDSet[it.SourceID] = struct{}{}
@@ -165,8 +165,16 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 
 	if closedSegs, err := a.store.ListClosedTopicSegments(ctx, in.UserID, in.Bot.ID, 1); err == nil && len(closedSegs) > 0 {
 		prev := closedSegs[0]
-		if strings.TrimSpace(prev.Summary) != "" {
-			summary := truncateToTokens(strings.TrimSpace(prev.Summary), PrevSummaryMaxTokens)
+		rawSummary := strings.TrimSpace(prev.Summary)
+		if rawSummary == "" {
+			if prevFallbackSummary != "" {
+				rawSummary = prevFallbackSummary
+			} else if prevMsgs, msgErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, prev.ID, 6); msgErr == nil && len(prevMsgs) > 0 {
+				rawSummary = buildFallbackSegmentSummary(prevMsgs, PrevSummaryMaxTokens)
+			}
+		}
+		if rawSummary != "" {
+			summary := truncateToTokens(rawSummary, PrevSummaryMaxTokens)
 			entryText := fmt.Sprintf("[Previous Topic Summary (seq %d-%d)]\n%s", prev.StartSeq, prev.EndSeq, summary)
 			toks := store.EstimateTokens(entryText)
 			if usedRecallTokens+toks <= RecallBudgetTokens {
@@ -357,7 +365,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	})
 
 	var recallMetaPtr *protocol.RecallMetaDTO
-	if recallMeta.QuotePairAdded || recallMeta.ColdMemoryCount > 0 || recallMeta.HistorySegmentCount > 0 {
+	if recallMeta.QuotePairAdded || recallMeta.ColdMemoryCount > 0 || recallMeta.HistorySegmentCount > 0 || len(recallMeta.Items) > 0 {
 		recallMeta.Summary = buildRecallSummary(recallMeta)
 		recallMetaPtr = &recallMeta
 	}
@@ -458,17 +466,17 @@ func sortMemoriesDeterministically(mems []store.Memory) []store.Memory {
 	return out
 }
 
-func (a *Assembler) resolveTopicAndRecent(ctx stdctx.Context, in AssembleInput, now time.Time, queryVec []float32) (string, bool, []store.Message, error) {
+func (a *Assembler) resolveTopicAndRecent(ctx stdctx.Context, in AssembleInput, now time.Time, queryVec []float32) (string, bool, []store.Message, string, error) {
 	// If regenerating an existing user message that already belongs to a segment, keep that segment.
 	if in.IsRegenerate && in.UserMessage.TopicSegmentID != nil && *in.UserMessage.TopicSegmentID != "" {
 		segID := *in.UserMessage.TopicSegmentID
 		recent, err := a.loadRecentWindow(ctx, in.UserID, in.Bot.ID, segID, in.UserMessage.Seq)
-		return segID, false, recent, err
+		return segID, false, recent, "", err
 	}
 
 	openSeg, err := a.store.GetOpenTopicSegment(ctx, in.UserID, in.Bot.ID)
 	if err != nil {
-		return "", false, nil, fmt.Errorf("get open topic segment: %w", err)
+		return "", false, nil, "", fmt.Errorf("get open topic segment: %w", err)
 	}
 
 	if openSeg == nil {
@@ -481,14 +489,14 @@ func (a *Assembler) resolveTopicAndRecent(ctx stdctx.Context, in AssembleInput, 
 			Status:   store.TopicSegmentOpen,
 		})
 		if err != nil {
-			return "", false, nil, fmt.Errorf("create initial topic segment: %w", err)
+			return "", false, nil, "", fmt.Errorf("create initial topic segment: %w", err)
 		}
-		return created.ID, false, nil, nil
+		return created.ID, false, nil, "", nil
 	}
 
 	existing, err := a.loadRecentWindow(ctx, in.UserID, in.Bot.ID, openSeg.ID, in.UserMessage.Seq)
 	if err != nil {
-		return "", false, nil, err
+		return "", false, nil, "", err
 	}
 
 	switched := false
@@ -527,8 +535,9 @@ func (a *Assembler) resolveTopicAndRecent(ctx stdctx.Context, in AssembleInput, 
 		if len(existing) > 0 {
 			openSeg.EndSeq = existing[len(existing)-1].Seq
 		}
+		fallbackSummary := buildFallbackSegmentSummary(existing, PrevSummaryMaxTokens)
 		if _, err := a.store.UpdateTopicSegment(ctx, *openSeg); err != nil {
-			return "", false, nil, fmt.Errorf("close topic segment: %w", err)
+			return "", false, nil, "", fmt.Errorf("close topic segment: %w", err)
 		}
 		payload, _ := json.Marshal(map[string]string{
 			"user_id":    in.UserID,
@@ -551,16 +560,16 @@ func (a *Assembler) resolveTopicAndRecent(ctx stdctx.Context, in AssembleInput, 
 			Status:   store.TopicSegmentOpen,
 		})
 		if err != nil {
-			return "", false, nil, fmt.Errorf("create new topic segment: %w", err)
+			return "", false, nil, "", fmt.Errorf("create new topic segment: %w", err)
 		}
-		return newSeg.ID, true, nil, nil
+		return newSeg.ID, true, nil, fallbackSummary, nil
 	}
 
 	if in.UserMessage.Seq > openSeg.EndSeq {
 		openSeg.EndSeq = in.UserMessage.Seq
 		_, _ = a.store.UpdateTopicSegment(ctx, *openSeg)
 	}
-	return openSeg.ID, false, existing, nil
+	return openSeg.ID, false, existing, "", nil
 }
 
 func (a *Assembler) loadRecentWindow(ctx stdctx.Context, userID, botID, segmentID string, beforeSeq int64) ([]store.Message, error) {
@@ -600,23 +609,31 @@ func (a *Assembler) loadRecentWindow(ctx stdctx.Context, userID, botID, segmentI
 	return filtered[startIdx:], nil
 }
 
-// buildQuoteAnchor builds the quoted message context (2,000 token budget).
-// Strictly guarantees the full quoted message body is preserved first (truncated head+tail only if > 2,000 tokens),
-// and uses only remaining budget for 1 adjacent paired turn (2-3 messages total).
-func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToID string) (string, []protocol.RecallItemDTO, error) {
+// buildQuoteAnchor builds the quoted message context (2,000 token budget, including headers).
+// Strictly guarantees the full quoted message body is preserved first (truncated head+tail only if it exceeds available budget),
+// and uses only remaining budget for adjacent paired turn(s). Returns pairAdded=true only when at least one adjacent message was added.
+func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToID string) (string, []protocol.RecallItemDTO, bool, error) {
 	quoted, err := a.store.GetMessageByID(ctx, userID, botID, replyToID)
 	if err != nil {
-		return "", nil, err
+		return "", nil, false, err
+	}
+
+	headerLine := "[Quoted Message Anchor]\n"
+	targetPrefix := fmt.Sprintf("Quoted Target (%s, seq %d): ", quoted.Role, quoted.Seq)
+	overheadTokens := store.EstimateTokens(headerLine + targetPrefix)
+	maxBodyTokens := QuoteBudgetTokens - overheadTokens
+	if maxBodyTokens < 100 {
+		maxBodyTokens = 100
 	}
 
 	quotedBody := strings.TrimSpace(quoted.Content)
 	quotedTokens := store.EstimateTokens(quotedBody)
-	if quotedTokens > QuoteBudgetTokens {
-		quotedBody = truncateHeadTailToTokens(quotedBody, QuoteBudgetTokens)
+	if quotedTokens > maxBodyTokens {
+		quotedBody = truncateHeadTailToTokens(quotedBody, maxBodyTokens)
 		quotedTokens = store.EstimateTokens(quotedBody)
 	}
 
-	remaining := QuoteBudgetTokens - quotedTokens
+	remaining := QuoteBudgetTokens - overheadTokens - quotedTokens
 	var neighbors []store.Message
 
 	// Fetch surrounding sequence window [seq-2, seq+2] to find the paired message(s).
@@ -675,18 +692,24 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 				if len(neighbors) >= 2 || remaining < 40 {
 					break
 				}
+				prefix := fmt.Sprintf("Adjacent Context (%s, seq %d): ", cand.Role, cand.Seq)
+				prefixToks := store.EstimateTokens(prefix)
+				avail := remaining - prefixToks
+				if avail < 20 {
+					break
+				}
 				txt := strings.TrimSpace(cand.Content)
 				toks := store.EstimateTokens(txt)
-				if toks > remaining {
+				if toks > avail {
 					// Never let neighbor crowd out quoted body; trim neighbor to fit remaining budget.
-					txt = truncateToTokens(txt, remaining)
+					txt = truncateToTokens(txt, avail)
 					toks = store.EstimateTokens(txt)
 				}
-				if toks > 0 && toks <= remaining {
+				if toks > 0 && prefixToks+toks <= remaining {
 					cp := *cand
 					cp.Content = txt
 					neighbors = append(neighbors, cp)
-					remaining -= toks
+					remaining -= prefixToks + toks
 				}
 			}
 		}
@@ -730,7 +753,31 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 			CreatedAt:  &nc,
 		})
 	}
-	return strings.TrimSpace(sb.String()), items, nil
+	return strings.TrimSpace(sb.String()), items, len(neighbors) > 0, nil
+}
+
+func buildFallbackSegmentSummary(msgs []store.Message, maxTokens int) string {
+	if len(msgs) == 0 || maxTokens <= 0 {
+		return ""
+	}
+	tail := msgs
+	if len(tail) > 6 {
+		tail = tail[len(tail)-6:]
+	}
+	var sb strings.Builder
+	for _, m := range tail {
+		content := strings.TrimSpace(m.Content)
+		if content == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(string(m.Role))
+		sb.WriteString(": ")
+		sb.WriteString(truncateRunes(content, 160))
+	}
+	return truncateToTokens(strings.TrimSpace(sb.String()), maxTokens)
 }
 
 var shortFollowUpSet = map[string]struct{}{
@@ -777,7 +824,16 @@ func IsShortFollowUp(text string) bool {
 
 func buildRecallSummary(meta protocol.RecallMetaDTO) string {
 	var parts []string
-	if meta.QuotePairAdded {
+	hasQuote := meta.QuotePairAdded
+	if !hasQuote {
+		for _, it := range meta.Items {
+			if it.SourceType == protocol.RecallSourceQuotePair {
+				hasQuote = true
+				break
+			}
+		}
+	}
+	if hasQuote {
 		parts = append(parts, "引用消息上下文")
 	}
 	if meta.ColdMemoryCount > 0 {

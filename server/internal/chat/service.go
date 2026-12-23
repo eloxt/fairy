@@ -157,6 +157,7 @@ type Service struct {
 	assembler   *chatctx.Assembler
 	registry    *agent.ToolRegistry
 	middlewares []agent.Middleware
+	nowMu       sync.RWMutex
 	nowFn       func() time.Time
 
 	runsMu          sync.RWMutex
@@ -192,12 +193,17 @@ func NewService(
 }
 
 func (s *Service) SetNowFunc(fn func() time.Time) {
+	s.nowMu.Lock()
 	s.nowFn = fn
+	s.nowMu.Unlock()
 }
 
 func (s *Service) now() time.Time {
-	if s.nowFn != nil {
-		return s.nowFn().UTC()
+	s.nowMu.RLock()
+	fn := s.nowFn
+	s.nowMu.RUnlock()
+	if fn != nil {
+		return fn().UTC()
 	}
 	return time.Now().UTC()
 }
@@ -216,9 +222,12 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 		return protocol.SendMessageResponse{}, err
 	}
 
-	// Idempotent client_msg_id retry handling.
+	// Validate optional client_msg_id is a valid UUID before querying storage.
 	clientMsgID := strings.TrimSpace(req.ClientMsgID)
 	if clientMsgID != "" {
+		if _, err := uuid.Parse(clientMsgID); err != nil {
+			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "client_msg_id must be a valid UUID")
+		}
 		if existingUser, err := s.store.GetMessageByClientID(ctx, userID, botID, clientMsgID); err == nil {
 			resp := protocol.SendMessageResponse{
 				UserMessage: s.enrichMessageDTO(ctx, existingUser),
@@ -257,7 +266,7 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 		return protocol.SendMessageResponse{}, err
 	}
 
-	runID := "run_" + uuid.NewString()
+	runID := uuid.NewString()
 	if err := s.acquireSingleFlight(ctx, bot, runID); err != nil {
 		return protocol.SendMessageResponse{}, err
 	}
@@ -269,52 +278,72 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 	}
 
 	now := s.now()
-	userMsg, err := s.store.CreateMessage(ctx, store.Message{
-		ID:               uuid.NewString(),
-		BotID:            bot.ID,
-		UserID:           userID,
-		ClientMsgID:      clientIDPtr,
-		Role:             protocol.MessageRoleUser,
-		Content:          content,
-		Status:           protocol.MessageStatusCompleted,
-		ReplyToMessageID: replyToID,
-		TokenCount:       store.EstimateTokens(content),
-		CreatedAt:        now,
-		UpdatedAt:        now,
+	var (
+		userMsg              store.Message
+		assistantPlaceholder store.Message
+		userDTO              protocol.MessageDTO
+		asstDTO              protocol.MessageDTO
+		seq                  int64
+	)
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		var txErr error
+		userMsg, txErr = tx.CreateMessage(ctx, store.Message{
+			ID:               uuid.NewString(),
+			BotID:            bot.ID,
+			UserID:           userID,
+			ClientMsgID:      clientIDPtr,
+			Role:             protocol.MessageRoleUser,
+			Content:          content,
+			Status:           protocol.MessageStatusCompleted,
+			ReplyToMessageID: replyToID,
+			TokenCount:       store.EstimateTokens(content),
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		})
+		if txErr != nil {
+			return txErr
+		}
+
+		parentID := userMsg.ID
+		assistantPlaceholder, txErr = tx.CreateMessage(ctx, store.Message{
+			ID:                  uuid.NewString(),
+			BotID:               bot.ID,
+			UserID:              userID,
+			Role:                protocol.MessageRoleAssistant,
+			Content:             "",
+			Status:              protocol.MessageStatusStreaming,
+			ParentUserMessageID: &parentID,
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		})
+		if txErr != nil {
+			return txErr
+		}
+
+		if txErr = tx.UpdateBotActiveRun(ctx, userID, bot.ID, &runID); txErr != nil {
+			return txErr
+		}
+		userAt := userMsg.CreatedAt
+		if txErr = tx.UpdateBotLastMessage(ctx, userID, bot.ID, userMsg.Seq, &userAt, previewSnippet(userMsg.Content)); txErr != nil {
+			return txErr
+		}
+
+		userDTO = s.enrichMessageDTOWithStore(ctx, tx, userMsg)
+		asstDTO = s.enrichMessageDTOWithStore(ctx, tx, assistantPlaceholder)
+		rawUser, _ := json.Marshal(userDTO)
+		seq, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     userID,
+			EntityType: protocol.SyncEntityMessage,
+			EntityID:   userMsg.ID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    rawUser,
+		})
+		return txErr
 	})
 	if err != nil {
 		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
 		return protocol.SendMessageResponse{}, err
 	}
-
-	parentID := userMsg.ID
-	assistantPlaceholder, err := s.store.CreateMessage(ctx, store.Message{
-		ID:                  uuid.NewString(),
-		BotID:               bot.ID,
-		UserID:              userID,
-		Role:                protocol.MessageRoleAssistant,
-		Content:             "",
-		Status:              protocol.MessageStatusStreaming,
-		ParentUserMessageID: &parentID,
-		CreatedAt:           now,
-		UpdatedAt:           now,
-	})
-	if err != nil {
-		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
-		return protocol.SendMessageResponse{}, err
-	}
-
-	if err := s.store.UpdateBotActiveRun(ctx, userID, bot.ID, &runID); err != nil {
-		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
-		return protocol.SendMessageResponse{}, err
-	}
-	userAt := userMsg.CreatedAt
-	_ = s.store.UpdateBotLastMessage(ctx, userID, bot.ID, userMsg.Seq, &userAt, previewSnippet(userMsg.Content))
-
-	userDTO := s.enrichMessageDTO(ctx, userMsg)
-	asstDTO := s.enrichMessageDTO(ctx, assistantPlaceholder)
-
-	seq := s.appendSyncEvent(ctx, userID, protocol.SyncEntityMessage, userMsg.ID, protocol.SyncOpUpsert, userDTO)
 	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
 		Event:     protocol.UserEventMessageCreated,
 		UserID:    userID,
@@ -387,38 +416,50 @@ func (s *Service) RegenerateMessage(ctx context.Context, userID, botID, msgID st
 		return protocol.RegenerateResponse{}, err
 	}
 
-	runID := "run_" + uuid.NewString()
+	runID := uuid.NewString()
 	if err := s.acquireSingleFlight(ctx, bot, runID); err != nil {
 		return protocol.RegenerateResponse{}, err
 	}
 
-	// Mark previous assistant response as superseded.
-	target.Status = protocol.MessageStatusSuperseded
-	target.UpdatedAt = s.now()
-	if updatedTarget, err := s.store.UpdateMessage(ctx, target); err == nil {
-		s.appendSyncEvent(ctx, userID, protocol.SyncEntityMessage, updatedTarget.ID, protocol.SyncOpUpsert, s.enrichMessageDTO(ctx, updatedTarget))
-	}
-
 	now := s.now()
-	parentID := parentUserMsg.ID
-	assistantPlaceholder, err := s.store.CreateMessage(ctx, store.Message{
-		ID:                  uuid.NewString(),
-		BotID:               bot.ID,
-		UserID:              userID,
-		Role:                protocol.MessageRoleAssistant,
-		Content:             "",
-		Status:              protocol.MessageStatusStreaming,
-		ParentUserMessageID: &parentID,
-		TopicSegmentID:      parentUserMsg.TopicSegmentID,
-		CreatedAt:           now,
-		UpdatedAt:           now,
+	var assistantPlaceholder store.Message
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		target.Status = protocol.MessageStatusSuperseded
+		target.UpdatedAt = now
+		updatedTarget, txErr := tx.UpdateMessage(ctx, target)
+		if txErr != nil {
+			return txErr
+		}
+		rawSup, _ := json.Marshal(s.enrichMessageDTOWithStore(ctx, tx, updatedTarget))
+		if _, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     userID,
+			EntityType: protocol.SyncEntityMessage,
+			EntityID:   updatedTarget.ID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    rawSup,
+		}); txErr != nil {
+			return txErr
+		}
+
+		parentID := parentUserMsg.ID
+		assistantPlaceholder, txErr = tx.CreateMessage(ctx, store.Message{
+			ID:                  uuid.NewString(),
+			BotID:               bot.ID,
+			UserID:              userID,
+			Role:                protocol.MessageRoleAssistant,
+			Content:             "",
+			Status:              protocol.MessageStatusStreaming,
+			ParentUserMessageID: &parentID,
+			TopicSegmentID:      parentUserMsg.TopicSegmentID,
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		})
+		if txErr != nil {
+			return txErr
+		}
+		return tx.UpdateBotActiveRun(ctx, userID, bot.ID, &runID)
 	})
 	if err != nil {
-		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
-		return protocol.RegenerateResponse{}, err
-	}
-
-	if err := s.store.UpdateBotActiveRun(ctx, userID, bot.ID, &runID); err != nil {
 		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
 		return protocol.RegenerateResponse{}, err
 	}
@@ -441,43 +482,219 @@ func (s *Service) RegenerateMessage(ctx context.Context, userID, botID, msgID st
 	}, nil
 }
 
+// RetryMessage retries generating an assistant reply for the bot's latest user message
+// when that user message has no completed assistant reply (e.g., 0-char cancel or failed/stopped run),
+// without inserting a duplicate user message.
+func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID string) (protocol.SendMessageResponse, error) {
+	bot, err := s.store.GetBotByID(ctx, userID, botID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
+		}
+		return protocol.SendMessageResponse{}, err
+	}
+
+	userMsg, err := s.store.GetMessageByID(ctx, userID, botID, userMsgID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "message not found")
+		}
+		return protocol.SendMessageResponse{}, err
+	}
+	if userMsg.Role != protocol.MessageRoleUser {
+		return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only user messages can be retried")
+	}
+
+	afterSeq := userMsg.Seq
+	subsequent, _, _, err := s.store.ListMessages(ctx, store.MessageListFilter{
+		UserID:          userID,
+		BotID:           botID,
+		AfterSeq:        &afterSeq,
+		Limit:           50,
+		ExcludeStatuses: []protocol.MessageStatus{protocol.MessageStatusSuperseded},
+	})
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+
+	var priorAssistant []store.Message
+	for _, m := range subsequent {
+		if m.Role == protocol.MessageRoleUser {
+			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only the latest user message can be retried")
+		}
+		if m.Role == protocol.MessageRoleAssistant {
+			if m.Status == protocol.MessageStatusCompleted {
+				return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "user message already has a completed assistant reply")
+			}
+			if m.Status == protocol.MessageStatusStreaming {
+				return protocol.SendMessageResponse{}, httpx.NewError(http.StatusConflict, protocol.ErrBotBusy, "this bot already has an active run in progress")
+			}
+			priorAssistant = append(priorAssistant, m)
+		}
+	}
+
+	model, err := s.resolveBotModel(ctx, bot)
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+
+	runID := uuid.NewString()
+	if err := s.acquireSingleFlight(ctx, bot, runID); err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+
+	now := s.now()
+	var assistantPlaceholder store.Message
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		for _, prev := range priorAssistant {
+			prev.Status = protocol.MessageStatusSuperseded
+			prev.UpdatedAt = now
+			updatedPrev, txErr := tx.UpdateMessage(ctx, prev)
+			if txErr != nil {
+				return txErr
+			}
+			rawSup, _ := json.Marshal(s.enrichMessageDTOWithStore(ctx, tx, updatedPrev))
+			if _, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     userID,
+				EntityType: protocol.SyncEntityMessage,
+				EntityID:   updatedPrev.ID,
+				Op:         protocol.SyncOpUpsert,
+				Payload:    rawSup,
+			}); txErr != nil {
+				return txErr
+			}
+		}
+
+		parentID := userMsg.ID
+		var txErr error
+		assistantPlaceholder, txErr = tx.CreateMessage(ctx, store.Message{
+			ID:                  uuid.NewString(),
+			BotID:               bot.ID,
+			UserID:              userID,
+			Role:                protocol.MessageRoleAssistant,
+			Content:             "",
+			Status:              protocol.MessageStatusStreaming,
+			ParentUserMessageID: &parentID,
+			TopicSegmentID:      userMsg.TopicSegmentID,
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		})
+		if txErr != nil {
+			return txErr
+		}
+		return tx.UpdateBotActiveRun(ctx, userID, bot.ID, &runID)
+	})
+	if err != nil {
+		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
+		return protocol.SendMessageResponse{}, err
+	}
+
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:  protocol.UserEventRunStarted,
+		UserID: userID,
+		Data: protocol.RunStartedEventData{
+			BotID:              bot.ID,
+			RunID:              runID,
+			AssistantMessageID: assistantPlaceholder.ID,
+		},
+	})
+
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true)
+
+	return protocol.SendMessageResponse{
+		UserMessage:      s.enrichMessageDTO(ctx, userMsg),
+		AssistantMessage: s.enrichMessageDTO(ctx, assistantPlaceholder),
+		RunID:            runID,
+	}, nil
+}
+
 func (s *Service) StopRun(ctx context.Context, userID, runID string) (protocol.StopRunResponse, error) {
 	s.runsMu.RLock()
 	rs, ok := s.runs[runID]
 	s.runsMu.RUnlock()
 
-	if !ok {
-		return protocol.StopRunResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "run not found")
-	}
-	if rs.userID != userID {
-		return protocol.StopRunResponse{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "run does not belong to current user")
+	if ok {
+		if rs.userID != userID {
+			return protocol.StopRunResponse{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "run does not belong to current user")
+		}
+		if s.bus != nil {
+			_ = s.bus.Publish(ctx, realtime.RunCancelChannel(runID), []byte("stop"))
+		}
+		rs.cancel()
+
+		// Wait briefly for graceful finalization so empty_canceled / status is accurate.
+		select {
+		case <-rs.doneCh:
+		case <-time.After(3 * time.Second):
+		case <-ctx.Done():
+		}
+
+		rs.mu.Lock()
+		status := rs.finalStatus
+		emptyCanceled := rs.emptyCanceled
+		if status == "" {
+			status = protocol.MessageStatusStopped
+		}
+		rs.mu.Unlock()
+
+		return protocol.StopRunResponse{
+			RunID:         runID,
+			Status:        status,
+			EmptyCanceled: emptyCanceled,
+		}, nil
 	}
 
-	if s.bus != nil {
+	// Cross-instance fallback: verify ownership via shared StateCache or DB active_run_id, then signal cancel over RealtimeBus.
+	meta, err := s.getRemoteRunMeta(ctx, userID, runID)
+	if err != nil {
+		return protocol.StopRunResponse{}, err
+	}
+	if !meta.Finished && s.bus != nil {
 		_ = s.bus.Publish(ctx, realtime.RunCancelChannel(runID), []byte("stop"))
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+	waitLoop:
+		for {
+			select {
+			case <-ctx.Done():
+				break waitLoop
+			case <-deadline.C:
+				break waitLoop
+			case <-ticker.C:
+				if s.cache != nil {
+					if latest, found, _ := s.cache.GetRunMeta(ctx, runID); found && latest != nil && latest.Finished {
+						break waitLoop
+					}
+				}
+			}
+		}
 	}
-	rs.cancel()
-
-	// Wait briefly for graceful finalization so empty_canceled / status is accurate.
-	select {
-	case <-rs.doneCh:
-	case <-time.After(3 * time.Second):
-	case <-ctx.Done():
-	}
-
-	rs.mu.Lock()
-	status := rs.finalStatus
-	emptyCanceled := rs.emptyCanceled
-	if status == "" {
-		status = protocol.MessageStatusStopped
-	}
-	rs.mu.Unlock()
 
 	return protocol.StopRunResponse{
 		RunID:         runID,
-		Status:        status,
-		EmptyCanceled: emptyCanceled,
+		Status:        protocol.MessageStatusStopped,
+		EmptyCanceled: false,
 	}, nil
+}
+
+// CancelUserRuns immediately cancels all locally executing chat runs belonging to userID (e.g., when admin disables user).
+func (s *Service) CancelUserRuns(ctx context.Context, userID string) {
+	s.runsMu.RLock()
+	var targets []*runState
+	for _, rs := range s.runs {
+		if rs.userID == userID {
+			targets = append(targets, rs)
+		}
+	}
+	s.runsMu.RUnlock()
+	for _, rs := range targets {
+		if s.bus != nil {
+			_ = s.bus.Publish(ctx, realtime.RunCancelChannel(rs.runID), []byte("user_disabled"))
+		}
+		rs.cancel()
+	}
 }
 
 func (s *Service) ListMessages(ctx context.Context, userID, botID string, beforeSeq, afterSeq, aroundSeq *int64, limit int) (protocol.ListMessagesResponse, error) {
@@ -548,16 +765,51 @@ func (s *Service) SearchMessages(ctx context.Context, userID string, botID *stri
 }
 
 func (s *Service) getRunForUser(userID, runID string) (*runState, error) {
+	rs, ok, err := s.getLocalRunForUser(userID, runID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "run not found or expired")
+	}
+	return rs, nil
+}
+
+func (s *Service) getLocalRunForUser(userID, runID string) (*runState, bool, error) {
 	s.runsMu.RLock()
 	rs, ok := s.runs[runID]
 	s.runsMu.RUnlock()
 	if !ok {
-		return nil, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "run not found or expired")
+		return nil, false, nil
 	}
 	if rs.userID != userID {
-		return nil, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "run does not belong to current user")
+		return nil, true, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "run does not belong to current user")
 	}
-	return rs, nil
+	return rs, true, nil
+}
+
+func (s *Service) getRemoteRunMeta(ctx context.Context, userID, runID string) (*realtime.RunMeta, error) {
+	if s.cache != nil {
+		if meta, ok, err := s.cache.GetRunMeta(ctx, runID); err == nil && ok && meta != nil {
+			if meta.UserID != userID {
+				return nil, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "run does not belong to current user")
+			}
+			return meta, nil
+		}
+	}
+	bot, err := s.store.GetBotByActiveRunID(ctx, runID)
+	if err == nil {
+		if bot.UserID != userID {
+			return nil, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "run does not belong to current user")
+		}
+		return &realtime.RunMeta{
+			RunID:    runID,
+			UserID:   bot.UserID,
+			BotID:    bot.ID,
+			Finished: false,
+		}, nil
+	}
+	return nil, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "run not found or expired")
 }
 
 func (s *Service) resolveBotModel(ctx context.Context, bot store.Bot) (store.Model, error) {
@@ -618,6 +870,17 @@ func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Mess
 	s.runs[runID] = rs
 	s.runsMu.Unlock()
 
+	if s.cache != nil {
+		_ = s.cache.SetRunMeta(context.Background(), realtime.RunMeta{
+			RunID:              runID,
+			UserID:             bot.UserID,
+			BotID:              bot.ID,
+			UserMessageID:      userMsg.ID,
+			AssistantMessageID: assistantMsg.ID,
+			Finished:           false,
+		}, completedRunRetainTTL)
+	}
+
 	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRegenerate)
 }
 
@@ -638,6 +901,16 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	var releaseOnce sync.Once
 	releaseLock := func() {
 		releaseOnce.Do(func() {
+			if s.cache != nil {
+				_ = s.cache.SetRunMeta(bgCtx, realtime.RunMeta{
+					RunID:              rs.runID,
+					UserID:             bot.UserID,
+					BotID:              bot.ID,
+					UserMessageID:      userMsg.ID,
+					AssistantMessageID: assistantMsg.ID,
+					Finished:           true,
+				}, completedRunRetainTTL)
+			}
 			s.releaseSingleFlight(bgCtx, bot.UserID, bot.ID, rs.runID)
 		})
 	}
@@ -649,11 +922,9 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		releaseLock()
 	}()
 
-	// Listen for cross-instance cancel signals on RealtimeBus.
-	var cancelSub realtime.Subscription
+	// Listen for cross-instance run cancel and user-disable cancel signals on RealtimeBus.
 	if s.bus != nil {
 		if sub, err := s.bus.Subscribe(bgCtx, realtime.RunCancelChannel(rs.runID)); err == nil {
-			cancelSub = sub
 			go func() {
 				defer sub.Close()
 				select {
@@ -663,8 +934,17 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 				}
 			}()
 		}
+		if userSub, err := s.bus.Subscribe(bgCtx, realtime.UserCancelRunsChannel(bot.UserID)); err == nil {
+			go func() {
+				defer userSub.Close()
+				select {
+				case <-userSub.Messages():
+					rs.cancel()
+				case <-runCtx.Done():
+				}
+			}()
+		}
 	}
-	_ = cancelSub
 
 	// Renew single-flight lock while the turn is running.
 	if s.cache != nil {
@@ -684,10 +964,22 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 
 	publishEvent := func(evtType protocol.SSEEventType, data any) {
 		be := rs.publish(evtType, data)
-		if s.bus != nil {
-			if raw, err := json.Marshal(be.envelope); err == nil {
-				_ = s.bus.Publish(bgCtx, realtime.RunStreamChannel(rs.runID), raw)
+		raw, err := json.Marshal(be.envelope)
+		if err != nil {
+			return
+		}
+		if s.cache != nil {
+			var envMap map[string]any
+			if json.Unmarshal(raw, &envMap) == nil {
+				_ = s.cache.AppendRunEvent(bgCtx, rs.runID, realtime.BufferedRunEvent{
+					ID:    be.seq,
+					Event: string(be.envelope.Event),
+					Data:  envMap,
+				}, completedRunRetainTTL)
 			}
+		}
+		if s.bus != nil {
+			_ = s.bus.Publish(bgCtx, realtime.RunStreamChannel(rs.runID), raw)
 		}
 	}
 
@@ -850,6 +1142,12 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		preview := previewSnippet(assistantMsg.Content)
 		_ = s.store.UpdateBotLastMessage(bgCtx, bot.UserID, bot.ID, assistantMsg.Seq, &at, preview)
 
+		// Schedule asynchronous memory_extract job BEFORE publishing done / marking finished
+		// so downstream consumers & tests observe the queued job immediately after SSE done without races.
+		if bot.AutoMemoryEnabled {
+			s.scheduleMemoryExtract(bgCtx, bot.UserID, bot.ID, asmOut.TopicSwitched)
+		}
+
 		dto := s.enrichMessageDTO(bgCtx, assistantMsg)
 		seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
 		publishEvent(protocol.SSEEventDone, protocol.SSEDonePayload{
@@ -878,11 +1176,6 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 				Preview:            preview,
 			},
 		})
-
-		// Schedule asynchronous memory_extract job (3m debounce or immediate on >= 6 turns / topic switch).
-		if bot.AutoMemoryEnabled {
-			s.scheduleMemoryExtract(bgCtx, bot.UserID, bot.ID, asmOut.TopicSwitched)
-		}
 
 	default:
 		if runErr == nil {
@@ -1004,9 +1297,13 @@ func (s *Service) scheduleMemoryExtract(ctx context.Context, userID, botID strin
 }
 
 func (s *Service) enrichMessageDTO(ctx context.Context, m store.Message) protocol.MessageDTO {
+	return s.enrichMessageDTOWithStore(ctx, s.store, m)
+}
+
+func (s *Service) enrichMessageDTOWithStore(ctx context.Context, st store.Store, m store.Message) protocol.MessageDTO {
 	dto := m.ToDTO()
 	if m.ReplyToMessageID != nil && *m.ReplyToMessageID != "" {
-		if quoted, err := s.store.GetMessageByID(ctx, m.UserID, m.BotID, *m.ReplyToMessageID); err == nil {
+		if quoted, err := st.GetMessageByID(ctx, m.UserID, m.BotID, *m.ReplyToMessageID); err == nil {
 			dto.ReplyToPreview = &protocol.QuoteReplyPreviewDTO{
 				MessageID: quoted.ID,
 				Seq:       quoted.Seq,

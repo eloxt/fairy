@@ -144,3 +144,52 @@ func TestTurnExecutor_CancelZeroCharsAndPartialChars(t *testing.T) {
 		t.Fatalf("expected partial usage hook to be billed once, got %d", billed.Load())
 	}
 }
+
+func TestTurnExecutor_CanceledStreamEstimatesInputTokensIncludingHistory(t *testing.T) {
+	partialLLM := llm.NewFakeProvider(llm.FakeStreamStep{
+		Chunks:     []string{"Partial ", "output ", "still streaming"},
+		ChunkDelay: 40 * time.Millisecond,
+	})
+	var capturedUsage llm.TokenUsage
+	var billed atomic.Int32
+	exec := NewTurnExecutor(partialLLM, nil, func(_ context.Context, _ ExecutionContext, u llm.TokenUsage) (int64, error) {
+		capturedUsage = u
+		billed.Add(1)
+		return u.InputTokens + u.OutputTokens, nil
+	})
+
+	sysPrefix := "short system prefix"
+	historyContent := "This is a substantial historical user message with plenty of context tokens about PostgreSQL HNSW vector indexes and distributed transaction isolation semantics. " +
+		"Repeating additional technical details so history tokens clearly dominate the short system prefix."
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(65 * time.Millisecond)
+		cancel()
+	}()
+
+	res, err := exec.Execute(ctx, TurnRequest{
+		ExecCtx:      ExecutionContext{Model: store.Model{ID: "m1", Provider: protocol.ProviderAnthropic}},
+		SystemPrefix: sysPrefix,
+		Messages: []llm.ChatMessage{
+			{Role: llm.RoleUser, Content: historyContent},
+			{Role: llm.RoleAssistant, Content: historyContent},
+			{Role: llm.RoleUser, Content: "Summarize everything above."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Status != protocol.MessageStatusStopped || res.EmptyCanceled {
+		t.Fatalf("expected non-empty stopped result, got %+v", res)
+	}
+	if billed.Load() != 1 {
+		t.Fatalf("expected usage hook called once, got %d", billed.Load())
+	}
+	sysOnlyTokens := int64(store.EstimateTokens(sysPrefix))
+	if capturedUsage.InputTokens <= sysOnlyTokens*3 {
+		t.Fatalf("expected canceled stream InputTokens (%d) to include conversation history, not just SystemPrefix (%d)", capturedUsage.InputTokens, sysOnlyTokens)
+	}
+	if capturedUsage.OutputTokens <= 0 {
+		t.Fatalf("expected positive OutputTokens for partial output, got %d", capturedUsage.OutputTokens)
+	}
+}

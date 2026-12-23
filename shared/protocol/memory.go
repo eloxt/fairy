@@ -102,6 +102,13 @@ type CreateMemoryRequest struct {
 	ExpiresAt *time.Time  `json:"expires_at,omitempty"`
 }
 
+type CreateMemoryResponse struct {
+	Memory          MemoryDTO         `json:"memory"`
+	Revision        MemoryRevisionDTO `json:"revision"`
+	RedactedSecrets bool              `json:"redacted_secrets"`
+	SoftLengthWarn  bool              `json:"soft_length_warn"`
+}
+
 type UpdateMemoryRequest struct {
 	Content     *string     `json:"content,omitempty"`
 	IsPinned    *bool       `json:"is_pinned,omitempty"`

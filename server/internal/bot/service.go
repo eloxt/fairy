@@ -263,6 +263,9 @@ func (s *Service) validateModelChoice(ctx context.Context, modelID *string) (*st
 		}
 		return nil, err
 	}
+	if m.Provider == protocol.ProviderEmbedding {
+		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "embedding models cannot be assigned as a bot chat model")
+	}
 	if !m.IsEnabled {
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrModelDisabled, "selected model is currently disabled")
 	}

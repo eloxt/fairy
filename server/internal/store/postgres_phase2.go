@@ -30,6 +30,16 @@ func (s *PostgresStore) UpdateBotActiveRun(ctx context.Context, userID, botID st
 	return nil
 }
 
+func (s *PostgresStore) GetBotByActiveRunID(ctx context.Context, runID string) (Bot, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(runID)); err != nil {
+		return Bot{}, ErrNotFound
+	}
+	return scanBot(s.db.QueryRow(ctx, `
+		SELECT `+botSelectCols+` FROM bots
+		WHERE active_run_id = $1::uuid AND deleted_at IS NULL
+		LIMIT 1`, runID))
+}
+
 func (s *PostgresStore) UpdateBotLastMessage(ctx context.Context, userID, botID string, seq int64, at *time.Time, preview string) error {
 	_, err := s.db.Exec(ctx, `
 		UPDATE bots
@@ -41,6 +51,23 @@ func (s *PostgresStore) UpdateBotLastMessage(ctx context.Context, userID, botID 
 		botID, userID, seq, at, preview,
 	)
 	return err
+}
+
+func (s *PostgresStore) UpdateBotExtractCursor(ctx context.Context, userID, botID string, lastExtractedSeq int64) error {
+	tag, err := s.db.Exec(ctx, `
+		UPDATE bots
+		SET last_extracted_seq = GREATEST(last_extracted_seq, $3),
+		    updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL`,
+		botID, userID, lastExtractedSeq,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, recall_meta, memory_events, token_count, created_at, updated_at`
@@ -301,7 +328,20 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 		if hasMoreAfter {
 			out = out[:limit]
 		}
-		return out, true, hasMoreAfter, nil
+		var hasMoreBefore bool
+		if len(out) > 0 {
+			beforeArgs := []any{filter.UserID, filter.BotID, out[0].Seq}
+			beforeQ := `SELECT EXISTS (SELECT 1 FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq < $3`
+			if len(excl) > 0 {
+				beforeQ += exclClause
+				beforeArgs = append(beforeArgs, excl)
+			}
+			beforeQ += `)`
+			if err := s.db.QueryRow(ctx, beforeQ, beforeArgs...).Scan(&hasMoreBefore); err != nil {
+				return nil, false, false, err
+			}
+		}
+		return out, hasMoreBefore, hasMoreAfter, nil
 	}
 
 	if filter.BeforeSeq != nil {
@@ -327,7 +367,20 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 			out[i], out[j] = out[j], out[i]
 		}
-		return out, hasMoreBefore, true, nil
+		var hasMoreAfter bool
+		if len(out) > 0 {
+			afterArgs := []any{filter.UserID, filter.BotID, out[len(out)-1].Seq}
+			afterQ := `SELECT EXISTS (SELECT 1 FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq > $3`
+			if len(excl) > 0 {
+				afterQ += exclClause
+				afterArgs = append(afterArgs, excl)
+			}
+			afterQ += `)`
+			if err := s.db.QueryRow(ctx, afterQ, afterArgs...).Scan(&hasMoreAfter); err != nil {
+				return nil, false, false, err
+			}
+		}
+		return out, hasMoreBefore, hasMoreAfter, nil
 	}
 
 	args := []any{filter.UserID, filter.BotID}
@@ -480,6 +533,18 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 		}
 		msg.Role = protocol.MessageRole(role)
 		msg.Status = protocol.MessageStatus(status)
+		if len(recallRaw) > 0 && string(recallRaw) != "null" {
+			var rm protocol.RecallMetaDTO
+			if json.Unmarshal(recallRaw, &rm) == nil {
+				msg.RecallMeta = &rm
+			}
+		}
+		if len(memEventsRaw) > 0 && string(memEventsRaw) != "null" {
+			var evts []protocol.MemoryEventDTO
+			if json.Unmarshal(memEventsRaw, &evts) == nil {
+				msg.MemoryEvents = evts
+			}
+		}
 		hits = append(hits, MessageSearchHit{Message: msg, BotName: botName, Score: score})
 	}
 	return hits, rows.Err()
@@ -593,6 +658,7 @@ func (s *PostgresStore) SearchTopicSegmentsHybrid(ctx context.Context, userID, b
 			SELECT `+segmentSelectCols+` FROM topic_segments
 			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status = 'closed'
 			  AND summary <> '' AND embedding IS NOT NULL
+			  AND (embedding <=> $3::vector) < 0.8
 			ORDER BY embedding <=> $3::vector ASC
 			LIMIT $4`, userID, botID, *vecLit, topK)
 		if err != nil {
@@ -836,6 +902,7 @@ func (s *PostgresStore) SearchColdMemoriesHybrid(ctx context.Context, userID str
 			  AND (expires_at IS NULL OR expires_at > $2)
 			  AND `+scopeSQL+`
 			  AND embedding IS NOT NULL
+			  AND (embedding <=> $3::vector) < 0.8
 			ORDER BY embedding <=> $3::vector ASC
 			LIMIT $4`, args...)
 		if err != nil {
@@ -1091,6 +1158,36 @@ func (s *PostgresStore) ListBlocklistItems(ctx context.Context, userID string, b
 			args = append(args, *botID)
 			idx++
 		}
+	}
+	rows, err := s.db.Query(ctx, `SELECT `+blocklistSelectCols+` FROM memory_blocklist WHERE `+strings.Join(clauses, " AND ")+` ORDER BY created_at DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MemoryBlocklistItem
+	for rows.Next() {
+		item, err := scanBlocklistItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ListBlocklistItemsStrict(ctx context.Context, userID string, botID *string, activeOnly bool) ([]MemoryBlocklistItem, error) {
+	clauses := []string{"user_id = $1::uuid"}
+	args := []any{userID}
+	idx := 2
+	if activeOnly {
+		clauses = append(clauses, "is_active = true")
+	}
+	if botID == nil || *botID == "" {
+		clauses = append(clauses, "bot_id IS NULL")
+	} else {
+		clauses = append(clauses, fmt.Sprintf("bot_id = $%d::uuid", idx))
+		args = append(args, *botID)
+		idx++
 	}
 	rows, err := s.db.Query(ctx, `SELECT `+blocklistSelectCols+` FROM memory_blocklist WHERE `+strings.Join(clauses, " AND ")+` ORDER BY created_at DESC`, args...)
 	if err != nil {

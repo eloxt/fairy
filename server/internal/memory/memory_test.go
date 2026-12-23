@@ -228,15 +228,15 @@ func TestHotBudget_AutoArchivePriority_SoftBufferPause_AndHardReject(t *testing.
 	}
 
 	// Now hot is 5/5 (100% full of protected pinned manual items).
-	// Background auto extraction MUST pause writing to hot -> routed to cold!
+	// Per PM #3, background auto extraction MUST pause completely (skip without demoting to cold)!
 	autoPaused, err := svc.UpsertMemory(ctx, UpsertInput{
 		UserID: "u1", Scope: protocol.MemoryScopeGlobal, Content: "auto during red state", Source: protocol.MemorySourceAuto, Actor: protocol.MemoryActorAsyncWorker,
 	})
 	if err != nil {
 		t.Fatalf("auto during red state: %v", err)
 	}
-	if !autoPaused.ArchivedToCold || autoPaused.Memory.Tier != protocol.MemoryTierCold {
-		t.Fatalf("expected auto memory in red state to demote to cold, got %+v", autoPaused.Memory)
+	if !autoPaused.SkippedByBudget || !autoPaused.BlockedByGate || autoPaused.Memory.ID != "" {
+		t.Fatalf("expected auto memory in red state to be skipped without writing to cold, got %+v", autoPaused)
 	}
 
 	// Manual write #6 IS allowed into +20% soft buffer (6/6)!

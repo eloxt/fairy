@@ -135,21 +135,35 @@ type rateEntry struct {
 	expiresAt time.Time
 }
 
+type runMetaEntry struct {
+	meta      RunMeta
+	expiresAt time.Time
+}
+
+type runEventsEntry struct {
+	events    []BufferedRunEvent
+	expiresAt time.Time
+}
+
 // MemoryStateCache is a zero-dependency concurrency-safe StateCache fallback.
 type MemoryStateCache struct {
-	mu    sync.Mutex
-	auth  map[string]authCacheEntry
-	locks map[string]lockEntry
-	rates map[string]rateEntry
-	nowFn func() time.Time
+	mu        sync.Mutex
+	auth      map[string]authCacheEntry
+	locks     map[string]lockEntry
+	rates     map[string]rateEntry
+	runMeta   map[string]runMetaEntry
+	runEvents map[string]runEventsEntry
+	nowFn     func() time.Time
 }
 
 func NewMemoryStateCache() *MemoryStateCache {
 	return &MemoryStateCache{
-		auth:  make(map[string]authCacheEntry),
-		locks: make(map[string]lockEntry),
-		rates: make(map[string]rateEntry),
-		nowFn: time.Now,
+		auth:      make(map[string]authCacheEntry),
+		locks:     make(map[string]lockEntry),
+		rates:     make(map[string]rateEntry),
+		runMeta:   make(map[string]runMetaEntry),
+		runEvents: make(map[string]runEventsEntry),
+		nowFn:     time.Now,
 	}
 }
 
@@ -248,6 +262,71 @@ func (c *MemoryStateCache) AllowRateLimit(_ context.Context, key string, limit i
 	entry.count++
 	c.rates[key] = entry
 	return entry.count <= limit, entry.count, nil
+}
+
+func (c *MemoryStateCache) SetRunMeta(_ context.Context, meta RunMeta, ttl time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var exp time.Time
+	if ttl > 0 {
+		exp = c.now().Add(ttl)
+	}
+	c.runMeta[meta.RunID] = runMetaEntry{meta: meta, expiresAt: exp}
+	return nil
+}
+
+func (c *MemoryStateCache) GetRunMeta(_ context.Context, runID string) (*RunMeta, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.runMeta[runID]
+	if !ok {
+		return nil, false, nil
+	}
+	if !entry.expiresAt.IsZero() && c.now().After(entry.expiresAt) {
+		delete(c.runMeta, runID)
+		return nil, false, nil
+	}
+	cp := entry.meta
+	return &cp, true, nil
+}
+
+func (c *MemoryStateCache) AppendRunEvent(_ context.Context, runID string, evt BufferedRunEvent, ttl time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	entry := c.runEvents[runID]
+	if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+		entry = runEventsEntry{}
+	}
+	entry.events = append(entry.events, evt)
+	if len(entry.events) > 2048 {
+		entry.events = entry.events[len(entry.events)-2048:]
+	}
+	if ttl > 0 {
+		entry.expiresAt = now.Add(ttl)
+	}
+	c.runEvents[runID] = entry
+	return nil
+}
+
+func (c *MemoryStateCache) ListRunEvents(_ context.Context, runID string, afterID int64) ([]BufferedRunEvent, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.runEvents[runID]
+	if !ok {
+		return nil, nil
+	}
+	if !entry.expiresAt.IsZero() && c.now().After(entry.expiresAt) {
+		delete(c.runEvents, runID)
+		return nil, nil
+	}
+	out := make([]BufferedRunEvent, 0, len(entry.events))
+	for _, ev := range entry.events {
+		if ev.ID > afterID {
+			out = append(out, ev)
+		}
+	}
+	return out, nil
 }
 
 func (c *MemoryStateCache) Close() error {

@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const DefaultDevJWTSecret = "fairy-dev-secret-change-in-production"
+
 type Mode string
 
 const (
@@ -21,6 +23,7 @@ func (m Mode) IsValid() bool {
 }
 
 type Config struct {
+	Env                    string
 	Addr                   string
 	Mode                   Mode
 	DatabaseURL            string
@@ -35,17 +38,19 @@ type Config struct {
 	BootstrapAdminPassword string
 	BootstrapAdminNickname string
 	AllowOrigin            string
+	TrustProxy             bool
 	DefaultUSDToCNYRate    float64
 }
 
 func LoadFromEnv(modeOverride string) (Config, error) {
 	cfg := Config{
+		Env:                    strings.ToLower(strings.TrimSpace(envString("FAIRY_ENV", "dev"))),
 		Addr:                   envString("FAIRY_ADDR", ":8080"),
 		Mode:                   Mode(strings.ToLower(strings.TrimSpace(envString("FAIRY_MODE", "all")))),
 		DatabaseURL:            strings.TrimSpace(os.Getenv("FAIRY_DATABASE_URL")),
 		AutoMigrate:            envBool("FAIRY_AUTO_MIGRATE", true),
 		RedisURL:               strings.TrimSpace(os.Getenv("FAIRY_REDIS_URL")),
-		JWTSecret:              envString("FAIRY_JWT_SECRET", "fairy-dev-secret-change-in-production"),
+		JWTSecret:              envString("FAIRY_JWT_SECRET", DefaultDevJWTSecret),
 		AccessTokenTTL:         envDuration("FAIRY_ACCESS_TOKEN_TTL", 15*time.Minute),
 		RefreshTokenTTL:        envDuration("FAIRY_REFRESH_TOKEN_TTL", 30*24*time.Hour),
 		LoginRateLimitMax:      envInt("FAIRY_LOGIN_RATE_LIMIT_MAX", 20),
@@ -54,6 +59,7 @@ func LoadFromEnv(modeOverride string) (Config, error) {
 		BootstrapAdminPassword: os.Getenv("FAIRY_BOOTSTRAP_ADMIN_PASSWORD"),
 		BootstrapAdminNickname: envString("FAIRY_BOOTSTRAP_ADMIN_NICKNAME", "Owner"),
 		AllowOrigin:            envString("FAIRY_ALLOW_ORIGIN", "*"),
+		TrustProxy:             envBool("FAIRY_TRUST_PROXY", false),
 		DefaultUSDToCNYRate:    envFloat("FAIRY_DEFAULT_USD_TO_CNY_RATE", 7.2),
 	}
 
@@ -62,6 +68,11 @@ func LoadFromEnv(modeOverride string) (Config, error) {
 	}
 	if !cfg.Mode.IsValid() {
 		return Config{}, fmt.Errorf("invalid mode %q: expected all, api, or worker", cfg.Mode)
+	}
+	if !cfg.IsDevEnv() {
+		if strings.TrimSpace(cfg.JWTSecret) == "" || cfg.JWTSecret == DefaultDevJWTSecret {
+			return Config{}, fmt.Errorf("FAIRY_JWT_SECRET must be set to a non-default secret when FAIRY_ENV=%q", cfg.Env)
+		}
 	}
 	if cfg.AccessTokenTTL <= 0 {
 		cfg.AccessTokenTTL = 15 * time.Minute
@@ -73,6 +84,15 @@ func LoadFromEnv(modeOverride string) (Config, error) {
 		cfg.DefaultUSDToCNYRate = 7.2
 	}
 	return cfg, nil
+}
+
+func (c Config) IsDevEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(c.Env)) {
+	case "", "dev", "development", "test":
+		return true
+	default:
+		return false
+	}
 }
 
 func envString(key, fallback string) string {

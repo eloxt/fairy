@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/eloxt/fairy/server/internal/llm"
@@ -32,9 +31,6 @@ type Worker struct {
 	logger       *slog.Logger
 	pollInterval time.Duration
 	nowFn        func() time.Time
-
-	mu               sync.Mutex
-	lastExtractedSeq map[string]int64
 }
 
 func New(st store.Store, router *llm.Router, memSvc *memory.Service, usageSvc *usage.Service, logger *slog.Logger) *Worker {
@@ -42,14 +38,13 @@ func New(st store.Store, router *llm.Router, memSvc *memory.Service, usageSvc *u
 		logger = slog.Default()
 	}
 	return &Worker{
-		store:            st,
-		router:           router,
-		memSvc:           memSvc,
-		usageSvc:         usageSvc,
-		logger:           logger,
-		pollInterval:     DefaultPollInterval,
-		nowFn:            time.Now,
-		lastExtractedSeq: make(map[string]int64),
+		store:        st,
+		router:       router,
+		memSvc:       memSvc,
+		usageSvc:     usageSvc,
+		logger:       logger,
+		pollInterval: DefaultPollInterval,
+		nowFn:        time.Now,
 	}
 }
 
@@ -173,21 +168,31 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		return nil
 	}
 
-	// Skip calling LLM if both global and bot hot budgets have auto-extract paused.
+	// Check global & bot hot budgets independently; skip LLM completely if both are paused.
+	var (
+		globalPaused   bool
+		botPaused      bool
+		existingGlobal []protocol.MemoryDTO
+		existingBot    []protocol.MemoryDTO
+	)
 	if w.memSvc != nil {
 		botID := bot.ID
 		gList, gErr := w.memSvc.ListMemories(ctx, payload.UserID, protocol.MemoryScopeGlobal, nil, nil)
 		bList, bErr := w.memSvc.ListMemories(ctx, payload.UserID, protocol.MemoryScopeBot, &botID, nil)
-		if gErr == nil && bErr == nil && gList.Budget.AutoExtractPaused && bList.Budget.AutoExtractPaused {
+		if gErr == nil {
+			globalPaused = gList.Budget.AutoExtractPaused
+			existingGlobal = gList.Memories
+		}
+		if bErr == nil {
+			botPaused = bList.Budget.AutoExtractPaused
+			existingBot = bList.Memories
+		}
+		if globalPaused && botPaused {
 			return nil
 		}
 	}
 
-	cursorKey := payload.UserID + ":" + payload.BotID
-	w.mu.Lock()
-	afterSeq := w.lastExtractedSeq[cursorKey]
-	w.mu.Unlock()
-
+	afterSeq := bot.LastExtractedSeq
 	var afterPtr *int64
 	if afterSeq > 0 {
 		v := afterSeq
@@ -209,7 +214,18 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 
 	hasUserMsg := false
 	var maxSeq int64
-	var transcript strings.Builder
+	var userPrompt strings.Builder
+	if len(existingGlobal) > 0 || len(existingBot) > 0 {
+		userPrompt.WriteString("## Existing Active Memories\n")
+		for _, m := range existingGlobal {
+			userPrompt.WriteString(fmt.Sprintf("[id=%s scope=global] %s\n", m.ID, m.Content))
+		}
+		for _, m := range existingBot {
+			userPrompt.WriteString(fmt.Sprintf("[id=%s scope=bot] %s\n", m.ID, m.Content))
+		}
+		userPrompt.WriteString("\n")
+	}
+	userPrompt.WriteString("## Conversation Transcript\n")
 	for _, m := range msgs {
 		if m.Seq > maxSeq {
 			maxSeq = m.Seq
@@ -217,13 +233,13 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		if m.Role == protocol.MessageRoleUser {
 			hasUserMsg = true
 		}
-		transcript.WriteString(fmt.Sprintf("[id=%s role=%s] %s\n", m.ID, m.Role, m.Content))
+		userPrompt.WriteString(fmt.Sprintf("[id=%s role=%s] %s\n", m.ID, m.Role, m.Content))
 	}
 	if !hasUserMsg {
 		return nil
 	}
 
-	model, err := w.resolveTaskModel(ctx, "memory_extract_model")
+	model, err := w.resolveTaskModel(ctx, "extract_model_id", "memory_extract_model")
 	if err != nil {
 		return err
 	}
@@ -234,16 +250,17 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 	sysPrompt := `You are Fairy's strict background memory extractor.
 Extract ONLY durable, factual user preferences or personal profile statements explicitly stated by the user.
 Return a strict JSON array of objects:
-[{"scope":"global|bot","action":"create|update","content":"...","source_message_id":"...","source_quote":"exact quote from user message","expires_at":"optional RFC3339"}]
+[{"scope":"global|bot","action":"create|update","target_memory_id":"optional existing memory id when updating","content":"...","source_message_id":"...","source_quote":"exact quote from user message","expires_at":"optional RFC3339"}]
 Rules:
 - source_message_id MUST refer to a message with role=user.
 - source_quote MUST be a verbatim substring from that user message.
+- If a new statement updates or contradicts an existing active memory listed above, set action="update" and target_memory_id to that memory's id.
 - Never invent numbers, dates, URLs, emails, or file paths not present in the user message.
 - If there are no durable facts to extract, return [].`
 
 	botID := payload.BotID
 	jobID := job.ID
-	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeMemoryExtract, model, sysPrompt, transcript.String())
+	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeMemoryExtract, model, sysPrompt, userPrompt.String())
 	if err != nil {
 		return err
 	}
@@ -268,6 +285,9 @@ Rules:
 		if scope != protocol.MemoryScopeGlobal && scope != protocol.MemoryScopeBot {
 			scope = protocol.MemoryScopeBot
 		}
+		if (scope == protocol.MemoryScopeGlobal && globalPaused) || (scope == protocol.MemoryScopeBot && botPaused) {
+			continue
+		}
 		var targetBotID *string
 		if scope == protocol.MemoryScopeBot {
 			b := payload.BotID
@@ -279,6 +299,11 @@ Rules:
 				utc := t.UTC()
 				expiresAt = &utc
 			}
+		}
+		var targetMemID *string
+		if strings.EqualFold(strings.TrimSpace(cand.Action), "update") && cand.TargetMemoryID != nil && strings.TrimSpace(*cand.TargetMemoryID) != "" {
+			tid := strings.TrimSpace(*cand.TargetMemoryID)
+			targetMemID = &tid
 		}
 		srcID := cand.SourceMessageID
 
@@ -292,6 +317,7 @@ Rules:
 			SourceMessageID: &srcID,
 			SourceQuote:     cand.SourceQuote,
 			ExpiresAt:       expiresAt,
+			TargetMemoryID:  targetMemID,
 		})
 		if err != nil {
 			w.logger.Info("skipped auto-memory upsert", "reason", err.Error())
@@ -299,11 +325,9 @@ Rules:
 		}
 	}
 
-	w.mu.Lock()
-	if maxSeq > w.lastExtractedSeq[cursorKey] {
-		w.lastExtractedSeq[cursorKey] = maxSeq
+	if maxSeq > bot.LastExtractedSeq {
+		_ = w.store.UpdateBotExtractCursor(ctx, payload.UserID, payload.BotID, maxSeq)
 	}
-	w.mu.Unlock()
 	_ = now
 	return nil
 }
@@ -344,7 +368,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		return nil
 	}
 
-	model, err := w.resolveTaskModel(ctx, "context_compact_model")
+	model, err := w.resolveTaskModel(ctx, "context_compact_model_id", "context_compact_model", "extract_model_id")
 	if err != nil {
 		return err
 	}
@@ -408,13 +432,26 @@ func (w *Worker) handleMemoryEmbed(ctx context.Context, job store.BGJob) error {
 	return nil
 }
 
-func (w *Worker) resolveTaskModel(ctx context.Context, settingKey string) (store.Model, error) {
-	if rec, ok, err := w.store.GetSetting(ctx, settingKey); err == nil && ok {
-		var cfg struct {
-			ModelID string `json:"model_id"`
+func (w *Worker) resolveTaskModel(ctx context.Context, settingKeys ...string) (store.Model, error) {
+	for _, settingKey := range settingKeys {
+		rec, ok, err := w.store.GetSetting(ctx, settingKey)
+		if err != nil || !ok {
+			continue
 		}
-		if json.Unmarshal(rec.ValueJSON, &cfg) == nil && strings.TrimSpace(cfg.ModelID) != "" {
-			if mod, err := w.store.GetModelByID(ctx, strings.TrimSpace(cfg.ModelID)); err == nil && mod.IsEnabled {
+		var modelID string
+		var rawStr string
+		if json.Unmarshal(rec.ValueJSON, &rawStr) == nil && strings.TrimSpace(rawStr) != "" {
+			modelID = strings.TrimSpace(rawStr)
+		} else {
+			var cfg struct {
+				ModelID string `json:"model_id"`
+			}
+			if json.Unmarshal(rec.ValueJSON, &cfg) == nil && strings.TrimSpace(cfg.ModelID) != "" {
+				modelID = strings.TrimSpace(cfg.ModelID)
+			}
+		}
+		if modelID != "" {
+			if mod, err := w.store.GetModelByID(ctx, modelID); err == nil && mod.IsEnabled && mod.Provider.IsChatProvider() {
 				return mod, nil
 			}
 		}

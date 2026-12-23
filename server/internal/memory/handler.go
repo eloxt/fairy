@@ -75,11 +75,11 @@ func (h *Handler) handleCreateMemory(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	httpx.WriteOK(w, http.StatusCreated, map[string]any{
-		"memory":           out.Memory.ToDTO(),
-		"revision":         out.Revision.ToDTO(),
-		"redacted_secrets": out.RedactedSecrets,
-		"soft_length_warn": out.SoftLengthWarn,
+	httpx.WriteOK(w, http.StatusCreated, protocol.CreateMemoryResponse{
+		Memory:          out.Memory.ToDTO(),
+		Revision:        out.Revision.ToDTO(),
+		RedactedSecrets: out.RedactedSecrets,
+		SoftLengthWarn:  out.SoftLengthWarn,
 	})
 }
 

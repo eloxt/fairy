@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/eloxt/fairy/server/internal/auth"
+	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -24,7 +25,17 @@ type Service struct {
 	usageSvc       *usage.Service
 	bus            realtime.RealtimeBus
 	defaultCNYRate float64
+	secretKey      string
+	onUserDisabled func(context.Context, string)
 	nowFn          func() time.Time
+}
+
+func (s *Service) SetSecretKey(secretKey string) {
+	s.secretKey = secretKey
+}
+
+func (s *Service) SetOnUserDisabled(fn func(context.Context, string)) {
+	s.onUserDisabled = fn
 }
 
 func NewService(st store.Store, authSvc *auth.Service, usageSvc *usage.Service, bus realtime.RealtimeBus, defaultCNYRate float64) *Service {
@@ -251,6 +262,12 @@ func (s *Service) DisableUser(ctx context.Context, adminID, targetUserID string)
 	}
 
 	_ = s.authSvc.SyncAuthStateCache(ctx, updated)
+	if s.onUserDisabled != nil {
+		s.onUserDisabled(ctx, updated.ID)
+	}
+	if s.bus != nil {
+		_ = s.bus.Publish(ctx, realtime.UserCancelRunsChannel(updated.ID), []byte(updated.ID))
+	}
 	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
 		Event:     protocol.UserEventAccountRevoked,
 		UserID:    updated.ID,
@@ -264,10 +281,15 @@ func (s *Service) DisableUser(ctx context.Context, adminID, targetUserID string)
 	return updated.ToDTO(), nil
 }
 
-// RestoreUser reactivates a disabled or rejected user and ensures their default Fairy bot exists.
+// RestoreUser reactivates a disabled or rejected user and idempotently provisions their default Fairy bot in the same transaction.
 func (s *Service) RestoreUser(ctx context.Context, adminID, targetUserID string) (protocol.UserDTO, error) {
 	now := s.now()
-	var updated store.User
+	var (
+		updated      store.User
+		defaultBot   store.Bot
+		botCreated   bool
+		botChangeSeq int64
+	)
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		if _, err := tx.GetUserByID(ctx, targetUserID); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -284,24 +306,52 @@ func (s *Service) RestoreUser(ctx context.Context, adminID, targetUserID string)
 		if dm, mErr := tx.GetDefaultModel(ctx); mErr == nil && dm != nil {
 			defaultModelID = &dm.ID
 		}
-		if _, _, err := tx.EnsureDefaultBot(ctx, targetUserID, defaultModelID); err != nil {
+		defaultBot, botCreated, err = tx.EnsureDefaultBot(ctx, targetUserID, defaultModelID)
+		if err != nil {
 			return err
 		}
 		payload, _ := json.Marshal(updated.ToDTO())
-		_, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
+		if _, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
 			UserID:     targetUserID,
 			EntityType: protocol.SyncEntityUserState,
 			EntityID:   targetUserID,
 			Op:         protocol.SyncOpUpsert,
 			Payload:    payload,
-		})
-		return err
+		}); err != nil {
+			return err
+		}
+		if botCreated {
+			botPayload, _ := json.Marshal(defaultBot.ToDTO())
+			botChangeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     targetUserID,
+				EntityType: protocol.SyncEntityBot,
+				EntityID:   defaultBot.ID,
+				Op:         protocol.SyncOpUpsert,
+				Payload:    botPayload,
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return protocol.UserDTO{}, err
 	}
 
 	_ = s.authSvc.SyncAuthStateCache(ctx, updated)
+	if botCreated {
+		botDTO := defaultBot.ToDTO()
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventBotUpdated,
+			UserID:    targetUserID,
+			ChangeSeq: botChangeSeq,
+			Data: protocol.BotUpdatedEventData{
+				BotID: botDTO.ID,
+				Bot:   &botDTO,
+			},
+		})
+	}
 	return updated.ToDTO(), nil
 }
 
@@ -342,14 +392,20 @@ func (s *Service) ListModels(ctx context.Context) (protocol.AdminListModelsRespo
 	}
 	out := make([]protocol.AdminModelDTO, 0, len(models))
 	for _, m := range models {
+		if m.Provider == protocol.ProviderEmbedding {
+			continue
+		}
 		out = append(out, m.ToAdminDTO())
 	}
 	return protocol.AdminListModelsResponse{Models: out}, nil
 }
 
 func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelRequest) (protocol.AdminModelDTO, error) {
-	if !req.Provider.IsValid() {
-		return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid provider")
+	if req.Provider == protocol.ProviderEmbedding {
+		return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "embedding models must be configured via /v1/admin/embedding-config")
+	}
+	if !req.Provider.IsChatProvider() {
+		return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid chat model provider")
 	}
 	if strings.TrimSpace(req.ProviderModelID) == "" || strings.TrimSpace(req.DisplayName) == "" {
 		return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "provider_model_id and display_name are required")
@@ -405,8 +461,11 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 	}
 
 	if req.Provider != nil {
-		if !req.Provider.IsValid() {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid provider")
+		if *req.Provider == protocol.ProviderEmbedding {
+			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "embedding models must be configured via /v1/admin/embedding-config")
+		}
+		if !req.Provider.IsChatProvider() {
+			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid chat model provider")
 		}
 		existing.Provider = *req.Provider
 	}
@@ -540,6 +599,13 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 		}
 		trackTime(rec.UpdatedAt)
 	}
+	if rec, ok := all["context_compact_model_id"]; ok {
+		var mid string
+		if json.Unmarshal(rec.ValueJSON, &mid) == nil && strings.TrimSpace(mid) != "" {
+			dto.ContextCompactModelID = &mid
+		}
+		trackTime(rec.UpdatedAt)
+	}
 	if rec, ok := all["embedding_model"]; ok {
 		var emb protocol.EmbeddingModelConfig
 		if json.Unmarshal(rec.ValueJSON, &emb) == nil {
@@ -568,11 +634,27 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 		}
 	}
 	if req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) != "" {
-		if _, err := s.store.GetModelByID(ctx, strings.TrimSpace(*req.ExtractModelID)); err != nil {
+		m, err := s.store.GetModelByID(ctx, strings.TrimSpace(*req.ExtractModelID))
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "extract_model_id not found")
 			}
 			return protocol.SystemSettingsDTO{}, err
+		}
+		if !m.Provider.IsChatProvider() {
+			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "extract_model_id must be a chat model")
+		}
+	}
+	if req.ContextCompactModelID != nil && strings.TrimSpace(*req.ContextCompactModelID) != "" {
+		m, err := s.store.GetModelByID(ctx, strings.TrimSpace(*req.ContextCompactModelID))
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "context_compact_model_id not found")
+			}
+			return protocol.SystemSettingsDTO{}, err
+		}
+		if !m.Provider.IsChatProvider() {
+			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "context_compact_model_id must be a chat model")
 		}
 	}
 
@@ -586,6 +668,12 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 		if req.ExtractModelID != nil {
 			raw, _ := json.Marshal(strings.TrimSpace(*req.ExtractModelID))
 			if _, err := tx.SetSetting(ctx, "extract_model_id", raw); err != nil {
+				return err
+			}
+		}
+		if req.ContextCompactModelID != nil {
+			raw, _ := json.Marshal(strings.TrimSpace(*req.ContextCompactModelID))
+			if _, err := tx.SetSetting(ctx, "context_compact_model_id", raw); err != nil {
 				return err
 			}
 		}
@@ -607,6 +695,105 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 		return protocol.SystemSettingsDTO{}, err
 	}
 	return s.GetSystemSettings(ctx)
+}
+
+func (s *Service) GetEmbeddingConfig(ctx context.Context) (protocol.EmbeddingConfigDTO, error) {
+	dto := protocol.EmbeddingConfigDTO{
+		Provider:   protocol.ProviderOpenAICompat,
+		Dimensions: 1536,
+		Enabled:    false,
+	}
+	rec, ok, err := s.store.GetSetting(ctx, "embedding_config")
+	if err != nil {
+		return protocol.EmbeddingConfigDTO{}, err
+	}
+	if !ok {
+		return dto, nil
+	}
+	var stored config.StoredEmbeddingConfig
+	if err := json.Unmarshal(rec.ValueJSON, &stored); err != nil {
+		return dto, nil
+	}
+	if strings.TrimSpace(stored.Provider) != "" {
+		dto.Provider = protocol.ModelProvider(strings.TrimSpace(stored.Provider))
+	}
+	dto.BaseURL = strings.TrimSpace(stored.BaseURL)
+	dto.ProviderModelID = strings.TrimSpace(stored.ProviderModelID)
+	dto.DisplayName = strings.TrimSpace(stored.DisplayName)
+	if stored.Dimensions > 0 {
+		dto.Dimensions = stored.Dimensions
+	}
+	dto.PriceInputMicros = stored.PriceInputMicros
+	dto.Enabled = stored.Enabled
+	if stored.APIKeyCiphertext != "" {
+		plain, decErr := config.DecryptSecret(s.secretKey, stored.APIKeyCiphertext)
+		if decErr == nil && strings.TrimSpace(plain) != "" {
+			dto.HasAPIKey = true
+			dto.APIKeyMasked = config.MaskAPIKey(plain)
+		}
+	}
+	return dto, nil
+}
+
+func (s *Service) UpdateEmbeddingConfig(ctx context.Context, req protocol.UpdateEmbeddingConfigRequest) (protocol.EmbeddingConfigDTO, error) {
+	if !req.Provider.IsEmbeddingProvider() {
+		return protocol.EmbeddingConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "embedding provider must be openai_compat or gemini")
+	}
+	if req.PriceInputMicros < 0 {
+		return protocol.EmbeddingConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_input_micros must be non-negative")
+	}
+	dims := req.Dimensions
+	if dims <= 0 {
+		dims = 1536
+	}
+	if dims > 4096 {
+		return protocol.EmbeddingConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "dimensions must be between 1 and 4096")
+	}
+	modelID := strings.TrimSpace(req.ProviderModelID)
+	if req.Enabled && modelID == "" {
+		return protocol.EmbeddingConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "provider_model_id is required when embedding is enabled")
+	}
+	displayName := strings.TrimSpace(req.DisplayName)
+	if displayName == "" {
+		displayName = modelID
+	}
+
+	// Preserve existing ciphertext when api_key is omitted or empty.
+	var existingCipher string
+	if rec, ok, err := s.store.GetSetting(ctx, "embedding_config"); err == nil && ok {
+		var prev config.StoredEmbeddingConfig
+		if json.Unmarshal(rec.ValueJSON, &prev) == nil {
+			existingCipher = prev.APIKeyCiphertext
+		}
+	}
+
+	cipherText := existingCipher
+	if strings.TrimSpace(req.APIKey) != "" {
+		enc, err := config.EncryptSecret(s.secretKey, strings.TrimSpace(req.APIKey))
+		if err != nil {
+			return protocol.EmbeddingConfigDTO{}, err
+		}
+		cipherText = enc
+	}
+
+	stored := config.StoredEmbeddingConfig{
+		Provider:         string(req.Provider),
+		BaseURL:          strings.TrimSpace(req.BaseURL),
+		ProviderModelID:  modelID,
+		DisplayName:      displayName,
+		APIKeyCiphertext: cipherText,
+		Dimensions:       dims,
+		PriceInputMicros: req.PriceInputMicros,
+		Enabled:          req.Enabled,
+	}
+	raw, err := json.Marshal(stored)
+	if err != nil {
+		return protocol.EmbeddingConfigDTO{}, err
+	}
+	if _, err := s.store.SetSetting(ctx, "embedding_config", raw); err != nil {
+		return protocol.EmbeddingConfigDTO{}, err
+	}
+	return s.GetEmbeddingConfig(ctx)
 }
 
 func (s *Service) GetGlobalUsage(ctx context.Context, q usage.AdminQuery) (protocol.AdminUsageResponse, error) {

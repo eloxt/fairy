@@ -23,8 +23,9 @@ import (
 
 // Options allows injecting custom dependencies (such as FakeProvider/FakeEmbedder in tests).
 type Options struct {
-	LLMRouter *llm.Router
-	Logger    *slog.Logger
+	LLMRouter   *llm.Router
+	Logger      *slog.Logger
+	ShutdownCtx context.Context
 }
 
 // App composes all domain services, HTTP/SSE handlers, and async worker for Fairy Server.
@@ -65,18 +66,22 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		RefreshTokenTTL:      cfg.RefreshTokenTTL,
 		LoginRateLimitMax:    cfg.LoginRateLimitMax,
 		LoginRateLimitWindow: cfg.LoginRateLimitWindow,
+		TrustProxy:           cfg.TrustProxy,
 	})
 	usageSvc := usage.NewService(st, cfg.DefaultUSDToCNYRate)
 	botSvc := bot.NewService(st, bus)
 	adminSvc := admin.NewService(st, authSvc, usageSvc, bus, cfg.DefaultUSDToCNYRate)
+	adminSvc.SetSecretKey(cfg.JWTSecret)
 
 	router := opts.LLMRouter
 	if router == nil {
 		router = llm.NewRouter(st, usageSvc, nil)
 	}
+	router.SetSecretKey(cfg.JWTSecret)
 	memSvc := memory.NewService(st, bus, router)
 	assembler := chatctx.NewAssembler(st, memSvc, router)
 	chatSvc := chat.NewService(st, bus, cache, router, memSvc, usageSvc, assembler)
+	adminSvc.SetOnUserDisabled(chatSvc.CancelUserRuns)
 	syncService := syncsvc.NewService(st, bus)
 	bgWorker := worker.New(st, router, memSvc, usageSvc, opts.Logger)
 
@@ -93,8 +98,13 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	usage.NewHandler(usageSvc, authSvc).RegisterRoutes(mux)
 	admin.NewHandler(adminSvc, authSvc).RegisterRoutes(mux)
 	memory.NewHandler(memSvc, authSvc).RegisterRoutes(mux)
-	chat.NewHandler(chatSvc, authSvc).RegisterRoutes(mux)
-	syncsvc.NewHandler(syncService, authSvc).RegisterRoutes(mux)
+	chatHandler := chat.NewHandler(chatSvc, authSvc)
+	chatHandler.SetShutdownContext(opts.ShutdownCtx)
+	chatHandler.RegisterRoutes(mux)
+
+	syncHandler := syncsvc.NewHandler(syncService, authSvc)
+	syncHandler.SetShutdownContext(opts.ShutdownCtx)
+	syncHandler.RegisterRoutes(mux)
 
 	handler := httpx.Recover(httpx.CORS(cfg.AllowOrigin, mux))
 

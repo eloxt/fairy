@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/eloxt/fairy/server/internal/store"
 )
 
 const defaultGeminiBaseURL = "https://generativelanguage.googleapis.com"
@@ -101,13 +103,22 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 
 func buildGeminiContents(msgs []ChatMessage) []map[string]any {
 	out := make([]map[string]any, 0, len(msgs))
+	appendUserPart := func(part map[string]any) {
+		if len(out) > 0 && out[len(out)-1]["role"] == "user" {
+			if parts, ok := out[len(out)-1]["parts"].([]map[string]any); ok {
+				out[len(out)-1]["parts"] = append(parts, part)
+				return
+			}
+		}
+		out = append(out, map[string]any{
+			"role":  "user",
+			"parts": []map[string]any{part},
+		})
+	}
 	for _, m := range msgs {
 		switch m.Role {
 		case RoleUser:
-			out = append(out, map[string]any{
-				"role":  "user",
-				"parts": []map[string]any{{"text": m.Content}},
-			})
+			appendUserPart(map[string]any{"text": m.Content})
 		case RoleAssistant:
 			parts := make([]map[string]any, 0, len(m.ToolCalls)+1)
 			if m.Content != "" {
@@ -130,18 +141,105 @@ func buildGeminiContents(msgs []ChatMessage) []map[string]any {
 			if m.ToolResult == nil {
 				continue
 			}
-			out = append(out, map[string]any{
-				"role": "user",
-				"parts": []map[string]any{{
-					"functionResponse": map[string]any{
-						"name":     m.ToolResult.Name,
-						"response": map[string]any{"result": m.ToolResult.Content, "is_error": m.ToolResult.IsError},
-					},
-				}},
+			appendUserPart(map[string]any{
+				"functionResponse": map[string]any{
+					"name":     m.ToolResult.Name,
+					"response": map[string]any{"result": m.ToolResult.Content, "is_error": m.ToolResult.IsError},
+				},
 			})
 		}
 	}
 	return out
+}
+
+// GeminiEmbedder calls the Google Gemini batchEmbedContents endpoint.
+type GeminiEmbedder struct {
+	Client *http.Client
+}
+
+func NewGeminiEmbedder(client *http.Client) *GeminiEmbedder {
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	return &GeminiEmbedder{Client: client}
+}
+
+func (e *GeminiEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResponse, error) {
+	if len(req.Texts) == 0 {
+		return EmbedResponse{}, nil
+	}
+	baseURL := defaultGeminiBaseURL
+	if strings.TrimSpace(req.Config.BaseURL) != "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(req.Config.BaseURL), "/")
+	}
+	modelID := strings.TrimSpace(req.Config.ProviderModelID)
+	if modelID == "" {
+		modelID = "text-embedding-004"
+	}
+	modelResource := modelID
+	if !strings.HasPrefix(modelResource, "models/") {
+		modelResource = "models/" + modelResource
+	}
+	apiKey := ResolveAPIKey(req.Config.APIKeyRef)
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:batchEmbedContents", baseURL, url.PathEscape(strings.TrimPrefix(modelResource, "models/")))
+	if apiKey != "" {
+		endpoint += "?key=" + url.QueryEscape(apiKey)
+	}
+
+	items := make([]map[string]any, 0, len(req.Texts))
+	var estTokens int64
+	for _, t := range req.Texts {
+		estTokens += int64(store.EstimateTokens(t))
+		entry := map[string]any{
+			"model": modelResource,
+			"content": map[string]any{
+				"parts": []map[string]any{{"text": t}},
+			},
+		}
+		if req.Config.Dimensions > 0 {
+			entry["outputDimensionality"] = req.Config.Dimensions
+		}
+		items = append(items, entry)
+	}
+
+	bodyBytes, err := json.Marshal(map[string]any{"requests": items})
+	if err != nil {
+		return EmbedResponse{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return EmbedResponse{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := e.Client.Do(httpReq)
+	if err != nil {
+		return EmbedResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return EmbedResponse{}, fmt.Errorf("gemini embedding API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	var parsed struct {
+		Embeddings []struct {
+			Values []float32 `json:"values"`
+		} `json:"embeddings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return EmbedResponse{}, err
+	}
+	vecs := make([][]float32, len(parsed.Embeddings))
+	for i, emb := range parsed.Embeddings {
+		vecs[i] = emb.Values
+	}
+	return EmbedResponse{
+		Vectors:     vecs,
+		InputTokens: estTokens,
+		Provider:    "gemini",
+		ModelName:   modelID,
+	}, nil
 }
 
 func parseGeminiSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {

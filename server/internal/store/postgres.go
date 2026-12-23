@@ -174,6 +174,18 @@ func (s *PostgresStore) UpdateUserPasswordAndBumpTokenVersion(ctx context.Contex
 	return scanUser(row)
 }
 
+func (s *PostgresStore) BumpUserTokenVersion(ctx context.Context, userID string) (User, error) {
+	row := s.db.QueryRow(ctx, `
+		UPDATE users
+		SET token_version = token_version + 1,
+		    updated_at = now()
+		WHERE id = $1::uuid
+		RETURNING `+userSelectCols,
+		userID,
+	)
+	return scanUser(row)
+}
+
 func (s *PostgresStore) CreateSession(ctx context.Context, sess UserSession) (UserSession, error) {
 	if sess.ID == "" {
 		sess.ID = uuid.NewString()
@@ -324,7 +336,7 @@ func (s *PostgresStore) GetModelByID(ctx context.Context, id string) (Model, err
 }
 
 func (s *PostgresStore) GetDefaultModel(ctx context.Context) (*Model, error) {
-	m, err := scanModel(s.db.QueryRow(ctx, `SELECT `+modelSelectCols+` FROM models WHERE is_default = true AND is_enabled = true LIMIT 1`))
+	m, err := scanModel(s.db.QueryRow(ctx, `SELECT `+modelSelectCols+` FROM models WHERE is_default = true AND is_enabled = true AND provider <> 'embedding' LIMIT 1`))
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -337,7 +349,7 @@ func (s *PostgresStore) GetDefaultModel(ctx context.Context) (*Model, error) {
 func (s *PostgresStore) ListModels(ctx context.Context, enabledOnly bool) ([]Model, error) {
 	q := `SELECT ` + modelSelectCols + ` FROM models`
 	if enabledOnly {
-		q += ` WHERE is_enabled = true`
+		q += ` WHERE is_enabled = true AND provider <> 'embedding'`
 	}
 	q += ` ORDER BY sort_order ASC, created_at ASC`
 	rows, err := s.db.Query(ctx, q)
@@ -447,7 +459,7 @@ func (s *PostgresStore) ListSettings(ctx context.Context) (map[string]SettingRec
 	return out, rows.Err()
 }
 
-const botSelectCols = `id::text, user_id::text, name, avatar, bio, system_prompt, model_id::text, auto_memory_enabled, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, active_run_id::text, deleted_at, created_at, updated_at`
+const botSelectCols = `id::text, user_id::text, name, avatar, bio, system_prompt, model_id::text, auto_memory_enabled, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, last_extracted_seq, active_run_id::text, deleted_at, created_at, updated_at`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
@@ -455,7 +467,7 @@ func scanBot(row pgx.Row) (Bot, error) {
 		&b.ID, &b.UserID, &b.Name, &b.Avatar, &b.Bio, &b.SystemPrompt, &b.ModelID,
 		&b.AutoMemoryEnabled, &b.IsPinned, &b.IsDefault,
 		&b.LastMessageSeq, &b.LastMessageAt, &b.LastMessagePreview, &b.LastReadSeq,
-		&b.ActiveRunID, &b.DeletedAt, &b.CreatedAt, &b.UpdatedAt,
+		&b.LastExtractedSeq, &b.ActiveRunID, &b.DeletedAt, &b.CreatedAt, &b.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Bot{}, ErrNotFound
@@ -495,28 +507,29 @@ func (s *PostgresStore) EnsureDefaultBot(ctx context.Context, userID string, def
 		return Bot{}, false, err
 	}
 
-	b, err := s.CreateBot(ctx, Bot{
-		ID:                uuid.NewString(),
-		UserID:            userID,
-		Name:              "Fairy",
-		Avatar:            "sparkles",
-		Bio:               "Your default personal AI assistant",
-		SystemPrompt:      DefaultFairyBotPrompt,
-		ModelID:           defaultModelID,
-		AutoMemoryEnabled: true,
-		IsPinned:          true,
-		IsDefault:         true,
-	})
-	if err != nil {
-		if isUniqueViolation(err) {
-			existing, getErr := scanBot(s.db.QueryRow(ctx, `
-				SELECT `+botSelectCols+` FROM bots
-				WHERE user_id = $1::uuid AND is_default = true AND deleted_at IS NULL
-				LIMIT 1`, userID))
-			if getErr == nil {
-				return existing, false, nil
-			}
+	newID := uuid.NewString()
+	b, err := scanBot(s.db.QueryRow(ctx, `
+		INSERT INTO bots (
+			id, user_id, name, avatar, bio, system_prompt, model_id,
+			auto_memory_enabled, is_pinned, is_default
+		)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::uuid, $8, $9, $10)
+		ON CONFLICT DO NOTHING
+		RETURNING `+botSelectCols,
+		newID, userID, "Fairy", "sparkles", "Your default personal AI assistant",
+		DefaultFairyBotPrompt, defaultModelID, true, true, true,
+	))
+	if errors.Is(err, ErrNotFound) {
+		existing, getErr := scanBot(s.db.QueryRow(ctx, `
+			SELECT `+botSelectCols+` FROM bots
+			WHERE user_id = $1::uuid AND is_default = true AND deleted_at IS NULL
+			LIMIT 1`, userID))
+		if getErr != nil {
+			return Bot{}, false, getErr
 		}
+		return existing, false, nil
+	}
+	if err != nil {
 		return Bot{}, false, err
 	}
 	return b, true, nil
@@ -604,6 +617,9 @@ func (s *PostgresStore) DeleteBotIsolated(ctx context.Context, userID, botID str
 			return err
 		}
 		if _, err := ptx.db.Exec(ctx, `DELETE FROM memories WHERE user_id = $1::uuid AND bot_id IS NOT NULL AND bot_id = $2::uuid`, userID, botID); err != nil {
+			return err
+		}
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM memory_revisions WHERE user_id = $1::uuid AND bot_id IS NOT NULL AND bot_id = $2::uuid`, userID, botID); err != nil {
 			return err
 		}
 		if _, err := ptx.db.Exec(ctx, `DELETE FROM memory_blocklist WHERE user_id = $1::uuid AND bot_id IS NOT NULL AND bot_id = $2::uuid`, userID, botID); err != nil {

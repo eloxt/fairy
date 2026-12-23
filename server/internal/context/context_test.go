@@ -413,3 +413,171 @@ func TestHardContextBudget_TrimsRecallThenRecent(t *testing.T) {
 		t.Fatalf("expected oldest recent messages to be trimmed under 750-token budget, got %d messages", len(out.Messages))
 	}
 }
+
+func TestAssembler_QuoteBudgetIncludesHeadersAndAccurateQuotePairAdded(t *testing.T) {
+	st, _, asm, bot, model := setupContextEnv(t, nil)
+	ctx := stdctx.Background()
+	now := time.Date(2026, 5, 11, 12, 0, 0, 0, time.UTC)
+
+	// Case 1: Isolated quoted message with no neighbors -> QuotePairAdded must be false, Items has 1 entry.
+	iso, err := st.CreateMessage(ctx, store.Message{
+		ID:      "iso-1",
+		BotID:   bot.ID,
+		UserID:  "user-1",
+		Role:    protocol.MessageRoleUser,
+		Content: "Standalone archived statement about Rust ownership.",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("create isolated msg: %v", err)
+	}
+	isoID := iso.ID
+	outIso, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1",
+		Bot:    bot,
+		Model:  model,
+		UserMessage: store.Message{
+			ID:               "cur-iso",
+			BotID:            bot.ID,
+			UserID:           "user-1",
+			Seq:              10,
+			Role:             protocol.MessageRoleUser,
+			Content:          "Clarify this.",
+			ReplyToMessageID: &isoID,
+		},
+		Now: now,
+	})
+	if err != nil {
+		t.Fatalf("Assemble isolated quote: %v", err)
+	}
+	if outIso.RecallMeta == nil {
+		t.Fatalf("expected non-nil RecallMeta")
+	}
+	if outIso.RecallMeta.QuotePairAdded {
+		t.Fatalf("expected QuotePairAdded=false when no neighbor message exists, got true")
+	}
+	if len(outIso.RecallMeta.Items) != 1 || outIso.RecallMeta.Items[0].SourceType != protocol.RecallSourceQuotePair {
+		t.Fatalf("expected 1 quote item in RecallMeta, got %+v", outIso.RecallMeta.Items)
+	}
+
+	// Case 2: Huge quoted message (> QuoteBudgetTokens) -> rendered quote block including headers stays <= QuoteBudgetTokens.
+	hugeBody := strings.Repeat("extremely long quoted paragraph content with technical specifications ", 800)
+	hugeMsg, err := st.CreateMessage(ctx, store.Message{
+		ID:      "huge-1",
+		BotID:   bot.ID,
+		UserID:  "user-1",
+		Role:    protocol.MessageRoleAssistant,
+		Content: hugeBody,
+		Status:  protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("create huge msg: %v", err)
+	}
+	hugeID := hugeMsg.ID
+	outHuge, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1",
+		Bot:    bot,
+		Model:  model,
+		UserMessage: store.Message{
+			ID:               "cur-huge",
+			BotID:            bot.ID,
+			UserID:           "user-1",
+			Seq:              20,
+			Role:             protocol.MessageRoleUser,
+			Content:          "Summarize.",
+			ReplyToMessageID: &hugeID,
+		},
+		Now: now,
+	})
+	if err != nil {
+		t.Fatalf("Assemble huge quote: %v", err)
+	}
+	lastContent := outHuge.Messages[len(outHuge.Messages)-1].Content
+	startIdx := strings.Index(lastContent, "[Quoted Message Anchor]")
+	endIdx := strings.Index(lastContent, "</retrieved_context>")
+	if startIdx < 0 || endIdx <= startIdx {
+		t.Fatalf("expected quoted message anchor inside retrieved_context, got: %s", lastContent)
+	}
+	quoteBlock := strings.TrimSpace(lastContent[startIdx:endIdx])
+	if tok := store.EstimateTokens(quoteBlock); tok > QuoteBudgetTokens {
+		t.Fatalf("rendered quote block with headers exceeded QuoteBudgetTokens (%d > %d)", tok, QuoteBudgetTokens)
+	}
+}
+
+func TestAssembler_TopicSwitchImmediateFallbackSummary(t *testing.T) {
+	st, _, asm, bot, model := setupContextEnv(t, nil)
+	ctx := stdctx.Background()
+	t0 := time.Date(2026, 5, 11, 8, 0, 0, 0, time.UTC)
+
+	out1, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1",
+		Bot:    bot,
+		Model:  model,
+		UserMessage: store.Message{
+			ID:        "u1",
+			BotID:     bot.ID,
+			UserID:    "user-1",
+			Seq:       1,
+			Role:      protocol.MessageRoleUser,
+			Content:   "We chose Go 1.27 and pgvector HNSW for Fairy backend.",
+			CreatedAt: t0,
+		},
+		Now: t0,
+	})
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	seg1 := out1.SegmentID
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID:             "u1",
+		BotID:          bot.ID,
+		UserID:         "user-1",
+		Role:           protocol.MessageRoleUser,
+		Content:        "We chose Go 1.27 and pgvector HNSW for Fairy backend.",
+		Status:         protocol.MessageStatusCompleted,
+		TopicSegmentID: &seg1,
+		CreatedAt:      t0,
+	})
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID:             "a1",
+		BotID:          bot.ID,
+		UserID:         "user-1",
+		Role:           protocol.MessageRoleAssistant,
+		Content:        "Confirmed Go 1.27 with pgvector HNSW architecture.",
+		Status:         protocol.MessageStatusCompleted,
+		TopicSegmentID: &seg1,
+		CreatedAt:      t0.Add(time.Minute),
+	})
+
+	// 6 hours later (> 4h gap) -> topic switch happens BEFORE async compaction worker ever runs.
+	out2, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1",
+		Bot:    bot,
+		Model:  model,
+		UserMessage: store.Message{
+			ID:      "u2",
+			BotID:   bot.ID,
+			UserID:  "user-1",
+			Seq:     3,
+			Role:    protocol.MessageRoleUser,
+			Content: "Now let's plan desktop UI layout.",
+		},
+		Now: t0.Add(6 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if !out2.TopicSwitched {
+		t.Fatalf("expected topic switch after 6h gap")
+	}
+	lastContent := out2.Messages[len(out2.Messages)-1].Content
+	if !strings.Contains(lastContent, "[Previous Topic Summary") {
+		t.Fatalf("expected immediate fallback [Previous Topic Summary] on topic-switch turn without worker compaction, got:\n%s", lastContent)
+	}
+	if !strings.Contains(lastContent, "pgvector HNSW") {
+		t.Fatalf("expected fallback summary to contain previous segment context, got:\n%s", lastContent)
+	}
+	if out2.RecallMeta == nil {
+		t.Fatalf("expected non-nil RecallMeta on topic switch")
+	}
+}

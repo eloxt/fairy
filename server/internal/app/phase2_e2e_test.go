@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/eloxt/fairy/server/internal/app"
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/llm"
@@ -197,7 +199,7 @@ func TestPhase2_ChatSSE_PromptCache_QuoteReply_Pagination_AndSearch(t *testing.T
 
 	// Turn 1
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
-		ClientMsgID: "cm-1",
+		ClientMsgID: uuid.NewString(),
 		Content:     "Explain pgvector HNSW indexing briefly",
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -235,7 +237,7 @@ func TestPhase2_ChatSSE_PromptCache_QuoteReply_Pagination_AndSearch(t *testing.T
 	env.app.ChatSvc.SetNowFunc(func() time.Time { return dayEvening })
 	quoteID := send1.AssistantMessage.ID
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
-		ClientMsgID:      "cm-2",
+		ClientMsgID:      uuid.NewString(),
 		Content:          "Can you elaborate on that?",
 		ReplyToMessageID: &quoteID,
 	})
@@ -330,7 +332,7 @@ func TestPhase2_MemoryTools_Fallback_Redaction_Blocklist_Revert_Lock_AndBudget(t
 
 	// 1. Synchronous memory_upsert via tool with secret redaction
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
-		ClientMsgID: "m-tool-1",
+		ClientMsgID: uuid.NewString(),
 		Content:     "Remember I prefer Go and my key is sk-proj-abc1234567890XYZ98765",
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -375,7 +377,7 @@ func TestPhase2_MemoryTools_Fallback_Redaction_Blocklist_Revert_Lock_AndBudget(t
 
 	// 3. Synchronous memory_forget -> removes memory & adds blocklist entry
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
-		ClientMsgID: "m-tool-2",
+		ClientMsgID: uuid.NewString(),
 		Content:     "Forget that I prefer Go",
 	})
 	run2 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data.RunID
@@ -441,7 +443,7 @@ func TestPhase2_MemoryTools_Fallback_Redaction_Blocklist_Revert_Lock_AndBudget(t
 	fbBot := decodeEnvelope[protocol.BotDTO](t, raw).Data
 
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+fbBot.ID+"/messages", token, protocol.SendMessageRequest{
-		ClientMsgID: "fb-1",
+		ClientMsgID: uuid.NewString(),
 		Content:     "记住我住在杭州西湖区",
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -565,7 +567,7 @@ func TestPhase2_SyncBootstrap_Changes_UserSSE_AndWorkerPipeline(t *testing.T) {
 
 	// Send chat message
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
-		ClientMsgID: "sync-1",
+		ClientMsgID: uuid.NewString(),
 		Content:     "I work in Shenzhen with a team of 12 engineers.",
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -645,7 +647,7 @@ func TestPhase2_HTTP_SingleFlight_Stop_AndRegenerate(t *testing.T) {
 
 	// 1. Start blocking 0-char run on bot1
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot1.ID+"/messages", token, protocol.SendMessageRequest{
-		ClientMsgID: "sf-1",
+		ClientMsgID: uuid.NewString(),
 		Content:     "BLOCK_ZERO please",
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -655,7 +657,7 @@ func TestPhase2_HTTP_SingleFlight_Stop_AndRegenerate(t *testing.T) {
 
 	// Concurrent send to SAME bot1 -> 409 ERR_BOT_BUSY
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot1.ID+"/messages", token, protocol.SendMessageRequest{
-		ClientMsgID: "sf-2",
+		ClientMsgID: uuid.NewString(),
 		Content:     "Should be rejected",
 	})
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(raw), string(protocol.ErrBotBusy)) {
@@ -664,7 +666,7 @@ func TestPhase2_HTTP_SingleFlight_Stop_AndRegenerate(t *testing.T) {
 
 	// Concurrent send to DIFFERENT bot2 -> 201 Created & streams cleanly!
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot2.ID+"/messages", token, protocol.SendMessageRequest{
-		ClientMsgID: "sf-bot2",
+		ClientMsgID: uuid.NewString(),
 		Content:     "Hello bot 2 concurrently",
 	})
 	if resp.StatusCode != http.StatusCreated {
@@ -690,7 +692,7 @@ func TestPhase2_HTTP_SingleFlight_Stop_AndRegenerate(t *testing.T) {
 
 	// 3. Partial stop on bot1 -> saves stopped partial content
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot1.ID+"/messages", token, protocol.SendMessageRequest{
-		ClientMsgID: "sf-partial",
+		ClientMsgID: uuid.NewString(),
 		Content:     "SLOW_PARTIAL please",
 	})
 	partialSend := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data

@@ -32,7 +32,7 @@ func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	resp, err := h.svc.Register(r.Context(), req, clientIP(r))
+	resp, err := h.svc.Register(r.Context(), req, clientIP(r, h.svc.TrustProxy()))
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -46,7 +46,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	resp, err := h.svc.Login(r.Context(), req, clientIP(r))
+	resp, err := h.svc.Login(r.Context(), req, clientIP(r, h.svc.TrustProxy()))
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -100,18 +100,20 @@ func (h *Handler) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	if err := h.svc.ResetPassword(r.Context(), req); err != nil {
+	if err := h.svc.ResetPasswordWithRateKey(r.Context(), req, clientIP(r, h.svc.TrustProxy())); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
 	httpx.WriteOK(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
-			return strings.TrimSpace(parts[0])
+func clientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
+				return strings.TrimSpace(parts[0])
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))

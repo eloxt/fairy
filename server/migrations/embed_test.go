@@ -44,3 +44,13 @@ func TestEmbeddedV1MigrationContainsAllSchemaObjects(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedMigration0002BotExtractCursor(t *testing.T) {
+	raw, err := Files.ReadFile("0002_bot_extract_cursor.sql")
+	if err != nil {
+		t.Fatalf("read 0002_bot_extract_cursor.sql: %v", err)
+	}
+	if !strings.Contains(string(raw), "last_extracted_seq") {
+		t.Fatalf("expected last_extracted_seq in 0002_bot_extract_cursor.sql")
+	}
+}

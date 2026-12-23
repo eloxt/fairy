@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -107,7 +108,22 @@ func (s *Service) RecordUsage(ctx context.Context, in RecordInput) (store.UsageE
 			modelName = mod.DisplayName
 		}
 	} else if in.CallType == protocol.CallTypeMemoryEmbedding {
-		if rec, ok, err := s.store.GetSetting(ctx, "embedding_model"); err == nil && ok {
+		if rec, ok, err := s.store.GetSetting(ctx, "embedding_config"); err == nil && ok {
+			var embCfg config.StoredEmbeddingConfig
+			if json.Unmarshal(rec.ValueJSON, &embCfg) == nil {
+				prices.InputMicros = embCfg.PriceInputMicros
+				if provider == "" {
+					provider = embCfg.Provider
+				}
+				if modelName == "" {
+					if strings.TrimSpace(embCfg.DisplayName) != "" {
+						modelName = strings.TrimSpace(embCfg.DisplayName)
+					} else {
+						modelName = embCfg.ProviderModelID
+					}
+				}
+			}
+		} else if rec, ok, err := s.store.GetSetting(ctx, "embedding_model"); err == nil && ok {
 			var embCfg protocol.EmbeddingModelConfig
 			if json.Unmarshal(rec.ValueJSON, &embCfg) == nil {
 				prices.InputMicros = embCfg.PriceInputMicros

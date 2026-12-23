@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -14,12 +15,24 @@ import (
 )
 
 type Handler struct {
-	svc     *Service
-	authSvc *auth.Service
+	svc         *Service
+	authSvc     *auth.Service
+	shutdownCtx context.Context
 }
 
 func NewHandler(svc *Service, authSvc *auth.Service) *Handler {
 	return &Handler{svc: svc, authSvc: authSvc}
+}
+
+func (h *Handler) SetShutdownContext(ctx context.Context) {
+	h.shutdownCtx = ctx
+}
+
+func (h *Handler) shutdownDone() <-chan struct{} {
+	if h.shutdownCtx != nil {
+		return h.shutdownCtx.Done()
+	}
+	return nil
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
@@ -109,6 +122,8 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-h.shutdownDone():
 			return
 		case raw, open := <-sub.Messages():
 			if !open {

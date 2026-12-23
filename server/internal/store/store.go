@@ -141,6 +141,7 @@ type Bot struct {
 	LastMessageAt      *time.Time
 	LastMessagePreview string
 	LastReadSeq        int64
+	LastExtractedSeq   int64
 	ActiveRunID        *string
 	DeletedAt          *time.Time
 	CreatedAt          time.Time
@@ -225,6 +226,7 @@ type Store interface {
 	ListUsers(ctx context.Context, statusFilter string) ([]User, error)
 	UpdateUserStatus(ctx context.Context, userID string, status protocol.UserStatus, reviewedBy *string, reviewedAt *time.Time, bumpTokenVersion bool) (User, error)
 	UpdateUserPasswordAndBumpTokenVersion(ctx context.Context, userID, passwordHash string) (User, error)
+	BumpUserTokenVersion(ctx context.Context, userID string) (User, error)
 
 	// Sessions
 	CreateSession(ctx context.Context, s UserSession) (UserSession, error)
@@ -266,7 +268,9 @@ type Store interface {
 
 	// Bot runtime metadata updates
 	UpdateBotActiveRun(ctx context.Context, userID, botID string, activeRunID *string) error
+	GetBotByActiveRunID(ctx context.Context, runID string) (Bot, error)
 	UpdateBotLastMessage(ctx context.Context, userID, botID string, seq int64, at *time.Time, preview string) error
+	UpdateBotExtractCursor(ctx context.Context, userID, botID string, lastExtractedSeq int64) error
 
 	// Messages
 	CreateMessage(ctx context.Context, msg Message) (Message, error)
@@ -311,6 +315,7 @@ type Store interface {
 	CreateBlocklistItem(ctx context.Context, item MemoryBlocklistItem) (MemoryBlocklistItem, error)
 	GetBlocklistItemByID(ctx context.Context, userID, itemID string) (MemoryBlocklistItem, error)
 	ListBlocklistItems(ctx context.Context, userID string, botID *string, activeOnly bool) ([]MemoryBlocklistItem, error)
+	ListBlocklistItemsStrict(ctx context.Context, userID string, botID *string, activeOnly bool) ([]MemoryBlocklistItem, error)
 	SetBlocklistItemActive(ctx context.Context, userID, itemID string, active bool) (MemoryBlocklistItem, error)
 
 	// Sync events

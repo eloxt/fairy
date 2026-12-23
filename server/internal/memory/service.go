@@ -31,6 +31,8 @@ const (
 	SingleItemHardRunes    = 1000
 )
 
+var errAutoExtractPaused = errors.New("auto extract paused in soft buffer")
+
 type Service struct {
 	store    store.Store
 	bus      realtime.RealtimeBus
@@ -204,6 +206,7 @@ type UpsertOutput struct {
 	RedactedSecrets  bool
 	SoftLengthWarn   bool
 	SkippedByUndo    bool
+	SkippedByBudget  bool
 	BlockedByGate    bool
 	ArchivedToCold   bool
 	DeactivatedBlock []string
@@ -346,6 +349,16 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 
 		// Update existing memory in-place (regenerate idempotent overwrite or explicit update target).
 		if idempotentTarget != nil {
+			if idempotentTarget.Tier == protocol.MemoryTierHot {
+				if _, err := s.enforceHotBudgetInTx(ctx, tx, in.UserID, scopeBotID, tokEst, in.Source, cfg, now, idempotentTarget.ID); err != nil {
+					if errors.Is(err, errAutoExtractPaused) {
+						result.BlockedByGate = true
+						result.SkippedByBudget = true
+						return nil
+					}
+					return err
+				}
+			}
 			beforeRaw, _ := json.Marshal(idempotentTarget)
 			updated := *idempotentTarget
 			updated.Content = content
@@ -358,8 +371,19 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 			if len(vec) > 0 {
 				updated.Embedding = vec
 			}
-			saved, err := tx.UpdateMemoryForce(ctx, updated)
+			saved, err := tx.UpdateMemoryOptimistic(ctx, updated, idempotentTarget.Version)
 			if err != nil {
+				if errors.Is(err, store.ErrConflict) {
+					return httpx.NewErrorWithDetails(
+						http.StatusConflict,
+						protocol.ErrConflict,
+						"memory was modified concurrently",
+						protocol.MemoryConflictDetails{
+							ExpectedVersion: idempotentTarget.Version,
+							Latest:          saved.ToDTO(),
+						},
+					)
+				}
 				return err
 			}
 			afterRaw, _ := json.Marshal(saved)
@@ -401,8 +425,13 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 		}
 
 		// Enforce dual-constraint hard budget + zero-overflow auto-archive + +20% soft buffer.
-		targetTier, err := s.enforceHotBudgetInTx(ctx, tx, in.UserID, scopeBotID, tokEst, in.Source, cfg, now)
+		targetTier, err := s.enforceHotBudgetInTx(ctx, tx, in.UserID, scopeBotID, tokEst, in.Source, cfg, now, "")
 		if err != nil {
+			if errors.Is(err, errAutoExtractPaused) {
+				result.BlockedByGate = true
+				result.SkippedByBudget = true
+				return nil
+			}
 			return err
 		}
 		if targetTier == protocol.MemoryTierCold {
@@ -472,7 +501,7 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 	if err != nil {
 		return UpsertOutput{}, err
 	}
-	if result.SkippedByUndo {
+	if result.SkippedByUndo || result.SkippedByBudget {
 		return result, nil
 	}
 
@@ -497,7 +526,8 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 //  3. oldest auto-extracted non-pinned entries (source == auto && !is_pinned)
 //
 // Protected entries (manual, explicit, or pinned) are never auto-evicted.
-// Once in soft buffer (>= 100%), auto extraction pauses hot writes (demotes new auto items to cold).
+// Once in red / soft-buffer state (>= 100%), background auto extraction is skipped (returns errAutoExtractPaused,
+// never demoting new auto items to cold).
 // Manual/explicit writes may use up to +20% soft buffer; exceeding soft buffer returns ERR_MEMORY_BUDGET_EXCEEDED.
 func (s *Service) enforceHotBudgetInTx(
 	ctx context.Context,
@@ -508,6 +538,7 @@ func (s *Service) enforceHotBudgetInTx(
 	incomingSource protocol.MemorySource,
 	cfg protocol.MemoryBudgetConfig,
 	now time.Time,
+	excludeMemoryID string,
 ) (protocol.MemoryTier, error) {
 	scope := protocol.MemoryScopeGlobal
 	if scopeBotID != nil {
@@ -531,6 +562,9 @@ func (s *Service) enforceHotBudgetInTx(
 	// Step 1: Always sweep superseded and expired hot items into cold tier first.
 	var remaining []store.Memory
 	for _, m := range allHot {
+		if excludeMemoryID != "" && m.ID == excludeMemoryID {
+			continue
+		}
 		if m.Status == protocol.MemoryStatusSuperseded {
 			m.Tier = protocol.MemoryTierCold
 			if _, err := tx.UpdateMemoryForce(ctx, m); err != nil {
@@ -598,9 +632,9 @@ func (s *Service) enforceHotBudgetInTx(
 		return protocol.MemoryTierHot, nil
 	}
 
-	// In red/soft-buffer state: pause background auto extraction from writing to hot memory -> route to cold!
+	// In red/soft-buffer state: pause background auto extraction completely (do not write to hot or cold).
 	if incomingSource == protocol.MemorySourceAuto {
-		return protocol.MemoryTierCold, nil
+		return "", errAutoExtractPaused
 	}
 
 	softMaxTokens := int(math.Round(float64(cfg.HotMaxTokens) * (1.0 + cfg.SoftBufferRatio)))
@@ -616,11 +650,55 @@ func (s *Service) enforceHotBudgetInTx(
 	)
 }
 
-// UpdateMemory performs an optimistic-locked panel edit. Version conflicts return 409 ERR_CONFLICT + latest snapshot.
+// UpdateMemory performs an optimistic-locked panel edit with hot-budget enforcement.
+// Embedding I/O runs outside the database transaction; version conflicts return 409 ERR_CONFLICT + latest snapshot.
 func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req protocol.UpdateMemoryRequest) (protocol.MemoryDTO, error) {
 	if req.Version <= 0 {
 		return protocol.MemoryDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "version is required for optimistic locking")
 	}
+
+	pre, err := s.store.GetMemoryByID(ctx, userID, memoryID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.MemoryDTO{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "memory not found")
+		}
+		return protocol.MemoryDTO{}, err
+	}
+	if pre.Version != req.Version {
+		return protocol.MemoryDTO{}, httpx.NewErrorWithDetails(
+			http.StatusConflict,
+			protocol.ErrConflict,
+			"memory was modified concurrently; please resolve conflict using latest snapshot",
+			protocol.MemoryConflictDetails{
+				ExpectedVersion: req.Version,
+				Latest:          pre.ToDTO(),
+			},
+		)
+	}
+
+	var (
+		newContent *string
+		newVec     []float32
+	)
+	if req.Content != nil {
+		red := RedactSecrets(strings.TrimSpace(*req.Content))
+		trimmed := strings.TrimSpace(red.Content)
+		if trimmed == "" {
+			return protocol.MemoryDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "memory content cannot be empty")
+		}
+		if utf8.RuneCountInString(trimmed) > SingleItemHardRunes {
+			return protocol.MemoryDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("memory exceeds hard length limit of %d characters", SingleItemHardRunes))
+		}
+		newContent = &trimmed
+		if s.embedder != nil {
+			if vecs, eErr := s.embedder.EmbedAndBill(ctx, userID, pre.BotID, nil, []string{trimmed}); eErr == nil && len(vecs) == 1 {
+				newVec = vecs[0]
+			}
+		}
+	}
+
+	cfg := s.BudgetConfig(ctx)
+	now := s.now()
 
 	var (
 		updated   store.Memory
@@ -628,7 +706,7 @@ func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req
 		changeSeq int64
 	)
 
-	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		cur, err := tx.GetMemoryByID(ctx, userID, memoryID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -648,25 +726,19 @@ func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req
 			)
 		}
 
+		if err := tx.AcquireMemoryScopeLock(ctx, userID, cur.BotID); err != nil {
+			return err
+		}
+
 		beforeRaw, _ := json.Marshal(cur)
 		next := cur
 
-		if req.Content != nil {
-			red := RedactSecrets(strings.TrimSpace(*req.Content))
-			trimmed := strings.TrimSpace(red.Content)
-			if trimmed == "" {
-				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "memory content cannot be empty")
-			}
-			if utf8.RuneCountInString(trimmed) > SingleItemHardRunes {
-				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("memory exceeds hard length limit of %d characters", SingleItemHardRunes))
-			}
-			next.Content = trimmed
-			next.ContentHash = computeContentHash(trimmed)
-			next.TokenEstimate = store.EstimateTokens(trimmed)
-			if s.embedder != nil {
-				if vecs, eErr := s.embedder.EmbedAndBill(ctx, userID, next.BotID, nil, []string{trimmed}); eErr == nil && len(vecs) == 1 {
-					next.Embedding = vecs[0]
-				}
+		if newContent != nil {
+			next.Content = *newContent
+			next.ContentHash = computeContentHash(*newContent)
+			next.TokenEstimate = store.EstimateTokens(*newContent)
+			if len(newVec) > 0 {
+				next.Embedding = newVec
 			}
 		}
 		if req.IsPinned != nil {
@@ -679,6 +751,12 @@ func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req
 		}
 		if req.Tier != nil {
 			next.Tier = *req.Tier
+		}
+
+		if next.Tier == protocol.MemoryTierHot && next.Status == protocol.MemoryStatusActive {
+			if _, err := s.enforceHotBudgetInTx(ctx, tx, userID, cur.BotID, next.TokenEstimate, protocol.MemorySourceManual, cfg, now, cur.ID); err != nil {
+				return err
+			}
 		}
 
 		saved, err := tx.UpdateMemoryOptimistic(ctx, next, req.Version)
@@ -820,6 +898,8 @@ type ForgetOutput struct {
 	BlocklistItem   store.MemoryBlocklistItem
 	Revision        store.MemoryRevision
 	Event           protocol.MemoryEventDTO
+	SkippedByUndo   bool
+	CleanedSegments int
 }
 
 // ForgetMemories removes matching memories across hot & cold tiers, creates a blocklist entry with embedding
@@ -850,7 +930,51 @@ func (s *Service) ForgetMemories(ctx context.Context, in ForgetInput) (ForgetOut
 		out       ForgetOutput
 		changeSeq int64
 	)
+	var idempotentHit bool
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if err := tx.AcquireMemoryScopeLock(ctx, in.UserID, blockBotID); err != nil {
+			return err
+		}
+
+		// Regenerate idempotency check by (trigger_message_id, scope, normalized intent).
+		if in.TriggerMessageID != nil && *in.TriggerMessageID != "" {
+			prevRevs, err := tx.ListMemoryRevisionsByTriggerMessage(ctx, in.UserID, *in.TriggerMessageID)
+			if err != nil {
+				return err
+			}
+			candKey := semanticKey(query)
+			for _, pr := range prevRevs {
+				if pr.Action != protocol.MemoryActionForget || !sameBotScope(pr.BotID, blockBotID) {
+					continue
+				}
+				for _, blID := range pr.BlocklistIDs {
+					bl, gErr := tx.GetBlocklistItemByID(ctx, in.UserID, blID)
+					if gErr != nil {
+						continue
+					}
+					if semanticKey(bl.IntentText) == candKey || strings.EqualFold(strings.TrimSpace(bl.IntentText), query) {
+						if pr.RevertedByRevisionID != nil {
+							out.SkippedByUndo = true
+							idempotentHit = true
+							return nil
+						}
+						out.BlocklistItem = bl
+						out.Revision = pr
+						out.Event = protocol.MemoryEventDTO{
+							Action:       protocol.MemoryActionForget,
+							Scope:        in.Scope,
+							RevisionID:   pr.ID,
+							Summary:      "已记录遗忘屏蔽规则",
+							BlocklistIDs: pr.BlocklistIDs,
+							CanRevert:    true,
+						}
+						idempotentHit = true
+						return nil
+					}
+				}
+			}
+		}
+
 		candidates, err := tx.ListMemories(ctx, store.MemoryFilter{
 			UserID:         in.UserID,
 			Scope:          in.Scope,
@@ -911,6 +1035,36 @@ func (s *Service) ForgetMemories(ctx context.Context, in ForgetInput) (ForgetOut
 		}
 		out.RemovedMemories = removedSnapshots
 
+		// Clean matching closed topic_segments summaries so forgotten facts are not recalled from topic summaries.
+		var targetBotIDs []string
+		if blockBotID != nil {
+			targetBotIDs = []string{*blockBotID}
+		} else if bots, bErr := tx.ListBots(ctx, in.UserID, ""); bErr == nil {
+			for _, b := range bots {
+				targetBotIDs = append(targetBotIDs, b.ID)
+			}
+		}
+		for _, bid := range targetBotIDs {
+			segs, sErr := tx.ListClosedTopicSegments(ctx, in.UserID, bid, 200)
+			if sErr != nil {
+				continue
+			}
+			for _, seg := range segs {
+				if strings.TrimSpace(seg.Summary) == "" && len(seg.KeyEntities) == 0 {
+					continue
+				}
+				combined := seg.Summary + " " + strings.Join(seg.KeyEntities, " ")
+				if matched, _ := MatchesBlocklist(blItem, combined, seg.Embedding); matched {
+					seg.Summary = ""
+					seg.KeyEntities = []string{}
+					seg.Embedding = nil
+					if _, uErr := tx.UpdateTopicSegment(ctx, seg); uErr == nil {
+						out.CleanedSegments++
+					}
+				}
+			}
+		}
+
 		beforeRaw, _ := json.Marshal(removedSnapshots)
 		rev, err := tx.CreateMemoryRevision(ctx, store.MemoryRevision{
 			UserID:           in.UserID,
@@ -942,6 +1096,9 @@ func (s *Service) ForgetMemories(ctx context.Context, in ForgetInput) (ForgetOut
 	})
 	if err != nil {
 		return ForgetOutput{}, err
+	}
+	if idempotentHit {
+		return out, nil
 	}
 
 	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
@@ -1136,14 +1293,30 @@ func (s *Service) ListRevisions(ctx context.Context, userID string, scope protoc
 }
 
 func (s *Service) ListBlocklist(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string) (protocol.ListMemoryBlocklistResponse, error) {
-	var filterBotID *string
-	if scope == protocol.MemoryScopeGlobal {
-		empty := ""
-		filterBotID = &empty
-	} else if scope == protocol.MemoryScopeBot && botID != nil {
-		filterBotID = botID
+	if scope == "" {
+		if botID != nil && strings.TrimSpace(*botID) != "" {
+			scope = protocol.MemoryScopeBot
+		} else {
+			scope = protocol.MemoryScopeGlobal
+		}
 	}
-	items, err := s.store.ListBlocklistItems(ctx, userID, filterBotID, true)
+	var (
+		items []store.MemoryBlocklistItem
+		err   error
+	)
+	switch scope {
+	case protocol.MemoryScopeAll:
+		items, err = s.store.ListBlocklistItems(ctx, userID, nil, true)
+	case protocol.MemoryScopeBot:
+		if botID == nil || strings.TrimSpace(*botID) == "" {
+			return protocol.ListMemoryBlocklistResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot_id is required for bot blocklist scope")
+		}
+		bid := strings.TrimSpace(*botID)
+		items, err = s.store.ListBlocklistItemsStrict(ctx, userID, &bid, true)
+	default:
+		// Global scope: strictly bot_id IS NULL.
+		items, err = s.store.ListBlocklistItemsStrict(ctx, userID, nil, true)
+	}
 	if err != nil {
 		return protocol.ListMemoryBlocklistResponse{}, err
 	}

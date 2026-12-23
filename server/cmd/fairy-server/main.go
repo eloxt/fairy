@@ -96,7 +96,7 @@ func main() {
 	defer bus.Close()
 	defer cache.Close()
 
-	application := app.NewWithOptions(cfg, st, bus, cache, app.Options{Logger: logger})
+	application := app.NewWithOptions(cfg, st, bus, cache, app.Options{Logger: logger, ShutdownCtx: ctx})
 	if err := application.Bootstrap(ctx); err != nil {
 		slog.Error("bootstrap initial owner failed", "error", err)
 		os.Exit(1)

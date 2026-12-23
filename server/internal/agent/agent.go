@@ -282,9 +282,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		if ctx.Err() != nil {
-			// Estimate partial output tokens if upstream did not emit final usage before cancellation.
+			// Estimate partial input + output tokens if upstream did not emit final usage before cancellation.
 			if stepUsage.IsZero() && stepText.Len() > 0 {
-				stepUsage.InputTokens = int64(store.EstimateTokens(req.SystemPrefix))
+				stepUsage.InputTokens = estimateRequestInputTokens(req.SystemPrefix, messages)
 				stepUsage.OutputTokens = int64(store.EstimateTokens(stepText.String()))
 			}
 			recordStepUsage(stepUsage)
@@ -378,6 +378,26 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		TotalCost:    totalCost,
 		Steps:        stepsRun,
 	}, nil
+}
+
+func estimateRequestInputTokens(systemPrefix string, messages []llm.ChatMessage) int64 {
+	total := int64(store.EstimateTokens(systemPrefix))
+	for _, m := range messages {
+		if m.Content != "" {
+			total += int64(store.EstimateTokens(m.Content))
+		}
+		for _, tc := range m.ToolCalls {
+			total += int64(store.EstimateTokens(tc.Name))
+			if len(tc.Arguments) > 0 {
+				total += int64(store.EstimateTokens(string(tc.Arguments)))
+			}
+		}
+		if m.ToolResult != nil {
+			total += int64(store.EstimateTokens(m.ToolResult.Name))
+			total += int64(store.EstimateTokens(m.ToolResult.Content))
+		}
+	}
+	return total
 }
 
 func buildStoppedResult(content string, memEvts []protocol.MemoryEventDTO, totalUsage llm.TokenUsage, totalCost int64, steps int) TurnResult {

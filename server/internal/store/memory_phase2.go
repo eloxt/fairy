@@ -25,6 +25,17 @@ func (m *MemoryStore) UpdateBotActiveRun(_ context.Context, userID, botID string
 	return nil
 }
 
+func (m *MemoryStore) GetBotByActiveRunID(_ context.Context, runID string) (Bot, error) {
+	unlock := m.lock()
+	defer unlock()
+	for _, b := range m.state.bots {
+		if b.DeletedAt == nil && b.ActiveRunID != nil && *b.ActiveRunID == runID {
+			return b, nil
+		}
+	}
+	return Bot{}, ErrNotFound
+}
+
 func (m *MemoryStore) UpdateBotLastMessage(_ context.Context, userID, botID string, seq int64, at *time.Time, preview string) error {
 	unlock := m.lock()
 	defer unlock()
@@ -36,6 +47,21 @@ func (m *MemoryStore) UpdateBotLastMessage(_ context.Context, userID, botID stri
 		b.LastMessageSeq = seq
 		b.LastMessageAt = at
 		b.LastMessagePreview = preview
+	}
+	b.UpdatedAt = time.Now().UTC()
+	m.state.bots[botID] = b
+	return nil
+}
+
+func (m *MemoryStore) UpdateBotExtractCursor(_ context.Context, userID, botID string, lastExtractedSeq int64) error {
+	unlock := m.lock()
+	defer unlock()
+	b, ok := m.state.bots[botID]
+	if !ok || b.UserID != userID || b.DeletedAt != nil {
+		return ErrNotFound
+	}
+	if lastExtractedSeq > b.LastExtractedSeq {
+		b.LastExtractedSeq = lastExtractedSeq
 	}
 	b.UpdatedAt = time.Now().UTC()
 	m.state.bots[botID] = b
@@ -827,6 +853,32 @@ func (m *MemoryStore) ListBlocklistItems(_ context.Context, userID string, botID
 					continue
 				}
 			} else if item.BotID != nil && *item.BotID != *botID {
+				continue
+			}
+		}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) ListBlocklistItemsStrict(_ context.Context, userID string, botID *string, activeOnly bool) ([]MemoryBlocklistItem, error) {
+	unlock := m.lock()
+	defer unlock()
+	out := make([]MemoryBlocklistItem, 0)
+	for _, item := range m.state.blocklist {
+		if item.UserID != userID {
+			continue
+		}
+		if activeOnly && !item.IsActive {
+			continue
+		}
+		if botID == nil || *botID == "" {
+			if item.BotID != nil {
+				continue
+			}
+		} else {
+			if item.BotID == nil || *item.BotID != *botID {
 				continue
 			}
 		}

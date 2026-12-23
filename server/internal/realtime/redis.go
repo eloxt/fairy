@@ -108,6 +108,14 @@ func rateLimitKey(key string) string {
 	return "fairy:rate:" + key
 }
 
+func runMetaKey(runID string) string {
+	return "fairy:run_meta:" + runID
+}
+
+func runEventsKey(runID string) string {
+	return "fairy:run_events:" + runID
+}
+
 func (c *RedisStateCache) GetAuthState(ctx context.Context, userID string) (*AuthState, bool, error) {
 	raw, err := c.client.Get(ctx, authStateKey(userID)).Bytes()
 	if errors.Is(err, redis.Nil) {
@@ -192,6 +200,66 @@ func (c *RedisStateCache) AllowRateLimit(ctx context.Context, key string, limit 
 		return false, 0, err
 	}
 	return n <= limit, n, nil
+}
+
+func (c *RedisStateCache) SetRunMeta(ctx context.Context, meta RunMeta, ttl time.Duration) error {
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return c.client.Set(ctx, runMetaKey(meta.RunID), raw, ttl).Err()
+}
+
+func (c *RedisStateCache) GetRunMeta(ctx context.Context, runID string) (*RunMeta, bool, error) {
+	raw, err := c.client.Get(ctx, runMetaKey(runID)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var meta RunMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, false, err
+	}
+	return &meta, true, nil
+}
+
+func (c *RedisStateCache) AppendRunEvent(ctx context.Context, runID string, evt BufferedRunEvent, ttl time.Duration) error {
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		return err
+	}
+	key := runEventsKey(runID)
+	pipe := c.client.Pipeline()
+	pipe.RPush(ctx, key, raw)
+	pipe.LTrim(ctx, key, -2048, -1)
+	if ttl > 0 {
+		pipe.Expire(ctx, key, ttl)
+	}
+	_, err = pipe.Exec(ctx)
+	return err
+}
+
+func (c *RedisStateCache) ListRunEvents(ctx context.Context, runID string, afterID int64) ([]BufferedRunEvent, error) {
+	items, err := c.client.LRange(ctx, runEventsKey(runID), 0, -1).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BufferedRunEvent, 0, len(items))
+	for _, raw := range items {
+		var evt BufferedRunEvent
+		if err := json.Unmarshal([]byte(raw), &evt); err != nil {
+			continue
+		}
+		if evt.ID > afterID {
+			out = append(out, evt)
+		}
+	}
+	return out, nil
 }
 
 func (c *RedisStateCache) Close() error {

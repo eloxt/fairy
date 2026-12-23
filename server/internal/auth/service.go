@@ -23,6 +23,7 @@ type ServiceConfig struct {
 	RefreshTokenTTL      time.Duration
 	LoginRateLimitMax    int
 	LoginRateLimitWindow time.Duration
+	TrustProxy           bool
 }
 
 type Service struct {
@@ -60,6 +61,10 @@ func (s *Service) now() time.Time {
 
 func (s *Service) Signer() *TokenSigner {
 	return s.signer
+}
+
+func (s *Service) TrustProxy() bool {
+	return s.cfg.TrustProxy
 }
 
 // BootstrapOwner idempotently ensures the initial owner administrator and their default Fairy bot exist.
@@ -261,10 +266,49 @@ func (s *Service) Refresh(ctx context.Context, req protocol.RefreshRequest) (pro
 	return resp, nil
 }
 
-// Logout revokes the provided refresh token (or all sessions when all_devices=true).
+// Logout revokes the provided refresh token (or bumps token_version + revokes all sessions when all_devices=true).
 func (s *Service) Logout(ctx context.Context, userID string, req protocol.LogoutRequest) error {
 	if req.AllDevices {
-		return s.store.RevokeAllUserSessions(ctx, userID)
+		var updated store.User
+		var changeSeq int64
+		err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+			var bumpErr error
+			updated, bumpErr = tx.BumpUserTokenVersion(ctx, userID)
+			if bumpErr != nil {
+				return bumpErr
+			}
+			if err := tx.RevokeAllUserSessions(ctx, userID); err != nil {
+				return err
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"reason":        "logout_all_devices",
+				"token_version": updated.TokenVersion,
+			})
+			var seqErr error
+			changeSeq, seqErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     userID,
+				EntityType: protocol.SyncEntityUserState,
+				EntityID:   userID,
+				Op:         protocol.SyncOpUpsert,
+				Payload:    payload,
+			})
+			return seqErr
+		})
+		if err != nil {
+			return err
+		}
+		_ = s.SyncAuthStateCache(ctx, updated)
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventAccountRevoked,
+			UserID:    updated.ID,
+			ChangeSeq: changeSeq,
+			Data: protocol.AccountRevokedEventData{
+				Reason:       "logout_all_devices",
+				Status:       updated.Status,
+				TokenVersion: updated.TokenVersion,
+			},
+		})
+		return nil
 	}
 	if strings.TrimSpace(req.RefreshToken) != "" {
 		return s.store.RevokeSessionByRefreshHash(ctx, HashToken(strings.TrimSpace(req.RefreshToken)))
@@ -287,7 +331,30 @@ func (s *Service) Me(ctx context.Context, userID string) (protocol.MeResponse, e
 // ResetPassword consumes a one-time admin-issued reset code, sets the new password,
 // increments token_version, revokes all sessions, refreshes cache, and broadcasts account_revoked.
 func (s *Service) ResetPassword(ctx context.Context, req protocol.ResetPasswordRequest) error {
+	return s.ResetPasswordWithRateKey(ctx, req, "")
+}
+
+// ResetPasswordWithRateKey enforces IP + email rate limits against reset-code brute force before resetting password.
+func (s *Service) ResetPasswordWithRateKey(ctx context.Context, req protocol.ResetPasswordRequest, rateKey string) error {
 	email := strings.TrimSpace(strings.ToLower(req.Email))
+	if s.cache != nil && s.cfg.LoginRateLimitMax > 0 {
+		window := s.cfg.LoginRateLimitWindow
+		if window <= 0 {
+			window = time.Minute
+		}
+		if rateKey != "" {
+			allowed, _, err := s.cache.AllowRateLimit(ctx, "reset_pw:ip:"+rateKey, s.cfg.LoginRateLimitMax, window)
+			if err == nil && !allowed {
+				return httpx.NewError(http.StatusTooManyRequests, protocol.ErrRateLimited, "too many password reset attempts, please try again later")
+			}
+		}
+		if email != "" {
+			allowed, _, err := s.cache.AllowRateLimit(ctx, "reset_pw:email:"+email, s.cfg.LoginRateLimitMax, window)
+			if err == nil && !allowed {
+				return httpx.NewError(http.StatusTooManyRequests, protocol.ErrRateLimited, "too many password reset attempts for this account, please try again later")
+			}
+		}
+	}
 	normCode := NormalizeResetCode(req.Code)
 	if email == "" || normCode == "" {
 		return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "email and reset code are required")

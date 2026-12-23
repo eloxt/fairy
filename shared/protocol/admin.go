@@ -20,6 +20,26 @@ func (p ModelProvider) IsValid() bool {
 	}
 }
 
+// IsChatProvider returns true only for conversational LLM providers permitted in the models table.
+func (p ModelProvider) IsChatProvider() bool {
+	switch p {
+	case ProviderAnthropic, ProviderOpenAICompat, ProviderGemini:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsEmbeddingProvider returns true for providers supported by the global embedding configuration.
+func (p ModelProvider) IsEmbeddingProvider() bool {
+	switch p {
+	case ProviderOpenAICompat, ProviderGemini:
+		return true
+	default:
+		return false
+	}
+}
+
 // ModelDTO is the client-safe model descriptor (never exposes API keys or secret refs).
 type ModelDTO struct {
 	ID                    string        `json:"id"`
@@ -124,17 +144,42 @@ type MemoryBudgetConfig struct {
 	SoftBufferRatio float64 `json:"soft_buffer_ratio"`
 }
 
+type EmbeddingConfigDTO struct {
+	Provider         ModelProvider `json:"provider"`
+	BaseURL          string        `json:"base_url"`
+	ProviderModelID  string        `json:"provider_model_id"`
+	DisplayName      string        `json:"display_name"`
+	APIKeyMasked     string        `json:"api_key_masked"`
+	HasAPIKey        bool          `json:"has_api_key"`
+	Dimensions       int           `json:"dimensions"`
+	PriceInputMicros int64         `json:"price_input_micros"`
+	Enabled          bool          `json:"enabled"`
+}
+
+type UpdateEmbeddingConfigRequest struct {
+	Provider         ModelProvider `json:"provider"`
+	BaseURL          string        `json:"base_url"`
+	ProviderModelID  string        `json:"provider_model_id"`
+	DisplayName      string        `json:"display_name"`
+	APIKey           string        `json:"api_key,omitempty"`
+	Dimensions       int           `json:"dimensions"`
+	PriceInputMicros int64         `json:"price_input_micros"`
+	Enabled          bool          `json:"enabled"`
+}
+
 type SystemSettingsDTO struct {
-	USDToCNYRate   float64               `json:"usd_to_cny_rate"`
-	ExtractModelID *string               `json:"extract_model_id,omitempty"`
-	EmbeddingModel *EmbeddingModelConfig `json:"embedding_model,omitempty"`
-	MemoryBudget   MemoryBudgetConfig    `json:"memory_budget"`
-	UpdatedAt      *time.Time            `json:"updated_at,omitempty"`
+	USDToCNYRate          float64               `json:"usd_to_cny_rate"`
+	ExtractModelID        *string               `json:"extract_model_id,omitempty"`
+	ContextCompactModelID *string               `json:"context_compact_model_id,omitempty"`
+	EmbeddingModel        *EmbeddingModelConfig `json:"embedding_model,omitempty"`
+	MemoryBudget          MemoryBudgetConfig    `json:"memory_budget"`
+	UpdatedAt             *time.Time            `json:"updated_at,omitempty"`
 }
 
 type UpdateSystemSettingsRequest struct {
-	USDToCNYRate   *float64              `json:"usd_to_cny_rate,omitempty"`
-	ExtractModelID *string               `json:"extract_model_id,omitempty"`
-	EmbeddingModel *EmbeddingModelConfig `json:"embedding_model,omitempty"`
-	MemoryBudget   *MemoryBudgetConfig   `json:"memory_budget,omitempty"`
+	USDToCNYRate          *float64              `json:"usd_to_cny_rate,omitempty"`
+	ExtractModelID        *string               `json:"extract_model_id,omitempty"`
+	ContextCompactModelID *string               `json:"context_compact_model_id,omitempty"`
+	EmbeddingModel        *EmbeddingModelConfig `json:"embedding_model,omitempty"`
+	MemoryBudget          *MemoryBudgetConfig   `json:"memory_budget,omitempty"`
 }

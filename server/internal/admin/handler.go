@@ -39,6 +39,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 
 	mux.Handle("GET /v1/admin/settings", adminOnly(h.handleGetSettings))
 	mux.Handle("PATCH /v1/admin/settings", adminOnly(h.handleUpdateSettings))
+	mux.Handle("GET /v1/admin/embedding-config", adminOnly(h.handleGetEmbeddingConfig))
+	mux.Handle("PUT /v1/admin/embedding-config", adminOnly(h.handleUpdateEmbeddingConfig))
 
 	mux.Handle("GET /v1/admin/usage", adminOnly(h.handleGetUsage))
 }
@@ -164,6 +166,29 @@ func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := h.svc.UpdateSystemSettings(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleGetEmbeddingConfig(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.GetEmbeddingConfig(r.Context())
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUpdateEmbeddingConfig(w http.ResponseWriter, r *http.Request) {
+	var req protocol.UpdateEmbeddingConfigRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpdateEmbeddingConfig(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
