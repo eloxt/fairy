@@ -78,15 +78,17 @@ type MessageDTO struct {
 	TopicSegmentID      *string               `json:"topic_segment_id,omitempty"`
 	RecallMeta          *RecallMetaDTO        `json:"recall_meta,omitempty"`
 	MemoryEvents        []MemoryEventDTO      `json:"memory_events,omitempty"`
+	Attachments         []AttachmentDTO       `json:"attachments,omitempty"`
 	TokenCount          int                   `json:"token_count"`
 	CreatedAt           time.Time             `json:"created_at"`
 	UpdatedAt           time.Time             `json:"updated_at"`
 }
 
 type SendMessageRequest struct {
-	ClientMsgID      string  `json:"client_msg_id"`
-	Content          string  `json:"content"`
-	ReplyToMessageID *string `json:"reply_to_message_id,omitempty"`
+	ClientMsgID      string   `json:"client_msg_id"`
+	Content          string   `json:"content"`
+	ReplyToMessageID *string  `json:"reply_to_message_id,omitempty"`
+	AttachmentIDs    []string `json:"attachment_ids,omitempty"`
 }
 
 type SendMessageResponse struct {

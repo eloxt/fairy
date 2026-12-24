@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -43,7 +44,39 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 	for _, m := range req.Messages {
 		switch m.Role {
 		case RoleUser:
-			msgs = append(msgs, map[string]any{"role": "user", "content": m.Content})
+			if m.HasImageParts() {
+				parts := make([]map[string]any, 0, len(m.Parts))
+				for _, part := range m.Parts {
+					switch part.Type {
+					case ContentPartText:
+						if part.Text != "" {
+							parts = append(parts, map[string]any{
+								"type": "text",
+								"text": part.Text,
+							})
+						}
+					case ContentPartImage:
+						if len(part.Data) == 0 {
+							continue
+						}
+						mt := strings.TrimSpace(part.MIMEType)
+						if mt == "" {
+							mt = "image/jpeg"
+						}
+						dataURI := fmt.Sprintf("data:%s;base64,%s", mt, base64.StdEncoding.EncodeToString(part.Data))
+						parts = append(parts, map[string]any{
+							"type": "image_url",
+							"image_url": map[string]any{
+								"url":    dataURI,
+								"detail": "auto",
+							},
+						})
+					}
+				}
+				msgs = append(msgs, map[string]any{"role": "user", "content": parts})
+			} else {
+				msgs = append(msgs, map[string]any{"role": "user", "content": m.CombinedText()})
+			}
 		case RoleAssistant:
 			item := map[string]any{"role": "assistant", "content": m.Content}
 			if len(m.ToolCalls) > 0 {

@@ -517,7 +517,7 @@ func (s *Service) ensureDefaultBotForUser(ctx context.Context, userID string) er
 	return nil
 }
 
-// Me returns the authenticated user's profile and current approval status.
+// Me returns the authenticated user's profile, approval status, and whether the active platform model supports vision.
 func (s *Service) Me(ctx context.Context, userID string) (protocol.MeResponse, error) {
 	u, err := s.store.GetUserByID(ctx, userID)
 	if err != nil {
@@ -526,7 +526,14 @@ func (s *Service) Me(ctx context.Context, userID string) (protocol.MeResponse, e
 		}
 		return protocol.MeResponse{}, err
 	}
-	return protocol.MeResponse{User: u.ToDTO()}, nil
+	supportsVision := false
+	if def, err := s.store.GetDefaultModel(ctx); err == nil && def != nil && def.IsEnabled {
+		supportsVision = def.SupportsVision
+	}
+	return protocol.MeResponse{
+		User:                      u.ToDTO(),
+		ActiveModelSupportsVision: supportsVision,
+	}, nil
 }
 
 // ResetPassword consumes a one-time admin-issued reset code, sets the new password,

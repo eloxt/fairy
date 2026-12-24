@@ -4,8 +4,12 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/eloxt/fairy/server/internal/admin"
+	"github.com/eloxt/fairy/server/internal/attachment"
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/bot"
 	"github.com/eloxt/fairy/server/internal/chat"
@@ -26,6 +30,7 @@ import (
 type Options struct {
 	LLMRouter           *llm.Router
 	ModelCatalog        *modelcatalog.Service
+	AttachmentStorage   attachment.AttachmentStorage
 	DiscoveryHTTPClient *http.Client
 	Logger              *slog.Logger
 	ShutdownCtx         context.Context
@@ -33,23 +38,25 @@ type Options struct {
 
 // App composes all domain services, HTTP/SSE handlers, and async worker for Fairy Server.
 type App struct {
-	Config       config.Config
-	Store        store.Store
-	Bus          realtime.RealtimeBus
-	Cache        realtime.StateCache
-	Router       *llm.Router
-	ModelCatalog *modelcatalog.Service
-	AuthSvc      *auth.Service
-	AdminSvc     *admin.Service
-	BotSvc       *bot.Service
-	UsageSvc     *usage.Service
-	MemorySvc    *memory.Service
-	Assembler    *chatctx.Assembler
-	ChatSvc      *chat.Service
-	SyncSvc      *syncsvc.Service
-	Worker       *worker.Worker
-	mux          *http.ServeMux
-	handler      http.Handler
+	Config            config.Config
+	Store             store.Store
+	Bus               realtime.RealtimeBus
+	Cache             realtime.StateCache
+	Router            *llm.Router
+	ModelCatalog      *modelcatalog.Service
+	AttachmentStorage attachment.AttachmentStorage
+	AttachmentSvc     *attachment.Service
+	AuthSvc           *auth.Service
+	AdminSvc          *admin.Service
+	BotSvc            *bot.Service
+	UsageSvc          *usage.Service
+	MemorySvc         *memory.Service
+	Assembler         *chatctx.Assembler
+	ChatSvc           *chat.Service
+	SyncSvc           *syncsvc.Service
+	Worker            *worker.Worker
+	mux               *http.ServeMux
+	handler           http.Handler
 }
 
 func New(cfg config.Config, st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache) *App {
@@ -72,8 +79,30 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		LoginRateLimitWindow: cfg.LoginRateLimitWindow,
 		TrustProxy:           cfg.TrustProxy,
 	})
+	attStorage := opts.AttachmentStorage
+	if attStorage == nil {
+		if dataDir := strings.TrimSpace(cfg.DataDir); dataDir != "" {
+			if fsStore, err := attachment.NewLocalFSStorage(filepath.Join(dataDir, "attachments")); err == nil {
+				attStorage = fsStore
+			} else {
+				logger := opts.Logger
+				if logger == nil {
+					logger = slog.Default()
+				}
+				logger.Warn("failed to initialize local attachment storage; falling back to memory storage", "data_dir", dataDir, "error", err)
+				attStorage = attachment.NewMemoryAttachmentStorage()
+			}
+		} else {
+			attStorage = attachment.NewMemoryAttachmentStorage()
+		}
+	}
+	attSvc := attachment.NewService(st, attStorage)
+
 	usageSvc := usage.NewService(st)
 	botSvc := bot.NewService(st, bus)
+	botSvc.SetOnAfterDeleteBot(func(ctx context.Context) {
+		_, _ = attSvc.FlushBlobGC(ctx, time.Now().UTC(), 100)
+	})
 	catalogSvc := opts.ModelCatalog
 	if catalogSvc == nil {
 		catalogSvc = modelcatalog.New(modelcatalog.Options{
@@ -95,10 +124,15 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	router.SetSecretKey(cfg.JWTSecret)
 	memSvc := memory.NewService(st, bus, router)
 	assembler := chatctx.NewAssembler(st, memSvc, router)
+	assembler.SetAttachmentStorage(attStorage)
 	chatSvc := chat.NewService(st, bus, cache, router, memSvc, usageSvc, assembler)
 	adminSvc.SetOnUserDisabled(chatSvc.CancelUserRuns)
 	syncService := syncsvc.NewService(st, bus)
 	bgWorker := worker.New(st, router, memSvc, usageSvc, opts.Logger)
+	bgWorker.SetAttachmentGC(func(ctx context.Context, now time.Time) error {
+		_, _, err := attSvc.RunGC(ctx, now)
+		return err
+	})
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -110,6 +144,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 
 	auth.NewHandler(authSvc).RegisterRoutes(mux)
 	bot.NewHandler(botSvc, authSvc).RegisterRoutes(mux)
+	attachment.NewHandler(attSvc, authSvc).RegisterRoutes(mux)
 	usage.NewHandler(usageSvc, authSvc).RegisterRoutes(mux)
 	admin.NewHandler(adminSvc, authSvc).RegisterRoutes(mux)
 	memory.NewHandler(memSvc, authSvc).RegisterRoutes(mux)
@@ -124,23 +159,25 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	handler := httpx.Recover(httpx.CORS(cfg.AllowOrigin, mux))
 
 	return &App{
-		Config:       cfg,
-		Store:        st,
-		Bus:          bus,
-		Cache:        cache,
-		Router:       router,
-		ModelCatalog: catalogSvc,
-		AuthSvc:      authSvc,
-		AdminSvc:     adminSvc,
-		BotSvc:       botSvc,
-		UsageSvc:     usageSvc,
-		MemorySvc:    memSvc,
-		Assembler:    assembler,
-		ChatSvc:      chatSvc,
-		SyncSvc:      syncService,
-		Worker:       bgWorker,
-		mux:          mux,
-		handler:      handler,
+		Config:            cfg,
+		Store:             st,
+		Bus:               bus,
+		Cache:             cache,
+		Router:            router,
+		ModelCatalog:      catalogSvc,
+		AttachmentStorage: attStorage,
+		AttachmentSvc:     attSvc,
+		AuthSvc:           authSvc,
+		AdminSvc:          adminSvc,
+		BotSvc:            botSvc,
+		UsageSvc:          usageSvc,
+		MemorySvc:         memSvc,
+		Assembler:         assembler,
+		ChatSvc:           chatSvc,
+		SyncSvc:           syncService,
+		Worker:            bgWorker,
+		mux:               mux,
+		handler:           handler,
 	}
 }
 

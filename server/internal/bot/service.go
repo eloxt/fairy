@@ -21,12 +21,17 @@ const (
 )
 
 type Service struct {
-	store store.Store
-	bus   realtime.RealtimeBus
+	store            store.Store
+	bus              realtime.RealtimeBus
+	onAfterDeleteBot func(context.Context)
 }
 
 func NewService(st store.Store, bus realtime.RealtimeBus) *Service {
 	return &Service{store: st, bus: bus}
+}
+
+func (s *Service) SetOnAfterDeleteBot(fn func(context.Context)) {
+	s.onAfterDeleteBot = fn
 }
 
 func (s *Service) ListEnabledModels(ctx context.Context) (protocol.ListModelsResponse, error) {
@@ -548,6 +553,10 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 	})
 	if err != nil {
 		return err
+	}
+
+	if s.onAfterDeleteBot != nil {
+		s.onAfterDeleteBot(context.Background())
 	}
 
 	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{

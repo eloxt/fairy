@@ -48,6 +48,7 @@ type ModelDTO struct {
 	DisplayName           string        `json:"display_name"`
 	SupportsTools         bool          `json:"supports_tools"`
 	SupportsCaching       bool          `json:"supports_caching"`
+	SupportsVision        bool          `json:"supports_vision"`
 	ContextWindow         int           `json:"context_window"`
 	MaxOutputTokens       int           `json:"max_output_tokens"`
 	PriceInputMicros      int64         `json:"price_input_micros"`
@@ -80,6 +81,7 @@ type CreateModelRequest struct {
 	DisplayName           string        `json:"display_name"`
 	SupportsTools         bool          `json:"supports_tools"`
 	SupportsCaching       bool          `json:"supports_caching"`
+	SupportsVision        bool          `json:"supports_vision"`
 	ContextWindow         int           `json:"context_window"`
 	MaxOutputTokens       int           `json:"max_output_tokens"`
 	PriceInputMicros      int64         `json:"price_input_micros"`
@@ -100,6 +102,7 @@ type UpdateModelRequest struct {
 	DisplayName           *string        `json:"display_name,omitempty"`
 	SupportsTools         *bool          `json:"supports_tools,omitempty"`
 	SupportsCaching       *bool          `json:"supports_caching,omitempty"`
+	SupportsVision        *bool          `json:"supports_vision,omitempty"`
 	ContextWindow         *int           `json:"context_window,omitempty"`
 	MaxOutputTokens       *int           `json:"max_output_tokens,omitempty"`
 	PriceInputMicros      *int64         `json:"price_input_micros,omitempty"`
@@ -152,6 +155,7 @@ type ModelCatalogLookupMatch struct {
 	PriceOutputMicros     int64  `json:"price_output_micros"`
 	SupportsTools         bool   `json:"supports_tools"`
 	SupportsCaching       bool   `json:"supports_caching"`
+	SupportsVision        bool   `json:"supports_vision"`
 }
 
 type LookupModelMetadataResponse struct {

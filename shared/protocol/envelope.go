@@ -19,6 +19,7 @@ const (
 	ErrEmailExists          ErrorCode = "ERR_EMAIL_EXISTS"
 	ErrInvalidResetCode     ErrorCode = "ERR_INVALID_RESET_CODE"
 	ErrModelDisabled        ErrorCode = "ERR_MODEL_DISABLED"
+	ErrVisionNotSupported   ErrorCode = "ERR_VISION_NOT_SUPPORTED"
 	ErrBotBusy              ErrorCode = "ERR_BOT_BUSY"
 	ErrMemoryBudgetExceeded ErrorCode = "ERR_MEMORY_BUDGET_EXCEEDED"
 )

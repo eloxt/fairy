@@ -509,6 +509,7 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 			DisplayName:           strings.TrimSpace(req.DisplayName),
 			SupportsTools:         req.SupportsTools,
 			SupportsCaching:       req.SupportsCaching,
+			SupportsVision:        req.SupportsVision,
 			ContextWindow:         ctxWindow,
 			MaxOutputTokens:       maxOutput,
 			PriceInputMicros:      req.PriceInputMicros,
@@ -592,6 +593,9 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 		}
 		if req.SupportsCaching != nil {
 			existing.SupportsCaching = *req.SupportsCaching
+		}
+		if req.SupportsVision != nil {
+			existing.SupportsVision = *req.SupportsVision
 		}
 		if req.ContextWindow != nil {
 			if *req.ContextWindow <= 0 {

@@ -468,14 +468,14 @@ func (s *PostgresStore) ConsumePasswordResetCode(ctx context.Context, userID, co
 	return rc, nil
 }
 
-const modelSelectCols = `id::text, provider, provider_model_id, base_url, api_key_ref, display_name, supports_tools, supports_caching, context_window, max_output_tokens, price_input_micros, price_cache_write_micros, price_cache_read_micros, price_output_micros, is_default, is_enabled, sort_order, created_at, updated_at`
+const modelSelectCols = `id::text, provider, provider_model_id, base_url, api_key_ref, display_name, supports_tools, supports_caching, supports_vision, context_window, max_output_tokens, price_input_micros, price_cache_write_micros, price_cache_read_micros, price_output_micros, is_default, is_enabled, sort_order, created_at, updated_at`
 
 func scanModel(row pgx.Row) (Model, error) {
 	var m Model
 	var provider string
 	err := row.Scan(
 		&m.ID, &provider, &m.ProviderModelID, &m.BaseURL, &m.APIKeyRef,
-		&m.DisplayName, &m.SupportsTools, &m.SupportsCaching,
+		&m.DisplayName, &m.SupportsTools, &m.SupportsCaching, &m.SupportsVision,
 		&m.ContextWindow, &m.MaxOutputTokens,
 		&m.PriceInputMicros, &m.PriceCacheWriteMicros, &m.PriceCacheReadMicros, &m.PriceOutputMicros,
 		&m.IsDefault, &m.IsEnabled, &m.SortOrder, &m.CreatedAt, &m.UpdatedAt,
@@ -526,14 +526,14 @@ func (s *PostgresStore) CreateModel(ctx context.Context, m Model) (Model, error)
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO models (
 			id, provider, provider_model_id, base_url, api_key_ref, display_name,
-			supports_tools, supports_caching, context_window, max_output_tokens,
+			supports_tools, supports_caching, supports_vision, context_window, max_output_tokens,
 			price_input_micros, price_cache_write_micros, price_cache_read_micros, price_output_micros,
 			is_default, is_enabled, sort_order
 		)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 		RETURNING `+modelSelectCols,
 		m.ID, string(m.Provider), m.ProviderModelID, m.BaseURL, m.APIKeyRef, m.DisplayName,
-		m.SupportsTools, m.SupportsCaching, m.ContextWindow, m.MaxOutputTokens,
+		m.SupportsTools, m.SupportsCaching, m.SupportsVision, m.ContextWindow, m.MaxOutputTokens,
 		m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros,
 		m.IsDefault, m.IsEnabled, m.SortOrder,
 	)
@@ -621,20 +621,21 @@ func (s *PostgresStore) UpdateModel(ctx context.Context, m Model) (Model, error)
 		    display_name = $6,
 		    supports_tools = $7,
 		    supports_caching = $8,
-		    context_window = $9,
-		    max_output_tokens = $10,
-		    price_input_micros = $11,
-		    price_cache_write_micros = $12,
-		    price_cache_read_micros = $13,
-		    price_output_micros = $14,
-		    is_default = $15,
-		    is_enabled = $16,
-		    sort_order = $17,
+		    supports_vision = $9,
+		    context_window = $10,
+		    max_output_tokens = $11,
+		    price_input_micros = $12,
+		    price_cache_write_micros = $13,
+		    price_cache_read_micros = $14,
+		    price_output_micros = $15,
+		    is_default = $16,
+		    is_enabled = $17,
+		    sort_order = $18,
 		    updated_at = now()
 		WHERE id = $1::uuid
 		RETURNING `+modelSelectCols,
 		m.ID, string(m.Provider), m.ProviderModelID, m.BaseURL, m.APIKeyRef, m.DisplayName,
-		m.SupportsTools, m.SupportsCaching, m.ContextWindow, m.MaxOutputTokens,
+		m.SupportsTools, m.SupportsCaching, m.SupportsVision, m.ContextWindow, m.MaxOutputTokens,
 		m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros,
 		m.IsDefault, m.IsEnabled, m.SortOrder,
 	)
@@ -930,6 +931,10 @@ func (s *PostgresStore) DeleteBotIsolated(ctx context.Context, userID, botID str
 			return err
 		}
 		if _, err := ptx.db.Exec(ctx, `DELETE FROM memory_blocklist WHERE user_id = $1::uuid AND bot_id IS NOT NULL AND bot_id = $2::uuid`, userID, botID); err != nil {
+			return err
+		}
+		// Collect all bot-scoped attachment storage keys for physical blob GC before deleting DB rows.
+		if err := ptx.enqueueAndDeleteBotAttachments(ctx, userID, botID); err != nil {
 			return err
 		}
 		_, err := ptx.db.Exec(ctx, `UPDATE bots SET deleted_at = now(), updated_at = now() WHERE id = $1::uuid AND user_id = $2::uuid`, botID, userID)

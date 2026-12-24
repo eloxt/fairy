@@ -39,6 +39,7 @@ type Config struct {
 	BootstrapAdminNickname string
 	AllowOrigin            string
 	TrustProxy             bool
+	DataDir                string
 	ModelsDevCatalogURL    string
 	ModelsDevCachePath     string
 }
@@ -61,6 +62,7 @@ func LoadFromEnv(modeOverride string) (Config, error) {
 		BootstrapAdminNickname: envString("FAIRY_BOOTSTRAP_ADMIN_NICKNAME", "Owner"),
 		AllowOrigin:            envString("FAIRY_ALLOW_ORIGIN", "*"),
 		TrustProxy:             envBool("FAIRY_TRUST_PROXY", false),
+		DataDir:                strings.TrimSpace(envString("FAIRY_DATA_DIR", "./data")),
 		ModelsDevCatalogURL:    strings.TrimSpace(envString("FAIRY_MODELS_DEV_URL", "https://models.dev/api.json")),
 		ModelsDevCachePath:     strings.TrimSpace(os.Getenv("FAIRY_MODELS_DEV_CACHE_PATH")),
 	}

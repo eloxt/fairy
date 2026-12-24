@@ -59,6 +59,8 @@ type memState struct {
 	topicSegments   map[string]TopicSegment
 	blocklist       map[string]MemoryBlocklistItem
 	jobs            map[string]BGJob
+	attachments     map[string]Attachment
+	blobGC          map[string]AttachmentBlobGC
 }
 
 func newMemState() *memState {
@@ -88,6 +90,8 @@ func newMemState() *memState {
 		topicSegments:   make(map[string]TopicSegment),
 		blocklist:       make(map[string]MemoryBlocklistItem),
 		jobs:            make(map[string]BGJob),
+		attachments:     make(map[string]Attachment),
+		blobGC:          make(map[string]AttachmentBlobGC),
 	}
 }
 
@@ -111,6 +115,8 @@ func (s *memState) clone() *memState {
 		topicSegments:   make(map[string]TopicSegment, len(s.topicSegments)),
 		blocklist:       make(map[string]MemoryBlocklistItem, len(s.blocklist)),
 		jobs:            make(map[string]BGJob, len(s.jobs)),
+		attachments:     make(map[string]Attachment, len(s.attachments)),
+		blobGC:          make(map[string]AttachmentBlobGC, len(s.blobGC)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -176,6 +182,12 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.jobs {
 		cp.jobs[k] = v
+	}
+	for k, v := range s.attachments {
+		cp.attachments[k] = cloneAttachment(v)
+	}
+	for k, v := range s.blobGC {
+		cp.blobGC[k] = v
 	}
 	return cp
 }
@@ -1011,6 +1023,22 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 		}
 	}
 	now := time.Now().UTC()
+	for id, att := range m.state.attachments {
+		if att.UserID == userID && att.BotID == botID {
+			for _, key := range att.AllStorageKeys() {
+				gcID := uuid.NewString()
+				m.state.blobGC[gcID] = AttachmentBlobGC{
+					ID:            gcID,
+					StorageDriver: att.StorageDriver,
+					StorageKey:    key,
+					DeleteAfter:   now,
+					Attempts:      0,
+					CreatedAt:     now,
+				}
+			}
+			delete(m.state.attachments, id)
+		}
+	}
 	b.DeletedAt = &now
 	b.UpdatedAt = now
 	m.state.bots[botID] = b

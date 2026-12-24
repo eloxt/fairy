@@ -17,17 +17,19 @@ import (
 )
 
 const (
-	DefaultPollInterval     = 500 * time.Millisecond
-	DefaultTTLSweepInterval = 1 * time.Hour
+	DefaultPollInterval         = 500 * time.Millisecond
+	DefaultTTLSweepInterval     = 1 * time.Hour
+	DefaultAttachmentGCInterval = 15 * time.Minute
 )
 
 // Worker executes asynchronous PostgreSQL SKIP LOCKED background jobs:
-// memory_extract, topic_compact, memory_embed, and ttl_sweep.
+// memory_extract, topic_compact, memory_embed, ttl_sweep, and attachment_gc.
 type Worker struct {
 	store        store.Store
 	router       *llm.Router
 	memSvc       *memory.Service
 	usageSvc     *usage.Service
+	attachmentGC func(context.Context, time.Time) error
 	logger       *slog.Logger
 	pollInterval time.Duration
 	nowFn        func() time.Time
@@ -52,6 +54,10 @@ func (w *Worker) SetNowFunc(fn func() time.Time) {
 	w.nowFn = fn
 }
 
+func (w *Worker) SetAttachmentGC(fn func(context.Context, time.Time) error) {
+	w.attachmentGC = fn
+}
+
 func (w *Worker) now() time.Time {
 	if w.nowFn != nil {
 		return w.nowFn().UTC()
@@ -67,9 +73,18 @@ func (w *Worker) Run(ctx context.Context) {
 	ttlTicker := time.NewTicker(DefaultTTLSweepInterval)
 	defer ttlTicker.Stop()
 
+	attGCTicker := time.NewTicker(DefaultAttachmentGCInterval)
+	defer attGCTicker.Stop()
+
 	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 		Kind:      store.JobKindTTLSweep,
 		DedupeKey: "ttl_sweep",
+		Payload:   json.RawMessage(`{}`),
+		RunAfter:  w.now(),
+	})
+	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindAttachmentGC,
+		DedupeKey: "attachment_gc",
 		Payload:   json.RawMessage(`{}`),
 		RunAfter:  w.now(),
 	})
@@ -82,6 +97,13 @@ func (w *Worker) Run(ctx context.Context) {
 			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 				Kind:      store.JobKindTTLSweep,
 				DedupeKey: "ttl_sweep",
+				Payload:   json.RawMessage(`{}`),
+				RunAfter:  w.now(),
+			})
+		case <-attGCTicker.C:
+			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+				Kind:      store.JobKindAttachmentGC,
+				DedupeKey: "attachment_gc",
 				Payload:   json.RawMessage(`{}`),
 				RunAfter:  w.now(),
 			})
@@ -125,6 +147,10 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 		execErr = w.handleMemoryEmbed(ctx, *job)
 	case store.JobKindTTLSweep:
 		_, execErr = w.store.SweepExpiredMemories(ctx, now)
+	case store.JobKindAttachmentGC:
+		if w.attachmentGC != nil {
+			execErr = w.attachmentGC(ctx, now)
+		}
 	default:
 		execErr = fmt.Errorf("unknown bg_job kind: %s", job.Kind)
 	}
@@ -210,6 +236,12 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		return nil
 	}
 
+	msgIDs := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		msgIDs = append(msgIDs, m.ID)
+	}
+	attMap, _ := w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
+
 	hasUserMsg := false
 	var maxSeq int64
 	var userPrompt strings.Builder
@@ -231,7 +263,25 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		if m.Role == protocol.MessageRoleUser {
 			hasUserMsg = true
 		}
-		userPrompt.WriteString(fmt.Sprintf("[id=%s role=%s] %s\n", m.ID, m.Role, m.Content))
+		// Security/cost boundary: only pass message text + concise summary_placeholder to memory extractor,
+		// never raw image bytes or full extracted document text.
+		lineContent := strings.TrimSpace(m.Content)
+		if atts := attMap[m.ID]; len(atts) > 0 {
+			placeholders := make([]string, 0, len(atts))
+			for _, att := range atts {
+				if strings.TrimSpace(att.SummaryPlaceholder) != "" {
+					placeholders = append(placeholders, att.SummaryPlaceholder)
+				}
+			}
+			if len(placeholders) > 0 {
+				if lineContent != "" {
+					lineContent += " " + strings.Join(placeholders, " ")
+				} else {
+					lineContent = strings.Join(placeholders, " ")
+				}
+			}
+		}
+		userPrompt.WriteString(fmt.Sprintf("[id=%s role=%s] %s\n", m.ID, m.Role, lineContent))
 	}
 	if !hasUserMsg {
 		return nil

@@ -40,13 +40,20 @@ type rawProvider struct {
 	Models map[string]rawModel `json:"models"`
 }
 
+type rawModalities struct {
+	Input  []string `json:"input"`
+	Output []string `json:"output"`
+}
+
 type rawModel struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Family   string    `json:"family"`
-	ToolCall bool      `json:"tool_call"`
-	Limit    rawLimit  `json:"limit"`
-	Cost     *rawCost  `json:"cost,omitempty"`
+	ID         string         `json:"id"`
+	Name       string         `json:"name"`
+	Family     string         `json:"family"`
+	ToolCall   bool           `json:"tool_call"`
+	Attachment bool           `json:"attachment"`
+	Modalities *rawModalities `json:"modalities,omitempty"`
+	Limit      rawLimit       `json:"limit"`
+	Cost       *rawCost       `json:"cost,omitempty"`
 }
 
 type rawLimit struct {
@@ -683,7 +690,20 @@ func entryToMatch(entry catalogEntry) *protocol.ModelCatalogLookupMatch {
 		PriceOutputMicros:     outMicros,
 		SupportsTools:         m.ToolCall,
 		SupportsCaching:       supportsCaching,
+		SupportsVision:        deriveSupportsVision(m),
 	}
+}
+
+func deriveSupportsVision(m rawModel) bool {
+	if m.Modalities != nil && len(m.Modalities.Input) > 0 {
+		for _, mod := range m.Modalities.Input {
+			if strings.EqualFold(strings.TrimSpace(mod), "image") {
+				return true
+			}
+		}
+		return false
+	}
+	return m.Attachment
 }
 
 func usdPerMillionToMicros(usdPerMillion float64) int64 {

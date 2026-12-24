@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -122,6 +123,37 @@ func buildGeminiContents(msgs []ChatMessage) []map[string]any {
 	for _, m := range msgs {
 		switch m.Role {
 		case RoleUser:
+			if len(m.Parts) > 0 {
+				added := false
+				for _, part := range m.Parts {
+					switch part.Type {
+					case ContentPartText:
+						if part.Text != "" {
+							appendUserPart(map[string]any{"text": part.Text})
+							added = true
+						}
+					case ContentPartImage:
+						if len(part.Data) == 0 {
+							continue
+						}
+						mt := strings.TrimSpace(part.MIMEType)
+						if mt == "" {
+							mt = "image/jpeg"
+						}
+						appendUserPart(map[string]any{
+							"inline_data": map[string]any{
+								"mime_type": mt,
+								"data":      base64.StdEncoding.EncodeToString(part.Data),
+							},
+						})
+						added = true
+					}
+				}
+				if !added && m.Content != "" {
+					appendUserPart(map[string]any{"text": m.Content})
+				}
+				continue
+			}
 			appendUserPart(map[string]any{"text": m.Content})
 		case RoleAssistant:
 			parts := make([]map[string]any, 0, len(m.ToolCalls)+1)

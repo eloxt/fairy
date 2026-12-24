@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -142,6 +143,47 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 	for _, m := range msgs {
 		switch m.Role {
 		case RoleUser:
+			if len(m.Parts) > 0 {
+				blocks := make([]map[string]any, 0, len(m.Parts))
+				for _, part := range m.Parts {
+					switch part.Type {
+					case ContentPartText:
+						if part.Text != "" {
+							blocks = append(blocks, map[string]any{"type": "text", "text": part.Text})
+						}
+					case ContentPartImage:
+						if len(part.Data) == 0 {
+							continue
+						}
+						mt := strings.TrimSpace(part.MIMEType)
+						if mt == "" {
+							mt = "image/jpeg"
+						}
+						blocks = append(blocks, map[string]any{
+							"type": "image",
+							"source": map[string]any{
+								"type":       "base64",
+								"media_type": mt,
+								"data":       base64.StdEncoding.EncodeToString(part.Data),
+							},
+						})
+					}
+				}
+				if len(blocks) == 0 && m.Content != "" {
+					blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
+				}
+				if len(out) > 0 && out[len(out)-1]["role"] == "user" {
+					for _, blk := range blocks {
+						appendUserBlock(blk)
+					}
+				} else if len(blocks) > 0 {
+					out = append(out, map[string]any{
+						"role":    "user",
+						"content": blocks,
+					})
+				}
+				continue
+			}
 			if len(out) > 0 && out[len(out)-1]["role"] == "user" {
 				if m.Content != "" {
 					appendUserBlock(map[string]any{"type": "text", "text": m.Content})

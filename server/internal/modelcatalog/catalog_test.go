@@ -342,3 +342,70 @@ func TestLookup_SingleflightSurvivesInitiatorContextCancel(t *testing.T) {
 		t.Fatalf("expected still 1 upstream request after cached lookup, got %d", got)
 	}
 }
+
+func TestLookup_SupportsVisionDerivation(t *testing.T) {
+	const visionCatalogJSON = `{
+	  "anthropic": {
+	    "id": "anthropic",
+	    "name": "Anthropic",
+	    "models": {
+	      "claude-vision": {
+	        "id": "claude-vision",
+	        "name": "Claude Vision",
+	        "tool_call": true,
+	        "attachment": false,
+	        "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] },
+	        "limit": { "context": 200000, "output": 8192 }
+	      },
+	      "claude-text-only": {
+	        "id": "claude-text-only",
+	        "name": "Claude Text Only",
+	        "tool_call": true,
+	        "attachment": true,
+	        "modalities": { "input": ["text"], "output": ["text"] },
+	        "limit": { "context": 200000, "output": 8192 }
+	      },
+	      "claude-legacy-attachment": {
+	        "id": "claude-legacy-attachment",
+	        "name": "Claude Legacy Attachment",
+	        "tool_call": true,
+	        "attachment": true,
+	        "limit": { "context": 200000, "output": 8192 }
+	      },
+	      "claude-legacy-none": {
+	        "id": "claude-legacy-none",
+	        "name": "Claude Legacy None",
+	        "tool_call": true,
+	        "limit": { "context": 200000, "output": 8192 }
+	      }
+	    }
+	  }
+	}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(visionCatalogJSON))
+	}))
+	defer srv.Close()
+
+	svc := New(Options{URL: srv.URL, HTTPClient: srv.Client(), TTL: time.Hour})
+	ctx := context.Background()
+
+	cases := []struct {
+		modelID string
+		want    bool
+	}{
+		{"claude-vision", true},
+		{"claude-text-only", false},
+		{"claude-legacy-attachment", true},
+		{"claude-legacy-none", false},
+	}
+	for _, tc := range cases {
+		res := svc.Lookup(ctx, protocol.ProviderAnthropic, tc.modelID)
+		if !res.Found || res.Match == nil {
+			t.Fatalf("model %s not found: %+v", tc.modelID, res)
+		}
+		if res.Match.SupportsVision != tc.want {
+			t.Fatalf("model %s SupportsVision = %v, want %v", tc.modelID, res.Match.SupportsVision, tc.want)
+		}
+	}
+}

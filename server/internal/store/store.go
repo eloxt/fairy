@@ -96,6 +96,7 @@ type Model struct {
 	DisplayName           string
 	SupportsTools         bool
 	SupportsCaching       bool
+	SupportsVision        bool
 	ContextWindow         int
 	MaxOutputTokens       int
 	PriceInputMicros      int64
@@ -117,6 +118,7 @@ func (m Model) ToDTO() protocol.ModelDTO {
 		DisplayName:           m.DisplayName,
 		SupportsTools:         m.SupportsTools,
 		SupportsCaching:       m.SupportsCaching,
+		SupportsVision:        m.SupportsVision,
 		ContextWindow:         m.ContextWindow,
 		MaxOutputTokens:       m.MaxOutputTokens,
 		PriceInputMicros:      m.PriceInputMicros,
@@ -402,4 +404,17 @@ type Store interface {
 	CompleteJob(ctx context.Context, jobID string) error
 	FailJob(ctx context.Context, jobID string, errMsg string, retryAfter *time.Time) error
 	ListJobs(ctx context.Context, statusFilter BGJobStatus) ([]BGJob, error)
+
+	// Attachments & physical blob GC (V2.1)
+	CreateAttachment(ctx context.Context, att Attachment) (Attachment, error)
+	GetAttachmentByID(ctx context.Context, userID, attachmentID string) (Attachment, error)
+	ListAttachmentsByIDs(ctx context.Context, userID string, ids []string) ([]Attachment, error)
+	ListAttachmentsByMessageIDs(ctx context.Context, userID string, messageIDs []string) (map[string][]Attachment, error)
+	BindAttachmentsToMessage(ctx context.Context, userID, botID, messageID string, attachmentIDs []string) ([]Attachment, error)
+	DeletePendingAttachment(ctx context.Context, userID, attachmentID string) (Attachment, error)
+	SweepExpiredPendingAttachments(ctx context.Context, now time.Time, limit int) (int, error)
+	EnqueueAttachmentBlobGC(ctx context.Context, items []AttachmentBlobGC) error
+	ListDueAttachmentBlobGC(ctx context.Context, now time.Time, limit int) ([]AttachmentBlobGC, error)
+	DeleteAttachmentBlobGC(ctx context.Context, id string) error
+	MarkAttachmentBlobGCAttempt(ctx context.Context, id string, nextDeleteAfter time.Time) error
 }

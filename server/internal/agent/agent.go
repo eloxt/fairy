@@ -383,7 +383,20 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 func estimateRequestInputTokens(systemPrefix string, messages []llm.ChatMessage) int64 {
 	total := int64(store.EstimateTokens(systemPrefix))
 	for _, m := range messages {
-		if m.Content != "" {
+		if len(m.Parts) > 0 {
+			for _, p := range m.Parts {
+				switch p.Type {
+				case llm.ContentPartText:
+					if p.Text != "" {
+						total += int64(store.EstimateTokens(p.Text))
+					}
+				case llm.ContentPartImage:
+					if len(p.Data) > 0 {
+						total += 1200
+					}
+				}
+			}
+		} else if m.Content != "" {
 			total += int64(store.EstimateTokens(m.Content))
 		}
 		for _, tc := range m.ToolCalls {
