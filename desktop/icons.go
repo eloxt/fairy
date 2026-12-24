@@ -131,8 +131,13 @@ var (
 	svgBrandStar = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.5c1.1 4.1 4.4 7.4 8.5 8.5-4.1 1.1-7.4 4.4-8.5 8.5-1.1-4.1-4.4-7.4-8.5-8.5 4.1-1.1 7.4-4.4 8.5-8.5Z"/></svg>`))
 	svgEye       = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`))
 	svgEyeOff    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>`))
-	svgImageFile = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`))
-	svgFileDoc   = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>`))
+	svgImageFile      = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`))
+	svgFileDoc        = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>`))
+	svgLink           = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`))
+	svgGoogleCalendar = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2" ry="2"/><line x1="16" x2="16" y1="2" y2="6"/><line x1="8" x2="8" y1="2" y2="6"/><line x1="3" x2="21" y1="10" y2="10"/><path d="M8 14h.01"/><path d="M12 14h.01"/><path d="M16 14h.01"/><path d="M8 18h.01"/><path d="M12 18h.01"/></svg>`))
+	svgGmail          = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>`))
+	svgNotion         = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="3"/><path d="M8 16V8l8 8V8"/></svg>`))
+	svgGitHub         = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 17c0-1.5.5-2.5 1.5-3-2-.3-3.5-1.2-3.5-3.3 0-.8.3-1.5.8-2-.1-.3-.3-1.1.1-2.2 0 0 .7-.2 2.1.8.6-.2 1.3-.3 2-.3s1.4.1 2 .3c1.4-1 2.1-.8 2.1-.8.4 1.1.2 1.9.1 2.2.5.5.8 1.2.8 2 0 2.1-1.5 3-3.5 3.3 1 .5 1.5 1.5 1.5 3"/></svg>`))
 
 	// V4.4 Style B: 16 pure-path scene-symbol Bot avatars embedded from desktop/assets/avatars/*.svg.
 	botAvatarIconPresets = []botAvatarIconPreset{
@@ -294,6 +299,51 @@ func renderRailIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.
 		Children(func() {
 			renderIcon(sh, sfName, fallback, iconSize, s.Palette.TextMuted)
 		})
+}
+
+// renderConnectorServiceIcon renders a clean recognizable vector badge for curated OAuth services & remote MCPs.
+func renderConnectorServiceIcon(sourceOrProvider string, boxSize float32) ui.Element {
+	svg := svgLink
+	fg := s.LightDark(s.Hex("#169A56"), s.Hex("#34D399"))
+	bg := s.LightDark(s.RGBA(22, 154, 86, 0.11), s.RGBA(52, 211, 153, 0.16))
+
+	switch sourceOrProvider {
+	case "oauth:google_calendar", "google_calendar", "google":
+		svg = svgGoogleCalendar
+		fg = s.LightDark(s.Hex("#1D84FF"), s.Hex("#60A5FA"))
+		bg = s.LightDark(s.RGBA(29, 132, 255, 0.11), s.RGBA(96, 165, 250, 0.16))
+	case "oauth:google_gmail", "google_gmail":
+		svg = svgGmail
+		fg = s.LightDark(s.Hex("#DC2626"), s.Hex("#F87171"))
+		bg = s.LightDark(s.RGBA(220, 38, 38, 0.10), s.RGBA(248, 113, 113, 0.16))
+	case "oauth:notion", "notion":
+		svg = svgNotion
+		fg = s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F5"))
+		bg = s.LightDark(s.RGBA(23, 23, 23, 0.08), s.RGBA(242, 242, 245, 0.12))
+	case "oauth:github", "github":
+		svg = svgGitHub
+		fg = s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F5"))
+		bg = s.LightDark(s.RGBA(23, 23, 23, 0.08), s.RGBA(242, 242, 245, 0.12))
+	}
+
+	iconSize := boxSize * 0.56
+	if iconSize < 12 {
+		iconSize = 12
+	}
+	radius := boxSize * 0.28
+	if radius < 6 {
+		radius = 6
+	}
+	return ui.Box().Style(
+		s.Size(boxSize),
+		s.Radius(radius),
+		s.Background(bg),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Icon(svg).Style(s.Size(iconSize), s.TextColor(fg), s.NoShrink(true))
+	})
 }
 
 // renderBrandBadge renders the V4.1 crisp circular Fairy 4-point star emblem.

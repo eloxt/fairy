@@ -83,6 +83,10 @@ func renderAdminViewBody(sh *ShellUI) {
 					renderNavSidebarItem(sh, "模型", active == AdminTabModels, 0, func() {
 						sh.AdminTab.Set(AdminTabModels)
 					})
+					renderNavSidebarItem(sh, "连接", active == AdminTabConnections, 0, func() {
+						sh.AdminTab.Set(AdminTabConnections)
+						go func() { _ = sh.App.LoadAdminConnections(context.Background()) }()
+					})
 					renderNavSidebarItem(sh, "用户", active == AdminTabUsers, pending, func() {
 						sh.AdminTab.Set(AdminTabUsers)
 					})
@@ -105,7 +109,7 @@ func renderAdminViewBody(sh *ShellUI) {
 						s.AlignSelf(s.Center),
 						s.Dynamic(func() s.Attr {
 							tab := sh.AdminTab.Get()
-							if tab == AdminTabUsers || tab == AdminTabUsage {
+							if tab == AdminTabConnections || tab == AdminTabUsers || tab == AdminTabUsage {
 								return s.MaxWidth(840)
 							}
 							return s.MaxWidth(720)
@@ -113,6 +117,8 @@ func renderAdminViewBody(sh *ShellUI) {
 					).Children(func() {
 						ui.Dynamic(func() {
 							switch sh.AdminTab.Get() {
+							case AdminTabConnections:
+								renderAdminConnectionsTab(sh)
 							case AdminTabUsers:
 								renderAdminUsersTab(sh)
 							case AdminTabSystem:

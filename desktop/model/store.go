@@ -286,6 +286,18 @@ func (s *LocalStore) migrate() error {
 			updated_at INTEGER NOT NULL,
 			PRIMARY KEY (user_id, bot_id)
 		);`,
+		`CREATE TABLE IF NOT EXISTS cached_connections (
+			user_id TEXT PRIMARY KEY,
+			payload TEXT NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS cached_bot_connectors (
+			user_id TEXT NOT NULL,
+			bot_id TEXT NOT NULL,
+			payload TEXT NOT NULL,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, bot_id)
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -905,6 +917,9 @@ func (s *LocalStore) DeleteBot(userID, botID string) error {
 	if _, err := tx.Exec(`DELETE FROM cached_attachment_thumbs WHERE user_id = ? AND bot_id = ?`, userID, botID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM cached_bot_connectors WHERE user_id = ? AND bot_id = ?`, userID, botID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -1212,6 +1227,76 @@ func (s *LocalStore) LoadDraft(userID, botID string) (LocalDraft, error) {
 	return d, nil
 }
 
+func (s *LocalStore) SaveConnectionsOverview(userID string, ov protocol.ConnectionsOverviewResponse) error {
+	if strings.TrimSpace(userID) == "" {
+		return nil
+	}
+	raw, err := json.Marshal(ov)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO cached_connections(user_id, payload, updated_at) VALUES(?, ?, ?)
+		 ON CONFLICT(user_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
+		userID, string(raw), time.Now().UTC().Unix(),
+	)
+	return err
+}
+
+func (s *LocalStore) LoadConnectionsOverview(userID string) (*protocol.ConnectionsOverviewResponse, error) {
+	if strings.TrimSpace(userID) == "" {
+		return nil, nil
+	}
+	var raw string
+	err := s.db.QueryRow(`SELECT payload FROM cached_connections WHERE user_id = ?`, userID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ov protocol.ConnectionsOverviewResponse
+	if err := json.Unmarshal([]byte(raw), &ov); err != nil {
+		return nil, err
+	}
+	return &ov, nil
+}
+
+func (s *LocalStore) SaveBotConnectors(userID, botID string, items []protocol.BotConnectorItemDTO) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(botID) == "" {
+		return nil
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO cached_bot_connectors(user_id, bot_id, payload, updated_at) VALUES(?, ?, ?, ?)
+		 ON CONFLICT(user_id, bot_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
+		userID, botID, string(raw), time.Now().UTC().Unix(),
+	)
+	return err
+}
+
+func (s *LocalStore) LoadBotConnectors(userID, botID string) ([]protocol.BotConnectorItemDTO, error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(botID) == "" {
+		return nil, nil
+	}
+	var raw string
+	err := s.db.QueryRow(`SELECT payload FROM cached_bot_connectors WHERE user_id = ? AND bot_id = ?`, userID, botID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var items []protocol.BotConnectorItemDTO
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 // ClearUserData wipes cached data for a specific user (e.g. on account revocation/disable).
 func (s *LocalStore) ClearUserData(userID string) error {
 	if strings.TrimSpace(userID) == "" {
@@ -1222,7 +1307,7 @@ func (s *LocalStore) ClearUserData(userID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "sync_cursors", "drafts"} {
+	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "cached_connections", "cached_bot_connectors", "sync_cursors", "drafts"} {
 		if _, err := tx.Exec(`DELETE FROM `+tbl+` WHERE user_id = ?`, userID); err != nil {
 			return err
 		}

@@ -31,9 +31,17 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	if prevUserID != "" && prevUserID != boot.User.ID {
 		s.mu.Lock()
 		s.clearAttachmentCachesLocked()
+		s.clearConnectionsCacheLocked()
 		s.mu.Unlock()
 		s.removeAttachmentDiskCache(prevUserID, "")
 		s.bumpAttachmentThumbVersion()
+		s.dispatch(func() {
+			s.ConnectionsOverview.Set(nil)
+			s.ApprovalBusyIDs.Set(map[string]bool{})
+			s.AdminOAuthApps.Set(nil)
+			s.AdminMCPServers.Set(nil)
+			s.AdminPersonalMCPPolicy.Set(nil)
+		})
 	}
 	s.setCachedUserID(boot.User.ID)
 	if s.Store != nil {
@@ -98,6 +106,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	s.syncUserAvatarAsync(boot.User)
 
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
+	_, _ = s.LoadConnectionsOverview(ctx)
 	if selectedID != "" {
 		_ = s.SelectBot(ctx, selectedID)
 	}
@@ -235,6 +244,21 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 				s.CurrentUser.Set(&cp)
 			})
 			s.syncUserAvatarAsync(u)
+		}
+
+	case protocol.SyncEntityConnection:
+		s.mu.RLock()
+		bgCtx := s.bgCtx
+		s.mu.RUnlock()
+		go func() {
+			_, _ = s.LoadConnectionsOverview(bgCtx)
+			s.refreshOpenBotConnectorsAsync()
+		}()
+
+	case protocol.SyncEntityApproval:
+		var ap protocol.ToolApprovalDTO
+		if json.Unmarshal(raw, &ap) == nil && ap.ID != "" {
+			s.UpsertApprovalLocal(ap.BotID, ap.MessageID, ap)
 		}
 	}
 }
@@ -469,6 +493,27 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 				s.CurrentUser.Set(&cp)
 			})
 			s.syncUserAvatarAsync(u)
+		}
+
+	case protocol.UserEventConnectionUpdated:
+		var data protocol.ConnectionUpdatedEventData
+		_ = json.Unmarshal(rawData, &data)
+		s.mu.RLock()
+		bgCtx := s.bgCtx
+		s.mu.RUnlock()
+		go func() {
+			_, _ = s.LoadConnectionsOverview(bgCtx)
+			if data.BotID != "" {
+				_, _ = s.LoadBotConnectors(bgCtx, data.BotID)
+			} else {
+				s.refreshOpenBotConnectorsAsync()
+			}
+		}()
+
+	case protocol.UserEventApprovalUpdated:
+		var data protocol.ApprovalUpdatedEventData
+		if json.Unmarshal(rawData, &data) == nil && data.Approval.ID != "" {
+			s.UpsertApprovalLocal(data.BotID, data.MessageID, data.Approval)
 		}
 	}
 }

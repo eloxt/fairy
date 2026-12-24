@@ -25,17 +25,19 @@ const (
 )
 
 const (
-	SettingsTabAccount = 0
-	SettingsTabGeneral = 1
-	SettingsTabProfile = 2
-	SettingsTabUsage   = 3
+	SettingsTabAccount     = 0
+	SettingsTabConnections = 1
+	SettingsTabGeneral     = 2
+	SettingsTabProfile     = 3
+	SettingsTabUsage       = 4
 )
 
 const (
-	AdminTabModels = 0
-	AdminTabUsers  = 1
-	AdminTabSystem = 2
-	AdminTabUsage  = 3
+	AdminTabModels      = 0
+	AdminTabConnections = 1
+	AdminTabUsers       = 2
+	AdminTabSystem      = 3
+	AdminTabUsage       = 4
 )
 
 const (
@@ -110,6 +112,7 @@ type ShellUI struct {
 	PickAttachmentFiles func() ([]string, error)
 	SaveAttachmentFile  func(defaultName string) (string, error)
 	OpenLocalFile       func(path string) error
+	OpenExternalURL     func(rawURL string) error
 	ReadClipboardFiles  func() ([]string, error)
 	ReadClipboardImage  func() []byte
 
@@ -163,6 +166,7 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		PickAttachmentFiles:      defaultPickAttachmentFiles,
 		SaveAttachmentFile:       defaultSaveAttachmentFile,
 		OpenLocalFile:            defaultOpenLocalFile,
+		OpenExternalURL:          defaultOpenExternalURL,
 		ReadClipboardFiles:       defaultReadClipboardFiles,
 		ReadClipboardImage:       defaultReadClipboardImage,
 		MainLightbox:             newLightboxState(),
@@ -569,6 +573,22 @@ func emeraldBadgeTextColor() s.Color {
 	return s.LightDark(s.Hex("#15803D"), s.Hex("#34D399"))
 }
 
+func reauthBadgeBgColor() s.Color {
+	return s.LightDark(s.RGBA(217, 119, 6, 0.12), s.RGBA(251, 191, 36, 0.16))
+}
+
+func reauthBadgeTextColor() s.Color {
+	return s.LightDark(s.Hex("#B45309"), s.Hex("#FBBF24"))
+}
+
+func mutedBadgeBgColor() s.Color {
+	return s.LightDark(s.RGBA(15, 23, 42, 0.065), s.RGBA(255, 255, 255, 0.085))
+}
+
+func mutedBadgeTextColor() s.Color {
+	return s.LightDark(s.Hex("#525660"), s.Hex("#A5A7B4"))
+}
+
 func tnumAttr() s.Attr {
 	return s.FontFeatures("tnum")
 }
@@ -954,6 +974,45 @@ func dangerSoftBtn(sh *ShellUI, label string, onClick func()) ui.Element {
 		Children(func() {
 			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 		})
+}
+
+func dangerSolidBtn(sh *ShellUI, label string, disabled any, onClick func()) ui.Element {
+	btn := ui.ButtonBase().
+		Label(label).
+		Style(
+			s.Padding(6.5, 15),
+			s.Radius(sh.PillRadius()),
+			s.Background(s.LightDark(s.Hex("#E53945"), s.Hex("#DC2626"))),
+			s.Hover(s.Opacity(0.88)),
+			s.Pressed(s.Scale(0.96)),
+			s.Disabled(s.Opacity(0.35)),
+			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+		).
+		OnClick(onClick).
+		Children(func() {
+			ui.Text(label).Style(
+				s.FontSize(12.5),
+				s.FontWeight(s.Medium),
+				s.TextColor(s.Hex("#FFFFFF")),
+			)
+		})
+	switch d := disabled.(type) {
+	case *ui.Signal[bool]:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case *ui.Memo[bool]:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case func() bool:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case bool:
+		btn.Disabled(d)
+	}
+	return btn
 }
 
 // dialogFooter orders action buttons per platform convention:

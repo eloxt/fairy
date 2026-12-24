@@ -72,6 +72,7 @@ func renderRootView(sh *ShellUI) {
 		sh.ActiveRoute.Set(RouteSettings)
 		go func() {
 			_ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
+			_, _ = sh.App.LoadConnectionsOverview(context.Background())
 			_ = sh.App.LoadMyUsage(context.Background())
 		}()
 	})

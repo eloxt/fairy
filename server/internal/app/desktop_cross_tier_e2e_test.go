@@ -3,19 +3,23 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"image"
 	"image/color"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/server/internal/connector"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -1009,5 +1013,318 @@ func TestCrossTierV21_MultimodalAttachmentsE2E(t *testing.T) {
 	}
 	if _, _, _, _, err := owner.Client.GetAttachmentContent(ctx, imgAtt.ID, ""); err == nil {
 		t.Fatalf("expected deleted bot's attachment to return 404 from server")
+	}
+}
+
+// TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals verifies the full V2.2
+// cross-tier contract between desktop/model (Client + AppState + SQLite + SSE) and the real
+// Fairy server:
+//  1. Admin configures Google OAuth App + Shared Remote MCP & discovers tools.
+//  2. User starts OAuth (with strict URL validation), completes cloud callback, and receives
+//     live SSE connection_updated refresh across two desktop clients.
+//  3. Per-bot source-level toggle disables Google Calendar independently while keeping Gmail enabled.
+//  4. Read-only MCP tool executes silently without approval; write tool lands a pending approval
+//     card and unlocks single-flight so the user can send Turn 2 immediately.
+//  5. PM Rule (a): Approving the old Turn 1 card while Turn 2 is actively streaming executes the
+//     write once, syncs the card to succeeded across clients, and never interrupts Turn 2's stream.
+//  6. Logout wipes connection caches in memory and SQLite cleanly.
+func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T) {
+	up := newV22MockUpstream(t)
+	fp := llm.NewFakeProvider()
+	env, _, defaultBot := newV22TestEnv(t, fp, up, &connector.MCPSafetyOverride{
+		AllowInsecureHTTP:         true,
+		AllowPrivateForTests:      true,
+		ForceBlockPrivatePersonal: true,
+	})
+	ctx := context.Background()
+
+	var sawCalDisabledGmailEnabled atomic.Bool
+	turn2Streaming := make(chan struct{})
+	releaseTurn2 := make(chan struct{})
+	var turn2Once sync.Once
+
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, callIdx int) llm.FakeStreamStep {
+		switch callIdx {
+		case 0:
+			hasCal, hasGmail, hasKBSearch := false, false, false
+			for _, td := range req.Tools {
+				if strings.HasPrefix(td.Name, "google_calendar_") {
+					hasCal = true
+				}
+				if strings.HasPrefix(td.Name, "gmail_") {
+					hasGmail = true
+				}
+				if strings.HasSuffix(td.Name, "_kb_search") {
+					hasKBSearch = true
+				}
+			}
+			if !hasCal && hasGmail && hasKBSearch {
+				sawCalDisabledGmailEnabled.Store(true)
+			}
+			// Find the exact namespaced kb_search tool name.
+			var kbToolName string
+			for _, td := range req.Tools {
+				if strings.HasSuffix(td.Name, "_kb_search") {
+					kbToolName = td.Name
+					break
+				}
+			}
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "call_kb_read",
+					Name:      kbToolName,
+					Arguments: json.RawMessage(`{"q":"Q4 周报模板"}`),
+				}},
+			}
+		case 1:
+			// After silent read-only tool, trigger Gmail write tool requiring approval.
+			return llm.FakeStreamStep{
+				Chunks: []string{"已查阅知识库，准备为你发送邮件："},
+				ToolCalls: []llm.ToolCall{{
+					ID:        "call_gmail_write",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"lead@example.com","subject":"Q4 进展","body":"一切正常推进中"}`),
+				}},
+			}
+		case 2:
+			// Turn 2: blocks mid-stream until Turn 1's approval card is approved concurrently!
+			turn2Once.Do(func() { close(turn2Streaming) })
+			<-releaseTurn2
+			return llm.FakeStreamStep{
+				Chunks: []string{"第二轮对话正常完成，未被旧卡片打断。"},
+				Usage:  llm.TokenUsage{InputTokens: 20, OutputTokens: 12},
+			}
+		default:
+			return llm.FakeStreamStep{
+				Chunks: []string{"后续回复完成。"},
+				Usage:  llm.TokenUsage{InputTokens: 10, OutputTokens: 8},
+			}
+		}
+	}
+
+	var uiMu sync.Mutex
+	serializedDispatch := func(fn func()) {
+		uiMu.Lock()
+		defer uiMu.Unlock()
+		fn()
+	}
+
+	owner := newDesktopStateForServer(t, env.server.URL, "desktop-v22-owner")
+	secondClient := newDesktopStateForServer(t, env.server.URL, "desktop-v22-second")
+	owner.SetDispatch(serializedDispatch)
+	secondClient.SetDispatch(serializedDispatch)
+
+	if err := owner.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if err := secondClient.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("secondClient.Login: %v", err)
+	}
+	owner.StartRealtimeLoopIfReady()
+	secondClient.StartRealtimeLoopIfReady()
+
+	if err := owner.SelectBot(ctx, defaultBot.ID); err != nil {
+		t.Fatalf("owner.SelectBot: %v", err)
+	}
+	if err := secondClient.SelectBot(ctx, defaultBot.ID); err != nil {
+		t.Fatalf("secondClient.SelectBot: %v", err)
+	}
+
+	// 1. Admin configures Google OAuth App + Shared Remote MCP and tests discovery
+	if _, err := owner.AdminUpsertOAuthApp(ctx, protocol.OAuthProviderGoogle, protocol.UpsertOAuthAppRequest{
+		ClientID:     "google-e2e-cid",
+		ClientSecret: "google-e2e-secret",
+		IsEnabled:    true,
+	}); err != nil {
+		t.Fatalf("AdminUpsertOAuthApp: %v", err)
+	}
+	sharedSrv, err := owner.AdminCreateMCPServer(ctx, protocol.CreateMCPServerRequest{
+		Name:          "公司知识库",
+		Description:   "检索内部文档",
+		EndpointURL:   up.server.URL + "/mcp",
+		Transport:     protocol.MCPTransportStreamableHTTP,
+		AuthType:      protocol.MCPAuthNone,
+		ForceReadOnly: false,
+	})
+	if err != nil {
+		t.Fatalf("AdminCreateMCPServer: %v", err)
+	}
+	testResp, err := owner.AdminTestMCPServer(ctx, sharedSrv.ID)
+	if err != nil || !testResp.OK || testResp.ToolCount != 2 {
+		t.Fatalf("AdminTestMCPServer failed: resp=%+v err=%v", testResp, err)
+	}
+
+	// 2. Start OAuth (validates authorize URL) & complete cloud callback -> SSE refreshes both clients
+	startResp, err := owner.StartOAuthConnection(ctx, protocol.ConnectorGoogleAll)
+	if err != nil {
+		t.Fatalf("StartOAuthConnection(google_all): %v", err)
+	}
+	authU, err := url.Parse(startResp.AuthorizeURL)
+	if err != nil || authU.Query().Get("state") == "" {
+		t.Fatalf("unexpected authorize URL: %q err=%v", startResp.AuthorizeURL, err)
+	}
+	cbResp, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=e2e-code&state=" + url.QueryEscape(authU.Query().Get("state")))
+	if err != nil {
+		t.Fatalf("oauth callback get: %v", err)
+	}
+	_ = cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("oauth callback status=%d", cbResp.StatusCode)
+	}
+
+	// Wait for SSE connection_updated refresh on both owner and secondClient
+	waitConnected := func(st *model.AppState, name string) {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			ov := st.CachedConnectionsOverview()
+			if ov != nil {
+				calOK, gmailOK := false, false
+				for _, c := range ov.OAuthConnectors {
+					if c.ConnectorKey == protocol.ConnectorGoogleCalendar && c.Status == protocol.OAuthStatusConnected {
+						calOK = true
+					}
+					if c.ConnectorKey == protocol.ConnectorGoogleGmail && c.Status == protocol.OAuthStatusConnected {
+						gmailOK = true
+					}
+				}
+				if calOK && gmailOK && len(ov.SharedMCPServers) == 1 {
+					return
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("%s did not receive SSE connections refresh in time: %+v", name, st.CachedConnectionsOverview())
+	}
+	waitConnected(owner, "owner")
+	waitConnected(secondClient, "secondClient")
+
+	// 3. Per-bot source-level toggle: disable ONLY Google Calendar, keep Gmail & Shared MCP enabled
+	botConns, err := owner.LoadBotConnectors(ctx, defaultBot.ID)
+	if err != nil || len(botConns) != 3 {
+		t.Fatalf("expected 3 independent bot connectors (Calendar, Gmail, Shared MCP), got %+v err=%v", botConns, err)
+	}
+	updatedConns, err := owner.UpdateBotConnector(ctx, defaultBot.ID, "oauth:google_calendar", false)
+	if err != nil {
+		t.Fatalf("UpdateBotConnector disable calendar: %v", err)
+	}
+	for _, c := range updatedConns {
+		if c.SourceKey == "oauth:google_calendar" && c.IsEnabled {
+			t.Fatalf("expected google_calendar disabled")
+		}
+		if c.SourceKey == "oauth:google_gmail" && !c.IsEnabled {
+			t.Fatalf("expected google_gmail to stay independently enabled")
+		}
+	}
+
+	// 4. Turn 1: Silent read-only MCP tool -> Gmail write tool lands pending approval card & unlocks single-flight
+	if _, err := owner.SendMessage(ctx, defaultBot.ID, "查一下知识库然后帮我发邮件给主管", nil); err != nil {
+		t.Fatalf("Turn 1 SendMessage: %v", err)
+	}
+	var pendingCard *protocol.ToolApprovalDTO
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var isStreaming bool
+		var msgs []protocol.MessageDTO
+		owner.RunOnUI(func() {
+			isStreaming = owner.StreamingBotIDs.Peek()[defaultBot.ID]
+			msgs = append([]protocol.MessageDTO(nil), owner.Messages.Peek()...)
+		})
+		for _, m := range msgs {
+			for i := range m.Approvals {
+				if m.Approvals[i].Status == protocol.ToolApprovalPending {
+					cp := m.Approvals[i]
+					pendingCard = &cp
+				}
+			}
+		}
+		if pendingCard != nil && owner.ActiveRunForBot(defaultBot.ID) == nil && !isStreaming {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if pendingCard == nil {
+		t.Fatalf("expected pending Gmail approval card after Turn 1")
+	}
+	if !sawCalDisabledGmailEnabled.Load() {
+		t.Fatalf("expected LLM tools to exclude disabled Google Calendar while including Gmail and Shared MCP kb_search")
+	}
+
+	// 5. Turn 2 (PM Rule (a) non-blocking): send Turn 2 while Turn 1 card is still pending;
+	// approve Turn 1 card WHILE Turn 2 is actively streaming!
+	if _, err := owner.SendMessage(ctx, defaultBot.ID, "顺便问一下今天天气怎么样", nil); err != nil {
+		t.Fatalf("Turn 2 SendMessage while Turn 1 card pending: %v", err)
+	}
+	select {
+	case <-turn2Streaming:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("Turn 2 did not start streaming")
+	}
+
+	// Approve Turn 1 card mid-stream!
+	approveResp, err := owner.ApproveToolApproval(ctx, *pendingCard)
+	if err != nil {
+		t.Fatalf("ApproveToolApproval mid-stream: %v", err)
+	}
+	if approveResp.Approval.Status != protocol.ToolApprovalSucceeded {
+		t.Fatalf("expected approved card succeeded, got %+v", approveResp.Approval)
+	}
+	if up.gmailSendCount.Load() != 1 {
+		t.Fatalf("expected Gmail write executed exactly once, got %d", up.gmailSendCount.Load())
+	}
+
+	// Release Turn 2 and confirm Turn 2 finishes completely uninterrupted!
+	close(releaseTurn2)
+	deadline = time.Now().Add(4 * time.Second)
+	sawTurn2Reply := false
+	for time.Now().Before(deadline) {
+		var msgs []protocol.MessageDTO
+		owner.RunOnUI(func() {
+			msgs = append([]protocol.MessageDTO(nil), owner.Messages.Peek()...)
+		})
+		for _, m := range msgs {
+			if m.Role == protocol.MessageRoleAssistant && strings.Contains(m.Content, "第二轮对话正常完成") && m.Status == protocol.MessageStatusCompleted {
+				sawTurn2Reply = true
+			}
+		}
+		if sawTurn2Reply && owner.ActiveRunForBot(defaultBot.ID) == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !sawTurn2Reply {
+		t.Fatalf("Turn 2 stream was interrupted or did not complete cleanly")
+	}
+
+	// Confirm secondClient synced the succeeded approval card state via SSE!
+	deadline = time.Now().Add(4 * time.Second)
+	secondSynced := false
+	for time.Now().Before(deadline) {
+		var msgs []protocol.MessageDTO
+		secondClient.RunOnUI(func() {
+			msgs = append([]protocol.MessageDTO(nil), secondClient.Messages.Peek()...)
+		})
+		for _, m := range msgs {
+			for _, a := range m.Approvals {
+				if a.ID == pendingCard.ID && a.Status == protocol.ToolApprovalSucceeded {
+					secondSynced = true
+				}
+			}
+		}
+		if secondSynced {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !secondSynced {
+		t.Fatalf("expected secondClient to receive SSE approval_updated -> succeeded for %s", pendingCard.ID)
+	}
+
+	// 6. Logout wipes connection caches in memory and SQLite cleanly
+	owner.Logout(ctx, false)
+	if owner.CachedConnectionsOverview() != nil {
+		t.Fatalf("expected owner CachedConnectionsOverview cleared after Logout")
+	}
+	if len(owner.CachedBotConnectors(defaultBot.ID)) != 0 {
+		t.Fatalf("expected owner CachedBotConnectors cleared after Logout")
 	}
 }

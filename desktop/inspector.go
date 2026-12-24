@@ -733,6 +733,10 @@ func renderInspectorConfigTab(
 			ui.Switch(form.pinnedSig, "").Label("侧栏置顶")
 		})
 
+		// 4.5 V2.2 External Connections (Exception-Only Visibility: hidden when user has 0 available connectors;
+		// strictly source-level granularity with Google Calendar & Gmail independent, never function-level tools)
+		renderInspectorExternalConnections(sh, b.ID, form.saveErr)
+
 		ui.Show(func() bool { return form.saveErr.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), form.saveErr)
 		})
@@ -752,5 +756,98 @@ func renderInspectorConfigTab(
 				})
 			})
 		}
+	})
+}
+
+func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Signal[string]) {
+	bs := sh.App.BotState(botID)
+	if bs == nil || bs.Connectors == nil {
+		return
+	}
+	alive := true
+	ui.OnCleanup(func() { alive = false })
+
+	ui.Show(func() bool { return len(bs.Connectors.Get()) > 0 }, func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Gap(8),
+			s.PaddingTop(10),
+			s.BorderWidth(1, 0, 0, 0),
+			s.BorderColor(s.Palette.Border),
+		).Children(func() {
+			ui.Text("外部连接").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			insetGroup(func() {
+				ui.Dynamic(func() {
+					items := bs.Connectors.Get()
+					for i, item := range items {
+						if i > 0 {
+							insetGroupDivider()
+						}
+						conn := item
+						rowSig := ui.NewSignal(conn.IsEnabled)
+						swInit := false
+						ui.Watch(rowSig.Get, func(on, prev bool) {
+							if !swInit {
+								swInit = true
+								return
+							}
+							if on == prev {
+								return
+							}
+							if sh.App.OfflineMode.Peek() {
+								rowSig.Set(!on)
+								if errSig != nil {
+									errSig.Set("当前处于离线只读模式")
+								}
+								return
+							}
+							go func(srcKey string, next bool) {
+								_, err := sh.App.UpdateBotConnector(context.Background(), botID, srcKey, next)
+								if err != nil {
+									sh.App.RunOnUI(func() {
+										if !alive {
+											return
+										}
+										rowSig.Set(!next)
+										if errSig != nil {
+											errSig.Set("更新外部连接失败：" + formatAdminAPIError(err))
+										}
+									})
+								}
+							}(conn.SourceKey, on)
+						})
+
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.MinHeight(42),
+							s.Padding(8, 12),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Gap(8),
+						).Children(func() {
+							ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
+								renderConnectorServiceIcon(conn.SourceKey, 22)
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+									ui.Text(conn.DisplayName).Style(
+										s.FontSize(12.5),
+										s.FontWeight(s.Medium),
+										s.TextColor(s.Palette.Text),
+										s.SingleLine(true),
+									)
+									if strings.TrimSpace(conn.AccountLabel) != "" {
+										ui.Text(conn.AccountLabel).Style(
+											s.FontSize(11),
+											s.TextColor(s.Palette.TextMuted),
+											s.SingleLine(true),
+										)
+									}
+								})
+							})
+							ui.Switch(rowSig, "").Label("允许此助手使用 " + conn.DisplayName)
+						})
+					}
+				})
+			})
+		})
 	})
 }

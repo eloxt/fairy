@@ -688,6 +688,11 @@ func renderMessageRow(
 	}, func(a, b []protocol.AttachmentDTO) bool {
 		return reflect.DeepEqual(a, b)
 	})
+	approvalsMemo := ui.NewMemoFunc(func() []protocol.ToolApprovalDTO {
+		return msgMemo.Get().Approvals
+	}, func(a, b []protocol.ToolApprovalDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
 	parentAttachmentNoticeMemo := ui.NewMemo(func() string {
 		if isUser {
 			return ""
@@ -815,60 +820,93 @@ func renderMessageRow(
 				return
 			}
 
-			// V4.3 Completely Silent Assistant Bubble: Left-aligned neutral gray (#F3F4F6 / #212126), 18px radius, ZERO recall tags or memory banners
-			ui.Column().Style(s.MaxWidth(560), s.Gap(5)).Children(func() {
-				ui.Column().Style(
-					s.Background(assistantBubbleColor()),
-					s.Radius(18),
-					s.Padding(13, 16),
-					s.Gap(6),
-					s.Dynamic(func() s.Attr {
-						seq := seqMemo.Get()
-						if bindings.HighlightedSeq.Get() == seq && seq > 0 {
-							return s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID)))
-						}
-						return s.BorderWidth(0)
-					}),
-				).Children(func() {
-					ui.Dynamic(func() {
-						if rp := replyPreviewMemo.Get(); rp != nil {
-							renderQuotePreviewInline(sh, bot, *rp, false, bindings)
-						}
-					})
-					ui.Show(func() bool { return parentAttachmentNoticeMemo.Get() != "" }, func() {
-						ui.Text(parentAttachmentNoticeMemo).Style(
-							s.FontSize(11.5),
-							s.TextColor(s.Palette.TextMuted),
-							s.LineHeight(1.4),
-						)
-					})
-
-					// Markdown body (reactively switches between markdown.Stream and markdown.View on ActiveRunVersion)
-					mdOpts := &markdown.Options{
-						Theme:              assistantMarkdownTheme,
-						PreserveLineBreaks: true,
-						Menu: func(menu *ui.Menu, _ string) {
-							menu.Item("引用").OnClick(func() {
-								cp := msgMemo.Peek()
-								bindings.QuoteTarget.Set(&cp)
-							})
-						},
+			// V4.3 Silent Assistant Bubble + V2.2 Read-Only Tool Status & 6-State Write Confirmation Cards
+			ui.Column().Style(s.MaxWidth(560), s.Gap(6)).Children(func() {
+				showTextBubble := ui.NewMemo(func() bool {
+					if liveRunForMsg() != nil {
+						return true
 					}
-					ui.Dynamic(func() {
-						if liveRun := liveRunForMsg(); liveRun != nil {
-							markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
-						} else {
-							markdown.View(contentMemo.Get(), mdOpts)
-						}
-					})
+					if strings.TrimSpace(contentMemo.Get()) != "" {
+						return true
+					}
+					if replyPreviewMemo.Get() != nil || parentAttachmentNoticeMemo.Get() != "" {
+						return true
+					}
+					st := statusMemo.Get()
+					if st == protocol.MessageStatusStopped || st == protocol.MessageStatusFailed {
+						return true
+					}
+					return len(approvalsMemo.Get()) == 0
+				})
 
-					ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
-						ui.Text("已停止").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
-					})
-					ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
-						ui.Text("生成失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+				ui.Show(showTextBubble, func() {
+					ui.Column().Style(
+						s.Background(assistantBubbleColor()),
+						s.Radius(18),
+						s.Padding(13, 16),
+						s.Gap(6),
+						s.Dynamic(func() s.Attr {
+							seq := seqMemo.Get()
+							if bindings.HighlightedSeq.Get() == seq && seq > 0 {
+								return s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID)))
+							}
+							return s.BorderWidth(0)
+						}),
+					).Children(func() {
+						ui.Dynamic(func() {
+							if rp := replyPreviewMemo.Get(); rp != nil {
+								renderQuotePreviewInline(sh, bot, *rp, false, bindings)
+							}
+						})
+						ui.Show(func() bool { return parentAttachmentNoticeMemo.Get() != "" }, func() {
+							ui.Text(parentAttachmentNoticeMemo).Style(
+								s.FontSize(11.5),
+								s.TextColor(s.Palette.TextMuted),
+								s.LineHeight(1.4),
+							)
+						})
+
+						// V2.2 Read-Only Tool Light Live Status (collapses smoothly on completion with 0 JSON logs)
+						ui.Dynamic(func() {
+							liveRun := liveRunForMsg()
+							if liveRun == nil || liveRun.ToolStatus == nil {
+								return
+							}
+							ui.Show(func() bool { return strings.TrimSpace(liveRun.ToolStatus.Get()) != "" }, func() {
+								renderReadOnlyToolStatusRow(sh, liveRun.ToolStatus)
+							})
+						})
+
+						// Markdown body (reactively switches between markdown.Stream and markdown.View on ActiveRunVersion)
+						mdOpts := &markdown.Options{
+							Theme:              assistantMarkdownTheme,
+							PreserveLineBreaks: true,
+							Menu: func(menu *ui.Menu, _ string) {
+								menu.Item("引用").OnClick(func() {
+									cp := msgMemo.Peek()
+									bindings.QuoteTarget.Set(&cp)
+								})
+							},
+						}
+						ui.Dynamic(func() {
+							if liveRun := liveRunForMsg(); liveRun != nil {
+								markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
+							} else {
+								markdown.View(contentMemo.Get(), mdOpts)
+							}
+						})
+
+						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
+							ui.Text("已停止").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+						})
+						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
+							ui.Text("生成失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+						})
 					})
 				})
+
+				// V2.2 Inline Write-Operation Confirmation Cards (6 states, shared by Main & Standalone windows)
+				renderToolApprovalsList(sh, approvalsMemo)
 
 				renderMessageHoverBar(sh, bot, msgID, msgMemo, peekLiveRun, isUser, bindings)
 			})
