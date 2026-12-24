@@ -273,23 +273,41 @@ func (s *Service) Logout(ctx context.Context, userID string, req protocol.Logout
 	return s.LogoutWithSession(ctx, userID, "", req)
 }
 
-// LogoutWithSession revokes the current device session (by refresh token and/or JWT session ID),
-// or revokes all devices when req.AllDevices is true.
+// LogoutWithSession atomically revokes the current device session (by refresh token owned by userID
+// and/or JWT session ID), or revokes all devices when req.AllDevices is true.
 func (s *Service) LogoutWithSession(ctx context.Context, userID, sessionID string, req protocol.LogoutRequest) error {
 	if req.AllDevices {
 		return s.LogoutAll(ctx, userID)
 	}
-	if strings.TrimSpace(req.RefreshToken) != "" {
-		if err := s.store.RevokeSessionByRefreshHash(ctx, HashToken(strings.TrimSpace(req.RefreshToken))); err != nil {
-			return err
-		}
+	rawRefresh := strings.TrimSpace(req.RefreshToken)
+	sid := strings.TrimSpace(sessionID)
+	if rawRefresh == "" && sid == "" {
+		return nil
 	}
-	if strings.TrimSpace(sessionID) != "" {
-		if err := s.store.RevokeSessionByID(ctx, strings.TrimSpace(sessionID)); err != nil {
-			return err
+	return s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if rawRefresh != "" {
+			hash := HashToken(rawRefresh)
+			sess, err := tx.GetSessionByRefreshHash(ctx, hash)
+			if err == nil && (userID == "" || sess.UserID == userID) {
+				if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
+					return err
+				}
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
 		}
-	}
-	return nil
+		if sid != "" {
+			sess, err := tx.GetSessionByID(ctx, sid)
+			if err == nil && (userID == "" || sess.UserID == userID) {
+				if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
+					return err
+				}
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // LogoutAll bumps token_version, revokes every session for the user, refreshes StateCache,

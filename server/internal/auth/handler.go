@@ -117,7 +117,7 @@ func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
-	data, err := readAvatarUploadBody(r)
+	data, err := readAvatarUploadBody(w, r)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -148,6 +148,7 @@ func (h *Handler) serveAvatar(w http.ResponseWriter, r *http.Request, p Principa
 	}
 	w.Header().Set("Content-Type", av.ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	if av.ETag != "" {
 		w.Header().Set("ETag", av.ETag)

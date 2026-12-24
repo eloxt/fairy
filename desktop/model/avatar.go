@@ -184,6 +184,10 @@ func (s *AppState) SyncUserAvatar(ctx context.Context, user protocol.UserDTO) {
 	}
 
 	s.mu.Lock()
+	if s.cachedUserID != "" && user.ID != "" && s.cachedUserID != user.ID {
+		s.mu.Unlock()
+		return
+	}
 	if s.avatarCacheKey == key && len(s.avatarCacheBytes) > 0 {
 		s.mu.Unlock()
 		return
@@ -192,6 +196,7 @@ func (s *AppState) SyncUserAvatar(ctx context.Context, user protocol.UserDTO) {
 	if strings.HasPrefix(s.avatarCacheKey, user.ID+"|") {
 		ifNoneMatch = s.avatarCacheETag
 	}
+	startUserID := s.cachedUserID
 	s.avatarSeq++
 	reqSeq := s.avatarSeq
 	s.mu.Unlock()
@@ -226,7 +231,7 @@ func (s *AppState) SyncUserAvatar(ctx context.Context, user protocol.UserDTO) {
 
 	if notModified {
 		s.mu.Lock()
-		if s.avatarSeq != reqSeq || len(s.avatarCacheBytes) == 0 {
+		if s.avatarSeq != reqSeq || len(s.avatarCacheBytes) == 0 || (startUserID != "" && s.cachedUserID != startUserID) {
 			s.mu.Unlock()
 			return
 		}
@@ -255,7 +260,7 @@ func (s *AppState) SyncUserAvatar(ctx context.Context, user protocol.UserDTO) {
 	}
 	cp := append([]byte(nil), data...)
 	s.mu.Lock()
-	if s.avatarSeq != reqSeq {
+	if s.avatarSeq != reqSeq || (startUserID != "" && s.cachedUserID != startUserID) {
 		s.mu.Unlock()
 		return
 	}
@@ -299,6 +304,10 @@ func (s *AppState) UploadMyAvatar(ctx context.Context, data []byte) (protocol.Us
 	if _, err := ValidateAvatarBytes(data); err != nil {
 		return protocol.UserDTO{}, err
 	}
+	s.mu.RLock()
+	startUserID := s.cachedUserID
+	s.mu.RUnlock()
+
 	dto, err := s.Client.UploadMyAvatar(ctx, data)
 	if err != nil {
 		return protocol.UserDTO{}, err
@@ -306,6 +315,10 @@ func (s *AppState) UploadMyAvatar(ctx context.Context, data []byte) (protocol.Us
 	key := avatarKeyForUser(dto)
 	cp := append([]byte(nil), data...)
 	s.mu.Lock()
+	if startUserID != "" && s.cachedUserID != startUserID {
+		s.mu.Unlock()
+		return dto, nil
+	}
 	snap, _ := s.setAvatarCacheLocked(key, "", cp)
 	s.mu.Unlock()
 
@@ -323,11 +336,19 @@ func (s *AppState) UploadMyAvatar(ctx context.Context, data []byte) (protocol.Us
 
 // DeleteMyAvatar removes the authenticated user's custom avatar and immediately reverts to placeholder.
 func (s *AppState) DeleteMyAvatar(ctx context.Context) (protocol.UserDTO, error) {
+	s.mu.RLock()
+	startUserID := s.cachedUserID
+	s.mu.RUnlock()
+
 	dto, err := s.Client.DeleteMyAvatar(ctx)
 	if err != nil {
 		return protocol.UserDTO{}, err
 	}
 	s.mu.Lock()
+	if startUserID != "" && s.cachedUserID != startUserID {
+		s.mu.Unlock()
+		return dto, nil
+	}
 	seq := s.clearAvatarCacheLocked()
 	s.mu.Unlock()
 

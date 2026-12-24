@@ -146,15 +146,25 @@ func renderAccountTab(sh *ShellUI) {
 	var curPwdEl ui.Element
 
 	logoutAllConfirm := ui.NewSignal(false)
+	var pwdModalGen uint64
+	var avatarOpGen uint64
+
+	currentAccountID := func() string {
+		if u := sh.App.CurrentUser.Peek(); u != nil {
+			return u.ID
+		}
+		return ""
+	}
 
 	clearPwdForm := func() {
 		curPwd.Set("")
 		newPwd.Set("")
 		confirmPwd.Set("")
 		pwdErr.Set("")
+		pwdSaving.Set(false)
 	}
 
-	// Always clear password inputs whenever the Change Password dialog opens or closes (Cancel / Escape / Save).
+	// Always invalidate in-flight submissions and clear password inputs whenever the Change Password dialog opens or closes.
 	pwdOpenInit := false
 	ui.Watch(changePwdOpen.Get, func(open, prev bool) {
 		if !pwdOpenInit {
@@ -162,6 +172,7 @@ func renderAccountTab(sh *ShellUI) {
 			return
 		}
 		if open != prev {
+			pwdModalGen++
 			clearPwdForm()
 			if open && ctx != nil {
 				ctx.Post(func() {
@@ -181,6 +192,9 @@ func renderAccountTab(sh *ShellUI) {
 		if picker == nil {
 			picker = defaultPickAvatarFile
 		}
+		avatarOpGen++
+		gen := avatarOpGen
+		startUID := currentAccountID()
 		errMsg.Set("")
 		statusMsg.Set("")
 		avatarBusy.Set(true)
@@ -188,6 +202,9 @@ func renderAccountTab(sh *ShellUI) {
 			path, pickErr := picker()
 			if pickErr != nil {
 				sh.App.RunOnUI(func() {
+					if avatarOpGen != gen || currentAccountID() != startUID {
+						return
+					}
 					avatarBusy.Set(false)
 					errMsg.Set("选择图片失败：" + friendlyAuthError(pickErr.Error()))
 				})
@@ -195,6 +212,9 @@ func renderAccountTab(sh *ShellUI) {
 			}
 			if strings.TrimSpace(path) == "" {
 				sh.App.RunOnUI(func() {
+					if avatarOpGen != gen || currentAccountID() != startUID {
+						return
+					}
 					avatarBusy.Set(false)
 				})
 				return
@@ -202,6 +222,9 @@ func renderAccountTab(sh *ShellUI) {
 			data, readErr := readAndValidateAvatarFile(path)
 			if readErr != nil {
 				sh.App.RunOnUI(func() {
+					if avatarOpGen != gen || currentAccountID() != startUID {
+						return
+					}
 					avatarBusy.Set(false)
 					errMsg.Set(readErr.Error())
 				})
@@ -209,6 +232,9 @@ func renderAccountTab(sh *ShellUI) {
 			}
 			_, upErr := sh.App.UploadMyAvatar(context.Background(), data)
 			sh.App.RunOnUI(func() {
+				if avatarOpGen != gen || currentAccountID() != startUID {
+					return
+				}
 				avatarBusy.Set(false)
 				if upErr != nil {
 					errMsg.Set(friendlyAuthError(upErr.Error()))
@@ -223,12 +249,18 @@ func renderAccountTab(sh *ShellUI) {
 		if avatarBusy.Peek() {
 			return
 		}
+		avatarOpGen++
+		gen := avatarOpGen
+		startUID := currentAccountID()
 		errMsg.Set("")
 		statusMsg.Set("")
 		avatarBusy.Set(true)
 		go func() {
 			_, delErr := sh.App.DeleteMyAvatar(context.Background())
 			sh.App.RunOnUI(func() {
+				if avatarOpGen != gen || currentAccountID() != startUID {
+					return
+				}
 				avatarBusy.Set(false)
 				if delErr != nil {
 					errMsg.Set(friendlyAuthError(delErr.Error()))
@@ -258,11 +290,17 @@ func renderAccountTab(sh *ShellUI) {
 			pwdErr.Set("两次输入的新密码不一致")
 			return
 		}
+		pwdModalGen++
+		gen := pwdModalGen
+		startUID := currentAccountID()
 		pwdErr.Set("")
 		pwdSaving.Set(true)
 		go func() {
 			_, err := sh.App.ChangePassword(context.Background(), cur, next)
 			sh.App.RunOnUI(func() {
+				if pwdModalGen != gen || currentAccountID() != startUID {
+					return
+				}
 				pwdSaving.Set(false)
 				if err != nil {
 					pwdErr.Set(friendlyAuthError(err.Error()))
@@ -277,6 +315,11 @@ func renderAccountTab(sh *ShellUI) {
 	}
 
 	resetOverlays := func() {
+		avatarOpGen++
+		pwdModalGen++
+		clearPwdForm()
+		changePwdOpen.Set(false)
+		logoutAllConfirm.Set(false)
 		sh.ActiveRoute.Set(RouteChat)
 		sh.PaletteState.Open.Set(false)
 		sh.NewBotDialogOpen.Set(false)

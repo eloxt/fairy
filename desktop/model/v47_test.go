@@ -429,3 +429,64 @@ func TestV47DefaultFairyAutoSelectedOnBootstrap(t *testing.T) {
 		t.Fatalf("expected default Fairy bot auto-selected, got %q", got)
 	}
 }
+
+func TestV47CrossAccountStaleAvatarUploadIgnored(t *testing.T) {
+	pngA := makeTestPNG(t, 8, 8, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+	uploadStarted := make(chan struct{})
+	releaseUpload := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut && r.URL.Path == "/v1/me/avatar" {
+			close(uploadStarted)
+			<-releaseUpload
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.UserDTO{
+					ID: "user-A", Email: "a@fairy.test", Nickname: "Alice",
+					Role: protocol.RoleUser, Status: protocol.UserStatusActive, AvatarURL: "/v1/me/avatar?v=a1",
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "v47_cross_account.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-xacct", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	// Seed User A active session
+	app.setCachedUserID("user-A")
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "user-A", Email: "a@fairy.test", Nickname: "Alice", Status: protocol.UserStatusActive})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = app.UploadMyAvatar(context.Background(), pngA)
+	}()
+	<-uploadStarted
+
+	// Account switches to User B BEFORE User A's upload completes
+	app.setCachedUserID("user-B")
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "user-B", Email: "b@fairy.test", Nickname: "Bob", Status: protocol.UserStatusActive})
+	app.UserAvatar.Set(UserAvatarSnapshot{Version: 99})
+
+	close(releaseUpload)
+	wg.Wait()
+
+	// User B must NOT receive User A's avatar or profile!
+	if u := app.CurrentUser.Peek(); u == nil || u.ID != "user-B" {
+		t.Fatalf("stale User A upload clobbered User B CurrentUser: %+v", u)
+	}
+	if len(app.UserAvatar.Peek().Data) != 0 {
+		t.Fatalf("stale User A upload leaked avatar bytes into User B!")
+	}
+}

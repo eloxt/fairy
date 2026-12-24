@@ -69,7 +69,15 @@ func readAndValidateAvatarFile(path string) ([]byte, error) {
 }
 
 func (sh *ShellUI) decodedAvatarBitmap(snap model.UserAvatarSnapshot) *ui.Bitmap {
-	if sh == nil || len(snap.Data) == 0 {
+	if sh == nil {
+		return nil
+	}
+	if len(snap.Data) == 0 {
+		sh.avatarMu.Lock()
+		sh.avatarBitmap = nil
+		sh.avatarBitmapVer = snap.Version
+		sh.avatarBitmapLen = 0
+		sh.avatarMu.Unlock()
 		return nil
 	}
 	sh.avatarMu.Lock()

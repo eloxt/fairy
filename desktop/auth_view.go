@@ -175,7 +175,9 @@ func renderLoginRegisterView(sh *ShellUI) {
 		})
 	}
 
+	var authViewGen uint64
 	switchSubView := func(next string) {
+		authViewGen++
 		sh.App.AuthError.Set("")
 		if next != authViewLogin {
 			sh.App.AuthInfo.Set("")
@@ -296,10 +298,18 @@ func renderLoginRegisterView(sh *ShellUI) {
 			Code:        code,
 			NewPassword: npw,
 		}
+		gen := authViewGen
 		go func() {
-			defer sh.App.RunOnUI(func() { busy.Set(false) })
+			defer sh.App.RunOnUI(func() {
+				if authViewGen == gen {
+					busy.Set(false)
+				}
+			})
 			if err := sh.App.ResetPassword(context.Background(), req); err == nil {
 				sh.App.RunOnUI(func() {
+					if authViewGen != gen {
+						return
+					}
 					resetCode.Set("")
 					newPassword.Set("")
 					confirmNewPassword.Set("")

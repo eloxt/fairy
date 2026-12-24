@@ -718,3 +718,81 @@ func TestHeadlessV47SettingsAccountAvatarPasswordSessionsAndSlimGeneral(t *testi
 		t.Fatalf("unexpected StaticEffects: %v", se)
 	}
 }
+
+func TestHeadlessV47ChangePasswordModalGenGuardPreventsStaleClose(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/auth/change-password" {
+			close(started)
+			<-release
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "stale error from closed modal"})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v47_pwd_gen.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-pwd-gen", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Email: "z@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabAccount)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+
+	// Open Change Password modal & submit slow request
+	if err := tt.Click("修改密码…"); err != nil {
+		t.Fatalf("click 修改密码…: %v", err)
+	}
+	tt.Frame()
+	_ = tt.Click("当前密码")
+	tt.Type("OldPass123!")
+	_ = tt.Click("新密码")
+	tt.Type("NewPass123!")
+	_ = tt.Click("确认新密码")
+	tt.Type("NewPass123!")
+	tt.Frame()
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存: %v", err)
+	}
+	<-started
+
+	// User dismisses modal via Escape and re-opens a fresh modal BEFORE stale response returns
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if err := tt.Click("修改密码…"); err != nil {
+		t.Fatalf("re-open 修改密码…: %v", err)
+	}
+	tt.Frame()
+
+	// Release stale response -> MUST NOT inject stale error into the newly opened modal!
+	close(release)
+	time.Sleep(120 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("修改登录密码") {
+		t.Fatalf("newly opened change password modal must remain open")
+	}
+	if tt.HasText("stale error") {
+		t.Fatalf("stale error from previous modal generation leaked into fresh modal, texts=%v", tt.Texts())
+	}
+}

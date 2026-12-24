@@ -665,3 +665,74 @@ func TestE2E_V18_DefaultFairyBot_Owner_ApprovedUser_AndConcurrentLegacyBootstrap
 		t.Fatalf("legacy default Fairy must not be deletable, got %d", resp.StatusCode)
 	}
 }
+
+func TestE2E_V18_AvatarHardening_CSP_Multipart413_AndLogoutCrossUserIsolation(t *testing.T) {
+	env := newTestEnv(t)
+	ownerAuth := env.loginOwner(t)
+
+	// Register & approve Alice
+	_, raw := env.doJSON(t, http.MethodPost, "/v1/auth/register", "", protocol.RegisterRequest{
+		Email:    "hardening-alice@fairy.test",
+		Password: "AlicePassword123!",
+		Nickname: "Alice",
+	})
+	aliceID := decodeEnvelope[protocol.RegisterResponse](t, raw).Data.User.ID
+	env.doJSON(t, http.MethodPost, "/v1/admin/users/"+aliceID+"/approve", ownerAuth.AccessToken, nil)
+	_, raw = env.doJSON(t, http.MethodPost, "/v1/auth/login", "", protocol.LoginRequest{
+		Email:    "hardening-alice@fairy.test",
+		Password: "AlicePassword123!",
+		DeviceID: "alice-dev",
+		Platform: protocol.PlatformMacOS,
+	})
+	aliceAuth := decodeEnvelope[protocol.AuthTokenResponse](t, raw).Data
+
+	// 1. Upload valid PNG -> GET /v1/me/avatar & /v1/users/{id}/avatar MUST include CSP sandbox + nosniff
+	pngData := encodeTestPNG(t, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+	resp, raw := doRawRequest(t, http.MethodPut, env.server.URL+"/v1/me/avatar", aliceAuth.AccessToken, "image/png", "", pngData)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload PNG failed: %d %s", resp.StatusCode, raw)
+	}
+	for _, endpoint := range []string{"/v1/me/avatar", "/v1/users/" + aliceID + "/avatar"} {
+		r, _ := doRawRequest(t, http.MethodGet, env.server.URL+endpoint, aliceAuth.AccessToken, "", "", nil)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s failed: %d", endpoint, r.StatusCode)
+		}
+		if r.Header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("GET %s missing nosniff header", endpoint)
+		}
+		if csp := r.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") || !strings.Contains(csp, "sandbox") {
+			t.Fatalf("GET %s missing strict CSP sandbox header, got %q", endpoint, csp)
+		}
+	}
+
+	// 2. Oversized (>2 MiB) multipart/form-data AND raw PUT must BOTH return 413 Request Entity Too Large
+	oversized := bytes.Repeat([]byte{0x42}, protocol.MaxUserAvatarBytes+128*1024)
+	resp, _ = doRawRequest(t, http.MethodPut, env.server.URL+"/v1/me/avatar", aliceAuth.AccessToken, "application/octet-stream", "", oversized)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized raw upload, got %d", resp.StatusCode)
+	}
+	resp, _ = doMultipartAvatarUpload(t, env.server.URL, http.MethodPost, "/v1/me/avatar", aliceAuth.AccessToken, "avatar", "big.png", "image/png", oversized)
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized multipart upload, got %d", resp.StatusCode)
+	}
+
+	// 3. Cross-user logout isolation: Alice submitting Owner's refresh token to POST /v1/auth/logout
+	// MUST NOT revoke Owner's session!
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/auth/logout", aliceAuth.AccessToken, protocol.LogoutRequest{
+		RefreshToken: ownerAuth.RefreshToken,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("alice logout failed: %d %s", resp.StatusCode, raw)
+	}
+	// Owner's access & refresh tokens MUST still work!
+	resp, raw = env.doJSON(t, http.MethodGet, "/v1/auth/me", ownerAuth.AccessToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner access token was revoked by alice's logout request! %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/auth/refresh", "", protocol.RefreshRequest{
+		RefreshToken: ownerAuth.RefreshToken,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("owner refresh token was revoked by alice's logout request! %d %s", resp.StatusCode, raw)
+	}
+}

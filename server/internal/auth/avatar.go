@@ -117,29 +117,35 @@ func isValidWebP(data []byte, detected string) bool {
 	}
 }
 
-// readAvatarUploadBody safely reads at most MaxUserAvatarBytes+1 bytes from either a multipart/form-data
-// part (field "avatar" or "file") or a raw binary HTTP request body to prevent large-payload OOM.
-func readAvatarUploadBody(r *http.Request) ([]byte, error) {
+// readAvatarUploadBody safely enforces an HTTP transport-level MaxBytesReader before reading
+// either a multipart/form-data part (field "avatar" or "file") or a raw binary request body
+// to prevent large-payload OOM and return 413 cleanly on oversized uploads.
+func readAvatarUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	if r.Body == nil {
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "请上传有效的头像图片文件")
 	}
 	defer r.Body.Close()
 
-	maxRead := int64(protocol.MaxUserAvatarBytes) + 1
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if mediaType, params, err := mime.ParseMediaType(ct); err == nil && mediaType == "multipart/form-data" {
 		boundary := strings.TrimSpace(params["boundary"])
 		if boundary == "" {
 			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "无效的 multipart 表单请求")
 		}
-		// Bound total multipart payload to prevent unbounded non-avatar field DoS while allowing a full 2 MiB file + headers.
-		mr := multipart.NewReader(io.LimitReader(r.Body, int64(protocol.MaxUserAvatarBytes)+64*1024), boundary)
+		// Bound total multipart request at the HTTP transport layer (2 MiB avatar + 64 KiB multipart framing).
+		r.Body = http.MaxBytesReader(w, r.Body, int64(protocol.MaxUserAvatarBytes)+64*1024)
+		mr := multipart.NewReader(r.Body, boundary)
+		maxPartRead := int64(protocol.MaxUserAvatarBytes) + 1
 		for {
 			part, err := mr.NextPart()
 			if errors.Is(err, io.EOF) {
 				break
 			}
 			if err != nil {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(err, &maxBytesErr) {
+					return nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, "头像文件大小不能超过 2 MB")
+				}
 				return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "读取上传文件失败")
 			}
 			name := part.FormName()
@@ -148,9 +154,13 @@ func readAvatarUploadBody(r *http.Request) ([]byte, error) {
 				_ = part.Close()
 				continue
 			}
-			data, readErr := io.ReadAll(io.LimitReader(part, maxRead))
+			data, readErr := io.ReadAll(io.LimitReader(part, maxPartRead))
 			_ = part.Close()
 			if readErr != nil {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(readErr, &maxBytesErr) {
+					return nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, "头像文件大小不能超过 2 MB")
+				}
 				return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "读取上传文件失败")
 			}
 			return data, nil
@@ -158,8 +168,13 @@ func readAvatarUploadBody(r *http.Request) ([]byte, error) {
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "缺少头像文件字段（请使用 avatar 或 file）")
 	}
 
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxRead))
+	r.Body = http.MaxBytesReader(w, r.Body, int64(protocol.MaxUserAvatarBytes))
+	data, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, "头像文件大小不能超过 2 MB")
+		}
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "读取上传文件失败")
 	}
 	return data, nil
