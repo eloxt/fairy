@@ -192,4 +192,25 @@ func TestMemoryStore_ListBotsOrderingStabilityAndMarkRead(t *testing.T) {
 	if err != nil || readBot2.LastReadSeq != 7 || readBot2.ToDTO().UnreadCount != 0 {
 		t.Fatalf("expected idempotent MarkBotRead(0), got %+v err=%v", readBot2, err)
 	}
+
+	// P2-2: Explicit last_read_seq MUST be clamped to last_message_seq so oversized values never suppress future unreads.
+	if err := st.UpdateBotLastMessage(ctx, userID, u1.ID, 5, &now, "msg-5"); err != nil {
+		t.Fatalf("UpdateBotLastMessage(u1, 5): %v", err)
+	}
+	partial, err := st.MarkBotRead(ctx, userID, u1.ID, 3)
+	if err != nil || partial.LastReadSeq != 3 || partial.ToDTO().UnreadCount != 2 {
+		t.Fatalf("expected partial MarkBotRead(3) => LastReadSeq=3 UnreadCount=2, got %+v err=%v", partial.ToDTO(), err)
+	}
+	clamped, err := st.MarkBotRead(ctx, userID, u1.ID, 99999)
+	if err != nil || clamped.LastReadSeq != 5 || clamped.ToDTO().UnreadCount != 0 {
+		t.Fatalf("P2-2: oversized MarkBotRead(99999) must clamp to LastMessageSeq=5, got %+v err=%v", clamped.ToDTO(), err)
+	}
+	// A subsequent message at seq=6 MUST surface UnreadCount=1 (not suppressed by 99999).
+	if err := st.UpdateBotLastMessage(ctx, userID, u1.ID, 6, &now, "msg-6"); err != nil {
+		t.Fatalf("UpdateBotLastMessage(u1, 6): %v", err)
+	}
+	afterNew, err := st.GetBotByID(ctx, userID, u1.ID)
+	if err != nil || afterNew.LastReadSeq != 5 || afterNew.ToDTO().UnreadCount != 1 {
+		t.Fatalf("P2-2: new message seq=6 after clamped MarkBotRead must have UnreadCount=1, got %+v err=%v", afterNew.ToDTO(), err)
+	}
 }

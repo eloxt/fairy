@@ -137,6 +137,7 @@ func renderRootView(sh *ShellUI) {
 	inspectorWidthMemo := ui.NewMemo(func() float32 {
 		return model.ClampInspectorWidthForWindow(sh.App.InspectorWidth.Get(), winWidthMemo.Get(), leftWidthMemo.Get())
 	})
+	inspectorDragging := ui.NewSignal(false)
 
 	ui.Column().Style(
 		s.Width(s.Fill),
@@ -183,8 +184,8 @@ func renderRootView(sh *ShellUI) {
 							}
 							return open
 						}, func() {
-							renderInspectorResizer(sh, winWidthMemo, leftWidthMemo)
-							renderInspector(sh, inspectorCanEnter, inspectorWidthMemo)
+							renderInspectorResizer(sh, winWidthMemo, leftWidthMemo, inspectorDragging)
+							renderInspector(sh, inspectorCanEnter, inspectorWidthMemo, inspectorDragging)
 						})
 					})
 				}
@@ -197,7 +198,7 @@ func renderRootView(sh *ShellUI) {
 	renderNewBotDialog(sh)
 	renderSectionDialogs(sh)
 	renderSidebarDeleteBotDialog(sh)
-	renderMemoryConflictDialog(sh)
+	renderMemoryConflictDialog(sh, "")
 }
 
 // renderWindowsTitleBar draws the 36px draggable Win11 title strip while leaving native

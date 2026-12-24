@@ -71,7 +71,6 @@ type ShellUI struct {
 	AdminTab          *ui.Signal[int]
 	InspectorOpen     *ui.Signal[bool]
 	InspectorTab      *ui.Signal[int]
-	InspectorDragging *ui.Signal[bool]
 	ChatSearchOpen    *ui.Signal[bool]
 	SidebarSearchOpen *ui.Signal[bool]
 	SidebarDragging   *ui.Signal[bool]
@@ -120,7 +119,6 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		AdminTab:                 ui.NewSignal(AdminTabModels),
 		InspectorOpen:            ui.NewSignal(true),
 		InspectorTab:             ui.NewSignal(InspectorTabMemory),
-		InspectorDragging:        ui.NewSignal(false),
 		ChatSearchOpen:           ui.NewSignal(false),
 		SidebarSearchOpen:        ui.NewSignal(false),
 		SidebarDragging:          ui.NewSignal(false),

@@ -838,7 +838,7 @@ func (m *MemoryStore) MarkBotRead(_ context.Context, userID, botID string, lastR
 		return Bot{}, ErrNotFound
 	}
 	target := lastReadSeq
-	if target == 0 {
+	if target == 0 || target > b.LastMessageSeq {
 		target = b.LastMessageSeq
 	}
 	if target > b.LastReadSeq {

@@ -271,7 +271,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 }
 
 func renderGlobalMemoryTab(sh *ShellUI) {
-	renderMemoryPanel(sh, protocol.MemoryScopeGlobal, nil, sh.App.GlobalMemory, false)
+	renderMemoryPanel(sh, protocol.MemoryScopeGlobal, nil, sh.App.GlobalMemory, false, "")
 }
 
 func renderPersonalUsageTab(sh *ShellUI) {

@@ -367,6 +367,7 @@ func renderStandaloneBotView(
 	})
 
 	bindings := standaloneChatBindings(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, winWidthMemo)
+	inspectorDragging := ui.NewSignal(false)
 
 	dockedWidthMemo := ui.NewMemo(func() float32 {
 		return model.ClampInspectorWidthForWindow(sh.App.InspectorWidth.Get(), winWidthMemo.Get(), 0)
@@ -399,8 +400,8 @@ func renderStandaloneBotView(
 			ui.Show(func() bool {
 				return inspectorOpen.Get() && dockedModeMemo.Get()
 			}, func() {
-				renderInspectorResizer(sh, winWidthMemo, zeroLeftMemo)
-				renderInspectorForBot(sh, botIDMemo, bindings, dockedWidthMemo, true, false)
+				renderInspectorResizer(sh, winWidthMemo, zeroLeftMemo, inspectorDragging)
+				renderInspectorForBot(sh, botIDMemo, bindings, dockedWidthMemo, true, false, inspectorDragging)
 			})
 		})
 
@@ -422,8 +423,11 @@ func renderStandaloneBotView(
 				s.Top(0), s.Right(0), s.Bottom(0),
 				s.ZIndex(31),
 			).Children(func() {
-				renderInspectorForBot(sh, botIDMemo, bindings, drawerWidthMemo, true, true)
+				renderInspectorForBot(sh, botIDMemo, bindings, drawerWidthMemo, true, true, inspectorDragging)
 			})
 		})
 	})
+
+	// P1-2: Standalone 409 Memory Conflict modal scoped strictly to this standalone window.
+	renderMemoryConflictDialog(sh, bindings.SourceWindowID)
 }

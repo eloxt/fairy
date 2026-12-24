@@ -73,6 +73,7 @@ type chatViewBindings struct {
 	InspectorTab   *ui.Signal[int]
 	ChatSearchOpen *ui.Signal[bool]
 	IsStandalone   bool
+	SourceWindowID string // "" for main window, "standalone:<botID>" for standalone single-bot window
 	WindowWidth    *ui.Memo[float32]
 }
 
@@ -113,6 +114,7 @@ func standaloneChatBindings(
 		InspectorTab:   inspectorTab,
 		ChatSearchOpen: chatSearchOpen,
 		IsStandalone:   true,
+		SourceWindowID: "standalone:" + botID,
 		WindowWidth:    winWidth,
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/eloxt/fairy/desktop/model"
@@ -664,8 +665,8 @@ func TestHeadlessV45_InspectorDragResizeCenterClampAndAdaptiveSwatches(t *testin
 	tt.PressButton(ui.Point{X: startX, Y: 300}, 0, 1)
 	tt.MoveTo(ui.Point{X: startX - 100, Y: 300})
 	tt.Frame()
-	if !sh.InspectorDragging.Peek() {
-		t.Fatalf("expected InspectorDragging=true while dragging")
+	if w := sh.App.InspectorWidth.Peek(); absF(w-382) > 4 {
+		t.Fatalf("expected InspectorWidth ~382px during live drag, got %.1f", w)
 	}
 	// Verify ZERO floating pixel badge text during drag!
 	for _, txt := range tt.Texts() {
@@ -913,5 +914,534 @@ func TestHeadlessV45_RemoteBotDeleteAutoClosesStandaloneWindow(t *testing.T) {
 	}
 	if !sh.StandaloneWindows.HasOpen("bot-1") || w1.IsDestroyed() {
 		t.Fatalf("SSE delete(bot-3) must leave bot-1 standalone window open")
+	}
+}
+
+// TestHeadlessV45Round2_DragEscapePermanentlyCancelsGesture verifies P1-1:
+// Press -> Move (>5px deadzone) -> KeyEscape -> Move (before release) -> Release
+// MUST NOT resurrect drag and MUST emit 0 /organize requests to the server.
+func TestHeadlessV45Round2_DragEscapePermanentlyCancelsGesture(t *testing.T) {
+	now := time.Now().UTC()
+	var orgCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/organize") {
+			orgCount.Add(1)
+			var req protocol.OrganizeBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.OrganizeBotResponse{},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v45_r2_esc_drag.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	sec := model.NewMemorySecretStore()
+	cli := model.NewClient(srv.URL, "dev-esc", sec, srv.Client())
+	app := model.NewAppState(st, cli, sec)
+	defer app.Shutdown()
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{
+		{ID: "bot-free-1", UserID: "u1", Name: "自由助手一", AvatarIcon: "sparkles", AvatarColor: "ink", IsDefault: true, IsPinned: false, SortOrder: 0, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-free-2", UserID: "u1", Name: "自由助手二", AvatarIcon: "compass", AvatarColor: "coral", IsPinned: false, SortOrder: 1, CreatedAt: now, UpdatedAt: now},
+	})
+	sh.App.SetSelectedBotID("bot-free-1")
+	sh.App.SidebarWidth.Set(240)
+	sh.App.SidebarCompact.Set(false)
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	rowRect, ok := tt.Find("自由助手二")
+	if !ok {
+		t.Fatalf("expected 自由助手二 row")
+	}
+	startPt := ui.Point{X: rowRect.X + rowRect.W/2, Y: rowRect.Y + rowRect.H/2}
+	tt.PressButton(startPt, 0, 1)
+	tt.MoveTo(ui.Point{X: startPt.X, Y: startPt.Y - 14})
+	tt.Frame()
+	if _, active := tt.Find("拖到此处置顶"); !active {
+		t.Fatalf("expected active drag and empty-pin dropzone after moving past 5px deadzone")
+	}
+
+	// Press Escape to cancel drag!
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if _, stillActive := tt.Find("拖到此处置顶"); stillActive {
+		t.Fatalf("expected drag canceled immediately on KeyEscape")
+	}
+
+	// Continue moving mouse BEFORE releasing -> drag MUST NOT resurrect!
+	tt.MoveTo(ui.Point{X: startPt.X, Y: startPt.Y - 40})
+	tt.Frame()
+	if _, resurrected := tt.Find("拖到此处置顶"); resurrected {
+		t.Fatalf("P1-1: moving mouse after KeyEscape before release MUST NOT resurrect drag")
+	}
+
+	// Release mouse -> 0 /organize requests!
+	tt.ReleaseButton(ui.Point{X: startPt.X, Y: startPt.Y - 40}, 0)
+	tt.Advance(150 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	if got := orgCount.Load(); got != 0 {
+		t.Fatalf("P1-1: expected 0 /organize requests after Escape-canceled drag, got %d", got)
+	}
+}
+
+// TestHeadlessV45Round2_DragDropBackToSamePositionIsNoOp verifies P1-3:
+// Dragging pinned, section, or ungrouped bots >5px and dropping back onto their own origin
+// (or adjacent no-op boundary) emits ZERO /organize requests and preserves exact order.
+func TestHeadlessV45Round2_DragDropBackToSamePositionIsNoOp(t *testing.T) {
+	now := time.Now().UTC()
+	var orgCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/organize") {
+			orgCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.OrganizeBotResponse{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v45_r2_noop_drop.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	sec := model.NewMemorySecretStore()
+	cli := model.NewClient(srv.URL, "dev-noop", sec, srv.Client())
+	app := model.NewAppState(st, cli, sec)
+	defer app.Shutdown()
+
+	secWork := protocol.BotSectionDTO{ID: "sec-work", UserID: "u1", Name: "工作", SortOrder: 0, CreatedAt: now, UpdatedAt: now}
+	secWorkID := secWork.ID
+	bots := []protocol.BotDTO{
+		{ID: "bot-p1", UserID: "u1", Name: "置顶甲", AvatarIcon: "sparkles", AvatarColor: "ink", IsDefault: true, IsPinned: true, PinnedOrder: 0, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-p2", UserID: "u1", Name: "置顶乙", AvatarIcon: "bolt", AvatarColor: "amber", IsPinned: true, PinnedOrder: 1, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-s1", UserID: "u1", Name: "分组甲", AvatarIcon: "terminal", AvatarColor: "sky", SectionID: &secWorkID, SortOrder: 0, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-s2", UserID: "u1", Name: "分组乙", AvatarIcon: "code", AvatarColor: "violet", SectionID: &secWorkID, SortOrder: 1, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-u1", UserID: "u1", Name: "自由甲", AvatarIcon: "compass", AvatarColor: "coral", SortOrder: 0, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-u2", UserID: "u1", Name: "自由乙", AvatarIcon: "book", AvatarColor: "emerald", SortOrder: 1, CreatedAt: now, UpdatedAt: now},
+	}
+
+	// Unit-level verification of resolveSidebarDropRequest across same-slot and adjacent no-op slots.
+	layout := buildSidebarLayout(bots, []protocol.BotSectionDTO{secWork}, "")
+	if _, ok := resolveSidebarDropRequest(bots[0], sidebarDropTarget{Kind: dropZonePinned, TargetIndex: 0}, layout); ok {
+		t.Fatalf("expected pinned bot-p1 drop to index 0 to be no-op")
+	}
+	if _, ok := resolveSidebarDropRequest(bots[0], sidebarDropTarget{Kind: dropZonePinned, TargetIndex: adjustIndexForSameZone(layout.PinnedIDs, "bot-p1", 1)}, layout); ok {
+		t.Fatalf("expected pinned bot-p1 drop to adjacent slot i+1 (adjusted to 0) to be no-op")
+	}
+	if _, ok := resolveSidebarDropRequest(bots[2], sidebarDropTarget{Kind: dropZoneSection, SectionID: secWorkID, TargetIndex: 0}, layout); ok {
+		t.Fatalf("expected section bot-s1 drop to index 0 to be no-op")
+	}
+	if _, ok := resolveSidebarDropRequest(bots[4], sidebarDropTarget{Kind: dropZoneUngrouped, TargetIndex: 0}, layout); ok {
+		t.Fatalf("expected ungrouped bot-u1 drop to index 0 to be no-op")
+	}
+	if _, ok := resolveSidebarDropRequest(bots[4], sidebarDropTarget{Kind: dropZoneUngrouped, TargetIndex: 1}, layout); !ok {
+		t.Fatalf("expected ungrouped bot-u1 drop to index 1 (reorder) to succeed")
+	}
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBotSections([]protocol.BotSectionDTO{secWork})
+	sh.App.SetBots(bots)
+	sh.App.SetSelectedBotID("bot-p1")
+	sh.App.SidebarWidth.Set(240)
+	sh.App.SidebarCompact.Set(false)
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	for _, label := range []string{"置顶甲", "分组甲", "自由甲"} {
+		rect, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("expected sidebar item %q", label)
+		}
+		origin := ui.Point{X: rect.X + rect.W/2, Y: rect.Y + rect.H/2}
+		tt.PressButton(origin, 0, 1)
+		// Move > 5px away to activate drag, then return to origin and release.
+		tt.MoveTo(ui.Point{X: origin.X + 12, Y: origin.Y + 12})
+		tt.Frame()
+		tt.MoveTo(origin)
+		tt.Frame()
+		tt.ReleaseButton(origin, 0)
+		tt.Advance(100 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := orgCount.Load(); got != 0 {
+		t.Fatalf("P1-3: dropping pinned/section/ungrouped bots back onto origin must send 0 /organize requests, got %d", got)
+	}
+}
+
+// TestHeadlessV45Round2_StandaloneMemory409ConflictDialogScoped verifies P1-2:
+// Editing memory inside a standalone single-bot window and hitting HTTP 409 Conflict
+// displays the de-technified conflict dialog inside THAT standalone window, does NOT duplicate it
+// in the main window, and clicking "覆盖保存我的内容" succeeds and clears MemoryConflict.
+func TestHeadlessV45Round2_StandaloneMemory409ConflictDialogScoped(t *testing.T) {
+	now := time.Now().UTC()
+	bot2ID := "bot-2"
+	var patchCount atomic.Int32
+	var mu sync.Mutex
+	var lastSavedContent string
+	var lastSavedVersion int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/memories/mem-sa-1":
+			var req protocol.UpdateMemoryRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			n := patchCount.Add(1)
+			if n == 1 && req.Version == 1 {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    protocol.ErrConflict,
+						"message": "memory version conflict",
+						"details": protocol.MemoryConflictDetails{
+							Latest: protocol.MemoryDTO{
+								ID:        "mem-sa-1",
+								UserID:    "u1",
+								Scope:     protocol.MemoryScopeBot,
+								BotID:     &bot2ID,
+								Content:   "服务端最新偏好",
+								Tier:      protocol.MemoryTierHot,
+								Version:   2,
+								CreatedAt: now,
+								UpdatedAt: now,
+							},
+						},
+					},
+				})
+				return
+			}
+			mu.Lock()
+			if req.Content != nil {
+				lastSavedContent = *req.Content
+			}
+			lastSavedVersion = req.Version
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.MemoryDTO{
+					ID:        "mem-sa-1",
+					UserID:    "u1",
+					Scope:     protocol.MemoryScopeBot,
+					BotID:     &bot2ID,
+					Content:   lastSavedContent,
+					Tier:      protocol.MemoryTierHot,
+					Version:   3,
+					CreatedAt: now,
+					UpdatedAt: now,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			mu.Lock()
+			cur := lastSavedContent
+			mu.Unlock()
+			if cur == "" {
+				cur = "旧记忆内容"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.ListMemoriesResponse{
+					Scope: protocol.MemoryScopeBot,
+					BotID: &bot2ID,
+					Memories: []protocol.MemoryDTO{{
+						ID:        "mem-sa-1",
+						UserID:    "u1",
+						Scope:     protocol.MemoryScopeBot,
+						BotID:     &bot2ID,
+						Content:   cur,
+						Tier:      protocol.MemoryTierHot,
+						Version:   3,
+						CreatedAt: now,
+						UpdatedAt: now,
+					}},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v45_r2_sa_conflict.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	sec := model.NewMemorySecretStore()
+	cli := model.NewClient(srv.URL, "dev-sa-409", sec, srv.Client())
+	app := model.NewAppState(st, cli, sec)
+	defer app.Shutdown()
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u1", Name: "Fairy", AvatarIcon: "sparkles", AvatarColor: "ink", IsDefault: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-2", UserID: "u1", Name: "代码搭档", AvatarIcon: "terminal", AvatarColor: "sky", CreatedAt: now, UpdatedAt: now},
+	})
+	sh.App.SetSelectedBotID("bot-1")
+	memItem := protocol.MemoryDTO{
+		ID:        "mem-sa-1",
+		UserID:    "u1",
+		Scope:     protocol.MemoryScopeBot,
+		BotID:     &bot2ID,
+		Content:   "旧记忆内容",
+		Tier:      protocol.MemoryTierHot,
+		Version:   1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	sh.App.BotState("bot-2").Memory.Memories.Set([]protocol.MemoryDTO{memItem})
+
+	// Render BOTH standalone window for bot-2 AND main window concurrently, routing AppState UI dispatch via uiCtx.Post.
+	var saCtx *ui.Context
+	inspOpen := ui.NewSignal(true)
+	inspTab := ui.NewSignal(InspectorTabMemory)
+	searchOpen := ui.NewSignal(false)
+	ttSA := ui.NewTester(func() {
+		if saCtx == nil {
+			saCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { saCtx.Post(fn) })
+		}
+		renderStandaloneBotView(sh, "bot-2", inspOpen, inspTab, searchOpen, nil)
+	}, 1180, 720)
+	ttSA.SetTitleBar(ui.TitleBar{Height: 52, Left: 76})
+	ttSA.Frame()
+
+	ttMain := ui.NewTester(func() {
+		renderRootView(sh)
+	}, 1280, 820)
+	ttMain.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	ttMain.Frame()
+
+	// Edit memory directly inside standalone window UI -> hits 409 Conflict with SourceWindowID="standalone:bot-2"!
+	if err := ttSA.Click("编辑"); err != nil {
+		t.Fatalf("click 编辑 in standalone window: %v", err)
+	}
+	ttSA.Frame()
+	if err := ttSA.Click("保存修改"); err != nil {
+		t.Fatalf("click 保存修改 in standalone window: %v", err)
+	}
+	waitConflict := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitConflict) && sh.App.MemoryConflict.Peek() == nil {
+		time.Sleep(15 * time.Millisecond)
+		ttSA.Frame()
+	}
+	conflict := sh.App.MemoryConflict.Peek()
+	if conflict == nil || conflict.SourceWindowID != "standalone:bot-2" {
+		t.Fatalf("expected MemoryConflict with SourceWindowID=standalone:bot-2, got %+v", conflict)
+	}
+
+	// Frame BOTH windows: standalone window MUST show the 409 dialog; main window MUST NOT!
+	ttSA.Frame()
+	ttMain.Frame()
+
+	for _, want := range []string{"记忆内容有更新", "覆盖保存我的内容", "放弃修改，保留最新", "服务端最新偏好"} {
+		if !ttSA.HasText(want) {
+			t.Fatalf("P1-2: standalone window missing 409 conflict dialog text %q, texts=%v", want, ttSA.Texts())
+		}
+	}
+	if ttMain.HasText("记忆内容有更新") {
+		t.Fatalf("P1-2: main window MUST NOT duplicate standalone 409 conflict dialog")
+	}
+
+	// Click "覆盖保存我的内容" in standalone window -> saves with version 2 and clears MemoryConflict!
+	if err := ttSA.Click("覆盖保存我的内容"); err != nil {
+		t.Fatalf("click 覆盖保存我的内容: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sh.App.MemoryConflict.Peek() != nil {
+		time.Sleep(15 * time.Millisecond)
+		ttSA.Frame()
+	}
+	ttSA.Frame()
+	ttMain.Frame()
+	if sh.App.MemoryConflict.Peek() != nil {
+		t.Fatalf("expected MemoryConflict cleared after clicking 覆盖保存我的内容")
+	}
+	if ttSA.HasText("记忆内容有更新") {
+		t.Fatalf("expected standalone conflict dialog closed after overwrite save")
+	}
+	mu.Lock()
+	gotContent := lastSavedContent
+	gotVer := lastSavedVersion
+	mu.Unlock()
+	if gotContent != "旧记忆内容" || gotVer != 2 {
+		t.Fatalf("expected overwrite PATCH with content=旧记忆内容 version=2, got content=%q version=%d", gotContent, gotVer)
+	}
+}
+
+// TestHeadlessV45Round2_CompactZeroPinnedDropzoneAndPerWindowInspectorDrag verifies P2-1, P2-3, and P2-4:
+// - P2-1: 88px compact rail mounts 0-pinned dropzone when dragging a bot and submits OrganizeBot(is_pinned=true).
+// - P2-3: Per-window inspectorDragging signals are isolated across windows (dragging Window A does NOT toggle Window B).
+// - P2-4: Selected pinned card & compact rail badge cutout + section rename select-all render cleanly with zero reactive warnings.
+func TestHeadlessV45Round2_CompactZeroPinnedDropzoneAndPerWindowInspectorDrag(t *testing.T) {
+	now := time.Now().UTC()
+	var orgCount atomic.Int32
+	var mu sync.Mutex
+	var lastOrgBotID string
+	var lastOrgReq protocol.OrganizeBotRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/organize") {
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/bots/"), "/organize")
+			var req protocol.OrganizeBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			lastOrgBotID = id
+			lastOrgReq = req
+			mu.Unlock()
+			orgCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.OrganizeBotResponse{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v45_r2_p2.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	sec := model.NewMemorySecretStore()
+	cli := model.NewClient(srv.URL, "dev-p2", sec, srv.Client())
+	app := model.NewAppState(st, cli, sec)
+	defer app.Shutdown()
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u1", Name: "助手一", AvatarIcon: "sparkles", AvatarColor: "ink", IsDefault: true, IsPinned: false, UnreadCount: 2, SortOrder: 0, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-2", UserID: "u1", Name: "助手二", AvatarIcon: "compass", AvatarColor: "coral", IsPinned: false, SortOrder: 1, CreatedAt: now, UpdatedAt: now},
+	})
+	sh.App.SetSelectedBotID("bot-1")
+	sh.App.SidebarCompact.Set(true)
+
+	// 1. P2-1: 88px compact rail 0-pinned dropzone!
+	var compactCtx *ui.Context
+	ttCompact := ui.NewTester(func() {
+		if compactCtx == nil {
+			compactCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { compactCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	ttCompact.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	ttCompact.Frame()
+
+	b2Rect, ok := ttCompact.Find("助手二")
+	if !ok {
+		t.Fatalf("expected 助手二 in 88px compact rail")
+	}
+	startPt := ui.Point{X: b2Rect.X + b2Rect.W/2, Y: b2Rect.Y + b2Rect.H/2}
+	ttCompact.PressButton(startPt, 0, 1)
+	ttCompact.MoveTo(ui.Point{X: startPt.X, Y: startPt.Y - 14})
+	ttCompact.Frame()
+
+	dzRect, ok := ttCompact.Find("置顶落区")
+	if !ok {
+		t.Fatalf("P2-1: expected 置顶落区 mounted in 88px compact rail when 0 pinned bots exist")
+	}
+	dzPt := ui.Point{X: dzRect.X + dzRect.W/2, Y: dzRect.Y + dzRect.H/2}
+	ttCompact.MoveTo(dzPt)
+	ttCompact.Frame()
+	ttCompact.ReleaseButton(dzPt, 0)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && orgCount.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+		ttCompact.Frame()
+	}
+	mu.Lock()
+	gotID := lastOrgBotID
+	gotReq := lastOrgReq
+	mu.Unlock()
+	if orgCount.Load() != 1 || gotID != "bot-2" || gotReq.IsPinned == nil || !*gotReq.IsPinned {
+		t.Fatalf("P2-1: expected compact drop onto 置顶落区 to pin bot-2, got count=%d id=%q req=%+v", orgCount.Load(), gotID, gotReq)
+	}
+
+	// 2. P2-3: Per-window inspectorDragging isolation across two open windows sharing the same ShellUI!
+	dragWinA := ui.NewSignal(false)
+	dragWinB := ui.NewSignal(false)
+	winWMemo := ui.NewMemo(func() float32 { return 1200 })
+	zeroLeft := ui.NewMemo(func() float32 { return 0 })
+	widthMemo := ui.NewMemo(func() float32 { return model.ClampInspectorWidth(sh.App.InspectorWidth.Get()) })
+
+	ttWinA := ui.NewTester(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.Box().Style(s.Grow(1), s.Height(s.Fill))
+			renderInspectorResizer(sh, winWMemo, zeroLeft, dragWinA)
+			renderInspector(sh, false, widthMemo, dragWinA)
+		})
+	}, 1200, 720)
+	ttWinB := ui.NewTester(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.Box().Style(s.Grow(1), s.Height(s.Fill))
+			renderInspectorResizer(sh, winWMemo, zeroLeft, dragWinB)
+			renderInspector(sh, false, widthMemo, dragWinB)
+		})
+	}, 1200, 720)
+	ttWinA.Frame()
+	ttWinB.Frame()
+
+	resizerA, ok := ttWinA.Find("调整右侧栏宽度")
+	if !ok {
+		t.Fatalf("expected resizer in Window A")
+	}
+	ptA := ui.Point{X: resizerA.X + resizerA.W/2, Y: 300}
+	ttWinA.PressButton(ptA, 0, 1)
+	ttWinA.MoveTo(ui.Point{X: ptA.X - 40, Y: 300})
+	ttWinA.Frame()
+	ttWinB.Frame()
+	if !dragWinA.Peek() || dragWinB.Peek() {
+		t.Fatalf("P2-3: dragging Window A must set dragWinA=true and keep dragWinB=false, got A=%v B=%v", dragWinA.Peek(), dragWinB.Peek())
+	}
+	ttWinA.ReleaseButton(ui.Point{X: ptA.X - 40, Y: 300}, 0)
+	ttWinA.Frame()
+	if dragWinA.Peek() || dragWinB.Peek() {
+		t.Fatalf("P2-3: releasing Window A must clear dragWinA=false and keep dragWinB=false, got A=%v B=%v", dragWinA.Peek(), dragWinB.Peek())
+	}
+
+	// 3. P2-4: Section rename dialog opens cleanly with select-all (zero reactive warnings).
+	sh.SectionDialogMode.Set("rename")
+	sh.SectionDialogTargetID.Set("sec-1")
+	sh.SectionDialogName.Set("工作分组")
+	sh.SectionDialogOpen.Set(true)
+	ttCompact.Frame()
+	if !ttCompact.HasText("重命名分组") {
+		t.Fatalf("P2-4: expected 重命名分组 dialog open")
+	}
+	if ow := ttCompact.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := ttCompact.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked: %v", ut)
+	}
+	if se := ttCompact.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
 	}
 }

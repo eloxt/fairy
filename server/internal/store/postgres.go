@@ -655,7 +655,7 @@ func (s *PostgresStore) MarkBotRead(ctx context.Context, userID, botID string, l
 	}
 	row := s.db.QueryRow(ctx, `
 		UPDATE bots
-		SET last_read_seq = GREATEST(last_read_seq, CASE WHEN $3 = 0 THEN last_message_seq ELSE $3 END),
+		SET last_read_seq = GREATEST(last_read_seq, CASE WHEN $3 = 0 THEN last_message_seq ELSE LEAST(last_message_seq, $3) END),
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
 		RETURNING `+botSelectCols,

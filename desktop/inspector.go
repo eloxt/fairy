@@ -36,20 +36,23 @@ type inspectorBotFormState struct {
 // docked right Inspector, overlaid with an 8px invisible col-resize hotzone, 2px centered highlight
 // (neutral on hover, theme blue on drag — 100% parity with left sidebar resizer), dynamic clamping
 // protecting center chat canvas >= 420px, double-click reset to 282px, and ZERO floating pixel badges.
-func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[float32]) {
+func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[float32], inspectorDragging *ui.Signal[bool]) {
 	ctx := ui.Current()
+	if inspectorDragging == nil {
+		inspectorDragging = ui.NewSignal(false)
+	}
 	hovered := ui.NewSignal(false)
 	var dragging bool
 	var startX, startW float32
 
 	ui.OnCleanup(func() {
-		if !dragging && !sh.InspectorDragging.Peek() {
+		if !dragging && !inspectorDragging.Peek() {
 			return
 		}
 		dragging = false
 		w := model.ClampInspectorWidth(sh.App.InspectorWidth.Peek())
 		finish := func() {
-			sh.InspectorDragging.Set(false)
+			inspectorDragging.Set(false)
 			_ = sh.App.SetInspectorWidth(w)
 		}
 		if ctx != nil {
@@ -100,7 +103,7 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 				}
 				if ev.Clicks >= 2 {
 					dragging = false
-					sh.InspectorDragging.Set(false)
+					inspectorDragging.Set(false)
 					sh.ResetInspectorWidth()
 					return
 				}
@@ -108,9 +111,9 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 				startX = ev.Window.X
 				winW, leftW := peekDims()
 				startW = model.ClampInspectorWidthForWindow(sh.App.InspectorWidth.Peek(), winW, leftW)
-				sh.InspectorDragging.Set(true)
+				inspectorDragging.Set(true)
 			case ui.PointerMove:
-				if !dragging || !sh.InspectorDragging.Peek() {
+				if !dragging || !inspectorDragging.Peek() {
 					dragging = false
 					return
 				}
@@ -124,7 +127,7 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 					return
 				}
 				dragging = false
-				sh.InspectorDragging.Set(false)
+				inspectorDragging.Set(false)
 				_ = sh.App.SetInspectorWidth(sh.App.InspectorWidth.Peek())
 			}
 		})
@@ -137,7 +140,7 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 				s.Left(3),
 				s.Width(2),
 				s.Dynamic(func() s.Attr {
-					if sh.InspectorDragging.Get() {
+					if inspectorDragging.Get() {
 						return s.Background(resizerDragBlueColor())
 					}
 					if hovered.Get() {
@@ -151,7 +154,7 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 	})
 }
 
-func renderInspector(sh *ShellUI, animateEnter bool, widthMemo *ui.Memo[float32]) {
+func renderInspector(sh *ShellUI, animateEnter bool, widthMemo *ui.Memo[float32], inspectorDragging *ui.Signal[bool]) {
 	// Subscribe only to active bot ID presence so background unread refreshes on Bots
 	// never tear down active form edits or open memory dialogs.
 	activeBotID := ui.NewMemo(func() string {
@@ -166,7 +169,7 @@ func renderInspector(sh *ShellUI, animateEnter bool, widthMemo *ui.Memo[float32]
 		}
 		return ""
 	})
-	renderInspectorForBot(sh, activeBotID, mainWindowChatBindings(sh), widthMemo, animateEnter, false)
+	renderInspectorForBot(sh, activeBotID, mainWindowChatBindings(sh), widthMemo, animateEnter, false, inspectorDragging)
 }
 
 func renderInspectorForBot(
@@ -176,8 +179,12 @@ func renderInspectorForBot(
 	widthMemo *ui.Memo[float32],
 	animateEnter bool,
 	isDrawer bool,
+	inspectorDragging *ui.Signal[bool],
 ) {
 	deleteConfirmOpen := ui.NewSignal(false)
+	if inspectorDragging == nil {
+		inspectorDragging = ui.NewSignal(false)
+	}
 	if widthMemo == nil {
 		widthMemo = ui.NewMemo(func() float32 {
 			return model.ClampInspectorWidth(sh.App.InspectorWidth.Get())
@@ -193,7 +200,7 @@ func renderInspectorForBot(
 		s.Background(inspectorSurfaceColor()),
 		s.Overflow(s.Clip),
 		s.Dynamic(func() s.Attr {
-			if sh.InspectorDragging.Get() {
+			if inspectorDragging.Get() {
 				return ui.Animate(&ui.Transition{Opacity: true, Animation: animInspector240})
 			}
 			return ui.Animate(&ui.Transition{Width: true, Opacity: true, Animation: animInspector240})
@@ -399,7 +406,7 @@ func renderInspectorForBot(
 							s.Enter(s.Opacity(0), s.X(-6)),
 						).Children(func() {
 							botIDCopy := b.ID
-							renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, bindings.Memory, true)
+							renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, bindings.Memory, true, bindings.SourceWindowID)
 						})
 					})
 				})

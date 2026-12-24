@@ -14,10 +14,13 @@ import (
 )
 
 const (
-	sidebarDragDeadzonePx    float32 = 5
-	sectionHoverExpandDelay          = 450 * time.Millisecond
-	pinnedGridThreeColMinW   float32 = 224
-	pinnedGridLargeIconMinW  float32 = 280
+	sidebarDragDeadzonePx       float32 = 5
+	sidebarDragAutoScrollZonePx float32 = 32
+	sidebarDragAutoScrollTick           = 16 * time.Millisecond
+	sidebarDragAutoScrollMaxPx  float32 = 12
+	sectionHoverExpandDelay             = 450 * time.Millisecond
+	pinnedGridThreeColMinW      float32 = 224
+	pinnedGridLargeIconMinW     float32 = 280
 )
 
 // pinnedGridLayout computes the V4.5 adaptive pinned grid column count (2 or 3)
@@ -199,6 +202,8 @@ type sidebarDragState struct {
 type sidebarDragTracker struct {
 	mu           sync.Mutex
 	sidebarEl    ui.Element
+	scrollEl     ui.Element
+	scrollState  *ui.ScrollState
 	emptyPinEl   ui.Element
 	ungroupedEl  ui.Element
 	pinnedEls    map[string]ui.Element // botID -> tile element
@@ -206,8 +211,11 @@ type sidebarDragTracker struct {
 	sectionHdrEl map[string]ui.Element // sectionID -> header element
 	sectionBoxEl map[string]ui.Element // sectionID -> section container element
 
-	hoverSecID  string
-	hoverCancel func()
+	cancelGen        uint64
+	hoverSecID       string
+	hoverCancel      func()
+	autoScrollDir    float32
+	autoScrollCancel func()
 
 	// SuppressClickBotID prevents the mouseup click from selecting a bot when a drag just completed.
 	SuppressClickBotID string
@@ -230,6 +238,123 @@ func (d *sidebarDragTracker) setSidebarEl(el ui.Element) {
 	d.mu.Lock()
 	d.sidebarEl = el
 	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) setScrollContainer(el ui.Element, st *ui.ScrollState) {
+	d.mu.Lock()
+	d.scrollEl = el
+	d.scrollState = st
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) currentCancelGen() uint64 {
+	d.mu.Lock()
+	g := d.cancelGen
+	d.mu.Unlock()
+	return g
+}
+
+func (d *sidebarDragTracker) stopAutoScroll() {
+	d.mu.Lock()
+	cancel := d.autoScrollCancel
+	d.autoScrollCancel = nil
+	d.autoScrollDir = 0
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (d *sidebarDragTracker) updateAutoScroll(ctx *ui.Context, py float32) {
+	d.mu.Lock()
+	el := d.scrollEl
+	st := d.scrollState
+	d.mu.Unlock()
+	if !el.Valid() || st == nil || ctx == nil {
+		d.stopAutoScroll()
+		return
+	}
+	r := el.Bounds()
+	if r.H <= 0 {
+		d.stopAutoScroll()
+		return
+	}
+	var step float32
+	if py < r.Y+sidebarDragAutoScrollZonePx && py >= r.Y-24 {
+		ratio := (r.Y + sidebarDragAutoScrollZonePx - py) / sidebarDragAutoScrollZonePx
+		if ratio < 0.25 {
+			ratio = 0.25
+		}
+		if ratio > 1 {
+			ratio = 1
+		}
+		step = -ratio * sidebarDragAutoScrollMaxPx
+	} else if py > r.Y+r.H-sidebarDragAutoScrollZonePx && py <= r.Y+r.H+24 {
+		ratio := (py - (r.Y + r.H - sidebarDragAutoScrollZonePx)) / sidebarDragAutoScrollZonePx
+		if ratio < 0.25 {
+			ratio = 0.25
+		}
+		if ratio > 1 {
+			ratio = 1
+		}
+		step = ratio * sidebarDragAutoScrollMaxPx
+	}
+	if step == 0 {
+		d.stopAutoScroll()
+		return
+	}
+
+	d.mu.Lock()
+	d.autoScrollDir = step
+	needStart := d.autoScrollCancel == nil
+	d.mu.Unlock()
+	if !needStart {
+		return
+	}
+
+	var schedule func()
+	schedule = func() {
+		cancel := ctx.After(sidebarDragAutoScrollTick, func() {
+			if !d.State.Peek().Active {
+				d.stopAutoScroll()
+				return
+			}
+			d.mu.Lock()
+			dir := d.autoScrollDir
+			scrollSt := d.scrollState
+			d.autoScrollCancel = nil
+			d.mu.Unlock()
+			if dir == 0 || scrollSt == nil {
+				return
+			}
+			curY := scrollSt.Y()
+			maxY := scrollSt.MaxY()
+			nextY := curY + dir
+			if nextY < 0 {
+				nextY = 0
+			}
+			if nextY > maxY {
+				nextY = maxY
+			}
+			if nextY != curY {
+				scrollSt.ScrollTo(0, nextY)
+			}
+			d.mu.Lock()
+			stillRunning := d.autoScrollDir != 0 && d.State.Peek().Active
+			d.mu.Unlock()
+			if stillRunning {
+				schedule()
+			}
+		})
+		d.mu.Lock()
+		if d.autoScrollDir != 0 && d.State.Peek().Active {
+			d.autoScrollCancel = cancel
+		} else if cancel != nil {
+			cancel()
+		}
+		d.mu.Unlock()
+	}
+	schedule()
 }
 
 func (d *sidebarDragTracker) setEmptyPinEl(el ui.Element) {
@@ -304,6 +429,10 @@ func (d *sidebarDragTracker) cancelHoverExpand() {
 }
 
 func (d *sidebarDragTracker) cancelDrag() {
+	d.mu.Lock()
+	d.cancelGen++
+	d.mu.Unlock()
+	d.stopAutoScroll()
 	d.cancelHoverExpand()
 	if d.State.Peek().Active {
 		d.State.Set(sidebarDragState{})
@@ -627,15 +756,43 @@ func adjustIndexForSameZone(zoneIDs []string, draggedID string, rawIdx int) int 
 	return rawIdx
 }
 
+func isSamePositionDrop(zoneIDs []string, botID string, targetIdx int) bool {
+	if len(zoneIDs) == 0 {
+		return false
+	}
+	curIdx := -1
+	for i, id := range zoneIDs {
+		if id == botID {
+			curIdx = i
+			break
+		}
+	}
+	if curIdx < 0 {
+		return false
+	}
+	clamped := targetIdx
+	if clamped < 0 {
+		clamped = 0
+	}
+	if clamped >= len(zoneIDs) {
+		clamped = len(zoneIDs) - 1
+	}
+	return clamped == curIdx
+}
+
 // resolveSidebarDropRequest translates a drop target into an atomic OrganizeBotRequest.
-// Returns (_, false) if the drop is a no-op or canceled.
-func resolveSidebarDropRequest(dragged protocol.BotDTO, target sidebarDropTarget) (protocol.OrganizeBotRequest, bool) {
+// Returns (_, false) if the drop is a no-op (dropping back into the exact same zone & position)
+// or canceled so zero redundant HTTP organize calls or SSE broadcasts are emitted.
+func resolveSidebarDropRequest(dragged protocol.BotDTO, target sidebarDropTarget, layout sidebarLayoutData) (protocol.OrganizeBotRequest, bool) {
 	idx := target.TargetIndex
 	if idx < 0 {
 		idx = 0
 	}
 	switch target.Kind {
 	case dropZoneEmptyPin, dropZonePinned:
+		if dragged.IsPinned && isSamePositionDrop(layout.PinnedIDs, dragged.ID, idx) {
+			return protocol.OrganizeBotRequest{}, false
+		}
 		pinTrue := true
 		// Pinning strictly preserves SectionID (do not pass SectionID / ClearSection).
 		return protocol.OrganizeBotRequest{
@@ -646,6 +803,16 @@ func resolveSidebarDropRequest(dragged protocol.BotDTO, target sidebarDropTarget
 		if target.SectionID == "" {
 			return protocol.OrganizeBotRequest{}, false
 		}
+		if !dragged.IsPinned && dragged.SectionID != nil && *dragged.SectionID == target.SectionID {
+			for _, bucket := range layout.Sections {
+				if bucket.Section.ID == target.SectionID {
+					if isSamePositionDrop(bucket.BotIDs, dragged.ID, idx) {
+						return protocol.OrganizeBotRequest{}, false
+					}
+					break
+				}
+			}
+		}
 		pinFalse := false
 		secID := target.SectionID
 		return protocol.OrganizeBotRequest{
@@ -654,6 +821,9 @@ func resolveSidebarDropRequest(dragged protocol.BotDTO, target sidebarDropTarget
 			TargetIndex: &idx,
 		}, true
 	case dropZoneUngrouped:
+		if !dragged.IsPinned && dragged.SectionID == nil && isSamePositionDrop(layout.UngroupedIDs, dragged.ID, idx) {
+			return protocol.OrganizeBotRequest{}, false
+		}
 		pinFalse := false
 		clearSec := true
 		return protocol.OrganizeBotRequest{
@@ -677,6 +847,7 @@ func attachSidebarDragPointer(
 	ctx := ui.Current()
 	var pressed bool
 	var dragging bool
+	var startGen uint64
 	var startX, startY float32
 
 	ui.OnCleanup(func() {
@@ -707,10 +878,17 @@ func attachSidebarDragPointer(
 			}
 			pressed = true
 			dragging = false
+			startGen = dnd.currentCancelGen()
 			startX = ev.Window.X
 			startY = ev.Window.Y
 		case ui.PointerMove:
 			if !pressed {
+				return
+			}
+			// P1-1: If drag was canceled (e.g. via Escape), permanently invalidate this gesture until next Press.
+			if dnd.currentCancelGen() != startGen {
+				pressed = false
+				dragging = false
 				return
 			}
 			dx := ev.Window.X - startX
@@ -734,12 +912,13 @@ func attachSidebarDragPointer(
 				PointerY:  ev.Window.Y,
 				Target:    target,
 			})
+			dnd.updateAutoScroll(ctx, ev.Window.Y)
 		case ui.PointerRelease:
 			wasPressed := pressed
 			wasDragging := dragging
 			pressed = false
 			dragging = false
-			if !wasPressed || !wasDragging {
+			if !wasPressed || !wasDragging || dnd.currentCancelGen() != startGen {
 				return
 			}
 			st := dnd.State.Peek()
@@ -752,7 +931,8 @@ func attachSidebarDragPointer(
 			if bot == nil {
 				return
 			}
-			req, ok := resolveSidebarDropRequest(*bot, st.Target)
+			layout := buildSidebarLayout(sh.App.Bots.Peek(), sh.App.BotSections.Peek(), "")
+			req, ok := resolveSidebarDropRequest(*bot, st.Target, layout)
 			if !ok {
 				return
 			}

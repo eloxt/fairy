@@ -216,15 +216,62 @@ func renderSidebar(sh *ShellUI) {
 			return buildCompactRailEntries(sh.App.Bots.Get(), sh.App.BotSections.Get())
 		}, slices.Equal)
 
-		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+		scrollState := ui.NewScrollState()
+		sv := ui.ScrollView().TrackScroll(scrollState).Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
+		dnd.setScrollContainer(sv, scrollState)
+		ui.OnCleanup(func() { dnd.setScrollContainer(ui.Element{}, nil) })
+		sv.Children(func() {
 			ui.Show(compactMemo, func() {
-				// 88px Icon-Only Compact Rail: centered 48x48 capsules + 36px/30px hairlines
+				// 88px Icon-Only Compact Rail: optional 0-pinned dropzone + centered 48x48 capsules + 36px/30px hairlines
 				ui.Column().Style(
 					s.Width(s.Fill),
 					s.Padding(4, 0, 10, 0),
 					s.Gap(4),
 					s.Align(s.Center),
 				).Children(func() {
+					// P2-1: 0-pinned dropzone in 88px compact rail when user drags a bot
+					ui.Show(func() bool {
+						return len(layoutMemo.Get().PinnedIDs) == 0 && dnd.State.Get().Active
+					}, func() {
+						dz := ui.Box().Label("置顶落区").Tooltip("拖到此处置顶").Style(
+							s.Size(52, 44),
+							s.Radius(14),
+							s.BorderWidth(1.5),
+							s.BorderStyle(s.Dashed),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.NoShrink(true),
+							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Animation: animDropzone160}),
+							s.Enter(s.Collapse(true), s.Opacity(0)),
+							s.Exit(s.Collapse(true), s.Opacity(0)),
+							s.Dynamic(func() s.Attr {
+								if dnd.State.Get().Target.Kind == dropZoneEmptyPin {
+									return s.Of(
+										s.BorderColor(dragAccentBlueColor()),
+										s.Background(dragDropTintColor()),
+									)
+								}
+								return s.Of(
+									s.BorderColor(dragDashedBorderColor()),
+									s.Background(s.Transparent),
+								)
+							}),
+						)
+						dnd.setEmptyPinEl(dz)
+						ui.OnCleanup(func() { dnd.setEmptyPinEl(ui.Element{}) })
+						dz.Children(func() {
+							ui.Text("置顶").Style(
+								s.FontSize(11),
+								s.FontWeight(s.Medium),
+								s.Dynamic(func() s.Attr {
+									if dnd.State.Get().Target.Kind == dropZoneEmptyPin {
+										return s.TextColor(dragAccentBlueColor())
+									}
+									return s.TextColor(sectionHeaderTextColor())
+								}),
+							)
+						})
+					})
 					ui.For(compactEntriesMemo, func(e compactRailEntry) string { return e.Key }, func(e compactRailEntry) {
 						if e.IsDivider {
 							ui.Box().Style(
@@ -745,7 +792,7 @@ func renderPinnedBotTile(
 					)
 				}),
 			)
-			// Top-right badge: streaming takes priority over unread
+			// Top-right badge: streaming takes priority over unread; cutout border dynamically tracks card fill
 			ui.Show(streamingMemo, func() {
 				ui.Box().Label("生成中").Tooltip("生成中").Style(
 					s.Position(s.Absolute),
@@ -754,9 +801,15 @@ func renderPinnedBotTile(
 					s.Size(10),
 					s.Radius(999),
 					s.BorderWidth(2),
-					s.BorderColor(sidebarSurfaceColor()),
 					s.Dynamic(func() s.Attr {
-						return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
+						border := sidebarSurfaceColor()
+						if selectedMemo.Get() {
+							border = sidebarSelectedBg()
+						}
+						return s.Of(
+							s.BorderColor(border),
+							s.Background(botIconColorForID(metaMemo.Get().AvatarColor)),
+						)
 					}),
 				).PassThrough(true)
 			})
@@ -770,9 +823,15 @@ func renderPinnedBotTile(
 					s.Size(10),
 					s.Radius(999),
 					s.BorderWidth(2),
-					s.BorderColor(sidebarSurfaceColor()),
 					s.Dynamic(func() s.Attr {
-						return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
+						border := sidebarSurfaceColor()
+						if selectedMemo.Get() {
+							border = sidebarSelectedBg()
+						}
+						return s.Of(
+							s.BorderColor(border),
+							s.Background(botIconColorForID(metaMemo.Get().AvatarColor)),
+						)
 					}),
 				).PassThrough(true)
 			})
@@ -1158,7 +1217,7 @@ func renderCompactRailBotItem(
 		}
 
 		ui.Box().Style(
-			s.Size(34),
+			s.Size(36),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.NoShrink(true),
@@ -1168,7 +1227,7 @@ func renderCompactRailBotItem(
 			ui.Icon(func() *ui.SVG {
 				return botAvatarSVG(metaMemo.Get().AvatarIcon)
 			}).Style(
-				s.Size(30),
+				s.Size(34),
 				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
 					return s.TextColor(botIconColorForID(metaMemo.Get().AvatarColor))
@@ -1179,14 +1238,20 @@ func renderCompactRailBotItem(
 			}, func() {
 				ui.Box().Style(
 					s.Position(s.Absolute),
-					s.Top(1),
-					s.Right(1),
+					s.Top(0),
+					s.Right(0),
 					s.Size(7),
 					s.Radius(999),
 					s.BorderWidth(1.5),
-					s.BorderColor(sidebarSurfaceColor()),
 					s.Dynamic(func() s.Attr {
-						return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
+						border := sidebarSurfaceColor()
+						if selectedMemo.Get() {
+							border = sidebarSelectedBg()
+						}
+						return s.Of(
+							s.BorderColor(border),
+							s.Background(botIconColorForID(metaMemo.Get().AvatarColor)),
+						)
 					}),
 				).PassThrough(true)
 			})
@@ -1472,7 +1537,7 @@ func renderSectionDialogs(sh *ShellUI) {
 	ctx := ui.Current()
 	errMsg := ui.NewSignal("")
 	saving := ui.NewSignal(false)
-	var nameInputEl ui.Element
+	var nameInput *ui.TextInputElement
 
 	openInit := false
 	ui.Watch(sh.SectionDialogOpen.Get, func(open, prev bool) {
@@ -1484,8 +1549,13 @@ func renderSectionDialogs(sh *ShellUI) {
 			errMsg.Set("")
 			if ctx != nil {
 				ctx.Post(func() {
-					if nameInputEl.Valid() {
-						nameInputEl.Focus()
+					if nameInput != nil && nameInput.Valid() {
+						nameInput.Focus()
+						if sh.SectionDialogMode.Peek() == "rename" {
+							if n := utf8.RuneCountInString(sh.SectionDialogName.Peek()); n > 0 {
+								nameInput.SetTextSelection(0, n)
+							}
+						}
 					}
 				})
 			}
@@ -1561,7 +1631,7 @@ func renderSectionDialogs(sh *ShellUI) {
 				Placeholder("例如：工作、学习").
 				OnSubmit(submit)
 			inp.Label("分组名称").Style(s.Width(s.Fill))
-			nameInputEl = inp.Element
+			nameInput = inp
 		})
 
 		dialogFooter(sh,

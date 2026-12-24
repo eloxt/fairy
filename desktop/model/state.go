@@ -93,7 +93,10 @@ func (r *ActiveRunStream) GetMessageIDs() (userMsgID, assistantMsgID string) {
 }
 
 // MemoryConflictDraft preserves the user's unsaved edit alongside the server's latest snapshot on 409 Conflict.
+// SourceWindowID identifies the originating window ("" = main window, "standalone:<botID>" = standalone bot window)
+// so only that window renders the 409 conflict modal without duplicating modals across open windows.
 type MemoryConflictDraft struct {
+	SourceWindowID   string
 	MemoryID         string
 	Scope            protocol.MemoryScope
 	BotID            *string
@@ -3384,6 +3387,10 @@ func (s *AppState) CreateMemory(ctx context.Context, req protocol.CreateMemoryRe
 }
 
 func (s *AppState) UpdateMemory(ctx context.Context, mem protocol.MemoryDTO, newContent string, isPinned bool, expiresAt *time.Time, clearExpiry bool) (protocol.MemoryDTO, error) {
+	return s.UpdateMemoryFromWindow(ctx, "", mem, newContent, isPinned, expiresAt, clearExpiry)
+}
+
+func (s *AppState) UpdateMemoryFromWindow(ctx context.Context, sourceWindowID string, mem protocol.MemoryDTO, newContent string, isPinned bool, expiresAt *time.Time, clearExpiry bool) (protocol.MemoryDTO, error) {
 	bID, bs := s.botStateForMemoryScope(mem.Scope, mem.BotID)
 	var tier *protocol.MemoryTier
 	if isPinned && mem.Tier == protocol.MemoryTierCold {
@@ -3403,6 +3410,7 @@ func (s *AppState) UpdateMemory(ctx context.Context, mem protocol.MemoryDTO, new
 		if errors.As(err, &conflictErr) {
 			// Preserve the user's draft completely and surface the latest server snapshot for comparison!
 			draft := &MemoryConflictDraft{
+				SourceWindowID:   sourceWindowID,
 				MemoryID:         mem.ID,
 				Scope:            mem.Scope,
 				BotID:            mem.BotID,
@@ -3437,7 +3445,7 @@ func (s *AppState) ResolveMemoryConflictSubmit(ctx context.Context, mergedConten
 	if draft == nil {
 		return nil
 	}
-	_, err := s.UpdateMemory(ctx, draft.ServerLatest, mergedContent, draft.DraftPinned, draft.DraftExpiresAt, draft.DraftClearExpiry)
+	_, err := s.UpdateMemoryFromWindow(ctx, draft.SourceWindowID, draft.ServerLatest, mergedContent, draft.DraftPinned, draft.DraftExpiresAt, draft.DraftClearExpiry)
 	if err == nil {
 		s.setCachedConflict(nil)
 		s.dispatch(func() { s.MemoryConflict.Set(nil) })
