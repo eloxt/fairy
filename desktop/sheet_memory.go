@@ -278,18 +278,6 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				IsWarn:      isWarn,
 			}
 		})
-		botIsDefaultMemo := ui.NewMemo(func() bool {
-			if scope != protocol.MemoryScopeBot || botID == nil || *botID == "" {
-				return false
-			}
-			for _, item := range sh.App.Bots.Get() {
-				if item.ID == *botID {
-					return item.IsDefault
-				}
-			}
-			return false
-		})
-
 		ui.Column().Style(
 			s.Width(s.Fill),
 			s.Gap(6),
@@ -310,7 +298,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						bv := budgetMemo.Get()
 						barCol := s.Palette.Accent
 						if scope == protocol.MemoryScopeBot && botID != nil && *botID != "" {
-							barCol = botAccentColor(sh, *botID, botIsDefaultMemo.Get())
+							barCol = botAccentColor(sh, *botID)
 						}
 						if bv.IsFull {
 							barCol = memoryDangerColor()

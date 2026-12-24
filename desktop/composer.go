@@ -91,7 +91,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 							s.Background(hoverSurfaceColor()),
 							s.BorderWidth(0, 0, 0, 2.5),
 							s.Dynamic(func() s.Attr {
-								return s.BorderColor(botAccentColor(sh, bot.ID, bot.IsDefault))
+								return s.BorderColor(botAccentColor(sh, bot.ID))
 							}),
 							s.Align(s.Center),
 							s.Justify(s.SpaceBetween),
@@ -153,7 +153,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 					s.BorderWidth(0),
 				)
 
-				// Send / Stop circular button following Bot Accent Color with smooth icon transition (#6)
+				// Send / Stop circular button following BotDTO.AvatarColor dual-mode bubble palette with smooth icon transition (#6)
 				ui.Show(func() bool { return sh.App.StreamingBotIDs.Get()[bot.ID] }, func() {
 					ui.ButtonBase().
 						Label("停止生成").
@@ -162,7 +162,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 							s.Size(32),
 							s.Radius(999),
 							s.Dynamic(func() s.Attr {
-								return s.Background(botAccentColor(sh, bot.ID, bot.IsDefault))
+								return s.Background(botBubbleColor(sh, bot.ID))
 							}),
 							s.Hover(s.Opacity(0.9)),
 							s.Pressed(s.Scale(0.92)),
@@ -174,7 +174,9 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 						).
 						OnClick(doStop).
 						Children(func() {
-							renderIcon(sh, "stop.fill", svgStopSquare, 11.5, s.Hex("#FFFFFF"))
+							ui.Dynamic(func() {
+								renderIcon(sh, "stop.fill", svgStopSquare, 11.5, botBubbleTextColor(sh, bot.ID))
+							})
 						})
 				}, func() {
 					ui.ButtonBase().
@@ -187,7 +189,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 							s.Dynamic(func() s.Attr {
 								hasText := strings.TrimSpace(sh.App.ComposerText.Get()) != ""
 								if hasText && !sh.App.OfflineMode.Get() {
-									return s.Background(botAccentColor(sh, bot.ID, bot.IsDefault))
+									return s.Background(botBubbleColor(sh, bot.ID))
 								}
 								return s.Background(idleSendBgColor())
 							}),
@@ -205,7 +207,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 								hasText := strings.TrimSpace(sh.App.ComposerText.Get()) != ""
 								col := textTertiaryColor()
 								if hasText && !sh.App.OfflineMode.Get() {
-									col = s.Hex("#FFFFFF")
+									col = botBubbleTextColor(sh, bot.ID)
 								}
 								renderIcon(sh, "arrow.up", svgArrowUp, 14.5, col)
 							})

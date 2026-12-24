@@ -83,9 +83,12 @@ func TestCrossTier_DesktopModelAgainstRealServer(t *testing.T) {
 	if !createMemResp.SoftLengthWarn {
 		t.Fatalf("expected SoftLengthWarn=true from real server")
 	}
-	if !strings.Contains(ownerDesktop.GlobalMemory.Warning.Peek(), "脱敏") ||
-		!strings.Contains(ownerDesktop.GlobalMemory.Warning.Peek(), "400") {
-		t.Fatalf("expected desktop warning banner for both redaction and >400 chars, got %q", ownerDesktop.GlobalMemory.Warning.Peek())
+	warn := ownerDesktop.GlobalMemory.Warning.Peek()
+	if !strings.Contains(warn, "已自动隐藏疑似密码或密钥内容") || !strings.Contains(warn, "内容较长，建议拆成几条") {
+		t.Fatalf("expected de-technified desktop warning banner for both redaction and long content, got %q", warn)
+	}
+	if strings.Contains(warn, "脱敏") || strings.Contains(warn, "400") {
+		t.Fatalf("V4.3/V4.4 desktop warning banner must NOT expose 脱敏 or 400, got %q", warn)
 	}
 
 	// --- Contract 2: POST /v1/bots/{id}/messages/{msg_id}/retry ---
@@ -237,5 +240,47 @@ func TestCrossTier_DesktopModelAgainstRealServer(t *testing.T) {
 	carolBots := memberDesktop.Bots.Peek()
 	if len(carolBots) != 1 || !carolBots[0].IsDefault {
 		t.Fatalf("expected 1 auto-provisioned default Fairy bot for restored Carol, got %+v", carolBots)
+	}
+	if carolBots[0].AvatarIcon != protocol.DefaultBotAvatarIcon || carolBots[0].AvatarColor != protocol.DefaultBotAvatarColor {
+		t.Fatalf("expected default Fairy bot avatar_icon=%q avatar_color=%q, got %+v", protocol.DefaultBotAvatarIcon, protocol.DefaultBotAvatarColor, carolBots[0])
+	}
+
+	// --- Contract 5: V4.4 ultra-minimal Bot lifecycle (Create / Update / Delete protection / Platform default model) ---
+	createdBot, err := ownerDesktop.CreateBot(ctx, protocol.CreateBotRequest{
+		Name:        "代码搭档",
+		AvatarIcon:  "terminal",
+		AvatarColor: "sky",
+	})
+	if err != nil {
+		t.Fatalf("ownerDesktop.CreateBot: %v", err)
+	}
+	if createdBot.Name != "代码搭档" || createdBot.AvatarIcon != "terminal" || createdBot.AvatarColor != "sky" || createdBot.IsDefault {
+		t.Fatalf("unexpected created V4.4 bot: %+v", createdBot)
+	}
+
+	newName := "架构搭档"
+	newIcon := "compass"
+	newColor := "violet"
+	pinned := true
+	updatedBot, err := ownerDesktop.UpdateBot(ctx, createdBot.ID, protocol.UpdateBotRequest{
+		Name:        &newName,
+		AvatarIcon:  &newIcon,
+		AvatarColor: &newColor,
+		IsPinned:    &pinned,
+	})
+	if err != nil {
+		t.Fatalf("ownerDesktop.UpdateBot: %v", err)
+	}
+	if updatedBot.Name != newName || updatedBot.AvatarIcon != newIcon || updatedBot.AvatarColor != newColor || !updatedBot.IsPinned {
+		t.Fatalf("unexpected updated V4.4 bot: %+v", updatedBot)
+	}
+
+	// Default Fairy bot cannot be deleted
+	if err := ownerDesktop.DeleteBot(ctx, botID); err == nil {
+		t.Fatalf("expected error when deleting default Fairy bot")
+	}
+	// Custom bot can be deleted cleanly
+	if err := ownerDesktop.DeleteBot(ctx, createdBot.ID); err != nil {
+		t.Fatalf("ownerDesktop.DeleteBot custom bot: %v", err)
 	}
 }

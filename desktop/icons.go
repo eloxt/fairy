@@ -2,16 +2,15 @@ package main
 
 import (
 	"embed"
-	"fmt"
-	"strings"
-	"sync"
 
 	"github.com/egoist/mygo/plugins/sfsymbols"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
-//go:embed assets/icons/*.svg assets/icon.svg
+//go:embed assets/icons/*.svg assets/avatars/*.svg assets/icon.svg
 var embeddedIconsFS embed.FS
 
 func mustLoadEmbeddedSVG(path string) *ui.SVG {
@@ -20,6 +19,12 @@ func mustLoadEmbeddedSVG(path string) *ui.SVG {
 		panic("load embedded svg " + path + ": " + err.Error())
 	}
 	return ui.MustParseSVG(raw)
+}
+
+type botAvatarIconPreset struct {
+	ID   string
+	Name string
+	SVG  *ui.SVG
 }
 
 var (
@@ -51,69 +56,43 @@ var (
 	svgUser         = mustLoadEmbeddedSVG("assets/icons/user.svg")
 
 	svgBrandStar = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.5c1.1 4.1 4.4 7.4 8.5 8.5-4.1 1.1-7.4 4.4-8.5 8.5-1.1-4.1-4.4-7.4-8.5-8.5 4.1-1.1 7.4-4.4 8.5-8.5Z"/></svg>`))
+
+	// V4.4 Style B: 16 pure-path scene-symbol Bot avatars embedded from desktop/assets/avatars/*.svg.
+	botAvatarIconPresets = []botAvatarIconPreset{
+		{ID: "spark", Name: "综合", SVG: mustLoadEmbeddedSVG("assets/avatars/spark.svg")},
+		{ID: "terminal", Name: "编程", SVG: mustLoadEmbeddedSVG("assets/avatars/terminal.svg")},
+		{ID: "feather", Name: "写作", SVG: mustLoadEmbeddedSVG("assets/avatars/feather.svg")},
+		{ID: "book", Name: "阅读", SVG: mustLoadEmbeddedSVG("assets/avatars/book.svg")},
+		{ID: "compass", Name: "探索", SVG: mustLoadEmbeddedSVG("assets/avatars/compass.svg")},
+		{ID: "bolt", Name: "速答", SVG: mustLoadEmbeddedSVG("assets/avatars/bolt.svg")},
+		{ID: "coffee", Name: "日常", SVG: mustLoadEmbeddedSVG("assets/avatars/coffee.svg")},
+		{ID: "bulb", Name: "灵感", SVG: mustLoadEmbeddedSVG("assets/avatars/bulb.svg")},
+		{ID: "globe", Name: "翻译", SVG: mustLoadEmbeddedSVG("assets/avatars/globe.svg")},
+		{ID: "calendar", Name: "日程", SVG: mustLoadEmbeddedSVG("assets/avatars/calendar.svg")},
+		{ID: "chart", Name: "数据", SVG: mustLoadEmbeddedSVG("assets/avatars/chart.svg")},
+		{ID: "wallet", Name: "财务", SVG: mustLoadEmbeddedSVG("assets/avatars/wallet.svg")},
+		{ID: "plane", Name: "旅行", SVG: mustLoadEmbeddedSVG("assets/avatars/plane.svg")},
+		{ID: "heart", Name: "健康", SVG: mustLoadEmbeddedSVG("assets/avatars/heart.svg")},
+		{ID: "music", Name: "创意", SVG: mustLoadEmbeddedSVG("assets/avatars/music.svg")},
+		{ID: "briefcase", Name: "工作", SVG: mustLoadEmbeddedSVG("assets/avatars/briefcase.svg")},
+	}
+
+	botAvatarIconMap = func() map[string]*ui.SVG {
+		m := make(map[string]*ui.SVG, len(botAvatarIconPresets))
+		for _, item := range botAvatarIconPresets {
+			m[item.ID] = item.SVG
+		}
+		return m
+	}()
 )
 
-var (
-	geoSVGMu    sync.Mutex
-	geoSVGCache = map[string]*ui.SVG{}
-)
-
-// botGeometricSVG builds and caches a multi-color geometric Bot avatar SVG matching the V4.1 spec
-// (6 geometric character shapes with crisp white eyes).
-func botGeometricSVG(shape, colorHex string) *ui.SVG {
-	if !strings.HasPrefix(colorHex, "#") || len(colorHex) != 7 {
-		colorHex = "#169A56"
+// botAvatarSVG resolves a Bot's scene-symbol SVG with smooth fallback to "spark" for empty or legacy/unknown IDs.
+func botAvatarSVG(iconID string) *ui.SVG {
+	norm := protocol.NormalizeBotAvatarIcon(iconID)
+	if svg, ok := botAvatarIconMap[norm]; ok && svg != nil {
+		return svg
 	}
-	key := shape + ":" + strings.ToUpper(colorHex)
-	geoSVGMu.Lock()
-	if cached, ok := geoSVGCache[key]; ok {
-		geoSVGMu.Unlock()
-		return cached
-	}
-	geoSVGMu.Unlock()
-
-	const eyes = `<rect x="11.5" y="13" width="2.4" height="6" rx="1.2" fill="#FFFFFF"/><rect x="17.2" y="13" width="2.4" height="6" rx="1.2" fill="#FFFFFF"/>`
-	var body string
-	switch shape {
-	case "clover":
-		body = fmt.Sprintf(
-			`<circle cx="16" cy="9.5" r="6" fill="%s"/><circle cx="16" cy="22.5" r="6" fill="%s"/><circle cx="9.5" cy="16" r="6" fill="%s"/><circle cx="22.5" cy="16" r="6" fill="%s"/><circle cx="16" cy="16" r="6" fill="%s"/>%s`,
-			colorHex, colorHex, colorHex, colorHex, colorHex, eyes,
-		)
-	case "hex":
-		body = fmt.Sprintf(
-			`<g transform="rotate(14 16 16)"><path d="M16 3.5 26.5 9.5v13L16 28.5 5.5 22.5v-13Z" stroke="%s" stroke-width="3" stroke-linejoin="round" fill="%s"/>%s</g>`,
-			colorHex, colorHex, eyes,
-		)
-	case "blob":
-		body = fmt.Sprintf(
-			`<path d="M10.5 5.5c5.8-2.4 13.5 1.8 16 8.3 2.3 6-.6 12.2-6.8 13.4-6.4 1.2-13.5-2.6-14.4-9.2-.8-5.5 1.2-10.8 5.2-12.5Z" fill="%s"/>%s`,
-			colorHex, eyes,
-		)
-	case "star":
-		body = fmt.Sprintf(
-			`<path d="M16 3c2.2 0 3 3.8 5 4.9 2 1.1 5.6-.7 6.7 1.3 1.1 2-1.8 4.8-1.8 6.8s2.9 4.8 1.8 6.8c-1.1 2-4.7.2-6.7 1.3-2 1.1-2.8 4.9-5 4.9s-3-3.8-5-4.9c-2-1.1-5.6.7-6.7-1.3-1.1-2 1.8-4.8 1.8-6.8S3.2 11.2 4.3 9.2c1.1-2 4.7-.2 6.7-1.3C13 6.8 13.8 3 16 3Z" fill="%s"/>%s`,
-			colorHex, eyes,
-		)
-	case "heart":
-		body = fmt.Sprintf(
-			`<g transform="rotate(-10 16 16)"><path d="M16 26.5S5.5 20.2 5.5 12.4C5.5 8.5 8.5 5.8 12 5.8c2 0 3.5 1 4 2.2.5-1.2 2-2.2 4-2.2 3.5 0 6.5 2.7 6.5 6.6 0 7.8-10.5 14.1-10.5 14.1Z" fill="%s"/>%s</g>`,
-			colorHex, eyes,
-		)
-	default: // "tile"
-		body = fmt.Sprintf(
-			`<g transform="rotate(-12 16 16)"><rect x="4" y="4" width="24" height="24" rx="7" fill="%s"/>%s</g>`,
-			colorHex, eyes,
-		)
-	}
-
-	raw := fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">%s</svg>`, body)
-	parsed := ui.MustParseSVG([]byte(raw))
-
-	geoSVGMu.Lock()
-	geoSVGCache[key] = parsed
-	geoSVGMu.Unlock()
-	return parsed
+	return botAvatarIconMap[protocol.DefaultBotAvatarIcon]
 }
 
 // renderIcon renders Apple SF Symbols on macOS with automatic embedded Lucide SVG fallback,

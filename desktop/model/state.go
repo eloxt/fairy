@@ -127,13 +127,12 @@ type AppState struct {
 	OnUnreadChanged     func(totalUnread int64)
 
 	// --- Reactive Signals ---
-	ServerURL        *ui.Signal[string]
-	GlobalShortcut   *ui.Signal[string]
-	AutoUpdate       *ui.Signal[bool]
-	Appearance       *ui.Signal[string]
-	SidebarWidth    *ui.Signal[float32]
-	SidebarCompact  *ui.Signal[bool]
-	BotAccentColors *ui.Signal[map[string]string]
+	ServerURL      *ui.Signal[string]
+	GlobalShortcut *ui.Signal[string]
+	AutoUpdate     *ui.Signal[bool]
+	Appearance     *ui.Signal[string]
+	SidebarWidth   *ui.Signal[float32]
+	SidebarCompact *ui.Signal[bool]
 
 	Gate        *ui.Signal[AuthGate]
 	CurrentUser *ui.Signal[*protocol.UserDTO]
@@ -172,13 +171,12 @@ type AppState struct {
 
 func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *AppState {
 	prefs := LocalPrefs{
-		ServerURL:       "http://localhost:8080",
-		GlobalShortcut:  "CommandOrControl+Shift+F",
-		AutoUpdate:      true,
-		Appearance:      "auto",
-		SidebarWidth:    DefaultSidebarWidth,
-		SidebarCompact:  false,
-		BotAccentColors: map[string]string{},
+		ServerURL:      "http://localhost:8080",
+		GlobalShortcut: "CommandOrControl+Shift+F",
+		AutoUpdate:     true,
+		Appearance:     "auto",
+		SidebarWidth:   DefaultSidebarWidth,
+		SidebarCompact: false,
 	}
 	if localStore != nil {
 		if loaded, err := localStore.LoadPrefs(); err == nil {
@@ -186,13 +184,6 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		}
 	}
 	prefs.SidebarWidth = ClampSidebarWidth(prefs.SidebarWidth)
-	if prefs.BotAccentColors == nil {
-		prefs.BotAccentColors = map[string]string{}
-	}
-	accentCopy := make(map[string]string, len(prefs.BotAccentColors))
-	for k, v := range prefs.BotAccentColors {
-		accentCopy[k] = v
-	}
 	if client == nil {
 		client = NewClient(prefs.ServerURL, prefs.DeviceID, secrets, nil)
 	}
@@ -212,7 +203,6 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		Appearance:           ui.NewSignal(normalizeAppearance(prefs.Appearance)),
 		SidebarWidth:         ui.NewSignal(prefs.SidebarWidth),
 		SidebarCompact:       ui.NewSignal(prefs.SidebarCompact),
-		BotAccentColors:      ui.NewSignalFunc(accentCopy, nil),
 		Gate:                 ui.NewSignal(GateLogin),
 		CurrentUser:          ui.NewSignal[*protocol.UserDTO](nil),
 		AuthError:            ui.NewSignal(""),
@@ -472,33 +462,34 @@ func (s *AppState) ToggleSidebarCompact() error {
 	return s.SetSidebarCompact(!s.SidebarCompact.Peek())
 }
 
-// SetBotAccentColor persists a local theme accent color override for the given bot ID.
-func (s *AppState) SetBotAccentColor(botID, colorHex string) error {
-	botID = strings.TrimSpace(botID)
-	colorHex = strings.ToUpper(strings.TrimSpace(colorHex))
-	if botID == "" || colorHex == "" {
-		return nil
+// ApplyBotLocalPreview optimistically updates a bot in reactive memory (and local SQLite cache)
+// so Inspector edits (name, avatar_icon, avatar_color, is_pinned) reflect across all surfaces immediately.
+func (s *AppState) ApplyBotLocalPreview(botID string, mutate func(*protocol.BotDTO)) {
+	if botID == "" || mutate == nil {
+		return
 	}
-	s.mu.Lock()
-	if s.prefs.BotAccentColors == nil {
-		s.prefs.BotAccentColors = map[string]string{}
-	}
-	s.prefs.BotAccentColors[botID] = colorHex
-	cp := make(map[string]string, len(s.prefs.BotAccentColors))
-	for k, v := range s.prefs.BotAccentColors {
-		cp[k] = v
-	}
-	p := s.prefs
-	p.BotAccentColors = cp
-	s.mu.Unlock()
-
+	var updated *protocol.BotDTO
 	s.dispatch(func() {
-		s.BotAccentColors.Set(cp)
+		list := append([]protocol.BotDTO(nil), s.Bots.Peek()...)
+		for i := range list {
+			if list[i].ID == botID {
+				mutate(&list[i])
+				list[i] = normalizeBotDTO(list[i])
+				cp := list[i]
+				updated = &cp
+				break
+			}
+		}
+		if updated != nil {
+			sortBots(list)
+			s.Bots.Set(list)
+		}
 	})
-	if s.Store != nil {
-		return s.Store.SavePrefs(p)
+	if updated != nil {
+		if uid := s.currentUserID(); uid != "" && s.Store != nil {
+			_ = s.Store.UpsertBot(uid, *updated)
+		}
 	}
-	return nil
 }
 
 // HydrateFromCache loads cached user/bots/models/memories/messages from local SQLite for instant cold start.
@@ -907,6 +898,7 @@ func (s *AppState) findBot(botID string) *protocol.BotDTO {
 }
 
 func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
+	b = normalizeBotDTO(b)
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
 		_ = s.Store.UpsertBot(uid, b)
@@ -1476,17 +1468,14 @@ func (s *AppState) CreateMemory(ctx context.Context, req protocol.CreateMemoryRe
 	}
 
 	var warns []string
-	var toastWarns []string
 	if res.RedactedSecrets {
-		warns = append(warns, "已自动隐藏疑似密码或密钥内容（已脱敏）")
-		toastWarns = append(toastWarns, "已自动隐藏疑似密码或密钥内容")
+		warns = append(warns, "已自动隐藏疑似密码或密钥内容")
 	}
 	if res.SoftLengthWarn {
-		warns = append(warns, "内容较长（超过 400 字），建议拆成几条")
-		toastWarns = append(toastWarns, "内容较长，建议拆成几条")
+		warns = append(warns, "内容较长，建议拆成几条")
 	}
 	warnText := strings.Join(warns, "；")
-	toastWarnText := strings.Join(toastWarns, "；")
+	toastWarnText := warnText
 
 	// Write the real MemoryDTO into state immediately before/alongside authoritative scope refresh.
 	if res.Memory.ID != "" {

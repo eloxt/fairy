@@ -53,15 +53,14 @@ func ClampSidebarWidth(w float32) float32 {
 
 // LocalPrefs holds non-sensitive desktop preferences persisted locally.
 type LocalPrefs struct {
-	ServerURL       string
-	LastUserID      string
-	DeviceID        string
-	GlobalShortcut  string
-	AutoUpdate      bool
-	Appearance      string            // "auto" | "light" | "dark"
-	SidebarWidth    float32           // 180..340, default 240 (expanded width)
-	SidebarCompact  bool              // 88px icon-only rail mode, default false
-	BotAccentColors map[string]string // optional per-bot local accent color overrides
+	ServerURL      string
+	LastUserID     string
+	DeviceID       string
+	GlobalShortcut string
+	AutoUpdate     bool
+	Appearance     string  // "auto" | "light" | "dark"
+	SidebarWidth   float32 // 180..340, default 240 (expanded width)
+	SidebarCompact bool    // 88px icon-only rail mode, default false
 }
 
 // LocalStore provides zero-cgo SQLite local caching isolated strictly by user_id.
@@ -121,6 +120,8 @@ func (s *LocalStore) migrate() error {
 			bot_id TEXT NOT NULL,
 			is_pinned INTEGER NOT NULL DEFAULT 0,
 			last_message_at INTEGER NOT NULL DEFAULT 0,
+			avatar_icon TEXT NOT NULL DEFAULT 'spark',
+			avatar_color TEXT NOT NULL DEFAULT 'emerald',
 			payload TEXT NOT NULL,
 			PRIMARY KEY (user_id, bot_id)
 		);`,
@@ -170,6 +171,48 @@ func (s *LocalStore) migrate() error {
 			return fmt.Errorf("sqlite migrate: %w", err)
 		}
 	}
+	if err := s.ensureCachedBotsAvatarColumns(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureCachedBotsAvatarColumns idempotently migrates pre-V4.4 local SQLite databases
+// by checking PRAGMA table_info(cached_bots) and adding missing avatar_icon / avatar_color columns.
+func (s *LocalStore) ensureCachedBotsAvatarColumns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(cached_bots)`)
+	if err != nil {
+		return fmt.Errorf("sqlite pragma table_info(cached_bots): %w", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("sqlite scan table_info(cached_bots): %w", scanErr)
+		}
+		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("sqlite table_info(cached_bots) rows: %w", err)
+	}
+	_ = rows.Close()
+
+	if !cols["avatar_icon"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_bots ADD COLUMN avatar_icon TEXT NOT NULL DEFAULT 'spark'`); err != nil {
+			return fmt.Errorf("sqlite add cached_bots.avatar_icon: %w", err)
+		}
+	}
+	if !cols["avatar_color"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_bots ADD COLUMN avatar_color TEXT NOT NULL DEFAULT 'emerald'`); err != nil {
+			return fmt.Errorf("sqlite add cached_bots.avatar_color: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -189,13 +232,12 @@ func (s *LocalStore) setMeta(key, value string) error {
 
 func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 	p := LocalPrefs{
-		ServerURL:       "http://localhost:8080",
-		GlobalShortcut:  "CommandOrControl+Shift+F",
-		AutoUpdate:      true,
-		Appearance:      "auto",
-		SidebarWidth:    DefaultSidebarWidth,
-		SidebarCompact:  false,
-		BotAccentColors: map[string]string{},
+		ServerURL:      "http://localhost:8080",
+		GlobalShortcut: "CommandOrControl+Shift+F",
+		AutoUpdate:     true,
+		Appearance:     "auto",
+		SidebarWidth:   DefaultSidebarWidth,
+		SidebarCompact: false,
 	}
 	if v, err := s.getMeta("server_url"); err == nil && strings.TrimSpace(v) != "" {
 		p.ServerURL = strings.TrimSpace(v)
@@ -231,12 +273,6 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 	} else if legacy, err := s.getMeta("sidebar_collapsed"); err == nil && strings.TrimSpace(legacy) != "" {
 		// Smoothly migrate legacy V4.1 sidebar_collapsed=true into V4.2 88px icon-only rail mode.
 		p.SidebarCompact = legacy == "1" || strings.EqualFold(strings.TrimSpace(legacy), "true")
-	}
-	if v, err := s.getMeta("bot_accent_colors"); err == nil && strings.TrimSpace(v) != "" {
-		var m map[string]string
-		if json.Unmarshal([]byte(v), &m) == nil && m != nil {
-			p.BotAccentColors = m
-		}
 	}
 	return p, nil
 }
@@ -284,13 +320,6 @@ func (s *LocalStore) SavePrefs(p LocalPrefs) error {
 	}
 	if err := s.setMeta("sidebar_compact", sc); err != nil {
 		return err
-	}
-	if p.BotAccentColors != nil {
-		if raw, err := json.Marshal(p.BotAccentColors); err == nil {
-			if err := s.setMeta("bot_accent_colors", string(raw)); err != nil {
-				return err
-			}
-		}
 	}
 	return nil
 }
@@ -397,7 +426,14 @@ func (s *LocalStore) UpsertBot(userID string, b protocol.BotDTO) error {
 	return tx.Commit()
 }
 
+func normalizeBotDTO(b protocol.BotDTO) protocol.BotDTO {
+	b.AvatarIcon = protocol.NormalizeBotAvatarIcon(b.AvatarIcon)
+	b.AvatarColor = protocol.NormalizeBotAvatarColor(b.AvatarColor)
+	return b
+}
+
 func upsertBotTx(tx *sql.Tx, userID string, b protocol.BotDTO) error {
+	b = normalizeBotDTO(b)
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return err
@@ -413,9 +449,9 @@ func upsertBotTx(tx *sql.Tx, userID string, b protocol.BotDTO) error {
 		lastAt = b.UpdatedAt.UTC().UnixNano()
 	}
 	_, err = tx.Exec(
-		`INSERT INTO cached_bots(user_id, bot_id, is_pinned, last_message_at, payload) VALUES(?, ?, ?, ?, ?)
-		 ON CONFLICT(user_id, bot_id) DO UPDATE SET is_pinned=excluded.is_pinned, last_message_at=excluded.last_message_at, payload=excluded.payload`,
-		userID, b.ID, pinned, lastAt, string(raw),
+		`INSERT INTO cached_bots(user_id, bot_id, is_pinned, last_message_at, avatar_icon, avatar_color, payload) VALUES(?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id, bot_id) DO UPDATE SET is_pinned=excluded.is_pinned, last_message_at=excluded.last_message_at, avatar_icon=excluded.avatar_icon, avatar_color=excluded.avatar_color, payload=excluded.payload`,
+		userID, b.ID, pinned, lastAt, b.AvatarIcon, b.AvatarColor, string(raw),
 	)
 	return err
 }
@@ -445,20 +481,33 @@ func (s *LocalStore) DeleteBot(userID, botID string) error {
 }
 
 func (s *LocalStore) ListBots(userID string) ([]protocol.BotDTO, error) {
-	rows, err := s.db.Query(`SELECT payload FROM cached_bots WHERE user_id = ? ORDER BY is_pinned DESC, last_message_at DESC, bot_id ASC`, userID)
+	rows, err := s.db.Query(`SELECT payload, avatar_icon, avatar_color FROM cached_bots WHERE user_id = ? ORDER BY is_pinned DESC, last_message_at DESC, bot_id ASC`, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []protocol.BotDTO
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		var raw, colIcon, colColor string
+		if err := rows.Scan(&raw, &colIcon, &colColor); err != nil {
 			return nil, err
 		}
 		var b protocol.BotDTO
 		if json.Unmarshal([]byte(raw), &b) == nil {
-			out = append(out, b)
+			if strings.TrimSpace(b.AvatarIcon) == "" {
+				var legacy struct {
+					Avatar string `json:"avatar"`
+				}
+				if json.Unmarshal([]byte(raw), &legacy) == nil && strings.TrimSpace(legacy.Avatar) != "" {
+					b.AvatarIcon = legacy.Avatar
+				} else {
+					b.AvatarIcon = colIcon
+				}
+			}
+			if strings.TrimSpace(b.AvatarColor) == "" {
+				b.AvatarColor = colColor
+			}
+			out = append(out, normalizeBotDTO(b))
 		}
 	}
 	sortBots(out)

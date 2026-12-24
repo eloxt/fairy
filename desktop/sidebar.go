@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -145,7 +146,7 @@ func renderSidebar(sh *ShellUI) {
 				s.Exit(s.Collapse(true), s.Opacity(0)),
 			).Children(func() {
 				inp := ui.TextInput(sh.App.BotSearchQuery).
-					Placeholder("搜索助手名称或简介…").
+					Placeholder("搜索助手名称…").
 					OnTextKey(func(k ui.TextKey) bool {
 						if k.Key == ui.KeyEscape {
 							sh.App.BotSearchQuery.Set("")
@@ -193,7 +194,7 @@ func renderSidebar(sh *ShellUI) {
 			var pinned, regular []string
 			for _, b := range allBots {
 				if query != "" {
-					hay := strings.ToLower(b.Name + " " + b.LastMessagePreview + " " + b.Bio)
+					hay := strings.ToLower(b.Name + " " + b.LastMessagePreview)
 					if !strings.Contains(hay, query) {
 						continue
 					}
@@ -465,7 +466,7 @@ func renderSidebarResizer(sh *ShellUI) {
 
 	accentCol := func() s.Color {
 		if bot := sh.App.SelectedBot(); bot != nil {
-			return botAccentColor(sh, bot.ID, bot.IsDefault)
+			return botAccentColor(sh, bot.ID)
 		}
 		return s.Palette.Accent
 	}
@@ -586,8 +587,8 @@ type sidebarListEntry struct {
 type sidebarBotRowMeta struct {
 	ID                 string
 	Name               string
-	Avatar             string
-	Bio                string
+	AvatarIcon         string
+	AvatarColor        string
 	LastMessagePreview string
 	IsDefault          bool
 	IsPinned           bool
@@ -602,24 +603,25 @@ func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[str
 			return sidebarBotRowMeta{
 				ID:                 b.ID,
 				Name:               b.Name,
-				Avatar:             b.Avatar,
-				Bio:                b.Bio,
+				AvatarIcon:         protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
+				AvatarColor:        protocol.NormalizeBotAvatarColor(b.AvatarColor),
 				LastMessagePreview: b.LastMessagePreview,
 				IsDefault:          b.IsDefault,
 				IsPinned:           b.IsPinned,
 				UnreadCount:        b.UnreadCount,
 			}
 		}
-		return sidebarBotRowMeta{ID: botID}
+		return sidebarBotRowMeta{
+			ID:          botID,
+			AvatarIcon:  protocol.DefaultBotAvatarIcon,
+			AvatarColor: protocol.DefaultBotAvatarColor,
+		}
 	})
 	selectedMemo := ui.NewMemo(func() bool {
 		return sh.ActiveRoute.Get() == RouteChat && sh.App.SelectedBotID.Get() == botID
 	})
 	streamingMemo := ui.NewMemo(func() bool {
 		return sh.App.StreamingBotIDs.Get()[botID]
-	})
-	isDefaultMemo := ui.NewMemo(func() bool {
-		return metaMemo.Get().IsDefault
 	})
 
 	row := ui.Row().Group().
@@ -689,26 +691,42 @@ func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[str
 				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
 					if selectedMemo.Get() {
-						return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
+						return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
 					}
 					return s.Background(s.Transparent)
 				}),
 			).PassThrough(true)
 		}
 
-		// Multi-color geometric SVG Bot avatar with hover micro-pop + compact-rail top-right unread/streaming dot
+		// V4.4 Style B scene-symbol Bot avatar (32x32 expanded / 34x34 in 88px compact rail) + compact top-right unread/streaming dot
 		ui.Box().Style(
-			s.Size(34),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.NoShrink(true),
 			s.GroupHover(s.Scale(1.05)),
 			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
+			s.Dynamic(func() s.Attr {
+				if compactMemo.Get() {
+					return s.Size(34)
+				}
+				return s.Size(32)
+			}),
 		).Children(func() {
-			ui.Dynamic(func() {
-				isDef := isDefaultMemo.Get()
-				renderBotAvatar(sh, botID, "", "", isDef, 34)
-			})
+			ui.Icon(func() *ui.SVG {
+				return botAvatarSVG(metaMemo.Get().AvatarIcon)
+			}).Style(
+				s.NoShrink(true),
+				s.Dynamic(func() s.Attr {
+					icSize := float32(26)
+					if compactMemo.Get() {
+						icSize = 30
+					}
+					return s.Of(
+						s.Size(icSize),
+						s.TextColor(botIconColorForID(metaMemo.Get().AvatarColor)),
+					)
+				}),
+			)
 			ui.Show(func() bool {
 				return compactMemo.Get() && (streamingMemo.Get() || metaMemo.Get().UnreadCount > 0)
 			}, func() {
@@ -721,7 +739,7 @@ func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[str
 					s.BorderWidth(1.5),
 					s.BorderColor(sidebarSurfaceColor()),
 					s.Dynamic(func() s.Attr {
-						return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
+						return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
 					}),
 				).PassThrough(true)
 			})
@@ -745,7 +763,7 @@ func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[str
 							s.Radius(999),
 							s.NoShrink(true),
 							s.Dynamic(func() s.Attr {
-								return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
+								return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
 							}),
 						).Tooltip("生成中")
 					})
@@ -757,89 +775,144 @@ func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[str
 							s.Radius(999),
 							s.NoShrink(true),
 							s.Dynamic(func() s.Attr {
-								return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
+								return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
 							}),
 						).Label("未读")
 					})
 				})
-				ui.Text(func() string {
-					m := metaMemo.Get()
-					if p := truncateText(m.LastMessagePreview, 24); p != "" {
-						return p
-					}
-					return truncateText(m.Bio, 24)
-				}).Style(
-					s.FontSize(11.8),
-					s.TextColor(s.Palette.TextMuted),
-					s.SingleLine(true),
-					s.Width(s.Fill),
-				)
+				ui.Show(func() bool { return strings.TrimSpace(metaMemo.Get().LastMessagePreview) != "" }, func() {
+					ui.Text(func() string {
+						return truncateText(metaMemo.Get().LastMessagePreview, 24)
+					}).Style(
+						s.FontSize(11.8),
+						s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true),
+						s.Width(s.Fill),
+					)
+				})
 			})
 		})
 	})
 }
 
+// renderNewBotDialog implements the V4.4 ultra-minimal 408px zero-scroll Create Bot dialog:
+// Strictly ONLY Name, 11-Color single-row swatches, 8x2 16-Icon scene-symbol grid, and Cancel/Create buttons.
 func renderNewBotDialog(sh *ShellUI) {
+	ctx := ui.Current()
 	name := ui.NewSignal("")
-	avatar := ui.NewSignal("")
-	bio := ui.NewSignal("")
-	sysPrompt := ui.NewSignal("")
-	selectedModelID := ui.NewSignal("")
-	autoMemory := ui.NewSignal(true)
-	pinned := ui.NewSignal(false)
+	avatarColor := ui.NewSignal(protocol.DefaultBotAvatarColor)
+	avatarIcon := ui.NewSignal(protocol.DefaultBotAvatarIcon)
 	errMsg := ui.NewSignal("")
 	saving := ui.NewSignal(false)
+	var nameInputEl ui.Element
+
+	openInit := false
+	ui.Watch(sh.NewBotDialogOpen.Get, func(open, prev bool) {
+		if !openInit {
+			openInit = true
+			return
+		}
+		if open && !prev {
+			errMsg.Set("")
+			if ctx != nil {
+				ctx.Post(func() {
+					if nameInputEl.Valid() {
+						nameInputEl.Focus()
+					}
+				})
+			}
+		}
+	})
+
+	createDisabled := ui.NewMemo(func() bool {
+		if saving.Get() {
+			return true
+		}
+		trimmed := strings.TrimSpace(name.Get())
+		return trimmed == "" || utf8.RuneCountInString(trimmed) > 50
+	})
+
+	submitCreate := func() {
+		if saving.Peek() {
+			return
+		}
+		trimmed := strings.TrimSpace(name.Peek())
+		if trimmed == "" {
+			errMsg.Set("请输入助手名称")
+			return
+		}
+		if utf8.RuneCountInString(trimmed) > 50 {
+			errMsg.Set("助手名称不能超过 50 个字符")
+			return
+		}
+		errMsg.Set("")
+		saving.Set(true)
+		req := protocol.CreateBotRequest{
+			Name:        trimmed,
+			AvatarIcon:  protocol.NormalizeBotAvatarIcon(avatarIcon.Peek()),
+			AvatarColor: protocol.NormalizeBotAvatarColor(avatarColor.Peek()),
+		}
+		go func() {
+			_, err := sh.App.CreateBot(context.Background(), req)
+			sh.App.RunOnUI(func() {
+				saving.Set(false)
+				if err != nil {
+					errMsg.Set(err.Error())
+					return
+				}
+				name.Set("")
+				avatarColor.Set(protocol.DefaultBotAvatarColor)
+				avatarIcon.Set(protocol.DefaultBotAvatarIcon)
+				sh.NewBotDialogOpen.Set(false)
+				sh.ActiveRoute.Set(RouteChat)
+			})
+		}()
+	}
 
 	ui.Dialog(sh.NewBotDialogOpen, func(panel ui.Element) {
-		panel.Style(modalPanelStyle(440, 560))
-		ui.Text("新建助手").Style(s.FontSize(15.5), s.FontWeight(s.Semibold))
+		panel.Label("新建助手弹窗").Style(modalPanelStyle(408, 600))
+		ui.Text("新建助手").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
 		})
 
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(410)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(2, 0)).Children(func() {
-				ui.Form(func() {
-					ui.Field("名称", func() {
-						ui.TextInput(name).Placeholder("例如：英语教练 / Go 架构助手").Style(s.Width(s.Fill))
-					})
-					ui.Field("头像字符", func() {
-						ui.TextInput(avatar).Placeholder("留空则取名称首字").Style(s.Width(s.Fill))
-					})
-					ui.Field("简介", func() {
-						ui.TextInput(bio).Placeholder("选填").Style(s.Width(s.Fill))
-					})
-					ui.Field("模型", func() {
-						ui.Dynamic(func() {
-							models := sh.App.Models.Get()
-							ids := []string{""}
-							idToLabel := map[string]string{"": "跟随平台默认"}
-							for _, m := range models {
-								if m.IsEnabled && m.Provider != protocol.ProviderEmbedding {
-									ids = append(ids, m.ID)
-									idToLabel[m.ID] = m.DisplayName
-								}
-							}
-							ui.SelectNamed(selectedModelID, ids, func(v string) string {
-								if lbl, ok := idToLabel[v]; ok {
-									return lbl
-								}
-								return "跟随平台默认"
-							}).Style(s.Width(s.Fill))
-						})
-					})
-					ui.Field("System Prompt", func() {
-						ui.TextArea(sysPrompt).Lines(3, 6).Placeholder("人设、语气或输出偏好").Style(s.Width(s.Fill))
-					})
-				})
+		ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
+			// 1. Name (max 50 chars, auto-focus)
+			ui.Field("名称", func() {
+				inp := ui.TextInput(name).
+					Placeholder("例如：代码助手").
+					OnSubmit(submitCreate)
+				inp.Label("名称").Style(s.Width(s.Fill))
+				nameInputEl = inp.Element
+			})
 
-				kvRow("自动记住重要信息", func() {
-					ui.Switch(autoMemory, "")
-				})
-				kvRow("侧栏置顶", func() {
-					ui.Switch(pinned, "")
-				})
+			// 2. 11-Color Single-Row Swatches (22px circles, gap 8px)
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				ui.Text("颜色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+				renderBotColorSwatches(
+					avatarColor,
+					22,
+					8,
+					[][]botColorPreset{botColorPresets},
+					elevatedSurfaceColor(),
+					nil,
+				)
+			})
+
+			// 3. 8x2 Grid of 16 Style B Scene-Symbol Icons (40x40 cells, 26x26 icons, zero scroll)
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				ui.Text("头像").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+				renderBotAvatarGrid(
+					avatarIcon,
+					avatarColor,
+					8,
+					40,
+					40,
+					26,
+					6,
+					nil,
+				)
 			})
 		})
 
@@ -851,44 +924,7 @@ func renderNewBotDialog(sh *ShellUI) {
 				})
 			},
 			func() {
-				primaryActionBtn(sh, "创建", saving, func() {
-					trimmed := strings.TrimSpace(name.Peek())
-					if trimmed == "" {
-						errMsg.Set("请输入助手名称")
-						return
-					}
-					errMsg.Set("")
-					saving.Set(true)
-					auto := autoMemory.Peek()
-					req := protocol.CreateBotRequest{
-						Name:              trimmed,
-						Avatar:            strings.TrimSpace(avatar.Peek()),
-						Bio:               strings.TrimSpace(bio.Peek()),
-						SystemPrompt:      sysPrompt.Peek(),
-						AutoMemoryEnabled: &auto,
-						IsPinned:          pinned.Peek(),
-					}
-					if mid := strings.TrimSpace(selectedModelID.Peek()); mid != "" {
-						req.ModelID = &mid
-					}
-					go func() {
-						_, err := sh.App.CreateBot(context.Background(), req)
-						sh.App.RunOnUI(func() {
-							saving.Set(false)
-							if err != nil {
-								errMsg.Set(err.Error())
-								return
-							}
-							name.Set("")
-							avatar.Set("")
-							bio.Set("")
-							sysPrompt.Set("")
-							selectedModelID.Set("")
-							sh.NewBotDialogOpen.Set(false)
-							sh.ActiveRoute.Set(RouteChat)
-						})
-					}()
-				})
+				primaryActionBtn(sh, "创建", createDisabled, submitCreate)
 			},
 		)
 	})

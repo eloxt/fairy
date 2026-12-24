@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
@@ -384,82 +383,90 @@ func modalPanelStyle(width, maxHeight float32) s.Attr {
 	)
 }
 
-// --- V4.1 6-Color High-Contrast Bot Theme Swatches & Geometric Shapes ---
+// --- V4.4 11-Color Dual-Mode Calibrated Bot Palette (Synced via BotDTO.AvatarColor) ---
 
-type botAccentSwatch struct {
-	Hex  string
-	Name string
+type botColorPreset struct {
+	ID            string
+	Name          string
+	LightHex      string // Light mode icon & user bubble
+	DarkIconHex   string // Dark mode icon & accent
+	DarkBubbleHex string // Dark mode user bubble & send button
+	DarkBubbleFg  string // Dark mode user bubble text (#F5F5F7 for graphite, #FFFFFF for others)
 }
 
-var botAccentSwatches = []botAccentSwatch{
-	{Hex: "#169A56", Name: "翠绿"},
-	{Hex: "#966748", Name: "暖棕"},
-	{Hex: "#DF7216", Name: "暖橙"},
-	{Hex: "#7356E8", Name: "柔紫"},
-	{Hex: "#12A164", Name: "薄荷"},
-	{Hex: "#DC3B4B", Name: "珊瑚"},
+var botColorPresets = []botColorPreset{
+	{ID: "graphite", Name: "石墨黑", LightHex: "#1C1C1E", DarkIconHex: "#E5E5EA", DarkBubbleHex: "#3A3A42", DarkBubbleFg: "#F5F5F7"},
+	{ID: "caramel", Name: "焦糖棕", LightHex: "#9A6537", DarkIconHex: "#C88B57", DarkBubbleHex: "#8F5D32", DarkBubbleFg: "#FFFFFF"},
+	{ID: "coral", Name: "珊瑚红", LightHex: "#E53945", DarkIconHex: "#FF5C66", DarkBubbleHex: "#D1323E", DarkBubbleFg: "#FFFFFF"},
+	{ID: "orange", Name: "暖橙", LightHex: "#E86412", DarkIconHex: "#FF8438", DarkBubbleHex: "#CC5710", DarkBubbleFg: "#FFFFFF"},
+	{ID: "amber", Name: "琥珀黄", LightHex: "#D9840B", DarkIconHex: "#F5AD31", DarkBubbleHex: "#B86E08", DarkBubbleFg: "#FFFFFF"},
+	{ID: "emerald", Name: "翠绿", LightHex: "#169A56", DarkIconHex: "#2AC774", DarkBubbleHex: "#158B4E", DarkBubbleFg: "#FFFFFF"},
+	{ID: "teal", Name: "青碧", LightHex: "#0F9B8E", DarkIconHex: "#25C4B5", DarkBubbleHex: "#0E8A7E", DarkBubbleFg: "#FFFFFF"},
+	{ID: "sky", Name: "晴空蓝", LightHex: "#1D84FF", DarkIconHex: "#4DA3FF", DarkBubbleHex: "#1973E0", DarkBubbleFg: "#FFFFFF"},
+	{ID: "violet", Name: "星云紫", LightHex: "#7B5CE8", DarkIconHex: "#9E82FF", DarkBubbleHex: "#6D4ED9", DarkBubbleFg: "#FFFFFF"},
+	{ID: "rose", Name: "玫粉", LightHex: "#DF2E88", DarkIconHex: "#FF5CA8", DarkBubbleHex: "#C82678", DarkBubbleFg: "#FFFFFF"},
+	{ID: "slate", Name: "中性灰", LightHex: "#6B7280", DarkIconHex: "#A1A6B3", DarkBubbleHex: "#4B515C", DarkBubbleFg: "#FFFFFF"},
 }
 
-var botGeometricShapes = []string{"tile", "clover", "hex", "blob", "star", "heart"}
-
-func botHashIndex(botID string) int {
-	h := 0
-	for _, r := range botID {
-		h = h*31 + int(r)
+var botColorPresetMap = func() map[string]botColorPreset {
+	m := make(map[string]botColorPreset, len(botColorPresets))
+	for _, p := range botColorPresets {
+		m[p.ID] = p
 	}
-	if h < 0 {
-		h = -h
+	return m
+}()
+
+func lookupBotColorPreset(colorID string) botColorPreset {
+	norm := protocol.NormalizeBotAvatarColor(colorID)
+	if p, ok := botColorPresetMap[norm]; ok {
+		return p
 	}
-	return h
+	return botColorPresetMap[protocol.DefaultBotAvatarColor]
 }
 
-func botGeometricShape(botID string, isDefault bool) string {
-	if isDefault {
-		return "tile"
-	}
-	return botGeometricShapes[botHashIndex(botID)%len(botGeometricShapes)]
+// botIconColorForID returns the Light/Dark dual-mode calibrated icon & accent color for a color ID.
+func botIconColorForID(colorID string) s.Color {
+	p := lookupBotColorPreset(colorID)
+	return s.LightDark(s.Hex(p.LightHex), s.Hex(p.DarkIconHex))
 }
 
-func defaultBotAccentHex(botID string, isDefault bool) string {
-	if isDefault {
-		return botAccentSwatches[0].Hex
-	}
-	return botAccentSwatches[botHashIndex(botID)%len(botAccentSwatches)].Hex
+// botBubbleColorForID returns the Light/Dark dual-mode calibrated user bubble & send button background color.
+func botBubbleColorForID(colorID string) s.Color {
+	p := lookupBotColorPreset(colorID)
+	return s.LightDark(s.Hex(p.LightHex), s.Hex(p.DarkBubbleHex))
 }
 
-// botAccentHex returns the reactive accent color hex for a bot (subscribes to App.BotAccentColors).
-func botAccentHex(sh *ShellUI, botID string, isDefault bool) string {
-	if sh != nil && sh.App != nil && sh.App.BotAccentColors != nil {
-		if m := sh.App.BotAccentColors.Get(); m != nil {
-			if c, ok := m[botID]; ok && strings.HasPrefix(c, "#") && len(c) == 7 {
-				return strings.ToUpper(c)
+// botBubbleTextColorForID returns the Light/Dark dual-mode calibrated foreground color inside user bubbles & send button.
+func botBubbleTextColorForID(colorID string) s.Color {
+	p := lookupBotColorPreset(colorID)
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex(p.DarkBubbleFg))
+}
+
+// botSyncedColorID reads the server-synced AvatarColor for botID (subscribing to App.Bots).
+func botSyncedColorID(sh *ShellUI, botID string) string {
+	if sh != nil && sh.App != nil && sh.App.Bots != nil {
+		for _, b := range sh.App.Bots.Get() {
+			if b.ID == botID {
+				return protocol.NormalizeBotAvatarColor(b.AvatarColor)
 			}
 		}
 	}
-	return defaultBotAccentHex(botID, isDefault)
+	return protocol.DefaultBotAvatarColor
 }
 
-func botAccentColor(sh *ShellUI, botID string, isDefault bool) s.Color {
-	return s.Hex(botAccentHex(sh, botID, isDefault))
+// botAccentColor returns the Light/Dark icon & accent color synced from BotDTO.AvatarColor.
+func botAccentColor(sh *ShellUI, botID string) s.Color {
+	return botIconColorForID(botSyncedColorID(sh, botID))
 }
 
-func botAccentSoftColor(hex string) s.Color {
-	c := strings.TrimPrefix(strings.TrimSpace(hex), "#")
-	if len(c) != 6 {
-		return s.RGBA(22, 154, 86, 0.13)
-	}
-	r, err1 := strconv.ParseUint(c[0:2], 16, 8)
-	g, err2 := strconv.ParseUint(c[2:4], 16, 8)
-	b, err3 := strconv.ParseUint(c[4:6], 16, 8)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return s.RGBA(22, 154, 86, 0.13)
-	}
-	return s.RGBA(uint8(r), uint8(g), uint8(b), 0.14)
+// botBubbleColor returns the Light/Dark user bubble & send button background synced from BotDTO.AvatarColor.
+func botBubbleColor(sh *ShellUI, botID string) s.Color {
+	return botBubbleColorForID(botSyncedColorID(sh, botID))
 }
 
-// botAvatarColor returns a deterministic swatch color for callers without ShellUI context.
-func botAvatarColor(botID string) s.Color {
-	return s.Hex(defaultBotAccentHex(botID, false))
+// botBubbleTextColor returns the Light/Dark text/icon color inside user bubbles & send button.
+func botBubbleTextColor(sh *ShellUI, botID string) s.Color {
+	return botBubbleTextColorForID(botSyncedColorID(sh, botID))
 }
 
 // --- Shared Native UI Primitives (V4.1 Pure Flat Hairline Design) ---
@@ -714,77 +721,189 @@ func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount 
 	})
 }
 
-// --- Bot Avatar Helpers ---
+// --- V4.4 Scene-Symbol Bot Avatar & Picker Helpers ---
 
-// botAvatarIcon maps preset icon / SF Symbol avatar identifiers (e.g. default bot's "sparkles")
-// to their native SF Symbol name and embedded Lucide SVG fallback.
-func botAvatarIcon(avatar string) (sfName string, fallback *ui.SVG, ok bool) {
-	switch strings.ToLower(strings.TrimSpace(avatar)) {
-	case "sparkles", "sparkle", "✨", "fairy", "star", "wand.and.stars":
-		return "sparkles", svgSparkles, true
-	case "shield", "shield.fill":
-		return "shield", svgShield, true
-	case "gearshape", "settings":
-		return "gearshape", svgSettings, true
-	case "magnifyingglass", "search":
-		return "magnifyingglass", svgSearch, true
-	case "pin", "pin.fill":
-		return "pin", svgPin, true
-	case "pencil", "edit":
-		return "pencil", svgPencil, true
-	default:
-		return "", nil, false
-	}
-}
-
-func isASCIIIdentifier(str string) bool {
-	if len(str) == 0 {
-		return false
-	}
-	for _, r := range str {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-') {
-			return false
-		}
-	}
-	return true
-}
-
-func botAvatarGlyph(avatar, name string) string {
-	av := strings.TrimSpace(avatar)
-	if _, _, isIcon := botAvatarIcon(av); !isIcon && av != "" {
-		r := []rune(av)
-		if len(r) <= 2 {
-			if len(r) == 1 && r[0] >= 'a' && r[0] <= 'z' {
-				return strings.ToUpper(av)
-			}
-			return av
-		}
-		if !isASCIIIdentifier(av) {
-			return string(r[:1])
-		}
-	}
-	n := strings.TrimSpace(name)
-	if n != "" {
-		r := []rune(n)
-		return strings.ToUpper(string(r[0]))
-	}
-	return "F"
-}
-
-// renderBotAvatar renders the V4.1 multi-color geometric SVG character avatar for a Bot.
-func renderBotAvatar(sh *ShellUI, botID, _ string, _ string, isDefault bool, size float32) ui.Element {
-	shape := botGeometricShape(botID, isDefault)
+// renderBotAvatar renders a pure-path Style B scene-symbol SVG avatar tinted with the bot's dual-mode preset color.
+func renderBotAvatar(iconID, colorID string, boxSize, iconSize float32) ui.Element {
 	return ui.Box().Style(
-		s.Size(size),
+		s.Size(boxSize),
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.NoShrink(true),
 	).Children(func() {
-		ui.Dynamic(func() {
-			hex := botAccentHex(sh, botID, isDefault)
-			svg := botGeometricSVG(shape, hex)
-			ui.Image(svg).Style(s.Size(size), s.NoShrink(true))
-		})
+		ui.Icon(botAvatarSVG(iconID)).Style(
+			s.Size(iconSize),
+			s.TextColor(botIconColorForID(colorID)),
+			s.NoShrink(true),
+		)
+	})
+}
+
+// renderBotAvatarDynamic reactively updates a Bot's scene-symbol SVG and dual-mode tint in place with zero rebuilds.
+func renderBotAvatarDynamic(getIcon func() string, getColor func() string, boxSize, iconSize float32) ui.Element {
+	return ui.Box().Style(
+		s.Size(boxSize),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Icon(func() *ui.SVG {
+			return botAvatarSVG(getIcon())
+		}).Style(
+			s.Size(iconSize),
+			s.NoShrink(true),
+			s.Dynamic(func() s.Attr {
+				return s.TextColor(botIconColorForID(getColor()))
+			}),
+		)
+	})
+}
+
+// renderBotColorSwatches renders the 11-color dual-mode preset swatch row(s) with crisp selected ring feedback.
+func renderBotColorSwatches(
+	selectedColorID *ui.Signal[string],
+	swatchSize, gap float32,
+	rows [][]botColorPreset,
+	innerRingBg s.Color,
+	onSelect func(colorID string),
+) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(gap)).Children(func() {
+		for _, rowItems := range rows {
+			items := rowItems
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(gap)).Children(func() {
+				for _, item := range items {
+					sw := item
+					ui.ButtonBase().
+						Label("颜色 "+sw.Name).
+						Tooltip(sw.Name).
+						Style(
+							s.Size(swatchSize),
+							s.Radius(999),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.NoShrink(true),
+							s.Hover(s.Scale(1.12)),
+							s.Pressed(s.Scale(0.92)),
+							ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: animPress120}),
+							s.Dynamic(func() s.Attr {
+								active := protocol.NormalizeBotAvatarColor(selectedColorID.Get()) == sw.ID
+								if active {
+									return s.Of(
+										s.Scale(1.06),
+										s.Background(innerRingBg),
+										s.BorderWidth(1.5),
+										s.BorderColor(s.Palette.TextMuted),
+										s.Padding(2),
+									)
+								}
+								return s.Of(
+									s.Scale(1),
+									s.Background(s.Transparent),
+									s.BorderWidth(0),
+									s.Padding(0),
+								)
+							}),
+						).
+						OnClick(func() {
+							selectedColorID.Set(sw.ID)
+							if onSelect != nil {
+								onSelect(sw.ID)
+							}
+						}).
+						Children(func() {
+							ui.Box().Style(
+								s.Width(s.Fill),
+								s.Height(s.Fill),
+								s.Radius(999),
+								s.Background(botIconColorForID(sw.ID)),
+								s.BorderWidth(1),
+								s.BorderColor(s.LightDark(s.RGBA(0, 0, 0, 0.12), s.RGBA(255, 255, 255, 0.16))),
+							)
+						})
+				}
+			})
+		}
+	})
+}
+
+// renderBotAvatarGrid renders the 16-icon Style B scene-symbol picker grid (8x2 in New Bot modal, 4x4 in Inspector).
+func renderBotAvatarGrid(
+	selectedIconID *ui.Signal[string],
+	selectedColorID *ui.Signal[string],
+	cols int,
+	cellW, cellH, iconSize, gap float32,
+	onSelect func(iconID string),
+) {
+	if cols <= 0 {
+		cols = 4
+	}
+	ui.Column().Style(s.Width(s.Fill), s.Gap(gap)).Children(func() {
+		for start := 0; start < len(botAvatarIconPresets); start += cols {
+			end := start + cols
+			if end > len(botAvatarIconPresets) {
+				end = len(botAvatarIconPresets)
+			}
+			rowItems := botAvatarIconPresets[start:end]
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(gap)).Children(func() {
+				for _, item := range rowItems {
+					ic := item
+					btn := ui.ButtonBase().
+						Label("图标 "+ic.Name).
+						Tooltip(ic.Name).
+						Style(
+							s.Height(cellH),
+							s.Radius(10),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Hover(s.Background(elevatedSurfaceColor()), s.Y(-1)),
+							s.Pressed(s.Scale(0.94)),
+							ui.Animate(&ui.Transition{Colors: true, Pose: true, Shadow: true, Animation: animPress120}),
+							s.Dynamic(func() s.Attr {
+								selected := protocol.NormalizeBotAvatarIcon(selectedIconID.Get()) == ic.ID
+								tint := botIconColorForID(selectedColorID.Get())
+								if selected {
+									return s.Of(
+										s.Background(elevatedSurfaceColor()),
+										s.BorderWidth(1.5),
+										s.BorderColor(tint),
+										s.Shadow(s.BoxShadow{
+											Y:     1,
+											Blur:  3,
+											Color: s.LightDark(s.RGBA(0, 0, 0, 0.07), s.RGBA(0, 0, 0, 0.28)),
+										}),
+									)
+								}
+								return s.Of(
+									s.Background(sidebarHoverColor()),
+									s.BorderWidth(1.5),
+									s.BorderColor(s.Transparent),
+									s.Shadow(s.BoxShadow{}),
+								)
+							}),
+						).
+						OnClick(func() {
+							selectedIconID.Set(ic.ID)
+							if onSelect != nil {
+								onSelect(ic.ID)
+							}
+						})
+					if cellW > 0 {
+						btn.Style(s.Width(cellW), s.NoShrink(true))
+					} else {
+						btn.Style(s.Grow(1), s.MinWidth(0))
+					}
+					btn.Children(func() {
+						ui.Icon(ic.SVG).Style(
+							s.Size(iconSize),
+							s.NoShrink(true),
+							s.Dynamic(func() s.Attr {
+								return s.TextColor(botIconColorForID(selectedColorID.Get()))
+							}),
+						)
+					})
+				}
+			})
+		}
 	})
 }
 

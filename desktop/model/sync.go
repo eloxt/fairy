@@ -17,17 +17,20 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		return err
 	}
 
+	sortedBots := make([]protocol.BotDTO, len(boot.Bots))
+	for i, b := range boot.Bots {
+		sortedBots[i] = normalizeBotDTO(b)
+	}
+	sortBots(sortedBots)
+
 	s.setCachedUserID(boot.User.ID)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(boot.User)
 		_ = s.Store.ReplaceModels(boot.Models)
-		_ = s.Store.ReplaceBots(boot.User.ID, boot.Bots)
+		_ = s.Store.ReplaceBots(boot.User.ID, sortedBots)
 		_ = s.Store.ReplaceMemories(boot.User.ID, protocol.MemoryScopeGlobal, "", boot.GlobalMemories)
 		_ = s.Store.SetSyncCursor(boot.User.ID, boot.ChangeSeq)
 	}
-
-	sortedBots := append([]protocol.BotDTO(nil), boot.Bots...)
-	sortBots(sortedBots)
 
 	selectedID := s.SelectedBotID.Peek()
 	validSel := false

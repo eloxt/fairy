@@ -63,8 +63,8 @@ func TestLocalStoreMultiUserIsolationAndHydration(t *testing.T) {
 		t.Fatalf("SaveUser B: %v", err)
 	}
 
-	botA := protocol.BotDTO{ID: "bot-a", UserID: "u-a", Name: "Fairy A", ModelID: strPtr("m-1"), IsPinned: true, UnreadCount: 2, LastMessageAt: &now, UpdatedAt: now}
-	botB := protocol.BotDTO{ID: "bot-b", UserID: "u-b", Name: "Fairy B", ModelID: strPtr("m-1"), LastMessageAt: &now, UpdatedAt: now}
+	botA := protocol.BotDTO{ID: "bot-a", UserID: "u-a", Name: "Fairy A", AvatarIcon: "spark", AvatarColor: "emerald", IsPinned: true, UnreadCount: 2, LastMessageAt: &now, UpdatedAt: now}
+	botB := protocol.BotDTO{ID: "bot-b", UserID: "u-b", Name: "Fairy B", AvatarIcon: "terminal", AvatarColor: "sky", LastMessageAt: &now, UpdatedAt: now}
 	if err := st.ReplaceBots("u-a", []protocol.BotDTO{botA}); err != nil {
 		t.Fatalf("ReplaceBots A: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestPendingApprovalGateAndTransitionToReady(t *testing.T) {
 			writeOK(w, http.StatusOK, protocol.SyncBootstrapResponse{
 				User:      protocol.UserDTO{ID: "u-new", Email: "new@fairy.test", Nickname: "Newbie", Role: protocol.RoleUser, Status: protocol.UserStatusActive, CreatedAt: now},
 				Models:    []protocol.ModelDTO{{ID: "m1", DisplayName: "Claude Sonnet", IsDefault: true, IsEnabled: true}},
-				Bots:      []protocol.BotDTO{{ID: "bot-fairy", UserID: "u-new", Name: "Fairy", ModelID: strPtr("m1"), IsDefault: true, UpdatedAt: now}},
+				Bots:      []protocol.BotDTO{{ID: "bot-fairy", UserID: "u-new", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, UpdatedAt: now}},
 				ChangeSeq: 5,
 			})
 		case "/v1/bots/bot-fairy/messages":
@@ -1230,6 +1230,9 @@ func TestCreateMemoryEnvelopeUnpackAndGlobalRevisionScope(t *testing.T) {
 	if !strings.Contains(warn, "已自动隐藏疑似密码或密钥内容") || !strings.Contains(warn, "建议拆成几条") {
 		t.Fatalf("expected redacted_secrets and soft_length_warn in panel Warning, got %q", warn)
 	}
+	if strings.Contains(warn, "脱敏") || strings.Contains(warn, "400") {
+		t.Fatalf("P2-1: panel Warning must be de-technified (no 脱敏 or 400), got %q", warn)
+	}
 	if toastTitle == "" || !strings.Contains(toastDesc, "已自动隐藏疑似密码或密钥内容") || !strings.Contains(toastDesc, "内容较长，建议拆成几条") {
 		t.Fatalf("expected de-technified toast warning, got title=%q desc=%q", toastTitle, toastDesc)
 	}
@@ -1997,15 +2000,12 @@ func TestLocalPrefsSidebarAndBotAccentPersistence(t *testing.T) {
 		t.Fatalf("default SidebarCompact=true, want false")
 	}
 
-	// Persist clamped sidebar width, compact rail state, and bot accent color
+	// Persist clamped sidebar width and compact rail state
 	if err := app.SetSidebarWidth(312); err != nil {
 		t.Fatalf("SetSidebarWidth: %v", err)
 	}
 	if err := app.SetSidebarCompact(true); err != nil {
 		t.Fatalf("SetSidebarCompact: %v", err)
-	}
-	if err := app.SetBotAccentColor("bot-1", "#7356e8"); err != nil {
-		t.Fatalf("SetBotAccentColor: %v", err)
 	}
 	app.Shutdown()
 	_ = st.Close()
@@ -2024,9 +2024,6 @@ func TestLocalPrefsSidebarAndBotAccentPersistence(t *testing.T) {
 	}
 	if !app2.SidebarCompact.Peek() {
 		t.Fatalf("reloaded SidebarCompact=false, want true")
-	}
-	if got := app2.BotAccentColors.Peek()["bot-1"]; got != "#7356E8" {
-		t.Fatalf("reloaded BotAccentColors[bot-1]=%q, want #7356E8", got)
 	}
 
 	// Toggle back to expanded and reset via SetSidebarState
@@ -2092,16 +2089,16 @@ func TestLocalStoreV3AndV41LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 		_ = st.Close()
 		t.Fatalf("legacy V3 prefs were not preserved on upgrade: %+v", prefs)
 	}
-	if prefs.SidebarWidth != DefaultSidebarWidth || prefs.SidebarCompact || len(prefs.BotAccentColors) != 0 {
+	if prefs.SidebarWidth != DefaultSidebarWidth || prefs.SidebarCompact {
 		_ = st.Close()
-		t.Fatalf("unexpected V4.2 defaults on V3 upgrade: width=%.1f compact=%v accents=%v",
-			prefs.SidebarWidth, prefs.SidebarCompact, prefs.BotAccentColors)
+		t.Fatalf("unexpected V4.2 defaults on V3 upgrade: width=%.1f compact=%v",
+			prefs.SidebarWidth, prefs.SidebarCompact)
 	}
 
 	secrets := NewMemorySecretStore()
 	client := NewClient(prefs.ServerURL, prefs.DeviceID, secrets, nil)
 	app := NewAppState(st, client, secrets)
-	if app.SidebarWidth.Peek() != DefaultSidebarWidth || app.SidebarCompact.Peek() || len(app.BotAccentColors.Peek()) != 0 {
+	if app.SidebarWidth.Peek() != DefaultSidebarWidth || app.SidebarCompact.Peek() {
 		app.Shutdown()
 		_ = st.Close()
 		t.Fatalf("AppState V4.2 signals did not initialize cleanly from V3 DB")
@@ -2113,9 +2110,6 @@ func TestLocalStoreV3AndV41LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 	}
 	if err := app.SetSidebarCompact(true); err != nil {
 		t.Fatalf("SetSidebarCompact: %v", err)
-	}
-	if err := app.SetBotAccentColor("bot-v3", "#1A73E8"); err != nil {
-		t.Fatalf("SetBotAccentColor: %v", err)
 	}
 	app.Shutdown()
 	_ = st.Close()
@@ -2139,7 +2133,7 @@ func TestLocalStoreV3AndV41LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 		_ = st2.Close()
 		t.Fatalf("legacy V3 prefs clobbered after V4.2 save: %+v", prefs2)
 	}
-	if prefs2.SidebarWidth != 276 || !prefs2.SidebarCompact || prefs2.BotAccentColors["bot-v3"] != "#1A73E8" {
+	if prefs2.SidebarWidth != 276 || !prefs2.SidebarCompact {
 		_ = st2.Close()
 		t.Fatalf("V4.2 prefs not persisted after upgrade: %+v", prefs2)
 	}
@@ -2177,7 +2171,7 @@ func TestLocalStoreV3AndV41LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 		t.Fatalf("expected legacy V4.1 sidebar_collapsed=1 to migrate to SidebarCompact=true width=264, got %+v", prefsV41)
 	}
 
-	// Corrupt V4.2 meta rows (NaN/invalid width, malformed JSON accents) must gracefully fall back.
+	// Corrupt V4.2 meta rows (NaN/invalid width) must gracefully fall back.
 	corruptDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("open for corrupt meta test: %v", err)
@@ -2195,8 +2189,99 @@ func TestLocalStoreV3AndV41LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadPrefs with corrupt V4.2 meta: %v", err)
 	}
-	if prefs3.SidebarWidth != DefaultSidebarWidth || len(prefs3.BotAccentColors) != 0 {
-		t.Fatalf("corrupt V4.2 meta did not fall back safely: width=%.1f accents=%v", prefs3.SidebarWidth, prefs3.BotAccentColors)
+	if prefs3.SidebarWidth != DefaultSidebarWidth {
+		t.Fatalf("corrupt V4.2 meta did not fall back safely: width=%.1f", prefs3.SidebarWidth)
+	}
+}
+
+// TestLocalStoreV43ToV44CachedBotsUpgradeAndFallback verifies that an existing V4.3 SQLite cache
+// without avatar_icon / avatar_color columns upgrades idempotently and normalizes legacy bot payloads.
+func TestLocalStoreV43ToV44CachedBotsUpgradeAndFallback(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_v43_bots.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy v43 db: %v", err)
+	}
+	v43Stmts := []string{
+		`CREATE TABLE cached_bots (
+			user_id TEXT NOT NULL,
+			bot_id TEXT NOT NULL,
+			is_pinned INTEGER NOT NULL DEFAULT 0,
+			last_message_at INTEGER NOT NULL DEFAULT 0,
+			payload TEXT NOT NULL,
+			PRIMARY KEY (user_id, bot_id)
+		);`,
+		`INSERT INTO cached_bots(user_id, bot_id, is_pinned, last_message_at, payload) VALUES (
+			'u-v43', 'bot-default', 1, 200,
+			'{"id":"bot-default","user_id":"u-v43","name":"Fairy","avatar":"sparkles","bio":"old bio","model_id":"m1","auto_memory_enabled":false,"is_pinned":true,"is_default":true}'
+		);`,
+		`INSERT INTO cached_bots(user_id, bot_id, is_pinned, last_message_at, payload) VALUES (
+			'u-v43', 'bot-emoji', 0, 100,
+			'{"id":"bot-emoji","user_id":"u-v43","name":"老助手","avatar":"🤖","bio":"legacy","is_pinned":false,"is_default":false}'
+		);`,
+	}
+	for _, stmt := range v43Stmts {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed v43 cached_bots: %v", err)
+		}
+	}
+	_ = rawDB.Close()
+
+	// First open: migrates schema and adds avatar_icon / avatar_color columns cleanly.
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore v43 upgrade: %v", err)
+	}
+	bots, err := st.ListBots("u-v43")
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("ListBots after v43 upgrade: %v", err)
+	}
+	if len(bots) != 2 {
+		_ = st.Close()
+		t.Fatalf("expected 2 bots after upgrade, got %d", len(bots))
+	}
+	for _, b := range bots {
+		if b.AvatarIcon != protocol.DefaultBotAvatarIcon || b.AvatarColor != protocol.DefaultBotAvatarColor {
+			_ = st.Close()
+			t.Fatalf("expected legacy bot %s normalized to spark/emerald, got %s/%s", b.ID, b.AvatarIcon, b.AvatarColor)
+		}
+	}
+
+	// Persist a V4.4 bot with custom icon & color and re-open to verify idempotency.
+	if err := st.UpsertBot("u-v43", protocol.BotDTO{
+		ID:          "bot-v44",
+		UserID:      "u-v43",
+		Name:        "代码助手",
+		AvatarIcon:  "terminal",
+		AvatarColor: "graphite",
+	}); err != nil {
+		_ = st.Close()
+		t.Fatalf("UpsertBot v44: %v", err)
+	}
+	_ = st.Close()
+
+	st2, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("second OpenLocalStore (idempotent migrate): %v", err)
+	}
+	defer st2.Close()
+	bots2, err := st2.ListBots("u-v43")
+	if err != nil {
+		t.Fatalf("ListBots after reopen: %v", err)
+	}
+	foundV44 := false
+	for _, b := range bots2 {
+		if b.ID == "bot-v44" {
+			foundV44 = true
+			if b.AvatarIcon != "terminal" || b.AvatarColor != "graphite" {
+				t.Fatalf("expected bot-v44 terminal/graphite, got %s/%s", b.AvatarIcon, b.AvatarColor)
+			}
+		}
+	}
+	if !foundV44 {
+		t.Fatalf("bot-v44 not found after reopen")
 	}
 }
 

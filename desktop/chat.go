@@ -50,10 +50,11 @@ type timelineRow struct {
 }
 
 type chatHeaderMeta struct {
-	ID        string
-	Name      string
-	Avatar    string
-	IsDefault bool
+	ID          string
+	Name        string
+	AvatarIcon  string
+	AvatarColor string
+	IsDefault   bool
 }
 
 func renderChatArea(sh *ShellUI) {
@@ -165,10 +166,22 @@ func newChatHeaderMetaMemo(sh *ShellUI, initialBot protocol.BotDTO) *ui.Memo[cha
 	return ui.NewMemo(func() chatHeaderMeta {
 		for _, b := range sh.App.Bots.Get() {
 			if b.ID == botID {
-				return chatHeaderMeta{ID: b.ID, Name: b.Name, Avatar: b.Avatar, IsDefault: b.IsDefault}
+				return chatHeaderMeta{
+					ID:          b.ID,
+					Name:        b.Name,
+					AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
+					AvatarColor: protocol.NormalizeBotAvatarColor(b.AvatarColor),
+					IsDefault:   b.IsDefault,
+				}
 			}
 		}
-		return chatHeaderMeta{ID: initialBot.ID, Name: initialBot.Name, Avatar: initialBot.Avatar, IsDefault: initialBot.IsDefault}
+		return chatHeaderMeta{
+			ID:          initialBot.ID,
+			Name:        initialBot.Name,
+			AvatarIcon:  protocol.NormalizeBotAvatarIcon(initialBot.AvatarIcon),
+			AvatarColor: protocol.NormalizeBotAvatarColor(initialBot.AvatarColor),
+			IsDefault:   initialBot.IsDefault,
+		}
 	})
 }
 
@@ -247,10 +260,12 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 				sh.InspectorOpen.Set(!sh.InspectorOpen.Peek())
 			}).
 			Children(func() {
-				ui.Dynamic(func() {
-					meta := headerMeta.Get()
-					renderBotAvatar(sh, meta.ID, meta.Avatar, meta.Name, meta.IsDefault, 20)
-				})
+				renderBotAvatarDynamic(
+					func() string { return headerMeta.Get().AvatarIcon },
+					func() string { return headerMeta.Get().AvatarColor },
+					20,
+					20,
+				)
 				ui.Text(func() string {
 					return headerMeta.Get().Name
 				}).Style(
@@ -268,8 +283,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 						s.Radius(999),
 						s.NoShrink(true),
 						s.Dynamic(func() s.Attr {
-							meta := headerMeta.Get()
-							return s.Background(botAccentColor(sh, meta.ID, meta.IsDefault))
+							return s.Background(botIconColorForID(headerMeta.Get().AvatarColor))
 						}),
 					).Tooltip("生成中")
 				})
@@ -416,6 +430,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO) {
 		s.Enter(s.Opacity(0), s.Y(7)),
 	).Children(func() {
 		ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
+			emptyMeta := newChatHeaderMetaMemo(sh, bot)
 			ui.Column().Style(
 				s.Width(s.Fill),
 				s.Height(s.Fill),
@@ -424,11 +439,15 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO) {
 				s.Gap(10),
 				s.Padding(topPad, 24, botPad, 24),
 			).Children(func() {
-				renderBotAvatar(sh, bot.ID, bot.Avatar, bot.Name, bot.IsDefault, 52)
-				ui.Text(bot.Name).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-				if strings.TrimSpace(bot.Bio) != "" {
-					ui.Text(bot.Bio).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
-				}
+				renderBotAvatarDynamic(
+					func() string { return emptyMeta.Get().AvatarIcon },
+					func() string { return emptyMeta.Get().AvatarColor },
+					56,
+					52,
+				)
+				ui.Text(func() string {
+					return emptyMeta.Get().Name
+				}).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			})
 		}, func() {
 			var listRef *ui.ListElement[timelineRow, string]
@@ -560,23 +579,23 @@ func renderMessageRow(
 			})
 		}).Children(func() {
 			if isUser {
-				// V4.1 User Bubble: Follows current Bot Accent Color (white text), 18px radius (#3 color transition)
+				// V4.4 User Bubble: Follows BotDTO.AvatarColor dual-mode bubble palette, 18px radius (#3 color transition)
 				ui.Column().Style(
 					s.MaxWidth(500),
 					s.Radius(18),
 					s.Padding(10, 16),
 					s.Gap(6),
 					s.Dynamic(func() s.Attr {
-						accent := botAccentColor(sh, bot.ID, bot.IsDefault)
+						bubbleBg := botBubbleColor(sh, bot.ID)
 						seq := seqMemo.Get()
 						if sh.App.HighlightedSeq.Get() == seq && seq > 0 {
 							return s.Of(
-								s.Background(accent),
+								s.Background(bubbleBg),
 								s.BorderWidth(2),
 								s.BorderColor(s.LightDark(s.Hex("#171717"), s.Hex("#FFFFFF"))),
 							)
 						}
-						return s.Of(s.Background(accent), s.BorderWidth(0))
+						return s.Of(s.Background(bubbleBg), s.BorderWidth(0))
 					}),
 					ui.Animate(&ui.Transition{Colors: true, Animation: animBotSwitch180}),
 				).Children(func() {
@@ -588,7 +607,9 @@ func renderMessageRow(
 					ui.Text(contentMemo).Selectable().Style(
 						s.FontSize(13.5),
 						s.LineHeight(1.55),
-						s.TextColor(s.Hex("#FFFFFF")),
+						s.Dynamic(func() s.Attr {
+							return s.TextColor(botBubbleTextColor(sh, bot.ID))
+						}),
 					)
 					ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
 						ui.Text("发送失败").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.88)))
@@ -612,7 +633,7 @@ func renderMessageRow(
 					s.Dynamic(func() s.Attr {
 						seq := seqMemo.Get()
 						if sh.App.HighlightedSeq.Get() == seq && seq > 0 {
-							return s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID, bot.IsDefault)))
+							return s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID)))
 						}
 						return s.BorderWidth(0)
 					}),
@@ -661,7 +682,7 @@ func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.Quot
 	if qp.Role == protocol.MessageRoleUser {
 		qRole = "我"
 	}
-	borderCol := botAccentColor(sh, bot.ID, bot.IsDefault)
+	borderCol := botAccentColor(sh, bot.ID)
 	textCol := s.Palette.TextMuted
 	hoverBg := hoverSurfaceColor()
 	if onDarkAccent {
@@ -754,7 +775,7 @@ func renderMessageHoverBar(
 							s.FontSize(11),
 							s.FontWeight(s.Medium),
 							s.Dynamic(func() s.Attr {
-								return s.TextColor(botAccentColor(sh, bot.ID, bot.IsDefault))
+								return s.TextColor(botAccentColor(sh, bot.ID))
 							}),
 						)
 					})

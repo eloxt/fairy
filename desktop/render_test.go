@@ -104,8 +104,8 @@ func TestHeadlessMainWindowContinuousChatRecallMemoryAndQuote(t *testing.T) {
 		{ID: "m1", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true},
 	})
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-1", UserID: "u-normal", Name: "Fairy", Bio: "你的个人贴心助手", ModelID: strPtr("m1"), AutoMemoryEnabled: true, IsPinned: true, IsDefault: true, UnreadCount: 3, LastMessagePreview: "上次聊到了东京行程", LastMessageAt: &now},
-		{ID: "bot-2", UserID: "u-normal", Name: "Go 架构师", Bio: "专注高并发与纯 Go", ModelID: strPtr("m1"), AutoMemoryEnabled: true, LastMessagePreview: "正在分析锁竞争", LastMessageAt: &now},
+		{ID: "bot-1", UserID: "u-normal", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsPinned: true, IsDefault: true, UnreadCount: 3, LastMessagePreview: "上次聊到了东京行程", LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-normal", Name: "Go 架构师", AvatarIcon: "terminal", AvatarColor: "sky", LastMessagePreview: "正在分析锁竞争", LastMessageAt: &now},
 	})
 	sh.App.SelectedBotID.Set("bot-1")
 	sh.App.StreamingBotIDs.Set(map[string]bool{"bot-2": true})
@@ -229,7 +229,7 @@ func TestHeadlessMemoryPanelBudgetSoftBufferAnd409Conflict(t *testing.T) {
 	})
 	sh.App.Gate.Set(model.GateReady)
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-1", UserID: "u1", Name: "Fairy", AutoMemoryEnabled: true, IsDefault: true},
+		{ID: "bot-1", UserID: "u1", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true},
 	})
 	sh.App.SelectedBotID.Set("bot-1")
 	sh.App.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{
@@ -412,8 +412,8 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 
 	// Simulate first login bootstrap populating Fairy & Go 架构师 + selecting Fairy
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-fairy", UserID: "u1", Name: "Fairy", Bio: "默认贴心助手", AutoMemoryEnabled: true, IsDefault: true, LastMessageAt: &now},
-		{ID: "bot-go", UserID: "u1", Name: "Go 架构师", Bio: "专注高并发", AutoMemoryEnabled: true, LastMessageAt: &now},
+		{ID: "bot-fairy", UserID: "u1", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, LastMessageAt: &now},
+		{ID: "bot-go", UserID: "u1", Name: "Go 架构师", AvatarIcon: "terminal", AvatarColor: "sky", LastMessageAt: &now},
 	})
 	sh.App.SelectedBotID.Set("bot-fairy")
 	tt.Frame()
@@ -431,8 +431,8 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 	}
 	for i := int64(1); i <= 5; i++ {
 		sh.App.Bots.Set([]protocol.BotDTO{
-			{ID: "bot-fairy", UserID: "u1", Name: "Fairy", Bio: "默认贴心助手", AutoMemoryEnabled: true, IsDefault: true, UnreadCount: i, LastMessageAt: &now},
-			{ID: "bot-go", UserID: "u1", Name: "Go 架构师", Bio: "专注高并发", AutoMemoryEnabled: true, UnreadCount: i * 2, LastMessageAt: &now},
+			{ID: "bot-fairy", UserID: "u1", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, UnreadCount: i, LastMessageAt: &now},
+			{ID: "bot-go", UserID: "u1", Name: "Go 架构师", AvatarIcon: "terminal", AvatarColor: "sky", UnreadCount: i * 2, LastMessageAt: &now},
 		})
 		tt.Frame()
 	}
@@ -445,7 +445,7 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 	sh.App.SelectedBotID.Set("bot-go")
 	sh.InspectorTab.Set(1)
 	tt.Frame()
-	if !tt.HasText("Go 架构师") || !tt.HasText("专注高并发") {
+	if !tt.HasText("Go 架构师") || !tt.HasText("删除助手") {
 		t.Fatalf("expected chat & inspector switched to Go 架构师, texts=%v", tt.Texts())
 	}
 }
@@ -1618,8 +1618,8 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 		{ID: "m1", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true},
 	})
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-fairy", UserID: "u-owner", Name: "Fairy", Avatar: "sparkles", ModelID: strPtr("m1"), AutoMemoryEnabled: true, IsDefault: true, LastMessagePreview: "上次聊到了 V4.1 纯净扁平三栏", LastMessageAt: &now},
-		{ID: "bot-custom", UserID: "u-owner", Name: "Architect", Avatar: "custom.unknown.symbol", ModelID: strPtr("m1"), LastMessageAt: &now},
+		{ID: "bot-fairy", UserID: "u-owner", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, LastMessagePreview: "上次聊到了 V4.1 纯净扁平三栏", LastMessageAt: &now},
+		{ID: "bot-custom", UserID: "u-owner", Name: "Architect", AvatarIcon: "custom.unknown.symbol", AvatarColor: "invalid-color", LastMessageAt: &now},
 	})
 	sh.App.SelectedBotID.Set("bot-fairy")
 	sh.App.Messages.Set([]protocol.MessageDTO{
@@ -1669,15 +1669,21 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 		t.Fatalf("Light right Inspector must be #F7F7F9, got RGBA=%v", inspectorPx)
 	}
 
-	// 3. All 6 geometric Bot character SVGs parse with zero unsupported features
-	for i, shape := range botGeometricShapes {
-		svg := botGeometricSVG(shape, botAccentSwatches[i%len(botAccentSwatches)].Hex)
+	// 3. All 16 embedded Style B scene-symbol Bot SVGs parse with zero unsupported features
+	if len(botAvatarIconPresets) != 16 {
+		t.Fatalf("expected 16 V4.4 Bot avatar presets, got %d", len(botAvatarIconPresets))
+	}
+	for _, preset := range botAvatarIconPresets {
+		svg := botAvatarSVG(preset.ID)
+		if svg == nil {
+			t.Fatalf("botAvatarSVG(%q) returned nil", preset.ID)
+		}
 		if u := svg.Unsupported(); len(u) > 0 {
-			t.Fatalf("botGeometricSVG(%q) has unsupported SVG features: %v", shape, u)
+			t.Fatalf("botAvatarSVG(%q) has unsupported SVG features: %v", preset.ID, u)
 		}
 	}
 	if tt.HasExactText("s") {
-		t.Fatalf("bot with Avatar='sparkles' must render geometric SVG, not lowercase 's', texts=%v", tt.Texts())
+		t.Fatalf("bot with AvatarIcon='spark' must render scene-symbol SVG, not lowercase 's', texts=%v", tt.Texts())
 	}
 
 	// 4. Owner sidebar footer has both account settings trigger ("设置") and admin button ("管理后台")
@@ -1747,8 +1753,8 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	})
 	sh.App.Gate.Set(model.GateReady)
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-1", UserID: "u-v41", Name: "Fairy", IsDefault: true, LastMessageAt: &now},
-		{ID: "bot-2", UserID: "u-v41", Name: "Architect", Bio: "系统架构师", LastMessageAt: &now},
+		{ID: "bot-1", UserID: "u-v41", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-v41", Name: "Architect", AvatarIcon: "terminal", AvatarColor: "sky", LastMessageAt: &now},
 	})
 	sh.App.SelectedBotID.Set("bot-1")
 
@@ -1855,7 +1861,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 		t.Fatalf("expected Escape to close sidebar search and clear query")
 	}
 
-	// 4. Inspector borderless sliding pill tabs (记忆 | 设置) & 6-color bot accent swatch picker
+	// 4. Inspector borderless sliding pill tabs (记忆 | 设置) & V4.4 11-color synced bot accent swatch picker
 	if err := tt.Click("助手设置"); err != nil {
 		t.Fatalf("click 助手设置 tab: %v", err)
 	}
@@ -1863,12 +1869,18 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	if sh.InspectorTab.Peek() != InspectorTabConfig {
 		t.Fatalf("expected InspectorTabConfig after clicking 助手设置")
 	}
-	if err := tt.Click("主题色 柔紫"); err != nil {
-		t.Fatalf("click 主题色 柔紫: %v", err)
+	if err := tt.Click("颜色 星云紫"); err != nil {
+		t.Fatalf("click 颜色 星云紫: %v", err)
 	}
 	tt.Frame()
-	if got := sh.App.BotAccentColors.Peek()["bot-1"]; got != "#7356E8" {
-		t.Fatalf("expected bot-1 accent color #7356E8, got %q", got)
+	gotColor := ""
+	for _, b := range sh.App.Bots.Peek() {
+		if b.ID == "bot-1" {
+			gotColor = b.AvatarColor
+		}
+	}
+	if gotColor != "violet" {
+		t.Fatalf("expected bot-1 synced AvatarColor='violet', got %q", gotColor)
 	}
 	if err := tt.Click("助手记忆"); err != nil {
 		t.Fatalf("click 助手记忆 tab: %v", err)
@@ -2021,7 +2033,7 @@ func TestHeadlessV41P1_InspectorHeroReactiveUpdatePreservesSettingsForm(t *testi
 	})
 	sh.App.Gate.Set(model.GateReady)
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-c1", UserID: "u-p12", Name: "旧助手名", Avatar: "A", Bio: "原始简介", IsDefault: false, LastMessageAt: &now},
+		{ID: "bot-c1", UserID: "u-p12", Name: "旧助手名", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: false, LastMessageAt: &now},
 	})
 	sh.App.SelectedBotID.Set("bot-c1")
 	sh.InspectorOpen.Set(true)
@@ -2037,33 +2049,49 @@ func TestHeadlessV41P1_InspectorHeroReactiveUpdatePreservesSettingsForm(t *testi
 	}, 1280, 820)
 	tt.Advance(300 * time.Millisecond)
 
-	// Type an unsaved draft into 简介 in Inspector Settings tab
-	if err := tt.Click("简介"); err != nil {
-		t.Fatalf("click 简介: %v", err)
+	// Type into 名称 in Inspector Settings tab -> live preview updates Hero & keeps form alive
+	if err := tt.Click("名称"); err != nil {
+		t.Fatalf("click 名称: %v", err)
 	}
 	tt.Type("-草稿中")
 	tt.Frame()
-	if !tt.HasText("原始简介-草稿中") {
-		t.Fatalf("expected unsaved draft in 简介 field, texts=%v", tt.Texts())
+	if !tt.HasText("旧助手名-草稿中") {
+		t.Fatalf("expected live preview draft in 名称 & Hero, texts=%v", tt.Texts())
 	}
 
-	// Update bot Name & Avatar & UnreadCount in App.Bots (simulating rename/sync)
+	// Simulate background unread update on App.Bots -> Hero updates reactively AND Settings input draft stays preserved
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-c1", UserID: "u-p12", Name: "新助手名", Avatar: "B", Bio: "原始简介", UnreadCount: 4, IsDefault: false, LastMessageAt: &now},
+		{ID: "bot-c1", UserID: "u-p12", Name: "新助手名", AvatarIcon: "compass", AvatarColor: "sky", UnreadCount: 4, IsDefault: false, LastMessageAt: &now},
 	})
 	tt.Frame()
 
-	// Hero title updates reactively AND Settings form draft is preserved!
 	if !tt.HasText("新助手名") {
 		t.Fatalf("expected Inspector Hero to reactively display 新助手名, texts=%v", tt.Texts())
 	}
-	if !tt.HasText("原始简介-草稿中") {
-		t.Fatalf("expected Settings form draft preserved across rename/unread update, texts=%v", tt.Texts())
+	if !tt.HasText("旧助手名-草稿中") {
+		t.Fatalf("expected Settings Name input draft preserved across background unread update, texts=%v", tt.Texts())
 	}
 
-	// Open delete confirmation dialog -> dialog title must reactively reflect 新助手名
+	// Open delete confirmation dialog (clicking blurs 名称, committing draft "旧助手名-草稿中")
 	if err := tt.Click("删除助手"); err != nil {
 		t.Fatalf("click 删除助手: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("删除助手“旧助手名-草稿中”？") {
+		t.Fatalf("expected delete dialog title to reflect blurred draft 旧助手名-草稿中, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消: %v", err)
+	}
+	tt.Frame()
+
+	// Now with 名称 unfocused, simulate remote rename -> delete dialog reactively reflects 新助手名
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-c1", UserID: "u-p12", Name: "新助手名", AvatarIcon: "compass", AvatarColor: "sky", UnreadCount: 5, IsDefault: false, LastMessageAt: &now},
+	})
+	tt.Frame()
+	if err := tt.Click("删除助手"); err != nil {
+		t.Fatalf("click 删除助手 after remote rename: %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("删除助手“新助手名”？") {
@@ -2260,7 +2288,7 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 		{ID: "m-long", DisplayName: "Claude Sonnet 4 Extended Thinking", IsDefault: true, IsEnabled: true},
 	})
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-1", UserID: "u-p2", Name: "超级无敌长的架构评审与代码诊断助手", ModelID: strPtr("m-long"), IsDefault: true, LastMessageAt: &now},
+		{ID: "bot-1", UserID: "u-p2", Name: "超级无敌长的架构评审与代码诊断助手", AvatarIcon: "terminal", AvatarColor: "sky", IsDefault: true, LastMessageAt: &now},
 	})
 	sh.App.SelectedBotID.Set("bot-1")
 
@@ -2414,8 +2442,8 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		{ID: "m-sonnet", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true},
 	})
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-1", UserID: "u-v42", Name: "Fairy", ModelID: strPtr("m-sonnet"), IsDefault: true, IsPinned: true, LastMessageAt: &now},
-		{ID: "bot-2", UserID: "u-v42", Name: "Architect", ModelID: strPtr("m-sonnet"), UnreadCount: 2, LastMessageAt: &now},
+		{ID: "bot-1", UserID: "u-v42", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, IsPinned: true, LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-v42", Name: "Architect", AvatarIcon: "terminal", AvatarColor: "sky", UnreadCount: 2, LastMessageAt: &now},
 	})
 	sh.App.SelectedBotID.Set("bot-1")
 	sh.App.Messages.Set([]protocol.MessageDTO{
@@ -3102,8 +3130,8 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 		{ID: "m-mini", Provider: protocol.ProviderOpenAICompat, DisplayName: "GPT-4o Mini", IsEnabled: true},
 	})
 	app.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-1", UserID: "u-v43", Name: "Fairy", IsDefault: true, AutoMemoryEnabled: true, LastMessageAt: &now},
-		{ID: "bot-2", UserID: "u-v43", Name: "Travel", LastMessageAt: &now},
+		{ID: "bot-1", UserID: "u-v43", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-v43", Name: "Travel", AvatarIcon: "plane", AvatarColor: "sky", LastMessageAt: &now},
 	})
 	app.SelectedBotID.Set("bot-1")
 	sh.InspectorOpen.Set(true)
@@ -3385,11 +3413,16 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 		t.Fatalf("expected de-technified 422 error with zero English tech jargon, texts=%v", tt.Texts())
 	}
 
-	// 6. Bot Settings tab: "自动记住重要信息" (no "自动记忆")
+	// 6. V4.4 Ultra-minimal Bot Settings tab: Name, Color, Avatar, Pin ONLY (ZERO legacy tech fields)
 	sh.InspectorTab.Set(InspectorTabConfig)
 	tt.Frame()
-	if !tt.HasText("自动记住重要信息") || tt.HasText("自动记忆") {
-		t.Fatalf("expected Bot settings switch label 自动记住重要信息, texts=%v", tt.Texts())
+	if !tt.HasText("侧栏置顶") || !tt.HasText("颜色") || !tt.HasText("头像") {
+		t.Fatalf("expected V4.4 minimal Bot settings controls, texts=%v", tt.Texts())
+	}
+	for _, forbidden := range []string{"自动记住重要信息", "自动记忆", "系统提示词", "System Prompt", "简介", "对话模型"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("V4.4 Bot settings must NOT render legacy field %q, texts=%v", forbidden, tt.Texts())
+		}
 	}
 
 	// 7. Settings -> Global Profile empty state + de-technified toolbar
@@ -3865,5 +3898,296 @@ func TestHeadlessSidebarDragNoBlackPill(t *testing.T) {
 	tt.Frame()
 	if sh.SidebarDragging.Peek() {
 		t.Fatalf("expected SidebarDragging=false after pointer release")
+	}
+}
+
+func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing.T) {
+	// 1. Verify all 16 embedded SVG files & protocol parity
+	if len(botAvatarIconPresets) != 16 || len(protocol.ValidBotAvatarIcons) != 16 {
+		t.Fatalf("expected 16 bot avatar icons, got presets=%d protocol=%d", len(botAvatarIconPresets), len(protocol.ValidBotAvatarIcons))
+	}
+	for i, wantID := range protocol.ValidBotAvatarIcons {
+		if botAvatarIconPresets[i].ID != wantID {
+			t.Fatalf("avatar preset[%d] mismatch: got %q want %q", i, botAvatarIconPresets[i].ID, wantID)
+		}
+		svg := botAvatarSVG(wantID)
+		if svg == nil {
+			t.Fatalf("botAvatarSVG(%q) returned nil", wantID)
+		}
+		if u := svg.Unsupported(); len(u) > 0 {
+			t.Fatalf("botAvatarSVG(%q) has unsupported SVG features: %v", wantID, u)
+		}
+	}
+	if botAvatarSVG("nonexistent-legacy-emoji") != botAvatarSVG(protocol.DefaultBotAvatarIcon) {
+		t.Fatalf("invalid icon ID must fall back to default spark SVG")
+	}
+
+	// 2. Verify all 11 calibrated Light/Dark colors & protocol parity
+	if len(botColorPresets) != 11 || len(protocol.ValidBotAvatarColors) != 11 {
+		t.Fatalf("expected 11 bot colors, got presets=%d protocol=%d", len(botColorPresets), len(protocol.ValidBotAvatarColors))
+	}
+	for i, wantColor := range protocol.ValidBotAvatarColors {
+		if botColorPresets[i].ID != wantColor {
+			t.Fatalf("color preset[%d] mismatch: got %q want %q", i, botColorPresets[i].ID, wantColor)
+		}
+	}
+	graphite := lookupBotColorPreset("graphite")
+	if graphite.LightHex != "#1C1C1E" || graphite.DarkIconHex != "#E5E5EA" || graphite.DarkBubbleHex != "#3A3A42" || graphite.DarkBubbleFg != "#F5F5F7" {
+		t.Fatalf("unexpected graphite calibration: %+v", graphite)
+	}
+	slate := lookupBotColorPreset("slate")
+	if slate.LightHex != "#6B7280" || slate.DarkIconHex != "#A1A6B3" || slate.DarkBubbleHex != "#4B515C" || slate.DarkBubbleFg != "#FFFFFF" {
+		t.Fatalf("unexpected slate calibration: %+v", slate)
+	}
+	if fallback := lookupBotColorPreset("unknown-hex"); fallback.ID != "emerald" {
+		t.Fatalf("invalid color ID must fall back to emerald, got %+v", fallback)
+	}
+
+	// 3. Mock backend capturing POST /v1/bots and PATCH /v1/bots/{id}
+	var mu sync.Mutex
+	var createPayloads []map[string]any
+	var patchPayloads []map[string]any
+	var createCalls atomic.Int32
+	var patchCalls atomic.Int32
+	now := time.Now().UTC()
+
+	botStore := map[string]protocol.BotDTO{
+		"bot-fairy": {
+			ID:          "bot-fairy",
+			UserID:      "u-v44",
+			Name:        "Fairy",
+			AvatarIcon:  "spark",
+			AvatarColor: "emerald",
+			IsDefault:   true,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots":
+			createCalls.Add(1)
+			var raw map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			mu.Lock()
+			createPayloads = append(createPayloads, raw)
+			created := protocol.BotDTO{
+				ID:          "bot-created",
+				UserID:      "u-v44",
+				Name:        fmt.Sprint(raw["name"]),
+				AvatarIcon:  protocol.NormalizeBotAvatarIcon(fmt.Sprint(raw["avatar_icon"])),
+				AvatarColor: protocol.NormalizeBotAvatarColor(fmt.Sprint(raw["avatar_color"])),
+				IsDefault:   false,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			botStore[created.ID] = created
+			mu.Unlock()
+			writeJSON(w, http.StatusCreated, protocol.OK(created))
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/bots/"):
+			patchCalls.Add(1)
+			id := strings.TrimPrefix(r.URL.Path, "/v1/bots/")
+			var raw map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			mu.Lock()
+			patchPayloads = append(patchPayloads, raw)
+			b := botStore[id]
+			if v, ok := raw["name"].(string); ok {
+				b.Name = v
+			}
+			if v, ok := raw["avatar_icon"].(string); ok {
+				b.AvatarIcon = protocol.NormalizeBotAvatarIcon(v)
+			}
+			if v, ok := raw["avatar_color"].(string); ok {
+				b.AvatarColor = protocol.NormalizeBotAvatarColor(v)
+			}
+			if v, ok := raw["is_pinned"].(bool); ok {
+				b.IsPinned = v
+			}
+			b.UpdatedAt = time.Now().UTC()
+			botStore[id] = b
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(b))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages"):
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMessagesResponse{}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoriesResponse{Scope: protocol.MemoryScopeBot}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/revisions":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoryRevisionsResponse{}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoryBlocklistResponse{}))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/read"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v44_ui.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v44", sec, srv.Client())
+	app := model.NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+
+	app.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-v44",
+		Email:    "v44@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{botStore["bot-fairy"]})
+	app.SelectedBotID.Set("bot-fairy")
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabConfig)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Advance(240 * time.Millisecond)
+
+	// 4. Default Fairy Inspector Settings: strictly minimal & hides "删除助手"
+	if tt.HasText("删除助手") {
+		t.Fatalf("default Fairy bot MUST hide 删除助手 button, texts=%v", tt.Texts())
+	}
+	for _, forbidden := range []string{"简介", "对话模型", "系统提示词", "System Prompt", "自动记住重要信息", "自动记忆", "头像字符"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("V4.4 Inspector Settings must NOT render %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+
+	// 5. Switch Inspector to Memory tab so modal labels are unambiguous, then open Ultra-Minimal New Bot Dialog
+	sh.InspectorTab.Set(InspectorTabMemory)
+	tt.Frame()
+	if err := tt.Click("新建助手"); err != nil {
+		t.Fatalf("click 新建助手: %v", err)
+	}
+	tt.Frame()
+	for _, forbidden := range []string{"简介", "模型", "系统提示词", "System Prompt", "自动记忆", "自动记住重要信息", "头像字符"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("V4.4 New Bot modal must NOT render %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+	// Empty name keeps 创建 disabled (0 HTTP requests)
+	_ = tt.Click("创建")
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+	if createCalls.Load() != 0 {
+		t.Fatalf("empty bot name must keep 创建 disabled (expected 0 HTTP calls, got %d)", createCalls.Load())
+	}
+
+	// Select color 晴空蓝 (sky) and icon 编程 (terminal), type name 代码助手, and create
+	if err := tt.Click("名称"); err != nil {
+		t.Fatalf("focus New Bot 名称: %v", err)
+	}
+	tt.Type("代码助手")
+	if err := tt.Click("颜色 晴空蓝"); err != nil {
+		t.Fatalf("click 颜色 晴空蓝: %v", err)
+	}
+	if err := tt.Click("图标 编程"); err != nil {
+		t.Fatalf("click 图标 编程: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("创建"); err != nil {
+		t.Fatalf("click 创建: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if createCalls.Load() >= 1 && app.SelectedBotID.Peek() == "bot-created" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+		tt.Frame()
+	}
+	tt.Frame()
+	if createCalls.Load() != 1 {
+		t.Fatalf("expected 1 POST /v1/bots call, got %d", createCalls.Load())
+	}
+	mu.Lock()
+	cPayload := createPayloads[0]
+	mu.Unlock()
+	if cPayload["name"] != "代码助手" || cPayload["avatar_icon"] != "terminal" || cPayload["avatar_color"] != "sky" {
+		t.Fatalf("unexpected POST /v1/bots payload: %+v", cPayload)
+	}
+	for _, legacyKey := range []string{"avatar", "bio", "system_prompt", "model_id", "auto_memory_enabled"} {
+		if _, exists := cPayload[legacyKey]; exists {
+			t.Fatalf("V4.4 POST /v1/bots must NOT send legacy key %q: %+v", legacyKey, cPayload)
+		}
+	}
+
+	// 6. Custom Bot Inspector Settings: shows 删除助手, live-updates color/icon/pin and PATCHes server
+	sh.InspectorTab.Set(InspectorTabConfig)
+	tt.Frame()
+	if !tt.HasText("删除助手") {
+		t.Fatalf("custom bot MUST display 删除助手 in Inspector Settings, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("颜色 珊瑚红"); err != nil {
+		t.Fatalf("click Inspector 颜色 珊瑚红: %v", err)
+	}
+	if err := tt.Click("图标 探索"); err != nil {
+		t.Fatalf("click Inspector 图标 探索: %v", err)
+	}
+	if err := tt.Click("侧栏置顶"); err != nil {
+		t.Fatalf("click Inspector 侧栏置顶: %v", err)
+	}
+	tt.Frame()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if patchCalls.Load() >= 3 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+		tt.Frame()
+	}
+	tt.Frame()
+	if patchCalls.Load() < 3 {
+		t.Fatalf("expected >=3 PATCH /v1/bots/bot-created calls (color, icon, pin), got %d", patchCalls.Load())
+	}
+	var updatedBot protocol.BotDTO
+	for _, b := range app.Bots.Peek() {
+		if b.ID == "bot-created" {
+			updatedBot = b
+		}
+	}
+	if updatedBot.AvatarColor != "coral" || updatedBot.AvatarIcon != "compass" || !updatedBot.IsPinned {
+		t.Fatalf("expected live-synced coral/compass/pinned custom bot, got %+v", updatedBot)
+	}
+
+	// 7. Command Palette (Cmd+K) displays bot items with V4.4 custom rows and switches cleanly
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Frame()
+	if !tt.HasText("Fairy") || !tt.HasText("代码助手") {
+		t.Fatalf("expected Command Palette to list Fairy and 代码助手, texts=%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 8. Verify zero reactive hygiene violations
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites in V4.4 test: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked reads in V4.4 test: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects in V4.4 test: %v", se)
 	}
 }
