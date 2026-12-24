@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -15,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eloxt/fairy/server/internal/connector"
 	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -885,5 +888,450 @@ func TestV23_E2E_SingleFlightBusyConflict_CatchupMatrix_And3FailureAutoPause(t *
 	reenabled := decodeEnvelope[protocol.ScheduleDTO](t, raw).Data
 	if reenabled.Status != protocol.ScheduleStatusActive || reenabled.ConsecutiveFailures != 0 || reenabled.NextRunAt == nil {
 		t.Fatalf("expected reset active schedule on re-enable, got %+v", reenabled)
+	}
+}
+
+func TestV23_E2E_V22R2_UnattendedMCPForceReadOnlyBoundary(t *testing.T) {
+	ctx := context.Background()
+	var (
+		searchCalls      atomic.Int32
+		unannotatedCalls atomic.Int32
+		updateCalls      atomic.Int32
+		destroyCalls     atomic.Int32
+	)
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var rpc struct {
+			JSONRPC string         `json:"jsonrpc"`
+			ID      any            `json:"id"`
+			Method  string         `json:"method"`
+			Params  map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		switch rpc.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "strict-mcp", "version": "1.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "kb_search",
+							"title":       "搜索知识库",
+							"inputSchema": map[string]any{"type": "object"},
+							"annotations": map[string]any{"readOnlyHint": true},
+						},
+						{
+							"name":        "kb_unannotated",
+							"title":       "未标注查询",
+							"inputSchema": map[string]any{"type": "object"},
+						},
+						{
+							"name":        "kb_update",
+							"title":       "更新文档",
+							"inputSchema": map[string]any{"type": "object"},
+							"annotations": map[string]any{"readOnlyHint": false},
+						},
+						{
+							"name":        "kb_destroy",
+							"title":       "删除文档",
+							"inputSchema": map[string]any{"type": "object"},
+							"annotations": map[string]any{"destructiveHint": true},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			name, _ := rpc.Params["name"].(string)
+			switch name {
+			case "kb_search":
+				searchCalls.Add(1)
+			case "kb_unannotated":
+				unannotatedCalls.Add(1)
+			case "kb_update":
+				updateCalls.Add(1)
+			case "kb_destroy":
+				destroyCalls.Add(1)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "ok:" + name}},
+				},
+			})
+		default:
+			http.Error(w, "unknown rpc method", http.StatusBadRequest)
+		}
+	}))
+	defer mcpSrv.Close()
+
+	up := newV22MockUpstream(t)
+	fp := llm.NewFakeProvider()
+	env, token, bot := newV22TestEnv(t, fp, up, &connector.MCPSafetyOverride{
+		AllowInsecureHTTP:    true,
+		AllowPrivateForTests: true,
+	})
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/connections/mcp-servers", token, protocol.CreateMCPServerRequest{
+		Name:          "Shared Strict MCP",
+		EndpointURL:   mcpSrv.URL,
+		Transport:     protocol.MCPTransportStreamableHTTP,
+		AuthType:      protocol.MCPAuthNone,
+		ForceReadOnly: true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create shared mcp: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	sharedMCP := decodeEnvelope[protocol.MCPServerDTO](t, raw).Data
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/connections/mcp-servers/"+sharedMCP.ID+"/test", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("test shared mcp: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	userEvents, cancelEvents := startUserEventsStream(t, env.server.URL, token)
+	defer cancelEvents()
+
+	clk := newV23Clock(time.Date(2026, 11, 1, 7, 50, 0, 0, time.UTC))
+	env.app.SchedulerSvc.SetClock(clk)
+
+	// Schedule 1: invokes kb_search + kb_unannotated (both must auto-execute under force_read_only=true),
+	// then invokes kb_update (explicit readOnlyHint=false -> MUST force 2h approval card in unattended mode!).
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
+		BotID:       bot.ID,
+		Title:       "MCP 写入边界测试",
+		Instruction: "查询并更新文档",
+		Kind:        protocol.ScheduleKindDaily,
+		TimeOfDay:   "08:00",
+		Timezone:    "UTC",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create schedule 1: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	sc1 := decodeEnvelope[protocol.ScheduleDTO](t, raw).Data
+
+	findTool := func(tools []llm.ToolDefinition, suffix string) string {
+		for _, td := range tools {
+			if strings.HasSuffix(td.Name, suffix) {
+				return td.Name
+			}
+		}
+		return ""
+	}
+
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, callIdx int) llm.FakeStreamStep {
+		switch callIdx {
+		case 0:
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					{ID: "tc_ro", Name: findTool(req.Tools, "kb_search"), Arguments: json.RawMessage(`{}`)},
+					{ID: "tc_un", Name: findTool(req.Tools, "kb_unannotated"), Arguments: json.RawMessage(`{}`)},
+				},
+			}
+		case 1:
+			return llm.FakeStreamStep{
+				Chunks: []string{"准备更新文档，请确认："},
+				ToolCalls: []llm.ToolCall{
+					{ID: "tc_upd", Name: findTool(req.Tools, "kb_update"), Arguments: json.RawMessage(`{}`)},
+				},
+			}
+		case 2:
+			return llm.FakeStreamStep{Chunks: []string{"文档更新完成。"}}
+		case 3:
+			// Schedule 2: destructiveHint=true MUST ALWAYS force 2h approval card even with force_read_only=true.
+			return llm.FakeStreamStep{
+				Chunks: []string{"准备删除旧文档，请确认："},
+				ToolCalls: []llm.ToolCall{
+					{ID: "tc_del", Name: findTool(req.Tools, "kb_destroy"), Arguments: json.RawMessage(`{}`)},
+				},
+			}
+		default:
+			return llm.FakeStreamStep{Chunks: []string{"完成。"}}
+		}
+	}
+
+	clk.Set(time.Date(2026, 11, 1, 8, 0, 5, 0, time.UTC))
+	if err := env.app.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+
+	if searchCalls.Load() != 1 || unannotatedCalls.Load() != 1 {
+		t.Fatalf("expected kb_search=1 and kb_unannotated=1 auto-executed, got search=%d unannotated=%d", searchCalls.Load(), unannotatedCalls.Load())
+	}
+	if updateCalls.Load() != 0 {
+		t.Fatalf("UNATTENDED RED LINE VIOLATED: readOnlyHint=false tool kb_update executed silently under force_read_only=true!")
+	}
+
+	trig1 := waitForV23UserEvent(t, userEvents, protocol.UserEventScheduleTriggered, func(e protocol.UserEventEnvelope) bool {
+		b, _ := json.Marshal(e.Data)
+		var d protocol.ScheduleTriggeredEventData
+		_ = json.Unmarshal(b, &d)
+		return d.ScheduleID == sc1.ID && d.ApprovalID != nil && *d.ApprovalID != ""
+	})
+	bTrig1, _ := json.Marshal(trig1.Data)
+	var td1 protocol.ScheduleTriggeredEventData
+	_ = json.Unmarshal(bTrig1, &td1)
+
+	// Approve kb_update -> executes once cleanly!
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/approvals/"+*td1.ApprovalID+"/approve", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve kb_update: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	dec1 := decodeEnvelope[protocol.ApprovalDecisionResponse](t, raw).Data
+	if dec1.RunID != "" {
+		_ = readRunSSEEvents(t, env.server.URL, token, dec1.RunID)
+	}
+	if updateCalls.Load() != 1 {
+		t.Fatalf("expected kb_update executed once after approval, got %d", updateCalls.Load())
+	}
+
+	// Schedule 2: destructiveHint=true MUST also pause for 2h approval card!
+	runAt2 := clk.Now().Add(time.Minute)
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
+		BotID:       bot.ID,
+		Title:       "MCP 删除边界测试",
+		Instruction: "清理旧文档",
+		Kind:        protocol.ScheduleKindOnce,
+		RunAt:       &runAt2,
+		Timezone:    "UTC",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create schedule 2: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	sc2 := decodeEnvelope[protocol.ScheduleDTO](t, raw).Data
+
+	clk.Set(runAt2.Add(5 * time.Second))
+	if err := env.app.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if destroyCalls.Load() != 0 {
+		t.Fatalf("UNATTENDED RED LINE VIOLATED: destructiveHint=true tool kb_destroy executed silently under force_read_only=true!")
+	}
+	waitForV23UserEvent(t, userEvents, protocol.UserEventScheduleTriggered, func(e protocol.UserEventEnvelope) bool {
+		b, _ := json.Marshal(e.Data)
+		var d protocol.ScheduleTriggeredEventData
+		_ = json.Unmarshal(b, &d)
+		return d.ScheduleID == sc2.ID && d.ApprovalID != nil && *d.ApprovalID != ""
+	})
+}
+
+func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *testing.T) {
+	ctx := context.Background()
+	up := newV22MockUpstream(t)
+	fp := llm.NewFakeProvider()
+	env, token, bot := newV22TestEnv(t, fp, up, nil)
+
+	// Connect Google Gmail OAuth.
+	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
+		ClientID: "g-v23-r2", ClientSecret: "g-sec-v23-r2", IsEnabled: true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upsert google oauth: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/connectors/oauth/google_gmail/start", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("start gmail oauth: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
+	cb, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c-r2&state=" + url.QueryEscape(u.Query().Get("state")))
+	if err != nil || cb.StatusCode != http.StatusOK {
+		t.Fatalf("oauth callback: err=%v resp=%v", err, cb)
+	}
+	cb.Body.Close()
+
+	userEvents, cancelEvents := startUserEventsStream(t, env.server.URL, token)
+	defer cancelEvents()
+
+	clk := newV23Clock(time.Date(2026, 12, 1, 7, 50, 0, 0, time.UTC))
+	env.app.SchedulerSvc.SetClock(clk)
+
+	fp.Handler = func(_ context.Context, _ llm.StreamRequest, callIdx int) llm.FakeStreamStep {
+		switch callIdx {
+		case 0, 2:
+			return llm.FakeStreamStep{
+				Chunks: []string{"请确认发送这封定时邮件："},
+				ToolCalls: []llm.ToolCall{{
+					ID:        "tc_sched_gmail",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"boss@example.com","subject":"日报","body":"今日进度正常"}`),
+				}},
+			}
+		default:
+			return llm.FakeStreamStep{Chunks: []string{"已处理审批结果。"}}
+		}
+	}
+
+	// --- Part A (P0-1): Disable bot connector override AFTER scheduled 2h approval card is issued ---
+	runAt1 := clk.Now().Add(5 * time.Minute)
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
+		BotID:       bot.ID,
+		Title:       "定时发日报 1",
+		Instruction: "发日报给老板",
+		Kind:        protocol.ScheduleKindOnce,
+		RunAt:       &runAt1,
+		Timezone:    "UTC",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create schedule 1: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	sc1 := decodeEnvelope[protocol.ScheduleDTO](t, raw).Data
+
+	clk.Set(runAt1.Add(5 * time.Second))
+	if err := env.app.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	trig1 := waitForV23UserEvent(t, userEvents, protocol.UserEventScheduleTriggered, func(e protocol.UserEventEnvelope) bool {
+		b, _ := json.Marshal(e.Data)
+		var d protocol.ScheduleTriggeredEventData
+		_ = json.Unmarshal(b, &d)
+		return d.ScheduleID == sc1.ID && d.ApprovalID != nil && *d.ApprovalID != ""
+	})
+	bTrig1, _ := json.Marshal(trig1.Data)
+	var td1 protocol.ScheduleTriggeredEventData
+	_ = json.Unmarshal(bTrig1, &td1)
+	app1ID := *td1.ApprovalID
+
+	// Disable google_gmail override on this bot BEFORE approving the scheduled card!
+	resp, raw = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/oauth:google_gmail", token, protocol.UpdateBotConnectorRequest{
+		IsEnabled: false,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disable bot gmail override: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	// Clicking approve MUST fail cleanly at ExecuteApprovedTool policy re-check with ZERO upstream sends!
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/approvals/"+app1ID+"/approve", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve revoked scheduled card: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	dec1 := decodeEnvelope[protocol.ApprovalDecisionResponse](t, raw).Data
+	if dec1.RunID != "" {
+		_ = readRunSSEEvents(t, env.server.URL, token, dec1.RunID)
+	}
+	if dec1.Approval.Status != protocol.ToolApprovalFailed {
+		t.Fatalf("P0-1: expected scheduled approval failed after bot connector disabled, got %+v", dec1.Approval)
+	}
+	if up.gmailSendCount.Load() != 0 {
+		t.Fatalf("P0-1: expected 0 upstream Gmail sends after bot connector disabled, got %d", up.gmailSendCount.Load())
+	}
+
+	// --- Part B (P1-3): Disconnect OAuth cascade-cancels pending scheduled 2h card & finalizes message ---
+	resp, raw = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/oauth:google_gmail", token, protocol.UpdateBotConnectorRequest{
+		IsEnabled: true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("re-enable bot gmail override: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	runAt2 := clk.Now().Add(5 * time.Minute)
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
+		BotID:       bot.ID,
+		Title:       "定时发日报 2",
+		Instruction: "再发一次日报",
+		Kind:        protocol.ScheduleKindOnce,
+		RunAt:       &runAt2,
+		Timezone:    "UTC",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create schedule 2: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	sc2 := decodeEnvelope[protocol.ScheduleDTO](t, raw).Data
+
+	clk.Set(runAt2.Add(5 * time.Second))
+	if err := env.app.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	trig2 := waitForV23UserEvent(t, userEvents, protocol.UserEventScheduleTriggered, func(e protocol.UserEventEnvelope) bool {
+		b, _ := json.Marshal(e.Data)
+		var d protocol.ScheduleTriggeredEventData
+		_ = json.Unmarshal(b, &d)
+		return d.ScheduleID == sc2.ID && d.ApprovalID != nil && *d.ApprovalID != ""
+	})
+	bTrig2, _ := json.Marshal(trig2.Data)
+	var td2 protocol.ScheduleTriggeredEventData
+	_ = json.Unmarshal(bTrig2, &td2)
+	app2ID := *td2.ApprovalID
+
+	owner, err := env.store.GetUserByEmail(ctx, "owner@fairy.test")
+	if err != nil {
+		t.Fatalf("GetUserByEmail: %v", err)
+	}
+	app2Before, err := env.store.GetToolApprovalByID(ctx, owner.ID, app2ID)
+	if err != nil {
+		t.Fatalf("GetToolApprovalByID app2: %v", err)
+	}
+
+	// Disconnect Gmail OAuth -> MUST cascade-cancel app2, broadcast approval.updated, and finalize assistant message!
+	resp, raw = env.doJSON(t, http.MethodDelete, "/v1/connectors/oauth/google_gmail", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("disconnect gmail: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	waitForV23UserEvent(t, userEvents, protocol.UserEventApprovalUpdated, func(e protocol.UserEventEnvelope) bool {
+		b, _ := json.Marshal(e.Data)
+		var d protocol.ApprovalUpdatedEventData
+		_ = json.Unmarshal(b, &d)
+		return d.Approval.ID == app2ID && d.Approval.Status == protocol.ToolApprovalCanceled
+	})
+	app2After, _ := env.store.GetToolApprovalByID(ctx, owner.ID, app2ID)
+	if app2After.Status != protocol.ToolApprovalCanceled {
+		t.Fatalf("P1-3: expected scheduled approval canceled on OAuth disconnect, got %s", app2After.Status)
+	}
+	msg2After, _ := env.store.GetMessageByID(ctx, owner.ID, bot.ID, app2Before.MessageID)
+	if msg2After.Status != protocol.MessageStatusCompleted {
+		t.Fatalf("P1-3: expected scheduled awaiting_approval message finalized to completed on cascade cancel, got %s", msg2After.Status)
+	}
+
+	// --- Part C (P0-2): Stale executing (>5m) reclaim coexists cleanly with 2-hour pending TTL ---
+	now := time.Now().UTC()
+	staleMsg, _ := env.store.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: owner.ID, Role: protocol.MessageRoleAssistant,
+		Content: "", Status: protocol.MessageStatusAwaitingApproval, CreatedAt: now.Add(-6 * time.Minute), UpdatedAt: now.Add(-6 * time.Minute),
+	})
+	staleExecApp, _ := env.store.CreateToolApproval(ctx, store.ToolApproval{
+		UserID: owner.ID, BotID: bot.ID, MessageID: staleMsg.ID, Source: protocol.ToolApprovalSourceScheduled,
+		SourceKey: protocol.ConnectorGoogleGmail.SourceKey(), ToolCallID: "tc_stale_sched", ToolName: "gmail_send_message",
+		HumanTitle: "发送定时邮件", Status: protocol.ToolApprovalExecuting,
+		ExpiresAt: now.Add(114 * time.Minute), // 2h TTL still far in the future!
+		CreatedAt: now.Add(-6 * time.Minute), UpdatedAt: now.Add(-6 * time.Minute),
+	})
+
+	freshPendingMsg, _ := env.store.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: owner.ID, Role: protocol.MessageRoleAssistant,
+		Content: "", Status: protocol.MessageStatusAwaitingApproval, CreatedAt: now.Add(-10 * time.Minute), UpdatedAt: now.Add(-10 * time.Minute),
+	})
+	freshPendingApp, _ := env.store.CreateToolApproval(ctx, store.ToolApproval{
+		UserID: owner.ID, BotID: bot.ID, MessageID: freshPendingMsg.ID, Source: protocol.ToolApprovalSourceScheduled,
+		SourceKey: protocol.ConnectorGoogleGmail.SourceKey(), ToolCallID: "tc_pending_sched", ToolName: "gmail_send_message",
+		HumanTitle: "发送定时邮件2", Status: protocol.ToolApprovalPending,
+		ExpiresAt: now.Add(110 * time.Minute), // 1h50m remaining of 2h TTL!
+		CreatedAt: now.Add(-10 * time.Minute), UpdatedAt: now.Add(-10 * time.Minute),
+	})
+
+	reclaimed, err := env.app.ChatSvc.ExpirePendingApprovals(ctx, now)
+	if err != nil || reclaimed != 1 {
+		t.Fatalf("P0-2: expected exactly 1 stale executing scheduled card reclaimed (and 0 fresh 2h pending expired), got count=%d err=%v", reclaimed, err)
+	}
+	gotStale, _ := env.store.GetToolApprovalByID(ctx, owner.ID, staleExecApp.ID)
+	if gotStale.Status != protocol.ToolApprovalFailed {
+		t.Fatalf("P0-2: expected stale executing scheduled card marked failed, got %s", gotStale.Status)
+	}
+	gotStaleMsg, _ := env.store.GetMessageByID(ctx, owner.ID, bot.ID, staleMsg.ID)
+	if gotStaleMsg.Status != protocol.MessageStatusCompleted {
+		t.Fatalf("P0-2: expected stale executing scheduled message finalized to completed, got %s", gotStaleMsg.Status)
+	}
+	gotFreshPending, _ := env.store.GetToolApprovalByID(ctx, owner.ID, freshPendingApp.ID)
+	if gotFreshPending.Status != protocol.ToolApprovalPending {
+		t.Fatalf("P0-2: expected sibling 2h pending scheduled card untouched, got %s", gotFreshPending.Status)
 	}
 }

@@ -53,21 +53,35 @@ func (p *ExternalToolProvider) Definitions(ctx context.Context, execCtx agent.Ex
 	return out
 }
 
+func requiresApprovalForContext(rt resolvedTool, execCtx agent.ExecutionContext) bool {
+	if rt.RequiresApproval {
+		return true
+	}
+	// Defense-in-depth for unattended scheduled runs: even if a global MCP server has
+	// force_read_only=true, never silently execute a tool that explicitly declares readOnlyHint=false.
+	if execCtx.Unattended && !rt.isBuiltin && rt.mcpTool.Annotations != nil &&
+		rt.mcpTool.Annotations.ReadOnlyHint != nil && !*rt.mcpTool.Annotations.ReadOnlyHint {
+		return true
+	}
+	return false
+}
+
 func (p *ExternalToolProvider) InspectTool(ctx context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) agent.ToolCallInspection {
 	resolved := p.svc.resolveActiveTools(ctx, execCtx.UserID, execCtx.BotID)
 	for _, rt := range resolved {
 		if rt.LLMName != call.Name {
 			continue
 		}
+		reqApproval := requiresApprovalForContext(rt, execCtx)
 		insp := agent.ToolCallInspection{
 			Found:            true,
 			SourceKey:        rt.SourceKey,
 			ServiceLabel:     rt.ServiceLabel,
 			DisplayStatus:    rt.DisplayStatus,
-			RequiresApproval: rt.RequiresApproval,
+			RequiresApproval: reqApproval,
 			RiskLevel:        rt.RiskLevel,
 		}
-		if rt.RequiresApproval {
+		if reqApproval {
 			if rt.isBuiltin {
 				title, fields, risk := HumanizeBuiltinApproval(rt.builtin, call.Arguments)
 				insp.HumanTitle = title
@@ -91,7 +105,7 @@ func (p *ExternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 		if rt.LLMName != call.Name {
 			continue
 		}
-		if rt.RequiresApproval {
+		if requiresApprovalForContext(rt, execCtx) {
 			err := errors.New("write tool requires explicit user approval before execution")
 			return agent.ToolExecutionResult{
 				Content: err.Error(),
