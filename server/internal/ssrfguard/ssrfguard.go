@@ -62,11 +62,15 @@ var blockedPrefixes = mustParsePrefixes(
 	"224.0.0.0/4",
 	"240.0.0.0/4",
 	"255.255.255.255/32",
-	// IPv6 unspecified, loopback, unique-local, link-local, AWS IPv6 metadata, multicast, discard, doc
-	"::/128",
+	// IPv6 unspecified, loopback, IPv4-compatible, NAT64, Teredo, 6to4, unique-local, link-local, AWS IPv6 metadata, multicast, discard, doc
+	"::/96",
 	"::1/128",
+	"64:ff9b::/96",
+	"64:ff9b:1::/48",
 	"100::/64",
+	"2001::/32",
 	"2001:db8::/32",
+	"2002::/16",
 	"fc00::/7",
 	"fe80::/10",
 	"fd00:ec2::254/128",
@@ -89,7 +93,7 @@ func mustParsePrefixes(cidrs ...string) []netip.Prefix {
 
 // IsBlockedIP reports whether ip (after Unmap of IPv4-mapped IPv6) falls into any non-public or sensitive range.
 func IsBlockedIP(ip netip.Addr) bool {
-	if !ip.IsValid() {
+	if !ip.IsValid() || ip.Zone() != "" {
 		return true
 	}
 	ip = ip.Unmap()

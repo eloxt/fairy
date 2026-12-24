@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -765,4 +766,108 @@ func TestHeadlessV22_ChatReadOnlyStatusAndSixStateApprovalsMainAndStandalone(t *
 		}
 	}
 	assertReactiveClean(t, ttSolo, "StandaloneWindowApprovals")
+}
+
+func TestHeadlessV22_RowToggleRevertSingleRequestAndAccountSwitchReset(t *testing.T) {
+	var prefCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/v1/connections/shared-mcp/") {
+			prefCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": "ERR_INTERNAL", "message": "upstream unavailable"},
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v22_toggle_revert.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v22-toggle", sec, srv.Client())
+	app := model.NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Email: "u1@fairy.test", Nickname: "Alice", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true}})
+	app.SetSelectedBotID("bot-1")
+
+	enabledTrue := true
+	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+		SharedMCPServers: []protocol.MCPServerDTO{
+			{
+				ID:          "smcp-1",
+				Scope:       protocol.MCPScopeGlobal,
+				Name:        "公司知识库",
+				IsEnabled:   true,
+				UserEnabled: &enabledTrue,
+			},
+		},
+		PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
+	})
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabConnections)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	// Toggle the Shared MCP switch -> backend returns 500 -> UI must revert cleanly with STRICTLY 1 request (no ping-pong loop!).
+	if err := tt.Click("启用 公司知识库"); err != nil {
+		t.Fatalf("click shared MCP switch: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("upstream unavailable") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("upstream unavailable") {
+		t.Fatalf("expected error banner after failed toggle, texts=%v", tt.Texts())
+	}
+	// Pump extra frames and wait briefly to ensure revert did not trigger a second HTTP call.
+	time.Sleep(80 * time.Millisecond)
+	tt.Frame()
+	tt.Frame()
+	if got := prefCalls.Load(); got != 1 {
+		t.Fatalf("expected strictly 1 preference API call on failed toggle revert, got %d", got)
+	}
+
+	// Open "+ 添加连接" modal, then switch CurrentUser -> modal and transient error must reset cleanly.
+	if err := tt.Click("+ 添加连接"); err != nil {
+		t.Fatalf("click + 添加连接: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("添加自定义连接") {
+		t.Fatalf("expected custom MCP modal open")
+	}
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u2", Email: "u2@fairy.test", Nickname: "Bob", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	tt.Frame()
+	tt.Frame()
+	if tt.HasText("添加自定义连接") {
+		t.Fatalf("expected custom MCP modal closed after account switch")
+	}
+	if tt.HasText("upstream unavailable") {
+		t.Fatalf("expected previous user's error cleared after account switch")
+	}
+
+	assertReactiveClean(t, tt, "RowToggleRevertAndAccountSwitchReset")
 }

@@ -449,7 +449,7 @@ func (m *MemoryStore) GetToolApprovalByID(_ context.Context, userID, approvalID 
 	unlock := m.lock()
 	defer unlock()
 	a, ok := m.state.toolApprovals[strings.TrimSpace(approvalID)]
-	if !ok || a.UserID != userID {
+	if !ok || a.UserID != userID || a.Status != protocol.ToolApprovalExecuting {
 		return ToolApproval{}, ErrNotFound
 	}
 	return cloneToolApproval(a), nil
@@ -587,7 +587,7 @@ func (m *MemoryStore) CompleteToolApproval(_ context.Context, userID, approvalID
 		now = now.UTC()
 	}
 	a, ok := m.state.toolApprovals[strings.TrimSpace(approvalID)]
-	if !ok || a.UserID != userID {
+	if !ok || a.UserID != userID || a.Status != protocol.ToolApprovalExecuting {
 		return ToolApproval{}, ErrNotFound
 	}
 	a.Status = status
@@ -616,9 +616,6 @@ func (m *MemoryStore) ExpirePendingToolApprovals(_ context.Context, now time.Tim
 		}
 	}
 	sort.Slice(due, func(i, j int) bool {
-		if !due[i].ExpiresAt.Equal(due[j].ExpiresAt) {
-			return due[i].ExpiresAt.Before(due[j].ExpiresAt)
-		}
 		return due[i].ID < due[j].ID
 	})
 	if len(due) > limit {

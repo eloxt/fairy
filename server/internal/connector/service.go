@@ -69,6 +69,9 @@ func NewService(st store.Store, bus realtime.RealtimeBus, cache realtime.StateCa
 		oauthClient = &http.Client{
 			Transport: tr,
 			Timeout:   20 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 	nowFn := cfg.NowFn
@@ -890,13 +893,19 @@ func (s *Service) getValidAccessToken(ctx context.Context, userID string, connec
 		if lockErr := tx.AcquireUserAuthLock(ctx, userID); lockErr != nil {
 			return lockErr
 		}
-		conn.AccessTokenEnc = newAccessEnc
-		conn.RefreshTokenEnc = newRefreshEnc
-		conn.TokenExpiresAt = newExpiresAt
-		conn.Status = protocol.OAuthStatusConnected
-		conn.LastError = ""
-		conn.UpdatedAt = now
-		_, txErr := tx.UpsertUserOAuthConnection(ctx, conn)
+		cur, getErr := tx.GetUserOAuthConnection(ctx, userID, connectorKey)
+		if getErr != nil {
+			return getErr
+		}
+		cur.AccessTokenEnc = newAccessEnc
+		if refreshed.RefreshToken != "" {
+			cur.RefreshTokenEnc = newRefreshEnc
+		}
+		cur.TokenExpiresAt = newExpiresAt
+		cur.Status = protocol.OAuthStatusConnected
+		cur.LastError = ""
+		cur.UpdatedAt = now
+		_, txErr := tx.UpsertUserOAuthConnection(ctx, cur)
 		return txErr
 	})
 	if err != nil {
@@ -1234,6 +1243,12 @@ func (s *Service) buildNewMCPServer(scope protocol.MCPScope, ownerUserID *string
 	if !authType.IsValid() {
 		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported mcp auth_type")
 	}
+	authHeaderName := strings.TrimSpace(req.AuthHeaderName)
+	if authType == protocol.MCPAuthAPIKey && authHeaderName != "" {
+		if err := mcpclient.ValidateCustomHeaders(map[string]string{authHeaderName: "placeholder"}); err != nil {
+			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid auth_header_name: "+err.Error())
+		}
+	}
 	secretEnc, err := s.encryptMCPAuthSecret(authType, req.AuthSecret, req.CustomHeaders)
 	if err != nil {
 		return s.MCPServerDTOErr(err)
@@ -1256,7 +1271,7 @@ func (s *Service) buildNewMCPServer(scope protocol.MCPScope, ownerUserID *string
 		EndpointURL:     endpointURL,
 		Transport:       transport,
 		AuthType:        authType,
-		AuthHeaderName:  strings.TrimSpace(req.AuthHeaderName),
+		AuthHeaderName:  authHeaderName,
 		AuthSecretEnc:   secretEnc,
 		ForceReadOnly:   forceRO,
 		IsEnabled:       isEnabled,
@@ -1298,21 +1313,35 @@ func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.Up
 		out.AuthType = *req.AuthType
 	}
 	if req.AuthHeaderName != nil {
-		out.AuthHeaderName = strings.TrimSpace(*req.AuthHeaderName)
+		hdrName := strings.TrimSpace(*req.AuthHeaderName)
+		if hdrName != "" {
+			if err := mcpclient.ValidateCustomHeaders(map[string]string{hdrName: "placeholder"}); err != nil {
+				return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid auth_header_name: "+err.Error())
+			}
+		}
+		out.AuthHeaderName = hdrName
 	}
 	if out.AuthType == protocol.MCPAuthNone {
 		out.AuthSecretEnc = ""
-	} else if req.AuthSecret != nil || req.CustomHeaders != nil {
-		var secretVal string
-		if req.AuthSecret != nil {
-			secretVal = *req.AuthSecret
-		}
-		enc, err := s.encryptMCPAuthSecret(out.AuthType, secretVal, req.CustomHeaders)
-		if err != nil {
-			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, err.Error())
-		}
-		if enc != "" {
-			out.AuthSecretEnc = enc
+	} else {
+		authTypeChanged := req.AuthType != nil && *req.AuthType != existing.AuthType
+		incompatibleFormat := authTypeChanged && (existing.AuthType == protocol.MCPAuthCustomHeaders || out.AuthType == protocol.MCPAuthCustomHeaders)
+		if req.AuthSecret != nil || req.CustomHeaders != nil {
+			var secretVal string
+			if req.AuthSecret != nil {
+				secretVal = *req.AuthSecret
+			}
+			enc, err := s.encryptMCPAuthSecret(out.AuthType, secretVal, req.CustomHeaders)
+			if err != nil {
+				return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, err.Error())
+			}
+			if enc != "" {
+				out.AuthSecretEnc = enc
+			} else if incompatibleFormat {
+				out.AuthSecretEnc = ""
+			}
+		} else if incompatibleFormat {
+			out.AuthSecretEnc = ""
 		}
 	}
 	if req.ForceReadOnly != nil && existing.Scope == protocol.MCPScopeGlobal {

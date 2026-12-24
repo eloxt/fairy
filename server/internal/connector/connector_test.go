@@ -330,3 +330,87 @@ func TestBuiltinHumanizerAndWriteExecution(t *testing.T) {
 		t.Fatalf("unexpected summary: %q", summary)
 	}
 }
+
+func TestOAuthHTTPClient_BlocksRedirectsToPreventAuthHeaderLeak(t *testing.T) {
+	var targetAuth atomic.Value
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetAuth.Store(r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	svc, _, _, _ := setupConnectorTestEnv(t, DefaultEndpoints(), false)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, redirectSrv.URL+"/token", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer top-secret-oauth-token")
+	resp, err := svc.oauthHTTP.Do(req)
+	if err != nil {
+		t.Fatalf("oauthHTTP.Do: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("expected unfollowed 302 from oauthHTTP, got %d", resp.StatusCode)
+	}
+	if targetAuth.Load() != nil {
+		t.Fatalf("redirect target must never be contacted or receive Authorization header")
+	}
+}
+
+func TestMCPServer_HeaderValidationAndAuthTypeSwitchClearsSecret(t *testing.T) {
+	svc, st, _, _ := setupConnectorTestEnv(t, DefaultEndpoints(), false)
+	ctx := context.Background()
+
+	// Reject forbidden and CRLF header names on api_key auth.
+	for _, badHeader := range []string{"Host", "Content-Length", "X-Bad\r\nInject", "Bad Header"} {
+		_, err := svc.CreateUserMCPServer(ctx, "u1", protocol.CreateMCPServerRequest{
+			Name:           "Bad Header MCP",
+			EndpointURL:    "https://mcp.example.com/v1",
+			AuthType:       protocol.MCPAuthAPIKey,
+			AuthHeaderName: badHeader,
+			AuthSecret:     "secret-123",
+		})
+		if err == nil {
+			t.Fatalf("expected invalid AuthHeaderName %q to be rejected", badHeader)
+		}
+	}
+
+	// Valid bearer server -> switching AuthType to custom_headers without providing new AuthSecret
+	// must clear the incompatible encrypted bearer secret instead of retaining it.
+	created, err := svc.CreateUserMCPServer(ctx, "u1", protocol.CreateMCPServerRequest{
+		Name:        "Switchable MCP",
+		EndpointURL: "https://mcp.example.com/v1",
+		AuthType:    protocol.MCPAuthBearer,
+		AuthSecret:  "bearer-token-xyz",
+	})
+	if err != nil {
+		t.Fatalf("CreateUserMCPServer: %v", err)
+	}
+	if !created.HasAuthSecret {
+		t.Fatalf("expected HasAuthSecret=true on created bearer server")
+	}
+
+	customType := protocol.MCPAuthCustomHeaders
+	updated, err := svc.UpdateUserMCPServer(ctx, "u1", created.ID, protocol.UpdateMCPServerRequest{
+		AuthType: &customType,
+	})
+	if err != nil {
+		t.Fatalf("UpdateUserMCPServer: %v", err)
+	}
+	if updated.HasAuthSecret {
+		t.Fatalf("expected incompatible bearer secret cleared when switching to custom_headers without new secret")
+	}
+	raw, err := st.GetMCPServerByID(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetMCPServerByID: %v", err)
+	}
+	if raw.AuthSecretEnc != "" {
+		t.Fatalf("expected empty AuthSecretEnc in store after incompatible auth_type switch, got %q", raw.AuthSecretEnc)
+	}
+}

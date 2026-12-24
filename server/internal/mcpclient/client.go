@@ -76,6 +76,11 @@ func New(cfg Config) (*Client, error) {
 	if err := ValidateCustomHeaders(cfg.Auth.CustomHeaders); err != nil {
 		return nil, err
 	}
+	if cfg.Auth.Type == protocol.MCPAuthAPIKey && strings.TrimSpace(cfg.Auth.HeaderName) != "" {
+		if err := ValidateCustomHeaders(map[string]string{cfg.Auth.HeaderName: "placeholder"}); err != nil {
+			return nil, err
+		}
+	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		opts := cfg.SSRFOptions
@@ -90,14 +95,44 @@ func New(cfg Config) (*Client, error) {
 	}, nil
 }
 
-// ValidateCustomHeaders rejects header injection and hop-by-hop/host overrides.
+// isValidHTTPHeaderName checks RFC 7230 token (tchar) grammar for HTTP header field names.
+func isValidHTTPHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func hasInvalidHeaderValueChar(v string) bool {
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if (c < 0x20 && c != '\t') || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateCustomHeaders rejects header injection, invalid RFC 7230 header names, and hop-by-hop/host overrides.
 func ValidateCustomHeaders(headers map[string]string) error {
 	for k, v := range headers {
 		trimmed := strings.TrimSpace(k)
 		if trimmed == "" {
 			return errors.New("custom header name cannot be empty")
 		}
-		if strings.ContainsAny(trimmed, "\r\n:") || strings.ContainsAny(v, "\r\n") {
+		if !isValidHTTPHeaderName(trimmed) || hasInvalidHeaderValueChar(v) {
 			return fmt.Errorf("invalid characters in custom header %q", trimmed)
 		}
 		if _, forbidden := forbiddenHeaderNames[strings.ToLower(trimmed)]; forbidden {

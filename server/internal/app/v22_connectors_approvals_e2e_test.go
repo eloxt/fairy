@@ -169,11 +169,14 @@ func newV22TestEnv(t *testing.T, fp *llm.FakeProvider, up *v22MockUpstream, mcpO
 	router.RegisterProvider(protocol.ProviderGemini, fp)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
-	application := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
+	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
 		LLMRouter:          router,
 		ConnectorEndpoints: up.endpoints,
 		ConnectorMCPSafety: mcpOverride,
 	})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions: %v", err)
+	}
 	if err := application.Bootstrap(context.Background()); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}

@@ -211,10 +211,21 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO) {
 			}
 			onApprove := func() {
 				snap := ap
+				startUID := ""
+				if u := sh.App.CurrentUser.Peek(); u != nil {
+					startUID = u.ID
+				}
 				go func() {
 					_, err := sh.App.ApproveToolApproval(context.Background(), snap)
 					if err != nil && sh.App.OnToast != nil {
 						sh.App.RunOnUI(func() {
+							curUID := ""
+							if u := sh.App.CurrentUser.Peek(); u != nil {
+								curUID = u.ID
+							}
+							if curUID != startUID {
+								return
+							}
 							sh.App.OnToast("操作未能执行", formatAdminAPIError(err), "warning")
 						})
 					}
@@ -222,10 +233,21 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO) {
 			}
 			onCancel := func() {
 				snap := ap
+				startUID := ""
+				if u := sh.App.CurrentUser.Peek(); u != nil {
+					startUID = u.ID
+				}
 				go func() {
 					_, err := sh.App.CancelToolApproval(context.Background(), snap)
 					if err != nil && sh.App.OnToast != nil {
 						sh.App.RunOnUI(func() {
+							curUID := ""
+							if u := sh.App.CurrentUser.Peek(); u != nil {
+								curUID = u.ID
+							}
+							if curUID != startUID {
+								return
+							}
 							sh.App.OnToast("取消操作提示", formatAdminAPIError(err), "warning")
 						})
 					}
