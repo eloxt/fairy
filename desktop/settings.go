@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -16,7 +17,7 @@ func renderSettingsView(sh *ShellUI) {
 	isMac := sh.IsMacOS()
 
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		// Left 208px V4.1 Gray Settings Navigation Rail (hides Bot list)
+		// Left 208px Gray Settings Navigation Rail (hides Bot list)
 		ui.Column().Style(
 			s.Width(208),
 			s.NoShrink(true),
@@ -48,7 +49,6 @@ func renderSettingsView(sh *ShellUI) {
 			})
 
 			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 10), s.Gap(3)).Children(func() {
-
 				ui.Dynamic(func() {
 					active := sh.SettingsTab.Get()
 					renderNavSidebarItem(sh, "通用", active == SettingsTabGeneral, 0, func() {
@@ -66,11 +66,11 @@ func renderSettingsView(sh *ShellUI) {
 			})
 		})
 
-		// Right Flush Content Surface
+		// Right Pure Opaque Content Surface (Centered 720px Inset Grouped Canvas)
 		renderMainSurface(sh, func() {
 			ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-				ui.Box().Style(s.Width(s.Fill), s.Padding(26, 34)).Children(func() {
-					ui.Box().Style(s.Width(s.Fill), s.MaxWidth(640)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(28, 36, 48, 36)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.MaxWidth(720), s.AlignSelf(s.Center)).Children(func() {
 						ui.Dynamic(func() {
 							switch sh.SettingsTab.Get() {
 							case SettingsTabProfile:
@@ -108,6 +108,18 @@ func appearanceIndexToMode(idx int) string {
 	default:
 		return "auto"
 	}
+}
+
+func userAvatarInitial(nickname, email string) string {
+	src := strings.TrimSpace(nickname)
+	if src == "" {
+		src = strings.TrimSpace(email)
+	}
+	if src == "" {
+		return "U"
+	}
+	r, _ := utf8.DecodeRuneInString(src)
+	return strings.ToUpper(string(r))
 }
 
 func renderPersonalPrefsTab(sh *ShellUI) {
@@ -151,85 +163,148 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		}
 	})
 
-	ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
-		ui.Text("通用").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.MarginBottom(16))
+	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
+		ui.Text("通用").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
-		// Flat Hairline Key-Value Settings Rows (ZERO cards, ZERO helper subtexts!)
-		kvRow("外观", func() {
-			ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观模式").Style(s.Width(210))
-		})
-
-		kvRow("自动更新", func() {
-			textLinkBtn("检查更新", s.Palette.Accent, func() {
-				if sh.OnCheckUpdates != nil {
-					sh.OnCheckUpdates()
-				} else {
-					statusMsg.Set("当前为开发构建，未配置在线更新签名源")
-				}
+		// Section 1: Appearance (0 internal dividers)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("外观", nil)
+			insetGroup(func() {
+				insetRow("外观模式", "", false, func() {
+					ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观模式").Style(s.Width(210))
+				})
 			})
-			ui.Switch(autoUpdate, "").Label("自动更新")
 		})
 
-		kvRow("服务器地址", func() {
-			ui.TextInput(serverInput).Label("服务器地址").Placeholder("https://fairy.example.com").Style(s.Width(260))
+		// Section 2: Account summary (shown when logged in, 0 internal dividers)
+		ui.Show(func() bool { return sh.App.CurrentUser.Get() != nil }, func() {
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("账号", nil)
+				insetGroup(func() {
+					ui.Dynamic(func() {
+						u := sh.App.CurrentUser.Get()
+						if u == nil {
+							return
+						}
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(14, 16),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Gap(12),
+						).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(12), s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Box().Style(
+									s.Size(36),
+									s.Radius(999),
+									s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#3A3A44"))),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.NoShrink(true),
+								).Children(func() {
+									ui.Text(userAvatarInitial(u.Nickname, u.Email)).Style(
+										s.FontSize(14),
+										s.FontWeight(s.Semibold),
+										s.TextColor(s.Hex("#FFFFFF")),
+									)
+								})
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+									ui.Text(u.Nickname).Style(
+										s.FontSize(14),
+										s.FontWeight(s.Semibold),
+										s.TextColor(s.Palette.Text),
+										s.SingleLine(true),
+									)
+									ui.Text(u.Email).Style(
+										s.FontSize(12),
+										s.TextColor(s.Palette.TextMuted),
+										s.SingleLine(true),
+									)
+								})
+							})
+							statusPill(roleLabel(u.Role), s.Palette.TextMuted, subtleFillColor())
+						})
+					})
+				})
+			})
 		})
 
-		kvRow("全局快捷键", func() {
-			ui.ShortcutRecorder(shortcutSig).Label("全局快捷键")
-		})
+		// Section 3: App & Connection (0 internal dividers inside short group)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("应用与连接", nil)
+			insetGroup(func() {
+				insetRow("自动更新", "", true, func() {
+					textLinkBtn("检查更新", s.Palette.Accent, func() {
+						if sh.OnCheckUpdates != nil {
+							sh.OnCheckUpdates()
+						} else {
+							statusMsg.Set("当前为开发构建，未配置在线更新签名源")
+						}
+					})
+					ui.Switch(autoUpdate, "").Label("自动更新")
+				})
+				insetRow("服务器地址", "", false, func() {
+					ui.TextInput(serverInput).Placeholder("https://fairy.example.com").Label("服务器地址").Style(s.Width(260))
+				})
+				insetRow("全局快捷键", "", false, func() {
+					ui.ShortcutRecorder(shortcutSig).Label("全局快捷键")
+				})
+				insetRow("切换左栏图标模式", "", false, func() {
+					ui.Box().Style(
+						s.Padding(4, 10),
+						s.Radius(8),
+						s.Background(elevatedSurfaceColor()),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+					).Children(func() {
+						ui.Text(sh.ShortcutLabel("⌘\\", "Ctrl+\\")).Style(
+							s.FontSize(12),
+							s.FontWeight(s.Medium),
+							s.TextColor(s.Palette.TextMuted),
+							tnumAttr(),
+						)
+					})
+				})
+			})
 
-		kvRow("切换左栏图标模式", func() {
-			ui.Box().Style(
-				s.Padding(4, 10),
-				s.Radius(8),
-				s.Background(sidebarSurfaceColor()),
-				s.BorderWidth(1),
-				s.BorderColor(s.Palette.Border),
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.PaddingTop(12),
 			).Children(func() {
-				ui.Text(sh.ShortcutLabel("⌘\\", "Ctrl+\\")).Style(
-					s.FontSize(12),
-					s.FontWeight(s.Medium),
-					s.TextColor(s.Palette.TextMuted),
-					tnumAttr(),
-				)
-			})
-		})
-
-		// Save row
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(16, 0)).Children(func() {
-			ui.Dynamic(func() {
-				if em := errMsg.Get(); em != "" {
-					ui.Text(em).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
-					return
-				}
-				if sm := statusMsg.Get(); sm != "" {
-					ui.Text(sm).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
-					return
-				}
-				ui.Box()
-			})
-			primaryActionBtn(sh, "保存偏好", nil, func() {
-				errMsg.Set("")
-				statusMsg.Set("")
-				acc := shortcutSig.Peek().Accelerator()
-				if acc == "" {
-					acc = "CommandOrControl+Shift+F"
-				}
-				if err := sh.App.UpdatePrefs(strings.TrimSpace(serverInput.Peek()), acc, autoUpdate.Peek()); err != nil {
-					errMsg.Set("保存失败：" + err.Error())
-					return
-				}
-				if sh.OnShortcutChanged != nil {
-					if err := sh.OnShortcutChanged(acc); err != nil {
-						errMsg.Set("已保存偏好，但快捷键注册失败：" + err.Error())
+				ui.Dynamic(func() {
+					if em := errMsg.Get(); em != "" {
+						ui.Text(em).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
 						return
 					}
-				}
-				statusMsg.Set("已保存")
+					if sm := statusMsg.Get(); sm != "" {
+						ui.Text(sm).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+						return
+					}
+					ui.Box()
+				})
+				primaryActionBtn(sh, "保存偏好", nil, func() {
+					errMsg.Set("")
+					statusMsg.Set("")
+					acc := shortcutSig.Peek().Accelerator()
+					if acc == "" {
+						acc = "CommandOrControl+Shift+F"
+					}
+					if err := sh.App.UpdatePrefs(strings.TrimSpace(serverInput.Peek()), acc, autoUpdate.Peek()); err != nil {
+						errMsg.Set("保存失败：" + err.Error())
+						return
+					}
+					if sh.OnShortcutChanged != nil {
+						if err := sh.OnShortcutChanged(acc); err != nil {
+							errMsg.Set("已保存偏好，但快捷键注册失败：" + err.Error())
+							return
+						}
+					}
+					statusMsg.Set("已保存")
+				})
 			})
 		})
-
-		hairlineDivider()
 
 		resetOverlays := func() {
 			sh.ActiveRoute.Set(RouteChat)
@@ -238,14 +313,21 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			sh.ChatSearchOpen.Set(false)
 		}
 
-		// Session sign-out actions (secondary confirm on Logout All Devices)
-		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.PaddingTop(18)).Children(func() {
-			ghostActionBtn(sh, "退出当前设备", func() {
-				resetOverlays()
-				go sh.App.Logout(context.Background(), false)
-			})
-			dangerSoftBtn(sh, "退出全部设备", func() {
-				logoutAllConfirm.Set(true)
+		// Section 4: Session Sign-out (0 internal dividers)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("会话", nil)
+			insetGroup(func() {
+				insetRow("退出当前设备", "仅清除本机登录状态", true, func() {
+					ghostActionBtn(sh, "退出当前设备", func() {
+						resetOverlays()
+						go sh.App.Logout(context.Background(), false)
+					})
+				})
+				insetRow("退出全部设备", "撤销所有已登录设备的登录状态", true, func() {
+					dangerSoftBtn(sh, "退出全部设备", func() {
+						logoutAllConfirm.Set(true)
+					})
+				})
 			})
 		})
 	})
@@ -277,9 +359,9 @@ func renderGlobalMemoryTab(sh *ShellUI) {
 func renderPersonalUsageTab(sh *ShellUI) {
 	periodIdx := ui.NewSignal(1) // 0=今日, 1=本月, 2=累计
 
-	ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("用量").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+			ui.Text("用量").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			renderIconButton(sh, "刷新用量", "刷新用量", "arrow.clockwise", svgRefresh, 14, false, func() {
 				go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
 			})
@@ -288,43 +370,52 @@ func renderPersonalUsageTab(sh *ShellUI) {
 		ui.Dynamic(func() {
 			usage := sh.App.MyUsage.Get()
 			bots := sh.App.Bots.Get()
+			curPeriod := periodIdx.Get()
 			if usage == nil {
-				ui.Row().Style(s.Align(s.Center), s.Gap(12), s.Padding(12, 0)).Children(func() {
-					ui.Text("暂无用量记录").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-					ghostActionBtn(sh, "加载用量", func() {
-						go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
+				insetGroup(func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(28, 16),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Gap(12),
+					).Children(func() {
+						ui.Text("暂无用量记录").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+						ghostActionBtn(sh, "加载用量", func() {
+							go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
+						})
 					})
 				})
 				return
 			}
 
-			// Horizontal 3-Column Cost Metric Strip with vertical 1px hairlines & bottom accent underline
-			renderMetricStrip([]metricCellData{
-				{
-					Label:    "今日",
-					Value:    formatUSDMicros(usage.Today.Total.CostUSDMicros),
-					Sub:      formatCNYMicros(usage.Today.Total.CostCNYMicros),
-					Selected: periodIdx.Get() == 0,
-					OnClick:  func() { periodIdx.Set(0) },
-				},
-				{
-					Label:    "本月",
-					Value:    formatUSDMicros(usage.ThisMonth.Total.CostUSDMicros),
-					Sub:      formatCNYMicros(usage.ThisMonth.Total.CostCNYMicros),
-					Selected: periodIdx.Get() == 1,
-					OnClick:  func() { periodIdx.Set(1) },
-				},
-				{
-					Label:    "累计",
-					Value:    formatUSDMicros(usage.AllTime.Total.CostUSDMicros),
-					Sub:      formatCNYMicros(usage.AllTime.Total.CostCNYMicros),
-					Selected: periodIdx.Get() == 2,
-					OnClick:  func() { periodIdx.Set(2) },
-				},
+			// Section 1: Pure USD 3-Column Overview inside Inset Group (ZERO CNY, ZERO technical terms)
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("费用概览（USD）", nil)
+				renderInsetCostSelector([]metricCellData{
+					{
+						Label:    "今日",
+						Value:    formatUSDMicros(usage.Today.Total.CostUSDMicros),
+						Selected: curPeriod == 0,
+						OnClick:  func() { periodIdx.Set(0) },
+					},
+					{
+						Label:    "本月",
+						Value:    formatUSDMicros(usage.ThisMonth.Total.CostUSDMicros),
+						Selected: curPeriod == 1,
+						OnClick:  func() { periodIdx.Set(1) },
+					},
+					{
+						Label:    "累计",
+						Value:    formatUSDMicros(usage.AllTime.Total.CostUSDMicros),
+						Selected: curPeriod == 2,
+						OnClick:  func() { periodIdx.Set(2) },
+					},
+				})
 			})
 
 			var active protocol.UsagePeriodSummary
-			switch periodIdx.Get() {
+			switch curPeriod {
 			case 0:
 				active = usage.Today
 			case 2:
@@ -333,14 +424,18 @@ func renderPersonalUsageTab(sh *ShellUI) {
 				active = usage.ThisMonth
 			}
 
-			// V4.3 Ordinary User Usage: ONLY per-bot cost distribution (ZERO 4D tokens, cache hit rate, or call-type split)
-			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				flatSectionHead("按助手分布", nil)
-				if len(active.ByBot) == 0 {
-					ui.Text("暂无用量记录").Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(8, 0))
-				} else {
-					renderHairlineUsageBotTable(sh, active.ByBot, bots)
-				}
+			// Section 2: Per-bot pure USD distribution inside Inset Group
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("按助手分布", nil)
+				insetGroup(func() {
+					if len(active.ByBot) == 0 {
+						ui.Row().Style(s.Width(s.Fill), s.Padding(28, 16), s.Justify(s.Center)).Children(func() {
+							ui.Text("暂无用量记录").Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
+						})
+						return
+					}
+					renderInsetUsageBotRows(active.ByBot, bots)
+				})
 			})
 		})
 	})
@@ -354,50 +449,45 @@ type metricCellData struct {
 	OnClick  func()
 }
 
-func renderMetricStrip(cells []metricCellData) {
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.BorderWidth(1, 0, 1, 0),
-		s.BorderColor(s.Palette.Border),
-	).Children(func() {
-		for idx, c := range cells {
-			cell := c
-			rightBorder := float32(1)
-			if idx == len(cells)-1 {
-				rightBorder = 0
-			}
-			padLeft := float32(16)
-			if idx == 0 {
-				padLeft = 2
-			}
-			col := ui.Column().Style(
-				s.Grow(1),
-				s.MinWidth(0),
-				s.BorderWidth(0, rightBorder, 0, 0),
-				s.BorderColor(s.Palette.Border),
-			)
-			if cell.OnClick != nil {
-				col.Style(s.Hover(s.Background(s.Palette.SurfaceHover))).OnClick(cell.OnClick)
-			}
-			col.Children(func() {
-				ui.Column().Style(s.Padding(14, 14, 12, padLeft), s.Gap(2)).Children(func() {
-					ui.Text(cell.Label).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-					ui.Text(cell.Value).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), tnumAttr())
-					if cell.Sub != "" {
-						ui.Text(cell.Sub).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr())
-					}
-				})
-				lineCol := s.Transparent
+func renderInsetCostSelector(cells []metricCellData) {
+	insetGroup(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Padding(6), s.Gap(4)).Children(func() {
+			for _, item := range cells {
+				cell := item
+				btn := ui.ButtonBase().
+					Label(cell.Label).
+					Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.Padding(14, 16),
+						s.Radius(9),
+						s.Background(s.Transparent),
+						s.Align(s.Start),
+						s.Justify(s.Start),
+						s.Hover(s.Background(insetRowHoverColor())),
+						ui.Animate(&ui.Transition{Colors: true, Shadow: true, Animation: animPress120}),
+					)
 				if cell.Selected {
-					lineCol = s.Palette.Accent
+					btn.Style(insetSelectedStyle(), s.Hover(s.Background(insetSelectedBgColor())))
 				}
-				ui.Box().Style(s.Width(s.Fill), s.Height(2), s.Background(lineCol))
-			})
-		}
+				if cell.OnClick != nil {
+					btn.OnClick(cell.OnClick)
+				}
+				btn.Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Align(s.Start)).Children(func() {
+						ui.Text(cell.Label).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						ui.Text(cell.Value).Style(s.FontSize(22), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), tnumAttr())
+						if cell.Sub != "" {
+							ui.Text(cell.Sub).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr())
+						}
+					})
+				})
+			}
+		})
 	})
 }
 
-func renderProportionBarRow(label string, pct float32, barColor s.Color, val string) {
+func renderProportionBarRow(label string, pct float32, barColor s.Color, val string, sub string) {
 	if pct < 0 {
 		pct = 0
 	}
@@ -423,7 +513,7 @@ func renderProportionBarRow(label string, pct float32, barColor s.Color, val str
 			}
 		})
 		ui.Text(val).Style(
-			s.Width(68),
+			s.Width(76),
 			s.FontSize(12.5),
 			s.FontWeight(s.Medium),
 			s.TextAlign(s.End),
@@ -431,10 +521,20 @@ func renderProportionBarRow(label string, pct float32, barColor s.Color, val str
 			tnumAttr(),
 			s.NoShrink(true),
 		)
+		if sub != "" {
+			ui.Text(sub).Style(
+				s.Width(72),
+				s.FontSize(12),
+				s.TextAlign(s.End),
+				s.TextColor(s.Palette.TextMuted),
+				tnumAttr(),
+				s.NoShrink(true),
+			)
+		}
 	})
 }
 
-func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, bots []protocol.BotDTO) {
+func renderInsetUsageBotRows(rows []protocol.BotUsageSummary, bots []protocol.BotDTO) {
 	var totalMicros int64
 	for _, r := range rows {
 		totalMicros += r.Summary.CostUSDMicros
@@ -445,7 +545,10 @@ func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, b
 		botsByID[b.ID] = b
 	}
 
-	for _, r := range rows {
+	for idx, r := range rows {
+		if idx > 0 {
+			insetGroupDivider()
+		}
 		iconID := protocol.DefaultBotAvatarIcon
 		colorID := protocol.DefaultBotAvatarColor
 		if r.BotID != nil && *r.BotID != "" {
@@ -455,30 +558,35 @@ func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, b
 			}
 		}
 
-		costText := formatUSDMicros(r.Summary.CostUSDMicros)
+		pctText := ""
 		if totalMicros > 0 {
 			pct := float64(r.Summary.CostUSDMicros) * 100.0 / float64(totalMicros)
-			costText = fmt.Sprintf("%.0f%% · %s", pct, costText)
+			pctText = fmt.Sprintf("%.0f%%", pct)
 		}
 
 		ui.Row().Style(
 			s.Width(s.Fill),
-			s.Padding(11, 0),
-			s.BorderWidth(1, 0, 0, 0),
-			s.BorderColor(s.Palette.Border),
+			s.Padding(13, 16),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Gap(12),
+			s.Hover(s.Background(insetRowHoverColor())),
+			ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
 		).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(9), s.Grow(1), s.MinWidth(0)).Children(func() {
-				renderBotAvatar(iconID, colorID, 20, 20)
-				ui.Text(r.BotName).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true))
+			ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(0)).Children(func() {
+				renderBotAvatar(iconID, colorID, 22, 20)
+				ui.Text(r.BotName).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true))
 			})
-			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-				ui.Text(costText).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), tnumAttr())
-				if r.Summary.CostCNYMicros > 0 {
-					ui.Text(formatCNYMicros(r.Summary.CostCNYMicros)).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr())
+			ui.Row().Style(s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
+				if pctText != "" {
+					ui.Text(pctText).Style(s.FontSize(12), s.TextColor(textTertiaryColor()), tnumAttr())
 				}
+				ui.Text(formatUSDMicros(r.Summary.CostUSDMicros)).Style(
+					s.FontSize(13.5),
+					s.FontWeight(s.Medium),
+					s.TextColor(s.Palette.Text),
+					tnumAttr(),
+				)
 			})
 		})
 	}

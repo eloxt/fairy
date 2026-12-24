@@ -445,6 +445,22 @@ func (s *AppState) SetMemoryConflict(draft *MemoryConflictDraft) {
 	s.dispatch(func() { s.MemoryConflict.Set(cp) })
 }
 
+// ClearMemoryConflictForWindow clears any pending MemoryConflict belonging to windowID
+// without affecting conflicts originated by other windows.
+func (s *AppState) ClearMemoryConflictForWindow(windowID string) {
+	s.mu.Lock()
+	matched := s.cachedConflict != nil && s.cachedConflict.SourceWindowID == windowID
+	if matched {
+		s.cachedConflict = nil
+	}
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if cur := s.MemoryConflict.Peek(); cur != nil && cur.SourceWindowID == windowID {
+			s.MemoryConflict.Set(nil)
+		}
+	})
+}
+
 func (s *AppState) currentUserID() string {
 	s.mu.RLock()
 	id := s.cachedUserID
@@ -3544,6 +3560,52 @@ func (s *AppState) SaveAdminEmbeddingConfig(ctx context.Context, req UpdateAdmin
 	cp := cfg
 	s.dispatch(func() { s.AdminEmbeddingConfig.Set(&cp) })
 	return cfg, nil
+}
+
+// DiscoverAdminModels proxies provider model discovery through the server.
+func (s *AppState) DiscoverAdminModels(ctx context.Context, req protocol.DiscoverModelsRequest) (protocol.DiscoverModelsResponse, error) {
+	return s.Client.DiscoverAdminModels(ctx, req)
+}
+
+// LookupAdminModelCatalog queries the server's cached models.dev metadata catalog.
+func (s *AppState) LookupAdminModelCatalog(ctx context.Context, req protocol.LookupModelMetadataRequest) (protocol.LookupModelMetadataResponse, error) {
+	return s.Client.LookupAdminModelCatalog(ctx, req)
+}
+
+// ActivateAdminModel atomically switches the sole active main chat model and syncs desktop signals.
+func (s *AppState) ActivateAdminModel(ctx context.Context, modelID string) (protocol.ActivateModelResponse, error) {
+	resp, err := s.Client.ActivateAdminModel(ctx, modelID)
+	if err != nil {
+		return protocol.ActivateModelResponse{}, err
+	}
+	settings, settingsErr := s.Client.AdminGetSettings(ctx)
+	adminModels := append([]protocol.AdminModelDTO(nil), resp.Models...)
+	enabledModels := make([]protocol.ModelDTO, 0, 1)
+	for _, m := range adminModels {
+		if m.IsEnabled && m.Provider != protocol.ProviderEmbedding {
+			enabledModels = append(enabledModels, m.ModelDTO)
+		}
+	}
+	if len(enabledModels) == 0 && resp.Model.ID != "" {
+		enabledModels = append(enabledModels, resp.Model.ModelDTO)
+	}
+	activeID := resp.Model.ID
+	s.dispatch(func() {
+		if len(adminModels) > 0 {
+			s.AdminModels.Set(adminModels)
+		}
+		s.Models.Set(enabledModels)
+		if settingsErr == nil {
+			st := settings
+			s.AdminSettings.Set(&st)
+		} else if cur := s.AdminSettings.Peek(); cur != nil && activeID != "" {
+			cp := *cur
+			id := activeID
+			cp.DefaultChatModelID = &id
+			s.AdminSettings.Set(&cp)
+		}
+	})
+	return resp, nil
 }
 
 func (s *AppState) LoadAdminAll(ctx context.Context) error {

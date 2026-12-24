@@ -232,52 +232,75 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		return n
 	})
 
-	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-		// Global Profile header (clean H1; toolbar icons live in the unified compact toolbar row below)
-		if !compact {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.MarginBottom(6)).Children(func() {
-				ui.Text("全局画像").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			})
+	// Cleanly reset Create Memory form state whenever dialog closes
+	createOpenInit := false
+	ui.Watch(createOpen.Get, func(on, _ bool) {
+		if !createOpenInit {
+			createOpenInit = true
+			return
 		}
+		if !on {
+			createContent.Set("")
+			createPinned.Set(false)
+			createTTLDays.Set("")
+			createErr.Set("")
+			createSaving.Set(false)
+		}
+	})
 
-		// Minimalist 3px Capacity Bar (persistent track & fill Box so 240ms Width/Colors transition animates with ZERO remakes)
-		type memoryBudgetView struct {
-			FillPercent float32
-			IsFull      bool
-			IsWarn      bool
+	// Cleanly reset Edit Memory error state whenever dialog closes
+	editOpenInit := false
+	ui.Watch(editOpen.Get, func(on, _ bool) {
+		if !editOpenInit {
+			editOpenInit = true
+			return
 		}
-		budgetMemo := ui.NewMemo(func() memoryBudgetView {
-			b := panel.Budget.Get()
-			maxTok := b.MaxTokens
-			if maxTok <= 0 {
-				maxTok = 2500
-			}
-			maxCnt := b.MaxCount
-			if maxCnt <= 0 {
-				maxCnt = 100
-			}
-			ratio := float64(b.UsedTokens) / float64(maxTok)
-			if cntRatio := float64(b.UsedCount) / float64(maxCnt); cntRatio > ratio {
-				ratio = cntRatio
-			}
-			if b.UsageRatio > ratio {
-				ratio = b.UsageRatio
-			}
-			fillPct := ratio
-			if fillPct < 0 {
-				fillPct = 0
-			}
-			if fillPct > 1.0 {
-				fillPct = 1.0
-			}
-			isFull := b.InSoftBuffer || ratio >= 1.0
-			isWarn := !isFull && (b.Warning || ratio >= 0.8)
-			return memoryBudgetView{
-				FillPercent: float32(fillPct * 100),
-				IsFull:      isFull,
-				IsWarn:      isWarn,
-			}
-		})
+		if !on {
+			editErr.Set("")
+			editSaving.Set(false)
+		}
+	})
+
+	// Minimalist 3px Capacity Bar memo (shared by compact Inspector and V4.6 Inset Grouped Global Profile)
+	type memoryBudgetView struct {
+		FillPercent float32
+		IsFull      bool
+		IsWarn      bool
+	}
+	budgetMemo := ui.NewMemo(func() memoryBudgetView {
+		b := panel.Budget.Get()
+		maxTok := b.MaxTokens
+		if maxTok <= 0 {
+			maxTok = 2500
+		}
+		maxCnt := b.MaxCount
+		if maxCnt <= 0 {
+			maxCnt = 100
+		}
+		ratio := float64(b.UsedTokens) / float64(maxTok)
+		if cntRatio := float64(b.UsedCount) / float64(maxCnt); cntRatio > ratio {
+			ratio = cntRatio
+		}
+		if b.UsageRatio > ratio {
+			ratio = b.UsageRatio
+		}
+		fillPct := ratio
+		if fillPct < 0 {
+			fillPct = 0
+		}
+		if fillPct > 1.0 {
+			fillPct = 1.0
+		}
+		isFull := b.InSoftBuffer || ratio >= 1.0
+		isWarn := !isFull && (b.Warning || ratio >= 0.8)
+		return memoryBudgetView{
+			FillPercent: float32(fillPct * 100),
+			IsFull:      isFull,
+			IsWarn:      isWarn,
+		}
+	})
+
+	renderCapacityBar := func() {
 		ui.Column().Style(
 			s.Width(s.Fill),
 			s.Gap(6),
@@ -328,14 +351,81 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				)
 			})
 		})
+	}
 
-		// Panel Warning / Error Notices (only shown on exception)
+	openEditDialog := func(mem protocol.MemoryDTO) {
+		cp := mem
+		editingMem.Set(&cp)
+		editContent.Set(cp.Content)
+		editPinned.Set(cp.IsPinned)
+		editTTLDays.Set("")
+		editClearExpiry.Set(false)
+		editErr.Set("")
+		editOpen.Set(true)
+	}
+
+	renderMemRowContent := func(mem protocol.MemoryDTO, older bool) {
+		textCol := s.Palette.Text
+		if older {
+			textCol = s.Palette.TextMuted
+		}
+		ui.Text(mem.Content).Style(
+			s.FontSize(13),
+			s.LineHeight(1.52),
+			s.TextColor(textCol),
+		)
+
+		// Footer: Pinned / Expiry cue ONLY on left; hover actions on right
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				if !older && mem.IsPinned {
+					ui.Row().Style(s.Align(s.Center), s.Gap(3)).Children(func() {
+						renderIcon(sh, "pin", svgPin, 11, textTertiaryColor())
+						ui.Text("已置顶").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+					})
+				}
+				if mem.ExpiresAt != nil {
+					ui.Text(formatExpiryCleanLabel(mem.ExpiresAt)).Style(
+						s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr(),
+					)
+				}
+			})
+
+			ui.Row().Style(
+				s.Align(s.Center),
+				s.Gap(6),
+				s.Opacity(0),
+				s.GroupHover(s.Opacity(1)),
+				ui.Animate(&ui.Transition{Opacity: true, Animation: animHover150}),
+			).Children(func() {
+				pinTxt := "置顶"
+				nextPin := true
+				if !older && mem.IsPinned {
+					pinTxt = "取消置顶"
+					nextPin = false
+				}
+				textLinkBtn(pinTxt, s.Palette.TextMuted, func() {
+					go func() {
+						_, _ = sh.App.UpdateMemoryFromWindow(context.Background(), sourceWindowID, mem, mem.Content, nextPin, mem.ExpiresAt, false)
+					}()
+				})
+				textLinkBtn("编辑", s.Palette.TextMuted, func() {
+					openEditDialog(mem)
+				})
+				textLinkBtn("删除", memoryDangerColor(), func() {
+					go func() { _ = sh.App.DeleteMemory(context.Background(), mem) }()
+				})
+			})
+		})
+	}
+
+	renderPanelNotices := func() {
 		ui.Show(func() bool { return panel.Warning.Get() != "" }, func() {
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Background(warnSoftColor()),
-				s.Radius(6),
-				s.Padding(7, 10),
+				s.Radius(8),
+				s.Padding(8, 12),
 				s.Align(s.Center),
 				s.Justify(s.SpaceBetween),
 				s.Gap(6),
@@ -351,152 +441,109 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		ui.Show(func() bool { return panel.Error.Get() != "" }, func() {
 			flatInlineNoticeSig(memoryDangerColor(), dangerSoftColor(), panel.Error)
 		})
+	}
 
-		// Compact Toolbar Row: left "N 条记忆" (hidden when N==0), right 3 borderless icon buttons
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
-			ui.Box().Style(s.Align(s.Center)).Children(func() {
-				ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
-					ui.Text(func() string {
-						return fmt.Sprintf("%d 条记忆", hotCountMemo.Get())
-					}).Style(
-						s.FontSize(11.5),
-						s.TextColor(textTertiaryColor()),
-						tnumAttr(),
-					)
+	if !compact {
+		// V4.6 Settings -> Global Profile: macOS Inset Grouped Style (0 full-width lines, 100% de-technified)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
+			// Top header: title + count on left, 3 borderless actions on right
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Text("全局画像").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+					ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
+						ui.Text(func() string {
+							return fmt.Sprintf("%d 条记忆", hotCountMemo.Get())
+						}).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()), tnumAttr())
+					})
+				})
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					textLinkBtn("变更历史", s.Palette.TextMuted, func() {
+						revisionsOpen.Set(true)
+					})
+					textLinkBtn("不再记住", s.Palette.TextMuted, func() {
+						blocklistOpen.Set(true)
+					})
+					textLinkBtn("+ 新增", s.Palette.Accent, func() {
+						createErr.Set("")
+						createOpen.Set(true)
+					}).Label("新增记忆")
 				})
 			})
-			ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
-				renderIconButton(sh, "变更历史", "变更历史", "clock.arrow.circlepath", svgHistory, 14, false, func() {
-					revisionsOpen.Set(true)
-				})
-				renderIconButton(sh, "不再记住", "不再记住", "nosign", svgBan, 14, false, func() {
-					blocklistOpen.Set(true)
-				})
-				renderIconButton(sh, "新增记忆", "新增记忆", "plus", svgPlus, 15, false, func() {
-					createErr.Set("")
-					createOpen.Set(true)
-				})
-			})
-		})
 
-		openEditDialog := func(mem protocol.MemoryDTO) {
-			cp := mem
-			editingMem.Set(&cp)
-			editContent.Set(cp.Content)
-			editPinned.Set(cp.IsPinned)
-			editTTLDays.Set("")
-			editClearExpiry.Set(false)
-			editErr.Set("")
-			editOpen.Set(true)
-		}
+			renderPanelNotices()
 
-		renderMemRow := func(mem protocol.MemoryDTO, older bool) {
-			textCol := s.Palette.Text
-			if older {
-				textCol = s.Palette.TextMuted
-			}
-			ui.Column().Group().Style(
-				s.Width(s.Fill),
-				s.Padding(10, 4),
-				s.Radius(6),
-				s.BorderWidth(1, 0, 0, 0),
-				s.BorderColor(s.Palette.Border),
-				s.Hover(s.Background(s.Palette.SurfaceHover)),
-				s.Gap(5),
-			).Children(func() {
-				ui.Text(mem.Content).Style(
-					s.FontSize(12.5),
-					s.LineHeight(1.52),
-					s.TextColor(textCol),
-				)
+			// Primary Inset Group: capacity bar + hot memories separated by 16px-indented dividers
+			insetGroup(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Padding(14, 16, 12, 16)).Children(func() {
+					renderCapacityBar()
+				})
 
-				// Footer: Pinned / Expiry cue ONLY on left; hover actions on right
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						if !older && mem.IsPinned {
-							ui.Row().Style(s.Align(s.Center), s.Gap(3)).Children(func() {
-								renderIcon(sh, "pin", svgPin, 11, textTertiaryColor())
-								ui.Text("已置顶").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+				ui.Dynamic(func() {
+					mems := panel.Memories.Get()
+					var pinnedHot, normalHot []protocol.MemoryDTO
+					for _, m := range mems {
+						if m.Tier == protocol.MemoryTierCold {
+							continue
+						}
+						if m.IsPinned {
+							pinnedHot = append(pinnedHot, m)
+						} else {
+							normalHot = append(normalHot, m)
+						}
+					}
+					hotMems := append(pinnedHot, normalHot...)
+
+					if len(hotMems) == 0 {
+						ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(24, 16, 32, 16)).Children(func() {
+							ui.Text(emptyHint).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()), s.TextAlign(s.Center))
+						})
+						return
+					}
+
+					ui.Column().Style(s.Width(s.Fill)).Children(func() {
+						for idx, item := range hotMems {
+							if idx > 0 {
+								insetGroupDivider()
+							}
+							ui.Column().Group().Style(
+								s.Width(s.Fill),
+								s.Padding(12, 16),
+								s.Hover(s.Background(insetRowHoverColor())),
+								ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
+								s.Gap(5),
+							).Children(func() {
+								renderMemRowContent(item, false)
 							})
 						}
-						if mem.ExpiresAt != nil {
-							ui.Text(formatExpiryCleanLabel(mem.ExpiresAt)).Style(
-								s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr(),
-							)
-						}
-					})
-
-					ui.Row().Style(
-						s.Align(s.Center),
-						s.Gap(6),
-						s.Opacity(0),
-						s.GroupHover(s.Opacity(1)),
-						ui.Animate(&ui.Transition{Opacity: true, Animation: animHover150}),
-					).Children(func() {
-						pinTxt := "置顶"
-						nextPin := true
-						if !older && mem.IsPinned {
-							pinTxt = "取消置顶"
-							nextPin = false
-						}
-						textLinkBtn(pinTxt, s.Palette.TextMuted, func() {
-							go func() {
-								_, _ = sh.App.UpdateMemoryFromWindow(context.Background(), sourceWindowID, mem, mem.Content, nextPin, mem.ExpiresAt, false)
-							}()
-						})
-						textLinkBtn("编辑", s.Palette.TextMuted, func() {
-							openEditDialog(mem)
-						})
-						textLinkBtn("删除", memoryDangerColor(), func() {
-							go func() { _ = sh.App.DeleteMemory(context.Background(), mem) }()
-						})
 					})
 				})
 			})
-		}
 
-		// Unified Single Flat Hairline Memory List + Bottom Collapsible "更多较早记忆（N 条）"
-		ui.Dynamic(func() {
-			mems := panel.Memories.Get()
-			var pinnedHot, normalHot, coldMems []protocol.MemoryDTO
-			for _, m := range mems {
-				if m.Tier == protocol.MemoryTierCold {
-					coldMems = append(coldMems, m)
-					continue
+			// Independent collapsible Inset Group for older memories (shown only when cold memories exist)
+			ui.Dynamic(func() {
+				mems := panel.Memories.Get()
+				var coldMems []protocol.MemoryDTO
+				for _, m := range mems {
+					if m.Tier == protocol.MemoryTierCold {
+						coldMems = append(coldMems, m)
+					}
 				}
-				if m.IsPinned {
-					pinnedHot = append(pinnedHot, m)
-				} else {
-					normalHot = append(normalHot, m)
-				}
-			}
-			hotMems := append(pinnedHot, normalHot...)
-
-			if len(hotMems) == 0 && len(coldMems) == 0 {
-				ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(24, 8)).Children(func() {
-					ui.Text(emptyHint).Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.TextAlign(s.Center))
-				})
-				return
-			}
-
-			ui.Column().Style(s.Width(s.Fill)).Children(func() {
-				for _, item := range hotMems {
-					renderMemRow(item, false)
+				if len(coldMems) == 0 {
+					return
 				}
 
-				if len(coldMems) > 0 {
-					foldLabel := fmt.Sprintf("更多较早记忆（%d 条）", len(coldMems))
+				foldLabel := fmt.Sprintf("更多较早记忆（%d 条）", len(coldMems))
+				insetGroup(func() {
 					ui.ButtonBase().
 						Label(foldLabel).
 						Style(
 							s.Width(s.Fill),
-							s.Padding(11, 4),
-							s.BorderWidth(1, 0, 0, 0),
-							s.BorderColor(s.Palette.Border),
+							s.Padding(13, 16),
 							s.Align(s.Center),
 							s.Justify(s.Start),
 							s.Gap(6),
-							s.Hover(s.Background(s.Palette.SurfaceHover)),
+							s.Hover(s.Background(insetRowHoverColor())),
+							ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
 						).
 						OnClick(func() {
 							olderMemoriesExpanded.Set(!olderMemoriesExpanded.Peek())
@@ -508,20 +555,142 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 								}
 								return "▸"
 							}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-							ui.Text(foldLabel).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), tnumAttr())
+							ui.Text(foldLabel).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), tnumAttr())
 						})
 
 					ui.Show(olderMemoriesExpanded, func() {
 						ui.Column().Style(s.Width(s.Fill)).Children(func() {
 							for _, item := range coldMems {
-								renderMemRow(item, true)
+								insetGroupDivider()
+								ui.Column().Group().Style(
+									s.Width(s.Fill),
+									s.Padding(12, 16),
+									s.Hover(s.Background(insetRowHoverColor())),
+									ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
+									s.Gap(5),
+								).Children(func() {
+									renderMemRowContent(item, true)
+								})
 							}
 						})
 					})
-				}
+				})
 			})
 		})
-	})
+	} else {
+		// Compact 272px Bot Inspector memory panel
+		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			renderCapacityBar()
+			renderPanelNotices()
+
+			// Compact Toolbar Row: left "N 条记忆" (hidden when N==0), right 3 borderless icon buttons
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
+				ui.Box().Style(s.Align(s.Center)).Children(func() {
+					ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
+						ui.Text(func() string {
+							return fmt.Sprintf("%d 条记忆", hotCountMemo.Get())
+						}).Style(
+							s.FontSize(11.5),
+							s.TextColor(textTertiaryColor()),
+							tnumAttr(),
+						)
+					})
+				})
+				ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
+					renderIconButton(sh, "变更历史", "变更历史", "clock.arrow.circlepath", svgHistory, 14, false, func() {
+						revisionsOpen.Set(true)
+					})
+					renderIconButton(sh, "不再记住", "不再记住", "nosign", svgBan, 14, false, func() {
+						blocklistOpen.Set(true)
+					})
+					renderIconButton(sh, "新增记忆", "新增记忆", "plus", svgPlus, 15, false, func() {
+						createErr.Set("")
+						createOpen.Set(true)
+					})
+				})
+			})
+
+			renderCompactMemRow := func(mem protocol.MemoryDTO, older bool) {
+				ui.Column().Group().Style(
+					s.Width(s.Fill),
+					s.Padding(10, 4),
+					s.Radius(6),
+					s.BorderWidth(1, 0, 0, 0),
+					s.BorderColor(s.Palette.Border),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+					s.Gap(5),
+				).Children(func() {
+					renderMemRowContent(mem, older)
+				})
+			}
+
+			ui.Dynamic(func() {
+				mems := panel.Memories.Get()
+				var pinnedHot, normalHot, coldMems []protocol.MemoryDTO
+				for _, m := range mems {
+					if m.Tier == protocol.MemoryTierCold {
+						coldMems = append(coldMems, m)
+						continue
+					}
+					if m.IsPinned {
+						pinnedHot = append(pinnedHot, m)
+					} else {
+						normalHot = append(normalHot, m)
+					}
+				}
+				hotMems := append(pinnedHot, normalHot...)
+
+				if len(hotMems) == 0 && len(coldMems) == 0 {
+					ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(24, 8)).Children(func() {
+						ui.Text(emptyHint).Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.TextAlign(s.Center))
+					})
+					return
+				}
+
+				ui.Column().Style(s.Width(s.Fill)).Children(func() {
+					for _, item := range hotMems {
+						renderCompactMemRow(item, false)
+					}
+
+					if len(coldMems) > 0 {
+						foldLabel := fmt.Sprintf("更多较早记忆（%d 条）", len(coldMems))
+						ui.ButtonBase().
+							Label(foldLabel).
+							Style(
+								s.Width(s.Fill),
+								s.Padding(11, 4),
+								s.BorderWidth(1, 0, 0, 0),
+								s.BorderColor(s.Palette.Border),
+								s.Align(s.Center),
+								s.Justify(s.Start),
+								s.Gap(6),
+								s.Hover(s.Background(s.Palette.SurfaceHover)),
+							).
+							OnClick(func() {
+								olderMemoriesExpanded.Set(!olderMemoriesExpanded.Peek())
+							}).
+							Children(func() {
+								ui.Text(func() string {
+									if olderMemoriesExpanded.Get() {
+										return "▾"
+									}
+									return "▸"
+								}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+								ui.Text(foldLabel).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), tnumAttr())
+							})
+
+						ui.Show(olderMemoriesExpanded, func() {
+							ui.Column().Style(s.Width(s.Fill)).Children(func() {
+								for _, item := range coldMems {
+									renderCompactMemRow(item, true)
+								}
+							})
+						})
+					}
+				})
+			})
+		})
+	}
 
 	// Create Memory Dialog (progressive char reveal >=350, amber >400, red & disabled >1000, de-technified 422 error)
 	ui.Dialog(createOpen, func(el ui.Element) {

@@ -310,20 +310,19 @@ func TestHeadlessSettingsUsageAndAdminRBAC(t *testing.T) {
 	})
 	sh.App.SelectedBotID.Set("bot-1")
 	sh.App.MyUsage.Set(&protocol.UserUsageResponse{
-		USDToCNYRate: 7.2,
 		Today: protocol.UsagePeriodSummary{
-			Total: protocol.TokenUsageSummary{RequestCount: 5, InputTokens: 2000, CacheReadTokens: 8000, OutputTokens: 1000, CacheHitRate: 0.8, CostUSDMicros: 250000, CostCNYMicros: 1800000},
+			Total: protocol.TokenUsageSummary{RequestCount: 5, InputTokens: 2000, CacheReadTokens: 8000, OutputTokens: 1000, CacheHitRate: 0.8, CostUSDMicros: 250000},
 		},
 		ThisMonth: protocol.UsagePeriodSummary{
-			Total:      protocol.TokenUsageSummary{RequestCount: 42, InputTokens: 20000, CacheReadTokens: 80000, OutputTokens: 10000, CacheHitRate: 0.8, CostUSDMicros: 1500000, CostCNYMicros: 10800000},
-			ChatMain:   protocol.TokenUsageSummary{CostUSDMicros: 1200000, CostCNYMicros: 8640000},
-			Background: protocol.TokenUsageSummary{CostUSDMicros: 300000, CostCNYMicros: 2160000},
+			Total:      protocol.TokenUsageSummary{RequestCount: 42, InputTokens: 20000, CacheReadTokens: 80000, OutputTokens: 10000, CacheHitRate: 0.8, CostUSDMicros: 1500000},
+			ChatMain:   protocol.TokenUsageSummary{CostUSDMicros: 1200000},
+			Background: protocol.TokenUsageSummary{CostUSDMicros: 300000},
 			ByBot: []protocol.BotUsageSummary{
-				{BotID: strPtr("bot-1"), BotName: "Fairy", Summary: protocol.TokenUsageSummary{RequestCount: 42, CostUSDMicros: 1500000, CostCNYMicros: 10800000, CacheHitRate: 0.8}},
+				{BotID: strPtr("bot-1"), BotName: "Fairy", Summary: protocol.TokenUsageSummary{RequestCount: 42, CostUSDMicros: 1500000, CacheHitRate: 0.8}},
 			},
 		},
 		AllTime: protocol.UsagePeriodSummary{
-			Total: protocol.TokenUsageSummary{RequestCount: 100, CostUSDMicros: 3000000, CostCNYMicros: 21600000},
+			Total: protocol.TokenUsageSummary{RequestCount: 100, CostUSDMicros: 3000000},
 		},
 	})
 	sh.App.AdminUsers.Set([]protocol.UserDTO{
@@ -333,14 +332,13 @@ func TestHeadlessSettingsUsageAndAdminRBAC(t *testing.T) {
 		{ModelDTO: protocol.ModelDTO{ID: "m1", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true, PriceInputMicros: 3000000, PriceOutputMicros: 15000000}, APIKeyRef: "ANTHROPIC_API_KEY"},
 	})
 	sh.App.AdminUsage.Set(&protocol.AdminUsageResponse{
-		USDToCNYRate: 7.2,
-		Total:        protocol.TokenUsageSummary{RequestCount: 120, CostUSDMicros: 4500000, CostCNYMicros: 32400000, CacheHitRate: 0.75},
+		Total: protocol.TokenUsageSummary{RequestCount: 120, CostUSDMicros: 4500000, CacheHitRate: 0.75},
 		ByCallGroup: []protocol.AdminCallGroupUsageRow{
 			{Group: protocol.CallGroupChat, Summary: protocol.TokenUsageSummary{CostUSDMicros: 3800000}},
 			{Group: protocol.CallGroupBackgroundMemory, Summary: protocol.TokenUsageSummary{CostUSDMicros: 700000}},
 		},
-		ByUser:  []protocol.AdminUserUsageRow{{UserID: "u-owner", Nickname: "Owner", Email: "owner@fairy.test", Summary: protocol.TokenUsageSummary{RequestCount: 120, CostUSDMicros: 4500000, CostCNYMicros: 32400000}}},
-		ByModel: []protocol.AdminModelUsageRow{{Provider: "anthropic", ModelName: "claude-sonnet-4", Summary: protocol.TokenUsageSummary{RequestCount: 120, CostUSDMicros: 4500000, CostCNYMicros: 32400000}}},
+		ByUser:  []protocol.AdminUserUsageRow{{UserID: "u-owner", Nickname: "Owner", Email: "owner@fairy.test", Summary: protocol.TokenUsageSummary{RequestCount: 120, CostUSDMicros: 4500000}}},
+		ByModel: []protocol.AdminModelUsageRow{{Provider: "anthropic", ModelName: "claude-sonnet-4", Summary: protocol.TokenUsageSummary{RequestCount: 120, CostUSDMicros: 4500000}}},
 	})
 
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
@@ -672,7 +670,6 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 		Enabled:          true,
 	}
 	seededSettings := protocol.SystemSettingsDTO{
-		USDToCNYRate: 7.35,
 		MemoryBudget: protocol.MemoryBudgetConfig{HotMaxTokens: 3200, HotMaxCount: 120, SoftBufferRatio: 0.25},
 	}
 
@@ -727,8 +724,7 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminUsageResponse{
-				USDToCNYRate: 7.35,
-				Total:        protocol.TokenUsageSummary{RequestCount: 3, CostUSDMicros: 500000, CostCNYMicros: 3675000},
+				Total: protocol.TokenUsageSummary{RequestCount: 3, CostUSDMicros: 500000},
 			}))
 		default:
 			w.WriteHeader(http.StatusOK)
@@ -773,8 +769,7 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	stCopy := seededSettings
 	app.AdminSettings.Set(&stCopy)
 	app.AdminUsage.Set(&protocol.AdminUsageResponse{
-		USDToCNYRate: 7.35,
-		Total:        protocol.TokenUsageSummary{RequestCount: 10, CostUSDMicros: 1000000, CostCNYMicros: 7350000},
+		Total: protocol.TokenUsageSummary{RequestCount: 10, CostUSDMicros: 1000000},
 	})
 	app.Gate.Set(model.GateReady)
 	sh.ActiveRoute.Set(RouteAdmin)
@@ -806,11 +801,11 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 		t.Fatalf("expected restore API called for u-rej, got %q", rid)
 	}
 
-	// PM #5 & P1-11b: Models tab -> 2 sections (Chat excludes ProviderEmbedding + has 编辑; Embedding section with switch warning)
+	// PM #5 & V4.6 Models tab -> 3 Inset Groups (Chat excludes ProviderEmbedding + has 编辑; Background task models; Embedding modal with switch warning)
 	sh.AdminTab.Set(AdminTabModels)
 	tt.Frame()
-	if !tt.HasText("对话模型") || !tt.HasText("全局向量检索模型（Embedding）") {
-		t.Fatalf("expected two distinct sections in Admin Models tab, texts=%v", tt.Texts())
+	if !tt.HasText("对话模型") || !tt.HasText("后台任务模型") || !tt.HasText("全局向量检索模型（Embedding）") {
+		t.Fatalf("expected three distinct sections in Admin Models tab, texts=%v", tt.Texts())
 	}
 	if tt.HasText("Legacy Embedding Hidden") {
 		t.Fatalf("chat models list MUST NOT display embedding models")
@@ -818,16 +813,20 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	if !tt.HasText("编辑") || !tt.HasText("sk-****abcd") {
 		t.Fatalf("expected 编辑 button on chat model and masked embedding key, texts=%v", tt.Texts())
 	}
-	// Clicking 编辑 opens Edit Model Dialog
+	// Clicking 编辑 opens Unified Edit Model Dialog
 	if err := tt.Click("编辑"); err != nil {
 		t.Fatalf("click 编辑 model: %v", err)
 	}
-	if !tt.HasText("编辑对话模型") || !tt.HasText("保存模型修改") {
+	if !tt.HasText("编辑对话模型") || !tt.HasText("保存") {
 		t.Fatalf("expected edit chat model dialog, texts=%v", tt.Texts())
 	}
 	_ = tt.Click("取消")
 
-	// Modify embedding model name -> live switch warning appears + confirmation dialog on save
+	// Open Embedding edit modal, modify embedding model name -> live switch warning appears + confirmation dialog on save
+	if err := tt.Click("编辑配置…"); err != nil {
+		t.Fatalf("click 编辑配置…: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("向量模型名"); err != nil {
 		t.Fatalf("focus 向量模型名: %v", err)
 	}
@@ -863,14 +862,14 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 		t.Fatalf("unexpected embedding PUT payload: %+v", gotEmb)
 	}
 
-	// P1-11c: System Settings tab mounts with real preloaded values (7.3500 / 3200), NOT hardcoded 7.2
+	// P1-11c & V4.6: System Settings tab mounts with real preloaded memory budget values (3200 / 120 / 0.25), ZERO exchange rate
 	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()
-	if !tt.HasText("7.3500") || !tt.HasText("3200") {
+	if !tt.HasText("3200") || !tt.HasText("120") || !tt.HasText("0.25") {
 		t.Fatalf("expected Admin Settings hydrated on mount from AdminSettings.Peek(), texts=%v", tt.Texts())
 	}
-	if tt.HasText("全局向量检索模型") {
-		t.Fatalf("Embedding config must live in Models tab, NOT System Settings tab")
+	if tt.HasText("全局向量检索模型") || tt.HasText("汇率") {
+		t.Fatalf("Embedding config and exchange rate must NOT live in System Settings tab, texts=%v", tt.Texts())
 	}
 
 	// P2-6: Global Usage tab has from/to date range inputs & 查询 button
@@ -1081,9 +1080,6 @@ func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T)
 				ExtractModelID:        req.ExtractModelID,
 				ContextCompactModelID: req.ContextCompactModelID,
 			}
-			if req.USDToCNYRate != nil {
-				resp.USDToCNYRate = *req.USDToCNYRate
-			}
 			if req.MemoryBudget != nil {
 				resp.MemoryBudget = *req.MemoryBudget
 			}
@@ -1115,7 +1111,6 @@ func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T)
 		{ModelDTO: protocol.ModelDTO{ID: "m-pro", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4", DisplayName: "Claude Sonnet 4", IsEnabled: true}},
 	})
 	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
-		USDToCNYRate:          7.2,
 		MemoryBudget:          protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
 		ExtractModelID:        strPtr("m-fast"),
 		ContextCompactModelID: strPtr("m-pro"),
@@ -1140,13 +1135,16 @@ func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T)
 		t.Fatalf("expected Inspector auto-collapsed when window width < 1080px")
 	}
 
-	// 2. Admin System Settings hydrates extract_model_id & context_compact_model_id and submits them
+	// 2. V4.6: Background task models live in Admin Models tab; System Settings submits pure MemoryBudget
 	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Frame()
+	if !tt.HasText("后台任务模型") || !tt.HasText("记忆提取模型") || !tt.HasText("上下文压缩模型") || !tt.HasText("GPT-4o Mini") || !tt.HasText("Claude Sonnet 4") {
+		t.Fatalf("expected Admin Models tab hydrated with extract/compact model selects, texts=%v", tt.Texts())
+	}
+
 	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()
-	if !tt.HasText("记忆提取模型") || !tt.HasText("上下文压缩模型") || !tt.HasText("GPT-4o Mini") || !tt.HasText("Claude Sonnet 4") {
-		t.Fatalf("expected Admin System Settings hydrated with extract/compact model selects, texts=%v", tt.Texts())
-	}
 	if err := tt.Click("保存系统设置"); err != nil {
 		t.Fatalf("click 保存设置: %v", err)
 	}
@@ -1159,13 +1157,13 @@ func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T)
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !putCalled.Load() {
-		t.Fatalf("expected PUT /v1/admin/settings called")
+		t.Fatalf("expected PATCH /v1/admin/settings called")
 	}
 	mu.Lock()
 	gotReq := putReq
 	mu.Unlock()
-	if gotReq.ExtractModelID == nil || *gotReq.ExtractModelID != "m-fast" || gotReq.ContextCompactModelID == nil || *gotReq.ContextCompactModelID != "m-pro" {
-		t.Fatalf("expected extract_model_id=m-fast and context_compact_model_id=m-pro, got %+v", gotReq)
+	if gotReq.MemoryBudget == nil || gotReq.MemoryBudget.HotMaxTokens != 2500 || gotReq.MemoryBudget.HotMaxCount != 100 {
+		t.Fatalf("expected MemoryBudget submitted cleanly, got %+v", gotReq)
 	}
 }
 
@@ -1300,9 +1298,6 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 				ExtractModelID:        req.ExtractModelID,
 				ContextCompactModelID: req.ContextCompactModelID,
 			}
-			if req.USDToCNYRate != nil {
-				resp.USDToCNYRate = *req.USDToCNYRate
-			}
 			if req.MemoryBudget != nil {
 				resp.MemoryBudget = *req.MemoryBudget
 			}
@@ -1334,9 +1329,8 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 		{ModelDTO: protocol.ModelDTO{ID: "m-fast", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "gpt-4o-mini", DisplayName: "GPT-4o Mini", IsEnabled: true}},
 		{ModelDTO: protocol.ModelDTO{ID: "m-pro", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4", DisplayName: "Claude Sonnet 4", IsEnabled: true}},
 	})
-	// Initially configured to an unlisted/deleted UUID to also verify P2-3 friendly label ("已禁用模型", NOT raw UUID!)
+	// Initially configured to an unlisted/deleted UUID to also verify friendly label ("已移除模型", NOT raw UUID!)
 	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
-		USDToCNYRate:          7.2,
 		MemoryBudget:          protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
 		ExtractModelID:        strPtr("uuid-deleted-model-999"),
 		ContextCompactModelID: strPtr("m-pro"),
@@ -1352,32 +1346,21 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 	}, 1360, 860)
 
 	sh.ActiveRoute.Set(RouteAdmin)
-	sh.AdminTab.Set(AdminTabSystem)
+	sh.AdminTab.Set(AdminTabModels)
 	tt.Frame()
 
-	// P2-3: Unlisted model ID displays friendly label instead of raw UUID
-	if tt.HasText("uuid-deleted-model-999") || !tt.HasText("已禁用模型") {
-		t.Fatalf("expected friendly disabled label instead of raw UUID, texts=%v", tt.Texts())
+	// V4.6: Unlisted model ID displays friendly label instead of raw UUID
+	if tt.HasText("uuid-deleted-model-999") || !tt.HasText("已移除模型") {
+		t.Fatalf("expected friendly removed label instead of raw UUID, texts=%v", tt.Texts())
 	}
 
-	// Switch both selects back to "跟随平台默认" via dropdown click
+	// Switch both selects back to "跟随当前主对话模型" via dropdown click (auto-persists immediately)
 	if err := tt.Click("记忆提取模型"); err != nil {
 		t.Fatalf("open extract model select: %v", err)
 	}
-	if err := tt.Click("跟随平台默认"); err != nil {
+	if err := tt.Click("跟随当前主对话模型（GPT-4o Mini）"); err != nil {
 		t.Fatalf("pick default extract model: %v", err)
 	}
-	if err := tt.Click("上下文压缩模型"); err != nil {
-		t.Fatalf("open compact model select: %v", err)
-	}
-	if err := tt.Click("跟随平台默认"); err != nil {
-		t.Fatalf("pick default compact model: %v", err)
-	}
-
-	if err := tt.Click("保存系统设置"); err != nil {
-		t.Fatalf("click 保存系统设置: %v", err)
-	}
-
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
@@ -1389,46 +1372,68 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+	if err := tt.Click("上下文压缩模型"); err != nil {
+		t.Fatalf("open compact model select: %v", err)
+	}
+	if err := tt.Click("跟随当前主对话模型（GPT-4o Mini）"); err != nil {
+		t.Fatalf("pick default compact model: %v", err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		n := len(patchReqs)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	mu.Lock()
 	reqs := append([]protocol.UpdateSystemSettingsRequest(nil), patchReqs...)
 	mu.Unlock()
-	if len(reqs) != 1 {
-		t.Fatalf("expected 1 PATCH /v1/admin/settings request, got %d", len(reqs))
+	if len(reqs) < 2 {
+		t.Fatalf("expected 2 PATCH /v1/admin/settings requests, got %d", len(reqs))
 	}
-	if reqs[0].ExtractModelID == nil || *reqs[0].ExtractModelID != "" {
-		t.Fatalf("V3-P1-2: expected non-nil empty ExtractModelID, got %v", reqs[0].ExtractModelID)
+	last := reqs[len(reqs)-1]
+	if last.ExtractModelID == nil || *last.ExtractModelID != "" {
+		t.Fatalf("V3-P1-2: expected non-nil empty ExtractModelID, got %v", last.ExtractModelID)
 	}
-	if reqs[0].ContextCompactModelID == nil || *reqs[0].ContextCompactModelID != "" {
-		t.Fatalf("V3-P1-2: expected non-nil empty ContextCompactModelID, got %v", reqs[0].ContextCompactModelID)
+	if last.ContextCompactModelID == nil || *last.ContextCompactModelID != "" {
+		t.Fatalf("V3-P1-2: expected non-nil empty ContextCompactModelID, got %v", last.ContextCompactModelID)
 	}
 
-	// P2-3: Invalid rate input shows explicit Chinese error and does NOT send PATCH
-	var rateBounds ui.Rect
-	foundRate := false
+	// Switch to System tab: Invalid hot memory token input shows explicit Chinese error and does NOT send PATCH
+	sh.AdminTab.Set(AdminTabSystem)
+	tt.Frame()
+	var tokBounds ui.Rect
+	foundTok := false
 	for _, ai := range tt.AccessAll() {
-		if ai.Focusable && ai.Name == "USD / CNY 汇率" {
-			rateBounds = ai.Bounds
-			foundRate = true
+		if ai.Focusable && ai.Name == "热记忆 Token 上限" {
+			tokBounds = ai.Bounds
+			foundTok = true
 			break
 		}
 	}
-	if !foundRate {
-		t.Fatalf("could not find focusable USD / CNY 汇率 input")
+	if !foundTok {
+		t.Fatalf("could not find focusable 热记忆 Token 上限 input")
 	}
-	tt.ClickAt(ui.Point{X: rateBounds.X + rateBounds.W/2, Y: rateBounds.Y + rateBounds.H/2})
+	beforeCount := len(reqs)
+	tt.ClickAt(ui.Point{X: tokBounds.X + tokBounds.W/2, Y: tokBounds.Y + tokBounds.H/2})
 	tt.Type("abc")
 	if err := tt.Click("保存系统设置"); err != nil {
-		t.Fatalf("click save with invalid rate: %v", err)
+		t.Fatalf("click save with invalid tokens: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("请输入有效的正数汇率") {
-		t.Fatalf("expected explicit Chinese rate validation error, texts=%v", tt.Texts())
+	if !tt.HasText("请输入有效的热记忆 Token 上限（正整数）") {
+		t.Fatalf("expected explicit Chinese hot tokens validation error, texts=%v", tt.Texts())
 	}
 	mu.Lock()
 	afterCount := len(patchReqs)
 	mu.Unlock()
-	if afterCount != 1 {
-		t.Fatalf("invalid rate input must not send PATCH, got %d requests", afterCount)
+	if afterCount != beforeCount {
+		t.Fatalf("invalid hot tokens input must not send PATCH, got %d requests (before %d)", afterCount, beforeCount)
 	}
 }
 
@@ -3488,27 +3493,26 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 		}
 	}
 
-	// 8. Settings -> Ordinary User Usage: ONLY 今日/本月/累计 + 按助手分布 (or 暂无用量记录), ZERO tokens/cache/4D drawer
+	// 8. Settings -> Ordinary User Usage: ONLY 今日/本月/累计 + 按助手分布 (or 暂无用量记录), pure USD, ZERO tokens/cache/4D/CNY
 	app.MyUsage.Set(&protocol.UserUsageResponse{
-		USDToCNYRate: 7.2,
-		Today:        protocol.UsagePeriodSummary{Total: protocol.TokenUsageSummary{CostUSDMicros: 200000, CostCNYMicros: 1440000}},
+		Today: protocol.UsagePeriodSummary{Total: protocol.TokenUsageSummary{CostUSDMicros: 200000}},
 		ThisMonth: protocol.UsagePeriodSummary{
-			Total: protocol.TokenUsageSummary{InputTokens: 50000, CacheReadTokens: 40000, CacheHitRate: 0.65, CostUSDMicros: 2000000, CostCNYMicros: 14400000},
+			Total: protocol.TokenUsageSummary{InputTokens: 50000, CacheReadTokens: 40000, CacheHitRate: 0.65, CostUSDMicros: 2000000},
 			ByBot: []protocol.BotUsageSummary{
-				{BotID: strPtr("bot-1"), BotName: "Fairy", Summary: protocol.TokenUsageSummary{RequestCount: 15, CacheHitRate: 0.72, CostUSDMicros: 1400000, CostCNYMicros: 10080000}},
-				{BotID: strPtr("bot-2"), BotName: "Travel", Summary: protocol.TokenUsageSummary{RequestCount: 8, CacheHitRate: 0.50, CostUSDMicros: 600000, CostCNYMicros: 4320000}},
+				{BotID: strPtr("bot-1"), BotName: "Fairy", Summary: protocol.TokenUsageSummary{RequestCount: 15, CacheHitRate: 0.72, CostUSDMicros: 1400000}},
+				{BotID: strPtr("bot-2"), BotName: "Travel", Summary: protocol.TokenUsageSummary{RequestCount: 8, CacheHitRate: 0.50, CostUSDMicros: 600000}},
 			},
 		},
-		AllTime: protocol.UsagePeriodSummary{Total: protocol.TokenUsageSummary{CostUSDMicros: 8500000, CostCNYMicros: 61200000}},
+		AllTime: protocol.UsagePeriodSummary{Total: protocol.TokenUsageSummary{CostUSDMicros: 8500000}},
 	})
 	sh.SettingsTab.Set(SettingsTabUsage)
 	tt.Frame()
-	for _, want := range []string{"今日", "本月", "累计", "$2.00", "按助手分布", "Fairy", "Travel", "70% · $1.40", "30% · $0.60"} {
+	for _, want := range []string{"今日", "本月", "累计", "$2.00", "按助手分布", "Fairy", "Travel", "70%", "$1.40", "30%", "$0.60"} {
 		if !tt.HasText(want) {
 			t.Fatalf("ordinary user usage missing %q, texts=%v", want, tt.Texts())
 		}
 	}
-	for _, forbidden := range []string{"4 维 Token 明细", "缓存命中", "tokens", "费用构成", "记忆与检索", "输入", "缓存写入", "缓存读取", "输出", "请求"} {
+	for _, forbidden := range []string{"4 维 Token 明细", "缓存命中", "tokens", "费用构成", "记忆与检索", "输入", "缓存写入", "缓存读取", "输出", "请求", "¥", "汇率"} {
 		if tt.HasText(forbidden) {
 			t.Fatalf("ordinary user usage must NOT render %q, texts=%v", forbidden, tt.Texts())
 		}
@@ -3522,33 +3526,32 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 		t.Fatalf("expected 暂无用量记录 when selected period has no bot rows, texts=%v", tt.Texts())
 	}
 
-	// 9. Admin Console RETAINS 100% of technical views (Models/Embedding, System budget/models, Global Usage tokens/cache/groups)
+	// 9. Admin Console RETAINS 100% of technical views (Models/Bg/Embedding, System budget, Global Usage tokens/cache/groups) in pure USD
 	app.AdminEmbeddingConfig.Set(&model.AdminEmbeddingConfigDTO{
 		Provider: "openai_compat", ProviderModelID: "text-embedding-3-small", DisplayName: "OpenAI Embedding", BaseURL: "https://api.openai.com/v1", HasAPIKey: true, APIKeyMasked: "sk-****abcd", Dimensions: 1536, PriceInputMicros: 20000, Enabled: true,
 	})
 	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
-		USDToCNYRate: 7.25, ExtractModelID: strPtr("m-mini"), ContextCompactModelID: strPtr("m-chat"),
+		ExtractModelID: strPtr("m-mini"), ContextCompactModelID: strPtr("m-chat"),
 		MemoryBudget: protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
 	})
 	app.AdminUsage.Set(&protocol.AdminUsageResponse{
-		USDToCNYRate: 7.25,
 		Total: protocol.TokenUsageSummary{
 			RequestCount: 320, InputTokens: 1200000, CacheWriteTokens: 92000, CacheReadTokens: 780000, OutputTokens: 410000,
-			CacheHitRate: 0.642, CostUSDMicros: 12640000, CostCNYMicros: 91640000,
+			CacheHitRate: 0.642, CostUSDMicros: 12640000,
 		},
 		ByCallGroup: []protocol.AdminCallGroupUsageRow{
 			{Group: protocol.CallGroupChat, Summary: protocol.TokenUsageSummary{CostUSDMicros: 10810000}},
 			{Group: protocol.CallGroupBackgroundMemory, Summary: protocol.TokenUsageSummary{CostUSDMicros: 1480000}},
 			{Group: protocol.CallGroupEmbedding, Summary: protocol.TokenUsageSummary{CostUSDMicros: 350000}},
 		},
-		ByUser:  []protocol.AdminUserUsageRow{{UserID: "u-v43", Nickname: "Zane", Email: "owner@fairy.test", Summary: protocol.TokenUsageSummary{RequestCount: 320, CacheHitRate: 0.642, CostUSDMicros: 12640000, CostCNYMicros: 91640000}}},
-		ByModel: []protocol.AdminModelUsageRow{{Provider: "anthropic", ModelName: "claude-sonnet-4", Summary: protocol.TokenUsageSummary{RequestCount: 320, CostUSDMicros: 12640000, CostCNYMicros: 91640000}}},
+		ByUser:  []protocol.AdminUserUsageRow{{UserID: "u-v43", Nickname: "Zane", Email: "owner@fairy.test", Summary: protocol.TokenUsageSummary{RequestCount: 320, CacheHitRate: 0.642, CostUSDMicros: 12640000}}},
+		ByModel: []protocol.AdminModelUsageRow{{Provider: "anthropic", ModelName: "claude-sonnet-4", Summary: protocol.TokenUsageSummary{RequestCount: 320, CostUSDMicros: 12640000}}},
 	})
 
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabUsage)
 	tt.Frame()
-	for _, want := range []string{"全站总费用", "$12.64", "缓存命中", "64.2%", "读取 780.0K", "按调用分类", "对话", "后台记忆", "向量检索", "按用户", "按模型"} {
+	for _, want := range []string{"总费用", "$12.64", "缓存命中率", "64.2%", "读取 780.0K", "按调用分类", "对话", "后台记忆", "向量检索", "按用户", "按模型"} {
 		if !tt.HasText(want) {
 			t.Fatalf("Admin Global Usage must retain technical metric %q, texts=%v", want, tt.Texts())
 		}
@@ -3556,7 +3559,7 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 
 	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()
-	for _, want := range []string{"记忆提取模型", "上下文压缩模型", "热记忆 Token 上限", "热记忆条数上限", "软缓冲比例"} {
+	for _, want := range []string{"热记忆 Token 上限", "热记忆条数上限", "软缓冲比例"} {
 		if !tt.HasText(want) {
 			t.Fatalf("Admin System tab must retain technical setting %q, texts=%v", want, tt.Texts())
 		}
@@ -3564,8 +3567,10 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 
 	sh.AdminTab.Set(AdminTabModels)
 	tt.Frame()
-	if !tt.HasText("全局向量检索模型（Embedding）") || !tt.HasText("text-embedding-3-small") {
-		t.Fatalf("Admin Models tab must retain independent Embedding section, texts=%v", tt.Texts())
+	for _, want := range []string{"记忆提取模型", "上下文压缩模型", "全局向量检索模型（Embedding）", "text-embedding-3-small"} {
+		if !tt.HasText(want) {
+			t.Fatalf("Admin Models tab must retain unified model sections %q, texts=%v", want, tt.Texts())
+		}
 	}
 
 	// Reactive hygiene audit

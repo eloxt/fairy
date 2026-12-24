@@ -732,18 +732,17 @@ func TestUsageAndAdminLoaders(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/usage/me":
 			writeOK(w, http.StatusOK, protocol.UserUsageResponse{
-				USDToCNYRate: 7.2,
 				Today: protocol.UsagePeriodSummary{
-					Total:      protocol.TokenUsageSummary{InputTokens: 1000, CacheReadTokens: 4000, OutputTokens: 500, CostUSDMicros: 25000, CostCNYMicros: 180000, CacheHitRate: 0.8},
-					ChatMain:   protocol.TokenUsageSummary{CostUSDMicros: 20000, CostCNYMicros: 144000},
-					Background: protocol.TokenUsageSummary{CostUSDMicros: 5000, CostCNYMicros: 36000},
-					ByBot:      []protocol.BotUsageSummary{{BotID: strPtr("b1"), BotName: "Fairy", Summary: protocol.TokenUsageSummary{CostUSDMicros: 25000, CostCNYMicros: 180000}}},
+					Total:      protocol.TokenUsageSummary{InputTokens: 1000, CacheReadTokens: 4000, OutputTokens: 500, CostUSDMicros: 25000, CacheHitRate: 0.8},
+					ChatMain:   protocol.TokenUsageSummary{CostUSDMicros: 20000},
+					Background: protocol.TokenUsageSummary{CostUSDMicros: 5000},
+					ByBot:      []protocol.BotUsageSummary{{BotID: strPtr("b1"), BotName: "Fairy", Summary: protocol.TokenUsageSummary{CostUSDMicros: 25000}}},
 				},
 				ThisMonth: protocol.UsagePeriodSummary{
-					Total: protocol.TokenUsageSummary{InputTokens: 10000, CacheReadTokens: 40000, OutputTokens: 5000, CostUSDMicros: 250000, CostCNYMicros: 1800000, CacheHitRate: 0.8},
+					Total: protocol.TokenUsageSummary{InputTokens: 10000, CacheReadTokens: 40000, OutputTokens: 5000, CostUSDMicros: 250000, CacheHitRate: 0.8},
 				},
 				AllTime: protocol.UsagePeriodSummary{
-					Total: protocol.TokenUsageSummary{CostUSDMicros: 1250000, CostCNYMicros: 9000000},
+					Total: protocol.TokenUsageSummary{CostUSDMicros: 1250000},
 				},
 			})
 		case "/v1/admin/users":
@@ -751,12 +750,11 @@ func TestUsageAndAdminLoaders(t *testing.T) {
 		case "/v1/admin/models":
 			writeOK(w, http.StatusOK, protocol.AdminListModelsResponse{Models: []protocol.AdminModelDTO{{ModelDTO: protocol.ModelDTO{ID: "m1", DisplayName: "Claude Sonnet", IsDefault: true, IsEnabled: true}}}})
 		case "/v1/admin/settings":
-			writeOK(w, http.StatusOK, protocol.SystemSettingsDTO{USDToCNYRate: 7.25, MemoryBudget: protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2}})
+			writeOK(w, http.StatusOK, protocol.SystemSettingsDTO{MemoryBudget: protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2}})
 		case "/v1/admin/usage":
 			writeOK(w, http.StatusOK, protocol.AdminUsageResponse{
-				USDToCNYRate: 7.25,
-				Total:        protocol.TokenUsageSummary{CostUSDMicros: 5000000, CostCNYMicros: 36250000},
-				ByUser:       []protocol.AdminUserUsageRow{{UserID: "u1", Nickname: "Owner", Email: "o@fairy.test", Summary: protocol.TokenUsageSummary{CostUSDMicros: 5000000, CostCNYMicros: 36250000}}},
+				Total:  protocol.TokenUsageSummary{CostUSDMicros: 5000000},
+				ByUser: []protocol.AdminUserUsageRow{{UserID: "u1", Nickname: "Owner", Email: "o@fairy.test", Summary: protocol.TokenUsageSummary{CostUSDMicros: 5000000}}},
 			})
 		default:
 			if strings.HasPrefix(r.URL.Path, "/v1/") {
@@ -1536,8 +1534,7 @@ func TestAdminEmbeddingConfigContractAndUsageDateRange(t *testing.T) {
 			lastUsageQuery = r.URL.RawQuery
 			mu.Unlock()
 			writeOK(w, http.StatusOK, protocol.AdminUsageResponse{
-				USDToCNYRate: 7.2,
-				Total:        protocol.TokenUsageSummary{RequestCount: 7, CostUSDMicros: 900000, CostCNYMicros: 6480000},
+				Total: protocol.TokenUsageSummary{RequestCount: 7, CostUSDMicros: 900000},
 			})
 		default:
 			writeOK(w, http.StatusOK, map[string]any{})
@@ -3481,5 +3478,160 @@ func TestV44Round3_RemoteBotDeleteSwitchesOrClearsActiveSelection(t *testing.T) 
 	})
 	if got := app.SelectedBotID.Peek(); got != "" {
 		t.Fatalf("expected SelectedBotID cleared after deleting bot-4 with nil OnBotDeleted, got %q", got)
+	}
+}
+
+func TestV46AdminModelDiscoveryLookupActivateAndWindowConflictCleanup(t *testing.T) {
+	var mu sync.Mutex
+	var lastDiscoverReq protocol.DiscoverModelsRequest
+	var lastLookupReq protocol.LookupModelMetadataRequest
+	activeID := "m-1"
+
+	modelsList := func() []protocol.AdminModelDTO {
+		return []protocol.AdminModelDTO{
+			{ModelDTO: protocol.ModelDTO{ID: "m-1", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4-20250514", DisplayName: "Claude Sonnet 4", IsEnabled: activeID == "m-1", IsDefault: activeID == "m-1"}},
+			{ModelDTO: protocol.ModelDTO{ID: "m-2", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "gpt-4o-mini", DisplayName: "GPT-4o mini", IsEnabled: activeID == "m-2", IsDefault: activeID == "m-2"}},
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/models/discover":
+			var req protocol.DiscoverModelsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			lastDiscoverReq = req
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.DiscoverModelsResponse{
+				Provider: req.Provider,
+				BaseURL:  "https://api.openai.com/v1",
+				Models: []protocol.DiscoveredModelDTO{
+					{ID: "gpt-4.1", DisplayName: "GPT-4.1"},
+					{ID: "gpt-4o-mini", DisplayName: "GPT-4o mini"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/models/lookup":
+			var req protocol.LookupModelMetadataRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			lastLookupReq = req
+			mu.Unlock()
+			if req.ModelID == "gpt-4.1" {
+				writeOK(w, http.StatusOK, protocol.LookupModelMetadataResponse{
+					Found:  true,
+					Source: "models.dev",
+					Match: &protocol.ModelCatalogLookupMatch{
+						CatalogProvider:       "openai",
+						CatalogModelID:        "gpt-4.1",
+						DisplayName:           "GPT-4.1",
+						ContextWindow:         1000000,
+						MaxOutputTokens:       32768,
+						PriceInputMicros:      2000000,
+						PriceOutputMicros:     8000000,
+						PriceCacheReadMicros:  500000,
+						PriceCacheWriteMicros: 0,
+						SupportsTools:         true,
+						SupportsCaching:       true,
+					},
+				})
+				return
+			}
+			writeOK(w, http.StatusOK, protocol.LookupModelMetadataResponse{
+				Found:   false,
+				Source:  "models.dev",
+				Message: "not found",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/models/m-2/activate":
+			mu.Lock()
+			activeID = "m-2"
+			list := modelsList()
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.ActivateModelResponse{
+				Model:  list[1],
+				Models: list,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/settings":
+			mu.Lock()
+			cur := activeID
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.SystemSettingsDTO{
+				DefaultChatModelID: &cur,
+				MemoryBudget:       protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+			})
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "v46.db"))
+	defer st.Close()
+	client := NewClient(srv.URL, "dev-v46", NewMemorySecretStore(), srv.Client())
+	app := NewAppState(st, client, NewMemorySecretStore())
+	defer app.Shutdown()
+
+	ctx := context.Background()
+	disc, err := app.DiscoverAdminModels(ctx, protocol.DiscoverModelsRequest{
+		Provider:        protocol.ProviderOpenAICompat,
+		ExistingModelID: "m-2",
+	})
+	if err != nil {
+		t.Fatalf("DiscoverAdminModels: %v", err)
+	}
+	if len(disc.Models) != 2 || disc.Models[0].ID != "gpt-4.1" {
+		t.Fatalf("unexpected discover response: %+v", disc)
+	}
+	mu.Lock()
+	gotDisc := lastDiscoverReq
+	mu.Unlock()
+	if gotDisc.ExistingModelID != "m-2" || gotDisc.APIKey != "" {
+		t.Fatalf("expected existing_model_id=m-2 with blank api_key, got %+v", gotDisc)
+	}
+
+	hit, err := app.LookupAdminModelCatalog(ctx, protocol.LookupModelMetadataRequest{
+		Provider: protocol.ProviderOpenAICompat,
+		ModelID:  "gpt-4.1",
+	})
+	if err != nil || !hit.Found || hit.Match == nil || hit.Match.ContextWindow != 1000000 {
+		t.Fatalf("unexpected lookup hit: resp=%+v err=%v", hit, err)
+	}
+	mu.Lock()
+	gotLookup := lastLookupReq
+	mu.Unlock()
+	if gotLookup.ModelID != "gpt-4.1" {
+		t.Fatalf("unexpected lookup request: %+v", gotLookup)
+	}
+
+	miss, err := app.LookupAdminModelCatalog(ctx, protocol.LookupModelMetadataRequest{
+		Provider: protocol.ProviderOpenAICompat,
+		ModelID:  "custom-alias-x",
+	})
+	if err != nil || miss.Found {
+		t.Fatalf("expected lookup miss without error, got resp=%+v err=%v", miss, err)
+	}
+
+	actResp, err := app.ActivateAdminModel(ctx, "m-2")
+	if err != nil {
+		t.Fatalf("ActivateAdminModel: %v", err)
+	}
+	if actResp.Model.ID != "m-2" || !actResp.Model.IsEnabled {
+		t.Fatalf("expected m-2 activated, got %+v", actResp.Model)
+	}
+	if got := app.Models.Peek(); len(got) != 1 || got[0].ID != "m-2" {
+		t.Fatalf("expected user Models synced to sole active m-2, got %+v", got)
+	}
+	if cfg := app.AdminSettings.Peek(); cfg == nil || cfg.DefaultChatModelID == nil || *cfg.DefaultChatModelID != "m-2" {
+		t.Fatalf("expected AdminSettings.DefaultChatModelID synced to m-2, got %+v", cfg)
+	}
+
+	// ClearMemoryConflictForWindow only clears matching window conflicts
+	app.SetMemoryConflict(&MemoryConflictDraft{SourceWindowID: "standalone:bot-2", MemoryID: "mem-1", DraftContent: "draft"})
+	app.ClearMemoryConflictForWindow("standalone:bot-9")
+	if app.MemoryConflict.Peek() == nil {
+		t.Fatalf("clearing unrelated window must NOT clear standalone:bot-2 conflict")
+	}
+	app.ClearMemoryConflictForWindow("standalone:bot-2")
+	if app.MemoryConflict.Peek() != nil {
+		t.Fatalf("expected standalone:bot-2 conflict cleared")
 	}
 }

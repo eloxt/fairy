@@ -913,6 +913,24 @@ func (c *Client) AdminDeleteModel(ctx context.Context, modelID string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/v1/admin/models/"+url.PathEscape(modelID), nil, true, nil)
 }
 
+func (c *Client) DiscoverAdminModels(ctx context.Context, req protocol.DiscoverModelsRequest) (protocol.DiscoverModelsResponse, error) {
+	var out protocol.DiscoverModelsResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/models/discover", req, true, &out)
+	return out, err
+}
+
+func (c *Client) LookupAdminModelCatalog(ctx context.Context, req protocol.LookupModelMetadataRequest) (protocol.LookupModelMetadataResponse, error) {
+	var out protocol.LookupModelMetadataResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/models/lookup", req, true, &out)
+	return out, err
+}
+
+func (c *Client) ActivateAdminModel(ctx context.Context, modelID string) (protocol.ActivateModelResponse, error) {
+	var out protocol.ActivateModelResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/models/"+url.PathEscape(modelID)+"/activate", nil, true, &out)
+	return out, err
+}
+
 func (c *Client) AdminGetEmbeddingConfig(ctx context.Context) (AdminEmbeddingConfigDTO, error) {
 	var out AdminEmbeddingConfigDTO
 	err := c.doJSON(ctx, http.MethodGet, "/v1/admin/embedding-config", nil, true, &out)

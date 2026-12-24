@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -493,6 +495,48 @@ func warnSoftColor() s.Color {
 	return s.LightDark(s.RGBA(217, 119, 6, 0.09), s.RGBA(251, 191, 36, 0.14))
 }
 
+// --- V4.6 macOS Inset Grouped Surface Tokens (Pure Flat Opaque Canvas, Zero Glass) ---
+
+func insetGroupBgColor() s.Color {
+	return s.LightDark(s.Hex("#F6F7F9"), s.Hex("#25252D"))
+}
+
+func insetGroupBorderColor() s.Color {
+	return s.LightDark(s.RGBA(15, 23, 42, 0.055), s.RGBA(255, 255, 255, 0.07))
+}
+
+func insetRowHoverColor() s.Color {
+	return s.LightDark(s.RGBA(15, 23, 42, 0.036), s.RGBA(255, 255, 255, 0.048))
+}
+
+func insetDividerColor() s.Color {
+	return s.LightDark(s.RGBA(15, 23, 42, 0.055), s.RGBA(255, 255, 255, 0.06))
+}
+
+func insetSelectedBgColor() s.Color {
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#32323C"))
+}
+
+func insetSelectedStyle() s.Attr {
+	return s.Of(
+		s.Background(insetSelectedBgColor()),
+		s.Radius(9),
+		s.Shadow(s.BoxShadow{
+			Y:     1,
+			Blur:  3,
+			Color: s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.28)),
+		}),
+	)
+}
+
+func emeraldBadgeBgColor() s.Color {
+	return s.LightDark(s.RGBA(22, 154, 86, 0.12), s.RGBA(42, 199, 116, 0.16))
+}
+
+func emeraldBadgeTextColor() s.Color {
+	return s.LightDark(s.Hex("#15803D"), s.Hex("#34D399"))
+}
+
 func tnumAttr() s.Attr {
 	return s.FontFeatures("tnum")
 }
@@ -651,6 +695,103 @@ func flatSectionHead(title string, trailing func()) {
 		if trailing != nil {
 			trailing()
 		}
+	})
+}
+
+// --- V4.6 Reusable macOS Inset Grouped Primitives ---
+
+func sectionHeader(title string, trailing func()) {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Padding(0, 6),
+		s.MarginBottom(8),
+	).Children(func() {
+		ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+		if trailing != nil {
+			trailing()
+		}
+	})
+}
+
+func insetGroup(children func()) ui.Element {
+	return ui.Column().Style(
+		s.Width(s.Fill),
+		s.Background(insetGroupBgColor()),
+		s.BorderWidth(1),
+		s.BorderColor(insetGroupBorderColor()),
+		s.Radius(12),
+		s.Overflow(s.Clip),
+	).Children(children)
+}
+
+func insetSubbox(children func()) ui.Element {
+	return ui.Column().Style(
+		s.Width(s.Fill),
+		s.Background(insetGroupBgColor()),
+		s.BorderWidth(1),
+		s.BorderColor(insetGroupBorderColor()),
+		s.Radius(11),
+		s.Padding(14),
+		s.Gap(11),
+	).Children(children)
+}
+
+// insetGroupDivider draws an ultra-subtle 16px-indented hairline inside multi-row Inset Groups.
+// Never touches left/right edges of the group container.
+func insetGroupDivider() ui.Element {
+	return ui.Box().Style(
+		s.Width(s.Fill),
+		s.Padding(0, 16),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Box().Style(
+			s.Width(s.Fill),
+			s.Height(1),
+			s.Background(insetDividerColor()),
+		)
+	})
+}
+
+func insetRow(label, sub string, hoverable bool, control func()) ui.Element {
+	row := ui.Row().Style(
+		s.Width(s.Fill),
+		s.MinHeight(48),
+		s.Padding(11, 16),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(14),
+	)
+	if hoverable {
+		row.Style(
+			s.Hover(s.Background(insetRowHoverColor())),
+			ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
+		)
+	}
+	return row.Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+			if strings.TrimSpace(sub) != "" {
+				ui.Text(sub).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
+			}
+		})
+		if control != nil {
+			ui.Row().Style(s.Align(s.Center), s.Justify(s.End), s.Gap(8), s.NoShrink(true)).Children(control)
+		}
+	})
+}
+
+func statusPill(label string, fg, bg s.Color) ui.Element {
+	return ui.Box().Style(
+		s.Padding(2, 8),
+		s.Radius(999),
+		s.Background(bg),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Text(label).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(fg), tnumAttr())
 	})
 }
 
@@ -1176,6 +1317,83 @@ func callGroupLabel(g protocol.UsageCallGroup) string {
 	}
 }
 
+func callTypeLabel(c protocol.UsageCallType) string {
+	switch c {
+	case protocol.CallTypeChatMain:
+		return "主对话"
+	case protocol.CallTypeMemoryExtract:
+		return "记忆提取"
+	case protocol.CallTypeContextCompact:
+		return "上下文压缩"
+	case protocol.CallTypeMemoryEmbedding:
+		return "向量检索"
+	default:
+		return string(c)
+	}
+}
+
+func providerDefaultBaseURL(p protocol.ModelProvider) string {
+	switch p {
+	case protocol.ProviderAnthropic:
+		return "https://api.anthropic.com"
+	case protocol.ProviderGemini:
+		return "https://generativelanguage.googleapis.com"
+	default:
+		return "https://api.openai.com/v1"
+	}
+}
+
+func formatContextTokens(n int) string {
+	if n <= 0 {
+		return "—"
+	}
+	if n >= 1_000_000 {
+		m := float64(n) / 1_000_000.0
+		if math.Abs(m-math.Round(m)) < 0.05 {
+			return fmt.Sprintf("%.0fM", m)
+		}
+		return fmt.Sprintf("%.1fM", m)
+	}
+	if n >= 1_000 {
+		return fmt.Sprintf("%dK", int(math.Round(float64(n)/1000.0)))
+	}
+	return strconv.Itoa(n)
+}
+
+func formatUSDPerMillionInput(micros int64) string {
+	if micros <= 0 {
+		return "0.00"
+	}
+	dollars := float64(micros) / 1_000_000.0
+	if micros%10_000 == 0 {
+		return fmt.Sprintf("%.2f", dollars)
+	}
+	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.4f", dollars), "0"), ".")
+}
+
+func parseUSDPerMillionToMicros(raw string) (int64, error) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "$"))
+	if trimmed == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, fmt.Errorf("invalid usd price")
+	}
+	return int64(math.Round(v * 1_000_000.0)), nil
+}
+
+func formatAdminAPIError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *model.APIError
+	if errors.As(err, &apiErr) && strings.TrimSpace(apiErr.Message) != "" {
+		return strings.TrimSpace(apiErr.Message)
+	}
+	return err.Error()
+}
+
 func scopeLabel(sc protocol.MemoryScope) string {
 	if sc == protocol.MemoryScopeGlobal {
 		return "全局画像"
@@ -1192,17 +1410,6 @@ func formatUSDMicros(micros int64) string {
 		return fmt.Sprintf("$%.4f", dollars)
 	}
 	return fmt.Sprintf("$%.2f", dollars)
-}
-
-func formatCNYMicros(micros int64) string {
-	yuan := float64(micros) / 1_000_000.0
-	if yuan == 0 {
-		return "¥0.00"
-	}
-	if yuan < 0.01 {
-		return fmt.Sprintf("¥%.4f", yuan)
-	}
-	return fmt.Sprintf("¥%.2f", yuan)
 }
 
 func formatTokenCount(n int64) string {
