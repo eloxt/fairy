@@ -459,13 +459,13 @@ func (s *PostgresStore) ListSettings(ctx context.Context) (map[string]SettingRec
 	return out, rows.Err()
 }
 
-const botSelectCols = `id::text, user_id::text, name, avatar, avatar_color, bio, system_prompt, model_id::text, auto_memory_enabled, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, last_extracted_seq, active_run_id::text, deleted_at, created_at, updated_at`
+const botSelectCols = `id::text, user_id::text, name, avatar, avatar_color, bio, system_prompt, model_id::text, auto_memory_enabled, section_id::text, sort_order, pinned_order, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, last_extracted_seq, active_run_id::text, deleted_at, created_at, updated_at`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
 	err := row.Scan(
 		&b.ID, &b.UserID, &b.Name, &b.Avatar, &b.AvatarColor, &b.Bio, &b.SystemPrompt, &b.ModelID,
-		&b.AutoMemoryEnabled, &b.IsPinned, &b.IsDefault,
+		&b.AutoMemoryEnabled, &b.SectionID, &b.SortOrder, &b.PinnedOrder, &b.IsPinned, &b.IsDefault,
 		&b.LastMessageSeq, &b.LastMessageAt, &b.LastMessagePreview, &b.LastReadSeq,
 		&b.LastExtractedSeq, &b.ActiveRunID, &b.DeletedAt, &b.CreatedAt, &b.UpdatedAt,
 	)
@@ -485,12 +485,12 @@ func (s *PostgresStore) CreateBot(ctx context.Context, b Bot) (Bot, error) {
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO bots (
 			id, user_id, name, avatar, avatar_color, bio, system_prompt, model_id,
-			auto_memory_enabled, is_pinned, is_default
+			auto_memory_enabled, section_id, sort_order, pinned_order, is_pinned, is_default
 		)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::uuid, $9, $10, $11)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::uuid, $9, $10::uuid, $11, $12, $13, $14)
 		RETURNING `+botSelectCols,
 		b.ID, b.UserID, b.Name, b.Avatar, b.AvatarColor, b.Bio, b.SystemPrompt, b.ModelID,
-		b.AutoMemoryEnabled, b.IsPinned, b.IsDefault,
+		b.AutoMemoryEnabled, b.SectionID, b.SortOrder, b.PinnedOrder, b.IsPinned, b.IsDefault,
 	)
 	return scanBot(row)
 }
@@ -511,13 +511,13 @@ func (s *PostgresStore) EnsureDefaultBot(ctx context.Context, userID string, _ *
 	b, err := scanBot(s.db.QueryRow(ctx, `
 		INSERT INTO bots (
 			id, user_id, name, avatar, avatar_color, bio, system_prompt, model_id,
-			auto_memory_enabled, is_pinned, is_default
+			auto_memory_enabled, section_id, sort_order, pinned_order, is_pinned, is_default
 		)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::uuid, $9, $10, $11)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::uuid, $9, $10::uuid, $11, $12, $13, $14)
 		ON CONFLICT DO NOTHING
 		RETURNING `+botSelectCols,
 		newID, userID, "Fairy", protocol.DefaultBotAvatarIcon, protocol.DefaultBotAvatarColor,
-		"", "", nil, true, true, true,
+		"", "", nil, true, nil, 0, 0, true, true,
 	))
 	if errors.Is(err, ErrNotFound) {
 		existing, getErr := scanBot(s.db.QueryRow(ctx, `
@@ -536,12 +536,18 @@ func (s *PostgresStore) EnsureDefaultBot(ctx context.Context, userID string, _ *
 }
 
 func (s *PostgresStore) GetBotByID(ctx context.Context, userID, botID string) (Bot, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(botID)); err != nil {
+		return Bot{}, ErrNotFound
+	}
 	return scanBot(s.db.QueryRow(ctx, `
 		SELECT `+botSelectCols+` FROM bots
 		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL`, botID, userID))
 }
 
 func (s *PostgresStore) GetBotByIDAnyStatus(ctx context.Context, userID, botID string) (Bot, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(botID)); err != nil {
+		return Bot{}, ErrNotFound
+	}
 	return scanBot(s.db.QueryRow(ctx, `
 		SELECT `+botSelectCols+` FROM bots
 		WHERE id = $1::uuid AND user_id = $2::uuid`, botID, userID))
@@ -557,12 +563,18 @@ func (s *PostgresStore) ListBots(ctx context.Context, userID, searchQuery string
 		rows, err = s.db.Query(ctx, `
 			SELECT `+botSelectCols+` FROM bots
 			WHERE user_id = $1::uuid AND deleted_at IS NULL AND name ILIKE '%' || $2 || '%'
-			ORDER BY is_pinned DESC, last_message_at DESC NULLS LAST, created_at DESC`, userID, q)
+			ORDER BY is_pinned DESC,
+			         CASE WHEN is_pinned THEN pinned_order ELSE sort_order END ASC,
+			         created_at ASC,
+			         id ASC`, userID, q)
 	} else {
 		rows, err = s.db.Query(ctx, `
 			SELECT `+botSelectCols+` FROM bots
 			WHERE user_id = $1::uuid AND deleted_at IS NULL
-			ORDER BY is_pinned DESC, last_message_at DESC NULLS LAST, created_at DESC`, userID)
+			ORDER BY is_pinned DESC,
+			         CASE WHEN is_pinned THEN pinned_order ELSE sort_order END ASC,
+			         created_at ASC,
+			         id ASC`, userID)
 	}
 	if err != nil {
 		return nil, err
@@ -580,6 +592,9 @@ func (s *PostgresStore) ListBots(ctx context.Context, userID, searchQuery string
 }
 
 func (s *PostgresStore) UpdateBot(ctx context.Context, b Bot) (Bot, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(b.ID)); err != nil {
+		return Bot{}, ErrNotFound
+	}
 	row := s.db.QueryRow(ctx, `
 		UPDATE bots
 		SET name = $3,
@@ -589,12 +604,15 @@ func (s *PostgresStore) UpdateBot(ctx context.Context, b Bot) (Bot, error) {
 		    system_prompt = $7,
 		    model_id = $8::uuid,
 		    auto_memory_enabled = $9,
-		    is_pinned = $10,
+		    section_id = $10::uuid,
+		    sort_order = $11,
+		    pinned_order = $12,
+		    is_pinned = $13,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
 		RETURNING `+botSelectCols,
 		b.ID, b.UserID, b.Name, b.Avatar, b.AvatarColor, b.Bio, b.SystemPrompt, b.ModelID,
-		b.AutoMemoryEnabled, b.IsPinned,
+		b.AutoMemoryEnabled, b.SectionID, b.SortOrder, b.PinnedOrder, b.IsPinned,
 	)
 	return scanBot(row)
 }
@@ -632,15 +650,179 @@ func (s *PostgresStore) DeleteBotIsolated(ctx context.Context, userID, botID str
 }
 
 func (s *PostgresStore) MarkBotRead(ctx context.Context, userID, botID string, lastReadSeq int64) (Bot, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(botID)); err != nil {
+		return Bot{}, ErrNotFound
+	}
 	row := s.db.QueryRow(ctx, `
 		UPDATE bots
-		SET last_read_seq = GREATEST(last_read_seq, $3),
+		SET last_read_seq = GREATEST(last_read_seq, CASE WHEN $3 = 0 THEN last_message_seq ELSE $3 END),
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
 		RETURNING `+botSelectCols,
 		botID, userID, lastReadSeq,
 	)
 	return scanBot(row)
+}
+
+const botSectionSelectCols = `id::text, user_id::text, name, sort_order, created_at, updated_at`
+
+func scanBotSection(row pgx.Row) (BotSection, error) {
+	var sec BotSection
+	err := row.Scan(&sec.ID, &sec.UserID, &sec.Name, &sec.SortOrder, &sec.CreatedAt, &sec.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return BotSection{}, ErrNotFound
+	}
+	if err != nil {
+		return BotSection{}, err
+	}
+	return sec, nil
+}
+
+func (s *PostgresStore) CreateBotSection(ctx context.Context, sec BotSection) (BotSection, error) {
+	if sec.ID == "" {
+		sec.ID = uuid.NewString()
+	}
+	row := s.db.QueryRow(ctx, `
+		INSERT INTO bot_sections (id, user_id, name, sort_order)
+		VALUES ($1::uuid, $2::uuid, $3, $4)
+		RETURNING `+botSectionSelectCols,
+		sec.ID, sec.UserID, sec.Name, sec.SortOrder,
+	)
+	return scanBotSection(row)
+}
+
+func (s *PostgresStore) GetBotSectionByID(ctx context.Context, userID, sectionID string) (BotSection, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(sectionID)); err != nil {
+		return BotSection{}, ErrNotFound
+	}
+	return scanBotSection(s.db.QueryRow(ctx, `
+		SELECT `+botSectionSelectCols+` FROM bot_sections
+		WHERE id = $1::uuid AND user_id = $2::uuid`, sectionID, userID))
+}
+
+func (s *PostgresStore) ListBotSections(ctx context.Context, userID string) ([]BotSection, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT `+botSectionSelectCols+` FROM bot_sections
+		WHERE user_id = $1::uuid
+		ORDER BY sort_order ASC, created_at ASC, id ASC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BotSection
+	for rows.Next() {
+		sec, err := scanBotSection(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sec)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpdateBotSection(ctx context.Context, sec BotSection) (BotSection, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(sec.ID)); err != nil {
+		return BotSection{}, ErrNotFound
+	}
+	row := s.db.QueryRow(ctx, `
+		UPDATE bot_sections
+		SET name = $3,
+		    sort_order = $4,
+		    updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid
+		RETURNING `+botSectionSelectCols,
+		sec.ID, sec.UserID, sec.Name, sec.SortOrder,
+	)
+	return scanBotSection(row)
+}
+
+// DeleteBotSection atomically ungroups all bots belonging to the section and deletes the section row.
+// Hard invariant: bots are NEVER deleted when a section is deleted (backed by DB ON DELETE SET NULL as well).
+func (s *PostgresStore) DeleteBotSection(ctx context.Context, userID, sectionID string) ([]Bot, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(sectionID)); err != nil {
+		return nil, ErrNotFound
+	}
+	var updatedBots []Bot
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		ptx := tx.(*PostgresStore)
+		var exists bool
+		if err := ptx.db.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM bot_sections WHERE id = $1::uuid AND user_id = $2::uuid)`,
+			sectionID, userID,
+		).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+
+		var maxUngrouped int
+		if err := ptx.db.QueryRow(ctx, `
+			SELECT COALESCE(MAX(sort_order), -1) FROM bots
+			WHERE user_id = $1::uuid AND section_id IS NULL AND is_pinned = false AND deleted_at IS NULL`,
+			userID,
+		).Scan(&maxUngrouped); err != nil {
+			return err
+		}
+
+		rows, err := ptx.db.Query(ctx, `
+			SELECT `+botSelectCols+` FROM bots
+			WHERE user_id = $1::uuid AND section_id = $2::uuid AND deleted_at IS NULL
+			ORDER BY sort_order ASC, created_at ASC, id ASC
+			FOR UPDATE`, userID, sectionID)
+		if err != nil {
+			return err
+		}
+		var affected []Bot
+		for rows.Next() {
+			b, scanErr := scanBot(rows)
+			if scanErr != nil {
+				rows.Close()
+				return scanErr
+			}
+			affected = append(affected, b)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		updatedBots = make([]Bot, 0, len(affected))
+		for _, b := range affected {
+			nextSort := b.SortOrder
+			if !b.IsPinned {
+				maxUngrouped++
+				nextSort = maxUngrouped
+			}
+			upd, upErr := scanBot(ptx.db.QueryRow(ctx, `
+				UPDATE bots
+				SET section_id = NULL,
+				    sort_order = $3,
+				    updated_at = now()
+				WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
+				RETURNING `+botSelectCols,
+				b.ID, userID, nextSort,
+			))
+			if upErr != nil {
+				return upErr
+			}
+			updatedBots = append(updatedBots, upd)
+		}
+
+		tag, err := ptx.db.Exec(ctx, `DELETE FROM bot_sections WHERE id = $1::uuid AND user_id = $2::uuid`, sectionID, userID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updatedBots, nil
 }
 
 func (s *PostgresStore) InsertUsageEntry(ctx context.Context, e UsageEntry) (UsageEntry, error) {

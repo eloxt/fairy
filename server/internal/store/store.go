@@ -126,6 +126,26 @@ type SettingRecord struct {
 	UpdatedAt time.Time
 }
 
+type BotSection struct {
+	ID        string
+	UserID    string
+	Name      string
+	SortOrder int
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+func (s BotSection) ToDTO() protocol.BotSectionDTO {
+	return protocol.BotSectionDTO{
+		ID:        s.ID,
+		UserID:    s.UserID,
+		Name:      s.Name,
+		SortOrder: s.SortOrder,
+		CreatedAt: s.CreatedAt,
+		UpdatedAt: s.UpdatedAt,
+	}
+}
+
 type Bot struct {
 	ID                 string
 	UserID             string
@@ -136,6 +156,9 @@ type Bot struct {
 	SystemPrompt       string
 	ModelID            *string
 	AutoMemoryEnabled  bool
+	SectionID          *string
+	SortOrder          int
+	PinnedOrder        int
 	IsPinned           bool
 	IsDefault          bool
 	LastMessageSeq     int64
@@ -154,12 +177,20 @@ func (b Bot) ToDTO() protocol.BotDTO {
 	if unread < 0 {
 		unread = 0
 	}
+	var sectionID *string
+	if b.SectionID != nil && *b.SectionID != "" {
+		v := *b.SectionID
+		sectionID = &v
+	}
 	return protocol.BotDTO{
 		ID:                 b.ID,
 		UserID:             b.UserID,
 		Name:               b.Name,
 		AvatarIcon:         protocol.NormalizeBotAvatarIcon(b.Avatar),
 		AvatarColor:        protocol.NormalizeBotAvatarColor(b.AvatarColor),
+		SectionID:          sectionID,
+		SortOrder:          b.SortOrder,
+		PinnedOrder:        b.PinnedOrder,
 		IsPinned:           b.IsPinned,
 		IsDefault:          b.IsDefault,
 		LastMessageSeq:     b.LastMessageSeq,
@@ -259,6 +290,13 @@ type Store interface {
 	UpdateBot(ctx context.Context, b Bot) (Bot, error)
 	DeleteBotIsolated(ctx context.Context, userID, botID string) error
 	MarkBotRead(ctx context.Context, userID, botID string, lastReadSeq int64) (Bot, error)
+
+	// Bot sections
+	CreateBotSection(ctx context.Context, sec BotSection) (BotSection, error)
+	GetBotSectionByID(ctx context.Context, userID, sectionID string) (BotSection, error)
+	ListBotSections(ctx context.Context, userID string) ([]BotSection, error)
+	UpdateBotSection(ctx context.Context, sec BotSection) (BotSection, error)
+	DeleteBotSection(ctx context.Context, userID, sectionID string) ([]Bot, error)
 
 	// Usage ledger
 	InsertUsageEntry(ctx context.Context, entry UsageEntry) (UsageEntry, error)

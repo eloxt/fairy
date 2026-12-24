@@ -47,6 +47,7 @@ type memState struct {
 	models          map[string]Model
 	settings        map[string]SettingRecord
 	bots            map[string]Bot
+	botSections     map[string]BotSection
 	usage           []UsageEntry
 	syncEvents      []SyncEvent
 	nextSyncSeq     int64
@@ -79,6 +80,7 @@ func newMemState() *memState {
 			},
 		},
 		bots:            make(map[string]Bot),
+		botSections:     make(map[string]BotSection),
 		usage:           make([]UsageEntry, 0),
 		syncEvents:      make([]SyncEvent, 0),
 		nextSyncSeq:     0,
@@ -100,6 +102,7 @@ func (s *memState) clone() *memState {
 		models:          make(map[string]Model, len(s.models)),
 		settings:        make(map[string]SettingRecord, len(s.settings)),
 		bots:            make(map[string]Bot, len(s.bots)),
+		botSections:     make(map[string]BotSection, len(s.botSections)),
 		usage:           append([]UsageEntry(nil), s.usage...),
 		syncEvents:      append([]SyncEvent(nil), s.syncEvents...),
 		nextSyncSeq:     s.nextSyncSeq,
@@ -128,7 +131,18 @@ func (s *memState) clone() *memState {
 		cp.settings[k] = v
 	}
 	for k, v := range s.bots {
+		if v.SectionID != nil {
+			secID := *v.SectionID
+			v.SectionID = &secID
+		}
+		if v.ActiveRunID != nil {
+			runID := *v.ActiveRunID
+			v.ActiveRunID = &runID
+		}
 		cp.bots[k] = v
+	}
+	for k, v := range s.botSections {
+		cp.botSections[k] = v
 	}
 	for k, v := range s.memories {
 		v.Embedding = append([]float32(nil), v.Embedding...)
@@ -749,16 +763,17 @@ func (m *MemoryStore) ListBots(_ context.Context, userID, searchQuery string) ([
 		if out[i].IsPinned != out[j].IsPinned {
 			return out[i].IsPinned
 		}
-		if out[i].LastMessageAt != nil && out[j].LastMessageAt != nil {
-			if !out[i].LastMessageAt.Equal(*out[j].LastMessageAt) {
-				return out[i].LastMessageAt.After(*out[j].LastMessageAt)
-			}
-		} else if out[i].LastMessageAt != nil {
-			return true
-		} else if out[j].LastMessageAt != nil {
-			return false
+		orderI, orderJ := out[i].SortOrder, out[j].SortOrder
+		if out[i].IsPinned {
+			orderI, orderJ = out[i].PinnedOrder, out[j].PinnedOrder
 		}
-		return out[i].CreatedAt.After(out[j].CreatedAt)
+		if orderI != orderJ {
+			return orderI < orderJ
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
 	})
 	return out, nil
 }
@@ -822,12 +837,130 @@ func (m *MemoryStore) MarkBotRead(_ context.Context, userID, botID string, lastR
 	if !ok || b.UserID != userID || b.DeletedAt != nil {
 		return Bot{}, ErrNotFound
 	}
-	if lastReadSeq > b.LastReadSeq {
-		b.LastReadSeq = lastReadSeq
+	target := lastReadSeq
+	if target == 0 {
+		target = b.LastMessageSeq
+	}
+	if target > b.LastReadSeq {
+		b.LastReadSeq = target
 	}
 	b.UpdatedAt = time.Now().UTC()
 	m.state.bots[botID] = b
 	return b, nil
+}
+
+func (m *MemoryStore) CreateBotSection(_ context.Context, sec BotSection) (BotSection, error) {
+	unlock := m.lock()
+	defer unlock()
+	now := time.Now().UTC()
+	if sec.ID == "" {
+		sec.ID = uuid.NewString()
+	}
+	if sec.CreatedAt.IsZero() {
+		sec.CreatedAt = now
+	}
+	sec.UpdatedAt = now
+	m.state.botSections[sec.ID] = sec
+	return sec, nil
+}
+
+func (m *MemoryStore) GetBotSectionByID(_ context.Context, userID, sectionID string) (BotSection, error) {
+	unlock := m.lock()
+	defer unlock()
+	sec, ok := m.state.botSections[sectionID]
+	if !ok || sec.UserID != userID {
+		return BotSection{}, ErrNotFound
+	}
+	return sec, nil
+}
+
+func (m *MemoryStore) ListBotSections(_ context.Context, userID string) ([]BotSection, error) {
+	unlock := m.lock()
+	defer unlock()
+	out := make([]BotSection, 0)
+	for _, sec := range m.state.botSections {
+		if sec.UserID == userID {
+			out = append(out, sec)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateBotSection(_ context.Context, sec BotSection) (BotSection, error) {
+	unlock := m.lock()
+	defer unlock()
+	existing, ok := m.state.botSections[sec.ID]
+	if !ok || existing.UserID != sec.UserID {
+		return BotSection{}, ErrNotFound
+	}
+	sec.CreatedAt = existing.CreatedAt
+	sec.UpdatedAt = time.Now().UTC()
+	m.state.botSections[sec.ID] = sec
+	return sec, nil
+}
+
+func (m *MemoryStore) DeleteBotSection(_ context.Context, userID, sectionID string) ([]Bot, error) {
+	unlock := m.lock()
+	defer unlock()
+	sec, ok := m.state.botSections[sectionID]
+	if !ok || sec.UserID != userID {
+		return nil, ErrNotFound
+	}
+
+	// Find max sort_order among existing ungrouped unpinned bots so moved bots append cleanly.
+	maxUngrouped := -1
+	affected := make([]Bot, 0)
+	for _, b := range m.state.bots {
+		if b.UserID != userID || b.DeletedAt != nil {
+			continue
+		}
+		if b.SectionID == nil && !b.IsPinned && b.SortOrder > maxUngrouped {
+			maxUngrouped = b.SortOrder
+		}
+		if b.SectionID != nil && *b.SectionID == sectionID {
+			affected = append(affected, b)
+		}
+	}
+	sort.Slice(affected, func(i, j int) bool {
+		if affected[i].SortOrder != affected[j].SortOrder {
+			return affected[i].SortOrder < affected[j].SortOrder
+		}
+		if !affected[i].CreatedAt.Equal(affected[j].CreatedAt) {
+			return affected[i].CreatedAt.Before(affected[j].CreatedAt)
+		}
+		return affected[i].ID < affected[j].ID
+	})
+
+	now := time.Now().UTC()
+	updatedBots := make([]Bot, 0, len(affected))
+	for _, b := range affected {
+		b.SectionID = nil
+		if !b.IsPinned {
+			maxUngrouped++
+			b.SortOrder = maxUngrouped
+		}
+		b.UpdatedAt = now
+		m.state.bots[b.ID] = b
+		updatedBots = append(updatedBots, b)
+	}
+	// Mirror DB ON DELETE SET NULL on soft-deleted bots as well.
+	for id, b := range m.state.bots {
+		if b.UserID == userID && b.DeletedAt != nil && b.SectionID != nil && *b.SectionID == sectionID {
+			b.SectionID = nil
+			m.state.bots[id] = b
+		}
+	}
+	delete(m.state.botSections, sectionID)
+	return updatedBots, nil
 }
 
 func (m *MemoryStore) InsertUsageEntry(_ context.Context, entry UsageEntry) (UsageEntry, error) {

@@ -451,6 +451,74 @@ func TestPostgresStore_Integration(t *testing.T) {
 	if err := st.CompleteJob(ctx, claimed.ID); err != nil {
 		t.Fatalf("CompleteJob: %v", err)
 	}
+
+	// 11. PRD v1.6 bot_sections CRUD, ordering, ON DELETE SET NULL invariant, and bot_section sync_events
+	secA, err := st.CreateBotSection(ctx, store.BotSection{
+		UserID:    user.ID,
+		Name:      "PG Work",
+		SortOrder: 0,
+	})
+	if err != nil {
+		t.Fatalf("CreateBotSection A: %v", err)
+	}
+	secB, err := st.CreateBotSection(ctx, store.BotSection{
+		UserID:    user.ID,
+		Name:      "PG Study",
+		SortOrder: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateBotSection B: %v", err)
+	}
+	if _, err := st.AppendSyncEvent(ctx, store.SyncEvent{
+		UserID:     user.ID,
+		EntityType: protocol.SyncEntityBotSection,
+		EntityID:   secA.ID,
+		Op:         protocol.SyncOpUpsert,
+		Payload:    []byte(`{"name":"PG Work"}`),
+	}); err != nil {
+		t.Fatalf("AppendSyncEvent(bot_section): %v", err)
+	}
+	secBotA, err := st.CreateBot(ctx, store.Bot{
+		UserID:      user.ID,
+		Name:        "PG Section Bot A",
+		Avatar:      "terminal",
+		AvatarColor: "sky",
+		SectionID:   &secA.ID,
+		SortOrder:   0,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot in secA: %v", err)
+	}
+	secBotB, err := st.CreateBot(ctx, store.Bot{
+		UserID:      user.ID,
+		Name:        "PG Section Bot B",
+		Avatar:      "book",
+		AvatarColor: "violet",
+		SectionID:   &secB.ID,
+		SortOrder:   0,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot in secB: %v", err)
+	}
+
+	// Store-level DeleteBotSection ungroups secBotA without deleting it.
+	ungrouped, err := st.DeleteBotSection(ctx, user.ID, secA.ID)
+	if err != nil || len(ungrouped) != 1 || ungrouped[0].ID != secBotA.ID || ungrouped[0].SectionID != nil {
+		t.Fatalf("DeleteBotSection mismatch: ungrouped=%+v err=%v", ungrouped, err)
+	}
+	stillThereA, err := st.GetBotByID(ctx, user.ID, secBotA.ID)
+	if err != nil || stillThereA.SectionID != nil {
+		t.Fatalf("expected secBotA preserved with section_id=NULL, got %+v err=%v", stillThereA, err)
+	}
+
+	// Direct SQL DELETE on bot_sections MUST ALSO trigger DB-level ON DELETE SET NULL (never cascade-delete bot).
+	if _, err := pool.Exec(ctx, `DELETE FROM bot_sections WHERE id = $1::uuid`, secB.ID); err != nil {
+		t.Fatalf("raw DELETE FROM bot_sections: %v", err)
+	}
+	stillThereB, err := st.GetBotByID(ctx, user.ID, secBotB.ID)
+	if err != nil || stillThereB.SectionID != nil {
+		t.Fatalf("expected DB ON DELETE SET NULL to keep secBotB with section_id=NULL, got %+v err=%v", stillThereB, err)
+	}
 }
 
 func TestRedisRealtime_Integration(t *testing.T) {

@@ -7,8 +7,10 @@ import (
 )
 
 const (
-	DefaultBotAvatarIcon  = "spark"
-	DefaultBotAvatarColor = "emerald"
+	DefaultBotAvatarIcon   = "spark"
+	DefaultBotAvatarColor  = "emerald"
+	MaxBotNameRunes        = 50
+	MaxBotSectionNameRunes = 30
 )
 
 // ValidBotAvatarIcons is the single source of truth for the 16 Style B scene-symbol avatar icon IDs (PRD v1.5 / V4.4).
@@ -203,6 +205,9 @@ type BotDTO struct {
 	Name               string     `json:"name"`
 	AvatarIcon         string     `json:"avatar_icon"`
 	AvatarColor        string     `json:"avatar_color"`
+	SectionID          *string    `json:"section_id,omitempty"`
+	SortOrder          int        `json:"sort_order"`
+	PinnedOrder        int        `json:"pinned_order"`
 	IsPinned           bool       `json:"is_pinned"`
 	IsDefault          bool       `json:"is_default"`
 	LastMessageSeq     int64      `json:"last_message_seq"`
@@ -222,10 +227,14 @@ type CreateBotRequest struct {
 }
 
 type UpdateBotRequest struct {
-	Name        *string `json:"name,omitempty"`
-	AvatarIcon  *string `json:"avatar_icon,omitempty"`
-	AvatarColor *string `json:"avatar_color,omitempty"`
-	IsPinned    *bool   `json:"is_pinned,omitempty"`
+	Name         *string `json:"name,omitempty"`
+	AvatarIcon   *string `json:"avatar_icon,omitempty"`
+	AvatarColor  *string `json:"avatar_color,omitempty"`
+	IsPinned     *bool   `json:"is_pinned,omitempty"`
+	SectionID    *string `json:"section_id,omitempty"`
+	ClearSection *bool   `json:"clear_section,omitempty"`
+	SortOrder    *int    `json:"sort_order,omitempty"`
+	PinnedOrder  *int    `json:"pinned_order,omitempty"`
 }
 
 type ListBotsResponse struct {
@@ -234,4 +243,52 @@ type ListBotsResponse struct {
 
 type MarkBotReadRequest struct {
 	LastReadSeq int64 `json:"last_read_seq"`
+}
+
+// BotSectionDTO represents a cloud-synced custom sidebar section (PRD v1.6 / V4.5).
+type BotSectionDTO struct {
+	ID        string    `json:"id"`
+	UserID    string    `json:"user_id,omitempty"`
+	Name      string    `json:"name"`
+	SortOrder int       `json:"sort_order"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type CreateBotSectionRequest struct {
+	Name string `json:"name"`
+}
+
+type UpdateBotSectionRequest struct {
+	Name      *string `json:"name,omitempty"`
+	SortOrder *int    `json:"sort_order,omitempty"`
+}
+
+type ReorderBotSectionsRequest struct {
+	SectionIDs []string `json:"section_ids"`
+}
+
+type ListBotSectionsResponse struct {
+	Sections []BotSectionDTO `json:"sections"`
+}
+
+type DeleteBotSectionResponse struct {
+	Deleted         bool     `json:"deleted"`
+	SectionID       string   `json:"section_id"`
+	UngroupedBotIDs []string `json:"ungrouped_bot_ids,omitempty"`
+}
+
+// OrganizeBotRequest atomically moves, pins/unpins, and reorders a bot across sidebar zones.
+// Pinning preserves section_id unless SectionID or ClearSection is explicitly provided.
+type OrganizeBotRequest struct {
+	IsPinned      *bool    `json:"is_pinned,omitempty"`
+	SectionID     *string  `json:"section_id,omitempty"`
+	ClearSection  *bool    `json:"clear_section,omitempty"`
+	TargetIndex   *int     `json:"target_index,omitempty"`
+	OrderedBotIDs []string `json:"ordered_bot_ids,omitempty"`
+}
+
+type OrganizeBotResponse struct {
+	Bot  BotDTO   `json:"bot"`
+	Bots []BotDTO `json:"bots"`
 }

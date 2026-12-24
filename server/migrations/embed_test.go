@@ -73,3 +73,27 @@ func TestEmbeddedMigration0003BotAvatarColor(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedMigration0004BotSections(t *testing.T) {
+	raw, err := Files.ReadFile("0004_v16_bot_sections.sql")
+	if err != nil {
+		t.Fatalf("read 0004_v16_bot_sections.sql: %v", err)
+	}
+	sql := string(raw)
+	required := []string{
+		"CREATE TABLE IF NOT EXISTS bot_sections",
+		"REFERENCES users(id) ON DELETE CASCADE",
+		"idx_bot_sections_user_sort",
+		"ADD COLUMN IF NOT EXISTS section_id UUID NULL REFERENCES bot_sections(id) ON DELETE SET NULL",
+		"ADD COLUMN IF NOT EXISTS sort_order INT NOT NULL DEFAULT 0",
+		"ADD COLUMN IF NOT EXISTS pinned_order INT NOT NULL DEFAULT 0",
+		"idx_bots_user_section_sort",
+		"idx_bots_user_pinned_sort",
+		"'bot_section'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0004_v16_bot_sections.sql missing expected fragment: %s", needle)
+		}
+	}
+}

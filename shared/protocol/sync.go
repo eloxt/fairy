@@ -5,11 +5,12 @@ import "time"
 type SyncEntityType string
 
 const (
-	SyncEntityBot       SyncEntityType = "bot"
-	SyncEntityMessage   SyncEntityType = "message"
-	SyncEntityMemory    SyncEntityType = "memory"
-	SyncEntityBlocklist SyncEntityType = "blocklist"
-	SyncEntityUserState SyncEntityType = "user_state"
+	SyncEntityBot        SyncEntityType = "bot"
+	SyncEntityBotSection SyncEntityType = "bot_section"
+	SyncEntityMessage    SyncEntityType = "message"
+	SyncEntityMemory     SyncEntityType = "memory"
+	SyncEntityBlocklist  SyncEntityType = "blocklist"
+	SyncEntityUserState  SyncEntityType = "user_state"
 )
 
 type SyncOp string
@@ -30,12 +31,13 @@ type SyncEventDTO struct {
 }
 
 type SyncBootstrapResponse struct {
-	User           UserDTO     `json:"user"`
-	Bots           []BotDTO    `json:"bots"`
-	Models         []ModelDTO  `json:"models"`
-	GlobalMemories []MemoryDTO `json:"global_memories"`
-	ChangeSeq      int64       `json:"change_seq"`
-	ServerTime     time.Time   `json:"server_time"`
+	User           UserDTO         `json:"user"`
+	Bots           []BotDTO        `json:"bots"`
+	BotSections    []BotSectionDTO `json:"bot_sections"`
+	Models         []ModelDTO      `json:"models"`
+	GlobalMemories []MemoryDTO     `json:"global_memories"`
+	ChangeSeq      int64           `json:"change_seq"`
+	ServerTime     time.Time       `json:"server_time"`
 }
 
 type SyncChangesResponse struct {
@@ -49,12 +51,13 @@ type SyncChangesResponse struct {
 type UserEventType string
 
 const (
-	UserEventBotUpdated     UserEventType = "bot_updated"
-	UserEventRunStarted     UserEventType = "run_started"
-	UserEventRunFinished    UserEventType = "run_finished"
-	UserEventMessageCreated UserEventType = "message_created"
-	UserEventMemoryChanged  UserEventType = "memory_changed"
-	UserEventAccountRevoked UserEventType = "account_revoked"
+	UserEventBotUpdated        UserEventType = "bot_updated"
+	UserEventBotSectionUpdated UserEventType = "bot_section_updated"
+	UserEventRunStarted        UserEventType = "run_started"
+	UserEventRunFinished       UserEventType = "run_finished"
+	UserEventMessageCreated    UserEventType = "message_created"
+	UserEventMemoryChanged     UserEventType = "memory_changed"
+	UserEventAccountRevoked    UserEventType = "account_revoked"
 )
 
 type UserEventEnvelope struct {
@@ -66,9 +69,19 @@ type UserEventEnvelope struct {
 }
 
 type BotUpdatedEventData struct {
-	BotID   string  `json:"bot_id"`
-	Deleted bool    `json:"deleted,omitempty"`
-	Bot     *BotDTO `json:"bot,omitempty"`
+	BotID     string   `json:"bot_id,omitempty"`
+	Deleted   bool     `json:"deleted,omitempty"`
+	Reordered bool     `json:"reordered,omitempty"`
+	Bot       *BotDTO  `json:"bot,omitempty"`
+	Bots      []BotDTO `json:"bots,omitempty"`
+}
+
+type BotSectionUpdatedEventData struct {
+	SectionID string          `json:"section_id,omitempty"`
+	Deleted   bool            `json:"deleted,omitempty"`
+	Reordered bool            `json:"reordered,omitempty"`
+	Section   *BotSectionDTO  `json:"section,omitempty"`
+	Sections  []BotSectionDTO `json:"sections,omitempty"`
 }
 
 type RunStartedEventData struct {

@@ -174,3 +174,97 @@ func TestBotDTOSerialization_MinimalV15Contract(t *testing.T) {
 		}
 	}
 }
+
+func TestV16BotSectionsAndOrganizeProtocolSerialization(t *testing.T) {
+	secID := "sec-1"
+	dto := BotDTO{
+		ID:          "bot-1",
+		UserID:      "user-1",
+		Name:        "Work Helper",
+		AvatarIcon:  "briefcase",
+		AvatarColor: "sky",
+		SectionID:   &secID,
+		SortOrder:   3,
+		PinnedOrder: 1,
+		IsPinned:    true,
+	}
+	raw, err := json.Marshal(dto)
+	if err != nil {
+		t.Fatalf("marshal BotDTO with section: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal BotDTO: %v", err)
+	}
+	if m["section_id"] != "sec-1" || m["sort_order"] != float64(3) || m["pinned_order"] != float64(1) {
+		t.Fatalf("unexpected v1.6 BotDTO fields: %+v", m)
+	}
+
+	// Ungrouped bot omits section_id
+	ungrouped := BotDTO{ID: "bot-2", Name: "Ungrouped"}
+	rawUngrouped, err := json.Marshal(ungrouped)
+	if err != nil {
+		t.Fatalf("marshal ungrouped BotDTO: %v", err)
+	}
+	var mu map[string]any
+	if err := json.Unmarshal(rawUngrouped, &mu); err != nil {
+		t.Fatalf("unmarshal ungrouped BotDTO: %v", err)
+	}
+	if _, exists := mu["section_id"]; exists {
+		t.Fatalf("expected section_id omitted when nil, got %s", string(rawUngrouped))
+	}
+
+	// BotSectionDTO + SyncBootstrapResponse + UserEventBotSectionUpdated
+	sec := BotSectionDTO{
+		ID:        "sec-1",
+		UserID:    "user-1",
+		Name:      "工作",
+		SortOrder: 0,
+	}
+	boot := SyncBootstrapResponse{
+		Bots:        []BotDTO{dto},
+		BotSections: []BotSectionDTO{sec},
+	}
+	rawBoot, err := json.Marshal(boot)
+	if err != nil {
+		t.Fatalf("marshal SyncBootstrapResponse: %v", err)
+	}
+	var decodedBoot SyncBootstrapResponse
+	if err := json.Unmarshal(rawBoot, &decodedBoot); err != nil {
+		t.Fatalf("unmarshal SyncBootstrapResponse: %v", err)
+	}
+	if len(decodedBoot.BotSections) != 1 || decodedBoot.BotSections[0].Name != "工作" {
+		t.Fatalf("unexpected decoded bot_sections: %+v", decodedBoot.BotSections)
+	}
+
+	pinned := true
+	idx := 0
+	orgReq := OrganizeBotRequest{
+		IsPinned:    &pinned,
+		SectionID:   &secID,
+		TargetIndex: &idx,
+	}
+	rawOrg, err := json.Marshal(orgReq)
+	if err != nil {
+		t.Fatalf("marshal OrganizeBotRequest: %v", err)
+	}
+	var decodedOrg OrganizeBotRequest
+	if err := json.Unmarshal(rawOrg, &decodedOrg); err != nil {
+		t.Fatalf("unmarshal OrganizeBotRequest: %v", err)
+	}
+	if decodedOrg.IsPinned == nil || !*decodedOrg.IsPinned || decodedOrg.SectionID == nil || *decodedOrg.SectionID != secID || decodedOrg.TargetIndex == nil || *decodedOrg.TargetIndex != 0 {
+		t.Fatalf("unexpected decoded OrganizeBotRequest: %+v", decodedOrg)
+	}
+
+	evt := UserEventEnvelope{
+		Event:  UserEventBotSectionUpdated,
+		UserID: "user-1",
+		Data: BotSectionUpdatedEventData{
+			SectionID: sec.ID,
+			Section:   &sec,
+		},
+	}
+	if _, err := json.Marshal(evt); err != nil {
+		t.Fatalf("marshal UserEventBotSectionUpdated: %v", err)
+	}
+}
