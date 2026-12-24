@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -41,8 +42,9 @@ const (
 )
 
 const (
-	InspectorTabMemory = 0
-	InspectorTabConfig = 1
+	InspectorTabMemory    = 0
+	InspectorTabSchedules = 1
+	InspectorTabConfig    = 2
 )
 
 // --- V4.1 Motion Curves & Restrained Durations (120ms - 240ms) ---
@@ -130,6 +132,9 @@ type ShellUI struct {
 	attBmpUserID      string
 	attThumbBitmaps   map[string]*ui.Bitmap
 	draftThumbBitmaps map[string]*ui.Bitmap
+
+	// Thread-safe mirror of ActiveRoute for background notification focus checks.
+	cachedRoute atomic.Value
 }
 
 func NewShellUI(app *model.AppState) *ShellUI {
@@ -174,6 +179,7 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		draftThumbBitmaps:        make(map[string]*ui.Bitmap),
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
+	sh.cachedRoute.Store(RouteChat)
 	if app != nil {
 		prevDeleted := app.OnBotDeleted
 		app.OnBotDeleted = func(botID string) {
@@ -290,6 +296,23 @@ func (sh *ShellUI) OpenStandaloneBotWindow(botID string) {
 		return
 	}
 	sh.StandaloneWindows.OpenOrFocus(botID)
+}
+
+func (sh *ShellUI) SetCachedRoute(route string) {
+	if sh == nil || route == "" {
+		return
+	}
+	sh.cachedRoute.Store(route)
+}
+
+func (sh *ShellUI) CachedRoute() string {
+	if sh == nil {
+		return RouteChat
+	}
+	if v, ok := sh.cachedRoute.Load().(string); ok && v != "" {
+		return v
+	}
+	return RouteChat
 }
 
 // --- V4.1 Pure Flat Themes (Unified macOS & Windows Light / Dark Surfaces, Zero Glass) ---
@@ -1403,6 +1426,8 @@ func callGroupLabel(g protocol.UsageCallGroup) string {
 		return "后台记忆"
 	case protocol.CallGroupEmbedding:
 		return "向量检索"
+	case protocol.CallGroupScheduled:
+		return "定时任务"
 	default:
 		return string(g)
 	}
@@ -1418,6 +1443,8 @@ func callTypeLabel(c protocol.UsageCallType) string {
 		return "上下文压缩"
 	case protocol.CallTypeMemoryEmbedding:
 		return "向量检索"
+	case protocol.CallTypeScheduledRun:
+		return "定时任务"
 	default:
 		return string(c)
 	}

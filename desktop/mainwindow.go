@@ -24,6 +24,12 @@ func renderRootView(sh *ShellUI) {
 		}
 	})
 
+	// Mirror ActiveRoute into thread-safe atomic snapshot for background OS notification focus checks.
+	sh.SetCachedRoute(sh.ActiveRoute.Peek())
+	ui.Watch(sh.ActiveRoute.Get, func(route, _ string) {
+		sh.SetCachedRoute(route)
+	})
+
 	// Reset route and transient overlays whenever leaving GateReady (logout or account_revoked).
 	gateInit := false
 	ui.Watch(sh.App.Gate.Get, func(g, _ model.AuthGate) {

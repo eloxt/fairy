@@ -102,6 +102,7 @@ type Client struct {
 
 	mu            sync.RWMutex
 	baseURL       string
+	timezone      string
 	accessToken   string
 	accessExpires time.Time
 	onAuthRevoked func(code protocol.ErrorCode, message string)
@@ -135,7 +136,28 @@ func NewClient(baseURL, deviceID string, secrets SecretStore, httpClient *http.C
 		secrets:      secrets,
 		deviceID:     deviceID,
 		baseURL:      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		timezone:     DetectLocalTimezone(),
 	}
+}
+
+func (c *Client) SetTimezone(tz string) {
+	norm, ok := NormalizeIANATimezone(tz)
+	if !ok {
+		return
+	}
+	c.mu.Lock()
+	c.timezone = norm
+	c.mu.Unlock()
+}
+
+func (c *Client) Timezone() string {
+	c.mu.RLock()
+	tz := c.timezone
+	c.mu.RUnlock()
+	if tz == "" {
+		return DetectLocalTimezone()
+	}
+	return tz
 }
 
 func (c *Client) SetBaseURL(raw string) {
@@ -263,6 +285,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, auth
 		}
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if tz := c.Timezone(); tz != "" {
+			req.Header.Set(protocol.HeaderFairyTimezone, tz)
 		}
 		resp, err := c.httpClient.Do(req)
 		if err != nil {

@@ -32,12 +32,16 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		s.mu.Lock()
 		s.clearAttachmentCachesLocked()
 		s.clearConnectionsCacheLocked()
+		s.clearSchedulesCacheLocked()
 		s.mu.Unlock()
 		s.removeAttachmentDiskCache(prevUserID, "")
 		s.bumpAttachmentThumbVersion()
 		s.dispatch(func() {
 			s.ConnectionsOverview.Set(nil)
 			s.ApprovalBusyIDs.Set(map[string]bool{})
+			s.HighlightedApprovalID.Set("")
+			s.Schedules.Set(protocol.ListSchedulesResponse{})
+			s.SchedulesError.Set("")
 			s.AdminOAuthApps.Set(nil)
 			s.AdminMCPServers.Set(nil)
 			s.AdminPersonalMCPPolicy.Set(nil)
@@ -107,6 +111,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
 	_, _ = s.LoadConnectionsOverview(ctx)
+	_, _ = s.LoadSchedules(ctx)
 	if selectedID != "" {
 		_ = s.SelectBot(ctx, selectedID)
 	}
@@ -259,6 +264,16 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 		var ap protocol.ToolApprovalDTO
 		if json.Unmarshal(raw, &ap) == nil && ap.ID != "" {
 			s.UpsertApprovalLocal(ap.BotID, ap.MessageID, ap)
+		}
+
+	case protocol.SyncEntitySchedule:
+		if evt.Op == protocol.SyncOpDelete {
+			s.RemoveScheduleLocal(evt.EntityID)
+			return
+		}
+		var sc protocol.ScheduleDTO
+		if json.Unmarshal(raw, &sc) == nil && sc.ID != "" {
+			s.UpsertScheduleLocal(sc)
 		}
 	}
 }
@@ -514,6 +529,38 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		var data protocol.ApprovalUpdatedEventData
 		if json.Unmarshal(rawData, &data) == nil && data.Approval.ID != "" {
 			s.UpsertApprovalLocal(data.BotID, data.MessageID, data.Approval)
+		}
+
+	case protocol.UserEventScheduleUpdated:
+		var data protocol.ScheduleUpdatedEventData
+		if json.Unmarshal(rawData, &data) == nil {
+			if data.Deleted || (data.Schedule != nil && data.Schedule.Status == protocol.ScheduleStatusDeleted) {
+				s.RemoveScheduleLocal(data.ScheduleID)
+			} else if data.Schedule != nil && data.Schedule.ID != "" {
+				s.UpsertScheduleLocal(*data.Schedule)
+			} else {
+				s.mu.RLock()
+				bgCtx := s.bgCtx
+				s.mu.RUnlock()
+				go func() {
+					_, _ = s.LoadSchedules(bgCtx)
+				}()
+			}
+		}
+
+	case protocol.UserEventScheduleTriggered:
+		var data protocol.ScheduleTriggeredEventData
+		if json.Unmarshal(rawData, &data) == nil && data.BotID != "" {
+			if data.BotName == "" {
+				if b := s.findBot(data.BotID); b != nil {
+					data.BotName = b.Name
+				}
+			}
+			if s.OnScheduleTriggeredNotify != nil {
+				s.OnScheduleTriggeredNotify(data)
+			} else if s.OnRunFinishedNotify != nil {
+				s.OnRunFinishedNotify(data.BotID, data.BotName, data.Preview)
+			}
 		}
 	}
 }

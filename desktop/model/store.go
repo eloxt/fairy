@@ -298,6 +298,16 @@ func (s *LocalStore) migrate() error {
 			updated_at INTEGER NOT NULL,
 			PRIMARY KEY (user_id, bot_id)
 		);`,
+		`CREATE TABLE IF NOT EXISTS cached_schedules (
+			user_id TEXT NOT NULL,
+			schedule_id TEXT NOT NULL,
+			bot_id TEXT NOT NULL,
+			status TEXT NOT NULL,
+			payload TEXT NOT NULL,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, schedule_id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_cached_schedules_user_bot ON cached_schedules (user_id, bot_id, status);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -920,6 +930,9 @@ func (s *LocalStore) DeleteBot(userID, botID string) error {
 	if _, err := tx.Exec(`DELETE FROM cached_bot_connectors WHERE user_id = ? AND bot_id = ?`, userID, botID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM cached_schedules WHERE user_id = ? AND bot_id = ?`, userID, botID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -1297,6 +1310,110 @@ func (s *LocalStore) LoadBotConnectors(userID, botID string) ([]protocol.BotConn
 	return items, nil
 }
 
+func (s *LocalStore) ReplaceSchedules(userID string, resp protocol.ListSchedulesResponse) error {
+	if strings.TrimSpace(userID) == "" {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM cached_schedules WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Unix()
+	insertList := func(items []protocol.ScheduleDTO) error {
+		for _, sc := range items {
+			if sc.Status == protocol.ScheduleStatusDeleted || strings.TrimSpace(sc.ID) == "" {
+				continue
+			}
+			raw, err := json.Marshal(sc)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(
+				`INSERT INTO cached_schedules(user_id, schedule_id, bot_id, status, payload, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(user_id, schedule_id) DO UPDATE SET bot_id=excluded.bot_id, status=excluded.status, payload=excluded.payload, updated_at=excluded.updated_at`,
+				userID, sc.ID, sc.BotID, string(sc.Status), string(raw), now,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := insertList(resp.Active); err != nil {
+		return err
+	}
+	if err := insertList(resp.Paused); err != nil {
+		return err
+	}
+	if err := insertList(resp.Completed); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *LocalStore) UpsertSchedule(userID string, sc protocol.ScheduleDTO) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(sc.ID) == "" {
+		return nil
+	}
+	if sc.Status == protocol.ScheduleStatusDeleted {
+		return s.DeleteSchedule(userID, sc.ID)
+	}
+	raw, err := json.Marshal(sc)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO cached_schedules(user_id, schedule_id, bot_id, status, payload, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id, schedule_id) DO UPDATE SET bot_id=excluded.bot_id, status=excluded.status, payload=excluded.payload, updated_at=excluded.updated_at`,
+		userID, sc.ID, sc.BotID, string(sc.Status), string(raw), time.Now().UTC().Unix(),
+	)
+	return err
+}
+
+func (s *LocalStore) DeleteSchedule(userID, scheduleID string) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(scheduleID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM cached_schedules WHERE user_id = ? AND schedule_id = ?`, userID, scheduleID)
+	return err
+}
+
+func (s *LocalStore) ListSchedules(userID string) (protocol.ListSchedulesResponse, error) {
+	if strings.TrimSpace(userID) == "" {
+		return protocol.ListSchedulesResponse{}, nil
+	}
+	rows, err := s.db.Query(`SELECT payload FROM cached_schedules WHERE user_id = ?`, userID)
+	if err != nil {
+		return protocol.ListSchedulesResponse{}, err
+	}
+	defer rows.Close()
+	resp := protocol.ListSchedulesResponse{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return protocol.ListSchedulesResponse{}, err
+		}
+		var sc protocol.ScheduleDTO
+		if json.Unmarshal([]byte(raw), &sc) == nil && sc.ID != "" {
+			switch sc.Status {
+			case protocol.ScheduleStatusActive:
+				resp.Active = append(resp.Active, sc)
+			case protocol.ScheduleStatusPaused:
+				resp.Paused = append(resp.Paused, sc)
+			case protocol.ScheduleStatusCompleted:
+				resp.Completed = append(resp.Completed, sc)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return protocol.ListSchedulesResponse{}, err
+	}
+	return normalizeSchedulesResponse(resp), nil
+}
+
 // ClearUserData wipes cached data for a specific user (e.g. on account revocation/disable).
 func (s *LocalStore) ClearUserData(userID string) error {
 	if strings.TrimSpace(userID) == "" {
@@ -1307,7 +1424,7 @@ func (s *LocalStore) ClearUserData(userID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "cached_connections", "cached_bot_connectors", "sync_cursors", "drafts"} {
+	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "cached_connections", "cached_bot_connectors", "cached_schedules", "sync_cursors", "drafts"} {
 		if _, err := tx.Exec(`DELETE FROM `+tbl+` WHERE user_id = ?`, userID); err != nil {
 			return err
 		}

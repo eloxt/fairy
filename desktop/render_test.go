@@ -443,7 +443,7 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 
 	// Switch SelectedBotID to bot-go -> chat area & inspector switch reactively!
 	sh.App.SelectedBotID.Set("bot-go")
-	sh.InspectorTab.Set(1)
+	sh.InspectorTab.Set(InspectorTabConfig)
 	tt.Frame()
 	if !tt.HasText("Go 架构师") || !tt.HasText("删除助手") {
 		t.Fatalf("expected chat & inspector switched to Go 架构师, texts=%v", tt.Texts())

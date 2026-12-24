@@ -67,7 +67,7 @@ func collapsedApprovalFieldPreview(val string) string {
 
 // renderToolApprovalsList renders all inline write-operation confirmation cards attached to an
 // assistant message (shared between Main Window and Standalone Single-Bot Window).
-func renderToolApprovalsList(sh *ShellUI, approvalsMemo *ui.Memo[[]protocol.ToolApprovalDTO]) {
+func renderToolApprovalsList(sh *ShellUI, approvalsMemo *ui.Memo[[]protocol.ToolApprovalDTO], highlightedApprovalID *ui.Signal[string]) {
 	ui.Dynamic(func() {
 		items := approvalsMemo.Get()
 		if len(items) == 0 {
@@ -75,13 +75,13 @@ func renderToolApprovalsList(sh *ShellUI, approvalsMemo *ui.Memo[[]protocol.Tool
 		}
 		ui.Column().Style(s.Width(s.Fill), s.MaxWidth(440), s.Gap(8)).Children(func() {
 			for _, item := range items {
-				renderToolApprovalCard(sh, item)
+				renderToolApprovalCard(sh, item, highlightedApprovalID)
 			}
 		})
 	})
 }
 
-func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO) {
+func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highlightedApprovalID *ui.Signal[string]) {
 	desaturated := ap.Status == protocol.ToolApprovalCanceled || ap.Status == protocol.ToolApprovalExpired
 	isDestructive := ap.RiskLevel == protocol.ToolApprovalRiskDestructive
 
@@ -95,8 +95,12 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO) {
 		s.MaxWidth(440),
 		s.Radius(14),
 		s.Background(insetGroupBgColor()),
-		s.BorderWidth(1),
-		s.BorderColor(borderCol),
+		s.Dynamic(func() s.Attr {
+			if highlightedApprovalID != nil && highlightedApprovalID.Get() == ap.ID {
+				return s.Of(s.BorderWidth(2), s.BorderColor(s.Palette.Accent))
+			}
+			return s.Of(s.BorderWidth(1), s.BorderColor(borderCol))
+		}),
 		s.Padding(14, 16),
 		s.Gap(10),
 		ui.Animate(&ui.Transition{Opacity: true, Colors: true, Animation: animHover150}),
@@ -210,6 +214,9 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO) {
 				return sh.App.OfflineMode.Get() || sh.App.ApprovalBusyIDs.Get()[ap.ID]
 			}
 			onApprove := func() {
+				if sh != nil && sh.App != nil {
+					sh.App.ClearHighlightedApproval()
+				}
 				snap := ap
 				go func() {
 					_, err := sh.App.ApproveToolApproval(context.Background(), snap)
@@ -221,6 +228,9 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO) {
 				}()
 			}
 			onCancel := func() {
+				if sh != nil && sh.App != nil {
+					sh.App.ClearHighlightedApproval()
+				}
 				snap := ap
 				go func() {
 					_, err := sh.App.CancelToolApproval(context.Background(), snap)

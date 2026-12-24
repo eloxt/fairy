@@ -220,6 +220,9 @@ func main() {
 	appState.OnRunFinishedNotify = func(botID, botName, preview string) {
 		desktopShell.NotifyRunFinishedIfUnfocused(botID, botName, preview)
 	}
+	appState.OnScheduleTriggeredNotify = func(ev protocol.ScheduleTriggeredEventData) {
+		desktopShell.NotifyScheduleTriggered(ev)
+	}
 
 	var uiCtx *ui.Context
 	appState.OnToast = func(title, desc, kind string) {

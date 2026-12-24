@@ -1,0 +1,721 @@
+package model
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+// --- V2.3 Client Methods: Schedules & System Settings ---
+
+func (c *Client) ListSchedules(ctx context.Context, botID string, includeCompleted bool) (protocol.ListSchedulesResponse, error) {
+	q := url.Values{}
+	if strings.TrimSpace(botID) != "" {
+		q.Set("bot_id", strings.TrimSpace(botID))
+	}
+	if includeCompleted {
+		q.Set("include_completed", "true")
+	} else {
+		q.Set("include_completed", "false")
+	}
+	path := "/v1/schedules"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out protocol.ListSchedulesResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &out)
+	return normalizeSchedulesResponse(out), err
+}
+
+func (c *Client) CreateSchedule(ctx context.Context, req protocol.CreateScheduleRequest) (protocol.ScheduleDTO, error) {
+	if strings.TrimSpace(req.Timezone) == "" {
+		req.Timezone = c.Timezone()
+	}
+	var out protocol.ScheduleDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/schedules", req, true, &out)
+	return out, err
+}
+
+func (c *Client) UpdateSchedule(ctx context.Context, scheduleID string, req protocol.UpdateScheduleRequest) (protocol.ScheduleDTO, error) {
+	var out protocol.ScheduleDTO
+	path := "/v1/schedules/" + url.PathEscape(strings.TrimSpace(scheduleID))
+	err := c.doJSON(ctx, http.MethodPatch, path, req, true, &out)
+	return out, err
+}
+
+func (c *Client) DeleteSchedule(ctx context.Context, scheduleID string) error {
+	path := "/v1/schedules/" + url.PathEscape(strings.TrimSpace(scheduleID))
+	return c.doJSON(ctx, http.MethodDelete, path, nil, true, nil)
+}
+
+func (c *Client) AdminGetSystemSettings(ctx context.Context) (protocol.SystemSettingsDTO, error) {
+	var out protocol.SystemSettingsDTO
+	err := c.doJSON(ctx, http.MethodGet, "/v1/admin/system-settings", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminUpdateSystemSettings(ctx context.Context, req protocol.UpdateSystemSettingsRequest) (protocol.SystemSettingsDTO, error) {
+	var out protocol.SystemSettingsDTO
+	err := c.doJSON(ctx, http.MethodPut, "/v1/admin/system-settings", req, true, &out)
+	return out, err
+}
+
+// --- Schedule State Helpers ---
+
+func normalizeSchedulesResponse(resp protocol.ListSchedulesResponse) protocol.ListSchedulesResponse {
+	out := protocol.ListSchedulesResponse{
+		Active:    append([]protocol.ScheduleDTO{}, resp.Active...),
+		Paused:    append([]protocol.ScheduleDTO{}, resp.Paused...),
+		Completed: append([]protocol.ScheduleDTO{}, resp.Completed...),
+	}
+	sortSchedulesActivePaused(out.Active)
+	sortSchedulesActivePaused(out.Paused)
+	sortSchedulesCompleted(out.Completed)
+	return out
+}
+
+func cloneScheduleDTO(sc protocol.ScheduleDTO) protocol.ScheduleDTO {
+	cp := sc
+	if sc.RunAt != nil {
+		t := *sc.RunAt
+		cp.RunAt = &t
+	}
+	if sc.NextRunAt != nil {
+		t := *sc.NextRunAt
+		cp.NextRunAt = &t
+	}
+	if sc.LastRunAt != nil {
+		t := *sc.LastRunAt
+		cp.LastRunAt = &t
+	}
+	if sc.DayOfMonth != nil {
+		d := *sc.DayOfMonth
+		cp.DayOfMonth = &d
+	}
+	if len(sc.Weekdays) > 0 {
+		cp.Weekdays = append([]int(nil), sc.Weekdays...)
+	}
+	return cp
+}
+
+func cloneSchedulesResponse(resp protocol.ListSchedulesResponse) protocol.ListSchedulesResponse {
+	out := protocol.ListSchedulesResponse{
+		Active:    make([]protocol.ScheduleDTO, len(resp.Active)),
+		Paused:    make([]protocol.ScheduleDTO, len(resp.Paused)),
+		Completed: make([]protocol.ScheduleDTO, len(resp.Completed)),
+	}
+	for i, s := range resp.Active {
+		out.Active[i] = cloneScheduleDTO(s)
+	}
+	for i, s := range resp.Paused {
+		out.Paused[i] = cloneScheduleDTO(s)
+	}
+	for i, s := range resp.Completed {
+		out.Completed[i] = cloneScheduleDTO(s)
+	}
+	return out
+}
+
+func sortSchedulesActivePaused(items []protocol.ScheduleDTO) {
+	sort.SliceStable(items, func(i, j int) bool {
+		ni, nj := items[i].NextRunAt, items[j].NextRunAt
+		if ni != nil && nj != nil && !ni.Equal(*nj) {
+			return ni.Before(*nj)
+		}
+		if (ni != nil) != (nj != nil) {
+			return ni != nil
+		}
+		if !items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].CreatedAt.After(items[j].CreatedAt)
+		}
+		return items[i].ID < items[j].ID
+	})
+}
+
+func sortSchedulesCompleted(items []protocol.ScheduleDTO) {
+	sort.SliceStable(items, func(i, j int) bool {
+		ti := items[i].UpdatedAt
+		if items[i].LastRunAt != nil {
+			ti = *items[i].LastRunAt
+		}
+		tj := items[j].UpdatedAt
+		if items[j].LastRunAt != nil {
+			tj = *items[j].LastRunAt
+		}
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return items[i].ID < items[j].ID
+	})
+}
+
+func (s *AppState) LocalTimezone() string {
+	if s == nil {
+		return DetectLocalTimezone()
+	}
+	if s.Client != nil {
+		if tz := s.Client.Timezone(); tz != "" {
+			return tz
+		}
+	}
+	return DetectLocalTimezone()
+}
+
+func (s *AppState) SetLocalTimezone(tz string) {
+	if s == nil || s.Client == nil {
+		return
+	}
+	s.Client.SetTimezone(tz)
+}
+
+func (s *AppState) clearSchedulesCacheLocked() {
+	s.cachedSchedules = protocol.ListSchedulesResponse{}
+	s.schedCacheGen++
+}
+
+func (s *AppState) currentSchedCacheGen() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.schedCacheGen
+}
+
+// CachedSchedules returns a safe copy of the user's cached schedules.
+func (s *AppState) CachedSchedules() protocol.ListSchedulesResponse {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneSchedulesResponse(s.cachedSchedules)
+}
+
+// SetSchedules updates both the thread-safe schedules cache and reactive Schedules signal.
+func (s *AppState) SetSchedules(resp protocol.ListSchedulesResponse) {
+	s.mu.Lock()
+	cp := cloneSchedulesResponse(resp)
+	for i := range cp.Active {
+		s.enrichScheduleBotMetaLocked(&cp.Active[i])
+	}
+	for i := range cp.Paused {
+		s.enrichScheduleBotMetaLocked(&cp.Paused[i])
+	}
+	for i := range cp.Completed {
+		s.enrichScheduleBotMetaLocked(&cp.Completed[i])
+	}
+	norm := normalizeSchedulesResponse(cp)
+	s.cachedSchedules = cloneSchedulesResponse(norm)
+	s.mu.Unlock()
+	snap := cloneSchedulesResponse(norm)
+	s.dispatch(func() {
+		s.Schedules.Set(snap)
+	})
+}
+
+// enrichScheduleBotMetaLocked fills BotName / BotAvatarIcon / BotAvatarColor from cachedBots when absent.
+func (s *AppState) enrichScheduleBotMetaLocked(sc *protocol.ScheduleDTO) {
+	if sc == nil || sc.BotID == "" {
+		return
+	}
+	for _, b := range s.cachedBots {
+		if b.ID == sc.BotID {
+			if strings.TrimSpace(sc.BotName) == "" {
+				sc.BotName = b.Name
+			}
+			if strings.TrimSpace(sc.BotAvatarIcon) == "" {
+				sc.BotAvatarIcon = protocol.NormalizeBotAvatarIcon(b.AvatarIcon)
+			}
+			if strings.TrimSpace(sc.BotAvatarColor) == "" {
+				sc.BotAvatarColor = protocol.NormalizeBotAvatarColor(b.AvatarColor)
+			}
+			return
+		}
+	}
+}
+
+// LoadSchedules fetches all schedules (active, paused, completed) for the current user
+// so switching between "当前助手" and "全部助手" in the Inspector is instantaneous (0ms).
+func (s *AppState) LoadSchedules(ctx context.Context) (protocol.ListSchedulesResponse, error) {
+	uid := s.currentUserID()
+	gen := s.currentSchedCacheGen()
+	if uid == "" || s.Client == nil {
+		return protocol.ListSchedulesResponse{}, nil
+	}
+
+	s.dispatch(func() {
+		s.SchedulesLoading.Set(true)
+	})
+	resp, err := s.Client.ListSchedules(ctx, "", true)
+	if err != nil {
+		s.dispatch(func() {
+			s.SchedulesLoading.Set(false)
+			s.SchedulesError.Set(err.Error())
+		})
+		return protocol.ListSchedulesResponse{}, err
+	}
+
+	// Guard against stale response after logout / account switch.
+	if s.currentUserID() != uid || s.currentSchedCacheGen() != gen {
+		s.dispatch(func() {
+			s.SchedulesLoading.Set(false)
+		})
+		return protocol.ListSchedulesResponse{}, nil
+	}
+
+	s.mu.Lock()
+	for i := range resp.Active {
+		s.enrichScheduleBotMetaLocked(&resp.Active[i])
+	}
+	for i := range resp.Paused {
+		s.enrichScheduleBotMetaLocked(&resp.Paused[i])
+	}
+	for i := range resp.Completed {
+		s.enrichScheduleBotMetaLocked(&resp.Completed[i])
+	}
+	norm := normalizeSchedulesResponse(resp)
+	s.cachedSchedules = cloneSchedulesResponse(norm)
+	s.mu.Unlock()
+
+	if s.Store != nil {
+		_ = s.Store.ReplaceSchedules(uid, norm)
+	}
+	snap := cloneSchedulesResponse(norm)
+	s.dispatch(func() {
+		s.Schedules.Set(snap)
+		s.SchedulesLoading.Set(false)
+		s.SchedulesError.Set("")
+	})
+	return snap, nil
+}
+
+func (s *AppState) CreateSchedule(ctx context.Context, req protocol.CreateScheduleRequest) (protocol.ScheduleDTO, error) {
+	if strings.TrimSpace(req.Timezone) == "" {
+		req.Timezone = s.LocalTimezone()
+	}
+	created, err := s.Client.CreateSchedule(ctx, req)
+	if err != nil {
+		return protocol.ScheduleDTO{}, err
+	}
+	s.UpsertScheduleLocal(created)
+	return created, nil
+}
+
+func (s *AppState) UpdateSchedule(ctx context.Context, scheduleID string, req protocol.UpdateScheduleRequest) (protocol.ScheduleDTO, error) {
+	updated, err := s.Client.UpdateSchedule(ctx, scheduleID, req)
+	if err != nil {
+		return protocol.ScheduleDTO{}, err
+	}
+	s.UpsertScheduleLocal(updated)
+	return updated, nil
+}
+
+func (s *AppState) ToggleScheduleEnabled(ctx context.Context, sc protocol.ScheduleDTO, enabled bool) (protocol.ScheduleDTO, error) {
+	nextStatus := protocol.ScheduleStatusPaused
+	if enabled {
+		nextStatus = protocol.ScheduleStatusActive
+	}
+	return s.UpdateSchedule(ctx, sc.ID, protocol.UpdateScheduleRequest{
+		Status: &nextStatus,
+	})
+}
+
+func (s *AppState) DeleteSchedule(ctx context.Context, scheduleID string) error {
+	if err := s.Client.DeleteSchedule(ctx, scheduleID); err != nil {
+		return err
+	}
+	s.RemoveScheduleLocal(scheduleID)
+	return nil
+}
+
+// UpsertScheduleLocal merges a schedule create/update/SSE event into memory cache, SQLite, and reactive UI signal.
+func (s *AppState) UpsertScheduleLocal(sc protocol.ScheduleDTO) {
+	if strings.TrimSpace(sc.ID) == "" {
+		return
+	}
+	if sc.Status == protocol.ScheduleStatusDeleted {
+		s.RemoveScheduleLocal(sc.ID)
+		return
+	}
+	uid := s.currentUserID()
+	if uid != "" && sc.UserID != "" && sc.UserID != uid {
+		return
+	}
+
+	s.mu.Lock()
+	if s.deletedBots[sc.BotID] {
+		s.mu.Unlock()
+		return
+	}
+	cp := cloneScheduleDTO(sc)
+	s.enrichScheduleBotMetaLocked(&cp)
+
+	filterOut := func(list []protocol.ScheduleDTO, id string) []protocol.ScheduleDTO {
+		out := make([]protocol.ScheduleDTO, 0, len(list))
+		for _, item := range list {
+			if item.ID != id {
+				out = append(out, item)
+			}
+		}
+		return out
+	}
+
+	next := protocol.ListSchedulesResponse{
+		Active:    filterOut(s.cachedSchedules.Active, cp.ID),
+		Paused:    filterOut(s.cachedSchedules.Paused, cp.ID),
+		Completed: filterOut(s.cachedSchedules.Completed, cp.ID),
+	}
+	switch cp.Status {
+	case protocol.ScheduleStatusActive:
+		next.Active = append(next.Active, cp)
+	case protocol.ScheduleStatusPaused:
+		next.Paused = append(next.Paused, cp)
+	case protocol.ScheduleStatusCompleted:
+		next.Completed = append(next.Completed, cp)
+	}
+	next = normalizeSchedulesResponse(next)
+	s.cachedSchedules = cloneSchedulesResponse(next)
+	s.mu.Unlock()
+
+	if uid != "" && s.Store != nil {
+		_ = s.Store.UpsertSchedule(uid, cp)
+	}
+	snap := cloneSchedulesResponse(next)
+	s.dispatch(func() {
+		s.Schedules.Set(snap)
+	})
+}
+
+// RemoveScheduleLocal deletes a schedule from memory cache, SQLite, and reactive UI signal.
+func (s *AppState) RemoveScheduleLocal(scheduleID string) {
+	id := strings.TrimSpace(scheduleID)
+	if id == "" {
+		return
+	}
+	uid := s.currentUserID()
+
+	s.mu.Lock()
+	filterOut := func(list []protocol.ScheduleDTO) []protocol.ScheduleDTO {
+		out := make([]protocol.ScheduleDTO, 0, len(list))
+		for _, item := range list {
+			if item.ID != id {
+				out = append(out, item)
+			}
+		}
+		return out
+	}
+	next := protocol.ListSchedulesResponse{
+		Active:    filterOut(s.cachedSchedules.Active),
+		Paused:    filterOut(s.cachedSchedules.Paused),
+		Completed: filterOut(s.cachedSchedules.Completed),
+	}
+	s.cachedSchedules = cloneSchedulesResponse(next)
+	s.mu.Unlock()
+
+	if uid != "" && s.Store != nil {
+		_ = s.Store.DeleteSchedule(uid, id)
+	}
+	snap := cloneSchedulesResponse(next)
+	s.dispatch(func() {
+		s.Schedules.Set(snap)
+	})
+}
+
+func (s *AppState) removeBotSchedulesLocked(botID string) protocol.ListSchedulesResponse {
+	filterOut := func(list []protocol.ScheduleDTO) []protocol.ScheduleDTO {
+		out := make([]protocol.ScheduleDTO, 0, len(list))
+		for _, item := range list {
+			if item.BotID != botID {
+				out = append(out, item)
+			}
+		}
+		return out
+	}
+	next := protocol.ListSchedulesResponse{
+		Active:    filterOut(s.cachedSchedules.Active),
+		Paused:    filterOut(s.cachedSchedules.Paused),
+		Completed: filterOut(s.cachedSchedules.Completed),
+	}
+	s.cachedSchedules = cloneSchedulesResponse(next)
+	return cloneSchedulesResponse(next)
+}
+
+// SetHighlightedApproval marks an approval card as the active notification-click target
+// for both the main window and any standalone window viewing botID, and highlights its message seq if cached.
+func (s *AppState) SetHighlightedApproval(botID, approvalID string) {
+	bid := strings.TrimSpace(botID)
+	aid := strings.TrimSpace(approvalID)
+	if aid == "" {
+		return
+	}
+
+	var matchedSeq int64
+	s.mu.RLock()
+	bs := s.botStates[bid]
+	for _, m := range s.cachedBotMessages[bid] {
+		for _, ap := range m.Approvals {
+			if ap.ID == aid {
+				matchedSeq = m.Seq
+				break
+			}
+		}
+		if matchedSeq > 0 {
+			break
+		}
+	}
+	if matchedSeq == 0 && s.cachedMessagesBotID == bid {
+		for _, m := range s.cachedMessages {
+			for _, ap := range m.Approvals {
+				if ap.ID == aid {
+					matchedSeq = m.Seq
+					break
+				}
+			}
+			if matchedSeq > 0 {
+				break
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	s.dispatch(func() {
+		s.HighlightedApprovalID.Set(aid)
+		if bs != nil && bs.HighlightedApprovalID != nil {
+			bs.HighlightedApprovalID.Set(aid)
+		}
+		if matchedSeq > 0 {
+			if bs != nil && bs.HighlightedSeq != nil {
+				bs.HighlightedSeq.Set(matchedSeq)
+			}
+			if s.SelectedBotID.Peek() == bid {
+				s.HighlightedSeq.Set(matchedSeq)
+			}
+		}
+	})
+}
+
+// ClearHighlightedApproval clears the active approval highlight across windows.
+func (s *AppState) ClearHighlightedApproval() {
+	s.mu.RLock()
+	states := make([]*BotChatState, 0, len(s.botStates))
+	for _, bs := range s.botStates {
+		states = append(states, bs)
+	}
+	s.mu.RUnlock()
+	s.dispatch(func() {
+		s.HighlightedApprovalID.Set("")
+		for _, bs := range states {
+			if bs != nil && bs.HighlightedApprovalID != nil {
+				bs.HighlightedApprovalID.Set("")
+			}
+		}
+	})
+}
+
+// --- Zero-Cron Human-Readable Schedule Formatting & Preview Helpers ---
+
+var weekdayShortZH = map[int]string{
+	1: "周一",
+	2: "周二",
+	3: "周三",
+	4: "周四",
+	5: "周五",
+	6: "周六",
+	7: "周日",
+}
+
+// ScheduleFrequencySummary formats a schedule's recurrence in pure natural Chinese (ZERO Cron syntax).
+func ScheduleFrequencySummary(sc protocol.ScheduleDTO) string {
+	loc := LoadLocationOrLocal(sc.Timezone)
+	hhmm := strings.TrimSpace(sc.TimeOfDay)
+
+	switch sc.Kind {
+	case protocol.ScheduleKindOnce:
+		if sc.RunAt != nil && !sc.RunAt.IsZero() {
+			local := sc.RunAt.In(loc)
+			return "一次性 · " + local.Format("2006-01-02 15:04")
+		}
+		if hhmm != "" {
+			return "一次性 · " + hhmm
+		}
+		return "一次性提醒"
+	case protocol.ScheduleKindDaily:
+		return strings.TrimSpace("每天 " + hhmm)
+	case protocol.ScheduleKindWeekdays:
+		return strings.TrimSpace("工作日 " + hhmm)
+	case protocol.ScheduleKindWeekly:
+		days := append([]int(nil), sc.Weekdays...)
+		sort.Ints(days)
+		labels := make([]string, 0, len(days))
+		for _, d := range days {
+			if l, ok := weekdayShortZH[d]; ok {
+				labels = append(labels, l)
+			}
+		}
+		if len(labels) == 0 {
+			return strings.TrimSpace("每周 " + hhmm)
+		}
+		return strings.TrimSpace("每" + strings.Join(labels, "、") + " " + hhmm)
+	case protocol.ScheduleKindMonthly:
+		if sc.LastDayOfMonth {
+			return strings.TrimSpace("每月月末 " + hhmm)
+		}
+		if sc.DayOfMonth != nil && *sc.DayOfMonth >= 1 && *sc.DayOfMonth <= 31 {
+			return strings.TrimSpace(fmt.Sprintf("每月 %d 日 %s", *sc.DayOfMonth, hhmm))
+		}
+		return strings.TrimSpace("每月 " + hhmm)
+	default:
+		return hhmm
+	}
+}
+
+// FormatLocalTriggerTime formats a trigger timestamp relative to now in natural Chinese (e.g. "今天 08:30", "明天 08:30", "04-12 09:30").
+func FormatLocalTriggerTime(t time.Time, loc *time.Location, now time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	lt := t.In(loc)
+	ln := now.In(loc)
+	if lt.Year() == ln.Year() && lt.YearDay() == ln.YearDay() {
+		return "今天 " + lt.Format("15:04")
+	}
+	tomorrow := ln.AddDate(0, 0, 1)
+	if lt.Year() == tomorrow.Year() && lt.YearDay() == tomorrow.YearDay() {
+		return "明天 " + lt.Format("15:04")
+	}
+	yesterday := ln.AddDate(0, 0, -1)
+	if lt.Year() == yesterday.Year() && lt.YearDay() == yesterday.YearDay() {
+		return "昨天 " + lt.Format("15:04")
+	}
+	if lt.Year() == ln.Year() {
+		return lt.Format("01-02 15:04")
+	}
+	return lt.Format("2006-01-02 15:04")
+}
+
+// ParseHHMM validates a 24-hour "HH:MM" string.
+func ParseHHMM(raw string) (hour, minute int, err error) {
+	trimmed := strings.TrimSpace(raw)
+	parts := strings.Split(trimmed, ":")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("请按 HH:MM 格式填写时间（例如 08:30）")
+	}
+	h, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || h < 0 || h > 23 {
+		return 0, 0, fmt.Errorf("小时需在 00 到 23 之间")
+	}
+	m, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil || m < 0 || m > 59 {
+		return 0, 0, fmt.Errorf("分钟需在 00 到 59 之间")
+	}
+	return h, m, nil
+}
+
+// ComputeScheduleNextRunPreview computes the first/next local trigger time for the UI create/edit modal preview.
+func ComputeScheduleNextRunPreview(
+	kind protocol.ScheduleKind,
+	dateStr string,
+	timeOfDay string,
+	weekdays []int,
+	dayOfMonth int,
+	lastDayOfMonth bool,
+	tzName string,
+	now time.Time,
+) (time.Time, error) {
+	loc := LoadLocationOrLocal(tzName)
+	nowLocal := now.In(loc)
+	hour, minute, err := ParseHHMM(timeOfDay)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	switch kind {
+	case protocol.ScheduleKindOnce:
+		dStr := strings.TrimSpace(dateStr)
+		parsedDate, err := time.ParseInLocation("2006-01-02", dStr, loc)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("请按 YYYY-MM-DD 格式填写日期（例如 2026-12-31）")
+		}
+		target := time.Date(parsedDate.Year(), parsedDate.Month(), parsedDate.Day(), hour, minute, 0, 0, loc)
+		if !target.After(nowLocal) {
+			return time.Time{}, fmt.Errorf("一次性提醒时间需晚于当前时间")
+		}
+		return target, nil
+
+	case protocol.ScheduleKindDaily:
+		cand := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), hour, minute, 0, 0, loc)
+		if !cand.After(nowLocal) {
+			cand = cand.AddDate(0, 0, 1)
+		}
+		return cand, nil
+
+	case protocol.ScheduleKindWeekdays:
+		for offset := 0; offset <= 7; offset++ {
+			day := nowLocal.AddDate(0, 0, offset)
+			wd := day.Weekday()
+			if wd == time.Saturday || wd == time.Sunday {
+				continue
+			}
+			cand := time.Date(day.Year(), day.Month(), day.Day(), hour, minute, 0, 0, loc)
+			if cand.After(nowLocal) {
+				return cand, nil
+			}
+		}
+		return time.Time{}, fmt.Errorf("无法计算下次工作日触发时间")
+
+	case protocol.ScheduleKindWeekly:
+		if len(weekdays) == 0 {
+			return time.Time{}, fmt.Errorf("请至少选择一个星期")
+		}
+		allowed := make(map[int]bool, len(weekdays))
+		for _, d := range weekdays {
+			if d >= 1 && d <= 7 {
+				allowed[d] = true
+			}
+		}
+		if len(allowed) == 0 {
+			return time.Time{}, fmt.Errorf("请至少选择一个星期")
+		}
+		for offset := 0; offset <= 7; offset++ {
+			day := nowLocal.AddDate(0, 0, offset)
+			iso := int(day.Weekday())
+			if iso == 0 {
+				iso = 7
+			}
+			if !allowed[iso] {
+				continue
+			}
+			cand := time.Date(day.Year(), day.Month(), day.Day(), hour, minute, 0, 0, loc)
+			if cand.After(nowLocal) {
+				return cand, nil
+			}
+		}
+		return time.Time{}, fmt.Errorf("无法计算下次每周触发时间")
+
+	case protocol.ScheduleKindMonthly:
+		if !lastDayOfMonth && (dayOfMonth < 1 || dayOfMonth > 31) {
+			return time.Time{}, fmt.Errorf("每月日期需在 1 到 31 日之间，或选择月末最后一天")
+		}
+		for monthOffset := 0; monthOffset <= 12; monthOffset++ {
+			firstOfMonth := time.Date(nowLocal.Year(), nowLocal.Month()+time.Month(monthOffset), 1, 0, 0, 0, 0, loc)
+			lastDay := firstOfMonth.AddDate(0, 1, -1).Day()
+			targetDay := dayOfMonth
+			if lastDayOfMonth || targetDay > lastDay {
+				targetDay = lastDay
+			}
+			cand := time.Date(firstOfMonth.Year(), firstOfMonth.Month(), targetDay, hour, minute, 0, 0, loc)
+			if cand.After(nowLocal) {
+				return cand, nil
+			}
+		}
+		return time.Time{}, fmt.Errorf("无法计算下次每月触发时间")
+
+	default:
+		return time.Time{}, fmt.Errorf("不支持的重复周期")
+	}
+}

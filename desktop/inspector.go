@@ -357,7 +357,7 @@ func renderInspectorForBot(
 					)
 				})
 
-				// Borderless Sliding White Pill Tabs (记忆 | 设置) — ZERO outer track!
+				// Borderless Sliding White Pill Tabs (记忆 | 提醒 | 设置) — ZERO outer track!
 				ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 10, 14)).Children(func() {
 					ui.Box().Label("右侧栏视图").Style(
 						s.Width(s.Fill),
@@ -368,21 +368,30 @@ func renderInspectorForBot(
 							s.Top(0),
 							s.Bottom(0),
 							s.Left(0),
-							s.Width(s.Percent(50)),
+							s.Width(s.Percent(100.0/3.0)),
 							s.Radius(999),
 							sidebarSelectedStyle(),
 							ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: animTabPill220}),
 							s.Dynamic(func() s.Attr {
-								if bindings.InspectorTab.Get() == InspectorTabConfig {
+								switch bindings.InspectorTab.Get() {
+								case InspectorTabSchedules:
 									return s.TranslatePercent(100, 0)
+								case InspectorTabConfig:
+									return s.TranslatePercent(200, 0)
+								default:
+									return s.TranslatePercent(0, 0)
 								}
-								return s.TranslatePercent(0, 0)
 							}),
 						)
 
 						ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-							renderInspectorTabBtn(bindings.InspectorTab, "记忆", InspectorTabMemory)
-							renderInspectorTabBtn(bindings.InspectorTab, "设置", InspectorTabConfig)
+							renderInspectorTabBtn(bindings.InspectorTab, "记忆", InspectorTabMemory, nil)
+							renderInspectorTabBtn(bindings.InspectorTab, "提醒", InspectorTabSchedules, func() {
+								if sh.App != nil && !sh.App.OfflineMode.Peek() && !sh.App.SchedulesLoading.Peek() {
+									go func() { _, _ = sh.App.LoadSchedules(context.Background()) }()
+								}
+							})
+							renderInspectorTabBtn(bindings.InspectorTab, "设置", InspectorTabConfig, nil)
 						})
 					})
 				})
@@ -390,7 +399,8 @@ func renderInspectorForBot(
 				// Tab Content with subtle 190ms glide-in transition
 				ui.Box().Style(s.Width(s.Fill), s.Padding(4, 14, 18, 14)).Children(func() {
 					ui.Dynamic(func() {
-						if bindings.InspectorTab.Get() == InspectorTabConfig {
+						switch bindings.InspectorTab.Get() {
+						case InspectorTabConfig:
 							ui.Box().Style(
 								s.Width(s.Fill),
 								ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
@@ -398,16 +408,24 @@ func renderInspectorForBot(
 							).Children(func() {
 								renderInspectorConfigTab(sh, b, widthMemo, form, deleteConfirmOpen)
 							})
-							return
+						case InspectorTabSchedules:
+							ui.Box().Style(
+								s.Width(s.Fill),
+								ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
+								s.Enter(s.Opacity(0), s.X(4)),
+							).Children(func() {
+								renderInspectorSchedulesTab(sh, b, bindings)
+							})
+						default:
+							ui.Box().Style(
+								s.Width(s.Fill),
+								ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
+								s.Enter(s.Opacity(0), s.X(-6)),
+							).Children(func() {
+								botIDCopy := b.ID
+								renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, bindings.Memory, true, bindings.SourceWindowID)
+							})
 						}
-						ui.Box().Style(
-							s.Width(s.Fill),
-							ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
-							s.Enter(s.Opacity(0), s.X(-6)),
-						).Children(func() {
-							botIDCopy := b.ID
-							renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, bindings.Memory, true, bindings.SourceWindowID)
-						})
 					})
 				})
 
@@ -431,7 +449,7 @@ func renderInspectorForBot(
 	})
 }
 
-func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int) {
+func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int, onActivate func()) {
 	ui.ButtonBase().
 		Label("助手"+title).
 		Style(
@@ -446,6 +464,9 @@ func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int) {
 		).
 		OnClick(func() {
 			tabSig.Set(tabIdx)
+			if onActivate != nil {
+				onActivate()
+			}
 		}).
 		Children(func() {
 			ui.Text(title).Style(s.Dynamic(func() s.Attr {

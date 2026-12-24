@@ -62,36 +62,38 @@ type chatHeaderMeta struct {
 // in the main 3-column window (bound to SelectedBotID top-level signals) or a V4.5 focused
 // standalone single-bot window (bound to per-botID AppState.BotState(botID) signals).
 type chatViewBindings struct {
-	Messages       *ui.Signal[[]protocol.MessageDTO]
-	HasMoreBefore  *ui.Signal[bool]
-	HasMoreAfter   *ui.Signal[bool]
-	HighlightedSeq *ui.Signal[int64]
-	QuoteTarget    *ui.Signal[*protocol.MessageDTO]
-	ComposerText   *ui.Signal[string]
-	Memory         *model.MemoryPanelState
-	InspectorOpen  *ui.Signal[bool]
-	InspectorTab   *ui.Signal[int]
-	ChatSearchOpen *ui.Signal[bool]
-	IsStandalone   bool
-	SourceWindowID string // "" for main window, "standalone:<botID>" for standalone single-bot window
-	WindowWidth    *ui.Memo[float32]
-	Lightbox       *lightboxState
+	Messages              *ui.Signal[[]protocol.MessageDTO]
+	HasMoreBefore         *ui.Signal[bool]
+	HasMoreAfter          *ui.Signal[bool]
+	HighlightedSeq        *ui.Signal[int64]
+	HighlightedApprovalID *ui.Signal[string]
+	QuoteTarget           *ui.Signal[*protocol.MessageDTO]
+	ComposerText          *ui.Signal[string]
+	Memory                *model.MemoryPanelState
+	InspectorOpen         *ui.Signal[bool]
+	InspectorTab          *ui.Signal[int]
+	ChatSearchOpen        *ui.Signal[bool]
+	IsStandalone          bool
+	SourceWindowID        string // "" for main window, "standalone:<botID>" for standalone single-bot window
+	WindowWidth           *ui.Memo[float32]
+	Lightbox              *lightboxState
 }
 
 func mainWindowChatBindings(sh *ShellUI) chatViewBindings {
 	return chatViewBindings{
-		Messages:       sh.App.Messages,
-		HasMoreBefore:  sh.App.HasMoreBefore,
-		HasMoreAfter:   sh.App.HasMoreAfter,
-		HighlightedSeq: sh.App.HighlightedSeq,
-		QuoteTarget:    sh.App.QuoteTarget,
-		ComposerText:   sh.App.ComposerText,
-		Memory:         sh.App.BotMemory,
-		InspectorOpen:  sh.InspectorOpen,
-		InspectorTab:   sh.InspectorTab,
-		ChatSearchOpen: sh.ChatSearchOpen,
-		IsStandalone:   false,
-		Lightbox:       sh.MainLightbox,
+		Messages:              sh.App.Messages,
+		HasMoreBefore:         sh.App.HasMoreBefore,
+		HasMoreAfter:          sh.App.HasMoreAfter,
+		HighlightedSeq:        sh.App.HighlightedSeq,
+		HighlightedApprovalID: sh.App.HighlightedApprovalID,
+		QuoteTarget:           sh.App.QuoteTarget,
+		ComposerText:          sh.App.ComposerText,
+		Memory:                sh.App.BotMemory,
+		InspectorOpen:         sh.InspectorOpen,
+		InspectorTab:          sh.InspectorTab,
+		ChatSearchOpen:        sh.ChatSearchOpen,
+		IsStandalone:          false,
+		Lightbox:              sh.MainLightbox,
 	}
 }
 
@@ -106,20 +108,21 @@ func standaloneChatBindings(
 ) chatViewBindings {
 	bs := sh.App.BotState(botID)
 	return chatViewBindings{
-		Messages:       bs.Messages,
-		HasMoreBefore:  bs.HasMoreBefore,
-		HasMoreAfter:   bs.HasMoreAfter,
-		HighlightedSeq: bs.HighlightedSeq,
-		QuoteTarget:    bs.QuoteTarget,
-		ComposerText:   bs.ComposerText,
-		Memory:         bs.Memory,
-		InspectorOpen:  inspectorOpen,
-		InspectorTab:   inspectorTab,
-		ChatSearchOpen: chatSearchOpen,
-		IsStandalone:   true,
-		SourceWindowID: "standalone:" + botID,
-		WindowWidth:    winWidth,
-		Lightbox:       lightbox,
+		Messages:              bs.Messages,
+		HasMoreBefore:         bs.HasMoreBefore,
+		HasMoreAfter:          bs.HasMoreAfter,
+		HighlightedSeq:        bs.HighlightedSeq,
+		HighlightedApprovalID: bs.HighlightedApprovalID,
+		QuoteTarget:           bs.QuoteTarget,
+		ComposerText:          bs.ComposerText,
+		Memory:                bs.Memory,
+		InspectorOpen:         inspectorOpen,
+		InspectorTab:          inspectorTab,
+		ChatSearchOpen:        chatSearchOpen,
+		IsStandalone:          true,
+		SourceWindowID:        "standalone:" + botID,
+		WindowWidth:           winWidth,
+		Lightbox:              lightbox,
 	}
 }
 
@@ -906,7 +909,7 @@ func renderMessageRow(
 				})
 
 				// V2.2 Inline Write-Operation Confirmation Cards (6 states, shared by Main & Standalone windows)
-				renderToolApprovalsList(sh, approvalsMemo)
+				renderToolApprovalsList(sh, approvalsMemo, bindings.HighlightedApprovalID)
 
 				renderMessageHoverBar(sh, bot, msgID, msgMemo, peekLiveRun, isUser, bindings)
 			})

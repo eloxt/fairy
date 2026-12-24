@@ -2117,6 +2117,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	initHotTokens := "2500"
 	initHotCount := "100"
 	initSoftRatio := "0.20"
+	initMaxActiveSchedules := strconv.Itoa(protocol.DefaultMaxActiveSchedulesPerUser)
 	if cfg := sh.App.AdminSettings.Peek(); cfg != nil {
 		if cfg.MemoryBudget.HotMaxTokens > 0 {
 			initHotTokens = strconv.Itoa(cfg.MemoryBudget.HotMaxTokens)
@@ -2127,10 +2128,14 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		if cfg.MemoryBudget.SoftBufferRatio > 0 {
 			initSoftRatio = fmt.Sprintf("%.2f", cfg.MemoryBudget.SoftBufferRatio)
 		}
+		if cfg.SchedulePolicy.MaxActivePerUser > 0 {
+			initMaxActiveSchedules = strconv.Itoa(cfg.SchedulePolicy.MaxActivePerUser)
+		}
 	}
 	hotTokensSig := ui.NewSignal(initHotTokens)
 	hotCountSig := ui.NewSignal(initHotCount)
 	softRatioSig := ui.NewSignal(initSoftRatio)
+	maxActiveSchedSig := ui.NewSignal(initMaxActiveSchedules)
 	savedNote := ui.NewSignal("")
 	errNote := ui.NewSignal("")
 	saving := ui.NewSignal(false)
@@ -2148,6 +2153,9 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		if cfg.MemoryBudget.SoftBufferRatio > 0 {
 			softRatioSig.Set(fmt.Sprintf("%.2f", cfg.MemoryBudget.SoftBufferRatio))
 		}
+		if cfg.SchedulePolicy.MaxActivePerUser > 0 {
+			maxActiveSchedSig.Set(strconv.Itoa(cfg.SchedulePolicy.MaxActivePerUser))
+		}
 	}
 
 	ui.Watch(func() *protocol.SystemSettingsDTO { return sh.App.AdminSettings.Get() }, func(cfg, _ *protocol.SystemSettingsDTO) {
@@ -2158,17 +2166,33 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Text("系统").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
-		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("热记忆预算与容量", nil)
-			insetGroup(func() {
-				insetRow("热记忆 Token 上限", "单作用域常驻上下文的热记忆最大 Token 数", false, func() {
-					ui.TextInput(hotTokensSig).Label("热记忆 Token 上限").Style(s.Width(160), tnumAttr())
+		ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("热记忆预算与容量", nil)
+				insetGroup(func() {
+					insetRow("热记忆 Token 上限", "单作用域常驻上下文的热记忆最大 Token 数", false, func() {
+						ui.TextInput(hotTokensSig).Label("热记忆 Token 上限").Style(s.Width(160), tnumAttr())
+					})
+					insetRow("热记忆条数上限", "单作用域常驻上下文的热记忆最大条数", false, func() {
+						ui.TextInput(hotCountSig).Label("热记忆条数上限").Style(s.Width(160), tnumAttr())
+					})
+					insetRow("软缓冲比例", "超出预算后的柔性缓冲比例（0 到 1 之间）", false, func() {
+						ui.TextInput(softRatioSig).Label("软缓冲比例").Style(s.Width(160), tnumAttr())
+					})
 				})
-				insetRow("热记忆条数上限", "单作用域常驻上下文的热记忆最大条数", false, func() {
-					ui.TextInput(hotCountSig).Label("热记忆条数上限").Style(s.Width(160), tnumAttr())
-				})
-				insetRow("软缓冲比例", "超出预算后的柔性缓冲比例（0 到 1 之间）", false, func() {
-					ui.TextInput(softRatioSig).Label("软缓冲比例").Style(s.Width(160), tnumAttr())
+			})
+
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("定时任务策略", nil)
+				insetGroup(func() {
+					insetRow(
+						"每人最多活跃定时提醒数",
+						"单用户同时启用的活跃提醒上限（默认 20，范围 1–200；内置最短重复间隔 1 小时、重启补跑窗口 15 分钟）",
+						false,
+						func() {
+							ui.TextInput(maxActiveSchedSig).Label("每人最多活跃定时提醒数").Style(s.Width(160), tnumAttr())
+						},
+					)
 				})
 			})
 
@@ -2176,7 +2200,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 				s.Width(s.Fill),
 				s.Align(s.Center),
 				s.Justify(s.SpaceBetween),
-				s.PaddingTop(14),
+				s.PaddingTop(4),
 			).Children(func() {
 				ui.Dynamic(func() {
 					if en := errNote.Get(); en != "" {
@@ -2211,6 +2235,26 @@ func renderAdminSettingsTab(sh *ShellUI) {
 						errNote.Set("请输入有效的软缓冲比例（0 到 1 之间）")
 						return
 					}
+					maxActive, err := strconv.Atoi(strings.TrimSpace(maxActiveSchedSig.Peek()))
+					if err != nil || maxActive < protocol.MinSchedulePolicyMaxActive || maxActive > protocol.MaxSchedulePolicyMaxActive {
+						errNote.Set(fmt.Sprintf("请输入有效的每人最多活跃定时提醒数（%d 到 %d 之间的整数）",
+							protocol.MinSchedulePolicyMaxActive, protocol.MaxSchedulePolicyMaxActive))
+						return
+					}
+
+					schedPolicy := protocol.DefaultSchedulePolicy()
+					if cur := sh.App.AdminSettings.Peek(); cur != nil {
+						if cur.SchedulePolicy.CatchupWindowMinutes > 0 {
+							schedPolicy.CatchupWindowMinutes = cur.SchedulePolicy.CatchupWindowMinutes
+						}
+						if cur.SchedulePolicy.OnceLateNoticeMaxHours > 0 {
+							schedPolicy.OnceLateNoticeMaxHours = cur.SchedulePolicy.OnceLateNoticeMaxHours
+						}
+						if cur.SchedulePolicy.MaxConsecutiveFailures > 0 {
+							schedPolicy.MaxConsecutiveFailures = cur.SchedulePolicy.MaxConsecutiveFailures
+						}
+					}
+					schedPolicy.MaxActivePerUser = maxActive
 
 					req := protocol.UpdateSystemSettingsRequest{
 						MemoryBudget: &protocol.MemoryBudgetConfig{
@@ -2218,6 +2262,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							HotMaxCount:     hc,
 							SoftBufferRatio: sr,
 						},
+						SchedulePolicy: &schedPolicy,
 					}
 					saving.Set(true)
 					go func() {
@@ -2444,6 +2489,8 @@ func renderAdminUsageTab(sh *ShellUI) {
 										col = s.LightDark(s.Hex("#7B5CE8"), s.Hex("#9E82FF"))
 									case protocol.CallTypeMemoryEmbedding:
 										col = s.Palette.Success
+									case protocol.CallTypeScheduledRun:
+										col = s.LightDark(s.Hex("#0F9B8E"), s.Hex("#25C4B5"))
 									}
 									renderProportionBarRow(
 										callTypeLabel(ct.CallType),
@@ -2469,6 +2516,8 @@ func renderAdminUsageTab(sh *ShellUI) {
 									col = s.Palette.Warning
 								} else if g.Group == protocol.CallGroupEmbedding {
 									col = s.Palette.Success
+								} else if g.Group == protocol.CallGroupScheduled {
+									col = s.LightDark(s.Hex("#0F9B8E"), s.Hex("#25C4B5"))
 								}
 								renderProportionBarRow(
 									callGroupLabel(g.Group),

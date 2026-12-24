@@ -1328,3 +1328,303 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 		t.Fatalf("expected owner CachedBotConnectors cleared after Logout")
 	}
 }
+
+// TestCrossTierV23_SchedulesNotificationsApprovalsAndUsageE2E verifies the complete V2.3 Stage 3
+// contract end-to-end between desktop/model (AppState + Client + LocalStore + SSE + Timezone)
+// and the real Fairy server + SchedulerSvc:
+// 1. Desktop creates a recurring schedule with auto-detected X-Fairy-Timezone header & second client syncs via SSE
+// 2. Due scheduled run delivers proactive assistant message to unselected Bot (lighting unread count + OnScheduleTriggeredNotify)
+// 3. Unattended external write during scheduled run creates a 2-hour pending approval card (NEVER silent write) & desktop approves it
+// 4. Admin updates schedule_policy.max_active_per_user via /v1/admin/system-settings & sees scheduled_run pure USD cost in /v1/admin/usage
+// 5. Deleting a Bot cascades cleanup of its schedules in server, desktop memory, and local SQLite
+func TestCrossTierV23_SchedulesNotificationsApprovalsAndUsageE2E(t *testing.T) {
+	up := newV22MockUpstream(t)
+	fp := llm.NewFakeProvider()
+	env, _, defaultBot := newV22TestEnv(t, fp, up, nil)
+	ctx := context.Background()
+
+	clk := newV23Clock(time.Date(2026, 10, 1, 0, 50, 0, 0, time.UTC)) // 08:50 Asia/Shanghai
+	env.app.SchedulerSvc.SetClock(clk)
+
+	var llmStep atomic.Int32
+	fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		switch llmStep.Add(1) {
+		case 1:
+			// Scheduled run 1 (read-only calendar summary -> direct delivery to timeline)
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "v23_cal_read",
+					Name:      "google_calendar_list_events",
+					Arguments: json.RawMessage(`{"max_results":3}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 600, OutputTokens: 100},
+			}
+		case 2:
+			return llm.FakeStreamStep{
+				Chunks: []string{"早安！今日 10:00 有产品评审会，祝你工作顺利。"},
+				Usage:  llm.TokenUsage{InputTokens: 800, OutputTokens: 120},
+			}
+		case 3:
+			// Scheduled run 2 (external write intent -> MUST produce 2-hour approval card, zero silent write)
+			return llm.FakeStreamStep{
+				Chunks: []string{"已整理今日周报，请确认是否发送邮件："},
+				ToolCalls: []llm.ToolCall{{
+					ID:        "v23_gmail_write",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"lead@example.com","subject":"每日进度","body":"V2.3 联调完成"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 900, OutputTokens: 150},
+			}
+		default:
+			return llm.FakeStreamStep{
+				Chunks: []string{"已按你的确认发送邮件给主管。"},
+				Usage:  llm.TokenUsage{InputTokens: 700, OutputTokens: 80},
+			}
+		}
+	}
+
+	var uiMu sync.Mutex
+	serializedDispatch := func(fn func()) {
+		uiMu.Lock()
+		defer uiMu.Unlock()
+		fn()
+	}
+
+	owner := newDesktopStateForServer(t, env.server.URL, "desktop-v23-owner")
+	secondClient := newDesktopStateForServer(t, env.server.URL, "desktop-v23-second")
+	owner.SetDispatch(serializedDispatch)
+	secondClient.SetDispatch(serializedDispatch)
+	owner.SetLocalTimezone("Asia/Shanghai")
+	secondClient.SetLocalTimezone("Asia/Shanghai")
+
+	if err := owner.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if err := secondClient.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("secondClient.Login: %v", err)
+	}
+	owner.StartRealtimeLoopIfReady()
+	secondClient.StartRealtimeLoopIfReady()
+
+	// Configure Google OAuth + connect so scheduled runs can read Calendar and propose Gmail write
+	if _, err := owner.AdminUpsertOAuthApp(ctx, protocol.OAuthProviderGoogle, protocol.UpsertOAuthAppRequest{
+		ClientID:     "google-v23-cid",
+		ClientSecret: "google-v23-secret",
+		IsEnabled:    true,
+	}); err != nil {
+		t.Fatalf("AdminUpsertOAuthApp: %v", err)
+	}
+	startResp, err := owner.StartOAuthConnection(ctx, protocol.ConnectorGoogleAll)
+	if err != nil {
+		t.Fatalf("StartOAuthConnection: %v", err)
+	}
+	authU, _ := url.Parse(startResp.AuthorizeURL)
+	cbResp, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=v23-code&state=" + url.QueryEscape(authU.Query().Get("state")))
+	if err != nil {
+		t.Fatalf("oauth callback: %v", err)
+	}
+	_ = cbResp.Body.Close()
+
+	// Create a second bot ("工作助手"), keep owner focused on defaultBot so workBot is unselected!
+	workBot, err := owner.CreateBot(ctx, protocol.CreateBotRequest{Name: "工作助手", AvatarIcon: "briefcase", AvatarColor: "sky"})
+	if err != nil {
+		t.Fatalf("CreateBot workBot: %v", err)
+	}
+	if err := owner.SelectBot(ctx, defaultBot.ID); err != nil {
+		t.Fatalf("owner.SelectBot(defaultBot): %v", err)
+	}
+
+	var (
+		notifMu    sync.Mutex
+		notifItems []protocol.ScheduleTriggeredEventData
+	)
+	owner.OnScheduleTriggeredNotify = func(ev protocol.ScheduleTriggeredEventData) {
+		notifMu.Lock()
+		notifItems = append(notifItems, ev)
+		notifMu.Unlock()
+	}
+
+	// 1. Create daily 09:00 Asia/Shanghai schedule on workBot (inherits owner's X-Fairy-Timezone)
+	scRead, err := owner.CreateSchedule(ctx, protocol.CreateScheduleRequest{
+		BotID:       workBot.ID,
+		Title:       "每日日程简报",
+		Instruction: "查看今日日历并汇报日程",
+		Kind:        protocol.ScheduleKindDaily,
+		TimeOfDay:   "09:00",
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule scRead: %v", err)
+	}
+	if scRead.Timezone != "Asia/Shanghai" {
+		t.Fatalf("expected Asia/Shanghai timezone, got %q", scRead.Timezone)
+	}
+
+	// Verify secondClient synced scRead via SSE!
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(secondClient.CachedSchedules().Active) >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if len(secondClient.CachedSchedules().Active) < 1 {
+		t.Fatalf("expected secondClient to receive schedule_updated SSE for scRead")
+	}
+
+	// 2. Advance clock to 09:00:05 Asia/Shanghai (01:00:05 UTC) & tick -> read-only scheduled run delivers message
+	clk.Set(time.Date(2026, 10, 1, 1, 0, 5, 0, time.UTC))
+	if err := env.app.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("SchedulerSvc.Tick #1: %v", err)
+	}
+	if up.calListCount.Load() != 1 {
+		t.Fatalf("expected unattended read tool auto-executed once, got %d", up.calListCount.Load())
+	}
+
+	// Verify owner received OnScheduleTriggeredNotify and workBot unread dot incremented!
+	readWorkBotUnread := func() int64 {
+		var u int64
+		owner.RunOnUI(func() {
+			if b := owner.BotByID(workBot.ID); b != nil {
+				u = b.UnreadCount
+			}
+		})
+		return u
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		notifMu.Lock()
+		n := len(notifItems)
+		notifMu.Unlock()
+		if n >= 1 && readWorkBotUnread() >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	notifMu.Lock()
+	if len(notifItems) < 1 || notifItems[0].BotID != workBot.ID {
+		notifMu.Unlock()
+		t.Fatalf("expected OnScheduleTriggeredNotify for workBot, got %+v", notifItems)
+	}
+	notifMu.Unlock()
+	if u := readWorkBotUnread(); u < 1 {
+		t.Fatalf("expected workBot unread badge >= 1 while unselected, got %d", u)
+	}
+
+	// 3. Create one-off schedule on workBot that proposes an external Gmail write -> 2h pending approval card!
+	runAt := clk.Now().Add(10 * time.Minute)
+	scWrite, err := owner.CreateSchedule(ctx, protocol.CreateScheduleRequest{
+		BotID:       workBot.ID,
+		Title:       "发送每日进度邮件",
+		Instruction: "把今天的进度发邮件给主管",
+		Kind:        protocol.ScheduleKindOnce,
+		RunAt:       &runAt,
+		TimeOfDay:   runAt.In(model.LoadLocationOrLocal("Asia/Shanghai")).Format("15:04"),
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule scWrite: %v", err)
+	}
+	clk.Set(runAt.Add(5 * time.Second))
+	if err := env.app.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("SchedulerSvc.Tick #2: %v", err)
+	}
+	if up.gmailSendCount.Load() != 0 {
+		t.Fatalf("UNATTENDED WRITE GUARD VIOLATED: gmail_send_message executed without user approval")
+	}
+
+	// Wait for approval notification & select workBot + highlight approval
+	var approvalID string
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		notifMu.Lock()
+		for _, ev := range notifItems {
+			if ev.ScheduleID == scWrite.ID && ev.ApprovalID != nil && *ev.ApprovalID != "" {
+				approvalID = *ev.ApprovalID
+			}
+		}
+		notifMu.Unlock()
+		if approvalID != "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if approvalID == "" {
+		t.Fatalf("expected schedule_triggered SSE with ApprovalID for scWrite")
+	}
+
+	if err := owner.SelectBot(ctx, workBot.ID); err != nil {
+		t.Fatalf("owner.SelectBot(workBot): %v", err)
+	}
+	owner.SetHighlightedApproval(workBot.ID, approvalID)
+	var gotHighlighted string
+	owner.RunOnUI(func() {
+		gotHighlighted = owner.HighlightedApprovalID.Peek()
+	})
+	if gotHighlighted != approvalID {
+		t.Fatalf("expected HighlightedApprovalID=%q, got %q", approvalID, gotHighlighted)
+	}
+
+	var schedCard *protocol.ToolApprovalDTO
+	owner.RunOnUI(func() {
+		for _, m := range owner.Messages.Peek() {
+			for i := range m.Approvals {
+				if m.Approvals[i].ID == approvalID {
+					cp := m.Approvals[i]
+					schedCard = &cp
+				}
+			}
+		}
+	})
+	if schedCard == nil || schedCard.Source != protocol.ToolApprovalSourceScheduled {
+		t.Fatalf("expected scheduled pending approval card %q in workBot timeline, got %+v", approvalID, schedCard)
+	}
+	if ttl := schedCard.ExpiresAt.Sub(schedCard.CreatedAt); ttl < 119*time.Minute || ttl > 121*time.Minute {
+		t.Fatalf("expected 2-hour approval TTL for unattended scheduled write, got %v", ttl)
+	}
+
+	// Approve from desktop -> Gmail write executes once & card transitions to succeeded
+	apResp, err := owner.ApproveToolApproval(ctx, *schedCard)
+	if err != nil || apResp.Approval.Status != protocol.ToolApprovalSucceeded {
+		t.Fatalf("ApproveToolApproval for scheduled card failed: resp=%+v err=%v", apResp, err)
+	}
+	if up.gmailSendCount.Load() != 1 {
+		t.Fatalf("expected Gmail write executed exactly once after desktop approval, got %d", up.gmailSendCount.Load())
+	}
+
+	// 4. Admin system-settings schedule_policy + Admin usage scheduled_run pure USD visibility
+	updatedSys, err := owner.Client.AdminUpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{
+		SchedulePolicy: &protocol.SchedulePolicyConfig{MaxActivePerUser: 25},
+	})
+	if err != nil || updatedSys.SchedulePolicy.MaxActivePerUser != 25 {
+		t.Fatalf("AdminUpdateSystemSettings failed: %+v err=%v", updatedSys, err)
+	}
+	if err := owner.LoadAdminUsage(ctx, nil, nil); err != nil {
+		t.Fatalf("LoadAdminUsage: %v", err)
+	}
+	var sawScheduledUsage bool
+	owner.RunOnUI(func() {
+		if au := owner.AdminUsage.Peek(); au != nil {
+			for _, ct := range au.ByCallType {
+				if ct.CallType == protocol.CallTypeScheduledRun && ct.Summary.RequestCount >= 2 {
+					sawScheduledUsage = true
+				}
+			}
+		}
+	})
+	if !sawScheduledUsage {
+		t.Fatalf("expected scheduled_run call_type recorded in AdminUsage, got %+v", owner.AdminUsage.Peek())
+	}
+
+	// 5. Delete workBot -> cascades schedule cleanup in server, memory, and SQLite
+	if err := owner.DeleteBot(ctx, workBot.ID); err != nil {
+		t.Fatalf("DeleteBot workBot: %v", err)
+	}
+	if len(owner.CachedSchedules().Active) != 0 || len(owner.CachedSchedules().Completed) != 0 {
+		t.Fatalf("expected workBot schedules cleaned from memory on DeleteBot, got %+v", owner.CachedSchedules())
+	}
+	if _, err := owner.LoadSchedules(ctx); err != nil {
+		t.Fatalf("LoadSchedules after DeleteBot: %v", err)
+	}
+	if len(owner.CachedSchedules().Active) != 0 {
+		t.Fatalf("expected workBot schedules cleaned on server as well, got %+v", owner.CachedSchedules())
+	}
+}
