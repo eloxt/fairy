@@ -32,6 +32,34 @@ func assertV21CleanReactive(t *testing.T, tt *ui.Tester) {
 	}
 }
 
+func waitForDraftsReadyOnUI(t *testing.T, tt *ui.Tester, app *model.AppState, botID string, wantCount int, timeout time.Duration) {
+	t.Helper()
+	bs := app.BotState(botID)
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		d := bs.DraftAttachments.Peek()
+		if len(d) == wantCount && !model.DraftHasUploading(d) && !model.DraftHasFailed(d) {
+			allReady := true
+			for _, item := range d {
+				if item.Status != model.DraftAttachmentReady {
+					allReady = false
+					break
+				}
+			}
+			if allReady {
+				tt.Frame()
+				if !tt.HasText("上传中…") && !tt.HasText("上传中") {
+					return
+				}
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d ready draft attachments on UI for %s (got=%+v, texts=%v)",
+		wantCount, botID, bs.DraftAttachments.Peek(), tt.Texts())
+}
+
 func TestHeadlessV21_ComposerAttachmentsVisionGuardAndNotices(t *testing.T) {
 	pngBytes := makeV47TestPNG(t, 30, 140, 220)
 	docPath := filepath.Join(t.TempDir(), "report.pdf")
@@ -135,16 +163,7 @@ func TestHeadlessV21_ComposerAttachmentsVisionGuardAndNotices(t *testing.T) {
 	if err := tt.Click("添加附件"); err != nil {
 		t.Fatalf("click 添加附件: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		tt.Frame()
-		d := app.DraftAttachmentsForBot("bot-1")
-		if len(d) == 2 && !model.DraftHasUploading(d) {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	tt.Frame()
+	waitForDraftsReadyOnUI(t, tt, app, "bot-1", 2, 3*time.Second)
 
 	// Verify pending attachment queue shows scanned PDF warning & truncated doc notice with zero technical jargon
 	if !tt.HasText(protocol.ScannedPDFUnreadableWarning) {
@@ -179,7 +198,7 @@ func TestHeadlessV21_ComposerAttachmentsVisionGuardAndNotices(t *testing.T) {
 	if err := tt.Click("发送"); err != nil {
 		t.Fatalf("click send with PDF only: %v", err)
 	}
-	deadline = time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if sendCalls.Load() == 1 {
 			break
@@ -646,16 +665,7 @@ func TestHeadlessV21_StandaloneWindowSharedDraftAndFolderDropWarning(t *testing.
 	if _, err := app.EnqueueDraftAttachmentBytes(t.Context(), "bot-2", "mock.png", pngBytes); err != nil {
 		t.Fatalf("enqueue draft for bot-2: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		tt.Frame()
-		d := app.DraftAttachmentsForBot("bot-2")
-		if len(d) == 1 && d[0].Status == model.DraftAttachmentReady {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	tt.Frame()
+	waitForDraftsReadyOnUI(t, tt, app, "bot-2", 1, 2*time.Second)
 	if _, ok := tt.Find("待发图片 mock.png"); !ok {
 		t.Fatalf("expected standalone window to show shared draft image tile for bot-2, texts=%v", tt.Texts())
 	}
@@ -866,16 +876,7 @@ func TestHeadlessV21_TruncatedDocShowsOnlyTruncatedNoticeNotScannedPDF(t *testin
 	if err := tt.Click("添加附件"); err != nil {
 		t.Fatalf("click 添加附件: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		tt.Frame()
-		d := app.DraftAttachmentsForBot("bot-1")
-		if len(d) == 1 && d[0].Status == model.DraftAttachmentReady {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	tt.Frame()
+	waitForDraftsReadyOnUI(t, tt, app, "bot-1", 1, 2*time.Second)
 
 	if !tt.HasText(protocol.DocumentTruncatedNotice) {
 		t.Fatalf("expected %q for truncated .md/.docx, texts=%v", protocol.DocumentTruncatedNotice, tt.Texts())
@@ -966,16 +967,7 @@ func TestHeadlessV21_NonVisionScannedPDFAllowsSendWithNotice(t *testing.T) {
 	if err := tt.Click("添加附件"); err != nil {
 		t.Fatalf("click 添加附件: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		tt.Frame()
-		d := app.DraftAttachmentsForBot("bot-1")
-		if len(d) == 1 && d[0].Status == model.DraftAttachmentReady {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	tt.Frame()
+	waitForDraftsReadyOnUI(t, tt, app, "bot-1", 1, 2*time.Second)
 
 	// Must show non-blocking scanned PDF readability notice, NOT VisionUnsupportedMessage!
 	if !tt.HasText(protocol.ScannedPDFUnreadableWarning) {
@@ -988,7 +980,7 @@ func TestHeadlessV21_NonVisionScannedPDFAllowsSendWithNotice(t *testing.T) {
 	if err := tt.Click("发送"); err != nil {
 		t.Fatalf("expected send button enabled for scanned PDF on non-vision model: %v", err)
 	}
-	deadline = time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if sendCalls.Load() == 1 {
 			break

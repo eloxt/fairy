@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -543,12 +544,13 @@ func (s *AppState) DraftAttachmentsForBot(botID string) []DraftAttachment {
 	return cloneDraftAttachments(s.draftAttachments[botID])
 }
 
-func (s *AppState) publishBotDraftAttachments(botID string, items []DraftAttachment) {
-	snap := cloneDraftAttachments(items)
-	bs := s.peekBotState(botID)
+func (s *AppState) publishBotDraftAttachments(botID string) {
+	if botID == "" || s.peekBotState(botID) == nil {
+		return
+	}
 	s.dispatch(func() {
-		if bs != nil {
-			bs.DraftAttachments.Set(snap)
+		if bs := s.peekBotState(botID); bs != nil {
+			bs.DraftAttachments.Set(s.DraftAttachmentsForBot(botID))
 		}
 	})
 }
@@ -563,12 +565,21 @@ func (s *AppState) setBotAttachmentNotice(botID, msg string) {
 	})
 }
 
-func (s *AppState) persistBotDraftAttachments(uid, botID string, items []DraftAttachment) {
+var draftPersistMu sync.Mutex
+
+func (s *AppState) persistBotDraftAttachments(uid, botID string) {
 	if uid == "" || botID == "" || s.Store == nil {
 		return
 	}
+	draftPersistMu.Lock()
+	defer draftPersistMu.Unlock()
+
+	if s.currentUserID() != uid {
+		return
+	}
+	latest := s.DraftAttachmentsForBot(botID)
 	existing, _ := s.Store.LoadDraft(uid, botID)
-	existing.PendingAttachments = readyDTOsFromDraftAttachments(items)
+	existing.PendingAttachments = readyDTOsFromDraftAttachments(latest)
 	existing.UpdatedAt = time.Now().UTC()
 	_ = s.Store.SaveDraft(uid, botID, existing)
 }
@@ -622,12 +633,11 @@ func (s *AppState) EnqueueDraftAttachmentBytes(ctx context.Context, botID, filen
 		Status:     DraftAttachmentUploading,
 	}
 	s.draftAttachments[botID] = append(s.draftAttachments[botID], entry)
-	snapshot := cloneDraftAttachments(s.draftAttachments[botID])
 	bgCtx := s.bgCtx
 	s.mu.Unlock()
 
 	s.setBotAttachmentNotice(botID, "")
-	s.publishBotDraftAttachments(botID, snapshot)
+	s.publishBotDraftAttachments(botID)
 
 	uploadCtx := ctx
 	if uploadCtx == nil {
@@ -678,11 +688,12 @@ func (s *AppState) runDraftAttachmentUpload(ctx context.Context, startUserID, bo
 	dto, err := s.Client.UploadAttachment(ctx, botID, filename, data)
 
 	s.mu.Lock()
-	stale := s.cachedUserID != startUserID || s.draftGen[botID] != gen || s.deletedBots[botID]
+	sameUser := s.cachedUserID == startUserID
+	stale := !sameUser || s.draftGen[botID] != gen || s.deletedBots[botID]
 	if stale {
 		s.mu.Unlock()
 		// Clean up orphan remote pending attachment if upload succeeded after draft was cleared/bot deleted/account switched.
-		if err == nil && dto.ID != "" && s.cachedUserID == startUserID {
+		if err == nil && dto.ID != "" && sameUser {
 			go func(attID string) {
 				_ = s.Client.DeleteAttachment(context.Background(), attID)
 			}(dto.ID)
@@ -712,9 +723,8 @@ func (s *AppState) runDraftAttachmentUpload(ctx context.Context, startUserID, bo
 		list[idx].Status = DraftAttachmentFailed
 		list[idx].Error = friendlyAttachmentError(err)
 		s.draftAttachments[botID] = list
-		snap := cloneDraftAttachments(list)
 		s.mu.Unlock()
-		s.publishBotDraftAttachments(botID, snap)
+		s.publishBotDraftAttachments(botID)
 		return
 	}
 
@@ -736,11 +746,10 @@ func (s *AppState) runDraftAttachmentUpload(ctx context.Context, startUserID, bo
 		list[idx].LocalBytes = nil
 	}
 	s.draftAttachments[botID] = list
-	snap := cloneDraftAttachments(list)
 	s.mu.Unlock()
 
-	s.persistBotDraftAttachments(startUserID, botID, snap)
-	s.publishBotDraftAttachments(botID, snap)
+	s.publishBotDraftAttachments(botID)
+	s.persistBotDraftAttachments(startUserID, botID)
 }
 
 // RetryDraftAttachment retries uploading a previously failed attachment in botID's draft queue.
@@ -777,11 +786,10 @@ func (s *AppState) RetryDraftAttachment(ctx context.Context, botID, localID stri
 	filename := list[idx].Filename
 	bytesCopy := append([]byte(nil), list[idx].LocalBytes...)
 	s.draftAttachments[botID] = list
-	snap := cloneDraftAttachments(list)
 	bgCtx := s.bgCtx
 	s.mu.Unlock()
 
-	s.publishBotDraftAttachments(botID, snap)
+	s.publishBotDraftAttachments(botID)
 	uploadCtx := ctx
 	if uploadCtx == nil {
 		uploadCtx = bgCtx
@@ -811,14 +819,14 @@ func (s *AppState) RemoveDraftAttachment(ctx context.Context, botID, localID str
 	}
 	s.draftAttachments[botID] = next
 	uid := s.cachedUserID
-	snap := cloneDraftAttachments(next)
+	empty := len(next) == 0
 	s.mu.Unlock()
 
-	s.persistBotDraftAttachments(uid, botID, snap)
-	s.publishBotDraftAttachments(botID, snap)
-	if len(snap) == 0 {
+	s.publishBotDraftAttachments(botID)
+	if empty {
 		s.setBotAttachmentNotice(botID, "")
 	}
+	s.persistBotDraftAttachments(uid, botID)
 
 	if remoteDeleteID != "" {
 		delCtx := ctx
@@ -843,9 +851,9 @@ func (s *AppState) ClearDraftAttachments(botID string, deleteRemote bool) {
 	uid := s.cachedUserID
 	s.mu.Unlock()
 
-	s.persistBotDraftAttachments(uid, botID, nil)
-	s.publishBotDraftAttachments(botID, nil)
+	s.publishBotDraftAttachments(botID)
 	s.setBotAttachmentNotice(botID, "")
+	s.persistBotDraftAttachments(uid, botID)
 
 	if deleteRemote {
 		for _, item := range prev {
