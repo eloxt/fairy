@@ -180,7 +180,7 @@ func TestHeadlessMainWindowContinuousChatRecallMemoryAndQuote(t *testing.T) {
 		t.Fatalf("V3 chat header must not render decorative auto-memory badge or bio subtitle")
 	}
 
-	// 2. Recall indicator, Memory single-line whisper + Revert, Quote preview & Retry (V4.2 removed Regenerate)
+	// 2. Recall indicator, Memory single-line whisper + Revert, Quote preview & Retry (V4.2)
 	if !tt.HasText("已召回 1 条冷记忆") {
 		t.Fatalf("expected collapsible recall_meta indicator")
 	}
