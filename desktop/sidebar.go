@@ -888,7 +888,7 @@ func renderNewBotDialog(sh *ShellUI) {
 					})
 				})
 
-				kvRow("自动记忆", func() {
+				kvRow("自动记住重要信息", func() {
 					ui.Switch(autoMemory, "")
 				})
 				kvRow("侧栏置顶", func() {

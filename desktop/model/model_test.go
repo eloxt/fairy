@@ -1227,11 +1227,11 @@ func TestCreateMemoryEnvelopeUnpackAndGlobalRevisionScope(t *testing.T) {
 		t.Fatalf("expected real MemoryDTO written to state, got %+v", app.GlobalMemory.Memories.Peek())
 	}
 	warn := app.GlobalMemory.Warning.Peek()
-	if !strings.Contains(warn, "脱敏") || !strings.Contains(warn, "400") {
+	if !strings.Contains(warn, "已自动隐藏疑似密码或密钥内容") || !strings.Contains(warn, "建议拆成几条") {
 		t.Fatalf("expected redacted_secrets and soft_length_warn in panel Warning, got %q", warn)
 	}
-	if toastTitle == "" || !strings.Contains(toastDesc, "脱敏") {
-		t.Fatalf("expected toast warning, got title=%q desc=%q", toastTitle, toastDesc)
+	if toastTitle == "" || !strings.Contains(toastDesc, "已自动隐藏疑似密码或密钥内容") || !strings.Contains(toastDesc, "内容较长，建议拆成几条") {
+		t.Fatalf("expected de-technified toast warning, got title=%q desc=%q", toastTitle, toastDesc)
 	}
 
 	// Verify P1-8: global revision query explicitly sends scope=global

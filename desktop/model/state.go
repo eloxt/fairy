@@ -1464,22 +1464,46 @@ func (s *AppState) LoadMemoryScope(ctx context.Context, scope protocol.MemorySco
 	return nil
 }
 
+func friendlyMemoryError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		lower := strings.ToLower(apiErr.Message + " " + string(apiErr.Code))
+		if apiErr.Code == protocol.ErrMemoryBudgetExceeded ||
+			(apiErr.StatusCode == 422 && (strings.Contains(lower, "budget") || strings.Contains(lower, "buffer") || strings.Contains(lower, "token") || strings.Contains(lower, "full") || strings.Contains(lower, "limit"))) {
+			return "记忆已满，请先清理几条后再添加"
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "soft buffer") || strings.Contains(lower, "memory_budget_exceeded") || strings.Contains(lower, "hot memory full") || strings.Contains(lower, "token limit") {
+		return "记忆已满，请先清理几条后再添加"
+	}
+	return err.Error()
+}
+
 func (s *AppState) CreateMemory(ctx context.Context, req protocol.CreateMemoryRequest) (CreateMemoryResponse, error) {
 	panel := s.panelForScope(req.Scope)
 	res, err := s.Client.CreateMemory(ctx, req)
 	if err != nil {
-		s.dispatch(func() { panel.Error.Set(err.Error()) })
+		msg := friendlyMemoryError(err)
+		s.dispatch(func() { panel.Error.Set(msg) })
 		return CreateMemoryResponse{}, err
 	}
 
 	var warns []string
+	var toastWarns []string
 	if res.RedactedSecrets {
-		warns = append(warns, "检测到疑似密钥或凭据，已自动脱敏后保存")
+		warns = append(warns, "已自动隐藏疑似密码或密钥内容（已脱敏）")
+		toastWarns = append(toastWarns, "已自动隐藏疑似密码或密钥内容")
 	}
 	if res.SoftLengthWarn {
-		warns = append(warns, "该条记忆超过 400 字，建议精简以节省热记忆预算")
+		warns = append(warns, "内容较长（超过 400 字），建议拆成几条")
+		toastWarns = append(toastWarns, "内容较长，建议拆成几条")
 	}
 	warnText := strings.Join(warns, "；")
+	toastWarnText := strings.Join(toastWarns, "；")
 
 	// Write the real MemoryDTO into state immediately before/alongside authoritative scope refresh.
 	if res.Memory.ID != "" {
@@ -1520,8 +1544,8 @@ func (s *AppState) CreateMemory(ctx context.Context, req protocol.CreateMemoryRe
 		})
 	}
 
-	if warnText != "" {
-		s.toast("记忆已保存（提示）", warnText, "warning")
+	if toastWarnText != "" {
+		s.toast("记忆已保存", toastWarnText, "warning")
 	} else {
 		s.toast("记忆已保存", res.Memory.Content, "info")
 	}
@@ -1530,11 +1554,17 @@ func (s *AppState) CreateMemory(ctx context.Context, req protocol.CreateMemoryRe
 
 func (s *AppState) UpdateMemory(ctx context.Context, mem protocol.MemoryDTO, newContent string, isPinned bool, expiresAt *time.Time, clearExpiry bool) (protocol.MemoryDTO, error) {
 	panel := s.panelForScope(mem.Scope)
+	var tier *protocol.MemoryTier
+	if isPinned && mem.Tier == protocol.MemoryTierCold {
+		hot := protocol.MemoryTierHot
+		tier = &hot
+	}
 	updated, err := s.Client.UpdateMemory(ctx, mem.ID, protocol.UpdateMemoryRequest{
 		Content:     &newContent,
 		IsPinned:    &isPinned,
 		ExpiresAt:   expiresAt,
 		ClearExpiry: clearExpiry,
+		Tier:        tier,
 		Version:     mem.Version,
 	})
 	if err != nil {
@@ -1555,7 +1585,8 @@ func (s *AppState) UpdateMemory(ctx context.Context, mem protocol.MemoryDTO, new
 			})
 			return protocol.MemoryDTO{}, conflictErr
 		}
-		s.dispatch(func() { panel.Error.Set(err.Error()) })
+		msg := friendlyMemoryError(err)
+		s.dispatch(func() { panel.Error.Set(msg) })
 		return protocol.MemoryDTO{}, err
 	}
 	_ = s.LoadMemoryScope(ctx, mem.Scope, mem.BotID)
@@ -1612,7 +1643,7 @@ func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope 
 		b := curBot
 		_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeBot, &b)
 	}
-	s.toast("已撤销记忆变更", "相关记忆与屏蔽项已原子恢复", "info")
+	s.toast("已撤销记忆变更", "已恢复到变更前状态", "info")
 	return nil
 }
 
@@ -1621,7 +1652,7 @@ func (s *AppState) DeleteBlocklistItem(ctx context.Context, item protocol.Memory
 		return err
 	}
 	_ = s.LoadMemoryScope(ctx, item.Scope, item.BotID)
-	s.toast("已移除屏蔽项", item.IntentText, "info")
+	s.toast("已恢复允许记录", item.IntentText, "info")
 	return nil
 }
 

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -519,16 +518,6 @@ func renderMessageRow(
 	}, func(a, b *protocol.QuoteReplyPreviewDTO) bool {
 		return reflect.DeepEqual(a, b)
 	})
-	recallMetaMemo := ui.NewMemoFunc(func() *protocol.RecallMetaDTO {
-		return msgMemo.Get().RecallMeta
-	}, func(a, b *protocol.RecallMetaDTO) bool {
-		return reflect.DeepEqual(a, b)
-	})
-	memEventsMemo := ui.NewMemoFunc(func() []protocol.MemoryEventDTO {
-		return msgMemo.Get().MemoryEvents
-	}, func(a, b []protocol.MemoryEventDTO) bool {
-		return reflect.DeepEqual(a, b)
-	})
 
 	peekLiveRun := func() *model.ActiveRunStream {
 		if run := sh.App.ActiveRunForBot(bot.ID); run != nil {
@@ -613,67 +602,8 @@ func renderMessageRow(
 				return
 			}
 
-			// V4.1 Assistant Bubble: Left-aligned neutral gray (#F3F4F6 / #222227), 18px radius, NO border, NO shadow
+			// V4.3 Completely Silent Assistant Bubble: Left-aligned neutral gray (#F3F4F6 / #212126), 18px radius, ZERO recall tags or memory banners
 			ui.Column().Style(s.MaxWidth(560), s.Gap(5)).Children(func() {
-				// Quiet recall indicator above bubble (reactively tracks liveRun and finalized RecallMeta)
-				ui.Dynamic(func() {
-					meta := recallMetaMemo.Get()
-					if liveRun := liveRunForMsg(); liveRun != nil {
-						if lm := liveRun.RecallMeta.Get(); lm != nil {
-							meta = lm
-						}
-					}
-					if meta == nil {
-						return
-					}
-					open := ui.NewSignal(false)
-					count := meta.ColdMemoryCount + meta.HistorySegmentCount
-					if count == 0 {
-						count = len(meta.Items)
-					}
-					label := meta.Summary
-					if label == "" {
-						label = fmt.Sprintf("%d 条上下文", count)
-					}
-					ui.Column().Style(s.Gap(4), s.Padding(0, 4)).Children(func() {
-						ui.ButtonBase().
-							Label(label).
-							Style(s.Align(s.Center), s.Gap(4), s.Padding(1, 0)).
-							OnClick(func() { open.Set(!open.Peek()) }).
-							Children(func() {
-								ui.Text(label).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr())
-								ui.Text(func() string {
-									if open.Get() {
-										return "▴"
-									}
-									return "▾"
-								}).Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
-							})
-						ui.Show(open, func() {
-							ui.Column().Style(
-								s.BorderWidth(0, 0, 0, 2),
-								s.BorderColor(s.Palette.BorderStrong),
-								s.Padding(2, 0, 2, 10),
-								s.Gap(3),
-							).Children(func() {
-								for _, item := range meta.Items {
-									ui.Textf("%s：%s", item.SourceType, truncateText(item.Snippet, 100)).Style(
-										s.FontSize(11.5),
-										s.TextColor(s.Palette.TextMuted),
-									)
-								}
-								if len(meta.Items) == 0 {
-									ui.Textf("冷记忆 %d 条 · 历史对话 %d 段", meta.ColdMemoryCount, meta.HistorySegmentCount).Style(
-										s.FontSize(11.5),
-										s.TextColor(s.Palette.TextMuted),
-										tnumAttr(),
-									)
-								}
-							})
-						})
-					})
-				})
-
 				ui.Column().Style(
 					s.Background(assistantBubbleColor()),
 					s.Radius(18),
@@ -717,56 +647,6 @@ func renderMessageRow(
 					})
 					ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
 						ui.Text("生成失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
-					})
-				})
-
-				// Single-line quiet memory whisper (NO box/banner, reactively tracks liveRun and finalized MemoryEvents)
-				ui.Dynamic(func() {
-					events := memEventsMemo.Get()
-					if liveRun := liveRunForMsg(); liveRun != nil {
-						if le := liveRun.MemoryEvents.Get(); len(le) > 0 {
-							events = le
-						}
-					}
-					if len(events) == 0 {
-						return
-					}
-					ui.Column().Style(s.Gap(4), s.Padding(2, 4, 0, 4)).Children(func() {
-						for _, ev := range events {
-							e := ev
-							verb := "已记住"
-							if e.Action == protocol.MemoryActionForget || e.Action == protocol.MemoryActionDelete {
-								verb = "已遗忘"
-							}
-							ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-								ui.Textf("%s「%s」", verb, truncateText(e.Summary, 48)).Style(
-									s.FontSize(11.5),
-									s.TextColor(textTertiaryColor()),
-								)
-								textLinkBtn("查看", botAccentColor(sh, bot.ID, bot.IsDefault), func() {
-									if e.Scope == protocol.MemoryScopeGlobal {
-										sh.SettingsTab.Set(SettingsTabProfile)
-										sh.ActiveRoute.Set(RouteSettings)
-										go func() { _ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil) }()
-									} else {
-										sh.InspectorTab.Set(InspectorTabMemory)
-										sh.InspectorOpen.Set(true)
-										bID := bot.ID
-										go func() { _ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeBot, &bID) }()
-									}
-								})
-								if e.CanRevert && e.RevisionID != "" {
-									textLinkBtn("撤销", botAccentColor(sh, bot.ID, bot.IsDefault), func() {
-										var bID *string
-										if e.Scope == protocol.MemoryScopeBot {
-											id := bot.ID
-											bID = &id
-										}
-										go func() { _ = sh.App.RevertRevision(context.Background(), e.RevisionID, e.Scope, bID) }()
-									})
-								}
-							})
-						}
 					})
 				})
 
@@ -845,12 +725,14 @@ func renderMessageHoverBar(
 	}
 
 	bar.Children(func() {
+		if !isUser {
+			miniAct("复制", textTertiaryColor(), func() {
+				copyMessageToClipboard(sh, msgMemo.Peek(), peekLiveRun())
+			})
+		}
 		miniAct("引用", textTertiaryColor(), func() {
 			cp := msgMemo.Peek()
 			sh.App.QuoteTarget.Set(&cp)
-		})
-		miniAct("复制", textTertiaryColor(), func() {
-			copyMessageToClipboard(sh, msgMemo.Peek(), peekLiveRun())
 		})
 		if isUser {
 			ui.Show(func() bool { return sh.App.RetryableMsgIDs.Get()[msgID] }, func() {
