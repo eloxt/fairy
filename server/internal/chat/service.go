@@ -433,6 +433,12 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		return protocol.SendMessageResponse{}, err
 	}
 
+	type supersededEvent struct {
+		seq int64
+		dto protocol.MessageDTO
+	}
+	var supersededEvents []supersededEvent
+
 	now := s.now()
 	var assistantPlaceholder store.Message
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
@@ -443,16 +449,19 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 			if txErr != nil {
 				return txErr
 			}
-			rawSup, _ := json.Marshal(s.enrichMessageDTOWithStore(ctx, tx, updatedPrev))
-			if _, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			supDTO := s.enrichMessageDTOWithStore(ctx, tx, updatedPrev)
+			rawSup, _ := json.Marshal(supDTO)
+			seq, txErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
 				UserID:     userID,
 				EntityType: protocol.SyncEntityMessage,
 				EntityID:   updatedPrev.ID,
 				Op:         protocol.SyncOpUpsert,
 				Payload:    rawSup,
-			}); txErr != nil {
+			})
+			if txErr != nil {
 				return txErr
 			}
+			supersededEvents = append(supersededEvents, supersededEvent{seq: seq, dto: supDTO})
 		}
 
 		parentID := userMsg.ID
@@ -477,6 +486,18 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 	if err != nil {
 		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
 		return protocol.SendMessageResponse{}, err
+	}
+
+	for _, ev := range supersededEvents {
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventMessageCreated,
+			UserID:    userID,
+			ChangeSeq: ev.seq,
+			Data: protocol.MessageCreatedEventData{
+				BotID:   bot.ID,
+				Message: ev.dto,
+			},
+		})
 	}
 
 	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{

@@ -2626,13 +2626,12 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 
 func TestHeadlessV42_ComposerNoFocusRingAndVerticalCentering(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		darkMode bool
-		theme    *ui.Theme
+		name          string
+		theme         *ui.Theme
 		bgR, bgG, bgB uint8
 	}{
-		{"Light", false, buildMacLightTheme(ui.Preferences{}), 0xFF, 0xFF, 0xFF},
-		{"Dark", true, buildMacDarkTheme(ui.Preferences{}), 0x1A, 0x1A, 0x1F},
+		{"Light", buildMacLightTheme(ui.Preferences{}), 0xFF, 0xFF, 0xFF},
+		{"Dark", buildMacDarkTheme(ui.Preferences{}), 0x1A, 0x1A, 0x1F},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sh := newTestShell(t)
@@ -2782,5 +2781,210 @@ func TestHeadlessV42_ComposerNoFocusRingAndVerticalCentering(t *testing.T) {
 				t.Fatalf("expected Send button bottom-aligned inside multi-line capsule (gap ~7px), got %.1f", bottomGap)
 			}
 		})
+	}
+}
+
+func TestHeadlessV42_P1_SidebarDragNoOscillationAcrossHysteresisBand(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-drag",
+		Email:    "drag@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-drag", Name: "Fairy", IsDefault: true, LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	// Direction 1: Start from expanded (240px), drag smoothly left pixel-by-pixel across 148..120 -> MUST flip ONCE at 147px with ZERO rebounds!
+	resizerRect, ok := tt.Find("调整侧边栏宽度")
+	if !ok {
+		t.Fatalf("expected sidebar resizer handle")
+	}
+	startX := resizerRect.X + resizerRect.W/2
+	tt.PressButton(ui.Point{X: startX, Y: 300}, 0, 1)
+
+	prevCompact := sh.App.SidebarCompact.Peek()
+	transitions := 0
+	for targetW := 160; targetW >= 115; targetW-- {
+		x := startX + (float32(targetW) - model.DefaultSidebarWidth)
+		tt.MoveTo(ui.Point{X: x, Y: 300})
+		tt.Frame()
+		cur := sh.App.SidebarCompact.Peek()
+		if cur != prevCompact {
+			transitions++
+			if targetW != 147 || !cur {
+				t.Fatalf("unexpected collapse transition at targetW=%d: prev=%v cur=%v transitions=%d", targetW, prevCompact, cur, transitions)
+			}
+			prevCompact = cur
+		}
+	}
+	tt.ReleaseButton(ui.Point{X: startX + (115 - model.DefaultSidebarWidth), Y: 300}, 0)
+	tt.Advance(300 * time.Millisecond)
+
+	if transitions != 1 || !sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected exactly 1 collapse transition and final SidebarCompact=true, got transitions=%d compact=%v", transitions, sh.App.SidebarCompact.Peek())
+	}
+
+	// Direction 2: Start from 72px compact rail, drag smoothly right pixel-by-pixel across 115..160 -> MUST flip ONCE at 121px with ZERO rebounds!
+	resizerRect2, ok := tt.Find("调整侧边栏宽度")
+	if !ok {
+		t.Fatalf("expected sidebar resizer handle in compact rail")
+	}
+	startX2 := resizerRect2.X + resizerRect2.W/2
+	tt.PressButton(ui.Point{X: startX2, Y: 300}, 0, 1)
+
+	prevCompact = sh.App.SidebarCompact.Peek()
+	transitions = 0
+	for targetW := 115; targetW <= 190; targetW++ {
+		x := startX2 + (float32(targetW) - model.CompactSidebarWidth)
+		tt.MoveTo(ui.Point{X: x, Y: 300})
+		tt.Frame()
+		cur := sh.App.SidebarCompact.Peek()
+		if cur != prevCompact {
+			transitions++
+			if targetW != 121 || cur {
+				t.Fatalf("unexpected expand transition at targetW=%d: prev=%v cur=%v transitions=%d", targetW, prevCompact, cur, transitions)
+			}
+			prevCompact = cur
+		}
+	}
+	tt.ReleaseButton(ui.Point{X: startX2 + (190 - model.CompactSidebarWidth), Y: 300}, 0)
+	tt.Advance(300 * time.Millisecond)
+
+	if transitions != 1 || sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected exactly 1 expand transition and final SidebarCompact=false, got transitions=%d compact=%v", transitions, sh.App.SidebarCompact.Peek())
+	}
+	if w := sh.App.SidebarWidth.Peek(); w < 185 || w > 195 {
+		t.Fatalf("expected final restored width ~190px, got %.1f", w)
+	}
+}
+
+func TestHeadlessV42_P1_WindowsExpandedSidebarNoDuplicateBrand(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "windows"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-win-p12",
+		Email:    "win@fairy.test",
+		Nickname: "WinUser",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	// Use a non-"Fairy" bot name so any "Fairy" text inside sidebar bounds would be a duplicate brand bug!
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-win-p12", Name: "Architect", IsDefault: true, LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1280, 820)
+	tt.Frame()
+
+	// Windows top title bar keeps the single app title "Fairy" at Y < 36, while sidebar below Y >= 36 has NO duplicate "Fairy" brand text!
+	if rect, ok := tt.Find("Fairy"); ok && rect.Y >= 36 {
+		t.Fatalf("Windows expanded sidebar must NOT render duplicate Fairy brand text below 36px titlebar, got rect=%+v", rect)
+	}
+	searchRect, okS := tt.Find("搜索助手")
+	newBotRect, okN := tt.Find("新建助手")
+	if !okS || !okN {
+		t.Fatalf("expected Windows expanded sidebar top actions 搜索助手 & 新建助手, ok=%v/%v", okS, okN)
+	}
+	if searchRect.X < 140 || newBotRect.X < 170 {
+		t.Fatalf("expected Windows sidebar top actions right-aligned, got search=%+v newBot=%+v", searchRect, newBotRect)
+	}
+}
+
+func TestHeadlessV42_P2_CompactRailSearchAndInChatSearchAutoFocus(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-focus",
+		Email:    "focus@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-focus", Name: "Fairy", IsDefault: true, LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-focus", Name: "Architect", LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+	_ = sh.App.SetSidebarCompact(true)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	// 1. Clicking 🔍 in 72px compact rail expands sidebar AND auto-focuses inline search input so typing filters immediately!
+	if err := tt.Click("搜索助手"); err != nil {
+		t.Fatalf("click 搜索助手 in 72px compact rail: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if sh.App.SidebarCompact.Peek() || !sh.SidebarSearchOpen.Peek() {
+		t.Fatalf("expected compact rail 🔍 to expand sidebar and open search, compact=%v searchOpen=%v",
+			sh.App.SidebarCompact.Peek(), sh.SidebarSearchOpen.Peek())
+	}
+	tt.Type("Arch")
+	tt.Frame()
+	if got := sh.App.BotSearchQuery.Peek(); got != "Arch" {
+		t.Fatalf("expected inline sidebar search input to receive keyboard focus immediately after clicking compact rail 🔍, got BotSearchQuery=%q", got)
+	}
+	if !tt.HasText("Architect") {
+		t.Fatalf("expected Architect visible after typing Arch into auto-focused sidebar search")
+	}
+
+	// Dismiss sidebar search via Escape
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 2. Pressing Cmd+F opens in-chat search capsule AND auto-focuses SearchField so typing works immediately!
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Advance(240 * time.Millisecond)
+	if !sh.ChatSearchOpen.Peek() {
+		t.Fatalf("expected ChatSearchOpen=true after Cmd+F")
+	}
+	tt.Type("hello-search")
+	tt.Frame()
+	if !tt.HasText("hello-search") {
+		t.Fatalf("expected in-chat search field to auto-focus on Cmd+F and accept typing immediately, texts=%v", tt.Texts())
+	}
+
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked reads: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
 	}
 }

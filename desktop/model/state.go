@@ -1076,6 +1076,24 @@ func (s *AppState) SendMessage(ctx context.Context, botID, content string, reply
 	return resp, nil
 }
 
+func collectFailedAssistantForTurn(list []protocol.MessageDTO, userMsg protocol.MessageDTO, newAsstID string) []protocol.MessageDTO {
+	var out []protocol.MessageDTO
+	for _, m := range list {
+		if m.Role != protocol.MessageRoleAssistant || m.Status != protocol.MessageStatusFailed || m.ID == newAsstID {
+			continue
+		}
+		belongsToTurn := (m.ParentUserMessageID != nil && *m.ParentUserMessageID == userMsg.ID) ||
+			(m.ParentUserMessageID == nil && m.Seq >= userMsg.Seq)
+		if !belongsToTurn {
+			continue
+		}
+		sup := m
+		sup.Status = protocol.MessageStatusSuperseded
+		out = append(out, sup)
+	}
+	return out
+}
+
 func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg protocol.MessageDTO) (protocol.SendMessageResponse, error) {
 	if s.ActiveRunForBot(botID) != nil {
 		return protocol.SendMessageResponse{}, &APIError{
@@ -1090,14 +1108,31 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		s.setRetryable(userMsg.ID, true)
 		return protocol.SendMessageResponse{}, err
 	}
+
+	// Mark any prior failed assistant reply for this user turn as superseded immediately
+	// in both SQLite cache and the active UI timeline while keeping userMsg's ID/Seq quote anchor intact.
 	uid := s.currentUserID()
+	var storeSuperseded []protocol.MessageDTO
 	if uid != "" && s.Store != nil {
-		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+		if cached, listErr := s.Store.ListMessages(uid, botID, 100); listErr == nil {
+			storeSuperseded = collectFailedAssistantForTurn(cached, userMsg, resp.AssistantMessage.ID)
+		}
+		storeBatch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+2)
+		storeBatch = append(storeBatch, storeSuperseded...)
+		storeBatch = append(storeBatch, resp.UserMessage, resp.AssistantMessage)
+		_ = s.Store.UpsertMessages(uid, storeBatch)
 	}
 	s.dispatch(func() {
-		if s.SelectedBotID.Peek() == botID {
-			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+		if s.SelectedBotID.Peek() != botID {
+			return
 		}
+		cur := s.Messages.Peek()
+		uiSuperseded := collectFailedAssistantForTurn(cur, userMsg, resp.AssistantMessage.ID)
+		batch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+len(uiSuperseded)+2)
+		batch = append(batch, storeSuperseded...)
+		batch = append(batch, uiSuperseded...)
+		batch = append(batch, resp.UserMessage, resp.AssistantMessage)
+		s.Messages.Set(mergeMessagesBySeq(cur, batch))
 	})
 	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
 	return resp, nil

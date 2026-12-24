@@ -136,7 +136,7 @@ func renderChatArea(sh *ShellUI) {
 				).DragWindow()
 			}
 
-			// Centered Floating Bot Capsule Header + Right Floating Search / Reopen Inspector Circle Buttons
+			// Centered Floating Bot Capsule Header + In-Chat Search Capsule
 			renderFloatingChatHeader(sh, b)
 
 			// Bottom soft vertical fade mask (pure flat linear gradient, ZERO blur/glass)
@@ -174,10 +174,27 @@ func newChatHeaderMetaMemo(sh *ShellUI, initialBot protocol.BotDTO) *ui.Memo[cha
 }
 
 func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
+	ctx := ui.Current()
 	botID := initialBot.ID
 	headerMeta := newChatHeaderMetaMemo(sh, initialBot)
 	searchQuery := ui.NewSignal("")
 	searchHits := ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil)
+	var chatSearchInputEl ui.Element
+
+	chatSearchInit := false
+	ui.Watch(sh.ChatSearchOpen.Get, func(open, _ bool) {
+		if !chatSearchInit {
+			chatSearchInit = true
+			return
+		}
+		if open && ctx != nil {
+			ctx.Post(func() {
+				if chatSearchInputEl.Valid() {
+					chatSearchInputEl.Focus()
+				}
+			})
+		}
+	})
 
 	runLocalSearch := func() {
 		q := strings.TrimSpace(searchQuery.Peek())
@@ -285,7 +302,9 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 				s.Gap(8),
 			).Children(func() {
 				renderIcon(sh, "magnifyingglass", svgSearch, 13.5, textTertiaryColor())
-				ui.SearchField(searchQuery).Placeholder("查找消息…").OnSubmit(runLocalSearch).Style(s.Grow(1))
+				sf := ui.SearchField(searchQuery).Placeholder("查找消息…").OnSubmit(runLocalSearch)
+				sf.Style(s.Grow(1))
+				chatSearchInputEl = sf.Element
 				ui.Dynamic(func() {
 					if n := len(searchHits.Get()); n > 0 {
 						ui.Textf("%d 条", n).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr())

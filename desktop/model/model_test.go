@@ -923,6 +923,115 @@ func TestClientMsgIDPureUUIDAndInPlaceRetry(t *testing.T) {
 	}
 }
 
+func TestRetryUserMessageImmediatelySupersedesFailedAssistantAndPreservesAnchor(t *testing.T) {
+	now := time.Now().UTC()
+	releaseStream := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseStream) }) }
+	defer release()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/bot-1/messages/u-m1/retry":
+			writeOK(w, http.StatusCreated, protocol.SendMessageResponse{
+				UserMessage:      protocol.MessageDTO{ID: "u-m1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "需要重试的提问", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				AssistantMessage: protocol.MessageDTO{ID: "a-new-2", BotID: "bot-1", Seq: 3, Role: protocol.MessageRoleAssistant, ParentUserMessageID: strPtr("u-m1"), Status: protocol.MessageStatusStreaming, CreatedAt: now.Add(2 * time.Second)},
+				RunID:            "run-retry-hold",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-retry-hold/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+			select {
+			case <-releaseStream:
+			case <-r.Context().Done():
+			}
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "retry_supersede.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
+	app := NewAppState(st, client, NewMemorySecretStore())
+	defer app.Shutdown()
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u1", Name: "Fairy", LastMessagePreview: "初始预览", UnreadCount: 0},
+		{ID: "bot-2", UserID: "u1", Name: "Other", LastMessagePreview: "其他会话", UnreadCount: 0},
+	})
+	app.SelectedBotID.Set("bot-1")
+
+	userMsg := protocol.MessageDTO{ID: "u-m1", BotID: "bot-1", UserID: "u1", Seq: 1, Role: protocol.MessageRoleUser, Content: "需要重试的提问", Status: protocol.MessageStatusCompleted, CreatedAt: now}
+	failedAsst := protocol.MessageDTO{ID: "a-fail-1", BotID: "bot-1", UserID: "u1", Seq: 2, Role: protocol.MessageRoleAssistant, ParentUserMessageID: strPtr("u-m1"), Content: "旧失败气泡", Status: protocol.MessageStatusFailed, CreatedAt: now.Add(time.Second)}
+	if err := st.UpsertMessages("u1", []protocol.MessageDTO{userMsg, failedAsst}); err != nil {
+		t.Fatalf("seed UpsertMessages: %v", err)
+	}
+	app.Messages.Set([]protocol.MessageDTO{userMsg, failedAsst})
+	app.RetryableMsgIDs.Set(map[string]bool{"u-m1": true})
+
+	// Retry while SSE stream is still open: old failed assistant bubble MUST vanish immediately!
+	if _, err := app.RetryUserMessage(context.Background(), "bot-1", userMsg); err != nil {
+		t.Fatalf("RetryUserMessage: %v", err)
+	}
+
+	var curMsgs []protocol.MessageDTO
+	app.RunOnUI(func() { curMsgs = append([]protocol.MessageDTO(nil), app.Messages.Peek()...) })
+	if len(curMsgs) != 2 {
+		t.Fatalf("expected exactly 2 messages (u-m1 + a-new-2) immediately after retry, got %+v", curMsgs)
+	}
+	if curMsgs[0].ID != "u-m1" || curMsgs[0].Seq != 1 {
+		t.Fatalf("expected original user quote anchor (u-m1, seq=1) preserved, got %+v", curMsgs[0])
+	}
+	if curMsgs[1].ID != "a-new-2" {
+		t.Fatalf("expected new streaming assistant a-new-2 (and old a-fail-1 gone), got %+v", curMsgs[1])
+	}
+
+	// SQLite local cache must also exclude superseded a-fail-1
+	cached, err := st.ListMessages("u1", "bot-1", 50)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	for _, m := range cached {
+		if m.ID == "a-fail-1" {
+			t.Fatalf("superseded failed assistant a-fail-1 must not remain visible in SQLite cache: %+v", cached)
+		}
+	}
+
+	// Realtime superseded broadcast on a non-selected bot must remove from cache without bumping unread/preview
+	supOther := protocol.MessageDTO{ID: "a-other-fail", BotID: "bot-2", UserID: "u1", Seq: 5, Role: protocol.MessageRoleAssistant, Content: "旧错误", Status: protocol.MessageStatusSuperseded, CreatedAt: now}
+	rawSup, _ := json.Marshal(protocol.MessageCreatedEventData{BotID: "bot-2", Message: supOther})
+	app.handleRealtimeUserEvent(context.Background(), protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMessageCreated,
+		UserID:    "u1",
+		ChangeSeq: 1,
+	}, rawSup)
+	b2 := app.BotByID("bot-2")
+	if b2 == nil || b2.UnreadCount != 0 || b2.LastMessagePreview != "其他会话" {
+		t.Fatalf("superseded realtime event must not bump unread or overwrite preview on background bot, got %+v", b2)
+	}
+
+	// Cleanly release the held SSE stream and wait for the background stream goroutine to exit before returning.
+	release()
+	app.Shutdown()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var streaming bool
+		app.RunOnUI(func() { streaming = app.StreamingBotIDs.Peek()["bot-1"] })
+		if app.ActiveRunForBot("bot-1") == nil && !streaming {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestStopRunWaitsForStoppedSSEAndFallbackTimeout(t *testing.T) {
 	now := time.Now().UTC()
 	run1StopCh := make(chan struct{})

@@ -126,18 +126,10 @@ func renderSidebar(sh *ShellUI) {
 					s.NoShrink(true),
 					s.Padding(0, 10, 0, 14),
 					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
+					s.Justify(s.End),
 					s.Gap(6),
 				).Children(func() {
-					ui.Text("Fairy").Style(
-						s.FontSize(13.5),
-						s.FontWeight(s.Semibold),
-						s.TextColor(s.Palette.Text),
-						s.SingleLine(true),
-					)
-					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-						renderSidebarTopActions(sh)
-					})
+					renderSidebarTopActions(sh)
 				})
 			}
 		})
@@ -448,6 +440,7 @@ func renderSidebarResizer(sh *ShellUI) {
 	ctx := ui.Current()
 	hovered := ui.NewSignal(false)
 	var dragging bool
+	var startedCompact bool
 	var startX, startW float32
 
 	// If route leaves RouteChat mid-drag before pointer release, always clear SidebarDragging
@@ -512,8 +505,9 @@ func renderSidebarResizer(sh *ShellUI) {
 					return
 				}
 				dragging = true
+				startedCompact = sh.App.SidebarCompact.Peek()
 				startX = ev.Window.X
-				if sh.App.SidebarCompact.Peek() {
+				if startedCompact {
 					startW = model.CompactSidebarWidth
 				} else {
 					startW = sh.App.SidebarWidth.Peek()
@@ -525,20 +519,34 @@ func renderSidebarResizer(sh *ShellUI) {
 					return
 				}
 				raw := startW + (ev.Window.X - startX)
-				if !sh.App.SidebarCompact.Peek() {
+				if !startedCompact {
+					// Started from expanded state: single threshold at 148px for this drag gesture (zero oscillation in 121..147px).
 					if raw < model.SidebarCompactCollapseThreshold {
-						sh.SidebarSearchOpen.Set(false)
-						sh.App.BotSearchQuery.Set("")
-						sh.App.SidebarCompact.Set(true)
+						if !sh.App.SidebarCompact.Peek() {
+							sh.SidebarSearchOpen.Set(false)
+							sh.App.BotSearchQuery.Set("")
+							sh.App.SidebarCompact.Set(true)
+						}
 						return
+					}
+					if sh.App.SidebarCompact.Peek() {
+						sh.App.SidebarCompact.Set(false)
 					}
 					sh.App.SidebarWidth.Set(model.ClampSidebarWidth(raw))
 					return
 				}
-				// Currently in 72px icon-only rail mode: drag right past > 120px restores expanded state.
+				// Started from 72px compact rail: single threshold at 120px for this drag gesture (zero oscillation in 121..147px).
 				if raw > model.SidebarCompactExpandThreshold {
-					sh.App.SidebarCompact.Set(false)
+					if sh.App.SidebarCompact.Peek() {
+						sh.App.SidebarCompact.Set(false)
+					}
 					sh.App.SidebarWidth.Set(model.ClampSidebarWidth(raw))
+					return
+				}
+				if !sh.App.SidebarCompact.Peek() {
+					sh.SidebarSearchOpen.Set(false)
+					sh.App.BotSearchQuery.Set("")
+					sh.App.SidebarCompact.Set(true)
 				}
 			case ui.PointerRelease, ui.PointerCancel:
 				if !dragging {
