@@ -321,23 +321,10 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		}
 	}
 
-	// Allocate shared multimodal budgets newest-first: current turn -> quoted re-anchored images -> newest prior fidelity turns.
+	// Allocate shared multimodal budgets newest-first: current turn FIRST -> quoted re-anchored images -> newest prior fidelity turns.
 	budget := &multimodalBudget{
 		remainingImages:    MaxTurnImages,
 		remainingDocTokens: MaxTurnDocTokens,
-	}
-
-	// Reserve room for up to 2 quoted historical images when present (ensuring quote re-anchoring works even alongside recent attachments).
-	if len(quoteImages) > MaxQuoteImages {
-		quoteImages = quoteImages[:MaxQuoteImages]
-	}
-	if len(quoteImages) > 0 {
-		// Reserve quote image slots so current message doesn't accidentally starve them if it has <= 2 images,
-		// while still keeping total turn images <= MaxTurnImages.
-		if len(quoteImages) > budget.remainingImages {
-			quoteImages = quoteImages[:budget.remainingImages]
-		}
-		budget.remainingImages -= len(quoteImages)
 	}
 
 	// Prepare current user prompt text (preserve DB content="" for attachment-only messages, inject hidden prompt for LLM).
@@ -346,7 +333,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		currText = hiddenAttachmentOnlyPrompt
 	}
 
-	// Build current user multimodal message FIRST so it gets top budget priority.
+	// Build current user multimodal message FIRST so latest turn's own images & documents get top priority.
 	currBuilt := a.buildMultimodalUserMessage(
 		ctx,
 		currText,
@@ -355,8 +342,24 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		in.Model.SupportsVision,
 		true,
 		budget,
-		quoteImages,
+		nil,
 	)
+
+	// Allocate remaining image budget (up to MaxQuoteImages) to re-anchored quoted historical images.
+	if len(quoteImages) > 0 && budget.remainingImages > 0 {
+		limit := min(len(quoteImages), min(MaxQuoteImages, budget.remainingImages))
+		chosenQuote := quoteImages[:limit]
+		budget.remainingImages -= len(chosenQuote)
+		if len(currBuilt.Parts) == 0 {
+			if currBuilt.Content != "" {
+				currBuilt.Parts = append(currBuilt.Parts, llm.ContentPart{
+					Type: llm.ContentPartText,
+					Text: currBuilt.Content,
+				})
+			}
+		}
+		currBuilt.Parts = append(currBuilt.Parts, chosenQuote...)
+	}
 
 	// Build recent messages: allocate fidelity budget to fidelityIndices newest-first, degrade older ones to summary_placeholder.
 	recentChats := make([]llm.ChatMessage, len(recentMsgs))
@@ -866,22 +869,67 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 	}
 
 	quotedBody := strings.TrimSpace(quoted.Content)
-	if len(quotedAtts) > 0 {
+	quotedTextTokens := store.EstimateTokens(quotedBody)
+	if quotedTextTokens > maxBodyTokens {
+		quotedBody = truncateHeadTailToTokens(quotedBody, maxBodyTokens)
+		quotedTextTokens = store.EstimateTokens(quotedBody)
+	}
+	remainingDocBudget := maxBodyTokens - quotedTextTokens
+	if remainingDocBudget < 0 {
+		remainingDocBudget = 0
+	}
+
+	if len(quotedAtts) > 0 && remainingDocBudget > 0 {
 		attSections := make([]string, 0, len(quotedAtts))
 		for _, att := range quotedAtts {
+			if remainingDocBudget <= 0 {
+				break
+			}
 			if att.Kind == protocol.AttachmentKindDocument && strings.TrimSpace(att.ExtractedText) != "" {
-				docBudget := max(200, maxBodyTokens-store.EstimateTokens(quotedBody)-60)
-				excerpt, trunc := selectDocumentContent(att.ExtractedText, query, docBudget, att.ExtractedTruncated)
-				truncStr := "false"
-				if trunc {
-					truncStr = "true"
+				wrapperSkeleton := fmt.Sprintf(
+					"<user_attachment filename=%q kind=\"document\" truncated=\"true\">\n%s\n\n</user_attachment>",
+					att.Filename, attachmentPromptNotice,
+				)
+				wrapperTokens := store.EstimateTokens(wrapperSkeleton) + 4
+				availForDoc := remainingDocBudget - wrapperTokens
+				if availForDoc >= 60 {
+					excerpt, trunc := selectDocumentContent(att.ExtractedText, query, availForDoc, att.ExtractedTruncated)
+					truncStr := "false"
+					if trunc {
+						truncStr = "true"
+					}
+					section := fmt.Sprintf(
+						"<user_attachment filename=%q kind=\"document\" truncated=\"%s\">\n%s\n%s\n</user_attachment>",
+						att.Filename, truncStr, attachmentPromptNotice, excerpt,
+					)
+					secToks := store.EstimateTokens(section)
+					if secToks > remainingDocBudget {
+						trimBudget := availForDoc - (secToks - remainingDocBudget) - 4
+						if trimBudget >= 40 {
+							excerpt = truncateToTokens(excerpt, trimBudget)
+							section = fmt.Sprintf(
+								"<user_attachment filename=%q kind=\"document\" truncated=\"true\">\n%s\n%s\n</user_attachment>",
+								att.Filename, attachmentPromptNotice, excerpt,
+							)
+							secToks = store.EstimateTokens(section)
+						}
+					}
+					if secToks <= remainingDocBudget {
+						attSections = append(attSections, section)
+						remainingDocBudget -= secToks
+						if remainingDocBudget < 0 {
+							remainingDocBudget = 0
+						}
+						continue
+					}
 				}
-				attSections = append(attSections, fmt.Sprintf(
-					"<user_attachment filename=%q kind=\"document\" truncated=\"%s\">\n%s\n%s\n</user_attachment>",
-					att.Filename, truncStr, attachmentPromptNotice, excerpt,
-				))
-			} else if ph := strings.TrimSpace(att.SummaryPlaceholder); ph != "" {
-				attSections = append(attSections, ph)
+			}
+			if ph := strings.TrimSpace(att.SummaryPlaceholder); ph != "" {
+				phToks := store.EstimateTokens(ph)
+				if phToks <= remainingDocBudget {
+					attSections = append(attSections, ph)
+					remainingDocBudget -= phToks
+				}
 			}
 		}
 		if len(attSections) > 0 {
@@ -893,10 +941,6 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 		}
 	}
 	quotedTokens := store.EstimateTokens(quotedBody)
-	if quotedTokens > maxBodyTokens {
-		quotedBody = truncateHeadTailToTokens(quotedBody, maxBodyTokens)
-		quotedTokens = store.EstimateTokens(quotedBody)
-	}
 
 	remaining := QuoteBudgetTokens - overheadTokens - quotedTokens
 	var neighbors []store.Message

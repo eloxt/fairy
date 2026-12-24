@@ -807,28 +807,43 @@ func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Si
 						conn := item
 						rowSig := ui.NewSignal(conn.IsEnabled)
 						swInit := false
+						swReverting := false
 						ui.Watch(rowSig.Get, func(on, prev bool) {
 							if !swInit {
 								swInit = true
+								return
+							}
+							if swReverting {
+								swReverting = false
 								return
 							}
 							if on == prev {
 								return
 							}
 							if sh.App.OfflineMode.Peek() {
+								swReverting = true
 								rowSig.Set(!on)
 								if errSig != nil {
 									errSig.Set("当前处于离线只读模式")
 								}
 								return
 							}
+							startUID := ""
+							if u := sh.App.CurrentUser.Peek(); u != nil {
+								startUID = u.ID
+							}
 							go func(srcKey string, next bool) {
 								_, err := sh.App.UpdateBotConnector(context.Background(), botID, srcKey, next)
 								if err != nil {
 									sh.App.RunOnUI(func() {
-										if !alive {
+										curUID := ""
+										if u := sh.App.CurrentUser.Peek(); u != nil {
+											curUID = u.ID
+										}
+										if !alive || curUID != startUID {
 											return
 										}
+										swReverting = true
 										rowSig.Set(!next)
 										if errSig != nil {
 											errSig.Set("更新外部连接失败：" + formatAdminAPIError(err))

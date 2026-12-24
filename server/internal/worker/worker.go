@@ -449,12 +449,40 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		return nil
 	}
 
+	msgIDs := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+			continue
+		}
+		msgIDs = append(msgIDs, m.ID)
+	}
+	attMap, _ := w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
+
 	var transcript strings.Builder
 	for _, m := range msgs {
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
 		}
-		transcript.WriteString(fmt.Sprintf("%s: %s\n", m.Role, m.Content))
+		lineContent := strings.TrimSpace(m.Content)
+		if atts := attMap[m.ID]; len(atts) > 0 {
+			placeholders := make([]string, 0, len(atts))
+			for _, att := range atts {
+				if ph := strings.TrimSpace(att.SummaryPlaceholder); ph != "" {
+					placeholders = append(placeholders, ph)
+				}
+			}
+			if len(placeholders) > 0 {
+				if lineContent != "" {
+					lineContent += " " + strings.Join(placeholders, " ")
+				} else {
+					lineContent = strings.Join(placeholders, " ")
+				}
+			}
+		}
+		if lineContent == "" {
+			continue
+		}
+		transcript.WriteString(fmt.Sprintf("%s: %s\n", m.Role, lineContent))
 	}
 	if strings.TrimSpace(transcript.String()) == "" {
 		return nil

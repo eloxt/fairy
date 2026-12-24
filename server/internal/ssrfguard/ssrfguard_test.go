@@ -40,6 +40,13 @@ func TestIsBlockedIP_FullMatrix(t *testing.T) {
 		"::ffff:127.0.0.1",
 		"::ffff:10.1.1.5",
 		"::ffff:169.254.169.254",
+		"::127.0.0.1",
+		"64:ff9b::127.0.0.1",
+		"64:ff9b:1::1",
+		"2001::1",
+		"2002:7f00:0001::1",
+		"fe80::1%en0",
+		"2606:4700:4700::1111%en0",
 	}
 	for _, raw := range blocked {
 		ip := netip.MustParseAddr(raw)

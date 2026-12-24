@@ -3967,6 +3967,7 @@ func (s *AppState) ActivateAdminModel(ctx context.Context, modelID string) (prot
 }
 
 func (s *AppState) LoadAdminAll(ctx context.Context) error {
+	uid, connGen := s.currentConnGen()
 	users, err := s.Client.AdminListUsers(ctx, "")
 	if err != nil {
 		return err
@@ -3987,6 +3988,9 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 	oauthApps, oauthErr := s.Client.AdminListOAuthApps(ctx)
 	mcpServers, mcpErr := s.Client.AdminListMCPServers(ctx)
 	mcpPolicy, policyErr := s.Client.AdminGetPersonalMCPPolicy(ctx)
+	if !s.isConnGenCurrent(uid, connGen) {
+		return nil
+	}
 	var publicModels []protocol.ModelDTO
 	for _, m := range models {
 		if m.Provider != protocol.ProviderEmbedding && m.IsEnabled {
@@ -3997,6 +4001,9 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		s.SyncActiveModelVisionFromModels(publicModels)
 	}
 	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, connGen) {
+			return
+		}
 		s.AdminUsers.Set(users)
 		s.AdminModels.Set(models)
 		st := settings

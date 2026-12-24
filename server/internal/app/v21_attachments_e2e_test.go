@@ -60,10 +60,13 @@ func newV21TestEnv(t *testing.T, fp *llm.FakeProvider, attStorage attachment.Att
 	if attStorage == nil {
 		attStorage = attachment.NewMemoryAttachmentStorage()
 	}
-	application := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
+	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
 		LLMRouter:         router,
 		AttachmentStorage: attStorage,
 	})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions: %v", err)
+	}
 	if err := application.Bootstrap(context.Background()); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
@@ -311,11 +314,16 @@ func TestV21_UploadDownloadThumbnailSecurityAndPermissions(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("SVG spoofed as png status=%d, want 400", resp.StatusCode)
 	}
-	// >4096px PNG -> 400
-	widePNG := makeSizedPNG(t, 4100, 10, color.RGBA{R: 1, G: 2, B: 3, A: 255})
+	// 5K Retina PNG (5120x10) is accepted under 8192x8192 / 32M pixel limit; >8192px PNG -> 400.
+	retinaPNG := makeSizedPNG(t, 5120, 10, color.RGBA{R: 1, G: 2, B: 3, A: 255})
+	resp, _ = uploadAttachment(t, env.server.URL, fairyBot.ID, ownerToken, "retina5k.png", "image/png", retinaPNG)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("5120x10 PNG status=%d, want 201", resp.StatusCode)
+	}
+	widePNG := makeSizedPNG(t, 8200, 10, color.RGBA{R: 1, G: 2, B: 3, A: 255})
 	resp, _ = uploadAttachment(t, env.server.URL, fairyBot.ID, ownerToken, "wide.png", "image/png", widePNG)
 	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf(">4096px PNG status=%d, want 400", resp.StatusCode)
+		t.Fatalf(">8192px PNG status=%d, want 400", resp.StatusCode)
 	}
 	// 30-byte VP8X stub -> 400
 	var vp8x bytes.Buffer
@@ -827,5 +835,84 @@ func TestV21_LocalFSStorage_BotDeleteCascade_AndOrphanPendingGC(t *testing.T) {
 	}
 	if processed, err := env.app.Worker.ProcessOne(ctx, time.Now().UTC()); err != nil || !processed {
 		t.Fatalf("ProcessOne attachment_gc: processed=%v err=%v", processed, err)
+	}
+}
+
+func TestV21_AppStartupFailsFastWhenDataDirUnwritable(t *testing.T) {
+	// Point DataDir to an existing regular file so MkdirAll(DataDir/attachments) MUST fail cleanly
+	// instead of silently falling back to ephemeral in-memory storage (P1-6).
+	blockingFile := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blockingFile, []byte("blocker"), 0o600); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+	cfg := config.Config{
+		Addr:            ":0",
+		Mode:            config.ModeAll,
+		DataDir:         blockingFile,
+		JWTSecret:       "test-secret-0123456789abcdef0123456789",
+		AccessTokenTTL:  15 * time.Minute,
+		RefreshTokenTTL: 24 * time.Hour,
+	}
+	memBus := realtime.NewMemoryBus()
+	memCache := realtime.NewMemoryStateCache()
+	t.Cleanup(func() {
+		_ = memBus.Close()
+		_ = memCache.Close()
+	})
+	if _, err := app.NewWithOptions(cfg, store.NewMemoryStore(), memBus, memCache, app.Options{}); err == nil {
+		t.Fatalf("expected app.NewWithOptions to fail fast when DataDir is unwritable/invalid, got nil error")
+	}
+}
+
+func TestV21_CodeMarkupAndHTMLUploadSafeDownloadHeaders(t *testing.T) {
+	fp := llm.NewFakeProvider(llm.FakeStreamStep{Chunks: []string{"Reviewed code files."}})
+	env, token, fairyBot, _ := newV21TestEnv(t, fp, nil, true)
+
+	// 1. .vue with <script setup> and <svg> must upload cleanly.
+	vueCode := []byte("<template><svg viewBox=\"0 0 16 16\"></svg></template>\n<script setup lang=\"ts\">\nconst msg = 'ok'\n</script>\n")
+	resp, raw := uploadAttachment(t, env.server.URL, fairyBot.ID, token, "App.vue", "text/plain", vueCode)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected .vue upload 201, got %d %s", resp.StatusCode, string(raw))
+	}
+
+	// 2. .md with inline <svg> example must upload cleanly.
+	mdCode := []byte("# Icons\n```xml\n<svg><circle r=\"4\"/></svg>\n```\n")
+	resp, raw = uploadAttachment(t, env.server.URL, fairyBot.ID, token, "icons.md", "text/markdown", mdCode)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected .md upload 201, got %d %s", resp.StatusCode, string(raw))
+	}
+
+	// 3. .html uploads cleanly and downloads strictly as text/plain + attachment + nosniff + sandbox CSP.
+	htmlCode := []byte("<!doctype html><html><body><script>alert(1)</script><p>Doc</p></body></html>")
+	resp, raw = uploadAttachment(t, env.server.URL, fairyBot.ID, token, "spec.html", "text/html", htmlCode)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected .html upload 201, got %d %s", resp.StatusCode, string(raw))
+	}
+	htmlDTO := decodeEnvelope[protocol.AttachmentDTO](t, raw).Data
+	if htmlDTO.MIMEType != "text/plain; charset=utf-8" {
+		t.Fatalf("expected .html stored MIME text/plain; charset=utf-8, got %q", htmlDTO.MIMEType)
+	}
+
+	dlReq, _ := http.NewRequest(http.MethodGet, env.server.URL+"/v1/attachments/"+htmlDTO.ID, nil)
+	dlReq.Header.Set("Authorization", "Bearer "+token)
+	dlResp, err := http.DefaultClient.Do(dlReq)
+	if err != nil {
+		t.Fatalf("GET html attachment: %v", err)
+	}
+	defer dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 downloading .html attachment, got %d", dlResp.StatusCode)
+	}
+	if ct := dlResp.Header.Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("expected Content-Type text/plain; charset=utf-8, got %q", ct)
+	}
+	if cd := dlResp.Header.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") {
+		t.Fatalf("expected attachment Content-Disposition, got %q", cd)
+	}
+	if xcto := dlResp.Header.Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options nosniff, got %q", xcto)
+	}
+	if csp := dlResp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
+		t.Fatalf("expected sandbox Content-Security-Policy, got %q", csp)
 	}
 }

@@ -767,7 +767,7 @@ func (s *PostgresStore) CompleteToolApproval(ctx context.Context, userID, approv
 		    result_summary = $4,
 		    error_message = $5,
 		    updated_at = $6
-		WHERE id = $1::uuid AND user_id = $2::uuid
+		WHERE id = $1::uuid AND user_id = $2::uuid AND status = 'executing'
 		RETURNING `+toolApprovalCols,
 		approvalID, userID, string(status), resultSummary, errMsg, now,
 	)
@@ -788,7 +788,7 @@ func (s *PostgresStore) ExpirePendingToolApprovals(ctx context.Context, now time
 			SELECT id
 			FROM tool_approvals
 			WHERE status = 'pending' AND expires_at <= $1
-			ORDER BY expires_at ASC, id ASC
+			ORDER BY id ASC
 			LIMIT $2
 			FOR UPDATE SKIP LOCKED
 		)

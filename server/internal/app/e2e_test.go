@@ -47,7 +47,10 @@ func newTestEnv(t *testing.T) *testEnv {
 	memBus := realtime.NewMemoryBus()
 	memCache := realtime.NewMemoryStateCache()
 
-	application := app.New(cfg, memStore, memBus, memCache)
+	application, err := app.New(cfg, memStore, memBus, memCache)
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
 	if err := application.Bootstrap(context.Background()); err != nil {
 		t.Fatalf("bootstrap owner: %v", err)
 	}

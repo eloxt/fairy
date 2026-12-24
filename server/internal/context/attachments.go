@@ -196,11 +196,19 @@ func selectDocumentContent(text, query string, allowedTokens int, alreadyTruncat
 		return trimmed, alreadyTruncated
 	}
 
+	const relevanceSep = "\n\n[... 已按提问相关性抽取文档重点段落 ...]\n\n"
+	sepTokens := store.EstimateTokens(relevanceSep)
+
 	headBudget := DocHeadTokens
 	relBudget := DocRelevantTokens
 	if allowedTokens < MaxSingleDocTokens {
 		headBudget = (allowedTokens * 60) / 100
 		relBudget = allowedTokens - headBudget
+	}
+	if relBudget > sepTokens {
+		relBudget -= sepTokens
+	} else {
+		relBudget = 0
 	}
 
 	headText := truncateToTokens(trimmed, headBudget)
@@ -213,7 +221,7 @@ func selectDocumentContent(text, query string, allowedTokens int, alreadyTruncat
 	if relevant == "" {
 		return headText, true
 	}
-	return headText + "\n\n[... 已按提问相关性抽取文档重点段落 ...]\n\n" + relevant, true
+	return headText + relevanceSep + relevant, true
 }
 
 func extractRelevantDocChunks(text, query string, maxTokens int) string {

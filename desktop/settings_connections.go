@@ -142,6 +142,29 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		oauthGen++
 	})
 
+	// Reset modals, pending OAuth state, and busy flags on account switch or logout.
+	userWatchInit := false
+	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
+		if !userWatchInit {
+			userWatchInit = true
+			return
+		}
+		connModalGen++
+		oauthGen++
+		pendingOAuthKey.Set("")
+		disconnectOpen.Set(false)
+		deleteMCPOpen.Set(false)
+		modalOpen.Set(false)
+		modalSaving.Set(false)
+		modalTesting.Set(false)
+		modalErr.Set("")
+		modalTestOK.Set("")
+		authSecretSig.Set("")
+		customHeadersSig.Set("")
+		pageErr.Set("")
+		pageNotice.Set("")
+	})
+
 	// Clear waiting OAuth badge automatically when SSE refreshes the connector to connected.
 	ovWatchInit := false
 	ui.Watch(sh.App.ConnectionsOverview.Get, func(ov, _ *protocol.ConnectionsOverviewResponse) {
@@ -589,9 +612,14 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 								}
 								rowToggle := ui.NewSignal(enabledInit)
 								swInit := false
+								swReverting := false
 								ui.Watch(rowToggle.Get, func(on, prev bool) {
 									if !swInit {
 										swInit = true
+										return
+									}
+									if swReverting {
+										swReverting = false
 										return
 									}
 									if on == prev {
@@ -605,6 +633,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 												if !tabAlive || currentAccountID() != startUID {
 													return
 												}
+												swReverting = true
 												rowToggle.Set(!next)
 												pageErr.Set(formatAdminAPIError(err))
 											})
@@ -687,9 +716,14 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 								srv := item
 								rowToggle := ui.NewSignal(srv.IsEnabled)
 								swInit := false
+								swReverting := false
 								ui.Watch(rowToggle.Get, func(on, prev bool) {
 									if !swInit {
 										swInit = true
+										return
+									}
+									if swReverting {
+										swReverting = false
 										return
 									}
 									if on == prev {
@@ -705,6 +739,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 												if !tabAlive || currentAccountID() != startUID {
 													return
 												}
+												swReverting = true
 												rowToggle.Set(!next)
 												pageErr.Set(formatAdminAPIError(err))
 											})

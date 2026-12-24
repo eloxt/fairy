@@ -708,17 +708,21 @@ func renderMessageRow(
 		if !ok || len(parent.Attachments) == 0 {
 			return ""
 		}
-		var hasTruncated, hasScannedWarn bool
+		visionOK := sh.App.ActiveModelSupportsVision.Get()
+		var warnMsg string
+		var hasTruncated bool
 		for _, a := range parent.Attachments {
+			if w := strings.TrimSpace(a.ParseWarning); w != "" && warnMsg == "" {
+				warnMsg = w
+			} else if !visionOK && a.IsScannedPDF && warnMsg == "" {
+				warnMsg = protocol.ScannedPDFUnreadableWarning
+			}
 			if a.ExtractedTruncated {
 				hasTruncated = true
 			}
-			if strings.TrimSpace(a.ParseWarning) != "" {
-				hasScannedWarn = true
-			}
 		}
-		if hasScannedWarn {
-			return protocol.ScannedPDFUnreadableWarning
+		if warnMsg != "" {
+			return warnMsg
 		}
 		if hasTruncated {
 			return protocol.DocumentTruncatedNotice

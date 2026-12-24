@@ -13,14 +13,20 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -386,10 +392,14 @@ func TestParseUpload_ImageSecurityRejections(t *testing.T) {
 		t.Fatalf("spoofed VP8X WebP err = %v, want 400 AppError", err)
 	}
 
-	// 5. Image exceeding 4096px dimension limit -> 400.
-	widePNG := makeTestPNG(t, 4100, 16)
+	// 5. 5K Retina (5120x16) accepted under 8192x8192 / 32M limit; >8192px dimension -> 400.
+	retinaPNG := makeTestPNG(t, 5120, 16)
+	if _, err := ParseUpload(ctx, "retina5k.png", "image/png", retinaPNG); err != nil {
+		t.Fatalf("5120x16 PNG should be accepted under 8192x8192 limit, got err: %v", err)
+	}
+	widePNG := makeTestPNG(t, 8200, 16)
 	if _, err := ParseUpload(ctx, "wide.png", "image/png", widePNG); !errors.As(err, &apiErr) || apiErr.HTTPStatus != 400 {
-		t.Fatalf(">4096px PNG err = %v, want 400 AppError", err)
+		t.Fatalf(">8192px PNG err = %v, want 400 AppError", err)
 	}
 
 	// 6. Executable ELF disguised as .txt -> 400.
@@ -536,6 +546,9 @@ func TestParseUpload_TextMarkdownTruncationAndFilenameSanitization(t *testing.T)
 	if !parsed.ExtractedTruncated {
 		t.Fatalf("expected ExtractedTruncated=true for >128 KiB doc")
 	}
+	if parsed.ParseWarning != "" {
+		t.Fatalf("truncated readable document must keep ParseWarning empty (use ExtractedTruncated only), got %q", parsed.ParseWarning)
+	}
 	if len(parsed.ExtractedText) > maxExtractedTextBytes {
 		t.Fatalf("ExtractedText exceeded 128 KiB: %d", len(parsed.ExtractedText))
 	}
@@ -555,5 +568,193 @@ func TestParseUpload_TextMarkdownTruncationAndFilenameSanitization(t *testing.T)
 	}
 	if MatchETag(`"different"`, `"abc123"`) {
 		t.Fatalf("MatchETag matched mismatched ETag")
+	}
+}
+
+func TestParseUpload_CodeMarkupAndHTMLAllowedSafely(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. .vue containing <script setup> and inline <svg> must succeed.
+	vueSrc := []byte("<template><svg viewBox=\"0 0 16 16\"><circle r=\"4\"/></svg></template>\n<script setup lang=\"ts\">\nconst msg = 'hello'\n</script>\n")
+	parsedVue, err := ParseUpload(ctx, "App.vue", "text/plain", vueSrc)
+	if err != nil {
+		t.Fatalf("ParseUpload .vue failed: %v", err)
+	}
+	if parsedVue.Kind != protocol.AttachmentKindDocument || parsedVue.MIMEType != "text/plain; charset=utf-8" {
+		t.Fatalf("unexpected .vue parsed metadata: kind=%s mime=%s", parsedVue.Kind, parsedVue.MIMEType)
+	}
+
+	// 2. .md and .tsx containing <svg> / <script> examples must succeed.
+	mdSrc := []byte("# Icons\n```html\n<svg width=\"12\" height=\"12\"></svg>\n```\n")
+	if _, err := ParseUpload(ctx, "icons.md", "text/markdown", mdSrc); err != nil {
+		t.Fatalf("ParseUpload .md with <svg> failed: %v", err)
+	}
+	tsxSrc := []byte("export const Icon = () => <svg viewBox=\"0 0 24 24\"><path d=\"M0 0\"/></svg>;\n")
+	if _, err := ParseUpload(ctx, "Icon.tsx", "text/plain", tsxSrc); err != nil {
+		t.Fatalf("ParseUpload .tsx with <svg> failed: %v", err)
+	}
+
+	// 3. .html allowed as plain-text document with forced text/plain; charset=utf-8 MIME (never text/html).
+	htmlSrc := []byte("<!doctype html><html><body><script>alert(1)</script><p>Spec</p></body></html>")
+	parsedHTML, err := ParseUpload(ctx, "export.html", "text/html", htmlSrc)
+	if err != nil {
+		t.Fatalf("ParseUpload .html failed: %v", err)
+	}
+	if parsedHTML.Kind != protocol.AttachmentKindDocument || parsedHTML.MIMEType != "text/plain; charset=utf-8" {
+		t.Fatalf("expected .html forced to text/plain; charset=utf-8, got kind=%s mime=%s", parsedHTML.Kind, parsedHTML.MIMEType)
+	}
+
+	// 4. .svg remains strictly disallowed.
+	var apiErr *httpx.AppError
+	if _, err := ParseUpload(ctx, "logo.svg", "image/svg+xml", []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)); !errors.As(err, &apiErr) || apiErr.HTTPStatus != 400 {
+		t.Fatalf("expected .svg rejected with 400, got %v", err)
+	}
+}
+
+func TestParseUpload_ScannedPDFRejectsOversizedPixelJPEG(t *testing.T) {
+	ctx := context.Background()
+
+	// Encode a real 1x1 JPEG and patch its SOF0 height/width header to 8192x8192 so jpeg.DecodeConfig
+	// recognizes it cleanly while extractRawPDFJPEGStreams rejects it BEFORE jpeg.Decode allocates ~200MB.
+	rawJPEG := makeTestJPEG(t, 1, 1)
+	patched := false
+	for i := 0; i+9 < len(rawJPEG); i++ {
+		if rawJPEG[i] == 0xFF && rawJPEG[i+1] == 0xC0 {
+			// SOF0 layout: FF C0 [len:2] [precision:1] [height:2] [width:2]
+			rawJPEG[i+5] = 0x20
+			rawJPEG[i+6] = 0x00 // height = 8192
+			rawJPEG[i+7] = 0x20
+			rawJPEG[i+8] = 0x00 // width = 8192
+			patched = true
+			break
+		}
+	}
+	if !patched {
+		t.Fatalf("failed to locate SOF0 marker in encoded JPEG")
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(rawJPEG))
+	if err != nil || cfg.Width != 8192 || cfg.Height != 8192 {
+		t.Fatalf("patched SOF0 header invalid: cfg=%+v err=%v", cfg, err)
+	}
+
+	pdfBytes := buildScannedPDFWithJPEG(rawJPEG)
+	parsed, err := ParseUpload(ctx, "huge-scan.pdf", "application/pdf", pdfBytes)
+	if err != nil {
+		t.Fatalf("ParseUpload oversized scanned PDF should degrade cleanly, got err: %v", err)
+	}
+	if !parsed.IsScannedPDF {
+		t.Fatalf("expected IsScannedPDF=true")
+	}
+	if len(parsed.ScannedPageImages) != 0 {
+		t.Fatalf("expected 8192x8192 embedded JPEG stream to be skipped before decode, got %d images", len(parsed.ScannedPageImages))
+	}
+	if parsed.ParseWarning != protocol.ScannedPDFUnreadableWarning {
+		t.Fatalf("expected fixed unreadable warning, got %q", parsed.ParseWarning)
+	}
+}
+
+type countingAttachmentStore struct {
+	*store.MemoryStore
+	getByIDCalls atomic.Int32
+	inTxCalls    atomic.Int32
+}
+
+func (c *countingAttachmentStore) GetAttachmentByID(ctx context.Context, userID, attachmentID string) (store.Attachment, error) {
+	c.getByIDCalls.Add(1)
+	return c.MemoryStore.GetAttachmentByID(ctx, userID, attachmentID)
+}
+
+func (c *countingAttachmentStore) InTx(ctx context.Context, fn func(ctx context.Context, tx store.Store) error) error {
+	c.inTxCalls.Add(1)
+	return c.MemoryStore.InTx(ctx, fn)
+}
+
+func TestHandler_GetContentSingleDBLookup_SafeHTMLHeaders_AndGCInTx(t *testing.T) {
+	ctx := context.Background()
+	st := &countingAttachmentStore{MemoryStore: store.NewMemoryStore()}
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	t.Cleanup(func() {
+		_ = bus.Close()
+		_ = cache.Close()
+	})
+	authSvc := auth.NewService(st, cache, bus, auth.ServiceConfig{
+		JWTSecret:       "attachment-unit-test-secret-32b!",
+		AccessTokenTTL:  15 * time.Minute,
+		RefreshTokenTTL: 24 * time.Hour,
+	})
+	if err := authSvc.BootstrapOwner(ctx, "owner@att.test", "OwnerPass123!", "Owner"); err != nil {
+		t.Fatalf("BootstrapOwner: %v", err)
+	}
+	loginResp, err := authSvc.Login(ctx, protocol.LoginRequest{
+		Email:    "owner@att.test",
+		Password: "OwnerPass123!",
+		DeviceID: "test-dev",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	ownerID := loginResp.User.ID
+
+	blobStore := NewMemoryAttachmentStorage()
+	svc := NewService(st, blobStore)
+
+	if _, err := st.CreateBot(ctx, store.Bot{
+		ID:     "bot-1",
+		UserID: ownerID,
+		Name:   "Fairy",
+	}); err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	htmlBody := []byte("<!doctype html><html><body><script>alert(1)</script><p>hello</p></body></html>")
+	dto, err := svc.Upload(ctx, ownerID, "bot-1", "report.html", "text/html", htmlBody)
+	if err != nil {
+		t.Fatalf("Upload html: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	h := NewHandler(svc, authSvc)
+	h.RegisterRoutes(mux)
+
+	st.getByIDCalls.Store(0)
+	req := httptest.NewRequest(http.MethodGet, "/v1/attachments/"+dto.ID, nil)
+	req.Header.Set("Authorization", "Bearer "+loginResp.AccessToken)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("handleGetContent status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if calls := st.getByIDCalls.Load(); calls != 1 {
+		t.Fatalf("expected exactly 1 GetAttachmentByID lookup per GET content request, got %d", calls)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("expected HTML forced to text/plain; charset=utf-8, got %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") {
+		t.Fatalf("expected attachment Content-Disposition, got %q", cd)
+	}
+	if xcto := rec.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Fatalf("expected nosniff, got %q", xcto)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
+		t.Fatalf("expected sandbox CSP, got %q", csp)
+	}
+
+	// Verify FlushBlobGC executes inside store.InTx (preserving FOR UPDATE SKIP LOCKED locks).
+	gcKey := BuildStorageKey(time.Now().UTC(), "11111111-2222-3333-4444-555555555555")
+	if err := st.EnqueueAttachmentBlobGC(ctx, []store.AttachmentBlobGC{
+		{StorageKey: gcKey, DeleteAfter: time.Now().UTC().Add(-time.Minute)},
+	}); err != nil {
+		t.Fatalf("EnqueueAttachmentBlobGC: %v", err)
+	}
+	st.inTxCalls.Store(0)
+	flushed, err := svc.FlushBlobGC(ctx, time.Now().UTC(), 10)
+	if err != nil || flushed != 1 {
+		t.Fatalf("FlushBlobGC = (%d, %v), want (1, nil)", flushed, err)
+	}
+	if txCalls := st.inTxCalls.Load(); txCalls < 1 {
+		t.Fatalf("expected FlushBlobGC to run inside store.InTx, got %d InTx calls", txCalls)
 	}
 }

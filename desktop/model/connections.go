@@ -352,6 +352,9 @@ func (s *AppState) LoadConnectionsOverview(ctx context.Context) (protocol.Connec
 				}
 				s.mu.Unlock()
 				s.dispatch(func() {
+					if !s.isConnGenCurrent(uid, gen) {
+						return
+					}
 					c2 := cloneConnectionsOverview(cp)
 					s.ConnectionsOverview.Set(&c2)
 				})
@@ -378,6 +381,9 @@ func (s *AppState) LoadConnectionsOverview(ctx context.Context) (protocol.Connec
 	}
 	s.mu.Unlock()
 	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
 		c2 := cloneConnectionsOverview(cp)
 		s.ConnectionsOverview.Set(&c2)
 	})
@@ -520,6 +526,9 @@ func (s *AppState) applyBotConnectors(uid string, gen uint64, botID string, bs *
 	s.mu.Unlock()
 
 	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
 		if bs != nil {
 			bs.Connectors.Set(append([]protocol.BotConnectorItemDTO(nil), cp...))
 		}
@@ -576,6 +585,9 @@ func (s *AppState) LoadAdminConnections(ctx context.Context) error {
 		return nil
 	}
 	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
 		s.AdminOAuthApps.Set(append([]protocol.AdminOAuthAppDTO(nil), apps...))
 		s.AdminMCPServers.Set(append([]protocol.MCPServerDTO(nil), servers...))
 		p := policy
@@ -637,11 +649,18 @@ func (s *AppState) AdminTestMCPServer(ctx context.Context, serverID string) (pro
 }
 
 func (s *AppState) AdminUpdatePersonalMCPPolicy(ctx context.Context, req protocol.PersonalMCPPolicyDTO) (protocol.PersonalMCPPolicyDTO, error) {
+	uid, gen := s.currentConnGen()
 	policy, err := s.Client.AdminUpdatePersonalMCPPolicy(ctx, req)
 	if err != nil {
 		return protocol.PersonalMCPPolicyDTO{}, err
 	}
+	if !s.isConnGenCurrent(uid, gen) {
+		return policy, nil
+	}
 	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
 		p := policy
 		s.AdminPersonalMCPPolicy.Set(&p)
 	})
@@ -651,31 +670,47 @@ func (s *AppState) AdminUpdatePersonalMCPPolicy(ctx context.Context, req protoco
 
 // --- Tool Approval 6-State Lifecycle & Concurrency Dedupe ---
 
-func (s *AppState) claimApprovalInFlight(approvalID string) bool {
+func (s *AppState) claimApprovalInFlight(approvalID string) (string, uint64, bool) {
 	if strings.TrimSpace(approvalID) == "" {
-		return false
+		return "", 0, false
 	}
 	s.mu.Lock()
+	uid := s.cachedUserID
+	gen := s.connCacheGen
 	if s.approvalInFlight == nil {
 		s.approvalInFlight = make(map[string]bool)
 	}
 	if s.approvalInFlight[approvalID] {
 		s.mu.Unlock()
-		return false
+		return "", 0, false
 	}
 	s.approvalInFlight[approvalID] = true
 	busyCopy := copyBoolMap(s.approvalInFlight)
 	s.mu.Unlock()
-	s.dispatch(func() { s.ApprovalBusyIDs.Set(busyCopy) })
-	return true
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		s.ApprovalBusyIDs.Set(busyCopy)
+	})
+	return uid, gen, true
 }
 
-func (s *AppState) releaseApprovalInFlight(approvalID string) {
+func (s *AppState) releaseApprovalInFlight(uid string, gen uint64, approvalID string) {
 	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
 	delete(s.approvalInFlight, approvalID)
 	busyCopy := copyBoolMap(s.approvalInFlight)
 	s.mu.Unlock()
-	s.dispatch(func() { s.ApprovalBusyIDs.Set(busyCopy) })
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		s.ApprovalBusyIDs.Set(busyCopy)
+	})
 }
 
 func copyBoolMap(m map[string]bool) map[string]bool {
@@ -698,10 +733,11 @@ func (s *AppState) ApproveToolApproval(ctx context.Context, approval protocol.To
 	if approval.Status != protocol.ToolApprovalPending {
 		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
 	}
-	if !s.claimApprovalInFlight(approval.ID) {
+	uid, gen, claimed := s.claimApprovalInFlight(approval.ID)
+	if !claimed {
 		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
 	}
-	defer s.releaseApprovalInFlight(approval.ID)
+	defer s.releaseApprovalInFlight(uid, gen, approval.ID)
 
 	// Optimistic transition to executing so button immediately disables and shows "正在执行…".
 	optimistic := approval
@@ -709,6 +745,9 @@ func (s *AppState) ApproveToolApproval(ctx context.Context, approval protocol.To
 	s.UpsertApprovalLocal(approval.BotID, approval.MessageID, optimistic)
 
 	resp, err := s.Client.ApproveToolApproval(ctx, approval.ID)
+	if !s.isConnGenCurrent(uid, gen) {
+		return resp, err
+	}
 	if err != nil {
 		var conflictErr *ApprovalConflictError
 		if errors.As(err, &conflictErr) && conflictErr.Latest.ID != "" {
@@ -737,12 +776,16 @@ func (s *AppState) CancelToolApproval(ctx context.Context, approval protocol.Too
 	if approval.Status != protocol.ToolApprovalPending {
 		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
 	}
-	if !s.claimApprovalInFlight(approval.ID) {
+	uid, gen, claimed := s.claimApprovalInFlight(approval.ID)
+	if !claimed {
 		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
 	}
-	defer s.releaseApprovalInFlight(approval.ID)
+	defer s.releaseApprovalInFlight(uid, gen, approval.ID)
 
 	resp, err := s.Client.CancelToolApproval(ctx, approval.ID)
+	if !s.isConnGenCurrent(uid, gen) {
+		return resp, err
+	}
 	if err != nil {
 		var conflictErr *ApprovalConflictError
 		if errors.As(err, &conflictErr) && conflictErr.Latest.ID != "" {
@@ -776,11 +819,15 @@ func (s *AppState) UpsertApprovalLocal(botID, messageID string, approval protoco
 		return
 	}
 
-	uid := s.currentUserID()
+	uid, gen := s.currentConnGen()
 	bs := s.peekBotState(botID)
 
 	var updatedForStore *protocol.MessageDTO
 	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
 	if list, ok := s.cachedBotMessages[botID]; ok {
 		if next, patched := patchMessageApproval(list, messageID, approval); patched != nil {
 			s.cachedBotMessages[botID] = next
@@ -810,6 +857,9 @@ func (s *AppState) UpsertApprovalLocal(botID, messageID string, approval protoco
 	}
 
 	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
 		if bs != nil {
 			if next, patched := patchMessageApproval(bs.Messages.Peek(), messageID, approval); patched != nil {
 				bs.Messages.Set(next)

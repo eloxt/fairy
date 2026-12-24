@@ -127,11 +127,13 @@ type ShellUI struct {
 	avatarBitmapLen int
 	avatarBitmap    *ui.Bitmap
 
-	// Cached decoded attachment thumbnail bitmaps with userID isolation.
+	// Cached decoded attachment thumbnail bitmaps with userID & botID isolation.
 	attBmpMu          sync.Mutex
 	attBmpUserID      string
 	attThumbBitmaps   map[string]*ui.Bitmap
+	attThumbBotIDs    map[string]string
 	draftThumbBitmaps map[string]*ui.Bitmap
+	draftThumbBotIDs  map[string]string
 
 	// Thread-safe mirror of ActiveRoute for background notification focus checks.
 	cachedRoute atomic.Value
@@ -176,7 +178,9 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		ReadClipboardImage:       defaultReadClipboardImage,
 		MainLightbox:             newLightboxState(),
 		attThumbBitmaps:          make(map[string]*ui.Bitmap),
+		attThumbBotIDs:           make(map[string]string),
 		draftThumbBitmaps:        make(map[string]*ui.Bitmap),
+		draftThumbBotIDs:         make(map[string]string),
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
 	sh.cachedRoute.Store(RouteChat)
@@ -184,6 +188,12 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		prevDeleted := app.OnBotDeleted
 		app.OnBotDeleted = func(botID string) {
 			sh.StandaloneWindows.CloseForBot(botID)
+			if sh.MainLightbox != nil {
+				app.RunOnUI(func() {
+					sh.MainLightbox.CloseIfBot(botID)
+				})
+			}
+			sh.clearBotAttachmentBitmaps(botID)
 			if prevDeleted != nil {
 				prevDeleted(botID)
 			}

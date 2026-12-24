@@ -95,6 +95,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 	var oauthModalGen uint64
 	var mcpModalGen uint64
+	var policyGen uint64
 	var copyGen uint64
 	var copyTimer *time.Timer
 	tabAlive := true
@@ -117,8 +118,41 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		tabAlive = false
 		oauthModalGen++
 		mcpModalGen++
+		policyGen++
 		copyGen++
 		stopCopyTimer()
+	})
+
+	// Reset all modals, timers, and busy flags on account switch or logout so nothing sticks across accounts.
+	userWatchInit := false
+	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
+		if !userWatchInit {
+			userWatchInit = true
+			return
+		}
+		oauthModalGen++
+		mcpModalGen++
+		policyGen++
+		copyGen++
+		stopCopyTimer()
+		oauthModalOpen.Set(false)
+		mcpModalOpen.Set(false)
+		deleteSharedOpen.Set(false)
+		oauthSavingSig.Set(false)
+		oauthErrSig.Set("")
+		oauthSecretSig.Set("")
+		oauthCopiedSig.Set(false)
+		mcpSavingSig.Set(false)
+		mcpTestingSig.Set(false)
+		mcpErrSig.Set("")
+		mcpTestOKSig.Set("")
+		mcpAuthSecretSig.Set("")
+		mcpCustomHeadersSig.Set("")
+		policySavingSig.Set(false)
+		policyErrSig.Set("")
+		policySavedSig.Set("")
+		pageErr.Set("")
+		pageNotice.Set("")
 	})
 
 	ui.Watch(sh.App.AdminPersonalMCPPolicy.Get, func(p, _ *protocol.PersonalMCPPolicyDTO) {
@@ -475,15 +509,21 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						configured := strings.TrimSpace(app.ClientID) != "" && app.HasClientSecret
 						rowSwitch := ui.NewSignal(app.IsEnabled)
 						swInit := false
+						swReverting := false
 						ui.Watch(rowSwitch.Get, func(on, prev bool) {
 							if !swInit {
 								swInit = true
+								return
+							}
+							if swReverting {
+								swReverting = false
 								return
 							}
 							if on == prev {
 								return
 							}
 							if !configured {
+								swReverting = true
 								rowSwitch.Set(false)
 								openOAuthConfigModal(app)
 								return
@@ -499,6 +539,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 										if !tabAlive || currentAccountID() != startUID {
 											return
 										}
+										swReverting = true
 										rowSwitch.Set(!next)
 										pageErr.Set(formatAdminAPIError(err))
 									})
@@ -569,9 +610,14 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						srv := item
 						rowSwitch := ui.NewSignal(srv.IsEnabled)
 						swInit := false
+						swReverting := false
 						ui.Watch(rowSwitch.Get, func(on, prev bool) {
 							if !swInit {
 								swInit = true
+								return
+							}
+							if swReverting {
+								swReverting = false
 								return
 							}
 							if on == prev {
@@ -587,6 +633,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 										if !tabAlive || currentAccountID() != startUID {
 											return
 										}
+										swReverting = true
 										rowSwitch.Set(!next)
 										pageErr.Set(formatAdminAPIError(err))
 									})
@@ -688,12 +735,14 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						AllowPersonalMCP: policyAllowSig.Peek(),
 						MaxPerUser:       maxPerUser,
 					}
+					policyGen++
+					gen := policyGen
 					startUID := currentAccountID()
 					policySavingSig.Set(true)
 					go func() {
 						_, err := sh.App.AdminUpdatePersonalMCPPolicy(context.Background(), req)
 						sh.App.RunOnUI(func() {
-							if !tabAlive || currentAccountID() != startUID {
+							if !tabAlive || policyGen != gen || currentAccountID() != startUID {
 								return
 							}
 							policySavingSig.Set(false)
