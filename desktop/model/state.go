@@ -135,7 +135,8 @@ type AppState struct {
 	uiMu                sync.Mutex
 	dispatchFn          func(func())
 	activeRuns          map[string]*ActiveRunStream // botID -> active run
-	botUpdateSeq        map[string]uint64           // botID -> monotonic UpdateBot sequence (drops stale responses)
+	botUpdateSeq        map[string]uint64           // botID -> single authoritative monotonic UpdateBot sequence
+	botUpdateQueues     map[string]*botUpdateQueue  // botID -> per-bot strictly FIFO serialized PATCH queue
 	syncCancel          context.CancelFunc
 	syncUserID          string
 	syncGen             uint64
@@ -226,6 +227,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		Secrets:              secrets,
 		activeRuns:           make(map[string]*ActiveRunStream),
 		botUpdateSeq:         make(map[string]uint64),
+		botUpdateQueues:      make(map[string]*botUpdateQueue),
 		bgCtx:                bgCtx,
 		bgCancel:             bgCancel,
 		cachedGate:           GateLogin,
@@ -1278,34 +1280,207 @@ func (s *AppState) CreateBot(ctx context.Context, req protocol.CreateBotRequest)
 	return bot, nil
 }
 
-func (s *AppState) UpdateBot(ctx context.Context, botID string, req protocol.UpdateBotRequest) (protocol.BotDTO, error) {
+type botUpdateResult struct {
+	bot    protocol.BotDTO
+	latest bool
+	err    error
+}
+
+type botUpdateTask struct {
+	ctx    context.Context
+	botID  string
+	seq    uint64
+	req    protocol.UpdateBotRequest
+	doneCh chan botUpdateResult
+	onDone func(seq uint64, saved protocol.BotDTO, latest bool, err error)
+}
+
+type botUpdateQueue struct {
+	tasks   []*botUpdateTask
+	running bool
+}
+
+// IsLatestBotUpdate reports whether seq is still the latest authoritative UpdateBot sequence for botID.
+func (s *AppState) IsLatestBotUpdate(botID string, seq uint64) bool {
+	s.mu.RLock()
+	latest := s.botUpdateSeq[botID] == seq
+	s.mu.RUnlock()
+	return latest
+}
+
+// EnqueueUpdateBot synchronously appends a bot PATCH to the per-bot strictly FIFO serialized queue
+// under a single authoritative monotonic sequence number and runs queued PATCHes one-by-one.
+func (s *AppState) EnqueueUpdateBot(
+	ctx context.Context,
+	botID string,
+	req protocol.UpdateBotRequest,
+	onDone func(seq uint64, saved protocol.BotDTO, latest bool, err error),
+) uint64 {
+	seq, _ := s.enqueueBotUpdate(ctx, botID, req, false, onDone)
+	return seq
+}
+
+func (s *AppState) enqueueBotUpdate(
+	ctx context.Context,
+	botID string,
+	req protocol.UpdateBotRequest,
+	wantChan bool,
+	onDone func(seq uint64, saved protocol.BotDTO, latest bool, err error),
+) (uint64, <-chan botUpdateResult) {
+	var doneCh chan botUpdateResult
+	if wantChan {
+		doneCh = make(chan botUpdateResult, 1)
+	}
 	s.mu.Lock()
 	if s.botUpdateSeq == nil {
 		s.botUpdateSeq = make(map[string]uint64)
 	}
+	if s.botUpdateQueues == nil {
+		s.botUpdateQueues = make(map[string]*botUpdateQueue)
+	}
 	s.botUpdateSeq[botID]++
 	seq := s.botUpdateSeq[botID]
+	task := &botUpdateTask{
+		ctx:    ctx,
+		botID:  botID,
+		seq:    seq,
+		req:    req,
+		doneCh: doneCh,
+		onDone: onDone,
+	}
+	q := s.botUpdateQueues[botID]
+	if q == nil {
+		q = &botUpdateQueue{}
+		s.botUpdateQueues[botID] = q
+	}
+	q.tasks = append(q.tasks, task)
+	startWorker := !q.running
+	if startWorker {
+		q.running = true
+	}
 	s.mu.Unlock()
 
-	bot, err := s.Client.UpdateBot(ctx, botID, req)
-	if err != nil {
-		return protocol.BotDTO{}, err
+	if startWorker {
+		go s.drainBotUpdateQueue(botID, q)
 	}
-	s.mu.RLock()
-	latest := s.botUpdateSeq[botID]
-	s.mu.RUnlock()
-	if seq != latest {
-		// Stale out-of-order response: discard without overwriting newer state or SQLite.
-		return bot, nil
-	}
-	s.upsertBotLocal(bot)
-	return bot, nil
+	return seq, doneCh
 }
 
-func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
-	if err := s.Client.DeleteBot(ctx, botID); err != nil {
-		return err
+func (s *AppState) drainBotUpdateQueue(botID string, q *botUpdateQueue) {
+	for {
+		s.mu.Lock()
+		if len(q.tasks) == 0 {
+			q.running = false
+			if s.botUpdateQueues[botID] == q {
+				delete(s.botUpdateQueues, botID)
+			}
+			s.mu.Unlock()
+			return
+		}
+		task := q.tasks[0]
+		q.tasks[0] = nil
+		q.tasks = q.tasks[1:]
+		bgCtx := s.bgCtx
+		s.mu.Unlock()
+
+		reqCtx := task.ctx
+		var (
+			cancel context.CancelFunc
+			stop   func() bool
+		)
+		if reqCtx == nil {
+			reqCtx = bgCtx
+		}
+		if reqCtx == nil {
+			reqCtx = context.Background()
+		}
+		if bgCtx != nil && reqCtx != bgCtx {
+			if bgCtx.Err() != nil {
+				reqCtx = bgCtx
+			} else {
+				reqCtx, cancel = context.WithCancel(reqCtx)
+				stop = context.AfterFunc(bgCtx, cancel)
+			}
+		}
+
+		var (
+			bot protocol.BotDTO
+			err error
+		)
+		if reqCtx.Err() != nil {
+			err = reqCtx.Err()
+		} else {
+			bot, err = s.Client.UpdateBot(reqCtx, task.botID, task.req)
+		}
+		if stop != nil {
+			stop()
+		}
+		if cancel != nil {
+			cancel()
+		}
+
+		s.mu.RLock()
+		latest := task.seq == s.botUpdateSeq[task.botID]
+		s.mu.RUnlock()
+
+		if err == nil {
+			bot = normalizeBotDTO(bot)
+			if latest {
+				s.upsertCachedBot(bot)
+				s.dispatch(func() {
+					list := append([]protocol.BotDTO(nil), s.Bots.Peek()...)
+					found := false
+					for i := range list {
+						if list[i].ID == bot.ID {
+							list[i] = bot
+							found = true
+							break
+						}
+					}
+					if !found {
+						list = append(list, bot)
+					}
+					sortBots(list)
+					s.Bots.Set(list)
+					s.emitTotalUnread(list)
+				})
+			}
+		}
+		if task.onDone != nil {
+			task.onDone(task.seq, bot, latest, err)
+		}
+		if err == nil {
+			// Persist to SQLite after queueing UI callbacks so observers waiting on SQLite
+			// persistence are guaranteed that UI updates & onDone callbacks are already queued.
+			uid := bot.UserID
+			if uid == "" {
+				uid = s.currentUserID()
+			}
+			if uid != "" && s.Store != nil {
+				_ = s.Store.UpsertBot(uid, bot)
+			}
+		}
+		if task.doneCh != nil {
+			task.doneCh <- botUpdateResult{bot: bot, latest: latest, err: err}
+			close(task.doneCh)
+		}
 	}
+}
+
+func (s *AppState) UpdateBot(ctx context.Context, botID string, req protocol.UpdateBotRequest) (protocol.BotDTO, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, doneCh := s.enqueueBotUpdate(ctx, botID, req, true, nil)
+	select {
+	case res := <-doneCh:
+		return res.bot, res.err
+	case <-ctx.Done():
+		return protocol.BotDTO{}, ctx.Err()
+	}
+}
+
+func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
 		_ = s.Store.DeleteBot(uid, botID)
@@ -1329,6 +1504,13 @@ func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
 	if wasSelected && nextID != "" {
 		_ = s.SelectBot(ctx, nextID)
 	}
+}
+
+func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
+	if err := s.Client.DeleteBot(ctx, botID); err != nil {
+		return err
+	}
+	s.removeBotLocal(ctx, botID)
 	return nil
 }
 

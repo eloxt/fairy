@@ -4371,7 +4371,7 @@ func TestHeadlessV44Round2_InspectorP1RollbackRetryAndCleanup(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if patchCalls.Load() >= 1 && strings.Contains(strings.Join(tt.Texts(), " "), "保存失败") {
+		if patchCalls.Load() >= 1 && strings.Contains(strings.Join(tt.Texts(), " "), "保存失败") && getBot().AvatarColor == "emerald" {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -4419,7 +4419,7 @@ func TestHeadlessV44Round2_InspectorP1RollbackRetryAndCleanup(t *testing.T) {
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if patchCalls.Load() > callsBeforeRetry && getBot().Name == "初始助手-新名" {
+		if patchCalls.Load() > callsBeforeRetry && getBot().Name == "初始助手-新名" && getDBBot().Name == "初始助手-新名" {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -4477,9 +4477,12 @@ func TestHeadlessV44Round2_InspectorP1RollbackRetryAndCleanup(t *testing.T) {
 func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t *testing.T) {
 	now := time.Now().UTC()
 	var patchCount atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
 	firstPatchHit := make(chan struct{})
 	releaseFirstPatch := make(chan struct{})
 	var mu sync.Mutex
+	var patchOrder []string
 	curBot := protocol.BotDTO{
 		ID:          "bot-p2",
 		UserID:      "u-p2",
@@ -4495,24 +4498,22 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPatch && r.URL.Path == "/v1/bots/bot-p2" {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
 			var req protocol.UpdateBotRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			n := patchCount.Add(1)
 			if n == 1 {
-				// Simulate slow first PATCH (color=sky, icon=spark) that completes AFTER 2nd PATCH (color=sky, icon=compass)
+				// Hold 1st PATCH until subsequent rapid clicks are enqueued;
+				// strict per-bot FIFO queue MUST NOT send PATCH #2/#3 concurrently!
 				close(firstPatchHit)
 				<-releaseFirstPatch
-				writeJSON(w, http.StatusOK, protocol.OK(protocol.BotDTO{
-					ID:          "bot-p2",
-					UserID:      "u-p2",
-					Name:        "初始名",
-					AvatarIcon:  "spark",
-					AvatarColor: "sky",
-					IsPinned:    false,
-					CreatedAt:   now,
-					UpdatedAt:   now,
-				}))
-				return
 			}
 			mu.Lock()
 			if req.Name != nil {
@@ -4528,6 +4529,7 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 				curBot.IsPinned = *req.IsPinned
 			}
 			curBot.UpdatedAt = time.Now().UTC()
+			patchOrder = append(patchOrder, curBot.AvatarColor+"/"+curBot.AvatarIcon)
 			resp := curBot
 			mu.Unlock()
 			writeJSON(w, http.StatusOK, protocol.OK(resp))
@@ -4642,7 +4644,7 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 
-	// --- P2-2: Rapid color + icon clicks with out-of-order server responses keep the latest selection ---
+	// --- P2-2 + R2-P1-1: Rapid color + icon clicks serialize strictly FIFO (never concurrent on wire) ---
 	sh.InspectorTab.Set(InspectorTabConfig)
 	tt.Frame()
 	if err := tt.Click("颜色 晴空蓝"); err != nil {
@@ -4652,6 +4654,14 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 	if err := tt.Click("图标 探索"); err != nil {
 		t.Fatalf("click icon compass: %v", err)
 	}
+	tt.Frame()
+	// Give queue a moment while PATCH #1 is blocked: PATCH #2 MUST remain queued (count still 1).
+	time.Sleep(35 * time.Millisecond)
+	if got := patchCount.Load(); got != 1 {
+		t.Fatalf("R2-P1-1: expected strict per-bot FIFO serialization (patchCount=1 while #1 in-flight), got %d", got)
+	}
+	close(releaseFirstPatch)
+
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
@@ -4663,10 +4673,17 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	// Release stale 1st response ({sky, spark}) -> MUST be discarded!
-	close(releaseFirstPatch)
-	time.Sleep(60 * time.Millisecond)
 	tt.Frame()
+
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("R2-P1-1: expected max concurrent in-flight PATCHes = 1, got %d", maxInFlight.Load())
+	}
+	mu.Lock()
+	gotOrder := append([]string(nil), patchOrder...)
+	mu.Unlock()
+	if len(gotOrder) != 2 || gotOrder[0] != "sky/spark" || gotOrder[1] != "sky/compass" {
+		t.Fatalf("R2-P1-1: expected strict FIFO server arrival [sky/spark sky/compass], got %v", gotOrder)
+	}
 
 	var botAfterOutOfOrder protocol.BotDTO
 	for _, b := range app.Bots.Peek() {
@@ -4675,11 +4692,11 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 		}
 	}
 	if botAfterOutOfOrder.AvatarColor != "sky" || botAfterOutOfOrder.AvatarIcon != "compass" {
-		t.Fatalf("P2-2: stale response overwrote UI state: %+v", botAfterOutOfOrder)
+		t.Fatalf("P2-2: serialized PATCH did not converge UI state: %+v", botAfterOutOfOrder)
 	}
 	dbList, _ := st.ListBots("u-p2")
 	if len(dbList) != 1 || dbList[0].AvatarColor != "sky" || dbList[0].AvatarIcon != "compass" {
-		t.Fatalf("P2-2: stale response overwrote SQLite state: %+v", dbList)
+		t.Fatalf("P2-2: serialized PATCH did not converge SQLite state: %+v", dbList)
 	}
 
 	// --- P2-3: Renaming bot reactively updates composer placeholder, composer quote strip, and inline quote preview ---
@@ -4692,7 +4709,9 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if patchCount.Load() >= 3 && tt.HasText("正在引用 初始名-改名后 (#1)：这是旧助手的一条回复") {
+		dbNow, _ := st.ListBots("u-p2")
+		if patchCount.Load() >= 3 && len(dbNow) == 1 && dbNow[0].Name == "初始名-改名后" &&
+			tt.HasText("正在引用 初始名-改名后 (#1)：这是旧助手的一条回复") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -4749,5 +4768,194 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected StaticEffects in V4.4 Round 2 test: %v", se)
+	}
+}
+
+func TestHeadlessV44Round3_FIFOSerializationErrorRecoveryAndNameBackspaceRestore(t *testing.T) {
+	now := time.Now().UTC()
+	var patchCount atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	firstPatchHit := make(chan struct{})
+	releaseFirstPatch := make(chan struct{})
+	var mu sync.Mutex
+	curBot := protocol.BotDTO{
+		ID:          "bot-r3",
+		UserID:      "u-r3",
+		Name:        "原名",
+		AvatarIcon:  "spark",
+		AvatarColor: "emerald",
+		IsPinned:    false,
+		IsDefault:   false,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/bots/bot-r3" {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			var req protocol.UpdateBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			n := patchCount.Add(1)
+			if n == 1 {
+				// First PATCH blocks until second click is queued, then fails 500!
+				close(firstPatchHit)
+				<-releaseFirstPatch
+				writeJSON(w, http.StatusInternalServerError, protocol.Fail(protocol.ErrInternal, "transient failure", nil))
+				return
+			}
+			mu.Lock()
+			if req.Name != nil {
+				curBot.Name = *req.Name
+			}
+			if req.AvatarIcon != nil {
+				curBot.AvatarIcon = protocol.NormalizeBotAvatarIcon(*req.AvatarIcon)
+			}
+			if req.AvatarColor != nil {
+				curBot.AvatarColor = protocol.NormalizeBotAvatarColor(*req.AvatarColor)
+			}
+			if req.IsPinned != nil {
+				curBot.IsPinned = *req.IsPinned
+			}
+			curBot.UpdatedAt = time.Now().UTC()
+			resp := curBot
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(resp))
+			return
+		}
+		writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v44_r3.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	_ = st.UpsertBot("u-r3", curBot)
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-r3", sec, srv.Client())
+	app := model.NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-r3", Email: "r3@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.SetBots([]protocol.BotDTO{curBot})
+	app.SetSelectedBotID("bot-r3")
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabConfig)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Advance(240 * time.Millisecond)
+
+	getBot := func() protocol.BotDTO {
+		for _, b := range app.Bots.Peek() {
+			if b.ID == "bot-r3" {
+				return b
+			}
+		}
+		return protocol.BotDTO{}
+	}
+
+	// 1. R2-P2-3: Type live preview into 名称, then backspace back to lastSaved.Name -> Hero/sidebar MUST restore immediately!
+	if err := tt.Click("名称"); err != nil {
+		t.Fatalf("focus 名称: %v", err)
+	}
+	tt.Type("-预览")
+	tt.Frame()
+	if got := getBot().Name; got != "原名-预览" {
+		t.Fatalf("expected live preview 原名-预览, got %q", got)
+	}
+	for i := 0; i < 3; i++ {
+		tt.Key(0, ui.KeyBackspace)
+	}
+	tt.Frame()
+	if got := getBot().Name; got != "原名" {
+		t.Fatalf("R2-P2-3: backspacing back to lastSaved.Name must restore Hero/sidebar preview to 原名, got %q", got)
+	}
+	if patchCount.Load() != 0 {
+		t.Fatalf("R2-P2-3: backspacing back to lastSaved.Name must not send spurious PATCH, got %d", patchCount.Load())
+	}
+
+	// Type >50 chars (shows length notice), then backspace back to 原名 -> clears error & restores preview.
+	longSuffix := strings.Repeat("字", 50)
+	tt.Type(longSuffix)
+	tt.Frame()
+	if !tt.HasText("助手名称不能超过 50 个字符") {
+		t.Fatalf("expected >50 char error notice, texts=%v", tt.Texts())
+	}
+	for i := 0; i < 50; i++ {
+		tt.Key(0, ui.KeyBackspace)
+	}
+	tt.Frame()
+	if tt.HasText("助手名称不能超过 50 个字符") {
+		t.Fatalf("R2-P2-3: backspacing back to lastSaved.Name must clear length error notice")
+	}
+	if got := getBot().Name; got != "原名" {
+		t.Fatalf("R2-P2-3: backspacing from >50 chars back to lastSaved.Name must restore 原名, got %q", got)
+	}
+
+	// 2. R2-P1-1: Earlier queued PATCH fails 500 while newer PATCH is queued -> newer PATCH runs serially & succeeds without rollback!
+	if err := tt.Click("颜色 珊瑚红"); err != nil {
+		t.Fatalf("click color coral: %v", err)
+	}
+	<-firstPatchHit
+	if err := tt.Click("图标 探索"); err != nil {
+		t.Fatalf("click icon compass: %v", err)
+	}
+	tt.Frame()
+	close(releaseFirstPatch)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		dbList, _ := st.ListBots("u-r3")
+		if patchCount.Load() >= 2 && len(dbList) == 1 && dbList[0].AvatarColor == "coral" && dbList[0].AvatarIcon == "compass" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("R2-P1-1: expected max concurrent in-flight PATCHes = 1, got %d", maxInFlight.Load())
+	}
+	if b := getBot(); b.AvatarColor != "coral" || b.AvatarIcon != "compass" {
+		t.Fatalf("R2-P1-1: earlier 500 must NOT roll back newer queued click, got %+v", b)
+	}
+	if strings.Contains(strings.Join(tt.Texts(), " "), "保存失败") {
+		t.Fatalf("R2-P1-1: earlier 500 must NOT leave stale 保存失败 notice after newer PATCH succeeded, texts=%v", tt.Texts())
+	}
+	dbList, _ := st.ListBots("u-r3")
+	if len(dbList) != 1 || dbList[0].AvatarColor != "coral" || dbList[0].AvatarIcon != "compass" {
+		t.Fatalf("R2-P1-1: expected SQLite {coral, compass}, got %+v", dbList)
+	}
+
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites in V4.4 Round 3 test: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked reads in V4.4 Round 3 test: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects in V4.4 Round 3 test: %v", se)
 	}
 }

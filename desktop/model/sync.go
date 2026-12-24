@@ -126,21 +126,7 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 	switch evt.EntityType {
 	case protocol.SyncEntityBot:
 		if evt.Op == protocol.SyncOpDelete {
-			if s.Store != nil {
-				_ = s.Store.DeleteBot(uid, evt.EntityID)
-			}
-			_, _ = s.deleteCachedBot(evt.EntityID)
-			s.dispatch(func() {
-				old := s.Bots.Peek()
-				next := make([]protocol.BotDTO, 0, len(old))
-				for _, b := range old {
-					if b.ID != evt.EntityID {
-						next = append(next, b)
-					}
-				}
-				s.Bots.Set(next)
-				s.emitTotalUnread(next)
-			})
+			s.removeBotLocal(ctx, evt.EntityID)
 			return
 		}
 		var bot protocol.BotDTO
@@ -308,21 +294,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		var data protocol.BotUpdatedEventData
 		if json.Unmarshal(rawData, &data) == nil {
 			if data.Deleted {
-				if uid != "" && s.Store != nil {
-					_ = s.Store.DeleteBot(uid, data.BotID)
-				}
-				_, _ = s.deleteCachedBot(data.BotID)
-				s.dispatch(func() {
-					old := s.Bots.Peek()
-					next := make([]protocol.BotDTO, 0, len(old))
-					for _, b := range old {
-						if b.ID != data.BotID {
-							next = append(next, b)
-						}
-					}
-					s.Bots.Set(next)
-					s.emitTotalUnread(next)
-				})
+				s.removeBotLocal(ctx, data.BotID)
 			} else if data.Bot != nil {
 				s.upsertBotLocal(*data.Bot)
 			}

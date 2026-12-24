@@ -670,9 +670,7 @@ func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[str
 		}
 		m.Item(pinLabel).OnClick(func() {
 			next := !snap.IsPinned
-			go func() {
-				_, _ = sh.App.UpdateBot(context.Background(), botID, protocol.UpdateBotRequest{IsPinned: &next})
-			}()
+			sh.App.EnqueueUpdateBot(context.Background(), botID, protocol.UpdateBotRequest{IsPinned: &next}, nil)
 		})
 		m.Item("记忆与设置").OnClick(func() {
 			sh.ActiveRoute.Set(RouteChat)

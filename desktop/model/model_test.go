@@ -2419,6 +2419,9 @@ func TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot(t *testin
 	var selectBotMessagesCalls atomic.Int32
 	var createdSeq atomic.Int32
 	var patchCount atomic.Int32
+	var patchInFlight atomic.Int32
+	var maxPatchInFlight atomic.Int32
+	var patchArrival []string
 	firstPatchStarted := make(chan struct{})
 	releaseFirstPatch := make(chan struct{})
 
@@ -2456,6 +2459,14 @@ func TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot(t *testin
 			writeOK(w, http.StatusCreated, b)
 		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/bots/"):
 			id := strings.TrimPrefix(r.URL.Path, "/v1/bots/")
+			cur := patchInFlight.Add(1)
+			defer patchInFlight.Add(-1)
+			for {
+				prev := maxPatchInFlight.Load()
+				if cur <= prev || maxPatchInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
 			var req protocol.UpdateBotRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			n := patchCount.Add(1)
@@ -2477,14 +2488,9 @@ func TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot(t *testin
 			if req.IsPinned != nil {
 				b.IsPinned = *req.IsPinned
 			}
-			// For stale first patch test, return what request 1 asked for without overwriting store.
+			botsByID[id] = b
+			patchArrival = append(patchArrival, b.AvatarColor+"/"+b.AvatarIcon)
 			respBot := b
-			if id == "bot-default" && n == 1 {
-				respBot.AvatarColor = "coral"
-				respBot.AvatarIcon = "spark"
-			} else {
-				botsByID[id] = b
-			}
 			mu.Unlock()
 			writeOK(w, http.StatusOK, respBot)
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/bots/"):
@@ -2583,7 +2589,7 @@ func TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot(t *testin
 		t.Fatalf("expected DeleteBot to invoke SelectBot(bot-default) under async dispatch")
 	}
 
-	// 2. P2-2: Out-of-order UpdateBot responses must NOT overwrite newer color/icon in memory or SQLite
+	// 2. R2-P1-1: Per-bot UpdateBot calls serialize strictly FIFO (no concurrent wire overlap, strict arrival order)
 	var wgPatch sync.WaitGroup
 	wgPatch.Add(1)
 	go func() {
@@ -2592,18 +2598,39 @@ func TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot(t *testin
 		_, _ = app.UpdateBot(ctx, "bot-default", protocol.UpdateBotRequest{AvatarColor: &c1})
 	}()
 	<-firstPatchStarted
+	secondDone := make(chan error, 1)
 	c2 := "violet"
 	i2 := "compass"
-	if _, err := app.UpdateBot(ctx, "bot-default", protocol.UpdateBotRequest{AvatarColor: &c2, AvatarIcon: &i2}); err != nil {
-		t.Fatalf("second UpdateBot failed: %v", err)
+	app.EnqueueUpdateBot(ctx, "bot-default", protocol.UpdateBotRequest{AvatarColor: &c2, AvatarIcon: &i2}, func(_ uint64, _ protocol.BotDTO, latest bool, err error) {
+		if !latest && err == nil {
+			err = fmt.Errorf("expected second enqueued update to be latest")
+		}
+		secondDone <- err
+	})
+	time.Sleep(30 * time.Millisecond)
+	if got := patchCount.Load(); got != 1 {
+		t.Fatalf("expected second UpdateBot queued while first in-flight, got patchCount=%d", got)
 	}
 	close(releaseFirstPatch)
 	wgPatch.Wait()
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second UpdateBot failed: %v", err)
+	}
 	drainUI()
+
+	if maxPatchInFlight.Load() != 1 {
+		t.Fatalf("expected max concurrent in-flight PATCHes = 1, got %d", maxPatchInFlight.Load())
+	}
+	mu.Lock()
+	gotArrival := append([]string(nil), patchArrival...)
+	mu.Unlock()
+	if len(gotArrival) != 2 || gotArrival[0] != "coral/spark" || gotArrival[1] != "violet/compass" {
+		t.Fatalf("expected strict FIFO server arrival [coral/spark violet/compass], got %v", gotArrival)
+	}
 
 	gotBot := app.findBot("bot-default")
 	if gotBot == nil || gotBot.AvatarColor != "violet" || gotBot.AvatarIcon != "compass" {
-		t.Fatalf("stale out-of-order UpdateBot overwrote newer memory state: %+v", gotBot)
+		t.Fatalf("serialized UpdateBot did not converge memory state: %+v", gotBot)
 	}
 	dbBots, err := st.ListBots("u-race")
 	if err != nil {
@@ -2616,7 +2643,7 @@ func TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot(t *testin
 		}
 	}
 	if dbDefault == nil || dbDefault.AvatarColor != "violet" || dbDefault.AvatarIcon != "compass" {
-		t.Fatalf("stale out-of-order UpdateBot overwrote newer SQLite state: %+v", dbDefault)
+		t.Fatalf("serialized UpdateBot did not converge SQLite state: %+v", dbDefault)
 	}
 
 	// 3. P0-1 & P0-2 stress: concurrent CreateBot/SelectBot/findBot/LoadOlderMessages/StartRealtimeLoopIfReady
@@ -2659,4 +2686,114 @@ func TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot(t *testin
 	}
 	wg.Wait()
 	drainUI()
+}
+
+// TestV44Round3_RemoteBotDeleteSwitchesOrClearsActiveSelection verifies R2-P2-1:
+// Remote bot deletion via BOTH SyncChanges (SyncOpDelete) and SSE realtime (UserEventBotUpdated{Deleted:true})
+// switches SelectedBotID & loads messages for nextID when another bot exists, and clears selection/messages
+// cleanly when the last bot is deleted.
+func TestV44Round3_RemoteBotDeleteSwitchesOrClearsActiveSelection(t *testing.T) {
+	now := time.Now().UTC()
+	var mu sync.Mutex
+	var fetchedMsgBotIDs []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages"):
+			botID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/bots/"), "/messages")
+			mu.Lock()
+			fetchedMsgBotIDs = append(fetchedMsgBotIDs, botID)
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.ListMessagesResponse{
+				Messages: []protocol.MessageDTO{
+					{
+						ID:        "msg-" + botID,
+						BotID:     botID,
+						UserID:    "u-del",
+						Seq:       1,
+						Role:      protocol.MessageRoleAssistant,
+						Content:   "hello from " + botID,
+						Status:    protocol.MessageStatusCompleted,
+						CreatedAt: now,
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			writeOK(w, http.StatusOK, protocol.ListMemoriesResponse{Scope: protocol.MemoryScopeBot})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/revisions":
+			writeOK(w, http.StatusOK, protocol.ListMemoryRevisionsResponse{})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
+			writeOK(w, http.StatusOK, protocol.ListMemoryBlocklistResponse{})
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "r3_remote_delete.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-del", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	bot1 := protocol.BotDTO{ID: "bot-1", UserID: "u-del", Name: "Bot One", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, CreatedAt: now, UpdatedAt: now}
+	bot2 := protocol.BotDTO{ID: "bot-2", UserID: "u-del", Name: "Bot Two", AvatarIcon: "terminal", AvatarColor: "sky", CreatedAt: now, UpdatedAt: now}
+	bot3 := protocol.BotDTO{ID: "bot-3", UserID: "u-del", Name: "Bot Three", AvatarIcon: "compass", AvatarColor: "coral", CreatedAt: now, UpdatedAt: now}
+	for _, b := range []protocol.BotDTO{bot1, bot2, bot3} {
+		_ = st.UpsertBot("u-del", b)
+	}
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-del", Email: "del@fairy.test", Nickname: "Del", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.SetGate(GateReady)
+	app.SetBots([]protocol.BotDTO{bot1, bot2, bot3})
+	app.SetSelectedBotID("bot-2")
+
+	ctx := context.Background()
+
+	// 1. SyncChanges remote delete of active bot-2 -> MUST switch to bot-1 & invoke SelectBot(bot-1)!
+	app.applySyncEvent(ctx, protocol.SyncEventDTO{
+		EntityType: protocol.SyncEntityBot,
+		EntityID:   "bot-2",
+		Op:         protocol.SyncOpDelete,
+	})
+	if got := app.SelectedBotID.Peek(); got != "bot-1" {
+		t.Fatalf("SyncOpDelete of active bot-2 must switch SelectedBotID to bot-1, got %q", got)
+	}
+	if msgs := app.Messages.Peek(); len(msgs) != 1 || msgs[0].BotID != "bot-1" {
+		t.Fatalf("SyncOpDelete of active bot-2 must load bot-1 messages, got %+v", msgs)
+	}
+
+	// 2. SSE UserEventBotUpdated{Deleted:true} of active bot-1 -> MUST switch to bot-3 & invoke SelectBot(bot-3)!
+	rawDel1, _ := json.Marshal(protocol.BotUpdatedEventData{BotID: "bot-1", Deleted: true})
+	app.handleRealtimeUserEvent(ctx, protocol.UserEventEnvelope{Event: protocol.UserEventBotUpdated}, rawDel1)
+	if got := app.SelectedBotID.Peek(); got != "bot-3" {
+		t.Fatalf("SSE delete of active bot-1 must switch SelectedBotID to bot-3, got %q", got)
+	}
+	if msgs := app.Messages.Peek(); len(msgs) != 1 || msgs[0].BotID != "bot-3" {
+		t.Fatalf("SSE delete of active bot-1 must load bot-3 messages, got %+v", msgs)
+	}
+
+	// 3. SSE UserEventBotUpdated{Deleted:true} of last active bot-3 -> MUST clear SelectedBotID & Messages!
+	rawDel3, _ := json.Marshal(protocol.BotUpdatedEventData{BotID: "bot-3", Deleted: true})
+	app.handleRealtimeUserEvent(ctx, protocol.UserEventEnvelope{Event: protocol.UserEventBotUpdated}, rawDel3)
+	if got := app.SelectedBotID.Peek(); got != "" {
+		t.Fatalf("SSE delete of last bot must clear SelectedBotID, got %q", got)
+	}
+	if got := app.selectedBotID(); got != "" {
+		t.Fatalf("SSE delete of last bot must clear cachedSelectedBotID, got %q", got)
+	}
+	if msgs := app.Messages.Peek(); len(msgs) != 0 {
+		t.Fatalf("SSE delete of last bot must clear Messages, got %+v", msgs)
+	}
+
+	mu.Lock()
+	gotFetches := append([]string(nil), fetchedMsgBotIDs...)
+	mu.Unlock()
+	if len(gotFetches) != 2 || gotFetches[0] != "bot-1" || gotFetches[1] != "bot-3" {
+		t.Fatalf("expected SelectBot fetches [bot-1 bot-3], got %v", gotFetches)
+	}
 }

@@ -28,7 +28,6 @@ type inspectorBotFormState struct {
 	saveErr       *ui.Signal[string]
 	lastSaved     protocol.BotDTO
 	nameFocused   bool
-	reqSeq        uint64
 	inFlightCount int
 }
 
@@ -329,8 +328,8 @@ func renderInspectorConfigTab(
 		sh.App.RestoreBotLocalSnapshot(snap)
 	}
 
-	// P1-1 + P2-2: Submit PATCH with monotonic sequence number, strict offline/error rollback,
-	// and dropping stale out-of-order responses.
+	// R2-P1-1 + P1-1: Synchronously enqueue PATCH into AppState's per-bot strictly FIFO queue
+	// using a single authoritative monotonic sequence, preserving rollback and retry semantics.
 	submitPatch := func(req protocol.UpdateBotRequest, optimisticMutate func(*protocol.BotDTO)) {
 		if sh.App.OfflineMode.Peek() {
 			form.saveErr.Set("当前处于离线只读模式")
@@ -341,18 +340,20 @@ func renderInspectorConfigTab(
 			sh.App.ApplyBotLocalPreview(b.ID, optimisticMutate)
 		}
 		form.saveErr.Set("")
-		form.reqSeq++
-		mySeq := form.reqSeq
 		form.inFlightCount++
 
-		go func() {
-			saved, err := sh.App.UpdateBot(context.Background(), b.ID, req)
+		sh.App.EnqueueUpdateBot(context.Background(), b.ID, req, func(seq uint64, saved protocol.BotDTO, latest bool, err error) {
 			sh.App.RunOnUI(func() {
 				if form.inFlightCount > 0 {
 					form.inFlightCount--
 				}
-				// P2-2: Discard stale out-of-order completion/error if a newer edit has already been issued.
-				if mySeq != form.reqSeq {
+				if err == nil {
+					saved.AvatarIcon = protocol.NormalizeBotAvatarIcon(saved.AvatarIcon)
+					saved.AvatarColor = protocol.NormalizeBotAvatarColor(saved.AvatarColor)
+					form.lastSaved = saved
+				}
+				// Discard stale error/control sync if a newer edit has already been enqueued.
+				if !latest || !sh.App.IsLatestBotUpdate(b.ID, seq) {
 					return
 				}
 				if err != nil {
@@ -360,9 +361,6 @@ func renderInspectorConfigTab(
 					rollbackToLastSaved(false)
 					return
 				}
-				saved.AvatarIcon = protocol.NormalizeBotAvatarIcon(saved.AvatarIcon)
-				saved.AvatarColor = protocol.NormalizeBotAvatarColor(saved.AvatarColor)
-				form.lastSaved = saved
 				form.saveErr.Set("")
 				if form.iconSig.Peek() != saved.AvatarIcon {
 					form.iconSig.Set(saved.AvatarIcon)
@@ -374,7 +372,7 @@ func renderInspectorConfigTab(
 					form.pinnedSig.Set(saved.IsPinned)
 				}
 			})
-		}()
+		})
 	}
 
 	// Commit all 3 instant toggle/picker fields together so rapid out-of-order color+icon clicks
@@ -443,6 +441,12 @@ func renderInspectorConfigTab(
 		}
 		trimmed := strings.TrimSpace(val)
 		if trimmed == strings.TrimSpace(form.lastSaved.Name) {
+			form.saveErr.Set("")
+			if cur := sh.App.BotByID(b.ID); cur != nil && cur.Name != form.lastSaved.Name {
+				sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
+					item.Name = form.lastSaved.Name
+				})
+			}
 			return
 		}
 		if trimmed == "" {
