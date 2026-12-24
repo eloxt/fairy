@@ -47,16 +47,16 @@ func TestHeadlessAuthLoginRegisterAndPendingGate(t *testing.T) {
 	sh := newTestShell(t)
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1200, 800)
 
-	if !tt.HasText("登录") || !tt.HasText("注册") || !tt.HasText("重置") {
-		t.Fatalf("expected V3 login segmented control on initial GateLogin, texts=%v", tt.Texts())
+	if !tt.HasText("登录 Fairy") || !tt.HasText("去注册") || !tt.HasText("使用重置口令") {
+		t.Fatalf("expected V4.7 zero-tab standalone login view on initial GateLogin, texts=%v", tt.Texts())
 	}
 
-	// Switch to open registration mode -> MUST NOT have email/SMS verification code UI
-	if err := tt.Click("注册"); err != nil {
-		t.Fatalf("click 注册: %v", err)
+	// Switch to standalone open registration view -> MUST NOT have email/SMS verification code UI
+	if err := tt.Click("去注册"); err != nil {
+		t.Fatalf("click 去注册: %v", err)
 	}
-	if !tt.HasText("提交申请") || !tt.HasText("申请说明（选填）") {
-		t.Fatalf("expected open registration form without email verification, texts=%v", tt.Texts())
+	if !tt.HasText("创建账号") || !tt.HasText("提交注册") || !tt.HasText("返回登录") {
+		t.Fatalf("expected V4.7 standalone open registration form without email verification, texts=%v", tt.Texts())
 	}
 	if tt.HasText("获取验证码") || tt.HasText("短信验证码") || tt.HasText("邮箱验证码") {
 		t.Fatalf("registration form must not contain email/SMS verification UI")
@@ -83,7 +83,7 @@ func TestHeadlessAuthLoginRegisterAndPendingGate(t *testing.T) {
 	// Transition to GateDisabled
 	sh.App.Gate.Set(model.GateDisabled)
 	tt.Frame()
-	if !tt.HasText("账号已被停用") || !tt.HasText("返回登录") {
+	if !tt.HasText("账号已停用") || !tt.HasText("返回登录") {
 		t.Fatalf("expected disabled gate UI, texts=%v", tt.Texts())
 	}
 }
@@ -248,6 +248,7 @@ func TestHeadlessMemoryPanelBudgetSoftBufferAnd409Conflict(t *testing.T) {
 		{ID: "mem-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Source: protocol.MemorySourceManual, Content: "偏好使用简洁的 Go 代码风格", IsPinned: true, Version: 2},
 	})
 
+	sh.InspectorOpen.Set(true)
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
 
 	// V4.3 De-technified full-capacity red banner + memory item rendered in Inspector (ZERO tokens text)
@@ -402,6 +403,7 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 	})
 	sh.App.Gate.Set(model.GateReady)
 
+	sh.InspectorOpen.Set(true)
 	// Mount BEFORE Bots load -> initially shows empty state
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
 	if !tt.HasText("选择或新建一个助手开始对话") || !tt.HasText("未选择助手") {
@@ -531,6 +533,7 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 	app.Gate.Set(model.GateReady)
 	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
 	app.SelectedBotID.Set("bot-1")
+	sh.InspectorOpen.Set(true)
 
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -924,6 +927,7 @@ func TestHeadlessV3FullWidthNavigationRBACAndNaming(t *testing.T) {
 		{ID: "bot-2", UserID: "u-normal", Name: "专属科研助手"},
 	})
 	sh.App.SelectedBotID.Set("bot-1")
+	sh.InspectorOpen.Set(true)
 
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -1033,13 +1037,16 @@ func TestHeadlessV4WindowsPureFlatSurfaceAndAppearanceToggle(t *testing.T) {
 		t.Fatalf("V4.1 inspector surface must be solid opaque soft gray")
 	}
 
-	// Open Settings -> General and verify Windows Ctrl+\ sidebar shortcut hint + Appearance toggle
+	// Open Settings -> General and verify Appearance toggle + slimmed V4.7 General (no Ctrl+\ row, no server URL)
 	sh.ActiveRoute.Set(RouteSettings)
 	sh.SettingsTab.Set(SettingsTabGeneral)
 	tt.Frame()
 
-	if !tt.HasText("外观") || !tt.HasText("自动") || !tt.HasText("浅色") || !tt.HasText("深色") || !tt.HasText("Ctrl+\\") {
-		t.Fatalf("expected Appearance segmented control & Ctrl+\\ hint in Settings -> General, texts=%v", tt.Texts())
+	if !tt.HasText("外观") || !tt.HasText("自动") || !tt.HasText("浅色") || !tt.HasText("深色") || !tt.HasText("全局唤起 Fairy") {
+		t.Fatalf("expected Appearance segmented control & 全局唤起 Fairy in Settings -> General, texts=%v", tt.Texts())
+	}
+	if tt.HasText("Ctrl+\\") || tt.HasText("切换左栏图标模式") || tt.HasText("服务器地址") {
+		t.Fatalf("V4.7 Settings -> General must NOT show Ctrl+\\ / 切换左栏图标模式 / 服务器地址, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("深色"); err != nil {
 		t.Fatalf("click 深色: %v", err)
@@ -1125,9 +1132,14 @@ func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T)
 		renderRootView(sh)
 	}, 1360, 860)
 
-	// 1. Inspector starts open at 1360px, auto-collapses when resized below 1080px
+	// 1. V4.7: Inspector starts collapsed by default; once opened at 1360px, auto-collapses when resized below 1080px
+	if sh.InspectorOpen.Peek() {
+		t.Fatalf("expected Inspector collapsed by default on first open in V4.7")
+	}
+	sh.InspectorOpen.Set(true)
+	tt.Frame()
 	if !sh.InspectorOpen.Peek() {
-		t.Fatalf("expected Inspector open at 1360px")
+		t.Fatalf("expected Inspector open at 1360px after user opens it")
 	}
 	tt.Resize(1000, 860)
 	tt.Frame()
@@ -1483,6 +1495,7 @@ func TestHeadlessV3P1_ConflictDismissedClearsStateAndNext422ShowsInlineError(t *
 	app.BotMemory.Memories.Set([]protocol.MemoryDTO{
 		{ID: "mem-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Content: "旧记忆内容", Version: 1},
 	})
+	sh.InspectorOpen.Set(true)
 
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -1631,7 +1644,7 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 		{ID: "m1", BotID: "bot-fairy", Seq: 1, Role: protocol.MessageRoleUser, Content: "测试 V4.1 纯净实色三栏层次", Status: protocol.MessageStatusCompleted, CreatedAt: now},
 	})
 
-	// 1. Auth Login Gate on macOS: solid #F3F4F6 backdrop (A=255), zero transparency
+	// 1. Auth Login Gate on macOS: V4.7 zero-card pure white #FFFFFF backdrop (A=255), zero transparency
 	sh.App.Gate.Set(model.GateLogin)
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -1648,11 +1661,12 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 	tt.Frame()
 
 	loginImg := tt.Image()
-	if px := loginImg.RGBAAt(20, 400); px.A != 255 || px.R != 0xF3 || px.G != 0xF4 || px.B != 0xF6 {
-		t.Fatalf("macOS GateLogin V4.1 backdrop must be solid #F3F4F6, got RGBA=%v", px)
+	if px := loginImg.RGBAAt(20, 400); px.A != 255 || px.R != 0xFF || px.G != 0xFF || px.B != 0xFF {
+		t.Fatalf("macOS GateLogin V4.7 zero-card backdrop must be solid #FFFFFF, got RGBA=%v", px)
 	}
 
 	// 2. Main Ready Shell (Light): distinct 3-column solid surfaces (#F3F4F6 | #FFFFFF | #F7F7F9)
+	sh.InspectorOpen.Set(true)
 	sh.App.Gate.Set(model.GateReady)
 	tt.Advance(300 * time.Millisecond)
 
@@ -1904,6 +1918,8 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	}
 
 	// 4. Inspector borderless sliding pill tabs (记忆 | 设置) & V4.4 11-color synced bot accent swatch picker
+	sh.InspectorOpen.Set(true)
+	tt.Advance(260 * time.Millisecond)
 	if err := tt.Click("助手设置"); err != nil {
 		t.Fatalf("click 助手设置 tab: %v", err)
 	}
@@ -2564,7 +2580,9 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		t.Fatalf("expected first bot label immediately below 52px top bar + 46px pinned icon (no brand centerpiece), got Y=%.1f", firstBotRect.Y)
 	}
 
-	// Item #7: Inspector top bar has ONLY 收起右侧栏 (×), NO top-left gear button
+	// Item #7: Open Inspector and verify top bar has ONLY 收起右侧栏 (×), NO top-left gear button
+	sh.InspectorOpen.Set(true)
+	tt.Advance(260 * time.Millisecond)
 	closeInspRect, ok := tt.Find("收起右侧栏")
 	if !ok {
 		t.Fatalf("expected Inspector 收起右侧栏 (×) button")
@@ -3837,16 +3855,16 @@ func TestHeadlessV43_Round2DeTechRegressions(t *testing.T) {
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 
-	// 4. P2-4: Settings -> Logout All dialog says 登录状态, NOT 会话令牌
+	// 4. P2-4 & V4.7: Settings -> 账号 -> Logout All dialog says 重新登录, NOT 会话令牌
 	sh.ActiveRoute.Set(RouteSettings)
-	sh.SettingsTab.Set(SettingsTabGeneral)
+	sh.SettingsTab.Set(SettingsTabAccount)
 	tt.Frame()
-	if err := tt.Click("退出全部设备"); err != nil {
-		t.Fatalf("click 退出全部设备: %v", err)
+	if err := tt.Click("全部退出"); err != nil {
+		t.Fatalf("click 全部退出: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("登录状态") || tt.HasText("会话令牌") {
-		t.Fatalf("P2-4: logout-all alert must say 登录状态 and NOT 会话令牌, texts=%v", tt.Texts())
+	if !tt.HasText("将退出当前设备及其他全部已登录设备") || tt.HasText("会话令牌") {
+		t.Fatalf("P2-4/V4.7: logout-all alert must use plain Chinese copy and NOT 会话令牌, texts=%v", tt.Texts())
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()

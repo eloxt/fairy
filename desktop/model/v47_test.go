@@ -1,0 +1,431 @@
+package model
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 40, G: 120, B: 220, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// makeMinimalVP8LWebP constructs a valid 1x1 lossless WebP (VP8L) image.
+func makeMinimalVP8LWebP() []byte {
+	// Standard 1x1 lossless WebP payload (VP8L bitstream)
+	vp8l := []byte{
+		0x2f, 0x00, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10,
+		0x11, 0x11, 0x88, 0x88, 0xfe, 0x07, 0x00,
+	}
+	riffSize := uint32(4 + 8 + len(vp8l))
+	if len(vp8l)%2 == 1 {
+		riffSize++
+	}
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, riffSize)
+	buf.WriteString("WEBP")
+	buf.WriteString("VP8L")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(vp8l)))
+	buf.Write(vp8l)
+	if len(vp8l)%2 == 1 {
+		buf.WriteByte(0)
+	}
+	return buf.Bytes()
+}
+
+func TestV47ResolveServerURLPrecedenceAndLegacySQLiteIgnored(t *testing.T) {
+	if got := ResolveServerURL("", ""); got != DefaultServerURL {
+		t.Fatalf("expected default %q, got %q", DefaultServerURL, got)
+	}
+	if got := ResolveServerURL("", "http://127.0.0.1:18080/"); got != "http://127.0.0.1:18080" {
+		t.Fatalf("expected env override stripped trailing slash, got %q", got)
+	}
+	if got := ResolveServerURL("https://staging.fairy.example///", "http://127.0.0.1:18080"); got != "https://staging.fairy.example" {
+		t.Fatalf("expected CLI flag to beat env var, got %q", got)
+	}
+	if got := ResolveServerURL("not-a-url", "https://env.fairy.example/"); got != "https://env.fairy.example" {
+		t.Fatalf("expected invalid flag to fall back to valid env, got %q", got)
+	}
+	if got := ResolveServerURL("ftp://bad.host", "javascript:alert(1)"); got != DefaultServerURL {
+		t.Fatalf("expected invalid flag and env to fall back to default %q, got %q", DefaultServerURL, got)
+	}
+
+	// Verify SQLite never persists or restores stale local server_url
+	dbPath := filepath.Join(t.TempDir(), "v47_server_url.db")
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	prefs := LocalPrefs{
+		ServerURL:      "http://127.0.0.1:9999",
+		Appearance:     "dark",
+		GlobalShortcut: "CommandOrControl+Shift+F",
+		AutoUpdate:     true,
+	}
+	if err := st.SavePrefs(prefs); err != nil {
+		t.Fatalf("SavePrefs: %v", err)
+	}
+	loaded, err := st.LoadPrefs()
+	if err != nil {
+		t.Fatalf("LoadPrefs: %v", err)
+	}
+	if loaded.ServerURL != DefaultServerURL {
+		t.Fatalf("expected LoadPrefs to always return DefaultServerURL %q, got %q", DefaultServerURL, loaded.ServerURL)
+	}
+	if loaded.Appearance != "dark" {
+		t.Fatalf("expected Appearance='dark' still persisted, got %q", loaded.Appearance)
+	}
+	_ = st.Close()
+}
+
+func TestV47AvatarValidationAndLifecycleAndMonotonicSync(t *testing.T) {
+	pngA := makeTestPNG(t, 8, 8, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+	pngB := makeTestPNG(t, 8, 8, color.RGBA{R: 220, G: 40, B: 40, A: 255})
+	jpgA := makeTestJPEG(t, 8, 8)
+	webpA := makeMinimalVP8LWebP()
+
+	if ct, err := ValidateAvatarBytes(pngA); err != nil || ct != "image/png" {
+		t.Fatalf("expected valid PNG, got ct=%q err=%v", ct, err)
+	}
+	if ct, err := ValidateAvatarBytes(jpgA); err != nil || ct != "image/jpeg" {
+		t.Fatalf("expected valid JPEG, got ct=%q err=%v", ct, err)
+	}
+	if ct, err := ValidateAvatarBytes(webpA); err != nil || ct != "image/webp" {
+		t.Fatalf("expected valid WebP, got ct=%q err=%v", ct, err)
+	}
+	if _, err := ValidateAvatarBytes(nil); err == nil {
+		t.Fatalf("expected empty avatar rejected")
+	}
+	if _, err := ValidateAvatarBytes(bytes.Repeat([]byte{0x89}, protocol.MaxUserAvatarBytes+1)); err == nil {
+		t.Fatalf("expected oversized (>2 MiB) avatar rejected")
+	}
+	if _, err := ValidateAvatarBytes([]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)); err == nil {
+		t.Fatalf("expected SVG avatar rejected")
+	}
+	if _, err := ValidateAvatarBytes([]byte(`<html><body>not an image</body></html>`)); err == nil {
+		t.Fatalf("expected HTML avatar rejected")
+	}
+
+	var mu sync.Mutex
+	var storedBytes []byte
+	var storedETag string
+	var avatarVer int
+	var slowFirstGet atomic.Bool
+	firstGetStarted := make(chan struct{})
+	releaseFirstGet := make(chan struct{})
+	var getCalls atomic.Int32
+	var notModifiedCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/me/avatar":
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			avatarVer++
+			storedBytes = append([]byte(nil), body...)
+			storedETag = `"etag-v` + string(rune('0'+avatarVer)) + `"`
+			url := "/v1/me/avatar?v=" + string(rune('0'+avatarVer))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.UserDTO{
+					ID:        "u-v47",
+					Email:     "zane@fairy.test",
+					Nickname:  "Zane",
+					Role:      protocol.RoleUser,
+					Status:    protocol.UserStatusActive,
+					AvatarURL: url,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me/avatar":
+			call := getCalls.Add(1)
+			if call == 1 && slowFirstGet.Load() {
+				close(firstGetStarted)
+				<-releaseFirstGet
+				w.Header().Set("Content-Type", "image/png")
+				w.Header().Set("ETag", `"stale-etag"`)
+				_, _ = w.Write(pngA)
+				return
+			}
+			mu.Lock()
+			data := append([]byte(nil), storedBytes...)
+			etag := storedETag
+			mu.Unlock()
+			if len(data) == 0 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if etag != "" && r.Header.Get("If-None-Match") == etag {
+				notModifiedCalls.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("ETag", etag)
+			_, _ = w.Write(data)
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/me/avatar":
+			mu.Lock()
+			storedBytes = nil
+			storedETag = ""
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.UserDTO{
+					ID:        "u-v47",
+					Email:     "zane@fairy.test",
+					Nickname:  "Zane",
+					Role:      protocol.RoleUser,
+					Status:    protocol.UserStatusActive,
+					AvatarURL: "",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "v47_avatar.db")
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-v47", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	// 1. Upload PNG -> immediately populates UserAvatar & SQLite cache
+	user, err := app.UploadMyAvatar(context.Background(), pngA)
+	if err != nil {
+		t.Fatalf("UploadMyAvatar: %v", err)
+	}
+	if user.AvatarURL == "" {
+		t.Fatalf("expected non-empty AvatarURL after upload")
+	}
+	snap := app.UserAvatar.Peek()
+	if !bytes.Equal(snap.Data, pngA) {
+		t.Fatalf("expected UserAvatar bytes to match uploaded PNG immediately")
+	}
+
+	// 2. Re-open SQLite and verify HydrateFromCache restores avatar offline
+	p, _ := st.LoadPrefs()
+	p.LastUserID = "u-v47"
+	_ = st.SavePrefs(p)
+	app2 := NewAppState(st, client, secrets)
+	defer app2.Shutdown()
+	if !app2.HydrateFromCache() {
+		t.Fatalf("expected HydrateFromCache() == true")
+	}
+	if !bytes.Equal(app2.UserAvatar.Peek().Data, pngA) {
+		t.Fatalf("expected HydrateFromCache to restore cached avatar bytes from SQLite")
+	}
+
+	// 3. Monotonic sequence guard: slow stale fetch MUST NOT overwrite newer avatar
+	slowFirstGet.Store(true)
+	staleUser := protocol.UserDTO{ID: "u-v47", Email: "zane@fairy.test", Nickname: "Zane", AvatarURL: "/v1/me/avatar?v=stale"}
+	newerUser := protocol.UserDTO{ID: "u-v47", Email: "zane@fairy.test", Nickname: "Zane", AvatarURL: "/v1/me/avatar?v=2"}
+	mu.Lock()
+	storedBytes = pngB
+	storedETag = `"etag-v2"`
+	mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		app.SyncUserAvatar(context.Background(), staleUser)
+	}()
+	<-firstGetStarted
+	// Newer avatar sync completes BEFORE the slow stale fetch finishes
+	app.SyncUserAvatar(context.Background(), newerUser)
+	if !bytes.Equal(app.UserAvatar.Peek().Data, pngB) {
+		t.Fatalf("expected newer avatar pngB active")
+	}
+	// Release slow stale fetch -> must be discarded!
+	close(releaseFirstGet)
+	wg.Wait()
+	if !bytes.Equal(app.UserAvatar.Peek().Data, pngB) {
+		t.Fatalf("stale out-of-order SyncUserAvatar overwrote newer avatar!")
+	}
+
+	// 4. Subsequent sync with updated URL & matching ETag hits 304 Not Modified cleanly
+	revalidatedUser := protocol.UserDTO{ID: "u-v47", Email: "zane@fairy.test", Nickname: "Zane", AvatarURL: "/v1/me/avatar?v=2-revalidated"}
+	app.SyncUserAvatar(context.Background(), revalidatedUser)
+	if notModifiedCalls.Load() < 1 {
+		t.Fatalf("expected ETag If-None-Match 304 Not Modified on avatar revalidation")
+	}
+	if !bytes.Equal(app.UserAvatar.Peek().Data, pngB) {
+		t.Fatalf("expected cached pngB preserved after 304")
+	}
+
+	// 5. DeleteMyAvatar clears UserAvatar and SQLite cache
+	if _, err := app.DeleteMyAvatar(context.Background()); err != nil {
+		t.Fatalf("DeleteMyAvatar: %v", err)
+	}
+	if len(app.UserAvatar.Peek().Data) != 0 {
+		t.Fatalf("expected UserAvatar cleared after DeleteMyAvatar")
+	}
+	if _, _, cached, err := st.LoadUserAvatar("u-v47"); err != nil || len(cached) != 0 {
+		t.Fatalf("expected SQLite avatar cache cleared after DeleteMyAvatar, len=%d err=%v", len(cached), err)
+	}
+	_ = st.Close()
+}
+
+func TestV47ChangePasswordAndLogoutAllEndpoints(t *testing.T) {
+	var changePwdCalls atomic.Int32
+	var logoutCalls atomic.Int32
+	var logoutAllCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/change-password":
+			var req protocol.ChangePasswordRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.CurrentPassword != "old-secret-123" || req.NewPassword != "new-secret-456" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid current password"})
+				return
+			}
+			changePwdCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.ChangePasswordResponse{OK: true, RevokedOtherSessions: 2},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/logout":
+			logoutCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"ok": true}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/logout-all":
+			logoutAllCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"ok": true}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "v47_auth.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-auth", secrets, srv.Client())
+	_ = client.SetTokens("access-1", time.Now().Add(time.Hour), "refresh-1")
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	resp, err := app.ChangePassword(context.Background(), "old-secret-123", "new-secret-456")
+	if err != nil || !resp.OK || resp.RevokedOtherSessions != 2 || changePwdCalls.Load() != 1 {
+		t.Fatalf("ChangePassword unexpected result: resp=%+v err=%v calls=%d", resp, err, changePwdCalls.Load())
+	}
+
+	app.Logout(context.Background(), false)
+	if logoutCalls.Load() != 1 || logoutAllCalls.Load() != 0 {
+		t.Fatalf("expected /v1/auth/logout called once, got logout=%d logoutAll=%d", logoutCalls.Load(), logoutAllCalls.Load())
+	}
+
+	_ = client.SetTokens("access-2", time.Now().Add(time.Hour), "refresh-2")
+	app.Logout(context.Background(), true)
+	if logoutAllCalls.Load() != 1 {
+		t.Fatalf("expected /v1/auth/logout-all called once, got %d", logoutAllCalls.Load())
+	}
+}
+
+func TestV47DefaultFairyAutoSelectedOnBootstrap(t *testing.T) {
+	now := time.Now().UTC()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sync/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.SyncBootstrapResponse{
+					User: protocol.UserDTO{
+						ID:       "u-fairy",
+						Email:    "fairy@fairy.test",
+						Nickname: "Zane",
+						Role:     protocol.RoleUser,
+						Status:   protocol.UserStatusActive,
+					},
+					Bots: []protocol.BotDTO{
+						{ID: "bot-other", UserID: "u-fairy", Name: "Research", AvatarIcon: "search", AvatarColor: "sky", IsDefault: false, UpdatedAt: now},
+						{ID: "bot-fairy-default", UserID: "u-fairy", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, UpdatedAt: now},
+					},
+					Models: []protocol.ModelDTO{
+						{ID: "m1", DisplayName: "Model 1", IsEnabled: true},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bots/bot-fairy-default/messages":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"items": []protocol.MessageDTO{}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"items": []protocol.MemoryDTO{}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "v47_fairy.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-fairy", secrets, srv.Client())
+	_ = client.SetTokens("tok-a", time.Now().Add(time.Hour), "tok-r")
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	if err := app.BootstrapAndSync(context.Background()); err != nil {
+		t.Fatalf("BootstrapAndSync: %v", err)
+	}
+	if got := app.SelectedBotID.Peek(); got != "bot-fairy-default" {
+		t.Fatalf("expected default Fairy bot auto-selected, got %q", got)
+	}
+}

@@ -1,8 +1,12 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -627,5 +631,157 @@ func TestCrossTier_V46UnifiedModelCenterAndPureUSDUsage(t *testing.T) {
 	}
 	if ownerDesktop.AdminUsage.Peek() == nil || ownerDesktop.AdminUsage.Peek().Total.RequestCount < 1 {
 		t.Fatalf("expected pure USD admin usage recorded, got %+v", ownerDesktop.AdminUsage.Peek())
+	}
+}
+
+// TestCrossTier_V47AvatarSSEChangePasswordLogoutAllAndDefaultFairy verifies all V4.7 real wire
+// contracts between two desktop AppState instances and the real Fairy server:
+// 1. Default protected Fairy bot auto-selected on login/bootstrap
+// 2. Avatar upload (PUT /v1/me/avatar), read with ETag/304 (GET /v1/me/avatar), and live
+//    cross-device UserEventUserUpdated SSE sync between Device A and Device B
+// 3. Avatar removal (DELETE /v1/me/avatar) synced to Device B via SSE
+// 4. Self-service password change (POST /v1/auth/change-password) preserves Device A session
+//    and revokes Device B session
+// 5. Logout all devices (POST /v1/auth/logout-all) revokes all sessions
+func TestCrossTier_V47AvatarSSEChangePasswordLogoutAllAndDefaultFairy(t *testing.T) {
+	fp := llm.NewFakeProvider()
+	env, _, _, _ := newPhase2TestEnv(t, fp, nil)
+	ctx := context.Background()
+
+	// Build a real 12x12 PNG avatar
+	img := image.NewRGBA(image.Rect(0, 0, 12, 12))
+	for y := 0; y < 12; y++ {
+		for x := 0; x < 12; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	pngBytes := pngBuf.Bytes()
+
+	// Device A & Device B both log in as owner
+	devA := newDesktopStateForServer(t, env.server.URL, "desktop-v47-devA")
+	devB := newDesktopStateForServer(t, env.server.URL, "desktop-v47-devB")
+
+	if err := devA.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("devA.Login: %v", err)
+	}
+	if err := devB.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("devB.Login: %v", err)
+	}
+
+	// 1. Default protected Fairy bot MUST be auto-selected on bootstrap
+	selID := devA.SelectedBotID.Peek()
+	var selectedBot *protocol.BotDTO
+	for _, b := range devA.Bots.Peek() {
+		if b.ID == selID {
+			cp := b
+			selectedBot = &cp
+			break
+		}
+	}
+	if selectedBot == nil || !selectedBot.IsDefault || selectedBot.Name != "Fairy" {
+		t.Fatalf("expected default Fairy bot auto-selected on login, got selectedID=%q bot=%+v", selID, selectedBot)
+	}
+
+	// Device B's Login already starts its live user SSE stream; wait briefly for SSE attach.
+	time.Sleep(150 * time.Millisecond)
+
+	readAvatarBytes := func(st *model.AppState) []byte {
+		var out []byte
+		st.RunOnUI(func() {
+			out = append([]byte(nil), st.UserAvatar.Peek().Data...)
+		})
+		return out
+	}
+	readUserAvatarURL := func(st *model.AppState) string {
+		var out string
+		st.RunOnUI(func() {
+			if u := st.CurrentUser.Peek(); u != nil {
+				out = u.AvatarURL
+			}
+		})
+		return out
+	}
+
+	// 2. Device A uploads PNG avatar -> Device A immediate cache + GET ETag/304 + Device B SSE sync
+	updatedUser, err := devA.UploadMyAvatar(ctx, pngBytes)
+	if err != nil {
+		t.Fatalf("devA.UploadMyAvatar: %v", err)
+	}
+	if updatedUser.AvatarURL == "" {
+		t.Fatalf("expected non-empty AvatarURL from real server")
+	}
+	if !bytes.Equal(readAvatarBytes(devA), pngBytes) {
+		t.Fatalf("expected devA.UserAvatar bytes to match uploaded PNG")
+	}
+	fetched, ct, etag, notMod, err := devA.Client.GetMyAvatar(ctx, "")
+	if err != nil || notMod || ct != "image/png" || etag == "" || !bytes.Equal(fetched, pngBytes) {
+		t.Fatalf("GET /v1/me/avatar failed: len=%d ct=%q etag=%q notMod=%v err=%v", len(fetched), ct, etag, notMod, err)
+	}
+	_, _, _, notMod304, err := devA.Client.GetMyAvatar(ctx, etag)
+	if err != nil || !notMod304 {
+		t.Fatalf("expected 304 Not Modified on matching ETag %q, got notMod=%v err=%v", etag, notMod304, err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if bytes.Equal(readAvatarBytes(devB), pngBytes) {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !bytes.Equal(readAvatarBytes(devB), pngBytes) {
+		t.Fatalf("expected Device B to receive UserEventUserUpdated SSE and sync uploaded avatar PNG, got len=%d", len(readAvatarBytes(devB)))
+	}
+
+	// 3. Device A deletes avatar -> Device B receives SSE and clears UserAvatar
+	deletedUser, err := devA.DeleteMyAvatar(ctx)
+	if err != nil {
+		t.Fatalf("devA.DeleteMyAvatar: %v", err)
+	}
+	if deletedUser.AvatarURL != "" || len(readAvatarBytes(devA)) != 0 {
+		t.Fatalf("expected devA avatar cleared after delete")
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(readAvatarBytes(devB)) == 0 && readUserAvatarURL(devB) == "" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if len(readAvatarBytes(devB)) != 0 {
+		t.Fatalf("expected Device B UserAvatar cleared via SSE after DeleteMyAvatar")
+	}
+
+	// 4. Device A changes password -> Device A session stays alive, Device B session is revoked!
+	devB.StopRealtimeLoop()
+	chResp, err := devA.ChangePassword(ctx, "OwnerPassword123!", "NewOwnerPass456!")
+	if err != nil {
+		t.Fatalf("devA.ChangePassword: %v", err)
+	}
+	if !chResp.OK || chResp.RevokedOtherSessions < 1 {
+		t.Fatalf("expected ChangePassword OK with >=1 revoked other session, got %+v", chResp)
+	}
+	if _, err := devA.Client.Me(ctx); err != nil {
+		t.Fatalf("expected Device A session still valid after ChangePassword, got %v", err)
+	}
+	if _, err := devB.Client.Me(ctx); err == nil {
+		t.Fatalf("expected Device B session revoked after Device A ChangePassword")
+	}
+
+	// 5. Device A logs out all devices via /v1/auth/logout-all -> subsequent login with new password works, old password rejected
+	devA2 := newDesktopStateForServer(t, env.server.URL, "desktop-v47-devA2")
+	if err := devA2.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err == nil {
+		t.Fatalf("expected old password rejected after ChangePassword")
+	}
+	if err := devA2.Login(ctx, "owner@fairy.test", "NewOwnerPass456!"); err != nil {
+		t.Fatalf("expected new password login succeeded: %v", err)
+	}
+	devA.Logout(ctx, true)
+	if _, err := devA2.Client.Me(ctx); err == nil {
+		t.Fatalf("expected devA2 session revoked after devA.Logout(allDevices=true)")
 	}
 }

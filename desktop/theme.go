@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -24,9 +25,10 @@ const (
 )
 
 const (
-	SettingsTabGeneral = 0
-	SettingsTabProfile = 1
-	SettingsTabUsage   = 2
+	SettingsTabAccount = 0
+	SettingsTabGeneral = 1
+	SettingsTabProfile = 2
+	SettingsTabUsage   = 3
 )
 
 const (
@@ -100,10 +102,17 @@ type ShellUI struct {
 	// PlatformOS optionally overrides runtime.GOOS ("darwin" / "windows") in tests.
 	PlatformOS string
 
-	// Optional callbacks wired to OS shell (global shortcut & updater).
+	// Optional callbacks wired to OS shell (global shortcut, updater & native avatar file picker).
 	OnShortcutChanged func(accelerator string) error
 	OnCheckUpdates    func()
 	OnAutoUpdateSet   func(on bool)
+	PickAvatarFile    func() (string, error)
+
+	// Cached decoded user avatar bitmap keyed by UserAvatarSnapshot.Version.
+	avatarMu        sync.Mutex
+	avatarBitmapVer uint64
+	avatarBitmapLen int
+	avatarBitmap    *ui.Bitmap
 }
 
 func NewShellUI(app *model.AppState) *ShellUI {
@@ -117,9 +126,9 @@ func NewShellUI(app *model.AppState) *ShellUI {
 	sh := &ShellUI{
 		App:                      app,
 		ActiveRoute:              ui.NewSignal(RouteChat),
-		SettingsTab:              ui.NewSignal(SettingsTabGeneral),
+		SettingsTab:              ui.NewSignal(SettingsTabAccount),
 		AdminTab:                 ui.NewSignal(AdminTabModels),
-		InspectorOpen:            ui.NewSignal(true),
+		InspectorOpen:            ui.NewSignal(false),
 		InspectorTab:             ui.NewSignal(InspectorTabMemory),
 		ChatSearchOpen:           ui.NewSignal(false),
 		SidebarSearchOpen:        ui.NewSignal(false),
@@ -136,6 +145,7 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		DeleteSectionTarget:      ui.NewSignal[*protocol.BotSectionDTO](nil),
 		DeleteBotConfirmOpen:     ui.NewSignal(false),
 		DeleteBotTarget:          ui.NewSignal[*protocol.BotDTO](nil),
+		PickAvatarFile:           defaultPickAvatarFile,
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
 	if app != nil {
@@ -1392,6 +1402,38 @@ func formatAdminAPIError(err error) string {
 		return strings.TrimSpace(apiErr.Message)
 	}
 	return err.Error()
+}
+
+// friendlyAuthError translates backend/network auth errors into clean natural Chinese
+// without leaking raw HTTP status codes, protocol error codes, or technical stack traces.
+func friendlyAuthError(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	// Strip leading protocol error codes such as "ERR_UNAUTHORIZED: " or "http 401: ".
+	if idx := strings.Index(trimmed, ": "); idx > 0 {
+		prefix := trimmed[:idx]
+		if strings.HasPrefix(prefix, "ERR_") || strings.HasPrefix(strings.ToLower(prefix), "http ") {
+			trimmed = strings.TrimSpace(trimmed[idx+2:])
+		}
+	}
+	low := strings.ToLower(trimmed)
+	switch {
+	case strings.Contains(low, "invalid email or password"),
+		strings.Contains(low, "invalid credentials"),
+		strings.Contains(low, "unauthorized") && !strings.Contains(trimmed, "密码"):
+		return "邮箱或密码不正确"
+	case strings.Contains(low, "current password") && strings.Contains(low, "incorrect"):
+		return "当前密码不正确"
+	case strings.Contains(low, "connection refused"),
+		strings.Contains(low, "no such host"),
+		strings.Contains(low, "context deadline exceeded"),
+		strings.Contains(low, "eof"):
+		return "无法连接到服务器，请检查网络后重试"
+	default:
+		return trimmed
+	}
 }
 
 func scopeLabel(sc protocol.MemoryScope) string {

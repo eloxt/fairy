@@ -1735,8 +1735,8 @@ func TestLocalPrefsAppearancePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadPrefs: %v", err)
 	}
-	if prefs.Appearance != "light" || prefs.ServerURL != "http://localhost:9090" {
-		t.Fatalf("expected persisted appearance 'light' and updated ServerURL, got %+v", prefs)
+	if prefs.Appearance != "light" || prefs.ServerURL != DefaultServerURL || prefs.GlobalShortcut != "Cmd+Shift+F" || prefs.AutoUpdate != false {
+		t.Fatalf("expected persisted appearance 'light', default ServerURL %q (V4.7 ignores SQLite server_url), and updated prefs, got %+v", DefaultServerURL, prefs)
 	}
 	app2 := NewAppState(st2, client, secrets)
 	defer app2.Shutdown()
@@ -2077,14 +2077,14 @@ func TestLocalStoreV3AndV41LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 		_ = st.Close()
 		t.Fatalf("LoadPrefs on V3 DB: %v", err)
 	}
-	if prefs.ServerURL != "https://v3.fairy.example" ||
+	if prefs.ServerURL != DefaultServerURL ||
 		prefs.LastUserID != "u-legacy-1" ||
 		prefs.DeviceID != "desktop-v3-legacy" ||
 		prefs.GlobalShortcut != "CommandOrControl+Alt+F" ||
 		prefs.AutoUpdate != false ||
 		prefs.Appearance != "dark" {
 		_ = st.Close()
-		t.Fatalf("legacy V3 prefs were not preserved on upgrade: %+v", prefs)
+		t.Fatalf("legacy V3 prefs were not preserved on upgrade (or stale server_url leaked): %+v", prefs)
 	}
 	if prefs.SidebarWidth != DefaultSidebarWidth || prefs.SidebarCompact {
 		_ = st.Close()
@@ -2121,7 +2121,7 @@ func TestLocalStoreV3AndV41LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 		_ = st2.Close()
 		t.Fatalf("LoadPrefs after V4.2 write: %v", err)
 	}
-	if prefs2.ServerURL != "https://v3.fairy.example" ||
+	if prefs2.ServerURL != DefaultServerURL ||
 		prefs2.LastUserID != "u-legacy-1" ||
 		prefs2.DeviceID != "desktop-v3-legacy" ||
 		prefs2.GlobalShortcut != "CommandOrControl+Alt+F" ||

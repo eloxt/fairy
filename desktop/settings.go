@@ -17,7 +17,7 @@ func renderSettingsView(sh *ShellUI) {
 	isMac := sh.IsMacOS()
 
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		// Left 208px Gray Settings Navigation Rail (hides Bot list)
+		// Left 208px Gray Settings Navigation Rail (V4.7: 4 items — 账号 / 通用 / 全局画像 / 用量)
 		ui.Column().Style(
 			s.Width(208),
 			s.NoShrink(true),
@@ -51,6 +51,9 @@ func renderSettingsView(sh *ShellUI) {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 10), s.Gap(3)).Children(func() {
 				ui.Dynamic(func() {
 					active := sh.SettingsTab.Get()
+					renderNavSidebarItem(sh, "账号", active == SettingsTabAccount, 0, func() {
+						sh.SettingsTab.Set(SettingsTabAccount)
+					})
 					renderNavSidebarItem(sh, "通用", active == SettingsTabGeneral, 0, func() {
 						sh.SettingsTab.Set(SettingsTabGeneral)
 					})
@@ -73,12 +76,14 @@ func renderSettingsView(sh *ShellUI) {
 					ui.Column().Style(s.Width(s.Fill), s.MaxWidth(720), s.AlignSelf(s.Center)).Children(func() {
 						ui.Dynamic(func() {
 							switch sh.SettingsTab.Get() {
+							case SettingsTabGeneral:
+								renderPersonalPrefsTab(sh)
 							case SettingsTabProfile:
 								renderGlobalMemoryTab(sh)
 							case SettingsTabUsage:
 								renderPersonalUsageTab(sh)
 							default:
-								renderPersonalPrefsTab(sh)
+								renderAccountTab(sh)
 							}
 						})
 					})
@@ -122,18 +127,378 @@ func userAvatarInitial(nickname, email string) string {
 	return strings.ToUpper(string(r))
 }
 
+// renderAccountTab implements V4.7 "设置 → 账号" using macOS Inset Grouped primitives:
+//  1. 个人资料 (64px circular avatar preview + upload/replace/remove synced live with sidebar)
+//  2. 登录安全 (修改密码… -> 360px modal with validation & automatic secret clearing on open/close)
+//  3. 设备会话 (退出当前设备 + 退出全部设备 secondary confirmation)
+func renderAccountTab(sh *ShellUI) {
+	ctx := ui.Current()
+	avatarBusy := ui.NewSignal(false)
+	statusMsg := ui.NewSignal("")
+	errMsg := ui.NewSignal("")
+
+	changePwdOpen := ui.NewSignal(false)
+	curPwd := ui.NewSignal("")
+	newPwd := ui.NewSignal("")
+	confirmPwd := ui.NewSignal("")
+	pwdSaving := ui.NewSignal(false)
+	pwdErr := ui.NewSignal("")
+	var curPwdEl ui.Element
+
+	logoutAllConfirm := ui.NewSignal(false)
+
+	clearPwdForm := func() {
+		curPwd.Set("")
+		newPwd.Set("")
+		confirmPwd.Set("")
+		pwdErr.Set("")
+	}
+
+	// Always clear password inputs whenever the Change Password dialog opens or closes (Cancel / Escape / Save).
+	pwdOpenInit := false
+	ui.Watch(changePwdOpen.Get, func(open, prev bool) {
+		if !pwdOpenInit {
+			pwdOpenInit = true
+			return
+		}
+		if open != prev {
+			clearPwdForm()
+			if open && ctx != nil {
+				ctx.Post(func() {
+					if curPwdEl.Valid() {
+						curPwdEl.Focus()
+					}
+				})
+			}
+		}
+	})
+
+	handlePickAndUploadAvatar := func() {
+		if avatarBusy.Peek() {
+			return
+		}
+		picker := sh.PickAvatarFile
+		if picker == nil {
+			picker = defaultPickAvatarFile
+		}
+		errMsg.Set("")
+		statusMsg.Set("")
+		avatarBusy.Set(true)
+		go func() {
+			path, pickErr := picker()
+			if pickErr != nil {
+				sh.App.RunOnUI(func() {
+					avatarBusy.Set(false)
+					errMsg.Set("选择图片失败：" + friendlyAuthError(pickErr.Error()))
+				})
+				return
+			}
+			if strings.TrimSpace(path) == "" {
+				sh.App.RunOnUI(func() {
+					avatarBusy.Set(false)
+				})
+				return
+			}
+			data, readErr := readAndValidateAvatarFile(path)
+			if readErr != nil {
+				sh.App.RunOnUI(func() {
+					avatarBusy.Set(false)
+					errMsg.Set(readErr.Error())
+				})
+				return
+			}
+			_, upErr := sh.App.UploadMyAvatar(context.Background(), data)
+			sh.App.RunOnUI(func() {
+				avatarBusy.Set(false)
+				if upErr != nil {
+					errMsg.Set(friendlyAuthError(upErr.Error()))
+					return
+				}
+				statusMsg.Set("头像已更新")
+			})
+		}()
+	}
+
+	handleRemoveAvatar := func() {
+		if avatarBusy.Peek() {
+			return
+		}
+		errMsg.Set("")
+		statusMsg.Set("")
+		avatarBusy.Set(true)
+		go func() {
+			_, delErr := sh.App.DeleteMyAvatar(context.Background())
+			sh.App.RunOnUI(func() {
+				avatarBusy.Set(false)
+				if delErr != nil {
+					errMsg.Set(friendlyAuthError(delErr.Error()))
+					return
+				}
+				statusMsg.Set("已移除头像")
+			})
+		}()
+	}
+
+	submitChangePwd := func() {
+		if pwdSaving.Peek() {
+			return
+		}
+		cur := curPwd.Peek()
+		next := newPwd.Peek()
+		conf := confirmPwd.Peek()
+		if cur == "" {
+			pwdErr.Set("请输入当前密码")
+			return
+		}
+		if len(next) < 8 {
+			pwdErr.Set("新密码长度至少 8 位")
+			return
+		}
+		if next != conf {
+			pwdErr.Set("两次输入的新密码不一致")
+			return
+		}
+		pwdErr.Set("")
+		pwdSaving.Set(true)
+		go func() {
+			_, err := sh.App.ChangePassword(context.Background(), cur, next)
+			sh.App.RunOnUI(func() {
+				pwdSaving.Set(false)
+				if err != nil {
+					pwdErr.Set(friendlyAuthError(err.Error()))
+					return
+				}
+				clearPwdForm()
+				changePwdOpen.Set(false)
+				errMsg.Set("")
+				statusMsg.Set("密码已更新")
+			})
+		}()
+	}
+
+	resetOverlays := func() {
+		sh.ActiveRoute.Set(RouteChat)
+		sh.PaletteState.Open.Set(false)
+		sh.NewBotDialogOpen.Set(false)
+		sh.ChatSearchOpen.Set(false)
+	}
+
+	hasCustomAvatar := ui.NewMemo(func() bool {
+		if u := sh.App.CurrentUser.Get(); u != nil && strings.TrimSpace(u.AvatarURL) != "" {
+			return true
+		}
+		return len(sh.App.UserAvatar.Get().Data) > 0
+	})
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
+		ui.Text("账号").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+
+		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
+		})
+		ui.Show(func() bool { return statusMsg.Get() != "" }, func() {
+			flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), statusMsg)
+		})
+
+		// Section 1: 个人资料 (64px circular avatar + upload/replace/remove)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("个人资料", nil)
+			insetGroup(func() {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(16),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(14),
+				).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(14), s.Grow(1), s.MinWidth(0)).Children(func() {
+						renderUserAvatarCircle(sh, 64, 24, "用户头像预览")
+						ui.Dynamic(func() {
+							u := sh.App.CurrentUser.Get()
+							nick := "未登录"
+							email := ""
+							role := protocol.RoleUser
+							if u != nil {
+								if strings.TrimSpace(u.Nickname) != "" {
+									nick = u.Nickname
+								}
+								email = u.Email
+								role = u.Role
+							}
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ui.Text(nick).Style(
+										s.FontSize(15),
+										s.FontWeight(s.Semibold),
+										s.TextColor(s.Palette.Text),
+										s.SingleLine(true),
+									)
+									if u != nil {
+										statusPill(roleLabel(role), s.Palette.TextMuted, subtleFillColor())
+									}
+								})
+								if email != "" {
+									ui.Text(email).Style(
+										s.FontSize(12.5),
+										s.TextColor(s.Palette.TextMuted),
+										s.SingleLine(true),
+									)
+								}
+							})
+						})
+					})
+
+					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+						ui.ButtonBase().
+							Label(func() string {
+								if avatarBusy.Get() {
+									return "上传中…"
+								}
+								if hasCustomAvatar.Get() {
+									return "更换头像"
+								}
+								return "上传头像"
+							}).
+							Disabled(avatarBusy).
+							Style(
+								s.Padding(6, 13),
+								s.Radius(sh.ControlRadius()),
+								s.Background(elevatedSurfaceColor()),
+								s.BorderWidth(1),
+								s.BorderColor(btnBorderColor()),
+								s.Hover(s.Background(hoverSurfaceColor())),
+								s.Pressed(s.Scale(0.96)),
+								s.Disabled(s.Opacity(0.45)),
+								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+							).
+							OnClick(handlePickAndUploadAvatar).
+							Children(func() {
+								ui.Text(func() string {
+									if avatarBusy.Get() {
+										return "上传中…"
+									}
+									if hasCustomAvatar.Get() {
+										return "更换头像"
+									}
+									return "上传头像"
+								}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+							})
+
+						ui.Show(hasCustomAvatar, func() {
+							ui.ButtonBase().
+								Label("移除头像").
+								Disabled(avatarBusy).
+								Style(
+									s.Padding(5, 9),
+									s.Radius(7),
+									s.Hover(s.Background(hoverSurfaceColor())),
+									s.Pressed(s.Scale(0.95)),
+									s.Disabled(s.Opacity(0.45)),
+									ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+								).
+								OnClick(handleRemoveAvatar).
+								Children(func() {
+									ui.Text("移除头像").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+								})
+						})
+					})
+				})
+			})
+		})
+
+		// Section 2: 登录安全 (0 internal dividers)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("登录安全", nil)
+			insetGroup(func() {
+				insetRow("登录密码", "", false, func() {
+					ghostActionBtn(sh, "修改密码…", func() {
+						clearPwdForm()
+						changePwdOpen.Set(true)
+					})
+				})
+			})
+		})
+
+		// Section 3: 设备会话 (2 rows separated by indented subtle hairline)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("设备会话", nil)
+			insetGroup(func() {
+				insetRow("退出当前设备", "", true, func() {
+					ghostActionBtn(sh, "退出登录", func() {
+						resetOverlays()
+						go sh.App.Logout(context.Background(), false)
+					})
+				})
+				insetGroupDivider()
+				insetRow("退出全部设备", "使其他设备上的登录立即失效", true, func() {
+					dangerSoftBtn(sh, "全部退出", func() {
+						logoutAllConfirm.Set(true)
+					})
+				})
+			})
+		})
+	})
+
+	// 360px Centered Change Password Modal (Escape / Cancel / Save all wipe password inputs!)
+	ui.Dialog(changePwdOpen, func(panel ui.Element) {
+		panel.Label("修改登录密码弹窗").Style(modalPanelStyle(360, 420))
+		ui.Text("修改登录密码").Style(s.FontSize(15.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+
+		ui.Show(func() bool { return pwdErr.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pwdErr)
+		})
+
+		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+			curPwdEl = ui.TextInput(curPwd).Password(true).Placeholder("当前密码").Label("当前密码").Style(authInputStyle())
+			ui.TextInput(newPwd).Password(true).Placeholder("新密码（至少 8 位）").Label("新密码").Style(authInputStyle())
+			ui.TextInput(confirmPwd).Password(true).Placeholder("确认新密码").OnSubmit(submitChangePwd).Label("确认新密码").Style(authInputStyle())
+		})
+
+		dialogFooter(sh,
+			func() {
+				ghostActionBtn(sh, "取消", func() {
+					clearPwdForm()
+					changePwdOpen.Set(false)
+				})
+			},
+			func() {
+				primaryActionBtn(sh, "保存", pwdSaving, submitChangePwd)
+			},
+		)
+	})
+
+	// Secondary confirmation modal for Logout All Devices
+	platformAlertDialog(
+		sh,
+		logoutAllConfirm,
+		"退出全部设备？",
+		"将退出当前设备及其他全部已登录设备，所有设备需重新登录。",
+		ui.AlertButton{Label: "取消"},
+		ui.AlertButton{
+			Label:       "全部退出",
+			Destructive: true,
+			OnClick: func() {
+				resetOverlays()
+				go sh.App.Logout(context.Background(), true)
+			},
+		},
+	)
+}
+
+// renderPersonalPrefsTab implements the V4.7 slimmed-down "设置 → 通用" page:
+// ONLY 2 clean Inset Groups ("外观与更新" and "快捷键" with global Fairy hotkey).
+// Server URL and "切换左栏图标模式" shortcut row are permanently removed.
 func renderPersonalPrefsTab(sh *ShellUI) {
 	appearanceIdx := ui.NewSignal(appearanceModeToIndex(sh.App.Appearance.Peek()))
-	serverInput := ui.NewSignal(sh.App.ServerURL.Peek())
 	autoUpdate := ui.NewSignal(sh.App.AutoUpdate.Peek())
+	defaultShortcut := ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyF}
 	initialKey, err := ui.ParseKeyShortcut(sh.App.GlobalShortcut.Peek())
 	if err != nil || initialKey.IsZero() {
-		initialKey = ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyF}
+		initialKey = defaultShortcut
 	}
 	shortcutSig := ui.NewSignal(initialKey)
 	statusMsg := ui.NewSignal("")
 	errMsg := ui.NewSignal("")
-	logoutAllConfirm := ui.NewSignal(false)
 
 	// Persist Appearance immediately when Segmented changes (skip initial mount callback)
 	appearanceInit := false
@@ -157,199 +522,83 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		if on == prev {
 			return
 		}
-		_ = sh.App.UpdatePrefs(sh.App.ServerURL.Peek(), sh.App.GlobalShortcut.Peek(), on)
+		_ = sh.App.UpdateGeneralPrefs(sh.App.GlobalShortcut.Peek(), on)
 		if sh.OnAutoUpdateSet != nil {
 			sh.OnAutoUpdateSet(on)
 		}
+	})
+	// Persist Global Hotkey immediately when recorded or reset (skip initial mount callback)
+	shortcutInit := false
+	ui.Watch(shortcutSig.Get, func(ks, prev ui.KeyShortcut) {
+		if !shortcutInit {
+			shortcutInit = true
+			return
+		}
+		if ks == prev {
+			return
+		}
+		acc := ks.Accelerator()
+		if acc == "" {
+			acc = defaultShortcut.Accelerator()
+		}
+		errMsg.Set("")
+		statusMsg.Set("")
+		if err := sh.App.UpdateGeneralPrefs(acc, autoUpdate.Peek()); err != nil {
+			errMsg.Set("保存失败：" + err.Error())
+			return
+		}
+		if sh.OnShortcutChanged != nil {
+			if err := sh.OnShortcutChanged(acc); err != nil {
+				errMsg.Set("快捷键注册失败：" + err.Error())
+				return
+			}
+		}
+		statusMsg.Set("快捷键已更新")
 	})
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Text("通用").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
-		// Section 1: Appearance (0 internal dividers)
-		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("外观", nil)
-			insetGroup(func() {
-				insetRow("外观模式", "", false, func() {
-					ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观模式").Style(s.Width(210))
-				})
-			})
+		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
+		})
+		ui.Show(func() bool { return statusMsg.Get() != "" }, func() {
+			flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), statusMsg)
 		})
 
-		// Section 2: Account summary (shown when logged in, 0 internal dividers)
-		ui.Show(func() bool { return sh.App.CurrentUser.Get() != nil }, func() {
-			ui.Column().Style(s.Width(s.Fill)).Children(func() {
-				sectionHeader("账号", nil)
-				insetGroup(func() {
-					ui.Dynamic(func() {
-						u := sh.App.CurrentUser.Get()
-						if u == nil {
-							return
-						}
-						ui.Row().Style(
-							s.Width(s.Fill),
-							s.Padding(14, 16),
-							s.Align(s.Center),
-							s.Justify(s.SpaceBetween),
-							s.Gap(12),
-						).Children(func() {
-							ui.Row().Style(s.Align(s.Center), s.Gap(12), s.Grow(1), s.MinWidth(0)).Children(func() {
-								ui.Box().Style(
-									s.Size(36),
-									s.Radius(999),
-									s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#3A3A44"))),
-									s.Align(s.Center),
-									s.Justify(s.Center),
-									s.NoShrink(true),
-								).Children(func() {
-									ui.Text(userAvatarInitial(u.Nickname, u.Email)).Style(
-										s.FontSize(14),
-										s.FontWeight(s.Semibold),
-										s.TextColor(s.Hex("#FFFFFF")),
-									)
-								})
-								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-									ui.Text(u.Nickname).Style(
-										s.FontSize(14),
-										s.FontWeight(s.Semibold),
-										s.TextColor(s.Palette.Text),
-										s.SingleLine(true),
-									)
-									ui.Text(u.Email).Style(
-										s.FontSize(12),
-										s.TextColor(s.Palette.TextMuted),
-										s.SingleLine(true),
-									)
-								})
-							})
-							statusPill(roleLabel(u.Role), s.Palette.TextMuted, subtleFillColor())
-						})
-					})
-				})
-			})
-		})
-
-		// Section 3: App & Connection (0 internal dividers inside short group)
+		// Section 1: 外观与更新 (0 internal dividers)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("应用与连接", nil)
+			sectionHeader("外观与更新", nil)
 			insetGroup(func() {
-				insetRow("自动更新", "", true, func() {
+				insetRow("外观", "", false, func() {
+					ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观").Style(s.Width(210))
+				})
+				insetRow("自动检查更新", "当前版本 v1.0.0", true, func() {
 					textLinkBtn("检查更新", s.Palette.Accent, func() {
 						if sh.OnCheckUpdates != nil {
 							sh.OnCheckUpdates()
 						} else {
-							statusMsg.Set("当前为开发构建，未配置在线更新签名源")
+							statusMsg.Set("当前已是最新版本")
 						}
 					})
-					ui.Switch(autoUpdate, "").Label("自动更新")
-				})
-				insetRow("服务器地址", "", false, func() {
-					ui.TextInput(serverInput).Placeholder("https://fairy.example.com").Label("服务器地址").Style(s.Width(260))
-				})
-				insetRow("全局快捷键", "", false, func() {
-					ui.ShortcutRecorder(shortcutSig).Label("全局快捷键")
-				})
-				insetRow("切换左栏图标模式", "", false, func() {
-					ui.Box().Style(
-						s.Padding(4, 10),
-						s.Radius(8),
-						s.Background(elevatedSurfaceColor()),
-						s.BorderWidth(1),
-						s.BorderColor(s.Palette.Border),
-					).Children(func() {
-						ui.Text(sh.ShortcutLabel("⌘\\", "Ctrl+\\")).Style(
-							s.FontSize(12),
-							s.FontWeight(s.Medium),
-							s.TextColor(s.Palette.TextMuted),
-							tnumAttr(),
-						)
-					})
-				})
-			})
-
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-				s.PaddingTop(12),
-			).Children(func() {
-				ui.Dynamic(func() {
-					if em := errMsg.Get(); em != "" {
-						ui.Text(em).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
-						return
-					}
-					if sm := statusMsg.Get(); sm != "" {
-						ui.Text(sm).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
-						return
-					}
-					ui.Box()
-				})
-				primaryActionBtn(sh, "保存偏好", nil, func() {
-					errMsg.Set("")
-					statusMsg.Set("")
-					acc := shortcutSig.Peek().Accelerator()
-					if acc == "" {
-						acc = "CommandOrControl+Shift+F"
-					}
-					if err := sh.App.UpdatePrefs(strings.TrimSpace(serverInput.Peek()), acc, autoUpdate.Peek()); err != nil {
-						errMsg.Set("保存失败：" + err.Error())
-						return
-					}
-					if sh.OnShortcutChanged != nil {
-						if err := sh.OnShortcutChanged(acc); err != nil {
-							errMsg.Set("已保存偏好，但快捷键注册失败：" + err.Error())
-							return
-						}
-					}
-					statusMsg.Set("已保存")
+					ui.Switch(autoUpdate, "").Label("自动检查更新")
 				})
 			})
 		})
 
-		resetOverlays := func() {
-			sh.ActiveRoute.Set(RouteChat)
-			sh.PaletteState.Open.Set(false)
-			sh.NewBotDialogOpen.Set(false)
-			sh.ChatSearchOpen.Set(false)
-		}
-
-		// Section 4: Session Sign-out (0 internal dividers)
+		// Section 2: 快捷键 (ONLY 全局唤起 Fairy)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("会话", nil)
+			sectionHeader("快捷键", nil)
 			insetGroup(func() {
-				insetRow("退出当前设备", "仅清除本机登录状态", true, func() {
-					ghostActionBtn(sh, "退出当前设备", func() {
-						resetOverlays()
-						go sh.App.Logout(context.Background(), false)
-					})
-				})
-				insetRow("退出全部设备", "撤销所有已登录设备的登录状态", true, func() {
-					dangerSoftBtn(sh, "退出全部设备", func() {
-						logoutAllConfirm.Set(true)
+				insetRow("全局唤起 Fairy", "", false, func() {
+					ui.ShortcutRecorder(shortcutSig).Label("全局唤起 Fairy")
+					textLinkBtn("重置", s.Palette.TextMuted, func() {
+						shortcutSig.Set(defaultShortcut)
 					})
 				})
 			})
 		})
 	})
-
-	platformAlertDialog(
-		sh,
-		logoutAllConfirm,
-		"退出全部设备？",
-		"此操作将撤销您在所有已登录设备上的登录状态，其他设备需要重新登录。",
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "确认退出全部",
-			Destructive: true,
-			OnClick: func() {
-				sh.ActiveRoute.Set(RouteChat)
-				sh.PaletteState.Open.Set(false)
-				sh.NewBotDialogOpen.Set(false)
-				sh.ChatSearchOpen.Set(false)
-				go sh.App.Logout(context.Background(), true)
-			},
-		},
-	)
 }
 
 func renderGlobalMemoryTab(sh *ShellUI) {

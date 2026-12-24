@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -186,6 +187,10 @@ type AppState struct {
 	cachedMessages      []protocol.MessageDTO
 	cachedBotMessages   map[string][]protocol.MessageDTO
 	cachedConflict      *MemoryConflictDraft
+	avatarSeq           uint64
+	avatarCacheKey      string
+	avatarCacheETag     string
+	avatarCacheBytes    []byte
 	prefs               LocalPrefs
 
 	// Callbacks wired by the desktop shell (notifications, toasts, tray badge, standalone window manager).
@@ -207,6 +212,7 @@ type AppState struct {
 
 	Gate        *ui.Signal[AuthGate]
 	CurrentUser *ui.Signal[*protocol.UserDTO]
+	UserAvatar  *ui.Signal[UserAvatarSnapshot]
 	AuthError   *ui.Signal[string]
 	AuthInfo    *ui.Signal[string]
 	OfflineMode *ui.Signal[bool]
@@ -243,7 +249,7 @@ type AppState struct {
 
 func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *AppState {
 	prefs := LocalPrefs{
-		ServerURL:      "http://localhost:8080",
+		ServerURL:      ResolveServerURL("", os.Getenv(ServerURLEnvVar)),
 		GlobalShortcut: "CommandOrControl+Shift+F",
 		AutoUpdate:     true,
 		Appearance:     "auto",
@@ -254,6 +260,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	if localStore != nil {
 		if loaded, err := localStore.LoadPrefs(); err == nil {
 			prefs = loaded
+			prefs.ServerURL = ResolveServerURL("", os.Getenv(ServerURLEnvVar))
 		}
 	}
 	prefs.SidebarWidth = ClampSidebarWidth(prefs.SidebarWidth)
@@ -266,6 +273,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	}
 	if client == nil {
 		client = NewClient(prefs.ServerURL, prefs.DeviceID, secrets, nil)
+	} else if base := strings.TrimSpace(client.BaseURL()); base != "" {
+		prefs.ServerURL = base
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -294,6 +303,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		CollapsedSectionIDs:  ui.NewSignalFunc(collapsedMap, nil),
 		Gate:                 ui.NewSignal(GateLogin),
 		CurrentUser:          ui.NewSignal[*protocol.UserDTO](nil),
+		UserAvatar:           ui.NewSignalFunc(UserAvatarSnapshot{}, userAvatarSnapshotEqual),
 		AuthError:            ui.NewSignal(""),
 		AuthInfo:             ui.NewSignal(""),
 		OfflineMode:          ui.NewSignal(false),
@@ -323,8 +333,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	}
 
 	st.dispatchFn = func(fn func()) {
-		st.uiMu.Lock()
-		defer st.uiMu.Unlock()
+		fallbackUIMu.Lock()
+		defer fallbackUIMu.Unlock()
 		fn()
 	}
 	client.SetOnAuthRevoked(func(code protocol.ErrorCode, message string) {
@@ -333,6 +343,11 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	return st
 }
 
+// fallbackUIMu serializes headless/test Signal mutations across all AppState instances in the
+// same process because mygo/internal/reactive maintains process-global reactive state intended
+// for the single UI main thread.
+var fallbackUIMu sync.Mutex
+
 // SetDispatch configures the UI-thread dispatcher (mygo.RunOnMain in production, mutex-serialized in tests).
 func (s *AppState) SetDispatch(fn func(func())) {
 	s.mu.Lock()
@@ -340,8 +355,8 @@ func (s *AppState) SetDispatch(fn func(func())) {
 		s.dispatchFn = fn
 	} else {
 		s.dispatchFn = func(f func()) {
-			s.uiMu.Lock()
-			defer s.uiMu.Unlock()
+			fallbackUIMu.Lock()
+			defer fallbackUIMu.Unlock()
 			f()
 		}
 	}
@@ -855,10 +870,31 @@ func (s *AppState) notifyBotDeleted(botID string) {
 	}
 }
 
+// SetServerURL overrides the active runtime server endpoint (CLI flag / env / tests)
+// without persisting stale URLs into SQLite.
+func (s *AppState) SetServerURL(raw string) {
+	norm, ok := NormalizeServerURL(raw)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	s.prefs.ServerURL = norm
+	s.mu.Unlock()
+	s.Client.SetBaseURL(norm)
+	s.dispatch(func() {
+		s.ServerURL.Set(norm)
+	})
+}
+
+// UpdateGeneralPrefs updates non-server general preferences (global shortcut & auto-update).
+func (s *AppState) UpdateGeneralPrefs(shortcut string, autoUpdate bool) error {
+	return s.UpdatePrefs("", shortcut, autoUpdate)
+}
+
 func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) error {
 	s.mu.Lock()
-	if strings.TrimSpace(serverURL) != "" {
-		s.prefs.ServerURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	if norm, ok := NormalizeServerURL(serverURL); ok {
+		s.prefs.ServerURL = norm
 	}
 	if strings.TrimSpace(shortcut) != "" {
 		s.prefs.GlobalShortcut = strings.TrimSpace(shortcut)
@@ -1154,7 +1190,7 @@ func (s *AppState) HydrateFromCache() bool {
 	var msgs []protocol.MessageDTO
 	var draft LocalDraft
 	if len(bots) > 0 {
-		selectedID = bots[0].ID
+		selectedID = pickInitialSelectedBotID(bots)
 		msgs, _ = s.Store.ListMessages(user.ID, selectedID, 100)
 		draft, _ = s.Store.LoadDraft(user.ID, selectedID)
 	}
@@ -1206,6 +1242,7 @@ func (s *AppState) HydrateFromCache() bool {
 			bs.ComposerText.Set(draft.Content)
 		})
 	}
+	s.hydrateUserAvatarFromStore(*user)
 	s.emitTotalUnread(bots)
 	return true
 }
@@ -1343,6 +1380,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 		s.OfflineMode.Set(false)
 		s.AuthError.Set("")
 	})
+	s.syncUserAvatarAsync(user)
 
 	switch user.Status {
 	case protocol.UserStatusPending:
@@ -1438,6 +1476,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.organizeSeq = 0
 	s.deletedBots = make(map[string]bool)
 	s.deletedSections = make(map[string]bool)
+	avatarResetSeq := s.clearAvatarCacheLocked()
 	var droppedTasks []*botMutationTask
 	if s.botMutQueue != nil && len(s.botMutQueue.tasks) > 0 {
 		droppedTasks = s.botMutQueue.tasks
@@ -1466,6 +1505,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.dispatch(func() {
 		s.Gate.Set(gate)
 		s.CurrentUser.Set(nil)
+		s.UserAvatar.Set(UserAvatarSnapshot{Version: avatarResetSeq})
 		s.AuthError.Set(errMsg)
 		s.OfflineMode.Set(false)
 		s.Bots.Set(nil)

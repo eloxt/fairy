@@ -172,13 +172,28 @@ func TestHeadlessV46_SettingsAndAdminInsetGroupedPureUSDDualMode(t *testing.T) {
 		_ = app.SetAppearance(mode)
 		tt.Frame()
 
-		// 1. Settings -> General
+		// 1a. Settings -> Account (V4.7 new tab: profile/avatar, security, sessions)
 		sh.ActiveRoute.Set(RouteSettings)
+		sh.SettingsTab.Set(SettingsTabAccount)
+		tt.Frame()
+		for _, want := range []string{"账号", "个人资料", "Zane", "owner@fairy.test", "登录安全", "修改密码…", "设备会话", "退出当前设备", "退出全部设备"} {
+			if !tt.HasText(want) {
+				t.Fatalf("[%s] Settings Account missing %q, texts=%v", mode, want, tt.Texts())
+			}
+		}
+		assertNoCNY("Settings Account (" + mode + ")")
+
+		// 1b. Settings -> General (V4.7 slimmed-down: ONLY 外观与更新 & 快捷键)
 		sh.SettingsTab.Set(SettingsTabGeneral)
 		tt.Frame()
-		for _, want := range []string{"通用", "外观", "账号", "Zane", "owner@fairy.test", "应用与连接", "会话", "退出当前设备", "退出全部设备"} {
+		for _, want := range []string{"通用", "外观与更新", "外观", "自动检查更新", "快捷键", "全局唤起 Fairy"} {
 			if !tt.HasText(want) {
 				t.Fatalf("[%s] Settings General missing %q, texts=%v", mode, want, tt.Texts())
+			}
+		}
+		for _, forbidden := range []string{"服务器地址", "切换左栏图标模式"} {
+			if tt.HasText(forbidden) {
+				t.Fatalf("[%s] Settings General must NOT contain %q", mode, forbidden)
 			}
 		}
 		assertNoCNY("Settings General (" + mode + ")")

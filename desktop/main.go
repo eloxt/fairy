@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -14,6 +15,25 @@ import (
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
+
+// parseServerFlag extracts --server <url> / --server=<url> (or -server) from CLI args
+// without rejecting OS-injected launch arguments such as macOS -psn_*.
+func parseServerFlag(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		switch {
+		case arg == "--server" || arg == "-server":
+			if i+1 < len(args) {
+				return strings.TrimSpace(args[i+1])
+			}
+		case strings.HasPrefix(arg, "--server="):
+			return strings.TrimSpace(strings.TrimPrefix(arg, "--server="))
+		case strings.HasPrefix(arg, "-server="):
+			return strings.TrimSpace(strings.TrimPrefix(arg, "-server="))
+		}
+	}
+	return ""
+}
 
 func buildPlatformWindowOptions(shellUI *ShellUI, onCtx func(*ui.Context)) mygo.WindowOptions {
 	opts := mygo.WindowOptions{
@@ -179,7 +199,9 @@ func main() {
 	defer localStore.Close()
 
 	secrets := model.NewKeychainSecretStore("fairy")
+	resolvedServerURL := model.ResolveServerURL(parseServerFlag(os.Args[1:]), os.Getenv(model.ServerURLEnvVar))
 	appState := model.NewAppState(localStore, nil, secrets)
+	appState.SetServerURL(resolvedServerURL)
 	appState.SetDispatch(mygo.RunOnMain)
 	// Hydrate cached user/bots/messages immediately for <200ms cold start
 	appState.HydrateFromCache()
@@ -214,6 +236,21 @@ func main() {
 		desktopShell.ShowAndFocus()
 	})
 
+	// Keep the app alive in Dock / system tray when all windows are closed or hidden.
+	mygo.App.OnWindowAllClosed(func() {})
+
+	// macOS Dock icon click restores and focuses the hidden main window.
+	mygo.App.OnActivate(func(hasVisibleWindows bool) {
+		desktopShell.HandleDockReopen(hasVisibleWindows)
+	})
+
+	// Explicit quit (Cmd+Q / menu Quit / tray "退出 Fairy") unlocks main window close & cleans up.
+	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+		desktopShell.MarkExplicitQuit(true)
+	})
+	mygo.App.OnQuitCanceled(func() {
+		desktopShell.MarkExplicitQuit(false)
+	})
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
 		shellUI.StandaloneWindows.CloseAll()
 		mygo.GlobalShortcut.UnregisterAll()
