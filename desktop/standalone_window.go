@@ -53,6 +53,7 @@ func defaultStandaloneWindowFactory(opts mygo.WindowOptions, onClosed func()) St
 type standaloneWindowEntry struct {
 	botID  string
 	handle StandaloneWindowHandle
+	closed bool
 }
 
 // StandaloneWindowManager manages V4.5 focused single-bot secondary windows.
@@ -87,7 +88,7 @@ func (m *StandaloneWindowManager) OpenOrFocus(botID string) bool {
 	}
 
 	m.mu.Lock()
-	if existing, ok := m.windows[botID]; ok && existing.handle != nil && !existing.handle.IsDestroyed() {
+	if existing, ok := m.windows[botID]; ok && !existing.closed && existing.handle != nil && !existing.handle.IsDestroyed() {
 		h := existing.handle
 		m.mu.Unlock()
 		h.Show()
@@ -111,7 +112,7 @@ func (m *StandaloneWindowManager) OpenOrFocus(botID string) bool {
 		m.mu.Lock()
 		cur := m.windows[botID]
 		var h StandaloneWindowHandle
-		if cur == entry && cur.handle != nil && !cur.handle.IsDestroyed() {
+		if cur == entry && !cur.closed && cur.handle != nil && !cur.handle.IsDestroyed() {
 			h = cur.handle
 		}
 		m.mu.Unlock()
@@ -122,6 +123,7 @@ func (m *StandaloneWindowManager) OpenOrFocus(botID string) bool {
 
 	onClosed := func() {
 		m.mu.Lock()
+		entry.closed = true
 		if cur, ok := m.windows[botID]; ok && cur == entry {
 			delete(m.windows, botID)
 		}
@@ -161,6 +163,7 @@ func (m *StandaloneWindowManager) CloseForBot(botID string) {
 	m.mu.Lock()
 	entry, ok := m.windows[botID]
 	if ok {
+		entry.closed = true
 		delete(m.windows, botID)
 	}
 	m.mu.Unlock()
@@ -177,6 +180,7 @@ func (m *StandaloneWindowManager) CloseAll() {
 	m.mu.Lock()
 	handles := make([]StandaloneWindowHandle, 0, len(m.windows))
 	for id, entry := range m.windows {
+		entry.closed = true
 		if entry.handle != nil && !entry.handle.IsDestroyed() {
 			handles = append(handles, entry.handle)
 		}
@@ -189,6 +193,7 @@ func (m *StandaloneWindowManager) CloseAll() {
 }
 
 // HasOpen reports whether botID currently has an active standalone window.
+// Safe to call from background SSE goroutines without touching native window handles.
 func (m *StandaloneWindowManager) HasOpen(botID string) bool {
 	if m == nil || botID == "" {
 		return false
@@ -196,14 +201,7 @@ func (m *StandaloneWindowManager) HasOpen(botID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	entry, ok := m.windows[botID]
-	if !ok || entry.handle == nil {
-		return false
-	}
-	if entry.handle.IsDestroyed() {
-		delete(m.windows, botID)
-		return false
-	}
-	return true
+	return ok && !entry.closed && entry.handle != nil
 }
 
 // OpenBotIDs returns sorted botIDs of currently open standalone windows.
@@ -215,7 +213,7 @@ func (m *StandaloneWindowManager) OpenBotIDs() []string {
 	defer m.mu.Unlock()
 	ids := make([]string, 0, len(m.windows))
 	for id, entry := range m.windows {
-		if entry.handle != nil && !entry.handle.IsDestroyed() {
+		if !entry.closed && entry.handle != nil {
 			ids = append(ids, id)
 		}
 	}

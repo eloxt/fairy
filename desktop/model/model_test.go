@@ -405,13 +405,13 @@ func TestChatSSEResumeStopZeroCharAndCrossBotConcurrency(t *testing.T) {
 	client := NewClient(srv.URL, "dev-1", secrets, srv.Client())
 	app := NewAppState(st, client, secrets)
 	defer app.Shutdown()
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
-	app.Gate.Set(GateReady)
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetGate(GateReady)
 	app.Bots.Set([]protocol.BotDTO{
 		{ID: "bot-1", UserID: "u1", Name: "Bot One"},
 		{ID: "bot-2", UserID: "u1", Name: "Bot Two"},
 	})
-	app.SelectedBotID.Set("bot-1")
+	app.SetSelectedBotID("bot-1")
 
 	ctx := context.Background()
 	// Start bot-2 stream first (cross-bot concurrency)
@@ -457,8 +457,8 @@ func TestChatSSEResumeStopZeroCharAndCrossBotConcurrency(t *testing.T) {
 	}
 
 	// Now stop bot-2 with 0 generated characters -> assistant bubble removed, user prompt retryable!
+	app.SetSelectedBotID("bot-2")
 	app.RunOnUI(func() {
-		app.SelectedBotID.Set("bot-2")
 		app.Messages.Set([]protocol.MessageDTO{
 			{ID: "u-m2", BotID: "bot-2", Seq: 1, Role: protocol.MessageRoleUser, Content: "hello 2", Status: protocol.MessageStatusCompleted},
 			{ID: "a-m2", BotID: "bot-2", Seq: 2, Role: protocol.MessageRoleAssistant, Status: protocol.MessageStatusStreaming},
@@ -553,7 +553,7 @@ func TestMemoryOptimisticLock409PreservesDraftAndRevert(t *testing.T) {
 	client := NewClient(srv.URL, "dev-1", secrets, srv.Client())
 	app := NewAppState(st, client, secrets)
 	defer app.Shutdown()
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
 
 	ctx := context.Background()
 	staleMem := protocol.MemoryDTO{ID: "mem-1", Scope: protocol.MemoryScopeGlobal, Content: "Old local text", Version: 2}
@@ -672,9 +672,9 @@ func TestIncrementalSyncResetNeededAndRealtimeRevocation(t *testing.T) {
 	_ = secrets.Set(refreshTokenSecretKey, "ref-valid")
 	client := NewClient(srv.URL, "dev-1", secrets, srv.Client())
 	app := NewAppState(st, client, secrets)
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Email: "u1@fairy.test", Status: protocol.UserStatusActive})
-	app.Gate.Set(GateReady)
-	app.SelectedBotID.Set("bot-1")
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Email: "u1@fairy.test", Status: protocol.UserStatusActive})
+	app.SetGate(GateReady)
+	app.SetSelectedBotID("bot-1")
 	_ = st.SetSyncCursor("u1", 10)
 
 	ctx := context.Background()
@@ -846,8 +846,8 @@ func TestClientMsgIDPureUUIDAndInPlaceRetry(t *testing.T) {
 	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
 	app := NewAppState(st, client, NewMemorySecretStore())
 	defer app.Shutdown()
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
-	app.SelectedBotID.Set("bot-1")
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetSelectedBotID("bot-1")
 
 	ctx := context.Background()
 	resp, err := app.SendMessage(ctx, "bot-1", "hello uuid", nil)
@@ -962,12 +962,12 @@ func TestRetryUserMessageImmediatelySupersedesFailedAssistantAndPreservesAnchor(
 	app := NewAppState(st, client, NewMemorySecretStore())
 	defer app.Shutdown()
 
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
 	app.Bots.Set([]protocol.BotDTO{
 		{ID: "bot-1", UserID: "u1", Name: "Fairy", LastMessagePreview: "初始预览", UnreadCount: 0},
 		{ID: "bot-2", UserID: "u1", Name: "Other", LastMessagePreview: "其他会话", UnreadCount: 0},
 	})
-	app.SelectedBotID.Set("bot-1")
+	app.SetSelectedBotID("bot-1")
 
 	userMsg := protocol.MessageDTO{ID: "u-m1", BotID: "bot-1", UserID: "u1", Seq: 1, Role: protocol.MessageRoleUser, Content: "需要重试的提问", Status: protocol.MessageStatusCompleted, CreatedAt: now}
 	failedAsst := protocol.MessageDTO{ID: "a-fail-1", BotID: "bot-1", UserID: "u1", Seq: 2, Role: protocol.MessageRoleAssistant, ParentUserMessageID: strPtr("u-m1"), Content: "旧失败气泡", Status: protocol.MessageStatusFailed, CreatedAt: now.Add(time.Second)}
@@ -1106,8 +1106,8 @@ func TestStopRunWaitsForStoppedSSEAndFallbackTimeout(t *testing.T) {
 	app := NewAppState(st, client, NewMemorySecretStore())
 	defer app.Shutdown()
 	app.stopWaitTimeout = 200 * time.Millisecond
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
-	app.SelectedBotID.Set("bot-1")
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetSelectedBotID("bot-1")
 
 	ctx := context.Background()
 	// Case A: server pushes terminal stopped event after HTTP stop -> finalized content preserved, status=stopped
@@ -1131,7 +1131,7 @@ func TestStopRunWaitsForStoppedSSEAndFallbackTimeout(t *testing.T) {
 	}
 
 	// Case B: server never pushes terminal event -> fallback timeout cancels SSE and marks stopped
-	app.RunOnUI(func() { app.SelectedBotID.Set("bot-2") })
+	app.SetSelectedBotID("bot-2")
 	if _, err := app.SendMessage(ctx, "bot-2", "hang", nil); err != nil {
 		t.Fatalf("SendMessage bot-2: %v", err)
 	}
@@ -1205,7 +1205,7 @@ func TestCreateMemoryEnvelopeUnpackAndGlobalRevisionScope(t *testing.T) {
 	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
 	app := NewAppState(st, client, NewMemorySecretStore())
 	defer app.Shutdown()
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
 
 	var toastTitle, toastDesc string
 	app.OnToast = func(title, desc, kind string) {
@@ -1439,8 +1439,8 @@ func TestRealtimeCursorGapTriggersSyncChangesCatchup(t *testing.T) {
 	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
 	app := NewAppState(st, client, NewMemorySecretStore())
 	defer app.Shutdown()
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
-	app.SelectedBotID.Set("bot-1")
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetSelectedBotID("bot-1")
 	_ = st.SetSyncCursor("u1", 10)
 
 	ctx := context.Background()
@@ -1795,8 +1795,8 @@ func TestAttachRunStream_SameRunIDRaceReusesStreamAndStopWorks(t *testing.T) {
 	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
 	app := NewAppState(st, client, NewMemorySecretStore())
 	defer app.Shutdown()
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
-	app.SelectedBotID.Set("bot-1")
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetSelectedBotID("bot-1")
 	app.Messages.Set([]protocol.MessageDTO{
 		{ID: "u-race-1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "hello", Status: protocol.MessageStatusCompleted, CreatedAt: now},
 		{ID: "a-race-1", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "", Status: protocol.MessageStatusStreaming, CreatedAt: now},
@@ -1925,7 +1925,7 @@ func TestMemoryConflictResolve_PreservesExpiryWhenNotCleared(t *testing.T) {
 	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
 	app := NewAppState(st, client, NewMemorySecretStore())
 	defer app.Shutdown()
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
 
 	orig := protocol.MemoryDTO{
 		ID:        "mem-exp-1",
@@ -2361,10 +2361,10 @@ func TestStreamMemoryEventSilentNoToast(t *testing.T) {
 		toastMu.Unlock()
 	}
 
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
-	app.Gate.Set(GateReady)
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetGate(GateReady)
 	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
-	app.SelectedBotID.Set("bot-1")
+	app.SetSelectedBotID("bot-1")
 
 	if _, err := app.SendMessage(context.Background(), "bot-1", "忘掉我的测试配置", nil); err != nil {
 		t.Fatalf("SendMessage: %v", err)
@@ -2554,15 +2554,19 @@ func TestV45OrganizeRollbackMarkReadAndPerBotWindowState(t *testing.T) {
 	app.OnBotDeleted = func(botID string) { deletedBotID = botID }
 
 	secWork := "sec-work"
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
-	app.Gate.Set(GateReady)
-	app.Bots.Set([]protocol.BotDTO{
+	initialBots := []protocol.BotDTO{
 		{ID: "b1", UserID: "u1", Name: "Fairy", IsDefault: true, IsPinned: true, CreatedAt: now, UpdatedAt: now},
 		{ID: "b2", UserID: "u1", Name: "WorkBot", IsPinned: false, SectionID: &secWork, UnreadCount: 3, CreatedAt: now, UpdatedAt: now},
-	})
-	app.SelectedBotID.Set("b1")
+	}
+	if err := st.ReplaceBots("u1", initialBots); err != nil {
+		t.Fatalf("seed ReplaceBots: %v", err)
+	}
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetGate(GateReady)
+	app.SetBots(initialBots)
+	app.SetSelectedBotID("b1")
 
-	// 1. OrganizeBot failure rolls back optimistic state cleanly.
+	// 1. OrganizeBot failure rolls back optimistic state cleanly WITHOUT polluting SQLite, and remains retryable!
 	failOrganize.Store(true)
 	pinTrue := true
 	if _, err := app.OrganizeBot(context.Background(), "b2", protocol.OrganizeBotRequest{IsPinned: &pinTrue}); err == nil {
@@ -2570,6 +2574,15 @@ func TestV45OrganizeRollbackMarkReadAndPerBotWindowState(t *testing.T) {
 	}
 	if b2 := app.BotByID("b2"); b2 == nil || b2.IsPinned || b2.SectionID == nil || *b2.SectionID != secWork {
 		t.Fatalf("expected OrganizeBot rollback to preserve original state, got %+v", b2)
+	}
+	dbBots, err := st.ListBots("u1")
+	if err != nil {
+		t.Fatalf("ListBots after failed OrganizeBot: %v", err)
+	}
+	for _, b := range dbBots {
+		if b.ID == "b2" && b.IsPinned {
+			t.Fatalf("P1-1: failed OrganizeBot MUST NOT pollute SQLite, got %+v", b)
+		}
 	}
 
 	// 2. MarkBotRead clears unread on b2 WITHOUT switching SelectedBotID away from b1.
@@ -2600,4 +2613,583 @@ func TestV45OrganizeRollbackMarkReadAndPerBotWindowState(t *testing.T) {
 	if deletedBotID != "b2" {
 		t.Fatalf("expected OnBotDeleted('b2') callback, got %q", deletedBotID)
 	}
+}
+
+// TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot verifies P0-1, P0-2, and P2-2:
+// 1. High-concurrency background CreateBot/SelectBot/findBot/DeleteBot/LoadOlderMessages/StartRealtimeLoopIfReady
+//    + ApplyBotLocalPreview + concurrent SSE handleRealtimeUserEvent with an ASYNC dispatcher has ZERO -race issues.
+// 2. DeleteBot on the active bot with async SetDispatch ALWAYS computes nextID safely and calls SelectBot(nextID).
+// 3. Out-of-order UpdateBot responses NEVER overwrite newer state in memory or SQLite.
+func TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot(t *testing.T) {
+	now := time.Now().UTC()
+	var mu sync.Mutex
+	botsByID := map[string]protocol.BotDTO{
+		"bot-default": {ID: "bot-default", UserID: "u-race", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, CreatedAt: now, UpdatedAt: now},
+		"bot-del":     {ID: "bot-del", UserID: "u-race", Name: "Temp", AvatarIcon: "terminal", AvatarColor: "sky", CreatedAt: now, UpdatedAt: now},
+	}
+	var selectBotMessagesCalls atomic.Int32
+	var createdSeq atomic.Int32
+	var patchCount atomic.Int32
+	firstPatchStarted := make(chan struct{})
+	releaseFirstPatch := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sync/bootstrap":
+			mu.Lock()
+			list := make([]protocol.BotDTO, 0, len(botsByID))
+			for _, b := range botsByID {
+				list = append(list, b)
+			}
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.SyncBootstrapResponse{
+				User:      protocol.UserDTO{ID: "u-race", Email: "race@fairy.test", Nickname: "Race", Role: protocol.RoleUser, Status: protocol.UserStatusActive},
+				Bots:      list,
+				ChangeSeq: 1,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots":
+			var req protocol.CreateBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			n := createdSeq.Add(1)
+			b := protocol.BotDTO{
+				ID:          fmt.Sprintf("bot-new-%d", n),
+				UserID:      "u-race",
+				Name:        req.Name,
+				AvatarIcon:  protocol.NormalizeBotAvatarIcon(req.AvatarIcon),
+				AvatarColor: protocol.NormalizeBotAvatarColor(req.AvatarColor),
+				CreatedAt:   time.Now().UTC(),
+				UpdatedAt:   time.Now().UTC(),
+			}
+			mu.Lock()
+			botsByID[b.ID] = b
+			mu.Unlock()
+			writeOK(w, http.StatusCreated, b)
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/bots/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/bots/")
+			var req protocol.UpdateBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			n := patchCount.Add(1)
+			if id == "bot-default" && n == 1 {
+				close(firstPatchStarted)
+				<-releaseFirstPatch
+			}
+			mu.Lock()
+			b := botsByID[id]
+			if req.Name != nil {
+				b.Name = *req.Name
+			}
+			if req.AvatarIcon != nil {
+				b.AvatarIcon = protocol.NormalizeBotAvatarIcon(*req.AvatarIcon)
+			}
+			if req.AvatarColor != nil {
+				b.AvatarColor = protocol.NormalizeBotAvatarColor(*req.AvatarColor)
+			}
+			if req.IsPinned != nil {
+				b.IsPinned = *req.IsPinned
+			}
+			// For stale first patch test, return what request 1 asked for without overwriting store.
+			respBot := b
+			if id == "bot-default" && n == 1 {
+				respBot.AvatarColor = "coral"
+				respBot.AvatarIcon = "spark"
+			} else {
+				botsByID[id] = b
+			}
+			mu.Unlock()
+			writeOK(w, http.StatusOK, respBot)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/bots/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/bots/")
+			mu.Lock()
+			delete(botsByID, id)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages"):
+			botID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/bots/"), "/messages")
+			if botID == "bot-default" {
+				selectBotMessagesCalls.Add(1)
+			}
+			writeOK(w, http.StatusOK, protocol.ListMessagesResponse{
+				Messages: []protocol.MessageDTO{
+					{ID: "m-" + botID + "-1", BotID: botID, UserID: "u-race", Seq: 5, Role: protocol.MessageRoleUser, Content: "hi", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			writeOK(w, http.StatusOK, protocol.ListMemoriesResponse{Scope: protocol.MemoryScopeBot})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/revisions":
+			writeOK(w, http.StatusOK, protocol.ListMemoryRevisionsResponse{})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
+			writeOK(w, http.StatusOK, protocol.ListMemoryBlocklistResponse{})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sync/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "round2_race.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-race", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	// Configure a genuinely ASYNC single-threaded UI dispatcher (simulating mygo.RunOnMain / ctx.Post)
+	uiQueue := make(chan func(), 512)
+	uiDone := make(chan struct{})
+	go func() {
+		defer close(uiDone)
+		for fn := range uiQueue {
+			fn()
+		}
+	}()
+	app.SetDispatch(func(fn func()) {
+		select {
+		case uiQueue <- fn:
+		default:
+			fn()
+		}
+	})
+	drainUI := func() {
+		done := make(chan struct{})
+		uiQueue <- func() { close(done) }
+		<-done
+	}
+	defer func() {
+		app.Shutdown()
+		close(uiQueue)
+		<-uiDone
+	}()
+
+	ctx := context.Background()
+	app.SetGate(GateReady)
+	if err := app.BootstrapAndSync(ctx); err != nil {
+		t.Fatalf("BootstrapAndSync: %v", err)
+	}
+	drainUI()
+
+	// 1. P0-2: Delete active bot with async dispatcher MUST trigger SelectBot(nextID) cleanly!
+	if err := app.SelectBot(ctx, "bot-del"); err != nil {
+		t.Fatalf("SelectBot(bot-del): %v", err)
+	}
+	drainUI()
+	beforeSelectCalls := selectBotMessagesCalls.Load()
+	if err := app.DeleteBot(ctx, "bot-del"); err != nil {
+		t.Fatalf("DeleteBot(bot-del): %v", err)
+	}
+	drainUI()
+	if got := app.selectedBotID(); got != "bot-default" {
+		t.Fatalf("expected DeleteBot to fall back to bot-default under async dispatch, got %q", got)
+	}
+	if selectBotMessagesCalls.Load() <= beforeSelectCalls {
+		t.Fatalf("expected DeleteBot to invoke SelectBot(bot-default) under async dispatch")
+	}
+
+	// 2. P2-2: Out-of-order UpdateBot responses must NOT overwrite newer color/icon in memory or SQLite
+	var wgPatch sync.WaitGroup
+	wgPatch.Add(1)
+	go func() {
+		defer wgPatch.Done()
+		c1 := "coral"
+		_, _ = app.UpdateBot(ctx, "bot-default", protocol.UpdateBotRequest{AvatarColor: &c1})
+	}()
+	<-firstPatchStarted
+	c2 := "violet"
+	i2 := "compass"
+	if _, err := app.UpdateBot(ctx, "bot-default", protocol.UpdateBotRequest{AvatarColor: &c2, AvatarIcon: &i2}); err != nil {
+		t.Fatalf("second UpdateBot failed: %v", err)
+	}
+	close(releaseFirstPatch)
+	wgPatch.Wait()
+	drainUI()
+
+	gotBot := app.findBot("bot-default")
+	if gotBot == nil || gotBot.AvatarColor != "violet" || gotBot.AvatarIcon != "compass" {
+		t.Fatalf("stale out-of-order UpdateBot overwrote newer memory state: %+v", gotBot)
+	}
+	dbBots, err := st.ListBots("u-race")
+	if err != nil {
+		t.Fatalf("ListBots: %v", err)
+	}
+	var dbDefault *protocol.BotDTO
+	for i := range dbBots {
+		if dbBots[i].ID == "bot-default" {
+			dbDefault = &dbBots[i]
+		}
+	}
+	if dbDefault == nil || dbDefault.AvatarColor != "violet" || dbDefault.AvatarIcon != "compass" {
+		t.Fatalf("stale out-of-order UpdateBot overwrote newer SQLite state: %+v", dbDefault)
+	}
+
+	// 3. P0-1 & P0-2 stress: concurrent CreateBot/SelectBot/findBot/LoadOlderMessages/StartRealtimeLoopIfReady
+	//    + ApplyBotLocalPreview + simulated SSE bot_updated & message_created under -race
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 12; i++ {
+				_ = app.findBot("bot-default")
+				_ = app.SelectBot(ctx, "bot-default")
+				_ = app.LoadOlderMessages(ctx, "bot-default")
+				app.StartRealtimeLoopIfReady()
+				app.ApplyBotLocalPreview("bot-default", func(b *protocol.BotDTO) {
+					b.AvatarIcon = "compass"
+				})
+				if i%4 == 0 {
+					_, _ = app.CreateBot(ctx, protocol.CreateBotRequest{
+						Name:        fmt.Sprintf("Worker-%d-%d", worker, i),
+						AvatarIcon:  "spark",
+						AvatarColor: "emerald",
+					})
+				}
+				rawBot, _ := json.Marshal(protocol.BotUpdatedEventData{
+					BotID: "bot-default",
+					Bot: &protocol.BotDTO{
+						ID:          "bot-default",
+						UserID:      "u-race",
+						Name:        "Fairy",
+						AvatarIcon:  "compass",
+						AvatarColor: "violet",
+						IsDefault:   true,
+						UnreadCount: int64(i),
+					},
+				})
+				app.handleRealtimeUserEvent(ctx, protocol.UserEventEnvelope{Event: protocol.UserEventBotUpdated}, rawBot)
+			}
+		}(g)
+	}
+	wg.Wait()
+	drainUI()
+}
+
+// TestV45Hardening_AsyncDispatchOrganizeRollbackRetryAndConcurrentRaceSafety verifies V4.5 P0/P1/P2 hardening:
+// 1. P1-1: OrganizeBot fails fast when offline, rolls back cleanly on HTTP 500 without polluting SQLite,
+//    and succeeds on subsequent retry once recovered.
+// 2. P2-2: Out-of-order OrganizeBot responses never overwrite newer organization state in memory or SQLite.
+// 3. P0-1/P0-2: High-concurrency V4.5 operations (OrganizeBot, Sections CRUD, MarkBotRead, LoadBotConversation,
+//    JumpToMessageForBot, LoadOlderMessages, IsSectionCollapsed/SetSectionCollapsed, SetInspectorWidth, and
+//    concurrent SSE events with standalone HasOpenWindowForBot) have ZERO -race issues under an ASYNC dispatcher.
+func TestV45Hardening_AsyncDispatchOrganizeRollbackRetryAndConcurrentRaceSafety(t *testing.T) {
+	now := time.Now().UTC()
+	var mu sync.Mutex
+	secA := protocol.BotSectionDTO{ID: "sec-a", UserID: "u-v45", Name: "工作", SortOrder: 0, CreatedAt: now, UpdatedAt: now}
+	secAID := secA.ID
+	botsByID := map[string]protocol.BotDTO{
+		"bot-fairy": {ID: "bot-fairy", UserID: "u-v45", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, IsPinned: true, PinnedOrder: 0, CreatedAt: now, UpdatedAt: now},
+		"bot-work":  {ID: "bot-work", UserID: "u-v45", Name: "Work", AvatarIcon: "terminal", AvatarColor: "sky", IsPinned: false, SectionID: &secAID, SortOrder: 0, UnreadCount: 2, LastMessageSeq: 5, CreatedAt: now, UpdatedAt: now},
+	}
+	sectionsByID := map[string]protocol.BotSectionDTO{
+		secA.ID: secA,
+	}
+
+	var failOrganize atomic.Bool
+	var stallFirstOrganize atomic.Bool
+	firstOrgStarted := make(chan struct{})
+	releaseFirstOrg := make(chan struct{})
+	var secCounter atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sync/bootstrap":
+			mu.Lock()
+			bList := make([]protocol.BotDTO, 0, len(botsByID))
+			for _, b := range botsByID {
+				bList = append(bList, b)
+			}
+			sList := make([]protocol.BotSectionDTO, 0, len(sectionsByID))
+			for _, sc := range sectionsByID {
+				sList = append(sList, sc)
+			}
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.SyncBootstrapResponse{
+				User:        protocol.UserDTO{ID: "u-v45", Email: "v45@fairy.test", Nickname: "V45", Role: protocol.RoleUser, Status: protocol.UserStatusActive},
+				Bots:        bList,
+				BotSections: sList,
+				ChangeSeq:   1,
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/organize"):
+			if failOrganize.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":{"code":"ERR_INTERNAL","message":"server unavailable"}}`))
+				return
+			}
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/bots/"), "/organize")
+			var req protocol.OrganizeBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			isStalled := false
+			if id == "bot-work" && stallFirstOrganize.CompareAndSwap(true, false) {
+				isStalled = true
+				close(firstOrgStarted)
+				<-releaseFirstOrg
+			}
+			mu.Lock()
+			b := botsByID[id]
+			if !isStalled {
+				if req.IsPinned != nil {
+					b.IsPinned = *req.IsPinned
+				}
+				if req.ClearSection != nil && *req.ClearSection {
+					b.SectionID = nil
+				} else if req.SectionID != nil {
+					cp := *req.SectionID
+					b.SectionID = &cp
+				}
+				botsByID[id] = b
+			} else {
+				// Return stale response matching req 1 without overwriting newer server state.
+				if req.IsPinned != nil {
+					b.IsPinned = *req.IsPinned
+				}
+			}
+			bList := make([]protocol.BotDTO, 0, len(botsByID))
+			for _, item := range botsByID {
+				if isStalled && item.ID == id {
+					bList = append(bList, b)
+				} else {
+					bList = append(bList, item)
+				}
+			}
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.OrganizeBotResponse{Bot: b, Bots: bList})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bot-sections":
+			var req protocol.CreateBotSectionRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			n := secCounter.Add(1)
+			sc := protocol.BotSectionDTO{
+				ID:        fmt.Sprintf("sec-dyn-%d", n),
+				UserID:    "u-v45",
+				Name:      req.Name,
+				SortOrder: int(n) * 10,
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			mu.Lock()
+			sectionsByID[sc.ID] = sc
+			mu.Unlock()
+			writeOK(w, http.StatusCreated, sc)
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/bot-sections/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/bot-sections/")
+			var req protocol.UpdateBotSectionRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			sc := sectionsByID[id]
+			if req.Name != nil {
+				sc.Name = *req.Name
+			}
+			sectionsByID[id] = sc
+			mu.Unlock()
+			writeOK(w, http.StatusOK, sc)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/bot-sections/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/bot-sections/")
+			mu.Lock()
+			delete(sectionsByID, id)
+			for bid, b := range botsByID {
+				if b.SectionID != nil && *b.SectionID == id {
+					b.SectionID = nil
+					botsByID[bid] = b
+				}
+			}
+			mu.Unlock()
+			writeOK(w, http.StatusOK, protocol.DeleteBotSectionResponse{Deleted: true, SectionID: id})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/read"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/bots/"), "/read")
+			mu.Lock()
+			b := botsByID[id]
+			b.UnreadCount = 0
+			botsByID[id] = b
+			mu.Unlock()
+			writeOK(w, http.StatusOK, b)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/bots/"), "/messages")
+			writeOK(w, http.StatusOK, protocol.ListMessagesResponse{
+				Messages: []protocol.MessageDTO{
+					{ID: "m-" + id + "-1", BotID: id, UserID: "u-v45", Seq: 5, Role: protocol.MessageRoleUser, Content: "hello", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			writeOK(w, http.StatusOK, protocol.ListMemoriesResponse{Scope: protocol.MemoryScopeBot})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/revisions":
+			writeOK(w, http.StatusOK, protocol.ListMemoryRevisionsResponse{})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
+			writeOK(w, http.StatusOK, protocol.ListMemoryBlocklistResponse{})
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "v45_hardening.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-v45-harden", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+
+	// Genuinely ASYNC single-threaded UI dispatcher.
+	uiQueue := make(chan func(), 512)
+	uiDone := make(chan struct{})
+	go func() {
+		defer close(uiDone)
+		for fn := range uiQueue {
+			fn()
+		}
+	}()
+	app.SetDispatch(func(fn func()) {
+		select {
+		case uiQueue <- fn:
+		default:
+			fn()
+		}
+	})
+	drainUI := func() {
+		done := make(chan struct{})
+		uiQueue <- func() { close(done) }
+		<-done
+	}
+	defer func() {
+		app.Shutdown()
+		close(uiQueue)
+		<-uiDone
+	}()
+
+	var standaloneOpen atomic.Bool
+	standaloneOpen.Store(true)
+	app.HasOpenWindowForBot = func(botID string) bool {
+		return botID == "bot-work" && standaloneOpen.Load()
+	}
+
+	ctx := context.Background()
+	app.SetGate(GateReady)
+	if err := app.BootstrapAndSync(ctx); err != nil {
+		t.Fatalf("BootstrapAndSync: %v", err)
+	}
+	drainUI()
+
+	// 1a. Offline fail-fast: OrganizeBot MUST fail immediately without mutating memory or SQLite.
+	app.SetOfflineMode(true)
+	drainUI()
+	pinTrue := true
+	if _, err := app.OrganizeBot(ctx, "bot-work", protocol.OrganizeBotRequest{IsPinned: &pinTrue}); err == nil {
+		t.Fatalf("expected OrganizeBot error in offline mode")
+	}
+	drainUI()
+	if b := app.findBot("bot-work"); b == nil || b.IsPinned {
+		t.Fatalf("offline OrganizeBot must not mutate memory state, got %+v", b)
+	}
+	app.SetOfflineMode(false)
+	drainUI()
+
+	// 1b. HTTP 500 rollback + zero SQLite pollution + clean retry after recovery under async dispatch.
+	failOrganize.Store(true)
+	if _, err := app.OrganizeBot(ctx, "bot-work", protocol.OrganizeBotRequest{IsPinned: &pinTrue}); err == nil {
+		t.Fatalf("expected OrganizeBot error on HTTP 500")
+	}
+	drainUI()
+	if b := app.findBot("bot-work"); b == nil || b.IsPinned || b.SectionID == nil || *b.SectionID != secAID {
+		t.Fatalf("expected OrganizeBot 500 rollback in cachedBots, got %+v", b)
+	}
+	var uiWork *protocol.BotDTO
+	uiQueue <- func() { uiWork = app.BotByID("bot-work") }
+	drainUI()
+	if uiWork == nil || uiWork.IsPinned || uiWork.SectionID == nil || *uiWork.SectionID != secAID {
+		t.Fatalf("expected OrganizeBot 500 rollback in UI Bots signal, got %+v", uiWork)
+	}
+	dbBots, _ := st.ListBots("u-v45")
+	for _, b := range dbBots {
+		if b.ID == "bot-work" && b.IsPinned {
+			t.Fatalf("P1-1: failed OrganizeBot must never pollute SQLite, got %+v", b)
+		}
+	}
+
+	// Retry after server recovers -> succeeds and persists to SQLite.
+	failOrganize.Store(false)
+	if _, err := app.OrganizeBot(ctx, "bot-work", protocol.OrganizeBotRequest{IsPinned: &pinTrue}); err != nil {
+		t.Fatalf("retry OrganizeBot after recovery failed: %v", err)
+	}
+	drainUI()
+	if b := app.findBot("bot-work"); b == nil || !b.IsPinned {
+		t.Fatalf("expected retried OrganizeBot to pin bot-work, got %+v", b)
+	}
+
+	// 2. P2-2: Out-of-order OrganizeBot response drop (request 1 unpins slowly, request 2 pins fast -> stays pinned!).
+	stallFirstOrganize.Store(true)
+	pinFalse := false
+	var wgOrg sync.WaitGroup
+	wgOrg.Add(1)
+	go func() {
+		defer wgOrg.Done()
+		_, _ = app.OrganizeBot(ctx, "bot-work", protocol.OrganizeBotRequest{IsPinned: &pinFalse})
+	}()
+	<-firstOrgStarted
+	if _, err := app.OrganizeBot(ctx, "bot-work", protocol.OrganizeBotRequest{IsPinned: &pinTrue}); err != nil {
+		t.Fatalf("second OrganizeBot failed: %v", err)
+	}
+	close(releaseFirstOrg)
+	wgOrg.Wait()
+	drainUI()
+	if b := app.findBot("bot-work"); b == nil || !b.IsPinned {
+		t.Fatalf("stale out-of-order OrganizeBot overwrote newer pinned state: %+v", b)
+	}
+
+	// 3. P0-1/P0-2 high-concurrency V4.5 stress under -race + async dispatch.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				_ = app.LoadBotConversation(ctx, "bot-work")
+				_ = app.LoadOlderMessages(ctx, "bot-work")
+				_ = app.JumpToMessageForBot(ctx, "bot-work", 5)
+				_, _ = app.MarkBotRead(ctx, "bot-work")
+				_ = app.SetSectionCollapsed("sec-a", i%2 == 0)
+				_ = app.IsSectionCollapsed("sec-a")
+				_ = app.SetInspectorWidth(float32(280 + i*10))
+				p := i%2 == 0
+				_, _ = app.OrganizeBot(ctx, "bot-work", protocol.OrganizeBotRequest{IsPinned: &p})
+				if i%4 == 0 {
+					sc, err := app.CreateBotSection(ctx, fmt.Sprintf("分组-%d-%d", worker, i))
+					if err == nil && sc.ID != "" {
+						renamed := sc.Name + "-改"
+						_, _ = app.UpdateBotSection(ctx, sc.ID, protocol.UpdateBotSectionRequest{Name: &renamed})
+						_, _ = app.DeleteBotSection(ctx, sc.ID)
+					}
+				}
+				rawMsg, _ := json.Marshal(protocol.MessageCreatedEventData{
+					BotID: "bot-work",
+					Message: protocol.MessageDTO{
+						ID:        fmt.Sprintf("sse-m-%d-%d", worker, i),
+						BotID:     "bot-work",
+						UserID:    "u-v45",
+						Seq:       int64(100 + worker*20 + i),
+						Role:      protocol.MessageRoleAssistant,
+						Content:   "concurrent reply",
+						Status:    protocol.MessageStatusCompleted,
+						CreatedAt: now,
+					},
+				})
+				app.handleRealtimeUserEvent(ctx, protocol.UserEventEnvelope{Event: protocol.UserEventMessageCreated}, rawMsg)
+				rawSec, _ := json.Marshal(protocol.BotSectionUpdatedEventData{
+					SectionID: "sec-a",
+					Section:   &secA,
+				})
+				app.handleRealtimeUserEvent(ctx, protocol.UserEventEnvelope{Event: protocol.UserEventBotSectionUpdated}, rawSec)
+			}
+		}(g)
+	}
+	wg.Wait()
+	drainUI()
 }

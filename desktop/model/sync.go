@@ -37,7 +37,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		_ = s.Store.SetSyncCursor(boot.User.ID, boot.ChangeSeq)
 	}
 
-	selectedID := s.SelectedBotID.Peek()
+	selectedID := s.selectedBotID()
 	validSel := false
 	for _, b := range sortedBots {
 		if b.ID == selectedID {
@@ -48,6 +48,15 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	if !validSel && len(sortedBots) > 0 {
 		selectedID = sortedBots[0].ID
 	}
+
+	s.mu.Lock()
+	s.cachedBots = append([]protocol.BotDTO(nil), sortedBots...)
+	s.cachedBotSections = append([]protocol.BotSectionDTO(nil), sortedSections...)
+	if selectedID != "" {
+		s.cachedSelectedBotID = selectedID
+	}
+	s.cachedOfflineMode = false
+	s.mu.Unlock()
 
 	s.dispatch(func() {
 		u := boot.User
@@ -137,6 +146,7 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 			if s.Store != nil {
 				_ = s.Store.DeleteBot(uid, evt.EntityID)
 			}
+			_, _ = s.deleteCachedBot(evt.EntityID)
 			s.dispatch(func() {
 				old := s.Bots.Peek()
 				next := make([]protocol.BotDTO, 0, len(old))
@@ -161,6 +171,7 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 			if s.Store != nil {
 				_ = s.Store.DeleteMessage(uid, evt.EntityID)
 			}
+			s.removeCachedMessage("", evt.EntityID)
 			s.dispatch(func() {
 				s.Messages.Set(removeMessageByID(s.Messages.Peek(), evt.EntityID))
 				s.mu.RLock()
@@ -181,6 +192,8 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{msg})
 			}
 			bs := s.peekBotState(msg.BotID)
+			s.mergeCachedBotMessages(msg.BotID, []protocol.MessageDTO{msg})
+			s.mergeCachedMessagesIfSelected(msg.BotID, []protocol.MessageDTO{msg})
 			s.dispatch(func() {
 				if bs != nil {
 					bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), []protocol.MessageDTO{msg}))
@@ -195,7 +208,7 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 		// Refresh affected scope memories from server to keep budget & revisions authoritative.
 		go func() {
 			_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
-			if curBot := s.SelectedBotID.Peek(); curBot != "" {
+			if curBot := s.selectedBotID(); curBot != "" {
 				b := curBot
 				_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeBot, &b)
 			}
@@ -267,9 +280,7 @@ func (s *AppState) StartRealtimeLoop(parent context.Context) {
 
 // StartRealtimeLoopIfReady safely checks GateReady and starts the single-instance realtime loop.
 func (s *AppState) StartRealtimeLoopIfReady() {
-	var ready bool
-	s.dispatch(func() { ready = s.Gate.Peek() == GateReady })
-	if ready {
+	if s.cachedGateState() == GateReady {
 		s.StartRealtimeLoop(s.bgCtx)
 	}
 }
@@ -344,6 +355,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 				if uid != "" && s.Store != nil {
 					_ = s.Store.DeleteBot(uid, data.BotID)
 				}
+				_, _ = s.deleteCachedBot(data.BotID)
 				s.dispatch(func() {
 					old := s.Bots.Peek()
 					next := make([]protocol.BotDTO, 0, len(old))
@@ -384,6 +396,8 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{data.Message})
 			}
 			bs := s.peekBotState(data.BotID)
+			s.mergeCachedBotMessages(data.BotID, []protocol.MessageDTO{data.Message})
+			s.mergeCachedMessagesIfSelected(data.BotID, []protocol.MessageDTO{data.Message})
 			s.dispatch(func() {
 				if bs != nil {
 					bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), []protocol.MessageDTO{data.Message}))

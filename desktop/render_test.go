@@ -603,7 +603,7 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 	_ = tt.Click("取消")
 
 	// 3. Test 409 Conflict Dialog editable TextArea merge & submission with latest version (v4)
-	app.MemoryConflict.Set(&model.MemoryConflictDraft{
+	app.SetMemoryConflict(&model.MemoryConflictDraft{
 		MemoryID:     "mem-1",
 		Scope:        protocol.MemoryScopeBot,
 		BotID:        strPtr("bot-1"),
@@ -1740,23 +1740,60 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 }
 
 func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *testing.T) {
-	sh := newTestShell(t)
-	sh.PlatformOS = "darwin"
 	now := time.Now().UTC()
+	patchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/bots/") {
+			id := strings.TrimPrefix(r.URL.Path, "/v1/bots/")
+			var req protocol.UpdateBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			b := protocol.BotDTO{
+				ID: id, UserID: "u-v41", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: id == "bot-1", LastMessageAt: &now,
+			}
+			if req.Name != nil {
+				b.Name = *req.Name
+			}
+			if req.AvatarIcon != nil {
+				b.AvatarIcon = protocol.NormalizeBotAvatarIcon(*req.AvatarIcon)
+			}
+			if req.AvatarColor != nil {
+				b.AvatarColor = protocol.NormalizeBotAvatarColor(*req.AvatarColor)
+			}
+			if req.IsPinned != nil {
+				b.IsPinned = *req.IsPinned
+			}
+			writeJSON(w, http.StatusOK, protocol.OK(b))
+			return
+		}
+		writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+	}))
+	defer patchSrv.Close()
 
-	sh.App.CurrentUser.Set(&protocol.UserDTO{
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v41_swatches.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(patchSrv.URL, "dev-v41", sec, patchSrv.Client())
+	app := model.NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+
+	sh.App.SetCurrentUser(&protocol.UserDTO{
 		ID:       "u-v41",
 		Email:    "v41@fairy.test",
 		Nickname: "Zane",
 		Role:     protocol.RoleOwner,
 		Status:   protocol.UserStatusActive,
 	})
-	sh.App.Gate.Set(model.GateReady)
-	sh.App.Bots.Set([]protocol.BotDTO{
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{
 		{ID: "bot-1", UserID: "u-v41", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, LastMessageAt: &now},
 		{ID: "bot-2", UserID: "u-v41", Name: "Architect", AvatarIcon: "terminal", AvatarColor: "sky", LastMessageAt: &now},
 	})
-	sh.App.SelectedBotID.Set("bot-1")
+	sh.App.SetSelectedBotID("bot-1")
 
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -2072,13 +2109,24 @@ func TestHeadlessV41P1_InspectorHeroReactiveUpdatePreservesSettingsForm(t *testi
 		t.Fatalf("expected Settings Name input draft preserved across background unread update, texts=%v", tt.Texts())
 	}
 
-	// Open delete confirmation dialog (clicking blurs 名称, committing draft "旧助手名-草稿中")
+	// Open delete confirmation dialog: clicking blurs 名称, PATCH fails against offline test URL,
+	// so P1-1 rolls back Hero/delete dialog to lastSaved "旧助手名" while keeping the draft "旧助手名-草稿中" in input!
 	if err := tt.Click("删除助手"); err != nil {
 		t.Fatalf("click 删除助手: %v", err)
 	}
-	tt.Frame()
-	if !tt.HasText("删除助手“旧助手名-草稿中”？") {
-		t.Fatalf("expected delete dialog title to reflect blurred draft 旧助手名-草稿中, texts=%v", tt.Texts())
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("删除助手“旧助手名”？") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("删除助手“旧助手名”？") {
+		t.Fatalf("expected delete dialog title rolled back to 旧助手名 after failed PATCH, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("旧助手名-草稿中") {
+		t.Fatalf("expected user draft 旧助手名-草稿中 retained in input for retry, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("取消"); err != nil {
 		t.Fatalf("click 取消: %v", err)
@@ -4214,5 +4262,517 @@ func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected StaticEffects in V4.4 test: %v", se)
+	}
+}
+
+func TestHeadlessV44Round2_InspectorP1RollbackRetryAndCleanup(t *testing.T) {
+	now := time.Now().UTC()
+	var failServer atomic.Bool
+	var patchCalls atomic.Int32
+	var mu sync.Mutex
+	serverBot := protocol.BotDTO{
+		ID:          "bot-p1",
+		UserID:      "u-p1",
+		Name:        "初始助手",
+		AvatarIcon:  "spark",
+		AvatarColor: "emerald",
+		IsPinned:    false,
+		IsDefault:   false,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/bots/bot-p1" {
+			patchCalls.Add(1)
+			if failServer.Load() {
+				writeJSON(w, http.StatusInternalServerError, protocol.Fail("ERR_INTERNAL", "server boom", nil))
+				return
+			}
+			var req protocol.UpdateBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			if req.Name != nil {
+				serverBot.Name = *req.Name
+			}
+			if req.AvatarIcon != nil {
+				serverBot.AvatarIcon = protocol.NormalizeBotAvatarIcon(*req.AvatarIcon)
+			}
+			if req.AvatarColor != nil {
+				serverBot.AvatarColor = protocol.NormalizeBotAvatarColor(*req.AvatarColor)
+			}
+			if req.IsPinned != nil {
+				serverBot.IsPinned = *req.IsPinned
+			}
+			serverBot.UpdatedAt = time.Now().UTC()
+			resp := serverBot
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(resp))
+			return
+		}
+		writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v44_p1.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.UpsertBot("u-p1", serverBot); err != nil {
+		t.Fatalf("seed SQLite bot: %v", err)
+	}
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-p1", sec, srv.Client())
+	app := model.NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-p1", Email: "p1@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.SetBots([]protocol.BotDTO{serverBot})
+	app.SetSelectedBotID("bot-p1")
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabConfig)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Advance(240 * time.Millisecond)
+
+	getBot := func() protocol.BotDTO {
+		for _, b := range app.Bots.Peek() {
+			if b.ID == "bot-p1" {
+				return b
+			}
+		}
+		return protocol.BotDTO{}
+	}
+	getDBBot := func() protocol.BotDTO {
+		t.Helper()
+		list, err := st.ListBots("u-p1")
+		if err != nil || len(list) != 1 {
+			t.Fatalf("ListBots unexpected: err=%v list=%+v", err, list)
+		}
+		return list[0]
+	}
+
+	// 1. Offline mode: clicking color/icon/pin rolls back immediately & NEVER pollutes SQLite or sends HTTP
+	app.SetOfflineMode(true)
+	tt.Frame()
+	if err := tt.Click("颜色 珊瑚红"); err != nil {
+		t.Fatalf("offline click color: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("当前处于离线只读模式") {
+		t.Fatalf("expected offline error notice, texts=%v", tt.Texts())
+	}
+	if b := getBot(); b.AvatarColor != "emerald" {
+		t.Fatalf("offline edit must roll back App.Bots color to emerald, got %q", b.AvatarColor)
+	}
+	if db := getDBBot(); db.AvatarColor != "emerald" {
+		t.Fatalf("offline edit must NEVER pollute SQLite cached_bots, got %q", db.AvatarColor)
+	}
+	if patchCalls.Load() != 0 {
+		t.Fatalf("offline edit must NOT call PATCH, got %d calls", patchCalls.Load())
+	}
+
+	// 2. Online + Server 500: edit Name & submit -> SQLite untouched, App.Bots rolled back, retry NOT locked!
+	app.SetOfflineMode(false)
+	failServer.Store(true)
+	tt.Frame()
+
+	if err := tt.Click("颜色 晴空蓝"); err != nil {
+		t.Fatalf("500 click color: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if patchCalls.Load() >= 1 && strings.Contains(strings.Join(tt.Texts(), " "), "保存失败") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+	if b := getBot(); b.AvatarColor != "emerald" {
+		t.Fatalf("500 PATCH must roll back App.Bots color to emerald, got %q", b.AvatarColor)
+	}
+	if db := getDBBot(); db.AvatarColor != "emerald" {
+		t.Fatalf("500 PATCH must leave SQLite untouched (emerald), got %q", db.AvatarColor)
+	}
+
+	// Edit Name to "初始助手-新名" and press Enter while server returns 500
+	if err := tt.Click("名称"); err != nil {
+		t.Fatalf("focus 名称: %v", err)
+	}
+	tt.Type("-新名")
+	tt.Frame()
+	// Live preview does NOT pollute SQLite!
+	if db := getDBBot(); db.Name != "初始助手" {
+		t.Fatalf("ApplyBotLocalPreview must NOT write to SQLite before PATCH succeeds, got %q", db.Name)
+	}
+	callsBeforeName500 := patchCalls.Load()
+	tt.Key(0, ui.KeyEnter)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if patchCalls.Load() > callsBeforeName500 && getBot().Name == "初始助手" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+	if b := getBot(); b.Name != "初始助手" {
+		t.Fatalf("500 name PATCH must roll back App.Bots to 初始助手, got %q", b.Name)
+	}
+	if db := getDBBot(); db.Name != "初始助手" {
+		t.Fatalf("500 name PATCH must keep SQLite 初始助手, got %q", db.Name)
+	}
+
+	// 3. Server recovers to 200 -> pressing Enter with the EXACT SAME name MUST retry & succeed!
+	failServer.Store(false)
+	callsBeforeRetry := patchCalls.Load()
+	tt.Key(0, ui.KeyEnter)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if patchCalls.Load() > callsBeforeRetry && getBot().Name == "初始助手-新名" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+	if patchCalls.Load() <= callsBeforeRetry {
+		t.Fatalf("retrying exact same name after 500 was permanently locked out (no PATCH sent)")
+	}
+	if b := getBot(); b.Name != "初始助手-新名" {
+		t.Fatalf("expected retried name 初始助手-新名 saved to App.Bots, got %q", b.Name)
+	}
+	if db := getDBBot(); db.Name != "初始助手-新名" {
+		t.Fatalf("expected retried name 初始助手-新名 persisted to SQLite, got %q", db.Name)
+	}
+
+	// 4. OnCleanup: uncommitted Name while offline rolls back cleanly when switching to Memory tab;
+	//    uncommitted valid Name while online auto-commits when closing Inspector.
+	app.SetOfflineMode(true)
+	tt.Frame()
+	tt.Type("-离线脏草稿")
+	tt.Frame()
+	if getBot().Name != "初始助手-新名-离线脏草稿" {
+		t.Fatalf("expected live preview before cleanup, got %q", getBot().Name)
+	}
+	sh.InspectorTab.Set(InspectorTabMemory)
+	tt.Frame()
+	if getBot().Name != "初始助手-新名" {
+		t.Fatalf("OnCleanup while offline must roll back dirty preview to 初始助手-新名, got %q", getBot().Name)
+	}
+
+	// Return to Settings online, type "-自动保存", and close Inspector -> OnCleanup auto-submits PATCH!
+	app.SetOfflineMode(false)
+	sh.InspectorTab.Set(InspectorTabConfig)
+	tt.Frame()
+	if err := tt.Click("名称"); err != nil {
+		t.Fatalf("refocus 名称: %v", err)
+	}
+	tt.Type("-自动保存")
+	tt.Frame()
+	callsBeforeClose := patchCalls.Load()
+	sh.InspectorOpen.Set(false)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if patchCalls.Load() > callsBeforeClose && getDBBot().Name == "初始助手-新名-自动保存" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if db := getDBBot(); db.Name != "初始助手-新名-自动保存" {
+		t.Fatalf("OnCleanup while online must auto-commit valid unsaved name, got SQLite=%q", db.Name)
+	}
+}
+
+func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t *testing.T) {
+	now := time.Now().UTC()
+	var patchCount atomic.Int32
+	firstPatchHit := make(chan struct{})
+	releaseFirstPatch := make(chan struct{})
+	var mu sync.Mutex
+	curBot := protocol.BotDTO{
+		ID:          "bot-p2",
+		UserID:      "u-p2",
+		Name:        "初始名",
+		AvatarIcon:  "spark",
+		AvatarColor: "emerald",
+		IsPinned:    false,
+		IsDefault:   false,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/bots/bot-p2" {
+			var req protocol.UpdateBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			n := patchCount.Add(1)
+			if n == 1 {
+				// Simulate slow first PATCH (color=sky, icon=spark) that completes AFTER 2nd PATCH (color=sky, icon=compass)
+				close(firstPatchHit)
+				<-releaseFirstPatch
+				writeJSON(w, http.StatusOK, protocol.OK(protocol.BotDTO{
+					ID:          "bot-p2",
+					UserID:      "u-p2",
+					Name:        "初始名",
+					AvatarIcon:  "spark",
+					AvatarColor: "sky",
+					IsPinned:    false,
+					CreatedAt:   now,
+					UpdatedAt:   now,
+				}))
+				return
+			}
+			mu.Lock()
+			if req.Name != nil {
+				curBot.Name = *req.Name
+			}
+			if req.AvatarIcon != nil {
+				curBot.AvatarIcon = protocol.NormalizeBotAvatarIcon(*req.AvatarIcon)
+			}
+			if req.AvatarColor != nil {
+				curBot.AvatarColor = protocol.NormalizeBotAvatarColor(*req.AvatarColor)
+			}
+			if req.IsPinned != nil {
+				curBot.IsPinned = *req.IsPinned
+			}
+			curBot.UpdatedAt = time.Now().UTC()
+			resp := curBot
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(resp))
+			return
+		}
+		writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v44_p2.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	_ = st.UpsertBot("u-p2", curBot)
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-p2", sec, srv.Client())
+	app := model.NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-p2", Email: "p2@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.SetBots([]protocol.BotDTO{curBot})
+	app.SetSelectedBotID("bot-p2")
+	quotedMsg := protocol.MessageDTO{
+		ID:        "m-asst-1",
+		BotID:     "bot-p2",
+		Seq:       1,
+		Role:      protocol.MessageRoleAssistant,
+		Content:   "这是旧助手的一条回复",
+		Status:    protocol.MessageStatusCompleted,
+		CreatedAt: now,
+	}
+	app.Messages.Set([]protocol.MessageDTO{
+		quotedMsg,
+		{
+			ID:        "m-user-2",
+			BotID:     "bot-p2",
+			Seq:       2,
+			Role:      protocol.MessageRoleUser,
+			Content:   "追问一下",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: now.Add(time.Second),
+			ReplyToPreview: &protocol.QuoteReplyPreviewDTO{
+				MessageID: "m-asst-1",
+				Seq:       1,
+				Role:      protocol.MessageRoleAssistant,
+				Snippet:   "这是旧助手的一条回复",
+			},
+		},
+	})
+	app.QuoteTarget.Set(&quotedMsg)
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabMemory)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Advance(240 * time.Millisecond)
+
+	// --- P2-1: New Bot modal resets name/color/icon/err on Cancel and Escape ---
+	if err := tt.Click("新建助手"); err != nil {
+		t.Fatalf("open New Bot dialog: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("名称"); err != nil {
+		t.Fatalf("focus New Bot name: %v", err)
+	}
+	tt.Type("未保存草稿")
+	_ = tt.Click("颜色 珊瑚红")
+	_ = tt.Click("图标 编程")
+	tt.Frame()
+	if !tt.HasText("未保存草稿") {
+		t.Fatalf("expected typed draft in New Bot dialog")
+	}
+	// Close via Escape
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	// Reopen -> draft must be completely cleared!
+	if err := tt.Click("新建助手"); err != nil {
+		t.Fatalf("reopen New Bot dialog: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("未保存草稿") {
+		t.Fatalf("P2-1: New Bot dialog leaked previous draft after Escape reopen, texts=%v", tt.Texts())
+	}
+	// Type again and close via Cancel button
+	if err := tt.Click("名称"); err != nil {
+		t.Fatalf("focus New Bot name 2: %v", err)
+	}
+	tt.Type("取消草稿")
+	tt.Frame()
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click Cancel: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("新建助手"); err != nil {
+		t.Fatalf("reopen New Bot dialog after Cancel: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("取消草稿") {
+		t.Fatalf("P2-1: New Bot dialog leaked previous draft after Cancel reopen, texts=%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// --- P2-2: Rapid color + icon clicks with out-of-order server responses keep the latest selection ---
+	sh.InspectorTab.Set(InspectorTabConfig)
+	tt.Frame()
+	if err := tt.Click("颜色 晴空蓝"); err != nil {
+		t.Fatalf("click color sky: %v", err)
+	}
+	<-firstPatchHit
+	if err := tt.Click("图标 探索"); err != nil {
+		t.Fatalf("click icon compass: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if patchCount.Load() >= 2 {
+			list, _ := st.ListBots("u-p2")
+			if len(list) == 1 && list[0].AvatarColor == "sky" && list[0].AvatarIcon == "compass" {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Release stale 1st response ({sky, spark}) -> MUST be discarded!
+	close(releaseFirstPatch)
+	time.Sleep(60 * time.Millisecond)
+	tt.Frame()
+
+	var botAfterOutOfOrder protocol.BotDTO
+	for _, b := range app.Bots.Peek() {
+		if b.ID == "bot-p2" {
+			botAfterOutOfOrder = b
+		}
+	}
+	if botAfterOutOfOrder.AvatarColor != "sky" || botAfterOutOfOrder.AvatarIcon != "compass" {
+		t.Fatalf("P2-2: stale response overwrote UI state: %+v", botAfterOutOfOrder)
+	}
+	dbList, _ := st.ListBots("u-p2")
+	if len(dbList) != 1 || dbList[0].AvatarColor != "sky" || dbList[0].AvatarIcon != "compass" {
+		t.Fatalf("P2-2: stale response overwrote SQLite state: %+v", dbList)
+	}
+
+	// --- P2-3: Renaming bot reactively updates composer placeholder, composer quote strip, and inline quote preview ---
+	if err := tt.Click("名称"); err != nil {
+		t.Fatalf("focus Inspector 名称: %v", err)
+	}
+	tt.Type("-改名后")
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if patchCount.Load() >= 3 && tt.HasText("正在引用 初始名-改名后 (#1)：这是旧助手的一条回复") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+	if !tt.HasText("正在引用 初始名-改名后 (#1)：这是旧助手的一条回复") {
+		t.Fatalf("P2-3: composer quote strip did not reactively update bot name, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("引用 初始名-改名后 (#1)：这是旧助手的一条回复") {
+		t.Fatalf("P2-3: inline quote preview did not reactively update bot name, texts=%v", tt.Texts())
+	}
+	foundUpdatedPlaceholder := false
+	for _, ai := range tt.AccessAll() {
+		if ai.Focusable && strings.Contains(ai.Name, "给 初始名-改名后 发消息") {
+			foundUpdatedPlaceholder = true
+			break
+		}
+	}
+	if !foundUpdatedPlaceholder {
+		t.Fatalf("P2-3: composer placeholder did not reactively update to 给 初始名-改名后 发消息")
+	}
+
+	// --- P2-4: External Bot update (sidebar pin / SSE bot_updated) syncs open Inspector without duplicate PATCH ---
+	// Blur 名称 first by clicking Inspector Memory -> back to Config (or clicking non-input)
+	sh.InspectorTab.Set(InspectorTabMemory)
+	tt.Frame()
+	sh.InspectorTab.Set(InspectorTabConfig)
+	tt.Frame()
+
+	callsBeforeExt := patchCount.Load()
+	extBot := botAfterOutOfOrder
+	extBot.Name = "远端同步名"
+	extBot.AvatarColor = "amber"
+	extBot.AvatarIcon = "coffee"
+	extBot.IsPinned = true
+	app.SetBots([]protocol.BotDTO{extBot})
+	tt.Frame()
+	time.Sleep(50 * time.Millisecond)
+	tt.Frame()
+
+	if !tt.HasText("远端同步名") {
+		t.Fatalf("P2-4: open Inspector did not reflect external rename 远端同步名, texts=%v", tt.Texts())
+	}
+	if patchCount.Load() != callsBeforeExt {
+		t.Fatalf("P2-4: external sync triggered unexpected duplicate PATCH (%d -> %d)", callsBeforeExt, patchCount.Load())
+	}
+
+	// Reactive hygiene audit
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites in V4.4 Round 2 test: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked reads in V4.4 Round 2 test: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects in V4.4 Round 2 test: %v", se)
 	}
 }

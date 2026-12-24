@@ -1663,14 +1663,23 @@ func renderNewBotDialog(sh *ShellUI) {
 	saving := ui.NewSignal(false)
 	var nameInputEl ui.Element
 
+	resetForm := func() {
+		name.Set("")
+		avatarColor.Set(protocol.DefaultBotAvatarColor)
+		avatarIcon.Set(protocol.DefaultBotAvatarIcon)
+		errMsg.Set("")
+	}
+
 	openInit := false
 	ui.Watch(sh.NewBotDialogOpen.Get, func(open, prev bool) {
 		if !openInit {
 			openInit = true
 			return
 		}
+		if open != prev {
+			resetForm()
+		}
 		if open && !prev {
-			errMsg.Set("")
 			if ctx != nil {
 				ctx.Post(func() {
 					if nameInputEl.Valid() {
@@ -1717,9 +1726,7 @@ func renderNewBotDialog(sh *ShellUI) {
 					errMsg.Set(err.Error())
 					return
 				}
-				name.Set("")
-				avatarColor.Set(protocol.DefaultBotAvatarColor)
-				avatarIcon.Set(protocol.DefaultBotAvatarIcon)
+				resetForm()
 				sh.NewBotDialogOpen.Set(false)
 				sh.ActiveRoute.Set(RouteChat)
 			})
@@ -1776,7 +1783,7 @@ func renderNewBotDialog(sh *ShellUI) {
 		dialogFooter(sh,
 			func() {
 				ghostActionBtn(sh, "取消", func() {
-					errMsg.Set("")
+					resetForm()
 					sh.NewBotDialogOpen.Set(false)
 				})
 			},

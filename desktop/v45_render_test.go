@@ -153,11 +153,11 @@ func TestHeadlessV45_PinnedGridSectionsCompactRailAndContextMenu(t *testing.T) {
 		return &fakeStandaloneWin{opts: opts, onClosed: onClosed, title: opts.Title}
 	}
 
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Email: "u1@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
-	app.Gate.Set(model.GateReady)
-	app.BotSections.Set(sections)
-	app.Bots.Set([]protocol.BotDTO{botsMap["bot-fairy"], botsMap["bot-code"], botsMap["bot-write"], botsMap["bot-sec"], botsMap["bot-free"]})
-	app.SelectedBotID.Set("bot-fairy")
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Email: "u1@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.SetBotSections(sections)
+	app.SetBots([]protocol.BotDTO{botsMap["bot-fairy"], botsMap["bot-code"], botsMap["bot-write"], botsMap["bot-sec"], botsMap["bot-free"]})
+	app.SetSelectedBotID("bot-fairy")
 	app.SidebarWidth.Set(240)
 
 	var uiCtx *ui.Context
@@ -401,11 +401,11 @@ func TestHeadlessV45_SidebarDragAndDrop(t *testing.T) {
 
 	sh := NewShellUI(app)
 	sh.PlatformOS = "darwin"
-	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
-	app.Gate.Set(model.GateReady)
-	app.BotSections.Set([]protocol.BotSectionDTO{{ID: secWork, UserID: "u1", Name: "工作", SortOrder: 10, CreatedAt: now, UpdatedAt: now}})
-	app.Bots.Set([]protocol.BotDTO{botsMap["bot-fairy"], botsMap["bot-sec"], botsMap["bot-free"]})
-	app.SelectedBotID.Set("bot-fairy")
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.SetBotSections([]protocol.BotSectionDTO{{ID: secWork, UserID: "u1", Name: "工作", SortOrder: 10, CreatedAt: now, UpdatedAt: now}})
+	app.SetBots([]protocol.BotDTO{botsMap["bot-fairy"], botsMap["bot-sec"], botsMap["bot-free"]})
+	app.SetSelectedBotID("bot-fairy")
 	_ = app.SetSectionCollapsed(secWork, true)
 
 	var uiCtx *ui.Context
@@ -496,13 +496,13 @@ func TestHeadlessV45_StandaloneSingleBotWindowAndSharedState(t *testing.T) {
 	now := time.Now().UTC()
 	sh := newTestShell(t)
 	sh.PlatformOS = "darwin"
-	sh.App.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
-	sh.App.Gate.Set(model.GateReady)
-	sh.App.Bots.Set([]protocol.BotDTO{
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{
 		{ID: "bot-1", UserID: "u1", Name: "Fairy", AvatarIcon: "sparkles", AvatarColor: "ink", IsDefault: true, CreatedAt: now, UpdatedAt: now},
 		{ID: "bot-2", UserID: "u1", Name: "代码搭档", AvatarIcon: "terminal", AvatarColor: "sky", IsDefault: false, CreatedAt: now, UpdatedAt: now},
 	})
-	sh.App.SelectedBotID.Set("bot-1")
+	sh.App.SetSelectedBotID("bot-1")
 
 	// 1. StandaloneWindowManager dedup, multi-bot concurrency, and delete auto-close.
 	var created []*fakeStandaloneWin
@@ -626,12 +626,12 @@ func TestHeadlessV45_InspectorDragResizeCenterClampAndAdaptiveSwatches(t *testin
 	now := time.Now().UTC()
 	sh := newTestShell(t)
 	sh.PlatformOS = "darwin"
-	sh.App.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
-	sh.App.Gate.Set(model.GateReady)
-	sh.App.Bots.Set([]protocol.BotDTO{
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{
 		{ID: "bot-1", UserID: "u1", Name: "Fairy", AvatarIcon: "sparkles", AvatarColor: "ink", IsDefault: true, IsPinned: true, CreatedAt: now, UpdatedAt: now},
 	})
-	sh.App.SelectedBotID.Set("bot-1")
+	sh.App.SetSelectedBotID("bot-1")
 	sh.App.SidebarWidth.Set(240)
 	sh.App.InspectorWidth.Set(model.DefaultInspectorWidth) // 282
 	sh.InspectorOpen.Set(true)

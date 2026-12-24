@@ -682,13 +682,22 @@ func attachSidebarDragPointer(
 	ui.OnCleanup(func() {
 		if dragging {
 			dragging = false
-			dnd.cancelDrag()
+			if ctx != nil {
+				ctx.Post(func() { dnd.cancelDrag() })
+			} else {
+				dnd.cancelDrag()
+			}
 		}
 	})
 
 	el.OnPointer(func(ev ui.PointerEvent) {
-		// Disable drag while search filter is active or offline.
+		// Disable drag while search filter is active or offline (and cleanly cancel any in-progress drag).
 		if strings.TrimSpace(sh.App.BotSearchQuery.Peek()) != "" || sh.App.OfflineMode.Peek() {
+			if pressed || dragging {
+				pressed = false
+				dragging = false
+				dnd.cancelDrag()
+			}
 			return
 		}
 		switch ev.Kind {

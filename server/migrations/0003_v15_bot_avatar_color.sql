@@ -16,4 +16,9 @@ WHERE avatar IS NULL
 
 UPDATE bots
 SET avatar_color = 'emerald'
-WHERE avatar_color IS NULL OR avatar_color = '';
+WHERE avatar_color IS NULL
+   OR avatar_color = ''
+   OR avatar_color NOT IN (
+       'graphite', 'caramel', 'coral', 'orange', 'amber',
+       'emerald', 'teal', 'sky', 'violet', 'rose', 'slate'
+   );

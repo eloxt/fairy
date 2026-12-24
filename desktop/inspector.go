@@ -17,8 +17,20 @@ type inspectorHeroMeta struct {
 	Name        string
 	AvatarIcon  string
 	AvatarColor string
-	IsDefault   bool
 	IsPinned    bool
+	IsDefault   bool
+}
+
+type inspectorBotFormState struct {
+	nameSig       *ui.Signal[string]
+	iconSig       *ui.Signal[string]
+	colorSig      *ui.Signal[string]
+	pinnedSig     *ui.Signal[bool]
+	saveErr       *ui.Signal[string]
+	lastSaved     protocol.BotDTO
+	nameFocused   bool
+	reqSeq        uint64
+	inFlightCount int
 }
 
 // renderInspectorResizer renders the V4.5 right-edge 1px hairline divider between Chat Canvas and
@@ -240,12 +252,16 @@ func renderInspectorForBot(
 				b := *bot
 
 				// Local form signals bound once per activeBotID (unaffected by background unread refreshes).
-				nameSig := ui.NewSignal(b.Name)
-				iconSig := ui.NewSignal(protocol.NormalizeBotAvatarIcon(b.AvatarIcon))
-				colorSig := ui.NewSignal(protocol.NormalizeBotAvatarColor(b.AvatarColor))
-				pinnedSig := ui.NewSignal(b.IsPinned)
-				saveErr := ui.NewSignal("")
-				lastSavedName := strings.TrimSpace(b.Name)
+				b.AvatarIcon = protocol.NormalizeBotAvatarIcon(b.AvatarIcon)
+				b.AvatarColor = protocol.NormalizeBotAvatarColor(b.AvatarColor)
+				form := &inspectorBotFormState{
+					nameSig:   ui.NewSignal(b.Name),
+					iconSig:   ui.NewSignal(b.AvatarIcon),
+					colorSig:  ui.NewSignal(b.AvatarColor),
+					pinnedSig: ui.NewSignal(b.IsPinned),
+					saveErr:   ui.NewSignal(""),
+					lastSaved: b,
+				}
 
 				// Fine-grained reactive Hero memo: updates 56px Hero icon, title, pinned state, and delete dialog title
 				// on rename/icon/color/pin change without tearing down Settings tab form signals on unread refreshes.
@@ -257,8 +273,8 @@ func renderInspectorForBot(
 								Name:        item.Name,
 								AvatarIcon:  protocol.NormalizeBotAvatarIcon(item.AvatarIcon),
 								AvatarColor: protocol.NormalizeBotAvatarColor(item.AvatarColor),
-								IsDefault:   item.IsDefault,
 								IsPinned:    item.IsPinned,
+								IsDefault:   item.IsDefault,
 							}
 						}
 					}
@@ -267,25 +283,40 @@ func renderInspectorForBot(
 						Name:        b.Name,
 						AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
 						AvatarColor: protocol.NormalizeBotAvatarColor(b.AvatarColor),
-						IsDefault:   b.IsDefault,
 						IsPinned:    b.IsPinned,
+						IsDefault:   b.IsDefault,
 					}
 				})
 
-				// Keep local pin switch & icon/color in sync if changed from sidebar context menu or another window.
-				ui.Watch(func() bool { return heroMeta.Get().IsPinned }, func(pinned, _ bool) {
-					if pinnedSig.Peek() != pinned {
-						pinnedSig.Set(pinned)
+				// P2-4: Sync external Bot updates (sidebar right-click pin, SSE bot_updated, standalone window)
+				// into open Inspector form signals. Never clobber in-flight local PATCHes or an actively focused Name input.
+				extInit := false
+				ui.Watch(heroMeta.Get, func(cur, _ inspectorHeroMeta) {
+					if !extInit {
+						extInit = true
+						return
 					}
-				})
-				ui.Watch(func() string { return heroMeta.Get().AvatarIcon }, func(ic, _ string) {
-					if iconSig.Peek() != ic {
-						iconSig.Set(ic)
+					if form.inFlightCount > 0 {
+						return
 					}
-				})
-				ui.Watch(func() string { return heroMeta.Get().AvatarColor }, func(col, _ string) {
-					if colorSig.Peek() != col {
-						colorSig.Set(col)
+					if cur.AvatarIcon != form.iconSig.Peek() && cur.AvatarIcon != protocol.NormalizeBotAvatarIcon(form.lastSaved.AvatarIcon) {
+						form.lastSaved.AvatarIcon = cur.AvatarIcon
+						form.iconSig.Set(cur.AvatarIcon)
+					}
+					if cur.AvatarColor != form.colorSig.Peek() && cur.AvatarColor != protocol.NormalizeBotAvatarColor(form.lastSaved.AvatarColor) {
+						form.lastSaved.AvatarColor = cur.AvatarColor
+						form.colorSig.Set(cur.AvatarColor)
+					}
+					if cur.IsPinned != form.pinnedSig.Peek() && cur.IsPinned != form.lastSaved.IsPinned {
+						form.lastSaved.IsPinned = cur.IsPinned
+						form.pinnedSig.Set(cur.IsPinned)
+					}
+					if !form.nameFocused &&
+						cur.Name != form.nameSig.Peek() &&
+						strings.TrimSpace(form.nameSig.Peek()) == strings.TrimSpace(form.lastSaved.Name) &&
+						cur.Name != form.lastSaved.Name {
+						form.lastSaved.Name = cur.Name
+						form.nameSig.Set(cur.Name)
 					}
 				})
 
@@ -359,7 +390,7 @@ func renderInspectorForBot(
 								ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
 								s.Enter(s.Opacity(0), s.X(6)),
 							).Children(func() {
-								renderInspectorConfigTab(sh, b, widthMemo, nameSig, iconSig, colorSig, pinnedSig, saveErr, &lastSavedName, deleteConfirmOpen)
+								renderInspectorConfigTab(sh, b, widthMemo, form, deleteConfirmOpen)
 							})
 							return
 						}
@@ -427,102 +458,191 @@ func renderInspectorConfigTab(
 	sh *ShellUI,
 	b protocol.BotDTO,
 	widthMemo *ui.Memo[float32],
-	nameSig, iconSig, colorSig *ui.Signal[string],
-	pinnedSig *ui.Signal[bool],
-	saveErr *ui.Signal[string],
-	lastSavedName *string,
+	form *inspectorBotFormState,
 	deleteConfirmOpen *ui.Signal[bool],
 ) {
-	persistPatch := func(req protocol.UpdateBotRequest) {
+	// Capture latest authoritative non-name snapshot from App.Bots so rollback never overwrites newer unread/preview metadata.
+	buildRollbackSnapshot := func() protocol.BotDTO {
+		snap := form.lastSaved
+		if cur := sh.App.BotByID(b.ID); cur != nil {
+			merged := *cur
+			merged.Name = form.lastSaved.Name
+			merged.AvatarIcon = protocol.NormalizeBotAvatarIcon(form.lastSaved.AvatarIcon)
+			merged.AvatarColor = protocol.NormalizeBotAvatarColor(form.lastSaved.AvatarColor)
+			merged.IsPinned = form.lastSaved.IsPinned
+			snap = merged
+		}
+		return snap
+	}
+
+	rollbackToLastSaved := func(resetName bool) {
+		snap := buildRollbackSnapshot()
+		form.iconSig.Set(protocol.NormalizeBotAvatarIcon(snap.AvatarIcon))
+		form.colorSig.Set(protocol.NormalizeBotAvatarColor(snap.AvatarColor))
+		form.pinnedSig.Set(snap.IsPinned)
+		if resetName {
+			form.nameSig.Set(snap.Name)
+		}
+		sh.App.RestoreBotLocalSnapshot(snap)
+	}
+
+	// P1-1 + P2-2: Submit PATCH with monotonic sequence number, strict offline/error rollback,
+	// and dropping stale out-of-order responses.
+	submitPatch := func(req protocol.UpdateBotRequest, optimisticMutate func(*protocol.BotDTO)) {
 		if sh.App.OfflineMode.Peek() {
-			saveErr.Set("当前处于离线只读模式")
+			form.saveErr.Set("当前处于离线只读模式")
+			rollbackToLastSaved(false)
 			return
 		}
+		if optimisticMutate != nil {
+			sh.App.ApplyBotLocalPreview(b.ID, optimisticMutate)
+		}
+		form.saveErr.Set("")
+		form.reqSeq++
+		mySeq := form.reqSeq
+		form.inFlightCount++
+
 		go func() {
-			_, err := sh.App.UpdateBot(context.Background(), b.ID, req)
+			saved, err := sh.App.UpdateBot(context.Background(), b.ID, req)
 			sh.App.RunOnUI(func() {
-				if err != nil {
-					saveErr.Set("保存失败：" + err.Error())
+				if form.inFlightCount > 0 {
+					form.inFlightCount--
+				}
+				// P2-2: Discard stale out-of-order completion/error if a newer edit has already been issued.
+				if mySeq != form.reqSeq {
 					return
 				}
-				saveErr.Set("")
+				if err != nil {
+					form.saveErr.Set("保存失败：" + err.Error())
+					rollbackToLastSaved(false)
+					return
+				}
+				saved.AvatarIcon = protocol.NormalizeBotAvatarIcon(saved.AvatarIcon)
+				saved.AvatarColor = protocol.NormalizeBotAvatarColor(saved.AvatarColor)
+				form.lastSaved = saved
+				form.saveErr.Set("")
+				if form.iconSig.Peek() != saved.AvatarIcon {
+					form.iconSig.Set(saved.AvatarIcon)
+				}
+				if form.colorSig.Peek() != saved.AvatarColor {
+					form.colorSig.Set(saved.AvatarColor)
+				}
+				if form.pinnedSig.Peek() != saved.IsPinned {
+					form.pinnedSig.Set(saved.IsPinned)
+				}
 			})
 		}()
 	}
 
+	// Commit all 3 instant toggle/picker fields together so rapid out-of-order color+icon clicks
+	// always converge to the latest complete selection without clobbering each other.
+	commitInstantFields := func() {
+		ic := protocol.NormalizeBotAvatarIcon(form.iconSig.Peek())
+		col := protocol.NormalizeBotAvatarColor(form.colorSig.Peek())
+		pin := form.pinnedSig.Peek()
+		submitPatch(
+			protocol.UpdateBotRequest{
+				AvatarIcon:  &ic,
+				AvatarColor: &col,
+				IsPinned:    &pin,
+			},
+			func(item *protocol.BotDTO) {
+				item.AvatarIcon = ic
+				item.AvatarColor = col
+				item.IsPinned = pin
+			},
+		)
+	}
+
 	persistName := func() {
-		trimmed := strings.TrimSpace(nameSig.Peek())
+		trimmed := strings.TrimSpace(form.nameSig.Peek())
 		if trimmed == "" {
-			saveErr.Set("助手名称不能为空")
+			form.saveErr.Set("助手名称不能为空")
+			rollbackToLastSaved(false)
 			return
 		}
 		if utf8.RuneCountInString(trimmed) > 50 {
-			saveErr.Set("助手名称不能超过 50 个字符")
+			form.saveErr.Set("助手名称不能超过 50 个字符")
+			rollbackToLastSaved(false)
 			return
 		}
-		saveErr.Set("")
-		if trimmed == *lastSavedName {
+		if trimmed == strings.TrimSpace(form.lastSaved.Name) {
+			form.saveErr.Set("")
 			return
 		}
-		*lastSavedName = trimmed
-		sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
-			item.Name = trimmed
-		})
+		// P1-1: Never update form.lastSaved.Name before PATCH succeeds, so retry with the same name always works!
 		n := trimmed
-		persistPatch(protocol.UpdateBotRequest{Name: &n})
+		ic := protocol.NormalizeBotAvatarIcon(form.iconSig.Peek())
+		col := protocol.NormalizeBotAvatarColor(form.colorSig.Peek())
+		pin := form.pinnedSig.Peek()
+		submitPatch(
+			protocol.UpdateBotRequest{
+				Name:        &n,
+				AvatarIcon:  &ic,
+				AvatarColor: &col,
+				IsPinned:    &pin,
+			},
+			func(item *protocol.BotDTO) {
+				item.Name = n
+				item.AvatarIcon = ic
+				item.AvatarColor = col
+				item.IsPinned = pin
+			},
+		)
 	}
 
-	// Live preview as user edits Name (updates 56px Hero, sidebar, top capsule, and standalone window title).
+	// Live preview as user edits Name (memory-only preview; never writes SQLite).
 	nameInit := false
-	ui.Watch(nameSig.Get, func(val, _ string) {
+	ui.Watch(form.nameSig.Get, func(val, _ string) {
 		if !nameInit {
 			nameInit = true
 			return
 		}
 		trimmed := strings.TrimSpace(val)
+		if trimmed == strings.TrimSpace(form.lastSaved.Name) {
+			return
+		}
 		if trimmed == "" {
 			return
 		}
 		if utf8.RuneCountInString(trimmed) > 50 {
-			saveErr.Set("助手名称不能超过 50 个字符")
+			form.saveErr.Set("助手名称不能超过 50 个字符")
 			return
 		}
-		saveErr.Set("")
+		form.saveErr.Set("")
 		sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
 			item.Name = trimmed
 		})
 	})
 
-	// Immediate sync when toggling Pin switch (uses V4.5 OrganizeBot to preserve section_id on unpin).
+	// Immediate sync when toggling Pin switch (skip if value already matches lastSaved from rollback or external P2-4 sync).
 	pinInit := false
-	ui.Watch(pinnedSig.Get, func(pinned, prev bool) {
+	ui.Watch(form.pinnedSig.Get, func(pinned, prev bool) {
 		if !pinInit {
 			pinInit = true
 			return
 		}
-		if pinned == prev {
+		if pinned == prev || pinned == form.lastSaved.IsPinned {
 			return
 		}
-		if cur := sh.App.BotByID(b.ID); cur != nil && cur.IsPinned == pinned {
+		commitInstantFields()
+	})
+
+	// P1-1: When leaving Settings tab or closing Inspector, submit valid uncommitted Name if online;
+	// otherwise cleanly roll back any dirty in-memory preview to lastSaved.
+	ui.OnCleanup(func() {
+		form.nameFocused = false
+		trimmed := strings.TrimSpace(form.nameSig.Peek())
+		if trimmed == strings.TrimSpace(form.lastSaved.Name) {
 			return
 		}
-		if sh.App.OfflineMode.Peek() {
-			saveErr.Set("当前处于离线只读模式")
-			pinnedSig.Set(prev)
+		if !sh.App.OfflineMode.Peek() && trimmed != "" && utf8.RuneCountInString(trimmed) <= 50 && form.inFlightCount == 0 && form.saveErr.Peek() == "" {
+			persistName()
 			return
 		}
-		saveErr.Set("")
-		p := pinned
-		go func() {
-			_, err := sh.App.OrganizeBot(context.Background(), b.ID, protocol.OrganizeBotRequest{IsPinned: &p})
-			sh.App.RunOnUI(func() {
-				if err != nil {
-					saveErr.Set("保存失败：" + err.Error())
-					return
-				}
-				saveErr.Set("")
-			})
-		}()
+		if form.inFlightCount == 0 {
+			rollbackToLastSaved(true)
+		}
 	})
 
 	wideSwatchMemo := ui.NewMemo(func() bool {
@@ -532,12 +652,13 @@ func renderInspectorConfigTab(
 	ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 		// 1. Name
 		ui.Field("名称", func() {
-			inp := ui.TextInput(nameSig).
+			inp := ui.TextInput(form.nameSig).
 				Placeholder("例如：代码助手").
 				OnSubmit(persistName)
 			inp.Label("名称").
 				Style(s.Width(s.Fill)).
 				OnFocus(func(focused bool) {
+					form.nameFocused = focused
 					if !focused {
 						persistName()
 					}
@@ -547,17 +668,12 @@ func renderInspectorConfigTab(
 		// 2. 11-Color Dual-Mode Swatches (6+5 rows < 320px; single 11-color row >= 320px)
 		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 			ui.Text("颜色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-			onSelectColor := func(colorID string) {
-				saveErr.Set("")
-				sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
-					item.AvatarColor = colorID
-				})
-				c := colorID
-				persistPatch(protocol.UpdateBotRequest{AvatarColor: &c})
+			onSelectColor := func(_ string) {
+				commitInstantFields()
 			}
 			ui.Show(wideSwatchMemo, func() {
 				renderBotColorSwatches(
-					colorSig,
+					form.colorSig,
 					20,
 					6,
 					[][]botColorPreset{botColorPresets},
@@ -566,7 +682,7 @@ func renderInspectorConfigTab(
 				)
 			}, func() {
 				renderBotColorSwatches(
-					colorSig,
+					form.colorSig,
 					20,
 					8,
 					[][]botColorPreset{botColorPresets[:6], botColorPresets[6:]},
@@ -580,20 +696,15 @@ func renderInspectorConfigTab(
 		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 			ui.Text("头像").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 			renderBotAvatarGrid(
-				iconSig,
-				colorSig,
+				form.iconSig,
+				form.colorSig,
 				4,
 				0,
 				42,
 				26,
 				6,
-				func(iconID string) {
-					saveErr.Set("")
-					sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
-						item.AvatarIcon = iconID
-					})
-					ic := iconID
-					persistPatch(protocol.UpdateBotRequest{AvatarIcon: &ic})
+				func(_ string) {
+					commitInstantFields()
 				},
 			)
 		})
@@ -608,11 +719,11 @@ func renderInspectorConfigTab(
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
 			ui.Text("侧栏置顶").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-			ui.Switch(pinnedSig, "").Label("侧栏置顶")
+			ui.Switch(form.pinnedSig, "").Label("侧栏置顶")
 		})
 
-		ui.Show(func() bool { return saveErr.Get() != "" }, func() {
-			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), saveErr)
+		ui.Show(func() bool { return form.saveErr.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), form.saveErr)
 		})
 
 		// 5. Delete custom Bot (strictly hidden for default Fairy)
