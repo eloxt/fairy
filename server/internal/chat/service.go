@@ -488,12 +488,44 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		seq int64
 		dto protocol.MessageDTO
 	}
+	type canceledApprovalEvent struct {
+		seq       int64
+		botID     string
+		messageID string
+		dto       protocol.ToolApprovalDTO
+	}
 	var supersededEvents []supersededEvent
+	var canceledApprovalEvents []canceledApprovalEvent
 
 	now := s.now()
 	var assistantPlaceholder store.Message
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		for _, prev := range priorAssistant {
+			canceledApps, txErr := tx.CancelPendingToolApprovalsByMessage(ctx, userID, bot.ID, prev.ID, now)
+			if txErr != nil {
+				return txErr
+			}
+			for _, appRow := range canceledApps {
+				appDTO := appRow.ToDTO()
+				rawApp, _ := json.Marshal(appDTO)
+				appSeq, txErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+					UserID:     userID,
+					EntityType: protocol.SyncEntityApproval,
+					EntityID:   appRow.ID,
+					Op:         protocol.SyncOpUpsert,
+					Payload:    rawApp,
+				})
+				if txErr != nil {
+					return txErr
+				}
+				canceledApprovalEvents = append(canceledApprovalEvents, canceledApprovalEvent{
+					seq:       appSeq,
+					botID:     appRow.BotID,
+					messageID: appRow.MessageID,
+					dto:       appDTO,
+				})
+			}
+
 			prev.Status = protocol.MessageStatusSuperseded
 			prev.UpdatedAt = now
 			updatedPrev, txErr := tx.UpdateMessage(ctx, prev)
@@ -539,6 +571,18 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		return protocol.SendMessageResponse{}, err
 	}
 
+	for _, ev := range canceledApprovalEvents {
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventApprovalUpdated,
+			UserID:    userID,
+			ChangeSeq: ev.seq,
+			Data: protocol.ApprovalUpdatedEventData{
+				BotID:     ev.botID,
+				MessageID: ev.messageID,
+				Approval:  ev.dto,
+			},
+		})
+	}
 	for _, ev := range supersededEvents {
 		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
 			Event:     protocol.UserEventMessageCreated,
@@ -1089,8 +1133,13 @@ func (s *Service) finishTurnResult(
 
 	case protocol.MessageStatusStopped:
 		if result.EmptyCanceled {
-			s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, releaseLock, publishEvent)
-			return
+			// Preserve assistant messages that own tool_approval audit records so ON DELETE CASCADE
+			// never wipes executed/canceled approval cards when a resumed turn is stopped at 0 chars.
+			appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{assistantMsg.ID})
+			if appErr == nil && len(appMap[assistantMsg.ID]) == 0 {
+				s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, releaseLock, publishEvent)
+				return
+			}
 		}
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusStopped

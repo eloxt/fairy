@@ -36,6 +36,7 @@ type LookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Ad
 type Options struct {
 	AllowPrivate          bool
 	AllowInsecureHTTP     bool
+	DisableProxy          bool
 	Timeout               time.Duration
 	DialTimeout           time.Duration
 	TLSHandshakeTimeout   time.Duration
@@ -173,6 +174,58 @@ func validatePort(u *url.URL, scheme string, opts Options) error {
 	return nil
 }
 
+func isNumericIPv4Label(part string) bool {
+	if part == "" {
+		return false
+	}
+	if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
+		if len(part) <= 2 {
+			return false
+		}
+		for i := 2; i < len(part); i++ {
+			c := part[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(part); i++ {
+		if part[i] < '0' || part[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isNonCanonicalIPv4Host statically detects BSD/inet_aton non-canonical IPv4 hostnames
+// such as decimal integers (2130706433), hex (0x7f000001), short form (127.1), or octal (0177.0.0.1).
+func isNonCanonicalIPv4Host(lower string) bool {
+	parts := strings.Split(lower, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if !isNumericIPv4Label(p) {
+			return false
+		}
+	}
+	if len(parts) != 4 {
+		return true
+	}
+	for _, p := range parts {
+		if strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X") {
+			return true
+		}
+		if len(p) > 1 && p[0] == '0' {
+			return true
+		}
+	}
+	// All 4 parts are canonical decimal numbers; reject if not a valid IPv4 (e.g., 999.0.0.1).
+	_, err := netip.ParseAddr(lower)
+	return err != nil
+}
+
 func validatePublicHost(host string) error {
 	lower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if lower == "" ||
@@ -184,6 +237,9 @@ func validatePublicHost(host string) error {
 		strings.HasSuffix(lower, ".local") ||
 		strings.HasSuffix(lower, ".internal") {
 		return fmt.Errorf("%w: host %q is not allowed", ErrSSRFBlocked, host)
+	}
+	if isNonCanonicalIPv4Host(lower) {
+		return fmt.Errorf("%w: non-canonical IPv4 host %q is not allowed", ErrSSRFBlocked, host)
 	}
 	if ip, err := netip.ParseAddr(lower); err == nil {
 		if IsBlockedIP(ip) {
@@ -200,6 +256,9 @@ func ResolveAndCheckHost(ctx context.Context, host string, opts Options) ([]neti
 		return nil, fmt.Errorf("%w: empty host", ErrSSRFBlocked)
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
+		if !opts.AllowPrivate && ip.Zone() != "" {
+			return nil, fmt.Errorf("%w: zoned ip %s is blocked", ErrSSRFBlocked, ip.String())
+		}
 		unmapped := ip.Unmap()
 		if !opts.AllowPrivate && IsBlockedIP(unmapped) {
 			return nil, fmt.Errorf("%w: ip %s is blocked", ErrSSRFBlocked, unmapped.String())
@@ -224,6 +283,9 @@ func ResolveAndCheckHost(ctx context.Context, host string, opts Options) ([]neti
 	}
 	verified := make([]netip.Addr, 0, len(ips))
 	for _, rawIP := range ips {
+		if !opts.AllowPrivate && rawIP.Zone() != "" {
+			return nil, fmt.Errorf("%w: host %q resolved to zoned ip %s", ErrSSRFBlocked, host, rawIP.String())
+		}
 		ip := rawIP.Unmap()
 		if !opts.AllowPrivate && IsBlockedIP(ip) {
 			return nil, fmt.Errorf("%w: host %q resolved to blocked ip %s", ErrSSRFBlocked, host, ip.String())
@@ -249,9 +311,12 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 	if opts.ResponseHeaderTimeout <= 0 {
 		opts.ResponseHeaderTimeout = DefaultResponseHeaderTimeout
 	}
-	proxyFn := opts.ProxyFunc
-	if proxyFn == nil {
-		proxyFn = http.ProxyFromEnvironment
+	var proxyFn func(*http.Request) (*url.URL, error)
+	if !opts.DisableProxy {
+		proxyFn = opts.ProxyFunc
+		if proxyFn == nil {
+			proxyFn = http.ProxyFromEnvironment
+		}
 	}
 
 	dialer := &net.Dialer{

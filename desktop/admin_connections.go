@@ -293,7 +293,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 			mcpTransportIdx.Set(0)
 		}
 		mcpEndpointSig.Set(srv.EndpointURL)
-		if srv.AuthType.IsValid() {
+		if srv.AuthType.IsValid() && srv.AuthType != protocol.MCPAuthOAuth {
 			mcpAuthTypeSig.Set(string(srv.AuthType))
 		} else {
 			mcpAuthTypeSig.Set(string(protocol.MCPAuthNone))
@@ -424,13 +424,27 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		if mcpSavingSig.Peek() || mcpTestingSig.Peek() {
 			return
 		}
-		name, desc, endpoint, transport, authType, headerName, secret, headers, forceRO, valErr := buildAdminMCPForm()
+		name, _, endpoint, transport, authType, headerName, secret, headers, forceRO, valErr := buildAdminMCPForm()
 		if valErr != "" {
 			mcpErrSig.Set(valErr)
 			return
 		}
 		isEdit := mcpModalMode.Peek() == "edit" && mcpEditID.Peek() != ""
-		targetID := mcpEditID.Peek()
+		targetID := ""
+		if isEdit {
+			targetID = mcpEditID.Peek()
+		}
+		req := protocol.TestMCPServerRequest{
+			ServerID:       targetID,
+			Name:           name,
+			EndpointURL:    endpoint,
+			Transport:      transport,
+			AuthType:       authType,
+			AuthHeaderName: headerName,
+			AuthSecret:     secret,
+			CustomHeaders:  headers,
+			ForceReadOnly:  forceRO,
+		}
 		mcpModalGen++
 		gen := mcpModalGen
 		startUID := currentAccountID()
@@ -438,28 +452,12 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		mcpTestOKSig.Set("")
 		mcpTestingSig.Set(true)
 		go func() {
-			saved, saveErr := saveOrUpdateAdminMCP(context.Background(), isEdit, targetID, name, desc, endpoint, transport, authType, headerName, secret, headers, forceRO)
-			if saveErr != nil {
-				sh.App.RunOnUI(func() {
-					if !tabAlive || mcpModalGen != gen || currentAccountID() != startUID {
-						return
-					}
-					mcpTestingSig.Set(false)
-					mcpErrSig.Set(formatAdminAPIError(saveErr))
-				})
-				return
-			}
-			resp, testErr := sh.App.AdminTestMCPServer(context.Background(), saved.ID)
+			resp, testErr := sh.App.AdminTestMCPServerConfig(context.Background(), req)
 			sh.App.RunOnUI(func() {
 				if !tabAlive || mcpModalGen != gen || currentAccountID() != startUID {
 					return
 				}
 				mcpTestingSig.Set(false)
-				mcpModalMode.Set("edit")
-				mcpEditID.Set(saved.ID)
-				mcpEditHasSecret.Set(saved.HasAuthSecret)
-				mcpAuthSecretSig.Set("")
-				mcpCustomHeadersSig.Set("")
 				if testErr != nil {
 					mcpErrSig.Set(formatAdminAPIError(testErr))
 					return
@@ -473,7 +471,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					return
 				}
 				mcpErrSig.Set("")
-				mcpTestOKSig.Set(fmt.Sprintf("已发现 %d 项工具并刷新列表", resp.ToolCount))
+				mcpTestOKSig.Set(fmt.Sprintf("已发现 %d 项工具：%d 项只读 · %d 项写操作", resp.ToolCount, resp.ReadOnlyCount, resp.WriteCount))
 			})
 		}()
 	}

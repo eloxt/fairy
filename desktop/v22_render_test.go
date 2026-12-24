@@ -33,6 +33,8 @@ func assertReactiveClean(t *testing.T, tt *ui.Tester, name string) {
 func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.T) {
 	var mu sync.Mutex
 	var openedURLs []string
+	var createCalls atomic.Int32
+	var statelessTestCalls atomic.Int32
 	personalServers := []protocol.MCPServerDTO{}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -43,7 +45,17 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 				AuthorizeURL: "https://accounts.google.com/o/oauth2/v2/auth?client_id=g-1&state=ok",
 				Provider:     protocol.OAuthProviderGoogle,
 			}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/me/mcp-servers/test":
+			statelessTestCalls.Add(1)
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.TestMCPServerResponse{
+				OK:            true,
+				ToolCount:     2,
+				ReadOnlyCount: 1,
+				WriteCount:    1,
+				Message:       "已发现 2 项工具：1 项只读 · 1 项写操作",
+			}))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/connections/mcp-servers":
+			createCalls.Add(1)
 			var req protocol.CreateMCPServerRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			created := protocol.MCPServerDTO{
@@ -60,12 +72,6 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 			personalServers = append(personalServers, created)
 			mu.Unlock()
 			writeJSON(w, http.StatusCreated, protocol.OK(created))
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/connections/mcp-servers/pmcp-1/test":
-			writeJSON(w, http.StatusOK, protocol.OK(protocol.TestMCPServerResponse{
-				OK:        true,
-				ToolCount: 2,
-				Message:   "ok",
-			}))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/connections":
 			mu.Lock()
 			ps := append([]protocol.MCPServerDTO(nil), personalServers...)
@@ -120,12 +126,14 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 	app.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true}})
 	app.SetSelectedBotID("bot-1")
 
-	// Start with empty OAuth + no shared MCP + policy disabled -> verify gentle guidance & hidden groups!
+	// Start with empty OAuth + no shared MCP + policy disabled (EVEN WITH existing personal MCP servers!) -> verify gentle guidance & Group 3 hidden (P0-1)!
 	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
-		OAuthConnectors:    nil,
-		SharedMCPServers:   nil,
-		PersonalMCPServers: nil,
-		PersonalPolicy:     protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: false, MaxPerUser: 10},
+		OAuthConnectors:  nil,
+		SharedMCPServers: nil,
+		PersonalMCPServers: []protocol.MCPServerDTO{
+			{ID: "legacy-p1", Scope: protocol.MCPScopeUser, Name: "旧个人服务", IsEnabled: true},
+		},
+		PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: false, MaxPerUser: 10},
 	})
 	sh.ActiveRoute.Set(RouteSettings)
 	sh.SettingsTab.Set(SettingsTabConnections)
@@ -210,7 +218,7 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 		"需要重新连接",
 		"Notion",
 		"Acme Workspace",
-		"断开连接",
+		"断开",
 		"平台共享能力",
 		"公司知识库",
 		"仅只读",
@@ -261,13 +269,13 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 		t.Fatalf("expected custom MCP modal open, texts=%v", tt.Texts())
 	}
 	joined := strings.Join(tt.Texts(), " ")
-	for _, forbidden := range []string{"inputSchema", "JSON Schema", "jsonrpc", "tools/call"} {
+	for _, forbidden := range []string{"inputSchema", "JSON Schema", "jsonrpc", "tools/call", "MCP OAuth"} {
 		if strings.Contains(joined, forbidden) {
-			t.Fatalf("user-facing custom MCP modal must NEVER expose technical jargon %q", forbidden)
+			t.Fatalf("user-facing custom MCP modal must NEVER expose %q", forbidden)
 		}
 	}
 
-	// Fill form & click 测试连接 -> shows discovered tool count
+	// Fill form & click 测试连接 -> calls stateless /v1/me/mcp-servers/test (ZERO DB creation on Cancel!)
 	if err := tt.Click("连接名称"); err != nil {
 		t.Fatalf("focus 连接名称: %v", err)
 	}
@@ -283,20 +291,63 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("连接成功 · 发现 2 项能力") {
+		if tt.HasText("已发现 2 项工具：1 项只读 · 1 项写操作") {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !tt.HasText("连接成功 · 发现 2 项能力") {
-		t.Fatalf("expected custom MCP test success summary, texts=%v", tt.Texts())
+	if !tt.HasText("已发现 2 项工具：1 项只读 · 1 项写操作") {
+		t.Fatalf("expected custom MCP test read-only/write breakdown summary, texts=%v", tt.Texts())
+	}
+	if statelessTestCalls.Load() != 1 || createCalls.Load() != 0 {
+		t.Fatalf("P1-6: expected strictly 1 stateless test call and 0 create calls, got test=%d create=%d", statelessTestCalls.Load(), createCalls.Load())
+	}
+	// Click 取消 -> still zero DB creation!
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消: %v", err)
+	}
+	tt.Frame()
+	if createCalls.Load() != 0 {
+		t.Fatalf("P1-6: cancel after test must not persist any MCP server, createCalls=%d", createCalls.Load())
 	}
 
 	assertReactiveClean(t, tt, "SettingsConnections")
 }
 
 func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
-	sh := newTestShell(t)
+	var adminCreateCalls atomic.Int32
+	var adminStatelessTestCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/mcp-servers/test":
+			adminStatelessTestCalls.Add(1)
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.TestMCPServerResponse{
+				OK:            true,
+				ToolCount:     3,
+				ReadOnlyCount: 2,
+				WriteCount:    1,
+				Message:       "已发现 3 项工具：2 项只读 · 1 项写操作",
+			}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/connections/mcp-servers":
+			adminCreateCalls.Add(1)
+			writeJSON(w, http.StatusCreated, protocol.OK(protocol.MCPServerDTO{ID: "unexpected"}))
+		default:
+			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v22_admin.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v22-admin", sec, srv.Client())
+	app := model.NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+	sh := NewShellUI(app)
 	sh.PlatformOS = "darwin"
 	now := time.Now().UTC()
 
@@ -354,7 +405,14 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabConnections)
 
-	tt := ui.NewTester(func() { renderRootView(sh) }, 1320, 860)
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1320, 860)
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Frame()
 
@@ -419,6 +477,41 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 		if !tt.HasText(want) {
 			t.Fatalf("expected %q in Shared MCP modal, texts=%v", want, tt.Texts())
 		}
+	}
+
+	// P1-6 & P2-4: Fill admin shared MCP form & click 测试连接并刷新工具列表 -> stateless test with read-only/write breakdown & 0 DB creation on Cancel!
+	if err := tt.Click("显示名称"); err != nil {
+		t.Fatalf("focus 显示名称: %v", err)
+	}
+	tt.Type("企业知识库")
+	if err := tt.Click("共享服务地址"); err != nil {
+		t.Fatalf("focus 共享服务地址: %v", err)
+	}
+	tt.Type("https://mcp.company.internal/mcp")
+	tt.Frame()
+	if err := tt.Click("测试连接并刷新工具列表"); err != nil {
+		t.Fatalf("click 测试连接并刷新工具列表: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("已发现 3 项工具：2 项只读 · 1 项写操作") {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !tt.HasText("已发现 3 项工具：2 项只读 · 1 项写操作") {
+		t.Fatalf("P2-4: expected admin shared MCP read-only/write summary, texts=%v", tt.Texts())
+	}
+	if adminStatelessTestCalls.Load() != 1 || adminCreateCalls.Load() != 0 {
+		t.Fatalf("P1-6: expected strictly 1 stateless admin test call and 0 create calls, got test=%d create=%d", adminStatelessTestCalls.Load(), adminCreateCalls.Load())
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("close Shared MCP modal: %v", err)
+	}
+	tt.Frame()
+	if adminCreateCalls.Load() != 0 {
+		t.Fatalf("P1-6: cancel after admin test must not persist any MCP server, createCalls=%d", adminCreateCalls.Load())
 	}
 
 	assertReactiveClean(t, tt, "AdminConnections")

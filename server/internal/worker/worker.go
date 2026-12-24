@@ -194,6 +194,9 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 			execErr = w.approvalExpire(ctx, now)
 		} else {
 			_, execErr = w.store.ExpirePendingToolApprovals(ctx, now, 200)
+			if execErr == nil {
+				_, execErr = w.store.FailStaleExecutingToolApprovals(ctx, now.Add(-5*time.Minute), "执行超时或服务中断，请先核对目标服务状态后再决定是否重试", now, 200)
+			}
 		}
 	default:
 		execErr = fmt.Errorf("unknown bg_job kind: %s", job.Kind)

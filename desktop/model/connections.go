@@ -135,6 +135,14 @@ func (c *Client) AdminTestMCPServer(ctx context.Context, serverID string) (proto
 	return resp, nil
 }
 
+func (c *Client) AdminTestMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/admin/mcp-servers/test", req, true, &resp); err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	return resp, nil
+}
+
 func (c *Client) AdminGetPersonalMCPPolicy(ctx context.Context) (protocol.PersonalMCPPolicyDTO, error) {
 	var resp protocol.PersonalMCPPolicyDTO
 	if err := c.doJSON(ctx, http.MethodGet, "/v1/admin/connections/policy", nil, true, &resp); err != nil {
@@ -211,6 +219,14 @@ func (c *Client) TestUserMCPServer(ctx context.Context, serverID string) (protoc
 	var resp protocol.TestMCPServerResponse
 	path := "/v1/connections/mcp-servers/" + url.PathEscape(serverID) + "/test"
 	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) TestUserMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/me/mcp-servers/test", req, true, &resp); err != nil {
 		return protocol.TestMCPServerResponse{}, err
 	}
 	return resp, nil
@@ -461,6 +477,10 @@ func (s *AppState) TestUserMCPServer(ctx context.Context, serverID string) (prot
 	return resp, nil
 }
 
+func (s *AppState) TestUserMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	return s.Client.TestUserMCPServerConfig(ctx, req)
+}
+
 func (s *AppState) LoadBotConnectors(ctx context.Context, botID string) ([]protocol.BotConnectorItemDTO, error) {
 	if strings.TrimSpace(botID) == "" {
 		return nil, nil
@@ -646,6 +666,10 @@ func (s *AppState) AdminTestMCPServer(ctx context.Context, serverID string) (pro
 	_ = s.LoadAdminConnections(ctx)
 	_, _ = s.LoadConnectionsOverview(ctx)
 	return resp, nil
+}
+
+func (s *AppState) AdminTestMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	return s.Client.AdminTestMCPServerConfig(ctx, req)
 }
 
 func (s *AppState) AdminUpdatePersonalMCPPolicy(ctx context.Context, req protocol.PersonalMCPPolicyDTO) (protocol.PersonalMCPPolicyDTO, error) {

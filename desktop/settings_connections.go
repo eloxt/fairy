@@ -250,7 +250,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		} else {
 			transportIdx.Set(0)
 		}
-		if srv.AuthType.IsValid() {
+		if srv.AuthType.IsValid() && srv.AuthType != protocol.MCPAuthOAuth {
 			authTypeSig.Set(string(srv.AuthType))
 		} else {
 			authTypeSig.Set(string(protocol.MCPAuthNone))
@@ -419,7 +419,20 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 			return
 		}
 		isEdit := modalMode.Peek() == "edit" && editingID.Peek() != ""
-		targetID := editingID.Peek()
+		targetID := ""
+		if isEdit {
+			targetID = editingID.Peek()
+		}
+		req := protocol.TestMCPServerRequest{
+			ServerID:       targetID,
+			Name:           name,
+			EndpointURL:    endpoint,
+			Transport:      transport,
+			AuthType:       authType,
+			AuthHeaderName: headerName,
+			AuthSecret:     secret,
+			CustomHeaders:  headers,
+		}
 		connModalGen++
 		gen := connModalGen
 		startUID := currentAccountID()
@@ -427,28 +440,12 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		modalTestOK.Set("")
 		modalTesting.Set(true)
 		go func() {
-			saved, saveErr := saveOrUpdateUserMCP(context.Background(), isEdit, targetID, name, endpoint, transport, authType, headerName, secret, headers)
-			if saveErr != nil {
-				sh.App.RunOnUI(func() {
-					if !tabAlive || connModalGen != gen || currentAccountID() != startUID {
-						return
-					}
-					modalTesting.Set(false)
-					modalErr.Set(formatAdminAPIError(saveErr))
-				})
-				return
-			}
-			testResp, testErr := sh.App.TestUserMCPServer(context.Background(), saved.ID)
+			testResp, testErr := sh.App.TestUserMCPServerConfig(context.Background(), req)
 			sh.App.RunOnUI(func() {
 				if !tabAlive || connModalGen != gen || currentAccountID() != startUID {
 					return
 				}
 				modalTesting.Set(false)
-				modalMode.Set("edit")
-				editingID.Set(saved.ID)
-				editHasSecret.Set(saved.HasAuthSecret)
-				authSecretSig.Set("")
-				customHeadersSig.Set("")
 				if testErr != nil {
 					modalErr.Set(formatAdminAPIError(testErr))
 					return
@@ -462,7 +459,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 					return
 				}
 				modalErr.Set("")
-				modalTestOK.Set(fmt.Sprintf("连接成功 · 发现 %d 项能力", testResp.ToolCount))
+				modalTestOK.Set(fmt.Sprintf("已发现 %d 项工具：%d 项只读 · %d 项写操作", testResp.ToolCount, testResp.ReadOnlyCount, testResp.WriteCount))
 			})
 		}()
 	}
@@ -575,7 +572,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 										}
 										switch conn.Status {
 										case protocol.OAuthStatusConnected:
-											ghostActionBtn(sh, "断开连接", func() {
+											ghostActionBtn(sh, "断开", func() {
 												cp := conn
 												disconnectTarget.Set(&cp)
 												disconnectOpen.Set(true)
@@ -678,7 +675,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 				}
 
 				// Group 3: 自定义连接（远端 MCP）（受管理员个人连接策略控制）
-				if ov.PersonalPolicy.AllowPersonalMCP || len(ov.PersonalMCPServers) > 0 {
+				if ov.PersonalPolicy.AllowPersonalMCP {
 					maxCount := ov.PersonalPolicy.MaxPerUser
 					if maxCount <= 0 {
 						maxCount = 10
@@ -897,7 +894,6 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 				ui.Field("认证方式", func() {
 					ui.SelectNamed(authTypeSig, []string{
 						string(protocol.MCPAuthNone),
-						string(protocol.MCPAuthOAuth),
 						string(protocol.MCPAuthBearer),
 						string(protocol.MCPAuthAPIKey),
 						string(protocol.MCPAuthCustomHeaders),

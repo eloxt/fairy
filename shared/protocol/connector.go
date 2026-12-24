@@ -194,11 +194,25 @@ type UpdateMCPServerRequest struct {
 	IsEnabled      *bool             `json:"is_enabled,omitempty"`
 }
 
+type TestMCPServerRequest struct {
+	ServerID       string            `json:"server_id,omitempty"`
+	Name           string            `json:"name,omitempty"`
+	EndpointURL    string            `json:"endpoint_url"`
+	Transport      MCPTransport      `json:"transport,omitempty"`
+	AuthType       MCPAuthType       `json:"auth_type,omitempty"`
+	AuthHeaderName string            `json:"auth_header_name,omitempty"`
+	AuthSecret     string            `json:"auth_secret,omitempty"`
+	CustomHeaders  map[string]string `json:"custom_headers,omitempty"`
+	ForceReadOnly  bool              `json:"force_read_only,omitempty"`
+}
+
 type TestMCPServerResponse struct {
-	OK        bool         `json:"ok"`
-	ToolCount int          `json:"tool_count"`
-	Message   string       `json:"message,omitempty"`
-	Server    MCPServerDTO `json:"server"`
+	OK            bool         `json:"ok"`
+	ToolCount     int          `json:"tool_count"`
+	ReadOnlyCount int          `json:"read_only_count"`
+	WriteCount    int          `json:"write_count"`
+	Message       string       `json:"message,omitempty"`
+	Server        MCPServerDTO `json:"server"`
 }
 
 type UpdateSharedMCPPreferenceRequest struct {

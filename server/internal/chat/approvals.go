@@ -22,8 +22,11 @@ import (
 )
 
 const (
-	defaultChatApprovalTTL      = 15 * time.Minute
-	defaultScheduledApprovalTTL = 2 * time.Hour
+	defaultChatApprovalTTL       = 15 * time.Minute
+	defaultScheduledApprovalTTL  = 2 * time.Hour
+	staleExecutingApprovalAge    = 5 * time.Minute
+	staleExecutingApprovalErrMsg = "执行超时或服务中断，请先核对目标服务状态后再决定是否重试"
+	maxApprovalErrorRunes        = 512
 )
 
 // ApprovedToolExecutor executes an external write tool after DB CAS approval succeeds.
@@ -31,11 +34,48 @@ type ApprovedToolExecutor interface {
 	ExecuteApprovedTool(
 		ctx context.Context,
 		userID string,
+		botID string,
 		sourceKey string,
 		toolName string,
 		rawArgs json.RawMessage,
 		operationID string,
 	) (llmContent string, humanResultSummary string, isError bool, err error)
+}
+
+func sanitizeApprovalText(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	prevSpace := false
+	for _, r := range trimmed {
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if maxRunes <= 0 {
+		return cleaned
+	}
+	runes := []rune(cleaned)
+	if len(runes) <= maxRunes {
+		return cleaned
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 type approvalContinuation struct {
@@ -301,8 +341,11 @@ func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, ap
 		)
 	}
 
-	// Broadcast transition to executing right away so multi-window / multi-device UIs disable buttons.
-	s.broadcastApprovalUpdated(ctx, claimedRow)
+	// Detach post-claim execution & persistence from the inbound HTTP request context so a client
+	// disconnect cannot interrupt external tool execution or leave the approval stuck in executing.
+	broadcastCtx, cancelBroadcast := context.WithTimeout(context.Background(), 10*time.Second)
+	s.broadcastApprovalUpdated(broadcastCtx, claimedRow)
+	cancelBroadcast()
 
 	// Decrypt raw arguments and execute external write WITHOUT acquiring or waiting on Bot single-flight lock (PM Rule a).
 	rawArgsPlain, decErr := config.DecryptSecret(s.secretKey, claimedRow.ArgumentsEnc)
@@ -321,10 +364,11 @@ func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, ap
 		execErr = errors.New("external connector executor is not configured")
 		llmOutput = execErr.Error()
 	} else {
-		toolCtx, cancel := context.WithTimeout(ctx, agent.DefaultToolCallTimeout)
+		toolCtx, cancel := context.WithTimeout(context.Background(), agent.DefaultToolCallTimeout)
 		llmOutput, resultSummary, execIsErr, execErr = s.approvedToolExec.ExecuteApprovedTool(
 			toolCtx,
 			userID,
+			claimedRow.BotID,
 			claimedRow.SourceKey,
 			claimedRow.ToolName,
 			json.RawMessage(rawArgsPlain),
@@ -345,22 +389,29 @@ func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, ap
 				errMsg = "外部服务执行失败"
 			}
 		}
+		errMsg = sanitizeApprovalText(errMsg, maxApprovalErrorRunes)
 		if llmOutput == "" {
 			llmOutput = errMsg
 		}
-	} else if strings.TrimSpace(resultSummary) == "" {
-		resultSummary = fmt.Sprintf("已完成「%s」", claimedRow.HumanTitle)
+	} else {
+		resultSummary = sanitizeApprovalText(resultSummary, maxApprovalErrorRunes)
+		if resultSummary == "" {
+			resultSummary = fmt.Sprintf("已完成「%s」", claimedRow.HumanTitle)
+		}
 	}
 
-	completedRow, err := s.store.CompleteToolApproval(ctx, userID, approvalID, finalStatus, resultSummary, errMsg, s.now())
+	postCtx, cancelPost := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelPost()
+
+	completedRow, err := s.store.CompleteToolApproval(postCtx, userID, approvalID, finalStatus, resultSummary, errMsg, s.now())
 	if err != nil {
 		return protocol.ApprovalDecisionResponse{}, err
 	}
-	s.broadcastApprovalUpdated(ctx, completedRow)
+	s.broadcastApprovalUpdated(postCtx, completedRow)
 
 	// PM Rule (b): resume follow-up reply ONLY when this card's assistant message is still the latest turn
 	// AND the bot single-flight lock is immediately available.
-	runID := s.maybeLaunchApprovalResume(ctx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false)
+	runID := s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false)
 
 	return protocol.ApprovalDecisionResponse{
 		Approval: completedRow.ToDTO(),
@@ -436,8 +487,9 @@ func (s *Service) ListBotApprovals(ctx context.Context, userID, botID string, st
 	return protocol.ListBotApprovalsResponse{Approvals: dtos}, nil
 }
 
-// ExpirePendingApprovals marks overdue pending approval cards as expired, closes any
-// awaiting_approval assistant messages that no longer have pending cards, and broadcasts SSE updates.
+// ExpirePendingApprovals marks overdue pending approval cards as expired, reclaims stale
+// executing approvals whose worker/process crashed or timed out, closes any awaiting_approval
+// assistant messages that no longer have pending cards, and broadcasts SSE updates.
 func (s *Service) ExpirePendingApprovals(ctx context.Context, now time.Time) (int, error) {
 	if now.IsZero() {
 		now = s.now()
@@ -450,7 +502,21 @@ func (s *Service) ExpirePendingApprovals(ctx context.Context, now time.Time) (in
 		s.broadcastApprovalUpdated(ctx, row)
 		s.finalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
 	}
-	return len(expired), nil
+	staleFailed, err := s.store.FailStaleExecutingToolApprovals(ctx, now.Add(-staleExecutingApprovalAge), staleExecutingApprovalErrMsg, now, 200)
+	if err != nil {
+		return len(expired), err
+	}
+	for _, row := range staleFailed {
+		s.broadcastApprovalUpdated(ctx, row)
+		s.finalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
+	}
+	return len(expired) + len(staleFailed), nil
+}
+
+// FinalizeAwaitingMessageIfNoPending closes an awaiting_approval message once no pending
+// tool approvals remain attached to it (used when disconnecting OAuth or deleting MCP servers).
+func (s *Service) FinalizeAwaitingMessageIfNoPending(ctx context.Context, userID, botID, messageID string) {
+	s.finalizeAwaitingMessageIfNoPending(ctx, userID, botID, messageID)
 }
 
 // maybeLaunchApprovalResume enforces PM Rule (b):
