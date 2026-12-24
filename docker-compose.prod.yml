@@ -1,0 +1,81 @@
+# Production Docker Compose template for fairy-server
+# Assumes external PostgreSQL 16+ (with pgvector, pg_trgm, citext, pgcrypto)
+# and optional external Redis/Valkey are already provisioned.
+services:
+  fairy-server:
+    image: ${FAIRY_IMAGE:-fairy-server:latest}
+    container_name: fairy-server
+    restart: unless-stopped
+    environment:
+      FAIRY_ENV: ${FAIRY_ENV:-prod}
+      FAIRY_ADDR: ${FAIRY_ADDR:-:8080}
+      FAIRY_MODE: ${FAIRY_MODE:-all}
+
+      # External PostgreSQL 16+ (required in production)
+      FAIRY_DATABASE_URL: ${FAIRY_DATABASE_URL:?FAIRY_DATABASE_URL is required}
+      # Disable on secondary replicas if running multiple API instances concurrently
+      FAIRY_AUTO_MIGRATE: ${FAIRY_AUTO_MIGRATE:-true}
+
+      # External Redis/Valkey (optional for single-instance; recommended in production)
+      FAIRY_REDIS_URL: ${FAIRY_REDIS_URL:-}
+
+      # Authentication, JWT & secretbox encryption key (required; do not rotate casually)
+      FAIRY_JWT_SECRET: ${FAIRY_JWT_SECRET:?FAIRY_JWT_SECRET is required}
+      FAIRY_ACCESS_TOKEN_TTL: ${FAIRY_ACCESS_TOKEN_TTL:-15m}
+      FAIRY_REFRESH_TOKEN_TTL: ${FAIRY_REFRESH_TOKEN_TTL:-720h}
+      FAIRY_LOGIN_RATE_LIMIT_MAX: ${FAIRY_LOGIN_RATE_LIMIT_MAX:-20}
+      FAIRY_LOGIN_RATE_LIMIT_WINDOW: ${FAIRY_LOGIN_RATE_LIMIT_WINDOW:-1m}
+
+      # Initial Owner bootstrap (required on first boot since POST /v1/auth/register creates pending users)
+      FAIRY_BOOTSTRAP_ADMIN_EMAIL: ${FAIRY_BOOTSTRAP_ADMIN_EMAIL:-}
+      FAIRY_BOOTSTRAP_ADMIN_PASSWORD: ${FAIRY_BOOTSTRAP_ADMIN_PASSWORD:-}
+      FAIRY_BOOTSTRAP_ADMIN_NICKNAME: ${FAIRY_BOOTSTRAP_ADMIN_NICKNAME:-Owner}
+
+      # Reverse proxy & CORS
+      FAIRY_TRUST_PROXY: ${FAIRY_TRUST_PROXY:-true}
+      FAIRY_ALLOW_ORIGIN: ${FAIRY_ALLOW_ORIGIN:-*}
+      FAIRY_DEFAULT_USD_TO_CNY_RATE: ${FAIRY_DEFAULT_USD_TO_CNY_RATE:-7.2}
+
+      # Optional: expose upstream LLM/Embedding API keys here if models reference ENV:<VAR_NAME>
+      # OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    # Uncomment if exposing on loopback for host-level Nginx/Caddy instead of Traefik Docker provider:
+    # ports:
+    #   - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - proxy
+    labels:
+      # Traefik reverse-proxy example (adjust host, entrypoint, certresolver, and network name)
+      - "traefik.enable=true"
+      - "traefik.docker.network=${FAIRY_PROXY_NETWORK:-traefik}"
+      - "traefik.http.routers.fairy.rule=Host(`${FAIRY_DOMAIN:-fairy.example.com}`)"
+      - "traefik.http.routers.fairy.entrypoints=${TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.fairy.tls=true"
+      - "traefik.http.routers.fairy.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.services.fairy.loadbalancer.server.port=8080"
+      # Disable response buffering so SSE streams (/v1/runs/{id}/stream, /v1/sync/events) flush immediately
+      - "traefik.http.services.fairy.loadbalancer.responseforwarding.flushinterval=-1"
+
+networks:
+  proxy:
+    external: true
+    name: ${FAIRY_PROXY_NETWORK:-traefik}
