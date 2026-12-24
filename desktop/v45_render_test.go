@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -722,5 +723,195 @@ func TestHeadlessV45_InspectorDragResizeCenterClampAndAdaptiveSwatches(t *testin
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected StaticEffects in V4.5 Inspector test: %v", se)
+	}
+}
+
+// TestHeadlessV45_RemoteBotDeleteAutoClosesStandaloneWindow verifies end-to-end that remote bot deletion
+// via BOTH SyncChanges (SyncOpDelete) AND live SSE realtime (UserEventBotUpdated{Deleted:true}) flows through
+// AppState.removeBotLocal -> OnBotDeleted (under async UI dispatch) -> StandaloneWindowManager.CloseForBot,
+// automatically closing the deleted bot's standalone window without affecting other open standalone windows.
+func TestHeadlessV45_RemoteBotDeleteAutoClosesStandaloneWindow(t *testing.T) {
+	now := time.Now().UTC()
+	bot1 := protocol.BotDTO{ID: "bot-1", UserID: "u-del-sa", Name: "Fairy", AvatarIcon: "sparkles", AvatarColor: "ink", IsDefault: true, CreatedAt: now, UpdatedAt: now}
+	bot2 := protocol.BotDTO{ID: "bot-2", UserID: "u-del-sa", Name: "代码搭档", AvatarIcon: "terminal", AvatarColor: "sky", CreatedAt: now, UpdatedAt: now}
+	bot3 := protocol.BotDTO{ID: "bot-3", UserID: "u-del-sa", Name: "设计搭档", AvatarIcon: "compass", AvatarColor: "coral", CreatedAt: now, UpdatedAt: now}
+
+	sseEventCh := make(chan string, 4)
+	sseReady := make(chan struct{})
+	var sseReadyOnce sync.Once
+	var sendSyncDelete atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sync/bootstrap":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.SyncBootstrapResponse{
+					User:      protocol.UserDTO{ID: "u-del-sa", Email: "sa@fairy.test", Nickname: "SA", Role: protocol.RoleUser, Status: protocol.UserStatusActive},
+					Bots:      []protocol.BotDTO{bot1, bot2, bot3},
+					ChangeSeq: 10,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sync/changes":
+			w.Header().Set("Content-Type", "application/json")
+			var evts []protocol.SyncEventDTO
+			latest := int64(10)
+			if sendSyncDelete.CompareAndSwap(true, false) {
+				evts = []protocol.SyncEventDTO{{
+					ChangeSeq:  11,
+					EntityType: protocol.SyncEntityBot,
+					EntityID:   "bot-2",
+					Op:         protocol.SyncOpDelete,
+				}}
+				latest = 11
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.SyncChangesResponse{
+					Events:    evts,
+					LatestSeq: latest,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sync/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			fl, ok := w.(http.Flusher)
+			if ok {
+				_, _ = w.Write([]byte(": connected\n\n"))
+				fl.Flush()
+			}
+			sseReadyOnce.Do(func() { close(sseReady) })
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case frame := <-sseEventCh:
+					_, _ = w.Write([]byte(frame))
+					if ok {
+						fl.Flush()
+					}
+				}
+			}
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/messages"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.ListMessagesResponse{},
+			})
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v45_remote_delete_sa.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-sa-del", secrets, srv.Client())
+	_ = client.SetTokens("tok-access", time.Now().Add(time.Hour), "tok-refresh")
+	app := model.NewAppState(st, client, secrets)
+
+	// Genuinely ASYNC single-threaded UI dispatcher to verify race-free OnBotDeleted -> CloseForBot.
+	uiQueue := make(chan func(), 256)
+	uiDone := make(chan struct{})
+	go func() {
+		defer close(uiDone)
+		for fn := range uiQueue {
+			fn()
+		}
+	}()
+	app.SetDispatch(func(fn func()) {
+		select {
+		case uiQueue <- fn:
+		default:
+			fn()
+		}
+	})
+	drainUI := func() {
+		done := make(chan struct{})
+		uiQueue <- func() { close(done) }
+		<-done
+	}
+	defer func() {
+		app.Shutdown()
+		close(uiQueue)
+		<-uiDone
+	}()
+
+	sh := NewShellUI(app)
+	var winMu sync.Mutex
+	wins := make(map[string]*fakeStandaloneWin)
+	sh.StandaloneWindows.Factory = func(opts mygo.WindowOptions, onClosed func()) StandaloneWindowHandle {
+		fw := &fakeStandaloneWin{opts: opts, onClosed: onClosed, title: opts.Title}
+		winMu.Lock()
+		wins[opts.Title] = fw
+		winMu.Unlock()
+		return fw
+	}
+
+	ctx := context.Background()
+	app.SetGate(model.GateReady)
+	if err := app.BootstrapAndSync(ctx); err != nil {
+		t.Fatalf("BootstrapAndSync: %v", err)
+	}
+	drainUI()
+	app.SetSelectedBotID("bot-2")
+	drainUI()
+
+	// Open standalone windows for all 3 bots on UI thread.
+	uiQueue <- func() {
+		sh.StandaloneWindows.OpenOrFocus("bot-1")
+		sh.StandaloneWindows.OpenOrFocus("bot-2")
+		sh.StandaloneWindows.OpenOrFocus("bot-3")
+	}
+	drainUI()
+	if !sh.StandaloneWindows.HasOpen("bot-1") || !sh.StandaloneWindows.HasOpen("bot-2") || !sh.StandaloneWindows.HasOpen("bot-3") {
+		t.Fatalf("expected all 3 standalone windows open before remote deletes")
+	}
+
+	// 1. Remote SyncChanges SyncOpDelete for bot-2 -> MUST auto-close bot-2 standalone window and switch SelectedBotID!
+	sendSyncDelete.Store(true)
+	if _, err := app.SyncChanges(ctx); err != nil {
+		t.Fatalf("SyncChanges: %v", err)
+	}
+	drainUI()
+
+	winMu.Lock()
+	w1, w2, w3 := wins["Fairy"], wins["代码搭档"], wins["设计搭档"]
+	winMu.Unlock()
+	if sh.StandaloneWindows.HasOpen("bot-2") || w2 == nil || !w2.IsDestroyed() {
+		t.Fatalf("SyncOpDelete must auto-close bot-2 standalone window, hasOpen=%v destroyed=%v", sh.StandaloneWindows.HasOpen("bot-2"), w2 != nil && w2.IsDestroyed())
+	}
+	if !sh.StandaloneWindows.HasOpen("bot-1") || w1.IsDestroyed() || !sh.StandaloneWindows.HasOpen("bot-3") || w3.IsDestroyed() {
+		t.Fatalf("SyncOpDelete(bot-2) must leave bot-1 and bot-3 standalone windows intact")
+	}
+	if sel := app.SelectedBotID.Peek(); sel != "bot-1" {
+		t.Fatalf("SyncOpDelete of selected bot-2 must switch SelectedBotID to bot-1, got %q", sel)
+	}
+
+	// 2. Remote SSE UserEventBotUpdated{Deleted:true} for bot-3 -> MUST auto-close bot-3 standalone window!
+	app.StartRealtimeLoopIfReady()
+	select {
+	case <-sseReady:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for SSE stream connection")
+	}
+	sseEventCh <- "event: bot_updated\ndata: {\"event\":\"bot_updated\",\"data\":{\"bot_id\":\"bot-3\",\"deleted\":true}}\n\n"
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !sh.StandaloneWindows.HasOpen("bot-3") && w3.IsDestroyed() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	drainUI()
+	if sh.StandaloneWindows.HasOpen("bot-3") || !w3.IsDestroyed() {
+		t.Fatalf("SSE bot_updated(deleted=true) must auto-close bot-3 standalone window, hasOpen=%v destroyed=%v", sh.StandaloneWindows.HasOpen("bot-3"), w3.IsDestroyed())
+	}
+	if !sh.StandaloneWindows.HasOpen("bot-1") || w1.IsDestroyed() {
+		t.Fatalf("SSE delete(bot-3) must leave bot-1 standalone window open")
 	}
 }

@@ -27,6 +27,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	copy(sortedSections, boot.BotSections)
 	sortBotSections(sortedSections)
 
+	prevUserID := s.currentUserID()
 	s.setCachedUserID(boot.User.ID)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(boot.User)
@@ -39,22 +40,35 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 
 	selectedID := s.selectedBotID()
 	validSel := false
+	presentIDs := make(map[string]bool, len(sortedBots))
 	for _, b := range sortedBots {
+		presentIDs[b.ID] = true
 		if b.ID == selectedID {
 			validSel = true
-			break
 		}
 	}
-	if !validSel && len(sortedBots) > 0 {
-		selectedID = sortedBots[0].ID
+	if !validSel {
+		if len(sortedBots) > 0 {
+			selectedID = sortedBots[0].ID
+		} else {
+			selectedID = ""
+		}
 	}
 
+	var removedBotIDs []string
 	s.mu.Lock()
+	if prevUserID == boot.User.ID {
+		for _, prev := range s.cachedBots {
+			if !presentIDs[prev.ID] {
+				removedBotIDs = append(removedBotIDs, prev.ID)
+			}
+		}
+	}
+	s.deletedBots = make(map[string]bool)
+	s.deletedSections = make(map[string]bool)
 	s.cachedBots = append([]protocol.BotDTO(nil), sortedBots...)
 	s.cachedBotSections = append([]protocol.BotSectionDTO(nil), sortedSections...)
-	if selectedID != "" {
-		s.cachedSelectedBotID = selectedID
-	}
+	s.cachedSelectedBotID = selectedID
 	s.cachedOfflineMode = false
 	s.mu.Unlock()
 
@@ -64,13 +78,18 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		s.Models.Set(boot.Models)
 		s.BotSections.Set(sortedSections)
 		s.Bots.Set(sortedBots)
-		if selectedID != "" {
-			s.SelectedBotID.Set(selectedID)
+		s.SelectedBotID.Set(selectedID)
+		if selectedID == "" {
+			s.Messages.Set(nil)
 		}
 		s.GlobalMemory.Memories.Set(boot.GlobalMemories)
 		s.OfflineMode.Set(false)
 		s.emitTotalUnread(sortedBots)
 	})
+
+	for _, removedID := range removedBotIDs {
+		s.notifyBotDeleted(removedID)
+	}
 
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
 	if selectedID != "" {
@@ -143,22 +162,7 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 
 	case protocol.SyncEntityBot:
 		if evt.Op == protocol.SyncOpDelete {
-			if s.Store != nil {
-				_ = s.Store.DeleteBot(uid, evt.EntityID)
-			}
-			_, _ = s.deleteCachedBot(evt.EntityID)
-			s.dispatch(func() {
-				old := s.Bots.Peek()
-				next := make([]protocol.BotDTO, 0, len(old))
-				for _, b := range old {
-					if b.ID != evt.EntityID {
-						next = append(next, b)
-					}
-				}
-				s.Bots.Set(next)
-				s.emitTotalUnread(next)
-			})
-			s.notifyBotDeleted(evt.EntityID)
+			s.removeBotLocal(ctx, evt.EntityID)
 			return
 		}
 		var bot protocol.BotDTO
@@ -352,22 +356,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		var data protocol.BotUpdatedEventData
 		if json.Unmarshal(rawData, &data) == nil {
 			if data.Deleted {
-				if uid != "" && s.Store != nil {
-					_ = s.Store.DeleteBot(uid, data.BotID)
-				}
-				_, _ = s.deleteCachedBot(data.BotID)
-				s.dispatch(func() {
-					old := s.Bots.Peek()
-					next := make([]protocol.BotDTO, 0, len(old))
-					for _, b := range old {
-						if b.ID != data.BotID {
-							next = append(next, b)
-						}
-					}
-					s.Bots.Set(next)
-					s.emitTotalUnread(next)
-				})
-				s.notifyBotDeleted(data.BotID)
+				s.removeBotLocal(ctx, data.BotID)
 			} else if len(data.Bots) > 0 {
 				s.replaceBotsLocal(data.Bots)
 			} else if data.Bot != nil {

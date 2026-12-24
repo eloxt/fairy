@@ -756,9 +756,7 @@ func attachSidebarDragPointer(
 			if !ok {
 				return
 			}
-			go func() {
-				_, _ = sh.App.OrganizeBot(context.Background(), botID, req)
-			}()
+			_, _ = sh.App.EnqueueOrganizeBot(context.Background(), botID, req, nil)
 		case ui.PointerCancel:
 			pressed = false
 			if dragging {

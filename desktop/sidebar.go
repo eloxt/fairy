@@ -1214,11 +1214,9 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 	}
 	m.Item(pinLabel).OnClick(func() {
 		next := !b.IsPinned
-		go func() {
-			_, _ = sh.App.OrganizeBot(context.Background(), b.ID, protocol.OrganizeBotRequest{
-				IsPinned: &next,
-			})
-		}()
+		_, _ = sh.App.EnqueueOrganizeBot(context.Background(), b.ID, protocol.OrganizeBotRequest{
+			IsPinned: &next,
+		}, nil)
 	})
 
 	// 2. 标记为已读 (disabled when unread == 0; NEVER switches SelectedBotID)
@@ -1235,11 +1233,9 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 			secCopy := sec
 			sub.Item(secCopy.Name).Checked(curSecID == secCopy.ID).OnClick(func() {
 				targetID := secCopy.ID
-				go func() {
-					_, _ = sh.App.OrganizeBot(context.Background(), b.ID, protocol.OrganizeBotRequest{
-						SectionID: &targetID,
-					})
-				}()
+				_, _ = sh.App.EnqueueOrganizeBot(context.Background(), b.ID, protocol.OrganizeBotRequest{
+					SectionID: &targetID,
+				}, nil)
 			})
 		}
 		if curSecID != "" {
@@ -1248,11 +1244,9 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 			}
 			sub.Item("移出分组").OnClick(func() {
 				clearSec := true
-				go func() {
-					_, _ = sh.App.OrganizeBot(context.Background(), b.ID, protocol.OrganizeBotRequest{
-						ClearSection: &clearSec,
-					})
-				}()
+				_, _ = sh.App.EnqueueOrganizeBot(context.Background(), b.ID, protocol.OrganizeBotRequest{
+					ClearSection: &clearSec,
+				}, nil)
 			})
 		}
 		if len(sections) > 0 || curSecID != "" {

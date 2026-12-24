@@ -162,8 +162,11 @@ type AppState struct {
 	dispatchFn          func(func())
 	activeRuns          map[string]*ActiveRunStream // botID -> active run
 	botStates           map[string]*BotChatState    // botID -> shared per-bot timeline & memory signals
-	botUpdateSeq        map[string]uint64           // botID -> monotonic UpdateBot sequence (drops stale responses)
-	organizeSeq         uint64                      // monotonic OrganizeBot sequence (prevents stale rollback/overwrite)
+	botUpdateSeq        map[string]uint64           // botID -> single authoritative monotonic bot mutation sequence
+	organizeSeq         uint64                      // monotonic global OrganizeBot sequence
+	botMutQueue         *botMutationQueue           // single-user strictly FIFO serialized queue for UpdateBot + OrganizeBot
+	deletedBots         map[string]bool             // tombstones preventing stale SSE/in-flight responses/rollbacks from resurrecting deleted bots
+	deletedSections     map[string]bool             // tombstones preventing stale SSE/in-flight responses/rollbacks from resurrecting deleted sections or section_id refs
 	syncCancel          context.CancelFunc
 	syncUserID          string
 	syncGen             uint64
@@ -270,6 +273,9 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		activeRuns:           make(map[string]*ActiveRunStream),
 		botStates:            make(map[string]*BotChatState),
 		botUpdateSeq:         make(map[string]uint64),
+		botMutQueue:          &botMutationQueue{},
+		deletedBots:          make(map[string]bool),
+		deletedSections:      make(map[string]bool),
 		cachedBotMessages:    make(map[string][]protocol.MessageDTO),
 		bgCtx:                bgCtx,
 		bgCancel:             bgCancel,
@@ -818,9 +824,15 @@ func (s *AppState) isBotViewed(botID string) bool {
 }
 
 func (s *AppState) notifyBotDeleted(botID string) {
+	if botID == "" {
+		return
+	}
 	s.deleteBotState(botID)
-	if s.OnBotDeleted != nil {
-		s.dispatch(func() { s.OnBotDeleted(botID) })
+	s.mu.RLock()
+	cb := s.OnBotDeleted
+	s.mu.RUnlock()
+	if cb != nil {
+		s.dispatch(func() { cb(botID) })
 	}
 }
 
@@ -1405,7 +1417,33 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.cachedConflict = nil
 	s.botUpdateSeq = make(map[string]uint64)
 	s.organizeSeq = 0
+	s.deletedBots = make(map[string]bool)
+	s.deletedSections = make(map[string]bool)
+	var droppedTasks []*botMutationTask
+	if s.botMutQueue != nil && len(s.botMutQueue.tasks) > 0 {
+		droppedTasks = s.botMutQueue.tasks
+		s.botMutQueue.tasks = nil
+	}
 	s.mu.Unlock()
+	for _, t := range droppedTasks {
+		if t == nil {
+			continue
+		}
+		if t.onUpdate != nil {
+			t.onUpdate(t.botSeq, protocol.BotDTO{}, false, context.Canceled)
+		}
+		if t.updateCh != nil {
+			t.updateCh <- botUpdateResult{err: context.Canceled}
+			close(t.updateCh)
+		}
+		if t.onOrganize != nil {
+			t.onOrganize(t.orgSeq, protocol.OrganizeBotResponse{}, false, context.Canceled)
+		}
+		if t.orgCh != nil {
+			t.orgCh <- botOrganizeResult{err: context.Canceled}
+			close(t.orgCh)
+		}
+	}
 	s.dispatch(func() {
 		s.Gate.Set(gate)
 		s.CurrentUser.Set(nil)
@@ -1613,6 +1651,24 @@ func (s *AppState) findBot(botID string) *protocol.BotDTO {
 
 func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
 	b = normalizeBotDTO(b)
+	s.mu.RLock()
+	if s.deletedBots[b.ID] {
+		s.mu.RUnlock()
+		return
+	}
+	if b.SectionID != nil && s.deletedSections[*b.SectionID] {
+		b.SectionID = nil
+	}
+	for _, cur := range s.cachedBots {
+		if cur.ID == b.ID {
+			if !cur.UpdatedAt.IsZero() && !b.UpdatedAt.IsZero() && b.UpdatedAt.Before(cur.UpdatedAt) {
+				s.mu.RUnlock()
+				return
+			}
+			break
+		}
+	}
+	s.mu.RUnlock()
 	uid := b.UserID
 	if uid == "" {
 		uid = s.currentUserID()
@@ -1626,6 +1682,9 @@ func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
 		found := false
 		for i := range list {
 			if list[i].ID == b.ID {
+				if !list[i].UpdatedAt.IsZero() && !b.UpdatedAt.IsZero() && b.UpdatedAt.Before(list[i].UpdatedAt) {
+					return
+				}
 				list[i] = b
 				found = true
 				break
@@ -1641,9 +1700,20 @@ func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
 }
 
 func (s *AppState) replaceBotsLocal(bots []protocol.BotDTO) {
-	norm := make([]protocol.BotDTO, len(bots))
-	for i, b := range bots {
-		norm[i] = normalizeBotDTO(b)
+	s.mu.RLock()
+	sanitized := s.filterDeletedBotsLocked(bots)
+	cachedByID := make(map[string]protocol.BotDTO, len(s.cachedBots))
+	for _, cur := range s.cachedBots {
+		cachedByID[cur.ID] = cur
+	}
+	s.mu.RUnlock()
+	norm := make([]protocol.BotDTO, len(sanitized))
+	for i, b := range sanitized {
+		nb := normalizeBotDTO(b)
+		if cur, ok := cachedByID[nb.ID]; ok && !cur.UpdatedAt.IsZero() && !nb.UpdatedAt.IsZero() && nb.UpdatedAt.Before(cur.UpdatedAt) {
+			nb = cur
+		}
+		norm[i] = nb
 	}
 	sortBots(norm)
 	uid := s.currentUserID()
@@ -1652,12 +1722,31 @@ func (s *AppState) replaceBotsLocal(bots []protocol.BotDTO) {
 	}
 	s.setCachedBots(norm)
 	s.dispatch(func() {
-		s.Bots.Set(norm)
-		s.emitTotalUnread(norm)
+		curBots := s.Bots.Peek()
+		curByID := make(map[string]protocol.BotDTO, len(curBots))
+		for _, cur := range curBots {
+			curByID[cur.ID] = cur
+		}
+		merged := make([]protocol.BotDTO, len(norm))
+		for i, b := range norm {
+			if cur, ok := curByID[b.ID]; ok && !cur.UpdatedAt.IsZero() && !b.UpdatedAt.IsZero() && b.UpdatedAt.Before(cur.UpdatedAt) {
+				b = cur
+			}
+			merged[i] = b
+		}
+		sortBots(merged)
+		s.Bots.Set(merged)
+		s.emitTotalUnread(merged)
 	})
 }
 
 func (s *AppState) upsertBotSectionLocal(sec protocol.BotSectionDTO) {
+	s.mu.RLock()
+	if s.deletedSections[sec.ID] {
+		s.mu.RUnlock()
+		return
+	}
+	s.mu.RUnlock()
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
 		_ = s.Store.UpsertBotSection(uid, sec)
@@ -1682,7 +1771,14 @@ func (s *AppState) upsertBotSectionLocal(sec protocol.BotSectionDTO) {
 }
 
 func (s *AppState) replaceBotSectionsLocal(sections []protocol.BotSectionDTO) {
-	cp := append([]protocol.BotSectionDTO(nil), sections...)
+	s.mu.RLock()
+	cp := make([]protocol.BotSectionDTO, 0, len(sections))
+	for _, sec := range sections {
+		if !s.deletedSections[sec.ID] {
+			cp = append(cp, sec)
+		}
+	}
+	s.mu.RUnlock()
 	sortBotSections(cp)
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
@@ -1695,6 +1791,22 @@ func (s *AppState) replaceBotSectionsLocal(sections []protocol.BotSectionDTO) {
 }
 
 func (s *AppState) removeBotSectionLocal(sectionID string) {
+	if sectionID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.deletedSections == nil {
+		s.deletedSections = make(map[string]bool)
+	}
+	s.deletedSections[sectionID] = true
+	if s.botMutQueue != nil {
+		for _, pending := range s.botMutQueue.tasks {
+			if pending != nil && pending.kind == botMutOrganize && pending.hasSnap {
+				pending.snapshot = s.filterDeletedBotsLocked(pending.snapshot)
+			}
+		}
+	}
+	s.mu.Unlock()
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
 		_ = s.Store.DeleteBotSection(uid, sectionID)
@@ -1745,6 +1857,9 @@ func (s *AppState) CreateBotSection(ctx context.Context, name string) (protocol.
 	if err != nil {
 		return protocol.BotSectionDTO{}, err
 	}
+	s.mu.Lock()
+	delete(s.deletedSections, sec.ID)
+	s.mu.Unlock()
 	s.upsertBotSectionLocal(sec)
 	return sec, nil
 }
@@ -1805,71 +1920,46 @@ func (s *AppState) MarkBotRead(ctx context.Context, botID string) (protocol.BotD
 	return updated, nil
 }
 
-// OrganizeBot optimistically updates the local bot ordering/pin/section state in memory ONLY
-// (never polluting SQLite prior to server confirmation) and persists via /v1/bots/{id}/organize.
-// Uses thread-safe cachedBots snapshots + monotonic organizeSeq so async dispatchers never race
-// and offline/5xx failures cleanly roll back while remaining retryable.
-func (s *AppState) OrganizeBot(ctx context.Context, botID string, req protocol.OrganizeBotRequest) (protocol.OrganizeBotResponse, error) {
-	if s.isOffline() {
-		err := errors.New("当前处于离线只读模式")
-		s.toast("整理未保存", err.Error(), "error")
-		return protocol.OrganizeBotResponse{}, err
-	}
-
-	s.mu.Lock()
-	s.organizeSeq++
-	seq := s.organizeSeq
-	snapshot := append([]protocol.BotDTO(nil), s.cachedBots...)
-	hasSnapshot := len(snapshot) > 0
-	var optimistic []protocol.BotDTO
-	if hasSnapshot {
-		optimistic = applyOptimisticOrganize(snapshot, botID, req)
-		s.cachedBots = append([]protocol.BotDTO(nil), optimistic...)
-	}
-	s.mu.Unlock()
-
-	if hasSnapshot {
-		uiOpt := append([]protocol.BotDTO(nil), optimistic...)
-		s.dispatch(func() {
-			s.Bots.Set(uiOpt)
-		})
-	}
-
-	resp, err := s.Client.OrganizeBot(ctx, botID, req)
-	if err != nil {
-		shouldRollback := false
-		if hasSnapshot {
-			s.mu.Lock()
-			if s.organizeSeq == seq {
-				s.cachedBots = append([]protocol.BotDTO(nil), snapshot...)
-				shouldRollback = true
-			}
-			s.mu.Unlock()
-		}
-		if shouldRollback {
-			uiSnap := append([]protocol.BotDTO(nil), snapshot...)
-			s.dispatch(func() {
-				s.Bots.Set(uiSnap)
-			})
-		}
-		s.toast("整理未保存", "请稍后重试："+err.Error(), "error")
-		return protocol.OrganizeBotResponse{}, err
-	}
-
+// IsLatestOrganize reports whether seq is still the latest authoritative OrganizeBot sequence.
+func (s *AppState) IsLatestOrganize(seq uint64) bool {
 	s.mu.RLock()
-	latest := s.organizeSeq
+	latest := s.organizeSeq == seq
 	s.mu.RUnlock()
-	if seq != latest {
-		// Stale out-of-order response: discard without overwriting newer state or SQLite.
-		return resp, nil
-	}
+	return latest
+}
 
-	if len(resp.Bots) > 0 {
-		s.replaceBotsLocal(resp.Bots)
-	} else if resp.Bot.ID != "" {
-		s.upsertBotLocal(resp.Bot)
+// EnqueueOrganizeBot synchronously applies an in-memory-only optimistic organize preview
+// (never writing SQLite prior to server confirmation) and appends POST /v1/bots/{id}/organize
+// onto the single-user strictly FIFO botMutationQueue (shared with EnqueueUpdateBot so rapid
+// drag-reorder, sidebar context-menu pin/move, and Inspector PATCHes never overlap or reorder).
+// Fails fast in offline mode without mutating state or SQLite.
+func (s *AppState) EnqueueOrganizeBot(
+	ctx context.Context,
+	botID string,
+	req protocol.OrganizeBotRequest,
+	onDone func(seq uint64, resp protocol.OrganizeBotResponse, latest bool, err error),
+) (uint64, error) {
+	seq, _, err := s.enqueueBotOrganize(ctx, botID, req, false, onDone)
+	return seq, err
+}
+
+// OrganizeBot enqueues POST /v1/bots/{id}/organize onto the single-user strict FIFO queue
+// and waits for completion (or ctx cancellation). On HTTP failure, cleanly rolls back the
+// optimistic in-memory state without polluting SQLite and remains retryable.
+func (s *AppState) OrganizeBot(ctx context.Context, botID string, req protocol.OrganizeBotRequest) (protocol.OrganizeBotResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return resp, nil
+	_, doneCh, err := s.enqueueBotOrganize(ctx, botID, req, true, nil)
+	if err != nil {
+		return protocol.OrganizeBotResponse{}, err
+	}
+	select {
+	case res := <-doneCh:
+		return res.resp, res.err
+	case <-ctx.Done():
+		return protocol.OrganizeBotResponse{}, ctx.Err()
+	}
 }
 
 func applyOptimisticOrganize(bots []protocol.BotDTO, botID string, req protocol.OrganizeBotRequest) []protocol.BotDTO {
@@ -1977,39 +2067,561 @@ func (s *AppState) CreateBot(ctx context.Context, req protocol.CreateBotRequest)
 	if err != nil {
 		return protocol.BotDTO{}, err
 	}
+	s.mu.Lock()
+	delete(s.deletedBots, bot.ID)
+	s.mu.Unlock()
 	s.upsertBotLocal(bot)
 	_ = s.SelectBot(ctx, bot.ID)
 	return bot, nil
 }
 
-func (s *AppState) UpdateBot(ctx context.Context, botID string, req protocol.UpdateBotRequest) (protocol.BotDTO, error) {
+type botMutationKind uint8
+
+const (
+	botMutUpdate botMutationKind = iota
+	botMutOrganize
+)
+
+type botUpdateResult struct {
+	bot    protocol.BotDTO
+	latest bool
+	err    error
+}
+
+type botOrganizeResult struct {
+	resp   protocol.OrganizeBotResponse
+	latest bool
+	err    error
+}
+
+type botMutationTask struct {
+	kind       botMutationKind
+	ctx        context.Context
+	botID      string
+	botSeq     uint64
+	orgSeq     uint64
+	updateReq  protocol.UpdateBotRequest
+	orgReq     protocol.OrganizeBotRequest
+	snapshot   []protocol.BotDTO
+	hasSnap    bool
+	updateCh   chan botUpdateResult
+	orgCh      chan botOrganizeResult
+	onUpdate   func(seq uint64, saved protocol.BotDTO, latest bool, err error)
+	onOrganize func(seq uint64, resp protocol.OrganizeBotResponse, latest bool, err error)
+}
+
+type botMutationQueue struct {
+	tasks   []*botMutationTask
+	running bool
+}
+
+// IsLatestBotUpdate reports whether seq is still the latest authoritative bot mutation sequence for botID.
+func (s *AppState) IsLatestBotUpdate(botID string, seq uint64) bool {
+	s.mu.RLock()
+	latest := s.botUpdateSeq[botID] == seq
+	s.mu.RUnlock()
+	return latest
+}
+
+// EnqueueUpdateBot synchronously appends a bot PATCH to the single-user strictly FIFO serialized
+// botMutationQueue (shared with EnqueueOrganizeBot) under a single authoritative monotonic sequence
+// number and executes queued mutations strictly one-by-one.
+func (s *AppState) EnqueueUpdateBot(
+	ctx context.Context,
+	botID string,
+	req protocol.UpdateBotRequest,
+	onDone func(seq uint64, saved protocol.BotDTO, latest bool, err error),
+) uint64 {
+	seq, _ := s.enqueueBotUpdate(ctx, botID, req, false, onDone)
+	return seq
+}
+
+func (s *AppState) enqueueBotUpdate(
+	ctx context.Context,
+	botID string,
+	req protocol.UpdateBotRequest,
+	wantChan bool,
+	onDone func(seq uint64, saved protocol.BotDTO, latest bool, err error),
+) (uint64, <-chan botUpdateResult) {
+	var doneCh chan botUpdateResult
+	if wantChan {
+		doneCh = make(chan botUpdateResult, 1)
+	}
 	s.mu.Lock()
 	if s.botUpdateSeq == nil {
 		s.botUpdateSeq = make(map[string]uint64)
 	}
+	if s.botMutQueue == nil {
+		s.botMutQueue = &botMutationQueue{}
+	}
 	s.botUpdateSeq[botID]++
 	seq := s.botUpdateSeq[botID]
+	task := &botMutationTask{
+		kind:      botMutUpdate,
+		ctx:       ctx,
+		botID:     botID,
+		botSeq:    seq,
+		updateReq: req,
+		updateCh:  doneCh,
+		onUpdate:  onDone,
+	}
+	q := s.botMutQueue
+	q.tasks = append(q.tasks, task)
+	startWorker := !q.running
+	if startWorker {
+		q.running = true
+	}
 	s.mu.Unlock()
 
-	bot, err := s.Client.UpdateBot(ctx, botID, req)
-	if err != nil {
-		return protocol.BotDTO{}, err
+	if startWorker {
+		go s.drainBotMutationQueue(q)
 	}
-	s.mu.RLock()
-	latest := s.botUpdateSeq[botID]
-	s.mu.RUnlock()
-	if seq != latest {
-		// Stale out-of-order response: discard without overwriting newer state or SQLite.
-		return bot, nil
-	}
-	s.upsertBotLocal(bot)
-	return bot, nil
+	return seq, doneCh
 }
 
-func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
-	if err := s.Client.DeleteBot(ctx, botID); err != nil {
-		return err
+func (s *AppState) enqueueBotOrganize(
+	ctx context.Context,
+	botID string,
+	req protocol.OrganizeBotRequest,
+	wantChan bool,
+	onDone func(seq uint64, resp protocol.OrganizeBotResponse, latest bool, err error),
+) (uint64, <-chan botOrganizeResult, error) {
+	if s.isOffline() {
+		err := errors.New("当前处于离线只读模式")
+		s.toast("整理未保存", err.Error(), "error")
+		if onDone != nil {
+			onDone(0, protocol.OrganizeBotResponse{}, true, err)
+		}
+		return 0, nil, err
 	}
+
+	var doneCh chan botOrganizeResult
+	if wantChan {
+		doneCh = make(chan botOrganizeResult, 1)
+	}
+
+	s.mu.Lock()
+	if s.botUpdateSeq == nil {
+		s.botUpdateSeq = make(map[string]uint64)
+	}
+	if s.botMutQueue == nil {
+		s.botMutQueue = &botMutationQueue{}
+	}
+	s.organizeSeq++
+	orgSeq := s.organizeSeq
+	s.botUpdateSeq[botID]++
+	botSeq := s.botUpdateSeq[botID]
+
+	snapshot := append([]protocol.BotDTO(nil), s.cachedBots...)
+	hasSnap := len(snapshot) > 0
+	var optimistic []protocol.BotDTO
+	if hasSnap {
+		optimistic = applyOptimisticOrganize(snapshot, botID, req)
+		s.cachedBots = append([]protocol.BotDTO(nil), optimistic...)
+	}
+
+	task := &botMutationTask{
+		kind:       botMutOrganize,
+		ctx:        ctx,
+		botID:      botID,
+		botSeq:     botSeq,
+		orgSeq:     orgSeq,
+		orgReq:     req,
+		snapshot:   snapshot,
+		hasSnap:    hasSnap,
+		orgCh:      doneCh,
+		onOrganize: onDone,
+	}
+	q := s.botMutQueue
+	q.tasks = append(q.tasks, task)
+	startWorker := !q.running
+	if startWorker {
+		q.running = true
+	}
+	s.mu.Unlock()
+
+	if hasSnap {
+		uiOpt := append([]protocol.BotDTO(nil), optimistic...)
+		s.dispatch(func() {
+			s.Bots.Set(uiOpt)
+		})
+	}
+
+	if startWorker {
+		go s.drainBotMutationQueue(q)
+	}
+	return orgSeq, doneCh, nil
+}
+
+func (s *AppState) drainBotMutationQueue(q *botMutationQueue) {
+	for {
+		s.mu.Lock()
+		if len(q.tasks) == 0 {
+			q.running = false
+			s.mu.Unlock()
+			return
+		}
+		task := q.tasks[0]
+		q.tasks[0] = nil
+		q.tasks = q.tasks[1:]
+		bgCtx := s.bgCtx
+		s.mu.Unlock()
+
+		reqCtx := task.ctx
+		var (
+			cancel context.CancelFunc
+			stop   func() bool
+		)
+		if reqCtx == nil {
+			reqCtx = bgCtx
+		}
+		if reqCtx == nil {
+			reqCtx = context.Background()
+		}
+		if bgCtx != nil && reqCtx != bgCtx {
+			if bgCtx.Err() != nil {
+				reqCtx = bgCtx
+			} else {
+				reqCtx, cancel = context.WithCancel(reqCtx)
+				stop = context.AfterFunc(bgCtx, cancel)
+			}
+		}
+
+		switch task.kind {
+		case botMutUpdate:
+			s.executeBotUpdateTask(reqCtx, q, task)
+		case botMutOrganize:
+			s.executeBotOrganizeTask(reqCtx, q, task)
+		}
+
+		if stop != nil {
+			stop()
+		}
+		if cancel != nil {
+			cancel()
+		}
+	}
+}
+
+func (s *AppState) executeBotUpdateTask(reqCtx context.Context, q *botMutationQueue, task *botMutationTask) {
+	var (
+		bot protocol.BotDTO
+		err error
+	)
+	if reqCtx.Err() != nil {
+		err = reqCtx.Err()
+	} else {
+		bot, err = s.Client.UpdateBot(reqCtx, task.botID, task.updateReq)
+	}
+
+	s.mu.RLock()
+	latest := task.botSeq == s.botUpdateSeq[task.botID]
+	deleted := s.deletedBots[task.botID]
+	s.mu.RUnlock()
+
+	if err == nil && !deleted {
+		bot = normalizeBotDTO(bot)
+		if latest {
+			s.upsertCachedBot(bot)
+			s.dispatch(func() {
+				list := append([]protocol.BotDTO(nil), s.Bots.Peek()...)
+				found := false
+				for i := range list {
+					if list[i].ID == bot.ID {
+						list[i] = bot
+						found = true
+						break
+					}
+				}
+				if !found {
+					list = append(list, bot)
+				}
+				sortBots(list)
+				s.Bots.Set(list)
+				s.emitTotalUnread(list)
+			})
+		} else {
+			// A newer OrganizeBot is queued behind us; patch its fallback snapshot so a rollback
+			// on that later OrganizeBot never loses our server-confirmed bot fields.
+			s.mu.Lock()
+			for _, pending := range q.tasks {
+				if pending.kind == botMutOrganize && pending.hasSnap {
+					updatedSnap := append([]protocol.BotDTO(nil), pending.snapshot...)
+					for i := range updatedSnap {
+						if updatedSnap[i].ID == bot.ID {
+							updatedSnap[i] = bot
+							sortBots(updatedSnap)
+							pending.snapshot = updatedSnap
+							break
+						}
+					}
+					break
+				}
+			}
+			s.mu.Unlock()
+		}
+	}
+	if task.onUpdate != nil {
+		task.onUpdate(task.botSeq, bot, latest, err)
+	}
+	if err == nil && !deleted {
+		// Persist to SQLite after queueing UI callbacks so observers waiting on SQLite
+		// persistence are guaranteed that UI updates & onDone callbacks are already queued.
+		uid := bot.UserID
+		if uid == "" {
+			uid = s.currentUserID()
+		}
+		if uid != "" && s.Store != nil {
+			_ = s.Store.UpsertBot(uid, bot)
+		}
+	}
+	if task.updateCh != nil {
+		task.updateCh <- botUpdateResult{bot: bot, latest: latest, err: err}
+		close(task.updateCh)
+	}
+}
+
+func (s *AppState) filterDeletedBotsLocked(bots []protocol.BotDTO) []protocol.BotDTO {
+	if (len(s.deletedBots) == 0 && len(s.deletedSections) == 0) || len(bots) == 0 {
+		return append([]protocol.BotDTO(nil), bots...)
+	}
+	out := make([]protocol.BotDTO, 0, len(bots))
+	for _, b := range bots {
+		if s.deletedBots[b.ID] {
+			continue
+		}
+		if b.SectionID != nil && s.deletedSections[*b.SectionID] {
+			b.SectionID = nil
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+func (s *AppState) executeBotOrganizeTask(reqCtx context.Context, q *botMutationQueue, task *botMutationTask) {
+	var (
+		resp protocol.OrganizeBotResponse
+		err  error
+	)
+	if reqCtx.Err() != nil {
+		err = reqCtx.Err()
+	} else {
+		resp, err = s.Client.OrganizeBot(reqCtx, task.botID, task.orgReq)
+	}
+
+	if err != nil {
+		var rollbackSnap []protocol.BotDTO
+		shouldRollback := false
+		s.mu.Lock()
+		latestOrg := task.orgSeq == s.organizeSeq
+		latestBot := task.botSeq == s.botUpdateSeq[task.botID]
+		latest := latestOrg && latestBot
+		if task.hasSnap {
+			cleanSnap := s.filterDeletedBotsLocked(task.snapshot)
+			if latestOrg {
+				// Roll back whenever no newer OrganizeBot superseded this optimistic layout
+				// (even if a botMutUpdate is queued behind us, since UpdateBot carries no organize snapshot).
+				s.cachedBots = append([]protocol.BotDTO(nil), cleanSnap...)
+				rollbackSnap = cleanSnap
+				shouldRollback = true
+			} else {
+				// Propagate our pre-op confirmed snapshot to the next pending OrganizeBot task
+				// so chained failures roll back cleanly to the last server-confirmed state.
+				for _, pending := range q.tasks {
+					if pending.kind == botMutOrganize {
+						pending.snapshot = append([]protocol.BotDTO(nil), cleanSnap...)
+						pending.hasSnap = true
+						break
+					}
+				}
+			}
+		}
+		s.mu.Unlock()
+
+		if shouldRollback {
+			uiSnap := append([]protocol.BotDTO(nil), rollbackSnap...)
+			s.dispatch(func() {
+				s.Bots.Set(uiSnap)
+			})
+		}
+		s.toast("整理未保存", "请稍后重试："+err.Error(), "error")
+		if task.onOrganize != nil {
+			task.onOrganize(task.orgSeq, protocol.OrganizeBotResponse{}, latest, err)
+		}
+		if task.orgCh != nil {
+			task.orgCh <- botOrganizeResult{latest: latest, err: err}
+			close(task.orgCh)
+		}
+		return
+	}
+
+	var normBots []protocol.BotDTO
+	if len(resp.Bots) > 0 {
+		normBots = make([]protocol.BotDTO, len(resp.Bots))
+		for i, b := range resp.Bots {
+			normBots[i] = normalizeBotDTO(b)
+		}
+		sortBots(normBots)
+		resp.Bots = normBots
+	}
+	if resp.Bot.ID != "" {
+		resp.Bot = normalizeBotDTO(resp.Bot)
+	}
+
+	s.mu.Lock()
+	latestOrg := task.orgSeq == s.organizeSeq
+	latestBot := task.botSeq == s.botUpdateSeq[task.botID]
+	latest := latestOrg && latestBot
+	cleanNormBots := s.filterDeletedBotsLocked(normBots)
+	botDeleted := resp.Bot.ID != "" && s.deletedBots[resp.Bot.ID]
+	if !latestOrg {
+		// Propagate server-confirmed state to the next queued OrganizeBot's rollback snapshot.
+		var confirmed []protocol.BotDTO
+		if len(cleanNormBots) > 0 {
+			confirmed = cleanNormBots
+		} else if resp.Bot.ID != "" && !botDeleted && task.hasSnap {
+			confirmed = s.filterDeletedBotsLocked(task.snapshot)
+			found := false
+			for i := range confirmed {
+				if confirmed[i].ID == resp.Bot.ID {
+					confirmed[i] = resp.Bot
+					found = true
+					break
+				}
+			}
+			if !found {
+				confirmed = append(confirmed, resp.Bot)
+			}
+			sortBots(confirmed)
+		}
+		if len(confirmed) > 0 {
+			for _, pending := range q.tasks {
+				if pending.kind == botMutOrganize {
+					pending.snapshot = append([]protocol.BotDTO(nil), confirmed...)
+					pending.hasSnap = true
+					break
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if latestOrg {
+		if len(cleanNormBots) > 0 {
+			s.setCachedBots(cleanNormBots)
+			uiBots := append([]protocol.BotDTO(nil), cleanNormBots...)
+			preservePreview := !latestBot
+			targetID := task.botID
+			s.dispatch(func() {
+				if preservePreview {
+					// A newer UpdateBot for targetID is queued behind us; preserve its local preview
+					// name/icon/color while applying server-confirmed organization fields to avoid flicker.
+					cur := s.Bots.Peek()
+					for _, prev := range cur {
+						if prev.ID == targetID {
+							for i := range uiBots {
+								if uiBots[i].ID == targetID {
+									uiBots[i].Name = prev.Name
+									uiBots[i].AvatarIcon = prev.AvatarIcon
+									uiBots[i].AvatarColor = prev.AvatarColor
+									break
+								}
+							}
+							break
+						}
+					}
+				}
+				s.Bots.Set(uiBots)
+				s.emitTotalUnread(uiBots)
+			})
+		} else if resp.Bot.ID != "" && !botDeleted {
+			bot := resp.Bot
+			s.upsertCachedBot(bot)
+			preservePreview := !latestBot
+			s.dispatch(func() {
+				list := append([]protocol.BotDTO(nil), s.Bots.Peek()...)
+				found := false
+				for i := range list {
+					if list[i].ID == bot.ID {
+						merged := bot
+						if preservePreview {
+							merged.Name = list[i].Name
+							merged.AvatarIcon = list[i].AvatarIcon
+							merged.AvatarColor = list[i].AvatarColor
+						}
+						list[i] = merged
+						found = true
+						break
+					}
+				}
+				if !found {
+					list = append(list, bot)
+				}
+				sortBots(list)
+				s.Bots.Set(list)
+				s.emitTotalUnread(list)
+			})
+		}
+	}
+
+	if task.onOrganize != nil {
+		task.onOrganize(task.orgSeq, resp, latest, nil)
+	}
+
+	// Persist to SQLite AFTER queueing UI updates & callbacks (same guarantee as UpdateBot).
+	uid := s.currentUserID()
+	if uid != "" && s.Store != nil {
+		if len(cleanNormBots) > 0 {
+			_ = s.Store.ReplaceBots(uid, cleanNormBots)
+		} else if resp.Bot.ID != "" && !botDeleted {
+			_ = s.Store.UpsertBot(uid, resp.Bot)
+		}
+	}
+
+	if task.orgCh != nil {
+		task.orgCh <- botOrganizeResult{resp: resp, latest: latest, err: nil}
+		close(task.orgCh)
+	}
+}
+
+func (s *AppState) UpdateBot(ctx context.Context, botID string, req protocol.UpdateBotRequest) (protocol.BotDTO, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, doneCh := s.enqueueBotUpdate(ctx, botID, req, true, nil)
+	select {
+	case res := <-doneCh:
+		return res.bot, res.err
+	case <-ctx.Done():
+		return protocol.BotDTO{}, ctx.Err()
+	}
+}
+
+func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
+	if botID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.deletedBots == nil {
+		s.deletedBots = make(map[string]bool)
+	}
+	s.deletedBots[botID] = true
+	if s.botMutQueue != nil {
+		for _, pending := range s.botMutQueue.tasks {
+			if pending != nil && pending.kind == botMutOrganize && pending.hasSnap {
+				pending.snapshot = s.filterDeletedBotsLocked(pending.snapshot)
+			}
+		}
+	}
+	var activeCancel context.CancelFunc
+	if r := s.activeRuns[botID]; r != nil {
+		activeCancel = r.Cancel
+	}
+	s.mu.Unlock()
+	if activeCancel != nil {
+		activeCancel()
+	}
+
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
 		_ = s.Store.DeleteBot(uid, botID)
@@ -2034,6 +2646,13 @@ func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
 		_ = s.SelectBot(ctx, nextID)
 	}
 	s.notifyBotDeleted(botID)
+}
+
+func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
+	if err := s.Client.DeleteBot(ctx, botID); err != nil {
+		return err
+	}
+	s.removeBotLocal(ctx, botID)
 	return nil
 }
 

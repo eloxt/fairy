@@ -834,7 +834,7 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 			return
 		}
 		if !on && sh.App.MemoryConflict.Peek() != nil {
-			sh.App.MemoryConflict.Set(nil)
+			sh.App.SetMemoryConflict(nil)
 		}
 	})
 

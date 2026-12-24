@@ -308,7 +308,7 @@ func renderBlockedGateView(sh *ShellUI, gate model.AuthGate) {
 			})
 			primaryActionBtn(sh, "返回登录", nil, func() {
 				sh.App.AuthError.Set("")
-				sh.App.Gate.Set(model.GateLogin)
+				sh.App.SetGate(model.GateLogin)
 			}).Style(s.MarginTop(6), s.Padding(7, 20))
 		})
 	})
