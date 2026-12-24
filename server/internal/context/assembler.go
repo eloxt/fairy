@@ -512,6 +512,102 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}, nil
 }
 
+// AssembleScheduledInput configures context assembly for a proactive scheduled routine turn.
+type AssembleScheduledInput struct {
+	UserID       string
+	Bot          store.Bot
+	Model        store.Model
+	Title        string
+	Instruction  string
+	Timezone     string
+	ScheduledFor time.Time
+	Now          time.Time
+}
+
+// AssembleScheduled builds a Prompt-Cache-friendly context window for a scheduled run without persisting any fake user message.
+func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledInput) (AssembleOutput, error) {
+	now := a.now(in.Now)
+
+	hotTier := protocol.MemoryTierHot
+	globalHot, err := a.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:   in.UserID,
+		Scope:    protocol.MemoryScopeGlobal,
+		Tier:     &hotTier,
+		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		Now:      now,
+	})
+	if err != nil {
+		return AssembleOutput{}, fmt.Errorf("load global hot memories: %w", err)
+	}
+	botIDCopy := in.Bot.ID
+	botHot, err := a.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:   in.UserID,
+		Scope:    protocol.MemoryScopeBot,
+		BotID:    &botIDCopy,
+		Tier:     &hotTier,
+		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		Now:      now,
+	})
+	if err != nil {
+		return AssembleOutput{}, fmt.Errorf("load bot hot memories: %w", err)
+	}
+	sysPrefix := BuildSystemPrefix(in.Bot, now, globalHot, botHot)
+
+	var (
+		segID       string
+		recentChats []llm.ChatMessage
+	)
+	if openSeg, segErr := a.store.GetOpenTopicSegment(ctx, in.UserID, in.Bot.ID); segErr == nil && openSeg != nil {
+		segID = openSeg.ID
+		if recentMsgs, mErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, openSeg.ID, 8); mErr == nil && len(recentMsgs) > 0 {
+			for _, m := range recentMsgs {
+				if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+					continue
+				}
+				content := strings.TrimSpace(m.Content)
+				if content == "" {
+					continue
+				}
+				role := llm.RoleUser
+				if m.Role == protocol.MessageRoleAssistant {
+					role = llm.RoleAssistant
+				}
+				recentChats = append(recentChats, llm.ChatMessage{
+					Role:    role,
+					Content: truncateToTokens(content, 800),
+				})
+			}
+		}
+	}
+
+	localTimeStr := in.ScheduledFor.UTC().Format(time.RFC3339)
+	if tz := strings.TrimSpace(in.Timezone); tz != "" {
+		if loc, lErr := time.LoadLocation(tz); lErr == nil {
+			localTimeStr = in.ScheduledFor.In(loc).Format("2006-01-02 15:04") + " (" + tz + ")"
+		}
+	}
+
+	triggerPrompt := fmt.Sprintf(
+		"[Scheduled Routine Trigger]\nTitle: %s\nScheduled Time: %s\nInstruction: %s\n\nPlease execute this scheduled reminder/briefing now and write a clear, helpful message directly to the user. Read-only external tools may be used automatically; any external write action must go through tool calling so the user receives a confirmation card.",
+		strings.TrimSpace(in.Title),
+		localTimeStr,
+		strings.TrimSpace(in.Instruction),
+	)
+
+	messages := make([]llm.ChatMessage, 0, len(recentChats)+1)
+	messages = append(messages, recentChats...)
+	messages = append(messages, llm.ChatMessage{
+		Role:    llm.RoleUser,
+		Content: triggerPrompt,
+	})
+
+	return AssembleOutput{
+		SystemPrefix: sysPrefix,
+		Messages:     messages,
+		SegmentID:    segID,
+	}, nil
+}
+
 type recallBlockEntry struct {
 	text   string
 	tokens int

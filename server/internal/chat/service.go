@@ -405,7 +405,7 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false)
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false, ClientTimezoneFromContext(ctx))
 
 	return protocol.SendMessageResponse{
 		UserMessage:      userDTO,
@@ -559,7 +559,7 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true)
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true, ClientTimezoneFromContext(ctx))
 
 	return protocol.SendMessageResponse{
 		UserMessage:      s.enrichMessageDTO(ctx, userMsg),
@@ -815,7 +815,7 @@ func (s *Service) releaseSingleFlight(ctx context.Context, userID, botID, runID 
 	}
 }
 
-func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool) {
+func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool, clientTZ string) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	rs := newRunState(runID, bot.UserID, bot.ID, assistantMsg.ID, cancel)
 
@@ -835,7 +835,7 @@ func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Mess
 		}, completedRunRetainTTL)
 	}
 
-	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry)
+	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry, clientTZ)
 }
 
 func (s *Service) pruneExpiredRunsLocked() {
@@ -850,7 +850,7 @@ func (s *Service) pruneExpiredRunsLocked() {
 	}
 }
 
-func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool) {
+func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool, clientTZ string) {
 	bgCtx := context.Background()
 	var releaseOnce sync.Once
 	releaseLock := func(finalStatus protocol.MessageStatus, emptyCanceled bool) {
@@ -962,6 +962,10 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	// Step 3: Run stateless Agent TurnExecutor (MaxSteps=8).
 	usageHook := s.makeUsageHook()
 
+	var meta map[string]any
+	if strings.TrimSpace(clientTZ) != "" {
+		meta = map[string]any{"timezone": strings.TrimSpace(clientTZ)}
+	}
 	var deferredErrPayload *protocol.SSEErrorPayload
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
@@ -972,6 +976,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			UserMessageID:      userMsg.ID,
 			AssistantMessageID: assistantMsg.ID,
 			Model:              model,
+			Metadata:           meta,
 		},
 		SystemPrefix: asmOut.SystemPrefix,
 		Messages:     asmOut.Messages,
@@ -1025,11 +1030,15 @@ func (s *Service) makeUsageHook() agent.UsageHook {
 		bID := execCtx.BotID
 		mID := execCtx.AssistantMessageID
 		modID := execCtx.Model.ID
+		callType := protocol.CallTypeChatMain
+		if execCtx.IsScheduled {
+			callType = protocol.CallTypeScheduledRun
+		}
 		entry, err := s.usageSvc.RecordUsage(uCtx, usage.RecordInput{
 			UserID:           execCtx.UserID,
 			BotID:            &bID,
 			MessageID:        &mID,
-			CallType:         protocol.CallTypeChatMain,
+			CallType:         callType,
 			ModelID:          &modID,
 			Provider:         string(execCtx.Model.Provider),
 			ModelName:        execCtx.Model.DisplayName,

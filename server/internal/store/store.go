@@ -459,4 +459,20 @@ type Store interface {
 	CancelToolApproval(ctx context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error)
 	CompleteToolApproval(ctx context.Context, userID, approvalID string, status protocol.ToolApprovalStatus, resultSummary, errMsg string, now time.Time) (ToolApproval, error)
 	ExpirePendingToolApprovals(ctx context.Context, now time.Time, limit int) ([]ToolApproval, error)
+
+	// V2.3: Proactive schedules & idempotent schedule runs
+	AcquireUserScheduleLock(ctx context.Context, userID string) error
+	CreateSchedule(ctx context.Context, sc Schedule) (Schedule, error)
+	GetScheduleByID(ctx context.Context, userID, scheduleID string) (Schedule, error)
+	GetScheduleByIDInternal(ctx context.Context, scheduleID string) (Schedule, error)
+	ListSchedules(ctx context.Context, filter ScheduleFilter) ([]Schedule, error)
+	CountActiveSchedules(ctx context.Context, userID string) (int, error)
+	UpdateSchedule(ctx context.Context, sc Schedule) (Schedule, error)
+	DeleteSchedule(ctx context.Context, userID, scheduleID string) (Schedule, error)
+	ListDueSchedules(ctx context.Context, now time.Time, limit int) ([]Schedule, error)
+	TryCreateScheduleRun(ctx context.Context, run ScheduleRun) (ScheduleRun, bool, error)
+	ClaimDueScheduleRun(ctx context.Context, now time.Time) (*ScheduleRun, error)
+	RequeueScheduleRun(ctx context.Context, runID string, retryAfter time.Time, backoffAttempts int, errMsg string) (ScheduleRun, error)
+	CompleteScheduleRun(ctx context.Context, runID string, status protocol.ScheduleRunStatus, assistantMsgID *string, approvalID *string, errMsg string, finishedAt time.Time) (ScheduleRun, error)
+	ListScheduleRuns(ctx context.Context, scheduleID string, limit int) ([]ScheduleRun, error)
 }

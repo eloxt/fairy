@@ -21,6 +21,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/modelcatalog"
 	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/server/internal/scheduler"
 	"github.com/eloxt/fairy/server/internal/store"
 	syncsvc "github.com/eloxt/fairy/server/internal/sync"
 	"github.com/eloxt/fairy/server/internal/usage"
@@ -58,6 +59,7 @@ type App struct {
 	MemorySvc         *memory.Service
 	Assembler         *chatctx.Assembler
 	ChatSvc           *chat.Service
+	SchedulerSvc      *scheduler.Service
 	SyncSvc           *syncsvc.Service
 	Worker            *worker.Worker
 	mux               *http.ServeMux
@@ -141,6 +143,9 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	})
 	chatSvc := chat.NewService(st, bus, cache, router, memSvc, usageSvc, assembler)
 	chatSvc.SetSecretKey(cfg.JWTSecret)
+	schedulerSvc := scheduler.NewService(st, bus, chatSvc)
+	// Register fixed built-in schedule tools BEFORE external connectors to preserve Prompt Caching tool prefix order.
+	chatSvc.RegisterToolProvider(schedulerSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(connectorSvc.NewToolProvider())
 	chatSvc.SetApprovedToolExecutor(connectorSvc)
 	adminSvc.SetOnUserDisabled(chatSvc.CancelUserRuns)
@@ -154,6 +159,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		_, err := chatSvc.ExpirePendingApprovals(ctx, now)
 		return err
 	})
+	bgWorker.SetScheduler(schedulerSvc.Run)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -170,6 +176,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	usage.NewHandler(usageSvc, authSvc).RegisterRoutes(mux)
 	admin.NewHandler(adminSvc, authSvc).RegisterRoutes(mux)
 	memory.NewHandler(memSvc, authSvc).RegisterRoutes(mux)
+	scheduler.NewHandler(schedulerSvc, authSvc).RegisterRoutes(mux)
 	chatHandler := chat.NewHandler(chatSvc, authSvc)
 	chatHandler.SetShutdownContext(opts.ShutdownCtx)
 	chatHandler.RegisterRoutes(mux)
@@ -197,6 +204,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		MemorySvc:         memSvc,
 		Assembler:         assembler,
 		ChatSvc:           chatSvc,
+		SchedulerSvc:      schedulerSvc,
 		SyncSvc:           syncService,
 		Worker:            bgWorker,
 		mux:               mux,

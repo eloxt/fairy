@@ -68,6 +68,9 @@ type memState struct {
 	userMCPPrefs         map[string]UserMCPPreference    // key: userID + ":" + mcpServerID
 	botConnectorOverride map[string]BotConnectorOverride // key: botID + ":" + sourceKey
 	toolApprovals        map[string]ToolApproval
+	schedules            map[string]Schedule
+	scheduleRuns         map[string]ScheduleRun
+	scheduleRunWindows   map[string]string // key: scheduleID + "|" + windowKey -> runID
 }
 
 func newMemState() *memState {
@@ -87,6 +90,11 @@ func newMemState() *memState {
 			"personal_mcp_policy": {
 				Key:       "personal_mcp_policy",
 				ValueJSON: []byte(`{"allow_personal_mcp":true,"max_per_user":10}`),
+				UpdatedAt: now,
+			},
+			"schedule_policy": {
+				Key:       "schedule_policy",
+				ValueJSON: []byte(`{"max_active_per_user":20,"catchup_window_minutes":15,"once_late_notice_max_hours":24,"max_consecutive_failures":3}`),
 				UpdatedAt: now,
 			},
 		},
@@ -111,6 +119,9 @@ func newMemState() *memState {
 		userMCPPrefs:         make(map[string]UserMCPPreference),
 		botConnectorOverride: make(map[string]BotConnectorOverride),
 		toolApprovals:        make(map[string]ToolApproval),
+		schedules:            make(map[string]Schedule),
+		scheduleRuns:         make(map[string]ScheduleRun),
+		scheduleRunWindows:   make(map[string]string),
 	}
 }
 
@@ -143,6 +154,9 @@ func (s *memState) clone() *memState {
 		userMCPPrefs:         make(map[string]UserMCPPreference, len(s.userMCPPrefs)),
 		botConnectorOverride: make(map[string]BotConnectorOverride, len(s.botConnectorOverride)),
 		toolApprovals:        make(map[string]ToolApproval, len(s.toolApprovals)),
+		schedules:            make(map[string]Schedule, len(s.schedules)),
+		scheduleRuns:         make(map[string]ScheduleRun, len(s.scheduleRuns)),
+		scheduleRunWindows:   make(map[string]string, len(s.scheduleRunWindows)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -235,6 +249,15 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.toolApprovals {
 		cp.toolApprovals[k] = cloneToolApproval(v)
+	}
+	for k, v := range s.schedules {
+		cp.schedules[k] = cloneSchedule(v)
+	}
+	for k, v := range s.scheduleRuns {
+		cp.scheduleRuns[k] = cloneScheduleRun(v)
+	}
+	for k, v := range s.scheduleRunWindows {
+		cp.scheduleRunWindows[k] = v
 	}
 	return cp
 }
@@ -1094,6 +1117,17 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 	for id, ap := range m.state.toolApprovals {
 		if ap.UserID == userID && ap.BotID == botID {
 			delete(m.state.toolApprovals, id)
+		}
+	}
+	for id, r := range m.state.scheduleRuns {
+		if r.UserID == userID && r.BotID == botID {
+			delete(m.state.scheduleRunWindows, scheduleRunWindowKey(r.ScheduleID, r.WindowKey))
+			delete(m.state.scheduleRuns, id)
+		}
+	}
+	for id, sc := range m.state.schedules {
+		if sc.UserID == userID && sc.BotID == botID {
+			delete(m.state.schedules, id)
 		}
 	}
 	b.DeletedAt = &now

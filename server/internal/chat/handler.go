@@ -63,7 +63,8 @@ func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	resp, err := h.svc.SendMessage(r.Context(), claims.UserID, botID, req)
+	ctx := WithClientTimezone(r.Context(), r.Header.Get(protocol.HeaderFairyTimezone))
+	resp, err := h.svc.SendMessage(ctx, claims.UserID, botID, req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -131,7 +132,8 @@ func (h *Handler) handleRetryMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	botID := r.PathValue("id")
 	msgID := r.PathValue("msg_id")
-	resp, err := h.svc.RetryMessage(r.Context(), claims.UserID, botID, msgID)
+	ctx := WithClientTimezone(r.Context(), r.Header.Get(protocol.HeaderFairyTimezone))
+	resp, err := h.svc.RetryMessage(ctx, claims.UserID, botID, msgID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
