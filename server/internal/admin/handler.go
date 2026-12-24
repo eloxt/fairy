@@ -41,7 +41,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("DELETE /v1/admin/models/{id}", adminOnly(h.handleDeleteModel))
 
 	mux.Handle("GET /v1/admin/settings", adminOnly(h.handleGetSettings))
+	mux.Handle("PUT /v1/admin/settings", adminOnly(h.handleUpdateSettings))
 	mux.Handle("PATCH /v1/admin/settings", adminOnly(h.handleUpdateSettings))
+	mux.Handle("GET /v1/admin/system-settings", adminOnly(h.handleGetSettings))
+	mux.Handle("PUT /v1/admin/system-settings", adminOnly(h.handleUpdateSettings))
+	mux.Handle("PATCH /v1/admin/system-settings", adminOnly(h.handleUpdateSettings))
 	mux.Handle("GET /v1/admin/embedding-config", adminOnly(h.handleGetEmbeddingConfig))
 	mux.Handle("PUT /v1/admin/embedding-config", adminOnly(h.handleUpdateEmbeddingConfig))
 

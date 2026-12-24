@@ -147,3 +147,106 @@ func TestEmbeddedMigration0006UserAvatar(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedMigration0007V21Attachments(t *testing.T) {
+	raw, err := Files.ReadFile("0007_v21_attachments.sql")
+	if err != nil {
+		t.Fatalf("read 0007_v21_attachments.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0007_v21_attachments.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS supports_vision BOOLEAN NOT NULL DEFAULT false",
+		"CREATE TABLE IF NOT EXISTS attachments",
+		"REFERENCES users(id) ON DELETE CASCADE",
+		"REFERENCES bots(id) ON DELETE CASCADE",
+		"REFERENCES messages(id) ON DELETE SET NULL",
+		"20971520",
+		"131072",
+		"idx_attachments_user_bot_msg",
+		"idx_attachments_pending_gc",
+		"idx_attachments_bot_cleanup",
+		"CREATE TABLE IF NOT EXISTS attachment_blob_gc",
+		"idx_attachment_blob_gc_due",
+		"'attachment_gc'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0007_v21_attachments.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0008V22ConnectorsMCPApprovals(t *testing.T) {
+	raw, err := Files.ReadFile("0008_v22_connectors_mcp_approvals.sql")
+	if err != nil {
+		t.Fatalf("read 0008_v22_connectors_mcp_approvals.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0008_v22_connectors_mcp_approvals.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"CREATE TABLE IF NOT EXISTS oauth_apps",
+		"CREATE TABLE IF NOT EXISTS oauth_states",
+		"CREATE TABLE IF NOT EXISTS user_oauth_connections",
+		"uq_user_oauth_connector",
+		"'google_calendar'",
+		"'google_gmail'",
+		"CREATE TABLE IF NOT EXISTS mcp_servers",
+		"chk_mcp_scope_owner",
+		"CREATE TABLE IF NOT EXISTS user_mcp_preferences",
+		"CREATE TABLE IF NOT EXISTS bot_connector_overrides",
+		"CREATE TABLE IF NOT EXISTS tool_approvals",
+		"operation_id UUID NOT NULL UNIQUE",
+		"'awaiting_approval'",
+		"'connection'",
+		"'approval'",
+		"'approval_expire'",
+		"'personal_mcp_policy'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0008_v22_connectors_mcp_approvals.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0009V23Schedules(t *testing.T) {
+	raw, err := Files.ReadFile("0009_v23_schedules.sql")
+	if err != nil {
+		t.Fatalf("read 0009_v23_schedules.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0009_v23_schedules.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"CREATE TABLE IF NOT EXISTS schedules",
+		"REFERENCES users(id) ON DELETE CASCADE",
+		"REFERENCES bots(id) ON DELETE CASCADE",
+		"'once', 'daily', 'weekdays', 'weekly', 'monthly'",
+		"consecutive_failures",
+		"pause_reason",
+		"idx_schedules_due",
+		"idx_schedules_user_bot_status",
+		"CREATE TABLE IF NOT EXISTS schedule_runs",
+		"CONSTRAINT uq_schedule_runs_window UNIQUE (schedule_id, window_key)",
+		"'late_noticed'",
+		"'skipped'",
+		"retry_after",
+		"idx_schedule_runs_queued",
+		"'schedule_policy'",
+		`"max_active_per_user":20`,
+		`"once_late_notice_max_hours":24`,
+		"'scheduled_run'",
+		"'schedule'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0009_v23_schedules.sql missing expected fragment: %s", needle)
+		}
+	}
+}

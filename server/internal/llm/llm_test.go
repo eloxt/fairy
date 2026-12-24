@@ -461,3 +461,107 @@ func TestAnthropicProvider_ConsecutiveEmptyUserSkipped(t *testing.T) {
 		t.Fatalf("unexpected text blocks: %+v", blocks)
 	}
 }
+
+func TestMultimodalProviders_AnthropicOpenAIGeminiEncodeImageParts(t *testing.T) {
+	imgBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+	multimodalMsg := ChatMessage{
+		Role: RoleUser,
+		Parts: []ContentPart{
+			{Type: ContentPartText, Text: "Describe this screenshot"},
+			{Type: ContentPartImage, MIMEType: "image/png", Data: imgBytes},
+		},
+	}
+
+	// 1. Anthropic: base64 image source block alongside text block.
+	anthMsgs := buildAnthropicMessages([]ChatMessage{multimodalMsg})
+	if len(anthMsgs) != 1 || anthMsgs[0]["role"] != "user" {
+		t.Fatalf("anthropic unexpected messages: %+v", anthMsgs)
+	}
+	anthBlocks, ok := anthMsgs[0]["content"].([]map[string]any)
+	if !ok || len(anthBlocks) != 2 {
+		t.Fatalf("anthropic expected 2 content blocks, got %+v", anthMsgs[0]["content"])
+	}
+	if anthBlocks[0]["type"] != "text" || anthBlocks[0]["text"] != "Describe this screenshot" {
+		t.Fatalf("anthropic block[0] = %+v", anthBlocks[0])
+	}
+	if anthBlocks[1]["type"] != "image" {
+		t.Fatalf("anthropic block[1] expected image, got %+v", anthBlocks[1])
+	}
+	src, _ := anthBlocks[1]["source"].(map[string]any)
+	if src["type"] != "base64" || src["media_type"] != "image/png" || src["data"] == "" {
+		t.Fatalf("anthropic image source invalid: %+v", src)
+	}
+
+	// 2. Gemini: inline_data part alongside text part.
+	gemContents := buildGeminiContents([]ChatMessage{multimodalMsg})
+	if len(gemContents) != 1 || gemContents[0]["role"] != "user" {
+		t.Fatalf("gemini unexpected contents: %+v", gemContents)
+	}
+	gemParts, ok := gemContents[0]["parts"].([]map[string]any)
+	if !ok || len(gemParts) != 2 {
+		t.Fatalf("gemini expected 2 parts, got %+v", gemContents[0]["parts"])
+	}
+	if gemParts[0]["text"] != "Describe this screenshot" {
+		t.Fatalf("gemini part[0] = %+v", gemParts[0])
+	}
+	inlineData, ok := gemParts[1]["inline_data"].(map[string]any)
+	if !ok || inlineData["mime_type"] != "image/png" || inlineData["data"] == "" {
+		t.Fatalf("gemini inline_data invalid: %+v", gemParts[1])
+	}
+
+	// 3. OpenAI-compat: sends array content with data URI image_url for multimodal, plain string for text-only.
+	var capturedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"Looks good"}}]}`)
+		fmt.Fprintln(w, `data: [DONE]`)
+	}))
+	defer srv.Close()
+
+	baseURL := srv.URL
+	p := NewOpenAICompatProvider(srv.Client())
+	ch, err := p.Stream(context.Background(), StreamRequest{
+		Model: store.Model{
+			Provider:        protocol.ProviderOpenAICompat,
+			ProviderModelID: "gpt-4o",
+			BaseURL:         &baseURL,
+			SupportsVision:  true,
+		},
+		SystemPrefix: "sys",
+		Messages: []ChatMessage{
+			{Role: RoleUser, Content: "plain text turn"},
+			{Role: RoleAssistant, Content: "ack"},
+			multimodalMsg,
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenAI Stream: %v", err)
+	}
+	for c := range ch {
+		if c.Err != nil {
+			t.Fatalf("OpenAI chunk err: %v", c.Err)
+		}
+	}
+	oaMsgs, ok := capturedBody["messages"].([]any)
+	if !ok || len(oaMsgs) != 4 { // system + 3 messages
+		t.Fatalf("OpenAI expected 4 messages, got %+v", capturedBody["messages"])
+	}
+	// Plain text turn must remain plain string content.
+	if _, isStr := oaMsgs[1].(map[string]any)["content"].(string); !isStr {
+		t.Fatalf("OpenAI text-only turn must keep string content, got %T", oaMsgs[1].(map[string]any)["content"])
+	}
+	// Multimodal turn must be array content with text + image_url data URI.
+	mmContent, ok := oaMsgs[3].(map[string]any)["content"].([]any)
+	if !ok || len(mmContent) != 2 {
+		t.Fatalf("OpenAI multimodal turn expected 2 parts, got %+v", oaMsgs[3])
+	}
+	imgPart := mmContent[1].(map[string]any)
+	if imgPart["type"] != "image_url" {
+		t.Fatalf("OpenAI img part type = %v", imgPart["type"])
+	}
+	imgURL := imgPart["image_url"].(map[string]any)["url"].(string)
+	if !strings.HasPrefix(imgURL, "data:image/png;base64,") {
+		t.Fatalf("OpenAI image_url missing data URI prefix: %q", imgURL)
+	}
+}

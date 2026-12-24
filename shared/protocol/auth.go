@@ -120,5 +120,6 @@ type ChangePasswordResponse struct {
 }
 
 type MeResponse struct {
-	User UserDTO `json:"user"`
+	User                      UserDTO `json:"user"`
+	ActiveModelSupportsVision bool    `json:"active_model_supports_vision"`
 }

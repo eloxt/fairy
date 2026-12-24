@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/eloxt/fairy/server/internal/llm"
@@ -17,20 +18,27 @@ import (
 )
 
 const (
-	DefaultPollInterval     = 500 * time.Millisecond
-	DefaultTTLSweepInterval = 1 * time.Hour
+	DefaultPollInterval            = 500 * time.Millisecond
+	DefaultTTLSweepInterval        = 1 * time.Hour
+	DefaultAttachmentGCInterval    = 15 * time.Minute
+	DefaultApprovalExpireInterval  = 60 * time.Second
+	DefaultStaleScheduleRunTimeout = 10 * time.Minute
 )
 
 // Worker executes asynchronous PostgreSQL SKIP LOCKED background jobs:
-// memory_extract, topic_compact, memory_embed, and ttl_sweep.
+// memory_extract, topic_compact, memory_embed, ttl_sweep, attachment_gc, and approval_expire.
 type Worker struct {
-	store        store.Store
-	router       *llm.Router
-	memSvc       *memory.Service
-	usageSvc     *usage.Service
-	logger       *slog.Logger
-	pollInterval time.Duration
-	nowFn        func() time.Time
+	store           store.Store
+	router          *llm.Router
+	memSvc          *memory.Service
+	usageSvc        *usage.Service
+	attachmentGC    func(context.Context, time.Time) error
+	approvalExpire  func(context.Context, time.Time) error
+	scheduleReclaim func(context.Context, time.Time) error
+	schedulerRun    func(context.Context)
+	logger          *slog.Logger
+	pollInterval    time.Duration
+	nowFn           func() time.Time
 }
 
 func New(st store.Store, router *llm.Router, memSvc *memory.Service, usageSvc *usage.Service, logger *slog.Logger) *Worker {
@@ -52,6 +60,22 @@ func (w *Worker) SetNowFunc(fn func() time.Time) {
 	w.nowFn = fn
 }
 
+func (w *Worker) SetAttachmentGC(fn func(context.Context, time.Time) error) {
+	w.attachmentGC = fn
+}
+
+func (w *Worker) SetApprovalExpire(fn func(context.Context, time.Time) error) {
+	w.approvalExpire = fn
+}
+
+func (w *Worker) SetScheduleReclaim(fn func(context.Context, time.Time) error) {
+	w.scheduleReclaim = fn
+}
+
+func (w *Worker) SetScheduler(fn func(context.Context)) {
+	w.schedulerRun = fn
+}
+
 func (w *Worker) now() time.Time {
 	if w.nowFn != nil {
 		return w.nowFn().UTC()
@@ -61,15 +85,43 @@ func (w *Worker) now() time.Time {
 
 // Run polls and executes background jobs until ctx is canceled.
 func (w *Worker) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	if w.schedulerRun != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.schedulerRun(ctx)
+		}()
+	}
+	defer wg.Wait()
+
 	pollTicker := time.NewTicker(w.pollInterval)
 	defer pollTicker.Stop()
 
 	ttlTicker := time.NewTicker(DefaultTTLSweepInterval)
 	defer ttlTicker.Stop()
 
+	attGCTicker := time.NewTicker(DefaultAttachmentGCInterval)
+	defer attGCTicker.Stop()
+
+	approvalExpireTicker := time.NewTicker(DefaultApprovalExpireInterval)
+	defer approvalExpireTicker.Stop()
+
 	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 		Kind:      store.JobKindTTLSweep,
 		DedupeKey: "ttl_sweep",
+		Payload:   json.RawMessage(`{}`),
+		RunAfter:  w.now(),
+	})
+	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindAttachmentGC,
+		DedupeKey: "attachment_gc",
+		Payload:   json.RawMessage(`{}`),
+		RunAfter:  w.now(),
+	})
+	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindApprovalExpire,
+		DedupeKey: "approval_expire",
 		Payload:   json.RawMessage(`{}`),
 		RunAfter:  w.now(),
 	})
@@ -82,6 +134,20 @@ func (w *Worker) Run(ctx context.Context) {
 			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 				Kind:      store.JobKindTTLSweep,
 				DedupeKey: "ttl_sweep",
+				Payload:   json.RawMessage(`{}`),
+				RunAfter:  w.now(),
+			})
+		case <-attGCTicker.C:
+			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+				Kind:      store.JobKindAttachmentGC,
+				DedupeKey: "attachment_gc",
+				Payload:   json.RawMessage(`{}`),
+				RunAfter:  w.now(),
+			})
+		case <-approvalExpireTicker.C:
+			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+				Kind:      store.JobKindApprovalExpire,
+				DedupeKey: "approval_expire",
 				Payload:   json.RawMessage(`{}`),
 				RunAfter:  w.now(),
 			})
@@ -125,6 +191,30 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 		execErr = w.handleMemoryEmbed(ctx, *job)
 	case store.JobKindTTLSweep:
 		_, execErr = w.store.SweepExpiredMemories(ctx, now)
+	case store.JobKindAttachmentGC:
+		if w.attachmentGC != nil {
+			execErr = w.attachmentGC(ctx, now)
+		}
+	case store.JobKindApprovalExpire:
+		if w.approvalExpire != nil {
+			execErr = w.approvalExpire(ctx, now)
+		} else {
+			_, execErr = w.store.ExpirePendingToolApprovals(ctx, now, 200)
+			if execErr == nil {
+				_, execErr = w.store.FailStaleExecutingToolApprovals(ctx, now.Add(-5*time.Minute), "执行超时或服务中断，请先核对目标服务状态后再决定是否重试", now, 200)
+			}
+		}
+		if execErr == nil {
+			if w.scheduleReclaim != nil {
+				execErr = w.scheduleReclaim(ctx, now)
+			} else {
+				staleBefore := now.Add(-DefaultStaleScheduleRunTimeout)
+				_, execErr = w.store.ReclaimStaleRunningScheduleRuns(ctx, staleBefore, "执行超时或服务中断，本次定时任务未能完成", now, 100)
+				if execErr == nil {
+					_, execErr = w.store.ConvergeOrphanOnceSchedules(ctx, staleBefore, now, 100)
+				}
+			}
+		}
 	default:
 		execErr = fmt.Errorf("unknown bg_job kind: %s", job.Kind)
 	}
@@ -210,6 +300,12 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		return nil
 	}
 
+	msgIDs := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		msgIDs = append(msgIDs, m.ID)
+	}
+	attMap, _ := w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
+
 	hasUserMsg := false
 	var maxSeq int64
 	var userPrompt strings.Builder
@@ -231,7 +327,25 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		if m.Role == protocol.MessageRoleUser {
 			hasUserMsg = true
 		}
-		userPrompt.WriteString(fmt.Sprintf("[id=%s role=%s] %s\n", m.ID, m.Role, m.Content))
+		// Security/cost boundary: only pass message text + concise summary_placeholder to memory extractor,
+		// never raw image bytes or full extracted document text.
+		lineContent := strings.TrimSpace(m.Content)
+		if atts := attMap[m.ID]; len(atts) > 0 {
+			placeholders := make([]string, 0, len(atts))
+			for _, att := range atts {
+				if strings.TrimSpace(att.SummaryPlaceholder) != "" {
+					placeholders = append(placeholders, att.SummaryPlaceholder)
+				}
+			}
+			if len(placeholders) > 0 {
+				if lineContent != "" {
+					lineContent += " " + strings.Join(placeholders, " ")
+				} else {
+					lineContent = strings.Join(placeholders, " ")
+				}
+			}
+		}
+		userPrompt.WriteString(fmt.Sprintf("[id=%s role=%s] %s\n", m.ID, m.Role, lineContent))
 	}
 	if !hasUserMsg {
 		return nil
@@ -355,12 +469,40 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		return nil
 	}
 
+	msgIDs := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+			continue
+		}
+		msgIDs = append(msgIDs, m.ID)
+	}
+	attMap, _ := w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
+
 	var transcript strings.Builder
 	for _, m := range msgs {
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
 		}
-		transcript.WriteString(fmt.Sprintf("%s: %s\n", m.Role, m.Content))
+		lineContent := strings.TrimSpace(m.Content)
+		if atts := attMap[m.ID]; len(atts) > 0 {
+			placeholders := make([]string, 0, len(atts))
+			for _, att := range atts {
+				if ph := strings.TrimSpace(att.SummaryPlaceholder); ph != "" {
+					placeholders = append(placeholders, ph)
+				}
+			}
+			if len(placeholders) > 0 {
+				if lineContent != "" {
+					lineContent += " " + strings.Join(placeholders, " ")
+				} else {
+					lineContent = strings.Join(placeholders, " ")
+				}
+			}
+		}
+		if lineContent == "" {
+			continue
+		}
+		transcript.WriteString(fmt.Sprintf("%s: %s\n", m.Role, lineContent))
 	}
 	if strings.TrimSpace(transcript.String()) == "" {
 		return nil

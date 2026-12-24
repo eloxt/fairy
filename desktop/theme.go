@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -25,22 +26,25 @@ const (
 )
 
 const (
-	SettingsTabAccount = 0
-	SettingsTabGeneral = 1
-	SettingsTabProfile = 2
-	SettingsTabUsage   = 3
+	SettingsTabAccount     = 0
+	SettingsTabConnections = 1
+	SettingsTabGeneral     = 2
+	SettingsTabProfile     = 3
+	SettingsTabUsage       = 4
 )
 
 const (
-	AdminTabModels = 0
-	AdminTabUsers  = 1
-	AdminTabSystem = 2
-	AdminTabUsage  = 3
+	AdminTabModels      = 0
+	AdminTabConnections = 1
+	AdminTabUsers       = 2
+	AdminTabSystem      = 3
+	AdminTabUsage       = 4
 )
 
 const (
-	InspectorTabMemory = 0
-	InspectorTabConfig = 1
+	InspectorTabMemory    = 0
+	InspectorTabSchedules = 1
+	InspectorTabConfig    = 2
 )
 
 // --- V4.1 Motion Curves & Restrained Durations (120ms - 240ms) ---
@@ -102,17 +106,37 @@ type ShellUI struct {
 	// PlatformOS optionally overrides runtime.GOOS ("darwin" / "windows") in tests.
 	PlatformOS string
 
-	// Optional callbacks wired to OS shell (global shortcut, updater & native avatar file picker).
-	OnShortcutChanged func(accelerator string) error
-	OnCheckUpdates    func()
-	OnAutoUpdateSet   func(on bool)
-	PickAvatarFile    func() (string, error)
+	// Optional callbacks wired to OS shell (global shortcut, updater & native file pickers/clipboard).
+	OnShortcutChanged   func(accelerator string) error
+	OnCheckUpdates      func()
+	OnAutoUpdateSet     func(on bool)
+	PickAvatarFile      func() (string, error)
+	PickAttachmentFiles func() ([]string, error)
+	SaveAttachmentFile  func(defaultName string) (string, error)
+	OpenLocalFile       func(path string) error
+	OpenExternalURL     func(rawURL string) error
+	ReadClipboardFiles  func() ([]string, error)
+	ReadClipboardImage  func() []byte
+
+	// V2.1 Main window Lightbox state (standalone windows own their own window-scoped lightboxState).
+	MainLightbox *lightboxState
 
 	// Cached decoded user avatar bitmap keyed by UserAvatarSnapshot.Version.
 	avatarMu        sync.Mutex
 	avatarBitmapVer uint64
 	avatarBitmapLen int
 	avatarBitmap    *ui.Bitmap
+
+	// Cached decoded attachment thumbnail bitmaps with userID & botID isolation.
+	attBmpMu          sync.Mutex
+	attBmpUserID      string
+	attThumbBitmaps   map[string]*ui.Bitmap
+	attThumbBotIDs    map[string]string
+	draftThumbBitmaps map[string]*ui.Bitmap
+	draftThumbBotIDs  map[string]string
+
+	// Thread-safe mirror of ActiveRoute for background notification focus checks.
+	cachedRoute atomic.Value
 }
 
 func NewShellUI(app *model.AppState) *ShellUI {
@@ -146,12 +170,30 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		DeleteBotConfirmOpen:     ui.NewSignal(false),
 		DeleteBotTarget:          ui.NewSignal[*protocol.BotDTO](nil),
 		PickAvatarFile:           defaultPickAvatarFile,
+		PickAttachmentFiles:      defaultPickAttachmentFiles,
+		SaveAttachmentFile:       defaultSaveAttachmentFile,
+		OpenLocalFile:            defaultOpenLocalFile,
+		OpenExternalURL:          defaultOpenExternalURL,
+		ReadClipboardFiles:       defaultReadClipboardFiles,
+		ReadClipboardImage:       defaultReadClipboardImage,
+		MainLightbox:             newLightboxState(),
+		attThumbBitmaps:          make(map[string]*ui.Bitmap),
+		attThumbBotIDs:           make(map[string]string),
+		draftThumbBitmaps:        make(map[string]*ui.Bitmap),
+		draftThumbBotIDs:         make(map[string]string),
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
+	sh.cachedRoute.Store(RouteChat)
 	if app != nil {
 		prevDeleted := app.OnBotDeleted
 		app.OnBotDeleted = func(botID string) {
 			sh.StandaloneWindows.CloseForBot(botID)
+			if sh.MainLightbox != nil {
+				app.RunOnUI(func() {
+					sh.MainLightbox.CloseIfBot(botID)
+				})
+			}
+			sh.clearBotAttachmentBitmaps(botID)
 			if prevDeleted != nil {
 				prevDeleted(botID)
 			}
@@ -264,6 +306,23 @@ func (sh *ShellUI) OpenStandaloneBotWindow(botID string) {
 		return
 	}
 	sh.StandaloneWindows.OpenOrFocus(botID)
+}
+
+func (sh *ShellUI) SetCachedRoute(route string) {
+	if sh == nil || route == "" {
+		return
+	}
+	sh.cachedRoute.Store(route)
+}
+
+func (sh *ShellUI) CachedRoute() string {
+	if sh == nil {
+		return RouteChat
+	}
+	if v, ok := sh.cachedRoute.Load().(string); ok && v != "" {
+		return v
+	}
+	return RouteChat
 }
 
 // --- V4.1 Pure Flat Themes (Unified macOS & Windows Light / Dark Surfaces, Zero Glass) ---
@@ -545,6 +604,22 @@ func emeraldBadgeBgColor() s.Color {
 
 func emeraldBadgeTextColor() s.Color {
 	return s.LightDark(s.Hex("#15803D"), s.Hex("#34D399"))
+}
+
+func reauthBadgeBgColor() s.Color {
+	return s.LightDark(s.RGBA(217, 119, 6, 0.12), s.RGBA(251, 191, 36, 0.16))
+}
+
+func reauthBadgeTextColor() s.Color {
+	return s.LightDark(s.Hex("#B45309"), s.Hex("#FBBF24"))
+}
+
+func mutedBadgeBgColor() s.Color {
+	return s.LightDark(s.RGBA(15, 23, 42, 0.065), s.RGBA(255, 255, 255, 0.085))
+}
+
+func mutedBadgeTextColor() s.Color {
+	return s.LightDark(s.Hex("#525660"), s.Hex("#A5A7B4"))
 }
 
 func tnumAttr() s.Attr {
@@ -932,6 +1007,45 @@ func dangerSoftBtn(sh *ShellUI, label string, onClick func()) ui.Element {
 		Children(func() {
 			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 		})
+}
+
+func dangerSolidBtn(sh *ShellUI, label string, disabled any, onClick func()) ui.Element {
+	btn := ui.ButtonBase().
+		Label(label).
+		Style(
+			s.Padding(6.5, 15),
+			s.Radius(sh.PillRadius()),
+			s.Background(s.LightDark(s.Hex("#E53945"), s.Hex("#DC2626"))),
+			s.Hover(s.Opacity(0.88)),
+			s.Pressed(s.Scale(0.96)),
+			s.Disabled(s.Opacity(0.35)),
+			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+		).
+		OnClick(onClick).
+		Children(func() {
+			ui.Text(label).Style(
+				s.FontSize(12.5),
+				s.FontWeight(s.Medium),
+				s.TextColor(s.Hex("#FFFFFF")),
+			)
+		})
+	switch d := disabled.(type) {
+	case *ui.Signal[bool]:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case *ui.Memo[bool]:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case func() bool:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case bool:
+		btn.Disabled(d)
+	}
+	return btn
 }
 
 // dialogFooter orders action buttons per platform convention:
@@ -1322,6 +1436,8 @@ func callGroupLabel(g protocol.UsageCallGroup) string {
 		return "后台记忆"
 	case protocol.CallGroupEmbedding:
 		return "向量检索"
+	case protocol.CallGroupScheduled:
+		return "定时任务"
 	default:
 		return string(g)
 	}
@@ -1337,6 +1453,8 @@ func callTypeLabel(c protocol.UsageCallType) string {
 		return "上下文压缩"
 	case protocol.CallTypeMemoryEmbedding:
 		return "向量检索"
+	case protocol.CallTypeScheduledRun:
+		return "定时任务"
 	default:
 		return string(c)
 	}

@@ -1,0 +1,949 @@
+package model
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+// ApprovalConflictError carries the server's latest ToolApprovalDTO on 409 ERR_CONFLICT
+// (e.g., already decided on another device, already executing, or expired).
+type ApprovalConflictError struct {
+	Latest  protocol.ToolApprovalDTO
+	Message string
+}
+
+func (e *ApprovalConflictError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if strings.TrimSpace(e.Message) != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("approval conflict (status=%s)", e.Latest.Status)
+}
+
+// ValidateOAuthAuthorizeURL enforces the V2.2 system-browser OAuth launch security boundary:
+//   - Only `https` URLs are allowed in general.
+//   - `http` is allowed ONLY for local development/testing when BOTH serverBaseURL and authURL
+//     target `localhost` or `127.0.0.1`.
+//   - `javascript:`, `file:`, `data:`, empty host, or embedded userinfo are strictly rejected.
+func ValidateOAuthAuthorizeURL(authURL, serverBaseURL string) error {
+	raw := strings.TrimSpace(authURL)
+	if raw == "" {
+		return errors.New("授权链接为空")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("无效的授权链接: %w", err)
+	}
+	if u.User != nil {
+		return errors.New("授权链接包含非法用户信息")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return errors.New("授权链接缺少主机地址")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if isLocalHTTPServer(serverBaseURL) && isLoopbackHost(host) {
+			return nil
+		}
+		return errors.New("仅允许通过 HTTPS 打开外部授权链接")
+	default:
+		return fmt.Errorf("不允许的授权链接协议: %s", scheme)
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "localhost" || h == "127.0.0.1"
+}
+
+func isLocalHTTPServer(serverBaseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(serverBaseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "http") && isLoopbackHost(u.Hostname())
+}
+
+// --- V2.2 Client Methods: Admin Connections ---
+
+func (c *Client) AdminListOAuthApps(ctx context.Context) ([]protocol.AdminOAuthAppDTO, error) {
+	var resp protocol.AdminOAuthAppsResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/admin/connections/oauth-apps", nil, true, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Apps, nil
+}
+
+func (c *Client) AdminUpsertOAuthApp(ctx context.Context, provider protocol.OAuthProvider, req protocol.UpsertOAuthAppRequest) (protocol.AdminOAuthAppDTO, error) {
+	var resp protocol.AdminOAuthAppDTO
+	path := "/v1/admin/connections/oauth-apps/" + url.PathEscape(string(provider))
+	if err := c.doJSON(ctx, http.MethodPut, path, req, true, &resp); err != nil {
+		return protocol.AdminOAuthAppDTO{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) AdminListMCPServers(ctx context.Context) ([]protocol.MCPServerDTO, error) {
+	var resp protocol.ListMCPServersResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/admin/connections/mcp-servers", nil, true, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Servers, nil
+}
+
+func (c *Client) AdminCreateMCPServer(ctx context.Context, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/admin/connections/mcp-servers", req, true, &resp); err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) AdminUpdateMCPServer(ctx context.Context, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
+	path := "/v1/admin/connections/mcp-servers/" + url.PathEscape(serverID)
+	if err := c.doJSON(ctx, http.MethodPatch, path, req, true, &resp); err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) AdminDeleteMCPServer(ctx context.Context, serverID string) error {
+	path := "/v1/admin/connections/mcp-servers/" + url.PathEscape(serverID)
+	return c.doJSON(ctx, http.MethodDelete, path, nil, true, nil)
+}
+
+func (c *Client) AdminTestMCPServer(ctx context.Context, serverID string) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
+	path := "/v1/admin/connections/mcp-servers/" + url.PathEscape(serverID) + "/test"
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) AdminTestMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/admin/mcp-servers/test", req, true, &resp); err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) AdminGetPersonalMCPPolicy(ctx context.Context) (protocol.PersonalMCPPolicyDTO, error) {
+	var resp protocol.PersonalMCPPolicyDTO
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/admin/connections/policy", nil, true, &resp); err != nil {
+		return protocol.PersonalMCPPolicyDTO{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) AdminUpdatePersonalMCPPolicy(ctx context.Context, req protocol.PersonalMCPPolicyDTO) (protocol.PersonalMCPPolicyDTO, error) {
+	var resp protocol.PersonalMCPPolicyDTO
+	if err := c.doJSON(ctx, http.MethodPut, "/v1/admin/connections/policy", req, true, &resp); err != nil {
+		return protocol.PersonalMCPPolicyDTO{}, err
+	}
+	return resp, nil
+}
+
+// --- V2.2 Client Methods: User Connections & Bot Connectors ---
+
+func (c *Client) GetConnectionsOverview(ctx context.Context) (protocol.ConnectionsOverviewResponse, error) {
+	var resp protocol.ConnectionsOverviewResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/connections", nil, true, &resp); err != nil {
+		return protocol.ConnectionsOverviewResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) StartOAuthConnection(ctx context.Context, connector protocol.OAuthConnectorKey) (protocol.StartOAuthResponse, error) {
+	var resp protocol.StartOAuthResponse
+	path := "/v1/connections/oauth/" + url.PathEscape(string(connector)) + "/start"
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
+		return protocol.StartOAuthResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) DisconnectOAuthConnection(ctx context.Context, connector protocol.OAuthConnectorKey) error {
+	path := "/v1/connections/oauth/" + url.PathEscape(string(connector))
+	return c.doJSON(ctx, http.MethodDelete, path, nil, true, nil)
+}
+
+func (c *Client) SetSharedMCPPreference(ctx context.Context, serverID string, isEnabled bool) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
+	path := "/v1/connections/shared-mcp/" + url.PathEscape(serverID)
+	req := protocol.UpdateSharedMCPPreferenceRequest{IsEnabled: isEnabled}
+	if err := c.doJSON(ctx, http.MethodPatch, path, req, true, &resp); err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) CreateUserMCPServer(ctx context.Context, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/connections/mcp-servers", req, true, &resp); err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) UpdateUserMCPServer(ctx context.Context, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
+	path := "/v1/connections/mcp-servers/" + url.PathEscape(serverID)
+	if err := c.doJSON(ctx, http.MethodPatch, path, req, true, &resp); err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) DeleteUserMCPServer(ctx context.Context, serverID string) error {
+	path := "/v1/connections/mcp-servers/" + url.PathEscape(serverID)
+	return c.doJSON(ctx, http.MethodDelete, path, nil, true, nil)
+}
+
+func (c *Client) TestUserMCPServer(ctx context.Context, serverID string) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
+	path := "/v1/connections/mcp-servers/" + url.PathEscape(serverID) + "/test"
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) TestUserMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/me/mcp-servers/test", req, true, &resp); err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) ListBotConnectors(ctx context.Context, botID string) (protocol.BotConnectorsResponse, error) {
+	var resp protocol.BotConnectorsResponse
+	path := "/v1/bots/" + url.PathEscape(botID) + "/connectors"
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, true, &resp); err != nil {
+		return protocol.BotConnectorsResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) UpdateBotConnector(ctx context.Context, botID, sourceKey string, isEnabled bool) (protocol.BotConnectorsResponse, error) {
+	var resp protocol.BotConnectorsResponse
+	path := "/v1/bots/" + url.PathEscape(botID) + "/connectors/" + url.PathEscape(sourceKey)
+	req := protocol.UpdateBotConnectorRequest{IsEnabled: isEnabled}
+	if err := c.doJSON(ctx, http.MethodPut, path, req, true, &resp); err != nil {
+		return protocol.BotConnectorsResponse{}, err
+	}
+	return resp, nil
+}
+
+// --- V2.2 Client Methods: Tool Approvals ---
+
+func (c *Client) ListBotApprovals(ctx context.Context, botID string, status *protocol.ToolApprovalStatus) (protocol.ListBotApprovalsResponse, error) {
+	var resp protocol.ListBotApprovalsResponse
+	path := "/v1/bots/" + url.PathEscape(botID) + "/approvals"
+	if status != nil && strings.TrimSpace(string(*status)) != "" {
+		path += "?status=" + url.QueryEscape(string(*status))
+	}
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, true, &resp); err != nil {
+		return protocol.ListBotApprovalsResponse{}, err
+	}
+	return resp, nil
+}
+
+func parseApprovalConflictError(err error) error {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || (apiErr.StatusCode != http.StatusConflict && apiErr.Code != protocol.ErrConflict) {
+		return err
+	}
+	if len(apiErr.RawDetails) > 0 {
+		var details struct {
+			Approval protocol.ToolApprovalDTO `json:"approval"`
+		}
+		if json.Unmarshal(apiErr.RawDetails, &details) == nil && details.Approval.ID != "" {
+			return &ApprovalConflictError{
+				Latest:  details.Approval,
+				Message: apiErr.Message,
+			}
+		}
+	}
+	return err
+}
+
+func (c *Client) ApproveToolApproval(ctx context.Context, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	var resp protocol.ApprovalDecisionResponse
+	path := "/v1/approvals/" + url.PathEscape(approvalID) + "/approve"
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
+		return protocol.ApprovalDecisionResponse{}, parseApprovalConflictError(err)
+	}
+	return resp, nil
+}
+
+func (c *Client) CancelToolApproval(ctx context.Context, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	var resp protocol.ApprovalDecisionResponse
+	path := "/v1/approvals/" + url.PathEscape(approvalID) + "/cancel"
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
+		return protocol.ApprovalDecisionResponse{}, parseApprovalConflictError(err)
+	}
+	return resp, nil
+}
+
+// --- AppState V2.2 Connections & Approvals State Management ---
+
+func cloneConnectionsOverview(ov protocol.ConnectionsOverviewResponse) protocol.ConnectionsOverviewResponse {
+	cp := ov
+	cp.OAuthConnectors = append([]protocol.UserOAuthConnectorItemDTO(nil), ov.OAuthConnectors...)
+	cp.SharedMCPServers = append([]protocol.MCPServerDTO(nil), ov.SharedMCPServers...)
+	cp.PersonalMCPServers = append([]protocol.MCPServerDTO(nil), ov.PersonalMCPServers...)
+	return cp
+}
+
+func (s *AppState) clearConnectionsCacheLocked() {
+	s.connCacheGen++
+	s.cachedConnectionsOverview = nil
+	s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
+	s.approvalInFlight = make(map[string]bool)
+}
+
+func (s *AppState) currentConnGen() (string, uint64) {
+	s.mu.RLock()
+	uid := s.cachedUserID
+	gen := s.connCacheGen
+	s.mu.RUnlock()
+	return uid, gen
+}
+
+func (s *AppState) isConnGenCurrent(uid string, gen uint64) bool {
+	s.mu.RLock()
+	ok := s.connCacheGen == gen && (uid == "" || s.cachedUserID == uid)
+	s.mu.RUnlock()
+	return ok
+}
+
+// CachedConnectionsOverview returns a thread-safe copy of the current user's cached connections overview.
+func (s *AppState) CachedConnectionsOverview() *protocol.ConnectionsOverviewResponse {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cachedConnectionsOverview == nil {
+		return nil
+	}
+	cp := cloneConnectionsOverview(*s.cachedConnectionsOverview)
+	return &cp
+}
+
+// CachedBotConnectors returns a thread-safe copy of the cached connector list for botID.
+func (s *AppState) CachedBotConnectors(botID string) []protocol.BotConnectorItemDTO {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	list := s.cachedBotConnectors[botID]
+	if len(list) == 0 {
+		return nil
+	}
+	return append([]protocol.BotConnectorItemDTO(nil), list...)
+}
+
+func (s *AppState) LoadConnectionsOverview(ctx context.Context) (protocol.ConnectionsOverviewResponse, error) {
+	uid, gen := s.currentConnGen()
+	if s.isOffline() {
+		if uid != "" && s.Store != nil {
+			if cached, err := s.Store.LoadConnectionsOverview(uid); err == nil && cached != nil {
+				cp := cloneConnectionsOverview(*cached)
+				s.mu.Lock()
+				if s.connCacheGen == gen && s.cachedUserID == uid {
+					s.cachedConnectionsOverview = &cp
+				}
+				s.mu.Unlock()
+				s.dispatch(func() {
+					if !s.isConnGenCurrent(uid, gen) {
+						return
+					}
+					c2 := cloneConnectionsOverview(cp)
+					s.ConnectionsOverview.Set(&c2)
+				})
+				return cp, nil
+			}
+		}
+		return protocol.ConnectionsOverviewResponse{}, errors.New("当前处于离线状态")
+	}
+
+	resp, err := s.Client.GetConnectionsOverview(ctx)
+	if err != nil {
+		return protocol.ConnectionsOverviewResponse{}, err
+	}
+	if !s.isConnGenCurrent(uid, gen) {
+		return resp, nil
+	}
+	cp := cloneConnectionsOverview(resp)
+	if uid != "" && s.Store != nil {
+		_ = s.Store.SaveConnectionsOverview(uid, cp)
+	}
+	s.mu.Lock()
+	if s.connCacheGen == gen && (uid == "" || s.cachedUserID == uid) {
+		s.cachedConnectionsOverview = &cp
+	}
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		c2 := cloneConnectionsOverview(cp)
+		s.ConnectionsOverview.Set(&c2)
+	})
+	return cp, nil
+}
+
+// StartOAuthConnection requests a server-generated OAuth authorization URL and strictly validates
+// its scheme/host before returning it for external browser launch.
+func (s *AppState) StartOAuthConnection(ctx context.Context, connector protocol.OAuthConnectorKey) (protocol.StartOAuthResponse, error) {
+	resp, err := s.Client.StartOAuthConnection(ctx, connector)
+	if err != nil {
+		return protocol.StartOAuthResponse{}, err
+	}
+	if err := ValidateOAuthAuthorizeURL(resp.AuthorizeURL, s.Client.BaseURL()); err != nil {
+		return protocol.StartOAuthResponse{}, err
+	}
+	return resp, nil
+}
+
+func (s *AppState) DisconnectOAuthConnection(ctx context.Context, connector protocol.OAuthConnectorKey) error {
+	if err := s.Client.DisconnectOAuthConnection(ctx, connector); err != nil {
+		return err
+	}
+	_, _ = s.LoadConnectionsOverview(ctx)
+	s.refreshOpenBotConnectorsAsync()
+	return nil
+}
+
+func (s *AppState) SetSharedMCPPreference(ctx context.Context, serverID string, isEnabled bool) (protocol.MCPServerDTO, error) {
+	srv, err := s.Client.SetSharedMCPPreference(ctx, serverID, isEnabled)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	_, _ = s.LoadConnectionsOverview(ctx)
+	s.refreshOpenBotConnectorsAsync()
+	return srv, nil
+}
+
+func (s *AppState) CreateUserMCPServer(ctx context.Context, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	srv, err := s.Client.CreateUserMCPServer(ctx, req)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	_, _ = s.LoadConnectionsOverview(ctx)
+	s.refreshOpenBotConnectorsAsync()
+	return srv, nil
+}
+
+func (s *AppState) UpdateUserMCPServer(ctx context.Context, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	srv, err := s.Client.UpdateUserMCPServer(ctx, serverID, req)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	_, _ = s.LoadConnectionsOverview(ctx)
+	s.refreshOpenBotConnectorsAsync()
+	return srv, nil
+}
+
+func (s *AppState) DeleteUserMCPServer(ctx context.Context, serverID string) error {
+	if err := s.Client.DeleteUserMCPServer(ctx, serverID); err != nil {
+		return err
+	}
+	_, _ = s.LoadConnectionsOverview(ctx)
+	s.refreshOpenBotConnectorsAsync()
+	return nil
+}
+
+func (s *AppState) TestUserMCPServer(ctx context.Context, serverID string) (protocol.TestMCPServerResponse, error) {
+	resp, err := s.Client.TestUserMCPServer(ctx, serverID)
+	if err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	_, _ = s.LoadConnectionsOverview(ctx)
+	s.refreshOpenBotConnectorsAsync()
+	return resp, nil
+}
+
+func (s *AppState) TestUserMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	return s.Client.TestUserMCPServerConfig(ctx, req)
+}
+
+func (s *AppState) LoadBotConnectors(ctx context.Context, botID string) ([]protocol.BotConnectorItemDTO, error) {
+	if strings.TrimSpace(botID) == "" {
+		return nil, nil
+	}
+	uid, gen := s.currentConnGen()
+	bs := s.BotState(botID)
+
+	if s.isOffline() {
+		if uid != "" && s.Store != nil {
+			if cached, err := s.Store.LoadBotConnectors(uid, botID); err == nil {
+				s.applyBotConnectors(uid, gen, botID, bs, cached)
+				return cached, nil
+			}
+		}
+		return nil, nil
+	}
+
+	resp, err := s.Client.ListBotConnectors(ctx, botID)
+	if err != nil {
+		return nil, err
+	}
+	if !s.isConnGenCurrent(uid, gen) {
+		return resp.Connectors, nil
+	}
+	if uid != "" && s.Store != nil {
+		_ = s.Store.SaveBotConnectors(uid, botID, resp.Connectors)
+	}
+	s.applyBotConnectors(uid, gen, botID, bs, resp.Connectors)
+	return resp.Connectors, nil
+}
+
+func (s *AppState) UpdateBotConnector(ctx context.Context, botID, sourceKey string, isEnabled bool) ([]protocol.BotConnectorItemDTO, error) {
+	if strings.TrimSpace(botID) == "" || strings.TrimSpace(sourceKey) == "" {
+		return nil, errors.New("botID 和 sourceKey 不能为空")
+	}
+	uid, gen := s.currentConnGen()
+	bs := s.BotState(botID)
+	resp, err := s.Client.UpdateBotConnector(ctx, botID, sourceKey, isEnabled)
+	if err != nil {
+		return nil, err
+	}
+	if !s.isConnGenCurrent(uid, gen) {
+		return resp.Connectors, nil
+	}
+	if uid != "" && s.Store != nil {
+		_ = s.Store.SaveBotConnectors(uid, botID, resp.Connectors)
+	}
+	s.applyBotConnectors(uid, gen, botID, bs, resp.Connectors)
+	return resp.Connectors, nil
+}
+
+func (s *AppState) applyBotConnectors(uid string, gen uint64, botID string, bs *BotChatState, items []protocol.BotConnectorItemDTO) {
+	cp := append([]protocol.BotConnectorItemDTO(nil), items...)
+	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) || s.deletedBots[botID] {
+		s.mu.Unlock()
+		return
+	}
+	if s.cachedBotConnectors == nil {
+		s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
+	}
+	s.cachedBotConnectors[botID] = cp
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		if bs != nil {
+			bs.Connectors.Set(append([]protocol.BotConnectorItemDTO(nil), cp...))
+		}
+	})
+}
+
+func (s *AppState) refreshOpenBotConnectorsAsync() {
+	s.mu.RLock()
+	bgCtx := s.bgCtx
+	selectedID := s.cachedSelectedBotID
+	ids := make([]string, 0, len(s.botStates)+1)
+	seen := make(map[string]bool)
+	if selectedID != "" {
+		ids = append(ids, selectedID)
+		seen[selectedID] = true
+	}
+	for id := range s.botStates {
+		if !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	s.mu.RUnlock()
+	if len(ids) == 0 {
+		return
+	}
+	go func() {
+		for _, id := range ids {
+			if bgCtx.Err() != nil {
+				return
+			}
+			_, _ = s.LoadBotConnectors(bgCtx, id)
+		}
+	}()
+}
+
+// --- Admin Connections AppState Methods ---
+
+func (s *AppState) LoadAdminConnections(ctx context.Context) error {
+	uid, gen := s.currentConnGen()
+	apps, err := s.Client.AdminListOAuthApps(ctx)
+	if err != nil {
+		return err
+	}
+	servers, err := s.Client.AdminListMCPServers(ctx)
+	if err != nil {
+		return err
+	}
+	policy, err := s.Client.AdminGetPersonalMCPPolicy(ctx)
+	if err != nil {
+		return err
+	}
+	if !s.isConnGenCurrent(uid, gen) {
+		return nil
+	}
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		s.AdminOAuthApps.Set(append([]protocol.AdminOAuthAppDTO(nil), apps...))
+		s.AdminMCPServers.Set(append([]protocol.MCPServerDTO(nil), servers...))
+		p := policy
+		s.AdminPersonalMCPPolicy.Set(&p)
+	})
+	return nil
+}
+
+func (s *AppState) AdminUpsertOAuthApp(ctx context.Context, provider protocol.OAuthProvider, req protocol.UpsertOAuthAppRequest) (protocol.AdminOAuthAppDTO, error) {
+	dto, err := s.Client.AdminUpsertOAuthApp(ctx, provider, req)
+	if err != nil {
+		return protocol.AdminOAuthAppDTO{}, err
+	}
+	_ = s.LoadAdminConnections(ctx)
+	_, _ = s.LoadConnectionsOverview(ctx)
+	return dto, nil
+}
+
+func (s *AppState) AdminCreateMCPServer(ctx context.Context, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	srv, err := s.Client.AdminCreateMCPServer(ctx, req)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	_ = s.LoadAdminConnections(ctx)
+	_, _ = s.LoadConnectionsOverview(ctx)
+	s.refreshOpenBotConnectorsAsync()
+	return srv, nil
+}
+
+func (s *AppState) AdminUpdateMCPServer(ctx context.Context, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	srv, err := s.Client.AdminUpdateMCPServer(ctx, serverID, req)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	_ = s.LoadAdminConnections(ctx)
+	_, _ = s.LoadConnectionsOverview(ctx)
+	s.refreshOpenBotConnectorsAsync()
+	return srv, nil
+}
+
+func (s *AppState) AdminDeleteMCPServer(ctx context.Context, serverID string) error {
+	if err := s.Client.AdminDeleteMCPServer(ctx, serverID); err != nil {
+		return err
+	}
+	_ = s.LoadAdminConnections(ctx)
+	_, _ = s.LoadConnectionsOverview(ctx)
+	s.refreshOpenBotConnectorsAsync()
+	return nil
+}
+
+func (s *AppState) AdminTestMCPServer(ctx context.Context, serverID string) (protocol.TestMCPServerResponse, error) {
+	resp, err := s.Client.AdminTestMCPServer(ctx, serverID)
+	if err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	_ = s.LoadAdminConnections(ctx)
+	_, _ = s.LoadConnectionsOverview(ctx)
+	return resp, nil
+}
+
+func (s *AppState) AdminTestMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	return s.Client.AdminTestMCPServerConfig(ctx, req)
+}
+
+func (s *AppState) AdminUpdatePersonalMCPPolicy(ctx context.Context, req protocol.PersonalMCPPolicyDTO) (protocol.PersonalMCPPolicyDTO, error) {
+	uid, gen := s.currentConnGen()
+	policy, err := s.Client.AdminUpdatePersonalMCPPolicy(ctx, req)
+	if err != nil {
+		return protocol.PersonalMCPPolicyDTO{}, err
+	}
+	if !s.isConnGenCurrent(uid, gen) {
+		return policy, nil
+	}
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		p := policy
+		s.AdminPersonalMCPPolicy.Set(&p)
+	})
+	_, _ = s.LoadConnectionsOverview(ctx)
+	return policy, nil
+}
+
+// --- Tool Approval 6-State Lifecycle & Concurrency Dedupe ---
+
+func (s *AppState) claimApprovalInFlight(approvalID string) (string, uint64, bool) {
+	if strings.TrimSpace(approvalID) == "" {
+		return "", 0, false
+	}
+	s.mu.Lock()
+	uid := s.cachedUserID
+	gen := s.connCacheGen
+	if s.approvalInFlight == nil {
+		s.approvalInFlight = make(map[string]bool)
+	}
+	if s.approvalInFlight[approvalID] {
+		s.mu.Unlock()
+		return "", 0, false
+	}
+	s.approvalInFlight[approvalID] = true
+	busyCopy := copyBoolMap(s.approvalInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		s.ApprovalBusyIDs.Set(busyCopy)
+	})
+	return uid, gen, true
+}
+
+func (s *AppState) releaseApprovalInFlight(uid string, gen uint64, approvalID string) {
+	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.approvalInFlight, approvalID)
+	busyCopy := copyBoolMap(s.approvalInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		s.ApprovalBusyIDs.Set(busyCopy)
+	})
+}
+
+func copyBoolMap(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+// ApproveToolApproval approves a pending write-tool card with strict client-side concurrency
+// deduplication, optimistic executing state, 409 state sync, and non-blocking resume handling
+// (never interrupting any active stream on a newer message).
+func (s *AppState) ApproveToolApproval(ctx context.Context, approval protocol.ToolApprovalDTO) (protocol.ApprovalDecisionResponse, error) {
+	if approval.ID == "" {
+		return protocol.ApprovalDecisionResponse{}, errors.New("缺少确认卡片 ID")
+	}
+	if approval.Status != protocol.ToolApprovalPending {
+		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
+	}
+	uid, gen, claimed := s.claimApprovalInFlight(approval.ID)
+	if !claimed {
+		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
+	}
+	defer s.releaseApprovalInFlight(uid, gen, approval.ID)
+
+	// Optimistic transition to executing so button immediately disables and shows "正在执行…".
+	optimistic := approval
+	optimistic.Status = protocol.ToolApprovalExecuting
+	s.UpsertApprovalLocal(approval.BotID, approval.MessageID, optimistic)
+
+	resp, err := s.Client.ApproveToolApproval(ctx, approval.ID)
+	if !s.isConnGenCurrent(uid, gen) {
+		return resp, err
+	}
+	if err != nil {
+		var conflictErr *ApprovalConflictError
+		if errors.As(err, &conflictErr) && conflictErr.Latest.ID != "" {
+			s.UpsertApprovalLocal(conflictErr.Latest.BotID, conflictErr.Latest.MessageID, conflictErr.Latest)
+			return protocol.ApprovalDecisionResponse{Approval: conflictErr.Latest}, err
+		}
+		// Roll back optimistic executing state to original pending snapshot on transient error.
+		s.UpsertApprovalLocal(approval.BotID, approval.MessageID, approval)
+		return protocol.ApprovalDecisionResponse{}, err
+	}
+
+	s.UpsertApprovalLocal(resp.Approval.BotID, resp.Approval.MessageID, resp.Approval)
+
+	// PM Rule (a)/(b): attach resumed run ONLY if server launched one AND this bot is currently idle.
+	if resp.RunID != "" && s.ActiveRunForBot(resp.Approval.BotID) == nil {
+		s.AttachRunStream(resp.Approval.BotID, resp.RunID, "", resp.Approval.MessageID)
+	}
+	return resp, nil
+}
+
+// CancelToolApproval cancels a pending write-tool card without interrupting any active stream.
+func (s *AppState) CancelToolApproval(ctx context.Context, approval protocol.ToolApprovalDTO) (protocol.ApprovalDecisionResponse, error) {
+	if approval.ID == "" {
+		return protocol.ApprovalDecisionResponse{}, errors.New("缺少确认卡片 ID")
+	}
+	if approval.Status != protocol.ToolApprovalPending {
+		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
+	}
+	uid, gen, claimed := s.claimApprovalInFlight(approval.ID)
+	if !claimed {
+		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
+	}
+	defer s.releaseApprovalInFlight(uid, gen, approval.ID)
+
+	resp, err := s.Client.CancelToolApproval(ctx, approval.ID)
+	if !s.isConnGenCurrent(uid, gen) {
+		return resp, err
+	}
+	if err != nil {
+		var conflictErr *ApprovalConflictError
+		if errors.As(err, &conflictErr) && conflictErr.Latest.ID != "" {
+			s.UpsertApprovalLocal(conflictErr.Latest.BotID, conflictErr.Latest.MessageID, conflictErr.Latest)
+			return protocol.ApprovalDecisionResponse{Approval: conflictErr.Latest}, err
+		}
+		return protocol.ApprovalDecisionResponse{}, err
+	}
+
+	s.UpsertApprovalLocal(resp.Approval.BotID, resp.Approval.MessageID, resp.Approval)
+
+	if resp.RunID != "" && s.ActiveRunForBot(resp.Approval.BotID) == nil {
+		s.AttachRunStream(resp.Approval.BotID, resp.RunID, "", resp.Approval.MessageID)
+	}
+	return resp, nil
+}
+
+// UpsertApprovalLocal merges a ToolApprovalDTO into the target message across SQLite,
+// in-memory caches, BotChatState, and the main window Messages signal without disturbing active runs.
+func (s *AppState) UpsertApprovalLocal(botID, messageID string, approval protocol.ToolApprovalDTO) {
+	if approval.ID == "" {
+		return
+	}
+	if botID == "" {
+		botID = approval.BotID
+	}
+	if messageID == "" {
+		messageID = approval.MessageID
+	}
+	if botID == "" || messageID == "" {
+		return
+	}
+
+	uid, gen := s.currentConnGen()
+	bs := s.peekBotState(botID)
+
+	var updatedForStore *protocol.MessageDTO
+	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	if list, ok := s.cachedBotMessages[botID]; ok {
+		if next, patched := patchMessageApproval(list, messageID, approval); patched != nil {
+			s.cachedBotMessages[botID] = next
+			cp := *patched
+			updatedForStore = &cp
+		}
+	}
+	if s.cachedMessagesBotID == botID {
+		if next, patched := patchMessageApproval(s.cachedMessages, messageID, approval); patched != nil {
+			s.cachedMessages = next
+			if updatedForStore == nil {
+				cp := *patched
+				updatedForStore = &cp
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if uid != "" && s.Store != nil {
+		if updatedForStore != nil {
+			_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{*updatedForStore})
+		} else if cached, err := s.Store.ListMessages(uid, botID, 100); err == nil {
+			if _, patched := patchMessageApproval(cached, messageID, approval); patched != nil {
+				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{*patched})
+			}
+		}
+	}
+
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		if bs != nil {
+			if next, patched := patchMessageApproval(bs.Messages.Peek(), messageID, approval); patched != nil {
+				bs.Messages.Set(next)
+			}
+		}
+		if s.SelectedBotID.Peek() == botID {
+			if next, patched := patchMessageApproval(s.Messages.Peek(), messageID, approval); patched != nil {
+				s.Messages.Set(next)
+			}
+		}
+	})
+}
+
+func patchMessageApproval(list []protocol.MessageDTO, messageID string, approval protocol.ToolApprovalDTO) ([]protocol.MessageDTO, *protocol.MessageDTO) {
+	if len(list) == 0 {
+		return nil, nil
+	}
+	idx := -1
+	for i := range list {
+		if list[i].ID == messageID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, nil
+	}
+	out := make([]protocol.MessageDTO, len(list))
+	copy(out, list)
+	msg := out[idx]
+	approvals := make([]protocol.ToolApprovalDTO, len(msg.Approvals))
+	copy(approvals, msg.Approvals)
+
+	found := false
+	for i := range approvals {
+		if approvals[i].ID == approval.ID {
+			approvals[i] = approval
+			found = true
+			break
+		}
+	}
+	if !found {
+		approvals = append(approvals, approval)
+	}
+	msg.Approvals = approvals
+	if approval.Status == protocol.ToolApprovalPending && msg.Status == protocol.MessageStatusStreaming {
+		msg.Status = protocol.MessageStatusAwaitingApproval
+	} else if approval.Status != protocol.ToolApprovalPending && approval.Status != protocol.ToolApprovalExecuting && msg.Status == protocol.MessageStatusAwaitingApproval {
+		hasOpen := false
+		for _, a := range msg.Approvals {
+			if a.Status == protocol.ToolApprovalPending || a.Status == protocol.ToolApprovalExecuting {
+				hasOpen = true
+				break
+			}
+		}
+		if !hasOpen {
+			msg.Status = protocol.MessageStatusCompleted
+		}
+	}
+	out[idx] = msg
+	cp := msg
+	return out, &cp
+}

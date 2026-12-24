@@ -38,11 +38,56 @@ type ToolResult struct {
 	IsError bool   `json:"is_error,omitempty"`
 }
 
+type ContentPartType string
+
+const (
+	ContentPartText  ContentPartType = "text"
+	ContentPartImage ContentPartType = "image"
+)
+
+type ContentPart struct {
+	Type     ContentPartType `json:"type"`
+	Text     string          `json:"text,omitempty"`
+	MIMEType string          `json:"mime_type,omitempty"`
+	Data     []byte          `json:"-"`
+}
+
 type ChatMessage struct {
-	Role       Role        `json:"role"`
-	Content    string      `json:"content"`
-	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
-	ToolResult *ToolResult `json:"tool_result,omitempty"`
+	Role       Role          `json:"role"`
+	Content    string        `json:"content"`
+	Parts      []ContentPart `json:"parts,omitempty"`
+	ToolCalls  []ToolCall    `json:"tool_calls,omitempty"`
+	ToolResult *ToolResult   `json:"tool_result,omitempty"`
+}
+
+// HasImageParts reports whether the message carries at least one non-empty image part.
+func (m ChatMessage) HasImageParts() bool {
+	for _, p := range m.Parts {
+		if p.Type == ContentPartImage && len(p.Data) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// CombinedText returns the concatenated text content of Parts (falling back to Content).
+func (m ChatMessage) CombinedText() string {
+	if len(m.Parts) == 0 {
+		return m.Content
+	}
+	var sb strings.Builder
+	for _, p := range m.Parts {
+		if p.Type == ContentPartText && p.Text != "" {
+			if sb.Len() > 0 {
+				sb.WriteString("\n\n")
+			}
+			sb.WriteString(p.Text)
+		}
+	}
+	if sb.Len() == 0 {
+		return m.Content
+	}
+	return sb.String()
 }
 
 // TokenUsage captures 4-dimensional token usage for exact micro-USD billing and cache-hit reporting.

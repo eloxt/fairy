@@ -28,6 +28,25 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	sortBotSections(sortedSections)
 
 	prevUserID := s.currentUserID()
+	if prevUserID != "" && prevUserID != boot.User.ID {
+		s.mu.Lock()
+		s.clearAttachmentCachesLocked()
+		s.clearConnectionsCacheLocked()
+		s.clearSchedulesCacheLocked()
+		s.mu.Unlock()
+		s.removeAttachmentDiskCache(prevUserID, "")
+		s.bumpAttachmentThumbVersion()
+		s.dispatch(func() {
+			s.ConnectionsOverview.Set(nil)
+			s.ApprovalBusyIDs.Set(map[string]bool{})
+			s.HighlightedApprovalID.Set("")
+			s.Schedules.Set(protocol.ListSchedulesResponse{})
+			s.SchedulesError.Set("")
+			s.AdminOAuthApps.Set(nil)
+			s.AdminMCPServers.Set(nil)
+			s.AdminPersonalMCPPolicy.Set(nil)
+		})
+	}
 	s.setCachedUserID(boot.User.ID)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(boot.User)
@@ -68,6 +87,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	s.cachedOfflineMode = false
 	s.mu.Unlock()
 
+	s.SyncActiveModelVisionFromModels(boot.Models)
 	s.dispatch(func() {
 		u := boot.User
 		s.CurrentUser.Set(&u)
@@ -90,6 +110,8 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	s.syncUserAvatarAsync(boot.User)
 
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
+	_, _ = s.LoadConnectionsOverview(ctx)
+	_, _ = s.LoadSchedules(ctx)
 	if selectedID != "" {
 		_ = s.SelectBot(ctx, selectedID)
 	}
@@ -227,6 +249,31 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 				s.CurrentUser.Set(&cp)
 			})
 			s.syncUserAvatarAsync(u)
+		}
+
+	case protocol.SyncEntityConnection:
+		s.mu.RLock()
+		bgCtx := s.bgCtx
+		s.mu.RUnlock()
+		go func() {
+			_, _ = s.LoadConnectionsOverview(bgCtx)
+			s.refreshOpenBotConnectorsAsync()
+		}()
+
+	case protocol.SyncEntityApproval:
+		var ap protocol.ToolApprovalDTO
+		if json.Unmarshal(raw, &ap) == nil && ap.ID != "" {
+			s.UpsertApprovalLocal(ap.BotID, ap.MessageID, ap)
+		}
+
+	case protocol.SyncEntitySchedule:
+		if evt.Op == protocol.SyncOpDelete {
+			s.RemoveScheduleLocal(evt.EntityID)
+			return
+		}
+		var sc protocol.ScheduleDTO
+		if json.Unmarshal(raw, &sc) == nil && sc.ID != "" {
+			s.UpsertScheduleLocal(sc)
 		}
 	}
 }
@@ -411,10 +458,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 					b.LastMessageSeq = data.Message.Seq
 					at := data.Message.CreatedAt
 					b.LastMessageAt = &at
-					b.LastMessagePreview = data.Message.Content
-					if len(b.LastMessagePreview) > 120 {
-						b.LastMessagePreview = b.LastMessagePreview[:120] + "..."
-					}
+					b.LastMessagePreview = BuildAttachmentPreview(data.Message.Content, data.Message.Attachments)
 					if !s.isBotViewed(data.BotID) && data.Message.Role == protocol.MessageRoleAssistant {
 						b.UnreadCount++
 					}
@@ -464,6 +508,59 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 				s.CurrentUser.Set(&cp)
 			})
 			s.syncUserAvatarAsync(u)
+		}
+
+	case protocol.UserEventConnectionUpdated:
+		var data protocol.ConnectionUpdatedEventData
+		_ = json.Unmarshal(rawData, &data)
+		s.mu.RLock()
+		bgCtx := s.bgCtx
+		s.mu.RUnlock()
+		go func() {
+			_, _ = s.LoadConnectionsOverview(bgCtx)
+			if data.BotID != "" {
+				_, _ = s.LoadBotConnectors(bgCtx, data.BotID)
+			} else {
+				s.refreshOpenBotConnectorsAsync()
+			}
+		}()
+
+	case protocol.UserEventApprovalUpdated:
+		var data protocol.ApprovalUpdatedEventData
+		if json.Unmarshal(rawData, &data) == nil && data.Approval.ID != "" {
+			s.UpsertApprovalLocal(data.BotID, data.MessageID, data.Approval)
+		}
+
+	case protocol.UserEventScheduleUpdated:
+		var data protocol.ScheduleUpdatedEventData
+		if json.Unmarshal(rawData, &data) == nil {
+			if data.Deleted || (data.Schedule != nil && data.Schedule.Status == protocol.ScheduleStatusDeleted) {
+				s.RemoveScheduleLocal(data.ScheduleID)
+			} else if data.Schedule != nil && data.Schedule.ID != "" {
+				s.UpsertScheduleLocal(*data.Schedule)
+			} else {
+				s.mu.RLock()
+				bgCtx := s.bgCtx
+				s.mu.RUnlock()
+				go func() {
+					_, _ = s.LoadSchedules(bgCtx)
+				}()
+			}
+		}
+
+	case protocol.UserEventScheduleTriggered:
+		var data protocol.ScheduleTriggeredEventData
+		if json.Unmarshal(rawData, &data) == nil && data.BotID != "" {
+			if data.BotName == "" {
+				if b := s.findBot(data.BotID); b != nil {
+					data.BotName = b.Name
+				}
+			}
+			if s.OnScheduleTriggeredNotify != nil {
+				s.OnScheduleTriggeredNotify(data)
+			} else if s.OnRunFinishedNotify != nil {
+				s.OnRunFinishedNotify(data.BotID, data.BotName, data.Preview)
+			}
 		}
 	}
 }

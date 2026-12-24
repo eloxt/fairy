@@ -65,10 +65,12 @@ type SSEErrorPayload struct {
 // Reserved V2 / V3+ tool & sandbox approval payloads.
 
 type SSEToolStartPayload struct {
-	CallID   string         `json:"call_id"`
-	ToolName string         `json:"tool_name"`
-	Provider string         `json:"provider,omitempty"`
-	Input    map[string]any `json:"input,omitempty"`
+	CallID        string         `json:"call_id"`
+	ToolName      string         `json:"tool_name"`
+	Provider      string         `json:"provider,omitempty"`
+	SourceKey     string         `json:"source_key,omitempty"`
+	DisplayStatus string         `json:"display_status,omitempty"`
+	Input         map[string]any `json:"input,omitempty"`
 }
 
 type SSEToolProgressPayload struct {
@@ -89,11 +91,13 @@ type SSEToolEndPayload struct {
 }
 
 type SSEApprovalRequiredPayload struct {
-	ApprovalID string         `json:"approval_id"`
-	CallID     string         `json:"call_id"`
-	ToolName   string         `json:"tool_name"`
-	Action     string         `json:"action"`
-	RiskLevel  string         `json:"risk_level,omitempty"`
-	Details    map[string]any `json:"details,omitempty"`
-	ExpiresAt  *time.Time     `json:"expires_at,omitempty"`
+	ApprovalID string           `json:"approval_id"`
+	CallID     string           `json:"call_id"`
+	ToolName   string           `json:"tool_name"`
+	Action     string           `json:"action"`
+	RiskLevel  string           `json:"risk_level,omitempty"`
+	Details    map[string]any   `json:"details,omitempty"`
+	ExpiresAt  *time.Time       `json:"expires_at,omitempty"`
+	MessageID  string           `json:"message_id,omitempty"`
+	Approval   *ToolApprovalDTO `json:"approval,omitempty"`
 }

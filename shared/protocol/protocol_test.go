@@ -415,3 +415,141 @@ func TestV18UserAvatarChangePasswordAndUserUpdatedSerialization(t *testing.T) {
 		t.Fatalf("unexpected MaxUserAvatarBytes: %d", MaxUserAvatarBytes)
 	}
 }
+
+func TestV22ConnectorsMCPAndApprovalsSerialization(t *testing.T) {
+	if !OAuthProviderGoogle.IsValid() || !OAuthProviderNotion.IsValid() || !OAuthProviderGitHub.IsValid() || OAuthProvider("slack").IsValid() {
+		t.Fatal("unexpected OAuthProvider validation")
+	}
+	if ConnectorGoogleCalendar.SourceKey() != "oauth:google_calendar" || ConnectorGoogleGmail.SourceKey() != "oauth:google_gmail" {
+		t.Fatal("unexpected google source keys")
+	}
+	if MCPSourceKey("srv-1") != "mcp:srv-1" {
+		t.Fatal("unexpected MCP source key")
+	}
+
+	approval := ToolApprovalDTO{
+		ID:           "apr-1",
+		OperationID:  "op-1",
+		BotID:        "bot-1",
+		MessageID:    "msg-1",
+		Source:       ToolApprovalSourceChat,
+		SourceKey:    ConnectorGoogleCalendar.SourceKey(),
+		ServiceLabel: "Google 日历",
+		ToolCallID:   "call-1",
+		ToolName:     "google_calendar_create_event",
+		HumanTitle:   "在 Google 日历创建日程",
+		HumanFields: []ToolApprovalFieldDTO{
+			{Label: "日程标题", Value: "产品评审"},
+			{Label: "时间", Value: "明天 10:00–11:00"},
+		},
+		RiskLevel: ToolApprovalRiskWrite,
+		Status:    ToolApprovalPending,
+	}
+	msg := MessageDTO{
+		ID:        "msg-1",
+		Status:    MessageStatusAwaitingApproval,
+		Approvals: []ToolApprovalDTO{approval},
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal MessageDTO with approvals: %v", err)
+	}
+	var decoded MessageDTO
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal MessageDTO with approvals: %v", err)
+	}
+	if decoded.Status != MessageStatusAwaitingApproval || len(decoded.Approvals) != 1 || decoded.Approvals[0].HumanTitle != "在 Google 日历创建日程" {
+		t.Fatalf("unexpected decoded message: %+v", decoded)
+	}
+
+	evt := UserEventEnvelope{
+		Event:  UserEventApprovalUpdated,
+		UserID: "u-1",
+		Data: ApprovalUpdatedEventData{
+			BotID:     "bot-1",
+			MessageID: "msg-1",
+			Approval:  approval,
+		},
+	}
+	if _, err := json.Marshal(evt); err != nil {
+		t.Fatalf("marshal approval_updated event: %v", err)
+	}
+}
+
+func TestV23SchedulesAndScheduledRunUsageSerialization(t *testing.T) {
+	if !CallTypeScheduledRun.IsValid() {
+		t.Fatal("expected CallTypeScheduledRun to be valid")
+	}
+	if CallTypeToGroup(CallTypeScheduledRun) != CallGroupScheduled {
+		t.Fatalf("CallTypeToGroup(scheduled_run) = %s, want %s", CallTypeToGroup(CallTypeScheduledRun), CallGroupScheduled)
+	}
+	for _, k := range []ScheduleKind{ScheduleKindOnce, ScheduleKindDaily, ScheduleKindWeekdays, ScheduleKindWeekly, ScheduleKindMonthly} {
+		if !k.IsValid() {
+			t.Fatalf("expected ScheduleKind %q to be valid", k)
+		}
+	}
+	if ScheduleKind("cron").IsValid() {
+		t.Fatal("cron must not be a valid ScheduleKind")
+	}
+
+	dom := 15
+	dto := ScheduleDTO{
+		ID:             "sch-1",
+		UserID:         "u-1",
+		BotID:          "bot-1",
+		BotName:        "Fairy",
+		Title:          "每日早报",
+		Instruction:    "总结今天日程",
+		Kind:           ScheduleKindMonthly,
+		TimeOfDay:      "08:30",
+		DayOfMonth:     &dom,
+		Timezone:       "Asia/Shanghai",
+		Status:         ScheduleStatusActive,
+		CreatedBy:      "chat",
+	}
+	raw, err := json.Marshal(dto)
+	if err != nil {
+		t.Fatalf("marshal ScheduleDTO: %v", err)
+	}
+	var decoded ScheduleDTO
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal ScheduleDTO: %v", err)
+	}
+	if decoded.Kind != ScheduleKindMonthly || decoded.DayOfMonth == nil || *decoded.DayOfMonth != 15 || decoded.Timezone != "Asia/Shanghai" {
+		t.Fatalf("unexpected decoded ScheduleDTO: %+v", decoded)
+	}
+
+	updEvt := UserEventEnvelope{
+		Event:  UserEventScheduleUpdated,
+		UserID: "u-1",
+		Data: ScheduleUpdatedEventData{
+			ScheduleID: dto.ID,
+			BotID:      dto.BotID,
+			Schedule:   &dto,
+		},
+	}
+	if _, err := json.Marshal(updEvt); err != nil {
+		t.Fatalf("marshal schedule_updated event: %v", err)
+	}
+
+	trigEvt := UserEventEnvelope{
+		Event:  UserEventScheduleTriggered,
+		UserID: "u-1",
+		Data: ScheduleTriggeredEventData{
+			BotID:         "bot-1",
+			BotName:       "Fairy",
+			ScheduleID:    "sch-1",
+			ScheduleRunID: "run-1",
+			MessageID:     "msg-1",
+			Preview:       "今日日程摘要",
+		},
+	}
+	if _, err := json.Marshal(trigEvt); err != nil {
+		t.Fatalf("marshal schedule_triggered event: %v", err)
+	}
+
+	pol := DefaultSchedulePolicy()
+	if pol.MaxActivePerUser != 20 || pol.CatchupWindowMinutes != 15 || pol.OnceLateNoticeMaxHours != 24 || pol.MaxConsecutiveFailures != 3 {
+		t.Fatalf("unexpected default schedule policy: %+v", pol)
+	}
+}

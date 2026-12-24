@@ -1,0 +1,1165 @@
+package model
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"image/gif"
+	"io"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+const (
+	FolderDropNotSupportedMessage = "暂不支持上传文件夹，请选择具体图片或文档文件"
+	MaxAttachmentsExceededMessage = "单条消息最多附带 5 个附件"
+)
+
+// DraftAttachmentStatus tracks an individual pending attachment in a bot's composer queue.
+type DraftAttachmentStatus string
+
+const (
+	DraftAttachmentUploading DraftAttachmentStatus = "uploading"
+	DraftAttachmentReady     DraftAttachmentStatus = "ready"
+	DraftAttachmentFailed    DraftAttachmentStatus = "failed"
+)
+
+// DraftAttachment represents a file queued above the composer for a specific bot.
+type DraftAttachment struct {
+	LocalID    string
+	BotID      string
+	Filename   string
+	Kind       protocol.AttachmentKind
+	SizeBytes  int64
+	LocalBytes []byte
+	Status     DraftAttachmentStatus
+	Error      string
+	DTO        *protocol.AttachmentDTO
+}
+
+func cloneDraftAttachment(a DraftAttachment) DraftAttachment {
+	cp := a
+	if len(a.LocalBytes) > 0 {
+		cp.LocalBytes = append([]byte(nil), a.LocalBytes...)
+	}
+	if a.DTO != nil {
+		dtoCopy := *a.DTO
+		cp.DTO = &dtoCopy
+	}
+	return cp
+}
+
+func cloneDraftAttachments(list []DraftAttachment) []DraftAttachment {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]DraftAttachment, len(list))
+	for i, item := range list {
+		out[i] = cloneDraftAttachment(item)
+	}
+	return out
+}
+
+func draftAttachmentsFromDTOs(botID string, dtos []protocol.AttachmentDTO) []DraftAttachment {
+	if len(dtos) == 0 {
+		return nil
+	}
+	out := make([]DraftAttachment, 0, len(dtos))
+	for _, d := range dtos {
+		if d.ID == "" {
+			continue
+		}
+		dtoCopy := d
+		out = append(out, DraftAttachment{
+			LocalID:   "restored-" + d.ID,
+			BotID:     botID,
+			Filename:  d.Filename,
+			Kind:      d.Kind,
+			SizeBytes: d.SizeBytes,
+			Status:    DraftAttachmentReady,
+			DTO:       &dtoCopy,
+		})
+	}
+	return out
+}
+
+func readyDTOsFromDraftAttachments(items []DraftAttachment) []protocol.AttachmentDTO {
+	var out []protocol.AttachmentDTO
+	for _, item := range items {
+		if item.Status == DraftAttachmentReady && item.DTO != nil && item.DTO.ID != "" {
+			out = append(out, *item.DTO)
+		}
+	}
+	return out
+}
+
+// DraftNeedsVision reports whether the pending draft queue contains any image attachment
+// that strictly requires a vision-capable model. Scanned PDFs are allowed on non-vision models
+// and degrade gracefully with a user-visible readability notice.
+func DraftNeedsVision(items []DraftAttachment) bool {
+	for _, item := range items {
+		if item.Kind == protocol.AttachmentKindImage {
+			return true
+		}
+		if item.DTO != nil && item.DTO.Kind == protocol.AttachmentKindImage {
+			return true
+		}
+	}
+	return false
+}
+
+// DraftHasScannedPDF reports whether the pending draft queue includes any scanned PDF attachment.
+func DraftHasScannedPDF(items []DraftAttachment) bool {
+	for _, item := range items {
+		if item.DTO != nil && item.DTO.IsScannedPDF {
+			return true
+		}
+	}
+	return false
+}
+
+// DraftHasUploading reports whether any attachment in items is still uploading.
+func DraftHasUploading(items []DraftAttachment) bool {
+	for _, item := range items {
+		if item.Status == DraftAttachmentUploading {
+			return true
+		}
+	}
+	return false
+}
+
+// DraftHasFailed reports whether any attachment in items failed to upload.
+func DraftHasFailed(items []DraftAttachment) bool {
+	for _, item := range items {
+		if item.Status == DraftAttachmentFailed {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	attGIF87aMagic = []byte("GIF87a")
+	attGIF89aMagic = []byte("GIF89a")
+	attPDFMagic    = []byte("%PDF-")
+	attZIPMagic    = []byte{'P', 'K', 0x03, 0x04}
+)
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// SanitizeAttachmentFilename strips path prefixes and control characters from a filename
+// and truncates strictly on UTF-8 rune boundaries within the 255-byte filesystem limit.
+func SanitizeAttachmentFilename(raw string) string {
+	s := strings.ReplaceAll(raw, "\\", "/")
+	s = path.Base(strings.TrimSpace(s))
+	if s == "." || s == "/" || s == ".." {
+		s = ""
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		if r == 0 || r == '/' || r == '\\' || unicode.IsControl(r) || r == '\u202E' || r == '\u202D' {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(sb.String())
+	cleaned = strings.TrimLeft(cleaned, ".")
+	if cleaned == "" {
+		return "attachment"
+	}
+	if len(cleaned) > 255 {
+		ext := filepath.Ext(cleaned)
+		if len(ext) > 32 {
+			ext = ""
+		}
+		baseBudget := 255 - len(ext)
+		if baseBudget < 1 {
+			baseBudget = 255
+			ext = ""
+		}
+		base := truncateUTF8Bytes(strings.TrimSuffix(cleaned, ext), baseBudget)
+		if base == "" {
+			base = "attachment"
+		}
+		cleaned = base + ext
+	}
+	return cleaned
+}
+
+func buildSafeCacheFilename(attID, rawFilename string) string {
+	const maxNameBytes = 255
+	safeID := SanitizeAttachmentFilename(attID)
+	safeName := SanitizeAttachmentFilename(rawFilename)
+	prefix := safeID + "_"
+	if len(prefix)+len(safeName) <= maxNameBytes {
+		return prefix + safeName
+	}
+	if len(prefix) > 120 {
+		prefix = truncateUTF8Bytes(safeID, 119) + "_"
+	}
+	ext := filepath.Ext(safeName)
+	if len(ext) > 32 || len(prefix)+len(ext) >= maxNameBytes {
+		ext = ""
+	}
+	baseBudget := maxNameBytes - len(prefix) - len(ext)
+	if baseBudget < 1 {
+		return truncateUTF8Bytes(prefix+"file", maxNameBytes)
+	}
+	base := truncateUTF8Bytes(strings.TrimSuffix(safeName, ext), baseBudget)
+	if base == "" {
+		base = truncateUTF8Bytes("file", baseBudget)
+	}
+	return prefix + base + ext
+}
+
+// FormatAttachmentSize formats a byte count as a compact human-readable string (e.g. "2.4 MB", "180 KB").
+func FormatAttachmentSize(sizeBytes int64) string {
+	if sizeBytes < 1024 {
+		return fmt.Sprintf("%d B", sizeBytes)
+	}
+	if sizeBytes < 1024*1024 {
+		return fmt.Sprintf("%.1f KB", float64(sizeBytes)/1024.0)
+	}
+	return fmt.Sprintf("%.1f MB", float64(sizeBytes)/(1024.0*1024.0))
+}
+
+// BuildAttachmentPreview produces a compact sidebar/quote preview when a message has attachments and empty text.
+func BuildAttachmentPreview(content string, atts []protocol.AttachmentDTO) string {
+	trimmed := strings.Join(strings.Fields(strings.TrimSpace(content)), " ")
+	if trimmed != "" {
+		runes := []rune(trimmed)
+		if len(runes) > 120 {
+			return string(runes[:120]) + "..."
+		}
+		return trimmed
+	}
+	if len(atts) == 0 {
+		return ""
+	}
+	allImages := true
+	for _, a := range atts {
+		if a.Kind != protocol.AttachmentKindImage {
+			allImages = false
+			break
+		}
+	}
+	if allImages {
+		if len(atts) == 1 {
+			return "[图片]"
+		}
+		return fmt.Sprintf("[图片 ×%d]", len(atts))
+	}
+	if len(atts) == 1 {
+		return "[文档] " + atts[0].Filename
+	}
+	return fmt.Sprintf("[附件 ×%d]", len(atts))
+}
+
+func detectAttachmentImageMagicAndDims(data []byte) (string, int, int, bool) {
+	if len(data) >= len(avatarPNGMagic) && bytes.Equal(data[:len(avatarPNGMagic)], avatarPNGMagic) {
+		if w, h, ok := parsePNGDimensions(data); ok {
+			return "image/png", w, h, true
+		}
+	}
+	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		if w, h, ok := parseJPEGDimensions(data); ok {
+			return "image/jpeg", w, h, true
+		}
+	}
+	if len(data) >= 12 && bytes.Equal(data[0:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
+		if w, h, ok := parseWebPDimensions(data); ok {
+			return "image/webp", w, h, true
+		}
+	}
+	if len(data) >= 6 && (bytes.Equal(data[:6], attGIF87aMagic) || bytes.Equal(data[:6], attGIF89aMagic)) {
+		if cfg, err := gif.DecodeConfig(bytes.NewReader(data)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+			return "image/gif", cfg.Width, cfg.Height, true
+		}
+	}
+	return "", 0, 0, false
+}
+
+func looksLikeExecutableBinary(data []byte) bool {
+	if len(data) >= 4 {
+		b0, b1, b2, b3 := data[0], data[1], data[2], data[3]
+		if b0 == 0x7F && b1 == 'E' && b2 == 'L' && b3 == 'F' {
+			return true
+		}
+		if (b0 == 0xFE && b1 == 0xED && b2 == 0xFA && (b3 == 0xCE || b3 == 0xCF)) ||
+			((b0 == 0xCE || b0 == 0xCF) && b1 == 0xFA && b2 == 0xED && b3 == 0xFE) ||
+			(b0 == 0xCA && b1 == 0xFE && b2 == 0xBA && b3 == 0xBE) {
+			return true
+		}
+		if b0 == 'M' && b1 == 'Z' && bytes.IndexByte(data[:min(len(data), 512)], 0) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikePrintableText(sample []byte) bool {
+	if len(sample) == 0 {
+		return false
+	}
+	var bad, total int
+	for _, r := range string(sample) {
+		total++
+		if r == '\n' || r == '\r' || r == '\t' {
+			continue
+		}
+		if unicode.IsControl(r) {
+			bad++
+		}
+	}
+	return total > 0 && bad*20 <= total
+}
+
+// ValidateLocalAttachment checks file format, magic bytes, dimensions, and size limits before uploading to the server,
+// staying aligned with shared/protocol and server attachment validation rules.
+func ValidateLocalAttachment(rawFilename string, data []byte) (protocol.AttachmentKind, string, error) {
+	if len(data) == 0 {
+		return "", "", errors.New("附件内容为空，请重新选择文件")
+	}
+	filename := SanitizeAttachmentFilename(rawFilename)
+	ext := strings.ToLower(filepath.Ext(filename))
+
+	if mimeType, w, h, ok := detectAttachmentImageMagicAndDims(data); ok {
+		if int64(len(data)) > protocol.MaxImageAttachmentBytes {
+			return "", "", errors.New("图片附件大小不能超过 10 MB")
+		}
+		if !protocol.IsWithinAttachmentImageDimensions(w, h) {
+			return "", "", errors.New("图片分辨率不能超过 8192×8192（总像素不超过 3200 万）")
+		}
+		return protocol.AttachmentKindImage, mimeType, nil
+	}
+
+	if _, isImgExt := protocol.AttachmentImageExtensions[ext]; isImgExt {
+		return "", "", errors.New("仅支持有效的 PNG、JPEG、WebP 或 GIF 图片")
+	}
+	if _, blocked := protocol.AttachmentDisallowedExtensions[ext]; blocked {
+		return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word 或常见文本/代码文件")
+	}
+	if looksLikeExecutableBinary(data) {
+		return "", "", errors.New("不支持可执行程序或二进制文件")
+	}
+	if int64(len(data)) > protocol.MaxDocumentAttachmentBytes {
+		return "", "", errors.New("文档附件大小不能超过 20 MB")
+	}
+
+	if bytes.HasPrefix(data, attPDFMagic) {
+		return protocol.AttachmentKindDocument, "application/pdf", nil
+	}
+	if bytes.HasPrefix(data, attZIPMagic) {
+		if ext == ".docx" {
+			return protocol.AttachmentKindDocument, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", nil
+		}
+		return "", "", errors.New("仅支持 .docx 格式的 Word 文档")
+	}
+	if ext == ".pdf" || ext == ".docx" {
+		return "", "", errors.New("文件内容与格式不匹配，请检查后重试")
+	}
+
+	// Plain text / Markdown / structured / source code heuristic: no NUL in first 8 KiB + valid UTF-8.
+	cleanedBytes := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+	sniff := cleanedBytes
+	if len(sniff) > 8*1024 {
+		sniff = sniff[:8*1024]
+	}
+	if bytes.IndexByte(sniff, 0) >= 0 || !utf8.Valid(cleanedBytes) {
+		return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word 或常见文本/代码文件")
+	}
+	mimeType, knownExt := protocol.TextDocumentMIMEForFilename(filename)
+	if !knownExt {
+		if ext == "" {
+			if !looksLikePrintableText(cleanedBytes[:min(len(cleanedBytes), 4096)]) {
+				return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word 或常见文本/代码文件")
+			}
+			mimeType = "text/plain; charset=utf-8"
+		} else {
+			return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word 或常见文本/代码文件")
+		}
+	}
+	return protocol.AttachmentKindDocument, mimeType, nil
+}
+
+// ValidateAndReadAttachmentPath stats a local path (rejecting directories and oversized files before reading)
+// and validates its contents for V2.1 upload.
+func ValidateAndReadAttachmentPath(p string) (filename string, kind protocol.AttachmentKind, data []byte, err error) {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return "", "", nil, errors.New("文件路径无效")
+	}
+	info, statErr := os.Stat(trimmed)
+	if statErr != nil {
+		return "", "", nil, errors.New("无法读取所选文件")
+	}
+	if info.IsDir() {
+		return "", "", nil, errors.New(FolderDropNotSupportedMessage)
+	}
+	filename = SanitizeAttachmentFilename(trimmed)
+	ext := strings.ToLower(filepath.Ext(filename))
+	if _, isImgExt := protocol.AttachmentImageExtensions[ext]; isImgExt && info.Size() > protocol.MaxImageAttachmentBytes {
+		return "", "", nil, errors.New("图片附件大小不能超过 10 MB")
+	}
+	if info.Size() > protocol.MaxDocumentAttachmentBytes {
+		return "", "", nil, errors.New("文档附件大小不能超过 20 MB")
+	}
+	f, openErr := os.Open(trimmed)
+	if openErr != nil {
+		return "", "", nil, errors.New("无法打开所选文件")
+	}
+	defer f.Close()
+	buf, readErr := io.ReadAll(io.LimitReader(f, protocol.MaxDocumentAttachmentBytes+1))
+	if readErr != nil {
+		return "", "", nil, errors.New("读取文件失败")
+	}
+	kind, _, valErr := ValidateLocalAttachment(filename, buf)
+	if valErr != nil {
+		return "", "", nil, valErr
+	}
+	return filename, kind, buf, nil
+}
+
+// --- AppState Vision Capability & Attachment Methods ---
+
+// SetAttachmentCacheDir sets the local disk temp directory used for downloaded documents ("Open with default app").
+// Cleaned automatically on logout, account switch, or bot deletion.
+func (s *AppState) SetAttachmentCacheDir(dir string) {
+	s.mu.Lock()
+	s.attachmentCacheDir = strings.TrimSpace(dir)
+	s.mu.Unlock()
+}
+
+// CurrentUserID returns the currently authenticated user's ID in a thread-safe manner.
+func (s *AppState) CurrentUserID() string {
+	return s.currentUserID()
+}
+
+// ActiveVisionSupported reports whether the currently enabled main chat model supports vision input.
+func (s *AppState) ActiveVisionSupported() bool {
+	s.mu.RLock()
+	v := s.cachedVisionSupported
+	s.mu.RUnlock()
+	return v
+}
+
+// SetActiveModelSupportsVision updates the cached and reactive vision capability flag.
+func (s *AppState) SetActiveModelSupportsVision(supported bool) {
+	s.mu.Lock()
+	s.cachedVisionSupported = supported
+	s.mu.Unlock()
+	s.dispatch(func() {
+		s.ActiveModelSupportsVision.Set(supported)
+	})
+}
+
+func deriveActiveModelVision(models []protocol.ModelDTO) bool {
+	supported := false
+	found := false
+	for _, m := range models {
+		if m.Provider == protocol.ProviderEmbedding {
+			continue
+		}
+		if m.IsEnabled {
+			supported = m.SupportsVision
+			found = true
+			break
+		}
+	}
+	if !found {
+		for _, m := range models {
+			if m.Provider != protocol.ProviderEmbedding && m.IsDefault {
+				supported = m.SupportsVision
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		for _, m := range models {
+			if m.Provider != protocol.ProviderEmbedding {
+				supported = m.SupportsVision
+				break
+			}
+		}
+	}
+	return supported
+}
+
+// SyncActiveModelVisionFromModels derives the active main chat model's SupportsVision capability from models
+// without ever exposing model identifiers to normal users.
+func (s *AppState) SyncActiveModelVisionFromModels(models []protocol.ModelDTO) bool {
+	supported := deriveActiveModelVision(models)
+	s.SetActiveModelSupportsVision(supported)
+	return supported
+}
+
+// SyncActiveModelVisionOnUI updates the cached and reactive vision flag directly on the UI thread
+// (must be called inside RunOnUI so it never nests s.dispatch).
+func (s *AppState) SyncActiveModelVisionOnUI(models []protocol.ModelDTO) bool {
+	supported := deriveActiveModelVision(models)
+	s.mu.Lock()
+	s.cachedVisionSupported = supported
+	s.mu.Unlock()
+	s.ActiveModelSupportsVision.Set(supported)
+	return supported
+}
+
+// RefreshActiveModelVision refreshes the active main chat model's vision capability via GET /v1/auth/me.
+func (s *AppState) RefreshActiveModelVision(ctx context.Context) (bool, error) {
+	me, err := s.Client.MeFull(ctx)
+	if err != nil {
+		return s.ActiveVisionSupported(), err
+	}
+	s.SetActiveModelSupportsVision(me.ActiveModelSupportsVision)
+	return me.ActiveModelSupportsVision, nil
+}
+
+// DraftAttachmentsForBot returns a thread-safe copy of the pending draft attachments for botID.
+func (s *AppState) DraftAttachmentsForBot(botID string) []DraftAttachment {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneDraftAttachments(s.draftAttachments[botID])
+}
+
+func (s *AppState) publishBotDraftAttachments(botID string) {
+	if botID == "" || s.peekBotState(botID) == nil {
+		return
+	}
+	s.dispatch(func() {
+		if bs := s.peekBotState(botID); bs != nil {
+			bs.DraftAttachments.Set(s.DraftAttachmentsForBot(botID))
+		}
+	})
+}
+
+func (s *AppState) setBotAttachmentNotice(botID, msg string) {
+	bs := s.peekBotState(botID)
+	if bs == nil {
+		return
+	}
+	s.dispatch(func() {
+		bs.AttachmentNotice.Set(msg)
+	})
+}
+
+var draftPersistMu sync.Mutex
+
+func (s *AppState) persistBotDraftAttachments(uid, botID string) {
+	if uid == "" || botID == "" || s.Store == nil {
+		return
+	}
+	draftPersistMu.Lock()
+	defer draftPersistMu.Unlock()
+
+	if s.currentUserID() != uid {
+		return
+	}
+	latest := s.DraftAttachmentsForBot(botID)
+	existing, _ := s.Store.LoadDraft(uid, botID)
+	existing.PendingAttachments = readyDTOsFromDraftAttachments(latest)
+	existing.UpdatedAt = time.Now().UTC()
+	_ = s.Store.SaveDraft(uid, botID, existing)
+}
+
+// EnqueueDraftAttachmentBytes validates raw bytes (e.g. clipboard screenshot), appends an uploading item
+// to botID's draft queue, and uploads it asynchronously with (userID, botID, draftGen) guards.
+func (s *AppState) EnqueueDraftAttachmentBytes(ctx context.Context, botID, filename string, data []byte) (string, error) {
+	if botID == "" {
+		return "", errors.New("请先选择助手")
+	}
+	if s.isOffline() {
+		err := errors.New("当前处于离线只读模式")
+		s.setBotAttachmentNotice(botID, err.Error())
+		return "", err
+	}
+	kind, _, err := ValidateLocalAttachment(filename, data)
+	if err != nil {
+		s.setBotAttachmentNotice(botID, err.Error())
+		return "", err
+	}
+	if kind == protocol.AttachmentKindImage && !s.ActiveVisionSupported() {
+		s.setBotAttachmentNotice(botID, protocol.VisionUnsupportedMessage)
+		return "", errors.New(protocol.VisionUnsupportedMessage)
+	}
+
+	// Ensure shared BotChatState exists before updating signals.
+	_ = s.BotState(botID)
+
+	cleanName := SanitizeAttachmentFilename(filename)
+	localID := "draft-" + uuid.NewString()
+	bytesCopy := append([]byte(nil), data...)
+
+	s.mu.Lock()
+	if len(s.draftAttachments[botID]) >= protocol.MaxAttachmentsPerMessage {
+		s.mu.Unlock()
+		s.setBotAttachmentNotice(botID, MaxAttachmentsExceededMessage)
+		return "", errors.New(MaxAttachmentsExceededMessage)
+	}
+	startUserID := s.cachedUserID
+	if s.draftGen == nil {
+		s.draftGen = make(map[string]uint64)
+	}
+	gen := s.draftGen[botID]
+	entry := DraftAttachment{
+		LocalID:    localID,
+		BotID:      botID,
+		Filename:   cleanName,
+		Kind:       kind,
+		SizeBytes:  int64(len(bytesCopy)),
+		LocalBytes: bytesCopy,
+		Status:     DraftAttachmentUploading,
+	}
+	s.draftAttachments[botID] = append(s.draftAttachments[botID], entry)
+	bgCtx := s.bgCtx
+	s.mu.Unlock()
+
+	s.setBotAttachmentNotice(botID, "")
+	s.publishBotDraftAttachments(botID)
+
+	uploadCtx := ctx
+	if uploadCtx == nil {
+		uploadCtx = bgCtx
+	}
+	if uploadCtx == nil {
+		uploadCtx = context.Background()
+	}
+
+	go s.runDraftAttachmentUpload(uploadCtx, startUserID, botID, gen, localID, cleanName, bytesCopy)
+	return localID, nil
+}
+
+// EnqueueDraftAttachmentPaths reads and enqueues one or more local file paths (from picker, drag-drop, or clipboard files).
+// Rejects directories without recursing and returns the count added plus the first user-friendly warning if any.
+func (s *AppState) EnqueueDraftAttachmentPaths(ctx context.Context, botID string, paths []string) (int, string) {
+	if botID == "" || len(paths) == 0 {
+		return 0, ""
+	}
+	added := 0
+	firstWarn := ""
+	for _, p := range paths {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		filename, _, data, err := ValidateAndReadAttachmentPath(p)
+		if err != nil {
+			if firstWarn == "" {
+				firstWarn = err.Error()
+			}
+			continue
+		}
+		if _, err := s.EnqueueDraftAttachmentBytes(ctx, botID, filename, data); err != nil {
+			if firstWarn == "" {
+				firstWarn = err.Error()
+			}
+			continue
+		}
+		added++
+	}
+	if firstWarn != "" {
+		s.setBotAttachmentNotice(botID, firstWarn)
+	}
+	return added, firstWarn
+}
+
+func (s *AppState) runDraftAttachmentUpload(ctx context.Context, startUserID, botID string, gen uint64, localID, filename string, data []byte) {
+	dto, err := s.Client.UploadAttachment(ctx, botID, filename, data)
+
+	s.mu.Lock()
+	sameUser := s.cachedUserID == startUserID
+	stale := !sameUser || s.draftGen[botID] != gen || s.deletedBots[botID]
+	if stale {
+		s.mu.Unlock()
+		// Clean up orphan remote pending attachment if upload succeeded after draft was cleared/bot deleted/account switched.
+		if err == nil && dto.ID != "" && sameUser {
+			go func(attID string) {
+				_ = s.Client.DeleteAttachment(context.Background(), attID)
+			}(dto.ID)
+		}
+		return
+	}
+
+	list := s.draftAttachments[botID]
+	idx := -1
+	for i := range list {
+		if list[i].LocalID == localID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		if err == nil && dto.ID != "" {
+			go func(attID string) {
+				_ = s.Client.DeleteAttachment(context.Background(), attID)
+			}(dto.ID)
+		}
+		return
+	}
+
+	if err != nil {
+		list[idx].Status = DraftAttachmentFailed
+		list[idx].Error = friendlyAttachmentError(err)
+		s.draftAttachments[botID] = list
+		s.mu.Unlock()
+		s.publishBotDraftAttachments(botID)
+		return
+	}
+
+	dtoCopy := dto
+	list[idx].Status = DraftAttachmentReady
+	list[idx].Error = ""
+	if dto.Kind != "" {
+		list[idx].Kind = dto.Kind
+	}
+	if dto.Filename != "" {
+		list[idx].Filename = dto.Filename
+	}
+	if dto.SizeBytes > 0 {
+		list[idx].SizeBytes = dto.SizeBytes
+	}
+	list[idx].DTO = &dtoCopy
+	// Release local bytes for non-image documents; for images keep compact thumbnail or release raw once thumb cached.
+	if dto.Kind != protocol.AttachmentKindImage {
+		list[idx].LocalBytes = nil
+	}
+	s.draftAttachments[botID] = list
+	s.mu.Unlock()
+
+	s.publishBotDraftAttachments(botID)
+	s.persistBotDraftAttachments(startUserID, botID)
+}
+
+// RetryDraftAttachment retries uploading a previously failed attachment in botID's draft queue.
+func (s *AppState) RetryDraftAttachment(ctx context.Context, botID, localID string) error {
+	if s.isOffline() {
+		return errors.New("当前处于离线只读模式")
+	}
+	s.mu.Lock()
+	list := s.draftAttachments[botID]
+	idx := -1
+	for i := range list {
+		if list[i].LocalID == localID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return errors.New("附件不存在")
+	}
+	if list[idx].Status != DraftAttachmentFailed || len(list[idx].LocalBytes) == 0 {
+		s.mu.Unlock()
+		return errors.New("该附件无法重试上传")
+	}
+	if list[idx].Kind == protocol.AttachmentKindImage && !s.cachedVisionSupported {
+		s.mu.Unlock()
+		s.setBotAttachmentNotice(botID, protocol.VisionUnsupportedMessage)
+		return errors.New(protocol.VisionUnsupportedMessage)
+	}
+	list[idx].Status = DraftAttachmentUploading
+	list[idx].Error = ""
+	startUserID := s.cachedUserID
+	gen := s.draftGen[botID]
+	filename := list[idx].Filename
+	bytesCopy := append([]byte(nil), list[idx].LocalBytes...)
+	s.draftAttachments[botID] = list
+	bgCtx := s.bgCtx
+	s.mu.Unlock()
+
+	s.publishBotDraftAttachments(botID)
+	uploadCtx := ctx
+	if uploadCtx == nil {
+		uploadCtx = bgCtx
+	}
+	if uploadCtx == nil {
+		uploadCtx = context.Background()
+	}
+	go s.runDraftAttachmentUpload(uploadCtx, startUserID, botID, gen, localID, filename, bytesCopy)
+	return nil
+}
+
+// RemoveDraftAttachment removes a single pending attachment from botID's draft queue and deletes
+// any unattached pending remote blob in the background.
+func (s *AppState) RemoveDraftAttachment(ctx context.Context, botID, localID string) {
+	s.mu.Lock()
+	list := s.draftAttachments[botID]
+	next := make([]DraftAttachment, 0, len(list))
+	var remoteDeleteID string
+	for _, item := range list {
+		if item.LocalID == localID {
+			if item.DTO != nil && item.DTO.ID != "" && item.DTO.Status == protocol.AttachmentStatusPending {
+				remoteDeleteID = item.DTO.ID
+			}
+			continue
+		}
+		next = append(next, item)
+	}
+	s.draftAttachments[botID] = next
+	uid := s.cachedUserID
+	empty := len(next) == 0
+	s.mu.Unlock()
+
+	s.publishBotDraftAttachments(botID)
+	if empty {
+		s.setBotAttachmentNotice(botID, "")
+	}
+	s.persistBotDraftAttachments(uid, botID)
+
+	if remoteDeleteID != "" {
+		delCtx := ctx
+		if delCtx == nil {
+			delCtx = context.Background()
+		}
+		go func(id string) {
+			_ = s.Client.DeleteAttachment(delCtx, id)
+		}(remoteDeleteID)
+	}
+}
+
+// ClearDraftAttachments clears botID's draft attachment queue, invalidating in-flight uploads via draftGen.
+func (s *AppState) ClearDraftAttachments(botID string, deleteRemote bool) {
+	s.mu.Lock()
+	if s.draftGen == nil {
+		s.draftGen = make(map[string]uint64)
+	}
+	s.draftGen[botID]++
+	prev := s.draftAttachments[botID]
+	delete(s.draftAttachments, botID)
+	uid := s.cachedUserID
+	s.mu.Unlock()
+
+	s.publishBotDraftAttachments(botID)
+	s.setBotAttachmentNotice(botID, "")
+	s.persistBotDraftAttachments(uid, botID)
+
+	if deleteRemote {
+		for _, item := range prev {
+			if item.DTO != nil && item.DTO.ID != "" && item.DTO.Status == protocol.AttachmentStatusPending {
+				id := item.DTO.ID
+				go func(attID string) {
+					_ = s.Client.DeleteAttachment(context.Background(), attID)
+				}(id)
+			}
+		}
+	}
+}
+
+// SendComposerMessage validates and sends text + ready draft attachments for botID.
+// Preserves already-uploaded draft attachments if the send request fails so the user can retry without re-uploading.
+func (s *AppState) SendComposerMessage(ctx context.Context, botID, content string, replyToID *string) (protocol.SendMessageResponse, error) {
+	drafts := s.DraftAttachmentsForBot(botID)
+	if DraftHasUploading(drafts) {
+		return protocol.SendMessageResponse{}, errors.New("附件正在上传中，请稍候")
+	}
+	if DraftHasFailed(drafts) {
+		return protocol.SendMessageResponse{}, errors.New("存在上传失败的附件，请先重试或移除")
+	}
+	if len(drafts) > protocol.MaxAttachmentsPerMessage {
+		return protocol.SendMessageResponse{}, errors.New(MaxAttachmentsExceededMessage)
+	}
+	if !s.ActiveVisionSupported() && DraftNeedsVision(drafts) {
+		s.setBotAttachmentNotice(botID, protocol.VisionUnsupportedMessage)
+		return protocol.SendMessageResponse{}, &APIError{
+			StatusCode: http.StatusBadRequest,
+			Code:       protocol.ErrVisionNotSupported,
+			Message:    protocol.VisionUnsupportedMessage,
+		}
+	}
+
+	attIDs := make([]string, 0, len(drafts))
+	for _, item := range drafts {
+		if item.Status == DraftAttachmentReady && item.DTO != nil && item.DTO.ID != "" {
+			attIDs = append(attIDs, item.DTO.ID)
+		}
+	}
+	resp, err := s.SendMessageWithAttachments(ctx, botID, content, replyToID, attIDs)
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+	// Clear draft attachment queue only after server accepted and bound attachments to the message.
+	s.ClearDraftAttachments(botID, false)
+	return resp, nil
+}
+
+// --- Thumbnail & Content Caching (with strict cachedUserID isolation) ---
+
+// GetCachedThumbnail returns cached thumbnail bytes for attachmentID if owned by the active user.
+func (s *AppState) GetCachedThumbnail(attachmentID string) ([]byte, bool) {
+	if attachmentID == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.thumbCacheUserID != "" && s.thumbCacheUserID != s.cachedUserID {
+		return nil, false
+	}
+	raw, ok := s.thumbBytes[attachmentID]
+	if !ok || len(raw) == 0 {
+		return nil, false
+	}
+	return append([]byte(nil), raw...), true
+}
+
+// EnsureThumbnailLoaded lazily hydrates an image attachment thumbnail from SQLite and/or server (with ETag 304),
+// guarded by active userID & cache generation so cross-account or post-logout callbacks never pollute memory.
+func (s *AppState) EnsureThumbnailLoaded(botID string, att protocol.AttachmentDTO) {
+	if att.ID == "" || att.Kind != protocol.AttachmentKindImage {
+		return
+	}
+	s.mu.Lock()
+	uid := s.cachedUserID
+	if uid == "" {
+		s.mu.Unlock()
+		return
+	}
+	if s.thumbCacheUserID != "" && s.thumbCacheUserID != uid {
+		s.clearAttachmentCachesLocked()
+	}
+	s.thumbCacheUserID = uid
+	if len(s.thumbBytes[att.ID]) > 0 {
+		s.mu.Unlock()
+		return
+	}
+	if s.thumbInFlight[att.ID] {
+		s.mu.Unlock()
+		return
+	}
+	s.thumbInFlight[att.ID] = true
+	gen := s.attCacheGen
+	bgCtx := s.bgCtx
+	s.mu.Unlock()
+
+	if bgCtx == nil {
+		bgCtx = context.Background()
+	}
+
+	go func(startUID, bID string, a protocol.AttachmentDTO, cacheGen uint64) {
+		defer func() {
+			s.mu.Lock()
+			if s.attCacheGen == cacheGen {
+				delete(s.thumbInFlight, a.ID)
+			}
+			s.mu.Unlock()
+		}()
+
+		var cachedETag string
+		if s.Store != nil {
+			if etag, data, err := s.Store.LoadAttachmentThumb(startUID, a.ID); err == nil && len(data) > 0 {
+				cachedETag = etag
+				if s.storeThumbInMemory(startUID, bID, a.ID, etag, data, cacheGen) {
+					s.bumpAttachmentThumbVersion()
+				}
+				if a.ETag != "" && etag == a.ETag {
+					return
+				}
+			}
+		}
+
+		if s.isOffline() {
+			return
+		}
+
+		data, _, etag, notModified, err := s.Client.GetAttachmentThumbnail(bgCtx, a.ID, cachedETag)
+		if err != nil {
+			return
+		}
+		if notModified {
+			if etag != "" {
+				s.mu.Lock()
+				if s.cachedUserID == startUID && s.attCacheGen == cacheGen {
+					s.thumbETags[a.ID] = etag
+				}
+				s.mu.Unlock()
+			}
+			return
+		}
+		if len(data) == 0 {
+			return
+		}
+		if s.storeThumbInMemory(startUID, bID, a.ID, etag, data, cacheGen) {
+			if s.Store != nil {
+				_ = s.Store.SaveAttachmentThumb(startUID, bID, a.ID, etag, data)
+			}
+			s.bumpAttachmentThumbVersion()
+		}
+	}(uid, botID, att, gen)
+}
+
+func (s *AppState) storeThumbInMemory(startUID, botID, attID, etag string, data []byte, cacheGen uint64) bool {
+	cp := append([]byte(nil), data...)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cachedUserID != startUID || s.attCacheGen != cacheGen || (botID != "" && s.deletedBots[botID]) {
+		return false
+	}
+	if s.thumbBytes == nil {
+		s.thumbBytes = make(map[string][]byte)
+	}
+	if s.thumbETags == nil {
+		s.thumbETags = make(map[string]string)
+	}
+	if s.thumbBotIDs == nil {
+		s.thumbBotIDs = make(map[string]string)
+	}
+	s.thumbCacheUserID = startUID
+	s.thumbBytes[attID] = cp
+	s.thumbETags[attID] = etag
+	s.thumbBotIDs[attID] = botID
+	return true
+}
+
+func (s *AppState) bumpAttachmentThumbVersion() {
+	s.dispatch(func() {
+		s.AttachmentThumbVersion.Set(s.AttachmentThumbVersion.Peek() + 1)
+	})
+}
+
+// FetchAttachmentContent downloads the full original bytes of an attachment (with auth & ownership check).
+func (s *AppState) FetchAttachmentContent(ctx context.Context, att protocol.AttachmentDTO) ([]byte, string, error) {
+	if att.ID == "" {
+		return nil, "", errors.New("无效的附件 ID")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	data, ct, _, _, err := s.Client.GetAttachmentContent(ctx, att.ID, "")
+	if err != nil {
+		return nil, "", err
+	}
+	return data, ct, nil
+}
+
+func (s *AppState) resolvedAttachmentCacheDir() string {
+	s.mu.RLock()
+	baseDir := s.attachmentCacheDir
+	s.mu.RUnlock()
+	if baseDir == "" {
+		baseDir = filepath.Join(os.TempDir(), "fairy-desktop-attachments")
+	}
+	return baseDir
+}
+
+// DownloadAttachmentToCacheFile fetches an attachment's raw content and writes it atomically (mode 0600)
+// into a per-user/per-bot app cache directory for opening with the OS default application.
+func (s *AppState) DownloadAttachmentToCacheFile(ctx context.Context, att protocol.AttachmentDTO) (string, error) {
+	data, _, err := s.FetchAttachmentContent(ctx, att)
+	if err != nil {
+		return "", err
+	}
+	uid := s.currentUserID()
+	if uid == "" {
+		uid = "anon"
+	}
+	botID := att.BotID
+	if botID == "" {
+		botID = "shared"
+	}
+	baseDir := s.resolvedAttachmentCacheDir()
+	targetDir := filepath.Join(baseDir, SanitizeAttachmentFilename(uid), SanitizeAttachmentFilename(botID))
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
+		return "", fmt.Errorf("create attachment cache dir: %w", err)
+	}
+	dst := filepath.Join(targetDir, buildSafeCacheFilename(att.ID, att.Filename))
+	tmp, err := os.CreateTemp(targetDir, ".dl-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp attachment file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	_ = os.Chmod(tmpPath, 0o600)
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return dst, nil
+}
+
+// clearAttachmentCachesLocked clears all in-memory attachment caches and draft queues. Caller MUST hold s.mu.
+func (s *AppState) clearAttachmentCachesLocked() string {
+	prevUser := s.thumbCacheUserID
+	if prevUser == "" {
+		prevUser = s.cachedUserID
+	}
+	s.attCacheGen++
+	s.thumbCacheUserID = ""
+	s.thumbBytes = make(map[string][]byte)
+	s.thumbETags = make(map[string]string)
+	s.thumbBotIDs = make(map[string]string)
+	s.thumbInFlight = make(map[string]bool)
+	s.draftAttachments = make(map[string][]DraftAttachment)
+	s.draftGen = make(map[string]uint64)
+	return prevUser
+}
+
+func (s *AppState) removeAttachmentDiskCache(userID, botID string) {
+	baseDir := s.resolvedAttachmentCacheDir()
+	if baseDir == "" || strings.TrimSpace(userID) == "" {
+		return
+	}
+	if strings.TrimSpace(botID) != "" {
+		_ = os.RemoveAll(filepath.Join(baseDir, SanitizeAttachmentFilename(userID), SanitizeAttachmentFilename(botID)))
+		return
+	}
+	_ = os.RemoveAll(filepath.Join(baseDir, SanitizeAttachmentFilename(userID)))
+}
+
+func (s *AppState) clearBotAttachmentCacheLocked(botID string) {
+	if botID == "" {
+		return
+	}
+	if s.draftGen == nil {
+		s.draftGen = make(map[string]uint64)
+	}
+	s.draftGen[botID]++
+	delete(s.draftAttachments, botID)
+	for attID, bID := range s.thumbBotIDs {
+		if bID == botID {
+			delete(s.thumbBytes, attID)
+			delete(s.thumbETags, attID)
+			delete(s.thumbBotIDs, attID)
+			delete(s.thumbInFlight, attID)
+		}
+	}
+}
+
+func friendlyAttachmentError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && strings.TrimSpace(apiErr.Message) != "" {
+		return strings.TrimSpace(apiErr.Message)
+	}
+	return err.Error()
+}

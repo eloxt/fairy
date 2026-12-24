@@ -247,6 +247,28 @@ func (c *MemoryStateCache) ReleaseBotRunLock(_ context.Context, botID, runID str
 	return nil
 }
 
+func (c *MemoryStateCache) AcquireLock(_ context.Context, key, token string, ttl time.Duration) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := "lock:" + key
+	now := c.now()
+	if existing, ok := c.locks[k]; ok && now.Before(existing.expiresAt) && existing.runID != token {
+		return false, nil
+	}
+	c.locks[k] = lockEntry{runID: token, expiresAt: now.Add(ttl)}
+	return true, nil
+}
+
+func (c *MemoryStateCache) ReleaseLock(_ context.Context, key, token string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := "lock:" + key
+	if existing, ok := c.locks[k]; ok && existing.runID == token {
+		delete(c.locks, k)
+	}
+	return nil
+}
+
 func (c *MemoryStateCache) AllowRateLimit(_ context.Context, key string, limit int, window time.Duration) (bool, int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

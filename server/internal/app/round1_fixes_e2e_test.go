@@ -391,7 +391,10 @@ func TestRound1_P1_WorkerActionUpdateAndPersistedCursor(t *testing.T) {
 		BootstrapAdminEmail:    "owner@fairy.test",
 		BootstrapAdminPassword: "OwnerPassword123!",
 	}
-	application := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{LLMRouter: router})
+	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{LLMRouter: router})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions: %v", err)
+	}
 	if err := application.Bootstrap(ctx); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
@@ -531,7 +534,10 @@ func TestRound1_P1_CrossInstanceStreamAndStop(t *testing.T) {
 	routerA.RegisterProvider(protocol.ProviderAnthropic, fpA)
 	routerA.SetEmbedder(llm.NewFakeEmbedder(16))
 
-	appA := app.NewWithOptions(cfg, sharedStore, sharedBus, sharedCache, app.Options{LLMRouter: routerA})
+	appA, err := app.NewWithOptions(cfg, sharedStore, sharedBus, sharedCache, app.Options{LLMRouter: routerA})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions A: %v", err)
+	}
 	if err := appA.Bootstrap(ctx); err != nil {
 		t.Fatalf("bootstrap A: %v", err)
 	}
@@ -541,7 +547,10 @@ func TestRound1_P1_CrossInstanceStreamAndStop(t *testing.T) {
 	routerB := llm.NewRouter(sharedStore, usageB, nil)
 	routerB.RegisterProvider(protocol.ProviderAnthropic, llm.NewFakeProvider())
 	routerB.SetEmbedder(llm.NewFakeEmbedder(16))
-	appB := app.NewWithOptions(cfg, sharedStore, sharedBus, sharedCache, app.Options{LLMRouter: routerB})
+	appB, err := app.NewWithOptions(cfg, sharedStore, sharedBus, sharedCache, app.Options{LLMRouter: routerB})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions B: %v", err)
+	}
 
 	tsA := httptest.NewServer(appA.Handler())
 	tsB := httptest.NewServer(appB.Handler())
@@ -853,7 +862,10 @@ func TestRound1_P2_ResetPasswordRateLimit_AndTrustProxy(t *testing.T) {
 	memStore := store.NewMemoryStore()
 	memBus := realtime.NewMemoryBus()
 	memCache := realtime.NewMemoryStateCache()
-	application := app.New(cfg, memStore, memBus, memCache)
+	application, err := app.New(cfg, memStore, memBus, memCache)
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
 	_ = application.Bootstrap(context.Background())
 	ts := httptest.NewServer(application.Handler())
 	t.Cleanup(func() {
@@ -957,9 +969,12 @@ func TestRound1_P2_ShutdownCancelsSSE(t *testing.T) {
 	memStore := store.NewMemoryStore()
 	memBus := realtime.NewMemoryBus()
 	memCache := realtime.NewMemoryStateCache()
-	application := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
+	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
 		ShutdownCtx: shutdownCtx,
 	})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions: %v", err)
+	}
 	_ = application.Bootstrap(context.Background())
 	ts := httptest.NewServer(application.Handler())
 	t.Cleanup(func() {
@@ -1144,7 +1159,10 @@ func TestRound1_PM5_GlobalEmbeddingConfigAndBilling(t *testing.T) {
 	memStore := store.NewMemoryStore()
 	memBus := realtime.NewMemoryBus()
 	memCache := realtime.NewMemoryStateCache()
-	application := app.New(cfg, memStore, memBus, memCache)
+	application, err := app.New(cfg, memStore, memBus, memCache)
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
 	if err := application.Bootstrap(context.Background()); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}

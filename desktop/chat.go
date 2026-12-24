@@ -62,34 +62,38 @@ type chatHeaderMeta struct {
 // in the main 3-column window (bound to SelectedBotID top-level signals) or a V4.5 focused
 // standalone single-bot window (bound to per-botID AppState.BotState(botID) signals).
 type chatViewBindings struct {
-	Messages       *ui.Signal[[]protocol.MessageDTO]
-	HasMoreBefore  *ui.Signal[bool]
-	HasMoreAfter   *ui.Signal[bool]
-	HighlightedSeq *ui.Signal[int64]
-	QuoteTarget    *ui.Signal[*protocol.MessageDTO]
-	ComposerText   *ui.Signal[string]
-	Memory         *model.MemoryPanelState
-	InspectorOpen  *ui.Signal[bool]
-	InspectorTab   *ui.Signal[int]
-	ChatSearchOpen *ui.Signal[bool]
-	IsStandalone   bool
-	SourceWindowID string // "" for main window, "standalone:<botID>" for standalone single-bot window
-	WindowWidth    *ui.Memo[float32]
+	Messages              *ui.Signal[[]protocol.MessageDTO]
+	HasMoreBefore         *ui.Signal[bool]
+	HasMoreAfter          *ui.Signal[bool]
+	HighlightedSeq        *ui.Signal[int64]
+	HighlightedApprovalID *ui.Signal[string]
+	QuoteTarget           *ui.Signal[*protocol.MessageDTO]
+	ComposerText          *ui.Signal[string]
+	Memory                *model.MemoryPanelState
+	InspectorOpen         *ui.Signal[bool]
+	InspectorTab          *ui.Signal[int]
+	ChatSearchOpen        *ui.Signal[bool]
+	IsStandalone          bool
+	SourceWindowID        string // "" for main window, "standalone:<botID>" for standalone single-bot window
+	WindowWidth           *ui.Memo[float32]
+	Lightbox              *lightboxState
 }
 
 func mainWindowChatBindings(sh *ShellUI) chatViewBindings {
 	return chatViewBindings{
-		Messages:       sh.App.Messages,
-		HasMoreBefore:  sh.App.HasMoreBefore,
-		HasMoreAfter:   sh.App.HasMoreAfter,
-		HighlightedSeq: sh.App.HighlightedSeq,
-		QuoteTarget:    sh.App.QuoteTarget,
-		ComposerText:   sh.App.ComposerText,
-		Memory:         sh.App.BotMemory,
-		InspectorOpen:  sh.InspectorOpen,
-		InspectorTab:   sh.InspectorTab,
-		ChatSearchOpen: sh.ChatSearchOpen,
-		IsStandalone:   false,
+		Messages:              sh.App.Messages,
+		HasMoreBefore:         sh.App.HasMoreBefore,
+		HasMoreAfter:          sh.App.HasMoreAfter,
+		HighlightedSeq:        sh.App.HighlightedSeq,
+		HighlightedApprovalID: sh.App.HighlightedApprovalID,
+		QuoteTarget:           sh.App.QuoteTarget,
+		ComposerText:          sh.App.ComposerText,
+		Memory:                sh.App.BotMemory,
+		InspectorOpen:         sh.InspectorOpen,
+		InspectorTab:          sh.InspectorTab,
+		ChatSearchOpen:        sh.ChatSearchOpen,
+		IsStandalone:          false,
+		Lightbox:              sh.MainLightbox,
 	}
 }
 
@@ -100,22 +104,25 @@ func standaloneChatBindings(
 	inspectorTab *ui.Signal[int],
 	chatSearchOpen *ui.Signal[bool],
 	winWidth *ui.Memo[float32],
+	lightbox *lightboxState,
 ) chatViewBindings {
 	bs := sh.App.BotState(botID)
 	return chatViewBindings{
-		Messages:       bs.Messages,
-		HasMoreBefore:  bs.HasMoreBefore,
-		HasMoreAfter:   bs.HasMoreAfter,
-		HighlightedSeq: bs.HighlightedSeq,
-		QuoteTarget:    bs.QuoteTarget,
-		ComposerText:   bs.ComposerText,
-		Memory:         bs.Memory,
-		InspectorOpen:  inspectorOpen,
-		InspectorTab:   inspectorTab,
-		ChatSearchOpen: chatSearchOpen,
-		IsStandalone:   true,
-		SourceWindowID: "standalone:" + botID,
-		WindowWidth:    winWidth,
+		Messages:              bs.Messages,
+		HasMoreBefore:         bs.HasMoreBefore,
+		HasMoreAfter:          bs.HasMoreAfter,
+		HighlightedSeq:        bs.HighlightedSeq,
+		HighlightedApprovalID: bs.HighlightedApprovalID,
+		QuoteTarget:           bs.QuoteTarget,
+		ComposerText:          bs.ComposerText,
+		Memory:                bs.Memory,
+		InspectorOpen:         inspectorOpen,
+		InspectorTab:          inspectorTab,
+		ChatSearchOpen:        chatSearchOpen,
+		IsStandalone:          true,
+		SourceWindowID:        "standalone:" + botID,
+		WindowWidth:           winWidth,
+		Lightbox:              lightbox,
 	}
 }
 
@@ -189,59 +196,80 @@ func renderChatCanvas(sh *ShellUI, activeBotID *ui.Memo[string], bindings chatVi
 			}
 
 			b := *bot
+			fileDragOver := ui.NewSignal(false)
 
-			// Full-height timeline with bot-switch upward fade entrance (#3) + floating scroll-to-bottom button (#7)
-			renderChatTimeline(sh, b, bindings)
+			ui.Box().
+				Style(s.Width(s.Fill), s.Height(s.Fill)).
+				OnFileDragOver(func(over bool) {
+					fileDragOver.Set(over)
+				}).
+				OnFileDrop(func(files []string) {
+					fileDragOver.Set(false)
+					if len(files) == 0 {
+						return
+					}
+					paths := append([]string(nil), files...)
+					go func(botID string, ps []string) {
+						_, _ = sh.App.EnqueueDraftAttachmentPaths(context.Background(), botID, ps)
+					}(b.ID, paths)
+				}).
+				Children(func() {
+					// Full-height timeline with bot-switch upward fade entrance (#3) + floating scroll-to-bottom button (#7)
+					renderChatTimeline(sh, b, bindings)
 
-			// Top soft vertical fade mask (pure flat linear gradient, ZERO blur/glass)
-			ui.Box().Style(
-				s.Position(s.Absolute),
-				s.Top(0), s.Left(0), s.Right(0),
-				s.Height(68),
-				s.ZIndex(10),
-				ui.GradientFill(chatTopFadeGradient),
-			).PassThrough(true)
+					// Top soft vertical fade mask (pure flat linear gradient, ZERO blur/glass)
+					ui.Box().Style(
+						s.Position(s.Absolute),
+						s.Top(0), s.Left(0), s.Right(0),
+						s.Height(68),
+						s.ZIndex(10),
+						ui.GradientFill(chatTopFadeGradient),
+					).PassThrough(true)
 
-			// Top draggable window strip:
-			// - macOS: 52px hiddenInset title strip (main & standalone)
-			// - Windows standalone: 44px draggable title strip (leaves right 138px caption controls clear)
-			if isMac {
-				ui.Box().Style(
-					s.Position(s.Absolute),
-					s.Top(0), s.Left(0), s.Right(0),
-					s.Height(52),
-					s.ZIndex(11),
-				).DragWindow()
-			} else if bindings.IsStandalone {
-				ui.Box().Style(
-					s.Position(s.Absolute),
-					s.Top(0), s.Left(0), s.Right(0),
-					s.Height(44),
-					s.ZIndex(11),
-				).DragWindow()
-			}
+					// Top draggable window strip:
+					// - macOS: 52px hiddenInset title strip (main & standalone)
+					// - Windows standalone: 44px draggable title strip (leaves right 138px caption controls clear)
+					if isMac {
+						ui.Box().Style(
+							s.Position(s.Absolute),
+							s.Top(0), s.Left(0), s.Right(0),
+							s.Height(52),
+							s.ZIndex(11),
+						).DragWindow()
+					} else if bindings.IsStandalone {
+						ui.Box().Style(
+							s.Position(s.Absolute),
+							s.Top(0), s.Left(0), s.Right(0),
+							s.Height(44),
+							s.ZIndex(11),
+						).DragWindow()
+					}
 
-			// Centered (or Win11 narrow left-aligned) Floating Bot Capsule Header + In-Chat Search Capsule
-			renderFloatingChatHeader(sh, b, bindings)
+					// Centered (or Win11 narrow left-aligned) Floating Bot Capsule Header + In-Chat Search Capsule
+					renderFloatingChatHeader(sh, b, bindings)
 
-			// Bottom soft vertical fade mask (pure flat linear gradient, ZERO blur/glass)
-			ui.Box().Style(
-				s.Position(s.Absolute),
-				s.Bottom(0), s.Left(0), s.Right(0),
-				s.Height(86),
-				s.ZIndex(11),
-				ui.GradientFill(chatBottomFadeGradient),
-			).PassThrough(true)
+					// Bottom soft vertical fade mask (pure flat linear gradient, ZERO blur/glass)
+					ui.Box().Style(
+						s.Position(s.Absolute),
+						s.Bottom(0), s.Left(0), s.Right(0),
+						s.Height(86),
+						s.ZIndex(11),
+						ui.GradientFill(chatBottomFadeGradient),
+					).PassThrough(true)
 
-			// Floating Pure-White Capsule Composer
-			ui.Box().Style(
-				s.Position(s.Absolute),
-				s.Bottom(0), s.Left(0), s.Right(0),
-				s.ZIndex(12),
-				s.Padding(12, 20, 14, 20),
-			).PassThrough(true).Children(func() {
-				renderComposerForBot(sh, b, bindings)
-			})
+					// Floating Pure-White Capsule Composer
+					ui.Box().Style(
+						s.Position(s.Absolute),
+						s.Bottom(0), s.Left(0), s.Right(0),
+						s.ZIndex(12),
+						s.Padding(12, 20, 14, 20),
+					).PassThrough(true).Children(func() {
+						renderComposerForBot(sh, b, bindings)
+					})
+
+					// V2.1 File Drag-and-Drop Overlay
+					renderFileDropzoneOverlay(sh, fileDragOver)
+				})
 		})
 	})
 }
@@ -658,6 +686,49 @@ func renderMessageRow(
 	contentMemo := ui.NewMemo(func() string { return msgMemo.Get().Content })
 	statusMemo := ui.NewMemo(func() protocol.MessageStatus { return msgMemo.Get().Status })
 	seqMemo := ui.NewMemo(func() int64 { return msgMemo.Get().Seq })
+	attachmentsMemo := ui.NewMemoFunc(func() []protocol.AttachmentDTO {
+		return msgMemo.Get().Attachments
+	}, func(a, b []protocol.AttachmentDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+	approvalsMemo := ui.NewMemoFunc(func() []protocol.ToolApprovalDTO {
+		return msgMemo.Get().Approvals
+	}, func(a, b []protocol.ToolApprovalDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+	parentAttachmentNoticeMemo := ui.NewMemo(func() string {
+		if isUser {
+			return ""
+		}
+		m := msgMemo.Get()
+		if m.ParentUserMessageID == nil || *m.ParentUserMessageID == "" {
+			return ""
+		}
+		parent, ok := msgMapMemo.Get()[*m.ParentUserMessageID]
+		if !ok || len(parent.Attachments) == 0 {
+			return ""
+		}
+		visionOK := sh.App.ActiveModelSupportsVision.Get()
+		var warnMsg string
+		var hasTruncated bool
+		for _, a := range parent.Attachments {
+			if w := strings.TrimSpace(a.ParseWarning); w != "" && warnMsg == "" {
+				warnMsg = w
+			} else if !visionOK && a.IsScannedPDF && warnMsg == "" {
+				warnMsg = protocol.ScannedPDFUnreadableWarning
+			}
+			if a.ExtractedTruncated {
+				hasTruncated = true
+			}
+		}
+		if warnMsg != "" {
+			return warnMsg
+		}
+		if hasTruncated {
+			return protocol.DocumentTruncatedNotice
+		}
+		return ""
+	})
 	replyPreviewMemo := ui.NewMemoFunc(func() *protocol.QuoteReplyPreviewDTO {
 		return msgMemo.Get().ReplyToPreview
 	}, func(a, b *protocol.QuoteReplyPreviewDTO) bool {
@@ -730,13 +801,20 @@ func renderMessageRow(
 							renderQuotePreviewInline(sh, bot, *rp, true, bindings)
 						}
 					})
-					ui.Text(contentMemo).Selectable().Style(
-						s.FontSize(13.5),
-						s.LineHeight(1.55),
-						s.Dynamic(func() s.Attr {
-							return s.TextColor(botBubbleTextColor(sh, bot.ID))
-						}),
-					)
+					ui.Dynamic(func() {
+						if atts := attachmentsMemo.Get(); len(atts) > 0 {
+							renderMessageAttachments(sh, bot, atts, true, bindings)
+						}
+					})
+					ui.Show(func() bool { return strings.TrimSpace(contentMemo.Get()) != "" }, func() {
+						ui.Text(contentMemo).Selectable().Style(
+							s.FontSize(13.5),
+							s.LineHeight(1.55),
+							s.Dynamic(func() s.Attr {
+								return s.TextColor(botBubbleTextColor(sh, bot.ID))
+							}),
+						)
+					})
 					ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
 						ui.Text("发送失败").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.88)))
 					})
@@ -749,53 +827,93 @@ func renderMessageRow(
 				return
 			}
 
-			// V4.3 Completely Silent Assistant Bubble: Left-aligned neutral gray (#F3F4F6 / #212126), 18px radius, ZERO recall tags or memory banners
-			ui.Column().Style(s.MaxWidth(560), s.Gap(5)).Children(func() {
-				ui.Column().Style(
-					s.Background(assistantBubbleColor()),
-					s.Radius(18),
-					s.Padding(13, 16),
-					s.Gap(6),
-					s.Dynamic(func() s.Attr {
-						seq := seqMemo.Get()
-						if bindings.HighlightedSeq.Get() == seq && seq > 0 {
-							return s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID)))
-						}
-						return s.BorderWidth(0)
-					}),
-				).Children(func() {
-					ui.Dynamic(func() {
-						if rp := replyPreviewMemo.Get(); rp != nil {
-							renderQuotePreviewInline(sh, bot, *rp, false, bindings)
-						}
-					})
-
-					// Markdown body (reactively switches between markdown.Stream and markdown.View on ActiveRunVersion)
-					mdOpts := &markdown.Options{
-						Theme:              assistantMarkdownTheme,
-						PreserveLineBreaks: true,
-						Menu: func(menu *ui.Menu, _ string) {
-							menu.Item("引用").OnClick(func() {
-								cp := msgMemo.Peek()
-								bindings.QuoteTarget.Set(&cp)
-							})
-						},
+			// V4.3 Silent Assistant Bubble + V2.2 Read-Only Tool Status & 6-State Write Confirmation Cards
+			ui.Column().Style(s.MaxWidth(560), s.Gap(6)).Children(func() {
+				showTextBubble := ui.NewMemo(func() bool {
+					if liveRunForMsg() != nil {
+						return true
 					}
-					ui.Dynamic(func() {
-						if liveRun := liveRunForMsg(); liveRun != nil {
-							markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
-						} else {
-							markdown.View(contentMemo.Get(), mdOpts)
-						}
-					})
+					if strings.TrimSpace(contentMemo.Get()) != "" {
+						return true
+					}
+					if replyPreviewMemo.Get() != nil || parentAttachmentNoticeMemo.Get() != "" {
+						return true
+					}
+					st := statusMemo.Get()
+					if st == protocol.MessageStatusStopped || st == protocol.MessageStatusFailed {
+						return true
+					}
+					return len(approvalsMemo.Get()) == 0
+				})
 
-					ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
-						ui.Text("已停止").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
-					})
-					ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
-						ui.Text("生成失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+				ui.Show(showTextBubble, func() {
+					ui.Column().Style(
+						s.Background(assistantBubbleColor()),
+						s.Radius(18),
+						s.Padding(13, 16),
+						s.Gap(6),
+						s.Dynamic(func() s.Attr {
+							seq := seqMemo.Get()
+							if bindings.HighlightedSeq.Get() == seq && seq > 0 {
+								return s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID)))
+							}
+							return s.BorderWidth(0)
+						}),
+					).Children(func() {
+						ui.Dynamic(func() {
+							if rp := replyPreviewMemo.Get(); rp != nil {
+								renderQuotePreviewInline(sh, bot, *rp, false, bindings)
+							}
+						})
+						ui.Show(func() bool { return parentAttachmentNoticeMemo.Get() != "" }, func() {
+							ui.Text(parentAttachmentNoticeMemo).Style(
+								s.FontSize(11.5),
+								s.TextColor(s.Palette.TextMuted),
+								s.LineHeight(1.4),
+							)
+						})
+
+						// V2.2 Read-Only Tool Light Live Status (collapses smoothly on completion with 0 JSON logs)
+						ui.Dynamic(func() {
+							liveRun := liveRunForMsg()
+							if liveRun == nil || liveRun.ToolStatus == nil {
+								return
+							}
+							ui.Show(func() bool { return strings.TrimSpace(liveRun.ToolStatus.Get()) != "" }, func() {
+								renderReadOnlyToolStatusRow(sh, liveRun.ToolStatus)
+							})
+						})
+
+						// Markdown body (reactively switches between markdown.Stream and markdown.View on ActiveRunVersion)
+						mdOpts := &markdown.Options{
+							Theme:              assistantMarkdownTheme,
+							PreserveLineBreaks: true,
+							Menu: func(menu *ui.Menu, _ string) {
+								menu.Item("引用").OnClick(func() {
+									cp := msgMemo.Peek()
+									bindings.QuoteTarget.Set(&cp)
+								})
+							},
+						}
+						ui.Dynamic(func() {
+							if liveRun := liveRunForMsg(); liveRun != nil {
+								markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
+							} else {
+								markdown.View(contentMemo.Get(), mdOpts)
+							}
+						})
+
+						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
+							ui.Text("已停止").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+						})
+						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
+							ui.Text("生成失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+						})
 					})
 				})
+
+				// V2.2 Inline Write-Operation Confirmation Cards (6 states, shared by Main & Standalone windows)
+				renderToolApprovalsList(sh, approvalsMemo, bindings.HighlightedApprovalID)
 
 				renderMessageHoverBar(sh, bot, msgID, msgMemo, peekLiveRun, isUser, bindings)
 			})

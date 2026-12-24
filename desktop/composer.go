@@ -18,6 +18,77 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 
 func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindings) {
 	sendErr := ui.NewSignal("")
+	botState := sh.App.BotState(bot.ID)
+
+	visionBlocked := func(reactive bool) bool {
+		if botState == nil {
+			return false
+		}
+		var drafts []model.DraftAttachment
+		var supportsVision bool
+		if reactive {
+			drafts = botState.DraftAttachments.Get()
+			supportsVision = sh.App.ActiveModelSupportsVision.Get()
+		} else {
+			drafts = botState.DraftAttachments.Peek()
+			supportsVision = sh.App.ActiveModelSupportsVision.Peek()
+		}
+		return !supportsVision && model.DraftNeedsVision(drafts)
+	}
+
+	canSend := func(reactive bool) bool {
+		var offline, streaming bool
+		var text string
+		var drafts []model.DraftAttachment
+		if reactive {
+			offline = sh.App.OfflineMode.Get()
+			streaming = sh.App.StreamingBotIDs.Get()[bot.ID]
+			text = strings.TrimSpace(bindings.ComposerText.Get())
+			if botState != nil {
+				drafts = botState.DraftAttachments.Get()
+			}
+		} else {
+			offline = sh.App.OfflineMode.Peek()
+			streaming = sh.App.StreamingBotIDs.Peek()[bot.ID]
+			text = strings.TrimSpace(bindings.ComposerText.Peek())
+			if botState != nil {
+				drafts = botState.DraftAttachments.Peek()
+			}
+		}
+		if offline || streaming {
+			return false
+		}
+		if model.DraftHasUploading(drafts) || model.DraftHasFailed(drafts) {
+			return false
+		}
+		if visionBlocked(reactive) {
+			return false
+		}
+		return text != "" || len(drafts) > 0
+	}
+
+	doPickAttachments := func() {
+		if sh.App.OfflineMode.Peek() {
+			sendErr.Set("当前处于离线只读模式")
+			return
+		}
+		if botState != nil && len(botState.DraftAttachments.Peek()) >= protocol.MaxAttachmentsPerMessage {
+			botState.AttachmentNotice.Set(model.MaxAttachmentsExceededMessage)
+			return
+		}
+		picker := sh.PickAttachmentFiles
+		if picker == nil {
+			picker = defaultPickAttachmentFiles
+		}
+		sendErr.Set("")
+		go func(bID string) {
+			paths, err := picker()
+			if err != nil || len(paths) == 0 {
+				return
+			}
+			_, _ = sh.App.EnqueueDraftAttachmentPaths(context.Background(), bID, paths)
+		}(bot.ID)
+	}
 
 	doSend := func() {
 		if sh.App.OfflineMode.Peek() {
@@ -27,8 +98,24 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 		if sh.App.StreamingBotIDs.Peek()[bot.ID] {
 			return
 		}
+		if botState != nil {
+			drafts := botState.DraftAttachments.Peek()
+			if model.DraftHasUploading(drafts) {
+				sendErr.Set("附件正在上传中，请稍候")
+				return
+			}
+			if model.DraftHasFailed(drafts) {
+				sendErr.Set("存在上传失败的附件，请先重试或移除")
+				return
+			}
+		}
+		if visionBlocked(false) {
+			sendErr.Set(protocol.VisionUnsupportedMessage)
+			return
+		}
 		text := strings.TrimSpace(bindings.ComposerText.Peek())
-		if text == "" {
+		hasDrafts := botState != nil && len(botState.DraftAttachments.Peek()) > 0
+		if text == "" && !hasDrafts {
 			return
 		}
 		var replyToID *string
@@ -37,10 +124,15 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 			replyToID = &id
 		}
 		sendErr.Set("")
+		if botState != nil {
+			botState.AttachmentNotice.Set("")
+		}
 		go func() {
-			if _, err := sh.App.SendMessage(context.Background(), bot.ID, text, replyToID); err != nil {
+			if _, err := sh.App.SendComposerMessage(context.Background(), bot.ID, text, replyToID); err != nil {
 				sh.App.RunOnUI(func() { sendErr.Set(err.Error()) })
+				return
 			}
+			sh.clearDraftBitmapsForBot(bot.ID)
 		}()
 	}
 
@@ -56,11 +148,47 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 		s.AlignSelf(s.Center),
 		s.Gap(6),
 	).Children(func() {
-		ui.Show(func() bool { return sendErr.Get() != "" }, func() {
+		// V2.1 Pre-send Vision Unsupported Warning Banner (never silently drops images)
+		ui.Show(func() bool { return visionBlocked(true) }, func() {
+			flatInlineNotice(memoryWarnColor(), warnSoftColor(), protocol.VisionUnsupportedMessage)
+		})
+
+		// V2.1 Attachment validation / folder-drop / limit notice
+		if botState != nil {
+			ui.Show(func() bool {
+				msg := botState.AttachmentNotice.Get()
+				return msg != "" && msg != protocol.VisionUnsupportedMessage
+			}, func() {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Background(warnSoftColor()),
+					s.Radius(10),
+					s.Padding(7, 10, 7, 12),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(8),
+				).Children(func() {
+					ui.Text(botState.AttachmentNotice).Style(
+						s.FontSize(12),
+						s.TextColor(memoryWarnColor()),
+						s.Grow(1),
+						s.LineHeight(1.4),
+					)
+					renderIconButton(sh, "关闭附件提示", "关闭", "xmark", svgClose, 11, false, func() {
+						botState.AttachmentNotice.Set("")
+					})
+				})
+			})
+		}
+
+		ui.Show(func() bool {
+			msg := sendErr.Get()
+			return msg != "" && !(msg == protocol.VisionUnsupportedMessage && visionBlocked(true))
+		}, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), sendErr)
 		})
 
-		// V4.2 Pure-White Floating Capsule Composer: static neutral 1px border in all focus states (no focus highlight ring)
+		// V4.2 / V5.0 Pure-White Floating Capsule Composer: static neutral 1px border in all focus states (no focus highlight ring)
 		ui.Column().Label("消息输入框容器").Style(
 			s.Width(s.Fill),
 			s.Radius(24),
@@ -88,6 +216,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						if qt.Role == protocol.MessageRoleUser {
 							who = "我"
 						}
+						previewText := model.BuildAttachmentPreview(qt.Content, qt.Attachments)
 						ui.Row().Style(
 							s.Width(s.Fill),
 							s.Padding(5, 8, 5, 10),
@@ -101,7 +230,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 							s.Justify(s.SpaceBetween),
 							s.Gap(8),
 						).Children(func() {
-							ui.Textf("正在引用 %s (#%d)：%s", who, qt.Seq, truncateText(qt.Content, 72)).Style(
+							ui.Textf("正在引用 %s (#%d)：%s", who, qt.Seq, truncateText(previewText, 72)).Style(
 								s.FontSize(12),
 								s.TextColor(s.Palette.TextMuted),
 								s.SingleLine(true),
@@ -115,16 +244,80 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 				})
 			})
 
-			// Input row: Compact TextAreaBase (no default focus border/ring, exact 20px line height + 6px vertical padding = 32px matching Send button)
+			// V2.1 Pending Attachment Queue (horizontal, up to 5 items above input)
+			renderComposerAttachmentQueue(sh, bot.ID, botState)
+
+			// Input row: Left compact '+' attachment button + TextAreaBase + Right circular Send/Stop button
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Align(s.End),
 				s.Gap(8),
-				s.Padding(6, 7, 6, 15),
+				s.Padding(6, 7, 6, 8),
 			).Children(func() {
+				// V2.1 Left compact '+' Add Attachment button (30x30)
+				ui.ButtonBase().
+					Label("添加附件").
+					Tooltip("添加图片或文档").
+					Disabled(func() bool {
+						if sh.App.OfflineMode.Get() || sh.App.StreamingBotIDs.Get()[bot.ID] {
+							return true
+						}
+						return botState != nil && len(botState.DraftAttachments.Get()) >= protocol.MaxAttachmentsPerMessage
+					}).
+					Style(
+						s.Size(30),
+						s.Radius(999),
+						s.Background(s.Transparent),
+						s.Hover(s.Background(hoverSurfaceColor())),
+						s.Pressed(s.Scale(0.92)),
+						s.Disabled(s.Opacity(0.4)),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.NoShrink(true),
+						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+					).
+					OnClick(doPickAttachments).
+					Children(func() {
+						renderIcon(sh, "plus", svgPlus, 15, s.Palette.TextMuted)
+					})
+
 				ta := ui.TextAreaBase(bindings.ComposerText).
 					Lines(1, 5).
 					Placeholder("给 " + bot.Name + " 发消息").
+					OnPaste(func(text string) bool {
+						if sh.App.OfflineMode.Peek() {
+							return false
+						}
+						// 1. Prioritize clipboard file paths (Finder / Explorer copy of images or docs)
+						readFiles := sh.ReadClipboardFiles
+						if readFiles == nil {
+							readFiles = defaultReadClipboardFiles
+						}
+						if files, err := readFiles(); err == nil && len(files) > 0 {
+							paths := append([]string(nil), files...)
+							go func(bID string, ps []string) {
+								_, _ = sh.App.EnqueueDraftAttachmentPaths(context.Background(), bID, ps)
+							}(bot.ID, paths)
+							return true
+						}
+						// 2. When clipboard has no plain text, check clipboard image (screenshots)
+						if text == "" {
+							readImg := sh.ReadClipboardImage
+							if readImg == nil {
+								readImg = defaultReadClipboardImage
+							}
+							if imgBytes := readImg(); len(imgBytes) > 0 {
+								raw := append([]byte(nil), imgBytes...)
+								name := formatScreenshotFilename(time.Now())
+								go func(bID, fn string, b []byte) {
+									_, _ = sh.App.EnqueueDraftAttachmentBytes(context.Background(), bID, fn, b)
+								}(bot.ID, name, raw)
+								return true
+							}
+						}
+						// 3. Normal text paste
+						return false
+					}).
 					OnTextKey(func(k ui.TextKey) bool {
 						if k.Key == ui.KeyEnter && (k.Mods&ui.Shift) == 0 {
 							doSend()
@@ -138,10 +331,17 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 							if qt := bindings.QuoteTarget.Peek(); qt != nil {
 								qID = qt.ID
 							}
+							var readyAtts []protocol.AttachmentDTO
+							for _, d := range sh.App.DraftAttachmentsForBot(bot.ID) {
+								if d.Status == model.DraftAttachmentReady && d.DTO != nil && d.DTO.ID != "" {
+									readyAtts = append(readyAtts, *d.DTO)
+								}
+							}
 							_ = sh.App.Store.SaveDraft(u.ID, bot.ID, model.LocalDraft{
-								Content:          bindings.ComposerText.Peek(),
-								ReplyToMessageID: qID,
-								UpdatedAt:        time.Now().UTC(),
+								Content:            bindings.ComposerText.Peek(),
+								ReplyToMessageID:   qID,
+								PendingAttachments: readyAtts,
+								UpdatedAt:          time.Now().UTC(),
 							})
 						}
 					})
@@ -189,13 +389,12 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 					ui.ButtonBase().
 						Label("发送").
 						Tooltip("发送").
-						Disabled(sh.App.OfflineMode).
+						Disabled(func() bool { return !canSend(true) }).
 						Style(
 							s.Size(32),
 							s.Radius(999),
 							s.Dynamic(func() s.Attr {
-								hasText := strings.TrimSpace(bindings.ComposerText.Get()) != ""
-								if hasText && !sh.App.OfflineMode.Get() {
+								if canSend(true) {
 									return s.Background(botBubbleColor(sh, bot.ID))
 								}
 								return s.Background(idleSendBgColor())
@@ -211,9 +410,8 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						OnClick(doSend).
 						Children(func() {
 							ui.Dynamic(func() {
-								hasText := strings.TrimSpace(bindings.ComposerText.Get()) != ""
 								col := textTertiaryColor()
-								if hasText && !sh.App.OfflineMode.Get() {
+								if canSend(true) {
 									col = botBubbleTextColor(sh, bot.ID)
 								}
 								renderIcon(sh, "arrow.up", svgArrowUp, 14.5, col)

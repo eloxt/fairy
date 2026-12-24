@@ -83,6 +83,10 @@ func renderAdminViewBody(sh *ShellUI) {
 					renderNavSidebarItem(sh, "模型", active == AdminTabModels, 0, func() {
 						sh.AdminTab.Set(AdminTabModels)
 					})
+					renderNavSidebarItem(sh, "连接", active == AdminTabConnections, 0, func() {
+						sh.AdminTab.Set(AdminTabConnections)
+						go func() { _ = sh.App.LoadAdminConnections(context.Background()) }()
+					})
 					renderNavSidebarItem(sh, "用户", active == AdminTabUsers, pending, func() {
 						sh.AdminTab.Set(AdminTabUsers)
 					})
@@ -105,7 +109,7 @@ func renderAdminViewBody(sh *ShellUI) {
 						s.AlignSelf(s.Center),
 						s.Dynamic(func() s.Attr {
 							tab := sh.AdminTab.Get()
-							if tab == AdminTabUsers || tab == AdminTabUsage {
+							if tab == AdminTabConnections || tab == AdminTabUsers || tab == AdminTabUsage {
 								return s.MaxWidth(840)
 							}
 							return s.MaxWidth(720)
@@ -113,6 +117,8 @@ func renderAdminViewBody(sh *ShellUI) {
 					).Children(func() {
 						ui.Dynamic(func() {
 							switch sh.AdminTab.Get() {
+							case AdminTabConnections:
+								renderAdminConnectionsTab(sh)
 							case AdminTabUsers:
 								renderAdminUsersTab(sh)
 							case AdminTabSystem:
@@ -140,11 +146,12 @@ func refreshAdminAndUserModels(ctx context.Context, sh *ShellUI) {
 				enabledFromAdmin = append(enabledFromAdmin, m.ModelDTO)
 			}
 		}
+		nextModels := enabledFromAdmin
 		if err == nil && (len(userModels) > 0 || len(enabledFromAdmin) == 0) {
-			sh.App.Models.Set(userModels)
-			return
+			nextModels = userModels
 		}
-		sh.App.Models.Set(enabledFromAdmin)
+		sh.App.Models.Set(nextModels)
+		sh.App.SyncActiveModelVisionOnUI(nextModels)
 	})
 }
 
@@ -197,6 +204,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 	pCWUSD := ui.NewSignal("0.00")
 	supportsTools := ui.NewSignal(true)
 	supportsCaching := ui.NewSignal(true)
+	supportsVision := ui.NewSignal(false)
 	activateOnSave := ui.NewSignal(true)
 
 	discoveredModels := ui.NewSignalFunc([]protocol.DiscoveredModelDTO(nil), nil)
@@ -261,6 +269,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		pCWUSD.Set("0.00")
 		supportsTools.Set(true)
 		supportsCaching.Set(true)
+		supportsVision.Set(false)
 		activateOnSave.Set(countSavedChatModels() == 0)
 
 		discoveredModels.Set(nil)
@@ -317,6 +326,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		pCWUSD.Set(formatUSDPerMillionInput(match.PriceCacheWriteMicros))
 		supportsTools.Set(match.SupportsTools)
 		supportsCaching.Set(match.SupportsCaching)
+		supportsVision.Set(match.SupportsVision)
 	}
 
 	triggerCatalogLookup := func(prov protocol.ModelProvider, rawModelID string) {
@@ -503,6 +513,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		pCWUSD.Set(formatUSDPerMillionInput(m.PriceCacheWriteMicros))
 		supportsTools.Set(m.SupportsTools)
 		supportsCaching.Set(m.SupportsCaching)
+		supportsVision.Set(m.SupportsVision)
 		activateOnSave.Set(m.IsEnabled)
 		lookupMatched.Set(true) // Show compact existing-parameter summary; admin can expand manual tuning if needed
 		tuningExpanded.Set(false)
@@ -962,6 +973,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 										if m.ContextWindow > 0 {
 											metaParts = append(metaParts, "上下文 "+formatContextTokens(m.ContextWindow))
 										}
+										if m.SupportsVision {
+											metaParts = append(metaParts, "支持看图")
+										}
 										metaParts = append(metaParts, fmt.Sprintf("输入 %s / 输出 %s per 1M",
 											formatUSDMicros(m.PriceInputMicros),
 											formatUSDMicros(m.PriceOutputMicros),
@@ -1328,8 +1342,12 @@ func renderAdminModelsTab(sh *ShellUI) {
 							if supportsTools.Get() {
 								toolTxt = "支持工具调用"
 							}
+							visionTxt := "不支持看图"
+							if supportsVision.Get() {
+								visionTxt = "支持看图"
+							}
 							return fmt.Sprintf(
-								"上下文 %s · 最大输出 %s · 输入 $%s / 输出 $%s / 缓存读 $%s / 缓存写 $%s (per 1M) · %s",
+								"上下文 %s · 最大输出 %s · 输入 $%s / 输出 $%s / 缓存读 $%s / 缓存写 $%s (per 1M) · %s · %s",
 								formatContextTokens(cwVal),
 								formatContextTokens(moVal),
 								strings.TrimSpace(pInUSD.Get()),
@@ -1337,6 +1355,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 								strings.TrimSpace(pCRUSD.Get()),
 								strings.TrimSpace(pCWUSD.Get()),
 								toolTxt,
+								visionTxt,
 							)
 						}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.5), tnumAttr())
 					})
@@ -1404,6 +1423,10 @@ func renderAdminModelsTab(sh *ShellUI) {
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 							ui.Text("支持工具调用").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
 							ui.Switch(supportsTools, "").Label("支持工具调用")
+						})
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+							ui.Text("支持图片输入").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
+							ui.Switch(supportsVision, "").Label("支持图片输入")
 						})
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 							ui.Text("支持提示词缓存").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
@@ -1512,6 +1535,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				wantActive := activateOnSave.Peek()
 				tools := supportsTools.Peek()
 				caching := supportsCaching.Peek()
+				vision := supportsVision.Peek()
 
 				if mode == "edit" {
 					mid := editingID.Peek()
@@ -1523,6 +1547,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 						APIKeyRef:             &trimmedKeyRef,
 						SupportsTools:         &tools,
 						SupportsCaching:       &caching,
+						SupportsVision:        &vision,
 						ContextWindow:         &cw,
 						MaxOutputTokens:       &mo,
 						PriceInputMicros:      &inM,
@@ -1574,6 +1599,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					DisplayName:           dn,
 					SupportsTools:         tools,
 					SupportsCaching:       caching,
+					SupportsVision:        vision,
 					ContextWindow:         cw,
 					MaxOutputTokens:       mo,
 					PriceInputMicros:      inM,
@@ -2085,9 +2111,23 @@ func renderAdminUsersTab(sh *ShellUI) {
 }
 
 func renderAdminSettingsTab(sh *ShellUI) {
+	tabAlive := true
+	var saveGen uint64
+	ui.OnCleanup(func() {
+		tabAlive = false
+		saveGen++
+	})
+	currentAccountID := func() string {
+		if u := sh.App.CurrentUser.Peek(); u != nil {
+			return u.ID
+		}
+		return ""
+	}
+
 	initHotTokens := "2500"
 	initHotCount := "100"
 	initSoftRatio := "0.20"
+	initMaxActiveSchedules := strconv.Itoa(protocol.DefaultMaxActiveSchedulesPerUser)
 	if cfg := sh.App.AdminSettings.Peek(); cfg != nil {
 		if cfg.MemoryBudget.HotMaxTokens > 0 {
 			initHotTokens = strconv.Itoa(cfg.MemoryBudget.HotMaxTokens)
@@ -2098,10 +2138,14 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		if cfg.MemoryBudget.SoftBufferRatio > 0 {
 			initSoftRatio = fmt.Sprintf("%.2f", cfg.MemoryBudget.SoftBufferRatio)
 		}
+		if cfg.SchedulePolicy.MaxActivePerUser > 0 {
+			initMaxActiveSchedules = strconv.Itoa(cfg.SchedulePolicy.MaxActivePerUser)
+		}
 	}
 	hotTokensSig := ui.NewSignal(initHotTokens)
 	hotCountSig := ui.NewSignal(initHotCount)
 	softRatioSig := ui.NewSignal(initSoftRatio)
+	maxActiveSchedSig := ui.NewSignal(initMaxActiveSchedules)
 	savedNote := ui.NewSignal("")
 	errNote := ui.NewSignal("")
 	saving := ui.NewSignal(false)
@@ -2119,27 +2163,58 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		if cfg.MemoryBudget.SoftBufferRatio > 0 {
 			softRatioSig.Set(fmt.Sprintf("%.2f", cfg.MemoryBudget.SoftBufferRatio))
 		}
+		if cfg.SchedulePolicy.MaxActivePerUser > 0 {
+			maxActiveSchedSig.Set(strconv.Itoa(cfg.SchedulePolicy.MaxActivePerUser))
+		}
 	}
 
 	ui.Watch(func() *protocol.SystemSettingsDTO { return sh.App.AdminSettings.Get() }, func(cfg, _ *protocol.SystemSettingsDTO) {
 		applySettings(cfg)
 	})
 
+	userWatchInit := false
+	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
+		if !userWatchInit {
+			userWatchInit = true
+			return
+		}
+		saveGen++
+		saving.Set(false)
+		errNote.Set("")
+		savedNote.Set("")
+	})
+
 	// Pure system technical parameters ONLY (background models live in Models tab; exchange rate removed)
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Text("系统").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
-		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("热记忆预算与容量", nil)
-			insetGroup(func() {
-				insetRow("热记忆 Token 上限", "单作用域常驻上下文的热记忆最大 Token 数", false, func() {
-					ui.TextInput(hotTokensSig).Label("热记忆 Token 上限").Style(s.Width(160), tnumAttr())
+		ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("热记忆预算与容量", nil)
+				insetGroup(func() {
+					insetRow("热记忆 Token 上限", "单作用域常驻上下文的热记忆最大 Token 数", false, func() {
+						ui.TextInput(hotTokensSig).Label("热记忆 Token 上限").Style(s.Width(160), tnumAttr())
+					})
+					insetRow("热记忆条数上限", "单作用域常驻上下文的热记忆最大条数", false, func() {
+						ui.TextInput(hotCountSig).Label("热记忆条数上限").Style(s.Width(160), tnumAttr())
+					})
+					insetRow("软缓冲比例", "超出预算后的柔性缓冲比例（0 到 1 之间）", false, func() {
+						ui.TextInput(softRatioSig).Label("软缓冲比例").Style(s.Width(160), tnumAttr())
+					})
 				})
-				insetRow("热记忆条数上限", "单作用域常驻上下文的热记忆最大条数", false, func() {
-					ui.TextInput(hotCountSig).Label("热记忆条数上限").Style(s.Width(160), tnumAttr())
-				})
-				insetRow("软缓冲比例", "超出预算后的柔性缓冲比例（0 到 1 之间）", false, func() {
-					ui.TextInput(softRatioSig).Label("软缓冲比例").Style(s.Width(160), tnumAttr())
+			})
+
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("定时任务策略", nil)
+				insetGroup(func() {
+					insetRow(
+						"每人最多活跃定时提醒数",
+						"单用户同时启用的活跃提醒上限（默认 20，范围 1–200；内置最短重复间隔 1 小时、重启补跑窗口 15 分钟）",
+						false,
+						func() {
+							ui.TextInput(maxActiveSchedSig).Label("每人最多活跃定时提醒数").Style(s.Width(160), tnumAttr())
+						},
+					)
 				})
 			})
 
@@ -2147,7 +2222,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 				s.Width(s.Fill),
 				s.Align(s.Center),
 				s.Justify(s.SpaceBetween),
-				s.PaddingTop(14),
+				s.PaddingTop(4),
 			).Children(func() {
 				ui.Dynamic(func() {
 					if en := errNote.Get(); en != "" {
@@ -2182,6 +2257,26 @@ func renderAdminSettingsTab(sh *ShellUI) {
 						errNote.Set("请输入有效的软缓冲比例（0 到 1 之间）")
 						return
 					}
+					maxActive, err := strconv.Atoi(strings.TrimSpace(maxActiveSchedSig.Peek()))
+					if err != nil || maxActive < protocol.MinSchedulePolicyMaxActive || maxActive > protocol.MaxSchedulePolicyMaxActive {
+						errNote.Set(fmt.Sprintf("请输入有效的每人最多活跃定时提醒数（%d 到 %d 之间的整数）",
+							protocol.MinSchedulePolicyMaxActive, protocol.MaxSchedulePolicyMaxActive))
+						return
+					}
+
+					schedPolicy := protocol.DefaultSchedulePolicy()
+					if cur := sh.App.AdminSettings.Peek(); cur != nil {
+						if cur.SchedulePolicy.CatchupWindowMinutes > 0 {
+							schedPolicy.CatchupWindowMinutes = cur.SchedulePolicy.CatchupWindowMinutes
+						}
+						if cur.SchedulePolicy.OnceLateNoticeMaxHours > 0 {
+							schedPolicy.OnceLateNoticeMaxHours = cur.SchedulePolicy.OnceLateNoticeMaxHours
+						}
+						if cur.SchedulePolicy.MaxConsecutiveFailures > 0 {
+							schedPolicy.MaxConsecutiveFailures = cur.SchedulePolicy.MaxConsecutiveFailures
+						}
+					}
+					schedPolicy.MaxActivePerUser = maxActive
 
 					req := protocol.UpdateSystemSettingsRequest{
 						MemoryBudget: &protocol.MemoryBudgetConfig{
@@ -2189,11 +2284,18 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							HotMaxCount:     hc,
 							SoftBufferRatio: sr,
 						},
+						SchedulePolicy: &schedPolicy,
 					}
+					saveGen++
+					gen := saveGen
+					startUID := currentAccountID()
 					saving.Set(true)
 					go func() {
 						updated, err := sh.App.Client.AdminUpdateSettings(context.Background(), req)
 						sh.App.RunOnUI(func() {
+							if !tabAlive || saveGen != gen || currentAccountID() != startUID {
+								return
+							}
 							saving.Set(false)
 							if err != nil {
 								errNote.Set("保存失败：" + formatAdminAPIError(err))
@@ -2249,12 +2351,36 @@ func totalTokensFromSummary(sum protocol.TokenUsageSummary) int64 {
 }
 
 func renderAdminUsageTab(sh *ShellUI) {
+	tabAlive := true
+	var queryGen uint64
+	ui.OnCleanup(func() {
+		tabAlive = false
+		queryGen++
+	})
+	currentAccountID := func() string {
+		if u := sh.App.CurrentUser.Peek(); u != nil {
+			return u.ID
+		}
+		return ""
+	}
+
 	quickPeriodIdx := ui.NewSignal(3) // 0=今日, 1=近 7 天, 2=本月, 3=累计
 	rankTabIdx := ui.NewSignal(0)     // 0=按用户, 1=按模型
 	fromInput := ui.NewSignal("")
 	toInput := ui.NewSignal("")
 	filterErr := ui.NewSignal("")
 	loading := ui.NewSignal(false)
+
+	userWatchInit := false
+	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
+		if !userWatchInit {
+			userWatchInit = true
+			return
+		}
+		queryGen++
+		loading.Set(false)
+		filterErr.Set("")
+	})
 
 	runQuery := func() {
 		fromTime, toTime, err := parseAdminUsageDateRange(fromInput.Peek(), toInput.Peek())
@@ -2263,10 +2389,16 @@ func renderAdminUsageTab(sh *ShellUI) {
 			return
 		}
 		filterErr.Set("")
+		queryGen++
+		gen := queryGen
+		startUID := currentAccountID()
 		loading.Set(true)
 		go func() {
 			err := sh.App.LoadAdminUsage(context.Background(), fromTime, toTime)
 			sh.App.RunOnUI(func() {
+				if !tabAlive || queryGen != gen || currentAccountID() != startUID {
+					return
+				}
 				loading.Set(false)
 				if err != nil {
 					filterErr.Set("查询失败：" + formatAdminAPIError(err))
@@ -2415,6 +2547,8 @@ func renderAdminUsageTab(sh *ShellUI) {
 										col = s.LightDark(s.Hex("#7B5CE8"), s.Hex("#9E82FF"))
 									case protocol.CallTypeMemoryEmbedding:
 										col = s.Palette.Success
+									case protocol.CallTypeScheduledRun:
+										col = s.LightDark(s.Hex("#0F9B8E"), s.Hex("#25C4B5"))
 									}
 									renderProportionBarRow(
 										callTypeLabel(ct.CallType),
@@ -2440,6 +2574,8 @@ func renderAdminUsageTab(sh *ShellUI) {
 									col = s.Palette.Warning
 								} else if g.Group == protocol.CallGroupEmbedding {
 									col = s.Palette.Success
+								} else if g.Group == protocol.CallGroupScheduled {
+									col = s.LightDark(s.Hex("#0F9B8E"), s.Hex("#25C4B5"))
 								}
 								renderProportionBarRow(
 									callGroupLabel(g.Group),

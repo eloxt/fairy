@@ -24,6 +24,12 @@ func renderRootView(sh *ShellUI) {
 		}
 	})
 
+	// Mirror ActiveRoute into thread-safe atomic snapshot for background OS notification focus checks.
+	sh.SetCachedRoute(sh.ActiveRoute.Peek())
+	ui.Watch(sh.ActiveRoute.Get, func(route, _ string) {
+		sh.SetCachedRoute(route)
+	})
+
 	// Reset route and transient overlays whenever leaving GateReady (logout or account_revoked).
 	gateInit := false
 	ui.Watch(sh.App.Gate.Get, func(g, _ model.AuthGate) {
@@ -41,6 +47,10 @@ func renderRootView(sh *ShellUI) {
 			sh.ChatSearchOpen.Set(false)
 			sh.SidebarSearchOpen.Set(false)
 			sh.App.BotSearchQuery.Set("")
+			if sh.MainLightbox != nil {
+				sh.MainLightbox.Close()
+			}
+			sh.clearAttachmentBitmaps()
 			sh.StandaloneWindows.CloseAll()
 		}
 	})
@@ -68,6 +78,7 @@ func renderRootView(sh *ShellUI) {
 		sh.ActiveRoute.Set(RouteSettings)
 		go func() {
 			_ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
+			_, _ = sh.App.LoadConnectionsOverview(context.Background())
 			_ = sh.App.LoadMyUsage(context.Background())
 		}()
 	})
@@ -193,12 +204,13 @@ func renderRootView(sh *ShellUI) {
 		})
 	})
 
-	// Global dialogs & overlays: Cmd/Ctrl+K Command Palette, New Bot Dialog, Section/Delete Dialogs, 409 Memory Conflict Modal
+	// Global dialogs & overlays: Cmd/Ctrl+K Command Palette, New Bot Dialog, Section/Delete Dialogs, 409 Memory Conflict Modal, V2.1 Lightbox
 	renderCommandPalette(sh)
 	renderNewBotDialog(sh)
 	renderSectionDialogs(sh)
 	renderSidebarDeleteBotDialog(sh)
 	renderMemoryConflictDialog(sh, "")
+	renderLightboxOverlay(sh, sh.MainLightbox)
 }
 
 // renderWindowsTitleBar draws the 36px draggable Win11 title strip while leaving native

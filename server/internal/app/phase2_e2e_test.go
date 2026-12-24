@@ -59,9 +59,12 @@ func newPhase2TestEnv(t *testing.T, fp *llm.FakeProvider, fe *llm.FakeEmbedder) 
 	router.RegisterProvider(protocol.ProviderGemini, fp)
 	router.SetEmbedder(fe)
 
-	application := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
+	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
 		LLMRouter: router,
 	})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions: %v", err)
+	}
 	if err := application.Bootstrap(context.Background()); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
@@ -602,17 +605,40 @@ func TestPhase2_SyncBootstrap_Changes_UserSSE_AndWorkerPipeline(t *testing.T) {
 	}
 
 	// Verify live /v1/sync/events SSE received run_started, run_finished, message_created, and memory_changed!
-	cancelSSE()
-	seen := make(map[string]bool)
-	for f := range eventsCh {
-		seen[f.Event] = true
-	}
-	for _, want := range []protocol.UserEventType{
+	wantEvents := []protocol.UserEventType{
 		protocol.UserEventRunStarted,
 		protocol.UserEventMessageCreated,
 		protocol.UserEventRunFinished,
 		protocol.UserEventMemoryChanged,
-	} {
+	}
+	seen := make(map[string]bool)
+	hasAll := func() bool {
+		for _, want := range wantEvents {
+			if !seen[string(want)] {
+				return false
+			}
+		}
+		return true
+	}
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for !hasAll() {
+		select {
+		case f, ok := <-eventsCh:
+			if !ok {
+				goto doneWaitSSE
+			}
+			seen[f.Event] = true
+		case <-deadline.C:
+			goto doneWaitSSE
+		}
+	}
+doneWaitSSE:
+	cancelSSE()
+	for f := range eventsCh {
+		seen[f.Event] = true
+	}
+	for _, want := range wantEvents {
 		if !seen[string(want)] {
 			t.Fatalf("expected user SSE event %q, received set=%+v", want, seen)
 		}

@@ -58,7 +58,19 @@ type memState struct {
 	botNextSeq      map[string]int64
 	topicSegments   map[string]TopicSegment
 	blocklist       map[string]MemoryBlocklistItem
-	jobs            map[string]BGJob
+	jobs                 map[string]BGJob
+	attachments          map[string]Attachment
+	blobGC               map[string]AttachmentBlobGC
+	oauthApps            map[protocol.OAuthProvider]OAuthApp
+	oauthStates          map[string]OAuthState
+	userOAuthConns       map[string]UserOAuthConnection // key: userID + ":" + connectorKey
+	mcpServers           map[string]MCPServer
+	userMCPPrefs         map[string]UserMCPPreference    // key: userID + ":" + mcpServerID
+	botConnectorOverride map[string]BotConnectorOverride // key: botID + ":" + sourceKey
+	toolApprovals        map[string]ToolApproval
+	schedules            map[string]Schedule
+	scheduleRuns         map[string]ScheduleRun
+	scheduleRunWindows   map[string]string // key: scheduleID + "|" + windowKey -> runID
 }
 
 func newMemState() *memState {
@@ -75,19 +87,41 @@ func newMemState() *memState {
 				ValueJSON: []byte(`{"hot_max_tokens":2500,"hot_max_count":100,"soft_buffer_ratio":0.2}`),
 				UpdatedAt: now,
 			},
+			"personal_mcp_policy": {
+				Key:       "personal_mcp_policy",
+				ValueJSON: []byte(`{"allow_personal_mcp":true,"max_per_user":10}`),
+				UpdatedAt: now,
+			},
+			"schedule_policy": {
+				Key:       "schedule_policy",
+				ValueJSON: []byte(`{"max_active_per_user":20,"catchup_window_minutes":15,"once_late_notice_max_hours":24,"max_consecutive_failures":3}`),
+				UpdatedAt: now,
+			},
 		},
-		bots:            make(map[string]Bot),
-		botSections:     make(map[string]BotSection),
-		usage:           make([]UsageEntry, 0),
-		syncEvents:      make([]SyncEvent, 0),
-		nextSyncSeq:     0,
-		memories:        make(map[string]Memory),
-		memoryRevisions: make(map[string]MemoryRevision),
-		messages:        make(map[string]Message),
-		botNextSeq:      make(map[string]int64),
-		topicSegments:   make(map[string]TopicSegment),
-		blocklist:       make(map[string]MemoryBlocklistItem),
-		jobs:            make(map[string]BGJob),
+		bots:                 make(map[string]Bot),
+		botSections:          make(map[string]BotSection),
+		usage:                make([]UsageEntry, 0),
+		syncEvents:           make([]SyncEvent, 0),
+		nextSyncSeq:          0,
+		memories:             make(map[string]Memory),
+		memoryRevisions:      make(map[string]MemoryRevision),
+		messages:             make(map[string]Message),
+		botNextSeq:           make(map[string]int64),
+		topicSegments:        make(map[string]TopicSegment),
+		blocklist:            make(map[string]MemoryBlocklistItem),
+		jobs:                 make(map[string]BGJob),
+		attachments:          make(map[string]Attachment),
+		blobGC:               make(map[string]AttachmentBlobGC),
+		oauthApps:            make(map[protocol.OAuthProvider]OAuthApp),
+		oauthStates:          make(map[string]OAuthState),
+		userOAuthConns:       make(map[string]UserOAuthConnection),
+		mcpServers:           make(map[string]MCPServer),
+		userMCPPrefs:         make(map[string]UserMCPPreference),
+		botConnectorOverride: make(map[string]BotConnectorOverride),
+		toolApprovals:        make(map[string]ToolApproval),
+		schedules:            make(map[string]Schedule),
+		scheduleRuns:         make(map[string]ScheduleRun),
+		scheduleRunWindows:   make(map[string]string),
 	}
 }
 
@@ -110,7 +144,19 @@ func (s *memState) clone() *memState {
 		botNextSeq:      make(map[string]int64, len(s.botNextSeq)),
 		topicSegments:   make(map[string]TopicSegment, len(s.topicSegments)),
 		blocklist:       make(map[string]MemoryBlocklistItem, len(s.blocklist)),
-		jobs:            make(map[string]BGJob, len(s.jobs)),
+		jobs:                 make(map[string]BGJob, len(s.jobs)),
+		attachments:          make(map[string]Attachment, len(s.attachments)),
+		blobGC:               make(map[string]AttachmentBlobGC, len(s.blobGC)),
+		oauthApps:            make(map[protocol.OAuthProvider]OAuthApp, len(s.oauthApps)),
+		oauthStates:          make(map[string]OAuthState, len(s.oauthStates)),
+		userOAuthConns:       make(map[string]UserOAuthConnection, len(s.userOAuthConns)),
+		mcpServers:           make(map[string]MCPServer, len(s.mcpServers)),
+		userMCPPrefs:         make(map[string]UserMCPPreference, len(s.userMCPPrefs)),
+		botConnectorOverride: make(map[string]BotConnectorOverride, len(s.botConnectorOverride)),
+		toolApprovals:        make(map[string]ToolApproval, len(s.toolApprovals)),
+		schedules:            make(map[string]Schedule, len(s.schedules)),
+		scheduleRuns:         make(map[string]ScheduleRun, len(s.scheduleRuns)),
+		scheduleRunWindows:   make(map[string]string, len(s.scheduleRunWindows)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -176,6 +222,42 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.jobs {
 		cp.jobs[k] = v
+	}
+	for k, v := range s.attachments {
+		cp.attachments[k] = cloneAttachment(v)
+	}
+	for k, v := range s.blobGC {
+		cp.blobGC[k] = v
+	}
+	for k, v := range s.oauthApps {
+		cp.oauthApps[k] = cloneOAuthApp(v)
+	}
+	for k, v := range s.oauthStates {
+		cp.oauthStates[k] = cloneOAuthState(v)
+	}
+	for k, v := range s.userOAuthConns {
+		cp.userOAuthConns[k] = cloneUserOAuthConn(v)
+	}
+	for k, v := range s.mcpServers {
+		cp.mcpServers[k] = cloneMCPServer(v)
+	}
+	for k, v := range s.userMCPPrefs {
+		cp.userMCPPrefs[k] = v
+	}
+	for k, v := range s.botConnectorOverride {
+		cp.botConnectorOverride[k] = v
+	}
+	for k, v := range s.toolApprovals {
+		cp.toolApprovals[k] = cloneToolApproval(v)
+	}
+	for k, v := range s.schedules {
+		cp.schedules[k] = cloneSchedule(v)
+	}
+	for k, v := range s.scheduleRuns {
+		cp.scheduleRuns[k] = cloneScheduleRun(v)
+	}
+	for k, v := range s.scheduleRunWindows {
+		cp.scheduleRunWindows[k] = v
 	}
 	return cp
 }
@@ -1011,6 +1093,43 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 		}
 	}
 	now := time.Now().UTC()
+	for id, att := range m.state.attachments {
+		if att.UserID == userID && att.BotID == botID {
+			for _, key := range att.AllStorageKeys() {
+				gcID := uuid.NewString()
+				m.state.blobGC[gcID] = AttachmentBlobGC{
+					ID:            gcID,
+					StorageDriver: att.StorageDriver,
+					StorageKey:    key,
+					DeleteAfter:   now,
+					Attempts:      0,
+					CreatedAt:     now,
+				}
+			}
+			delete(m.state.attachments, id)
+		}
+	}
+	for key, ov := range m.state.botConnectorOverride {
+		if ov.UserID == userID && ov.BotID == botID {
+			delete(m.state.botConnectorOverride, key)
+		}
+	}
+	for id, ap := range m.state.toolApprovals {
+		if ap.UserID == userID && ap.BotID == botID {
+			delete(m.state.toolApprovals, id)
+		}
+	}
+	for id, r := range m.state.scheduleRuns {
+		if r.UserID == userID && r.BotID == botID {
+			delete(m.state.scheduleRunWindows, scheduleRunWindowKey(r.ScheduleID, r.WindowKey))
+			delete(m.state.scheduleRuns, id)
+		}
+	}
+	for id, sc := range m.state.schedules {
+		if sc.UserID == userID && sc.BotID == botID {
+			delete(m.state.schedules, id)
+		}
+	}
 	b.DeletedAt = &now
 	b.UpdatedAt = now
 	m.state.bots[botID] = b

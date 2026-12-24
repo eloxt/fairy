@@ -509,6 +509,7 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 			DisplayName:           strings.TrimSpace(req.DisplayName),
 			SupportsTools:         req.SupportsTools,
 			SupportsCaching:       req.SupportsCaching,
+			SupportsVision:        req.SupportsVision,
 			ContextWindow:         ctxWindow,
 			MaxOutputTokens:       maxOutput,
 			PriceInputMicros:      req.PriceInputMicros,
@@ -592,6 +593,9 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 		}
 		if req.SupportsCaching != nil {
 			existing.SupportsCaching = *req.SupportsCaching
+		}
+		if req.SupportsVision != nil {
+			existing.SupportsVision = *req.SupportsVision
 		}
 		if req.ContextWindow != nil {
 			if *req.ContextWindow <= 0 {
@@ -765,6 +769,7 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 			HotMaxCount:     100,
 			SoftBufferRatio: 0.2,
 		},
+		SchedulePolicy: protocol.DefaultSchedulePolicy(),
 	}
 	var latestUpdated *time.Time
 	trackTime := func(t time.Time) {
@@ -815,6 +820,24 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 		}
 		trackTime(rec.UpdatedAt)
 	}
+	if rec, ok := all["schedule_policy"]; ok {
+		var sp protocol.SchedulePolicyConfig
+		if json.Unmarshal(rec.ValueJSON, &sp) == nil {
+			if sp.MaxActivePerUser >= protocol.MinSchedulePolicyMaxActive && sp.MaxActivePerUser <= protocol.MaxSchedulePolicyMaxActive {
+				dto.SchedulePolicy.MaxActivePerUser = sp.MaxActivePerUser
+			}
+			if sp.CatchupWindowMinutes > 0 {
+				dto.SchedulePolicy.CatchupWindowMinutes = sp.CatchupWindowMinutes
+			}
+			if sp.OnceLateNoticeMaxHours > 0 {
+				dto.SchedulePolicy.OnceLateNoticeMaxHours = sp.OnceLateNoticeMaxHours
+			}
+			if sp.MaxConsecutiveFailures > 0 {
+				dto.SchedulePolicy.MaxConsecutiveFailures = sp.MaxConsecutiveFailures
+			}
+		}
+		trackTime(rec.UpdatedAt)
+	}
 	dto.UpdatedAt = latestUpdated
 	return dto, nil
 }
@@ -823,6 +846,21 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 	if req.MemoryBudget != nil {
 		if req.MemoryBudget.HotMaxTokens <= 0 || req.MemoryBudget.HotMaxCount <= 0 || req.MemoryBudget.SoftBufferRatio < 0 {
 			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid memory_budget configuration")
+		}
+	}
+	if req.SchedulePolicy != nil {
+		sp := req.SchedulePolicy
+		if sp.MaxActivePerUser < protocol.MinSchedulePolicyMaxActive || sp.MaxActivePerUser > protocol.MaxSchedulePolicyMaxActive {
+			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "schedule_policy.max_active_per_user must be between 1 and 200")
+		}
+		if sp.CatchupWindowMinutes < 0 || sp.CatchupWindowMinutes > 1440 {
+			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "schedule_policy.catchup_window_minutes must be between 1 and 1440")
+		}
+		if sp.OnceLateNoticeMaxHours < 0 || sp.OnceLateNoticeMaxHours > 168 {
+			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "schedule_policy.once_late_notice_max_hours must be between 1 and 168")
+		}
+		if sp.MaxConsecutiveFailures < 0 || sp.MaxConsecutiveFailures > 20 {
+			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "schedule_policy.max_consecutive_failures must be between 1 and 20")
 		}
 	}
 
@@ -873,6 +911,40 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 		if req.MemoryBudget != nil {
 			raw, _ := json.Marshal(req.MemoryBudget)
 			if _, err := tx.SetSetting(ctx, "memory_budget", raw); err != nil {
+				return err
+			}
+		}
+		if req.SchedulePolicy != nil {
+			merged := protocol.DefaultSchedulePolicy()
+			if existingRec, ok, gErr := tx.GetSetting(ctx, "schedule_policy"); gErr == nil && ok {
+				var cur protocol.SchedulePolicyConfig
+				if json.Unmarshal(existingRec.ValueJSON, &cur) == nil {
+					if cur.MaxActivePerUser >= protocol.MinSchedulePolicyMaxActive && cur.MaxActivePerUser <= protocol.MaxSchedulePolicyMaxActive {
+						merged.MaxActivePerUser = cur.MaxActivePerUser
+					}
+					if cur.CatchupWindowMinutes > 0 {
+						merged.CatchupWindowMinutes = cur.CatchupWindowMinutes
+					}
+					if cur.OnceLateNoticeMaxHours > 0 {
+						merged.OnceLateNoticeMaxHours = cur.OnceLateNoticeMaxHours
+					}
+					if cur.MaxConsecutiveFailures > 0 {
+						merged.MaxConsecutiveFailures = cur.MaxConsecutiveFailures
+					}
+				}
+			}
+			merged.MaxActivePerUser = req.SchedulePolicy.MaxActivePerUser
+			if req.SchedulePolicy.CatchupWindowMinutes > 0 {
+				merged.CatchupWindowMinutes = req.SchedulePolicy.CatchupWindowMinutes
+			}
+			if req.SchedulePolicy.OnceLateNoticeMaxHours > 0 {
+				merged.OnceLateNoticeMaxHours = req.SchedulePolicy.OnceLateNoticeMaxHours
+			}
+			if req.SchedulePolicy.MaxConsecutiveFailures > 0 {
+				merged.MaxConsecutiveFailures = req.SchedulePolicy.MaxConsecutiveFailures
+			}
+			raw, _ := json.Marshal(merged)
+			if _, err := tx.SetSetting(ctx, "schedule_policy", raw); err != nil {
 				return err
 			}
 		}

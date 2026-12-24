@@ -96,6 +96,7 @@ type Model struct {
 	DisplayName           string
 	SupportsTools         bool
 	SupportsCaching       bool
+	SupportsVision        bool
 	ContextWindow         int
 	MaxOutputTokens       int
 	PriceInputMicros      int64
@@ -117,6 +118,7 @@ func (m Model) ToDTO() protocol.ModelDTO {
 		DisplayName:           m.DisplayName,
 		SupportsTools:         m.SupportsTools,
 		SupportsCaching:       m.SupportsCaching,
+		SupportsVision:        m.SupportsVision,
 		ContextWindow:         m.ContextWindow,
 		MaxOutputTokens:       m.MaxOutputTokens,
 		PriceInputMicros:      m.PriceInputMicros,
@@ -402,4 +404,81 @@ type Store interface {
 	CompleteJob(ctx context.Context, jobID string) error
 	FailJob(ctx context.Context, jobID string, errMsg string, retryAfter *time.Time) error
 	ListJobs(ctx context.Context, statusFilter BGJobStatus) ([]BGJob, error)
+
+	// Attachments & physical blob GC (V2.1)
+	CreateAttachment(ctx context.Context, att Attachment) (Attachment, error)
+	GetAttachmentByID(ctx context.Context, userID, attachmentID string) (Attachment, error)
+	ListAttachmentsByIDs(ctx context.Context, userID string, ids []string) ([]Attachment, error)
+	ListAttachmentsByMessageIDs(ctx context.Context, userID string, messageIDs []string) (map[string][]Attachment, error)
+	BindAttachmentsToMessage(ctx context.Context, userID, botID, messageID string, attachmentIDs []string) ([]Attachment, error)
+	DeletePendingAttachment(ctx context.Context, userID, attachmentID string) (Attachment, error)
+	SweepExpiredPendingAttachments(ctx context.Context, now time.Time, limit int) (int, error)
+	EnqueueAttachmentBlobGC(ctx context.Context, items []AttachmentBlobGC) error
+	ListDueAttachmentBlobGC(ctx context.Context, now time.Time, limit int) ([]AttachmentBlobGC, error)
+	DeleteAttachmentBlobGC(ctx context.Context, id string) error
+	MarkAttachmentBlobGCAttempt(ctx context.Context, id string, nextDeleteAfter time.Time) error
+
+	// V2.2: OAuth apps, states, user OAuth connections, remote MCP servers, bot overrides, and write-tool approvals
+	UpsertOAuthApp(ctx context.Context, app OAuthApp) (OAuthApp, error)
+	GetOAuthApp(ctx context.Context, provider protocol.OAuthProvider) (OAuthApp, error)
+	ListOAuthApps(ctx context.Context) ([]OAuthApp, error)
+
+	CreateOAuthState(ctx context.Context, st OAuthState) (OAuthState, error)
+	ConsumeOAuthState(ctx context.Context, stateHash string, now time.Time) (OAuthState, error)
+	DeleteExpiredOAuthStates(ctx context.Context, now time.Time) (int64, error)
+
+	UpsertUserOAuthConnection(ctx context.Context, conn UserOAuthConnection) (UserOAuthConnection, error)
+	GetUserOAuthConnection(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey) (UserOAuthConnection, error)
+	ListUserOAuthConnections(ctx context.Context, userID string) ([]UserOAuthConnection, error)
+	UpdateUserOAuthConnectionStatus(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey, status protocol.OAuthConnectionStatus, lastError string) (UserOAuthConnection, error)
+	DeleteUserOAuthConnection(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey) error
+
+	CreateMCPServer(ctx context.Context, srv MCPServer) (MCPServer, error)
+	GetMCPServerByID(ctx context.Context, id string) (MCPServer, error)
+	ListMCPServers(ctx context.Context, scope protocol.MCPScope, ownerUserID *string) ([]MCPServer, error)
+	CountUserMCPServers(ctx context.Context, userID string) (int, error)
+	UpdateMCPServer(ctx context.Context, srv MCPServer) (MCPServer, error)
+	DeleteMCPServer(ctx context.Context, id string) error
+
+	UpsertUserMCPPreference(ctx context.Context, pref UserMCPPreference) (UserMCPPreference, error)
+	ListUserMCPPreferences(ctx context.Context, userID string) ([]UserMCPPreference, error)
+
+	UpsertBotConnectorOverride(ctx context.Context, ov BotConnectorOverride) (BotConnectorOverride, error)
+	ListBotConnectorOverrides(ctx context.Context, userID, botID string) ([]BotConnectorOverride, error)
+
+	CreateToolApproval(ctx context.Context, a ToolApproval) (ToolApproval, error)
+	GetToolApprovalByID(ctx context.Context, userID, approvalID string) (ToolApproval, error)
+	ListToolApprovalsByMessageIDs(ctx context.Context, userID string, messageIDs []string) (map[string][]ToolApproval, error)
+	ListToolApprovalsByBot(ctx context.Context, userID, botID string, statusFilter *protocol.ToolApprovalStatus) ([]ToolApproval, error)
+	// ClaimToolApprovalForExecution atomically transitions pending -> executing when expires_at > now.
+	// If the row is pending but expired, it transitions pending -> expired and returns (row, false, nil).
+	// If the row is already non-pending, it returns (row, false, nil).
+	ClaimToolApprovalForExecution(ctx context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error)
+	// CancelToolApproval atomically transitions pending -> canceled when expires_at > now.
+	// If expired, transitions pending -> expired and returns (row, false, nil).
+	CancelToolApproval(ctx context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error)
+	CompleteToolApproval(ctx context.Context, userID, approvalID string, status protocol.ToolApprovalStatus, resultSummary, errMsg string, now time.Time) (ToolApproval, error)
+	ExpirePendingToolApprovals(ctx context.Context, now time.Time, limit int) ([]ToolApproval, error)
+	FailStaleExecutingToolApprovals(ctx context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ToolApproval, error)
+	CancelPendingToolApprovalsByMessage(ctx context.Context, userID, botID, messageID string, now time.Time) ([]ToolApproval, error)
+	CancelPendingToolApprovalsBySourceKey(ctx context.Context, userID *string, sourceKey string, now time.Time) ([]ToolApproval, error)
+
+	// V2.3: Proactive schedules & idempotent schedule runs
+	AcquireUserScheduleLock(ctx context.Context, userID string) error
+	CreateSchedule(ctx context.Context, sc Schedule) (Schedule, error)
+	GetScheduleByID(ctx context.Context, userID, scheduleID string) (Schedule, error)
+	GetScheduleByIDInternal(ctx context.Context, scheduleID string) (Schedule, error)
+	ListSchedules(ctx context.Context, filter ScheduleFilter) ([]Schedule, error)
+	CountActiveSchedules(ctx context.Context, userID string) (int, error)
+	UpdateSchedule(ctx context.Context, sc Schedule) (Schedule, error)
+	DeleteSchedule(ctx context.Context, userID, scheduleID string) (Schedule, error)
+	ListDueSchedules(ctx context.Context, now time.Time, limit int) ([]Schedule, error)
+	TryCreateScheduleRun(ctx context.Context, run ScheduleRun) (ScheduleRun, bool, error)
+	ClaimDueScheduleRun(ctx context.Context, now time.Time) (*ScheduleRun, error)
+	RequeueScheduleRun(ctx context.Context, runID string, retryAfter time.Time, backoffAttempts int, errMsg string) (ScheduleRun, error)
+	CompleteScheduleRun(ctx context.Context, runID string, status protocol.ScheduleRunStatus, assistantMsgID *string, approvalID *string, errMsg string, finishedAt time.Time) (ScheduleRun, error)
+	ListScheduleRuns(ctx context.Context, scheduleID string, limit int) ([]ScheduleRun, error)
+	ReclaimStaleRunningScheduleRuns(ctx context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ScheduleRun, error)
+	ConvergeOrphanOnceSchedules(ctx context.Context, staleBefore time.Time, now time.Time, limit int) ([]Schedule, error)
+	CancelPendingToolApprovalsBySchedule(ctx context.Context, userID, scheduleID string, now time.Time) ([]ToolApproval, error)
 }

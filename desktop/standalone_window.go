@@ -51,9 +51,10 @@ func defaultStandaloneWindowFactory(opts mygo.WindowOptions, onClosed func()) St
 }
 
 type standaloneWindowEntry struct {
-	botID  string
-	handle StandaloneWindowHandle
-	closed bool
+	botID    string
+	handle   StandaloneWindowHandle
+	lightbox *lightboxState
+	closed   bool
 }
 
 // StandaloneWindowManager manages V4.5 focused single-bot secondary windows.
@@ -107,8 +108,12 @@ func (m *StandaloneWindowManager) OpenOrFocus(botID string) bool {
 	inspectorOpen := ui.NewSignal(false)
 	inspectorTab := ui.NewSignal(InspectorTabMemory)
 	chatSearchOpen := ui.NewSignal(false)
+	standaloneLightbox := newLightboxState()
+	m.mu.Lock()
+	entry.lightbox = standaloneLightbox
+	m.mu.Unlock()
 
-	opts := buildStandaloneWindowOptions(m.sh, bot.ID, bot.Name, inspectorOpen, inspectorTab, chatSearchOpen, func(nextTitle string) {
+	opts := buildStandaloneWindowOptions(m.sh, bot.ID, bot.Name, inspectorOpen, inspectorTab, chatSearchOpen, standaloneLightbox, func(nextTitle string) {
 		m.mu.Lock()
 		cur := m.windows[botID]
 		var h StandaloneWindowHandle
@@ -124,10 +129,14 @@ func (m *StandaloneWindowManager) OpenOrFocus(botID string) bool {
 	onClosed := func() {
 		m.mu.Lock()
 		entry.closed = true
+		lb := entry.lightbox
 		if cur, ok := m.windows[botID]; ok && cur == entry {
 			delete(m.windows, botID)
 		}
 		m.mu.Unlock()
+		if lb != nil && m.sh != nil && m.sh.App != nil {
+			m.sh.App.RunOnUI(func() { lb.Close() })
+		}
 		if m.sh != nil && m.sh.App != nil {
 			m.sh.App.ClearMemoryConflictForWindow("standalone:" + botID)
 		}
@@ -165,11 +174,16 @@ func (m *StandaloneWindowManager) CloseForBot(botID string) {
 	}
 	m.mu.Lock()
 	entry, ok := m.windows[botID]
+	var lb *lightboxState
 	if ok {
 		entry.closed = true
+		lb = entry.lightbox
 		delete(m.windows, botID)
 	}
 	m.mu.Unlock()
+	if lb != nil && m.sh != nil && m.sh.App != nil {
+		m.sh.App.RunOnUI(func() { lb.Close() })
+	}
 	if ok && entry.handle != nil && !entry.handle.IsDestroyed() {
 		entry.handle.Close()
 	}
@@ -185,16 +199,27 @@ func (m *StandaloneWindowManager) CloseAll() {
 	}
 	m.mu.Lock()
 	handles := make([]StandaloneWindowHandle, 0, len(m.windows))
+	lightboxes := make([]*lightboxState, 0, len(m.windows))
 	closedIDs := make([]string, 0, len(m.windows))
 	for id, entry := range m.windows {
 		entry.closed = true
 		closedIDs = append(closedIDs, id)
+		if entry.lightbox != nil {
+			lightboxes = append(lightboxes, entry.lightbox)
+		}
 		if entry.handle != nil && !entry.handle.IsDestroyed() {
 			handles = append(handles, entry.handle)
 		}
 		delete(m.windows, id)
 	}
 	m.mu.Unlock()
+	if len(lightboxes) > 0 && m.sh != nil && m.sh.App != nil {
+		m.sh.App.RunOnUI(func() {
+			for _, lb := range lightboxes {
+				lb.Close()
+			}
+		})
+	}
 	for _, h := range handles {
 		h.Close()
 	}
@@ -240,6 +265,7 @@ func buildStandaloneWindowOptions(
 	inspectorOpen *ui.Signal[bool],
 	inspectorTab *ui.Signal[int],
 	chatSearchOpen *ui.Signal[bool],
+	lightbox *lightboxState,
 	onTitleChange func(string),
 ) mygo.WindowOptions {
 	title := botName
@@ -255,7 +281,7 @@ func buildStandaloneWindowOptions(
 		Vibrancy:        mygo.VibrancyNone,
 		BackgroundColor: "light-dark(#ffffff, #131316)",
 		Content: ui.View(func() {
-			renderStandaloneBotView(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, onTitleChange)
+			renderStandaloneBotViewWithLightbox(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, lightbox, onTitleChange)
 		}),
 	}
 	if sh.IsMacOS() {
@@ -282,6 +308,18 @@ func renderStandaloneBotView(
 	chatSearchOpen *ui.Signal[bool],
 	onTitleChange func(string),
 ) {
+	renderStandaloneBotViewWithLightbox(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, nil, onTitleChange)
+}
+
+func renderStandaloneBotViewWithLightbox(
+	sh *ShellUI,
+	botID string,
+	inspectorOpen *ui.Signal[bool],
+	inspectorTab *ui.Signal[int],
+	chatSearchOpen *ui.Signal[bool],
+	lightbox *lightboxState,
+	onTitleChange func(string),
+) {
 	ctx := ui.Current()
 	if inspectorOpen == nil {
 		inspectorOpen = ui.NewSignal(false)
@@ -291,6 +329,9 @@ func renderStandaloneBotView(
 	}
 	if chatSearchOpen == nil {
 		chatSearchOpen = ui.NewSignal(false)
+	}
+	if lightbox == nil {
+		lightbox = newLightboxState()
 	}
 
 	ui.Effect(func() {
@@ -379,7 +420,7 @@ func renderStandaloneBotView(
 		return ""
 	})
 
-	bindings := standaloneChatBindings(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, winWidthMemo)
+	bindings := standaloneChatBindings(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, winWidthMemo, lightbox)
 	inspectorDragging := ui.NewSignal(false)
 
 	dockedWidthMemo := ui.NewMemo(func() float32 {
@@ -441,6 +482,7 @@ func renderStandaloneBotView(
 		})
 	})
 
-	// P1-2: Standalone 409 Memory Conflict modal scoped strictly to this standalone window.
+	// P1-2: Standalone 409 Memory Conflict modal & V2.1 Lightbox scoped strictly to this standalone window.
 	renderMemoryConflictDialog(sh, bindings.SourceWindowID)
+	renderLightboxOverlay(sh, lightbox)
 }

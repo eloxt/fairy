@@ -234,11 +234,98 @@ func (b MemoryBlocklistItem) ToDTO() protocol.MemoryBlocklistDTO {
 type BGJobKind string
 
 const (
-	JobKindMemoryExtract BGJobKind = "memory_extract"
-	JobKindTopicCompact  BGJobKind = "topic_compact"
-	JobKindMemoryEmbed   BGJobKind = "memory_embed"
-	JobKindTTLSweep      BGJobKind = "ttl_sweep"
+	JobKindMemoryExtract  BGJobKind = "memory_extract"
+	JobKindTopicCompact   BGJobKind = "topic_compact"
+	JobKindMemoryEmbed    BGJobKind = "memory_embed"
+	JobKindTTLSweep       BGJobKind = "ttl_sweep"
+	JobKindAttachmentGC   BGJobKind = "attachment_gc"
+	JobKindApprovalExpire BGJobKind = "approval_expire"
 )
+
+// Attachment represents a user-uploaded multimodal image or document stored in V2.1.
+type Attachment struct {
+	ID                  string
+	UserID              string
+	BotID               string
+	MessageID           *string
+	SortOrder           int
+	Kind                protocol.AttachmentKind
+	Filename            string
+	MIMEType            string
+	SizeBytes           int64
+	SHA256              string
+	StorageDriver       string
+	StorageKey          string
+	Width               *int
+	Height              *int
+	PageCount           *int
+	ThumbMIMEType       *string
+	ThumbData           []byte
+	ExtractedText       string
+	ExtractedTruncated  bool
+	ExtractedTokenCount int
+	SummaryPlaceholder  string
+	IsScannedPDF        bool
+	ScannedPageKeys     []string
+	ParseWarning        string
+	Status              protocol.AttachmentStatus
+	ExpiresAt           *time.Time
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+func (a Attachment) ToDTO() protocol.AttachmentDTO {
+	dto := protocol.AttachmentDTO{
+		ID:                 a.ID,
+		BotID:              a.BotID,
+		MessageID:          a.MessageID,
+		Kind:               a.Kind,
+		Filename:           a.Filename,
+		MIMEType:           a.MIMEType,
+		SizeBytes:          a.SizeBytes,
+		Width:              a.Width,
+		Height:             a.Height,
+		PageCount:          a.PageCount,
+		ContentURL:         fmt.Sprintf("/v1/attachments/%s/content", a.ID),
+		SummaryPlaceholder: a.SummaryPlaceholder,
+		ExtractedTruncated: a.ExtractedTruncated,
+		IsScannedPDF:       a.IsScannedPDF,
+		ParseWarning:       a.ParseWarning,
+		Status:             a.Status,
+		CreatedAt:          a.CreatedAt,
+	}
+	if a.SHA256 != "" {
+		dto.ETag = fmt.Sprintf(`"%s"`, a.SHA256)
+	}
+	if a.Kind == protocol.AttachmentKindImage && ((a.ThumbMIMEType != nil && *a.ThumbMIMEType != "") || len(a.ThumbData) > 0) {
+		dto.ThumbnailURL = fmt.Sprintf("/v1/attachments/%s/thumbnail", a.ID)
+	}
+	return dto
+}
+
+// AllStorageKeys returns the primary blob key followed by any scanned PDF page image keys.
+func (a Attachment) AllStorageKeys() []string {
+	keys := make([]string, 0, 1+len(a.ScannedPageKeys))
+	if strings.TrimSpace(a.StorageKey) != "" {
+		keys = append(keys, a.StorageKey)
+	}
+	for _, k := range a.ScannedPageKeys {
+		if strings.TrimSpace(k) != "" {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+// AttachmentBlobGC tracks physical attachment storage keys awaiting asynchronous deletion.
+type AttachmentBlobGC struct {
+	ID            string
+	StorageDriver string
+	StorageKey    string
+	DeleteAfter   time.Time
+	Attempts      int
+	CreatedAt     time.Time
+}
 
 type BGJobStatus string
 

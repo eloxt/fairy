@@ -36,10 +36,32 @@ type ActiveRunStream struct {
 	AssistantMsgID string
 	LastEventID    string
 	streamedText   string
+	toolStatus     string
 	Text           *ui.Signal[string]
+	ToolStatus     *ui.Signal[string]
 	Done           *ui.Signal[bool]
 	Cancel         context.CancelFunc
 	finishedCh     chan struct{}
+}
+
+// SetToolStatus updates the transient read-only tool status string safely.
+func (r *ActiveRunStream) SetToolStatus(status string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.toolStatus = status
+	r.mu.Unlock()
+}
+
+// GetToolStatus safely reads the current transient read-only tool status string.
+func (r *ActiveRunStream) GetToolStatus() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.toolStatus
 }
 
 // AppendText appends a streamed delta safely and returns the full accumulated text.
@@ -132,26 +154,34 @@ func newMemoryPanelState() *MemoryPanelState {
 // BotChatState holds reactive conversation & memory state scoped to a single bot_id,
 // shared across the main window and any focused standalone window open for that bot.
 type BotChatState struct {
-	BotID          string
-	Messages       *ui.Signal[[]protocol.MessageDTO]
-	HasMoreBefore  *ui.Signal[bool]
-	HasMoreAfter   *ui.Signal[bool]
-	HighlightedSeq *ui.Signal[int64]
-	QuoteTarget    *ui.Signal[*protocol.MessageDTO]
-	ComposerText   *ui.Signal[string]
-	Memory         *MemoryPanelState
+	BotID                 string
+	Messages              *ui.Signal[[]protocol.MessageDTO]
+	HasMoreBefore         *ui.Signal[bool]
+	HasMoreAfter          *ui.Signal[bool]
+	HighlightedSeq        *ui.Signal[int64]
+	HighlightedApprovalID *ui.Signal[string]
+	QuoteTarget           *ui.Signal[*protocol.MessageDTO]
+	ComposerText          *ui.Signal[string]
+	DraftAttachments      *ui.Signal[[]DraftAttachment]
+	AttachmentNotice      *ui.Signal[string]
+	Connectors            *ui.Signal[[]protocol.BotConnectorItemDTO]
+	Memory                *MemoryPanelState
 }
 
 func newBotChatState(botID string) *BotChatState {
 	return &BotChatState{
-		BotID:          botID,
-		Messages:       ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
-		HasMoreBefore:  ui.NewSignal(false),
-		HasMoreAfter:   ui.NewSignal(false),
-		HighlightedSeq: ui.NewSignal[int64](0),
-		QuoteTarget:    ui.NewSignal[*protocol.MessageDTO](nil),
-		ComposerText:   ui.NewSignal(""),
-		Memory:         newMemoryPanelState(),
+		BotID:                 botID,
+		Messages:              ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
+		HasMoreBefore:         ui.NewSignal(false),
+		HasMoreAfter:          ui.NewSignal(false),
+		HighlightedSeq:        ui.NewSignal[int64](0),
+		HighlightedApprovalID: ui.NewSignal(""),
+		QuoteTarget:           ui.NewSignal[*protocol.MessageDTO](nil),
+		ComposerText:          ui.NewSignal(""),
+		DraftAttachments:      ui.NewSignalFunc([]DraftAttachment(nil), nil),
+		AttachmentNotice:      ui.NewSignal(""),
+		Connectors:            ui.NewSignalFunc([]protocol.BotConnectorItemDTO(nil), nil),
+		Memory:                newMemoryPanelState(),
 	}
 }
 
@@ -187,18 +217,35 @@ type AppState struct {
 	cachedMessages      []protocol.MessageDTO
 	cachedBotMessages   map[string][]protocol.MessageDTO
 	cachedConflict      *MemoryConflictDraft
-	avatarSeq           uint64
-	avatarCacheKey      string
-	avatarCacheETag     string
-	avatarCacheBytes    []byte
-	prefs               LocalPrefs
+	avatarSeq             uint64
+	avatarCacheKey        string
+	avatarCacheETag       string
+	avatarCacheBytes      []byte
+	cachedVisionSupported bool
+	attachmentCacheDir    string
+	thumbCacheUserID      string
+	thumbBytes            map[string][]byte
+	thumbETags            map[string]string
+	thumbBotIDs           map[string]string
+	thumbInFlight         map[string]bool
+	attCacheGen           uint64
+	draftAttachments          map[string][]DraftAttachment
+	draftGen                  map[string]uint64
+	cachedConnectionsOverview *protocol.ConnectionsOverviewResponse
+	cachedBotConnectors       map[string][]protocol.BotConnectorItemDTO
+	approvalInFlight          map[string]bool
+	connCacheGen              uint64
+	cachedSchedules           protocol.ListSchedulesResponse
+	schedCacheGen             uint64
+	prefs                     LocalPrefs
 
 	// Callbacks wired by the desktop shell (notifications, toasts, tray badge, standalone window manager).
-	OnToast             func(title, description, kind string)
-	OnRunFinishedNotify func(botID, botName, preview string)
-	OnUnreadChanged     func(totalUnread int64)
-	OnBotDeleted        func(botID string)
-	HasOpenWindowForBot func(botID string) bool
+	OnToast                   func(title, description, kind string)
+	OnRunFinishedNotify       func(botID, botName, preview string)
+	OnScheduleTriggeredNotify func(ev protocol.ScheduleTriggeredEventData)
+	OnUnreadChanged           func(totalUnread int64)
+	OnBotDeleted              func(botID string)
+	HasOpenWindowForBot       func(botID string) bool
 
 	// --- Reactive Signals ---
 	ServerURL           *ui.Signal[string]
@@ -217,34 +264,47 @@ type AppState struct {
 	AuthInfo    *ui.Signal[string]
 	OfflineMode *ui.Signal[bool]
 
-	Bots           *ui.Signal[[]protocol.BotDTO]
-	BotSections    *ui.Signal[[]protocol.BotSectionDTO]
-	Models         *ui.Signal[[]protocol.ModelDTO]
-	SelectedBotID  *ui.Signal[string]
-	BotSearchQuery *ui.Signal[string]
+	Bots                      *ui.Signal[[]protocol.BotDTO]
+	BotSections               *ui.Signal[[]protocol.BotSectionDTO]
+	Models                    *ui.Signal[[]protocol.ModelDTO]
+	ActiveModelSupportsVision *ui.Signal[bool]
+	AttachmentThumbVersion    *ui.Signal[uint64]
+	SelectedBotID             *ui.Signal[string]
+	BotSearchQuery            *ui.Signal[string]
 
 	// Active timeline for SelectedBotID
-	Messages         *ui.Signal[[]protocol.MessageDTO]
-	HasMoreBefore    *ui.Signal[bool]
-	HasMoreAfter     *ui.Signal[bool]
-	HighlightedSeq   *ui.Signal[int64]
-	QuoteTarget      *ui.Signal[*protocol.MessageDTO]
-	ComposerText     *ui.Signal[string]
-	RetryableMsgIDs  *ui.Signal[map[string]bool] // userMsgIDs eligible for Retry (failed or 0-char stopped)
-	StreamingBotIDs  *ui.Signal[map[string]bool] // botIDs currently generating (drives sidebar Spinner & composer Stop)
-	ActiveRunVersion *ui.Signal[int]             // bumped when activeRuns map changes so chat re-reads current bot's stream
+	Messages              *ui.Signal[[]protocol.MessageDTO]
+	HasMoreBefore         *ui.Signal[bool]
+	HasMoreAfter          *ui.Signal[bool]
+	HighlightedSeq        *ui.Signal[int64]
+	HighlightedApprovalID *ui.Signal[string]
+	QuoteTarget           *ui.Signal[*protocol.MessageDTO]
+	ComposerText          *ui.Signal[string]
+	RetryableMsgIDs       *ui.Signal[map[string]bool] // userMsgIDs eligible for Retry (failed or 0-char stopped)
+	StreamingBotIDs       *ui.Signal[map[string]bool] // botIDs currently generating (drives sidebar Spinner & composer Stop)
+	ActiveRunVersion      *ui.Signal[int]             // bumped when activeRuns map changes so chat re-reads current bot's stream
 
 	GlobalMemory   *MemoryPanelState
 	BotMemory      *MemoryPanelState
 	MemoryConflict *ui.Signal[*MemoryConflictDraft]
 
-	// Usage & Admin
-	MyUsage              *ui.Signal[*protocol.UserUsageResponse]
-	AdminUsers           *ui.Signal[[]protocol.UserDTO]
-	AdminModels          *ui.Signal[[]protocol.AdminModelDTO]
-	AdminEmbeddingConfig *ui.Signal[*AdminEmbeddingConfigDTO]
-	AdminSettings        *ui.Signal[*protocol.SystemSettingsDTO]
-	AdminUsage           *ui.Signal[*protocol.AdminUsageResponse]
+	// Schedules (V2.3)
+	Schedules        *ui.Signal[protocol.ListSchedulesResponse]
+	SchedulesLoading *ui.Signal[bool]
+	SchedulesError   *ui.Signal[string]
+
+	// Usage, Connections & Admin
+	ConnectionsOverview    *ui.Signal[*protocol.ConnectionsOverviewResponse]
+	ApprovalBusyIDs        *ui.Signal[map[string]bool]
+	MyUsage                *ui.Signal[*protocol.UserUsageResponse]
+	AdminUsers             *ui.Signal[[]protocol.UserDTO]
+	AdminModels            *ui.Signal[[]protocol.AdminModelDTO]
+	AdminEmbeddingConfig   *ui.Signal[*AdminEmbeddingConfigDTO]
+	AdminSettings          *ui.Signal[*protocol.SystemSettingsDTO]
+	AdminUsage             *ui.Signal[*protocol.AdminUsageResponse]
+	AdminOAuthApps         *ui.Signal[[]protocol.AdminOAuthAppDTO]
+	AdminMCPServers        *ui.Signal[[]protocol.MCPServerDTO]
+	AdminPersonalMCPPolicy *ui.Signal[*protocol.PersonalMCPPolicyDTO]
 }
 
 func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *AppState {
@@ -286,50 +346,69 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		botStates:            make(map[string]*BotChatState),
 		botUpdateSeq:         make(map[string]uint64),
 		botMutQueue:          &botMutationQueue{},
-		deletedBots:          make(map[string]bool),
-		deletedSections:      make(map[string]bool),
-		cachedBotMessages:    make(map[string][]protocol.MessageDTO),
-		bgCtx:                bgCtx,
-		bgCancel:             bgCancel,
-		cachedGate:           GateLogin,
-		prefs:                prefs,
-		ServerURL:            ui.NewSignal(prefs.ServerURL),
-		GlobalShortcut:       ui.NewSignal(prefs.GlobalShortcut),
-		AutoUpdate:           ui.NewSignal(prefs.AutoUpdate),
-		Appearance:           ui.NewSignal(normalizeAppearance(prefs.Appearance)),
-		SidebarWidth:         ui.NewSignal(prefs.SidebarWidth),
-		SidebarCompact:       ui.NewSignal(prefs.SidebarCompact),
-		InspectorWidth:       ui.NewSignal(prefs.InspectorWidth),
-		CollapsedSectionIDs:  ui.NewSignalFunc(collapsedMap, nil),
-		Gate:                 ui.NewSignal(GateLogin),
-		CurrentUser:          ui.NewSignal[*protocol.UserDTO](nil),
-		UserAvatar:           ui.NewSignalFunc(UserAvatarSnapshot{}, userAvatarSnapshotEqual),
-		AuthError:            ui.NewSignal(""),
-		AuthInfo:             ui.NewSignal(""),
-		OfflineMode:          ui.NewSignal(false),
-		Bots:                 ui.NewSignalFunc([]protocol.BotDTO(nil), nil),
-		BotSections:          ui.NewSignalFunc([]protocol.BotSectionDTO(nil), nil),
-		Models:               ui.NewSignalFunc([]protocol.ModelDTO(nil), nil),
-		SelectedBotID:        ui.NewSignal(""),
+		deletedBots:               make(map[string]bool),
+		deletedSections:           make(map[string]bool),
+		cachedBotMessages:         make(map[string][]protocol.MessageDTO),
+		thumbBytes:                make(map[string][]byte),
+		thumbETags:                make(map[string]string),
+		thumbBotIDs:               make(map[string]string),
+		thumbInFlight:             make(map[string]bool),
+		draftAttachments:          make(map[string][]DraftAttachment),
+		draftGen:                  make(map[string]uint64),
+		cachedBotConnectors:       make(map[string][]protocol.BotConnectorItemDTO),
+		approvalInFlight:          make(map[string]bool),
+		bgCtx:                     bgCtx,
+		bgCancel:                  bgCancel,
+		cachedGate:                GateLogin,
+		prefs:                     prefs,
+		ServerURL:                 ui.NewSignal(prefs.ServerURL),
+		GlobalShortcut:            ui.NewSignal(prefs.GlobalShortcut),
+		AutoUpdate:                ui.NewSignal(prefs.AutoUpdate),
+		Appearance:                ui.NewSignal(normalizeAppearance(prefs.Appearance)),
+		SidebarWidth:              ui.NewSignal(prefs.SidebarWidth),
+		SidebarCompact:            ui.NewSignal(prefs.SidebarCompact),
+		InspectorWidth:            ui.NewSignal(prefs.InspectorWidth),
+		CollapsedSectionIDs:       ui.NewSignalFunc(collapsedMap, nil),
+		Gate:                      ui.NewSignal(GateLogin),
+		CurrentUser:               ui.NewSignal[*protocol.UserDTO](nil),
+		UserAvatar:                ui.NewSignalFunc(UserAvatarSnapshot{}, userAvatarSnapshotEqual),
+		AuthError:                 ui.NewSignal(""),
+		AuthInfo:                  ui.NewSignal(""),
+		OfflineMode:               ui.NewSignal(false),
+		Bots:                      ui.NewSignalFunc([]protocol.BotDTO(nil), nil),
+		BotSections:               ui.NewSignalFunc([]protocol.BotSectionDTO(nil), nil),
+		Models:                    ui.NewSignalFunc([]protocol.ModelDTO(nil), nil),
+		ActiveModelSupportsVision: ui.NewSignal(false),
+		AttachmentThumbVersion:    ui.NewSignal[uint64](0),
+		SelectedBotID:             ui.NewSignal(""),
 		BotSearchQuery:       ui.NewSignal(""),
-		Messages:             ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
-		HasMoreBefore:        ui.NewSignal(false),
-		HasMoreAfter:         ui.NewSignal(false),
-		HighlightedSeq:       ui.NewSignal[int64](0),
-		QuoteTarget:          ui.NewSignal[*protocol.MessageDTO](nil),
-		ComposerText:         ui.NewSignal(""),
-		RetryableMsgIDs:      ui.NewSignalFunc(map[string]bool{}, nil),
-		StreamingBotIDs:      ui.NewSignalFunc(map[string]bool{}, nil),
-		ActiveRunVersion:     ui.NewSignal(0),
-		GlobalMemory:         newMemoryPanelState(),
-		BotMemory:            newMemoryPanelState(),
-		MemoryConflict:       ui.NewSignal[*MemoryConflictDraft](nil),
-		MyUsage:              ui.NewSignal[*protocol.UserUsageResponse](nil),
-		AdminUsers:           ui.NewSignalFunc([]protocol.UserDTO(nil), nil),
-		AdminModels:          ui.NewSignalFunc([]protocol.AdminModelDTO(nil), nil),
-		AdminEmbeddingConfig: ui.NewSignal[*AdminEmbeddingConfigDTO](nil),
-		AdminSettings:        ui.NewSignal[*protocol.SystemSettingsDTO](nil),
-		AdminUsage:           ui.NewSignal[*protocol.AdminUsageResponse](nil),
+		Messages:              ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
+		HasMoreBefore:         ui.NewSignal(false),
+		HasMoreAfter:          ui.NewSignal(false),
+		HighlightedSeq:        ui.NewSignal[int64](0),
+		HighlightedApprovalID: ui.NewSignal(""),
+		QuoteTarget:           ui.NewSignal[*protocol.MessageDTO](nil),
+		ComposerText:          ui.NewSignal(""),
+		RetryableMsgIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
+		StreamingBotIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
+		ActiveRunVersion:      ui.NewSignal(0),
+		GlobalMemory:          newMemoryPanelState(),
+		BotMemory:             newMemoryPanelState(),
+		MemoryConflict:        ui.NewSignal[*MemoryConflictDraft](nil),
+		Schedules:             ui.NewSignalFunc(protocol.ListSchedulesResponse{}, nil),
+		SchedulesLoading:      ui.NewSignal(false),
+		SchedulesError:        ui.NewSignal(""),
+		ConnectionsOverview:    ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
+		ApprovalBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
+		MyUsage:                ui.NewSignal[*protocol.UserUsageResponse](nil),
+		AdminUsers:             ui.NewSignalFunc([]protocol.UserDTO(nil), nil),
+		AdminModels:            ui.NewSignalFunc([]protocol.AdminModelDTO(nil), nil),
+		AdminEmbeddingConfig:   ui.NewSignal[*AdminEmbeddingConfigDTO](nil),
+		AdminSettings:          ui.NewSignal[*protocol.SystemSettingsDTO](nil),
+		AdminUsage:             ui.NewSignal[*protocol.AdminUsageResponse](nil),
+		AdminOAuthApps:         ui.NewSignalFunc([]protocol.AdminOAuthAppDTO(nil), nil),
+		AdminMCPServers:        ui.NewSignalFunc([]protocol.MCPServerDTO(nil), nil),
+		AdminPersonalMCPPolicy: ui.NewSignal[*protocol.PersonalMCPPolicyDTO](nil),
 	}
 
 	st.dispatchFn = func(fn func()) {
@@ -514,6 +593,11 @@ func (s *AppState) selectedBotID() string {
 	id := s.cachedSelectedBotID
 	s.mu.RUnlock()
 	return id
+}
+
+// CurrentSelectedBotID returns the thread-safe cached selected bot ID (safe to call from any goroutine).
+func (s *AppState) CurrentSelectedBotID() string {
+	return s.selectedBotID()
 }
 
 func (s *AppState) setCachedSelectedBotID(id string) {
@@ -810,12 +894,26 @@ func (s *AppState) BotState(botID string) *BotChatState {
 				}
 			}
 		}
+		var restoredDrafts []DraftAttachment
+		if len(draft.PendingAttachments) > 0 {
+			s.mu.Lock()
+			if len(s.draftAttachments[botID]) == 0 {
+				s.draftAttachments[botID] = draftAttachmentsFromDTOs(botID, draft.PendingAttachments)
+			}
+			restoredDrafts = cloneDraftAttachments(s.draftAttachments[botID])
+			s.mu.Unlock()
+		} else {
+			restoredDrafts = s.DraftAttachmentsForBot(botID)
+		}
 		s.dispatch(func() {
 			if len(st.Messages.Peek()) == 0 && len(msgs) > 0 {
 				st.Messages.Set(msgs)
 			}
 			if st.ComposerText.Peek() == "" && draft.Content != "" {
 				st.ComposerText.Set(draft.Content)
+			}
+			if len(st.DraftAttachments.Peek()) == 0 && len(restoredDrafts) > 0 {
+				st.DraftAttachments.Set(restoredDrafts)
 			}
 			if st.QuoteTarget.Peek() == nil && quotePtr != nil {
 				st.QuoteTarget.Set(quotePtr)
@@ -1185,14 +1283,18 @@ func (s *AppState) HydrateFromCache() bool {
 	sections, _ := s.Store.ListBotSections(user.ID)
 	models, _ := s.Store.ListModels()
 	globalMems, _ := s.Store.ListMemories(user.ID, protocol.MemoryScopeGlobal, "")
+	cachedConns, _ := s.Store.LoadConnectionsOverview(user.ID)
+	cachedScheds, _ := s.Store.ListSchedules(user.ID)
 
 	var selectedID string
 	var msgs []protocol.MessageDTO
 	var draft LocalDraft
+	var cachedBotConns []protocol.BotConnectorItemDTO
 	if len(bots) > 0 {
 		selectedID = pickInitialSelectedBotID(bots)
 		msgs, _ = s.Store.ListMessages(user.ID, selectedID, 100)
 		draft, _ = s.Store.LoadDraft(user.ID, selectedID)
+		cachedBotConns, _ = s.Store.LoadBotConnectors(user.ID, selectedID)
 	}
 
 	gate := GateLogin
@@ -1220,7 +1322,18 @@ func (s *AppState) HydrateFromCache() bool {
 	}
 	if selectedID != "" {
 		s.cachedBotMessages[selectedID] = append([]protocol.MessageDTO(nil), msgs...)
+		if s.cachedBotConnectors == nil {
+			s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
+		}
+		if len(cachedBotConns) > 0 {
+			s.cachedBotConnectors[selectedID] = append([]protocol.BotConnectorItemDTO(nil), cachedBotConns...)
+		}
 	}
+	if cachedConns != nil {
+		cp := cloneConnectionsOverview(*cachedConns)
+		s.cachedConnectionsOverview = &cp
+	}
+	s.cachedSchedules = cloneSchedulesResponse(cachedScheds)
 	s.mu.Unlock()
 
 	s.dispatch(func() {
@@ -1230,16 +1343,33 @@ func (s *AppState) HydrateFromCache() bool {
 		s.BotSections.Set(sections)
 		s.Bots.Set(bots)
 		s.GlobalMemory.Memories.Set(globalMems)
+		s.Schedules.Set(cloneSchedulesResponse(cachedScheds))
+		if cachedConns != nil {
+			cp := cloneConnectionsOverview(*cachedConns)
+			s.ConnectionsOverview.Set(&cp)
+		} else {
+			s.ConnectionsOverview.Set(nil)
+		}
 		s.SelectedBotID.Set(selectedID)
 		s.Messages.Set(msgs)
 		s.ComposerText.Set(draft.Content)
 		s.Gate.Set(gate)
 	})
+	s.SyncActiveModelVisionFromModels(models)
 	if selectedID != "" {
 		bs := s.BotState(selectedID)
+		restoredDrafts := s.DraftAttachmentsForBot(selectedID)
+		if len(restoredDrafts) == 0 && len(draft.PendingAttachments) > 0 {
+			s.mu.Lock()
+			s.draftAttachments[selectedID] = draftAttachmentsFromDTOs(selectedID, draft.PendingAttachments)
+			restoredDrafts = cloneDraftAttachments(s.draftAttachments[selectedID])
+			s.mu.Unlock()
+		}
 		s.dispatch(func() {
 			bs.Messages.Set(msgs)
 			bs.ComposerText.Set(draft.Content)
+			bs.DraftAttachments.Set(restoredDrafts)
+			bs.Connectors.Set(append([]protocol.BotConnectorItemDTO(nil), cachedBotConns...))
 		})
 	}
 	s.hydrateUserAvatarFromStore(*user)
@@ -1370,6 +1500,22 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 }
 
 func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.UserDTO) error {
+	prevUID := s.currentUserID()
+	if prevUID != "" && prevUID != user.ID {
+		s.mu.Lock()
+		s.clearAttachmentCachesLocked()
+		s.clearConnectionsCacheLocked()
+		s.mu.Unlock()
+		s.removeAttachmentDiskCache(prevUID, "")
+		s.bumpAttachmentThumbVersion()
+		s.dispatch(func() {
+			s.ConnectionsOverview.Set(nil)
+			s.ApprovalBusyIDs.Set(map[string]bool{})
+			s.AdminOAuthApps.Set(nil)
+			s.AdminMCPServers.Set(nil)
+			s.AdminPersonalMCPPolicy.Set(nil)
+		})
+	}
 	s.setCachedUserID(user.ID)
 	s.setCachedOffline(false)
 	if s.Store != nil {
@@ -1412,12 +1558,13 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 }
 
 func (s *AppState) RefreshAccountStatus(ctx context.Context) error {
-	user, err := s.Client.Me(ctx)
+	me, err := s.Client.MeFull(ctx)
 	if err != nil {
 		s.dispatch(func() { s.AuthError.Set(err.Error()) })
 		return err
 	}
-	return s.applyAuthenticatedUser(ctx, user)
+	s.SetActiveModelSupportsVision(me.ActiveModelSupportsVision)
+	return s.applyAuthenticatedUser(ctx, me.User)
 }
 
 func (s *AppState) ResetPassword(ctx context.Context, req protocol.ResetPasswordRequest) error {
@@ -1457,6 +1604,9 @@ func (s *AppState) Logout(ctx context.Context, allDevices bool) {
 		s.mu.Unlock()
 		_ = s.Store.SavePrefs(p)
 	}
+	if uid != "" {
+		s.removeAttachmentDiskCache(uid, "")
+	}
 	s.resetSessionSignals(GateLogin, "")
 }
 
@@ -1474,6 +1624,9 @@ func (s *AppState) HandleAccountRevoked(code protocol.ErrorCode, message string)
 		s.mu.Unlock()
 		_ = s.Store.SavePrefs(p)
 	}
+	if uid != "" {
+		s.removeAttachmentDiskCache(uid, "")
+	}
 	targetGate := GateLogin
 	switch code {
 	case protocol.ErrAccountDisabled:
@@ -1486,6 +1639,10 @@ func (s *AppState) HandleAccountRevoked(code protocol.ErrorCode, message string)
 
 func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.mu.Lock()
+	prevStates := make([]*BotChatState, 0, len(s.botStates))
+	for _, bs := range s.botStates {
+		prevStates = append(prevStates, bs)
+	}
 	s.botStates = make(map[string]*BotChatState)
 	s.cachedGate = gate
 	s.cachedUserID = ""
@@ -1501,6 +1658,10 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.organizeSeq = 0
 	s.deletedBots = make(map[string]bool)
 	s.deletedSections = make(map[string]bool)
+	s.cachedVisionSupported = false
+	prevAttUser := s.clearAttachmentCachesLocked()
+	s.clearConnectionsCacheLocked()
+	s.clearSchedulesCacheLocked()
 	avatarResetSeq := s.clearAvatarCacheLocked()
 	var droppedTasks []*botMutationTask
 	if s.botMutQueue != nil && len(s.botMutQueue.tasks) > 0 {
@@ -1508,6 +1669,9 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.botMutQueue.tasks = nil
 	}
 	s.mu.Unlock()
+	if prevAttUser != "" {
+		s.removeAttachmentDiskCache(prevAttUser, "")
+	}
 	for _, t := range droppedTasks {
 		if t == nil {
 			continue
@@ -1535,6 +1699,8 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.OfflineMode.Set(false)
 		s.Bots.Set(nil)
 		s.BotSections.Set(nil)
+		s.ActiveModelSupportsVision.Set(false)
+		s.AttachmentThumbVersion.Set(s.AttachmentThumbVersion.Peek() + 1)
 		s.SelectedBotID.Set("")
 		s.Messages.Set(nil)
 		s.QuoteTarget.Set(nil)
@@ -1548,12 +1714,33 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.BotMemory.Warning.Set("")
 		s.BotMemory.Error.Set("")
 		s.MemoryConflict.Set(nil)
+		s.HighlightedApprovalID.Set("")
+		s.HighlightedSeq.Set(0)
+		for _, bs := range prevStates {
+			if bs == nil {
+				continue
+			}
+			if bs.HighlightedApprovalID != nil {
+				bs.HighlightedApprovalID.Set("")
+			}
+			if bs.HighlightedSeq != nil {
+				bs.HighlightedSeq.Set(0)
+			}
+		}
+		s.Schedules.Set(protocol.ListSchedulesResponse{})
+		s.SchedulesLoading.Set(false)
+		s.SchedulesError.Set("")
+		s.ConnectionsOverview.Set(nil)
+		s.ApprovalBusyIDs.Set(map[string]bool{})
 		s.MyUsage.Set(nil)
 		s.AdminUsers.Set(nil)
 		s.AdminModels.Set(nil)
 		s.AdminEmbeddingConfig.Set(nil)
 		s.AdminSettings.Set(nil)
 		s.AdminUsage.Set(nil)
+		s.AdminOAuthApps.Set(nil)
+		s.AdminMCPServers.Set(nil)
+		s.AdminPersonalMCPPolicy.Set(nil)
 	})
 	s.emitTotalUnread(nil)
 }
@@ -1613,6 +1800,10 @@ func (s *AppState) SelectBot(ctx context.Context, botID string) error {
 		s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
 	}
 	s.cachedBotMessages[botID] = append([]protocol.MessageDTO(nil), cachedMsgs...)
+	if len(s.draftAttachments[botID]) == 0 && len(draft.PendingAttachments) > 0 {
+		s.draftAttachments[botID] = draftAttachmentsFromDTOs(botID, draft.PendingAttachments)
+	}
+	botDrafts := cloneDraftAttachments(s.draftAttachments[botID])
 	s.mu.Unlock()
 
 	s.dispatch(func() {
@@ -1623,8 +1814,9 @@ func (s *AppState) SelectBot(ctx context.Context, botID string) error {
 				replyID = qt.ID
 			}
 			_ = s.Store.SaveDraft(uid, prevUI, LocalDraft{
-				Content:          s.ComposerText.Peek(),
-				ReplyToMessageID: replyID,
+				Content:            s.ComposerText.Peek(),
+				ReplyToMessageID:   replyID,
+				PendingAttachments: readyDTOsFromDraftAttachments(s.DraftAttachmentsForBot(prevUI)),
 			})
 		}
 		s.SelectedBotID.Set(botID)
@@ -1638,6 +1830,7 @@ func (s *AppState) SelectBot(ctx context.Context, botID string) error {
 		if bs != nil {
 			bs.Messages.Set(cachedMsgs)
 			bs.ComposerText.Set(draft.Content)
+			bs.DraftAttachments.Set(botDrafts)
 			bs.QuoteTarget.Set(quotePtr)
 			bs.HighlightedSeq.Set(0)
 		}
@@ -1659,9 +1852,11 @@ func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error 
 	if s.isOffline() {
 		if uid != "" && s.Store != nil {
 			botMems, _ := s.Store.ListMemories(uid, protocol.MemoryScopeBot, botID)
+			cachedBotConns, _ := s.Store.LoadBotConnectors(uid, botID)
 			s.dispatch(func() {
 				if bs != nil {
 					bs.Memory.Memories.Set(botMems)
+					bs.Connectors.Set(cachedBotConns)
 				}
 				if s.SelectedBotID.Peek() == botID {
 					s.BotMemory.Memories.Set(botMems)
@@ -1682,15 +1877,39 @@ func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error 
 	s.setCachedBotMessages(botID, listResp.Messages)
 	s.setCachedMessagesIfSelected(botID, listResp.Messages)
 	s.dispatch(func() {
+		var highlightSeq int64
+		targetAid := s.HighlightedApprovalID.Peek()
+		if bs != nil && bs.HighlightedApprovalID != nil && bs.HighlightedApprovalID.Peek() != "" {
+			targetAid = bs.HighlightedApprovalID.Peek()
+		}
+		if targetAid != "" {
+			for _, m := range listResp.Messages {
+				for _, ap := range m.Approvals {
+					if ap.ID == targetAid {
+						highlightSeq = m.Seq
+						break
+					}
+				}
+				if highlightSeq > 0 {
+					break
+				}
+			}
+		}
 		if bs != nil {
 			bs.Messages.Set(listResp.Messages)
 			bs.HasMoreBefore.Set(listResp.HasMoreBefore)
 			bs.HasMoreAfter.Set(listResp.HasMoreAfter)
+			if highlightSeq > 0 {
+				bs.HighlightedSeq.Set(highlightSeq)
+			}
 		}
 		if s.SelectedBotID.Peek() == botID {
 			s.Messages.Set(listResp.Messages)
 			s.HasMoreBefore.Set(listResp.HasMoreBefore)
 			s.HasMoreAfter.Set(listResp.HasMoreAfter)
+			if highlightSeq > 0 {
+				s.HighlightedSeq.Set(highlightSeq)
+			}
 		}
 	})
 
@@ -1715,6 +1934,7 @@ func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error 
 	}
 
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeBot, &botID)
+	_, _ = s.LoadBotConnectors(ctx, botID)
 	return nil
 }
 
@@ -2701,12 +2921,19 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 	if r := s.activeRuns[botID]; r != nil {
 		activeCancel = r.Cancel
 	}
+	s.clearBotAttachmentCacheLocked(botID)
+	delete(s.cachedBotConnectors, botID)
+	nextScheds := s.removeBotSchedulesLocked(botID)
 	s.mu.Unlock()
 	if activeCancel != nil {
 		activeCancel()
 	}
 
 	uid := s.currentUserID()
+	if uid != "" {
+		s.removeAttachmentDiskCache(uid, botID)
+	}
+	s.bumpAttachmentThumbVersion()
 	if uid != "" && s.Store != nil {
 		_ = s.Store.DeleteBot(uid, botID)
 	}
@@ -2720,6 +2947,7 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 			}
 		}
 		s.Bots.Set(filtered)
+		s.Schedules.Set(nextScheds)
 		s.emitTotalUnread(filtered)
 		if s.SelectedBotID.Peek() == botID && nextID == "" {
 			s.SelectedBotID.Set("")
@@ -2824,9 +3052,18 @@ func (s *AppState) JumpToMessageForBot(ctx context.Context, botID string, seq in
 }
 
 func (s *AppState) SendMessage(ctx context.Context, botID, content string, replyToID *string) (protocol.SendMessageResponse, error) {
+	return s.SendMessageWithAttachments(ctx, botID, content, replyToID, nil)
+}
+
+// SendMessageWithAttachments sends a chat message with optional V2.1 attachment_ids (up to 5).
+// Allows empty content when at least one attachment_id is provided.
+func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, content string, replyToID *string, attachmentIDs []string) (protocol.SendMessageResponse, error) {
 	trimmed := strings.TrimSpace(content)
-	if trimmed == "" {
+	if trimmed == "" && len(attachmentIDs) == 0 {
 		return protocol.SendMessageResponse{}, errors.New("消息不能为空")
+	}
+	if len(attachmentIDs) > protocol.MaxAttachmentsPerMessage {
+		return protocol.SendMessageResponse{}, errors.New(MaxAttachmentsExceededMessage)
 	}
 	if s.ActiveRunForBot(botID) != nil {
 		return protocol.SendMessageResponse{}, &APIError{
@@ -2840,6 +3077,7 @@ func (s *AppState) SendMessage(ctx context.Context, botID, content string, reply
 		ClientMsgID:      uuid.NewString(),
 		Content:          trimmed,
 		ReplyToMessageID: replyToID,
+		AttachmentIDs:    attachmentIDs,
 	})
 	if err != nil {
 		return protocol.SendMessageResponse{}, err
@@ -3114,13 +3352,26 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 		return prev
 	}
 
+	// Seed prefix text when resuming an existing assistant message (e.g., after write-tool approval).
+	initialText := ""
+	if assistantMsgID != "" {
+		for _, m := range s.cachedBotMessages[botID] {
+			if m.ID == assistantMsgID && m.Content != "" {
+				initialText = m.Content
+				break
+			}
+		}
+	}
+
 	streamCtx, cancel := context.WithCancel(context.Background())
 	run := &ActiveRunStream{
 		BotID:          botID,
 		RunID:          runID,
 		UserMsgID:      userMsgID,
 		AssistantMsgID: assistantMsgID,
-		Text:           ui.NewSignal(""),
+		streamedText:   initialText,
+		Text:           ui.NewSignal(initialText),
+		ToolStatus:     ui.NewSignal(""),
 		Done:           ui.NewSignal(false),
 		Cancel:         cancel,
 		finishedCh:     make(chan struct{}),
@@ -3144,7 +3395,13 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 
 func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 	defer func() {
-		s.dispatch(func() { run.Done.Set(true) })
+		run.SetToolStatus("")
+		s.dispatch(func() {
+			if run.ToolStatus != nil {
+				run.ToolStatus.Set("")
+			}
+			run.Done.Set(true)
+		})
 		s.mu.Lock()
 		if cur, ok := s.activeRuns[run.BotID]; ok && cur == run {
 			delete(s.activeRuns, run.BotID)
@@ -3174,20 +3431,70 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			case protocol.SSEEventRecallMeta, protocol.SSEEventMemoryEvent:
 				// V4.3: chat timeline and live memory mutations remain completely silent;
 				// authoritative memory scope refresh runs silently on SSEEventDone.
+			case protocol.SSEEventToolStart:
+				var p protocol.SSEToolStartPayload
+				if json.Unmarshal(ev.RawData, &p) == nil {
+					// Built-in memory tools leave DisplayStatus empty (V4.3 silent invariant).
+					if status := strings.TrimSpace(p.DisplayStatus); status != "" {
+						run.SetToolStatus(status)
+						s.dispatch(func() {
+							if run.ToolStatus != nil {
+								run.ToolStatus.Set(status)
+							}
+						})
+					}
+				}
+			case protocol.SSEEventToolEnd:
+				if run.GetToolStatus() != "" {
+					run.SetToolStatus("")
+					s.dispatch(func() {
+						if run.ToolStatus != nil {
+							run.ToolStatus.Set("")
+						}
+					})
+				}
 			case protocol.SSEEventDelta:
 				var d protocol.SSEDeltaPayload
 				if json.Unmarshal(ev.RawData, &d) == nil && d.Text != "" {
+					hadToolStatus := run.GetToolStatus() != ""
+					if hadToolStatus {
+						run.SetToolStatus("")
+					}
 					full := run.AppendText(d.Text)
-					s.dispatch(func() { run.Text.Set(full) })
+					s.dispatch(func() {
+						if hadToolStatus && run.ToolStatus != nil {
+							run.ToolStatus.Set("")
+						}
+						run.Text.Set(full)
+					})
+				}
+			case protocol.SSEEventApprovalRequired:
+				// Terminal run event: releases Bot single-flight lock and lands pending approval card.
+				terminal = true
+				run.SetToolStatus("")
+				s.dispatch(func() {
+					if run.ToolStatus != nil {
+						run.ToolStatus.Set("")
+					}
+				})
+				var p protocol.SSEApprovalRequiredPayload
+				if json.Unmarshal(ev.RawData, &p) == nil && p.Approval != nil && p.Approval.ID != "" {
+					msgID := p.MessageID
+					if msgID == "" {
+						msgID = p.Approval.MessageID
+					}
+					s.UpsertApprovalLocal(run.BotID, msgID, *p.Approval)
 				}
 			case protocol.SSEEventDone:
 				terminal = true
+				run.SetToolStatus("")
 				var p protocol.SSEDonePayload
 				if json.Unmarshal(ev.RawData, &p) == nil && p.Message.ID != "" {
 					s.finalizeAssistantMessage(run.BotID, p.Message)
 				}
 			case protocol.SSEEventStopped:
 				terminal = true
+				run.SetToolStatus("")
 				var p protocol.SSEStoppedPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					if p.EmptyCanceled || p.Message == nil {
@@ -3199,6 +3506,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				}
 			case protocol.SSEEventError:
 				terminal = true
+				run.SetToolStatus("")
 				var p protocol.SSEErrorPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					uID, _ := run.GetMessageIDs()
@@ -3654,6 +3962,7 @@ func (s *AppState) ActivateAdminModel(ctx context.Context, modelID string) (prot
 	if len(enabledModels) == 0 && resp.Model.ID != "" {
 		enabledModels = append(enabledModels, resp.Model.ModelDTO)
 	}
+	s.SyncActiveModelVisionFromModels(enabledModels)
 	activeID := resp.Model.ID
 	s.dispatch(func() {
 		if len(adminModels) > 0 {
@@ -3674,6 +3983,7 @@ func (s *AppState) ActivateAdminModel(ctx context.Context, modelID string) (prot
 }
 
 func (s *AppState) LoadAdminAll(ctx context.Context) error {
+	uid, connGen := s.currentConnGen()
 	users, err := s.Client.AdminListUsers(ctx, "")
 	if err != nil {
 		return err
@@ -3691,7 +4001,25 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		return err
 	}
 	embCfg, embErr := s.Client.AdminGetEmbeddingConfig(ctx)
+	oauthApps, oauthErr := s.Client.AdminListOAuthApps(ctx)
+	mcpServers, mcpErr := s.Client.AdminListMCPServers(ctx)
+	mcpPolicy, policyErr := s.Client.AdminGetPersonalMCPPolicy(ctx)
+	if !s.isConnGenCurrent(uid, connGen) {
+		return nil
+	}
+	var publicModels []protocol.ModelDTO
+	for _, m := range models {
+		if m.Provider != protocol.ProviderEmbedding && m.IsEnabled {
+			publicModels = append(publicModels, m.ModelDTO)
+		}
+	}
+	if len(publicModels) > 0 {
+		s.SyncActiveModelVisionFromModels(publicModels)
+	}
 	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, connGen) {
+			return
+		}
 		s.AdminUsers.Set(users)
 		s.AdminModels.Set(models)
 		st := settings
@@ -3701,6 +4029,16 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		if embErr == nil {
 			ec := embCfg
 			s.AdminEmbeddingConfig.Set(&ec)
+		}
+		if oauthErr == nil {
+			s.AdminOAuthApps.Set(append([]protocol.AdminOAuthAppDTO(nil), oauthApps...))
+		}
+		if mcpErr == nil {
+			s.AdminMCPServers.Set(append([]protocol.MCPServerDTO(nil), mcpServers...))
+		}
+		if policyErr == nil {
+			p := mcpPolicy
+			s.AdminPersonalMCPPolicy.Set(&p)
 		}
 	})
 	return nil

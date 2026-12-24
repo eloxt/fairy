@@ -8,6 +8,9 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
+
+	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
 // MainWindowHandle abstracts the native main window operations so close-to-hide,
@@ -33,24 +36,25 @@ func (h *mygoMainWindowHandle) IsFocused() bool { return h.w.IsFocused() }
 // DesktopShell bridges MyGo OS-level features (tray, native notifications, global hotkey,
 // and main-window close-to-hide residency) with ShellUI.
 type DesktopShell struct {
-	mu              sync.Mutex
-	win             MainWindowHandle
-	tray            *mygo.Tray
-	sh              *ShellUI
-	currentShortcut string
-	notifIDToBotID  map[string]string
-	explicitQuit    bool
-	platformOS      string
-	trayAvailable   bool
-	onShowApp       func()
-	onQuitApp       func()
+	mu                     sync.Mutex
+	win                    MainWindowHandle
+	tray                   *mygo.Tray
+	sh                     *ShellUI
+	currentShortcut        string
+	explicitQuit           bool
+	platformOS             string
+	trayAvailable          bool
+	onShowApp              func()
+	onQuitApp              func()
+	notificationsSupported func() bool
+	sendNativeNotification func(opts mygo.NotificationOptions) error
+	appIsActive            func() bool
 }
 
 func NewDesktopShell(sh *ShellUI) *DesktopShell {
 	return &DesktopShell{
-		sh:             sh,
-		notifIDToBotID: make(map[string]string),
-		platformOS:     runtime.GOOS,
+		sh:         sh,
+		platformOS: runtime.GOOS,
 		onShowApp: func() {
 			mygo.App.Show()
 			mygo.App.Focus()
@@ -58,6 +62,11 @@ func NewDesktopShell(sh *ShellUI) *DesktopShell {
 		onQuitApp: func() {
 			mygo.App.Quit()
 		},
+		notificationsSupported: mygo.NotificationsSupported,
+		sendNativeNotification: func(opts mygo.NotificationOptions) error {
+			return mygo.NewNotification(opts).Show()
+		},
+		appIsActive: mygo.App.IsActive,
 	}
 }
 
@@ -231,18 +240,111 @@ func (d *DesktopShell) InitTrayAndNotifications() {
 	}
 
 	mygo.App.OnNotificationClick(func(id string) {
-		d.ShowAndFocus()
-		d.mu.Lock()
-		botID := d.notifIDToBotID[id]
-		d.mu.Unlock()
-		if botID == "" && strings.HasPrefix(id, "fairy-bot-") {
-			botID = strings.TrimPrefix(id, "fairy-bot-")
-		}
-		if botID != "" && d.sh != nil {
-			d.sh.ActiveRoute.Set(RouteChat)
-			go func() { _ = d.sh.App.SelectBot(context.Background(), botID) }()
-		}
+		d.HandleNotificationClick(id)
 	})
+}
+
+// HandleNotificationClick parses a stateless V2.3 notification ID and routes focus:
+//   - If the target bot is already open in a standalone window, focuses that standalone window directly.
+//   - Otherwise shows & focuses the main window, switches to RouteChat, and selects the target bot.
+//   - If an approvalID is embedded (fairy:approval:<botID>:<approvalID>), highlights that approval card.
+func (d *DesktopShell) HandleNotificationClick(id string) {
+	model.RouteNotificationClick(id, model.NotificationRouteActions{
+		CanRouteBot: func(botID string) bool {
+			return d.sh != nil && d.sh.App != nil && d.sh.App.IsReady() && d.sh.App.HasCachedBot(botID)
+		},
+		HasStandaloneWindow: func(botID string) bool {
+			return d.sh != nil && d.sh.StandaloneWindows != nil && d.sh.StandaloneWindows.HasOpen(botID)
+		},
+		FocusStandaloneWindow: func(botID string) {
+			if d.sh == nil || d.sh.StandaloneWindows == nil {
+				return
+			}
+			if d.sh.App != nil {
+				d.sh.App.RunOnUI(func() {
+					d.sh.StandaloneWindows.OpenOrFocus(botID)
+				})
+				return
+			}
+			d.sh.StandaloneWindows.OpenOrFocus(botID)
+		},
+		FocusMainWindow: func() {
+			if d.sh != nil && d.sh.App != nil {
+				d.sh.App.RunOnUI(func() {
+					d.ShowAndFocus()
+				})
+				return
+			}
+			d.ShowAndFocus()
+		},
+		NavigateChat: func() {
+			if d.sh != nil && d.sh.App != nil {
+				d.sh.App.RunOnUI(func() {
+					d.sh.ActiveRoute.Set(RouteChat)
+				})
+			}
+		},
+		SelectBot: func(botID string) {
+			if d.sh != nil && d.sh.App != nil {
+				go func(bid string) {
+					_ = d.sh.App.SelectBot(context.Background(), bid)
+				}(botID)
+			}
+		},
+		HighlightApproval: func(botID, approvalID string) {
+			if d.sh != nil && d.sh.App != nil {
+				d.sh.App.SetHighlightedApproval(botID, approvalID)
+			}
+		},
+	})
+}
+
+func (d *DesktopShell) isBotActivelyFocused(botID string) bool {
+	d.mu.Lock()
+	w := d.win
+	activeFn := d.appIsActive
+	d.mu.Unlock()
+	if w == nil || !w.IsVisible() || !w.IsFocused() {
+		return false
+	}
+	if activeFn != nil && !activeFn() {
+		return false
+	}
+	if d.sh == nil || d.sh.App == nil {
+		return true
+	}
+	return d.sh.CachedRoute() == RouteChat && d.sh.App.CurrentSelectedBotID() == botID
+}
+
+func (d *DesktopShell) deliverNotification(opts mygo.NotificationOptions, toastKind string) bool {
+	d.mu.Lock()
+	supFn := d.notificationsSupported
+	sendFn := d.sendNativeNotification
+	d.mu.Unlock()
+
+	supported := supFn != nil && supFn()
+	return model.DeliverDesktopNotification(
+		supported,
+		func() error {
+			if sendFn == nil {
+				return fmt.Errorf("native notifications unavailable")
+			}
+			return sendFn(opts)
+		},
+		func() {
+			if d.sh != nil && d.sh.App != nil && d.sh.App.OnToast != nil {
+				title := opts.Title
+				body := opts.Body
+				kind := toastKind
+				if kind == "" {
+					kind = "info"
+				}
+				d.sh.App.RunOnUI(func() {
+					d.sh.App.OnToast(title, body, kind)
+				})
+			}
+		},
+	)
 }
 
 func (d *DesktopShell) UpdateUnreadBadge(total int64) {
@@ -260,28 +362,77 @@ func (d *DesktopShell) UpdateUnreadBadge(total int64) {
 }
 
 func (d *DesktopShell) NotifyRunFinishedIfUnfocused(botID, botName, preview string) {
-	d.mu.Lock()
-	w := d.win
-	d.mu.Unlock()
-	if w != nil && w.IsFocused() && mygo.App.IsActive() {
+	if d.isBotActivelyFocused(botID) {
 		return
 	}
-	notifID := "fairy-bot-" + botID
-	d.mu.Lock()
-	d.notifIDToBotID[notifID] = botID
-	d.mu.Unlock()
-
+	notifID := model.FormatChatNotificationID(botID)
+	if notifID == "" {
+		return
+	}
+	title := strings.TrimSpace(botName)
+	if title == "" {
+		title = "Fairy"
+	}
 	body := truncateText(preview, 100)
 	if body == "" {
 		body = "回复已完成，点击查看"
 	}
-	n := mygo.NewNotification(mygo.NotificationOptions{
+	d.deliverNotification(mygo.NotificationOptions{
 		ID:    notifID,
-		Title: botName,
+		Title: title,
 		Body:  body,
 		Group: "fairy-chat",
-	})
-	n.Show()
+	}, "info")
+}
+
+// NotifyScheduleTriggered delivers a stateless V2.3 OS notification for a proactive schedule delivery
+// (or an unattended external write confirmation card), degrading gracefully to in-app Toast when
+// native notifications are unsupported or denied.
+func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEventData) {
+	if strings.TrimSpace(ev.BotID) == "" {
+		return
+	}
+	if d.isBotActivelyFocused(ev.BotID) {
+		return
+	}
+
+	title := strings.TrimSpace(ev.BotName)
+	if title == "" {
+		title = "Fairy"
+	}
+
+	var notifID, group, body, toastKind string
+	if ev.ApprovalID != nil && strings.TrimSpace(*ev.ApprovalID) != "" {
+		notifID = model.FormatApprovalNotificationID(ev.BotID, strings.TrimSpace(*ev.ApprovalID))
+		group = "fairy-approval"
+		toastKind = "warning"
+		if strings.TrimSpace(ev.ScheduleTitle) != "" {
+			title = title + " · 请求确认"
+		}
+		body = truncateText(ev.Preview, 100)
+		if body == "" {
+			body = "定时提醒发起了一项外部写操作，请在 2 小时内确认"
+		}
+	} else {
+		notifID = model.FormatScheduleNotificationID(ev.BotID, ev.ScheduleRunID)
+		group = "fairy-schedule"
+		toastKind = "info"
+		body = truncateText(ev.Preview, 100)
+		if body == "" {
+			if strings.TrimSpace(ev.ScheduleTitle) != "" {
+				body = "定时提醒「" + strings.TrimSpace(ev.ScheduleTitle) + "」已送达"
+			} else {
+				body = "定时提醒已送达，点击查看"
+			}
+		}
+	}
+
+	d.deliverNotification(mygo.NotificationOptions{
+		ID:    notifID,
+		Title: title,
+		Body:  body,
+		Group: group,
+	}, toastKind)
 }
 
 func (d *DesktopShell) RegisterGlobalShortcut(acc string) error {

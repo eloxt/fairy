@@ -443,7 +443,7 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 
 	// Switch SelectedBotID to bot-go -> chat area & inspector switch reactively!
 	sh.App.SelectedBotID.Set("bot-go")
-	sh.InspectorTab.Set(1)
+	sh.InspectorTab.Set(InspectorTabConfig)
 	tt.Frame()
 	if !tt.HasText("Go 架构师") || !tt.HasText("删除助手") {
 		t.Fatalf("expected chat & inspector switched to Go 架构师, texts=%v", tt.Texts())
@@ -3271,9 +3271,11 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 		{ID: "mem-cold-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierCold, Source: protocol.MemorySourceAuto, Content: "去年秋季箱根温泉旅馆清单", ExpiresAt: &exp12, Version: 1},
 		{ID: "mem-cold-2", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierCold, Source: protocol.MemorySourceAuto, Content: "旧款蓝牙键盘配对记录", Version: 1},
 	})
+	localNow := time.Now()
+	yesterdayNoon := time.Date(localNow.Year(), localNow.Month(), localNow.Day()-1, 12, 0, 0, 0, localNow.Location())
 	app.BotMemory.Revisions.Set([]protocol.MemoryRevisionDTO{
 		{ID: "rev-1", Action: protocol.MemoryActionCreate, Actor: protocol.MemoryActorAssistantTool, AfterSnapshot: map[string]any{"content": "出差清单默认包含降噪耳机"}, CreatedAt: now.Add(-2 * time.Minute)},
-		{ID: "rev-2", Action: protocol.MemoryActionUpdate, Actor: protocol.MemoryActorAsyncWorker, AfterSnapshot: map[string]any{"content": "偏好轻装出行与独立手冲咖啡馆"}, CreatedAt: now.Add(-26 * time.Hour)},
+		{ID: "rev-2", Action: protocol.MemoryActionUpdate, Actor: protocol.MemoryActorAsyncWorker, AfterSnapshot: map[string]any{"content": "偏好轻装出行与独立手冲咖啡馆"}, CreatedAt: yesterdayNoon},
 		{ID: "rev-3", Action: protocol.MemoryActionForget, Actor: protocol.MemoryActorUser, BeforeSnapshot: map[string]any{"content": "临时测试账号"}, CreatedAt: now.Add(-3 * time.Minute), RevertedByRevisionID: strPtr("rev-4")},
 	})
 	app.BotMemory.Blocklist.Set([]protocol.MemoryBlocklistDTO{
@@ -3340,7 +3342,7 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 	// Restore mock revisions & blocklist after LoadMemoryScope refreshed them
 	app.BotMemory.Revisions.Set([]protocol.MemoryRevisionDTO{
 		{ID: "rev-1", Action: protocol.MemoryActionCreate, Actor: protocol.MemoryActorAssistantTool, AfterSnapshot: map[string]any{"content": "出差清单默认包含降噪耳机"}, CreatedAt: now.Add(-2 * time.Minute)},
-		{ID: "rev-2", Action: protocol.MemoryActionUpdate, Actor: protocol.MemoryActorAsyncWorker, AfterSnapshot: map[string]any{"content": "偏好轻装出行与独立手冲咖啡馆"}, CreatedAt: now.Add(-26 * time.Hour)},
+		{ID: "rev-2", Action: protocol.MemoryActionUpdate, Actor: protocol.MemoryActorAsyncWorker, AfterSnapshot: map[string]any{"content": "偏好轻装出行与独立手冲咖啡馆"}, CreatedAt: yesterdayNoon},
 		{ID: "rev-3", Action: protocol.MemoryActionForget, Actor: protocol.MemoryActorUser, BeforeSnapshot: map[string]any{"content": "临时测试账号"}, CreatedAt: now.Add(-3 * time.Minute), RevertedByRevisionID: strPtr("rev-4")},
 	})
 	app.BotMemory.Blocklist.Set([]protocol.MemoryBlocklistDTO{

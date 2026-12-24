@@ -146,19 +146,21 @@ func (r *runState) snapshotAndSubscribe(afterSeq int64) ([]bufferedEvent, <-chan
 	return backlog, ch, unsub, false
 }
 
-// Service orchestrates single-flight chat runs, SSE streaming, stop, retry, history pagination, and search.
+// Service orchestrates single-flight chat runs, SSE streaming, stop, retry, history pagination, search, and write approvals.
 type Service struct {
-	store       store.Store
-	bus         realtime.RealtimeBus
-	cache       realtime.StateCache
-	router      *llm.Router
-	memSvc      *memory.Service
-	usageSvc    *usage.Service
-	assembler   *chatctx.Assembler
-	registry    *agent.ToolRegistry
-	middlewares []agent.Middleware
-	nowMu       sync.RWMutex
-	nowFn       func() time.Time
+	store            store.Store
+	bus              realtime.RealtimeBus
+	cache            realtime.StateCache
+	router           *llm.Router
+	memSvc           *memory.Service
+	usageSvc         *usage.Service
+	assembler        *chatctx.Assembler
+	registry         *agent.ToolRegistry
+	middlewares      []agent.Middleware
+	secretKey        string
+	approvedToolExec ApprovedToolExecutor
+	nowMu            sync.RWMutex
+	nowFn            func() time.Time
 
 	runsMu          sync.RWMutex
 	runs            map[string]*runState
@@ -210,8 +212,12 @@ func (s *Service) now() time.Time {
 
 func (s *Service) SendMessage(ctx context.Context, userID, botID string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error) {
 	content := strings.TrimSpace(req.Content)
-	if content == "" {
-		return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "message content is required")
+	attIDs, err := normalizeAttachmentIDs(req.AttachmentIDs)
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+	if content == "" && len(attIDs) == 0 {
+		return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "message content or attachments is required")
 	}
 
 	bot, err := s.store.GetBotByID(ctx, userID, botID)
@@ -266,6 +272,28 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 		return protocol.SendMessageResponse{}, err
 	}
 
+	// Validate pending attachments ownership & model vision capability before acquiring single-flight lock.
+	if len(attIDs) > 0 {
+		pendingAtts, err := s.store.ListAttachmentsByIDs(ctx, userID, attIDs)
+		if err != nil {
+			return protocol.SendMessageResponse{}, err
+		}
+		if len(pendingAtts) != len(attIDs) {
+			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "attachment not found")
+		}
+		for _, att := range pendingAtts {
+			if att.BotID != bot.ID {
+				return protocol.SendMessageResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "attachment does not belong to this bot")
+			}
+			if att.Status != protocol.AttachmentStatusPending {
+				return protocol.SendMessageResponse{}, httpx.NewError(http.StatusConflict, protocol.ErrConflict, "attachment is already attached or unavailable")
+			}
+		}
+		if err := validateModelVisionForAttachments(model, pendingAtts); err != nil {
+			return protocol.SendMessageResponse{}, err
+		}
+	}
+
 	runID := uuid.NewString()
 	if err := s.acquireSingleFlight(ctx, bot, runID); err != nil {
 		return protocol.SendMessageResponse{}, err
@@ -304,6 +332,20 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 			return txErr
 		}
 
+		var boundAtts []store.Attachment
+		if len(attIDs) > 0 {
+			boundAtts, txErr = tx.BindAttachmentsToMessage(ctx, userID, bot.ID, userMsg.ID, attIDs)
+			if txErr != nil {
+				if errors.Is(txErr, store.ErrNotFound) {
+					return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "attachment not found")
+				}
+				if errors.Is(txErr, store.ErrConflict) {
+					return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "attachment is already attached or unavailable")
+				}
+				return txErr
+			}
+		}
+
 		parentID := userMsg.ID
 		assistantPlaceholder, txErr = tx.CreateMessage(ctx, store.Message{
 			ID:                  uuid.NewString(),
@@ -324,7 +366,7 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 			return txErr
 		}
 		userAt := userMsg.CreatedAt
-		if txErr = tx.UpdateBotLastMessage(ctx, userID, bot.ID, userMsg.Seq, &userAt, previewSnippet(userMsg.Content)); txErr != nil {
+		if txErr = tx.UpdateBotLastMessage(ctx, userID, bot.ID, userMsg.Seq, &userAt, buildMessagePreview(userMsg.Content, boundAtts)); txErr != nil {
 			return txErr
 		}
 
@@ -363,7 +405,7 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false)
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false, ClientTimezoneFromContext(ctx))
 
 	return protocol.SendMessageResponse{
 		UserMessage:      userDTO,
@@ -428,6 +470,15 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		return protocol.SendMessageResponse{}, err
 	}
 
+	// Re-check model vision capability against any attachments already bound to the retried user message.
+	attMap, err := s.store.ListAttachmentsByMessageIDs(ctx, userID, []string{userMsg.ID})
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+	if err := validateModelVisionForAttachments(model, attMap[userMsg.ID]); err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+
 	runID := uuid.NewString()
 	if err := s.acquireSingleFlight(ctx, bot, runID); err != nil {
 		return protocol.SendMessageResponse{}, err
@@ -437,12 +488,44 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		seq int64
 		dto protocol.MessageDTO
 	}
+	type canceledApprovalEvent struct {
+		seq       int64
+		botID     string
+		messageID string
+		dto       protocol.ToolApprovalDTO
+	}
 	var supersededEvents []supersededEvent
+	var canceledApprovalEvents []canceledApprovalEvent
 
 	now := s.now()
 	var assistantPlaceholder store.Message
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		for _, prev := range priorAssistant {
+			canceledApps, txErr := tx.CancelPendingToolApprovalsByMessage(ctx, userID, bot.ID, prev.ID, now)
+			if txErr != nil {
+				return txErr
+			}
+			for _, appRow := range canceledApps {
+				appDTO := appRow.ToDTO()
+				rawApp, _ := json.Marshal(appDTO)
+				appSeq, txErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+					UserID:     userID,
+					EntityType: protocol.SyncEntityApproval,
+					EntityID:   appRow.ID,
+					Op:         protocol.SyncOpUpsert,
+					Payload:    rawApp,
+				})
+				if txErr != nil {
+					return txErr
+				}
+				canceledApprovalEvents = append(canceledApprovalEvents, canceledApprovalEvent{
+					seq:       appSeq,
+					botID:     appRow.BotID,
+					messageID: appRow.MessageID,
+					dto:       appDTO,
+				})
+			}
+
 			prev.Status = protocol.MessageStatusSuperseded
 			prev.UpdatedAt = now
 			updatedPrev, txErr := tx.UpdateMessage(ctx, prev)
@@ -488,6 +571,18 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		return protocol.SendMessageResponse{}, err
 	}
 
+	for _, ev := range canceledApprovalEvents {
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventApprovalUpdated,
+			UserID:    userID,
+			ChangeSeq: ev.seq,
+			Data: protocol.ApprovalUpdatedEventData{
+				BotID:     ev.botID,
+				MessageID: ev.messageID,
+				Approval:  ev.dto,
+			},
+		})
+	}
 	for _, ev := range supersededEvents {
 		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
 			Event:     protocol.UserEventMessageCreated,
@@ -510,7 +605,7 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true)
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true, ClientTimezoneFromContext(ctx))
 
 	return protocol.SendMessageResponse{
 		UserMessage:      s.enrichMessageDTO(ctx, userMsg),
@@ -641,10 +736,7 @@ func (s *Service) ListMessages(ctx context.Context, userID, botID string, before
 		return protocol.ListMessagesResponse{}, err
 	}
 
-	dtos := make([]protocol.MessageDTO, 0, len(msgs))
-	for _, m := range msgs {
-		dtos = append(dtos, s.enrichMessageDTO(ctx, m))
-	}
+	dtos := s.enrichMessageDTOs(ctx, s.store, userID, msgs)
 	return protocol.ListMessagesResponse{
 		Messages:      dtos,
 		HasMoreBefore: hasBefore,
@@ -667,10 +759,15 @@ func (s *Service) SearchMessages(ctx context.Context, userID string, botID *stri
 	if err != nil {
 		return protocol.SearchMessagesResponse{}, err
 	}
+	hitMsgs := make([]store.Message, len(hits))
+	for i, h := range hits {
+		hitMsgs[i] = h.Message
+	}
+	enriched := s.enrichMessageDTOs(ctx, s.store, userID, hitMsgs)
 	out := make([]protocol.SearchMessageHitDTO, 0, len(hits))
-	for _, h := range hits {
+	for i, h := range hits {
 		out = append(out, protocol.SearchMessageHitDTO{
-			Message: s.enrichMessageDTO(ctx, h.Message),
+			Message: enriched[i],
 			BotName: h.BotName,
 			Snippet: previewSnippet(h.Message.Content),
 		})
@@ -764,7 +861,7 @@ func (s *Service) releaseSingleFlight(ctx context.Context, userID, botID, runID 
 	}
 }
 
-func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool) {
+func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool, clientTZ string) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	rs := newRunState(runID, bot.UserID, bot.ID, assistantMsg.ID, cancel)
 
@@ -784,7 +881,7 @@ func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Mess
 		}, completedRunRetainTTL)
 	}
 
-	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry)
+	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry, clientTZ)
 }
 
 func (s *Service) pruneExpiredRunsLocked() {
@@ -799,7 +896,7 @@ func (s *Service) pruneExpiredRunsLocked() {
 	}
 }
 
-func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool) {
+func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool, clientTZ string) {
 	bgCtx := context.Background()
 	var releaseOnce sync.Once
 	releaseLock := func(finalStatus protocol.MessageStatus, emptyCanceled bool) {
@@ -867,32 +964,13 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		}()
 	}
 
-	publishEvent := func(evtType protocol.SSEEventType, data any) {
-		be := rs.publish(evtType, data)
-		raw, err := json.Marshal(be.envelope)
-		if err != nil {
-			return
-		}
-		if s.cache != nil {
-			var envMap map[string]any
-			if json.Unmarshal(raw, &envMap) == nil {
-				_ = s.cache.AppendRunEvent(bgCtx, rs.runID, realtime.BufferedRunEvent{
-					ID:    be.seq,
-					Event: string(be.envelope.Event),
-					Data:  envMap,
-				}, completedRunRetainTTL)
-			}
-		}
-		if s.bus != nil {
-			_ = s.bus.Publish(bgCtx, realtime.RunStreamChannel(rs.runID), raw)
-		}
-	}
+	publishEvent := s.makeRunPublisher(bgCtx, rs)
 
 	// Step 1: Context Assembly (4-segment Prompt-Cache-friendly window).
 	asmOut, err := s.assembler.Assemble(runCtx, chatctx.AssembleInput{
-		UserID:       bot.UserID,
-		Bot:          bot,
-		Model:        model,
+		UserID:      bot.UserID,
+		Bot:         bot,
+		Model:       model,
 		UserMessage: userMsg,
 		Now:         s.now(),
 		IsRetry:     isRetry,
@@ -927,19 +1005,86 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		}
 	}
 
-	// Step 3: Run stateless Agent TurnExecutor (MaxSteps=2).
-	usageHook := func(uCtx context.Context, execCtx agent.ExecutionContext, u llm.TokenUsage) (int64, error) {
+	// Step 3: Run stateless Agent TurnExecutor (MaxSteps=8).
+	usageHook := s.makeUsageHook()
+
+	var meta map[string]any
+	if strings.TrimSpace(clientTZ) != "" {
+		meta = map[string]any{"timezone": strings.TrimSpace(clientTZ)}
+	}
+	var deferredErrPayload *protocol.SSEErrorPayload
+	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
+	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
+		ExecCtx: agent.ExecutionContext{
+			UserID:             bot.UserID,
+			BotID:              bot.ID,
+			RunID:              rs.runID,
+			UserMessageID:      userMsg.ID,
+			AssistantMessageID: assistantMsg.ID,
+			Model:              model,
+			Metadata:           meta,
+		},
+		SystemPrefix: asmOut.SystemPrefix,
+		Messages:     asmOut.Messages,
+		MaxSteps:     agent.DefaultMaxSteps,
+		RecallMeta:   asmOut.RecallMeta,
+		OnEvent: func(evt agent.AgentEvent) {
+			// Defer terminal error SSE event until finalizeFailed releases single-flight lock first.
+			if evt.Type == protocol.SSEEventError {
+				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
+					cp := p
+					deferredErrPayload = &cp
+				}
+				return
+			}
+			publishEvent(evt.Type, evt.Data)
+		},
+	})
+
+	allMemEvents := append(preMemoryEvents, result.MemoryEvents...)
+	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, protocol.ToolApprovalSourceChat, deferredErrPayload, releaseLock, publishEvent)
+}
+
+func (s *Service) makeRunPublisher(bgCtx context.Context, rs *runState) func(protocol.SSEEventType, any) {
+	return func(evtType protocol.SSEEventType, data any) {
+		be := rs.publish(evtType, data)
+		raw, err := json.Marshal(be.envelope)
+		if err != nil {
+			return
+		}
+		if s.cache != nil {
+			var envMap map[string]any
+			if json.Unmarshal(raw, &envMap) == nil {
+				_ = s.cache.AppendRunEvent(bgCtx, rs.runID, realtime.BufferedRunEvent{
+					ID:    be.seq,
+					Event: string(be.envelope.Event),
+					Data:  envMap,
+				}, completedRunRetainTTL)
+			}
+		}
+		if s.bus != nil {
+			_ = s.bus.Publish(bgCtx, realtime.RunStreamChannel(rs.runID), raw)
+		}
+	}
+}
+
+func (s *Service) makeUsageHook() agent.UsageHook {
+	return func(uCtx context.Context, execCtx agent.ExecutionContext, u llm.TokenUsage) (int64, error) {
 		if s.usageSvc == nil {
 			return 0, nil
 		}
 		bID := execCtx.BotID
 		mID := execCtx.AssistantMessageID
 		modID := execCtx.Model.ID
+		callType := protocol.CallTypeChatMain
+		if execCtx.IsScheduled {
+			callType = protocol.CallTypeScheduledRun
+		}
 		entry, err := s.usageSvc.RecordUsage(uCtx, usage.RecordInput{
 			UserID:           execCtx.UserID,
 			BotID:            &bID,
 			MessageID:        &mID,
-			CallType:         protocol.CallTypeChatMain,
+			CallType:         callType,
 			ModelID:          &modID,
 			Provider:         string(execCtx.Model.Provider),
 			ModelName:        execCtx.Model.DisplayName,
@@ -959,47 +1104,46 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		}
 		return entry.CostUSDMicros, nil
 	}
+}
 
-	var deferredErrPayload *protocol.SSEErrorPayload
-	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
-	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
-		ExecCtx: agent.ExecutionContext{
-			UserID:             bot.UserID,
-			BotID:              bot.ID,
-			RunID:              rs.runID,
-			UserMessageID:      userMsg.ID,
-			AssistantMessageID: assistantMsg.ID,
-			Model:              model,
-		},
-		SystemPrefix: asmOut.SystemPrefix,
-		Messages:     asmOut.Messages,
-		MaxSteps:     2,
-		RecallMeta:   asmOut.RecallMeta,
-		OnEvent: func(evt agent.AgentEvent) {
-			// Defer terminal error SSE event until finalizeFailed releases single-flight lock first.
-			if evt.Type == protocol.SSEEventError {
-				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
-					cp := p
-					deferredErrPayload = &cp
-				}
-				return
-			}
-			publishEvent(evt.Type, evt.Data)
-		},
-	})
-
-	allMemEvents := append(preMemoryEvents, result.MemoryEvents...)
-
+func (s *Service) finishTurnResult(
+	bgCtx context.Context,
+	rs *runState,
+	bot store.Bot,
+	userMsgID string,
+	assistantMsg store.Message,
+	result agent.TurnResult,
+	runErr error,
+	recallMeta *protocol.RecallMetaDTO,
+	allMemEvents []protocol.MemoryEventDTO,
+	topicSwitched bool,
+	source protocol.ToolApprovalSource,
+	deferredErrPayload *protocol.SSEErrorPayload,
+	releaseLock func(protocol.MessageStatus, bool),
+	publishEvent func(protocol.SSEEventType, any),
+) {
 	// Step 4: Finalize message, release single-flight lock FIRST, then broadcast terminal SSE events.
 	switch result.Status {
+	case protocol.MessageStatusAwaitingApproval:
+		ttl := defaultChatApprovalTTL
+		if source == protocol.ToolApprovalSourceScheduled {
+			ttl = defaultScheduledApprovalTTL
+		}
+		s.finalizeAwaitingApproval(bgCtx, rs, bot, userMsgID, assistantMsg, result, recallMeta, allMemEvents, topicSwitched, source, ttl, releaseLock, publishEvent)
+
 	case protocol.MessageStatusStopped:
 		if result.EmptyCanceled {
-			s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, releaseLock, publishEvent)
-			return
+			// Preserve assistant messages that own tool_approval audit records so ON DELETE CASCADE
+			// never wipes executed/canceled approval cards when a resumed turn is stopped at 0 chars.
+			appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{assistantMsg.ID})
+			if appErr == nil && len(appMap[assistantMsg.ID]) == 0 {
+				s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, releaseLock, publishEvent)
+				return
+			}
 		}
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusStopped
-		assistantMsg.RecallMeta = asmOut.RecallMeta
+		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = s.now()
@@ -1046,7 +1190,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	case protocol.MessageStatusCompleted:
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusCompleted
-		assistantMsg.RecallMeta = asmOut.RecallMeta
+		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = s.now()
@@ -1062,7 +1206,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		// so downstream consumers & tests observe the queued job immediately after SSE done without races.
 		// PRD v1.5 / V4.4: background auto memory extraction is always enabled for all bots
 		// (the worker still enforces the +20% soft buffer pause guard).
-		s.scheduleMemoryExtract(bgCtx, bot.UserID, bot.ID, asmOut.TopicSwitched)
+		s.scheduleMemoryExtract(bgCtx, bot.UserID, bot.ID, topicSwitched)
 
 		dto := s.enrichMessageDTO(bgCtx, assistantMsg)
 		seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
@@ -1099,7 +1243,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		if runErr == nil {
 			runErr = errors.New("chat execution failed")
 		}
-		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, result.Content, asmOut.RecallMeta, allMemEvents, runErr, deferredErrPayload, releaseLock, publishEvent)
+		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, runErr, deferredErrPayload, releaseLock, publishEvent)
 	}
 }
 
@@ -1235,19 +1379,122 @@ func (s *Service) enrichMessageDTO(ctx context.Context, m store.Message) protoco
 }
 
 func (s *Service) enrichMessageDTOWithStore(ctx context.Context, st store.Store, m store.Message) protocol.MessageDTO {
-	dto := m.ToDTO()
-	if m.ReplyToMessageID != nil && *m.ReplyToMessageID != "" {
-		if quoted, err := st.GetMessageByID(ctx, m.UserID, m.BotID, *m.ReplyToMessageID); err == nil {
-			dto.ReplyToPreview = &protocol.QuoteReplyPreviewDTO{
-				MessageID: quoted.ID,
-				Seq:       quoted.Seq,
-				Role:      quoted.Role,
-				Snippet:   previewSnippet(quoted.Content),
-				CreatedAt: quoted.CreatedAt,
-			}
+	list := s.enrichMessageDTOs(ctx, st, m.UserID, []store.Message{m})
+	if len(list) == 0 {
+		return m.ToDTO()
+	}
+	return list[0]
+}
+
+func (s *Service) enrichMessageDTOs(ctx context.Context, st store.Store, userID string, msgs []store.Message) []protocol.MessageDTO {
+	if len(msgs) == 0 {
+		return []protocol.MessageDTO{}
+	}
+	msgIDs := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		msgIDs = append(msgIDs, m.ID)
+		if m.ReplyToMessageID != nil && *m.ReplyToMessageID != "" {
+			msgIDs = append(msgIDs, *m.ReplyToMessageID)
 		}
 	}
-	return dto
+	attMap, _ := st.ListAttachmentsByMessageIDs(ctx, userID, msgIDs)
+	approvalMap, _ := st.ListToolApprovalsByMessageIDs(ctx, userID, msgIDs)
+
+	dtos := make([]protocol.MessageDTO, 0, len(msgs))
+	for _, m := range msgs {
+		dto := m.ToDTO()
+		if atts := attMap[m.ID]; len(atts) > 0 {
+			attDTOs := make([]protocol.AttachmentDTO, 0, len(atts))
+			for _, a := range atts {
+				attDTOs = append(attDTOs, a.ToDTO())
+			}
+			dto.Attachments = attDTOs
+		}
+		if apps := approvalMap[m.ID]; len(apps) > 0 {
+			appDTOs := make([]protocol.ToolApprovalDTO, 0, len(apps))
+			for _, a := range apps {
+				appDTOs = append(appDTOs, a.ToDTO())
+			}
+			dto.Approvals = appDTOs
+		}
+		if m.ReplyToMessageID != nil && *m.ReplyToMessageID != "" {
+			if quoted, err := st.GetMessageByID(ctx, m.UserID, m.BotID, *m.ReplyToMessageID); err == nil {
+				dto.ReplyToPreview = &protocol.QuoteReplyPreviewDTO{
+					MessageID: quoted.ID,
+					Seq:       quoted.Seq,
+					Role:      quoted.Role,
+					Snippet:   buildMessagePreview(quoted.Content, attMap[quoted.ID]),
+					CreatedAt: quoted.CreatedAt,
+				}
+			}
+		}
+		dtos = append(dtos, dto)
+	}
+	return dtos
+}
+
+func normalizeAttachmentIDs(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > protocol.MaxAttachmentsPerMessage {
+		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("单条消息最多附带 %d 个附件", protocol.MaxAttachmentsPerMessage))
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, id := range raw {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "attachment_ids cannot contain empty values")
+		}
+		if _, err := uuid.Parse(trimmed); err != nil {
+			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "attachment_ids must be valid UUIDs")
+		}
+		if _, dup := seen[trimmed]; dup {
+			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "attachment_ids cannot contain duplicates")
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out, nil
+}
+
+func validateModelVisionForAttachments(model store.Model, atts []store.Attachment) error {
+	if model.SupportsVision || len(atts) == 0 {
+		return nil
+	}
+	for _, att := range atts {
+		if att.Kind == protocol.AttachmentKindImage {
+			return httpx.NewError(http.StatusBadRequest, protocol.ErrVisionNotSupported, protocol.VisionUnsupportedMessage)
+		}
+	}
+	return nil
+}
+
+func buildMessagePreview(content string, atts []store.Attachment) string {
+	if s := previewSnippet(content); s != "" {
+		return s
+	}
+	if len(atts) == 0 {
+		return ""
+	}
+	allImages := true
+	for _, a := range atts {
+		if a.Kind != protocol.AttachmentKindImage {
+			allImages = false
+			break
+		}
+	}
+	if allImages {
+		if len(atts) == 1 {
+			return "[图片]"
+		}
+		return fmt.Sprintf("[图片 ×%d]", len(atts))
+	}
+	if len(atts) == 1 {
+		return previewSnippet("[文档] " + atts[0].Filename)
+	}
+	return fmt.Sprintf("[附件 ×%d]", len(atts))
 }
 
 func (s *Service) appendSyncEvent(ctx context.Context, userID string, entityType protocol.SyncEntityType, entityID string, op protocol.SyncOp, payload any) int64 {
