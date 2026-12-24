@@ -21,7 +21,6 @@ const (
 	ErrModelDisabled        ErrorCode = "ERR_MODEL_DISABLED"
 	ErrBotBusy              ErrorCode = "ERR_BOT_BUSY"
 	ErrMemoryBudgetExceeded ErrorCode = "ERR_MEMORY_BUDGET_EXCEEDED"
-	ErrRegenerateNotLatest  ErrorCode = "ERR_REGENERATE_NOT_LATEST"
 )
 
 // APIError is the structured error payload returned in APIResponse.

@@ -107,11 +107,6 @@ type StopRunResponse struct {
 	EmptyCanceled bool          `json:"empty_canceled"`
 }
 
-type RegenerateResponse struct {
-	AssistantMessage MessageDTO `json:"assistant_message"`
-	RunID            string     `json:"run_id"`
-}
-
 type SearchMessageHitDTO struct {
 	Message MessageDTO `json:"message"`
 	BotName string     `json:"bot_name"`

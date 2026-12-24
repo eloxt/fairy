@@ -174,28 +174,6 @@ func (m *MemoryStore) GetLatestMessage(_ context.Context, userID, botID string) 
 	return *latest, nil
 }
 
-func (m *MemoryStore) GetLatestAssistantMessage(_ context.Context, userID, botID string) (Message, error) {
-	unlock := m.lock()
-	defer unlock()
-	var latest *Message
-	for _, msg := range m.state.messages {
-		if msg.UserID != userID || msg.BotID != botID || msg.Role != protocol.MessageRoleAssistant {
-			continue
-		}
-		if msg.Status == protocol.MessageStatusSuperseded {
-			continue
-		}
-		if latest == nil || msg.Seq > latest.Seq {
-			cp := msg
-			latest = &cp
-		}
-	}
-	if latest == nil {
-		return Message{}, ErrNotFound
-	}
-	return *latest, nil
-}
-
 func (m *MemoryStore) ListMessages(_ context.Context, filter MessageListFilter) ([]Message, bool, bool, error) {
 	unlock := m.lock()
 	defer unlock()

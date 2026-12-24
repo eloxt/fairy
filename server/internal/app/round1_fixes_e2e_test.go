@@ -347,7 +347,7 @@ func TestRound1_P1_ForgetIdempotencyAndTopicSegmentCleanup(t *testing.T) {
 			len(revsBefore), len(revsAfter), res1.Revision.ID, res2.Revision.ID)
 	}
 
-	// 3. Revert the forget revision -> regenerating the same trigger must skip forgetting!
+	// 3. Revert the forget revision -> retrying the same trigger must skip forgetting!
 	if _, err := env.app.MemorySvc.RevertRevision(ctx, owner.ID, res1.Revision.ID); err != nil {
 		t.Fatalf("RevertRevision: %v", err)
 	}

@@ -220,13 +220,6 @@ func (s *PostgresStore) GetLatestMessage(ctx context.Context, userID, botID stri
 		ORDER BY seq DESC LIMIT 1`, userID, botID))
 }
 
-func (s *PostgresStore) GetLatestAssistantMessage(ctx context.Context, userID, botID string) (Message, error) {
-	return scanMessage(s.db.QueryRow(ctx, `
-		SELECT `+messageSelectCols+` FROM messages
-		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND role = 'assistant' AND status <> 'superseded'
-		ORDER BY seq DESC LIMIT 1`, userID, botID))
-}
-
 func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilter) ([]Message, bool, bool, error) {
 	limit := filter.Limit
 	if limit <= 0 {
