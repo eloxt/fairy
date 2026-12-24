@@ -460,12 +460,29 @@ func scanModel(row pgx.Row) (Model, error) {
 	return m, nil
 }
 
+func (s *PostgresStore) lockSingleEnabledModel(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('fairy_models_single_enabled'))`)
+	return err
+}
+
 func (s *PostgresStore) CreateModel(ctx context.Context, m Model) (Model, error) {
+	if !s.inTx && m.Provider != protocol.ProviderEmbedding && m.IsEnabled {
+		var out Model
+		err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+			var txErr error
+			out, txErr = tx.CreateModel(ctx, m)
+			return txErr
+		})
+		return out, err
+	}
 	if m.ID == "" {
 		m.ID = uuid.NewString()
 	}
 	if m.Provider != protocol.ProviderEmbedding {
 		if m.IsEnabled {
+			if err := s.lockSingleEnabledModel(ctx); err != nil {
+				return Model{}, err
+			}
 			m.IsDefault = true
 			if _, err := s.db.Exec(ctx, `UPDATE models SET is_enabled = false, is_default = false, updated_at = now() WHERE provider <> 'embedding' AND (is_enabled = true OR is_default = true)`); err != nil {
 				return Model{}, err
@@ -541,8 +558,20 @@ func (s *PostgresStore) ListModels(ctx context.Context, enabledOnly bool) ([]Mod
 }
 
 func (s *PostgresStore) UpdateModel(ctx context.Context, m Model) (Model, error) {
+	if !s.inTx && m.Provider != protocol.ProviderEmbedding && m.IsEnabled {
+		var out Model
+		err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+			var txErr error
+			out, txErr = tx.UpdateModel(ctx, m)
+			return txErr
+		})
+		return out, err
+	}
 	if m.Provider != protocol.ProviderEmbedding {
 		if m.IsEnabled {
+			if err := s.lockSingleEnabledModel(ctx); err != nil {
+				return Model{}, err
+			}
 			m.IsDefault = true
 			if _, err := s.db.Exec(ctx, `UPDATE models SET is_enabled = false, is_default = false, updated_at = now() WHERE provider <> 'embedding' AND id <> $1::uuid AND (is_enabled = true OR is_default = true)`, m.ID); err != nil {
 				return Model{}, err
@@ -593,6 +622,18 @@ func (s *PostgresStore) UpdateModel(ctx context.Context, m Model) (Model, error)
 }
 
 func (s *PostgresStore) ActivateModel(ctx context.Context, id string) (Model, error) {
+	if !s.inTx {
+		var out Model
+		err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+			var txErr error
+			out, txErr = tx.ActivateModel(ctx, id)
+			return txErr
+		})
+		return out, err
+	}
+	if err := s.lockSingleEnabledModel(ctx); err != nil {
+		return Model{}, err
+	}
 	target, err := s.GetModelByID(ctx, id)
 	if err != nil {
 		return Model{}, err

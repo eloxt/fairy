@@ -483,13 +483,23 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 		}
 	}
 
-	// Single active chat model invariant: an enabled chat model becomes the sole active/default model;
-	// a disabled model is saved without activating or setting default.
-	isEnabled := req.IsEnabled
-	isDefault := isEnabled
-
+	// Single active chat model invariant:
+	// - an enabled chat model becomes the sole active/default model;
+	// - if no enabled chat model exists yet, automatically promote the created chat model so the system never remains in a 0-active state.
 	var created store.Model
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		isEnabled := req.IsEnabled
+		if !isEnabled {
+			curDefault, err := tx.GetDefaultModel(ctx)
+			if err != nil {
+				return err
+			}
+			if curDefault == nil {
+				isEnabled = true
+			}
+		}
+		isDefault := isEnabled
+
 		var createErr error
 		created, createErr = tx.CreateModel(ctx, store.Model{
 			Provider:              provider,
@@ -815,32 +825,33 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid memory_budget configuration")
 		}
 	}
-	if req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) != "" {
-		m, err := s.store.GetModelByID(ctx, strings.TrimSpace(*req.ExtractModelID))
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "extract_model_id not found")
-			}
-			return protocol.SystemSettingsDTO{}, err
-		}
-		if !m.Provider.IsChatProvider() {
-			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "extract_model_id must be a chat model")
-		}
-	}
-	if req.ContextCompactModelID != nil && strings.TrimSpace(*req.ContextCompactModelID) != "" {
-		m, err := s.store.GetModelByID(ctx, strings.TrimSpace(*req.ContextCompactModelID))
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "context_compact_model_id not found")
-			}
-			return protocol.SystemSettingsDTO{}, err
-		}
-		if !m.Provider.IsChatProvider() {
-			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "context_compact_model_id must be a chat model")
-		}
-	}
 
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) != "" {
+			m, err := tx.GetModelByID(ctx, strings.TrimSpace(*req.ExtractModelID))
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "extract_model_id not found")
+				}
+				return err
+			}
+			if !m.Provider.IsChatProvider() {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "extract_model_id must be a chat model")
+			}
+		}
+		if req.ContextCompactModelID != nil && strings.TrimSpace(*req.ContextCompactModelID) != "" {
+			m, err := tx.GetModelByID(ctx, strings.TrimSpace(*req.ContextCompactModelID))
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "context_compact_model_id not found")
+				}
+				return err
+			}
+			if !m.Provider.IsChatProvider() {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "context_compact_model_id must be a chat model")
+			}
+		}
+
 		if req.ExtractModelID != nil {
 			raw, _ := json.Marshal(strings.TrimSpace(*req.ExtractModelID))
 			if _, err := tx.SetSetting(ctx, "extract_model_id", raw); err != nil {

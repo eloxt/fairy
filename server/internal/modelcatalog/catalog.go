@@ -244,9 +244,9 @@ func (s *Service) getSnapshot(ctx context.Context) (*catalogSnapshot, bool, erro
 		fetchTimeout = s.httpClient.Timeout
 	}
 	fetchCtx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
-	defer cancel()
 
 	go func() {
+		defer cancel()
 		rawProviders, fetchErr := s.fetchRemote(fetchCtx)
 		var newSnap *catalogSnapshot
 		if fetchErr == nil {

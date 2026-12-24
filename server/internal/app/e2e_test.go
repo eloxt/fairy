@@ -655,20 +655,27 @@ func TestE2E_CrossUserBotIsolation_RejectFlow_AndDisabledModelGuard(t *testing.T
 	env := newTestEnv(t)
 	ownerAuth := env.loginOwner(t)
 
-	// Create one disabled default model and verify it is excluded from /v1/models and blocked at chat runtime.
-	resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/models", ownerAuth.AccessToken, protocol.CreateModelRequest{
+	// Seed a disabled model directly at the store layer (admin CreateModel auto-activates the first chat model in V1.7)
+	// and verify it is excluded from /v1/models and blocked at chat runtime with 400 ERR_MODEL_DISABLED.
+	disabledModel, err := env.store.CreateModel(context.Background(), store.Model{
 		Provider:        protocol.ProviderOpenAICompat,
 		ProviderModelID: "gpt-4o-disabled",
 		DisplayName:     "Disabled Model",
-		IsDefault:       true,
+		IsDefault:       false,
 		IsEnabled:       false,
 	})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create disabled model status=%d body=%s", resp.StatusCode, string(raw))
+	if err != nil {
+		t.Fatalf("seed disabled model: %v", err)
 	}
-	disabledModel := decodeEnvelope[protocol.AdminModelDTO](t, raw).Data
 	if disabledModel.IsEnabled {
 		t.Fatalf("expected disabled model IsEnabled=false")
+	}
+	resp, raw := env.doJSON(t, http.MethodGet, "/v1/models", ownerAuth.AccessToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list /v1/models status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	if models := decodeEnvelope[protocol.ListModelsResponse](t, raw).Data.Models; len(models) != 0 {
+		t.Fatalf("expected disabled model to be excluded from /v1/models, got %+v", models)
 	}
 
 	// Register two users: Dave (approved) and Eve (rejected).

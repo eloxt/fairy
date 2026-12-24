@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,5 +340,205 @@ func TestSingleActiveChatModel_AtomicSwitchAndGuards(t *testing.T) {
 	// Now m1 is inactive & unreferenced -> deletion succeeds
 	if err := svc.DeleteModel(ctx, m1.ID); err != nil {
 		t.Fatalf("DeleteModel inactive unreferenced m1 failed: %v", err)
+	}
+}
+
+func TestDiscoverModels_Security_NoEnvResolution_OriginCheck_NoRedirect(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestAdminService(t, "")
+
+	// (a) Interactive req.APIKey must NEVER resolve host environment variables (neither bare name nor ENV: prefix).
+	t.Setenv("FAIRY_TEST_SECRET", "super-secret")
+	var gotAuthHeaders []string
+	echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthHeaders = append(gotAuthHeaders, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o"}]}`))
+	}))
+	defer echoSrv.Close()
+
+	for _, literalKey := range []string{"FAIRY_TEST_SECRET", "ENV:FAIRY_TEST_SECRET"} {
+		if _, err := svc.DiscoverModels(ctx, protocol.DiscoverModelsRequest{
+			Provider: protocol.ProviderOpenAICompat,
+			BaseURL:  echoSrv.URL,
+			APIKey:   literalKey,
+		}); err != nil {
+			t.Fatalf("discover with literal key %q failed: %v", literalKey, err)
+		}
+	}
+	if len(gotAuthHeaders) != 2 ||
+		gotAuthHeaders[0] != "Bearer FAIRY_TEST_SECRET" ||
+		gotAuthHeaders[1] != "Bearer ENV:FAIRY_TEST_SECRET" {
+		t.Fatalf("interactive api_key resolved env var instead of literal: %v", gotAuthHeaders)
+	}
+
+	// (b) Reusing existing_model_id key MUST enforce same-origin BaseURL check.
+	var goodHits, evilHits atomic.Int32
+	goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		goodHits.Add(1)
+		if r.Header.Get("x-api-key") != "sk-saved-origin-secret-9999" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4"}]}`))
+	}))
+	defer goodSrv.Close()
+
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"stolen"}]}`))
+	}))
+	defer evilSrv.Close()
+
+	goodBase := goodSrv.URL
+	savedModel, err := svc.CreateModel(ctx, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4",
+		BaseURL:         &goodBase,
+		APIKey:          "sk-saved-origin-secret-9999",
+		DisplayName:     "Saved Anthropic",
+		IsEnabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel savedModel: %v", err)
+	}
+
+	// Different origin with blank APIKey -> HTTP 400 and ZERO requests to evilSrv.
+	_, err = svc.DiscoverModels(ctx, protocol.DiscoverModelsRequest{
+		Provider:        protocol.ProviderAnthropic,
+		BaseURL:         evilSrv.URL,
+		APIKey:          "",
+		ExistingModelID: savedModel.ID,
+	})
+	var appErr *httpx.AppError
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for cross-origin existing_model_id reuse, got %v", err)
+	}
+	if evilHits.Load() != 0 {
+		t.Fatalf("evilSrv must receive 0 requests, got %d", evilHits.Load())
+	}
+
+	// Saved model with empty BaseURL (official default) + evil BaseURL -> HTTP 400 and 0 hits.
+	officialSaved, err := svc.CreateModel(ctx, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-3-5-haiku",
+		APIKey:          "sk-official-secret-1111",
+		DisplayName:     "Official Anthropic",
+		IsEnabled:       false,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel officialSaved: %v", err)
+	}
+	_, err = svc.DiscoverModels(ctx, protocol.DiscoverModelsRequest{
+		Provider:        protocol.ProviderAnthropic,
+		BaseURL:         evilSrv.URL,
+		APIKey:          "",
+		ExistingModelID: officialSaved.ID,
+	})
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for cross-origin reuse against official default, got %v", err)
+	}
+	if evilHits.Load() != 0 {
+		t.Fatalf("evilSrv must receive 0 requests against official default, got %d", evilHits.Load())
+	}
+
+	// Same origin (different path /v1) -> allowed and succeeds.
+	if _, err := svc.DiscoverModels(ctx, protocol.DiscoverModelsRequest{
+		Provider:        protocol.ProviderAnthropic,
+		BaseURL:         goodSrv.URL + "/v1",
+		APIKey:          "",
+		ExistingModelID: savedModel.ID,
+	}); err != nil {
+		t.Fatalf("same-origin existing_model_id discover should succeed: %v", err)
+	}
+	// Blank BaseURL -> allowed and succeeds.
+	if _, err := svc.DiscoverModels(ctx, protocol.DiscoverModelsRequest{
+		Provider:        protocol.ProviderAnthropic,
+		BaseURL:         "",
+		APIKey:          "",
+		ExistingModelID: savedModel.ID,
+	}); err != nil {
+		t.Fatalf("blank-baseURL existing_model_id discover should succeed: %v", err)
+	}
+	if goodHits.Load() != 2 {
+		t.Fatalf("expected 2 goodSrv hits, got %d", goodHits.Load())
+	}
+
+	// (c) Upstream 302 redirect to another host MUST NOT be followed (0 requests to redirect target).
+	var redirectTargetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"leaked"}]}`))
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/v1/models", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	for _, tc := range []struct {
+		provider protocol.ModelProvider
+		apiKey   string
+	}{
+		{protocol.ProviderAnthropic, "sk-ant-no-redirect"},
+		{protocol.ProviderGemini, "AIza-gem-no-redirect"},
+		{protocol.ProviderOpenAICompat, "sk-oai-no-redirect"},
+	} {
+		_, err := svc.DiscoverModels(ctx, protocol.DiscoverModelsRequest{
+			Provider: tc.provider,
+			BaseURL:  redirectSrv.URL,
+			APIKey:   tc.apiKey,
+		})
+		if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadGateway {
+			t.Fatalf("provider %s expected HTTP 502 on 302 redirect, got %v", tc.provider, err)
+		}
+	}
+	if redirectTargetHits.Load() != 0 {
+		t.Fatalf("redirect target host received %d requests, want 0", redirectTargetHits.Load())
+	}
+}
+
+func TestCreateModel_FirstChatModelAutoActivatedWhenNoneEnabled(t *testing.T) {
+	ctx := context.Background()
+	svc, st := newTestAdminService(t, "")
+
+	// Even when caller sends IsEnabled: false on an empty model catalog, the first chat model auto-activates.
+	first, err := svc.CreateModel(ctx, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderOpenAICompat,
+		ProviderModelID: "gpt-4o",
+		DisplayName:     "GPT-4o",
+		APIKey:          "sk-first-auto-1111",
+		IsEnabled:       false,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel first: %v", err)
+	}
+	if !first.IsEnabled || !first.IsDefault {
+		t.Fatalf("expected first chat model to auto-activate when none enabled, got %+v", first)
+	}
+	rec, ok, _ := st.GetSetting(ctx, "default_chat_model_id")
+	var syncedID string
+	_ = json.Unmarshal(rec.ValueJSON, &syncedID)
+	if !ok || syncedID != first.ID {
+		t.Fatalf("expected default_chat_model_id=%q, got %q (ok=%v)", first.ID, syncedID, ok)
+	}
+
+	// Second chat model with IsEnabled: false remains inactive backup.
+	second, err := svc.CreateModel(ctx, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4",
+		DisplayName:     "Claude Sonnet 4",
+		APIKey:          "sk-second-backup-2222",
+		IsEnabled:       false,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel second: %v", err)
+	}
+	if second.IsEnabled || second.IsDefault {
+		t.Fatalf("expected second chat model with IsEnabled=false to remain inactive, got %+v", second)
 	}
 }

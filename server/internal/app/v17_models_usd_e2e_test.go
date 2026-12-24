@@ -513,4 +513,49 @@ func TestV17_E2E_Discover_Lookup_SingleActiveModel_BackgroundDecoupling_AndPureU
 	if admUsage.Total.CostUSDMicros != wantTotalMicros {
 		t.Fatalf("/v1/admin/usage total = %d, want %d", admUsage.Total.CostUSDMicros, wantTotalMicros)
 	}
+
+	// --- H. RBAC guard: non-admin regular user MUST receive 403 on V1.7 admin model endpoints ---
+	memberResp, memberRaw := env.doJSON(t, http.MethodPost, "/v1/auth/register", "", protocol.RegisterRequest{
+		Email:    "member-v17@fairy.test",
+		Password: "MemberPassword123!",
+		Nickname: "RegularMember",
+	})
+	if memberResp.StatusCode != http.StatusCreated {
+		t.Fatalf("register member status=%d body=%s", memberResp.StatusCode, memberRaw)
+	}
+	memberID := decodeEnvelope[protocol.RegisterResponse](t, memberRaw).Data.User.ID
+	approveResp, approveRaw := env.doJSON(t, http.MethodPost, "/v1/admin/users/"+memberID+"/approve", ownerToken, nil)
+	if approveResp.StatusCode != http.StatusOK {
+		t.Fatalf("approve member status=%d body=%s", approveResp.StatusCode, approveRaw)
+	}
+	loginResp, loginRaw := env.doJSON(t, http.MethodPost, "/v1/auth/login", "", protocol.LoginRequest{
+		Email:    "member-v17@fairy.test",
+		Password: "MemberPassword123!",
+	})
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login member status=%d body=%s", loginResp.StatusCode, loginRaw)
+	}
+	memberToken := decodeEnvelope[protocol.AuthTokenResponse](t, loginRaw).Data.AccessToken
+
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/models/discover", memberToken, protocol.DiscoverModelsRequest{
+		Provider: protocol.ProviderOpenAICompat,
+		BaseURL:  openaiDiscoverSrv.URL,
+		APIKey:   "sk-member-forbidden",
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-admin /v1/admin/models/discover status=%d, want 403 (body=%s)", resp.StatusCode, raw)
+	}
+
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/models/lookup", memberToken, protocol.LookupModelMetadataRequest{
+		Provider: protocol.ProviderAnthropic,
+		ModelID:  "claude-sonnet-4-20250514",
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-admin /v1/admin/models/lookup status=%d, want 403 (body=%s)", resp.StatusCode, raw)
+	}
+
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/models/"+mainModel.ID+"/activate", memberToken, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-admin /v1/admin/models/{id}/activate status=%d, want 403 (body=%s)", resp.StatusCode, raw)
+	}
 }
