@@ -459,12 +459,12 @@ func (s *PostgresStore) ListSettings(ctx context.Context) (map[string]SettingRec
 	return out, rows.Err()
 }
 
-const botSelectCols = `id::text, user_id::text, name, avatar, bio, system_prompt, model_id::text, auto_memory_enabled, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, last_extracted_seq, active_run_id::text, deleted_at, created_at, updated_at`
+const botSelectCols = `id::text, user_id::text, name, avatar, avatar_color, bio, system_prompt, model_id::text, auto_memory_enabled, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, last_extracted_seq, active_run_id::text, deleted_at, created_at, updated_at`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
 	err := row.Scan(
-		&b.ID, &b.UserID, &b.Name, &b.Avatar, &b.Bio, &b.SystemPrompt, &b.ModelID,
+		&b.ID, &b.UserID, &b.Name, &b.Avatar, &b.AvatarColor, &b.Bio, &b.SystemPrompt, &b.ModelID,
 		&b.AutoMemoryEnabled, &b.IsPinned, &b.IsDefault,
 		&b.LastMessageSeq, &b.LastMessageAt, &b.LastMessagePreview, &b.LastReadSeq,
 		&b.LastExtractedSeq, &b.ActiveRunID, &b.DeletedAt, &b.CreatedAt, &b.UpdatedAt,
@@ -484,18 +484,18 @@ func (s *PostgresStore) CreateBot(ctx context.Context, b Bot) (Bot, error) {
 	}
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO bots (
-			id, user_id, name, avatar, bio, system_prompt, model_id,
+			id, user_id, name, avatar, avatar_color, bio, system_prompt, model_id,
 			auto_memory_enabled, is_pinned, is_default
 		)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::uuid, $8, $9, $10)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::uuid, $9, $10, $11)
 		RETURNING `+botSelectCols,
-		b.ID, b.UserID, b.Name, b.Avatar, b.Bio, b.SystemPrompt, b.ModelID,
+		b.ID, b.UserID, b.Name, b.Avatar, b.AvatarColor, b.Bio, b.SystemPrompt, b.ModelID,
 		b.AutoMemoryEnabled, b.IsPinned, b.IsDefault,
 	)
 	return scanBot(row)
 }
 
-func (s *PostgresStore) EnsureDefaultBot(ctx context.Context, userID string, defaultModelID *string) (Bot, bool, error) {
+func (s *PostgresStore) EnsureDefaultBot(ctx context.Context, userID string, _ *string) (Bot, bool, error) {
 	existing, err := scanBot(s.db.QueryRow(ctx, `
 		SELECT `+botSelectCols+` FROM bots
 		WHERE user_id = $1::uuid AND is_default = true AND deleted_at IS NULL
@@ -510,14 +510,14 @@ func (s *PostgresStore) EnsureDefaultBot(ctx context.Context, userID string, def
 	newID := uuid.NewString()
 	b, err := scanBot(s.db.QueryRow(ctx, `
 		INSERT INTO bots (
-			id, user_id, name, avatar, bio, system_prompt, model_id,
+			id, user_id, name, avatar, avatar_color, bio, system_prompt, model_id,
 			auto_memory_enabled, is_pinned, is_default
 		)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::uuid, $8, $9, $10)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::uuid, $9, $10, $11)
 		ON CONFLICT DO NOTHING
 		RETURNING `+botSelectCols,
-		newID, userID, "Fairy", "sparkles", "Your default personal AI assistant",
-		DefaultFairyBotPrompt, defaultModelID, true, true, true,
+		newID, userID, "Fairy", protocol.DefaultBotAvatarIcon, protocol.DefaultBotAvatarColor,
+		"", "", nil, true, true, true,
 	))
 	if errors.Is(err, ErrNotFound) {
 		existing, getErr := scanBot(s.db.QueryRow(ctx, `
@@ -584,15 +584,16 @@ func (s *PostgresStore) UpdateBot(ctx context.Context, b Bot) (Bot, error) {
 		UPDATE bots
 		SET name = $3,
 		    avatar = $4,
-		    bio = $5,
-		    system_prompt = $6,
-		    model_id = $7::uuid,
-		    auto_memory_enabled = $8,
-		    is_pinned = $9,
+		    avatar_color = $5,
+		    bio = $6,
+		    system_prompt = $7,
+		    model_id = $8::uuid,
+		    auto_memory_enabled = $9,
+		    is_pinned = $10,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
 		RETURNING `+botSelectCols,
-		b.ID, b.UserID, b.Name, b.Avatar, b.Bio, b.SystemPrompt, b.ModelID,
+		b.ID, b.UserID, b.Name, b.Avatar, b.AvatarColor, b.Bio, b.SystemPrompt, b.ModelID,
 		b.AutoMemoryEnabled, b.IsPinned,
 	)
 	return scanBot(row)

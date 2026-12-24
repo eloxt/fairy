@@ -54,3 +54,22 @@ func TestEmbeddedMigration0002BotExtractCursor(t *testing.T) {
 		t.Fatalf("expected last_extracted_seq in 0002_bot_extract_cursor.sql")
 	}
 }
+
+func TestEmbeddedMigration0003BotAvatarColor(t *testing.T) {
+	raw, err := Files.ReadFile("0003_v15_bot_avatar_color.sql")
+	if err != nil {
+		t.Fatalf("read 0003_v15_bot_avatar_color.sql: %v", err)
+	}
+	sql := string(raw)
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'emerald'",
+		"SET avatar = 'spark'",
+		"SET avatar_color = 'emerald'",
+		"'briefcase'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0003_v15_bot_avatar_color.sql missing expected fragment: %s", needle)
+		}
+	}
+}

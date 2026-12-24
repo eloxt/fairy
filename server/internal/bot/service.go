@@ -6,12 +6,15 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
+
+const maxBotNameRunes = 50
 
 type Service struct {
 	store store.Store
@@ -59,33 +62,28 @@ func (s *Service) GetBot(ctx context.Context, userID, botID string) (protocol.Bo
 
 func (s *Service) CreateBot(ctx context.Context, userID string, req protocol.CreateBotRequest) (protocol.BotDTO, error) {
 	name := strings.TrimSpace(req.Name)
-	if name == "" || len(name) > 80 {
-		return protocol.BotDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot name must be between 1 and 80 characters")
+	runeLen := utf8.RuneCountInString(name)
+	if runeLen == 0 || runeLen > maxBotNameRunes {
+		return protocol.BotDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot name must be between 1 and 50 characters")
 	}
 
-	modelID, err := s.validateModelChoice(ctx, req.ModelID)
-	if err != nil {
-		return protocol.BotDTO{}, err
-	}
-
-	autoMem := true
-	if req.AutoMemoryEnabled != nil {
-		autoMem = *req.AutoMemoryEnabled
-	}
+	avatarIcon := protocol.NormalizeBotAvatarIcon(req.AvatarIcon)
+	avatarColor := protocol.NormalizeBotAvatarColor(req.AvatarColor)
 
 	var created store.Bot
 	var changeSeq int64
-	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		var createErr error
 		created, createErr = tx.CreateBot(ctx, store.Bot{
 			UserID:            userID,
 			Name:              name,
-			Avatar:            strings.TrimSpace(req.Avatar),
-			Bio:               strings.TrimSpace(req.Bio),
-			SystemPrompt:      req.SystemPrompt,
-			ModelID:           modelID,
-			AutoMemoryEnabled: autoMem,
-			IsPinned:          req.IsPinned,
+			Avatar:            avatarIcon,
+			AvatarColor:       avatarColor,
+			Bio:               "",
+			SystemPrompt:      "",
+			ModelID:           nil,
+			AutoMemoryEnabled: true,
+			IsPinned:          false,
 			IsDefault:         false,
 		})
 		if createErr != nil {
@@ -130,35 +128,31 @@ func (s *Service) UpdateBot(ctx context.Context, userID, botID string, req proto
 
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)
-		if name == "" || len(name) > 80 {
-			return protocol.BotDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot name must be between 1 and 80 characters")
+		runeLen := utf8.RuneCountInString(name)
+		if runeLen == 0 || runeLen > maxBotNameRunes {
+			return protocol.BotDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot name must be between 1 and 50 characters")
 		}
 		existing.Name = name
 	}
-	if req.Avatar != nil {
-		existing.Avatar = strings.TrimSpace(*req.Avatar)
+	if req.AvatarIcon != nil {
+		existing.Avatar = protocol.NormalizeBotAvatarIcon(*req.AvatarIcon)
+	} else {
+		existing.Avatar = protocol.NormalizeBotAvatarIcon(existing.Avatar)
 	}
-	if req.Bio != nil {
-		existing.Bio = strings.TrimSpace(*req.Bio)
-	}
-	if req.SystemPrompt != nil {
-		existing.SystemPrompt = *req.SystemPrompt
-	}
-	if req.ClearModelID {
-		existing.ModelID = nil
-	} else if req.ModelID != nil {
-		modelID, mErr := s.validateModelChoice(ctx, req.ModelID)
-		if mErr != nil {
-			return protocol.BotDTO{}, mErr
-		}
-		existing.ModelID = modelID
-	}
-	if req.AutoMemoryEnabled != nil {
-		existing.AutoMemoryEnabled = *req.AutoMemoryEnabled
+	if req.AvatarColor != nil {
+		existing.AvatarColor = protocol.NormalizeBotAvatarColor(*req.AvatarColor)
+	} else {
+		existing.AvatarColor = protocol.NormalizeBotAvatarColor(existing.AvatarColor)
 	}
 	if req.IsPinned != nil {
 		existing.IsPinned = *req.IsPinned
 	}
+
+	// PRD v1.5 / V4.4: deprecated per-bot columns are always normalized to safe platform defaults on write.
+	existing.Bio = ""
+	existing.SystemPrompt = ""
+	existing.ModelID = nil
+	existing.AutoMemoryEnabled = true
 
 	var updated store.Bot
 	var changeSeq int64
@@ -199,11 +193,22 @@ func (s *Service) UpdateBot(ctx context.Context, userID, botID string, req proto
 	return dto, nil
 }
 
-// DeleteBot removes only the specified bot and its bot-scoped messages, topic segments,
+// DeleteBot removes only the specified custom bot and its bot-scoped messages, topic segments,
 // bot memories, and bot blocklist entries. Global personal profile memories (bot_id IS NULL) are strictly untouched.
+// The default Fairy assistant cannot be deleted.
 func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 	var changeSeq int64
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		existing, err := tx.GetBotByID(ctx, userID, botID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
+			}
+			return err
+		}
+		if existing.IsDefault {
+			return httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "default assistant cannot be deleted")
+		}
 		if err := tx.DeleteBotIsolated(ctx, userID, botID); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
@@ -249,25 +254,4 @@ func (s *Service) MarkRead(ctx context.Context, userID, botID string, lastReadSe
 		return protocol.BotDTO{}, err
 	}
 	return b.ToDTO(), nil
-}
-
-func (s *Service) validateModelChoice(ctx context.Context, modelID *string) (*string, error) {
-	if modelID == nil || strings.TrimSpace(*modelID) == "" {
-		return nil, nil
-	}
-	trimmed := strings.TrimSpace(*modelID)
-	m, err := s.store.GetModelByID(ctx, trimmed)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "selected model not found")
-		}
-		return nil, err
-	}
-	if m.Provider == protocol.ProviderEmbedding {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "embedding models cannot be assigned as a bot chat model")
-	}
-	if !m.IsEnabled {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrModelDisabled, "selected model is currently disabled")
-	}
-	return &m.ID, nil
 }

@@ -683,7 +683,7 @@ func (m *MemoryStore) CreateBot(_ context.Context, b Bot) (Bot, error) {
 	return b, nil
 }
 
-func (m *MemoryStore) EnsureDefaultBot(_ context.Context, userID string, defaultModelID *string) (Bot, bool, error) {
+func (m *MemoryStore) EnsureDefaultBot(_ context.Context, userID string, _ *string) (Bot, bool, error) {
 	unlock := m.lock()
 	defer unlock()
 	for _, existing := range m.state.bots {
@@ -696,10 +696,11 @@ func (m *MemoryStore) EnsureDefaultBot(_ context.Context, userID string, default
 		ID:                uuid.NewString(),
 		UserID:            userID,
 		Name:              "Fairy",
-		Avatar:            "sparkles",
-		Bio:               "Your default personal AI assistant",
-		SystemPrompt:      DefaultFairyBotPrompt,
-		ModelID:           defaultModelID,
+		Avatar:            protocol.DefaultBotAvatarIcon,
+		AvatarColor:       protocol.DefaultBotAvatarColor,
+		Bio:               "",
+		SystemPrompt:      "",
+		ModelID:           nil,
 		AutoMemoryEnabled: true,
 		IsPinned:          true,
 		IsDefault:         true,

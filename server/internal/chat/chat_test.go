@@ -559,3 +559,107 @@ func TestCrossInstanceStopRun_ZeroCharReturnsEmptyCanceled(t *testing.T) {
 		t.Fatalf("expected cross-instance stop Status=stopped, got %+v", stopResp)
 	}
 }
+
+func TestChat_AlwaysUsesPlatformDefaultModel_AndAlwaysSchedulesAutoMemory(t *testing.T) {
+	var seenModels []string
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		seenModels = append(seenModels, req.Model.ProviderModelID)
+		return llm.FakeStreamStep{
+			Chunks: []string{"Reply from " + req.Model.ProviderModelID},
+			Usage:  llm.TokenUsage{InputTokens: 20, OutputTokens: 10},
+		}
+	}
+
+	svc, st, _, _, _, _, modelA := setupChatTest(t, fp)
+	ctx := context.Background()
+
+	// Create Model B (initially non-default).
+	modelB, err := st.CreateModel(ctx, store.Model{
+		ID:              "model-2",
+		Provider:        protocol.ProviderOpenAICompat,
+		ProviderModelID: "gpt-5-default",
+		DisplayName:     "GPT-5 Default",
+		SupportsTools:   true,
+		ContextWindow:   128000,
+		MaxOutputTokens: 4096,
+		IsDefault:       false,
+		IsEnabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel B: %v", err)
+	}
+
+	// Seed a legacy bot pointing to Model A with AutoMemoryEnabled=false.
+	legacyBot, err := st.CreateBot(ctx, store.Bot{
+		ID:                "bot-legacy-model",
+		UserID:            "user-1",
+		Name:              "Legacy",
+		Avatar:            "🤖",
+		AvatarColor:       "",
+		SystemPrompt:      "LEGACY_SHOULD_BE_IGNORED",
+		ModelID:           &modelA.ID,
+		AutoMemoryEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot legacy: %v", err)
+	}
+
+	// Turn 1 uses current platform default (Model A) AND schedules memory_extract despite AutoMemoryEnabled=false.
+	r1, err := svc.SendMessage(ctx, "user-1", legacyBot.ID, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "First turn on model A",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage 1: %v", err)
+	}
+	waitRunDone(t, svc, r1.RunID)
+
+	jobs, err := st.ListJobs(ctx, store.JobStatusPending)
+	if err != nil {
+		t.Fatalf("ListJobs: %v", err)
+	}
+	foundExtract := false
+	for _, j := range jobs {
+		if j.Kind == store.JobKindMemoryExtract && j.DedupeKey == "memory_extract:user-1:"+legacyBot.ID {
+			foundExtract = true
+		}
+	}
+	if !foundExtract {
+		t.Fatalf("expected memory_extract job scheduled even when legacy bot AutoMemoryEnabled=false, jobs=%+v", jobs)
+	}
+
+	// Admin switches platform default model to Model B.
+	modelB.IsDefault = true
+	if _, err := st.UpdateModel(ctx, modelB); err != nil {
+		t.Fatalf("UpdateModel B default: %v", err)
+	}
+
+	// Turn 2 on the SAME legacy bot (still storing ModelID=&modelA.ID) MUST immediately use Model B!
+	r2, err := svc.SendMessage(ctx, "user-1", legacyBot.ID, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "Second turn after admin switched default model",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage 2: %v", err)
+	}
+	waitRunDone(t, svc, r2.RunID)
+
+	if len(seenModels) != 2 || seenModels[0] != "claude-sonnet-4" || seenModels[1] != "gpt-5-default" {
+		t.Fatalf("expected models [claude-sonnet-4, gpt-5-default], got %v", seenModels)
+	}
+
+	// Disabling platform default model MUST fail SendMessage with ERR_MODEL_DISABLED.
+	modelB.IsEnabled = false
+	if _, err := st.UpdateModel(ctx, modelB); err != nil {
+		t.Fatalf("disable model B: %v", err)
+	}
+	_, err = svc.SendMessage(ctx, "user-1", legacyBot.ID, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "Should fail with no enabled default model",
+	})
+	var appErr *httpx.AppError
+	if !errors.As(err, &appErr) || appErr.Code != protocol.ErrModelDisabled {
+		t.Fatalf("expected ERR_MODEL_DISABLED when no default chat model is enabled, got %v", err)
+	}
+}

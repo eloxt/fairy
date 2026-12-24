@@ -131,6 +131,7 @@ type Bot struct {
 	UserID             string
 	Name               string
 	Avatar             string
+	AvatarColor        string
 	Bio                string
 	SystemPrompt       string
 	ModelID            *string
@@ -157,11 +158,8 @@ func (b Bot) ToDTO() protocol.BotDTO {
 		ID:                 b.ID,
 		UserID:             b.UserID,
 		Name:               b.Name,
-		Avatar:             b.Avatar,
-		Bio:                b.Bio,
-		SystemPrompt:       b.SystemPrompt,
-		ModelID:            b.ModelID,
-		AutoMemoryEnabled:  b.AutoMemoryEnabled,
+		AvatarIcon:         protocol.NormalizeBotAvatarIcon(b.Avatar),
+		AvatarColor:        protocol.NormalizeBotAvatarColor(b.AvatarColor),
 		IsPinned:           b.IsPinned,
 		IsDefault:          b.IsDefault,
 		LastMessageSeq:     b.LastMessageSeq,

@@ -107,12 +107,7 @@ func (s *Service) ApproveUser(ctx context.Context, adminID, targetUserID string)
 			return err
 		}
 
-		var defaultModelID *string
-		if dm, mErr := tx.GetDefaultModel(ctx); mErr == nil && dm != nil {
-			defaultModelID = &dm.ID
-		}
-
-		defaultBot, botCreated, err = tx.EnsureDefaultBot(ctx, targetUserID, defaultModelID)
+		defaultBot, botCreated, err = tx.EnsureDefaultBot(ctx, targetUserID, nil)
 		if err != nil {
 			return err
 		}
@@ -302,11 +297,7 @@ func (s *Service) RestoreUser(ctx context.Context, adminID, targetUserID string)
 		if err != nil {
 			return err
 		}
-		var defaultModelID *string
-		if dm, mErr := tx.GetDefaultModel(ctx); mErr == nil && dm != nil {
-			defaultModelID = &dm.ID
-		}
-		defaultBot, botCreated, err = tx.EnsureDefaultBot(ctx, targetUserID, defaultModelID)
+		defaultBot, botCreated, err = tx.EnsureDefaultBot(ctx, targetUserID, nil)
 		if err != nil {
 			return err
 		}

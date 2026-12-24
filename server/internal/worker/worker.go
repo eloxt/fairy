@@ -164,11 +164,9 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		}
 		return err
 	}
-	if !bot.AutoMemoryEnabled {
-		return nil
-	}
 
-	// Check global & bot hot budgets independently; skip LLM completely if both are paused.
+	// PRD v1.5 / V4.4: background auto memory extraction is always enabled for all bots;
+	// check global & bot hot budgets independently and skip LLM completely if both are paused (+20% soft buffer guard).
 	var (
 		globalPaused   bool
 		botPaused      bool
