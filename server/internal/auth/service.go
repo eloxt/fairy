@@ -107,6 +107,9 @@ func (s *Service) BootstrapOwner(ctx context.Context, email, password, nickname 
 		})
 		if err != nil {
 			if errors.Is(err, store.ErrDuplicateEmail) {
+				if dup, getErr := tx.GetUserByEmail(ctx, email); getErr == nil {
+					_, _, _ = tx.EnsureDefaultBot(ctx, dup.ID, nil)
+				}
 				return nil
 			}
 			return err
@@ -200,111 +203,317 @@ func (s *Service) Login(ctx context.Context, req protocol.LoginRequest, rateKey 
 		return protocol.AuthTokenResponse{}, err
 	}
 
+	// Ensure active users always have their protected default 'Fairy' assistant on login.
+	if u.Status == protocol.UserStatusActive {
+		if err := s.ensureDefaultBotForUser(ctx, u.ID); err != nil {
+			return protocol.AuthTokenResponse{}, err
+		}
+	}
+
 	return s.issueTokenPair(ctx, u, req.DeviceID, req.Platform)
 }
 
-// Refresh rotates a valid refresh token and mints a fresh Access JWT + Refresh Token pair.
+// Refresh atomically rotates a valid refresh token inside a single serialized transaction
+// and mints a fresh Access JWT + Refresh Token pair, eliminating concurrent replay / TOCTOU races.
 func (s *Service) Refresh(ctx context.Context, req protocol.RefreshRequest) (protocol.AuthTokenResponse, error) {
 	rawToken := strings.TrimSpace(req.RefreshToken)
 	if rawToken == "" {
 		return protocol.AuthTokenResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "refresh_token is required")
 	}
 	hash := HashToken(rawToken)
-	sess, err := s.store.GetSessionByRefreshHash(ctx, hash)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return protocol.AuthTokenResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "invalid refresh token")
-		}
-		return protocol.AuthTokenResponse{}, err
-	}
 	now := s.now()
-	if sess.RevokedAt != nil || !now.Before(sess.ExpiresAt) {
-		return protocol.AuthTokenResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "refresh token expired or revoked")
-	}
 
-	u, err := s.store.GetUserByID(ctx, sess.UserID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return protocol.AuthTokenResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "account not found")
-		}
-		return protocol.AuthTokenResponse{}, err
-	}
-	if err := checkLoginStatus(u.Status); err != nil {
-		return protocol.AuthTokenResponse{}, err
-	}
-
-	deviceID := req.DeviceID
-	if deviceID == "" {
-		deviceID = sess.DeviceID
-	}
-	platform := req.Platform
-	if platform == "" {
-		platform = sess.Platform
-	}
-
-	var resp protocol.AuthTokenResponse
-	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-		if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
+	var (
+		resp protocol.AuthTokenResponse
+		user store.User
+	)
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		peek, err := tx.GetSessionByRefreshHash(ctx, hash)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "invalid refresh token")
+			}
 			return err
+		}
+		if err := tx.AcquireUserAuthLock(ctx, peek.UserID); err != nil {
+			return err
+		}
+		sess, err := tx.ConsumeSessionForRefresh(ctx, hash, now)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "refresh token expired or revoked")
+			}
+			return err
+		}
+
+		u, err := tx.GetUserByID(ctx, sess.UserID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "account not found")
+			}
+			return err
+		}
+		if err := checkLoginStatus(u.Status); err != nil {
+			return err
+		}
+
+		deviceID := req.DeviceID
+		if deviceID == "" {
+			deviceID = sess.DeviceID
+		}
+		platform := req.Platform
+		if platform == "" {
+			platform = sess.Platform
 		}
 		var issueErr error
 		resp, issueErr = s.issueTokenPairWithStore(ctx, tx, u, deviceID, platform)
-		return issueErr
+		if issueErr != nil {
+			return issueErr
+		}
+		user = u
+		return nil
 	})
 	if err != nil {
 		return protocol.AuthTokenResponse{}, err
 	}
-	_ = s.SyncAuthStateCache(ctx, u)
+	_ = s.SyncAuthStateCache(ctx, user)
 	return resp, nil
 }
 
 // Logout revokes the provided refresh token (or bumps token_version + revokes all sessions when all_devices=true).
 func (s *Service) Logout(ctx context.Context, userID string, req protocol.LogoutRequest) error {
+	return s.LogoutWithSession(ctx, userID, "", req)
+}
+
+// LogoutWithSession atomically revokes the current device session (by refresh token owned by userID
+// and/or JWT session ID), or revokes all devices when req.AllDevices is true.
+func (s *Service) LogoutWithSession(ctx context.Context, userID, sessionID string, req protocol.LogoutRequest) error {
 	if req.AllDevices {
-		var updated store.User
-		var changeSeq int64
-		err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-			var bumpErr error
-			updated, bumpErr = tx.BumpUserTokenVersion(ctx, userID)
-			if bumpErr != nil {
-				return bumpErr
-			}
-			if err := tx.RevokeAllUserSessions(ctx, userID); err != nil {
-				return err
-			}
-			payload, _ := json.Marshal(map[string]any{
-				"reason":        "logout_all_devices",
-				"token_version": updated.TokenVersion,
-			})
-			var seqErr error
-			changeSeq, seqErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
-				UserID:     userID,
-				EntityType: protocol.SyncEntityUserState,
-				EntityID:   userID,
-				Op:         protocol.SyncOpUpsert,
-				Payload:    payload,
-			})
-			return seqErr
-		})
-		if err != nil {
-			return err
-		}
-		_ = s.SyncAuthStateCache(ctx, updated)
-		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
-			Event:     protocol.UserEventAccountRevoked,
-			UserID:    updated.ID,
-			ChangeSeq: changeSeq,
-			Data: protocol.AccountRevokedEventData{
-				Reason:       "logout_all_devices",
-				Status:       updated.Status,
-				TokenVersion: updated.TokenVersion,
-			},
-		})
+		return s.LogoutAll(ctx, userID)
+	}
+	rawRefresh := strings.TrimSpace(req.RefreshToken)
+	sid := strings.TrimSpace(sessionID)
+	if rawRefresh == "" && sid == "" {
 		return nil
 	}
-	if strings.TrimSpace(req.RefreshToken) != "" {
-		return s.store.RevokeSessionByRefreshHash(ctx, HashToken(strings.TrimSpace(req.RefreshToken)))
+	revokedSessionIDs := make(map[string]struct{})
+	var user store.User
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if userID != "" {
+			if err := tx.AcquireUserAuthLock(ctx, userID); err != nil {
+				return err
+			}
+			if u, uErr := tx.GetUserByID(ctx, userID); uErr == nil {
+				user = u
+			}
+		}
+		if rawRefresh != "" {
+			hash := HashToken(rawRefresh)
+			sess, err := tx.GetSessionByRefreshHash(ctx, hash)
+			if err == nil && (userID == "" || sess.UserID == userID) {
+				if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
+					return err
+				}
+				revokedSessionIDs[sess.ID] = struct{}{}
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		if sid != "" {
+			sess, err := tx.GetSessionByID(ctx, sid)
+			if err == nil && (userID == "" || sess.UserID == userID) {
+				if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
+					return err
+				}
+				revokedSessionIDs[sess.ID] = struct{}{}
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
+	if userID != "" {
+		for targetSID := range revokedSessionIDs {
+			_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+				Event:  protocol.UserEventAccountRevoked,
+				UserID: userID,
+				Data: protocol.AccountRevokedEventData{
+					Reason:          "logout_session",
+					Status:          user.Status,
+					TokenVersion:    user.TokenVersion,
+					TargetSessionID: targetSID,
+				},
+			})
+		}
+	}
+	return nil
+}
+
+// LogoutAll bumps token_version, revokes every session for the user, refreshes StateCache,
+// and broadcasts UserEventAccountRevoked so all devices disconnect immediately.
+func (s *Service) LogoutAll(ctx context.Context, userID string) error {
+	var updated store.User
+	var changeSeq int64
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if err := tx.AcquireUserAuthLock(ctx, userID); err != nil {
+			return err
+		}
+		var bumpErr error
+		updated, bumpErr = tx.BumpUserTokenVersion(ctx, userID)
+		if bumpErr != nil {
+			return bumpErr
+		}
+		if err := tx.RevokeAllUserSessions(ctx, userID); err != nil {
+			return err
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"reason":        "logout_all_devices",
+			"token_version": updated.TokenVersion,
+		})
+		var seqErr error
+		changeSeq, seqErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     userID,
+			EntityType: protocol.SyncEntityUserState,
+			EntityID:   userID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    payload,
+		})
+		return seqErr
+	})
+	if err != nil {
+		return err
+	}
+	_ = s.SyncAuthStateCache(ctx, updated)
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventAccountRevoked,
+		UserID:    updated.ID,
+		ChangeSeq: changeSeq,
+		Data: protocol.AccountRevokedEventData{
+			Reason:       "logout_all_devices",
+			Status:       updated.Status,
+			TokenVersion: updated.TokenVersion,
+		},
+	})
+	return nil
+}
+
+// ChangePassword allows an authenticated user to change their password after verifying current_password.
+// Security policy: keeps the current request's session active while immediately revoking all other device sessions.
+func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID string, req protocol.ChangePasswordRequest) (protocol.ChangePasswordResponse, error) {
+	if req.CurrentPassword == "" {
+		return protocol.ChangePasswordResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "请输入当前密码")
+	}
+	if len(req.NewPassword) < 8 || len(req.NewPassword) > 128 {
+		return protocol.ChangePasswordResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "新密码长度需在 8 到 128 个字符之间")
+	}
+
+	u, err := s.store.GetUserByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.ChangePasswordResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "account not found")
+		}
+		return protocol.ChangePasswordResponse{}, err
+	}
+	if !VerifyPassword(req.CurrentPassword, u.PasswordHash) {
+		return protocol.ChangePasswordResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrInvalidCredentials, "当前密码不正确")
+	}
+	if req.NewPassword == req.CurrentPassword {
+		return protocol.ChangePasswordResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "新密码不能与当前密码相同")
+	}
+
+	newHash, err := HashPassword(req.NewPassword)
+	if err != nil {
+		return protocol.ChangePasswordResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, err.Error())
+	}
+
+	var (
+		revokedOther int
+		updatedUser  store.User
+		changeSeq    int64
+	)
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if err := tx.AcquireUserAuthLock(ctx, userID); err != nil {
+			return err
+		}
+		var upErr error
+		updatedUser, upErr = tx.UpdateUserPassword(ctx, userID, newHash)
+		if upErr != nil {
+			return upErr
+		}
+		var revErr error
+		revokedOther, revErr = tx.RevokeOtherUserSessions(ctx, userID, currentSessionID)
+		if revErr != nil {
+			return revErr
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"reason":                 "password_changed",
+			"revoked_other_sessions": revokedOther,
+		})
+		var syncErr error
+		changeSeq, syncErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     userID,
+			EntityType: protocol.SyncEntityUserState,
+			EntityID:   userID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    payload,
+		})
+		return syncErr
+	})
+	if err != nil {
+		return protocol.ChangePasswordResponse{}, err
+	}
+
+	// Actively disconnect all other devices' SSE streams while keeping currentSessionID online.
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventAccountRevoked,
+		UserID:    userID,
+		ChangeSeq: changeSeq,
+		Data: protocol.AccountRevokedEventData{
+			Reason:          "password_changed",
+			Status:          updatedUser.Status,
+			TokenVersion:    updatedUser.TokenVersion,
+			ExceptSessionID: strings.TrimSpace(currentSessionID),
+		},
+	})
+
+	return protocol.ChangePasswordResponse{
+		OK:                   true,
+		RevokedOtherSessions: revokedOther,
+	}, nil
+}
+
+func (s *Service) ensureDefaultBotForUser(ctx context.Context, userID string) error {
+	bot, created, err := s.store.EnsureDefaultBot(ctx, userID, nil)
+	if err != nil {
+		return err
+	}
+	if !created {
+		return nil
+	}
+	dto := bot.ToDTO()
+	payload, _ := json.Marshal(dto)
+	changeSeq, err := s.store.AppendSyncEvent(ctx, store.SyncEvent{
+		UserID:     userID,
+		EntityType: protocol.SyncEntityBot,
+		EntityID:   bot.ID,
+		Op:         protocol.SyncOpUpsert,
+		Payload:    payload,
+	})
+	if err != nil {
+		return err
+	}
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventBotUpdated,
+		UserID:    userID,
+		ChangeSeq: changeSeq,
+		Data: protocol.BotUpdatedEventData{
+			BotID: dto.ID,
+			Bot:   &dto,
+		},
+	})
 	return nil
 }
 
@@ -372,6 +581,9 @@ func (s *Service) ResetPasswordWithRateKey(ctx context.Context, req protocol.Res
 	var updated store.User
 	var changeSeq int64
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if err := tx.AcquireUserAuthLock(ctx, u.ID); err != nil {
+			return err
+		}
 		if _, err := tx.ConsumePasswordResetCode(ctx, u.ID, codeHash, s.now()); err != nil {
 			if errors.Is(err, store.ErrInvalidResetCode) {
 				return httpx.NewError(http.StatusBadRequest, protocol.ErrInvalidResetCode, "invalid or expired reset code")
@@ -465,22 +677,23 @@ func (s *Service) issueTokenPair(ctx context.Context, u store.User, deviceID str
 }
 
 func (s *Service) issueTokenPairWithStore(ctx context.Context, st store.Store, u store.User, deviceID string, platform protocol.DevicePlatform) (protocol.AuthTokenResponse, error) {
-	accessToken, accessExp, err := s.signer.SignAccessToken(u.ID, u.Role, u.TokenVersion, s.cfg.AccessTokenTTL)
-	if err != nil {
-		return protocol.AuthTokenResponse{}, err
-	}
 	rawRefresh, err := GenerateOpaqueToken()
 	if err != nil {
 		return protocol.AuthTokenResponse{}, err
 	}
 	refreshExp := s.now().Add(s.cfg.RefreshTokenTTL)
-	if _, err := st.CreateSession(ctx, store.UserSession{
+	sess, err := st.CreateSession(ctx, store.UserSession{
 		UserID:           u.ID,
 		RefreshTokenHash: HashToken(rawRefresh),
 		DeviceID:         strings.TrimSpace(deviceID),
 		Platform:         protocol.NormalizePlatform(platform),
 		ExpiresAt:        refreshExp,
-	}); err != nil {
+	})
+	if err != nil {
+		return protocol.AuthTokenResponse{}, err
+	}
+	accessToken, accessExp, err := s.signer.SignAccessTokenWithSession(u.ID, u.Role, u.TokenVersion, sess.ID, s.cfg.AccessTokenTTL)
+	if err != nil {
 		return protocol.AuthTokenResponse{}, err
 	}
 	return protocol.AuthTokenResponse{

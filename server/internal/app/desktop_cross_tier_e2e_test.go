@@ -1,9 +1,14 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -455,5 +460,328 @@ func TestCrossTier_V45SectionsOrganizeMarkReadAndRealtimeSync(t *testing.T) {
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatalf("timed out waiting for clientB SSE OnBotDeleted callback for %s (last=%q)", lifeBot.ID, clientBDeletedBot)
+	}
+}
+
+// TestCrossTier_V46UnifiedModelCenterAndPureUSDUsage verifies V4.6 desktop/model against
+// the real Fairy HTTP server end-to-end:
+//   - POST /v1/admin/models/discover (both direct API key and existing_model_id reusing encrypted key)
+//   - POST /v1/admin/models/lookup (graceful catalog response without blocking)
+//   - Multi-saved chat models + atomic POST /v1/admin/models/{id}/activate
+//   - 409 conflict guard when deleting active or background-referenced model
+//   - Background task model selection pointing to an inactive saved backup model
+//   - Pure USD usage responses across GetMyUsage & AdminGetUsage
+func TestCrossTier_V46UnifiedModelCenterAndPureUSDUsage(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		sawAuthHeaders []string
+	)
+	upstreamModels := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sawAuthHeaders = append(sawAuthHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o-mini"},{"id":"gpt-4.1"}]}`))
+	}))
+	defer upstreamModels.Close()
+
+	fp := llm.NewFakeProvider(
+		llm.FakeStreamStep{
+			Chunks: []string{"Pure USD ", "V4.6 reply"},
+			Usage:  llm.TokenUsage{InputTokens: 120, OutputTokens: 40},
+		},
+	)
+	env, _, _, initialModel := newPhase2TestEnv(t, fp, nil)
+	ctx := context.Background()
+
+	ownerDesktop := newDesktopStateForServer(t, env.server.URL, "desktop-v46-owner")
+	if err := ownerDesktop.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("ownerDesktop.Login: %v", err)
+	}
+
+	// 1. Discover upstream models with explicit API Key
+	discResp, err := ownerDesktop.DiscoverAdminModels(ctx, protocol.DiscoverModelsRequest{
+		Provider: protocol.ProviderOpenAICompat,
+		BaseURL:  upstreamModels.URL,
+		APIKey:   "sk-v46-discover-key",
+	})
+	if err != nil {
+		t.Fatalf("DiscoverAdminModels direct: %v", err)
+	}
+	if len(discResp.Models) != 2 {
+		t.Fatalf("expected 2 discovered models, got %+v", discResp.Models)
+	}
+
+	// 2. Save a backup chat model (IsEnabled=false) with encrypted API key
+	baseURL := upstreamModels.URL
+	backupModel, err := ownerDesktop.Client.AdminCreateModel(ctx, protocol.CreateModelRequest{
+		Provider:          protocol.ProviderOpenAICompat,
+		ProviderModelID:   "gpt-4o-mini",
+		BaseURL:           &baseURL,
+		APIKey:            "sk-v46-backup-encrypted-9999",
+		DisplayName:       "GPT-4o mini Backup",
+		SupportsTools:     true,
+		ContextWindow:     128000,
+		MaxOutputTokens:   16384,
+		PriceInputMicros:  150000,
+		PriceOutputMicros: 600000,
+		IsDefault:         false,
+		IsEnabled:         false,
+	})
+	if err != nil {
+		t.Fatalf("AdminCreateModel backup: %v", err)
+	}
+	if backupModel.IsEnabled || !backupModel.HasAPIKey {
+		t.Fatalf("expected saved inactive backup model with encrypted key, got %+v", backupModel)
+	}
+
+	// 3. Discover reusing existing_model_id (blank APIKey)
+	discReuse, err := ownerDesktop.DiscoverAdminModels(ctx, protocol.DiscoverModelsRequest{
+		Provider:        protocol.ProviderOpenAICompat,
+		ExistingModelID: backupModel.ID,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverAdminModels existing_model_id: %v", err)
+	}
+	if len(discReuse.Models) != 2 {
+		t.Fatalf("expected 2 discovered models via existing_model_id, got %+v", discReuse.Models)
+	}
+	mu.Lock()
+	headers := append([]string(nil), sawAuthHeaders...)
+	mu.Unlock()
+	if len(headers) < 2 || headers[1] != "Bearer sk-v46-backup-encrypted-9999" {
+		t.Fatalf("expected server to decrypt and forward saved API key, got headers=%v", headers)
+	}
+
+	// 4. Lookup catalog endpoint returns non-blocking HTTP 200 (found or graceful miss)
+	lookupResp, err := ownerDesktop.LookupAdminModelCatalog(ctx, protocol.LookupModelMetadataRequest{
+		Provider: protocol.ProviderOpenAICompat,
+		ModelID:  "nonexistent-custom-relay-alias-xyz",
+	})
+	if err != nil {
+		t.Fatalf("LookupAdminModelCatalog must not fail on miss: %v", err)
+	}
+	if lookupResp.Found {
+		t.Fatalf("expected Found=false for unknown alias, got %+v", lookupResp)
+	}
+
+	// 5. Assign inactive backup model to ExtractModelID (main chat uses initialModel, background uses backupModel)
+	extractID := backupModel.ID
+	updatedSettings, err := ownerDesktop.Client.AdminUpdateSettings(ctx, protocol.UpdateSystemSettingsRequest{
+		ExtractModelID: &extractID,
+	})
+	if err != nil {
+		t.Fatalf("AdminUpdateSettings with inactive backup model: %v", err)
+	}
+	if updatedSettings.ExtractModelID == nil || *updatedSettings.ExtractModelID != backupModel.ID {
+		t.Fatalf("expected ExtractModelID=%s, got %+v", backupModel.ID, updatedSettings)
+	}
+
+	// 6. 409 Conflict guard: deleting referenced backup model OR active main model fails with 409
+	var apiErr *model.APIError
+	if err := ownerDesktop.Client.AdminDeleteModel(ctx, backupModel.ID); !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 deleting background-referenced model, got %v", err)
+	}
+	if err := ownerDesktop.Client.AdminDeleteModel(ctx, initialModel.ID); !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 deleting active main model, got %v", err)
+	}
+
+	// 7. Atomic ActivateAdminModel switches sole active model to backupModel and updates AdminSettings
+	actResp, err := ownerDesktop.ActivateAdminModel(ctx, backupModel.ID)
+	if err != nil {
+		t.Fatalf("ActivateAdminModel: %v", err)
+	}
+	if !actResp.Model.IsEnabled || !actResp.Model.IsDefault {
+		t.Fatalf("expected activated model enabled+default, got %+v", actResp.Model)
+	}
+	enabledCount := 0
+	for _, m := range ownerDesktop.AdminModels.Peek() {
+		if m.Provider != protocol.ProviderEmbedding && m.IsEnabled {
+			enabledCount++
+			if m.ID != backupModel.ID {
+				t.Fatalf("expected sole active model %s, found %s", backupModel.ID, m.ID)
+			}
+		}
+	}
+	if enabledCount != 1 {
+		t.Fatalf("expected exactly 1 active chat model after atomic activate, got %d", enabledCount)
+	}
+
+	// 8. Pure USD Usage: run one chat turn and verify GetMyUsage & AdminGetUsage
+	botID := ownerDesktop.Bots.Peek()[0].ID
+	if _, err := ownerDesktop.SendMessage(ctx, botID, "Hello V4.6 USD", nil); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if ownerDesktop.ActiveRunForBot(botID) == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err := ownerDesktop.LoadMyUsage(ctx); err != nil {
+		t.Fatalf("LoadMyUsage: %v", err)
+	}
+	if ownerDesktop.MyUsage.Peek() == nil || ownerDesktop.MyUsage.Peek().ThisMonth.Total.RequestCount < 1 {
+		t.Fatalf("expected pure USD user usage recorded, got %+v", ownerDesktop.MyUsage.Peek())
+	}
+	if err := ownerDesktop.LoadAdminUsage(ctx, nil, nil); err != nil {
+		t.Fatalf("LoadAdminUsage: %v", err)
+	}
+	if ownerDesktop.AdminUsage.Peek() == nil || ownerDesktop.AdminUsage.Peek().Total.RequestCount < 1 {
+		t.Fatalf("expected pure USD admin usage recorded, got %+v", ownerDesktop.AdminUsage.Peek())
+	}
+}
+
+// TestCrossTier_V47AvatarSSEChangePasswordLogoutAllAndDefaultFairy verifies all V4.7 real wire
+// contracts between two desktop AppState instances and the real Fairy server:
+// 1. Default protected Fairy bot auto-selected on login/bootstrap
+// 2. Avatar upload (PUT /v1/me/avatar), read with ETag/304 (GET /v1/me/avatar), and live
+//    cross-device UserEventUserUpdated SSE sync between Device A and Device B
+// 3. Avatar removal (DELETE /v1/me/avatar) synced to Device B via SSE
+// 4. Self-service password change (POST /v1/auth/change-password) preserves Device A session
+//    and revokes Device B session
+// 5. Logout all devices (POST /v1/auth/logout-all) revokes all sessions
+func TestCrossTier_V47AvatarSSEChangePasswordLogoutAllAndDefaultFairy(t *testing.T) {
+	fp := llm.NewFakeProvider()
+	env, _, _, _ := newPhase2TestEnv(t, fp, nil)
+	ctx := context.Background()
+
+	// Build a real 12x12 PNG avatar
+	img := image.NewRGBA(image.Rect(0, 0, 12, 12))
+	for y := 0; y < 12; y++ {
+		for x := 0; x < 12; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	pngBytes := pngBuf.Bytes()
+
+	// Device A & Device B both log in as owner
+	devA := newDesktopStateForServer(t, env.server.URL, "desktop-v47-devA")
+	devB := newDesktopStateForServer(t, env.server.URL, "desktop-v47-devB")
+
+	if err := devA.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("devA.Login: %v", err)
+	}
+	if err := devB.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("devB.Login: %v", err)
+	}
+
+	// 1. Default protected Fairy bot MUST be auto-selected on bootstrap
+	selID := devA.SelectedBotID.Peek()
+	var selectedBot *protocol.BotDTO
+	for _, b := range devA.Bots.Peek() {
+		if b.ID == selID {
+			cp := b
+			selectedBot = &cp
+			break
+		}
+	}
+	if selectedBot == nil || !selectedBot.IsDefault || selectedBot.Name != "Fairy" {
+		t.Fatalf("expected default Fairy bot auto-selected on login, got selectedID=%q bot=%+v", selID, selectedBot)
+	}
+
+	// Device B's Login already starts its live user SSE stream; wait briefly for SSE attach.
+	time.Sleep(150 * time.Millisecond)
+
+	readAvatarBytes := func(st *model.AppState) []byte {
+		var out []byte
+		st.RunOnUI(func() {
+			out = append([]byte(nil), st.UserAvatar.Peek().Data...)
+		})
+		return out
+	}
+	readUserAvatarURL := func(st *model.AppState) string {
+		var out string
+		st.RunOnUI(func() {
+			if u := st.CurrentUser.Peek(); u != nil {
+				out = u.AvatarURL
+			}
+		})
+		return out
+	}
+
+	// 2. Device A uploads PNG avatar -> Device A immediate cache + GET ETag/304 + Device B SSE sync
+	updatedUser, err := devA.UploadMyAvatar(ctx, pngBytes)
+	if err != nil {
+		t.Fatalf("devA.UploadMyAvatar: %v", err)
+	}
+	if updatedUser.AvatarURL == "" {
+		t.Fatalf("expected non-empty AvatarURL from real server")
+	}
+	if !bytes.Equal(readAvatarBytes(devA), pngBytes) {
+		t.Fatalf("expected devA.UserAvatar bytes to match uploaded PNG")
+	}
+	fetched, ct, etag, notMod, err := devA.Client.GetMyAvatar(ctx, "")
+	if err != nil || notMod || ct != "image/png" || etag == "" || !bytes.Equal(fetched, pngBytes) {
+		t.Fatalf("GET /v1/me/avatar failed: len=%d ct=%q etag=%q notMod=%v err=%v", len(fetched), ct, etag, notMod, err)
+	}
+	_, _, _, notMod304, err := devA.Client.GetMyAvatar(ctx, etag)
+	if err != nil || !notMod304 {
+		t.Fatalf("expected 304 Not Modified on matching ETag %q, got notMod=%v err=%v", etag, notMod304, err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if bytes.Equal(readAvatarBytes(devB), pngBytes) {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !bytes.Equal(readAvatarBytes(devB), pngBytes) {
+		t.Fatalf("expected Device B to receive UserEventUserUpdated SSE and sync uploaded avatar PNG, got len=%d", len(readAvatarBytes(devB)))
+	}
+
+	// 3. Device A deletes avatar -> Device B receives SSE and clears UserAvatar
+	deletedUser, err := devA.DeleteMyAvatar(ctx)
+	if err != nil {
+		t.Fatalf("devA.DeleteMyAvatar: %v", err)
+	}
+	if deletedUser.AvatarURL != "" || len(readAvatarBytes(devA)) != 0 {
+		t.Fatalf("expected devA avatar cleared after delete")
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(readAvatarBytes(devB)) == 0 && readUserAvatarURL(devB) == "" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if len(readAvatarBytes(devB)) != 0 {
+		t.Fatalf("expected Device B UserAvatar cleared via SSE after DeleteMyAvatar")
+	}
+
+	// 4. Device A changes password -> Device A session stays alive, Device B session is revoked!
+	devB.StopRealtimeLoop()
+	chResp, err := devA.ChangePassword(ctx, "OwnerPassword123!", "NewOwnerPass456!")
+	if err != nil {
+		t.Fatalf("devA.ChangePassword: %v", err)
+	}
+	if !chResp.OK || chResp.RevokedOtherSessions < 1 {
+		t.Fatalf("expected ChangePassword OK with >=1 revoked other session, got %+v", chResp)
+	}
+	if _, err := devA.Client.Me(ctx); err != nil {
+		t.Fatalf("expected Device A session still valid after ChangePassword, got %v", err)
+	}
+	if _, err := devB.Client.Me(ctx); err == nil {
+		t.Fatalf("expected Device B session revoked after Device A ChangePassword")
+	}
+
+	// 5. Device A logs out all devices via /v1/auth/logout-all -> subsequent login with new password works, old password rejected
+	devA2 := newDesktopStateForServer(t, env.server.URL, "desktop-v47-devA2")
+	if err := devA2.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err == nil {
+		t.Fatalf("expected old password rejected after ChangePassword")
+	}
+	if err := devA2.Login(ctx, "owner@fairy.test", "NewOwnerPass456!"); err != nil {
+		t.Fatalf("expected new password login succeeded: %v", err)
+	}
+	devA.Logout(ctx, true)
+	if _, err := devA2.Client.Me(ctx); err == nil {
+		t.Fatalf("expected devA2 session revoked after devA.Logout(allDevices=true)")
 	}
 }

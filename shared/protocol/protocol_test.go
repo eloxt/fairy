@@ -268,3 +268,150 @@ func TestV16BotSectionsAndOrganizeProtocolSerialization(t *testing.T) {
 		t.Fatalf("marshal UserEventBotSectionUpdated: %v", err)
 	}
 }
+
+func TestV17PureUSDAndModelDiscoveryProtocolSerialization(t *testing.T) {
+	settings := SystemSettingsDTO{
+		MemoryBudget: MemoryBudgetConfig{
+			HotMaxTokens:    2500,
+			HotMaxCount:     100,
+			SoftBufferRatio: 0.2,
+		},
+	}
+	rawSettings, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatalf("marshal SystemSettingsDTO: %v", err)
+	}
+	var settingsMap map[string]any
+	if err := json.Unmarshal(rawSettings, &settingsMap); err != nil {
+		t.Fatalf("unmarshal SystemSettingsDTO: %v", err)
+	}
+	if _, exists := settingsMap["usd_to_cny_rate"]; exists {
+		t.Fatalf("usd_to_cny_rate must not exist in SystemSettingsDTO: %s", string(rawSettings))
+	}
+
+	usageResp := UserUsageResponse{
+		AllTime: UsagePeriodSummary{
+			Total: TokenUsageSummary{
+				RequestCount:  2,
+				InputTokens:   1000,
+				OutputTokens:  500,
+				CostUSDMicros: 21000,
+			},
+		},
+	}
+	rawUsage, err := json.Marshal(usageResp)
+	if err != nil {
+		t.Fatalf("marshal UserUsageResponse: %v", err)
+	}
+	var usageMap map[string]any
+	if err := json.Unmarshal(rawUsage, &usageMap); err != nil {
+		t.Fatalf("unmarshal UserUsageResponse: %v", err)
+	}
+	if _, exists := usageMap["usd_to_cny_rate"]; exists {
+		t.Fatalf("usd_to_cny_rate must not exist in UserUsageResponse: %s", string(rawUsage))
+	}
+	allTime := usageMap["all_time"].(map[string]any)["total"].(map[string]any)
+	if _, exists := allTime["cost_cny_micros"]; exists {
+		t.Fatalf("cost_cny_micros must not exist in TokenUsageSummary: %s", string(rawUsage))
+	}
+
+	lookupResp := LookupModelMetadataResponse{
+		Found:  true,
+		Source: "models.dev",
+		Match: &ModelCatalogLookupMatch{
+			CatalogProvider:       "anthropic",
+			CatalogModelID:        "claude-sonnet-4-20250514",
+			DisplayName:           "Claude Sonnet 4",
+			ContextWindow:         200000,
+			MaxOutputTokens:       64000,
+			PriceInputMicros:      3_000_000,
+			PriceCacheWriteMicros: 3_750_000,
+			PriceCacheReadMicros:  300_000,
+			PriceOutputMicros:     15_000_000,
+			SupportsTools:         true,
+			SupportsCaching:       true,
+		},
+	}
+	rawLookup, err := json.Marshal(lookupResp)
+	if err != nil {
+		t.Fatalf("marshal LookupModelMetadataResponse: %v", err)
+	}
+	var decodedLookup LookupModelMetadataResponse
+	if err := json.Unmarshal(rawLookup, &decodedLookup); err != nil {
+		t.Fatalf("unmarshal LookupModelMetadataResponse: %v", err)
+	}
+	if !decodedLookup.Found || decodedLookup.Match == nil || decodedLookup.Match.PriceInputMicros != 3_000_000 {
+		t.Fatalf("unexpected decoded lookup response: %+v", decodedLookup)
+	}
+}
+
+func TestV18UserAvatarChangePasswordAndUserUpdatedSerialization(t *testing.T) {
+	uNoAvatar := UserDTO{
+		ID:       "u-1",
+		Email:    "a@example.com",
+		Nickname: "Alice",
+		Role:     RoleUser,
+		Status:   UserStatusActive,
+	}
+	rawNo, err := json.Marshal(uNoAvatar)
+	if err != nil {
+		t.Fatalf("marshal UserDTO without avatar: %v", err)
+	}
+	var mNo map[string]any
+	if err := json.Unmarshal(rawNo, &mNo); err != nil {
+		t.Fatalf("unmarshal UserDTO without avatar: %v", err)
+	}
+	if _, exists := mNo["avatar_url"]; exists {
+		t.Fatalf("expected avatar_url omitted when empty: %s", string(rawNo))
+	}
+
+	uWithAvatar := uNoAvatar
+	uWithAvatar.AvatarURL = "/v1/users/u-1/avatar?v=12345"
+	rawWith, err := json.Marshal(uWithAvatar)
+	if err != nil {
+		t.Fatalf("marshal UserDTO with avatar: %v", err)
+	}
+	var decodedUser UserDTO
+	if err := json.Unmarshal(rawWith, &decodedUser); err != nil {
+		t.Fatalf("unmarshal UserDTO with avatar: %v", err)
+	}
+	if decodedUser.AvatarURL != "/v1/users/u-1/avatar?v=12345" {
+		t.Fatalf("unexpected avatar_url: %q", decodedUser.AvatarURL)
+	}
+
+	cpReq := ChangePasswordRequest{
+		CurrentPassword: "OldPassword123!",
+		NewPassword:     "NewPassword456!",
+	}
+	rawCP, err := json.Marshal(cpReq)
+	if err != nil {
+		t.Fatalf("marshal ChangePasswordRequest: %v", err)
+	}
+	var decodedCP ChangePasswordRequest
+	if err := json.Unmarshal(rawCP, &decodedCP); err != nil {
+		t.Fatalf("unmarshal ChangePasswordRequest: %v", err)
+	}
+	if decodedCP.CurrentPassword != cpReq.CurrentPassword || decodedCP.NewPassword != cpReq.NewPassword {
+		t.Fatalf("unexpected ChangePasswordRequest: %+v", decodedCP)
+	}
+
+	evt := UserEventEnvelope{
+		Event:  UserEventUserUpdated,
+		UserID: "u-1",
+		Data:   UserUpdatedEventData{User: uWithAvatar},
+	}
+	rawEvt, err := json.Marshal(evt)
+	if err != nil {
+		t.Fatalf("marshal UserEventUserUpdated: %v", err)
+	}
+	var mEvt map[string]any
+	if err := json.Unmarshal(rawEvt, &mEvt); err != nil {
+		t.Fatalf("unmarshal UserEventUserUpdated: %v", err)
+	}
+	if mEvt["event"] != string(UserEventUserUpdated) {
+		t.Fatalf("unexpected event type: %v", mEvt["event"])
+	}
+	if MaxUserAvatarBytes != 2*1024*1024 {
+		t.Fatalf("unexpected MaxUserAvatarBytes: %d", MaxUserAvatarBytes)
+	}
+}

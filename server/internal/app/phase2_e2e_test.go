@@ -42,12 +42,11 @@ func newPhase2TestEnv(t *testing.T, fp *llm.FakeProvider, fe *llm.FakeEmbedder) 
 		BootstrapAdminPassword: "OwnerPassword123!",
 		BootstrapAdminNickname: "FairyOwner",
 		AllowOrigin:            "*",
-		DefaultUSDToCNYRate:    7.2,
 	}
 	memStore := store.NewMemoryStore()
 	memBus := realtime.NewMemoryBus()
 	memCache := realtime.NewMemoryStateCache()
-	usageSvc := usage.NewService(memStore, cfg.DefaultUSDToCNYRate)
+	usageSvc := usage.NewService(memStore)
 	router := llm.NewRouter(memStore, usageSvc, nil)
 	if fp == nil {
 		fp = llm.NewFakeProvider()

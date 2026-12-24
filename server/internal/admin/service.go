@@ -11,6 +11,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/modelcatalog"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
@@ -20,14 +21,15 @@ import (
 const resetCodeTTL = 15 * time.Minute
 
 type Service struct {
-	store          store.Store
-	authSvc        *auth.Service
-	usageSvc       *usage.Service
-	bus            realtime.RealtimeBus
-	defaultCNYRate float64
-	secretKey      string
-	onUserDisabled func(context.Context, string)
-	nowFn          func() time.Time
+	store               store.Store
+	authSvc             *auth.Service
+	usageSvc            *usage.Service
+	bus                 realtime.RealtimeBus
+	catalogSvc          *modelcatalog.Service
+	discoveryHTTPClient *http.Client
+	secretKey           string
+	onUserDisabled      func(context.Context, string)
+	nowFn               func() time.Time
 }
 
 func (s *Service) SetSecretKey(secretKey string) {
@@ -38,17 +40,21 @@ func (s *Service) SetOnUserDisabled(fn func(context.Context, string)) {
 	s.onUserDisabled = fn
 }
 
-func NewService(st store.Store, authSvc *auth.Service, usageSvc *usage.Service, bus realtime.RealtimeBus, defaultCNYRate float64) *Service {
-	if defaultCNYRate <= 0 {
-		defaultCNYRate = 7.2
-	}
+func (s *Service) SetModelCatalog(cat *modelcatalog.Service) {
+	s.catalogSvc = cat
+}
+
+func (s *Service) SetDiscoveryHTTPClient(client *http.Client) {
+	s.discoveryHTTPClient = client
+}
+
+func NewService(st store.Store, authSvc *auth.Service, usageSvc *usage.Service, bus realtime.RealtimeBus) *Service {
 	return &Service{
-		store:          st,
-		authSvc:        authSvc,
-		usageSvc:       usageSvc,
-		bus:            bus,
-		defaultCNYRate: defaultCNYRate,
-		nowFn:          time.Now,
+		store:    st,
+		authSvc:  authSvc,
+		usageSvc: usageSvc,
+		bus:      bus,
+		nowFn:    time.Now,
 	}
 }
 
@@ -376,6 +382,58 @@ func (s *Service) GenerateResetCode(ctx context.Context, adminID, targetUserID s
 	}, nil
 }
 
+func normalizeChatProvider(p protocol.ModelProvider) protocol.ModelProvider {
+	switch strings.ToLower(strings.TrimSpace(string(p))) {
+	case "openai", string(protocol.ProviderOpenAICompat):
+		return protocol.ProviderOpenAICompat
+	case "anthropic":
+		return protocol.ProviderAnthropic
+	case "google", "gemini":
+		return protocol.ProviderGemini
+	default:
+		return protocol.ModelProvider(strings.TrimSpace(string(p)))
+	}
+}
+
+func (s *Service) modelToAdminDTO(m store.Model) protocol.AdminModelDTO {
+	dto := m.ToAdminDTO()
+	rawRef := strings.TrimSpace(m.APIKeyRef)
+	if rawRef == "" {
+		dto.HasAPIKey = false
+		dto.APIKeyMasked = ""
+		dto.APIKeyRef = ""
+		return dto
+	}
+	if strings.HasPrefix(rawRef, "ENV:") {
+		dto.HasAPIKey = true
+		dto.APIKeyRef = rawRef
+		dto.APIKeyMasked = rawRef
+		return dto
+	}
+	dto.HasAPIKey = true
+	dto.APIKeyRef = ""
+	if plain, err := config.DecryptSecret(s.secretKey, rawRef); err == nil && strings.TrimSpace(plain) != "" {
+		dto.APIKeyMasked = config.MaskAPIKey(plain)
+	} else {
+		dto.APIKeyMasked = "****"
+	}
+	return dto
+}
+
+func (s *Service) encryptModelAPIKey(rawKey, rawKeyRef string) (string, error) {
+	if trimmed := strings.TrimSpace(rawKey); trimmed != "" {
+		return config.EncryptSecret(s.secretKey, trimmed)
+	}
+	trimmedRef := strings.TrimSpace(rawKeyRef)
+	if trimmedRef == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(trimmedRef, "ENV:") || strings.HasPrefix(trimmedRef, "enc:v1:") {
+		return trimmedRef, nil
+	}
+	return config.EncryptSecret(s.secretKey, trimmedRef)
+}
+
 func (s *Service) ListModels(ctx context.Context) (protocol.AdminListModelsResponse, error) {
 	models, err := s.store.ListModels(ctx, false)
 	if err != nil {
@@ -386,7 +444,7 @@ func (s *Service) ListModels(ctx context.Context) (protocol.AdminListModelsRespo
 		if m.Provider == protocol.ProviderEmbedding {
 			continue
 		}
-		out = append(out, m.ToAdminDTO())
+		out = append(out, s.modelToAdminDTO(m))
 	}
 	return protocol.AdminListModelsResponse{Models: out}, nil
 }
@@ -395,7 +453,8 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 	if req.Provider == protocol.ProviderEmbedding {
 		return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "embedding models must be configured via /v1/admin/embedding-config")
 	}
-	if !req.Provider.IsChatProvider() {
+	provider := normalizeChatProvider(req.Provider)
+	if !provider.IsChatProvider() {
 		return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid chat model provider")
 	}
 	if strings.TrimSpace(req.ProviderModelID) == "" || strings.TrimSpace(req.DisplayName) == "" {
@@ -412,15 +471,41 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 	if maxOutput <= 0 {
 		maxOutput = 8192
 	}
+	encryptedKeyRef, err := s.encryptModelAPIKey(req.APIKey, req.APIKeyRef)
+	if err != nil {
+		return protocol.AdminModelDTO{}, err
+	}
+	var baseURL *string
+	if req.BaseURL != nil {
+		trimmed := strings.TrimSpace(*req.BaseURL)
+		if trimmed != "" {
+			baseURL = &trimmed
+		}
+	}
 
+	// Single active chat model invariant:
+	// - an enabled chat model becomes the sole active/default model;
+	// - if no enabled chat model exists yet, automatically promote the created chat model so the system never remains in a 0-active state.
 	var created store.Model
-	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		isEnabled := req.IsEnabled
+		if !isEnabled {
+			curDefault, err := tx.GetDefaultModel(ctx)
+			if err != nil {
+				return err
+			}
+			if curDefault == nil {
+				isEnabled = true
+			}
+		}
+		isDefault := isEnabled
+
 		var createErr error
 		created, createErr = tx.CreateModel(ctx, store.Model{
-			Provider:              req.Provider,
+			Provider:              provider,
 			ProviderModelID:       strings.TrimSpace(req.ProviderModelID),
-			BaseURL:               req.BaseURL,
-			APIKeyRef:             strings.TrimSpace(req.APIKeyRef),
+			BaseURL:               baseURL,
+			APIKeyRef:             encryptedKeyRef,
 			DisplayName:           strings.TrimSpace(req.DisplayName),
 			SupportsTools:         req.SupportsTools,
 			SupportsCaching:       req.SupportsCaching,
@@ -430,8 +515,8 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 			PriceCacheWriteMicros: req.PriceCacheWriteMicros,
 			PriceCacheReadMicros:  req.PriceCacheReadMicros,
 			PriceOutputMicros:     req.PriceOutputMicros,
-			IsDefault:             req.IsDefault,
-			IsEnabled:             req.IsEnabled,
+			IsDefault:             isDefault,
+			IsEnabled:             isEnabled,
 			SortOrder:             req.SortOrder,
 		})
 		return createErr
@@ -439,99 +524,131 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 	if err != nil {
 		return protocol.AdminModelDTO{}, err
 	}
-	return created.ToAdminDTO(), nil
+	return s.modelToAdminDTO(created), nil
 }
 
 func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.UpdateModelRequest) (protocol.AdminModelDTO, error) {
-	existing, err := s.store.GetModelByID(ctx, modelID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "model not found")
-		}
-		return protocol.AdminModelDTO{}, err
-	}
-
-	if req.Provider != nil {
-		if *req.Provider == protocol.ProviderEmbedding {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "embedding models must be configured via /v1/admin/embedding-config")
-		}
-		if !req.Provider.IsChatProvider() {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid chat model provider")
-		}
-		existing.Provider = *req.Provider
-	}
-	if req.ProviderModelID != nil {
-		if strings.TrimSpace(*req.ProviderModelID) == "" {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "provider_model_id cannot be empty")
-		}
-		existing.ProviderModelID = strings.TrimSpace(*req.ProviderModelID)
-	}
-	if req.BaseURL != nil {
-		existing.BaseURL = req.BaseURL
-	}
-	if req.APIKeyRef != nil {
-		existing.APIKeyRef = strings.TrimSpace(*req.APIKeyRef)
-	}
-	if req.DisplayName != nil {
-		if strings.TrimSpace(*req.DisplayName) == "" {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "display_name cannot be empty")
-		}
-		existing.DisplayName = strings.TrimSpace(*req.DisplayName)
-	}
-	if req.SupportsTools != nil {
-		existing.SupportsTools = *req.SupportsTools
-	}
-	if req.SupportsCaching != nil {
-		existing.SupportsCaching = *req.SupportsCaching
-	}
-	if req.ContextWindow != nil {
-		if *req.ContextWindow <= 0 {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "context_window must be positive")
-		}
-		existing.ContextWindow = *req.ContextWindow
-	}
-	if req.MaxOutputTokens != nil {
-		if *req.MaxOutputTokens <= 0 {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "max_output_tokens must be positive")
-		}
-		existing.MaxOutputTokens = *req.MaxOutputTokens
-	}
-	if req.PriceInputMicros != nil {
-		if *req.PriceInputMicros < 0 {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_input_micros must be non-negative")
-		}
-		existing.PriceInputMicros = *req.PriceInputMicros
-	}
-	if req.PriceCacheWriteMicros != nil {
-		if *req.PriceCacheWriteMicros < 0 {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_cache_write_micros must be non-negative")
-		}
-		existing.PriceCacheWriteMicros = *req.PriceCacheWriteMicros
-	}
-	if req.PriceCacheReadMicros != nil {
-		if *req.PriceCacheReadMicros < 0 {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_cache_read_micros must be non-negative")
-		}
-		existing.PriceCacheReadMicros = *req.PriceCacheReadMicros
-	}
-	if req.PriceOutputMicros != nil {
-		if *req.PriceOutputMicros < 0 {
-			return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_output_micros must be non-negative")
-		}
-		existing.PriceOutputMicros = *req.PriceOutputMicros
-	}
-	if req.IsDefault != nil {
-		existing.IsDefault = *req.IsDefault
-	}
-	if req.IsEnabled != nil {
-		existing.IsEnabled = *req.IsEnabled
-	}
-	if req.SortOrder != nil {
-		existing.SortOrder = *req.SortOrder
-	}
-
 	var updated store.Model
-	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		existing, err := tx.GetModelByID(ctx, modelID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "model not found")
+			}
+			return err
+		}
+
+		wasActive := existing.Provider.IsChatProvider() && (existing.IsEnabled || existing.IsDefault)
+
+		if req.Provider != nil {
+			if *req.Provider == protocol.ProviderEmbedding {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "embedding models must be configured via /v1/admin/embedding-config")
+			}
+			provider := normalizeChatProvider(*req.Provider)
+			if !provider.IsChatProvider() {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid chat model provider")
+			}
+			existing.Provider = provider
+		}
+		if req.ProviderModelID != nil {
+			if strings.TrimSpace(*req.ProviderModelID) == "" {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "provider_model_id cannot be empty")
+			}
+			existing.ProviderModelID = strings.TrimSpace(*req.ProviderModelID)
+		}
+		if req.BaseURL != nil {
+			trimmed := strings.TrimSpace(*req.BaseURL)
+			if trimmed == "" {
+				existing.BaseURL = nil
+			} else {
+				existing.BaseURL = &trimmed
+			}
+		}
+		if req.APIKey != nil {
+			if strings.TrimSpace(*req.APIKey) != "" {
+				enc, encErr := s.encryptModelAPIKey(*req.APIKey, "")
+				if encErr != nil {
+					return encErr
+				}
+				existing.APIKeyRef = enc
+			}
+		} else if req.APIKeyRef != nil {
+			if strings.TrimSpace(*req.APIKeyRef) != "" {
+				enc, encErr := s.encryptModelAPIKey("", *req.APIKeyRef)
+				if encErr != nil {
+					return encErr
+				}
+				existing.APIKeyRef = enc
+			}
+		}
+		if req.DisplayName != nil {
+			if strings.TrimSpace(*req.DisplayName) == "" {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "display_name cannot be empty")
+			}
+			existing.DisplayName = strings.TrimSpace(*req.DisplayName)
+		}
+		if req.SupportsTools != nil {
+			existing.SupportsTools = *req.SupportsTools
+		}
+		if req.SupportsCaching != nil {
+			existing.SupportsCaching = *req.SupportsCaching
+		}
+		if req.ContextWindow != nil {
+			if *req.ContextWindow <= 0 {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "context_window must be positive")
+			}
+			existing.ContextWindow = *req.ContextWindow
+		}
+		if req.MaxOutputTokens != nil {
+			if *req.MaxOutputTokens <= 0 {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "max_output_tokens must be positive")
+			}
+			existing.MaxOutputTokens = *req.MaxOutputTokens
+		}
+		if req.PriceInputMicros != nil {
+			if *req.PriceInputMicros < 0 {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_input_micros must be non-negative")
+			}
+			existing.PriceInputMicros = *req.PriceInputMicros
+		}
+		if req.PriceCacheWriteMicros != nil {
+			if *req.PriceCacheWriteMicros < 0 {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_cache_write_micros must be non-negative")
+			}
+			existing.PriceCacheWriteMicros = *req.PriceCacheWriteMicros
+		}
+		if req.PriceCacheReadMicros != nil {
+			if *req.PriceCacheReadMicros < 0 {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_cache_read_micros must be non-negative")
+			}
+			existing.PriceCacheReadMicros = *req.PriceCacheReadMicros
+		}
+		if req.PriceOutputMicros != nil {
+			if *req.PriceOutputMicros < 0 {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_output_micros must be non-negative")
+			}
+			existing.PriceOutputMicros = *req.PriceOutputMicros
+		}
+
+		// Guard against directly disabling or un-defaulting the sole active chat model.
+		if wasActive {
+			if req.IsEnabled != nil && !*req.IsEnabled {
+				return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "请先启用其他对话模型后再切换，系统需始终保留 1 个启用中的主对话模型")
+			}
+			if req.IsDefault != nil && !*req.IsDefault && (req.IsEnabled == nil || *req.IsEnabled) {
+				return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "请先启用其他对话模型后再切换，系统需始终保留 1 个启用中的主对话模型")
+			}
+		}
+
+		if (req.IsEnabled != nil && *req.IsEnabled) || (req.IsDefault != nil && *req.IsDefault && (req.IsEnabled == nil || *req.IsEnabled)) {
+			existing.IsEnabled = true
+			existing.IsDefault = true
+		}
+
+		if req.SortOrder != nil {
+			existing.SortOrder = *req.SortOrder
+		}
+
 		var upErr error
 		updated, upErr = tx.UpdateModel(ctx, existing)
 		return upErr
@@ -539,17 +656,102 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 	if err != nil {
 		return protocol.AdminModelDTO{}, err
 	}
-	return updated.ToAdminDTO(), nil
+	return s.modelToAdminDTO(updated), nil
+}
+
+// ActivateModel atomically switches the sole active main chat model and syncs default_chat_model_id.
+func (s *Service) ActivateModel(ctx context.Context, modelID string) (protocol.ActivateModelResponse, error) {
+	var (
+		activated store.Model
+		allModels []store.Model
+	)
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		existing, err := tx.GetModelByID(ctx, modelID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "model not found")
+			}
+			return err
+		}
+		if !existing.Provider.IsChatProvider() {
+			return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only chat models can be activated as the main chat model")
+		}
+		activated, err = tx.ActivateModel(ctx, modelID)
+		if err != nil {
+			return err
+		}
+		allModels, err = tx.ListModels(ctx, false)
+		return err
+	})
+	if err != nil {
+		return protocol.ActivateModelResponse{}, err
+	}
+
+	dtos := make([]protocol.AdminModelDTO, 0, len(allModels))
+	for _, m := range allModels {
+		if m.Provider == protocol.ProviderEmbedding {
+			continue
+		}
+		dtos = append(dtos, s.modelToAdminDTO(m))
+	}
+	return protocol.ActivateModelResponse{
+		Model:  s.modelToAdminDTO(activated),
+		Models: dtos,
+	}, nil
 }
 
 func (s *Service) DeleteModel(ctx context.Context, modelID string) error {
-	if err := s.store.DeleteModel(ctx, modelID); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "model not found")
+	return s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		existing, err := tx.GetModelByID(ctx, modelID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "model not found")
+			}
+			return err
 		}
-		return err
+		if existing.Provider.IsChatProvider() && (existing.IsEnabled || existing.IsDefault) {
+			return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "无法删除当前正在使用的主对话模型，请先启用其他模型后再删除")
+		}
+
+		settings, err := tx.ListSettings(ctx)
+		if err != nil {
+			return err
+		}
+		for _, key := range []string{"extract_model_id", "memory_extract_model", "context_compact_model_id", "context_compact_model"} {
+			if rec, ok := settings[key]; ok {
+				var refID string
+				if json.Unmarshal(rec.ValueJSON, &refID) == nil && strings.TrimSpace(refID) == modelID {
+					return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该模型正被记忆提取/上下文压缩使用，请先在模型页调整后再删除")
+				}
+			}
+		}
+
+		if err := tx.DeleteModel(ctx, modelID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "model not found")
+			}
+			return err
+		}
+		return nil
+	})
+}
+
+func (s *Service) LookupModelMetadata(ctx context.Context, req protocol.LookupModelMetadataRequest) (protocol.LookupModelMetadataResponse, error) {
+	var provider protocol.ModelProvider
+	if strings.TrimSpace(string(req.Provider)) != "" {
+		provider = normalizeChatProvider(req.Provider)
+		if !provider.IsChatProvider() {
+			return protocol.LookupModelMetadataResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid chat model provider")
+		}
 	}
-	return nil
+	if s.catalogSvc == nil {
+		return protocol.LookupModelMetadataResponse{
+			Found:   false,
+			Source:  "unavailable",
+			Message: "元数据查询服务未初始化，请手动填写模型参数",
+		}, nil
+	}
+	return s.catalogSvc.Lookup(ctx, provider, req.ModelID), nil
 }
 
 func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSettingsDTO, error) {
@@ -558,7 +760,6 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 		return protocol.SystemSettingsDTO{}, err
 	}
 	dto := protocol.SystemSettingsDTO{
-		USDToCNYRate: s.defaultCNYRate,
 		MemoryBudget: protocol.MemoryBudgetConfig{
 			HotMaxTokens:    2500,
 			HotMaxCount:     100,
@@ -576,10 +777,13 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 		}
 	}
 
-	if rec, ok := all["usd_to_cny_rate"]; ok {
-		var rate float64
-		if json.Unmarshal(rec.ValueJSON, &rate) == nil && rate > 0 {
-			dto.USDToCNYRate = rate
+	if def, err := s.store.GetDefaultModel(ctx); err == nil && def != nil && def.ID != "" {
+		id := def.ID
+		dto.DefaultChatModelID = &id
+	} else if rec, ok := all["default_chat_model_id"]; ok {
+		var mid string
+		if json.Unmarshal(rec.ValueJSON, &mid) == nil && strings.TrimSpace(mid) != "" {
+			dto.DefaultChatModelID = &mid
 		}
 		trackTime(rec.UpdatedAt)
 	}
@@ -616,46 +820,38 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 }
 
 func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateSystemSettingsRequest) (protocol.SystemSettingsDTO, error) {
-	if req.USDToCNYRate != nil && *req.USDToCNYRate <= 0 {
-		return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "usd_to_cny_rate must be positive")
-	}
 	if req.MemoryBudget != nil {
 		if req.MemoryBudget.HotMaxTokens <= 0 || req.MemoryBudget.HotMaxCount <= 0 || req.MemoryBudget.SoftBufferRatio < 0 {
 			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid memory_budget configuration")
 		}
 	}
-	if req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) != "" {
-		m, err := s.store.GetModelByID(ctx, strings.TrimSpace(*req.ExtractModelID))
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "extract_model_id not found")
-			}
-			return protocol.SystemSettingsDTO{}, err
-		}
-		if !m.Provider.IsChatProvider() {
-			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "extract_model_id must be a chat model")
-		}
-	}
-	if req.ContextCompactModelID != nil && strings.TrimSpace(*req.ContextCompactModelID) != "" {
-		m, err := s.store.GetModelByID(ctx, strings.TrimSpace(*req.ContextCompactModelID))
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "context_compact_model_id not found")
-			}
-			return protocol.SystemSettingsDTO{}, err
-		}
-		if !m.Provider.IsChatProvider() {
-			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "context_compact_model_id must be a chat model")
-		}
-	}
 
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-		if req.USDToCNYRate != nil {
-			raw, _ := json.Marshal(*req.USDToCNYRate)
-			if _, err := tx.SetSetting(ctx, "usd_to_cny_rate", raw); err != nil {
+		if req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) != "" {
+			m, err := tx.GetModelByID(ctx, strings.TrimSpace(*req.ExtractModelID))
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "extract_model_id not found")
+				}
 				return err
 			}
+			if !m.Provider.IsChatProvider() {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "extract_model_id must be a chat model")
+			}
 		}
+		if req.ContextCompactModelID != nil && strings.TrimSpace(*req.ContextCompactModelID) != "" {
+			m, err := tx.GetModelByID(ctx, strings.TrimSpace(*req.ContextCompactModelID))
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "context_compact_model_id not found")
+				}
+				return err
+			}
+			if !m.Provider.IsChatProvider() {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "context_compact_model_id must be a chat model")
+			}
+		}
+
 		if req.ExtractModelID != nil {
 			raw, _ := json.Marshal(strings.TrimSpace(*req.ExtractModelID))
 			if _, err := tx.SetSetting(ctx, "extract_model_id", raw); err != nil {

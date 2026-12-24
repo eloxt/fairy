@@ -59,6 +59,13 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 	if !ok {
 		return nil, fmt.Errorf("unsupported LLM provider %q", req.Model.Provider)
 	}
+	if strings.HasPrefix(strings.TrimSpace(req.Model.APIKeyRef), "enc:v1:") {
+		plainKey, err := config.DecryptSecret(r.secretKey, strings.TrimSpace(req.Model.APIKeyRef))
+		if err != nil {
+			return nil, fmt.Errorf("decrypt model api key: %w", err)
+		}
+		req.Model.APIKeyRef = plainKey
+	}
 	return p.Stream(ctx, req)
 }
 

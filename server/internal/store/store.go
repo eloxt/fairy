@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/eloxt/fairy/shared/protocol"
@@ -16,34 +17,52 @@ var (
 )
 
 type User struct {
-	ID           string
-	Email        string
-	PasswordHash string
-	Nickname     string
-	SignupNote   string
-	Role         protocol.UserRole
-	Status       protocol.UserStatus
-	TokenVersion int
-	ReviewedBy   *string
-	ReviewedAt   *time.Time
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID              string
+	Email           string
+	PasswordHash    string
+	Nickname        string
+	SignupNote      string
+	Role            protocol.UserRole
+	Status          protocol.UserStatus
+	TokenVersion    int
+	AvatarUpdatedAt *time.Time
+	ReviewedBy      *string
+	ReviewedAt      *time.Time
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 func (u User) ToDTO() protocol.UserDTO {
-	return protocol.UserDTO{
-		ID:           u.ID,
-		Email:        u.Email,
-		Nickname:     u.Nickname,
-		SignupNote:   u.SignupNote,
-		Role:         u.Role,
-		Status:       u.Status,
-		TokenVersion: u.TokenVersion,
-		ReviewedBy:   u.ReviewedBy,
-		ReviewedAt:   u.ReviewedAt,
-		CreatedAt:    u.CreatedAt,
-		UpdatedAt:    u.UpdatedAt,
+	var avatarURL string
+	var avatarUpdatedAt *time.Time
+	if u.AvatarUpdatedAt != nil && !u.AvatarUpdatedAt.IsZero() {
+		t := u.AvatarUpdatedAt.UTC()
+		avatarUpdatedAt = &t
+		avatarURL = fmt.Sprintf("/v1/users/%s/avatar?v=%d", u.ID, t.UnixNano())
 	}
+	return protocol.UserDTO{
+		ID:              u.ID,
+		Email:           u.Email,
+		Nickname:        u.Nickname,
+		SignupNote:      u.SignupNote,
+		Role:            u.Role,
+		Status:          u.Status,
+		TokenVersion:    u.TokenVersion,
+		AvatarURL:       avatarURL,
+		AvatarUpdatedAt: avatarUpdatedAt,
+		ReviewedBy:      u.ReviewedBy,
+		ReviewedAt:      u.ReviewedAt,
+		CreatedAt:       u.CreatedAt,
+		UpdatedAt:       u.UpdatedAt,
+	}
+}
+
+type UserAvatar struct {
+	UserID      string
+	ContentType string
+	Data        []byte
+	ETag        string
+	UpdatedAt   time.Time
 }
 
 type UserSession struct {
@@ -113,11 +132,20 @@ func (m Model) ToDTO() protocol.ModelDTO {
 }
 
 func (m Model) ToAdminDTO() protocol.AdminModelDTO {
-	return protocol.AdminModelDTO{
-		ModelDTO:  m.ToDTO(),
-		BaseURL:   m.BaseURL,
-		APIKeyRef: m.APIKeyRef,
+	dto := protocol.AdminModelDTO{
+		ModelDTO: m.ToDTO(),
+		BaseURL:  m.BaseURL,
 	}
+	if m.APIKeyRef != "" {
+		dto.HasAPIKey = true
+		if len(m.APIKeyRef) >= 4 && m.APIKeyRef[:4] == "ENV:" {
+			dto.APIKeyRef = m.APIKeyRef
+			dto.APIKeyMasked = m.APIKeyRef
+		} else {
+			dto.APIKeyMasked = "****"
+		}
+	}
+	return dto
 }
 
 type SettingRecord struct {
@@ -254,14 +282,22 @@ type Store interface {
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	ListUsers(ctx context.Context, statusFilter string) ([]User, error)
 	UpdateUserStatus(ctx context.Context, userID string, status protocol.UserStatus, reviewedBy *string, reviewedAt *time.Time, bumpTokenVersion bool) (User, error)
+	UpdateUserPassword(ctx context.Context, userID, passwordHash string) (User, error)
 	UpdateUserPasswordAndBumpTokenVersion(ctx context.Context, userID, passwordHash string) (User, error)
 	BumpUserTokenVersion(ctx context.Context, userID string) (User, error)
+	UpsertUserAvatar(ctx context.Context, avatar UserAvatar) (User, UserAvatar, error)
+	GetUserAvatar(ctx context.Context, userID string) (UserAvatar, error)
+	DeleteUserAvatar(ctx context.Context, userID string) (User, error)
 
 	// Sessions
+	AcquireUserAuthLock(ctx context.Context, userID string) error
 	CreateSession(ctx context.Context, s UserSession) (UserSession, error)
+	GetSessionByID(ctx context.Context, sessionID string) (UserSession, error)
 	GetSessionByRefreshHash(ctx context.Context, refreshTokenHash string) (UserSession, error)
+	ConsumeSessionForRefresh(ctx context.Context, refreshTokenHash string, now time.Time) (UserSession, error)
 	RevokeSessionByID(ctx context.Context, sessionID string) error
 	RevokeSessionByRefreshHash(ctx context.Context, refreshTokenHash string) error
+	RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID string) (int, error)
 	RevokeAllUserSessions(ctx context.Context, userID string) error
 
 	// Password reset codes
@@ -274,6 +310,7 @@ type Store interface {
 	GetDefaultModel(ctx context.Context) (*Model, error)
 	ListModels(ctx context.Context, enabledOnly bool) ([]Model, error)
 	UpdateModel(ctx context.Context, m Model) (Model, error)
+	ActivateModel(ctx context.Context, id string) (Model, error)
 	DeleteModel(ctx context.Context, id string) error
 
 	// System settings

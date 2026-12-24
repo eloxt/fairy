@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -11,12 +13,14 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
+var pwdSuccessDismissDelay = 1500 * time.Millisecond
+
 func renderSettingsView(sh *ShellUI) {
 	ctx := ui.Current()
 	isMac := sh.IsMacOS()
 
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		// Left 208px V4.1 Gray Settings Navigation Rail (hides Bot list)
+		// Left 208px Gray Settings Navigation Rail (V4.7: 4 items — 账号 / 通用 / 全局画像 / 用量)
 		ui.Column().Style(
 			s.Width(208),
 			s.NoShrink(true),
@@ -48,9 +52,11 @@ func renderSettingsView(sh *ShellUI) {
 			})
 
 			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 10), s.Gap(3)).Children(func() {
-
 				ui.Dynamic(func() {
 					active := sh.SettingsTab.Get()
+					renderNavSidebarItem(sh, "账号", active == SettingsTabAccount, 0, func() {
+						sh.SettingsTab.Set(SettingsTabAccount)
+					})
 					renderNavSidebarItem(sh, "通用", active == SettingsTabGeneral, 0, func() {
 						sh.SettingsTab.Set(SettingsTabGeneral)
 					})
@@ -66,19 +72,21 @@ func renderSettingsView(sh *ShellUI) {
 			})
 		})
 
-		// Right Flush Content Surface
+		// Right Pure Opaque Content Surface (Centered 720px Inset Grouped Canvas)
 		renderMainSurface(sh, func() {
 			ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-				ui.Box().Style(s.Width(s.Fill), s.Padding(26, 34)).Children(func() {
-					ui.Box().Style(s.Width(s.Fill), s.MaxWidth(640)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(28, 36, 48, 36)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.MaxWidth(720), s.AlignSelf(s.Center)).Children(func() {
 						ui.Dynamic(func() {
 							switch sh.SettingsTab.Get() {
+							case SettingsTabGeneral:
+								renderPersonalPrefsTab(sh)
 							case SettingsTabProfile:
 								renderGlobalMemoryTab(sh)
 							case SettingsTabUsage:
 								renderPersonalUsageTab(sh)
 							default:
-								renderPersonalPrefsTab(sh)
+								renderAccountTab(sh)
 							}
 						})
 					})
@@ -110,18 +118,489 @@ func appearanceIndexToMode(idx int) string {
 	}
 }
 
+func userAvatarInitial(nickname, email string) string {
+	src := strings.TrimSpace(nickname)
+	if src == "" {
+		src = strings.TrimSpace(email)
+	}
+	if src == "" {
+		return "U"
+	}
+	r, _ := utf8.DecodeRuneInString(src)
+	return strings.ToUpper(string(r))
+}
+
+// renderAccountTab implements V4.7 "设置 → 账号" using macOS Inset Grouped primitives:
+//  1. 个人资料 (64px circular avatar preview + upload/replace/remove synced live with sidebar)
+//  2. 登录安全 (修改密码… -> 360px modal with validation & automatic secret clearing on open/close)
+//  3. 设备会话 (退出当前设备 + 退出全部设备 secondary confirmation)
+func renderAccountTab(sh *ShellUI) {
+	ctx := ui.Current()
+	avatarBusy := ui.NewSignal(false)
+	statusMsg := ui.NewSignal("")
+	errMsg := ui.NewSignal("")
+
+	changePwdOpen := ui.NewSignal(false)
+	curPwd := ui.NewSignal("")
+	newPwd := ui.NewSignal("")
+	confirmPwd := ui.NewSignal("")
+	pwdSaving := ui.NewSignal(false)
+	pwdErr := ui.NewSignal("")
+	var curPwdEl ui.Element
+
+	logoutCurrentConfirm := ui.NewSignal(false)
+	logoutAllConfirm := ui.NewSignal(false)
+	var pwdModalGen uint64
+	var avatarOpGen uint64
+	var statusMsgGen uint64
+	var statusDismissTimer *time.Timer
+
+	clearTransientStatusTimer := func() {
+		if statusDismissTimer != nil {
+			statusDismissTimer.Stop()
+			statusDismissTimer = nil
+		}
+	}
+	setTransientStatus := func(msg string, autoDismiss time.Duration) {
+		statusMsgGen++
+		gen := statusMsgGen
+		clearTransientStatusTimer()
+		statusMsg.Set(msg)
+		if msg != "" && autoDismiss > 0 {
+			statusDismissTimer = time.AfterFunc(autoDismiss, func() {
+				sh.App.RunOnUI(func() {
+					if statusMsgGen == gen {
+						statusMsg.Set("")
+						statusDismissTimer = nil
+					}
+				})
+			})
+		}
+	}
+	ui.OnCleanup(func() {
+		avatarOpGen++
+		pwdModalGen++
+		statusMsgGen++
+		clearTransientStatusTimer()
+	})
+
+	currentAccountID := func() string {
+		if u := sh.App.CurrentUser.Peek(); u != nil {
+			return u.ID
+		}
+		return ""
+	}
+
+	clearPwdForm := func() {
+		curPwd.Set("")
+		newPwd.Set("")
+		confirmPwd.Set("")
+		pwdErr.Set("")
+		pwdSaving.Set(false)
+	}
+
+	// Always invalidate in-flight submissions and clear password inputs whenever the Change Password dialog opens or closes.
+	pwdOpenInit := false
+	ui.Watch(changePwdOpen.Get, func(open, prev bool) {
+		if !pwdOpenInit {
+			pwdOpenInit = true
+			return
+		}
+		if open != prev {
+			pwdModalGen++
+			clearPwdForm()
+			if open && ctx != nil {
+				ctx.Post(func() {
+					if curPwdEl.Valid() {
+						curPwdEl.Focus()
+					}
+				})
+			}
+		}
+	})
+
+	handlePickAndUploadAvatar := func() {
+		if avatarBusy.Peek() {
+			return
+		}
+		picker := sh.PickAvatarFile
+		if picker == nil {
+			picker = defaultPickAvatarFile
+		}
+		avatarOpGen++
+		gen := avatarOpGen
+		startUID := currentAccountID()
+		errMsg.Set("")
+		setTransientStatus("", 0)
+		avatarBusy.Set(true)
+		go func() {
+			path, pickErr := picker()
+			if pickErr != nil {
+				sh.App.RunOnUI(func() {
+					if avatarOpGen != gen || currentAccountID() != startUID {
+						return
+					}
+					avatarBusy.Set(false)
+					errMsg.Set("选择图片失败：" + friendlyAuthError(pickErr.Error()))
+				})
+				return
+			}
+			if strings.TrimSpace(path) == "" {
+				sh.App.RunOnUI(func() {
+					if avatarOpGen != gen || currentAccountID() != startUID {
+						return
+					}
+					avatarBusy.Set(false)
+				})
+				return
+			}
+			data, readErr := readAndValidateAvatarFile(path)
+			if readErr != nil {
+				sh.App.RunOnUI(func() {
+					if avatarOpGen != gen || currentAccountID() != startUID {
+						return
+					}
+					avatarBusy.Set(false)
+					errMsg.Set(readErr.Error())
+				})
+				return
+			}
+			_, upErr := sh.App.UploadMyAvatar(context.Background(), data)
+			sh.App.RunOnUI(func() {
+				if avatarOpGen != gen || currentAccountID() != startUID {
+					return
+				}
+				avatarBusy.Set(false)
+				if upErr != nil {
+					errMsg.Set(friendlyAuthError(upErr.Error()))
+					return
+				}
+				setTransientStatus("头像已更新", 0)
+			})
+		}()
+	}
+
+	handleRemoveAvatar := func() {
+		if avatarBusy.Peek() {
+			return
+		}
+		avatarOpGen++
+		gen := avatarOpGen
+		startUID := currentAccountID()
+		errMsg.Set("")
+		setTransientStatus("", 0)
+		avatarBusy.Set(true)
+		go func() {
+			_, delErr := sh.App.DeleteMyAvatar(context.Background())
+			sh.App.RunOnUI(func() {
+				if avatarOpGen != gen || currentAccountID() != startUID {
+					return
+				}
+				avatarBusy.Set(false)
+				if delErr != nil {
+					errMsg.Set(friendlyAuthError(delErr.Error()))
+					return
+				}
+				setTransientStatus("已移除头像", 0)
+			})
+		}()
+	}
+
+	submitChangePwd := func() {
+		if pwdSaving.Peek() {
+			return
+		}
+		cur := curPwd.Peek()
+		next := newPwd.Peek()
+		conf := confirmPwd.Peek()
+		if cur == "" {
+			pwdErr.Set("请输入当前密码")
+			return
+		}
+		if len(next) < 8 {
+			pwdErr.Set("新密码长度至少 8 位")
+			return
+		}
+		if len(next) > 128 {
+			pwdErr.Set("新密码长度不能超过 128 位")
+			return
+		}
+		if next != conf {
+			pwdErr.Set("两次输入的新密码不一致")
+			return
+		}
+		pwdModalGen++
+		gen := pwdModalGen
+		startUID := currentAccountID()
+		pwdErr.Set("")
+		pwdSaving.Set(true)
+		go func() {
+			_, err := sh.App.ChangePassword(context.Background(), cur, next)
+			sh.App.RunOnUI(func() {
+				if pwdModalGen != gen || currentAccountID() != startUID {
+					return
+				}
+				pwdSaving.Set(false)
+				if err != nil {
+					pwdErr.Set(friendlyAuthError(err.Error()))
+					return
+				}
+				clearPwdForm()
+				changePwdOpen.Set(false)
+				errMsg.Set("")
+				setTransientStatus("密码已更新", pwdSuccessDismissDelay)
+			})
+		}()
+	}
+
+	resetOverlays := func() {
+		avatarOpGen++
+		pwdModalGen++
+		statusMsgGen++
+		clearTransientStatusTimer()
+		avatarBusy.Set(false)
+		clearPwdForm()
+		changePwdOpen.Set(false)
+		logoutCurrentConfirm.Set(false)
+		logoutAllConfirm.Set(false)
+		sh.ActiveRoute.Set(RouteChat)
+		sh.PaletteState.Open.Set(false)
+		sh.NewBotDialogOpen.Set(false)
+		sh.ChatSearchOpen.Set(false)
+	}
+
+	hasCustomAvatar := ui.NewMemo(func() bool {
+		if u := sh.App.CurrentUser.Get(); u != nil && strings.TrimSpace(u.AvatarURL) != "" {
+			return true
+		}
+		return len(sh.App.UserAvatar.Get().Data) > 0
+	})
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
+		ui.Text("账号").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+
+		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
+		})
+		ui.Show(func() bool { return statusMsg.Get() != "" }, func() {
+			flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), statusMsg)
+		})
+
+		// Section 1: 个人资料 (64px circular avatar + upload/replace/remove)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("个人资料", nil)
+			insetGroup(func() {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(16),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(14),
+				).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(14), s.Grow(1), s.MinWidth(0)).Children(func() {
+						renderUserAvatarCircle(sh, 64, 24, "用户头像预览")
+						ui.Dynamic(func() {
+							u := sh.App.CurrentUser.Get()
+							nick := "未登录"
+							email := ""
+							role := protocol.RoleUser
+							if u != nil {
+								if strings.TrimSpace(u.Nickname) != "" {
+									nick = u.Nickname
+								}
+								email = u.Email
+								role = u.Role
+							}
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ui.Text(nick).Style(
+										s.FontSize(15),
+										s.FontWeight(s.Semibold),
+										s.TextColor(s.Palette.Text),
+										s.SingleLine(true),
+									)
+									if u != nil {
+										statusPill(roleLabel(role), s.Palette.TextMuted, subtleFillColor())
+									}
+								})
+								if email != "" {
+									ui.Text(email).Style(
+										s.FontSize(12.5),
+										s.TextColor(s.Palette.TextMuted),
+										s.SingleLine(true),
+									)
+								}
+							})
+						})
+					})
+
+					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+						ui.ButtonBase().
+							Label(func() string {
+								if avatarBusy.Get() {
+									return "上传中…"
+								}
+								if hasCustomAvatar.Get() {
+									return "更换头像"
+								}
+								return "上传头像"
+							}).
+							Disabled(avatarBusy).
+							Style(
+								s.Padding(6, 13),
+								s.Radius(sh.ControlRadius()),
+								s.Background(elevatedSurfaceColor()),
+								s.BorderWidth(1),
+								s.BorderColor(btnBorderColor()),
+								s.Hover(s.Background(hoverSurfaceColor())),
+								s.Pressed(s.Scale(0.96)),
+								s.Disabled(s.Opacity(0.45)),
+								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+							).
+							OnClick(handlePickAndUploadAvatar).
+							Children(func() {
+								ui.Text(func() string {
+									if avatarBusy.Get() {
+										return "上传中…"
+									}
+									if hasCustomAvatar.Get() {
+										return "更换头像"
+									}
+									return "上传头像"
+								}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+							})
+
+						ui.Show(hasCustomAvatar, func() {
+							ui.ButtonBase().
+								Label("移除头像").
+								Disabled(avatarBusy).
+								Style(
+									s.Padding(5, 9),
+									s.Radius(7),
+									s.Hover(s.Background(hoverSurfaceColor())),
+									s.Pressed(s.Scale(0.95)),
+									s.Disabled(s.Opacity(0.45)),
+									ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+								).
+								OnClick(handleRemoveAvatar).
+								Children(func() {
+									ui.Text("移除头像").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+								})
+						})
+					})
+				})
+			})
+		})
+
+		// Section 2: 登录安全 (0 internal dividers)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("登录安全", nil)
+			insetGroup(func() {
+				insetRow("登录密码", "", false, func() {
+					ghostActionBtn(sh, "修改密码…", func() {
+						clearPwdForm()
+						changePwdOpen.Set(true)
+					})
+				})
+			})
+		})
+
+		// Section 3: 设备会话 (2 rows separated by indented subtle hairline)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("设备会话", nil)
+			insetGroup(func() {
+				insetRow("退出当前设备", "", true, func() {
+					ghostActionBtn(sh, "退出登录", func() {
+						logoutCurrentConfirm.Set(true)
+					})
+				})
+				insetGroupDivider()
+				insetRow("退出全部设备", "使其他设备上的登录立即失效", true, func() {
+					dangerSoftBtn(sh, "全部退出", func() {
+						logoutAllConfirm.Set(true)
+					})
+				})
+			})
+		})
+	})
+
+	// 360px Centered Change Password Modal (Escape / Cancel / Save all wipe password inputs!)
+	ui.Dialog(changePwdOpen, func(panel ui.Element) {
+		panel.Label("修改登录密码弹窗").Style(modalPanelStyle(360, 420))
+		ui.Text("修改登录密码").Style(s.FontSize(15.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+
+		ui.Show(func() bool { return pwdErr.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pwdErr)
+		})
+
+		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+			curPwdEl = ui.TextInput(curPwd).Password(true).Placeholder("当前密码").Label("当前密码").Style(authInputStyle())
+			ui.TextInput(newPwd).Password(true).Placeholder("新密码（至少 8 位）").Label("新密码").Style(authInputStyle())
+			ui.TextInput(confirmPwd).Password(true).Placeholder("确认新密码").OnSubmit(submitChangePwd).Label("确认新密码").Style(authInputStyle())
+		})
+
+		dialogFooter(sh,
+			func() {
+				ghostActionBtn(sh, "取消", func() {
+					clearPwdForm()
+					changePwdOpen.Set(false)
+				})
+			},
+			func() {
+				primaryActionBtn(sh, "保存", pwdSaving, submitChangePwd)
+			},
+		)
+	})
+
+	// Light confirmation modal for Logout Current Device
+	platformAlertDialog(
+		sh,
+		logoutCurrentConfirm,
+		"退出当前设备？",
+		"退出后将清除本机登录状态与本地缓存，需重新登录。",
+		ui.AlertButton{Label: "取消"},
+		ui.AlertButton{
+			Label:       "退出登录",
+			Destructive: true,
+			OnClick: func() {
+				resetOverlays()
+				go sh.App.Logout(context.Background(), false)
+			},
+		},
+	)
+
+	// Secondary confirmation modal for Logout All Devices
+	platformAlertDialog(
+		sh,
+		logoutAllConfirm,
+		"退出全部设备？",
+		"将退出当前设备及其他全部已登录设备，所有设备需重新登录。",
+		ui.AlertButton{Label: "取消"},
+		ui.AlertButton{
+			Label:       "全部退出",
+			Destructive: true,
+			OnClick: func() {
+				resetOverlays()
+				go sh.App.Logout(context.Background(), true)
+			},
+		},
+	)
+}
+
+// renderPersonalPrefsTab implements the V4.7 slimmed-down "设置 → 通用" page:
+// ONLY 2 clean Inset Groups ("外观与更新" and "快捷键" with global Fairy hotkey).
+// Server URL and "切换左栏图标模式" shortcut row are permanently removed.
 func renderPersonalPrefsTab(sh *ShellUI) {
 	appearanceIdx := ui.NewSignal(appearanceModeToIndex(sh.App.Appearance.Peek()))
-	serverInput := ui.NewSignal(sh.App.ServerURL.Peek())
 	autoUpdate := ui.NewSignal(sh.App.AutoUpdate.Peek())
+	defaultShortcut := ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyF}
 	initialKey, err := ui.ParseKeyShortcut(sh.App.GlobalShortcut.Peek())
 	if err != nil || initialKey.IsZero() {
-		initialKey = ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyF}
+		initialKey = defaultShortcut
 	}
 	shortcutSig := ui.NewSignal(initialKey)
 	statusMsg := ui.NewSignal("")
 	errMsg := ui.NewSignal("")
-	logoutAllConfirm := ui.NewSignal(false)
 
 	// Persist Appearance immediately when Segmented changes (skip initial mount callback)
 	appearanceInit := false
@@ -145,129 +624,83 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		if on == prev {
 			return
 		}
-		_ = sh.App.UpdatePrefs(sh.App.ServerURL.Peek(), sh.App.GlobalShortcut.Peek(), on)
+		_ = sh.App.UpdateGeneralPrefs(sh.App.GlobalShortcut.Peek(), on)
 		if sh.OnAutoUpdateSet != nil {
 			sh.OnAutoUpdateSet(on)
 		}
 	})
-
-	ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
-		ui.Text("通用").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.MarginBottom(16))
-
-		// Flat Hairline Key-Value Settings Rows (ZERO cards, ZERO helper subtexts!)
-		kvRow("外观", func() {
-			ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观模式").Style(s.Width(210))
-		})
-
-		kvRow("自动更新", func() {
-			textLinkBtn("检查更新", s.Palette.Accent, func() {
-				if sh.OnCheckUpdates != nil {
-					sh.OnCheckUpdates()
-				} else {
-					statusMsg.Set("当前为开发构建，未配置在线更新签名源")
-				}
-			})
-			ui.Switch(autoUpdate, "").Label("自动更新")
-		})
-
-		kvRow("服务器地址", func() {
-			ui.TextInput(serverInput).Label("服务器地址").Placeholder("https://fairy.example.com").Style(s.Width(260))
-		})
-
-		kvRow("全局快捷键", func() {
-			ui.ShortcutRecorder(shortcutSig).Label("全局快捷键")
-		})
-
-		kvRow("切换左栏图标模式", func() {
-			ui.Box().Style(
-				s.Padding(4, 10),
-				s.Radius(8),
-				s.Background(sidebarSurfaceColor()),
-				s.BorderWidth(1),
-				s.BorderColor(s.Palette.Border),
-			).Children(func() {
-				ui.Text(sh.ShortcutLabel("⌘\\", "Ctrl+\\")).Style(
-					s.FontSize(12),
-					s.FontWeight(s.Medium),
-					s.TextColor(s.Palette.TextMuted),
-					tnumAttr(),
-				)
-			})
-		})
-
-		// Save row
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(16, 0)).Children(func() {
-			ui.Dynamic(func() {
-				if em := errMsg.Get(); em != "" {
-					ui.Text(em).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
-					return
-				}
-				if sm := statusMsg.Get(); sm != "" {
-					ui.Text(sm).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
-					return
-				}
-				ui.Box()
-			})
-			primaryActionBtn(sh, "保存偏好", nil, func() {
-				errMsg.Set("")
-				statusMsg.Set("")
-				acc := shortcutSig.Peek().Accelerator()
-				if acc == "" {
-					acc = "CommandOrControl+Shift+F"
-				}
-				if err := sh.App.UpdatePrefs(strings.TrimSpace(serverInput.Peek()), acc, autoUpdate.Peek()); err != nil {
-					errMsg.Set("保存失败：" + err.Error())
-					return
-				}
-				if sh.OnShortcutChanged != nil {
-					if err := sh.OnShortcutChanged(acc); err != nil {
-						errMsg.Set("已保存偏好，但快捷键注册失败：" + err.Error())
-						return
-					}
-				}
-				statusMsg.Set("已保存")
-			})
-		})
-
-		hairlineDivider()
-
-		resetOverlays := func() {
-			sh.ActiveRoute.Set(RouteChat)
-			sh.PaletteState.Open.Set(false)
-			sh.NewBotDialogOpen.Set(false)
-			sh.ChatSearchOpen.Set(false)
+	// Persist Global Hotkey immediately when recorded or reset (skip initial mount callback)
+	shortcutInit := false
+	ui.Watch(shortcutSig.Get, func(ks, prev ui.KeyShortcut) {
+		if !shortcutInit {
+			shortcutInit = true
+			return
 		}
+		if ks == prev {
+			return
+		}
+		acc := ks.Accelerator()
+		if acc == "" {
+			acc = defaultShortcut.Accelerator()
+		}
+		errMsg.Set("")
+		statusMsg.Set("")
+		if err := sh.App.UpdateGeneralPrefs(acc, autoUpdate.Peek()); err != nil {
+			errMsg.Set("保存失败：" + err.Error())
+			return
+		}
+		if sh.OnShortcutChanged != nil {
+			if err := sh.OnShortcutChanged(acc); err != nil {
+				errMsg.Set("快捷键注册失败：" + err.Error())
+				return
+			}
+		}
+		statusMsg.Set("快捷键已更新")
+	})
 
-		// Session sign-out actions (secondary confirm on Logout All Devices)
-		ui.Row().Style(s.Align(s.Center), s.Gap(10), s.PaddingTop(18)).Children(func() {
-			ghostActionBtn(sh, "退出当前设备", func() {
-				resetOverlays()
-				go sh.App.Logout(context.Background(), false)
+	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
+		ui.Text("通用").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+
+		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
+		})
+		ui.Show(func() bool { return statusMsg.Get() != "" }, func() {
+			flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), statusMsg)
+		})
+
+		// Section 1: 外观与更新 (0 internal dividers)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("外观与更新", nil)
+			insetGroup(func() {
+				insetRow("外观", "", false, func() {
+					ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观").Style(s.Width(210))
+				})
+				insetRow("自动检查更新", "当前版本 v1.0.0", true, func() {
+					textLinkBtn("检查更新", s.Palette.Accent, func() {
+						if sh.OnCheckUpdates != nil {
+							sh.OnCheckUpdates()
+						} else {
+							statusMsg.Set("当前已是最新版本")
+						}
+					})
+					ui.Switch(autoUpdate, "").Label("自动检查更新")
+				})
 			})
-			dangerSoftBtn(sh, "退出全部设备", func() {
-				logoutAllConfirm.Set(true)
+		})
+
+		// Section 2: 快捷键 (ONLY 全局唤起 Fairy)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("快捷键", nil)
+			insetGroup(func() {
+				insetRow("全局唤起 Fairy", "", false, func() {
+					ui.ShortcutRecorder(shortcutSig).Label("全局唤起 Fairy")
+					textLinkBtn("重置", s.Palette.TextMuted, func() {
+						shortcutSig.Set(defaultShortcut)
+					})
+				})
 			})
 		})
 	})
-
-	platformAlertDialog(
-		sh,
-		logoutAllConfirm,
-		"退出全部设备？",
-		"此操作将撤销您在所有已登录设备上的登录状态，其他设备需要重新登录。",
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "确认退出全部",
-			Destructive: true,
-			OnClick: func() {
-				sh.ActiveRoute.Set(RouteChat)
-				sh.PaletteState.Open.Set(false)
-				sh.NewBotDialogOpen.Set(false)
-				sh.ChatSearchOpen.Set(false)
-				go sh.App.Logout(context.Background(), true)
-			},
-		},
-	)
 }
 
 func renderGlobalMemoryTab(sh *ShellUI) {
@@ -277,9 +710,9 @@ func renderGlobalMemoryTab(sh *ShellUI) {
 func renderPersonalUsageTab(sh *ShellUI) {
 	periodIdx := ui.NewSignal(1) // 0=今日, 1=本月, 2=累计
 
-	ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("用量").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+			ui.Text("用量").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			renderIconButton(sh, "刷新用量", "刷新用量", "arrow.clockwise", svgRefresh, 14, false, func() {
 				go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
 			})
@@ -288,43 +721,52 @@ func renderPersonalUsageTab(sh *ShellUI) {
 		ui.Dynamic(func() {
 			usage := sh.App.MyUsage.Get()
 			bots := sh.App.Bots.Get()
+			curPeriod := periodIdx.Get()
 			if usage == nil {
-				ui.Row().Style(s.Align(s.Center), s.Gap(12), s.Padding(12, 0)).Children(func() {
-					ui.Text("暂无用量记录").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-					ghostActionBtn(sh, "加载用量", func() {
-						go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
+				insetGroup(func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(28, 16),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Gap(12),
+					).Children(func() {
+						ui.Text("暂无用量记录").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+						ghostActionBtn(sh, "加载用量", func() {
+							go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
+						})
 					})
 				})
 				return
 			}
 
-			// Horizontal 3-Column Cost Metric Strip with vertical 1px hairlines & bottom accent underline
-			renderMetricStrip([]metricCellData{
-				{
-					Label:    "今日",
-					Value:    formatUSDMicros(usage.Today.Total.CostUSDMicros),
-					Sub:      formatCNYMicros(usage.Today.Total.CostCNYMicros),
-					Selected: periodIdx.Get() == 0,
-					OnClick:  func() { periodIdx.Set(0) },
-				},
-				{
-					Label:    "本月",
-					Value:    formatUSDMicros(usage.ThisMonth.Total.CostUSDMicros),
-					Sub:      formatCNYMicros(usage.ThisMonth.Total.CostCNYMicros),
-					Selected: periodIdx.Get() == 1,
-					OnClick:  func() { periodIdx.Set(1) },
-				},
-				{
-					Label:    "累计",
-					Value:    formatUSDMicros(usage.AllTime.Total.CostUSDMicros),
-					Sub:      formatCNYMicros(usage.AllTime.Total.CostCNYMicros),
-					Selected: periodIdx.Get() == 2,
-					OnClick:  func() { periodIdx.Set(2) },
-				},
+			// Section 1: Pure USD 3-Column Overview inside Inset Group (ZERO CNY, ZERO technical terms)
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("费用概览（USD）", nil)
+				renderInsetCostSelector([]metricCellData{
+					{
+						Label:    "今日",
+						Value:    formatUSDMicros(usage.Today.Total.CostUSDMicros),
+						Selected: curPeriod == 0,
+						OnClick:  func() { periodIdx.Set(0) },
+					},
+					{
+						Label:    "本月",
+						Value:    formatUSDMicros(usage.ThisMonth.Total.CostUSDMicros),
+						Selected: curPeriod == 1,
+						OnClick:  func() { periodIdx.Set(1) },
+					},
+					{
+						Label:    "累计",
+						Value:    formatUSDMicros(usage.AllTime.Total.CostUSDMicros),
+						Selected: curPeriod == 2,
+						OnClick:  func() { periodIdx.Set(2) },
+					},
+				})
 			})
 
 			var active protocol.UsagePeriodSummary
-			switch periodIdx.Get() {
+			switch curPeriod {
 			case 0:
 				active = usage.Today
 			case 2:
@@ -333,14 +775,18 @@ func renderPersonalUsageTab(sh *ShellUI) {
 				active = usage.ThisMonth
 			}
 
-			// V4.3 Ordinary User Usage: ONLY per-bot cost distribution (ZERO 4D tokens, cache hit rate, or call-type split)
-			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				flatSectionHead("按助手分布", nil)
-				if len(active.ByBot) == 0 {
-					ui.Text("暂无用量记录").Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(8, 0))
-				} else {
-					renderHairlineUsageBotTable(sh, active.ByBot, bots)
-				}
+			// Section 2: Per-bot pure USD distribution inside Inset Group
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("按助手分布", nil)
+				insetGroup(func() {
+					if len(active.ByBot) == 0 {
+						ui.Row().Style(s.Width(s.Fill), s.Padding(28, 16), s.Justify(s.Center)).Children(func() {
+							ui.Text("暂无用量记录").Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
+						})
+						return
+					}
+					renderInsetUsageBotRows(active.ByBot, bots)
+				})
 			})
 		})
 	})
@@ -354,50 +800,45 @@ type metricCellData struct {
 	OnClick  func()
 }
 
-func renderMetricStrip(cells []metricCellData) {
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.BorderWidth(1, 0, 1, 0),
-		s.BorderColor(s.Palette.Border),
-	).Children(func() {
-		for idx, c := range cells {
-			cell := c
-			rightBorder := float32(1)
-			if idx == len(cells)-1 {
-				rightBorder = 0
-			}
-			padLeft := float32(16)
-			if idx == 0 {
-				padLeft = 2
-			}
-			col := ui.Column().Style(
-				s.Grow(1),
-				s.MinWidth(0),
-				s.BorderWidth(0, rightBorder, 0, 0),
-				s.BorderColor(s.Palette.Border),
-			)
-			if cell.OnClick != nil {
-				col.Style(s.Hover(s.Background(s.Palette.SurfaceHover))).OnClick(cell.OnClick)
-			}
-			col.Children(func() {
-				ui.Column().Style(s.Padding(14, 14, 12, padLeft), s.Gap(2)).Children(func() {
-					ui.Text(cell.Label).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-					ui.Text(cell.Value).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), tnumAttr())
-					if cell.Sub != "" {
-						ui.Text(cell.Sub).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr())
-					}
-				})
-				lineCol := s.Transparent
+func renderInsetCostSelector(cells []metricCellData) {
+	insetGroup(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Padding(6), s.Gap(4)).Children(func() {
+			for _, item := range cells {
+				cell := item
+				btn := ui.ButtonBase().
+					Label(cell.Label).
+					Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.Padding(14, 16),
+						s.Radius(9),
+						s.Background(s.Transparent),
+						s.Align(s.Start),
+						s.Justify(s.Start),
+						s.Hover(s.Background(insetRowHoverColor())),
+						ui.Animate(&ui.Transition{Colors: true, Shadow: true, Animation: animPress120}),
+					)
 				if cell.Selected {
-					lineCol = s.Palette.Accent
+					btn.Style(insetSelectedStyle(), s.Hover(s.Background(insetSelectedBgColor())))
 				}
-				ui.Box().Style(s.Width(s.Fill), s.Height(2), s.Background(lineCol))
-			})
-		}
+				if cell.OnClick != nil {
+					btn.OnClick(cell.OnClick)
+				}
+				btn.Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Align(s.Start)).Children(func() {
+						ui.Text(cell.Label).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						ui.Text(cell.Value).Style(s.FontSize(22), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), tnumAttr())
+						if cell.Sub != "" {
+							ui.Text(cell.Sub).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr())
+						}
+					})
+				})
+			}
+		})
 	})
 }
 
-func renderProportionBarRow(label string, pct float32, barColor s.Color, val string) {
+func renderProportionBarRow(label string, pct float32, barColor s.Color, val string, sub string) {
 	if pct < 0 {
 		pct = 0
 	}
@@ -423,7 +864,7 @@ func renderProportionBarRow(label string, pct float32, barColor s.Color, val str
 			}
 		})
 		ui.Text(val).Style(
-			s.Width(68),
+			s.Width(76),
 			s.FontSize(12.5),
 			s.FontWeight(s.Medium),
 			s.TextAlign(s.End),
@@ -431,10 +872,20 @@ func renderProportionBarRow(label string, pct float32, barColor s.Color, val str
 			tnumAttr(),
 			s.NoShrink(true),
 		)
+		if sub != "" {
+			ui.Text(sub).Style(
+				s.Width(72),
+				s.FontSize(12),
+				s.TextAlign(s.End),
+				s.TextColor(s.Palette.TextMuted),
+				tnumAttr(),
+				s.NoShrink(true),
+			)
+		}
 	})
 }
 
-func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, bots []protocol.BotDTO) {
+func renderInsetUsageBotRows(rows []protocol.BotUsageSummary, bots []protocol.BotDTO) {
 	var totalMicros int64
 	for _, r := range rows {
 		totalMicros += r.Summary.CostUSDMicros
@@ -445,7 +896,10 @@ func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, b
 		botsByID[b.ID] = b
 	}
 
-	for _, r := range rows {
+	for idx, r := range rows {
+		if idx > 0 {
+			insetGroupDivider()
+		}
 		iconID := protocol.DefaultBotAvatarIcon
 		colorID := protocol.DefaultBotAvatarColor
 		if r.BotID != nil && *r.BotID != "" {
@@ -455,30 +909,35 @@ func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, b
 			}
 		}
 
-		costText := formatUSDMicros(r.Summary.CostUSDMicros)
+		pctText := ""
 		if totalMicros > 0 {
 			pct := float64(r.Summary.CostUSDMicros) * 100.0 / float64(totalMicros)
-			costText = fmt.Sprintf("%.0f%% · %s", pct, costText)
+			pctText = fmt.Sprintf("%.0f%%", pct)
 		}
 
 		ui.Row().Style(
 			s.Width(s.Fill),
-			s.Padding(11, 0),
-			s.BorderWidth(1, 0, 0, 0),
-			s.BorderColor(s.Palette.Border),
+			s.Padding(13, 16),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Gap(12),
+			s.Hover(s.Background(insetRowHoverColor())),
+			ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
 		).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(9), s.Grow(1), s.MinWidth(0)).Children(func() {
-				renderBotAvatar(iconID, colorID, 20, 20)
-				ui.Text(r.BotName).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true))
+			ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(0)).Children(func() {
+				renderBotAvatar(iconID, colorID, 22, 20)
+				ui.Text(r.BotName).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true))
 			})
-			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-				ui.Text(costText).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), tnumAttr())
-				if r.Summary.CostCNYMicros > 0 {
-					ui.Text(formatCNYMicros(r.Summary.CostCNYMicros)).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr())
+			ui.Row().Style(s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
+				if pctText != "" {
+					ui.Text(pctText).Style(s.FontSize(12), s.TextColor(textTertiaryColor()), tnumAttr())
 				}
+				ui.Text(formatUSDMicros(r.Summary.CostUSDMicros)).Style(
+					s.FontSize(13.5),
+					s.FontWeight(s.Medium),
+					s.TextColor(s.Palette.Text),
+					tnumAttr(),
+				)
 			})
 		})
 	}

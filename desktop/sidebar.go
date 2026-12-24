@@ -349,19 +349,7 @@ func renderSidebar(sh *ShellUI) {
 					).
 					OnClick(openSettings).
 					Children(func() {
-						ui.Box().Style(
-							s.Size(32),
-							s.Radius(999),
-							s.Background(s.LightDark(s.Hex("#D3DAE2"), s.Hex("#2F333A"))),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-							s.NoShrink(true),
-						).Children(func() {
-							ui.Icon(svgUser).Style(
-								s.Size(16),
-								s.TextColor(s.LightDark(s.Hex("#5B6673"), s.Hex("#9BA5B4"))),
-							)
-						})
+						renderUserAvatarCircle(sh, 32, 13, "侧栏用户头像")
 					})
 			})
 		}, func() {
@@ -391,19 +379,7 @@ func renderSidebar(sh *ShellUI) {
 					).
 					OnClick(openSettings).
 					Children(func() {
-						ui.Box().Style(
-							s.Size(28),
-							s.Radius(999),
-							s.Background(s.LightDark(s.Hex("#D3DAE2"), s.Hex("#2F333A"))),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-							s.NoShrink(true),
-						).Children(func() {
-							ui.Icon(svgUser).Style(
-								s.Size(15),
-								s.TextColor(s.LightDark(s.Hex("#5B6673"), s.Hex("#9BA5B4"))),
-							)
-						})
+						renderUserAvatarCircle(sh, 30, 12, "侧栏用户头像")
 						ui.Dynamic(func() {
 							nick := "设置"
 							if u := sh.App.CurrentUser.Get(); u != nil && strings.TrimSpace(u.Nickname) != "" {

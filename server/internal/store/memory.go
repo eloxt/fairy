@@ -42,6 +42,7 @@ type BlocklistRecord struct {
 
 type memState struct {
 	users           map[string]User
+	userAvatars     map[string]UserAvatar
 	sessions        map[string]UserSession
 	resetCodes      map[string]PasswordResetCode
 	models          map[string]Model
@@ -63,16 +64,12 @@ type memState struct {
 func newMemState() *memState {
 	now := time.Now().UTC()
 	return &memState{
-		users:      make(map[string]User),
-		sessions:   make(map[string]UserSession),
+		users:       make(map[string]User),
+		userAvatars: make(map[string]UserAvatar),
+		sessions:    make(map[string]UserSession),
 		resetCodes: make(map[string]PasswordResetCode),
 		models:     make(map[string]Model),
 		settings: map[string]SettingRecord{
-			"usd_to_cny_rate": {
-				Key:       "usd_to_cny_rate",
-				ValueJSON: []byte("7.2"),
-				UpdatedAt: now,
-			},
 			"memory_budget": {
 				Key:       "memory_budget",
 				ValueJSON: []byte(`{"hot_max_tokens":2500,"hot_max_count":100,"soft_buffer_ratio":0.2}`),
@@ -97,6 +94,7 @@ func newMemState() *memState {
 func (s *memState) clone() *memState {
 	cp := &memState{
 		users:           make(map[string]User, len(s.users)),
+		userAvatars:     make(map[string]UserAvatar, len(s.userAvatars)),
 		sessions:        make(map[string]UserSession, len(s.sessions)),
 		resetCodes:      make(map[string]PasswordResetCode, len(s.resetCodes)),
 		models:          make(map[string]Model, len(s.models)),
@@ -115,7 +113,15 @@ func (s *memState) clone() *memState {
 		jobs:            make(map[string]BGJob, len(s.jobs)),
 	}
 	for k, v := range s.users {
+		if v.AvatarUpdatedAt != nil {
+			t := *v.AvatarUpdatedAt
+			v.AvatarUpdatedAt = &t
+		}
 		cp.users[k] = v
+	}
+	for k, v := range s.userAvatars {
+		v.Data = append([]byte(nil), v.Data...)
+		cp.userAvatars[k] = v
 	}
 	for k, v := range s.sessions {
 		cp.sessions[k] = v
@@ -422,6 +428,19 @@ func (m *MemoryStore) UpdateUserStatus(_ context.Context, userID string, status 
 	return u, nil
 }
 
+func (m *MemoryStore) UpdateUserPassword(_ context.Context, userID, passwordHash string) (User, error) {
+	unlock := m.lock()
+	defer unlock()
+	u, ok := m.state.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	u.PasswordHash = passwordHash
+	u.UpdatedAt = time.Now().UTC()
+	m.state.users[userID] = u
+	return u, nil
+}
+
 func (m *MemoryStore) UpdateUserPasswordAndBumpTokenVersion(_ context.Context, userID, passwordHash string) (User, error) {
 	unlock := m.lock()
 	defer unlock()
@@ -449,6 +468,59 @@ func (m *MemoryStore) BumpUserTokenVersion(_ context.Context, userID string) (Us
 	return u, nil
 }
 
+func (m *MemoryStore) UpsertUserAvatar(_ context.Context, avatar UserAvatar) (User, UserAvatar, error) {
+	unlock := m.lock()
+	defer unlock()
+	u, ok := m.state.users[avatar.UserID]
+	if !ok {
+		return User{}, UserAvatar{}, ErrNotFound
+	}
+	now := avatar.UpdatedAt.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	saved := UserAvatar{
+		UserID:      avatar.UserID,
+		ContentType: avatar.ContentType,
+		Data:        append([]byte(nil), avatar.Data...),
+		ETag:        avatar.ETag,
+		UpdatedAt:   now,
+	}
+	m.state.userAvatars[avatar.UserID] = saved
+	u.AvatarUpdatedAt = &now
+	u.UpdatedAt = now
+	m.state.users[avatar.UserID] = u
+
+	retAvatar := saved
+	retAvatar.Data = append([]byte(nil), saved.Data...)
+	return u, retAvatar, nil
+}
+
+func (m *MemoryStore) GetUserAvatar(_ context.Context, userID string) (UserAvatar, error) {
+	unlock := m.lock()
+	defer unlock()
+	av, ok := m.state.userAvatars[userID]
+	if !ok {
+		return UserAvatar{}, ErrNotFound
+	}
+	av.Data = append([]byte(nil), av.Data...)
+	return av, nil
+}
+
+func (m *MemoryStore) DeleteUserAvatar(_ context.Context, userID string) (User, error) {
+	unlock := m.lock()
+	defer unlock()
+	u, ok := m.state.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	delete(m.state.userAvatars, userID)
+	u.AvatarUpdatedAt = nil
+	u.UpdatedAt = time.Now().UTC()
+	m.state.users[userID] = u
+	return u, nil
+}
+
 func (m *MemoryStore) CreateSession(_ context.Context, s UserSession) (UserSession, error) {
 	unlock := m.lock()
 	defer unlock()
@@ -466,11 +538,43 @@ func (m *MemoryStore) CreateSession(_ context.Context, s UserSession) (UserSessi
 	return s, nil
 }
 
+func (m *MemoryStore) GetSessionByID(_ context.Context, sessionID string) (UserSession, error) {
+	unlock := m.lock()
+	defer unlock()
+	s, ok := m.state.sessions[sessionID]
+	if !ok {
+		return UserSession{}, ErrNotFound
+	}
+	return s, nil
+}
+
 func (m *MemoryStore) GetSessionByRefreshHash(_ context.Context, refreshTokenHash string) (UserSession, error) {
 	unlock := m.lock()
 	defer unlock()
 	for _, s := range m.state.sessions {
 		if s.RefreshTokenHash == refreshTokenHash {
+			return s, nil
+		}
+	}
+	return UserSession{}, ErrNotFound
+}
+
+func (m *MemoryStore) AcquireUserAuthLock(_ context.Context, _ string) error {
+	return nil
+}
+
+func (m *MemoryStore) ConsumeSessionForRefresh(_ context.Context, refreshTokenHash string, now time.Time) (UserSession, error) {
+	unlock := m.lock()
+	defer unlock()
+	nowUTC := now.UTC()
+	for id, s := range m.state.sessions {
+		if s.RefreshTokenHash == refreshTokenHash {
+			if s.RevokedAt != nil || !nowUTC.Before(s.ExpiresAt) {
+				return UserSession{}, ErrNotFound
+			}
+			revokedAt := nowUTC
+			s.RevokedAt = &revokedAt
+			m.state.sessions[id] = s
 			return s, nil
 		}
 	}
@@ -501,6 +605,21 @@ func (m *MemoryStore) RevokeSessionByRefreshHash(_ context.Context, refreshToken
 		}
 	}
 	return nil
+}
+
+func (m *MemoryStore) RevokeOtherUserSessions(_ context.Context, userID, keepSessionID string) (int, error) {
+	unlock := m.lock()
+	defer unlock()
+	now := time.Now().UTC()
+	revoked := 0
+	for id, s := range m.state.sessions {
+		if s.UserID == userID && id != keepSessionID && s.RevokedAt == nil {
+			s.RevokedAt = &now
+			m.state.sessions[id] = s
+			revoked++
+		}
+	}
+	return revoked, nil
 }
 
 func (m *MemoryStore) RevokeAllUserSessions(_ context.Context, userID string) error {
@@ -554,14 +673,28 @@ func (m *MemoryStore) CreateModel(_ context.Context, mod Model) (Model, error) {
 		mod.CreatedAt = now
 	}
 	mod.UpdatedAt = now
-	if mod.IsDefault {
-		for id, existing := range m.state.models {
-			if existing.IsDefault {
-				existing.IsDefault = false
-				existing.UpdatedAt = now
-				m.state.models[id] = existing
+	if mod.Provider != protocol.ProviderEmbedding {
+		if mod.IsEnabled {
+			mod.IsDefault = true
+			for id, existing := range m.state.models {
+				if existing.Provider != protocol.ProviderEmbedding && (existing.IsEnabled || existing.IsDefault) {
+					existing.IsEnabled = false
+					existing.IsDefault = false
+					existing.UpdatedAt = now
+					m.state.models[id] = existing
+				}
 			}
+			rawID, _ := json.Marshal(mod.ID)
+			m.state.settings["default_chat_model_id"] = SettingRecord{
+				Key:       "default_chat_model_id",
+				ValueJSON: rawID,
+				UpdatedAt: now,
+			}
+		} else {
+			mod.IsDefault = false
 		}
+	} else {
+		mod.IsDefault = false
 	}
 	m.state.models[mod.ID] = mod
 	return mod, nil
@@ -580,13 +713,20 @@ func (m *MemoryStore) GetModelByID(_ context.Context, id string) (Model, error) 
 func (m *MemoryStore) GetDefaultModel(_ context.Context) (*Model, error) {
 	unlock := m.lock()
 	defer unlock()
+	var fallback *Model
 	for _, mod := range m.state.models {
-		if mod.IsDefault && mod.IsEnabled && mod.Provider != protocol.ProviderEmbedding {
-			cp := mod
-			return &cp, nil
+		if mod.IsEnabled && mod.Provider != protocol.ProviderEmbedding {
+			if mod.IsDefault {
+				cp := mod
+				return &cp, nil
+			}
+			if fallback == nil || mod.CreatedAt.Before(fallback.CreatedAt) {
+				cp := mod
+				fallback = &cp
+			}
 		}
 	}
-	return nil, nil
+	return fallback, nil
 }
 
 func (m *MemoryStore) ListModels(_ context.Context, enabledOnly bool) ([]Model, error) {
@@ -615,18 +755,65 @@ func (m *MemoryStore) UpdateModel(_ context.Context, mod Model) (Model, error) {
 		return Model{}, ErrNotFound
 	}
 	now := time.Now().UTC()
-	if mod.IsDefault {
-		for id, existing := range m.state.models {
-			if id != mod.ID && existing.IsDefault {
-				existing.IsDefault = false
-				existing.UpdatedAt = now
-				m.state.models[id] = existing
+	if mod.Provider != protocol.ProviderEmbedding {
+		if mod.IsEnabled {
+			mod.IsDefault = true
+			for id, existing := range m.state.models {
+				if id != mod.ID && existing.Provider != protocol.ProviderEmbedding && (existing.IsEnabled || existing.IsDefault) {
+					existing.IsEnabled = false
+					existing.IsDefault = false
+					existing.UpdatedAt = now
+					m.state.models[id] = existing
+				}
 			}
+			rawID, _ := json.Marshal(mod.ID)
+			m.state.settings["default_chat_model_id"] = SettingRecord{
+				Key:       "default_chat_model_id",
+				ValueJSON: rawID,
+				UpdatedAt: now,
+			}
+		} else {
+			mod.IsDefault = false
 		}
+	} else {
+		mod.IsDefault = false
 	}
 	mod.UpdatedAt = now
 	m.state.models[mod.ID] = mod
 	return mod, nil
+}
+
+func (m *MemoryStore) ActivateModel(_ context.Context, id string) (Model, error) {
+	unlock := m.lock()
+	defer unlock()
+	target, ok := m.state.models[id]
+	if !ok {
+		return Model{}, ErrNotFound
+	}
+	if !target.Provider.IsChatProvider() {
+		return Model{}, ErrConflict
+	}
+	now := time.Now().UTC()
+	for otherID, existing := range m.state.models {
+		if otherID != id && existing.Provider != protocol.ProviderEmbedding && (existing.IsEnabled || existing.IsDefault) {
+			existing.IsEnabled = false
+			existing.IsDefault = false
+			existing.UpdatedAt = now
+			m.state.models[otherID] = existing
+		}
+	}
+	target.IsEnabled = true
+	target.IsDefault = true
+	target.UpdatedAt = now
+	m.state.models[id] = target
+
+	rawID, _ := json.Marshal(id)
+	m.state.settings["default_chat_model_id"] = SettingRecord{
+		Key:       "default_chat_model_id",
+		ValueJSON: rawID,
+		UpdatedAt: now,
+	}
+	return target, nil
 }
 
 func (m *MemoryStore) DeleteModel(_ context.Context, id string) error {

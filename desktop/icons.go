@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"embed"
+	"image"
+	"image/color"
+	"image/png"
+	"sync"
 
 	"github.com/egoist/mygo/plugins/sfsymbols"
 	s "github.com/egoist/mygo/style"
@@ -10,8 +15,76 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-//go:embed assets/icons/*.svg assets/avatars/*.svg assets/icon.svg
+//go:embed assets/icons/*.svg assets/avatars/*.svg assets/icon.svg assets/icon.png
 var embeddedIconsFS embed.FS
+
+var (
+	trayIconOnce  sync.Once
+	trayIconBytes []byte
+)
+
+// trayIconPNG returns a valid 32x32 RGBA PNG byte slice suitable for system tray icons
+// on macOS, Windows, and Linux (CGO-free pure Go downscaling from embedded assets/icon.png).
+func trayIconPNG() []byte {
+	trayIconOnce.Do(func() {
+		raw, err := embeddedIconsFS.ReadFile("assets/icon.png")
+		if err != nil || len(raw) == 0 {
+			return
+		}
+		src, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			trayIconBytes = raw
+			return
+		}
+		const targetSize = 32
+		sb := src.Bounds()
+		if sb.Dx() <= 0 || sb.Dy() <= 0 {
+			trayIconBytes = raw
+			return
+		}
+		dst := image.NewRGBA(image.Rect(0, 0, targetSize, targetSize))
+		for dy := 0; dy < targetSize; dy++ {
+			sy0 := sb.Min.Y + (dy*sb.Dy())/targetSize
+			sy1 := sb.Min.Y + ((dy+1)*sb.Dy())/targetSize
+			if sy1 <= sy0 {
+				sy1 = sy0 + 1
+			}
+			for dx := 0; dx < targetSize; dx++ {
+				sx0 := sb.Min.X + (dx*sb.Dx())/targetSize
+				sx1 := sb.Min.X + ((dx+1)*sb.Dx())/targetSize
+				if sx1 <= sx0 {
+					sx1 = sx0 + 1
+				}
+				var rSum, gSum, bSum, aSum, count uint64
+				for sy := sy0; sy < sy1 && sy < sb.Max.Y; sy++ {
+					for sx := sx0; sx < sx1 && sx < sb.Max.X; sx++ {
+						r, g, b, a := src.At(sx, sy).RGBA()
+						rSum += uint64(r)
+						gSum += uint64(g)
+						bSum += uint64(b)
+						aSum += uint64(a)
+						count++
+					}
+				}
+				if count > 0 {
+					dst.SetRGBA(dx, dy, color.RGBA{
+						R: uint8((rSum / count) >> 8),
+						G: uint8((gSum / count) >> 8),
+						B: uint8((bSum / count) >> 8),
+						A: uint8((aSum / count) >> 8),
+					})
+				}
+			}
+		}
+		var out bytes.Buffer
+		if err := png.Encode(&out, dst); err != nil {
+			trayIconBytes = raw
+			return
+		}
+		trayIconBytes = out.Bytes()
+	})
+	return append([]byte(nil), trayIconBytes...)
+}
 
 func mustLoadEmbeddedSVG(path string) *ui.SVG {
 	raw, err := embeddedIconsFS.ReadFile(path)
@@ -56,6 +129,8 @@ var (
 	svgUser         = mustLoadEmbeddedSVG("assets/icons/user.svg")
 
 	svgBrandStar = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.5c1.1 4.1 4.4 7.4 8.5 8.5-4.1 1.1-7.4 4.4-8.5 8.5-1.1-4.1-4.4-7.4-8.5-8.5 4.1-1.1 7.4-4.4 8.5-8.5Z"/></svg>`))
+	svgEye       = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`))
+	svgEyeOff    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>`))
 
 	// V4.4 Style B: 16 pure-path scene-symbol Bot avatars embedded from desktop/assets/avatars/*.svg.
 	botAvatarIconPresets = []botAvatarIconPreset{

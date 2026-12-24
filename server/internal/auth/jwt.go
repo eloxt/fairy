@@ -21,6 +21,7 @@ type AccessClaims struct {
 	UserID       string            `json:"uid"`
 	Role         protocol.UserRole `json:"role"`
 	TokenVersion int               `json:"tv"`
+	SessionID    string            `json:"sid,omitempty"`
 	IssuedAt     int64             `json:"iat"`
 	ExpiresAt    int64             `json:"exp"`
 }
@@ -47,12 +48,17 @@ func (s *TokenSigner) now() time.Time {
 var jwtHeaderEncoded = base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 
 func (s *TokenSigner) SignAccessToken(userID string, role protocol.UserRole, tokenVersion int, ttl time.Duration) (string, time.Time, error) {
+	return s.SignAccessTokenWithSession(userID, role, tokenVersion, "", ttl)
+}
+
+func (s *TokenSigner) SignAccessTokenWithSession(userID string, role protocol.UserRole, tokenVersion int, sessionID string, ttl time.Duration) (string, time.Time, error) {
 	now := s.now().UTC()
 	exp := now.Add(ttl)
 	claims := AccessClaims{
 		UserID:       userID,
 		Role:         role,
 		TokenVersion: tokenVersion,
+		SessionID:    sessionID,
 		IssuedAt:     now.Unix(),
 		ExpiresAt:    exp.Unix(),
 	}

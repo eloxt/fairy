@@ -14,6 +14,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/memory"
+	"github.com/eloxt/fairy/server/internal/modelcatalog"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	syncsvc "github.com/eloxt/fairy/server/internal/sync"
@@ -23,29 +24,32 @@ import (
 
 // Options allows injecting custom dependencies (such as FakeProvider/FakeEmbedder in tests).
 type Options struct {
-	LLMRouter   *llm.Router
-	Logger      *slog.Logger
-	ShutdownCtx context.Context
+	LLMRouter           *llm.Router
+	ModelCatalog        *modelcatalog.Service
+	DiscoveryHTTPClient *http.Client
+	Logger              *slog.Logger
+	ShutdownCtx         context.Context
 }
 
 // App composes all domain services, HTTP/SSE handlers, and async worker for Fairy Server.
 type App struct {
-	Config    config.Config
-	Store     store.Store
-	Bus       realtime.RealtimeBus
-	Cache     realtime.StateCache
-	Router    *llm.Router
-	AuthSvc   *auth.Service
-	AdminSvc  *admin.Service
-	BotSvc    *bot.Service
-	UsageSvc  *usage.Service
-	MemorySvc *memory.Service
-	Assembler *chatctx.Assembler
-	ChatSvc   *chat.Service
-	SyncSvc   *syncsvc.Service
-	Worker    *worker.Worker
-	mux       *http.ServeMux
-	handler   http.Handler
+	Config       config.Config
+	Store        store.Store
+	Bus          realtime.RealtimeBus
+	Cache        realtime.StateCache
+	Router       *llm.Router
+	ModelCatalog *modelcatalog.Service
+	AuthSvc      *auth.Service
+	AdminSvc     *admin.Service
+	BotSvc       *bot.Service
+	UsageSvc     *usage.Service
+	MemorySvc    *memory.Service
+	Assembler    *chatctx.Assembler
+	ChatSvc      *chat.Service
+	SyncSvc      *syncsvc.Service
+	Worker       *worker.Worker
+	mux          *http.ServeMux
+	handler      http.Handler
 }
 
 func New(cfg config.Config, st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache) *App {
@@ -68,10 +72,21 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		LoginRateLimitWindow: cfg.LoginRateLimitWindow,
 		TrustProxy:           cfg.TrustProxy,
 	})
-	usageSvc := usage.NewService(st, cfg.DefaultUSDToCNYRate)
+	usageSvc := usage.NewService(st)
 	botSvc := bot.NewService(st, bus)
-	adminSvc := admin.NewService(st, authSvc, usageSvc, bus, cfg.DefaultUSDToCNYRate)
+	catalogSvc := opts.ModelCatalog
+	if catalogSvc == nil {
+		catalogSvc = modelcatalog.New(modelcatalog.Options{
+			URL:           cfg.ModelsDevCatalogURL,
+			CacheFilePath: cfg.ModelsDevCachePath,
+		})
+	}
+	adminSvc := admin.NewService(st, authSvc, usageSvc, bus)
 	adminSvc.SetSecretKey(cfg.JWTSecret)
+	adminSvc.SetModelCatalog(catalogSvc)
+	if opts.DiscoveryHTTPClient != nil {
+		adminSvc.SetDiscoveryHTTPClient(opts.DiscoveryHTTPClient)
+	}
 
 	router := opts.LLMRouter
 	if router == nil {
@@ -109,22 +124,23 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	handler := httpx.Recover(httpx.CORS(cfg.AllowOrigin, mux))
 
 	return &App{
-		Config:    cfg,
-		Store:     st,
-		Bus:       bus,
-		Cache:     cache,
-		Router:    router,
-		AuthSvc:   authSvc,
-		AdminSvc:  adminSvc,
-		BotSvc:    botSvc,
-		UsageSvc:  usageSvc,
-		MemorySvc: memSvc,
-		Assembler: assembler,
-		ChatSvc:   chatSvc,
-		SyncSvc:   syncService,
-		Worker:    bgWorker,
-		mux:       mux,
-		handler:   handler,
+		Config:       cfg,
+		Store:        st,
+		Bus:          bus,
+		Cache:        cache,
+		Router:       router,
+		ModelCatalog: catalogSvc,
+		AuthSvc:      authSvc,
+		AdminSvc:     adminSvc,
+		BotSvc:       botSvc,
+		UsageSvc:     usageSvc,
+		MemorySvc:    memSvc,
+		Assembler:    assembler,
+		ChatSvc:      chatSvc,
+		SyncSvc:      syncService,
+		Worker:       bgWorker,
+		mux:          mux,
+		handler:      handler,
 	}
 }
 

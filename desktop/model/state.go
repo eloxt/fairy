@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -186,6 +187,10 @@ type AppState struct {
 	cachedMessages      []protocol.MessageDTO
 	cachedBotMessages   map[string][]protocol.MessageDTO
 	cachedConflict      *MemoryConflictDraft
+	avatarSeq           uint64
+	avatarCacheKey      string
+	avatarCacheETag     string
+	avatarCacheBytes    []byte
 	prefs               LocalPrefs
 
 	// Callbacks wired by the desktop shell (notifications, toasts, tray badge, standalone window manager).
@@ -207,6 +212,7 @@ type AppState struct {
 
 	Gate        *ui.Signal[AuthGate]
 	CurrentUser *ui.Signal[*protocol.UserDTO]
+	UserAvatar  *ui.Signal[UserAvatarSnapshot]
 	AuthError   *ui.Signal[string]
 	AuthInfo    *ui.Signal[string]
 	OfflineMode *ui.Signal[bool]
@@ -243,7 +249,7 @@ type AppState struct {
 
 func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *AppState {
 	prefs := LocalPrefs{
-		ServerURL:      "http://localhost:8080",
+		ServerURL:      ResolveServerURL("", os.Getenv(ServerURLEnvVar)),
 		GlobalShortcut: "CommandOrControl+Shift+F",
 		AutoUpdate:     true,
 		Appearance:     "auto",
@@ -254,6 +260,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	if localStore != nil {
 		if loaded, err := localStore.LoadPrefs(); err == nil {
 			prefs = loaded
+			prefs.ServerURL = ResolveServerURL("", os.Getenv(ServerURLEnvVar))
 		}
 	}
 	prefs.SidebarWidth = ClampSidebarWidth(prefs.SidebarWidth)
@@ -266,6 +273,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	}
 	if client == nil {
 		client = NewClient(prefs.ServerURL, prefs.DeviceID, secrets, nil)
+	} else if base := strings.TrimSpace(client.BaseURL()); base != "" {
+		prefs.ServerURL = base
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -294,6 +303,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		CollapsedSectionIDs:  ui.NewSignalFunc(collapsedMap, nil),
 		Gate:                 ui.NewSignal(GateLogin),
 		CurrentUser:          ui.NewSignal[*protocol.UserDTO](nil),
+		UserAvatar:           ui.NewSignalFunc(UserAvatarSnapshot{}, userAvatarSnapshotEqual),
 		AuthError:            ui.NewSignal(""),
 		AuthInfo:             ui.NewSignal(""),
 		OfflineMode:          ui.NewSignal(false),
@@ -323,8 +333,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	}
 
 	st.dispatchFn = func(fn func()) {
-		st.uiMu.Lock()
-		defer st.uiMu.Unlock()
+		fallbackUIMu.Lock()
+		defer fallbackUIMu.Unlock()
 		fn()
 	}
 	client.SetOnAuthRevoked(func(code protocol.ErrorCode, message string) {
@@ -333,6 +343,11 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	return st
 }
 
+// fallbackUIMu serializes headless/test Signal mutations across all AppState instances in the
+// same process because mygo/internal/reactive maintains process-global reactive state intended
+// for the single UI main thread.
+var fallbackUIMu sync.Mutex
+
 // SetDispatch configures the UI-thread dispatcher (mygo.RunOnMain in production, mutex-serialized in tests).
 func (s *AppState) SetDispatch(fn func(func())) {
 	s.mu.Lock()
@@ -340,8 +355,8 @@ func (s *AppState) SetDispatch(fn func(func())) {
 		s.dispatchFn = fn
 	} else {
 		s.dispatchFn = func(f func()) {
-			s.uiMu.Lock()
-			defer s.uiMu.Unlock()
+			fallbackUIMu.Lock()
+			defer fallbackUIMu.Unlock()
 			f()
 		}
 	}
@@ -443,6 +458,22 @@ func (s *AppState) SetMemoryConflict(draft *MemoryConflictDraft) {
 		cp = &v
 	}
 	s.dispatch(func() { s.MemoryConflict.Set(cp) })
+}
+
+// ClearMemoryConflictForWindow clears any pending MemoryConflict belonging to windowID
+// without affecting conflicts originated by other windows.
+func (s *AppState) ClearMemoryConflictForWindow(windowID string) {
+	s.mu.Lock()
+	matched := s.cachedConflict != nil && s.cachedConflict.SourceWindowID == windowID
+	if matched {
+		s.cachedConflict = nil
+	}
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if cur := s.MemoryConflict.Peek(); cur != nil && cur.SourceWindowID == windowID {
+			s.MemoryConflict.Set(nil)
+		}
+	})
 }
 
 func (s *AppState) currentUserID() string {
@@ -839,10 +870,31 @@ func (s *AppState) notifyBotDeleted(botID string) {
 	}
 }
 
+// SetServerURL overrides the active runtime server endpoint (CLI flag / env / tests)
+// without persisting stale URLs into SQLite.
+func (s *AppState) SetServerURL(raw string) {
+	norm, ok := NormalizeServerURL(raw)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	s.prefs.ServerURL = norm
+	s.mu.Unlock()
+	s.Client.SetBaseURL(norm)
+	s.dispatch(func() {
+		s.ServerURL.Set(norm)
+	})
+}
+
+// UpdateGeneralPrefs updates non-server general preferences (global shortcut & auto-update).
+func (s *AppState) UpdateGeneralPrefs(shortcut string, autoUpdate bool) error {
+	return s.UpdatePrefs("", shortcut, autoUpdate)
+}
+
 func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) error {
 	s.mu.Lock()
-	if strings.TrimSpace(serverURL) != "" {
-		s.prefs.ServerURL = strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	if norm, ok := NormalizeServerURL(serverURL); ok {
+		s.prefs.ServerURL = norm
 	}
 	if strings.TrimSpace(shortcut) != "" {
 		s.prefs.GlobalShortcut = strings.TrimSpace(shortcut)
@@ -1138,7 +1190,7 @@ func (s *AppState) HydrateFromCache() bool {
 	var msgs []protocol.MessageDTO
 	var draft LocalDraft
 	if len(bots) > 0 {
-		selectedID = bots[0].ID
+		selectedID = pickInitialSelectedBotID(bots)
 		msgs, _ = s.Store.ListMessages(user.ID, selectedID, 100)
 		draft, _ = s.Store.LoadDraft(user.ID, selectedID)
 	}
@@ -1190,20 +1242,19 @@ func (s *AppState) HydrateFromCache() bool {
 			bs.ComposerText.Set(draft.Content)
 		})
 	}
+	s.hydrateUserAvatarFromStore(*user)
 	s.emitTotalUnread(bots)
 	return true
 }
 
 // RestoreSession attempts silent session resume via Keychain Refresh Token; falls back to offline cache on network failure.
+// When no refresh token exists, it always forces GateLogin so a logged-out user can never remain on GateReady from cache.
 func (s *AppState) RestoreSession(ctx context.Context) error {
-	hydrated := s.HydrateFromCache()
 	if !s.Client.HasRefreshToken() {
-		if !hydrated {
-			s.setCachedGate(GateLogin)
-			s.dispatch(func() { s.Gate.Set(GateLogin) })
-		}
+		s.resetSessionSignals(GateLogin, "")
 		return nil
 	}
+	hydrated := s.HydrateFromCache()
 
 	tokResp, err := s.Client.Refresh(ctx)
 	if err != nil {
@@ -1232,6 +1283,9 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 	})
 	resp, err := s.Client.Register(ctx, req)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return protocol.UserDTO{}, err
+		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.Code == protocol.ErrEmailExists {
 			s.dispatch(func() { s.AuthError.Set("该邮箱已注册，请直接登录查看状态或联系管理员") })
@@ -1245,6 +1299,9 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 	// so clicking "刷新审核状态" (GET /v1/auth/me) works without 401.
 	tokResp, loginErr := s.Client.Login(ctx, req.Email, req.Password)
 	if loginErr != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return resp.User, loginErr
+		}
 		s.setCachedUserID(resp.User.ID)
 		if resp.User.Status == protocol.UserStatusPending {
 			s.setCachedGate(GatePending)
@@ -1280,6 +1337,9 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 	})
 	resp, err := s.Client.Login(ctx, email, password)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return err
+		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
 			switch apiErr.Code {
@@ -1327,6 +1387,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 		s.OfflineMode.Set(false)
 		s.AuthError.Set("")
 	})
+	s.syncUserAvatarAsync(user)
 
 	switch user.Status {
 	case protocol.UserStatusPending:
@@ -1365,8 +1426,14 @@ func (s *AppState) ResetPassword(ctx context.Context, req protocol.ResetPassword
 		s.AuthInfo.Set("")
 	})
 	if err := s.Client.ResetPassword(ctx, req); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return err
+		}
 		s.dispatch(func() { s.AuthError.Set(err.Error()) })
 		return err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	s.dispatch(func() {
 		s.AuthInfo.Set("密码重置成功，请使用新密码登录。")
@@ -1377,7 +1444,19 @@ func (s *AppState) ResetPassword(ctx context.Context, req protocol.ResetPassword
 func (s *AppState) Logout(ctx context.Context, allDevices bool) {
 	s.StopRealtimeLoop()
 	s.cancelAllRuns()
+	uid := s.currentUserID()
 	_ = s.Client.Logout(ctx, allDevices)
+	s.Client.ClearTokens()
+	if s.Store != nil {
+		if uid != "" {
+			_ = s.Store.ClearUserData(uid)
+		}
+		s.mu.Lock()
+		s.prefs.LastUserID = ""
+		p := s.prefs
+		s.mu.Unlock()
+		_ = s.Store.SavePrefs(p)
+	}
 	s.resetSessionSignals(GateLogin, "")
 }
 
@@ -1422,6 +1501,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.organizeSeq = 0
 	s.deletedBots = make(map[string]bool)
 	s.deletedSections = make(map[string]bool)
+	avatarResetSeq := s.clearAvatarCacheLocked()
 	var droppedTasks []*botMutationTask
 	if s.botMutQueue != nil && len(s.botMutQueue.tasks) > 0 {
 		droppedTasks = s.botMutQueue.tasks
@@ -1450,6 +1530,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.dispatch(func() {
 		s.Gate.Set(gate)
 		s.CurrentUser.Set(nil)
+		s.UserAvatar.Set(UserAvatarSnapshot{Version: avatarResetSeq})
 		s.AuthError.Set(errMsg)
 		s.OfflineMode.Set(false)
 		s.Bots.Set(nil)
@@ -3544,6 +3625,52 @@ func (s *AppState) SaveAdminEmbeddingConfig(ctx context.Context, req UpdateAdmin
 	cp := cfg
 	s.dispatch(func() { s.AdminEmbeddingConfig.Set(&cp) })
 	return cfg, nil
+}
+
+// DiscoverAdminModels proxies provider model discovery through the server.
+func (s *AppState) DiscoverAdminModels(ctx context.Context, req protocol.DiscoverModelsRequest) (protocol.DiscoverModelsResponse, error) {
+	return s.Client.DiscoverAdminModels(ctx, req)
+}
+
+// LookupAdminModelCatalog queries the server's cached models.dev metadata catalog.
+func (s *AppState) LookupAdminModelCatalog(ctx context.Context, req protocol.LookupModelMetadataRequest) (protocol.LookupModelMetadataResponse, error) {
+	return s.Client.LookupAdminModelCatalog(ctx, req)
+}
+
+// ActivateAdminModel atomically switches the sole active main chat model and syncs desktop signals.
+func (s *AppState) ActivateAdminModel(ctx context.Context, modelID string) (protocol.ActivateModelResponse, error) {
+	resp, err := s.Client.ActivateAdminModel(ctx, modelID)
+	if err != nil {
+		return protocol.ActivateModelResponse{}, err
+	}
+	settings, settingsErr := s.Client.AdminGetSettings(ctx)
+	adminModels := append([]protocol.AdminModelDTO(nil), resp.Models...)
+	enabledModels := make([]protocol.ModelDTO, 0, 1)
+	for _, m := range adminModels {
+		if m.IsEnabled && m.Provider != protocol.ProviderEmbedding {
+			enabledModels = append(enabledModels, m.ModelDTO)
+		}
+	}
+	if len(enabledModels) == 0 && resp.Model.ID != "" {
+		enabledModels = append(enabledModels, resp.Model.ModelDTO)
+	}
+	activeID := resp.Model.ID
+	s.dispatch(func() {
+		if len(adminModels) > 0 {
+			s.AdminModels.Set(adminModels)
+		}
+		s.Models.Set(enabledModels)
+		if settingsErr == nil {
+			st := settings
+			s.AdminSettings.Set(&st)
+		} else if cur := s.AdminSettings.Peek(); cur != nil && activeID != "" {
+			cp := *cur
+			id := activeID
+			cp.DefaultChatModelID = &id
+			s.AdminSettings.Set(&cp)
+		}
+	})
+	return resp, nil
 }
 
 func (s *AppState) LoadAdminAll(ctx context.Context) error {

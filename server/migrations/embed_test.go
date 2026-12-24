@@ -100,3 +100,50 @@ func TestEmbeddedMigration0004BotSections(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedMigration0005SingleActiveModelUSD(t *testing.T) {
+	raw, err := Files.ReadFile("0005_v17_single_active_model_usd.sql")
+	if err != nil {
+		t.Fatalf("read 0005_v17_single_active_model_usd.sql: %v", err)
+	}
+	sql := string(raw)
+	required := []string{
+		"default_chat_model_id",
+		"WHEN m.is_enabled = true AND EXISTS (",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_models_single_enabled",
+		"WHERE is_enabled = true AND provider <> 'embedding'",
+		"DELETE FROM system_settings",
+		"'usd_to_cny_rate'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0005_v17_single_active_model_usd.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0006UserAvatar(t *testing.T) {
+	raw, err := Files.ReadFile("0006_v18_user_avatar.sql")
+	if err != nil {
+		t.Fatalf("read 0006_v18_user_avatar.sql: %v", err)
+	}
+	sql := string(raw)
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMPTZ NULL",
+		"CREATE TABLE IF NOT EXISTS user_avatars",
+		"REFERENCES users(id) ON DELETE CASCADE",
+		"image/png",
+		"image/jpeg",
+		"image/webp",
+		"2097152",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_user_single_default",
+		"ON bots (user_id)",
+		"WHERE is_default = true AND deleted_at IS NULL",
+		"ON CONFLICT DO NOTHING",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0006_v18_user_avatar.sql missing expected fragment: %s", needle)
+		}
+	}
+}

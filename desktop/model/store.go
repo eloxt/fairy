@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"math"
+	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -18,6 +19,46 @@ import (
 
 	"github.com/eloxt/fairy/shared/protocol"
 )
+
+const (
+	// DefaultServerURL is the fixed production Fairy server endpoint (PRD v1.8 / V4.7).
+	DefaultServerURL = "https://fairy.eloxt.cn"
+	// ServerURLEnvVar optionally overrides DefaultServerURL for local development/preview.
+	ServerURLEnvVar = "FAIRY_SERVER_URL"
+)
+
+// NormalizeServerURL validates and normalizes a Fairy server base URL (http/https with host, no trailing slash).
+func NormalizeServerURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	u.Scheme = scheme
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/"), true
+}
+
+// ResolveServerURL enforces the PRD v1.8 / V4.7 server URL precedence:
+// CLI flag (--server) > environment variable (FAIRY_SERVER_URL) > DefaultServerURL (https://fairy.eloxt.cn).
+// Legacy SQLite server_url entries are intentionally never used to override the default endpoint.
+func ResolveServerURL(flagValue, envValue string) string {
+	if norm, ok := NormalizeServerURL(flagValue); ok {
+		return norm
+	}
+	if norm, ok := NormalizeServerURL(envValue); ok {
+		return norm
+	}
+	return DefaultServerURL
+}
 
 // LocalDraft stores an unsent composer draft per (user_id, bot_id).
 type LocalDraft struct {
@@ -157,6 +198,13 @@ func (s *LocalStore) migrate() error {
 		`CREATE TABLE IF NOT EXISTS cached_users (
 			user_id TEXT PRIMARY KEY,
 			payload TEXT NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS cached_user_avatars (
+			user_id TEXT PRIMARY KEY,
+			avatar_url TEXT NOT NULL DEFAULT '',
+			etag TEXT NOT NULL DEFAULT '',
+			data BLOB NOT NULL,
 			updated_at INTEGER NOT NULL
 		);`,
 		`CREATE TABLE IF NOT EXISTS cached_models (
@@ -306,7 +354,7 @@ func (s *LocalStore) setMeta(key, value string) error {
 
 func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 	p := LocalPrefs{
-		ServerURL:      "http://localhost:8080",
+		ServerURL:      DefaultServerURL,
 		GlobalShortcut: "CommandOrControl+Shift+F",
 		AutoUpdate:     true,
 		Appearance:     "auto",
@@ -314,9 +362,8 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 		SidebarCompact: false,
 		InspectorWidth: DefaultInspectorWidth,
 	}
-	if v, err := s.getMeta("server_url"); err == nil && strings.TrimSpace(v) != "" {
-		p.ServerURL = strings.TrimSpace(v)
-	}
+	// V4.7: Do NOT read legacy server_url from SQLite meta so stale local test addresses
+	// never hijack the production DefaultServerURL (https://fairy.eloxt.cn).
 	if v, err := s.getMeta("last_user_id"); err == nil {
 		p.LastUserID = strings.TrimSpace(v)
 	}
@@ -385,11 +432,7 @@ func normalizeSectionIDList(ids []string) []string {
 }
 
 func (s *LocalStore) SavePrefs(p LocalPrefs) error {
-	if strings.TrimSpace(p.ServerURL) != "" {
-		if err := s.setMeta("server_url", strings.TrimRight(strings.TrimSpace(p.ServerURL), "/")); err != nil {
-			return err
-		}
-	}
+	// V4.7: ServerURL is never persisted to SQLite (resolved strictly from --server > FAIRY_SERVER_URL > DefaultServerURL).
 	if err := s.setMeta("last_user_id", strings.TrimSpace(p.LastUserID)); err != nil {
 		return err
 	}
@@ -472,6 +515,37 @@ func (s *LocalStore) LoadUser(userID string) (*protocol.UserDTO, error) {
 		return nil, err
 	}
 	return &u, nil
+}
+
+func (s *LocalStore) SaveUserAvatar(userID, avatarURL, etag string, data []byte) error {
+	if strings.TrimSpace(userID) == "" || len(data) == 0 {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO cached_user_avatars(user_id, avatar_url, etag, data, updated_at) VALUES(?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id) DO UPDATE SET avatar_url=excluded.avatar_url, etag=excluded.etag, data=excluded.data, updated_at=excluded.updated_at`,
+		userID, strings.TrimSpace(avatarURL), strings.TrimSpace(etag), data, time.Now().UTC().Unix(),
+	)
+	return err
+}
+
+func (s *LocalStore) LoadUserAvatar(userID string) (avatarURL, etag string, data []byte, err error) {
+	if strings.TrimSpace(userID) == "" {
+		return "", "", nil, nil
+	}
+	err = s.db.QueryRow(`SELECT avatar_url, etag, data FROM cached_user_avatars WHERE user_id = ?`, userID).Scan(&avatarURL, &etag, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil, nil
+	}
+	return avatarURL, etag, data, err
+}
+
+func (s *LocalStore) DeleteUserAvatar(userID string) error {
+	if strings.TrimSpace(userID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM cached_user_avatars WHERE user_id = ?`, userID)
+	return err
 }
 
 func (s *LocalStore) ReplaceModels(models []protocol.ModelDTO) error {
@@ -1018,7 +1092,7 @@ func (s *LocalStore) ClearUserData(userID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, tbl := range []string{"cached_users", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "sync_cursors", "drafts"} {
+	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "sync_cursors", "drafts"} {
 		if _, err := tx.Exec(`DELETE FROM `+tbl+` WHERE user_id = ?`, userID); err != nil {
 			return err
 		}

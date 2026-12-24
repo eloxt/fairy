@@ -39,7 +39,8 @@ type Config struct {
 	BootstrapAdminNickname string
 	AllowOrigin            string
 	TrustProxy             bool
-	DefaultUSDToCNYRate    float64
+	ModelsDevCatalogURL    string
+	ModelsDevCachePath     string
 }
 
 func LoadFromEnv(modeOverride string) (Config, error) {
@@ -60,7 +61,8 @@ func LoadFromEnv(modeOverride string) (Config, error) {
 		BootstrapAdminNickname: envString("FAIRY_BOOTSTRAP_ADMIN_NICKNAME", "Owner"),
 		AllowOrigin:            envString("FAIRY_ALLOW_ORIGIN", "*"),
 		TrustProxy:             envBool("FAIRY_TRUST_PROXY", false),
-		DefaultUSDToCNYRate:    envFloat("FAIRY_DEFAULT_USD_TO_CNY_RATE", 7.2),
+		ModelsDevCatalogURL:    strings.TrimSpace(envString("FAIRY_MODELS_DEV_URL", "https://models.dev/api.json")),
+		ModelsDevCachePath:     strings.TrimSpace(os.Getenv("FAIRY_MODELS_DEV_CACHE_PATH")),
 	}
 
 	if strings.TrimSpace(modeOverride) != "" {
@@ -79,9 +81,6 @@ func LoadFromEnv(modeOverride string) (Config, error) {
 	}
 	if cfg.RefreshTokenTTL <= 0 {
 		cfg.RefreshTokenTTL = 30 * 24 * time.Hour
-	}
-	if cfg.DefaultUSDToCNYRate <= 0 {
-		cfg.DefaultUSDToCNYRate = 7.2
 	}
 	return cfg, nil
 }
@@ -120,18 +119,6 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	parsed, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil {
-		return fallback
-	}
-	return parsed
-}
-
-func envFloat(key string, fallback float64) float64 {
-	v, ok := os.LookupEnv(key)
-	if !ok || strings.TrimSpace(v) == "" {
-		return fallback
-	}
-	parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 	if err != nil {
 		return fallback
 	}

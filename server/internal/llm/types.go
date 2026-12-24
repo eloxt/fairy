@@ -97,7 +97,8 @@ type Embedder interface {
 	Embed(ctx context.Context, req EmbedRequest) (EmbedResponse, error)
 }
 
-// ResolveAPIKey resolves api_key_ref using "ENV:VAR_NAME", plain env var name, or literal fallback.
+// ResolveAPIKey resolves api_key_ref using explicit "ENV:VAR_NAME" prefix or literal fallback.
+// Plain env var names without the explicit "ENV:" prefix are intentionally never resolved to prevent host env leakage.
 func ResolveAPIKey(ref string) string {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -105,9 +106,6 @@ func ResolveAPIKey(ref string) string {
 	}
 	if strings.HasPrefix(ref, "ENV:") {
 		return strings.TrimSpace(os.Getenv(strings.TrimPrefix(ref, "ENV:")))
-	}
-	if v := strings.TrimSpace(os.Getenv(ref)); v != "" {
-		return v
 	}
 	return ref
 }

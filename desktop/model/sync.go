@@ -48,11 +48,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		}
 	}
 	if !validSel {
-		if len(sortedBots) > 0 {
-			selectedID = sortedBots[0].ID
-		} else {
-			selectedID = ""
-		}
+		selectedID = pickInitialSelectedBotID(sortedBots)
 	}
 
 	var removedBotIDs []string
@@ -90,6 +86,8 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	for _, removedID := range removedBotIDs {
 		s.notifyBotDeleted(removedID)
 	}
+
+	s.syncUserAvatarAsync(boot.User)
 
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
 	if selectedID != "" {
@@ -217,6 +215,19 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 				_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeBot, &b)
 			}
 		}()
+
+	case protocol.SyncEntityUserState:
+		var u protocol.UserDTO
+		if json.Unmarshal(raw, &u) == nil && u.ID != "" && (uid == "" || u.ID == uid) {
+			if s.Store != nil {
+				_ = s.Store.SaveUser(u)
+			}
+			s.dispatch(func() {
+				cp := u
+				s.CurrentUser.Set(&cp)
+			})
+			s.syncUserAvatarAsync(u)
+		}
 	}
 }
 
@@ -439,6 +450,20 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 					_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeBot, data.BotID)
 				}
 			}()
+		}
+
+	case protocol.UserEventUserUpdated:
+		var data protocol.UserUpdatedEventData
+		if json.Unmarshal(rawData, &data) == nil && data.User.ID != "" && (uid == "" || data.User.ID == uid) {
+			u := data.User
+			if s.Store != nil {
+				_ = s.Store.SaveUser(u)
+			}
+			s.dispatch(func() {
+				cp := u
+				s.CurrentUser.Set(&cp)
+			})
+			s.syncUserAvatarAsync(u)
 		}
 	}
 }

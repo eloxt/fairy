@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,7 +42,6 @@ func newTestEnv(t *testing.T) *testEnv {
 		BootstrapAdminPassword: "OwnerPassword123!",
 		BootstrapAdminNickname: "FairyOwner",
 		AllowOrigin:            "*",
-		DefaultUSDToCNYRate:    7.2,
 	}
 	memStore := store.NewMemoryStore()
 	memBus := realtime.NewMemoryBus()
@@ -510,7 +510,6 @@ func TestE2E_UsageLedger_PriceSnapshot_AndUserAdminConsistency(t *testing.T) {
 	})
 	chatModel := decodeEnvelope[protocol.AdminModelDTO](t, raw).Data
 
-	rate := 7.25
 	embCfg := &protocol.EmbeddingModelConfig{
 		Provider:         protocol.ProviderOpenAICompat,
 		ProviderModelID:  "text-embedding-3-small",
@@ -518,7 +517,6 @@ func TestE2E_UsageLedger_PriceSnapshot_AndUserAdminConsistency(t *testing.T) {
 		PriceInputMicros: 20_000, // $0.02 / 1M tokens
 	}
 	resp, raw := env.doJSON(t, http.MethodPatch, "/v1/admin/settings", ownerAuth.AccessToken, protocol.UpdateSystemSettingsRequest{
-		USDToCNYRate:   &rate,
 		ExtractModelID: &chatModel.ID,
 		EmbeddingModel: embCfg,
 	})
@@ -611,8 +609,8 @@ func TestE2E_UsageLedger_PriceSnapshot_AndUserAdminConsistency(t *testing.T) {
 		t.Fatalf("/v1/usage/me status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	userUsage := decodeEnvelope[protocol.UserUsageResponse](t, raw).Data
-	if userUsage.USDToCNYRate != 7.25 {
-		t.Fatalf("usd_to_cny_rate = %v, want 7.25", userUsage.USDToCNYRate)
+	if strings.Contains(string(raw), "usd_to_cny_rate") || strings.Contains(string(raw), "cost_cny_micros") {
+		t.Fatalf("/v1/usage/me must be pure USD without currency conversion fields: %s", string(raw))
 	}
 	if userUsage.AllTime.Total.CostUSDMicros != 31_000 {
 		t.Fatalf("user total cost = %d, want 31000", userUsage.AllTime.Total.CostUSDMicros)
@@ -657,20 +655,27 @@ func TestE2E_CrossUserBotIsolation_RejectFlow_AndDisabledModelGuard(t *testing.T
 	env := newTestEnv(t)
 	ownerAuth := env.loginOwner(t)
 
-	// Create one disabled default model and verify it is excluded from /v1/models and blocked at chat runtime.
-	resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/models", ownerAuth.AccessToken, protocol.CreateModelRequest{
+	// Seed a disabled model directly at the store layer (admin CreateModel auto-activates the first chat model in V1.7)
+	// and verify it is excluded from /v1/models and blocked at chat runtime with 400 ERR_MODEL_DISABLED.
+	disabledModel, err := env.store.CreateModel(context.Background(), store.Model{
 		Provider:        protocol.ProviderOpenAICompat,
 		ProviderModelID: "gpt-4o-disabled",
 		DisplayName:     "Disabled Model",
-		IsDefault:       true,
+		IsDefault:       false,
 		IsEnabled:       false,
 	})
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create disabled model status=%d body=%s", resp.StatusCode, string(raw))
+	if err != nil {
+		t.Fatalf("seed disabled model: %v", err)
 	}
-	disabledModel := decodeEnvelope[protocol.AdminModelDTO](t, raw).Data
 	if disabledModel.IsEnabled {
 		t.Fatalf("expected disabled model IsEnabled=false")
+	}
+	resp, raw := env.doJSON(t, http.MethodGet, "/v1/models", ownerAuth.AccessToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list /v1/models status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	if models := decodeEnvelope[protocol.ListModelsResponse](t, raw).Data.Models; len(models) != 0 {
+		t.Fatalf("expected disabled model to be excluded from /v1/models, got %+v", models)
 	}
 
 	// Register two users: Dave (approved) and Eve (rejected).

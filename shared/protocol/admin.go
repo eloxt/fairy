@@ -61,18 +61,22 @@ type ModelDTO struct {
 	UpdatedAt             time.Time     `json:"updated_at"`
 }
 
-// AdminModelDTO extends ModelDTO with admin-only provider endpoint & key reference fields.
+// AdminModelDTO extends ModelDTO with admin-only provider endpoint & masked key status fields.
+// Plaintext API keys and raw ciphertexts are never returned to clients.
 type AdminModelDTO struct {
 	ModelDTO
-	BaseURL   *string `json:"base_url,omitempty"`
-	APIKeyRef string  `json:"api_key_ref"`
+	BaseURL      *string `json:"base_url,omitempty"`
+	APIKeyRef    string  `json:"api_key_ref,omitempty"`
+	APIKeyMasked string  `json:"api_key_masked"`
+	HasAPIKey    bool    `json:"has_api_key"`
 }
 
 type CreateModelRequest struct {
 	Provider              ModelProvider `json:"provider"`
 	ProviderModelID       string        `json:"provider_model_id"`
 	BaseURL               *string       `json:"base_url,omitempty"`
-	APIKeyRef             string        `json:"api_key_ref"`
+	APIKey                string        `json:"api_key,omitempty"`
+	APIKeyRef             string        `json:"api_key_ref,omitempty"`
 	DisplayName           string        `json:"display_name"`
 	SupportsTools         bool          `json:"supports_tools"`
 	SupportsCaching       bool          `json:"supports_caching"`
@@ -91,6 +95,7 @@ type UpdateModelRequest struct {
 	Provider              *ModelProvider `json:"provider,omitempty"`
 	ProviderModelID       *string        `json:"provider_model_id,omitempty"`
 	BaseURL               *string        `json:"base_url,omitempty"`
+	APIKey                *string        `json:"api_key,omitempty"`
 	APIKeyRef             *string        `json:"api_key_ref,omitempty"`
 	DisplayName           *string        `json:"display_name,omitempty"`
 	SupportsTools         *bool          `json:"supports_tools,omitempty"`
@@ -104,6 +109,57 @@ type UpdateModelRequest struct {
 	IsDefault             *bool          `json:"is_default,omitempty"`
 	IsEnabled             *bool          `json:"is_enabled,omitempty"`
 	SortOrder             *int           `json:"sort_order,omitempty"`
+}
+
+type ActivateModelResponse struct {
+	Model  AdminModelDTO   `json:"model"`
+	Models []AdminModelDTO `json:"models"`
+}
+
+type DiscoverModelsRequest struct {
+	Provider        ModelProvider `json:"provider"`
+	BaseURL         string        `json:"base_url,omitempty"`
+	APIKey          string        `json:"api_key,omitempty"`
+	ExistingModelID string        `json:"existing_model_id,omitempty"`
+}
+
+type DiscoveredModelDTO struct {
+	ID              string                   `json:"id"`
+	DisplayName     string                   `json:"display_name,omitempty"`
+	CatalogMetadata *ModelCatalogLookupMatch `json:"catalog_metadata,omitempty"`
+}
+
+type DiscoverModelsResponse struct {
+	Provider ModelProvider        `json:"provider"`
+	BaseURL  string               `json:"base_url"`
+	Models   []DiscoveredModelDTO `json:"models"`
+}
+
+type LookupModelMetadataRequest struct {
+	Provider ModelProvider `json:"provider"`
+	ModelID  string        `json:"model_id"`
+}
+
+type ModelCatalogLookupMatch struct {
+	CatalogProvider       string `json:"catalog_provider"`
+	CatalogModelID        string `json:"catalog_model_id"`
+	DisplayName           string `json:"display_name,omitempty"`
+	ContextWindow         int    `json:"context_window"`
+	MaxOutputTokens       int    `json:"max_output_tokens"`
+	PriceInputMicros      int64  `json:"price_input_micros"`
+	PriceCacheWriteMicros int64  `json:"price_cache_write_micros"`
+	PriceCacheReadMicros  int64  `json:"price_cache_read_micros"`
+	PriceOutputMicros     int64  `json:"price_output_micros"`
+	SupportsTools         bool   `json:"supports_tools"`
+	SupportsCaching       bool   `json:"supports_caching"`
+}
+
+type LookupModelMetadataResponse struct {
+	Found   bool                     `json:"found"`
+	Source  string                   `json:"source"`
+	Stale   bool                     `json:"stale,omitempty"`
+	Message string                   `json:"message,omitempty"`
+	Match   *ModelCatalogLookupMatch `json:"match,omitempty"`
 }
 
 type ListModelsResponse struct {
@@ -168,7 +224,7 @@ type UpdateEmbeddingConfigRequest struct {
 }
 
 type SystemSettingsDTO struct {
-	USDToCNYRate          float64               `json:"usd_to_cny_rate"`
+	DefaultChatModelID    *string               `json:"default_chat_model_id,omitempty"`
 	ExtractModelID        *string               `json:"extract_model_id,omitempty"`
 	ContextCompactModelID *string               `json:"context_compact_model_id,omitempty"`
 	EmbeddingModel        *EmbeddingModelConfig `json:"embedding_model,omitempty"`
@@ -177,7 +233,6 @@ type SystemSettingsDTO struct {
 }
 
 type UpdateSystemSettingsRequest struct {
-	USDToCNYRate          *float64              `json:"usd_to_cny_rate,omitempty"`
 	ExtractModelID        *string               `json:"extract_model_id,omitempty"`
 	ContextCompactModelID *string               `json:"context_compact_model_id,omitempty"`
 	EmbeddingModel        *EmbeddingModelConfig `json:"embedding_model,omitempty"`

@@ -44,18 +44,26 @@ func NormalizePlatform(p DevicePlatform) DevicePlatform {
 	}
 }
 
+const (
+	MaxUserAvatarBytes     = 2 * 1024 * 1024
+	MaxUserAvatarDimension = 4096
+	MaxUserAvatarPixels    = 16 * 1024 * 1024
+)
+
 type UserDTO struct {
-	ID           string     `json:"id"`
-	Email        string     `json:"email"`
-	Nickname     string     `json:"nickname"`
-	SignupNote   string     `json:"signup_note,omitempty"`
-	Role         UserRole   `json:"role"`
-	Status       UserStatus `json:"status"`
-	TokenVersion int        `json:"token_version"`
-	ReviewedBy   *string    `json:"reviewed_by,omitempty"`
-	ReviewedAt   *time.Time `json:"reviewed_at,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	ID              string     `json:"id"`
+	Email           string     `json:"email"`
+	Nickname        string     `json:"nickname"`
+	SignupNote      string     `json:"signup_note,omitempty"`
+	Role            UserRole   `json:"role"`
+	Status          UserStatus `json:"status"`
+	TokenVersion    int        `json:"token_version"`
+	AvatarURL       string     `json:"avatar_url,omitempty"`
+	AvatarUpdatedAt *time.Time `json:"avatar_updated_at,omitempty"`
+	ReviewedBy      *string    `json:"reviewed_by,omitempty"`
+	ReviewedAt      *time.Time `json:"reviewed_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 type RegisterRequest struct {
@@ -99,6 +107,16 @@ type ResetPasswordRequest struct {
 	Email       string `json:"email"`
 	Code        string `json:"code"`
 	NewPassword string `json:"new_password"`
+}
+
+type ChangePasswordRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+type ChangePasswordResponse struct {
+	OK                   bool `json:"ok"`
+	RevokedOtherSessions int  `json:"revoked_other_sessions"`
 }
 
 type MeResponse struct {

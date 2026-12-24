@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -68,7 +69,7 @@ func scanUser(row pgx.Row) (User, error) {
 	var role, status string
 	err := row.Scan(
 		&u.ID, &u.Email, &u.PasswordHash, &u.Nickname, &u.SignupNote,
-		&role, &status, &u.TokenVersion, &u.ReviewedBy, &u.ReviewedAt,
+		&role, &status, &u.TokenVersion, &u.AvatarUpdatedAt, &u.ReviewedBy, &u.ReviewedAt,
 		&u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -82,7 +83,7 @@ func scanUser(row pgx.Row) (User, error) {
 	return u, nil
 }
 
-const userSelectCols = `id::text, email::text, password_hash, nickname, signup_note, role, status, token_version, reviewed_by::text, reviewed_at, created_at, updated_at`
+const userSelectCols = `id::text, email::text, password_hash, nickname, signup_note, role, status, token_version, avatar_updated_at, reviewed_by::text, reviewed_at, created_at, updated_at`
 
 func (s *PostgresStore) CreateUser(ctx context.Context, u User) (User, error) {
 	if u.ID == "" {
@@ -161,6 +162,18 @@ func (s *PostgresStore) UpdateUserStatus(ctx context.Context, userID string, sta
 	return scanUser(row)
 }
 
+func (s *PostgresStore) UpdateUserPassword(ctx context.Context, userID, passwordHash string) (User, error) {
+	row := s.db.QueryRow(ctx, `
+		UPDATE users
+		SET password_hash = $2,
+		    updated_at = now()
+		WHERE id = $1::uuid
+		RETURNING `+userSelectCols,
+		userID, passwordHash,
+	)
+	return scanUser(row)
+}
+
 func (s *PostgresStore) UpdateUserPasswordAndBumpTokenVersion(ctx context.Context, userID, passwordHash string) (User, error) {
 	row := s.db.QueryRow(ctx, `
 		UPDATE users
@@ -186,6 +199,97 @@ func (s *PostgresStore) BumpUserTokenVersion(ctx context.Context, userID string)
 	return scanUser(row)
 }
 
+func (s *PostgresStore) UpsertUserAvatar(ctx context.Context, avatar UserAvatar) (User, UserAvatar, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(avatar.UserID)); err != nil {
+		return User{}, UserAvatar{}, ErrNotFound
+	}
+	now := avatar.UpdatedAt.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var (
+		updatedUser User
+		savedAvatar UserAvatar
+	)
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		ptx := tx.(*PostgresStore)
+		var uErr error
+		updatedUser, uErr = scanUser(ptx.db.QueryRow(ctx, `
+			UPDATE users
+			SET avatar_updated_at = $2,
+			    updated_at = now()
+			WHERE id = $1::uuid
+			RETURNING `+userSelectCols,
+			avatar.UserID, now,
+		))
+		if uErr != nil {
+			return uErr
+		}
+		err := ptx.db.QueryRow(ctx, `
+			INSERT INTO user_avatars (user_id, content_type, data, etag, updated_at)
+			VALUES ($1::uuid, $2, $3, $4, $5)
+			ON CONFLICT (user_id) DO UPDATE
+			    SET content_type = EXCLUDED.content_type,
+			        data = EXCLUDED.data,
+			        etag = EXCLUDED.etag,
+			        updated_at = EXCLUDED.updated_at
+			RETURNING user_id::text, content_type, data, etag, updated_at`,
+			avatar.UserID, avatar.ContentType, avatar.Data, avatar.ETag, now,
+		).Scan(&savedAvatar.UserID, &savedAvatar.ContentType, &savedAvatar.Data, &savedAvatar.ETag, &savedAvatar.UpdatedAt)
+		return err
+	})
+	if err != nil {
+		return User{}, UserAvatar{}, err
+	}
+	return updatedUser, savedAvatar, nil
+}
+
+func (s *PostgresStore) GetUserAvatar(ctx context.Context, userID string) (UserAvatar, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(userID)); err != nil {
+		return UserAvatar{}, ErrNotFound
+	}
+	var av UserAvatar
+	err := s.db.QueryRow(ctx, `
+		SELECT user_id::text, content_type, data, etag, updated_at
+		FROM user_avatars
+		WHERE user_id = $1::uuid`, userID,
+	).Scan(&av.UserID, &av.ContentType, &av.Data, &av.ETag, &av.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserAvatar{}, ErrNotFound
+	}
+	if err != nil {
+		return UserAvatar{}, err
+	}
+	return av, nil
+}
+
+func (s *PostgresStore) DeleteUserAvatar(ctx context.Context, userID string) (User, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(userID)); err != nil {
+		return User{}, ErrNotFound
+	}
+	var updatedUser User
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		ptx := tx.(*PostgresStore)
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM user_avatars WHERE user_id = $1::uuid`, userID); err != nil {
+			return err
+		}
+		var uErr error
+		updatedUser, uErr = scanUser(ptx.db.QueryRow(ctx, `
+			UPDATE users
+			SET avatar_updated_at = NULL,
+			    updated_at = now()
+			WHERE id = $1::uuid
+			RETURNING `+userSelectCols,
+			userID,
+		))
+		return uErr
+	})
+	if err != nil {
+		return User{}, err
+	}
+	return updatedUser, nil
+}
+
 func (s *PostgresStore) CreateSession(ctx context.Context, sess UserSession) (UserSession, error) {
 	if sess.ID == "" {
 		sess.ID = uuid.NewString()
@@ -200,6 +304,30 @@ func (s *PostgresStore) CreateSession(ctx context.Context, sess UserSession) (Us
 		&sess.ID, &sess.UserID, &sess.RefreshTokenHash, &sess.DeviceID,
 		&platform, &sess.ExpiresAt, &sess.RevokedAt, &sess.LastSeenAt, &sess.CreatedAt,
 	)
+	if err != nil {
+		return UserSession{}, err
+	}
+	sess.Platform = protocol.DevicePlatform(platform)
+	return sess, nil
+}
+
+func (s *PostgresStore) GetSessionByID(ctx context.Context, sessionID string) (UserSession, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(sessionID)); err != nil {
+		return UserSession{}, ErrNotFound
+	}
+	var sess UserSession
+	var platform string
+	err := s.db.QueryRow(ctx, `
+		SELECT id::text, user_id::text, refresh_token_hash, device_id, platform, expires_at, revoked_at, last_seen_at, created_at
+		FROM user_sessions
+		WHERE id = $1::uuid`, sessionID,
+	).Scan(
+		&sess.ID, &sess.UserID, &sess.RefreshTokenHash, &sess.DeviceID,
+		&platform, &sess.ExpiresAt, &sess.RevokedAt, &sess.LastSeenAt, &sess.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserSession{}, ErrNotFound
+	}
 	if err != nil {
 		return UserSession{}, err
 	}
@@ -228,6 +356,36 @@ func (s *PostgresStore) GetSessionByRefreshHash(ctx context.Context, refreshToke
 	return sess, nil
 }
 
+func (s *PostgresStore) AcquireUserAuthLock(ctx context.Context, userID string) error {
+	_, err := s.db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "user_auth:"+strings.TrimSpace(userID))
+	return err
+}
+
+func (s *PostgresStore) ConsumeSessionForRefresh(ctx context.Context, refreshTokenHash string, now time.Time) (UserSession, error) {
+	var sess UserSession
+	var platform string
+	err := s.db.QueryRow(ctx, `
+		UPDATE user_sessions
+		SET revoked_at = $2
+		WHERE refresh_token_hash = $1
+		  AND revoked_at IS NULL
+		  AND expires_at > $2
+		RETURNING id::text, user_id::text, refresh_token_hash, device_id, platform, expires_at, revoked_at, last_seen_at, created_at`,
+		refreshTokenHash, now.UTC(),
+	).Scan(
+		&sess.ID, &sess.UserID, &sess.RefreshTokenHash, &sess.DeviceID,
+		&platform, &sess.ExpiresAt, &sess.RevokedAt, &sess.LastSeenAt, &sess.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserSession{}, ErrNotFound
+	}
+	if err != nil {
+		return UserSession{}, err
+	}
+	sess.Platform = protocol.DevicePlatform(platform)
+	return sess, nil
+}
+
 func (s *PostgresStore) RevokeSessionByID(ctx context.Context, sessionID string) error {
 	_, err := s.db.Exec(ctx, `UPDATE user_sessions SET revoked_at = now() WHERE id = $1::uuid AND revoked_at IS NULL`, sessionID)
 	return err
@@ -236,6 +394,33 @@ func (s *PostgresStore) RevokeSessionByID(ctx context.Context, sessionID string)
 func (s *PostgresStore) RevokeSessionByRefreshHash(ctx context.Context, refreshTokenHash string) error {
 	_, err := s.db.Exec(ctx, `UPDATE user_sessions SET revoked_at = now() WHERE refresh_token_hash = $1 AND revoked_at IS NULL`, refreshTokenHash)
 	return err
+}
+
+func (s *PostgresStore) RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID string) (int, error) {
+	if strings.TrimSpace(keepSessionID) != "" {
+		if _, err := uuid.Parse(strings.TrimSpace(keepSessionID)); err == nil {
+			tag, err := s.db.Exec(ctx, `
+				UPDATE user_sessions
+				SET revoked_at = now()
+				WHERE user_id = $1::uuid AND id <> $2::uuid AND revoked_at IS NULL`,
+				userID, keepSessionID,
+			)
+			if err != nil {
+				return 0, err
+			}
+			return int(tag.RowsAffected()), nil
+		}
+	}
+	tag, err := s.db.Exec(ctx, `
+		UPDATE user_sessions
+		SET revoked_at = now()
+		WHERE user_id = $1::uuid AND revoked_at IS NULL`,
+		userID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
 }
 
 func (s *PostgresStore) RevokeAllUserSessions(ctx context.Context, userID string) error {
@@ -305,14 +490,38 @@ func scanModel(row pgx.Row) (Model, error) {
 	return m, nil
 }
 
+func (s *PostgresStore) lockSingleEnabledModel(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('fairy_models_single_enabled'))`)
+	return err
+}
+
 func (s *PostgresStore) CreateModel(ctx context.Context, m Model) (Model, error) {
+	if !s.inTx && m.Provider != protocol.ProviderEmbedding && m.IsEnabled {
+		var out Model
+		err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+			var txErr error
+			out, txErr = tx.CreateModel(ctx, m)
+			return txErr
+		})
+		return out, err
+	}
 	if m.ID == "" {
 		m.ID = uuid.NewString()
 	}
-	if m.IsDefault {
-		if _, err := s.db.Exec(ctx, `UPDATE models SET is_default = false, updated_at = now() WHERE is_default = true`); err != nil {
-			return Model{}, err
+	if m.Provider != protocol.ProviderEmbedding {
+		if m.IsEnabled {
+			if err := s.lockSingleEnabledModel(ctx); err != nil {
+				return Model{}, err
+			}
+			m.IsDefault = true
+			if _, err := s.db.Exec(ctx, `UPDATE models SET is_enabled = false, is_default = false, updated_at = now() WHERE provider <> 'embedding' AND (is_enabled = true OR is_default = true)`); err != nil {
+				return Model{}, err
+			}
+		} else {
+			m.IsDefault = false
 		}
+	} else {
+		m.IsDefault = false
 	}
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO models (
@@ -328,7 +537,17 @@ func (s *PostgresStore) CreateModel(ctx context.Context, m Model) (Model, error)
 		m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros,
 		m.IsDefault, m.IsEnabled, m.SortOrder,
 	)
-	return scanModel(row)
+	created, err := scanModel(row)
+	if err != nil {
+		return Model{}, err
+	}
+	if created.Provider != protocol.ProviderEmbedding && created.IsEnabled {
+		rawID, _ := json.Marshal(created.ID)
+		if _, err := s.SetSetting(ctx, "default_chat_model_id", rawID); err != nil {
+			return Model{}, err
+		}
+	}
+	return created, nil
 }
 
 func (s *PostgresStore) GetModelByID(ctx context.Context, id string) (Model, error) {
@@ -336,7 +555,7 @@ func (s *PostgresStore) GetModelByID(ctx context.Context, id string) (Model, err
 }
 
 func (s *PostgresStore) GetDefaultModel(ctx context.Context) (*Model, error) {
-	m, err := scanModel(s.db.QueryRow(ctx, `SELECT `+modelSelectCols+` FROM models WHERE is_default = true AND is_enabled = true AND provider <> 'embedding' LIMIT 1`))
+	m, err := scanModel(s.db.QueryRow(ctx, `SELECT `+modelSelectCols+` FROM models WHERE is_enabled = true AND provider <> 'embedding' ORDER BY is_default DESC, created_at ASC LIMIT 1`))
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -369,10 +588,29 @@ func (s *PostgresStore) ListModels(ctx context.Context, enabledOnly bool) ([]Mod
 }
 
 func (s *PostgresStore) UpdateModel(ctx context.Context, m Model) (Model, error) {
-	if m.IsDefault {
-		if _, err := s.db.Exec(ctx, `UPDATE models SET is_default = false, updated_at = now() WHERE is_default = true AND id <> $1::uuid`, m.ID); err != nil {
-			return Model{}, err
+	if !s.inTx && m.Provider != protocol.ProviderEmbedding && m.IsEnabled {
+		var out Model
+		err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+			var txErr error
+			out, txErr = tx.UpdateModel(ctx, m)
+			return txErr
+		})
+		return out, err
+	}
+	if m.Provider != protocol.ProviderEmbedding {
+		if m.IsEnabled {
+			if err := s.lockSingleEnabledModel(ctx); err != nil {
+				return Model{}, err
+			}
+			m.IsDefault = true
+			if _, err := s.db.Exec(ctx, `UPDATE models SET is_enabled = false, is_default = false, updated_at = now() WHERE provider <> 'embedding' AND id <> $1::uuid AND (is_enabled = true OR is_default = true)`, m.ID); err != nil {
+				return Model{}, err
+			}
+		} else {
+			m.IsDefault = false
 		}
+	} else {
+		m.IsDefault = false
 	}
 	row := s.db.QueryRow(ctx, `
 		UPDATE models
@@ -400,7 +638,57 @@ func (s *PostgresStore) UpdateModel(ctx context.Context, m Model) (Model, error)
 		m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros,
 		m.IsDefault, m.IsEnabled, m.SortOrder,
 	)
-	return scanModel(row)
+	updated, err := scanModel(row)
+	if err != nil {
+		return Model{}, err
+	}
+	if updated.Provider != protocol.ProviderEmbedding && updated.IsEnabled {
+		rawID, _ := json.Marshal(updated.ID)
+		if _, err := s.SetSetting(ctx, "default_chat_model_id", rawID); err != nil {
+			return Model{}, err
+		}
+	}
+	return updated, nil
+}
+
+func (s *PostgresStore) ActivateModel(ctx context.Context, id string) (Model, error) {
+	if !s.inTx {
+		var out Model
+		err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+			var txErr error
+			out, txErr = tx.ActivateModel(ctx, id)
+			return txErr
+		})
+		return out, err
+	}
+	if err := s.lockSingleEnabledModel(ctx); err != nil {
+		return Model{}, err
+	}
+	target, err := s.GetModelByID(ctx, id)
+	if err != nil {
+		return Model{}, err
+	}
+	if !target.Provider.IsChatProvider() {
+		return Model{}, ErrConflict
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE models SET is_enabled = false, is_default = false, updated_at = now() WHERE provider <> 'embedding' AND id <> $1::uuid AND (is_enabled = true OR is_default = true)`, id); err != nil {
+		return Model{}, err
+	}
+	updated, err := scanModel(s.db.QueryRow(ctx, `
+		UPDATE models
+		SET is_enabled = true,
+		    is_default = true,
+		    updated_at = now()
+		WHERE id = $1::uuid
+		RETURNING `+modelSelectCols, id))
+	if err != nil {
+		return Model{}, err
+	}
+	rawID, _ := json.Marshal(updated.ID)
+	if _, err := s.SetSetting(ctx, "default_chat_model_id", rawID); err != nil {
+		return Model{}, err
+	}
+	return updated, nil
 }
 
 func (s *PostgresStore) DeleteModel(ctx context.Context, id string) error {

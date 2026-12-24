@@ -48,19 +48,14 @@ type AdminQuery struct {
 }
 
 type Service struct {
-	store          store.Store
-	defaultCNYRate float64
-	nowFn          func() time.Time
+	store store.Store
+	nowFn func() time.Time
 }
 
-func NewService(st store.Store, defaultCNYRate float64) *Service {
-	if defaultCNYRate <= 0 {
-		defaultCNYRate = 7.2
-	}
+func NewService(st store.Store) *Service {
 	return &Service{
-		store:          st,
-		defaultCNYRate: defaultCNYRate,
-		nowFn:          time.Now,
+		store: st,
+		nowFn: time.Now,
 	}
 }
 
@@ -165,21 +160,8 @@ func (s *Service) RecordUsage(ctx context.Context, in RecordInput) (store.UsageE
 	})
 }
 
-func (s *Service) USDToCNYRate(ctx context.Context) float64 {
-	rec, ok, err := s.store.GetSetting(ctx, "usd_to_cny_rate")
-	if err != nil || !ok {
-		return s.defaultCNYRate
-	}
-	var rate float64
-	if err := json.Unmarshal(rec.ValueJSON, &rate); err == nil && rate > 0 {
-		return rate
-	}
-	return s.defaultCNYRate
-}
-
-// GetUserUsage returns today / this_month / all_time usage summaries for the authenticated user.
+// GetUserUsage returns today / this_month / all_time USD usage summaries for the authenticated user.
 func (s *Service) GetUserUsage(ctx context.Context, userID string) (protocol.UserUsageResponse, error) {
-	rate := s.USDToCNYRate(ctx)
 	entries, err := s.store.ListUsageEntries(ctx, store.UsageQueryFilter{UserID: &userID})
 	if err != nil {
 		return protocol.UserUsageResponse{}, err
@@ -217,16 +199,14 @@ func (s *Service) GetUserUsage(ctx context.Context, userID string) (protocol.Use
 	}
 
 	return protocol.UserUsageResponse{
-		USDToCNYRate: rate,
-		Today:        aggregateUserPeriod(todayEntries, rate, resolveBotName),
-		ThisMonth:    aggregateUserPeriod(monthEntries, rate, resolveBotName),
-		AllTime:      aggregateUserPeriod(entries, rate, resolveBotName),
+		Today:     aggregateUserPeriod(todayEntries, resolveBotName),
+		ThisMonth: aggregateUserPeriod(monthEntries, resolveBotName),
+		AllTime:   aggregateUserPeriod(entries, resolveBotName),
 	}, nil
 }
 
-// GetAdminUsage returns global usage statistics split by 3 call groups, 4 raw call types, user, and model.
+// GetAdminUsage returns global USD usage statistics split by 3 call groups, 4 raw call types, user, and model.
 func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.AdminUsageResponse, error) {
-	rate := s.USDToCNYRate(ctx)
 	filter := store.UsageQueryFilter{
 		UserID:  q.UserID,
 		ModelID: q.ModelID,
@@ -314,16 +294,16 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 	}
 
 	byGroup := []protocol.AdminCallGroupUsageRow{
-		{Group: protocol.CallGroupChat, Summary: groupAccs[protocol.CallGroupChat].build(rate)},
-		{Group: protocol.CallGroupBackgroundMemory, Summary: groupAccs[protocol.CallGroupBackgroundMemory].build(rate)},
-		{Group: protocol.CallGroupEmbedding, Summary: groupAccs[protocol.CallGroupEmbedding].build(rate)},
+		{Group: protocol.CallGroupChat, Summary: groupAccs[protocol.CallGroupChat].build()},
+		{Group: protocol.CallGroupBackgroundMemory, Summary: groupAccs[protocol.CallGroupBackgroundMemory].build()},
+		{Group: protocol.CallGroupEmbedding, Summary: groupAccs[protocol.CallGroupEmbedding].build()},
 	}
 
 	byType := []protocol.AdminCallTypeUsageRow{
-		{CallType: protocol.CallTypeChatMain, Group: protocol.CallGroupChat, Summary: typeAccs[protocol.CallTypeChatMain].build(rate)},
-		{CallType: protocol.CallTypeMemoryExtract, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeMemoryExtract].build(rate)},
-		{CallType: protocol.CallTypeContextCompact, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeContextCompact].build(rate)},
-		{CallType: protocol.CallTypeMemoryEmbedding, Group: protocol.CallGroupEmbedding, Summary: typeAccs[protocol.CallTypeMemoryEmbedding].build(rate)},
+		{CallType: protocol.CallTypeChatMain, Group: protocol.CallGroupChat, Summary: typeAccs[protocol.CallTypeChatMain].build()},
+		{CallType: protocol.CallTypeMemoryExtract, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeMemoryExtract].build()},
+		{CallType: protocol.CallTypeContextCompact, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeContextCompact].build()},
+		{CallType: protocol.CallTypeMemoryEmbedding, Group: protocol.CallGroupEmbedding, Summary: typeAccs[protocol.CallTypeMemoryEmbedding].build()},
 	}
 
 	byUser := make([]protocol.AdminUserUsageRow, 0, len(userAccs))
@@ -333,7 +313,7 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 			UserID:   uid,
 			Email:    u.Email,
 			Nickname: u.Nickname,
-			Summary:  acc.build(rate),
+			Summary:  acc.build(),
 		})
 	}
 	sort.Slice(byUser, func(i, j int) bool {
@@ -354,7 +334,7 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 			ModelID:   mid,
 			Provider:  mk.provider,
 			ModelName: mk.modelName,
-			Summary:   acc.build(rate),
+			Summary:   acc.build(),
 		})
 	}
 	sort.Slice(byModel, func(i, j int) bool {
@@ -365,14 +345,13 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 	})
 
 	return protocol.AdminUsageResponse{
-		From:         q.From,
-		To:           q.To,
-		USDToCNYRate: rate,
-		Total:        totalAcc.build(rate),
-		ByCallGroup:  byGroup,
-		ByCallType:   byType,
-		ByUser:       byUser,
-		ByModel:      byModel,
+		From:        q.From,
+		To:          q.To,
+		Total:       totalAcc.build(),
+		ByCallGroup: byGroup,
+		ByCallType:  byType,
+		ByUser:      byUser,
+		ByModel:     byModel,
 	}, nil
 }
 
@@ -398,7 +377,7 @@ func (a *summaryAcc) add(e store.UsageEntry) {
 	a.costUSDMicros += e.CostUSDMicros
 }
 
-func (a *summaryAcc) build(rate float64) protocol.TokenUsageSummary {
+func (a *summaryAcc) build() protocol.TokenUsageSummary {
 	return protocol.TokenUsageSummary{
 		RequestCount:     a.requestCount,
 		InputTokens:      a.inputTokens,
@@ -407,11 +386,10 @@ func (a *summaryAcc) build(rate float64) protocol.TokenUsageSummary {
 		OutputTokens:     a.outputTokens,
 		CacheHitRate:     protocol.CalculateCacheHitRate(a.inputTokens, a.cacheWriteTokens, a.cacheReadTokens),
 		CostUSDMicros:    a.costUSDMicros,
-		CostCNYMicros:    protocol.ConvertUSDMicrosToCNYMicros(a.costUSDMicros, rate),
 	}
 }
 
-func aggregateUserPeriod(entries []store.UsageEntry, rate float64, resolveBotName func(*string) string) protocol.UsagePeriodSummary {
+func aggregateUserPeriod(entries []store.UsageEntry, resolveBotName func(*string) string) protocol.UsagePeriodSummary {
 	total := newSummaryAcc()
 	chatMain := newSummaryAcc()
 	background := newSummaryAcc()
@@ -444,7 +422,7 @@ func aggregateUserPeriod(entries []store.UsageEntry, rate float64, resolveBotNam
 		byBot = append(byBot, protocol.BotUsageSummary{
 			BotID:   bid,
 			BotName: resolveBotName(bid),
-			Summary: acc.build(rate),
+			Summary: acc.build(),
 		})
 	}
 	sort.Slice(byBot, func(i, j int) bool {
@@ -455,9 +433,9 @@ func aggregateUserPeriod(entries []store.UsageEntry, rate float64, resolveBotNam
 	})
 
 	return protocol.UsagePeriodSummary{
-		Total:      total.build(rate),
-		ChatMain:   chatMain.build(rate),
-		Background: background.build(rate),
+		Total:      total.build(),
+		ChatMain:   chatMain.build(),
+		Background: background.build(),
 		ByBot:      byBot,
 	}
 }

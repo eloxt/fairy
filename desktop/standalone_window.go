@@ -128,6 +128,9 @@ func (m *StandaloneWindowManager) OpenOrFocus(botID string) bool {
 			delete(m.windows, botID)
 		}
 		m.mu.Unlock()
+		if m.sh != nil && m.sh.App != nil {
+			m.sh.App.ClearMemoryConflictForWindow("standalone:" + botID)
+		}
 	}
 
 	handle := factory(opts, onClosed)
@@ -170,6 +173,9 @@ func (m *StandaloneWindowManager) CloseForBot(botID string) {
 	if ok && entry.handle != nil && !entry.handle.IsDestroyed() {
 		entry.handle.Close()
 	}
+	if m.sh != nil && m.sh.App != nil {
+		m.sh.App.ClearMemoryConflictForWindow("standalone:" + botID)
+	}
 }
 
 // CloseAll closes every open standalone bot window (e.g., on logout, account revocation, or quit).
@@ -179,8 +185,10 @@ func (m *StandaloneWindowManager) CloseAll() {
 	}
 	m.mu.Lock()
 	handles := make([]StandaloneWindowHandle, 0, len(m.windows))
+	closedIDs := make([]string, 0, len(m.windows))
 	for id, entry := range m.windows {
 		entry.closed = true
+		closedIDs = append(closedIDs, id)
 		if entry.handle != nil && !entry.handle.IsDestroyed() {
 			handles = append(handles, entry.handle)
 		}
@@ -189,6 +197,11 @@ func (m *StandaloneWindowManager) CloseAll() {
 	m.mu.Unlock()
 	for _, h := range handles {
 		h.Close()
+	}
+	if m.sh != nil && m.sh.App != nil {
+		for _, id := range closedIDs {
+			m.sh.App.ClearMemoryConflictForWindow("standalone:" + id)
+		}
 	}
 }
 

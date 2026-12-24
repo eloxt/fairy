@@ -42,6 +42,9 @@ func (s *Service) ListEnabledModels(ctx context.Context) (protocol.ListModelsRes
 }
 
 func (s *Service) ListBots(ctx context.Context, userID, query string) (protocol.ListBotsResponse, error) {
+	if err := s.ensureDefaultBot(ctx, userID); err != nil {
+		return protocol.ListBotsResponse{}, err
+	}
 	bots, err := s.store.ListBots(ctx, userID, query)
 	if err != nil {
 		return protocol.ListBotsResponse{}, err
@@ -51,6 +54,38 @@ func (s *Service) ListBots(ctx context.Context, userID, query string) (protocol.
 		out = append(out, b.ToDTO())
 	}
 	return protocol.ListBotsResponse{Bots: out}, nil
+}
+
+func (s *Service) ensureDefaultBot(ctx context.Context, userID string) error {
+	defBot, created, err := s.store.EnsureDefaultBot(ctx, userID, nil)
+	if err != nil {
+		return err
+	}
+	if !created {
+		return nil
+	}
+	dto := defBot.ToDTO()
+	payload, _ := json.Marshal(dto)
+	changeSeq, err := s.store.AppendSyncEvent(ctx, store.SyncEvent{
+		UserID:     userID,
+		EntityType: protocol.SyncEntityBot,
+		EntityID:   defBot.ID,
+		Op:         protocol.SyncOpUpsert,
+		Payload:    payload,
+	})
+	if err != nil {
+		return err
+	}
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventBotUpdated,
+		UserID:    userID,
+		ChangeSeq: changeSeq,
+		Data: protocol.BotUpdatedEventData{
+			BotID: dto.ID,
+			Bot:   &dto,
+		},
+	})
+	return nil
 }
 
 func (s *Service) GetBot(ctx context.Context, userID, botID string) (protocol.BotDTO, error) {

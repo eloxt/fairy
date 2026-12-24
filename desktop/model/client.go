@@ -389,13 +389,24 @@ func (c *Client) Refresh(ctx context.Context) (protocol.AuthTokenResponse, error
 }
 
 func (c *Client) Logout(ctx context.Context, allDevices bool) error {
-	refreshTok, _ := c.secrets.Get(refreshTokenSecretKey)
-	err := c.doJSON(ctx, http.MethodPost, "/v1/auth/logout", protocol.LogoutRequest{
-		RefreshToken: refreshTok,
-		AllDevices:   allDevices,
-	}, true, nil)
+	var err error
+	if allDevices {
+		err = c.doJSON(ctx, http.MethodPost, "/v1/auth/logout-all", nil, true, nil)
+	} else {
+		refreshTok, _ := c.secrets.Get(refreshTokenSecretKey)
+		err = c.doJSON(ctx, http.MethodPost, "/v1/auth/logout", protocol.LogoutRequest{
+			RefreshToken: refreshTok,
+			AllDevices:   false,
+		}, true, nil)
+	}
 	c.ClearTokens()
 	return err
+}
+
+func (c *Client) ChangePassword(ctx context.Context, req protocol.ChangePasswordRequest) (protocol.ChangePasswordResponse, error) {
+	var out protocol.ChangePasswordResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/auth/change-password", req, true, &out)
+	return out, err
 }
 
 func (c *Client) ResetPassword(ctx context.Context, req protocol.ResetPasswordRequest) error {
@@ -406,6 +417,148 @@ func (c *Client) Me(ctx context.Context) (protocol.UserDTO, error) {
 	var out protocol.MeResponse
 	err := c.doJSON(ctx, http.MethodGet, "/v1/auth/me", nil, true, &out)
 	return out.User, err
+}
+
+// --- Personal Avatar (PRD v1.8 / V4.7) ---
+
+func (c *Client) UploadMyAvatar(ctx context.Context, data []byte) (protocol.UserDTO, error) {
+	contentType := http.DetectContentType(data)
+	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
+		var tok string
+		var err error
+		if forceRefresh {
+			res, rErr := c.Refresh(ctx)
+			if rErr != nil {
+				return nil, nil, rErr
+			}
+			tok = res.AccessToken
+		} else {
+			tok, err = c.getAccessToken(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.BaseURL()+"/v1/me/avatar", bytes.NewReader(data))
+		if err != nil {
+			return nil, nil, err
+		}
+		req.Header.Set("Content-Type", contentType)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return resp, raw, err
+	}
+
+	resp, raw, err := attempt(false)
+	if err != nil {
+		return protocol.UserDTO{}, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && c.HasRefreshToken() {
+		resp2, raw2, err2 := attempt(true)
+		if err2 != nil {
+			return protocol.UserDTO{}, err2
+		}
+		resp, raw = resp2, raw2
+	}
+	if resp.StatusCode >= 400 {
+		apiErr := parseAPIError(resp.StatusCode, raw)
+		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected {
+			c.notifyRevoked(apiErr.Code, apiErr.Message)
+		} else if resp.StatusCode == http.StatusUnauthorized {
+			c.notifyRevoked(protocol.ErrUnauthorized, apiErr.Message)
+		}
+		return protocol.UserDTO{}, apiErr
+	}
+	var env struct {
+		Data protocol.UserDTO `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return protocol.UserDTO{}, fmt.Errorf("decode upload avatar response: %w", err)
+	}
+	return env.Data, nil
+}
+
+func (c *Client) GetMyAvatar(ctx context.Context, ifNoneMatch string) (data []byte, contentType string, etag string, notModified bool, err error) {
+	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
+		var tok string
+		var tErr error
+		if forceRefresh {
+			res, rErr := c.Refresh(ctx)
+			if rErr != nil {
+				return nil, nil, rErr
+			}
+			tok = res.AccessToken
+		} else {
+			tok, tErr = c.getAccessToken(ctx)
+			if tErr != nil {
+				return nil, nil, tErr
+			}
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL()+"/v1/me/avatar", nil)
+		if reqErr != nil {
+			return nil, nil, reqErr
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if strings.TrimSpace(ifNoneMatch) != "" {
+			req.Header.Set("If-None-Match", strings.TrimSpace(ifNoneMatch))
+		}
+		resp, doErr := c.httpClient.Do(req)
+		if doErr != nil {
+			return nil, nil, doErr
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotModified {
+			return resp, nil, nil
+		}
+		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, int64(protocol.MaxUserAvatarBytes)+1))
+		return resp, raw, rErr
+	}
+
+	resp, raw, err := attempt(false)
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && c.HasRefreshToken() {
+		resp2, raw2, err2 := attempt(true)
+		if err2 != nil {
+			return nil, "", "", false, err2
+		}
+		resp, raw = resp2, raw2
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, resp.Header.Get("Content-Type"), resp.Header.Get("ETag"), true, nil
+	}
+	if resp.StatusCode >= 400 {
+		apiErr := parseAPIError(resp.StatusCode, raw)
+		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected {
+			c.notifyRevoked(apiErr.Code, apiErr.Message)
+		} else if resp.StatusCode == http.StatusUnauthorized {
+			c.notifyRevoked(protocol.ErrUnauthorized, apiErr.Message)
+		}
+		return nil, "", "", false, apiErr
+	}
+	if len(raw) > protocol.MaxUserAvatarBytes {
+		return nil, "", "", false, &APIError{
+			StatusCode: http.StatusRequestEntityTooLarge,
+			Code:       protocol.ErrValidation,
+			Message:    "头像文件大小不能超过 2 MB",
+		}
+	}
+	return raw, resp.Header.Get("Content-Type"), resp.Header.Get("ETag"), false, nil
+}
+
+func (c *Client) DeleteMyAvatar(ctx context.Context) (protocol.UserDTO, error) {
+	var out protocol.UserDTO
+	err := c.doJSON(ctx, http.MethodDelete, "/v1/me/avatar", nil, true, &out)
+	return out, err
 }
 
 // --- Bots & Models ---
@@ -911,6 +1064,24 @@ func (c *Client) AdminUpdateModel(ctx context.Context, modelID string, req proto
 
 func (c *Client) AdminDeleteModel(ctx context.Context, modelID string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/v1/admin/models/"+url.PathEscape(modelID), nil, true, nil)
+}
+
+func (c *Client) DiscoverAdminModels(ctx context.Context, req protocol.DiscoverModelsRequest) (protocol.DiscoverModelsResponse, error) {
+	var out protocol.DiscoverModelsResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/models/discover", req, true, &out)
+	return out, err
+}
+
+func (c *Client) LookupAdminModelCatalog(ctx context.Context, req protocol.LookupModelMetadataRequest) (protocol.LookupModelMetadataResponse, error) {
+	var out protocol.LookupModelMetadataResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/models/lookup", req, true, &out)
+	return out, err
+}
+
+func (c *Client) ActivateAdminModel(ctx context.Context, modelID string) (protocol.ActivateModelResponse, error) {
+	var out protocol.ActivateModelResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/models/"+url.PathEscape(modelID)+"/activate", nil, true, &out)
+	return out, err
 }
 
 func (c *Client) AdminGetEmbeddingConfig(ctx context.Context) (AdminEmbeddingConfigDTO, error) {
