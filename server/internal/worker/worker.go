@@ -366,7 +366,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		return nil
 	}
 
-	model, err := w.resolveTaskModel(ctx, "context_compact_model_id", "context_compact_model", "extract_model_id")
+	model, err := w.resolveTaskModel(ctx, "context_compact_model_id", "context_compact_model")
 	if err != nil {
 		return err
 	}
@@ -449,7 +449,7 @@ func (w *Worker) resolveTaskModel(ctx context.Context, settingKeys ...string) (s
 			}
 		}
 		if modelID != "" {
-			if mod, err := w.store.GetModelByID(ctx, modelID); err == nil && mod.IsEnabled && mod.Provider.IsChatProvider() {
+			if mod, err := w.store.GetModelByID(ctx, modelID); err == nil && mod.Provider.IsChatProvider() {
 				return mod, nil
 			}
 		}

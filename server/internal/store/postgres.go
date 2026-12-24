@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -309,10 +310,17 @@ func (s *PostgresStore) CreateModel(ctx context.Context, m Model) (Model, error)
 	if m.ID == "" {
 		m.ID = uuid.NewString()
 	}
-	if m.IsDefault {
-		if _, err := s.db.Exec(ctx, `UPDATE models SET is_default = false, updated_at = now() WHERE is_default = true`); err != nil {
-			return Model{}, err
+	if m.Provider != protocol.ProviderEmbedding {
+		if m.IsEnabled {
+			m.IsDefault = true
+			if _, err := s.db.Exec(ctx, `UPDATE models SET is_enabled = false, is_default = false, updated_at = now() WHERE provider <> 'embedding' AND (is_enabled = true OR is_default = true)`); err != nil {
+				return Model{}, err
+			}
+		} else {
+			m.IsDefault = false
 		}
+	} else {
+		m.IsDefault = false
 	}
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO models (
@@ -328,7 +336,17 @@ func (s *PostgresStore) CreateModel(ctx context.Context, m Model) (Model, error)
 		m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros,
 		m.IsDefault, m.IsEnabled, m.SortOrder,
 	)
-	return scanModel(row)
+	created, err := scanModel(row)
+	if err != nil {
+		return Model{}, err
+	}
+	if created.Provider != protocol.ProviderEmbedding && created.IsEnabled {
+		rawID, _ := json.Marshal(created.ID)
+		if _, err := s.SetSetting(ctx, "default_chat_model_id", rawID); err != nil {
+			return Model{}, err
+		}
+	}
+	return created, nil
 }
 
 func (s *PostgresStore) GetModelByID(ctx context.Context, id string) (Model, error) {
@@ -336,7 +354,7 @@ func (s *PostgresStore) GetModelByID(ctx context.Context, id string) (Model, err
 }
 
 func (s *PostgresStore) GetDefaultModel(ctx context.Context) (*Model, error) {
-	m, err := scanModel(s.db.QueryRow(ctx, `SELECT `+modelSelectCols+` FROM models WHERE is_default = true AND is_enabled = true AND provider <> 'embedding' LIMIT 1`))
+	m, err := scanModel(s.db.QueryRow(ctx, `SELECT `+modelSelectCols+` FROM models WHERE is_enabled = true AND provider <> 'embedding' ORDER BY is_default DESC, created_at ASC LIMIT 1`))
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -369,10 +387,17 @@ func (s *PostgresStore) ListModels(ctx context.Context, enabledOnly bool) ([]Mod
 }
 
 func (s *PostgresStore) UpdateModel(ctx context.Context, m Model) (Model, error) {
-	if m.IsDefault {
-		if _, err := s.db.Exec(ctx, `UPDATE models SET is_default = false, updated_at = now() WHERE is_default = true AND id <> $1::uuid`, m.ID); err != nil {
-			return Model{}, err
+	if m.Provider != protocol.ProviderEmbedding {
+		if m.IsEnabled {
+			m.IsDefault = true
+			if _, err := s.db.Exec(ctx, `UPDATE models SET is_enabled = false, is_default = false, updated_at = now() WHERE provider <> 'embedding' AND id <> $1::uuid AND (is_enabled = true OR is_default = true)`, m.ID); err != nil {
+				return Model{}, err
+			}
+		} else {
+			m.IsDefault = false
 		}
+	} else {
+		m.IsDefault = false
 	}
 	row := s.db.QueryRow(ctx, `
 		UPDATE models
@@ -400,7 +425,45 @@ func (s *PostgresStore) UpdateModel(ctx context.Context, m Model) (Model, error)
 		m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros,
 		m.IsDefault, m.IsEnabled, m.SortOrder,
 	)
-	return scanModel(row)
+	updated, err := scanModel(row)
+	if err != nil {
+		return Model{}, err
+	}
+	if updated.Provider != protocol.ProviderEmbedding && updated.IsEnabled {
+		rawID, _ := json.Marshal(updated.ID)
+		if _, err := s.SetSetting(ctx, "default_chat_model_id", rawID); err != nil {
+			return Model{}, err
+		}
+	}
+	return updated, nil
+}
+
+func (s *PostgresStore) ActivateModel(ctx context.Context, id string) (Model, error) {
+	target, err := s.GetModelByID(ctx, id)
+	if err != nil {
+		return Model{}, err
+	}
+	if !target.Provider.IsChatProvider() {
+		return Model{}, ErrConflict
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE models SET is_enabled = false, is_default = false, updated_at = now() WHERE provider <> 'embedding' AND id <> $1::uuid AND (is_enabled = true OR is_default = true)`, id); err != nil {
+		return Model{}, err
+	}
+	updated, err := scanModel(s.db.QueryRow(ctx, `
+		UPDATE models
+		SET is_enabled = true,
+		    is_default = true,
+		    updated_at = now()
+		WHERE id = $1::uuid
+		RETURNING `+modelSelectCols, id))
+	if err != nil {
+		return Model{}, err
+	}
+	rawID, _ := json.Marshal(updated.ID)
+	if _, err := s.SetSetting(ctx, "default_chat_model_id", rawID); err != nil {
+		return Model{}, err
+	}
+	return updated, nil
 }
 
 func (s *PostgresStore) DeleteModel(ctx context.Context, id string) error {

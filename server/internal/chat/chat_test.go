@@ -26,7 +26,7 @@ func setupChatTest(t *testing.T, fp *llm.FakeProvider) (*Service, *store.MemoryS
 	st := store.NewMemoryStore()
 	bus := realtime.NewMemoryBus()
 	cache := realtime.NewMemoryStateCache()
-	usageSvc := usage.NewService(st, 7.2)
+	usageSvc := usage.NewService(st)
 	router := llm.NewRouter(st, usageSvc, nil)
 	router.RegisterProvider(protocol.ProviderAnthropic, fp)
 	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
@@ -384,7 +384,7 @@ func TestTerminalSSE_ReleasesSingleFlightBeforeEvent_ZeroBotBusy(t *testing.T) {
 		MemoryStateCache: realtime.NewMemoryStateCache(),
 		releaseDelay:     8 * time.Millisecond,
 	}
-	usageSvc := usage.NewService(st, 7.2)
+	usageSvc := usage.NewService(st)
 	router := llm.NewRouter(st, usageSvc, nil)
 	router.RegisterProvider(protocol.ProviderAnthropic, fp)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
@@ -503,7 +503,7 @@ func TestCrossInstanceStopRun_ZeroCharReturnsEmptyCanceled(t *testing.T) {
 	st := store.NewMemoryStore()
 	bus := realtime.NewMemoryBus()
 	cache := realtime.NewMemoryStateCache()
-	usageSvc := usage.NewService(st, 7.2)
+	usageSvc := usage.NewService(st)
 	router := llm.NewRouter(st, usageSvc, nil)
 	router.RegisterProvider(protocol.ProviderAnthropic, fp)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
@@ -584,7 +584,7 @@ func TestChat_AlwaysUsesPlatformDefaultModel_AndAlwaysSchedulesAutoMemory(t *tes
 		ContextWindow:   128000,
 		MaxOutputTokens: 4096,
 		IsDefault:       false,
-		IsEnabled:       true,
+		IsEnabled:       false,
 	})
 	if err != nil {
 		t.Fatalf("CreateModel B: %v", err)
@@ -629,10 +629,9 @@ func TestChat_AlwaysUsesPlatformDefaultModel_AndAlwaysSchedulesAutoMemory(t *tes
 		t.Fatalf("expected memory_extract job scheduled even when legacy bot AutoMemoryEnabled=false, jobs=%+v", jobs)
 	}
 
-	// Admin switches platform default model to Model B.
-	modelB.IsDefault = true
-	if _, err := st.UpdateModel(ctx, modelB); err != nil {
-		t.Fatalf("UpdateModel B default: %v", err)
+	// Admin atomically activates Model B as the sole active platform chat model (PRD v1.7).
+	if _, err := st.ActivateModel(ctx, modelB.ID); err != nil {
+		t.Fatalf("ActivateModel B: %v", err)
 	}
 
 	// Turn 2 on the SAME legacy bot (still storing ModelID=&modelA.ID) MUST immediately use Model B!

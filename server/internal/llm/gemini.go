@@ -34,7 +34,11 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 		baseURL = strings.TrimRight(strings.TrimSpace(*req.Model.BaseURL), "/")
 	}
 	apiKey := ResolveAPIKey(req.Model.APIKeyRef)
-	endpoint := fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", baseURL, url.PathEscape(req.Model.ProviderModelID))
+	prefix := baseURL + "/v1beta"
+	if strings.HasSuffix(strings.ToLower(baseURL), "/v1beta") || strings.HasSuffix(strings.ToLower(baseURL), "/v1") {
+		prefix = baseURL
+	}
+	endpoint := fmt.Sprintf("%s/models/%s:streamGenerateContent?alt=sse", prefix, url.PathEscape(req.Model.ProviderModelID))
 	if apiKey != "" {
 		endpoint += "&key=" + url.QueryEscape(apiKey)
 	}

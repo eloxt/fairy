@@ -18,7 +18,7 @@ func setupWorkerTest(t *testing.T, fp *llm.FakeProvider) (*Worker, *store.Memory
 	t.Helper()
 	st := store.NewMemoryStore()
 	bus := realtime.NewMemoryBus()
-	usageSvc := usage.NewService(st, 7.2)
+	usageSvc := usage.NewService(st)
 	router := llm.NewRouter(st, usageSvc, nil)
 	router.RegisterProvider(protocol.ProviderAnthropic, fp)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
@@ -296,5 +296,89 @@ func TestWorker_MemoryExtractAlwaysEnabled_LegacyFalseAndSoftBufferPause(t *test
 	entries, _ := st.ListUsageEntries(ctx, store.UsageQueryFilter{CallTypes: []protocol.UsageCallType{protocol.CallTypeMemoryExtract}})
 	if len(entries) != 1 {
 		t.Fatalf("expected soft-buffer pause to skip second LLM extraction call, got %d ledger entries", len(entries))
+	}
+}
+
+func TestWorker_InactiveSavedModelForExtractAndCompactFallback(t *testing.T) {
+	fp := llm.NewFakeProvider(
+		llm.FakeStreamStep{
+			Chunks: []string{`[]`},
+			Usage:  llm.TokenUsage{InputTokens: 1000, OutputTokens: 500},
+		},
+		llm.FakeStreamStep{
+			Chunks: []string{`{"summary":"Compacted via active default model.","key_entities":["Default"]}`},
+			Usage:  llm.TokenUsage{InputTokens: 1000, OutputTokens: 200},
+		},
+	)
+	w, st, _, bot := setupWorkerTest(t, fp)
+	w.router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
+	ctx := context.Background()
+
+	// Create an INACTIVE saved model (IsEnabled=false) and bind it to extract_model_id only.
+	// Leave context_compact_model_id unset so topic_compact must fall back directly to active main model (m1), NOT extract_model_id!
+	inactiveMod, err := st.CreateModel(ctx, store.Model{
+		ID:                "m-inactive-extract",
+		Provider:          protocol.ProviderOpenAICompat,
+		ProviderModelID:   "gpt-4o-mini",
+		DisplayName:       "GPT-4o Mini",
+		PriceInputMicros:  150_000,
+		PriceOutputMicros: 600_000,
+		IsEnabled:         false,
+		IsDefault:         false,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel inactive: %v", err)
+	}
+	rawID, _ := json.Marshal(inactiveMod.ID)
+	_, _ = st.SetSetting(ctx, "extract_model_id", rawID)
+
+	now := time.Now().UTC()
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID:      "msg-inact-1",
+		BotID:   bot.ID,
+		UserID:  "user-1",
+		Role:    protocol.MessageRoleUser,
+		Content: "Testing inactive extract model.",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	seg, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID:       "seg-inact-1",
+		BotID:    bot.ID,
+		UserID:   "user-1",
+		StartSeq: 1,
+		EndSeq:   1,
+		Status:   store.TopicSegmentClosed,
+	})
+
+	extPayload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID})
+	_, _ = st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindMemoryExtract,
+		DedupeKey: "inact-extract",
+		Payload:   extPayload,
+		RunAfter:  now,
+	})
+	cmpPayload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID, "segment_id": seg.ID})
+	_, _ = st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindTopicCompact,
+		DedupeKey: "inact-compact",
+		Payload:   cmpPayload,
+		RunAfter:  now.Add(time.Millisecond),
+	})
+
+	for i := 0; i < 2; i++ {
+		if ok, err := w.ProcessOne(ctx, now.Add(time.Second)); err != nil || !ok {
+			t.Fatalf("ProcessOne %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+
+	reqs := fp.CapturedRequests()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(reqs))
+	}
+	if reqs[0].Model.ID != inactiveMod.ID {
+		t.Fatalf("extract should use inactive saved model %s, got %s", inactiveMod.ID, reqs[0].Model.ID)
+	}
+	if reqs[1].Model.ID != "m1" {
+		t.Fatalf("compact with unset context_compact_model_id should follow active main model m1, got %s", reqs[1].Model.ID)
 	}
 }

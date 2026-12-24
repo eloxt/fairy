@@ -31,6 +31,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 		baseURL = strings.TrimRight(strings.TrimSpace(*req.Model.BaseURL), "/")
 	}
 	endpoint := baseURL + "/v1/messages"
+	if strings.HasSuffix(strings.ToLower(baseURL), "/v1") {
+		endpoint = baseURL + "/messages"
+	}
 
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {

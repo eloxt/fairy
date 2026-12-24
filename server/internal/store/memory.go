@@ -68,11 +68,6 @@ func newMemState() *memState {
 		resetCodes: make(map[string]PasswordResetCode),
 		models:     make(map[string]Model),
 		settings: map[string]SettingRecord{
-			"usd_to_cny_rate": {
-				Key:       "usd_to_cny_rate",
-				ValueJSON: []byte("7.2"),
-				UpdatedAt: now,
-			},
 			"memory_budget": {
 				Key:       "memory_budget",
 				ValueJSON: []byte(`{"hot_max_tokens":2500,"hot_max_count":100,"soft_buffer_ratio":0.2}`),
@@ -554,14 +549,28 @@ func (m *MemoryStore) CreateModel(_ context.Context, mod Model) (Model, error) {
 		mod.CreatedAt = now
 	}
 	mod.UpdatedAt = now
-	if mod.IsDefault {
-		for id, existing := range m.state.models {
-			if existing.IsDefault {
-				existing.IsDefault = false
-				existing.UpdatedAt = now
-				m.state.models[id] = existing
+	if mod.Provider != protocol.ProviderEmbedding {
+		if mod.IsEnabled {
+			mod.IsDefault = true
+			for id, existing := range m.state.models {
+				if existing.Provider != protocol.ProviderEmbedding && (existing.IsEnabled || existing.IsDefault) {
+					existing.IsEnabled = false
+					existing.IsDefault = false
+					existing.UpdatedAt = now
+					m.state.models[id] = existing
+				}
 			}
+			rawID, _ := json.Marshal(mod.ID)
+			m.state.settings["default_chat_model_id"] = SettingRecord{
+				Key:       "default_chat_model_id",
+				ValueJSON: rawID,
+				UpdatedAt: now,
+			}
+		} else {
+			mod.IsDefault = false
 		}
+	} else {
+		mod.IsDefault = false
 	}
 	m.state.models[mod.ID] = mod
 	return mod, nil
@@ -580,13 +589,20 @@ func (m *MemoryStore) GetModelByID(_ context.Context, id string) (Model, error) 
 func (m *MemoryStore) GetDefaultModel(_ context.Context) (*Model, error) {
 	unlock := m.lock()
 	defer unlock()
+	var fallback *Model
 	for _, mod := range m.state.models {
-		if mod.IsDefault && mod.IsEnabled && mod.Provider != protocol.ProviderEmbedding {
-			cp := mod
-			return &cp, nil
+		if mod.IsEnabled && mod.Provider != protocol.ProviderEmbedding {
+			if mod.IsDefault {
+				cp := mod
+				return &cp, nil
+			}
+			if fallback == nil || mod.CreatedAt.Before(fallback.CreatedAt) {
+				cp := mod
+				fallback = &cp
+			}
 		}
 	}
-	return nil, nil
+	return fallback, nil
 }
 
 func (m *MemoryStore) ListModels(_ context.Context, enabledOnly bool) ([]Model, error) {
@@ -615,18 +631,65 @@ func (m *MemoryStore) UpdateModel(_ context.Context, mod Model) (Model, error) {
 		return Model{}, ErrNotFound
 	}
 	now := time.Now().UTC()
-	if mod.IsDefault {
-		for id, existing := range m.state.models {
-			if id != mod.ID && existing.IsDefault {
-				existing.IsDefault = false
-				existing.UpdatedAt = now
-				m.state.models[id] = existing
+	if mod.Provider != protocol.ProviderEmbedding {
+		if mod.IsEnabled {
+			mod.IsDefault = true
+			for id, existing := range m.state.models {
+				if id != mod.ID && existing.Provider != protocol.ProviderEmbedding && (existing.IsEnabled || existing.IsDefault) {
+					existing.IsEnabled = false
+					existing.IsDefault = false
+					existing.UpdatedAt = now
+					m.state.models[id] = existing
+				}
 			}
+			rawID, _ := json.Marshal(mod.ID)
+			m.state.settings["default_chat_model_id"] = SettingRecord{
+				Key:       "default_chat_model_id",
+				ValueJSON: rawID,
+				UpdatedAt: now,
+			}
+		} else {
+			mod.IsDefault = false
 		}
+	} else {
+		mod.IsDefault = false
 	}
 	mod.UpdatedAt = now
 	m.state.models[mod.ID] = mod
 	return mod, nil
+}
+
+func (m *MemoryStore) ActivateModel(_ context.Context, id string) (Model, error) {
+	unlock := m.lock()
+	defer unlock()
+	target, ok := m.state.models[id]
+	if !ok {
+		return Model{}, ErrNotFound
+	}
+	if !target.Provider.IsChatProvider() {
+		return Model{}, ErrConflict
+	}
+	now := time.Now().UTC()
+	for otherID, existing := range m.state.models {
+		if otherID != id && existing.Provider != protocol.ProviderEmbedding && (existing.IsEnabled || existing.IsDefault) {
+			existing.IsEnabled = false
+			existing.IsDefault = false
+			existing.UpdatedAt = now
+			m.state.models[otherID] = existing
+		}
+	}
+	target.IsEnabled = true
+	target.IsDefault = true
+	target.UpdatedAt = now
+	m.state.models[id] = target
+
+	rawID, _ := json.Marshal(id)
+	m.state.settings["default_chat_model_id"] = SettingRecord{
+		Key:       "default_chat_model_id",
+		ValueJSON: rawID,
+		UpdatedAt: now,
+	}
+	return target, nil
 }
 
 func (m *MemoryStore) DeleteModel(_ context.Context, id string) error {

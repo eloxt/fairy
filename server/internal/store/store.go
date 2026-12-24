@@ -113,11 +113,20 @@ func (m Model) ToDTO() protocol.ModelDTO {
 }
 
 func (m Model) ToAdminDTO() protocol.AdminModelDTO {
-	return protocol.AdminModelDTO{
-		ModelDTO:  m.ToDTO(),
-		BaseURL:   m.BaseURL,
-		APIKeyRef: m.APIKeyRef,
+	dto := protocol.AdminModelDTO{
+		ModelDTO: m.ToDTO(),
+		BaseURL:  m.BaseURL,
 	}
+	if m.APIKeyRef != "" {
+		dto.HasAPIKey = true
+		if len(m.APIKeyRef) >= 4 && m.APIKeyRef[:4] == "ENV:" {
+			dto.APIKeyRef = m.APIKeyRef
+			dto.APIKeyMasked = m.APIKeyRef
+		} else {
+			dto.APIKeyMasked = "****"
+		}
+	}
+	return dto
 }
 
 type SettingRecord struct {
@@ -274,6 +283,7 @@ type Store interface {
 	GetDefaultModel(ctx context.Context) (*Model, error)
 	ListModels(ctx context.Context, enabledOnly bool) ([]Model, error)
 	UpdateModel(ctx context.Context, m Model) (Model, error)
+	ActivateModel(ctx context.Context, id string) (Model, error)
 	DeleteModel(ctx context.Context, id string) error
 
 	// System settings

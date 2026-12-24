@@ -268,3 +268,79 @@ func TestV16BotSectionsAndOrganizeProtocolSerialization(t *testing.T) {
 		t.Fatalf("marshal UserEventBotSectionUpdated: %v", err)
 	}
 }
+
+func TestV17PureUSDAndModelDiscoveryProtocolSerialization(t *testing.T) {
+	settings := SystemSettingsDTO{
+		MemoryBudget: MemoryBudgetConfig{
+			HotMaxTokens:    2500,
+			HotMaxCount:     100,
+			SoftBufferRatio: 0.2,
+		},
+	}
+	rawSettings, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatalf("marshal SystemSettingsDTO: %v", err)
+	}
+	var settingsMap map[string]any
+	if err := json.Unmarshal(rawSettings, &settingsMap); err != nil {
+		t.Fatalf("unmarshal SystemSettingsDTO: %v", err)
+	}
+	if _, exists := settingsMap["usd_to_cny_rate"]; exists {
+		t.Fatalf("usd_to_cny_rate must not exist in SystemSettingsDTO: %s", string(rawSettings))
+	}
+
+	usageResp := UserUsageResponse{
+		AllTime: UsagePeriodSummary{
+			Total: TokenUsageSummary{
+				RequestCount:  2,
+				InputTokens:   1000,
+				OutputTokens:  500,
+				CostUSDMicros: 21000,
+			},
+		},
+	}
+	rawUsage, err := json.Marshal(usageResp)
+	if err != nil {
+		t.Fatalf("marshal UserUsageResponse: %v", err)
+	}
+	var usageMap map[string]any
+	if err := json.Unmarshal(rawUsage, &usageMap); err != nil {
+		t.Fatalf("unmarshal UserUsageResponse: %v", err)
+	}
+	if _, exists := usageMap["usd_to_cny_rate"]; exists {
+		t.Fatalf("usd_to_cny_rate must not exist in UserUsageResponse: %s", string(rawUsage))
+	}
+	allTime := usageMap["all_time"].(map[string]any)["total"].(map[string]any)
+	if _, exists := allTime["cost_cny_micros"]; exists {
+		t.Fatalf("cost_cny_micros must not exist in TokenUsageSummary: %s", string(rawUsage))
+	}
+
+	lookupResp := LookupModelMetadataResponse{
+		Found:  true,
+		Source: "models.dev",
+		Match: &ModelCatalogLookupMatch{
+			CatalogProvider:       "anthropic",
+			CatalogModelID:        "claude-sonnet-4-20250514",
+			DisplayName:           "Claude Sonnet 4",
+			ContextWindow:         200000,
+			MaxOutputTokens:       64000,
+			PriceInputMicros:      3_000_000,
+			PriceCacheWriteMicros: 3_750_000,
+			PriceCacheReadMicros:  300_000,
+			PriceOutputMicros:     15_000_000,
+			SupportsTools:         true,
+			SupportsCaching:       true,
+		},
+	}
+	rawLookup, err := json.Marshal(lookupResp)
+	if err != nil {
+		t.Fatalf("marshal LookupModelMetadataResponse: %v", err)
+	}
+	var decodedLookup LookupModelMetadataResponse
+	if err := json.Unmarshal(rawLookup, &decodedLookup); err != nil {
+		t.Fatalf("unmarshal LookupModelMetadataResponse: %v", err)
+	}
+	if !decodedLookup.Found || decodedLookup.Match == nil || decodedLookup.Match.PriceInputMicros != 3_000_000 {
+		t.Fatalf("unexpected decoded lookup response: %+v", decodedLookup)
+	}
+}

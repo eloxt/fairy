@@ -34,6 +34,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 
 	mux.Handle("GET /v1/admin/models", adminOnly(h.handleListModels))
 	mux.Handle("POST /v1/admin/models", adminOnly(h.handleCreateModel))
+	mux.Handle("POST /v1/admin/models/discover", adminOnly(h.handleDiscoverModels))
+	mux.Handle("POST /v1/admin/models/lookup", adminOnly(h.handleLookupModelMetadata))
+	mux.Handle("POST /v1/admin/models/{id}/activate", adminOnly(h.handleActivateModel))
 	mux.Handle("PATCH /v1/admin/models/{id}", adminOnly(h.handleUpdateModel))
 	mux.Handle("DELETE /v1/admin/models/{id}", adminOnly(h.handleDeleteModel))
 
@@ -148,6 +151,43 @@ func (h *Handler) handleDeleteModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteOK(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleActivateModel(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.ActivateModel(r.Context(), r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
+	var req protocol.DiscoverModelsRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.DiscoverModels(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleLookupModelMetadata(w http.ResponseWriter, r *http.Request) {
+	var req protocol.LookupModelMetadataRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.LookupModelMetadata(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleGetSettings(w http.ResponseWriter, r *http.Request) {

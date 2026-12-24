@@ -110,7 +110,7 @@ func TestRound1_P1_AdminModelRouting_ExtractAndCompact(t *testing.T) {
 	env, token, bot, _ := newPhase2TestEnv(t, fp, nil)
 	ctx := context.Background()
 
-	// Create dedicated extract and compact models
+	// Create dedicated saved (inactive) extract and compact models without displacing the sole active chat model
 	createModel := func(name, providerID string) protocol.AdminModelDTO {
 		resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/models", token, protocol.CreateModelRequest{
 			Provider:          protocol.ProviderOpenAICompat,
@@ -120,7 +120,7 @@ func TestRound1_P1_AdminModelRouting_ExtractAndCompact(t *testing.T) {
 			MaxOutputTokens:   4096,
 			PriceInputMicros:  1000000,
 			PriceOutputMicros: 2000000,
-			IsEnabled:         true,
+			IsEnabled:         false,
 		})
 		if resp.StatusCode != http.StatusCreated {
 			t.Fatalf("create model %s failed: %d %s", name, resp.StatusCode, raw)
@@ -375,7 +375,7 @@ func TestRound1_P1_WorkerActionUpdateAndPersistedCursor(t *testing.T) {
 	memStore := store.NewMemoryStore()
 	memBus := realtime.NewMemoryBus()
 	memCache := realtime.NewMemoryStateCache()
-	usageSvc := usage.NewService(memStore, 7.2)
+	usageSvc := usage.NewService(memStore)
 
 	fp := llm.NewFakeProvider()
 	router := llm.NewRouter(memStore, usageSvc, nil)
@@ -390,7 +390,6 @@ func TestRound1_P1_WorkerActionUpdateAndPersistedCursor(t *testing.T) {
 		RefreshTokenTTL:        24 * time.Hour,
 		BootstrapAdminEmail:    "owner@fairy.test",
 		BootstrapAdminPassword: "OwnerPassword123!",
-		DefaultUSDToCNYRate:    7.2,
 	}
 	application := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{LLMRouter: router})
 	if err := application.Bootstrap(ctx); err != nil {
@@ -519,7 +518,6 @@ func TestRound1_P1_CrossInstanceStreamAndStop(t *testing.T) {
 		BootstrapAdminEmail:    "owner@fairy.test",
 		BootstrapAdminPassword: "OwnerPassword123!",
 		AllowOrigin:            "*",
-		DefaultUSDToCNYRate:    7.2,
 	}
 
 	// Slow stream on Instance A
@@ -528,7 +526,7 @@ func TestRound1_P1_CrossInstanceStreamAndStop(t *testing.T) {
 		ChunkDelay: 120 * time.Millisecond,
 		Usage:      llm.TokenUsage{InputTokens: 30, OutputTokens: 12},
 	})
-	usageA := usage.NewService(sharedStore, 7.2)
+	usageA := usage.NewService(sharedStore)
 	routerA := llm.NewRouter(sharedStore, usageA, nil)
 	routerA.RegisterProvider(protocol.ProviderAnthropic, fpA)
 	routerA.SetEmbedder(llm.NewFakeEmbedder(16))
@@ -539,7 +537,7 @@ func TestRound1_P1_CrossInstanceStreamAndStop(t *testing.T) {
 	}
 
 	// Instance B shares store/bus/cache but has its own empty local runs map!
-	usageB := usage.NewService(sharedStore, 7.2)
+	usageB := usage.NewService(sharedStore)
 	routerB := llm.NewRouter(sharedStore, usageB, nil)
 	routerB.RegisterProvider(protocol.ProviderAnthropic, llm.NewFakeProvider())
 	routerB.SetEmbedder(llm.NewFakeEmbedder(16))
@@ -851,7 +849,6 @@ func TestRound1_P2_ResetPasswordRateLimit_AndTrustProxy(t *testing.T) {
 		BootstrapAdminPassword: "OwnerPassword123!",
 		AllowOrigin:            "*",
 		TrustProxy:             false,
-		DefaultUSDToCNYRate:    7.2,
 	}
 	memStore := store.NewMemoryStore()
 	memBus := realtime.NewMemoryBus()
@@ -956,7 +953,6 @@ func TestRound1_P2_ShutdownCancelsSSE(t *testing.T) {
 		BootstrapAdminEmail:    "owner@fairy.test",
 		BootstrapAdminPassword: "OwnerPassword123!",
 		AllowOrigin:            "*",
-		DefaultUSDToCNYRate:    7.2,
 	}
 	memStore := store.NewMemoryStore()
 	memBus := realtime.NewMemoryBus()
@@ -1144,7 +1140,6 @@ func TestRound1_PM5_GlobalEmbeddingConfigAndBilling(t *testing.T) {
 		BootstrapAdminEmail:    "owner@fairy.test",
 		BootstrapAdminPassword: "OwnerPassword123!",
 		AllowOrigin:            "*",
-		DefaultUSDToCNYRate:    7.2,
 	}
 	memStore := store.NewMemoryStore()
 	memBus := realtime.NewMemoryBus()

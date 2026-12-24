@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"math"
 	"math/big"
 	"time"
 )
@@ -45,7 +44,7 @@ func CallTypeToGroup(c UsageCallType) UsageCallGroup {
 	}
 }
 
-// TokenUsageSummary aggregates 4-dimensional token usage, cache hit rate, and micro-currency cost.
+// TokenUsageSummary aggregates 4-dimensional token usage, cache hit rate, and micro-USD cost.
 type TokenUsageSummary struct {
 	RequestCount     int64   `json:"request_count"`
 	InputTokens      int64   `json:"input_tokens"`
@@ -54,7 +53,6 @@ type TokenUsageSummary struct {
 	OutputTokens     int64   `json:"output_tokens"`
 	CacheHitRate     float64 `json:"cache_hit_rate"`
 	CostUSDMicros    int64   `json:"cost_usd_micros"`
-	CostCNYMicros    int64   `json:"cost_cny_micros"`
 }
 
 type BotUsageSummary struct {
@@ -71,10 +69,9 @@ type UsagePeriodSummary struct {
 }
 
 type UserUsageResponse struct {
-	USDToCNYRate float64            `json:"usd_to_cny_rate"`
-	Today        UsagePeriodSummary `json:"today"`
-	ThisMonth    UsagePeriodSummary `json:"this_month"`
-	AllTime      UsagePeriodSummary `json:"all_time"`
+	Today     UsagePeriodSummary `json:"today"`
+	ThisMonth UsagePeriodSummary `json:"this_month"`
+	AllTime   UsagePeriodSummary `json:"all_time"`
 }
 
 type AdminUserUsageRow struct {
@@ -103,14 +100,13 @@ type AdminCallGroupUsageRow struct {
 }
 
 type AdminUsageResponse struct {
-	From         *time.Time               `json:"from,omitempty"`
-	To           *time.Time               `json:"to,omitempty"`
-	USDToCNYRate float64                  `json:"usd_to_cny_rate"`
-	Total        TokenUsageSummary        `json:"total"`
-	ByCallGroup  []AdminCallGroupUsageRow `json:"by_call_group"`
-	ByCallType   []AdminCallTypeUsageRow  `json:"by_call_type"`
-	ByUser       []AdminUserUsageRow      `json:"by_user"`
-	ByModel      []AdminModelUsageRow     `json:"by_model"`
+	From        *time.Time               `json:"from,omitempty"`
+	To          *time.Time               `json:"to,omitempty"`
+	Total       TokenUsageSummary        `json:"total"`
+	ByCallGroup []AdminCallGroupUsageRow `json:"by_call_group"`
+	ByCallType  []AdminCallTypeUsageRow  `json:"by_call_type"`
+	ByUser      []AdminUserUsageRow      `json:"by_user"`
+	ByModel     []AdminModelUsageRow     `json:"by_model"`
 }
 
 const tokensPerMillion = 1_000_000
@@ -164,12 +160,4 @@ func CalculateCacheHitRate(inputTokens, cacheWriteTokens, cacheReadTokens int64)
 		return 0
 	}
 	return float64(cacheReadTokens) / float64(denom)
-}
-
-// ConvertUSDMicrosToCNYMicros converts micro-USD to micro-CNY at the configured display exchange rate.
-func ConvertUSDMicrosToCNYMicros(usdMicros int64, rate float64) int64 {
-	if usdMicros <= 0 || rate <= 0 {
-		return 0
-	}
-	return int64(math.Round(float64(usdMicros) * rate))
 }
