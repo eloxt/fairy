@@ -42,6 +42,7 @@ type BlocklistRecord struct {
 
 type memState struct {
 	users           map[string]User
+	userAvatars     map[string]UserAvatar
 	sessions        map[string]UserSession
 	resetCodes      map[string]PasswordResetCode
 	models          map[string]Model
@@ -63,8 +64,9 @@ type memState struct {
 func newMemState() *memState {
 	now := time.Now().UTC()
 	return &memState{
-		users:      make(map[string]User),
-		sessions:   make(map[string]UserSession),
+		users:       make(map[string]User),
+		userAvatars: make(map[string]UserAvatar),
+		sessions:    make(map[string]UserSession),
 		resetCodes: make(map[string]PasswordResetCode),
 		models:     make(map[string]Model),
 		settings: map[string]SettingRecord{
@@ -92,6 +94,7 @@ func newMemState() *memState {
 func (s *memState) clone() *memState {
 	cp := &memState{
 		users:           make(map[string]User, len(s.users)),
+		userAvatars:     make(map[string]UserAvatar, len(s.userAvatars)),
 		sessions:        make(map[string]UserSession, len(s.sessions)),
 		resetCodes:      make(map[string]PasswordResetCode, len(s.resetCodes)),
 		models:          make(map[string]Model, len(s.models)),
@@ -110,7 +113,15 @@ func (s *memState) clone() *memState {
 		jobs:            make(map[string]BGJob, len(s.jobs)),
 	}
 	for k, v := range s.users {
+		if v.AvatarUpdatedAt != nil {
+			t := *v.AvatarUpdatedAt
+			v.AvatarUpdatedAt = &t
+		}
 		cp.users[k] = v
+	}
+	for k, v := range s.userAvatars {
+		v.Data = append([]byte(nil), v.Data...)
+		cp.userAvatars[k] = v
 	}
 	for k, v := range s.sessions {
 		cp.sessions[k] = v
@@ -417,6 +428,19 @@ func (m *MemoryStore) UpdateUserStatus(_ context.Context, userID string, status 
 	return u, nil
 }
 
+func (m *MemoryStore) UpdateUserPassword(_ context.Context, userID, passwordHash string) (User, error) {
+	unlock := m.lock()
+	defer unlock()
+	u, ok := m.state.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	u.PasswordHash = passwordHash
+	u.UpdatedAt = time.Now().UTC()
+	m.state.users[userID] = u
+	return u, nil
+}
+
 func (m *MemoryStore) UpdateUserPasswordAndBumpTokenVersion(_ context.Context, userID, passwordHash string) (User, error) {
 	unlock := m.lock()
 	defer unlock()
@@ -444,6 +468,59 @@ func (m *MemoryStore) BumpUserTokenVersion(_ context.Context, userID string) (Us
 	return u, nil
 }
 
+func (m *MemoryStore) UpsertUserAvatar(_ context.Context, avatar UserAvatar) (User, UserAvatar, error) {
+	unlock := m.lock()
+	defer unlock()
+	u, ok := m.state.users[avatar.UserID]
+	if !ok {
+		return User{}, UserAvatar{}, ErrNotFound
+	}
+	now := avatar.UpdatedAt.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	saved := UserAvatar{
+		UserID:      avatar.UserID,
+		ContentType: avatar.ContentType,
+		Data:        append([]byte(nil), avatar.Data...),
+		ETag:        avatar.ETag,
+		UpdatedAt:   now,
+	}
+	m.state.userAvatars[avatar.UserID] = saved
+	u.AvatarUpdatedAt = &now
+	u.UpdatedAt = now
+	m.state.users[avatar.UserID] = u
+
+	retAvatar := saved
+	retAvatar.Data = append([]byte(nil), saved.Data...)
+	return u, retAvatar, nil
+}
+
+func (m *MemoryStore) GetUserAvatar(_ context.Context, userID string) (UserAvatar, error) {
+	unlock := m.lock()
+	defer unlock()
+	av, ok := m.state.userAvatars[userID]
+	if !ok {
+		return UserAvatar{}, ErrNotFound
+	}
+	av.Data = append([]byte(nil), av.Data...)
+	return av, nil
+}
+
+func (m *MemoryStore) DeleteUserAvatar(_ context.Context, userID string) (User, error) {
+	unlock := m.lock()
+	defer unlock()
+	u, ok := m.state.users[userID]
+	if !ok {
+		return User{}, ErrNotFound
+	}
+	delete(m.state.userAvatars, userID)
+	u.AvatarUpdatedAt = nil
+	u.UpdatedAt = time.Now().UTC()
+	m.state.users[userID] = u
+	return u, nil
+}
+
 func (m *MemoryStore) CreateSession(_ context.Context, s UserSession) (UserSession, error) {
 	unlock := m.lock()
 	defer unlock()
@@ -458,6 +535,16 @@ func (m *MemoryStore) CreateSession(_ context.Context, s UserSession) (UserSessi
 		s.LastSeenAt = now
 	}
 	m.state.sessions[s.ID] = s
+	return s, nil
+}
+
+func (m *MemoryStore) GetSessionByID(_ context.Context, sessionID string) (UserSession, error) {
+	unlock := m.lock()
+	defer unlock()
+	s, ok := m.state.sessions[sessionID]
+	if !ok {
+		return UserSession{}, ErrNotFound
+	}
 	return s, nil
 }
 
@@ -496,6 +583,21 @@ func (m *MemoryStore) RevokeSessionByRefreshHash(_ context.Context, refreshToken
 		}
 	}
 	return nil
+}
+
+func (m *MemoryStore) RevokeOtherUserSessions(_ context.Context, userID, keepSessionID string) (int, error) {
+	unlock := m.lock()
+	defer unlock()
+	now := time.Now().UTC()
+	revoked := 0
+	for id, s := range m.state.sessions {
+		if s.UserID == userID && id != keepSessionID && s.RevokedAt == nil {
+			s.RevokedAt = &now
+			m.state.sessions[id] = s
+			revoked++
+		}
+	}
+	return revoked, nil
 }
 
 func (m *MemoryStore) RevokeAllUserSessions(_ context.Context, userID string) error {

@@ -57,6 +57,7 @@ const (
 	UserEventRunFinished       UserEventType = "run_finished"
 	UserEventMessageCreated    UserEventType = "message_created"
 	UserEventMemoryChanged     UserEventType = "memory_changed"
+	UserEventUserUpdated       UserEventType = "user_updated"
 	UserEventAccountRevoked    UserEventType = "account_revoked"
 )
 
@@ -109,6 +110,10 @@ type MemoryChangedEventData struct {
 	Action     MemoryRevisionAction `json:"action"`
 	MemoryID   *string              `json:"memory_id,omitempty"`
 	RevisionID string               `json:"revision_id,omitempty"`
+}
+
+type UserUpdatedEventData struct {
+	User UserDTO `json:"user"`
 }
 
 type AccountRevokedEventData struct {

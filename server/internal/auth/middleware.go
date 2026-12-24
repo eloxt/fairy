@@ -17,6 +17,7 @@ type Principal struct {
 	Role         protocol.UserRole
 	Status       protocol.UserStatus
 	TokenVersion int
+	SessionID    string
 }
 
 func PrincipalFromContext(ctx context.Context) (Principal, bool) {
@@ -61,6 +62,14 @@ func (s *Service) Authenticate(allowPending bool, next http.Handler) http.Handle
 			return
 		}
 
+		if claims.SessionID != "" {
+			sess, sessErr := s.store.GetSessionByID(r.Context(), claims.SessionID)
+			if sessErr != nil || sess.UserID != state.UserID || sess.RevokedAt != nil || !s.now().Before(sess.ExpiresAt) {
+				httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "session has been revoked, please log in again"))
+				return
+			}
+		}
+
 		if state.Status == protocol.UserStatusPending && !allowPending {
 			httpx.WriteError(w, httpx.NewError(http.StatusForbidden, protocol.ErrAccountPending, "account is pending administrator approval"))
 			return
@@ -71,6 +80,7 @@ func (s *Service) Authenticate(allowPending bool, next http.Handler) http.Handle
 			Role:         state.Role,
 			Status:       state.Status,
 			TokenVersion: state.TokenVersion,
+			SessionID:    claims.SessionID,
 		}
 		ctx := context.WithValue(r.Context(), principalCtxKey{}, principal)
 		next.ServeHTTP(w, r.WithContext(ctx))

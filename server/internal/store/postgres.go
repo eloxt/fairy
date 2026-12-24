@@ -69,7 +69,7 @@ func scanUser(row pgx.Row) (User, error) {
 	var role, status string
 	err := row.Scan(
 		&u.ID, &u.Email, &u.PasswordHash, &u.Nickname, &u.SignupNote,
-		&role, &status, &u.TokenVersion, &u.ReviewedBy, &u.ReviewedAt,
+		&role, &status, &u.TokenVersion, &u.AvatarUpdatedAt, &u.ReviewedBy, &u.ReviewedAt,
 		&u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -83,7 +83,7 @@ func scanUser(row pgx.Row) (User, error) {
 	return u, nil
 }
 
-const userSelectCols = `id::text, email::text, password_hash, nickname, signup_note, role, status, token_version, reviewed_by::text, reviewed_at, created_at, updated_at`
+const userSelectCols = `id::text, email::text, password_hash, nickname, signup_note, role, status, token_version, avatar_updated_at, reviewed_by::text, reviewed_at, created_at, updated_at`
 
 func (s *PostgresStore) CreateUser(ctx context.Context, u User) (User, error) {
 	if u.ID == "" {
@@ -162,6 +162,18 @@ func (s *PostgresStore) UpdateUserStatus(ctx context.Context, userID string, sta
 	return scanUser(row)
 }
 
+func (s *PostgresStore) UpdateUserPassword(ctx context.Context, userID, passwordHash string) (User, error) {
+	row := s.db.QueryRow(ctx, `
+		UPDATE users
+		SET password_hash = $2,
+		    updated_at = now()
+		WHERE id = $1::uuid
+		RETURNING `+userSelectCols,
+		userID, passwordHash,
+	)
+	return scanUser(row)
+}
+
 func (s *PostgresStore) UpdateUserPasswordAndBumpTokenVersion(ctx context.Context, userID, passwordHash string) (User, error) {
 	row := s.db.QueryRow(ctx, `
 		UPDATE users
@@ -187,6 +199,97 @@ func (s *PostgresStore) BumpUserTokenVersion(ctx context.Context, userID string)
 	return scanUser(row)
 }
 
+func (s *PostgresStore) UpsertUserAvatar(ctx context.Context, avatar UserAvatar) (User, UserAvatar, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(avatar.UserID)); err != nil {
+		return User{}, UserAvatar{}, ErrNotFound
+	}
+	now := avatar.UpdatedAt.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var (
+		updatedUser User
+		savedAvatar UserAvatar
+	)
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		ptx := tx.(*PostgresStore)
+		var uErr error
+		updatedUser, uErr = scanUser(ptx.db.QueryRow(ctx, `
+			UPDATE users
+			SET avatar_updated_at = $2,
+			    updated_at = now()
+			WHERE id = $1::uuid
+			RETURNING `+userSelectCols,
+			avatar.UserID, now,
+		))
+		if uErr != nil {
+			return uErr
+		}
+		err := ptx.db.QueryRow(ctx, `
+			INSERT INTO user_avatars (user_id, content_type, data, etag, updated_at)
+			VALUES ($1::uuid, $2, $3, $4, $5)
+			ON CONFLICT (user_id) DO UPDATE
+			    SET content_type = EXCLUDED.content_type,
+			        data = EXCLUDED.data,
+			        etag = EXCLUDED.etag,
+			        updated_at = EXCLUDED.updated_at
+			RETURNING user_id::text, content_type, data, etag, updated_at`,
+			avatar.UserID, avatar.ContentType, avatar.Data, avatar.ETag, now,
+		).Scan(&savedAvatar.UserID, &savedAvatar.ContentType, &savedAvatar.Data, &savedAvatar.ETag, &savedAvatar.UpdatedAt)
+		return err
+	})
+	if err != nil {
+		return User{}, UserAvatar{}, err
+	}
+	return updatedUser, savedAvatar, nil
+}
+
+func (s *PostgresStore) GetUserAvatar(ctx context.Context, userID string) (UserAvatar, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(userID)); err != nil {
+		return UserAvatar{}, ErrNotFound
+	}
+	var av UserAvatar
+	err := s.db.QueryRow(ctx, `
+		SELECT user_id::text, content_type, data, etag, updated_at
+		FROM user_avatars
+		WHERE user_id = $1::uuid`, userID,
+	).Scan(&av.UserID, &av.ContentType, &av.Data, &av.ETag, &av.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserAvatar{}, ErrNotFound
+	}
+	if err != nil {
+		return UserAvatar{}, err
+	}
+	return av, nil
+}
+
+func (s *PostgresStore) DeleteUserAvatar(ctx context.Context, userID string) (User, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(userID)); err != nil {
+		return User{}, ErrNotFound
+	}
+	var updatedUser User
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		ptx := tx.(*PostgresStore)
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM user_avatars WHERE user_id = $1::uuid`, userID); err != nil {
+			return err
+		}
+		var uErr error
+		updatedUser, uErr = scanUser(ptx.db.QueryRow(ctx, `
+			UPDATE users
+			SET avatar_updated_at = NULL,
+			    updated_at = now()
+			WHERE id = $1::uuid
+			RETURNING `+userSelectCols,
+			userID,
+		))
+		return uErr
+	})
+	if err != nil {
+		return User{}, err
+	}
+	return updatedUser, nil
+}
+
 func (s *PostgresStore) CreateSession(ctx context.Context, sess UserSession) (UserSession, error) {
 	if sess.ID == "" {
 		sess.ID = uuid.NewString()
@@ -201,6 +304,30 @@ func (s *PostgresStore) CreateSession(ctx context.Context, sess UserSession) (Us
 		&sess.ID, &sess.UserID, &sess.RefreshTokenHash, &sess.DeviceID,
 		&platform, &sess.ExpiresAt, &sess.RevokedAt, &sess.LastSeenAt, &sess.CreatedAt,
 	)
+	if err != nil {
+		return UserSession{}, err
+	}
+	sess.Platform = protocol.DevicePlatform(platform)
+	return sess, nil
+}
+
+func (s *PostgresStore) GetSessionByID(ctx context.Context, sessionID string) (UserSession, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(sessionID)); err != nil {
+		return UserSession{}, ErrNotFound
+	}
+	var sess UserSession
+	var platform string
+	err := s.db.QueryRow(ctx, `
+		SELECT id::text, user_id::text, refresh_token_hash, device_id, platform, expires_at, revoked_at, last_seen_at, created_at
+		FROM user_sessions
+		WHERE id = $1::uuid`, sessionID,
+	).Scan(
+		&sess.ID, &sess.UserID, &sess.RefreshTokenHash, &sess.DeviceID,
+		&platform, &sess.ExpiresAt, &sess.RevokedAt, &sess.LastSeenAt, &sess.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserSession{}, ErrNotFound
+	}
 	if err != nil {
 		return UserSession{}, err
 	}
@@ -237,6 +364,33 @@ func (s *PostgresStore) RevokeSessionByID(ctx context.Context, sessionID string)
 func (s *PostgresStore) RevokeSessionByRefreshHash(ctx context.Context, refreshTokenHash string) error {
 	_, err := s.db.Exec(ctx, `UPDATE user_sessions SET revoked_at = now() WHERE refresh_token_hash = $1 AND revoked_at IS NULL`, refreshTokenHash)
 	return err
+}
+
+func (s *PostgresStore) RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID string) (int, error) {
+	if strings.TrimSpace(keepSessionID) != "" {
+		if _, err := uuid.Parse(strings.TrimSpace(keepSessionID)); err == nil {
+			tag, err := s.db.Exec(ctx, `
+				UPDATE user_sessions
+				SET revoked_at = now()
+				WHERE user_id = $1::uuid AND id <> $2::uuid AND revoked_at IS NULL`,
+				userID, keepSessionID,
+			)
+			if err != nil {
+				return 0, err
+			}
+			return int(tag.RowsAffected()), nil
+		}
+	}
+	tag, err := s.db.Exec(ctx, `
+		UPDATE user_sessions
+		SET revoked_at = now()
+		WHERE user_id = $1::uuid AND revoked_at IS NULL`,
+		userID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
 }
 
 func (s *PostgresStore) RevokeAllUserSessions(ctx context.Context, userID string) error {

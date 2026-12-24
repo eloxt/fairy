@@ -22,8 +22,17 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/auth/login", h.handleLogin)
 	mux.HandleFunc("POST /v1/auth/refresh", h.handleRefresh)
 	mux.Handle("POST /v1/auth/logout", h.svc.Authenticate(true, http.HandlerFunc(h.handleLogout)))
+	mux.Handle("POST /v1/auth/logout-all", h.svc.Authenticate(true, http.HandlerFunc(h.handleLogoutAll)))
+	mux.Handle("POST /v1/auth/change-password", h.svc.Authenticate(true, http.HandlerFunc(h.handleChangePassword)))
 	mux.Handle("GET /v1/auth/me", h.svc.Authenticate(true, http.HandlerFunc(h.handleMe)))
 	mux.HandleFunc("POST /v1/auth/reset-password", h.handleResetPassword)
+
+	// Personal avatar endpoints (PRD v1.8 / V4.7)
+	mux.Handle("PUT /v1/me/avatar", h.svc.Authenticate(true, http.HandlerFunc(h.handleUploadAvatar)))
+	mux.Handle("POST /v1/me/avatar", h.svc.Authenticate(true, http.HandlerFunc(h.handleUploadAvatar)))
+	mux.Handle("GET /v1/me/avatar", h.svc.Authenticate(true, http.HandlerFunc(h.handleGetMyAvatar)))
+	mux.Handle("DELETE /v1/me/avatar", h.svc.Authenticate(true, http.HandlerFunc(h.handleDeleteAvatar)))
+	mux.Handle("GET /v1/users/{id}/avatar", h.svc.Authenticate(true, http.HandlerFunc(h.handleGetUserAvatar)))
 }
 
 func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -71,17 +80,94 @@ func (h *Handler) handleRefresh(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
 	var req protocol.LogoutRequest
-	if r.ContentLength > 0 {
-		if err := httpx.DecodeJSON(r, &req); err != nil {
-			httpx.WriteError(w, err)
-			return
-		}
+	if err := httpx.DecodeOptionalJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
 	}
-	if err := h.svc.Logout(r.Context(), p.UserID, req); err != nil {
+	if err := h.svc.LogoutWithSession(r.Context(), p.UserID, p.SessionID, req); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
 	httpx.WriteOK(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *Handler) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	if err := h.svc.LogoutAll(r.Context(), p.UserID); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *Handler) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	var req protocol.ChangePasswordRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.ChangePassword(r.Context(), p.UserID, p.SessionID, req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	data, err := readAvatarUploadBody(r)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	dto, err := h.svc.UploadAvatar(r.Context(), p.UserID, data)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, dto)
+}
+
+func (h *Handler) handleGetMyAvatar(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	h.serveAvatar(w, r, p, p.UserID)
+}
+
+func (h *Handler) handleGetUserAvatar(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	h.serveAvatar(w, r, p, r.PathValue("id"))
+}
+
+func (h *Handler) serveAvatar(w http.ResponseWriter, r *http.Request, p Principal, targetUserID string) {
+	av, err := h.svc.GetAvatar(r.Context(), p, targetUserID)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", av.ContentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	if av.ETag != "" {
+		w.Header().Set("ETag", av.ETag)
+		if matchETag(r.Header.Get("If-None-Match"), av.ETag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(av.Data)
+}
+
+func (h *Handler) handleDeleteAvatar(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	dto, err := h.svc.DeleteAvatar(r.Context(), p.UserID)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, dto)
 }
 
 func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {

@@ -344,3 +344,74 @@ func TestV17PureUSDAndModelDiscoveryProtocolSerialization(t *testing.T) {
 		t.Fatalf("unexpected decoded lookup response: %+v", decodedLookup)
 	}
 }
+
+func TestV18UserAvatarChangePasswordAndUserUpdatedSerialization(t *testing.T) {
+	uNoAvatar := UserDTO{
+		ID:       "u-1",
+		Email:    "a@example.com",
+		Nickname: "Alice",
+		Role:     RoleUser,
+		Status:   UserStatusActive,
+	}
+	rawNo, err := json.Marshal(uNoAvatar)
+	if err != nil {
+		t.Fatalf("marshal UserDTO without avatar: %v", err)
+	}
+	var mNo map[string]any
+	if err := json.Unmarshal(rawNo, &mNo); err != nil {
+		t.Fatalf("unmarshal UserDTO without avatar: %v", err)
+	}
+	if _, exists := mNo["avatar_url"]; exists {
+		t.Fatalf("expected avatar_url omitted when empty: %s", string(rawNo))
+	}
+
+	uWithAvatar := uNoAvatar
+	uWithAvatar.AvatarURL = "/v1/users/u-1/avatar?v=12345"
+	rawWith, err := json.Marshal(uWithAvatar)
+	if err != nil {
+		t.Fatalf("marshal UserDTO with avatar: %v", err)
+	}
+	var decodedUser UserDTO
+	if err := json.Unmarshal(rawWith, &decodedUser); err != nil {
+		t.Fatalf("unmarshal UserDTO with avatar: %v", err)
+	}
+	if decodedUser.AvatarURL != "/v1/users/u-1/avatar?v=12345" {
+		t.Fatalf("unexpected avatar_url: %q", decodedUser.AvatarURL)
+	}
+
+	cpReq := ChangePasswordRequest{
+		CurrentPassword: "OldPassword123!",
+		NewPassword:     "NewPassword456!",
+	}
+	rawCP, err := json.Marshal(cpReq)
+	if err != nil {
+		t.Fatalf("marshal ChangePasswordRequest: %v", err)
+	}
+	var decodedCP ChangePasswordRequest
+	if err := json.Unmarshal(rawCP, &decodedCP); err != nil {
+		t.Fatalf("unmarshal ChangePasswordRequest: %v", err)
+	}
+	if decodedCP.CurrentPassword != cpReq.CurrentPassword || decodedCP.NewPassword != cpReq.NewPassword {
+		t.Fatalf("unexpected ChangePasswordRequest: %+v", decodedCP)
+	}
+
+	evt := UserEventEnvelope{
+		Event:  UserEventUserUpdated,
+		UserID: "u-1",
+		Data:   UserUpdatedEventData{User: uWithAvatar},
+	}
+	rawEvt, err := json.Marshal(evt)
+	if err != nil {
+		t.Fatalf("marshal UserEventUserUpdated: %v", err)
+	}
+	var mEvt map[string]any
+	if err := json.Unmarshal(rawEvt, &mEvt); err != nil {
+		t.Fatalf("unmarshal UserEventUserUpdated: %v", err)
+	}
+	if mEvt["event"] != string(UserEventUserUpdated) {
+		t.Fatalf("unexpected event type: %v", mEvt["event"])
+	}
+	if MaxUserAvatarBytes != 2*1024*1024 {
+		t.Fatalf("unexpected MaxUserAvatarBytes: %d", MaxUserAvatarBytes)
+	}
+}

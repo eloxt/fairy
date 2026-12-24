@@ -120,3 +120,29 @@ func TestEmbeddedMigration0005SingleActiveModelUSD(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedMigration0006UserAvatar(t *testing.T) {
+	raw, err := Files.ReadFile("0006_v18_user_avatar.sql")
+	if err != nil {
+		t.Fatalf("read 0006_v18_user_avatar.sql: %v", err)
+	}
+	sql := string(raw)
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMPTZ NULL",
+		"CREATE TABLE IF NOT EXISTS user_avatars",
+		"REFERENCES users(id) ON DELETE CASCADE",
+		"image/png",
+		"image/jpeg",
+		"image/webp",
+		"2097152",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_single_default_per_user",
+		"ON bots (user_id)",
+		"WHERE is_default = TRUE AND deleted_at IS NULL",
+		"ON CONFLICT DO NOTHING",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0006_v18_user_avatar.sql missing expected fragment: %s", needle)
+		}
+	}
+}

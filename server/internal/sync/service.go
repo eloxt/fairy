@@ -44,6 +44,12 @@ func (s *Service) Bootstrap(ctx context.Context, userID string) (protocol.SyncBo
 		return protocol.SyncBootstrapResponse{}, err
 	}
 
+	if user.Status == protocol.UserStatusActive {
+		if err := s.ensureDefaultBot(ctx, userID); err != nil {
+			return protocol.SyncBootstrapResponse{}, err
+		}
+	}
+
 	bots, err := s.store.ListBots(ctx, userID, "")
 	if err != nil {
 		return protocol.SyncBootstrapResponse{}, err
@@ -159,4 +165,36 @@ func (s *Service) SubscribeUserEvents(ctx context.Context, userID string) (realt
 		return nil, httpx.NewError(http.StatusServiceUnavailable, protocol.ErrInternal, "realtime bus unavailable")
 	}
 	return s.bus.Subscribe(ctx, realtime.UserEventsChannel(userID))
+}
+
+func (s *Service) ensureDefaultBot(ctx context.Context, userID string) error {
+	defBot, created, err := s.store.EnsureDefaultBot(ctx, userID, nil)
+	if err != nil {
+		return err
+	}
+	if !created {
+		return nil
+	}
+	dto := defBot.ToDTO()
+	payload, _ := json.Marshal(dto)
+	changeSeq, err := s.store.AppendSyncEvent(ctx, store.SyncEvent{
+		UserID:     userID,
+		EntityType: protocol.SyncEntityBot,
+		EntityID:   defBot.ID,
+		Op:         protocol.SyncOpUpsert,
+		Payload:    payload,
+	})
+	if err != nil {
+		return err
+	}
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventBotUpdated,
+		UserID:    userID,
+		ChangeSeq: changeSeq,
+		Data: protocol.BotUpdatedEventData{
+			BotID: dto.ID,
+			Bot:   &dto,
+		},
+	})
+	return nil
 }
