@@ -42,7 +42,6 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	}
 	mux.Handle("POST /v1/bots/{id}/messages", active(h.handleSendMessage))
 	mux.Handle("GET /v1/bots/{id}/messages", active(h.handleListMessages))
-	mux.Handle("POST /v1/bots/{id}/messages/{msg_id}/regenerate", active(h.handleRegenerate))
 	mux.Handle("POST /v1/bots/{id}/messages/{msg_id}/retry", active(h.handleRetryMessage))
 	mux.Handle("GET /v1/runs/{run_id}/stream", active(h.handleStreamRun))
 	mux.Handle("POST /v1/runs/{run_id}/stop", active(h.handleStopRun))
@@ -114,22 +113,6 @@ func (h *Handler) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, err := h.svc.ListMessages(r.Context(), claims.UserID, botID, beforeSeq, afterSeq, aroundSeq, limit)
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteOK(w, http.StatusOK, resp)
-}
-
-func (h *Handler) handleRegenerate(w http.ResponseWriter, r *http.Request) {
-	claims, ok := auth.PrincipalFromContext(r.Context())
-	if !ok {
-		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
-		return
-	}
-	botID := r.PathValue("id")
-	msgID := r.PathValue("msg_id")
-	resp, err := h.svc.RegenerateMessage(r.Context(), claims.UserID, botID, msgID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

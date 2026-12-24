@@ -78,9 +78,21 @@ func renderCommandPalette(sh *ShellUI) {
 				Keywords: "new create bot 新建 助手",
 			},
 			command.Item{
+				ID:       "action:find",
+				Title:    "在当前对话中查找",
+				Detail:   sh.ShortcutLabel("⌘F", "Ctrl+F"),
+				Keywords: "find search chat 查找 搜索 对话",
+			},
+			command.Item{
+				ID:       "action:toggle_sidebar",
+				Title:    "切换左栏图标模式",
+				Detail:   sh.ShortcutLabel("⌘\\", "Ctrl+\\"),
+				Keywords: "sidebar compact rail 左侧栏 仅图标 展开",
+			},
+			command.Item{
 				ID:       "action:toggle_inspector",
 				Title:    "切换右侧栏",
-				Detail:   sh.ShortcutLabel("⌘\\", "Ctrl+\\"),
+				Detail:   sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\"),
 				Keywords: "inspector memory 记忆 面板",
 			},
 			command.Item{
@@ -118,7 +130,20 @@ func renderCommandPalette(sh *ShellUI) {
 			}
 		case id == "action:new_bot":
 			sh.NewBotDialogOpen.Set(true)
+		case id == "action:find":
+			if sh.ActiveRoute.Peek() != RouteChat {
+				return
+			}
+			sh.ChatSearchOpen.Set(!sh.ChatSearchOpen.Peek())
+		case id == "action:toggle_sidebar":
+			if sh.ActiveRoute.Peek() != RouteChat {
+				return
+			}
+			sh.ToggleSidebar()
 		case id == "action:toggle_inspector":
+			if sh.ActiveRoute.Peek() != RouteChat {
+				return
+			}
 			sh.InspectorOpen.Set(!sh.InspectorOpen.Peek())
 		case id == "action:settings":
 			sh.ActiveRoute.Set(RouteSettings)

@@ -5,7 +5,6 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -14,26 +13,32 @@ import (
 )
 
 func renderAuthGateView(sh *ShellUI) {
-	gate := sh.App.Gate.Get()
-	switch gate {
-	case model.GatePending:
-		renderPendingGateView(sh)
-	case model.GateDisabled, model.GateRejected:
-		renderBlockedGateView(sh, gate)
-	default:
-		renderLoginRegisterView(sh)
-	}
+	ui.Dynamic(func() {
+		gate := sh.App.Gate.Get()
+		switch gate {
+		case model.GatePending:
+			renderPendingGateView(sh)
+		case model.GateDisabled, model.GateRejected:
+			renderBlockedGateView(sh, gate)
+		default:
+			renderLoginRegisterView(sh)
+		}
+	})
 }
 
 func renderAuthBackdropPanel(sh *ShellUI, content func()) {
 	isMac := sh.IsMacOS()
-	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+	ui.Box().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(sidebarSurfaceColor()),
+	).Children(func() {
 		// Top draggable region on macOS so traffic lights area can drag the window
 		if isMac {
 			ui.Box().Style(
 				s.Position(s.Absolute),
 				s.Top(0), s.Left(0), s.Right(0),
-				s.Height(48),
+				s.Height(52),
 			).DragWindow()
 		}
 
@@ -44,23 +49,21 @@ func renderAuthBackdropPanel(sh *ShellUI, content func()) {
 			s.Justify(s.Center),
 			s.Padding(24),
 		).Children(func() {
-			panel := ui.Column().Style(
-				s.Width(368),
+			ui.Column().Style(
+				s.Width(352),
 				s.MaxWidth(s.Fill),
 				s.Padding(26, 24, 22, 24),
 				s.Gap(14),
-			)
-			if isMac {
-				panel.Style(s.Radius(18)).Material(glass.Glass{})
-			} else {
-				panel.Style(
-					s.Radius(8),
-					s.Background(s.Palette.Background),
-					s.BorderWidth(1),
-					s.BorderColor(s.Palette.BorderStrong),
-				)
-			}
-			panel.Children(content)
+				s.Radius(20),
+				s.Background(canvasSurfaceColor()),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+				s.Shadow(s.BoxShadow{
+					Y:     12,
+					Blur:  36,
+					Color: s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(0, 0, 0, 0.44)),
+				}),
+			).Children(content)
 		})
 	})
 }
@@ -146,9 +149,9 @@ func renderLoginRegisterView(sh *ShellUI) {
 	}
 
 	renderAuthBackdropPanel(sh, func() {
-		// Centered Brand Logo + Title (no subtitle noise!)
+		// Centered Brand Logo + Title
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-			renderBrandBadge(sh, 40)
+			renderBrandBadge(sh, 44)
 			ui.Text("Fairy").Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 		})
 
@@ -166,7 +169,7 @@ func renderLoginRegisterView(sh *ShellUI) {
 			flatInlineNoticeSig(s.Palette.Success, subtleFillColor(), sh.App.AuthInfo)
 		})
 
-		// Mode forms using visible ui.Field labels (zero email verification code UI!)
+		// Mode forms using visible ui.Field labels
 		ui.Dynamic(func() {
 			switch modeIdx.Get() {
 			case 1:
@@ -232,25 +235,27 @@ func renderLoginRegisterView(sh *ShellUI) {
 
 func renderPendingGateView(sh *ShellUI) {
 	refreshing := ui.NewSignal(false)
-	user := sh.App.CurrentUser.Get()
-	accountLine := ""
-	if user != nil {
-		accountLine = user.Nickname
-		if user.Email != "" {
-			accountLine += " · " + user.Email
-		}
-	}
 
 	renderAuthBackdropPanel(sh, func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Padding(6, 0)).Children(func() {
-			renderBrandBadge(sh, 38)
+			renderBrandBadge(sh, 42)
 			ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
 				statusDot(s.Palette.Warning)
 				ui.Text("等待管理员审核").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			})
-			if accountLine != "" {
-				ui.Text(accountLine).Style(s.FontSize(12), s.TextColor(textTertiaryColor()))
-			}
+			ui.Dynamic(func() {
+				user := sh.App.CurrentUser.Get()
+				if user == nil {
+					return
+				}
+				accountLine := user.Nickname
+				if user.Email != "" {
+					accountLine += " · " + user.Email
+				}
+				if accountLine != "" {
+					ui.Text(accountLine).Style(s.FontSize(12), s.TextColor(textTertiaryColor()))
+				}
+			})
 			ui.Text("审核通过后即可直接开始对话。").Style(
 				s.FontSize(12.5),
 				s.TextColor(s.Palette.TextMuted),
@@ -287,7 +292,7 @@ func renderBlockedGateView(sh *ShellUI, gate model.AuthGate) {
 
 	renderAuthBackdropPanel(sh, func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Padding(6, 0)).Children(func() {
-			renderBrandBadge(sh, 38)
+			renderBrandBadge(sh, 42)
 			ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
 				statusDot(s.Palette.Danger)
 				ui.Text(title).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))

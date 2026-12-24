@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -188,27 +189,57 @@ func TestStopPartialOutput_SavesStoppedAndBills(t *testing.T) {
 	}
 }
 
-func TestRegenerate_LatestOnlyPreservesQuoteAndMemoryIdempotency(t *testing.T) {
+func TestRetry_FailedAndZeroCharPreservesQuoteAndMemoryIdempotency(t *testing.T) {
 	toolArgs, _ := json.Marshal(map[string]any{
 		"scope":   "global",
 		"content": "User loves black coffee",
 	})
-	fp := llm.NewFakeProvider(
-		// Turn 1: initial answer
-		llm.FakeStreamStep{Chunks: []string{"First answer"}, Usage: llm.TokenUsage{InputTokens: 50, OutputTokens: 10}},
-		// Turn 2 (with quote): calls memory_upsert tool then replies
-		llm.FakeStreamStep{
-			ToolCalls: []llm.ToolCall{{ID: "tc1", Name: "memory_upsert", Arguments: toolArgs}},
-			Usage:     llm.TokenUsage{InputTokens: 60, OutputTokens: 15},
-		},
-		llm.FakeStreamStep{Chunks: []string{"Noted your coffee preference v1"}, Usage: llm.TokenUsage{InputTokens: 80, OutputTokens: 20}},
-		// Regenerate of Turn 2: calls memory_upsert tool AGAIN with same fact, then replies v2
-		llm.FakeStreamStep{
-			ToolCalls: []llm.ToolCall{{ID: "tc2", Name: "memory_upsert", Arguments: toolArgs}},
-			Usage:     llm.TokenUsage{InputTokens: 60, OutputTokens: 15},
-		},
-		llm.FakeStreamStep{Chunks: []string{"Noted your coffee preference v2"}, Usage: llm.TokenUsage{InputTokens: 80, OutputTokens: 20}},
-	)
+	turn3BlockReady := make(chan struct{}, 1)
+	var turn2Calls atomic.Int32
+	var turn3Blocked atomic.Bool
+
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		last := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == "user" && req.Messages[i].Content != "" {
+				last = req.Messages[i].Content
+				break
+			}
+		}
+		switch {
+		case strings.Contains(last, "Will be canceled at 0 chars"):
+			if !turn3Blocked.Swap(true) {
+				select {
+				case turn3BlockReady <- struct{}{}:
+				default:
+				}
+				return llm.FakeStreamStep{WaitOnCancel: true}
+			}
+			return llm.FakeStreamStep{Chunks: []string{"Recovered after 0-char stop"}, Usage: llm.TokenUsage{InputTokens: 40, OutputTokens: 12}}
+		case strings.Contains(last, "Remember I love black coffee"):
+			switch turn2Calls.Add(1) {
+			case 1:
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{ID: "tc1", Name: "memory_upsert", Arguments: toolArgs}},
+					Usage:     llm.TokenUsage{InputTokens: 60, OutputTokens: 15},
+				}
+			case 2:
+				return llm.FakeStreamStep{Err: errors.New("simulated upstream timeout after tool call")}
+			case 3:
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{ID: "tc2", Name: "memory_upsert", Arguments: toolArgs}},
+					Usage:     llm.TokenUsage{InputTokens: 60, OutputTokens: 15},
+				}
+			default:
+				return llm.FakeStreamStep{Chunks: []string{"Noted your coffee preference after retry"}, Usage: llm.TokenUsage{InputTokens: 80, OutputTokens: 20}}
+			}
+		case strings.Contains(last, "Hello Fairy"):
+			return llm.FakeStreamStep{Chunks: []string{"First answer"}, Usage: llm.TokenUsage{InputTokens: 50, OutputTokens: 10}}
+		default:
+			return llm.FakeStreamStep{Chunks: []string{"fallback"}, Usage: llm.TokenUsage{InputTokens: 10, OutputTokens: 5}}
+		}
+	}
 	svc, _, memSvc, _, bot1, _, _ := setupChatTest(t, fp)
 	ctx := context.Background()
 
@@ -222,7 +253,7 @@ func TestRegenerate_LatestOnlyPreservesQuoteAndMemoryIdempotency(t *testing.T) {
 	}
 	waitRunDone(t, svc, r1.RunID)
 
-	// Turn 2 quoting Turn 1's assistant reply
+	// Turn 2 quoting Turn 1's assistant reply (fails after tool call)
 	qID := r1.AssistantMessage.ID
 	r2, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
 		ClientMsgID:      uuid.NewString(),
@@ -234,34 +265,38 @@ func TestRegenerate_LatestOnlyPreservesQuoteAndMemoryIdempotency(t *testing.T) {
 	}
 	waitRunDone(t, svc, r2.RunID)
 
-	// Trying to regenerate older Turn 1 MUST fail with ERR_REGENERATE_NOT_LATEST
-	_, err = svc.RegenerateMessage(ctx, "user-1", bot1.ID, r1.AssistantMessage.ID)
+	// Trying to retry older Turn 1 user message MUST fail with ERR_VALIDATION
+	_, err = svc.RetryMessage(ctx, "user-1", bot1.ID, r1.UserMessage.ID)
 	var httpErr *httpx.AppError
-	if !errors.As(err, &httpErr) || httpErr.Code != protocol.ErrRegenerateNotLatest {
-		t.Fatalf("expected ERR_REGENERATE_NOT_LATEST for non-latest msg, got %v", err)
+	if !errors.As(err, &httpErr) || httpErr.Code != protocol.ErrValidation {
+		t.Fatalf("expected ERR_VALIDATION for non-latest user msg retry, got %v", err)
 	}
 
-	// Regenerating latest Turn 2 MUST succeed, supersede old msg, preserve quote anchor, and keep memory idempotent (1 item, not 2!)
-	regen, err := svc.RegenerateMessage(ctx, "user-1", bot1.ID, r2.AssistantMessage.ID)
+	// Retrying failed Turn 2 MUST succeed, reuse user msg, supersede failed assistant msg,
+	// preserve quote anchor, and keep memory idempotent (1 item, not 2!)
+	retried, err := svc.RetryMessage(ctx, "user-1", bot1.ID, r2.UserMessage.ID)
 	if err != nil {
-		t.Fatalf("RegenerateMessage: %v", err)
+		t.Fatalf("RetryMessage t2: %v", err)
 	}
-	waitRunDone(t, svc, regen.RunID)
+	if retried.UserMessage.ID != r2.UserMessage.ID {
+		t.Fatalf("expected retry to reuse user msg %s, got %s", r2.UserMessage.ID, retried.UserMessage.ID)
+	}
+	waitRunDone(t, svc, retried.RunID)
 
 	list, err := svc.ListMessages(ctx, "user-1", bot1.ID, nil, nil, nil, 50)
 	if err != nil {
 		t.Fatalf("ListMessages: %v", err)
 	}
-	// Superseded r2 assistant message is excluded -> 4 messages remain (u1, a1, u2, a2_regen)
+	// Superseded failed r2 assistant message is excluded -> 4 messages remain (u1, a1, u2, a2_retry)
 	if len(list.Messages) != 4 {
-		t.Fatalf("expected 4 visible messages after regenerate, got %d", len(list.Messages))
+		t.Fatalf("expected 4 visible messages after retry, got %d", len(list.Messages))
 	}
 	last := list.Messages[3]
-	if last.Content != "Noted your coffee preference v2" {
-		t.Fatalf("expected regenerated content v2, got %q", last.Content)
+	if last.Content != "Noted your coffee preference after retry" {
+		t.Fatalf("expected retried content, got %q", last.Content)
 	}
 	if last.RecallMeta == nil || !last.RecallMeta.QuotePairAdded {
-		t.Fatalf("expected regenerated message to preserve quote anchor RecallMeta, got %+v", last.RecallMeta)
+		t.Fatalf("expected retried message to preserve quote anchor RecallMeta, got %+v", last.RecallMeta)
 	}
 
 	mems, err := memSvc.ListMemories(ctx, "user-1", protocol.MemoryScopeGlobal, nil, nil)
@@ -269,7 +304,47 @@ func TestRegenerate_LatestOnlyPreservesQuoteAndMemoryIdempotency(t *testing.T) {
 		t.Fatalf("ListMemories: %v", err)
 	}
 	if len(mems.Memories) != 1 {
-		t.Fatalf("expected regenerate memory idempotency (1 memory, not duplicate), got %d", len(mems.Memories))
+		t.Fatalf("expected retry memory idempotency (1 memory, not duplicate), got %d", len(mems.Memories))
+	}
+
+	// Retrying Turn 2 again now that it completed MUST fail with ERR_VALIDATION
+	_, err = svc.RetryMessage(ctx, "user-1", bot1.ID, r2.UserMessage.ID)
+	if !errors.As(err, &httpErr) || httpErr.Code != protocol.ErrValidation {
+		t.Fatalf("expected ERR_VALIDATION when retrying completed message, got %v", err)
+	}
+
+	// Turn 3: 0-char stop followed by RetryMessage recovers cleanly in place
+	r3, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "Will be canceled at 0 chars",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage t3: %v", err)
+	}
+	select {
+	case <-turn3BlockReady:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for turn 3 stream start")
+	}
+	stop3, err := svc.StopRun(ctx, "user-1", r3.RunID)
+	if err != nil || !stop3.EmptyCanceled {
+		t.Fatalf("expected 0-char stop EmptyCanceled=true, got resp=%+v err=%v", stop3, err)
+	}
+	retry3, err := svc.RetryMessage(ctx, "user-1", bot1.ID, r3.UserMessage.ID)
+	if err != nil {
+		t.Fatalf("RetryMessage after 0-char stop: %v", err)
+	}
+	if retry3.UserMessage.ID != r3.UserMessage.ID {
+		t.Fatalf("expected 0-char retry to reuse user msg %s, got %s", r3.UserMessage.ID, retry3.UserMessage.ID)
+	}
+	waitRunDone(t, svc, retry3.RunID)
+
+	list3, err := svc.ListMessages(ctx, "user-1", bot1.ID, nil, nil, nil, 50)
+	if err != nil {
+		t.Fatalf("ListMessages after t3 retry: %v", err)
+	}
+	if len(list3.Messages) != 6 || list3.Messages[5].Content != "Recovered after 0-char stop" {
+		t.Fatalf("expected 6 messages ending with recovered reply, got %d last=%+v", len(list3.Messages), list3.Messages[len(list3.Messages)-1])
 	}
 }
 

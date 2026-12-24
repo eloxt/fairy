@@ -340,18 +340,20 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 					s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{data.Message}))
 				}
 			})
-			if b := s.findBot(data.BotID); b != nil {
-				b.LastMessageSeq = data.Message.Seq
-				at := data.Message.CreatedAt
-				b.LastMessageAt = &at
-				b.LastMessagePreview = data.Message.Content
-				if len(b.LastMessagePreview) > 120 {
-					b.LastMessagePreview = b.LastMessagePreview[:120] + "..."
+			if data.Message.Status != protocol.MessageStatusSuperseded {
+				if b := s.findBot(data.BotID); b != nil {
+					b.LastMessageSeq = data.Message.Seq
+					at := data.Message.CreatedAt
+					b.LastMessageAt = &at
+					b.LastMessagePreview = data.Message.Content
+					if len(b.LastMessagePreview) > 120 {
+						b.LastMessagePreview = b.LastMessagePreview[:120] + "..."
+					}
+					if s.SelectedBotID.Peek() != data.BotID && data.Message.Role == protocol.MessageRoleAssistant {
+						b.UnreadCount++
+					}
+					s.upsertBotLocal(*b)
 				}
-				if s.SelectedBotID.Peek() != data.BotID && data.Message.Role == protocol.MessageRoleAssistant {
-					b.UnreadCount++
-				}
-				s.upsertBotLocal(*b)
 			}
 		}
 

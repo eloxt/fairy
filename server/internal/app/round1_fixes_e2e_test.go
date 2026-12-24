@@ -347,7 +347,7 @@ func TestRound1_P1_ForgetIdempotencyAndTopicSegmentCleanup(t *testing.T) {
 			len(revsBefore), len(revsAfter), res1.Revision.ID, res2.Revision.ID)
 	}
 
-	// 3. Revert the forget revision -> regenerating the same trigger must skip forgetting!
+	// 3. Revert the forget revision -> retrying the same trigger must skip forgetting!
 	if _, err := env.app.MemorySvc.RevertRevision(ctx, owner.ID, res1.Revision.ID); err != nil {
 		t.Fatalf("RevertRevision: %v", err)
 	}
@@ -1263,5 +1263,84 @@ func TestRound1_PM5_GlobalEmbeddingConfigAndBilling(t *testing.T) {
 	}
 	if !foundEmbLedger {
 		t.Fatalf("expected memory_embedding entry in usage_ledger, got %+v", ledgers)
+	}
+}
+
+func TestV42_RegenerateRouteReturns404AndRetryBroadcastsSuperseded(t *testing.T) {
+	fp := llm.NewFakeProvider(
+		llm.FakeStreamStep{
+			Err: errors.New("upstream 502"),
+		},
+		llm.FakeStreamStep{
+			Chunks: []string{"Recovered on retry!"},
+			Usage:  llm.TokenUsage{InputTokens: 15, OutputTokens: 6},
+		},
+	)
+	env, token, bot, _ := newPhase2TestEnv(t, fp, nil)
+
+	// 1. P2-3: Removed POST /v1/bots/{id}/messages/regenerate endpoint MUST return HTTP 404
+	resp404, raw404 := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages/regenerate", token, map[string]any{})
+	if resp404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected HTTP 404 for removed regenerate route, got %d %s", resp404.StatusCode, raw404)
+	}
+
+	// 2. P2-4: Send a message whose first assistant stream fails, then retry and verify realtime bus broadcasts the superseded failed assistant message
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "Trigger failure then retry",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send message failed: %d %s", resp.StatusCode, raw)
+	}
+	firstSend := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+	_ = readAllSSE(t, env.server.URL+"/v1/runs/"+firstSend.RunID+"/stream", token, "")
+
+	// Subscribe to owner's user realtime events channel before calling /retry
+	owner, err := env.store.GetUserByEmail(context.Background(), "owner@fairy.test")
+	if err != nil {
+		t.Fatalf("GetUserByEmail: %v", err)
+	}
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	sub, err := env.bus.Subscribe(subCtx, realtime.UserEventsChannel(owner.ID))
+	if err != nil {
+		t.Fatalf("bus.Subscribe: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+	eventsCh := sub.Messages()
+
+	retryResp, retryRaw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages/"+firstSend.UserMessage.ID+"/retry", token, map[string]any{})
+	if retryResp.StatusCode != http.StatusCreated {
+		t.Fatalf("retry failed: %d %s", retryResp.StatusCode, retryRaw)
+	}
+	retried := decodeEnvelope[protocol.SendMessageResponse](t, retryRaw).Data
+	if retried.UserMessage.ID != firstSend.UserMessage.ID || retried.UserMessage.Seq != firstSend.UserMessage.Seq {
+		t.Fatalf("retry must preserve original user message anchor, got %+v vs %+v", retried.UserMessage, firstSend.UserMessage)
+	}
+	_ = readAllSSE(t, env.server.URL+"/v1/runs/"+retried.RunID+"/stream", token, "")
+
+	var sawSuperseded bool
+	deadline := time.After(2 * time.Second)
+	for !sawSuperseded {
+		select {
+		case payload := <-eventsCh:
+			var envEvt protocol.UserEventEnvelope
+			if json.Unmarshal(payload, &envEvt) != nil {
+				continue
+			}
+			if envEvt.Event != protocol.UserEventMessageCreated {
+				continue
+			}
+			rawData, _ := json.Marshal(envEvt.Data)
+			var msgData protocol.MessageCreatedEventData
+			if json.Unmarshal(rawData, &msgData) != nil {
+				continue
+			}
+			if msgData.Message.ID == firstSend.AssistantMessage.ID && msgData.Message.Status == protocol.MessageStatusSuperseded {
+				sawSuperseded = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for realtime superseded broadcast for failed assistant message %s", firstSend.AssistantMessage.ID)
+		}
 	}
 }

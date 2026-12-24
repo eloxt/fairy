@@ -129,10 +129,13 @@ type AppState struct {
 	OnUnreadChanged     func(totalUnread int64)
 
 	// --- Reactive Signals ---
-	ServerURL      *ui.Signal[string]
-	GlobalShortcut *ui.Signal[string]
-	AutoUpdate     *ui.Signal[bool]
-	Appearance     *ui.Signal[string]
+	ServerURL        *ui.Signal[string]
+	GlobalShortcut   *ui.Signal[string]
+	AutoUpdate       *ui.Signal[bool]
+	Appearance       *ui.Signal[string]
+	SidebarWidth    *ui.Signal[float32]
+	SidebarCompact  *ui.Signal[bool]
+	BotAccentColors *ui.Signal[map[string]string]
 
 	Gate        *ui.Signal[AuthGate]
 	CurrentUser *ui.Signal[*protocol.UserDTO]
@@ -171,15 +174,26 @@ type AppState struct {
 
 func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *AppState {
 	prefs := LocalPrefs{
-		ServerURL:      "http://localhost:8080",
-		GlobalShortcut: "CommandOrControl+Shift+F",
-		AutoUpdate:     true,
-		Appearance:     "auto",
+		ServerURL:       "http://localhost:8080",
+		GlobalShortcut:  "CommandOrControl+Shift+F",
+		AutoUpdate:      true,
+		Appearance:      "auto",
+		SidebarWidth:    DefaultSidebarWidth,
+		SidebarCompact:  false,
+		BotAccentColors: map[string]string{},
 	}
 	if localStore != nil {
 		if loaded, err := localStore.LoadPrefs(); err == nil {
 			prefs = loaded
 		}
+	}
+	prefs.SidebarWidth = ClampSidebarWidth(prefs.SidebarWidth)
+	if prefs.BotAccentColors == nil {
+		prefs.BotAccentColors = map[string]string{}
+	}
+	accentCopy := make(map[string]string, len(prefs.BotAccentColors))
+	for k, v := range prefs.BotAccentColors {
+		accentCopy[k] = v
 	}
 	if client == nil {
 		client = NewClient(prefs.ServerURL, prefs.DeviceID, secrets, nil)
@@ -198,6 +212,9 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		GlobalShortcut:       ui.NewSignal(prefs.GlobalShortcut),
 		AutoUpdate:           ui.NewSignal(prefs.AutoUpdate),
 		Appearance:           ui.NewSignal(normalizeAppearance(prefs.Appearance)),
+		SidebarWidth:         ui.NewSignal(prefs.SidebarWidth),
+		SidebarCompact:       ui.NewSignal(prefs.SidebarCompact),
+		BotAccentColors:      ui.NewSignalFunc(accentCopy, nil),
 		Gate:                 ui.NewSignal(GateLogin),
 		CurrentUser:          ui.NewSignal[*protocol.UserDTO](nil),
 		AuthError:            ui.NewSignal(""),
@@ -393,6 +410,92 @@ func (s *AppState) SetAppearance(mode string) error {
 
 	s.dispatch(func() {
 		s.Appearance.Set(norm)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// SetSidebarWidth clamps and persists the left sidebar expanded width in [180, 340].
+func (s *AppState) SetSidebarWidth(w float32) error {
+	clamped := ClampSidebarWidth(w)
+	s.mu.Lock()
+	s.prefs.SidebarWidth = clamped
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.SidebarWidth.Set(clamped)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// SetSidebarCompact persists whether the left sidebar is in 72px icon-only rail mode.
+func (s *AppState) SetSidebarCompact(compact bool) error {
+	s.mu.Lock()
+	s.prefs.SidebarCompact = compact
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.SidebarCompact.Set(compact)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// SetSidebarState atomically updates and persists both expanded width and compact rail mode.
+func (s *AppState) SetSidebarState(w float32, compact bool) error {
+	clamped := ClampSidebarWidth(w)
+	s.mu.Lock()
+	s.prefs.SidebarWidth = clamped
+	s.prefs.SidebarCompact = compact
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.SidebarWidth.Set(clamped)
+		s.SidebarCompact.Set(compact)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// ToggleSidebarCompact flips and persists the compact icon-only rail mode of the left sidebar.
+func (s *AppState) ToggleSidebarCompact() error {
+	return s.SetSidebarCompact(!s.SidebarCompact.Peek())
+}
+
+// SetBotAccentColor persists a local theme accent color override for the given bot ID.
+func (s *AppState) SetBotAccentColor(botID, colorHex string) error {
+	botID = strings.TrimSpace(botID)
+	colorHex = strings.ToUpper(strings.TrimSpace(colorHex))
+	if botID == "" || colorHex == "" {
+		return nil
+	}
+	s.mu.Lock()
+	if s.prefs.BotAccentColors == nil {
+		s.prefs.BotAccentColors = map[string]string{}
+	}
+	s.prefs.BotAccentColors[botID] = colorHex
+	cp := make(map[string]string, len(s.prefs.BotAccentColors))
+	for k, v := range s.prefs.BotAccentColors {
+		cp[k] = v
+	}
+	p := s.prefs
+	p.BotAccentColors = cp
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.BotAccentColors.Set(cp)
 	})
 	if s.Store != nil {
 		return s.Store.SavePrefs(p)
@@ -882,7 +985,7 @@ func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
 	return nil
 }
 
-// --- Messaging, Streaming, Stop, Retry, Regenerate, Pagination & Search ---
+// --- Messaging, Streaming, Stop, Retry, Pagination & Search ---
 
 func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
 	cur := s.Messages.Peek()
@@ -973,6 +1076,24 @@ func (s *AppState) SendMessage(ctx context.Context, botID, content string, reply
 	return resp, nil
 }
 
+func collectFailedAssistantForTurn(list []protocol.MessageDTO, userMsg protocol.MessageDTO, newAsstID string) []protocol.MessageDTO {
+	var out []protocol.MessageDTO
+	for _, m := range list {
+		if m.Role != protocol.MessageRoleAssistant || m.Status != protocol.MessageStatusFailed || m.ID == newAsstID {
+			continue
+		}
+		belongsToTurn := (m.ParentUserMessageID != nil && *m.ParentUserMessageID == userMsg.ID) ||
+			(m.ParentUserMessageID == nil && m.Seq >= userMsg.Seq)
+		if !belongsToTurn {
+			continue
+		}
+		sup := m
+		sup.Status = protocol.MessageStatusSuperseded
+		out = append(out, sup)
+	}
+	return out
+}
+
 func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg protocol.MessageDTO) (protocol.SendMessageResponse, error) {
 	if s.ActiveRunForBot(botID) != nil {
 		return protocol.SendMessageResponse{}, &APIError{
@@ -987,14 +1108,31 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		s.setRetryable(userMsg.ID, true)
 		return protocol.SendMessageResponse{}, err
 	}
+
+	// Mark any prior failed assistant reply for this user turn as superseded immediately
+	// in both SQLite cache and the active UI timeline while keeping userMsg's ID/Seq quote anchor intact.
 	uid := s.currentUserID()
+	var storeSuperseded []protocol.MessageDTO
 	if uid != "" && s.Store != nil {
-		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+		if cached, listErr := s.Store.ListMessages(uid, botID, 100); listErr == nil {
+			storeSuperseded = collectFailedAssistantForTurn(cached, userMsg, resp.AssistantMessage.ID)
+		}
+		storeBatch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+2)
+		storeBatch = append(storeBatch, storeSuperseded...)
+		storeBatch = append(storeBatch, resp.UserMessage, resp.AssistantMessage)
+		_ = s.Store.UpsertMessages(uid, storeBatch)
 	}
 	s.dispatch(func() {
-		if s.SelectedBotID.Peek() == botID {
-			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+		if s.SelectedBotID.Peek() != botID {
+			return
 		}
+		cur := s.Messages.Peek()
+		uiSuperseded := collectFailedAssistantForTurn(cur, userMsg, resp.AssistantMessage.ID)
+		batch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+len(uiSuperseded)+2)
+		batch = append(batch, storeSuperseded...)
+		batch = append(batch, uiSuperseded...)
+		batch = append(batch, resp.UserMessage, resp.AssistantMessage)
+		s.Messages.Set(mergeMessagesBySeq(cur, batch))
 	})
 	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
 	return resp, nil
@@ -1090,37 +1228,6 @@ func (s *AppState) markStreamingAssistantStopped(botID string, run *ActiveRunStr
 			_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{*updated})
 		}
 	}
-}
-
-func (s *AppState) RegenerateLatest(ctx context.Context, botID, assistantMsgID string) (protocol.RegenerateResponse, error) {
-	if s.ActiveRunForBot(botID) != nil {
-		return protocol.RegenerateResponse{}, &APIError{
-			StatusCode: 409,
-			Code:       protocol.ErrBotBusy,
-			Message:    "当前 Bot 正在生成回复",
-		}
-	}
-	resp, err := s.Client.RegenerateMessage(ctx, botID, assistantMsgID)
-	if err != nil {
-		return resp, err
-	}
-	uid := s.currentUserID()
-	if uid != "" && s.Store != nil {
-		_ = s.Store.DeleteMessage(uid, assistantMsgID)
-		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.AssistantMessage})
-	}
-	s.dispatch(func() {
-		if s.SelectedBotID.Peek() == botID {
-			filtered := removeMessageByID(s.Messages.Peek(), assistantMsgID)
-			s.Messages.Set(mergeMessagesBySeq(filtered, []protocol.MessageDTO{resp.AssistantMessage}))
-		}
-	})
-	var parentID string
-	if resp.AssistantMessage.ParentUserMessageID != nil {
-		parentID = *resp.AssistantMessage.ParentUserMessageID
-	}
-	s.AttachRunStream(botID, resp.RunID, parentID, resp.AssistantMessage.ID)
-	return resp, nil
 }
 
 // AttachRunStream attaches a background goroutine to stream a bot run with Last-Event-ID auto-resume.

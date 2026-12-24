@@ -146,7 +146,7 @@ func (r *runState) snapshotAndSubscribe(afterSeq int64) ([]bufferedEvent, <-chan
 	return backlog, ch, unsub, false
 }
 
-// Service orchestrates single-flight chat runs, SSE streaming, stop, regenerate, history pagination, and search.
+// Service orchestrates single-flight chat runs, SSE streaming, stop, retry, history pagination, and search.
 type Service struct {
 	store       store.Store
 	bus         realtime.RealtimeBus
@@ -372,116 +372,6 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 	}, nil
 }
 
-func (s *Service) RegenerateMessage(ctx context.Context, userID, botID, msgID string) (protocol.RegenerateResponse, error) {
-	bot, err := s.store.GetBotByID(ctx, userID, botID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return protocol.RegenerateResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
-		}
-		return protocol.RegenerateResponse{}, err
-	}
-
-	target, err := s.store.GetMessageByID(ctx, userID, botID, msgID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return protocol.RegenerateResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "message not found")
-		}
-		return protocol.RegenerateResponse{}, err
-	}
-	if target.Role != protocol.MessageRoleAssistant {
-		return protocol.RegenerateResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrRegenerateNotLatest, "only assistant messages can be regenerated")
-	}
-
-	latest, err := s.store.GetLatestAssistantMessage(ctx, userID, botID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return protocol.RegenerateResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrRegenerateNotLatest, "no active assistant message to regenerate")
-		}
-		return protocol.RegenerateResponse{}, err
-	}
-	if latest.ID != target.ID {
-		return protocol.RegenerateResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrRegenerateNotLatest, "only the latest assistant message can be regenerated")
-	}
-
-	if target.ParentUserMessageID == nil || *target.ParentUserMessageID == "" {
-		return protocol.RegenerateResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "target assistant message has no parent user message")
-	}
-	parentUserMsg, err := s.store.GetMessageByID(ctx, userID, botID, *target.ParentUserMessageID)
-	if err != nil {
-		return protocol.RegenerateResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "parent user message not found")
-	}
-
-	model, err := s.resolveBotModel(ctx, bot)
-	if err != nil {
-		return protocol.RegenerateResponse{}, err
-	}
-
-	runID := uuid.NewString()
-	if err := s.acquireSingleFlight(ctx, bot, runID); err != nil {
-		return protocol.RegenerateResponse{}, err
-	}
-
-	now := s.now()
-	var assistantPlaceholder store.Message
-	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-		target.Status = protocol.MessageStatusSuperseded
-		target.UpdatedAt = now
-		updatedTarget, txErr := tx.UpdateMessage(ctx, target)
-		if txErr != nil {
-			return txErr
-		}
-		rawSup, _ := json.Marshal(s.enrichMessageDTOWithStore(ctx, tx, updatedTarget))
-		if _, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
-			UserID:     userID,
-			EntityType: protocol.SyncEntityMessage,
-			EntityID:   updatedTarget.ID,
-			Op:         protocol.SyncOpUpsert,
-			Payload:    rawSup,
-		}); txErr != nil {
-			return txErr
-		}
-
-		parentID := parentUserMsg.ID
-		assistantPlaceholder, txErr = tx.CreateMessage(ctx, store.Message{
-			ID:                  uuid.NewString(),
-			BotID:               bot.ID,
-			UserID:              userID,
-			Role:                protocol.MessageRoleAssistant,
-			Content:             "",
-			Status:              protocol.MessageStatusStreaming,
-			ParentUserMessageID: &parentID,
-			TopicSegmentID:      parentUserMsg.TopicSegmentID,
-			CreatedAt:           now,
-			UpdatedAt:           now,
-		})
-		if txErr != nil {
-			return txErr
-		}
-		return tx.UpdateBotActiveRun(ctx, userID, bot.ID, &runID)
-	})
-	if err != nil {
-		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
-		return protocol.RegenerateResponse{}, err
-	}
-
-	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
-		Event:  protocol.UserEventRunStarted,
-		UserID: userID,
-		Data: protocol.RunStartedEventData{
-			BotID:              bot.ID,
-			RunID:              runID,
-			AssistantMessageID: assistantPlaceholder.ID,
-		},
-	})
-
-	s.launchRun(bot, model, parentUserMsg, assistantPlaceholder, runID, true)
-
-	return protocol.RegenerateResponse{
-		AssistantMessage: s.enrichMessageDTO(ctx, assistantPlaceholder),
-		RunID:            runID,
-	}, nil
-}
-
 // RetryMessage retries generating an assistant reply for the bot's latest user message
 // when that user message has no completed assistant reply (e.g., 0-char cancel or failed/stopped run),
 // without inserting a duplicate user message.
@@ -543,6 +433,12 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		return protocol.SendMessageResponse{}, err
 	}
 
+	type supersededEvent struct {
+		seq int64
+		dto protocol.MessageDTO
+	}
+	var supersededEvents []supersededEvent
+
 	now := s.now()
 	var assistantPlaceholder store.Message
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
@@ -553,16 +449,19 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 			if txErr != nil {
 				return txErr
 			}
-			rawSup, _ := json.Marshal(s.enrichMessageDTOWithStore(ctx, tx, updatedPrev))
-			if _, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			supDTO := s.enrichMessageDTOWithStore(ctx, tx, updatedPrev)
+			rawSup, _ := json.Marshal(supDTO)
+			seq, txErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
 				UserID:     userID,
 				EntityType: protocol.SyncEntityMessage,
 				EntityID:   updatedPrev.ID,
 				Op:         protocol.SyncOpUpsert,
 				Payload:    rawSup,
-			}); txErr != nil {
+			})
+			if txErr != nil {
 				return txErr
 			}
+			supersededEvents = append(supersededEvents, supersededEvent{seq: seq, dto: supDTO})
 		}
 
 		parentID := userMsg.ID
@@ -587,6 +486,18 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 	if err != nil {
 		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
 		return protocol.SendMessageResponse{}, err
+	}
+
+	for _, ev := range supersededEvents {
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventMessageCreated,
+			UserID:    userID,
+			ChangeSeq: ev.seq,
+			Data: protocol.MessageCreatedEventData{
+				BotID:   bot.ID,
+				Message: ev.dto,
+			},
+		})
 	}
 
 	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
@@ -867,7 +778,7 @@ func (s *Service) releaseSingleFlight(ctx context.Context, userID, botID, runID 
 	}
 }
 
-func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRegenerate bool) {
+func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	rs := newRunState(runID, bot.UserID, bot.ID, assistantMsg.ID, cancel)
 
@@ -887,7 +798,7 @@ func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Mess
 		}, completedRunRetainTTL)
 	}
 
-	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRegenerate)
+	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry)
 }
 
 func (s *Service) pruneExpiredRunsLocked() {
@@ -902,7 +813,7 @@ func (s *Service) pruneExpiredRunsLocked() {
 	}
 }
 
-func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRegenerate bool) {
+func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool) {
 	bgCtx := context.Background()
 	var releaseOnce sync.Once
 	releaseLock := func(finalStatus protocol.MessageStatus, emptyCanceled bool) {
@@ -996,9 +907,9 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		UserID:       bot.UserID,
 		Bot:          bot,
 		Model:        model,
-		UserMessage:  userMsg,
-		Now:          s.now(),
-		IsRegenerate: isRegenerate,
+		UserMessage: userMsg,
+		Now:         s.now(),
+		IsRetry:     isRetry,
 	})
 	if err != nil {
 		if runCtx.Err() != nil {

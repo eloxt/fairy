@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -919,6 +920,115 @@ func TestClientMsgIDPureUUIDAndInPlaceRetry(t *testing.T) {
 	}
 	if gotAssistant != "Retried reply" {
 		t.Fatalf("expected finalized retried reply, got %q", gotAssistant)
+	}
+}
+
+func TestRetryUserMessageImmediatelySupersedesFailedAssistantAndPreservesAnchor(t *testing.T) {
+	now := time.Now().UTC()
+	releaseStream := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseStream) }) }
+	defer release()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/bot-1/messages/u-m1/retry":
+			writeOK(w, http.StatusCreated, protocol.SendMessageResponse{
+				UserMessage:      protocol.MessageDTO{ID: "u-m1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "需要重试的提问", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				AssistantMessage: protocol.MessageDTO{ID: "a-new-2", BotID: "bot-1", Seq: 3, Role: protocol.MessageRoleAssistant, ParentUserMessageID: strPtr("u-m1"), Status: protocol.MessageStatusStreaming, CreatedAt: now.Add(2 * time.Second)},
+				RunID:            "run-retry-hold",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-retry-hold/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+			select {
+			case <-releaseStream:
+			case <-r.Context().Done():
+			}
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "retry_supersede.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	client := NewClient(srv.URL, "dev-1", NewMemorySecretStore(), srv.Client())
+	app := NewAppState(st, client, NewMemorySecretStore())
+	defer app.Shutdown()
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u1", Name: "Fairy", LastMessagePreview: "初始预览", UnreadCount: 0},
+		{ID: "bot-2", UserID: "u1", Name: "Other", LastMessagePreview: "其他会话", UnreadCount: 0},
+	})
+	app.SelectedBotID.Set("bot-1")
+
+	userMsg := protocol.MessageDTO{ID: "u-m1", BotID: "bot-1", UserID: "u1", Seq: 1, Role: protocol.MessageRoleUser, Content: "需要重试的提问", Status: protocol.MessageStatusCompleted, CreatedAt: now}
+	failedAsst := protocol.MessageDTO{ID: "a-fail-1", BotID: "bot-1", UserID: "u1", Seq: 2, Role: protocol.MessageRoleAssistant, ParentUserMessageID: strPtr("u-m1"), Content: "旧失败气泡", Status: protocol.MessageStatusFailed, CreatedAt: now.Add(time.Second)}
+	if err := st.UpsertMessages("u1", []protocol.MessageDTO{userMsg, failedAsst}); err != nil {
+		t.Fatalf("seed UpsertMessages: %v", err)
+	}
+	app.Messages.Set([]protocol.MessageDTO{userMsg, failedAsst})
+	app.RetryableMsgIDs.Set(map[string]bool{"u-m1": true})
+
+	// Retry while SSE stream is still open: old failed assistant bubble MUST vanish immediately!
+	if _, err := app.RetryUserMessage(context.Background(), "bot-1", userMsg); err != nil {
+		t.Fatalf("RetryUserMessage: %v", err)
+	}
+
+	var curMsgs []protocol.MessageDTO
+	app.RunOnUI(func() { curMsgs = append([]protocol.MessageDTO(nil), app.Messages.Peek()...) })
+	if len(curMsgs) != 2 {
+		t.Fatalf("expected exactly 2 messages (u-m1 + a-new-2) immediately after retry, got %+v", curMsgs)
+	}
+	if curMsgs[0].ID != "u-m1" || curMsgs[0].Seq != 1 {
+		t.Fatalf("expected original user quote anchor (u-m1, seq=1) preserved, got %+v", curMsgs[0])
+	}
+	if curMsgs[1].ID != "a-new-2" {
+		t.Fatalf("expected new streaming assistant a-new-2 (and old a-fail-1 gone), got %+v", curMsgs[1])
+	}
+
+	// SQLite local cache must also exclude superseded a-fail-1
+	cached, err := st.ListMessages("u1", "bot-1", 50)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	for _, m := range cached {
+		if m.ID == "a-fail-1" {
+			t.Fatalf("superseded failed assistant a-fail-1 must not remain visible in SQLite cache: %+v", cached)
+		}
+	}
+
+	// Realtime superseded broadcast on a non-selected bot must remove from cache without bumping unread/preview
+	supOther := protocol.MessageDTO{ID: "a-other-fail", BotID: "bot-2", UserID: "u1", Seq: 5, Role: protocol.MessageRoleAssistant, Content: "旧错误", Status: protocol.MessageStatusSuperseded, CreatedAt: now}
+	rawSup, _ := json.Marshal(protocol.MessageCreatedEventData{BotID: "bot-2", Message: supOther})
+	app.handleRealtimeUserEvent(context.Background(), protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMessageCreated,
+		UserID:    "u1",
+		ChangeSeq: 1,
+	}, rawSup)
+	b2 := app.BotByID("bot-2")
+	if b2 == nil || b2.UnreadCount != 0 || b2.LastMessagePreview != "其他会话" {
+		t.Fatalf("superseded realtime event must not bump unread or overwrite preview on background bot, got %+v", b2)
+	}
+
+	// Cleanly release the held SSE stream and wait for the background stream goroutine to exit before returning.
+	release()
+	app.Shutdown()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		var streaming bool
+		app.RunOnUI(func() { streaming = app.StreamingBotIDs.Peek()["bot-1"] })
+		if app.ActiveRunForBot("bot-1") == nil && !streaming {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -1849,5 +1959,243 @@ func TestMemoryConflictResolve_PreservesExpiryWhenNotCleared(t *testing.T) {
 	}
 	if reqs[1].Version != 2 {
 		t.Fatalf("expected Version=2 on conflict retry, got %d", reqs[1].Version)
+	}
+}
+
+
+func TestLocalPrefsSidebarAndBotAccentPersistence(t *testing.T) {
+	if got := ClampSidebarWidth(120); got != MinSidebarWidth {
+		t.Fatalf("ClampSidebarWidth(120)=%.1f, want %.1f", got, MinSidebarWidth)
+	}
+	if got := ClampSidebarWidth(179); got != MinSidebarWidth {
+		t.Fatalf("ClampSidebarWidth(179)=%.1f, want %.1f", got, MinSidebarWidth)
+	}
+	if got := ClampSidebarWidth(500); got != MaxSidebarWidth {
+		t.Fatalf("ClampSidebarWidth(500)=%.1f, want %.1f", got, MaxSidebarWidth)
+	}
+	if got := ClampSidebarWidth(0); got != DefaultSidebarWidth {
+		t.Fatalf("ClampSidebarWidth(0)=%.1f, want %.1f", got, DefaultSidebarWidth)
+	}
+	if got := ClampSidebarWidth(285); got != 285 {
+		t.Fatalf("ClampSidebarWidth(285)=%.1f, want 285", got)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "v42_prefs.db")
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	secrets := NewMemorySecretStore()
+	client := NewClient("http://127.0.0.1:1", "dev-v42", secrets, nil)
+	app := NewAppState(st, client, secrets)
+
+	// Defaults on fresh store
+	if got := app.SidebarWidth.Peek(); got != DefaultSidebarWidth {
+		t.Fatalf("default SidebarWidth=%.1f, want %.1f", got, DefaultSidebarWidth)
+	}
+	if app.SidebarCompact.Peek() {
+		t.Fatalf("default SidebarCompact=true, want false")
+	}
+
+	// Persist clamped sidebar width, compact rail state, and bot accent color
+	if err := app.SetSidebarWidth(312); err != nil {
+		t.Fatalf("SetSidebarWidth: %v", err)
+	}
+	if err := app.SetSidebarCompact(true); err != nil {
+		t.Fatalf("SetSidebarCompact: %v", err)
+	}
+	if err := app.SetBotAccentColor("bot-1", "#7356e8"); err != nil {
+		t.Fatalf("SetBotAccentColor: %v", err)
+	}
+	app.Shutdown()
+	_ = st.Close()
+
+	// Re-open store and confirm persistence across restarts
+	st2, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen OpenLocalStore: %v", err)
+	}
+	defer st2.Close()
+	app2 := NewAppState(st2, client, secrets)
+	defer app2.Shutdown()
+
+	if got := app2.SidebarWidth.Peek(); got != 312 {
+		t.Fatalf("reloaded SidebarWidth=%.1f, want 312", got)
+	}
+	if !app2.SidebarCompact.Peek() {
+		t.Fatalf("reloaded SidebarCompact=false, want true")
+	}
+	if got := app2.BotAccentColors.Peek()["bot-1"]; got != "#7356E8" {
+		t.Fatalf("reloaded BotAccentColors[bot-1]=%q, want #7356E8", got)
+	}
+
+	// Toggle back to expanded and reset via SetSidebarState
+	if err := app2.ToggleSidebarCompact(); err != nil {
+		t.Fatalf("ToggleSidebarCompact: %v", err)
+	}
+	if app2.SidebarCompact.Peek() {
+		t.Fatalf("expected SidebarCompact=false after toggle")
+	}
+	if err := app2.SetSidebarState(200, true); err != nil {
+		t.Fatalf("SetSidebarState: %v", err)
+	}
+	if app2.SidebarWidth.Peek() != 200 || !app2.SidebarCompact.Peek() {
+		t.Fatalf("expected width=200 compact=true, got width=%.1f compact=%v", app2.SidebarWidth.Peek(), app2.SidebarCompact.Peek())
+	}
+}
+
+func TestLocalStoreV3AndV41LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_v3.db")
+
+	// Seed a pure V3 SQLite database with only V3 meta keys (no V4.1/V4.2 sidebar_width /
+	// sidebar_compact / bot_accent_colors keys).
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy db: %v", err)
+	}
+	v3DDL := []string{
+		`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+		`INSERT INTO meta(key, value) VALUES ('server_url', 'https://v3.fairy.example');`,
+		`INSERT INTO meta(key, value) VALUES ('last_user_id', 'u-legacy-1');`,
+		`INSERT INTO meta(key, value) VALUES ('device_id', 'desktop-v3-legacy');`,
+		`INSERT INTO meta(key, value) VALUES ('global_shortcut', 'CommandOrControl+Alt+F');`,
+		`INSERT INTO meta(key, value) VALUES ('auto_update', '0');`,
+		`INSERT INTO meta(key, value) VALUES ('appearance', 'dark');`,
+	}
+	for _, stmt := range v3DDL {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("seed legacy v3 stmt %q: %v", stmt, err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy rawDB: %v", err)
+	}
+
+	// Open with V4.2 LocalStore + AppState: must upgrade seamlessly with safe defaults
+	// and preserve every legacy V3 preference.
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore on V3 DB: %v", err)
+	}
+	prefs, err := st.LoadPrefs()
+	if err != nil {
+		_ = st.Close()
+		t.Fatalf("LoadPrefs on V3 DB: %v", err)
+	}
+	if prefs.ServerURL != "https://v3.fairy.example" ||
+		prefs.LastUserID != "u-legacy-1" ||
+		prefs.DeviceID != "desktop-v3-legacy" ||
+		prefs.GlobalShortcut != "CommandOrControl+Alt+F" ||
+		prefs.AutoUpdate != false ||
+		prefs.Appearance != "dark" {
+		_ = st.Close()
+		t.Fatalf("legacy V3 prefs were not preserved on upgrade: %+v", prefs)
+	}
+	if prefs.SidebarWidth != DefaultSidebarWidth || prefs.SidebarCompact || len(prefs.BotAccentColors) != 0 {
+		_ = st.Close()
+		t.Fatalf("unexpected V4.2 defaults on V3 upgrade: width=%.1f compact=%v accents=%v",
+			prefs.SidebarWidth, prefs.SidebarCompact, prefs.BotAccentColors)
+	}
+
+	secrets := NewMemorySecretStore()
+	client := NewClient(prefs.ServerURL, prefs.DeviceID, secrets, nil)
+	app := NewAppState(st, client, secrets)
+	if app.SidebarWidth.Peek() != DefaultSidebarWidth || app.SidebarCompact.Peek() || len(app.BotAccentColors.Peek()) != 0 {
+		app.Shutdown()
+		_ = st.Close()
+		t.Fatalf("AppState V4.2 signals did not initialize cleanly from V3 DB")
+	}
+
+	// Persist V4.2 prefs on top of upgraded DB and verify legacy V3 keys survive intact.
+	if err := app.SetSidebarWidth(276); err != nil {
+		t.Fatalf("SetSidebarWidth: %v", err)
+	}
+	if err := app.SetSidebarCompact(true); err != nil {
+		t.Fatalf("SetSidebarCompact: %v", err)
+	}
+	if err := app.SetBotAccentColor("bot-v3", "#1A73E8"); err != nil {
+		t.Fatalf("SetBotAccentColor: %v", err)
+	}
+	app.Shutdown()
+	_ = st.Close()
+
+	// Re-open and confirm both V3 legacy prefs and V4.2 prefs persisted cleanly.
+	st2, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen upgraded DB: %v", err)
+	}
+	prefs2, err := st2.LoadPrefs()
+	if err != nil {
+		_ = st2.Close()
+		t.Fatalf("LoadPrefs after V4.2 write: %v", err)
+	}
+	if prefs2.ServerURL != "https://v3.fairy.example" ||
+		prefs2.LastUserID != "u-legacy-1" ||
+		prefs2.DeviceID != "desktop-v3-legacy" ||
+		prefs2.GlobalShortcut != "CommandOrControl+Alt+F" ||
+		prefs2.AutoUpdate != false ||
+		prefs2.Appearance != "dark" {
+		_ = st2.Close()
+		t.Fatalf("legacy V3 prefs clobbered after V4.2 save: %+v", prefs2)
+	}
+	if prefs2.SidebarWidth != 276 || !prefs2.SidebarCompact || prefs2.BotAccentColors["bot-v3"] != "#1A73E8" {
+		_ = st2.Close()
+		t.Fatalf("V4.2 prefs not persisted after upgrade: %+v", prefs2)
+	}
+	_ = st2.Close()
+
+	// Legacy V4.1 database with sidebar_collapsed='1' (and no sidebar_compact) must migrate cleanly to SidebarCompact=true.
+	v41Path := filepath.Join(t.TempDir(), "legacy_v41.db")
+	v41DB, err := sql.Open("sqlite", v41Path)
+	if err != nil {
+		t.Fatalf("sql.Open legacy v41 db: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+		`INSERT INTO meta(key, value) VALUES ('server_url', 'https://v41.fairy.example');`,
+		`INSERT INTO meta(key, value) VALUES ('sidebar_width', '264');`,
+		`INSERT INTO meta(key, value) VALUES ('sidebar_collapsed', '1');`,
+	} {
+		if _, err := v41DB.Exec(stmt); err != nil {
+			_ = v41DB.Close()
+			t.Fatalf("seed legacy v41 stmt: %v", err)
+		}
+	}
+	_ = v41DB.Close()
+
+	stV41, err := OpenLocalStore(v41Path)
+	if err != nil {
+		t.Fatalf("OpenLocalStore v41: %v", err)
+	}
+	prefsV41, err := stV41.LoadPrefs()
+	_ = stV41.Close()
+	if err != nil {
+		t.Fatalf("LoadPrefs v41: %v", err)
+	}
+	if prefsV41.SidebarWidth != 264 || !prefsV41.SidebarCompact {
+		t.Fatalf("expected legacy V4.1 sidebar_collapsed=1 to migrate to SidebarCompact=true width=264, got %+v", prefsV41)
+	}
+
+	// Corrupt V4.2 meta rows (NaN/invalid width, malformed JSON accents) must gracefully fall back.
+	corruptDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open for corrupt meta test: %v", err)
+	}
+	_, _ = corruptDB.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES ('sidebar_width', 'not-a-number')`)
+	_, _ = corruptDB.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES ('bot_accent_colors', '{invalid-json')`)
+	_ = corruptDB.Close()
+
+	st3, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore with corrupt V4.2 meta: %v", err)
+	}
+	defer st3.Close()
+	prefs3, err := st3.LoadPrefs()
+	if err != nil {
+		t.Fatalf("LoadPrefs with corrupt V4.2 meta: %v", err)
+	}
+	if prefs3.SidebarWidth != DefaultSidebarWidth || len(prefs3.BotAccentColors) != 0 {
+		t.Fatalf("corrupt V4.2 meta did not fall back safely: width=%.1f accents=%v", prefs3.SidebarWidth, prefs3.BotAccentColors)
 	}
 }

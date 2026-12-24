@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,20 +39,43 @@ const (
 	InspectorTabConfig = 1
 )
 
+// --- V4.1 Motion Curves & Restrained Durations (120ms - 240ms) ---
+
+var (
+	easeGlide = ui.CubicBezier(0.22, 1, 0.36, 1)
+	easePop   = ui.CubicBezier(0.34, 1.35, 0.64, 1)
+
+	animSidebar240   = ui.Animation{Duration: 240 * time.Millisecond, Ease: easeGlide}
+	animInspector240 = ui.Animation{Duration: 240 * time.Millisecond, Ease: easeGlide}
+	animBotSwitch180 = ui.Animation{Duration: 180 * time.Millisecond, Ease: easeGlide}
+	animSearch200    = ui.Animation{Duration: 200 * time.Millisecond, Ease: easeGlide}
+	animTabPill220   = ui.Animation{Duration: 220 * time.Millisecond, Ease: easeGlide}
+	animTabPanel190  = ui.Animation{Duration: 190 * time.Millisecond, Ease: easeGlide}
+	animMessageIn200 = ui.Animation{Duration: 200 * time.Millisecond, Ease: easeGlide}
+	animScrollBtn180 = ui.Animation{Duration: 180 * time.Millisecond, Ease: easePop}
+	animPop200       = ui.Animation{Duration: 200 * time.Millisecond, Ease: easePop}
+	animPop220       = ui.Animation{Duration: 220 * time.Millisecond, Ease: easePop}
+	animHover150     = ui.Animation{Duration: 150 * time.Millisecond, Ease: easeGlide}
+	animQuote180     = ui.Animation{Duration: 180 * time.Millisecond, Ease: easeGlide}
+	animPress120     = ui.Animation{Duration: 120 * time.Millisecond, Ease: easeGlide}
+	animModal200     = ui.Animation{Duration: 200 * time.Millisecond, Ease: easePop}
+	animCapBar240    = ui.Animation{Duration: 240 * time.Millisecond, Ease: easeGlide}
+)
+
 // ShellUI holds desktop view-layer navigation and dialog signals (decoupled from model.AppState).
 type ShellUI struct {
-	App              *model.AppState
-	ActiveRoute      *ui.Signal[string]
-	SettingsTab      *ui.Signal[int]
-	AdminTab         *ui.Signal[int]
-	InspectorOpen    *ui.Signal[bool]
-	InspectorTab     *ui.Signal[int]
-	ChatSearchOpen   *ui.Signal[bool]
-	SidebarWidth     *ui.Signal[float32]
-	InspectorWidth   *ui.Signal[float32]
-	PaletteState     *command.State
-	GlobalSearchHits *ui.Signal[[]protocol.SearchMessageHitDTO]
-	NewBotDialogOpen *ui.Signal[bool]
+	App               *model.AppState
+	ActiveRoute       *ui.Signal[string]
+	SettingsTab       *ui.Signal[int]
+	AdminTab          *ui.Signal[int]
+	InspectorOpen     *ui.Signal[bool]
+	InspectorTab      *ui.Signal[int]
+	ChatSearchOpen    *ui.Signal[bool]
+	SidebarSearchOpen *ui.Signal[bool]
+	SidebarDragging   *ui.Signal[bool]
+	PaletteState      *command.State
+	GlobalSearchHits  *ui.Signal[[]protocol.SearchMessageHitDTO]
+	NewBotDialogOpen  *ui.Signal[bool]
 
 	// PlatformOS optionally overrides runtime.GOOS ("darwin" / "windows") in tests.
 	PlatformOS string
@@ -71,18 +95,18 @@ func NewShellUI(app *model.AppState) *ShellUI {
 	pal.Height = 340
 
 	return &ShellUI{
-		App:              app,
-		ActiveRoute:      ui.NewSignal(RouteChat),
-		SettingsTab:      ui.NewSignal(SettingsTabGeneral),
-		AdminTab:         ui.NewSignal(AdminTabModels),
-		InspectorOpen:    ui.NewSignal(true),
-		InspectorTab:     ui.NewSignal(InspectorTabMemory),
-		ChatSearchOpen:   ui.NewSignal(false),
-		SidebarWidth:     ui.NewSignal[float32](232),
-		InspectorWidth:   ui.NewSignal[float32](282),
-		PaletteState:     pal,
-		GlobalSearchHits: ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil),
-		NewBotDialogOpen: ui.NewSignal(false),
+		App:               app,
+		ActiveRoute:       ui.NewSignal(RouteChat),
+		SettingsTab:       ui.NewSignal(SettingsTabGeneral),
+		AdminTab:          ui.NewSignal(AdminTabModels),
+		InspectorOpen:     ui.NewSignal(true),
+		InspectorTab:      ui.NewSignal(InspectorTabMemory),
+		ChatSearchOpen:    ui.NewSignal(false),
+		SidebarSearchOpen: ui.NewSignal(false),
+		SidebarDragging:   ui.NewSignal(false),
+		PaletteState:      pal,
+		GlobalSearchHits:  ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil),
+		NewBotDialogOpen:  ui.NewSignal(false),
 	}
 }
 
@@ -102,137 +126,115 @@ func (sh *ShellUI) ShortcutLabel(mac, win string) string {
 
 func (sh *ShellUI) ControlRadius() float32 {
 	if sh != nil && sh.IsMacOS() {
-		return 8
+		return 10
 	}
-	return 5
+	return 8
 }
 
 func (sh *ShellUI) PillRadius() float32 {
-	if sh != nil && sh.IsMacOS() {
-		return 999
-	}
-	return 5
+	return 999
 }
 
-// --- Dual-Platform Native Themes (macOS Liquid Glass / Windows 11 Fluent 2) ---
+func (sh *ShellUI) ToggleSidebar() {
+	if sh == nil || sh.App == nil {
+		return
+	}
+	nextCompact := !sh.App.SidebarCompact.Peek()
+	if nextCompact {
+		sh.SidebarSearchOpen.Set(false)
+		sh.App.BotSearchQuery.Set("")
+	}
+	if sh.SidebarDragging.Peek() {
+		sh.SidebarDragging.Set(false)
+		_ = sh.App.SetSidebarState(sh.App.SidebarWidth.Peek(), nextCompact)
+		return
+	}
+	_ = sh.App.SetSidebarCompact(nextCompact)
+}
 
-func buildMacLightTheme(prefs ui.Preferences) *ui.Theme {
+func (sh *ShellUI) ResetSidebarWidth() {
+	if sh == nil || sh.App == nil {
+		return
+	}
+	_ = sh.App.SetSidebarState(model.DefaultSidebarWidth, false)
+}
+
+// --- V4.1 Pure Flat Themes (Unified macOS & Windows Light / Dark Surfaces, Zero Glass) ---
+
+func buildV4LightTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 	t := *ui.LightTheme()
 	t.Dark = false
 	t.Background = s.Hex("#FFFFFF")
-	t.Surface = s.Hex("#F4F6FA")
-	t.SurfaceHover = s.RGBA(0, 0, 0, 0.042)
-	t.SurfacePressed = s.RGBA(0, 0, 0, 0.075)
-	t.Border = s.RGBA(0, 0, 0, 0.075)
-	t.BorderStrong = s.RGBA(0, 0, 0, 0.13)
-	t.Text = s.Hex("#1D1D1F")
-	t.TextMuted = s.Hex("#5C5C63")
-	t.Accent = s.Hex("#007AFF")
-	t.AccentHover = s.Hex("#0066D6")
-	t.AccentPressed = s.Hex("#0055B3")
+	t.Surface = s.Hex("#F3F4F6")
+	t.SurfaceHover = s.Hex("#F2F3F6")
+	t.SurfacePressed = s.Hex("#E7E9EE")
+	t.Border = s.Hex("#E5E7EB")
+	t.BorderStrong = s.Hex("#DFE1E6")
+	t.Text = s.Hex("#171717")
+	t.TextMuted = s.Hex("#686B73")
+	t.Accent = s.Hex("#169A56")
+	t.AccentHover = s.Hex("#13874B")
+	t.AccentPressed = s.Hex("#0F7440")
 	t.AccentText = s.Hex("#FFFFFF")
-	t.InactiveAccent = s.Hex("#98989D")
-	t.Warning = s.Hex("#C77700")
-	t.Danger = s.Hex("#D92D20")
-	t.Success = s.Hex("#16A34A")
-	t.Selection = s.RGBA(0, 122, 255, 0.10)
-	t.Focus = s.RGBA(0, 122, 255, 0.45)
-	t.Radius = 8
-	t.FontSize = 13
+	t.InactiveAccent = s.Hex("#969AA3")
+	t.Warning = s.Hex("#D97706")
+	t.Danger = s.Hex("#DC2626")
+	t.Success = s.Hex("#169A56")
+	t.Selection = s.RGBA(22, 154, 86, 0.12)
+	t.Focus = s.RGBA(22, 154, 86, 0.35)
+	if isMac {
+		t.Radius = 9
+		t.FontSize = 13
+	} else {
+		t.Radius = 8
+		t.FontSize = 13.5
+	}
 	return t.WithPreferences(prefs)
 }
 
-func buildMacDarkTheme(prefs ui.Preferences) *ui.Theme {
+func buildV4DarkTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 	t := *ui.DarkTheme()
 	t.Dark = true
-	t.Background = s.Hex("#1B1C1F")
-	t.Surface = s.Hex("#23252C")
-	t.SurfaceHover = s.RGBA(255, 255, 255, 0.06)
-	t.SurfacePressed = s.RGBA(255, 255, 255, 0.10)
-	t.Border = s.RGBA(255, 255, 255, 0.085)
-	t.BorderStrong = s.RGBA(255, 255, 255, 0.15)
-	t.Text = s.Hex("#F5F5F7")
-	t.TextMuted = s.Hex("#AEAEB2")
-	t.Accent = s.Hex("#0A84FF")
-	t.AccentHover = s.Hex("#3B9EFF")
-	t.AccentPressed = s.Hex("#006CE0")
+	t.Background = s.Hex("#131316")
+	t.Surface = s.Hex("#1D1D21")
+	t.SurfaceHover = s.Hex("#222228")
+	t.SurfacePressed = s.Hex("#2C2C34")
+	t.Border = s.Hex("#2B2B31")
+	t.BorderStrong = s.Hex("#34343D")
+	t.Text = s.Hex("#F2F2F5")
+	t.TextMuted = s.Hex("#9B9CA6")
+	t.Accent = s.Hex("#169A56")
+	t.AccentHover = s.Hex("#1CB265")
+	t.AccentPressed = s.Hex("#128449")
 	t.AccentText = s.Hex("#FFFFFF")
-	t.InactiveAccent = s.Hex("#636366")
+	t.InactiveAccent = s.Hex("#6C6E78")
 	t.Warning = s.Hex("#FBBF24")
 	t.Danger = s.Hex("#FF6961")
 	t.Success = s.Hex("#34D399")
-	t.Selection = s.RGBA(10, 132, 255, 0.19)
-	t.Focus = s.RGBA(10, 132, 255, 0.55)
-	t.Radius = 8
-	t.FontSize = 13
+	t.Selection = s.RGBA(22, 154, 86, 0.22)
+	t.Focus = s.RGBA(22, 154, 86, 0.45)
+	if isMac {
+		t.Radius = 9
+		t.FontSize = 13
+	} else {
+		t.Radius = 8
+		t.FontSize = 13.5
+	}
 	return t.WithPreferences(prefs)
 }
 
-func buildWinLightTheme(prefs ui.Preferences) *ui.Theme {
-	t := *ui.LightTheme()
-	t.Dark = false
-	t.Background = s.Hex("#FFFFFF")
-	t.Surface = s.Hex("#F3F6FB")
-	t.SurfaceHover = s.RGBA(0, 0, 0, 0.036)
-	t.SurfacePressed = s.RGBA(0, 0, 0, 0.065)
-	t.Border = s.RGBA(0, 0, 0, 0.072)
-	t.BorderStrong = s.RGBA(0, 0, 0, 0.12)
-	t.Text = s.Hex("#1B1B1B")
-	t.TextMuted = s.Hex("#5D5D5D")
-	t.Accent = s.Hex("#0067C0")
-	t.AccentHover = s.Hex("#005A9E")
-	t.AccentPressed = s.Hex("#004C87")
-	t.AccentText = s.Hex("#FFFFFF")
-	t.InactiveAccent = s.Hex("#8A8A8A")
-	t.Warning = s.Hex("#C77700")
-	t.Danger = s.Hex("#D92D20")
-	t.Success = s.Hex("#0F7B0F")
-	t.Selection = s.RGBA(0, 103, 192, 0.09)
-	t.Focus = s.RGBA(0, 103, 192, 0.45)
-	t.Radius = 5
-	t.FontSize = 14
-	return t.WithPreferences(prefs)
-}
-
-func buildWinDarkTheme(prefs ui.Preferences) *ui.Theme {
-	t := *ui.DarkTheme()
-	t.Dark = true
-	t.Background = s.Hex("#27282B")
-	t.Surface = s.Hex("#202227")
-	t.SurfaceHover = s.RGBA(255, 255, 255, 0.055)
-	t.SurfacePressed = s.RGBA(255, 255, 255, 0.085)
-	t.Border = s.RGBA(255, 255, 255, 0.078)
-	t.BorderStrong = s.RGBA(255, 255, 255, 0.14)
-	t.Text = s.Hex("#FFFFFF")
-	t.TextMuted = s.Hex("#C5C5C5")
-	t.Accent = s.Hex("#60CDFF")
-	t.AccentHover = s.Hex("#7AD5FF")
-	t.AccentPressed = s.Hex("#47B8F0")
-	t.AccentText = s.Hex("#0B1622")
-	t.InactiveAccent = s.Hex("#767676")
-	t.Warning = s.Hex("#FBBF24")
-	t.Danger = s.Hex("#FF6961")
-	t.Success = s.Hex("#6CCB5F")
-	t.Selection = s.RGBA(96, 205, 255, 0.14)
-	t.Focus = s.RGBA(96, 205, 255, 0.55)
-	t.Radius = 5
-	t.FontSize = 14
-	return t.WithPreferences(prefs)
-}
+func buildMacLightTheme(prefs ui.Preferences) *ui.Theme { return buildV4LightTheme(prefs, true) }
+func buildMacDarkTheme(prefs ui.Preferences) *ui.Theme  { return buildV4DarkTheme(prefs, true) }
+func buildWinLightTheme(prefs ui.Preferences) *ui.Theme { return buildV4LightTheme(prefs, false) }
+func buildWinDarkTheme(prefs ui.Preferences) *ui.Theme  { return buildV4DarkTheme(prefs, false) }
 
 func applyAppearanceTheme(c *ui.Context, sh *ShellUI) {
 	if c == nil || sh == nil {
 		return
 	}
 	prefs := c.Preferences()
-	var light, dark *ui.Theme
-	if sh.IsMacOS() {
-		light = buildMacLightTheme(prefs)
-		dark = buildMacDarkTheme(prefs)
-	} else {
-		light = buildWinLightTheme(prefs)
-		dark = buildWinDarkTheme(prefs)
-	}
+	light := buildV4LightTheme(prefs, sh.IsMacOS())
+	dark := buildV4DarkTheme(prefs, sh.IsMacOS())
 	mode := "auto"
 	if sh.App != nil && sh.App.Appearance != nil {
 		mode = sh.App.Appearance.Get()
@@ -248,63 +250,214 @@ func applyAppearanceTheme(c *ui.Context, sh *ShellUI) {
 	}
 }
 
-// --- Semantic Colors & Fallback Surfaces ---
+// --- V4.1 Three-Column Solid Surface Tokens ---
 
-// sidebarSurfaceColor returns transparent when OS vibrancy (macOS VibrancySidebar / Win11 Mica)
-// is active, and gracefully falls back to opaque native palette colors (e.g. Windows 10) otherwise.
-func sidebarSurfaceColor(vibrant, isMac bool) s.Color {
-	if vibrant {
-		return s.Transparent
-	}
-	if isMac {
-		return s.LightDark(s.Hex("#F4F6FA"), s.Hex("#1E2028"))
-	}
-	return s.LightDark(s.Hex("#F3F6FB"), s.Hex("#202227"))
+// sidebarSurfaceColor returns the distinct neutral gray Left Sidebar & Sub-Nav surface.
+func sidebarSurfaceColor() s.Color {
+	return s.LightDark(s.Hex("#F3F4F6"), s.Hex("#1D1D21"))
 }
 
-func inspectorSurfaceColor(isMac bool) s.Color {
-	if isMac {
-		return s.LightDark(s.Hex("#FAFBFD"), s.Hex("#1D1E22"))
-	}
-	return s.LightDark(s.Hex("#FAFBFD"), s.Hex("#232428"))
+// inspectorSurfaceColor returns the soft tinted gray Right Inspector surface.
+func inspectorSurfaceColor() s.Color {
+	return s.LightDark(s.Hex("#F7F7F9"), s.Hex("#1A1A1E"))
 }
 
-func userBubbleColor(isMac bool) s.Color {
-	if isMac {
-		return s.LightDark(s.RGBA(0, 122, 255, 0.095), s.RGBA(10, 132, 255, 0.20))
-	}
-	return s.LightDark(s.Hex("#EFF6FC"), s.RGBA(96, 205, 255, 0.13))
+// canvasSurfaceColor returns the pure focus Center Canvas surface.
+func canvasSurfaceColor() s.Color {
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))
 }
 
-func activeNavBg() s.Color {
-	return s.LightDark(s.RGBA(0, 0, 0, 0.065), s.RGBA(255, 255, 255, 0.105))
+// elevatedSurfaceColor returns the floating capsule / button / modal surface.
+func elevatedSurfaceColor() s.Color {
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1E1E23"))
+}
+
+func elevatedBorderColor() s.Color {
+	return s.LightDark(s.Hex("#E6E7EB"), s.Hex("#303038"))
+}
+
+func btnBorderColor() s.Color {
+	return s.LightDark(s.Hex("#DFE1E6"), s.Hex("#34343D"))
+}
+
+func hoverSurfaceColor() s.Color {
+	return s.LightDark(s.Hex("#F2F3F6"), s.Hex("#25252C"))
+}
+
+func sidebarHoverColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.045), s.RGBA(255, 255, 255, 0.055))
+}
+
+func sidebarSelectedBg() s.Color {
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#2B2B32"))
+}
+
+func sidebarSelectedStyle() s.Attr {
+	return s.Of(
+		s.Background(sidebarSelectedBg()),
+		s.BorderWidth(1),
+		s.BorderColor(s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.07))),
+		s.Shadow(s.BoxShadow{
+			Y:     1,
+			Blur:  3,
+			Color: s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.30)),
+		}),
+	)
+}
+
+func floatingPillShadow() s.Attr {
+	return s.Shadow(s.BoxShadow{
+		Y:     2,
+		Blur:  10,
+		Color: s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.36)),
+	})
+}
+
+func composerPillShadow() s.Attr {
+	return s.Shadow(s.BoxShadow{
+		Y:     2,
+		Blur:  14,
+		Color: s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.36)),
+	})
+}
+
+func assistantBubbleColor() s.Color {
+	return s.LightDark(s.Hex("#F3F4F6"), s.Hex("#222227"))
+}
+
+func inlineCodeBgColor() s.Color {
+	return s.LightDark(s.Hex("#E5E7EB"), s.Hex("#2E2E35"))
+}
+
+func idleSendBgColor() s.Color {
+	return s.LightDark(s.Hex("#E7E9EE"), s.Hex("#2C2C34"))
 }
 
 func subtleFillColor() s.Color {
-	return s.LightDark(s.RGBA(120, 125, 138, 0.085), s.RGBA(255, 255, 255, 0.07))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.055), s.RGBA(255, 255, 255, 0.07))
 }
 
 func textTertiaryColor() s.Color {
-	return s.LightDark(s.Hex("#8E8E93"), s.Hex("#76767D"))
+	return s.LightDark(s.Hex("#969AA3"), s.Hex("#6C6E78"))
 }
 
 func dangerSoftColor() s.Color {
-	return s.LightDark(s.RGBA(217, 45, 32, 0.09), s.RGBA(255, 105, 97, 0.15))
+	return s.LightDark(s.RGBA(220, 38, 38, 0.09), s.RGBA(255, 105, 97, 0.15))
 }
 
 func warnSoftColor() s.Color {
-	return s.LightDark(s.RGBA(199, 119, 0, 0.09), s.RGBA(251, 191, 36, 0.14))
+	return s.LightDark(s.RGBA(217, 119, 6, 0.09), s.RGBA(251, 191, 36, 0.14))
 }
 
 func tnumAttr() s.Attr {
 	return s.FontFeatures("tnum")
 }
 
-// --- Shared Native UI Primitives (Zero-Card Hairline Design) ---
+// modalPanelStyle gives every Dialog V4.1 elevated surface styling and smooth fade+scale Enter/Exit (#9).
+func modalPanelStyle(width, maxHeight float32) s.Attr {
+	return s.Of(
+		s.Width(width),
+		s.MaxHeight(maxHeight),
+		s.Padding(20),
+		s.Gap(12),
+		s.Radius(18),
+		s.Background(elevatedSurfaceColor()),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Shadow(s.BoxShadow{
+			Y:     20,
+			Blur:  48,
+			Color: s.LightDark(s.RGBA(0, 0, 0, 0.16), s.RGBA(0, 0, 0, 0.52)),
+		}),
+		ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animModal200}),
+		s.Enter(s.Opacity(0), s.Scale(0.95), s.Y(6)),
+		s.Exit(s.Opacity(0), s.Scale(0.96), s.Y(4)),
+	)
+}
+
+// --- V4.1 6-Color High-Contrast Bot Theme Swatches & Geometric Shapes ---
+
+type botAccentSwatch struct {
+	Hex  string
+	Name string
+}
+
+var botAccentSwatches = []botAccentSwatch{
+	{Hex: "#169A56", Name: "翠绿"},
+	{Hex: "#966748", Name: "暖棕"},
+	{Hex: "#DF7216", Name: "暖橙"},
+	{Hex: "#7356E8", Name: "柔紫"},
+	{Hex: "#12A164", Name: "薄荷"},
+	{Hex: "#DC3B4B", Name: "珊瑚"},
+}
+
+var botGeometricShapes = []string{"tile", "clover", "hex", "blob", "star", "heart"}
+
+func botHashIndex(botID string) int {
+	h := 0
+	for _, r := range botID {
+		h = h*31 + int(r)
+	}
+	if h < 0 {
+		h = -h
+	}
+	return h
+}
+
+func botGeometricShape(botID string, isDefault bool) string {
+	if isDefault {
+		return "tile"
+	}
+	return botGeometricShapes[botHashIndex(botID)%len(botGeometricShapes)]
+}
+
+func defaultBotAccentHex(botID string, isDefault bool) string {
+	if isDefault {
+		return botAccentSwatches[0].Hex
+	}
+	return botAccentSwatches[botHashIndex(botID)%len(botAccentSwatches)].Hex
+}
+
+// botAccentHex returns the reactive accent color hex for a bot (subscribes to App.BotAccentColors).
+func botAccentHex(sh *ShellUI, botID string, isDefault bool) string {
+	if sh != nil && sh.App != nil && sh.App.BotAccentColors != nil {
+		if m := sh.App.BotAccentColors.Get(); m != nil {
+			if c, ok := m[botID]; ok && strings.HasPrefix(c, "#") && len(c) == 7 {
+				return strings.ToUpper(c)
+			}
+		}
+	}
+	return defaultBotAccentHex(botID, isDefault)
+}
+
+func botAccentColor(sh *ShellUI, botID string, isDefault bool) s.Color {
+	return s.Hex(botAccentHex(sh, botID, isDefault))
+}
+
+func botAccentSoftColor(hex string) s.Color {
+	c := strings.TrimPrefix(strings.TrimSpace(hex), "#")
+	if len(c) != 6 {
+		return s.RGBA(22, 154, 86, 0.13)
+	}
+	r, err1 := strconv.ParseUint(c[0:2], 16, 8)
+	g, err2 := strconv.ParseUint(c[2:4], 16, 8)
+	b, err3 := strconv.ParseUint(c[4:6], 16, 8)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return s.RGBA(22, 154, 86, 0.13)
+	}
+	return s.RGBA(uint8(r), uint8(g), uint8(b), 0.14)
+}
+
+// botAvatarColor returns a deterministic swatch color for callers without ShellUI context.
+func botAvatarColor(botID string) s.Color {
+	return s.Hex(defaultBotAccentHex(botID, false))
+}
+
+// --- Shared Native UI Primitives (V4.1 Pure Flat Hairline Design) ---
 
 func statusDot(col s.Color) ui.Element {
 	return ui.Box().Style(
-		s.Size(7),
+		s.Size(6.5),
 		s.Radius(999),
 		s.Background(col),
 		s.NoShrink(true),
@@ -327,7 +480,7 @@ func flatSectionHead(title string, trailing func()) {
 		s.Justify(s.SpaceBetween),
 		s.MarginBottom(10),
 	).Children(func() {
-		ui.Text(title).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+		ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 		if trailing != nil {
 			trailing()
 		}
@@ -344,7 +497,7 @@ func kvRow(label string, control func()) {
 		s.BorderWidth(0, 0, 1, 0),
 		s.BorderColor(s.Palette.Border),
 	).Children(func() {
-		ui.Text(label).Style(s.FontSize(13), s.TextColor(s.Palette.Text), s.NoShrink(true))
+		ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.NoShrink(true))
 		ui.Row().Style(s.Align(s.Center), s.Justify(s.End), s.Gap(8), s.MaxWidth(320), s.Grow(1)).Children(control)
 	})
 }
@@ -353,7 +506,7 @@ func flatInlineNotice(col, bg s.Color, text string) {
 	ui.Box().Style(
 		s.Width(s.Fill),
 		s.Background(bg),
-		s.Radius(6),
+		s.Radius(8),
 		s.Padding(8, 12),
 	).Children(func() {
 		ui.Text(text).Style(s.FontSize(12), s.TextColor(col), s.LineHeight(1.45))
@@ -364,7 +517,7 @@ func flatInlineNoticeSig(col, bg s.Color, textSig *ui.Signal[string]) {
 	ui.Box().Style(
 		s.Width(s.Fill),
 		s.Background(bg),
-		s.Radius(6),
+		s.Radius(8),
 		s.Padding(8, 12),
 	).Children(func() {
 		ui.Text(textSig).Style(s.FontSize(12), s.TextColor(col), s.LineHeight(1.45))
@@ -375,9 +528,11 @@ func textLinkBtn(label string, col s.Color, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(2, 4),
-			s.Radius(4),
-			s.Hover(s.Background(s.Palette.SurfaceHover)),
+			s.Padding(2, 5),
+			s.Radius(5),
+			s.Hover(s.Background(hoverSurfaceColor())),
+			s.Pressed(s.Scale(0.95)),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
@@ -389,15 +544,18 @@ func ghostActionBtn(sh *ShellUI, label string, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(5, 12),
+			s.Padding(6, 13),
 			s.Radius(sh.PillRadius()),
-			s.Background(subtleFillColor()),
-			s.Hover(s.Background(s.Palette.SurfaceHover)),
-			s.Pressed(s.Background(s.Palette.SurfacePressed)),
+			s.Background(elevatedSurfaceColor()),
+			s.BorderWidth(1),
+			s.BorderColor(btnBorderColor()),
+			s.Hover(s.Background(hoverSurfaceColor())),
+			s.Pressed(s.Scale(0.96)),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
-			ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 		})
 }
 
@@ -405,15 +563,20 @@ func primaryActionBtn(sh *ShellUI, label string, disabled any, onClick func()) u
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(5, 13),
+			s.Padding(6.5, 15),
 			s.Radius(sh.PillRadius()),
-			s.Background(s.Palette.Accent),
-			s.Hover(s.Background(s.Palette.AccentHover)),
-			s.Pressed(s.Background(s.Palette.AccentPressed)),
+			s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F5"))),
+			s.Hover(s.Opacity(0.88)),
+			s.Pressed(s.Scale(0.96)),
+			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
-			ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.AccentText))
+			ui.Text(label).Style(
+				s.FontSize(12.5),
+				s.FontWeight(s.Medium),
+				s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))),
+			)
 		})
 	if sig, ok := disabled.(*ui.Signal[bool]); ok && sig != nil {
 		btn.Disabled(sig)
@@ -425,15 +588,17 @@ func dangerSoftBtn(sh *ShellUI, label string, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(5, 12),
+			s.Padding(6, 13),
 			s.Radius(sh.PillRadius()),
 			s.Background(dangerSoftColor()),
 			s.TextColor(s.Palette.Danger),
-			s.Hover(s.Background(s.Palette.Danger), s.TextColor(s.Palette.AccentText)),
+			s.Hover(s.Background(s.Palette.Danger), s.TextColor(s.Hex("#FFFFFF"))),
+			s.Pressed(s.Scale(0.96)),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
-			ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Medium))
+			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 		})
 }
 
@@ -460,7 +625,7 @@ func dialogFooter(sh *ShellUI, secondary func(), primary func()) {
 }
 
 // platformAlertDialog opens a native AlertDialog with platform-ordered buttons.
-func platformAlertDialog(sh *ShellUI, open *ui.Signal[bool], title, msg string, cancel, primary ui.AlertButton) {
+func platformAlertDialog[T, M ui.StringValue](sh *ShellUI, open *ui.Signal[bool], title T, msg M, cancel, primary ui.AlertButton) {
 	if sh != nil && !sh.IsMacOS() {
 		ui.AlertDialog(open, title, msg, primary, cancel)
 		return
@@ -468,105 +633,112 @@ func platformAlertDialog(sh *ShellUI, open *ui.Signal[bool], title, msg string, 
 	ui.AlertDialog(open, title, msg, cancel, primary)
 }
 
-// renderMainSurface wraps the right primary workspace canvas.
-// On Windows 11 it applies top-left 8px corner radius and 1px top/left hairline borders over Mica.
-func renderMainSurface(sh *ShellUI, children func()) {
-	if sh != nil && !sh.IsMacOS() {
-		ui.Row().Style(
-			s.Grow(1),
-			s.MinWidth(0),
-			s.Height(s.Fill),
-			s.Background(s.Palette.Background),
-			s.Radius(8, 0, 0, 0),
-			s.BorderWidth(1, 0, 0, 1),
-			s.BorderColor(s.Palette.Border),
-			s.Overflow(s.Clip),
-		).Children(children)
-		return
-	}
+// renderMainSurface wraps the pure-white (Dark #131316) primary content surface for Settings & Admin.
+func renderMainSurface(_ *ShellUI, children func()) {
 	ui.Row().Style(
 		s.Grow(1),
 		s.MinWidth(0),
 		s.Height(s.Fill),
-		s.Background(s.Palette.Background),
+		s.Background(canvasSurfaceColor()),
 		s.BorderWidth(0, 0, 0, 1),
 		s.BorderColor(s.Palette.Border),
 		s.Overflow(s.Clip),
 	).Children(children)
 }
 
-// renderNavSidebarItem renders a navigation item for Settings / Admin left rails.
-// On Windows 11, active items display a 3px left accent indicator bar.
+// renderNavSidebarItem renders a V4.1 Settings / Admin left nav item over the gray rail.
+// Active items elevate as a crisp pure-white (Dark #2B2B32) capsule.
 func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount int, onClick func()) {
-	rad := sh.ControlRadius()
-	bg := s.Transparent
 	fg := s.Palette.TextMuted
 	weight := s.Medium
 	if active {
-		bg = activeNavBg()
 		fg = s.Palette.Text
 		weight = s.Semibold
 	}
-	ui.ButtonBase().
+	btn := ui.ButtonBase().
 		Label(label).
 		Style(
 			s.Width(s.Fill),
-			s.Padding(7, 10),
-			s.Radius(rad),
-			s.Background(bg),
+			s.Padding(8, 11),
+			s.Radius(10),
+			s.Background(s.Transparent),
+			s.BorderWidth(1),
+			s.BorderColor(s.Transparent),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Gap(8),
-			s.Hover(s.Background(s.Palette.SurfaceHover)),
+			s.Hover(s.Background(sidebarHoverColor())),
+			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Animation: animPress120}),
 		).
-		OnClick(onClick).
-		Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				if !sh.IsMacOS() {
-					barCol := s.Transparent
-					if active {
-						barCol = s.Palette.Accent
-					}
-					ui.Box().Style(s.Width(3), s.Height(16), s.Radius(99), s.Background(barCol), s.NoShrink(true))
+		OnClick(onClick)
+	if active {
+		btn.Style(sidebarSelectedStyle(), s.Hover(s.Background(sidebarSelectedBg())))
+	}
+	btn.Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+			if sh != nil && !sh.IsMacOS() {
+				barCol := s.Transparent
+				if active {
+					barCol = s.Palette.Accent
 				}
-				ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(weight), s.TextColor(fg))
-			})
-			if trailingCount > 0 {
-				ui.Textf("%d", trailingCount).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr())
+				ui.Box().Style(s.Width(3), s.Height(16), s.Radius(99), s.Background(barCol), s.NoShrink(true))
 			}
+			ui.Text(label).Style(s.FontSize(13), s.FontWeight(weight), s.TextColor(fg))
 		})
+		if trailingCount > 0 {
+			ui.Textf("%d", trailingCount).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr())
+		}
+	})
 }
 
-// --- Bot Avatar Palette (clean colored rounded square / circle, no noisy emoji fallback) ---
+// --- Bot Avatar Helpers ---
 
-var botAvatarColors = []s.Color{
-	s.Hex("#2563EB"),
-	s.Hex("#0D9488"),
-	s.Hex("#4F46E5"),
-	s.Hex("#D97706"),
-	s.Hex("#7C3AED"),
-	s.Hex("#DB2777"),
+// botAvatarIcon maps preset icon / SF Symbol avatar identifiers (e.g. default bot's "sparkles")
+// to their native SF Symbol name and embedded Lucide SVG fallback.
+func botAvatarIcon(avatar string) (sfName string, fallback *ui.SVG, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(avatar)) {
+	case "sparkles", "sparkle", "✨", "fairy", "star", "wand.and.stars":
+		return "sparkles", svgSparkles, true
+	case "shield", "shield.fill":
+		return "shield", svgShield, true
+	case "gearshape", "settings":
+		return "gearshape", svgSettings, true
+	case "magnifyingglass", "search":
+		return "magnifyingglass", svgSearch, true
+	case "pin", "pin.fill":
+		return "pin", svgPin, true
+	case "pencil", "edit":
+		return "pencil", svgPencil, true
+	default:
+		return "", nil, false
+	}
 }
 
-func botAvatarColor(botID string) s.Color {
-	h := 0
-	for _, r := range botID {
-		h = h*31 + int(r)
+func isASCIIIdentifier(str string) bool {
+	if len(str) == 0 {
+		return false
 	}
-	if h < 0 {
-		h = -h
+	for _, r := range str {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-') {
+			return false
+		}
 	}
-	return botAvatarColors[h%len(botAvatarColors)]
+	return true
 }
 
 func botAvatarGlyph(avatar, name string) string {
 	av := strings.TrimSpace(avatar)
-	if av != "" && av != "✨" {
+	if _, _, isIcon := botAvatarIcon(av); !isIcon && av != "" {
 		r := []rune(av)
-		if len(r) > 2 {
+		if len(r) <= 2 {
+			if len(r) == 1 && r[0] >= 'a' && r[0] <= 'z' {
+				return strings.ToUpper(av)
+			}
+			return av
+		}
+		if !isASCIIIdentifier(av) {
 			return string(r[:1])
 		}
-		return av
 	}
 	n := strings.TrimSpace(name)
 	if n != "" {
@@ -576,28 +748,20 @@ func botAvatarGlyph(avatar, name string) string {
 	return "F"
 }
 
-func renderBotAvatar(sh *ShellUI, botID, avatar, name string, size float32, circular bool) {
-	rad := float32(6)
-	if sh != nil && sh.IsMacOS() {
-		rad = 8
-	}
-	if circular {
-		rad = 999
-	}
-	glyph := botAvatarGlyph(avatar, name)
-	fontSize := size * 0.44
-	if fontSize < 10.5 {
-		fontSize = 10.5
-	}
-	ui.Box().Style(
+// renderBotAvatar renders the V4.1 multi-color geometric SVG character avatar for a Bot.
+func renderBotAvatar(sh *ShellUI, botID, _ string, _ string, isDefault bool, size float32) ui.Element {
+	shape := botGeometricShape(botID, isDefault)
+	return ui.Box().Style(
 		s.Size(size),
-		s.Radius(rad),
-		s.Background(botAvatarColor(botID)),
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.NoShrink(true),
 	).Children(func() {
-		ui.Text(glyph).Style(s.FontSize(fontSize), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
+		ui.Dynamic(func() {
+			hex := botAccentHex(sh, botID, isDefault)
+			svg := botGeometricSVG(shape, hex)
+			ui.Image(svg).Style(s.Size(size), s.NoShrink(true))
+		})
 	})
 }
 
@@ -786,22 +950,6 @@ func truncateText(text string, maxRunes int) string {
 		return clean
 	}
 	return string(r[:maxRunes]) + "…"
-}
-
-func botDisplayModelName(bot protocol.BotDTO, models []protocol.ModelDTO) string {
-	if bot.ModelID != nil && *bot.ModelID != "" {
-		for _, m := range models {
-			if m.ID == *bot.ModelID {
-				return m.DisplayName
-			}
-		}
-	}
-	for _, m := range models {
-		if m.IsDefault {
-			return m.DisplayName
-		}
-	}
-	return "系统默认"
 }
 
 func pendingUserCount(users []protocol.UserDTO) int {

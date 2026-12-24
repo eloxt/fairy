@@ -10,7 +10,14 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-func renderInspector(sh *ShellUI) {
+type inspectorHeroMeta struct {
+	ID        string
+	Name      string
+	Avatar    string
+	IsDefault bool
+}
+
+func renderInspector(sh *ShellUI, animateEnter bool) {
 	deleteConfirmOpen := ui.NewSignal(false)
 
 	// Subscribe only to active bot ID presence so background unread refreshes on Bots
@@ -28,32 +35,38 @@ func renderInspector(sh *ShellUI) {
 		return ""
 	})
 
-	ui.Column().Style(
-		s.Width(282),
+	// V4.1 Motion #2: Smooth 240ms right Inspector collapse/expand (s.Collapse(true) + Opacity).
+	col := ui.Column().Style(
+		s.Width(272),
 		s.NoShrink(true),
 		s.Height(s.Fill),
-		s.Background(inspectorSurfaceColor(sh.IsMacOS())),
+		s.Background(inspectorSurfaceColor()),
 		s.BorderWidth(0, 0, 0, 1),
 		s.BorderColor(s.Palette.Border),
-	).Children(func() {
-		// Docked top segmented switch: 记忆 (default) | 设置
+		s.Overflow(s.Clip),
+		ui.Animate(&ui.Transition{Width: true, Opacity: true, Animation: animInspector240}),
+		s.Exit(s.Collapse(true), s.Opacity(0)),
+	)
+	if animateEnter {
+		col.Style(s.Enter(s.Collapse(true), s.Opacity(0)))
+	}
+	col.Children(func() {
+		// Top 52px bar: V4.2 removes top-left gear icon; only right-aligned circular × close button remains.
 		topBar := ui.Row().Style(
 			s.Width(s.Fill),
-			s.Height(48),
+			s.Height(52),
 			s.NoShrink(true),
 			s.Padding(0, 14),
 			s.Align(s.Center),
-			s.BorderWidth(0, 0, 1, 0),
-			s.BorderColor(s.Palette.Border),
+			s.Justify(s.End),
 		)
 		if sh.IsMacOS() {
 			topBar.DragWindow()
 		}
 		topBar.Children(func() {
-			ui.Segmented(sh.InspectorTab, "记忆", "设置").
-				FillEqually().
-				Label("右侧栏视图").
-				Style(s.Width(s.Fill))
+			renderCircleIconBtn(sh, "收起右侧栏", "收起右侧栏 ("+sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")+")", "xmark", svgClose, 13.5, false, false, func() {
+				sh.InspectorOpen.Set(false)
+			})
 		})
 
 		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
@@ -84,22 +97,116 @@ func renderInspector(sh *ShellUI) {
 				saveNote := ui.NewSignal("")
 				saveErr := ui.NewSignal("")
 
-				ui.Box().Style(s.Width(s.Fill), s.Padding(12, 14)).Children(func() {
-					ui.Dynamic(func() {
-						if sh.InspectorTab.Get() == InspectorTabConfig {
-							renderInspectorConfigTab(sh, b, nameSig, avatarSig, bioSig, promptSig, selectedModelID, autoMemSig, pinnedSig, saving, saveNote, saveErr, deleteConfirmOpen)
-							return
+				// Fine-grained reactive Hero memo: updates Hero avatar, title, and delete dialog title
+				// on rename/avatar change without tearing down Settings tab form signals on unread refreshes.
+				heroMeta := ui.NewMemo(func() inspectorHeroMeta {
+					for _, item := range sh.App.Bots.Get() {
+						if item.ID == b.ID {
+							return inspectorHeroMeta{
+								ID:        item.ID,
+								Name:      item.Name,
+								Avatar:    item.Avatar,
+								IsDefault: item.IsDefault,
+							}
 						}
-						botIDCopy := b.ID
-						renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, sh.App.BotMemory, true)
+					}
+					return inspectorHeroMeta{
+						ID:        b.ID,
+						Name:      b.Name,
+						Avatar:    b.Avatar,
+						IsDefault: b.IsDefault,
+					}
+				})
+
+				// Centered Hero: 58px multi-color geometric avatar (micro-pop on bot switch) + bold 17px Bot Name
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Padding(4, 16, 14, 16),
+					s.Gap(8),
+				).Children(func() {
+					ui.Box().Style(
+						s.Size(58),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPop220}),
+						s.Enter(s.Opacity(0.35), s.Scale(0.86), s.Rotate(-6)),
+					).Children(func() {
+						ui.Dynamic(func() {
+							hm := heroMeta.Get()
+							renderBotAvatar(sh, hm.ID, hm.Avatar, hm.Name, hm.IsDefault, 58)
+						})
+					})
+					ui.Text(func() string {
+						return heroMeta.Get().Name
+					}).Style(
+						s.FontSize(17),
+						s.FontWeight(s.Semibold),
+						s.TextColor(s.Palette.Text),
+						s.SingleLine(true),
+					)
+				})
+
+				// V4.1 Motion #5: Borderless Sliding White Pill Tabs (记忆 | 设置) — ZERO outer track!
+				ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 10, 14)).Children(func() {
+					ui.Box().Label("右侧栏视图").Style(
+						s.Width(s.Fill),
+						s.Height(32),
+					).Children(func() {
+						// Persistent sliding white capsule indicator (50% width, TranslatePercent 0% <-> 100%)
+						ui.Box().Style(
+							s.Position(s.Absolute),
+							s.Top(0),
+							s.Bottom(0),
+							s.Left(0),
+							s.Width(s.Percent(50)),
+							s.Radius(999),
+							sidebarSelectedStyle(),
+							ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: animTabPill220}),
+							s.Dynamic(func() s.Attr {
+								if sh.InspectorTab.Get() == InspectorTabConfig {
+									return s.TranslatePercent(100, 0)
+								}
+								return s.TranslatePercent(0, 0)
+							}),
+						)
+
+						ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+							renderInspectorTabBtn(sh, "记忆", InspectorTabMemory)
+							renderInspectorTabBtn(sh, "设置", InspectorTabConfig)
+						})
 					})
 				})
 
-				// Delete custom Bot AlertDialog with exact isolation warning
+				// Tab Content with subtle 190ms glide-in transition
+				ui.Box().Style(s.Width(s.Fill), s.Padding(4, 14, 18, 14)).Children(func() {
+					ui.Dynamic(func() {
+						if sh.InspectorTab.Get() == InspectorTabConfig {
+							ui.Box().Style(
+								s.Width(s.Fill),
+								ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
+								s.Enter(s.Opacity(0), s.X(6)),
+							).Children(func() {
+								renderInspectorConfigTab(sh, b, nameSig, avatarSig, bioSig, promptSig, selectedModelID, autoMemSig, pinnedSig, saving, saveNote, saveErr, deleteConfirmOpen)
+							})
+							return
+						}
+						ui.Box().Style(
+							s.Width(s.Fill),
+							ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
+							s.Enter(s.Opacity(0), s.X(-6)),
+						).Children(func() {
+							botIDCopy := b.ID
+							renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, sh.App.BotMemory, true)
+						})
+					})
+				})
+
+				// Delete custom Bot AlertDialog with exact isolation warning (reactively tracks heroMeta.Name)
 				platformAlertDialog(
 					sh,
 					deleteConfirmOpen,
-					"删除助手“"+b.Name+"”？",
+					func() string { return "删除助手“" + heroMeta.Get().Name + "”？" },
 					"删除该助手将同时永久清空其所有聊天记录与该助手专属记忆（不影响您的全局个人画像与其他助手）。此操作不可撤销。",
 					ui.AlertButton{Label: "取消"},
 					ui.AlertButton{
@@ -115,6 +222,32 @@ func renderInspector(sh *ShellUI) {
 	})
 }
 
+func renderInspectorTabBtn(sh *ShellUI, title string, tabIdx int) {
+	ui.ButtonBase().
+		Label("助手"+title).
+		Style(
+			s.Grow(1),
+			s.MinWidth(0),
+			s.Height(s.Fill),
+			s.Radius(999),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Pressed(s.Scale(0.97)),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+		).
+		OnClick(func() {
+			sh.InspectorTab.Set(tabIdx)
+		}).
+		Children(func() {
+			ui.Text(title).Style(s.Dynamic(func() s.Attr {
+				if sh.InspectorTab.Get() == tabIdx {
+					return s.Of(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				}
+				return s.Of(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			}))
+		})
+}
+
 func renderInspectorConfigTab(
 	sh *ShellUI,
 	b protocol.BotDTO,
@@ -124,6 +257,50 @@ func renderInspectorConfigTab(
 	deleteConfirmOpen *ui.Signal[bool],
 ) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+		// V4.1 6-Color High-Contrast Bot Theme Swatches
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.PaddingBottom(4)).Children(func() {
+			ui.Text("主题色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				for _, item := range botAccentSwatches {
+					sw := item
+					ui.ButtonBase().
+						Label("主题色 "+sw.Name).
+						Tooltip(sw.Name).
+						Style(
+							s.Size(22),
+							s.Radius(999),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Hover(s.Scale(1.12)),
+							s.Pressed(s.Scale(0.92)),
+							ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: animPress120}),
+							s.Dynamic(func() s.Attr {
+								active := strings.EqualFold(botAccentHex(sh, b.ID, b.IsDefault), sw.Hex)
+								if active {
+									return s.Of(
+										s.BorderWidth(2),
+										s.BorderColor(s.Hex(sw.Hex)),
+										s.Padding(2),
+									)
+								}
+								return s.Of(s.BorderWidth(0), s.Padding(1))
+							}),
+						).
+						OnClick(func() {
+							_ = sh.App.SetBotAccentColor(b.ID, sw.Hex)
+						}).
+						Children(func() {
+							ui.Box().Style(
+								s.Width(s.Fill),
+								s.Height(s.Fill),
+								s.Radius(999),
+								s.Background(s.Hex(sw.Hex)),
+							)
+						})
+				}
+			})
+		})
+
 		ui.Field("名称", func() {
 			ui.TextInput(nameSig).Style(s.Width(s.Fill))
 		})

@@ -128,8 +128,16 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			})
 		}
 
-		// Flat Hairline Capacity Meter (ZERO card wrapper, ZERO "正常" decorative badge!)
-		ui.Dynamic(func() {
+		// Flat Hairline Capacity Meter (persistent track & fill Box so 240ms Width/Colors transition animates cleanly)
+		type memoryBudgetView struct {
+			UsedTokens   int
+			MaxTokens    int
+			UsedCount    int
+			FillPercent  float32
+			InSoftBuffer bool
+			Warning      bool
+		}
+		budgetMemo := ui.NewMemo(func() memoryBudgetView {
 			b := panel.Budget.Get()
 			maxTok := b.MaxTokens
 			if maxTok <= 0 {
@@ -146,63 +154,99 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			if fillPct > 1.0 {
 				fillPct = 1.0
 			}
-
-			barCol := s.Palette.Accent
-			if b.InSoftBuffer || ratio >= 1.0 {
-				barCol = s.Palette.Danger
-			} else if b.Warning || ratio >= 0.8 {
-				barCol = s.Palette.Warning
+			return memoryBudgetView{
+				UsedTokens:   b.UsedTokens,
+				MaxTokens:    maxTok,
+				UsedCount:    b.UsedCount,
+				FillPercent:  float32(fillPct * 100),
+				InSoftBuffer: b.InSoftBuffer || ratio >= 1.0,
+				Warning:      b.Warning || ratio >= 0.8,
 			}
-
-			ui.Column().Style(
-				s.Width(s.Fill),
-				s.PaddingBottom(10),
-				s.BorderWidth(0, 0, 1, 0),
-				s.BorderColor(s.Palette.Border),
-				s.Gap(6),
-			).Children(func() {
-				// Crisp 4px progress bar
-				ui.Box().Label("热记忆容量").Style(
-					s.Width(s.Fill),
-					s.Height(4),
-					s.Radius(99),
-					s.Background(subtleFillColor()),
-					s.Overflow(s.Clip),
-				).Children(func() {
-					ui.Box().Style(
-						s.Width(s.Percent(float32(fillPct * 100))),
-						s.Height(s.Fill),
-						s.Radius(99),
-						s.Background(barCol),
-					)
-				})
-
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					ui.Textf("%d / %d tokens", b.UsedTokens, maxTok).Style(
-						s.FontSize(11),
-						s.TextColor(textTertiaryColor()),
-						tnumAttr(),
-					)
-					ui.Textf("%d 条", b.UsedCount).Style(
-						s.FontSize(11),
-						s.TextColor(textTertiaryColor()),
-						tnumAttr(),
-					)
-				})
-
-				if b.InSoftBuffer || ratio >= 1.0 {
-					ui.Text("热记忆已超预算，已暂停后台自动学习，请精简或取消部分置顶后恢复").Style(
-						s.FontSize(11),
-						s.TextColor(s.Palette.Danger),
-						s.LineHeight(1.4),
-					)
-				} else if b.Warning || ratio >= 0.8 {
-					ui.Text("热记忆已达 80% 预警线，建议精简或取消部分置顶").Style(
-						s.FontSize(11),
-						s.TextColor(s.Palette.Warning),
-						s.LineHeight(1.4),
-					)
+		})
+		botIsDefaultMemo := ui.NewMemo(func() bool {
+			if scope != protocol.MemoryScopeBot || botID == nil || *botID == "" {
+				return false
+			}
+			for _, item := range sh.App.Bots.Get() {
+				if item.ID == *botID {
+					return item.IsDefault
 				}
+			}
+			return false
+		})
+
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.PaddingBottom(10),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(s.Palette.Border),
+			s.Gap(6),
+		).Children(func() {
+			// Crisp 4px progress bar (never rebuilt on budget change so animCapBar240 interpolates smoothly)
+			ui.Box().Label("热记忆容量").Style(
+				s.Width(s.Fill),
+				s.Height(4),
+				s.Radius(99),
+				s.Background(subtleFillColor()),
+				s.Overflow(s.Clip),
+			).Children(func() {
+				ui.Box().Label("热记忆容量进度").Style(
+					s.Height(s.Fill),
+					s.Radius(99),
+					ui.Animate(&ui.Transition{Width: true, Colors: true, Animation: animCapBar240}),
+					s.Dynamic(func() s.Attr {
+						bv := budgetMemo.Get()
+						barCol := s.Palette.Accent
+						if scope == protocol.MemoryScopeBot && botID != nil && *botID != "" {
+							barCol = botAccentColor(sh, *botID, botIsDefaultMemo.Get())
+						}
+						if bv.InSoftBuffer {
+							barCol = s.Palette.Danger
+						} else if bv.Warning {
+							barCol = s.Palette.Warning
+						}
+						return s.Of(
+							s.Width(s.Percent(bv.FillPercent)),
+							s.Background(barCol),
+						)
+					}),
+				)
+			})
+
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				ui.Text(func() string {
+					bv := budgetMemo.Get()
+					return fmt.Sprintf("%d / %d tokens", bv.UsedTokens, bv.MaxTokens)
+				}).Style(
+					s.FontSize(11),
+					s.TextColor(textTertiaryColor()),
+					tnumAttr(),
+				)
+				ui.Text(func() string {
+					return fmt.Sprintf("%d 条", budgetMemo.Get().UsedCount)
+				}).Style(
+					s.FontSize(11),
+					s.TextColor(textTertiaryColor()),
+					tnumAttr(),
+				)
+			})
+
+			ui.Show(func() bool { return budgetMemo.Get().InSoftBuffer }, func() {
+				ui.Text("热记忆已超预算，已暂停后台自动学习，请精简或取消部分置顶后恢复").Style(
+					s.FontSize(11),
+					s.TextColor(s.Palette.Danger),
+					s.LineHeight(1.4),
+				)
+			})
+			ui.Show(func() bool {
+				bv := budgetMemo.Get()
+				return !bv.InSoftBuffer && bv.Warning
+			}, func() {
+				ui.Text("热记忆已达 80% 预警线，建议精简或取消部分置顶").Style(
+					s.FontSize(11),
+					s.TextColor(s.Palette.Warning),
+					s.LineHeight(1.4),
+				)
 			})
 		})
 
@@ -316,6 +360,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 								s.Gap(6),
 								s.Opacity(0),
 								s.GroupHover(s.Opacity(1)),
+								ui.Animate(&ui.Transition{Opacity: true, Animation: animHover150}),
 							).Children(func() {
 								textLinkBtn("编辑", s.Palette.Accent, func() {
 									cp := mem
@@ -349,7 +394,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 	// Create Memory Dialog (visible ui.Form/ui.Field, live char counter, 1000-char interception, inline error)
 	ui.Dialog(createOpen, func(el ui.Element) {
-		el.Style(s.Width(480), s.MaxHeight(540), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(480, 540))
 		ui.Text("新增记忆 · "+scopeTitle).Style(s.FontSize(16), s.FontWeight(s.Semibold))
 
 		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(390)).Children(func() {
@@ -429,7 +474,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 	// Edit Memory Dialog (visible ui.Field, live char counter, 1000-char interception, 409 triggers ConflictDialog)
 	ui.Dialog(editOpen, func(el ui.Element) {
-		el.Style(s.Width(480), s.MaxHeight(540), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(480, 540))
 		ui.Text("编辑记忆").Style(s.FontSize(16), s.FontWeight(s.Semibold))
 
 		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(390)).Children(func() {
@@ -509,7 +554,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 	// Revisions History Dialog (Flat hairline rows, natural Chinese labels)
 	ui.Dialog(revisionsOpen, func(el ui.Element) {
-		el.Style(s.Width(520), s.MaxHeight(520), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(520, 520))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 			ui.Text("修订历史 · "+scopeTitle).Style(s.FontSize(16), s.FontWeight(s.Semibold))
 			renderIconButton(sh, "关闭", "关闭", "xmark", svgClose, 13, false, func() {
@@ -564,7 +609,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 	// 遗忘屏蔽列表 Dialog (Flat hairline rows, unified V3 naming)
 	ui.Dialog(blocklistOpen, func(el ui.Element) {
-		el.Style(s.Width(500), s.MaxHeight(480), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(500, 480))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 			ui.Text("遗忘屏蔽列表").Style(s.FontSize(16), s.FontWeight(s.Semibold))
 			renderIconButton(sh, "关闭", "关闭", "xmark", svgClose, 13, false, func() {
@@ -617,8 +662,13 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 // renderMemoryConflictDialog renders the 409 Optimistic Lock Conflict modal with an editable
 // multiline TextArea so the user can merge their draft against the server's latest version.
 func renderMemoryConflictDialog(sh *ShellUI) {
-	open := ui.NewSignal(false)
-	mergedDraft := ui.NewSignal("")
+	initialConflict := sh.App.MemoryConflict.Peek()
+	initialDraft := ""
+	if initialConflict != nil {
+		initialDraft = initialConflict.DraftContent
+	}
+	open := ui.NewSignal(initialConflict != nil)
+	mergedDraft := ui.NewSignal(initialDraft)
 	conflictErr := ui.NewSignal("")
 	submitting := ui.NewSignal(false)
 
@@ -632,7 +682,6 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 			open.Set(false)
 		}
 	}
-	syncFromConflict(sh.App.MemoryConflict.Peek())
 
 	ui.Watch(func() *model.MemoryConflictDraft { return sh.App.MemoryConflict.Get() }, func(c, _ *model.MemoryConflictDraft) {
 		syncFromConflict(c)
@@ -651,7 +700,7 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 	})
 
 	ui.Dialog(open, func(el ui.Element) {
-		el.Style(s.Width(640), s.MaxHeight(540), s.Padding(20), s.Gap(12))
+		el.Style(modalPanelStyle(640, 540))
 		ui.Dynamic(func() {
 			c := sh.App.MemoryConflict.Get()
 			if c == nil {

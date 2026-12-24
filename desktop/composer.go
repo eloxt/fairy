@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -13,7 +12,7 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-func renderComposer(sh *ShellUI, bot protocol.BotDTO, floatingGlass bool) {
+func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 	sendErr := ui.NewSignal("")
 
 	doSend := func() {
@@ -47,85 +46,81 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO, floatingGlass bool) {
 		}()
 	}
 
-	boxRadius := float32(8)
-	sendRadius := float32(6)
-	if floatingGlass {
-		boxRadius = 20
-		sendRadius = 999
-	}
-
-	ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.MaxWidth(680),
+		s.AlignSelf(s.Center),
+		s.Gap(6),
+	).Children(func() {
 		ui.Show(func() bool { return sendErr.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), sendErr)
 		})
 
-		box := ui.Column().Style(
+		// V4.2 Pure-White Floating Capsule Composer: static neutral 1px border in all focus states (no focus highlight ring)
+		ui.Column().Label("消息输入框容器").Style(
 			s.Width(s.Fill),
-			s.Radius(boxRadius),
+			s.Radius(24),
+			s.Background(elevatedSurfaceColor()),
+			s.BorderWidth(1),
+			s.BorderColor(btnBorderColor()),
+			composerPillShadow(),
 			s.Overflow(s.Clip),
-		)
-		if floatingGlass {
-			box.Material(glass.Glass{})
-		} else {
-			box.Style(
-				s.Background(s.Palette.Background),
-				s.BorderWidth(1),
-				s.BorderColor(s.Palette.BorderStrong),
-			)
-		}
-
-		box.Children(func() {
-			// Single-item Quote Preview Strip (slides in at top inside composer box)
+		).Children(func() {
+			// Single-item Quote Preview Strip (#8: smooth 180ms vertical collapse/expand)
 			ui.Show(func() bool { return sh.App.QuoteTarget.Get() != nil }, func() {
-				ui.Dynamic(func() {
-					qt := sh.App.QuoteTarget.Get()
-					if qt == nil {
-						return
-					}
-					who := bot.Name
-					if qt.Role == protocol.MessageRoleUser {
-						who = "我"
-					}
-					ui.Row().Style(
-						s.Width(s.Fill),
-						s.Padding(8, 12, 6, 14),
-						s.BorderWidth(0, 0, 1, 0),
-						s.BorderColor(s.Palette.Border),
-						s.Align(s.Center),
-						s.Justify(s.SpaceBetween),
-						s.Gap(8),
-					).Children(func() {
+				ui.Box().Style(
+					s.Width(s.Fill),
+					s.Padding(8, 10, 2, 12),
+					ui.Animate(&ui.Transition{Opacity: true, Animation: animQuote180}),
+					s.Enter(s.Collapse(true), s.Opacity(0)),
+					s.Exit(s.Collapse(true), s.Opacity(0)),
+				).Children(func() {
+					ui.Dynamic(func() {
+						qt := sh.App.QuoteTarget.Get()
+						if qt == nil {
+							return
+						}
+						who := bot.Name
+						if qt.Role == protocol.MessageRoleUser {
+							who = "我"
+						}
 						ui.Row().Style(
-							s.Grow(1),
-							s.MinWidth(0),
-							s.BorderWidth(0, 0, 0, 2),
-							s.BorderColor(s.Palette.Accent),
-							s.PaddingLeft(8),
+							s.Width(s.Fill),
+							s.Padding(5, 8, 5, 10),
+							s.Radius(0, 8, 8, 0),
+							s.Background(hoverSurfaceColor()),
+							s.BorderWidth(0, 0, 0, 2.5),
+							s.Dynamic(func() s.Attr {
+								return s.BorderColor(botAccentColor(sh, bot.ID, bot.IsDefault))
+							}),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Gap(8),
 						).Children(func() {
 							ui.Textf("正在引用 %s (#%d)：%s", who, qt.Seq, truncateText(qt.Content, 72)).Style(
-								s.FontSize(11.5),
+								s.FontSize(12),
 								s.TextColor(s.Palette.TextMuted),
 								s.SingleLine(true),
 								s.Grow(1),
 							)
-						})
-						renderIconButton(sh, "取消引用", "取消引用", "xmark", svgClose, 12, false, func() {
-							sh.App.QuoteTarget.Set(nil)
+							renderIconButton(sh, "取消引用", "取消引用", "xmark", svgClose, 12, false, func() {
+								sh.App.QuoteTarget.Set(nil)
+							})
 						})
 					})
 				})
 			})
 
-			// Input row: Clean TextArea + Send / Stop button (NO gray hint footer!)
+			// Input row: Compact TextAreaBase (no default focus border/ring, exact 20px line height + 6px vertical padding = 32px matching Send button)
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Align(s.End),
 				s.Gap(8),
-				s.Padding(8, 10, 8, 14),
+				s.Padding(6, 7, 6, 15),
 			).Children(func() {
-				ta := ui.TextArea(sh.App.ComposerText).
+				ta := ui.TextAreaBase(sh.App.ComposerText).
 					Lines(1, 5).
-					Placeholder("给 " + bot.Name + " 发消息…").
+					Placeholder("给 " + bot.Name + " 发消息").
 					OnTextKey(func(k ui.TextKey) bool {
 						if k.Key == ui.KeyEnter && (k.Mods&ui.Shift) == 0 {
 							doSend()
@@ -146,27 +141,40 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO, floatingGlass bool) {
 							})
 						}
 					})
+				ta.FocusRing(false)
 				ta.Style(
 					s.Grow(1),
+					s.MinHeight(0),
+					s.Padding(5, 2, 7, 2),
+					s.FontSize(13.5),
+					s.LineHeight(20.0/13.5),
+					s.TextColor(s.Palette.Text),
 					s.Background(s.Transparent),
 					s.BorderWidth(0),
 				)
 
+				// Send / Stop circular button following Bot Accent Color with smooth icon transition (#6)
 				ui.Show(func() bool { return sh.App.StreamingBotIDs.Get()[bot.ID] }, func() {
 					ui.ButtonBase().
 						Label("停止生成").
 						Tooltip("停止生成").
 						Style(
-							s.Size(30),
-							s.Radius(sendRadius),
-							s.Background(s.Palette.Danger),
+							s.Size(32),
+							s.Radius(999),
+							s.Dynamic(func() s.Attr {
+								return s.Background(botAccentColor(sh, bot.ID, bot.IsDefault))
+							}),
+							s.Hover(s.Opacity(0.9)),
+							s.Pressed(s.Scale(0.92)),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.NoShrink(true),
+							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPop200}),
+							s.Enter(s.Opacity(0.5), s.Scale(0.85)),
 						).
 						OnClick(doStop).
 						Children(func() {
-							renderIcon(sh, "stop.fill", svgStopSquare, 12, s.Palette.AccentText)
+							renderIcon(sh, "stop.fill", svgStopSquare, 11.5, s.Hex("#FFFFFF"))
 						})
 				}, func() {
 					ui.ButtonBase().
@@ -174,17 +182,33 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO, floatingGlass bool) {
 						Tooltip("发送").
 						Disabled(sh.App.OfflineMode).
 						Style(
-							s.Size(30),
-							s.Radius(sendRadius),
-							s.Background(s.Palette.Accent),
-							s.Hover(s.Background(s.Palette.AccentHover)),
+							s.Size(32),
+							s.Radius(999),
+							s.Dynamic(func() s.Attr {
+								hasText := strings.TrimSpace(sh.App.ComposerText.Get()) != ""
+								if hasText && !sh.App.OfflineMode.Get() {
+									return s.Background(botAccentColor(sh, bot.ID, bot.IsDefault))
+								}
+								return s.Background(idleSendBgColor())
+							}),
+							s.Hover(s.Opacity(0.92)),
+							s.Pressed(s.Scale(0.92)),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.NoShrink(true),
+							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPop200}),
+							s.Enter(s.Opacity(0.5), s.Scale(0.85)),
 						).
 						OnClick(doSend).
 						Children(func() {
-							renderIcon(sh, "arrow.up", svgArrowUp, 14, s.Palette.AccentText)
+							ui.Dynamic(func() {
+								hasText := strings.TrimSpace(sh.App.ComposerText.Get()) != ""
+								col := textTertiaryColor()
+								if hasText && !sh.App.OfflineMode.Get() {
+									col = s.Hex("#FFFFFF")
+								}
+								renderIcon(sh, "arrow.up", svgArrowUp, 14.5, col)
+							})
 						})
 				})
 			})

@@ -213,7 +213,7 @@ type UpsertOutput struct {
 }
 
 // UpsertMemory writes or updates a memory with secret redaction, blocklist gating (for auto) / blocklist release (for manual/explicit),
-// regenerate idempotency by (trigger_message_id, scope, semantic_key), advisory lock, zero-overflow auto-archiving,
+// retry idempotency by (trigger_message_id, scope, semantic_key), advisory lock, zero-overflow auto-archiving,
 // and +20% soft buffer protection.
 func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutput, error) {
 	content := strings.TrimSpace(in.Content)
@@ -292,7 +292,7 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 			return err
 		}
 
-		// Regenerate idempotency check when triggered synchronously by a user turn.
+		// Retry idempotency check when triggered synchronously by a user turn.
 		var idempotentTarget *store.Memory
 		if in.TriggerMessageID != nil && *in.TriggerMessageID != "" {
 			prevRevs, err := tx.ListMemoryRevisionsByTriggerMessage(ctx, in.UserID, *in.TriggerMessageID)
@@ -310,7 +310,7 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 				var afterMem store.Memory
 				if len(pr.AfterSnapshot) > 0 && json.Unmarshal(pr.AfterSnapshot, &afterMem) == nil {
 					if semanticKey(afterMem.Content) == candKey || strings.EqualFold(strings.TrimSpace(afterMem.Content), content) {
-						// If user manually reverted this memory earlier, NEVER force-restore on regenerate!
+						// If user manually reverted this memory earlier, NEVER force-restore on retry!
 						if pr.RevertedByRevisionID != nil {
 							result.SkippedByUndo = true
 							return nil
@@ -347,7 +347,7 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 			}
 		}
 
-		// Update existing memory in-place (regenerate idempotent overwrite or explicit update target).
+		// Update existing memory in-place (retry idempotent overwrite or explicit update target).
 		if idempotentTarget != nil {
 			if idempotentTarget.Tier == protocol.MemoryTierHot {
 				if _, err := s.enforceHotBudgetInTx(ctx, tx, in.UserID, scopeBotID, tokEst, in.Source, cfg, now, idempotentTarget.ID); err != nil {
@@ -945,7 +945,7 @@ func (s *Service) ForgetMemories(ctx context.Context, in ForgetInput) (ForgetOut
 			return err
 		}
 
-		// Regenerate idempotency check by (trigger_message_id, scope, normalized intent).
+		// Retry idempotency check by (trigger_message_id, scope, normalized intent).
 		if in.TriggerMessageID != nil && *in.TriggerMessageID != "" {
 			prevRevs, err := tx.ListMemoryRevisionsByTriggerMessage(ctx, in.UserID, *in.TriggerMessageID)
 			if err != nil {

@@ -280,7 +280,6 @@ type Store interface {
 	UpdateMessage(ctx context.Context, msg Message) (Message, error)
 	DeleteMessage(ctx context.Context, userID, botID, msgID string) error
 	GetLatestMessage(ctx context.Context, userID, botID string) (Message, error)
-	GetLatestAssistantMessage(ctx context.Context, userID, botID string) (Message, error)
 	ListMessages(ctx context.Context, filter MessageListFilter) ([]Message, bool, bool, error)
 	ListMessagesBySeqRange(ctx context.Context, userID, botID string, startSeq, endSeq int64) ([]Message, error)
 	ListRecentMessagesInSegment(ctx context.Context, userID, botID, segmentID string, limit int) ([]Message, error)

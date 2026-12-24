@@ -618,7 +618,7 @@ func TestPhase2_SyncBootstrap_Changes_UserSSE_AndWorkerPipeline(t *testing.T) {
 	}
 }
 
-func TestPhase2_HTTP_SingleFlight_Stop_AndRegenerate(t *testing.T) {
+func TestPhase2_HTTP_SingleFlight_Stop_AndRetry(t *testing.T) {
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, callIdx int) llm.FakeStreamStep {
 		last := req.Messages[len(req.Messages)-1].Content
@@ -703,20 +703,20 @@ func TestPhase2_HTTP_SingleFlight_Stop_AndRegenerate(t *testing.T) {
 		t.Fatalf("expected partial stop saved as stopped, got %+v", stopPartial)
 	}
 
-	// 4. Regenerate latest assistant message on bot2 -> succeeds and supersedes old reply
-	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot2.ID+"/messages", token, nil)
-	bot2Msgs := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
-	latestAsst := bot2Msgs[len(bot2Msgs)-1]
-	resp, raw = env.doJSON(t, http.MethodPost, fmt.Sprintf("/v1/bots/%s/messages/%s/regenerate", bot2.ID, latestAsst.ID), token, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("regenerate bot2 latest: %d %s", resp.StatusCode, raw)
+	// 4. Retry stopped user message on bot1 -> succeeds, supersedes stopped reply, and rejects retry once completed
+	resp, raw = env.doJSON(t, http.MethodPost, fmt.Sprintf("/v1/bots/%s/messages/%s/retry", bot1.ID, partialSend.UserMessage.ID), token, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("retry bot1 stopped message: %d %s", resp.StatusCode, raw)
 	}
-	regen := decodeEnvelope[protocol.RegenerateResponse](t, raw).Data
-	_ = readAllSSE(t, env.server.URL+"/v1/runs/"+regen.RunID+"/stream", token, "")
+	retried := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+	if retried.UserMessage.ID != partialSend.UserMessage.ID {
+		t.Fatalf("retry must reuse original user message %s, got %s", partialSend.UserMessage.ID, retried.UserMessage.ID)
+	}
+	_ = readAllSSE(t, env.server.URL+"/v1/runs/"+retried.RunID+"/stream", token, "")
 
-	// Trying to regenerate superseded msg fails with ERR_REGENERATE_NOT_LATEST
-	resp, raw = env.doJSON(t, http.MethodPost, fmt.Sprintf("/v1/bots/%s/messages/%s/regenerate", bot2.ID, latestAsst.ID), token, nil)
-	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), string(protocol.ErrRegenerateNotLatest)) {
-		t.Fatalf("expected 400 ERR_REGENERATE_NOT_LATEST, got %d %s", resp.StatusCode, raw)
+	// Trying to retry once completed fails with 400 ERR_VALIDATION
+	resp, raw = env.doJSON(t, http.MethodPost, fmt.Sprintf("/v1/bots/%s/messages/%s/retry", bot1.ID, partialSend.UserMessage.ID), token, nil)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), string(protocol.ErrValidation)) {
+		t.Fatalf("expected 400 ERR_VALIDATION when retrying completed message, got %d %s", resp.StatusCode, raw)
 	}
 }
