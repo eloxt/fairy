@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"strconv"
 	"strings"
@@ -322,7 +323,15 @@ func composerPillShadow() s.Attr {
 }
 
 func assistantBubbleColor() s.Color {
-	return s.LightDark(s.Hex("#F3F4F6"), s.Hex("#222227"))
+	return s.LightDark(s.Hex("#F3F4F6"), s.Hex("#212126"))
+}
+
+func memoryWarnColor() s.Color {
+	return s.LightDark(s.Hex("#D97706"), s.Hex("#F59E0B"))
+}
+
+func memoryDangerColor() s.Color {
+	return s.LightDark(s.Hex("#DC2626"), s.Hex("#F87171"))
 }
 
 func inlineCodeBgColor() s.Color {
@@ -568,6 +577,7 @@ func primaryActionBtn(sh *ShellUI, label string, disabled any, onClick func()) u
 			s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F5"))),
 			s.Hover(s.Opacity(0.88)),
 			s.Pressed(s.Scale(0.96)),
+			s.Disabled(s.Opacity(0.35)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
@@ -578,8 +588,21 @@ func primaryActionBtn(sh *ShellUI, label string, disabled any, onClick func()) u
 				s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))),
 			)
 		})
-	if sig, ok := disabled.(*ui.Signal[bool]); ok && sig != nil {
-		btn.Disabled(sig)
+	switch d := disabled.(type) {
+	case *ui.Signal[bool]:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case *ui.Memo[bool]:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case func() bool:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case bool:
+		btn.Disabled(d)
 	}
 	return btn
 }
@@ -813,34 +836,61 @@ func userStatusLabel(st protocol.UserStatus) string {
 
 func memoryActionLabel(a protocol.MemoryRevisionAction) string {
 	switch a {
-	case protocol.MemoryActionCreate:
+	case protocol.MemoryActionCreate, protocol.MemoryActionRestore:
 		return "新增"
-	case protocol.MemoryActionUpdate:
-		return "更新"
-	case protocol.MemoryActionDelete:
+	case protocol.MemoryActionUpdate, protocol.MemoryActionArchive:
+		return "修改"
+	case protocol.MemoryActionDelete, protocol.MemoryActionForget:
 		return "删除"
-	case protocol.MemoryActionForget:
-		return "遗忘"
-	case protocol.MemoryActionArchive:
-		return "归档"
 	case protocol.MemoryActionRevert:
-		return "撤销"
+		return "已撤销"
 	default:
-		return string(a)
+		return "修改"
 	}
 }
 
-func memoryActorLabel(a protocol.MemoryRevisionActor) string {
-	switch a {
-	case protocol.MemoryActorUser:
-		return "手动"
-	case protocol.MemoryActorAssistantTool:
-		return "对话记录"
-	case protocol.MemoryActorAsyncWorker:
-		return "自动提炼"
-	default:
-		return string(a)
+func formatRelativeTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
 	}
+	now := time.Now()
+	d := now.Sub(t)
+	if d < time.Minute {
+		return "刚刚"
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
+	}
+	local := t.Local()
+	if sameLocalDate(local, now) {
+		return fmt.Sprintf("%d 小时前", int(d.Hours()))
+	}
+	yesterday := now.AddDate(0, 0, -1)
+	if sameLocalDate(local, yesterday) {
+		return "昨天"
+	}
+	if d < 7*24*time.Hour {
+		return fmt.Sprintf("%d 天前", int(d.Hours()/24))
+	}
+	if local.Year() == now.Year() {
+		return local.Format("01-02")
+	}
+	return local.Format("2006-01-02")
+}
+
+func formatExpiryCleanLabel(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	hours := time.Until(*t).Hours()
+	if hours <= 0 {
+		return "即将清理"
+	}
+	days := int(math.Ceil(hours / 24.0))
+	if days <= 90 {
+		return fmt.Sprintf("%d 天后清理", days)
+	}
+	return fmt.Sprintf("将于 %s 清理", t.Local().Format("01/02"))
 }
 
 func callGroupLabel(g protocol.UsageCallGroup) string {

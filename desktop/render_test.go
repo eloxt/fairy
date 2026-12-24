@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -22,6 +23,11 @@ import (
 )
 
 func strPtr(s string) *string { return &s }
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
 
 func newTestShell(t *testing.T) *ShellUI {
 	t.Helper()
@@ -180,12 +186,11 @@ func TestHeadlessMainWindowContinuousChatRecallMemoryAndQuote(t *testing.T) {
 		t.Fatalf("V3 chat header must not render decorative auto-memory badge or bio subtitle")
 	}
 
-	// 2. Recall indicator, Memory single-line whisper + Revert, Quote preview & Retry (V4.2)
-	if !tt.HasText("已召回 1 条冷记忆") {
-		t.Fatalf("expected collapsible recall_meta indicator")
-	}
-	if !tt.HasText("用户下个月去东京出差") || !tt.HasText("撤销") || !tt.HasText("查看") {
-		t.Fatalf("expected memory_event single-line whisper with 查看/撤销, texts=%v", tt.Texts())
+	// 2. V4.3 Completely Silent Timeline: NO recall tags, NO memory banners; Quote preview & Retry preserved
+	for _, forbidden := range []string{"已召回 1 条冷记忆", "条上下文", "用户下个月去东京出差", "已记住「", "已遗忘「", "查看", "撤销"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("V4.3 silent timeline must NOT render %q, texts=%v", forbidden, tt.Texts())
+		}
 	}
 	if !tt.HasText("引用 我 (#1)") {
 		t.Fatalf("expected quote reply preview badge on m-u2")
@@ -245,12 +250,15 @@ func TestHeadlessMemoryPanelBudgetSoftBufferAnd409Conflict(t *testing.T) {
 
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
 
-	// Soft-buffer red banner + memory item rendered in Inspector
-	if !tt.HasText("2750 / 2500 tokens") || !tt.HasText("热记忆已超预算，已暂停后台自动学习，请精简或取消部分置顶后恢复") {
-		t.Fatalf("expected soft-buffer capacity warning in Bot Inspector, texts=%v", tt.Texts())
+	// V4.3 De-technified full-capacity red banner + memory item rendered in Inspector (ZERO tokens text)
+	if !tt.HasText("记忆已满 · 已暂停自动记录，请删除或取消置顶部分记忆") {
+		t.Fatalf("expected de-technified full capacity warning in Bot Inspector, texts=%v", tt.Texts())
 	}
-	if !tt.HasText("偏好使用简洁的 Go 代码风格") {
-		t.Fatalf("expected bot memory item rendered in Inspector")
+	if tt.HasText("tokens") || tt.HasText("2750 / 2500") || tt.HasText("软缓冲") {
+		t.Fatalf("V4.3 must NOT expose tokens or 软缓冲 in Bot Inspector, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("偏好使用简洁的 Go 代码风格") || !tt.HasText("已置顶") {
+		t.Fatalf("expected bot memory item & 已置顶 rendered in Inspector, texts=%v", tt.Texts())
 	}
 
 	// Trigger 409 Optimistic Lock Conflict -> preserves draft & displays side-by-side comparison
@@ -269,14 +277,20 @@ func TestHeadlessMemoryPanelBudgetSoftBufferAnd409Conflict(t *testing.T) {
 	tt.Frame()
 
 	for _, want := range []string{
-		"记忆保存冲突（409 版本冲突）",
+		"记忆内容有更新",
 		"我精心编辑的新草稿内容",
-		"服务端最新版本 (v4)",
+		"当前最新内容",
 		"手机端刚刚修改的 v4 版本",
-		"基于 v4 覆盖提交我的草稿",
+		"放弃修改，保留最新",
+		"覆盖保存我的内容",
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("409 conflict modal missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, forbidden := range []string{"409", "服务端", "基于 v"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("409 conflict modal must NOT expose %q, texts=%v", forbidden, tt.Texts())
 		}
 	}
 }
@@ -336,12 +350,17 @@ func TestHeadlessSettingsUsageAndAdminRBAC(t *testing.T) {
 		t.Fatalf("owner must see 管理后台 entry")
 	}
 
-	// Open Settings -> Personal Usage tab (full-width 2-column layout)
+	// Open Settings -> Personal Usage tab (V4.3 de-technified: pure cost strip + 按助手分布 only)
 	sh.SettingsTab.Set(SettingsTabUsage)
 	sh.ActiveRoute.Set(RouteSettings)
 	tt.Frame()
-	if !tt.HasText("$1.50") || !tt.HasText("费用构成") || !tt.HasText("按助手") {
-		t.Fatalf("expected personal usage strip, cost bars and per-bot table, texts=%v", tt.Texts())
+	if !tt.HasText("$1.50") || !tt.HasText("按助手分布") || !tt.HasText("今日") || !tt.HasText("本月") || !tt.HasText("累计") {
+		t.Fatalf("expected personal usage cost strip and 按助手分布 table, texts=%v", tt.Texts())
+	}
+	for _, forbidden := range []string{"费用构成", "缓存命中", "4 维 Token 明细", "tokens", "记忆与检索"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("V4.3 personal usage must NOT render %q, texts=%v", forbidden, tt.Texts())
+		}
 	}
 
 	// Open Admin Dashboard -> Users tab (AdminTabUsers = 1)
@@ -399,7 +418,7 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 	sh.App.SelectedBotID.Set("bot-fairy")
 	tt.Frame()
 
-	if !tt.HasText("Fairy") || !tt.HasText("热记忆容量") || !tt.HasText("新增记忆") {
+	if !tt.HasText("Fairy") || !tt.HasText("记忆容量") || !tt.HasText("新增记忆") {
 		t.Fatalf("expected Fairy chat & inspector auto-mounted after first login, texts=%v", tt.Texts())
 	}
 
@@ -440,17 +459,18 @@ func TestHeadlessMessageCopyButtonAndToast(t *testing.T) {
 	sh.App.SelectedBotID.Set("bot-1")
 	sh.App.Messages.Set([]protocol.MessageDTO{
 		{ID: "m1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "请帮我总结今天的会议纪要", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "m2", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "今天会议确定了 V4.3 桌面端去技术化上线节奏。", Status: protocol.MessageStatusCompleted, CreatedAt: now.Add(time.Second)},
 	})
 
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
 	if !tt.HasText("复制") {
-		t.Fatalf("expected explicit 复制 button on message bubble, texts=%v", tt.Texts())
+		t.Fatalf("expected explicit 复制 button on assistant message bubble, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("复制"); err != nil {
 		t.Fatalf("click 复制: %v", err)
 	}
-	if got := tt.Clipboard(); got != "请帮我总结今天的会议纪要" {
-		t.Fatalf("expected clipboard text copied, got %q", got)
+	if got := tt.Clipboard(); got != "今天会议确定了 V4.3 桌面端去技术化上线节奏。" {
+		t.Fatalf("expected assistant clipboard text copied, got %q", got)
 	}
 	if !tt.HasText("已复制") {
 		t.Fatalf("expected copy confirmation toast, texts=%v", tt.Texts())
@@ -523,13 +543,13 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 		renderRootView(sh)
 	}, 1360, 860)
 
-	// 1. Test 422 budget exceeded inline error inside Create Memory dialog (visible, NOT blocked by backdrop!)
+	// 1. Test 422 budget exceeded inline error inside Create Memory dialog (de-technified, hidden char counter <350)
 	return422.Store(true)
 	if err := tt.Click("新增记忆"); err != nil {
 		t.Fatalf("click 新增记忆: %v", err)
 	}
-	if !tt.HasText("0 / 1000") {
-		t.Fatalf("expected live char counter 0 / 1000, texts=%v", tt.Texts())
+	if tt.HasText("/ 1,000") || tt.HasText("/ 1000") {
+		t.Fatalf("V4.3 progressive char count must stay hidden below 350 runes, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("记忆内容"); err != nil {
 		t.Fatalf("focus 记忆内容: %v", err)
@@ -542,40 +562,43 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("热记忆容量已满") {
+		if tt.HasText("记忆已满，请先清理几条后再添加") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("热记忆容量已满") || !tt.HasText("新增记忆 · 助手记忆") {
-		t.Fatalf("expected inline 422 error inside open create memory dialog, texts=%v", tt.Texts())
+	if !tt.HasText("记忆已满，请先清理几条后再添加") || !tt.HasText("新增记忆 · 助手记忆") {
+		t.Fatalf("expected de-technified inline 422 error inside open create memory dialog, texts=%v", tt.Texts())
+	}
+	if tt.HasText("soft buffer") || tt.HasText("热记忆容量已满") {
+		t.Fatalf("V4.3 must NOT expose technical 422 text, texts=%v", tt.Texts())
 	}
 
-	// 2. Type >400 chars -> live soft warning appears; then >1000 chars -> hard interception with 0 extra HTTP calls!
+	// 2. Progressive char reveal: 350..400 shows "N / 1,000"; >400 amber warning; >1000 red hard block + disabled save!
 	beforeCalls := createCalls.Load()
 	if err := tt.Click("记忆内容"); err != nil {
 		t.Fatalf("focus 记忆内容: %v", err)
 	}
-	tt.Type(strings.Repeat("记", 405))
+	tt.Type(strings.Repeat("记", 350))
 	tt.Frame()
-	if !tt.HasText("当前已超过 400 字") || !tt.HasText("建议精简") {
-		t.Fatalf("expected >400 char soft warning, texts=%v", tt.Texts())
+	if !tt.HasText("/ 1,000") || tt.HasText("内容较长") {
+		t.Fatalf("expected 350..400 neutral char count without soft warning, texts=%v", tt.Texts())
+	}
+	tt.Type(strings.Repeat("长", 60))
+	tt.Frame()
+	if !tt.HasText("内容较长，建议拆成几条") {
+		t.Fatalf("expected >400 char amber soft suggestion, texts=%v", tt.Texts())
 	}
 	tt.Type(strings.Repeat("超", 600))
 	tt.Frame()
-	if !tt.HasText("已超出 1,000 字符上限") {
+	if !tt.HasText("超出字数限制（最多 1,000 字）") {
 		t.Fatalf("expected >1000 char hard error, texts=%v", tt.Texts())
 	}
-	if err := tt.Click("保存"); err != nil {
-		t.Fatalf("click 保存: %v", err)
-	}
+	_ = tt.Click("保存")
 	time.Sleep(40 * time.Millisecond)
 	tt.Frame()
 	if createCalls.Load() != beforeCalls {
-		t.Fatalf("expected >1000 char submission intercepted client-side, got extra HTTP calls")
-	}
-	if !tt.HasText("单条记忆不能超过 1,000 字符") {
-		t.Fatalf("expected inline >1000 error inside dialog, texts=%v", tt.Texts())
+		t.Fatalf("expected >1000 char submission blocked client-side (disabled button), got extra HTTP calls")
 	}
 	_ = tt.Click("取消")
 
@@ -604,7 +627,7 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 	tt.Type(" + 手动合并")
 	tt.Frame()
 
-	if err := tt.Click("基于 v4 覆盖提交我的草稿"); err != nil {
+	if err := tt.Click("覆盖保存我的内容"); err != nil {
 		t.Fatalf("click submit merged conflict: %v", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
@@ -912,12 +935,12 @@ func TestHeadlessV3FullWidthNavigationRBACAndNaming(t *testing.T) {
 		renderRootView(sh)
 	}, 1360, 860)
 
-	// Chat route shows Bot list & unified "遗忘屏蔽列表" naming (zero "黑名单" anywhere)
-	if !tt.HasText("专属科研助手") || !tt.HasText("遗忘屏蔽列表") {
-		t.Fatalf("expected 3-col chat layout with bot list and 遗忘屏蔽列表, texts=%v", tt.Texts())
+	// Chat route shows Bot list & unified V4.3 "不再记住" naming (zero "黑名单" or "遗忘屏蔽列表" anywhere)
+	if !tt.HasText("专属科研助手") || !tt.HasText("不再记住") {
+		t.Fatalf("expected 3-col chat layout with bot list and 不再记住, texts=%v", tt.Texts())
 	}
-	if tt.HasText("黑名单") {
-		t.Fatalf("V3 must rename 黑名单 to 遗忘屏蔽列表 everywhere, texts=%v", tt.Texts())
+	if tt.HasText("黑名单") || tt.HasText("遗忘屏蔽列表") {
+		t.Fatalf("V4.3 must rename 黑名单/遗忘屏蔽列表 to 不再记住 everywhere, texts=%v", tt.Texts())
 	}
 
 	// Switch to RouteSettings via sidebar button -> full-width 2-column layout hides Bot list
@@ -1475,12 +1498,12 @@ func TestHeadlessV3P1_ConflictDismissedClearsStateAndNext422ShowsInlineError(t *
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("记忆保存冲突（409 版本冲突）") {
+		if tt.HasText("记忆内容有更新") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("记忆保存冲突（409 版本冲突）") {
+	if !tt.HasText("记忆内容有更新") {
 		t.Fatalf("expected 409 conflict dialog open, texts=%v", tt.Texts())
 	}
 
@@ -1501,13 +1524,13 @@ func TestHeadlessV3P1_ConflictDismissedClearsStateAndNext422ShowsInlineError(t *
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("热记忆容量已满") {
+		if tt.HasText("记忆已满，请先清理几条后再添加") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("编辑记忆") || !tt.HasText("热记忆容量已满") {
-		t.Fatalf("V3-P1-4: edit dialog must stay open with inline 422 error, texts=%v", tt.Texts())
+	if !tt.HasText("编辑记忆") || !tt.HasText("记忆已满，请先清理几条后再添加") {
+		t.Fatalf("V3-P1-4: edit dialog must stay open with de-technified inline 422 error, texts=%v", tt.Texts())
 	}
 }
 
@@ -1766,7 +1789,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 		t.Fatalf("expected SidebarWidth reset to %.1f after double-click, got %.1f", model.DefaultSidebarWidth, w)
 	}
 
-	// 2. V4.2: No collapse/expand-sidebar buttons; drag <148px snaps to 72px icon-only rail, drag >120px restores expanded, Cmd+\ toggles rail
+	// 2. V4.2: No collapse/expand-sidebar buttons; drag <148px snaps to 88px icon-only rail, drag >120px restores expanded, Cmd+\ toggles rail
 	if _, ok := tt.Find("收起左侧栏"); ok {
 		t.Fatalf("V4.2 must NOT render 收起左侧栏 button")
 	}
@@ -1774,7 +1797,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 		t.Fatalf("V4.2 must NOT render floating 展开左侧栏 button")
 	}
 
-	// Drag left below 148px threshold -> snaps to 72px compact rail
+	// Drag left below 148px threshold -> snaps to 88px compact rail
 	resizerRect3, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle before compact drag")
@@ -1785,8 +1808,8 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	if !sh.App.SidebarCompact.Peek() {
 		t.Fatalf("expected SidebarCompact=true after dragging left past <148px threshold")
 	}
-	if sidebarRect, ok := tt.Find("左侧边栏"); !ok || sidebarRect.W < 70 || sidebarRect.W > 74 {
-		t.Fatalf("expected 72px compact rail width, got ok=%v rect=%+v", ok, sidebarRect)
+	if sidebarRect, ok := tt.Find("左侧边栏"); !ok || sidebarRect.W < 86 || sidebarRect.W > 90 {
+		t.Fatalf("expected 88px compact rail width, got ok=%v rect=%+v", ok, sidebarRect)
 	}
 
 	// Drag right past >120px threshold -> restores expanded sidebar
@@ -1805,7 +1828,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(300 * time.Millisecond)
 	if !sh.App.SidebarCompact.Peek() {
-		t.Fatalf("expected Cmd+\\ to enter 72px compact rail")
+		t.Fatalf("expected Cmd+\\ to enter 88px compact rail")
 	}
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(300 * time.Millisecond)
@@ -1925,8 +1948,11 @@ func TestHeadlessV41P1_TimelineZeroRebuildOnStreamFinishAndAppend(t *testing.T) 
 	sh.App.ActiveRunVersion.Set(sh.App.ActiveRunVersion.Peek() + 1)
 	tt.Frame()
 
-	if !tt.HasText("第一轮完整回答内容") || !tt.HasText("已召回 1 条冷记忆") || !tt.HasText("偏好简洁结论") {
-		t.Fatalf("expected finalized assistant message content/recall/memory, texts=%v", tt.Texts())
+	if !tt.HasText("第一轮完整回答内容") {
+		t.Fatalf("expected finalized assistant message content, texts=%v", tt.Texts())
+	}
+	if tt.HasText("已召回 1 条冷记忆") || tt.HasText("偏好简洁结论") {
+		t.Fatalf("V4.3 silent timeline must NOT render recall or memory whisper on stream finish, texts=%v", tt.Texts())
 	}
 	if tt.HasText("重新生成") {
 		t.Fatalf("V4.2 must NOT render 重新生成 button")
@@ -2161,12 +2187,13 @@ func TestHeadlessV41P1_MemoryCapacityBarZeroRebuildAndReactiveText(t *testing.T)
 	}, 1280, 820)
 	tt.Advance(300 * time.Millisecond)
 
-	if !tt.HasText("500 / 2500 tokens") || !tt.HasText("4 条") {
-		t.Fatalf("expected initial capacity text 500 / 2500 tokens & 4 条, texts=%v", tt.Texts())
+	// <80% normal state: ZERO capacity text, ZERO tokens; persistent fill bar exists
+	if tt.HasText("tokens") || tt.HasText("500 / 2500") || tt.HasText("记忆快满了") || tt.HasText("记忆已满") {
+		t.Fatalf("expected silent normal capacity bar below 80%%, texts=%v", tt.Texts())
 	}
-	fillRect1, ok := tt.Find("热记忆容量进度")
+	fillRect1, ok := tt.Find("记忆容量进度")
 	if !ok {
-		t.Fatalf("expected persistent capacity bar fill node 热记忆容量进度")
+		t.Fatalf("expected persistent capacity bar fill node 记忆容量进度")
 	}
 
 	// Update budget -> 84% warning; capacity bar & text MUST update with ZERO remakes in sheet_memory.go!
@@ -2175,15 +2202,16 @@ func TestHeadlessV41P1_MemoryCapacityBarZeroRebuildAndReactiveText(t *testing.T)
 		UsedTokens: 2100,
 		MaxTokens:  2500,
 		UsedCount:  18,
+		MaxCount:   100,
 		UsageRatio: 0.84,
 		Warning:    true,
 	})
 	tt.Advance(300 * time.Millisecond)
 
-	if !tt.HasText("2100 / 2500 tokens") || !tt.HasText("18 条") || !tt.HasText("热记忆已达 80% 预警线") {
-		t.Fatalf("expected updated warning capacity text, texts=%v", tt.Texts())
+	if !tt.HasText("记忆快满了") || tt.HasText("tokens") || tt.HasText("80%") {
+		t.Fatalf("expected de-technified 80-99%% warning text 记忆快满了, texts=%v", tt.Texts())
 	}
-	fillRect2, ok := tt.Find("热记忆容量进度")
+	fillRect2, ok := tt.Find("记忆容量进度")
 	if !ok || fillRect2.W <= fillRect1.W {
 		t.Fatalf("expected capacity fill bar width to grow from %.1f, got %.1f (ok=%v)", fillRect1.W, fillRect2.W, ok)
 	}
@@ -2193,19 +2221,20 @@ func TestHeadlessV41P1_MemoryCapacityBarZeroRebuildAndReactiveText(t *testing.T)
 		}
 	}
 
-	// Update budget -> 106% soft buffer; red banner appears & bar reaches full track width with ZERO remakes!
+	// Update budget -> 106% full; red banner appears & bar reaches full track width with ZERO remakes!
 	beforeFull := len(tt.Remakes())
 	sh.App.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{
 		UsedTokens:   2650,
 		MaxTokens:    2500,
 		UsedCount:    24,
+		MaxCount:     100,
 		UsageRatio:   1.06,
 		InSoftBuffer: true,
 	})
 	tt.Advance(300 * time.Millisecond)
 
-	if !tt.HasText("2650 / 2500 tokens") || !tt.HasText("热记忆已超预算") {
-		t.Fatalf("expected soft-buffer banner & 2650 / 2500 tokens, texts=%v", tt.Texts())
+	if !tt.HasText("记忆已满 · 已暂停自动记录，请删除或取消置顶部分记忆") || tt.HasText("tokens") {
+		t.Fatalf("expected de-technified full capacity banner, texts=%v", tt.Texts())
 	}
 	for _, r := range tt.Remakes()[beforeFull:] {
 		if r.Remade() && strings.Contains(r.At, "sheet_memory.go") {
@@ -2352,15 +2381,15 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 		t.Fatalf("narrow header overflow: bot pill %+v exceeds center chat bounds [340, %d]", pillRect, 920-272)
 	}
 
-	// Also verify compact rail (72px) at 920px keeps Bot pill cleanly inside [72, 920-272]
+	// Also verify compact rail (88px) at 920px keeps Bot pill cleanly inside [88, 920-272]
 	_ = sh.App.SetSidebarCompact(true)
 	tt.Advance(300 * time.Millisecond)
 	pillRect2, okPill2 := tt.Find("切换右侧详情")
 	if !okPill2 {
 		t.Fatalf("expected bot pill at 920px compact rail")
 	}
-	if pillRect2.X < 72 || pillRect2.X+pillRect2.W > 920-272+0.5 {
-		t.Fatalf("narrow compact header overflow: bot pill %+v exceeds center chat bounds [72, %d]", pillRect2, 920-272)
+	if pillRect2.X < 88 || pillRect2.X+pillRect2.W > 920-272+0.5 {
+		t.Fatalf("narrow compact header overflow: bot pill %+v exceeds center chat bounds [88, %d]", pillRect2, 920-272)
 	}
 
 	if ow := tt.OwnedWrites(); len(ow) > 0 {
@@ -2513,14 +2542,14 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		t.Fatalf("V4.2 must preserve 重试 button on failed user message")
 	}
 
-	// Item #4 + Latest 72px Compact Rail Calibration (macOS):
+	// Item #4 + Latest 88px Compact Rail Calibration (macOS):
 	// Enter compact rail -> top has ZERO buttons (46px safe area only); bottom stacks + -> 🔍 -> ⊞ -> 32px user avatar with NO divider!
 	sh.ToggleSidebar()
 	tt.Advance(300 * time.Millisecond)
 
 	railRect, ok := tt.Find("左侧边栏")
-	if !ok || railRect.W < 70 || railRect.W > 74 {
-		t.Fatalf("expected 72px compact rail width, got ok=%v rect=%+v", ok, railRect)
+	if !ok || railRect.W < 86 || railRect.W > 90 {
+		t.Fatalf("expected 88px compact rail width, got ok=%v rect=%+v", ok, railRect)
 	}
 	plusRect, okPlus := tt.Find("新建助手")
 	searchRect, okSearch := tt.Find("搜索助手")
@@ -2530,32 +2559,32 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		t.Fatalf("expected compact rail footer buttons (+, 🔍, ⊞, avatar), got plus=%v search=%v admin=%v avatar=%v",
 			okPlus, okSearch, okAdmin, okAvatar)
 	}
-	// Top of 72px rail must NOT contain + or 🔍 (both moved to bottom footer!)
+	// Top of 88px rail must NOT contain + or 🔍 (both moved to bottom footer!)
 	if plusRect.Y < 500 || searchRect.Y < 500 {
-		t.Fatalf("expected + and 🔍 at bottom footer of 72px rail (Y>=500), got plus=%+v search=%+v", plusRect, searchRect)
+		t.Fatalf("expected + and 🔍 at bottom footer of 88px rail (Y>=500), got plus=%+v search=%+v", plusRect, searchRect)
 	}
 	// Exact vertical order in bottom footer: + < 🔍 < ⊞ < user avatar
 	if !(plusRect.Y < searchRect.Y && searchRect.Y < adminRect.Y && adminRect.Y < avatarRect.Y) {
 		t.Fatalf("expected exact compact rail footer vertical order (+ < 🔍 < ⊞ < avatar), got Y=%.1f, %.1f, %.1f, %.1f",
 			plusRect.Y, searchRect.Y, adminRect.Y, avatarRect.Y)
 	}
-	// Centered horizontally inside 72px rail (center ≈ 36px)
+	// Centered horizontally inside 88px rail (center ≈ 44px)
 	for name, r := range map[string]ui.Rect{"+": plusRect, "🔍": searchRect, "⊞": adminRect, "avatar": avatarRect} {
 		cx := r.X + r.W/2
-		if cx < 32 || cx > 40 {
-			t.Fatalf("expected compact rail button %s centered near x=36, got cx=%.1f (%+v)", name, cx, r)
+		if cx < 40 || cx > 48 {
+			t.Fatalf("expected compact rail button %s centered near x=44, got cx=%.1f (%+v)", name, cx, r)
 		}
 	}
 	// No 1px footer top border in compact rail mode either
 	imgRail := tt.Image()
 	for y := int(plusRect.Y) - 14; y <= int(plusRect.Y)-3; y++ {
-		px := imgRail.RGBAAt(36, y)
+		px := imgRail.RGBAAt(44, y)
 		if px.R == 0xE4 && px.G == 0xE6 && px.B == 0xEB {
-			t.Fatalf("unexpected footer divider border at (36,%d) in 72px compact rail: RGBA=%v", y, px)
+			t.Fatalf("unexpected footer divider border at (44,%d) in 88px compact rail: RGBA=%v", y, px)
 		}
 	}
 
-	// RBAC check in 72px compact rail: normal RoleUser must NOT see 管理后台 (⊞)
+	// RBAC check in 88px compact rail: normal RoleUser must NOT see 管理后台 (⊞)
 	sh.App.CurrentUser.Set(&protocol.UserDTO{
 		ID:       "u-normal",
 		Email:    "user@fairy.test",
@@ -2565,12 +2594,12 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	})
 	tt.Frame()
 	if _, ok := tt.Find("管理后台"); ok {
-		t.Fatalf("normal RoleUser must NOT see 管理后台 icon in 72px compact rail")
+		t.Fatalf("normal RoleUser must NOT see 管理后台 icon in 88px compact rail")
 	}
 
-	// Clicking 🔍 in 72px compact rail automatically expands sidebar and opens inline search!
+	// Clicking 🔍 in 88px compact rail automatically expands sidebar and opens inline search!
 	if err := tt.Click("搜索助手"); err != nil {
-		t.Fatalf("click 搜索助手 in 72px compact rail: %v", err)
+		t.Fatalf("click 搜索助手 in 88px compact rail: %v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
 	if sh.App.SidebarCompact.Peek() {
@@ -2583,7 +2612,7 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		t.Fatalf("expected inline search input visible after clicking 🔍 in compact rail")
 	}
 
-	// Verify Windows 72px compact rail calibration too: 14px top breathing space, zero top buttons, bottom vertical stack
+	// Verify Windows 88px compact rail calibration too: 14px top breathing space, zero top buttons, bottom vertical stack
 	shWin := newTestShell(t)
 	shWin.PlatformOS = "windows"
 	shWin.App.CurrentUser.Set(&protocol.UserDTO{
@@ -2606,10 +2635,10 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	winAdmin, okWA := ttWin.Find("管理后台")
 	winAvatar, okWV := ttWin.Find("设置")
 	if !okWP || !okWS || !okWA || !okWV {
-		t.Fatalf("expected Windows 72px rail footer stack (+, 🔍, ⊞, avatar), got %v/%v/%v/%v", okWP, okWS, okWA, okWV)
+		t.Fatalf("expected Windows 88px rail footer stack (+, 🔍, ⊞, avatar), got %v/%v/%v/%v", okWP, okWS, okWA, okWV)
 	}
 	if winPlus.Y < 500 || !(winPlus.Y < winSearch.Y && winSearch.Y < winAdmin.Y && winAdmin.Y < winAvatar.Y) {
-		t.Fatalf("unexpected Windows 72px rail footer order: Y=%.1f, %.1f, %.1f, %.1f", winPlus.Y, winSearch.Y, winAdmin.Y, winAvatar.Y)
+		t.Fatalf("unexpected Windows 88px rail footer order: Y=%.1f, %.1f, %.1f, %.1f", winPlus.Y, winSearch.Y, winAdmin.Y, winAvatar.Y)
 	}
 
 	// Verify zero reactive hygiene issues
@@ -2843,7 +2872,7 @@ func TestHeadlessV42_P1_SidebarDragNoOscillationAcrossHysteresisBand(t *testing.
 		t.Fatalf("expected exactly 1 collapse transition and final SidebarCompact=true, got transitions=%d compact=%v", transitions, sh.App.SidebarCompact.Peek())
 	}
 
-	// Direction 2: Start from 72px compact rail, drag smoothly right pixel-by-pixel across 115..160 -> MUST flip ONCE at 121px with ZERO rebounds!
+	// Direction 2: Start from 88px compact rail, drag smoothly right pixel-by-pixel across 115..160 -> MUST flip ONCE at 121px with ZERO rebounds!
 	resizerRect2, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle in compact rail")
@@ -2944,9 +2973,9 @@ func TestHeadlessV42_P2_CompactRailSearchAndInChatSearchAutoFocus(t *testing.T) 
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Frame()
 
-	// 1. Clicking 🔍 in 72px compact rail expands sidebar AND auto-focuses inline search input so typing filters immediately!
+	// 1. Clicking 🔍 in 88px compact rail expands sidebar AND auto-focuses inline search input so typing filters immediately!
 	if err := tt.Click("搜索助手"); err != nil {
-		t.Fatalf("click 搜索助手 in 72px compact rail: %v", err)
+		t.Fatalf("click 搜索助手 in 88px compact rail: %v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
 	if sh.App.SidebarCompact.Peek() || !sh.SidebarSearchOpen.Peek() {
@@ -2986,5 +3015,855 @@ func TestHeadlessV42_P2_CompactRailSearchAndInChatSearchAutoFocus(t *testing.T) 
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected StaticEffects: %v", se)
+	}
+}
+
+func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing.T) {
+	var mu sync.Mutex
+	var revertedID string
+	var promotedTier *protocol.MemoryTier
+	var promotedPinned *bool
+	var restoredBlocklistID string
+	var createCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/memories/revisions/") && strings.HasSuffix(r.URL.Path, "/revert"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/memories/revisions/"), "/revert")
+			mu.Lock()
+			revertedID = id
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.RevertMemoryRevisionResponse{}))
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/memories/mem-cold-1":
+			var req protocol.UpdateMemoryRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			promotedTier = req.Tier
+			promotedPinned = req.IsPinned
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.MemoryDTO{
+				ID: "mem-cold-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"),
+				Tier: protocol.MemoryTierHot, IsPinned: true, Content: "去年秋季箱根温泉旅馆清单", Version: 2,
+			}))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/memories/blocklist/bl-1":
+			mu.Lock()
+			restoredBlocklistID = "bl-1"
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{"ok": true}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/memories":
+			createCalls.Add(1)
+			var req protocol.CreateMemoryRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if strings.Contains(req.Content, "TRIGGER_FULL") {
+				writeJSON(w, http.StatusUnprocessableEntity, protocol.Fail(protocol.ErrMemoryBudgetExceeded, "hot memory soft buffer token limit exceeded", nil))
+				return
+			}
+			writeJSON(w, http.StatusCreated, protocol.OK(model.CreateMemoryResponse{
+				Memory:          protocol.MemoryDTO{ID: "mem-created", Scope: req.Scope, BotID: req.BotID, Tier: protocol.MemoryTierHot, Content: "已隐藏敏感信息 [REDACTED]", Version: 1},
+				RedactedSecrets: strings.Contains(req.Content, "sk-"),
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoriesResponse{Scope: protocol.MemoryScopeBot}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/revisions":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoryRevisionsResponse{}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoryBlocklistResponse{}))
+		default:
+			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v43_detech.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v43", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+
+	now := time.Now().UTC()
+	exp12 := now.Add(12*24*time.Hour - time.Hour)
+	app.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-v43",
+		Email:    "owner@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	app.Gate.Set(model.GateReady)
+	app.Models.Set([]protocol.ModelDTO{
+		{ID: "m-chat", Provider: protocol.ProviderAnthropic, DisplayName: "Claude Sonnet 4", IsEnabled: true, IsDefault: true},
+		{ID: "m-mini", Provider: protocol.ProviderOpenAICompat, DisplayName: "GPT-4o Mini", IsEnabled: true},
+	})
+	app.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-v43", Name: "Fairy", IsDefault: true, AutoMemoryEnabled: true, LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-v43", Name: "Travel", LastMessageAt: &now},
+	})
+	app.SelectedBotID.Set("bot-1")
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabMemory)
+
+	// 1. Messages carry RecallMeta + MemoryEvents -> chat timeline MUST remain 100% silent
+	app.Messages.Set([]protocol.MessageDTO{
+		{ID: "m-u1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "以后出差清单默认带降噪耳机", Status: protocol.MessageStatusCompleted, CreatedAt: now.Add(-2 * time.Minute)},
+		{
+			ID:      "m-a1",
+			BotID:   "bot-1",
+			Seq:     2,
+			Role:    protocol.MessageRoleAssistant,
+			Content: "记下了，以后整理行程都会自动带上降噪耳机。",
+			Status:  protocol.MessageStatusCompleted,
+			RecallMeta: &protocol.RecallMetaDTO{
+				Summary:             "已召回 2 条冷记忆 · 1 段历史对话",
+				ColdMemoryCount:     2,
+				HistorySegmentCount: 1,
+				Items:               []protocol.RecallItemDTO{{SourceType: "cold_memory", Snippet: "轻装出行偏好"}},
+			},
+			MemoryEvents: []protocol.MemoryEventDTO{
+				{Action: protocol.MemoryActionCreate, Scope: protocol.MemoryScopeBot, Summary: "出差默认携带降噪耳机", CanRevert: true, RevisionID: "rev-1"},
+			},
+			CreatedAt: now.Add(-1 * time.Minute),
+		},
+	})
+
+	// Initial empty memory state -> verify Bot empty copy & NO "0 条记忆"
+	app.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{UsedTokens: 0, MaxTokens: 2500, UsedCount: 0, MaxCount: 100})
+	app.BotMemory.Memories.Set(nil)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+	tt.Advance(260 * time.Millisecond)
+
+	// Assert silent chat timeline (NO recall bar, NO memory whisper)
+	if !tt.HasText("记下了，以后整理行程都会自动带上降噪耳机。") {
+		t.Fatalf("expected assistant reply visible, texts=%v", tt.Texts())
+	}
+	for _, forbidden := range []string{
+		"已召回 2 条冷记忆", "条上下文", "轻装出行偏好", "出差默认携带降噪耳机",
+		"已记住「", "已遗忘「", "重新生成",
+		"全部", "记忆层级筛选", "tokens", "软缓冲", "自动提炼", "遗忘屏蔽列表", "冷归档", "0 条记忆",
+	} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("V4.3 chat/memory must NOT render %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+	if !tt.HasText("该助手记住的重要信息会显示在这里") {
+		t.Fatalf("expected Bot Inspector empty state copy, texts=%v", tt.Texts())
+	}
+
+	// 2. Populate hot + cold memories, revisions, blocklist, and test all 3 capacity thresholds
+	app.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{UsedTokens: 600, MaxTokens: 2500, UsedCount: 2, MaxCount: 100})
+	app.BotMemory.Memories.Set([]protocol.MemoryDTO{
+		{ID: "mem-hot-2", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Source: protocol.MemorySourceAuto, Content: "偏好轻装出行与独立手冲咖啡馆", IsPinned: false, Version: 2},
+		{ID: "mem-hot-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Source: protocol.MemorySourceManual, Content: "出差清单默认包含降噪耳机", IsPinned: true, Version: 3},
+		{ID: "mem-cold-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierCold, Source: protocol.MemorySourceAuto, Content: "去年秋季箱根温泉旅馆清单", ExpiresAt: &exp12, Version: 1},
+		{ID: "mem-cold-2", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierCold, Source: protocol.MemorySourceAuto, Content: "旧款蓝牙键盘配对记录", Version: 1},
+	})
+	app.BotMemory.Revisions.Set([]protocol.MemoryRevisionDTO{
+		{ID: "rev-1", Action: protocol.MemoryActionCreate, Actor: protocol.MemoryActorAssistantTool, AfterSnapshot: map[string]any{"content": "出差清单默认包含降噪耳机"}, CreatedAt: now.Add(-2 * time.Minute)},
+		{ID: "rev-2", Action: protocol.MemoryActionUpdate, Actor: protocol.MemoryActorAsyncWorker, AfterSnapshot: map[string]any{"content": "偏好轻装出行与独立手冲咖啡馆"}, CreatedAt: now.Add(-26 * time.Hour)},
+		{ID: "rev-3", Action: protocol.MemoryActionForget, Actor: protocol.MemoryActorUser, BeforeSnapshot: map[string]any{"content": "临时测试账号"}, CreatedAt: now.Add(-3 * time.Minute), RevertedByRevisionID: strPtr("rev-4")},
+	})
+	app.BotMemory.Blocklist.Set([]protocol.MemoryBlocklistDTO{
+		{ID: "bl-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), IntentText: "临时测试账号与本地端口配置", NormalizedKeywords: []string{"测试账号", "端口"}},
+	})
+	tt.Frame()
+
+	// Normal <80%: count shows "2 条记忆", NO capacity text, pinned shows "已置顶", cold collapsed by default
+	if !tt.HasText("2 条记忆") || !tt.HasText("出差清单默认包含降噪耳机") || !tt.HasText("已置顶") || !tt.HasText("更多较早记忆（2 条）") {
+		t.Fatalf("expected unified list + 2 条记忆 + collapsed older fold, texts=%v", tt.Texts())
+	}
+	if tt.HasText("去年秋季箱根温泉旅馆清单") {
+		t.Fatalf("older memories must be collapsed by default")
+	}
+	for _, forbidden := range []string{"记忆快满了", "记忆已满", "tokens", "热记忆", "冷归档", "自动提炼", "v2", "v3"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("V4.3 normal state must NOT render %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+	for _, txt := range tt.Texts() {
+		if txt == "手动" || txt == "自动" || txt == "热" || txt == "冷" {
+			t.Fatalf("V4.3 normal state must NOT render technical badge %q, texts=%v", txt, tt.Texts())
+		}
+	}
+
+	// Expand "更多较早记忆（2 条）" -> reveals cold items with "12 天后清理" and ZERO "冷归档"/"cold"
+	if err := tt.Click("更多较早记忆（2 条）"); err != nil {
+		t.Fatalf("click 更多较早记忆（2 条）: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("去年秋季箱根温泉旅馆清单") || !tt.HasText("12 天后清理") {
+		t.Fatalf("expected expanded older memories with expiry label, texts=%v", tt.Texts())
+	}
+	if tt.HasText("冷归档") || tt.HasText("cold") {
+		t.Fatalf("expanded older memories must NEVER show 冷归档 or cold, texts=%v", tt.Texts())
+	}
+
+	// Pinning an older memory promotes Tier -> hot via PATCH
+	if _, err := app.UpdateMemory(context.Background(), app.BotMemory.Memories.Peek()[2], "去年秋季箱根温泉旅馆清单", true, &exp12, false); err != nil {
+		t.Fatalf("UpdateMemory cold pin: %v", err)
+	}
+	tt.Frame()
+	mu.Lock()
+	gotTier, gotPin := promotedTier, promotedPinned
+	mu.Unlock()
+	if gotTier == nil || *gotTier != protocol.MemoryTierHot || gotPin == nil || !*gotPin {
+		t.Fatalf("pinning older memory must promote to hot tier, got tier=%v pin=%v", gotTier, gotPin)
+	}
+
+	// Capacity 80–99% (via count ratio: 85/100 even when tokens low) -> "记忆快满了"
+	app.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{UsedTokens: 300, MaxTokens: 2500, UsedCount: 85, MaxCount: 100})
+	tt.Frame()
+	if !tt.HasText("记忆快满了") || tt.HasText("记忆已满") {
+		t.Fatalf("expected 记忆快满了 at 85%% count ratio, texts=%v", tt.Texts())
+	}
+
+	// Capacity >=100% -> "记忆已满 · 已暂停自动记录，请删除或取消置顶部分记忆"
+	app.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{UsedTokens: 2550, MaxTokens: 2500, UsedCount: 100, MaxCount: 100, InSoftBuffer: true})
+	tt.Frame()
+	if !tt.HasText("记忆已满 · 已暂停自动记录，请删除或取消置顶部分记忆") {
+		t.Fatalf("expected full capacity copy at >=100%%, texts=%v", tt.Texts())
+	}
+
+	// Restore mock revisions & blocklist after LoadMemoryScope refreshed them
+	app.BotMemory.Revisions.Set([]protocol.MemoryRevisionDTO{
+		{ID: "rev-1", Action: protocol.MemoryActionCreate, Actor: protocol.MemoryActorAssistantTool, AfterSnapshot: map[string]any{"content": "出差清单默认包含降噪耳机"}, CreatedAt: now.Add(-2 * time.Minute)},
+		{ID: "rev-2", Action: protocol.MemoryActionUpdate, Actor: protocol.MemoryActorAsyncWorker, AfterSnapshot: map[string]any{"content": "偏好轻装出行与独立手冲咖啡馆"}, CreatedAt: now.Add(-26 * time.Hour)},
+		{ID: "rev-3", Action: protocol.MemoryActionForget, Actor: protocol.MemoryActorUser, BeforeSnapshot: map[string]any{"content": "临时测试账号"}, CreatedAt: now.Add(-3 * time.Minute), RevertedByRevisionID: strPtr("rev-4")},
+	})
+	app.BotMemory.Blocklist.Set([]protocol.MemoryBlocklistDTO{
+		{ID: "bl-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), IntentText: "临时测试账号与本地端口配置", NormalizedKeywords: []string{"测试账号", "端口"}},
+	})
+	tt.Frame()
+
+	// 3. Open Change History ("变更历史") -> daily Chinese actions + summary + revert, ZERO manual/auto/rollback/v2/hot/cold
+	if err := tt.Click("变更历史"); err != nil {
+		t.Fatalf("click 变更历史: %v", err)
+	}
+	tt.Frame()
+	for _, want := range []string{"新增 ·", "修改 · 昨天", "已撤销 ·", "出差清单默认包含降噪耳机", "撤销"} {
+		if !tt.HasText(want) {
+			t.Fatalf("change history missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, forbidden := range []string{"manual", "auto", "rollback", "v2", "hot", "cold", "手动", "自动提炼", "修订历史"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("change history must NOT leak %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+	if err := tt.Click("撤销"); err != nil {
+		t.Fatalf("click 撤销 in change history: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		rid := revertedID
+		mu.Unlock()
+		if rid != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	gotRev := revertedID
+	mu.Unlock()
+	if gotRev != "rev-1" {
+		t.Fatalf("expected revert call for rev-1, got %q", gotRev)
+	}
+	// Let LoadMemoryScope settle then re-seed blocklist for step 4
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	app.BotMemory.Blocklist.Set([]protocol.MemoryBlocklistDTO{
+		{ID: "bl-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), IntentText: "临时测试账号与本地端口配置", NormalizedKeywords: []string{"测试账号", "端口"}},
+	})
+	tt.Frame()
+
+	// 4. Open "不再记住" -> item + "恢复允许记录", and empty copy when cleared
+	if err := tt.Click("不再记住"); err != nil {
+		t.Fatalf("click 不再记住: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("临时测试账号与本地端口配置") || !tt.HasText("恢复允许记录") {
+		t.Fatalf("expected 不再记住 item and 恢复允许记录 action, texts=%v", tt.Texts())
+	}
+	if tt.HasText("遗忘屏蔽列表") || tt.HasText("关键词：") {
+		t.Fatalf("不再记住 dialog must NOT render 遗忘屏蔽列表 or 关键词, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("恢复允许记录"); err != nil {
+		t.Fatalf("click 恢复允许记录: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		bid := restoredBlocklistID
+		mu.Unlock()
+		if bid != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	app.BotMemory.Blocklist.Set(nil)
+	tt.Frame()
+	if !tt.HasText("暂无「不再记住」的内容") {
+		t.Fatalf("expected empty 不再记住 copy, texts=%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 5. Add Memory modal: progressive char reveal (<350 hidden, 350-400 count, 401-1000 warn, >1000 red & disabled), secret redaction & 422 copy
+	if err := tt.Click("新增记忆"); err != nil {
+		t.Fatalf("click 新增记忆: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("/ 1,000") {
+		t.Fatalf("char counter must be hidden at 0 chars, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("记忆内容"); err != nil {
+		t.Fatalf("focus 记忆内容: %v", err)
+	}
+	tt.Type(strings.Repeat("a", 349))
+	tt.Frame()
+	if tt.HasText("/ 1,000") {
+		t.Fatalf("char counter must stay hidden at 349 chars, texts=%v", tt.Texts())
+	}
+	tt.Type("b") // 350
+	tt.Frame()
+	if !tt.HasText("350 / 1,000") || tt.HasText("内容较长") {
+		t.Fatalf("expected 350 / 1,000 without soft warning at 350 chars, texts=%v", tt.Texts())
+	}
+	tt.Type(strings.Repeat("c", 51)) // 401
+	tt.Frame()
+	if !tt.HasText("内容较长，建议拆成几条（401 / 1,000）") {
+		t.Fatalf("expected amber warning at 401 chars, texts=%v", tt.Texts())
+	}
+	tt.Type(strings.Repeat("d", 600)) // 1001
+	tt.Frame()
+	if !tt.HasText("超出字数限制（最多 1,000 字）") {
+		t.Fatalf("expected red limit text at 1001 chars, texts=%v", tt.Texts())
+	}
+	callsBefore := createCalls.Load()
+	_ = tt.Click("保存")
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+	if createCalls.Load() != callsBefore {
+		t.Fatalf("Save button must be disabled above 1,000 chars (0 HTTP calls)")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// Redacted secrets warning copy
+	if _, err := app.CreateMemory(context.Background(), protocol.CreateMemoryRequest{
+		Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Content: "my token sk-1234567890",
+	}); err != nil {
+		t.Fatalf("CreateMemory secret test: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("已自动隐藏疑似密码或密钥内容") || tt.HasText("脱敏") {
+		t.Fatalf("expected de-technified secret redaction notice without 脱敏, texts=%v", tt.Texts())
+	}
+
+	// Hard limit 422 error copy
+	_, _ = app.CreateMemory(context.Background(), protocol.CreateMemoryRequest{
+		Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Content: "TRIGGER_FULL",
+	})
+	tt.Frame()
+	if !tt.HasText("记忆已满，请先清理几条后再添加") || tt.HasText("soft buffer") || tt.HasText("token limit") {
+		t.Fatalf("expected de-technified 422 error with zero English tech jargon, texts=%v", tt.Texts())
+	}
+
+	// 6. Bot Settings tab: "自动记住重要信息" (no "自动记忆")
+	sh.InspectorTab.Set(InspectorTabConfig)
+	tt.Frame()
+	if !tt.HasText("自动记住重要信息") || tt.HasText("自动记忆") {
+		t.Fatalf("expected Bot settings switch label 自动记住重要信息, texts=%v", tt.Texts())
+	}
+
+	// 7. Settings -> Global Profile empty state + de-technified toolbar
+	app.GlobalMemory.Memories.Set(nil)
+	sh.SettingsTab.Set(SettingsTabProfile)
+	sh.ActiveRoute.Set(RouteSettings)
+	tt.Frame()
+	if !tt.HasText("关于你的通用偏好会显示在这里") || !tt.HasText("变更历史") || !tt.HasText("不再记住") {
+		t.Fatalf("expected Global Profile de-technified empty state & toolbar, texts=%v", tt.Texts())
+	}
+	for _, forbidden := range []string{"全部", "热", "冷", "tokens", "遗忘屏蔽列表", "修订历史"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("Global Profile must NOT render %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+
+	// 8. Settings -> Ordinary User Usage: ONLY 今日/本月/累计 + 按助手分布 (or 暂无用量记录), ZERO tokens/cache/4D drawer
+	app.MyUsage.Set(&protocol.UserUsageResponse{
+		USDToCNYRate: 7.2,
+		Today:        protocol.UsagePeriodSummary{Total: protocol.TokenUsageSummary{CostUSDMicros: 200000, CostCNYMicros: 1440000}},
+		ThisMonth: protocol.UsagePeriodSummary{
+			Total: protocol.TokenUsageSummary{InputTokens: 50000, CacheReadTokens: 40000, CacheHitRate: 0.65, CostUSDMicros: 2000000, CostCNYMicros: 14400000},
+			ByBot: []protocol.BotUsageSummary{
+				{BotID: strPtr("bot-1"), BotName: "Fairy", Summary: protocol.TokenUsageSummary{RequestCount: 15, CacheHitRate: 0.72, CostUSDMicros: 1400000, CostCNYMicros: 10080000}},
+				{BotID: strPtr("bot-2"), BotName: "Travel", Summary: protocol.TokenUsageSummary{RequestCount: 8, CacheHitRate: 0.50, CostUSDMicros: 600000, CostCNYMicros: 4320000}},
+			},
+		},
+		AllTime: protocol.UsagePeriodSummary{Total: protocol.TokenUsageSummary{CostUSDMicros: 8500000, CostCNYMicros: 61200000}},
+	})
+	sh.SettingsTab.Set(SettingsTabUsage)
+	tt.Frame()
+	for _, want := range []string{"今日", "本月", "累计", "$2.00", "按助手分布", "Fairy", "Travel", "70% · $1.40", "30% · $0.60"} {
+		if !tt.HasText(want) {
+			t.Fatalf("ordinary user usage missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, forbidden := range []string{"4 维 Token 明细", "缓存命中", "tokens", "费用构成", "记忆与检索", "输入", "缓存写入", "缓存读取", "输出", "请求"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("ordinary user usage must NOT render %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+	// Empty period shows "暂无用量记录"
+	if err := tt.Click("今日"); err != nil {
+		t.Fatalf("click 今日 period: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("暂无用量记录") {
+		t.Fatalf("expected 暂无用量记录 when selected period has no bot rows, texts=%v", tt.Texts())
+	}
+
+	// 9. Admin Console RETAINS 100% of technical views (Models/Embedding, System budget/models, Global Usage tokens/cache/groups)
+	app.AdminEmbeddingConfig.Set(&model.AdminEmbeddingConfigDTO{
+		Provider: "openai_compat", ProviderModelID: "text-embedding-3-small", DisplayName: "OpenAI Embedding", BaseURL: "https://api.openai.com/v1", HasAPIKey: true, APIKeyMasked: "sk-****abcd", Dimensions: 1536, PriceInputMicros: 20000, Enabled: true,
+	})
+	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		USDToCNYRate: 7.25, ExtractModelID: strPtr("m-mini"), ContextCompactModelID: strPtr("m-chat"),
+		MemoryBudget: protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+	})
+	app.AdminUsage.Set(&protocol.AdminUsageResponse{
+		USDToCNYRate: 7.25,
+		Total: protocol.TokenUsageSummary{
+			RequestCount: 320, InputTokens: 1200000, CacheWriteTokens: 92000, CacheReadTokens: 780000, OutputTokens: 410000,
+			CacheHitRate: 0.642, CostUSDMicros: 12640000, CostCNYMicros: 91640000,
+		},
+		ByCallGroup: []protocol.AdminCallGroupUsageRow{
+			{Group: protocol.CallGroupChat, Summary: protocol.TokenUsageSummary{CostUSDMicros: 10810000}},
+			{Group: protocol.CallGroupBackgroundMemory, Summary: protocol.TokenUsageSummary{CostUSDMicros: 1480000}},
+			{Group: protocol.CallGroupEmbedding, Summary: protocol.TokenUsageSummary{CostUSDMicros: 350000}},
+		},
+		ByUser:  []protocol.AdminUserUsageRow{{UserID: "u-v43", Nickname: "Zane", Email: "owner@fairy.test", Summary: protocol.TokenUsageSummary{RequestCount: 320, CacheHitRate: 0.642, CostUSDMicros: 12640000, CostCNYMicros: 91640000}}},
+		ByModel: []protocol.AdminModelUsageRow{{Provider: "anthropic", ModelName: "claude-sonnet-4", Summary: protocol.TokenUsageSummary{RequestCount: 320, CostUSDMicros: 12640000, CostCNYMicros: 91640000}}},
+	})
+
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabUsage)
+	tt.Frame()
+	for _, want := range []string{"全站总费用", "$12.64", "缓存命中", "64.2%", "读取 780.0K", "按调用分类", "对话", "后台记忆", "向量检索", "按用户", "按模型"} {
+		if !tt.HasText(want) {
+			t.Fatalf("Admin Global Usage must retain technical metric %q, texts=%v", want, tt.Texts())
+		}
+	}
+
+	sh.AdminTab.Set(AdminTabSystem)
+	tt.Frame()
+	for _, want := range []string{"记忆提取模型", "上下文压缩模型", "热记忆 Token 上限", "热记忆条数上限", "软缓冲比例"} {
+		if !tt.HasText(want) {
+			t.Fatalf("Admin System tab must retain technical setting %q, texts=%v", want, tt.Texts())
+		}
+	}
+
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Frame()
+	if !tt.HasText("全局向量检索模型（Embedding）") || !tt.HasText("text-embedding-3-small") {
+		t.Fatalf("Admin Models tab must retain independent Embedding section, texts=%v", tt.Texts())
+	}
+
+	// Reactive hygiene audit
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked reads: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
+	}
+}
+
+func TestExtractSnapshotTextPascalCaseAndFormatRuneCount(t *testing.T) {
+	cases := []struct {
+		name string
+		snap any
+		want string
+	}{
+		{
+			name: "PascalCase single object Content",
+			snap: map[string]any{"ID": "m1", "Content": "喜欢简短回复"},
+			want: "喜欢简短回复",
+		},
+		{
+			name: "PascalCase forget array",
+			snap: []any{map[string]any{"ID": "m2", "Content": "已忘掉偏好"}},
+			want: "已忘掉偏好",
+		},
+		{
+			name: "PascalCase IntentText",
+			snap: map[string]any{"IntentText": "不要记住临时测试账号"},
+			want: "不要记住临时测试账号",
+		},
+		{
+			name: "PascalCase nested Memories skipping blank first item",
+			snap: map[string]any{"Memories": []any{map[string]any{"Content": "   "}, map[string]any{"Content": "周报用要点列表"}}},
+			want: "周报用要点列表",
+		},
+		{
+			name: "lowercase backward compat",
+			snap: map[string]any{"content": "偏好 Go 简洁风格"},
+			want: "偏好 Go 简洁风格",
+		},
+	}
+	for _, tc := range cases {
+		if got := extractSnapshotText(tc.snap); got != tc.want {
+			t.Fatalf("%s: extractSnapshotText=%q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	revSingle := protocol.MemoryRevisionDTO{AfterSnapshot: map[string]any{"Content": "喜欢简短回复"}}
+	if got := extractRevisionSummary(revSingle); got != "喜欢简短回复" {
+		t.Fatalf("extractRevisionSummary single PascalCase=%q, want 喜欢简短回复", got)
+	}
+	revForget := protocol.MemoryRevisionDTO{BeforeSnapshot: []any{map[string]any{"Content": "已忘掉偏好"}}}
+	if got := extractRevisionSummary(revForget); got != "已忘掉偏好" {
+		t.Fatalf("extractRevisionSummary forget array=%q, want 已忘掉偏好", got)
+	}
+
+	for n, want := range map[int]string{
+		350:   "350",
+		401:   "401",
+		1000:  "1,000",
+		10000: "10,000",
+	} {
+		if got := formatRuneCount(n); got != want {
+			t.Fatalf("formatRuneCount(%d)=%q, want %q", n, got, want)
+		}
+	}
+}
+
+func TestHeadlessV43_Round2DeTechRegressions(t *testing.T) {
+	now := time.Now().UTC()
+	var createCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/memories":
+			createCalls.Add(1)
+			var req protocol.CreateMemoryRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusCreated, protocol.OK(model.CreateMemoryResponse{
+				Memory: protocol.MemoryDTO{
+					ID:        "mem-cjk-1000",
+					Scope:     req.Scope,
+					BotID:     req.BotID,
+					Tier:      protocol.MemoryTierHot,
+					Status:    protocol.MemoryStatusActive,
+					Content:   req.Content,
+					Version:   1,
+					CreatedAt: now,
+					UpdatedAt: now,
+				},
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoriesResponse{
+				Memories: []protocol.MemoryDTO{},
+				Budget:   protocol.MemoryBudgetDTO{MaxTokens: 2500, MaxCount: 100},
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/revisions":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoryRevisionsResponse{}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoryBlocklistResponse{}))
+		default:
+			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v43_r2.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v43-r2", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	sh := NewShellUI(app)
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-r2", Email: "u@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u-r2", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabMemory)
+
+	// Seed PascalCase single object & forget array revisions (mirroring untagged store.Memory JSON)
+	app.BotMemory.Revisions.Set([]protocol.MemoryRevisionDTO{
+		{
+			ID:            "rev-pascal-1",
+			BotID:         strPtr("bot-1"),
+			Action:        protocol.MemoryActionCreate,
+			Actor:         protocol.MemoryActorAssistantTool,
+			AfterSnapshot: map[string]any{"ID": "m1", "Content": "喜欢简短回复"},
+			CreatedAt:     now.Add(-20 * time.Minute),
+		},
+		{
+			ID:             "rev-pascal-2",
+			BotID:          strPtr("bot-1"),
+			Action:         protocol.MemoryActionForget,
+			Actor:          protocol.MemoryActorAssistantTool,
+			BeforeSnapshot: []any{map[string]any{"ID": "m2", "Content": "已忘掉偏好"}},
+			CreatedAt:      now.Add(-2 * time.Hour),
+		},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// 1. P1-3: PascalCase & array snapshots render non-empty summaries in 变更历史
+	if err := tt.Click("变更历史"); err != nil {
+		t.Fatalf("click 变更历史: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("喜欢简短回复") || !tt.HasText("已忘掉偏好") {
+		t.Fatalf("P1-3: expected PascalCase object & forget array summaries in 变更历史, texts=%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 2. P1-2: Conflict dialog de-technified copy & negative assertions (no 409, 服务端, v2, v4)
+	app.MemoryConflict.Set(&model.MemoryConflictDraft{
+		MemoryID:     "mem-c1",
+		Scope:        protocol.MemoryScopeBot,
+		BotID:        strPtr("bot-1"),
+		DraftContent: "本地编辑的内容",
+		ServerLatest: protocol.MemoryDTO{
+			ID:      "mem-c1",
+			Scope:   protocol.MemoryScopeBot,
+			Content: "其他设备刚刚更新的内容",
+			Version: 2,
+		},
+	})
+	tt.Frame()
+	for _, want := range []string{"记忆内容有更新", "当前最新内容", "放弃修改，保留最新", "覆盖保存我的内容"} {
+		if !tt.HasText(want) {
+			t.Fatalf("P1-2: conflict dialog missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, forbidden := range []string{"409", "服务端", "v2", "v4"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("P1-2: conflict dialog must NOT contain %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 3. P2-2 & P2-5: Chinese multi-byte rune boundaries (349/350/400/401/1000/1001) + comma formatting at 1,000
+	if err := tt.Click("新增记忆"); err != nil {
+		t.Fatalf("click 新增记忆: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("记忆内容"); err != nil {
+		t.Fatalf("focus 记忆内容: %v", err)
+	}
+	tt.Type(strings.Repeat("记", 349))
+	tt.Frame()
+	if tt.HasText("/ 1,000") {
+		t.Fatalf("P2-5: 349 Chinese runes must keep counter hidden, texts=%v", tt.Texts())
+	}
+	tt.Type("忆") // 350 runes
+	tt.Frame()
+	if !tt.HasText("350 / 1,000") || tt.HasText("内容较长") {
+		t.Fatalf("P2-5: 350 Chinese runes must show 350 / 1,000 without soft warning, texts=%v", tt.Texts())
+	}
+	tt.Type(strings.Repeat("偏", 50)) // 400 runes
+	tt.Frame()
+	if !tt.HasText("400 / 1,000") || tt.HasText("内容较长") {
+		t.Fatalf("P2-5: 400 Chinese runes must show 400 / 1,000 without soft warning, texts=%v", tt.Texts())
+	}
+	tt.Type("好") // 401 runes
+	tt.Frame()
+	if !tt.HasText("内容较长，建议拆成几条（401 / 1,000）") {
+		t.Fatalf("P2-5: 401 Chinese runes must show amber soft warning, texts=%v", tt.Texts())
+	}
+	tt.Type(strings.Repeat("长", 599)) // 1000 runes exact
+	tt.Frame()
+	if !tt.HasText("内容较长，建议拆成几条（1,000 / 1,000）") || tt.HasText("1000 / 1,000") {
+		t.Fatalf("P2-2/P2-5: 1000 Chinese runes must format as 1,000 / 1,000, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("P2-5: Save button must be enabled at exactly 1,000 Chinese runes: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if createCalls.Load() == 1 && !tt.HasText("内容较长，建议拆成几条（1,000 / 1,000）") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if createCalls.Load() != 1 {
+		t.Fatalf("P2-5: expected Save at 1,000 Chinese runes to fire 1 HTTP POST, got %d", createCalls.Load())
+	}
+
+	// Re-open and test 1001 Chinese runes -> red hard limit & disabled Save
+	if err := tt.Click("新增记忆"); err != nil {
+		t.Fatalf("re-open 新增记忆: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("记忆内容"); err != nil {
+		t.Fatalf("focus 记忆内容 for 1001 runes: %v", err)
+	}
+	tt.Type(strings.Repeat("超", 1001))
+	tt.Frame()
+	if !tt.HasText("超出字数限制（最多 1,000 字）") {
+		t.Fatalf("P2-5: 1001 Chinese runes must show red hard limit, texts=%v", tt.Texts())
+	}
+	_ = tt.Click("保存")
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+	if createCalls.Load() != 1 {
+		t.Fatalf("P2-5: Save button must stay disabled at 1001 Chinese runes, got %d total calls", createCalls.Load())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 4. P2-4: Settings -> Logout All dialog says 登录状态, NOT 会话令牌
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabGeneral)
+	tt.Frame()
+	if err := tt.Click("退出全部设备"); err != nil {
+		t.Fatalf("click 退出全部设备: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("登录状态") || tt.HasText("会话令牌") {
+		t.Fatalf("P2-4: logout-all alert must say 登录状态 and NOT 会话令牌, texts=%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked reads: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
+	}
+}
+
+func TestHeadlessSidebarDragNoBlackPill(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-drag",
+		Email:    "drag@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-drag", Name: "Fairy", IsDefault: true},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	if uiCtx != nil {
+		uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+	}
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Advance(300 * time.Millisecond)
+
+	resizerRect, ok := tt.Find("调整侧边栏宽度")
+	if !ok {
+		t.Fatalf("expected sidebar resizer handle")
+	}
+
+	assertNoDarkPillRightOfResizer := func(phase string) {
+		t.Helper()
+		if tt.HasText("px") || tt.HasText("仅图标") {
+			t.Fatalf("%s: sidebar drag must NOT render width badge pill text, texts=%v", phase, tt.Texts())
+		}
+		curRect, ok := tt.Find("调整侧边栏宽度")
+		if !ok {
+			t.Fatalf("%s: resizer handle disappeared", phase)
+		}
+		img := tt.Image()
+		// Check 2px accent highlight exists on the resizer hairline
+		centerX := int(curRect.X + curRect.W/2)
+		linePx := img.RGBAAt(centerX, 410)
+		if linePx.R == 0xFF && linePx.G == 0xFF && linePx.B == 0xFF {
+			t.Fatalf("%s: expected 2px accent highlight on resizer at x=%d, got pure white %v", phase, centerX, linePx)
+		}
+		// Scan band to the right of the resizer around vertical center (where the old Top(48%) Left(10) black pill lived)
+		startX := int(curRect.X+curRect.W) + 2
+		endX := startX + 26
+		for x := startX; x <= endX; x++ {
+			for y := 350; y <= 460; y++ {
+				px := img.RGBAAt(x, y)
+				if px.R < 245 || px.G < 245 || px.B < 245 {
+					t.Fatalf("%s: unexpected dark artifact/pill pixel at (%d,%d) right of resizer (x=%.1f..%.1f): RGBA=%v",
+						phase, x, y, curRect.X, curRect.X+curRect.W, px)
+				}
+			}
+		}
+	}
+
+	// 1. Active drag while expanding sidebar
+	startPt := ui.Point{X: resizerRect.X + resizerRect.W/2, Y: 300}
+	tt.PressButton(startPt, 0, 1)
+	tt.MoveTo(ui.Point{X: startPt.X + 40, Y: 300})
+	tt.Advance(200 * time.Millisecond)
+	if !sh.SidebarDragging.Peek() {
+		t.Fatalf("expected SidebarDragging=true during expanded drag")
+	}
+	assertNoDarkPillRightOfResizer("expanded-drag")
+
+	// 2. Active drag while snapping into 88px compact icon rail
+	tt.MoveTo(ui.Point{X: startPt.X - 140, Y: 300})
+	tt.Advance(200 * time.Millisecond)
+	if !sh.SidebarDragging.Peek() || !sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected SidebarDragging=true and SidebarCompact=true after left snap")
+	}
+	if railRect, ok := tt.Find("左侧边栏"); !ok || railRect.W < 86 || railRect.W > 90 {
+		t.Fatalf("expected 88px compact rail width during snap drag, got ok=%v rect=%+v", ok, railRect)
+	}
+	assertNoDarkPillRightOfResizer("compact-rail-drag")
+
+	tt.ReleaseButton(ui.Point{X: startPt.X - 140, Y: 300}, 0)
+	tt.Frame()
+	if sh.SidebarDragging.Peek() {
+		t.Fatalf("expected SidebarDragging=false after pointer release")
 	}
 }

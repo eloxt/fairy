@@ -217,7 +217,7 @@ func renderSquareIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *u
 		})
 }
 
-// renderRailIconBtn creates a V4.2 borderless 36x36 minimalist icon button for the 72px compact rail footer.
+// renderRailIconBtn creates a V4.2 borderless 36x36 minimalist icon button for the 88px compact rail footer.
 func renderRailIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).

@@ -333,7 +333,7 @@ func renderInspectorConfigTab(
 			ui.TextArea(promptSig).Lines(4, 7).Style(s.Width(s.Fill))
 		})
 
-		kvRow("自动记忆", func() {
+		kvRow("自动记住重要信息", func() {
 			ui.Switch(autoMemSig, "")
 		})
 		kvRow("侧栏置顶", func() {

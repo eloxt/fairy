@@ -1227,11 +1227,11 @@ func TestCreateMemoryEnvelopeUnpackAndGlobalRevisionScope(t *testing.T) {
 		t.Fatalf("expected real MemoryDTO written to state, got %+v", app.GlobalMemory.Memories.Peek())
 	}
 	warn := app.GlobalMemory.Warning.Peek()
-	if !strings.Contains(warn, "脱敏") || !strings.Contains(warn, "400") {
+	if !strings.Contains(warn, "已自动隐藏疑似密码或密钥内容") || !strings.Contains(warn, "建议拆成几条") {
 		t.Fatalf("expected redacted_secrets and soft_length_warn in panel Warning, got %q", warn)
 	}
-	if toastTitle == "" || !strings.Contains(toastDesc, "脱敏") {
-		t.Fatalf("expected toast warning, got title=%q desc=%q", toastTitle, toastDesc)
+	if toastTitle == "" || !strings.Contains(toastDesc, "已自动隐藏疑似密码或密钥内容") || !strings.Contains(toastDesc, "内容较长，建议拆成几条") {
+		t.Fatalf("expected de-technified toast warning, got title=%q desc=%q", toastTitle, toastDesc)
 	}
 
 	// Verify P1-8: global revision query explicitly sends scope=global
@@ -2197,5 +2197,124 @@ func TestLocalStoreV3AndV41LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 	}
 	if prefs3.SidebarWidth != DefaultSidebarWidth || len(prefs3.BotAccentColors) != 0 {
 		t.Fatalf("corrupt V4.2 meta did not fall back safely: width=%.1f accents=%v", prefs3.SidebarWidth, prefs3.BotAccentColors)
+	}
+}
+
+func TestStreamMemoryEventSilentNoToast(t *testing.T) {
+	now := time.Now().UTC()
+	var memoryRefreshCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/bot-1/messages":
+			writeOK(w, http.StatusCreated, protocol.SendMessageResponse{
+				UserMessage:      protocol.MessageDTO{ID: "u-m1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "忘掉我的测试配置", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				AssistantMessage: protocol.MessageDTO{ID: "a-m1", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Status: protocol.MessageStatusStreaming, CreatedAt: now},
+				RunID:            "run-silent",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-silent/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeSSEEnvelope(w, "1", protocol.SSEEventRecallMeta, "run-silent", protocol.RecallMetaDTO{
+				Summary:         "Recalled 1 cold memory",
+				ColdMemoryCount: 1,
+			})
+			writeSSEEnvelope(w, "2", protocol.SSEEventDelta, "run-silent", protocol.SSEDeltaPayload{Text: "好的，已记住。"})
+			writeSSEEnvelope(w, "3", protocol.SSEEventMemoryEvent, "run-silent", protocol.MemoryEventDTO{
+				Action:     protocol.MemoryActionForget,
+				Scope:      protocol.MemoryScopeBot,
+				MemoryID:   strPtr("mem-1"),
+				RevisionID: "rev-1",
+				Summary:    "已遗忘并加入屏蔽列表（遗忘屏蔽规则）",
+				CanRevert:  true,
+			})
+			writeSSEEnvelope(w, "4", protocol.SSEEventDone, "run-silent", protocol.SSEDonePayload{
+				Message: protocol.MessageDTO{
+					ID:           "a-m1",
+					BotID:        "bot-1",
+					UserID:       "u1",
+					Seq:          2,
+					Role:         protocol.MessageRoleAssistant,
+					Content:      "好的，已记住。",
+					Status:       protocol.MessageStatusCompleted,
+					RecallMeta:   &protocol.RecallMetaDTO{Summary: "Recalled 1 cold memory", ColdMemoryCount: 1},
+					MemoryEvents: []protocol.MemoryEventDTO{{Action: protocol.MemoryActionForget, Scope: protocol.MemoryScopeBot, MemoryID: strPtr("mem-1"), RevisionID: "rev-1", Summary: "已遗忘并加入屏蔽列表（遗忘屏蔽规则）", CanRevert: true}},
+					CreatedAt:    now,
+				},
+			})
+			flusher.Flush()
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			memoryRefreshCalls.Add(1)
+			writeOK(w, http.StatusOK, protocol.ListMemoriesResponse{
+				Memories: []protocol.MemoryDTO{},
+				Budget:   protocol.MemoryBudgetDTO{MaxTokens: 2500, MaxCount: 100},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/revisions":
+			writeOK(w, http.StatusOK, protocol.ListMemoryRevisionsResponse{})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
+			writeOK(w, http.StatusOK, protocol.ListMemoryBlocklistResponse{})
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "silent_memory_event.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-silent", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	var toastMu sync.Mutex
+	var toasts []string
+	app.OnToast = func(title, msg, kind string) {
+		toastMu.Lock()
+		toasts = append(toasts, fmt.Sprintf("%s|%s|%s", kind, title, msg))
+		toastMu.Unlock()
+	}
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.Gate.Set(GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+
+	if _, err := app.SendMessage(context.Background(), "bot-1", "忘掉我的测试配置", nil); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var streaming bool
+		app.RunOnUI(func() { streaming = app.StreamingBotIDs.Peek()["bot-1"] })
+		if !streaming && memoryRefreshCalls.Load() >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	var stillStreaming bool
+	app.RunOnUI(func() { stillStreaming = app.StreamingBotIDs.Peek()["bot-1"] })
+	if stillStreaming {
+		t.Fatalf("stream did not finish in time")
+	}
+	if got := memoryRefreshCalls.Load(); got < 2 {
+		t.Fatalf("expected silent global+bot memory refresh on SSEEventDone, got %d calls", got)
+	}
+	toastMu.Lock()
+	gotToasts := append([]string(nil), toasts...)
+	toastMu.Unlock()
+	if len(gotToasts) != 0 {
+		t.Fatalf("P1-1: live memory_event / recall_meta must stay completely silent with 0 toasts, got %v", gotToasts)
+	}
+
+	msgs, err := st.ListMessages("u1", "bot-1", 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(msgs) != 2 || msgs[1].Content != "好的，已记住。" {
+		t.Fatalf("expected persisted completed assistant message, got %+v", msgs)
 	}
 }

@@ -254,7 +254,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		sh,
 		logoutAllConfirm,
 		"退出全部设备？",
-		"此操作将撤销您在所有已登录设备上的会话令牌，其他设备需要重新登录。",
+		"此操作将撤销您在所有已登录设备上的登录状态，其他设备需要重新登录。",
 		ui.AlertButton{Label: "取消"},
 		ui.AlertButton{
 			Label:       "确认退出全部",
@@ -276,7 +276,6 @@ func renderGlobalMemoryTab(sh *ShellUI) {
 
 func renderPersonalUsageTab(sh *ShellUI) {
 	periodIdx := ui.NewSignal(1) // 0=今日, 1=本月, 2=累计
-	showTokenDetails := ui.NewSignal(false)
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
@@ -288,9 +287,10 @@ func renderPersonalUsageTab(sh *ShellUI) {
 
 		ui.Dynamic(func() {
 			usage := sh.App.MyUsage.Get()
+			bots := sh.App.Bots.Get()
 			if usage == nil {
 				ui.Row().Style(s.Align(s.Center), s.Gap(12), s.Padding(12, 0)).Children(func() {
-					ui.Text("暂无用量数据").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+					ui.Text("暂无用量记录").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 					ghostActionBtn(sh, "加载用量", func() {
 						go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
 					})
@@ -298,7 +298,7 @@ func renderPersonalUsageTab(sh *ShellUI) {
 				return
 			}
 
-			// Horizontal 3-Column Metric Strip with vertical 1px hairlines & bottom accent underline
+			// Horizontal 3-Column Cost Metric Strip with vertical 1px hairlines & bottom accent underline
 			renderMetricStrip([]metricCellData{
 				{
 					Label:    "今日",
@@ -333,61 +333,13 @@ func renderPersonalUsageTab(sh *ShellUI) {
 				active = usage.ThisMonth
 			}
 
-			// Cost Composition Progress Bars (ZERO cards!)
-			ui.Column().Style(
-				s.Width(s.Fill),
-				s.PaddingBottom(20),
-				s.BorderWidth(0, 0, 1, 0),
-				s.BorderColor(s.Palette.Border),
-				s.Gap(10),
-			).Children(func() {
-				flatSectionHead("费用构成", func() {
-					ui.Textf("缓存命中 %s", formatPercent(active.Total.CacheHitRate)).Style(
-						s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr(),
-					)
-				})
-				totalMicros := active.ChatMain.CostUSDMicros + active.Background.CostUSDMicros
-				chatPct := float32(0)
-				bgPct := float32(0)
-				if totalMicros > 0 {
-					chatPct = float32(active.ChatMain.CostUSDMicros) * 100 / float32(totalMicros)
-					bgPct = float32(active.Background.CostUSDMicros) * 100 / float32(totalMicros)
-				}
-				renderProportionBarRow("对话", chatPct, s.Palette.Accent, formatUSDMicros(active.ChatMain.CostUSDMicros))
-				renderProportionBarRow("记忆与检索", bgPct, s.Palette.Warning, formatUSDMicros(active.Background.CostUSDMicros))
-			})
-
-			// Per-Bot Hairline Table + Expandable 4D Token Breakdown
+			// V4.3 Ordinary User Usage: ONLY per-bot cost distribution (ZERO 4D tokens, cache hit rate, or call-type split)
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				flatSectionHead("按助手", func() {
-					textLinkBtn("4 维 Token 明细", s.Palette.Accent, func() {
-						showTokenDetails.Set(!showTokenDetails.Peek())
-					})
-				})
-
-				ui.Show(showTokenDetails, func() {
-					t := active.Total
-					ui.Row().Style(
-						s.Width(s.Fill),
-						s.Padding(10, 0),
-						s.BorderWidth(0, 0, 1, 0),
-						s.BorderColor(s.Palette.Border),
-						s.Justify(s.SpaceBetween),
-						s.Wrap(true),
-						s.Gap(14),
-					).Children(func() {
-						renderTokenStat("输入", formatTokenCount(t.InputTokens))
-						renderTokenStat("缓存写入", formatTokenCount(t.CacheWriteTokens))
-						renderTokenStat("缓存读取", formatTokenCount(t.CacheReadTokens))
-						renderTokenStat("输出", formatTokenCount(t.OutputTokens))
-						renderTokenStat("请求次数", fmt.Sprintf("%d", t.RequestCount))
-					})
-				})
-
+				flatSectionHead("按助手分布", nil)
 				if len(active.ByBot) == 0 {
-					ui.Text("该周期内暂无消耗记录").Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(8, 0))
+					ui.Text("暂无用量记录").Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(8, 0))
 				} else {
-					renderHairlineUsageBotTable(active.ByBot)
+					renderHairlineUsageBotTable(sh, active.ByBot, bots)
 				}
 			})
 		})
@@ -482,45 +434,54 @@ func renderProportionBarRow(label string, pct float32, barColor s.Color, val str
 	})
 }
 
-func renderHairlineUsageBotTable(rows []protocol.BotUsageSummary) {
-	// Header row
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Padding(6, 0, 8, 0),
-		s.BorderWidth(0, 0, 1, 0),
-		s.BorderColor(s.Palette.Border),
-		s.Gap(8),
-	).Children(func() {
-		ui.Text("助手").Style(s.Grow(1), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()))
-		ui.Text("请求").Style(s.Width(64), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()), s.TextAlign(s.End))
-		ui.Text("缓存命中").Style(s.Width(76), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()), s.TextAlign(s.End))
-		ui.Text("费用").Style(s.Width(96), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(textTertiaryColor()), s.TextAlign(s.End))
-	})
+func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, bots []protocol.BotDTO) {
+	var totalMicros int64
+	for _, r := range rows {
+		totalMicros += r.Summary.CostUSDMicros
+	}
 
-	for idx, r := range rows {
-		bw := s.BorderWidth(0, 0, 1, 0)
-		if idx == len(rows)-1 {
-			bw = s.BorderWidth(0)
+	botsByID := make(map[string]protocol.BotDTO, len(bots))
+	for _, b := range bots {
+		botsByID[b.ID] = b
+	}
+
+	for _, r := range rows {
+		botKey := r.BotName
+		avatar := ""
+		isDefault := false
+		if r.BotID != nil && *r.BotID != "" {
+			botKey = *r.BotID
+			if found, ok := botsByID[*r.BotID]; ok {
+				avatar = found.Avatar
+				isDefault = found.IsDefault
+			}
 		}
+
+		costText := formatUSDMicros(r.Summary.CostUSDMicros)
+		if totalMicros > 0 {
+			pct := float64(r.Summary.CostUSDMicros) * 100.0 / float64(totalMicros)
+			costText = fmt.Sprintf("%.0f%% · %s", pct, costText)
+		}
+
 		ui.Row().Style(
 			s.Width(s.Fill),
-			s.Padding(10, 0),
-			bw,
+			s.Padding(11, 0),
+			s.BorderWidth(1, 0, 0, 0),
 			s.BorderColor(s.Palette.Border),
 			s.Align(s.Center),
-			s.Gap(8),
+			s.Justify(s.SpaceBetween),
+			s.Gap(12),
 		).Children(func() {
-			ui.Text(r.BotName).Style(s.Grow(1), s.FontSize(12.5), s.TextColor(s.Palette.Text), s.SingleLine(true))
-			ui.Textf("%d", r.Summary.RequestCount).Style(s.Width(64), s.FontSize(12.5), s.TextAlign(s.End), tnumAttr())
-			ui.Text(formatPercent(r.Summary.CacheHitRate)).Style(s.Width(76), s.FontSize(12.5), s.TextAlign(s.End), tnumAttr())
-			ui.Text(formatUSDMicros(r.Summary.CostUSDMicros)).Style(s.Width(96), s.FontSize(12.5), s.FontWeight(s.Medium), s.TextAlign(s.End), tnumAttr())
+			ui.Row().Style(s.Align(s.Center), s.Gap(9), s.Grow(1), s.MinWidth(0)).Children(func() {
+				renderBotAvatar(sh, botKey, avatar, r.BotName, isDefault, 22)
+				ui.Text(r.BotName).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true))
+			})
+			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+				ui.Text(costText).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), tnumAttr())
+				if r.Summary.CostCNYMicros > 0 {
+					ui.Text(formatCNYMicros(r.Summary.CostCNYMicros)).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr())
+				}
+			})
 		})
 	}
-}
-
-func renderTokenStat(label, val string) {
-	ui.Column().Style(s.Gap(2)).Children(func() {
-		ui.Text(label).Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
-		ui.Text(val).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), tnumAttr())
-	})
 }
