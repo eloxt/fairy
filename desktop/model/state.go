@@ -34,10 +34,33 @@ type ActiveRunStream struct {
 	UserMsgID      string
 	AssistantMsgID string
 	LastEventID    string
+	streamedText   string
 	Text           *ui.Signal[string]
 	Done           *ui.Signal[bool]
 	Cancel         context.CancelFunc
 	finishedCh     chan struct{}
+}
+
+// AppendText appends a streamed delta safely and returns the full accumulated text.
+func (r *ActiveRunStream) AppendText(delta string) string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	r.streamedText += delta
+	full := r.streamedText
+	r.mu.Unlock()
+	return full
+}
+
+// GetText safely reads the accumulated streamed text from any goroutine.
+func (r *ActiveRunStream) GetText() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.streamedText
 }
 
 // UpdateMessageIDs fills in non-empty user/assistant message IDs in-place safely.
@@ -108,18 +131,26 @@ type AppState struct {
 	Client  *Client
 	Secrets SecretStore
 
-	mu              sync.RWMutex
-	uiMu            sync.Mutex
-	dispatchFn      func(func())
-	activeRuns      map[string]*ActiveRunStream // botID -> active run
-	syncCancel      context.CancelFunc
-	syncUserID      string
-	syncGen         uint64
-	stopWaitTimeout time.Duration
-	bgCtx           context.Context
-	bgCancel        context.CancelFunc
-	cachedUserID    string
-	prefs           LocalPrefs
+	mu                  sync.RWMutex
+	uiMu                sync.Mutex
+	dispatchFn          func(func())
+	activeRuns          map[string]*ActiveRunStream // botID -> active run
+	botUpdateSeq        map[string]uint64           // botID -> monotonic UpdateBot sequence (drops stale responses)
+	syncCancel          context.CancelFunc
+	syncUserID          string
+	syncGen             uint64
+	stopWaitTimeout     time.Duration
+	bgCtx               context.Context
+	bgCancel            context.CancelFunc
+	cachedUserID        string
+	cachedGate          AuthGate
+	cachedOfflineMode   bool
+	cachedBots          []protocol.BotDTO
+	cachedSelectedBotID string
+	cachedMessagesBotID string
+	cachedMessages      []protocol.MessageDTO
+	cachedConflict      *MemoryConflictDraft
+	prefs               LocalPrefs
 
 	// Callbacks wired by the desktop shell (notifications, toasts, tray badge).
 	OnToast             func(title, description, kind string)
@@ -194,8 +225,10 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		Client:               client,
 		Secrets:              secrets,
 		activeRuns:           make(map[string]*ActiveRunStream),
+		botUpdateSeq:         make(map[string]uint64),
 		bgCtx:                bgCtx,
 		bgCancel:             bgCancel,
+		cachedGate:           GateLogin,
 		prefs:                prefs,
 		ServerURL:            ui.NewSignal(prefs.ServerURL),
 		GlobalShortcut:       ui.NewSignal(prefs.GlobalShortcut),
@@ -293,23 +326,226 @@ func (s *AppState) setCachedUserID(id string) {
 	s.mu.Unlock()
 }
 
+// SetCurrentUser updates both the thread-safe user ID mirror and CurrentUser signal.
+func (s *AppState) SetCurrentUser(u *protocol.UserDTO) {
+	uid := ""
+	if u != nil {
+		uid = u.ID
+	}
+	s.setCachedUserID(uid)
+	var cp *protocol.UserDTO
+	if u != nil {
+		v := *u
+		cp = &v
+	}
+	s.dispatch(func() { s.CurrentUser.Set(cp) })
+}
+
+// SetGate updates both the thread-safe gate mirror and Gate signal.
+func (s *AppState) SetGate(g AuthGate) {
+	s.setCachedGate(g)
+	s.dispatch(func() { s.Gate.Set(g) })
+}
+
+// SetOfflineMode updates both the thread-safe offline mirror and OfflineMode signal.
+func (s *AppState) SetOfflineMode(v bool) {
+	s.setCachedOffline(v)
+	s.dispatch(func() { s.OfflineMode.Set(v) })
+}
+
+// SetSelectedBotID updates both the thread-safe selected bot mirror and SelectedBotID signal.
+func (s *AppState) SetSelectedBotID(id string) {
+	s.setCachedSelectedBotID(id)
+	s.dispatch(func() { s.SelectedBotID.Set(id) })
+}
+
+// SetBots updates both the thread-safe bots mirror and Bots signal.
+func (s *AppState) SetBots(list []protocol.BotDTO) {
+	norm := make([]protocol.BotDTO, len(list))
+	for i, b := range list {
+		norm[i] = normalizeBotDTO(b)
+	}
+	s.setCachedBots(norm)
+	s.dispatch(func() { s.Bots.Set(norm) })
+}
+
+// SetMemoryConflict updates both the thread-safe conflict mirror and MemoryConflict signal.
+func (s *AppState) SetMemoryConflict(draft *MemoryConflictDraft) {
+	s.setCachedConflict(draft)
+	var cp *MemoryConflictDraft
+	if draft != nil {
+		v := *draft
+		cp = &v
+	}
+	s.dispatch(func() { s.MemoryConflict.Set(cp) })
+}
+
 func (s *AppState) currentUserID() string {
 	s.mu.RLock()
 	id := s.cachedUserID
 	s.mu.RUnlock()
-	if id != "" {
-		return id
-	}
-	var uid string
-	s.dispatch(func() {
-		if u := s.CurrentUser.Peek(); u != nil {
-			uid = u.ID
+	return id
+}
+
+func (s *AppState) setCachedGate(g AuthGate) {
+	s.mu.Lock()
+	s.cachedGate = g
+	s.mu.Unlock()
+}
+
+func (s *AppState) cachedGateState() AuthGate {
+	s.mu.RLock()
+	g := s.cachedGate
+	s.mu.RUnlock()
+	return g
+}
+
+func (s *AppState) setCachedOffline(v bool) {
+	s.mu.Lock()
+	s.cachedOfflineMode = v
+	s.mu.Unlock()
+}
+
+func (s *AppState) isOffline() bool {
+	s.mu.RLock()
+	v := s.cachedOfflineMode
+	s.mu.RUnlock()
+	return v
+}
+
+func (s *AppState) selectedBotID() string {
+	s.mu.RLock()
+	id := s.cachedSelectedBotID
+	s.mu.RUnlock()
+	return id
+}
+
+func (s *AppState) setCachedSelectedBotID(id string) {
+	s.mu.Lock()
+	s.cachedSelectedBotID = id
+	s.mu.Unlock()
+}
+
+func (s *AppState) setCachedBots(list []protocol.BotDTO) {
+	cp := append([]protocol.BotDTO(nil), list...)
+	s.mu.Lock()
+	s.cachedBots = cp
+	s.mu.Unlock()
+}
+
+func (s *AppState) upsertCachedBot(b protocol.BotDTO) {
+	b = normalizeBotDTO(b)
+	s.mu.Lock()
+	list := append([]protocol.BotDTO(nil), s.cachedBots...)
+	found := false
+	for i := range list {
+		if list[i].ID == b.ID {
+			list[i] = b
+			found = true
+			break
 		}
-	})
-	if uid != "" {
-		s.setCachedUserID(uid)
 	}
-	return uid
+	if !found {
+		list = append(list, b)
+	}
+	sortBots(list)
+	s.cachedBots = list
+	s.mu.Unlock()
+}
+
+func (s *AppState) deleteCachedBot(botID string) (nextID string, wasSelected bool) {
+	s.mu.Lock()
+	filtered := make([]protocol.BotDTO, 0, len(s.cachedBots))
+	for _, b := range s.cachedBots {
+		if b.ID != botID {
+			filtered = append(filtered, b)
+		}
+	}
+	s.cachedBots = filtered
+	if s.cachedSelectedBotID == botID {
+		wasSelected = true
+		if len(filtered) > 0 {
+			nextID = filtered[0].ID
+			s.cachedSelectedBotID = nextID
+		} else {
+			s.cachedSelectedBotID = ""
+			s.cachedMessagesBotID = ""
+			s.cachedMessages = nil
+		}
+	}
+	s.mu.Unlock()
+	return nextID, wasSelected
+}
+
+func (s *AppState) setCachedMessages(botID string, msgs []protocol.MessageDTO) {
+	cp := append([]protocol.MessageDTO(nil), msgs...)
+	s.mu.Lock()
+	s.cachedMessagesBotID = botID
+	s.cachedMessages = cp
+	s.mu.Unlock()
+}
+
+func (s *AppState) setCachedMessagesIfSelected(botID string, msgs []protocol.MessageDTO) {
+	cp := append([]protocol.MessageDTO(nil), msgs...)
+	s.mu.Lock()
+	if s.cachedSelectedBotID == botID {
+		s.cachedMessagesBotID = botID
+		s.cachedMessages = cp
+	}
+	s.mu.Unlock()
+}
+
+func (s *AppState) mergeCachedMessagesIfSelected(botID string, incoming []protocol.MessageDTO) {
+	s.mu.Lock()
+	if s.cachedSelectedBotID == botID {
+		if s.cachedMessagesBotID != botID {
+			s.cachedMessagesBotID = botID
+			s.cachedMessages = nil
+		}
+		s.cachedMessages = mergeMessagesBySeq(s.cachedMessages, incoming)
+	}
+	s.mu.Unlock()
+}
+
+func (s *AppState) removeCachedMessage(botID, msgID string) {
+	if msgID == "" {
+		return
+	}
+	s.mu.Lock()
+	if botID == "" || s.cachedMessagesBotID == botID {
+		s.cachedMessages = removeMessageByID(s.cachedMessages, msgID)
+	}
+	s.mu.Unlock()
+}
+
+func (s *AppState) oldestCachedMessageSeq(botID string) (int64, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cachedMessagesBotID == botID && len(s.cachedMessages) > 0 {
+		return s.cachedMessages[0].Seq, true
+	}
+	return 0, false
+}
+
+func (s *AppState) setCachedConflict(draft *MemoryConflictDraft) {
+	s.mu.Lock()
+	if draft == nil {
+		s.cachedConflict = nil
+	} else {
+		cp := *draft
+		s.cachedConflict = &cp
+	}
+	s.mu.Unlock()
+}
+
+func (s *AppState) getCachedConflict() *MemoryConflictDraft {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cachedConflict == nil {
+		return nil
+	}
+	cp := *s.cachedConflict
+	return &cp
 }
 
 func (s *AppState) SelectedBot() *protocol.BotDTO {
@@ -459,37 +695,97 @@ func (s *AppState) SetSidebarState(w float32, compact bool) error {
 
 // ToggleSidebarCompact flips and persists the compact icon-only rail mode of the left sidebar.
 func (s *AppState) ToggleSidebarCompact() error {
-	return s.SetSidebarCompact(!s.SidebarCompact.Peek())
+	s.mu.Lock()
+	next := !s.prefs.SidebarCompact
+	s.prefs.SidebarCompact = next
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.SidebarCompact.Set(next)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
 }
 
-// ApplyBotLocalPreview optimistically updates a bot in reactive memory (and local SQLite cache)
-// so Inspector edits (name, avatar_icon, avatar_color, is_pinned) reflect across all surfaces immediately.
+// ApplyBotLocalPreview optimistically updates a bot in memory ONLY (never writes SQLite)
+// so Inspector edits (name, avatar_icon, avatar_color, is_pinned) reflect across all surfaces immediately
+// while preserving clean rollback and untouched SQLite persistence on offline or PATCH failure.
 func (s *AppState) ApplyBotLocalPreview(botID string, mutate func(*protocol.BotDTO)) {
 	if botID == "" || mutate == nil {
 		return
 	}
-	var updated *protocol.BotDTO
-	s.dispatch(func() {
-		list := append([]protocol.BotDTO(nil), s.Bots.Peek()...)
+	s.mu.Lock()
+	if len(s.cachedBots) > 0 {
+		list := append([]protocol.BotDTO(nil), s.cachedBots...)
+		changed := false
 		for i := range list {
 			if list[i].ID == botID {
 				mutate(&list[i])
 				list[i] = normalizeBotDTO(list[i])
-				cp := list[i]
-				updated = &cp
+				changed = true
 				break
 			}
 		}
-		if updated != nil {
+		if changed {
+			sortBots(list)
+			s.cachedBots = list
+		}
+	}
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		list := append([]protocol.BotDTO(nil), s.Bots.Peek()...)
+		changed := false
+		for i := range list {
+			if list[i].ID == botID {
+				mutate(&list[i])
+				list[i] = normalizeBotDTO(list[i])
+				changed = true
+				break
+			}
+		}
+		if changed {
 			sortBots(list)
 			s.Bots.Set(list)
 		}
 	})
-	if updated != nil {
-		if uid := s.currentUserID(); uid != "" && s.Store != nil {
-			_ = s.Store.UpsertBot(uid, *updated)
+}
+
+// RestoreBotLocalSnapshot rolls back an uncommitted in-memory preview to the last server-confirmed BotDTO
+// without touching SQLite storage.
+func (s *AppState) RestoreBotLocalSnapshot(snapshot protocol.BotDTO) {
+	if snapshot.ID == "" {
+		return
+	}
+	norm := normalizeBotDTO(snapshot)
+	s.mu.Lock()
+	if len(s.cachedBots) > 0 {
+		list := append([]protocol.BotDTO(nil), s.cachedBots...)
+		for i := range list {
+			if list[i].ID == norm.ID {
+				list[i] = norm
+				sortBots(list)
+				s.cachedBots = list
+				break
+			}
 		}
 	}
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		list := append([]protocol.BotDTO(nil), s.Bots.Peek()...)
+		for i := range list {
+			if list[i].ID == norm.ID {
+				list[i] = norm
+				sortBots(list)
+				s.Bots.Set(list)
+				break
+			}
+		}
+	})
 }
 
 // HydrateFromCache loads cached user/bots/models/memories/messages from local SQLite for instant cold start.
@@ -518,7 +814,27 @@ func (s *AppState) HydrateFromCache() bool {
 		draft, _ = s.Store.LoadDraft(user.ID, selectedID)
 	}
 
-	s.setCachedUserID(user.ID)
+	gate := GateLogin
+	switch user.Status {
+	case protocol.UserStatusActive:
+		gate = GateReady
+	case protocol.UserStatusPending:
+		gate = GatePending
+	case protocol.UserStatusDisabled:
+		gate = GateDisabled
+	case protocol.UserStatusRejected:
+		gate = GateRejected
+	}
+
+	s.mu.Lock()
+	s.cachedUserID = user.ID
+	s.cachedGate = gate
+	s.cachedBots = append([]protocol.BotDTO(nil), bots...)
+	s.cachedSelectedBotID = selectedID
+	s.cachedMessagesBotID = selectedID
+	s.cachedMessages = append([]protocol.MessageDTO(nil), msgs...)
+	s.mu.Unlock()
+
 	s.dispatch(func() {
 		u := *user
 		s.CurrentUser.Set(&u)
@@ -528,16 +844,7 @@ func (s *AppState) HydrateFromCache() bool {
 		s.SelectedBotID.Set(selectedID)
 		s.Messages.Set(msgs)
 		s.ComposerText.Set(draft.Content)
-		switch u.Status {
-		case protocol.UserStatusActive:
-			s.Gate.Set(GateReady)
-		case protocol.UserStatusPending:
-			s.Gate.Set(GatePending)
-		case protocol.UserStatusDisabled:
-			s.Gate.Set(GateDisabled)
-		case protocol.UserStatusRejected:
-			s.Gate.Set(GateRejected)
-		}
+		s.Gate.Set(gate)
 	})
 	s.emitTotalUnread(bots)
 	return true
@@ -548,6 +855,7 @@ func (s *AppState) RestoreSession(ctx context.Context) error {
 	hydrated := s.HydrateFromCache()
 	if !s.Client.HasRefreshToken() {
 		if !hydrated {
+			s.setCachedGate(GateLogin)
 			s.dispatch(func() { s.Gate.Set(GateLogin) })
 		}
 		return nil
@@ -560,13 +868,13 @@ func (s *AppState) RestoreSession(ctx context.Context) error {
 			return err
 		}
 		// Network offline while we have cached active user -> enter offline read-only mode.
-		var ready bool
-		s.dispatch(func() { ready = s.Gate.Peek() == GateReady })
-		if hydrated && ready {
+		if hydrated && s.cachedGateState() == GateReady {
+			s.setCachedOffline(true)
 			s.dispatch(func() { s.OfflineMode.Set(true) })
 			s.StartRealtimeLoop(s.bgCtx)
 			return nil
 		}
+		s.setCachedGate(GateLogin)
 		s.dispatch(func() { s.Gate.Set(GateLogin) })
 		return err
 	}
@@ -593,6 +901,10 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 	// so clicking "刷新审核状态" (GET /v1/auth/me) works without 401.
 	tokResp, loginErr := s.Client.Login(ctx, req.Email, req.Password)
 	if loginErr != nil {
+		s.setCachedUserID(resp.User.ID)
+		if resp.User.Status == protocol.UserStatusPending {
+			s.setCachedGate(GatePending)
+		}
 		s.dispatch(func() {
 			u := resp.User
 			s.CurrentUser.Set(&u)
@@ -628,6 +940,7 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 		if errors.As(err, &apiErr) {
 			switch apiErr.Code {
 			case protocol.ErrAccountDisabled:
+				s.setCachedGate(GateDisabled)
 				s.dispatch(func() {
 					s.Gate.Set(GateDisabled)
 					s.AuthError.Set(apiErr.Message)
@@ -638,6 +951,7 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 				if strings.TrimSpace(msg) == "" {
 					msg = "您的注册申请未通过审核，如需开通请联系管理员。"
 				}
+				s.setCachedGate(GateRejected)
 				s.dispatch(func() {
 					s.Gate.Set(GateRejected)
 					s.AuthError.Set(msg)
@@ -653,6 +967,7 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 
 func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.UserDTO) error {
 	s.setCachedUserID(user.ID)
+	s.setCachedOffline(false)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(user)
 		s.mu.Lock()
@@ -671,6 +986,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 
 	switch user.Status {
 	case protocol.UserStatusPending:
+		s.setCachedGate(GatePending)
 		s.dispatch(func() { s.Gate.Set(GatePending) })
 		return nil
 	case protocol.UserStatusDisabled:
@@ -681,6 +997,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 		return nil
 	}
 
+	s.setCachedGate(GateReady)
 	s.dispatch(func() { s.Gate.Set(GateReady) })
 	if err := s.BootstrapAndSync(ctx); err != nil {
 		return err
@@ -745,11 +1062,23 @@ func (s *AppState) HandleAccountRevoked(code protocol.ErrorCode, message string)
 }
 
 func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
+	s.mu.Lock()
+	s.cachedGate = gate
+	s.cachedUserID = ""
+	s.cachedOfflineMode = false
+	s.cachedBots = nil
+	s.cachedSelectedBotID = ""
+	s.cachedMessagesBotID = ""
+	s.cachedMessages = nil
+	s.cachedConflict = nil
+	s.botUpdateSeq = make(map[string]uint64)
+	s.mu.Unlock()
+
 	s.dispatch(func() {
 		s.Gate.Set(gate)
-		s.setCachedUserID("")
 		s.CurrentUser.Set(nil)
 		s.AuthError.Set(errMsg)
+		s.OfflineMode.Set(false)
 		s.Bots.Set(nil)
 		s.SelectedBotID.Set("")
 		s.Messages.Set(nil)
@@ -801,17 +1130,6 @@ func (s *AppState) emitTotalUnread(bots []protocol.BotDTO) {
 
 func (s *AppState) SelectBot(ctx context.Context, botID string) error {
 	uid := s.currentUserID()
-	prevBotID := s.SelectedBotID.Peek()
-	if uid != "" && prevBotID != "" && prevBotID != botID && s.Store != nil {
-		var replyID string
-		if qt := s.QuoteTarget.Peek(); qt != nil {
-			replyID = qt.ID
-		}
-		_ = s.Store.SaveDraft(uid, prevBotID, LocalDraft{
-			Content:          s.ComposerText.Peek(),
-			ReplyToMessageID: replyID,
-		})
-	}
 
 	var cachedMsgs []protocol.MessageDTO
 	var draft LocalDraft
@@ -831,7 +1149,25 @@ func (s *AppState) SelectBot(ctx context.Context, botID string) error {
 		}
 	}
 
+	s.mu.Lock()
+	s.cachedSelectedBotID = botID
+	s.cachedMessagesBotID = botID
+	s.cachedMessages = append([]protocol.MessageDTO(nil), cachedMsgs...)
+	offline := s.cachedOfflineMode
+	s.mu.Unlock()
+
 	s.dispatch(func() {
+		prevUI := s.SelectedBotID.Peek()
+		if uid != "" && prevUI != "" && prevUI != botID && s.Store != nil {
+			var replyID string
+			if qt := s.QuoteTarget.Peek(); qt != nil {
+				replyID = qt.ID
+			}
+			_ = s.Store.SaveDraft(uid, prevUI, LocalDraft{
+				Content:          s.ComposerText.Peek(),
+				ReplyToMessageID: replyID,
+			})
+		}
 		s.SelectedBotID.Set(botID)
 		s.Messages.Set(cachedMsgs)
 		s.ComposerText.Set(draft.Content)
@@ -839,7 +1175,7 @@ func (s *AppState) SelectBot(ctx context.Context, botID string) error {
 		s.HighlightedSeq.Set(0)
 	})
 
-	if s.OfflineMode.Peek() {
+	if offline {
 		if uid != "" && s.Store != nil {
 			botMems, _ := s.Store.ListMemories(uid, protocol.MemoryScopeBot, botID)
 			s.dispatch(func() { s.BotMemory.Memories.Set(botMems) })
@@ -855,6 +1191,7 @@ func (s *AppState) SelectBot(ctx context.Context, botID string) error {
 	if uid != "" && s.Store != nil {
 		_ = s.Store.UpsertMessages(uid, listResp.Messages)
 	}
+	s.setCachedMessagesIfSelected(botID, listResp.Messages)
 	s.dispatch(func() {
 		if s.SelectedBotID.Peek() == botID {
 			s.Messages.Set(listResp.Messages)
@@ -888,7 +1225,12 @@ func (s *AppState) SelectBot(ctx context.Context, botID string) error {
 }
 
 func (s *AppState) findBot(botID string) *protocol.BotDTO {
-	for _, b := range s.Bots.Peek() {
+	if botID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, b := range s.cachedBots {
 		if b.ID == botID {
 			cp := b
 			return &cp
@@ -899,10 +1241,14 @@ func (s *AppState) findBot(botID string) *protocol.BotDTO {
 
 func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
 	b = normalizeBotDTO(b)
-	uid := s.currentUserID()
+	uid := b.UserID
+	if uid == "" {
+		uid = s.currentUserID()
+	}
 	if uid != "" && s.Store != nil {
 		_ = s.Store.UpsertBot(uid, b)
 	}
+	s.upsertCachedBot(b)
 	s.dispatch(func() {
 		list := append([]protocol.BotDTO(nil), s.Bots.Peek()...)
 		found := false
@@ -933,9 +1279,24 @@ func (s *AppState) CreateBot(ctx context.Context, req protocol.CreateBotRequest)
 }
 
 func (s *AppState) UpdateBot(ctx context.Context, botID string, req protocol.UpdateBotRequest) (protocol.BotDTO, error) {
+	s.mu.Lock()
+	if s.botUpdateSeq == nil {
+		s.botUpdateSeq = make(map[string]uint64)
+	}
+	s.botUpdateSeq[botID]++
+	seq := s.botUpdateSeq[botID]
+	s.mu.Unlock()
+
 	bot, err := s.Client.UpdateBot(ctx, botID, req)
 	if err != nil {
 		return protocol.BotDTO{}, err
+	}
+	s.mu.RLock()
+	latest := s.botUpdateSeq[botID]
+	s.mu.RUnlock()
+	if seq != latest {
+		// Stale out-of-order response: discard without overwriting newer state or SQLite.
+		return bot, nil
 	}
 	s.upsertBotLocal(bot)
 	return bot, nil
@@ -949,7 +1310,7 @@ func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
 	if uid != "" && s.Store != nil {
 		_ = s.Store.DeleteBot(uid, botID)
 	}
-	var nextID string
+	nextID, wasSelected := s.deleteCachedBot(botID)
 	s.dispatch(func() {
 		old := s.Bots.Peek()
 		filtered := make([]protocol.BotDTO, 0, len(old))
@@ -960,16 +1321,12 @@ func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
 		}
 		s.Bots.Set(filtered)
 		s.emitTotalUnread(filtered)
-		if s.SelectedBotID.Peek() == botID {
-			if len(filtered) > 0 {
-				nextID = filtered[0].ID
-			} else {
-				s.SelectedBotID.Set("")
-				s.Messages.Set(nil)
-			}
+		if s.SelectedBotID.Peek() == botID && nextID == "" {
+			s.SelectedBotID.Set("")
+			s.Messages.Set(nil)
 		}
 	})
-	if nextID != "" {
+	if wasSelected && nextID != "" {
 		_ = s.SelectBot(ctx, nextID)
 	}
 	return nil
@@ -978,11 +1335,18 @@ func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
 // --- Messaging, Streaming, Stop, Retry, Pagination & Search ---
 
 func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
-	cur := s.Messages.Peek()
-	if len(cur) == 0 {
+	oldest, ok := s.oldestCachedMessageSeq(botID)
+	if !ok {
+		if uid := s.currentUserID(); uid != "" && s.Store != nil {
+			if cached, err := s.Store.ListMessages(uid, botID, 100); err == nil && len(cached) > 0 {
+				oldest = cached[0].Seq
+				ok = true
+			}
+		}
+	}
+	if !ok {
 		return nil
 	}
-	oldest := cur[0].Seq
 	resp, err := s.Client.ListMessages(ctx, botID, ListMessagesOptions{
 		BeforeSeq: &oldest,
 		Limit:     50,
@@ -993,6 +1357,7 @@ func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
 	if uid := s.currentUserID(); uid != "" && s.Store != nil {
 		_ = s.Store.UpsertMessages(uid, resp.Messages)
 	}
+	s.mergeCachedMessagesIfSelected(botID, resp.Messages)
 	s.dispatch(func() {
 		if s.SelectedBotID.Peek() != botID {
 			return
@@ -1005,7 +1370,8 @@ func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
 }
 
 func (s *AppState) JumpToMessage(ctx context.Context, botID string, seq int64) error {
-	if s.SelectedBotID.Peek() != botID {
+	if s.selectedBotID() != botID {
+		s.setCachedSelectedBotID(botID)
 		s.dispatch(func() { s.SelectedBotID.Set(botID) })
 	}
 	resp, err := s.Client.ListMessages(ctx, botID, ListMessagesOptions{
@@ -1018,6 +1384,7 @@ func (s *AppState) JumpToMessage(ctx context.Context, botID string, seq int64) e
 	if uid := s.currentUserID(); uid != "" && s.Store != nil {
 		_ = s.Store.UpsertMessages(uid, resp.Messages)
 	}
+	s.setCachedMessages(botID, resp.Messages)
 	s.dispatch(func() {
 		s.Messages.Set(resp.Messages)
 		s.HasMoreBefore.Set(resp.HasMoreBefore)
@@ -1054,6 +1421,7 @@ func (s *AppState) SendMessage(ctx context.Context, botID, content string, reply
 		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
 		_ = s.Store.SaveDraft(uid, botID, LocalDraft{})
 	}
+	s.mergeCachedMessagesIfSelected(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
 	s.dispatch(func() {
 		if s.SelectedBotID.Peek() == botID {
 			s.ComposerText.Set("")
@@ -1112,6 +1480,20 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		storeBatch = append(storeBatch, resp.UserMessage, resp.AssistantMessage)
 		_ = s.Store.UpsertMessages(uid, storeBatch)
 	}
+	s.mu.Lock()
+	if s.cachedSelectedBotID == botID {
+		if s.cachedMessagesBotID != botID {
+			s.cachedMessagesBotID = botID
+			s.cachedMessages = nil
+		}
+		cachedSuperseded := collectFailedAssistantForTurn(s.cachedMessages, userMsg, resp.AssistantMessage.ID)
+		cachedBatch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+len(cachedSuperseded)+2)
+		cachedBatch = append(cachedBatch, storeSuperseded...)
+		cachedBatch = append(cachedBatch, cachedSuperseded...)
+		cachedBatch = append(cachedBatch, resp.UserMessage, resp.AssistantMessage)
+		s.cachedMessages = mergeMessagesBySeq(s.cachedMessages, cachedBatch)
+	}
+	s.mu.Unlock()
 	s.dispatch(func() {
 		if s.SelectedBotID.Peek() != botID {
 			return
@@ -1188,16 +1570,12 @@ func (s *AppState) markStreamingAssistantStopped(botID string, run *ActiveRunStr
 	if run == nil || asstID == "" {
 		return
 	}
+	streamedText := run.GetText()
+
 	var updated *protocol.MessageDTO
-	s.dispatch(func() {
-		if s.SelectedBotID.Peek() != botID {
-			return
-		}
-		streamedText := ""
-		if run.Text != nil {
-			streamedText = run.Text.Peek()
-		}
-		msgs := append([]protocol.MessageDTO(nil), s.Messages.Peek()...)
+	s.mu.Lock()
+	if s.cachedMessagesBotID == botID {
+		msgs := append([]protocol.MessageDTO(nil), s.cachedMessages...)
 		for i := range msgs {
 			if msgs[i].ID == asstID && msgs[i].Status == protocol.MessageStatusStreaming {
 				msgs[i].Status = protocol.MessageStatusStopped
@@ -1206,18 +1584,43 @@ func (s *AppState) markStreamingAssistantStopped(botID string, run *ActiveRunStr
 				}
 				cp := msgs[i]
 				updated = &cp
+				s.cachedMessages = msgs
 				break
 			}
 		}
-		if updated != nil {
-			s.Messages.Set(msgs)
-		}
-	})
+	}
+	s.mu.Unlock()
+
 	if updated != nil {
 		if uid := s.currentUserID(); uid != "" && s.Store != nil {
 			_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{*updated})
 		}
 	}
+
+	s.dispatch(func() {
+		if s.SelectedBotID.Peek() != botID {
+			return
+		}
+		uiStreamText := streamedText
+		if uiStreamText == "" && run.Text != nil {
+			uiStreamText = run.Text.Peek()
+		}
+		msgs := append([]protocol.MessageDTO(nil), s.Messages.Peek()...)
+		changed := false
+		for i := range msgs {
+			if msgs[i].ID == asstID && msgs[i].Status == protocol.MessageStatusStreaming {
+				msgs[i].Status = protocol.MessageStatusStopped
+				if msgs[i].Content == "" && uiStreamText != "" {
+					msgs[i].Content = uiStreamText
+				}
+				changed = true
+				break
+			}
+		}
+		if changed {
+			s.Messages.Set(msgs)
+		}
+	})
 }
 
 // AttachRunStream attaches a background goroutine to stream a bot run with Last-Event-ID auto-resume.
@@ -1295,7 +1698,8 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			case protocol.SSEEventDelta:
 				var d protocol.SSEDeltaPayload
 				if json.Unmarshal(ev.RawData, &d) == nil && d.Text != "" {
-					s.dispatch(func() { run.Text.Set(run.Text.Peek() + d.Text) })
+					full := run.AppendText(d.Text)
+					s.dispatch(func() { run.Text.Set(full) })
 				}
 			case protocol.SSEEventDone:
 				terminal = true
@@ -1340,6 +1744,7 @@ func (s *AppState) finalizeAssistantMessage(botID string, msg protocol.MessageDT
 	if uid != "" && s.Store != nil {
 		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{msg})
 	}
+	s.mergeCachedMessagesIfSelected(botID, []protocol.MessageDTO{msg})
 	s.dispatch(func() {
 		if s.SelectedBotID.Peek() == botID {
 			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{msg}))
@@ -1361,6 +1766,9 @@ func (s *AppState) handleEmptyCanceled(botID, userMsgID, assistantMsgID string) 
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil && assistantMsgID != "" {
 		_ = s.Store.DeleteMessage(uid, assistantMsgID)
+	}
+	if assistantMsgID != "" {
+		s.removeCachedMessage(botID, assistantMsgID)
 	}
 	s.dispatch(func() {
 		if s.SelectedBotID.Peek() == botID && assistantMsgID != "" {
@@ -1543,17 +1951,20 @@ func (s *AppState) UpdateMemory(ctx context.Context, mem protocol.MemoryDTO, new
 		var conflictErr *MemoryConflictError
 		if errors.As(err, &conflictErr) {
 			// Preserve the user's draft completely and surface the latest server snapshot for comparison!
+			draft := &MemoryConflictDraft{
+				MemoryID:         mem.ID,
+				Scope:            mem.Scope,
+				BotID:            mem.BotID,
+				DraftContent:     newContent,
+				DraftPinned:      isPinned,
+				DraftExpiresAt:   expiresAt,
+				DraftClearExpiry: clearExpiry,
+				ServerLatest:     conflictErr.Latest,
+			}
+			s.setCachedConflict(draft)
 			s.dispatch(func() {
-				s.MemoryConflict.Set(&MemoryConflictDraft{
-					MemoryID:         mem.ID,
-					Scope:            mem.Scope,
-					BotID:            mem.BotID,
-					DraftContent:     newContent,
-					DraftPinned:      isPinned,
-					DraftExpiresAt:   expiresAt,
-					DraftClearExpiry: clearExpiry,
-					ServerLatest:     conflictErr.Latest,
-				})
+				cp := *draft
+				s.MemoryConflict.Set(&cp)
 			})
 			return protocol.MemoryDTO{}, conflictErr
 		}
@@ -1567,19 +1978,20 @@ func (s *AppState) UpdateMemory(ctx context.Context, mem protocol.MemoryDTO, new
 }
 
 func (s *AppState) ResolveMemoryConflictSubmit(ctx context.Context, mergedContent string) error {
-	draft := s.MemoryConflict.Peek()
+	draft := s.getCachedConflict()
 	if draft == nil {
 		return nil
 	}
 	_, err := s.UpdateMemory(ctx, draft.ServerLatest, mergedContent, draft.DraftPinned, draft.DraftExpiresAt, draft.DraftClearExpiry)
 	if err == nil {
+		s.setCachedConflict(nil)
 		s.dispatch(func() { s.MemoryConflict.Set(nil) })
 	}
 	return err
 }
 
 func (s *AppState) ResolveMemoryConflictOverwrite(ctx context.Context) error {
-	draft := s.MemoryConflict.Peek()
+	draft := s.getCachedConflict()
 	if draft == nil {
 		return nil
 	}
@@ -1587,7 +1999,8 @@ func (s *AppState) ResolveMemoryConflictOverwrite(ctx context.Context) error {
 }
 
 func (s *AppState) ResolveMemoryConflictUseLatest(ctx context.Context) {
-	draft := s.MemoryConflict.Peek()
+	draft := s.getCachedConflict()
+	s.setCachedConflict(nil)
 	s.dispatch(func() { s.MemoryConflict.Set(nil) })
 	if draft != nil {
 		_ = s.LoadMemoryScope(ctx, draft.Scope, draft.BotID)
@@ -1611,7 +2024,7 @@ func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope 
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
 	if botID != nil && *botID != "" {
 		_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeBot, botID)
-	} else if curBot := s.SelectedBotID.Peek(); curBot != "" {
+	} else if curBot := s.selectedBotID(); curBot != "" {
 		b := curBot
 		_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeBot, &b)
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -678,28 +679,36 @@ func renderMessageRow(
 }
 
 func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.QuoteReplyPreviewDTO, onDarkAccent bool) {
-	qRole := bot.Name
-	if qp.Role == protocol.MessageRoleUser {
-		qRole = "我"
-	}
-	borderCol := botAccentColor(sh, bot.ID)
 	textCol := s.Palette.TextMuted
 	hoverBg := hoverSurfaceColor()
 	if onDarkAccent {
-		borderCol = s.RGBA(255, 255, 255, 0.72)
 		textCol = s.RGBA(255, 255, 255, 0.88)
 		hoverBg = s.RGBA(255, 255, 255, 0.12)
 	}
-	ui.Row().Style(
+	row := ui.Row().Style(
 		s.BorderWidth(0, 0, 0, 2),
-		s.BorderColor(borderCol),
 		s.Padding(2, 6, 2, 8),
 		s.Hover(s.Background(hoverBg)),
 		s.Radius(4),
-	).OnClick(func() {
+	)
+	if onDarkAccent {
+		row.Style(s.BorderColor(s.RGBA(255, 255, 255, 0.72)))
+	} else {
+		row.Style(s.Dynamic(func() s.Attr {
+			return s.BorderColor(botAccentColor(sh, bot.ID))
+		}))
+	}
+	snippet := truncateText(qp.Snippet, 64)
+	row.OnClick(func() {
 		go func() { _ = sh.App.JumpToMessage(context.Background(), bot.ID, qp.Seq) }()
 	}).Children(func() {
-		ui.Textf("引用 %s (#%d)：%s", qRole, qp.Seq, truncateText(qp.Snippet, 64)).Style(
+		ui.Text(func() string {
+			qRole := "我"
+			if qp.Role != protocol.MessageRoleUser {
+				qRole = botSyncedName(sh, bot.ID, bot.Name)
+			}
+			return fmt.Sprintf("引用 %s (#%d)：%s", qRole, qp.Seq, snippet)
+		}).Style(
 			s.FontSize(11.5),
 			s.TextColor(textCol),
 			tnumAttr(),

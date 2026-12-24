@@ -454,6 +454,21 @@ func botSyncedColorID(sh *ShellUI, botID string) string {
 	return protocol.DefaultBotAvatarColor
 }
 
+// botSyncedName reads the reactive current Name for botID (subscribing to App.Bots).
+func botSyncedName(sh *ShellUI, botID, fallback string) string {
+	if sh != nil && sh.App != nil && sh.App.Bots != nil {
+		for _, b := range sh.App.Bots.Get() {
+			if b.ID == botID {
+				if strings.TrimSpace(b.Name) != "" {
+					return b.Name
+				}
+				break
+			}
+		}
+	}
+	return fallback
+}
+
 // botAccentColor returns the Light/Dark icon & accent color synced from BotDTO.AvatarColor.
 func botAccentColor(sh *ShellUI, botID string) s.Color {
 	return botIconColorForID(botSyncedColorID(sh, botID))

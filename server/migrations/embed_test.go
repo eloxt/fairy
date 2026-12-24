@@ -66,6 +66,9 @@ func TestEmbeddedMigration0003BotAvatarColor(t *testing.T) {
 		"SET avatar = 'spark'",
 		"SET avatar_color = 'emerald'",
 		"'briefcase'",
+		"avatar_color NOT IN",
+		"'graphite'",
+		"'slate'",
 	}
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {

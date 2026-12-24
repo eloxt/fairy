@@ -80,7 +80,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 						if qt == nil {
 							return
 						}
-						who := bot.Name
+						who := botSyncedName(sh, bot.ID, bot.Name)
 						if qt.Role == protocol.MessageRoleUser {
 							who = "我"
 						}
@@ -141,6 +141,9 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 							})
 						}
 					})
+				ui.Effect(func() {
+					ta.Placeholder("给 " + botSyncedName(sh, bot.ID, bot.Name) + " 发消息")
+				})
 				ta.FocusRing(false)
 				ta.Style(
 					s.Grow(1),
