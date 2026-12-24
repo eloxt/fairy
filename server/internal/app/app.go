@@ -61,6 +61,7 @@ type App struct {
 	ChatSvc           *chat.Service
 	SyncSvc           *syncsvc.Service
 	Worker            *worker.Worker
+	logger            *slog.Logger
 	mux               *http.ServeMux
 	handler           http.Handler
 }
@@ -139,6 +140,9 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	chatSvc.SetSecretKey(cfg.JWTSecret)
 	chatSvc.RegisterToolProvider(connectorSvc.NewToolProvider())
 	chatSvc.SetApprovedToolExecutor(connectorSvc)
+	connectorSvc.SetOnApprovalCanceled(func(ctx context.Context, row store.ToolApproval) {
+		chatSvc.FinalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
+	})
 	adminSvc.SetOnUserDisabled(chatSvc.CancelUserRuns)
 	syncService := syncsvc.NewService(st, bus)
 	bgWorker := worker.New(st, router, memSvc, usageSvc, opts.Logger)
@@ -176,6 +180,11 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 
 	handler := httpx.Recover(httpx.CORS(cfg.AllowOrigin, mux))
 
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	return &App{
 		Config:            cfg,
 		Store:             st,
@@ -195,6 +204,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		ChatSvc:           chatSvc,
 		SyncSvc:           syncService,
 		Worker:            bgWorker,
+		logger:            logger,
 		mux:               mux,
 		handler:           handler,
 	}, nil
@@ -205,10 +215,14 @@ func (a *App) Handler() http.Handler {
 }
 
 func (a *App) Bootstrap(ctx context.Context) error {
-	return a.AuthSvc.BootstrapOwner(
+	if err := a.AuthSvc.BootstrapOwner(
 		ctx,
 		a.Config.BootstrapAdminEmail,
 		a.Config.BootstrapAdminPassword,
 		a.Config.BootstrapAdminNickname,
-	)
+	); err != nil {
+		return err
+	}
+	a.ConnectorSvc.WarnIfInsecureOAuthCallback(ctx, a.logger, !a.Config.IsDevEnv())
+	return nil
 }

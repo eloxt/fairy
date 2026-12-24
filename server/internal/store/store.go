@@ -459,4 +459,7 @@ type Store interface {
 	CancelToolApproval(ctx context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error)
 	CompleteToolApproval(ctx context.Context, userID, approvalID string, status protocol.ToolApprovalStatus, resultSummary, errMsg string, now time.Time) (ToolApproval, error)
 	ExpirePendingToolApprovals(ctx context.Context, now time.Time, limit int) ([]ToolApproval, error)
+	FailStaleExecutingToolApprovals(ctx context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ToolApproval, error)
+	CancelPendingToolApprovalsByMessage(ctx context.Context, userID, botID, messageID string, now time.Time) ([]ToolApproval, error)
+	CancelPendingToolApprovalsBySourceKey(ctx context.Context, userID *string, sourceKey string, now time.Time) ([]ToolApproval, error)
 }

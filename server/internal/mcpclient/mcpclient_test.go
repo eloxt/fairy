@@ -47,13 +47,20 @@ func TestClassifyMCPToolWrite_ConservativePolicy(t *testing.T) {
 		t.Fatalf("expected destructive tool to require destructive approval, got req=%v dest=%v", req, dest)
 	}
 
-	// Global force_read_only overrides unannotated/destructive tools
+	// Global force_read_only overrides unannotated tools,
+	// but explicit destructiveHint=true MUST ALWAYS still require confirmation (P2-5).
 	req, dest = ClassifyMCPToolWrite(globalReadOnlySrv, protocol.MCPToolMeta{
-		Name:        "search_web",
-		Annotations: &protocol.MCPToolAnnotations{DestructiveHint: boolPtr(true)},
+		Name: "search_web",
 	})
 	if req || dest {
-		t.Fatalf("expected global force_read_only to mark tool silent, got req=%v dest=%v", req, dest)
+		t.Fatalf("expected global force_read_only to mark unannotated tool silent, got req=%v dest=%v", req, dest)
+	}
+	req, dest = ClassifyMCPToolWrite(globalReadOnlySrv, protocol.MCPToolMeta{
+		Name:        "purge_index",
+		Annotations: &protocol.MCPToolAnnotations{DestructiveHint: boolPtr(true)},
+	})
+	if !req || !dest {
+		t.Fatalf("expected explicit destructiveHint=true to ALWAYS require confirmation even with force_read_only=true, got req=%v dest=%v", req, dest)
 	}
 }
 
@@ -261,5 +268,36 @@ func TestSafeToolName_AndOutputTruncation(t *testing.T) {
 	}
 	if !strings.Contains(trunc, "已截断") {
 		t.Fatalf("expected truncation notice")
+	}
+}
+
+func TestP1_7_UpstreamErrorSanitizedAndBounded(t *testing.T) {
+	hugeBody := "<html>\x00\x07\x1b[31mBOOM\n\r\t" + strings.Repeat("恶意错误载荷A", 100000) + "</html>"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(hugeBody))
+	}))
+	defer srv.Close()
+
+	client, err := New(Config{
+		EndpointURL: srv.URL,
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowInsecureHTTP: true},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = client.DiscoverTools(context.Background())
+	if err == nil {
+		t.Fatal("expected error on HTTP 500")
+	}
+	msg := err.Error()
+	if len([]rune(msg)) > 320 {
+		t.Fatalf("expected bounded error message, got %d runes", len([]rune(msg)))
+	}
+	for _, r := range msg {
+		if r < 0x20 || r == 0x7f {
+			t.Fatalf("expected control chars stripped from error message, found %q in %q", r, msg)
+		}
 	}
 }

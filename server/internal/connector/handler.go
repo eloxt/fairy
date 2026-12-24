@@ -38,6 +38,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("PATCH /v1/admin/connections/mcp-servers/{id}", adminOnly(h.handleAdminUpdateMCPServer))
 	mux.Handle("DELETE /v1/admin/connections/mcp-servers/{id}", adminOnly(h.handleAdminDeleteMCPServer))
 	mux.Handle("POST /v1/admin/connections/mcp-servers/{id}/test", adminOnly(h.handleAdminTestMCPServer))
+	mux.Handle("POST /v1/admin/mcp-servers/test", adminOnly(h.handleAdminTestMCPServerConfig))
+	mux.Handle("POST /v1/admin/connections/mcp-servers/test", adminOnly(h.handleAdminTestMCPServerConfig))
 
 	// Admin Personal MCP Policy
 	mux.Handle("GET /v1/admin/connections/policy", adminOnly(h.handleAdminGetPolicy))
@@ -60,6 +62,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("PATCH /v1/connections/mcp-servers/{id}", activeUser(h.handleUserUpdateMCPServer))
 	mux.Handle("DELETE /v1/connections/mcp-servers/{id}", activeUser(h.handleUserDeleteMCPServer))
 	mux.Handle("POST /v1/connections/mcp-servers/{id}/test", activeUser(h.handleUserTestMCPServer))
+	mux.Handle("POST /v1/me/mcp-servers/test", activeUser(h.handleUserTestMCPServerConfig))
+	mux.Handle("POST /v1/connections/mcp-servers/test", activeUser(h.handleUserTestMCPServerConfig))
 
 	// Per-Bot External Connector Overrides
 	mux.Handle("GET /v1/bots/{id}/connectors", activeUser(h.handleListBotConnectors))
@@ -138,6 +142,20 @@ func (h *Handler) handleAdminDeleteMCPServer(w http.ResponseWriter, r *http.Requ
 
 func (h *Handler) handleAdminTestMCPServer(w http.ResponseWriter, r *http.Request) {
 	resp, err := h.svc.TestAdminMCPServer(r.Context(), r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminTestMCPServerConfig(w http.ResponseWriter, r *http.Request) {
+	var req protocol.TestMCPServerRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.TestAdminMCPServerConfig(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -283,6 +301,21 @@ func (h *Handler) handleUserDeleteMCPServer(w http.ResponseWriter, r *http.Reque
 func (h *Handler) handleUserTestMCPServer(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
 	resp, err := h.svc.TestUserMCPServer(r.Context(), p.UserID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUserTestMCPServerConfig(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.TestMCPServerRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.TestUserMCPServerConfig(r.Context(), p.UserID, req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

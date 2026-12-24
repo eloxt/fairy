@@ -145,17 +145,76 @@ func ValidateCustomHeaders(headers map[string]string) error {
 // ClassifyMCPToolWrite enforces the conservative write-approval boundary from docs/arch/v2.md §4.4:
 // any remote MCP tool without explicit readOnlyHint=true (unless global server is marked force_read_only)
 // is treated as a write operation requiring user confirmation.
+// Defense in depth: an explicit destructiveHint=true ALWAYS requires confirmation even when force_read_only=true.
 func ClassifyMCPToolWrite(server store.MCPServer, tool protocol.MCPToolMeta) (requiresApproval bool, isDestructive bool) {
-	if server.Scope == protocol.MCPScopeGlobal && server.ForceReadOnly {
-		return false, false
-	}
 	if tool.Annotations != nil && tool.Annotations.DestructiveHint != nil && *tool.Annotations.DestructiveHint {
 		return true, true
+	}
+	if server.Scope == protocol.MCPScopeGlobal && server.ForceReadOnly {
+		return false, false
 	}
 	if tool.Annotations != nil && tool.Annotations.ReadOnlyHint != nil && *tool.Annotations.ReadOnlyHint {
 		return false, false
 	}
 	return true, false
+}
+
+const maxUpstreamErrorRunes = 256
+
+// sanitizeUpstreamError strips control characters, collapses whitespace, and caps length to maxRunes.
+func sanitizeUpstreamError(raw []byte, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = maxUpstreamErrorRunes
+	}
+	s := strings.ToValidUTF8(string(raw), " ")
+	var sb strings.Builder
+	sb.Grow(len(s))
+	lastSpace := true
+	runes := 0
+	truncated := false
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == '\u00a0' {
+			if !lastSpace {
+				if runes >= maxRunes {
+					truncated = true
+					break
+				}
+				sb.WriteByte(' ')
+				runes++
+				lastSpace = true
+			}
+			continue
+		}
+		if r == ' ' {
+			if !lastSpace {
+				if runes >= maxRunes {
+					truncated = true
+					break
+				}
+				sb.WriteByte(' ')
+				runes++
+				lastSpace = true
+			}
+			continue
+		}
+		if runes >= maxRunes {
+			truncated = true
+			break
+		}
+		sb.WriteRune(r)
+		runes++
+		lastSpace = false
+	}
+	out := strings.TrimSpace(sb.String())
+	if truncated && out != "" {
+		// Keep total rune count strictly <= maxRunes including ellipsis.
+		if utf8.RuneCountInString(out) >= maxRunes {
+			rs := []rune(out)
+			out = strings.TrimSpace(string(rs[:maxRunes-1]))
+		}
+		out += "…"
+	}
+	return out
 }
 
 // SafeToolName maps an MCP server ID + raw tool name into a deterministic LLM-safe identifier
@@ -464,12 +523,14 @@ func (s *streamableHTTPSession) Call(ctx context.Context, method string, params 
 		s.mu.Unlock()
 	}
 
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, sanitizeUpstreamError(errBody, maxUpstreamErrorRunes))
+	}
+
 	body, err := ssrfguard.ReadLimitedBody(resp.Body, ssrfguard.DefaultMaxResponseBytes)
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -486,7 +547,7 @@ func (s *streamableHTTPSession) Call(ctx context.Context, method string, params 
 		}
 	}
 	if rpcResp.Error != nil {
-		return nil, fmt.Errorf("mcp error (%d): %s", rpcResp.Error.Code, rpcResp.Error.Message)
+		return nil, fmt.Errorf("mcp error (%d): %s", rpcResp.Error.Code, sanitizeUpstreamError([]byte(rpcResp.Error.Message), maxUpstreamErrorRunes))
 	}
 	return rpcResp.Result, nil
 }
@@ -607,10 +668,10 @@ func (c *Client) openSSESession(ctx context.Context) (*sseSession, error) {
 		return nil, fmt.Errorf("%w: status %d", ssrfguard.ErrRedirectDisallowed, resp.StatusCode)
 	}
 	if resp.StatusCode >= 400 {
-		body, _ := ssrfguard.ReadLimitedBody(resp.Body, 4096)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		cancel()
-		return nil, fmt.Errorf("mcp SSE HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("mcp SSE HTTP %d: %s", resp.StatusCode, sanitizeUpstreamError(body, maxUpstreamErrorRunes))
 	}
 
 	baseURL, err := url.Parse(c.cfg.EndpointURL)
@@ -787,12 +848,13 @@ func (s *sseSession) Call(ctx context.Context, method string, params any) (json.
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, fmt.Errorf("%w: status %d", ssrfguard.ErrRedirectDisallowed, resp.StatusCode)
 	}
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("mcp SSE post HTTP %d: %s", resp.StatusCode, sanitizeUpstreamError(errBody, maxUpstreamErrorRunes))
+	}
 	body, err := ssrfguard.ReadLimitedBody(resp.Body, ssrfguard.DefaultMaxResponseBytes)
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("mcp SSE post HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	// Some SSE servers return the JSON-RPC response inline on 200 OK.
@@ -800,7 +862,7 @@ func (s *sseSession) Call(ctx context.Context, method string, params any) (json.
 		var inline jsonRPCResponse
 		if json.Unmarshal(body, &inline) == nil && (inline.Result != nil || inline.Error != nil) {
 			if inline.Error != nil {
-				return nil, fmt.Errorf("mcp error (%d): %s", inline.Error.Code, inline.Error.Message)
+				return nil, fmt.Errorf("mcp error (%d): %s", inline.Error.Code, sanitizeUpstreamError([]byte(inline.Error.Message), maxUpstreamErrorRunes))
 			}
 			return inline.Result, nil
 		}
@@ -809,7 +871,7 @@ func (s *sseSession) Call(ctx context.Context, method string, params any) (json.
 	select {
 	case rpcResp := <-ch:
 		if rpcResp.Error != nil {
-			return nil, fmt.Errorf("mcp error (%d): %s", rpcResp.Error.Code, rpcResp.Error.Message)
+			return nil, fmt.Errorf("mcp error (%d): %s", rpcResp.Error.Code, sanitizeUpstreamError([]byte(rpcResp.Error.Message), maxUpstreamErrorRunes))
 		}
 		return rpcResp.Result, nil
 	case <-s.streamDone:

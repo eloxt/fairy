@@ -388,3 +388,43 @@ func TestTurnExecutor_ToolCallTimeout(t *testing.T) {
 		t.Fatalf("expected timed-out tool reported gracefully: toolFailed=%v res=%+v", toolFailed, res)
 	}
 }
+
+func TestP2_6_SSEToolEndOmitsRawOutput(t *testing.T) {
+	prov := &approvalTestProvider{
+		name: "external_connectors",
+		defs: []llm.ToolDefinition{{Name: "google_calendar_list_events"}},
+	}
+	fake := llm.NewFakeProvider(
+		llm.FakeStreamStep{
+			ToolCalls: []llm.ToolCall{{ID: "t1", Name: "google_calendar_list_events", Arguments: json.RawMessage(`{}`)}},
+		},
+		llm.FakeStreamStep{Chunks: []string{"Done."}},
+	)
+	exec := NewTurnExecutor(fake, NewToolRegistry(prov), nil)
+	var sawToolEnd bool
+	_, err := exec.Execute(context.Background(), TurnRequest{
+		ExecCtx:  ExecutionContext{Model: store.Model{ID: "m1", Provider: protocol.ProviderAnthropic, SupportsTools: true}},
+		Messages: []llm.ChatMessage{{Role: llm.RoleUser, Content: "check"}},
+		OnEvent: func(evt AgentEvent) {
+			if evt.Type == protocol.SSEEventToolEnd {
+				p, ok := evt.Data.(protocol.SSEToolEndPayload)
+				if !ok {
+					t.Fatalf("unexpected tool_end data type: %T", evt.Data)
+				}
+				sawToolEnd = true
+				if p.Output != nil {
+					t.Fatalf("expected SSEEventToolEnd.Output to be omitted/nil, got %+v", p.Output)
+				}
+				if !p.Succeeded || p.Summary == "" {
+					t.Fatalf("expected Succeeded=true and non-empty Summary, got %+v", p)
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if !sawToolEnd {
+		t.Fatal("expected SSEEventToolEnd event")
+	}
+}

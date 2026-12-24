@@ -249,6 +249,11 @@ func (s *PostgresStore) DeleteUserOAuthConnection(ctx context.Context, userID st
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
+	_, _ = s.db.Exec(ctx, `
+		DELETE FROM bot_connector_overrides
+		WHERE user_id = $1::uuid AND source_key = $2`,
+		userID, connectorKey.SourceKey(),
+	)
 	return nil
 }
 
@@ -800,6 +805,163 @@ func (s *PostgresStore) ExpirePendingToolApprovals(ctx context.Context, now time
 		RETURNING `+`t.id::text, t.operation_id::text, t.user_id::text, t.bot_id::text, t.message_id::text, t.run_id::text, t.source, t.source_key, t.service_label, t.tool_call_id, t.tool_name, t.human_title, t.human_fields, t.risk_level, t.arguments_enc, t.continuation_state_enc, t.status, t.result_summary, t.error_message, t.decided_by_session_id::text, t.decided_at, t.expires_at, t.created_at, t.updated_at`,
 		now, limit,
 	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ToolApproval, 0)
+	for rows.Next() {
+		a, err := scanToolApproval(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+const toolApprovalAliasedCols = `t.id::text, t.operation_id::text, t.user_id::text, t.bot_id::text, t.message_id::text, t.run_id::text, t.source, t.source_key, t.service_label, t.tool_call_id, t.tool_name, t.human_title, t.human_fields, t.risk_level, t.arguments_enc, t.continuation_state_enc, t.status, t.result_summary, t.error_message, t.decided_by_session_id::text, t.decided_at, t.expires_at, t.created_at, t.updated_at`
+
+func (s *PostgresStore) FailStaleExecutingToolApprovals(ctx context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ToolApproval, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	staleBefore = staleBefore.UTC()
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.Query(ctx, `
+		WITH due AS (
+			SELECT id
+			FROM tool_approvals
+			WHERE status = 'executing' AND updated_at <= $1
+			ORDER BY id ASC
+			LIMIT $4
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE tool_approvals t
+		SET status = 'failed',
+		    error_message = $2,
+		    updated_at = $3
+		FROM due
+		WHERE t.id = due.id
+		RETURNING `+toolApprovalAliasedCols,
+		staleBefore, errMsg, now, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ToolApproval, 0)
+	for rows.Next() {
+		a, err := scanToolApproval(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) CancelPendingToolApprovalsByMessage(ctx context.Context, userID, botID, messageID string, now time.Time) ([]ToolApproval, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(botID)); err != nil {
+		return nil, nil
+	}
+	if _, err := uuid.Parse(strings.TrimSpace(messageID)); err != nil {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	rows, err := s.db.Query(ctx, `
+		WITH due AS (
+			SELECT id
+			FROM tool_approvals
+			WHERE user_id = $1::uuid
+			  AND bot_id = $2::uuid
+			  AND message_id = $3::uuid
+			  AND status = 'pending'
+			ORDER BY id ASC
+			FOR UPDATE
+		)
+		UPDATE tool_approvals t
+		SET status = 'canceled',
+		    decided_at = $4,
+		    updated_at = $4
+		FROM due
+		WHERE t.id = due.id
+		RETURNING `+toolApprovalAliasedCols,
+		userID, botID, messageID, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ToolApproval, 0)
+	for rows.Next() {
+		a, err := scanToolApproval(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) CancelPendingToolApprovalsBySourceKey(ctx context.Context, userID *string, sourceKey string, now time.Time) ([]ToolApproval, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if userID != nil {
+		rows, err = s.db.Query(ctx, `
+			WITH due AS (
+				SELECT id
+				FROM tool_approvals
+				WHERE user_id = $1::uuid
+				  AND source_key = $2
+				  AND status = 'pending'
+				ORDER BY id ASC
+				FOR UPDATE
+			)
+			UPDATE tool_approvals t
+			SET status = 'canceled',
+			    decided_at = $3,
+			    updated_at = $3
+			FROM due
+			WHERE t.id = due.id
+			RETURNING `+toolApprovalAliasedCols,
+			*userID, sourceKey, now,
+		)
+	} else {
+		rows, err = s.db.Query(ctx, `
+			WITH due AS (
+				SELECT id
+				FROM tool_approvals
+				WHERE source_key = $1
+				  AND status = 'pending'
+				ORDER BY id ASC
+				FOR UPDATE
+			)
+			UPDATE tool_approvals t
+			SET status = 'canceled',
+			    decided_at = $2,
+			    updated_at = $2
+			FROM due
+			WHERE t.id = due.id
+			RETURNING `+toolApprovalAliasedCols,
+			sourceKey, now,
+		)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -1022,3 +1022,382 @@ func TestV22_RemoteMCP_ConservativeWriteApprovalAndGlobalForceReadOnly(t *testin
 		t.Fatalf("expected done and mcpWriteCount=2, got done=%v count=%d", sawDone, up.mcpWriteCount.Load())
 	}
 }
+
+func TestV22_R1Fix_P0_2_DetachedApproveAndStaleExecutingReclaim(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var sendCalls atomic.Int32
+	mockSlow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/oauth/google/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "refresh_token": "ref", "expires_in": 3600})
+		case r.URL.Path == "/oauth/google/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": "owner@example.com"})
+		case r.Method == http.MethodPost && r.URL.Path == "/gmail/v1/users/me/messages/send":
+			sendCalls.Add(1)
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "detached-msg-1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSlow.Close()
+
+	up := newV22MockUpstream(t)
+	up.endpoints.GoogleAuthURL = mockSlow.URL + "/oauth/google/auth"
+	up.endpoints.GoogleTokenURL = mockSlow.URL + "/oauth/google/token"
+	up.endpoints.GoogleUserInfoURL = mockSlow.URL + "/oauth/google/userinfo"
+	up.endpoints.GoogleGmailBaseURL = mockSlow.URL + "/gmail/v1"
+
+	fp := llm.NewFakeProvider()
+	env, token, bot := newV22TestEnv(t, fp, up, nil)
+
+	_, _ = env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
+		ClientID: "g-id", ClientSecret: "g-sec", IsEnabled: true,
+	})
+	_, raw := env.doJSON(t, http.MethodPost, "/v1/connections/oauth/google_gmail/start", token, nil)
+	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
+	cb, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c1&state=" + url.QueryEscape(u.Query().Get("state")))
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	cb.Body.Close()
+
+	fp.Handler = func(_ context.Context, _ llm.StreamRequest, callIdx int) llm.FakeStreamStep {
+		if callIdx == 0 {
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "tc_detach",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"bob@example.com","subject":"Detach","body":"hi"}`),
+				}},
+			}
+		}
+		return llm.FakeStreamStep{Chunks: []string{"已发出"}}
+	}
+
+	_, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{Content: "发邮件"})
+	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
+	var approvalID string
+	for _, ev := range evts1 {
+		if ev.Event == protocol.SSEEventApprovalRequired {
+			b, _ := json.Marshal(ev.Data)
+			var p protocol.SSEApprovalRequiredPayload
+			_ = json.Unmarshal(b, &p)
+			if p.Approval != nil {
+				approvalID = p.Approval.ID
+			}
+		}
+	}
+	if approvalID == "" {
+		t.Fatal("expected approval card")
+	}
+
+	// Invoke ApproveToolApproval with a cancelable HTTP request context; cancel as soon as upstream starts!
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, env.server.URL+"/v1/approvals/"+approvalID+"/approve", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if r, e := http.DefaultClient.Do(req); e == nil && r != nil {
+			r.Body.Close()
+		}
+	}()
+	<-started
+	cancelReq()
+	<-reqDone
+	// Release slow upstream AFTER client disconnected -> server must still converge row to succeeded!
+	close(release)
+
+	deadline := time.Now().Add(2 * time.Second)
+	var finalStatus protocol.ToolApprovalStatus
+	for time.Now().Before(deadline) {
+		_, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/approvals", token, nil)
+		list := decodeEnvelope[protocol.ListBotApprovalsResponse](t, raw).Data
+		for _, a := range list.Approvals {
+			if a.ID == approvalID {
+				finalStatus = a.Status
+			}
+		}
+		if finalStatus == protocol.ToolApprovalSucceeded {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if finalStatus != protocol.ToolApprovalSucceeded || sendCalls.Load() != 1 {
+		t.Fatalf("P0-2: expected detached approval to converge to succeeded (sendCalls=1), got status=%s calls=%d", finalStatus, sendCalls.Load())
+	}
+
+	// Part 2: Stale executing row (>5m) reclaimed by ExpirePendingApprovals to failed with gentle message.
+	owner, err := env.store.GetUserByEmail(context.Background(), "owner@fairy.test")
+	if err != nil {
+		t.Fatalf("GetUserByEmail: %v", err)
+	}
+	staleTime := time.Now().UTC().Add(-10 * time.Minute)
+	staleMsg, _ := env.store.CreateMessage(context.Background(), store.Message{
+		BotID: bot.ID, UserID: owner.ID, Role: protocol.MessageRoleAssistant,
+		Content: "", Status: protocol.MessageStatusAwaitingApproval, CreatedAt: staleTime, UpdatedAt: staleTime,
+	})
+	staleApp, _ := env.store.CreateToolApproval(context.Background(), store.ToolApproval{
+		UserID: owner.ID, BotID: bot.ID, MessageID: staleMsg.ID, SourceKey: protocol.ConnectorGoogleGmail.SourceKey(),
+		ToolCallID: "tc_stale", ToolName: "gmail_send_message", HumanTitle: "发送邮件",
+		Status: protocol.ToolApprovalExecuting, ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+		CreatedAt: staleTime, UpdatedAt: staleTime,
+	})
+	reclaimed, err := env.app.ChatSvc.ExpirePendingApprovals(context.Background(), time.Now().UTC())
+	if err != nil || reclaimed != 1 {
+		t.Fatalf("expected 1 stale executing approval reclaimed, got count=%d err=%v", reclaimed, err)
+	}
+	gotStale, err := env.store.GetToolApprovalByID(context.Background(), owner.ID, staleApp.ID)
+	if err != nil {
+		t.Fatalf("GetToolApprovalByID: %v", err)
+	}
+	if gotStale.Status != protocol.ToolApprovalFailed || !strings.Contains(gotStale.ErrorMessage, "请先核对目标服务状态") {
+		t.Fatalf("expected stale executing row failed with gentle guidance, got %+v", gotStale)
+	}
+	gotMsg, _ := env.store.GetMessageByID(context.Background(), owner.ID, bot.ID, staleMsg.ID)
+	if gotMsg.Status != protocol.MessageStatusCompleted {
+		t.Fatalf("expected awaiting_approval message finalized to completed after reclaim, got %s", gotMsg.Status)
+	}
+}
+
+func TestV22_R1Fix_P1_3_EmptyStopPreservesApprovalAndRetryCancelsPending(t *testing.T) {
+	up := newV22MockUpstream(t)
+	fp := llm.NewFakeProvider()
+	env, token, bot := newV22TestEnv(t, fp, up, nil)
+
+	_, _ = env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
+		ClientID: "g-id", ClientSecret: "g-sec", IsEnabled: true,
+	})
+	_, raw := env.doJSON(t, http.MethodPost, "/v1/connections/oauth/google_gmail/start", token, nil)
+	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
+	cb, _ := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c1&state=" + url.QueryEscape(u.Query().Get("state")))
+	cb.Body.Close()
+
+	fp.Handler = func(_ context.Context, _ llm.StreamRequest, callIdx int) llm.FakeStreamStep {
+		switch callIdx {
+		case 0:
+			// Turn 1: produces pending approval with 0 prefix text.
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "tc_stop_audit",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"audit@example.com","subject":"Audit","body":"hi"}`),
+				}},
+			}
+		case 1:
+			// Resumed turn waits on cancel with 0 chars emitted!
+			return llm.FakeStreamStep{WaitOnCancel: true}
+		case 2:
+			// Turn 2: produces pending approval that will be superseded by RetryMessage.
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "tc_retry_cancel",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"retry@example.com","subject":"Retry","body":"hi"}`),
+				}},
+			}
+		default:
+			return llm.FakeStreamStep{Chunks: []string{"重试后的全新回复"}}
+		}
+	}
+
+	// 1. Turn 1 -> pending approval -> approve -> immediately StopRun at 0 chars!
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{Content: "发审计邮件"})
+	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
+	var app1ID string
+	for _, ev := range evts1 {
+		if ev.Event == protocol.SSEEventApprovalRequired {
+			b, _ := json.Marshal(ev.Data)
+			var p protocol.SSEApprovalRequiredPayload
+			_ = json.Unmarshal(b, &p)
+			if p.Approval != nil {
+				app1ID = p.Approval.ID
+			}
+		}
+	}
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/approvals/"+app1ID+"/approve", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	dec1 := decodeEnvelope[protocol.ApprovalDecisionResponse](t, raw).Data
+	if dec1.RunID == "" {
+		t.Fatal("expected resumed run_id")
+	}
+
+	// Stop the resumed run at 0 chars!
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/runs/"+dec1.RunID+"/stop", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stop status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	_ = readRunSSEEvents(t, env.server.URL, token, dec1.RunID)
+
+	// Assistant message and its succeeded approval MUST still exist (NOT cascade-deleted)!
+	owner, _ := env.store.GetUserByEmail(context.Background(), "owner@fairy.test")
+	gotMsg, err := env.store.GetMessageByID(context.Background(), owner.ID, bot.ID, send1.AssistantMessage.ID)
+	if err != nil {
+		t.Fatalf("P1-3: assistant message with tool_approval was deleted on 0-char stop: %v", err)
+	}
+	if gotMsg.Status != protocol.MessageStatusStopped {
+		t.Fatalf("expected stopped status on preserved assistant message, got %s", gotMsg.Status)
+	}
+	gotApp1, err := env.store.GetToolApprovalByID(context.Background(), owner.ID, app1ID)
+	if err != nil || gotApp1.Status != protocol.ToolApprovalSucceeded {
+		t.Fatalf("P1-3: expected succeeded approval preserved, got app=%+v err=%v", gotApp1, err)
+	}
+
+	// 2. Turn 2 -> pending approval -> RetryMessage -> must cancel pending approval and broadcast approval.updated!
+	sub, err := env.bus.Subscribe(context.Background(), realtime.UserEventsChannel(owner.ID))
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	defer sub.Close()
+
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{Content: "发第二封邮件"})
+	send2 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+	evts2 := readRunSSEEvents(t, env.server.URL, token, send2.RunID)
+	var app2ID string
+	for _, ev := range evts2 {
+		if ev.Event == protocol.SSEEventApprovalRequired {
+			b, _ := json.Marshal(ev.Data)
+			var p protocol.SSEApprovalRequiredPayload
+			_ = json.Unmarshal(b, &p)
+			if p.Approval != nil {
+				app2ID = p.Approval.ID
+			}
+		}
+	}
+	if app2ID == "" {
+		t.Fatal("expected approval #2")
+	}
+
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages/"+send2.UserMessage.ID+"/retry", token, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("retry status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	retryResp := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+	_ = readRunSSEEvents(t, env.server.URL, token, retryResp.RunID)
+
+	gotApp2, err := env.store.GetToolApprovalByID(context.Background(), owner.ID, app2ID)
+	if err != nil || gotApp2.Status != protocol.ToolApprovalCanceled {
+		t.Fatalf("P1-3: expected RetryMessage to cancel pending approval #2, got %+v err=%v", gotApp2, err)
+	}
+	sawCancelBroadcast := false
+	drainDeadline := time.After(300 * time.Millisecond)
+drainLoop:
+	for !sawCancelBroadcast {
+		select {
+		case msg := <-sub.Messages():
+			var envEvt protocol.UserEventEnvelope
+			if json.Unmarshal(msg, &envEvt) == nil && envEvt.Event == protocol.UserEventApprovalUpdated {
+				b, _ := json.Marshal(envEvt.Data)
+				var d protocol.ApprovalUpdatedEventData
+				if json.Unmarshal(b, &d) == nil && d.Approval.ID == app2ID && d.Approval.Status == protocol.ToolApprovalCanceled {
+					sawCancelBroadcast = true
+				}
+			}
+		case <-drainDeadline:
+			break drainLoop
+		}
+	}
+	if !sawCancelBroadcast {
+		t.Fatal("P1-3: expected UserEventApprovalUpdated(canceled) broadcast on RetryMessage")
+	}
+	// Approving the superseded/canceled approval must now fail with 409!
+	resp, _ = env.doJSON(t, http.MethodPost, "/v1/approvals/"+app2ID+"/approve", token, nil)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 approving canceled card after retry, got %d", resp.StatusCode)
+	}
+}
+
+func TestV22_R1Fix_P1_7_ApprovalErrorMessageBounded(t *testing.T) {
+	hugeErr := "ERROR:\x00\x1b[31m\n" + strings.Repeat("超长上游报错详情", 400)
+	mockFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/oauth/google/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "refresh_token": "ref", "expires_in": 3600})
+		case r.URL.Path == "/oauth/google/userinfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": "owner@example.com"})
+		case r.Method == http.MethodPost && r.URL.Path == "/gmail/v1/users/me/messages/send":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(hugeErr))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockFail.Close()
+
+	up := newV22MockUpstream(t)
+	up.endpoints.GoogleAuthURL = mockFail.URL + "/oauth/google/auth"
+	up.endpoints.GoogleTokenURL = mockFail.URL + "/oauth/google/token"
+	up.endpoints.GoogleUserInfoURL = mockFail.URL + "/oauth/google/userinfo"
+	up.endpoints.GoogleGmailBaseURL = mockFail.URL + "/gmail/v1"
+
+	fp := llm.NewFakeProvider()
+	env, token, bot := newV22TestEnv(t, fp, up, nil)
+
+	_, _ = env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
+		ClientID: "g-id", ClientSecret: "g-sec", IsEnabled: true,
+	})
+	_, raw := env.doJSON(t, http.MethodPost, "/v1/connections/oauth/google_gmail/start", token, nil)
+	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
+	cb, _ := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c1&state=" + url.QueryEscape(u.Query().Get("state")))
+	cb.Body.Close()
+
+	fp.Handler = func(_ context.Context, _ llm.StreamRequest, callIdx int) llm.FakeStreamStep {
+		if callIdx == 0 {
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "tc_huge_err",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"x@example.com","subject":"Fail","body":"hi"}`),
+				}},
+			}
+		}
+		return llm.FakeStreamStep{Chunks: []string{"发送失败了"}}
+	}
+
+	_, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{Content: "发一封会失败的邮件"})
+	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
+	var appID string
+	for _, ev := range evts1 {
+		if ev.Event == protocol.SSEEventApprovalRequired {
+			b, _ := json.Marshal(ev.Data)
+			var p protocol.SSEApprovalRequiredPayload
+			_ = json.Unmarshal(b, &p)
+			if p.Approval != nil {
+				appID = p.Approval.ID
+			}
+		}
+	}
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/approvals/"+appID+"/approve", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	dec := decodeEnvelope[protocol.ApprovalDecisionResponse](t, raw).Data
+	if dec.RunID != "" {
+		_ = readRunSSEEvents(t, env.server.URL, token, dec.RunID)
+	}
+	if dec.Approval.Status != protocol.ToolApprovalFailed {
+		t.Fatalf("expected failed approval, got %+v", dec.Approval)
+	}
+	if len([]rune(dec.Approval.ErrorMessage)) > 512 {
+		t.Fatalf("P1-7: expected ErrorMessage <= 512 runes, got %d", len([]rune(dec.Approval.ErrorMessage)))
+	}
+	for _, r := range dec.Approval.ErrorMessage {
+		if r < 0x20 || r == 0x7f {
+			t.Fatalf("P1-7: control char %q found in ErrorMessage", r)
+		}
+	}
+}

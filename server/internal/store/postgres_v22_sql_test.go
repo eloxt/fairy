@@ -47,6 +47,28 @@ func TestPostgresV22_ApprovalCASAndLockingSQLInvariants(t *testing.T) {
 	if !strings.Contains(expireBody, "ORDER BY id ASC") || !strings.Contains(expireBody, "FOR UPDATE SKIP LOCKED") {
 		t.Fatalf("ExpirePendingToolApprovals must include ORDER BY id ASC and FOR UPDATE SKIP LOCKED:\n%s", expireBody)
 	}
+
+	// P0-2: FailStaleExecutingToolApprovals must lock stale executing rows with ORDER BY id ASC and FOR UPDATE SKIP LOCKED.
+	staleBody := extractFunc("func (s *PostgresStore) FailStaleExecutingToolApprovals(")
+	if !strings.Contains(staleBody, "status = 'executing'") || !strings.Contains(staleBody, "ORDER BY id ASC") || !strings.Contains(staleBody, "FOR UPDATE SKIP LOCKED") {
+		t.Fatalf("FailStaleExecutingToolApprovals must enforce status='executing', ORDER BY id ASC, FOR UPDATE SKIP LOCKED:\n%s", staleBody)
+	}
+
+	// P1-3 / P2-2: CancelPendingToolApprovalsByMessage and CancelPendingToolApprovalsBySourceKey must lock with ORDER BY id ASC FOR UPDATE.
+	cancelMsgBody := extractFunc("func (s *PostgresStore) CancelPendingToolApprovalsByMessage(")
+	if !strings.Contains(cancelMsgBody, "ORDER BY id ASC") || !strings.Contains(cancelMsgBody, "FOR UPDATE") {
+		t.Fatalf("CancelPendingToolApprovalsByMessage must lock with ORDER BY id ASC FOR UPDATE:\n%s", cancelMsgBody)
+	}
+	cancelSrcBody := extractFunc("func (s *PostgresStore) CancelPendingToolApprovalsBySourceKey(")
+	if !strings.Contains(cancelSrcBody, "ORDER BY id ASC") || !strings.Contains(cancelSrcBody, "FOR UPDATE") {
+		t.Fatalf("CancelPendingToolApprovalsBySourceKey must lock with ORDER BY id ASC FOR UPDATE:\n%s", cancelSrcBody)
+	}
+
+	// P2-2: DeleteUserOAuthConnection must cascade-delete bot_connector_overrides.
+	delOAuthBody := extractFunc("func (s *PostgresStore) DeleteUserOAuthConnection(")
+	if !strings.Contains(delOAuthBody, "DELETE FROM bot_connector_overrides") {
+		t.Fatalf("DeleteUserOAuthConnection must cascade-delete bot_connector_overrides:\n%s", delOAuthBody)
+	}
 }
 
 func TestMemoryStore_CompleteToolApprovalRequiresExecutingStatus(t *testing.T) {
@@ -89,5 +111,46 @@ func TestMemoryStore_CompleteToolApprovalRequiresExecutingStatus(t *testing.T) {
 	// Second completion on terminal row must be rejected.
 	if _, err := st.CompleteToolApproval(ctx, "u1", created.ID, protocol.ToolApprovalFailed, "", "boom", now.Add(2*time.Second)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound completing terminal approval, got %v", err)
+	}
+}
+
+func TestMemoryStore_GetToolApprovalByID_AllStatuses(t *testing.T) {
+	st := NewMemoryStore()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	statuses := []protocol.ToolApprovalStatus{
+		protocol.ToolApprovalPending,
+		protocol.ToolApprovalExecuting,
+		protocol.ToolApprovalSucceeded,
+		protocol.ToolApprovalFailed,
+		protocol.ToolApprovalCanceled,
+		protocol.ToolApprovalExpired,
+	}
+	for _, status := range statuses {
+		created, err := st.CreateToolApproval(ctx, ToolApproval{
+			UserID:     "u1",
+			BotID:      "b1",
+			MessageID:  "m1",
+			SourceKey:  "oauth:google_gmail",
+			ToolCallID: "tc-" + string(status),
+			ToolName:   "gmail_send_message",
+			HumanTitle: "发送邮件",
+			Status:     status,
+			ExpiresAt:  now.Add(10 * time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("CreateToolApproval(%s): %v", status, err)
+		}
+		got, err := st.GetToolApprovalByID(ctx, "u1", created.ID)
+		if err != nil {
+			t.Fatalf("GetToolApprovalByID(%s) failed: %v", status, err)
+		}
+		if got.Status != status || got.ID != created.ID {
+			t.Fatalf("GetToolApprovalByID(%s) mismatch: got %+v", status, got)
+		}
+		if _, err := st.GetToolApprovalByID(ctx, "other-user", created.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for wrong user on %s, got %v", status, err)
+		}
 	}
 }

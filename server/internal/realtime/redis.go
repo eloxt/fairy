@@ -183,6 +183,14 @@ func (c *RedisStateCache) ReleaseBotRunLock(ctx context.Context, botID, runID st
 	return releaseLockScript.Run(ctx, c.client, []string{botLockKey(botID)}, runID).Err()
 }
 
+func (c *RedisStateCache) AcquireLock(ctx context.Context, key, token string, ttl time.Duration) (bool, error) {
+	return c.client.SetNX(ctx, key, token, ttl).Result()
+}
+
+func (c *RedisStateCache) ReleaseLock(ctx context.Context, key, token string) error {
+	return releaseLockScript.Run(ctx, c.client, []string{key}, token).Err()
+}
+
 var rateLimitScript = redis.NewScript(`
 local current = redis.call("INCR", KEYS[1])
 if current == 1 then

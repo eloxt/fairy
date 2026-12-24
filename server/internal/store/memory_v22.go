@@ -254,6 +254,12 @@ func (m *MemoryStore) DeleteUserOAuthConnection(_ context.Context, userID string
 		return ErrNotFound
 	}
 	delete(m.state.userOAuthConns, key)
+	sourceKey := connectorKey.SourceKey()
+	for ovKey, ov := range m.state.botConnectorOverride {
+		if ov.UserID == userID && ov.SourceKey == sourceKey {
+			delete(m.state.botConnectorOverride, ovKey)
+		}
+	}
 	return nil
 }
 
@@ -449,7 +455,7 @@ func (m *MemoryStore) GetToolApprovalByID(_ context.Context, userID, approvalID 
 	unlock := m.lock()
 	defer unlock()
 	a, ok := m.state.toolApprovals[strings.TrimSpace(approvalID)]
-	if !ok || a.UserID != userID || a.Status != protocol.ToolApprovalExecuting {
+	if !ok || a.UserID != userID {
 		return ToolApproval{}, ErrNotFound
 	}
 	return cloneToolApproval(a), nil
@@ -624,6 +630,103 @@ func (m *MemoryStore) ExpirePendingToolApprovals(_ context.Context, now time.Tim
 	out := make([]ToolApproval, 0, len(due))
 	for _, a := range due {
 		a.Status = protocol.ToolApprovalExpired
+		a.UpdatedAt = now
+		m.state.toolApprovals[a.ID] = a
+		out = append(out, cloneToolApproval(a))
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) FailStaleExecutingToolApprovals(_ context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ToolApproval, error) {
+	unlock := m.lock()
+	defer unlock()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	staleBefore = staleBefore.UTC()
+	if limit <= 0 {
+		limit = 100
+	}
+	due := make([]ToolApproval, 0)
+	for _, a := range m.state.toolApprovals {
+		if a.Status == protocol.ToolApprovalExecuting && !a.UpdatedAt.After(staleBefore) {
+			due = append(due, a)
+		}
+	}
+	sort.Slice(due, func(i, j int) bool {
+		return due[i].ID < due[j].ID
+	})
+	if len(due) > limit {
+		due = due[:limit]
+	}
+	out := make([]ToolApproval, 0, len(due))
+	for _, a := range due {
+		a.Status = protocol.ToolApprovalFailed
+		a.ErrorMessage = errMsg
+		a.UpdatedAt = now
+		m.state.toolApprovals[a.ID] = a
+		out = append(out, cloneToolApproval(a))
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) CancelPendingToolApprovalsByMessage(_ context.Context, userID, botID, messageID string, now time.Time) ([]ToolApproval, error) {
+	unlock := m.lock()
+	defer unlock()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	due := make([]ToolApproval, 0)
+	for _, a := range m.state.toolApprovals {
+		if a.UserID == userID && a.BotID == botID && a.MessageID == messageID && a.Status == protocol.ToolApprovalPending {
+			due = append(due, a)
+		}
+	}
+	sort.Slice(due, func(i, j int) bool {
+		return due[i].ID < due[j].ID
+	})
+	out := make([]ToolApproval, 0, len(due))
+	for _, a := range due {
+		a.Status = protocol.ToolApprovalCanceled
+		t := now
+		a.DecidedAt = &t
+		a.UpdatedAt = now
+		m.state.toolApprovals[a.ID] = a
+		out = append(out, cloneToolApproval(a))
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) CancelPendingToolApprovalsBySourceKey(_ context.Context, userID *string, sourceKey string, now time.Time) ([]ToolApproval, error) {
+	unlock := m.lock()
+	defer unlock()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	due := make([]ToolApproval, 0)
+	for _, a := range m.state.toolApprovals {
+		if a.SourceKey != sourceKey || a.Status != protocol.ToolApprovalPending {
+			continue
+		}
+		if userID != nil && a.UserID != *userID {
+			continue
+		}
+		due = append(due, a)
+	}
+	sort.Slice(due, func(i, j int) bool {
+		return due[i].ID < due[j].ID
+	})
+	out := make([]ToolApproval, 0, len(due))
+	for _, a := range due {
+		a.Status = protocol.ToolApprovalCanceled
+		t := now
+		a.DecidedAt = &t
 		a.UpdatedAt = now
 		m.state.toolApprovals[a.ID] = a
 		out = append(out, cloneToolApproval(a))

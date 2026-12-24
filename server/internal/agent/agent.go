@@ -363,7 +363,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			start := time.Now()
 			toolCtx, cancelTool := context.WithTimeout(ctx, toolTimeout)
-			providerName, res, execErr := e.registry.Execute(toolCtx, execCtx, tc)
+			_, res, execErr := e.registry.Execute(toolCtx, execCtx, tc)
 			cancelTool()
 			durMs := time.Since(start).Milliseconds()
 
@@ -388,7 +388,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolName:   tc.Name,
 				Succeeded:  !res.IsError && execErr == nil,
 				Summary:    res.Summary,
-				Output:     map[string]any{"provider": providerName, "content": res.Content},
 				DurationMs: durMs,
 			})
 

@@ -211,3 +211,68 @@ func TestReadLimitedBody_EnforcesLimit(t *testing.T) {
 		t.Fatalf("expected ErrResponseTooLarge, got %v", err)
 	}
 }
+
+func TestP0_3_DisableProxyIgnoresEnvAndZonedIPv4MappedIPv6Blocked(t *testing.T) {
+	// 1. DisableProxy: true must ignore HTTP_PROXY/HTTPS_PROXY and never hit proxy.
+	var proxyHit atomic.Int32
+	fakeProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fakeProxy.Close()
+
+	t.Setenv("HTTP_PROXY", fakeProxy.URL)
+	t.Setenv("HTTPS_PROXY", fakeProxy.URL)
+	t.Setenv("NO_PROXY", "")
+
+	client := NewSafeHTTPClient(Options{
+		AllowPrivate: false,
+		DisableProxy: true,
+		Resolver: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		},
+	})
+	if tr, ok := client.Transport.(*http.Transport); ok && tr.Proxy != nil {
+		t.Fatalf("expected http.Transport.Proxy == nil when DisableProxy=true")
+	}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://user-mcp.example.com/mcp", nil)
+	_, err := client.Do(req)
+	if err == nil || !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected ErrSSRFBlocked with DisableProxy=true, got %v", err)
+	}
+	if proxyHit.Load() != 0 {
+		t.Fatalf("proxy must never be contacted when DisableProxy=true, hits=%d", proxyHit.Load())
+	}
+
+	// 2. Zoned IPv4-mapped IPv6 addresses (both private and public) must be rejected before Unmap().
+	for _, zoned := range []string{"::ffff:127.0.0.1%eth0", "::ffff:8.8.8.8%eth0", "fe80::1%lo0"} {
+		if _, err := ResolveAndCheckHost(context.Background(), zoned, Options{}); err == nil || !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("expected ResolveAndCheckHost(%q) to block zoned IP, got %v", zoned, err)
+		}
+	}
+	// Also test resolver returning a zoned IPv4-mapped IPv6 address for a hostname.
+	zonedResolver := func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("::ffff:8.8.8.8%eth0")}, nil
+	}
+	if _, err := ResolveAndCheckHost(context.Background(), "sneaky.example.com", Options{Resolver: zonedResolver}); err == nil || !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected resolved zoned IPv4-mapped IPv6 to be blocked, got %v", err)
+	}
+}
+
+func TestP2_1_RejectNonCanonicalIPv4Hostnames(t *testing.T) {
+	nonCanonical := []string{
+		"https://2130706433/mcp",
+		"https://0x7f000001/mcp",
+		"https://0x7f.0.0.1/mcp",
+		"https://127.1/mcp",
+		"https://127.0.1/mcp",
+		"https://0177.0.0.1/mcp",
+		"https://017700000001/mcp",
+		"https://10.1/mcp",
+	}
+	for _, raw := range nonCanonical {
+		if _, err := ValidateURL(raw, Options{}); err == nil || !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("expected ValidateURL(%q) to reject non-canonical IPv4 with ErrSSRFBlocked, got %v", raw, err)
+		}
+	}
+}

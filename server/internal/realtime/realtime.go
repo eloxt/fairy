@@ -63,6 +63,10 @@ type StateCache interface {
 	RenewBotRunLock(ctx context.Context, botID, runID string, ttl time.Duration) (bool, error)
 	ReleaseBotRunLock(ctx context.Context, botID, runID string) error
 
+	// Generic distributed lease lock (e.g. OAuth token refresh serialization).
+	AcquireLock(ctx context.Context, key, token string, ttl time.Duration) (bool, error)
+	ReleaseLock(ctx context.Context, key, token string) error
+
 	// Cross-instance run state and event replay cache.
 	SetRunMeta(ctx context.Context, meta RunMeta, ttl time.Duration) error
 	GetRunMeta(ctx context.Context, runID string) (*RunMeta, bool, error)
