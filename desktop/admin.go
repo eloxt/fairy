@@ -133,6 +133,7 @@ func renderAdminViewBody(sh *ShellUI) {
 func refreshAdminAndUserModels(ctx context.Context, sh *ShellUI) {
 	_ = sh.App.LoadAdminAll(ctx)
 	userModels, err := sh.App.Client.ListModels(ctx)
+	var syncedModels []protocol.ModelDTO
 	sh.App.RunOnUI(func() {
 		var enabledFromAdmin []protocol.ModelDTO
 		for _, m := range sh.App.AdminModels.Peek() {
@@ -142,10 +143,13 @@ func refreshAdminAndUserModels(ctx context.Context, sh *ShellUI) {
 		}
 		if err == nil && (len(userModels) > 0 || len(enabledFromAdmin) == 0) {
 			sh.App.Models.Set(userModels)
+			syncedModels = userModels
 			return
 		}
 		sh.App.Models.Set(enabledFromAdmin)
+		syncedModels = enabledFromAdmin
 	})
+	sh.App.SyncActiveModelVisionFromModels(syncedModels)
 }
 
 func providerIndexFromModelProvider(p protocol.ModelProvider) int {
@@ -197,6 +201,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 	pCWUSD := ui.NewSignal("0.00")
 	supportsTools := ui.NewSignal(true)
 	supportsCaching := ui.NewSignal(true)
+	supportsVision := ui.NewSignal(false)
 	activateOnSave := ui.NewSignal(true)
 
 	discoveredModels := ui.NewSignalFunc([]protocol.DiscoveredModelDTO(nil), nil)
@@ -261,6 +266,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		pCWUSD.Set("0.00")
 		supportsTools.Set(true)
 		supportsCaching.Set(true)
+		supportsVision.Set(false)
 		activateOnSave.Set(countSavedChatModels() == 0)
 
 		discoveredModels.Set(nil)
@@ -317,6 +323,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		pCWUSD.Set(formatUSDPerMillionInput(match.PriceCacheWriteMicros))
 		supportsTools.Set(match.SupportsTools)
 		supportsCaching.Set(match.SupportsCaching)
+		supportsVision.Set(match.SupportsVision)
 	}
 
 	triggerCatalogLookup := func(prov protocol.ModelProvider, rawModelID string) {
@@ -503,6 +510,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		pCWUSD.Set(formatUSDPerMillionInput(m.PriceCacheWriteMicros))
 		supportsTools.Set(m.SupportsTools)
 		supportsCaching.Set(m.SupportsCaching)
+		supportsVision.Set(m.SupportsVision)
 		activateOnSave.Set(m.IsEnabled)
 		lookupMatched.Set(true) // Show compact existing-parameter summary; admin can expand manual tuning if needed
 		tuningExpanded.Set(false)
@@ -962,6 +970,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 										if m.ContextWindow > 0 {
 											metaParts = append(metaParts, "上下文 "+formatContextTokens(m.ContextWindow))
 										}
+										if m.SupportsVision {
+											metaParts = append(metaParts, "支持看图")
+										}
 										metaParts = append(metaParts, fmt.Sprintf("输入 %s / 输出 %s per 1M",
 											formatUSDMicros(m.PriceInputMicros),
 											formatUSDMicros(m.PriceOutputMicros),
@@ -1328,8 +1339,12 @@ func renderAdminModelsTab(sh *ShellUI) {
 							if supportsTools.Get() {
 								toolTxt = "支持工具调用"
 							}
+							visionTxt := "不支持看图"
+							if supportsVision.Get() {
+								visionTxt = "支持看图"
+							}
 							return fmt.Sprintf(
-								"上下文 %s · 最大输出 %s · 输入 $%s / 输出 $%s / 缓存读 $%s / 缓存写 $%s (per 1M) · %s",
+								"上下文 %s · 最大输出 %s · 输入 $%s / 输出 $%s / 缓存读 $%s / 缓存写 $%s (per 1M) · %s · %s",
 								formatContextTokens(cwVal),
 								formatContextTokens(moVal),
 								strings.TrimSpace(pInUSD.Get()),
@@ -1337,6 +1352,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 								strings.TrimSpace(pCRUSD.Get()),
 								strings.TrimSpace(pCWUSD.Get()),
 								toolTxt,
+								visionTxt,
 							)
 						}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.5), tnumAttr())
 					})
@@ -1404,6 +1420,10 @@ func renderAdminModelsTab(sh *ShellUI) {
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 							ui.Text("支持工具调用").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
 							ui.Switch(supportsTools, "").Label("支持工具调用")
+						})
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+							ui.Text("支持图片输入").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
+							ui.Switch(supportsVision, "").Label("支持图片输入")
 						})
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 							ui.Text("支持提示词缓存").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
@@ -1512,6 +1532,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				wantActive := activateOnSave.Peek()
 				tools := supportsTools.Peek()
 				caching := supportsCaching.Peek()
+				vision := supportsVision.Peek()
 
 				if mode == "edit" {
 					mid := editingID.Peek()
@@ -1523,6 +1544,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 						APIKeyRef:             &trimmedKeyRef,
 						SupportsTools:         &tools,
 						SupportsCaching:       &caching,
+						SupportsVision:        &vision,
 						ContextWindow:         &cw,
 						MaxOutputTokens:       &mo,
 						PriceInputMicros:      &inM,
@@ -1574,6 +1596,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					DisplayName:           dn,
 					SupportsTools:         tools,
 					SupportsCaching:       caching,
+					SupportsVision:        vision,
 					ContextWindow:         cw,
 					MaxOutputTokens:       mo,
 					PriceInputMicros:      inM,

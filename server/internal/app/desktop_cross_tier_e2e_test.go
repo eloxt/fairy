@@ -785,3 +785,229 @@ func TestCrossTier_V47AvatarSSEChangePasswordLogoutAllAndDefaultFairy(t *testing
 		t.Fatalf("expected devA2 session revoked after devA.Logout(allDevices=true)")
 	}
 }
+
+// TestCrossTierV21_MultimodalAttachmentsE2E exercises the complete V2.1 Stage 1 contract
+// end-to-end between desktop/model (Client + AppState + LocalStore) and the real Go server:
+// 1. Desktop uploads PNG image + Markdown doc -> pure-attachment send (content == "") -> LLM completes
+// 2. Thumbnail & original content fetch with ETag / If-None-Match 304 caching
+// 3. Admin switches active model to non-vision (SupportsVision=false) -> desktop detects capability & blocks image send pre-flight
+// 4. Failed send retry reuses bound attachments without re-uploading
+// 5. Restart / second client recovery restores message attachments from SQLite & server
+// 6. DeleteBot cascades cleanup of attachments & local caches
+func TestCrossTierV21_MultimodalAttachmentsE2E(t *testing.T) {
+	fp := llm.NewFakeProvider(
+		// Turn 1: pure-attachment send (image + markdown doc) succeeds
+		llm.FakeStreamStep{
+			Chunks: []string{"收到图片与文档摘要。"},
+			Usage:  llm.TokenUsage{InputTokens: 64, OutputTokens: 16},
+		},
+		// Turn 2: initial send with doc fails so we can verify RetryUserMessage reuses bound attachments
+		llm.FakeStreamStep{Err: errors.New("upstream 503 for retry test")},
+		// Turn 3: retry succeeds
+		llm.FakeStreamStep{
+			Chunks: []string{"重试后成功读取文档。"},
+			Usage:  llm.TokenUsage{InputTokens: 48, OutputTokens: 12},
+		},
+	)
+	env, _, _, _ := newPhase2TestEnv(t, fp, nil)
+	ctx := context.Background()
+
+	// Build a valid 24x24 PNG image
+	img := image.NewRGBA(image.Rect(0, 0, 24, 24))
+	for y := 0; y < 24; y++ {
+		for x := 0; x < 24; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 42, G: 157, B: 143, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	pngBytes := pngBuf.Bytes()
+	docBytes := []byte("# Fairy V2.1 Spec\nKey insight: multimodal attachments work end-to-end.\n")
+
+	// Owner logs in and enables vision on the active chat model
+	owner := newDesktopStateForServer(t, env.server.URL, "desktop-v21-owner")
+	owner.SetAttachmentCacheDir(filepath.Join(t.TempDir(), "att-cache"))
+	if err := owner.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if err := owner.LoadAdminAll(ctx); err != nil {
+		t.Fatalf("owner.LoadAdminAll: %v", err)
+	}
+	var activeModelID string
+	for _, m := range owner.AdminModels.Peek() {
+		if m.Provider != protocol.ProviderEmbedding && m.IsEnabled {
+			activeModelID = m.ID
+			break
+		}
+	}
+	if activeModelID == "" {
+		t.Fatalf("expected active chat model in test env")
+	}
+	visionTrue := true
+	if _, err := owner.Client.AdminUpdateModel(ctx, activeModelID, protocol.UpdateModelRequest{SupportsVision: &visionTrue}); err != nil {
+		t.Fatalf("enable SupportsVision: %v", err)
+	}
+	supported, err := owner.RefreshActiveModelVision(ctx)
+	if err != nil || !supported {
+		t.Fatalf("expected RefreshActiveModelVision=true after admin update, got supported=%v err=%v", supported, err)
+	}
+
+	// Create a dedicated bot so we can test DeleteBot cascade at the end
+	bot, err := owner.CreateBot(ctx, protocol.CreateBotRequest{Name: "Multimodal Bot"})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot: %v", err)
+	}
+
+	// 1. Upload PNG image + Markdown doc & send pure-attachment message (content == "")
+	if _, err := owner.EnqueueDraftAttachmentBytes(ctx, bot.ID, "diagram.png", pngBytes); err != nil {
+		t.Fatalf("enqueue image: %v", err)
+	}
+	if _, err := owner.EnqueueDraftAttachmentBytes(ctx, bot.ID, "notes.md", docBytes); err != nil {
+		t.Fatalf("enqueue doc: %v", err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		drafts := owner.DraftAttachmentsForBot(bot.ID)
+		if len(drafts) == 2 && !model.DraftHasUploading(drafts) && !model.DraftHasFailed(drafts) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	readyDrafts := owner.DraftAttachmentsForBot(bot.ID)
+	if len(readyDrafts) != 2 || readyDrafts[0].Status != model.DraftAttachmentReady || readyDrafts[1].Status != model.DraftAttachmentReady {
+		t.Fatalf("expected both draft attachments ready, got %+v", readyDrafts)
+	}
+	imgAtt := *readyDrafts[0].DTO
+	docAtt := *readyDrafts[1].DTO
+
+	sendResp, err := owner.SendComposerMessage(ctx, bot.ID, "", nil)
+	if err != nil {
+		t.Fatalf("pure-attachment SendComposerMessage: %v", err)
+	}
+	if len(sendResp.UserMessage.Attachments) != 2 {
+		t.Fatalf("expected 2 attachments bound to user message, got %d", len(sendResp.UserMessage.Attachments))
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if owner.ActiveRunForBot(bot.ID) == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 2. Verify thumbnail + ETag 304 & original content fetch
+	thumbData, ct, etag, notMod, err := owner.Client.GetAttachmentThumbnail(ctx, imgAtt.ID, "")
+	if err != nil || notMod || len(thumbData) == 0 || etag == "" || !strings.HasPrefix(ct, "image/") {
+		t.Fatalf("GetAttachmentThumbnail failed: len=%d ct=%q etag=%q notMod=%v err=%v", len(thumbData), ct, etag, notMod, err)
+	}
+	_, _, _, notMod304, err := owner.Client.GetAttachmentThumbnail(ctx, imgAtt.ID, etag)
+	if err != nil || !notMod304 {
+		t.Fatalf("expected 304 Not Modified on matching thumbnail ETag %q, got notMod=%v err=%v", etag, notMod304, err)
+	}
+	origDoc, _, _, _, err := owner.Client.GetAttachmentContent(ctx, docAtt.ID, "")
+	if err != nil || !bytes.Equal(origDoc, docBytes) {
+		t.Fatalf("GetAttachmentContent mismatch: len=%d err=%v", len(origDoc), err)
+	}
+
+	// Hydrate thumbnail into AppState + SQLite
+	owner.EnsureThumbnailLoaded(bot.ID, imgAtt)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := owner.GetCachedThumbnail(imgAtt.ID); ok {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, ok := owner.GetCachedThumbnail(imgAtt.ID); !ok {
+		t.Fatalf("expected thumbnail hydrated into AppState cache")
+	}
+
+	// 3. Switch active model to non-vision -> desktop detects & blocks image send pre-flight
+	visionFalse := false
+	if _, err := owner.Client.AdminUpdateModel(ctx, activeModelID, protocol.UpdateModelRequest{SupportsVision: &visionFalse}); err != nil {
+		t.Fatalf("disable SupportsVision: %v", err)
+	}
+	supported, err = owner.RefreshActiveModelVision(ctx)
+	if err != nil || supported {
+		t.Fatalf("expected RefreshActiveModelVision=false after disabling vision, got supported=%v err=%v", supported, err)
+	}
+	if _, err := owner.EnqueueDraftAttachmentBytes(ctx, bot.ID, "blocked.png", pngBytes); err == nil || !strings.Contains(err.Error(), protocol.VisionUnsupportedMessage) {
+		t.Fatalf("expected non-vision model to reject image enqueue with %q, got %v", protocol.VisionUnsupportedMessage, err)
+	}
+
+	// 4. Document attachment send fails upstream -> RetryUserMessage reuses bound attachment without re-upload!
+	if _, err := owner.EnqueueDraftAttachmentBytes(ctx, bot.ID, "retry.md", docBytes); err != nil {
+		t.Fatalf("enqueue retry doc: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		d := owner.DraftAttachmentsForBot(bot.ID)
+		if len(d) == 1 && d[0].Status == model.DraftAttachmentReady {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	failSend, err := owner.SendComposerMessage(ctx, bot.ID, "Please analyze retry.md", nil)
+	if err != nil {
+		t.Fatalf("SendComposerMessage for retry test: %v", err)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if owner.ActiveRunForBot(bot.ID) == nil && owner.RetryableMsgIDs.Peek()[failSend.UserMessage.ID] {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !owner.RetryableMsgIDs.Peek()[failSend.UserMessage.ID] {
+		t.Fatalf("expected failed user message with attachment to be retryable")
+	}
+	retryResp, err := owner.RetryUserMessage(ctx, bot.ID, failSend.UserMessage)
+	if err != nil {
+		t.Fatalf("RetryUserMessage with attachment: %v", err)
+	}
+	if retryResp.UserMessage.ID != failSend.UserMessage.ID || len(retryResp.UserMessage.Attachments) != 1 {
+		t.Fatalf("expected retry to reuse user message & bound attachment, got %+v", retryResp.UserMessage)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if owner.ActiveRunForBot(bot.ID) == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 5. Second client / restart restore sees persisted message attachments cleanly
+	secondClient := newDesktopStateForServer(t, env.server.URL, "desktop-v21-second")
+	if err := secondClient.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("secondClient.Login: %v", err)
+	}
+	if err := secondClient.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("secondClient.SelectBot: %v", err)
+	}
+	var foundRestored bool
+	for _, m := range secondClient.Messages.Peek() {
+		if m.ID == sendResp.UserMessage.ID && len(m.Attachments) == 2 {
+			foundRestored = true
+			break
+		}
+	}
+	if !foundRestored {
+		t.Fatalf("expected second client to restore message %s with 2 attachments", sendResp.UserMessage.ID)
+	}
+
+	// 6. DeleteBot cascades cleanup on server & local caches
+	if err := owner.DeleteBot(ctx, bot.ID); err != nil {
+		t.Fatalf("owner.DeleteBot: %v", err)
+	}
+	if _, ok := owner.GetCachedThumbnail(imgAtt.ID); ok {
+		t.Fatalf("expected local thumbnail cache cleared after DeleteBot")
+	}
+	if _, _, _, _, err := owner.Client.GetAttachmentContent(ctx, imgAtt.ID, ""); err == nil {
+		t.Fatalf("expected deleted bot's attachment to return 404 from server")
+	}
+}

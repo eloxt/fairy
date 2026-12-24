@@ -102,17 +102,31 @@ type ShellUI struct {
 	// PlatformOS optionally overrides runtime.GOOS ("darwin" / "windows") in tests.
 	PlatformOS string
 
-	// Optional callbacks wired to OS shell (global shortcut, updater & native avatar file picker).
-	OnShortcutChanged func(accelerator string) error
-	OnCheckUpdates    func()
-	OnAutoUpdateSet   func(on bool)
-	PickAvatarFile    func() (string, error)
+	// Optional callbacks wired to OS shell (global shortcut, updater & native file pickers/clipboard).
+	OnShortcutChanged   func(accelerator string) error
+	OnCheckUpdates      func()
+	OnAutoUpdateSet     func(on bool)
+	PickAvatarFile      func() (string, error)
+	PickAttachmentFiles func() ([]string, error)
+	SaveAttachmentFile  func(defaultName string) (string, error)
+	OpenLocalFile       func(path string) error
+	ReadClipboardFiles  func() ([]string, error)
+	ReadClipboardImage  func() []byte
+
+	// V2.1 Main window Lightbox state (standalone windows own their own window-scoped lightboxState).
+	MainLightbox *lightboxState
 
 	// Cached decoded user avatar bitmap keyed by UserAvatarSnapshot.Version.
 	avatarMu        sync.Mutex
 	avatarBitmapVer uint64
 	avatarBitmapLen int
 	avatarBitmap    *ui.Bitmap
+
+	// Cached decoded attachment thumbnail bitmaps with userID isolation.
+	attBmpMu          sync.Mutex
+	attBmpUserID      string
+	attThumbBitmaps   map[string]*ui.Bitmap
+	draftThumbBitmaps map[string]*ui.Bitmap
 }
 
 func NewShellUI(app *model.AppState) *ShellUI {
@@ -146,6 +160,14 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		DeleteBotConfirmOpen:     ui.NewSignal(false),
 		DeleteBotTarget:          ui.NewSignal[*protocol.BotDTO](nil),
 		PickAvatarFile:           defaultPickAvatarFile,
+		PickAttachmentFiles:      defaultPickAttachmentFiles,
+		SaveAttachmentFile:       defaultSaveAttachmentFile,
+		OpenLocalFile:            defaultOpenLocalFile,
+		ReadClipboardFiles:       defaultReadClipboardFiles,
+		ReadClipboardImage:       defaultReadClipboardImage,
+		MainLightbox:             newLightboxState(),
+		attThumbBitmaps:          make(map[string]*ui.Bitmap),
+		draftThumbBitmaps:        make(map[string]*ui.Bitmap),
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
 	if app != nil {

@@ -202,6 +202,7 @@ func main() {
 	resolvedServerURL := model.ResolveServerURL(parseServerFlag(os.Args[1:]), os.Getenv(model.ServerURLEnvVar))
 	appState := model.NewAppState(localStore, nil, secrets)
 	appState.SetServerURL(resolvedServerURL)
+	appState.SetAttachmentCacheDir(filepath.Join(userDataDir, "attachment_cache"))
 	appState.SetDispatch(mygo.RunOnMain)
 	// Hydrate cached user/bots/messages immediately for <200ms cold start
 	appState.HydrateFromCache()

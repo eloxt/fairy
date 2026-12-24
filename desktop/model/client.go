@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -94,6 +95,7 @@ type RunSSEEvent struct {
 // Client handles all Fairy V1 REST + SSE network calls with automatic JWT refresh & rotation.
 type Client struct {
 	httpClient   *http.Client
+	uploadClient *http.Client
 	streamClient *http.Client
 	secrets      SecretStore
 	deviceID     string
@@ -115,11 +117,20 @@ func NewClient(baseURL, deviceID string, secrets SecretStore, httpClient *http.C
 	streamClient := &http.Client{
 		Transport: httpClient.Transport,
 	}
+	uploadTimeout := 90 * time.Second
+	if httpClient.Timeout > uploadTimeout {
+		uploadTimeout = httpClient.Timeout
+	}
+	uploadClient := &http.Client{
+		Transport: httpClient.Transport,
+		Timeout:   uploadTimeout,
+	}
 	if secrets == nil {
 		secrets = NewMemorySecretStore()
 	}
 	return &Client{
 		httpClient:   httpClient,
+		uploadClient: uploadClient,
 		streamClient: streamClient,
 		secrets:      secrets,
 		deviceID:     deviceID,
@@ -413,10 +424,181 @@ func (c *Client) ResetPassword(ctx context.Context, req protocol.ResetPasswordRe
 	return c.doJSON(ctx, http.MethodPost, "/v1/auth/reset-password", req, false, nil)
 }
 
-func (c *Client) Me(ctx context.Context) (protocol.UserDTO, error) {
+func (c *Client) MeFull(ctx context.Context) (protocol.MeResponse, error) {
 	var out protocol.MeResponse
 	err := c.doJSON(ctx, http.MethodGet, "/v1/auth/me", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) Me(ctx context.Context) (protocol.UserDTO, error) {
+	out, err := c.MeFull(ctx)
 	return out.User, err
+}
+
+// --- Attachments (V2.1 Multimodal) ---
+
+func (c *Client) UploadAttachment(ctx context.Context, botID, filename string, data []byte) (protocol.AttachmentDTO, error) {
+	if strings.TrimSpace(filename) == "" {
+		filename = "attachment"
+	}
+	var bodyBuf bytes.Buffer
+	mw := multipart.NewWriter(&bodyBuf)
+	fw, err := mw.CreateFormFile("file", filename)
+	if err != nil {
+		return protocol.AttachmentDTO{}, fmt.Errorf("create multipart file part: %w", err)
+	}
+	if _, err := fw.Write(data); err != nil {
+		return protocol.AttachmentDTO{}, fmt.Errorf("write multipart file part: %w", err)
+	}
+	if err := mw.Close(); err != nil {
+		return protocol.AttachmentDTO{}, fmt.Errorf("close multipart writer: %w", err)
+	}
+	payload := bodyBuf.Bytes()
+	contentType := mw.FormDataContentType()
+	uploadURL := c.BaseURL() + "/v1/bots/" + url.PathEscape(botID) + "/attachments"
+
+	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
+		var tok string
+		var tErr error
+		if forceRefresh {
+			res, rErr := c.Refresh(ctx)
+			if rErr != nil {
+				return nil, nil, rErr
+			}
+			tok = res.AccessToken
+		} else {
+			tok, tErr = c.getAccessToken(ctx)
+			if tErr != nil {
+				return nil, nil, tErr
+			}
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(payload))
+		if reqErr != nil {
+			return nil, nil, reqErr
+		}
+		req.Header.Set("Content-Type", contentType)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, doErr := c.uploadClient.Do(req)
+		if doErr != nil {
+			return nil, nil, doErr
+		}
+		defer resp.Body.Close()
+		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return resp, raw, rErr
+	}
+
+	resp, raw, err := attempt(false)
+	if err != nil {
+		return protocol.AttachmentDTO{}, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && c.HasRefreshToken() {
+		resp2, raw2, err2 := attempt(true)
+		if err2 != nil {
+			return protocol.AttachmentDTO{}, err2
+		}
+		resp, raw = resp2, raw2
+	}
+	if resp.StatusCode >= 400 {
+		apiErr := parseAPIError(resp.StatusCode, raw)
+		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected {
+			c.notifyRevoked(apiErr.Code, apiErr.Message)
+		} else if resp.StatusCode == http.StatusUnauthorized {
+			c.notifyRevoked(protocol.ErrUnauthorized, apiErr.Message)
+		}
+		return protocol.AttachmentDTO{}, apiErr
+	}
+	var env struct {
+		Data protocol.AttachmentDTO `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return protocol.AttachmentDTO{}, fmt.Errorf("decode upload attachment response: %w", err)
+	}
+	return env.Data, nil
+}
+
+func (c *Client) DeleteAttachment(ctx context.Context, attachmentID string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/v1/attachments/"+url.PathEscape(attachmentID), nil, true, nil)
+}
+
+func (c *Client) fetchAttachmentBinary(ctx context.Context, path, ifNoneMatch string, maxBytes int64) (data []byte, contentType string, etag string, notModified bool, err error) {
+	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
+		var tok string
+		var tErr error
+		if forceRefresh {
+			res, rErr := c.Refresh(ctx)
+			if rErr != nil {
+				return nil, nil, rErr
+			}
+			tok = res.AccessToken
+		} else {
+			tok, tErr = c.getAccessToken(ctx)
+			if tErr != nil {
+				return nil, nil, tErr
+			}
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL()+path, nil)
+		if reqErr != nil {
+			return nil, nil, reqErr
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if strings.TrimSpace(ifNoneMatch) != "" {
+			req.Header.Set("If-None-Match", strings.TrimSpace(ifNoneMatch))
+		}
+		resp, doErr := c.uploadClient.Do(req)
+		if doErr != nil {
+			return nil, nil, doErr
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotModified {
+			return resp, nil, nil
+		}
+		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		return resp, raw, rErr
+	}
+
+	resp, raw, err := attempt(false)
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && c.HasRefreshToken() {
+		resp2, raw2, err2 := attempt(true)
+		if err2 != nil {
+			return nil, "", "", false, err2
+		}
+		resp, raw = resp2, raw2
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, resp.Header.Get("Content-Type"), resp.Header.Get("ETag"), true, nil
+	}
+	if resp.StatusCode >= 400 {
+		apiErr := parseAPIError(resp.StatusCode, raw)
+		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected {
+			c.notifyRevoked(apiErr.Code, apiErr.Message)
+		} else if resp.StatusCode == http.StatusUnauthorized {
+			c.notifyRevoked(protocol.ErrUnauthorized, apiErr.Message)
+		}
+		return nil, "", "", false, apiErr
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, "", "", false, &APIError{
+			StatusCode: http.StatusRequestEntityTooLarge,
+			Code:       protocol.ErrValidation,
+			Message:    "附件体积超出允许上限",
+		}
+	}
+	return raw, resp.Header.Get("Content-Type"), resp.Header.Get("ETag"), false, nil
+}
+
+func (c *Client) GetAttachmentContent(ctx context.Context, attachmentID, ifNoneMatch string) (data []byte, contentType string, etag string, notModified bool, err error) {
+	return c.fetchAttachmentBinary(ctx, "/v1/attachments/"+url.PathEscape(attachmentID), ifNoneMatch, int64(protocol.MaxDocumentAttachmentBytes))
+}
+
+func (c *Client) GetAttachmentThumbnail(ctx context.Context, attachmentID, ifNoneMatch string) (data []byte, contentType string, etag string, notModified bool, err error) {
+	return c.fetchAttachmentBinary(ctx, "/v1/attachments/"+url.PathEscape(attachmentID)+"/thumbnail", ifNoneMatch, int64(protocol.MaxAttachmentThumbBytes)*2)
 }
 
 // --- Personal Avatar (PRD v1.8 / V4.7) ---

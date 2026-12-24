@@ -62,9 +62,10 @@ func ResolveServerURL(flagValue, envValue string) string {
 
 // LocalDraft stores an unsent composer draft per (user_id, bot_id).
 type LocalDraft struct {
-	Content          string
-	ReplyToMessageID string
-	UpdatedAt        time.Time
+	Content            string
+	ReplyToMessageID   string
+	PendingAttachments []protocol.AttachmentDTO
+	UpdatedAt          time.Time
 }
 
 const (
@@ -207,6 +208,18 @@ func (s *LocalStore) migrate() error {
 			data BLOB NOT NULL,
 			updated_at INTEGER NOT NULL
 		);`,
+		`CREATE TABLE IF NOT EXISTS cached_attachment_thumbs (
+			user_id TEXT NOT NULL,
+			bot_id TEXT NOT NULL DEFAULT '',
+			attachment_id TEXT NOT NULL,
+			etag TEXT NOT NULL DEFAULT '',
+			data BLOB NOT NULL,
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, attachment_id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_cached_att_thumbs_user_bot ON cached_attachment_thumbs (user_id, bot_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_cached_att_thumbs_lru ON cached_attachment_thumbs (user_id, updated_at ASC);`,
 		`CREATE TABLE IF NOT EXISTS cached_models (
 			model_id TEXT PRIMARY KEY,
 			sort_order INTEGER NOT NULL DEFAULT 0,
@@ -269,6 +282,7 @@ func (s *LocalStore) migrate() error {
 			bot_id TEXT NOT NULL,
 			content TEXT NOT NULL,
 			reply_to_msg_id TEXT NOT NULL DEFAULT '',
+			attachments_json TEXT NOT NULL DEFAULT '',
 			updated_at INTEGER NOT NULL,
 			PRIMARY KEY (user_id, bot_id)
 		);`,
@@ -280,6 +294,42 @@ func (s *LocalStore) migrate() error {
 	}
 	if err := s.ensureCachedBotsAvatarColumns(); err != nil {
 		return err
+	}
+	if err := s.ensureDraftsAttachmentColumn(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *LocalStore) ensureDraftsAttachmentColumn() error {
+	rows, err := s.db.Query(`PRAGMA table_info(drafts)`)
+	if err != nil {
+		return fmt.Errorf("sqlite pragma table_info(drafts): %w", err)
+	}
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("sqlite scan table_info(drafts): %w", scanErr)
+		}
+		if strings.EqualFold(strings.TrimSpace(name), "attachments_json") {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("sqlite table_info(drafts) rows: %w", err)
+	}
+	_ = rows.Close()
+	if !hasCol {
+		if _, err := s.db.Exec(`ALTER TABLE drafts ADD COLUMN attachments_json TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("sqlite add drafts.attachments_json: %w", err)
+		}
 	}
 	return nil
 }
@@ -548,6 +598,70 @@ func (s *LocalStore) DeleteUserAvatar(userID string) error {
 	return err
 }
 
+const maxCachedAttachmentThumbTotalBytes int64 = 100 * 1024 * 1024 // 100 MiB LRU cap per user
+
+func (s *LocalStore) SaveAttachmentThumb(userID, botID, attachmentID, etag string, data []byte) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(attachmentID) == "" || len(data) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC().UnixNano()
+	if _, err := tx.Exec(
+		`INSERT INTO cached_attachment_thumbs(user_id, bot_id, attachment_id, etag, data, size_bytes, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id, attachment_id) DO UPDATE SET bot_id=excluded.bot_id, etag=excluded.etag, data=excluded.data, size_bytes=excluded.size_bytes, updated_at=excluded.updated_at`,
+		userID, strings.TrimSpace(botID), strings.TrimSpace(attachmentID), strings.TrimSpace(etag), data, len(data), now,
+	); err != nil {
+		return err
+	}
+
+	var total int64
+	if err := tx.QueryRow(`SELECT COALESCE(SUM(size_bytes), 0) FROM cached_attachment_thumbs WHERE user_id = ?`, userID).Scan(&total); err == nil && total > maxCachedAttachmentThumbTotalBytes {
+		rows, qErr := tx.Query(`SELECT attachment_id, size_bytes FROM cached_attachment_thumbs WHERE user_id = ? ORDER BY updated_at ASC`, userID)
+		if qErr == nil {
+			var toEvict []string
+			for rows.Next() && total > maxCachedAttachmentThumbTotalBytes {
+				var id string
+				var sz int64
+				if rows.Scan(&id, &sz) == nil {
+					if id == attachmentID {
+						continue
+					}
+					toEvict = append(toEvict, id)
+					total -= sz
+				}
+			}
+			_ = rows.Close()
+			for _, id := range toEvict {
+				_, _ = tx.Exec(`DELETE FROM cached_attachment_thumbs WHERE user_id = ? AND attachment_id = ?`, userID, id)
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *LocalStore) LoadAttachmentThumb(userID, attachmentID string) (etag string, data []byte, err error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(attachmentID) == "" {
+		return "", nil, nil
+	}
+	err = s.db.QueryRow(`SELECT etag, data FROM cached_attachment_thumbs WHERE user_id = ? AND attachment_id = ?`, userID, strings.TrimSpace(attachmentID)).Scan(&etag, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, nil
+	}
+	return etag, data, err
+}
+
+func (s *LocalStore) DeleteAttachmentThumbsForBot(userID, botID string) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(botID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM cached_attachment_thumbs WHERE user_id = ? AND bot_id = ?`, userID, botID)
+	return err
+}
+
 func (s *LocalStore) ReplaceModels(models []protocol.ModelDTO) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -786,6 +900,9 @@ func (s *LocalStore) DeleteBot(userID, botID string) error {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM drafts WHERE user_id = ? AND bot_id = ?`, userID, botID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM cached_attachment_thumbs WHERE user_id = ? AND bot_id = ?`, userID, botID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1056,27 +1173,40 @@ func (s *LocalStore) SetSyncCursor(userID string, seq int64) error {
 }
 
 func (s *LocalStore) SaveDraft(userID, botID string, d LocalDraft) error {
-	if strings.TrimSpace(d.Content) == "" && strings.TrimSpace(d.ReplyToMessageID) == "" {
+	if strings.TrimSpace(d.Content) == "" && strings.TrimSpace(d.ReplyToMessageID) == "" && len(d.PendingAttachments) == 0 {
 		_, err := s.db.Exec(`DELETE FROM drafts WHERE user_id = ? AND bot_id = ?`, userID, botID)
 		return err
 	}
+	var attJSON string
+	if len(d.PendingAttachments) > 0 {
+		if raw, err := json.Marshal(d.PendingAttachments); err == nil {
+			attJSON = string(raw)
+		}
+	}
 	_, err := s.db.Exec(
-		`INSERT INTO drafts(user_id, bot_id, content, reply_to_msg_id, updated_at) VALUES(?, ?, ?, ?, ?)
-		 ON CONFLICT(user_id, bot_id) DO UPDATE SET content=excluded.content, reply_to_msg_id=excluded.reply_to_msg_id, updated_at=excluded.updated_at`,
-		userID, botID, d.Content, d.ReplyToMessageID, time.Now().UTC().Unix(),
+		`INSERT INTO drafts(user_id, bot_id, content, reply_to_msg_id, attachments_json, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id, bot_id) DO UPDATE SET content=excluded.content, reply_to_msg_id=excluded.reply_to_msg_id, attachments_json=excluded.attachments_json, updated_at=excluded.updated_at`,
+		userID, botID, d.Content, d.ReplyToMessageID, attJSON, time.Now().UTC().Unix(),
 	)
 	return err
 }
 
 func (s *LocalStore) LoadDraft(userID, botID string) (LocalDraft, error) {
 	var d LocalDraft
+	var attJSON string
 	var ts int64
-	err := s.db.QueryRow(`SELECT content, reply_to_msg_id, updated_at FROM drafts WHERE user_id = ? AND bot_id = ?`, userID, botID).Scan(&d.Content, &d.ReplyToMessageID, &ts)
+	err := s.db.QueryRow(`SELECT content, reply_to_msg_id, attachments_json, updated_at FROM drafts WHERE user_id = ? AND bot_id = ?`, userID, botID).Scan(&d.Content, &d.ReplyToMessageID, &attJSON, &ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LocalDraft{}, nil
 	}
 	if err != nil {
 		return LocalDraft{}, err
+	}
+	if strings.TrimSpace(attJSON) != "" {
+		var atts []protocol.AttachmentDTO
+		if json.Unmarshal([]byte(attJSON), &atts) == nil {
+			d.PendingAttachments = atts
+		}
 	}
 	d.UpdatedAt = time.Unix(ts, 0).UTC()
 	return d, nil
@@ -1092,7 +1222,7 @@ func (s *LocalStore) ClearUserData(userID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "sync_cursors", "drafts"} {
+	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "sync_cursors", "drafts"} {
 		if _, err := tx.Exec(`DELETE FROM `+tbl+` WHERE user_id = ?`, userID); err != nil {
 			return err
 		}

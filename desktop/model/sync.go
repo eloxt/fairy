@@ -28,6 +28,13 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	sortBotSections(sortedSections)
 
 	prevUserID := s.currentUserID()
+	if prevUserID != "" && prevUserID != boot.User.ID {
+		s.mu.Lock()
+		s.clearAttachmentCachesLocked()
+		s.mu.Unlock()
+		s.removeAttachmentDiskCache(prevUserID, "")
+		s.bumpAttachmentThumbVersion()
+	}
 	s.setCachedUserID(boot.User.ID)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(boot.User)
@@ -68,6 +75,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	s.cachedOfflineMode = false
 	s.mu.Unlock()
 
+	s.SyncActiveModelVisionFromModels(boot.Models)
 	s.dispatch(func() {
 		u := boot.User
 		s.CurrentUser.Set(&u)
@@ -411,10 +419,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 					b.LastMessageSeq = data.Message.Seq
 					at := data.Message.CreatedAt
 					b.LastMessageAt = &at
-					b.LastMessagePreview = data.Message.Content
-					if len(b.LastMessagePreview) > 120 {
-						b.LastMessagePreview = b.LastMessagePreview[:120] + "..."
-					}
+					b.LastMessagePreview = BuildAttachmentPreview(data.Message.Content, data.Message.Attachments)
 					if !s.isBotViewed(data.BotID) && data.Message.Role == protocol.MessageRoleAssistant {
 						b.UnreadCount++
 					}

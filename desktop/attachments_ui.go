@@ -1,0 +1,1099 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+// --- Default OS Dialog / Clipboard / Shell implementations (injectable in ShellUI for headless tests) ---
+
+func defaultPickAttachmentFiles() ([]string, error) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Title:       "添加图片或文档",
+		ButtonLabel: "添加",
+		Multiple:    true,
+		Filters: []mygo.FileFilter{
+			{
+				Name: "支持的文件",
+				Extensions: []string{
+					"png", "jpg", "jpeg", "webp", "gif",
+					"pdf", "docx", "md", "markdown", "txt", "csv", "json", "yaml", "yml", "xml",
+					"go", "py", "ts", "tsx", "js", "jsx", "rs", "java", "c", "h", "cpp", "hpp",
+					"rb", "php", "sh", "sql", "toml", "ini", "log",
+				},
+			},
+			{
+				Name:       "仅图片",
+				Extensions: []string{"png", "jpg", "jpeg", "webp", "gif"},
+				MIMETypes:  []string{"image/png", "image/jpeg", "image/webp", "image/gif"},
+			},
+			{
+				Name:       "所有文件",
+				Extensions: []string{"*"},
+			},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+func defaultSaveAttachmentFile(defaultName string) (string, error) {
+	clean := model.SanitizeAttachmentFilename(defaultName)
+	return mygo.Dialog.Save(mygo.SaveDialogOptions{
+		Title:       "保存附件",
+		ButtonLabel: "保存",
+		DefaultPath: clean,
+	})
+}
+
+func defaultOpenLocalFile(path string) error {
+	return mygo.Shell.OpenPath(path)
+}
+
+func defaultReadClipboardFiles() ([]string, error) {
+	return mygo.Clipboard.ReadFiles()
+}
+
+func defaultReadClipboardImage() []byte {
+	return mygo.Clipboard.ReadImage()
+}
+
+// --- Thumbnail & Draft Bitmap Cache on ShellUI (with strict userID isolation & pixel release) ---
+
+func (sh *ShellUI) clearAttachmentBitmaps() {
+	if sh == nil {
+		return
+	}
+	sh.attBmpMu.Lock()
+	oldThumbs := sh.attThumbBitmaps
+	oldDrafts := sh.draftThumbBitmaps
+	sh.attThumbBitmaps = make(map[string]*ui.Bitmap)
+	sh.draftThumbBitmaps = make(map[string]*ui.Bitmap)
+	sh.attBmpUserID = ""
+	sh.attBmpMu.Unlock()
+
+	for _, bmp := range oldThumbs {
+		if bmp != nil {
+			bmp.ReleasePixels()
+		}
+	}
+	for _, bmp := range oldDrafts {
+		if bmp != nil {
+			bmp.ReleasePixels()
+		}
+	}
+}
+
+func (sh *ShellUI) decodedAttachmentThumbBitmap(att protocol.AttachmentDTO) *ui.Bitmap {
+	if sh == nil || sh.App == nil || att.ID == "" || att.Kind != protocol.AttachmentKindImage {
+		return nil
+	}
+	uid := sh.App.CurrentUserID()
+	if uid == "" {
+		return nil
+	}
+
+	sh.attBmpMu.Lock()
+	if sh.attBmpUserID != "" && sh.attBmpUserID != uid {
+		oldThumbs := sh.attThumbBitmaps
+		oldDrafts := sh.draftThumbBitmaps
+		sh.attThumbBitmaps = make(map[string]*ui.Bitmap)
+		sh.draftThumbBitmaps = make(map[string]*ui.Bitmap)
+		sh.attBmpUserID = uid
+		sh.attBmpMu.Unlock()
+		for _, bmp := range oldThumbs {
+			if bmp != nil {
+				bmp.ReleasePixels()
+			}
+		}
+		for _, bmp := range oldDrafts {
+			if bmp != nil {
+				bmp.ReleasePixels()
+			}
+		}
+	} else {
+		if sh.attThumbBitmaps == nil {
+			sh.attThumbBitmaps = make(map[string]*ui.Bitmap)
+		}
+		sh.attBmpUserID = uid
+		if bmp, ok := sh.attThumbBitmaps[att.ID]; ok && bmp != nil {
+			sh.attBmpMu.Unlock()
+			return bmp
+		}
+		sh.attBmpMu.Unlock()
+	}
+
+	raw, ok := sh.App.GetCachedThumbnail(att.ID)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	bmp, err := ui.DecodeBitmapScaled(raw, 256)
+	if err != nil || bmp == nil {
+		return nil
+	}
+	sh.attBmpMu.Lock()
+	if sh.attBmpUserID != uid {
+		sh.attBmpMu.Unlock()
+		bmp.ReleasePixels()
+		return nil
+	}
+	if sh.attThumbBitmaps == nil {
+		sh.attThumbBitmaps = make(map[string]*ui.Bitmap)
+	}
+	sh.attThumbBitmaps[att.ID] = bmp
+	sh.attBmpMu.Unlock()
+	return bmp
+}
+
+func (sh *ShellUI) decodedDraftThumbBitmap(item model.DraftAttachment) *ui.Bitmap {
+	if sh == nil || item.Kind != protocol.AttachmentKindImage {
+		return nil
+	}
+	if item.DTO != nil && item.DTO.ID != "" {
+		if bmp := sh.decodedAttachmentThumbBitmap(*item.DTO); bmp != nil {
+			return bmp
+		}
+	}
+	if len(item.LocalBytes) == 0 {
+		return nil
+	}
+	key := item.LocalID
+	if key == "" {
+		return nil
+	}
+	sh.attBmpMu.Lock()
+	if sh.draftThumbBitmaps == nil {
+		sh.draftThumbBitmaps = make(map[string]*ui.Bitmap)
+	}
+	if bmp, ok := sh.draftThumbBitmaps[key]; ok && bmp != nil {
+		sh.attBmpMu.Unlock()
+		return bmp
+	}
+	sh.attBmpMu.Unlock()
+
+	bmp, err := ui.DecodeBitmapScaled(item.LocalBytes, 160)
+	if err != nil || bmp == nil {
+		return nil
+	}
+	sh.attBmpMu.Lock()
+	if sh.draftThumbBitmaps == nil {
+		sh.draftThumbBitmaps = make(map[string]*ui.Bitmap)
+	}
+	sh.draftThumbBitmaps[key] = bmp
+	sh.attBmpMu.Unlock()
+	return bmp
+}
+
+// --- Window-Scoped Native Image Lightbox ---
+
+const (
+	lightboxMinZoom float32 = 0.5
+	lightboxMaxZoom float32 = 3.0
+)
+
+type lightboxState struct {
+	open    *ui.Signal[bool]
+	items   *ui.Signal[[]protocol.AttachmentDTO]
+	index   *ui.Signal[int]
+	zoom    *ui.Signal[float32]
+	loading *ui.Signal[bool]
+	errMsg  *ui.Signal[string]
+	bitmap  *ui.Signal[*ui.Bitmap]
+
+	mu  sync.Mutex
+	gen uint64
+}
+
+func newLightboxState() *lightboxState {
+	return &lightboxState{
+		open:    ui.NewSignal(false),
+		items:   ui.NewSignalFunc([]protocol.AttachmentDTO(nil), nil),
+		index:   ui.NewSignal(0),
+		zoom:    ui.NewSignal[float32](1.0),
+		loading: ui.NewSignal(false),
+		errMsg:  ui.NewSignal(""),
+		bitmap:  ui.NewSignalFunc[*ui.Bitmap](nil, nil),
+	}
+}
+
+func (lb *lightboxState) replaceBitmapOnUI(next *ui.Bitmap) {
+	prev := lb.bitmap.Peek()
+	lb.bitmap.Set(next)
+	if prev != nil && prev != next {
+		prev.ReleasePixels()
+	}
+}
+
+func (lb *lightboxState) Open(sh *ShellUI, items []protocol.AttachmentDTO, idx int) {
+	if lb == nil || len(items) == 0 {
+		return
+	}
+	if idx < 0 || idx >= len(items) {
+		idx = 0
+	}
+	cp := append([]protocol.AttachmentDTO(nil), items...)
+	lb.items.Set(cp)
+	lb.index.Set(idx)
+	lb.zoom.Set(1.0)
+	lb.errMsg.Set("")
+	lb.open.Set(true)
+	lb.loadCurrent(sh, cp[idx])
+}
+
+func (lb *lightboxState) Close() {
+	if lb == nil {
+		return
+	}
+	lb.mu.Lock()
+	lb.gen++
+	lb.mu.Unlock()
+	lb.open.Set(false)
+	lb.loading.Set(false)
+	lb.errMsg.Set("")
+	lb.zoom.Set(1.0)
+	lb.items.Set(nil)
+	lb.replaceBitmapOnUI(nil)
+}
+
+func (lb *lightboxState) Step(sh *ShellUI, delta int) {
+	if lb == nil || !lb.open.Peek() {
+		return
+	}
+	items := lb.items.Peek()
+	if len(items) <= 1 {
+		return
+	}
+	nextIdx := (lb.index.Peek() + delta) % len(items)
+	if nextIdx < 0 {
+		nextIdx += len(items)
+	}
+	lb.index.Set(nextIdx)
+	lb.zoom.Set(1.0)
+	lb.errMsg.Set("")
+	lb.loadCurrent(sh, items[nextIdx])
+}
+
+func (lb *lightboxState) AdjustZoom(delta float32) {
+	if lb == nil {
+		return
+	}
+	next := lb.zoom.Peek() + delta
+	if next < lightboxMinZoom {
+		next = lightboxMinZoom
+	}
+	if next > lightboxMaxZoom {
+		next = lightboxMaxZoom
+	}
+	next = float32(math.Round(float64(next)*100) / 100)
+	lb.zoom.Set(next)
+}
+
+func (lb *lightboxState) ResetZoom() {
+	if lb == nil {
+		return
+	}
+	lb.zoom.Set(1.0)
+}
+
+func (lb *lightboxState) loadCurrent(sh *ShellUI, att protocol.AttachmentDTO) {
+	if lb == nil || sh == nil || sh.App == nil {
+		return
+	}
+	lb.mu.Lock()
+	lb.gen++
+	myGen := lb.gen
+	lb.mu.Unlock()
+
+	startUID := sh.App.CurrentUserID()
+	lb.loading.Set(true)
+	lb.errMsg.Set("")
+	lb.replaceBitmapOnUI(nil)
+
+	// Fast fallback preview using cached thumbnail while full original loads.
+	if rawThumb, ok := sh.App.GetCachedThumbnail(att.ID); ok && len(rawThumb) > 0 {
+		if thumbBmp, err := ui.DecodeBitmapScaled(rawThumb, 1024); err == nil && thumbBmp != nil {
+			lb.replaceBitmapOnUI(thumbBmp)
+		}
+	}
+
+	go func(a protocol.AttachmentDTO, gen uint64, uid string) {
+		data, _, err := sh.App.FetchAttachmentContent(context.Background(), a)
+		if err != nil {
+			sh.App.RunOnUI(func() {
+				lb.mu.Lock()
+				stale := lb.gen != gen || sh.App.CurrentUserID() != uid || !lb.open.Peek()
+				lb.mu.Unlock()
+				if stale {
+					return
+				}
+				lb.loading.Set(false)
+				if lb.bitmap.Peek() == nil {
+					lb.errMsg.Set("原图加载失败，请稍后重试")
+				}
+			})
+			return
+		}
+		bmp, decErr := ui.DecodeBitmapScaled(data, 2400)
+		sh.App.RunOnUI(func() {
+			lb.mu.Lock()
+			stale := lb.gen != gen || sh.App.CurrentUserID() != uid || !lb.open.Peek()
+			lb.mu.Unlock()
+			if stale {
+				if bmp != nil {
+					bmp.ReleasePixels()
+				}
+				return
+			}
+			lb.loading.Set(false)
+			if decErr != nil || bmp == nil {
+				if lb.bitmap.Peek() == nil {
+					lb.errMsg.Set("无法解码该图片")
+				}
+				return
+			}
+			lb.replaceBitmapOnUI(bmp)
+		})
+	}(att, myGen, startUID)
+}
+
+// --- Attachment Save & Open Helpers ---
+
+func saveAttachmentToUserPath(sh *ShellUI, att protocol.AttachmentDTO) {
+	if sh == nil || sh.App == nil || att.ID == "" {
+		return
+	}
+	picker := sh.SaveAttachmentFile
+	if picker == nil {
+		picker = defaultSaveAttachmentFile
+	}
+	go func(a protocol.AttachmentDTO) {
+		targetPath, err := picker(a.Filename)
+		if err != nil || strings.TrimSpace(targetPath) == "" {
+			return
+		}
+		data, _, err := sh.App.FetchAttachmentContent(context.Background(), a)
+		if err != nil {
+			if sh.App.OnToast != nil {
+				sh.App.RunOnUI(func() {
+					sh.App.OnToast("保存失败", "无法下载附件内容", "error")
+				})
+			}
+			return
+		}
+		dir := filepath.Dir(targetPath)
+		_ = os.MkdirAll(dir, 0o755)
+		tmp, err := os.CreateTemp(dir, ".fairy-save-*")
+		if err != nil {
+			return
+		}
+		tmpPath := tmp.Name()
+		if _, err := tmp.Write(data); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return
+		}
+		_ = tmp.Close()
+		_ = os.Chmod(tmpPath, 0o600)
+		if err := os.Rename(tmpPath, targetPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return
+		}
+		if sh.App.OnToast != nil {
+			sh.App.RunOnUI(func() {
+				sh.App.OnToast("已保存", filepath.Base(targetPath), "success")
+			})
+		}
+	}(att)
+}
+
+func openAttachmentInDefaultApp(sh *ShellUI, att protocol.AttachmentDTO) {
+	if sh == nil || sh.App == nil || att.ID == "" {
+		return
+	}
+	opener := sh.OpenLocalFile
+	if opener == nil {
+		opener = defaultOpenLocalFile
+	}
+	go func(a protocol.AttachmentDTO) {
+		localPath, err := sh.App.DownloadAttachmentToCacheFile(context.Background(), a)
+		if err != nil {
+			if sh.App.OnToast != nil {
+				sh.App.RunOnUI(func() {
+					sh.App.OnToast("打开失败", "无法下载文档到本地缓存", "error")
+				})
+			}
+			return
+		}
+		if err := opener(localPath); err != nil && sh.App.OnToast != nil {
+			sh.App.RunOnUI(func() {
+				sh.App.OnToast("打开失败", "系统默认应用未能打开该文档", "error")
+			})
+		}
+	}(att)
+}
+
+// --- Document Badge & Helpers ---
+
+func attachmentFileBadge(filename string) (badge string, accent s.Color) {
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))
+	switch ext {
+	case "pdf":
+		return "PDF", s.LightDark(s.Hex("#DC2626"), s.Hex("#F87171"))
+	case "docx":
+		return "DOCX", s.LightDark(s.Hex("#2563EB"), s.Hex("#60A5FA"))
+	case "md", "markdown":
+		return "MD", s.LightDark(s.Hex("#7C3AED"), s.Hex("#A78BFA"))
+	case "csv":
+		return "CSV", s.LightDark(s.Hex("#059669"), s.Hex("#34D399"))
+	case "json", "yaml", "yml", "xml", "toml":
+		return strings.ToUpper(ext), s.LightDark(s.Hex("#D97706"), s.Hex("#FBBF24"))
+	case "go", "py", "ts", "tsx", "js", "jsx", "rs", "java", "c", "cpp", "sh", "sql":
+		return strings.ToUpper(ext), s.LightDark(s.Hex("#0F766E"), s.Hex("#2DD4BF"))
+	case "txt", "log":
+		return "TXT", s.LightDark(s.Hex("#4B5563"), s.Hex("#9CA3AF"))
+	default:
+		if ext != "" && len(ext) <= 4 {
+			return strings.ToUpper(ext), s.LightDark(s.Hex("#4B5563"), s.Hex("#9CA3AF"))
+		}
+		return "FILE", s.LightDark(s.Hex("#4B5563"), s.Hex("#9CA3AF"))
+	}
+}
+
+// --- Composer Pending Attachment Queue & Pre-Send Warnings ---
+
+func renderComposerAttachmentQueue(sh *ShellUI, botID string, bs *model.BotChatState) {
+	if bs == nil {
+		return
+	}
+	ui.Show(func() bool { return len(bs.DraftAttachments.Get()) > 0 }, func() {
+		ui.Column().Label("待发附件队列").Style(
+			s.Width(s.Fill),
+			s.Padding(10, 12, 4, 12),
+			s.Gap(6),
+		).Children(func() {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Wrap(true),
+				s.Gap(8),
+				s.Align(s.Center),
+			).Children(func() {
+				ui.Dynamic(func() {
+					items := bs.DraftAttachments.Get()
+					_ = sh.App.AttachmentThumbVersion.Get()
+					for _, item := range items {
+						it := item
+						if it.Kind == protocol.AttachmentKindImage {
+							renderDraftImageTile(sh, botID, it)
+						} else {
+							renderDraftDocCapsule(sh, botID, it)
+						}
+					}
+				})
+			})
+
+			// Surface scanned PDF / truncated document notices cleanly inside composer before send
+			ui.Dynamic(func() {
+				items := bs.DraftAttachments.Get()
+				var hasScannedWarn, hasTruncated bool
+				for _, it := range items {
+					if it.DTO != nil {
+						if strings.TrimSpace(it.DTO.ParseWarning) != "" {
+							hasScannedWarn = true
+						}
+						if it.DTO.ExtractedTruncated {
+							hasTruncated = true
+						}
+					}
+				}
+				if hasScannedWarn {
+					flatInlineNotice(memoryWarnColor(), warnSoftColor(), protocol.ScannedPDFUnreadableWarning)
+				}
+				if hasTruncated {
+					flatInlineNotice(s.Palette.TextMuted, subtleFillColor(), protocol.DocumentTruncatedNotice)
+				}
+			})
+		})
+	})
+}
+
+func renderDraftImageTile(sh *ShellUI, botID string, item model.DraftAttachment) {
+	bmp := sh.decodedDraftThumbBitmap(item)
+	ui.Box().Label("待发图片 " + item.Filename).Style(
+		s.Size(56),
+		s.Radius(10),
+		s.Background(hoverSurfaceColor()),
+		s.BorderWidth(1),
+		s.BorderColor(elevatedBorderColor()),
+		s.Overflow(s.Clip),
+		s.NoShrink(true),
+	).Children(func() {
+		if bmp != nil {
+			ui.Image(bmp).Fit(ui.Cover).Style(s.Size(56), s.Radius(10))
+		} else {
+			ui.Box().Style(s.Size(56), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				renderIcon(sh, "photo", svgImageFile, 20, textTertiaryColor())
+			})
+		}
+
+		if item.Status == model.DraftAttachmentUploading {
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
+				s.Background(s.RGBA(0, 0, 0, 0.44)),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			).Children(func() {
+				ui.Text("上传中").Style(s.FontSize(10), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")))
+			})
+		} else if item.Status == model.DraftAttachmentFailed {
+			ui.ButtonBase().
+				Label("重试上传 " + item.Filename).
+				Tooltip("上传失败，点击重试").
+				Style(
+					s.Position(s.Absolute),
+					s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
+					s.Background(s.RGBA(185, 28, 28, 0.78)),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+				).
+				OnClick(func() {
+					go func() {
+						_ = sh.App.RetryDraftAttachment(context.Background(), botID, item.LocalID)
+					}()
+				}).
+				Children(func() {
+					ui.Text("重试").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
+				})
+		}
+
+		ui.ButtonBase().
+			Label("移除附件 " + item.Filename).
+			Tooltip("移除").
+			Style(
+				s.Position(s.Absolute),
+				s.Top(3), s.Right(3),
+				s.Size(18),
+				s.Radius(999),
+				s.Background(s.RGBA(0, 0, 0, 0.62)),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Hover(s.Background(s.RGBA(0, 0, 0, 0.82))),
+			).
+			OnClick(func() {
+				sh.App.RemoveDraftAttachment(context.Background(), botID, item.LocalID)
+			}).
+			Children(func() {
+				renderIcon(sh, "xmark", svgClose, 9.5, s.Hex("#FFFFFF"))
+			})
+	})
+}
+
+func renderDraftDocCapsule(sh *ShellUI, botID string, item model.DraftAttachment) {
+	badge, badgeCol := attachmentFileBadge(item.Filename)
+	ui.Row().Label("待发文档 " + item.Filename).Style(
+		s.Height(56),
+		s.MaxWidth(220),
+		s.Padding(6, 8, 6, 10),
+		s.Radius(10),
+		s.Background(hoverSurfaceColor()),
+		s.BorderWidth(1),
+		s.BorderColor(elevatedBorderColor()),
+		s.Align(s.Center),
+		s.Gap(8),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Box().Style(
+			s.Size(34),
+			s.Radius(8),
+			s.Background(elevatedSurfaceColor()),
+			s.BorderWidth(1),
+			s.BorderColor(elevatedBorderColor()),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Text(badge).Style(s.FontSize(9.5), s.FontWeight(s.Semibold), s.TextColor(badgeCol))
+		})
+
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			ui.Text(truncateText(item.Filename, 22)).Style(
+				s.FontSize(12),
+				s.FontWeight(s.Medium),
+				s.TextColor(s.Palette.Text),
+				s.SingleLine(true),
+			)
+			switch item.Status {
+			case model.DraftAttachmentUploading:
+				ui.Text("上传中…").Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+			case model.DraftAttachmentFailed:
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Text("上传失败").Style(s.FontSize(10.5), s.TextColor(s.Palette.Danger))
+					textLinkBtn("重试", s.Palette.Accent, func() {
+						go func() {
+							_ = sh.App.RetryDraftAttachment(context.Background(), botID, item.LocalID)
+						}()
+					}).Label("重试上传 " + item.Filename)
+				})
+			default:
+				ui.Text(model.FormatAttachmentSize(item.SizeBytes)).Style(
+					s.FontSize(10.5),
+					s.TextColor(textTertiaryColor()),
+					tnumAttr(),
+				)
+			}
+		})
+
+		ui.ButtonBase().
+			Label("移除附件 " + item.Filename).
+			Tooltip("移除").
+			Style(
+				s.Size(20),
+				s.Radius(999),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Hover(s.Background(subtleFillColor())),
+				s.NoShrink(true),
+			).
+			OnClick(func() {
+				sh.App.RemoveDraftAttachment(context.Background(), botID, item.LocalID)
+			}).
+			Children(func() {
+				renderIcon(sh, "xmark", svgClose, 10, textTertiaryColor())
+			})
+	})
+}
+
+// --- Timeline Message Attachments (Image Grid + Document Capsules) ---
+
+func splitMessageAttachments(atts []protocol.AttachmentDTO) (images []protocol.AttachmentDTO, docs []protocol.AttachmentDTO) {
+	for _, a := range atts {
+		if a.Kind == protocol.AttachmentKindImage {
+			images = append(images, a)
+		} else {
+			docs = append(docs, a)
+		}
+	}
+	return images, docs
+}
+
+func renderMessageAttachments(
+	sh *ShellUI,
+	bot protocol.BotDTO,
+	atts []protocol.AttachmentDTO,
+	onAccentBubble bool,
+	bindings chatViewBindings,
+) {
+	if len(atts) == 0 {
+		return
+	}
+	images, docs := splitMessageAttachments(atts)
+
+	if len(images) > 0 {
+		renderTimelineImageGrid(sh, bot.ID, images, bindings)
+	}
+	if len(docs) > 0 {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			for _, d := range docs {
+				renderTimelineDocCapsule(sh, d, onAccentBubble)
+			}
+		})
+	}
+}
+
+func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.AttachmentDTO, bindings chatViewBindings) {
+	n := len(images)
+	var tileW, tileH, radius float32
+	switch {
+	case n == 1:
+		tileW, tileH, radius = 240, 180, 12
+	case n == 2:
+		tileW, tileH, radius = 132, 132, 10
+	default:
+		tileW, tileH, radius = 96, 96, 10
+	}
+
+	ui.Row().Label("消息图片网格").Style(
+		s.Wrap(true),
+		s.Gap(6),
+		s.MaxWidth(310),
+	).Children(func() {
+		for idx, img := range images {
+			i := idx
+			a := img
+			sh.App.EnsureThumbnailLoaded(botID, a)
+
+			ui.ButtonBase().
+				Label("查看大图 " + a.Filename).
+				Tooltip("点击查看大图").
+				Style(
+					s.Width(tileW),
+					s.Height(tileH),
+					s.Radius(radius),
+					s.Background(s.RGBA(0, 0, 0, 0.14)),
+					s.Overflow(s.Clip),
+					s.Hover(s.Opacity(0.92)),
+					s.Pressed(s.Scale(0.98)),
+					ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPress120}),
+				).
+				OnClick(func() {
+					if bindings.Lightbox != nil {
+						bindings.Lightbox.Open(sh, images, i)
+					}
+				}).
+				Children(func() {
+					ui.Dynamic(func() {
+						_ = sh.App.AttachmentThumbVersion.Get()
+						if bmp := sh.decodedAttachmentThumbBitmap(a); bmp != nil {
+							ui.Image(bmp).Fit(ui.Cover).Style(s.Width(tileW), s.Height(tileH), s.Radius(radius))
+							return
+						}
+						ui.Column().Style(
+							s.Width(tileW),
+							s.Height(tileH),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Gap(4),
+						).Children(func() {
+							renderIcon(sh, "photo", svgImageFile, 22, s.RGBA(255, 255, 255, 0.78))
+							ui.Text("加载中…").Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
+						})
+					})
+				})
+		}
+	})
+}
+
+func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentBubble bool) {
+	badge, badgeCol := attachmentFileBadge(doc.Filename)
+
+	cardBg := elevatedSurfaceColor()
+	cardBorder := elevatedBorderColor()
+	titleCol := s.Palette.Text
+	metaCol := s.Palette.TextMuted
+	actionCol := s.Palette.Accent
+	badgeBg := hoverSurfaceColor()
+	if onAccentBubble {
+		cardBg = s.RGBA(255, 255, 255, 0.15)
+		cardBorder = s.RGBA(255, 255, 255, 0.22)
+		titleCol = s.Hex("#FFFFFF")
+		metaCol = s.RGBA(255, 255, 255, 0.80)
+		actionCol = s.Hex("#FFFFFF")
+		badgeBg = s.RGBA(255, 255, 255, 0.92)
+	}
+
+	ui.Column().Label("文档附件 " + doc.Filename).Style(
+		s.MaxWidth(340),
+		s.Padding(8, 10),
+		s.Radius(10),
+		s.Background(cardBg),
+		s.BorderWidth(1),
+		s.BorderColor(cardBorder),
+		s.Gap(5),
+	).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.ButtonBase().
+				Label("打开文档 " + doc.Filename).
+				Tooltip("使用系统默认应用打开").
+				Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).
+				OnClick(func() {
+					openAttachmentInDefaultApp(sh, doc)
+				}).
+				Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Box().Style(
+							s.Size(32),
+							s.Radius(7),
+							s.Background(badgeBg),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.NoShrink(true),
+						).Children(func() {
+							ui.Text(badge).Style(s.FontSize(9.5), s.FontWeight(s.Semibold), s.TextColor(badgeCol))
+						})
+						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+							ui.Text(truncateText(doc.Filename, 30)).Style(
+								s.FontSize(12.5),
+								s.FontWeight(s.Medium),
+								s.TextColor(titleCol),
+								s.SingleLine(true),
+							)
+							ui.Text(model.FormatAttachmentSize(doc.SizeBytes)).Style(
+								s.FontSize(11),
+								s.TextColor(metaCol),
+								tnumAttr(),
+							)
+						})
+					})
+				})
+
+			ui.ButtonBase().
+				Label("保存文档 " + doc.Filename).
+				Tooltip("另存为").
+				Style(
+					s.Padding(4, 8),
+					s.Radius(7),
+					s.Hover(s.Background(s.RGBA(255, 255, 255, 0.16))),
+					s.NoShrink(true),
+				).
+				OnClick(func() {
+					saveAttachmentToUserPath(sh, doc)
+				}).
+				Children(func() {
+					ui.Text("保存").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(actionCol))
+				})
+		})
+
+		if strings.TrimSpace(doc.ParseWarning) != "" {
+			ui.Text(protocol.ScannedPDFUnreadableWarning).Style(
+				s.FontSize(11),
+				s.TextColor(metaCol),
+				s.LineHeight(1.35),
+			)
+		} else if doc.ExtractedTruncated {
+			ui.Text(protocol.DocumentTruncatedNotice).Style(
+				s.FontSize(11),
+				s.TextColor(metaCol),
+				s.LineHeight(1.35),
+			)
+		}
+	})
+}
+
+// --- Full-Window Native Image Lightbox Overlay ---
+
+func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
+	if lb == nil {
+		return
+	}
+	ui.Show(lb.open, func() {
+		ui.Overlay(func() {
+			ui.Box().
+				Label("图片大图预览").
+				Modal().
+				OverlayShortcut(0, ui.KeyEscape, func() { lb.Close() }).
+				OverlayShortcut(0, ui.KeyLeft, func() { lb.Step(sh, -1) }).
+				OverlayShortcut(0, ui.KeyRight, func() { lb.Step(sh, 1) }).
+				OnScroll(func(ev ui.ScrollEvent) bool {
+					if ev.DY < 0 {
+						lb.AdjustZoom(0.15)
+					} else if ev.DY > 0 {
+						lb.AdjustZoom(-0.15)
+					}
+					return true
+				}).
+				Style(
+					s.Position(s.Absolute),
+					s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
+					s.ZIndex(90),
+					s.Background(s.RGBA(12, 12, 16, 0.88)),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					ui.Animate(&ui.Transition{Opacity: true, Animation: animModal200}),
+					s.Enter(s.Opacity(0)),
+					s.Exit(s.Opacity(0)),
+				).
+				OnClick(func() {
+					lb.Close()
+				}).
+				Children(func() {
+					// Top floating toolbar
+					ui.Row().Style(
+						s.Position(s.Absolute),
+						s.Top(16), s.Left(20), s.Right(20),
+						s.ZIndex(92),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+					).OnClick(func() {}).Children(func() {
+						// Left: filename & counter
+						ui.Row().Style(s.Align(s.Center), s.Gap(10), s.MinWidth(0)).Children(func() {
+							ui.Text(func() string {
+								items := lb.items.Get()
+								idx := lb.index.Get()
+								if idx >= 0 && idx < len(items) {
+									return truncateText(items[idx].Filename, 40)
+								}
+								return ""
+							}).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
+							ui.Show(func() bool { return len(lb.items.Get()) > 1 }, func() {
+								ui.Text(func() string {
+									return fmt.Sprintf("%d / %d", lb.index.Get()+1, len(lb.items.Get()))
+								}).Style(s.FontSize(12), s.TextColor(s.RGBA(255, 255, 255, 0.72)), tnumAttr())
+							})
+						})
+
+						// Right: Zoom controls, Save As, Close
+						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+							lightboxToolbarBtn("缩小", "−", func() { lb.AdjustZoom(-0.25) })
+							ui.ButtonBase().
+								Label("重置缩放").
+								Style(
+									s.Padding(5, 9),
+									s.Radius(8),
+									s.Background(s.RGBA(255, 255, 255, 0.12)),
+									s.Hover(s.Background(s.RGBA(255, 255, 255, 0.20))),
+								).
+								OnClick(func() { lb.ResetZoom() }).
+								Children(func() {
+									ui.Text(func() string {
+										return fmt.Sprintf("%d%%", int(math.Round(float64(lb.zoom.Get())*100)))
+									}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")), tnumAttr())
+								})
+							lightboxToolbarBtn("放大", "+", func() { lb.AdjustZoom(0.25) })
+							lightboxToolbarBtn("另存为", "另存为…", func() {
+								items := lb.items.Peek()
+								idx := lb.index.Peek()
+								if idx >= 0 && idx < len(items) {
+									saveAttachmentToUserPath(sh, items[idx])
+								}
+							})
+							lightboxToolbarBtn("关闭预览", "×", func() { lb.Close() })
+						})
+					})
+
+					// Center image stage
+					ui.Box().Style(
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Padding(64, 72),
+					).OnClick(func() {}).Children(func() {
+						ui.Dynamic(func() {
+							bmp := lb.bitmap.Get()
+							errText := lb.errMsg.Get()
+							loading := lb.loading.Get()
+							zoom := lb.zoom.Get()
+							if bmp != nil {
+								baseW := float32(680)
+								baseH := float32(520)
+								ui.Image(bmp).
+									Fit(ui.Contain).
+									Style(
+										s.MaxWidth(baseW*zoom),
+										s.MaxHeight(baseH*zoom),
+										s.Radius(8),
+									)
+								return
+							}
+							if errText != "" {
+								ui.Text(errText).Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.85)))
+								return
+							}
+							if loading {
+								ui.Text("正在加载原图…").Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
+							}
+						})
+					})
+
+					// Multi-image left/right navigation buttons
+					ui.Show(func() bool { return len(lb.items.Get()) > 1 }, func() {
+						ui.ButtonBase().
+							Label("上一张").
+							Tooltip("上一张 (←)").
+							Style(
+								s.Position(s.Absolute),
+								s.Left(18),
+								s.ZIndex(92),
+								s.Size(40),
+								s.Radius(999),
+								s.Background(s.RGBA(255, 255, 255, 0.14)),
+								s.Hover(s.Background(s.RGBA(255, 255, 255, 0.24))),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							).
+							OnClick(func() { lb.Step(sh, -1) }).
+							Children(func() {
+								renderIcon(sh, "chevron.left", svgChevronLeft, 18, s.Hex("#FFFFFF"))
+							})
+
+						ui.ButtonBase().
+							Label("下一张").
+							Tooltip("下一张 (→)").
+							Style(
+								s.Position(s.Absolute),
+								s.Right(18),
+								s.ZIndex(92),
+								s.Size(40),
+								s.Radius(999),
+								s.Background(s.RGBA(255, 255, 255, 0.14)),
+								s.Hover(s.Background(s.RGBA(255, 255, 255, 0.24))),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							).
+							OnClick(func() { lb.Step(sh, 1) }).
+							Children(func() {
+								renderIcon(sh, "chevron.right", svgChevronRight, 18, s.Hex("#FFFFFF"))
+							})
+					})
+				})
+		})
+	})
+}
+
+func lightboxToolbarBtn(label, text string, onClick func()) {
+	ui.ButtonBase().
+		Label(label).
+		Style(
+			s.Padding(5, 10),
+			s.Radius(8),
+			s.Background(s.RGBA(255, 255, 255, 0.12)),
+			s.Hover(s.Background(s.RGBA(255, 255, 255, 0.22))),
+			s.Pressed(s.Scale(0.95)),
+		).
+		OnClick(onClick).
+		Children(func() {
+			ui.Text(text).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")))
+		})
+}
+
+// --- Drag-and-Drop Overlay for Chat Canvas ---
+
+func renderFileDropzoneOverlay(sh *ShellUI, dragOver *ui.Signal[bool]) {
+	ui.Show(dragOver, func() {
+		ui.Box().Label("文件拖拽落区").Style(
+			s.Position(s.Absolute),
+			s.Top(12), s.Left(12), s.Right(12), s.Bottom(12),
+			s.ZIndex(40),
+			s.Radius(18),
+			s.Background(s.LightDark(s.RGBA(255, 255, 255, 0.90), s.RGBA(19, 19, 22, 0.88))),
+			s.BorderWidth(2),
+			s.BorderColor(dragDashedBorderColor()),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			ui.Animate(&ui.Transition{Opacity: true, Animation: animDropzone160}),
+			s.Enter(s.Opacity(0)),
+			s.Exit(s.Opacity(0)),
+		).PassThrough(true).Children(func() {
+			ui.Column().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				renderIcon(sh, "doc.badge.plus", svgFileDoc, 28, s.Palette.TextMuted)
+				ui.Text("松开即可添加附件").Style(
+					s.FontSize(15),
+					s.FontWeight(s.Semibold),
+					s.TextColor(s.Palette.Text),
+				)
+				ui.Text("图片 ≤ 10 MB，文档 ≤ 20 MB，单条最多 5 个").Style(
+					s.FontSize(12),
+					s.TextColor(s.Palette.TextMuted),
+				)
+			})
+		})
+	})
+}
+
+// formatScreenshotFilename creates a deterministic, clean timestamped filename for pasted clipboard images.
+func formatScreenshotFilename(now time.Time) string {
+	return fmt.Sprintf("screenshot-%s.png", now.Format("20060102-150405"))
+}

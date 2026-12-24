@@ -41,6 +41,10 @@ func renderRootView(sh *ShellUI) {
 			sh.ChatSearchOpen.Set(false)
 			sh.SidebarSearchOpen.Set(false)
 			sh.App.BotSearchQuery.Set("")
+			if sh.MainLightbox != nil {
+				sh.MainLightbox.Close()
+			}
+			sh.clearAttachmentBitmaps()
 			sh.StandaloneWindows.CloseAll()
 		}
 	})
@@ -193,12 +197,13 @@ func renderRootView(sh *ShellUI) {
 		})
 	})
 
-	// Global dialogs & overlays: Cmd/Ctrl+K Command Palette, New Bot Dialog, Section/Delete Dialogs, 409 Memory Conflict Modal
+	// Global dialogs & overlays: Cmd/Ctrl+K Command Palette, New Bot Dialog, Section/Delete Dialogs, 409 Memory Conflict Modal, V2.1 Lightbox
 	renderCommandPalette(sh)
 	renderNewBotDialog(sh)
 	renderSectionDialogs(sh)
 	renderSidebarDeleteBotDialog(sh)
 	renderMemoryConflictDialog(sh, "")
+	renderLightboxOverlay(sh, sh.MainLightbox)
 }
 
 // renderWindowsTitleBar draws the 36px draggable Win11 title strip while leaving native
