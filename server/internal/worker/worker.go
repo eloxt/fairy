@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/eloxt/fairy/server/internal/llm"
@@ -32,6 +33,7 @@ type Worker struct {
 	usageSvc       *usage.Service
 	attachmentGC   func(context.Context, time.Time) error
 	approvalExpire func(context.Context, time.Time) error
+	schedulerRun   func(context.Context)
 	logger         *slog.Logger
 	pollInterval   time.Duration
 	nowFn          func() time.Time
@@ -64,6 +66,10 @@ func (w *Worker) SetApprovalExpire(fn func(context.Context, time.Time) error) {
 	w.approvalExpire = fn
 }
 
+func (w *Worker) SetScheduler(fn func(context.Context)) {
+	w.schedulerRun = fn
+}
+
 func (w *Worker) now() time.Time {
 	if w.nowFn != nil {
 		return w.nowFn().UTC()
@@ -73,6 +79,16 @@ func (w *Worker) now() time.Time {
 
 // Run polls and executes background jobs until ctx is canceled.
 func (w *Worker) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	if w.schedulerRun != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.schedulerRun(ctx)
+		}()
+	}
+	defer wg.Wait()
+
 	pollTicker := time.NewTicker(w.pollInterval)
 	defer pollTicker.Stop()
 

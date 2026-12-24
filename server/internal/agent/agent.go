@@ -29,6 +29,7 @@ type ExecutionContext struct {
 	AssistantMessageID string
 	Model              store.Model
 	IsScheduled        bool
+	Unattended         bool
 	ApprovalTTL        time.Duration
 	EmitProgress       func(AgentEvent)
 	Metadata           map[string]any
@@ -305,11 +306,15 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 		}
 		modelID := execCtx.Model.ID
+		callType := protocol.CallTypeChatMain
+		if execCtx.IsScheduled {
+			callType = protocol.CallTypeScheduledRun
+		}
 		emit(protocol.SSEEventUsage, protocol.SSEUsagePayload{
 			ModelID:          &modelID,
 			Provider:         string(execCtx.Model.Provider),
 			ModelName:        execCtx.Model.DisplayName,
-			CallType:         protocol.CallTypeChatMain,
+			CallType:         callType,
 			InputTokens:      stepUsage.InputTokens,
 			CacheWriteTokens: stepUsage.CacheWriteTokens,
 			CacheReadTokens:  stepUsage.CacheReadTokens,

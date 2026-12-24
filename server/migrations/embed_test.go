@@ -213,3 +213,40 @@ func TestEmbeddedMigration0008V22ConnectorsMCPApprovals(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedMigration0009V23Schedules(t *testing.T) {
+	raw, err := Files.ReadFile("0009_v23_schedules.sql")
+	if err != nil {
+		t.Fatalf("read 0009_v23_schedules.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0009_v23_schedules.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"CREATE TABLE IF NOT EXISTS schedules",
+		"REFERENCES users(id) ON DELETE CASCADE",
+		"REFERENCES bots(id) ON DELETE CASCADE",
+		"'once', 'daily', 'weekdays', 'weekly', 'monthly'",
+		"consecutive_failures",
+		"pause_reason",
+		"idx_schedules_due",
+		"idx_schedules_user_bot_status",
+		"CREATE TABLE IF NOT EXISTS schedule_runs",
+		"CONSTRAINT uq_schedule_runs_window UNIQUE (schedule_id, window_key)",
+		"'late_noticed'",
+		"'skipped'",
+		"retry_after",
+		"idx_schedule_runs_queued",
+		"'schedule_policy'",
+		`"max_active_per_user":20`,
+		`"once_late_notice_max_hours":24`,
+		"'scheduled_run'",
+		"'schedule'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0009_v23_schedules.sql missing expected fragment: %s", needle)
+		}
+	}
+}

@@ -13,6 +13,7 @@ const (
 	SyncEntityUserState  SyncEntityType = "user_state"
 	SyncEntityConnection SyncEntityType = "connection"
 	SyncEntityApproval   SyncEntityType = "approval"
+	SyncEntitySchedule   SyncEntityType = "schedule"
 )
 
 type SyncOp string
@@ -63,6 +64,8 @@ const (
 	UserEventAccountRevoked    UserEventType = "account_revoked"
 	UserEventConnectionUpdated UserEventType = "connection_updated"
 	UserEventApprovalUpdated   UserEventType = "approval_updated"
+	UserEventScheduleUpdated   UserEventType = "schedule_updated"
+	UserEventScheduleTriggered UserEventType = "schedule_triggered"
 )
 
 type UserEventEnvelope struct {
@@ -141,4 +144,23 @@ type ApprovalUpdatedEventData struct {
 	BotID     string          `json:"bot_id"`
 	MessageID string          `json:"message_id"`
 	Approval  ToolApprovalDTO `json:"approval"`
+}
+
+type ScheduleUpdatedEventData struct {
+	ScheduleID string       `json:"schedule_id"`
+	BotID      string       `json:"bot_id"`
+	Deleted    bool         `json:"deleted,omitempty"`
+	Schedule   *ScheduleDTO `json:"schedule,omitempty"`
+}
+
+type ScheduleTriggeredEventData struct {
+	BotID         string  `json:"bot_id"`
+	BotName       string  `json:"bot_name"`
+	ScheduleID    string  `json:"schedule_id"`
+	ScheduleTitle string  `json:"schedule_title,omitempty"`
+	ScheduleRunID string  `json:"schedule_run_id"`
+	MessageID     string  `json:"message_id,omitempty"`
+	ApprovalID    *string `json:"approval_id,omitempty"`
+	Preview       string  `json:"preview"`
+	LateNoticed   bool    `json:"late_noticed,omitempty"`
 }

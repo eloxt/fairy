@@ -691,6 +691,7 @@ func (s *Service) executeApprovalResumeRun(
 			AssistantMessageID: assistantMsg.ID,
 			Model:              model,
 			IsScheduled:        source == protocol.ToolApprovalSourceScheduled,
+			Unattended:         source == protocol.ToolApprovalSourceScheduled,
 		},
 		SystemPrefix:     cont.Pending.SystemPrefix,
 		Messages:         resumedMsgs,

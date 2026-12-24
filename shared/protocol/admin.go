@@ -233,6 +233,7 @@ type SystemSettingsDTO struct {
 	ContextCompactModelID *string               `json:"context_compact_model_id,omitempty"`
 	EmbeddingModel        *EmbeddingModelConfig `json:"embedding_model,omitempty"`
 	MemoryBudget          MemoryBudgetConfig    `json:"memory_budget"`
+	SchedulePolicy        SchedulePolicyConfig  `json:"schedule_policy"`
 	UpdatedAt             *time.Time            `json:"updated_at,omitempty"`
 }
 
@@ -241,4 +242,5 @@ type UpdateSystemSettingsRequest struct {
 	ContextCompactModelID *string               `json:"context_compact_model_id,omitempty"`
 	EmbeddingModel        *EmbeddingModelConfig `json:"embedding_model,omitempty"`
 	MemoryBudget          *MemoryBudgetConfig   `json:"memory_budget,omitempty"`
+	SchedulePolicy        *SchedulePolicyConfig `json:"schedule_policy,omitempty"`
 }

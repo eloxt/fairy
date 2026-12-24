@@ -221,6 +221,8 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryExtract, protocol.CallTypeContextCompact}
 		case string(protocol.CallGroupEmbedding):
 			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryEmbedding}
+		case string(protocol.CallGroupScheduled):
+			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeScheduledRun}
 		default:
 			parsed := protocol.UsageCallType(ct)
 			if !parsed.IsValid() {
@@ -249,12 +251,14 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		protocol.CallGroupChat:             newSummaryAcc(),
 		protocol.CallGroupBackgroundMemory: newSummaryAcc(),
 		protocol.CallGroupEmbedding:        newSummaryAcc(),
+		protocol.CallGroupScheduled:        newSummaryAcc(),
 	}
 	typeAccs := map[protocol.UsageCallType]*summaryAcc{
 		protocol.CallTypeChatMain:        newSummaryAcc(),
 		protocol.CallTypeMemoryExtract:   newSummaryAcc(),
 		protocol.CallTypeContextCompact:  newSummaryAcc(),
 		protocol.CallTypeMemoryEmbedding: newSummaryAcc(),
+		protocol.CallTypeScheduledRun:    newSummaryAcc(),
 	}
 	userAccs := make(map[string]*summaryAcc)
 
@@ -297,6 +301,7 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		{Group: protocol.CallGroupChat, Summary: groupAccs[protocol.CallGroupChat].build()},
 		{Group: protocol.CallGroupBackgroundMemory, Summary: groupAccs[protocol.CallGroupBackgroundMemory].build()},
 		{Group: protocol.CallGroupEmbedding, Summary: groupAccs[protocol.CallGroupEmbedding].build()},
+		{Group: protocol.CallGroupScheduled, Summary: groupAccs[protocol.CallGroupScheduled].build()},
 	}
 
 	byType := []protocol.AdminCallTypeUsageRow{
@@ -304,6 +309,7 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		{CallType: protocol.CallTypeMemoryExtract, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeMemoryExtract].build()},
 		{CallType: protocol.CallTypeContextCompact, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeContextCompact].build()},
 		{CallType: protocol.CallTypeMemoryEmbedding, Group: protocol.CallGroupEmbedding, Summary: typeAccs[protocol.CallTypeMemoryEmbedding].build()},
+		{CallType: protocol.CallTypeScheduledRun, Group: protocol.CallGroupScheduled, Summary: typeAccs[protocol.CallTypeScheduledRun].build()},
 	}
 
 	byUser := make([]protocol.AdminUserUsageRow, 0, len(userAccs))
