@@ -27,13 +27,8 @@ func defaultPickAttachmentFiles() ([]string, error) {
 		Multiple:    true,
 		Filters: []mygo.FileFilter{
 			{
-				Name: "支持的文件",
-				Extensions: []string{
-					"png", "jpg", "jpeg", "webp", "gif",
-					"pdf", "docx", "md", "markdown", "txt", "csv", "json", "yaml", "yml", "xml",
-					"go", "py", "ts", "tsx", "js", "jsx", "rs", "java", "c", "h", "cpp", "hpp",
-					"rb", "php", "sh", "sql", "toml", "ini", "log",
-				},
+				Name:       "支持的文件",
+				Extensions: protocol.AllowedAttachmentPickerExtensions(),
 			},
 			{
 				Name:       "仅图片",
@@ -83,7 +78,9 @@ func (sh *ShellUI) clearAttachmentBitmaps() {
 	oldThumbs := sh.attThumbBitmaps
 	oldDrafts := sh.draftThumbBitmaps
 	sh.attThumbBitmaps = make(map[string]*ui.Bitmap)
+	sh.attThumbBotIDs = make(map[string]string)
 	sh.draftThumbBitmaps = make(map[string]*ui.Bitmap)
+	sh.draftThumbBotIDs = make(map[string]string)
 	sh.attBmpUserID = ""
 	sh.attBmpMu.Unlock()
 
@@ -96,6 +93,71 @@ func (sh *ShellUI) clearAttachmentBitmaps() {
 		if bmp != nil {
 			bmp.ReleasePixels()
 		}
+	}
+}
+
+func (sh *ShellUI) releaseDraftBitmap(localID string) {
+	if sh == nil || localID == "" {
+		return
+	}
+	sh.attBmpMu.Lock()
+	bmp := sh.draftThumbBitmaps[localID]
+	delete(sh.draftThumbBitmaps, localID)
+	delete(sh.draftThumbBotIDs, localID)
+	sh.attBmpMu.Unlock()
+	if bmp != nil {
+		bmp.ReleasePixels()
+	}
+}
+
+func (sh *ShellUI) clearDraftBitmapsForBot(botID string) {
+	if sh == nil || botID == "" {
+		return
+	}
+	var release []*ui.Bitmap
+	sh.attBmpMu.Lock()
+	for k, bID := range sh.draftThumbBotIDs {
+		if bID == botID {
+			if bmp := sh.draftThumbBitmaps[k]; bmp != nil {
+				release = append(release, bmp)
+			}
+			delete(sh.draftThumbBitmaps, k)
+			delete(sh.draftThumbBotIDs, k)
+		}
+	}
+	sh.attBmpMu.Unlock()
+	for _, bmp := range release {
+		bmp.ReleasePixels()
+	}
+}
+
+func (sh *ShellUI) clearBotAttachmentBitmaps(botID string) {
+	if sh == nil || botID == "" {
+		return
+	}
+	var release []*ui.Bitmap
+	sh.attBmpMu.Lock()
+	for k, bID := range sh.attThumbBotIDs {
+		if bID == botID {
+			if bmp := sh.attThumbBitmaps[k]; bmp != nil {
+				release = append(release, bmp)
+			}
+			delete(sh.attThumbBitmaps, k)
+			delete(sh.attThumbBotIDs, k)
+		}
+	}
+	for k, bID := range sh.draftThumbBotIDs {
+		if bID == botID {
+			if bmp := sh.draftThumbBitmaps[k]; bmp != nil {
+				release = append(release, bmp)
+			}
+			delete(sh.draftThumbBitmaps, k)
+			delete(sh.draftThumbBotIDs, k)
+		}
+	}
+	sh.attBmpMu.Unlock()
+	for _, bmp := range release {
+		bmp.ReleasePixels()
 	}
 }
 
@@ -113,7 +175,9 @@ func (sh *ShellUI) decodedAttachmentThumbBitmap(att protocol.AttachmentDTO) *ui.
 		oldThumbs := sh.attThumbBitmaps
 		oldDrafts := sh.draftThumbBitmaps
 		sh.attThumbBitmaps = make(map[string]*ui.Bitmap)
+		sh.attThumbBotIDs = make(map[string]string)
 		sh.draftThumbBitmaps = make(map[string]*ui.Bitmap)
+		sh.draftThumbBotIDs = make(map[string]string)
 		sh.attBmpUserID = uid
 		sh.attBmpMu.Unlock()
 		for _, bmp := range oldThumbs {
@@ -129,6 +193,9 @@ func (sh *ShellUI) decodedAttachmentThumbBitmap(att protocol.AttachmentDTO) *ui.
 	} else {
 		if sh.attThumbBitmaps == nil {
 			sh.attThumbBitmaps = make(map[string]*ui.Bitmap)
+		}
+		if sh.attThumbBotIDs == nil {
+			sh.attThumbBotIDs = make(map[string]string)
 		}
 		sh.attBmpUserID = uid
 		if bmp, ok := sh.attThumbBitmaps[att.ID]; ok && bmp != nil {
@@ -155,13 +222,21 @@ func (sh *ShellUI) decodedAttachmentThumbBitmap(att protocol.AttachmentDTO) *ui.
 	if sh.attThumbBitmaps == nil {
 		sh.attThumbBitmaps = make(map[string]*ui.Bitmap)
 	}
+	if sh.attThumbBotIDs == nil {
+		sh.attThumbBotIDs = make(map[string]string)
+	}
 	sh.attThumbBitmaps[att.ID] = bmp
+	sh.attThumbBotIDs[att.ID] = att.BotID
 	sh.attBmpMu.Unlock()
 	return bmp
 }
 
 func (sh *ShellUI) decodedDraftThumbBitmap(item model.DraftAttachment) *ui.Bitmap {
-	if sh == nil || item.Kind != protocol.AttachmentKindImage {
+	if sh == nil || sh.App == nil || item.Kind != protocol.AttachmentKindImage {
+		return nil
+	}
+	uid := sh.App.CurrentUserID()
+	if uid == "" {
 		return nil
 	}
 	if item.DTO != nil && item.DTO.ID != "" {
@@ -177,24 +252,58 @@ func (sh *ShellUI) decodedDraftThumbBitmap(item model.DraftAttachment) *ui.Bitma
 		return nil
 	}
 	sh.attBmpMu.Lock()
-	if sh.draftThumbBitmaps == nil {
+	if sh.attBmpUserID != "" && sh.attBmpUserID != uid {
+		oldThumbs := sh.attThumbBitmaps
+		oldDrafts := sh.draftThumbBitmaps
+		sh.attThumbBitmaps = make(map[string]*ui.Bitmap)
+		sh.attThumbBotIDs = make(map[string]string)
 		sh.draftThumbBitmaps = make(map[string]*ui.Bitmap)
-	}
-	if bmp, ok := sh.draftThumbBitmaps[key]; ok && bmp != nil {
+		sh.draftThumbBotIDs = make(map[string]string)
+		sh.attBmpUserID = uid
 		sh.attBmpMu.Unlock()
-		return bmp
+		for _, bmp := range oldThumbs {
+			if bmp != nil {
+				bmp.ReleasePixels()
+			}
+		}
+		for _, bmp := range oldDrafts {
+			if bmp != nil {
+				bmp.ReleasePixels()
+			}
+		}
+	} else {
+		if sh.draftThumbBitmaps == nil {
+			sh.draftThumbBitmaps = make(map[string]*ui.Bitmap)
+		}
+		if sh.draftThumbBotIDs == nil {
+			sh.draftThumbBotIDs = make(map[string]string)
+		}
+		sh.attBmpUserID = uid
+		if bmp, ok := sh.draftThumbBitmaps[key]; ok && bmp != nil {
+			sh.attBmpMu.Unlock()
+			return bmp
+		}
+		sh.attBmpMu.Unlock()
 	}
-	sh.attBmpMu.Unlock()
 
 	bmp, err := ui.DecodeBitmapScaled(item.LocalBytes, 160)
 	if err != nil || bmp == nil {
 		return nil
 	}
 	sh.attBmpMu.Lock()
+	if sh.attBmpUserID != uid {
+		sh.attBmpMu.Unlock()
+		bmp.ReleasePixels()
+		return nil
+	}
 	if sh.draftThumbBitmaps == nil {
 		sh.draftThumbBitmaps = make(map[string]*ui.Bitmap)
 	}
+	if sh.draftThumbBotIDs == nil {
+		sh.draftThumbBotIDs = make(map[string]string)
+	}
 	sh.draftThumbBitmaps[key] = bmp
+	sh.draftThumbBotIDs[key] = item.BotID
 	sh.attBmpMu.Unlock()
 	return bmp
 }
@@ -211,6 +320,8 @@ type lightboxState struct {
 	items   *ui.Signal[[]protocol.AttachmentDTO]
 	index   *ui.Signal[int]
 	zoom    *ui.Signal[float32]
+	panX    *ui.Signal[float32]
+	panY    *ui.Signal[float32]
 	loading *ui.Signal[bool]
 	errMsg  *ui.Signal[string]
 	bitmap  *ui.Signal[*ui.Bitmap]
@@ -225,6 +336,8 @@ func newLightboxState() *lightboxState {
 		items:   ui.NewSignalFunc([]protocol.AttachmentDTO(nil), nil),
 		index:   ui.NewSignal(0),
 		zoom:    ui.NewSignal[float32](1.0),
+		panX:    ui.NewSignal[float32](0),
+		panY:    ui.NewSignal[float32](0),
 		loading: ui.NewSignal(false),
 		errMsg:  ui.NewSignal(""),
 		bitmap:  ui.NewSignalFunc[*ui.Bitmap](nil, nil),
@@ -239,6 +352,49 @@ func (lb *lightboxState) replaceBitmapOnUI(next *ui.Bitmap) {
 	}
 }
 
+func clampLightboxPan(x, y, zoom float32) (float32, float32) {
+	if zoom <= 1.0 {
+		return 0, 0
+	}
+	maxX := 340*(zoom-1.0) + 120
+	maxY := 260*(zoom-1.0) + 120
+	if x > maxX {
+		x = maxX
+	} else if x < -maxX {
+		x = -maxX
+	}
+	if y > maxY {
+		y = maxY
+	} else if y < -maxY {
+		y = -maxY
+	}
+	return x, y
+}
+
+func (lb *lightboxState) resetPan() {
+	if lb == nil {
+		return
+	}
+	lb.panX.Set(0)
+	lb.panY.Set(0)
+}
+
+func (lb *lightboxState) SetPan(x, y float32) {
+	if lb == nil {
+		return
+	}
+	cx, cy := clampLightboxPan(x, y, lb.zoom.Peek())
+	lb.panX.Set(cx)
+	lb.panY.Set(cy)
+}
+
+func (lb *lightboxState) PanBy(dx, dy float32) {
+	if lb == nil || lb.zoom.Peek() <= 1.0 {
+		return
+	}
+	lb.SetPan(lb.panX.Peek()+dx, lb.panY.Peek()+dy)
+}
+
 func (lb *lightboxState) Open(sh *ShellUI, items []protocol.AttachmentDTO, idx int) {
 	if lb == nil || len(items) == 0 {
 		return
@@ -250,6 +406,7 @@ func (lb *lightboxState) Open(sh *ShellUI, items []protocol.AttachmentDTO, idx i
 	lb.items.Set(cp)
 	lb.index.Set(idx)
 	lb.zoom.Set(1.0)
+	lb.resetPan()
 	lb.errMsg.Set("")
 	lb.open.Set(true)
 	lb.loadCurrent(sh, cp[idx])
@@ -266,8 +423,21 @@ func (lb *lightboxState) Close() {
 	lb.loading.Set(false)
 	lb.errMsg.Set("")
 	lb.zoom.Set(1.0)
+	lb.resetPan()
 	lb.items.Set(nil)
 	lb.replaceBitmapOnUI(nil)
+}
+
+func (lb *lightboxState) CloseIfBot(botID string) {
+	if lb == nil || botID == "" || !lb.open.Peek() {
+		return
+	}
+	for _, it := range lb.items.Peek() {
+		if it.BotID == botID {
+			lb.Close()
+			return
+		}
+	}
 }
 
 func (lb *lightboxState) Step(sh *ShellUI, delta int) {
@@ -284,6 +454,7 @@ func (lb *lightboxState) Step(sh *ShellUI, delta int) {
 	}
 	lb.index.Set(nextIdx)
 	lb.zoom.Set(1.0)
+	lb.resetPan()
 	lb.errMsg.Set("")
 	lb.loadCurrent(sh, items[nextIdx])
 }
@@ -301,6 +472,13 @@ func (lb *lightboxState) AdjustZoom(delta float32) {
 	}
 	next = float32(math.Round(float64(next)*100) / 100)
 	lb.zoom.Set(next)
+	if next <= 1.0 {
+		lb.resetPan()
+	} else {
+		cx, cy := clampLightboxPan(lb.panX.Peek(), lb.panY.Peek(), next)
+		lb.panX.Set(cx)
+		lb.panY.Set(cy)
+	}
 }
 
 func (lb *lightboxState) ResetZoom() {
@@ -308,6 +486,7 @@ func (lb *lightboxState) ResetZoom() {
 		return
 	}
 	lb.zoom.Set(1.0)
+	lb.resetPan()
 }
 
 func (lb *lightboxState) loadCurrent(sh *ShellUI, att protocol.AttachmentDTO) {
@@ -377,74 +556,116 @@ func saveAttachmentToUserPath(sh *ShellUI, att protocol.AttachmentDTO) {
 	if sh == nil || sh.App == nil || att.ID == "" {
 		return
 	}
+	startUID := sh.App.CurrentUserID()
+	if startUID == "" {
+		return
+	}
 	picker := sh.SaveAttachmentFile
 	if picker == nil {
 		picker = defaultSaveAttachmentFile
 	}
-	go func(a protocol.AttachmentDTO) {
+	toastSaveErr := func(desc string) {
+		if sh.App.OnToast != nil {
+			sh.App.RunOnUI(func() {
+				if sh.App.CurrentUserID() == startUID {
+					sh.App.OnToast("保存失败", desc, "error")
+				}
+			})
+		}
+	}
+	go func(a protocol.AttachmentDTO, uid string) {
 		targetPath, err := picker(a.Filename)
 		if err != nil || strings.TrimSpace(targetPath) == "" {
 			return
 		}
+		if sh.App.CurrentUserID() != uid {
+			return
+		}
 		data, _, err := sh.App.FetchAttachmentContent(context.Background(), a)
 		if err != nil {
-			if sh.App.OnToast != nil {
-				sh.App.RunOnUI(func() {
-					sh.App.OnToast("保存失败", "无法下载附件内容", "error")
-				})
-			}
+			toastSaveErr("无法下载附件内容")
+			return
+		}
+		if sh.App.CurrentUserID() != uid {
 			return
 		}
 		dir := filepath.Dir(targetPath)
-		_ = os.MkdirAll(dir, 0o755)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			toastSaveErr("无法创建目标目录，请检查路径权限后重试")
+			return
+		}
 		tmp, err := os.CreateTemp(dir, ".fairy-save-*")
 		if err != nil {
+			toastSaveErr("无法写入目标文件，请检查路径权限后重试")
 			return
 		}
 		tmpPath := tmp.Name()
 		if _, err := tmp.Write(data); err != nil {
 			_ = tmp.Close()
 			_ = os.Remove(tmpPath)
+			toastSaveErr("写入文件失败，请检查磁盘空间与权限后重试")
 			return
 		}
-		_ = tmp.Close()
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			toastSaveErr("写入文件失败，请重试")
+			return
+		}
 		_ = os.Chmod(tmpPath, 0o600)
+		if sh.App.CurrentUserID() != uid {
+			_ = os.Remove(tmpPath)
+			return
+		}
 		if err := os.Rename(tmpPath, targetPath); err != nil {
 			_ = os.Remove(tmpPath)
+			toastSaveErr("无法保存到目标路径，请检查路径权限后重试")
 			return
 		}
 		if sh.App.OnToast != nil {
 			sh.App.RunOnUI(func() {
-				sh.App.OnToast("已保存", filepath.Base(targetPath), "success")
+				if sh.App.CurrentUserID() == uid {
+					sh.App.OnToast("已保存", filepath.Base(targetPath), "success")
+				}
 			})
 		}
-	}(att)
+	}(att, startUID)
 }
 
 func openAttachmentInDefaultApp(sh *ShellUI, att protocol.AttachmentDTO) {
 	if sh == nil || sh.App == nil || att.ID == "" {
 		return
 	}
+	startUID := sh.App.CurrentUserID()
+	if startUID == "" {
+		return
+	}
 	opener := sh.OpenLocalFile
 	if opener == nil {
 		opener = defaultOpenLocalFile
 	}
-	go func(a protocol.AttachmentDTO) {
+	go func(a protocol.AttachmentDTO, uid string) {
 		localPath, err := sh.App.DownloadAttachmentToCacheFile(context.Background(), a)
 		if err != nil {
-			if sh.App.OnToast != nil {
+			if sh.App.OnToast != nil && sh.App.CurrentUserID() == uid {
 				sh.App.RunOnUI(func() {
-					sh.App.OnToast("打开失败", "无法下载文档到本地缓存", "error")
+					if sh.App.CurrentUserID() == uid {
+						sh.App.OnToast("打开失败", "无法下载文档到本地缓存", "error")
+					}
 				})
 			}
 			return
 		}
-		if err := opener(localPath); err != nil && sh.App.OnToast != nil {
+		if sh.App.CurrentUserID() != uid {
+			return
+		}
+		if err := opener(localPath); err != nil && sh.App.OnToast != nil && sh.App.CurrentUserID() == uid {
 			sh.App.RunOnUI(func() {
-				sh.App.OnToast("打开失败", "系统默认应用未能打开该文档", "error")
+				if sh.App.CurrentUserID() == uid {
+					sh.App.OnToast("打开失败", "系统默认应用未能打开该文档", "error")
+				}
 			})
 		}
-	}(att)
+	}(att, startUID)
 }
 
 // --- Document Badge & Helpers ---
@@ -506,22 +727,37 @@ func renderComposerAttachmentQueue(sh *ShellUI, botID string, bs *model.BotChatS
 				})
 			})
 
-			// Surface scanned PDF / truncated document notices cleanly inside composer before send
+			// Surface real parse warnings, non-vision scanned PDF readability notices, and truncation notices cleanly
 			ui.Dynamic(func() {
 				items := bs.DraftAttachments.Get()
-				var hasScannedWarn, hasTruncated bool
+				visionOK := sh.App.ActiveModelSupportsVision.Get()
+				var warnNotices []string
+				seenWarn := make(map[string]struct{})
+				addWarn := func(msg string) {
+					msg = strings.TrimSpace(msg)
+					if msg == "" {
+						return
+					}
+					if _, exists := seenWarn[msg]; !exists {
+						seenWarn[msg] = struct{}{}
+						warnNotices = append(warnNotices, msg)
+					}
+				}
+				var hasTruncated bool
 				for _, it := range items {
 					if it.DTO != nil {
-						if strings.TrimSpace(it.DTO.ParseWarning) != "" {
-							hasScannedWarn = true
+						if w := strings.TrimSpace(it.DTO.ParseWarning); w != "" {
+							addWarn(w)
+						} else if !visionOK && it.DTO.IsScannedPDF {
+							addWarn(protocol.ScannedPDFUnreadableWarning)
 						}
 						if it.DTO.ExtractedTruncated {
 							hasTruncated = true
 						}
 					}
 				}
-				if hasScannedWarn {
-					flatInlineNotice(memoryWarnColor(), warnSoftColor(), protocol.ScannedPDFUnreadableWarning)
+				for _, w := range warnNotices {
+					flatInlineNotice(memoryWarnColor(), warnSoftColor(), w)
 				}
 				if hasTruncated {
 					flatInlineNotice(s.Palette.TextMuted, subtleFillColor(), protocol.DocumentTruncatedNotice)
@@ -595,6 +831,7 @@ func renderDraftImageTile(sh *ShellUI, botID string, item model.DraftAttachment)
 				s.Hover(s.Background(s.RGBA(0, 0, 0, 0.82))),
 			).
 			OnClick(func() {
+				sh.releaseDraftBitmap(item.LocalID)
 				sh.App.RemoveDraftAttachment(context.Background(), botID, item.LocalID)
 			}).
 			Children(func() {
@@ -670,6 +907,7 @@ func renderDraftDocCapsule(sh *ShellUI, botID string, item model.DraftAttachment
 				s.NoShrink(true),
 			).
 			OnClick(func() {
+				sh.releaseDraftBitmap(item.LocalID)
 				sh.App.RemoveDraftAttachment(context.Background(), botID, item.LocalID)
 			}).
 			Children(func() {
@@ -858,13 +1096,22 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 				})
 		})
 
-		if strings.TrimSpace(doc.ParseWarning) != "" {
-			ui.Text(protocol.ScannedPDFUnreadableWarning).Style(
+		if w := strings.TrimSpace(doc.ParseWarning); w != "" {
+			ui.Text(w).Style(
 				s.FontSize(11),
 				s.TextColor(metaCol),
 				s.LineHeight(1.35),
 			)
-		} else if doc.ExtractedTruncated {
+		} else if doc.IsScannedPDF {
+			ui.Show(func() bool { return !sh.App.ActiveModelSupportsVision.Get() }, func() {
+				ui.Text(protocol.ScannedPDFUnreadableWarning).Style(
+					s.FontSize(11),
+					s.TextColor(metaCol),
+					s.LineHeight(1.35),
+				)
+			})
+		}
+		if doc.ExtractedTruncated {
 			ui.Text(protocol.DocumentTruncatedNotice).Style(
 				s.FontSize(11),
 				s.TextColor(metaCol),
@@ -965,38 +1212,72 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 						})
 					})
 
-					// Center image stage
-					ui.Box().Style(
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						s.Padding(64, 72),
-					).OnClick(func() {}).Children(func() {
-						ui.Dynamic(func() {
-							bmp := lb.bitmap.Get()
-							errText := lb.errMsg.Get()
-							loading := lb.loading.Get()
-							zoom := lb.zoom.Get()
-							if bmp != nil {
-								baseW := float32(680)
-								baseH := float32(520)
-								ui.Image(bmp).
-									Fit(ui.Contain).
-									Style(
-										s.MaxWidth(baseW*zoom),
-										s.MaxHeight(baseH*zoom),
-										s.Radius(8),
+					// Center image stage (supports drag-to-pan when zoomed > 100%)
+					var dragging bool
+					var dragLastX, dragLastY float32
+					ui.Box().
+						Label("大图舞台").
+						Style(
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Padding(64, 72),
+						).
+						OnPointer(func(ev ui.PointerEvent) {
+							switch ev.Kind {
+							case ui.PointerPress:
+								if ev.Button == 0 && lb.zoom.Peek() > 1.0 {
+									dragging = true
+									dragLastX = ev.Window.X
+									dragLastY = ev.Window.Y
+								}
+							case ui.PointerMove:
+								if dragging {
+									dx := ev.Window.X - dragLastX
+									dy := ev.Window.Y - dragLastY
+									dragLastX = ev.Window.X
+									dragLastY = ev.Window.Y
+									lb.PanBy(dx, dy)
+								}
+							case ui.PointerRelease, ui.PointerCancel:
+								dragging = false
+							}
+						}).
+						OnClick(func() {}).
+						Children(func() {
+							ui.Dynamic(func() {
+								bmp := lb.bitmap.Get()
+								errText := lb.errMsg.Get()
+								loading := lb.loading.Get()
+								if bmp != nil {
+									const (
+										baseW float32 = 680
+										baseH float32 = 520
 									)
-								return
-							}
-							if errText != "" {
-								ui.Text(errText).Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.85)))
-								return
-							}
-							if loading {
-								ui.Text("正在加载原图…").Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
-							}
+									ui.Image(bmp).
+										Fit(ui.Contain).
+										Style(
+											s.Dynamic(func() s.Attr {
+												z := lb.zoom.Get()
+												return s.Of(
+													s.MaxWidth(baseW*z),
+													s.MaxHeight(baseH*z),
+												)
+											}),
+											s.X(lb.panX),
+											s.Y(lb.panY),
+											s.Radius(8),
+										)
+									return
+								}
+								if errText != "" {
+									ui.Text(errText).Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.85)))
+									return
+								}
+								if loading {
+									ui.Text("正在加载原图…").Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
+								}
+							})
 						})
-					})
 
 					// Multi-image left/right navigation buttons
 					ui.Show(func() bool { return len(lb.items.Get()) > 1 }, func() {

@@ -133,7 +133,6 @@ func renderAdminViewBody(sh *ShellUI) {
 func refreshAdminAndUserModels(ctx context.Context, sh *ShellUI) {
 	_ = sh.App.LoadAdminAll(ctx)
 	userModels, err := sh.App.Client.ListModels(ctx)
-	var syncedModels []protocol.ModelDTO
 	sh.App.RunOnUI(func() {
 		var enabledFromAdmin []protocol.ModelDTO
 		for _, m := range sh.App.AdminModels.Peek() {
@@ -141,15 +140,13 @@ func refreshAdminAndUserModels(ctx context.Context, sh *ShellUI) {
 				enabledFromAdmin = append(enabledFromAdmin, m.ModelDTO)
 			}
 		}
+		nextModels := enabledFromAdmin
 		if err == nil && (len(userModels) > 0 || len(enabledFromAdmin) == 0) {
-			sh.App.Models.Set(userModels)
-			syncedModels = userModels
-			return
+			nextModels = userModels
 		}
-		sh.App.Models.Set(enabledFromAdmin)
-		syncedModels = enabledFromAdmin
+		sh.App.Models.Set(nextModels)
+		sh.App.SyncActiveModelVisionOnUI(nextModels)
 	})
-	sh.App.SyncActiveModelVisionFromModels(syncedModels)
 }
 
 func providerIndexFromModelProvider(p protocol.ModelProvider) int {

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"path/filepath"
@@ -59,11 +60,11 @@ type App struct {
 	handler           http.Handler
 }
 
-func New(cfg config.Config, st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache) *App {
+func New(cfg config.Config, st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache) (*App, error) {
 	return NewWithOptions(cfg, st, bus, cache, Options{})
 }
 
-func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache, opts Options) *App {
+func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache, opts Options) (*App, error) {
 	if bus == nil {
 		bus = realtime.NewMemoryBus()
 	}
@@ -82,16 +83,11 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	attStorage := opts.AttachmentStorage
 	if attStorage == nil {
 		if dataDir := strings.TrimSpace(cfg.DataDir); dataDir != "" {
-			if fsStore, err := attachment.NewLocalFSStorage(filepath.Join(dataDir, "attachments")); err == nil {
-				attStorage = fsStore
-			} else {
-				logger := opts.Logger
-				if logger == nil {
-					logger = slog.Default()
-				}
-				logger.Warn("failed to initialize local attachment storage; falling back to memory storage", "data_dir", dataDir, "error", err)
-				attStorage = attachment.NewMemoryAttachmentStorage()
+			fsStore, err := attachment.NewLocalFSStorage(filepath.Join(dataDir, "attachments"))
+			if err != nil {
+				return nil, fmt.Errorf("initialize local attachment storage (%s): %w", dataDir, err)
 			}
+			attStorage = fsStore
 		} else {
 			attStorage = attachment.NewMemoryAttachmentStorage()
 		}
@@ -178,7 +174,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		Worker:            bgWorker,
 		mux:               mux,
 		handler:           handler,
-	}
+	}, nil
 }
 
 func (a *App) Handler() http.Handler {

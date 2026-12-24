@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -63,11 +64,41 @@ func TestV21_AttachmentValidationAndFolderRejection(t *testing.T) {
 		t.Fatalf("valid markdown rejected: kind=%q err=%v", kind, err)
 	}
 
-	// Disallowed extensions (.svg, .exe, .html)
-	for _, name := range []string{"bad.svg", "virus.exe", "page.html"} {
-		if _, _, err := ValidateLocalAttachment(name, []byte("hello world")); err == nil {
-			t.Fatalf("expected disallowed extension %s to be rejected", name)
+	// Allowed code/markup files including .html (forced to text/plain), .vue, .tsx
+	kind, mime, err = ValidateLocalAttachment("page.html", []byte("<!doctype html><html><body><script>alert(1)</script></body></html>"))
+	if err != nil || kind != protocol.AttachmentKindDocument || mime != "text/plain; charset=utf-8" {
+		t.Fatalf("expected .html accepted as safe text/plain document, got kind=%q mime=%q err=%v", kind, mime, err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"App.vue", "<template><svg></svg></template><script setup>const x = 1</script>"},
+		{"Icon.tsx", "export const Icon = () => <svg viewBox='0 0 16 16'/>"},
+	} {
+		if k, _, err := ValidateLocalAttachment(tc.name, []byte(tc.body)); err != nil || k != protocol.AttachmentKindDocument {
+			t.Fatalf("expected %s accepted as document, got kind=%q err=%v", tc.name, k, err)
 		}
+	}
+
+	// Disallowed extensions (.svg, .exe, unknown .xyz) and executable binary magic
+	for _, name := range []string{"bad.svg", "virus.exe", "unknown.xyz"} {
+		if _, _, err := ValidateLocalAttachment(name, []byte("hello world")); err == nil {
+			t.Fatalf("expected disallowed/unknown extension %s to be rejected", name)
+		}
+	}
+	if _, _, err := ValidateLocalAttachment("disguised.txt", []byte{0x7F, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00}); err == nil {
+		t.Fatalf("expected ELF binary disguised as .txt to be rejected")
+	}
+
+	// Image dimensions: 5K Retina (5120x16) accepted, >8192px (8200x16) rejected
+	retinaPNG := makeV21TestPNG(t, 5120, 16, 20, 100, 180)
+	if k, m, err := ValidateLocalAttachment("retina5k.png", retinaPNG); err != nil || k != protocol.AttachmentKindImage || m != "image/png" {
+		t.Fatalf("expected 5120x16 5K Retina PNG accepted, got kind=%q mime=%q err=%v", k, m, err)
+	}
+	tooWidePNG := makeV21TestPNG(t, 8200, 16, 20, 100, 180)
+	if _, _, err := ValidateLocalAttachment("toowide.png", tooWidePNG); err == nil {
+		t.Fatalf("expected 8200x16 PNG (>8192px) to be rejected")
 	}
 
 	// Oversized image (>10MB)
@@ -507,5 +538,196 @@ func TestV21_CrossAccountIsolationAndDeleteBotCacheCleanup(t *testing.T) {
 	}
 	if app.ActiveVisionSupported() {
 		t.Fatalf("expected ActiveModelSupportsVision reset to false after Logout")
+	}
+}
+
+func TestV21_ScannedPDFAllowedOnNonVisionModel(t *testing.T) {
+	var sendCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/attachments"):
+			_ = r.ParseMultipartForm(16 << 20)
+			_, hdr, _ := r.FormFile("file")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.AttachmentDTO{
+				ID:           "att-scanned-1",
+				BotID:        "bot-1",
+				Kind:         protocol.AttachmentKindDocument,
+				Filename:     hdr.Filename,
+				MIMEType:     "application/pdf",
+				IsScannedPDF: true,
+				ParseWarning: "",
+				Status:       protocol.AttachmentStatusPending,
+				CreatedAt:    time.Now().UTC(),
+			}})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
+			sendCalls.Add(1)
+			now := time.Now().UTC()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.SendMessageResponse{
+				RunID:            "run-scan",
+				UserMessage:      protocol.MessageDTO{ID: "u-scan", BotID: "bot-1", Role: protocol.MessageRoleUser, Seq: 1, Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				AssistantMessage: protocol.MessageDTO{ID: "a-scan", BotID: "bot-1", Role: protocol.MessageRoleAssistant, Seq: 2, Status: protocol.MessageStatusStreaming, CreatedAt: now},
+			}})
+		case strings.Contains(r.URL.Path, "/stream"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: run.done\ndata: {\"run_id\":\"run-scan\",\"message_id\":\"a-scan\",\"content\":\"ok\",\"status\":\"completed\"}\n\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := OpenLocalStore(filepath.Join(t.TempDir(), "v21-scan.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer store.Close()
+
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-scan", secrets, nil)
+	_ = client.SetTokens("tok-1", time.Now().Add(time.Hour), "ref-1")
+	app := NewAppState(store, client, secrets)
+	defer app.Shutdown()
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.SetGate(GateReady)
+	app.SetActiveModelSupportsVision(false)
+	app.SetBots([]protocol.BotDTO{{ID: "bot-1", Name: "Fairy"}})
+	app.SetSelectedBotID("bot-1")
+
+	ctx := context.Background()
+	if _, err := app.EnqueueDraftAttachmentBytes(ctx, "bot-1", "scan.pdf", []byte("%PDF-1.4\n%scanned")); err != nil {
+		t.Fatalf("enqueue scanned pdf: %v", err)
+	}
+	waitUntilV21(t, 2*time.Second, func() bool {
+		d := app.DraftAttachmentsForBot("bot-1")
+		return len(d) == 1 && d[0].Status == DraftAttachmentReady
+	}, "scanned pdf ready")
+
+	drafts := app.DraftAttachmentsForBot("bot-1")
+	if DraftNeedsVision(drafts) {
+		t.Fatalf("DraftNeedsVision must return false for scanned PDF (matches backend non-blocking degradation)")
+	}
+	if !DraftHasScannedPDF(drafts) {
+		t.Fatalf("expected DraftHasScannedPDF=true")
+	}
+	if _, err := app.SendComposerMessage(ctx, "bot-1", "总结一下", nil); err != nil {
+		t.Fatalf("expected scanned PDF send to succeed on non-vision model, got %v", err)
+	}
+	if sendCalls.Load() != 1 {
+		t.Fatalf("expected 1 send call, got %d", sendCalls.Load())
+	}
+}
+
+func TestV21_RuneSafeFilenameSanitizationAndCachePathLimit(t *testing.T) {
+	// 100 Chinese characters (300 UTF-8 bytes) + ".pdf" -> must truncate on valid UTF-8 rune boundary <= 255 bytes.
+	longChinese := strings.Repeat("中文架构规范", 20) + ".pdf"
+	sanitized := SanitizeAttachmentFilename(longChinese)
+	if !utf8.ValidString(sanitized) {
+		t.Fatalf("SanitizeAttachmentFilename produced invalid UTF-8: %q", sanitized)
+	}
+	if len(sanitized) > 255 || !strings.HasSuffix(sanitized, ".pdf") {
+		t.Fatalf("expected <=255 bytes ending in .pdf, got len=%d name=%q", len(sanitized), sanitized)
+	}
+
+	// DownloadAttachmentToCacheFile with long attID + long Chinese filename must succeed without ENAMETOOLONG.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write([]byte("%PDF-1.4\nhello"))
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	store, err := OpenLocalStore(filepath.Join(tmpDir, "v21-utf8.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer store.Close()
+
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-utf8", secrets, nil)
+	_ = client.SetTokens("tok-1", time.Now().Add(time.Hour), "ref-1")
+	app := NewAppState(store, client, secrets)
+	app.SetAttachmentCacheDir(filepath.Join(tmpDir, "cache"))
+	defer app.Shutdown()
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-utf8", Status: protocol.UserStatusActive})
+
+	dst, err := app.DownloadAttachmentToCacheFile(context.Background(), protocol.AttachmentDTO{
+		ID:       "12345678-1234-1234-1234-1234567890ab",
+		BotID:    "bot-utf8",
+		Kind:     protocol.AttachmentKindDocument,
+		Filename: longChinese,
+	})
+	if err != nil {
+		t.Fatalf("DownloadAttachmentToCacheFile long Chinese name failed: %v", err)
+	}
+	base := filepath.Base(dst)
+	if !utf8.ValidString(base) || len(base) > 255 || !strings.HasSuffix(base, ".pdf") {
+		t.Fatalf("expected cache basename valid UTF-8 <=255 bytes ending in .pdf, got len=%d base=%q", len(base), base)
+	}
+}
+
+func TestV21_DefaultAttachmentCacheDirCleanup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/attachments/"):
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("secret default cache doc"))
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/bots/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/logout"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	// Isolate TMPDIR to a test temp dir without calling SetAttachmentCacheDir (exercises default cache dir fallback).
+	t.Setenv("TMPDIR", t.TempDir())
+	store, err := OpenLocalStore(filepath.Join(t.TempDir(), "v21-default-cache.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer store.Close()
+
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-defcache", secrets, nil)
+	_ = client.SetTokens("tok-1", time.Now().Add(time.Hour), "ref-1")
+	app := NewAppState(store, client, secrets)
+	defer app.Shutdown()
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-defcache", Status: protocol.UserStatusActive})
+	app.SetGate(GateReady)
+	app.SetBots([]protocol.BotDTO{{ID: "bot-d1", Name: "D1"}, {ID: "bot-d2", Name: "D2"}})
+
+	f1, err := app.DownloadAttachmentToCacheFile(context.Background(), protocol.AttachmentDTO{
+		ID: "att-d1", BotID: "bot-d1", Kind: protocol.AttachmentKindDocument, Filename: "d1.txt",
+	})
+	if err != nil {
+		t.Fatalf("download d1: %v", err)
+	}
+	if _, err := os.Stat(f1); err != nil {
+		t.Fatalf("expected f1 on disk: %v", err)
+	}
+	if err := app.DeleteBot(context.Background(), "bot-d1"); err != nil {
+		t.Fatalf("DeleteBot bot-d1: %v", err)
+	}
+	if _, err := os.Stat(f1); !os.IsNotExist(err) {
+		t.Fatalf("expected default cache dir file deleted on DeleteBot, stat err=%v", err)
+	}
+
+	f2, err := app.DownloadAttachmentToCacheFile(context.Background(), protocol.AttachmentDTO{
+		ID: "att-d2", BotID: "bot-d2", Kind: protocol.AttachmentKindDocument, Filename: "d2.txt",
+	})
+	if err != nil {
+		t.Fatalf("download d2: %v", err)
+	}
+	app.Logout(context.Background(), false)
+	if _, err := os.Stat(f2); !os.IsNotExist(err) {
+		t.Fatalf("expected default cache dir file deleted on Logout, stat err=%v", err)
 	}
 }

@@ -152,20 +152,26 @@ func (s *Service) DeletePending(ctx context.Context, userID, attachmentID string
 	return nil
 }
 
-// GetContent verifies user ownership and opens the raw blob stream.
-func (s *Service) GetContent(ctx context.Context, userID, attachmentID string) (store.Attachment, io.ReadCloser, error) {
-	att, err := s.store.GetAttachmentByID(ctx, userID, attachmentID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return store.Attachment{}, nil, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "attachment not found")
-		}
-		return store.Attachment{}, nil, err
-	}
+// OpenContentForAttachment opens the raw blob stream for an already-authorized attachment record.
+func (s *Service) OpenContentForAttachment(ctx context.Context, att store.Attachment) (io.ReadCloser, error) {
 	rc, err := s.storage.Open(ctx, att.StorageKey)
 	if err != nil {
 		if errors.Is(err, ErrBlobNotFound) {
-			return store.Attachment{}, nil, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "attachment content not found")
+			return nil, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "attachment content not found")
 		}
+		return nil, err
+	}
+	return rc, nil
+}
+
+// GetContent verifies user ownership and opens the raw blob stream.
+func (s *Service) GetContent(ctx context.Context, userID, attachmentID string) (store.Attachment, io.ReadCloser, error) {
+	att, err := s.GetMetadata(ctx, userID, attachmentID)
+	if err != nil {
+		return store.Attachment{}, nil, err
+	}
+	rc, err := s.OpenContentForAttachment(ctx, att)
+	if err != nil {
 		return store.Attachment{}, nil, err
 	}
 	return att, rc, nil
@@ -213,43 +219,51 @@ func (s *Service) RunGC(ctx context.Context, now time.Time) (int, int, error) {
 	return swept, deleted, err
 }
 
-// FlushBlobGC processes due entries in attachment_blob_gc and removes physical files from AttachmentStorage.
+// FlushBlobGC processes due entries in attachment_blob_gc inside a transaction (using FOR UPDATE SKIP LOCKED
+// in PostgresStore) so concurrent workers never delete the same batch of GC rows simultaneously.
 func (s *Service) FlushBlobGC(ctx context.Context, now time.Time, limit int) (int, error) {
 	if now.IsZero() {
 		now = s.now()
 	} else {
 		now = now.UTC()
 	}
-	items, err := s.store.ListDueAttachmentBlobGC(ctx, now, limit)
-	if err != nil {
-		return 0, err
-	}
 	deleted := 0
 	var firstErr error
-	for _, it := range items {
-		if err := ctx.Err(); err != nil {
-			return deleted, err
+	txErr := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		items, err := tx.ListDueAttachmentBlobGC(ctx, now, limit)
+		if err != nil {
+			return err
 		}
-		if strings.TrimSpace(it.StorageKey) != "" {
-			if delErr := s.storage.Delete(ctx, it.StorageKey); delErr != nil && !errors.Is(delErr, ErrBlobNotFound) {
-				backoff := time.Minute * time.Duration(1<<min(it.Attempts, 5))
-				if backoff > blobGCMaxBackoff {
-					backoff = blobGCMaxBackoff
+		for _, it := range items {
+			if err := ctx.Err(); err != nil {
+				firstErr = err
+				return nil
+			}
+			if strings.TrimSpace(it.StorageKey) != "" {
+				if delErr := s.storage.Delete(ctx, it.StorageKey); delErr != nil && !errors.Is(delErr, ErrBlobNotFound) {
+					backoff := time.Minute * time.Duration(1<<min(it.Attempts, 5))
+					if backoff > blobGCMaxBackoff {
+						backoff = blobGCMaxBackoff
+					}
+					_ = tx.MarkAttachmentBlobGCAttempt(ctx, it.ID, now.Add(backoff))
+					if firstErr == nil {
+						firstErr = delErr
+					}
+					continue
 				}
-				_ = s.store.MarkAttachmentBlobGCAttempt(ctx, it.ID, now.Add(backoff))
+			}
+			if err := tx.DeleteAttachmentBlobGC(ctx, it.ID); err != nil {
 				if firstErr == nil {
-					firstErr = delErr
+					firstErr = err
 				}
 				continue
 			}
+			deleted++
 		}
-		if err := s.store.DeleteAttachmentBlobGC(ctx, it.ID); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		deleted++
+		return nil
+	})
+	if txErr != nil {
+		return deleted, txErr
 	}
 	return deleted, firstErr
 }

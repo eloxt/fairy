@@ -469,10 +469,12 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 	}
 
 	// Re-check model vision capability against any attachments already bound to the retried user message.
-	if attMap, attErr := s.store.ListAttachmentsByMessageIDs(ctx, userID, []string{userMsg.ID}); attErr == nil {
-		if err := validateModelVisionForAttachments(model, attMap[userMsg.ID]); err != nil {
-			return protocol.SendMessageResponse{}, err
-		}
+	attMap, err := s.store.ListAttachmentsByMessageIDs(ctx, userID, []string{userMsg.ID})
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+	if err := validateModelVisionForAttachments(model, attMap[userMsg.ID]); err != nil {
+		return protocol.SendMessageResponse{}, err
 	}
 
 	runID := uuid.NewString()

@@ -59,9 +59,12 @@ func newPhase2TestEnv(t *testing.T, fp *llm.FakeProvider, fe *llm.FakeEmbedder) 
 	router.RegisterProvider(protocol.ProviderGemini, fp)
 	router.SetEmbedder(fe)
 
-	application := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
+	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
 		LLMRouter: router,
 	})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions: %v", err)
+	}
 	if err := application.Bootstrap(context.Background()); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
