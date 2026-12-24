@@ -250,6 +250,9 @@ func (d *DesktopShell) InitTrayAndNotifications() {
 //   - If an approvalID is embedded (fairy:approval:<botID>:<approvalID>), highlights that approval card.
 func (d *DesktopShell) HandleNotificationClick(id string) {
 	model.RouteNotificationClick(id, model.NotificationRouteActions{
+		CanRouteBot: func(botID string) bool {
+			return d.sh != nil && d.sh.App != nil && d.sh.App.IsReady() && d.sh.App.HasCachedBot(botID)
+		},
 		HasStandaloneWindow: func(botID string) bool {
 			return d.sh != nil && d.sh.StandaloneWindows != nil && d.sh.StandaloneWindows.HasOpen(botID)
 		},

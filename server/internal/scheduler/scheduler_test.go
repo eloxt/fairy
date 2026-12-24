@@ -743,3 +743,111 @@ func TestScheduler_ActiveCapAndGracefulShutdown(t *testing.T) {
 		t.Fatalf("scheduler.Run did not exit promptly after context cancel")
 	}
 }
+
+func TestScheduler_ConcurrentCreateActiveCapNoTOCTOU(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	user, bot := seedUserAndBot(t, st)
+	clk := newManualClock(time.Date(2026, 6, 1, 7, 0, 0, 0, time.UTC))
+	svc := NewService(st, bus, &stubTurnRunner{})
+	svc.SetClock(clk)
+
+	// Configure policy cap = 5.
+	if _, err := st.SetSetting(ctx, "schedule_policy", []byte(`{"max_active_per_user":5,"catchup_window_minutes":15,"once_late_notice_max_hours":24,"max_consecutive_failures":3}`)); err != nil {
+		t.Fatalf("set policy: %v", err)
+	}
+
+	const totalAttempts = 16
+	var (
+		succeeded atomic.Int32
+		rejected  atomic.Int32
+		wg        sync.WaitGroup
+	)
+	wg.Add(totalAttempts)
+	for i := 0; i < totalAttempts; i++ {
+		go func() {
+			defer wg.Done()
+			_, err := svc.CreateSchedule(ctx, user.ID, protocol.CreateScheduleRequest{
+				BotID:       bot.ID,
+				Title:       "并发上限测试",
+				Instruction: "验证原子锁防 TOCTOU",
+				Kind:        protocol.ScheduleKindDaily,
+				TimeOfDay:   "09:00",
+				Timezone:    "UTC",
+			}, "ui", "")
+			if err == nil {
+				succeeded.Add(1)
+			} else {
+				rejected.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if succeeded.Load() != 5 || rejected.Load() != totalAttempts-5 {
+		t.Fatalf("expected exactly 5 succeeded and %d rejected under concurrency, got ok=%d rej=%d",
+			totalAttempts-5, succeeded.Load(), rejected.Load())
+	}
+	activeCount, err := st.CountActiveSchedules(ctx, user.ID)
+	if err != nil || activeCount != 5 {
+		t.Fatalf("expected activeCount=5, got %d err=%v", activeCount, err)
+	}
+}
+
+func TestScheduler_DuplicateWindowConflictSkipsCleanlyWithoutHotLoop(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	user, bot := seedUserAndBot(t, st)
+	runner := &stubTurnRunner{}
+	clk := newManualClock(time.Date(2026, 6, 1, 7, 50, 0, 0, time.UTC))
+	svc := NewService(st, bus, runner)
+	svc.SetClock(clk)
+
+	sc, err := svc.CreateSchedule(ctx, user.ID, protocol.CreateScheduleRequest{
+		BotID:       bot.ID,
+		Title:       "冲突窗口测试",
+		Instruction: "不重复触发",
+		Kind:        protocol.ScheduleKindDaily,
+		TimeOfDay:   "08:00",
+		Timezone:    "UTC",
+	}, "ui", "")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	// Pre-seed the exact (schedule_id, window_key) as already completed.
+	dueAt := time.Date(2026, 6, 1, 8, 0, 0, 0, time.UTC)
+	wk := WindowKey(protocol.ScheduleKindDaily, dueAt, "UTC")
+	if _, created, err := st.TryCreateScheduleRun(ctx, store.ScheduleRun{
+		ID:           uuid.NewString(),
+		ScheduleID:   sc.ID,
+		UserID:       user.ID,
+		BotID:        bot.ID,
+		WindowKey:    wk,
+		ScheduledFor: dueAt,
+		Status:       protocol.ScheduleRunStatusSucceeded,
+		CreatedAt:    dueAt,
+		UpdatedAt:    dueAt,
+	}); err != nil || !created {
+		t.Fatalf("seed existing window run failed: created=%v err=%v", created, err)
+	}
+
+	// Clock arrives at 08:01 UTC -> conflict must skip execution AND advance next_run_at to June 2 08:00.
+	clk.Set(time.Date(2026, 6, 1, 8, 1, 0, 0, time.UTC))
+	if err := svc.Tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if runner.ExecCount() != 0 {
+		t.Fatalf("expected 0 executions on duplicate window conflict, got %d", runner.ExecCount())
+	}
+	updated, err := st.GetScheduleByID(ctx, user.ID, sc.ID)
+	if err != nil {
+		t.Fatalf("get schedule: %v", err)
+	}
+	wantNext := time.Date(2026, 6, 2, 8, 0, 0, 0, time.UTC)
+	if updated.NextRunAt == nil || !updated.NextRunAt.Equal(wantNext) {
+		t.Fatalf("expected next_run_at advanced to %v on conflict to avoid hot loop, got %v", wantNext, updated.NextRunAt)
+	}
+}

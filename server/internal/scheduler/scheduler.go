@@ -39,14 +39,7 @@ func busyBackoffDelay(attempt int) time.Duration {
 
 // Run starts the two-phase proactive scheduler loop until ctx is canceled (zero goroutine leaks).
 func (s *Service) Run(ctx context.Context) {
-	scanInterval := s.scanInterval
-	if scanInterval <= 0 {
-		scanInterval = DefaultScanInterval
-	}
-	queueInterval := s.queueInterval
-	if queueInterval <= 0 {
-		queueInterval = DefaultQueueInterval
-	}
+	scanInterval, queueInterval := s.getIntervals()
 
 	scanTicker := time.NewTicker(scanInterval)
 	defer scanTicker.Stop()
@@ -167,6 +160,21 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 					return runErr
 				}
 				if !created {
+					// Duplicate (schedule_id, window_key) conflict: skip triggering, but advance next_run_at
+					// so ListDueSchedules does not hot-loop on an already-recorded window.
+					if sc.Kind == protocol.ScheduleKindOnce {
+						sc.NextRunAt = nil
+					} else {
+						base := now
+						if dueAt.After(base) {
+							base = dueAt
+						}
+						if next, calcErr := ComputeNextRun(scheduleToSpec(sc), base); calcErr == nil {
+							sc.NextRunAt = &next
+						}
+					}
+					sc.UpdatedAt = now
+					_, _ = tx.UpdateSchedule(ctx, sc)
 					continue
 				}
 				processed++
@@ -224,6 +232,11 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 					return runErr
 				}
 				if !created {
+					if next, calcErr := ComputeNextRun(scheduleToSpec(sc), now); calcErr == nil {
+						sc.NextRunAt = &next
+						sc.UpdatedAt = now
+						_, _ = tx.UpdateSchedule(ctx, sc)
+					}
 					continue
 				}
 				processed++
@@ -369,6 +382,7 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 	}
 
 	// Post gentle late-notice messages outside the scan transaction.
+	runner := s.getTurnRunner()
 	for _, ln := range lateNotices {
 		reminderBody := strings.TrimSpace(ln.schedule.Instruction)
 		if reminderBody == "" {
@@ -378,8 +392,8 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 		noticeText := fmt.Sprintf("原定 %s 的提醒因服务维护未能准点送达：%s", hhmm, reminderBody)
 
 		var msgID string
-		if s.turnRunner != nil {
-			if msgDTO, postErr := s.turnRunner.PostSystemAssistantMessage(ctx, ln.schedule.UserID, ln.schedule.BotID, noticeText); postErr == nil {
+		if runner != nil {
+			if msgDTO, postErr := runner.PostSystemAssistantMessage(ctx, ln.schedule.UserID, ln.schedule.BotID, noticeText); postErr == nil {
 				msgID = msgDTO.ID
 				_, _ = s.store.CompleteScheduleRun(ctx, ln.run.ID, protocol.ScheduleRunStatusLateNoticed, &msgID, nil, "late_noticed_after_downtime", now)
 			}
@@ -403,7 +417,8 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 // claims due queued schedule_runs and runs them sequentially via TurnRunner,
 // backing off smoothly on ErrBotBusy and auto-pausing after consecutive failures reach policy limit.
 func (s *Service) ProcessQueuedRuns(ctx context.Context) (int, error) {
-	if s.turnRunner == nil {
+	runner := s.getTurnRunner()
+	if runner == nil {
 		return 0, nil
 	}
 	processed := 0
@@ -420,12 +435,12 @@ func (s *Service) ProcessQueuedRuns(ctx context.Context) (int, error) {
 			break
 		}
 		processed++
-		s.executeClaimedRun(ctx, *run)
+		s.executeClaimedRun(ctx, runner, *run)
 	}
 	return processed, nil
 }
 
-func (s *Service) executeClaimedRun(ctx context.Context, run store.ScheduleRun) {
+func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run store.ScheduleRun) {
 	now := s.now()
 	sc, err := s.store.GetScheduleByIDInternal(ctx, run.ScheduleID)
 	if err != nil || sc.Status == protocol.ScheduleStatusDeleted {
@@ -443,7 +458,7 @@ func (s *Service) executeClaimedRun(ctx context.Context, run store.ScheduleRun) 
 		return
 	}
 
-	res, execErr := s.turnRunner.ExecuteScheduledTurn(ctx, ScheduledTurnInput{
+	res, execErr := runner.ExecuteScheduledTurn(ctx, ScheduledTurnInput{
 		UserID:        sc.UserID,
 		Bot:           bot,
 		Schedule:      sc,
@@ -589,8 +604,10 @@ func (s *Service) executeClaimedRun(ctx context.Context, run store.ScheduleRun) 
 			updatedDTO.ConsecutiveFailures,
 		)
 		var noticeMsgID string
-		if msgDTO, pErr := s.turnRunner.PostSystemAssistantMessage(ctx, sc.UserID, sc.BotID, notice); pErr == nil {
-			noticeMsgID = msgDTO.ID
+		if runner != nil {
+			if msgDTO, pErr := runner.PostSystemAssistantMessage(ctx, sc.UserID, sc.BotID, notice); pErr == nil {
+				noticeMsgID = msgDTO.ID
+			}
 		}
 		s.publishScheduleTriggered(ctx, sc.UserID, protocol.ScheduleTriggeredEventData{
 			BotID:         bot.ID,

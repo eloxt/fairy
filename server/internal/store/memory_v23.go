@@ -325,7 +325,7 @@ func (m *MemoryStore) RequeueScheduleRun(_ context.Context, runID string, retryA
 	defer unlock()
 
 	r, ok := m.state.scheduleRuns[runID]
-	if !ok {
+	if !ok || r.Status != protocol.ScheduleRunStatusRunning {
 		return ScheduleRun{}, ErrNotFound
 	}
 	t := retryAfter.UTC()
@@ -343,7 +343,7 @@ func (m *MemoryStore) CompleteScheduleRun(_ context.Context, runID string, statu
 	defer unlock()
 
 	r, ok := m.state.scheduleRuns[runID]
-	if !ok {
+	if !ok || (r.Status != protocol.ScheduleRunStatusRunning && r.Status != protocol.ScheduleRunStatusLateNoticed) {
 		return ScheduleRun{}, ErrNotFound
 	}
 	if finishedAt.IsZero() {

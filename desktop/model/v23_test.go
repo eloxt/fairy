@@ -451,3 +451,90 @@ func TestV23SchedulesClientTimezoneHeaderSSECacheIsolationAndAdminSettings(t *te
 		t.Fatalf("AdminUpdateSystemSettings failed: %+v err=%v", updatedSys, err)
 	}
 }
+
+func TestV23MalformedHostileNotificationIDsAndCrossAccountRouteGuard(t *testing.T) {
+	overlong := "fairy:approval:bot-1:" + string(make([]byte, 300))
+	overlongASCII := "fairy:approval:bot-1:"
+	for len(overlongASCII) < 300 {
+		overlongASCII += "a"
+	}
+	malformed := []string{
+		"",
+		"   ",
+		"fairy:",
+		"fairy:chat",
+		"fairy:chat:",
+		"fairy:chat:bot-1:extra",
+		"fairy:schedule:bot-1",
+		"fairy:schedule:bot-1:",
+		"fairy:schedule::run-1",
+		"fairy:schedule:bot-1:run-1:extra",
+		"fairy:approval:bot-1",
+		"fairy:approval:bot-1:",
+		"fairy:approval::ap-1",
+		"fairy:approval:bot-1:ap-1:extra",
+		"fairy:approval:bot 1:ap-1",
+		"fairy:approval:bot-1:ap\n1",
+		"fairy:approval:bot-1:ap\x001",
+		"fairy:unknown:bot-1:x",
+		"fairy-bot-",
+		"fairy-bot-bot 1",
+		"fairy-bot-bot:1",
+		overlong,
+		overlongASCII,
+	}
+	for _, raw := range malformed {
+		if target, ok := ParseNotificationID(raw); ok {
+			t.Fatalf("expected malformed notif ID %q rejected, got %+v", raw, target)
+		}
+	}
+
+	// Cross-account / logged-out guard: CanRouteBot returning false must ONLY focus main window.
+	var focusedMain, highlighted, selected, navigated, focusedStandalone bool
+	_, ok := RouteNotificationClick("fairy:approval:bot-other:ap-secret", NotificationRouteActions{
+		CanRouteBot:           func(botID string) bool { return botID == "bot-mine" },
+		HasStandaloneWindow:   func(string) bool { return true },
+		FocusStandaloneWindow: func(string) { focusedStandalone = true },
+		FocusMainWindow:       func() { focusedMain = true },
+		NavigateChat:          func() { navigated = true },
+		SelectBot:             func(string) { selected = true },
+		HighlightApproval:     func(string, string) { highlighted = true },
+	})
+	if ok || !focusedMain || highlighted || selected || navigated || focusedStandalone {
+		t.Fatalf("CanRouteBot=false must block routing/highlighting and only focus main: ok=%v main=%v hi=%v sel=%v nav=%v st=%v",
+			ok, focusedMain, highlighted, selected, navigated, focusedStandalone)
+	}
+}
+
+func TestV23LogoutClearsHighlightedApprovalAcrossMainAndStandaloneStates(t *testing.T) {
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "v23_logout_hi.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient("http://127.0.0.1:1", "dev-v23-hi", secrets, nil)
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Nickname: "User1", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.SetGate(GateReady)
+	app.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u-1", Name: "Fairy", IsDefault: true}})
+	app.SetSelectedBotID("bot-1")
+
+	bs := app.BotState("bot-1")
+	app.SetHighlightedApproval("bot-1", "ap-123")
+	if app.HighlightedApprovalID.Peek() != "ap-123" || bs.HighlightedApprovalID.Peek() != "ap-123" {
+		t.Fatalf("expected approval highlight set on main & standalone state, got main=%q bs=%q",
+			app.HighlightedApprovalID.Peek(), bs.HighlightedApprovalID.Peek())
+	}
+
+	app.Logout(context.Background(), false)
+	if app.HighlightedApprovalID.Peek() != "" || bs.HighlightedApprovalID.Peek() != "" {
+		t.Fatalf("expected Logout to clear HighlightedApprovalID on main & standalone state, got main=%q bs=%q",
+			app.HighlightedApprovalID.Peek(), bs.HighlightedApprovalID.Peek())
+	}
+	if app.IsReady() || app.HasCachedBot("bot-1") {
+		t.Fatalf("expected IsReady=false and HasCachedBot=false after Logout")
+	}
+}

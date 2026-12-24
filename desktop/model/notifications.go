@@ -56,18 +56,41 @@ func FormatApprovalNotificationID(botID, approvalID string) string {
 	return "fairy:approval:" + bid + ":" + aid
 }
 
+const (
+	maxNotificationIDLen    = 256
+	maxNotificationTokenLen = 128
+)
+
+// isValidNotificationToken rejects empty, oversized, whitespace, colon, or control-character tokens
+// so malformed/hostile OS notification IDs never cause panics or injection into routing/state.
+func isValidNotificationToken(s string) bool {
+	if s == "" || len(s) > maxNotificationTokenLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b <= 0x20 || b >= 0x7f || b == ':' {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseNotificationID parses stateless V2.3 notification IDs (as well as legacy V1.8 "fairy-bot-<botID>")
 // without depending on any in-memory map, enabling click-to-focus even after hide-to-tray or macOS cold launch.
 func ParseNotificationID(raw string) (NotificationTarget, bool) {
+	if len(raw) > maxNotificationIDLen {
+		return NotificationTarget{}, false
+	}
 	id := strings.TrimSpace(raw)
-	if id == "" {
+	if id == "" || len(id) > maxNotificationIDLen {
 		return NotificationTarget{}, false
 	}
 
 	// Legacy V1.8 fallback: "fairy-bot-<botID>"
 	if strings.HasPrefix(id, "fairy-bot-") {
-		botID := strings.TrimSpace(strings.TrimPrefix(id, "fairy-bot-"))
-		if botID == "" {
+		botID := strings.TrimPrefix(id, "fairy-bot-")
+		if !isValidNotificationToken(botID) {
 			return NotificationTarget{}, false
 		}
 		return NotificationTarget{
@@ -80,13 +103,13 @@ func ParseNotificationID(raw string) (NotificationTarget, bool) {
 		return NotificationTarget{}, false
 	}
 	parts := strings.Split(id, ":")
-	if len(parts) < 3 {
+	if len(parts) < 3 || len(parts) > 4 {
 		return NotificationTarget{}, false
 	}
 
-	kind := NotificationKind(strings.TrimSpace(parts[1]))
-	botID := strings.TrimSpace(parts[2])
-	if botID == "" {
+	kind := NotificationKind(parts[1])
+	botID := parts[2]
+	if !isValidNotificationToken(botID) {
 		return NotificationTarget{}, false
 	}
 
@@ -101,11 +124,11 @@ func ParseNotificationID(raw string) (NotificationTarget, bool) {
 		}, true
 
 	case NotificationKindSchedule:
-		if len(parts) < 4 {
+		if len(parts) != 4 {
 			return NotificationTarget{}, false
 		}
-		runID := strings.TrimSpace(strings.Join(parts[3:], ":"))
-		if runID == "" {
+		runID := parts[3]
+		if !isValidNotificationToken(runID) {
 			return NotificationTarget{}, false
 		}
 		return NotificationTarget{
@@ -115,11 +138,11 @@ func ParseNotificationID(raw string) (NotificationTarget, bool) {
 		}, true
 
 	case NotificationKindApproval:
-		if len(parts) < 4 {
+		if len(parts) != 4 {
 			return NotificationTarget{}, false
 		}
-		approvalID := strings.TrimSpace(strings.Join(parts[3:], ":"))
-		if approvalID == "" {
+		approvalID := parts[3]
+		if !isValidNotificationToken(approvalID) {
 			return NotificationTarget{}, false
 		}
 		return NotificationTarget{
@@ -136,6 +159,7 @@ func ParseNotificationID(raw string) (NotificationTarget, bool) {
 // NotificationRouteActions abstracts desktop window navigation so notification click routing
 // can be verified deterministically in headless tests.
 type NotificationRouteActions struct {
+	CanRouteBot           func(botID string) bool
 	HasStandaloneWindow   func(botID string) bool
 	FocusStandaloneWindow func(botID string)
 	FocusMainWindow       func()
@@ -145,12 +169,21 @@ type NotificationRouteActions struct {
 }
 
 // RouteNotificationClick resolves a stateless notification ID and routes focus:
+//   - If target is invalid or CanRouteBot denies it (e.g. logged out or cross-account/deleted bot),
+//     only focuses the main window safely without selecting or highlighting across accounts.
 //   - If target.ApprovalID is present, highlights/locates that approval card.
 //   - If a standalone single-bot window is already open for target.BotID, focuses it directly.
 //   - Otherwise shows & focuses the main window, switches to RouteChat, and selects target.BotID.
 func RouteNotificationClick(id string, actions NotificationRouteActions) (NotificationTarget, bool) {
 	target, ok := ParseNotificationID(id)
 	if !ok || target.BotID == "" {
+		if actions.FocusMainWindow != nil {
+			actions.FocusMainWindow()
+		}
+		return NotificationTarget{}, false
+	}
+
+	if actions.CanRouteBot != nil && !actions.CanRouteBot(target.BotID) {
 		if actions.FocusMainWindow != nil {
 			actions.FocusMainWindow()
 		}

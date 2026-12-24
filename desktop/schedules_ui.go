@@ -129,6 +129,13 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 		schedModalGen++
 	})
 
+	currentAccountID := func() string {
+		if u := sh.App.CurrentUser.Peek(); u != nil {
+			return u.ID
+		}
+		return ""
+	}
+
 	scopeAll := ui.NewSignal(false) // false = 当前助手 (default), true = 全部助手
 	completedExpanded := ui.NewSignal(false)
 	actionErr := ui.NewSignal("")
@@ -151,6 +158,23 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 	monthDaySig := ui.NewSignal("1")
 	modalErr := ui.NewSignal("")
 	modalSaving := ui.NewSignal(false)
+
+	// Reset open dialogs, busy flags, and generation on account switch / logout.
+	userWatchInit := false
+	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
+		if !userWatchInit {
+			userWatchInit = true
+			return
+		}
+		schedModalGen++
+		modalOpen.Set(false)
+		deleteConfirmOpen.Set(false)
+		deleteTarget.Set(nil)
+		modalSaving.Set(false)
+		modalErr.Set("")
+		actionErr.Set("")
+		togglingIDs.Set(map[string]bool{})
+	})
 
 	defaultOnceDate := func() string {
 		tz := sh.App.LocalTimezone()
@@ -286,8 +310,11 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 		togglingIDs.Set(next)
 	}
 
-	toggleSchedule := func(sc protocol.ScheduleDTO, enable bool) {
+	toggleSchedule := func(sc protocol.ScheduleDTO, enable bool, revertSwitch func()) {
 		if sh.App.OfflineMode.Peek() {
+			if revertSwitch != nil {
+				revertSwitch()
+			}
 			actionErr.Set("当前处于离线只读模式")
 			return
 		}
@@ -296,14 +323,18 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 		}
 		actionErr.Set("")
 		setToggling(sc.ID, true)
+		startUID := currentAccountID()
 		go func(item protocol.ScheduleDTO, on bool) {
 			_, err := sh.App.ToggleScheduleEnabled(context.Background(), item, on)
 			sh.App.RunOnUI(func() {
-				if !tabAlive {
+				if !tabAlive || currentAccountID() != startUID {
 					return
 				}
 				setToggling(item.ID, false)
 				if err != nil {
+					if revertSwitch != nil {
+						revertSwitch()
+					}
 					actionErr.Set(formatAdminAPIError(err))
 				}
 			})
@@ -348,7 +379,9 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 
 		modalErr.Set("")
 		modalSaving.Set(true)
+		schedModalGen++
 		myGen := schedModalGen
+		startUID := currentAccountID()
 		mode := modalMode.Peek()
 		editID := editingID.Peek()
 		chosenBotID := strings.TrimSpace(targetBotID.Peek())
@@ -414,7 +447,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 			}
 
 			sh.App.RunOnUI(func() {
-				if !tabAlive || !modalOpen.Peek() || schedModalGen != myGen {
+				if !tabAlive || !modalOpen.Peek() || schedModalGen != myGen || currentAccountID() != startUID {
 					return
 				}
 				modalSaving.Set(false)
@@ -528,7 +561,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 							showAll,
 							botMap[sc.BotID],
 							togglingIDs,
-							func(on bool) { toggleSchedule(sc, on) },
+							func(on bool, revert func()) { toggleSchedule(sc, on, revert) },
 							func() { openEditModal(sc) },
 							func() {
 								cp := sc
@@ -903,11 +936,12 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 					return
 				}
 				id := target.ID
+				startUID := currentAccountID()
 				go func() {
 					err := sh.App.DeleteSchedule(context.Background(), id)
 					if err != nil {
 						sh.App.RunOnUI(func() {
-							if tabAlive {
+							if tabAlive && currentAccountID() == startUID {
 								actionErr.Set(formatAdminAPIError(err))
 							}
 						})
@@ -951,7 +985,7 @@ func renderScheduleCard(
 	showBotBadge bool,
 	botMeta protocol.BotDTO,
 	togglingIDs *ui.Signal[map[string]bool],
-	onToggle func(bool),
+	onToggle func(bool, func()),
 	onEdit func(),
 	onDelete func(),
 	onJumpBot func(),
@@ -960,15 +994,23 @@ func renderScheduleCard(
 	isActive := sc.Status == protocol.ScheduleStatusActive
 	swSig := ui.NewSignal(isActive)
 	swInit := false
+	swReverting := false
 	ui.Watch(swSig.Get, func(on, prev bool) {
 		if !swInit {
 			swInit = true
 			return
 		}
+		if swReverting {
+			swReverting = false
+			return
+		}
 		if on == prev {
 			return
 		}
-		onToggle(on)
+		onToggle(on, func() {
+			swReverting = true
+			swSig.Set(!on)
+		})
 	})
 
 	freqText := model.ScheduleFrequencySummary(sc)
@@ -997,8 +1039,9 @@ func renderScheduleCard(
 	}
 
 	autoPausedNotice := ""
-	if isPaused && (sc.ConsecutiveFailures >= protocol.DefaultMaxConsecutiveFailures || strings.TrimSpace(sc.PauseReason) != "") {
-		autoPausedNotice = strings.TrimSpace(sc.PauseReason)
+	reason := strings.TrimSpace(sc.PauseReason)
+	if isPaused && (sc.ConsecutiveFailures > 0 || (reason != "" && reason != "已手动暂停")) {
+		autoPausedNotice = reason
 		if autoPausedNotice == "" {
 			autoPausedNotice = fmt.Sprintf("连续 %d 次失败已自动暂停", protocol.DefaultMaxConsecutiveFailures)
 		}

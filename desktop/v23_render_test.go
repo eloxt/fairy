@@ -703,3 +703,149 @@ func TestV23NotificationRoutingStandaloneMainApprovalAndFallback(t *testing.T) {
 
 	assertV23ZeroReactiveDiag(t, tt, "NotificationRoutingStandaloneMainApprovalAndFallback")
 }
+
+func TestHeadlessV23ScheduleToggleFailureRevertsWithoutPingPong(t *testing.T) {
+	var patchCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/schedules/sc-fail" {
+			patchCount.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrValidation, "活跃定时提醒已达上限", nil))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v23_toggle_revert.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v23-revert", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	now := time.Now().UTC()
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Email: "u1@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	app.SetSelectedBotID("bot-1")
+	app.SetSchedules(protocol.ListSchedulesResponse{
+		Paused: []protocol.ScheduleDTO{{
+			ID:          "sc-fail",
+			UserID:      "u1",
+			BotID:       "bot-1",
+			Title:       "上限测试提醒",
+			Instruction: "测试启停失败回滚",
+			Kind:        protocol.ScheduleKindDaily,
+			TimeOfDay:   "09:00",
+			Timezone:    "Asia/Shanghai",
+			Status:      protocol.ScheduleStatusPaused,
+			PauseReason: "已手动暂停",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabSchedules)
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+
+	// Manual pause must NOT display an error warning banner.
+	if tt.HasText("已手动暂停") {
+		t.Fatalf("manual pause should not show amber warning banner, texts=%v", tt.Texts())
+	}
+
+	// Click toggle switch -> server rejects with 400 -> must revert cleanly with ZERO ping-pong (exactly 1 PATCH).
+	if err := tt.Click("启停提醒 测试启停失败回滚"); err != nil {
+		t.Fatalf("click schedule switch: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("活跃定时提醒已达上限") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Let several extra frames settle to prove zero recursive re-triggers.
+	for i := 0; i < 6; i++ {
+		tt.Advance(30 * time.Millisecond)
+		tt.Frame()
+	}
+	if !tt.HasText("活跃定时提醒已达上限") {
+		t.Fatalf("expected inline error shown on failed toggle, texts=%v", tt.Texts())
+	}
+	if got := patchCount.Load(); got != 1 {
+		t.Fatalf("expected strictly 1 PATCH call (zero switch revert ping-pong), got %d", got)
+	}
+
+	assertV23ZeroReactiveDiag(t, tt, "ScheduleToggleFailureRevertsWithoutPingPong")
+}
+
+func TestV23NotificationClickBlockedWhenLoggedOutOrCrossAccount(t *testing.T) {
+	sh := newTestShell(t)
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	ds := NewDesktopShell(sh)
+	win := &fakeMainWinHandle{visible: false, focused: false}
+	ds.AttachMainWindowHandle(win)
+	ds.onShowApp = func() {}
+
+	// 1. Foreign / unknown bot notification click -> focuses window, does NOT select foreign bot or highlight approval.
+	ds.HandleNotificationClick("fairy:approval:bot-foreign:ap-secret")
+	tt.Frame()
+	if !win.visible || !win.focused {
+		t.Fatalf("expected main window focused even for stale notification")
+	}
+	if sh.App.SelectedBotID.Peek() != "bot-1" || sh.App.HighlightedApprovalID.Peek() != "" {
+		t.Fatalf("foreign notification must not select bot or highlight approval: bot=%q ap=%q",
+			sh.App.SelectedBotID.Peek(), sh.App.HighlightedApprovalID.Peek())
+	}
+
+	// 2. Hostile / malformed notification IDs -> zero panics, zero state pollution.
+	ds.HandleNotificationClick("fairy:approval::\n\x00")
+	ds.HandleNotificationClick("fairy:approval:bot-1:" + strings.Repeat("x", 300))
+	tt.Frame()
+	if sh.App.HighlightedApprovalID.Peek() != "" {
+		t.Fatalf("malformed notification must not highlight approval")
+	}
+
+	// 3. Logged-out state (GateLogin) -> even valid bot-1 ID must not highlight approval or select bot.
+	sh.App.SetGate(model.GateLogin)
+	sh.App.SetCurrentUser(nil)
+	tt.Frame()
+	ds.HandleNotificationClick("fairy:approval:bot-1:ap-1")
+	tt.Frame()
+	if sh.App.HighlightedApprovalID.Peek() != "" {
+		t.Fatalf("logged-out notification click must not set HighlightedApprovalID, got %q", sh.App.HighlightedApprovalID.Peek())
+	}
+
+	assertV23ZeroReactiveDiag(t, tt, "NotificationClickBlockedWhenLoggedOutOrCrossAccount")
+}

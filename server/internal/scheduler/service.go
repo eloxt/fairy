@@ -53,15 +53,16 @@ type TurnRunner interface {
 }
 
 type Service struct {
-	store      store.Store
-	bus        realtime.RealtimeBus
-	turnRunner TurnRunner
+	store store.Store
+	bus   realtime.RealtimeBus
+
+	cfgMu         sync.RWMutex
+	turnRunner    TurnRunner
+	scanInterval  time.Duration
+	queueInterval time.Duration
 
 	clockMu sync.RWMutex
 	clock   Clock
-
-	scanInterval  time.Duration
-	queueInterval time.Duration
 }
 
 const (
@@ -81,7 +82,16 @@ func NewService(st store.Store, bus realtime.RealtimeBus, runner TurnRunner) *Se
 }
 
 func (s *Service) SetTurnRunner(runner TurnRunner) {
+	s.cfgMu.Lock()
 	s.turnRunner = runner
+	s.cfgMu.Unlock()
+}
+
+func (s *Service) getTurnRunner() TurnRunner {
+	s.cfgMu.RLock()
+	r := s.turnRunner
+	s.cfgMu.RUnlock()
+	return r
 }
 
 func (s *Service) SetClock(c Clock) {
@@ -107,12 +117,28 @@ type funcClock func() time.Time
 func (f funcClock) Now() time.Time { return f().UTC() }
 
 func (s *Service) SetIntervals(scanInterval, queueInterval time.Duration) {
+	s.cfgMu.Lock()
 	if scanInterval > 0 {
 		s.scanInterval = scanInterval
 	}
 	if queueInterval > 0 {
 		s.queueInterval = queueInterval
 	}
+	s.cfgMu.Unlock()
+}
+
+func (s *Service) getIntervals() (time.Duration, time.Duration) {
+	s.cfgMu.RLock()
+	scan := s.scanInterval
+	queue := s.queueInterval
+	s.cfgMu.RUnlock()
+	if scan <= 0 {
+		scan = DefaultScanInterval
+	}
+	if queue <= 0 {
+		queue = DefaultQueueInterval
+	}
+	return scan, queue
 }
 
 func (s *Service) now() time.Time {

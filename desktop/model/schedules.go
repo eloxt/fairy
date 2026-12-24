@@ -186,6 +186,35 @@ func (s *AppState) currentSchedCacheGen() uint64 {
 	return s.schedCacheGen
 }
 
+// IsReady reports whether the app is currently authenticated in GateReady (thread-safe, no off-UI signal reads).
+func (s *AppState) IsReady() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	ready := s.cachedGate == GateReady && s.cachedUserID != ""
+	s.mu.RUnlock()
+	return ready
+}
+
+// HasCachedBot reports whether botID belongs to the active user's cached bots (thread-safe, no off-UI signal reads).
+func (s *AppState) HasCachedBot(botID string) bool {
+	if s == nil || strings.TrimSpace(botID) == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.deletedBots[botID] {
+		return false
+	}
+	for _, b := range s.cachedBots {
+		if b.ID == botID {
+			return true
+		}
+	}
+	return false
+}
+
 // CachedSchedules returns a safe copy of the user's cached schedules.
 func (s *AppState) CachedSchedules() protocol.ListSchedulesResponse {
 	s.mu.RLock()

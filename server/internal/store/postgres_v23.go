@@ -377,7 +377,7 @@ func (s *PostgresStore) RequeueScheduleRun(ctx context.Context, runID string, re
 		    backoff_attempts = $3,
 		    error_message = $4,
 		    updated_at = now()
-		WHERE id = $1::uuid
+		WHERE id = $1::uuid AND status = 'running'
 		RETURNING `+scheduleRunSelectCols,
 		runID, retryAfter.UTC(), backoffAttempts, errMsg,
 	)
@@ -401,7 +401,7 @@ func (s *PostgresStore) CompleteScheduleRun(ctx context.Context, runID string, s
 		    error_message = $5,
 		    finished_at = $6,
 		    updated_at = $6
-		WHERE id = $1::uuid
+		WHERE id = $1::uuid AND status IN ('running', 'late_noticed')
 		RETURNING `+scheduleRunSelectCols,
 		runID, string(status), assistantMsgID, approvalID, errMsg, finishedAt,
 	)

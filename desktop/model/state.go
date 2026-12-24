@@ -1639,6 +1639,10 @@ func (s *AppState) HandleAccountRevoked(code protocol.ErrorCode, message string)
 
 func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.mu.Lock()
+	prevStates := make([]*BotChatState, 0, len(s.botStates))
+	for _, bs := range s.botStates {
+		prevStates = append(prevStates, bs)
+	}
 	s.botStates = make(map[string]*BotChatState)
 	s.cachedGate = gate
 	s.cachedUserID = ""
@@ -1711,6 +1715,18 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.BotMemory.Error.Set("")
 		s.MemoryConflict.Set(nil)
 		s.HighlightedApprovalID.Set("")
+		s.HighlightedSeq.Set(0)
+		for _, bs := range prevStates {
+			if bs == nil {
+				continue
+			}
+			if bs.HighlightedApprovalID != nil {
+				bs.HighlightedApprovalID.Set("")
+			}
+			if bs.HighlightedSeq != nil {
+				bs.HighlightedSeq.Set(0)
+			}
+		}
 		s.Schedules.Set(protocol.ListSchedulesResponse{})
 		s.SchedulesLoading.Set(false)
 		s.SchedulesError.Set("")

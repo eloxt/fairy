@@ -2111,6 +2111,19 @@ func renderAdminUsersTab(sh *ShellUI) {
 }
 
 func renderAdminSettingsTab(sh *ShellUI) {
+	tabAlive := true
+	var saveGen uint64
+	ui.OnCleanup(func() {
+		tabAlive = false
+		saveGen++
+	})
+	currentAccountID := func() string {
+		if u := sh.App.CurrentUser.Peek(); u != nil {
+			return u.ID
+		}
+		return ""
+	}
+
 	initHotTokens := "2500"
 	initHotCount := "100"
 	initSoftRatio := "0.20"
@@ -2157,6 +2170,18 @@ func renderAdminSettingsTab(sh *ShellUI) {
 
 	ui.Watch(func() *protocol.SystemSettingsDTO { return sh.App.AdminSettings.Get() }, func(cfg, _ *protocol.SystemSettingsDTO) {
 		applySettings(cfg)
+	})
+
+	userWatchInit := false
+	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
+		if !userWatchInit {
+			userWatchInit = true
+			return
+		}
+		saveGen++
+		saving.Set(false)
+		errNote.Set("")
+		savedNote.Set("")
 	})
 
 	// Pure system technical parameters ONLY (background models live in Models tab; exchange rate removed)
@@ -2261,10 +2286,16 @@ func renderAdminSettingsTab(sh *ShellUI) {
 						},
 						SchedulePolicy: &schedPolicy,
 					}
+					saveGen++
+					gen := saveGen
+					startUID := currentAccountID()
 					saving.Set(true)
 					go func() {
 						updated, err := sh.App.Client.AdminUpdateSettings(context.Background(), req)
 						sh.App.RunOnUI(func() {
+							if !tabAlive || saveGen != gen || currentAccountID() != startUID {
+								return
+							}
 							saving.Set(false)
 							if err != nil {
 								errNote.Set("保存失败：" + formatAdminAPIError(err))
@@ -2320,12 +2351,36 @@ func totalTokensFromSummary(sum protocol.TokenUsageSummary) int64 {
 }
 
 func renderAdminUsageTab(sh *ShellUI) {
+	tabAlive := true
+	var queryGen uint64
+	ui.OnCleanup(func() {
+		tabAlive = false
+		queryGen++
+	})
+	currentAccountID := func() string {
+		if u := sh.App.CurrentUser.Peek(); u != nil {
+			return u.ID
+		}
+		return ""
+	}
+
 	quickPeriodIdx := ui.NewSignal(3) // 0=今日, 1=近 7 天, 2=本月, 3=累计
 	rankTabIdx := ui.NewSignal(0)     // 0=按用户, 1=按模型
 	fromInput := ui.NewSignal("")
 	toInput := ui.NewSignal("")
 	filterErr := ui.NewSignal("")
 	loading := ui.NewSignal(false)
+
+	userWatchInit := false
+	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
+		if !userWatchInit {
+			userWatchInit = true
+			return
+		}
+		queryGen++
+		loading.Set(false)
+		filterErr.Set("")
+	})
 
 	runQuery := func() {
 		fromTime, toTime, err := parseAdminUsageDateRange(fromInput.Peek(), toInput.Peek())
@@ -2334,10 +2389,16 @@ func renderAdminUsageTab(sh *ShellUI) {
 			return
 		}
 		filterErr.Set("")
+		queryGen++
+		gen := queryGen
+		startUID := currentAccountID()
 		loading.Set(true)
 		go func() {
 			err := sh.App.LoadAdminUsage(context.Background(), fromTime, toTime)
 			sh.App.RunOnUI(func() {
+				if !tabAlive || queryGen != gen || currentAccountID() != startUID {
+					return
+				}
 				loading.Set(false)
 				if err != nil {
 					filterErr.Set("查询失败：" + formatAdminAPIError(err))
