@@ -1,0 +1,762 @@
+package chat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/config"
+	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/server/internal/store"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+const (
+	defaultChatApprovalTTL      = 15 * time.Minute
+	defaultScheduledApprovalTTL = 2 * time.Hour
+)
+
+// ApprovedToolExecutor executes an external write tool after DB CAS approval succeeds.
+type ApprovedToolExecutor interface {
+	ExecuteApprovedTool(
+		ctx context.Context,
+		userID string,
+		sourceKey string,
+		toolName string,
+		rawArgs json.RawMessage,
+		operationID string,
+	) (llmContent string, humanResultSummary string, isError bool, err error)
+}
+
+type approvalContinuation struct {
+	Pending       agent.PendingApproval     `json:"pending"`
+	RecallMeta    *protocol.RecallMetaDTO   `json:"recall_meta,omitempty"`
+	MemoryEvents  []protocol.MemoryEventDTO `json:"memory_events,omitempty"`
+	UserMessageID string                    `json:"user_message_id,omitempty"`
+	TopicSwitched bool                      `json:"topic_switched,omitempty"`
+}
+
+func (s *Service) SetSecretKey(secretKey string) {
+	s.secretKey = secretKey
+}
+
+func (s *Service) RegisterToolProvider(p agent.ToolProvider) {
+	if s.registry != nil && p != nil {
+		s.registry.Register(p)
+	}
+}
+
+func (s *Service) SetApprovedToolExecutor(exec ApprovedToolExecutor) {
+	s.approvedToolExec = exec
+}
+
+func (s *Service) finalizeAwaitingApproval(
+	ctx context.Context,
+	rs *runState,
+	bot store.Bot,
+	userMsgID string,
+	assistantMsg store.Message,
+	result agent.TurnResult,
+	recallMeta *protocol.RecallMetaDTO,
+	allMemEvents []protocol.MemoryEventDTO,
+	topicSwitched bool,
+	source protocol.ToolApprovalSource,
+	ttl time.Duration,
+	releaseLock func(protocol.MessageStatus, bool),
+	publishEvent func(protocol.SSEEventType, any),
+) {
+	pending := result.PendingApproval
+	if pending == nil {
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, errors.New("missing pending approval snapshot"), nil, releaseLock, publishEvent)
+		return
+	}
+	if source == "" {
+		source = protocol.ToolApprovalSourceChat
+	}
+	if ttl <= 0 {
+		if source == protocol.ToolApprovalSourceScheduled {
+			ttl = defaultScheduledApprovalTTL
+		} else {
+			ttl = defaultChatApprovalTTL
+		}
+	}
+
+	argsPlain := string(pending.ToolCall.Arguments)
+	if strings.TrimSpace(argsPlain) == "" {
+		argsPlain = "{}"
+	}
+	argsEnc, err := config.EncryptSecret(s.secretKey, argsPlain)
+	if err != nil {
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("encrypt approval arguments: %w", err), nil, releaseLock, publishEvent)
+		return
+	}
+
+	contBytes, err := json.Marshal(approvalContinuation{
+		Pending:       *pending,
+		RecallMeta:    recallMeta,
+		MemoryEvents:  allMemEvents,
+		UserMessageID: userMsgID,
+		TopicSwitched: topicSwitched,
+	})
+	if err != nil {
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("marshal approval continuation: %w", err), nil, releaseLock, publishEvent)
+		return
+	}
+	contEnc, err := config.EncryptSecret(s.secretKey, string(contBytes))
+	if err != nil {
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("encrypt approval continuation: %w", err), nil, releaseLock, publishEvent)
+		return
+	}
+
+	now := s.now()
+	runIDCopy := rs.runID
+	risk := pending.RiskLevel
+	if risk == "" {
+		risk = protocol.ToolApprovalRiskWrite
+	}
+
+	var (
+		savedApproval store.ToolApproval
+		approvalDTO   protocol.ToolApprovalDTO
+		msgDTO        protocol.MessageDTO
+		msgSeq        int64
+		appSeq        int64
+		preview       string
+	)
+
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		var txErr error
+		savedApproval, txErr = tx.CreateToolApproval(ctx, store.ToolApproval{
+			ID:                   uuid.NewString(),
+			OperationID:          uuid.NewString(),
+			UserID:               bot.UserID,
+			BotID:                bot.ID,
+			MessageID:            assistantMsg.ID,
+			RunID:                &runIDCopy,
+			Source:               source,
+			SourceKey:            pending.SourceKey,
+			ServiceLabel:         pending.ServiceLabel,
+			ToolCallID:           pending.ToolCall.ID,
+			ToolName:             pending.ToolCall.Name,
+			HumanTitle:           pending.HumanTitle,
+			HumanFields:          pending.HumanFields,
+			RiskLevel:            risk,
+			ArgumentsEnc:         argsEnc,
+			ContinuationStateEnc: contEnc,
+			Status:               protocol.ToolApprovalPending,
+			ExpiresAt:            now.Add(ttl),
+			CreatedAt:            now,
+			UpdatedAt:            now,
+		})
+		if txErr != nil {
+			return txErr
+		}
+
+		assistantMsg.Content = result.Content
+		assistantMsg.Status = protocol.MessageStatusAwaitingApproval
+		assistantMsg.RecallMeta = recallMeta
+		assistantMsg.MemoryEvents = allMemEvents
+		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
+		assistantMsg.UpdatedAt = now
+		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)
+		if txErr != nil {
+			return txErr
+		}
+		assistantMsg = updatedMsg
+
+		preview = previewSnippet(assistantMsg.Content)
+		if preview == "" {
+			preview = fmt.Sprintf("[待确认] %s", pending.HumanTitle)
+		}
+		at := assistantMsg.UpdatedAt
+		if txErr = tx.UpdateBotLastMessage(ctx, bot.UserID, bot.ID, assistantMsg.Seq, &at, preview); txErr != nil {
+			return txErr
+		}
+
+		approvalDTO = savedApproval.ToDTO()
+		msgDTO = s.enrichMessageDTOWithStore(ctx, tx, assistantMsg)
+
+		rawMsg, _ := json.Marshal(msgDTO)
+		msgSeq, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     bot.UserID,
+			EntityType: protocol.SyncEntityMessage,
+			EntityID:   assistantMsg.ID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    rawMsg,
+		})
+		if txErr != nil {
+			return txErr
+		}
+
+		rawApp, _ := json.Marshal(approvalDTO)
+		appSeq, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     bot.UserID,
+			EntityType: protocol.SyncEntityApproval,
+			EntityID:   savedApproval.ID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    rawApp,
+		})
+		return txErr
+	})
+	if err != nil {
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, err, nil, releaseLock, publishEvent)
+		return
+	}
+
+	// Release Bot single-flight lock FIRST so the user can immediately send new messages
+	// or click approve without colliding with this paused turn!
+	releaseLock(protocol.MessageStatusAwaitingApproval, false)
+
+	expAt := approvalDTO.ExpiresAt
+	publishEvent(protocol.SSEEventApprovalRequired, protocol.SSEApprovalRequiredPayload{
+		ApprovalID: approvalDTO.ID,
+		CallID:     approvalDTO.ToolCallID,
+		ToolName:   approvalDTO.ToolName,
+		Action:     approvalDTO.HumanTitle,
+		RiskLevel:  string(approvalDTO.RiskLevel),
+		ExpiresAt:  &expAt,
+		MessageID:  assistantMsg.ID,
+		Approval:   &approvalDTO,
+	})
+	rs.markFinished(protocol.MessageStatusAwaitingApproval, false)
+
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMessageCreated,
+		UserID:    bot.UserID,
+		ChangeSeq: msgSeq,
+		Data: protocol.MessageCreatedEventData{
+			BotID:   bot.ID,
+			Message: msgDTO,
+		},
+	})
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventApprovalUpdated,
+		UserID:    bot.UserID,
+		ChangeSeq: appSeq,
+		Data: protocol.ApprovalUpdatedEventData{
+			BotID:     bot.ID,
+			MessageID: assistantMsg.ID,
+			Approval:  approvalDTO,
+		},
+	})
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventRunFinished,
+		UserID:    bot.UserID,
+		ChangeSeq: appSeq,
+		Data: protocol.RunFinishedEventData{
+			BotID:              bot.ID,
+			RunID:              rs.runID,
+			AssistantMessageID: assistantMsg.ID,
+			Status:             protocol.MessageStatusAwaitingApproval,
+			Preview:            preview,
+		},
+	})
+}
+
+// ApproveToolApproval atomically claims a pending write-tool approval card via DB CAS,
+// executes the external write without blocking on any active chat stream (PM rule a),
+// and resumes the assistant reply ONLY when the card belongs to the latest turn and the bot is idle (PM rule b).
+func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	now := s.now()
+	var sessPtr *string
+	if strings.TrimSpace(sessionID) != "" {
+		v := strings.TrimSpace(sessionID)
+		sessPtr = &v
+	}
+
+	claimedRow, claimed, err := s.store.ClaimToolApprovalForExecution(ctx, userID, approvalID, sessPtr, now)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.ApprovalDecisionResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "approval not found")
+		}
+		return protocol.ApprovalDecisionResponse{}, err
+	}
+	if !claimed {
+		dto := claimedRow.ToDTO()
+		if claimedRow.Status == protocol.ToolApprovalExpired {
+			s.broadcastApprovalUpdated(ctx, claimedRow)
+			s.finalizeAwaitingMessageIfNoPending(ctx, userID, claimedRow.BotID, claimedRow.MessageID)
+			return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
+				http.StatusConflict,
+				protocol.ErrConflict,
+				"该确认卡片已过期，未执行任何写入操作",
+				map[string]any{"approval": dto},
+			)
+		}
+		return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
+			http.StatusConflict,
+			protocol.ErrConflict,
+			fmt.Sprintf("该确认卡片已处于 %s 状态，无法重复执行", claimedRow.Status),
+			map[string]any{"approval": dto},
+		)
+	}
+
+	// Broadcast transition to executing right away so multi-window / multi-device UIs disable buttons.
+	s.broadcastApprovalUpdated(ctx, claimedRow)
+
+	// Decrypt raw arguments and execute external write WITHOUT acquiring or waiting on Bot single-flight lock (PM Rule a).
+	rawArgsPlain, decErr := config.DecryptSecret(s.secretKey, claimedRow.ArgumentsEnc)
+	var (
+		llmOutput     string
+		resultSummary string
+		execIsErr     bool
+		execErr       error
+	)
+	if decErr != nil {
+		execIsErr = true
+		execErr = fmt.Errorf("failed to decrypt approval arguments: %w", decErr)
+		llmOutput = execErr.Error()
+	} else if s.approvedToolExec == nil {
+		execIsErr = true
+		execErr = errors.New("external connector executor is not configured")
+		llmOutput = execErr.Error()
+	} else {
+		toolCtx, cancel := context.WithTimeout(ctx, agent.DefaultToolCallTimeout)
+		llmOutput, resultSummary, execIsErr, execErr = s.approvedToolExec.ExecuteApprovedTool(
+			toolCtx,
+			userID,
+			claimedRow.SourceKey,
+			claimedRow.ToolName,
+			json.RawMessage(rawArgsPlain),
+			claimedRow.OperationID,
+		)
+		cancel()
+	}
+
+	finalStatus := protocol.ToolApprovalSucceeded
+	errMsg := ""
+	if execErr != nil || execIsErr {
+		finalStatus = protocol.ToolApprovalFailed
+		if execErr != nil {
+			errMsg = execErr.Error()
+		} else {
+			errMsg = strings.TrimSpace(llmOutput)
+			if errMsg == "" {
+				errMsg = "外部服务执行失败"
+			}
+		}
+		if llmOutput == "" {
+			llmOutput = errMsg
+		}
+	} else if strings.TrimSpace(resultSummary) == "" {
+		resultSummary = fmt.Sprintf("已完成「%s」", claimedRow.HumanTitle)
+	}
+
+	completedRow, err := s.store.CompleteToolApproval(ctx, userID, approvalID, finalStatus, resultSummary, errMsg, s.now())
+	if err != nil {
+		return protocol.ApprovalDecisionResponse{}, err
+	}
+	s.broadcastApprovalUpdated(ctx, completedRow)
+
+	// PM Rule (b): resume follow-up reply ONLY when this card's assistant message is still the latest turn
+	// AND the bot single-flight lock is immediately available.
+	runID := s.maybeLaunchApprovalResume(ctx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false)
+
+	return protocol.ApprovalDecisionResponse{
+		Approval: completedRow.ToDTO(),
+		RunID:    runID,
+	}, nil
+}
+
+// CancelToolApproval atomically transitions a pending approval card to canceled via DB CAS.
+func (s *Service) CancelToolApproval(ctx context.Context, userID, sessionID, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	now := s.now()
+	var sessPtr *string
+	if strings.TrimSpace(sessionID) != "" {
+		v := strings.TrimSpace(sessionID)
+		sessPtr = &v
+	}
+
+	row, canceled, err := s.store.CancelToolApproval(ctx, userID, approvalID, sessPtr, now)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.ApprovalDecisionResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "approval not found")
+		}
+		return protocol.ApprovalDecisionResponse{}, err
+	}
+	if !canceled {
+		dto := row.ToDTO()
+		if row.Status == protocol.ToolApprovalExpired {
+			s.broadcastApprovalUpdated(ctx, row)
+			s.finalizeAwaitingMessageIfNoPending(ctx, userID, row.BotID, row.MessageID)
+			return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
+				http.StatusConflict,
+				protocol.ErrConflict,
+				"该确认卡片已过期，未执行任何写入操作",
+				map[string]any{"approval": dto},
+			)
+		}
+		return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
+			http.StatusConflict,
+			protocol.ErrConflict,
+			fmt.Sprintf("该确认卡片已处于 %s 状态，无法取消", row.Status),
+			map[string]any{"approval": dto},
+		)
+	}
+
+	s.broadcastApprovalUpdated(ctx, row)
+
+	cancelToolOutput := "User explicitly canceled this write operation. Do not execute or retry it unless the user asks again; briefly acknowledge the cancellation."
+	runID := s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true)
+
+	return protocol.ApprovalDecisionResponse{
+		Approval: row.ToDTO(),
+		RunID:    runID,
+	}, nil
+}
+
+func (s *Service) ListBotApprovals(ctx context.Context, userID, botID string, statusFilter *protocol.ToolApprovalStatus) (protocol.ListBotApprovalsResponse, error) {
+	if _, err := s.store.GetBotByID(ctx, userID, botID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.ListBotApprovalsResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
+		}
+		return protocol.ListBotApprovalsResponse{}, err
+	}
+	// Lazily expire overdue pending approvals so reads never expose stale pending cards.
+	_, _ = s.ExpirePendingApprovals(ctx, s.now())
+
+	rows, err := s.store.ListToolApprovalsByBot(ctx, userID, botID, statusFilter)
+	if err != nil {
+		return protocol.ListBotApprovalsResponse{}, err
+	}
+	dtos := make([]protocol.ToolApprovalDTO, 0, len(rows))
+	for _, r := range rows {
+		dtos = append(dtos, r.ToDTO())
+	}
+	return protocol.ListBotApprovalsResponse{Approvals: dtos}, nil
+}
+
+// ExpirePendingApprovals marks overdue pending approval cards as expired, closes any
+// awaiting_approval assistant messages that no longer have pending cards, and broadcasts SSE updates.
+func (s *Service) ExpirePendingApprovals(ctx context.Context, now time.Time) (int, error) {
+	if now.IsZero() {
+		now = s.now()
+	}
+	expired, err := s.store.ExpirePendingToolApprovals(ctx, now, 200)
+	if err != nil {
+		return 0, err
+	}
+	for _, row := range expired {
+		s.broadcastApprovalUpdated(ctx, row)
+		s.finalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
+	}
+	return len(expired), nil
+}
+
+// maybeLaunchApprovalResume enforces PM Rule (b):
+// only resumes the assistant turn if:
+//  1. bot.LastMessageSeq == assistantMsg.Seq (this card's message is still the latest turn in the timeline), AND
+//  2. non-blocking single-flight lock acquisition succeeds immediately (bot is idle).
+//
+// Otherwise it silently closes the original awaiting_approval message to completed without inserting any stale reply.
+func (s *Service) maybeLaunchApprovalResume(
+	ctx context.Context,
+	approval store.ToolApproval,
+	toolResultContent string,
+	toolIsError bool,
+	dropRemainingCalls bool,
+) string {
+	bot, err := s.store.GetBotByID(ctx, approval.UserID, approval.BotID)
+	if err != nil {
+		return ""
+	}
+	assistantMsg, err := s.store.GetMessageByID(ctx, approval.UserID, approval.BotID, approval.MessageID)
+	if err != nil {
+		return ""
+	}
+
+	// Rule (b) check #1: must still be the latest message in the bot timeline.
+	if bot.LastMessageSeq != assistantMsg.Seq {
+		s.finalizeAwaitingMessageIfNoPending(ctx, approval.UserID, approval.BotID, approval.MessageID)
+		return ""
+	}
+	if strings.TrimSpace(approval.ContinuationStateEnc) == "" {
+		s.finalizeAwaitingMessageIfNoPending(ctx, approval.UserID, approval.BotID, approval.MessageID)
+		return ""
+	}
+
+	contPlain, err := config.DecryptSecret(s.secretKey, approval.ContinuationStateEnc)
+	if err != nil {
+		s.finalizeAwaitingMessageIfNoPending(ctx, approval.UserID, approval.BotID, approval.MessageID)
+		return ""
+	}
+	var cont approvalContinuation
+	if err := json.Unmarshal([]byte(contPlain), &cont); err != nil {
+		s.finalizeAwaitingMessageIfNoPending(ctx, approval.UserID, approval.BotID, approval.MessageID)
+		return ""
+	}
+
+	model, err := s.resolveBotModel(ctx, bot)
+	if err != nil {
+		s.finalizeAwaitingMessageIfNoPending(ctx, approval.UserID, approval.BotID, approval.MessageID)
+		return ""
+	}
+
+	// Rule (b) check #2: non-blocking try-acquire single-flight lock; if busy, do NOT interrupt!
+	resumeRunID := uuid.NewString()
+	if err := s.acquireSingleFlight(ctx, bot, resumeRunID); err != nil {
+		s.finalizeAwaitingMessageIfNoPending(ctx, approval.UserID, approval.BotID, approval.MessageID)
+		return ""
+	}
+
+	// Re-check latest seq after acquiring single-flight lock to prevent TOCTOU race with SendMessage.
+	if latestBot, bErr := s.store.GetBotByID(ctx, approval.UserID, approval.BotID); bErr != nil || latestBot.LastMessageSeq != assistantMsg.Seq {
+		s.releaseSingleFlight(context.Background(), approval.UserID, approval.BotID, resumeRunID)
+		s.finalizeAwaitingMessageIfNoPending(ctx, approval.UserID, approval.BotID, approval.MessageID)
+		return ""
+	} else {
+		bot = latestBot
+	}
+
+	assistantMsg.Status = protocol.MessageStatusStreaming
+	assistantMsg.UpdatedAt = s.now()
+	if updated, uErr := s.store.UpdateMessage(ctx, assistantMsg); uErr == nil {
+		assistantMsg = updated
+	}
+	if err := s.store.UpdateBotActiveRun(ctx, bot.UserID, bot.ID, &resumeRunID); err != nil {
+		s.releaseSingleFlight(context.Background(), approval.UserID, approval.BotID, resumeRunID)
+		s.finalizeAwaitingMessageIfNoPending(ctx, approval.UserID, approval.BotID, approval.MessageID)
+		return ""
+	}
+
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:  protocol.UserEventRunStarted,
+		UserID: bot.UserID,
+		Data: protocol.RunStartedEventData{
+			BotID:              bot.ID,
+			RunID:              resumeRunID,
+			AssistantMessageID: assistantMsg.ID,
+		},
+	})
+
+	// Append the decided tool call result onto the saved LLM message chain.
+	resumedMsgs := append([]llm.ChatMessage(nil), cont.Pending.Messages...)
+	resumedMsgs = append(resumedMsgs, llm.ChatMessage{
+		Role: llm.RoleTool,
+		ToolResult: &llm.ToolResult{
+			CallID:  cont.Pending.ToolCall.ID,
+			Name:    cont.Pending.ToolCall.Name,
+			Content: toolResultContent,
+			IsError: toolIsError,
+		},
+	})
+	var remaining []llm.ToolCall
+	if !dropRemainingCalls {
+		remaining = cont.Pending.RemainingToolCalls
+	} else {
+		// If user canceled and there were additional tool calls in the same assistant step,
+		// append canceled tool_result entries so strict provider schemas (Anthropic/OpenAI) stay valid.
+		for _, rem := range cont.Pending.RemainingToolCalls {
+			resumedMsgs = append(resumedMsgs, llm.ChatMessage{
+				Role: llm.RoleTool,
+				ToolResult: &llm.ToolResult{
+					CallID:  rem.ID,
+					Name:    rem.Name,
+					Content: "Skipped because user canceled the preceding write action.",
+					IsError: true,
+				},
+			})
+		}
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	rs := newRunState(resumeRunID, bot.UserID, bot.ID, assistantMsg.ID, cancel)
+	s.runsMu.Lock()
+	s.pruneExpiredRunsLocked()
+	s.runs[resumeRunID] = rs
+	s.runsMu.Unlock()
+
+	if s.cache != nil {
+		_ = s.cache.SetRunMeta(context.Background(), realtime.RunMeta{
+			RunID:              resumeRunID,
+			UserID:             bot.UserID,
+			BotID:              bot.ID,
+			UserMessageID:      cont.UserMessageID,
+			AssistantMessageID: assistantMsg.ID,
+			Finished:           false,
+		}, completedRunRetainTTL)
+	}
+
+	go s.executeApprovalResumeRun(runCtx, rs, bot, model, assistantMsg, cont, resumedMsgs, remaining, approval.Source)
+	return resumeRunID
+}
+
+func (s *Service) executeApprovalResumeRun(
+	runCtx context.Context,
+	rs *runState,
+	bot store.Bot,
+	model store.Model,
+	assistantMsg store.Message,
+	cont approvalContinuation,
+	resumedMsgs []llm.ChatMessage,
+	remainingCalls []llm.ToolCall,
+	source protocol.ToolApprovalSource,
+) {
+	bgCtx := context.Background()
+	var releaseOnce sync.Once
+	releaseLock := func(finalStatus protocol.MessageStatus, emptyCanceled bool) {
+		releaseOnce.Do(func() {
+			if s.cache != nil {
+				_ = s.cache.SetRunMeta(bgCtx, realtime.RunMeta{
+					RunID:              rs.runID,
+					UserID:             bot.UserID,
+					BotID:              bot.ID,
+					UserMessageID:      cont.UserMessageID,
+					AssistantMessageID: assistantMsg.ID,
+					Finished:           true,
+					FinalStatus:        finalStatus,
+					EmptyCanceled:      emptyCanceled,
+				}, completedRunRetainTTL)
+			}
+			s.releaseSingleFlight(bgCtx, bot.UserID, bot.ID, rs.runID)
+		})
+	}
+	rs.mu.Lock()
+	rs.onBeforeDone = func() { releaseLock(protocol.MessageStatusFailed, false) }
+	rs.mu.Unlock()
+	defer func() {
+		rs.cancel()
+		releaseLock(protocol.MessageStatusFailed, false)
+	}()
+
+	// Listen for cancel signals.
+	if s.bus != nil {
+		if sub, err := s.bus.Subscribe(bgCtx, realtime.RunCancelChannel(rs.runID)); err == nil {
+			go func() {
+				defer sub.Close()
+				select {
+				case <-sub.Messages():
+					rs.cancel()
+				case <-runCtx.Done():
+				}
+			}()
+		}
+		if userSub, err := s.bus.Subscribe(bgCtx, realtime.UserCancelRunsChannel(bot.UserID)); err == nil {
+			go func() {
+				defer userSub.Close()
+				select {
+				case <-userSub.Messages():
+					rs.cancel()
+				case <-runCtx.Done():
+				}
+			}()
+		}
+	}
+
+	if s.cache != nil {
+		go func() {
+			ticker := time.NewTicker(runLockRenewInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+					_, _ = s.cache.RenewBotRunLock(bgCtx, bot.ID, rs.runID, runLockTTL)
+				}
+			}
+		}()
+	}
+
+	publishEvent := s.makeRunPublisher(bgCtx, rs)
+	usageHook := s.makeUsageHook()
+
+	maxSteps := cont.Pending.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = agent.DefaultMaxSteps
+	}
+	startStep := cont.Pending.StepsUsed + 1
+	if startStep > maxSteps {
+		startStep = maxSteps
+	}
+
+	var deferredErrPayload *protocol.SSEErrorPayload
+	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
+	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
+		ExecCtx: agent.ExecutionContext{
+			UserID:             bot.UserID,
+			BotID:              bot.ID,
+			RunID:              rs.runID,
+			UserMessageID:      cont.UserMessageID,
+			AssistantMessageID: assistantMsg.ID,
+			Model:              model,
+			IsScheduled:        source == protocol.ToolApprovalSourceScheduled,
+		},
+		SystemPrefix:     cont.Pending.SystemPrefix,
+		Messages:         resumedMsgs,
+		MaxSteps:         maxSteps,
+		StartStep:        startStep,
+		InitialContent:   cont.Pending.PrefixContent,
+		PendingToolCalls: remainingCalls,
+		OnEvent: func(evt agent.AgentEvent) {
+			if evt.Type == protocol.SSEEventError {
+				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
+					cp := p
+					deferredErrPayload = &cp
+				}
+				return
+			}
+			publishEvent(evt.Type, evt.Data)
+		},
+	})
+
+	allMemEvents := append(append([]protocol.MemoryEventDTO(nil), cont.MemoryEvents...), result.MemoryEvents...)
+	s.finishTurnResult(bgCtx, rs, bot, cont.UserMessageID, assistantMsg, result, runErr, cont.RecallMeta, allMemEvents, cont.TopicSwitched, source, deferredErrPayload, releaseLock, publishEvent)
+}
+
+func (s *Service) broadcastApprovalUpdated(ctx context.Context, row store.ToolApproval) {
+	dto := row.ToDTO()
+	seq := s.appendSyncEvent(ctx, row.UserID, protocol.SyncEntityApproval, row.ID, protocol.SyncOpUpsert, dto)
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventApprovalUpdated,
+		UserID:    row.UserID,
+		ChangeSeq: seq,
+		Data: protocol.ApprovalUpdatedEventData{
+			BotID:     row.BotID,
+			MessageID: row.MessageID,
+			Approval:  dto,
+		},
+	})
+}
+
+func (s *Service) finalizeAwaitingMessageIfNoPending(ctx context.Context, userID, botID, messageID string) {
+	msg, err := s.store.GetMessageByID(ctx, userID, botID, messageID)
+	if err != nil || msg.Status != protocol.MessageStatusAwaitingApproval {
+		return
+	}
+	appMap, err := s.store.ListToolApprovalsByMessageIDs(ctx, userID, []string{messageID})
+	if err == nil {
+		for _, a := range appMap[messageID] {
+			if a.Status == protocol.ToolApprovalPending {
+				return
+			}
+		}
+	}
+	msg.Status = protocol.MessageStatusCompleted
+	msg.UpdatedAt = s.now()
+	updated, err := s.store.UpdateMessage(ctx, msg)
+	if err != nil {
+		return
+	}
+	dto := s.enrichMessageDTO(ctx, updated)
+	seq := s.appendSyncEvent(ctx, userID, protocol.SyncEntityMessage, updated.ID, protocol.SyncOpUpsert, dto)
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMessageCreated,
+		UserID:    userID,
+		ChangeSeq: seq,
+		Data: protocol.MessageCreatedEventData{
+			BotID:   botID,
+			Message: dto,
+		},
+	})
+}

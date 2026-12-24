@@ -1,0 +1,367 @@
+package connector
+
+import (
+	"bytes"
+	"html/template"
+	"net/http"
+	"strings"
+
+	"github.com/eloxt/fairy/server/internal/auth"
+	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+type Handler struct {
+	svc     *Service
+	authSvc *auth.Service
+}
+
+func NewHandler(svc *Service, authSvc *auth.Service) *Handler {
+	return &Handler{svc: svc, authSvc: authSvc}
+}
+
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	adminOnly := func(fn http.HandlerFunc) http.Handler {
+		return h.authSvc.Authenticate(false, auth.RequireAdmin(fn))
+	}
+	activeUser := func(fn http.HandlerFunc) http.Handler {
+		return h.authSvc.Authenticate(false, fn)
+	}
+
+	// Admin OAuth Apps
+	mux.Handle("GET /v1/admin/connections/oauth-apps", adminOnly(h.handleAdminListOAuthApps))
+	mux.Handle("PUT /v1/admin/connections/oauth-apps/{provider}", adminOnly(h.handleAdminUpsertOAuthApp))
+
+	// Admin Shared Remote MCP Servers
+	mux.Handle("GET /v1/admin/connections/mcp-servers", adminOnly(h.handleAdminListMCPServers))
+	mux.Handle("POST /v1/admin/connections/mcp-servers", adminOnly(h.handleAdminCreateMCPServer))
+	mux.Handle("PATCH /v1/admin/connections/mcp-servers/{id}", adminOnly(h.handleAdminUpdateMCPServer))
+	mux.Handle("DELETE /v1/admin/connections/mcp-servers/{id}", adminOnly(h.handleAdminDeleteMCPServer))
+	mux.Handle("POST /v1/admin/connections/mcp-servers/{id}/test", adminOnly(h.handleAdminTestMCPServer))
+
+	// Admin Personal MCP Policy
+	mux.Handle("GET /v1/admin/connections/policy", adminOnly(h.handleAdminGetPolicy))
+	mux.Handle("PUT /v1/admin/connections/policy", adminOnly(h.handleAdminUpdatePolicy))
+
+	// User Connections Overview & OAuth
+	mux.Handle("GET /v1/connections", activeUser(h.handleUserConnectionsOverview))
+	mux.Handle("POST /v1/connections/oauth/{connector}/start", activeUser(h.handleUserStartOAuth))
+	mux.Handle("DELETE /v1/connections/oauth/{connector}", activeUser(h.handleUserDisconnectOAuth))
+	// Route aliases for /v1/connectors/oauth/... compatibility
+	mux.Handle("POST /v1/connectors/oauth/{connector}/start", activeUser(h.handleUserStartOAuth))
+	mux.Handle("DELETE /v1/connectors/oauth/{connector}", activeUser(h.handleUserDisconnectOAuth))
+
+	// Public OAuth Callback (authenticated strictly via single-use SHA-256 hashed state)
+	mux.HandleFunc("GET /v1/oauth/callback/{provider}", h.handleOAuthCallback)
+
+	// User Shared MCP Preference & Personal MCP CRUD
+	mux.Handle("PATCH /v1/connections/shared-mcp/{id}", activeUser(h.handleUserSetSharedMCPPref))
+	mux.Handle("POST /v1/connections/mcp-servers", activeUser(h.handleUserCreateMCPServer))
+	mux.Handle("PATCH /v1/connections/mcp-servers/{id}", activeUser(h.handleUserUpdateMCPServer))
+	mux.Handle("DELETE /v1/connections/mcp-servers/{id}", activeUser(h.handleUserDeleteMCPServer))
+	mux.Handle("POST /v1/connections/mcp-servers/{id}/test", activeUser(h.handleUserTestMCPServer))
+
+	// Per-Bot External Connector Overrides
+	mux.Handle("GET /v1/bots/{id}/connectors", activeUser(h.handleListBotConnectors))
+	mux.Handle("PUT /v1/bots/{id}/connectors/{source_key}", activeUser(h.handleUpdateBotConnector))
+}
+
+func (h *Handler) handleAdminListOAuthApps(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.ListAdminOAuthApps(r.Context())
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminUpsertOAuthApp(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	provider := protocol.OAuthProvider(strings.TrimSpace(r.PathValue("provider")))
+	var req protocol.UpsertOAuthAppRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpsertAdminOAuthApp(r.Context(), p.UserID, provider, req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminListMCPServers(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.ListAdminMCPServers(r.Context())
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminCreateMCPServer(w http.ResponseWriter, r *http.Request) {
+	var req protocol.CreateMCPServerRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.CreateAdminMCPServer(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusCreated, resp)
+}
+
+func (h *Handler) handleAdminUpdateMCPServer(w http.ResponseWriter, r *http.Request) {
+	var req protocol.UpdateMCPServerRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpdateAdminMCPServer(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminDeleteMCPServer(w http.ResponseWriter, r *http.Request) {
+	if err := h.svc.DeleteAdminMCPServer(r.Context(), r.PathValue("id")); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleAdminTestMCPServer(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.TestAdminMCPServer(r.Context(), r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminGetPolicy(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.GetPersonalMCPPolicy(r.Context())
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminUpdatePolicy(w http.ResponseWriter, r *http.Request) {
+	var req protocol.PersonalMCPPolicyDTO
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpdatePersonalMCPPolicy(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUserConnectionsOverview(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	resp, err := h.svc.GetUserConnectionsOverview(r.Context(), p.UserID)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUserStartOAuth(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	ck := protocol.OAuthConnectorKey(strings.TrimSpace(r.PathValue("connector")))
+	resp, err := h.svc.StartOAuth(r.Context(), p.UserID, ck)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUserDisconnectOAuth(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	ck := protocol.OAuthConnectorKey(strings.TrimSpace(r.PathValue("connector")))
+	if err := h.svc.DisconnectOAuth(r.Context(), p.UserID, ck); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, map[string]bool{"disconnected": true})
+}
+
+func (h *Handler) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	provider := protocol.OAuthProvider(strings.TrimSpace(r.PathValue("provider")))
+	q := r.URL.Query()
+	res := h.svc.HandleOAuthCallback(
+		r.Context(),
+		provider,
+		q.Get("code"),
+		q.Get("state"),
+		q.Get("error"),
+		q.Get("error_description"),
+	)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+
+	status := http.StatusOK
+	if !res.Success {
+		status = http.StatusBadRequest
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(renderOAuthCallbackHTML(res))
+}
+
+func (h *Handler) handleUserSetSharedMCPPref(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.UpdateSharedMCPPreferenceRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.SetUserSharedMCPPreference(r.Context(), p.UserID, r.PathValue("id"), req.IsEnabled)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUserCreateMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.CreateMCPServerRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.CreateUserMCPServer(r.Context(), p.UserID, req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusCreated, resp)
+}
+
+func (h *Handler) handleUserUpdateMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.UpdateMCPServerRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpdateUserMCPServer(r.Context(), p.UserID, r.PathValue("id"), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUserDeleteMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	if err := h.svc.DeleteUserMCPServer(r.Context(), p.UserID, r.PathValue("id")); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleUserTestMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	resp, err := h.svc.TestUserMCPServer(r.Context(), p.UserID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleListBotConnectors(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	resp, err := h.svc.ListBotConnectors(r.Context(), p.UserID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUpdateBotConnector(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.UpdateBotConnectorRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.SetBotConnectorEnabled(r.Context(), p.UserID, r.PathValue("id"), r.PathValue("source_key"), req.IsEnabled)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+var oauthCallbackTemplate = template.Must(template.New("oauth_callback").Parse(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{if .Success}}连接成功 - Fairy{{else}}连接未完成 - Fairy{{end}}</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f5f5f7; color: #1d1d1f; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+  .card { background: #ffffff; border-radius: 16px; padding: 32px; max-width: 420px; width: 90%; box-shadow: 0 8px 28px rgba(0,0,0,0.08); text-align: center; }
+  .badge { display: inline-block; padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; margin-bottom: 14px; }
+  .ok { background: #e8f7ee; color: #1a7f37; }
+  .err { background: #fdecea; color: #b42318; }
+  h1 { font-size: 20px; margin: 0 0 10px; }
+  p { font-size: 14px; color: #515154; line-height: 1.6; margin: 0 0 8px; }
+  .acct { font-weight: 600; color: #1d1d1f; }
+</style>
+</head>
+<body>
+  <div class="card">
+    {{if .Success}}
+      <div class="badge ok">授权成功</div>
+      <h1>已连接到 Fairy</h1>
+      {{if .ConnectorsText}}<p>已启用：{{.ConnectorsText}}</p>{{end}}
+      {{if .AccountLabel}}<p class="acct">{{.AccountLabel}}</p>{{end}}
+      <p>{{.Message}}</p>
+    {{else}}
+      <div class="badge err">连接未完成</div>
+      <h1>未能完成授权</h1>
+      <p>{{.Message}}</p>
+    {{end}}
+  </div>
+</body>
+</html>`))
+
+func renderOAuthCallbackHTML(res OAuthCallbackResult) []byte {
+	data := struct {
+		Success        bool
+		AccountLabel   string
+		ConnectorsText string
+		Message        string
+	}{
+		Success:        res.Success,
+		AccountLabel:   res.AccountLabel,
+		ConnectorsText: strings.Join(res.ConnectorLabels, "、"),
+		Message:        res.Message,
+	}
+	var buf bytes.Buffer
+	_ = oauthCallbackTemplate.Execute(&buf, data)
+	return buf.Bytes()
+}

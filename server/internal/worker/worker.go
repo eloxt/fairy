@@ -17,22 +17,24 @@ import (
 )
 
 const (
-	DefaultPollInterval         = 500 * time.Millisecond
-	DefaultTTLSweepInterval     = 1 * time.Hour
-	DefaultAttachmentGCInterval = 15 * time.Minute
+	DefaultPollInterval           = 500 * time.Millisecond
+	DefaultTTLSweepInterval       = 1 * time.Hour
+	DefaultAttachmentGCInterval   = 15 * time.Minute
+	DefaultApprovalExpireInterval = 60 * time.Second
 )
 
 // Worker executes asynchronous PostgreSQL SKIP LOCKED background jobs:
-// memory_extract, topic_compact, memory_embed, ttl_sweep, and attachment_gc.
+// memory_extract, topic_compact, memory_embed, ttl_sweep, attachment_gc, and approval_expire.
 type Worker struct {
-	store        store.Store
-	router       *llm.Router
-	memSvc       *memory.Service
-	usageSvc     *usage.Service
-	attachmentGC func(context.Context, time.Time) error
-	logger       *slog.Logger
-	pollInterval time.Duration
-	nowFn        func() time.Time
+	store          store.Store
+	router         *llm.Router
+	memSvc         *memory.Service
+	usageSvc       *usage.Service
+	attachmentGC   func(context.Context, time.Time) error
+	approvalExpire func(context.Context, time.Time) error
+	logger         *slog.Logger
+	pollInterval   time.Duration
+	nowFn          func() time.Time
 }
 
 func New(st store.Store, router *llm.Router, memSvc *memory.Service, usageSvc *usage.Service, logger *slog.Logger) *Worker {
@@ -58,6 +60,10 @@ func (w *Worker) SetAttachmentGC(fn func(context.Context, time.Time) error) {
 	w.attachmentGC = fn
 }
 
+func (w *Worker) SetApprovalExpire(fn func(context.Context, time.Time) error) {
+	w.approvalExpire = fn
+}
+
 func (w *Worker) now() time.Time {
 	if w.nowFn != nil {
 		return w.nowFn().UTC()
@@ -76,6 +82,9 @@ func (w *Worker) Run(ctx context.Context) {
 	attGCTicker := time.NewTicker(DefaultAttachmentGCInterval)
 	defer attGCTicker.Stop()
 
+	approvalExpireTicker := time.NewTicker(DefaultApprovalExpireInterval)
+	defer approvalExpireTicker.Stop()
+
 	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 		Kind:      store.JobKindTTLSweep,
 		DedupeKey: "ttl_sweep",
@@ -85,6 +94,12 @@ func (w *Worker) Run(ctx context.Context) {
 	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 		Kind:      store.JobKindAttachmentGC,
 		DedupeKey: "attachment_gc",
+		Payload:   json.RawMessage(`{}`),
+		RunAfter:  w.now(),
+	})
+	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindApprovalExpire,
+		DedupeKey: "approval_expire",
 		Payload:   json.RawMessage(`{}`),
 		RunAfter:  w.now(),
 	})
@@ -104,6 +119,13 @@ func (w *Worker) Run(ctx context.Context) {
 			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 				Kind:      store.JobKindAttachmentGC,
 				DedupeKey: "attachment_gc",
+				Payload:   json.RawMessage(`{}`),
+				RunAfter:  w.now(),
+			})
+		case <-approvalExpireTicker.C:
+			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+				Kind:      store.JobKindApprovalExpire,
+				DedupeKey: "approval_expire",
 				Payload:   json.RawMessage(`{}`),
 				RunAfter:  w.now(),
 			})
@@ -150,6 +172,12 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 	case store.JobKindAttachmentGC:
 		if w.attachmentGC != nil {
 			execErr = w.attachmentGC(ctx, now)
+		}
+	case store.JobKindApprovalExpire:
+		if w.approvalExpire != nil {
+			execErr = w.approvalExpire(ctx, now)
+		} else {
+			_, execErr = w.store.ExpirePendingToolApprovals(ctx, now, 200)
 		}
 	default:
 		execErr = fmt.Errorf("unknown bg_job kind: %s", job.Kind)

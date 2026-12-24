@@ -937,6 +937,12 @@ func (s *PostgresStore) DeleteBotIsolated(ctx context.Context, userID, botID str
 		if err := ptx.enqueueAndDeleteBotAttachments(ctx, userID, botID); err != nil {
 			return err
 		}
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM tool_approvals WHERE user_id = $1::uuid AND bot_id = $2::uuid`, userID, botID); err != nil {
+			return err
+		}
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM bot_connector_overrides WHERE user_id = $1::uuid AND bot_id = $2::uuid`, userID, botID); err != nil {
+			return err
+		}
 		_, err := ptx.db.Exec(ctx, `UPDATE bots SET deleted_at = now(), updated_at = now() WHERE id = $1::uuid AND user_id = $2::uuid`, botID, userID)
 		return err
 	})

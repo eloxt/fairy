@@ -82,12 +82,16 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 			if len(m.ToolCalls) > 0 {
 				tcs := make([]map[string]any, 0, len(m.ToolCalls))
 				for _, tc := range m.ToolCalls {
+					argsStr := strings.TrimSpace(string(tc.Arguments))
+					if argsStr == "" {
+						argsStr = "{}"
+					}
 					tcs = append(tcs, map[string]any{
 						"id":   tc.ID,
 						"type": "function",
 						"function": map[string]any{
 							"name":      tc.Name,
-							"arguments": string(tc.Arguments),
+							"arguments": argsStr,
 						},
 					})
 				}

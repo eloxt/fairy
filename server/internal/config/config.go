@@ -40,6 +40,9 @@ type Config struct {
 	AllowOrigin            string
 	TrustProxy             bool
 	DataDir                string
+	PublicBaseURL          string
+	AllowPrivateSharedMCP  bool
+	AllowInsecureMCPInDev  bool
 	ModelsDevCatalogURL    string
 	ModelsDevCachePath     string
 }
@@ -63,6 +66,9 @@ func LoadFromEnv(modeOverride string) (Config, error) {
 		AllowOrigin:            envString("FAIRY_ALLOW_ORIGIN", "*"),
 		TrustProxy:             envBool("FAIRY_TRUST_PROXY", false),
 		DataDir:                strings.TrimSpace(envString("FAIRY_DATA_DIR", "./data")),
+		PublicBaseURL:          strings.TrimRight(strings.TrimSpace(os.Getenv("FAIRY_PUBLIC_BASE_URL")), "/"),
+		AllowPrivateSharedMCP:  envBool("FAIRY_ALLOW_PRIVATE_SHARED_MCP", false),
+		AllowInsecureMCPInDev:  envBool("FAIRY_ALLOW_INSECURE_MCP_IN_DEV", false),
 		ModelsDevCatalogURL:    strings.TrimSpace(envString("FAIRY_MODELS_DEV_URL", "https://models.dev/api.json")),
 		ModelsDevCachePath:     strings.TrimSpace(os.Getenv("FAIRY_MODELS_DEV_CACHE_PATH")),
 	}

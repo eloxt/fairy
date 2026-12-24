@@ -46,6 +46,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/runs/{run_id}/stream", active(h.handleStreamRun))
 	mux.Handle("POST /v1/runs/{run_id}/stop", active(h.handleStopRun))
 	mux.Handle("GET /v1/search/messages", active(h.handleSearchMessages))
+	mux.Handle("POST /v1/approvals/{id}/approve", active(h.handleApproveToolApproval))
+	mux.Handle("POST /v1/approvals/{id}/cancel", active(h.handleCancelToolApproval))
+	mux.Handle("GET /v1/bots/{id}/approvals", active(h.handleListBotApprovals))
 }
 
 func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {
@@ -382,6 +385,56 @@ func (h *Handler) streamRemoteRun(w http.ResponseWriter, r *http.Request, meta *
 	}
 }
 
+func (h *Handler) handleApproveToolApproval(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	resp, err := h.svc.ApproveToolApproval(r.Context(), claims.UserID, claims.SessionID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleCancelToolApproval(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	resp, err := h.svc.CancelToolApproval(r.Context(), claims.UserID, claims.SessionID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleListBotApprovals(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	var statusFilter *protocol.ToolApprovalStatus
+	if raw := strings.TrimSpace(r.URL.Query().Get("status")); raw != "" {
+		st := protocol.ToolApprovalStatus(raw)
+		statusFilter = &st
+	}
+	resp, err := h.svc.ListBotApprovals(r.Context(), claims.UserID, r.PathValue("id"), statusFilter)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
 func isTerminalSSEEvent(ev protocol.SSEEventType) bool {
-	return ev == protocol.SSEEventDone || ev == protocol.SSEEventStopped || ev == protocol.SSEEventError
+	return ev == protocol.SSEEventDone ||
+		ev == protocol.SSEEventStopped ||
+		ev == protocol.SSEEventError ||
+		ev == protocol.SSEEventApprovalRequired
 }

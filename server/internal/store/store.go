@@ -417,4 +417,46 @@ type Store interface {
 	ListDueAttachmentBlobGC(ctx context.Context, now time.Time, limit int) ([]AttachmentBlobGC, error)
 	DeleteAttachmentBlobGC(ctx context.Context, id string) error
 	MarkAttachmentBlobGCAttempt(ctx context.Context, id string, nextDeleteAfter time.Time) error
+
+	// V2.2: OAuth apps, states, user OAuth connections, remote MCP servers, bot overrides, and write-tool approvals
+	UpsertOAuthApp(ctx context.Context, app OAuthApp) (OAuthApp, error)
+	GetOAuthApp(ctx context.Context, provider protocol.OAuthProvider) (OAuthApp, error)
+	ListOAuthApps(ctx context.Context) ([]OAuthApp, error)
+
+	CreateOAuthState(ctx context.Context, st OAuthState) (OAuthState, error)
+	ConsumeOAuthState(ctx context.Context, stateHash string, now time.Time) (OAuthState, error)
+	DeleteExpiredOAuthStates(ctx context.Context, now time.Time) (int64, error)
+
+	UpsertUserOAuthConnection(ctx context.Context, conn UserOAuthConnection) (UserOAuthConnection, error)
+	GetUserOAuthConnection(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey) (UserOAuthConnection, error)
+	ListUserOAuthConnections(ctx context.Context, userID string) ([]UserOAuthConnection, error)
+	UpdateUserOAuthConnectionStatus(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey, status protocol.OAuthConnectionStatus, lastError string) (UserOAuthConnection, error)
+	DeleteUserOAuthConnection(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey) error
+
+	CreateMCPServer(ctx context.Context, srv MCPServer) (MCPServer, error)
+	GetMCPServerByID(ctx context.Context, id string) (MCPServer, error)
+	ListMCPServers(ctx context.Context, scope protocol.MCPScope, ownerUserID *string) ([]MCPServer, error)
+	CountUserMCPServers(ctx context.Context, userID string) (int, error)
+	UpdateMCPServer(ctx context.Context, srv MCPServer) (MCPServer, error)
+	DeleteMCPServer(ctx context.Context, id string) error
+
+	UpsertUserMCPPreference(ctx context.Context, pref UserMCPPreference) (UserMCPPreference, error)
+	ListUserMCPPreferences(ctx context.Context, userID string) ([]UserMCPPreference, error)
+
+	UpsertBotConnectorOverride(ctx context.Context, ov BotConnectorOverride) (BotConnectorOverride, error)
+	ListBotConnectorOverrides(ctx context.Context, userID, botID string) ([]BotConnectorOverride, error)
+
+	CreateToolApproval(ctx context.Context, a ToolApproval) (ToolApproval, error)
+	GetToolApprovalByID(ctx context.Context, userID, approvalID string) (ToolApproval, error)
+	ListToolApprovalsByMessageIDs(ctx context.Context, userID string, messageIDs []string) (map[string][]ToolApproval, error)
+	ListToolApprovalsByBot(ctx context.Context, userID, botID string, statusFilter *protocol.ToolApprovalStatus) ([]ToolApproval, error)
+	// ClaimToolApprovalForExecution atomically transitions pending -> executing when expires_at > now.
+	// If the row is pending but expired, it transitions pending -> expired and returns (row, false, nil).
+	// If the row is already non-pending, it returns (row, false, nil).
+	ClaimToolApprovalForExecution(ctx context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error)
+	// CancelToolApproval atomically transitions pending -> canceled when expires_at > now.
+	// If expired, transitions pending -> expired and returns (row, false, nil).
+	CancelToolApproval(ctx context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error)
+	CompleteToolApproval(ctx context.Context, userID, approvalID string, status protocol.ToolApprovalStatus, resultSummary, errMsg string, now time.Time) (ToolApproval, error)
+	ExpirePendingToolApprovals(ctx context.Context, now time.Time, limit int) ([]ToolApproval, error)
 }

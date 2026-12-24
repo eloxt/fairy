@@ -415,3 +415,63 @@ func TestV18UserAvatarChangePasswordAndUserUpdatedSerialization(t *testing.T) {
 		t.Fatalf("unexpected MaxUserAvatarBytes: %d", MaxUserAvatarBytes)
 	}
 }
+
+func TestV22ConnectorsMCPAndApprovalsSerialization(t *testing.T) {
+	if !OAuthProviderGoogle.IsValid() || !OAuthProviderNotion.IsValid() || !OAuthProviderGitHub.IsValid() || OAuthProvider("slack").IsValid() {
+		t.Fatal("unexpected OAuthProvider validation")
+	}
+	if ConnectorGoogleCalendar.SourceKey() != "oauth:google_calendar" || ConnectorGoogleGmail.SourceKey() != "oauth:google_gmail" {
+		t.Fatal("unexpected google source keys")
+	}
+	if MCPSourceKey("srv-1") != "mcp:srv-1" {
+		t.Fatal("unexpected MCP source key")
+	}
+
+	approval := ToolApprovalDTO{
+		ID:           "apr-1",
+		OperationID:  "op-1",
+		BotID:        "bot-1",
+		MessageID:    "msg-1",
+		Source:       ToolApprovalSourceChat,
+		SourceKey:    ConnectorGoogleCalendar.SourceKey(),
+		ServiceLabel: "Google 日历",
+		ToolCallID:   "call-1",
+		ToolName:     "google_calendar_create_event",
+		HumanTitle:   "在 Google 日历创建日程",
+		HumanFields: []ToolApprovalFieldDTO{
+			{Label: "日程标题", Value: "产品评审"},
+			{Label: "时间", Value: "明天 10:00–11:00"},
+		},
+		RiskLevel: ToolApprovalRiskWrite,
+		Status:    ToolApprovalPending,
+	}
+	msg := MessageDTO{
+		ID:        "msg-1",
+		Status:    MessageStatusAwaitingApproval,
+		Approvals: []ToolApprovalDTO{approval},
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal MessageDTO with approvals: %v", err)
+	}
+	var decoded MessageDTO
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal MessageDTO with approvals: %v", err)
+	}
+	if decoded.Status != MessageStatusAwaitingApproval || len(decoded.Approvals) != 1 || decoded.Approvals[0].HumanTitle != "在 Google 日历创建日程" {
+		t.Fatalf("unexpected decoded message: %+v", decoded)
+	}
+
+	evt := UserEventEnvelope{
+		Event:  UserEventApprovalUpdated,
+		UserID: "u-1",
+		Data: ApprovalUpdatedEventData{
+			BotID:     "bot-1",
+			MessageID: "msg-1",
+			Approval:  approval,
+		},
+	}
+	if _, err := json.Marshal(evt); err != nil {
+		t.Fatalf("marshal approval_updated event: %v", err)
+	}
+}

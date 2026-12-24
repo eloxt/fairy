@@ -306,6 +306,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		allMsgIDs = append(allMsgIDs, m.ID)
 	}
 	attByMsgID, _ := a.store.ListAttachmentsByMessageIDs(ctx, in.UserID, allMsgIDs)
+	approvalsByMsgID, _ := a.store.ListToolApprovalsByMessageIDs(ctx, in.UserID, allMsgIDs)
 	currAtts := attByMsgID[in.UserMessage.ID]
 
 	// Determine which prior user messages in the active segment fall inside the recent multimodal fidelity window
@@ -384,6 +385,9 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		if atts := attByMsgID[m.ID]; len(atts) > 0 {
 			content = appendAttachmentPlaceholders(content, atts)
 		}
+		if apps := approvalsByMsgID[m.ID]; len(apps) > 0 {
+			content = appendApprovalSummaries(content, apps)
+		}
 		recentChats[i] = llm.ChatMessage{
 			Role:    role,
 			Content: content,
@@ -434,6 +438,35 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 	for _, rb := range recallBlocks {
 		dynamicParts = append(dynamicParts, rb.text)
+	}
+
+	// Inject recently decided tool approvals from earlier topic segments (not already in recentChats)
+	// so asynchronous card clicks after a topic switch remain visible to the assistant.
+	if botApps, err := a.store.ListToolApprovalsByBot(ctx, in.UserID, in.Bot.ID, nil); err == nil && len(botApps) > 0 {
+		cutoff := now.Add(-2 * time.Hour)
+		var extraApps []store.ToolApproval
+		for _, ap := range botApps {
+			if _, inRecent := recentIDSet[ap.MessageID]; inRecent {
+				continue
+			}
+			if ap.Status == protocol.ToolApprovalPending {
+				continue
+			}
+			ts := ap.UpdatedAt
+			if ap.DecidedAt != nil {
+				ts = *ap.DecidedAt
+			}
+			if ts.Before(cutoff) {
+				continue
+			}
+			extraApps = append(extraApps, ap)
+			if len(extraApps) >= 5 {
+				break
+			}
+		}
+		if len(extraApps) > 0 {
+			dynamicParts = append(dynamicParts, appendApprovalSummaries("", extraApps))
+		}
 	}
 
 	finalUserMsg := currBuilt
@@ -676,9 +709,10 @@ func (a *Assembler) loadRecentWindow(ctx stdctx.Context, userID, botID, segmentI
 		rawIDs = append(rawIDs, m.ID)
 	}
 	attMap, _ := a.store.ListAttachmentsByMessageIDs(ctx, userID, rawIDs)
+	appMap, _ := a.store.ListToolApprovalsByMessageIDs(ctx, userID, rawIDs)
 
 	// Filter out messages at or after beforeSeq, and exclude superseded/failed/empty streaming placeholders.
-	// Attachment-only user messages (content == "" with attachments) are strictly preserved.
+	// Attachment-only user messages and assistant messages carrying tool_approvals are strictly preserved.
 	filtered := make([]store.Message, 0, len(raw))
 	for _, m := range raw {
 		if beforeSeq > 0 && m.Seq >= beforeSeq {
@@ -687,7 +721,7 @@ func (a *Assembler) loadRecentWindow(ctx stdctx.Context, userID, botID, segmentI
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
 		}
-		if strings.TrimSpace(m.Content) == "" && len(attMap[m.ID]) == 0 {
+		if strings.TrimSpace(m.Content) == "" && len(attMap[m.ID]) == 0 && len(appMap[m.ID]) == 0 {
 			continue
 		}
 		filtered = append(filtered, m)
@@ -1055,4 +1089,42 @@ func truncateHeadTailToTokens(s string, maxTokens int) string {
 	}
 	tail := string(runes[len(runes)-tLo:])
 	return strings.TrimSpace(head) + marker + strings.TrimSpace(tail)
+}
+
+func appendApprovalSummaries(content string, approvals []store.ToolApproval) string {
+	if len(approvals) == 0 {
+		return content
+	}
+	lines := make([]string, 0, len(approvals))
+	for _, a := range approvals {
+		detail := strings.TrimSpace(a.ResultSummary)
+		if detail == "" {
+			detail = strings.TrimSpace(a.ErrorMessage)
+		}
+		switch a.Status {
+		case protocol.ToolApprovalSucceeded:
+			if detail != "" {
+				lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> succeeded: %s]", a.HumanTitle, detail))
+			} else {
+				lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> succeeded]", a.HumanTitle))
+			}
+		case protocol.ToolApprovalFailed:
+			if detail != "" {
+				lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> failed: %s]", a.HumanTitle, detail))
+			} else {
+				lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> failed]", a.HumanTitle))
+			}
+		case protocol.ToolApprovalCanceled:
+			lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> canceled: 用户已取消]", a.HumanTitle))
+		case protocol.ToolApprovalExpired:
+			lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> expired: 已过期未执行]", a.HumanTitle))
+		default:
+			lines = append(lines, fmt.Sprintf("[外部操作待确认：%s -> %s]", a.HumanTitle, a.Status))
+		}
+	}
+	summaryBlock := strings.Join(lines, "\n")
+	if strings.TrimSpace(content) == "" {
+		return summaryBlock
+	}
+	return content + "\n" + summaryBlock
 }

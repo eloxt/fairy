@@ -11,6 +11,8 @@ const (
 	SyncEntityMemory     SyncEntityType = "memory"
 	SyncEntityBlocklist  SyncEntityType = "blocklist"
 	SyncEntityUserState  SyncEntityType = "user_state"
+	SyncEntityConnection SyncEntityType = "connection"
+	SyncEntityApproval   SyncEntityType = "approval"
 )
 
 type SyncOp string
@@ -59,6 +61,8 @@ const (
 	UserEventMemoryChanged     UserEventType = "memory_changed"
 	UserEventUserUpdated       UserEventType = "user_updated"
 	UserEventAccountRevoked    UserEventType = "account_revoked"
+	UserEventConnectionUpdated UserEventType = "connection_updated"
+	UserEventApprovalUpdated   UserEventType = "approval_updated"
 )
 
 type UserEventEnvelope struct {
@@ -122,4 +126,19 @@ type AccountRevokedEventData struct {
 	TokenVersion    int        `json:"token_version"`
 	TargetSessionID string     `json:"target_session_id,omitempty"`
 	ExceptSessionID string     `json:"except_session_id,omitempty"`
+}
+
+type ConnectionUpdatedEventData struct {
+	Kind         string `json:"kind"` // "oauth" | "mcp_global" | "mcp_user" | "bot_override" | "policy"
+	SourceKey    string `json:"source_key,omitempty"`
+	ConnectorKey string `json:"connector_key,omitempty"`
+	MCPServerID  string `json:"mcp_server_id,omitempty"`
+	BotID        string `json:"bot_id,omitempty"`
+	Status       string `json:"status,omitempty"`
+}
+
+type ApprovalUpdatedEventData struct {
+	BotID     string          `json:"bot_id"`
+	MessageID string          `json:"message_id"`
+	Approval  ToolApprovalDTO `json:"approval"`
 }
