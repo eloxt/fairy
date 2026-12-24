@@ -12,19 +12,44 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-func renderSidebar(sh *ShellUI, animateEnter bool) {
+func renderSidebar(sh *ShellUI) {
 	ctx := ui.Current()
 	isMac := sh.IsMacOS()
 	var searchInputEl ui.Element
 
-	// Focus inline search input whenever search bar expands
-	searchInit := false
-	ui.Watch(sh.SidebarSearchOpen.Get, func(open, _ bool) {
-		if !searchInit {
-			searchInit = true
+	compactMemo := ui.NewMemo(func() bool {
+		return sh.App.SidebarCompact.Get()
+	})
+	effectiveWidth := ui.NewMemo(func() float32 {
+		if compactMemo.Get() {
+			return model.CompactSidebarWidth
+		}
+		return sh.App.SidebarWidth.Get()
+	})
+
+	// Entering compact icon-only rail mode always closes inline search and clears query.
+	compactInit := false
+	ui.Watch(compactMemo.Get, func(compact, _ bool) {
+		if !compactInit {
+			compactInit = true
 			return
 		}
-		if open && ctx != nil {
+		if compact {
+			sh.SidebarSearchOpen.Set(false)
+			sh.App.BotSearchQuery.Set("")
+		}
+	})
+
+	// Focus inline search input whenever search bar becomes visible (including click from compact rail 🔍).
+	searchVisibleInit := false
+	ui.Watch(func() bool {
+		return !compactMemo.Get() && sh.SidebarSearchOpen.Get()
+	}, func(visible, _ bool) {
+		if !searchVisibleInit {
+			searchVisibleInit = true
+			return
+		}
+		if visible && ctx != nil {
 			ctx.Post(func() {
 				if searchInputEl.Valid() {
 					searchInputEl.Focus()
@@ -33,70 +58,92 @@ func renderSidebar(sh *ShellUI, animateEnter bool) {
 		}
 	})
 
-	col := ui.Column().Style(
-		s.Width(sh.App.SidebarWidth),
+	openSettings := func() {
+		sh.ActiveRoute.Set(RouteSettings)
+		go func() {
+			_ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
+			_ = sh.App.LoadMyUsage(context.Background())
+		}()
+	}
+
+	col := ui.Column().Label("左侧边栏").Style(
+		s.Width(effectiveWidth),
 		s.NoShrink(true),
 		s.Height(s.Fill),
 		s.Background(sidebarSurfaceColor()),
 		s.Overflow(s.Clip),
-		// Disable Width transition during pointer drag for 1:1 tracking; keep 240ms Width glide on double-click reset & collapse/expand (#1).
+		// Disable Width transition during pointer drag for 1:1 tracking; keep smooth glide on snap/reset/Cmd+\.
 		s.Dynamic(func() s.Attr {
 			if sh.SidebarDragging.Get() {
 				return ui.Animate(&ui.Transition{Colors: true, Opacity: true, Animation: animSidebar240})
 			}
 			return ui.Animate(&ui.Transition{Width: true, Colors: true, Opacity: true, Animation: animSidebar240})
 		}),
-		s.Exit(s.Collapse(true), s.Opacity(0)),
 	)
-	if animateEnter {
-		col.Style(s.Enter(s.Collapse(true), s.Opacity(0)))
-	}
 	col.Children(func() {
-		// Top 52px Header: macOS traffic-light safe area (draggable) / Win11 Fairy label + 3 circular 32x32 buttons (🔍 + ◫)
-		if isMac {
-			ui.Row().Style(s.Dynamic(func() s.Attr {
-				left := float32(74)
-				if ctx != nil {
-					if tb := ctx.TitleBar().Get(); tb.Left > 0 {
-						left = tb.Left + 6
-					}
-				}
-				return s.Of(
+		// V4.2 Top Header:
+		// - Compact rail (72px): ZERO buttons at top; macOS keeps 46px draggable traffic-light safe area, Windows keeps 14px top breathing space.
+		// - Expanded (180..340px): ONLY Search & New Bot circular buttons (NO collapse button, NO Fairy brand centerpiece below).
+		ui.Show(compactMemo, func() {
+			if isMac {
+				ui.Box().Style(
 					s.Width(s.Fill),
-					s.Height(52),
+					s.Height(46),
 					s.NoShrink(true),
-					s.Padding(0, 10, 0, left),
-					s.Align(s.Center),
-					s.Justify(s.End),
-					s.Gap(5),
+				).DragWindow()
+			} else {
+				ui.Box().Style(
+					s.Width(s.Fill),
+					s.Height(14),
+					s.NoShrink(true),
 				)
-			})).DragWindow().Children(func() {
-				renderSidebarTopActions(sh)
-			})
-		} else {
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Height(48),
-				s.NoShrink(true),
-				s.Padding(0, 10, 0, 14),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-				s.Gap(6),
-			).Children(func() {
-				ui.Text("Fairy").Style(
-					s.FontSize(13.5),
-					s.FontWeight(s.Semibold),
-					s.TextColor(s.Palette.Text),
-					s.SingleLine(true),
-				)
-				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.NoShrink(true)).Children(func() {
+			}
+		}, func() {
+			if isMac {
+				ui.Row().Style(s.Dynamic(func() s.Attr {
+					left := float32(74)
+					if ctx != nil {
+						if tb := ctx.TitleBar().Get(); tb.Left > 0 {
+							left = tb.Left + 6
+						}
+					}
+					return s.Of(
+						s.Width(s.Fill),
+						s.Height(52),
+						s.NoShrink(true),
+						s.Padding(0, 10, 0, left),
+						s.Align(s.Center),
+						s.Justify(s.End),
+						s.Gap(6),
+					)
+				})).DragWindow().Children(func() {
 					renderSidebarTopActions(sh)
 				})
-			})
-		}
+			} else {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Height(48),
+					s.NoShrink(true),
+					s.Padding(0, 10, 0, 14),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(6),
+				).Children(func() {
+					ui.Text("Fairy").Style(
+						s.FontSize(13.5),
+						s.FontWeight(s.Semibold),
+						s.TextColor(s.Palette.Text),
+						s.SingleLine(true),
+					)
+					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+						renderSidebarTopActions(sh)
+					})
+				})
+			}
+		})
 
-		// Inline Animated Search Bar (#4: 200ms smooth collapse/expand)
-		ui.Show(sh.SidebarSearchOpen, func() {
+		// Inline Animated Search Bar (expanded mode only; 200ms smooth collapse/expand)
+		ui.Show(func() bool { return !compactMemo.Get() && sh.SidebarSearchOpen.Get() }, func() {
 			ui.Box().Style(
 				s.Width(s.Fill),
 				s.Padding(0, 10, 8, 10),
@@ -115,7 +162,7 @@ func renderSidebar(sh *ShellUI, animateEnter bool) {
 						}
 						return false
 					})
-				inp.Label("搜索助手").
+				inp.Label("搜索助手输入框").
 					Style(
 						s.Width(s.Fill),
 						s.Height(32),
@@ -130,17 +177,14 @@ func renderSidebar(sh *ShellUI, animateEnter bool) {
 			})
 		})
 
-		// Exception state: Offline banner only when offline
-		ui.Show(sh.App.OfflineMode, func() {
+		// Exception state: Offline banner only when offline & expanded
+		ui.Show(func() bool { return !compactMemo.Get() && sh.App.OfflineMode.Get() }, func() {
 			ui.Box().Style(s.Padding(0, 10, 8, 10), s.NoShrink(true)).Children(func() {
 				flatInlineNotice(s.Palette.Warning, warnSoftColor(), "离线只读模式")
 			})
 		})
 
-		// Centered 48px Fairy Brand Mark + Name
-		renderSidebarBrandCenterpiece(sh)
-
-		// Scrollable Multi-Color Geometric Bot List (keyed ui.For -> zero row rebuilds on bot switch so 180ms #3 transition animates)
+		// Scrollable Multi-Color Geometric Bot List (starts directly below top bar; keyed ui.For -> zero row rebuilds on bot switch)
 		botMapMemo := ui.NewMemoFunc(func() map[string]protocol.BotDTO {
 			all := sh.App.Bots.Get()
 			m := make(map[string]protocol.BotDTO, len(all))
@@ -183,17 +227,30 @@ func renderSidebar(sh *ShellUI, animateEnter bool) {
 		}, slices.Equal)
 
 		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 8, 10, 8), s.Gap(2)).Children(func() {
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Dynamic(func() s.Attr {
+					if compactMemo.Get() {
+						return s.Of(s.Padding(4, 10, 10, 10), s.Gap(4), s.Align(s.Center))
+					}
+					return s.Of(s.Padding(4, 8, 10, 8), s.Gap(2), s.Align(s.Stretch))
+				}),
+			).Children(func() {
 				ui.For(sidebarEntriesMemo, func(e sidebarListEntry) string { return e.Key }, func(e sidebarListEntry) {
 					if e.IsDivider {
-						ui.Box().Style(s.Width(s.Fill), s.Padding(6, 10)).Children(func() {
+						ui.Box().Style(s.Dynamic(func() s.Attr {
+							if compactMemo.Get() {
+								return s.Of(s.Width(28), s.Padding(4, 0), s.AlignSelf(s.Center))
+							}
+							return s.Of(s.Width(s.Fill), s.Padding(6, 10))
+						})).Children(func() {
 							hairlineDivider()
 						})
 						return
 					}
-					renderSidebarBotItem(sh, e.BotID, botMapMemo)
+					renderSidebarBotItem(sh, e.BotID, botMapMemo, compactMemo)
 				})
-				ui.Show(func() bool { return len(sidebarEntriesMemo.Get()) == 0 }, func() {
+				ui.Show(func() bool { return len(sidebarEntriesMemo.Get()) == 0 && !compactMemo.Get() }, func() {
 					ui.Text(func() string {
 						if strings.TrimSpace(sh.App.BotSearchQuery.Get()) != "" {
 							return "没有匹配的助手"
@@ -210,87 +267,40 @@ func renderSidebar(sh *ShellUI, animateEnter bool) {
 			})
 		})
 
-		// Bottom 54px Footer: User Account trigger (opens Settings) + Rounded-Square button (Admin for Owner/Admin, Settings for User)
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Height(54),
-			s.BorderWidth(1, 0, 0, 0),
-			s.BorderColor(s.Palette.Border),
-			s.Padding(0, 10, 0, 12),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.Gap(8),
-			s.NoShrink(true),
-		).Children(func() {
-			openSettings := func() {
-				sh.ActiveRoute.Set(RouteSettings)
-				go func() {
-					_ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
-					_ = sh.App.LoadMyUsage(context.Background())
-				}()
-			}
-
-			// Left: User avatar + nickname trigger -> opens Settings (Label "设置" preserves keyboard & test accessibility)
-			ui.ButtonBase().
-				Label("设置").
-				Tooltip("打开设置 (" + sh.ShortcutLabel("⌘,", "Ctrl+,") + ")").
-				Style(
-					s.Grow(1),
-					s.MinWidth(0),
-					s.Padding(5, 8, 5, 4),
-					s.Radius(10),
-					s.Align(s.Center),
-					s.Justify(s.Start),
-					s.Gap(9),
-					s.Hover(s.Background(sidebarHoverColor())),
-					ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
-				).
-				OnClick(openSettings).
-				Children(func() {
-					ui.Box().Style(
-						s.Size(28),
-						s.Radius(999),
-						s.Background(s.LightDark(s.Hex("#D3DAE2"), s.Hex("#2F333A"))),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						s.NoShrink(true),
-					).Children(func() {
-						ui.Icon(svgUser).Style(
-							s.Size(15),
-							s.TextColor(s.LightDark(s.Hex("#5B6673"), s.Hex("#9BA5B4"))),
-						)
-					})
-					ui.Dynamic(func() {
-						nick := "设置"
-						if u := sh.App.CurrentUser.Get(); u != nil && strings.TrimSpace(u.Nickname) != "" {
-							nick = u.Nickname
-						}
-						ui.Text(nick).Style(
-							s.FontSize(13),
-							s.FontWeight(s.Medium),
-							s.TextColor(s.Palette.Text),
-							s.SingleLine(true),
-							s.Grow(1),
-						)
-					})
+		// V4.2 Bottom Footer — ZERO top divider border in both expanded & 72px compact rail modes!
+		ui.Show(compactMemo, func() {
+			// Compact 72px rail footer: vertical minimalist borderless stack: + -> 🔍 -> ⊞ (Admin/Owner only) -> 32px user avatar
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(6, 0, 14, 0),
+				s.Align(s.Center),
+				s.Gap(4),
+				s.NoShrink(true),
+			).Children(func() {
+				renderRailIconBtn(sh, "新建助手", "新建助手 ("+sh.ShortcutLabel("⌘N", "Ctrl+N")+")", "plus", svgPlus, 17, func() {
+					sh.NewBotDialogOpen.Set(true)
 				})
-
-			// Right: Rounded-square button (RBAC: Admin Console for Owner/Admin; Settings for normal User)
-			ui.Dynamic(func() {
-				u := sh.App.CurrentUser.Get()
-				if u != nil && u.Role.IsAdmin() {
+				renderRailIconBtn(sh, "搜索助手", "搜索助手", "magnifyingglass", svgSearch, 16, func() {
+					_ = sh.App.SetSidebarCompact(false)
+					sh.SidebarSearchOpen.Set(true)
+				})
+				ui.Dynamic(func() {
+					u := sh.App.CurrentUser.Get()
+					if u == nil || !u.Role.IsAdmin() {
+						return
+					}
 					pending := pendingUserCount(sh.App.AdminUsers.Get())
 					ui.Box().Style(s.NoShrink(true)).Children(func() {
-						renderSquareIconBtn(sh, "管理后台", "管理后台", "square.grid.2x2", svgLayoutGrid, 14, func() {
+						renderRailIconBtn(sh, "管理后台", "管理后台", "square.grid.2x2", svgLayoutGrid, 16, func() {
 							sh.ActiveRoute.Set(RouteAdmin)
 							go func() { _ = sh.App.LoadAdminAll(context.Background()) }()
 						})
 						if pending > 0 {
 							ui.Box().Style(
 								s.Position(s.Absolute),
-								s.Top(-2),
-								s.Right(-2),
-								s.Size(8),
+								s.Top(4),
+								s.Right(4),
+								s.Size(7),
 								s.Radius(999),
 								s.Background(s.Palette.Warning),
 								s.BorderWidth(1.5),
@@ -298,9 +308,118 @@ func renderSidebar(sh *ShellUI, animateEnter bool) {
 							).PassThrough(true)
 						}
 					})
-					return
-				}
-				renderSquareIconBtn(sh, "打开设置", "打开设置 ("+sh.ShortcutLabel("⌘,", "Ctrl+,")+")", "gearshape", svgSettings, 14, openSettings)
+				})
+				ui.ButtonBase().
+					Label("设置").
+					Tooltip("打开设置 (" + sh.ShortcutLabel("⌘,", "Ctrl+,") + ")").
+					Style(
+						s.Size(36),
+						s.Radius(999),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Hover(s.Background(sidebarHoverColor())),
+						s.Pressed(s.Scale(0.93)),
+						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+					).
+					OnClick(openSettings).
+					Children(func() {
+						ui.Box().Style(
+							s.Size(32),
+							s.Radius(999),
+							s.Background(s.LightDark(s.Hex("#D3DAE2"), s.Hex("#2F333A"))),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.NoShrink(true),
+						).Children(func() {
+							ui.Icon(svgUser).Style(
+								s.Size(16),
+								s.TextColor(s.LightDark(s.Hex("#5B6673"), s.Hex("#9BA5B4"))),
+							)
+						})
+					})
+			})
+		}, func() {
+			// Expanded footer (NO top border divider)
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(8, 10, 12, 12),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(8),
+				s.NoShrink(true),
+			).Children(func() {
+				// Left: User avatar + nickname trigger -> opens Settings
+				ui.ButtonBase().
+					Label("设置").
+					Tooltip("打开设置 (" + sh.ShortcutLabel("⌘,", "Ctrl+,") + ")").
+					Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.Padding(5, 8, 5, 4),
+						s.Radius(10),
+						s.Align(s.Center),
+						s.Justify(s.Start),
+						s.Gap(9),
+						s.Hover(s.Background(sidebarHoverColor())),
+						ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
+					).
+					OnClick(openSettings).
+					Children(func() {
+						ui.Box().Style(
+							s.Size(28),
+							s.Radius(999),
+							s.Background(s.LightDark(s.Hex("#D3DAE2"), s.Hex("#2F333A"))),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.NoShrink(true),
+						).Children(func() {
+							ui.Icon(svgUser).Style(
+								s.Size(15),
+								s.TextColor(s.LightDark(s.Hex("#5B6673"), s.Hex("#9BA5B4"))),
+							)
+						})
+						ui.Dynamic(func() {
+							nick := "设置"
+							if u := sh.App.CurrentUser.Get(); u != nil && strings.TrimSpace(u.Nickname) != "" {
+								nick = u.Nickname
+							}
+							ui.Text(nick).Style(
+								s.FontSize(13),
+								s.FontWeight(s.Medium),
+								s.TextColor(s.Palette.Text),
+								s.SingleLine(true),
+								s.Grow(1),
+							)
+						})
+					})
+
+				// Right: Rounded-square button (RBAC: Admin Console for Owner/Admin; Settings for normal User)
+				ui.Dynamic(func() {
+					u := sh.App.CurrentUser.Get()
+					if u != nil && u.Role.IsAdmin() {
+						pending := pendingUserCount(sh.App.AdminUsers.Get())
+						ui.Box().Style(s.NoShrink(true)).Children(func() {
+							renderSquareIconBtn(sh, "管理后台", "管理后台", "square.grid.2x2", svgLayoutGrid, 14, func() {
+								sh.ActiveRoute.Set(RouteAdmin)
+								go func() { _ = sh.App.LoadAdminAll(context.Background()) }()
+							})
+							if pending > 0 {
+								ui.Box().Style(
+									s.Position(s.Absolute),
+									s.Top(-2),
+									s.Right(-2),
+									s.Size(8),
+									s.Radius(999),
+									s.Background(s.Palette.Warning),
+									s.BorderWidth(1.5),
+									s.BorderColor(sidebarSurfaceColor()),
+								).PassThrough(true)
+							}
+						})
+						return
+					}
+					renderSquareIconBtn(sh, "打开设置", "打开设置 ("+sh.ShortcutLabel("⌘,", "Ctrl+,")+")", "gearshape", svgSettings, 14, openSettings)
+				})
 			})
 		})
 	})
@@ -320,31 +439,29 @@ func renderSidebarTopActions(sh *ShellUI) {
 	renderCircleIconBtn(sh, "新建助手", "新建助手 ("+sh.ShortcutLabel("⌘N", "Ctrl+N")+")", "plus", svgPlus, 14, false, false, func() {
 		sh.NewBotDialogOpen.Set(true)
 	})
-	renderCircleIconBtn(sh, "收起左侧栏", "收起左侧栏 ("+sh.ShortcutLabel("⌘\\", "Ctrl+\\")+")", "sidebar.leading", svgPanelLeft, 14, false, false, func() {
-		sh.ToggleSidebar()
-	})
 }
 
 // renderSidebarResizer renders the 1px hairline divider between Left Sidebar and Chat Canvas
-// overlaid with a 6px invisible col-resize drag hotzone, 2px centered accent highlight on hover/drag,
-// live pixel badge during drag, and double-click smooth reset to 240px.
+// overlaid with a 7px invisible col-resize drag hotzone, 2px centered accent highlight on hover/drag,
+// threshold snap into 72px icon-only rail (<148px) and restore (>120px), live pixel badge, and double-click reset to 240px.
 func renderSidebarResizer(sh *ShellUI) {
 	ctx := ui.Current()
 	hovered := ui.NewSignal(false)
 	var dragging bool
 	var startX, startW float32
 
-	// P2-1: If sidebar collapses (Cmd+\) or route leaves RouteChat mid-drag before pointer release,
-	// always clear SidebarDragging and persist the current clamped width so state never gets stuck.
+	// If route leaves RouteChat mid-drag before pointer release, always clear SidebarDragging
+	// and persist both current width and compact rail state so state never gets stuck.
 	ui.OnCleanup(func() {
 		if !dragging && !sh.SidebarDragging.Peek() {
 			return
 		}
 		dragging = false
 		w := model.ClampSidebarWidth(sh.App.SidebarWidth.Peek())
+		compact := sh.App.SidebarCompact.Peek()
 		finish := func() {
 			sh.SidebarDragging.Set(false)
-			_ = sh.App.SetSidebarWidth(w)
+			_ = sh.App.SetSidebarState(w, compact)
 		}
 		if ctx != nil {
 			ctx.Post(finish)
@@ -370,7 +487,7 @@ func renderSidebarResizer(sh *ShellUI) {
 		// 7px centered invisible hit area (-3px left, +3px right of the 1px hairline)
 		grip := ui.Box().
 			Label("调整侧边栏宽度").
-			Tooltip("拖拽调整宽度（双击复位 240px）").
+			Tooltip("拖拽调整宽度（<148px 切仅图标 · 双击复位 240px）").
 			Style(
 				s.Position(s.Absolute),
 				s.Top(0),
@@ -396,21 +513,40 @@ func renderSidebarResizer(sh *ShellUI) {
 				}
 				dragging = true
 				startX = ev.Window.X
-				startW = sh.App.SidebarWidth.Peek()
+				if sh.App.SidebarCompact.Peek() {
+					startW = model.CompactSidebarWidth
+				} else {
+					startW = sh.App.SidebarWidth.Peek()
+				}
 				sh.SidebarDragging.Set(true)
 			case ui.PointerMove:
-				if !dragging {
+				if !dragging || !sh.SidebarDragging.Peek() {
+					dragging = false
 					return
 				}
-				nextW := model.ClampSidebarWidth(startW + (ev.Window.X - startX))
-				sh.App.SidebarWidth.Set(nextW)
+				raw := startW + (ev.Window.X - startX)
+				if !sh.App.SidebarCompact.Peek() {
+					if raw < model.SidebarCompactCollapseThreshold {
+						sh.SidebarSearchOpen.Set(false)
+						sh.App.BotSearchQuery.Set("")
+						sh.App.SidebarCompact.Set(true)
+						return
+					}
+					sh.App.SidebarWidth.Set(model.ClampSidebarWidth(raw))
+					return
+				}
+				// Currently in 72px icon-only rail mode: drag right past > 120px restores expanded state.
+				if raw > model.SidebarCompactExpandThreshold {
+					sh.App.SidebarCompact.Set(false)
+					sh.App.SidebarWidth.Set(model.ClampSidebarWidth(raw))
+				}
 			case ui.PointerRelease, ui.PointerCancel:
 				if !dragging {
 					return
 				}
 				dragging = false
 				sh.SidebarDragging.Set(false)
-				_ = sh.App.SetSidebarWidth(sh.App.SidebarWidth.Peek())
+				_ = sh.App.SetSidebarState(sh.App.SidebarWidth.Peek(), sh.App.SidebarCompact.Peek())
 			}
 		})
 		grip.Children(func() {
@@ -445,6 +581,9 @@ func renderSidebarResizer(sh *ShellUI) {
 				s.Exit(s.Opacity(0), s.Scale(0.92)),
 			).PassThrough(true).Children(func() {
 				ui.Text(func() string {
+					if sh.App.SidebarCompact.Get() {
+						return "72 px · 仅图标"
+					}
 					return formatPxWidth(sh.App.SidebarWidth.Get())
 				}).Style(
 					s.FontSize(11),
@@ -501,7 +640,7 @@ type sidebarBotRowMeta struct {
 	UnreadCount        int64
 }
 
-func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[string]protocol.BotDTO]) {
+func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[string]protocol.BotDTO], compactMemo *ui.Memo[bool]) {
 	isMac := sh.IsMacOS()
 
 	metaMemo := ui.NewMemo(func() sidebarBotRowMeta {
@@ -529,30 +668,40 @@ func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[str
 		return metaMemo.Get().IsDefault
 	})
 
-	row := ui.Row().Group().Style(
-		s.Width(s.Fill),
-		s.Padding(8, 10),
-		s.Radius(12),
-		s.Gap(10),
-		s.Align(s.Center),
-		s.BorderWidth(1),
-		s.Pressed(s.Scale(0.985)),
-		ui.Animate(&ui.Transition{Colors: true, Shadow: true, Pose: true, Animation: animBotSwitch180}),
-		s.Dynamic(func() s.Attr {
-			if selectedMemo.Get() {
-				return s.Of(
-					sidebarSelectedStyle(),
-					s.Hover(s.Background(sidebarSelectedBg())),
-				)
+	row := ui.Row().Group().
+		Tooltip(func() string {
+			if compactMemo.Get() {
+				return metaMemo.Get().Name
 			}
-			return s.Of(
-				s.Background(s.Transparent),
-				s.BorderColor(s.Transparent),
-				s.Shadow(s.BoxShadow{}),
-				s.Hover(s.Background(sidebarHoverColor())),
-			)
-		}),
-	)
+			return ""
+		}).
+		Style(
+			s.Radius(12),
+			s.Align(s.Center),
+			s.BorderWidth(1),
+			s.Pressed(s.Scale(0.985)),
+			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Pose: true, Animation: animBotSwitch180}),
+			s.Dynamic(func() s.Attr {
+				if compactMemo.Get() {
+					return s.Of(s.Size(46), s.Padding(0), s.Gap(0), s.Justify(s.Center))
+				}
+				return s.Of(s.Width(s.Fill), s.Padding(8, 10), s.Gap(10), s.Justify(s.Start))
+			}),
+			s.Dynamic(func() s.Attr {
+				if selectedMemo.Get() {
+					return s.Of(
+						sidebarSelectedStyle(),
+						s.Hover(s.Background(sidebarSelectedBg())),
+					)
+				}
+				return s.Of(
+					s.Background(s.Transparent),
+					s.BorderColor(s.Transparent),
+					s.Shadow(s.BoxShadow{}),
+					s.Hover(s.Background(sidebarHoverColor())),
+				)
+			}),
+		)
 
 	row.OnClick(func() {
 		sh.ActiveRoute.Set(RouteChat)
@@ -575,9 +724,11 @@ func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[str
 			go func() { _ = sh.App.SelectBot(context.Background(), botID) }()
 		})
 	}).Children(func() {
-		// Windows 11 3px left accent indicator bar on selected item
+		// Windows 11 3px left accent indicator bar on selected item (absolute-positioned so compact avatar stays centered)
 		if !isMac {
 			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Left(2),
 				s.Width(3),
 				s.Height(18),
 				s.Radius(99),
@@ -588,11 +739,14 @@ func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[str
 					}
 					return s.Background(s.Transparent)
 				}),
-			)
+			).PassThrough(true)
 		}
 
-		// Multi-color geometric SVG Bot avatar with hover micro-pop
+		// Multi-color geometric SVG Bot avatar with hover micro-pop + compact-rail top-right unread/streaming dot
 		ui.Box().Style(
+			s.Size(34),
+			s.Align(s.Center),
+			s.Justify(s.Center),
 			s.NoShrink(true),
 			s.GroupHover(s.Scale(1.05)),
 			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
@@ -601,54 +755,72 @@ func renderSidebarBotItem(sh *ShellUI, botID string, botMapMemo *ui.Memo[map[str
 				isDef := isDefaultMemo.Get()
 				renderBotAvatar(sh, botID, "", "", isDef, 34)
 			})
+			ui.Show(func() bool {
+				return compactMemo.Get() && (streamingMemo.Get() || metaMemo.Get().UnreadCount > 0)
+			}, func() {
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Top(1),
+					s.Right(1),
+					s.Size(7),
+					s.Radius(999),
+					s.BorderWidth(1.5),
+					s.BorderColor(sidebarSurfaceColor()),
+					s.Dynamic(func() s.Attr {
+						return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
+					}),
+				).PassThrough(true)
+			})
 		})
 
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
+		ui.Show(func() bool { return !compactMemo.Get() }, func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
+					ui.Text(func() string {
+						return metaMemo.Get().Name
+					}).Style(
+						s.FontSize(13.5),
+						s.FontWeight(s.Semibold),
+						s.TextColor(s.Palette.Text),
+						s.SingleLine(true),
+						s.Grow(1),
+					)
+					ui.Show(streamingMemo, func() {
+						ui.Box().Style(
+							s.Size(6.5),
+							s.Radius(999),
+							s.NoShrink(true),
+							s.Dynamic(func() s.Attr {
+								return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
+							}),
+						).Tooltip("生成中")
+					})
+					ui.Show(func() bool {
+						return !streamingMemo.Get() && metaMemo.Get().UnreadCount > 0
+					}, func() {
+						ui.Box().Style(
+							s.Size(6.5),
+							s.Radius(999),
+							s.NoShrink(true),
+							s.Dynamic(func() s.Attr {
+								return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
+							}),
+						).Label("未读")
+					})
+				})
 				ui.Text(func() string {
-					return metaMemo.Get().Name
+					m := metaMemo.Get()
+					if p := truncateText(m.LastMessagePreview, 24); p != "" {
+						return p
+					}
+					return truncateText(m.Bio, 24)
 				}).Style(
-					s.FontSize(13.5),
-					s.FontWeight(s.Semibold),
-					s.TextColor(s.Palette.Text),
+					s.FontSize(11.8),
+					s.TextColor(s.Palette.TextMuted),
 					s.SingleLine(true),
-					s.Grow(1),
+					s.Width(s.Fill),
 				)
-				ui.Show(streamingMemo, func() {
-					ui.Box().Style(
-						s.Size(6.5),
-						s.Radius(999),
-						s.NoShrink(true),
-						s.Dynamic(func() s.Attr {
-							return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
-						}),
-					).Tooltip("生成中")
-				})
-				ui.Show(func() bool {
-					return !streamingMemo.Get() && metaMemo.Get().UnreadCount > 0
-				}, func() {
-					ui.Box().Style(
-						s.Size(6.5),
-						s.Radius(999),
-						s.NoShrink(true),
-						s.Dynamic(func() s.Attr {
-							return s.Background(botAccentColor(sh, botID, isDefaultMemo.Get()))
-						}),
-					).Label("未读")
-				})
 			})
-			ui.Text(func() string {
-				m := metaMemo.Get()
-				if p := truncateText(m.LastMessagePreview, 24); p != "" {
-					return p
-				}
-				return truncateText(m.Bio, 24)
-			}).Style(
-				s.FontSize(11.8),
-				s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true),
-				s.Width(s.Fill),
-			)
 		})
 	})
 }

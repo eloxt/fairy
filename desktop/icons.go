@@ -29,8 +29,6 @@ var (
 	svgSettings     = mustLoadEmbeddedSVG("assets/icons/settings.svg")
 	svgShield       = mustLoadEmbeddedSVG("assets/icons/shield.svg")
 	svgLogout       = mustLoadEmbeddedSVG("assets/icons/logout.svg")
-	svgPanelLeft    = mustLoadEmbeddedSVG("assets/icons/panel-left.svg")
-	svgPanelRight   = mustLoadEmbeddedSVG("assets/icons/panel-right.svg")
 	svgArrowUp      = mustLoadEmbeddedSVG("assets/icons/arrow-up.svg")
 	svgArrowDown    = mustLoadEmbeddedSVG("assets/icons/arrow-down.svg")
 	svgStopSquare   = mustLoadEmbeddedSVG("assets/icons/square.svg")
@@ -53,7 +51,6 @@ var (
 	svgUser         = mustLoadEmbeddedSVG("assets/icons/user.svg")
 
 	svgBrandStar = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.5c1.1 4.1 4.4 7.4 8.5 8.5-4.1 1.1-7.4 4.4-8.5 8.5-1.1-4.1-4.4-7.4-8.5-8.5 4.1-1.1 7.4-4.4 8.5-8.5Z"/></svg>`))
-	svgMiniStar  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.9 6.6 7.1.6-5.4 4.7 1.6 7-6.2-3.7-6.2 3.7 1.6-7L2 9.2l7.1-.6L12 2z"/></svg>`))
 )
 
 var (
@@ -220,6 +217,29 @@ func renderSquareIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *u
 		})
 }
 
+// renderRailIconBtn creates a V4.2 borderless 36x36 minimalist icon button for the 72px compact rail footer.
+func renderRailIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
+	return ui.ButtonBase().
+		Label(label).
+		Tooltip(tooltip).
+		Style(
+			s.Size(36),
+			s.Radius(10),
+			s.Background(s.Transparent),
+			s.BorderWidth(0),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.NoShrink(true),
+			s.Hover(s.Background(sidebarHoverColor())),
+			s.Pressed(s.Scale(0.93)),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+		).
+		OnClick(onClick).
+		Children(func() {
+			renderIcon(sh, sfName, fallback, iconSize, s.Palette.TextMuted)
+		})
+}
+
 // renderBrandBadge renders the V4.1 crisp circular Fairy 4-point star emblem.
 func renderBrandBadge(_ *ShellUI, boxSize float32) {
 	iconSize := boxSize * 0.50
@@ -237,46 +257,6 @@ func renderBrandBadge(_ *ShellUI, boxSize float32) {
 		ui.Icon(svgBrandStar).Style(
 			s.Size(iconSize),
 			s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))),
-		)
-	})
-}
-
-// renderSidebarBrandCenterpiece renders the centered 48px Fairy mark + amber star badge + "Fairy" title.
-func renderSidebarBrandCenterpiece(sh *ShellUI) {
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Align(s.Center),
-		s.Padding(10, 12, 14, 12),
-		s.Gap(7),
-		s.NoShrink(true),
-	).Children(func() {
-		ui.Box().Style(
-			s.Size(48),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.Hover(s.Scale(1.05)),
-			ui.Animate(&ui.Transition{Pose: true, Animation: animPop200}),
-		).Children(func() {
-			renderBrandBadge(sh, 48)
-			ui.Box().Style(
-				s.Position(s.Absolute),
-				s.Right(-2),
-				s.Bottom(-1),
-				s.Size(16),
-				s.Radius(999),
-				s.Background(s.Hex("#F59E0B")),
-				s.BorderWidth(2),
-				s.BorderColor(sidebarSurfaceColor()),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-			).Children(func() {
-				ui.Icon(svgMiniStar).Style(s.Size(8.5), s.TextColor(s.Hex("#FFFFFF")))
-			})
-		})
-		ui.Text("Fairy").Style(
-			s.FontSize(12.5),
-			s.FontWeight(s.Medium),
-			s.TextColor(s.Palette.TextMuted),
 		)
 	})
 }

@@ -54,12 +54,10 @@ type chatHeaderMeta struct {
 	ID        string
 	Name      string
 	Avatar    string
-	ModelID   string
 	IsDefault bool
 }
 
 func renderChatArea(sh *ShellUI) {
-	ctx := ui.Current()
 	isMac := sh.IsMacOS()
 
 	// Subscribe only to active bot ID presence so background unread updates on Bots
@@ -84,42 +82,6 @@ func renderChatArea(sh *ShellUI) {
 		s.Background(canvasSurfaceColor()),
 		s.Overflow(s.Clip),
 	).Children(func() {
-		// Floating Expand-Left-Sidebar circular button anchored next to macOS traffic lights (#1)
-		ui.Show(sh.App.SidebarCollapsed, func() {
-			ui.Box().Style(
-				s.Position(s.Absolute),
-				s.Top(10),
-				s.ZIndex(18),
-				s.Dynamic(func() s.Attr {
-					left := float32(14)
-					if isMac {
-						left = 78
-						if ctx != nil {
-							if tb := ctx.TitleBar().Get(); tb.Left > 0 {
-								left = tb.Left + 8
-							}
-						}
-					}
-					return s.Left(left)
-				}),
-				ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPop200}),
-				s.Enter(s.Opacity(0), s.X(-6), s.Scale(0.88)),
-				s.Exit(s.Opacity(0), s.X(-6), s.Scale(0.88)),
-			).Children(func() {
-				renderCircleIconBtn(
-					sh,
-					"展开左侧栏",
-					"展开左侧栏 ("+sh.ShortcutLabel("⌘\\", "Ctrl+\\")+")",
-					"sidebar.leading",
-					svgPanelLeft,
-					14,
-					false,
-					true,
-					func() { sh.ToggleSidebar() },
-				)
-			})
-		})
-
 		ui.Dynamic(func() {
 			botID := activeBotID.Get()
 			bot := sh.App.BotByID(botID)
@@ -204,24 +166,14 @@ func newChatHeaderMetaMemo(sh *ShellUI, initialBot protocol.BotDTO) *ui.Memo[cha
 	return ui.NewMemo(func() chatHeaderMeta {
 		for _, b := range sh.App.Bots.Get() {
 			if b.ID == botID {
-				mid := ""
-				if b.ModelID != nil {
-					mid = *b.ModelID
-				}
-				return chatHeaderMeta{ID: b.ID, Name: b.Name, Avatar: b.Avatar, ModelID: mid, IsDefault: b.IsDefault}
+				return chatHeaderMeta{ID: b.ID, Name: b.Name, Avatar: b.Avatar, IsDefault: b.IsDefault}
 			}
 		}
-		mid := ""
-		if initialBot.ModelID != nil {
-			mid = *initialBot.ModelID
-		}
-		return chatHeaderMeta{ID: initialBot.ID, Name: initialBot.Name, Avatar: initialBot.Avatar, ModelID: mid, IsDefault: initialBot.IsDefault}
+		return chatHeaderMeta{ID: initialBot.ID, Name: initialBot.Name, Avatar: initialBot.Avatar, IsDefault: initialBot.IsDefault}
 	})
 }
 
 func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
-	ctx := ui.Current()
-	isMac := sh.IsMacOS()
 	botID := initialBot.ID
 	headerMeta := newChatHeaderMetaMemo(sh, initialBot)
 	searchQuery := ui.NewSignal("")
@@ -243,35 +195,16 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 		}()
 	}
 
-	// Centered Floating Pure-White Bot Capsule Header (#3 micro-pop on bot switch, click toggles Inspector).
-	// P2-2: Dynamic horizontal avoidance padding ensures zero overlap with left expand button or right tool buttons
-	// even on narrow windows (e.g. 920px with 340px sidebar + 272px Inspector).
+	// V4.2 Centered Floating Pure-White Bot Capsule Header:
+	// Shows ONLY 20px geometric Bot avatar + Bot name (+ optional streaming dot); click toggles Inspector.
+	// Top-right Search / Reopen-Inspector floating buttons are removed (⌘F/Ctrl+F still opens in-chat search).
 	ui.Row().Style(
 		s.Position(s.Absolute),
 		s.Top(10), s.Left(0), s.Right(0),
 		s.ZIndex(15),
 		s.Justify(s.Center),
 		s.Align(s.Center),
-		s.Dynamic(func() s.Attr {
-			padLeft := float32(14)
-			if sh.App.SidebarCollapsed.Get() {
-				left := float32(14)
-				if isMac {
-					left = 78
-					if ctx != nil {
-						if tb := ctx.TitleBar().Get(); tb.Left > 0 {
-							left = tb.Left + 8
-						}
-					}
-				}
-				padLeft = left + 40
-			}
-			padRight := float32(56)
-			if !sh.InspectorOpen.Get() {
-				padRight = 94
-			}
-			return s.Padding(0, padRight, 0, padLeft)
-		}),
+		s.Padding(0, 16, 0, 16),
 	).PassThrough(true).Children(func() {
 		ui.ButtonBase().
 			Label("切换右侧详情").
@@ -281,7 +214,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 				s.MaxWidth(s.Fill),
 				s.MinWidth(0),
 				s.Overflow(s.Clip),
-				s.Padding(0, 14, 0, 9),
+				s.Padding(0, 14, 0, 10),
 				s.Radius(999),
 				s.Background(elevatedSurfaceColor()),
 				s.BorderWidth(1),
@@ -300,7 +233,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 			Children(func() {
 				ui.Dynamic(func() {
 					meta := headerMeta.Get()
-					renderBotAvatar(sh, meta.ID, meta.Avatar, meta.Name, meta.IsDefault, 22)
+					renderBotAvatar(sh, meta.ID, meta.Avatar, meta.Name, meta.IsDefault, 20)
 				})
 				ui.Text(func() string {
 					return headerMeta.Get().Name
@@ -311,24 +244,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 					s.SingleLine(true),
 					s.Shrink(1),
 					s.MinWidth(0),
-					s.MaxWidth(180),
-				)
-				ui.Text(func() string {
-					meta := headerMeta.Get()
-					models := sh.App.Models.Get()
-					snap := protocol.BotDTO{ID: meta.ID, Name: meta.Name}
-					if meta.ModelID != "" {
-						mid := meta.ModelID
-						snap.ModelID = &mid
-					}
-					return botDisplayModelName(snap, models)
-				}).Style(
-					s.FontSize(11.5),
-					s.TextColor(textTertiaryColor()),
-					s.SingleLine(true),
-					s.Shrink(2),
-					s.MinWidth(0),
-					s.MaxWidth(130),
+					s.MaxWidth(220),
 				)
 				ui.Show(func() bool { return sh.App.StreamingBotIDs.Get()[botID] }, func() {
 					ui.Box().Style(
@@ -344,34 +260,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO) {
 			})
 	})
 
-	// Top-Right Floating Tools: In-Chat Search + Symmetric Reopen Inspector Circle Button (#2)
-	ui.Row().Style(
-		s.Position(s.Absolute),
-		s.Top(10), s.Right(16),
-		s.ZIndex(16),
-		s.Align(s.Center),
-		s.Gap(6),
-	).PassThrough(true).Children(func() {
-		ui.Dynamic(func() {
-			sOpen := sh.ChatSearchOpen.Get()
-			renderCircleIconBtn(sh, "查找", "在当前对话中查找 ("+sh.ShortcutLabel("⌘F", "Ctrl+F")+")", "magnifyingglass", svgSearch, 14, sOpen, true, func() {
-				sh.ChatSearchOpen.Set(!sh.ChatSearchOpen.Peek())
-			})
-		})
-		ui.Show(func() bool { return !sh.InspectorOpen.Get() }, func() {
-			ui.Box().Style(
-				ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPop200}),
-				s.Enter(s.Opacity(0), s.X(6), s.Scale(0.88)),
-				s.Exit(s.Opacity(0), s.X(6), s.Scale(0.88)),
-			).Children(func() {
-				renderCircleIconBtn(sh, "展开右侧栏", "展开右侧栏 ("+sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")+")", "sidebar.trailing", svgPanelRight, 14, false, true, func() {
-					sh.InspectorOpen.Set(true)
-				})
-			})
-		})
-	})
-
-	// Floating Pure-White In-Chat Search Capsule
+	// Floating Pure-White In-Chat Search Capsule (triggered by ⌘F / Ctrl+F / Menu / Command Palette)
 	ui.Show(sh.ChatSearchOpen, func() {
 		ui.Column().Style(
 			s.Position(s.Absolute),
@@ -496,16 +385,6 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO) {
 		return m
 	}, nil)
 
-	latestAssistantIDMemo := ui.NewMemo(func() string {
-		msgs := sh.App.Messages.Get()
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if msgs[i].Role == protocol.MessageRoleAssistant && msgs[i].Status != protocol.MessageStatusSuperseded {
-				return msgs[i].ID
-			}
-		}
-		return ""
-	})
-
 	const (
 		topPad float32 = 66
 		botPad float32 = 96
@@ -556,7 +435,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO) {
 						})
 						return
 					}
-					renderMessageRow(sh, bot, r.MsgID, r.Role, msgMapMemo, latestAssistantIDMemo)
+					renderMessageRow(sh, bot, r.MsgID, r.Role, msgMapMemo)
 				})
 				// New message row gentle upward entrance (#6); existing rows stay rock-solid while streaming or appending!
 				listRef.EstimatedRowHeight(90).FollowEnd().RowStyle(s.Of(
@@ -605,7 +484,6 @@ func renderMessageRow(
 	msgID string,
 	role protocol.MessageRole,
 	msgMapMemo *ui.Memo[map[string]protocol.MessageDTO],
-	latestAssistantIDMemo *ui.Memo[string],
 ) {
 	isUser := role == protocol.MessageRoleUser
 
@@ -631,9 +509,6 @@ func renderMessageRow(
 		return msgMemo.Get().MemoryEvents
 	}, func(a, b []protocol.MemoryEventDTO) bool {
 		return reflect.DeepEqual(a, b)
-	})
-	isLatestMemo := ui.NewMemo(func() bool {
-		return latestAssistantIDMemo.Get() == msgID
 	})
 
 	peekLiveRun := func() *model.ActiveRunStream {
@@ -675,11 +550,6 @@ func renderMessageRow(
 			menu.Item("复制").OnClick(func() {
 				copyMessageToClipboard(sh, snap, peekLiveRun())
 			})
-			if isLatestMemo.Peek() && peekLiveRun() == nil && !sh.App.StreamingBotIDs.Peek()[bot.ID] {
-				menu.Item("重新生成").OnClick(func() {
-					go func() { _, _ = sh.App.RegenerateLatest(context.Background(), bot.ID, msgID) }()
-				})
-			}
 		}).Children(func() {
 			if isUser {
 				// V4.1 User Bubble: Follows current Bot Accent Color (white text), 18px radius (#3 color transition)
@@ -720,7 +590,7 @@ func renderMessageRow(
 					})
 				})
 
-				renderMessageHoverBar(sh, bot, msgID, msgMemo, isLatestMemo, liveRunForMsg, peekLiveRun, isUser)
+				renderMessageHoverBar(sh, bot, msgID, msgMemo, peekLiveRun, isUser)
 				return
 			}
 
@@ -881,7 +751,7 @@ func renderMessageRow(
 					})
 				})
 
-				renderMessageHoverBar(sh, bot, msgID, msgMemo, isLatestMemo, liveRunForMsg, peekLiveRun, isUser)
+				renderMessageHoverBar(sh, bot, msgID, msgMemo, peekLiveRun, isUser)
 			})
 		})
 	})
@@ -922,8 +792,6 @@ func renderMessageHoverBar(
 	bot protocol.BotDTO,
 	msgID string,
 	msgMemo *ui.Memo[protocol.MessageDTO],
-	isLatestMemo *ui.Memo[bool],
-	liveRunForMsg func() *model.ActiveRunStream,
 	peekLiveRun func() *model.ActiveRunStream,
 	isUser bool,
 ) {
@@ -967,18 +835,28 @@ func renderMessageHoverBar(
 		})
 		if isUser {
 			ui.Show(func() bool { return sh.App.RetryableMsgIDs.Get()[msgID] }, func() {
-				miniAct("重试", botAccentColor(sh, bot.ID, bot.IsDefault), func() {
-					snap := msgMemo.Peek()
-					go func() { _, _ = sh.App.RetryUserMessage(context.Background(), bot.ID, snap) }()
-				})
-			})
-		} else {
-			ui.Show(func() bool {
-				return isLatestMemo.Get() && liveRunForMsg() == nil && !sh.App.StreamingBotIDs.Get()[bot.ID]
-			}, func() {
-				miniAct("重新生成", textTertiaryColor(), func() {
-					go func() { _, _ = sh.App.RegenerateLatest(context.Background(), bot.ID, msgID) }()
-				})
+				ui.ButtonBase().
+					Label("重试").
+					Style(
+						s.Padding(3, 7),
+						s.Radius(6),
+						s.Hover(s.Background(hoverSurfaceColor())),
+						s.Pressed(s.Scale(0.93)),
+						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+					).
+					OnClick(func() {
+						snap := msgMemo.Peek()
+						go func() { _, _ = sh.App.RetryUserMessage(context.Background(), bot.ID, snap) }()
+					}).
+					Children(func() {
+						ui.Text("重试").Style(
+							s.FontSize(11),
+							s.FontWeight(s.Medium),
+							s.Dynamic(func() s.Attr {
+								return s.TextColor(botAccentColor(sh, bot.ID, bot.IsDefault))
+							}),
+						)
+					})
 			})
 		}
 	})

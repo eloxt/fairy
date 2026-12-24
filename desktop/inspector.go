@@ -51,29 +51,19 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 		col.Style(s.Enter(s.Collapse(true), s.Opacity(0)))
 	}
 	col.Children(func() {
-		// Top 52px bar: Left circular ⚙ (toggles 记忆/设置), Right circular × (collapses Inspector)
+		// Top 52px bar: V4.2 removes top-left gear icon; only right-aligned circular × close button remains.
 		topBar := ui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(52),
 			s.NoShrink(true),
 			s.Padding(0, 14),
 			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
+			s.Justify(s.End),
 		)
 		if sh.IsMacOS() {
 			topBar.DragWindow()
 		}
 		topBar.Children(func() {
-			ui.Dynamic(func() {
-				inConfig := sh.InspectorTab.Get() == InspectorTabConfig
-				renderCircleIconBtn(sh, "切换助手设置", "助手设置", "gearshape", svgSettings, 14, inConfig, false, func() {
-					if sh.InspectorTab.Peek() == InspectorTabConfig {
-						sh.InspectorTab.Set(InspectorTabMemory)
-					} else {
-						sh.InspectorTab.Set(InspectorTabConfig)
-					}
-				})
-			})
 			renderCircleIconBtn(sh, "收起右侧栏", "收起右侧栏 ("+sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")+")", "xmark", svgClose, 13.5, false, false, func() {
 				sh.InspectorOpen.Set(false)
 			})

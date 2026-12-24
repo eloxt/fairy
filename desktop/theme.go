@@ -58,7 +58,6 @@ var (
 	animHover150     = ui.Animation{Duration: 150 * time.Millisecond, Ease: easeGlide}
 	animQuote180     = ui.Animation{Duration: 180 * time.Millisecond, Ease: easeGlide}
 	animPress120     = ui.Animation{Duration: 120 * time.Millisecond, Ease: easeGlide}
-	animView200      = ui.Animation{Duration: 200 * time.Millisecond, Ease: easeGlide}
 	animModal200     = ui.Animation{Duration: 200 * time.Millisecond, Ease: easePop}
 	animCapBar240    = ui.Animation{Duration: 240 * time.Millisecond, Ease: easeGlide}
 )
@@ -140,14 +139,24 @@ func (sh *ShellUI) ToggleSidebar() {
 	if sh == nil || sh.App == nil {
 		return
 	}
-	_ = sh.App.ToggleSidebarCollapsed()
+	nextCompact := !sh.App.SidebarCompact.Peek()
+	if nextCompact {
+		sh.SidebarSearchOpen.Set(false)
+		sh.App.BotSearchQuery.Set("")
+	}
+	if sh.SidebarDragging.Peek() {
+		sh.SidebarDragging.Set(false)
+		_ = sh.App.SetSidebarState(sh.App.SidebarWidth.Peek(), nextCompact)
+		return
+	}
+	_ = sh.App.SetSidebarCompact(nextCompact)
 }
 
 func (sh *ShellUI) ResetSidebarWidth() {
 	if sh == nil || sh.App == nil {
 		return
 	}
-	_ = sh.App.SetSidebarWidth(model.DefaultSidebarWidth)
+	_ = sh.App.SetSidebarState(model.DefaultSidebarWidth, false)
 }
 
 // --- V4.1 Pure Flat Themes (Unified macOS & Windows Light / Dark Surfaces, Zero Glass) ---
@@ -941,22 +950,6 @@ func truncateText(text string, maxRunes int) string {
 		return clean
 	}
 	return string(r[:maxRunes]) + "…"
-}
-
-func botDisplayModelName(bot protocol.BotDTO, models []protocol.ModelDTO) string {
-	if bot.ModelID != nil && *bot.ModelID != "" {
-		for _, m := range models {
-			if m.ID == *bot.ModelID {
-				return m.DisplayName
-			}
-		}
-	}
-	for _, m := range models {
-		if m.IsDefault {
-			return m.DisplayName
-		}
-	}
-	return "系统默认"
 }
 
 func pendingUserCount(users []protocol.UserDTO) int {

@@ -27,12 +27,15 @@ type LocalDraft struct {
 }
 
 const (
-	DefaultSidebarWidth float32 = 240
-	MinSidebarWidth     float32 = 200
-	MaxSidebarWidth     float32 = 340
+	DefaultSidebarWidth             float32 = 240
+	MinSidebarWidth                 float32 = 180
+	MaxSidebarWidth                 float32 = 340
+	CompactSidebarWidth             float32 = 72
+	SidebarCompactCollapseThreshold float32 = 148
+	SidebarCompactExpandThreshold   float32 = 120
 )
 
-// ClampSidebarWidth normalizes a persisted or dragged sidebar width into [200, 340].
+// ClampSidebarWidth normalizes a persisted or dragged expanded sidebar width into [180, 340].
 // Non-positive or NaN values fall back to DefaultSidebarWidth (240).
 func ClampSidebarWidth(w float32) float32 {
 	if math.IsNaN(float64(w)) || math.IsInf(float64(w), 0) || w <= 0 {
@@ -50,15 +53,15 @@ func ClampSidebarWidth(w float32) float32 {
 
 // LocalPrefs holds non-sensitive desktop preferences persisted locally.
 type LocalPrefs struct {
-	ServerURL        string
-	LastUserID       string
-	DeviceID         string
-	GlobalShortcut   string
-	AutoUpdate       bool
-	Appearance       string            // "auto" | "light" | "dark"
-	SidebarWidth     float32           // 200..340, default 240
-	SidebarCollapsed bool              // default false
-	BotAccentColors  map[string]string // optional per-bot local accent color overrides
+	ServerURL       string
+	LastUserID      string
+	DeviceID        string
+	GlobalShortcut  string
+	AutoUpdate      bool
+	Appearance      string            // "auto" | "light" | "dark"
+	SidebarWidth    float32           // 180..340, default 240 (expanded width)
+	SidebarCompact  bool              // 72px icon-only rail mode, default false
+	BotAccentColors map[string]string // optional per-bot local accent color overrides
 }
 
 // LocalStore provides zero-cgo SQLite local caching isolated strictly by user_id.
@@ -186,13 +189,13 @@ func (s *LocalStore) setMeta(key, value string) error {
 
 func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 	p := LocalPrefs{
-		ServerURL:        "http://localhost:8080",
-		GlobalShortcut:   "CommandOrControl+Shift+F",
-		AutoUpdate:       true,
-		Appearance:       "auto",
-		SidebarWidth:     DefaultSidebarWidth,
-		SidebarCollapsed: false,
-		BotAccentColors:  map[string]string{},
+		ServerURL:       "http://localhost:8080",
+		GlobalShortcut:  "CommandOrControl+Shift+F",
+		AutoUpdate:      true,
+		Appearance:      "auto",
+		SidebarWidth:    DefaultSidebarWidth,
+		SidebarCompact:  false,
+		BotAccentColors: map[string]string{},
 	}
 	if v, err := s.getMeta("server_url"); err == nil && strings.TrimSpace(v) != "" {
 		p.ServerURL = strings.TrimSpace(v)
@@ -223,8 +226,11 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 			p.SidebarWidth = ClampSidebarWidth(float32(f))
 		}
 	}
-	if v, err := s.getMeta("sidebar_collapsed"); err == nil && strings.TrimSpace(v) != "" {
-		p.SidebarCollapsed = v == "1" || strings.EqualFold(strings.TrimSpace(v), "true")
+	if v, err := s.getMeta("sidebar_compact"); err == nil && strings.TrimSpace(v) != "" {
+		p.SidebarCompact = v == "1" || strings.EqualFold(strings.TrimSpace(v), "true")
+	} else if legacy, err := s.getMeta("sidebar_collapsed"); err == nil && strings.TrimSpace(legacy) != "" {
+		// Smoothly migrate legacy V4.1 sidebar_collapsed=true into V4.2 72px icon-only rail mode.
+		p.SidebarCompact = legacy == "1" || strings.EqualFold(strings.TrimSpace(legacy), "true")
 	}
 	if v, err := s.getMeta("bot_accent_colors"); err == nil && strings.TrimSpace(v) != "" {
 		var m map[string]string
@@ -273,10 +279,10 @@ func (s *LocalStore) SavePrefs(p LocalPrefs) error {
 		return err
 	}
 	sc := "0"
-	if p.SidebarCollapsed {
+	if p.SidebarCompact {
 		sc = "1"
 	}
-	if err := s.setMeta("sidebar_collapsed", sc); err != nil {
+	if err := s.setMeta("sidebar_compact", sc); err != nil {
 		return err
 	}
 	if p.BotAccentColors != nil {

@@ -471,13 +471,6 @@ func (c *Client) RetryMessage(ctx context.Context, botID, msgID string) (protoco
 	return out, err
 }
 
-func (c *Client) RegenerateMessage(ctx context.Context, botID, msgID string) (protocol.RegenerateResponse, error) {
-	var out protocol.RegenerateResponse
-	path := fmt.Sprintf("/v1/bots/%s/messages/%s/regenerate", url.PathEscape(botID), url.PathEscape(msgID))
-	err := c.doJSON(ctx, http.MethodPost, path, nil, true, &out)
-	return out, err
-}
-
 type ListMessagesOptions struct {
 	BeforeSeq *int64
 	AfterSeq  *int64

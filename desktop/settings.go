@@ -178,7 +178,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			ui.ShortcutRecorder(shortcutSig).Label("全局快捷键")
 		})
 
-		kvRow("收起 / 展开左侧栏", func() {
+		kvRow("切换左栏图标模式", func() {
 			ui.Box().Style(
 				s.Padding(4, 10),
 				s.Radius(8),

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"image"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -179,7 +180,7 @@ func TestHeadlessMainWindowContinuousChatRecallMemoryAndQuote(t *testing.T) {
 		t.Fatalf("V3 chat header must not render decorative auto-memory badge or bio subtitle")
 	}
 
-	// 2. Recall indicator, Memory single-line whisper + Revert, Quote preview, Retry & Regenerate
+	// 2. Recall indicator, Memory single-line whisper + Revert, Quote preview & Retry (V4.2 removed Regenerate)
 	if !tt.HasText("已召回 1 条冷记忆") {
 		t.Fatalf("expected collapsible recall_meta indicator")
 	}
@@ -192,8 +193,8 @@ func TestHeadlessMainWindowContinuousChatRecallMemoryAndQuote(t *testing.T) {
 	if !tt.HasText("重试") {
 		t.Fatalf("expected 重试 button on retryable user message m-u2")
 	}
-	if !tt.HasText("重新生成") {
-		t.Fatalf("expected 重新生成 button on latest assistant message m-a1")
+	if tt.HasText("重新生成") {
+		t.Fatalf("V4.2 must NOT render 重新生成 button on assistant messages")
 	}
 
 	// 3. Clicking 引用 sets QuoteTarget and displays composer quote preview strip (with 180ms s.Collapse expand)
@@ -1765,41 +1766,51 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 		t.Fatalf("expected SidebarWidth reset to %.1f after double-click, got %.1f", model.DefaultSidebarWidth, w)
 	}
 
-	// 2. Collapse left sidebar via button -> floating reopen button appears next to macOS traffic lights
-	if err := tt.Click("收起左侧栏"); err != nil {
-		t.Fatalf("click 收起左侧栏: %v", err)
+	// 2. V4.2: No collapse/expand-sidebar buttons; drag <148px snaps to 72px icon-only rail, drag >120px restores expanded, Cmd+\ toggles rail
+	if _, ok := tt.Find("收起左侧栏"); ok {
+		t.Fatalf("V4.2 must NOT render 收起左侧栏 button")
 	}
-	tt.Advance(300 * time.Millisecond)
-	if !sh.App.SidebarCollapsed.Peek() {
-		t.Fatalf("expected SidebarCollapsed=true after clicking 收起左侧栏")
+	if _, ok := tt.Find("展开左侧栏"); ok {
+		t.Fatalf("V4.2 must NOT render floating 展开左侧栏 button")
 	}
-	reopenRect, ok := tt.Find("展开左侧栏")
+
+	// Drag left below 148px threshold -> snaps to 72px compact rail
+	resizerRect3, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
-		t.Fatalf("expected floating 展开左侧栏 button when sidebar is collapsed")
+		t.Fatalf("expected sidebar resizer handle before compact drag")
 	}
-	if reopenRect.X < 72 || reopenRect.Y > 52 {
-		t.Fatalf("expected floating 展开左侧栏 anchored right of macOS traffic lights (X>=72, Y<=52), got %+v", reopenRect)
+	dragCompactStart := ui.Point{X: resizerRect3.X + resizerRect3.W/2, Y: 300}
+	tt.Drag(dragCompactStart, ui.Point{X: 110, Y: 300})
+	tt.Advance(300 * time.Millisecond)
+	if !sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected SidebarCompact=true after dragging left past <148px threshold")
+	}
+	if sidebarRect, ok := tt.Find("左侧边栏"); !ok || sidebarRect.W < 70 || sidebarRect.W > 74 {
+		t.Fatalf("expected 72px compact rail width, got ok=%v rect=%+v", ok, sidebarRect)
 	}
 
-	// Clicking floating reopen button expands sidebar again
-	if err := tt.Click("展开左侧栏"); err != nil {
-		t.Fatalf("click 展开左侧栏: %v", err)
+	// Drag right past >120px threshold -> restores expanded sidebar
+	resizerRect4, ok := tt.Find("调整侧边栏宽度")
+	if !ok {
+		t.Fatalf("expected sidebar resizer handle in compact rail mode")
 	}
+	dragExpandStart := ui.Point{X: resizerRect4.X + resizerRect4.W/2, Y: 300}
+	tt.Drag(dragExpandStart, ui.Point{X: 210, Y: 300})
 	tt.Advance(300 * time.Millisecond)
-	if sh.App.SidebarCollapsed.Peek() {
-		t.Fatalf("expected SidebarCollapsed=false after clicking 展开左侧栏")
+	if sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected SidebarCompact=false after dragging right past >120px threshold")
 	}
 
-	// Cmd+\ shortcut toggles left sidebar collapse and back
+	// Cmd+\ shortcut toggles left sidebar compact rail and back
 	tt.Key(ui.Cmd, ui.KeyBackslash)
-	tt.Frame()
-	if !sh.App.SidebarCollapsed.Peek() {
-		t.Fatalf("expected Cmd+\\ to collapse sidebar")
+	tt.Advance(300 * time.Millisecond)
+	if !sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected Cmd+\\ to enter 72px compact rail")
 	}
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(300 * time.Millisecond)
-	if sh.App.SidebarCollapsed.Peek() {
-		t.Fatalf("expected second Cmd+\\ to expand sidebar")
+	if sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected second Cmd+\\ to restore expanded sidebar")
 	}
 
 	// 3. Inline sidebar search bar opens on 🔍 click, filters bot list, and closes on Escape
@@ -1914,8 +1925,11 @@ func TestHeadlessV41P1_TimelineZeroRebuildOnStreamFinishAndAppend(t *testing.T) 
 	sh.App.ActiveRunVersion.Set(sh.App.ActiveRunVersion.Peek() + 1)
 	tt.Frame()
 
-	if !tt.HasText("第一轮完整回答内容") || !tt.HasText("已召回 1 条冷记忆") || !tt.HasText("偏好简洁结论") || !tt.HasText("重新生成") {
-		t.Fatalf("expected finalized assistant message content/recall/memory/regenerate, texts=%v", tt.Texts())
+	if !tt.HasText("第一轮完整回答内容") || !tt.HasText("已召回 1 条冷记忆") || !tt.HasText("偏好简洁结论") {
+		t.Fatalf("expected finalized assistant message content/recall/memory, texts=%v", tt.Texts())
+	}
+	if tt.HasText("重新生成") {
+		t.Fatalf("V4.2 must NOT render 重新生成 button")
 	}
 	for _, r := range tt.Remakes()[beforeFinish:] {
 		if r.Remade() && (strings.Contains(r.At, "renderChatTimeline") || strings.Contains(r.At, "list.go") || strings.Contains(r.At, "virtual.go")) {
@@ -1923,8 +1937,7 @@ func TestHeadlessV41P1_TimelineZeroRebuildOnStreamFinishAndAppend(t *testing.T) 
 		}
 	}
 
-	// 2. Append a new turn (m-u2, m-a2) -> existing m-u1 & m-a1 rows MUST NOT be rebuilt,
-	// and "重新生成" moves reactively to m-a2 without remaking m-a1!
+	// 2. Append a new turn (m-u2, m-a2) -> existing m-u1 & m-a1 rows MUST NOT be rebuilt!
 	beforeAppend := len(tt.Remakes())
 	sh.App.Messages.Set([]protocol.MessageDTO{
 		{ID: "m-u1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "第一轮提问", Status: protocol.MessageStatusCompleted, CreatedAt: now},
@@ -2233,7 +2246,7 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Advance(300 * time.Millisecond)
 
-	// --- P2-1: Mid-drag collapse (Cmd+\) and route change must clean up SidebarDragging & persist width ---
+	// --- P2-1: Mid-drag Cmd+\ toggle and route change must clean up SidebarDragging & persist width ---
 	resizerRect, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle")
@@ -2244,24 +2257,25 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 	if !sh.SidebarDragging.Peek() {
 		t.Fatalf("expected SidebarDragging=true during active drag")
 	}
-	// Collapse via Cmd+\ WITHOUT releasing mouse button
+	// Toggle compact rail via Cmd+\ WITHOUT releasing mouse button
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(300 * time.Millisecond)
 	if sh.SidebarDragging.Peek() {
-		t.Fatalf("expected OnCleanup to clear SidebarDragging when sidebar collapses mid-drag")
+		t.Fatalf("expected ToggleSidebar to clear SidebarDragging when toggling compact rail mid-drag")
 	}
-	if !sh.App.SidebarCollapsed.Peek() {
-		t.Fatalf("expected SidebarCollapsed=true after Cmd+\\")
+	if !sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected SidebarCompact=true after Cmd+\\")
 	}
 	prefs, err := sh.App.Store.LoadPrefs()
 	if err != nil {
-		t.Fatalf("LoadPrefs after mid-drag collapse: %v", err)
+		t.Fatalf("LoadPrefs after mid-drag toggle: %v", err)
 	}
 	if prefs.SidebarWidth < 285 || prefs.SidebarWidth > 295 {
-		t.Fatalf("expected mid-drag clamped width (~290) persisted on cleanup, got %.1f", prefs.SidebarWidth)
+		t.Fatalf("expected mid-drag clamped width (~290) persisted on toggle, got %.1f", prefs.SidebarWidth)
 	}
+	tt.ReleaseButton(ui.Point{X: startPt.X + 50, Y: 300}, 0)
 
-	// Re-expand, start drag again, and switch route to RouteSettings mid-drag -> must also clear SidebarDragging
+	// Re-expand, start drag again, and switch route to RouteSettings mid-drag -> OnCleanup must clear SidebarDragging
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(300 * time.Millisecond)
 	resizerRect2, ok := tt.Find("调整侧边栏宽度")
@@ -2275,7 +2289,7 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 		t.Fatalf("expected SidebarDragging=true before route switch")
 	}
 	sh.ActiveRoute.Set(RouteSettings)
-	tt.Advance(260 * time.Millisecond)
+	tt.Frame()
 	if sh.SidebarDragging.Peek() {
 		t.Fatalf("expected OnCleanup to clear SidebarDragging when leaving RouteChat mid-drag")
 	}
@@ -2283,15 +2297,15 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 	tt.ReleaseButton(ui.Point{X: startPt2.X + 10, Y: 300}, 0)
 
 	// --- P2-3: Command Palette toggle_sidebar / toggle_inspector guarded outside RouteChat ---
-	collapsedBefore := sh.App.SidebarCollapsed.Peek()
+	compactBefore := sh.App.SidebarCompact.Peek()
 	inspectorBefore := sh.InspectorOpen.Peek()
 	tt.Key(ui.Cmd, ui.KeyK)
 	tt.Frame()
-	if err := tt.Click("切换左侧栏"); err != nil {
-		t.Fatalf("click palette 切换左侧栏 in RouteSettings: %v", err)
+	if err := tt.Click("切换左栏图标模式"); err != nil {
+		t.Fatalf("click palette 切换左栏图标模式 in RouteSettings: %v", err)
 	}
 	tt.Frame()
-	if sh.App.SidebarCollapsed.Peek() != collapsedBefore {
+	if sh.App.SidebarCompact.Peek() != compactBefore {
 		t.Fatalf("palette action:toggle_sidebar must be a no-op outside RouteChat")
 	}
 	tt.Key(ui.Cmd, ui.KeyK)
@@ -2306,54 +2320,467 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 
 	// Return to RouteChat: palette action:toggle_sidebar works normally
 	sh.ActiveRoute.Set(RouteChat)
-	tt.Advance(260 * time.Millisecond)
+	tt.Frame()
 	tt.Key(ui.Cmd, ui.KeyK)
 	tt.Frame()
-	if err := tt.Click("切换左侧栏"); err != nil {
-		t.Fatalf("click palette 切换左侧栏 in RouteChat: %v", err)
+	if err := tt.Click("切换左栏图标模式"); err != nil {
+		t.Fatalf("click palette 切换左栏图标模式 in RouteChat: %v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
-	if sh.App.SidebarCollapsed.Peek() == collapsedBefore {
-		t.Fatalf("expected palette action:toggle_sidebar to toggle sidebar in RouteChat")
+	if sh.App.SidebarCompact.Peek() == compactBefore {
+		t.Fatalf("expected palette action:toggle_sidebar to toggle compact rail in RouteChat")
 	}
 
-	// --- P2-2: 920px narrow window + 340px sidebar + open Inspector -> ZERO header pill overlap ---
-	_ = sh.App.SetSidebarCollapsed(false)
-	_ = sh.App.SetSidebarWidth(model.MaxSidebarWidth) // 340px
+	// --- P2-2: 920px narrow window + 340px sidebar + open Inspector -> Bot pill stays cleanly inside chat column ---
+	_ = sh.App.SetSidebarState(model.MaxSidebarWidth, false) // 340px expanded
 	tt.Resize(920, 760)
-	// Explicitly keep Inspector open on 920px narrow window (307px center chat column)
 	sh.InspectorOpen.Set(true)
 	tt.Advance(300 * time.Millisecond)
 
 	pillRect, okPill := tt.Find("切换右侧详情")
-	searchRect, okSearch := tt.Find("查找")
-	if !okPill || !okSearch {
-		t.Fatalf("expected floating bot pill & search circle button at 920px, okPill=%v okSearch=%v", okPill, okSearch)
+	_, okClose := tt.Find("收起右侧栏")
+	if !okPill || !okClose {
+		t.Fatalf("expected floating bot pill & inspector close button at 920px, okPill=%v okClose=%v", okPill, okClose)
 	}
-	if pillRect.X+pillRect.W > searchRect.X+0.5 {
-		t.Fatalf("narrow header overlap: bot pill right=%.1f overlaps search button left=%.1f (pill=%+v, search=%+v)",
-			pillRect.X+pillRect.W, searchRect.X, pillRect, searchRect)
+	if _, ok := tt.Find("查找"); ok {
+		t.Fatalf("V4.2 must NOT render top-right floating 查找 button")
+	}
+	if _, ok := tt.Find("展开右侧栏"); ok {
+		t.Fatalf("V4.2 must NOT render top-right floating 展开右侧栏 button")
+	}
+	if pillRect.X < 340 || pillRect.X+pillRect.W > 920-272+0.5 {
+		t.Fatalf("narrow header overflow: bot pill %+v exceeds center chat bounds [340, %d]", pillRect, 920-272)
 	}
 
-	// Also verify zero overlap on BOTH sides when sidebar is collapsed at 920px (reopen button on left, search on right)
-	_ = sh.App.SetSidebarCollapsed(true)
+	// Also verify compact rail (72px) at 920px keeps Bot pill cleanly inside [72, 920-272]
+	_ = sh.App.SetSidebarCompact(true)
 	tt.Advance(300 * time.Millisecond)
-	reopenRect, okReopen := tt.Find("展开左侧栏")
 	pillRect2, okPill2 := tt.Find("切换右侧详情")
-	searchRect2, okSearch2 := tt.Find("查找")
-	if !okReopen || !okPill2 || !okSearch2 {
-		t.Fatalf("expected reopen, pill, search at 920px collapsed, ok=%v/%v/%v", okReopen, okPill2, okSearch2)
+	if !okPill2 {
+		t.Fatalf("expected bot pill at 920px compact rail")
 	}
-	if reopenRect.X+reopenRect.W > pillRect2.X+0.5 {
-		t.Fatalf("narrow collapsed header overlap: reopen right=%.1f overlaps pill left=%.1f",
-			reopenRect.X+reopenRect.W, pillRect2.X)
-	}
-	if pillRect2.X+pillRect2.W > searchRect2.X+0.5 {
-		t.Fatalf("narrow collapsed header overlap: pill right=%.1f overlaps search left=%.1f",
-			pillRect2.X+pillRect2.W, searchRect2.X)
+	if pillRect2.X < 72 || pillRect2.X+pillRect2.W > 920-272+0.5 {
+		t.Fatalf("narrow compact header overflow: bot pill %+v exceeds center chat bounds [72, %d]", pillRect2, 920-272)
 	}
 
 	if ow := tt.OwnedWrites(); len(ow) > 0 {
 		t.Fatalf("unexpected OwnedWrites in P2 test: %v", ow)
+	}
+}
+
+func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-v42",
+		Email:    "v42@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Models.Set([]protocol.ModelDTO{
+		{ID: "m-sonnet", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true},
+	})
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-v42", Name: "Fairy", ModelID: strPtr("m-sonnet"), IsDefault: true, IsPinned: true, LastMessageAt: &now},
+		{ID: "bot-2", UserID: "u-v42", Name: "Architect", ModelID: strPtr("m-sonnet"), UnreadCount: 2, LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{ID: "m-u1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "你好", Status: protocol.MessageStatusFailed, CreatedAt: now},
+		{ID: "m-a1", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "欢迎体验 V4.2", Status: protocol.MessageStatusCompleted, CreatedAt: now.Add(time.Second)},
+	})
+	sh.App.RetryableMsgIDs.Set(map[string]bool{"m-u1": true})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	if uiCtx != nil {
+		uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+	}
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	// Item #1: Instant 0ms view switch Chat <-> Settings <-> Admin (no fade-in delay on immediate Frame)
+	sh.ActiveRoute.Set(RouteSettings)
+	tt.Frame()
+	if !tt.HasText("全局画像") {
+		t.Fatalf("expected Settings view rendered immediately (0ms) on RouteSettings switch, texts=%v", tt.Texts())
+	}
+	sh.ActiveRoute.Set(RouteAdmin)
+	tt.Frame()
+	if !tt.HasText("模型") || !tt.HasText("用户") {
+		t.Fatalf("expected Admin view rendered immediately (0ms) on RouteAdmin switch")
+	}
+	sh.ActiveRoute.Set(RouteChat)
+	tt.Frame()
+	if !tt.HasText("欢迎体验 V4.2") {
+		t.Fatalf("expected Chat view rendered immediately (0ms) on RouteChat switch")
+	}
+
+	// Item #2: NO 1px top divider border above sidebar bottom footer (expanded mode)
+	settingsBtnRect, ok := tt.Find("设置")
+	if !ok {
+		t.Fatalf("expected expanded sidebar footer 设置 button")
+	}
+	imgExp := tt.Image()
+	// Scan 20px band directly above footer container (footer has 8px top padding above button)
+	// Every pixel along x=120 above the footer must be sidebar bg (#F3F4F6), never border gray (#E4E6EB).
+	for y := int(settingsBtnRect.Y) - 16; y <= int(settingsBtnRect.Y)-6; y++ {
+		if y <= 0 {
+			continue
+		}
+		px := imgExp.RGBAAt(120, y)
+		if px.R == 0xE4 && px.G == 0xE6 && px.B == 0xEB {
+			t.Fatalf("unexpected 1px sidebar footer divider border detected at (120,%d) in expanded mode: RGBA=%v", y, px)
+		}
+	}
+
+	// Item #3: NO Fairy brand centerpiece above bot list (first bot starts right below 52px top bar)
+	firstBotRect, ok := tt.Find("Fairy")
+	if !ok {
+		t.Fatalf("expected Fairy bot row in expanded sidebar")
+	}
+	if firstBotRect.Y > 82 {
+		t.Fatalf("expected first bot row immediately below 52px top bar (no brand centerpiece), got Y=%.1f", firstBotRect.Y)
+	}
+
+	// Item #7: Inspector top bar has ONLY 收起右侧栏 (×), NO top-left gear button
+	closeInspRect, ok := tt.Find("收起右侧栏")
+	if !ok {
+		t.Fatalf("expected Inspector 收起右侧栏 (×) button")
+	}
+	if closeInspRect.X < 1200 {
+		t.Fatalf("expected 收起右侧栏 right-aligned in Inspector top bar, got %+v", closeInspRect)
+	}
+	if _, ok := tt.Find("快捷设置"); ok {
+		t.Fatalf("V4.2 Inspector top bar must NOT have a gear icon button")
+	}
+
+	// Item #5 & #6: Centered Bot pill shows ONLY Bot icon + Bot name (no model name) and toggles Inspector on click;
+	// NO top-right 查找 or 展开右侧栏 circle buttons; ⌘F still opens in-chat search!
+	if _, ok := tt.Find("查找"); ok {
+		t.Fatalf("V4.2 must NOT render top-right floating 查找 button")
+	}
+	if _, ok := tt.Find("展开右侧栏"); ok {
+		t.Fatalf("V4.2 must NOT render top-right floating 展开右侧栏 button")
+	}
+	if err := tt.Click("切换右侧详情"); err != nil {
+		t.Fatalf("click centered Bot pill to close Inspector: %v", err)
+	}
+	tt.Advance(260 * time.Millisecond)
+	if sh.InspectorOpen.Peek() {
+		t.Fatalf("expected Inspector closed after clicking centered Bot pill")
+	}
+	// With Inspector closed, model display name must NOT appear anywhere in chat header/canvas!
+	if tt.HasText("Claude Sonnet 4") {
+		t.Fatalf("V4.2 centered Bot pill must NOT display model name, texts=%v", tt.Texts())
+	}
+	// Even when Inspector is closed, top-right 展开右侧栏 must remain absent
+	if _, ok := tt.Find("展开右侧栏"); ok {
+		t.Fatalf("V4.2 must NOT render 展开右侧栏 even when Inspector is closed")
+	}
+	// Clicking Bot pill again reopens Inspector
+	if err := tt.Click("切换右侧详情"); err != nil {
+		t.Fatalf("click centered Bot pill to reopen Inspector: %v", err)
+	}
+	tt.Advance(260 * time.Millisecond)
+	if !sh.InspectorOpen.Peek() {
+		t.Fatalf("expected Inspector reopened after second click on centered Bot pill")
+	}
+	// Cmd+F still opens in-chat search capsule cleanly
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Advance(220 * time.Millisecond)
+	if !sh.ChatSearchOpen.Peek() || !tt.HasText("关闭查找") {
+		t.Fatalf("expected Cmd+F to still open in-chat search capsule")
+	}
+	_ = tt.Click("关闭查找")
+	tt.Frame()
+
+	// Item #10: NO 重新生成 anywhere; 重试 on failed user message preserved
+	if tt.HasText("重新生成") {
+		t.Fatalf("V4.2 must NOT render 重新生成 button")
+	}
+	if !tt.HasText("重试") {
+		t.Fatalf("V4.2 must preserve 重试 button on failed user message")
+	}
+
+	// Item #4 + Latest 72px Compact Rail Calibration (macOS):
+	// Enter compact rail -> top has ZERO buttons (46px safe area only); bottom stacks + -> 🔍 -> ⊞ -> 32px user avatar with NO divider!
+	sh.ToggleSidebar()
+	tt.Advance(300 * time.Millisecond)
+
+	railRect, ok := tt.Find("左侧边栏")
+	if !ok || railRect.W < 70 || railRect.W > 74 {
+		t.Fatalf("expected 72px compact rail width, got ok=%v rect=%+v", ok, railRect)
+	}
+	plusRect, okPlus := tt.Find("新建助手")
+	searchRect, okSearch := tt.Find("搜索助手")
+	adminRect, okAdmin := tt.Find("管理后台")
+	avatarRect, okAvatar := tt.Find("设置")
+	if !okPlus || !okSearch || !okAdmin || !okAvatar {
+		t.Fatalf("expected compact rail footer buttons (+, 🔍, ⊞, avatar), got plus=%v search=%v admin=%v avatar=%v",
+			okPlus, okSearch, okAdmin, okAvatar)
+	}
+	// Top of 72px rail must NOT contain + or 🔍 (both moved to bottom footer!)
+	if plusRect.Y < 500 || searchRect.Y < 500 {
+		t.Fatalf("expected + and 🔍 at bottom footer of 72px rail (Y>=500), got plus=%+v search=%+v", plusRect, searchRect)
+	}
+	// Exact vertical order in bottom footer: + < 🔍 < ⊞ < user avatar
+	if !(plusRect.Y < searchRect.Y && searchRect.Y < adminRect.Y && adminRect.Y < avatarRect.Y) {
+		t.Fatalf("expected exact compact rail footer vertical order (+ < 🔍 < ⊞ < avatar), got Y=%.1f, %.1f, %.1f, %.1f",
+			plusRect.Y, searchRect.Y, adminRect.Y, avatarRect.Y)
+	}
+	// Centered horizontally inside 72px rail (center ≈ 36px)
+	for name, r := range map[string]ui.Rect{"+": plusRect, "🔍": searchRect, "⊞": adminRect, "avatar": avatarRect} {
+		cx := r.X + r.W/2
+		if cx < 32 || cx > 40 {
+			t.Fatalf("expected compact rail button %s centered near x=36, got cx=%.1f (%+v)", name, cx, r)
+		}
+	}
+	// No 1px footer top border in compact rail mode either
+	imgRail := tt.Image()
+	for y := int(plusRect.Y) - 14; y <= int(plusRect.Y)-3; y++ {
+		px := imgRail.RGBAAt(36, y)
+		if px.R == 0xE4 && px.G == 0xE6 && px.B == 0xEB {
+			t.Fatalf("unexpected footer divider border at (36,%d) in 72px compact rail: RGBA=%v", y, px)
+		}
+	}
+
+	// RBAC check in 72px compact rail: normal RoleUser must NOT see 管理后台 (⊞)
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-normal",
+		Email:    "user@fairy.test",
+		Nickname: "Normal",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	tt.Frame()
+	if _, ok := tt.Find("管理后台"); ok {
+		t.Fatalf("normal RoleUser must NOT see 管理后台 icon in 72px compact rail")
+	}
+
+	// Clicking 🔍 in 72px compact rail automatically expands sidebar and opens inline search!
+	if err := tt.Click("搜索助手"); err != nil {
+		t.Fatalf("click 搜索助手 in 72px compact rail: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected clicking 🔍 in compact rail to expand sidebar (SidebarCompact=false)")
+	}
+	if !sh.SidebarSearchOpen.Peek() {
+		t.Fatalf("expected clicking 🔍 in compact rail to open inline search bar")
+	}
+	if _, ok := tt.Find("搜索助手输入框"); !ok {
+		t.Fatalf("expected inline search input visible after clicking 🔍 in compact rail")
+	}
+
+	// Verify Windows 72px compact rail calibration too: 14px top breathing space, zero top buttons, bottom vertical stack
+	shWin := newTestShell(t)
+	shWin.PlatformOS = "windows"
+	shWin.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-win",
+		Email:    "win@fairy.test",
+		Nickname: "WinOwner",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	shWin.App.Gate.Set(model.GateReady)
+	shWin.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-win", Name: "Fairy", IsDefault: true, LastMessageAt: &now},
+	})
+	shWin.App.SelectedBotID.Set("bot-1")
+	_ = shWin.App.SetSidebarCompact(true)
+	ttWin := ui.NewTester(func() { renderRootView(shWin) }, 1280, 820)
+	ttWin.Frame()
+	winPlus, okWP := ttWin.Find("新建助手")
+	winSearch, okWS := ttWin.Find("搜索助手")
+	winAdmin, okWA := ttWin.Find("管理后台")
+	winAvatar, okWV := ttWin.Find("设置")
+	if !okWP || !okWS || !okWA || !okWV {
+		t.Fatalf("expected Windows 72px rail footer stack (+, 🔍, ⊞, avatar), got %v/%v/%v/%v", okWP, okWS, okWA, okWV)
+	}
+	if winPlus.Y < 500 || !(winPlus.Y < winSearch.Y && winSearch.Y < winAdmin.Y && winAdmin.Y < winAvatar.Y) {
+		t.Fatalf("unexpected Windows 72px rail footer order: Y=%.1f, %.1f, %.1f, %.1f", winPlus.Y, winSearch.Y, winAdmin.Y, winAvatar.Y)
+	}
+
+	// Verify zero reactive hygiene issues
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked reads: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
+	}
+}
+
+func TestHeadlessV42_ComposerNoFocusRingAndVerticalCentering(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		darkMode bool
+		theme    *ui.Theme
+		bgR, bgG, bgB uint8
+	}{
+		{"Light", false, buildMacLightTheme(ui.Preferences{}), 0xFF, 0xFF, 0xFF},
+		{"Dark", true, buildMacDarkTheme(ui.Preferences{}), 0x1A, 0x1A, 0x1F},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sh := newTestShell(t)
+			sh.PlatformOS = "darwin"
+			now := time.Now().UTC()
+
+			sh.App.CurrentUser.Set(&protocol.UserDTO{
+				ID:       "u-comp",
+				Email:    "comp@fairy.test",
+				Nickname: "Zane",
+				Role:     protocol.RoleUser,
+				Status:   protocol.UserStatusActive,
+			})
+			sh.App.Gate.Set(model.GateReady)
+			sh.App.Bots.Set([]protocol.BotDTO{
+				{ID: "bot-1", UserID: "u-comp", Name: "Fairy", IsDefault: true, LastMessageAt: &now},
+			})
+			sh.App.SelectedBotID.Set("bot-1")
+
+			var uiCtx *ui.Context
+			tt := ui.NewTester(func() {
+				if uiCtx == nil {
+					uiCtx = ui.Current()
+					sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+				}
+				renderRootView(sh)
+			}, 1280, 820)
+			if uiCtx != nil {
+				uiCtx.SetTheme(tc.theme)
+			}
+			tt.Advance(300 * time.Millisecond)
+
+			capsuleRect, okCap := tt.Find("消息输入框容器")
+			sendRect, okSend := tt.Find("发送")
+			if !okCap || !okSend {
+				t.Fatalf("expected composer capsule and send button, okCap=%v okSend=%v", okCap, okSend)
+			}
+
+			// Helper: measure pixel vertical bounding box of non-background glyphs inside the text area region
+			measureTextCenterY := func(img *image.RGBA) (minY, maxY int, centerY float64, count int) {
+				minY = 999999
+				maxY = -1
+				// Scan strictly inside the flat horizontal text region (past Radius=24 left curve, left of Send button)
+				x0 := int(capsuleRect.X) + 28
+				x1 := int(sendRect.X) - 10
+				y0 := int(capsuleRect.Y) + 4
+				y1 := int(capsuleRect.Y+capsuleRect.H) - 4
+				for y := y0; y <= y1; y++ {
+					for x := x0; x <= x1; x++ {
+						px := img.RGBAAt(x, y)
+						dr := int(px.R) - int(tc.bgR)
+						dg := int(px.G) - int(tc.bgG)
+						db := int(px.B) - int(tc.bgB)
+						if dr < 0 {
+							dr = -dr
+						}
+						if dg < 0 {
+							dg = -dg
+						}
+						if db < 0 {
+							db = -db
+						}
+						if dr+dg+db > 36 {
+							count++
+							if y < minY {
+								minY = y
+							}
+							if y > maxY {
+								maxY = y
+							}
+						}
+					}
+				}
+				if count > 0 {
+					centerY = float64(minY+maxY) / 2.0
+				}
+				return
+			}
+
+			// Item #8: Capture border pixels BEFORE focusing the composer input
+			beforeImg := tt.Image()
+			capCenterX := int(capsuleRect.X + capsuleRect.W/2)
+			topBorderBefore := beforeImg.RGBAAt(capCenterX, int(capsuleRect.Y))
+			botBorderBefore := beforeImg.RGBAAt(capCenterX, int(capsuleRect.Y+capsuleRect.H)-1)
+			outerTopBefore := beforeImg.RGBAAt(capCenterX, int(capsuleRect.Y)-2)
+
+			// Item #9 (Placeholder): Verify placeholder text is vertically centered with Send button & capsule
+			pMinY, pMaxY, pCenterY, pCount := measureTextCenterY(beforeImg)
+			sendCenterY := float64(sendRect.Y) + float64(sendRect.H)/2.0
+			capCenterY := float64(capsuleRect.Y) + float64(capsuleRect.H)/2.0
+			t.Logf("[%s] placeholder glyphY=[%d..%d] center=%.2f sendCenter=%.2f capCenter=%.2f diff=%.2f",
+				tc.name, pMinY, pMaxY, pCenterY, sendCenterY, capCenterY, pCenterY-sendCenterY)
+			if pCount < 10 {
+				t.Fatalf("expected rendered placeholder pixels in composer, got count=%d", pCount)
+			}
+			if diff := pCenterY - sendCenterY; diff < -2.0 || diff > 2.0 {
+				t.Fatalf("placeholder text NOT vertically centered: glyphY=[%d..%d] center=%.2f vs sendCenter=%.2f (capCenter=%.2f, diff=%.2f)",
+					pMinY, pMaxY, pCenterY, sendCenterY, capCenterY, diff)
+			}
+
+			// Focus the composer by clicking inside the text area
+			clickPt := ui.Point{X: capsuleRect.X + 40, Y: capsuleRect.Y + capsuleRect.H/2}
+			tt.PressButton(clickPt, 0, 1)
+			tt.ReleaseButton(clickPt, 0)
+			tt.Advance(220 * time.Millisecond)
+
+			afterFocusImg := tt.Image()
+			topBorderAfter := afterFocusImg.RGBAAt(capCenterX, int(capsuleRect.Y))
+			botBorderAfter := afterFocusImg.RGBAAt(capCenterX, int(capsuleRect.Y+capsuleRect.H)-1)
+			outerTopAfter := afterFocusImg.RGBAAt(capCenterX, int(capsuleRect.Y)-2)
+
+			if topBorderBefore != topBorderAfter || botBorderBefore != botBorderAfter || outerTopBefore != outerTopAfter {
+				t.Fatalf("Item #8 violation: composer border/outer ring changed on focus! before=(top:%v bot:%v out:%v) after=(top:%v bot:%v out:%v)",
+					topBorderBefore, botBorderBefore, outerTopBefore, topBorderAfter, botBorderAfter, outerTopAfter)
+			}
+
+			// Item #9 (Typed single-line text): Type mixed CJK + Latin text and verify vertical centering
+			sh.App.ComposerText.Set("你好 Fairy 123")
+			tt.Frame()
+			typedImg := tt.Image()
+			tMinY, tMaxY, tCenterY, tCount := measureTextCenterY(typedImg)
+			t.Logf("[%s] typed glyphY=[%d..%d] center=%.2f sendCenter=%.2f capCenter=%.2f diff=%.2f",
+				tc.name, tMinY, tMaxY, tCenterY, sendCenterY, capCenterY, tCenterY-sendCenterY)
+			if tCount < 10 {
+				t.Fatalf("expected rendered typed text pixels in composer, got count=%d", tCount)
+			}
+			if diff := tCenterY - sendCenterY; diff < -2.0 || diff > 2.0 {
+				t.Fatalf("typed text NOT vertically centered: glyphY=[%d..%d] center=%.2f vs sendCenter=%.2f (capCenter=%.2f, diff=%.2f)",
+					tMinY, tMaxY, tCenterY, sendCenterY, capCenterY, diff)
+			}
+
+			// Item #9 (Multi-line expansion): Verify 3 lines expand smoothly without clipping and Send button stays bottom-aligned
+			singleH := capsuleRect.H
+			sh.App.ComposerText.Set("第一行内容\n第二行内容\n第三行内容")
+			tt.Frame()
+			multiCap, okMulti := tt.Find("消息输入框容器")
+			multiSend, okMultiSend := tt.Find("发送")
+			if !okMulti || !okMultiSend {
+				t.Fatalf("expected multi-line composer capsule and send button")
+			}
+			if multiCap.H < singleH+32 {
+				t.Fatalf("expected multi-line composer height to expand by >=32px from %.1f, got %.1f", singleH, multiCap.H)
+			}
+			// Send button should remain near bottom edge of capsule (7px bottom inset = 1px border + 6px padding)
+			bottomGap := (multiCap.Y + multiCap.H) - (multiSend.Y + multiSend.H)
+			if bottomGap < 5 || bottomGap > 9 {
+				t.Fatalf("expected Send button bottom-aligned inside multi-line capsule (gap ~7px), got %.1f", bottomGap)
+			}
+		})
 	}
 }

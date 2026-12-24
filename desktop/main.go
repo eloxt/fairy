@@ -137,7 +137,7 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 				},
 				{
 					ID:          "menu-sidebar",
-					Label:       "收起/展开左侧栏",
+					Label:       "切换左栏图标模式",
 					Accelerator: "CmdOrCtrl+\\",
 					Click:       toggleSidebar,
 				},

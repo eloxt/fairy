@@ -1858,6 +1858,9 @@ func TestLocalPrefsSidebarAndBotAccentPersistence(t *testing.T) {
 	if got := ClampSidebarWidth(120); got != MinSidebarWidth {
 		t.Fatalf("ClampSidebarWidth(120)=%.1f, want %.1f", got, MinSidebarWidth)
 	}
+	if got := ClampSidebarWidth(179); got != MinSidebarWidth {
+		t.Fatalf("ClampSidebarWidth(179)=%.1f, want %.1f", got, MinSidebarWidth)
+	}
 	if got := ClampSidebarWidth(500); got != MaxSidebarWidth {
 		t.Fatalf("ClampSidebarWidth(500)=%.1f, want %.1f", got, MaxSidebarWidth)
 	}
@@ -1868,29 +1871,29 @@ func TestLocalPrefsSidebarAndBotAccentPersistence(t *testing.T) {
 		t.Fatalf("ClampSidebarWidth(285)=%.1f, want 285", got)
 	}
 
-	dbPath := filepath.Join(t.TempDir(), "v41_prefs.db")
+	dbPath := filepath.Join(t.TempDir(), "v42_prefs.db")
 	st, err := OpenLocalStore(dbPath)
 	if err != nil {
 		t.Fatalf("OpenLocalStore: %v", err)
 	}
 	secrets := NewMemorySecretStore()
-	client := NewClient("http://127.0.0.1:1", "dev-v41", secrets, nil)
+	client := NewClient("http://127.0.0.1:1", "dev-v42", secrets, nil)
 	app := NewAppState(st, client, secrets)
 
 	// Defaults on fresh store
 	if got := app.SidebarWidth.Peek(); got != DefaultSidebarWidth {
 		t.Fatalf("default SidebarWidth=%.1f, want %.1f", got, DefaultSidebarWidth)
 	}
-	if app.SidebarCollapsed.Peek() {
-		t.Fatalf("default SidebarCollapsed=true, want false")
+	if app.SidebarCompact.Peek() {
+		t.Fatalf("default SidebarCompact=true, want false")
 	}
 
-	// Persist clamped sidebar width, collapsed state, and bot accent color
+	// Persist clamped sidebar width, compact rail state, and bot accent color
 	if err := app.SetSidebarWidth(312); err != nil {
 		t.Fatalf("SetSidebarWidth: %v", err)
 	}
-	if err := app.SetSidebarCollapsed(true); err != nil {
-		t.Fatalf("SetSidebarCollapsed: %v", err)
+	if err := app.SetSidebarCompact(true); err != nil {
+		t.Fatalf("SetSidebarCompact: %v", err)
 	}
 	if err := app.SetBotAccentColor("bot-1", "#7356e8"); err != nil {
 		t.Fatalf("SetBotAccentColor: %v", err)
@@ -1910,27 +1913,33 @@ func TestLocalPrefsSidebarAndBotAccentPersistence(t *testing.T) {
 	if got := app2.SidebarWidth.Peek(); got != 312 {
 		t.Fatalf("reloaded SidebarWidth=%.1f, want 312", got)
 	}
-	if !app2.SidebarCollapsed.Peek() {
-		t.Fatalf("reloaded SidebarCollapsed=false, want true")
+	if !app2.SidebarCompact.Peek() {
+		t.Fatalf("reloaded SidebarCompact=false, want true")
 	}
 	if got := app2.BotAccentColors.Peek()["bot-1"]; got != "#7356E8" {
 		t.Fatalf("reloaded BotAccentColors[bot-1]=%q, want #7356E8", got)
 	}
 
-	// Toggle back to expanded and reset width
-	if err := app2.ToggleSidebarCollapsed(); err != nil {
-		t.Fatalf("ToggleSidebarCollapsed: %v", err)
+	// Toggle back to expanded and reset via SetSidebarState
+	if err := app2.ToggleSidebarCompact(); err != nil {
+		t.Fatalf("ToggleSidebarCompact: %v", err)
 	}
-	if app2.SidebarCollapsed.Peek() {
-		t.Fatalf("expected SidebarCollapsed=false after toggle")
+	if app2.SidebarCompact.Peek() {
+		t.Fatalf("expected SidebarCompact=false after toggle")
+	}
+	if err := app2.SetSidebarState(200, true); err != nil {
+		t.Fatalf("SetSidebarState: %v", err)
+	}
+	if app2.SidebarWidth.Peek() != 200 || !app2.SidebarCompact.Peek() {
+		t.Fatalf("expected width=200 compact=true, got width=%.1f compact=%v", app2.SidebarWidth.Peek(), app2.SidebarCompact.Peek())
 	}
 }
 
-func TestLocalStoreV3LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
+func TestLocalStoreV3AndV41LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy_v3.db")
 
-	// Seed a pure V3 SQLite database with only V3 meta keys (no V4.1 sidebar_width /
-	// sidebar_collapsed / bot_accent_colors keys).
+	// Seed a pure V3 SQLite database with only V3 meta keys (no V4.1/V4.2 sidebar_width /
+	// sidebar_compact / bot_accent_colors keys).
 	rawDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("sql.Open legacy db: %v", err)
@@ -1954,7 +1963,7 @@ func TestLocalStoreV3LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 		t.Fatalf("close legacy rawDB: %v", err)
 	}
 
-	// Open with V4.1 LocalStore + AppState: must upgrade seamlessly with safe V4.1 defaults
+	// Open with V4.2 LocalStore + AppState: must upgrade seamlessly with safe defaults
 	// and preserve every legacy V3 preference.
 	st, err := OpenLocalStore(dbPath)
 	if err != nil {
@@ -1974,27 +1983,27 @@ func TestLocalStoreV3LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 		_ = st.Close()
 		t.Fatalf("legacy V3 prefs were not preserved on upgrade: %+v", prefs)
 	}
-	if prefs.SidebarWidth != DefaultSidebarWidth || prefs.SidebarCollapsed || len(prefs.BotAccentColors) != 0 {
+	if prefs.SidebarWidth != DefaultSidebarWidth || prefs.SidebarCompact || len(prefs.BotAccentColors) != 0 {
 		_ = st.Close()
-		t.Fatalf("unexpected V4.1 defaults on V3 upgrade: width=%.1f collapsed=%v accents=%v",
-			prefs.SidebarWidth, prefs.SidebarCollapsed, prefs.BotAccentColors)
+		t.Fatalf("unexpected V4.2 defaults on V3 upgrade: width=%.1f compact=%v accents=%v",
+			prefs.SidebarWidth, prefs.SidebarCompact, prefs.BotAccentColors)
 	}
 
 	secrets := NewMemorySecretStore()
 	client := NewClient(prefs.ServerURL, prefs.DeviceID, secrets, nil)
 	app := NewAppState(st, client, secrets)
-	if app.SidebarWidth.Peek() != DefaultSidebarWidth || app.SidebarCollapsed.Peek() || len(app.BotAccentColors.Peek()) != 0 {
+	if app.SidebarWidth.Peek() != DefaultSidebarWidth || app.SidebarCompact.Peek() || len(app.BotAccentColors.Peek()) != 0 {
 		app.Shutdown()
 		_ = st.Close()
-		t.Fatalf("AppState V4.1 signals did not initialize cleanly from V3 DB")
+		t.Fatalf("AppState V4.2 signals did not initialize cleanly from V3 DB")
 	}
 
-	// Persist V4.1 prefs on top of upgraded DB and verify legacy V3 keys survive intact.
+	// Persist V4.2 prefs on top of upgraded DB and verify legacy V3 keys survive intact.
 	if err := app.SetSidebarWidth(276); err != nil {
 		t.Fatalf("SetSidebarWidth: %v", err)
 	}
-	if err := app.SetSidebarCollapsed(true); err != nil {
-		t.Fatalf("SetSidebarCollapsed: %v", err)
+	if err := app.SetSidebarCompact(true); err != nil {
+		t.Fatalf("SetSidebarCompact: %v", err)
 	}
 	if err := app.SetBotAccentColor("bot-v3", "#1A73E8"); err != nil {
 		t.Fatalf("SetBotAccentColor: %v", err)
@@ -2002,7 +2011,7 @@ func TestLocalStoreV3LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 	app.Shutdown()
 	_ = st.Close()
 
-	// Re-open and confirm both V3 legacy prefs and V4.1 prefs persisted cleanly.
+	// Re-open and confirm both V3 legacy prefs and V4.2 prefs persisted cleanly.
 	st2, err := OpenLocalStore(dbPath)
 	if err != nil {
 		t.Fatalf("reopen upgraded DB: %v", err)
@@ -2010,7 +2019,7 @@ func TestLocalStoreV3LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 	prefs2, err := st2.LoadPrefs()
 	if err != nil {
 		_ = st2.Close()
-		t.Fatalf("LoadPrefs after V4.1 write: %v", err)
+		t.Fatalf("LoadPrefs after V4.2 write: %v", err)
 	}
 	if prefs2.ServerURL != "https://v3.fairy.example" ||
 		prefs2.LastUserID != "u-legacy-1" ||
@@ -2019,15 +2028,47 @@ func TestLocalStoreV3LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 		prefs2.AutoUpdate != false ||
 		prefs2.Appearance != "dark" {
 		_ = st2.Close()
-		t.Fatalf("legacy V3 prefs clobbered after V4.1 save: %+v", prefs2)
+		t.Fatalf("legacy V3 prefs clobbered after V4.2 save: %+v", prefs2)
 	}
-	if prefs2.SidebarWidth != 276 || !prefs2.SidebarCollapsed || prefs2.BotAccentColors["bot-v3"] != "#1A73E8" {
+	if prefs2.SidebarWidth != 276 || !prefs2.SidebarCompact || prefs2.BotAccentColors["bot-v3"] != "#1A73E8" {
 		_ = st2.Close()
-		t.Fatalf("V4.1 prefs not persisted after upgrade: %+v", prefs2)
+		t.Fatalf("V4.2 prefs not persisted after upgrade: %+v", prefs2)
 	}
 	_ = st2.Close()
 
-	// Corrupt V4.1 meta rows (NaN/invalid width, malformed JSON accents) must gracefully fall back.
+	// Legacy V4.1 database with sidebar_collapsed='1' (and no sidebar_compact) must migrate cleanly to SidebarCompact=true.
+	v41Path := filepath.Join(t.TempDir(), "legacy_v41.db")
+	v41DB, err := sql.Open("sqlite", v41Path)
+	if err != nil {
+		t.Fatalf("sql.Open legacy v41 db: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+		`INSERT INTO meta(key, value) VALUES ('server_url', 'https://v41.fairy.example');`,
+		`INSERT INTO meta(key, value) VALUES ('sidebar_width', '264');`,
+		`INSERT INTO meta(key, value) VALUES ('sidebar_collapsed', '1');`,
+	} {
+		if _, err := v41DB.Exec(stmt); err != nil {
+			_ = v41DB.Close()
+			t.Fatalf("seed legacy v41 stmt: %v", err)
+		}
+	}
+	_ = v41DB.Close()
+
+	stV41, err := OpenLocalStore(v41Path)
+	if err != nil {
+		t.Fatalf("OpenLocalStore v41: %v", err)
+	}
+	prefsV41, err := stV41.LoadPrefs()
+	_ = stV41.Close()
+	if err != nil {
+		t.Fatalf("LoadPrefs v41: %v", err)
+	}
+	if prefsV41.SidebarWidth != 264 || !prefsV41.SidebarCompact {
+		t.Fatalf("expected legacy V4.1 sidebar_collapsed=1 to migrate to SidebarCompact=true width=264, got %+v", prefsV41)
+	}
+
+	// Corrupt V4.2 meta rows (NaN/invalid width, malformed JSON accents) must gracefully fall back.
 	corruptDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("open for corrupt meta test: %v", err)
@@ -2038,14 +2079,14 @@ func TestLocalStoreV3LegacyUpgradeDefaultsAndPreservesMeta(t *testing.T) {
 
 	st3, err := OpenLocalStore(dbPath)
 	if err != nil {
-		t.Fatalf("OpenLocalStore with corrupt V4.1 meta: %v", err)
+		t.Fatalf("OpenLocalStore with corrupt V4.2 meta: %v", err)
 	}
 	defer st3.Close()
 	prefs3, err := st3.LoadPrefs()
 	if err != nil {
-		t.Fatalf("LoadPrefs with corrupt V4.1 meta: %v", err)
+		t.Fatalf("LoadPrefs with corrupt V4.2 meta: %v", err)
 	}
 	if prefs3.SidebarWidth != DefaultSidebarWidth || len(prefs3.BotAccentColors) != 0 {
-		t.Fatalf("corrupt V4.1 meta did not fall back safely: width=%.1f accents=%v", prefs3.SidebarWidth, prefs3.BotAccentColors)
+		t.Fatalf("corrupt V4.2 meta did not fall back safely: width=%.1f accents=%v", prefs3.SidebarWidth, prefs3.BotAccentColors)
 	}
 }

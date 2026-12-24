@@ -133,9 +133,9 @@ type AppState struct {
 	GlobalShortcut   *ui.Signal[string]
 	AutoUpdate       *ui.Signal[bool]
 	Appearance       *ui.Signal[string]
-	SidebarWidth     *ui.Signal[float32]
-	SidebarCollapsed *ui.Signal[bool]
-	BotAccentColors  *ui.Signal[map[string]string]
+	SidebarWidth    *ui.Signal[float32]
+	SidebarCompact  *ui.Signal[bool]
+	BotAccentColors *ui.Signal[map[string]string]
 
 	Gate        *ui.Signal[AuthGate]
 	CurrentUser *ui.Signal[*protocol.UserDTO]
@@ -174,13 +174,13 @@ type AppState struct {
 
 func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *AppState {
 	prefs := LocalPrefs{
-		ServerURL:        "http://localhost:8080",
-		GlobalShortcut:   "CommandOrControl+Shift+F",
-		AutoUpdate:       true,
-		Appearance:       "auto",
-		SidebarWidth:     DefaultSidebarWidth,
-		SidebarCollapsed: false,
-		BotAccentColors:  map[string]string{},
+		ServerURL:       "http://localhost:8080",
+		GlobalShortcut:  "CommandOrControl+Shift+F",
+		AutoUpdate:      true,
+		Appearance:      "auto",
+		SidebarWidth:    DefaultSidebarWidth,
+		SidebarCompact:  false,
+		BotAccentColors: map[string]string{},
 	}
 	if localStore != nil {
 		if loaded, err := localStore.LoadPrefs(); err == nil {
@@ -213,7 +213,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		AutoUpdate:           ui.NewSignal(prefs.AutoUpdate),
 		Appearance:           ui.NewSignal(normalizeAppearance(prefs.Appearance)),
 		SidebarWidth:         ui.NewSignal(prefs.SidebarWidth),
-		SidebarCollapsed:     ui.NewSignal(prefs.SidebarCollapsed),
+		SidebarCompact:       ui.NewSignal(prefs.SidebarCompact),
 		BotAccentColors:      ui.NewSignalFunc(accentCopy, nil),
 		Gate:                 ui.NewSignal(GateLogin),
 		CurrentUser:          ui.NewSignal[*protocol.UserDTO](nil),
@@ -417,7 +417,7 @@ func (s *AppState) SetAppearance(mode string) error {
 	return nil
 }
 
-// SetSidebarWidth clamps and persists the left sidebar width in [200, 340].
+// SetSidebarWidth clamps and persists the left sidebar expanded width in [180, 340].
 func (s *AppState) SetSidebarWidth(w float32) error {
 	clamped := ClampSidebarWidth(w)
 	s.mu.Lock()
@@ -434,15 +434,15 @@ func (s *AppState) SetSidebarWidth(w float32) error {
 	return nil
 }
 
-// SetSidebarCollapsed persists whether the left sidebar is collapsed.
-func (s *AppState) SetSidebarCollapsed(collapsed bool) error {
+// SetSidebarCompact persists whether the left sidebar is in 72px icon-only rail mode.
+func (s *AppState) SetSidebarCompact(compact bool) error {
 	s.mu.Lock()
-	s.prefs.SidebarCollapsed = collapsed
+	s.prefs.SidebarCompact = compact
 	p := s.prefs
 	s.mu.Unlock()
 
 	s.dispatch(func() {
-		s.SidebarCollapsed.Set(collapsed)
+		s.SidebarCompact.Set(compact)
 	})
 	if s.Store != nil {
 		return s.Store.SavePrefs(p)
@@ -450,9 +450,28 @@ func (s *AppState) SetSidebarCollapsed(collapsed bool) error {
 	return nil
 }
 
-// ToggleSidebarCollapsed flips and persists the collapsed state of the left sidebar.
-func (s *AppState) ToggleSidebarCollapsed() error {
-	return s.SetSidebarCollapsed(!s.SidebarCollapsed.Peek())
+// SetSidebarState atomically updates and persists both expanded width and compact rail mode.
+func (s *AppState) SetSidebarState(w float32, compact bool) error {
+	clamped := ClampSidebarWidth(w)
+	s.mu.Lock()
+	s.prefs.SidebarWidth = clamped
+	s.prefs.SidebarCompact = compact
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.SidebarWidth.Set(clamped)
+		s.SidebarCompact.Set(compact)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// ToggleSidebarCompact flips and persists the compact icon-only rail mode of the left sidebar.
+func (s *AppState) ToggleSidebarCompact() error {
+	return s.SetSidebarCompact(!s.SidebarCompact.Peek())
 }
 
 // SetBotAccentColor persists a local theme accent color override for the given bot ID.
@@ -966,7 +985,7 @@ func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
 	return nil
 }
 
-// --- Messaging, Streaming, Stop, Retry, Regenerate, Pagination & Search ---
+// --- Messaging, Streaming, Stop, Retry, Pagination & Search ---
 
 func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
 	cur := s.Messages.Peek()
@@ -1174,37 +1193,6 @@ func (s *AppState) markStreamingAssistantStopped(botID string, run *ActiveRunStr
 			_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{*updated})
 		}
 	}
-}
-
-func (s *AppState) RegenerateLatest(ctx context.Context, botID, assistantMsgID string) (protocol.RegenerateResponse, error) {
-	if s.ActiveRunForBot(botID) != nil {
-		return protocol.RegenerateResponse{}, &APIError{
-			StatusCode: 409,
-			Code:       protocol.ErrBotBusy,
-			Message:    "当前 Bot 正在生成回复",
-		}
-	}
-	resp, err := s.Client.RegenerateMessage(ctx, botID, assistantMsgID)
-	if err != nil {
-		return resp, err
-	}
-	uid := s.currentUserID()
-	if uid != "" && s.Store != nil {
-		_ = s.Store.DeleteMessage(uid, assistantMsgID)
-		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.AssistantMessage})
-	}
-	s.dispatch(func() {
-		if s.SelectedBotID.Peek() == botID {
-			filtered := removeMessageByID(s.Messages.Peek(), assistantMsgID)
-			s.Messages.Set(mergeMessagesBySeq(filtered, []protocol.MessageDTO{resp.AssistantMessage}))
-		}
-	})
-	var parentID string
-	if resp.AssistantMessage.ParentUserMessageID != nil {
-		parentID = *resp.AssistantMessage.ParentUserMessageID
-	}
-	s.AttachRunStream(botID, resp.RunID, parentID, resp.AssistantMessage.ID)
-	return resp, nil
 }
 
 // AttachRunStream attaches a background goroutine to stream a bot run with Last-Event-ID auto-resume.

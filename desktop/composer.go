@@ -14,7 +14,6 @@ import (
 
 func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 	sendErr := ui.NewSignal("")
-	focused := ui.NewSignal(false)
 
 	doSend := func() {
 		if sh.App.OfflineMode.Peek() {
@@ -57,37 +56,15 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), sendErr)
 		})
 
-		// V4.1 Pure-White Floating Capsule Composer (360-degree crisp outline + soft shadow + focus accent ring)
-		ui.Column().Style(
+		// V4.2 Pure-White Floating Capsule Composer: static neutral 1px border in all focus states (no focus highlight ring)
+		ui.Column().Label("消息输入框容器").Style(
 			s.Width(s.Fill),
 			s.Radius(24),
 			s.Background(elevatedSurfaceColor()),
 			s.BorderWidth(1),
+			s.BorderColor(btnBorderColor()),
+			composerPillShadow(),
 			s.Overflow(s.Clip),
-			s.Dynamic(func() s.Attr {
-				accentHex := botAccentHex(sh, bot.ID, bot.IsDefault)
-				if focused.Get() {
-					return s.Of(
-						s.BorderColor(s.Hex(accentHex)),
-						s.Shadow(
-							s.BoxShadow{
-								Y:     2,
-								Blur:  14,
-								Color: s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.36)),
-							},
-							s.BoxShadow{
-								Spread: 3,
-								Color:  botAccentSoftColor(accentHex),
-							},
-						),
-					)
-				}
-				return s.Of(
-					s.BorderColor(btnBorderColor()),
-					composerPillShadow(),
-				)
-			}),
-			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Animation: animHover150}),
 		).Children(func() {
 			// Single-item Quote Preview Strip (#8: smooth 180ms vertical collapse/expand)
 			ui.Show(func() bool { return sh.App.QuoteTarget.Get() != nil }, func() {
@@ -134,14 +111,14 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 				})
 			})
 
-			// Input row: Compact TextArea + Bot-Accent Send / Stop Circle Button (#6)
+			// Input row: Compact TextAreaBase (no default focus border/ring, exact 20px line height + 6px vertical padding = 32px matching Send button)
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Align(s.End),
 				s.Gap(8),
 				s.Padding(6, 7, 6, 15),
 			).Children(func() {
-				ta := ui.TextArea(sh.App.ComposerText).
+				ta := ui.TextAreaBase(sh.App.ComposerText).
 					Lines(1, 5).
 					Placeholder("给 " + bot.Name + " 发消息").
 					OnTextKey(func(k ui.TextKey) bool {
@@ -164,12 +141,14 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 							})
 						}
 					})
-				ta.OnFocus(func(in bool) { focused.Set(in) })
+				ta.FocusRing(false)
 				ta.Style(
 					s.Grow(1),
-					s.MinHeight(32),
-					s.Padding(5, 2),
+					s.MinHeight(0),
+					s.Padding(5, 2, 7, 2),
 					s.FontSize(13.5),
+					s.LineHeight(20.0/13.5),
+					s.TextColor(s.Palette.Text),
 					s.Background(s.Transparent),
 					s.BorderWidth(0),
 				)

@@ -73,7 +73,7 @@ func renderRootView(sh *ShellUI) {
 		}
 		sh.NewBotDialogOpen.Set(true)
 	})
-	// V4.1: Cmd+\ (macOS) / Ctrl+\ (Windows) toggles Left Sidebar collapse/expand.
+	// V4.2: Cmd+\ (macOS) / Ctrl+\ (Windows) toggles Left Sidebar expanded <-> 72px icon-only rail.
 	ui.Shortcut(ui.Cmd, ui.KeyBackslash, func() {
 		if sh.App.Gate.Peek() != model.GateReady || sh.ActiveRoute.Peek() != RouteChat {
 			return
@@ -124,65 +124,31 @@ func renderRootView(sh *ShellUI) {
 		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 			ui.Dynamic(func() {
 				if sh.App.Gate.Get() != model.GateReady {
-					ui.Box().Style(
-						s.Width(s.Fill),
-						s.Height(s.Fill),
-						ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animView200}),
-						s.Enter(s.Opacity(0), s.Y(5)),
-					).Children(func() {
-						renderAuthGateView(sh)
-					})
+					renderAuthGateView(sh)
 					return
 				}
 
-				// V4.1 Full-Width Route Layout with 200ms subtle glide transition (#9):
+				// V4.2 Instant (0ms) Full-Width Route Switch (zero fade/translate transition):
 				// - RouteSettings / RouteAdmin: 2-column full-width layout (208px gray nav rail + pure white canvas)
-				// - RouteChat: 3-column pure flat layout (resizable/collapsible gray sidebar + pure white chat + collapsible 272px gray Inspector)
+				// - RouteChat: 3-column pure flat layout (resizable/compact 72px gray sidebar + pure white chat + collapsible 272px gray Inspector)
 				switch sh.ActiveRoute.Get() {
 				case RouteSettings:
-					ui.Box().Style(
-						s.Width(s.Fill),
-						s.Height(s.Fill),
-						ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animView200}),
-						s.Enter(s.Opacity(0), s.Y(5)),
-					).Children(func() {
-						renderSettingsView(sh)
-					})
+					renderSettingsView(sh)
 				case RouteAdmin:
-					ui.Box().Style(
-						s.Width(s.Fill),
-						s.Height(s.Fill),
-						ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animView200}),
-						s.Enter(s.Opacity(0), s.Y(5)),
-					).Children(func() {
-						renderAdminView(sh)
-					})
+					renderAdminView(sh)
 				default:
-					sidebarCanEnter := sh.App.SidebarCollapsed.Peek()
 					inspectorCanEnter := !sh.InspectorOpen.Peek()
 					ui.Row().Style(
 						s.Width(s.Fill),
 						s.Height(s.Fill),
-						ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animView200}),
-						s.Enter(s.Opacity(0), s.Y(5)),
 					).Children(func() {
-						// Collapsible & resizable Left Sidebar (#1)
-						ui.Show(func() bool {
-							collapsed := sh.App.SidebarCollapsed.Get()
-							if collapsed {
-								sidebarCanEnter = true
-							}
-							return !collapsed
-						}, func() {
-							renderSidebar(sh, sidebarCanEnter)
-						})
+						// Always-visible Left Sidebar: expanded 180..340px or 72px icon-only rail (NEVER hidden / width=0)
+						renderSidebar(sh)
 						// Drag Resize Handle between Sidebar and Chat Canvas
-						ui.Show(func() bool { return !sh.App.SidebarCollapsed.Get() }, func() {
-							renderSidebarResizer(sh)
-						})
+						renderSidebarResizer(sh)
 						// Center Pure-White Chat Canvas
 						renderChatArea(sh)
-						// Collapsible Right Inspector 272px (#2)
+						// Collapsible Right Inspector 272px
 						ui.Show(func() bool {
 							open := sh.InspectorOpen.Get()
 							if !open {
