@@ -12,11 +12,12 @@ WHERE provider = 'embedding'
 
 -- 2. Smoothly normalize existing chat models so at most ONE chat model is enabled & default.
 -- Winner priority:
---   0) model explicitly referenced by system_settings['default_chat_model_id']
+--   0) enabled model explicitly referenced by system_settings['default_chat_model_id']
 --   1) currently default & enabled chat model
---   2) currently default chat model
---   3) earliest created enabled chat model
---   4) earliest created chat model
+--   2) earliest created enabled chat model
+--   3) disabled fallback referenced by system_settings['default_chat_model_id']
+--   4) disabled fallback with is_default = true
+--   5) earliest created chat model
 -- Step 2a: Demote all non-winning chat models first to avoid mid-statement unique index collision.
 WITH winner AS (
     SELECT m.id
@@ -24,7 +25,7 @@ WITH winner AS (
     WHERE m.provider <> 'embedding'
     ORDER BY
         CASE
-            WHEN EXISTS (
+            WHEN m.is_enabled = true AND EXISTS (
                 SELECT 1
                 FROM system_settings s
                 WHERE s.key = 'default_chat_model_id'
@@ -32,9 +33,16 @@ WITH winner AS (
                   AND trim(both '"' from s.value_json::text) = m.id::text
             ) THEN 0
             WHEN m.is_default = true AND m.is_enabled = true THEN 1
-            WHEN m.is_default = true THEN 2
-            WHEN m.is_enabled = true THEN 3
-            ELSE 4
+            WHEN m.is_enabled = true THEN 2
+            WHEN EXISTS (
+                SELECT 1
+                FROM system_settings s
+                WHERE s.key = 'default_chat_model_id'
+                  AND jsonb_typeof(s.value_json) = 'string'
+                  AND trim(both '"' from s.value_json::text) = m.id::text
+            ) THEN 3
+            WHEN m.is_default = true THEN 4
+            ELSE 5
         END ASC,
         m.created_at ASC,
         m.id ASC
@@ -55,7 +63,7 @@ WITH winner AS (
     WHERE m.provider <> 'embedding'
     ORDER BY
         CASE
-            WHEN EXISTS (
+            WHEN m.is_enabled = true AND EXISTS (
                 SELECT 1
                 FROM system_settings s
                 WHERE s.key = 'default_chat_model_id'
@@ -63,9 +71,16 @@ WITH winner AS (
                   AND trim(both '"' from s.value_json::text) = m.id::text
             ) THEN 0
             WHEN m.is_default = true AND m.is_enabled = true THEN 1
-            WHEN m.is_default = true THEN 2
-            WHEN m.is_enabled = true THEN 3
-            ELSE 4
+            WHEN m.is_enabled = true THEN 2
+            WHEN EXISTS (
+                SELECT 1
+                FROM system_settings s
+                WHERE s.key = 'default_chat_model_id'
+                  AND jsonb_typeof(s.value_json) = 'string'
+                  AND trim(both '"' from s.value_json::text) = m.id::text
+            ) THEN 3
+            WHEN m.is_default = true THEN 4
+            ELSE 5
         END ASC,
         m.created_at ASC,
         m.id ASC

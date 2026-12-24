@@ -109,6 +109,7 @@ func TestEmbeddedMigration0005SingleActiveModelUSD(t *testing.T) {
 	sql := string(raw)
 	required := []string{
 		"default_chat_model_id",
+		"WHEN m.is_enabled = true AND EXISTS (",
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_models_single_enabled",
 		"WHERE is_enabled = true AND provider <> 'embedding'",
 		"DELETE FROM system_settings",

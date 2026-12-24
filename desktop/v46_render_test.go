@@ -790,3 +790,204 @@ func TestHeadlessV46_AdminUnifiedModelCenterDiscoverLookupActivateAnd409(t *test
 		t.Fatalf("unexpected StaticEffects: %v", se)
 	}
 }
+
+func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
+	slowLookupHit := make(chan struct{}, 1)
+	releaseLookupGate := make(chan struct{})
+	slowSaveHit := make(chan struct{}, 1)
+	releaseSaveGate := make(chan struct{})
+	slowEmbHit := make(chan struct{}, 1)
+	releaseEmbGate := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/models/lookup":
+			select {
+			case slowLookupHit <- struct{}{}:
+			default:
+			}
+			<-releaseLookupGate
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.LookupModelMetadataResponse{
+				Found:  true,
+				Source: "models.dev",
+				Match: &protocol.ModelCatalogLookupMatch{
+					CatalogProvider:   "anthropic",
+					CatalogModelID:    "stale-lookup-id",
+					DisplayName:       "STALE-LOOKUP-OVERWRITE",
+					ContextWindow:     999000,
+					MaxOutputTokens:   99000,
+					PriceInputMicros:  99000000,
+					PriceOutputMicros: 99000000,
+					SupportsTools:     true,
+					SupportsCaching:   true,
+				},
+			}))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/models":
+			select {
+			case slowSaveHit <- struct{}{}:
+			default:
+			}
+			<-releaseSaveGate
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrInternal, "STALE-MODEL-SAVE-ERROR", nil))
+
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/embedding-config":
+			select {
+			case slowEmbHit <- struct{}{}:
+			default:
+			}
+			<-releaseEmbGate
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrInternal, "STALE-EMB-SAVE-ERROR", nil))
+
+		default:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v46_modal_guards.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v46-guards", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-owner", Email: "owner@fairy.test", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.AdminModels.Set([]protocol.AdminModelDTO{
+		{
+			ModelDTO: protocol.ModelDTO{
+				ID: "m-1", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4",
+				DisplayName: "Claude Sonnet 4", ContextWindow: 200000, MaxOutputTokens: 8192,
+				IsDefault: true, IsEnabled: true,
+			},
+		},
+	})
+	app.AdminEmbeddingConfig.Set(&model.AdminEmbeddingConfigDTO{
+		Provider:        string(protocol.ProviderOpenAICompat),
+		ProviderModelID: "text-embedding-3-small",
+		DisplayName:     "OpenAI Embedding 3 Small",
+		Dimensions:      1536,
+		Enabled:         true,
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 920)
+
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Frame()
+
+	// 1. triggerCatalogLookup must discard stale result when user edits modelID without launching a second lookup
+	if err := tt.Click("+ 添加模型"); err != nil {
+		t.Fatalf("click + 添加模型: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("模型 ID"); err != nil {
+		t.Fatalf("focus 模型 ID: %v", err)
+	}
+	tt.Type("stale-lookup-id")
+	if err := tt.Click("查询模型参数"); err != nil {
+		t.Fatalf("click 查询模型参数: %v", err)
+	}
+	select {
+	case <-slowLookupHit:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("lookup request did not reach server")
+	}
+
+	// Edit modelID before the in-flight lookup completes (without triggering a new lookup)
+	if err := tt.Click("模型 ID"); err != nil {
+		t.Fatalf("refocus 模型 ID: %v", err)
+	}
+	tt.Type("-modified")
+	close(releaseLookupGate)
+	for i := 0; i < 8; i++ {
+		tt.Frame()
+		time.Sleep(15 * time.Millisecond)
+	}
+	if tt.HasText("999K") || tt.HasText("STALE-LOOKUP-OVERWRITE") || tt.HasText("$99.00") || tt.HasText("正在查询 models.dev 参数…") {
+		t.Fatalf("stale lookup overwrote modified modelID or left loading stuck! texts=%v", tt.Texts())
+	}
+
+	// 2. Add/Edit modal onSave generation guard: closing & reopening while save is in flight must discard stale error
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存: %v", err)
+	}
+	select {
+	case <-slowSaveHit:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("model save request did not reach server")
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消 during in-flight save: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("+ 添加模型"); err != nil {
+		t.Fatalf("reopen + 添加模型: %v", err)
+	}
+	tt.Frame()
+	close(releaseSaveGate)
+	for i := 0; i < 8; i++ {
+		tt.Frame()
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("添加对话模型") {
+		t.Fatalf("stale model save callback unexpectedly closed reopened modal")
+	}
+	if tt.HasText("STALE-MODEL-SAVE-ERROR") {
+		t.Fatalf("stale model save callback leaked error into reopened modal! texts=%v", tt.Texts())
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("close model modal: %v", err)
+	}
+	tt.Frame()
+
+	// 3. Embedding modal commitEmbeddingSave generation guard: closing & reopening while save is in flight must discard stale error
+	if err := tt.Click("编辑配置…"); err != nil {
+		t.Fatalf("click 编辑配置…: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("保存向量模型配置"); err != nil {
+		t.Fatalf("click 保存向量模型配置: %v", err)
+	}
+	select {
+	case <-slowEmbHit:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("embedding save request did not reach server")
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消 during in-flight embedding save: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("编辑配置…"); err != nil {
+		t.Fatalf("reopen 编辑配置…: %v", err)
+	}
+	tt.Frame()
+	close(releaseEmbGate)
+	for i := 0; i < 8; i++ {
+		tt.Frame()
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("配置全局向量检索模型（Embedding）") {
+		t.Fatalf("stale embedding save callback unexpectedly closed reopened modal")
+	}
+	if tt.HasText("STALE-EMB-SAVE-ERROR") {
+		t.Fatalf("stale embedding save callback leaked error into reopened modal! texts=%v", tt.Texts())
+	}
+}

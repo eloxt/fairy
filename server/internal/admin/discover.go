@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -16,7 +17,6 @@ import (
 
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/httpx"
-	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -67,13 +67,33 @@ func (s *Service) DiscoverModels(ctx context.Context, req protocol.DiscoverModel
 
 	apiKey := ""
 	if rawKey := strings.TrimSpace(req.APIKey); rawKey != "" {
-		apiKey = llm.ResolveAPIKey(rawKey)
+		// Interactive request keys are always used literally; never resolve host env vars.
+		apiKey = rawKey
 	} else if existingModel != nil && strings.TrimSpace(existingModel.APIKeyRef) != "" {
-		plain, decErr := config.DecryptSecret(s.secretKey, strings.TrimSpace(existingModel.APIKeyRef))
-		if decErr != nil {
-			return protocol.DiscoverModelsResponse{}, httpx.NewError(http.StatusInternalServerError, protocol.ErrInternal, "无法解密已保存模型的 API Key")
+		// Enforce same-origin BaseURL check before reusing a saved model's API key.
+		savedBaseURL := ""
+		if existingModel.BaseURL != nil {
+			savedBaseURL = strings.TrimSpace(*existingModel.BaseURL)
 		}
-		apiKey = llm.ResolveAPIKey(plain)
+		if savedBaseURL == "" {
+			savedBaseURL = defaultDiscoverBaseURL(normalizeChatProvider(existingModel.Provider))
+		}
+		savedParsedURL, parseErr := url.Parse(strings.TrimRight(savedBaseURL, "/"))
+		if parseErr != nil || (savedParsedURL.Scheme != "http" && savedParsedURL.Scheme != "https") || savedParsedURL.Host == "" ||
+			normalizeURLOrigin(parsedURL) != normalizeURLOrigin(savedParsedURL) {
+			return protocol.DiscoverModelsResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "修改接口地址后需重新填写 API Key")
+		}
+
+		storedRef := strings.TrimSpace(existingModel.APIKeyRef)
+		if strings.HasPrefix(storedRef, "ENV:") {
+			apiKey = strings.TrimSpace(os.Getenv(strings.TrimPrefix(storedRef, "ENV:")))
+		} else {
+			plain, decErr := config.DecryptSecret(s.secretKey, storedRef)
+			if decErr != nil {
+				return protocol.DiscoverModelsResponse{}, httpx.NewError(http.StatusInternalServerError, protocol.ErrInternal, "无法解密已保存模型的 API Key")
+			}
+			apiKey = strings.TrimSpace(plain)
+		}
 	}
 
 	if apiKey == "" && isOfficialProviderHost(parsedURL.Host) {
@@ -109,9 +129,15 @@ func (s *Service) DiscoverModels(ctx context.Context, req protocol.DiscoverModel
 		}
 	}
 
-	client := s.discoveryHTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: defaultDiscoverTimeout}
+	var client http.Client
+	if s.discoveryHTTPClient != nil {
+		client = *s.discoveryHTTPClient
+	} else {
+		client = http.Client{Timeout: defaultDiscoverTimeout}
+	}
+	// Never follow 3xx redirects automatically so API keys are never forwarded to another host.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 
 	resp, err := client.Do(httpReq)
@@ -136,6 +162,9 @@ func (s *Service) DiscoverModels(ctx context.Context, req protocol.DiscoverModel
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return protocol.DiscoverModelsResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, fmt.Sprintf("API Key 鉴权失败（上游返回 HTTP %d），请检查 API Key 或权限配置", resp.StatusCode))
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return protocol.DiscoverModelsResponse{}, httpx.NewError(http.StatusBadGateway, protocol.ErrInternal, fmt.Sprintf("供应商接口返回重定向（HTTP %d），为保护 API Key 安全已拒绝自动跳转，请填写最终 Base URL 或手动输入模型 ID", resp.StatusCode))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return protocol.DiscoverModelsResponse{}, httpx.NewError(http.StatusBadGateway, protocol.ErrInternal, fmt.Sprintf("供应商接口返回错误（HTTP %d），请检查 Base URL 或手动输入模型 ID", resp.StatusCode))
@@ -174,6 +203,25 @@ func defaultDiscoverBaseURL(provider protocol.ModelProvider) string {
 func isOfficialProviderHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	return h == "api.openai.com" || h == "api.anthropic.com" || h == "generativelanguage.googleapis.com"
+}
+
+func normalizeURLOrigin(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	port := strings.TrimSpace(u.Port())
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]"
+	}
+	return scheme + "://" + host
 }
 
 func buildDiscoverEndpoint(provider protocol.ModelProvider, baseURL string) string {

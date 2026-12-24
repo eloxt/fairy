@@ -345,6 +345,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 					return
 				}
 				lookupLoading.Set(false)
+				if strings.TrimSpace(modelID.Peek()) != id {
+					return
+				}
 				if err != nil {
 					lookupMatched.Set(false)
 					lookupMessage.Set("未匹配到 models.dev 参数，请核对或手动填写（可随时保存）")
@@ -710,6 +713,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 	embSavedNote := ui.NewSignal("")
 	embSaving := ui.NewSignal(false)
 	embSwitchConfirmOpen := ui.NewSignal(false)
+	var embModalGen uint64
 
 	hydrateEmbForm := func(cfg *model.AdminEmbeddingConfigDTO) {
 		if cfg == nil {
@@ -748,6 +752,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			return
 		}
 		if !on {
+			embModalGen++
 			embAPIKey.Set("")
 			embErr.Set("")
 			embSaving.Set(false)
@@ -755,8 +760,10 @@ func renderAdminModelsTab(sh *ShellUI) {
 	})
 
 	openEmbModal := func() {
+		embModalGen++
 		hydrateEmbForm(sh.App.AdminEmbeddingConfig.Peek())
 		embErr.Set("")
+		embSaving.Set(false)
 		embModalOpen.Set(true)
 	}
 
@@ -818,9 +825,13 @@ func renderAdminModelsTab(sh *ShellUI) {
 			Enabled:          embEnabled.Peek(),
 		}
 		embSaving.Set(true)
-		go func() {
-			_, err := sh.App.SaveAdminEmbeddingConfig(context.Background(), req)
+		myEmbGen := embModalGen
+		go func(r model.UpdateAdminEmbeddingConfigRequest, gen uint64) {
+			_, err := sh.App.SaveAdminEmbeddingConfig(context.Background(), r)
 			sh.App.RunOnUI(func() {
+				if !embModalOpen.Peek() || embModalGen != gen {
+					return
+				}
 				embSaving.Set(false)
 				if err != nil {
 					embErr.Set("保存失败：" + formatAdminAPIError(err))
@@ -834,7 +845,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					embSavedNote.Set("向量检索模型配置已保存")
 				}
 			})
-		}()
+		}(req, myEmbGen)
 	}
 
 	// === Main Models Page Layout: 3 Independent Inset Groups (24px spacing, 0 full-width dividers) ===
@@ -1493,6 +1504,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 				modalErr.Set("")
 				modalSaving.Set(true)
+				mySaveGen := modalGen
 				mode := modalMode.Peek()
 				trimmedKey := strings.TrimSpace(apiKey.Peek())
 				trimmedKeyRef := strings.TrimSpace(apiKeyRef.Peek())
@@ -1526,9 +1538,12 @@ func renderAdminModelsTab(sh *ShellUI) {
 						req.IsEnabled = &t
 						req.IsDefault = &t
 					}
-					go func(id string, r protocol.UpdateModelRequest) {
+					go func(id string, r protocol.UpdateModelRequest, gen uint64) {
 						if _, err := sh.App.Client.AdminUpdateModel(context.Background(), id, r); err != nil {
 							sh.App.RunOnUI(func() {
+								if !modalOpen.Peek() || modalGen != gen {
+									return
+								}
 								modalSaving.Set(false)
 								modalErr.Set(formatAdminAPIError(err))
 							})
@@ -1536,10 +1551,13 @@ func renderAdminModelsTab(sh *ShellUI) {
 						}
 						refreshAdminAndUserModels(context.Background(), sh)
 						sh.App.RunOnUI(func() {
+							if !modalOpen.Peek() || modalGen != gen {
+								return
+							}
 							modalSaving.Set(false)
 							modalOpen.Set(false)
 						})
-					}(mid, req)
+					}(mid, req, mySaveGen)
 					return
 				}
 
@@ -1565,9 +1583,12 @@ func renderAdminModelsTab(sh *ShellUI) {
 					IsDefault:             wantActive,
 					IsEnabled:             wantActive,
 				}
-				go func(r protocol.CreateModelRequest) {
+				go func(r protocol.CreateModelRequest, gen uint64) {
 					if _, err := sh.App.Client.AdminCreateModel(context.Background(), r); err != nil {
 						sh.App.RunOnUI(func() {
+							if !modalOpen.Peek() || modalGen != gen {
+								return
+							}
 							modalSaving.Set(false)
 							modalErr.Set(formatAdminAPIError(err))
 						})
@@ -1575,10 +1596,13 @@ func renderAdminModelsTab(sh *ShellUI) {
 					}
 					refreshAdminAndUserModels(context.Background(), sh)
 					sh.App.RunOnUI(func() {
+						if !modalOpen.Peek() || modalGen != gen {
+							return
+						}
 						modalSaving.Set(false)
 						modalOpen.Set(false)
 					})
-				}(req)
+				}(req, mySaveGen)
 			}
 
 			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {

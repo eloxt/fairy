@@ -2,6 +2,7 @@ package modelcatalog
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -243,5 +244,101 @@ func TestLookup_UpstreamDownWithoutCacheReturnsGracefulNotFound(t *testing.T) {
 	res := svc.Lookup(context.Background(), protocol.ProviderAnthropic, "claude-sonnet-4")
 	if res.Found || res.Source != "unavailable" || res.Message == "" {
 		t.Fatalf("expected graceful unavailable response, got %+v", res)
+	}
+}
+
+func TestLookup_SingleflightSurvivesInitiatorContextCancel(t *testing.T) {
+	var hits atomic.Int32
+	upstreamEntered := make(chan struct{}, 1)
+	releaseGate := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		select {
+		case upstreamEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseGate:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(sampleCatalogJSON))
+	}))
+	defer srv.Close()
+
+	svc := New(Options{
+		URL:        srv.URL,
+		HTTPClient: &http.Client{Timeout: 5 * time.Second},
+		TTL:        time.Hour,
+	})
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+
+	type snapResult struct {
+		snap  *catalogSnapshot
+		stale bool
+		err   error
+	}
+	resACh := make(chan snapResult, 1)
+	go func() {
+		snap, stale, err := svc.getSnapshot(ctxA)
+		resACh <- snapResult{snap: snap, stale: stale, err: err}
+	}()
+
+	// Wait until Caller A's singleflight request reaches the upstream server.
+	select {
+	case <-upstreamEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for initiator singleflight fetch")
+	}
+
+	// Launch Caller B concurrently so it joins the same in-flight fetch.
+	resBCh := make(chan snapResult, 1)
+	go func() {
+		snap, stale, err := svc.getSnapshot(context.Background())
+		resBCh <- snapResult{snap: snap, stale: stale, err: err}
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Cancel Caller A while upstream is still blocked.
+	cancelA()
+	select {
+	case resA := <-resACh:
+		if !errors.Is(resA.err, context.Canceled) || resA.snap != nil {
+			t.Fatalf("expected Caller A to return context.Canceled, got snap=%v stale=%v err=%v", resA.snap, resA.stale, resA.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Caller A cancellation")
+	}
+
+	// Release upstream -> Caller B must receive the fresh complete snapshot from the same single request.
+	close(releaseGate)
+	select {
+	case resB := <-resBCh:
+		if resB.err != nil || resB.stale || resB.snap == nil {
+			t.Fatalf("expected Caller B to receive fresh snapshot, got snap=%v stale=%v err=%v", resB.snap, resB.stale, resB.err)
+		}
+		match := matchCatalog(resB.snap, protocol.ProviderAnthropic, "claude-sonnet-4-20250514")
+		if match == nil || match.ContextWindow != 200000 || match.PriceInputMicros != 3_000_000 {
+			t.Fatalf("Caller B snapshot missing expected catalog data: %+v", match)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Caller B result")
+	}
+
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 upstream request, got %d", got)
+	}
+
+	// Subsequent lookup must hit the populated cache without extra upstream requests.
+	cached := svc.Lookup(context.Background(), protocol.ProviderOpenAICompat, "gpt-4o")
+	if !cached.Found || cached.Stale || cached.Match == nil {
+		t.Fatalf("expected fresh cached lookup after singleflight completion, got %+v", cached)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected still 1 upstream request after cached lookup, got %d", got)
 	}
 }
