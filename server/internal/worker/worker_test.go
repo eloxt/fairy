@@ -195,3 +195,106 @@ func TestWorker_TopicCompactAndTTLSweep(t *testing.T) {
 		t.Fatalf("expected expired memory to be marked expired by ttl_sweep, got %s", swept.Status)
 	}
 }
+
+func TestWorker_MemoryExtractAlwaysEnabled_LegacyFalseAndSoftBufferPause(t *testing.T) {
+	extractJSON := `[
+		{
+			"scope": "bot",
+			"action": "create",
+			"content": "User prefers dark mode in terminal",
+			"source_message_id": "msg-legacy-u1",
+			"source_quote": "I always use dark mode in terminal."
+		}
+	]`
+	fp := llm.NewFakeProvider(
+		llm.FakeStreamStep{
+			Chunks: []string{extractJSON},
+			Usage:  llm.TokenUsage{InputTokens: 100, OutputTokens: 40},
+		},
+		llm.FakeStreamStep{
+			Chunks: []string{extractJSON},
+			Usage:  llm.TokenUsage{InputTokens: 100, OutputTokens: 40},
+		},
+	)
+	w, st, memSvc, _ := setupWorkerTest(t, fp)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Legacy bot has AutoMemoryEnabled=false -> extraction MUST still execute per PRD v1.5!
+	legacyBot, err := st.CreateBot(ctx, store.Bot{
+		ID:                "bot-legacy-auto-false",
+		UserID:            "user-1",
+		Name:              "LegacyBot",
+		AutoMemoryEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot legacy: %v", err)
+	}
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID:      "msg-legacy-u1",
+		BotID:   legacyBot.ID,
+		UserID:  "user-1",
+		Role:    protocol.MessageRoleUser,
+		Content: "I always use dark mode in terminal.",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	payload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": legacyBot.ID})
+	_, _ = st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindMemoryExtract,
+		DedupeKey: "memory_extract:user-1:" + legacyBot.ID,
+		Payload:   payload,
+		RunAfter:  now,
+	})
+	processed, err := w.ProcessOne(ctx, now)
+	if err != nil || !processed {
+		t.Fatalf("ProcessOne legacy bot: processed=%v err=%v", processed, err)
+	}
+
+	bID := legacyBot.ID
+	bList, err := memSvc.ListMemories(ctx, "user-1", protocol.MemoryScopeBot, &bID, nil)
+	if err != nil || len(bList.Memories) != 1 {
+		t.Fatalf("expected 1 auto-extracted bot memory even when legacy AutoMemoryEnabled=false, got %+v err=%v", bList.Memories, err)
+	}
+
+	// Now fill BOTH global and bot hot budgets to 100% -> soft-buffer pause redline MUST skip LLM completely!
+	budgetJSON, _ := json.Marshal(protocol.MemoryBudgetConfig{
+		HotMaxTokens:    1000,
+		HotMaxCount:     1,
+		SoftBufferRatio: 0.2,
+	})
+	_, _ = st.SetSetting(ctx, "memory_budget", budgetJSON)
+	_, err = memSvc.UpsertMemory(ctx, memory.UpsertInput{
+		UserID:   "user-1",
+		Scope:    protocol.MemoryScopeGlobal,
+		Content:  "Pinned global memory filling 100% count budget",
+		Source:   protocol.MemorySourceManual,
+		Actor:    protocol.MemoryActorUser,
+		IsPinned: true,
+	})
+	if err != nil {
+		t.Fatalf("seed global full budget: %v", err)
+	}
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID:      "msg-legacy-u2",
+		BotID:   legacyBot.ID,
+		UserID:  "user-1",
+		Role:    protocol.MessageRoleUser,
+		Content: "I also prefer Go 1.24 for backend services.",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	_, _ = st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindMemoryExtract,
+		DedupeKey: "memory_extract:user-1:" + legacyBot.ID,
+		Payload:   payload,
+		RunAfter:  now.Add(time.Second),
+	})
+	processed, err = w.ProcessOne(ctx, now.Add(time.Second))
+	if err != nil || !processed {
+		t.Fatalf("ProcessOne soft buffer pause: processed=%v err=%v", processed, err)
+	}
+
+	entries, _ := st.ListUsageEntries(ctx, store.UsageQueryFilter{CallTypes: []protocol.UsageCallType{protocol.CallTypeMemoryExtract}})
+	if len(entries) != 1 {
+		t.Fatalf("expected soft-buffer pause to skip second LLM extraction call, got %d ledger entries", len(entries))
+	}
+}

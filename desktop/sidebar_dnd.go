@@ -1,0 +1,1047 @@
+package main
+
+import (
+	"context"
+	"math"
+	"strings"
+	"sync"
+	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+const (
+	sidebarDragDeadzonePx       float32 = 5
+	sidebarDragAutoScrollZonePx float32 = 32
+	sidebarDragAutoScrollTick           = 16 * time.Millisecond
+	sidebarDragAutoScrollMaxPx  float32 = 12
+	sectionHoverExpandDelay             = 450 * time.Millisecond
+	pinnedGridThreeColMinW      float32 = 224
+	pinnedGridLargeIconMinW     float32 = 280
+)
+
+// pinnedGridLayout computes the V4.5 adaptive pinned grid column count (2 or 3)
+// and icon size (46px in 2-col, 40px in 3-col, 44px in wide 3-col >=280px).
+func pinnedGridLayout(sidebarWidth float32, pinnedCount int) (cols int, iconSize float32) {
+	if sidebarWidth < pinnedGridThreeColMinW || pinnedCount <= 2 {
+		return 2, 46
+	}
+	if sidebarWidth >= pinnedGridLargeIconMinW {
+		return 3, 44
+	}
+	return 3, 40
+}
+
+type sidebarSectionBucket struct {
+	Section protocol.BotSectionDTO
+	BotIDs  []string
+}
+
+type sidebarLayoutData struct {
+	Searching      bool
+	PinnedIDs      []string
+	Sections       []sidebarSectionBucket
+	UngroupedIDs   []string
+	SearchMatchIDs []string
+	BotByID        map[string]protocol.BotDTO
+	SectionNameByID map[string]string
+}
+
+// buildSidebarLayout partitions bots into pinned grid, ordered custom sections, and ungrouped list.
+// When query is non-empty, search results are flattened across all zones (ignoring collapse state).
+func buildSidebarLayout(bots []protocol.BotDTO, sections []protocol.BotSectionDTO, query string) sidebarLayoutData {
+	q := strings.ToLower(strings.TrimSpace(query))
+	data := sidebarLayoutData{
+		Searching:       q != "",
+		BotByID:         make(map[string]protocol.BotDTO, len(bots)),
+		SectionNameByID: make(map[string]string, len(sections)),
+	}
+	secIndex := make(map[string]int, len(sections))
+	for i, sec := range sections {
+		data.SectionNameByID[sec.ID] = sec.Name
+		secIndex[sec.ID] = i
+		data.Sections = append(data.Sections, sidebarSectionBucket{Section: sec})
+	}
+
+	for _, b := range bots {
+		data.BotByID[b.ID] = b
+		if q != "" {
+			hay := strings.ToLower(b.Name + " " + b.LastMessagePreview)
+			if strings.Contains(hay, q) {
+				data.SearchMatchIDs = append(data.SearchMatchIDs, b.ID)
+			}
+			continue
+		}
+		if b.IsPinned {
+			data.PinnedIDs = append(data.PinnedIDs, b.ID)
+			continue
+		}
+		if b.SectionID != nil {
+			if idx, ok := secIndex[*b.SectionID]; ok {
+				data.Sections[idx].BotIDs = append(data.Sections[idx].BotIDs, b.ID)
+				continue
+			}
+		}
+		data.UngroupedIDs = append(data.UngroupedIDs, b.ID)
+	}
+	return data
+}
+
+type compactRailEntry struct {
+	Key          string
+	BotID        string
+	SectionName  string
+	IsDivider    bool
+	DividerWidth float32 // 36px after pinned, 30px between sections/ungrouped
+}
+
+// buildCompactRailEntries builds the 88px icon-only rail order:
+// Pinned bots -> 36px hairline -> non-empty sections (30px hairlines) -> ungrouped bots.
+// Empty sections never emit redundant hairlines.
+func buildCompactRailEntries(bots []protocol.BotDTO, sections []protocol.BotSectionDTO) []compactRailEntry {
+	layout := buildSidebarLayout(bots, sections, "")
+	var out []compactRailEntry
+
+	if len(layout.PinnedIDs) > 0 {
+		for _, id := range layout.PinnedIDs {
+			secName := ""
+			if b, ok := layout.BotByID[id]; ok && b.SectionID != nil {
+				secName = layout.SectionNameByID[*b.SectionID]
+			}
+			out = append(out, compactRailEntry{
+				Key:         "bot:" + id,
+				BotID:       id,
+				SectionName: secName,
+			})
+		}
+	}
+
+	type nonEmptyGroup struct {
+		key         string
+		sectionName string
+		botIDs      []string
+	}
+	var lowerGroups []nonEmptyGroup
+	for _, bucket := range layout.Sections {
+		if len(bucket.BotIDs) == 0 {
+			continue
+		}
+		lowerGroups = append(lowerGroups, nonEmptyGroup{
+			key:         "sec:" + bucket.Section.ID,
+			sectionName: bucket.Section.Name,
+			botIDs:      bucket.BotIDs,
+		})
+	}
+	if len(layout.UngroupedIDs) > 0 {
+		lowerGroups = append(lowerGroups, nonEmptyGroup{
+			key:    "ungrouped",
+			botIDs: layout.UngroupedIDs,
+		})
+	}
+
+	if len(layout.PinnedIDs) > 0 && len(lowerGroups) > 0 {
+		out = append(out, compactRailEntry{
+			Key:          "div:pinned",
+			IsDivider:    true,
+			DividerWidth: 36,
+		})
+	}
+
+	for idx, grp := range lowerGroups {
+		if idx > 0 {
+			out = append(out, compactRailEntry{
+				Key:          "div:" + grp.key,
+				IsDivider:    true,
+				DividerWidth: 30,
+			})
+		}
+		for _, id := range grp.botIDs {
+			out = append(out, compactRailEntry{
+				Key:         "bot:" + id,
+				BotID:       id,
+				SectionName: grp.sectionName,
+			})
+		}
+	}
+	return out
+}
+
+type sidebarDropZoneKind uint8
+
+const (
+	dropZoneNone sidebarDropZoneKind = iota
+	dropZoneEmptyPin
+	dropZonePinned
+	dropZoneSection
+	dropZoneUngrouped
+)
+
+type sidebarDropTarget struct {
+	Kind        sidebarDropZoneKind
+	SectionID   string // for dropZoneSection
+	TargetIndex int    // insertion index inside target zone
+	AnchorBotID string // bot whose edge displays insertion hairline (if any)
+	InsertAfter bool   // true = right/bottom edge of AnchorBotID, false = left/top edge
+}
+
+type sidebarDragState struct {
+	Active    bool
+	BotID     string
+	BotName   string
+	BotIcon   string
+	BotColor  string
+	WasPinned bool
+	PointerX  float32
+	PointerY  float32
+	Target    sidebarDropTarget
+}
+
+type sidebarDragTracker struct {
+	mu           sync.Mutex
+	sidebarEl    ui.Element
+	scrollEl     ui.Element
+	scrollState  *ui.ScrollState
+	emptyPinEl   ui.Element
+	ungroupedEl  ui.Element
+	pinnedEls    map[string]ui.Element // botID -> tile element
+	rowEls       map[string]ui.Element // botID -> list row element
+	sectionHdrEl map[string]ui.Element // sectionID -> header element
+	sectionBoxEl map[string]ui.Element // sectionID -> section container element
+
+	cancelGen        uint64
+	hoverSecID       string
+	hoverCancel      func()
+	autoScrollDir    float32
+	autoScrollCancel func()
+
+	// SuppressClickBotID prevents the mouseup click from selecting a bot when a drag just completed.
+	SuppressClickBotID string
+	SuppressClickUntil time.Time
+
+	State *ui.Signal[sidebarDragState]
+}
+
+func newSidebarDragTracker() *sidebarDragTracker {
+	return &sidebarDragTracker{
+		pinnedEls:    make(map[string]ui.Element),
+		rowEls:       make(map[string]ui.Element),
+		sectionHdrEl: make(map[string]ui.Element),
+		sectionBoxEl: make(map[string]ui.Element),
+		State:        ui.NewSignal(sidebarDragState{}),
+	}
+}
+
+func (d *sidebarDragTracker) setSidebarEl(el ui.Element) {
+	d.mu.Lock()
+	d.sidebarEl = el
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) setScrollContainer(el ui.Element, st *ui.ScrollState) {
+	d.mu.Lock()
+	d.scrollEl = el
+	d.scrollState = st
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) currentCancelGen() uint64 {
+	d.mu.Lock()
+	g := d.cancelGen
+	d.mu.Unlock()
+	return g
+}
+
+func (d *sidebarDragTracker) stopAutoScroll() {
+	d.mu.Lock()
+	cancel := d.autoScrollCancel
+	d.autoScrollCancel = nil
+	d.autoScrollDir = 0
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (d *sidebarDragTracker) updateAutoScroll(ctx *ui.Context, py float32) {
+	d.mu.Lock()
+	el := d.scrollEl
+	st := d.scrollState
+	d.mu.Unlock()
+	if !el.Valid() || st == nil || ctx == nil {
+		d.stopAutoScroll()
+		return
+	}
+	r := el.Bounds()
+	if r.H <= 0 {
+		d.stopAutoScroll()
+		return
+	}
+	var step float32
+	if py < r.Y+sidebarDragAutoScrollZonePx && py >= r.Y-24 {
+		ratio := (r.Y + sidebarDragAutoScrollZonePx - py) / sidebarDragAutoScrollZonePx
+		if ratio < 0.25 {
+			ratio = 0.25
+		}
+		if ratio > 1 {
+			ratio = 1
+		}
+		step = -ratio * sidebarDragAutoScrollMaxPx
+	} else if py > r.Y+r.H-sidebarDragAutoScrollZonePx && py <= r.Y+r.H+24 {
+		ratio := (py - (r.Y + r.H - sidebarDragAutoScrollZonePx)) / sidebarDragAutoScrollZonePx
+		if ratio < 0.25 {
+			ratio = 0.25
+		}
+		if ratio > 1 {
+			ratio = 1
+		}
+		step = ratio * sidebarDragAutoScrollMaxPx
+	}
+	if step == 0 {
+		d.stopAutoScroll()
+		return
+	}
+
+	d.mu.Lock()
+	d.autoScrollDir = step
+	needStart := d.autoScrollCancel == nil
+	d.mu.Unlock()
+	if !needStart {
+		return
+	}
+
+	var schedule func()
+	schedule = func() {
+		cancel := ctx.After(sidebarDragAutoScrollTick, func() {
+			if !d.State.Peek().Active {
+				d.stopAutoScroll()
+				return
+			}
+			d.mu.Lock()
+			dir := d.autoScrollDir
+			scrollSt := d.scrollState
+			d.autoScrollCancel = nil
+			d.mu.Unlock()
+			if dir == 0 || scrollSt == nil {
+				return
+			}
+			curY := scrollSt.Y()
+			maxY := scrollSt.MaxY()
+			nextY := curY + dir
+			if nextY < 0 {
+				nextY = 0
+			}
+			if nextY > maxY {
+				nextY = maxY
+			}
+			if nextY != curY {
+				scrollSt.ScrollTo(0, nextY)
+			}
+			d.mu.Lock()
+			stillRunning := d.autoScrollDir != 0 && d.State.Peek().Active
+			d.mu.Unlock()
+			if stillRunning {
+				schedule()
+			}
+		})
+		d.mu.Lock()
+		if d.autoScrollDir != 0 && d.State.Peek().Active {
+			d.autoScrollCancel = cancel
+		} else if cancel != nil {
+			cancel()
+		}
+		d.mu.Unlock()
+	}
+	schedule()
+}
+
+func (d *sidebarDragTracker) setEmptyPinEl(el ui.Element) {
+	d.mu.Lock()
+	d.emptyPinEl = el
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) setUngroupedEl(el ui.Element) {
+	d.mu.Lock()
+	d.ungroupedEl = el
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) registerPinnedEl(botID string, el ui.Element) {
+	d.mu.Lock()
+	d.pinnedEls[botID] = el
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) unregisterPinnedEl(botID string) {
+	d.mu.Lock()
+	delete(d.pinnedEls, botID)
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) registerRowEl(botID string, el ui.Element) {
+	d.mu.Lock()
+	d.rowEls[botID] = el
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) unregisterRowEl(botID string) {
+	d.mu.Lock()
+	delete(d.rowEls, botID)
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) registerSectionHeaderEl(secID string, el ui.Element) {
+	d.mu.Lock()
+	d.sectionHdrEl[secID] = el
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) unregisterSectionHeaderEl(secID string) {
+	d.mu.Lock()
+	delete(d.sectionHdrEl, secID)
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) registerSectionBoxEl(secID string, el ui.Element) {
+	d.mu.Lock()
+	d.sectionBoxEl[secID] = el
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) unregisterSectionBoxEl(secID string) {
+	d.mu.Lock()
+	delete(d.sectionBoxEl, secID)
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) cancelHoverExpand() {
+	d.mu.Lock()
+	cancel := d.hoverCancel
+	d.hoverCancel = nil
+	d.hoverSecID = ""
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (d *sidebarDragTracker) cancelDrag() {
+	d.mu.Lock()
+	d.cancelGen++
+	d.mu.Unlock()
+	d.stopAutoScroll()
+	d.cancelHoverExpand()
+	if d.State.Peek().Active {
+		d.State.Set(sidebarDragState{})
+	}
+}
+
+func (d *sidebarDragTracker) markJustDragged(botID string) {
+	d.mu.Lock()
+	d.SuppressClickBotID = botID
+	d.SuppressClickUntil = time.Now().Add(250 * time.Millisecond)
+	d.mu.Unlock()
+}
+
+func (d *sidebarDragTracker) consumeSuppressedClick(botID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.SuppressClickBotID == botID && time.Now().Before(d.SuppressClickUntil) {
+		d.SuppressClickBotID = ""
+		return true
+	}
+	return false
+}
+
+func pointInRect(x, y float32, r ui.Rect) bool {
+	return r.W > 0 && r.H > 0 && x >= r.X && x <= r.X+r.W && y >= r.Y && y <= r.Y+r.H
+}
+
+func (d *sidebarDragTracker) scheduleCollapsedSectionHover(ctx *ui.Context, sh *ShellUI, secID string) {
+	if secID == "" || !sh.App.IsSectionCollapsed(secID) {
+		d.cancelHoverExpand()
+		return
+	}
+	d.mu.Lock()
+	if d.hoverSecID == secID {
+		d.mu.Unlock()
+		return
+	}
+	prevCancel := d.hoverCancel
+	d.hoverSecID = secID
+	d.hoverCancel = nil
+	d.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if ctx == nil {
+		return
+	}
+	cancel := ctx.After(sectionHoverExpandDelay, func() {
+		if !d.State.Peek().Active {
+			return
+		}
+		_ = sh.App.SetSectionCollapsed(secID, false)
+	})
+	d.mu.Lock()
+	if d.hoverSecID == secID {
+		d.hoverCancel = cancel
+	} else if cancel != nil {
+		cancel()
+	}
+	d.mu.Unlock()
+}
+
+// hitTest computes the drop target for window coordinates (px, py) given current sidebar layout.
+func (d *sidebarDragTracker) hitTest(ctx *ui.Context, sh *ShellUI, px, py float32, draggedID string, compact bool) sidebarDropTarget {
+	d.mu.Lock()
+	sbEl := d.sidebarEl
+	emptyEl := d.emptyPinEl
+	ungroupEl := d.ungroupedEl
+	pinnedCopy := make(map[string]ui.Element, len(d.pinnedEls))
+	for k, v := range d.pinnedEls {
+		pinnedCopy[k] = v
+	}
+	rowCopy := make(map[string]ui.Element, len(d.rowEls))
+	for k, v := range d.rowEls {
+		rowCopy[k] = v
+	}
+	hdrCopy := make(map[string]ui.Element, len(d.sectionHdrEl))
+	for k, v := range d.sectionHdrEl {
+		hdrCopy[k] = v
+	}
+	boxCopy := make(map[string]ui.Element, len(d.sectionBoxEl))
+	for k, v := range d.sectionBoxEl {
+		boxCopy[k] = v
+	}
+	d.mu.Unlock()
+
+	// Outside sidebar bounds -> cancel/no drop target.
+	if sbEl.Valid() {
+		if sbRect := sbEl.Bounds(); sbRect.W > 0 && !pointInRect(px, py, sbRect) {
+			d.cancelHoverExpand()
+			return sidebarDropTarget{Kind: dropZoneNone}
+		}
+	}
+
+	bots := sh.App.Bots.Peek()
+	sections := sh.App.BotSections.Peek()
+	layout := buildSidebarLayout(bots, sections, "")
+
+	// 1. Empty Pin Dropzone (when 0 pinned bots exist)
+	if len(layout.PinnedIDs) == 0 && emptyEl.Valid() {
+		if r := emptyEl.Bounds(); pointInRect(px, py, r) {
+			d.cancelHoverExpand()
+			return sidebarDropTarget{Kind: dropZoneEmptyPin, TargetIndex: 0}
+		}
+	}
+
+	// 2. Pinned zone hit-testing (grid tiles in expanded mode, or top rows in compact rail)
+	if len(layout.PinnedIDs) > 0 {
+		var minX, minY, maxX, maxY float32
+		hasPinnedRect := false
+		for _, id := range layout.PinnedIDs {
+			el := pinnedCopy[id]
+			if compact {
+				el = rowCopy[id]
+			}
+			if !el.Valid() {
+				continue
+			}
+			r := el.Bounds()
+			if r.W <= 0 || r.H <= 0 {
+				continue
+			}
+			if !hasPinnedRect {
+				minX, minY, maxX, maxY = r.X, r.Y, r.X+r.W, r.Y+r.H
+				hasPinnedRect = true
+			} else {
+				if r.X < minX {
+					minX = r.X
+				}
+				if r.Y < minY {
+					minY = r.Y
+				}
+				if r.X+r.W > maxX {
+					maxX = r.X + r.W
+				}
+				if r.Y+r.H > maxY {
+					maxY = r.Y + r.H
+				}
+			}
+		}
+		if hasPinnedRect && py >= minY-6 && py <= maxY+6 {
+			d.cancelHoverExpand()
+			// Find nearest pinned tile
+			bestIdx := len(layout.PinnedIDs)
+			bestAnchor := ""
+			bestAfter := false
+			bestDist := float32(math.MaxFloat32)
+			for i, id := range layout.PinnedIDs {
+				el := pinnedCopy[id]
+				if compact {
+					el = rowCopy[id]
+				}
+				if !el.Valid() {
+					continue
+				}
+				r := el.Bounds()
+				cx := r.X + r.W/2
+				cy := r.Y + r.H/2
+				dx := px - cx
+				dy := py - cy
+				dist := dx*dx + dy*dy
+				if dist < bestDist {
+					bestDist = dist
+					bestAnchor = id
+					if compact {
+						bestAfter = py >= cy
+					} else {
+						bestAfter = px >= cx
+					}
+					if bestAfter {
+						bestIdx = i + 1
+					} else {
+						bestIdx = i
+					}
+				}
+			}
+			// Adjust index if dragging within pinned zone from an earlier slot
+			adjIdx := adjustIndexForSameZone(layout.PinnedIDs, draggedID, bestIdx)
+			return sidebarDropTarget{
+				Kind:        dropZonePinned,
+				TargetIndex: adjIdx,
+				AnchorBotID: bestAnchor,
+				InsertAfter: bestAfter,
+			}
+		}
+	}
+
+	// 3. Custom Section hit-testing (expanded mode headers & containers; compact mode rows)
+	for _, bucket := range layout.Sections {
+		secID := bucket.Section.ID
+		if !compact {
+			if hdr, ok := hdrCopy[secID]; ok && hdr.Valid() {
+				if pointInRect(px, py, hdr.Bounds()) {
+					d.scheduleCollapsedSectionHover(ctx, sh, secID)
+					return sidebarDropTarget{
+						Kind:        dropZoneSection,
+						SectionID:   secID,
+						TargetIndex: 0,
+					}
+				}
+			}
+			if box, ok := boxCopy[secID]; ok && box.Valid() {
+				if pointInRect(px, py, box.Bounds()) {
+					d.cancelHoverExpand()
+					idx, anchor, after := hitTestVerticalRows(bucket.BotIDs, rowCopy, py)
+					return sidebarDropTarget{
+						Kind:        dropZoneSection,
+						SectionID:   secID,
+						TargetIndex: adjustIndexForSameZone(bucket.BotIDs, draggedID, idx),
+						AnchorBotID: anchor,
+						InsertAfter: after,
+					}
+				}
+			}
+		} else {
+			for i, id := range bucket.BotIDs {
+				if el, ok := rowCopy[id]; ok && el.Valid() {
+					r := el.Bounds()
+					if py >= r.Y-4 && py <= r.Y+r.H+4 {
+						d.cancelHoverExpand()
+						after := py >= r.Y+r.H/2
+						idx := i
+						if after {
+							idx = i + 1
+						}
+						return sidebarDropTarget{
+							Kind:        dropZoneSection,
+							SectionID:   secID,
+							TargetIndex: adjustIndexForSameZone(bucket.BotIDs, draggedID, idx),
+							AnchorBotID: id,
+							InsertAfter: after,
+						}
+					}
+				}
+			}
+		}
+	}
+
+	d.cancelHoverExpand()
+
+	// 4. Ungrouped zone hit-testing
+	if !compact && ungroupEl.Valid() {
+		r := ungroupEl.Bounds()
+		if pointInRect(px, py, r) || py >= r.Y {
+			idx, anchor, after := hitTestVerticalRows(layout.UngroupedIDs, rowCopy, py)
+			return sidebarDropTarget{
+				Kind:        dropZoneUngrouped,
+				TargetIndex: adjustIndexForSameZone(layout.UngroupedIDs, draggedID, idx),
+				AnchorBotID: anchor,
+				InsertAfter: after,
+			}
+		}
+	}
+	for i, id := range layout.UngroupedIDs {
+		if el, ok := rowCopy[id]; ok && el.Valid() {
+			r := el.Bounds()
+			if py >= r.Y-4 && py <= r.Y+r.H+4 {
+				after := py >= r.Y+r.H/2
+				idx := i
+				if after {
+					idx = i + 1
+				}
+				return sidebarDropTarget{
+					Kind:        dropZoneUngrouped,
+					TargetIndex: adjustIndexForSameZone(layout.UngroupedIDs, draggedID, idx),
+					AnchorBotID: id,
+					InsertAfter: after,
+				}
+			}
+		}
+	}
+
+	// Fallback inside sidebar below all items -> append to ungrouped
+	if len(layout.UngroupedIDs) > 0 || len(layout.Sections) == 0 {
+		return sidebarDropTarget{
+			Kind:        dropZoneUngrouped,
+			TargetIndex: len(layout.UngroupedIDs),
+		}
+	}
+	return sidebarDropTarget{Kind: dropZoneUngrouped, TargetIndex: 0}
+}
+
+func hitTestVerticalRows(botIDs []string, rowEls map[string]ui.Element, py float32) (idx int, anchorID string, insertAfter bool) {
+	if len(botIDs) == 0 {
+		return 0, "", false
+	}
+	for i, id := range botIDs {
+		el, ok := rowEls[id]
+		if !ok || !el.Valid() {
+			continue
+		}
+		r := el.Bounds()
+		if r.H <= 0 {
+			continue
+		}
+		midY := r.Y + r.H/2
+		if py < midY {
+			return i, id, false
+		}
+		anchorID = id
+		insertAfter = true
+		idx = i + 1
+	}
+	return idx, anchorID, insertAfter
+}
+
+func adjustIndexForSameZone(zoneIDs []string, draggedID string, rawIdx int) int {
+	curIdx := -1
+	for i, id := range zoneIDs {
+		if id == draggedID {
+			curIdx = i
+			break
+		}
+	}
+	if curIdx >= 0 && curIdx < rawIdx {
+		rawIdx--
+	}
+	if rawIdx < 0 {
+		rawIdx = 0
+	}
+	return rawIdx
+}
+
+func isSamePositionDrop(zoneIDs []string, botID string, targetIdx int) bool {
+	if len(zoneIDs) == 0 {
+		return false
+	}
+	curIdx := -1
+	for i, id := range zoneIDs {
+		if id == botID {
+			curIdx = i
+			break
+		}
+	}
+	if curIdx < 0 {
+		return false
+	}
+	clamped := targetIdx
+	if clamped < 0 {
+		clamped = 0
+	}
+	if clamped >= len(zoneIDs) {
+		clamped = len(zoneIDs) - 1
+	}
+	return clamped == curIdx
+}
+
+// resolveSidebarDropRequest translates a drop target into an atomic OrganizeBotRequest.
+// Returns (_, false) if the drop is a no-op (dropping back into the exact same zone & position)
+// or canceled so zero redundant HTTP organize calls or SSE broadcasts are emitted.
+func resolveSidebarDropRequest(dragged protocol.BotDTO, target sidebarDropTarget, layout sidebarLayoutData) (protocol.OrganizeBotRequest, bool) {
+	idx := target.TargetIndex
+	if idx < 0 {
+		idx = 0
+	}
+	switch target.Kind {
+	case dropZoneEmptyPin, dropZonePinned:
+		if dragged.IsPinned && isSamePositionDrop(layout.PinnedIDs, dragged.ID, idx) {
+			return protocol.OrganizeBotRequest{}, false
+		}
+		pinTrue := true
+		// Pinning strictly preserves SectionID (do not pass SectionID / ClearSection).
+		return protocol.OrganizeBotRequest{
+			IsPinned:    &pinTrue,
+			TargetIndex: &idx,
+		}, true
+	case dropZoneSection:
+		if target.SectionID == "" {
+			return protocol.OrganizeBotRequest{}, false
+		}
+		if !dragged.IsPinned && dragged.SectionID != nil && *dragged.SectionID == target.SectionID {
+			for _, bucket := range layout.Sections {
+				if bucket.Section.ID == target.SectionID {
+					if isSamePositionDrop(bucket.BotIDs, dragged.ID, idx) {
+						return protocol.OrganizeBotRequest{}, false
+					}
+					break
+				}
+			}
+		}
+		pinFalse := false
+		secID := target.SectionID
+		return protocol.OrganizeBotRequest{
+			IsPinned:    &pinFalse,
+			SectionID:   &secID,
+			TargetIndex: &idx,
+		}, true
+	case dropZoneUngrouped:
+		if !dragged.IsPinned && dragged.SectionID == nil && isSamePositionDrop(layout.UngroupedIDs, dragged.ID, idx) {
+			return protocol.OrganizeBotRequest{}, false
+		}
+		pinFalse := false
+		clearSec := true
+		return protocol.OrganizeBotRequest{
+			IsPinned:     &pinFalse,
+			ClearSection: &clearSec,
+			TargetIndex:  &idx,
+		}, true
+	default:
+		return protocol.OrganizeBotRequest{}, false
+	}
+}
+
+func attachSidebarDragPointer(
+	el ui.Element,
+	sh *ShellUI,
+	dnd *sidebarDragTracker,
+	botID string,
+	getMeta func() sidebarBotRowMeta,
+	compactMemo *ui.Memo[bool],
+) {
+	ctx := ui.Current()
+	var pressed bool
+	var dragging bool
+	var startGen uint64
+	var startX, startY float32
+
+	ui.OnCleanup(func() {
+		if dragging {
+			dragging = false
+			if ctx != nil {
+				ctx.Post(func() { dnd.cancelDrag() })
+			} else {
+				dnd.cancelDrag()
+			}
+		}
+	})
+
+	el.OnPointer(func(ev ui.PointerEvent) {
+		// Disable drag while search filter is active or offline (and cleanly cancel any in-progress drag).
+		if strings.TrimSpace(sh.App.BotSearchQuery.Peek()) != "" || sh.App.OfflineMode.Peek() {
+			if pressed || dragging {
+				pressed = false
+				dragging = false
+				dnd.cancelDrag()
+			}
+			return
+		}
+		switch ev.Kind {
+		case ui.PointerPress:
+			if ev.Button != 0 {
+				return
+			}
+			pressed = true
+			dragging = false
+			startGen = dnd.currentCancelGen()
+			startX = ev.Window.X
+			startY = ev.Window.Y
+		case ui.PointerMove:
+			if !pressed {
+				return
+			}
+			// P1-1: If drag was canceled (e.g. via Escape), permanently invalidate this gesture until next Press.
+			if dnd.currentCancelGen() != startGen {
+				pressed = false
+				dragging = false
+				return
+			}
+			dx := ev.Window.X - startX
+			dy := ev.Window.Y - startY
+			if !dragging {
+				if dx*dx+dy*dy < sidebarDragDeadzonePx*sidebarDragDeadzonePx {
+					return
+				}
+				dragging = true
+			}
+			meta := getMeta()
+			target := dnd.hitTest(ctx, sh, ev.Window.X, ev.Window.Y, botID, compactMemo.Peek())
+			dnd.State.Set(sidebarDragState{
+				Active:    true,
+				BotID:     botID,
+				BotName:   meta.Name,
+				BotIcon:   meta.AvatarIcon,
+				BotColor:  meta.AvatarColor,
+				WasPinned: meta.IsPinned,
+				PointerX:  ev.Window.X,
+				PointerY:  ev.Window.Y,
+				Target:    target,
+			})
+			dnd.updateAutoScroll(ctx, ev.Window.Y)
+		case ui.PointerRelease:
+			wasPressed := pressed
+			wasDragging := dragging
+			pressed = false
+			dragging = false
+			if !wasPressed || !wasDragging || dnd.currentCancelGen() != startGen {
+				return
+			}
+			st := dnd.State.Peek()
+			dnd.cancelDrag()
+			dnd.markJustDragged(botID)
+			if !st.Active || st.BotID != botID {
+				return
+			}
+			bot := sh.App.BotByID(botID)
+			if bot == nil {
+				return
+			}
+			layout := buildSidebarLayout(sh.App.Bots.Peek(), sh.App.BotSections.Peek(), "")
+			req, ok := resolveSidebarDropRequest(*bot, st.Target, layout)
+			if !ok {
+				return
+			}
+			_, _ = sh.App.EnqueueOrganizeBot(context.Background(), botID, req, nil)
+		case ui.PointerCancel:
+			pressed = false
+			if dragging {
+				dragging = false
+				dnd.cancelDrag()
+			}
+		}
+	})
+}
+
+// renderSidebarDragGhost renders the subtle floating preview following the pointer while dragging.
+// Strictly NO black badges or opaque dark pills (V4.5 anti-noise rule).
+func renderSidebarDragGhost(dnd *sidebarDragTracker) {
+	ui.Show(func() bool { return dnd.State.Get().Active }, func() {
+		ui.Box().Style(
+			s.Position(s.Absolute),
+			s.ZIndex(60),
+			s.Opacity(0.92),
+			s.Scale(0.98),
+			s.Radius(12),
+			s.Padding(6, 12, 6, 8),
+			s.Background(elevatedSurfaceColor()),
+			s.BorderWidth(1),
+			s.BorderColor(elevatedBorderColor()),
+			s.Shadow(s.BoxShadow{
+				Y:     8,
+				Blur:  22,
+				Color: s.LightDark(s.RGBA(0, 0, 0, 0.12), s.RGBA(0, 0, 0, 0.42)),
+			}),
+			s.Dynamic(func() s.Attr {
+				st := dnd.State.Get()
+				left := st.PointerX + 10
+				top := st.PointerY - 18
+				if left < 6 {
+					left = 6
+				}
+				if top < 6 {
+					top = 6
+				}
+				return s.Of(s.Left(left), s.Top(top))
+			}),
+		).PassThrough(true).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				renderBotAvatarDynamic(
+					func() string { return dnd.State.Get().BotIcon },
+					func() string { return dnd.State.Get().BotColor },
+					22,
+					20,
+				)
+				ui.Text(func() string { return dnd.State.Get().BotName }).Style(
+					s.FontSize(12.5),
+					s.FontWeight(s.Medium),
+					s.TextColor(s.Palette.Text),
+					s.SingleLine(true),
+					s.MaxWidth(150),
+				)
+			})
+		})
+	})
+}
+
+// renderHorizontalDropLine draws the V4.5 2px horizontal blue insertion hairline with a 5px left dot.
+func renderHorizontalDropLine(topEdge bool) {
+	edgeAttr := s.Bottom(-1)
+	if topEdge {
+		edgeAttr = s.Top(-1)
+	}
+	ui.Row().Style(
+		s.Position(s.Absolute),
+		edgeAttr,
+		s.Left(12),
+		s.Right(12),
+		s.Height(5),
+		s.Align(s.Center),
+		s.ZIndex(30),
+	).PassThrough(true).Children(func() {
+		ui.Box().Style(
+			s.Size(5),
+			s.Radius(999),
+			s.Background(dragAccentBlueColor()),
+			s.NoShrink(true),
+		)
+		ui.Box().Style(
+			s.Grow(1),
+			s.Height(2),
+			s.Radius(99),
+			s.Background(dragAccentBlueColor()),
+		)
+	})
+}
+
+// renderVerticalDropLine draws the V4.5 2px vertical rounded blue insertion hairline on a pinned grid tile edge.
+func renderVerticalDropLine(rightEdge bool) {
+	edgeAttr := s.Left(-3)
+	if rightEdge {
+		edgeAttr = s.Right(-3)
+	}
+	ui.Box().Style(
+		s.Position(s.Absolute),
+		edgeAttr,
+		s.Top(4),
+		s.Bottom(4),
+		s.Width(2),
+		s.Radius(99),
+		s.Background(dragAccentBlueColor()),
+		s.ZIndex(30),
+	).PassThrough(true)
+}

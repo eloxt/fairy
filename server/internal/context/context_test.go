@@ -581,3 +581,76 @@ func TestAssembler_TopicSwitchImmediateFallbackSummary(t *testing.T) {
 		t.Fatalf("expected non-nil RecallMeta on topic switch")
 	}
 }
+
+func TestSystemPrefix_IgnoresLegacyBotSystemPromptAndBio(t *testing.T) {
+	_, memSvc, asm, _, model := setupContextEnv(t, nil)
+	ctx := stdctx.Background()
+	now := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+
+	legacyBot := store.Bot{
+		ID:           "bot-legacy-prompt",
+		UserID:       "user-1",
+		Name:         "Writing Helper",
+		Bio:          "SECRET_LEGACY_BIO_SHOULD_NOT_APPEAR",
+		SystemPrompt: "SECRET_LEGACY_SYSTEM_PROMPT_SHOULD_NOT_APPEAR",
+	}
+
+	_, err := memSvc.UpsertMemory(ctx, memory.UpsertInput{
+		UserID:  "user-1",
+		Scope:   protocol.MemoryScopeGlobal,
+		Content: "User writes technical RFCs in Chinese",
+		Source:  protocol.MemorySourceManual,
+		Actor:   protocol.MemoryActorUser,
+	})
+	if err != nil {
+		t.Fatalf("upsert global: %v", err)
+	}
+
+	out1, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1",
+		Bot:    legacyBot,
+		Model:  model,
+		UserMessage: store.Message{
+			ID:      "u-leg-1",
+			BotID:   legacyBot.ID,
+			UserID:  "user-1",
+			Seq:     1,
+			Role:    protocol.MessageRoleUser,
+			Content: "Help me draft an outline",
+		},
+		Now: now,
+	})
+	if err != nil {
+		t.Fatalf("Assemble 1: %v", err)
+	}
+	out2, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1",
+		Bot:    legacyBot,
+		Model:  model,
+		UserMessage: store.Message{
+			ID:      "u-leg-2",
+			BotID:   legacyBot.ID,
+			UserID:  "user-1",
+			Seq:     3,
+			Role:    protocol.MessageRoleUser,
+			Content: "Make it shorter",
+		},
+		Now: now.Add(4 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("Assemble 2: %v", err)
+	}
+
+	if strings.Contains(out1.SystemPrefix, "SECRET_LEGACY_SYSTEM_PROMPT_SHOULD_NOT_APPEAR") {
+		t.Fatalf("SystemPrefix must not inject deprecated bot.SystemPrompt: %s", out1.SystemPrefix)
+	}
+	if strings.Contains(out1.SystemPrefix, "SECRET_LEGACY_BIO_SHOULD_NOT_APPEAR") {
+		t.Fatalf("SystemPrefix must not inject deprecated bot.Bio: %s", out1.SystemPrefix)
+	}
+	if !strings.Contains(out1.SystemPrefix, "User writes technical RFCs in Chinese") {
+		t.Fatalf("expected global hot memory in SystemPrefix: %s", out1.SystemPrefix)
+	}
+	if out1.SystemPrefix != out2.SystemPrefix {
+		t.Fatalf("expected byte-identical SystemPrefix across same-day turns")
+	}
+}

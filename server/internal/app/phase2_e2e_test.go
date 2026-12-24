@@ -423,7 +423,7 @@ func TestPhase2_MemoryTools_Fallback_Redaction_Blocklist_Revert_Lock_AndBudget(t
 		t.Fatalf("expected blocklist deactivated after revert")
 	}
 
-	// 5. Fallback explicit memory command when model supports_tools=false
+	// 5. Fallback explicit memory command when platform default model has supports_tools=false
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/models", token, protocol.CreateModelRequest{
 		Provider:        protocol.ProviderOpenAICompat,
 		ProviderModelID: "legacy-no-tools",
@@ -431,14 +431,16 @@ func TestPhase2_MemoryTools_Fallback_Redaction_Blocklist_Revert_Lock_AndBudget(t
 		SupportsTools:   false,
 		ContextWindow:   32000,
 		MaxOutputTokens: 2048,
+		IsDefault:       true,
 		IsEnabled:       true,
 	})
-	noToolsModel := decodeEnvelope[protocol.AdminModelDTO](t, raw).Data
-	autoMem := true
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create no-tools default model failed: %d %s", resp.StatusCode, raw)
+	}
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots", token, protocol.CreateBotRequest{
-		Name:              "FallbackBot",
-		ModelID:           &noToolsModel.ID,
-		AutoMemoryEnabled: &autoMem,
+		Name:        "FallbackBot",
+		AvatarIcon:  "bolt",
+		AvatarColor: "amber",
 	})
 	fbBot := decodeEnvelope[protocol.BotDTO](t, raw).Data
 
@@ -718,5 +720,121 @@ func TestPhase2_HTTP_SingleFlight_Stop_AndRetry(t *testing.T) {
 	resp, raw = env.doJSON(t, http.MethodPost, fmt.Sprintf("/v1/bots/%s/messages/%s/retry", bot1.ID, partialSend.UserMessage.ID), token, nil)
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), string(protocol.ErrValidation)) {
 		t.Fatalf("expected 400 ERR_VALIDATION when retrying completed message, got %d %s", resp.StatusCode, raw)
+	}
+}
+
+func TestPhase2E2E_V15_MinimalBotContract_DefaultModelSwitch_AndLegacyCompat(t *testing.T) {
+	var (
+		seenModels  []string
+		seenPrompts []string
+	)
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if strings.Contains(req.SystemPrefix, "strict background memory extractor") {
+			return llm.FakeStreamStep{
+				Chunks: []string{`[]`},
+				Usage:  llm.TokenUsage{InputTokens: 50, OutputTokens: 5},
+			}
+		}
+		seenModels = append(seenModels, req.Model.ProviderModelID)
+		seenPrompts = append(seenPrompts, req.SystemPrefix)
+		return llm.FakeStreamStep{
+			Chunks: []string{"Answer via " + req.Model.ProviderModelID},
+			Usage:  llm.TokenUsage{InputTokens: 40, OutputTokens: 12},
+		}
+	}
+
+	env, token, _, defaultModelA := newPhase2TestEnv(t, fp, nil)
+	ctx := context.Background()
+	owner, err := env.store.GetUserByEmail(ctx, "owner@fairy.test")
+	if err != nil {
+		t.Fatalf("GetUserByEmail: %v", err)
+	}
+
+	// 1. Seed legacy bot with emoji avatar, empty avatar_color, old model_id, old system_prompt/bio, auto_memory_enabled=false.
+	oldModelID := defaultModelA.ID
+	legacyBot, err := env.store.CreateBot(ctx, store.Bot{
+		UserID:            owner.ID,
+		Name:              "Legacy Assistant",
+		Avatar:            "🦊",
+		AvatarColor:       "",
+		Bio:               "LEGACY_BIO_MUST_NOT_LEAK",
+		SystemPrompt:      "LEGACY_PROMPT_MUST_NOT_LEAK",
+		ModelID:           &oldModelID,
+		AutoMemoryEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("seed legacy bot: %v", err)
+	}
+
+	// GET /v1/bots/{id} must normalize avatar_icon -> spark and avatar_color -> emerald.
+	resp, raw := env.doJSON(t, http.MethodGet, "/v1/bots/"+legacyBot.ID, token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get legacy bot failed: %d %s", resp.StatusCode, raw)
+	}
+	legacyDTO := decodeEnvelope[protocol.BotDTO](t, raw).Data
+	if legacyDTO.AvatarIcon != protocol.DefaultBotAvatarIcon || legacyDTO.AvatarColor != protocol.DefaultBotAvatarColor {
+		t.Fatalf("expected legacy fallback spark/emerald, got %+v", legacyDTO)
+	}
+
+	// 2. Send turn 1 -> uses Model A, does NOT inject legacy system_prompt/bio, and schedules memory_extract.
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+legacyBot.ID+"/messages", token, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "Hello legacy bot",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send turn 1 failed: %d %s", resp.StatusCode, raw)
+	}
+	run1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data.RunID
+	_ = readAllSSE(t, env.server.URL+"/v1/runs/"+run1+"/stream", token, "")
+
+	// 3. Admin creates Model B and sets it as the new platform default chat model.
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/models", token, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderOpenAICompat,
+		ProviderModelID: "v15-new-default-chat",
+		DisplayName:     "V1.5 New Default",
+		SupportsTools:   true,
+		ContextWindow:   128000,
+		MaxOutputTokens: 4096,
+		IsDefault:       true,
+		IsEnabled:       true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create model B failed: %d %s", resp.StatusCode, raw)
+	}
+
+	// 4. Send turn 2 on the SAME legacy bot -> MUST immediately use Model B despite stored ModelID=ModelA!
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+legacyBot.ID+"/messages", token, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "Second turn after default model switch",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send turn 2 failed: %d %s", resp.StatusCode, raw)
+	}
+	run2 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data.RunID
+	_ = readAllSSE(t, env.server.URL+"/v1/runs/"+run2+"/stream", token, "")
+
+	if len(seenModels) != 2 || seenModels[0] != "claude-sonnet-4" || seenModels[1] != "v15-new-default-chat" {
+		t.Fatalf("expected chat models [claude-sonnet-4, v15-new-default-chat], got %v", seenModels)
+	}
+	for i, p := range seenPrompts {
+		if strings.Contains(p, "LEGACY_PROMPT_MUST_NOT_LEAK") || strings.Contains(p, "LEGACY_BIO_MUST_NOT_LEAK") {
+			t.Fatalf("turn %d leaked deprecated system_prompt/bio into SystemPrefix: %s", i+1, p)
+		}
+	}
+
+	// 5. Pending memory_extract job must exist for legacy bot even with AutoMemoryEnabled=false.
+	jobs, err := env.store.ListJobs(ctx, store.JobStatusPending)
+	if err != nil {
+		t.Fatalf("ListJobs: %v", err)
+	}
+	found := false
+	for _, j := range jobs {
+		if j.Kind == store.JobKindMemoryExtract && j.DedupeKey == "memory_extract:"+owner.ID+":"+legacyBot.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected memory_extract job enqueued for legacy bot with AutoMemoryEnabled=false")
 	}
 }

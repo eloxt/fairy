@@ -729,31 +729,17 @@ func (s *Service) getRemoteRunMeta(ctx context.Context, userID, runID string) (*
 	return nil, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "run not found or expired")
 }
 
-func (s *Service) resolveBotModel(ctx context.Context, bot store.Bot) (store.Model, error) {
-	var mod store.Model
-	var err error
-	if bot.ModelID != nil && strings.TrimSpace(*bot.ModelID) != "" {
-		mod, err = s.store.GetModelByID(ctx, strings.TrimSpace(*bot.ModelID))
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return store.Model{}, httpx.NewError(http.StatusBadRequest, protocol.ErrModelDisabled, "configured bot model not found")
-			}
-			return store.Model{}, err
-		}
-	} else {
-		def, err := s.store.GetDefaultModel(ctx)
-		if err != nil {
-			return store.Model{}, err
-		}
-		if def == nil {
-			return store.Model{}, httpx.NewError(http.StatusBadRequest, protocol.ErrModelDisabled, "no enabled default model configured")
-		}
-		mod = *def
+// resolveBotModel unconditionally resolves the platform default chat model configured by the admin,
+// ignoring any deprecated per-bot model_id (PRD v1.5 / V4.4).
+func (s *Service) resolveBotModel(ctx context.Context, _ store.Bot) (store.Model, error) {
+	def, err := s.store.GetDefaultModel(ctx)
+	if err != nil {
+		return store.Model{}, err
 	}
-	if !mod.IsEnabled {
-		return store.Model{}, httpx.NewError(http.StatusBadRequest, protocol.ErrModelDisabled, "selected model is disabled")
+	if def == nil || !def.IsEnabled || !def.Provider.IsChatProvider() {
+		return store.Model{}, httpx.NewError(http.StatusBadRequest, protocol.ErrModelDisabled, "no enabled default chat model configured")
 	}
-	return mod, nil
+	return *def, nil
 }
 
 func (s *Service) acquireSingleFlight(ctx context.Context, bot store.Bot, runID string) error {
@@ -1074,9 +1060,9 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 
 		// Schedule asynchronous memory_extract job BEFORE publishing done / marking finished
 		// so downstream consumers & tests observe the queued job immediately after SSE done without races.
-		if bot.AutoMemoryEnabled {
-			s.scheduleMemoryExtract(bgCtx, bot.UserID, bot.ID, asmOut.TopicSwitched)
-		}
+		// PRD v1.5 / V4.4: background auto memory extraction is always enabled for all bots
+		// (the worker still enforces the +20% soft buffer pause guard).
+		s.scheduleMemoryExtract(bgCtx, bot.UserID, bot.ID, asmOut.TopicSwitched)
 
 		dto := s.enrichMessageDTO(bgCtx, assistantMsg)
 		seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)

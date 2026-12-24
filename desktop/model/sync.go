@@ -17,42 +17,79 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		return err
 	}
 
+	sortedBots := make([]protocol.BotDTO, len(boot.Bots))
+	for i, b := range boot.Bots {
+		sortedBots[i] = normalizeBotDTO(b)
+	}
+	sortBots(sortedBots)
+
+	sortedSections := make([]protocol.BotSectionDTO, len(boot.BotSections))
+	copy(sortedSections, boot.BotSections)
+	sortBotSections(sortedSections)
+
+	prevUserID := s.currentUserID()
 	s.setCachedUserID(boot.User.ID)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(boot.User)
 		_ = s.Store.ReplaceModels(boot.Models)
-		_ = s.Store.ReplaceBots(boot.User.ID, boot.Bots)
+		_ = s.Store.ReplaceBotSections(boot.User.ID, sortedSections)
+		_ = s.Store.ReplaceBots(boot.User.ID, sortedBots)
 		_ = s.Store.ReplaceMemories(boot.User.ID, protocol.MemoryScopeGlobal, "", boot.GlobalMemories)
 		_ = s.Store.SetSyncCursor(boot.User.ID, boot.ChangeSeq)
 	}
 
-	sortedBots := append([]protocol.BotDTO(nil), boot.Bots...)
-	sortBots(sortedBots)
-
-	selectedID := s.SelectedBotID.Peek()
+	selectedID := s.selectedBotID()
 	validSel := false
+	presentIDs := make(map[string]bool, len(sortedBots))
 	for _, b := range sortedBots {
+		presentIDs[b.ID] = true
 		if b.ID == selectedID {
 			validSel = true
-			break
 		}
 	}
-	if !validSel && len(sortedBots) > 0 {
-		selectedID = sortedBots[0].ID
+	if !validSel {
+		if len(sortedBots) > 0 {
+			selectedID = sortedBots[0].ID
+		} else {
+			selectedID = ""
+		}
 	}
+
+	var removedBotIDs []string
+	s.mu.Lock()
+	if prevUserID == boot.User.ID {
+		for _, prev := range s.cachedBots {
+			if !presentIDs[prev.ID] {
+				removedBotIDs = append(removedBotIDs, prev.ID)
+			}
+		}
+	}
+	s.deletedBots = make(map[string]bool)
+	s.deletedSections = make(map[string]bool)
+	s.cachedBots = append([]protocol.BotDTO(nil), sortedBots...)
+	s.cachedBotSections = append([]protocol.BotSectionDTO(nil), sortedSections...)
+	s.cachedSelectedBotID = selectedID
+	s.cachedOfflineMode = false
+	s.mu.Unlock()
 
 	s.dispatch(func() {
 		u := boot.User
 		s.CurrentUser.Set(&u)
 		s.Models.Set(boot.Models)
+		s.BotSections.Set(sortedSections)
 		s.Bots.Set(sortedBots)
-		if selectedID != "" {
-			s.SelectedBotID.Set(selectedID)
+		s.SelectedBotID.Set(selectedID)
+		if selectedID == "" {
+			s.Messages.Set(nil)
 		}
 		s.GlobalMemory.Memories.Set(boot.GlobalMemories)
 		s.OfflineMode.Set(false)
 		s.emitTotalUnread(sortedBots)
 	})
+
+	for _, removedID := range removedBotIDs {
+		s.notifyBotDeleted(removedID)
+	}
 
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
 	if selectedID != "" {
@@ -113,22 +150,19 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 	raw, _ := json.Marshal(evt.Payload)
 
 	switch evt.EntityType {
+	case protocol.SyncEntityBotSection:
+		if evt.Op == protocol.SyncOpDelete {
+			s.removeBotSectionLocal(evt.EntityID)
+			return
+		}
+		var sec protocol.BotSectionDTO
+		if json.Unmarshal(raw, &sec) == nil && sec.ID != "" {
+			s.upsertBotSectionLocal(sec)
+		}
+
 	case protocol.SyncEntityBot:
 		if evt.Op == protocol.SyncOpDelete {
-			if s.Store != nil {
-				_ = s.Store.DeleteBot(uid, evt.EntityID)
-			}
-			s.dispatch(func() {
-				old := s.Bots.Peek()
-				next := make([]protocol.BotDTO, 0, len(old))
-				for _, b := range old {
-					if b.ID != evt.EntityID {
-						next = append(next, b)
-					}
-				}
-				s.Bots.Set(next)
-				s.emitTotalUnread(next)
-			})
+			s.removeBotLocal(ctx, evt.EntityID)
 			return
 		}
 		var bot protocol.BotDTO
@@ -141,8 +175,18 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 			if s.Store != nil {
 				_ = s.Store.DeleteMessage(uid, evt.EntityID)
 			}
+			s.removeCachedMessage("", evt.EntityID)
 			s.dispatch(func() {
 				s.Messages.Set(removeMessageByID(s.Messages.Peek(), evt.EntityID))
+				s.mu.RLock()
+				states := make([]*BotChatState, 0, len(s.botStates))
+				for _, bs := range s.botStates {
+					states = append(states, bs)
+				}
+				s.mu.RUnlock()
+				for _, bs := range states {
+					bs.Messages.Set(removeMessageByID(bs.Messages.Peek(), evt.EntityID))
+				}
 			})
 			return
 		}
@@ -151,7 +195,13 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 			if s.Store != nil {
 				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{msg})
 			}
+			bs := s.peekBotState(msg.BotID)
+			s.mergeCachedBotMessages(msg.BotID, []protocol.MessageDTO{msg})
+			s.mergeCachedMessagesIfSelected(msg.BotID, []protocol.MessageDTO{msg})
 			s.dispatch(func() {
+				if bs != nil {
+					bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), []protocol.MessageDTO{msg}))
+				}
 				if s.SelectedBotID.Peek() == msg.BotID {
 					s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{msg}))
 				}
@@ -162,7 +212,7 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 		// Refresh affected scope memories from server to keep budget & revisions authoritative.
 		go func() {
 			_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
-			if curBot := s.SelectedBotID.Peek(); curBot != "" {
+			if curBot := s.selectedBotID(); curBot != "" {
 				b := curBot
 				_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeBot, &b)
 			}
@@ -234,9 +284,7 @@ func (s *AppState) StartRealtimeLoop(parent context.Context) {
 
 // StartRealtimeLoopIfReady safely checks GateReady and starts the single-instance realtime loop.
 func (s *AppState) StartRealtimeLoopIfReady() {
-	var ready bool
-	s.dispatch(func() { ready = s.Gate.Peek() == GateReady })
-	if ready {
+	if s.cachedGateState() == GateReady {
 		s.StartRealtimeLoop(s.bgCtx)
 	}
 }
@@ -292,24 +340,25 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		}
 		s.HandleAccountRevoked(code, msg)
 
+	case protocol.UserEventBotSectionUpdated:
+		var data protocol.BotSectionUpdatedEventData
+		if json.Unmarshal(rawData, &data) == nil {
+			if data.Deleted {
+				s.removeBotSectionLocal(data.SectionID)
+			} else if len(data.Sections) > 0 {
+				s.replaceBotSectionsLocal(data.Sections)
+			} else if data.Section != nil {
+				s.upsertBotSectionLocal(*data.Section)
+			}
+		}
+
 	case protocol.UserEventBotUpdated:
 		var data protocol.BotUpdatedEventData
 		if json.Unmarshal(rawData, &data) == nil {
 			if data.Deleted {
-				if uid != "" && s.Store != nil {
-					_ = s.Store.DeleteBot(uid, data.BotID)
-				}
-				s.dispatch(func() {
-					old := s.Bots.Peek()
-					next := make([]protocol.BotDTO, 0, len(old))
-					for _, b := range old {
-						if b.ID != data.BotID {
-							next = append(next, b)
-						}
-					}
-					s.Bots.Set(next)
-					s.emitTotalUnread(next)
-				})
+				s.removeBotLocal(ctx, data.BotID)
+			} else if len(data.Bots) > 0 {
+				s.replaceBotsLocal(data.Bots)
 			} else if data.Bot != nil {
 				s.upsertBotLocal(*data.Bot)
 			}
@@ -323,8 +372,8 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 				b.ActiveRunID = &rid
 				s.upsertBotLocal(*b)
 			}
-			// If user is currently viewing this bot and another device started a run, attach live SSE!
-			if s.SelectedBotID.Peek() == data.BotID && s.ActiveRunForBot(data.BotID) == nil {
+			// If user is currently viewing this bot (in main or standalone window) and another device started a run, attach live SSE!
+			if s.isBotViewed(data.BotID) && s.ActiveRunForBot(data.BotID) == nil {
 				s.AttachRunStream(data.BotID, data.RunID, "", data.AssistantMessageID)
 			}
 		}
@@ -335,7 +384,13 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 			if uid != "" && s.Store != nil {
 				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{data.Message})
 			}
+			bs := s.peekBotState(data.BotID)
+			s.mergeCachedBotMessages(data.BotID, []protocol.MessageDTO{data.Message})
+			s.mergeCachedMessagesIfSelected(data.BotID, []protocol.MessageDTO{data.Message})
 			s.dispatch(func() {
+				if bs != nil {
+					bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), []protocol.MessageDTO{data.Message}))
+				}
 				if s.SelectedBotID.Peek() == data.BotID {
 					s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{data.Message}))
 				}
@@ -349,7 +404,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 					if len(b.LastMessagePreview) > 120 {
 						b.LastMessagePreview = b.LastMessagePreview[:120] + "..."
 					}
-					if s.SelectedBotID.Peek() != data.BotID && data.Message.Role == protocol.MessageRoleAssistant {
+					if !s.isBotViewed(data.BotID) && data.Message.Role == protocol.MessageRoleAssistant {
 						b.UnreadCount++
 					}
 					s.upsertBotLocal(*b)
@@ -380,7 +435,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 			go func() {
 				if data.Scope == protocol.MemoryScopeGlobal {
 					_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
-				} else if data.BotID != nil && *data.BotID != "" && s.SelectedBotID.Peek() == *data.BotID {
+				} else if data.BotID != nil && *data.BotID != "" && (s.isBotViewed(*data.BotID) || s.peekBotState(*data.BotID) != nil) {
 					_ = s.LoadMemoryScope(context.Background(), protocol.MemoryScopeBot, data.BotID)
 				}
 			}()

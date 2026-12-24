@@ -395,6 +395,9 @@ func TestE2E_BotCRUD_AndDeleteIsolationPreservesGlobalMemory(t *testing.T) {
 		t.Fatalf("create model status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	model := decodeEnvelope[protocol.AdminModelDTO](t, raw).Data
+	if !model.IsDefault {
+		t.Fatalf("expected created default model IsDefault=true")
+	}
 
 	// Verify /v1/models omits api_key_ref.
 	resp, raw = env.doJSON(t, http.MethodGet, "/v1/models", ownerAuth.AccessToken, nil)
@@ -402,21 +405,33 @@ func TestE2E_BotCRUD_AndDeleteIsolationPreservesGlobalMemory(t *testing.T) {
 		t.Fatalf("client models endpoint leaked secret or failed: status=%d body=%s", resp.StatusCode, string(raw))
 	}
 
-	// Owner creates a custom coding bot.
-	autoMem := true
+	// Verify default Fairy bot uses spark + emerald and cannot be deleted.
+	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots", ownerAuth.AccessToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list bots status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	initialBots := decodeEnvelope[protocol.ListBotsResponse](t, raw).Data.Bots
+	if len(initialBots) != 1 || !initialBots[0].IsDefault || initialBots[0].AvatarIcon != protocol.DefaultBotAvatarIcon || initialBots[0].AvatarColor != protocol.DefaultBotAvatarColor {
+		t.Fatalf("unexpected default bot: %+v", initialBots)
+	}
+	resp, raw = env.doJSON(t, http.MethodDelete, "/v1/bots/"+initialBots[0].ID, ownerAuth.AccessToken, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting default bot, got %d (%s)", resp.StatusCode, string(raw))
+	}
+
+	// Owner creates a custom coding bot with V4.4 minimal contract (name + avatar_icon + avatar_color).
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots", ownerAuth.AccessToken, protocol.CreateBotRequest{
-		Name:              "Go Architect",
-		Avatar:            "terminal",
-		Bio:               "Reviews Go architecture",
-		SystemPrompt:      "Be concise and rigorous.",
-		ModelID:           &model.ID,
-		AutoMemoryEnabled: &autoMem,
-		IsPinned:          true,
+		Name:        "Go Architect",
+		AvatarIcon:  "terminal",
+		AvatarColor: "sky",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create bot status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	codingBot := decodeEnvelope[protocol.BotDTO](t, raw).Data
+	if codingBot.AvatarIcon != "terminal" || codingBot.AvatarColor != "sky" {
+		t.Fatalf("unexpected created bot avatar: %+v", codingBot)
+	}
 
 	// Search bots by name.
 	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots?q=Architect", ownerAuth.AccessToken, nil)
@@ -428,18 +443,22 @@ func TestE2E_BotCRUD_AndDeleteIsolationPreservesGlobalMemory(t *testing.T) {
 		t.Fatalf("expected 1 matched bot, got %+v", searchRes.Bots)
 	}
 
-	// Update bot.
+	// Update bot (name, avatar_icon, avatar_color, is_pinned).
 	newName := "Go Architect Pro"
-	disableAutoMem := false
+	newIcon := "briefcase"
+	newColor := "violet"
+	pin := true
 	resp, raw = env.doJSON(t, http.MethodPatch, "/v1/bots/"+codingBot.ID, ownerAuth.AccessToken, protocol.UpdateBotRequest{
-		Name:              &newName,
-		AutoMemoryEnabled: &disableAutoMem,
+		Name:        &newName,
+		AvatarIcon:  &newIcon,
+		AvatarColor: &newColor,
+		IsPinned:    &pin,
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("update bot status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	updatedBot := decodeEnvelope[protocol.BotDTO](t, raw).Data
-	if updatedBot.Name != newName || updatedBot.AutoMemoryEnabled {
+	if updatedBot.Name != newName || updatedBot.AvatarIcon != newIcon || updatedBot.AvatarColor != newColor || !updatedBot.IsPinned {
 		t.Fatalf("unexpected updated bot: %+v", updatedBot)
 	}
 
@@ -638,17 +657,21 @@ func TestE2E_CrossUserBotIsolation_RejectFlow_AndDisabledModelGuard(t *testing.T
 	env := newTestEnv(t)
 	ownerAuth := env.loginOwner(t)
 
-	// Create one disabled model and verify users cannot bind bots to it.
+	// Create one disabled default model and verify it is excluded from /v1/models and blocked at chat runtime.
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/models", ownerAuth.AccessToken, protocol.CreateModelRequest{
 		Provider:        protocol.ProviderOpenAICompat,
 		ProviderModelID: "gpt-4o-disabled",
 		DisplayName:     "Disabled Model",
+		IsDefault:       true,
 		IsEnabled:       false,
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create disabled model status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	disabledModel := decodeEnvelope[protocol.AdminModelDTO](t, raw).Data
+	if disabledModel.IsEnabled {
+		t.Fatalf("expected disabled model IsEnabled=false")
+	}
 
 	// Register two users: Dave (approved) and Eve (rejected).
 	_, raw = env.doJSON(t, http.MethodPost, "/v1/auth/register", "", protocol.RegisterRequest{
@@ -674,15 +697,22 @@ func TestE2E_CrossUserBotIsolation_RejectFlow_AndDisabledModelGuard(t *testing.T
 		t.Fatalf("expected 403 ERR_ACCOUNT_REJECTED for Eve, got status=%d body=%s", resp.StatusCode, string(raw))
 	}
 
-	// Dave logs in and tries to create a bot with the disabled model -> 400 ERR_MODEL_DISABLED.
+	// Dave logs in; with only a disabled default model configured, sending a message returns 400 ERR_MODEL_DISABLED.
 	_, raw = env.doJSON(t, http.MethodPost, "/v1/auth/login", "", protocol.LoginRequest{
 		Email: "dave@fairy.test", Password: "DavePassword123!",
 	})
 	daveAuth := decodeEnvelope[protocol.AuthTokenResponse](t, raw).Data
 
-	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots", daveAuth.AccessToken, protocol.CreateBotRequest{
-		Name:    "Should Fail",
-		ModelID: &disabledModel.ID,
+	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots", daveAuth.AccessToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list dave bots status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	daveBots := decodeEnvelope[protocol.ListBotsResponse](t, raw).Data.Bots
+	if len(daveBots) != 1 {
+		t.Fatalf("expected 1 default bot for dave, got %d", len(daveBots))
+	}
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+daveBots[0].ID+"/messages", daveAuth.AccessToken, protocol.SendMessageRequest{
+		Content: "Hello without enabled default model",
 	})
 	if resp.StatusCode != http.StatusBadRequest || decodeEnvelope[any](t, raw).Error.Code != protocol.ErrModelDisabled {
 		t.Fatalf("expected 400 ERR_MODEL_DISABLED, got status=%d body=%s", resp.StatusCode, string(raw))

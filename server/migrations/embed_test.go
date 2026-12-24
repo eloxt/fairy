@@ -54,3 +54,49 @@ func TestEmbeddedMigration0002BotExtractCursor(t *testing.T) {
 		t.Fatalf("expected last_extracted_seq in 0002_bot_extract_cursor.sql")
 	}
 }
+
+func TestEmbeddedMigration0003BotAvatarColor(t *testing.T) {
+	raw, err := Files.ReadFile("0003_v15_bot_avatar_color.sql")
+	if err != nil {
+		t.Fatalf("read 0003_v15_bot_avatar_color.sql: %v", err)
+	}
+	sql := string(raw)
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT 'emerald'",
+		"SET avatar = 'spark'",
+		"SET avatar_color = 'emerald'",
+		"'briefcase'",
+		"avatar_color NOT IN",
+		"'graphite'",
+		"'slate'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0003_v15_bot_avatar_color.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0004BotSections(t *testing.T) {
+	raw, err := Files.ReadFile("0004_v16_bot_sections.sql")
+	if err != nil {
+		t.Fatalf("read 0004_v16_bot_sections.sql: %v", err)
+	}
+	sql := string(raw)
+	required := []string{
+		"CREATE TABLE IF NOT EXISTS bot_sections",
+		"REFERENCES users(id) ON DELETE CASCADE",
+		"idx_bot_sections_user_sort",
+		"ADD COLUMN IF NOT EXISTS section_id UUID NULL REFERENCES bot_sections(id) ON DELETE SET NULL",
+		"ADD COLUMN IF NOT EXISTS sort_order INT NOT NULL DEFAULT 0",
+		"ADD COLUMN IF NOT EXISTS pinned_order INT NOT NULL DEFAULT 0",
+		"idx_bots_user_section_sort",
+		"idx_bots_user_pinned_sort",
+		"'bot_section'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0004_v16_bot_sections.sql missing expected fragment: %s", needle)
+		}
+	}
+}

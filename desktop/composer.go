@@ -13,6 +13,10 @@ import (
 )
 
 func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
+	renderComposerForBot(sh, bot, mainWindowChatBindings(sh))
+}
+
+func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindings) {
 	sendErr := ui.NewSignal("")
 
 	doSend := func() {
@@ -23,12 +27,12 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 		if sh.App.StreamingBotIDs.Peek()[bot.ID] {
 			return
 		}
-		text := strings.TrimSpace(sh.App.ComposerText.Peek())
+		text := strings.TrimSpace(bindings.ComposerText.Peek())
 		if text == "" {
 			return
 		}
 		var replyToID *string
-		if qt := sh.App.QuoteTarget.Peek(); qt != nil {
+		if qt := bindings.QuoteTarget.Peek(); qt != nil {
 			id := qt.ID
 			replyToID = &id
 		}
@@ -67,7 +71,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 			s.Overflow(s.Clip),
 		).Children(func() {
 			// Single-item Quote Preview Strip (#8: smooth 180ms vertical collapse/expand)
-			ui.Show(func() bool { return sh.App.QuoteTarget.Get() != nil }, func() {
+			ui.Show(func() bool { return bindings.QuoteTarget.Get() != nil }, func() {
 				ui.Box().Style(
 					s.Width(s.Fill),
 					s.Padding(8, 10, 2, 12),
@@ -76,11 +80,11 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 					s.Exit(s.Collapse(true), s.Opacity(0)),
 				).Children(func() {
 					ui.Dynamic(func() {
-						qt := sh.App.QuoteTarget.Get()
+						qt := bindings.QuoteTarget.Get()
 						if qt == nil {
 							return
 						}
-						who := bot.Name
+						who := botSyncedName(sh, bot.ID, bot.Name)
 						if qt.Role == protocol.MessageRoleUser {
 							who = "我"
 						}
@@ -91,7 +95,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 							s.Background(hoverSurfaceColor()),
 							s.BorderWidth(0, 0, 0, 2.5),
 							s.Dynamic(func() s.Attr {
-								return s.BorderColor(botAccentColor(sh, bot.ID, bot.IsDefault))
+								return s.BorderColor(botAccentColor(sh, bot.ID))
 							}),
 							s.Align(s.Center),
 							s.Justify(s.SpaceBetween),
@@ -104,7 +108,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 								s.Grow(1),
 							)
 							renderIconButton(sh, "取消引用", "取消引用", "xmark", svgClose, 12, false, func() {
-								sh.App.QuoteTarget.Set(nil)
+								bindings.QuoteTarget.Set(nil)
 							})
 						})
 					})
@@ -118,7 +122,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 				s.Gap(8),
 				s.Padding(6, 7, 6, 15),
 			).Children(func() {
-				ta := ui.TextAreaBase(sh.App.ComposerText).
+				ta := ui.TextAreaBase(bindings.ComposerText).
 					Lines(1, 5).
 					Placeholder("给 " + bot.Name + " 发消息").
 					OnTextKey(func(k ui.TextKey) bool {
@@ -131,16 +135,19 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 					OnChange(func() {
 						if u := sh.App.CurrentUser.Peek(); u != nil && sh.App.Store != nil {
 							var qID string
-							if qt := sh.App.QuoteTarget.Peek(); qt != nil {
+							if qt := bindings.QuoteTarget.Peek(); qt != nil {
 								qID = qt.ID
 							}
 							_ = sh.App.Store.SaveDraft(u.ID, bot.ID, model.LocalDraft{
-								Content:          sh.App.ComposerText.Peek(),
+								Content:          bindings.ComposerText.Peek(),
 								ReplyToMessageID: qID,
 								UpdatedAt:        time.Now().UTC(),
 							})
 						}
 					})
+				ui.Effect(func() {
+					ta.Placeholder("给 " + botSyncedName(sh, bot.ID, bot.Name) + " 发消息")
+				})
 				ta.FocusRing(false)
 				ta.Style(
 					s.Grow(1),
@@ -153,7 +160,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 					s.BorderWidth(0),
 				)
 
-				// Send / Stop circular button following Bot Accent Color with smooth icon transition (#6)
+				// Send / Stop circular button following BotDTO.AvatarColor dual-mode bubble palette with smooth icon transition (#6)
 				ui.Show(func() bool { return sh.App.StreamingBotIDs.Get()[bot.ID] }, func() {
 					ui.ButtonBase().
 						Label("停止生成").
@@ -162,7 +169,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 							s.Size(32),
 							s.Radius(999),
 							s.Dynamic(func() s.Attr {
-								return s.Background(botAccentColor(sh, bot.ID, bot.IsDefault))
+								return s.Background(botBubbleColor(sh, bot.ID))
 							}),
 							s.Hover(s.Opacity(0.9)),
 							s.Pressed(s.Scale(0.92)),
@@ -174,7 +181,9 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 						).
 						OnClick(doStop).
 						Children(func() {
-							renderIcon(sh, "stop.fill", svgStopSquare, 11.5, s.Hex("#FFFFFF"))
+							ui.Dynamic(func() {
+								renderIcon(sh, "stop.fill", svgStopSquare, 11.5, botBubbleTextColor(sh, bot.ID))
+							})
 						})
 				}, func() {
 					ui.ButtonBase().
@@ -185,9 +194,9 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 							s.Size(32),
 							s.Radius(999),
 							s.Dynamic(func() s.Attr {
-								hasText := strings.TrimSpace(sh.App.ComposerText.Get()) != ""
+								hasText := strings.TrimSpace(bindings.ComposerText.Get()) != ""
 								if hasText && !sh.App.OfflineMode.Get() {
-									return s.Background(botAccentColor(sh, bot.ID, bot.IsDefault))
+									return s.Background(botBubbleColor(sh, bot.ID))
 								}
 								return s.Background(idleSendBgColor())
 							}),
@@ -202,10 +211,10 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 						OnClick(doSend).
 						Children(func() {
 							ui.Dynamic(func() {
-								hasText := strings.TrimSpace(sh.App.ComposerText.Get()) != ""
+								hasText := strings.TrimSpace(bindings.ComposerText.Get()) != ""
 								col := textTertiaryColor()
 								if hasText && !sh.App.OfflineMode.Get() {
-									col = s.Hex("#FFFFFF")
+									col = botBubbleTextColor(sh, bot.ID)
 								}
 								renderIcon(sh, "arrow.up", svgArrowUp, 14.5, col)
 							})

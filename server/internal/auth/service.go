@@ -83,11 +83,7 @@ func (s *Service) BootstrapOwner(ctx context.Context, email, password, nickname 
 	existing, err := s.store.GetUserByEmail(ctx, email)
 	if err == nil {
 		// Ensure default bot exists even if owner already exists.
-		var defaultModelID *string
-		if dm, mErr := s.store.GetDefaultModel(ctx); mErr == nil && dm != nil {
-			defaultModelID = &dm.ID
-		}
-		_, _, err = s.store.EnsureDefaultBot(ctx, existing.ID, defaultModelID)
+		_, _, err = s.store.EnsureDefaultBot(ctx, existing.ID, nil)
 		return err
 	}
 	if !errors.Is(err, store.ErrNotFound) {
@@ -115,11 +111,7 @@ func (s *Service) BootstrapOwner(ctx context.Context, email, password, nickname 
 			}
 			return err
 		}
-		var defaultModelID *string
-		if dm, mErr := tx.GetDefaultModel(ctx); mErr == nil && dm != nil {
-			defaultModelID = &dm.ID
-		}
-		_, _, err = tx.EnsureDefaultBot(ctx, u.ID, defaultModelID)
+		_, _, err = tx.EnsureDefaultBot(ctx, u.ID, nil)
 		return err
 	})
 }

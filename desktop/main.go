@@ -215,6 +215,7 @@ func main() {
 	})
 
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
+		shellUI.StandaloneWindows.CloseAll()
 		mygo.GlobalShortcut.UnregisterAll()
 		appState.Shutdown()
 	})

@@ -194,7 +194,7 @@ func renderMemoryLengthAndSecretHints(contentSig *ui.Signal[string]) {
 
 // renderMemoryPanel renders the V4.3 de-technified flat hairline memory list shared by Bot Inspector & Global Profile.
 // compact=true is used in the 272px right Inspector; compact=false is used in the Settings Global Profile view.
-func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, panel *model.MemoryPanelState, compact bool) {
+func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, panel *model.MemoryPanelState, compact bool, sourceWindowID string) {
 	olderMemoriesExpanded := ui.NewSignal(false)
 	createOpen := ui.NewSignal(false)
 	revisionsOpen := ui.NewSignal(false)
@@ -278,18 +278,6 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				IsWarn:      isWarn,
 			}
 		})
-		botIsDefaultMemo := ui.NewMemo(func() bool {
-			if scope != protocol.MemoryScopeBot || botID == nil || *botID == "" {
-				return false
-			}
-			for _, item := range sh.App.Bots.Get() {
-				if item.ID == *botID {
-					return item.IsDefault
-				}
-			}
-			return false
-		})
-
 		ui.Column().Style(
 			s.Width(s.Fill),
 			s.Gap(6),
@@ -310,7 +298,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						bv := budgetMemo.Get()
 						barCol := s.Palette.Accent
 						if scope == protocol.MemoryScopeBot && botID != nil && *botID != "" {
-							barCol = botAccentColor(sh, *botID, botIsDefaultMemo.Get())
+							barCol = botAccentColor(sh, *botID)
 						}
 						if bv.IsFull {
 							barCol = memoryDangerColor()
@@ -453,7 +441,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						}
 						textLinkBtn(pinTxt, s.Palette.TextMuted, func() {
 							go func() {
-								_, _ = sh.App.UpdateMemory(context.Background(), mem, mem.Content, nextPin, mem.ExpiresAt, false)
+								_, _ = sh.App.UpdateMemoryFromWindow(context.Background(), sourceWindowID, mem, mem.Content, nextPin, mem.ExpiresAt, false)
 							}()
 						})
 						textLinkBtn("编辑", s.Palette.TextMuted, func() {
@@ -686,7 +674,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 					pinned := editPinned.Peek()
 					editSaving.Set(true)
 					go func() {
-						_, err := sh.App.UpdateMemory(context.Background(), *mem, draftText, pinned, exp, clearExp)
+						_, err := sh.App.UpdateMemoryFromWindow(context.Background(), sourceWindowID, *mem, draftText, pinned, exp, clearExp)
 						sh.App.RunOnUI(func() {
 							editSaving.Set(false)
 							var conflictErr *model.MemoryConflictError
@@ -810,21 +798,25 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	})
 }
 
-// renderMemoryConflictDialog renders the 409 Optimistic Lock Conflict modal with an editable
-// multiline TextArea so the user can merge their draft against the server's latest version.
-func renderMemoryConflictDialog(sh *ShellUI) {
+// renderMemoryConflictDialog renders the 409 Optimistic Lock Conflict modal scoped to windowID
+// ("" = main window, "standalone:<botID>" = standalone window) so only the originating window
+// displays the modal and open windows never show duplicate dialogs.
+func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
+	matchesWindow := func(c *model.MemoryConflictDraft) bool {
+		return c != nil && c.SourceWindowID == windowID
+	}
 	initialConflict := sh.App.MemoryConflict.Peek()
 	initialDraft := ""
-	if initialConflict != nil {
+	if matchesWindow(initialConflict) {
 		initialDraft = initialConflict.DraftContent
 	}
-	open := ui.NewSignal(initialConflict != nil)
+	open := ui.NewSignal(matchesWindow(initialConflict))
 	mergedDraft := ui.NewSignal(initialDraft)
 	conflictErr := ui.NewSignal("")
 	submitting := ui.NewSignal(false)
 
 	syncFromConflict := func(c *model.MemoryConflictDraft) {
-		if c != nil {
+		if matchesWindow(c) {
 			mergedDraft.Set(c.DraftContent)
 			conflictErr.Set("")
 			submitting.Set(false)
@@ -838,15 +830,16 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 		syncFromConflict(c)
 	})
 
-	// Clear stale MemoryConflict when user dismisses the dialog via Escape or backdrop click (V3-P1-4)
+	// Clear stale MemoryConflict when user dismisses the dialog via Escape or backdrop click (V3-P1-4),
+	// scoped strictly to conflicts belonging to this window.
 	openInit := false
 	ui.Watch(open.Get, func(on, _ bool) {
 		if !openInit {
 			openInit = true
 			return
 		}
-		if !on && sh.App.MemoryConflict.Peek() != nil {
-			sh.App.MemoryConflict.Set(nil)
+		if !on && matchesWindow(sh.App.MemoryConflict.Peek()) {
+			sh.App.SetMemoryConflict(nil)
 		}
 	})
 
@@ -854,7 +847,7 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 		el.Style(modalPanelStyle(640, 540))
 		ui.Dynamic(func() {
 			c := sh.App.MemoryConflict.Get()
-			if c == nil {
+			if !matchesWindow(c) {
 				return
 			}
 			ui.Text("记忆内容有更新").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning))

@@ -3,23 +3,158 @@ package main
 import (
 	"context"
 	"strings"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
 type inspectorHeroMeta struct {
-	ID        string
-	Name      string
-	Avatar    string
-	IsDefault bool
+	ID          string
+	Name        string
+	AvatarIcon  string
+	AvatarColor string
+	IsPinned    bool
+	IsDefault   bool
 }
 
-func renderInspector(sh *ShellUI, animateEnter bool) {
-	deleteConfirmOpen := ui.NewSignal(false)
+type inspectorBotFormState struct {
+	nameSig       *ui.Signal[string]
+	iconSig       *ui.Signal[string]
+	colorSig      *ui.Signal[string]
+	pinnedSig     *ui.Signal[bool]
+	saveErr       *ui.Signal[string]
+	lastSaved     protocol.BotDTO
+	nameFocused   bool
+	inFlightCount int
+}
 
+// renderInspectorResizer renders the V4.5 right-edge 1px hairline divider between Chat Canvas and
+// docked right Inspector, overlaid with an 8px invisible col-resize hotzone, 2px centered highlight
+// (neutral on hover, theme blue on drag — 100% parity with left sidebar resizer), dynamic clamping
+// protecting center chat canvas >= 420px, double-click reset to 282px, and ZERO floating pixel badges.
+func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[float32], inspectorDragging *ui.Signal[bool]) {
+	ctx := ui.Current()
+	if inspectorDragging == nil {
+		inspectorDragging = ui.NewSignal(false)
+	}
+	hovered := ui.NewSignal(false)
+	var dragging bool
+	var startX, startW float32
+
+	ui.OnCleanup(func() {
+		if !dragging && !inspectorDragging.Peek() {
+			return
+		}
+		dragging = false
+		w := model.ClampInspectorWidth(sh.App.InspectorWidth.Peek())
+		finish := func() {
+			inspectorDragging.Set(false)
+			_ = sh.App.SetInspectorWidth(w)
+		}
+		if ctx != nil {
+			ctx.Post(finish)
+		} else {
+			finish()
+		}
+	})
+
+	peekDims := func() (float32, float32) {
+		var winW, leftW float32
+		if winWidthMemo != nil {
+			winW = winWidthMemo.Peek()
+		}
+		if leftWidthMemo != nil {
+			leftW = leftWidthMemo.Peek()
+		}
+		return winW, leftW
+	}
+
+	ui.Box().Style(
+		s.Width(1),
+		s.Height(s.Fill),
+		s.NoShrink(true),
+		s.Background(s.Palette.Border),
+		s.ZIndex(25),
+	).Children(func() {
+		// 8px centered invisible hit area (-3.5px left, +3.5px right of the 1px hairline)
+		grip := ui.Box().
+			Label("调整右侧栏宽度").
+			Tooltip("拖拽调整宽度（248–420px · 双击复位 282px）").
+			Style(
+				s.Position(s.Absolute),
+				s.Top(0),
+				s.Bottom(0),
+				s.Left(-3.5),
+				s.Width(8),
+				s.Cursor(s.CursorResizeColumn),
+			)
+		grip.OnHover(func(in bool) {
+			hovered.Set(in)
+		})
+		grip.OnPointer(func(ev ui.PointerEvent) {
+			switch ev.Kind {
+			case ui.PointerPress:
+				if ev.Button != 0 {
+					return
+				}
+				if ev.Clicks >= 2 {
+					dragging = false
+					inspectorDragging.Set(false)
+					sh.ResetInspectorWidth()
+					return
+				}
+				dragging = true
+				startX = ev.Window.X
+				winW, leftW := peekDims()
+				startW = model.ClampInspectorWidthForWindow(sh.App.InspectorWidth.Peek(), winW, leftW)
+				inspectorDragging.Set(true)
+			case ui.PointerMove:
+				if !dragging || !inspectorDragging.Peek() {
+					dragging = false
+					return
+				}
+				// Dragging left widens Inspector; dragging right narrows it.
+				raw := startW - (ev.Window.X - startX)
+				winW, leftW := peekDims()
+				clamped := model.ClampInspectorWidthForWindow(raw, winW, leftW)
+				sh.App.InspectorWidth.Set(clamped)
+			case ui.PointerRelease, ui.PointerCancel:
+				if !dragging {
+					return
+				}
+				dragging = false
+				inspectorDragging.Set(false)
+				_ = sh.App.SetInspectorWidth(sh.App.InspectorWidth.Peek())
+			}
+		})
+		grip.Children(func() {
+			// Centered 2px highlight indicator line: neutral on hover, theme blue on drag (ZERO pixel badges / black blocks)
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Top(0),
+				s.Bottom(0),
+				s.Left(3),
+				s.Width(2),
+				s.Dynamic(func() s.Attr {
+					if inspectorDragging.Get() {
+						return s.Background(resizerDragBlueColor())
+					}
+					if hovered.Get() {
+						return s.Background(resizerHoverColor())
+					}
+					return s.Background(s.Transparent)
+				}),
+				ui.Animate(&ui.Transition{Colors: true, Animation: animHover150}),
+			).PassThrough(true)
+		})
+	})
+}
+
+func renderInspector(sh *ShellUI, animateEnter bool, widthMemo *ui.Memo[float32], inspectorDragging *ui.Signal[bool]) {
 	// Subscribe only to active bot ID presence so background unread refreshes on Bots
 	// never tear down active form edits or open memory dialogs.
 	activeBotID := ui.NewMemo(func() string {
@@ -34,38 +169,79 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 		}
 		return ""
 	})
+	renderInspectorForBot(sh, activeBotID, mainWindowChatBindings(sh), widthMemo, animateEnter, false, inspectorDragging)
+}
 
-	// V4.1 Motion #2: Smooth 240ms right Inspector collapse/expand (s.Collapse(true) + Opacity).
-	col := ui.Column().Style(
-		s.Width(272),
+func renderInspectorForBot(
+	sh *ShellUI,
+	activeBotID *ui.Memo[string],
+	bindings chatViewBindings,
+	widthMemo *ui.Memo[float32],
+	animateEnter bool,
+	isDrawer bool,
+	inspectorDragging *ui.Signal[bool],
+) {
+	deleteConfirmOpen := ui.NewSignal(false)
+	if inspectorDragging == nil {
+		inspectorDragging = ui.NewSignal(false)
+	}
+	if widthMemo == nil {
+		widthMemo = ui.NewMemo(func() float32 {
+			return model.ClampInspectorWidth(sh.App.InspectorWidth.Get())
+		})
+	}
+
+	// V4.5 Right Inspector: dynamic width (default 282px, range 248..420px, dynamically clamped by window width),
+	// disables Width transition while dragging for 1:1 pointer tracking, smooth 240ms glide otherwise.
+	col := ui.Column().Label("右侧详情栏").Style(
+		s.Width(widthMemo),
 		s.NoShrink(true),
 		s.Height(s.Fill),
 		s.Background(inspectorSurfaceColor()),
-		s.BorderWidth(0, 0, 0, 1),
-		s.BorderColor(s.Palette.Border),
 		s.Overflow(s.Clip),
-		ui.Animate(&ui.Transition{Width: true, Opacity: true, Animation: animInspector240}),
+		s.Dynamic(func() s.Attr {
+			if inspectorDragging.Get() {
+				return ui.Animate(&ui.Transition{Opacity: true, Animation: animInspector240})
+			}
+			return ui.Animate(&ui.Transition{Width: true, Opacity: true, Animation: animInspector240})
+		}),
 		s.Exit(s.Collapse(true), s.Opacity(0)),
 	)
+	if isDrawer {
+		col.Style(
+			s.BorderWidth(0, 0, 0, 1),
+			s.BorderColor(s.Palette.Border),
+			s.Shadow(s.BoxShadow{
+				X:     -8,
+				Y:     0,
+				Blur:  24,
+				Color: s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(0, 0, 0, 0.36)),
+			}),
+		)
+	}
 	if animateEnter {
 		col.Style(s.Enter(s.Collapse(true), s.Opacity(0)))
 	}
 	col.Children(func() {
-		// Top 52px bar: V4.2 removes top-left gear icon; only right-aligned circular × close button remains.
+		// Top bar: right-aligned circular × close button only (leaves Win11 caption controls clear if standalone).
+		topBarH := float32(52)
+		if bindings.IsStandalone && !sh.IsMacOS() {
+			topBarH = 44
+		}
 		topBar := ui.Row().Style(
 			s.Width(s.Fill),
-			s.Height(52),
+			s.Height(topBarH),
 			s.NoShrink(true),
 			s.Padding(0, 14),
 			s.Align(s.Center),
 			s.Justify(s.End),
 		)
-		if sh.IsMacOS() {
+		if sh.IsMacOS() && !isDrawer {
 			topBar.DragWindow()
 		}
 		topBar.Children(func() {
 			renderCircleIconBtn(sh, "收起右侧栏", "收起右侧栏 ("+sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")+")", "xmark", svgClose, 13.5, false, false, func() {
-				sh.InspectorOpen.Set(false)
+				bindings.InspectorOpen.Set(false)
 			})
 		})
 
@@ -81,44 +257,76 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 				}
 				b := *bot
 
-				// Local form signals bound once per activeBotID (unaffected by background unread refreshes)
-				nameSig := ui.NewSignal(b.Name)
-				avatarSig := ui.NewSignal(b.Avatar)
-				bioSig := ui.NewSignal(b.Bio)
-				promptSig := ui.NewSignal(b.SystemPrompt)
-				autoMemSig := ui.NewSignal(b.AutoMemoryEnabled)
-				pinnedSig := ui.NewSignal(b.IsPinned)
-				initialModelID := ""
-				if b.ModelID != nil {
-					initialModelID = *b.ModelID
+				// Local form signals bound once per activeBotID (unaffected by background unread refreshes).
+				b.AvatarIcon = protocol.NormalizeBotAvatarIcon(b.AvatarIcon)
+				b.AvatarColor = protocol.NormalizeBotAvatarColor(b.AvatarColor)
+				form := &inspectorBotFormState{
+					nameSig:   ui.NewSignal(b.Name),
+					iconSig:   ui.NewSignal(b.AvatarIcon),
+					colorSig:  ui.NewSignal(b.AvatarColor),
+					pinnedSig: ui.NewSignal(b.IsPinned),
+					saveErr:   ui.NewSignal(""),
+					lastSaved: b,
 				}
-				selectedModelID := ui.NewSignal(initialModelID)
-				saving := ui.NewSignal(false)
-				saveNote := ui.NewSignal("")
-				saveErr := ui.NewSignal("")
 
-				// Fine-grained reactive Hero memo: updates Hero avatar, title, and delete dialog title
-				// on rename/avatar change without tearing down Settings tab form signals on unread refreshes.
+				// Fine-grained reactive Hero memo: updates 56px Hero icon, title, pinned state, and delete dialog title
+				// on rename/icon/color/pin change without tearing down Settings tab form signals on unread refreshes.
 				heroMeta := ui.NewMemo(func() inspectorHeroMeta {
 					for _, item := range sh.App.Bots.Get() {
 						if item.ID == b.ID {
 							return inspectorHeroMeta{
-								ID:        item.ID,
-								Name:      item.Name,
-								Avatar:    item.Avatar,
-								IsDefault: item.IsDefault,
+								ID:          item.ID,
+								Name:        item.Name,
+								AvatarIcon:  protocol.NormalizeBotAvatarIcon(item.AvatarIcon),
+								AvatarColor: protocol.NormalizeBotAvatarColor(item.AvatarColor),
+								IsPinned:    item.IsPinned,
+								IsDefault:   item.IsDefault,
 							}
 						}
 					}
 					return inspectorHeroMeta{
-						ID:        b.ID,
-						Name:      b.Name,
-						Avatar:    b.Avatar,
-						IsDefault: b.IsDefault,
+						ID:          b.ID,
+						Name:        b.Name,
+						AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
+						AvatarColor: protocol.NormalizeBotAvatarColor(b.AvatarColor),
+						IsPinned:    b.IsPinned,
+						IsDefault:   b.IsDefault,
 					}
 				})
 
-				// Centered Hero: 58px multi-color geometric avatar (micro-pop on bot switch) + bold 17px Bot Name
+				// P2-4: Sync external Bot updates (sidebar right-click pin, SSE bot_updated, standalone window)
+				// into open Inspector form signals. Never clobber in-flight local PATCHes or an actively focused Name input.
+				extInit := false
+				ui.Watch(heroMeta.Get, func(cur, _ inspectorHeroMeta) {
+					if !extInit {
+						extInit = true
+						return
+					}
+					if form.inFlightCount > 0 {
+						return
+					}
+					if cur.AvatarIcon != form.iconSig.Peek() && cur.AvatarIcon != protocol.NormalizeBotAvatarIcon(form.lastSaved.AvatarIcon) {
+						form.lastSaved.AvatarIcon = cur.AvatarIcon
+						form.iconSig.Set(cur.AvatarIcon)
+					}
+					if cur.AvatarColor != form.colorSig.Peek() && cur.AvatarColor != protocol.NormalizeBotAvatarColor(form.lastSaved.AvatarColor) {
+						form.lastSaved.AvatarColor = cur.AvatarColor
+						form.colorSig.Set(cur.AvatarColor)
+					}
+					if cur.IsPinned != form.pinnedSig.Peek() && cur.IsPinned != form.lastSaved.IsPinned {
+						form.lastSaved.IsPinned = cur.IsPinned
+						form.pinnedSig.Set(cur.IsPinned)
+					}
+					if !form.nameFocused &&
+						cur.Name != form.nameSig.Peek() &&
+						strings.TrimSpace(form.nameSig.Peek()) == strings.TrimSpace(form.lastSaved.Name) &&
+						cur.Name != form.lastSaved.Name {
+						form.lastSaved.Name = cur.Name
+						form.nameSig.Set(cur.Name)
+					}
+				})
+
+				// Centered Hero: 56px Style B scene-symbol avatar (micro-pop on bot switch) + bold 17px Bot Name.
 				ui.Column().Style(
 					s.Width(s.Fill),
 					s.Align(s.Center),
@@ -126,16 +334,18 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 					s.Gap(8),
 				).Children(func() {
 					ui.Box().Style(
-						s.Size(58),
+						s.Size(56),
 						s.Align(s.Center),
 						s.Justify(s.Center),
 						ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPop220}),
 						s.Enter(s.Opacity(0.35), s.Scale(0.86), s.Rotate(-6)),
 					).Children(func() {
-						ui.Dynamic(func() {
-							hm := heroMeta.Get()
-							renderBotAvatar(sh, hm.ID, hm.Avatar, hm.Name, hm.IsDefault, 58)
-						})
+						renderBotAvatarDynamic(
+							func() string { return heroMeta.Get().AvatarIcon },
+							func() string { return heroMeta.Get().AvatarColor },
+							56,
+							52,
+						)
 					})
 					ui.Text(func() string {
 						return heroMeta.Get().Name
@@ -147,13 +357,12 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 					)
 				})
 
-				// V4.1 Motion #5: Borderless Sliding White Pill Tabs (记忆 | 设置) — ZERO outer track!
+				// Borderless Sliding White Pill Tabs (记忆 | 设置) — ZERO outer track!
 				ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 10, 14)).Children(func() {
 					ui.Box().Label("右侧栏视图").Style(
 						s.Width(s.Fill),
 						s.Height(32),
 					).Children(func() {
-						// Persistent sliding white capsule indicator (50% width, TranslatePercent 0% <-> 100%)
 						ui.Box().Style(
 							s.Position(s.Absolute),
 							s.Top(0),
@@ -164,7 +373,7 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 							sidebarSelectedStyle(),
 							ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: animTabPill220}),
 							s.Dynamic(func() s.Attr {
-								if sh.InspectorTab.Get() == InspectorTabConfig {
+								if bindings.InspectorTab.Get() == InspectorTabConfig {
 									return s.TranslatePercent(100, 0)
 								}
 								return s.TranslatePercent(0, 0)
@@ -172,8 +381,8 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 						)
 
 						ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-							renderInspectorTabBtn(sh, "记忆", InspectorTabMemory)
-							renderInspectorTabBtn(sh, "设置", InspectorTabConfig)
+							renderInspectorTabBtn(bindings.InspectorTab, "记忆", InspectorTabMemory)
+							renderInspectorTabBtn(bindings.InspectorTab, "设置", InspectorTabConfig)
 						})
 					})
 				})
@@ -181,13 +390,13 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 				// Tab Content with subtle 190ms glide-in transition
 				ui.Box().Style(s.Width(s.Fill), s.Padding(4, 14, 18, 14)).Children(func() {
 					ui.Dynamic(func() {
-						if sh.InspectorTab.Get() == InspectorTabConfig {
+						if bindings.InspectorTab.Get() == InspectorTabConfig {
 							ui.Box().Style(
 								s.Width(s.Fill),
 								ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
 								s.Enter(s.Opacity(0), s.X(6)),
 							).Children(func() {
-								renderInspectorConfigTab(sh, b, nameSig, avatarSig, bioSig, promptSig, selectedModelID, autoMemSig, pinnedSig, saving, saveNote, saveErr, deleteConfirmOpen)
+								renderInspectorConfigTab(sh, b, widthMemo, form, deleteConfirmOpen)
 							})
 							return
 						}
@@ -197,7 +406,7 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 							s.Enter(s.Opacity(0), s.X(-6)),
 						).Children(func() {
 							botIDCopy := b.ID
-							renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, sh.App.BotMemory, true)
+							renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, bindings.Memory, true, bindings.SourceWindowID)
 						})
 					})
 				})
@@ -222,7 +431,7 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 	})
 }
 
-func renderInspectorTabBtn(sh *ShellUI, title string, tabIdx int) {
+func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int) {
 	ui.ButtonBase().
 		Label("助手"+title).
 		Style(
@@ -236,11 +445,11 @@ func renderInspectorTabBtn(sh *ShellUI, title string, tabIdx int) {
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(func() {
-			sh.InspectorTab.Set(tabIdx)
+			tabSig.Set(tabIdx)
 		}).
 		Children(func() {
 			ui.Text(title).Style(s.Dynamic(func() s.Attr {
-				if sh.InspectorTab.Get() == tabIdx {
+				if tabSig.Get() == tabIdx {
 					return s.Of(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 				}
 				return s.Of(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
@@ -248,154 +457,300 @@ func renderInspectorTabBtn(sh *ShellUI, title string, tabIdx int) {
 		})
 }
 
+// renderInspectorConfigTab implements V4.4/V4.5 ultra-minimal Bot settings:
+// Strictly ONLY Name, adaptive 11-Color Swatches (6+5 < 320px / 11 single row >= 320px),
+// 4x4 16-Icon Grid, Pin Switch (atomic organize preserving section_id), and Delete button (hidden for default Fairy).
 func renderInspectorConfigTab(
 	sh *ShellUI,
 	b protocol.BotDTO,
-	nameSig, avatarSig, bioSig, promptSig, selectedModelID *ui.Signal[string],
-	autoMemSig, pinnedSig, saving *ui.Signal[bool],
-	saveNote, saveErr *ui.Signal[string],
+	widthMemo *ui.Memo[float32],
+	form *inspectorBotFormState,
 	deleteConfirmOpen *ui.Signal[bool],
 ) {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-		// V4.1 6-Color High-Contrast Bot Theme Swatches
-		ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.PaddingBottom(4)).Children(func() {
-			ui.Text("主题色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-				for _, item := range botAccentSwatches {
-					sw := item
-					ui.ButtonBase().
-						Label("主题色 "+sw.Name).
-						Tooltip(sw.Name).
-						Style(
-							s.Size(22),
-							s.Radius(999),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-							s.Hover(s.Scale(1.12)),
-							s.Pressed(s.Scale(0.92)),
-							ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: animPress120}),
-							s.Dynamic(func() s.Attr {
-								active := strings.EqualFold(botAccentHex(sh, b.ID, b.IsDefault), sw.Hex)
-								if active {
-									return s.Of(
-										s.BorderWidth(2),
-										s.BorderColor(s.Hex(sw.Hex)),
-										s.Padding(2),
-									)
-								}
-								return s.Of(s.BorderWidth(0), s.Padding(1))
-							}),
-						).
-						OnClick(func() {
-							_ = sh.App.SetBotAccentColor(b.ID, sw.Hex)
-						}).
-						Children(func() {
-							ui.Box().Style(
-								s.Width(s.Fill),
-								s.Height(s.Fill),
-								s.Radius(999),
-								s.Background(s.Hex(sw.Hex)),
-							)
-						})
+	// Capture latest authoritative non-name snapshot from App.Bots so rollback never overwrites newer unread/preview metadata.
+	buildRollbackSnapshot := func() protocol.BotDTO {
+		snap := form.lastSaved
+		if cur := sh.App.BotByID(b.ID); cur != nil {
+			merged := *cur
+			merged.Name = form.lastSaved.Name
+			merged.AvatarIcon = protocol.NormalizeBotAvatarIcon(form.lastSaved.AvatarIcon)
+			merged.AvatarColor = protocol.NormalizeBotAvatarColor(form.lastSaved.AvatarColor)
+			merged.IsPinned = form.lastSaved.IsPinned
+			snap = merged
+		}
+		return snap
+	}
+
+	rollbackToLastSaved := func(resetName bool) {
+		snap := buildRollbackSnapshot()
+		form.iconSig.Set(protocol.NormalizeBotAvatarIcon(snap.AvatarIcon))
+		form.colorSig.Set(protocol.NormalizeBotAvatarColor(snap.AvatarColor))
+		form.pinnedSig.Set(snap.IsPinned)
+		if resetName {
+			form.nameSig.Set(snap.Name)
+		}
+		sh.App.RestoreBotLocalSnapshot(snap)
+	}
+
+	// R2-P1-1 + P1-1: Synchronously enqueue PATCH into AppState's per-bot strictly FIFO queue
+	// using a single authoritative monotonic sequence, preserving rollback and retry semantics.
+	submitPatch := func(req protocol.UpdateBotRequest, optimisticMutate func(*protocol.BotDTO)) {
+		if sh.App.OfflineMode.Peek() {
+			form.saveErr.Set("当前处于离线只读模式")
+			rollbackToLastSaved(false)
+			return
+		}
+		if optimisticMutate != nil {
+			sh.App.ApplyBotLocalPreview(b.ID, optimisticMutate)
+		}
+		form.saveErr.Set("")
+		form.inFlightCount++
+
+		sh.App.EnqueueUpdateBot(context.Background(), b.ID, req, func(seq uint64, saved protocol.BotDTO, latest bool, err error) {
+			sh.App.RunOnUI(func() {
+				if form.inFlightCount > 0 {
+					form.inFlightCount--
 				}
-			})
-		})
-
-		ui.Field("名称", func() {
-			ui.TextInput(nameSig).Style(s.Width(s.Fill))
-		})
-		ui.Field("头像字符", func() {
-			ui.TextInput(avatarSig).Placeholder("留空则取名称首字").Style(s.Width(s.Fill))
-		})
-		ui.Field("简介", func() {
-			ui.TextInput(bioSig).Placeholder("选填").Style(s.Width(s.Fill))
-		})
-		ui.Field("模型", func() {
-			ui.Dynamic(func() {
-				models := sh.App.Models.Get()
-				ids := []string{""}
-				idToLabel := map[string]string{"": "跟随平台默认"}
-				for _, m := range models {
-					if m.IsEnabled && m.Provider != protocol.ProviderEmbedding {
-						ids = append(ids, m.ID)
-						idToLabel[m.ID] = m.DisplayName
-					}
+				if err == nil {
+					saved.AvatarIcon = protocol.NormalizeBotAvatarIcon(saved.AvatarIcon)
+					saved.AvatarColor = protocol.NormalizeBotAvatarColor(saved.AvatarColor)
+					form.lastSaved = saved
 				}
-				ui.SelectNamed(selectedModelID, ids, func(v string) string {
-					if lbl, ok := idToLabel[v]; ok {
-						return lbl
-					}
-					return "跟随平台默认"
-				}).Style(s.Width(s.Fill))
-			})
-		})
-		ui.Field("System Prompt", func() {
-			ui.TextArea(promptSig).Lines(4, 7).Style(s.Width(s.Fill))
-		})
-
-		kvRow("自动记住重要信息", func() {
-			ui.Switch(autoMemSig, "")
-		})
-		kvRow("侧栏置顶", func() {
-			ui.Switch(pinnedSig, "")
-		})
-
-		ui.Show(func() bool { return saveErr.Get() != "" }, func() {
-			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), saveErr)
-		})
-		ui.Show(func() bool { return saveNote.Get() != "" }, func() {
-			ui.Text(saveNote).Style(s.FontSize(11.5), s.TextColor(s.Palette.Success))
-		})
-
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.MarginTop(6)).Children(func() {
-			if !b.IsDefault {
-				dangerSoftBtn(sh, "删除助手", func() {
-					deleteConfirmOpen.Set(true)
-				})
-			} else {
-				ui.Box()
-			}
-			primaryActionBtn(sh, "保存", saving, func() {
-				n := strings.TrimSpace(nameSig.Peek())
-				if n == "" {
-					saveNote.Set("")
-					saveErr.Set("助手名称不能为空")
+				// Discard stale error/control sync if a newer edit has already been enqueued.
+				if !latest || !sh.App.IsLatestBotUpdate(b.ID, seq) {
 					return
 				}
-				saveErr.Set("")
-				saveNote.Set("")
-				saving.Set(true)
-				av := strings.TrimSpace(avatarSig.Peek())
-				bio := strings.TrimSpace(bioSig.Peek())
-				pr := promptSig.Peek()
-				auto := autoMemSig.Peek()
-				pin := pinnedSig.Peek()
-				req := protocol.UpdateBotRequest{
-					Name:              &n,
-					Avatar:            &av,
-					Bio:               &bio,
-					SystemPrompt:      &pr,
-					AutoMemoryEnabled: &auto,
-					IsPinned:          &pin,
+				if err != nil {
+					form.saveErr.Set("保存失败：" + err.Error())
+					rollbackToLastSaved(false)
+					return
 				}
-				if mid := strings.TrimSpace(selectedModelID.Peek()); mid != "" {
-					req.ModelID = &mid
-				} else {
-					req.ClearModelID = true
+				form.saveErr.Set("")
+				if form.iconSig.Peek() != saved.AvatarIcon {
+					form.iconSig.Set(saved.AvatarIcon)
 				}
-				go func() {
-					_, err := sh.App.UpdateBot(context.Background(), b.ID, req)
-					sh.App.RunOnUI(func() {
-						saving.Set(false)
-						if err != nil {
-							saveErr.Set("保存失败：" + err.Error())
-							return
-						}
-						saveErr.Set("")
-						saveNote.Set("已保存")
-					})
-				}()
+				if form.colorSig.Peek() != saved.AvatarColor {
+					form.colorSig.Set(saved.AvatarColor)
+				}
+				if form.pinnedSig.Peek() != saved.IsPinned {
+					form.pinnedSig.Set(saved.IsPinned)
+				}
 			})
 		})
+	}
+
+	// Commit all 3 instant toggle/picker fields together so rapid out-of-order color+icon clicks
+	// always converge to the latest complete selection without clobbering each other.
+	commitInstantFields := func() {
+		ic := protocol.NormalizeBotAvatarIcon(form.iconSig.Peek())
+		col := protocol.NormalizeBotAvatarColor(form.colorSig.Peek())
+		pin := form.pinnedSig.Peek()
+		submitPatch(
+			protocol.UpdateBotRequest{
+				AvatarIcon:  &ic,
+				AvatarColor: &col,
+				IsPinned:    &pin,
+			},
+			func(item *protocol.BotDTO) {
+				item.AvatarIcon = ic
+				item.AvatarColor = col
+				item.IsPinned = pin
+			},
+		)
+	}
+
+	persistName := func() {
+		trimmed := strings.TrimSpace(form.nameSig.Peek())
+		if trimmed == "" {
+			form.saveErr.Set("助手名称不能为空")
+			rollbackToLastSaved(false)
+			return
+		}
+		if utf8.RuneCountInString(trimmed) > 50 {
+			form.saveErr.Set("助手名称不能超过 50 个字符")
+			rollbackToLastSaved(false)
+			return
+		}
+		if trimmed == strings.TrimSpace(form.lastSaved.Name) {
+			form.saveErr.Set("")
+			return
+		}
+		// P1-1: Never update form.lastSaved.Name before PATCH succeeds, so retry with the same name always works!
+		n := trimmed
+		ic := protocol.NormalizeBotAvatarIcon(form.iconSig.Peek())
+		col := protocol.NormalizeBotAvatarColor(form.colorSig.Peek())
+		pin := form.pinnedSig.Peek()
+		submitPatch(
+			protocol.UpdateBotRequest{
+				Name:        &n,
+				AvatarIcon:  &ic,
+				AvatarColor: &col,
+				IsPinned:    &pin,
+			},
+			func(item *protocol.BotDTO) {
+				item.Name = n
+				item.AvatarIcon = ic
+				item.AvatarColor = col
+				item.IsPinned = pin
+			},
+		)
+	}
+
+	// Live preview as user edits Name (memory-only preview; never writes SQLite).
+	nameInit := false
+	ui.Watch(form.nameSig.Get, func(val, _ string) {
+		if !nameInit {
+			nameInit = true
+			return
+		}
+		trimmed := strings.TrimSpace(val)
+		if trimmed == strings.TrimSpace(form.lastSaved.Name) {
+			form.saveErr.Set("")
+			if cur := sh.App.BotByID(b.ID); cur != nil && cur.Name != form.lastSaved.Name {
+				sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
+					item.Name = form.lastSaved.Name
+				})
+			}
+			return
+		}
+		if trimmed == "" {
+			return
+		}
+		if utf8.RuneCountInString(trimmed) > 50 {
+			form.saveErr.Set("助手名称不能超过 50 个字符")
+			return
+		}
+		form.saveErr.Set("")
+		sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
+			item.Name = trimmed
+		})
+	})
+
+	// Immediate sync when toggling Pin switch (skip if value already matches lastSaved from rollback or external P2-4 sync).
+	pinInit := false
+	ui.Watch(form.pinnedSig.Get, func(pinned, prev bool) {
+		if !pinInit {
+			pinInit = true
+			return
+		}
+		if pinned == prev || pinned == form.lastSaved.IsPinned {
+			return
+		}
+		commitInstantFields()
+	})
+
+	// P1-1: When leaving Settings tab or closing Inspector, submit valid uncommitted Name if online;
+	// otherwise cleanly roll back any dirty in-memory preview to lastSaved.
+	ui.OnCleanup(func() {
+		form.nameFocused = false
+		trimmed := strings.TrimSpace(form.nameSig.Peek())
+		if trimmed == strings.TrimSpace(form.lastSaved.Name) {
+			return
+		}
+		if !sh.App.OfflineMode.Peek() && trimmed != "" && utf8.RuneCountInString(trimmed) <= 50 && form.inFlightCount == 0 && form.saveErr.Peek() == "" {
+			persistName()
+			return
+		}
+		if form.inFlightCount == 0 {
+			rollbackToLastSaved(true)
+		}
+	})
+
+	wideSwatchMemo := ui.NewMemo(func() bool {
+		return widthMemo != nil && widthMemo.Get() >= 320
+	})
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+		// 1. Name
+		ui.Field("名称", func() {
+			inp := ui.TextInput(form.nameSig).
+				Placeholder("例如：代码助手").
+				OnSubmit(persistName)
+			inp.Label("名称").
+				Style(s.Width(s.Fill)).
+				OnFocus(func(focused bool) {
+					form.nameFocused = focused
+					if !focused {
+						persistName()
+					}
+				})
+		})
+
+		// 2. 11-Color Dual-Mode Swatches (6+5 rows < 320px; single 11-color row >= 320px)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			ui.Text("颜色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			onSelectColor := func(_ string) {
+				commitInstantFields()
+			}
+			ui.Show(wideSwatchMemo, func() {
+				renderBotColorSwatches(
+					form.colorSig,
+					20,
+					6,
+					[][]botColorPreset{botColorPresets},
+					inspectorSurfaceColor(),
+					onSelectColor,
+				)
+			}, func() {
+				renderBotColorSwatches(
+					form.colorSig,
+					20,
+					8,
+					[][]botColorPreset{botColorPresets[:6], botColorPresets[6:]},
+					inspectorSurfaceColor(),
+					onSelectColor,
+				)
+			})
+		})
+
+		// 3. 4x4 Grid of 16 Style B Scene-Symbol Icons (live tinted with selected color; equal-width cells, max height 46)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			ui.Text("头像").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			renderBotAvatarGrid(
+				form.iconSig,
+				form.colorSig,
+				4,
+				0,
+				42,
+				26,
+				6,
+				func(_ string) {
+					commitInstantFields()
+				},
+			)
+		})
+
+		// 4. Pin Switch
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Padding(11, 0),
+			s.BorderWidth(1, 0, 0, 0),
+			s.BorderColor(s.Palette.Border),
+		).Children(func() {
+			ui.Text("侧栏置顶").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+			ui.Switch(form.pinnedSig, "").Label("侧栏置顶")
+		})
+
+		ui.Show(func() bool { return form.saveErr.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), form.saveErr)
+		})
+
+		// 5. Delete custom Bot (strictly hidden for default Fairy)
+		if !b.IsDefault {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Justify(s.Start),
+				s.Padding(11, 0, 2, 0),
+				s.BorderWidth(1, 0, 0, 0),
+				s.BorderColor(s.Palette.Border),
+			).Children(func() {
+				textLinkBtn("删除助手", s.Palette.Danger, func() {
+					deleteConfirmOpen.Set(true)
+				})
+			})
+		}
 	})
 }

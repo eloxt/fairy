@@ -53,6 +53,15 @@ func (s *Service) Bootstrap(ctx context.Context, userID string) (protocol.SyncBo
 		botDTOs = append(botDTOs, b.ToDTO())
 	}
 
+	sections, err := s.store.ListBotSections(ctx, userID)
+	if err != nil {
+		return protocol.SyncBootstrapResponse{}, err
+	}
+	sectionDTOs := make([]protocol.BotSectionDTO, 0, len(sections))
+	for _, sec := range sections {
+		sectionDTOs = append(sectionDTOs, sec.ToDTO())
+	}
+
 	models, err := s.store.ListModels(ctx, true)
 	if err != nil {
 		return protocol.SyncBootstrapResponse{}, err
@@ -86,6 +95,7 @@ func (s *Service) Bootstrap(ctx context.Context, userID string) (protocol.SyncBo
 	return protocol.SyncBootstrapResponse{
 		User:           user.ToDTO(),
 		Bots:           botDTOs,
+		BotSections:    sectionDTOs,
 		Models:         modelDTOs,
 		GlobalMemories: memDTOs,
 		ChangeSeq:      latestSeq,

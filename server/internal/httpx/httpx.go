@@ -80,6 +80,26 @@ func DecodeJSON(r *http.Request, dst any) error {
 	return nil
 }
 
+// DecodeOptionalJSON decodes a JSON body when present, allowing an empty body to leave dst at its zero value.
+func DecodeOptionalJSON(r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return NewError(http.StatusBadRequest, protocol.ErrBadRequest, "invalid JSON payload: "+err.Error())
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return NewError(http.StatusBadRequest, protocol.ErrBadRequest, "unexpected trailing content in JSON body")
+	}
+	return nil
+}
+
 func CORS(allowOrigin string, next http.Handler) http.Handler {
 	if allowOrigin == "" {
 		allowOrigin = "*"

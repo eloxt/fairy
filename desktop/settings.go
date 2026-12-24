@@ -271,7 +271,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 }
 
 func renderGlobalMemoryTab(sh *ShellUI) {
-	renderMemoryPanel(sh, protocol.MemoryScopeGlobal, nil, sh.App.GlobalMemory, false)
+	renderMemoryPanel(sh, protocol.MemoryScopeGlobal, nil, sh.App.GlobalMemory, false, "")
 }
 
 func renderPersonalUsageTab(sh *ShellUI) {
@@ -446,14 +446,12 @@ func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, b
 	}
 
 	for _, r := range rows {
-		botKey := r.BotName
-		avatar := ""
-		isDefault := false
+		iconID := protocol.DefaultBotAvatarIcon
+		colorID := protocol.DefaultBotAvatarColor
 		if r.BotID != nil && *r.BotID != "" {
-			botKey = *r.BotID
 			if found, ok := botsByID[*r.BotID]; ok {
-				avatar = found.Avatar
-				isDefault = found.IsDefault
+				iconID = protocol.NormalizeBotAvatarIcon(found.AvatarIcon)
+				colorID = protocol.NormalizeBotAvatarColor(found.AvatarColor)
 			}
 		}
 
@@ -473,7 +471,7 @@ func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, b
 			s.Gap(12),
 		).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(9), s.Grow(1), s.MinWidth(0)).Children(func() {
-				renderBotAvatar(sh, botKey, avatar, r.BotName, isDefault, 22)
+				renderBotAvatar(iconID, colorID, 20, 20)
 				ui.Text(r.BotName).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true))
 			})
 			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
