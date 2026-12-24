@@ -8,6 +8,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -17,11 +18,129 @@ type inspectorHeroMeta struct {
 	AvatarIcon  string
 	AvatarColor string
 	IsDefault   bool
+	IsPinned    bool
 }
 
-func renderInspector(sh *ShellUI, animateEnter bool) {
-	deleteConfirmOpen := ui.NewSignal(false)
+// renderInspectorResizer renders the V4.5 right-edge 1px hairline divider between Chat Canvas and
+// docked right Inspector, overlaid with an 8px invisible col-resize hotzone, 2px centered highlight
+// (neutral on hover, theme blue on drag — 100% parity with left sidebar resizer), dynamic clamping
+// protecting center chat canvas >= 420px, double-click reset to 282px, and ZERO floating pixel badges.
+func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[float32]) {
+	ctx := ui.Current()
+	hovered := ui.NewSignal(false)
+	var dragging bool
+	var startX, startW float32
 
+	ui.OnCleanup(func() {
+		if !dragging && !sh.InspectorDragging.Peek() {
+			return
+		}
+		dragging = false
+		w := model.ClampInspectorWidth(sh.App.InspectorWidth.Peek())
+		finish := func() {
+			sh.InspectorDragging.Set(false)
+			_ = sh.App.SetInspectorWidth(w)
+		}
+		if ctx != nil {
+			ctx.Post(finish)
+		} else {
+			finish()
+		}
+	})
+
+	peekDims := func() (float32, float32) {
+		var winW, leftW float32
+		if winWidthMemo != nil {
+			winW = winWidthMemo.Peek()
+		}
+		if leftWidthMemo != nil {
+			leftW = leftWidthMemo.Peek()
+		}
+		return winW, leftW
+	}
+
+	ui.Box().Style(
+		s.Width(1),
+		s.Height(s.Fill),
+		s.NoShrink(true),
+		s.Background(s.Palette.Border),
+		s.ZIndex(25),
+	).Children(func() {
+		// 8px centered invisible hit area (-3.5px left, +3.5px right of the 1px hairline)
+		grip := ui.Box().
+			Label("调整右侧栏宽度").
+			Tooltip("拖拽调整宽度（248–420px · 双击复位 282px）").
+			Style(
+				s.Position(s.Absolute),
+				s.Top(0),
+				s.Bottom(0),
+				s.Left(-3.5),
+				s.Width(8),
+				s.Cursor(s.CursorResizeColumn),
+			)
+		grip.OnHover(func(in bool) {
+			hovered.Set(in)
+		})
+		grip.OnPointer(func(ev ui.PointerEvent) {
+			switch ev.Kind {
+			case ui.PointerPress:
+				if ev.Button != 0 {
+					return
+				}
+				if ev.Clicks >= 2 {
+					dragging = false
+					sh.InspectorDragging.Set(false)
+					sh.ResetInspectorWidth()
+					return
+				}
+				dragging = true
+				startX = ev.Window.X
+				winW, leftW := peekDims()
+				startW = model.ClampInspectorWidthForWindow(sh.App.InspectorWidth.Peek(), winW, leftW)
+				sh.InspectorDragging.Set(true)
+			case ui.PointerMove:
+				if !dragging || !sh.InspectorDragging.Peek() {
+					dragging = false
+					return
+				}
+				// Dragging left widens Inspector; dragging right narrows it.
+				raw := startW - (ev.Window.X - startX)
+				winW, leftW := peekDims()
+				clamped := model.ClampInspectorWidthForWindow(raw, winW, leftW)
+				sh.App.InspectorWidth.Set(clamped)
+			case ui.PointerRelease, ui.PointerCancel:
+				if !dragging {
+					return
+				}
+				dragging = false
+				sh.InspectorDragging.Set(false)
+				_ = sh.App.SetInspectorWidth(sh.App.InspectorWidth.Peek())
+			}
+		})
+		grip.Children(func() {
+			// Centered 2px highlight indicator line: neutral on hover, theme blue on drag (ZERO pixel badges / black blocks)
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Top(0),
+				s.Bottom(0),
+				s.Left(3),
+				s.Width(2),
+				s.Dynamic(func() s.Attr {
+					if sh.InspectorDragging.Get() {
+						return s.Background(resizerDragBlueColor())
+					}
+					if hovered.Get() {
+						return s.Background(resizerHoverColor())
+					}
+					return s.Background(s.Transparent)
+				}),
+				ui.Animate(&ui.Transition{Colors: true, Animation: animHover150}),
+			).PassThrough(true)
+		})
+	})
+}
+
+func renderInspector(sh *ShellUI, animateEnter bool, widthMemo *ui.Memo[float32]) {
 	// Subscribe only to active bot ID presence so background unread refreshes on Bots
 	// never tear down active form edits or open memory dialogs.
 	activeBotID := ui.NewMemo(func() string {
@@ -36,38 +155,75 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 		}
 		return ""
 	})
+	renderInspectorForBot(sh, activeBotID, mainWindowChatBindings(sh), widthMemo, animateEnter, false)
+}
 
-	// V4.1 Motion #2: Smooth 240ms right Inspector collapse/expand (s.Collapse(true) + Opacity).
-	col := ui.Column().Style(
-		s.Width(272),
+func renderInspectorForBot(
+	sh *ShellUI,
+	activeBotID *ui.Memo[string],
+	bindings chatViewBindings,
+	widthMemo *ui.Memo[float32],
+	animateEnter bool,
+	isDrawer bool,
+) {
+	deleteConfirmOpen := ui.NewSignal(false)
+	if widthMemo == nil {
+		widthMemo = ui.NewMemo(func() float32 {
+			return model.ClampInspectorWidth(sh.App.InspectorWidth.Get())
+		})
+	}
+
+	// V4.5 Right Inspector: dynamic width (default 282px, range 248..420px, dynamically clamped by window width),
+	// disables Width transition while dragging for 1:1 pointer tracking, smooth 240ms glide otherwise.
+	col := ui.Column().Label("右侧详情栏").Style(
+		s.Width(widthMemo),
 		s.NoShrink(true),
 		s.Height(s.Fill),
 		s.Background(inspectorSurfaceColor()),
-		s.BorderWidth(0, 0, 0, 1),
-		s.BorderColor(s.Palette.Border),
 		s.Overflow(s.Clip),
-		ui.Animate(&ui.Transition{Width: true, Opacity: true, Animation: animInspector240}),
+		s.Dynamic(func() s.Attr {
+			if sh.InspectorDragging.Get() {
+				return ui.Animate(&ui.Transition{Opacity: true, Animation: animInspector240})
+			}
+			return ui.Animate(&ui.Transition{Width: true, Opacity: true, Animation: animInspector240})
+		}),
 		s.Exit(s.Collapse(true), s.Opacity(0)),
 	)
+	if isDrawer {
+		col.Style(
+			s.BorderWidth(0, 0, 0, 1),
+			s.BorderColor(s.Palette.Border),
+			s.Shadow(s.BoxShadow{
+				X:     -8,
+				Y:     0,
+				Blur:  24,
+				Color: s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(0, 0, 0, 0.36)),
+			}),
+		)
+	}
 	if animateEnter {
 		col.Style(s.Enter(s.Collapse(true), s.Opacity(0)))
 	}
 	col.Children(func() {
-		// Top 52px bar: right-aligned circular × close button only.
+		// Top bar: right-aligned circular × close button only (leaves Win11 caption controls clear if standalone).
+		topBarH := float32(52)
+		if bindings.IsStandalone && !sh.IsMacOS() {
+			topBarH = 44
+		}
 		topBar := ui.Row().Style(
 			s.Width(s.Fill),
-			s.Height(52),
+			s.Height(topBarH),
 			s.NoShrink(true),
 			s.Padding(0, 14),
 			s.Align(s.Center),
 			s.Justify(s.End),
 		)
-		if sh.IsMacOS() {
+		if sh.IsMacOS() && !isDrawer {
 			topBar.DragWindow()
 		}
 		topBar.Children(func() {
 			renderCircleIconBtn(sh, "收起右侧栏", "收起右侧栏 ("+sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")+")", "xmark", svgClose, 13.5, false, false, func() {
-				sh.InspectorOpen.Set(false)
+				bindings.InspectorOpen.Set(false)
 			})
 		})
 
@@ -91,8 +247,8 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 				saveErr := ui.NewSignal("")
 				lastSavedName := strings.TrimSpace(b.Name)
 
-				// Fine-grained reactive Hero memo: updates 56px Hero icon, title, and delete dialog title
-				// on rename/icon/color change without tearing down Settings tab form signals on unread refreshes.
+				// Fine-grained reactive Hero memo: updates 56px Hero icon, title, pinned state, and delete dialog title
+				// on rename/icon/color/pin change without tearing down Settings tab form signals on unread refreshes.
 				heroMeta := ui.NewMemo(func() inspectorHeroMeta {
 					for _, item := range sh.App.Bots.Get() {
 						if item.ID == b.ID {
@@ -102,6 +258,7 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 								AvatarIcon:  protocol.NormalizeBotAvatarIcon(item.AvatarIcon),
 								AvatarColor: protocol.NormalizeBotAvatarColor(item.AvatarColor),
 								IsDefault:   item.IsDefault,
+								IsPinned:    item.IsPinned,
 							}
 						}
 					}
@@ -111,6 +268,24 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 						AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
 						AvatarColor: protocol.NormalizeBotAvatarColor(b.AvatarColor),
 						IsDefault:   b.IsDefault,
+						IsPinned:    b.IsPinned,
+					}
+				})
+
+				// Keep local pin switch & icon/color in sync if changed from sidebar context menu or another window.
+				ui.Watch(func() bool { return heroMeta.Get().IsPinned }, func(pinned, _ bool) {
+					if pinnedSig.Peek() != pinned {
+						pinnedSig.Set(pinned)
+					}
+				})
+				ui.Watch(func() string { return heroMeta.Get().AvatarIcon }, func(ic, _ string) {
+					if iconSig.Peek() != ic {
+						iconSig.Set(ic)
+					}
+				})
+				ui.Watch(func() string { return heroMeta.Get().AvatarColor }, func(col, _ string) {
+					if colorSig.Peek() != col {
+						colorSig.Set(col)
 					}
 				})
 
@@ -161,7 +336,7 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 							sidebarSelectedStyle(),
 							ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: animTabPill220}),
 							s.Dynamic(func() s.Attr {
-								if sh.InspectorTab.Get() == InspectorTabConfig {
+								if bindings.InspectorTab.Get() == InspectorTabConfig {
 									return s.TranslatePercent(100, 0)
 								}
 								return s.TranslatePercent(0, 0)
@@ -169,8 +344,8 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 						)
 
 						ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-							renderInspectorTabBtn(sh, "记忆", InspectorTabMemory)
-							renderInspectorTabBtn(sh, "设置", InspectorTabConfig)
+							renderInspectorTabBtn(bindings.InspectorTab, "记忆", InspectorTabMemory)
+							renderInspectorTabBtn(bindings.InspectorTab, "设置", InspectorTabConfig)
 						})
 					})
 				})
@@ -178,13 +353,13 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 				// Tab Content with subtle 190ms glide-in transition
 				ui.Box().Style(s.Width(s.Fill), s.Padding(4, 14, 18, 14)).Children(func() {
 					ui.Dynamic(func() {
-						if sh.InspectorTab.Get() == InspectorTabConfig {
+						if bindings.InspectorTab.Get() == InspectorTabConfig {
 							ui.Box().Style(
 								s.Width(s.Fill),
 								ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
 								s.Enter(s.Opacity(0), s.X(6)),
 							).Children(func() {
-								renderInspectorConfigTab(sh, b, nameSig, iconSig, colorSig, pinnedSig, saveErr, &lastSavedName, deleteConfirmOpen)
+								renderInspectorConfigTab(sh, b, widthMemo, nameSig, iconSig, colorSig, pinnedSig, saveErr, &lastSavedName, deleteConfirmOpen)
 							})
 							return
 						}
@@ -194,7 +369,7 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 							s.Enter(s.Opacity(0), s.X(-6)),
 						).Children(func() {
 							botIDCopy := b.ID
-							renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, sh.App.BotMemory, true)
+							renderMemoryPanel(sh, protocol.MemoryScopeBot, &botIDCopy, bindings.Memory, true)
 						})
 					})
 				})
@@ -219,7 +394,7 @@ func renderInspector(sh *ShellUI, animateEnter bool) {
 	})
 }
 
-func renderInspectorTabBtn(sh *ShellUI, title string, tabIdx int) {
+func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int) {
 	ui.ButtonBase().
 		Label("助手"+title).
 		Style(
@@ -233,11 +408,11 @@ func renderInspectorTabBtn(sh *ShellUI, title string, tabIdx int) {
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(func() {
-			sh.InspectorTab.Set(tabIdx)
+			tabSig.Set(tabIdx)
 		}).
 		Children(func() {
 			ui.Text(title).Style(s.Dynamic(func() s.Attr {
-				if sh.InspectorTab.Get() == tabIdx {
+				if tabSig.Get() == tabIdx {
 					return s.Of(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 				}
 				return s.Of(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
@@ -245,11 +420,13 @@ func renderInspectorTabBtn(sh *ShellUI, title string, tabIdx int) {
 		})
 }
 
-// renderInspectorConfigTab implements V4.4 ultra-minimal Bot settings:
-// Strictly ONLY Name, 11-Color Swatches (6+5), 4x4 16-Icon Grid, Pin Switch, and Delete button (hidden for default Fairy).
+// renderInspectorConfigTab implements V4.4/V4.5 ultra-minimal Bot settings:
+// Strictly ONLY Name, adaptive 11-Color Swatches (6+5 < 320px / 11 single row >= 320px),
+// 4x4 16-Icon Grid, Pin Switch (atomic organize preserving section_id), and Delete button (hidden for default Fairy).
 func renderInspectorConfigTab(
 	sh *ShellUI,
 	b protocol.BotDTO,
+	widthMemo *ui.Memo[float32],
 	nameSig, iconSig, colorSig *ui.Signal[string],
 	pinnedSig *ui.Signal[bool],
 	saveErr *ui.Signal[string],
@@ -295,7 +472,7 @@ func renderInspectorConfigTab(
 		persistPatch(protocol.UpdateBotRequest{Name: &n})
 	}
 
-	// Live preview as user edits Name (updates 56px Hero, sidebar, and top capsule immediately).
+	// Live preview as user edits Name (updates 56px Hero, sidebar, top capsule, and standalone window title).
 	nameInit := false
 	ui.Watch(nameSig.Get, func(val, _ string) {
 		if !nameInit {
@@ -316,7 +493,7 @@ func renderInspectorConfigTab(
 		})
 	})
 
-	// Immediate sync when toggling Pin switch.
+	// Immediate sync when toggling Pin switch (uses V4.5 OrganizeBot to preserve section_id on unpin).
 	pinInit := false
 	ui.Watch(pinnedSig.Get, func(pinned, prev bool) {
 		if !pinInit {
@@ -326,12 +503,30 @@ func renderInspectorConfigTab(
 		if pinned == prev {
 			return
 		}
+		if cur := sh.App.BotByID(b.ID); cur != nil && cur.IsPinned == pinned {
+			return
+		}
+		if sh.App.OfflineMode.Peek() {
+			saveErr.Set("当前处于离线只读模式")
+			pinnedSig.Set(prev)
+			return
+		}
 		saveErr.Set("")
-		sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
-			item.IsPinned = pinned
-		})
 		p := pinned
-		persistPatch(protocol.UpdateBotRequest{IsPinned: &p})
+		go func() {
+			_, err := sh.App.OrganizeBot(context.Background(), b.ID, protocol.OrganizeBotRequest{IsPinned: &p})
+			sh.App.RunOnUI(func() {
+				if err != nil {
+					saveErr.Set("保存失败：" + err.Error())
+					return
+				}
+				saveErr.Set("")
+			})
+		}()
+	})
+
+	wideSwatchMemo := ui.NewMemo(func() bool {
+		return widthMemo != nil && widthMemo.Get() >= 320
 	})
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
@@ -349,27 +544,39 @@ func renderInspectorConfigTab(
 				})
 		})
 
-		// 2. 11-Color Dual-Mode Swatches (6 + 5 rows inside 244px Inspector width)
+		// 2. 11-Color Dual-Mode Swatches (6+5 rows < 320px; single 11-color row >= 320px)
 		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 			ui.Text("颜色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-			renderBotColorSwatches(
-				colorSig,
-				20,
-				8,
-				[][]botColorPreset{botColorPresets[:6], botColorPresets[6:]},
-				inspectorSurfaceColor(),
-				func(colorID string) {
-					saveErr.Set("")
-					sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
-						item.AvatarColor = colorID
-					})
-					c := colorID
-					persistPatch(protocol.UpdateBotRequest{AvatarColor: &c})
-				},
-			)
+			onSelectColor := func(colorID string) {
+				saveErr.Set("")
+				sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
+					item.AvatarColor = colorID
+				})
+				c := colorID
+				persistPatch(protocol.UpdateBotRequest{AvatarColor: &c})
+			}
+			ui.Show(wideSwatchMemo, func() {
+				renderBotColorSwatches(
+					colorSig,
+					20,
+					6,
+					[][]botColorPreset{botColorPresets},
+					inspectorSurfaceColor(),
+					onSelectColor,
+				)
+			}, func() {
+				renderBotColorSwatches(
+					colorSig,
+					20,
+					8,
+					[][]botColorPreset{botColorPresets[:6], botColorPresets[6:]},
+					inspectorSurfaceColor(),
+					onSelectColor,
+				)
+			})
 		})
 
-		// 3. 4x4 Grid of 16 Style B Scene-Symbol Icons (live tinted with selected color)
+		// 3. 4x4 Grid of 16 Style B Scene-Symbol Icons (live tinted with selected color; equal-width cells, max height 46)
 		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 			ui.Text("头像").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 			renderBotAvatarGrid(

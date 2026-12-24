@@ -60,6 +60,7 @@ var (
 	animPress120     = ui.Animation{Duration: 120 * time.Millisecond, Ease: easeGlide}
 	animModal200     = ui.Animation{Duration: 200 * time.Millisecond, Ease: easePop}
 	animCapBar240    = ui.Animation{Duration: 240 * time.Millisecond, Ease: easeGlide}
+	animDropzone160  = ui.Animation{Duration: 160 * time.Millisecond, Ease: easeGlide}
 )
 
 // ShellUI holds desktop view-layer navigation and dialog signals (decoupled from model.AppState).
@@ -70,12 +71,30 @@ type ShellUI struct {
 	AdminTab          *ui.Signal[int]
 	InspectorOpen     *ui.Signal[bool]
 	InspectorTab      *ui.Signal[int]
+	InspectorDragging *ui.Signal[bool]
 	ChatSearchOpen    *ui.Signal[bool]
 	SidebarSearchOpen *ui.Signal[bool]
 	SidebarDragging   *ui.Signal[bool]
 	PaletteState      *command.State
 	GlobalSearchHits  *ui.Signal[[]protocol.SearchMessageHitDTO]
 	NewBotDialogOpen  *ui.Signal[bool]
+
+	// V4.5 Section & Sidebar Context Menu Dialogs (never force-switch SelectedBotID).
+	SectionDialogOpen        *ui.Signal[bool]
+	SectionDialogMode        *ui.Signal[string] // "create" | "rename"
+	SectionDialogTargetID    *ui.Signal[string]
+	SectionDialogMoveBotID   *ui.Signal[string]
+	SectionDialogName        *ui.Signal[string]
+	DeleteSectionConfirmOpen *ui.Signal[bool]
+	DeleteSectionTarget      *ui.Signal[*protocol.BotSectionDTO]
+	DeleteBotConfirmOpen     *ui.Signal[bool]
+	DeleteBotTarget          *ui.Signal[*protocol.BotDTO]
+
+	// V4.5 Focused Single-Bot Standalone Window Manager (shared state keyed by botID).
+	StandaloneWindows *StandaloneWindowManager
+
+	// Optional hook registered by active sidebar drag tracker so root Escape handler cancels drag without shadowing.
+	CancelSidebarDrag func() bool
 
 	// PlatformOS optionally overrides runtime.GOOS ("darwin" / "windows") in tests.
 	PlatformOS string
@@ -94,20 +113,44 @@ func NewShellUI(app *model.AppState) *ShellUI {
 	pal.Width = 560
 	pal.Height = 340
 
-	return &ShellUI{
-		App:               app,
-		ActiveRoute:       ui.NewSignal(RouteChat),
-		SettingsTab:       ui.NewSignal(SettingsTabGeneral),
-		AdminTab:          ui.NewSignal(AdminTabModels),
-		InspectorOpen:     ui.NewSignal(true),
-		InspectorTab:      ui.NewSignal(InspectorTabMemory),
-		ChatSearchOpen:    ui.NewSignal(false),
-		SidebarSearchOpen: ui.NewSignal(false),
-		SidebarDragging:   ui.NewSignal(false),
-		PaletteState:      pal,
-		GlobalSearchHits:  ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil),
-		NewBotDialogOpen:  ui.NewSignal(false),
+	sh := &ShellUI{
+		App:                      app,
+		ActiveRoute:              ui.NewSignal(RouteChat),
+		SettingsTab:              ui.NewSignal(SettingsTabGeneral),
+		AdminTab:                 ui.NewSignal(AdminTabModels),
+		InspectorOpen:            ui.NewSignal(true),
+		InspectorTab:             ui.NewSignal(InspectorTabMemory),
+		InspectorDragging:        ui.NewSignal(false),
+		ChatSearchOpen:           ui.NewSignal(false),
+		SidebarSearchOpen:        ui.NewSignal(false),
+		SidebarDragging:          ui.NewSignal(false),
+		PaletteState:             pal,
+		GlobalSearchHits:         ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil),
+		NewBotDialogOpen:         ui.NewSignal(false),
+		SectionDialogOpen:        ui.NewSignal(false),
+		SectionDialogMode:        ui.NewSignal("create"),
+		SectionDialogTargetID:    ui.NewSignal(""),
+		SectionDialogMoveBotID:   ui.NewSignal(""),
+		SectionDialogName:        ui.NewSignal(""),
+		DeleteSectionConfirmOpen: ui.NewSignal(false),
+		DeleteSectionTarget:      ui.NewSignal[*protocol.BotSectionDTO](nil),
+		DeleteBotConfirmOpen:     ui.NewSignal(false),
+		DeleteBotTarget:          ui.NewSignal[*protocol.BotDTO](nil),
 	}
+	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
+	if app != nil {
+		prevDeleted := app.OnBotDeleted
+		app.OnBotDeleted = func(botID string) {
+			sh.StandaloneWindows.CloseForBot(botID)
+			if prevDeleted != nil {
+				prevDeleted(botID)
+			}
+		}
+		app.HasOpenWindowForBot = func(botID string) bool {
+			return sh.StandaloneWindows.HasOpen(botID)
+		}
+	}
+	return sh
 }
 
 func (sh *ShellUI) IsMacOS() bool {
@@ -157,6 +200,60 @@ func (sh *ShellUI) ResetSidebarWidth() {
 		return
 	}
 	_ = sh.App.SetSidebarState(model.DefaultSidebarWidth, false)
+}
+
+func (sh *ShellUI) ResetInspectorWidth() {
+	if sh == nil || sh.App == nil {
+		return
+	}
+	_ = sh.App.ResetInspectorWidth()
+}
+
+func (sh *ShellUI) OpenCreateSectionDialog(moveBotID string) {
+	if sh == nil {
+		return
+	}
+	sh.SectionDialogMode.Set("create")
+	sh.SectionDialogTargetID.Set("")
+	sh.SectionDialogMoveBotID.Set(moveBotID)
+	sh.SectionDialogName.Set("")
+	sh.SectionDialogOpen.Set(true)
+}
+
+func (sh *ShellUI) OpenRenameSectionDialog(sec protocol.BotSectionDTO) {
+	if sh == nil {
+		return
+	}
+	sh.SectionDialogMode.Set("rename")
+	sh.SectionDialogTargetID.Set(sec.ID)
+	sh.SectionDialogMoveBotID.Set("")
+	sh.SectionDialogName.Set(sec.Name)
+	sh.SectionDialogOpen.Set(true)
+}
+
+func (sh *ShellUI) OpenDeleteSectionDialog(sec protocol.BotSectionDTO) {
+	if sh == nil {
+		return
+	}
+	cp := sec
+	sh.DeleteSectionTarget.Set(&cp)
+	sh.DeleteSectionConfirmOpen.Set(true)
+}
+
+func (sh *ShellUI) OpenDeleteBotDialog(bot protocol.BotDTO) {
+	if sh == nil || bot.IsDefault {
+		return
+	}
+	cp := bot
+	sh.DeleteBotTarget.Set(&cp)
+	sh.DeleteBotConfirmOpen.Set(true)
+}
+
+func (sh *ShellUI) OpenStandaloneBotWindow(botID string) {
+	if sh == nil || sh.StandaloneWindows == nil || botID == "" {
+		return
+	}
+	sh.StandaloneWindows.OpenOrFocus(botID)
 }
 
 // --- V4.1 Pure Flat Themes (Unified macOS & Windows Light / Dark Surfaces, Zero Glass) ---
@@ -347,6 +444,47 @@ func subtleFillColor() s.Color {
 
 func textTertiaryColor() s.Color {
 	return s.LightDark(s.Hex("#969AA3"), s.Hex("#6C6E78"))
+}
+
+// V4.5 Sidebar Section, Drag-and-Drop, and Resizer Tokens
+func sectionHeaderTextColor() s.Color {
+	return s.LightDark(s.Hex("#6E7380"), s.Hex("#8E93A0"))
+}
+
+func sectionHeaderHoverColor() s.Color {
+	return s.LightDark(s.Hex("#374151"), s.Hex("#D1D5DB"))
+}
+
+func compactRailHairlineColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(255, 255, 255, 0.12))
+}
+
+func ungroupedHairlineColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.06))
+}
+
+func dragAccentBlueColor() s.Color {
+	return s.LightDark(s.Hex("#1D84FF"), s.Hex("#4DA3FF"))
+}
+
+func dragDropTintColor() s.Color {
+	return s.LightDark(s.RGBA(29, 132, 255, 0.06), s.RGBA(77, 163, 255, 0.12))
+}
+
+func dragSectionTintColor() s.Color {
+	return s.LightDark(s.RGBA(29, 132, 255, 0.05), s.RGBA(77, 163, 255, 0.09))
+}
+
+func dragDashedBorderColor() s.Color {
+	return s.LightDark(s.Hex("#C5CBD4"), s.Hex("#3D404D"))
+}
+
+func resizerHoverColor() s.Color {
+	return s.LightDark(s.Hex("#C4C9D4"), s.Hex("#444754"))
+}
+
+func resizerDragBlueColor() s.Color {
+	return s.LightDark(s.Hex("#1D84FF"), s.Hex("#4DA3FF"))
 }
 
 func dangerSoftColor() s.Color {

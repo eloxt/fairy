@@ -2403,3 +2403,201 @@ func TestStreamMemoryEventSilentNoToast(t *testing.T) {
 		t.Fatalf("expected persisted completed assistant message, got %+v", msgs)
 	}
 }
+
+func TestV45SQLiteIdempotentMigrationAndLocalPrefs(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_v44.db")
+	// Simulate a pre-V4.5 SQLite database (no cached_bot_sections table, no section_id/sort_order/pinned_order columns).
+	legacyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	legacySchema := `
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE cached_bots (
+	user_id TEXT NOT NULL,
+	bot_id TEXT NOT NULL,
+	is_pinned INTEGER NOT NULL DEFAULT 0,
+	last_message_at INTEGER NOT NULL DEFAULT 0,
+	avatar_icon TEXT NOT NULL DEFAULT 'spark',
+	avatar_color TEXT NOT NULL DEFAULT 'emerald',
+	payload TEXT NOT NULL,
+	PRIMARY KEY (user_id, bot_id)
+);
+INSERT INTO cached_bots (user_id, bot_id, is_pinned, last_message_at, avatar_icon, avatar_color, payload)
+VALUES ('u1', 'bot-legacy', 1, 0, 'spark', 'emerald', '{"id":"bot-legacy","user_id":"u1","name":"Fairy","avatar_icon":"spark","avatar_color":"emerald","is_default":true,"is_pinned":true}');
+`
+	if _, err := legacyDB.Exec(legacySchema); err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	_ = legacyDB.Close()
+
+	// Re-open with V4.5 OpenLocalStore -> must upgrade idempotently without losing legacy rows.
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore upgrade: %v", err)
+	}
+	defer st.Close()
+
+	bots, err := st.ListBots("u1")
+	if err != nil || len(bots) != 1 || bots[0].ID != "bot-legacy" || bots[0].SectionID != nil {
+		t.Fatalf("expected legacy bot preserved after V4.5 migration, got bots=%+v err=%v", bots, err)
+	}
+
+	now := time.Now().UTC()
+	sec := protocol.BotSectionDTO{ID: "sec-1", UserID: "u1", Name: "工作", SortOrder: 10, CreatedAt: now, UpdatedAt: now}
+	if err := st.UpsertBotSection("u1", sec); err != nil {
+		t.Fatalf("UpsertBotSection: %v", err)
+	}
+	secID := "sec-1"
+	bots[0].SectionID = &secID
+	bots[0].SortOrder = 20
+	bots[0].PinnedOrder = 5
+	if err := st.UpsertBot("u1", bots[0]); err != nil {
+		t.Fatalf("UpsertBot with section_id/sort_order/pinned_order: %v", err)
+	}
+	reloaded, err := st.ListBots("u1")
+	if err != nil || len(reloaded) != 1 || reloaded[0].SectionID == nil || *reloaded[0].SectionID != "sec-1" || reloaded[0].SortOrder != 20 || reloaded[0].PinnedOrder != 5 {
+		t.Fatalf("expected V4.5 columns persisted, got %+v err=%v", reloaded, err)
+	}
+
+	// Deleting a cached section MUST clear section_id on bots while preserving the bots themselves.
+	if err := st.DeleteBotSection("u1", "sec-1"); err != nil {
+		t.Fatalf("DeleteBotSection: %v", err)
+	}
+	afterDel, err := st.ListBots("u1")
+	if err != nil || len(afterDel) != 1 || afterDel[0].SectionID != nil {
+		t.Fatalf("DeleteBotSection must clear section_id without deleting bot, got %+v err=%v", afterDel, err)
+	}
+	secs, err := st.ListBotSections("u1")
+	if err != nil || len(secs) != 0 {
+		t.Fatalf("expected 0 cached sections after delete, got %+v err=%v", secs, err)
+	}
+
+	// LocalPrefs: InspectorWidth (default 282, clamped 248..420) & CollapsedSectionIDs persistence.
+	prefs, err := st.LoadPrefs()
+	if err != nil {
+		t.Fatalf("LoadPrefs default: %v", err)
+	}
+	if prefs.InspectorWidth != DefaultInspectorWidth {
+		t.Fatalf("expected default InspectorWidth=%.0f, got %.1f", DefaultInspectorWidth, prefs.InspectorWidth)
+	}
+	prefs.InspectorWidth = 360
+	prefs.CollapsedSectionIDs = []string{"sec-a", "sec-b"}
+	if err := st.SavePrefs(prefs); err != nil {
+		t.Fatalf("SavePrefs: %v", err)
+	}
+	prefs2, err := st.LoadPrefs()
+	if err != nil {
+		t.Fatalf("LoadPrefs reload: %v", err)
+	}
+	if prefs2.InspectorWidth != 360 || len(prefs2.CollapsedSectionIDs) != 2 {
+		t.Fatalf("expected persisted InspectorWidth=360 & 2 collapsed sections, got %+v", prefs2)
+	}
+	if got := ClampInspectorWidthForWindow(420, 1000, 240); got != 340 {
+		t.Fatalf("expected ClampInspectorWidthForWindow(420, 1000, 240)=340 protecting 420px canvas, got %.1f", got)
+	}
+}
+
+func TestV45OrganizeRollbackMarkReadAndPerBotWindowState(t *testing.T) {
+	var failOrganize atomic.Bool
+	var markReadCalls atomic.Int32
+	now := time.Now().UTC()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/b2/organize":
+			if failOrganize.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":{"code":"ERR_INTERNAL","message":"boom"}}`))
+				return
+			}
+			var req protocol.OrganizeBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			b2 := protocol.BotDTO{ID: "b2", UserID: "u1", Name: "WorkBot", IsPinned: req.IsPinned != nil && *req.IsPinned, SectionID: req.SectionID, CreatedAt: now, UpdatedAt: now}
+			writeOK(w, http.StatusOK, protocol.OrganizeBotResponse{Bot: b2, Bots: []protocol.BotDTO{
+				{ID: "b1", UserID: "u1", Name: "Fairy", IsDefault: true, IsPinned: true, CreatedAt: now, UpdatedAt: now},
+				b2,
+			}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/b2/read":
+			markReadCalls.Add(1)
+			secWork := "sec-work"
+			writeOK(w, http.StatusOK, protocol.BotDTO{
+				ID:          "b2",
+				UserID:      "u1",
+				Name:        "WorkBot",
+				SectionID:   &secWork,
+				UnreadCount: 0,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/bots/b2":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			writeOK(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "v45_state.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	sec := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-v45", sec, srv.Client())
+	app := NewAppState(st, client, sec)
+	defer app.Shutdown()
+
+	var deletedBotID string
+	app.OnBotDeleted = func(botID string) { deletedBotID = botID }
+
+	secWork := "sec-work"
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.Gate.Set(GateReady)
+	app.Bots.Set([]protocol.BotDTO{
+		{ID: "b1", UserID: "u1", Name: "Fairy", IsDefault: true, IsPinned: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "b2", UserID: "u1", Name: "WorkBot", IsPinned: false, SectionID: &secWork, UnreadCount: 3, CreatedAt: now, UpdatedAt: now},
+	})
+	app.SelectedBotID.Set("b1")
+
+	// 1. OrganizeBot failure rolls back optimistic state cleanly.
+	failOrganize.Store(true)
+	pinTrue := true
+	if _, err := app.OrganizeBot(context.Background(), "b2", protocol.OrganizeBotRequest{IsPinned: &pinTrue}); err == nil {
+		t.Fatalf("expected OrganizeBot error when server returns 500")
+	}
+	if b2 := app.BotByID("b2"); b2 == nil || b2.IsPinned || b2.SectionID == nil || *b2.SectionID != secWork {
+		t.Fatalf("expected OrganizeBot rollback to preserve original state, got %+v", b2)
+	}
+
+	// 2. MarkBotRead clears unread on b2 WITHOUT switching SelectedBotID away from b1.
+	if _, err := app.MarkBotRead(context.Background(), "b2"); err != nil {
+		t.Fatalf("MarkBotRead: %v", err)
+	}
+	if app.SelectedBotID.Peek() != "b1" {
+		t.Fatalf("MarkBotRead must NOT switch SelectedBotID, got %s", app.SelectedBotID.Peek())
+	}
+	if b2 := app.BotByID("b2"); b2 == nil || b2.UnreadCount != 0 {
+		t.Fatalf("expected b2 UnreadCount=0 after MarkBotRead, got %+v", b2)
+	}
+	if markReadCalls.Load() != 1 {
+		t.Fatalf("expected 1 POST /v1/bots/b2/read call, got %d", markReadCalls.Load())
+	}
+
+	// 3. Per-bot BotChatState isolation & OnBotDeleted trigger.
+	bs1 := app.BotState("b1")
+	bs2 := app.BotState("b2")
+	bs1.ComposerText.Set("draft for fairy")
+	bs2.ComposerText.Set("draft for workbot")
+	if bs1.ComposerText.Peek() != "draft for fairy" || bs2.ComposerText.Peek() != "draft for workbot" {
+		t.Fatalf("expected isolated per-bot composer state")
+	}
+	if err := app.DeleteBot(context.Background(), "b2"); err != nil {
+		t.Fatalf("DeleteBot: %v", err)
+	}
+	if deletedBotID != "b2" {
+		t.Fatalf("expected OnBotDeleted('b2') callback, got %q", deletedBotID)
+	}
+}

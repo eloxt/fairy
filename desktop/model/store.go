@@ -32,7 +32,12 @@ const (
 	MaxSidebarWidth                 float32 = 340
 	CompactSidebarWidth             float32 = 88
 	SidebarCompactCollapseThreshold float32 = 148
-	SidebarCompactExpandThreshold   float32 = 120
+	SidebarCompactExpandThreshold   float32 = 132
+
+	DefaultInspectorWidth float32 = 282
+	MinInspectorWidth     float32 = 248
+	MaxInspectorWidth     float32 = 420
+	MinChatCanvasWidth    float32 = 420
 )
 
 // ClampSidebarWidth normalizes a persisted or dragged expanded sidebar width into [180, 340].
@@ -51,16 +56,60 @@ func ClampSidebarWidth(w float32) float32 {
 	return r
 }
 
+// ClampInspectorWidth normalizes a persisted or dragged right Inspector width into [248, 420].
+// Non-positive or NaN values fall back to DefaultInspectorWidth (282).
+func ClampInspectorWidth(w float32) float32 {
+	if math.IsNaN(float64(w)) || math.IsInf(float64(w), 0) || w <= 0 {
+		return DefaultInspectorWidth
+	}
+	r := float32(math.Round(float64(w)))
+	if r < MinInspectorWidth {
+		return MinInspectorWidth
+	}
+	if r > MaxInspectorWidth {
+		return MaxInspectorWidth
+	}
+	return r
+}
+
+// EffectiveMaxInspectorWidth computes the maximum Inspector width that preserves
+// at least MinChatCanvasWidth (420px) for the center conversation canvas.
+func EffectiveMaxInspectorWidth(windowWidth, leftSidebarWidth float32) float32 {
+	if windowWidth <= 0 {
+		return MaxInspectorWidth
+	}
+	avail := windowWidth - leftSidebarWidth - MinChatCanvasWidth
+	if avail < MinInspectorWidth {
+		return MinInspectorWidth
+	}
+	if avail > MaxInspectorWidth {
+		return MaxInspectorWidth
+	}
+	return float32(math.Floor(float64(avail)))
+}
+
+// ClampInspectorWidthForWindow clamps w into [248, EffectiveMaxInspectorWidth(windowWidth, leftSidebarWidth)].
+func ClampInspectorWidthForWindow(w, windowWidth, leftSidebarWidth float32) float32 {
+	clamped := ClampInspectorWidth(w)
+	effMax := EffectiveMaxInspectorWidth(windowWidth, leftSidebarWidth)
+	if clamped > effMax {
+		return effMax
+	}
+	return clamped
+}
+
 // LocalPrefs holds non-sensitive desktop preferences persisted locally.
 type LocalPrefs struct {
-	ServerURL      string
-	LastUserID     string
-	DeviceID       string
-	GlobalShortcut string
-	AutoUpdate     bool
-	Appearance     string  // "auto" | "light" | "dark"
-	SidebarWidth   float32 // 180..340, default 240 (expanded width)
-	SidebarCompact bool    // 88px icon-only rail mode, default false
+	ServerURL           string
+	LastUserID          string
+	DeviceID            string
+	GlobalShortcut      string
+	AutoUpdate          bool
+	Appearance          string   // "auto" | "light" | "dark"
+	SidebarWidth        float32  // 180..340, default 240 (expanded width)
+	SidebarCompact      bool     // 88px icon-only rail mode, default false
+	InspectorWidth      float32  // 248..420, default 282
+	CollapsedSectionIDs []string // locally remembered collapsed section IDs
 }
 
 // LocalStore provides zero-cgo SQLite local caching isolated strictly by user_id.
@@ -115,6 +164,13 @@ func (s *LocalStore) migrate() error {
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			payload TEXT NOT NULL
 		);`,
+		`CREATE TABLE IF NOT EXISTS cached_bot_sections (
+			user_id TEXT NOT NULL,
+			section_id TEXT NOT NULL,
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			payload TEXT NOT NULL,
+			PRIMARY KEY (user_id, section_id)
+		);`,
 		`CREATE TABLE IF NOT EXISTS cached_bots (
 			user_id TEXT NOT NULL,
 			bot_id TEXT NOT NULL,
@@ -122,6 +178,9 @@ func (s *LocalStore) migrate() error {
 			last_message_at INTEGER NOT NULL DEFAULT 0,
 			avatar_icon TEXT NOT NULL DEFAULT 'spark',
 			avatar_color TEXT NOT NULL DEFAULT 'emerald',
+			section_id TEXT,
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			pinned_order INTEGER NOT NULL DEFAULT 0,
 			payload TEXT NOT NULL,
 			PRIMARY KEY (user_id, bot_id)
 		);`,
@@ -213,6 +272,21 @@ func (s *LocalStore) ensureCachedBotsAvatarColumns() error {
 			return fmt.Errorf("sqlite add cached_bots.avatar_color: %w", err)
 		}
 	}
+	if !cols["section_id"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_bots ADD COLUMN section_id TEXT`); err != nil {
+			return fmt.Errorf("sqlite add cached_bots.section_id: %w", err)
+		}
+	}
+	if !cols["sort_order"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_bots ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("sqlite add cached_bots.sort_order: %w", err)
+		}
+	}
+	if !cols["pinned_order"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_bots ADD COLUMN pinned_order INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("sqlite add cached_bots.pinned_order: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -238,6 +312,7 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 		Appearance:     "auto",
 		SidebarWidth:   DefaultSidebarWidth,
 		SidebarCompact: false,
+		InspectorWidth: DefaultInspectorWidth,
 	}
 	if v, err := s.getMeta("server_url"); err == nil && strings.TrimSpace(v) != "" {
 		p.ServerURL = strings.TrimSpace(v)
@@ -274,7 +349,39 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 		// Smoothly migrate legacy V4.1 sidebar_collapsed=true into V4.2 88px icon-only rail mode.
 		p.SidebarCompact = legacy == "1" || strings.EqualFold(strings.TrimSpace(legacy), "true")
 	}
+	if v, err := s.getMeta("inspector_width"); err == nil && strings.TrimSpace(v) != "" {
+		if f, parseErr := strconv.ParseFloat(strings.TrimSpace(v), 32); parseErr == nil {
+			p.InspectorWidth = ClampInspectorWidth(float32(f))
+		}
+	}
+	if v, err := s.getMeta("collapsed_section_ids"); err == nil && strings.TrimSpace(v) != "" {
+		var ids []string
+		if json.Unmarshal([]byte(v), &ids) == nil {
+			p.CollapsedSectionIDs = normalizeSectionIDList(ids)
+		}
+	}
 	return p, nil
+}
+
+func normalizeSectionIDList(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (s *LocalStore) SavePrefs(p LocalPrefs) error {
@@ -319,6 +426,17 @@ func (s *LocalStore) SavePrefs(p LocalPrefs) error {
 		sc = "1"
 	}
 	if err := s.setMeta("sidebar_compact", sc); err != nil {
+		return err
+	}
+	iw := ClampInspectorWidth(p.InspectorWidth)
+	if err := s.setMeta("inspector_width", strconv.Itoa(int(iw))); err != nil {
+		return err
+	}
+	collapsedJSON, err := json.Marshal(normalizeSectionIDList(p.CollapsedSectionIDs))
+	if err != nil {
+		return err
+	}
+	if err := s.setMeta("collapsed_section_ids", string(collapsedJSON)); err != nil {
 		return err
 	}
 	return nil
@@ -397,6 +515,121 @@ func (s *LocalStore) ListModels() ([]protocol.ModelDTO, error) {
 	return out, rows.Err()
 }
 
+func (s *LocalStore) ReplaceBotSections(userID string, sections []protocol.BotSectionDTO) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM cached_bot_sections WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	for _, sec := range sections {
+		if err := upsertBotSectionTx(tx, userID, sec); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *LocalStore) UpsertBotSection(userID string, sec protocol.BotSectionDTO) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := upsertBotSectionTx(tx, userID, sec); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upsertBotSectionTx(tx *sql.Tx, userID string, sec protocol.BotSectionDTO) error {
+	raw, err := json.Marshal(sec)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(
+		`INSERT INTO cached_bot_sections(user_id, section_id, sort_order, payload) VALUES(?, ?, ?, ?)
+		 ON CONFLICT(user_id, section_id) DO UPDATE SET sort_order=excluded.sort_order, payload=excluded.payload`,
+		userID, sec.ID, sec.SortOrder, string(raw),
+	)
+	return err
+}
+
+// DeleteBotSection removes the cached section and clears section_id on all cached bots in that section
+// without deleting any bot (PRD v1.6 safety invariant).
+func (s *LocalStore) DeleteBotSection(userID, sectionID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM cached_bot_sections WHERE user_id = ? AND section_id = ?`, userID, sectionID); err != nil {
+		return err
+	}
+	rows, err := tx.Query(`SELECT payload FROM cached_bots WHERE user_id = ? AND section_id = ?`, userID, sectionID)
+	if err != nil {
+		return err
+	}
+	var affected []protocol.BotDTO
+	for rows.Next() {
+		var raw string
+		if scanErr := rows.Scan(&raw); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		var b protocol.BotDTO
+		if json.Unmarshal([]byte(raw), &b) == nil && b.ID != "" {
+			b.SectionID = nil
+			affected = append(affected, b)
+		}
+	}
+	_ = rows.Close()
+	for _, b := range affected {
+		if err := upsertBotTx(tx, userID, b); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE cached_bots SET section_id = NULL WHERE user_id = ? AND section_id = ?`, userID, sectionID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *LocalStore) ListBotSections(userID string) ([]protocol.BotSectionDTO, error) {
+	rows, err := s.db.Query(`SELECT payload FROM cached_bot_sections WHERE user_id = ? ORDER BY sort_order ASC, section_id ASC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.BotSectionDTO
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var sec protocol.BotSectionDTO
+		if json.Unmarshal([]byte(raw), &sec) == nil && sec.ID != "" {
+			out = append(out, sec)
+		}
+	}
+	sortBotSections(out)
+	return out, rows.Err()
+}
+
+func sortBotSections(sections []protocol.BotSectionDTO) {
+	sort.SliceStable(sections, func(i, j int) bool {
+		if sections[i].SortOrder != sections[j].SortOrder {
+			return sections[i].SortOrder < sections[j].SortOrder
+		}
+		if !sections[i].CreatedAt.Equal(sections[j].CreatedAt) {
+			return sections[i].CreatedAt.Before(sections[j].CreatedAt)
+		}
+		return sections[i].ID < sections[j].ID
+	})
+}
+
 func (s *LocalStore) ReplaceBots(userID string, bots []protocol.BotDTO) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -448,10 +681,14 @@ func upsertBotTx(tx *sql.Tx, userID string, b protocol.BotDTO) error {
 	} else {
 		lastAt = b.UpdatedAt.UTC().UnixNano()
 	}
+	var secID sql.NullString
+	if b.SectionID != nil && strings.TrimSpace(*b.SectionID) != "" {
+		secID = sql.NullString{String: strings.TrimSpace(*b.SectionID), Valid: true}
+	}
 	_, err = tx.Exec(
-		`INSERT INTO cached_bots(user_id, bot_id, is_pinned, last_message_at, avatar_icon, avatar_color, payload) VALUES(?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(user_id, bot_id) DO UPDATE SET is_pinned=excluded.is_pinned, last_message_at=excluded.last_message_at, avatar_icon=excluded.avatar_icon, avatar_color=excluded.avatar_color, payload=excluded.payload`,
-		userID, b.ID, pinned, lastAt, b.AvatarIcon, b.AvatarColor, string(raw),
+		`INSERT INTO cached_bots(user_id, bot_id, is_pinned, last_message_at, avatar_icon, avatar_color, section_id, sort_order, pinned_order, payload) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id, bot_id) DO UPDATE SET is_pinned=excluded.is_pinned, last_message_at=excluded.last_message_at, avatar_icon=excluded.avatar_icon, avatar_color=excluded.avatar_color, section_id=excluded.section_id, sort_order=excluded.sort_order, pinned_order=excluded.pinned_order, payload=excluded.payload`,
+		userID, b.ID, pinned, lastAt, b.AvatarIcon, b.AvatarColor, secID, b.SortOrder, b.PinnedOrder, string(raw),
 	)
 	return err
 }
@@ -481,7 +718,7 @@ func (s *LocalStore) DeleteBot(userID, botID string) error {
 }
 
 func (s *LocalStore) ListBots(userID string) ([]protocol.BotDTO, error) {
-	rows, err := s.db.Query(`SELECT payload, avatar_icon, avatar_color FROM cached_bots WHERE user_id = ? ORDER BY is_pinned DESC, last_message_at DESC, bot_id ASC`, userID)
+	rows, err := s.db.Query(`SELECT payload, avatar_icon, avatar_color, section_id, sort_order, pinned_order FROM cached_bots WHERE user_id = ? ORDER BY is_pinned DESC, pinned_order ASC, sort_order ASC, last_message_at DESC, bot_id ASC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -489,7 +726,9 @@ func (s *LocalStore) ListBots(userID string) ([]protocol.BotDTO, error) {
 	var out []protocol.BotDTO
 	for rows.Next() {
 		var raw, colIcon, colColor string
-		if err := rows.Scan(&raw, &colIcon, &colColor); err != nil {
+		var colSecID sql.NullString
+		var colSortOrder, colPinnedOrder int
+		if err := rows.Scan(&raw, &colIcon, &colColor, &colSecID, &colSortOrder, &colPinnedOrder); err != nil {
 			return nil, err
 		}
 		var b protocol.BotDTO
@@ -507,6 +746,16 @@ func (s *LocalStore) ListBots(userID string) ([]protocol.BotDTO, error) {
 			if strings.TrimSpace(b.AvatarColor) == "" {
 				b.AvatarColor = colColor
 			}
+			if b.SectionID == nil && colSecID.Valid && strings.TrimSpace(colSecID.String) != "" {
+				id := strings.TrimSpace(colSecID.String)
+				b.SectionID = &id
+			}
+			if b.SortOrder == 0 && colSortOrder != 0 {
+				b.SortOrder = colSortOrder
+			}
+			if b.PinnedOrder == 0 && colPinnedOrder != 0 {
+				b.PinnedOrder = colPinnedOrder
+			}
 			out = append(out, normalizeBotDTO(b))
 		}
 	}
@@ -518,6 +767,16 @@ func sortBots(bots []protocol.BotDTO) {
 	sort.SliceStable(bots, func(i, j int) bool {
 		if bots[i].IsPinned != bots[j].IsPinned {
 			return bots[i].IsPinned
+		}
+		orderI, orderJ := bots[i].SortOrder, bots[j].SortOrder
+		if bots[i].IsPinned {
+			orderI, orderJ = bots[i].PinnedOrder, bots[j].PinnedOrder
+		}
+		if orderI != orderJ {
+			return orderI < orderJ
+		}
+		if !bots[i].CreatedAt.IsZero() && !bots[j].CreatedAt.IsZero() && !bots[i].CreatedAt.Equal(bots[j].CreatedAt) {
+			return bots[i].CreatedAt.Before(bots[j].CreatedAt)
 		}
 		ti := bots[i].UpdatedAt
 		if bots[i].LastMessageAt != nil {
@@ -759,7 +1018,7 @@ func (s *LocalStore) ClearUserData(userID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, tbl := range []string{"cached_users", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "sync_cursors", "drafts"} {
+	for _, tbl := range []string{"cached_users", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "sync_cursors", "drafts"} {
 		if _, err := tx.Exec(`DELETE FROM `+tbl+` WHERE user_id = ?`, userID); err != nil {
 			return err
 		}

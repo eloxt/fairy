@@ -35,9 +35,13 @@ func renderRootView(sh *ShellUI) {
 			sh.ActiveRoute.Set(RouteChat)
 			sh.PaletteState.Open.Set(false)
 			sh.NewBotDialogOpen.Set(false)
+			sh.SectionDialogOpen.Set(false)
+			sh.DeleteSectionConfirmOpen.Set(false)
+			sh.DeleteBotConfirmOpen.Set(false)
 			sh.ChatSearchOpen.Set(false)
 			sh.SidebarSearchOpen.Set(false)
 			sh.App.BotSearchQuery.Set("")
+			sh.StandaloneWindows.CloseAll()
 		}
 	})
 
@@ -93,6 +97,9 @@ func renderRootView(sh *ShellUI) {
 		sh.ChatSearchOpen.Set(!sh.ChatSearchOpen.Peek())
 	})
 	ui.Shortcut(0, ui.KeyEscape, func() {
+		if sh.CancelSidebarDrag != nil && sh.CancelSidebarDrag() {
+			return
+		}
 		if sh.ChatSearchOpen.Peek() {
 			sh.ChatSearchOpen.Set(false)
 		}
@@ -111,6 +118,26 @@ func renderRootView(sh *ShellUI) {
 		ctx.Root().Style(s.Background(canvasSurfaceColor()))
 	}
 
+	winWidthMemo := ui.NewMemo(func() float32 {
+		if ctx == nil {
+			return 1280
+		}
+		w := ctx.Size().Get().Width
+		if w <= 0 {
+			return 1280
+		}
+		return w
+	})
+	leftWidthMemo := ui.NewMemo(func() float32 {
+		if sh.App.SidebarCompact.Get() {
+			return model.CompactSidebarWidth
+		}
+		return model.ClampSidebarWidth(sh.App.SidebarWidth.Get())
+	})
+	inspectorWidthMemo := ui.NewMemo(func() float32 {
+		return model.ClampInspectorWidthForWindow(sh.App.InspectorWidth.Get(), winWidthMemo.Get(), leftWidthMemo.Get())
+	})
+
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
@@ -128,9 +155,9 @@ func renderRootView(sh *ShellUI) {
 					return
 				}
 
-				// V4.2 Instant (0ms) Full-Width Route Switch (zero fade/translate transition):
+				// V4.2/V4.5 Instant (0ms) Full-Width Route Switch (zero fade/translate transition):
 				// - RouteSettings / RouteAdmin: 2-column full-width layout (208px gray nav rail + pure white canvas)
-				// - RouteChat: 3-column pure flat layout (resizable/compact 88px gray sidebar + pure white chat + collapsible 272px gray Inspector)
+				// - RouteChat: 3-column pure flat layout (resizable/compact 88px gray sidebar + pure white chat + resizable 248-420px Inspector)
 				switch sh.ActiveRoute.Get() {
 				case RouteSettings:
 					renderSettingsView(sh)
@@ -146,9 +173,9 @@ func renderRootView(sh *ShellUI) {
 						renderSidebar(sh)
 						// Drag Resize Handle between Sidebar and Chat Canvas
 						renderSidebarResizer(sh)
-						// Center Pure-White Chat Canvas
+						// Center Pure-White Chat Canvas (protected >= 420px via Inspector dynamic clamp)
 						renderChatArea(sh)
-						// Collapsible Right Inspector 272px
+						// Collapsible & Resizable Right Inspector (default 282px, range 248..420px)
 						ui.Show(func() bool {
 							open := sh.InspectorOpen.Get()
 							if !open {
@@ -156,7 +183,8 @@ func renderRootView(sh *ShellUI) {
 							}
 							return open
 						}, func() {
-							renderInspector(sh, inspectorCanEnter)
+							renderInspectorResizer(sh, winWidthMemo, leftWidthMemo)
+							renderInspector(sh, inspectorCanEnter, inspectorWidthMemo)
 						})
 					})
 				}
@@ -164,9 +192,11 @@ func renderRootView(sh *ShellUI) {
 		})
 	})
 
-	// Global dialogs & overlays: Cmd/Ctrl+K Command Palette, New Bot Dialog, 409 Memory Conflict Modal
+	// Global dialogs & overlays: Cmd/Ctrl+K Command Palette, New Bot Dialog, Section/Delete Dialogs, 409 Memory Conflict Modal
 	renderCommandPalette(sh)
 	renderNewBotDialog(sh)
+	renderSectionDialogs(sh)
+	renderSidebarDeleteBotDialog(sh)
 	renderMemoryConflictDialog(sh)
 }
 

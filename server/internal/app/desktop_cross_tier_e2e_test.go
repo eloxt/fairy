@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -282,5 +283,177 @@ func TestCrossTier_DesktopModelAgainstRealServer(t *testing.T) {
 	// Custom bot can be deleted cleanly
 	if err := ownerDesktop.DeleteBot(ctx, createdBot.ID); err != nil {
 		t.Fatalf("ownerDesktop.DeleteBot custom bot: %v", err)
+	}
+}
+
+// TestCrossTier_V45SectionsOrganizeMarkReadAndRealtimeSync verifies V4.5 desktop/model
+// against the real Fairy HTTP + SSE server end-to-end:
+//   - Section CRUD + CreateBotSectionAndMoveBot + ReorderBotSections + non-destructive DeleteBotSection
+//   - Atomic OrganizeBot (pin -> unpin preserving section_id -> move to ungrouped)
+//   - Idempotent MarkBotRead without switching SelectedBotID
+//   - Dual-client real-time SSE propagation (sections, organize, bot deletion callback)
+func TestCrossTier_V45SectionsOrganizeMarkReadAndRealtimeSync(t *testing.T) {
+	fp := llm.NewFakeProvider(
+		llm.FakeStreamStep{
+			Chunks: []string{"Hello from ", "WorkBot!"},
+			Usage:  llm.TokenUsage{InputTokens: 12, OutputTokens: 6},
+		},
+	)
+	env, _, _, _ := newPhase2TestEnv(t, fp, nil)
+	ctx := context.Background()
+
+	var uiMu sync.Mutex
+	serializedDispatch := func(fn func()) {
+		uiMu.Lock()
+		defer uiMu.Unlock()
+		fn()
+	}
+
+	clientA := newDesktopStateForServer(t, env.server.URL, "desktop-v45-a")
+	clientB := newDesktopStateForServer(t, env.server.URL, "desktop-v45-b")
+	clientA.SetDispatch(serializedDispatch)
+	clientB.SetDispatch(serializedDispatch)
+
+	if err := clientA.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("clientA.Login: %v", err)
+	}
+	if err := clientB.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("clientB.Login: %v", err)
+	}
+	clientA.StartRealtimeLoopIfReady()
+	clientB.StartRealtimeLoopIfReady()
+
+	var clientBDeletedBot string
+	deletedCh := make(chan string, 2)
+	clientB.OnBotDeleted = func(botID string) {
+		clientBDeletedBot = botID
+		select {
+		case deletedCh <- botID:
+		default:
+		}
+	}
+
+	// Create two custom bots on clientA.
+	workBot, err := clientA.CreateBot(ctx, protocol.CreateBotRequest{
+		Name:        "研发助手",
+		AvatarIcon:  "terminal",
+		AvatarColor: "sky",
+	})
+	if err != nil {
+		t.Fatalf("CreateBot workBot: %v", err)
+	}
+	lifeBot, err := clientA.CreateBot(ctx, protocol.CreateBotRequest{
+		Name:        "生活助理",
+		AvatarIcon:  "coffee",
+		AvatarColor: "amber",
+	})
+	if err != nil {
+		t.Fatalf("CreateBot lifeBot: %v", err)
+	}
+
+	// 1. CreateBotSection + CreateBotSectionAndMoveBot + Rename + Reorder.
+	secWork, err := clientA.CreateBotSectionAndMoveBot(ctx, "工作", workBot.ID)
+	if err != nil {
+		t.Fatalf("CreateBotSectionAndMoveBot: %v", err)
+	}
+	secLife, err := clientA.CreateBotSection(ctx, "生活")
+	if err != nil {
+		t.Fatalf("CreateBotSection life: %v", err)
+	}
+	newSecName := "日常"
+	renamedLife, err := clientA.UpdateBotSection(ctx, secLife.ID, protocol.UpdateBotSectionRequest{Name: &newSecName})
+	if err != nil || renamedLife.Name != "日常" {
+		t.Fatalf("UpdateBotSection: %+v err=%v", renamedLife, err)
+	}
+	if _, err := clientA.ReorderBotSections(ctx, []string{secLife.ID, secWork.ID}); err != nil {
+		t.Fatalf("ReorderBotSections: %v", err)
+	}
+	var secsA []protocol.BotSectionDTO
+	clientA.RunOnUI(func() { secsA = clientA.BotSections.Peek() })
+	if len(secsA) != 2 || secsA[0].ID != secLife.ID || secsA[1].ID != secWork.ID {
+		t.Fatalf("expected reordered sections [日常, 工作], got %+v", secsA)
+	}
+
+	// 2. Pin workBot then Unpin workBot -> MUST preserve SectionID == secWork.ID!
+	pinTrue := true
+	if _, err := clientA.OrganizeBot(ctx, workBot.ID, protocol.OrganizeBotRequest{IsPinned: &pinTrue}); err != nil {
+		t.Fatalf("OrganizeBot pin: %v", err)
+	}
+	var bWorkA *protocol.BotDTO
+	clientA.RunOnUI(func() { bWorkA = clientA.BotByID(workBot.ID) })
+	if bWorkA == nil || !bWorkA.IsPinned || bWorkA.SectionID == nil || *bWorkA.SectionID != secWork.ID {
+		t.Fatalf("expected pinned workBot to retain section_id=%s, got %+v", secWork.ID, bWorkA)
+	}
+	pinFalse := false
+	if _, err := clientA.OrganizeBot(ctx, workBot.ID, protocol.OrganizeBotRequest{IsPinned: &pinFalse}); err != nil {
+		t.Fatalf("OrganizeBot unpin: %v", err)
+	}
+	clientA.RunOnUI(func() { bWorkA = clientA.BotByID(workBot.ID) })
+	if bWorkA == nil || bWorkA.IsPinned || bWorkA.SectionID == nil || *bWorkA.SectionID != secWork.ID {
+		t.Fatalf("unpinning workBot MUST return to original section_id=%s, got %+v", secWork.ID, bWorkA)
+	}
+
+	// Verify clientB receives sections & bot organization via real-time SSE.
+	deadline := time.Now().Add(4 * time.Second)
+	var bWorkB *protocol.BotDTO
+	for time.Now().Before(deadline) {
+		var secsB []protocol.BotSectionDTO
+		clientB.RunOnUI(func() {
+			secsB = clientB.BotSections.Peek()
+			bWorkB = clientB.BotByID(workBot.ID)
+		})
+		if len(secsB) == 2 && secsB[0].ID == secLife.ID && bWorkB != nil && bWorkB.SectionID != nil && *bWorkB.SectionID == secWork.ID {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if bWorkB == nil || bWorkB.SectionID == nil || *bWorkB.SectionID != secWork.ID {
+		var botsB []protocol.BotDTO
+		var secsB []protocol.BotSectionDTO
+		clientB.RunOnUI(func() {
+			botsB = clientB.Bots.Peek()
+			secsB = clientB.BotSections.Peek()
+		})
+		t.Fatalf("clientB did not receive real-time SSE bot section/organize sync, bots=%+v secs=%+v", botsB, secsB)
+	}
+
+	// 3. DeleteBotSection: bots MUST be preserved with SectionID == nil!
+	if _, err := clientA.DeleteBotSection(ctx, secWork.ID); err != nil {
+		t.Fatalf("DeleteBotSection: %v", err)
+	}
+	clientA.RunOnUI(func() { bWorkA = clientA.BotByID(workBot.ID) })
+	if bWorkA == nil || bWorkA.SectionID != nil {
+		t.Fatalf("DeleteBotSection must keep bot ungrouped, got %+v", bWorkA)
+	}
+
+	// 4. MarkBotRead idempotent & does NOT switch SelectedBotID.
+	var defaultBotID string
+	clientA.RunOnUI(func() { defaultBotID = clientA.Bots.Peek()[0].ID })
+	if err := clientA.SelectBot(ctx, defaultBotID); err != nil {
+		t.Fatalf("SelectBot default: %v", err)
+	}
+	if _, err := clientA.MarkBotRead(ctx, workBot.ID); err != nil {
+		t.Fatalf("MarkBotRead 1: %v", err)
+	}
+	if _, err := clientA.MarkBotRead(ctx, workBot.ID); err != nil {
+		t.Fatalf("MarkBotRead 2 (idempotent): %v", err)
+	}
+	var selAfter string
+	clientA.RunOnUI(func() { selAfter = clientA.SelectedBotID.Peek() })
+	if selAfter != defaultBotID {
+		t.Fatalf("MarkBotRead must NOT switch SelectedBotID, got %s", selAfter)
+	}
+
+	// 5. Deleting lifeBot on clientA propagates via SSE and triggers clientB.OnBotDeleted (for closing standalone windows).
+	if err := clientA.DeleteBot(ctx, lifeBot.ID); err != nil {
+		t.Fatalf("DeleteBot lifeBot: %v", err)
+	}
+	select {
+	case gotID := <-deletedCh:
+		if gotID != lifeBot.ID {
+			t.Fatalf("expected clientB OnBotDeleted=%s, got %s", lifeBot.ID, gotID)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for clientB SSE OnBotDeleted callback for %s (last=%q)", lifeBot.ID, clientBDeletedBot)
 	}
 }

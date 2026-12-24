@@ -2501,13 +2501,14 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		}
 	}
 
-	// Item #3: NO Fairy brand centerpiece above bot list (first bot starts right below 52px top bar)
+	// Item #3: NO Fairy brand centerpiece above bot list (pinned card starts immediately below 52px top bar;
+	// in V4.5 its 46px big icon sits above the "Fairy" label, so label Y sits around ~114-124px, never below a brand header).
 	firstBotRect, ok := tt.Find("Fairy")
 	if !ok {
-		t.Fatalf("expected Fairy bot row in expanded sidebar")
+		t.Fatalf("expected Fairy bot item in expanded sidebar")
 	}
-	if firstBotRect.Y > 82 {
-		t.Fatalf("expected first bot row immediately below 52px top bar (no brand centerpiece), got Y=%.1f", firstBotRect.Y)
+	if firstBotRect.Y > 130 {
+		t.Fatalf("expected first bot label immediately below 52px top bar + 46px pinned icon (no brand centerpiece), got Y=%.1f", firstBotRect.Y)
 	}
 
 	// Item #7: Inspector top bar has ONLY 收起右侧栏 (×), NO top-left gear button
@@ -2900,7 +2901,7 @@ func TestHeadlessV42_P1_SidebarDragNoOscillationAcrossHysteresisBand(t *testing.
 		t.Fatalf("expected exactly 1 collapse transition and final SidebarCompact=true, got transitions=%d compact=%v", transitions, sh.App.SidebarCompact.Peek())
 	}
 
-	// Direction 2: Start from 88px compact rail, drag smoothly right pixel-by-pixel across 115..160 -> MUST flip ONCE at 121px with ZERO rebounds!
+	// Direction 2: Start from 88px compact rail, drag smoothly right pixel-by-pixel across 115..190 -> MUST flip ONCE at 133px (V4.5 >132px threshold) with ZERO rebounds!
 	resizerRect2, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle in compact rail")
@@ -2917,7 +2918,7 @@ func TestHeadlessV42_P1_SidebarDragNoOscillationAcrossHysteresisBand(t *testing.
 		cur := sh.App.SidebarCompact.Peek()
 		if cur != prevCompact {
 			transitions++
-			if targetW != 121 || cur {
+			if targetW != 133 || cur {
 				t.Fatalf("unexpected expand transition at targetW=%d: prev=%v cur=%v transitions=%d", targetW, prevCompact, cur, transitions)
 			}
 			prevCompact = cur
@@ -3986,6 +3987,30 @@ func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing
 			botStore[created.ID] = created
 			mu.Unlock()
 			writeJSON(w, http.StatusCreated, protocol.OK(created))
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/bots/") && strings.HasSuffix(r.URL.Path, "/organize"):
+			patchCalls.Add(1)
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/bots/"), "/organize")
+			var req protocol.OrganizeBotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			b := botStore[id]
+			if req.IsPinned != nil {
+				b.IsPinned = *req.IsPinned
+			}
+			if req.SectionID != nil {
+				sid := *req.SectionID
+				b.SectionID = &sid
+			} else if req.ClearSection != nil && *req.ClearSection {
+				b.SectionID = nil
+			}
+			b.UpdatedAt = time.Now().UTC()
+			botStore[id] = b
+			list := make([]protocol.BotDTO, 0, len(botStore))
+			for _, item := range botStore {
+				list = append(list, item)
+			}
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.OrganizeBotResponse{Bot: b, Bots: list}))
 		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v1/bots/"):
 			patchCalls.Add(1)
 			id := strings.TrimPrefix(r.URL.Path, "/v1/bots/")

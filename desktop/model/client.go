@@ -450,6 +450,46 @@ func (c *Client) MarkBotRead(ctx context.Context, botID string, lastReadSeq int6
 	return out, err
 }
 
+func (c *Client) OrganizeBot(ctx context.Context, botID string, req protocol.OrganizeBotRequest) (protocol.OrganizeBotResponse, error) {
+	var out protocol.OrganizeBotResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/bots/"+url.PathEscape(botID)+"/organize", req, true, &out)
+	return out, err
+}
+
+// --- Bot Sections (PRD v1.6 / V4.5) ---
+
+func (c *Client) ListBotSections(ctx context.Context) ([]protocol.BotSectionDTO, error) {
+	var out protocol.ListBotSectionsResponse
+	err := c.doJSON(ctx, http.MethodGet, "/v1/bot-sections", nil, true, &out)
+	return out.Sections, err
+}
+
+func (c *Client) CreateBotSection(ctx context.Context, req protocol.CreateBotSectionRequest) (protocol.BotSectionDTO, error) {
+	var out protocol.BotSectionDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/bot-sections", req, true, &out)
+	return out, err
+}
+
+func (c *Client) UpdateBotSection(ctx context.Context, sectionID string, req protocol.UpdateBotSectionRequest) (protocol.BotSectionDTO, error) {
+	var out protocol.BotSectionDTO
+	err := c.doJSON(ctx, http.MethodPatch, "/v1/bot-sections/"+url.PathEscape(sectionID), req, true, &out)
+	return out, err
+}
+
+func (c *Client) DeleteBotSection(ctx context.Context, sectionID string) (protocol.DeleteBotSectionResponse, error) {
+	var out protocol.DeleteBotSectionResponse
+	err := c.doJSON(ctx, http.MethodDelete, "/v1/bot-sections/"+url.PathEscape(sectionID), nil, true, &out)
+	return out, err
+}
+
+func (c *Client) ReorderBotSections(ctx context.Context, sectionIDs []string) ([]protocol.BotSectionDTO, error) {
+	var out protocol.ListBotSectionsResponse
+	err := c.doJSON(ctx, http.MethodPut, "/v1/bot-sections/reorder", protocol.ReorderBotSectionsRequest{
+		SectionIDs: sectionIDs,
+	}, true, &out)
+	return out.Sections, err
+}
+
 // --- Chat & Streaming ---
 
 func (c *Client) SendMessage(ctx context.Context, botID string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error) {
