@@ -12,11 +12,12 @@ const (
 type MessageStatus string
 
 const (
-	MessageStatusStreaming  MessageStatus = "streaming"
-	MessageStatusCompleted  MessageStatus = "completed"
-	MessageStatusStopped    MessageStatus = "stopped"
-	MessageStatusFailed     MessageStatus = "failed"
-	MessageStatusSuperseded MessageStatus = "superseded"
+	MessageStatusStreaming        MessageStatus = "streaming"
+	MessageStatusAwaitingApproval MessageStatus = "awaiting_approval"
+	MessageStatusCompleted        MessageStatus = "completed"
+	MessageStatusStopped          MessageStatus = "stopped"
+	MessageStatusFailed           MessageStatus = "failed"
+	MessageStatusSuperseded       MessageStatus = "superseded"
 )
 
 type RecallSourceType string
@@ -79,6 +80,7 @@ type MessageDTO struct {
 	RecallMeta          *RecallMetaDTO        `json:"recall_meta,omitempty"`
 	MemoryEvents        []MemoryEventDTO      `json:"memory_events,omitempty"`
 	Attachments         []AttachmentDTO       `json:"attachments,omitempty"`
+	Approvals           []ToolApprovalDTO     `json:"approvals,omitempty"`
 	TokenCount          int                   `json:"token_count"`
 	CreatedAt           time.Time             `json:"created_at"`
 	UpdatedAt           time.Time             `json:"updated_at"`

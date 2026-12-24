@@ -14,6 +14,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/bot"
 	"github.com/eloxt/fairy/server/internal/chat"
 	"github.com/eloxt/fairy/server/internal/config"
+	"github.com/eloxt/fairy/server/internal/connector"
 	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
@@ -32,6 +33,9 @@ type Options struct {
 	ModelCatalog        *modelcatalog.Service
 	AttachmentStorage   attachment.AttachmentStorage
 	DiscoveryHTTPClient *http.Client
+	ConnectorEndpoints  connector.Endpoints
+	ConnectorOAuthHTTP  *http.Client
+	ConnectorMCPSafety  *connector.MCPSafetyOverride
 	Logger              *slog.Logger
 	ShutdownCtx         context.Context
 }
@@ -46,6 +50,7 @@ type App struct {
 	ModelCatalog      *modelcatalog.Service
 	AttachmentStorage attachment.AttachmentStorage
 	AttachmentSvc     *attachment.Service
+	ConnectorSvc      *connector.Service
 	AuthSvc           *auth.Service
 	AdminSvc          *admin.Service
 	BotSvc            *bot.Service
@@ -125,12 +130,28 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	memSvc := memory.NewService(st, bus, router)
 	assembler := chatctx.NewAssembler(st, memSvc, router)
 	assembler.SetAttachmentStorage(attStorage)
+	connectorSvc := connector.NewService(st, bus, cache, connector.ServiceConfig{
+		SecretKey:             cfg.JWTSecret,
+		PublicBaseURL:         cfg.PublicBaseURL,
+		AllowPrivateSharedMCP: cfg.AllowPrivateSharedMCP,
+		AllowInsecureMCPInDev: cfg.AllowInsecureMCPInDev,
+		Endpoints:             opts.ConnectorEndpoints,
+		OAuthHTTPClient:       opts.ConnectorOAuthHTTP,
+		MCPSafetyOverride:     opts.ConnectorMCPSafety,
+	})
 	chatSvc := chat.NewService(st, bus, cache, router, memSvc, usageSvc, assembler)
+	chatSvc.SetSecretKey(cfg.JWTSecret)
+	chatSvc.RegisterToolProvider(connectorSvc.NewToolProvider())
+	chatSvc.SetApprovedToolExecutor(connectorSvc)
 	adminSvc.SetOnUserDisabled(chatSvc.CancelUserRuns)
 	syncService := syncsvc.NewService(st, bus)
 	bgWorker := worker.New(st, router, memSvc, usageSvc, opts.Logger)
 	bgWorker.SetAttachmentGC(func(ctx context.Context, now time.Time) error {
 		_, _, err := attSvc.RunGC(ctx, now)
+		return err
+	})
+	bgWorker.SetApprovalExpire(func(ctx context.Context, now time.Time) error {
+		_, err := chatSvc.ExpirePendingApprovals(ctx, now)
 		return err
 	})
 
@@ -145,6 +166,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	auth.NewHandler(authSvc).RegisterRoutes(mux)
 	bot.NewHandler(botSvc, authSvc).RegisterRoutes(mux)
 	attachment.NewHandler(attSvc, authSvc).RegisterRoutes(mux)
+	connector.NewHandler(connectorSvc, authSvc).RegisterRoutes(mux)
 	usage.NewHandler(usageSvc, authSvc).RegisterRoutes(mux)
 	admin.NewHandler(adminSvc, authSvc).RegisterRoutes(mux)
 	memory.NewHandler(memSvc, authSvc).RegisterRoutes(mux)
@@ -167,6 +189,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		ModelCatalog:      catalogSvc,
 		AttachmentStorage: attStorage,
 		AttachmentSvc:     attSvc,
+		ConnectorSvc:      connectorSvc,
 		AuthSvc:           authSvc,
 		AdminSvc:          adminSvc,
 		BotSvc:            botSvc,

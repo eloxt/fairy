@@ -178,3 +178,38 @@ func TestEmbeddedMigration0007V21Attachments(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedMigration0008V22ConnectorsMCPApprovals(t *testing.T) {
+	raw, err := Files.ReadFile("0008_v22_connectors_mcp_approvals.sql")
+	if err != nil {
+		t.Fatalf("read 0008_v22_connectors_mcp_approvals.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0008_v22_connectors_mcp_approvals.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"CREATE TABLE IF NOT EXISTS oauth_apps",
+		"CREATE TABLE IF NOT EXISTS oauth_states",
+		"CREATE TABLE IF NOT EXISTS user_oauth_connections",
+		"uq_user_oauth_connector",
+		"'google_calendar'",
+		"'google_gmail'",
+		"CREATE TABLE IF NOT EXISTS mcp_servers",
+		"chk_mcp_scope_owner",
+		"CREATE TABLE IF NOT EXISTS user_mcp_preferences",
+		"CREATE TABLE IF NOT EXISTS bot_connector_overrides",
+		"CREATE TABLE IF NOT EXISTS tool_approvals",
+		"operation_id UUID NOT NULL UNIQUE",
+		"'awaiting_approval'",
+		"'connection'",
+		"'approval'",
+		"'approval_expire'",
+		"'personal_mcp_policy'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0008_v22_connectors_mcp_approvals.sql missing expected fragment: %s", needle)
+		}
+	}
+}

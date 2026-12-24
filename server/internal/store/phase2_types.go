@@ -234,11 +234,12 @@ func (b MemoryBlocklistItem) ToDTO() protocol.MemoryBlocklistDTO {
 type BGJobKind string
 
 const (
-	JobKindMemoryExtract BGJobKind = "memory_extract"
-	JobKindTopicCompact  BGJobKind = "topic_compact"
-	JobKindMemoryEmbed   BGJobKind = "memory_embed"
-	JobKindTTLSweep      BGJobKind = "ttl_sweep"
-	JobKindAttachmentGC  BGJobKind = "attachment_gc"
+	JobKindMemoryExtract  BGJobKind = "memory_extract"
+	JobKindTopicCompact   BGJobKind = "topic_compact"
+	JobKindMemoryEmbed    BGJobKind = "memory_embed"
+	JobKindTTLSweep       BGJobKind = "ttl_sweep"
+	JobKindAttachmentGC   BGJobKind = "attachment_gc"
+	JobKindApprovalExpire BGJobKind = "approval_expire"
 )
 
 // Attachment represents a user-uploaded multimodal image or document stored in V2.1.
