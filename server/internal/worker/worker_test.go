@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -380,5 +381,89 @@ func TestWorker_InactiveSavedModelForExtractAndCompactFallback(t *testing.T) {
 	}
 	if reqs[1].Model.ID != "m1" {
 		t.Fatalf("compact with unset context_compact_model_id should follow active main model m1, got %s", reqs[1].Model.ID)
+	}
+}
+
+func TestWorker_TopicCompactIncludesAttachmentSummaryPlaceholders(t *testing.T) {
+	fp := llm.NewFakeProvider(llm.FakeStreamStep{
+		Chunks: []string{`{"summary":"Reviewed uploaded architecture spec PDF.","key_entities":["spec.pdf","Architecture"]}`},
+		Usage:  llm.TokenUsage{InputTokens: 120, OutputTokens: 30},
+	})
+	w, st, _, bot := setupWorkerTest(t, fp)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Attachment-only user message (Content == "") followed by assistant reply.
+	m1, err := st.CreateMessage(ctx, store.Message{
+		ID:      "msg-att-only",
+		BotID:   bot.ID,
+		UserID:  "user-1",
+		Role:    protocol.MessageRoleUser,
+		Content: "",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage m1: %v", err)
+	}
+	if _, err := st.CreateAttachment(ctx, store.Attachment{
+		ID:                 "att-compact-1",
+		UserID:             "user-1",
+		BotID:              bot.ID,
+		MessageID:          &m1.ID,
+		Kind:               protocol.AttachmentKindDocument,
+		Filename:           "spec.pdf",
+		MIMEType:           "application/pdf",
+		SizeBytes:          1024,
+		SHA256:             "abc",
+		StorageKey:         "user-1/bot-1/spec.pdf",
+		SummaryPlaceholder: "[曾发送文档：spec.pdf（3 页） — 摘录：Fairy V2.1 架构规范]",
+		Status:             protocol.AttachmentStatusAttached,
+	}); err != nil {
+		t.Fatalf("CreateAttachment: %v", err)
+	}
+	m2, err := st.CreateMessage(ctx, store.Message{
+		ID:      "msg-att-reply",
+		BotID:   bot.ID,
+		UserID:  "user-1",
+		Role:    protocol.MessageRoleAssistant,
+		Content: "这份架构规范包含三个核心模块。",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage m2: %v", err)
+	}
+	seg, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID:       "seg-att-compact",
+		BotID:    bot.ID,
+		UserID:   "user-1",
+		StartSeq: m1.Seq,
+		EndSeq:   m2.Seq,
+		Status:   store.TopicSegmentClosed,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+
+	payload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID, "segment_id": seg.ID})
+	_, _ = st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindTopicCompact,
+		DedupeKey: "topic_compact:" + seg.ID,
+		Payload:   payload,
+		RunAfter:  now,
+	})
+	if processed, err := w.ProcessOne(ctx, now); err != nil || !processed {
+		t.Fatalf("ProcessOne topic_compact: processed=%v err=%v", processed, err)
+	}
+
+	reqs := fp.CapturedRequests()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 compact LLM request, got %d", len(reqs))
+	}
+	prompt := reqs[0].Messages[0].CombinedText()
+	if !strings.Contains(prompt, "[曾发送文档：spec.pdf（3 页） — 摘录：Fairy V2.1 架构规范]") {
+		t.Fatalf("expected topic_compact prompt to include attachment summary_placeholder, got:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "user: \n") {
+		t.Fatalf("topic_compact prompt must not contain blank attachment-only 'user: ' line:\n%s", prompt)
 	}
 }

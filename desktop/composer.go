@@ -130,7 +130,9 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 		go func() {
 			if _, err := sh.App.SendComposerMessage(context.Background(), bot.ID, text, replyToID); err != nil {
 				sh.App.RunOnUI(func() { sendErr.Set(err.Error()) })
+				return
 			}
+			sh.clearDraftBitmapsForBot(bot.ID)
 		}()
 	}
 

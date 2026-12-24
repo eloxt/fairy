@@ -662,3 +662,70 @@ func TestChat_AlwaysUsesPlatformDefaultModel_AndAlwaysSchedulesAutoMemory(t *tes
 		t.Fatalf("expected ERR_MODEL_DISABLED when no default chat model is enabled, got %v", err)
 	}
 }
+
+type failingAttachmentLookupStore struct {
+	*store.MemoryStore
+	failLookup atomic.Bool
+}
+
+func (s *failingAttachmentLookupStore) ListAttachmentsByMessageIDs(ctx context.Context, userID string, messageIDs []string) (map[string][]store.Attachment, error) {
+	if s.failLookup.Load() {
+		return nil, errors.New("simulated attachment lookup failure")
+	}
+	return s.MemoryStore.ListAttachmentsByMessageIDs(ctx, userID, messageIDs)
+}
+
+func TestRetryMessage_ReturnsErrorWhenAttachmentLookupFails(t *testing.T) {
+	fp := llm.NewFakeProvider(llm.FakeStreamStep{Err: errors.New("initial failure")})
+	st := &failingAttachmentLookupStore{MemoryStore: store.NewMemoryStore()}
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	usageSvc := usage.NewService(st)
+	router := llm.NewRouter(st, usageSvc, nil)
+	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.SetEmbedder(llm.NewFakeEmbedder(16))
+	memSvc := memory.NewService(st, bus, router)
+	asm := chatctx.NewAssembler(st, memSvc, router)
+	svc := NewService(st, bus, cache, router, memSvc, usageSvc, asm)
+
+	ctx := context.Background()
+	mod, err := st.CreateModel(ctx, store.Model{
+		ID:              "m-retry-err",
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4",
+		DisplayName:     "Claude Sonnet 4",
+		SupportsVision:  false,
+		IsDefault:       true,
+		IsEnabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, store.Bot{
+		ID:      "bot-retry-err",
+		UserID:  "user-1",
+		Name:    "Fairy",
+		ModelID: &mod.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	resp, err := svc.SendMessage(ctx, "user-1", bot.ID, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "Trigger initial failure",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	waitRunDone(t, svc, resp.RunID)
+
+	beforeCalls := len(fp.CapturedRequests())
+	st.failLookup.Store(true)
+	if _, err := svc.RetryMessage(ctx, "user-1", bot.ID, resp.UserMessage.ID); err == nil || !strings.Contains(err.Error(), "simulated attachment lookup failure") {
+		t.Fatalf("expected RetryMessage to fail fast on attachment lookup error, got %v", err)
+	}
+	if afterCalls := len(fp.CapturedRequests()); afterCalls != beforeCalls {
+		t.Fatalf("expected RetryMessage NOT to launch LLM run when attachment lookup fails, before=%d after=%d", beforeCalls, afterCalls)
+	}
+}

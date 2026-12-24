@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -669,5 +670,525 @@ func TestHeadlessV21_StandaloneWindowSharedDraftAndFolderDropWarning(t *testing.
 		t.Fatalf("expected standalone window to display folder drop warning, texts=%v", tt.Texts())
 	}
 
+	assertV21CleanReactive(t, tt)
+}
+
+func TestV21_RefreshAdminAndUserModelsAsyncDispatchNoRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/admin/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"models": []protocol.AdminModelDTO{
+					{
+						ModelDTO: protocol.ModelDTO{
+							ID:              "m-vision",
+							Provider:        protocol.ProviderOpenAICompat,
+							ProviderModelID: "gpt-4o",
+							DisplayName:     "GPT-4o",
+							SupportsVision:  true,
+							IsEnabled:       true,
+						},
+					},
+				},
+			}})
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"models": []protocol.ModelDTO{
+					{
+						ID:              "m-vision",
+						Provider:        protocol.ProviderOpenAICompat,
+						ProviderModelID: "gpt-4o",
+						DisplayName:     "GPT-4o",
+						SupportsVision:  true,
+						IsEnabled:       true,
+					},
+				},
+			}})
+		case "/v1/admin/users":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"users": []protocol.UserDTO{}}})
+		case "/v1/admin/settings":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.SystemSettingsDTO{}})
+		case "/v1/admin/usage":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.AdminUsageResponse{}})
+		case "/v1/admin/embedding-config":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": model.AdminEmbeddingConfigDTO{}})
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	store, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v21-p1-1.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer store.Close()
+
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-p1-1", secrets, nil)
+	_ = client.SetTokens("tok-admin", time.Now().Add(time.Hour), "ref-admin")
+	app := model.NewAppState(store, client, secrets)
+	defer app.Shutdown()
+
+	// Asynchronous RunOnUI queue simulating real MyGo UI thread (would race & read nil slice with old code).
+	queue := make(chan func(), 64)
+	doneUI := make(chan struct{})
+	go func() {
+		defer close(doneUI)
+		for fn := range queue {
+			fn()
+		}
+	}()
+	app.SetDispatch(func(fn func()) {
+		queue <- fn
+	})
+
+	sh := NewShellUI(app)
+	refreshAdminAndUserModels(context.Background(), sh)
+
+	// Flush all queued UI callbacks synchronously.
+	flushed := make(chan struct{})
+	queue <- func() { close(flushed) }
+	<-flushed
+	close(queue)
+	<-doneUI
+
+	if !app.ActiveVisionSupported() || !app.ActiveModelSupportsVision.Peek() {
+		t.Fatalf("expected ActiveVisionSupported=true after async RunOnUI refresh, cached=%v signal=%v",
+			app.ActiveVisionSupported(), app.ActiveModelSupportsVision.Peek())
+	}
+}
+
+func TestHeadlessV21_TruncatedDocShowsOnlyTruncatedNoticeNotScannedPDF(t *testing.T) {
+	docPath := filepath.Join(t.TempDir(), "long-guide.md")
+	if err := os.WriteFile(docPath, []byte("# Long Guide\n"+strings.Repeat("word ", 500)), 0o600); err != nil {
+		t.Fatalf("write md: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/attachments") {
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.AttachmentDTO{
+				ID:                 "att-md-trunc",
+				BotID:              "bot-1",
+				Kind:               protocol.AttachmentKindDocument,
+				Filename:           "long-guide.md",
+				MIMEType:           "text/markdown; charset=utf-8",
+				SizeBytes:          2600,
+				ExtractedTruncated: true,
+				IsScannedPDF:       false,
+				ParseWarning:       "",
+				Status:             protocol.AttachmentStatusPending,
+				CreatedAt:          time.Now().UTC(),
+			}})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	store, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v21-p1-2.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer store.Close()
+
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-p1-2", secrets, nil)
+	_ = client.SetTokens("tok-1", time.Now().Add(time.Hour), "ref-1")
+	app := model.NewAppState(store, client, secrets)
+	defer app.Shutdown()
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Alice", Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.SetActiveModelSupportsVision(true)
+	app.SetBots([]protocol.BotDTO{{ID: "bot-1", Name: "Fairy", IsDefault: true}})
+	app.SetSelectedBotID("bot-1")
+
+	now := time.Now().UTC()
+	parentID := "msg-trunc-u1"
+	app.Messages.Set([]protocol.MessageDTO{
+		{
+			ID:        parentID,
+			BotID:     "bot-1",
+			Role:      protocol.MessageRoleUser,
+			Content:   "帮我看下这个长文档",
+			Seq:       1,
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: now,
+			Attachments: []protocol.AttachmentDTO{
+				{
+					ID:                 "att-md-sent",
+					BotID:              "bot-1",
+					Kind:               protocol.AttachmentKindDocument,
+					Filename:           "spec.docx",
+					MIMEType:           "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+					SizeBytes:          8000,
+					ExtractedTruncated: true,
+					IsScannedPDF:       false,
+					ParseWarning:       "",
+					Status:             protocol.AttachmentStatusAttached,
+				},
+			},
+		},
+		{
+			ID:                  "msg-trunc-a1",
+			BotID:               "bot-1",
+			Role:                protocol.MessageRoleAssistant,
+			ParentUserMessageID: &parentID,
+			Content:             "好的，我先概括重点。",
+			Seq:                 2,
+			Status:              protocol.MessageStatusCompleted,
+			CreatedAt:           now.Add(time.Second),
+		},
+	})
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	sh.PickAttachmentFiles = func() ([]string, error) {
+		return []string{docPath}, nil
+	}
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+
+	// Enqueue truncated .md into composer as well
+	if err := tt.Click("添加附件"); err != nil {
+		t.Fatalf("click 添加附件: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		d := app.DraftAttachmentsForBot("bot-1")
+		if len(d) == 1 && d[0].Status == model.DraftAttachmentReady {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+
+	if !tt.HasText(protocol.DocumentTruncatedNotice) {
+		t.Fatalf("expected %q for truncated .md/.docx, texts=%v", protocol.DocumentTruncatedNotice, tt.Texts())
+	}
+	if tt.HasText(protocol.ScannedPDFUnreadableWarning) {
+		t.Fatalf("truncated .md/.docx MUST NEVER display scanned PDF warning %q! texts=%v", protocol.ScannedPDFUnreadableWarning, tt.Texts())
+	}
+	assertV21CleanReactive(t, tt)
+}
+
+func TestHeadlessV21_NonVisionScannedPDFAllowsSendWithNotice(t *testing.T) {
+	pdfPath := filepath.Join(t.TempDir(), "scan.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\n%scanned"), 0o600); err != nil {
+		t.Fatalf("write pdf: %v", err)
+	}
+
+	var sendCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/attachments"):
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.AttachmentDTO{
+				ID:           "att-scan-nv",
+				BotID:        "bot-1",
+				Kind:         protocol.AttachmentKindDocument,
+				Filename:     "scan.pdf",
+				MIMEType:     "application/pdf",
+				SizeBytes:    20,
+				IsScannedPDF: true,
+				ParseWarning: "",
+				Status:       protocol.AttachmentStatusPending,
+				CreatedAt:    time.Now().UTC(),
+			}})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
+			sendCalls.Add(1)
+			now := time.Now().UTC()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.SendMessageResponse{
+				RunID:            "run-scan-nv",
+				UserMessage:      protocol.MessageDTO{ID: "u-nv", BotID: "bot-1", Role: protocol.MessageRoleUser, Seq: 1, Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				AssistantMessage: protocol.MessageDTO{ID: "a-nv", BotID: "bot-1", Role: protocol.MessageRoleAssistant, Seq: 2, Status: protocol.MessageStatusCompleted, CreatedAt: now},
+			}})
+		case strings.Contains(r.URL.Path, "/stream"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: run.done\ndata: {\"run_id\":\"run-scan-nv\",\"message_id\":\"a-nv\",\"content\":\"done\",\"status\":\"completed\"}\n\n"))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	store, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v21-p1-5.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer store.Close()
+
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-p1-5", secrets, nil)
+	_ = client.SetTokens("tok-1", time.Now().Add(time.Hour), "ref-1")
+	app := model.NewAppState(store, client, secrets)
+	defer app.Shutdown()
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Bob", Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.SetActiveModelSupportsVision(false)
+	app.SetBots([]protocol.BotDTO{{ID: "bot-1", Name: "Fairy", IsDefault: true}})
+	app.SetSelectedBotID("bot-1")
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	sh.PickAttachmentFiles = func() ([]string, error) {
+		return []string{pdfPath}, nil
+	}
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+
+	if err := tt.Click("添加附件"); err != nil {
+		t.Fatalf("click 添加附件: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		d := app.DraftAttachmentsForBot("bot-1")
+		if len(d) == 1 && d[0].Status == model.DraftAttachmentReady {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+
+	// Must show non-blocking scanned PDF readability notice, NOT VisionUnsupportedMessage!
+	if !tt.HasText(protocol.ScannedPDFUnreadableWarning) {
+		t.Fatalf("expected non-vision scanned PDF notice %q, texts=%v", protocol.ScannedPDFUnreadableWarning, tt.Texts())
+	}
+	if tt.HasText(protocol.VisionUnsupportedMessage) {
+		t.Fatalf("scanned PDF on non-vision model must NOT block with VisionUnsupportedMessage, texts=%v", tt.Texts())
+	}
+
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("expected send button enabled for scanned PDF on non-vision model: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sendCalls.Load() == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sendCalls.Load() != 1 {
+		t.Fatalf("expected scanned PDF send to reach backend on non-vision model, got %d calls", sendCalls.Load())
+	}
+	tt.Frame()
+	assertV21CleanReactive(t, tt)
+}
+
+func TestHeadlessV21_LightboxPanResetBotDeleteCleanupAndSaveError(t *testing.T) {
+	png1 := makeV47TestPNG(t, 200, 60, 60)
+	png2 := makeV47TestPNG(t, 60, 180, 90)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/attachments/img-p1/thumbnail", "/v1/attachments/img-p1":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png1)
+		case "/v1/attachments/img-p2/thumbnail", "/v1/attachments/img-p2":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(png2)
+		case "/v1/bots/bot-del":
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	store, err := model.OpenLocalStore(filepath.Join(tmpDir, "v21-p2-467.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer store.Close()
+
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-p2-467", secrets, nil)
+	_ = client.SetTokens("tok-1", time.Now().Add(time.Hour), "ref-1")
+	app := model.NewAppState(store, client, secrets)
+	defer app.Shutdown()
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Alice", Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.SetActiveModelSupportsVision(true)
+	app.SetBots([]protocol.BotDTO{
+		{ID: "bot-1", Name: "Fairy", IsDefault: true},
+		{ID: "bot-del", Name: "TempBot"},
+	})
+	app.SetSelectedBotID("bot-del")
+
+	var toastMu sync.Mutex
+	var lastToastTitle, lastToastKind string
+	app.OnToast = func(title, desc, kind string) {
+		toastMu.Lock()
+		lastToastTitle = title
+		lastToastKind = kind
+		toastMu.Unlock()
+	}
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+
+	// Create a regular file to use as a blocking parent directory so saveAttachmentToUserPath fails writing!
+	blockingFile := filepath.Join(tmpDir, "readonly-blocker")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	unwritablePath := filepath.Join(blockingFile, "cannot-write.png")
+	sh.SaveAttachmentFile = func(defaultName string) (string, error) {
+		return unwritablePath, nil
+	}
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	defer tt.Close()
+	tt.Frame()
+
+	// 1. P2-7: Open Lightbox, zoom > 100%, pan, verify pan resets on ResetZoom / Step / zoom <= 100%.
+	items := []protocol.AttachmentDTO{
+		{ID: "img-p1", BotID: "bot-del", Kind: protocol.AttachmentKindImage, Filename: "p1.png", MIMEType: "image/png"},
+		{ID: "img-p2", BotID: "bot-del", Kind: protocol.AttachmentKindImage, Filename: "p2.png", MIMEType: "image/png"},
+	}
+	sh.MainLightbox.Open(sh, items, 0)
+	tt.Frame()
+
+	// Pan at 100% must stay 0
+	sh.MainLightbox.PanBy(50, 40)
+	if sh.MainLightbox.panX.Peek() != 0 || sh.MainLightbox.panY.Peek() != 0 {
+		t.Fatalf("expected pan locked at (0,0) when zoom==100%%, got (%v,%v)", sh.MainLightbox.panX.Peek(), sh.MainLightbox.panY.Peek())
+	}
+
+	// Zoom to 150% -> PanBy updates offset
+	sh.MainLightbox.AdjustZoom(0.5)
+	tt.Frame()
+	sh.MainLightbox.PanBy(45, -30)
+	tt.Frame()
+	if sh.MainLightbox.panX.Peek() != 45 || sh.MainLightbox.panY.Peek() != -30 {
+		t.Fatalf("expected pan (45,-30) at 150%% zoom, got (%v,%v)", sh.MainLightbox.panX.Peek(), sh.MainLightbox.panY.Peek())
+	}
+
+	// Step to next image -> resets pan to (0,0) and zoom to 100%
+	sh.MainLightbox.Step(sh, 1)
+	tt.Frame()
+	if sh.MainLightbox.panX.Peek() != 0 || sh.MainLightbox.panY.Peek() != 0 || sh.MainLightbox.zoom.Peek() != 1.0 {
+		t.Fatalf("expected Step to reset zoom & pan, got zoom=%v pan=(%v,%v)",
+			sh.MainLightbox.zoom.Peek(), sh.MainLightbox.panX.Peek(), sh.MainLightbox.panY.Peek())
+	}
+
+	// 2. P2-6: Save to unwritable target path surfaces explicit error toast (never fails silently).
+	saveAttachmentToUserPath(sh, items[0])
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		toastMu.Lock()
+		gotTitle := lastToastTitle
+		toastMu.Unlock()
+		if gotTitle != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	toastMu.Lock()
+	gotTitle, gotKind := lastToastTitle, lastToastKind
+	toastMu.Unlock()
+	if gotTitle != "保存失败" || gotKind != "error" {
+		t.Fatalf("expected error toast 保存失败 on unwritable save path, got title=%q kind=%q", gotTitle, gotKind)
+	}
+
+	// 3. P2-4: Draft bitmap cache tracks userID & botID and is evicted on DeleteBot & cross-account switch.
+	draftItem := model.DraftAttachment{
+		LocalID:    "draft-bmp-1",
+		BotID:      "bot-del",
+		Filename:   "p1.png",
+		Kind:       protocol.AttachmentKindImage,
+		LocalBytes: png1,
+	}
+	if bmp := sh.decodedDraftThumbBitmap(draftItem); bmp == nil {
+		t.Fatalf("expected draft thumb bitmap decoded for u1")
+	}
+
+	// DeleteBot(bot-del) MUST close MainLightbox showing bot-del's image AND evict bot-del bitmaps!
+	if err := app.DeleteBot(context.Background(), "bot-del"); err != nil {
+		t.Fatalf("DeleteBot: %v", err)
+	}
+	tt.Frame()
+	if sh.MainLightbox.open.Peek() {
+		t.Fatalf("expected MainLightbox closed immediately after deleting bot-del")
+	}
+	sh.attBmpMu.Lock()
+	_, stillCached := sh.draftThumbBitmaps["draft-bmp-1"]
+	sh.attBmpMu.Unlock()
+	if stillCached {
+		t.Fatalf("expected bot-del draft bitmap released on DeleteBot")
+	}
+
+	// Re-cache draft bitmap for u1, then switch to u2 -> u1 bitmap must be wiped!
+	draftB1 := model.DraftAttachment{
+		LocalID:    "draft-u1-only",
+		BotID:      "bot-1",
+		Filename:   "p1.png",
+		Kind:       protocol.AttachmentKindImage,
+		LocalBytes: png1,
+	}
+	if bmp := sh.decodedDraftThumbBitmap(draftB1); bmp == nil {
+		t.Fatalf("expected draft bitmap decoded for u1")
+	}
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u2", Nickname: "Bob", Status: protocol.UserStatusActive})
+	draftU2 := model.DraftAttachment{
+		LocalID:    "draft-u2-only",
+		BotID:      "bot-1",
+		Filename:   "p2.png",
+		Kind:       protocol.AttachmentKindImage,
+		LocalBytes: png2,
+	}
+	if bmp := sh.decodedDraftThumbBitmap(draftU2); bmp == nil {
+		t.Fatalf("expected draft bitmap decoded for u2")
+	}
+	sh.attBmpMu.Lock()
+	_, u1Remains := sh.draftThumbBitmaps["draft-u1-only"]
+	sh.attBmpMu.Unlock()
+	if u1Remains {
+		t.Fatalf("expected u1 draft bitmap wiped on cross-account switch to u2")
+	}
+
+	tt.Frame()
 	assertV21CleanReactive(t, tt)
 }

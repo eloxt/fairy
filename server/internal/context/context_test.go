@@ -1,11 +1,17 @@
 package context
 
 import (
+	"bytes"
 	stdctx "context"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/eloxt/fairy/server/internal/attachment"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/realtime"
@@ -652,5 +658,171 @@ func TestSystemPrefix_IgnoresLegacyBotSystemPromptAndBio(t *testing.T) {
 	}
 	if out1.SystemPrefix != out2.SystemPrefix {
 		t.Fatalf("expected byte-identical SystemPrefix across same-day turns")
+	}
+}
+
+func makeContextTestPNG(t *testing.T, r, g, b uint8) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestAssembler_LatestTurnImagePriorityAndMultiDocQuoteBudget(t *testing.T) {
+	st, _, asm, bot, model := setupContextEnv(t, nil)
+	blobStore := attachment.NewMemoryAttachmentStorage()
+	asm.SetAttachmentStorage(blobStore)
+	model.SupportsVision = true
+
+	ctx := stdctx.Background()
+	now := time.Date(2026, 6, 2, 10, 0, 0, 0, time.UTC)
+
+	// 1. Seed a historical quoted message with 2 images + 2 huge documents (each > 1500 tokens).
+	quotedMsg, err := st.CreateMessage(ctx, store.Message{
+		ID:      "quoted-multi",
+		BotID:   bot.ID,
+		UserID:  "user-1",
+		Role:    protocol.MessageRoleUser,
+		Content: "Historical reference with two images and two long specs.",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("create quoted msg: %v", err)
+	}
+	for i := 1; i <= 2; i++ {
+		attID := fmt.Sprintf("10000000-0000-4000-8000-00000000000%d", i)
+		key := attachment.BuildStorageKey(now, attID)
+		raw := makeContextTestPNG(t, uint8(10*i), 20, 30)
+		if err := blobStore.Put(ctx, key, bytes.NewReader(raw), int64(len(raw))); err != nil {
+			t.Fatalf("put quoted img %d: %v", i, err)
+		}
+		if _, err := st.CreateAttachment(ctx, store.Attachment{
+			ID:                 attID,
+			UserID:             "user-1",
+			BotID:              bot.ID,
+			MessageID:          &quotedMsg.ID,
+			Kind:               protocol.AttachmentKindImage,
+			Filename:           fmt.Sprintf("q-img-%d.png", i),
+			MIMEType:           "image/png",
+			SizeBytes:          int64(len(raw)),
+			SHA256:             fmt.Sprintf("qimg%d", i),
+			StorageKey:         key,
+			SummaryPlaceholder: fmt.Sprintf("[曾发送图片：q-img-%d.png]", i),
+			Status:             protocol.AttachmentStatusAttached,
+		}); err != nil {
+			t.Fatalf("create quoted img att %d: %v", i, err)
+		}
+	}
+	for i := 1; i <= 2; i++ {
+		docID := fmt.Sprintf("20000000-0000-4000-8000-00000000000%d", i)
+		longText := strings.Repeat(fmt.Sprintf("Quoted specification document %d detailed requirement clause. ", i), 260)
+		if _, err := st.CreateAttachment(ctx, store.Attachment{
+			ID:                  docID,
+			UserID:              "user-1",
+			BotID:               bot.ID,
+			MessageID:           &quotedMsg.ID,
+			Kind:                protocol.AttachmentKindDocument,
+			Filename:            fmt.Sprintf("spec-%d.md", i),
+			MIMEType:            "text/markdown",
+			SizeBytes:           int64(len(longText)),
+			SHA256:              fmt.Sprintf("qdoc%d", i),
+			StorageKey:          attachment.BuildStorageKey(now, docID),
+			ExtractedText:       longText,
+			ExtractedTokenCount: store.EstimateTokens(longText),
+			SummaryPlaceholder:  fmt.Sprintf("[曾发送文档：spec-%d.md]", i),
+			Status:              protocol.AttachmentStatusAttached,
+		}); err != nil {
+			t.Fatalf("create quoted doc att %d: %v", i, err)
+		}
+	}
+
+	// 2. Seed current turn message with 3 images (3 current + 2 quoted = 5 > MaxTurnImages=4).
+	curMsgID := "cur-multi"
+	for i := 1; i <= 3; i++ {
+		attID := fmt.Sprintf("30000000-0000-4000-8000-00000000000%d", i)
+		key := attachment.BuildStorageKey(now, attID)
+		raw := makeContextTestPNG(t, 200, uint8(50*i), 10)
+		if err := blobStore.Put(ctx, key, bytes.NewReader(raw), int64(len(raw))); err != nil {
+			t.Fatalf("put cur img %d: %v", i, err)
+		}
+		if _, err := st.CreateAttachment(ctx, store.Attachment{
+			ID:                 attID,
+			UserID:             "user-1",
+			BotID:              bot.ID,
+			MessageID:          &curMsgID,
+			Kind:               protocol.AttachmentKindImage,
+			Filename:           fmt.Sprintf("cur-img-%d.png", i),
+			MIMEType:           "image/png",
+			SizeBytes:          int64(len(raw)),
+			SHA256:             fmt.Sprintf("curimg%d", i),
+			StorageKey:         key,
+			SummaryPlaceholder: fmt.Sprintf("[曾发送图片：cur-img-%d.png]", i),
+			Status:             protocol.AttachmentStatusAttached,
+		}); err != nil {
+			t.Fatalf("create cur img att %d: %v", i, err)
+		}
+	}
+
+	replyID := quotedMsg.ID
+	out, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1",
+		Bot:    bot,
+		Model:  model,
+		UserMessage: store.Message{
+			ID:               curMsgID,
+			BotID:            bot.ID,
+			UserID:           "user-1",
+			Seq:              10,
+			Role:             protocol.MessageRoleUser,
+			Content:          "Compare all 3 new screenshots against the quoted docs.",
+			ReplyToMessageID: &replyID,
+		},
+		Now: now,
+	})
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+
+	lastMsg := out.Messages[len(out.Messages)-1]
+	// Total image parts must be capped at MaxTurnImages (4): all 3 current images + 1 quoted image!
+	var imgCount int
+	for _, p := range lastMsg.Parts {
+		if p.Type == llm.ContentPartImage {
+			imgCount++
+		}
+	}
+	if imgCount != MaxTurnImages {
+		t.Fatalf("expected exactly %d image parts (3 current + 1 quoted), got %d", MaxTurnImages, imgCount)
+	}
+	combined := lastMsg.CombinedText()
+	// Verify NONE of the 3 current images were downgraded to a placeholder!
+	for i := 1; i <= 3; i++ {
+		if strings.Contains(combined, fmt.Sprintf("[曾发送图片：cur-img-%d.png]", i)) {
+			t.Fatalf("latest-turn image cur-img-%d.png must NEVER be dropped in favor of quoted images!\n%s", i, combined)
+		}
+	}
+
+	// Verify [Quoted Message Anchor] stays <= QuoteBudgetTokens AND has balanced <user_attachment> tags.
+	startIdx := strings.Index(combined, "[Quoted Message Anchor]")
+	endIdx := strings.Index(combined, "</retrieved_context>")
+	if startIdx < 0 || endIdx <= startIdx {
+		t.Fatalf("expected [Quoted Message Anchor] inside retrieved_context:\n%s", combined)
+	}
+	quoteBlock := strings.TrimSpace(combined[startIdx:endIdx])
+	if tok := store.EstimateTokens(quoteBlock); tok > QuoteBudgetTokens {
+		t.Fatalf("quoted multi-doc block exceeded QuoteBudgetTokens (%d > %d)", tok, QuoteBudgetTokens)
+	}
+	openTags := strings.Count(quoteBlock, "<user_attachment ")
+	closeTags := strings.Count(quoteBlock, "</user_attachment>")
+	if openTags == 0 || openTags != closeTags {
+		t.Fatalf("expected balanced <user_attachment> tags in quote block, open=%d close=%d\n%s", openTags, closeTags, quoteBlock)
 	}
 }

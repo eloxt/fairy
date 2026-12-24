@@ -82,7 +82,7 @@ func (h *Handler) handleGetContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	att, rc, err := h.svc.GetContent(r.Context(), p.UserID, attID)
+	rc, err := h.svc.OpenContentForAttachment(r.Context(), att)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -90,10 +90,19 @@ func (h *Handler) handleGetContent(w http.ResponseWriter, r *http.Request) {
 	defer rc.Close()
 
 	dispositionType := "attachment"
+	contentType := att.MIMEType
 	if att.Kind == protocol.AttachmentKindImage {
 		dispositionType = "inline"
+	} else {
+		// Defense-in-depth: documents (including .html/.htm) are NEVER served as text/html or inline.
+		lowerCT := strings.ToLower(strings.TrimSpace(contentType))
+		lowerName := strings.ToLower(strings.TrimSpace(att.Filename))
+		if strings.Contains(lowerCT, "html") || strings.Contains(lowerCT, "svg") ||
+			strings.HasSuffix(lowerName, ".html") || strings.HasSuffix(lowerName, ".htm") {
+			contentType = "text/plain; charset=utf-8"
+		}
 	}
-	w.Header().Set("Content-Type", att.MIMEType)
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", formatContentDisposition(dispositionType, att.Filename))
 	if att.SizeBytes > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(att.SizeBytes, 10))

@@ -85,107 +85,7 @@ type ParsedAttachment struct {
 	ParseWarning        string
 }
 
-var imageExtensions = map[string]struct{}{
-	".png":  {},
-	".jpg":  {},
-	".jpeg": {},
-	".webp": {},
-	".gif":  {},
-	".svg":  {},
-	".svgz": {},
-	".bmp":  {},
-	".ico":  {},
-	".tif":  {},
-	".tiff": {},
-	".heic": {},
-	".heif": {},
-	".avif": {},
-}
-
-var disallowedExtensions = map[string]struct{}{
-	".svg":   {},
-	".svgz":  {},
-	".html":  {},
-	".htm":   {},
-	".xhtml": {},
-	".mhtml": {},
-	".exe":   {},
-	".dll":   {},
-	".so":    {},
-	".dylib": {},
-	".dmg":   {},
-	".pkg":   {},
-	".msi":   {},
-	".bat":   {},
-	".cmd":   {},
-	".com":   {},
-	".scr":   {},
-	".jar":   {},
-	".war":   {},
-	".class": {},
-	".wasm":  {},
-	".bin":   {},
-}
-
-var textCodeExtensions = map[string]string{
-	".txt":        "text/plain; charset=utf-8",
-	".md":         "text/markdown; charset=utf-8",
-	".markdown":   "text/markdown; charset=utf-8",
-	".csv":        "text/csv; charset=utf-8",
-	".tsv":        "text/tab-separated-values; charset=utf-8",
-	".json":       "application/json; charset=utf-8",
-	".jsonl":      "application/x-ndjson; charset=utf-8",
-	".yaml":       "text/yaml; charset=utf-8",
-	".yml":        "text/yaml; charset=utf-8",
-	".toml":       "text/plain; charset=utf-8",
-	".ini":        "text/plain; charset=utf-8",
-	".conf":       "text/plain; charset=utf-8",
-	".cfg":        "text/plain; charset=utf-8",
-	".log":        "text/plain; charset=utf-8",
-	".xml":        "text/plain; charset=utf-8",
-	".sql":        "text/plain; charset=utf-8",
-	".go":         "text/plain; charset=utf-8",
-	".py":         "text/plain; charset=utf-8",
-	".js":         "text/plain; charset=utf-8",
-	".mjs":        "text/plain; charset=utf-8",
-	".cjs":        "text/plain; charset=utf-8",
-	".ts":         "text/plain; charset=utf-8",
-	".tsx":        "text/plain; charset=utf-8",
-	".jsx":        "text/plain; charset=utf-8",
-	".java":       "text/plain; charset=utf-8",
-	".kt":         "text/plain; charset=utf-8",
-	".kts":        "text/plain; charset=utf-8",
-	".c":          "text/plain; charset=utf-8",
-	".cc":         "text/plain; charset=utf-8",
-	".cpp":        "text/plain; charset=utf-8",
-	".cxx":        "text/plain; charset=utf-8",
-	".h":          "text/plain; charset=utf-8",
-	".hpp":        "text/plain; charset=utf-8",
-	".rs":         "text/plain; charset=utf-8",
-	".rb":         "text/plain; charset=utf-8",
-	".php":        "text/plain; charset=utf-8",
-	".swift":      "text/plain; charset=utf-8",
-	".cs":         "text/plain; charset=utf-8",
-	".sh":         "text/plain; charset=utf-8",
-	".bash":       "text/plain; charset=utf-8",
-	".zsh":        "text/plain; charset=utf-8",
-	".ps1":        "text/plain; charset=utf-8",
-	".css":        "text/plain; charset=utf-8",
-	".scss":       "text/plain; charset=utf-8",
-	".less":       "text/plain; charset=utf-8",
-	".vue":        "text/plain; charset=utf-8",
-	".svelte":     "text/plain; charset=utf-8",
-	".proto":      "text/plain; charset=utf-8",
-	".graphql":    "text/plain; charset=utf-8",
-	".gql":        "text/plain; charset=utf-8",
-	".tf":         "text/plain; charset=utf-8",
-	".dockerfile": "text/plain; charset=utf-8",
-	".makefile":   "text/plain; charset=utf-8",
-	".env":        "text/plain; charset=utf-8",
-	".gitignore":  "text/plain; charset=utf-8",
-	".rst":        "text/plain; charset=utf-8",
-	".tex":        "text/plain; charset=utf-8",
-}
+// Shared extension maps live in shared/protocol so client preflight and server validation stay 100% aligned.
 
 // SanitizeFilename strips directory prefixes, path separators, control characters, and enforces 255-byte limit.
 func SanitizeFilename(raw string) string {
@@ -249,16 +149,16 @@ func ParseUpload(ctx context.Context, rawFilename string, declaredContentType st
 
 	// Reject spoofed image uploads (e.g., SVG/HTML/text renamed to .png or declared image/*).
 	declLower := strings.ToLower(strings.TrimSpace(declaredContentType))
-	if _, isImgExt := imageExtensions[ext]; isImgExt || strings.HasPrefix(declLower, "image/") {
+	if _, isImgExt := protocol.AttachmentImageExtensions[ext]; isImgExt || strings.HasPrefix(declLower, "image/") {
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "仅支持有效的 PNG、JPEG、WebP 或 GIF 图片")
 	}
 
 	// Explicitly reject dangerous web/executable formats even when renamed.
-	if _, blocked := disallowedExtensions[ext]; blocked {
+	if _, blocked := protocol.AttachmentDisallowedExtensions[ext]; blocked {
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持该文件类型")
 	}
-	if looksLikeDangerousMarkupOrExecutable(data) {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持包含脚本、HTML、SVG 或可执行程序的文件")
+	if looksLikeExecutableBinary(data) {
+		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持可执行程序或二进制文件")
 	}
 
 	// 2. PDF branch (%PDF- magic).
@@ -302,7 +202,7 @@ func detectImageMagic(data []byte) (string, bool) {
 	return "", false
 }
 
-func looksLikeDangerousMarkupOrExecutable(data []byte) bool {
+func looksLikeExecutableBinary(data []byte) bool {
 	// Executable magic headers: ELF, Mach-O (32/64/fat), PE/MZ with binary bytes.
 	if len(data) >= 4 {
 		b0, b1, b2, b3 := data[0], data[1], data[2], data[3]
@@ -318,25 +218,11 @@ func looksLikeDangerousMarkupOrExecutable(data []byte) bool {
 			return true
 		}
 	}
-
-	sampleLen := min(len(data), 2048)
-	head := strings.ToLower(strings.TrimSpace(string(bytes.TrimPrefix(data[:sampleLen], []byte{0xEF, 0xBB, 0xBF}))))
-	if strings.HasPrefix(head, "<svg") ||
-		strings.Contains(head, "<svg ") ||
-		strings.Contains(head, "<svg>") ||
-		strings.HasPrefix(head, "<!doctype html") ||
-		strings.HasPrefix(head, "<html") ||
-		strings.Contains(head, "<script") {
-		return true
-	}
 	return false
 }
 
 func isWithinAttachmentImageDimensions(w, h int) bool {
-	return w > 0 && h > 0 &&
-		w <= protocol.MaxAttachmentImageDimension &&
-		h <= protocol.MaxAttachmentImageDimension &&
-		int64(w)*int64(h) <= protocol.MaxAttachmentImagePixels
+	return protocol.IsWithinAttachmentImageDimensions(w, h)
 }
 
 func parseImageAttachment(filename, mimeType, shaHex string, data []byte) (*ParsedAttachment, error) {
@@ -358,7 +244,7 @@ func parseImageAttachment(filename, mimeType, shaHex string, data []byte) (*Pars
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "图片文件已损坏或格式不受支持")
 	}
 	if !isWithinAttachmentImageDimensions(w, h) {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "图片分辨率不能超过 4096×4096（总像素不超过 1600 万）")
+		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "图片分辨率不能超过 8192×8192（总像素不超过 3200 万）")
 	}
 
 	img, err := decodeImageFrame(data, mimeType)
@@ -700,9 +586,6 @@ func parsePDFAttachment(ctx context.Context, filename, shaHex string, data []byt
 	}
 
 	parseWarning := sanitizeUserParseWarning(res.parseWarning)
-	if parseWarning == "" && truncated {
-		parseWarning = protocol.DocumentTruncatedNotice
-	}
 
 	var pagePtr *int
 	if res.pageCount > 0 {
@@ -878,11 +761,15 @@ func extractRawPDFJPEGStreams(ctx context.Context, rawPDF []byte, maxImages int)
 		if !bytes.Contains(dictSlice, []byte("/Image")) || !bytes.Contains(dictSlice, []byte("DCTDecode")) {
 			continue
 		}
-		if len(streamData) < 3 || streamData[0] != 0xFF || streamData[1] != 0xD8 || streamData[2] != 0xFF {
+		if len(streamData) < 3 || len(streamData) > protocol.MaxImageAttachmentBytes || streamData[0] != 0xFF || streamData[1] != 0xD8 || streamData[2] != 0xFF {
 			continue
 		}
 		cfg, err := jpeg.DecodeConfig(bytes.NewReader(streamData))
 		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxScannedBitmapDimension || cfg.Height > maxScannedBitmapDimension {
+			continue
+		}
+		pixels := int64(cfg.Width) * int64(cfg.Height)
+		if pixels <= 0 || pixels > protocol.MaxAttachmentImagePixels || pixels*3 > maxScannedBitmapRawBytes {
 			continue
 		}
 		img, err := jpeg.Decode(bytes.NewReader(streamData))
@@ -1093,9 +980,6 @@ func parseDocxAttachment(ctx context.Context, filename, shaHex string, data []by
 		truncated = true
 	}
 	parseWarning := ""
-	if truncated {
-		parseWarning = protocol.DocumentTruncatedNotice
-	}
 	summary := buildDocumentSummaryPlaceholder(filename, nil, extracted, false, parseWarning)
 	return &ParsedAttachment{
 		Kind:                protocol.AttachmentKindDocument,
@@ -1297,12 +1181,9 @@ func parseTextDocumentAttachment(filename, ext, shaHex string, data []byte) (*Pa
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "仅支持 UTF-8 编码的纯文本或代码文档")
 	}
 
-	mimeType, knownExt := textCodeExtensions[ext]
+	mimeType, knownExt := protocol.TextDocumentMIMEForFilename(filename)
 	if !knownExt {
-		baseLower := strings.ToLower(filename)
-		if baseLower == "dockerfile" || baseLower == "makefile" || baseLower == "readme" || baseLower == "license" {
-			mimeType = "text/plain; charset=utf-8"
-		} else if ext == "" {
+		if ext == "" {
 			// Extensionless pure UTF-8 text is allowed if it contains mostly printable characters.
 			if !looksLikePrintableText(cleanedBytes[:min(len(cleanedBytes), 4096)]) {
 				return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持的文件格式")
@@ -1325,9 +1206,6 @@ func parseTextDocumentAttachment(filename, ext, shaHex string, data []byte) (*Pa
 		truncated = true
 	}
 	parseWarning := ""
-	if truncated {
-		parseWarning = protocol.DocumentTruncatedNotice
-	}
 	summary := buildDocumentSummaryPlaceholder(filename, nil, extracted, false, parseWarning)
 
 	return &ParsedAttachment{

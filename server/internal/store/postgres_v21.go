@@ -225,6 +225,7 @@ func (s *PostgresStore) BindAttachmentsToMessage(ctx context.Context, userID, bo
 		SELECT `+attachmentSelectColsLite+`
 		FROM attachments
 		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND id = ANY($3::uuid[])
+		ORDER BY id ASC
 		FOR UPDATE`,
 		userID, botID, orderedIDs,
 	)
@@ -512,8 +513,9 @@ func (s *PostgresStore) ListDueAttachmentBlobGC(ctx context.Context, now time.Ti
 		SELECT id::text, storage_driver, storage_key, delete_after, attempts, created_at
 		FROM attachment_blob_gc
 		WHERE delete_after <= $1
-		ORDER BY delete_after ASC
-		LIMIT $2`,
+		ORDER BY delete_after ASC, id ASC
+		LIMIT $2
+		FOR UPDATE SKIP LOCKED`,
 		now, limit,
 	)
 	if err != nil {

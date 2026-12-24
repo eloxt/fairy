@@ -155,10 +155,13 @@ func TestV17_E2E_Discover_Lookup_SingleActiveModel_BackgroundDecoupling_AndPureU
 	router.RegisterProvider(protocol.ProviderGemini, fp)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
-	application := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
+	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
 		LLMRouter:    router,
 		ModelCatalog: catSvc,
 	})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions: %v", err)
+	}
 	if err := application.Bootstrap(ctx); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
