@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/eloxt/fairy/shared/protocol"
 )
+
+var pwdSuccessDismissDelay = 1500 * time.Millisecond
 
 func renderSettingsView(sh *ShellUI) {
 	ctx := ui.Current()
@@ -145,9 +148,41 @@ func renderAccountTab(sh *ShellUI) {
 	pwdErr := ui.NewSignal("")
 	var curPwdEl ui.Element
 
+	logoutCurrentConfirm := ui.NewSignal(false)
 	logoutAllConfirm := ui.NewSignal(false)
 	var pwdModalGen uint64
 	var avatarOpGen uint64
+	var statusMsgGen uint64
+	var statusDismissTimer *time.Timer
+
+	clearTransientStatusTimer := func() {
+		if statusDismissTimer != nil {
+			statusDismissTimer.Stop()
+			statusDismissTimer = nil
+		}
+	}
+	setTransientStatus := func(msg string, autoDismiss time.Duration) {
+		statusMsgGen++
+		gen := statusMsgGen
+		clearTransientStatusTimer()
+		statusMsg.Set(msg)
+		if msg != "" && autoDismiss > 0 {
+			statusDismissTimer = time.AfterFunc(autoDismiss, func() {
+				sh.App.RunOnUI(func() {
+					if statusMsgGen == gen {
+						statusMsg.Set("")
+						statusDismissTimer = nil
+					}
+				})
+			})
+		}
+	}
+	ui.OnCleanup(func() {
+		avatarOpGen++
+		pwdModalGen++
+		statusMsgGen++
+		clearTransientStatusTimer()
+	})
 
 	currentAccountID := func() string {
 		if u := sh.App.CurrentUser.Peek(); u != nil {
@@ -196,7 +231,7 @@ func renderAccountTab(sh *ShellUI) {
 		gen := avatarOpGen
 		startUID := currentAccountID()
 		errMsg.Set("")
-		statusMsg.Set("")
+		setTransientStatus("", 0)
 		avatarBusy.Set(true)
 		go func() {
 			path, pickErr := picker()
@@ -240,7 +275,7 @@ func renderAccountTab(sh *ShellUI) {
 					errMsg.Set(friendlyAuthError(upErr.Error()))
 					return
 				}
-				statusMsg.Set("头像已更新")
+				setTransientStatus("头像已更新", 0)
 			})
 		}()
 	}
@@ -253,7 +288,7 @@ func renderAccountTab(sh *ShellUI) {
 		gen := avatarOpGen
 		startUID := currentAccountID()
 		errMsg.Set("")
-		statusMsg.Set("")
+		setTransientStatus("", 0)
 		avatarBusy.Set(true)
 		go func() {
 			_, delErr := sh.App.DeleteMyAvatar(context.Background())
@@ -266,7 +301,7 @@ func renderAccountTab(sh *ShellUI) {
 					errMsg.Set(friendlyAuthError(delErr.Error()))
 					return
 				}
-				statusMsg.Set("已移除头像")
+				setTransientStatus("已移除头像", 0)
 			})
 		}()
 	}
@@ -284,6 +319,10 @@ func renderAccountTab(sh *ShellUI) {
 		}
 		if len(next) < 8 {
 			pwdErr.Set("新密码长度至少 8 位")
+			return
+		}
+		if len(next) > 128 {
+			pwdErr.Set("新密码长度不能超过 128 位")
 			return
 		}
 		if next != conf {
@@ -309,7 +348,7 @@ func renderAccountTab(sh *ShellUI) {
 				clearPwdForm()
 				changePwdOpen.Set(false)
 				errMsg.Set("")
-				statusMsg.Set("密码已更新")
+				setTransientStatus("密码已更新", pwdSuccessDismissDelay)
 			})
 		}()
 	}
@@ -317,8 +356,12 @@ func renderAccountTab(sh *ShellUI) {
 	resetOverlays := func() {
 		avatarOpGen++
 		pwdModalGen++
+		statusMsgGen++
+		clearTransientStatusTimer()
+		avatarBusy.Set(false)
 		clearPwdForm()
 		changePwdOpen.Set(false)
+		logoutCurrentConfirm.Set(false)
 		logoutAllConfirm.Set(false)
 		sh.ActiveRoute.Set(RouteChat)
 		sh.PaletteState.Open.Set(false)
@@ -468,8 +511,7 @@ func renderAccountTab(sh *ShellUI) {
 			insetGroup(func() {
 				insetRow("退出当前设备", "", true, func() {
 					ghostActionBtn(sh, "退出登录", func() {
-						resetOverlays()
-						go sh.App.Logout(context.Background(), false)
+						logoutCurrentConfirm.Set(true)
 					})
 				})
 				insetGroupDivider()
@@ -509,6 +551,23 @@ func renderAccountTab(sh *ShellUI) {
 			},
 		)
 	})
+
+	// Light confirmation modal for Logout Current Device
+	platformAlertDialog(
+		sh,
+		logoutCurrentConfirm,
+		"退出当前设备？",
+		"退出后将清除本机登录状态与本地缓存，需重新登录。",
+		ui.AlertButton{Label: "取消"},
+		ui.AlertButton{
+			Label:       "退出登录",
+			Destructive: true,
+			OnClick: func() {
+				resetOverlays()
+				go sh.App.Logout(context.Background(), false)
+			},
+		},
+	)
 
 	// Secondary confirmation modal for Logout All Devices
 	platformAlertDialog(

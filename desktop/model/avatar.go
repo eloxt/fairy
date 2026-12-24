@@ -28,8 +28,8 @@ func userAvatarSnapshotEqual(a, b UserAvatarSnapshot) bool {
 
 var avatarPNGMagic = []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
 
-// ValidateAvatarBytes performs fast client-side validation (<= 2 MiB, real PNG/JPEG/WebP header)
-// before sending an avatar upload request to the server.
+// ValidateAvatarBytes performs fast client-side validation (<= 2 MiB, <= 4096px per side,
+// <= 16M total pixels, real PNG/JPEG/WebP header & frame structure) before uploading to the server.
 func ValidateAvatarBytes(data []byte) (string, error) {
 	if len(data) == 0 {
 		return "", errors.New("请选择有效的头像图片文件")
@@ -38,74 +38,165 @@ func ValidateAvatarBytes(data []byte) (string, error) {
 		return "", errors.New("头像文件大小不能超过 2 MB")
 	}
 	detected := http.DetectContentType(data)
-	switch {
-	case isValidAvatarPNG(data, detected):
-		return "image/png", nil
-	case isValidAvatarJPEG(data, detected):
-		return "image/jpeg", nil
-	case isValidAvatarWebP(data, detected):
-		return "image/webp", nil
-	default:
+	var (
+		w, h        int
+		ok          bool
+		contentType string
+	)
+	switch detected {
+	case "image/png":
+		w, h, ok = parsePNGDimensions(data)
+		contentType = "image/png"
+	case "image/jpeg":
+		w, h, ok = parseJPEGDimensions(data)
+		contentType = "image/jpeg"
+	case "image/webp":
+		w, h, ok = parseWebPDimensions(data)
+		contentType = "image/webp"
+	}
+	if !ok {
 		return "", errors.New("仅支持 PNG、JPEG 或 WebP 格式的有效图片")
 	}
+	if !isWithinAvatarDimensions(w, h) {
+		return "", errors.New("头像图片分辨率不能超过 4096×4096")
+	}
+	return contentType, nil
 }
 
-func isValidAvatarPNG(data []byte, detected string) bool {
-	if detected != "image/png" || len(data) < len(avatarPNGMagic) || !bytes.Equal(data[:len(avatarPNGMagic)], avatarPNGMagic) {
-		return false
+func isWithinAvatarDimensions(w, h int) bool {
+	return w > 0 && h > 0 &&
+		w <= protocol.MaxUserAvatarDimension &&
+		h <= protocol.MaxUserAvatarDimension &&
+		int64(w)*int64(h) <= protocol.MaxUserAvatarPixels
+}
+
+func parsePNGDimensions(data []byte) (int, int, bool) {
+	if len(data) < len(avatarPNGMagic) || !bytes.Equal(data[:len(avatarPNGMagic)], avatarPNGMagic) {
+		return 0, 0, false
 	}
 	cfg, err := png.DecodeConfig(bytes.NewReader(data))
-	return err == nil && cfg.Width > 0 && cfg.Height > 0
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	return cfg.Width, cfg.Height, true
 }
 
-func isValidAvatarJPEG(data []byte, detected string) bool {
-	if detected != "image/jpeg" || len(data) < 3 || data[0] != 0xFF || data[1] != 0xD8 || data[2] != 0xFF {
-		return false
+func parseJPEGDimensions(data []byte) (int, int, bool) {
+	if len(data) < 3 || data[0] != 0xFF || data[1] != 0xD8 || data[2] != 0xFF {
+		return 0, 0, false
 	}
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
-	return err == nil && cfg.Width > 0 && cfg.Height > 0
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	return cfg.Width, cfg.Height, true
 }
 
-func isValidAvatarWebP(data []byte, detected string) bool {
-	if detected != "image/webp" || len(data) < 20 {
-		return false
+func parseVP8KeyframeDims(payload []byte) (int, int, bool) {
+	if len(payload) < 10 {
+		return 0, 0, false
+	}
+	if payload[0]&0x01 != 0 || payload[3] != 0x9D || payload[4] != 0x01 || payload[5] != 0x2A {
+		return 0, 0, false
+	}
+	w := int(binary.LittleEndian.Uint16(payload[6:8]) & 0x3FFF)
+	h := int(binary.LittleEndian.Uint16(payload[8:10]) & 0x3FFF)
+	if w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+func parseVP8LDims(payload []byte) (int, int, bool) {
+	if len(payload) < 5 || payload[0] != 0x2F {
+		return 0, 0, false
+	}
+	bits := binary.LittleEndian.Uint32(payload[1:5])
+	if (bits >> 29) != 0 {
+		return 0, 0, false
+	}
+	w := int(bits&0x3FFF) + 1
+	h := int((bits>>14)&0x3FFF) + 1
+	if w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+func parseWebPDimensions(data []byte) (int, int, bool) {
+	if len(data) < 20 {
+		return 0, 0, false
 	}
 	if !bytes.Equal(data[0:4], []byte("RIFF")) || !bytes.Equal(data[8:12], []byte("WEBP")) {
-		return false
+		return 0, 0, false
 	}
 	riffSize := binary.LittleEndian.Uint32(data[4:8])
-	if riffSize < 12 || uint64(riffSize)+8 > uint64(len(data))+1 {
-		return false
+	if riffSize < 12 || uint64(riffSize)+8 > uint64(len(data)) {
+		return 0, 0, false
 	}
+	end := int(riffSize) + 8
 	chunkTag := string(data[12:16])
 	chunkSize := binary.LittleEndian.Uint32(data[16:20])
-	if chunkSize == 0 || uint64(20)+uint64(chunkSize) > uint64(len(data))+1 {
-		return false
+	if chunkSize == 0 || uint64(20)+uint64(chunkSize) > uint64(end) {
+		return 0, 0, false
 	}
+	payload := data[20 : 20+int(chunkSize)]
+
 	switch chunkTag {
 	case "VP8 ":
-		if len(data) < 30 || chunkSize < 10 {
-			return false
-		}
-		if data[23] != 0x9D || data[24] != 0x01 || data[25] != 0x2A {
-			return false
-		}
-		w := int(binary.LittleEndian.Uint16(data[26:28]) & 0x3FFF)
-		h := int(binary.LittleEndian.Uint16(data[28:30]) & 0x3FFF)
-		return w > 0 && h > 0
+		return parseVP8KeyframeDims(payload)
 	case "VP8L":
-		if len(data) < 25 || chunkSize < 5 || data[20] != 0x2F {
-			return false
-		}
-		bits := binary.LittleEndian.Uint32(data[21:25])
-		return (bits >> 29) == 0
+		return parseVP8LDims(payload)
 	case "VP8X":
-		if len(data) < 30 || chunkSize != 10 {
-			return false
+		if chunkSize != 10 {
+			return 0, 0, false
 		}
-		return data[20]&0xC1 == 0 && data[21] == 0 && data[22] == 0 && data[23] == 0
+		if payload[0]&0xC1 != 0 || payload[1] != 0 || payload[2] != 0 || payload[3] != 0 {
+			return 0, 0, false
+		}
+		canvasW := int(uint32(payload[4])|uint32(payload[5])<<8|uint32(payload[6])<<16) + 1
+		canvasH := int(uint32(payload[7])|uint32(payload[8])<<8|uint32(payload[9])<<16) + 1
+		if canvasW <= 0 || canvasH <= 0 {
+			return 0, 0, false
+		}
+		offset := 20 + int(chunkSize)
+		if chunkSize%2 == 1 {
+			offset++
+		}
+		foundImageFrame := false
+		for offset+8 <= end {
+			tag := string(data[offset : offset+4])
+			sz := binary.LittleEndian.Uint32(data[offset+4 : offset+8])
+			if uint64(offset+8)+uint64(sz) > uint64(end) {
+				return 0, 0, false
+			}
+			sub := data[offset+8 : offset+8+int(sz)]
+			switch tag {
+			case "VP8 ":
+				fw, fh, ok := parseVP8KeyframeDims(sub)
+				if !ok || !isWithinAvatarDimensions(fw, fh) {
+					return 0, 0, false
+				}
+				foundImageFrame = true
+			case "VP8L":
+				fw, fh, ok := parseVP8LDims(sub)
+				if !ok || !isWithinAvatarDimensions(fw, fh) {
+					return 0, 0, false
+				}
+				foundImageFrame = true
+			}
+			next := offset + 8 + int(sz)
+			if sz%2 == 1 {
+				next++
+			}
+			offset = next
+		}
+		if !foundImageFrame {
+			return 0, 0, false
+		}
+		return canvasW, canvasH, true
 	default:
-		return false
+		return 0, 0, false
 	}
 }
 
@@ -167,11 +258,16 @@ func (s *AppState) hydrateUserAvatarFromStore(user protocol.UserDTO) {
 }
 
 // SyncUserAvatar synchronizes the current user's avatar bytes from the server (or clears them when removed),
-// guarded by a monotonic sequence number so stale out-of-order responses never overwrite newer avatars.
+// guarded by a monotonic sequence number and active-user ownership check so stale or cross-account updates
+// never overwrite or wipe the active account's avatar.
 func (s *AppState) SyncUserAvatar(ctx context.Context, user protocol.UserDTO) {
 	key := avatarKeyForUser(user)
 	if key == "" {
 		s.mu.Lock()
+		if s.cachedUserID != "" && user.ID != "" && s.cachedUserID != user.ID {
+			s.mu.Unlock()
+			return
+		}
 		seq := s.clearAvatarCacheLocked()
 		s.mu.Unlock()
 		if s.Store != nil && user.ID != "" {
@@ -284,15 +380,18 @@ func (s *AppState) SyncUserAvatar(ctx context.Context, user protocol.UserDTO) {
 }
 
 func (s *AppState) syncUserAvatarAsync(user protocol.UserDTO) {
+	s.mu.RLock()
+	mismatch := s.cachedUserID != "" && user.ID != "" && s.cachedUserID != user.ID
+	bgCtx := s.bgCtx
+	alreadyCached := s.avatarCacheKey == avatarKeyForUser(user) && len(s.avatarCacheBytes) > 0
+	s.mu.RUnlock()
+	if mismatch {
+		return
+	}
 	if avatarKeyForUser(user) == "" {
 		s.SyncUserAvatar(context.Background(), user)
 		return
 	}
-	// If already cached in SQLite with matching URL, hydrate instantly before confirming asynchronously.
-	s.mu.RLock()
-	alreadyCached := s.avatarCacheKey == avatarKeyForUser(user) && len(s.avatarCacheBytes) > 0
-	bgCtx := s.bgCtx
-	s.mu.RUnlock()
 	if alreadyCached {
 		return
 	}
@@ -371,6 +470,9 @@ func (s *AppState) ChangePassword(ctx context.Context, currentPassword, newPassw
 	}
 	if len(newPassword) < 8 {
 		return protocol.ChangePasswordResponse{}, errors.New("新密码长度至少 8 位")
+	}
+	if len(newPassword) > 128 {
+		return protocol.ChangePasswordResponse{}, errors.New("新密码长度不能超过 128 位")
 	}
 	return s.Client.ChangePassword(ctx, protocol.ChangePasswordRequest{
 		CurrentPassword: currentPassword,

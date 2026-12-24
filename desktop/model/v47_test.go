@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -488,5 +490,256 @@ func TestV47CrossAccountStaleAvatarUploadIgnored(t *testing.T) {
 	}
 	if len(app.UserAvatar.Peek().Data) != 0 {
 		t.Fatalf("stale User A upload leaked avatar bytes into User B!")
+	}
+}
+
+func makeSyntheticPNGDimsModel(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A})
+	var ihdr bytes.Buffer
+	ihdr.WriteString("IHDR")
+	_ = binary.Write(&ihdr, binary.BigEndian, w)
+	_ = binary.Write(&ihdr, binary.BigEndian, h)
+	ihdr.Write([]byte{8, 2, 0, 0, 0})
+	_ = binary.Write(&buf, binary.BigEndian, uint32(13))
+	buf.Write(ihdr.Bytes())
+	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(ihdr.Bytes()))
+	return buf.Bytes()
+}
+
+func makeVP8XStubModel(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(4+8+10))
+	buf.WriteString("WEBP")
+	buf.WriteString("VP8X")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(10))
+	wMinus := w - 1
+	hMinus := h - 1
+	buf.Write([]byte{
+		0x00, 0x00, 0x00, 0x00,
+		byte(wMinus), byte(wMinus >> 8), byte(wMinus >> 16),
+		byte(hMinus), byte(hMinus >> 8), byte(hMinus >> 16),
+	})
+	return buf.Bytes()
+}
+
+func TestV47LogoutClearsLocalSQLiteAndRestoreSessionForcesGateLogin(t *testing.T) {
+	pngA := makeTestPNG(t, 8, 8, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+	now := time.Now().UTC()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.AuthTokenResponse{
+					AccessToken:      "acc-1",
+					AccessExpiresAt:  now.Add(time.Hour),
+					RefreshToken:     "ref-1",
+					RefreshExpiresAt: now.Add(24 * time.Hour),
+					User: protocol.UserDTO{
+						ID: "u-p0", Email: "p0@fairy.test", Nickname: "Alice",
+						Role: protocol.RoleUser, Status: protocol.UserStatusActive,
+						AvatarURL: "/v1/users/u-p0/avatar?v=1",
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sync/bootstrap":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": protocol.SyncBootstrapResponse{
+					User: protocol.UserDTO{
+						ID: "u-p0", Email: "p0@fairy.test", Nickname: "Alice",
+						Role: protocol.RoleUser, Status: protocol.UserStatusActive,
+						AvatarURL: "/v1/users/u-p0/avatar?v=1",
+					},
+					Bots: []protocol.BotDTO{
+						{ID: "bot-fairy", UserID: "u-p0", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, UpdatedAt: now},
+					},
+					Models: []protocol.ModelDTO{{ID: "m1", DisplayName: "Model 1", IsEnabled: true}},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me/avatar":
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("ETag", `"p0-etag"`)
+			_, _ = w.Write(pngA)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bots/bot-fairy/messages":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"items": []protocol.MessageDTO{{ID: "m-1", BotID: "bot-fairy", Seq: 1, Role: protocol.MessageRoleUser, Content: "secret chat", CreatedAt: now}},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"items": []protocol.MemoryDTO{}}})
+		case r.Method == http.MethodPost && (r.URL.Path == "/v1/auth/logout" || r.URL.Path == "/v1/auth/logout-all"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"ok": true}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	for _, allDevices := range []bool{false, true} {
+		dbPath := filepath.Join(t.TempDir(), "p0_logout.db")
+		st, err := OpenLocalStore(dbPath)
+		if err != nil {
+			t.Fatalf("OpenLocalStore: %v", err)
+		}
+		secrets := NewMemorySecretStore()
+		client := NewClient(srv.URL, "dev-p0", secrets, srv.Client())
+		app := NewAppState(st, client, secrets)
+
+		if err := app.Login(context.Background(), "p0@fairy.test", "Password123!"); err != nil {
+			t.Fatalf("Login: %v", err)
+		}
+		// Ensure avatar is persisted in SQLite before logout
+		app.SyncUserAvatar(context.Background(), *app.CurrentUser.Peek())
+		if len(app.UserAvatar.Peek().Data) == 0 || len(app.Bots.Peek()) == 0 {
+			t.Fatalf("expected user avatar & bots hydrated before logout")
+		}
+
+		// Logout (current device or all devices) MUST clear tokens, SQLite user data, and LastUserID
+		app.Logout(context.Background(), allDevices)
+		if app.Gate.Peek() != GateLogin || app.CurrentUser.Peek() != nil || len(app.Bots.Peek()) != 0 || len(app.UserAvatar.Peek().Data) != 0 {
+			t.Fatalf("expected clean GateLogin state after Logout(all=%v)", allDevices)
+		}
+		app.Shutdown()
+		_ = st.Close()
+
+		// Simulate app restart: re-open SQLite with same secret store
+		st2, err := OpenLocalStore(dbPath)
+		if err != nil {
+			t.Fatalf("re-open SQLite: %v", err)
+		}
+		client2 := NewClient(srv.URL, "dev-p0", secrets, srv.Client())
+		app2 := NewAppState(st2, client2, secrets)
+		if app2.HydrateFromCache() {
+			t.Fatalf("HydrateFromCache() must return false after Logout(all=%v) cleared SQLite", allDevices)
+		}
+		if err := app2.RestoreSession(context.Background()); err != nil {
+			t.Fatalf("RestoreSession: %v", err)
+		}
+		if app2.Gate.Peek() != GateLogin || app2.CurrentUser.Peek() != nil || len(app2.Bots.Peek()) != 0 || len(app2.UserAvatar.Peek().Data) != 0 {
+			t.Fatalf("after restart post-Logout(all=%v), expected GateLogin & empty data, got gate=%s user=%+v bots=%d",
+				allDevices, app2.Gate.Peek(), app2.CurrentUser.Peek(), len(app2.Bots.Peek()))
+		}
+		app2.Shutdown()
+		_ = st2.Close()
+	}
+
+	// Also verify legacy stale cache WITHOUT refresh token cannot remain on GateReady after RestoreSession
+	dbPath := filepath.Join(t.TempDir(), "p0_stale_cache.db")
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	_ = st.SaveUser(protocol.UserDTO{ID: "u-stale", Email: "stale@fairy.test", Nickname: "Stale", Status: protocol.UserStatusActive})
+	p, _ := st.LoadPrefs()
+	p.LastUserID = "u-stale"
+	_ = st.SavePrefs(p)
+	secrets := NewMemorySecretStore() // empty — no refresh token
+	client := NewClient(srv.URL, "dev-stale", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	_ = app.HydrateFromCache()
+	if err := app.RestoreSession(context.Background()); err != nil {
+		t.Fatalf("RestoreSession: %v", err)
+	}
+	if app.Gate.Peek() != GateLogin || app.CurrentUser.Peek() != nil {
+		t.Fatalf("RestoreSession without refresh token must force GateLogin, got gate=%s user=%+v", app.Gate.Peek(), app.CurrentUser.Peek())
+	}
+}
+
+func TestV47AvatarDimensionVP8XAndPassword128Limits(t *testing.T) {
+	if _, err := ValidateAvatarBytes(makeSyntheticPNGDimsModel(5000, 5000)); err == nil {
+		t.Fatal("expected 5000x5000 PNG rejected on desktop")
+	}
+	if _, err := ValidateAvatarBytes(makeVP8XStubModel(64, 64)); err == nil {
+		t.Fatal("expected 30-byte VP8X stub rejected on desktop")
+	}
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "p15_pwd.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	app := NewAppState(st, NewClient("http://127.0.0.1:1", "dev", secrets, nil), secrets)
+	defer app.Shutdown()
+	if _, err := app.ChangePassword(context.Background(), "OldPass123!", strings.Repeat("a", 129)); err == nil {
+		t.Fatal("expected >128 char new password rejected by ChangePassword")
+	}
+}
+
+func TestV47CrossAccountEmptyAvatarAndUserUpdatedIgnored(t *testing.T) {
+	pngB := makeTestPNG(t, 8, 8, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "v47_xacct_empty.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	app := NewAppState(st, NewClient("http://127.0.0.1:1", "dev", secrets, nil), secrets)
+	defer app.Shutdown()
+
+	// Active account is user-B with an existing avatar
+	userB := protocol.UserDTO{
+		ID: "user-B", Email: "b@fairy.test", Nickname: "Bob",
+		Role: protocol.RoleUser, Status: protocol.UserStatusActive,
+		AvatarURL: "/v1/users/user-B/avatar?v=1",
+	}
+	app.setCachedUserID("user-B")
+	app.CurrentUser.Set(&userB)
+	_ = st.SaveUser(userB)
+	_ = st.SaveUserAvatar("user-B", userB.AvatarURL, `"etag-b"`, pngB)
+	app.hydrateUserAvatarFromStore(userB)
+	if !bytes.Equal(app.UserAvatar.Peek().Data, pngB) {
+		t.Fatal("expected user-B avatar hydrated")
+	}
+
+	userAEmpty := protocol.UserDTO{
+		ID: "user-A", Email: "a@fairy.test", Nickname: "Alice",
+		Role: protocol.RoleUser, Status: protocol.UserStatusActive,
+		AvatarURL: "",
+	}
+	rawUserA, _ := json.Marshal(userAEmpty)
+	rawUserAUpdated, _ := json.Marshal(protocol.UserUpdatedEventData{User: userAEmpty})
+
+	// Concurrently fire cross-account empty-avatar SyncUserAvatar, SyncEntityUserState, and UserEventUserUpdated
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			app.SyncUserAvatar(context.Background(), userAEmpty)
+		}()
+		go func() {
+			defer wg.Done()
+			app.applySyncEvent(context.Background(), protocol.SyncEventDTO{
+				EntityType: protocol.SyncEntityUserState,
+				EntityID:   "user-A",
+				Op:         protocol.SyncOpUpsert,
+				Payload:    userAEmpty,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			app.handleRealtimeUserEvent(context.Background(), protocol.UserEventEnvelope{
+				Event:  protocol.UserEventUserUpdated,
+				UserID: "user-A",
+			}, rawUserAUpdated)
+		}()
+	}
+	_ = rawUserA
+	wg.Wait()
+
+	// user-B's CurrentUser, UserAvatar, and SQLite avatar row MUST remain untouched!
+	if u := app.CurrentUser.Peek(); u == nil || u.ID != "user-B" {
+		t.Fatalf("cross-account event overwrote user-B CurrentUser: %+v", u)
+	}
+	if !bytes.Equal(app.UserAvatar.Peek().Data, pngB) {
+		t.Fatalf("cross-account empty avatar wiped user-B UserAvatar!")
+	}
+	if _, _, cached, err := st.LoadUserAvatar("user-B"); err != nil || !bytes.Equal(cached, pngB) {
+		t.Fatalf("cross-account empty avatar corrupted user-B SQLite avatar: err=%v len=%d", err, len(cached))
 	}
 }

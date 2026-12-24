@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"embed"
+	"image"
+	"image/color"
+	"image/png"
+	"sync"
 
 	"github.com/egoist/mygo/plugins/sfsymbols"
 	s "github.com/egoist/mygo/style"
@@ -10,8 +15,76 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-//go:embed assets/icons/*.svg assets/avatars/*.svg assets/icon.svg
+//go:embed assets/icons/*.svg assets/avatars/*.svg assets/icon.svg assets/icon.png
 var embeddedIconsFS embed.FS
+
+var (
+	trayIconOnce  sync.Once
+	trayIconBytes []byte
+)
+
+// trayIconPNG returns a valid 32x32 RGBA PNG byte slice suitable for system tray icons
+// on macOS, Windows, and Linux (CGO-free pure Go downscaling from embedded assets/icon.png).
+func trayIconPNG() []byte {
+	trayIconOnce.Do(func() {
+		raw, err := embeddedIconsFS.ReadFile("assets/icon.png")
+		if err != nil || len(raw) == 0 {
+			return
+		}
+		src, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			trayIconBytes = raw
+			return
+		}
+		const targetSize = 32
+		sb := src.Bounds()
+		if sb.Dx() <= 0 || sb.Dy() <= 0 {
+			trayIconBytes = raw
+			return
+		}
+		dst := image.NewRGBA(image.Rect(0, 0, targetSize, targetSize))
+		for dy := 0; dy < targetSize; dy++ {
+			sy0 := sb.Min.Y + (dy*sb.Dy())/targetSize
+			sy1 := sb.Min.Y + ((dy+1)*sb.Dy())/targetSize
+			if sy1 <= sy0 {
+				sy1 = sy0 + 1
+			}
+			for dx := 0; dx < targetSize; dx++ {
+				sx0 := sb.Min.X + (dx*sb.Dx())/targetSize
+				sx1 := sb.Min.X + ((dx+1)*sb.Dx())/targetSize
+				if sx1 <= sx0 {
+					sx1 = sx0 + 1
+				}
+				var rSum, gSum, bSum, aSum, count uint64
+				for sy := sy0; sy < sy1 && sy < sb.Max.Y; sy++ {
+					for sx := sx0; sx < sx1 && sx < sb.Max.X; sx++ {
+						r, g, b, a := src.At(sx, sy).RGBA()
+						rSum += uint64(r)
+						gSum += uint64(g)
+						bSum += uint64(b)
+						aSum += uint64(a)
+						count++
+					}
+				}
+				if count > 0 {
+					dst.SetRGBA(dx, dy, color.RGBA{
+						R: uint8((rSum / count) >> 8),
+						G: uint8((gSum / count) >> 8),
+						B: uint8((bSum / count) >> 8),
+						A: uint8((aSum / count) >> 8),
+					})
+				}
+			}
+		}
+		var out bytes.Buffer
+		if err := png.Encode(&out, dst); err != nil {
+			trayIconBytes = raw
+			return
+		}
+		trayIconBytes = out.Bytes()
+	})
+	return append([]byte(nil), trayIconBytes...)
+}
 
 func mustLoadEmbeddedSVG(path string) *ui.SVG {
 	raw, err := embeddedIconsFS.ReadFile(path)

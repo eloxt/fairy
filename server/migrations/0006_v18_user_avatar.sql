@@ -14,10 +14,10 @@ CREATE TABLE IF NOT EXISTS user_avatars (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 3. Database-level partial unique index guaranteeing at most one active default assistant per user.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_single_default_per_user
+-- 3. Reuse 0001's partial unique index guaranteeing at most one active default assistant per user.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_user_single_default
     ON bots (user_id)
-    WHERE is_default = TRUE AND deleted_at IS NULL;
+    WHERE is_default = true AND deleted_at IS NULL;
 
 -- 4. Idempotently backfill the default protected 'Fairy' assistant for any existing active user missing one.
 INSERT INTO bots (

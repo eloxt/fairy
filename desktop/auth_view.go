@@ -176,8 +176,21 @@ func renderLoginRegisterView(sh *ShellUI) {
 	}
 
 	var authViewGen uint64
+	var authCancel context.CancelFunc
+	ui.OnCleanup(func() {
+		authViewGen++
+		if authCancel != nil {
+			authCancel()
+			authCancel = nil
+		}
+	})
 	switchSubView := func(next string) {
 		authViewGen++
+		if authCancel != nil {
+			authCancel()
+			authCancel = nil
+		}
+		busy.Set(false)
 		sh.App.AuthError.Set("")
 		if next != authViewLogin {
 			sh.App.AuthInfo.Set("")
@@ -227,10 +240,23 @@ func renderLoginRegisterView(sh *ShellUI) {
 			sh.App.AuthError.Set("请输入邮箱和密码")
 			return
 		}
+		authViewGen++
+		gen := authViewGen
+		if authCancel != nil {
+			authCancel()
+		}
+		reqCtx, cancel := context.WithCancel(context.Background())
+		authCancel = cancel
 		busy.Set(true)
 		go func() {
-			defer sh.App.RunOnUI(func() { busy.Set(false) })
-			_ = sh.App.Login(context.Background(), em, pw)
+			defer cancel()
+			defer sh.App.RunOnUI(func() {
+				if authViewGen == gen {
+					authCancel = nil
+					busy.Set(false)
+				}
+			})
+			_ = sh.App.Login(reqCtx, em, pw)
 		}()
 	}
 
@@ -254,11 +280,22 @@ func renderLoginRegisterView(sh *ShellUI) {
 			sh.App.AuthError.Set("密码长度至少 8 位")
 			return
 		}
+		if len(pw) > 128 {
+			sh.App.AuthError.Set("密码长度不能超过 128 位")
+			return
+		}
 		if pw != cpw {
 			sh.App.AuthError.Set("两次输入的密码不一致")
 			return
 		}
 		sh.App.AuthError.Set("")
+		authViewGen++
+		gen := authViewGen
+		if authCancel != nil {
+			authCancel()
+		}
+		reqCtx, cancel := context.WithCancel(context.Background())
+		authCancel = cancel
 		busy.Set(true)
 		req := protocol.RegisterRequest{
 			Email:    em,
@@ -266,8 +303,14 @@ func renderLoginRegisterView(sh *ShellUI) {
 			Nickname: nick,
 		}
 		go func() {
-			defer sh.App.RunOnUI(func() { busy.Set(false) })
-			_, _ = sh.App.Register(context.Background(), req)
+			defer cancel()
+			defer sh.App.RunOnUI(func() {
+				if authViewGen == gen {
+					authCancel = nil
+					busy.Set(false)
+				}
+			})
+			_, _ = sh.App.Register(reqCtx, req)
 		}()
 	}
 
@@ -287,25 +330,37 @@ func renderLoginRegisterView(sh *ShellUI) {
 			sh.App.AuthError.Set("新密码长度至少 8 位")
 			return
 		}
+		if len(npw) > 128 {
+			sh.App.AuthError.Set("新密码长度不能超过 128 位")
+			return
+		}
 		if npw != cnpw {
 			sh.App.AuthError.Set("两次输入的新密码不一致")
 			return
 		}
 		sh.App.AuthError.Set("")
+		authViewGen++
+		gen := authViewGen
+		if authCancel != nil {
+			authCancel()
+		}
+		reqCtx, cancel := context.WithCancel(context.Background())
+		authCancel = cancel
 		busy.Set(true)
 		req := protocol.ResetPasswordRequest{
 			Email:       em,
 			Code:        code,
 			NewPassword: npw,
 		}
-		gen := authViewGen
 		go func() {
+			defer cancel()
 			defer sh.App.RunOnUI(func() {
 				if authViewGen == gen {
+					authCancel = nil
 					busy.Set(false)
 				}
 			})
-			if err := sh.App.ResetPassword(context.Background(), req); err == nil {
+			if err := sh.App.ResetPassword(reqCtx, req); err == nil {
 				sh.App.RunOnUI(func() {
 					if authViewGen != gen {
 						return
@@ -379,7 +434,7 @@ func renderLoginRegisterView(sh *ShellUI) {
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 					ui.TextInput(email).Placeholder("邮箱").Label("邮箱").Style(authInputStyle())
-					ui.TextInput(resetCode).Placeholder("请输入管理员提供的一次性口令").Label("一次性重置口令").Style(authInputStyle())
+					ui.TextInput(resetCode).Placeholder("请输入管理员提供的一次性口令").Label("一次性重置口令").Style(authInputStyle(), s.Font("monospace"))
 					ui.TextInput(newPassword).Password(true).Placeholder("新密码（至少 8 位）").Label("新密码").Style(authInputStyle())
 					ui.TextInput(confirmNewPassword).Password(true).Placeholder("确认新密码").OnSubmit(submitReset).Label("确认新密码").Style(authInputStyle())
 

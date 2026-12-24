@@ -2,17 +2,23 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -145,6 +151,235 @@ func TestValidateAndDetectAvatar(t *testing.T) {
 	for i, payload := range badPayloads {
 		if ct, _, err := ValidateAndDetectAvatar(payload); err == nil {
 			t.Fatalf("case %d: expected bad payload to be rejected, got ct=%q", i, ct)
+		}
+	}
+}
+
+func makeSyntheticPNGWithDims(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A})
+	var ihdr bytes.Buffer
+	ihdr.WriteString("IHDR")
+	_ = binary.Write(&ihdr, binary.BigEndian, w)
+	_ = binary.Write(&ihdr, binary.BigEndian, h)
+	ihdr.Write([]byte{8, 2, 0, 0, 0}) // 8-bit RGB
+	_ = binary.Write(&buf, binary.BigEndian, uint32(13))
+	buf.Write(ihdr.Bytes())
+	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(ihdr.Bytes()))
+	return buf.Bytes()
+}
+
+func makeVP8XStub(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(4+8+10))
+	buf.WriteString("WEBP")
+	buf.WriteString("VP8X")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(10))
+	wMinus := w - 1
+	hMinus := h - 1
+	buf.Write([]byte{
+		0x00, 0x00, 0x00, 0x00,
+		byte(wMinus), byte(wMinus >> 8), byte(wMinus >> 16),
+		byte(hMinus), byte(hMinus >> 8), byte(hMinus >> 16),
+	})
+	return buf.Bytes()
+}
+
+func makeVP8XWithVP8L(w, h uint32) []byte {
+	vp8l := []byte{0x2F, 0x00, 0x00, 0x00, 0x00, 0x00}
+	riffSize := uint32(4 + (8 + 10) + (8 + len(vp8l)))
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, riffSize)
+	buf.WriteString("WEBP")
+	buf.WriteString("VP8X")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(10))
+	wMinus := w - 1
+	hMinus := h - 1
+	buf.Write([]byte{
+		0x00, 0x00, 0x00, 0x00,
+		byte(wMinus), byte(wMinus >> 8), byte(wMinus >> 16),
+		byte(hMinus), byte(hMinus >> 8), byte(hMinus >> 16),
+	})
+	buf.WriteString("VP8L")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(vp8l)))
+	buf.Write(vp8l)
+	return buf.Bytes()
+}
+
+func TestValidateAndDetectAvatar_PixelLimitsAndStrictVP8X(t *testing.T) {
+	// 5000x5000 PNG exceeds MaxUserAvatarDimension (4096) & MaxUserAvatarPixels (16M)
+	if _, _, err := ValidateAndDetectAvatar(makeSyntheticPNGWithDims(5000, 5000)); err == nil {
+		t.Fatal("expected 5000x5000 PNG to be rejected")
+	}
+	// 4096x4096 PNG is exactly at the allowed upper bound
+	if ct, _, err := ValidateAndDetectAvatar(makeSyntheticPNGWithDims(4096, 4096)); err != nil || ct != "image/png" {
+		t.Fatalf("expected 4096x4096 PNG to be accepted, got ct=%q err=%v", ct, err)
+	}
+	// 30-byte VP8X stub without any VP8/VP8L frame chunk must be rejected
+	if _, _, err := ValidateAndDetectAvatar(makeVP8XStub(64, 64)); err == nil {
+		t.Fatal("expected 30-byte VP8X stub without image frame to be rejected")
+	}
+	// Valid VP8X + VP8L within bounds must be accepted
+	if ct, _, err := ValidateAndDetectAvatar(makeVP8XWithVP8L(64, 64)); err != nil || ct != "image/webp" {
+		t.Fatalf("expected valid VP8X+VP8L to be accepted, got ct=%q err=%v", ct, err)
+	}
+	// VP8X with oversized canvas must be rejected
+	if _, _, err := ValidateAndDetectAvatar(makeVP8XWithVP8L(5000, 5000)); err == nil {
+		t.Fatal("expected VP8X with 5000x5000 canvas to be rejected")
+	}
+}
+
+func TestConcurrentRefreshOnlyOneSucceeds(t *testing.T) {
+	st := store.NewMemoryStore()
+	cache := realtime.NewMemoryStateCache()
+	bus := realtime.NewMemoryBus()
+	svc := NewService(st, cache, bus, ServiceConfig{
+		JWTSecret:       "test-jwt-secret-key-at-least-32-bytes",
+		AccessTokenTTL:  15 * time.Minute,
+		RefreshTokenTTL: 24 * time.Hour,
+	})
+
+	pwHash, err := HashPassword("Password123!")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	u, err := st.CreateUser(context.Background(), store.User{
+		Email:        "race-refresh@fairy.test",
+		PasswordHash: pwHash,
+		Nickname:     "RaceUser",
+		Role:         protocol.RoleUser,
+		Status:       protocol.UserStatusActive,
+		TokenVersion: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	loginResp, err := svc.Login(context.Background(), protocol.LoginRequest{
+		Email:    u.Email,
+		Password: "Password123!",
+		DeviceID: "dev-1",
+		Platform: protocol.PlatformMacOS,
+	}, "test-ip")
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	var succeeded atomic.Int32
+	var failed atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, rErr := svc.Refresh(context.Background(), protocol.RefreshRequest{RefreshToken: loginResp.RefreshToken}); rErr == nil {
+				succeeded.Add(1)
+			} else {
+				failed.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if succeeded.Load() != 1 || failed.Load() != workers-1 {
+		t.Fatalf("expected exactly 1 concurrent Refresh to succeed, got succeeded=%d failed=%d", succeeded.Load(), failed.Load())
+	}
+}
+
+func TestConcurrentRefreshAndChangePasswordConsistent(t *testing.T) {
+	for iter := 0; iter < 5; iter++ {
+		st := store.NewMemoryStore()
+		cache := realtime.NewMemoryStateCache()
+		bus := realtime.NewMemoryBus()
+		svc := NewService(st, cache, bus, ServiceConfig{
+			JWTSecret:       "test-jwt-secret-key-at-least-32-bytes",
+			AccessTokenTTL:  15 * time.Minute,
+			RefreshTokenTTL: 24 * time.Hour,
+		})
+
+		pwHash, err := HashPassword("OldPassword123!")
+		if err != nil {
+			t.Fatalf("HashPassword: %v", err)
+		}
+		u, err := st.CreateUser(context.Background(), store.User{
+			Email:        "race-chpwd@fairy.test",
+			PasswordHash: pwHash,
+			Nickname:     "Carol",
+			Role:         protocol.RoleUser,
+			Status:       protocol.UserStatusActive,
+			TokenVersion: 1,
+		})
+		if err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+		dev1, err := svc.Login(context.Background(), protocol.LoginRequest{
+			Email:    u.Email,
+			Password: "OldPassword123!",
+			DeviceID: "dev-1",
+			Platform: protocol.PlatformMacOS,
+		}, "test-ip-1")
+		if err != nil {
+			t.Fatalf("Login dev1: %v", err)
+		}
+		dev2, err := svc.Login(context.Background(), protocol.LoginRequest{
+			Email:    u.Email,
+			Password: "OldPassword123!",
+			DeviceID: "dev-2",
+			Platform: protocol.PlatformWindows,
+		}, "test-ip-2")
+		if err != nil {
+			t.Fatalf("Login dev2: %v", err)
+		}
+		dev1Claims, err := svc.Signer().VerifyAccessToken(dev1.AccessToken)
+		if err != nil {
+			t.Fatalf("VerifyAccessToken: %v", err)
+		}
+
+		start := make(chan struct{})
+		var (
+			wg           sync.WaitGroup
+			refreshedTok string
+			refreshErr   error
+			changeErr    error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp, rErr := svc.Refresh(context.Background(), protocol.RefreshRequest{RefreshToken: dev2.RefreshToken})
+			refreshErr = rErr
+			if rErr == nil {
+				refreshedTok = resp.RefreshToken
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, changeErr = svc.ChangePassword(context.Background(), u.ID, dev1Claims.SessionID, protocol.ChangePasswordRequest{
+				CurrentPassword: "OldPassword123!",
+				NewPassword:     "NewPassword456!",
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		if changeErr != nil {
+			t.Fatalf("iter %d: ChangePassword failed: %v", iter, changeErr)
+		}
+		// Regardless of which goroutine won the lock first, dev2 MUST NOT have any surviving refresh token!
+		if refreshErr == nil && refreshedTok != "" {
+			if _, err := svc.Refresh(context.Background(), protocol.RefreshRequest{RefreshToken: refreshedTok}); err == nil {
+				t.Fatalf("iter %d: dev2 rotated refresh token survived concurrent ChangePassword!", iter)
+			}
+		}
+		// And dev1 MUST still be valid!
+		if _, err := svc.Refresh(context.Background(), protocol.RefreshRequest{RefreshToken: dev1.RefreshToken}); err != nil {
+			t.Fatalf("iter %d: dev1 session should survive ChangePassword, got err=%v", iter, err)
 		}
 	}
 }

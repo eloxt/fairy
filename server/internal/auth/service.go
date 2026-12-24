@@ -213,58 +213,70 @@ func (s *Service) Login(ctx context.Context, req protocol.LoginRequest, rateKey 
 	return s.issueTokenPair(ctx, u, req.DeviceID, req.Platform)
 }
 
-// Refresh rotates a valid refresh token and mints a fresh Access JWT + Refresh Token pair.
+// Refresh atomically rotates a valid refresh token inside a single serialized transaction
+// and mints a fresh Access JWT + Refresh Token pair, eliminating concurrent replay / TOCTOU races.
 func (s *Service) Refresh(ctx context.Context, req protocol.RefreshRequest) (protocol.AuthTokenResponse, error) {
 	rawToken := strings.TrimSpace(req.RefreshToken)
 	if rawToken == "" {
 		return protocol.AuthTokenResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "refresh_token is required")
 	}
 	hash := HashToken(rawToken)
-	sess, err := s.store.GetSessionByRefreshHash(ctx, hash)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return protocol.AuthTokenResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "invalid refresh token")
-		}
-		return protocol.AuthTokenResponse{}, err
-	}
 	now := s.now()
-	if sess.RevokedAt != nil || !now.Before(sess.ExpiresAt) {
-		return protocol.AuthTokenResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "refresh token expired or revoked")
-	}
 
-	u, err := s.store.GetUserByID(ctx, sess.UserID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return protocol.AuthTokenResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "account not found")
-		}
-		return protocol.AuthTokenResponse{}, err
-	}
-	if err := checkLoginStatus(u.Status); err != nil {
-		return protocol.AuthTokenResponse{}, err
-	}
-
-	deviceID := req.DeviceID
-	if deviceID == "" {
-		deviceID = sess.DeviceID
-	}
-	platform := req.Platform
-	if platform == "" {
-		platform = sess.Platform
-	}
-
-	var resp protocol.AuthTokenResponse
-	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-		if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
+	var (
+		resp protocol.AuthTokenResponse
+		user store.User
+	)
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		peek, err := tx.GetSessionByRefreshHash(ctx, hash)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "invalid refresh token")
+			}
 			return err
+		}
+		if err := tx.AcquireUserAuthLock(ctx, peek.UserID); err != nil {
+			return err
+		}
+		sess, err := tx.ConsumeSessionForRefresh(ctx, hash, now)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "refresh token expired or revoked")
+			}
+			return err
+		}
+
+		u, err := tx.GetUserByID(ctx, sess.UserID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "account not found")
+			}
+			return err
+		}
+		if err := checkLoginStatus(u.Status); err != nil {
+			return err
+		}
+
+		deviceID := req.DeviceID
+		if deviceID == "" {
+			deviceID = sess.DeviceID
+		}
+		platform := req.Platform
+		if platform == "" {
+			platform = sess.Platform
 		}
 		var issueErr error
 		resp, issueErr = s.issueTokenPairWithStore(ctx, tx, u, deviceID, platform)
-		return issueErr
+		if issueErr != nil {
+			return issueErr
+		}
+		user = u
+		return nil
 	})
 	if err != nil {
 		return protocol.AuthTokenResponse{}, err
 	}
-	_ = s.SyncAuthStateCache(ctx, u)
+	_ = s.SyncAuthStateCache(ctx, user)
 	return resp, nil
 }
 
@@ -284,7 +296,17 @@ func (s *Service) LogoutWithSession(ctx context.Context, userID, sessionID strin
 	if rawRefresh == "" && sid == "" {
 		return nil
 	}
-	return s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+	revokedSessionIDs := make(map[string]struct{})
+	var user store.User
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if userID != "" {
+			if err := tx.AcquireUserAuthLock(ctx, userID); err != nil {
+				return err
+			}
+			if u, uErr := tx.GetUserByID(ctx, userID); uErr == nil {
+				user = u
+			}
+		}
 		if rawRefresh != "" {
 			hash := HashToken(rawRefresh)
 			sess, err := tx.GetSessionByRefreshHash(ctx, hash)
@@ -292,6 +314,7 @@ func (s *Service) LogoutWithSession(ctx context.Context, userID, sessionID strin
 				if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
 					return err
 				}
+				revokedSessionIDs[sess.ID] = struct{}{}
 			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
@@ -302,12 +325,31 @@ func (s *Service) LogoutWithSession(ctx context.Context, userID, sessionID strin
 				if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
 					return err
 				}
+				revokedSessionIDs[sess.ID] = struct{}{}
 			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
 			}
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if userID != "" {
+		for targetSID := range revokedSessionIDs {
+			_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+				Event:  protocol.UserEventAccountRevoked,
+				UserID: userID,
+				Data: protocol.AccountRevokedEventData{
+					Reason:          "logout_session",
+					Status:          user.Status,
+					TokenVersion:    user.TokenVersion,
+					TargetSessionID: targetSID,
+				},
+			})
+		}
+	}
+	return nil
 }
 
 // LogoutAll bumps token_version, revokes every session for the user, refreshes StateCache,
@@ -316,6 +358,9 @@ func (s *Service) LogoutAll(ctx context.Context, userID string) error {
 	var updated store.User
 	var changeSeq int64
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if err := tx.AcquireUserAuthLock(ctx, userID); err != nil {
+			return err
+		}
 		var bumpErr error
 		updated, bumpErr = tx.BumpUserTokenVersion(ctx, userID)
 		if bumpErr != nil {
@@ -384,9 +429,18 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID s
 		return protocol.ChangePasswordResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, err.Error())
 	}
 
-	var revokedOther int
+	var (
+		revokedOther int
+		updatedUser  store.User
+		changeSeq    int64
+	)
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-		if _, upErr := tx.UpdateUserPassword(ctx, userID, newHash); upErr != nil {
+		if err := tx.AcquireUserAuthLock(ctx, userID); err != nil {
+			return err
+		}
+		var upErr error
+		updatedUser, upErr = tx.UpdateUserPassword(ctx, userID, newHash)
+		if upErr != nil {
 			return upErr
 		}
 		var revErr error
@@ -398,7 +452,8 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID s
 			"reason":                 "password_changed",
 			"revoked_other_sessions": revokedOther,
 		})
-		_, syncErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+		var syncErr error
+		changeSeq, syncErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
 			UserID:     userID,
 			EntityType: protocol.SyncEntityUserState,
 			EntityID:   userID,
@@ -410,6 +465,19 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID s
 	if err != nil {
 		return protocol.ChangePasswordResponse{}, err
 	}
+
+	// Actively disconnect all other devices' SSE streams while keeping currentSessionID online.
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventAccountRevoked,
+		UserID:    userID,
+		ChangeSeq: changeSeq,
+		Data: protocol.AccountRevokedEventData{
+			Reason:          "password_changed",
+			Status:          updatedUser.Status,
+			TokenVersion:    updatedUser.TokenVersion,
+			ExceptSessionID: strings.TrimSpace(currentSessionID),
+		},
+	})
 
 	return protocol.ChangePasswordResponse{
 		OK:                   true,
@@ -513,6 +581,9 @@ func (s *Service) ResetPasswordWithRateKey(ctx context.Context, req protocol.Res
 	var updated store.User
 	var changeSeq int64
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if err := tx.AcquireUserAuthLock(ctx, u.ID); err != nil {
+			return err
+		}
 		if _, err := tx.ConsumePasswordResetCode(ctx, u.ID, codeHash, s.now()); err != nil {
 			if errors.Is(err, store.ErrInvalidResetCode) {
 				return httpx.NewError(http.StatusBadRequest, protocol.ErrInvalidResetCode, "invalid or expired reset code")

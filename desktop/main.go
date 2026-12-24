@@ -236,8 +236,13 @@ func main() {
 		desktopShell.ShowAndFocus()
 	})
 
-	// Keep the app alive in Dock / system tray when all windows are closed or hidden.
-	mygo.App.OnWindowAllClosed(func() {})
+	// Keep the app alive in Dock / system tray when all windows are closed or hidden;
+	// on non-macOS hosts where tray creation failed, quit cleanly to avoid a zombie process.
+	mygo.App.OnWindowAllClosed(func() {
+		if desktopShell.ShouldQuitOnWindowAllClosed() {
+			mygo.App.Quit()
+		}
+	})
 
 	// macOS Dock icon click restores and focuses the hidden main window.
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {

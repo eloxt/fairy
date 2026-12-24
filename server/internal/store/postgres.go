@@ -356,6 +356,36 @@ func (s *PostgresStore) GetSessionByRefreshHash(ctx context.Context, refreshToke
 	return sess, nil
 }
 
+func (s *PostgresStore) AcquireUserAuthLock(ctx context.Context, userID string) error {
+	_, err := s.db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "user_auth:"+strings.TrimSpace(userID))
+	return err
+}
+
+func (s *PostgresStore) ConsumeSessionForRefresh(ctx context.Context, refreshTokenHash string, now time.Time) (UserSession, error) {
+	var sess UserSession
+	var platform string
+	err := s.db.QueryRow(ctx, `
+		UPDATE user_sessions
+		SET revoked_at = $2
+		WHERE refresh_token_hash = $1
+		  AND revoked_at IS NULL
+		  AND expires_at > $2
+		RETURNING id::text, user_id::text, refresh_token_hash, device_id, platform, expires_at, revoked_at, last_seen_at, created_at`,
+		refreshTokenHash, now.UTC(),
+	).Scan(
+		&sess.ID, &sess.UserID, &sess.RefreshTokenHash, &sess.DeviceID,
+		&platform, &sess.ExpiresAt, &sess.RevokedAt, &sess.LastSeenAt, &sess.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserSession{}, ErrNotFound
+	}
+	if err != nil {
+		return UserSession{}, err
+	}
+	sess.Platform = protocol.DevicePlatform(platform)
+	return sess, nil
+}
+
 func (s *PostgresStore) RevokeSessionByID(ctx context.Context, sessionID string) error {
 	_, err := s.db.Exec(ctx, `UPDATE user_sessions SET revoked_at = now() WHERE id = $1::uuid AND revoked_at IS NULL`, sessionID)
 	return err

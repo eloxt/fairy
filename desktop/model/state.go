@@ -1248,15 +1248,13 @@ func (s *AppState) HydrateFromCache() bool {
 }
 
 // RestoreSession attempts silent session resume via Keychain Refresh Token; falls back to offline cache on network failure.
+// When no refresh token exists, it always forces GateLogin so a logged-out user can never remain on GateReady from cache.
 func (s *AppState) RestoreSession(ctx context.Context) error {
-	hydrated := s.HydrateFromCache()
 	if !s.Client.HasRefreshToken() {
-		if !hydrated {
-			s.setCachedGate(GateLogin)
-			s.dispatch(func() { s.Gate.Set(GateLogin) })
-		}
+		s.resetSessionSignals(GateLogin, "")
 		return nil
 	}
+	hydrated := s.HydrateFromCache()
 
 	tokResp, err := s.Client.Refresh(ctx)
 	if err != nil {
@@ -1285,6 +1283,9 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 	})
 	resp, err := s.Client.Register(ctx, req)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return protocol.UserDTO{}, err
+		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.Code == protocol.ErrEmailExists {
 			s.dispatch(func() { s.AuthError.Set("该邮箱已注册，请直接登录查看状态或联系管理员") })
@@ -1298,6 +1299,9 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 	// so clicking "刷新审核状态" (GET /v1/auth/me) works without 401.
 	tokResp, loginErr := s.Client.Login(ctx, req.Email, req.Password)
 	if loginErr != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return resp.User, loginErr
+		}
 		s.setCachedUserID(resp.User.ID)
 		if resp.User.Status == protocol.UserStatusPending {
 			s.setCachedGate(GatePending)
@@ -1333,6 +1337,9 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 	})
 	resp, err := s.Client.Login(ctx, email, password)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return err
+		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
 			switch apiErr.Code {
@@ -1419,8 +1426,14 @@ func (s *AppState) ResetPassword(ctx context.Context, req protocol.ResetPassword
 		s.AuthInfo.Set("")
 	})
 	if err := s.Client.ResetPassword(ctx, req); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return err
+		}
 		s.dispatch(func() { s.AuthError.Set(err.Error()) })
 		return err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	s.dispatch(func() {
 		s.AuthInfo.Set("密码重置成功，请使用新密码登录。")
@@ -1431,7 +1444,19 @@ func (s *AppState) ResetPassword(ctx context.Context, req protocol.ResetPassword
 func (s *AppState) Logout(ctx context.Context, allDevices bool) {
 	s.StopRealtimeLoop()
 	s.cancelAllRuns()
+	uid := s.currentUserID()
 	_ = s.Client.Logout(ctx, allDevices)
+	s.Client.ClearTokens()
+	if s.Store != nil {
+		if uid != "" {
+			_ = s.Store.ClearUserData(uid)
+		}
+		s.mu.Lock()
+		s.prefs.LastUserID = ""
+		p := s.prefs
+		s.mu.Unlock()
+		_ = s.Store.SavePrefs(p)
+	}
 	s.resetSessionSignals(GateLogin, "")
 }
 

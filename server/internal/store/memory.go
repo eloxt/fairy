@@ -559,6 +559,28 @@ func (m *MemoryStore) GetSessionByRefreshHash(_ context.Context, refreshTokenHas
 	return UserSession{}, ErrNotFound
 }
 
+func (m *MemoryStore) AcquireUserAuthLock(_ context.Context, _ string) error {
+	return nil
+}
+
+func (m *MemoryStore) ConsumeSessionForRefresh(_ context.Context, refreshTokenHash string, now time.Time) (UserSession, error) {
+	unlock := m.lock()
+	defer unlock()
+	nowUTC := now.UTC()
+	for id, s := range m.state.sessions {
+		if s.RefreshTokenHash == refreshTokenHash {
+			if s.RevokedAt != nil || !nowUTC.Before(s.ExpiresAt) {
+				return UserSession{}, ErrNotFound
+			}
+			revokedAt := nowUTC
+			s.RevokedAt = &revokedAt
+			m.state.sessions[id] = s
+			return s, nil
+		}
+	}
+	return UserSession{}, ErrNotFound
+}
+
 func (m *MemoryStore) RevokeSessionByID(_ context.Context, sessionID string) error {
 	unlock := m.lock()
 	defer unlock()

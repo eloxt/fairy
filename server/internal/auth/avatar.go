@@ -25,8 +25,9 @@ import (
 
 var pngMagic = []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
 
-// ValidateAndDetectAvatar enforces the 2 MiB hard size cap and verifies true image magic bytes
-// plus structural image headers for PNG, JPEG, and WebP. Client Content-Type and filenames are never trusted.
+// ValidateAndDetectAvatar enforces the 2 MiB hard size cap, pixel dimension limits (<= 4096px
+// per side and <= 16M total pixels), and verifies true image magic bytes plus structural image
+// headers for PNG, JPEG, and WebP. Client Content-Type and filenames are never trusted.
 func ValidateAndDetectAvatar(data []byte) (contentType string, etag string, err error) {
 	if len(data) == 0 {
 		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "请上传有效的头像图片文件")
@@ -36,15 +37,26 @@ func ValidateAndDetectAvatar(data []byte) (contentType string, etag string, err 
 	}
 
 	detected := http.DetectContentType(data)
+	var (
+		w, h int
+		ok   bool
+	)
 	switch {
-	case isValidPNG(data, detected):
+	case detected == "image/png":
+		w, h, ok = parsePNGDimensions(data)
 		contentType = "image/png"
-	case isValidJPEG(data, detected):
+	case detected == "image/jpeg":
+		w, h, ok = parseJPEGDimensions(data)
 		contentType = "image/jpeg"
-	case isValidWebP(data, detected):
+	case detected == "image/webp":
+		w, h, ok = parseWebPDimensions(data)
 		contentType = "image/webp"
-	default:
+	}
+	if !ok {
 		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "仅支持 PNG、JPEG 或 WebP 格式的有效图片")
+	}
+	if !isWithinAvatarDimensions(w, h) {
+		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "头像图片分辨率不能超过 4096×4096")
 	}
 
 	sum := sha256.Sum256(data)
@@ -52,68 +64,144 @@ func ValidateAndDetectAvatar(data []byte) (contentType string, etag string, err 
 	return contentType, etag, nil
 }
 
-func isValidPNG(data []byte, detected string) bool {
-	if detected != "image/png" || len(data) < len(pngMagic) || !bytes.Equal(data[:len(pngMagic)], pngMagic) {
-		return false
+func isWithinAvatarDimensions(w, h int) bool {
+	return w > 0 && h > 0 &&
+		w <= protocol.MaxUserAvatarDimension &&
+		h <= protocol.MaxUserAvatarDimension &&
+		int64(w)*int64(h) <= protocol.MaxUserAvatarPixels
+}
+
+func parsePNGDimensions(data []byte) (int, int, bool) {
+	if len(data) < len(pngMagic) || !bytes.Equal(data[:len(pngMagic)], pngMagic) {
+		return 0, 0, false
 	}
 	cfg, err := png.DecodeConfig(bytes.NewReader(data))
-	return err == nil && cfg.Width > 0 && cfg.Height > 0
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	return cfg.Width, cfg.Height, true
 }
 
-func isValidJPEG(data []byte, detected string) bool {
-	if detected != "image/jpeg" || len(data) < 3 || data[0] != 0xFF || data[1] != 0xD8 || data[2] != 0xFF {
-		return false
+func parseJPEGDimensions(data []byte) (int, int, bool) {
+	if len(data) < 3 || data[0] != 0xFF || data[1] != 0xD8 || data[2] != 0xFF {
+		return 0, 0, false
 	}
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
-	return err == nil && cfg.Width > 0 && cfg.Height > 0
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	return cfg.Width, cfg.Height, true
 }
 
-func isValidWebP(data []byte, detected string) bool {
-	if detected != "image/webp" || len(data) < 20 {
-		return false
+func parseVP8KeyframeDims(payload []byte) (int, int, bool) {
+	// Lossy WebP keyframe header: 3-byte frame tag (bit 0 == 0 for keyframe) + 3-byte start code (0x9d 0x01 0x2a) + 4-byte dimensions.
+	if len(payload) < 10 {
+		return 0, 0, false
+	}
+	if payload[0]&0x01 != 0 || payload[3] != 0x9D || payload[4] != 0x01 || payload[5] != 0x2A {
+		return 0, 0, false
+	}
+	w := int(binary.LittleEndian.Uint16(payload[6:8]) & 0x3FFF)
+	h := int(binary.LittleEndian.Uint16(payload[8:10]) & 0x3FFF)
+	if w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+func parseVP8LDims(payload []byte) (int, int, bool) {
+	// Lossless WebP header: signature byte 0x2f + 4-byte packed width/height/alpha/version (version must be 0).
+	if len(payload) < 5 || payload[0] != 0x2F {
+		return 0, 0, false
+	}
+	bits := binary.LittleEndian.Uint32(payload[1:5])
+	if (bits >> 29) != 0 {
+		return 0, 0, false
+	}
+	w := int(bits&0x3FFF) + 1
+	h := int((bits>>14)&0x3FFF) + 1
+	if w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+func parseWebPDimensions(data []byte) (int, int, bool) {
+	if len(data) < 20 {
+		return 0, 0, false
 	}
 	if !bytes.Equal(data[0:4], []byte("RIFF")) || !bytes.Equal(data[8:12], []byte("WEBP")) {
-		return false
+		return 0, 0, false
 	}
 	riffSize := binary.LittleEndian.Uint32(data[4:8])
-	if riffSize < 12 || uint64(riffSize)+8 > uint64(len(data))+1 {
-		return false
+	if riffSize < 12 || uint64(riffSize)+8 > uint64(len(data)) {
+		return 0, 0, false
 	}
+	end := int(riffSize) + 8
 	chunkTag := string(data[12:16])
 	chunkSize := binary.LittleEndian.Uint32(data[16:20])
-	if chunkSize == 0 || uint64(20)+uint64(chunkSize) > uint64(len(data))+1 {
-		return false
+	if chunkSize == 0 || uint64(20)+uint64(chunkSize) > uint64(end) {
+		return 0, 0, false
 	}
+	payload := data[20 : 20+int(chunkSize)]
+
 	switch chunkTag {
 	case "VP8 ":
-		// Lossy WebP keyframe header: 3-byte frame tag + 3-byte start code (0x9d 0x01 0x2a) + 4-byte dimensions.
-		if len(data) < 30 || chunkSize < 10 {
-			return false
-		}
-		if data[23] != 0x9D || data[24] != 0x01 || data[25] != 0x2A {
-			return false
-		}
-		w := int(binary.LittleEndian.Uint16(data[26:28]) & 0x3FFF)
-		h := int(binary.LittleEndian.Uint16(data[28:30]) & 0x3FFF)
-		return w > 0 && h > 0
+		return parseVP8KeyframeDims(payload)
 	case "VP8L":
-		// Lossless WebP header: signature byte 0x2f + 4-byte packed width/height/alpha/version (version must be 0).
-		if len(data) < 25 || chunkSize < 5 {
-			return false
-		}
-		if data[20] != 0x2F {
-			return false
-		}
-		bits := binary.LittleEndian.Uint32(data[21:25])
-		return (bits >> 29) == 0
+		return parseVP8LDims(payload)
 	case "VP8X":
-		// Extended WebP header: 10-byte VP8X chunk payload (reserved flags must be 0).
-		if len(data) < 30 || chunkSize != 10 {
-			return false
+		// Extended WebP header: 10-byte VP8X chunk payload (reserved flags must be 0)
+		// PLUS at least one subsequent valid VP8 / VP8L image bitstream chunk (rejects 30B VP8X stubs).
+		if chunkSize != 10 {
+			return 0, 0, false
 		}
-		return data[20]&0xC1 == 0 && data[21] == 0 && data[22] == 0 && data[23] == 0
+		if payload[0]&0xC1 != 0 || payload[1] != 0 || payload[2] != 0 || payload[3] != 0 {
+			return 0, 0, false
+		}
+		canvasW := int(uint32(payload[4])|uint32(payload[5])<<8|uint32(payload[6])<<16) + 1
+		canvasH := int(uint32(payload[7])|uint32(payload[8])<<8|uint32(payload[9])<<16) + 1
+		if canvasW <= 0 || canvasH <= 0 {
+			return 0, 0, false
+		}
+		offset := 20 + int(chunkSize)
+		if chunkSize%2 == 1 {
+			offset++
+		}
+		foundImageFrame := false
+		for offset+8 <= end {
+			tag := string(data[offset : offset+4])
+			sz := binary.LittleEndian.Uint32(data[offset+4 : offset+8])
+			if uint64(offset+8)+uint64(sz) > uint64(end) {
+				return 0, 0, false
+			}
+			sub := data[offset+8 : offset+8+int(sz)]
+			switch tag {
+			case "VP8 ":
+				fw, fh, ok := parseVP8KeyframeDims(sub)
+				if !ok || !isWithinAvatarDimensions(fw, fh) {
+					return 0, 0, false
+				}
+				foundImageFrame = true
+			case "VP8L":
+				fw, fh, ok := parseVP8LDims(sub)
+				if !ok || !isWithinAvatarDimensions(fw, fh) {
+					return 0, 0, false
+				}
+				foundImageFrame = true
+			}
+			next := offset + 8 + int(sz)
+			if sz%2 == 1 {
+				next++
+			}
+			offset = next
+		}
+		if !foundImageFrame {
+			return 0, 0, false
+		}
+		return canvasW, canvasH, true
 	default:
-		return false
+		return 0, 0, false
 	}
 }
 

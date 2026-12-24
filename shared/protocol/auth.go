@@ -44,7 +44,11 @@ func NormalizePlatform(p DevicePlatform) DevicePlatform {
 	}
 }
 
-const MaxUserAvatarBytes = 2 * 1024 * 1024
+const (
+	MaxUserAvatarBytes     = 2 * 1024 * 1024
+	MaxUserAvatarDimension = 4096
+	MaxUserAvatarPixels    = 16 * 1024 * 1024
+)
 
 type UserDTO struct {
 	ID              string     `json:"id"`

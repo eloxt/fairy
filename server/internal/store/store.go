@@ -290,9 +290,11 @@ type Store interface {
 	DeleteUserAvatar(ctx context.Context, userID string) (User, error)
 
 	// Sessions
+	AcquireUserAuthLock(ctx context.Context, userID string) error
 	CreateSession(ctx context.Context, s UserSession) (UserSession, error)
 	GetSessionByID(ctx context.Context, sessionID string) (UserSession, error)
 	GetSessionByRefreshHash(ctx context.Context, refreshTokenHash string) (UserSession, error)
+	ConsumeSessionForRefresh(ctx context.Context, refreshTokenHash string, now time.Time) (UserSession, error)
 	RevokeSessionByID(ctx context.Context, sessionID string) error
 	RevokeSessionByRefreshHash(ctx context.Context, refreshTokenHash string) error
 	RevokeOtherUserSessions(ctx context.Context, userID, keepSessionID string) (int, error)

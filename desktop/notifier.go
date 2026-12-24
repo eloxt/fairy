@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -39,6 +40,8 @@ type DesktopShell struct {
 	currentShortcut string
 	notifIDToBotID  map[string]string
 	explicitQuit    bool
+	platformOS      string
+	trayAvailable   bool
 	onShowApp       func()
 	onQuitApp       func()
 }
@@ -47,6 +50,7 @@ func NewDesktopShell(sh *ShellUI) *DesktopShell {
 	return &DesktopShell{
 		sh:             sh,
 		notifIDToBotID: make(map[string]string),
+		platformOS:     runtime.GOOS,
 		onShowApp: func() {
 			mygo.App.Show()
 			mygo.App.Focus()
@@ -55,6 +59,35 @@ func NewDesktopShell(sh *ShellUI) *DesktopShell {
 			mygo.App.Quit()
 		},
 	}
+}
+
+// SetPlatformOS overrides the OS identifier for headless cross-platform lifecycle testing.
+func (d *DesktopShell) SetPlatformOS(goos string) {
+	d.mu.Lock()
+	d.platformOS = goos
+	d.mu.Unlock()
+}
+
+// SetTrayAvailable records whether a system tray icon is available on the host OS.
+func (d *DesktopShell) SetTrayAvailable(available bool) {
+	d.mu.Lock()
+	d.trayAvailable = available
+	d.mu.Unlock()
+}
+
+// IsTrayAvailable reports whether a system tray icon is currently active.
+func (d *DesktopShell) IsTrayAvailable() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.trayAvailable
+}
+
+// ShouldQuitOnWindowAllClosed returns true when closing all windows cannot be recovered via
+// macOS Dock or an active system tray (e.g. non-macOS host where tray creation failed).
+func (d *DesktopShell) ShouldQuitOnWindowAllClosed() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.platformOS != "darwin" && !d.trayAvailable
 }
 
 // AttachMainWindowHandle attaches a testable main window handle without OS callbacks.
@@ -80,12 +113,13 @@ func (d *DesktopShell) AttachWindow(w *mygo.Window) {
 
 // HandleMainWindowClose implements the PRD v1.8 / V4.7 main-window close policy:
 //   - Normal window close (red traffic light / Win close button / Cmd+W): intercepts close,
-//     hides the main window, keeps SSE & process alive in background, and returns intercepted=true.
+//     hides the main window, keeps SSE & process alive in background, and returns intercepted=true,
+//     EXCEPT on non-macOS hosts where the system tray is unavailable (preventing an unrecoverable zombie process).
 //   - Explicit app quit (Cmd+Q / menu Quit / tray "退出 Fairy" / OS session end): returns intercepted=false
 //     so the window closes cleanly and triggers graceful shutdown.
 func (d *DesktopShell) HandleMainWindowClose(quitting bool) (intercepted bool) {
 	d.mu.Lock()
-	allowClose := quitting || d.explicitQuit
+	allowClose := quitting || d.explicitQuit || (d.platformOS != "darwin" && !d.trayAvailable)
 	w := d.win
 	d.mu.Unlock()
 	if allowClose {
@@ -177,11 +211,20 @@ func (d *DesktopShell) InitTrayAndNotifications() {
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:      "fairy-tray",
 		Title:   "Fairy",
+		Icon:    trayIconPNG(),
 		ToolTip: "Fairy — 云端多 Bot 个人 AI 助手",
 		Menu:    menu,
 	})
+	d.mu.Lock()
 	if err == nil {
 		d.tray = tray
+		d.trayAvailable = true
+	} else {
+		d.tray = nil
+		d.trayAvailable = false
+	}
+	d.mu.Unlock()
+	if err == nil {
 		tray.OnClick(func() {
 			d.ShowAndFocus()
 		})
@@ -204,11 +247,14 @@ func (d *DesktopShell) InitTrayAndNotifications() {
 
 func (d *DesktopShell) UpdateUnreadBadge(total int64) {
 	mygo.App.SetBadgeCount(int(total))
-	if d.tray != nil {
+	d.mu.Lock()
+	tray := d.tray
+	d.mu.Unlock()
+	if tray != nil {
 		if total > 0 {
-			d.tray.SetTitle(fmt.Sprintf("Fairy (%d)", total))
+			tray.SetTitle(fmt.Sprintf("Fairy (%d)", total))
 		} else {
-			d.tray.SetTitle("Fairy")
+			tray.SetTitle("Fairy")
 		}
 	}
 }

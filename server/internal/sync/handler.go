@@ -129,9 +129,24 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			var env protocol.UserEventEnvelope
+			var env struct {
+				Event     protocol.UserEventType `json:"event"`
+				ChangeSeq int64                  `json:"change_seq,omitempty"`
+				Data      json.RawMessage        `json:"data,omitempty"`
+			}
 			if err := json.Unmarshal(raw, &env); err != nil {
 				continue
+			}
+			if env.Event == protocol.UserEventAccountRevoked && len(env.Data) > 0 {
+				var revData protocol.AccountRevokedEventData
+				if json.Unmarshal(env.Data, &revData) == nil {
+					if revData.TargetSessionID != "" && p.SessionID != revData.TargetSessionID {
+						continue
+					}
+					if revData.ExceptSessionID != "" && p.SessionID == revData.ExceptSessionID {
+						continue
+					}
+				}
 			}
 			if env.ChangeSeq > 0 {
 				_, _ = fmt.Fprintf(w, "id: %d\n", env.ChangeSeq)

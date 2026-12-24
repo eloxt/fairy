@@ -218,7 +218,7 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 
 	case protocol.SyncEntityUserState:
 		var u protocol.UserDTO
-		if json.Unmarshal(raw, &u) == nil && u.ID != "" {
+		if json.Unmarshal(raw, &u) == nil && u.ID != "" && (uid == "" || u.ID == uid) {
 			if s.Store != nil {
 				_ = s.Store.SaveUser(u)
 			}
@@ -454,7 +454,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 
 	case protocol.UserEventUserUpdated:
 		var data protocol.UserUpdatedEventData
-		if json.Unmarshal(rawData, &data) == nil && data.User.ID != "" {
+		if json.Unmarshal(rawData, &data) == nil && data.User.ID != "" && (uid == "" || data.User.ID == uid) {
 			u := data.User
 			if s.Store != nil {
 				_ = s.Store.SaveUser(u)

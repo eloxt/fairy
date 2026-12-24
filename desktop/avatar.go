@@ -88,7 +88,7 @@ func (sh *ShellUI) decodedAvatarBitmap(snap model.UserAvatarSnapshot) *ui.Bitmap
 	}
 	sh.avatarMu.Unlock()
 
-	bmp, err := ui.DecodeBitmap(snap.Data)
+	bmp, err := ui.DecodeBitmapScaled(snap.Data, 256)
 	if err != nil {
 		return nil
 	}

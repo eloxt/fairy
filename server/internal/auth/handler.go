@@ -23,16 +23,16 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/auth/refresh", h.handleRefresh)
 	mux.Handle("POST /v1/auth/logout", h.svc.Authenticate(true, http.HandlerFunc(h.handleLogout)))
 	mux.Handle("POST /v1/auth/logout-all", h.svc.Authenticate(true, http.HandlerFunc(h.handleLogoutAll)))
-	mux.Handle("POST /v1/auth/change-password", h.svc.Authenticate(true, http.HandlerFunc(h.handleChangePassword)))
+	mux.Handle("POST /v1/auth/change-password", h.svc.Authenticate(false, http.HandlerFunc(h.handleChangePassword)))
 	mux.Handle("GET /v1/auth/me", h.svc.Authenticate(true, http.HandlerFunc(h.handleMe)))
 	mux.HandleFunc("POST /v1/auth/reset-password", h.handleResetPassword)
 
-	// Personal avatar endpoints (PRD v1.8 / V4.7)
-	mux.Handle("PUT /v1/me/avatar", h.svc.Authenticate(true, http.HandlerFunc(h.handleUploadAvatar)))
-	mux.Handle("POST /v1/me/avatar", h.svc.Authenticate(true, http.HandlerFunc(h.handleUploadAvatar)))
-	mux.Handle("GET /v1/me/avatar", h.svc.Authenticate(true, http.HandlerFunc(h.handleGetMyAvatar)))
-	mux.Handle("DELETE /v1/me/avatar", h.svc.Authenticate(true, http.HandlerFunc(h.handleDeleteAvatar)))
-	mux.Handle("GET /v1/users/{id}/avatar", h.svc.Authenticate(true, http.HandlerFunc(h.handleGetUserAvatar)))
+	// Personal avatar endpoints (PRD v1.8 / V4.7; active accounts only)
+	mux.Handle("PUT /v1/me/avatar", h.svc.Authenticate(false, http.HandlerFunc(h.handleUploadAvatar)))
+	mux.Handle("POST /v1/me/avatar", h.svc.Authenticate(false, http.HandlerFunc(h.handleUploadAvatar)))
+	mux.Handle("GET /v1/me/avatar", h.svc.Authenticate(false, http.HandlerFunc(h.handleGetMyAvatar)))
+	mux.Handle("DELETE /v1/me/avatar", h.svc.Authenticate(false, http.HandlerFunc(h.handleDeleteAvatar)))
+	mux.Handle("GET /v1/users/{id}/avatar", h.svc.Authenticate(false, http.HandlerFunc(h.handleGetUserAvatar)))
 }
 
 func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request) {

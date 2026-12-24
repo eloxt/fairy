@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -206,6 +207,35 @@ func TestV47WindowCloseHideDockReopenExplicitQuitAndStandalone(t *testing.T) {
 	if intercepted := ds.HandleMainWindowClose(true); intercepted {
 		t.Fatalf("expected OS/App quitting=true to allow main window close without interception")
 	}
+
+	// 6. P1-4: Valid 32x32 PNG tray icon + platform/trayAvailable close policy
+	iconBytes := trayIconPNG()
+	cfg, err := png.DecodeConfig(bytes.NewReader(iconBytes))
+	if err != nil || cfg.Width != 32 || cfg.Height != 32 {
+		t.Fatalf("expected valid 32x32 PNG trayIconPNG(), got %dx%d err=%v", cfg.Width, cfg.Height, err)
+	}
+	// macOS without tray still intercepts close (Dock can reopen)
+	ds.SetPlatformOS("darwin")
+	ds.SetTrayAvailable(false)
+	win.Show()
+	if !ds.HandleMainWindowClose(false) || ds.ShouldQuitOnWindowAllClosed() {
+		t.Fatal("macOS should still hide to Dock even if tray is unavailable")
+	}
+	// Windows / Linux WITH tray intercepts close (tray can reopen)
+	for _, osName := range []string{"windows", "linux"} {
+		ds.SetPlatformOS(osName)
+		ds.SetTrayAvailable(true)
+		win.Show()
+		if !ds.HandleMainWindowClose(false) || ds.ShouldQuitOnWindowAllClosed() {
+			t.Fatalf("%s with tray available should intercept close and hide to tray", osName)
+		}
+		// Windows / Linux WITHOUT tray MUST allow close cleanly (no unrecoverable zombie process)
+		ds.SetTrayAvailable(false)
+		win.Show()
+		if ds.HandleMainWindowClose(false) || !ds.ShouldQuitOnWindowAllClosed() {
+			t.Fatalf("%s without tray must allow close and quit on all windows closed", osName)
+		}
+	}
 }
 
 func TestHeadlessV47AuthZeroCardZeroTabZeroServerURL(t *testing.T) {
@@ -398,6 +428,15 @@ func TestHeadlessV47FirstOpenInspectorCollapsedAndDefaultFairyProtected(t *testi
 	tt.Frame()
 	if tt.HasText("删除助手") {
 		t.Fatalf("default Fairy bot must be protected and hide 删除助手, texts=%v", tt.Texts())
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
 	}
 }
 
@@ -794,5 +833,297 @@ func TestHeadlessV47ChangePasswordModalGenGuardPreventsStaleClose(t *testing.T) 
 	}
 	if tt.HasText("stale error") {
 		t.Fatalf("stale error from previous modal generation leaked into fresh modal, texts=%v", tt.Texts())
+	}
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
+	}
+}
+
+func TestHeadlessV47AuthSwitchSubViewCancelsInFlightAndResetsBusy(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	stopSrv := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/auth/login" {
+			// Drain request body so net/http HTTP/1.1 server starts backgroundRead and observes client disconnect.
+			_, _ = io.Copy(io.Discard, r.Body)
+			close(started)
+			select {
+			case <-r.Context().Done():
+				close(canceled)
+			case <-stopSrv:
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"stale login failure"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer func() {
+		close(stopSrv)
+		srv.Close()
+	}()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v47_auth_cancel.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-cancel", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1200, 800)
+
+	_ = tt.Click("邮箱")
+	tt.Type("slow@fairy.test")
+	_ = tt.Click("密码")
+	tt.Type("Password123!")
+	tt.Frame()
+	if err := tt.Click("登录"); err != nil {
+		t.Fatalf("click 登录: %v", err)
+	}
+	<-started
+	tt.Frame()
+	if !tt.HasText("登录中…") {
+		t.Fatalf("expected busy state 登录中…, texts=%v", tt.Texts())
+	}
+
+	// Switch to Register while login is in-flight -> cancels login request and immediately resets busy!
+	if err := tt.Click("去注册"); err != nil {
+		t.Fatalf("click 去注册: %v", err)
+	}
+	tt.Frame()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected switching auth subView to cancel in-flight login request")
+	}
+	if !tt.HasText("提交注册") || tt.HasText("提交中…") {
+		t.Fatalf("expected busy reset on Register view, texts=%v", tt.Texts())
+	}
+	// Verify >128 char password rejected in Register view
+	_ = tt.Click("昵称")
+	tt.Type("Zane")
+	_ = tt.Click("密码")
+	tt.Type(strings.Repeat("x", 129))
+	_ = tt.Click("确认密码")
+	tt.Type(strings.Repeat("x", 129))
+	tt.Frame()
+	if err := tt.Click("提交注册"); err != nil {
+		t.Fatalf("click 提交注册: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("密码长度不能超过 128 位") {
+		t.Fatalf("expected >128 char validation in Register view, texts=%v", tt.Texts())
+	}
+	if tt.HasText("stale login failure") {
+		t.Fatalf("canceled login error leaked into Register view, texts=%v", tt.Texts())
+	}
+
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
+	}
+}
+
+func TestV47DecodedAvatarBitmapDownscalesLargePNG(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 600, 400))
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 600; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	sh := newTestShell(t)
+	bmp := sh.decodedAvatarBitmap(model.UserAvatarSnapshot{
+		Key:     "u1|/v1/me/avatar?v=large",
+		Data:    buf.Bytes(),
+		Version: 1,
+	})
+	if bmp == nil {
+		t.Fatal("expected decodedAvatarBitmap to return non-nil bitmap")
+	}
+	w, h := bmp.Size()
+	if w > 256 || h > 256 || w <= 0 || h <= 0 {
+		t.Fatalf("expected decodedAvatarBitmap downscaled to <= 256px max side, got %dx%d", w, h)
+	}
+}
+
+func TestHeadlessV47AccountLogoutConfirmPassword128AndAutoDismiss(t *testing.T) {
+	origDelay := pwdSuccessDismissDelay
+	pwdSuccessDismissDelay = 80 * time.Millisecond
+	t.Cleanup(func() { pwdSuccessDismissDelay = origDelay })
+
+	var logoutCalls atomic.Int32
+	var changePwdCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/change-password":
+			changePwdCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.ChangePasswordResponse{OK: true}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/logout":
+			logoutCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"ok": true}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v47_p24.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-p24", secrets, srv.Client())
+	_ = client.SetTokens("tok-a", time.Now().Add(time.Hour), "tok-r")
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Email: "z@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabAccount)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+
+	// 1. Change Password >128 char validation + 1.5s (80ms in test) auto-dismiss of "密码已更新"
+	if err := tt.Click("修改密码…"); err != nil {
+		t.Fatalf("click 修改密码…: %v", err)
+	}
+	tt.Frame()
+	_ = tt.Click("当前密码")
+	tt.Type("OldPass123!")
+	_ = tt.Click("新密码")
+	tt.Type(strings.Repeat("a", 129))
+	_ = tt.Click("确认新密码")
+	tt.Type(strings.Repeat("a", 129))
+	tt.Frame()
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存 (>128): %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("新密码长度不能超过 128 位") {
+		t.Fatalf("expected >128 char error in Change Password modal, texts=%v", tt.Texts())
+	}
+
+	// Dismiss and re-open to submit valid password -> "密码已更新" appears then auto-dismisses
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if err := tt.Click("修改密码…"); err != nil {
+		t.Fatalf("re-open 修改密码…: %v", err)
+	}
+	tt.Frame()
+	_ = tt.Click("当前密码")
+	tt.Type("OldPass123!")
+	_ = tt.Click("新密码")
+	tt.Type("ValidNewPass123!")
+	_ = tt.Click("确认新密码")
+	tt.Type("ValidNewPass123!")
+	tt.Frame()
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存 (valid): %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if changePwdCalls.Load() == 1 && tt.HasText("密码已更新") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tt.HasText("密码已更新") {
+		t.Fatalf("expected 密码已更新 status notice, texts=%v", tt.Texts())
+	}
+	// Wait for auto-dismiss
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if !tt.HasText("密码已更新") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if tt.HasText("密码已更新") {
+		t.Fatalf("expected 密码已更新 notice to auto-dismiss, texts=%v", tt.Texts())
+	}
+
+	// 2. Logout Current Device shows light confirmation dialog; Cancel stays logged in; Confirm logs out
+	if err := tt.Click("退出登录"); err != nil {
+		t.Fatalf("click 退出登录: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("退出当前设备？") {
+		t.Fatalf("expected light confirmation dialog 退出当前设备？, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消: %v", err)
+	}
+	tt.Frame()
+	if logoutCalls.Load() != 0 || app.Gate.Peek() != model.GateReady {
+		t.Fatalf("canceling logout confirmation must stay logged in")
+	}
+	if err := tt.Click("退出登录"); err != nil {
+		t.Fatalf("click 退出登录 again: %v", err)
+	}
+	tt.Frame()
+	// Confirm button inside alert dialog (top-most "退出登录")
+	if err := tt.Click("退出登录"); err != nil {
+		t.Fatalf("click confirm 退出登录: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if logoutCalls.Load() == 1 && app.Gate.Peek() == model.GateLogin {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if logoutCalls.Load() != 1 || app.Gate.Peek() != model.GateLogin {
+		t.Fatalf("expected confirmed logout to call /v1/auth/logout and transition to GateLogin, calls=%d gate=%s", logoutCalls.Load(), app.Gate.Peek())
+	}
+
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
 	}
 }

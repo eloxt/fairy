@@ -136,9 +136,9 @@ func TestEmbeddedMigration0006UserAvatar(t *testing.T) {
 		"image/jpeg",
 		"image/webp",
 		"2097152",
-		"CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_single_default_per_user",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_user_single_default",
 		"ON bots (user_id)",
-		"WHERE is_default = TRUE AND deleted_at IS NULL",
+		"WHERE is_default = true AND deleted_at IS NULL",
 		"ON CONFLICT DO NOTHING",
 	}
 	for _, needle := range required {

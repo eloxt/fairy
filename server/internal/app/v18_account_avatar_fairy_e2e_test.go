@@ -736,3 +736,250 @@ func TestE2E_V18_AvatarHardening_CSP_Multipart413_AndLogoutCrossUserIsolation(t 
 		t.Fatalf("owner refresh token was revoked by alice's logout request! %d %s", resp.StatusCode, raw)
 	}
 }
+
+func TestE2E_V18_PendingUserForbiddenOnChangePasswordAndAvatarRoutes(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Register user (remains pending — NOT approved)
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/auth/register", "", protocol.RegisterRequest{
+		Email:    "pending-v18@fairy.test",
+		Password: "PendingPassword123!",
+		Nickname: "PendingUser",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register pending user failed: %d %s", resp.StatusCode, raw)
+	}
+	pendingID := decodeEnvelope[protocol.RegisterResponse](t, raw).Data.User.ID
+
+	// Pending user can log in and call GET /v1/auth/me
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/auth/login", "", protocol.LoginRequest{
+		Email:    "pending-v18@fairy.test",
+		Password: "PendingPassword123!",
+		DeviceID: "pending-dev",
+		Platform: protocol.PlatformMacOS,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pending login failed: %d %s", resp.StatusCode, raw)
+	}
+	pendingAuth := decodeEnvelope[protocol.AuthTokenResponse](t, raw).Data
+
+	resp, _ = env.doJSON(t, http.MethodGet, "/v1/auth/me", pendingAuth.AccessToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pending user GET /v1/auth/me must remain 200, got %d", resp.StatusCode)
+	}
+
+	// Pending user MUST get 403 ACCOUNT_PENDING on change-password and all 5 avatar routes
+	pngBytes := encodeTestPNG(t, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+	checks := []struct {
+		name   string
+		status int
+		body   []byte
+	}{
+		func() struct {
+			name   string
+			status int
+			body   []byte
+		} {
+			r, b := env.doJSON(t, http.MethodPost, "/v1/auth/change-password", pendingAuth.AccessToken, protocol.ChangePasswordRequest{
+				CurrentPassword: "PendingPassword123!",
+				NewPassword:     "NewPendingPassword456!",
+			})
+			return struct {
+				name   string
+				status int
+				body   []byte
+			}{"POST /v1/auth/change-password", r.StatusCode, b}
+		}(),
+		func() struct {
+			name   string
+			status int
+			body   []byte
+		} {
+			r, b := doRawRequest(t, http.MethodPut, env.server.URL+"/v1/me/avatar", pendingAuth.AccessToken, "image/png", "", pngBytes)
+			return struct {
+				name   string
+				status int
+				body   []byte
+			}{"PUT /v1/me/avatar", r.StatusCode, b}
+		}(),
+		func() struct {
+			name   string
+			status int
+			body   []byte
+		} {
+			r, b := doMultipartAvatarUpload(t, env.server.URL, http.MethodPost, "/v1/me/avatar", pendingAuth.AccessToken, "avatar", "a.png", "image/png", pngBytes)
+			return struct {
+				name   string
+				status int
+				body   []byte
+			}{"POST /v1/me/avatar", r.StatusCode, b}
+		}(),
+		func() struct {
+			name   string
+			status int
+			body   []byte
+		} {
+			r, b := doRawRequest(t, http.MethodGet, env.server.URL+"/v1/me/avatar", pendingAuth.AccessToken, "", "", nil)
+			return struct {
+				name   string
+				status int
+				body   []byte
+			}{"GET /v1/me/avatar", r.StatusCode, b}
+		}(),
+		func() struct {
+			name   string
+			status int
+			body   []byte
+		} {
+			r, b := env.doJSON(t, http.MethodDelete, "/v1/me/avatar", pendingAuth.AccessToken, nil)
+			return struct {
+				name   string
+				status int
+				body   []byte
+			}{"DELETE /v1/me/avatar", r.StatusCode, b}
+		}(),
+		func() struct {
+			name   string
+			status int
+			body   []byte
+		} {
+			r, b := doRawRequest(t, http.MethodGet, env.server.URL+"/v1/users/"+pendingID+"/avatar", pendingAuth.AccessToken, "", "", nil)
+			return struct {
+				name   string
+				status int
+				body   []byte
+			}{"GET /v1/users/{id}/avatar", r.StatusCode, b}
+		}(),
+	}
+	for _, c := range checks {
+		if c.status != http.StatusForbidden || !strings.Contains(string(c.body), string(protocol.ErrAccountPending)) {
+			t.Fatalf("%s for pending user: got status=%d body=%s, want 403 ACCOUNT_PENDING", c.name, c.status, c.body)
+		}
+	}
+}
+
+func TestE2E_V18_ChangePasswordDisconnectsOtherDeviceSSEKeepsCurrentDeviceSSE(t *testing.T) {
+	env := newTestEnv(t)
+	ownerAuth := env.loginOwner(t)
+
+	_, raw := env.doJSON(t, http.MethodPost, "/v1/auth/register", "", protocol.RegisterRequest{
+		Email:    "sse-chpwd@fairy.test",
+		Password: "OldPassword123!",
+		Nickname: "SSECarol",
+	})
+	userID := decodeEnvelope[protocol.RegisterResponse](t, raw).Data.User.ID
+	env.doJSON(t, http.MethodPost, "/v1/admin/users/"+userID+"/approve", ownerAuth.AccessToken, nil)
+
+	_, raw = env.doJSON(t, http.MethodPost, "/v1/auth/login", "", protocol.LoginRequest{
+		Email:    "sse-chpwd@fairy.test",
+		Password: "OldPassword123!",
+		DeviceID: "sse-dev-1",
+		Platform: protocol.PlatformMacOS,
+	})
+	dev1 := decodeEnvelope[protocol.AuthTokenResponse](t, raw).Data
+
+	_, raw = env.doJSON(t, http.MethodPost, "/v1/auth/login", "", protocol.LoginRequest{
+		Email:    "sse-chpwd@fairy.test",
+		Password: "OldPassword123!",
+		DeviceID: "sse-dev-2",
+		Platform: protocol.PlatformWindows,
+	})
+	dev2 := decodeEnvelope[protocol.AuthTokenResponse](t, raw).Data
+
+	// Connect both Device 1 and Device 2 to /v1/sync/events
+	connectSSE := func(token string) (<-chan protocol.UserEventEnvelope, <-chan struct{}, func()) {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, env.server.URL+"/v1/sync/events", nil)
+		if err != nil {
+			t.Fatalf("new sse req: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("connect sse failed: resp=%v err=%v", resp, err)
+		}
+		evCh := make(chan protocol.UserEventEnvelope, 32)
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			defer resp.Body.Close()
+			sc := bufio.NewScanner(resp.Body)
+			for sc.Scan() {
+				line := sc.Text()
+				if strings.HasPrefix(line, "data: ") {
+					var e protocol.UserEventEnvelope
+					if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &e) == nil {
+						evCh <- e
+					}
+				}
+			}
+		}()
+		return evCh, doneCh, cancel
+	}
+
+	dev1Ev, dev1Done, cancel1 := connectSSE(dev1.AccessToken)
+	defer cancel1()
+	dev2Ev, dev2Done, cancel2 := connectSSE(dev2.AccessToken)
+	defer cancel2()
+
+	// Device 1 changes password -> Device 2 SSE must receive account_revoked AND close; Device 1 SSE must stay open!
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/auth/change-password", dev1.AccessToken, protocol.ChangePasswordRequest{
+		CurrentPassword: "OldPassword123!",
+		NewPassword:     "NewPassword456!",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("change-password failed: %d %s", resp.StatusCode, raw)
+	}
+
+	waitForUserEvent(t, dev2Ev, protocol.UserEventAccountRevoked)
+	select {
+	case <-dev2Done:
+		// Expected: Device 2 SSE closed immediately after account_revoked
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Device 2 SSE stream to close after ChangePassword")
+	}
+
+	// Verify Device 1 SSE stayed open by triggering a subsequent user_updated event via avatar upload
+	pngBytes := encodeTestPNG(t, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+	resp, raw = doRawRequest(t, http.MethodPut, env.server.URL+"/v1/me/avatar", dev1.AccessToken, "image/png", "", pngBytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dev1 upload avatar failed: %d %s", resp.StatusCode, raw)
+	}
+	ev := waitForUserEvent(t, dev1Ev, protocol.UserEventUserUpdated)
+	if ev.Event != protocol.UserEventUserUpdated {
+		t.Fatalf("expected Device 1 SSE to receive user_updated, got %+v", ev)
+	}
+	select {
+	case <-dev1Done:
+		t.Fatal("Device 1 SSE stream should NOT have closed on its own ChangePassword")
+	default:
+	}
+
+	// Verify single-session logout disconnects ONLY that session's SSE stream
+	_, raw = env.doJSON(t, http.MethodPost, "/v1/auth/login", "", protocol.LoginRequest{
+		Email:    "sse-chpwd@fairy.test",
+		Password: "NewPassword456!",
+		DeviceID: "sse-dev-3",
+		Platform: protocol.PlatformLinux,
+	})
+	dev3 := decodeEnvelope[protocol.AuthTokenResponse](t, raw).Data
+	dev3Ev, dev3Done, cancel3 := connectSSE(dev3.AccessToken)
+	defer cancel3()
+
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/auth/logout", dev3.AccessToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dev3 logout failed: %d %s", resp.StatusCode, raw)
+	}
+	waitForUserEvent(t, dev3Ev, protocol.UserEventAccountRevoked)
+	select {
+	case <-dev3Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Device 3 SSE stream to close after its own logout")
+	}
+	// Device 1 SSE is still alive
+	select {
+	case <-dev1Done:
+		t.Fatal("Device 1 SSE should stay open after Device 3 logout")
+	default:
+	}
+}

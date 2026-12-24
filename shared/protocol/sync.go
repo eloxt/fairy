@@ -117,7 +117,9 @@ type UserUpdatedEventData struct {
 }
 
 type AccountRevokedEventData struct {
-	Reason       string     `json:"reason"`
-	Status       UserStatus `json:"status"`
-	TokenVersion int        `json:"token_version"`
+	Reason          string     `json:"reason"`
+	Status          UserStatus `json:"status"`
+	TokenVersion    int        `json:"token_version"`
+	TargetSessionID string     `json:"target_session_id,omitempty"`
+	ExceptSessionID string     `json:"except_session_id,omitempty"`
 }
