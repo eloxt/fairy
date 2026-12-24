@@ -18,25 +18,27 @@ import (
 )
 
 const (
-	DefaultPollInterval           = 500 * time.Millisecond
-	DefaultTTLSweepInterval       = 1 * time.Hour
-	DefaultAttachmentGCInterval   = 15 * time.Minute
-	DefaultApprovalExpireInterval = 60 * time.Second
+	DefaultPollInterval            = 500 * time.Millisecond
+	DefaultTTLSweepInterval        = 1 * time.Hour
+	DefaultAttachmentGCInterval    = 15 * time.Minute
+	DefaultApprovalExpireInterval  = 60 * time.Second
+	DefaultStaleScheduleRunTimeout = 10 * time.Minute
 )
 
 // Worker executes asynchronous PostgreSQL SKIP LOCKED background jobs:
 // memory_extract, topic_compact, memory_embed, ttl_sweep, attachment_gc, and approval_expire.
 type Worker struct {
-	store          store.Store
-	router         *llm.Router
-	memSvc         *memory.Service
-	usageSvc       *usage.Service
-	attachmentGC   func(context.Context, time.Time) error
-	approvalExpire func(context.Context, time.Time) error
-	schedulerRun   func(context.Context)
-	logger         *slog.Logger
-	pollInterval   time.Duration
-	nowFn          func() time.Time
+	store           store.Store
+	router          *llm.Router
+	memSvc          *memory.Service
+	usageSvc        *usage.Service
+	attachmentGC    func(context.Context, time.Time) error
+	approvalExpire  func(context.Context, time.Time) error
+	scheduleReclaim func(context.Context, time.Time) error
+	schedulerRun    func(context.Context)
+	logger          *slog.Logger
+	pollInterval    time.Duration
+	nowFn           func() time.Time
 }
 
 func New(st store.Store, router *llm.Router, memSvc *memory.Service, usageSvc *usage.Service, logger *slog.Logger) *Worker {
@@ -64,6 +66,10 @@ func (w *Worker) SetAttachmentGC(fn func(context.Context, time.Time) error) {
 
 func (w *Worker) SetApprovalExpire(fn func(context.Context, time.Time) error) {
 	w.approvalExpire = fn
+}
+
+func (w *Worker) SetScheduleReclaim(fn func(context.Context, time.Time) error) {
+	w.scheduleReclaim = fn
 }
 
 func (w *Worker) SetScheduler(fn func(context.Context)) {
@@ -196,6 +202,17 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 			_, execErr = w.store.ExpirePendingToolApprovals(ctx, now, 200)
 			if execErr == nil {
 				_, execErr = w.store.FailStaleExecutingToolApprovals(ctx, now.Add(-5*time.Minute), "执行超时或服务中断，请先核对目标服务状态后再决定是否重试", now, 200)
+			}
+		}
+		if execErr == nil {
+			if w.scheduleReclaim != nil {
+				execErr = w.scheduleReclaim(ctx, now)
+			} else {
+				staleBefore := now.Add(-DefaultStaleScheduleRunTimeout)
+				_, execErr = w.store.ReclaimStaleRunningScheduleRuns(ctx, staleBefore, "执行超时或服务中断，本次定时任务未能完成", now, 100)
+				if execErr == nil {
+					_, execErr = w.store.ConvergeOrphanOnceSchedules(ctx, staleBefore, now, 100)
+				}
 			}
 		}
 	default:

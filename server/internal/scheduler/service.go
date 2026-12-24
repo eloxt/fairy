@@ -56,10 +56,11 @@ type Service struct {
 	store store.Store
 	bus   realtime.RealtimeBus
 
-	cfgMu         sync.RWMutex
-	turnRunner    TurnRunner
-	scanInterval  time.Duration
-	queueInterval time.Duration
+	cfgMu              sync.RWMutex
+	turnRunner         TurnRunner
+	onApprovalCanceled func(context.Context, store.ToolApproval)
+	scanInterval       time.Duration
+	queueInterval      time.Duration
 
 	clockMu sync.RWMutex
 	clock   Clock
@@ -92,6 +93,19 @@ func (s *Service) getTurnRunner() TurnRunner {
 	r := s.turnRunner
 	s.cfgMu.RUnlock()
 	return r
+}
+
+func (s *Service) SetOnApprovalCanceled(fn func(context.Context, store.ToolApproval)) {
+	s.cfgMu.Lock()
+	s.onApprovalCanceled = fn
+	s.cfgMu.Unlock()
+}
+
+func (s *Service) getOnApprovalCanceled() func(context.Context, store.ToolApproval) {
+	s.cfgMu.RLock()
+	fn := s.onApprovalCanceled
+	s.cfgMu.RUnlock()
+	return fn
 }
 
 func (s *Service) SetClock(c Clock) {
@@ -526,18 +540,31 @@ func (s *Service) UpdateSchedule(ctx context.Context, userID, scheduleID string,
 }
 
 func (s *Service) DeleteSchedule(ctx context.Context, userID, scheduleID string) error {
-	var (
-		deleted   store.Schedule
+	now := s.now()
+	type canceledApprovalEvent struct {
+		row       store.ToolApproval
 		changeSeq int64
+	}
+	var (
+		deleted        store.Schedule
+		changeSeq      int64
+		canceledEvents []canceledApprovalEvent
 	)
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		var txErr error
+		if txErr = tx.AcquireUserScheduleLock(ctx, userID); txErr != nil {
+			return txErr
+		}
 		deleted, txErr = tx.DeleteSchedule(ctx, userID, scheduleID)
 		if txErr != nil {
 			if errors.Is(txErr, store.ErrNotFound) {
 				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "schedule not found")
 			}
 			return txErr
+		}
+		canceledApprovals, cancelErr := tx.CancelPendingToolApprovalsBySchedule(ctx, userID, deleted.ID, now)
+		if cancelErr != nil {
+			return cancelErr
 		}
 		raw, _ := json.Marshal(map[string]string{
 			"id":     deleted.ID,
@@ -550,12 +577,48 @@ func (s *Service) DeleteSchedule(ctx context.Context, userID, scheduleID string)
 			Op:         protocol.SyncOpDelete,
 			Payload:    raw,
 		})
-		return txErr
+		if txErr != nil {
+			return txErr
+		}
+		for _, ca := range canceledApprovals {
+			dto := ca.ToDTO()
+			caRaw, _ := json.Marshal(dto)
+			caSeq, seqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     ca.UserID,
+				EntityType: protocol.SyncEntityApproval,
+				EntityID:   ca.ID,
+				Op:         protocol.SyncOpUpsert,
+				Payload:    caRaw,
+			})
+			if seqErr != nil {
+				return seqErr
+			}
+			canceledEvents = append(canceledEvents, canceledApprovalEvent{row: ca, changeSeq: caSeq})
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
 	s.publishScheduleUpdated(ctx, userID, deleted.BotID, deleted.ID, nil, true, changeSeq)
+	onCanceled := s.getOnApprovalCanceled()
+	for _, ev := range canceledEvents {
+		if s.bus != nil {
+			_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+				Event:     protocol.UserEventApprovalUpdated,
+				UserID:    ev.row.UserID,
+				ChangeSeq: ev.changeSeq,
+				Data: protocol.ApprovalUpdatedEventData{
+					BotID:     ev.row.BotID,
+					MessageID: ev.row.MessageID,
+					Approval:  ev.row.ToDTO(),
+				},
+			})
+		}
+		if onCanceled != nil {
+			onCanceled(ctx, ev.row)
+		}
+	}
 	return nil
 }
 

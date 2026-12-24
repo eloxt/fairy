@@ -15,6 +15,19 @@ import (
 
 const scheduleSelectCols = `id::text, user_id::text, bot_id::text, title, instruction, kind, run_at, time_of_day, weekdays, day_of_month, last_day_of_month, timezone, status, pause_reason, next_run_at, last_run_at, consecutive_failures, last_error, created_by, created_at, updated_at`
 
+const scheduleAliasedSelectCols = `s.id::text, s.user_id::text, s.bot_id::text, s.title, s.instruction, s.kind, s.run_at, s.time_of_day, s.weekdays, s.day_of_month, s.last_day_of_month, s.timezone, s.status, s.pause_reason, s.next_run_at, s.last_run_at, s.consecutive_failures, s.last_error, s.created_by, s.created_at, s.updated_at`
+
+func normalizeOptionalUUIDPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := strings.TrimSpace(*p)
+	if v == "" {
+		return nil
+	}
+	return &v
+}
+
 func intsToInt16s(src []int) []int16 {
 	if len(src) == 0 {
 		return []int16{}
@@ -217,7 +230,7 @@ func (s *PostgresStore) UpdateSchedule(ctx context.Context, sc Schedule) (Schedu
 		    consecutive_failures = $16,
 		    last_error = $17,
 		    updated_at = now()
-		WHERE id = $1::uuid AND user_id = $2::uuid
+		WHERE id = $1::uuid AND user_id = $2::uuid AND status <> 'deleted'
 		RETURNING `+scheduleSelectCols,
 		sc.ID, sc.UserID, sc.Title, sc.Instruction, string(sc.Kind),
 		sc.RunAt, sc.TimeOfDay, intsToInt16s(sc.Weekdays), intPtrToInt16Ptr(sc.DayOfMonth),
@@ -251,12 +264,16 @@ func (s *PostgresStore) ListDueSchedules(ctx context.Context, now time.Time, lim
 		limit = 20
 	}
 	rows, err := s.db.Query(ctx, `
-		SELECT `+scheduleSelectCols+`
-		FROM schedules
-		WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= $1
-		ORDER BY next_run_at ASC, id ASC
+		SELECT `+scheduleAliasedSelectCols+`
+		FROM schedules s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.status = 'active'
+		  AND s.next_run_at IS NOT NULL
+		  AND s.next_run_at <= $1
+		  AND u.status = 'active'
+		ORDER BY s.next_run_at ASC, s.id ASC
 		LIMIT $2
-		FOR UPDATE SKIP LOCKED`,
+		FOR UPDATE OF s SKIP LOCKED`,
 		now, limit,
 	)
 	if err != nil {
@@ -314,8 +331,8 @@ func (s *PostgresStore) TryCreateScheduleRun(ctx context.Context, run ScheduleRu
 		ON CONFLICT (schedule_id, window_key) DO NOTHING
 		RETURNING `+scheduleRunSelectCols,
 		run.ID, run.ScheduleID, run.UserID, run.BotID, run.WindowKey, run.ScheduledFor.UTC(),
-		string(run.Status), run.RetryAfter, run.BackoffAttempts, run.AssistantMessageID,
-		run.ApprovalID, run.ErrorMessage, run.StartedAt, run.FinishedAt,
+		string(run.Status), run.RetryAfter, run.BackoffAttempts, normalizeOptionalUUIDPtr(run.AssistantMessageID),
+		normalizeOptionalUUIDPtr(run.ApprovalID), run.ErrorMessage, run.StartedAt, run.FinishedAt,
 	)
 	created, err := scanScheduleRun(row)
 	if errors.Is(err, ErrNotFound) {
@@ -393,6 +410,8 @@ func (s *PostgresStore) CompleteScheduleRun(ctx context.Context, runID string, s
 	} else {
 		finishedAt = finishedAt.UTC()
 	}
+	assistantMsgID = normalizeOptionalUUIDPtr(assistantMsgID)
+	approvalID = normalizeOptionalUUIDPtr(approvalID)
 	row := s.db.QueryRow(ctx, `
 		UPDATE schedule_runs
 		SET status = $2,
@@ -434,6 +453,153 @@ func (s *PostgresStore) ListScheduleRuns(ctx context.Context, scheduleID string,
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+const scheduleRunAliasedCols = `r.id::text, r.schedule_id::text, r.user_id::text, r.bot_id::text, r.window_key, r.scheduled_for, r.status, r.retry_after, r.backoff_attempts, r.assistant_message_id::text, r.approval_id::text, r.error_message, r.started_at, r.finished_at, r.created_at, r.updated_at`
+
+func (s *PostgresStore) ReclaimStaleRunningScheduleRuns(ctx context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ScheduleRun, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	staleBefore = staleBefore.UTC()
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.Query(ctx, `
+		WITH due AS (
+			SELECT id
+			FROM schedule_runs
+			WHERE status = 'running' AND updated_at <= $1
+			ORDER BY id ASC
+			LIMIT $4
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE schedule_runs r
+		SET status = 'failed',
+		    error_message = $2,
+		    finished_at = $3,
+		    updated_at = $3
+		FROM due
+		WHERE r.id = due.id
+		RETURNING `+scheduleRunAliasedCols,
+		staleBefore, errMsg, now, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ScheduleRun, 0)
+	for rows.Next() {
+		r, err := scanScheduleRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ConvergeOrphanOnceSchedules(ctx context.Context, staleBefore time.Time, now time.Time, limit int) ([]Schedule, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	staleBefore = staleBefore.UTC()
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.Query(ctx, `
+		WITH orphan AS (
+			SELECT s.id
+			FROM schedules s
+			WHERE s.status = 'active'
+			  AND s.kind = 'once'
+			  AND s.next_run_at IS NULL
+			  AND s.updated_at <= $1
+			  AND NOT EXISTS (
+			      SELECT 1
+			      FROM schedule_runs r
+			      WHERE r.schedule_id = s.id
+			        AND (r.status IN ('queued', 'running') OR r.updated_at > $1)
+			  )
+			ORDER BY s.id ASC
+			LIMIT $3
+			FOR UPDATE OF s SKIP LOCKED
+		)
+		UPDATE schedules s
+		SET status = 'completed',
+		    last_error = CASE WHEN s.last_error = '' THEN 'recovered_orphan_once_schedule' ELSE s.last_error END,
+		    updated_at = $2
+		FROM orphan
+		WHERE s.id = orphan.id
+		RETURNING `+scheduleAliasedSelectCols,
+		staleBefore, now, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Schedule, 0)
+	for rows.Next() {
+		sc, err := scanSchedule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sc)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) CancelPendingToolApprovalsBySchedule(ctx context.Context, userID, scheduleID string, now time.Time) ([]ToolApproval, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(scheduleID)); err != nil {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	rows, err := s.db.Query(ctx, `
+		WITH due AS (
+			SELECT t.id
+			FROM tool_approvals t
+			WHERE t.user_id = $1::uuid
+			  AND t.status = 'pending'
+			  AND EXISTS (
+			      SELECT 1
+			      FROM schedule_runs r
+			      WHERE r.schedule_id = $2::uuid
+			        AND r.user_id = $1::uuid
+			        AND (r.approval_id = t.id OR (r.assistant_message_id IS NOT NULL AND r.assistant_message_id = t.message_id))
+			  )
+			ORDER BY t.id ASC
+			FOR UPDATE
+		)
+		UPDATE tool_approvals t
+		SET status = 'canceled',
+		    decided_at = $3,
+		    updated_at = $3
+		FROM due
+		WHERE t.id = due.id
+		RETURNING `+toolApprovalAliasedCols,
+		userID, scheduleID, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ToolApproval, 0)
+	for rows.Next() {
+		a, err := scanToolApproval(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
 	}
 	return out, rows.Err()
 }

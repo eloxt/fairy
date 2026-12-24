@@ -748,3 +748,43 @@ func ComputeScheduleNextRunPreview(
 		return time.Time{}, fmt.Errorf("不支持的重复周期")
 	}
 }
+
+var scheduleInternalNoteLabels = map[string]string{
+	"late_noticed_after_downtime":    "已迟到补发",
+	"missed_over_24h":                "已超时跳过",
+	"missed_catchup_window":          "已跳过错过窗口",
+	"interrupted_by_shutdown":        "服务维护中断，已重新排队",
+	"recovered_orphan_once_schedule": "已自动收口",
+	"bot busy, backing off":          "助手繁忙，稍后重试",
+	"schedule deleted":               "提醒已删除",
+	"user not active":                "账号未激活",
+	"bot deleted":                    "助手已删除",
+}
+
+// FormatScheduleNote converts internal schedule status/error codes into natural Chinese copy
+// and guarantees raw underscore-delimited internal error codes are never exposed in the UI.
+func FormatScheduleNote(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if mapped, ok := scheduleInternalNoteLabels[strings.ToLower(s)]; ok {
+		return mapped
+	}
+	// Detect raw ASCII internal snake_case / UPPER_SNAKE error codes (e.g., "foo_bar_baz", "ERR_INTERNAL").
+	hasNonASCII := false
+	hasUnderscore := false
+	for _, r := range s {
+		if r > 0x7f {
+			hasNonASCII = true
+			break
+		}
+		if r == '_' {
+			hasUnderscore = true
+		}
+	}
+	if !hasNonASCII && hasUnderscore {
+		return "任务状态已更新"
+	}
+	return s
+}

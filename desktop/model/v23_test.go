@@ -538,3 +538,59 @@ func TestV23LogoutClearsHighlightedApprovalAcrossMainAndStandaloneStates(t *test
 		t.Fatalf("expected IsReady=false and HasCachedBot=false after Logout")
 	}
 }
+
+func TestV23FormatScheduleNote_NoRawInternalCodes(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"late_noticed_after_downtime", "已迟到补发"},
+		{"missed_over_24h", "已超时跳过"},
+		{"missed_catchup_window", "已跳过错过窗口"},
+		{"interrupted_by_shutdown", "服务维护中断，已重新排队"},
+		{"recovered_orphan_once_schedule", "已自动收口"},
+		{"unknown_internal_error_code", "任务状态已更新"},
+		{"ERR_INTERNAL_SOMETHING", "任务状态已更新"},
+		{"连续失败 3 次已自动暂停：服务异常", "连续失败 3 次已自动暂停：服务异常"},
+		{"已手动暂停", "已手动暂停"},
+	}
+	for _, tc := range cases {
+		if got := FormatScheduleNote(tc.in); got != tc.want {
+			t.Fatalf("FormatScheduleNote(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestV23NotificationTokenStrictWhitelist(t *testing.T) {
+	// Valid [A-Za-z0-9_-] tokens must pass.
+	for _, validID := range []string{
+		"fairy:chat:bot_1-ABC",
+		"fairy:schedule:550e8400-e29b-41d4-a716-446655440000:run_01-ok",
+		"fairy:approval:bot-1:ap_99-Z",
+		"fairy-bot-bot_legacy-1",
+	} {
+		if _, ok := ParseNotificationID(validID); !ok {
+			t.Fatalf("expected valid notification ID %q to be accepted", validID)
+		}
+	}
+
+	// Any non-whitelist char (/, \, .., ., space, %, $, unicode, control chars) MUST be rejected!
+	for _, badID := range []string{
+		"fairy:chat:../etc/passwd",
+		"fairy:chat:bot/1",
+		"fairy:chat:bot\\1",
+		"fairy:chat:bot.1",
+		"fairy:chat:bot 1",
+		"fairy:approval:bot-1:ap/../secret",
+		"fairy:approval:bot-1:ap%2f1",
+		"fairy:schedule:bot-1:run$1",
+		"fairy:chat:助手1",
+		"fairy-bot-../escape",
+	} {
+		if _, ok := ParseNotificationID(badID); ok {
+			t.Fatalf("P2-3: expected non-whitelist notification ID %q to be rejected", badID)
+		}
+	}
+}

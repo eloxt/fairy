@@ -17,9 +17,15 @@ import (
 )
 
 const (
-	dueBatchSize       = 20
-	maxBusyBackoffWait = 10 * time.Minute
+	dueBatchSize                   = 20
+	maxBusyBackoffWait             = 10 * time.Minute
+	DefaultStaleScheduleRunTimeout = 10 * time.Minute
+	detachedPersistTimeout         = 10 * time.Second
 )
+
+func detachedPersistCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), detachedPersistTimeout)
+}
 
 var busyBackoffDelays = []time.Duration{
 	15 * time.Second,
@@ -99,11 +105,19 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 		dto       protocol.ScheduleDTO
 		changeSeq int64
 	}
+	type staleOnceCompletion struct {
+		scheduleID          string
+		userID              string
+		dueAt               time.Time
+		lastError           string
+		requireInactiveUser bool
+	}
 
 	var (
-		processed   int
-		lateNotices []lateNoticePending
-		updatedEvts []updatedEvent
+		processed            int
+		lateNotices          []lateNoticePending
+		updatedEvts          []updatedEvent
+		staleOnceCompletions []staleOnceCompletion
 	)
 
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
@@ -121,12 +135,17 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 			u, uErr := tx.GetUserByID(ctx, sc.UserID)
 			if uErr != nil || u.Status != protocol.UserStatusActive {
 				// Skip disabled/pending/deleted users without consuming LLM quota.
-				if sc.Kind != protocol.ScheduleKindOnce {
-					if next, calcErr := ComputeNextRun(scheduleToSpec(sc), now); calcErr == nil {
-						sc.NextRunAt = &next
-						sc.UpdatedAt = now
-						_, _ = tx.UpdateSchedule(ctx, sc)
-					}
+				if sc.Kind == protocol.ScheduleKindOnce {
+					staleOnceCompletions = append(staleOnceCompletions, staleOnceCompletion{
+						scheduleID:          sc.ID,
+						userID:              sc.UserID,
+						dueAt:               dueAt,
+						requireInactiveUser: true,
+					})
+				} else if next, calcErr := ComputeNextRun(scheduleToSpec(sc), now); calcErr == nil {
+					sc.NextRunAt = &next
+					sc.UpdatedAt = now
+					_, _ = tx.UpdateSchedule(ctx, sc)
 				}
 				continue
 			}
@@ -287,6 +306,12 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 					return runErr
 				}
 				if !created {
+					staleOnceCompletions = append(staleOnceCompletions, staleOnceCompletion{
+						scheduleID: sc.ID,
+						userID:     sc.UserID,
+						dueAt:      dueAt,
+						lastError:  "late_noticed_after_downtime",
+					})
 					continue
 				}
 				processed++
@@ -342,6 +367,12 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 					return runErr
 				}
 				if !created {
+					staleOnceCompletions = append(staleOnceCompletions, staleOnceCompletion{
+						scheduleID: sc.ID,
+						userID:     sc.UserID,
+						dueAt:      dueAt,
+						lastError:  "missed_over_24h",
+					})
 					continue
 				}
 				processed++
@@ -374,6 +405,74 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 	})
 	if err != nil {
 		return processed, err
+	}
+
+	// Complete any defensively matched inactive-user or duplicate-window expired `once` schedules
+	// under the per-user schedule lock (consistent lock order, never overwriting concurrent deletes or reschedules).
+	for _, item := range staleOnceCompletions {
+		var (
+			ev  updatedEvent
+			hit bool
+		)
+		compErr := s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
+			if lockErr := tx.AcquireUserScheduleLock(txCtx, item.userID); lockErr != nil {
+				return lockErr
+			}
+			latest, gErr := tx.GetScheduleByIDInternal(txCtx, item.scheduleID)
+			if gErr != nil {
+				if errors.Is(gErr, store.ErrNotFound) {
+					return nil
+				}
+				return gErr
+			}
+			if latest.Status != protocol.ScheduleStatusActive || latest.Kind != protocol.ScheduleKindOnce || latest.NextRunAt == nil || !latest.NextRunAt.UTC().Equal(item.dueAt) {
+				return nil
+			}
+			if item.requireInactiveUser {
+				if u, uErr := tx.GetUserByID(txCtx, item.userID); uErr == nil && u.Status == protocol.UserStatusActive {
+					return nil
+				}
+			}
+			latest.Status = protocol.ScheduleStatusCompleted
+			latest.NextRunAt = nil
+			if item.lastError != "" && strings.TrimSpace(latest.LastError) == "" {
+				latest.LastError = item.lastError
+			}
+			latest.UpdatedAt = now
+			saved, uErr := tx.UpdateSchedule(txCtx, latest)
+			if uErr != nil {
+				if errors.Is(uErr, store.ErrNotFound) {
+					return nil
+				}
+				return uErr
+			}
+			var botPtr *store.Bot
+			if b, bErr := tx.GetBotByID(txCtx, saved.UserID, saved.BotID); bErr == nil {
+				botPtr = &b
+			}
+			dto := enrichScheduleDTOWithBot(saved, botPtr)
+			raw, _ := json.Marshal(dto)
+			seq, seqErr := tx.AppendSyncEvent(txCtx, store.SyncEvent{
+				UserID:     saved.UserID,
+				EntityType: protocol.SyncEntitySchedule,
+				EntityID:   saved.ID,
+				Op:         protocol.SyncOpUpsert,
+				Payload:    raw,
+			})
+			if seqErr != nil {
+				return seqErr
+			}
+			ev = updatedEvent{userID: saved.UserID, botID: saved.BotID, schedID: saved.ID, dto: dto, changeSeq: seq}
+			hit = true
+			return nil
+		})
+		if compErr != nil {
+			slog.Warn("scheduler stale once completion failed", "schedule_id", item.scheduleID, "error", compErr)
+			continue
+		}
+		if hit {
+			updatedEvts = append(updatedEvts, ev)
+		}
 	}
 
 	for _, ev := range updatedEvts {
@@ -442,19 +541,28 @@ func (s *Service) ProcessQueuedRuns(ctx context.Context) (int, error) {
 
 func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run store.ScheduleRun) {
 	now := s.now()
+	persistCtx, cancelPersist := detachedPersistCtx()
+	defer cancelPersist()
+
 	sc, err := s.store.GetScheduleByIDInternal(ctx, run.ScheduleID)
 	if err != nil || sc.Status == protocol.ScheduleStatusDeleted {
-		_, _ = s.store.CompleteScheduleRun(ctx, run.ID, protocol.ScheduleRunStatusSkipped, nil, nil, "schedule deleted", now)
+		if _, cErr := s.store.CompleteScheduleRun(persistCtx, run.ID, protocol.ScheduleRunStatusSkipped, nil, nil, "schedule deleted", now); cErr != nil {
+			slog.Warn("scheduler skip deleted schedule run failed", "run_id", run.ID, "error", cErr)
+		}
 		return
 	}
 	u, err := s.store.GetUserByID(ctx, sc.UserID)
 	if err != nil || u.Status != protocol.UserStatusActive {
-		_, _ = s.store.CompleteScheduleRun(ctx, run.ID, protocol.ScheduleRunStatusSkipped, nil, nil, "user not active", now)
+		if _, cErr := s.store.CompleteScheduleRun(persistCtx, run.ID, protocol.ScheduleRunStatusSkipped, nil, nil, "user not active", now); cErr != nil {
+			slog.Warn("scheduler skip inactive user run failed", "run_id", run.ID, "error", cErr)
+		}
 		return
 	}
 	bot, err := s.store.GetBotByID(ctx, sc.UserID, sc.BotID)
 	if err != nil || bot.DeletedAt != nil {
-		_, _ = s.store.CompleteScheduleRun(ctx, run.ID, protocol.ScheduleRunStatusSkipped, nil, nil, "bot deleted", now)
+		if _, cErr := s.store.CompleteScheduleRun(persistCtx, run.ID, protocol.ScheduleRunStatusSkipped, nil, nil, "bot deleted", now); cErr != nil {
+			slog.Warn("scheduler skip deleted bot run failed", "run_id", run.ID, "error", cErr)
+		}
 		return
 	}
 
@@ -466,56 +574,83 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 		ScheduledFor:  run.ScheduledFor,
 	})
 
+	succeeded := execErr == nil && (res.Status == protocol.MessageStatusCompleted || res.Status == protocol.MessageStatusAwaitingApproval)
+
+	// P1-4: Graceful shutdown / context cancellation before completion -> requeue safely using detached context
+	// without incrementing consecutive_failures or triggering 3-failure auto-pause.
+	if !succeeded && ctx.Err() != nil {
+		if _, rqErr := s.store.RequeueScheduleRun(persistCtx, run.ID, s.now(), run.BackoffAttempts, "interrupted_by_shutdown"); rqErr != nil {
+			slog.Warn("scheduler shutdown requeue failed", "run_id", run.ID, "error", rqErr)
+		}
+		return
+	}
+
 	// Single-flight conflict: bot is busy with a live user chat -> smooth exponential backoff without incrementing failures!
 	if isBotBusyError(execErr) {
 		elapsed := now.Sub(run.CreatedAt)
 		if elapsed < maxBusyBackoffWait {
 			delay := busyBackoffDelay(run.BackoffAttempts)
-			_, _ = s.store.RequeueScheduleRun(ctx, run.ID, now.Add(delay), run.BackoffAttempts+1, "bot busy, backing off")
+			if _, rqErr := s.store.RequeueScheduleRun(persistCtx, run.ID, now.Add(delay), run.BackoffAttempts+1, "bot busy, backing off"); rqErr != nil {
+				slog.Warn("scheduler busy requeue failed", "run_id", run.ID, "error", rqErr)
+			}
 			return
 		}
 		execErr = errors.New("助手持续繁忙，定时任务等待超时")
 	}
 
 	finishTime := s.now()
-	if execErr == nil && (res.Status == protocol.MessageStatusCompleted || res.Status == protocol.MessageStatusAwaitingApproval) {
+	if succeeded {
 		runStatus := protocol.ScheduleRunStatusSucceeded
 		if res.Status == protocol.MessageStatusAwaitingApproval {
 			runStatus = protocol.ScheduleRunStatusAwaitingApproval
 		}
 		var msgIDPtr *string
-		if res.AssistantMessageID != "" {
-			v := res.AssistantMessageID
+		if strings.TrimSpace(res.AssistantMessageID) != "" {
+			v := strings.TrimSpace(res.AssistantMessageID)
 			msgIDPtr = &v
 		}
-		_, _ = s.store.CompleteScheduleRun(ctx, run.ID, runStatus, msgIDPtr, res.ApprovalID, "", finishTime)
+		if _, cErr := s.store.CompleteScheduleRun(persistCtx, run.ID, runStatus, msgIDPtr, res.ApprovalID, "", finishTime); cErr != nil {
+			slog.Warn("scheduler complete run failed", "run_id", run.ID, "error", cErr)
+		}
 
-		// Update schedule: reset consecutive failures; mark once schedule completed.
+		// P1-3: Acquire user schedule lock and re-read latest row to avoid resurrecting deleted schedules,
+		// clobbering concurrent edits, or prematurely completing a rescheduled `once` reminder.
 		var (
 			updatedDTO protocol.ScheduleDTO
 			changeSeq  int64
 		)
-		_ = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-			latest, gErr := tx.GetScheduleByIDInternal(ctx, sc.ID)
-			if gErr != nil || latest.Status == protocol.ScheduleStatusDeleted {
+		if txErr := s.store.InTx(persistCtx, func(txCtx context.Context, tx store.Store) error {
+			if lockErr := tx.AcquireUserScheduleLock(txCtx, sc.UserID); lockErr != nil {
+				return lockErr
+			}
+			latest, gErr := tx.GetScheduleByIDInternal(txCtx, sc.ID)
+			if gErr != nil {
+				if errors.Is(gErr, store.ErrNotFound) {
+					return nil
+				}
 				return gErr
+			}
+			if latest.Status == protocol.ScheduleStatusDeleted {
+				return nil
 			}
 			latest.ConsecutiveFailures = 0
 			latest.LastError = ""
 			t := finishTime
 			latest.LastRunAt = &t
-			if latest.Kind == protocol.ScheduleKindOnce {
+			if latest.Kind == protocol.ScheduleKindOnce && latest.NextRunAt == nil && latest.Status == protocol.ScheduleStatusActive {
 				latest.Status = protocol.ScheduleStatusCompleted
-				latest.NextRunAt = nil
 			}
 			latest.UpdatedAt = finishTime
-			saved, uErr := tx.UpdateSchedule(ctx, latest)
+			saved, uErr := tx.UpdateSchedule(txCtx, latest)
 			if uErr != nil {
+				if errors.Is(uErr, store.ErrNotFound) {
+					return nil
+				}
 				return uErr
 			}
 			updatedDTO = enrichScheduleDTOWithBot(saved, &bot)
 			raw, _ := json.Marshal(updatedDTO)
-			changeSeq, uErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			changeSeq, uErr = tx.AppendSyncEvent(txCtx, store.SyncEvent{
 				UserID:     saved.UserID,
 				EntityType: protocol.SyncEntitySchedule,
 				EntityID:   saved.ID,
@@ -523,15 +658,21 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 				Payload:    raw,
 			})
 			return uErr
-		})
-		if updatedDTO.ID != "" {
-			s.publishScheduleUpdated(ctx, sc.UserID, sc.BotID, sc.ID, &updatedDTO, false, changeSeq)
+		}); txErr != nil {
+			slog.Warn("scheduler success writeback failed", "schedule_id", sc.ID, "run_id", run.ID, "error", txErr)
 		}
-		s.publishScheduleTriggered(ctx, sc.UserID, protocol.ScheduleTriggeredEventData{
+		if updatedDTO.ID != "" {
+			s.publishScheduleUpdated(persistCtx, sc.UserID, sc.BotID, sc.ID, &updatedDTO, false, changeSeq)
+		}
+		triggerTitle := sc.Title
+		if updatedDTO.Title != "" {
+			triggerTitle = updatedDTO.Title
+		}
+		s.publishScheduleTriggered(persistCtx, sc.UserID, protocol.ScheduleTriggeredEventData{
 			BotID:         bot.ID,
 			BotName:       bot.Name,
 			ScheduleID:    sc.ID,
-			ScheduleTitle: sc.Title,
+			ScheduleTitle: triggerTitle,
 			ScheduleRunID: run.ID,
 			MessageID:     res.AssistantMessageID,
 			ApprovalID:    res.ApprovalID,
@@ -548,42 +689,58 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 	if errMsg == "" {
 		errMsg = "定时任务执行失败"
 	}
-	_, _ = s.store.CompleteScheduleRun(ctx, run.ID, protocol.ScheduleRunStatusFailed, nil, nil, errMsg, finishTime)
+	if _, cErr := s.store.CompleteScheduleRun(persistCtx, run.ID, protocol.ScheduleRunStatusFailed, nil, nil, errMsg, finishTime); cErr != nil {
+		slog.Warn("scheduler complete failed run failed", "run_id", run.ID, "error", cErr)
+	}
 
-	policy := s.GetPolicy(ctx)
+	policy := s.GetPolicy(persistCtx)
 	var (
 		autoPaused bool
 		updatedDTO protocol.ScheduleDTO
 		changeSeq  int64
 	)
-	_ = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-		latest, gErr := tx.GetScheduleByIDInternal(ctx, sc.ID)
-		if gErr != nil || latest.Status == protocol.ScheduleStatusDeleted {
+	if txErr := s.store.InTx(persistCtx, func(txCtx context.Context, tx store.Store) error {
+		if lockErr := tx.AcquireUserScheduleLock(txCtx, sc.UserID); lockErr != nil {
+			return lockErr
+		}
+		latest, gErr := tx.GetScheduleByIDInternal(txCtx, sc.ID)
+		if gErr != nil {
+			if errors.Is(gErr, store.ErrNotFound) {
+				return nil
+			}
 			return gErr
+		}
+		if latest.Status == protocol.ScheduleStatusDeleted {
+			return nil
 		}
 		latest.ConsecutiveFailures++
 		latest.LastError = errMsg
 		t := finishTime
 		latest.LastRunAt = &t
-		if latest.ConsecutiveFailures >= policy.MaxConsecutiveFailures {
-			latest.Status = protocol.ScheduleStatusPaused
-			latest.PauseReason = fmt.Sprintf("连续失败 %d 次已自动暂停：%s", latest.ConsecutiveFailures, summarizeErrorReason(errMsg))
-			latest.NextRunAt = nil
-			autoPaused = true
-		} else if latest.Kind == protocol.ScheduleKindOnce {
-			// A failed once schedule has no future next_run_at; pause it so it does not remain an orphaned active row.
-			latest.Status = protocol.ScheduleStatusPaused
-			latest.PauseReason = fmt.Sprintf("执行失败已暂停：%s", summarizeErrorReason(errMsg))
-			latest.NextRunAt = nil
+		if latest.Status == protocol.ScheduleStatusActive {
+			if latest.ConsecutiveFailures >= policy.MaxConsecutiveFailures {
+				latest.Status = protocol.ScheduleStatusPaused
+				latest.PauseReason = fmt.Sprintf("连续失败 %d 次已自动暂停：%s", latest.ConsecutiveFailures, summarizeErrorReason(errMsg))
+				latest.NextRunAt = nil
+				autoPaused = true
+			} else if latest.Kind == protocol.ScheduleKindOnce && latest.NextRunAt == nil {
+				// A failed once schedule has no future next_run_at; pause it so it does not remain an orphaned active row.
+				latest.Status = protocol.ScheduleStatusPaused
+				latest.PauseReason = fmt.Sprintf("执行失败已暂停：%s", summarizeErrorReason(errMsg))
+				latest.NextRunAt = nil
+			}
 		}
 		latest.UpdatedAt = finishTime
-		saved, uErr := tx.UpdateSchedule(ctx, latest)
+		saved, uErr := tx.UpdateSchedule(txCtx, latest)
 		if uErr != nil {
+			if errors.Is(uErr, store.ErrNotFound) {
+				return nil
+			}
 			return uErr
 		}
 		updatedDTO = enrichScheduleDTOWithBot(saved, &bot)
 		raw, _ := json.Marshal(updatedDTO)
-		changeSeq, uErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+		changeSeq, uErr = tx.AppendSyncEvent(txCtx, store.SyncEvent{
 			UserID:     saved.UserID,
 			EntityType: protocol.SyncEntitySchedule,
 			EntityID:   saved.ID,
@@ -591,34 +748,136 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 			Payload:    raw,
 		})
 		return uErr
-	})
+	}); txErr != nil {
+		slog.Warn("scheduler failure writeback failed", "schedule_id", sc.ID, "run_id", run.ID, "error", txErr)
+	}
 
 	if updatedDTO.ID != "" {
-		s.publishScheduleUpdated(ctx, sc.UserID, sc.BotID, sc.ID, &updatedDTO, false, changeSeq)
+		s.publishScheduleUpdated(persistCtx, sc.UserID, sc.BotID, sc.ID, &updatedDTO, false, changeSeq)
 	}
-	if autoPaused {
+	if autoPaused && updatedDTO.ID != "" {
 		notice := fmt.Sprintf(
 			"定时任务「%s」因 %s 连续失败 %d 次，已自动暂停。处理后可在右侧「提醒」中重新开启。",
-			sc.Title,
+			updatedDTO.Title,
 			summarizeErrorReason(errMsg),
 			updatedDTO.ConsecutiveFailures,
 		)
 		var noticeMsgID string
 		if runner != nil {
-			if msgDTO, pErr := runner.PostSystemAssistantMessage(ctx, sc.UserID, sc.BotID, notice); pErr == nil {
+			if msgDTO, pErr := runner.PostSystemAssistantMessage(persistCtx, sc.UserID, sc.BotID, notice); pErr == nil {
 				noticeMsgID = msgDTO.ID
 			}
 		}
-		s.publishScheduleTriggered(ctx, sc.UserID, protocol.ScheduleTriggeredEventData{
+		s.publishScheduleTriggered(persistCtx, sc.UserID, protocol.ScheduleTriggeredEventData{
 			BotID:         bot.ID,
 			BotName:       bot.Name,
 			ScheduleID:    sc.ID,
-			ScheduleTitle: sc.Title,
+			ScheduleTitle: updatedDTO.Title,
 			ScheduleRunID: run.ID,
 			MessageID:     noticeMsgID,
 			Preview:       notice,
 		}, changeSeq)
 	}
+}
+
+// ReclaimStaleRunsAndOrphans recovers crashed/orphaned `running` schedule runs older than DefaultStaleScheduleRunTimeout
+// and converges orphaned active `once` schedules (next_run_at IS NULL with no active queued/running run) so per-user active quota is released.
+func (s *Service) ReclaimStaleRunsAndOrphans(ctx context.Context, now time.Time) (int, int, error) {
+	if now.IsZero() {
+		now = s.now()
+	} else {
+		now = now.UTC()
+	}
+	staleBefore := now.Add(-DefaultStaleScheduleRunTimeout)
+	const reclaimErrMsg = "执行超时或服务中断，本次定时任务未能完成"
+
+	reclaimedRuns, err := s.store.ReclaimStaleRunningScheduleRuns(ctx, staleBefore, reclaimErrMsg, now, 100)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	convergedCount := 0
+	for _, r := range reclaimedRuns {
+		var (
+			updatedDTO protocol.ScheduleDTO
+			changeSeq  int64
+		)
+		txErr := s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
+			if lockErr := tx.AcquireUserScheduleLock(txCtx, r.UserID); lockErr != nil {
+				return lockErr
+			}
+			latest, gErr := tx.GetScheduleByIDInternal(txCtx, r.ScheduleID)
+			if gErr != nil {
+				if errors.Is(gErr, store.ErrNotFound) {
+					return nil
+				}
+				return gErr
+			}
+			if latest.Status != protocol.ScheduleStatusActive || latest.Kind != protocol.ScheduleKindOnce || latest.NextRunAt != nil {
+				return nil
+			}
+			latest.Status = protocol.ScheduleStatusCompleted
+			if strings.TrimSpace(latest.LastError) == "" {
+				latest.LastError = reclaimErrMsg
+			}
+			t := now
+			latest.LastRunAt = &t
+			latest.UpdatedAt = now
+			saved, uErr := tx.UpdateSchedule(txCtx, latest)
+			if uErr != nil {
+				if errors.Is(uErr, store.ErrNotFound) {
+					return nil
+				}
+				return uErr
+			}
+			var botPtr *store.Bot
+			if b, bErr := tx.GetBotByID(txCtx, saved.UserID, saved.BotID); bErr == nil {
+				botPtr = &b
+			}
+			updatedDTO = enrichScheduleDTOWithBot(saved, botPtr)
+			raw, _ := json.Marshal(updatedDTO)
+			changeSeq, uErr = tx.AppendSyncEvent(txCtx, store.SyncEvent{
+				UserID:     saved.UserID,
+				EntityType: protocol.SyncEntitySchedule,
+				EntityID:   saved.ID,
+				Op:         protocol.SyncOpUpsert,
+				Payload:    raw,
+			})
+			return uErr
+		})
+		if txErr != nil {
+			slog.Warn("scheduler converge reclaimed once schedule failed", "schedule_id", r.ScheduleID, "error", txErr)
+			continue
+		}
+		if updatedDTO.ID != "" {
+			convergedCount++
+			s.publishScheduleUpdated(ctx, r.UserID, r.BotID, r.ScheduleID, &updatedDTO, false, changeSeq)
+		}
+	}
+
+	orphans, err := s.store.ConvergeOrphanOnceSchedules(ctx, staleBefore, now, 100)
+	if err != nil {
+		return len(reclaimedRuns), convergedCount, err
+	}
+	for _, sc := range orphans {
+		convergedCount++
+		var botPtr *store.Bot
+		if b, bErr := s.store.GetBotByID(ctx, sc.UserID, sc.BotID); bErr == nil {
+			botPtr = &b
+		}
+		dto := enrichScheduleDTOWithBot(sc, botPtr)
+		raw, _ := json.Marshal(dto)
+		seq, _ := s.store.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     sc.UserID,
+			EntityType: protocol.SyncEntitySchedule,
+			EntityID:   sc.ID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    raw,
+		})
+		s.publishScheduleUpdated(ctx, sc.UserID, sc.BotID, sc.ID, &dto, false, seq)
+	}
+
+	return len(reclaimedRuns), convergedCount, nil
 }
 
 func scheduleToSpec(sc store.Schedule) RecurrenceSpec {

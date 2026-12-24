@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -181,7 +182,7 @@ func (m *MemoryStore) UpdateSchedule(_ context.Context, sc Schedule) (Schedule, 
 	defer unlock()
 
 	existing, ok := m.state.schedules[sc.ID]
-	if !ok || existing.UserID != sc.UserID {
+	if !ok || existing.UserID != sc.UserID || existing.Status == protocol.ScheduleStatusDeleted {
 		return Schedule{}, ErrNotFound
 	}
 	sc.CreatedAt = existing.CreatedAt
@@ -224,6 +225,10 @@ func (m *MemoryStore) ListDueSchedules(_ context.Context, now time.Time, limit i
 	due := make([]Schedule, 0)
 	for _, sc := range m.state.schedules {
 		if sc.Status == protocol.ScheduleStatusActive && sc.NextRunAt != nil && !sc.NextRunAt.After(now) {
+			u, ok := m.state.users[sc.UserID]
+			if !ok || u.Status != protocol.UserStatusActive {
+				continue
+			}
 			due = append(due, cloneSchedule(sc))
 		}
 	}
@@ -352,12 +357,12 @@ func (m *MemoryStore) CompleteScheduleRun(_ context.Context, runID string, statu
 		finishedAt = finishedAt.UTC()
 	}
 	r.Status = status
-	if assistantMsgID != nil && *assistantMsgID != "" {
-		v := *assistantMsgID
+	if normalized := normalizeOptionalUUIDPtr(assistantMsgID); normalized != nil {
+		v := *normalized
 		r.AssistantMessageID = &v
 	}
-	if approvalID != nil && *approvalID != "" {
-		v := *approvalID
+	if normalized := normalizeOptionalUUIDPtr(approvalID); normalized != nil {
+		v := *normalized
 		r.ApprovalID = &v
 	}
 	r.ErrorMessage = errMsg
@@ -389,6 +394,147 @@ func (m *MemoryStore) ListScheduleRuns(_ context.Context, scheduleID string, lim
 	})
 	if len(out) > limit {
 		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ReclaimStaleRunningScheduleRuns(_ context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ScheduleRun, error) {
+	unlock := m.lock()
+	defer unlock()
+
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	staleBefore = staleBefore.UTC()
+	if limit <= 0 {
+		limit = 100
+	}
+
+	var ids []string
+	for id, r := range m.state.scheduleRuns {
+		if r.Status == protocol.ScheduleRunStatusRunning && !r.UpdatedAt.After(staleBefore) {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	if len(ids) > limit {
+		ids = ids[:limit]
+	}
+
+	out := make([]ScheduleRun, 0, len(ids))
+	for _, id := range ids {
+		r := m.state.scheduleRuns[id]
+		r.Status = protocol.ScheduleRunStatusFailed
+		r.ErrorMessage = errMsg
+		t := now
+		r.FinishedAt = &t
+		r.UpdatedAt = now
+		m.state.scheduleRuns[id] = r
+		out = append(out, cloneScheduleRun(r))
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) ConvergeOrphanOnceSchedules(_ context.Context, staleBefore time.Time, now time.Time, limit int) ([]Schedule, error) {
+	unlock := m.lock()
+	defer unlock()
+
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	staleBefore = staleBefore.UTC()
+	if limit <= 0 {
+		limit = 100
+	}
+
+	blocked := make(map[string]struct{})
+	for _, r := range m.state.scheduleRuns {
+		if r.Status == protocol.ScheduleRunStatusQueued || r.Status == protocol.ScheduleRunStatusRunning || r.UpdatedAt.After(staleBefore) {
+			blocked[r.ScheduleID] = struct{}{}
+		}
+	}
+
+	var ids []string
+	for id, sc := range m.state.schedules {
+		if sc.Status != protocol.ScheduleStatusActive || sc.Kind != protocol.ScheduleKindOnce || sc.NextRunAt != nil {
+			continue
+		}
+		if sc.UpdatedAt.After(staleBefore) {
+			continue
+		}
+		if _, isBlocked := blocked[id]; isBlocked {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if len(ids) > limit {
+		ids = ids[:limit]
+	}
+
+	out := make([]Schedule, 0, len(ids))
+	for _, id := range ids {
+		sc := m.state.schedules[id]
+		sc.Status = protocol.ScheduleStatusCompleted
+		if strings.TrimSpace(sc.LastError) == "" {
+			sc.LastError = "recovered_orphan_once_schedule"
+		}
+		sc.UpdatedAt = now
+		m.state.schedules[id] = sc
+		out = append(out, cloneSchedule(sc))
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) CancelPendingToolApprovalsBySchedule(_ context.Context, userID, scheduleID string, now time.Time) ([]ToolApproval, error) {
+	unlock := m.lock()
+	defer unlock()
+
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	approvalIDs := make(map[string]struct{})
+	messageIDs := make(map[string]struct{})
+	for _, r := range m.state.scheduleRuns {
+		if r.ScheduleID == scheduleID && r.UserID == userID {
+			if r.ApprovalID != nil && strings.TrimSpace(*r.ApprovalID) != "" {
+				approvalIDs[strings.TrimSpace(*r.ApprovalID)] = struct{}{}
+			}
+			if r.AssistantMessageID != nil && strings.TrimSpace(*r.AssistantMessageID) != "" {
+				messageIDs[strings.TrimSpace(*r.AssistantMessageID)] = struct{}{}
+			}
+		}
+	}
+
+	var matched []string
+	for id, a := range m.state.toolApprovals {
+		if a.UserID != userID || a.Status != protocol.ToolApprovalPending {
+			continue
+		}
+		_, matchApp := approvalIDs[a.ID]
+		_, matchMsg := messageIDs[a.MessageID]
+		if matchApp || matchMsg {
+			matched = append(matched, id)
+		}
+	}
+	sort.Strings(matched)
+
+	out := make([]ToolApproval, 0, len(matched))
+	for _, id := range matched {
+		a := m.state.toolApprovals[id]
+		a.Status = protocol.ToolApprovalCanceled
+		t := now
+		a.DecidedAt = &t
+		a.UpdatedAt = now
+		m.state.toolApprovals[id] = a
+		out = append(out, cloneToolApproval(a))
 	}
 	return out, nil
 }

@@ -478,4 +478,7 @@ type Store interface {
 	RequeueScheduleRun(ctx context.Context, runID string, retryAfter time.Time, backoffAttempts int, errMsg string) (ScheduleRun, error)
 	CompleteScheduleRun(ctx context.Context, runID string, status protocol.ScheduleRunStatus, assistantMsgID *string, approvalID *string, errMsg string, finishedAt time.Time) (ScheduleRun, error)
 	ListScheduleRuns(ctx context.Context, scheduleID string, limit int) ([]ScheduleRun, error)
+	ReclaimStaleRunningScheduleRuns(ctx context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ScheduleRun, error)
+	ConvergeOrphanOnceSchedules(ctx context.Context, staleBefore time.Time, now time.Time, limit int) ([]Schedule, error)
+	CancelPendingToolApprovalsBySchedule(ctx context.Context, userID, scheduleID string, now time.Time) ([]ToolApproval, error)
 }

@@ -1039,7 +1039,7 @@ func renderScheduleCard(
 	}
 
 	autoPausedNotice := ""
-	reason := strings.TrimSpace(sc.PauseReason)
+	reason := model.FormatScheduleNote(sc.PauseReason)
 	if isPaused && (sc.ConsecutiveFailures > 0 || (reason != "" && reason != "已手动暂停")) {
 		autoPausedNotice = reason
 		if autoPausedNotice == "" {
@@ -1163,9 +1163,9 @@ func renderCompletedScheduleCard(
 		doneTime = *sc.LastRunAt
 	}
 	sub := "已完成 · " + model.FormatLocalTriggerTime(doneTime, loc, time.Now())
-	if note := strings.TrimSpace(sc.LastError); note != "" {
+	if note := model.FormatScheduleNote(sc.LastError); note != "" {
 		sub = sub + " · " + note
-	} else if note := strings.TrimSpace(sc.PauseReason); note != "" {
+	} else if note := model.FormatScheduleNote(sc.PauseReason); note != "" {
 		sub = sub + " · " + note
 	}
 

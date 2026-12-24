@@ -849,3 +849,115 @@ func TestV23NotificationClickBlockedWhenLoggedOutOrCrossAccount(t *testing.T) {
 
 	assertV23ZeroReactiveDiag(t, tt, "NotificationClickBlockedWhenLoggedOutOrCrossAccount")
 }
+
+func TestHeadlessV23CompletedScheduleCardHidesRawInternalCodesAndUIThreadFocus(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-1")
+	sh.App.SetSchedules(protocol.ListSchedulesResponse{
+		Completed: []protocol.ScheduleDTO{
+			{
+				ID:          "sc-c1",
+				UserID:      "u1",
+				BotID:       "bot-1",
+				Title:       "迟到提醒卡片",
+				Instruction: "迟到补发测试",
+				Kind:        protocol.ScheduleKindOnce,
+				Timezone:    "Asia/Shanghai",
+				Status:      protocol.ScheduleStatusCompleted,
+				LastError:   "late_noticed_after_downtime",
+				LastRunAt:   &now,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			},
+			{
+				ID:          "sc-c2",
+				UserID:      "u1",
+				BotID:       "bot-1",
+				Title:       "超时跳过卡片",
+				Instruction: "超时跳过测试",
+				Kind:        protocol.ScheduleKindOnce,
+				Timezone:    "Asia/Shanghai",
+				Status:      protocol.ScheduleStatusCompleted,
+				LastError:   "missed_over_24h",
+				LastRunAt:   &now,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			},
+			{
+				ID:          "sc-c3",
+				UserID:      "u1",
+				BotID:       "bot-1",
+				Title:       "未知码兜底卡片",
+				Instruction: "未知内部码兜底测试",
+				Kind:        protocol.ScheduleKindOnce,
+				Timezone:    "Asia/Shanghai",
+				Status:      protocol.ScheduleStatusCompleted,
+				LastError:   "custom_internal_err_code",
+				LastRunAt:   &now,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			},
+		},
+	})
+
+	var uiCtx *ui.Context
+	var dispatchCalls atomic.Int32
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) {
+				dispatchCalls.Add(1)
+				uiCtx.Post(fn)
+			})
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabSchedules)
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+
+	// Expand completed section ("已完成（3）") and assert friendly Chinese copy & zero raw underscore internal codes.
+	if err := tt.Click("切换已完成提醒"); err != nil {
+		t.Fatalf("expand completed schedules: %v", err)
+	}
+	tt.Frame()
+
+	allText := strings.Join(tt.Texts(), "\n")
+	for _, want := range []string{"已迟到补发", "已超时跳过", "任务状态已更新"} {
+		if !strings.Contains(allText, want) {
+			t.Fatalf("P2-2: expected friendly label %q in rendered completed cards, got:\n%s", want, allText)
+		}
+	}
+	for _, forbidden := range []string{"late_noticed_after_downtime", "missed_over_24h", "custom_internal_err_code"} {
+		if strings.Contains(allText, forbidden) {
+			t.Fatalf("P2-2: raw internal error code %q leaked into desktop UI:\n%s", forbidden, allText)
+		}
+	}
+
+	// P2-3: Verify HandleNotificationClick dispatches FocusMainWindow onto the UI thread via App.RunOnUI (not directly on caller goroutine).
+	ds := NewDesktopShell(sh)
+	win := &fakeMainWinHandle{visible: false, focused: false}
+	ds.AttachMainWindowHandle(win)
+	ds.onShowApp = func() {}
+
+	beforeDispatch := dispatchCalls.Load()
+	ds.HandleNotificationClick("fairy:chat:bot-1")
+	if win.visible || win.focused {
+		t.Fatalf("P2-3: expected FocusMainWindow to be queued via App.RunOnUI, not executed synchronously off UI thread")
+	}
+	if dispatchCalls.Load() <= beforeDispatch {
+		t.Fatalf("P2-3: expected HandleNotificationClick to dispatch focus onto App.RunOnUI")
+	}
+	tt.Frame()
+	if !win.visible || !win.focused {
+		t.Fatalf("P2-3: expected queued FocusMainWindow to execute on UI frame")
+	}
+
+	assertV23ZeroReactiveDiag(t, tt, "CompletedScheduleCardHidesRawInternalCodesAndUIThreadFocus")
+}

@@ -257,11 +257,24 @@ func (d *DesktopShell) HandleNotificationClick(id string) {
 			return d.sh != nil && d.sh.StandaloneWindows != nil && d.sh.StandaloneWindows.HasOpen(botID)
 		},
 		FocusStandaloneWindow: func(botID string) {
-			if d.sh != nil && d.sh.StandaloneWindows != nil {
-				d.sh.StandaloneWindows.OpenOrFocus(botID)
+			if d.sh == nil || d.sh.StandaloneWindows == nil {
+				return
 			}
+			if d.sh.App != nil {
+				d.sh.App.RunOnUI(func() {
+					d.sh.StandaloneWindows.OpenOrFocus(botID)
+				})
+				return
+			}
+			d.sh.StandaloneWindows.OpenOrFocus(botID)
 		},
 		FocusMainWindow: func() {
+			if d.sh != nil && d.sh.App != nil {
+				d.sh.App.RunOnUI(func() {
+					d.ShowAndFocus()
+				})
+				return
+			}
 			d.ShowAndFocus()
 		},
 		NavigateChat: func() {

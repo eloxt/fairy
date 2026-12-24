@@ -1335,3 +1335,167 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 		t.Fatalf("P0-2: expected sibling 2h pending scheduled card untouched, got %s", gotFreshPending.Status)
 	}
 }
+
+func TestV23_E2E_Round1Fixes_UnattendedWriteBlock_DeleteCascade_AndWorkerReclaim(t *testing.T) {
+	ctx := context.Background()
+	up := newV22MockUpstream(t)
+	fp := llm.NewFakeProvider()
+	env, token, bot := newV22TestEnv(t, fp, up, nil)
+
+	// Connect Google Gmail OAuth so scheduled turn can trigger a 2-hour approval card.
+	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
+		ClientID: "g-r1-fix", ClientSecret: "g-r1-sec", IsEnabled: true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upsert google oauth: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/connectors/oauth/google_gmail/start", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("start gmail oauth: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
+	cb, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c-r1&state=" + url.QueryEscape(u.Query().Get("state")))
+	if err != nil || cb.StatusCode != http.StatusOK {
+		t.Fatalf("oauth callback: err=%v resp=%v", err, cb)
+	}
+	cb.Body.Close()
+
+	userEvents, cancelEvents := startUserEventsStream(t, env.server.URL, token)
+	defer cancelEvents()
+
+	clk := newV23Clock(time.Date(2026, 12, 10, 7, 50, 0, 0, time.UTC))
+	env.app.SchedulerSvc.SetClock(clk)
+
+	// Unattended turn attempts BOTH:
+	// Step 0: prompt-injected schedule_create (P1-2: MUST be blocked with IsError and 0 new schedules!)
+	// Step 1: gmail_send_message (MUST create a 2h scheduled approval card!)
+	var sawScheduleCreateError atomic.Bool
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, callIdx int) llm.FakeStreamStep {
+		switch callIdx {
+		case 0:
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "tc_injected_create",
+					Name:      "schedule_create",
+					Arguments: json.RawMessage(`{"title":"注入定时","instruction":"每小时刷屏","kind":"daily","time_of_day":"09:00","timezone":"UTC"}`),
+				}},
+			}
+		case 1:
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil && m.ToolResult.CallID == "tc_injected_create" && m.ToolResult.IsError {
+					sawScheduleCreateError.Store(true)
+				}
+			}
+			return llm.FakeStreamStep{
+				Chunks: []string{"已生成定时邮件草稿，请确认："},
+				ToolCalls: []llm.ToolCall{{
+					ID:        "tc_gmail_del_cascade",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"ops@example.com","subject":"日报","body":"内容"}`),
+				}},
+			}
+		default:
+			return llm.FakeStreamStep{Chunks: []string{"完成。"}}
+		}
+	}
+
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
+		BotID:       bot.ID,
+		Title:       "每日安全巡检",
+		Instruction: "汇总今日安全巡检并发送邮件",
+		Kind:        protocol.ScheduleKindDaily,
+		TimeOfDay:   "08:00",
+		Timezone:    "UTC",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create schedule: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	sc := decodeEnvelope[protocol.ScheduleDTO](t, raw).Data
+
+	clk.Set(time.Date(2026, 12, 10, 8, 0, 5, 0, time.UTC))
+	if err := env.app.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	// Verify P1-2: schedule_create was rejected in unattended mode and only the original 1 schedule exists!
+	if !sawScheduleCreateError.Load() {
+		t.Fatal("P1-2: expected unattended schedule_create to return tool IsError=true")
+	}
+	resp, raw = env.doJSON(t, http.MethodGet, "/v1/schedules", token, nil)
+	list := decodeEnvelope[protocol.ListSchedulesResponse](t, raw).Data
+	if len(list.Active) != 1 || list.Active[0].ID != sc.ID {
+		t.Fatalf("P1-2: unattended schedule_create leaked new schedule into DB: %+v", list.Active)
+	}
+
+	// Wait for schedule_triggered with approval_id.
+	trig := waitForV23UserEvent(t, userEvents, protocol.UserEventScheduleTriggered, func(e protocol.UserEventEnvelope) bool {
+		b, _ := json.Marshal(e.Data)
+		var d protocol.ScheduleTriggeredEventData
+		_ = json.Unmarshal(b, &d)
+		return d.ScheduleID == sc.ID && d.ApprovalID != nil && *d.ApprovalID != ""
+	})
+	bTrig, _ := json.Marshal(trig.Data)
+	var td protocol.ScheduleTriggeredEventData
+	_ = json.Unmarshal(bTrig, &td)
+	approvalID := *td.ApprovalID
+
+	owner, err := env.store.GetUserByEmail(ctx, "owner@fairy.test")
+	if err != nil {
+		t.Fatalf("GetUserByEmail: %v", err)
+	}
+	apBefore, err := env.store.GetToolApprovalByID(ctx, owner.ID, approvalID)
+	if err != nil {
+		t.Fatalf("GetToolApprovalByID: %v", err)
+	}
+
+	// Verify P2-1: DELETE /v1/schedules/:id cascade-cancels pending approval, broadcasts approval_updated, and finalizes awaiting_approval message!
+	resp, raw = env.doJSON(t, http.MethodDelete, "/v1/schedules/"+sc.ID, token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete schedule: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	waitForV23UserEvent(t, userEvents, protocol.UserEventApprovalUpdated, func(e protocol.UserEventEnvelope) bool {
+		b, _ := json.Marshal(e.Data)
+		var d protocol.ApprovalUpdatedEventData
+		_ = json.Unmarshal(b, &d)
+		return d.Approval.ID == approvalID && d.Approval.Status == protocol.ToolApprovalCanceled
+	})
+	apAfter, _ := env.store.GetToolApprovalByID(ctx, owner.ID, approvalID)
+	if apAfter.Status != protocol.ToolApprovalCanceled {
+		t.Fatalf("P2-1: expected approval canceled after DELETE /v1/schedules/:id, got %s", apAfter.Status)
+	}
+	msgAfter, _ := env.store.GetMessageByID(ctx, owner.ID, bot.ID, apBefore.MessageID)
+	if msgAfter.Status != protocol.MessageStatusCompleted {
+		t.Fatalf("P2-1: expected awaiting_approval message finalized to completed after schedule delete, got %s", msgAfter.Status)
+	}
+
+	// Verify P1-4: Worker periodic JobKindApprovalExpire runs scheduleReclaim to recover stale running runs + orphan once schedules!
+	now := time.Now().UTC()
+	staleAt := now.Add(-15 * time.Minute)
+	orphanSc, _ := env.store.CreateSchedule(ctx, store.Schedule{
+		UserID: owner.ID, BotID: bot.ID, Title: "Worker 孤儿回收测试", Instruction: "crash orphan",
+		Kind: protocol.ScheduleKindOnce, RunAt: &staleAt, Timezone: "UTC", Status: protocol.ScheduleStatusActive, NextRunAt: nil,
+		CreatedAt: staleAt, UpdatedAt: staleAt,
+	})
+	_, _, _ = env.store.TryCreateScheduleRun(ctx, store.ScheduleRun{
+		ScheduleID: orphanSc.ID, UserID: owner.ID, BotID: bot.ID, WindowKey: "once@worker_orphan",
+		ScheduledFor: staleAt, Status: protocol.ScheduleRunStatusRunning, CreatedAt: staleAt, UpdatedAt: staleAt,
+	})
+	_, _ = env.store.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindApprovalExpire,
+		DedupeKey: "test-v23-reclaim-job",
+		Payload:   json.RawMessage(`{}`),
+		RunAfter:  now,
+	})
+	processed, err := env.app.Worker.ProcessOne(ctx, now)
+	if err != nil || !processed {
+		t.Fatalf("P1-4: worker ProcessOne failed: processed=%v err=%v", processed, err)
+	}
+	gotOrphanRuns, _ := env.store.ListScheduleRuns(ctx, orphanSc.ID, 5)
+	if len(gotOrphanRuns) != 1 || gotOrphanRuns[0].Status != protocol.ScheduleRunStatusFailed {
+		t.Fatalf("P1-4: expected worker to fail stale running schedule_run, got %+v", gotOrphanRuns)
+	}
+	gotOrphanSc, _ := env.store.GetScheduleByID(ctx, owner.ID, orphanSc.ID)
+	if gotOrphanSc.Status != protocol.ScheduleStatusCompleted {
+		t.Fatalf("P1-4: expected worker to converge orphan once schedule to completed, got %s", gotOrphanSc.Status)
+	}
+}

@@ -61,15 +61,17 @@ const (
 	maxNotificationTokenLen = 128
 )
 
-// isValidNotificationToken rejects empty, oversized, whitespace, colon, or control-character tokens
-// so malformed/hostile OS notification IDs never cause panics or injection into routing/state.
+// isValidNotificationToken enforces a strict [A-Za-z0-9_-] whitelist (and bounded length)
+// so malformed or hostile OS notification IDs (including '/', '\', '..', ':', whitespace, or control chars)
+// never cause panics, path traversal, or injection into routing/state.
 func isValidNotificationToken(s string) bool {
 	if s == "" || len(s) > maxNotificationTokenLen {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
 		b := s[i]
-		if b <= 0x20 || b >= 0x7f || b == ':' {
+		isAlphaNum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != '_' && b != '-' {
 			return false
 		}
 	}

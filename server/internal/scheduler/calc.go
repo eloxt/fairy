@@ -87,7 +87,7 @@ func NormalizeAndValidateSpec(spec RecurrenceSpec) (RecurrenceSpec, *time.Locati
 		return RecurrenceSpec{}, nil, httpx.NewError(
 			http.StatusBadRequest,
 			protocol.ErrValidation,
-			"不支持的提醒频率类型，仅支持 once / daily / weekdays / weekly / monthly（不支持 Cron 或低于 1 小时的高频定时）",
+			"不支持的提醒频率类型，仅支持单次、每天、工作日、每周或每月提醒，且重复间隔最短为 1 小时",
 		)
 	}
 	loc, tz, err := LoadTimezone(spec.Timezone)

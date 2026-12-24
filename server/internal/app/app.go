@@ -148,6 +148,9 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	connectorSvc.SetOnApprovalCanceled(func(ctx context.Context, row store.ToolApproval) {
 		chatSvc.FinalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
 	})
+	schedulerSvc.SetOnApprovalCanceled(func(ctx context.Context, row store.ToolApproval) {
+		chatSvc.FinalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
+	})
 	adminSvc.SetOnUserDisabled(chatSvc.CancelUserRuns)
 	syncService := syncsvc.NewService(st, bus)
 	bgWorker := worker.New(st, router, memSvc, usageSvc, opts.Logger)
@@ -157,6 +160,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	})
 	bgWorker.SetApprovalExpire(func(ctx context.Context, now time.Time) error {
 		_, err := chatSvc.ExpirePendingApprovals(ctx, now)
+		return err
+	})
+	bgWorker.SetScheduleReclaim(func(ctx context.Context, now time.Time) error {
+		_, _, err := schedulerSvc.ReclaimStaleRunsAndOrphans(ctx, now)
 		return err
 	})
 	bgWorker.SetScheduler(schedulerSvc.Run)

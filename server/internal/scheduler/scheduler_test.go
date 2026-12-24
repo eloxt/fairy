@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -12,7 +13,9 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -849,5 +852,560 @@ func TestScheduler_DuplicateWindowConflictSkipsCleanlyWithoutHotLoop(t *testing.
 	wantNext := time.Date(2026, 6, 2, 8, 0, 0, 0, time.UTC)
 	if updated.NextRunAt == nil || !updated.NextRunAt.Equal(wantNext) {
 		t.Fatalf("expected next_run_at advanced to %v on conflict to avoid hot loop, got %v", wantNext, updated.NextRunAt)
+	}
+}
+
+func TestP1_1_DisabledUsersExpiredOnceDoNotStarveActiveUsers(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	clk := newManualClock(time.Date(2026, 7, 1, 9, 0, 0, 0, time.UTC))
+	runner := &stubTurnRunner{}
+	svc := NewService(st, bus, runner)
+	svc.SetClock(clk)
+
+	// Seed 25 disabled users each with an earlier expired `once` schedule (> dueBatchSize=20).
+	disabledUser, disabledBot := seedUserAndBot(t, st)
+	if _, err := st.UpdateUserStatus(ctx, disabledUser.ID, protocol.UserStatusDisabled, nil, nil, false); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	for i := 0; i < 25; i++ {
+		due := time.Date(2026, 7, 1, 8, i, 0, 0, time.UTC)
+		if _, err := st.CreateSchedule(ctx, store.Schedule{
+			UserID:      disabledUser.ID,
+			BotID:       disabledBot.ID,
+			Title:       "停用用户过期提醒",
+			Instruction: "不应阻塞全局调度",
+			Kind:        protocol.ScheduleKindOnce,
+			RunAt:       &due,
+			Timezone:    "UTC",
+			Status:      protocol.ScheduleStatusActive,
+			NextRunAt:   &due,
+		}); err != nil {
+			t.Fatalf("seed disabled schedule %d: %v", i, err)
+		}
+	}
+
+	// Seed 1 active user with a LATER due schedule (08:55 UTC).
+	activeUser, activeBot := seedUserAndBot(t, st)
+	activeDue := time.Date(2026, 7, 1, 8, 55, 0, 0, time.UTC)
+	activeSc, err := st.CreateSchedule(ctx, store.Schedule{
+		UserID:      activeUser.ID,
+		BotID:       activeBot.ID,
+		Title:       "活跃用户晨报",
+		Instruction: "必须准时送达",
+		Kind:        protocol.ScheduleKindOnce,
+		RunAt:       &activeDue,
+		Timezone:    "UTC",
+		Status:      protocol.ScheduleStatusActive,
+		NextRunAt:   &activeDue,
+	})
+	if err != nil {
+		t.Fatalf("seed active schedule: %v", err)
+	}
+
+	// Single Tick MUST execute the active user's schedule immediately without head-of-line starvation!
+	if err := svc.Tick(ctx); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if runner.ExecCount() != 1 {
+		t.Fatalf("P1-1: expected active user's schedule executed on first tick (count=1), got %d", runner.ExecCount())
+	}
+	gotActive, _ := st.GetScheduleByID(ctx, activeUser.ID, activeSc.ID)
+	if gotActive.Status != protocol.ScheduleStatusCompleted {
+		t.Fatalf("expected active once schedule completed, got %s", gotActive.Status)
+	}
+}
+
+func TestP1_1_DuplicateWindowOnceCompletesWithoutHotLoop(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	user, bot := seedUserAndBot(t, st)
+	clk := newManualClock(time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC))
+	runner := &stubTurnRunner{}
+	svc := NewService(st, bus, runner)
+	svc.SetClock(clk)
+
+	// 1. Missed 15m..24h `once` with pre-existing duplicate window_key run -> must complete & clear next_run_at!
+	dueLate := clk.Now().Add(-2 * time.Hour)
+	scLate, err := st.CreateSchedule(ctx, store.Schedule{
+		UserID: user.ID, BotID: bot.ID, Title: "重复迟到窗口", Instruction: "测重复窗口",
+		Kind: protocol.ScheduleKindOnce, RunAt: &dueLate, Timezone: "UTC", Status: protocol.ScheduleStatusActive, NextRunAt: &dueLate,
+	})
+	if err != nil {
+		t.Fatalf("create scLate: %v", err)
+	}
+	_, _, _ = st.TryCreateScheduleRun(ctx, store.ScheduleRun{
+		ScheduleID: scLate.ID, UserID: user.ID, BotID: bot.ID,
+		WindowKey: WindowKey(protocol.ScheduleKindOnce, dueLate, "UTC"), ScheduledFor: dueLate, Status: protocol.ScheduleRunStatusLateNoticed,
+	})
+
+	// 2. Missed >24h `once` with pre-existing duplicate window_key run -> must complete & clear next_run_at!
+	dueOld := clk.Now().Add(-30 * time.Hour)
+	scOld, err := st.CreateSchedule(ctx, store.Schedule{
+		UserID: user.ID, BotID: bot.ID, Title: "重复超24h窗口", Instruction: "测超24h重复窗口",
+		Kind: protocol.ScheduleKindOnce, RunAt: &dueOld, Timezone: "UTC", Status: protocol.ScheduleStatusActive, NextRunAt: &dueOld,
+	})
+	if err != nil {
+		t.Fatalf("create scOld: %v", err)
+	}
+	_, _, _ = st.TryCreateScheduleRun(ctx, store.ScheduleRun{
+		ScheduleID: scOld.ID, UserID: user.ID, BotID: bot.ID,
+		WindowKey: WindowKey(protocol.ScheduleKindOnce, dueOld, "UTC"), ScheduledFor: dueOld, Status: protocol.ScheduleRunStatusSkipped,
+	})
+
+	if _, err := svc.ScanDueSchedules(ctx); err != nil {
+		t.Fatalf("ScanDueSchedules: %v", err)
+	}
+	gotLate, _ := st.GetScheduleByID(ctx, user.ID, scLate.ID)
+	if gotLate.Status != protocol.ScheduleStatusCompleted || gotLate.NextRunAt != nil {
+		t.Fatalf("P1-1: expected duplicate 15m..24h once completed with nil next_run_at, got status=%s next=%v", gotLate.Status, gotLate.NextRunAt)
+	}
+	gotOld, _ := st.GetScheduleByID(ctx, user.ID, scOld.ID)
+	if gotOld.Status != protocol.ScheduleStatusCompleted || gotOld.NextRunAt != nil {
+		t.Fatalf("P1-1: expected duplicate >24h once completed with nil next_run_at, got status=%s next=%v", gotOld.Status, gotOld.NextRunAt)
+	}
+	// Neither schedule may appear in ListDueSchedules again.
+	dueAfter, err := st.ListDueSchedules(ctx, clk.Now(), 20)
+	if err != nil || len(dueAfter) != 0 {
+		t.Fatalf("P1-1: expected 0 due schedules after duplicate once completion, got %d err=%v", len(dueAfter), err)
+	}
+}
+
+func TestP1_2_UnattendedBlocksWriteScheduleToolsAllowsListAndInteractive(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	user, bot := seedUserAndBot(t, st)
+	clk := newManualClock(time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC))
+	svc := NewService(st, bus, &stubTurnRunner{})
+	svc.SetClock(clk)
+	tp := svc.NewToolProvider()
+
+	interactiveCtx := agent.ExecutionContext{UserID: user.ID, BotID: bot.ID, Unattended: false, IsScheduled: false}
+	unattendedCtx := agent.ExecutionContext{UserID: user.ID, BotID: bot.ID, Unattended: true, IsScheduled: true}
+	schedOnlyCtx := agent.ExecutionContext{UserID: user.ID, BotID: bot.ID, Unattended: false, IsScheduled: true}
+
+	// Definitions() must stay identical across contexts for Prompt Caching stability.
+	d1, _ := json.Marshal(tp.Definitions(ctx, interactiveCtx))
+	d2, _ := json.Marshal(tp.Definitions(ctx, unattendedCtx))
+	if string(d1) != string(d2) {
+		t.Fatalf("P1-2: tool Definitions() must remain static across interactive & unattended contexts")
+	}
+
+	// Seed one schedule via interactive mode -> must succeed!
+	resCreate, err := tp.Execute(ctx, interactiveCtx, llm.ToolCall{
+		ID:        "tc-1",
+		Name:      "schedule_create",
+		Arguments: json.RawMessage(`{"title":"交互提醒","instruction":"喝水","kind":"daily","time_of_day":"10:00","timezone":"UTC"}`),
+	})
+	if err != nil || resCreate.IsError {
+		t.Fatalf("interactive schedule_create failed: err=%v res=%+v", err, resCreate)
+	}
+	var createdPayload struct {
+		Schedule protocol.ScheduleDTO `json:"schedule"`
+	}
+	_ = json.Unmarshal([]byte(resCreate.Content), &createdPayload)
+	existingID := createdPayload.Schedule.ID
+
+	// Unattended & IsScheduled contexts MUST reject schedule_create, schedule_update, schedule_delete with 0 DB side effects!
+	for _, uctx := range []agent.ExecutionContext{unattendedCtx, schedOnlyCtx} {
+		for _, call := range []llm.ToolCall{
+			{ID: "u-c", Name: "schedule_create", Arguments: json.RawMessage(`{"title":"注入提醒","instruction":"自我繁殖","kind":"daily","time_of_day":"11:00","timezone":"UTC"}`)},
+			{ID: "u-u", Name: "schedule_update", Arguments: json.RawMessage(`{"schedule_id":"` + existingID + `","title":"被篡改"}`)},
+			{ID: "u-d", Name: "schedule_delete", Arguments: json.RawMessage(`{"schedule_id":"` + existingID + `"}`)},
+		} {
+			res, execErr := tp.Execute(ctx, uctx, call)
+			if execErr == nil || !res.IsError || !strings.Contains(res.Content, "无人值守") {
+				t.Fatalf("P1-2: expected %s blocked in unattended/scheduled ctx, got err=%v res=%+v", call.Name, execErr, res)
+			}
+		}
+		// Read-only schedule_list MUST still succeed!
+		resList, listErr := tp.Execute(ctx, uctx, llm.ToolCall{ID: "u-l", Name: "schedule_list", Arguments: json.RawMessage(`{"scope":"bot"}`)})
+		if listErr != nil || resList.IsError || !strings.Contains(resList.Content, existingID) {
+			t.Fatalf("P1-2: expected schedule_list allowed in unattended ctx, got err=%v res=%+v", listErr, resList)
+		}
+	}
+
+	// Verify DB was completely untouched by unattended attempts (still only 1 schedule with original title).
+	list, err := svc.ListSchedules(ctx, user.ID, &bot.ID, true)
+	if err != nil || len(list.Active) != 1 || list.Active[0].Title != "交互提醒" {
+		t.Fatalf("P1-2: unattended calls leaked DB side effects: %+v err=%v", list, err)
+	}
+
+	// Interactive schedule_update and schedule_delete must succeed normally!
+	if res, err := tp.Execute(ctx, interactiveCtx, llm.ToolCall{
+		ID: "i-u", Name: "schedule_update", Arguments: json.RawMessage(`{"schedule_id":"` + existingID + `","title":"交互已改"}`),
+	}); err != nil || res.IsError {
+		t.Fatalf("interactive schedule_update failed: err=%v res=%+v", err, res)
+	}
+	if res, err := tp.Execute(ctx, interactiveCtx, llm.ToolCall{
+		ID: "i-d", Name: "schedule_delete", Arguments: json.RawMessage(`{"schedule_id":"` + existingID + `"}`),
+	}); err != nil || res.IsError {
+		t.Fatalf("interactive schedule_delete failed: err=%v res=%+v", err, res)
+	}
+}
+
+func TestP1_3_ConcurrentDeleteEditAndOnceRescheduleDuringExecution(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("concurrent_delete_never_resurrects_or_broadcasts_stale_upsert", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		bus := realtime.NewMemoryBus()
+		user, bot := seedUserAndBot(t, st)
+		clk := newManualClock(time.Date(2026, 7, 1, 7, 50, 0, 0, time.UTC))
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		runner := &stubTurnRunner{
+			execFn: func(_ context.Context, _ ScheduledTurnInput) (ScheduledTurnResult, error) {
+				close(started)
+				<-release
+				return ScheduledTurnResult{Status: protocol.MessageStatusCompleted, AssistantMessageID: uuid.NewString(), Preview: "done"}, nil
+			},
+		}
+		svc := NewService(st, bus, runner)
+		svc.SetClock(clk)
+
+		sc, err := svc.CreateSchedule(ctx, user.ID, protocol.CreateScheduleRequest{
+			BotID: bot.ID, Title: "删除竞态测试", Instruction: "执行中被删", Kind: protocol.ScheduleKindDaily, TimeOfDay: "08:00", Timezone: "UTC",
+		}, "ui", "")
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		clk.Set(time.Date(2026, 7, 1, 8, 0, 5, 0, time.UTC))
+		if _, err := svc.ScanDueSchedules(ctx); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+
+		sub, err := bus.Subscribe(ctx, realtime.UserEventsChannel(user.ID))
+		if err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		defer sub.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = svc.ProcessQueuedRuns(ctx)
+		}()
+
+		<-started
+		// User deletes schedule while run is actively executing!
+		if err := svc.DeleteSchedule(ctx, user.ID, sc.ID); err != nil {
+			t.Fatalf("DeleteSchedule: %v", err)
+		}
+		close(release)
+		<-done
+
+		// Row MUST remain deleted (never resurrected)!
+		rawSc, err := st.GetScheduleByIDInternal(ctx, sc.ID)
+		if err != nil || rawSc.Status != protocol.ScheduleStatusDeleted {
+			t.Fatalf("P1-3: deleted schedule was resurrected! status=%s err=%v", rawSc.Status, err)
+		}
+		// Must NOT receive any non-deleted schedule_updated upsert event after the delete event!
+		sawDelete := false
+		deadline := time.After(150 * time.Millisecond)
+	drainLoop:
+		for {
+			select {
+			case raw := <-sub.Messages():
+				var env protocol.UserEventEnvelope
+				if json.Unmarshal(raw, &env) == nil && env.Event == protocol.UserEventScheduleUpdated {
+					b, _ := json.Marshal(env.Data)
+					var d protocol.ScheduleUpdatedEventData
+					_ = json.Unmarshal(b, &d)
+					if d.ScheduleID == sc.ID {
+						if d.Deleted {
+							sawDelete = true
+						} else if sawDelete {
+							t.Fatalf("P1-3: received stale non-deleted schedule_updated upsert after DeleteSchedule: %+v", d)
+						}
+					}
+				}
+			case <-deadline:
+				break drainLoop
+			}
+		}
+		if !sawDelete {
+			t.Fatalf("expected delete schedule_updated event")
+		}
+	})
+
+	t.Run("concurrent_edit_preserved_and_rescheduled_once_stays_active", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		bus := realtime.NewMemoryBus()
+		user, bot := seedUserAndBot(t, st)
+		clk := newManualClock(time.Date(2026, 7, 1, 7, 50, 0, 0, time.UTC))
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		runner := &stubTurnRunner{
+			execFn: func(_ context.Context, _ ScheduledTurnInput) (ScheduledTurnResult, error) {
+				close(started)
+				<-release
+				return ScheduledTurnResult{Status: protocol.MessageStatusCompleted, AssistantMessageID: uuid.NewString(), Preview: "ok"}, nil
+			},
+		}
+		svc := NewService(st, bus, runner)
+		svc.SetClock(clk)
+
+		runAt1 := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
+		sc, err := svc.CreateSchedule(ctx, user.ID, protocol.CreateScheduleRequest{
+			BotID: bot.ID, Title: "旧标题", Instruction: "旧指令", Kind: protocol.ScheduleKindOnce, RunAt: &runAt1, Timezone: "UTC",
+		}, "ui", "")
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		clk.Set(runAt1.Add(5 * time.Second))
+		if _, err := svc.ScanDueSchedules(ctx); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = svc.ProcessQueuedRuns(ctx)
+		}()
+
+		<-started
+		// User edits title, instruction, AND reschedules this `once` reminder to tomorrow!
+		newTitle := "用户新标题"
+		newInstr := "用户新指令"
+		futureRunAt := time.Date(2026, 7, 2, 10, 0, 0, 0, time.UTC)
+		if _, err := svc.UpdateSchedule(ctx, user.ID, sc.ID, protocol.UpdateScheduleRequest{
+			Title:       &newTitle,
+			Instruction: &newInstr,
+			RunAt:       &futureRunAt,
+		}); err != nil {
+			t.Fatalf("UpdateSchedule during run: %v", err)
+		}
+		close(release)
+		<-done
+
+		got, err := st.GetScheduleByID(ctx, user.ID, sc.ID)
+		if err != nil {
+			t.Fatalf("GetScheduleByID: %v", err)
+		}
+		if got.Title != newTitle || got.Instruction != newInstr {
+			t.Fatalf("P1-3: concurrent user edit was clobbered: title=%q instr=%q", got.Title, got.Instruction)
+		}
+		if got.Status != protocol.ScheduleStatusActive || got.NextRunAt == nil || !got.NextRunAt.Equal(futureRunAt) {
+			t.Fatalf("P1-3: rescheduled once reminder was prematurely completed or lost next_run_at: status=%s next=%v", got.Status, got.NextRunAt)
+		}
+	})
+}
+
+func TestP1_4_GracefulCancelRequeuesWithoutFailureAndStaleOrphanReclaim(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ctx_cancel_mid_run_requeues_with_zero_failure_count", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		bus := realtime.NewMemoryBus()
+		user, bot := seedUserAndBot(t, st)
+		clk := newManualClock(time.Date(2026, 7, 1, 7, 50, 0, 0, time.UTC))
+
+		started := make(chan struct{})
+		runner := &stubTurnRunner{
+			execFn: func(turnCtx context.Context, _ ScheduledTurnInput) (ScheduledTurnResult, error) {
+				close(started)
+				<-turnCtx.Done()
+				return ScheduledTurnResult{Status: protocol.MessageStatusFailed}, turnCtx.Err()
+			},
+		}
+		svc := NewService(st, bus, runner)
+		svc.SetClock(clk)
+
+		sc, err := svc.CreateSchedule(ctx, user.ID, protocol.CreateScheduleRequest{
+			BotID: bot.ID, Title: "停机中断测试", Instruction: "优雅停机重排", Kind: protocol.ScheduleKindDaily, TimeOfDay: "08:00", Timezone: "UTC",
+		}, "ui", "")
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		clk.Set(time.Date(2026, 7, 1, 8, 0, 5, 0, time.UTC))
+		if _, err := svc.ScanDueSchedules(ctx); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = svc.ProcessQueuedRuns(runCtx)
+		}()
+		<-started
+		cancel()
+		<-done
+
+		// Run MUST be requeued back to queued (not stuck in running or failed), and consecutive_failures MUST remain 0!
+		runs, _ := st.ListScheduleRuns(ctx, sc.ID, 5)
+		if len(runs) != 1 || runs[0].Status != protocol.ScheduleRunStatusQueued {
+			t.Fatalf("P1-4: expected run requeued to queued on shutdown cancel, got %+v", runs)
+		}
+		gotSc, _ := st.GetScheduleByID(ctx, user.ID, sc.ID)
+		if gotSc.ConsecutiveFailures != 0 || gotSc.Status != protocol.ScheduleStatusActive {
+			t.Fatalf("P1-4: shutdown cancel must not increment consecutive_failures or pause schedule: status=%s failures=%d", gotSc.Status, gotSc.ConsecutiveFailures)
+		}
+	})
+
+	t.Run("reclaim_stale_running_and_orphan_once_frees_active_quota", func(t *testing.T) {
+		st := store.NewMemoryStore()
+		bus := realtime.NewMemoryBus()
+		user, bot := seedUserAndBot(t, st)
+		now := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+		clk := newManualClock(now)
+		svc := NewService(st, bus, &stubTurnRunner{})
+		svc.SetClock(clk)
+
+		// Set cap = 2 and fill BOTH slots with crashed/orphan `once` schedules (status=active, next_run_at=nil).
+		_, _ = st.SetSetting(ctx, "schedule_policy", []byte(`{"max_active_per_user":2,"catchup_window_minutes":15,"once_late_notice_max_hours":24,"max_consecutive_failures":3}`))
+
+		staleAt := now.Add(-15 * time.Minute)
+		// Slot 1: orphan `once` whose run crashed in `running` 15m ago.
+		scStaleRun, _ := st.CreateSchedule(ctx, store.Schedule{
+			UserID: user.ID, BotID: bot.ID, Title: "崩溃遗留运行", Instruction: "stale running",
+			Kind: protocol.ScheduleKindOnce, RunAt: &staleAt, Timezone: "UTC", Status: protocol.ScheduleStatusActive, NextRunAt: nil,
+			CreatedAt: staleAt, UpdatedAt: staleAt,
+		})
+		_, _, _ = st.TryCreateScheduleRun(ctx, store.ScheduleRun{
+			ScheduleID: scStaleRun.ID, UserID: user.ID, BotID: bot.ID, WindowKey: "once@stale1",
+			ScheduledFor: staleAt, Status: protocol.ScheduleRunStatusRunning, CreatedAt: staleAt, UpdatedAt: staleAt,
+		})
+
+		// Slot 2: orphan `once` whose run already failed 15m ago before schedule status was updated.
+		scOrphanOnly, _ := st.CreateSchedule(ctx, store.Schedule{
+			UserID: user.ID, BotID: bot.ID, Title: "孤儿单次提醒", Instruction: "orphan once",
+			Kind: protocol.ScheduleKindOnce, RunAt: &staleAt, Timezone: "UTC", Status: protocol.ScheduleStatusActive, NextRunAt: nil,
+			CreatedAt: staleAt, UpdatedAt: staleAt,
+		})
+		_, _, _ = st.TryCreateScheduleRun(ctx, store.ScheduleRun{
+			ScheduleID: scOrphanOnly.ID, UserID: user.ID, BotID: bot.ID, WindowKey: "once@stale2",
+			ScheduledFor: staleAt, Status: protocol.ScheduleRunStatusFailed, CreatedAt: staleAt, UpdatedAt: staleAt,
+		})
+
+		// Before reclamation, user is at cap=2 -> creating a new schedule fails!
+		if _, err := svc.CreateSchedule(ctx, user.ID, protocol.CreateScheduleRequest{
+			BotID: bot.ID, Title: "新提醒", Instruction: "应先被上限拦截", Kind: protocol.ScheduleKindDaily, TimeOfDay: "12:00", Timezone: "UTC",
+		}, "ui", ""); err == nil {
+			t.Fatalf("expected active quota full before reclamation")
+		}
+
+		// Reclaim stale running runs & orphan `once` schedules!
+		reclaimedRuns, convergedOrphans, err := svc.ReclaimStaleRunsAndOrphans(ctx, now)
+		if err != nil || reclaimedRuns != 1 || convergedOrphans != 2 {
+			t.Fatalf("P1-4: expected reclaimedRuns=1 convergedOrphans=2, got runs=%d orphans=%d err=%v", reclaimedRuns, convergedOrphans, err)
+		}
+
+		runs1, _ := st.ListScheduleRuns(ctx, scStaleRun.ID, 5)
+		if len(runs1) != 1 || runs1[0].Status != protocol.ScheduleRunStatusFailed {
+			t.Fatalf("P1-4: expected stale running row failed, got %+v", runs1)
+		}
+		got1, _ := st.GetScheduleByID(ctx, user.ID, scStaleRun.ID)
+		got2, _ := st.GetScheduleByID(ctx, user.ID, scOrphanOnly.ID)
+		if got1.Status != protocol.ScheduleStatusCompleted || got2.Status != protocol.ScheduleStatusCompleted {
+			t.Fatalf("P1-4: expected both orphan once schedules converged to completed, got s1=%s s2=%s", got1.Status, got2.Status)
+		}
+
+		// Quota is now freed -> creating a new active schedule succeeds!
+		if _, err := svc.CreateSchedule(ctx, user.ID, protocol.CreateScheduleRequest{
+			BotID: bot.ID, Title: "恢复后新提醒", Instruction: "配额已释放", Kind: protocol.ScheduleKindDaily, TimeOfDay: "12:00", Timezone: "UTC",
+		}, "ui", ""); err != nil {
+			t.Fatalf("P1-4: expected active quota freed after reclamation, got err=%v", err)
+		}
+	})
+}
+
+func TestP2_1_DeleteScheduleCascadeCancelsPendingApprovalsAndBroadcasts(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	user, bot := seedUserAndBot(t, st)
+	now := time.Date(2026, 7, 1, 9, 0, 0, 0, time.UTC)
+	svc := NewService(st, bus, &stubTurnRunner{})
+	svc.SetClock(newManualClock(now))
+
+	var callbackApprovals []string
+	svc.SetOnApprovalCanceled(func(_ context.Context, row store.ToolApproval) {
+		callbackApprovals = append(callbackApprovals, row.ID)
+	})
+
+	sc, err := svc.CreateSchedule(ctx, user.ID, protocol.CreateScheduleRequest{
+		BotID: bot.ID, Title: "带写审批的提醒", Instruction: "发邮件", Kind: protocol.ScheduleKindDaily, TimeOfDay: "10:00", Timezone: "UTC",
+	}, "ui", "")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	msg, _ := st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: user.ID, Role: protocol.MessageRoleAssistant, Content: "请确认发送", Status: protocol.MessageStatusAwaitingApproval,
+	})
+	ap, _ := st.CreateToolApproval(ctx, store.ToolApproval{
+		UserID: user.ID, BotID: bot.ID, MessageID: msg.ID, Source: protocol.ToolApprovalSourceScheduled,
+		SourceKey: protocol.ConnectorGoogleGmail.SourceKey(), ToolCallID: "tc-p21", ToolName: "gmail_send_message",
+		HumanTitle: "发送邮件", Status: protocol.ToolApprovalPending, ExpiresAt: now.Add(2 * time.Hour),
+	})
+	apID := ap.ID
+	msgID := msg.ID
+	_, _, _ = st.TryCreateScheduleRun(ctx, store.ScheduleRun{
+		ScheduleID: sc.ID, UserID: user.ID, BotID: bot.ID, WindowKey: "2026-07-01T10:00@UTC",
+		ScheduledFor: now, Status: protocol.ScheduleRunStatusAwaitingApproval,
+		AssistantMessageID: &msgID, ApprovalID: &apID,
+	})
+
+	sub, err := bus.Subscribe(ctx, realtime.UserEventsChannel(user.ID))
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	defer sub.Close()
+
+	if err := svc.DeleteSchedule(ctx, user.ID, sc.ID); err != nil {
+		t.Fatalf("DeleteSchedule: %v", err)
+	}
+
+	gotAp, err := st.GetToolApprovalByID(ctx, user.ID, ap.ID)
+	if err != nil || gotAp.Status != protocol.ToolApprovalCanceled {
+		t.Fatalf("P2-1: expected pending approval canceled on DeleteSchedule, got status=%s err=%v", gotAp.Status, err)
+	}
+	if len(callbackApprovals) != 1 || callbackApprovals[0] != ap.ID {
+		t.Fatalf("P2-1: expected onApprovalCanceled callback for %s, got %+v", ap.ID, callbackApprovals)
+	}
+
+	sawApprovalUpdated := false
+	deadline := time.After(300 * time.Millisecond)
+drain:
+	for !sawApprovalUpdated {
+		select {
+		case raw := <-sub.Messages():
+			var env protocol.UserEventEnvelope
+			if json.Unmarshal(raw, &env) == nil && env.Event == protocol.UserEventApprovalUpdated {
+				b, _ := json.Marshal(env.Data)
+				var d protocol.ApprovalUpdatedEventData
+				if json.Unmarshal(b, &d) == nil && d.Approval.ID == ap.ID && d.Approval.Status == protocol.ToolApprovalCanceled {
+					sawApprovalUpdated = true
+				}
+			}
+		case <-deadline:
+			break drain
+		}
+	}
+	if !sawApprovalUpdated {
+		t.Fatalf("P2-1: expected UserEventApprovalUpdated(canceled) broadcast on DeleteSchedule")
+	}
+}
+
+func TestP2_2_InvalidKindErrorHasNoCron(t *testing.T) {
+	_, _, err := NormalizeAndValidateSpec(RecurrenceSpec{
+		Kind:      protocol.ScheduleKind("*/5 * * * *"),
+		TimeOfDay: "08:00",
+		Timezone:  "UTC",
+	})
+	if err == nil {
+		t.Fatal("expected error for invalid schedule kind")
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "cron") {
+		t.Fatalf("P2-2: user-facing validation error must not mention Cron: %q", err.Error())
 	}
 }

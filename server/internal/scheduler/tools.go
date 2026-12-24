@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -173,6 +174,16 @@ func (p *InternalToolProvider) InspectTool(_ context.Context, _ agent.ExecutionC
 }
 
 func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) (agent.ToolExecutionResult, error) {
+	// P1-2: Guard against prompt-injection self-spawning or schedule tampering during unattended/scheduled turns.
+	// Definitions() stays static to preserve Prompt Caching hit rate; write schedule tools are rejected at runtime.
+	if execCtx.Unattended || execCtx.IsScheduled {
+		switch call.Name {
+		case "schedule_create", "schedule_update", "schedule_delete":
+			msg := "定时任务在无人值守期间不允许自动创建、修改或删除提醒；请直接在回复中向用户说明建议的变更，由用户主动确认后操作。"
+			return agent.ToolExecutionResult{Content: msg, IsError: true}, errors.New(msg)
+		}
+	}
+
 	defaultTZ := ""
 	if execCtx.Metadata != nil {
 		if raw, ok := execCtx.Metadata["timezone"].(string); ok {
