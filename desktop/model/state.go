@@ -36,8 +36,6 @@ type ActiveRunStream struct {
 	LastEventID    string
 	Text           *ui.Signal[string]
 	Done           *ui.Signal[bool]
-	RecallMeta     *ui.Signal[*protocol.RecallMetaDTO]
-	MemoryEvents   *ui.Signal[[]protocol.MemoryEventDTO]
 	Cancel         context.CancelFunc
 	finishedCh     chan struct{}
 }
@@ -434,7 +432,7 @@ func (s *AppState) SetSidebarWidth(w float32) error {
 	return nil
 }
 
-// SetSidebarCompact persists whether the left sidebar is in 72px icon-only rail mode.
+// SetSidebarCompact persists whether the left sidebar is in 88px icon-only rail mode.
 func (s *AppState) SetSidebarCompact(compact bool) error {
 	s.mu.Lock()
 	s.prefs.SidebarCompact = compact
@@ -1250,8 +1248,6 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 		AssistantMsgID: assistantMsgID,
 		Text:           ui.NewSignal(""),
 		Done:           ui.NewSignal(false),
-		RecallMeta:     ui.NewSignal[*protocol.RecallMetaDTO](nil),
-		MemoryEvents:   ui.NewSignalFunc([]protocol.MemoryEventDTO(nil), nil),
 		Cancel:         cancel,
 		finishedCh:     make(chan struct{}),
 	}
@@ -1301,26 +1297,13 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				run.LastEventID = ev.ID
 			}
 			switch ev.Event {
-			case protocol.SSEEventRecallMeta:
-				var meta protocol.RecallMetaDTO
-				if json.Unmarshal(ev.RawData, &meta) == nil {
-					cp := meta
-					s.dispatch(func() { run.RecallMeta.Set(&cp) })
-				}
+			case protocol.SSEEventRecallMeta, protocol.SSEEventMemoryEvent:
+				// V4.3: chat timeline and live memory mutations remain completely silent;
+				// authoritative memory scope refresh runs silently on SSEEventDone.
 			case protocol.SSEEventDelta:
 				var d protocol.SSEDeltaPayload
 				if json.Unmarshal(ev.RawData, &d) == nil && d.Text != "" {
 					s.dispatch(func() { run.Text.Set(run.Text.Peek() + d.Text) })
-				}
-			case protocol.SSEEventMemoryEvent:
-				var me protocol.MemoryEventDTO
-				if json.Unmarshal(ev.RawData, &me) == nil {
-					s.dispatch(func() {
-						list := append([]protocol.MemoryEventDTO(nil), run.MemoryEvents.Peek()...)
-						list = append(list, me)
-						run.MemoryEvents.Set(list)
-					})
-					s.toast("记忆已更新", me.Summary, "info")
 				}
 			case protocol.SSEEventDone:
 				terminal = true

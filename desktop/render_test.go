@@ -277,14 +277,20 @@ func TestHeadlessMemoryPanelBudgetSoftBufferAnd409Conflict(t *testing.T) {
 	tt.Frame()
 
 	for _, want := range []string{
-		"记忆保存冲突（409 版本冲突）",
+		"记忆内容有更新",
 		"我精心编辑的新草稿内容",
-		"服务端最新版本 (v4)",
+		"当前最新内容",
 		"手机端刚刚修改的 v4 版本",
-		"基于 v4 覆盖提交我的草稿",
+		"放弃修改，保留最新",
+		"覆盖保存我的内容",
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("409 conflict modal missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, forbidden := range []string{"409", "服务端", "基于 v"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("409 conflict modal must NOT expose %q, texts=%v", forbidden, tt.Texts())
 		}
 	}
 }
@@ -621,7 +627,7 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 	tt.Type(" + 手动合并")
 	tt.Frame()
 
-	if err := tt.Click("基于 v4 覆盖提交我的草稿"); err != nil {
+	if err := tt.Click("覆盖保存我的内容"); err != nil {
 		t.Fatalf("click submit merged conflict: %v", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
@@ -1492,12 +1498,12 @@ func TestHeadlessV3P1_ConflictDismissedClearsStateAndNext422ShowsInlineError(t *
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("记忆保存冲突（409 版本冲突）") {
+		if tt.HasText("记忆内容有更新") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("记忆保存冲突（409 版本冲突）") {
+	if !tt.HasText("记忆内容有更新") {
 		t.Fatalf("expected 409 conflict dialog open, texts=%v", tt.Texts())
 	}
 
@@ -1783,7 +1789,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 		t.Fatalf("expected SidebarWidth reset to %.1f after double-click, got %.1f", model.DefaultSidebarWidth, w)
 	}
 
-	// 2. V4.2: No collapse/expand-sidebar buttons; drag <148px snaps to 72px icon-only rail, drag >120px restores expanded, Cmd+\ toggles rail
+	// 2. V4.2: No collapse/expand-sidebar buttons; drag <148px snaps to 88px icon-only rail, drag >120px restores expanded, Cmd+\ toggles rail
 	if _, ok := tt.Find("收起左侧栏"); ok {
 		t.Fatalf("V4.2 must NOT render 收起左侧栏 button")
 	}
@@ -1791,7 +1797,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 		t.Fatalf("V4.2 must NOT render floating 展开左侧栏 button")
 	}
 
-	// Drag left below 148px threshold -> snaps to 72px compact rail
+	// Drag left below 148px threshold -> snaps to 88px compact rail
 	resizerRect3, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle before compact drag")
@@ -1802,8 +1808,8 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	if !sh.App.SidebarCompact.Peek() {
 		t.Fatalf("expected SidebarCompact=true after dragging left past <148px threshold")
 	}
-	if sidebarRect, ok := tt.Find("左侧边栏"); !ok || sidebarRect.W < 70 || sidebarRect.W > 74 {
-		t.Fatalf("expected 72px compact rail width, got ok=%v rect=%+v", ok, sidebarRect)
+	if sidebarRect, ok := tt.Find("左侧边栏"); !ok || sidebarRect.W < 86 || sidebarRect.W > 90 {
+		t.Fatalf("expected 88px compact rail width, got ok=%v rect=%+v", ok, sidebarRect)
 	}
 
 	// Drag right past >120px threshold -> restores expanded sidebar
@@ -1822,7 +1828,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(300 * time.Millisecond)
 	if !sh.App.SidebarCompact.Peek() {
-		t.Fatalf("expected Cmd+\\ to enter 72px compact rail")
+		t.Fatalf("expected Cmd+\\ to enter 88px compact rail")
 	}
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(300 * time.Millisecond)
@@ -2375,15 +2381,15 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 		t.Fatalf("narrow header overflow: bot pill %+v exceeds center chat bounds [340, %d]", pillRect, 920-272)
 	}
 
-	// Also verify compact rail (72px) at 920px keeps Bot pill cleanly inside [72, 920-272]
+	// Also verify compact rail (88px) at 920px keeps Bot pill cleanly inside [88, 920-272]
 	_ = sh.App.SetSidebarCompact(true)
 	tt.Advance(300 * time.Millisecond)
 	pillRect2, okPill2 := tt.Find("切换右侧详情")
 	if !okPill2 {
 		t.Fatalf("expected bot pill at 920px compact rail")
 	}
-	if pillRect2.X < 72 || pillRect2.X+pillRect2.W > 920-272+0.5 {
-		t.Fatalf("narrow compact header overflow: bot pill %+v exceeds center chat bounds [72, %d]", pillRect2, 920-272)
+	if pillRect2.X < 88 || pillRect2.X+pillRect2.W > 920-272+0.5 {
+		t.Fatalf("narrow compact header overflow: bot pill %+v exceeds center chat bounds [88, %d]", pillRect2, 920-272)
 	}
 
 	if ow := tt.OwnedWrites(); len(ow) > 0 {
@@ -2536,14 +2542,14 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		t.Fatalf("V4.2 must preserve 重试 button on failed user message")
 	}
 
-	// Item #4 + Latest 72px Compact Rail Calibration (macOS):
+	// Item #4 + Latest 88px Compact Rail Calibration (macOS):
 	// Enter compact rail -> top has ZERO buttons (46px safe area only); bottom stacks + -> 🔍 -> ⊞ -> 32px user avatar with NO divider!
 	sh.ToggleSidebar()
 	tt.Advance(300 * time.Millisecond)
 
 	railRect, ok := tt.Find("左侧边栏")
-	if !ok || railRect.W < 70 || railRect.W > 74 {
-		t.Fatalf("expected 72px compact rail width, got ok=%v rect=%+v", ok, railRect)
+	if !ok || railRect.W < 86 || railRect.W > 90 {
+		t.Fatalf("expected 88px compact rail width, got ok=%v rect=%+v", ok, railRect)
 	}
 	plusRect, okPlus := tt.Find("新建助手")
 	searchRect, okSearch := tt.Find("搜索助手")
@@ -2553,32 +2559,32 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		t.Fatalf("expected compact rail footer buttons (+, 🔍, ⊞, avatar), got plus=%v search=%v admin=%v avatar=%v",
 			okPlus, okSearch, okAdmin, okAvatar)
 	}
-	// Top of 72px rail must NOT contain + or 🔍 (both moved to bottom footer!)
+	// Top of 88px rail must NOT contain + or 🔍 (both moved to bottom footer!)
 	if plusRect.Y < 500 || searchRect.Y < 500 {
-		t.Fatalf("expected + and 🔍 at bottom footer of 72px rail (Y>=500), got plus=%+v search=%+v", plusRect, searchRect)
+		t.Fatalf("expected + and 🔍 at bottom footer of 88px rail (Y>=500), got plus=%+v search=%+v", plusRect, searchRect)
 	}
 	// Exact vertical order in bottom footer: + < 🔍 < ⊞ < user avatar
 	if !(plusRect.Y < searchRect.Y && searchRect.Y < adminRect.Y && adminRect.Y < avatarRect.Y) {
 		t.Fatalf("expected exact compact rail footer vertical order (+ < 🔍 < ⊞ < avatar), got Y=%.1f, %.1f, %.1f, %.1f",
 			plusRect.Y, searchRect.Y, adminRect.Y, avatarRect.Y)
 	}
-	// Centered horizontally inside 72px rail (center ≈ 36px)
+	// Centered horizontally inside 88px rail (center ≈ 44px)
 	for name, r := range map[string]ui.Rect{"+": plusRect, "🔍": searchRect, "⊞": adminRect, "avatar": avatarRect} {
 		cx := r.X + r.W/2
-		if cx < 32 || cx > 40 {
-			t.Fatalf("expected compact rail button %s centered near x=36, got cx=%.1f (%+v)", name, cx, r)
+		if cx < 40 || cx > 48 {
+			t.Fatalf("expected compact rail button %s centered near x=44, got cx=%.1f (%+v)", name, cx, r)
 		}
 	}
 	// No 1px footer top border in compact rail mode either
 	imgRail := tt.Image()
 	for y := int(plusRect.Y) - 14; y <= int(plusRect.Y)-3; y++ {
-		px := imgRail.RGBAAt(36, y)
+		px := imgRail.RGBAAt(44, y)
 		if px.R == 0xE4 && px.G == 0xE6 && px.B == 0xEB {
-			t.Fatalf("unexpected footer divider border at (36,%d) in 72px compact rail: RGBA=%v", y, px)
+			t.Fatalf("unexpected footer divider border at (44,%d) in 88px compact rail: RGBA=%v", y, px)
 		}
 	}
 
-	// RBAC check in 72px compact rail: normal RoleUser must NOT see 管理后台 (⊞)
+	// RBAC check in 88px compact rail: normal RoleUser must NOT see 管理后台 (⊞)
 	sh.App.CurrentUser.Set(&protocol.UserDTO{
 		ID:       "u-normal",
 		Email:    "user@fairy.test",
@@ -2588,12 +2594,12 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	})
 	tt.Frame()
 	if _, ok := tt.Find("管理后台"); ok {
-		t.Fatalf("normal RoleUser must NOT see 管理后台 icon in 72px compact rail")
+		t.Fatalf("normal RoleUser must NOT see 管理后台 icon in 88px compact rail")
 	}
 
-	// Clicking 🔍 in 72px compact rail automatically expands sidebar and opens inline search!
+	// Clicking 🔍 in 88px compact rail automatically expands sidebar and opens inline search!
 	if err := tt.Click("搜索助手"); err != nil {
-		t.Fatalf("click 搜索助手 in 72px compact rail: %v", err)
+		t.Fatalf("click 搜索助手 in 88px compact rail: %v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
 	if sh.App.SidebarCompact.Peek() {
@@ -2606,7 +2612,7 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		t.Fatalf("expected inline search input visible after clicking 🔍 in compact rail")
 	}
 
-	// Verify Windows 72px compact rail calibration too: 14px top breathing space, zero top buttons, bottom vertical stack
+	// Verify Windows 88px compact rail calibration too: 14px top breathing space, zero top buttons, bottom vertical stack
 	shWin := newTestShell(t)
 	shWin.PlatformOS = "windows"
 	shWin.App.CurrentUser.Set(&protocol.UserDTO{
@@ -2629,10 +2635,10 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	winAdmin, okWA := ttWin.Find("管理后台")
 	winAvatar, okWV := ttWin.Find("设置")
 	if !okWP || !okWS || !okWA || !okWV {
-		t.Fatalf("expected Windows 72px rail footer stack (+, 🔍, ⊞, avatar), got %v/%v/%v/%v", okWP, okWS, okWA, okWV)
+		t.Fatalf("expected Windows 88px rail footer stack (+, 🔍, ⊞, avatar), got %v/%v/%v/%v", okWP, okWS, okWA, okWV)
 	}
 	if winPlus.Y < 500 || !(winPlus.Y < winSearch.Y && winSearch.Y < winAdmin.Y && winAdmin.Y < winAvatar.Y) {
-		t.Fatalf("unexpected Windows 72px rail footer order: Y=%.1f, %.1f, %.1f, %.1f", winPlus.Y, winSearch.Y, winAdmin.Y, winAvatar.Y)
+		t.Fatalf("unexpected Windows 88px rail footer order: Y=%.1f, %.1f, %.1f, %.1f", winPlus.Y, winSearch.Y, winAdmin.Y, winAvatar.Y)
 	}
 
 	// Verify zero reactive hygiene issues
@@ -2866,7 +2872,7 @@ func TestHeadlessV42_P1_SidebarDragNoOscillationAcrossHysteresisBand(t *testing.
 		t.Fatalf("expected exactly 1 collapse transition and final SidebarCompact=true, got transitions=%d compact=%v", transitions, sh.App.SidebarCompact.Peek())
 	}
 
-	// Direction 2: Start from 72px compact rail, drag smoothly right pixel-by-pixel across 115..160 -> MUST flip ONCE at 121px with ZERO rebounds!
+	// Direction 2: Start from 88px compact rail, drag smoothly right pixel-by-pixel across 115..160 -> MUST flip ONCE at 121px with ZERO rebounds!
 	resizerRect2, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle in compact rail")
@@ -2967,9 +2973,9 @@ func TestHeadlessV42_P2_CompactRailSearchAndInChatSearchAutoFocus(t *testing.T) 
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Frame()
 
-	// 1. Clicking 🔍 in 72px compact rail expands sidebar AND auto-focuses inline search input so typing filters immediately!
+	// 1. Clicking 🔍 in 88px compact rail expands sidebar AND auto-focuses inline search input so typing filters immediately!
 	if err := tt.Click("搜索助手"); err != nil {
-		t.Fatalf("click 搜索助手 in 72px compact rail: %v", err)
+		t.Fatalf("click 搜索助手 in 88px compact rail: %v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
 	if sh.App.SidebarCompact.Peek() || !sh.SidebarSearchOpen.Peek() {
@@ -3489,5 +3495,375 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected StaticEffects: %v", se)
+	}
+}
+
+func TestExtractSnapshotTextPascalCaseAndFormatRuneCount(t *testing.T) {
+	cases := []struct {
+		name string
+		snap any
+		want string
+	}{
+		{
+			name: "PascalCase single object Content",
+			snap: map[string]any{"ID": "m1", "Content": "喜欢简短回复"},
+			want: "喜欢简短回复",
+		},
+		{
+			name: "PascalCase forget array",
+			snap: []any{map[string]any{"ID": "m2", "Content": "已忘掉偏好"}},
+			want: "已忘掉偏好",
+		},
+		{
+			name: "PascalCase IntentText",
+			snap: map[string]any{"IntentText": "不要记住临时测试账号"},
+			want: "不要记住临时测试账号",
+		},
+		{
+			name: "PascalCase nested Memories skipping blank first item",
+			snap: map[string]any{"Memories": []any{map[string]any{"Content": "   "}, map[string]any{"Content": "周报用要点列表"}}},
+			want: "周报用要点列表",
+		},
+		{
+			name: "lowercase backward compat",
+			snap: map[string]any{"content": "偏好 Go 简洁风格"},
+			want: "偏好 Go 简洁风格",
+		},
+	}
+	for _, tc := range cases {
+		if got := extractSnapshotText(tc.snap); got != tc.want {
+			t.Fatalf("%s: extractSnapshotText=%q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	revSingle := protocol.MemoryRevisionDTO{AfterSnapshot: map[string]any{"Content": "喜欢简短回复"}}
+	if got := extractRevisionSummary(revSingle); got != "喜欢简短回复" {
+		t.Fatalf("extractRevisionSummary single PascalCase=%q, want 喜欢简短回复", got)
+	}
+	revForget := protocol.MemoryRevisionDTO{BeforeSnapshot: []any{map[string]any{"Content": "已忘掉偏好"}}}
+	if got := extractRevisionSummary(revForget); got != "已忘掉偏好" {
+		t.Fatalf("extractRevisionSummary forget array=%q, want 已忘掉偏好", got)
+	}
+
+	for n, want := range map[int]string{
+		350:   "350",
+		401:   "401",
+		1000:  "1,000",
+		10000: "10,000",
+	} {
+		if got := formatRuneCount(n); got != want {
+			t.Fatalf("formatRuneCount(%d)=%q, want %q", n, got, want)
+		}
+	}
+}
+
+func TestHeadlessV43_Round2DeTechRegressions(t *testing.T) {
+	now := time.Now().UTC()
+	var createCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/memories":
+			createCalls.Add(1)
+			var req protocol.CreateMemoryRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusCreated, protocol.OK(model.CreateMemoryResponse{
+				Memory: protocol.MemoryDTO{
+					ID:        "mem-cjk-1000",
+					Scope:     req.Scope,
+					BotID:     req.BotID,
+					Tier:      protocol.MemoryTierHot,
+					Status:    protocol.MemoryStatusActive,
+					Content:   req.Content,
+					Version:   1,
+					CreatedAt: now,
+					UpdatedAt: now,
+				},
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoriesResponse{
+				Memories: []protocol.MemoryDTO{},
+				Budget:   protocol.MemoryBudgetDTO{MaxTokens: 2500, MaxCount: 100},
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/revisions":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoryRevisionsResponse{}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoryBlocklistResponse{}))
+		default:
+			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v43_r2.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v43-r2", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	sh := NewShellUI(app)
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-r2", Email: "u@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u-r2", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("bot-1")
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabMemory)
+
+	// Seed PascalCase single object & forget array revisions (mirroring untagged store.Memory JSON)
+	app.BotMemory.Revisions.Set([]protocol.MemoryRevisionDTO{
+		{
+			ID:            "rev-pascal-1",
+			BotID:         strPtr("bot-1"),
+			Action:        protocol.MemoryActionCreate,
+			Actor:         protocol.MemoryActorAssistantTool,
+			AfterSnapshot: map[string]any{"ID": "m1", "Content": "喜欢简短回复"},
+			CreatedAt:     now.Add(-20 * time.Minute),
+		},
+		{
+			ID:             "rev-pascal-2",
+			BotID:          strPtr("bot-1"),
+			Action:         protocol.MemoryActionForget,
+			Actor:          protocol.MemoryActorAssistantTool,
+			BeforeSnapshot: []any{map[string]any{"ID": "m2", "Content": "已忘掉偏好"}},
+			CreatedAt:      now.Add(-2 * time.Hour),
+		},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	// 1. P1-3: PascalCase & array snapshots render non-empty summaries in 变更历史
+	if err := tt.Click("变更历史"); err != nil {
+		t.Fatalf("click 变更历史: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("喜欢简短回复") || !tt.HasText("已忘掉偏好") {
+		t.Fatalf("P1-3: expected PascalCase object & forget array summaries in 变更历史, texts=%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 2. P1-2: Conflict dialog de-technified copy & negative assertions (no 409, 服务端, v2, v4)
+	app.MemoryConflict.Set(&model.MemoryConflictDraft{
+		MemoryID:     "mem-c1",
+		Scope:        protocol.MemoryScopeBot,
+		BotID:        strPtr("bot-1"),
+		DraftContent: "本地编辑的内容",
+		ServerLatest: protocol.MemoryDTO{
+			ID:      "mem-c1",
+			Scope:   protocol.MemoryScopeBot,
+			Content: "其他设备刚刚更新的内容",
+			Version: 2,
+		},
+	})
+	tt.Frame()
+	for _, want := range []string{"记忆内容有更新", "当前最新内容", "放弃修改，保留最新", "覆盖保存我的内容"} {
+		if !tt.HasText(want) {
+			t.Fatalf("P1-2: conflict dialog missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, forbidden := range []string{"409", "服务端", "v2", "v4"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("P1-2: conflict dialog must NOT contain %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 3. P2-2 & P2-5: Chinese multi-byte rune boundaries (349/350/400/401/1000/1001) + comma formatting at 1,000
+	if err := tt.Click("新增记忆"); err != nil {
+		t.Fatalf("click 新增记忆: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("记忆内容"); err != nil {
+		t.Fatalf("focus 记忆内容: %v", err)
+	}
+	tt.Type(strings.Repeat("记", 349))
+	tt.Frame()
+	if tt.HasText("/ 1,000") {
+		t.Fatalf("P2-5: 349 Chinese runes must keep counter hidden, texts=%v", tt.Texts())
+	}
+	tt.Type("忆") // 350 runes
+	tt.Frame()
+	if !tt.HasText("350 / 1,000") || tt.HasText("内容较长") {
+		t.Fatalf("P2-5: 350 Chinese runes must show 350 / 1,000 without soft warning, texts=%v", tt.Texts())
+	}
+	tt.Type(strings.Repeat("偏", 50)) // 400 runes
+	tt.Frame()
+	if !tt.HasText("400 / 1,000") || tt.HasText("内容较长") {
+		t.Fatalf("P2-5: 400 Chinese runes must show 400 / 1,000 without soft warning, texts=%v", tt.Texts())
+	}
+	tt.Type("好") // 401 runes
+	tt.Frame()
+	if !tt.HasText("内容较长，建议拆成几条（401 / 1,000）") {
+		t.Fatalf("P2-5: 401 Chinese runes must show amber soft warning, texts=%v", tt.Texts())
+	}
+	tt.Type(strings.Repeat("长", 599)) // 1000 runes exact
+	tt.Frame()
+	if !tt.HasText("内容较长，建议拆成几条（1,000 / 1,000）") || tt.HasText("1000 / 1,000") {
+		t.Fatalf("P2-2/P2-5: 1000 Chinese runes must format as 1,000 / 1,000, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("P2-5: Save button must be enabled at exactly 1,000 Chinese runes: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if createCalls.Load() == 1 && !tt.HasText("内容较长，建议拆成几条（1,000 / 1,000）") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if createCalls.Load() != 1 {
+		t.Fatalf("P2-5: expected Save at 1,000 Chinese runes to fire 1 HTTP POST, got %d", createCalls.Load())
+	}
+
+	// Re-open and test 1001 Chinese runes -> red hard limit & disabled Save
+	if err := tt.Click("新增记忆"); err != nil {
+		t.Fatalf("re-open 新增记忆: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("记忆内容"); err != nil {
+		t.Fatalf("focus 记忆内容 for 1001 runes: %v", err)
+	}
+	tt.Type(strings.Repeat("超", 1001))
+	tt.Frame()
+	if !tt.HasText("超出字数限制（最多 1,000 字）") {
+		t.Fatalf("P2-5: 1001 Chinese runes must show red hard limit, texts=%v", tt.Texts())
+	}
+	_ = tt.Click("保存")
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+	if createCalls.Load() != 1 {
+		t.Fatalf("P2-5: Save button must stay disabled at 1001 Chinese runes, got %d total calls", createCalls.Load())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 4. P2-4: Settings -> Logout All dialog says 登录状态, NOT 会话令牌
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabGeneral)
+	tt.Frame()
+	if err := tt.Click("退出全部设备"); err != nil {
+		t.Fatalf("click 退出全部设备: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("登录状态") || tt.HasText("会话令牌") {
+		t.Fatalf("P2-4: logout-all alert must say 登录状态 and NOT 会话令牌, texts=%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked reads: %v", ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", se)
+	}
+}
+
+func TestHeadlessSidebarDragNoBlackPill(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-drag",
+		Email:    "drag@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-drag", Name: "Fairy", IsDefault: true},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	if uiCtx != nil {
+		uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+	}
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Advance(300 * time.Millisecond)
+
+	resizerRect, ok := tt.Find("调整侧边栏宽度")
+	if !ok {
+		t.Fatalf("expected sidebar resizer handle")
+	}
+
+	assertNoDarkPillRightOfResizer := func(phase string) {
+		t.Helper()
+		if tt.HasText("px") || tt.HasText("仅图标") {
+			t.Fatalf("%s: sidebar drag must NOT render width badge pill text, texts=%v", phase, tt.Texts())
+		}
+		curRect, ok := tt.Find("调整侧边栏宽度")
+		if !ok {
+			t.Fatalf("%s: resizer handle disappeared", phase)
+		}
+		img := tt.Image()
+		// Check 2px accent highlight exists on the resizer hairline
+		centerX := int(curRect.X + curRect.W/2)
+		linePx := img.RGBAAt(centerX, 410)
+		if linePx.R == 0xFF && linePx.G == 0xFF && linePx.B == 0xFF {
+			t.Fatalf("%s: expected 2px accent highlight on resizer at x=%d, got pure white %v", phase, centerX, linePx)
+		}
+		// Scan band to the right of the resizer around vertical center (where the old Top(48%) Left(10) black pill lived)
+		startX := int(curRect.X+curRect.W) + 2
+		endX := startX + 26
+		for x := startX; x <= endX; x++ {
+			for y := 350; y <= 460; y++ {
+				px := img.RGBAAt(x, y)
+				if px.R < 245 || px.G < 245 || px.B < 245 {
+					t.Fatalf("%s: unexpected dark artifact/pill pixel at (%d,%d) right of resizer (x=%.1f..%.1f): RGBA=%v",
+						phase, x, y, curRect.X, curRect.X+curRect.W, px)
+				}
+			}
+		}
+	}
+
+	// 1. Active drag while expanding sidebar
+	startPt := ui.Point{X: resizerRect.X + resizerRect.W/2, Y: 300}
+	tt.PressButton(startPt, 0, 1)
+	tt.MoveTo(ui.Point{X: startPt.X + 40, Y: 300})
+	tt.Advance(200 * time.Millisecond)
+	if !sh.SidebarDragging.Peek() {
+		t.Fatalf("expected SidebarDragging=true during expanded drag")
+	}
+	assertNoDarkPillRightOfResizer("expanded-drag")
+
+	// 2. Active drag while snapping into 88px compact icon rail
+	tt.MoveTo(ui.Point{X: startPt.X - 140, Y: 300})
+	tt.Advance(200 * time.Millisecond)
+	if !sh.SidebarDragging.Peek() || !sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected SidebarDragging=true and SidebarCompact=true after left snap")
+	}
+	if railRect, ok := tt.Find("左侧边栏"); !ok || railRect.W < 86 || railRect.W > 90 {
+		t.Fatalf("expected 88px compact rail width during snap drag, got ok=%v rect=%+v", ok, railRect)
+	}
+	assertNoDarkPillRightOfResizer("compact-rail-drag")
+
+	tt.ReleaseButton(ui.Point{X: startPt.X - 140, Y: 300}, 0)
+	tt.Frame()
+	if sh.SidebarDragging.Peek() {
+		t.Fatalf("expected SidebarDragging=false after pointer release")
 	}
 }

@@ -254,7 +254,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		sh,
 		logoutAllConfirm,
 		"退出全部设备？",
-		"此操作将撤销您在所有已登录设备上的会话令牌，其他设备需要重新登录。",
+		"此操作将撤销您在所有已登录设备上的登录状态，其他设备需要重新登录。",
 		ui.AlertButton{Label: "取消"},
 		ui.AlertButton{
 			Label:       "确认退出全部",
@@ -445,11 +445,7 @@ func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, b
 		botsByID[b.ID] = b
 	}
 
-	for idx, r := range rows {
-		bw := s.BorderWidth(1, 0, 0, 0)
-		if idx == 0 {
-			bw = s.BorderWidth(1, 0, 0, 0)
-		}
+	for _, r := range rows {
 		botKey := r.BotName
 		avatar := ""
 		isDefault := false
@@ -470,7 +466,7 @@ func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, b
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Padding(11, 0),
-			bw,
+			s.BorderWidth(1, 0, 0, 0),
 			s.BorderColor(s.Palette.Border),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
@@ -488,11 +484,4 @@ func renderHairlineUsageBotTable(sh *ShellUI, rows []protocol.BotUsageSummary, b
 			})
 		})
 	}
-}
-
-func renderTokenStat(label, val string) {
-	ui.Column().Style(s.Gap(2)).Children(func() {
-		ui.Text(label).Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
-		ui.Text(val).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), tnumAttr())
-	})
 }

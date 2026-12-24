@@ -73,7 +73,7 @@ func renderRootView(sh *ShellUI) {
 		}
 		sh.NewBotDialogOpen.Set(true)
 	})
-	// V4.2: Cmd+\ (macOS) / Ctrl+\ (Windows) toggles Left Sidebar expanded <-> 72px icon-only rail.
+	// V4.2: Cmd+\ (macOS) / Ctrl+\ (Windows) toggles Left Sidebar expanded <-> 88px icon-only rail.
 	ui.Shortcut(ui.Cmd, ui.KeyBackslash, func() {
 		if sh.App.Gate.Peek() != model.GateReady || sh.ActiveRoute.Peek() != RouteChat {
 			return
@@ -130,7 +130,7 @@ func renderRootView(sh *ShellUI) {
 
 				// V4.2 Instant (0ms) Full-Width Route Switch (zero fade/translate transition):
 				// - RouteSettings / RouteAdmin: 2-column full-width layout (208px gray nav rail + pure white canvas)
-				// - RouteChat: 3-column pure flat layout (resizable/compact 72px gray sidebar + pure white chat + collapsible 272px gray Inspector)
+				// - RouteChat: 3-column pure flat layout (resizable/compact 88px gray sidebar + pure white chat + collapsible 272px gray Inspector)
 				switch sh.ActiveRoute.Get() {
 				case RouteSettings:
 					renderSettingsView(sh)
@@ -142,7 +142,7 @@ func renderRootView(sh *ShellUI) {
 						s.Width(s.Fill),
 						s.Height(s.Fill),
 					).Children(func() {
-						// Always-visible Left Sidebar: expanded 180..340px or 72px icon-only rail (NEVER hidden / width=0)
+						// Always-visible Left Sidebar: expanded 180..340px or 88px icon-only rail (NEVER hidden / width=0)
 						renderSidebar(sh)
 						// Drag Resize Handle between Sidebar and Chat Canvas
 						renderSidebarResizer(sh)

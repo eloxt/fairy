@@ -30,7 +30,7 @@ const (
 	DefaultSidebarWidth             float32 = 240
 	MinSidebarWidth                 float32 = 180
 	MaxSidebarWidth                 float32 = 340
-	CompactSidebarWidth             float32 = 72
+	CompactSidebarWidth             float32 = 88
 	SidebarCompactCollapseThreshold float32 = 148
 	SidebarCompactExpandThreshold   float32 = 120
 )
@@ -60,7 +60,7 @@ type LocalPrefs struct {
 	AutoUpdate      bool
 	Appearance      string            // "auto" | "light" | "dark"
 	SidebarWidth    float32           // 180..340, default 240 (expanded width)
-	SidebarCompact  bool              // 72px icon-only rail mode, default false
+	SidebarCompact  bool              // 88px icon-only rail mode, default false
 	BotAccentColors map[string]string // optional per-bot local accent color overrides
 }
 
@@ -229,7 +229,7 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 	if v, err := s.getMeta("sidebar_compact"); err == nil && strings.TrimSpace(v) != "" {
 		p.SidebarCompact = v == "1" || strings.EqualFold(strings.TrimSpace(v), "true")
 	} else if legacy, err := s.getMeta("sidebar_collapsed"); err == nil && strings.TrimSpace(legacy) != "" {
-		// Smoothly migrate legacy V4.1 sidebar_collapsed=true into V4.2 72px icon-only rail mode.
+		// Smoothly migrate legacy V4.1 sidebar_collapsed=true into V4.2 88px icon-only rail mode.
 		p.SidebarCompact = legacy == "1" || strings.EqualFold(strings.TrimSpace(legacy), "true")
 	}
 	if v, err := s.getMeta("bot_accent_colors"); err == nil && strings.TrimSpace(v) != "" {

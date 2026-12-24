@@ -91,15 +91,25 @@ func extractSnapshotText(snap any) string {
 		}
 		return strings.TrimSpace(v.Content)
 	case map[string]any:
-		for _, k := range []string{"content", "intent_text", "summary"} {
-			if sVal, ok := v[k].(string); ok && strings.TrimSpace(sVal) != "" {
-				return strings.TrimSpace(sVal)
+		for _, want := range []string{"content", "intent_text", "intenttext", "summary"} {
+			for k, raw := range v {
+				if strings.EqualFold(k, want) {
+					if sVal, ok := raw.(string); ok && strings.TrimSpace(sVal) != "" {
+						return strings.TrimSpace(sVal)
+					}
+				}
 			}
 		}
-		for _, k := range []string{"memories", "items"} {
-			if arr, ok := v[k].([]any); ok && len(arr) > 0 {
-				if txt := extractSnapshotText(arr[0]); txt != "" {
-					return txt
+		for _, want := range []string{"memories", "items"} {
+			for k, raw := range v {
+				if strings.EqualFold(k, want) {
+					if arr, ok := raw.([]any); ok {
+						for _, item := range arr {
+							if txt := extractSnapshotText(item); txt != "" {
+								return txt
+							}
+						}
+					}
 				}
 			}
 		}
@@ -123,6 +133,26 @@ func extractRevisionSummary(rev protocol.MemoryRevisionDTO) string {
 	return ""
 }
 
+func formatRuneCount(n int) string {
+	str := strconv.Itoa(n)
+	if len(str) <= 3 {
+		return str
+	}
+	var b strings.Builder
+	rem := len(str) % 3
+	if rem > 0 {
+		b.WriteString(str[:rem])
+		b.WriteByte(',')
+	}
+	for i := rem; i < len(str); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(str[i : i+3])
+	}
+	return b.String()
+}
+
 // renderMemoryLengthAndSecretHints implements PRD v1.4 progressive character disclosure:
 // <350: hidden; 350..400: light gray "N / 1,000"; 401..1000: amber soft suggestion; >1000: red hard block.
 func renderMemoryLengthAndSecretHints(contentSig *ui.Signal[string]) {
@@ -138,10 +168,10 @@ func renderMemoryLengthAndSecretHints(contentSig *ui.Signal[string]) {
 				msg = "超出字数限制（最多 1,000 字）"
 				col = memoryDangerColor()
 			case n > memorySoftWarnRunes:
-				msg = fmt.Sprintf("内容较长，建议拆成几条（%d / 1,000）", n)
+				msg = fmt.Sprintf("内容较长，建议拆成几条（%s / 1,000）", formatRuneCount(n))
 				col = memoryWarnColor()
 			default:
-				msg = fmt.Sprintf("%d / 1,000", n)
+				msg = fmt.Sprintf("%s / 1,000", formatRuneCount(n))
 				col = textTertiaryColor()
 			}
 
@@ -827,7 +857,7 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 			if c == nil {
 				return
 			}
-			ui.Text("记忆保存冲突（409 版本冲突）").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning))
+			ui.Text("记忆内容有更新").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning))
 
 			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(380)).Children(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
@@ -848,8 +878,8 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 							s.Gap(8),
 						).Children(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-								ui.Textf("服务端最新版本 (v%d)", c.ServerLatest.Version).Style(
-									s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), tnumAttr(),
+								ui.Text("当前最新内容").Style(
+									s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
 								)
 								textLinkBtn("追加到草稿", s.Palette.Accent, func() {
 									cur := strings.TrimSpace(mergedDraft.Peek())
@@ -874,7 +904,7 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 
 			dialogFooter(sh,
 				func() {
-					ghostActionBtn(sh, "放弃草稿，采用服务端最新", func() {
+					ghostActionBtn(sh, "放弃修改，保留最新", func() {
 						conflictErr.Set("")
 						sh.App.ResolveMemoryConflictUseLatest(context.Background())
 					})
@@ -883,7 +913,7 @@ func renderMemoryConflictDialog(sh *ShellUI) {
 					conflictSaveDisabled := func() bool {
 						return submitting.Get() || utf8.RuneCountInString(mergedDraft.Get()) > memoryHardLimitRunes
 					}
-					primaryActionBtn(sh, fmt.Sprintf("基于 v%d 覆盖提交我的草稿", c.ServerLatest.Version), conflictSaveDisabled, func() {
+					primaryActionBtn(sh, "覆盖保存我的内容", conflictSaveDisabled, func() {
 						if submitting.Peek() {
 							return
 						}

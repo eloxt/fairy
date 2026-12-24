@@ -82,7 +82,7 @@ func renderSidebar(sh *ShellUI) {
 	)
 	col.Children(func() {
 		// V4.2 Top Header:
-		// - Compact rail (72px): ZERO buttons at top; macOS keeps 46px draggable traffic-light safe area, Windows keeps 14px top breathing space.
+		// - Compact rail (88px): ZERO buttons at top; macOS keeps 46px draggable traffic-light safe area, Windows keeps 14px top breathing space.
 		// - Expanded (180..340px): ONLY Search & New Bot circular buttons (NO collapse button, NO Fairy brand centerpiece below).
 		ui.Show(compactMemo, func() {
 			if isMac {
@@ -259,9 +259,9 @@ func renderSidebar(sh *ShellUI) {
 			})
 		})
 
-		// V4.2 Bottom Footer — ZERO top divider border in both expanded & 72px compact rail modes!
+		// V4.2 Bottom Footer — ZERO top divider border in both expanded & 88px compact rail modes!
 		ui.Show(compactMemo, func() {
-			// Compact 72px rail footer: vertical minimalist borderless stack: + -> 🔍 -> ⊞ (Admin/Owner only) -> 32px user avatar
+			// Compact 88px rail footer: vertical minimalist borderless stack: + -> 🔍 -> ⊞ (Admin/Owner only) -> 32px user avatar
 			ui.Column().Style(
 				s.Width(s.Fill),
 				s.Padding(6, 0, 14, 0),
@@ -435,7 +435,7 @@ func renderSidebarTopActions(sh *ShellUI) {
 
 // renderSidebarResizer renders the 1px hairline divider between Left Sidebar and Chat Canvas
 // overlaid with a 7px invisible col-resize drag hotzone, 2px centered accent highlight on hover/drag,
-// threshold snap into 72px icon-only rail (<148px) and restore (>120px), live pixel badge, and double-click reset to 240px.
+// threshold snap into 88px icon-only rail (<148px) and restore (>120px), and double-click reset to 240px.
 func renderSidebarResizer(sh *ShellUI) {
 	ctx := ui.Current()
 	hovered := ui.NewSignal(false)
@@ -535,7 +535,7 @@ func renderSidebarResizer(sh *ShellUI) {
 					sh.App.SidebarWidth.Set(model.ClampSidebarWidth(raw))
 					return
 				}
-				// Started from 72px compact rail: single threshold at 120px for this drag gesture (zero oscillation in 121..147px).
+				// Started from 88px compact rail: single threshold at 120px for this drag gesture (zero oscillation in 121..147px).
 				if raw > model.SidebarCompactExpandThreshold {
 					if sh.App.SidebarCompact.Peek() {
 						sh.App.SidebarCompact.Set(false)
@@ -574,61 +574,7 @@ func renderSidebarResizer(sh *ShellUI) {
 				ui.Animate(&ui.Transition{Colors: true, Animation: animHover150}),
 			).PassThrough(true)
 		})
-
-		// Compact pixel-width feedback pill while actively dragging
-		ui.Show(sh.SidebarDragging, func() {
-			ui.Box().Style(
-				s.Position(s.Absolute),
-				s.Top(s.Percent(48)),
-				s.Left(10),
-				s.Padding(3, 7),
-				s.Radius(6),
-				s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F5"))),
-				ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPress120}),
-				s.Enter(s.Opacity(0), s.Scale(0.92)),
-				s.Exit(s.Opacity(0), s.Scale(0.92)),
-			).PassThrough(true).Children(func() {
-				ui.Text(func() string {
-					if sh.App.SidebarCompact.Get() {
-						return "72 px · 仅图标"
-					}
-					return formatPxWidth(sh.App.SidebarWidth.Get())
-				}).Style(
-					s.FontSize(11),
-					s.FontWeight(s.Medium),
-					s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))),
-					tnumAttr(),
-					s.SingleLine(true),
-				)
-			})
-		})
 	})
-}
-
-func formatPxWidth(w float32) string {
-	return truncateText(
-		strings.TrimSpace(
-			func() string {
-				n := int(model.ClampSidebarWidth(w))
-				return itoaSimple(n) + " px"
-			}(),
-		),
-		12,
-	)
-}
-
-func itoaSimple(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [12]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
 }
 
 type sidebarListEntry struct {
