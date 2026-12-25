@@ -308,6 +308,20 @@ func (s *LocalStore) migrate() error {
 			PRIMARY KEY (user_id, schedule_id)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_cached_schedules_user_bot ON cached_schedules (user_id, bot_id, status);`,
+		`CREATE TABLE IF NOT EXISTS local_tool_settings (
+			user_id TEXT PRIMARY KEY,
+			payload TEXT NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS checklist_item_states (
+			user_id TEXT NOT NULL,
+			message_id TEXT NOT NULL,
+			block_id TEXT NOT NULL,
+			item_id TEXT NOT NULL,
+			checked INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, message_id, block_id, item_id)
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -1414,6 +1428,98 @@ func (s *LocalStore) ListSchedules(userID string) (protocol.ListSchedulesRespons
 	return normalizeSchedulesResponse(resp), nil
 }
 
+// GetOrCreateClientInstanceID returns the persistent unique desktop device instance ID.
+func (s *LocalStore) GetOrCreateClientInstanceID() (string, error) {
+	if v, err := s.getMeta("client_instance_id"); err == nil && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v), nil
+	}
+	id := "inst_" + uuid.NewString()
+	if err := s.setMeta("client_instance_id", id); err != nil {
+		return id, err
+	}
+	return id, nil
+}
+
+// LoadLocalToolsConfig loads per-account/per-device local tool preferences from desktop SQLite.
+func (s *LocalStore) LoadLocalToolsConfig(userID string) (LocalToolsConfig, error) {
+	cfg := DefaultLocalToolsConfig()
+	if strings.TrimSpace(userID) == "" {
+		return cfg, nil
+	}
+	var raw string
+	err := s.db.QueryRow(`SELECT payload FROM local_tool_settings WHERE user_id = ?`, userID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return DefaultLocalToolsConfig(), nil
+	}
+	return NormalizeLocalToolsConfig(cfg), nil
+}
+
+// SaveLocalToolsConfig persists per-account/per-device local tool preferences in desktop SQLite.
+func (s *LocalStore) SaveLocalToolsConfig(userID string, cfg LocalToolsConfig) error {
+	if strings.TrimSpace(userID) == "" {
+		return nil
+	}
+	norm := NormalizeLocalToolsConfig(cfg)
+	raw, err := json.Marshal(norm)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO local_tool_settings(user_id, payload, updated_at) VALUES(?, ?, ?)
+		 ON CONFLICT(user_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
+		userID, string(raw), time.Now().UTC().Unix(),
+	)
+	return err
+}
+
+// GetChecklistStates returns saved checked states for all items of a checklist block.
+func (s *LocalStore) GetChecklistStates(userID, messageID, blockID string) (map[string]bool, error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(messageID) == "" || strings.TrimSpace(blockID) == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(
+		`SELECT item_id, checked FROM checklist_item_states WHERE user_id = ? AND message_id = ? AND block_id = ?`,
+		userID, messageID, blockID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var itemID string
+		var checked int
+		if err := rows.Scan(&itemID, &checked); err != nil {
+			return nil, err
+		}
+		out[itemID] = checked != 0
+	}
+	return out, rows.Err()
+}
+
+// SetChecklistItemState persists the checked state of a single checklist item in desktop SQLite.
+func (s *LocalStore) SetChecklistItemState(userID, messageID, blockID, itemID string, checked bool) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(messageID) == "" || strings.TrimSpace(blockID) == "" || strings.TrimSpace(itemID) == "" {
+		return nil
+	}
+	c := 0
+	if checked {
+		c = 1
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO checklist_item_states(user_id, message_id, block_id, item_id, checked, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id, message_id, block_id, item_id) DO UPDATE SET checked=excluded.checked, updated_at=excluded.updated_at`,
+		userID, messageID, blockID, itemID, c, time.Now().UTC().Unix(),
+	)
+	return err
+}
+
 // ClearUserData wipes cached data for a specific user (e.g. on account revocation/disable).
 func (s *LocalStore) ClearUserData(userID string) error {
 	if strings.TrimSpace(userID) == "" {
@@ -1424,7 +1530,7 @@ func (s *LocalStore) ClearUserData(userID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "cached_connections", "cached_bot_connectors", "cached_schedules", "sync_cursors", "drafts"} {
+	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "cached_connections", "cached_bot_connectors", "cached_schedules", "checklist_item_states", "sync_cursors", "drafts"} {
 		if _, err := tx.Exec(`DELETE FROM `+tbl+` WHERE user_id = ?`, userID); err != nil {
 			return err
 		}

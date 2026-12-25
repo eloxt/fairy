@@ -75,6 +75,8 @@ desktop-bundle:
 		'  <true/>' \
 		'  <key>NSHumanReadableCopyright</key>' \
 		'  <string>Copyright © 2026 Fairy</string>' \
+		'  <key>NSScreenCaptureUsageDescription</key>' \
+		'  <string>Fairy 需要屏幕录制权限以便在你明确允许时查看当前屏幕内容。</string>' \
 		'  <key>NSUserNotificationAlertStyle</key>' \
 		'  <string>alert</string>' \
 		'</dict>' \
@@ -94,7 +96,7 @@ desktop-bundle:
 		fi; \
 	fi
 	@if command -v codesign >/dev/null 2>&1; then \
-		codesign --force --deep --sign - bin/Fairy.app; \
+		codesign --force --deep --sign "$${CODESIGN_IDENTITY:--}" bin/Fairy.app; \
 	fi
 	@echo "Built macOS bundle: bin/Fairy.app"
 

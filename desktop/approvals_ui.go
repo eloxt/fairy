@@ -233,7 +233,7 @@ func renderToolApprovalsList(sh *ShellUI, approvalsMemo *ui.Memo[[]protocol.Tool
 }
 
 func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highlightedApprovalID *ui.Signal[string]) {
-	desaturated := ap.Status == protocol.ToolApprovalCanceled || ap.Status == protocol.ToolApprovalExpired
+	desaturated := ap.Status == protocol.ToolApprovalCanceled || ap.Status == protocol.ToolApprovalExpired || ap.Status == protocol.ToolApprovalStopped
 	isDestructive := ap.RiskLevel == protocol.ToolApprovalRiskDestructive
 
 	borderCol := s.LightDark(s.RGBA(0, 0, 0, 0.075), s.RGBA(255, 255, 255, 0.095))
@@ -300,6 +300,8 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highlighte
 				statusPill("执行失败", s.Palette.Danger, dangerSoftColor())
 			case protocol.ToolApprovalCanceled:
 				statusPill("已取消", mutedBadgeTextColor(), mutedBadgeBgColor())
+			case protocol.ToolApprovalStopped:
+				statusPill("已停止", mutedBadgeTextColor(), mutedBadgeBgColor())
 			case protocol.ToolApprovalExpired:
 				statusPill("已过期未执行", reauthBadgeTextColor(), reauthBadgeBgColor())
 			}

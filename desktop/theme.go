@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
 
+	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -28,9 +29,10 @@ const (
 const (
 	SettingsTabAccount     = 0
 	SettingsTabConnections = 1
-	SettingsTabGeneral     = 2
-	SettingsTabProfile     = 3
-	SettingsTabUsage       = 4
+	SettingsTabLocalTools  = 2
+	SettingsTabGeneral     = 3
+	SettingsTabProfile     = 4
+	SettingsTabUsage       = 5
 )
 
 const (
@@ -111,9 +113,12 @@ type ShellUI struct {
 	OnShortcutChanged   func(accelerator string) error
 	OnCheckUpdates      func()
 	OnAutoUpdateSet     func(on bool)
-	PickAvatarFile      func() (string, error)
-	PickAttachmentFiles func() ([]string, error)
-	SaveAttachmentFile  func(defaultName string) (string, error)
+	PickAvatarFile              func() (string, error)
+	PickAttachmentFiles         func() ([]string, error)
+	PickAuthorizedDirs          func() ([]string, error)
+	CheckScreenRecording        func() clienttools.ScreenRecordingStatus
+	OpenScreenRecordingSettings func() error
+	SaveAttachmentFile          func(defaultName string) (string, error)
 	OpenLocalFile       func(path string) error
 	OpenExternalURL     func(rawURL string) error
 	ReadClipboardFiles  func() ([]string, error)
@@ -170,9 +175,11 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		DeleteSectionTarget:      ui.NewSignal[*protocol.BotSectionDTO](nil),
 		DeleteBotConfirmOpen:     ui.NewSignal(false),
 		DeleteBotTarget:          ui.NewSignal[*protocol.BotDTO](nil),
-		PickAvatarFile:           defaultPickAvatarFile,
-		PickAttachmentFiles:      defaultPickAttachmentFiles,
-		SaveAttachmentFile:       defaultSaveAttachmentFile,
+		PickAvatarFile:              defaultPickAvatarFile,
+		PickAttachmentFiles:         defaultPickAttachmentFiles,
+		PickAuthorizedDirs:          defaultPickAuthorizedDirs,
+		OpenScreenRecordingSettings: clienttools.OpenScreenRecordingSettings,
+		SaveAttachmentFile:          defaultSaveAttachmentFile,
 		OpenLocalFile:            defaultOpenLocalFile,
 		OpenExternalURL:          defaultOpenExternalURL,
 		ReadClipboardFiles:       defaultReadClipboardFiles,

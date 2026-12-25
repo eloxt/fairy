@@ -13,23 +13,25 @@ import (
 )
 
 type inspectorHeroMeta struct {
-	ID          string
-	Name        string
-	AvatarIcon  string
-	AvatarColor string
-	IsPinned    bool
-	IsDefault   bool
+	ID               string
+	Name             string
+	AvatarIcon       string
+	AvatarColor      string
+	IsPinned         bool
+	AllowClientTools bool
+	IsDefault        bool
 }
 
 type inspectorBotFormState struct {
-	nameSig       *ui.Signal[string]
-	iconSig       *ui.Signal[string]
-	colorSig      *ui.Signal[string]
-	pinnedSig     *ui.Signal[bool]
-	saveErr       *ui.Signal[string]
-	lastSaved     protocol.BotDTO
-	nameFocused   bool
-	inFlightCount int
+	nameSig             *ui.Signal[string]
+	iconSig             *ui.Signal[string]
+	colorSig            *ui.Signal[string]
+	pinnedSig           *ui.Signal[bool]
+	allowClientToolsSig *ui.Signal[bool]
+	saveErr             *ui.Signal[string]
+	lastSaved           protocol.BotDTO
+	nameFocused         bool
+	inFlightCount       int
 }
 
 // renderInspectorResizer renders the V4.5 right-edge 1px hairline divider between Chat Canvas and
@@ -261,12 +263,13 @@ func renderInspectorForBot(
 				b.AvatarIcon = protocol.NormalizeBotAvatarIcon(b.AvatarIcon)
 				b.AvatarColor = protocol.NormalizeBotAvatarColor(b.AvatarColor)
 				form := &inspectorBotFormState{
-					nameSig:   ui.NewSignal(b.Name),
-					iconSig:   ui.NewSignal(b.AvatarIcon),
-					colorSig:  ui.NewSignal(b.AvatarColor),
-					pinnedSig: ui.NewSignal(b.IsPinned),
-					saveErr:   ui.NewSignal(""),
-					lastSaved: b,
+					nameSig:             ui.NewSignal(b.Name),
+					iconSig:             ui.NewSignal(b.AvatarIcon),
+					colorSig:            ui.NewSignal(b.AvatarColor),
+					pinnedSig:           ui.NewSignal(b.IsPinned),
+					allowClientToolsSig: ui.NewSignal(b.AllowClientTools),
+					saveErr:             ui.NewSignal(""),
+					lastSaved:           b,
 				}
 
 				// Fine-grained reactive Hero memo: updates 56px Hero icon, title, pinned state, and delete dialog title
@@ -275,22 +278,24 @@ func renderInspectorForBot(
 					for _, item := range sh.App.Bots.Get() {
 						if item.ID == b.ID {
 							return inspectorHeroMeta{
-								ID:          item.ID,
-								Name:        item.Name,
-								AvatarIcon:  protocol.NormalizeBotAvatarIcon(item.AvatarIcon),
-								AvatarColor: protocol.NormalizeBotAvatarColor(item.AvatarColor),
-								IsPinned:    item.IsPinned,
-								IsDefault:   item.IsDefault,
+								ID:               item.ID,
+								Name:             item.Name,
+								AvatarIcon:       protocol.NormalizeBotAvatarIcon(item.AvatarIcon),
+								AvatarColor:      protocol.NormalizeBotAvatarColor(item.AvatarColor),
+								IsPinned:         item.IsPinned,
+								AllowClientTools: item.AllowClientTools,
+								IsDefault:        item.IsDefault,
 							}
 						}
 					}
 					return inspectorHeroMeta{
-						ID:          b.ID,
-						Name:        b.Name,
-						AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
-						AvatarColor: protocol.NormalizeBotAvatarColor(b.AvatarColor),
-						IsPinned:    b.IsPinned,
-						IsDefault:   b.IsDefault,
+						ID:               b.ID,
+						Name:             b.Name,
+						AvatarIcon:       protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
+						AvatarColor:      protocol.NormalizeBotAvatarColor(b.AvatarColor),
+						IsPinned:         b.IsPinned,
+						AllowClientTools: b.AllowClientTools,
+						IsDefault:        b.IsDefault,
 					}
 				})
 
@@ -316,6 +321,10 @@ func renderInspectorForBot(
 					if cur.IsPinned != form.pinnedSig.Peek() && cur.IsPinned != form.lastSaved.IsPinned {
 						form.lastSaved.IsPinned = cur.IsPinned
 						form.pinnedSig.Set(cur.IsPinned)
+					}
+					if cur.AllowClientTools != form.allowClientToolsSig.Peek() && cur.AllowClientTools != form.lastSaved.AllowClientTools {
+						form.lastSaved.AllowClientTools = cur.AllowClientTools
+						form.allowClientToolsSig.Set(cur.AllowClientTools)
 					}
 					if !form.nameFocused &&
 						cur.Name != form.nameSig.Peek() &&
@@ -497,6 +506,7 @@ func renderInspectorConfigTab(
 			merged.AvatarIcon = protocol.NormalizeBotAvatarIcon(form.lastSaved.AvatarIcon)
 			merged.AvatarColor = protocol.NormalizeBotAvatarColor(form.lastSaved.AvatarColor)
 			merged.IsPinned = form.lastSaved.IsPinned
+			merged.AllowClientTools = form.lastSaved.AllowClientTools
 			snap = merged
 		}
 		return snap
@@ -507,6 +517,7 @@ func renderInspectorConfigTab(
 		form.iconSig.Set(protocol.NormalizeBotAvatarIcon(snap.AvatarIcon))
 		form.colorSig.Set(protocol.NormalizeBotAvatarColor(snap.AvatarColor))
 		form.pinnedSig.Set(snap.IsPinned)
+		form.allowClientToolsSig.Set(snap.AllowClientTools)
 		if resetName {
 			form.nameSig.Set(snap.Name)
 		}
@@ -556,26 +567,32 @@ func renderInspectorConfigTab(
 				if form.pinnedSig.Peek() != saved.IsPinned {
 					form.pinnedSig.Set(saved.IsPinned)
 				}
+				if form.allowClientToolsSig.Peek() != saved.AllowClientTools {
+					form.allowClientToolsSig.Set(saved.AllowClientTools)
+				}
 			})
 		})
 	}
 
-	// Commit all 3 instant toggle/picker fields together so rapid out-of-order color+icon clicks
+	// Commit instant toggle/picker fields together so rapid out-of-order clicks
 	// always converge to the latest complete selection without clobbering each other.
 	commitInstantFields := func() {
 		ic := protocol.NormalizeBotAvatarIcon(form.iconSig.Peek())
 		col := protocol.NormalizeBotAvatarColor(form.colorSig.Peek())
 		pin := form.pinnedSig.Peek()
+		allowLocal := form.allowClientToolsSig.Peek()
 		submitPatch(
 			protocol.UpdateBotRequest{
-				AvatarIcon:  &ic,
-				AvatarColor: &col,
-				IsPinned:    &pin,
+				AvatarIcon:       &ic,
+				AvatarColor:      &col,
+				IsPinned:         &pin,
+				AllowClientTools: &allowLocal,
 			},
 			func(item *protocol.BotDTO) {
 				item.AvatarIcon = ic
 				item.AvatarColor = col
 				item.IsPinned = pin
+				item.AllowClientTools = allowLocal
 			},
 		)
 	}
@@ -655,6 +672,18 @@ func renderInspectorConfigTab(
 			return
 		}
 		if pinned == prev || pinned == form.lastSaved.IsPinned {
+			return
+		}
+		commitInstantFields()
+	})
+
+	allowLocalInit := false
+	ui.Watch(form.allowClientToolsSig.Get, func(allow, prev bool) {
+		if !allowLocalInit {
+			allowLocalInit = true
+			return
+		}
+		if allow == prev || allow == form.lastSaved.AllowClientTools {
 			return
 		}
 		commitInstantFields()
@@ -757,6 +786,40 @@ func renderInspectorConfigTab(
 		// 4.5 V2.2 External Connections (Exception-Only Visibility: hidden when user has 0 available connectors;
 		// strictly source-level granularity with Google Calendar & Gmail independent, never function-level tools)
 		renderInspectorExternalConnections(sh, b.ID, form.saveErr)
+
+		// 4.6 V2.4-B Per-bot local tools isolation toggle (below External Connections, above Delete Bot)
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Gap(8),
+			s.PaddingTop(10),
+			s.BorderWidth(1, 0, 0, 0),
+			s.BorderColor(s.Palette.Border),
+		).Children(func() {
+			insetGroup(func() {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.MinHeight(44),
+					s.Padding(9, 12),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(8),
+				).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+						ui.Text("允许本助手使用本机工具").Style(
+							s.FontSize(12.5),
+							s.FontWeight(s.Medium),
+							s.TextColor(s.Palette.Text),
+						)
+						ui.Text("关闭后该助手将无法使用任何本机能力").Style(
+							s.FontSize(11),
+							s.TextColor(s.Palette.TextMuted),
+							s.LineHeight(1.35),
+						)
+					})
+					ui.Switch(form.allowClientToolsSig, "").Label("允许本助手使用本机工具")
+				})
+			})
+		})
 
 		ui.Show(func() bool { return form.saveErr.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), form.saveErr)

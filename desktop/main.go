@@ -277,10 +277,11 @@ func main() {
 		}))
 		desktopShell.AttachWindow(win)
 
-		// Silent session restore + realtime sync loop in background
+		// Silent session restore + realtime sync loop + client-tools WS in background
 		go func() {
 			_ = appState.RestoreSession(context.Background())
 			appState.StartRealtimeLoopIfReady()
+			appState.StartClientToolsWSIfReady()
 		}()
 	})
 

@@ -29,16 +29,19 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 
 	prevUserID := s.currentUserID()
 	if prevUserID != "" && prevUserID != boot.User.ID {
+		s.StopClientToolsWS()
 		s.mu.Lock()
 		s.clearAttachmentCachesLocked()
 		s.clearConnectionsCacheLocked()
 		s.clearSchedulesCacheLocked()
+		s.questionInFlight = make(map[string]bool)
 		s.mu.Unlock()
 		s.removeAttachmentDiskCache(prevUserID, "")
 		s.bumpAttachmentThumbVersion()
 		s.dispatch(func() {
 			s.ConnectionsOverview.Set(nil)
 			s.ApprovalBusyIDs.Set(map[string]bool{})
+			s.QuestionBusyIDs.Set(map[string]bool{})
 			s.HighlightedApprovalID.Set("")
 			s.Schedules.Set(protocol.ListSchedulesResponse{})
 			s.SchedulesError.Set("")
@@ -48,6 +51,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		})
 	}
 	s.setCachedUserID(boot.User.ID)
+	s.LoadLocalToolsForUser(boot.User.ID)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(boot.User)
 		_ = s.Store.ReplaceModels(boot.Models)
@@ -264,6 +268,12 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 		var ap protocol.ToolApprovalDTO
 		if json.Unmarshal(raw, &ap) == nil && ap.ID != "" {
 			s.UpsertApprovalLocal(ap.BotID, ap.MessageID, ap)
+		}
+
+	case protocol.SyncEntityQuestion:
+		var q protocol.ToolQuestionDTO
+		if json.Unmarshal(raw, &q) == nil && q.ID != "" {
+			s.UpsertQuestionLocal(q.BotID, q.MessageID, q)
 		}
 
 	case protocol.SyncEntitySchedule:
@@ -529,6 +539,12 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		var data protocol.ApprovalUpdatedEventData
 		if json.Unmarshal(rawData, &data) == nil && data.Approval.ID != "" {
 			s.UpsertApprovalLocal(data.BotID, data.MessageID, data.Approval)
+		}
+
+	case protocol.UserEventQuestionUpdated:
+		var data protocol.QuestionUpdatedEventData
+		if json.Unmarshal(rawData, &data) == nil && data.Question.ID != "" {
+			s.UpsertQuestionLocal(data.BotID, data.MessageID, data.Question)
 		}
 
 	case protocol.UserEventScheduleUpdated:

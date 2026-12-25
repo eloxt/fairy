@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/server/internal/connector"
 	"github.com/eloxt/fairy/server/internal/llm"
@@ -1913,5 +1914,457 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 	}
 	if !sawSuperseded || !sawFreshPending {
 		t.Fatalf("expected old card superseded_by_verbal_edit and fresh pending card in desktop timeline; sawSuperseded=%v sawFreshPending=%v", sawSuperseded, sawFreshPending)
+	}
+}
+
+type crossTierScreenCapturer struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (c *crossTierScreenCapturer) HasAccess() bool { return true }
+func (c *crossTierScreenCapturer) ListWindows(_ context.Context) ([]clienttools.ScreenWindowInfo, error) {
+	return []clienttools.ScreenWindowInfo{{ID: 1, Title: "Main", App: "Fairy"}}, nil
+}
+func (c *crossTierScreenCapturer) CaptureFull(_ context.Context) (*image.RGBA, error) {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+	img := image.NewRGBA(image.Rect(0, 0, 2560, 1440))
+	for y := 0; y < 1440; y += 16 {
+		for x := 0; x < 2560; x += 16 {
+			img.SetRGBA(x, y, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+		}
+	}
+	return img, nil
+}
+func (c *crossTierScreenCapturer) CaptureWindow(ctx context.Context, _ uint64) (*image.RGBA, error) {
+	return c.CaptureFull(ctx)
+}
+
+type crossTierPermChecker struct{}
+
+func (crossTierPermChecker) CheckScreenRecording() (bool, bool, error) { return true, true, nil }
+func (crossTierPermChecker) OpenScreenRecordingSettings() error        { return nil }
+
+type crossTierClipboard struct {
+	mu   sync.Mutex
+	text string
+}
+
+func (c *crossTierClipboard) ReadText() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.text
+}
+func (c *crossTierClipboard) WriteText(s string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.text = s
+}
+func (c *crossTierClipboard) ReadImage() []byte { return nil }
+
+type crossTierOpener struct {
+	mu   sync.Mutex
+	urls []string
+}
+
+func (o *crossTierOpener) OpenExternal(u string) error {
+	o.mu.Lock()
+	o.urls = append(o.urls, u)
+	o.mu.Unlock()
+	return nil
+}
+func (o *crossTierOpener) OpenPath(string) error   { return nil }
+func (o *crossTierOpener) RevealItem(string) error { return nil }
+func (o *crossTierOpener) LaunchApp(string) error  { return nil }
+
+// TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation verifies the full
+// V2.4-B stack between real desktop/model + desktop/clienttools (WSClient + Executor) and the
+// real server/internal/app HTTP/SSE/WebSocket server:
+// 1. Real WS header-only auth + live zero-privacy capabilities_update (alias only, zero abs path)
+// 2. Real WS roundtrip for screen_capture (2560x1440 -> <=1024px JPEG), clipboard_write, open_resource
+// 3. Real SSE streaming & SQLite persistence of ui_chart, ui_widget, and todo_write
+// 4. Real ask_user_question pause -> desktop AnswerToolQuestion -> resumed completion
+// 5. Per-bot allow_client_tools=false isolation & Logout WS disconnect
+func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(t *testing.T) {
+	fp := llm.NewFakeProvider()
+	var (
+		mu               sync.Mutex
+		sawMultimodalImg bool
+		turn3ToolNames   []string
+		step             atomic.Int32
+	)
+	validIcon := protocol.ValidBotAvatarIcons[0]
+
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if req.DisableThinking && len(req.Tools) == 0 {
+			return llm.FakeStreamStep{Chunks: []string{`[]`}, StopReason: "end_turn"}
+		}
+
+		for _, m := range req.Messages {
+			if m.Role == llm.RoleTool && m.ToolResult != nil && len(m.ToolResult.Images) > 0 {
+				mu.Lock()
+				sawMultimodalImg = true
+				mu.Unlock()
+			}
+		}
+
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Content
+				if idx := strings.LastIndex(lastUser, "</retrieved_context>"); idx >= 0 {
+					lastUser = strings.TrimSpace(lastUser[idx+len("</retrieved_context>"):])
+				}
+				break
+			}
+		}
+
+		// Turn 3: bot isolation check (allow_client_tools=false)
+		if strings.Contains(lastUser, "检查单助手隔离") {
+			mu.Lock()
+			turn3ToolNames = nil
+			for _, td := range req.Tools {
+				turn3ToolNames = append(turn3ToolNames, td.Name)
+			}
+			mu.Unlock()
+			return llm.FakeStreamStep{
+				Chunks:     []string{"该助手已关闭本机工具。"},
+				Usage:      llm.TokenUsage{InputTokens: 40, OutputTokens: 15},
+				StopReason: "end_turn",
+			}
+		}
+
+		// Turn 2: ask_user_question -> resume
+		if strings.Contains(lastUser, "启动结构化提问") {
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil && m.ToolResult.Name == "ask_user_question" {
+					return llm.FakeStreamStep{
+						Chunks:     []string{"已按你的回答采用 PDF 格式。"},
+						Usage:      llm.TokenUsage{InputTokens: 50, OutputTokens: 20},
+						StopReason: "end_turn",
+					}
+				}
+			}
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:   "cross_q_1",
+					Name: "ask_user_question",
+					Arguments: json.RawMessage(`{
+						"questions": [{
+							"id": "fmt",
+							"prompt": "请选择导出格式",
+							"options": [
+								{"id": "pdf", "label": "PDF", "recommended": true},
+								{"id": "md", "label": "Markdown"}
+							]
+						}]
+					}`),
+				}},
+				Usage:      llm.TokenUsage{InputTokens: 45, OutputTokens: 20},
+				StopReason: "tool_use",
+			}
+		}
+
+		// Turn 1: full WS local tools + native UI blocks + todo_write
+		cur := step.Add(1)
+		u := llm.TokenUsage{InputTokens: 60, OutputTokens: 30}
+		switch cur {
+		case 1:
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					{
+						ID:        "cross_search_1",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"screen clipboard open chart widget"}`),
+					},
+					{
+						ID:   "cross_todo_1",
+						Name: "todo_write",
+						Arguments: json.RawMessage(`{"items":[
+							{"id":"s1","title":"执行本机工具","status":"in_progress"},
+							{"id":"s2","title":"生成图表卡片","status":"pending"},
+							{"id":"s3","title":"汇总结论","status":"pending"}
+						]}`),
+					},
+				},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		case 2:
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					{
+						ID:        "cross_sc_1",
+						Name:      "screen_capture",
+						Arguments: json.RawMessage(`{"region":"full"}`),
+					},
+					{
+						ID:        "cross_cb_1",
+						Name:      "clipboard_write",
+						Arguments: json.RawMessage(`{"text":"Fairy V2.4-B E2E"}`),
+					},
+					{
+						ID:        "cross_open_1",
+						Name:      "open_resource",
+						Arguments: json.RawMessage(`{"action":"url","target":"https://docs.eloxt.cn"}`),
+					},
+					{
+						ID:   "cross_chart_1",
+						Name: "ui_chart",
+						Arguments: json.RawMessage(`{
+							"chart_type": "bar",
+							"title": "跨层性能对比",
+							"labels": ["V2.4-A", "V2.4-B"],
+							"series": [{"name": "得分", "values": [90, 99], "semantic_tone": "emerald"}]
+						}`),
+					},
+					{
+						ID:   "cross_widget_1",
+						Name: "ui_widget",
+						Arguments: json.RawMessage(`{
+							"widget_type": "summary_card",
+							"summary_card": {
+								"icon_id": "` + validIcon + `",
+								"title": "端云联动完成",
+								"bullets": ["WS 通道已打通", "截屏与剪贴板已执行", "原生图表与摘要卡已持久化"]
+							}
+						}`),
+					},
+					{
+						ID:   "cross_todo_2",
+						Name: "todo_write",
+						Arguments: json.RawMessage(`{"items":[
+							{"id":"s1","title":"执行本机工具","status":"completed"},
+							{"id":"s2","title":"生成图表卡片","status":"completed"},
+							{"id":"s3","title":"汇总结论","status":"completed"}
+						]}`),
+					},
+				},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		default:
+			return llm.FakeStreamStep{
+				Chunks:     []string{"端云工具与原生图表均已执行完毕。"},
+				Usage:      u,
+				StopReason: "end_turn",
+			}
+		}
+	}
+
+	env, token, bot := newV24ATestEnv(t, fp, nil, nil, nil)
+	ctx := context.Background()
+
+	// Ensure active default model supports vision for screen_capture.
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/models", token, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4-vision-cross",
+		DisplayName:     "Claude Vision Cross",
+		SupportsVision:  true,
+		SupportsTools:   true,
+		SupportsCaching: true,
+		ContextWindow:   200000,
+		MaxOutputTokens: 4096,
+		IsEnabled:       true,
+		IsDefault:       true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create vision model status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	// Real desktop AppState with injected deterministic OS adapters for clienttools.Executor.
+	fakeScreen := &crossTierScreenCapturer{}
+	fakeCB := &crossTierClipboard{}
+	fakeOpener := &crossTierOpener{}
+
+	owner := newDesktopStateForServer(t, env.server.URL, "desktop-v24b-cross")
+	owner.SetClientToolsDependencies(clienttools.Dependencies{
+		Platform:   "darwin",
+		Screen:     fakeScreen,
+		Permission: crossTierPermChecker{},
+		Clipboard:  fakeCB,
+		Resource:   fakeOpener,
+	})
+	if err := owner.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("owner.SelectBot: %v", err)
+	}
+	owner.StartClientToolsWSIfReady()
+
+	// Wait until real desktop WSClient connects to real server Hub.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if owner.ClientToolsWSConnected() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !owner.ClientToolsWSConnected() {
+		t.Fatalf("expected real desktop WSClient connected to server Hub")
+	}
+
+	// Enable local tools + allow_all + add authorized directory -> live capabilities_update with zero absolute path leak.
+	if err := owner.UpdateLocalToolsConfig(func(cfg *model.LocalToolsConfig) {
+		cfg.PermissionMode = protocol.ClientPermissionAllowAll
+		cfg.AllowScreenCapture = true
+		cfg.AllowClipboard = true
+		cfg.AllowOpenResource = true
+	}); err != nil {
+		t.Fatalf("UpdateLocalToolsConfig: %v", err)
+	}
+	if err := owner.AddAuthorizedDirs([]string{"/Users/secretowner/TopSecretVault/ProjectAlpha"}); err != nil {
+		t.Fatalf("AddAuthorizedDirs: %v", err)
+	}
+
+	// Wait for server Hub to receive live capabilities_update.
+	deadline = time.Now().Add(3 * time.Second)
+	var serverCaps protocol.ClientCapabilitiesDTO
+	for time.Now().Before(deadline) {
+		if rec, err := env.app.ClientToolsHub.GetPresence(ctx, owner.CurrentUser.Peek().ID, owner.ClientInstanceID()); err == nil && rec != nil &&
+			rec.Capabilities.ScreenCapture && rec.Capabilities.ClipboardWrite && rec.Capabilities.OpenResource && rec.Capabilities.AuthorizedDirCount == 1 {
+			serverCaps = rec.Capabilities
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if serverCaps.AuthorizedDirCount != 1 || len(serverCaps.AuthorizedDirAliases) != 1 || serverCaps.AuthorizedDirAliases[0] != "ProjectAlpha" {
+		t.Fatalf("expected server Hub capabilities with alias ProjectAlpha, got %+v", serverCaps)
+	}
+	capsJSON, _ := json.Marshal(serverCaps)
+	if strings.Contains(string(capsJSON), "secretowner") || strings.Contains(string(capsJSON), "TopSecretVault") {
+		t.Fatalf("server Hub capabilities leaked absolute path: %s", string(capsJSON))
+	}
+
+	waitRunIdle := func(desc string) {
+		t.Helper()
+		dl := time.Now().Add(6 * time.Second)
+		for time.Now().Before(dl) {
+			if owner.ActiveRunForBot(bot.ID) == nil {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for run idle (%s)", desc)
+	}
+
+	// --- Turn 1: Real WS roundtrip + Native UI blocks + Todo persistence ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "截屏、复制并打开文档，再画图总结", nil); err != nil {
+		t.Fatalf("SendMessage turn 1: %v", err)
+	}
+	waitRunIdle("V2.4-B WS tools + UI blocks")
+
+	fakeScreen.mu.Lock()
+	screenCalls := fakeScreen.calls
+	fakeScreen.mu.Unlock()
+	if screenCalls != 1 {
+		t.Fatalf("expected desktop screen_capture invoked once over real WS, got %d", screenCalls)
+	}
+	mu.Lock()
+	gotImg := sawMultimodalImg
+	mu.Unlock()
+	if !gotImg {
+		t.Fatalf("expected real server LLM to receive scaled JPEG multimodal image from desktop WS")
+	}
+	if gotCB := fakeCB.ReadText(); gotCB != "Fairy V2.4-B E2E" {
+		t.Fatalf("expected desktop clipboard updated over real WS, got %q", gotCB)
+	}
+	fakeOpener.mu.Lock()
+	openedURLs := append([]string(nil), fakeOpener.urls...)
+	fakeOpener.mu.Unlock()
+	if len(openedURLs) != 1 || openedURLs[0] != "https://docs.eloxt.cn" {
+		t.Fatalf("expected desktop open_resource opened https://docs.eloxt.cn over real WS, got %v", openedURLs)
+	}
+
+	// Verify UIBlocks & TodoItems persisted in desktop SQLite cache.
+	cachedMsgs, err := owner.Store.ListMessages(owner.CurrentUser.Peek().ID, bot.ID, 20)
+	if err != nil {
+		t.Fatalf("LocalStore.ListMessages: %v", err)
+	}
+	var turn1Asst *protocol.MessageDTO
+	for i := range cachedMsgs {
+		if cachedMsgs[i].Role == protocol.MessageRoleAssistant && strings.Contains(cachedMsgs[i].Content, "端云工具与原生图表均已执行完毕") {
+			turn1Asst = &cachedMsgs[i]
+		}
+	}
+	if turn1Asst == nil {
+		t.Fatalf("expected turn 1 assistant message in desktop SQLite, got %+v", cachedMsgs)
+	}
+	if len(turn1Asst.UIBlocks) != 2 {
+		t.Fatalf("expected 2 persisted UIBlocks (chart + summary_card), got %d (%+v)", len(turn1Asst.UIBlocks), turn1Asst.UIBlocks)
+	}
+	if len(turn1Asst.TodoItems) != 3 || turn1Asst.TodoItems[2].Status != protocol.TodoStatusCompleted {
+		t.Fatalf("expected 3 completed TodoItems persisted, got %+v", turn1Asst.TodoItems)
+	}
+
+	// --- Turn 2: Real ask_user_question -> desktop AnswerToolQuestion -> resumed completion ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "启动结构化提问", nil); err != nil {
+		t.Fatalf("SendMessage turn 2: %v", err)
+	}
+	waitRunIdle("ask_user_question pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot refresh after question pause: %v", err)
+	}
+	var pendingQ *protocol.ToolQuestionDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Questions {
+			if m.Questions[i].Status == protocol.ToolQuestionPending {
+				cp := m.Questions[i]
+				pendingQ = &cp
+			}
+		}
+	}
+	if pendingQ == nil {
+		t.Fatalf("expected pending ToolQuestionDTO on desktop timeline")
+	}
+	decResp, err := owner.AnswerToolQuestion(ctx, *pendingQ, []protocol.ToolQuestionAnswerDTO{
+		{QuestionID: "fmt", SelectedOptionIDs: []string{"pdf"}},
+	})
+	if err != nil || decResp.Question.Status != protocol.ToolQuestionAnswered {
+		t.Fatalf("AnswerToolQuestion failed: resp=%+v err=%v", decResp, err)
+	}
+	waitRunIdle("ask_user_question resume")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot refresh after question resume: %v", err)
+	}
+	sawResumedAnswer := false
+	for _, m := range owner.Messages.Peek() {
+		if m.Role == protocol.MessageRoleAssistant && strings.Contains(m.Content, "已按你的回答采用 PDF 格式") {
+			sawResumedAnswer = true
+		}
+	}
+	if !sawResumedAnswer {
+		t.Fatalf("expected resumed assistant reply after AnswerToolQuestion")
+	}
+
+	// --- Turn 3: Per-bot isolation (allow_client_tools=false) hides all client local tools ---
+	allowFalse := false
+	updatedBot, err := owner.UpdateBot(ctx, bot.ID, protocol.UpdateBotRequest{
+		AllowClientTools: &allowFalse,
+	})
+	if err != nil || updatedBot.AllowClientTools {
+		t.Fatalf("UpdateBot allow_client_tools=false failed: bot=%+v err=%v", updatedBot, err)
+	}
+	if _, err := owner.SendMessage(ctx, bot.ID, "检查单助手隔离", nil); err != nil {
+		t.Fatalf("SendMessage turn 3: %v", err)
+	}
+	waitRunIdle("per-bot isolation turn")
+	mu.Lock()
+	tools3 := append([]string(nil), turn3ToolNames...)
+	mu.Unlock()
+	for _, tn := range tools3 {
+		switch tn {
+		case "screen_capture", "clipboard_read", "clipboard_write", "open_resource":
+			t.Fatalf("bot with allow_client_tools=false MUST NOT receive local tool %q, tools=%v", tn, tools3)
+		}
+	}
+
+	// --- Turn 4: Logout immediately disconnects WS ---
+	owner.Logout(ctx, false)
+	if owner.ClientToolsWSConnected() {
+		t.Fatalf("expected real desktop WSClient disconnected immediately after Logout")
 	}
 }

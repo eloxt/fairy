@@ -20,7 +20,7 @@ func renderSettingsView(sh *ShellUI) {
 	isMac := sh.IsMacOS()
 
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		// Left 208px Gray Settings Navigation Rail (V2.2: 5 items — 账号 / 连接 / 通用 / 全局画像 / 用量)
+		// Left 208px Gray Settings Navigation Rail (V2.4-B: 6 items — 账号 / 连接 / 本机工具 / 通用 / 全局画像 / 用量)
 		ui.Column().Style(
 			s.Width(208),
 			s.NoShrink(true),
@@ -61,6 +61,9 @@ func renderSettingsView(sh *ShellUI) {
 						sh.SettingsTab.Set(SettingsTabConnections)
 						go func() { _, _ = sh.App.LoadConnectionsOverview(context.Background()) }()
 					})
+					renderNavSidebarItem(sh, "本机工具", active == SettingsTabLocalTools, 0, func() {
+						sh.SettingsTab.Set(SettingsTabLocalTools)
+					})
 					renderNavSidebarItem(sh, "通用", active == SettingsTabGeneral, 0, func() {
 						sh.SettingsTab.Set(SettingsTabGeneral)
 					})
@@ -85,6 +88,8 @@ func renderSettingsView(sh *ShellUI) {
 							switch sh.SettingsTab.Get() {
 							case SettingsTabConnections:
 								renderConnectionsSettingsTab(sh)
+							case SettingsTabLocalTools:
+								renderLocalToolsSettingsTab(sh)
 							case SettingsTabGeneral:
 								renderPersonalPrefsTab(sh)
 							case SettingsTabProfile:

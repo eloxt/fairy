@@ -710,6 +710,21 @@ func renderMessageRow(
 	}, func(a, b []protocol.CitationDTO) bool {
 		return reflect.DeepEqual(a, b)
 	})
+	uiBlocksMemo := ui.NewMemoFunc(func() []protocol.UIBlockDTO {
+		return msgMemo.Get().UIBlocks
+	}, func(a, b []protocol.UIBlockDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+	todoItemsMemo := ui.NewMemoFunc(func() []protocol.TodoItemDTO {
+		return msgMemo.Get().TodoItems
+	}, func(a, b []protocol.TodoItemDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+	questionsMemo := ui.NewMemoFunc(func() []protocol.ToolQuestionDTO {
+		return msgMemo.Get().Questions
+	}, func(a, b []protocol.ToolQuestionDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
 	receiptTracesMemo := ui.NewMemoFunc(func() []protocol.ToolTraceDTO {
 		raw := msgMemo.Get().ToolTraces
 		var out []protocol.ToolTraceDTO
@@ -914,6 +929,9 @@ func renderMessageRow(
 			})
 
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				// V2.4-B Anchored top todo_write progress strip (auto-collapses when all steps complete)
+				renderTodoProgressCard(sh, todoItemsMemo)
+
 				// Pre-body native Kage Shimmer row in assistant left slot (zero bubble container)
 				ui.Dynamic(func() {
 					if showTextBubble.Get() {
@@ -1018,6 +1036,24 @@ func renderMessageRow(
 										bindings.QuoteTarget.Set(&cp)
 									})
 								},
+								Code: map[string]func(b *markdown.CodeBlockView){
+									"fairy-block": func(b *markdown.CodeBlockView) {
+										// Prompt Injection defense: ONLY look up validated block_id in messages.ui_blocks;
+										// NEVER parse raw JSON from markdown body text.
+										ui.Dynamic(func() {
+											blockID := extractFairyBlockID(b.Info, b.Code())
+											if blockID == "" {
+												return
+											}
+											for _, blk := range uiBlocksMemo.Get() {
+												if blk.BlockID == blockID {
+													renderUIBlockCard(sh, bot, msgID, blk, bindings)
+													return
+												}
+											}
+										})
+									},
+								},
 							}
 							ui.Dynamic(func() {
 								if liveRun := liveRunForMsg(); liveRun != nil {
@@ -1056,14 +1092,126 @@ func renderMessageRow(
 					}
 				})
 
+				// V2.4-B Server-validated native UI blocks (ui_chart / ui_widget) not already mounted inline via fairy-block
+				ui.Dynamic(func() {
+					blocks := uiBlocksMemo.Get()
+					if len(blocks) == 0 {
+						return
+					}
+					bodyForInline := contentMemo.Get()
+					if liveRun := liveRunForMsg(); liveRun != nil && liveRun.Text != nil {
+						bodyForInline = liveRun.Text.Get()
+					}
+					inlined := extractReferencedFairyBlockIDs(bodyForInline)
+					var remaining []protocol.UIBlockDTO
+					for _, blk := range blocks {
+						if blk.BlockID != "" && inlined[blk.BlockID] {
+							continue
+						}
+						remaining = append(remaining, blk)
+					}
+					if len(remaining) == 0 {
+						return
+					}
+					ui.Column().Style(s.Width(s.Fill), s.MaxWidth(560), s.Gap(8)).Children(func() {
+						for _, blk := range remaining {
+							renderUIBlockCard(sh, bot, msgID, blk, bindings)
+						}
+					})
+				})
+
 				// V2.4-A Write-only compact transparent receipt bars (strictly capsule_mode == "receipt")
 				renderWriteToolReceiptsList(sh, receiptTracesMemo)
+
+				// V2.4-B Structured clarification cards (ask_user_question, shared by Main & Standalone windows)
+				renderToolQuestionsList(sh, bot, questionsMemo)
 
 				// V2.2 / V2.4-A Inline Write-Operation Confirmation Cards (6 states, shared by Main & Standalone windows)
 				renderToolApprovalsList(sh, approvalsMemo, bindings.HighlightedApprovalID)
 			})
 		})
 	})
+}
+
+func isSafeFairyBlockID(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// extractFairyBlockID extracts a validated block_id reference from a fairy-block fence info or body.
+// It strictly rejects raw JSON payloads to prevent prompt-injection card forgery.
+func extractFairyBlockID(info, code string) string {
+	// 1. Check info string after "fairy-block" (e.g. "fairy-block blk_123" or "fairy-block id=blk_123")
+	fields := strings.Fields(strings.TrimSpace(info))
+	for i := 1; i < len(fields); i++ {
+		tok := strings.TrimSpace(fields[i])
+		tok = strings.TrimPrefix(tok, "block_id=")
+		tok = strings.TrimPrefix(tok, "id=")
+		if isSafeFairyBlockID(tok) {
+			return tok
+		}
+	}
+	// 2. Check single-line body ("blk_123" or "block_id: blk_123")
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" || strings.ContainsAny(trimmed, "{}\"\n\r") {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "block_id:") {
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "block_id:"))
+	} else if strings.HasPrefix(trimmed, "id:") {
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "id:"))
+	}
+	if isSafeFairyBlockID(trimmed) {
+		return trimmed
+	}
+	return ""
+}
+
+func extractReferencedFairyBlockIDs(content string) map[string]bool {
+	if !strings.Contains(content, "fairy-block") {
+		return nil
+	}
+	res := make(map[string]bool)
+	lines := strings.Split(content, "\n")
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		var fenceChar string
+		var info string
+		switch {
+		case strings.HasPrefix(trimmed, "```"):
+			fenceChar = "```"
+			info = strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
+		case strings.HasPrefix(trimmed, "~~~"):
+			fenceChar = "~~~"
+			info = strings.TrimSpace(strings.TrimPrefix(trimmed, "~~~"))
+		default:
+			continue
+		}
+		fields := strings.Fields(info)
+		if len(fields) == 0 || fields[0] != "fairy-block" {
+			continue
+		}
+		var bodyLines []string
+		for j := i + 1; j < len(lines); j++ {
+			if strings.HasPrefix(strings.TrimSpace(lines[j]), fenceChar) {
+				i = j
+				break
+			}
+			bodyLines = append(bodyLines, lines[j])
+		}
+		if id := extractFairyBlockID(info, strings.Join(bodyLines, "\n")); id != "" {
+			res[id] = true
+		}
+	}
+	return res
 }
 
 // linkifyInlineCitations turns standalone inline [N] references matching cits into clickable

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 
+	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -331,10 +333,18 @@ type AppState struct {
 	cachedConnectionsOverview *protocol.ConnectionsOverviewResponse
 	cachedBotConnectors       map[string][]protocol.BotConnectorItemDTO
 	approvalInFlight          map[string]bool
+	questionInFlight          map[string]bool
 	connCacheGen              uint64
 	cachedSchedules           protocol.ListSchedulesResponse
 	schedCacheGen             uint64
 	prefs                     LocalPrefs
+	clientInstanceID          string
+	cachedLocalTools          LocalToolsConfig
+	wsClient                  *clienttools.WSClient
+	wsUserID                  string
+	wsDeps                    clienttools.Dependencies
+	wsHTTPClient              *http.Client
+	wsHeartbeatInterval       time.Duration
 
 	// Callbacks wired by the desktop shell (notifications, toasts, tray badge, standalone window manager).
 	OnToast                   func(title, description, kind string)
@@ -393,6 +403,9 @@ type AppState struct {
 	// Usage, Connections & Admin
 	ConnectionsOverview    *ui.Signal[*protocol.ConnectionsOverviewResponse]
 	ApprovalBusyIDs        *ui.Signal[map[string]bool]
+	QuestionBusyIDs        *ui.Signal[map[string]bool]
+	LocalTools             *ui.Signal[LocalToolsConfig]
+	ClientToolsConnected   *ui.Signal[bool]
 	MyUsage                *ui.Signal[*protocol.UserUsageResponse]
 	AdminUsers             *ui.Signal[[]protocol.UserDTO]
 	AdminModels            *ui.Signal[[]protocol.AdminModelDTO]
@@ -434,6 +447,17 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	} else if base := strings.TrimSpace(client.BaseURL()); base != "" {
 		prefs.ServerURL = base
 	}
+	clientInstanceID := ""
+	if localStore != nil {
+		if id, err := localStore.GetOrCreateClientInstanceID(); err == nil && strings.TrimSpace(id) != "" {
+			clientInstanceID = strings.TrimSpace(id)
+		}
+	}
+	if clientInstanceID == "" {
+		clientInstanceID = "inst_" + uuid.NewString()
+	}
+	client.SetClientInstanceID(clientInstanceID)
+	defaultLocalTools := DefaultLocalToolsConfig()
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	st := &AppState{
@@ -455,6 +479,9 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		draftGen:                  make(map[string]uint64),
 		cachedBotConnectors:       make(map[string][]protocol.BotConnectorItemDTO),
 		approvalInFlight:          make(map[string]bool),
+		questionInFlight:          make(map[string]bool),
+		clientInstanceID:          clientInstanceID,
+		cachedLocalTools:          defaultLocalTools.Clone(),
 		bgCtx:                     bgCtx,
 		bgCancel:                  bgCancel,
 		cachedGate:                GateLogin,
@@ -498,6 +525,9 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		SchedulesError:        ui.NewSignal(""),
 		ConnectionsOverview:    ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
 		ApprovalBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
+		QuestionBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
+		LocalTools:             ui.NewSignalFunc(defaultLocalTools.Clone(), nil),
+		ClientToolsConnected:   ui.NewSignal(false),
 		MyUsage:                ui.NewSignal[*protocol.UserUsageResponse](nil),
 		AdminUsers:             ui.NewSignalFunc([]protocol.UserDTO(nil), nil),
 		AdminModels:            ui.NewSignalFunc([]protocol.AdminModelDTO(nil), nil),
@@ -546,9 +576,10 @@ func (s *AppState) RunOnUI(fn func()) {
 	s.dispatch(fn)
 }
 
-// Shutdown cancels all active streams, realtime SSE loops, and background refreshes.
+// Shutdown cancels all active streams, realtime SSE loops, WS channels, and background refreshes.
 func (s *AppState) Shutdown() {
 	s.StopRealtimeLoop()
+	s.stopClientToolsWSSilent()
 	s.cancelAllRuns()
 	s.mu.Lock()
 	if s.bgCancel != nil {
@@ -1472,6 +1503,7 @@ func (s *AppState) HydrateFromCache() bool {
 		})
 	}
 	s.hydrateUserAvatarFromStore(*user)
+	s.LoadLocalToolsForUser(user.ID)
 	s.emitTotalUnread(bots)
 	return true
 }
@@ -1496,6 +1528,7 @@ func (s *AppState) RestoreSession(ctx context.Context) error {
 			s.setCachedOffline(true)
 			s.dispatch(func() { s.OfflineMode.Set(true) })
 			s.StartRealtimeLoop(s.bgCtx)
+			s.StartClientToolsWS(s.bgCtx)
 			return nil
 		}
 		s.setCachedGate(GateLogin)
@@ -1560,6 +1593,7 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 
 func (s *AppState) Login(ctx context.Context, email, password string) error {
 	s.StopRealtimeLoop()
+	s.StopClientToolsWS()
 	s.dispatch(func() {
 		s.AuthError.Set("")
 		s.AuthInfo.Set("")
@@ -1601,15 +1635,18 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.UserDTO) error {
 	prevUID := s.currentUserID()
 	if prevUID != "" && prevUID != user.ID {
+		s.StopClientToolsWS()
 		s.mu.Lock()
 		s.clearAttachmentCachesLocked()
 		s.clearConnectionsCacheLocked()
+		s.questionInFlight = make(map[string]bool)
 		s.mu.Unlock()
 		s.removeAttachmentDiskCache(prevUID, "")
 		s.bumpAttachmentThumbVersion()
 		s.dispatch(func() {
 			s.ConnectionsOverview.Set(nil)
 			s.ApprovalBusyIDs.Set(map[string]bool{})
+			s.QuestionBusyIDs.Set(map[string]bool{})
 			s.AdminOAuthApps.Set(nil)
 			s.AdminMCPServers.Set(nil)
 			s.AdminPersonalMCPPolicy.Set(nil)
@@ -1618,6 +1655,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 	}
 	s.setCachedUserID(user.ID)
 	s.setCachedOffline(false)
+	s.LoadLocalToolsForUser(user.ID)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(user)
 		s.mu.Lock()
@@ -1654,6 +1692,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 		return err
 	}
 	s.StartRealtimeLoop(s.bgCtx)
+	s.StartClientToolsWS(s.bgCtx)
 	return nil
 }
 
@@ -1690,6 +1729,7 @@ func (s *AppState) ResetPassword(ctx context.Context, req protocol.ResetPassword
 
 func (s *AppState) Logout(ctx context.Context, allDevices bool) {
 	s.StopRealtimeLoop()
+	s.StopClientToolsWS()
 	s.cancelAllRuns()
 	uid := s.currentUserID()
 	_ = s.Client.Logout(ctx, allDevices)
@@ -1713,6 +1753,7 @@ func (s *AppState) Logout(ctx context.Context, allDevices bool) {
 // HandleAccountRevoked immediately wipes tokens & active streams and gates the app on disable/revocation.
 func (s *AppState) HandleAccountRevoked(code protocol.ErrorCode, message string) {
 	s.StopRealtimeLoop()
+	s.StopClientToolsWS()
 	s.cancelAllRuns()
 	s.Client.ClearTokens()
 	uid := s.currentUserID()
@@ -1762,6 +1803,8 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	prevAttUser := s.clearAttachmentCachesLocked()
 	s.clearConnectionsCacheLocked()
 	s.clearSchedulesCacheLocked()
+	s.questionInFlight = make(map[string]bool)
+	s.cachedLocalTools = DefaultLocalToolsConfig()
 	avatarResetSeq := s.clearAvatarCacheLocked()
 	var droppedTasks []*botMutationTask
 	if s.botMutQueue != nil && len(s.botMutQueue.tasks) > 0 {
@@ -1832,6 +1875,9 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.SchedulesError.Set("")
 		s.ConnectionsOverview.Set(nil)
 		s.ApprovalBusyIDs.Set(map[string]bool{})
+		s.QuestionBusyIDs.Set(map[string]bool{})
+		s.LocalTools.Set(DefaultLocalToolsConfig())
+		s.ClientToolsConnected.Set(false)
 		s.MyUsage.Set(nil)
 		s.AdminUsers.Set(nil)
 		s.AdminModels.Set(nil)
@@ -3179,6 +3225,7 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 		Content:          trimmed,
 		ReplyToMessageID: replyToID,
 		AttachmentIDs:    attachmentIDs,
+		ClientInstanceID: s.ClientInstanceID(),
 	})
 	if err != nil {
 		return protocol.SendMessageResponse{}, err
@@ -3621,6 +3668,49 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 						run.Text.Set(cleanFull)
 					})
 				}
+			case protocol.SSEEventUIBlockAdded:
+				var p protocol.SSEUIBlockAddedPayload
+				if json.Unmarshal(ev.RawData, &p) == nil && p.Block.BlockID != "" {
+					msgID := p.MessageID
+					if msgID == "" {
+						_, msgID = run.GetMessageIDs()
+					}
+					s.UpsertUIBlockLocal(run.BotID, msgID, p.Block)
+				}
+			case protocol.SSEEventTodoUpdated:
+				var p protocol.SSETodoUpdatedPayload
+				if json.Unmarshal(ev.RawData, &p) == nil {
+					msgID := p.MessageID
+					if msgID == "" {
+						_, msgID = run.GetMessageIDs()
+					}
+					s.UpdateTodoItemsLocal(run.BotID, msgID, p.Items)
+				}
+			case protocol.SSEEventQuestionRequired:
+				// Terminal run event: releases Bot single-flight lock, immediately hides Shimmer,
+				// and lands the pending ask_user_question card.
+				terminal = true
+				run.SetToolStatus("")
+				run.SetStatusText("")
+				s.dispatch(func() {
+					if run.ToolStatus != nil {
+						run.ToolStatus.Set("")
+					}
+					if run.StatusText != nil {
+						run.StatusText.Set("")
+					}
+				})
+				var p protocol.SSEQuestionRequiredPayload
+				if json.Unmarshal(ev.RawData, &p) == nil && p.Question != nil && p.Question.ID != "" {
+					msgID := p.MessageID
+					if msgID == "" {
+						msgID = p.Question.MessageID
+					}
+					if msgID == "" {
+						_, msgID = run.GetMessageIDs()
+					}
+					s.UpsertQuestionLocal(run.BotID, msgID, *p.Question)
+				}
 			case protocol.SSEEventApprovalRequired:
 				// Terminal run event: releases Bot single-flight lock, immediately hides Shimmer,
 				// and lands the pending approval card.
@@ -3657,7 +3747,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				run.SetStatusText("")
 				var p protocol.SSEStoppedPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
-					if p.EmptyCanceled || p.Message == nil || (!HasVisibleBodyText(p.Message.Content) && len(p.Message.Approvals) == 0 && !hasReceiptToolTraces(p.Message.ToolTraces)) {
+					if p.EmptyCanceled || p.Message == nil || (!HasVisibleBodyText(p.Message.Content) && len(p.Message.Approvals) == 0 && len(p.Message.Questions) == 0 && len(p.Message.UIBlocks) == 0 && len(p.Message.TodoItems) == 0 && !hasReceiptToolTraces(p.Message.ToolTraces)) {
 						uID, aID := run.GetMessageIDs()
 						s.handleEmptyCanceled(run.BotID, uID, aID)
 					} else {
@@ -3702,7 +3792,7 @@ func (s *AppState) messageHasPreservedArtifacts(botID, msgID string) bool {
 	defer s.mu.RUnlock()
 	for _, m := range s.cachedBotMessages[botID] {
 		if m.ID == msgID {
-			return HasVisibleBodyText(m.Content) || len(m.Approvals) > 0 || hasReceiptToolTraces(m.ToolTraces)
+			return HasVisibleBodyText(m.Content) || len(m.Approvals) > 0 || len(m.Questions) > 0 || len(m.UIBlocks) > 0 || len(m.TodoItems) > 0 || hasReceiptToolTraces(m.ToolTraces)
 		}
 	}
 	return false

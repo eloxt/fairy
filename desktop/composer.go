@@ -355,7 +355,21 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 					}
 					return false
 				})
+				hasPendingQuestion := ui.NewMemo(func() bool {
+					for _, m := range bindings.Messages.Get() {
+						for _, q := range m.Questions {
+							if q.Status == protocol.ToolQuestionPending {
+								return true
+							}
+						}
+					}
+					return false
+				})
 				ui.Effect(func() {
+					if hasPendingQuestion.Get() {
+						ta.Placeholder("可直接回复提问内容…")
+						return
+					}
 					if hasPendingApproval.Get() {
 						ta.Placeholder("可直接回复确认、取消或修改要求…")
 						return
