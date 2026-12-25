@@ -1134,11 +1134,31 @@ func TestV24C_Round2RedTeamFixes(t *testing.T) {
 	}
 
 	// 4. P1-4: shell_exec sanitizes sensitive env vars while preserving PATH and HOME.
+	sanitized := sanitizeShellEnv([]string{
+		"PGPASSWORD=pg-secret-1",
+		"pgpassword=pg-secret-lower",
+		"MYSQL_PWD=mysql-secret-1",
+		"mysql_pwd=mysql-secret-lower",
+		"PATH=/usr/bin",
+		"CUSTOM_HARMLESS_VAR=keep-me-visible",
+	})
+	joinedSanitized := strings.Join(sanitized, "\n")
+	for _, leaked := range []string{"pg-secret-1", "pg-secret-lower", "mysql-secret-1", "mysql-secret-lower"} {
+		if strings.Contains(joinedSanitized, leaked) {
+			t.Fatalf("P2-1: DB password env value %q leaked through sanitizeShellEnv: %v", leaked, sanitized)
+		}
+	}
+	if !strings.Contains(joinedSanitized, "PATH=/usr/bin") || !strings.Contains(joinedSanitized, "CUSTOM_HARMLESS_VAR=keep-me-visible") {
+		t.Fatalf("P2-1: expected safe vars preserved in sanitizeShellEnv, got %v", sanitized)
+	}
+
 	if runtime.GOOS != "windows" {
 		t.Setenv("AWS_SECRET_ACCESS_KEY", "super-secret-aws-123")
 		t.Setenv("OPENAI_API_KEY", "sk-openai-secret-456")
 		t.Setenv("FAIRY_SECRET_KEY", "fairy-secret-789")
 		t.Setenv("DATABASE_URL", "postgres://user:pass@localhost/db")
+		t.Setenv("PGPASSWORD", "pg-child-secret-111")
+		t.Setenv("MYSQL_PWD", "mysql-child-secret-222")
 		t.Setenv("MY_CUSTOM_TOKEN", "tok-custom-000")
 		t.Setenv("FAIRY_SAFE_NO_WAIT", "should-be-filtered-by-fairy-prefix")
 		t.Setenv("CUSTOM_HARMLESS_VAR", "keep-me-visible")
@@ -1147,13 +1167,13 @@ func TestV24C_Round2RedTeamFixes(t *testing.T) {
 			CallID:   "sh-env-sanitize",
 			ToolName: "shell_exec",
 			Arguments: mustJSON(t, map[string]any{
-				"command": `printf 'PATH=%s\nHOME=%s\nKEEP=%s\nAWS=%s\nOPENAI=%s\nFAIRY=%s\nDB=%s\nTOK=%s\n' "$PATH" "$HOME" "$CUSTOM_HARMLESS_VAR" "$AWS_SECRET_ACCESS_KEY" "$OPENAI_API_KEY" "$FAIRY_SECRET_KEY" "$DATABASE_URL" "$MY_CUSTOM_TOKEN"`,
+				"command": `printf 'PATH=%s\nHOME=%s\nKEEP=%s\nAWS=%s\nOPENAI=%s\nFAIRY=%s\nDB=%s\nPG=%s\nMYSQL=%s\nTOK=%s\n' "$PATH" "$HOME" "$CUSTOM_HARMLESS_VAR" "$AWS_SECRET_ACCESS_KEY" "$OPENAI_API_KEY" "$FAIRY_SECRET_KEY" "$DATABASE_URL" "$PGPASSWORD" "$MYSQL_PWD" "$MY_CUSTOM_TOKEN"`,
 			}),
 		}, nil)
 		if !envRes.OK {
 			t.Fatalf("P1-4: env check shell_exec failed: %+v", envRes)
 		}
-		for _, leaked := range []string{"super-secret-aws-123", "sk-openai-secret-456", "fairy-secret-789", "postgres://user:pass", "tok-custom-000"} {
+		for _, leaked := range []string{"super-secret-aws-123", "sk-openai-secret-456", "fairy-secret-789", "postgres://user:pass", "pg-child-secret-111", "mysql-child-secret-222", "tok-custom-000"} {
 			if strings.Contains(envRes.Content, leaked) {
 				t.Fatalf("P1-4: sensitive env value %q leaked into child shell: %s", leaked, envRes.Content)
 			}

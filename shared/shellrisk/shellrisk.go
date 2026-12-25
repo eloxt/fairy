@@ -77,7 +77,7 @@ var (
 	reSQLDestructive     = regexp.MustCompile(`(?i)\b(drop\s+(table|database|schema|index|view|trigger|function)|truncate\s+(table\s+)?[a-z0-9_.\"` + "`" + `]+|delete\s+from\s+[a-z0-9_.\"` + "`" + `]+\s*(?:$|;|"|'|\\))`)
 	rePSDownloadExec     = regexp.MustCompile(`(?i)(invoke-expression|\biex\b|downloadstring|downloadfile|frombase64string|-enc(?:odedcommand)?\b)`)
 	reSensitiveRawPath   = regexp.MustCompile(`(?i)(?:^|[\s"'=:@/\\])(~?/\.ssh\b|~/.aws\b|~/.kube\b|~/.gnupg\b|/etc/shadow\b|/etc/sudoers\b|/etc/passwd\b|%userprofile%[\\/]\.ssh\b|%appdata%[\\/].*keychain)`)
-	reObfuscationPattern = regexp.MustCompile(`(?i)(\$\{ifs\}|\$'[^']*\\(x[0-9a-f]{2}|u[0-9a-f]{4}|[0-7]{3})|\bbase64\b[^|;\n]*(-d|--decode|-D)[^;\n]*\|\s*(?:sh|bash|zsh|dash|ksh|fish|ash|eval|python|python2|python3|perl|ruby|node)\b)`)
+	reObfuscationPattern = regexp.MustCompile(`(?i)(\$\{ifs\}|\$'[^']*\\(x[0-9a-f]{2}|u[0-9a-f]{4}|[0-7]{3})|\bbase64\b[^|;\n]*(-d|--decode|-D)[^;\n]*\|\s*(?:sh|bash|zsh|dash|ksh|fish|ash|eval|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|node(?:js)?[0-9.]*)\b)`)
 	reProcessSubExec     = regexp.MustCompile(`(?i)\b(bash|sh|zsh|dash|ash|source|\.)\s+<\(\s*(curl|wget|fetch)\b`)
 	reWinRegHive         = regexp.MustCompile(`(?i)^(hklm|hkcu|hkcr|hku|hkcc|hkey_local_machine|hkey_current_user)[:\\]`)
 	reEnvAssign          = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
@@ -207,8 +207,8 @@ func analyzeDepth(command string, depth int) Analysis {
 				if isDownloaderCmd(src.cmdName) && isInterpreterOrShellCmd(dst.cmdName) {
 					addRisk(TierHighRisk, "remote download piped to interpreter/shell")
 				}
-				if isDecoderOrTextEmitter(src.cmdName) && isShellOrEvalCmd(dst.cmdName) {
-					addRisk(TierHighRisk, "piped data executed by shell/eval")
+				if isDecoderOrTextEmitter(src.cmdName) && isInterpreterOrShellCmd(dst.cmdName) {
+					addRisk(TierHighRisk, "piped data executed by interpreter/shell")
 				}
 				if isShellOrEvalCmd(dst.cmdName) {
 					addRisk(TierHighRisk, "piped output into shell/eval interpreter")
@@ -608,6 +608,9 @@ func extractDollarSubshell(input string, start int) (subs []string, arithFlags [
 				continue
 			}
 			if ch == '$' && i+1 < n && input[i+1] == '(' {
+				if !(i+2 < n && input[i+2] == '(') {
+					arithFlags = append(arithFlags, "arithmetic expansion contains nested command substitution")
+				}
 				nestedSubs, nestedAF, nIdx, nOK := extractDollarSubshell(input, i)
 				subs = append(subs, nestedSubs...)
 				arithFlags = append(arithFlags, nestedAF...)
@@ -618,6 +621,7 @@ func extractDollarSubshell(input string, start int) (subs []string, arithFlags [
 				continue
 			}
 			if ch == '`' {
+				arithFlags = append(arithFlags, "arithmetic expansion contains backtick command substitution")
 				btSub, nIdx, nOK := extractBacktickSubshell(input, i)
 				if btSub != "" {
 					subs = append(subs, btSub)
@@ -1698,20 +1702,19 @@ func hasPSRunAsVerb(args []string) bool {
 		lv := stripQuotes(v)
 		return lv == "runas" || lv == "runasuser"
 	}
+	isVerbFlag := func(flag string) bool {
+		return flag == "-v" || flag == "-ve" || flag == "-ver" || flag == "-verb"
+	}
 	for i, a := range args {
 		al := strings.ToLower(strings.TrimSpace(a))
-		if al == "-verb" && i+1 < len(args) {
+		if isVerbFlag(al) && i+1 < len(args) {
 			if isRunAs(args[i+1]) {
 				return true
 			}
+			continue
 		}
-		if strings.HasPrefix(al, "-verb:") {
-			if isRunAs(a[len("-verb:"):]) {
-				return true
-			}
-		}
-		if strings.HasPrefix(al, "-verb=") {
-			if isRunAs(a[len("-verb="):]) {
+		if sep := strings.IndexAny(al, ":="); sep > 0 && isVerbFlag(al[:sep]) {
+			if isRunAs(al[sep+1:]) {
 				return true
 			}
 		}
@@ -1777,10 +1780,10 @@ func classifySedCommand(args []string) (RiskTier, string) {
 			}
 			break
 		}
-		if a == "-f" || a == "--file" || strings.HasPrefix(a, "--file=") || (strings.HasPrefix(a, "-f") && len(a) > 2) {
+		if a == "--file" || strings.HasPrefix(a, "--file=") {
 			return TierHighRisk, "sed loads external script file (" + a + ")"
 		}
-		if a == "-e" || a == "--expression" {
+		if a == "--expression" {
 			hasExplicitExpr = true
 			if i+1 < len(args) {
 				exprs = append(exprs, args[i+1])
@@ -1793,19 +1796,33 @@ func classifySedCommand(args []string) (RiskTier, string) {
 			exprs = append(exprs, strings.TrimPrefix(a, "--expression="))
 			continue
 		}
-		if strings.HasPrefix(a, "-e") && len(a) > 2 {
-			hasExplicitExpr = true
-			exprs = append(exprs, a[2:])
+		if strings.HasPrefix(a, "--") {
 			continue
 		}
-		if a == "-i" {
-			// Skip macOS optional empty/suffix argument only when next arg is empty or starts with '.'
-			if i+1 < len(args) && (args[i+1] == "" || strings.HasPrefix(args[i+1], ".")) {
-				i++
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			for idx := 1; idx < len(a); idx++ {
+				switch a[idx] {
+				case 'f':
+					return TierHighRisk, "sed loads external script file (" + a + ")"
+				case 'e':
+					hasExplicitExpr = true
+					if idx+1 < len(a) {
+						exprs = append(exprs, a[idx+1:])
+					} else if i+1 < len(args) {
+						exprs = append(exprs, args[i+1])
+						i++
+					}
+					idx = len(a)
+				case 'i':
+					if idx+1 < len(a) {
+						// Inline backup suffix (e.g. -i.bak, -ni.bak): rest of token is suffix.
+						idx = len(a)
+					} else if i+1 < len(args) && (args[i+1] == "" || strings.HasPrefix(args[i+1], ".")) {
+						// Skip macOS optional empty/suffix argument only when next arg is empty or starts with '.'.
+						i++
+					}
+				}
 			}
-			continue
-		}
-		if strings.HasPrefix(a, "-") {
 			continue
 		}
 		if !hasExplicitExpr {
@@ -1926,6 +1943,28 @@ func skipSedAddress(s string) int {
 				}
 				i++
 			}
+			for i < n && (s[i] == 'I' || s[i] == 'M') {
+				i++
+			}
+			continue
+		}
+		if s[i] == '\\' && i+1 < n {
+			delim := s[i+1]
+			i += 2
+			for i < n {
+				if s[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == delim {
+					i++
+					break
+				}
+				i++
+			}
+			for i < n && (s[i] == 'I' || s[i] == 'M') {
+				i++
+			}
 			continue
 		}
 		break
@@ -1945,17 +1984,17 @@ func classifySortCommand(args []string) (RiskTier, string) {
 		if al == "--compress-program" || strings.HasPrefix(al, "--compress-program=") {
 			return TierHighRisk, "sort --compress-program executes arbitrary binary"
 		}
-		if a == "-o" || a == "--output" {
+		if a == "--output" {
 			target := ""
 			if i+1 < len(args) {
 				target = args[i+1]
 				i++
 			}
 			if target != "" && isSensitiveOrSystemTarget(target) {
-				return TierHighRisk, "sort -o writes to sensitive/system path: " + target
+				return TierHighRisk, "sort --output writes to sensitive/system path: " + target
 			}
 			tier = maxTier(tier, TierWrite)
-			reason = "sort writes output file (-o)"
+			reason = "sort writes output file (--output)"
 			continue
 		}
 		if strings.HasPrefix(a, "--output=") {
@@ -1967,13 +2006,30 @@ func classifySortCommand(args []string) (RiskTier, string) {
 			reason = "sort writes output file (--output)"
 			continue
 		}
-		if strings.HasPrefix(a, "-o") && len(a) > 2 {
-			target := a[2:]
-			if isSensitiveOrSystemTarget(target) {
-				return TierHighRisk, "sort -o writes to sensitive/system path: " + target
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
+			for idx := 1; idx < len(a); idx++ {
+				switch a[idx] {
+				case 'o':
+					target := ""
+					if idx+1 < len(a) {
+						target = a[idx+1:]
+					} else if i+1 < len(args) {
+						target = args[i+1]
+						i++
+					}
+					if target != "" && isSensitiveOrSystemTarget(target) {
+						return TierHighRisk, "sort -o writes to sensitive/system path: " + target
+					}
+					tier = maxTier(tier, TierWrite)
+					reason = "sort writes output file (-o)"
+					idx = len(a)
+				case 'k', 't', 'T', 'S':
+					if idx == len(a)-1 && i+1 < len(args) {
+						i++
+					}
+					idx = len(a)
+				}
 			}
-			tier = maxTier(tier, TierWrite)
-			reason = "sort writes output file (-o)"
 			continue
 		}
 	}
@@ -2129,9 +2185,30 @@ func classifyFindCommand(argTokens []shellToken, depth int) (RiskTier, string) {
 }
 
 func hasSedInPlace(args []string) bool {
-	for _, a := range args {
-		if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
 			return true
+		}
+		if a == "-e" || a == "--expression" || a == "-f" || a == "--file" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
+			for idx := 1; idx < len(a); idx++ {
+				switch a[idx] {
+				case 'i':
+					return true
+				case 'e', 'f':
+					if idx == len(a)-1 {
+						i++
+					}
+					idx = len(a)
+				}
+			}
 		}
 	}
 	return false

@@ -506,6 +506,8 @@ var shellEnvBlockedPrefixes = []string{
 var shellEnvBlockedExact = map[string]struct{}{
 	"DATABASE_URL": {},
 	"REDIS_URL":    {},
+	"PGPASSWORD":   {},
+	"MYSQL_PWD":    {},
 }
 
 var shellEnvBlockedSubstrings = []string{
