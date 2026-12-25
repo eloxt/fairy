@@ -68,6 +68,31 @@ func TestPostgresV24BSQLInvariants(t *testing.T) {
 			t.Errorf("postgres_v22.go must select and persist %s", needle)
 		}
 	}
+
+	rawMig, err := os.ReadFile(filepath.Join("..", "..", "migrations", "0011_v24b_client_tools.sql"))
+	if err != nil {
+		t.Fatalf("read 0011_v24b_client_tools.sql: %v", err)
+	}
+	migSQL := string(rawMig)
+	for _, needle := range []string{
+		"ADD COLUMN IF NOT EXISTS ui_blocks",
+		"ADD COLUMN IF NOT EXISTS todo_items",
+		"ADD COLUMN IF NOT EXISTS allow_client_tools",
+		"ADD COLUMN IF NOT EXISTS execution_target",
+		"ADD COLUMN IF NOT EXISTS client_instance_id",
+		"ADD COLUMN IF NOT EXISTS diff_preview",
+		"ADD COLUMN IF NOT EXISTS reveal_path",
+		"ADD COLUMN IF NOT EXISTS ui_meta",
+		"'stopped'",
+		"CREATE TABLE IF NOT EXISTS tool_questions",
+		"'answered_by_message'",
+		"'awaiting_question'",
+		"'question'",
+	} {
+		if !strings.Contains(migSQL, needle) {
+			t.Errorf("0011_v24b_client_tools.sql missing required DDL/CHECK invariant: %s", needle)
+		}
+	}
 }
 
 // TestMemoryStoreV24BContracts verifies symmetric V2.4-B persistence, CAS guards,

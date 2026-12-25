@@ -1542,6 +1542,12 @@ func (s *Service) finishTurnResult(
 		if runErr == nil {
 			runErr = errors.New("chat execution failed")
 		}
+		if len(result.UIBlocks) > 0 {
+			assistantMsg.UIBlocks = result.UIBlocks
+		}
+		if len(result.TodoItems) > 0 {
+			assistantMsg.TodoItems = result.TodoItems
+		}
 		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, runErr, deferredErrPayload, releaseLock, publishEvent)
 	}
 }
@@ -1603,13 +1609,30 @@ func (s *Service) finalizeFailed(
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
+	// Hydrate any mid-run persisted UIBlocks/TodoItems so UpdateMessage never wipes them
+	// and zero-body cleanup never deletes a message that already owns V2.4-B artifacts.
+	if len(assistantMsg.UIBlocks) == 0 || len(assistantMsg.TodoItems) == 0 {
+		if storedMsg, mErr := s.store.GetMessageByID(ctx, bot.UserID, bot.ID, assistantMsg.ID); mErr == nil {
+			if len(assistantMsg.UIBlocks) == 0 && len(storedMsg.UIBlocks) > 0 {
+				assistantMsg.UIBlocks = storedMsg.UIBlocks
+			}
+			if len(assistantMsg.TodoItems) == 0 && len(storedMsg.TodoItems) > 0 {
+				assistantMsg.TodoItems = storedMsg.TodoItems
+			}
+		}
+	}
+
 	// P1-6: When a turn fails before any visible body text is produced and owns neither
-	// tool_approvals nor receipt tool_traces, delete the empty streaming placeholder so no
-	// ghost "生成失败" bubble is persisted or resurrected on reload/re-sync.
-	isZeroBody := strings.TrimSpace(partialContent) == "" && !hasReceiptToolTraces(toolTraces)
+	// tool_approvals, tool_questions, UIBlocks, TodoItems, nor receipt tool_traces, delete
+	// the empty streaming placeholder so no ghost "生成失败" bubble is persisted or resurrected.
+	isZeroBody := strings.TrimSpace(partialContent) == "" &&
+		!hasReceiptToolTraces(toolTraces) &&
+		len(assistantMsg.UIBlocks) == 0 &&
+		len(assistantMsg.TodoItems) == 0
 	if isZeroBody {
 		appMap, appErr := s.store.ListToolApprovalsByMessageIDs(ctx, bot.UserID, []string{assistantMsg.ID})
-		if appErr == nil && len(appMap[assistantMsg.ID]) == 0 {
+		qMap, qErr := s.store.ListToolQuestionsByMessageIDs(ctx, bot.UserID, []string{assistantMsg.ID})
+		if appErr == nil && len(appMap[assistantMsg.ID]) == 0 && qErr == nil && len(qMap[assistantMsg.ID]) == 0 {
 			_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
 			seq := s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpDelete, map[string]string{"id": assistantMsg.ID, "bot_id": bot.ID})
 

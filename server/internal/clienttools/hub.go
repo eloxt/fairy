@@ -230,12 +230,20 @@ func CallResultCacheKey(callID string) string {
 	return fmt.Sprintf("fairy:client:call:%s:res", callID)
 }
 
+func scopedCallKey(userID, instanceID, callID string) string {
+	return userID + ":" + instanceID + ":" + callID
+}
+
+func scopedCallResultCacheKey(userID, instanceID, callID string) string {
+	return fmt.Sprintf("fairy:client:call:%s:%s:%s:res", userID, instanceID, callID)
+}
+
 func instanceCmdChannel(userID, instanceID string) string {
 	return fmt.Sprintf("fairy:client:%s:%s:cmd", userID, instanceID)
 }
 
-func callEventsChannel(callID string) string {
-	return fmt.Sprintf("fairy:client:call:%s:events", callID)
+func callEventsChannel(userID, instanceID, callID string) string {
+	return fmt.Sprintf("fairy:client:call:%s:%s:%s:events", userID, instanceID, callID)
 }
 
 // RegisterRoutes mounts GET /v1/client-tools/ws on mux.
@@ -530,7 +538,7 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 
 	// Millisecond convergence: fail every in-flight call on this disconnected client immediately.
 	for _, callID := range remoteCallIDs {
-		h.deliverToolResult(context.Background(), protocol.WSToolResultPayload{
+		h.deliverToolResult(context.Background(), cc.userID, cc.instanceID, protocol.WSToolResultPayload{
 			CallID:       callID,
 			OK:           false,
 			ErrorCode:    "client_disconnected",
@@ -622,7 +630,13 @@ func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte)
 		if prog.CallID == "" {
 			return
 		}
-		h.deliverToolProgress(ctx, prog)
+		cc.mu.RLock()
+		_, owned := cc.remoteCalls[prog.CallID]
+		cc.mu.RUnlock()
+		if !owned {
+			return
+		}
+		h.deliverToolProgress(ctx, cc.userID, cc.instanceID, prog)
 
 	case protocol.WSMsgToolResult:
 		var res protocol.WSToolResultPayload
@@ -636,9 +650,15 @@ func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte)
 			return
 		}
 		cc.mu.Lock()
-		delete(cc.remoteCalls, res.CallID)
+		_, owned := cc.remoteCalls[res.CallID]
+		if owned {
+			delete(cc.remoteCalls, res.CallID)
+		}
 		cc.mu.Unlock()
-		h.deliverToolResult(ctx, res)
+		if !owned {
+			return
+		}
+		h.deliverToolResult(ctx, cc.userID, cc.instanceID, res)
 	}
 }
 
@@ -681,7 +701,7 @@ func (h *Hub) handleBrokerCommand(ctx context.Context, cc *clientConn, raw []byt
 			cc.mu.Lock()
 			delete(cc.remoteCalls, cmd.Invoke.CallID)
 			cc.mu.Unlock()
-			h.deliverToolResult(ctx, protocol.WSToolResultPayload{
+			h.deliverToolResult(ctx, cc.userID, cc.instanceID, protocol.WSToolResultPayload{
 				CallID:       cmd.Invoke.CallID,
 				ApprovalID:   cmd.Invoke.ApprovalID,
 				ToolName:     cmd.Invoke.ToolName,
@@ -698,9 +718,10 @@ func (h *Hub) handleBrokerCommand(ctx context.Context, cc *clientConn, raw []byt
 	}
 }
 
-func (h *Hub) deliverToolProgress(ctx context.Context, prog protocol.WSToolProgressPayload) {
+func (h *Hub) deliverToolProgress(ctx context.Context, userID, instanceID string, prog protocol.WSToolProgressPayload) {
+	key := scopedCallKey(userID, instanceID, prog.CallID)
 	h.mu.RLock()
-	w := h.waiters[prog.CallID]
+	w := h.waiters[key]
 	h.mu.RUnlock()
 	if w != nil {
 		h.emitThrottledProgress(w, prog)
@@ -709,7 +730,7 @@ func (h *Hub) deliverToolProgress(ctx context.Context, prog protocol.WSToolProgr
 	if h.bus != nil {
 		raw, err := json.Marshal(brokerCallEvent{Kind: "progress", Progress: &prog})
 		if err == nil {
-			_ = h.bus.Publish(ctx, callEventsChannel(prog.CallID), raw)
+			_ = h.bus.Publish(ctx, callEventsChannel(userID, instanceID, prog.CallID), raw)
 		}
 	}
 }
@@ -730,18 +751,19 @@ func (h *Hub) emitThrottledProgress(w *localWaiter, prog protocol.WSToolProgress
 	}
 }
 
-func (h *Hub) deliverToolResult(ctx context.Context, res protocol.WSToolResultPayload) {
-	// Store finite-TTL fallback result in Redis/Memory StateCache (OPS-2).
+func (h *Hub) deliverToolResult(ctx context.Context, userID, instanceID string, res protocol.WSToolResultPayload) {
+	// Store finite-TTL fallback result in Redis/Memory StateCache (OPS-2), strictly scoped to (userID, instanceID, callID).
 	if h.cache != nil && res.CallID != "" {
 		if raw, err := json.Marshal(res); err == nil {
 			cCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = h.cache.SetKV(cCtx, CallResultCacheKey(res.CallID), raw, h.callResultTTL)
+			_ = h.cache.SetKV(cCtx, scopedCallResultCacheKey(userID, instanceID, res.CallID), raw, h.callResultTTL)
 			cancel()
 		}
 	}
 
+	key := scopedCallKey(userID, instanceID, res.CallID)
 	h.mu.RLock()
-	w := h.waiters[res.CallID]
+	w := h.waiters[key]
 	h.mu.RUnlock()
 	if w != nil {
 		select {
@@ -753,7 +775,7 @@ func (h *Hub) deliverToolResult(ctx context.Context, res protocol.WSToolResultPa
 
 	if h.bus != nil && res.CallID != "" {
 		if raw, err := json.Marshal(brokerCallEvent{Kind: "result", Result: &res}); err == nil {
-			_ = h.bus.Publish(ctx, callEventsChannel(res.CallID), raw)
+			_ = h.bus.Publish(ctx, callEventsChannel(userID, instanceID, res.CallID), raw)
 		}
 	}
 }
@@ -826,16 +848,17 @@ func (h *Hub) InvokeTool(
 	h.mu.RUnlock()
 
 	if localCC != nil {
+		waitKey := scopedCallKey(userID, clientInstanceID, req.CallID)
 		w := &localWaiter{
 			ch:         make(chan protocol.WSToolResultPayload, 1),
 			onProgress: onProgress,
 		}
 		h.mu.Lock()
-		h.waiters[req.CallID] = w
+		h.waiters[waitKey] = w
 		h.mu.Unlock()
 		defer func() {
 			h.mu.Lock()
-			delete(h.waiters, req.CallID)
+			delete(h.waiters, waitKey)
 			h.mu.Unlock()
 		}()
 
@@ -891,7 +914,7 @@ func (h *Hub) InvokeTool(
 	}
 
 	// Subscribe to result/progress channel BEFORE publishing command to prevent races.
-	evtSub, err := h.bus.Subscribe(callCtx, callEventsChannel(req.CallID))
+	evtSub, err := h.bus.Subscribe(callCtx, callEventsChannel(userID, clientInstanceID, req.CallID))
 	if err != nil {
 		return protocol.WSToolResultPayload{}, err
 	}
@@ -937,7 +960,7 @@ func (h *Hub) InvokeTool(
 			_ = h.CancelTool(context.Background(), userID, clientInstanceID, req.CallID, req.ApprovalID, cancelReasonFromCtx(ctx, callCtx))
 			// Fallback check: maybe the result landed in StateCache just as timeout fired.
 			if h.cache != nil {
-				if cachedRaw, found, cErr := h.cache.GetKV(context.Background(), CallResultCacheKey(req.CallID)); cErr == nil && found {
+				if cachedRaw, found, cErr := h.cache.GetKV(context.Background(), scopedCallResultCacheKey(userID, clientInstanceID, req.CallID)); cErr == nil && found {
 					var res protocol.WSToolResultPayload
 					if json.Unmarshal(cachedRaw, &res) == nil {
 						return res, nil

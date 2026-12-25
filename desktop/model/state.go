@@ -3719,6 +3719,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				terminal = true
 				run.SetToolStatus("")
 				run.SetStatusText("")
+				run.SetHasServerStatus(false)
 				s.dispatch(func() {
 					if run.ToolStatus != nil {
 						run.ToolStatus.Set("")
@@ -3830,7 +3831,8 @@ func (s *AppState) messageHasPreservedArtifacts(botID, msgID string) bool {
 }
 
 // isGhostEmptyFailedAssistant reports whether msg is a zero-body failed assistant placeholder
-// without approvals, receipt tool traces, or citations that must never be persisted or resurrected.
+// without approvals, questions, UI blocks, todo items, receipt tool traces, or citations
+// that must never be persisted or resurrected.
 func isGhostEmptyFailedAssistant(msg protocol.MessageDTO) bool {
 	if msg.Role != protocol.MessageRoleAssistant || msg.Status != protocol.MessageStatusFailed {
 		return false
@@ -3838,7 +3840,7 @@ func isGhostEmptyFailedAssistant(msg protocol.MessageDTO) bool {
 	if HasVisibleBodyText(msg.Content) {
 		return false
 	}
-	if len(msg.Approvals) > 0 || hasReceiptToolTraces(msg.ToolTraces) || len(msg.Citations) > 0 {
+	if len(msg.Approvals) > 0 || len(msg.Questions) > 0 || len(msg.UIBlocks) > 0 || len(msg.TodoItems) > 0 || hasReceiptToolTraces(msg.ToolTraces) || len(msg.Citations) > 0 {
 		return false
 	}
 	return true

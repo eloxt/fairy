@@ -740,3 +740,105 @@ func TestV24B_SSEUIBlocksTodoAndQuestionsStateTransitions(t *testing.T) {
 		t.Fatalf("expected resumed completed message, got %+v", asst)
 	}
 }
+
+func TestV24B_HardeningURLUserinfoJPEGCapGhostFilterAndLogoutCleanup(t *testing.T) {
+	// 1. ValidateOpenResourceURL rejects userinfo spoofing and dangerous schemes.
+	for _, bad := range []string{
+		"https://trusted.com@evil.com/path",
+		"http://user:pass@evil.com",
+		"vbscript:msgbox(1)",
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"data:text/html,<h1>x</h1>",
+	} {
+		if _, err := clienttools.ValidateOpenResourceURL(bad); err == nil {
+			t.Fatalf("expected ValidateOpenResourceURL to reject %q", bad)
+		}
+	}
+	if _, err := clienttools.ValidateOpenResourceURL("https://docs.eloxt.cn/guide?v=1"); err != nil {
+		t.Fatalf("expected valid https URL accepted, got %v", err)
+	}
+
+	// 2. ResizeImageToJPEG enforces MaxCapturedImageBytes even on large high-entropy noise images.
+	noisy := image.NewRGBA(image.Rect(0, 0, 1200, 4800))
+	var seed uint32 = 0x12345678
+	for y := 0; y < 4800; y++ {
+		for x := 0; x < 1200; x++ {
+			seed = seed*1664525 + 1013904223
+			noisy.SetRGBA(x, y, color.RGBA{
+				R: uint8(seed >> 24),
+				G: uint8(seed >> 16),
+				B: uint8(seed >> 8),
+				A: 255,
+			})
+		}
+	}
+	jpegBytes, err := clienttools.ResizeImageToJPEG(noisy, clienttools.MaxCapturedImageWidth, 95)
+	if err != nil {
+		t.Fatalf("ResizeImageToJPEG high-entropy image failed: %v", err)
+	}
+	if len(jpegBytes) == 0 || len(jpegBytes) > clienttools.MaxCapturedImageBytes {
+		t.Fatalf("expected JPEG size in (0, %d], got %d", clienttools.MaxCapturedImageBytes, len(jpegBytes))
+	}
+
+	// 3. isGhostEmptyFailedAssistant preserves messages with UIBlocks, TodoItems, or Questions.
+	baseFailed := protocol.MessageDTO{
+		ID:     "m-ghost",
+		Role:   protocol.MessageRoleAssistant,
+		Status: protocol.MessageStatusFailed,
+	}
+	if !isGhostEmptyFailedAssistant(baseFailed) {
+		t.Fatalf("expected empty failed assistant message to be detected as ghost")
+	}
+	withBlock := baseFailed
+	withBlock.UIBlocks = []protocol.UIBlockDTO{{BlockID: "b1", Type: protocol.UIBlockTypeChart}}
+	if isGhostEmptyFailedAssistant(withBlock) {
+		t.Fatalf("failed assistant with UIBlocks must NOT be treated as empty ghost")
+	}
+	withTodo := baseFailed
+	withTodo.TodoItems = []protocol.TodoItemDTO{{ID: "t1", Title: "Step 1", Status: protocol.TodoStatusCompleted}}
+	if isGhostEmptyFailedAssistant(withTodo) {
+		t.Fatalf("failed assistant with TodoItems must NOT be treated as empty ghost")
+	}
+	withQ := baseFailed
+	withQ.Questions = []protocol.ToolQuestionDTO{{ID: "q1", Status: protocol.ToolQuestionPending}}
+	if isGhostEmptyFailedAssistant(withQ) {
+		t.Fatalf("failed assistant with Questions must NOT be treated as empty ghost")
+	}
+
+	// 4. Logout clears QuestionBusyIDs, resets LocalTools to defaults, and clears ClientToolsConnected.
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "logout_v24b.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	app := NewAppState(st, NewClient("http://127.0.0.1:1", "", secrets, nil), secrets)
+	app.mu.Lock()
+	app.cachedUserID = "u-logout"
+	app.questionInFlight["q-busy"] = true
+	app.cachedLocalTools = LocalToolsConfig{
+		PermissionMode:     protocol.ClientPermissionAllowAll,
+		AllowScreenCapture: true,
+		AllowClipboard:     true,
+	}
+	app.mu.Unlock()
+	app.QuestionBusyIDs.Set(map[string]bool{"q-busy": true})
+	app.LocalTools.Set(LocalToolsConfig{
+		PermissionMode:     protocol.ClientPermissionAllowAll,
+		AllowScreenCapture: true,
+	})
+	app.ClientToolsConnected.Set(true)
+
+	app.Logout(context.Background(), false)
+
+	if len(app.QuestionBusyIDs.Peek()) != 0 {
+		t.Fatalf("expected QuestionBusyIDs cleared on Logout")
+	}
+	if app.ClientToolsConnected.Peek() {
+		t.Fatalf("expected ClientToolsConnected=false on Logout")
+	}
+	if got := app.LocalTools.Peek(); got.PermissionMode != protocol.ClientPermissionTiered || got.AllowScreenCapture {
+		t.Fatalf("expected LocalTools reset to defaults on Logout, got %+v", got)
+	}
+}

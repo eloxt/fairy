@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -1051,5 +1052,195 @@ func storeScheduleForTest(userID, botID string) store.Schedule {
 		Title:       "每日简报",
 		Instruction: "生成今日工作提醒",
 		Timezone:    "Asia/Shanghai",
+	}
+}
+
+func TestV24B_E2E_ConcurrentDuplicateQuestionAnswerCAS_AndZeroBodyFailedArtifactPreservation(t *testing.T) {
+	// Part 1: 8 concurrent goroutines answer the same pending ask_user_question card -> exactly 1 gets 200 OK, 7 get 409 Conflict.
+	fp := llm.NewFakeProvider()
+	var step atomic.Int32
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if len(req.Tools) == 0 || req.DisableThinking {
+			// Background memory_extract / topic classifier calls — do not consume chat turn steps.
+			return llm.FakeStreamStep{
+				Chunks:     []string{`{"facts":[]}`},
+				Usage:      llm.TokenUsage{InputTokens: 10, OutputTokens: 5},
+				StopReason: "end_turn",
+			}
+		}
+		n := step.Add(1)
+		switch n {
+		case 1:
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:   "q_race_1",
+					Name: "ask_user_question",
+					Arguments: json.RawMessage(`{
+						"questions": [{
+							"id": "q1",
+							"prompt": "选择导出格式",
+							"options": [
+								{"id": "csv", "label": "CSV"},
+								{"id": "pdf", "label": "PDF"}
+							]
+						}]
+					}`),
+				}},
+				Usage:      llm.TokenUsage{InputTokens: 30, OutputTokens: 15},
+				StopReason: "tool_use",
+			}
+		case 2:
+			return llm.FakeStreamStep{
+				Chunks:     []string{"已按 CSV 格式导出完成。"},
+				Usage:      llm.TokenUsage{InputTokens: 40, OutputTokens: 15},
+				StopReason: "end_turn",
+			}
+		case 3:
+			// Turn 2 step 1: emits todo_write and activates lazy ui_chart via tool_search.
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					{
+						ID:   "todo_fail_1",
+						Name: "todo_write",
+						Arguments: json.RawMessage(`{"items":[
+							{"id":"t1","title":"整理季度数据","status":"completed"},
+							{"id":"t2","title":"绘制图表","status":"in_progress"}
+						]}`),
+					},
+					{
+						ID:        "search_chart_fail",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"chart"}`),
+					},
+				},
+				Usage:      llm.TokenUsage{InputTokens: 30, OutputTokens: 15},
+				StopReason: "tool_use",
+			}
+		case 4:
+			// Turn 2 step 2: emits a ui_chart block, then step 3 fails with 0 text!
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:   "chart_fail_1",
+					Name: "ui_chart",
+					Arguments: json.RawMessage(`{
+						"chart_type": "bar",
+						"title": "失败前已生成的图表",
+						"labels": ["Q1", "Q2"],
+						"series": [{"name": "营收", "values": [100, 140], "semantic_tone": "emerald"}]
+					}`),
+				}},
+				Usage:      llm.TokenUsage{InputTokens: 30, OutputTokens: 15},
+				StopReason: "tool_use",
+			}
+		default:
+			return llm.FakeStreamStep{
+				Err: errors.New("upstream llm 502 after chart"),
+			}
+		}
+	}
+
+	env, token, bot := newV24ATestEnv(t, fp, nil, nil, nil)
+	conn := dialV24BClientWS(t, env.server.URL, token, "dev-race", fullClientCaps(protocol.ClientPermissionTiered))
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	resp, raw := doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, map[string]string{
+		protocol.HeaderFairyClientInstanceID: "dev-race",
+	}, protocol.SendMessageRequest{Content: "帮我导出数据"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send turn 1 status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+	events1 := <-openLiveSSE(t, env.server.URL, token, send1.RunID)
+
+	var questionID string
+	for _, ev := range events1 {
+		if ev.Event == protocol.SSEEventQuestionRequired {
+			b, _ := json.Marshal(ev.Data)
+			var p protocol.SSEQuestionRequiredPayload
+			_ = json.Unmarshal(b, &p)
+			questionID = p.QuestionID
+		}
+	}
+	if questionID == "" {
+		t.Fatalf("expected SSE question_required event")
+	}
+
+	const racers = 8
+	var (
+		wg        sync.WaitGroup
+		okCount   atomic.Int32
+		cflCount  atomic.Int32
+		otherCode atomic.Int32
+		resumedID sync.Map
+	)
+	startGate := make(chan struct{})
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			r, b := env.doJSON(t, http.MethodPost, "/v1/questions/"+questionID+"/answer", token, protocol.AnswerToolQuestionRequest{
+				Answers:          []protocol.ToolQuestionAnswerDTO{{QuestionID: "q1", SelectedOptionIDs: []string{"csv"}}},
+				ClientInstanceID: "dev-race",
+			})
+			switch r.StatusCode {
+			case http.StatusOK:
+				okCount.Add(1)
+				dec := decodeEnvelope[protocol.QuestionDecisionResponse](t, b).Data
+				if dec.RunID != "" {
+					resumedID.Store("run_id", dec.RunID)
+				}
+			case http.StatusConflict:
+				cflCount.Add(1)
+			default:
+				otherCode.Add(1)
+			}
+		}(i)
+	}
+	close(startGate)
+	wg.Wait()
+
+	if okCount.Load() != 1 || cflCount.Load() != racers-1 || otherCode.Load() != 0 {
+		t.Fatalf("expected exactly 1x 200 OK and %dx 409 Conflict; got ok=%d conflict=%d other=%d",
+			racers-1, okCount.Load(), cflCount.Load(), otherCode.Load())
+	}
+	runIDVal, ok := resumedID.Load("run_id")
+	if !ok || runIDVal.(string) == "" {
+		t.Fatalf("expected winning answer to return resumed run_id")
+	}
+	<-openLiveSSE(t, env.server.URL, token, runIDVal.(string))
+
+	// Part 2: Zero-body failure AFTER ui_chart MUST preserve the assistant message + its UIBlocks.
+	resp2, raw2 := doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, map[string]string{
+		protocol.HeaderFairyClientInstanceID: "dev-race",
+	}, protocol.SendMessageRequest{Content: "画一张季度图表"})
+	if resp2.StatusCode != http.StatusCreated {
+		t.Fatalf("send turn 2 status=%d body=%s", resp2.StatusCode, string(raw2))
+	}
+	send2 := decodeEnvelope[protocol.SendMessageResponse](t, raw2).Data
+	<-openLiveSSE(t, env.server.URL, token, send2.RunID)
+
+	listResp, listRaw := env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages?limit=20", token, nil)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("list messages status=%d body=%s", listResp.StatusCode, string(listRaw))
+	}
+	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, listRaw).Data.Messages
+	foundChartMsg := false
+	for _, m := range msgs {
+		if m.ID == send2.AssistantMessage.ID {
+			foundChartMsg = true
+			if m.Status != protocol.MessageStatusFailed {
+				t.Fatalf("expected failed status for turn 2 assistant message, got %s", m.Status)
+			}
+			if len(m.UIBlocks) != 1 || m.UIBlocks[0].Title != "失败前已生成的图表" {
+				t.Fatalf("expected UIBlocks preserved on zero-body failure, got %+v", m.UIBlocks)
+			}
+			if len(m.TodoItems) != 2 {
+				t.Fatalf("expected TodoItems preserved on zero-body failure, got %+v", m.TodoItems)
+			}
+		}
+	}
+	if !foundChartMsg {
+		t.Fatalf("expected assistant message owning UIBlocks to be preserved on zero-body failure")
 	}
 }

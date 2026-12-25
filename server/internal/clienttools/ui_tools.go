@@ -846,7 +846,8 @@ func ValidateUIWidgetSpec(in protocol.UIWidgetSpec) (protocol.UIWidgetSpec, stri
 	}
 }
 
-// ValidateHTTPURL strictly allows only http:// and https:// URLs with a non-empty host.
+// ValidateHTTPURL strictly allows only http:// and https:// URLs with a non-empty host
+// and rejects userinfo spoofing (e.g. https://trusted.com@evil.com) and control characters.
 func ValidateHTTPURL(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -861,11 +862,14 @@ func ValidateHTTPURL(raw string) error {
 	if err != nil {
 		return fmt.Errorf("malformed url")
 	}
+	if u.User != nil {
+		return fmt.Errorf("url userinfo is not allowed")
+	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("protocol %q is not allowed (only http/https)", u.Scheme)
 	}
-	if strings.TrimSpace(u.Host) == "" {
+	if strings.TrimSpace(u.Hostname()) == "" {
 		return fmt.Errorf("url host is required")
 	}
 	return nil

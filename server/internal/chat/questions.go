@@ -15,6 +15,7 @@ import (
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/config"
+	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/realtime"
@@ -648,6 +649,11 @@ func (s *Service) executeQuestionResumeRun(
 		startStep = maxSteps
 	}
 
+	segID := cont.Pending.SegmentID
+	if segID == "" && assistantMsg.TopicSegmentID != nil {
+		segID = *assistantMsg.TopicSegmentID
+	}
+
 	resolvedInstanceID, clientOnline, clientPlatform, clientCaps := s.resolveClientPresence(runCtx, bot, clientInstanceID)
 
 	var deferredErrPayload *protocol.SSEErrorPayload
@@ -657,6 +663,7 @@ func (s *Service) executeQuestionResumeRun(
 			UserID:              bot.UserID,
 			BotID:               bot.ID,
 			RunID:               rs.runID,
+			SegmentID:           segID,
 			UserMessageID:       cont.UserMessageID,
 			AssistantMessageID:  assistantMsg.ID,
 			Model:               model,
@@ -669,17 +676,26 @@ func (s *Service) executeQuestionResumeRun(
 			FreezeToolExpansion: true,
 			LegacyEagerTools:    s.legacyEagerTools,
 		},
-		SystemPrefix:        cont.Pending.SystemPrefix,
-		Messages:            resumedMsgs,
-		MaxSteps:            maxSteps,
-		StartStep:           startStep,
-		InitialContent:      cont.Pending.PrefixContent,
-		PendingToolCalls:    cont.Pending.RemainingToolCalls,
-		InitialLoadedTools:  cont.Pending.LoadedTools,
-		InitialUIBlocks:     cont.UIBlocks,
-		InitialTodoItems:    cont.TodoItems,
-		FreezeToolExpansion: true,
-		OverflowManager:     s.overflowMgr,
+		SystemPrefix:            cont.Pending.SystemPrefix,
+		Messages:                resumedMsgs,
+		MaxSteps:                maxSteps,
+		StartStep:               startStep,
+		InitialContent:          cont.Pending.PrefixContent,
+		PendingToolCalls:        cont.Pending.RemainingToolCalls,
+		InitialLoadedTools:      cont.Pending.LoadedTools,
+		InitialUIBlocks:         cont.UIBlocks,
+		InitialTodoItems:        cont.TodoItems,
+		FreezeToolExpansion:     true,
+		OverflowManager:         s.overflowMgr,
+		ContextHardBudgetTokens: chatctx.ComputeHardContextBudget(model.ContextWindow),
+		InitialToolWatermark:    cont.Pending.ToolOutputsClearedThrough,
+		FoldToolOutputs:         s.makeToolOutputFolder(),
+		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
+			if segID != "" && clearedThrough > 0 {
+				wt := clearedThrough
+				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, segID, nil, &wt)
+			}
+		},
 		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
 			_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, blocks)
 		},

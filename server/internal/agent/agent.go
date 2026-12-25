@@ -130,15 +130,17 @@ type PendingApproval struct {
 // PendingQuestion captures the stateless pause/resume snapshot when TurnExecutor
 // encounters ask_user_question requiring structured user clarification.
 type PendingQuestion struct {
-	ToolCall           llm.ToolCall                   `json:"tool_call"`
-	RemainingToolCalls []llm.ToolCall                 `json:"remaining_tool_calls,omitempty"`
-	Questions          []protocol.ToolQuestionItemDTO `json:"questions"`
-	SystemPrefix       string                         `json:"system_prefix"`
-	Messages           []llm.ChatMessage              `json:"messages"`
-	PrefixContent      string                         `json:"prefix_content"`
-	StepsUsed          int                            `json:"steps_used"`
-	MaxSteps           int                            `json:"max_steps"`
-	LoadedTools        []string                       `json:"loaded_tools,omitempty"`
+	ToolCall                  llm.ToolCall                   `json:"tool_call"`
+	RemainingToolCalls        []llm.ToolCall                 `json:"remaining_tool_calls,omitempty"`
+	Questions                 []protocol.ToolQuestionItemDTO `json:"questions"`
+	SystemPrefix              string                         `json:"system_prefix"`
+	Messages                  []llm.ChatMessage              `json:"messages"`
+	PrefixContent             string                         `json:"prefix_content"`
+	StepsUsed                 int                            `json:"steps_used"`
+	MaxSteps                  int                            `json:"max_steps"`
+	LoadedTools               []string                       `json:"loaded_tools,omitempty"`
+	SegmentID                 string                         `json:"segment_id,omitempty"`
+	ToolOutputsClearedThrough int64                          `json:"tool_outputs_cleared_through,omitempty"`
 }
 
 type ToolRegistry struct {
@@ -759,15 +761,17 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				}
 				emitStatus("")
 				return nil, &PendingQuestion{
-					ToolCall:           tc,
-					RemainingToolCalls: remaining,
-					Questions:          res.PendingQuestions,
-					SystemPrefix:       req.SystemPrefix,
-					Messages:           append([]llm.ChatMessage(nil), messages...),
-					PrefixContent:      fullText.String(),
-					StepsUsed:          stepNum,
-					MaxSteps:           maxSteps,
-					LoadedTools:        append([]string(nil), loadedTools...),
+					ToolCall:                  tc,
+					RemainingToolCalls:        remaining,
+					Questions:                 res.PendingQuestions,
+					SystemPrefix:              req.SystemPrefix,
+					Messages:                  append([]llm.ChatMessage(nil), messages...),
+					PrefixContent:             fullText.String(),
+					StepsUsed:                 stepNum,
+					MaxSteps:                  maxSteps,
+					LoadedTools:               append([]string(nil), loadedTools...),
+					SegmentID:                 execCtx.SegmentID,
+					ToolOutputsClearedThrough: currentWatermark,
 				}, false
 			}
 
@@ -930,18 +934,19 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 		if pendingQ != nil {
 			return TurnResult{
-				Content:         fullText.String(),
-				Status:          protocol.MessageStatusAwaitingQuestion,
-				MemoryEvents:    memoryEvents,
-				ToolTraces:      toolTraces,
-				Citations:       citations,
-				UIBlocks:        uiBlocks,
-				TodoItems:       todoItems,
-				LoadedTools:     loadedTools,
-				TotalUsage:      totalUsage,
-				TotalCost:       totalCost,
-				Steps:           stepsRun,
-				PendingQuestion: pendingQ,
+				Content:                   fullText.String(),
+				Status:                    protocol.MessageStatusAwaitingQuestion,
+				MemoryEvents:              memoryEvents,
+				ToolTraces:                toolTraces,
+				Citations:                 citations,
+				UIBlocks:                  uiBlocks,
+				TodoItems:                 todoItems,
+				LoadedTools:               loadedTools,
+				ToolOutputsClearedThrough: currentWatermark,
+				TotalUsage:                totalUsage,
+				TotalCost:                 totalCost,
+				Steps:                     stepsRun,
+				PendingQuestion:           pendingQ,
 			}, nil
 		}
 	}
@@ -1178,18 +1183,19 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 		if pendingQ != nil {
 			return TurnResult{
-				Content:         fullText.String(),
-				Status:          protocol.MessageStatusAwaitingQuestion,
-				MemoryEvents:    memoryEvents,
-				ToolTraces:      toolTraces,
-				Citations:       citations,
-				UIBlocks:        uiBlocks,
-				TodoItems:       todoItems,
-				LoadedTools:     loadedTools,
-				TotalUsage:      totalUsage,
-				TotalCost:       totalCost,
-				Steps:           stepsRun,
-				PendingQuestion: pendingQ,
+				Content:                   fullText.String(),
+				Status:                    protocol.MessageStatusAwaitingQuestion,
+				MemoryEvents:              memoryEvents,
+				ToolTraces:                toolTraces,
+				Citations:                 citations,
+				UIBlocks:                  uiBlocks,
+				TodoItems:                 todoItems,
+				LoadedTools:               loadedTools,
+				ToolOutputsClearedThrough: currentWatermark,
+				TotalUsage:                totalUsage,
+				TotalCost:                 totalCost,
+				Steps:                     stepsRun,
+				PendingQuestion:           pendingQ,
 			}, nil
 		}
 	}
