@@ -141,7 +141,7 @@ func isClientToolEnabledByPresence(toolName string, caps *protocol.ClientCapabil
 	case "file_write", "file_edit":
 		return caps.FileWrite && caps.AuthorizedDirCount > 0
 	case "shell_exec", "shell_output", "shell_kill":
-		return caps.ShellExec
+		return caps.ShellExec && caps.AuthorizedDirCount > 0
 	default:
 		return false
 	}

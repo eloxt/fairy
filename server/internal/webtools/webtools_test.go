@@ -489,3 +489,23 @@ func TestP2_FindHTMLTitleAndFirstElement_DepthGuarded(t *testing.T) {
 		t.Fatalf("expected shallow body text preserved, got %q", md)
 	}
 }
+
+func TestP2_6_ExtractHTMLToMarkdown_ParseErrorOver512DepthFallback(t *testing.T) {
+	depth := 550
+	rawHTML := "<html><body><script>alert('xss')</script><style>.a{color:red}</style>" +
+		strings.Repeat("<div>", depth) +
+		"<p>Recovered &amp; Clean Text</p>" +
+		strings.Repeat("</div>", depth) +
+		"</body></html>"
+
+	_, md := ExtractHTMLToMarkdown([]byte(rawHTML), "https://example.com/over512")
+	if !strings.Contains(md, "Recovered & Clean Text") {
+		t.Fatalf("expected unescaped fallback text preserved, got %q", md)
+	}
+	if !strings.Contains(md, "已降级为纯文本提取") {
+		t.Fatalf("expected fallback notice in output, got %q", md)
+	}
+	if strings.Contains(md, "<div") || strings.Contains(md, "<script") || strings.Contains(md, "alert(") {
+		t.Fatalf("expected raw HTML tags and script blocks stripped on fallback, got %q", md)
+	}
+}

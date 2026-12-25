@@ -332,6 +332,12 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 				ErrorMessage: err.Error(),
 			}
 		}
+		displayReveal := filepath.Base(resolved)
+		if dirs := buildAuthorizedDirs(cfg.AuthorizedDirs); len(dirs) > 0 {
+			if info, rErr := filesecurity.ResolveAndValidateFS(dirs, resolved, filesecurity.ResolveOptions{AllowNonExistent: false}); rErr == nil && info.DisplayPath != "" {
+				displayReveal = info.DisplayPath
+			}
+		}
 		var opErr error
 		var summary string
 		base := filepath.Base(resolved)
@@ -362,7 +368,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ToolName:   "open_resource",
 			OK:         true,
 			Summary:    summary,
-			RevealPath: resolved,
+			RevealPath: displayReveal,
 		}
 
 	case "app":

@@ -352,24 +352,39 @@ func extractPDFTextLocal(ctx context.Context, data []byte, pageStart, pageEnd in
 }
 
 func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd int) (string, int, bool) {
-	matches := rePDFStreamBlock.FindAllSubmatch(data, localPDFMaxStreams+1)
 	streamLimitTruncated := false
-	if len(matches) > localPDFMaxStreams {
-		matches = matches[:localPDFMaxStreams]
-		streamLimitTruncated = true
-	}
-	pageTexts := make([]string, 0, len(matches))
+	pageTexts := make([]string, 0, 16)
 	var totalDecomp int64
+	streamCount := 0
+	pos := 0
 
-	for _, m := range matches {
+	for pos < len(data) {
 		if ctx.Err() != nil {
 			break
 		}
-		if len(m) < 3 {
+		loc := rePDFStreamBlock.FindSubmatchIndex(data[pos:])
+		if loc == nil {
+			break
+		}
+		if streamCount >= localPDFMaxStreams {
+			streamLimitTruncated = true
+			break
+		}
+		streamCount++
+
+		dictStart, dictEnd := pos+loc[2], pos+loc[3]
+		bodyStart, bodyEnd := pos+loc[4], pos+loc[5]
+		nextPos := pos + loc[1]
+		if nextPos <= pos {
+			nextPos = pos + 1
+		}
+		pos = nextPos
+
+		if dictStart < 0 || dictEnd < dictStart || bodyStart < 0 || bodyEnd < bodyStart {
 			continue
 		}
-		dict := m[1]
-		streamBody := m[2]
+		dict := data[dictStart:dictEnd]
+		streamBody := data[bodyStart:bodyEnd]
 
 		raw := streamBody
 		if bytes.Contains(dict, []byte("/FlateDecode")) {
@@ -398,6 +413,10 @@ func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd
 		if extracted != "" {
 			pageTexts = append(pageTexts, extracted)
 		}
+	}
+
+	if ctx.Err() != nil {
+		return "", len(pageTexts), true
 	}
 
 	totalPages := len(pageTexts)

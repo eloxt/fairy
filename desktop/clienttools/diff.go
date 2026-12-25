@@ -3,12 +3,16 @@ package clienttools
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
-	MaxDiffPreviewLines   = 80
-	MaxLocalOutputRunes   = 30000
-	LocalTruncHeadPercent = 30
+	MaxDiffPreviewLines     = 80
+	MaxDiffPreviewLineRunes = 512
+	MaxDiffPreviewBytes     = 32 * 1024
+	MaxLocalOutputRunes     = 30000
+	MaxLocalRawOutputRunes  = 160000
+	LocalTruncHeadPercent   = 30
 )
 
 // UnifiedDiffResult holds structured diff statistics and compact preview text.
@@ -133,16 +137,82 @@ func ComputeUnifiedDiff(relPath, oldText, newText string) UnifiedDiffResult {
 
 	totalLines := len(outLines)
 	previewLines := outLines
+	lineCountTruncated := false
 	if len(previewLines) > MaxDiffPreviewLines {
 		previewLines = previewLines[:MaxDiffPreviewLines]
+		lineCountTruncated = true
 	}
+
+	preview := buildBoundedDiffPreview(previewLines, lineCountTruncated)
 
 	return UnifiedDiffResult{
 		LinesAdded:     added,
 		LinesRemoved:   removed,
 		DiffTotalLines: totalLines,
-		DiffPreview:    strings.Join(previewLines, "\n"),
+		DiffPreview:    preview,
 	}
+}
+
+func truncateDiffPreviewLine(line string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(line) <= maxRunes {
+		return line
+	}
+	runes := []rune(line)
+	if maxRunes <= 1 {
+		return "…"
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+func buildBoundedDiffPreview(lines []string, lineCountTruncated bool) string {
+	const truncNotice = "\n...（变更预览内容较长，已截断）"
+	maxBytes := MaxDiffPreviewBytes
+	var sb strings.Builder
+	byteTruncated := false
+
+	for idx, rawLine := range lines {
+		line := truncateDiffPreviewLine(rawLine, MaxDiffPreviewLineRunes)
+		sepLen := 0
+		if idx > 0 {
+			sepLen = 1
+		}
+		// Reserve space for truncation notice if there are more lines or if this line overflows.
+		reserve := 0
+		if idx < len(lines)-1 || lineCountTruncated {
+			reserve = len(truncNotice)
+		}
+		if sb.Len()+sepLen+len(line)+reserve > maxBytes {
+			// Fit whatever UTF-8 prefix of this line fits if we haven't written anything yet.
+			if sb.Len() == 0 {
+				avail := maxBytes - len(truncNotice)
+				if avail > 0 {
+					sb.WriteString(truncateUTF8BytesDiff(line, avail))
+				}
+			}
+			byteTruncated = true
+			break
+		}
+		if idx > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(line)
+	}
+
+	if byteTruncated && sb.Len()+len(truncNotice) <= maxBytes {
+		sb.WriteString(truncNotice)
+	}
+	return sb.String()
+}
+
+func truncateUTF8BytesDiff(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	b := []byte(s[:maxBytes])
+	for len(b) > 0 && !utf8.Valid(b) {
+		b = b[:len(b)-1]
+	}
+	return string(b)
 }
 
 func splitDiffLines(text string) []string {

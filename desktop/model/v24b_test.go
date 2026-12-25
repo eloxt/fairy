@@ -1060,5 +1060,66 @@ func TestV24C_Round2Alignment_StoppedIgnoresLateProgressAndToggleShellKillsActiv
 		if got := app.ActiveLocalShellCount(); got != 0 {
 			t.Fatalf("P1-2 violation: expected 0 active local shells after disabling AllowShellExec, got %d", got)
 		}
+
+		// 5. Round 2 P0-2: Clearing AuthorizedDirs to empty while AllowShellExec=true flips Caps.ShellExec=false
+		// and immediately terminates active local shells.
+		workDir2 := filepath.Join(t.TempDir(), "Projects")
+		workDir3 := filepath.Join(t.TempDir(), "sub", "Projects")
+		if err := os.MkdirAll(workDir2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(workDir3, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir2, "a.txt"), []byte("a"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir3, "b.txt"), []byte("b"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.UpdateLocalToolsConfig(func(cfg *LocalToolsConfig) {
+			cfg.PermissionMode = protocol.ClientPermissionAllowAll
+			cfg.AllowShellExec = true
+			cfg.AuthorizedDirs = []string{workDir2, workDir3}
+		}); err != nil {
+			t.Fatalf("re-enable shell with 2 dirs: %v", err)
+		}
+		if caps := app.CurrentClientCapabilities(); !caps.ShellExec || caps.AuthorizedDirCount != 2 {
+			t.Fatalf("expected ShellExec=true with 2 dirs, got %+v", caps)
+		}
+		// P1-1: ResolveAuthorizedPathForReveal resolves disambiguated aliases.
+		rA, err := app.ResolveAuthorizedPathForReveal("Projects/a.txt")
+		if err != nil {
+			t.Fatalf("ResolveAuthorizedPathForReveal Projects/a.txt: %v", err)
+		}
+		rB, err := app.ResolveAuthorizedPathForReveal("Projects (2)/b.txt")
+		if err != nil {
+			t.Fatalf("ResolveAuthorizedPathForReveal Projects (2)/b.txt: %v", err)
+		}
+		if rA == rB {
+			t.Fatalf("expected distinct real paths for Projects vs Projects (2), got %q", rA)
+		}
+
+		bgRes2 := exec.Execute(context.Background(), protocol.WSToolInvokePayload{
+			CallID:        "bg-clear-dirs",
+			ApprovalID:    "appr-bg-clear",
+			ApprovalToken: "tok-bg-clear",
+			ToolName:      "shell_exec",
+			Arguments:     argsRaw,
+		}, nil)
+		if !bgRes2.OK || app.ActiveLocalShellCount() != 1 {
+			t.Fatalf("expected 1 active bg shell before clearing dirs, res=%+v count=%d", bgRes2, app.ActiveLocalShellCount())
+		}
+		if err := app.UpdateLocalToolsConfig(func(cfg *LocalToolsConfig) {
+			cfg.AuthorizedDirs = nil
+		}); err != nil {
+			t.Fatalf("clear AuthorizedDirs: %v", err)
+		}
+		if caps := app.CurrentClientCapabilities(); caps.ShellExec || caps.AuthorizedDirCount != 0 {
+			t.Fatalf("P0-2 violation: expected ShellExec=false when AuthorizedDirs is empty, got %+v", caps)
+		}
+		if got := app.ActiveLocalShellCount(); got != 0 {
+			t.Fatalf("P0-2 violation: expected 0 active local shells after clearing AuthorizedDirs, got %d", got)
+		}
 	}
 }

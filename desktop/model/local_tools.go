@@ -144,7 +144,7 @@ func BuildClientCapabilities(cfg LocalToolsConfig, instanceID, platform, appVers
 		OpenResource:         norm.AllowOpenResource,
 		FileRead:             hasDirs,
 		FileWrite:            hasDirs && norm.AllowFileWrite,
-		ShellExec:            norm.AllowShellExec,
+		ShellExec:            hasDirs && norm.AllowShellExec,
 		AuthorizedDirCount:   len(norm.AuthorizedDirs),
 		AuthorizedDirAliases: aliases,
 	}
@@ -231,7 +231,7 @@ func (s *AppState) LoadLocalToolsForUser(userID string) {
 	exec := s.wsExec
 	s.mu.Unlock()
 
-	if !cfg.AllowShellExec && exec != nil {
+	if (!cfg.AllowShellExec || len(cfg.AuthorizedDirs) == 0) && exec != nil {
 		exec.Close()
 	}
 
@@ -254,6 +254,7 @@ func (s *AppState) UpdateLocalToolsConfig(mutate func(*LocalToolsConfig)) error 
 	uid := s.currentUserID()
 	s.mu.Lock()
 	prevAllowShell := s.cachedLocalTools.AllowShellExec
+	prevHadDirs := len(s.cachedLocalTools.AuthorizedDirs) > 0
 	next := s.cachedLocalTools.Clone()
 	mutate(&next)
 	next = NormalizeLocalToolsConfig(next)
@@ -262,7 +263,7 @@ func (s *AppState) UpdateLocalToolsConfig(mutate func(*LocalToolsConfig)) error 
 	exec := s.wsExec
 	s.mu.Unlock()
 
-	if prevAllowShell && !next.AllowShellExec && exec != nil {
+	if ((prevAllowShell && !next.AllowShellExec) || (prevHadDirs && len(next.AuthorizedDirs) == 0)) && exec != nil {
 		exec.Close()
 	}
 

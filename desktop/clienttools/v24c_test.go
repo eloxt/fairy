@@ -971,3 +971,229 @@ func TestV24C_RedTeamSecurityHardening(t *testing.T) {
 		t.Fatalf("expected decompression-bomb PNG rejected before pixel decode, got err=%v", err)
 	}
 }
+
+func TestV24C_Round2RedTeamFixes(t *testing.T) {
+	base := t.TempDir()
+	dir1 := filepath.Join(base, "a", "Projects")
+	dir2 := filepath.Join(base, "b", "Projects")
+	if err := os.MkdirAll(dir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	cfg := ConfigSnapshot{
+		PermissionMode:       protocol.ClientPermissionAllowAll,
+		ConfirmHighRiskShell: true,
+		AuthorizedDirs:       nil, // start empty for P0-2 test
+		AllowFileWrite:       true,
+		AllowShellExec:       true,
+		AllowOpenResource:    true,
+	}
+	exec := NewExecutor(func() ConfigSnapshot {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := cfg
+		cp.AuthorizedDirs = append([]string(nil), cfg.AuthorizedDirs...)
+		return cp
+	}, Dependencies{})
+	defer exec.Close()
+
+	ctx := context.Background()
+
+	// 1. P0-2: Empty AuthorizedDirs MUST reject shell_exec with no_authorized_dirs (no $HOME/TempDir fallback).
+	if runtime.GOOS != "windows" {
+		emptyRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:    "sh-empty-dirs",
+			ToolName:  "shell_exec",
+			Arguments: mustJSON(t, map[string]any{"command": "pwd"}),
+		}, nil)
+		if emptyRes.OK || emptyRes.ErrorCode != "no_authorized_dirs" {
+			t.Fatalf("P0-2: expected shell_exec rejected with no_authorized_dirs when AuthorizedDirs is empty, got %+v", emptyRes)
+		}
+	}
+
+	// Enable two colliding dirs ("Projects" and "Projects (2)") for P1-1 / P1-2 / P2-4 tests.
+	mu.Lock()
+	cfg.AuthorizedDirs = []string{dir1, dir2}
+	mu.Unlock()
+
+	// 2. P1-1 + P2-4: file_write dry_run on absent file returns ExpectedHash="__absent__" and alias-only RevealPath (zero abs path).
+	dryCreate := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "fw-dry-absent",
+		ToolName:  "file_write",
+		Mode:      protocol.WSToolInvokeModeDryRunDiff,
+		Arguments: mustJSON(t, map[string]any{"path": "Projects (2)/new.txt", "content": "line1\n"}),
+	}, nil)
+	if !dryCreate.OK {
+		t.Fatalf("expected dry_run create to succeed, got %+v", dryCreate)
+	}
+	if dryCreate.ExpectedHash != "__absent__" {
+		t.Fatalf("P2-4: expected ExpectedHash=__absent__ for create dry_run, got %q", dryCreate.ExpectedHash)
+	}
+	if dryCreate.RevealPath != "Projects (2)/new.txt" || strings.Contains(dryCreate.RevealPath, base) {
+		t.Fatalf("P1-1: expected alias-relative RevealPath without abs path, got %q", dryCreate.RevealPath)
+	}
+	if _, hasDup := dryCreate.UIMeta["diff_preview"]; hasDup {
+		t.Fatalf("P1-2: WS UIMeta must not duplicate diff_preview alongside DiffPreview")
+	}
+	if rp, _ := dryCreate.UIMeta["reveal_path"].(string); rp != "Projects (2)/new.txt" || strings.Contains(rp, base) {
+		t.Fatalf("P1-1: expected alias-relative uiMeta[reveal_path], got %q", rp)
+	}
+
+	// P2-4 concurrent create conflict: external process creates file before commit -> MUST reject with hash_mismatch!
+	extFile := filepath.Join(dir2, "new.txt")
+	if err := os.WriteFile(extFile, []byte("external-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	conflictRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:       "fw-commit-conflict",
+		ApprovalID:   "appr-conflict",
+		ToolName:     "file_write",
+		Mode:         protocol.WSToolInvokeModeCommit,
+		ExpectedHash: dryCreate.ExpectedHash,
+		Arguments:    mustJSON(t, map[string]any{"path": "Projects (2)/new.txt", "content": "overwriting-content"}),
+	}, nil)
+	if conflictRes.OK || conflictRes.ErrorCode != "hash_mismatch" {
+		t.Fatalf("P2-4: expected concurrent create conflict rejected with hash_mismatch, got %+v", conflictRes)
+	}
+	if gotBytes, _ := os.ReadFile(extFile); string(gotBytes) != "external-content" {
+		t.Fatalf("P2-4: external file must remain untouched, got %q", string(gotBytes))
+	}
+
+	// P1-1: file_edit dry_run & commit also return alias-relative RevealPath and resolve cleanly via ResolveAuthorizedLocalPath.
+	editDry := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "fe-dry",
+		ToolName:  "file_edit",
+		Mode:      protocol.WSToolInvokeModeDryRunDiff,
+		Arguments: mustJSON(t, map[string]any{"path": "Projects (2)/new.txt", "old_text": "external-content", "new_text": "updated-content"}),
+	}, nil)
+	if !editDry.OK || editDry.RevealPath != "Projects (2)/new.txt" || strings.Contains(editDry.RevealPath, base) {
+		t.Fatalf("P1-1: expected alias-relative RevealPath on file_edit dry_run, got %+v", editDry)
+	}
+	if _, hasDup := editDry.UIMeta["diff_preview"]; hasDup {
+		t.Fatalf("P1-2: file_edit WS UIMeta must not duplicate diff_preview")
+	}
+	editCommit := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:       "fe-commit",
+		ApprovalID:   "appr-fe",
+		ToolName:     "file_edit",
+		Mode:         protocol.WSToolInvokeModeCommit,
+		ExpectedHash: editDry.ExpectedHash,
+		Arguments:    mustJSON(t, map[string]any{"path": "Projects (2)/new.txt", "old_text": "external-content", "new_text": "updated-content"}),
+	}, nil)
+	if !editCommit.OK || editCommit.RevealPath != "Projects (2)/new.txt" || strings.Contains(editCommit.RevealPath, base) {
+		t.Fatalf("P1-1: expected alias-relative RevealPath on file_edit commit, got %+v", editCommit)
+	}
+
+	// ResolveAuthorizedLocalPath maps both "Projects/..." and "Projects (2)/..." to distinct real paths.
+	file1 := filepath.Join(dir1, "one.txt")
+	if err := os.WriteFile(file1, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	real1, err := ResolveAuthorizedLocalPath("Projects/one.txt", cfg.AuthorizedDirs)
+	if err != nil {
+		t.Fatalf("ResolveAuthorizedLocalPath Projects/one.txt: %v", err)
+	}
+	real2, err := ResolveAuthorizedLocalPath("Projects (2)/new.txt", cfg.AuthorizedDirs)
+	if err != nil {
+		t.Fatalf("ResolveAuthorizedLocalPath Projects (2)/new.txt: %v", err)
+	}
+	wantReal1, _ := filepath.EvalSymlinks(file1)
+	wantReal2, _ := filepath.EvalSymlinks(extFile)
+	if real1 != wantReal1 || real2 != wantReal2 || real1 == real2 {
+		t.Fatalf("P1-1: disambiguated alias resolution mismatch: got (%q, %q), want (%q, %q)", real1, real2, wantReal1, wantReal2)
+	}
+
+	// 3. P1-2: ComputeUnifiedDiff bounds 2 MiB single-line file to <= 32 KiB total and <= 512 runes per line.
+	hugeLine := strings.Repeat("X", 2<<20)
+	diffRes := ComputeUnifiedDiff("Projects/min.js", "", hugeLine)
+	if len(diffRes.DiffPreview) > MaxDiffPreviewBytes {
+		t.Fatalf("P1-2: DiffPreview exceeded %d bytes: got %d", MaxDiffPreviewBytes, len(diffRes.DiffPreview))
+	}
+	for idx, line := range strings.Split(diffRes.DiffPreview, "\n") {
+		if rc := len([]rune(line)); rc > MaxDiffPreviewLineRunes {
+			t.Fatalf("P1-2: diff preview line %d exceeded %d runes: got %d", idx, MaxDiffPreviewLineRunes, rc)
+		}
+	}
+
+	// Also verify multi-line large diff triggers total byte cap + truncation notice cleanly.
+	var manyLines strings.Builder
+	for i := 0; i < 80; i++ {
+		manyLines.WriteString(strings.Repeat("中", 450))
+		manyLines.WriteByte('\n')
+	}
+	multiDiff := ComputeUnifiedDiff("Projects/wide.txt", "", manyLines.String())
+	if len(multiDiff.DiffPreview) > MaxDiffPreviewBytes {
+		t.Fatalf("P1-2: multi-line DiffPreview exceeded %d bytes: got %d", MaxDiffPreviewBytes, len(multiDiff.DiffPreview))
+	}
+	if !strings.Contains(multiDiff.DiffPreview, "已截断") {
+		t.Fatalf("P1-2: expected truncation notice in byte-capped DiffPreview")
+	}
+
+	// 4. P1-4: shell_exec sanitizes sensitive env vars while preserving PATH and HOME.
+	if runtime.GOOS != "windows" {
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "super-secret-aws-123")
+		t.Setenv("OPENAI_API_KEY", "sk-openai-secret-456")
+		t.Setenv("FAIRY_SECRET_KEY", "fairy-secret-789")
+		t.Setenv("DATABASE_URL", "postgres://user:pass@localhost/db")
+		t.Setenv("MY_CUSTOM_TOKEN", "tok-custom-000")
+		t.Setenv("FAIRY_SAFE_NO_WAIT", "should-be-filtered-by-fairy-prefix")
+		t.Setenv("CUSTOM_HARMLESS_VAR", "keep-me-visible")
+
+		envRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:   "sh-env-sanitize",
+			ToolName: "shell_exec",
+			Arguments: mustJSON(t, map[string]any{
+				"command": `printf 'PATH=%s\nHOME=%s\nKEEP=%s\nAWS=%s\nOPENAI=%s\nFAIRY=%s\nDB=%s\nTOK=%s\n' "$PATH" "$HOME" "$CUSTOM_HARMLESS_VAR" "$AWS_SECRET_ACCESS_KEY" "$OPENAI_API_KEY" "$FAIRY_SECRET_KEY" "$DATABASE_URL" "$MY_CUSTOM_TOKEN"`,
+			}),
+		}, nil)
+		if !envRes.OK {
+			t.Fatalf("P1-4: env check shell_exec failed: %+v", envRes)
+		}
+		for _, leaked := range []string{"super-secret-aws-123", "sk-openai-secret-456", "fairy-secret-789", "postgres://user:pass", "tok-custom-000"} {
+			if strings.Contains(envRes.Content, leaked) {
+				t.Fatalf("P1-4: sensitive env value %q leaked into child shell: %s", leaked, envRes.Content)
+			}
+		}
+		if !strings.Contains(envRes.Content, "KEEP=keep-me-visible") || !strings.Contains(envRes.Content, "PATH=/") {
+			t.Fatalf("P1-4: expected safe PATH/CUSTOM_HARMLESS_VAR preserved, got %q", envRes.Content)
+		}
+	}
+
+	// 5. P2-1: default & max shell timeouts aligned to 60s / 300s.
+	if defaultShellTimeoutSeconds != 60 || maxShellTimeoutSeconds != 300 {
+		t.Fatalf("P2-1: expected shell timeouts 60/300, got %d/%d", defaultShellTimeoutSeconds, maxShellTimeoutSeconds)
+	}
+
+	// 6. P2-2: pathological consecutive ** glob pattern completes in milliseconds (no exponential blowup).
+	globStart := time.Now()
+	if matchDoublestar("a/**/**/**/**/**/**/**/**/**/**/b", "a/c/c/c/c/c/c/c/c/c/c/c/c/c/c/c/d") {
+		t.Fatal("P2-2: expected non-matching glob to return false")
+	}
+	if !matchDoublestar("a/**/**/**/c/**/d", "a/x/y/c/z/w/d") {
+		t.Fatal("P2-2: expected matching collapsed ** glob to return true")
+	}
+	if elapsed := time.Since(globStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("P2-2: matchDoublestar took too long (%v), possible exponential backtracking", elapsed)
+	}
+
+	// 7. P2-5: parsePDFContentStreams stops immediately on canceled context.
+	var fakePDF bytes.Buffer
+	fakePDF.WriteString("%PDF-1.4\n")
+	for i := 0; i < 200; i++ {
+		fakePDF.WriteString("<< /Length 25 >>\nstream\nBT (Hello Page) Tj ET\nendstream\n")
+	}
+	canceledCtx, cancelPDF := context.WithCancel(context.Background())
+	cancelPDF()
+	pdfStart := time.Now()
+	txt, _, trunc := parsePDFContentStreams(canceledCtx, fakePDF.Bytes(), 0, 0)
+	if txt != "" || !trunc {
+		t.Fatalf("P2-5: expected canceled PDF parse to return empty+truncated, got txt=%q trunc=%v", txt, trunc)
+	}
+	if elapsed := time.Since(pdfStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("P2-5: canceled PDF parse took too long: %v", elapsed)
+	}
+}

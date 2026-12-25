@@ -12,7 +12,7 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-const maxCollapsedDiffLines = 10
+const maxCollapsedDiffLines = 8
 
 func cobaltBadgeBgColor() s.Color {
 	return s.LightDark(s.RGBA(37, 99, 235, 0.11), s.RGBA(96, 165, 250, 0.16))

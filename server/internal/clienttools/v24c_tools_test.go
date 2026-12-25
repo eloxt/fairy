@@ -284,6 +284,8 @@ func TestV24C_ShellExecInspect_HardRedLines(t *testing.T) {
 				Platform:             "macos",
 				PermissionMode:       mode,
 				ShellExec:            true,
+				AuthorizedDirCount:   1,
+				AuthorizedDirAliases: []string{"工作区"},
 				ConfirmHighRiskShell: confirmHighRisk,
 			},
 		}
@@ -465,6 +467,8 @@ func TestV24C_ShellSessionOwnershipAndDirectExecRedLine(t *testing.T) {
 		Platform:             "macos",
 		PermissionMode:       protocol.ClientPermissionAllowAll,
 		ShellExec:            true,
+		AuthorizedDirCount:   1,
+		AuthorizedDirAliases: []string{"工作区"},
 		ConfirmHighRiskShell: true,
 	}
 	sendHelloAndReadAck(t, ctx, conn, caps)
@@ -824,6 +828,35 @@ func TestV24C_Round2Alignment_LivePresenceGatingAll8Tools_AndPM6ApprovalID(t *te
 	}
 	if got := wsInvokeCount.Load(); got != 0 {
 		t.Fatalf("P1-2 violation: expected 0 WS dispatches for disabled shell tools, got %d", got)
+	}
+
+	// 3b. Round 2 P0-2: ShellExec=true with AuthorizedDirCount=0 MUST hide & block shell_exec/shell_output/shell_kill with ZERO WS dispatches.
+	noDirsShellOn := allEnabled
+	noDirsShellOn.AuthorizedDirCount = 0
+	noDirsShellOn.AuthorizedDirAliases = nil
+	noDirsShellOn.ShellExec = true
+	pushCaps(noDirsShellOn, func(c protocol.ClientCapabilitiesDTO) bool { return c.ShellExec && c.AuthorizedDirCount == 0 })
+
+	for _, d := range prov.Descriptors(ctx, staleAllOnCtx) {
+		if d.ID == "shell_exec" || d.ID == "shell_output" || d.ID == "shell_kill" {
+			t.Fatalf("P0-2 violation: expected %q hidden when AuthorizedDirCount=0", d.ID)
+		}
+	}
+	for _, name := range []string{"shell_exec", "shell_output", "shell_kill"} {
+		if insp := prov.InspectTool(ctx, staleAllOnCtx, toolCalls[name]); insp.Found {
+			t.Fatalf("P0-2 violation: expected InspectTool(%s) Found=false when AuthorizedDirCount=0", name)
+		}
+		res, err := prov.Execute(ctx, staleAllOnCtx, toolCalls[name])
+		if err != nil || !res.IsError {
+			t.Fatalf("P0-2 violation: expected Execute(%s) rejected when AuthorizedDirCount=0, got res=%+v err=%v", name, res, err)
+		}
+	}
+	shNoDirRes, shNoDirErr := prov.ExecuteApprovedClientTool(ctx, shAppr, toolCalls["shell_exec"].Arguments, nil)
+	if shNoDirErr != nil || !shNoDirRes.IsError {
+		t.Fatalf("P0-2 violation: expected ExecuteApprovedClientTool(shell_exec) rejected when AuthorizedDirCount=0, got res=%+v err=%v", shNoDirRes, shNoDirErr)
+	}
+	if got := wsInvokeCount.Load(); got != 0 {
+		t.Fatalf("P0-2 violation: expected 0 WS dispatches for shell tools when AuthorizedDirCount=0, got %d", got)
 	}
 
 	// 4. P1-1: Re-enable all tools in tiered mode -> PM-6 remember-for-turn forwards ApprovalID for file_write/file_edit,

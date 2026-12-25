@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -210,12 +211,29 @@ var skipHTMLTags = map[string]bool{
 	"head":     true,
 }
 
+var (
+	reFallbackSkipBlocks = regexp.MustCompile(`(?is)<(script|style|noscript)\b[^>]*>.*?</(?:script|style|noscript)>`)
+	reFallbackHTMLTags   = regexp.MustCompile(`(?s)<[^>]*>`)
+)
+
+func fallbackStripHTML(raw []byte) string {
+	s := reFallbackSkipBlocks.ReplaceAllString(string(raw), " ")
+	s = reFallbackHTMLTags.ReplaceAllString(s, " ")
+	s = html.UnescapeString(s)
+	cleaned := normalizeMarkdownWhitespace(s)
+	const notice = "（注：页面 HTML 结构过于复杂，已降级为纯文本提取）"
+	if cleaned == "" {
+		return notice
+	}
+	return cleaned + "\n\n" + notice
+}
+
 // ExtractHTMLToMarkdown parses HTML using golang.org/x/net/html, removes boilerplate/scripts/nav/footer,
 // and converts primary content into clean readable Markdown.
 func ExtractHTMLToMarkdown(raw []byte, pageURL string) (string, string) {
 	doc, err := html.Parse(bytes.NewReader(raw))
 	if err != nil {
-		return "", strings.TrimSpace(string(raw))
+		return "", fallbackStripHTML(raw)
 	}
 
 	baseURL, _ := url.Parse(pageURL)

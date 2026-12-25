@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -21,8 +20,8 @@ import (
 )
 
 const (
-	defaultShellTimeoutSeconds = 30
-	maxShellTimeoutSeconds     = 120
+	defaultShellTimeoutSeconds = 60
+	maxShellTimeoutSeconds     = 300
 	shellRingBufferCapBytes    = 2 << 20 // 2 MiB
 	maxConcurrentBgShells      = 4
 	shellSessionRetention      = 10 * time.Minute
@@ -191,9 +190,10 @@ type ShellSession struct {
 	Background bool
 	StartedAt  time.Time
 
-	cmd  *exec.Cmd
-	buf  *shellRingBuffer
-	done chan struct{}
+	cmd        *exec.Cmd
+	procHandle *platformProcessHandle
+	buf        *shellRingBuffer
+	done       chan struct{}
 
 	mu         sync.Mutex
 	status     string // "running" | "exited" | "stopped" | "timed_out"
@@ -220,7 +220,7 @@ func (s *ShellSession) Stop(reason string) {
 			}
 		}
 		s.mu.Unlock()
-		killPlatformProcessTree(s.cmd, s.done)
+		killPlatformProcessTree(s.cmd, s.procHandle, s.done)
 	})
 }
 
@@ -242,7 +242,9 @@ func (s *ShellSession) markFinished(err error) {
 	cp := code
 	s.exitCode = &cp
 	s.finishedAt = now
+	ph := s.procHandle
 	s.mu.Unlock()
+	ph.Close()
 	close(s.done)
 }
 
@@ -457,11 +459,11 @@ func (m *ShellSessionManager) ActiveCount() int {
 
 func resolveShellCWD(cfg ConfigSnapshot, rawCWD string) (absCWD string, relDisplay string, errCode string, errMsg string) {
 	dirs := buildAuthorizedDirs(cfg.AuthorizedDirs)
+	if len(dirs) == 0 {
+		return "", "", "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法执行本机命令。"
+	}
 	trimmed := strings.TrimSpace(rawCWD)
 	if trimmed != "" {
-		if len(dirs) == 0 {
-			return "", "", "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法指定工作目录执行命令。"
-		}
 		res, err := filesecurity.ResolveAndValidateFS(dirs, trimmed, filesecurity.ResolveOptions{
 			RequireDir: true,
 		})
@@ -481,18 +483,81 @@ func resolveShellCWD(cfg ConfigSnapshot, rawCWD string) (absCWD string, relDispl
 			return res.RealPath, res.DisplayPath, "", ""
 		}
 	}
-	if len(dirs) > 0 {
-		return "", "", "directory_required", "已配置的授权文件夹均不可访问，无法确定命令工作目录。"
-	}
+	return "", "", "directory_required", "已配置的授权文件夹均不可访问，无法确定命令工作目录。"
+}
 
-	// If no authorized dirs are configured, fall back safely to user home or temp dir.
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		if realHome, rErr := filepath.EvalSymlinks(home); rErr == nil {
-			return realHome, "~", "", ""
-		}
-		return filepath.Clean(home), "~", "", ""
+var shellEnvBlockedPrefixes = []string{
+	"AWS_",
+	"OPENAI_",
+	"ANTHROPIC_",
+	"GEMINI_",
+	"GOOGLE_",
+	"AZURE_",
+	"GITHUB_",
+	"GITLAB_",
+	"SLACK_",
+	"STRIPE_",
+	"FAIRY_",
+	"VALKEY_",
+	"DYLD_",
+	"LD_",
+}
+
+var shellEnvBlockedExact = map[string]struct{}{
+	"DATABASE_URL": {},
+	"REDIS_URL":    {},
+}
+
+var shellEnvBlockedSubstrings = []string{
+	"_KEY",
+	"_TOKEN",
+	"_SECRET",
+	"_PASSWORD",
+	"_PASSWD",
+	"_CREDENTIAL",
+	"_PRIVATE",
+	"APIKEY",
+	"AUTH_TOKEN",
+	"SESSION_SECRET",
+}
+
+func isSensitiveShellEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return true
 	}
-	return os.TempDir(), ".", "", ""
+	if _, exact := shellEnvBlockedExact[upper]; exact {
+		return true
+	}
+	for _, prefix := range shellEnvBlockedPrefixes {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	for _, sub := range shellEnvBlockedSubstrings {
+		if strings.Contains(upper, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeShellEnv removes sensitive credential, token, secret, database, and dynamic-loader
+// environment variables before spawning child shell processes while keeping safe runtime vars (PATH, HOME, LANG, etc.).
+func sanitizeShellEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		idx := strings.IndexByte(entry, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := entry[:idx]
+		if isSensitiveShellEnvKey(key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func (e *Executor) execShellExec(
@@ -549,7 +614,7 @@ func (e *Executor) execShellExec(
 		return failResult(req, "shell_unavailable", err.Error())
 	}
 	cmd.Dir = absCWD
-	cmd.Env = os.Environ()
+	cmd.Env = sanitizeShellEnv(os.Environ())
 
 	ring := newShellRingBuffer(shellRingBufferCapBytes)
 	cmd.Stdout = ring
@@ -580,6 +645,7 @@ func (e *Executor) execShellExec(
 	if err := cmd.Start(); err != nil {
 		return failResult(req, "exec_start_failed", fmt.Sprintf("无法启动命令进程：%v", err))
 	}
+	sess.procHandle = attachPlatformProcessHandle(cmd)
 
 	// Reap child process in dedicated goroutine.
 	go func() {
@@ -681,7 +747,7 @@ WaitLoop:
 
 	status, exitCode, durMs, _ := sess.snapshotState()
 	rawOut := ring.SnapshotString()
-	truncatedContent, contentTruncated := TruncateUTF83070(rawOut, MaxLocalOutputRunes)
+	truncatedContent, contentTruncated := TruncateUTF83070(rawOut, MaxLocalRawOutputRunes)
 	outputPreview, previewTruncated := TruncateUTF83070(rawOut, shellOutputPreviewMaxRunes)
 	anyTruncated := contentTruncated || previewTruncated
 

@@ -74,10 +74,15 @@ var blockedExactFiles = map[string]struct{}{
 	"master.key":       {},
 	".htpasswd":        {},
 	"htpasswd":         {},
-	"fairy.db":         {},
-	"fairy.db-wal":     {},
-	"fairy.db-shm":     {},
-	"authorized_keys":  {},
+	"fairy.db":               {},
+	"fairy.db-wal":           {},
+	"fairy.db-shm":           {},
+	"fairy.db-journal":       {},
+	"fairy_cache.db":         {},
+	"fairy_cache.db-wal":     {},
+	"fairy_cache.db-shm":     {},
+	"fairy_cache.db-journal": {},
+	"authorized_keys":        {},
 }
 
 var allowedEnvTemplates = map[string]struct{}{
@@ -151,14 +156,40 @@ func HasRelativeParentEscape(raw string) bool {
 	return cleaned == ".." || strings.HasPrefix(cleaned, "../")
 }
 
+var blockedSystemPathPrefixes = []string{
+	"/etc",
+	"/private/etc",
+	"/system",
+	"/proc",
+	"/sys",
+	"/var/root",
+	"/private/var/root",
+	"/var/db",
+	"/private/var/db",
+	"c:/windows",
+	"c:/programdata",
+}
+
 // CheckSensitivePath checks whether rawPath touches any blacklisted sensitive credential
 // directory or file (e.g., .env, ~/.ssh, ~/.aws, ~/.kube, ~/.gnupg, *id_rsa*, *id_ed25519*,
-// *.pem, *.key, keychain, credentials.json, fairy.db).
+// *.pem, *.key, keychain, credentials.json, fairy.db, fairy_cache.db, or sensitive system dirs).
 // Safe template files (.env.example, .env.sample, .env.template, .env.dist, .env.schema) are permitted.
 func CheckSensitivePath(rawPath string) (blocked bool, reason string) {
 	norm := NormalizeSlash(rawPath)
 	if norm == "" {
 		return false, ""
+	}
+	// Block sensitive OS/system root directories while keeping /tmp, /private/tmp, /var/folders, /private/var/folders usable.
+	if drive, cleaned, isAbs := cleanPurePath(norm); isAbs {
+		cmp := strings.ToLower(cleaned)
+		if drive != "" {
+			cmp = drive + cmp
+		}
+		for _, prefix := range blockedSystemPathPrefixes {
+			if cmp == prefix || strings.HasPrefix(cmp, prefix+"/") {
+				return true, fmt.Sprintf("system sensitive directory %q is blocked", prefix)
+			}
+		}
 	}
 	// Strip leading tilde home notation like ~/.ssh/id_rsa -> .ssh/id_rsa for segment matching.
 	norm = strings.TrimPrefix(norm, "~/")

@@ -271,7 +271,7 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 		)
 	}
 
-	if caps.ShellExec {
+	if caps.ShellExec && caps.AuthorizedDirCount > 0 {
 		out = append(out,
 			agent.ToolDescriptor{
 				ID:             "shell_exec",
@@ -461,13 +461,13 @@ func (p *ClientToolProvider) inspectV24CTool(ctx context.Context, execCtx agent.
 		return p.inspectFileMutation(ctx, execCtx, caps, call, allowAll), true
 
 	case "shell_exec":
-		if !caps.ShellExec {
+		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
 			return agent.ToolCallInspection{}, false
 		}
 		return p.inspectShellExec(execCtx, caps, call, allowAll), true
 
 	case "shell_output":
-		if !caps.ShellExec {
+		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
 			return agent.ToolCallInspection{}, false
 		}
 		return agent.ToolCallInspection{
@@ -484,7 +484,7 @@ func (p *ClientToolProvider) inspectV24CTool(ctx context.Context, execCtx agent.
 		}, true
 
 	case "shell_kill":
-		if !caps.ShellExec {
+		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
 			return agent.ToolCallInspection{}, false
 		}
 		return agent.ToolCallInspection{
@@ -975,8 +975,8 @@ func (p *ClientToolProvider) executeV24CTool(
 		return res, err, true
 
 	case "shell_exec":
-		if !caps.ShellExec {
-			return agent.ToolExecutionResult{Content: "客户端未开启「允许执行本机命令」能力，已拦截本次命令执行。", IsError: true}, nil, true
+		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
+			return agent.ToolExecutionResult{Content: "客户端未开启「允许执行本机命令」能力或未配置授权目录，已拦截本次命令执行。", IsError: true}, nil, true
 		}
 		// Hard Red Lines #2 & #3 (server-side defense-in-depth):
 		// Direct unapproved execution is strictly forbidden in tiered mode and for high-risk commands when ConfirmHighRiskShell=true.
@@ -992,15 +992,15 @@ func (p *ClientToolProvider) executeV24CTool(
 		return res, err, true
 
 	case "shell_output":
-		if !caps.ShellExec {
-			return agent.ToolExecutionResult{Content: "客户端未开启「允许执行本机命令」能力。", IsError: true}, nil, true
+		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
+			return agent.ToolExecutionResult{Content: "客户端未开启「允许执行本机命令」能力或未配置授权目录。", IsError: true}, nil, true
 		}
 		res, err := p.execShellOutput(ctx, execCtx, call)
 		return res, err, true
 
 	case "shell_kill":
-		if !caps.ShellExec {
-			return agent.ToolExecutionResult{Content: "客户端未开启「允许执行本机命令」能力。", IsError: true}, nil, true
+		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
+			return agent.ToolExecutionResult{Content: "客户端未开启「允许执行本机命令」能力或未配置授权目录。", IsError: true}, nil, true
 		}
 		res, err := p.execShellKill(ctx, execCtx, call)
 		return res, err, true

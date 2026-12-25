@@ -412,13 +412,9 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 		)
 	}
 
-	// Detach post-claim execution & persistence from the inbound HTTP request context so a client
-	// disconnect cannot interrupt external tool execution or leave the approval stuck in executing.
-	broadcastCtx, cancelBroadcast := context.WithTimeout(context.Background(), 10*time.Second)
-	s.broadcastApprovalUpdated(broadcastCtx, claimedRow)
-	cancelBroadcast()
-
-	// Decrypt raw arguments and execute external or client write WITHOUT acquiring or waiting on Bot single-flight lock (PM Rule a).
+	// Decrypt raw arguments BEFORE broadcasting executing so we can register the in-flight stop
+	// handle first and eliminate the race window where StopToolApproval fires right after
+	// executing is broadcast but before activeApprovals[id] is registered.
 	rawArgsPlain, decErr := config.DecryptSecret(s.secretKey, claimedRow.ArgumentsEnc)
 	var (
 		llmOutput     string
@@ -429,6 +425,45 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 		execDurMs     int64
 	)
 	isClientApproval := claimedRow.ExecutionTarget == "client" || strings.HasPrefix(claimedRow.SourceKey, "client:")
+
+	var (
+		clientToolCtx context.Context
+		clientCancel  context.CancelFunc
+		inflight      *inFlightApproval
+	)
+	if decErr == nil && isClientApproval && s.clientApprovedExec != nil {
+		clientTimeout := computeApprovedClientToolTimeout(claimedRow.ToolName, rawArgsPlain)
+		clientToolCtx, clientCancel = context.WithTimeout(context.Background(), clientTimeout)
+		callID := strings.TrimSpace(claimedRow.ToolCallID)
+		if callID == "" {
+			callID = "appr_" + claimedRow.OperationID
+		}
+		inflight = &inFlightApproval{
+			cancel:           clientCancel,
+			userID:           userID,
+			clientInstanceID: claimedRow.ClientInstanceID,
+			callID:           callID,
+		}
+		s.activeApprovalsMu.Lock()
+		s.activeApprovals[claimedRow.ID] = inflight
+		s.activeApprovalsMu.Unlock()
+		defer func() {
+			s.activeApprovalsMu.Lock()
+			if s.activeApprovals[claimedRow.ID] == inflight {
+				delete(s.activeApprovals, claimedRow.ID)
+			}
+			s.activeApprovalsMu.Unlock()
+			clientCancel()
+		}()
+	}
+
+	// Detach post-claim execution & persistence from the inbound HTTP request context so a client
+	// disconnect cannot interrupt external tool execution or leave the approval stuck in executing.
+	broadcastCtx, cancelBroadcast := context.WithTimeout(context.Background(), 10*time.Second)
+	s.broadcastApprovalUpdated(broadcastCtx, claimedRow)
+	cancelBroadcast()
+
+	// Execute external or client write WITHOUT acquiring or waiting on Bot single-flight lock (PM Rule a).
 	execStart := time.Now()
 	if decErr != nil {
 		execIsErr = true
@@ -439,23 +474,13 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 			execIsErr = true
 			execErr = errors.New("client tools executor is not configured")
 			llmOutput = execErr.Error()
+		} else if inflight != nil && (inflight.stopped.Load() || clientToolCtx.Err() != nil) {
+			// Stopped right after executing was broadcast; skip WS dispatch completely.
+			execIsErr = true
+			execErr = context.Canceled
+			llmOutput = "已手动停止命令执行。"
+			resultSummary = "已手动停止"
 		} else {
-			clientTimeout := computeApprovedClientToolTimeout(claimedRow.ToolName, rawArgsPlain)
-			toolCtx, cancel := context.WithTimeout(context.Background(), clientTimeout)
-			callID := strings.TrimSpace(claimedRow.ToolCallID)
-			if callID == "" {
-				callID = "appr_" + claimedRow.OperationID
-			}
-			inflight := &inFlightApproval{
-				cancel:           cancel,
-				userID:           userID,
-				clientInstanceID: claimedRow.ClientInstanceID,
-				callID:           callID,
-			}
-			s.activeApprovalsMu.Lock()
-			s.activeApprovals[claimedRow.ID] = inflight
-			s.activeApprovalsMu.Unlock()
-
 			onProgress := func(p protocol.WSToolProgressPayload) {
 				if inflight.stopped.Load() {
 					return
@@ -463,16 +488,18 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 				s.publishApprovalProgress(claimedRow, p)
 			}
 			res, cErr := s.clientApprovedExec.ExecuteApprovedClientTool(
-				toolCtx,
+				clientToolCtx,
 				claimedRow,
 				json.RawMessage(rawArgsPlain),
 				onProgress,
 			)
 
 			s.activeApprovalsMu.Lock()
-			delete(s.activeApprovals, claimedRow.ID)
+			if s.activeApprovals[claimedRow.ID] == inflight {
+				delete(s.activeApprovals, claimedRow.ID)
+			}
 			s.activeApprovalsMu.Unlock()
-			cancel()
+			clientCancel()
 
 			clientRes = &res
 			llmOutput = res.Content

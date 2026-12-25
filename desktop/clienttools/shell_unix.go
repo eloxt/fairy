@@ -73,9 +73,15 @@ func resolveUnixShell(pref string) (path string, name string) {
 	}
 }
 
+type platformProcessHandle struct{}
+
+func attachPlatformProcessHandle(_ *exec.Cmd) *platformProcessHandle { return nil }
+
+func (h *platformProcessHandle) Close() {}
+
 // killPlatformProcessTree terminates the entire Unix process group (-pgid) spawned
 // with Setpgid: true, sending SIGTERM first and escalating to SIGKILL after a short grace period.
-func killPlatformProcessTree(cmd *exec.Cmd, done <-chan struct{}) {
+func killPlatformProcessTree(cmd *exec.Cmd, _ *platformProcessHandle, done <-chan struct{}) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}

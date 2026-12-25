@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -2407,9 +2408,11 @@ func TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E(t *testing.T) {
 		sawGrepOK       bool
 		sawReadOK       bool
 		sawEnvBlocked   bool
-		turn1Step       atomic.Int32
-		turn2Edit2Fired atomic.Bool
+		turn1Step            atomic.Int32
+		turn2Edit2Fired      atomic.Bool
+		turn3bOverflowReadOK atomic.Bool
 	)
+	reOverflowRef := regexp.MustCompile(`ref_id=([a-zA-Z0-9_-]+)`)
 
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		if req.DisableThinking && len(req.Tools) == 0 {
@@ -2591,6 +2594,69 @@ func TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E(t *testing.T) {
 			}
 		}
 
+		// Turn 3b (P2-6): Real desktop shell_exec >30K output reaches server 30/70 truncation + overflow store + read_tool_overflow
+		if strings.Contains(lastUser, "输出超长命令结果并回读溢出") {
+			sawSearch3b := false
+			var overflowRefID string
+			sawOverflowRead := false
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil {
+					if m.ToolResult.CallID == "v24c_search_3b" {
+						sawSearch3b = true
+					}
+					if m.ToolResult.CallID == "v24c_shell_big" {
+						if match := reOverflowRef.FindStringSubmatch(m.ToolResult.Content); len(match) == 2 {
+							overflowRefID = match[1]
+						}
+					}
+					if m.ToolResult.CallID == "v24c_read_ovf" {
+						sawOverflowRead = true
+						if strings.Contains(m.ToolResult.Content, "MID_OVERFLOW_MARKER_999") {
+							turn3bOverflowReadOK.Store(true)
+						}
+					}
+				}
+			}
+			if sawOverflowRead {
+				return llm.FakeStreamStep{
+					Chunks:     []string{"已从溢出存储读回中间标记 MID_OVERFLOW_MARKER_999。"},
+					Usage:      u,
+					StopReason: "end_turn",
+				}
+			}
+			if overflowRefID != "" {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_read_ovf",
+						Name:      "read_tool_overflow",
+						Arguments: json.RawMessage(`{"ref_id":"` + overflowRefID + `","offset":19500,"limit":1500}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			if !sawSearch3b {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_search_3b",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"shell_exec 执行本机命令"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "v24c_shell_big",
+					Name:      "shell_exec",
+					Arguments: json.RawMessage(`{"command":"printf 'HEAD_OVERFLOW_E2E\\n'; awk 'BEGIN{for(i=0;i<2000;i++) printf \"0123456789\"}'; printf 'MID_OVERFLOW_MARKER_999'; awk 'BEGIN{for(i=0;i<2000;i++) printf \"abcdefghij\"}'; printf '\\nTAIL_OVERFLOW_E2E\\n'","cwd":"MyProjV24C"}`),
+				}},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		}
+
 		return llm.FakeStreamStep{
 			Chunks:     []string{"OK"},
 			Usage:      u,
@@ -2700,6 +2766,9 @@ func TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E(t *testing.T) {
 	if editCard == nil {
 		t.Fatalf("expected pending file_edit Diff approval card")
 	}
+	if editCard.RevealPath != "MyProjV24C/docs/notes.md" || strings.Contains(editCard.RevealPath, filepath.Dir(workRoot)) {
+		t.Fatalf("P1-1: expected alias-relative RevealPath without abs path, got %q", editCard.RevealPath)
+	}
 	if !strings.Contains(editCard.DiffPreview, "-status: draft") || !strings.Contains(editCard.DiffPreview, "+status: published") {
 		t.Fatalf("expected real dry_run_diff preview on approval card, got %q", editCard.DiffPreview)
 	}
@@ -2804,6 +2873,35 @@ func TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E(t *testing.T) {
 	})
 	if _, resurrected := owner.ApprovalProgressFor(shellCard.ID); resurrected {
 		t.Fatalf("P2-4 violation: late ApprovalProgress resurrected progress for stopped approval %s", shellCard.ID)
+	}
+
+	// --- Turn 3b (P2-6): Real desktop shell_exec emitting >30K runes reaches server 30/70 truncation & overflow store ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "输出超长命令结果并回读溢出", nil); err != nil {
+		t.Fatalf("SendMessage turn 3b: %v", err)
+	}
+	waitRunIdle("V2.4-C big shell pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot refresh after big shell pause: %v", err)
+	}
+	var bigShellCard *protocol.ToolApprovalDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Approvals {
+			if m.Approvals[i].ToolName == "shell_exec" && m.Approvals[i].Status == protocol.ToolApprovalPending {
+				cp := m.Approvals[i]
+				bigShellCard = &cp
+			}
+		}
+	}
+	if bigShellCard == nil {
+		t.Fatalf("expected pending approval card for real desktop big shell_exec")
+	}
+	bigResp, err := owner.ApproveToolApproval(ctx, *bigShellCard)
+	if err != nil || bigResp.Approval.Status != protocol.ToolApprovalSucceeded {
+		t.Fatalf("approve real big shell_exec failed: resp=%+v err=%v", bigResp, err)
+	}
+	waitRunIdle("V2.4-C big shell overflow resume")
+	if !turn3bOverflowReadOK.Load() {
+		t.Fatalf("P2-6: expected real desktop >30K shell output to reach server overflow store and be readable via read_tool_overflow")
 	}
 
 	// --- Turn 4: Logout immediately disconnects WS ---

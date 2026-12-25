@@ -699,7 +699,7 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 		if text == "" {
 			text = "(该 PDF 未提取到可选中文本，可能是纯扫描件或受加密保护)"
 		}
-		out, trunc2 := TruncateUTF83070(text, MaxLocalOutputRunes)
+		out, trunc2 := TruncateUTF83070(text, MaxLocalRawOutputRunes)
 		return protocol.WSToolResultPayload{
 			CallID:          req.CallID,
 			ToolName:        "file_read",
@@ -720,7 +720,7 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 		if text == "" {
 			text = "(Word 文档内容为空)"
 		}
-		out, trunc2 := TruncateUTF83070(text, MaxLocalOutputRunes)
+		out, trunc2 := TruncateUTF83070(text, MaxLocalRawOutputRunes)
 		return protocol.WSToolResultPayload{
 			CallID:          req.CallID,
 			ToolName:        "file_read",
@@ -798,7 +798,7 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 		fmt.Fprintf(&sb, "...（后续还有 %d 行，可传 offset=%d 继续读取）\n", totalLines-endIdx, endIdx+1)
 	}
 
-	out, trunc := TruncateUTF83070(strings.TrimRight(sb.String(), "\n"), MaxLocalOutputRunes)
+	out, trunc := TruncateUTF83070(strings.TrimRight(sb.String(), "\n"), MaxLocalRawOutputRunes)
 	return protocol.WSToolResultPayload{
 		CallID:          req.CallID,
 		ToolName:        "file_read",
@@ -863,11 +863,13 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		expectedHash = strings.TrimSpace(args.ExpectedHash)
 	}
 
+	const absentFileHashSentinel = "__absent__"
+
 	var (
 		opKind          = "create"
 		existingContent string
 		existingMode    os.FileMode = 0o644
-		actualHash      string
+		actualHash                  = absentFileHashSentinel
 	)
 
 	if st, statErr := os.Lstat(resolved.RealPath); statErr == nil {
@@ -913,9 +915,8 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		"lines_added":      diff.LinesAdded,
 		"lines_removed":    diff.LinesRemoved,
 		"diff_total_lines": diff.DiffTotalLines,
-		"diff_preview":     diff.DiffPreview,
 		"expected_hash":    actualHash,
-		"reveal_path":      resolved.RealPath,
+		"reveal_path":      resolved.DisplayPath,
 	}
 
 	if req.Mode == protocol.WSToolInvokeModeDryRunDiff {
@@ -931,7 +932,7 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 			DiffTotalLines: diff.DiffTotalLines,
 			DiffPreview:    diff.DiffPreview,
 			ExpectedHash:   actualHash,
-			RevealPath:     resolved.RealPath,
+			RevealPath:     resolved.DisplayPath,
 			UIMeta:         uiMeta,
 			Summary:        fmt.Sprintf("预检通过：%s（+%d / -%d 行）", resolved.DisplayPath, diff.LinesAdded, diff.LinesRemoved),
 		}
@@ -956,6 +957,8 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		verb = "覆写"
 	}
 	summary := fmt.Sprintf("已%s %s", verb, reResolved.DisplayPath)
+	uiMeta["target_rel_path"] = reResolved.DisplayPath
+	uiMeta["reveal_path"] = reResolved.DisplayPath
 	return protocol.WSToolResultPayload{
 		CallID:         req.CallID,
 		ApprovalID:     req.ApprovalID,
@@ -967,7 +970,7 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		LinesRemoved:   diff.LinesRemoved,
 		DiffTotalLines: diff.DiffTotalLines,
 		DiffPreview:    diff.DiffPreview,
-		RevealPath:     reResolved.RealPath,
+		RevealPath:     reResolved.DisplayPath,
 		UIMeta:         uiMeta,
 		Summary:        summary,
 	}
@@ -1073,9 +1076,8 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		"lines_added":      diff.LinesAdded,
 		"lines_removed":    diff.LinesRemoved,
 		"diff_total_lines": diff.DiffTotalLines,
-		"diff_preview":     diff.DiffPreview,
 		"expected_hash":    actualHash,
-		"reveal_path":      resolved.RealPath,
+		"reveal_path":      resolved.DisplayPath,
 	}
 
 	if req.Mode == protocol.WSToolInvokeModeDryRunDiff {
@@ -1091,7 +1093,7 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 			DiffTotalLines: diff.DiffTotalLines,
 			DiffPreview:    diff.DiffPreview,
 			ExpectedHash:   actualHash,
-			RevealPath:     resolved.RealPath,
+			RevealPath:     resolved.DisplayPath,
 			UIMeta:         uiMeta,
 			Summary:        fmt.Sprintf("预检通过：%s（+%d / -%d 行）", resolved.DisplayPath, diff.LinesAdded, diff.LinesRemoved),
 		}
@@ -1111,6 +1113,8 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		return fileErrResult(req, code, msg)
 	}
 
+	uiMeta["target_rel_path"] = reResolved.DisplayPath
+	uiMeta["reveal_path"] = reResolved.DisplayPath
 	return protocol.WSToolResultPayload{
 		CallID:         req.CallID,
 		ApprovalID:     req.ApprovalID,
@@ -1122,7 +1126,7 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		LinesRemoved:   diff.LinesRemoved,
 		DiffTotalLines: diff.DiffTotalLines,
 		DiffPreview:    diff.DiffPreview,
-		RevealPath:     reResolved.RealPath,
+		RevealPath:     reResolved.DisplayPath,
 		UIMeta:         uiMeta,
 		Summary:        fmt.Sprintf("已修改 %s", reResolved.DisplayPath),
 	}
@@ -1308,30 +1312,49 @@ func matchGlobPattern(pattern, relSlash, displayPath string) bool {
 }
 
 func matchDoublestar(pattern, target string) bool {
-	patSegs := strings.Split(strings.Trim(pattern, "/"), "/")
+	rawPat := strings.Split(strings.Trim(pattern, "/"), "/")
+	patSegs := make([]string, 0, len(rawPat))
+	for _, seg := range rawPat {
+		if seg == "**" && len(patSegs) > 0 && patSegs[len(patSegs)-1] == "**" {
+			continue
+		}
+		patSegs = append(patSegs, seg)
+	}
 	tgtSegs := strings.Split(strings.Trim(target, "/"), "/")
-	return matchSegs(patSegs, tgtSegs)
+	return matchSegsDP(patSegs, tgtSegs)
 }
 
-func matchSegs(pat, tgt []string) bool {
-	if len(pat) == 0 {
-		return len(tgt) == 0
-	}
-	if pat[0] == "**" {
-		// "**" matches 0 or more path segments.
-		for i := 0; i <= len(tgt); i++ {
-			if matchSegs(pat[1:], tgt[i:]) {
-				return true
+func matchSegsDP(pat, tgt []string) bool {
+	pLen := len(pat)
+	tLen := len(tgt)
+	// dp[j] tracks whether pat[:i] matches tgt[:j].
+	prev := make([]bool, tLen+1)
+	curr := make([]bool, tLen+1)
+	prev[0] = true
+
+	for i := 1; i <= pLen; i++ {
+		for j := range curr {
+			curr[j] = false
+		}
+		p := pat[i-1]
+		if p == "**" {
+			matched := false
+			for j := 0; j <= tLen; j++ {
+				if prev[j] {
+					matched = true
+				}
+				curr[j] = matched
+			}
+		} else {
+			for j := 1; j <= tLen; j++ {
+				if prev[j-1] {
+					if ok, err := path.Match(p, tgt[j-1]); err == nil && ok {
+						curr[j] = true
+					}
+				}
 			}
 		}
-		return false
+		prev, curr = curr, prev
 	}
-	if len(tgt) == 0 {
-		return false
-	}
-	ok, err := path.Match(pat[0], tgt[0])
-	if err != nil || !ok {
-		return false
-	}
-	return matchSegs(pat[1:], tgt[1:])
+	return prev[tLen]
 }

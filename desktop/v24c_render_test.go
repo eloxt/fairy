@@ -156,14 +156,14 @@ func TestHeadlessV24C_FileDiffCardExpandRevealAndReceipts(t *testing.T) {
 	}, 900, 1200)
 	tt.Advance(60 * time.Millisecond)
 
-	// 1. File diff card renders header pills, path, stats, L2 remember checkbox, and collapsed 10-line preview.
+	// 1. File diff card renders header pills, path, stats, L2 remember checkbox, and collapsed 8-line preview.
 	for _, want := range []string{
 		"编辑本地文件",
 		"修改",
 		"notes/plan.md",
 		"+13",
 		"-1 行",
-		"+added-diff-line-07",
+		"+added-diff-line-05",
 		fmt.Sprintf("展开完整变更（共 %d 行）", len(diffLines)),
 		"本轮同类不再询问",
 		"新建本地文件",
@@ -176,8 +176,8 @@ func TestHeadlessV24C_FileDiffCardExpandRevealAndReceipts(t *testing.T) {
 			t.Fatalf("expected text %q in File Diff card / receipts, texts=%v", want, tt.Texts())
 		}
 	}
-	if tt.HasText("+added-diff-line-13") {
-		t.Fatalf("diff line 13 must be hidden while collapsed to 10 lines")
+	if tt.HasText("+added-diff-line-06") || tt.HasText("+added-diff-line-13") {
+		t.Fatalf("diff lines 6..13 must be hidden while collapsed to 8 lines")
 	}
 
 	// 2. Click expand link -> line 13 becomes visible and toggle turns into "收起".
