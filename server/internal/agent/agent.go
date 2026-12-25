@@ -67,6 +67,8 @@ type ToolExecutionResult struct {
 	OutputPreview    string
 	OutputTruncated  bool
 	RevealPath       string
+	ExitCode         *int
+	DurationMs       int64
 }
 
 // ToolCallInspection describes metadata and write-approval requirements for a tool call.
@@ -87,6 +89,7 @@ type ToolCallInspection struct {
 	DiffPreview      string
 	RevealPath       string
 	UIMeta           map[string]any
+	PrecheckError    string // Non-empty when a mandatory precheck (e.g. dry_run_diff) fails; returned directly to model without creating an approval card.
 }
 
 // ToolProvider plugs tools into TurnExecutor (cloud built-ins, memory, schedules, OAuth/MCP connectors, etc.).
@@ -596,10 +599,31 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			insp := e.registry.Inspect(ctx, execCtx, tc)
 
-			// PM-6: L2_WRITE same_tool remember-for-turn allowance (strictly single-run, NEVER L3_EXEC / destructive).
+			// Mandatory precheck short-circuit (e.g. V2.4-C file_write/file_edit dry_run_diff failure):
+			// return structured error directly to the model without emitting an invalid confirmation card.
+			if strings.TrimSpace(insp.PrecheckError) != "" {
+				usedInTurn[tc.Name] = true
+				precheckMsg := strings.TrimSpace(insp.PrecheckError)
+				if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, precheckMsg, true); tripped {
+					forceFinalStep = true
+					precheckMsg = precheckMsg + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+				}
+				messages = append(messages, llm.ChatMessage{
+					Role: llm.RoleTool,
+					ToolResult: &llm.ToolResult{
+						CallID:  tc.ID,
+						Name:    tc.Name,
+						Content: precheckMsg,
+						IsError: true,
+					},
+				})
+				continue
+			}
+
+			// PM-6: L2_WRITE same_tool remember-for-turn allowance (strictly single-run, NEVER L3_EXEC / destructive / shell_exec).
 			l2Remembered := false
 			if insp.RequiresApproval {
-				isDestructive := insp.RiskLevel == protocol.ToolApprovalRiskDestructive || (hasDesc && desc.RiskLevel == RiskL3Exec)
+				isDestructive := insp.RiskLevel == protocol.ToolApprovalRiskDestructive || (hasDesc && desc.RiskLevel == RiskL3Exec) || tc.Name == "shell_exec"
 				if !isDestructive && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == tc.Name {
 					l2Remembered = true
 				} else {
@@ -708,10 +732,14 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 
 			start := time.Now()
-			toolCtx, cancelTool := context.WithTimeout(ctx, toolTimeout)
+			callTimeout := computeToolCallTimeout(tc.Name, tc.Arguments, toolTimeout)
+			toolCtx, cancelTool := context.WithTimeout(ctx, callTimeout)
 			_, res, execErr := e.registry.Execute(toolCtx, execCtx, tc)
 			cancelTool()
 			durMs := time.Since(start).Milliseconds()
+			if res.DurationMs > 0 {
+				durMs = res.DurationMs
+			}
 
 			if execErr != nil && !res.IsError {
 				res.IsError = true
@@ -817,6 +845,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					Succeeded:       succeeded,
 					Summary:         res.Summary,
 					DurationMs:      durMs,
+					ExitCode:        res.ExitCode,
 					RiskLevel:       riskStr,
 					CapsuleMode:     capsuleMode,
 					RunningLabel:    runningLabel,
@@ -846,6 +875,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					Succeeded:       succeeded,
 					Summary:         res.Summary,
 					DurationMs:      durMs,
+					ExitCode:        res.ExitCode,
 					LinesAdded:      res.LinesAdded,
 					LinesRemoved:    res.LinesRemoved,
 					DiffPreview:     res.DiffPreview,
@@ -1235,4 +1265,34 @@ func buildStoppedResult(
 		TotalCost:     totalCost,
 		Steps:         steps,
 	}
+}
+
+func computeToolCallTimeout(toolName string, rawArgs json.RawMessage, base time.Duration) time.Duration {
+	if base <= 0 {
+		base = DefaultToolCallTimeout
+	}
+	switch toolName {
+	case "shell_exec":
+		sec := 60
+		if len(rawArgs) > 0 {
+			var args struct {
+				TimeoutSeconds int `json:"timeout_seconds"`
+			}
+			if json.Unmarshal(rawArgs, &args) == nil && args.TimeoutSeconds > 0 {
+				sec = args.TimeoutSeconds
+			}
+		}
+		if sec > 300 {
+			sec = 300
+		}
+		target := time.Duration(sec)*time.Second + 10*time.Second
+		if target > base {
+			return target
+		}
+	case "file_glob", "file_grep", "file_read", "file_write", "file_edit", "screen_capture":
+		if 35*time.Second > base {
+			return 35 * time.Second
+		}
+	}
+	return base
 }

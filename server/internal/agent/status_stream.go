@@ -395,6 +395,23 @@ func SynthesizeToolStatus(toolID string, rawArgs json.RawMessage, desc ToolDescr
 			}
 		}
 		return "正在查看本地文件"
+	case "file_write", "file_edit":
+		rawPath := argString("path", "file_path", "filename")
+		if rawPath != "" {
+			base := filepath.Base(strings.ReplaceAll(rawPath, "\\", "/"))
+			if base != "." && base != "/" && base != "" {
+				if safe := SanitizeStatusParam(base, MaxStatusParamRunes); safe != "" {
+					return fmt.Sprintf("正在整理「%s」", safe)
+				}
+			}
+		}
+		return "正在修改本地文件"
+	case "shell_exec":
+		return "正在执行本机命令"
+	case "shell_output":
+		return "正在查看命令输出"
+	case "shell_kill":
+		return "正在停止本机命令"
 	case "screen_capture":
 		return "正在查看当前屏幕"
 	case "clipboard_read":

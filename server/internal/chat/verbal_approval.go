@@ -146,16 +146,36 @@ func (p *VerbalApprovalToolProvider) Execute(ctx context.Context, execCtx agent.
 
 	switch decision {
 	case "approve":
-		// PM-2 hard red line: destructive / L3_EXEC cards MUST NEVER be approved verbally!
-		if row.RiskLevel == protocol.ToolApprovalRiskDestructive {
+		// PM-2 hard red line:
+		// - Red high-risk shell_exec (shell_risk_tier == "high_risk", or missing/unrecognized -> fail-closed)
+		//   MUST NEVER be approved verbally; user must physically click the button.
+		// - Non-high-risk shell_exec (shell_risk_tier == "read" or "write") MAY be approved verbally per PM-2.
+		// - Non-shell destructive cards remain strictly blocked from verbal approval.
+		blockVerbalApprove := false
+		shellRiskTier := ""
+		if row.UIMeta != nil {
+			if v, ok := row.UIMeta["shell_risk_tier"].(string); ok {
+				shellRiskTier = strings.TrimSpace(v)
+			}
+		}
+		if row.ToolName == "shell_exec" {
+			if shellRiskTier != "read" && shellRiskTier != "write" {
+				blockVerbalApprove = true
+			}
+		} else if row.RiskLevel == protocol.ToolApprovalRiskDestructive {
+			blockVerbalApprove = true
+		}
+
+		if blockVerbalApprove {
 			raw, _ := json.Marshal(map[string]any{
-				"ok":             false,
-				"blocked":        true,
-				"approval_id":    row.ID,
-				"risk_level":     row.RiskLevel,
-				"reason":         "high_risk_requires_button",
-				"required_reply": HighRiskVerbalApprovalRefusal,
-				"instruction":    "Do NOT execute or cancel this card. Reply to the user verbatim with required_reply.",
+				"ok":              false,
+				"blocked":         true,
+				"approval_id":     row.ID,
+				"risk_level":      row.RiskLevel,
+				"shell_risk_tier": shellRiskTier,
+				"reason":          "high_risk_requires_button",
+				"required_reply":  HighRiskVerbalApprovalRefusal,
+				"instruction":     "Do NOT execute or cancel this card. Reply to the user verbatim with required_reply.",
 			})
 			return agent.ToolExecutionResult{
 				Content:     string(raw),

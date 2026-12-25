@@ -370,8 +370,9 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 		connectedAt: now,
 		lastSeenAt:  now,
 		capabilities: SanitizeCapabilities(protocol.ClientCapabilitiesDTO{
-			InstanceID:     instanceID,
-			PermissionMode: protocol.ClientPermissionTiered,
+			InstanceID:           instanceID,
+			PermissionMode:       protocol.ClientPermissionTiered,
+			ConfirmHighRiskShell: true,
 		}, instanceID),
 		remoteCalls: make(map[string]struct{}),
 	}

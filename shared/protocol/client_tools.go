@@ -88,12 +88,20 @@ type WSHeartbeatPayload struct {
 	Capabilities *ClientCapabilitiesDTO `json:"capabilities,omitempty"`
 }
 
+const (
+	WSToolInvokeModeDryRunDiff = "dry_run_diff"
+	WSToolInvokeModeCommit     = "commit"
+)
+
 type WSToolInvokePayload struct {
 	CallID         string               `json:"call_id"`
 	ApprovalID     string               `json:"approval_id,omitempty"`
+	ApprovalToken  string               `json:"approval_token,omitempty"`
 	BotID          string               `json:"bot_id,omitempty"`
 	RunID          string               `json:"run_id,omitempty"`
 	ToolName       string               `json:"tool_name"`
+	Mode           string               `json:"mode,omitempty"` // "" | "dry_run_diff" | "commit"
+	ExpectedHash   string               `json:"expected_hash,omitempty"`
 	Arguments      json.RawMessage      `json:"arguments,omitempty"`
 	TimeoutMs      int                  `json:"timeout_ms,omitempty"`
 	PermissionMode ClientPermissionMode `json:"permission_mode,omitempty"`
@@ -123,9 +131,16 @@ type WSToolResultPayload struct {
 	ImageBase64     string         `json:"image_base64,omitempty"`
 	RegionActual    string         `json:"region_actual,omitempty"`
 	FallbackNote    string         `json:"fallback_note,omitempty"`
+	OperationKind   string         `json:"operation_kind,omitempty"` // "create" | "edit" | "overwrite"
+	TargetRelPath   string         `json:"target_rel_path,omitempty"`
 	LinesAdded      int            `json:"lines_added,omitempty"`
 	LinesRemoved    int            `json:"lines_removed,omitempty"`
+	DiffTotalLines  int            `json:"diff_total_lines,omitempty"`
 	DiffPreview     string         `json:"diff_preview,omitempty"`
+	ExpectedHash    string         `json:"expected_hash,omitempty"`
+	ExitCode        *int           `json:"exit_code,omitempty"`
+	SessionID       string         `json:"session_id,omitempty"`
+	ShellRiskTier   string         `json:"shell_risk_tier,omitempty"`
 	OutputPreview   string         `json:"output_preview,omitempty"`
 	OutputTruncated bool           `json:"output_truncated,omitempty"`
 	RevealPath      string         `json:"reveal_path,omitempty"`

@@ -114,6 +114,7 @@ type SSEToolEndPayload struct {
 	Summary         string        `json:"summary,omitempty"`
 	Output          any           `json:"output,omitempty"`
 	DurationMs      int64         `json:"duration_ms,omitempty"`
+	ExitCode        *int          `json:"exit_code,omitempty"`
 	LinesAdded      int           `json:"lines_added,omitempty"`
 	LinesRemoved    int           `json:"lines_removed,omitempty"`
 	DiffPreview     string        `json:"diff_preview,omitempty"`
