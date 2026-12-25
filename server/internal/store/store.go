@@ -191,6 +191,7 @@ type Bot struct {
 	PinnedOrder        int
 	IsPinned           bool
 	IsDefault          bool
+	AllowClientTools   bool
 	LastMessageSeq     int64
 	LastMessageAt      *time.Time
 	LastMessagePreview string
@@ -223,6 +224,7 @@ func (b Bot) ToDTO() protocol.BotDTO {
 		PinnedOrder:        b.PinnedOrder,
 		IsPinned:           b.IsPinned,
 		IsDefault:          b.IsDefault,
+		AllowClientTools:   b.AllowClientTools,
 		LastMessageSeq:     b.LastMessageSeq,
 		LastMessageAt:      b.LastMessageAt,
 		LastMessagePreview: b.LastMessagePreview,
@@ -492,4 +494,18 @@ type Store interface {
 	GetToolOverflow(ctx context.Context, userID, refID string, now time.Time) (ToolOverflowBlob, error)
 	DeleteExpiredToolOverflows(ctx context.Context, now time.Time, limit int) (int64, int64, error)
 	GetToolOverflowStats(ctx context.Context) (ToolOverflowStats, error)
+
+	// V2.4-B: Native UI blocks, todo strip, client approval stop/metadata, and tool_questions state machine.
+	AppendMessageUIBlocks(ctx context.Context, userID, botID, msgID string, blocks []protocol.UIBlockDTO) (Message, error)
+	SetMessageTodoItems(ctx context.Context, userID, botID, msgID string, items []protocol.TodoItemDTO) (Message, error)
+	StopExecutingToolApproval(ctx context.Context, userID, approvalID, resultSummary, errMsg string, now time.Time) (ToolApproval, bool, error)
+	UpdateToolApprovalExecutionMeta(ctx context.Context, userID, approvalID, diffPreview, revealPath string, uiMeta map[string]any, now time.Time) (ToolApproval, error)
+	CreateToolQuestion(ctx context.Context, q ToolQuestion) (ToolQuestion, error)
+	GetToolQuestionByID(ctx context.Context, userID, questionID string) (ToolQuestion, error)
+	ListToolQuestionsByMessageIDs(ctx context.Context, userID string, messageIDs []string) (map[string][]ToolQuestion, error)
+	ListPendingToolQuestionsByBot(ctx context.Context, userID, botID string) ([]ToolQuestion, error)
+	AnswerToolQuestion(ctx context.Context, userID, questionID string, answers []protocol.ToolQuestionAnswerDTO, now time.Time) (ToolQuestion, bool, error)
+	CancelToolQuestion(ctx context.Context, userID, questionID string, now time.Time) (ToolQuestion, bool, error)
+	MarkPendingToolQuestionsAnsweredByMessage(ctx context.Context, userID, botID, userMessageID string, now time.Time) ([]ToolQuestion, error)
+	ExpirePendingToolQuestions(ctx context.Context, now time.Time, limit int) ([]ToolQuestion, error)
 }

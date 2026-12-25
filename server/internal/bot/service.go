@@ -138,6 +138,7 @@ func (s *Service) CreateBot(ctx context.Context, userID string, req protocol.Cre
 			PinnedOrder:       0,
 			IsPinned:          false,
 			IsDefault:         false,
+			AllowClientTools:  true,
 		})
 		if createErr != nil {
 			return createErr
@@ -247,6 +248,9 @@ func (s *Service) UpdateBot(ctx context.Context, userID, botID string, req proto
 		}
 		if req.PinnedOrder != nil {
 			existing.PinnedOrder = *req.PinnedOrder
+		}
+		if req.AllowClientTools != nil {
+			existing.AllowClientTools = *req.AllowClientTools
 		}
 
 		// PRD v1.5 / V4.4: deprecated per-bot columns are always normalized to safe platform defaults on write.

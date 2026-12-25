@@ -21,6 +21,9 @@ const (
 	SSEEventToolProgress     SSEEventType = "tool_progress"
 	SSEEventToolEnd          SSEEventType = "tool_end"
 	SSEEventApprovalRequired SSEEventType = "approval_required"
+	SSEEventUIBlockAdded     SSEEventType = "ui_block_added"
+	SSEEventTodoUpdated      SSEEventType = "todo_updated"
+	SSEEventQuestionRequired SSEEventType = "question_required"
 )
 
 type SSEEnvelope struct {
@@ -88,11 +91,14 @@ type SSEToolStartPayload struct {
 }
 
 type SSEToolProgressPayload struct {
-	CallID   string `json:"call_id"`
-	ToolName string `json:"tool_name"`
-	Status   string `json:"status"`
-	Message  string `json:"message,omitempty"`
-	Percent  *int   `json:"percent,omitempty"`
+	CallID     string `json:"call_id"`
+	ApprovalID string `json:"approval_id,omitempty"`
+	ToolName   string `json:"tool_name"`
+	Status     string `json:"status"`
+	Message    string `json:"message,omitempty"`
+	OutputTail string `json:"output_tail,omitempty"`
+	ElapsedMs  int64  `json:"elapsed_ms,omitempty"`
+	Percent    *int   `json:"percent,omitempty"`
 }
 
 type SSEToolEndPayload struct {
@@ -127,4 +133,22 @@ type SSEApprovalRequiredPayload struct {
 	ExpiresAt  *time.Time       `json:"expires_at,omitempty"`
 	MessageID  string           `json:"message_id,omitempty"`
 	Approval   *ToolApprovalDTO `json:"approval,omitempty"`
+}
+
+type SSEUIBlockAddedPayload struct {
+	MessageID string     `json:"message_id,omitempty"`
+	Block     UIBlockDTO `json:"block"`
+}
+
+type SSETodoUpdatedPayload struct {
+	MessageID string        `json:"message_id,omitempty"`
+	Items     []TodoItemDTO `json:"items"`
+}
+
+type SSEQuestionRequiredPayload struct {
+	QuestionID string           `json:"question_id"`
+	CallID     string           `json:"call_id"`
+	MessageID  string           `json:"message_id,omitempty"`
+	ExpiresAt  *time.Time       `json:"expires_at,omitempty"`
+	Question   *ToolQuestionDTO `json:"question,omitempty"`
 }

@@ -21,6 +21,7 @@ import (
 )
 
 type clientTimezoneCtxKey struct{}
+type clientInstanceIDCtxKey struct{}
 
 // WithClientTimezone attaches the client's reported IANA timezone (from X-Fairy-Timezone) to ctx.
 func WithClientTimezone(ctx context.Context, tz string) context.Context {
@@ -37,6 +38,26 @@ func ClientTimezoneFromContext(ctx context.Context) string {
 		return ""
 	}
 	if v, ok := ctx.Value(clientTimezoneCtxKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// WithClientInstanceID attaches the caller's X-Fairy-Client-Instance-ID to ctx.
+func WithClientInstanceID(ctx context.Context, instanceID string) context.Context {
+	trimmed := strings.TrimSpace(instanceID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, clientInstanceIDCtxKey{}, trimmed)
+}
+
+// ClientInstanceIDFromContext extracts the caller's X-Fairy-Client-Instance-ID from ctx, or "" if unset.
+func ClientInstanceIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(clientInstanceIDCtxKey{}).(string); ok {
 		return strings.TrimSpace(v)
 	}
 	return ""
@@ -252,6 +273,8 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		assistantMsg.MemoryEvents = result.MemoryEvents
 		assistantMsg.ToolTraces = result.ToolTraces
 		assistantMsg.Citations = result.Citations
+		assistantMsg.UIBlocks = result.UIBlocks
+		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = finNow
 
@@ -408,6 +431,8 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		assistantMsg.MemoryEvents = result.MemoryEvents
 		assistantMsg.ToolTraces = result.ToolTraces
 		assistantMsg.Citations = result.Citations
+		assistantMsg.UIBlocks = result.UIBlocks
+		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = now
 		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)

@@ -27,6 +27,8 @@ type Message struct {
 	MemoryEvents        []protocol.MemoryEventDTO
 	ToolTraces          []protocol.ToolTraceDTO
 	Citations           []protocol.CitationDTO
+	UIBlocks            []protocol.UIBlockDTO
+	TodoItems           []protocol.TodoItemDTO
 	TokenCount          int
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
@@ -40,6 +42,14 @@ func (m Message) ToDTO() protocol.MessageDTO {
 	var citations []protocol.CitationDTO
 	if len(m.Citations) > 0 {
 		citations = append([]protocol.CitationDTO(nil), m.Citations...)
+	}
+	var uiBlocks []protocol.UIBlockDTO
+	if len(m.UIBlocks) > 0 {
+		uiBlocks = append([]protocol.UIBlockDTO(nil), m.UIBlocks...)
+	}
+	var todoItems []protocol.TodoItemDTO
+	if len(m.TodoItems) > 0 {
+		todoItems = append([]protocol.TodoItemDTO(nil), m.TodoItems...)
 	}
 	return protocol.MessageDTO{
 		ID:                  m.ID,
@@ -57,6 +67,8 @@ func (m Message) ToDTO() protocol.MessageDTO {
 		MemoryEvents:        m.MemoryEvents,
 		ToolTraces:          traces,
 		Citations:           citations,
+		UIBlocks:            uiBlocks,
+		TodoItems:           todoItems,
 		TokenCount:          m.TokenCount,
 		CreatedAt:           m.CreatedAt,
 		UpdatedAt:           m.UpdatedAt,

@@ -138,6 +138,12 @@ var botAvatarColorReferenceRGB = []rgbPreset{
 	{id: "slate", r: 0x6B, g: 0x72, b: 0x80},
 }
 
+// IsValidBotAvatarIcon reports whether v strictly matches one of the 16 preset icon IDs.
+func IsValidBotAvatarIcon(v string) bool {
+	_, ok := validBotAvatarIconSet[strings.ToLower(strings.TrimSpace(v))]
+	return ok
+}
+
 // NormalizeBotAvatarIcon validates and normalizes a bot avatar icon ID against the 16-icon allowlist.
 // Legacy "sparkles" maps to "spark"; empty, free-form text, emoji, or unknown values fall back to DefaultBotAvatarIcon.
 func NormalizeBotAvatarIcon(v string) string {
@@ -210,6 +216,7 @@ type BotDTO struct {
 	PinnedOrder        int        `json:"pinned_order"`
 	IsPinned           bool       `json:"is_pinned"`
 	IsDefault          bool       `json:"is_default"`
+	AllowClientTools   bool       `json:"allow_client_tools"`
 	LastMessageSeq     int64      `json:"last_message_seq"`
 	LastMessageAt      *time.Time `json:"last_message_at,omitempty"`
 	LastMessagePreview string     `json:"last_message_preview"`
@@ -233,8 +240,9 @@ type UpdateBotRequest struct {
 	IsPinned     *bool   `json:"is_pinned,omitempty"`
 	SectionID    *string `json:"section_id,omitempty"`
 	ClearSection *bool   `json:"clear_section,omitempty"`
-	SortOrder    *int    `json:"sort_order,omitempty"`
-	PinnedOrder  *int    `json:"pinned_order,omitempty"`
+	SortOrder        *int    `json:"sort_order,omitempty"`
+	PinnedOrder      *int    `json:"pinned_order,omitempty"`
+	AllowClientTools *bool   `json:"allow_client_tools,omitempty"`
 }
 
 type ListBotsResponse struct {

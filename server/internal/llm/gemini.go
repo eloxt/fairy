@@ -190,6 +190,21 @@ func buildGeminiContents(msgs []ChatMessage) []map[string]any {
 					"response": map[string]any{"result": m.ToolResult.Content, "is_error": m.ToolResult.IsError},
 				},
 			})
+			for _, part := range m.ToolResult.Images {
+				if part.Type != ContentPartImage || len(part.Data) == 0 {
+					continue
+				}
+				mt := strings.TrimSpace(part.MIMEType)
+				if mt == "" {
+					mt = "image/jpeg"
+				}
+				appendUserPart(map[string]any{
+					"inline_data": map[string]any{
+						"mime_type": mt,
+						"data":      base64.StdEncoding.EncodeToString(part.Data),
+					},
+				})
+			}
 		}
 	}
 	return out

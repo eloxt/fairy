@@ -67,10 +67,11 @@ type ToolCall struct {
 }
 
 type ToolResult struct {
-	CallID  string `json:"call_id"`
-	Name    string `json:"name"`
-	Content string `json:"content"`
-	IsError bool   `json:"is_error,omitempty"`
+	CallID  string        `json:"call_id"`
+	Name    string        `json:"name"`
+	Content string        `json:"content"`
+	IsError bool          `json:"is_error,omitempty"`
+	Images  []ContentPart `json:"-"` // Multimodal image payloads (e.g. screen_capture); never serialized to JSON logs/DB
 }
 
 type ContentPartType string

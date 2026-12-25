@@ -84,6 +84,12 @@ func cloneToolApproval(a ToolApproval) ToolApproval {
 	if a.HumanFields != nil {
 		a.HumanFields = append([]protocol.ToolApprovalFieldDTO(nil), a.HumanFields...)
 	}
+	if a.UIMeta != nil {
+		a.UIMeta = cloneAnyMap(a.UIMeta)
+	}
+	if a.ExecutionTarget == "" {
+		a.ExecutionTarget = "server"
+	}
 	return a
 }
 

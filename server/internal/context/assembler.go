@@ -50,7 +50,8 @@ type AssembleInput struct {
 	UserMessage        store.Message
 	Now                time.Time
 	IsRetry            bool
-	CapabilityOverview string // V2.4-A compact [可用能力概览] for deferred tools
+	CapabilityOverview string               // V2.4-A compact [可用能力概览] for deferred tools
+	ConvergedQuestions []store.ToolQuestion // V2.4-B pending questions answered by this free-text user message
 }
 
 type AssembleOutput struct {
@@ -450,6 +451,9 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 
 	var dynamicParts []string
+	if len(in.ConvergedQuestions) > 0 {
+		dynamicParts = append(dynamicParts, formatConvergedQuestionsBlock(in.ConvergedQuestions))
+	}
 	if quoteBlock != "" {
 		dynamicParts = append(dynamicParts, quoteBlock)
 	}
@@ -545,6 +549,25 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		LoadedTools:         loadedTools,
 		HasPendingApprovals: hasPendingApprovals,
 	}, nil
+}
+
+func formatConvergedQuestionsBlock(qs []store.ToolQuestion) string {
+	var sb strings.Builder
+	sb.WriteString("<answered_questions>\n")
+	sb.WriteString("用户刚刚以自由文本回复了你之前通过 ask_user_question 发出的提问，请直接结合用户本条消息中的回答继续推进，无需重复追问同一问题：\n")
+	for _, q := range qs {
+		sb.WriteString(fmt.Sprintf("- question_id=%s", q.ID))
+		if len(q.Questions) > 0 {
+			var parts []string
+			for _, item := range q.Questions {
+				parts = append(parts, strings.TrimSpace(item.Prompt))
+			}
+			sb.WriteString(" | prompts=[" + strings.Join(parts, " ; ") + "]")
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString("</answered_questions>")
+	return sb.String()
 }
 
 func formatPendingApprovalsBlock(apps []store.ToolApproval) string {

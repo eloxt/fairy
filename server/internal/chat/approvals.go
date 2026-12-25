@@ -79,13 +79,16 @@ func sanitizeApprovalText(raw string, maxRunes int) string {
 }
 
 type approvalContinuation struct {
-	Pending       agent.PendingApproval     `json:"pending"`
-	RecallMeta    *protocol.RecallMetaDTO   `json:"recall_meta,omitempty"`
-	MemoryEvents  []protocol.MemoryEventDTO `json:"memory_events,omitempty"`
-	ToolTraces    []protocol.ToolTraceDTO   `json:"tool_traces,omitempty"`
-	Citations     []protocol.CitationDTO    `json:"citations,omitempty"`
-	UserMessageID string                    `json:"user_message_id,omitempty"`
-	TopicSwitched bool                      `json:"topic_switched,omitempty"`
+	Pending          agent.PendingApproval     `json:"pending"`
+	RecallMeta       *protocol.RecallMetaDTO   `json:"recall_meta,omitempty"`
+	MemoryEvents     []protocol.MemoryEventDTO `json:"memory_events,omitempty"`
+	ToolTraces       []protocol.ToolTraceDTO   `json:"tool_traces,omitempty"`
+	Citations        []protocol.CitationDTO    `json:"citations,omitempty"`
+	UIBlocks         []protocol.UIBlockDTO     `json:"ui_blocks,omitempty"`
+	TodoItems        []protocol.TodoItemDTO    `json:"todo_items,omitempty"`
+	UserMessageID    string                    `json:"user_message_id,omitempty"`
+	TopicSwitched    bool                      `json:"topic_switched,omitempty"`
+	ClientInstanceID string                    `json:"client_instance_id,omitempty"`
 }
 
 // ApproveOptions configures audit metadata, PM-6 same-tool remember-for-turn scope, and resume control.
@@ -130,6 +133,7 @@ func (s *Service) finalizeAwaitingApproval(
 	topicSwitched bool,
 	source protocol.ToolApprovalSource,
 	ttl time.Duration,
+	clientInstanceID string,
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
@@ -159,14 +163,30 @@ func (s *Service) finalizeAwaitingApproval(
 		return
 	}
 
+	effectiveInstanceID := strings.TrimSpace(pending.ClientInstanceID)
+	if effectiveInstanceID == "" {
+		effectiveInstanceID = strings.TrimSpace(clientInstanceID)
+	}
+	execTarget := strings.TrimSpace(pending.ExecutionTarget)
+	if execTarget == "" {
+		if strings.HasPrefix(pending.SourceKey, "client:") {
+			execTarget = "client"
+		} else {
+			execTarget = "server"
+		}
+	}
+
 	contBytes, err := json.Marshal(approvalContinuation{
-		Pending:       *pending,
-		RecallMeta:    recallMeta,
-		MemoryEvents:  allMemEvents,
-		ToolTraces:    result.ToolTraces,
-		Citations:     result.Citations,
-		UserMessageID: userMsgID,
-		TopicSwitched: topicSwitched,
+		Pending:          *pending,
+		RecallMeta:       recallMeta,
+		MemoryEvents:     allMemEvents,
+		ToolTraces:       result.ToolTraces,
+		Citations:        result.Citations,
+		UIBlocks:         result.UIBlocks,
+		TodoItems:        result.TodoItems,
+		UserMessageID:    userMsgID,
+		TopicSwitched:    topicSwitched,
+		ClientInstanceID: effectiveInstanceID,
 	})
 	if err != nil {
 		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("marshal approval continuation: %w", err), nil, releaseLock, publishEvent)
@@ -206,11 +226,16 @@ func (s *Service) finalizeAwaitingApproval(
 			Source:               source,
 			SourceKey:            pending.SourceKey,
 			ServiceLabel:         pending.ServiceLabel,
+			ExecutionTarget:      execTarget,
+			ClientInstanceID:     effectiveInstanceID,
 			ToolCallID:           pending.ToolCall.ID,
 			ToolName:             pending.ToolCall.Name,
 			HumanTitle:           pending.HumanTitle,
 			HumanFields:          pending.HumanFields,
 			RiskLevel:            risk,
+			DiffPreview:          pending.DiffPreview,
+			RevealPath:           pending.RevealPath,
+			UIMeta:               pending.UIMeta,
 			ArgumentsEnc:         argsEnc,
 			ContinuationStateEnc: contEnc,
 			Status:               protocol.ToolApprovalPending,
@@ -228,6 +253,8 @@ func (s *Service) finalizeAwaitingApproval(
 		assistantMsg.MemoryEvents = allMemEvents
 		assistantMsg.ToolTraces = result.ToolTraces
 		assistantMsg.Citations = result.Citations
+		assistantMsg.UIBlocks = result.UIBlocks
+		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = now
 		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)
@@ -390,18 +417,61 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	s.broadcastApprovalUpdated(broadcastCtx, claimedRow)
 	cancelBroadcast()
 
-	// Decrypt raw arguments and execute external write WITHOUT acquiring or waiting on Bot single-flight lock (PM Rule a).
+	// Decrypt raw arguments and execute external or client write WITHOUT acquiring or waiting on Bot single-flight lock (PM Rule a).
 	rawArgsPlain, decErr := config.DecryptSecret(s.secretKey, claimedRow.ArgumentsEnc)
 	var (
 		llmOutput     string
 		resultSummary string
 		execIsErr     bool
 		execErr       error
+		clientRes     *agent.ToolExecutionResult
 	)
+	isClientApproval := claimedRow.ExecutionTarget == "client" || strings.HasPrefix(claimedRow.SourceKey, "client:")
 	if decErr != nil {
 		execIsErr = true
 		execErr = fmt.Errorf("failed to decrypt approval arguments: %w", decErr)
 		llmOutput = execErr.Error()
+	} else if isClientApproval {
+		if s.clientApprovedExec == nil {
+			execIsErr = true
+			execErr = errors.New("client tools executor is not configured")
+			llmOutput = execErr.Error()
+		} else {
+			toolCtx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
+			callID := strings.TrimSpace(claimedRow.ToolCallID)
+			if callID == "" {
+				callID = "appr_" + claimedRow.OperationID
+			}
+			s.activeApprovalsMu.Lock()
+			s.activeApprovals[claimedRow.ID] = &inFlightApproval{
+				cancel:           cancel,
+				userID:           userID,
+				clientInstanceID: claimedRow.ClientInstanceID,
+				callID:           callID,
+			}
+			s.activeApprovalsMu.Unlock()
+
+			onProgress := func(p protocol.WSToolProgressPayload) {
+				s.publishApprovalProgress(claimedRow, p)
+			}
+			res, cErr := s.clientApprovedExec.ExecuteApprovedClientTool(
+				toolCtx,
+				claimedRow,
+				json.RawMessage(rawArgsPlain),
+				onProgress,
+			)
+
+			s.activeApprovalsMu.Lock()
+			delete(s.activeApprovals, claimedRow.ID)
+			s.activeApprovalsMu.Unlock()
+			cancel()
+
+			clientRes = &res
+			llmOutput = res.Content
+			resultSummary = res.Summary
+			execIsErr = res.IsError
+			execErr = cErr
+		}
 	} else if s.approvedToolExec == nil {
 		execIsErr = true
 		execErr = errors.New("external connector executor is not configured")
@@ -446,8 +516,36 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	postCtx, cancelPost := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelPost()
 
+	if clientRes != nil && (clientRes.DiffPreview != "" || clientRes.RevealPath != "" || clientRes.OutputPreview != "" || clientRes.LinesAdded > 0 || clientRes.LinesRemoved > 0) {
+		uiMeta := make(map[string]any, len(claimedRow.UIMeta)+4)
+		for k, v := range claimedRow.UIMeta {
+			uiMeta[k] = v
+		}
+		if clientRes.LinesAdded > 0 {
+			uiMeta["lines_added"] = clientRes.LinesAdded
+		}
+		if clientRes.LinesRemoved > 0 {
+			uiMeta["lines_removed"] = clientRes.LinesRemoved
+		}
+		if clientRes.OutputPreview != "" {
+			uiMeta["output_preview"] = clientRes.OutputPreview
+		}
+		if clientRes.OutputTruncated {
+			uiMeta["output_truncated"] = true
+		}
+		_, _ = s.store.UpdateToolApprovalExecutionMeta(postCtx, userID, approvalID, clientRes.DiffPreview, clientRes.RevealPath, uiMeta, s.now())
+	}
+
 	completedRow, err := s.store.CompleteToolApproval(postCtx, userID, approvalID, finalStatus, resultSummary, errMsg, s.now())
 	if err != nil {
+		// If POST /v1/approvals/{id}/stop already CAS-transitioned executing -> stopped, honor stopped cleanly.
+		if errors.Is(err, store.ErrNotFound) {
+			if currentRow, gErr := s.store.GetToolApprovalByID(postCtx, userID, approvalID); gErr == nil && currentRow.Status == protocol.ToolApprovalStopped {
+				return protocol.ApprovalDecisionResponse{
+					Approval: currentRow.ToDTO(),
+				}, nil
+			}
+		}
 		return protocol.ApprovalDecisionResponse{}, err
 	}
 	s.broadcastApprovalUpdated(postCtx, completedRow)
@@ -548,6 +646,92 @@ func (s *Service) CancelToolApprovalWithOptions(ctx context.Context, userID, ses
 		Approval: row.ToDTO(),
 		RunID:    runID,
 	}, nil
+}
+
+// StopToolApproval atomically transitions an executing approval card to stopped via DB CAS,
+// cancels the local in-flight execution context if hosted on this replica, dispatches WS tool_cancel
+// to the bound desktop client (locally or across replicas), and broadcasts approval_updated.
+func (s *Service) StopToolApproval(ctx context.Context, userID, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	now := s.now()
+	row, stopped, err := s.store.StopExecutingToolApproval(ctx, userID, approvalID, "已手动停止", "", now)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.ApprovalDecisionResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "approval not found")
+		}
+		return protocol.ApprovalDecisionResponse{}, err
+	}
+	if !stopped {
+		dto := row.ToDTO()
+		return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
+			http.StatusConflict,
+			protocol.ErrConflict,
+			fmt.Sprintf("该操作当前处于 %s 状态，无法停止", row.Status),
+			map[string]any{"approval": dto},
+		)
+	}
+
+	// Cancel local in-flight execution context if this replica is running it.
+	s.activeApprovalsMu.Lock()
+	inflight := s.activeApprovals[approvalID]
+	s.activeApprovalsMu.Unlock()
+	if inflight != nil && inflight.cancel != nil {
+		inflight.cancel()
+	}
+
+	// Dispatch WS tool_cancel signal locally or cross-replica.
+	if s.clientToolsHub != nil && strings.TrimSpace(row.ClientInstanceID) != "" {
+		callID := strings.TrimSpace(row.ToolCallID)
+		if callID == "" {
+			callID = "appr_" + row.OperationID
+		}
+		_ = s.clientToolsHub.CancelTool(ctx, userID, row.ClientInstanceID, callID, row.ID, "user_stopped")
+	}
+
+	s.broadcastApprovalUpdated(ctx, row)
+	s.finalizeAwaitingMessageIfNoPending(ctx, userID, row.BotID, row.MessageID)
+
+	return protocol.ApprovalDecisionResponse{
+		Approval: row.ToDTO(),
+	}, nil
+}
+
+func (s *Service) publishApprovalProgress(approval store.ToolApproval, p protocol.WSToolProgressPayload) {
+	status := strings.TrimSpace(p.Status)
+	if status == "" {
+		status = "running"
+	}
+	payload := protocol.SSEToolProgressPayload{
+		CallID:     p.CallID,
+		ApprovalID: approval.ID,
+		ToolName:   approval.ToolName,
+		Status:     status,
+		Message:    p.Message,
+		OutputTail: p.OutputTail,
+		ElapsedMs:  p.ElapsedMs,
+		Percent:    p.Percent,
+	}
+	if approval.RunID == nil || strings.TrimSpace(*approval.RunID) == "" {
+		return
+	}
+	runID := strings.TrimSpace(*approval.RunID)
+	s.runsMu.RLock()
+	rs := s.runs[runID]
+	s.runsMu.RUnlock()
+	if rs != nil {
+		s.makeRunPublisher(context.Background(), rs)(protocol.SSEEventToolProgress, payload)
+		return
+	}
+	if s.bus != nil {
+		env := protocol.SSEEnvelope{
+			Event:     protocol.SSEEventToolProgress,
+			RunID:     runID,
+			Timestamp: time.Now().UTC(),
+			Data:      payload,
+		}
+		if raw, err := json.Marshal(env); err == nil {
+			_ = s.bus.Publish(context.Background(), realtime.RunStreamChannel(runID), raw)
+		}
+	}
 }
 
 func (s *Service) ListBotApprovals(ctx context.Context, userID, botID string, statusFilter *protocol.ToolApprovalStatus) (protocol.ListBotApprovalsResponse, error) {
@@ -842,6 +1026,14 @@ func (s *Service) executeApprovalResumeRun(
 		startStep = maxSteps
 	}
 
+	var resolvedInstanceID string
+	var clientOnline bool
+	var clientPlatform string
+	var clientCaps *protocol.ClientCapabilitiesDTO
+	if source != protocol.ToolApprovalSourceScheduled {
+		resolvedInstanceID, clientOnline, clientPlatform, clientCaps = s.resolveClientPresence(runCtx, bot, cont.ClientInstanceID)
+	}
+
 	var deferredErrPayload *protocol.SSEErrorPayload
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
@@ -854,6 +1046,11 @@ func (s *Service) executeApprovalResumeRun(
 			Model:               model,
 			IsScheduled:         source == protocol.ToolApprovalSourceScheduled,
 			Unattended:          source == protocol.ToolApprovalSourceScheduled,
+			AllowClientTools:    source != protocol.ToolApprovalSourceScheduled && bot.AllowClientTools,
+			ClientInstanceID:    resolvedInstanceID,
+			ClientOnline:        clientOnline,
+			ClientPlatform:      clientPlatform,
+			ClientCapabilities:  clientCaps,
 			LoadedTools:         cont.Pending.LoadedTools,
 			FreezeToolExpansion: true,
 			LegacyEagerTools:    s.legacyEagerTools,
@@ -866,8 +1063,16 @@ func (s *Service) executeApprovalResumeRun(
 		InitialContent:      cont.Pending.PrefixContent,
 		PendingToolCalls:    remainingCalls,
 		InitialLoadedTools:  cont.Pending.LoadedTools,
+		InitialUIBlocks:     cont.UIBlocks,
+		InitialTodoItems:    cont.TodoItems,
 		FreezeToolExpansion: true,
 		OverflowManager:     s.overflowMgr,
+		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
+			_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, blocks)
+		},
+		OnTodoItemsChanged: func(_ context.Context, items []protocol.TodoItemDTO) {
+			_, _ = s.store.SetMessageTodoItems(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, items)
+		},
 		OnEvent: func(evt agent.AgentEvent) {
 			if evt.Type == protocol.SSEEventError {
 				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
@@ -887,7 +1092,7 @@ func (s *Service) executeApprovalResumeRun(
 		result.Citations = mergeCitations(cont.Citations, result.Citations)
 	}
 	allMemEvents := append(append([]protocol.MemoryEventDTO(nil), cont.MemoryEvents...), result.MemoryEvents...)
-	s.finishTurnResult(bgCtx, rs, bot, cont.UserMessageID, assistantMsg, result, runErr, cont.RecallMeta, allMemEvents, cont.TopicSwitched, source, deferredErrPayload, releaseLock, publishEvent)
+	s.finishTurnResult(bgCtx, rs, bot, cont.UserMessageID, assistantMsg, result, runErr, cont.RecallMeta, allMemEvents, cont.TopicSwitched, source, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
 }
 
 func mergeCitations(prev, next []protocol.CitationDTO) []protocol.CitationDTO {
@@ -943,7 +1148,7 @@ func (s *Service) finalizeAwaitingMessageIfNoPending(ctx context.Context, userID
 	appMap, err := s.store.ListToolApprovalsByMessageIDs(ctx, userID, []string{messageID})
 	if err == nil {
 		for _, a := range appMap[messageID] {
-			if a.Status == protocol.ToolApprovalPending {
+			if a.Status == protocol.ToolApprovalPending || a.Status == protocol.ToolApprovalExecuting {
 				return
 			}
 		}

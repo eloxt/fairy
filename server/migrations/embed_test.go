@@ -286,3 +286,39 @@ func TestEmbeddedMigration0010V24AToolsEngine(t *testing.T) {
 		t.Fatal("expected non-zero MigrationAdvisoryLockID for OPS-5 advisory lock")
 	}
 }
+
+func TestEmbeddedMigration0011V24BClientTools(t *testing.T) {
+	raw, err := Files.ReadFile("0011_v24b_client_tools.sql")
+	if err != nil {
+		t.Fatalf("read 0011_v24b_client_tools.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0011_v24b_client_tools.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS ui_blocks JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"ADD COLUMN IF NOT EXISTS todo_items JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"ADD COLUMN IF NOT EXISTS allow_client_tools BOOLEAN NOT NULL DEFAULT true",
+		"ADD COLUMN IF NOT EXISTS execution_target TEXT NOT NULL DEFAULT 'server'",
+		"ADD COLUMN IF NOT EXISTS client_instance_id TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS diff_preview TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS reveal_path TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS ui_meta JSONB NOT NULL DEFAULT '{}'::jsonb",
+		"tool_approvals_status_check",
+		"'stopped'",
+		"CREATE TABLE IF NOT EXISTS tool_questions",
+		"continuation_state_enc",
+		"'answered_by_message'",
+		"idx_tool_questions_user_bot_pending",
+		"messages_status_check",
+		"'awaiting_question'",
+		"sync_events_entity_type_check",
+		"'question'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0011_v24b_client_tools.sql missing expected fragment: %s", needle)
+		}
+	}
+}
