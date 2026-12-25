@@ -59,17 +59,18 @@ var fakeIPBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
 
 var cloudMetadataPrefixes = mustParsePrefixes(
 	"169.254.0.0/16",
+	"fe80::/10",
 	"fd00:ec2::254/128",
 )
 
-// IsCloudMetadataIP reports whether ip targets a cloud instance metadata endpoint
-// (IPv4 link-local 169.254.0.0/16 or AWS IPv6 IMDS fd00:ec2::254), which MUST remain
-// blocked even when AllowPrivate is enabled (e.g. admin-configured SearXNG).
+// IsCloudMetadataIP reports whether ip targets a cloud instance metadata or link-local endpoint
+// (IPv4 link-local 169.254.0.0/16, IPv6 link-local fe80::/10, or AWS IPv6 IMDS fd00:ec2::254),
+// which MUST remain blocked even when AllowPrivate is enabled (e.g. admin-configured SearXNG).
 func IsCloudMetadataIP(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return true
 	}
-	ip = ip.Unmap()
+	ip = ip.WithZone("").Unmap()
 	for _, p := range cloudMetadataPrefixes {
 		if p.Contains(ip) {
 			return true
@@ -454,7 +455,7 @@ func NewRedirectSafeHTTPClient(opts RedirectSafeOptions) *http.Client {
 		if _, err := ValidateURL(req.URL.String(), opts.Options); err != nil {
 			return err
 		}
-		if !opts.AllowPrivate {
+		if !opts.AllowPrivate || !opts.DisableProxy {
 			if _, err := ResolveAndCheckHost(req.Context(), req.URL.Hostname(), opts.Options); err != nil {
 				return err
 			}
@@ -523,6 +524,14 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 			return nil, err
 		}
 		if proxyURL != nil {
+			// When AllowPrivate=true and a proxy is used, DialContext dials the proxy rather than
+			// the target host directly; precheck the target host here so DNS-resolved cloud metadata
+			// endpoints (169.254.0.0/16, fe80::/10, fd00:ec2::254) can never be reached via proxy.
+			if rt.opts.AllowPrivate {
+				if _, err := ResolveAndCheckHost(req.Context(), req.URL.Hostname(), rt.opts); err != nil {
+					return nil, err
+				}
+			}
 			proxyHostPort := proxyURL.Host
 			if _, _, splitErr := net.SplitHostPort(proxyHostPort); splitErr != nil {
 				defaultPort := "80"

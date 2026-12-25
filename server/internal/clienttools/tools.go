@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -29,15 +30,83 @@ const (
 	OpenResourceTimeout     = 15 * time.Second
 )
 
+type shellSessionOwner struct {
+	userID     string
+	botID      string
+	instanceID string
+	createdAt  time.Time
+}
+
 // ClientToolProvider exposes lightweight client-routed tools (screen_capture, clipboard_read,
 // clipboard_write, open_resource) and executes approved client tools via Hub.
 type ClientToolProvider struct {
 	hub   *Hub
 	store store.Store
+
+	shellOwnersMu sync.Mutex
+	shellOwners   map[string]shellSessionOwner
 }
 
 func NewClientToolProvider(hub *Hub, st store.Store) *ClientToolProvider {
-	return &ClientToolProvider{hub: hub, store: st}
+	return &ClientToolProvider{
+		hub:         hub,
+		store:       st,
+		shellOwners: make(map[string]shellSessionOwner),
+	}
+}
+
+func (p *ClientToolProvider) registerShellSessionOwner(sessionID, userID, botID, instanceID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return
+	}
+	now := time.Now()
+	p.shellOwnersMu.Lock()
+	defer p.shellOwnersMu.Unlock()
+	if p.shellOwners == nil {
+		p.shellOwners = make(map[string]shellSessionOwner)
+	}
+	for k, v := range p.shellOwners {
+		if now.Sub(v.createdAt) > 15*time.Minute {
+			delete(p.shellOwners, k)
+		}
+	}
+	p.shellOwners[sid] = shellSessionOwner{
+		userID:     strings.TrimSpace(userID),
+		botID:      strings.TrimSpace(botID),
+		instanceID: strings.TrimSpace(instanceID),
+		createdAt:  now,
+	}
+}
+
+func (p *ClientToolProvider) verifyShellSessionOwner(sessionID, userID, botID, instanceID string) error {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return nil
+	}
+	p.shellOwnersMu.Lock()
+	owner, ok := p.shellOwners[sid]
+	p.shellOwnersMu.Unlock()
+	if !ok {
+		// Session may have been started on another replica; desktop still enforces BotID ownership.
+		return nil
+	}
+	if owner.userID != strings.TrimSpace(userID) ||
+		owner.botID != strings.TrimSpace(botID) ||
+		owner.instanceID != strings.TrimSpace(instanceID) {
+		return errors.New("无权访问或终止其他用户、设备或助手创建的命令会话。")
+	}
+	return nil
+}
+
+func (p *ClientToolProvider) deleteShellSessionOwner(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return
+	}
+	p.shellOwnersMu.Lock()
+	delete(p.shellOwners, sid)
+	p.shellOwnersMu.Unlock()
 }
 
 func (p *ClientToolProvider) Name() string {

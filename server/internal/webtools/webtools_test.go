@@ -469,3 +469,23 @@ func TestP2_6_ExtractHTMLToMarkdown_DeepNestingBounded(t *testing.T) {
 		t.Fatalf("P2-6: expected recursion beyond maxHTMLRenderDepth (%d) to stop cleanly, got %q", maxHTMLRenderDepth, md)
 	}
 }
+
+func TestP2_FindHTMLTitleAndFirstElement_DepthGuarded(t *testing.T) {
+	depth := 300
+	deepHTML := "<html><body>" +
+		strings.Repeat("<div>", depth) +
+		"<title>Buried Title</title><article><p>Buried Article</p></article>" +
+		strings.Repeat("</div>", depth) +
+		"<p>Top Visible</p></body></html>"
+
+	title, md := ExtractHTMLToMarkdown([]byte(deepHTML), "https://example.com/deep-meta")
+	if title != "" {
+		t.Fatalf("expected buried <title> past maxHTMLRenderDepth (%d) to be skipped cleanly, got %q", maxHTMLRenderDepth, title)
+	}
+	if strings.Contains(md, "Buried Article") {
+		t.Fatalf("expected buried <article> past maxHTMLRenderDepth (%d) to be skipped cleanly, got %q", maxHTMLRenderDepth, md)
+	}
+	if !strings.Contains(md, "Top Visible") {
+		t.Fatalf("expected shallow body text preserved, got %q", md)
+	}
+}

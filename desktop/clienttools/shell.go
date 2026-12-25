@@ -182,6 +182,7 @@ func trimTrailingIncompleteUTF8(b []byte) []byte {
 // ShellSession represents one tracked local shell command (foreground or background).
 type ShellSession struct {
 	ID         string
+	BotID      string
 	CallID     string
 	ApprovalID string
 	Command    string
@@ -327,6 +328,17 @@ func (m *ShellSessionManager) Get(sessionID string) *ShellSession {
 	return m.sessions[strings.TrimSpace(sessionID)]
 }
 
+func (m *ShellSessionManager) GetForOwner(sessionID, botID string) (sess *ShellSession, found bool, forbidden bool) {
+	sess = m.Get(sessionID)
+	if sess == nil {
+		return nil, false, false
+	}
+	if sess.BotID != "" && strings.TrimSpace(botID) != sess.BotID {
+		return nil, true, true
+	}
+	return sess, true, false
+}
+
 func (m *ShellSessionManager) Remove(sessionID string) {
 	m.mu.Lock()
 	delete(m.sessions, sessionID)
@@ -341,6 +353,16 @@ func (m *ShellSessionManager) KillSession(sessionID string) (*ShellSession, bool
 	sess.Stop("killed")
 	<-sess.done
 	return sess, true
+}
+
+func (m *ShellSessionManager) KillSessionForOwner(sessionID, botID string) (sess *ShellSession, found bool, forbidden bool) {
+	sess, found, forbidden = m.GetForOwner(sessionID, botID)
+	if !found || forbidden {
+		return nil, found, forbidden
+	}
+	sess.Stop("killed")
+	<-sess.done
+	return sess, true, false
 }
 
 func (m *ShellSessionManager) KillByApprovalID(approvalID string) bool {
@@ -535,6 +557,7 @@ func (e *Executor) execShellExec(
 
 	sess := &ShellSession{
 		ID:         "sh_" + uuid.NewString()[:8],
+		BotID:      strings.TrimSpace(req.BotID),
 		CallID:     strings.TrimSpace(req.CallID),
 		ApprovalID: strings.TrimSpace(req.ApprovalID),
 		Command:    args.Command,
@@ -766,8 +789,11 @@ func (e *Executor) execShellOutput(_ context.Context, cfg ConfigSnapshot, req pr
 		return failResult(req, "invalid_args", "缺少必填参数 session_id。")
 	}
 
-	sess := e.shells.Get(args.SessionID)
-	if sess == nil {
+	sess, found, forbidden := e.shells.GetForOwner(args.SessionID, req.BotID)
+	if forbidden {
+		return failResult(req, "permission_denied", "无权访问其他助手创建的命令会话输出。")
+	}
+	if !found {
 		return failResult(req, "session_not_found", fmt.Sprintf("未找到命令会话 %s（可能已过期或已清理）。", args.SessionID))
 	}
 
@@ -814,7 +840,10 @@ func (e *Executor) execShellKill(_ context.Context, cfg ConfigSnapshot, req prot
 		return failResult(req, "invalid_args", "缺少必填参数 session_id。")
 	}
 
-	sess, found := e.shells.KillSession(args.SessionID)
+	sess, found, forbidden := e.shells.KillSessionForOwner(args.SessionID, req.BotID)
+	if forbidden {
+		return failResult(req, "permission_denied", "无权终止其他助手创建的命令会话。")
+	}
 	if !found {
 		return failResult(req, "session_not_found", fmt.Sprintf("未找到命令会话 %s（可能已结束或不存在）。", args.SessionID))
 	}

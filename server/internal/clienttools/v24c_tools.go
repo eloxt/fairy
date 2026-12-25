@@ -975,6 +975,16 @@ func (p *ClientToolProvider) executeV24CTool(
 		if !caps.ShellExec {
 			return agent.ToolExecutionResult{Content: "客户端未开启「允许执行本机命令」能力，已拦截本次命令执行。", IsError: true}, nil, true
 		}
+		// Hard Red Lines #2 & #3 (server-side defense-in-depth):
+		// Direct unapproved execution is strictly forbidden in tiered mode and for high-risk commands when ConfirmHighRiskShell=true.
+		if caps.PermissionMode.Normalize() != protocol.ClientPermissionAllowAll {
+			return agent.ToolExecutionResult{Content: "当前处于分层权限模式，本机命令须经用户确认后方可执行。", IsError: true}, nil, true
+		}
+		if parsedArgs, _, pErr := parseAndValidateShellExecArgs(call.Arguments); pErr == nil {
+			if shellrisk.Analyze(parsedArgs.Command).Tier == shellrisk.TierHighRisk && caps.ConfirmHighRiskShell {
+				return agent.ToolExecutionResult{Content: "高危命令受安全防线保护，必须经过用户点击确认卡上的『确认执行』后方可执行。", IsError: true}, nil, true
+			}
+		}
 		res, err := p.execShellExec(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, "", "", call.ID, call.Arguments, caps.PermissionMode, onProgress)
 		return res, err, true
 
@@ -1354,6 +1364,9 @@ func (p *ClientToolProvider) execShellExec(
 		}, nil
 	}
 
+	if res.SessionID != "" {
+		p.registerShellSessionOwner(res.SessionID, userID, botID, instanceID)
+	}
 	outContent := res.Content
 	if outContent == "" && res.SessionID != "" {
 		outContent = mustMarshalAny(map[string]any{
@@ -1394,6 +1407,9 @@ func (p *ClientToolProvider) execShellOutput(ctx context.Context, execCtx agent.
 	if args.SessionID == "" {
 		return agent.ToolExecutionResult{Content: "shell_output 缺少必填参数 session_id", IsError: true}, nil
 	}
+	if err := p.verifyShellSessionOwner(args.SessionID, execCtx.UserID, execCtx.BotID, execCtx.ClientInstanceID); err != nil {
+		return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, nil
+	}
 	if args.LimitBytes <= 0 || args.LimitBytes > 65536 {
 		args.LimitBytes = 30000
 	}
@@ -1433,6 +1449,9 @@ func (p *ClientToolProvider) execShellKill(ctx context.Context, execCtx agent.Ex
 	if args.SessionID == "" {
 		return agent.ToolExecutionResult{Content: "shell_kill 缺少必填参数 session_id", IsError: true}, nil
 	}
+	if err := p.verifyShellSessionOwner(args.SessionID, execCtx.UserID, execCtx.BotID, execCtx.ClientInstanceID); err != nil {
+		return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, nil
+	}
 	normArgs, _ := json.Marshal(args)
 	wsCallID := firstNonEmpty(call.ID, "shkill_"+uuid.NewString())
 	res, err := p.hub.InvokeTool(ctx, execCtx.UserID, execCtx.ClientInstanceID, protocol.WSToolInvokePayload{
@@ -1449,6 +1468,7 @@ func (p *ClientToolProvider) execShellKill(ctx context.Context, execCtx agent.Ex
 	if !res.OK {
 		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "停止命令失败"), IsError: true}, nil
 	}
+	p.deleteShellSessionOwner(args.SessionID)
 	summary := firstNonEmpty(res.Summary, fmt.Sprintf("已停止后台命令会话 %s", args.SessionID))
 	return agent.ToolExecutionResult{
 		Content:     firstNonEmpty(res.Content, mustMarshalAny(map[string]any{"ok": true, "session_id": args.SessionID, "stopped": true})),

@@ -73,6 +73,7 @@ func Analyze(command string) Analysis {
 const maxAnalyzeDepth = 4
 
 var (
+	reLineContinuation   = regexp.MustCompile(`\\\r?\n`)
 	reSQLDestructive     = regexp.MustCompile(`(?i)\b(drop\s+(table|database|schema|index|view|trigger|function)|truncate\s+(table\s+)?[a-z0-9_.\"` + "`" + `]+|delete\s+from\s+[a-z0-9_.\"` + "`" + `]+\s*(?:$|;|"|'|\\))`)
 	rePSDownloadExec     = regexp.MustCompile(`(?i)(invoke-expression|\biex\b|downloadstring|downloadfile|frombase64string|-enc(?:odedcommand)?\b)`)
 	reSensitiveRawPath   = regexp.MustCompile(`(?i)(?:^|[\s"'=:@/\\])(~?/\.ssh\b|~/.aws\b|~/.kube\b|~/.gnupg\b|/etc/shadow\b|/etc/sudoers\b|/etc/passwd\b|%userprofile%[\\/]\.ssh\b|%appdata%[\\/].*keychain)`)
@@ -117,24 +118,28 @@ func analyzeDepth(command string, depth int) Analysis {
 		}
 	}
 
+	// Normalize backslash-newline line continuations on a copy for raw pattern checks so
+	// split keywords like "DRO\\\nP TABLE" or "i\\\nex" cannot evade static detection.
+	joinedRaw := reLineContinuation.ReplaceAllString(trimmed, "")
+
 	// Raw obfuscation / destructive SQL / process-substitution / PowerShell encoded patterns.
-	if reObfuscationPattern.MatchString(trimmed) {
+	if reObfuscationPattern.MatchString(trimmed) || reObfuscationPattern.MatchString(joinedRaw) {
 		addRisk(TierHighRisk, "obfuscated or decoded shell execution")
 	}
-	if reProcessSubExec.MatchString(trimmed) {
+	if reProcessSubExec.MatchString(trimmed) || reProcessSubExec.MatchString(joinedRaw) {
 		addRisk(TierHighRisk, "remote download executed via process substitution")
 	}
-	if reSQLDestructive.MatchString(trimmed) {
+	if reSQLDestructive.MatchString(trimmed) || reSQLDestructive.MatchString(joinedRaw) {
 		addRisk(TierHighRisk, "destructive SQL statement (DROP/TRUNCATE/unfiltered DELETE)")
 	}
-	if rePSDownloadExec.MatchString(trimmed) {
+	if rePSDownloadExec.MatchString(trimmed) || rePSDownloadExec.MatchString(joinedRaw) {
 		addRisk(TierHighRisk, "PowerShell dynamic/encoded execution (IEX/EncodedCommand)")
 	}
-	if reSensitiveRawPath.MatchString(trimmed) {
+	if reSensitiveRawPath.MatchString(trimmed) || reSensitiveRawPath.MatchString(joinedRaw) {
 		addRisk(TierHighRisk, "references sensitive system or credential path")
 	}
 
-	tokens, subshells, syntaxErr := tokenizeShell(trimmed)
+	tokens, subshells, procSubs, syntaxErr := tokenizeShell(trimmed)
 	if syntaxErr != "" {
 		// Conservative: unclosed quotes, unclosed subshell, or malformed escaping -> high_risk.
 		addRisk(TierHighRisk, "malformed or unclosed shell syntax: "+syntaxErr)
@@ -148,6 +153,18 @@ func analyzeDepth(command string, depth int) Analysis {
 				addRisk(subRes.Tier, "subshell: "+r)
 			}
 			addRisk(subRes.Tier, "")
+		}
+	}
+
+	// Process substitution <(...) / >(...) is conservatively escalated to high_risk and its
+	// inner command is also recursively inspected for complete reason attribution.
+	for _, ps := range procSubs {
+		addRisk(TierHighRisk, "process substitution <(...) or >(...)")
+		if strings.TrimSpace(ps) != "" {
+			subRes := analyzeDepth(ps, depth+1)
+			for _, r := range subRes.Reasons {
+				addRisk(maxTier(TierHighRisk, subRes.Tier), "process substitution: "+r)
+			}
 		}
 	}
 
@@ -214,8 +231,9 @@ type shellToken struct {
 	quoted bool
 }
 
-// tokenizeShell splits a shell command into words & operators while extracting $(...) and `...` subshells.
-func tokenizeShell(input string) (tokens []shellToken, subshells []string, syntaxErr string) {
+// tokenizeShell splits a shell command into words & operators while extracting $(...), `...`,
+// and <(...)/ >(...) process substitutions.
+func tokenizeShell(input string) (tokens []shellToken, subshells []string, procSubs []string, syntaxErr string) {
 	var cur strings.Builder
 	var curRaw strings.Builder
 	inWord := false
@@ -310,6 +328,19 @@ func tokenizeShell(input string) (tokens []shellToken, subshells []string, synta
 			}
 			continue
 		}
+		// Process substitution <(...) or >(...) outside quotes.
+		if (c == '<' || c == '>') && i+1 < n && input[i+1] == '(' {
+			sub, nextIdx, ok := extractDollarSubshell(input, i)
+			if !ok && syntaxErr == "" {
+				syntaxErr = "unclosed process substitution"
+			}
+			procSubs = append(procSubs, sub)
+			inWord = true
+			cur.WriteString(input[i:nextIdx])
+			curRaw.WriteString(input[i:nextIdx])
+			i = nextIdx
+			continue
+		}
 		if c == '>' {
 			// Handle numeric fd prefix already in cur like "1" or "2".
 			if inWord && isAllDigits(cur.String()) {
@@ -366,8 +397,17 @@ func tokenizeShell(input string) (tokens []shellToken, subshells []string, synta
 				ch := input[i]
 				if ch == '\\' && i+1 < n {
 					next := input[i+1]
+					// POSIX double-quote line continuation (\ + LF or \ + CRLF) removes both characters.
+					if next == '\n' {
+						i += 2
+						continue
+					}
+					if next == '\r' && i+2 < n && input[i+2] == '\n' {
+						i += 3
+						continue
+					}
 					// Only treat POSIX double-quote escapes as escapes so Windows paths like "C:\Users\foo" survive intact.
-					if next == '"' || next == '\\' || next == '$' || next == '`' || next == '\n' {
+					if next == '"' || next == '\\' || next == '$' || next == '`' {
 						cur.WriteByte(next)
 						curRaw.WriteByte(ch)
 						curRaw.WriteByte(next)
@@ -468,8 +508,13 @@ func tokenizeShell(input string) (tokens []shellToken, subshells []string, synta
 				continue
 			}
 			if next == '\n' {
-				// Line continuation.
+				// POSIX line continuation.
 				i += 2
+				continue
+			}
+			if next == '\r' && i+2 < n && input[i+2] == '\n' {
+				// CRLF line continuation.
+				i += 3
 				continue
 			}
 			cur.WriteByte(next)
@@ -484,7 +529,7 @@ func tokenizeShell(input string) (tokens []shellToken, subshells []string, synta
 		i++
 	}
 	flushWord()
-	return tokens, subshells, syntaxErr
+	return tokens, subshells, procSubs, syntaxErr
 }
 
 func looksLikeWindowsPathInProgress(s string) bool {
@@ -694,9 +739,12 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 		}
 	}
 
-	// Strip leading environment variable assignments (FOO=bar ...).
+	// Strip leading environment variable assignments (FOO=bar ...), escalating dangerous loader/hook vars.
 	startIdx := 0
 	for startIdx < len(words) && !words[startIdx].quoted && reEnvAssign.MatchString(words[startIdx].text) {
+		if isDangerousEnvAssignment(words[startIdx].text) {
+			add(TierHighRisk, "dangerous environment variable injection: "+words[startIdx].text)
+		}
 		startIdx++
 	}
 	if startIdx >= len(words) {
@@ -709,6 +757,32 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 	info.cmdName = cmd
 
 	// Handle transparent wrappers (env, command, nohup, time, nice, timeout).
+	if cmd == "env" {
+		for i := 0; i < len(words[1:]); i++ {
+			t := words[1+i].text
+			if isDangerousEnvAssignment(t) {
+				add(TierHighRisk, "env sets dangerous variable: "+t)
+			}
+			if t == "-S" || t == "--split-string" || strings.HasPrefix(t, "--split-string=") {
+				payload := ""
+				if strings.HasPrefix(t, "--split-string=") {
+					payload = strings.TrimPrefix(t, "--split-string=")
+				} else if i+1 < len(words[1:]) {
+					payload = words[1+i+1].text
+				}
+				if payload != "" {
+					sub := analyzeDepth(payload, depth+1)
+					for _, r := range sub.Reasons {
+						add(sub.Tier, "env -S: "+r)
+					}
+					add(maxTier(TierWrite, sub.Tier), "env -S split-string execution")
+				} else {
+					add(TierHighRisk, "env -S split-string execution")
+				}
+				return info
+			}
+		}
+	}
 	if unwrapped, ok := peelTransparentWrapper(cmd, words[1:]); ok {
 		if len(unwrapped) == 0 {
 			// Bare `env` prints environment; read-only.
@@ -732,6 +806,9 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 		}
 		sub := analyzeStage(subWords, depth+1)
 		info.cmdName = sub.cmdName
+		if sub.cmdName == "rm" {
+			add(TierHighRisk, "xargs invokes bulk file deletion via rm")
+		}
 		for _, r := range sub.reasons {
 			add(sub.tier, r)
 		}
@@ -741,6 +818,14 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 
 	// Handle shell wrapper invocations: sh -c "...", bash -c "...", zsh -c "...", cmd /c "...", powershell -Command "..."
 	if isShellWrapperCmd(cmd) {
+		if cmd == "powershell" || cmd == "pwsh" {
+			for _, a := range args {
+				if isPowerShellEncodedFlag(a) {
+					add(TierHighRisk, "PowerShell encoded command flag: "+a)
+					return info
+				}
+			}
+		}
 		if payload, hasPayload := extractShellWrapperPayload(cmd, args); hasPayload {
 			sub := analyzeDepth(payload, depth+1)
 			for _, r := range sub.Reasons {
@@ -752,14 +837,6 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 				add(TierWrite, cmd+" wrapper with variable expansion")
 			}
 			return info
-		}
-		// Invoking shell with a script or unknown flags without inline payload -> at least write (or high_risk if -e/-enc).
-		for _, a := range args {
-			al := strings.ToLower(a)
-			if al == "-enc" || al == "-encodedcommand" || al == "-e" && (cmd == "powershell" || cmd == "pwsh") {
-				add(TierHighRisk, "PowerShell encoded command flag")
-				return info
-			}
 		}
 		add(TierWrite, "invokes shell interpreter: "+cmd)
 		return info
@@ -819,7 +896,7 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 		return info
 
 	case "find":
-		tier, reason := classifyFindCommand(args)
+		tier, reason := classifyFindCommand(words[1:], depth)
 		add(tier, reason)
 		return info
 
@@ -843,8 +920,12 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 		add(tier, reason)
 		return info
 
-	case "go", "npm", "pnpm", "yarn", "cargo", "python", "python3", "node", "rustc":
+	case "go", "npm", "pnpm", "yarn", "cargo", "python", "python3", "node", "ruby", "perl", "php", "rustc":
 		if isReadOnlyToolVersionOrQuery(cmd, args) {
+			return info
+		}
+		if reason, high := checkInlineScriptEval(cmd, args); high {
+			add(TierHighRisk, reason)
 			return info
 		}
 		add(TierWrite, "build/runtime command: "+cmd)
@@ -1016,6 +1097,14 @@ func extractShellWrapperPayload(cmd string, args []string) (string, bool) {
 					return strings.Join(args[i+1:], " "), true
 				}
 			}
+			// Handle Windows glued syntax like cmd /c"del /s /f ..."
+			if (strings.HasPrefix(al, "/c") || strings.HasPrefix(al, "/k")) && len(args[i]) > 2 {
+				rest := strings.TrimSpace(args[i][2:])
+				if i+1 < len(args) {
+					rest = rest + " " + strings.Join(args[i+1:], " ")
+				}
+				return strings.TrimSpace(rest), true
+			}
 		}
 	case "powershell", "pwsh":
 		for i := 0; i < len(args); i++ {
@@ -1124,8 +1213,10 @@ func checkAlwaysHighRiskCmd(cmd string, args []string) (string, bool) {
 	switch cmd {
 	case "sudo", "su", "doas", "pkexec", "runas":
 		return "privilege escalation via " + cmd, true
-	case "eval":
-		return "dynamic code evaluation via eval", true
+	case "eval", "exec", "source", ".":
+		return "dynamic shell evaluation/execution via " + cmd, true
+	case "osascript", "wscript", "cscript", "mshta":
+		return "OS automation/script host execution via " + cmd, true
 	case "invoke-expression", "iex":
 		return "PowerShell Invoke-Expression dynamic execution", true
 	case "dd", "mkfs", "fdisk", "parted", "gdisk", "diskutil", "diskpart", "format", "bcdedit", "wipefs", "shred", "srm", "mount", "umount":
@@ -1373,22 +1464,105 @@ func classifyGitCommand(args []string) (RiskTier, string) {
 	}
 }
 
-func classifyFindCommand(args []string) (RiskTier, string) {
-	for i, a := range args {
+func isDangerousEnvAssignment(assign string) bool {
+	idx := strings.IndexByte(assign, '=')
+	if idx <= 0 {
+		return false
+	}
+	name := strings.ToUpper(strings.TrimSpace(assign[:idx]))
+	switch name {
+	case "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+		"BASH_ENV", "ENV", "PROMPT_COMMAND", "IFS",
+		"PYTHONSTARTUP", "NODE_OPTIONS", "RUBYOPT", "PERL5OPT":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPowerShellEncodedFlag(arg string) bool {
+	al := strings.ToLower(strings.TrimSpace(arg))
+	if len(al) < 2 || (!strings.HasPrefix(al, "-") && !strings.HasPrefix(al, "/")) {
+		return false
+	}
+	norm := "-" + al[1:]
+	return norm == "-ec" || strings.HasPrefix("-encodedcommand", norm)
+}
+
+func checkInlineScriptEval(cmd string, args []string) (string, bool) {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		al := strings.ToLower(a)
+		switch cmd {
+		case "python", "python3":
+			if a == "-c" || strings.HasPrefix(a, "-c") && !strings.HasPrefix(a, "--") {
+				return "inline Python execution via " + cmd + " -c", true
+			}
+		case "node":
+			if al == "-e" || al == "--eval" || al == "-p" || al == "--print" || strings.HasPrefix(al, "--eval=") || strings.HasPrefix(al, "--print=") {
+				return "inline Node.js execution via node " + a, true
+			}
+		case "ruby":
+			if a == "-e" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a[1:], "e")) {
+				return "inline Ruby execution via ruby -e", true
+			}
+		case "perl":
+			if a == "-e" || a == "-E" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "eE")) {
+				return "inline Perl execution via perl -e", true
+			}
+		case "php":
+			if a == "-r" || a == "-R" {
+				return "inline PHP execution via php " + a, true
+			}
+		}
+	}
+	return "", false
+}
+
+func classifyFindCommand(argTokens []shellToken, depth int) (RiskTier, string) {
+	tier := TierRead
+	reason := ""
+	for i := 0; i < len(argTokens); i++ {
+		a := argTokens[i].text
 		if a == "-delete" {
 			return TierHighRisk, "find -delete removes files"
 		}
 		if a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir" {
-			if i+1 < len(args) {
-				sub := normalizeCmdName(args[i+1])
-				if sub == "rm" || sub == "sh" || sub == "bash" || sub == "chmod" || sub == "chown" {
-					return TierHighRisk, "find -exec invokes high-risk command: " + sub
+			var subTokens []shellToken
+			j := i + 1
+			for j < len(argTokens) {
+				t := argTokens[j].text
+				if t == ";" || t == "+" {
+					break
 				}
+				subTokens = append(subTokens, argTokens[j])
+				j++
 			}
-			return TierWrite, "find -exec invokes subcommand"
+			i = j
+			if len(subTokens) == 0 {
+				return TierHighRisk, "find -exec with empty subcommand"
+			}
+			subCmd := normalizeCmdName(subTokens[0].text)
+			if subCmd == "rm" {
+				return TierHighRisk, "find -exec invokes high-risk command: rm"
+			}
+			subInfo := analyzeStage(subTokens, depth+1)
+			if subInfo.tier == TierHighRisk {
+				subReason := "find -exec invokes high-risk command: " + subCmd
+				if len(subInfo.reasons) > 0 {
+					subReason = "find -exec: " + subInfo.reasons[0]
+				}
+				return TierHighRisk, subReason
+			}
+			if tierRank(TierWrite) > tierRank(tier) {
+				tier = TierWrite
+				reason = "find -exec invokes subcommand: " + subCmd
+			}
 		}
 	}
-	return TierRead, ""
+	return tier, reason
 }
 
 func hasSedInPlace(args []string) bool {

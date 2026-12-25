@@ -587,6 +587,9 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 		// If POST /v1/approvals/{id}/stop already CAS-transitioned executing -> stopped, honor stopped cleanly.
 		if errors.Is(err, store.ErrNotFound) {
 			if currentRow, gErr := s.store.GetToolApprovalByID(postCtx, userID, approvalID); gErr == nil && currentRow.Status == protocol.ToolApprovalStopped {
+				if clientRes != nil && strings.TrimSpace(clientRes.OutputPreview) != "" {
+					s.broadcastApprovalUpdated(postCtx, currentRow)
+				}
 				return protocol.ApprovalDecisionResponse{
 					Approval: currentRow.ToDTO(),
 				}, nil

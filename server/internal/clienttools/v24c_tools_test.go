@@ -432,3 +432,178 @@ func TestV24C_FileReadMultimodalImageVisionGuard(t *testing.T) {
 		t.Fatalf("expected graceful non-vision degradation, got res=%+v err=%v", resNoVision, err)
 	}
 }
+
+func TestV24C_ShellSessionOwnershipAndDirectExecRedLine(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := newRecordingStateCache()
+	authSvc, u, tok := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+
+	hub := NewHub(authSvc, bus, cache, HubOptions{NodeID: "node-own"})
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"dev-own"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	caps := protocol.ClientCapabilitiesDTO{
+		Platform:             "macos",
+		PermissionMode:       protocol.ClientPermissionAllowAll,
+		ShellExec:            true,
+		ConfirmHighRiskShell: true,
+	}
+	sendHelloAndReadAck(t, ctx, conn, caps)
+
+	go func() {
+		for {
+			_, raw, rErr := conn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var env protocol.WSClientEnvelope
+			if json.Unmarshal(raw, &env) != nil || env.Type != protocol.WSMsgToolInvoke {
+				continue
+			}
+			var inv protocol.WSToolInvokePayload
+			_ = json.Unmarshal(env.Payload, &inv)
+			var res protocol.WSToolResultPayload
+			switch inv.ToolName {
+			case "shell_exec":
+				res = protocol.WSToolResultPayload{
+					CallID:    inv.CallID,
+					ToolName:  "shell_exec",
+					OK:        true,
+					SessionID: "sh_owner_01",
+					Content:   `{"ok":true,"session_id":"sh_owner_01"}`,
+				}
+			default:
+				res = protocol.WSToolResultPayload{
+					CallID:   inv.CallID,
+					ToolName: inv.ToolName,
+					OK:       true,
+					Content:  `{"ok":true}`,
+				}
+			}
+			pRaw, _ := json.Marshal(res)
+			out, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolResult, CallID: inv.CallID, Payload: pRaw})
+			_ = conn.Write(ctx, websocket.MessageText, out)
+		}
+	}()
+
+	prov := NewClientToolProvider(hub, nil)
+
+	// 1. Direct Execute of high-risk shell_exec MUST be rejected server-side even in allow_all when ConfirmHighRiskShell=true.
+	highRes, err := prov.Execute(ctx, agent.ExecutionContext{
+		UserID:             u.ID,
+		BotID:              "bot-1",
+		AllowClientTools:   true,
+		ClientOnline:       true,
+		ClientInstanceID:   "dev-own",
+		ClientCapabilities: &caps,
+	}, llm.ToolCall{
+		ID:        "sh-high-direct",
+		Name:      "shell_exec",
+		Arguments: json.RawMessage(`{"command":"python3 -c 'print(1)'"}`),
+	})
+	if err != nil || !highRes.IsError || !strings.Contains(highRes.Content, "确认执行") {
+		t.Fatalf("expected direct high-risk shell_exec blocked server-side, got res=%+v err=%v", highRes, err)
+	}
+
+	// 2. Direct Execute of shell_exec in tiered mode MUST be rejected server-side.
+	tieredCaps := caps
+	tieredCaps.PermissionMode = protocol.ClientPermissionTiered
+	tieredRes, err := prov.Execute(ctx, agent.ExecutionContext{
+		UserID:             u.ID,
+		BotID:              "bot-1",
+		AllowClientTools:   true,
+		ClientOnline:       true,
+		ClientInstanceID:   "dev-own",
+		ClientCapabilities: &tieredCaps,
+	}, llm.ToolCall{
+		ID:        "sh-tiered-direct",
+		Name:      "shell_exec",
+		Arguments: json.RawMessage(`{"command":"pwd"}`),
+	})
+	if err != nil || !tieredRes.IsError || !strings.Contains(tieredRes.Content, "分层权限") {
+		t.Fatalf("expected direct tiered shell_exec blocked server-side, got res=%+v err=%v", tieredRes, err)
+	}
+
+	// 3. Start background session under bot-1, then verify bot-2 cannot call shell_output or shell_kill on it.
+	bgRes, err := prov.Execute(ctx, agent.ExecutionContext{
+		UserID:             u.ID,
+		BotID:              "bot-1",
+		AllowClientTools:   true,
+		ClientOnline:       true,
+		ClientInstanceID:   "dev-own",
+		ClientCapabilities: &caps,
+	}, llm.ToolCall{
+		ID:        "sh-bg-1",
+		Name:      "shell_exec",
+		Arguments: json.RawMessage(`{"command":"pwd","background":true}`),
+	})
+	if err != nil || bgRes.IsError {
+		t.Fatalf("expected benign bg shell_exec to succeed, got res=%+v err=%v", bgRes, err)
+	}
+
+	crossOut, err := prov.Execute(ctx, agent.ExecutionContext{
+		UserID:             u.ID,
+		BotID:              "bot-2",
+		AllowClientTools:   true,
+		ClientOnline:       true,
+		ClientInstanceID:   "dev-own",
+		ClientCapabilities: &caps,
+	}, llm.ToolCall{
+		ID:        "sh-out-b2",
+		Name:      "shell_output",
+		Arguments: json.RawMessage(`{"session_id":"sh_owner_01"}`),
+	})
+	if err != nil || !crossOut.IsError || !strings.Contains(crossOut.Content, "无权访问") {
+		t.Fatalf("expected cross-bot shell_output rejected server-side, got res=%+v err=%v", crossOut, err)
+	}
+
+	crossKill, err := prov.Execute(ctx, agent.ExecutionContext{
+		UserID:             u.ID,
+		BotID:              "bot-2",
+		AllowClientTools:   true,
+		ClientOnline:       true,
+		ClientInstanceID:   "dev-own",
+		ClientCapabilities: &caps,
+	}, llm.ToolCall{
+		ID:        "sh-kill-b2",
+		Name:      "shell_kill",
+		Arguments: json.RawMessage(`{"session_id":"sh_owner_01"}`),
+	})
+	if err != nil || !crossKill.IsError || !strings.Contains(crossKill.Content, "无权访问") {
+		t.Fatalf("expected cross-bot shell_kill rejected server-side, got res=%+v err=%v", crossKill, err)
+	}
+
+	// Owner bot-1 succeeds.
+	ownKill, err := prov.Execute(ctx, agent.ExecutionContext{
+		UserID:             u.ID,
+		BotID:              "bot-1",
+		AllowClientTools:   true,
+		ClientOnline:       true,
+		ClientInstanceID:   "dev-own",
+		ClientCapabilities: &caps,
+	}, llm.ToolCall{
+		ID:        "sh-kill-b1",
+		Name:      "shell_kill",
+		Arguments: json.RawMessage(`{"session_id":"sh_owner_01"}`),
+	})
+	if err != nil || ownKill.IsError {
+		t.Fatalf("expected owner bot-1 shell_kill to succeed, got res=%+v err=%v", ownKill, err)
+	}
+}

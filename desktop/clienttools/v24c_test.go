@@ -6,8 +6,11 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -664,14 +667,155 @@ func TestV24C_ShellSecurityGuardsThrottleProcessTreeAndBackground(t *testing.T) 
 	cfg.PermissionMode = protocol.ClientPermissionAllowAll
 	mu.Unlock()
 	bigRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
-		CallID:    "sh-big",
-		ToolName:  "shell_exec",
-		Arguments: mustJSON(t, map[string]any{"command": `printf 'HEAD_MARKER\n'; python3 -c "print('X' * 35000)" 2>/dev/null || awk 'BEGIN{for(i=0;i<3500;i++) printf "0123456789"}'; printf '\nTAIL_MARKER\n'`}),
+		CallID:   "sh-big",
+		ToolName: "shell_exec",
+		Arguments: mustJSON(t, map[string]any{
+			"command": `printf 'HEAD_MARKER\n'; awk 'BEGIN{for(i=0;i<3500;i++) printf "0123456789"}'; printf '\nTAIL_MARKER\n'`,
+		}),
 	}, nil)
 	if !bigRes.OK || !bigRes.OutputTruncated {
 		t.Fatalf("expected OutputTruncated=true on >30K output, got ok=%v trunc=%v len=%d", bigRes.OK, bigRes.OutputTruncated, len(bigRes.Content))
 	}
 	if !strings.Contains(bigRes.Content, "HEAD_MARKER") || !strings.Contains(bigRes.Content, "TAIL_MARKER") {
 		t.Fatalf("expected 30/70 truncation to preserve both HEAD_MARKER and TAIL_MARKER")
+	}
+
+	// 9. allow_all + ConfirmHighRiskShell=true blocks inline interpreter (python3 -c) without approval token.
+	pyBlocked := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "sh-py-blocked",
+		ToolName:  "shell_exec",
+		Arguments: mustJSON(t, map[string]any{"command": `python3 -c "print(1)"`}),
+	}, nil)
+	if pyBlocked.OK || pyBlocked.ErrorCode != "high_risk_approval_required" {
+		t.Fatalf("expected python3 -c blocked by high-risk red line, got %+v", pyBlocked)
+	}
+}
+
+func TestV24C_RedTeamSecurityHardening(t *testing.T) {
+	base := t.TempDir()
+	authDir := filepath.Join(base, "work")
+	if err := os.MkdirAll(authDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	cfg := ConfigSnapshot{
+		PermissionMode:       protocol.ClientPermissionTiered,
+		ConfirmHighRiskShell: true,
+		AuthorizedDirs:       []string{authDir},
+		AllowFileWrite:       true,
+		AllowShellExec:       true,
+	}
+	exec := NewExecutor(func() ConfigSnapshot {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := cfg
+		cp.AuthorizedDirs = append([]string(nil), cfg.AuthorizedDirs...)
+		return cp
+	}, Dependencies{})
+	defer exec.Close()
+
+	ctx := context.Background()
+
+	// 1. Commit-time re-check: dry_run_diff passes, then user revokes authorized dir before commit -> commit MUST fail!
+	dryRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "dry-revoke",
+		ToolName:  "file_write",
+		Mode:      protocol.WSToolInvokeModeDryRunDiff,
+		Arguments: mustJSON(t, map[string]any{"path": "work/revoked.txt", "content": "hello"}),
+	}, nil)
+	if !dryRes.OK {
+		t.Fatalf("expected dry_run_diff to succeed, got %+v", dryRes)
+	}
+
+	mu.Lock()
+	cfg.AuthorizedDirs = nil
+	mu.Unlock()
+
+	commitRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:        "commit-revoke",
+		ApprovalID:    "appr-revoke",
+		ApprovalToken: "tok-revoke",
+		ToolName:      "file_write",
+		Mode:          protocol.WSToolInvokeModeCommit,
+		Arguments:     mustJSON(t, map[string]any{"path": "work/revoked.txt", "content": "hello"}),
+	}, nil)
+	if commitRes.OK || commitRes.ErrorCode != "no_authorized_dirs" {
+		t.Fatalf("expected commit rejected after revoking authorized dirs, got %+v", commitRes)
+	}
+	if _, err := os.Stat(filepath.Join(authDir, "revoked.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file must not be written after authorized dir revocation")
+	}
+
+	// Restore authorized dir for BotID shell ownership test.
+	mu.Lock()
+	cfg.AuthorizedDirs = []string{authDir}
+	mu.Unlock()
+
+	// 2. Shell session BotID ownership: Bot B must NOT be able to read output or kill Bot A's background shell.
+	if runtime.GOOS != "windows" {
+		bgRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:        "sh-own-bg",
+			ApprovalID:    "appr-own-bg",
+			ApprovalToken: "tok-own-bg",
+			BotID:         "bot-A",
+			ToolName:      "shell_exec",
+			Arguments:     mustJSON(t, map[string]any{"command": "echo secret-a; sleep 20", "background": true}),
+		}, nil)
+		if !bgRes.OK || bgRes.SessionID == "" {
+			t.Fatalf("failed to start bot-A bg shell: %+v", bgRes)
+		}
+
+		// Cross-bot shell_output MUST fail with permission_denied.
+		outB := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:    "sh-own-out-b",
+			BotID:     "bot-B",
+			ToolName:  "shell_output",
+			Arguments: mustJSON(t, map[string]any{"session_id": bgRes.SessionID}),
+		}, nil)
+		if outB.OK || outB.ErrorCode != "permission_denied" {
+			t.Fatalf("expected cross-bot shell_output denied, got %+v", outB)
+		}
+
+		// Cross-bot shell_kill MUST fail with permission_denied and leave session alive.
+		killB := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:    "sh-own-kill-b",
+			BotID:     "bot-B",
+			ToolName:  "shell_kill",
+			Arguments: mustJSON(t, map[string]any{"session_id": bgRes.SessionID}),
+		}, nil)
+		if killB.OK || killB.ErrorCode != "permission_denied" {
+			t.Fatalf("expected cross-bot shell_kill denied, got %+v", killB)
+		}
+		if exec.ActiveShellCount() != 1 {
+			t.Fatalf("bot-A shell must still be running after unauthorized bot-B kill")
+		}
+
+		// Owner Bot A can read & kill cleanly.
+		killA := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:    "sh-own-kill-a",
+			BotID:     "bot-A",
+			ToolName:  "shell_kill",
+			Arguments: mustJSON(t, map[string]any{"session_id": bgRes.SessionID}),
+		}, nil)
+		if !killA.OK {
+			t.Fatalf("expected owner bot-A shell_kill to succeed, got %+v", killA)
+		}
+	}
+
+	// 3. Image decompression-bomb dimension guard: valid PNG IHDR claiming 30000x30000 MUST be rejected before pixel decode.
+	ihdrBody := []byte{
+		'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x75, 0x30, // width = 30000
+		0x00, 0x00, 0x75, 0x30, // height = 30000
+		0x08, 0x02, 0x00, 0x00, 0x00, // bit depth 8, RGB
+	}
+	var bombBuf bytes.Buffer
+	bombBuf.Write([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A})
+	_ = binary.Write(&bombBuf, binary.BigEndian, uint32(13))
+	bombBuf.Write(ihdrBody)
+	_ = binary.Write(&bombBuf, binary.BigEndian, crc32.ChecksumIEEE(ihdrBody))
+	if _, _, _, err := decodeAndResizeLocalImage(bombBuf.Bytes()); err == nil || !strings.Contains(err.Error(), "内存溢出") {
+		t.Fatalf("expected decompression-bomb PNG rejected before pixel decode, got err=%v", err)
 	}
 }

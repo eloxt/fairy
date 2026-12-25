@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -168,8 +169,12 @@ func (e *Executor) execFileGlob(ctx context.Context, cfg ConfigSnapshot, req pro
 			if err != nil {
 				continue
 			}
+			cleanRR := filepath.Clean(rr)
+			if blocked, _ := filesecurity.CheckSensitivePath(cleanRR); blocked {
+				continue
+			}
 			roots = append(roots, walkRoot{
-				realPath: filepath.Clean(rr),
+				realPath: cleanRR,
 				alias:    d.Alias,
 				prefix:   d.Alias,
 			})
@@ -395,7 +400,11 @@ func (e *Executor) execFileGrep(ctx context.Context, cfg ConfigSnapshot, req pro
 			if err != nil {
 				continue
 			}
-			roots = append(roots, walkRoot{realPath: filepath.Clean(rr), prefix: d.Alias})
+			cleanRR := filepath.Clean(rr)
+			if blocked, _ := filesecurity.CheckSensitivePath(cleanRR); blocked {
+				continue
+			}
+			roots = append(roots, walkRoot{realPath: cleanRR, prefix: d.Alias})
 		}
 	}
 
@@ -579,8 +588,8 @@ func (e *Executor) execFileGrep(ctx context.Context, cfg ConfigSnapshot, req pro
 }
 
 func grepSingleFile(cand grepCandidate, re *regexp.Regexp, maxPerFile int) []grepMatch {
-	raw, err := os.ReadFile(cand.realPath)
-	if err != nil || len(raw) == 0 || len(raw) > maxGrepFileBytes {
+	raw, _, err := readRegularFileBounded(cand.realPath, maxGrepFileBytes)
+	if err != nil || len(raw) == 0 {
 		return nil
 	}
 	sniff := raw
@@ -655,21 +664,19 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 		return fileErrResult(req, code, msg)
 	}
 
-	info, err := os.Stat(resolved.RealPath)
+	raw, info, err := readRegularFileBounded(resolved.RealPath, localDocMaxBytes)
 	if err != nil {
+		if errors.Is(err, errLocalIsDir) {
+			return fileErrResult(req, "is_directory", "目标路径是一个文件夹，请使用 file_glob 列出其中文件。")
+		}
+		if errors.Is(err, errLocalNotRegular) {
+			return fileErrResult(req, "invalid_file", "目标路径不是普通文件，无法读取。")
+		}
+		if errors.Is(err, errLocalFileTooLarge) {
+			return fileErrResult(req, "file_too_large", "目标文件超过 20 MiB 读取上限。")
+		}
 		code, msg := mapFileSecurityError(err)
 		return fileErrResult(req, code, msg)
-	}
-	if info.IsDir() {
-		return fileErrResult(req, "is_directory", "目标路径是一个文件夹，请使用 file_glob 列出其中文件。")
-	}
-	if info.Size() > localDocMaxBytes {
-		return fileErrResult(req, "file_too_large", "目标文件超过 20 MiB 读取上限。")
-	}
-
-	raw, err := os.ReadFile(resolved.RealPath)
-	if err != nil {
-		return fileErrResult(req, "io_error", fmt.Sprintf("读取本地文件失败：%v", err))
 	}
 
 	ext := strings.ToLower(filepath.Ext(resolved.RealPath))
@@ -734,7 +741,7 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 	}
 
 	// 4. Text / code / structured file branch
-	if info.Size() > maxTextReadBytes {
+	if int64(len(raw)) > maxTextReadBytes || info.Size() > maxTextReadBytes {
 		return fileErrResult(req, "file_too_large", "文本文件超过 10 MiB 读取上限。")
 	}
 	sniff := raw
@@ -874,8 +881,14 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 				return fileErrResult(req, code, msg)
 			}
 		}
-		rawOld, rErr := os.ReadFile(resolved.RealPath)
+		rawOld, _, rErr := readRegularFileBounded(resolved.RealPath, maxTextReadBytes)
 		if rErr != nil {
+			if errors.Is(rErr, errLocalFileTooLarge) {
+				return fileErrResult(req, "file_too_large", "已有目标文件超过 10 MiB 覆写预检上限。")
+			}
+			if errors.Is(rErr, errLocalNotRegular) {
+				return fileErrResult(req, "invalid_file", "目标路径不是普通文件，无法覆写。")
+			}
 			return fileErrResult(req, "io_error", fmt.Sprintf("读取已有文件失败：%v", rErr))
 		}
 		actualHash = sha256HexBytes(rawOld)
@@ -1000,21 +1013,19 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		code, msg := mapFileSecurityError(err)
 		return fileErrResult(req, code, msg)
 	}
-	st, err := os.Stat(resolved.RealPath)
+	rawOld, st, err := readRegularFileBounded(resolved.RealPath, maxFileWriteBytes)
 	if err != nil {
+		if errors.Is(err, errLocalIsDir) {
+			return fileErrResult(req, "is_directory", "目标路径是一个文件夹，无法编辑。")
+		}
+		if errors.Is(err, errLocalNotRegular) {
+			return fileErrResult(req, "invalid_file", "目标路径不是普通文件，无法编辑。")
+		}
+		if errors.Is(err, errLocalFileTooLarge) {
+			return fileErrResult(req, "file_too_large", "目标文件超过 2 MiB 编辑上限。")
+		}
 		code, msg := mapFileSecurityError(err)
 		return fileErrResult(req, code, msg)
-	}
-	if st.IsDir() {
-		return fileErrResult(req, "is_directory", "目标路径是一个文件夹，无法编辑。")
-	}
-	if st.Size() > maxFileWriteBytes {
-		return fileErrResult(req, "file_too_large", "目标文件超过 2 MiB 编辑上限。")
-	}
-
-	rawOld, err := os.ReadFile(resolved.RealPath)
-	if err != nil {
-		return fileErrResult(req, "io_error", fmt.Sprintf("读取目标文件失败：%v", err))
 	}
 	sniff := rawOld
 	if len(sniff) > textSniffBytes {
@@ -1193,7 +1204,10 @@ func atomicWriteFileInDir(targetPath string, data []byte, perm os.FileMode, dirs
 		_ = os.Chmod(tmpPath, perm)
 	}
 
-	// Final pre-rename TOCTOU check on target path.
+	// Final pre-rename TOCTOU check on target path and all ancestor directories.
+	if err := rejectEscapingSymlinkAncestors(targetPath, realRoots); err != nil {
+		return err
+	}
 	if lst, err := os.Lstat(targetPath); err == nil && lst.Mode()&os.ModeSymlink != 0 {
 		realLink, evalErr := filepath.EvalSymlinks(targetPath)
 		if evalErr != nil {
@@ -1209,6 +1223,46 @@ func atomicWriteFileInDir(targetPath string, data []byte, perm os.FileMode, dirs
 	}
 	cleanup = false
 	return nil
+}
+
+var (
+	errLocalIsDir        = errors.New("is_directory")
+	errLocalNotRegular   = errors.New("not_regular_file")
+	errLocalFileTooLarge = errors.New("file_too_large")
+)
+
+func readRegularFileBounded(filePath string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if st.IsDir() {
+		return nil, st, errLocalIsDir
+	}
+	if !st.Mode().IsRegular() {
+		return nil, st, errLocalNotRegular
+	}
+	if maxBytes > 0 && st.Size() > maxBytes {
+		return nil, st, errLocalFileTooLarge
+	}
+	if maxBytes <= 0 {
+		data, rErr := io.ReadAll(f)
+		return data, st, rErr
+	}
+	data, rErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if rErr != nil {
+		return nil, st, rErr
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, st, errLocalFileTooLarge
+	}
+	return data, st, nil
 }
 
 func sha256HexBytes(data []byte) string {

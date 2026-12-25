@@ -247,14 +247,18 @@ func ExtractHTMLToMarkdown(raw []byte, pageURL string) (string, string) {
 }
 
 func findHTMLTitle(n *html.Node) string {
-	if n == nil {
+	return findHTMLTitleDepth(n, 0)
+}
+
+func findHTMLTitleDepth(n *html.Node, depth int) string {
+	if n == nil || depth >= maxHTMLRenderDepth {
 		return ""
 	}
 	if n.Type == html.ElementNode && strings.EqualFold(n.Data, "title") {
-		return collectPlainText(n)
+		return collectPlainTextDepth(n, depth)
 	}
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		if t := findHTMLTitle(c); t != "" {
+		if t := findHTMLTitleDepth(c, depth+1); t != "" {
 			return t
 		}
 	}
@@ -262,14 +266,18 @@ func findHTMLTitle(n *html.Node) string {
 }
 
 func findFirstElement(n *html.Node, tag string) *html.Node {
-	if n == nil {
+	return findFirstElementDepth(n, tag, 0)
+}
+
+func findFirstElementDepth(n *html.Node, tag string, depth int) *html.Node {
+	if n == nil || depth >= maxHTMLRenderDepth {
 		return nil
 	}
 	if n.Type == html.ElementNode && strings.EqualFold(n.Data, tag) {
 		return n
 	}
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		if found := findFirstElement(c, tag); found != nil {
+		if found := findFirstElementDepth(c, tag, depth+1); found != nil {
 			return found
 		}
 	}

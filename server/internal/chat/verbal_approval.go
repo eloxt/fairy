@@ -11,6 +11,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
+	"github.com/eloxt/fairy/shared/shellrisk"
 )
 
 // HighRiskVerbalApprovalRefusal is the exact PM-2 refusal text required when a user tries
@@ -161,6 +162,12 @@ func (p *VerbalApprovalToolProvider) Execute(ctx context.Context, execCtx agent.
 		if row.ToolName == "shell_exec" {
 			if shellRiskTier != "read" && shellRiskTier != "write" {
 				blockVerbalApprove = true
+			} else if row.UIMeta != nil {
+				if rawCmd, ok := row.UIMeta["command"].(string); ok && strings.TrimSpace(rawCmd) != "" {
+					if shellrisk.IsHighRisk(rawCmd) {
+						blockVerbalApprove = true
+					}
+				}
 			}
 		} else if row.RiskLevel == protocol.ToolApprovalRiskDestructive {
 			blockVerbalApprove = true

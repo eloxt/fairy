@@ -407,7 +407,7 @@ func TestP2_2_AllowPrivateStillBlocksCloudMetadataIMDS(t *testing.T) {
 	}
 
 	// DNS resolving to IMDS IP MUST also be blocked under AllowPrivate=true.
-	for _, resolvedIP := range []string{"169.254.169.254", "fd00:ec2::254"} {
+	for _, resolvedIP := range []string{"169.254.169.254", "fe80::1", "fe80::1%eth0", "fd00:ec2::254"} {
 		opts := privOpts
 		opts.Resolver = func(context.Context, string, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr(resolvedIP)}, nil
@@ -415,5 +415,41 @@ func TestP2_2_AllowPrivateStillBlocksCloudMetadataIMDS(t *testing.T) {
 		if _, err := ResolveAndCheckHost(ctx, "searxng.internal", opts); !errors.Is(err, ErrSSRFBlocked) {
 			t.Fatalf("P2-2: expected ResolveAndCheckHost resolving to %s blocked with ErrSSRFBlocked even with AllowPrivate=true, got %v", resolvedIP, err)
 		}
+	}
+
+	// IsCloudMetadataIP must handle zoned IPv6 link-local and IPv4-mapped metadata IPs cleanly.
+	for _, raw := range []string{"fe80::1", "fe80::1%en0", "::ffff:169.254.169.254%eth0", "::ffff:169.254.169.254", "fd00:ec2::254"} {
+		if !IsCloudMetadataIP(netip.MustParseAddr(raw)) {
+			t.Fatalf("expected IsCloudMetadataIP(%q) = true", raw)
+		}
+	}
+
+	// AllowPrivate=true + DisableProxy=false (proxy enabled) MUST precheck DNS and block cloud metadata
+	// BEFORE ever contacting the proxy!
+	var proxyHits atomic.Int32
+	fakeProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fakeProxy.Close()
+	proxyURL, _ := url.Parse(fakeProxy.URL)
+
+	for _, metaIP := range []string{"169.254.169.254", "fe80::1", "fd00:ec2::254"} {
+		client := NewSafeHTTPClient(Options{
+			AllowPrivate:      true,
+			AllowInsecureHTTP: true,
+			DisableProxy:      false,
+			ProxyFunc:         func(*http.Request) (*url.URL, error) { return proxyURL, nil },
+			Resolver: func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr(metaIP)}, nil
+			},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://evil-imds.internal/latest/meta-data/", nil)
+		if _, err := client.Do(req); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("expected pre-proxy block for AllowPrivate=true resolving to %s, got %v", metaIP, err)
+		}
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("proxy MUST NEVER be contacted for cloud metadata targets even with AllowPrivate=true, hits=%d", proxyHits.Load())
 	}
 }

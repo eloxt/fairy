@@ -61,6 +61,7 @@ var blockedDirSegments = map[string]struct{}{
 
 var blockedExactFiles = map[string]struct{}{
 	".env":             {},
+	".envrc":           {},
 	".npmrc":           {},
 	".pypirc":          {},
 	".netrc":           {},
@@ -180,48 +181,91 @@ func CheckSensitivePath(rawPath string) (blocked bool, reason string) {
 
 	// Check every directory and leaf segment against directory blacklist and keychain pattern.
 	for _, seg := range nonEmpty {
-		lower := strings.ToLower(seg)
-		if _, ok := blockedDirSegments[lower]; ok {
-			return true, fmt.Sprintf("sensitive directory %q is blocked", seg)
-		}
-		if strings.Contains(lower, "keychain") {
-			return true, fmt.Sprintf("keychain path %q is blocked", seg)
+		for _, cand := range sensitiveSegmentVariants(seg) {
+			if _, ok := blockedDirSegments[cand]; ok {
+				return true, fmt.Sprintf("sensitive directory %q is blocked", seg)
+			}
+			if strings.Contains(cand, "keychain") {
+				return true, fmt.Sprintf("keychain path %q is blocked", seg)
+			}
 		}
 	}
 
-	// Check leaf filename patterns.
+	// Check leaf filename patterns (including Windows trailing-dot/space & NTFS ADS variants).
 	leaf := nonEmpty[len(nonEmpty)-1]
-	lowerLeaf := strings.ToLower(leaf)
-
-	if _, allowed := allowedEnvTemplates[lowerLeaf]; allowed {
+	leafVariants := sensitiveSegmentVariants(leaf)
+	if len(leafVariants) == 0 {
 		return false, ""
 	}
-	if _, exact := blockedExactFiles[lowerLeaf]; exact {
-		return true, fmt.Sprintf("sensitive file %q is blocked", leaf)
+
+	// Safe env template allowlist ONLY applies when the exact normalized leaf is a safe template
+	// (e.g. ".env.example") and has no ADS/trailing-dot obfuscation.
+	exactLower := strings.ToLower(leaf)
+	if _, allowed := allowedEnvTemplates[exactLower]; allowed {
+		return false, ""
 	}
-	if strings.HasPrefix(lowerLeaf, ".env.") {
-		return true, fmt.Sprintf("environment file %q is blocked", leaf)
-	}
-	for _, ext := range blockedFileExtensions {
-		if strings.HasSuffix(lowerLeaf, ext) {
-			return true, fmt.Sprintf("sensitive key/certificate extension %q is blocked", ext)
+
+	for _, lowerLeaf := range leafVariants {
+		if _, exact := blockedExactFiles[lowerLeaf]; exact {
+			return true, fmt.Sprintf("sensitive file %q is blocked", leaf)
 		}
-	}
-	if strings.Contains(lowerLeaf, "id_rsa") ||
-		strings.Contains(lowerLeaf, "id_ed25519") ||
-		strings.Contains(lowerLeaf, "id_ecdsa") ||
-		strings.Contains(lowerLeaf, "id_dsa") {
-		return true, fmt.Sprintf("SSH private key file %q is blocked", leaf)
-	}
-	if strings.HasSuffix(lowerLeaf, ".json") {
-		if strings.HasPrefix(lowerLeaf, "service-account") ||
-			strings.Contains(lowerLeaf, "service_account") ||
-			strings.Contains(lowerLeaf, "secret") ||
-			strings.Contains(lowerLeaf, "credential") {
-			return true, fmt.Sprintf("sensitive credential JSON %q is blocked", leaf)
+		if strings.HasPrefix(lowerLeaf, ".env.") {
+			return true, fmt.Sprintf("environment file %q is blocked", leaf)
+		}
+		for _, ext := range blockedFileExtensions {
+			if strings.HasSuffix(lowerLeaf, ext) {
+				return true, fmt.Sprintf("sensitive key/certificate extension %q is blocked", ext)
+			}
+		}
+		if strings.Contains(lowerLeaf, "id_rsa") ||
+			strings.Contains(lowerLeaf, "id_ed25519") ||
+			strings.Contains(lowerLeaf, "id_ecdsa") ||
+			strings.Contains(lowerLeaf, "id_dsa") {
+			return true, fmt.Sprintf("SSH private key file %q is blocked", leaf)
+		}
+		if strings.HasSuffix(lowerLeaf, ".json") {
+			if strings.HasPrefix(lowerLeaf, "service-account") ||
+				strings.Contains(lowerLeaf, "service_account") ||
+				strings.Contains(lowerLeaf, "secret") ||
+				strings.Contains(lowerLeaf, "credential") {
+				return true, fmt.Sprintf("sensitive credential JSON %q is blocked", leaf)
+			}
 		}
 	}
 	return false, ""
+}
+
+// sensitiveSegmentVariants produces lowercase normalized variants of a path segment,
+// stripping Windows trailing dots/spaces and NTFS Alternate Data Stream suffixes (":...").
+func sensitiveSegmentVariants(seg string) []string {
+	lower := strings.ToLower(strings.TrimSpace(seg))
+	if lower == "" {
+		return nil
+	}
+	out := []string{lower}
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		for _, existing := range out {
+			if existing == v {
+				return
+			}
+		}
+		out = append(out, v)
+	}
+	stripped := strings.TrimRight(lower, " .")
+	add(stripped)
+	if idx := strings.IndexByte(lower, ':'); idx > 0 {
+		// Skip Windows drive letter like "c:" (length 2, idx == 1).
+		if !(idx == 1 && len(lower) == 2 && lower[0] >= 'a' && lower[0] <= 'z') {
+			beforeColon := lower[:idx]
+			add(beforeColon)
+			add(strings.TrimRight(beforeColon, " ."))
+		}
+	}
+	return out
 }
 
 func hasWindowsDrivePrefix(norm string) bool {
@@ -482,10 +526,21 @@ func evalSymlinksTarget(absPath string, allowNonExistent bool) (string, error) {
 	}
 
 	// Walk upward to the closest existing ancestor, resolve symlinks there, and re-append
-	// the non-existent tail components cleanly.
+	// the non-existent tail components cleanly. Never walk past a dangling symlink.
 	var tail []string
 	cur := filepath.Clean(absPath)
 	for {
+		if lst, lErr := os.Lstat(cur); lErr == nil && lst.Mode()&os.ModeSymlink != 0 {
+			if target, rErr := os.Readlink(cur); rErr == nil {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cur), target)
+				}
+				if blocked, reason := CheckSensitivePath(target); blocked {
+					return "", fmt.Errorf("%w: %s", ErrSensitiveFileBlocked, reason)
+				}
+			}
+			return "", ErrPathOutsideAuthorizedDirs
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return "", err

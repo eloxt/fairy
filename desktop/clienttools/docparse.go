@@ -35,6 +35,10 @@ const (
 	localDocxMaxCompressRatio   = 100
 	localDocxRatioCheckMinBytes = 4 * 1024 * 1024
 	localPDFMaxDecompStream     = 8 * 1024 * 1024
+	localPDFMaxTotalDecomp      = 32 * 1024 * 1024
+	localPDFMaxStreams          = 500
+	localImageMaxPixels         = 40_000_000
+	localImageMaxDim            = 20000
 )
 
 var (
@@ -62,8 +66,19 @@ func detectLocalImageMagic(data []byte) (string, bool) {
 	return "", false
 }
 
-// decodeAndResizeLocalImage decodes PNG/JPEG/WebP/GIF purely in Go and scales width <= 1024px as JPEG.
+// decodeAndResizeLocalImage decodes PNG/JPEG/WebP/GIF purely in Go and scales width <= 1024px as JPEG,
+// rejecting decompression-bomb dimensions before allocating pixel buffers.
 func decodeAndResizeLocalImage(data []byte) ([]byte, int, int, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("图片元数据解析失败：%w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, 0, 0, errors.New("图片尺寸无效")
+	}
+	if cfg.Width > localImageMaxDim || cfg.Height > localImageMaxDim || int64(cfg.Width)*int64(cfg.Height) > localImageMaxPixels {
+		return nil, 0, 0, fmt.Errorf("图片分辨率过大（%dx%d），已拒绝解码以防止内存溢出", cfg.Width, cfg.Height)
+	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("图片解码失败：%w", err)
@@ -337,8 +352,14 @@ func extractPDFTextLocal(ctx context.Context, data []byte, pageStart, pageEnd in
 }
 
 func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd int) (string, int, bool) {
-	matches := rePDFStreamBlock.FindAllSubmatch(data, -1)
+	matches := rePDFStreamBlock.FindAllSubmatch(data, localPDFMaxStreams+1)
+	streamLimitTruncated := false
+	if len(matches) > localPDFMaxStreams {
+		matches = matches[:localPDFMaxStreams]
+		streamLimitTruncated = true
+	}
 	pageTexts := make([]string, 0, len(matches))
+	var totalDecomp int64
 
 	for _, m := range matches {
 		if ctx.Err() != nil {
@@ -352,10 +373,20 @@ func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd
 
 		raw := streamBody
 		if bytes.Contains(dict, []byte("/FlateDecode")) {
-			dec, err := inflatePDFStreamSafe(streamBody)
+			rem := localPDFMaxTotalDecomp - totalDecomp
+			if rem <= 0 {
+				streamLimitTruncated = true
+				break
+			}
+			limit := int64(localPDFMaxDecompStream)
+			if rem < limit {
+				limit = rem
+			}
+			dec, err := inflatePDFStreamSafe(streamBody, limit)
 			if err != nil {
 				continue
 			}
+			totalDecomp += int64(len(dec))
 			raw = dec
 		}
 
@@ -374,7 +405,7 @@ func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd
 		totalPages = counted
 	}
 	if len(pageTexts) == 0 {
-		return "", totalPages, false
+		return "", totalPages, streamLimitTruncated
 	}
 
 	startIdx := 0
@@ -382,7 +413,7 @@ func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd
 		startIdx = pageStart - 1
 	}
 	if startIdx >= len(pageTexts) {
-		return "", totalPages, false
+		return "", totalPages, streamLimitTruncated
 	}
 	endIdx := len(pageTexts)
 	if pageEnd > 0 && pageEnd < endIdx {
@@ -393,7 +424,7 @@ func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd
 	}
 
 	var sb strings.Builder
-	truncated := false
+	truncated := streamLimitTruncated
 	for i := startIdx; i < endIdx; i++ {
 		if sb.Len() > 0 {
 			sb.WriteString("\n\n")
@@ -415,18 +446,21 @@ func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd
 	return normalizeLocalDocText(sb.String()), totalPages, truncated
 }
 
-func inflatePDFStreamSafe(compressed []byte) ([]byte, error) {
+func inflatePDFStreamSafe(compressed []byte, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = localPDFMaxDecompStream
+	}
 	zr, err := zlib.NewReader(bytes.NewReader(bytes.TrimSpace(compressed)))
 	if err != nil {
 		return nil, err
 	}
 	defer zr.Close()
-	out, err := io.ReadAll(io.LimitReader(zr, localPDFMaxDecompStream+1))
+	out, err := io.ReadAll(io.LimitReader(zr, maxBytes+1))
 	if err != nil && len(out) == 0 {
 		return nil, err
 	}
-	if len(out) > localPDFMaxDecompStream {
-		return out[:localPDFMaxDecompStream], nil
+	if int64(len(out)) > maxBytes {
+		return out[:maxBytes], nil
 	}
 	return out, nil
 }

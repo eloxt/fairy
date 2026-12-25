@@ -32,6 +32,18 @@ func TestCheckSensitivePath(t *testing.T) {
 		{"dot env local", "project/.env.local", true},
 		{"dot env prod", "project/.env.production", true},
 		{"dot env upper", "project/.ENV.SECRET", true},
+		{"dot env exact upper", "project/.ENV", true},
+		{"dot env local mixed", "project/.Env.Local", true},
+		{"dot envrc", "project/.envrc", true},
+		{"dot env trailing dot win", "project/.env.", true},
+		{"dot env ntfs ads win", "project/.env:$DATA", true},
+		{"ssh upper tilde", "~/.SSH/id_ed25519", true},
+		{"ssh trailing dot win", "home/.ssh./id_rsa", true},
+		{"id_rsa upper", "keys/ID_RSA", true},
+		{"pem upper", "certs/SERVER.PEM", true},
+		{"pem trailing dot win", "certs/server.pem.", true},
+		{"credentials mixed", "gcp/Credentials.JSON", true},
+		{"credentials trailing dot win", "gcp/credentials.json.", true},
 
 		// Allowed safe env templates
 		{"env example", "project/.env.example", false},
@@ -237,6 +249,44 @@ func TestResolveAndValidateFS_SymlinksAndNonExistent(t *testing.T) {
 		if _, err := ResolveAndValidateFS(dirs, "escape_dir/new_pwn.txt", ResolveOptions{AllowNonExistent: true}); !errors.Is(err, ErrPathOutsideAuthorizedDirs) {
 			t.Fatalf("expected symlink dir write escape blocked, got %v", err)
 		}
+
+		// Dangling symlinks pointing outside or to sensitive paths MUST NOT be walked past!
+		danglingOutside := filepath.Join(authDir, "dangling_out.txt")
+		if err := os.Symlink(filepath.Join(outsideDir, "nonexistent_target.txt"), danglingOutside); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveAndValidateFS(dirs, "dangling_out.txt", ResolveOptions{AllowNonExistent: true}); !errors.Is(err, ErrPathOutsideAuthorizedDirs) {
+			t.Fatalf("expected dangling symlink file blocked with ErrPathOutsideAuthorizedDirs, got %v", err)
+		}
+
+		danglingDir := filepath.Join(authDir, "dangling_dir")
+		if err := os.Symlink(filepath.Join(outsideDir, "nonexistent_dir"), danglingDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveAndValidateFS(dirs, "dangling_dir/sub/new.txt", ResolveOptions{AllowNonExistent: true}); !errors.Is(err, ErrPathOutsideAuthorizedDirs) {
+			t.Fatalf("expected dangling symlink parent dir blocked with ErrPathOutsideAuthorizedDirs, got %v", err)
+		}
+
+		danglingSens := filepath.Join(authDir, "dangling_sens")
+		if err := os.Symlink(filepath.Join(outsideDir, ".ssh", "id_rsa"), danglingSens); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveAndValidateFS(dirs, "dangling_sens", ResolveOptions{AllowNonExistent: true}); !errors.Is(err, ErrSensitiveFileBlocked) {
+			t.Fatalf("expected dangling symlink to sensitive path blocked with ErrSensitiveFileBlocked, got %v", err)
+		}
+	}
+
+	// 7. Sibling prefix collision (/tmp/.../authorized vs /tmp/.../authorized-other) MUST be rejected.
+	siblingDir := authDir + "-other"
+	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	siblingFile := filepath.Join(siblingDir, "nope.txt")
+	if err := os.WriteFile(siblingFile, []byte("no"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveAndValidateFS(dirs, siblingFile, ResolveOptions{}); !errors.Is(err, ErrPathOutsideAuthorizedDirs) {
+		t.Fatalf("expected sibling prefix collision blocked, got %v", err)
 	}
 }
 
