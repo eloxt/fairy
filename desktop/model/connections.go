@@ -350,6 +350,8 @@ func (s *AppState) clearConnectionsCacheLocked() {
 	s.cachedConnectionsOverview = nil
 	s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
 	s.approvalInFlight = make(map[string]bool)
+	s.approvalStopInFlight = make(map[string]bool)
+	s.approvalProgress = make(map[string]ApprovalProgressSnapshot)
 }
 
 func (s *AppState) currentConnGen() (string, uint64) {
@@ -820,8 +822,11 @@ func (s *AppState) ApproveToolApprovalWithRemember(ctx context.Context, approval
 			s.UpsertApprovalLocal(conflictErr.Latest.BotID, conflictErr.Latest.MessageID, conflictErr.Latest)
 			return protocol.ApprovalDecisionResponse{Approval: conflictErr.Latest}, err
 		}
-		// Roll back optimistic executing state to original pending snapshot on transient error.
-		s.UpsertApprovalLocal(approval.BotID, approval.MessageID, approval)
+		// Roll back optimistic executing state to original pending snapshot on transient error,
+		// unless this card was already manually stopped while executing.
+		if !s.isApprovalStoppedLocally(approval.BotID, approval.MessageID, approval.ID) {
+			s.UpsertApprovalLocal(approval.BotID, approval.MessageID, approval)
+		}
 		return protocol.ApprovalDecisionResponse{}, err
 	}
 
@@ -869,11 +874,114 @@ func (s *AppState) CancelToolApproval(ctx context.Context, approval protocol.Too
 	return resp, nil
 }
 
+func (s *AppState) claimApprovalStopInFlight(approvalID string) (string, uint64, bool) {
+	if strings.TrimSpace(approvalID) == "" {
+		return "", 0, false
+	}
+	s.mu.Lock()
+	uid := s.cachedUserID
+	gen := s.connCacheGen
+	if s.approvalStopInFlight == nil {
+		s.approvalStopInFlight = make(map[string]bool)
+	}
+	if s.approvalStopInFlight[approvalID] {
+		s.mu.Unlock()
+		return "", 0, false
+	}
+	s.approvalStopInFlight[approvalID] = true
+	busyCopy := copyBoolMap(s.approvalStopInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		if s.ApprovalStopBusyIDs != nil {
+			s.ApprovalStopBusyIDs.Set(busyCopy)
+		}
+	})
+	return uid, gen, true
+}
+
+func (s *AppState) releaseApprovalStopInFlight(uid string, gen uint64, approvalID string) {
+	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.approvalStopInFlight, approvalID)
+	busyCopy := copyBoolMap(s.approvalStopInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		if s.ApprovalStopBusyIDs != nil {
+			s.ApprovalStopBusyIDs.Set(busyCopy)
+		}
+	})
+}
+
+func (s *AppState) isApprovalStoppedLocally(botID, messageID, approvalID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, msg := range s.cachedBotMessages[botID] {
+		if msg.ID != messageID {
+			continue
+		}
+		for _, a := range msg.Approvals {
+			if a.ID == approvalID {
+				return a.Status == protocol.ToolApprovalStopped
+			}
+		}
+	}
+	return false
+}
+
+// StopToolApproval requests immediate termination of an executing tool approval (e.g. shell_exec).
+// It notifies the server first so the DB atomically transitions executing -> stopped and dispatches
+// WS tool_cancel, then ensures any local shell process tree is killed and progress cleared.
+func (s *AppState) StopToolApproval(ctx context.Context, approval protocol.ToolApprovalDTO) (protocol.ApprovalDecisionResponse, error) {
+	if approval.ID == "" {
+		return protocol.ApprovalDecisionResponse{}, errors.New("缺少确认卡片 ID")
+	}
+	if approval.Status == protocol.ToolApprovalStopped {
+		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
+	}
+	uid, gen, claimed := s.claimApprovalStopInFlight(approval.ID)
+	if !claimed {
+		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
+	}
+	defer s.releaseApprovalStopInFlight(uid, gen, approval.ID)
+
+	resp, err := s.Client.StopToolApproval(ctx, approval.ID)
+	// Belt-and-suspenders local process tree termination after server records stopped state.
+	s.KillLocalApprovalExec(approval.ID)
+	s.ClearApprovalProgress(approval.ID)
+
+	if !s.isConnGenCurrent(uid, gen) {
+		return resp, err
+	}
+	if err != nil {
+		var conflictErr *ApprovalConflictError
+		if errors.As(err, &conflictErr) && conflictErr.Latest.ID != "" {
+			s.UpsertApprovalLocal(conflictErr.Latest.BotID, conflictErr.Latest.MessageID, conflictErr.Latest)
+			return protocol.ApprovalDecisionResponse{Approval: conflictErr.Latest}, err
+		}
+		return protocol.ApprovalDecisionResponse{}, err
+	}
+
+	s.UpsertApprovalLocal(resp.Approval.BotID, resp.Approval.MessageID, resp.Approval)
+	return resp, nil
+}
+
 // UpsertApprovalLocal merges a ToolApprovalDTO into the target message across SQLite,
 // in-memory caches, BotChatState, and the main window Messages signal without disturbing active runs.
 func (s *AppState) UpsertApprovalLocal(botID, messageID string, approval protocol.ToolApprovalDTO) {
 	if approval.ID == "" {
 		return
+	}
+	if approval.Status != protocol.ToolApprovalExecuting && approval.Status != protocol.ToolApprovalPending {
+		s.ClearApprovalProgress(approval.ID)
 	}
 	if botID == "" {
 		botID = approval.BotID

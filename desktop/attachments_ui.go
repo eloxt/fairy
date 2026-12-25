@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -58,6 +59,30 @@ func defaultSaveAttachmentFile(defaultName string) (string, error) {
 
 func defaultOpenLocalFile(path string) error {
 	return mygo.Shell.OpenPath(path)
+}
+
+func defaultRevealLocalPath(path string) error {
+	if err := mygo.Shell.RevealItem(path); err == nil {
+		return nil
+	}
+	return mygo.Shell.OpenPath(filepath.Dir(path))
+}
+
+// RevealAuthorizedFile validates rawPath strictly against the user's authorized directories and
+// sensitive blocklist before revealing it in Finder (macOS) or Explorer/File Manager (Windows/Linux).
+func (sh *ShellUI) RevealAuthorizedFile(rawPath string) error {
+	if sh == nil || sh.App == nil {
+		return errors.New("应用状态未初始化")
+	}
+	resolved, err := sh.App.ResolveAuthorizedPathForReveal(rawPath)
+	if err != nil {
+		return err
+	}
+	fn := sh.RevealLocalPath
+	if fn == nil {
+		fn = defaultRevealLocalPath
+	}
+	return fn(resolved)
 }
 
 func defaultReadClipboardFiles() ([]string, error) {

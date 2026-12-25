@@ -363,15 +363,20 @@ func (s *AppState) StartClientToolsWS(parent context.Context) {
 		return
 	}
 	prev := s.wsClient
+	prevExec := s.wsExec
 	deps := s.wsDeps
 	wsHTTP := s.wsHTTPClient
 	hb := s.wsHeartbeatInterval
 	s.wsClient = nil
+	s.wsExec = nil
 	s.wsUserID = ""
 	s.mu.Unlock()
 
 	if prev != nil {
 		prev.Close()
+	}
+	if prevExec != nil {
+		prevExec.Close()
 	}
 
 	exec := clienttools.NewExecutor(func() clienttools.ConfigSnapshot {
@@ -403,7 +408,42 @@ func (s *AppState) StartClientToolsWS(parent context.Context) {
 		GetCapabilities: func() protocol.ClientCapabilitiesDTO {
 			return s.CurrentClientCapabilities()
 		},
-		OnInvoke: exec.Execute,
+		OnInvoke: func(ctx context.Context, req protocol.WSToolInvokePayload, onProgress func(protocol.WSToolProgressPayload)) protocol.WSToolResultPayload {
+			wrappedProgress := func(prog protocol.WSToolProgressPayload) {
+				if strings.TrimSpace(prog.ApprovalID) == "" {
+					prog.ApprovalID = req.ApprovalID
+				}
+				if strings.TrimSpace(prog.CallID) == "" {
+					prog.CallID = req.CallID
+				}
+				if strings.TrimSpace(prog.ToolName) == "" {
+					prog.ToolName = req.ToolName
+				}
+				if strings.TrimSpace(prog.ApprovalID) != "" {
+					s.UpdateApprovalProgress(prog)
+				}
+				if onProgress != nil {
+					onProgress(prog)
+				}
+			}
+			res := exec.Execute(ctx, req, wrappedProgress)
+			if strings.TrimSpace(req.ApprovalID) != "" {
+				s.ClearApprovalProgress(req.ApprovalID)
+			}
+			return res
+		},
+		OnToolCancel: func(cancel protocol.WSToolCancelPayload) {
+			if strings.TrimSpace(cancel.ApprovalID) != "" {
+				exec.KillApproval(cancel.ApprovalID)
+				s.ClearApprovalProgress(cancel.ApprovalID)
+			} else if strings.TrimSpace(cancel.CallID) != "" {
+				exec.KillCall(cancel.CallID)
+			}
+		},
+		OnDisconnect: func() {
+			exec.Close()
+			s.ClearAllApprovalProgress()
+		},
 		OnConnectedChange: func(connected bool) {
 			s.mu.RLock()
 			alive := s.bgCtx == nil || s.bgCtx.Err() == nil
@@ -423,9 +463,11 @@ func (s *AppState) StartClientToolsWS(parent context.Context) {
 	s.mu.Lock()
 	if s.currentUserIDLocked() != uid || s.bgCtx.Err() != nil {
 		s.mu.Unlock()
+		exec.Close()
 		return
 	}
 	s.wsClient = wsc
+	s.wsExec = exec
 	s.wsUserID = uid
 	s.mu.Unlock()
 
@@ -458,14 +500,136 @@ func (s *AppState) StopClientToolsWS() {
 func (s *AppState) stopClientToolsWSSilent() bool {
 	s.mu.Lock()
 	wsc := s.wsClient
+	exec := s.wsExec
 	s.wsClient = nil
+	s.wsExec = nil
 	s.wsUserID = ""
 	s.mu.Unlock()
-	if wsc == nil {
+	if wsc != nil {
+		wsc.Close()
+	}
+	if exec != nil {
+		exec.Close()
+	}
+	s.ClearAllApprovalProgress()
+	return wsc != nil || exec != nil
+}
+
+// KillLocalApprovalExec immediately terminates any active local shell process tree associated
+// with approvalID (used as defense-in-depth alongside server-side POST /v1/approvals/{id}/stop).
+func (s *AppState) KillLocalApprovalExec(approvalID string) bool {
+	s.mu.RLock()
+	exec := s.wsExec
+	s.mu.RUnlock()
+	if exec == nil {
 		return false
 	}
-	wsc.Close()
-	return true
+	return exec.KillApproval(approvalID)
+}
+
+// ActiveLocalShellCount returns the number of currently running local shell sessions.
+func (s *AppState) ActiveLocalShellCount() int {
+	s.mu.RLock()
+	exec := s.wsExec
+	s.mu.RUnlock()
+	if exec == nil {
+		return 0
+	}
+	return exec.ActiveShellCount()
+}
+
+// ResolveAuthorizedPathForReveal validates a local file or directory path against the active
+// user's authorized directories and sensitive blocklist before opening or revealing it in Finder/Explorer.
+func (s *AppState) ResolveAuthorizedPathForReveal(rawPath string) (string, error) {
+	s.mu.RLock()
+	dirs := append([]string(nil), s.cachedLocalTools.AuthorizedDirs...)
+	s.mu.RUnlock()
+	return clienttools.ResolveAuthorizedLocalPath(rawPath, dirs)
+}
+
+func copyApprovalProgressMap(m map[string]ApprovalProgressSnapshot) map[string]ApprovalProgressSnapshot {
+	out := make(map[string]ApprovalProgressSnapshot, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// ApprovalProgressFor safely returns the latest streaming progress snapshot for approvalID from any goroutine.
+func (s *AppState) ApprovalProgressFor(approvalID string) (ApprovalProgressSnapshot, bool) {
+	id := strings.TrimSpace(approvalID)
+	if id == "" {
+		return ApprovalProgressSnapshot{}, false
+	}
+	s.mu.RLock()
+	snap, ok := s.approvalProgress[id]
+	s.mu.RUnlock()
+	return snap, ok
+}
+
+// UpdateApprovalProgress records the latest live streaming output tail for an executing approval card.
+func (s *AppState) UpdateApprovalProgress(p protocol.WSToolProgressPayload) {
+	id := strings.TrimSpace(p.ApprovalID)
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.approvalProgress == nil {
+		s.approvalProgress = make(map[string]ApprovalProgressSnapshot)
+	}
+	s.approvalProgress[id] = ApprovalProgressSnapshot{
+		ApprovalID: id,
+		CallID:     p.CallID,
+		ToolName:   p.ToolName,
+		Status:     p.Status,
+		OutputTail: p.OutputTail,
+		ElapsedMs:  p.ElapsedMs,
+		UpdatedAt:  time.Now(),
+	}
+	cp := copyApprovalProgressMap(s.approvalProgress)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if s.ApprovalProgress != nil {
+			s.ApprovalProgress.Set(cp)
+		}
+	})
+}
+
+// ClearApprovalProgress removes any live streaming progress entry for approvalID.
+func (s *AppState) ClearApprovalProgress(approvalID string) {
+	id := strings.TrimSpace(approvalID)
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	if _, ok := s.approvalProgress[id]; !ok {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.approvalProgress, id)
+	cp := copyApprovalProgressMap(s.approvalProgress)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if s.ApprovalProgress != nil {
+			s.ApprovalProgress.Set(cp)
+		}
+	})
+}
+
+// ClearAllApprovalProgress clears all transient live approval progress entries (logout/disconnect).
+func (s *AppState) ClearAllApprovalProgress() {
+	s.mu.Lock()
+	if len(s.approvalProgress) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.approvalProgress = make(map[string]ApprovalProgressSnapshot)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if s.ApprovalProgress != nil {
+			s.ApprovalProgress.Set(map[string]ApprovalProgressSnapshot{})
+		}
+	})
 }
 
 // ClientToolsWSConnected reports whether the cloud-client WS channel is currently connected.

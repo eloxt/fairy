@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +24,7 @@ import (
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/server/internal/connector"
 	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/shared/filesecurity"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -2366,5 +2369,428 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 	owner.Logout(ctx, false)
 	if owner.ClientToolsWSConnected() {
 		t.Fatalf("expected real desktop WSClient disconnected immediately after Logout")
+	}
+}
+
+// TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E verifies the complete V2.4-C Phase 3 stack
+// between real desktop/model + desktop/clienttools (WSClient + File Sandbox + Shell Executor)
+// and the real server/internal/app HTTP/SSE/WebSocket server:
+// 1. Zero-privacy capabilities_update with FileRead/FileWrite/ShellExec and alias-only authorized dirs
+// 2. Real WS file_glob + file_grep + file_read + non-bypassable .env sensitive blocklist
+// 3. Real WS dry_run_diff precheck -> approval Diff card -> ApproveToolApprovalWithRemember (PM-6) ->
+//    atomic disk write -> second file_edit auto-executes in same turn without a second card
+// 4. Real WS shell_exec -> approval card (AllowRememberForTurn=false) -> streaming tool_progress ->
+//    StopToolApproval -> stopped ("已手动停止") & zero orphan processes
+// 5. Logout immediately disconnects WS and cleans up all shell sessions
+func TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell syntax cross-tier test")
+	}
+
+	workRoot := filepath.Join(t.TempDir(), "MyProjV24C")
+	if err := os.MkdirAll(filepath.Join(workRoot, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	notesPath := filepath.Join(workRoot, "docs", "notes.md")
+	if err := os.WriteFile(notesPath, []byte("# Notes\nstatus: draft\nowner: zane\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workRoot, ".env"), []byte("SECRET_TOKEN=must-never-leak\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fp := llm.NewFakeProvider()
+	var (
+		mu              sync.Mutex
+		sawGlobOK       bool
+		sawGrepOK       bool
+		sawReadOK       bool
+		sawEnvBlocked   bool
+		turn1Step       atomic.Int32
+		turn2Edit2Fired atomic.Bool
+	)
+
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if req.DisableThinking && len(req.Tools) == 0 {
+			return llm.FakeStreamStep{Chunks: []string{`[]`}, StopReason: "end_turn"}
+		}
+
+		for _, m := range req.Messages {
+			if m.Role == llm.RoleTool && m.ToolResult != nil {
+				mu.Lock()
+				switch m.ToolResult.CallID {
+				case "v24c_glob":
+					if strings.Contains(m.ToolResult.Content, "notes.md") && !strings.Contains(m.ToolResult.Content, ".env") {
+						sawGlobOK = true
+					}
+				case "v24c_grep":
+					if strings.Contains(m.ToolResult.Content, "status: draft") && !strings.Contains(m.ToolResult.Content, "must-never-leak") {
+						sawGrepOK = true
+					}
+				case "v24c_read_ok":
+					if strings.Contains(m.ToolResult.Content, "owner: zane") {
+						sawReadOK = true
+					}
+				case "v24c_read_env":
+					if strings.Contains(m.ToolResult.Content, filesecurity.SensitiveBlockUserMessage) || strings.Contains(m.ToolResult.Content, "敏感") {
+						sawEnvBlocked = true
+					}
+				}
+				mu.Unlock()
+			}
+		}
+
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Content
+				if idx := strings.LastIndex(lastUser, "</retrieved_context>"); idx >= 0 {
+					lastUser = strings.TrimSpace(lastUser[idx+len("</retrieved_context>"):])
+				}
+				break
+			}
+		}
+
+		u := llm.TokenUsage{InputTokens: 90, OutputTokens: 30}
+
+		// Turn 1: discover tools -> file_glob + file_grep + file_read + blocked .env read
+		if strings.Contains(lastUser, "检查本地文件与敏感防护") {
+			switch turn1Step.Add(1) {
+			case 1:
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_search_1",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"file_glob file_grep file_read file_edit shell_exec"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			case 2:
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{
+						{
+							ID:        "v24c_glob",
+							Name:      "file_glob",
+							Arguments: json.RawMessage(`{"pattern":"**/*"}`),
+						},
+						{
+							ID:        "v24c_grep",
+							Name:      "file_grep",
+							Arguments: json.RawMessage(`{"query":"draft"}`),
+						},
+						{
+							ID:        "v24c_read_ok",
+							Name:      "file_read",
+							Arguments: json.RawMessage(`{"path":"MyProjV24C/docs/notes.md"}`),
+						},
+						{
+							ID:        "v24c_read_env",
+							Name:      "file_read",
+							Arguments: json.RawMessage(`{"path":"MyProjV24C/.env"}`),
+						},
+					},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			default:
+				return llm.FakeStreamStep{
+					Chunks:     []string{"已完成本地文件检索并确认敏感文件受保护。"},
+					Usage:      u,
+					StopReason: "end_turn",
+				}
+			}
+		}
+
+		// Turn 2: tool_search(file_edit) -> file_edit #1 (creates Diff card via dry_run_diff) -> after PM-6 approve -> file_edit #2 auto-runs
+		if strings.Contains(lastUser, "修改 notes.md 两处内容") {
+			sawSearch2 := false
+			sawEdit1 := false
+			sawEdit2 := false
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil {
+					switch m.ToolResult.CallID {
+					case "v24c_search_2":
+						sawSearch2 = true
+					case "v24c_edit_1":
+						sawEdit1 = true
+					case "v24c_edit_2":
+						sawEdit2 = true
+					}
+				}
+			}
+			if !sawSearch2 {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_search_2",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"file_edit 编辑本地文件"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			if !sawEdit1 {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_edit_1",
+						Name:      "file_edit",
+						Arguments: json.RawMessage(`{"path":"MyProjV24C/docs/notes.md","old_text":"status: draft","new_text":"status: published"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			if !sawEdit2 {
+				turn2Edit2Fired.Store(true)
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_edit_2",
+						Name:      "file_edit",
+						Arguments: json.RawMessage(`{"path":"MyProjV24C/docs/notes.md","old_text":"owner: zane","new_text":"owner: fairy-v24c"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			return llm.FakeStreamStep{
+				Chunks:     []string{"两处修改均已写入 notes.md。"},
+				Usage:      u,
+				StopReason: "end_turn",
+			}
+		}
+
+		// Turn 3: tool_search(shell_exec) -> shell_exec streaming -> manual StopToolApproval
+		if strings.Contains(lastUser, "运行长耗时本机命令") {
+			sawSearch3 := false
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil && m.ToolResult.CallID == "v24c_search_3" {
+					sawSearch3 = true
+				}
+			}
+			if !sawSearch3 {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_search_3",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"shell_exec 执行本机命令"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "v24c_shell_1",
+					Name:      "shell_exec",
+					Arguments: json.RawMessage(`{"command":"echo LIVE_PROGRESS_PING; sleep 20","cwd":"MyProjV24C"}`),
+				}},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		}
+
+		return llm.FakeStreamStep{
+			Chunks:     []string{"OK"},
+			Usage:      u,
+			StopReason: "end_turn",
+		}
+	}
+
+	env, _, bot := newV24ATestEnv(t, fp, nil, nil, nil)
+	ctx := context.Background()
+
+	owner := newDesktopStateForServer(t, env.server.URL, "desktop-v24c-cross")
+	owner.SetClientToolsDependencies(clienttools.Dependencies{
+		Platform:              "darwin",
+		ShellProgressInterval: 60 * time.Millisecond,
+	})
+	if err := owner.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("owner.SelectBot: %v", err)
+	}
+	owner.StartClientToolsWSIfReady()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if owner.ClientToolsWSConnected() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !owner.ClientToolsWSConnected() {
+		t.Fatalf("expected desktop WSClient connected")
+	}
+
+	// Enable V2.4-C capabilities (tiered mode + authorized dir + file write + shell exec).
+	if err := owner.UpdateLocalToolsConfig(func(cfg *model.LocalToolsConfig) {
+		cfg.PermissionMode = protocol.ClientPermissionTiered
+		cfg.ConfirmHighRiskShell = true
+		cfg.AllowFileWrite = true
+		cfg.AllowShellExec = true
+		cfg.AuthorizedDirs = []string{workRoot}
+	}); err != nil {
+		t.Fatalf("UpdateLocalToolsConfig: %v", err)
+	}
+
+	// Wait for server Hub to observe capabilities_update without leaking absolute path.
+	deadline = time.Now().Add(3 * time.Second)
+	var caps protocol.ClientCapabilitiesDTO
+	for time.Now().Before(deadline) {
+		if rec, err := env.app.ClientToolsHub.GetPresence(ctx, owner.CurrentUser.Peek().ID, owner.ClientInstanceID()); err == nil && rec != nil &&
+			rec.Capabilities.FileRead && rec.Capabilities.FileWrite && rec.Capabilities.ShellExec && rec.Capabilities.AuthorizedDirCount == 1 {
+			caps = rec.Capabilities
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !caps.FileRead || !caps.FileWrite || !caps.ShellExec || len(caps.AuthorizedDirAliases) != 1 || caps.AuthorizedDirAliases[0] != "MyProjV24C" {
+		t.Fatalf("unexpected server Hub capabilities: %+v", caps)
+	}
+	capsRaw, _ := json.Marshal(caps)
+	if strings.Contains(string(capsRaw), filepath.Dir(workRoot)) {
+		t.Fatalf("server capabilities leaked absolute path: %s", string(capsRaw))
+	}
+
+	waitRunIdle := func(desc string) {
+		t.Helper()
+		dl := time.Now().Add(8 * time.Second)
+		for time.Now().Before(dl) {
+			if owner.ActiveRunForBot(bot.ID) == nil {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for run idle (%s)", desc)
+	}
+
+	// --- Turn 1: Real WS file_glob + file_grep + file_read + .env blocked ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "检查本地文件与敏感防护", nil); err != nil {
+		t.Fatalf("SendMessage turn 1: %v", err)
+	}
+	waitRunIdle("V2.4-C file read/glob/grep/.env")
+	mu.Lock()
+	gOK, grOK, rOK, envBlocked := sawGlobOK, sawGrepOK, sawReadOK, sawEnvBlocked
+	mu.Unlock()
+	if !gOK || !grOK || !rOK || !envBlocked {
+		t.Fatalf("expected all Turn 1 file checks true, got glob=%v grep=%v read=%v envBlocked=%v", gOK, grOK, rOK, envBlocked)
+	}
+
+	// --- Turn 2: dry_run_diff -> Diff approval card -> PM-6 remember-for-turn -> both edits on disk ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "修改 notes.md 两处内容", nil); err != nil {
+		t.Fatalf("SendMessage turn 2: %v", err)
+	}
+	waitRunIdle("V2.4-C file_edit dry_run_diff pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot refresh after file_edit pause: %v", err)
+	}
+	var editCard *protocol.ToolApprovalDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Approvals {
+			if m.Approvals[i].ToolName == "file_edit" && m.Approvals[i].Status == protocol.ToolApprovalPending {
+				cp := m.Approvals[i]
+				editCard = &cp
+			}
+		}
+	}
+	if editCard == nil {
+		t.Fatalf("expected pending file_edit Diff approval card")
+	}
+	if !strings.Contains(editCard.DiffPreview, "-status: draft") || !strings.Contains(editCard.DiffPreview, "+status: published") {
+		t.Fatalf("expected real dry_run_diff preview on approval card, got %q", editCard.DiffPreview)
+	}
+	if !editCard.AllowRememberForTurn {
+		t.Fatalf("expected AllowRememberForTurn=true on L2 file_edit card")
+	}
+
+	// Approve with remember_for_turn=true -> commits edit 1 AND allows edit 2 in same turn without 2nd card!
+	apprResp, err := owner.ApproveToolApprovalWithRemember(ctx, *editCard, true)
+	if err != nil || apprResp.Approval.Status != protocol.ToolApprovalSucceeded {
+		t.Fatalf("ApproveToolApprovalWithRemember failed: resp=%+v err=%v", apprResp, err)
+	}
+	waitRunIdle("V2.4-C file_edit PM-6 resume")
+	if !turn2Edit2Fired.Load() {
+		t.Fatalf("expected second file_edit to auto-execute via PM-6 remember_for_turn")
+	}
+	diskContent, err := os.ReadFile(notesPath)
+	if err != nil {
+		t.Fatalf("read notes.md: %v", err)
+	}
+	if string(diskContent) != "# Notes\nstatus: published\nowner: fairy-v24c\n" {
+		t.Fatalf("unexpected final notes.md disk content: %q", string(diskContent))
+	}
+
+	// --- Turn 3: shell_exec approval card -> live streaming tool_progress -> StopToolApproval -> stopped ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "运行长耗时本机命令", nil); err != nil {
+		t.Fatalf("SendMessage turn 3: %v", err)
+	}
+	waitRunIdle("V2.4-C shell_exec pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot refresh after shell_exec pause: %v", err)
+	}
+	var shellCard *protocol.ToolApprovalDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Approvals {
+			if m.Approvals[i].ToolName == "shell_exec" && m.Approvals[i].Status == protocol.ToolApprovalPending {
+				cp := m.Approvals[i]
+				shellCard = &cp
+			}
+		}
+	}
+	if shellCard == nil {
+		t.Fatalf("expected pending shell_exec approval card")
+	}
+	if shellCard.AllowRememberForTurn {
+		t.Fatalf("Hard Red Line #2 violated: shell_exec card MUST have AllowRememberForTurn=false")
+	}
+
+	// Start approving shell_exec concurrently so we can observe streaming progress and stop it mid-flight!
+	approveDone := make(chan protocol.ApprovalDecisionResponse, 1)
+	go func() {
+		r, _ := owner.ApproveToolApproval(ctx, *shellCard)
+		approveDone <- r
+	}()
+
+	// Wait until desktop receives live streaming output preview containing LIVE_PROGRESS_PING.
+	sawLiveProgress := false
+	progDL := time.Now().Add(4 * time.Second)
+	for time.Now().Before(progDL) {
+		if snap, ok := owner.ApprovalProgressFor(shellCard.ID); ok && strings.Contains(snap.OutputTail, "LIVE_PROGRESS_PING") {
+			sawLiveProgress = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !sawLiveProgress {
+		t.Fatalf("expected live streaming ApprovalProgress containing LIVE_PROGRESS_PING")
+	}
+
+	// Click Stop -> server transitions executing -> stopped & sends WS tool_cancel -> local process killed!
+	execCard := *shellCard
+	execCard.Status = protocol.ToolApprovalExecuting
+	stopResp, err := owner.StopToolApproval(ctx, execCard)
+	if err != nil {
+		t.Fatalf("StopToolApproval failed: %v", err)
+	}
+	if stopResp.Approval.Status != protocol.ToolApprovalStopped || stopResp.Approval.ResultSummary != "已手动停止" {
+		t.Fatalf("expected stopped/已手动停止, got %+v", stopResp.Approval)
+	}
+
+	select {
+	case <-approveDone:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("ApproveToolApproval goroutine did not settle after StopToolApproval")
+	}
+
+	if active := owner.ActiveLocalShellCount(); active != 0 {
+		t.Fatalf("expected 0 active local shells after StopToolApproval, got %d", active)
+	}
+
+	// --- Turn 4: Logout immediately disconnects WS ---
+	owner.Logout(ctx, false)
+	if owner.ClientToolsWSConnected() {
+		t.Fatalf("expected WSClient disconnected after Logout")
 	}
 }

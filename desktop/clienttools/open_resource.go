@@ -13,6 +13,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"github.com/eloxt/fairy/shared/filesecurity"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -20,29 +21,8 @@ var (
 	ErrUnsafeURLScheme      = errors.New("不支持或存在安全风险的链接协议，仅允许 http/https/mailto")
 	ErrNoAuthorizedDirs     = errors.New("尚未在设置中添加授权文件夹，无法访问本地路径")
 	ErrOutsideAuthorizedDir = errors.New("目标路径不在已授权文件夹范围内，已拒绝访问")
-	ErrSensitiveFileBlocked = errors.New("出于账号与密钥安全保护，Fairy 不会打开或访问密钥、证书及环境变量等敏感文件")
+	ErrSensitiveFileBlocked = errors.New(filesecurity.SensitiveBlockUserMessage)
 )
-
-var sensitiveDirSegments = map[string]struct{}{
-	".ssh":      {},
-	".aws":      {},
-	".kube":     {},
-	".gnupg":    {},
-	".docker":   {},
-	"keychains": {},
-}
-
-var sensitiveExactFilenames = map[string]struct{}{
-	".npmrc":           {},
-	".netrc":           {},
-	"credentials.json": {},
-	"fairy.db":         {},
-	"fairy_cache.db":   {},
-}
-
-var sensitiveExtensions = []string{
-	".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx",
-}
 
 // ValidateOpenResourceURL enforces a strict protocol allowlist (http, https, mailto)
 // and rejects dangerous schemes such as javascript:, file:, data:, smb:, ssh:, etc.
@@ -79,111 +59,47 @@ func ValidateOpenResourceURL(raw string) (string, error) {
 }
 
 // IsSensitivePath checks whether any path segment or filename matches the unbypassable
-// credential/secret blocklist (even in allow_all mode).
+// credential/secret blocklist (even in allow_all mode), delegating to shared/filesecurity.
 func IsSensitivePath(p string) bool {
-	cleaned := filepath.Clean(p)
-	parts := strings.Split(filepath.ToSlash(cleaned), "/")
-	for _, seg := range parts {
-		low := strings.ToLower(strings.TrimSpace(seg))
-		if low == "" {
-			continue
-		}
-		if _, blocked := sensitiveDirSegments[low]; blocked {
-			return true
-		}
-	}
-	base := strings.ToLower(filepath.Base(cleaned))
-	if _, blocked := sensitiveExactFilenames[base]; blocked {
+	if blocked, _ := filesecurity.CheckSensitivePath(p); blocked {
 		return true
 	}
-	if base == ".env" || (strings.HasPrefix(base, ".env.") &&
-		base != ".env.example" && base != ".env.sample" && base != ".env.template") {
-		return true
-	}
-	if strings.HasPrefix(base, "id_rsa") || strings.HasPrefix(base, "id_ed25519") || strings.HasPrefix(base, "id_ecdsa") {
-		return true
-	}
-	if strings.HasPrefix(base, "service-account") && strings.HasSuffix(base, ".json") {
-		return true
-	}
-	if strings.Contains(base, "secret") && strings.HasSuffix(base, ".json") {
-		return true
-	}
-	for _, ext := range sensitiveExtensions {
-		if strings.HasSuffix(base, ext) {
-			return true
-		}
-	}
-	return false
+	base := strings.ToLower(filepath.Base(filepath.Clean(p)))
+	return base == "fairy_cache.db" || base == "fairy_cache.db-wal" || base == "fairy_cache.db-shm"
 }
 
 // ResolveAuthorizedLocalPath validates rawPath against authorizedDirs with dual-end EvalSymlinks
-// to prevent ../ traversal, symlink escapes, UNC remote paths, and sensitive credential access.
+// via shared/filesecurity to prevent ../ traversal, symlink escapes, prefix collisions, UNC paths,
+// and sensitive credential access.
 func ResolveAuthorizedLocalPath(rawPath string, authorizedDirs []string) (string, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
 		return "", errors.New("本地路径不能为空")
 	}
-	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
-		return "", ErrOutsideAuthorizedDir
-	}
 	if len(authorizedDirs) == 0 {
 		return "", ErrNoAuthorizedDirs
 	}
-
-	// Support relative paths or <alias>/<subpath> resolution against authorizedDirs.
-	candidate := trimmed
-	if !filepath.IsAbs(candidate) {
-		normSlash := filepath.ToSlash(candidate)
-		matched := false
-		for _, root := range authorizedDirs {
-			alias := filepath.Base(filepath.Clean(root))
-			if normSlash == alias {
-				candidate = root
-				matched = true
-				break
-			}
-			if strings.HasPrefix(normSlash, alias+"/") {
-				candidate = filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(normSlash, alias+"/")))
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			candidate = filepath.Join(authorizedDirs[0], filepath.FromSlash(normSlash))
-		}
-	}
-
-	absTarget, err := filepath.Abs(filepath.Clean(candidate))
-	if err != nil {
-		return "", ErrOutsideAuthorizedDir
-	}
-	realTarget, err := filepath.EvalSymlinks(absTarget)
-	if err != nil {
-		return "", fmt.Errorf("无法定位目标文件：%w", err)
-	}
-	if IsSensitivePath(absTarget) || IsSensitivePath(realTarget) {
+	if IsSensitivePath(trimmed) {
 		return "", ErrSensitiveFileBlocked
 	}
-
-	for _, dir := range authorizedDirs {
-		if strings.TrimSpace(dir) == "" {
-			continue
-		}
-		absRoot, rErr := filepath.Abs(filepath.Clean(dir))
-		if rErr != nil {
-			continue
-		}
-		realRoot, rErr := filepath.EvalSymlinks(absRoot)
-		if rErr != nil {
-			continue
-		}
-		rel, relErr := filepath.Rel(realRoot, realTarget)
-		if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return realTarget, nil
+	dirs := buildAuthorizedDirs(authorizedDirs)
+	resolved, err := filesecurity.ResolveAndValidateFS(dirs, trimmed, filesecurity.ResolveOptions{AllowNonExistent: false})
+	if err != nil {
+		switch {
+		case errors.Is(err, filesecurity.ErrNoAuthorizedDirs):
+			return "", ErrNoAuthorizedDirs
+		case errors.Is(err, filesecurity.ErrSensitiveFileBlocked):
+			return "", ErrSensitiveFileBlocked
+		case errors.Is(err, filesecurity.ErrPathOutsideAuthorizedDirs), errors.Is(err, filesecurity.ErrInvalidPath):
+			return "", ErrOutsideAuthorizedDir
+		default:
+			return "", fmt.Errorf("无法定位目标文件：%w", err)
 		}
 	}
-	return "", ErrOutsideAuthorizedDir
+	if IsSensitivePath(resolved.RealPath) {
+		return "", ErrSensitiveFileBlocked
+	}
+	return resolved.RealPath, nil
 }
 
 type nativeResourceOpener struct{}

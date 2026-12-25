@@ -6,6 +6,7 @@ import (
 	"image"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -61,17 +62,20 @@ type ResourceOpener interface {
 
 // Dependencies holds injectable OS capability adapters (defaults to native MyGo implementations).
 type Dependencies struct {
-	Platform   string // "darwin" | "windows" | "linux"; defaults to runtime.GOOS
-	Screen     ScreenCapturer
-	Permission PermissionChecker
-	Clipboard  ClipboardProvider
-	Resource   ResourceOpener
+	Platform              string // "darwin" | "windows" | "linux"; defaults to runtime.GOOS
+	Screen                ScreenCapturer
+	Permission            PermissionChecker
+	Clipboard             ClipboardProvider
+	Resource              ResourceOpener
+	ShellProgressInterval time.Duration // optional; defaults to 250ms
 }
 
-// Executor runs lightweight V2.4-B native client tools with local defense-in-depth checks.
+// Executor runs V2.4-B/V2.4-C native client tools with local defense-in-depth checks.
 type Executor struct {
-	getConfig func() ConfigSnapshot
-	deps      Dependencies
+	getConfig             func() ConfigSnapshot
+	deps                  Dependencies
+	shells                *ShellSessionManager
+	shellProgressInterval time.Duration
 }
 
 func NewExecutor(getConfig func() ConfigSnapshot, deps Dependencies) *Executor {
@@ -91,9 +95,42 @@ func NewExecutor(getConfig func() ConfigSnapshot, deps Dependencies) *Executor {
 		deps.Resource = nativeResourceOpener{}
 	}
 	return &Executor{
-		getConfig: getConfig,
-		deps:      deps,
+		getConfig:             getConfig,
+		deps:                  deps,
+		shells:                NewShellSessionManager(),
+		shellProgressInterval: deps.ShellProgressInterval,
 	}
+}
+
+// Close immediately terminates all active shell sessions and process trees.
+func (e *Executor) Close() {
+	if e != nil && e.shells != nil {
+		e.shells.CloseAll()
+	}
+}
+
+// KillApproval terminates any active shell process tree associated with approvalID.
+func (e *Executor) KillApproval(approvalID string) bool {
+	if e == nil || e.shells == nil {
+		return false
+	}
+	return e.shells.KillByApprovalID(approvalID)
+}
+
+// KillCall terminates any active shell process tree associated with callID.
+func (e *Executor) KillCall(callID string) bool {
+	if e == nil || e.shells == nil {
+		return false
+	}
+	return e.shells.KillByCallID(callID)
+}
+
+// ActiveShellCount returns the number of currently running shell sessions.
+func (e *Executor) ActiveShellCount() int {
+	if e == nil || e.shells == nil {
+		return 0
+	}
+	return e.shells.ActiveCount()
 }
 
 func (e *Executor) config() ConfigSnapshot {
@@ -113,8 +150,19 @@ func (e *Executor) platform() string {
 	return runtime.GOOS
 }
 
+func failResult(req protocol.WSToolInvokePayload, code, msg string) protocol.WSToolResultPayload {
+	return protocol.WSToolResultPayload{
+		CallID:       req.CallID,
+		ApprovalID:   req.ApprovalID,
+		ToolName:     req.ToolName,
+		OK:           false,
+		ErrorCode:    code,
+		ErrorMessage: msg,
+	}
+}
+
 // Execute implements ToolInvokeHandler for WSClient.
-func (e *Executor) Execute(ctx context.Context, req protocol.WSToolInvokePayload, _ func(protocol.WSToolProgressPayload)) protocol.WSToolResultPayload {
+func (e *Executor) Execute(ctx context.Context, req protocol.WSToolInvokePayload, onProgress func(protocol.WSToolProgressPayload)) protocol.WSToolResultPayload {
 	if ctx.Err() != nil {
 		return protocol.WSToolResultPayload{
 			CallID:       req.CallID,
@@ -136,6 +184,22 @@ func (e *Executor) Execute(ctx context.Context, req protocol.WSToolInvokePayload
 		return e.execClipboardWrite(ctx, cfg, req)
 	case "open_resource":
 		return e.execOpenResource(ctx, cfg, req)
+	case "file_glob":
+		return e.execFileGlob(ctx, cfg, req)
+	case "file_grep":
+		return e.execFileGrep(ctx, cfg, req)
+	case "file_read":
+		return e.execFileRead(ctx, cfg, req)
+	case "file_write":
+		return e.execFileWrite(ctx, cfg, req)
+	case "file_edit":
+		return e.execFileEdit(ctx, cfg, req)
+	case "shell_exec":
+		return e.execShellExec(ctx, cfg, req, onProgress)
+	case "shell_output":
+		return e.execShellOutput(ctx, cfg, req)
+	case "shell_kill":
+		return e.execShellKill(ctx, cfg, req)
 	default:
 		return protocol.WSToolResultPayload{
 			CallID:       req.CallID,

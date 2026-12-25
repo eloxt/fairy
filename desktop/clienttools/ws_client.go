@@ -39,6 +39,8 @@ type WSClientOptions struct {
 	RefreshToken      func(ctx context.Context) (string, error)
 	GetCapabilities   func() protocol.ClientCapabilitiesDTO
 	OnInvoke          ToolInvokeHandler
+	OnToolCancel      func(protocol.WSToolCancelPayload)
+	OnDisconnect      func()
 	OnConnectedChange func(connected bool)
 	HeartbeatInterval time.Duration
 	DialTimeout       time.Duration
@@ -208,6 +210,9 @@ func (c *WSClient) Close() {
 	if doneCh != nil {
 		<-doneCh
 	}
+	if c.opts.OnDisconnect != nil {
+		c.opts.OnDisconnect()
+	}
 }
 
 // IsConnected reports whether the WebSocket currently has an established session.
@@ -329,6 +334,9 @@ func (c *WSClient) runLoop(ctx context.Context) {
 		c.runSession(ctx, conn)
 		c.setConnected(false)
 		c.cancelAllInFlight()
+		if c.opts.OnDisconnect != nil {
+			c.opts.OnDisconnect()
+		}
 
 		if ctx.Err() != nil {
 			return
@@ -480,12 +488,14 @@ func (c *WSClient) handleServerFrame(sessCtx context.Context, raw []byte) {
 		if len(env.Payload) > 0 {
 			_ = json.Unmarshal(env.Payload, &cancelReq)
 		}
-		callID := strings.TrimSpace(cancelReq.CallID)
-		if callID == "" {
-			callID = strings.TrimSpace(env.CallID)
+		if strings.TrimSpace(cancelReq.CallID) == "" {
+			cancelReq.CallID = strings.TrimSpace(env.CallID)
 		}
-		if callID != "" {
-			c.cancelInFlight(callID)
+		if cancelReq.CallID != "" {
+			c.cancelInFlight(cancelReq.CallID)
+		}
+		if c.opts.OnToolCancel != nil {
+			go c.opts.OnToolCancel(cancelReq)
 		}
 	case protocol.WSMsgToolInvoke:
 		var req protocol.WSToolInvokePayload

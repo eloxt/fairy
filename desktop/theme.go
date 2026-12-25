@@ -120,6 +120,7 @@ type ShellUI struct {
 	OpenScreenRecordingSettings func() error
 	SaveAttachmentFile          func(defaultName string) (string, error)
 	OpenLocalFile       func(path string) error
+	RevealLocalPath     func(path string) error
 	OpenExternalURL     func(rawURL string) error
 	ReadClipboardFiles  func() ([]string, error)
 	ReadClipboardImage  func() []byte
@@ -181,6 +182,7 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		OpenScreenRecordingSettings: clienttools.OpenScreenRecordingSettings,
 		SaveAttachmentFile:          defaultSaveAttachmentFile,
 		OpenLocalFile:            defaultOpenLocalFile,
+		RevealLocalPath:          defaultRevealLocalPath,
 		OpenExternalURL:          defaultOpenExternalURL,
 		ReadClipboardFiles:       defaultReadClipboardFiles,
 		ReadClipboardImage:       defaultReadClipboardImage,

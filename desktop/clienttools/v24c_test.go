@@ -1,0 +1,677 @@
+package clienttools
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/eloxt/fairy/shared/filesecurity"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func mustJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return b
+}
+
+func makeMinimalDocx(t *testing.T, path string, paragraphs []string) {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatalf("zip create: %v", err)
+	}
+	var xmlBuf strings.Builder
+	xmlBuf.WriteString(`<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`)
+	for _, p := range paragraphs {
+		xmlBuf.WriteString(`<w:p><w:r><w:t>`)
+		xmlBuf.WriteString(p)
+		xmlBuf.WriteString(`</w:t></w:r></w:p>`)
+	}
+	xmlBuf.WriteString(`</w:body></w:document>`)
+	if _, err := w.Write([]byte(xmlBuf.String())); err != nil {
+		t.Fatalf("write xml: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write docx: %v", err)
+	}
+}
+
+func makeMinimalFlatePDF(t *testing.T, path string, text string) {
+	t.Helper()
+	var compressed bytes.Buffer
+	zw := zlib.NewWriter(&compressed)
+	_, _ = fmt.Fprintf(zw, "BT /F1 12 Tf (%s) Tj ET\n", text)
+	_ = zw.Close()
+
+	var pdf bytes.Buffer
+	pdf.WriteString("%PDF-1.4\n1 0 obj\n<< /Length ")
+	pdf.WriteString(strconv.Itoa(compressed.Len()))
+	pdf.WriteString(" /Filter /FlateDecode >>\nstream\n")
+	pdf.Write(compressed.Bytes())
+	pdf.WriteString("\nendstream\nendobj\n%%EOF\n")
+	if err := os.WriteFile(path, pdf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write pdf: %v", err)
+	}
+}
+
+func TestV24C_FileSandboxSecurityGuards(t *testing.T) {
+	base := t.TempDir()
+	authDir := filepath.Join(base, "proj")
+	siblingDir := filepath.Join(base, "proj-secret")
+	if err := os.MkdirAll(filepath.Join(authDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Normal file & allowed template
+	if err := os.WriteFile(filepath.Join(authDir, "readme.txt"), []byte("hello fairy\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, ".env.example"), []byte("PORT=8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Sensitive files inside authorized dir
+	if err := os.WriteFile(filepath.Join(authDir, ".env"), []byte("API_KEY=super-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, ".env.local"), []byte("TOKEN=123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, "server.pem"), []byte("PRIVATE KEY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, "credentials.json"), []byte(`{"secret":"x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(authDir, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, ".ssh", "id_rsa"), []byte("SSH KEY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Sibling prefix-collision secret file
+	outsideFile := filepath.Join(siblingDir, "leak.txt")
+	if err := os.WriteFile(outsideFile, []byte("OUTSIDE SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Escaping symlinks (if OS supports symlinks)
+	escapeLink := filepath.Join(authDir, "escape.txt")
+	envLink := filepath.Join(authDir, "innocent.txt")
+	symlinksOK := os.Symlink(outsideFile, escapeLink) == nil && os.Symlink(filepath.Join(authDir, ".env"), envLink) == nil
+
+	cfg := ConfigSnapshot{
+		PermissionMode:       protocol.ClientPermissionAllowAll,
+		ConfirmHighRiskShell: true,
+		AuthorizedDirs:       []string{authDir},
+		AllowFileWrite:       true,
+	}
+	exec := NewExecutor(func() ConfigSnapshot { return cfg }, Dependencies{})
+	defer exec.Close()
+	ctx := context.Background()
+
+	// 1. Path traversal ".." must be rejected.
+	res := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "c-trav",
+		ToolName:  "file_read",
+		Arguments: mustJSON(t, map[string]any{"path": "proj/../proj-secret/leak.txt"}),
+	}, nil)
+	if res.OK {
+		t.Fatalf("expected .. traversal rejected, got OK: %+v", res)
+	}
+
+	// 2. Prefix collision sibling dir (/proj-secret vs /proj) must be rejected.
+	res = exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "c-prefix",
+		ToolName:  "file_read",
+		Arguments: mustJSON(t, map[string]any{"path": outsideFile}),
+	}, nil)
+	if res.OK {
+		t.Fatalf("expected sibling prefix-collision path rejected, got OK: %+v", res)
+	}
+
+	// 3. Sensitive files must be non-bypassably blocked (even in allow_all mode).
+	for _, sensitive := range []string{
+		"proj/.env",
+		"proj/.env.local",
+		"proj/server.pem",
+		"proj/credentials.json",
+		"proj/.ssh/id_rsa",
+	} {
+		rRead := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:    "c-sens-r-" + sensitive,
+			ToolName:  "file_read",
+			Arguments: mustJSON(t, map[string]any{"path": sensitive}),
+		}, nil)
+		if rRead.OK || rRead.ErrorCode != "sensitive_file_blocked" {
+			t.Fatalf("expected sensitive read %q blocked with sensitive_file_blocked, got %+v", sensitive, rRead)
+		}
+		if !strings.Contains(rRead.ErrorMessage, filesecurity.SensitiveBlockUserMessage) {
+			t.Fatalf("expected user-facing sensitive message for %q, got %q", sensitive, rRead.ErrorMessage)
+		}
+
+		rWrite := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:    "c-sens-w-" + sensitive,
+			ToolName:  "file_write",
+			Mode:      protocol.WSToolInvokeModeDryRunDiff,
+			Arguments: mustJSON(t, map[string]any{"path": sensitive, "content": "hacked"}),
+		}, nil)
+		if rWrite.OK || rWrite.ErrorCode != "sensitive_file_blocked" {
+			t.Fatalf("expected sensitive write %q blocked, got %+v", sensitive, rWrite)
+		}
+	}
+
+	// 4. .env.example template MUST remain readable.
+	rTpl := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "c-tpl",
+		ToolName:  "file_read",
+		Arguments: mustJSON(t, map[string]any{"path": "proj/.env.example"}),
+	}, nil)
+	if !rTpl.OK || !strings.Contains(rTpl.Content, "PORT=8080") {
+		t.Fatalf("expected .env.example readable, got %+v", rTpl)
+	}
+
+	// 5. Symlink escape & symlink-to-.env must be blocked on read, write, glob, grep.
+	if symlinksOK {
+		rEsc := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:    "c-sym-esc",
+			ToolName:  "file_read",
+			Arguments: mustJSON(t, map[string]any{"path": "proj/escape.txt"}),
+		}, nil)
+		if rEsc.OK {
+			t.Fatalf("expected escaping symlink read blocked, got %+v", rEsc)
+		}
+
+		rEscWrite := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:    "c-sym-esc-w",
+			ToolName:  "file_write",
+			Mode:      protocol.WSToolInvokeModeCommit,
+			Arguments: mustJSON(t, map[string]any{"path": "proj/escape.txt", "content": "pwned"}),
+		}, nil)
+		if rEscWrite.OK {
+			t.Fatalf("expected escaping symlink write blocked, got %+v", rEscWrite)
+		}
+		gotOutside, _ := os.ReadFile(outsideFile)
+		if string(gotOutside) != "OUTSIDE SECRET\n" {
+			t.Fatalf("outside file was modified through symlink escape: %q", string(gotOutside))
+		}
+
+		rEnvLink := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:    "c-sym-env",
+			ToolName:  "file_read",
+			Arguments: mustJSON(t, map[string]any{"path": "proj/innocent.txt"}),
+		}, nil)
+		if rEnvLink.OK || rEnvLink.ErrorCode != "sensitive_file_blocked" {
+			t.Fatalf("expected symlink pointing to .env blocked, got %+v", rEnvLink)
+		}
+	}
+
+	// 6. file_glob and file_grep MUST skip sensitive files & escaping symlinks.
+	rGlob := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "c-glob",
+		ToolName:  "file_glob",
+		Arguments: mustJSON(t, map[string]any{"pattern": "**/*"}),
+	}, nil)
+	if !rGlob.OK {
+		t.Fatalf("file_glob failed: %+v", rGlob)
+	}
+	for _, forbidden := range []string{".env\n", "server.pem", "credentials.json", "id_rsa", "escape.txt", "innocent.txt"} {
+		if strings.Contains(rGlob.Content, forbidden) {
+			t.Fatalf("file_glob leaked forbidden entry %q in %s", forbidden, rGlob.Content)
+		}
+	}
+	if !strings.Contains(rGlob.Content, "readme.txt") {
+		t.Fatalf("expected readme.txt in file_glob output: %s", rGlob.Content)
+	}
+
+	rGrep := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "c-grep",
+		ToolName:  "file_grep",
+		Arguments: mustJSON(t, map[string]any{"query": "super-secret"}),
+	}, nil)
+	if !rGrep.OK {
+		t.Fatalf("file_grep failed: %+v", rGrep)
+	}
+	if strings.Contains(rGrep.Content, "super-secret") {
+		t.Fatalf("file_grep leaked .env secret: %s", rGrep.Content)
+	}
+
+	// 7. AllowFileWrite=false MUST block file_write & file_edit even in dry_run_diff.
+	cfg.AllowFileWrite = false
+	rDenyWrite := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "c-nowrite",
+		ToolName:  "file_write",
+		Mode:      protocol.WSToolInvokeModeDryRunDiff,
+		Arguments: mustJSON(t, map[string]any{"path": "proj/new.txt", "content": "hi"}),
+	}, nil)
+	if rDenyWrite.OK || (rDenyWrite.ErrorCode != "disabled" && rDenyWrite.ErrorCode != "permission_denied") {
+		t.Fatalf("expected AllowFileWrite=false blocked, got %+v", rDenyWrite)
+	}
+}
+
+func TestV24C_FileReadFormatsAndDryRunAtomicWriteEdit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "workspace")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Text file for pagination
+	var lines []string
+	for i := 1; i <= 20; i++ {
+		lines = append(lines, fmt.Sprintf("line-%02d: hello fairy", i))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "doc.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// DOCX file
+	makeMinimalDocx(t, filepath.Join(dir, "spec.docx"), []string{"Fairy DOCX Heading", "Second paragraph content"})
+	// PDF file
+	makeMinimalFlatePDF(t, filepath.Join(dir, "brief.pdf"), "Hello Fairy Pure Go PDF")
+	// Large 2400x1200 PNG image to verify <=1024px JPEG scaling
+	img := image.NewRGBA(image.Rect(0, 0, 2400, 1200))
+	for y := 0; y < 1200; y += 20 {
+		for x := 0; x < 2400; x += 20 {
+			img.Set(x, y, color.RGBA{R: 30, G: 140, B: 220, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "wide.png"), pngBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := ConfigSnapshot{
+		PermissionMode:       protocol.ClientPermissionTiered,
+		ConfirmHighRiskShell: true,
+		AuthorizedDirs:       []string{dir},
+		AllowFileWrite:       true,
+	}
+	exec := NewExecutor(func() ConfigSnapshot { return cfg }, Dependencies{})
+	defer exec.Close()
+	ctx := context.Background()
+
+	// 1. Paginated text read
+	rTxt := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "r-txt",
+		ToolName:  "file_read",
+		Arguments: mustJSON(t, map[string]any{"path": "workspace/doc.txt", "offset": 5, "limit": 3}),
+	}, nil)
+	if !rTxt.OK || !strings.Contains(rTxt.Content, "line-05") || !strings.Contains(rTxt.Content, "line-07") || strings.Contains(rTxt.Content, "line-08") {
+		t.Fatalf("unexpected paginated file_read: %+v", rTxt)
+	}
+
+	// 2. Pure-Go DOCX read
+	rDocx := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "r-docx",
+		ToolName:  "file_read",
+		Arguments: mustJSON(t, map[string]any{"path": "workspace/spec.docx"}),
+	}, nil)
+	if !rDocx.OK || !strings.Contains(rDocx.Content, "Fairy DOCX Heading") || !strings.Contains(rDocx.Content, "Second paragraph content") {
+		t.Fatalf("unexpected DOCX file_read: %+v", rDocx)
+	}
+
+	// 3. Pure-Go PDF read
+	rPDF := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "r-pdf",
+		ToolName:  "file_read",
+		Arguments: mustJSON(t, map[string]any{"path": "workspace/brief.pdf"}),
+	}, nil)
+	if !rPDF.OK || !strings.Contains(rPDF.Content, "Hello Fairy Pure Go PDF") {
+		t.Fatalf("unexpected PDF file_read: %+v", rPDF)
+	}
+
+	// 4. Image read -> scaled JPEG width <= 1024px
+	rImg := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "r-img",
+		ToolName:  "file_read",
+		Arguments: mustJSON(t, map[string]any{"path": "workspace/wide.png"}),
+	}, nil)
+	if !rImg.OK || rImg.MediaType != "image/jpeg" || rImg.ImageBase64 == "" {
+		t.Fatalf("expected scaled image/jpeg result, got %+v", rImg)
+	}
+	jpegBytes, err := base64.StdEncoding.DecodeString(rImg.ImageBase64)
+	if err != nil {
+		t.Fatalf("decode base64: %v", err)
+	}
+	decoded, err := jpeg.DecodeConfig(bytes.NewReader(jpegBytes))
+	if err != nil {
+		t.Fatalf("jpeg.DecodeConfig: %v", err)
+	}
+	if decoded.Width > 1024 || decoded.Width <= 0 {
+		t.Fatalf("expected scaled JPEG width <= 1024, got %dx%d", decoded.Width, decoded.Height)
+	}
+
+	// 5. dry_run_diff create -> does NOT touch disk -> commit writes atomically with zero temp files left.
+	dryCreate := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "dry-create",
+		ToolName:  "file_write",
+		Mode:      protocol.WSToolInvokeModeDryRunDiff,
+		Arguments: mustJSON(t, map[string]any{"path": "workspace/created.md", "content": "# Title\nline 2\n"}),
+	}, nil)
+	if !dryCreate.OK || dryCreate.OperationKind != "create" || dryCreate.LinesAdded != 2 || dryCreate.LinesRemoved != 0 || dryCreate.DiffPreview == "" {
+		t.Fatalf("unexpected dry_run_diff create: %+v", dryCreate)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "created.md")); !os.IsNotExist(err) {
+		t.Fatalf("dry_run_diff must NOT write to disk!")
+	}
+
+	commitCreate := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:       "commit-create",
+		ToolName:     "file_write",
+		Mode:         protocol.WSToolInvokeModeCommit,
+		ExpectedHash: dryCreate.ExpectedHash,
+		Arguments:    mustJSON(t, map[string]any{"path": "workspace/created.md", "content": "# Title\nline 2\n"}),
+	}, nil)
+	if !commitCreate.OK || commitCreate.RevealPath == "" {
+		t.Fatalf("commit create failed: %+v", commitCreate)
+	}
+	gotCreated, err := os.ReadFile(filepath.Join(dir, "created.md"))
+	if err != nil || string(gotCreated) != "# Title\nline 2\n" {
+		t.Fatalf("created.md content mismatch: %q err=%v", string(gotCreated), err)
+	}
+
+	// 6. file_edit dry_run_diff -> TOCTOU hash mismatch detection -> valid commit.
+	dryEdit := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "dry-edit",
+		ToolName:  "file_edit",
+		Mode:      protocol.WSToolInvokeModeDryRunDiff,
+		Arguments: mustJSON(t, map[string]any{"path": "workspace/created.md", "old_text": "line 2", "new_text": "line two updated\nline three"}),
+	}, nil)
+	if !dryEdit.OK || dryEdit.OperationKind != "edit" || dryEdit.LinesAdded != 2 || dryEdit.LinesRemoved != 1 {
+		t.Fatalf("unexpected dry_run_diff edit: %+v", dryEdit)
+	}
+
+	// Wrong expected_hash must fail!
+	badHash := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:       "commit-bad-hash",
+		ToolName:     "file_edit",
+		Mode:         protocol.WSToolInvokeModeCommit,
+		ExpectedHash: "deadbeef",
+		Arguments:    mustJSON(t, map[string]any{"path": "workspace/created.md", "old_text": "line 2", "new_text": "line two updated\nline three"}),
+	}, nil)
+	if badHash.OK || badHash.ErrorCode != "hash_mismatch" {
+		t.Fatalf("expected hash_mismatch on stale expected_hash, got %+v", badHash)
+	}
+
+	commitEdit := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:       "commit-edit",
+		ToolName:     "file_edit",
+		Mode:         protocol.WSToolInvokeModeCommit,
+		ExpectedHash: dryEdit.ExpectedHash,
+		Arguments:    mustJSON(t, map[string]any{"path": "workspace/created.md", "old_text": "line 2", "new_text": "line two updated\nline three"}),
+	}, nil)
+	if !commitEdit.OK {
+		t.Fatalf("commit edit failed: %+v", commitEdit)
+	}
+	gotEdited, _ := os.ReadFile(filepath.Join(dir, "created.md"))
+	if string(gotEdited) != "# Title\nline two updated\nline three\n" {
+		t.Fatalf("edited content mismatch: %q", string(gotEdited))
+	}
+
+	// Ensure no leftover atomic temporary files remain in workspace dir.
+	entries, _ := os.ReadDir(dir)
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), ".fairy-tmp-") {
+			t.Fatalf("atomic write leaked temp file: %s", ent.Name())
+		}
+	}
+}
+
+func TestV24C_ShellSecurityGuardsThrottleProcessTreeAndBackground(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell command syntax test")
+	}
+
+	dir := filepath.Join(t.TempDir(), "shellwork")
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	cfg := ConfigSnapshot{
+		PermissionMode:       protocol.ClientPermissionAllowAll,
+		ConfirmHighRiskShell: true,
+		AuthorizedDirs:       []string{dir},
+		AllowShellExec:       false,
+	}
+	exec := NewExecutor(func() ConfigSnapshot {
+		mu.Lock()
+		defer mu.Unlock()
+		return cfg
+	}, Dependencies{})
+	defer exec.Close()
+	ctx := context.Background()
+
+	// 1. AllowShellExec=false MUST reject.
+	rDenied := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "sh-denied",
+		ToolName:  "shell_exec",
+		Arguments: mustJSON(t, map[string]any{"command": "echo hi"}),
+	}, nil)
+	if rDenied.OK || rDenied.ErrorCode != "permission_denied" {
+		t.Fatalf("expected AllowShellExec=false rejected, got %+v", rDenied)
+	}
+
+	mu.Lock()
+	cfg.AllowShellExec = true
+	mu.Unlock()
+
+	// 2. High-risk command without ApprovalID/ApprovalToken MUST be rejected when ConfirmHighRiskShell=true (even in allow_all).
+	rHigh := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "sh-high-no-appr",
+		ToolName:  "shell_exec",
+		Arguments: mustJSON(t, map[string]any{"command": "rm -rf /tmp/nonexistent_fairy_test"}),
+	}, nil)
+	if rHigh.OK || rHigh.ErrorCode != "high_risk_approval_required" {
+		t.Fatalf("expected high_risk command without approval rejected, got %+v", rHigh)
+	}
+
+	// 3. Tiered mode without ApprovalID MUST be rejected even for read-only command.
+	mu.Lock()
+	cfg.PermissionMode = protocol.ClientPermissionTiered
+	mu.Unlock()
+	rTiered := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "sh-tiered-no-appr",
+		ToolName:  "shell_exec",
+		Arguments: mustJSON(t, map[string]any{"command": "echo hi"}),
+	}, nil)
+	if rTiered.OK || rTiered.ErrorCode != "approval_required" {
+		t.Fatalf("expected tiered shell_exec without approval rejected, got %+v", rTiered)
+	}
+
+	// 4. Out-of-bounds CWD MUST be rejected even with approval token.
+	rBadCWD := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:        "sh-bad-cwd",
+		ApprovalID:    "appr-1",
+		ApprovalToken: "tok-1",
+		ToolName:      "shell_exec",
+		Arguments:     mustJSON(t, map[string]any{"command": "pwd", "cwd": outside}),
+	}, nil)
+	if rBadCWD.OK || rBadCWD.ErrorCode != "path_denied" {
+		t.Fatalf("expected out-of-bounds cwd rejected with path_denied, got %+v", rBadCWD)
+	}
+
+	// 5. 250ms throttled progress reporting: rapid output loop emits bounded progress frames.
+	var progMu sync.Mutex
+	var progFrames []protocol.WSToolProgressPayload
+	rProg := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:        "sh-prog",
+		ApprovalID:    "appr-prog",
+		ApprovalToken: "tok-prog",
+		ToolName:      "shell_exec",
+		Arguments: mustJSON(t, map[string]any{
+			"command": "for i in 1 2 3 4 5 6; do echo tick-$i; sleep 0.1; done",
+		}),
+	}, func(p protocol.WSToolProgressPayload) {
+		progMu.Lock()
+		progFrames = append(progFrames, p)
+		progMu.Unlock()
+	})
+	if !rProg.OK || !strings.Contains(rProg.Content, "tick-6") {
+		t.Fatalf("throttled shell_exec failed: %+v", rProg)
+	}
+	progMu.Lock()
+	nFrames := len(progFrames)
+	progMu.Unlock()
+	if nFrames < 1 || nFrames > 6 {
+		t.Fatalf("expected 250ms-throttled progress frames in [1..6], got %d", nFrames)
+	}
+
+	// 6. Process-group isolation: spawn grandchild sleep process, kill by ApprovalID, verify ZERO orphans!
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	doneCh := make(chan protocol.WSToolResultPayload, 1)
+	go func() {
+		doneCh <- exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:        "sh-tree",
+			ApprovalID:    "appr-tree",
+			ApprovalToken: "tok-tree",
+			ToolName:      "shell_exec",
+			Arguments: mustJSON(t, map[string]any{
+				"command": fmt.Sprintf("sleep 30 & echo $! > %q; echo READY; wait", pidFile),
+			}),
+		}, nil)
+	}()
+
+	// Wait until grandchild PID file is written.
+	var grandPID int
+	dl := time.Now().Add(4 * time.Second)
+	for time.Now().Before(dl) {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if p, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && p > 0 {
+				grandPID = p
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if grandPID <= 0 {
+		t.Fatalf("grandchild pid file was not written in time")
+	}
+
+	// Kill via ApprovalID -> must kill entire process group (-pgid) including grandchild sleep!
+	if !exec.KillApproval("appr-tree") {
+		t.Fatalf("expected KillApproval(appr-tree) to return true")
+	}
+	treeRes := <-doneCh
+	if treeRes.OK || treeRes.ErrorCode != "stopped" {
+		t.Fatalf("expected stopped result after KillApproval, got %+v", treeRes)
+	}
+
+	// Verify grandchild PID is genuinely dead (ESRCH) with a brief poll for OS reaping.
+	alive := true
+	reapDL := time.Now().Add(2 * time.Second)
+	for time.Now().Before(reapDL) {
+		if !testProcessAlive(grandPID) {
+			alive = false
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if alive {
+		testForceKillPID(grandPID)
+		t.Fatalf("orphan grandchild process %d survived process-group kill!", grandPID)
+	}
+
+	// 7. Background session: shell_exec(background=true) -> shell_output(cursor) -> shell_kill.
+	bgRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:        "sh-bg",
+		ApprovalID:    "appr-bg",
+		ApprovalToken: "tok-bg",
+		ToolName:      "shell_exec",
+		Arguments: mustJSON(t, map[string]any{
+			"command":    "echo bg-hello; sleep 20",
+			"background": true,
+		}),
+	}, nil)
+	if !bgRes.OK || bgRes.SessionID == "" {
+		t.Fatalf("background shell_exec failed: %+v", bgRes)
+	}
+
+	// Poll shell_output until bg-hello appears.
+	var nextCursor int64
+	gotBGOutput := false
+	bgDL := time.Now().Add(3 * time.Second)
+	for time.Now().Before(bgDL) {
+		outRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:    "sh-bg-out",
+			ToolName:  "shell_output",
+			Arguments: mustJSON(t, map[string]any{"session_id": bgRes.SessionID, "cursor": nextCursor}),
+		}, nil)
+		if outRes.OK {
+			var parsed struct {
+				Output     string `json:"output"`
+				NextCursor int64  `json:"next_cursor"`
+			}
+			_ = json.Unmarshal([]byte(outRes.Content), &parsed)
+			nextCursor = parsed.NextCursor
+			if strings.Contains(parsed.Output, "bg-hello") {
+				gotBGOutput = true
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !gotBGOutput {
+		t.Fatalf("expected bg-hello from shell_output")
+	}
+
+	killRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "sh-bg-kill",
+		ToolName:  "shell_kill",
+		Arguments: mustJSON(t, map[string]any{"session_id": bgRes.SessionID}),
+	}, nil)
+	if !killRes.OK {
+		t.Fatalf("shell_kill failed: %+v", killRes)
+	}
+	if exec.ActiveShellCount() != 0 {
+		t.Fatalf("expected 0 active shells after shell_kill, got %d", exec.ActiveShellCount())
+	}
+
+	// 8. Large output truncation (>30,000 runes) sets OutputTruncated=true and preserves head + tail.
+	mu.Lock()
+	cfg.PermissionMode = protocol.ClientPermissionAllowAll
+	mu.Unlock()
+	bigRes := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "sh-big",
+		ToolName:  "shell_exec",
+		Arguments: mustJSON(t, map[string]any{"command": `printf 'HEAD_MARKER\n'; python3 -c "print('X' * 35000)" 2>/dev/null || awk 'BEGIN{for(i=0;i<3500;i++) printf "0123456789"}'; printf '\nTAIL_MARKER\n'`}),
+	}, nil)
+	if !bigRes.OK || !bigRes.OutputTruncated {
+		t.Fatalf("expected OutputTruncated=true on >30K output, got ok=%v trunc=%v len=%d", bigRes.OK, bigRes.OutputTruncated, len(bigRes.Content))
+	}
+	if !strings.Contains(bigRes.Content, "HEAD_MARKER") || !strings.Contains(bigRes.Content, "TAIL_MARKER") {
+		t.Fatalf("expected 30/70 truncation to preserve both HEAD_MARKER and TAIL_MARKER")
+	}
+}

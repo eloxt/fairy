@@ -95,10 +95,19 @@ desktop-bundle:
 			rm -rf "$$(dirname "$$ICONSET")"; \
 		fi; \
 	fi
-	@if command -v codesign >/dev/null 2>&1; then \
-		codesign --force --deep --sign "$${CODESIGN_IDENTITY:--}" bin/Fairy.app; \
+	@if command -v plutil >/dev/null 2>&1; then \
+		plutil -lint bin/Fairy.app/Contents/Info.plist >/dev/null; \
 	fi
-	@echo "Built macOS bundle: bin/Fairy.app"
+	@if command -v codesign >/dev/null 2>&1; then \
+		SIGN_ID="$${CODESIGN_IDENTITY:--}"; \
+		if [ "$$SIGN_ID" = "-" ]; then \
+			codesign --force --deep --sign "-" bin/Fairy.app; \
+		else \
+			codesign --force --deep --options runtime --sign "$$SIGN_ID" bin/Fairy.app; \
+		fi; \
+		codesign --verify --deep --strict bin/Fairy.app; \
+	fi
+	@echo "Built macOS bundle: bin/Fairy.app (sign=$${CODESIGN_IDENTITY:--})"
 
 run:
 	cd server && go run ./cmd/fairy-server --mode=$${FAIRY_MODE:-all}
