@@ -748,13 +748,13 @@ func (s *PostgresStore) ListSettings(ctx context.Context) (map[string]SettingRec
 	return out, rows.Err()
 }
 
-const botSelectCols = `id::text, user_id::text, name, avatar, avatar_color, bio, system_prompt, model_id::text, auto_memory_enabled, section_id::text, sort_order, pinned_order, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, last_extracted_seq, active_run_id::text, deleted_at, created_at, updated_at`
+const botSelectCols = `id::text, user_id::text, name, avatar, avatar_color, bio, system_prompt, model_id::text, auto_memory_enabled, allow_client_tools, section_id::text, sort_order, pinned_order, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, last_extracted_seq, active_run_id::text, deleted_at, created_at, updated_at`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
 	err := row.Scan(
 		&b.ID, &b.UserID, &b.Name, &b.Avatar, &b.AvatarColor, &b.Bio, &b.SystemPrompt, &b.ModelID,
-		&b.AutoMemoryEnabled, &b.SectionID, &b.SortOrder, &b.PinnedOrder, &b.IsPinned, &b.IsDefault,
+		&b.AutoMemoryEnabled, &b.AllowClientTools, &b.SectionID, &b.SortOrder, &b.PinnedOrder, &b.IsPinned, &b.IsDefault,
 		&b.LastMessageSeq, &b.LastMessageAt, &b.LastMessagePreview, &b.LastReadSeq,
 		&b.LastExtractedSeq, &b.ActiveRunID, &b.DeletedAt, &b.CreatedAt, &b.UpdatedAt,
 	)
@@ -774,12 +774,12 @@ func (s *PostgresStore) CreateBot(ctx context.Context, b Bot) (Bot, error) {
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO bots (
 			id, user_id, name, avatar, avatar_color, bio, system_prompt, model_id,
-			auto_memory_enabled, section_id, sort_order, pinned_order, is_pinned, is_default
+			auto_memory_enabled, allow_client_tools, section_id, sort_order, pinned_order, is_pinned, is_default
 		)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::uuid, $9, $10::uuid, $11, $12, $13, $14)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::uuid, $9, $10, $11::uuid, $12, $13, $14, $15)
 		RETURNING `+botSelectCols,
 		b.ID, b.UserID, b.Name, b.Avatar, b.AvatarColor, b.Bio, b.SystemPrompt, b.ModelID,
-		b.AutoMemoryEnabled, b.SectionID, b.SortOrder, b.PinnedOrder, b.IsPinned, b.IsDefault,
+		b.AutoMemoryEnabled, b.AllowClientTools, b.SectionID, b.SortOrder, b.PinnedOrder, b.IsPinned, b.IsDefault,
 	)
 	return scanBot(row)
 }
@@ -800,13 +800,13 @@ func (s *PostgresStore) EnsureDefaultBot(ctx context.Context, userID string, _ *
 	b, err := scanBot(s.db.QueryRow(ctx, `
 		INSERT INTO bots (
 			id, user_id, name, avatar, avatar_color, bio, system_prompt, model_id,
-			auto_memory_enabled, section_id, sort_order, pinned_order, is_pinned, is_default
+			auto_memory_enabled, allow_client_tools, section_id, sort_order, pinned_order, is_pinned, is_default
 		)
-		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::uuid, $9, $10::uuid, $11, $12, $13, $14)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8::uuid, $9, $10, $11::uuid, $12, $13, $14, $15)
 		ON CONFLICT DO NOTHING
 		RETURNING `+botSelectCols,
 		newID, userID, "Fairy", protocol.DefaultBotAvatarIcon, protocol.DefaultBotAvatarColor,
-		"", "", nil, true, nil, 0, 0, true, true,
+		"", "", nil, true, true, nil, 0, 0, true, true,
 	))
 	if errors.Is(err, ErrNotFound) {
 		existing, getErr := scanBot(s.db.QueryRow(ctx, `
@@ -893,15 +893,16 @@ func (s *PostgresStore) UpdateBot(ctx context.Context, b Bot) (Bot, error) {
 		    system_prompt = $7,
 		    model_id = $8::uuid,
 		    auto_memory_enabled = $9,
-		    section_id = $10::uuid,
-		    sort_order = $11,
-		    pinned_order = $12,
-		    is_pinned = $13,
+		    allow_client_tools = $10,
+		    section_id = $11::uuid,
+		    sort_order = $12,
+		    pinned_order = $13,
+		    is_pinned = $14,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
 		RETURNING `+botSelectCols,
 		b.ID, b.UserID, b.Name, b.Avatar, b.AvatarColor, b.Bio, b.SystemPrompt, b.ModelID,
-		b.AutoMemoryEnabled, b.SectionID, b.SortOrder, b.PinnedOrder, b.IsPinned,
+		b.AutoMemoryEnabled, b.AllowClientTools, b.SectionID, b.SortOrder, b.PinnedOrder, b.IsPinned,
 	)
 	return scanBot(row)
 }

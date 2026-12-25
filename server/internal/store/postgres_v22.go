@@ -516,7 +516,7 @@ func (s *PostgresStore) ListBotConnectorOverrides(ctx context.Context, userID, b
 	return out, rows.Err()
 }
 
-const toolApprovalCols = `id::text, operation_id::text, user_id::text, bot_id::text, message_id::text, run_id::text, source, source_key, service_label, tool_call_id, tool_name, human_title, human_fields, risk_level, arguments_enc, continuation_state_enc, status, result_summary, error_message, decided_by_session_id::text, decided_via, decided_by_message_id::text, cancel_reason, decided_at, expires_at, created_at, updated_at`
+const toolApprovalCols = `id::text, operation_id::text, user_id::text, bot_id::text, message_id::text, run_id::text, source, source_key, service_label, tool_call_id, tool_name, human_title, human_fields, risk_level, arguments_enc, continuation_state_enc, status, result_summary, error_message, decided_by_session_id::text, decided_via, decided_by_message_id::text, cancel_reason, execution_target, client_instance_id, diff_preview, reveal_path, ui_meta, decided_at, expires_at, created_at, updated_at`
 
 func scanToolApproval(row pgx.Row) (ToolApproval, error) {
 	var (
@@ -525,6 +525,7 @@ func scanToolApproval(row pgx.Row) (ToolApproval, error) {
 		risk      string
 		status    string
 		fieldsRaw []byte
+		uiMetaRaw []byte
 	)
 	err := row.Scan(
 		&a.ID, &a.OperationID, &a.UserID, &a.BotID, &a.MessageID, &a.RunID,
@@ -532,6 +533,7 @@ func scanToolApproval(row pgx.Row) (ToolApproval, error) {
 		&a.HumanTitle, &fieldsRaw, &risk, &a.ArgumentsEnc, &a.ContinuationStateEnc,
 		&status, &a.ResultSummary, &a.ErrorMessage, &a.DecidedBySessionID,
 		&a.DecidedVia, &a.DecidedByMessageID, &a.CancelReason,
+		&a.ExecutionTarget, &a.ClientInstanceID, &a.DiffPreview, &a.RevealPath, &uiMetaRaw,
 		&a.DecidedAt, &a.ExpiresAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -543,8 +545,17 @@ func scanToolApproval(row pgx.Row) (ToolApproval, error) {
 	a.Source = protocol.ToolApprovalSource(source)
 	a.RiskLevel = protocol.ToolApprovalRiskLevel(risk)
 	a.Status = protocol.ToolApprovalStatus(status)
+	if a.ExecutionTarget == "" {
+		a.ExecutionTarget = "server"
+	}
 	if len(fieldsRaw) > 0 && string(fieldsRaw) != "null" {
 		_ = json.Unmarshal(fieldsRaw, &a.HumanFields)
+	}
+	if len(uiMetaRaw) > 0 && string(uiMetaRaw) != "null" && string(uiMetaRaw) != "{}" {
+		var meta map[string]any
+		if json.Unmarshal(uiMetaRaw, &meta) == nil && len(meta) > 0 {
+			a.UIMeta = meta
+		}
 	}
 	return a, nil
 }
@@ -565,28 +576,40 @@ func (s *PostgresStore) CreateToolApproval(ctx context.Context, a ToolApproval) 
 	if a.Status == "" {
 		a.Status = protocol.ToolApprovalPending
 	}
+	if a.ExecutionTarget == "" {
+		a.ExecutionTarget = "server"
+	}
 	fieldsJSON, _ := json.Marshal(a.HumanFields)
 	if len(a.HumanFields) == 0 {
 		fieldsJSON = []byte("[]")
+	}
+	uiMetaJSON := "{}"
+	if len(a.UIMeta) > 0 {
+		if raw, err := json.Marshal(a.UIMeta); err == nil {
+			uiMetaJSON = string(raw)
+		}
 	}
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO tool_approvals (
 			id, operation_id, user_id, bot_id, message_id, run_id,
 			source, source_key, service_label, tool_call_id, tool_name,
 			human_title, human_fields, risk_level, arguments_enc, continuation_state_enc,
-			status, result_summary, error_message, expires_at
+			status, result_summary, error_message, execution_target, client_instance_id,
+			diff_preview, reveal_path, ui_meta, expires_at
 		)
 		VALUES (
 			$1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6::uuid,
 			$7, $8, $9, $10, $11,
 			$12, $13::jsonb, $14, $15, $16,
-			$17, $18, $19, $20
+			$17, $18, $19, $20, $21,
+			$22, $23, $24::jsonb, $25
 		)
 		RETURNING `+toolApprovalCols,
 		a.ID, a.OperationID, a.UserID, a.BotID, a.MessageID, a.RunID,
 		string(a.Source), a.SourceKey, a.ServiceLabel, a.ToolCallID, a.ToolName,
 		a.HumanTitle, string(fieldsJSON), string(a.RiskLevel), a.ArgumentsEnc, a.ContinuationStateEnc,
-		string(a.Status), a.ResultSummary, a.ErrorMessage, a.ExpiresAt.UTC(),
+		string(a.Status), a.ResultSummary, a.ErrorMessage, a.ExecutionTarget, a.ClientInstanceID,
+		a.DiffPreview, a.RevealPath, uiMetaJSON, a.ExpiresAt.UTC(),
 	)
 	return scanToolApproval(row)
 }
@@ -847,7 +870,7 @@ func (s *PostgresStore) ExpirePendingToolApprovals(ctx context.Context, now time
 	return out, rows.Err()
 }
 
-const toolApprovalAliasedCols = `t.id::text, t.operation_id::text, t.user_id::text, t.bot_id::text, t.message_id::text, t.run_id::text, t.source, t.source_key, t.service_label, t.tool_call_id, t.tool_name, t.human_title, t.human_fields, t.risk_level, t.arguments_enc, t.continuation_state_enc, t.status, t.result_summary, t.error_message, t.decided_by_session_id::text, t.decided_via, t.decided_by_message_id::text, t.cancel_reason, t.decided_at, t.expires_at, t.created_at, t.updated_at`
+const toolApprovalAliasedCols = `t.id::text, t.operation_id::text, t.user_id::text, t.bot_id::text, t.message_id::text, t.run_id::text, t.source, t.source_key, t.service_label, t.tool_call_id, t.tool_name, t.human_title, t.human_fields, t.risk_level, t.arguments_enc, t.continuation_state_enc, t.status, t.result_summary, t.error_message, t.decided_by_session_id::text, t.decided_via, t.decided_by_message_id::text, t.cancel_reason, t.execution_target, t.client_instance_id, t.diff_preview, t.reveal_path, t.ui_meta, t.decided_at, t.expires_at, t.created_at, t.updated_at`
 
 func (s *PostgresStore) FailStaleExecutingToolApprovals(ctx context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ToolApproval, error) {
 	if now.IsZero() {

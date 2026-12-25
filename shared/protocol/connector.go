@@ -272,7 +272,7 @@ type UpdateBotConnectorRequest struct {
 	IsEnabled bool `json:"is_enabled"`
 }
 
-// ToolApprovalStatus enumerates the 6-state write-tool confirmation lifecycle.
+// ToolApprovalStatus enumerates the 7-state write-tool confirmation lifecycle.
 type ToolApprovalStatus string
 
 const (
@@ -282,6 +282,7 @@ const (
 	ToolApprovalFailed    ToolApprovalStatus = "failed"
 	ToolApprovalCanceled  ToolApprovalStatus = "canceled"
 	ToolApprovalExpired   ToolApprovalStatus = "expired"
+	ToolApprovalStopped   ToolApprovalStatus = "stopped"
 )
 
 type ToolApprovalRiskLevel string
@@ -330,6 +331,8 @@ type ToolApprovalDTO struct {
 	DecidedVia           string                 `json:"decided_via,omitempty"`
 	DecidedByMessageID   *string                `json:"decided_by_message_id,omitempty"`
 	CancelReason         string                 `json:"cancel_reason,omitempty"`
+	ExecutionTarget      string                 `json:"execution_target,omitempty"`
+	ClientInstanceID     string                 `json:"client_instance_id,omitempty"`
 	DiffPreview          string                 `json:"diff_preview,omitempty"`
 	RevealPath           string                 `json:"reveal_path,omitempty"`
 	UIMeta               map[string]any         `json:"ui_meta,omitempty"`

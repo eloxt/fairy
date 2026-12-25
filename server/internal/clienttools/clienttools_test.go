@@ -1,0 +1,731 @@
+package clienttools
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+
+	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/auth"
+	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/server/internal/store"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+type kvWriteRecord struct {
+	Key string
+	TTL time.Duration
+}
+
+type recordingStateCache struct {
+	*realtime.MemoryStateCache
+	mu     sync.Mutex
+	writes []kvWriteRecord
+}
+
+func newRecordingStateCache() *recordingStateCache {
+	return &recordingStateCache{MemoryStateCache: realtime.NewMemoryStateCache()}
+}
+
+func (c *recordingStateCache) SetKV(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	c.mu.Lock()
+	c.writes = append(c.writes, kvWriteRecord{Key: key, TTL: ttl})
+	c.mu.Unlock()
+	return c.MemoryStateCache.SetKV(ctx, key, value, ttl)
+}
+
+func (c *recordingStateCache) snapshotWrites() []kvWriteRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]kvWriteRecord(nil), c.writes...)
+}
+
+func newTestAuthAndUser(t *testing.T, st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache, status protocol.UserStatus) (*auth.Service, store.User, string) {
+	t.Helper()
+	authSvc := auth.NewService(st, cache, bus, auth.ServiceConfig{
+		JWTSecret:       "test-v24b-secret-key-at-least-32-chars",
+		AccessTokenTTL:  time.Hour,
+		RefreshTokenTTL: 24 * time.Hour,
+	})
+	hash, err := auth.HashPassword("Password123!")
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	u, err := st.CreateUser(context.Background(), store.User{
+		ID:           uuid.NewString(),
+		Email:        "user-" + uuid.NewString()[:8] + "@example.com",
+		PasswordHash: hash,
+		Nickname:     "Alice",
+		Role:         protocol.RoleUser,
+		Status:       status,
+		TokenVersion: 1,
+		CreatedAt:    time.Now().UTC(),
+		UpdatedAt:    time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	sess, err := st.CreateSession(context.Background(), store.UserSession{
+		ID:               uuid.NewString(),
+		UserID:           u.ID,
+		RefreshTokenHash: uuid.NewString(),
+		ExpiresAt:        time.Now().UTC().Add(24 * time.Hour),
+		CreatedAt:        time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	tok, _, err := authSvc.Signer().SignAccessTokenWithSession(u.ID, u.Role, u.TokenVersion, sess.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+	return authSvc, u, tok
+}
+
+func wsURL(httpURL string) string {
+	return "ws" + strings.TrimPrefix(httpURL, "http")
+}
+
+func sendHelloAndReadAck(t *testing.T, ctx context.Context, conn *websocket.Conn, caps protocol.ClientCapabilitiesDTO) protocol.WSHelloAckPayload {
+	t.Helper()
+	helloRaw, _ := json.Marshal(protocol.WSHelloPayload{Capabilities: caps})
+	helloEnv, _ := json.Marshal(protocol.WSClientEnvelope{
+		Type:    protocol.WSMsgHello,
+		Payload: helloRaw,
+	})
+	if err := conn.Write(ctx, websocket.MessageText, helloEnv); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	_, raw, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read hello_ack: %v", err)
+	}
+	var env protocol.WSClientEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("unmarshal hello_ack: %v", err)
+	}
+	if env.Type != protocol.WSMsgHelloAck {
+		t.Fatalf("expected hello_ack, got %q", env.Type)
+	}
+	var ack protocol.WSHelloAckPayload
+	if err := json.Unmarshal(env.Payload, &ack); err != nil {
+		t.Fatalf("unmarshal ack payload: %v", err)
+	}
+	return ack
+}
+
+func TestWSAuthSecurityBoundaries(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := newRecordingStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	authSvc, activeUser, activeToken := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	_, _, pendingToken := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusPending)
+	_, _, disabledToken := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusDisabled)
+
+	hub := NewHub(authSvc, bus, cache, HubOptions{NodeID: "node-auth"})
+	defer hub.Shutdown(context.Background())
+
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Reject JWT passed in URL query string even when valid Authorization header is also present.
+	_, resp, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws?token="+activeToken, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + activeToken},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-1"},
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected WS dial with URL query token to be rejected")
+	}
+	if resp != nil && resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for query token, got %d", resp.StatusCode)
+	}
+
+	// 2. Reject missing X-Fairy-Client-Instance-ID.
+	_, resp, err = websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + activeToken},
+		},
+	})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing instance id, got err=%v resp=%v", err, resp)
+	}
+
+	// 3. Reject invalid X-Fairy-Client-Instance-ID containing path traversal.
+	_, resp, err = websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + activeToken},
+			protocol.HeaderFairyClientInstanceID: []string{"../evil"},
+		},
+	})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid instance id, got err=%v resp=%v", err, resp)
+	}
+
+	// 4. Reject pending user.
+	_, resp, err = websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + pendingToken},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-pending"},
+		},
+	})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for pending user, got err=%v resp=%v", err, resp)
+	}
+
+	// 5. Reject disabled user.
+	_, resp, err = websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + disabledToken},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-disabled"},
+		},
+	})
+	if err == nil || resp == nil || (resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden) {
+		t.Fatalf("expected 401/403 for disabled user, got err=%v resp=%v", err, resp)
+	}
+
+	// 6. Active user with valid header auth succeeds and receives hello_ack + finite presence TTL.
+	conn, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + activeToken},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-ok-1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected valid WS dial to succeed: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	ack := sendHelloAndReadAck(t, ctx, conn, protocol.ClientCapabilitiesDTO{
+		Platform:       "darwin",
+		PermissionMode: protocol.ClientPermissionTiered,
+	})
+	if ack.InstanceID != "mac-ok-1" || ack.PresenceTTL != 90 || ack.HeartbeatInterval != 45 {
+		t.Fatalf("unexpected hello_ack payload: %+v", ack)
+	}
+
+	rec, err := hub.GetPresence(ctx, activeUser.ID, "mac-ok-1")
+	if err != nil || rec == nil {
+		t.Fatalf("expected live presence record, got rec=%v err=%v", rec, err)
+	}
+	// Verify finite TTL written to StateCache (OPS-2).
+	writes := cache.snapshotWrites()
+	if len(writes) == 0 {
+		t.Fatalf("expected StateCache presence write")
+	}
+	for _, w := range writes {
+		if w.TTL <= 0 {
+			t.Fatalf("OPS-2 violation: non-positive TTL %v for key %q", w.TTL, w.Key)
+		}
+	}
+}
+
+func TestZeroPrivacyCapabilitiesSanitization(t *testing.T) {
+	caps := SanitizeCapabilities(protocol.ClientCapabilitiesDTO{
+		Platform:             "darwin",
+		AppVersion:           "2.4.0",
+		PermissionMode:       protocol.ClientPermissionTiered,
+		ScreenCapture:        true,
+		ClipboardRead:        true,
+		AuthorizedDirCount:   3,
+		AuthorizedDirAliases: []string{"/Users/alice/Documents", `C:\Users\alice\Work`, "../etc/passwd", "~/Desktop", "我的文档", "项目A"},
+	}, "mac-1")
+
+	for _, alias := range caps.AuthorizedDirAliases {
+		if strings.ContainsAny(alias, `/\:~`) || strings.Contains(alias, "..") {
+			t.Fatalf("privacy leak: unsafe path alias retained: %q", alias)
+		}
+	}
+	if len(caps.AuthorizedDirAliases) != 2 || caps.AuthorizedDirAliases[0] != "我的文档" || caps.AuthorizedDirAliases[1] != "项目A" {
+		t.Fatalf("unexpected sanitized aliases: %#v", caps.AuthorizedDirAliases)
+	}
+}
+
+func TestWSCrossReplicaRPCRoutingProgressThrottleAndFiniteTTLs(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := newRecordingStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	authSvc, u, tok := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+
+	hubA := NewHub(authSvc, bus, cache, HubOptions{NodeID: "replica-A", ProgressThrottle: 250 * time.Millisecond})
+	hubB := NewHub(authSvc, bus, cache, HubOptions{NodeID: "replica-B", ProgressThrottle: 250 * time.Millisecond})
+	defer hubA.Shutdown(context.Background())
+	defer hubB.Shutdown(context.Background())
+
+	muxB := http.NewServeMux()
+	hubB.RegisterRoutes(muxB)
+	srvB := httptest.NewServer(muxB)
+	defer srvB.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Connect Desktop C1 to Replica B.
+	conn, _, err := websocket.Dial(ctx, wsURL(srvB.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"desktop-c1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial replica B: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	// Handshake hello -> hello_ack, then send capabilities_update so Replica A sees C1 via Redis/StateCache presence.
+	_ = sendHelloAndReadAck(t, ctx, conn, protocol.ClientCapabilitiesDTO{Platform: "darwin"})
+	capsRaw, _ := json.Marshal(protocol.ClientCapabilitiesDTO{
+		Platform:       "darwin",
+		PermissionMode: protocol.ClientPermissionAllowAll,
+		ClipboardWrite: true,
+	})
+	updEnv, _ := json.Marshal(protocol.WSClientEnvelope{
+		Type:    protocol.WSMsgCapabilitiesUpdate,
+		Payload: capsRaw,
+	})
+	if err := conn.Write(ctx, websocket.MessageText, updEnv); err != nil {
+		t.Fatalf("write capabilities_update: %v", err)
+	}
+
+	// Wait briefly for presence update to land in shared cache.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rec, _ := hubA.GetPresence(ctx, u.ID, "desktop-c1")
+		if rec != nil && rec.Capabilities.ClipboardWrite {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Verify strict multi-device isolation: hubA must NOT see a different device ID.
+	if other, _ := hubA.GetPresence(ctx, u.ID, "desktop-c2"); other != nil {
+		t.Fatalf("expected desktop-c2 to be offline, got %+v", other)
+	}
+
+	// Desktop mock handler on Replica B: receives tool_invoke, fires 8 rapid progress events (testing 250ms throttle), then returns tool_result.
+	go func() {
+		_, raw, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var env protocol.WSClientEnvelope
+		if json.Unmarshal(raw, &env) != nil || env.Type != protocol.WSMsgToolInvoke {
+			return
+		}
+		var inv protocol.WSToolInvokePayload
+		_ = json.Unmarshal(env.Payload, &inv)
+
+		for i := 0; i < 8; i++ {
+			pRaw, _ := json.Marshal(protocol.WSToolProgressPayload{
+				CallID:     inv.CallID,
+				ToolName:   inv.ToolName,
+				Status:     "running",
+				OutputTail: "chunk",
+				ElapsedMs:  int64(i * 10),
+			})
+			pEnv, _ := json.Marshal(protocol.WSClientEnvelope{
+				Type:    protocol.WSMsgToolProgress,
+				CallID:  inv.CallID,
+				Payload: pRaw,
+			})
+			_ = conn.Write(ctx, websocket.MessageText, pEnv)
+		}
+
+		resRaw, _ := json.Marshal(protocol.WSToolResultPayload{
+			CallID:  inv.CallID,
+			OK:      true,
+			Summary: "已复制到剪贴板（5 字）",
+		})
+		resEnv, _ := json.Marshal(protocol.WSClientEnvelope{
+			Type:    protocol.WSMsgToolResult,
+			CallID:  inv.CallID,
+			Payload: resRaw,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, resEnv)
+	}()
+
+	var progressCount atomic.Int32
+	res, err := hubA.InvokeTool(ctx, u.ID, "desktop-c1", protocol.WSToolInvokePayload{
+		CallID:    "cross_call_1",
+		ToolName:  "clipboard_write",
+		Arguments: json.RawMessage(`{"text":"hello"}`),
+	}, 5*time.Second, func(_ protocol.WSToolProgressPayload) {
+		progressCount.Add(1)
+	})
+	if err != nil {
+		t.Fatalf("cross-replica InvokeTool failed: %v", err)
+	}
+	if !res.OK || !strings.Contains(res.Summary, "已复制") {
+		t.Fatalf("unexpected tool result: %+v", res)
+	}
+	if got := progressCount.Load(); got > 2 {
+		t.Fatalf("expected 250ms throttle to collapse 8 rapid progress bursts to <=2 callbacks, got %d", got)
+	}
+
+	// Verify OPS-2: every single StateCache SetKV call had finite positive TTL, including presence and call result cache.
+	writes := cache.snapshotWrites()
+	sawPresence := false
+	sawCallRes := false
+	for _, w := range writes {
+		if w.TTL <= 0 {
+			t.Fatalf("OPS-2 violation: key %q written with non-finite TTL %v", w.Key, w.TTL)
+		}
+		if strings.HasPrefix(w.Key, "fairy:client:presence:") {
+			sawPresence = true
+			if w.TTL != DefaultPresenceTTL {
+				t.Fatalf("expected presence TTL %v, got %v", DefaultPresenceTTL, w.TTL)
+			}
+		}
+		if strings.HasPrefix(w.Key, "fairy:client:call:") && strings.HasSuffix(w.Key, ":res") {
+			sawCallRes = true
+			if w.TTL < 60*time.Second || w.TTL > 120*time.Second {
+				t.Fatalf("expected call result TTL in [60s,120s], got %v", w.TTL)
+			}
+		}
+	}
+	if !sawPresence || !sawCallRes {
+		t.Fatalf("expected both presence and call result finite-TTL cache writes, sawPresence=%v sawCallRes=%v", sawPresence, sawCallRes)
+	}
+}
+
+func TestWSDisconnectMillisecondConvergenceAndGracefulShutdown(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	authSvc, u, tok := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	hub := NewHub(authSvc, bus, cache, HubOptions{NodeID: "node-dc"})
+
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Part 1: Abrupt client disconnect converges in-flight InvokeTool immediately (not 30s).
+	conn, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"dc-dev"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	_ = sendHelloAndReadAck(t, ctx, conn, protocol.ClientCapabilitiesDTO{Platform: "darwin"})
+
+	go func() {
+		_, _, _ = conn.Read(ctx) // wait for tool_invoke
+		_ = conn.CloseNow()
+	}()
+
+	start := time.Now()
+	_, err = hub.InvokeTool(ctx, u.ID, "dc-dev", protocol.WSToolInvokePayload{
+		CallID:   "dc_call_1",
+		ToolName: "screen_capture",
+	}, 30*time.Second, nil)
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrClientDisconnected) {
+		t.Fatalf("expected ErrClientDisconnected, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected fast disconnect convergence (<2s), took %v", elapsed)
+	}
+
+	// Part 2: Hub.Shutdown sends CloseGoingAway (1001) to connected clients.
+	conn2, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"shutdown-dev"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial conn2: %v", err)
+	}
+	_ = sendHelloAndReadAck(t, ctx, conn2, protocol.ClientCapabilitiesDTO{Platform: "darwin"})
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		hub.Shutdown(context.Background())
+	}()
+
+	_, _, readErr := conn2.Read(ctx)
+	if status := websocket.CloseStatus(readErr); status != websocket.StatusGoingAway {
+		t.Fatalf("expected CloseGoingAway (1001) on hub shutdown, got status=%v err=%v", status, readErr)
+	}
+}
+
+func TestUIChartAndUIWidgetStrictValidation(t *testing.T) {
+	mustUnmarshalChart := func(raw string) protocol.UIChartSpec {
+		var s protocol.UIChartSpec
+		if err := json.Unmarshal([]byte(raw), &s); err != nil {
+			t.Fatalf("unmarshal chart: %v", err)
+		}
+		return s
+	}
+	mustUnmarshalWidget := func(raw string) protocol.UIWidgetSpec {
+		var s protocol.UIWidgetSpec
+		if err := json.Unmarshal([]byte(raw), &s); err != nil {
+			t.Fatalf("unmarshal widget: %v", err)
+		}
+		return s
+	}
+
+	// Valid pie chart defaults Donut=true.
+	pieSpec, err := ValidateUIChartSpec(mustUnmarshalChart(`{
+		"chart_type": "pie",
+		"title": "Q1 Expense",
+		"center_label": "合计",
+		"center_value": "¥12,000",
+		"labels": ["餐饮", "交通"],
+		"series": [{"name": "支出", "values": [8000, 4000], "semantic_tone": "emerald"}]
+	}`))
+	if err != nil {
+		t.Fatalf("valid pie chart rejected: %v", err)
+	}
+	if pieSpec.Donut == nil || !*pieSpec.Donut {
+		t.Fatalf("expected pie chart Donut to default to true")
+	}
+
+	// Reject unknown semantic tone.
+	if _, err := ValidateUIChartSpec(mustUnmarshalChart(`{
+		"chart_type": "bar",
+		"title": "Bad Color",
+		"labels": ["A"],
+		"series": [{"name": "S1", "values": [1], "semantic_tone": "#ff0000"}]
+	}`)); err == nil {
+		t.Fatalf("expected invalid semantic_tone to be rejected")
+	}
+
+	// Reject > 50 labels (DoS guard).
+	labels := make([]string, 51)
+	vals := make([]float64, 51)
+	for i := range labels {
+		labels[i] = "L"
+		vals[i] = 1
+	}
+	if _, err := ValidateUIChartSpec(protocol.UIChartSpec{
+		ChartType: protocol.UIChartTypeLine,
+		Title:     "Too Many",
+		Labels:    labels,
+		Series:    []protocol.UIChartSeries{{Name: "S", Values: vals}},
+	}); err == nil {
+		t.Fatalf("expected >50 labels to be rejected")
+	}
+
+	// Valid summary_card with allowed icon & https open_url.
+	validIcon := protocol.ValidBotAvatarIcons[0]
+	validSummary := mustUnmarshalWidget(`{
+		"widget_type": "summary_card",
+		"summary_card": {
+			"icon_id": "` + validIcon + `",
+			"title": "周报摘要",
+			"bullets": ["完成 A", "完成 B", "推进 C"],
+			"actions": [
+				{"type": "copy", "label": "复制", "payload": "内容"},
+				{"type": "open_url", "label": "查看", "payload": "https://example.com/report"}
+			]
+		}
+	}`)
+	if _, _, err := ValidateUIWidgetSpec(validSummary); err != nil {
+		t.Fatalf("valid summary_card rejected: %v", err)
+	}
+
+	// Reject unknown icon_id (anti-injection / strict 16-icon allowlist).
+	if _, _, err := ValidateUIWidgetSpec(mustUnmarshalWidget(`{
+		"widget_type": "summary_card",
+		"summary_card": {
+			"icon_id": "evil-svg",
+			"title": "Bad",
+			"bullets": ["1", "2", "3"]
+		}
+	}`)); err == nil {
+		t.Fatalf("expected unknown icon_id to be rejected")
+	}
+
+	// Reject javascript: URL in summary_card open_url action.
+	if _, _, err := ValidateUIWidgetSpec(mustUnmarshalWidget(`{
+		"widget_type": "summary_card",
+		"summary_card": {
+			"icon_id": "` + validIcon + `",
+			"title": "XSS",
+			"bullets": ["1", "2", "3"],
+			"actions": [{"type": "open_url", "label": "Click", "payload": "javascript:alert(1)"}]
+		}
+	}`)); err == nil {
+		t.Fatalf("expected javascript: open_url to be rejected")
+	}
+
+	// Reject > 4 columns in comparison widget.
+	if _, _, err := ValidateUIWidgetSpec(mustUnmarshalWidget(`{
+		"widget_type": "comparison",
+		"comparison": {
+			"dimensions": ["价格"],
+			"options": [
+				{"name": "A", "values": ["1"]},
+				{"name": "B", "values": ["2"]},
+				{"name": "C", "values": ["3"]},
+				{"name": "D", "values": ["4"]},
+				{"name": "E", "values": ["5"]}
+			]
+		}
+	}`)); err == nil {
+		t.Fatalf("expected 5 comparison columns to be rejected")
+	}
+}
+
+func TestOpenResourceProtocolAllowlist(t *testing.T) {
+	if _, _, err := ValidateOpenResourceArgs(json.RawMessage(`{"action":"url","target":"https://example.com/path?a=1"}`)); err != nil {
+		t.Fatalf("expected https url allowed: %v", err)
+	}
+	for _, bad := range []string{
+		`{"action":"url","target":"file:///etc/passwd"}`,
+		`{"action":"url","target":"javascript:alert(1)"}`,
+		`{"action":"url","target":"smb://10.0.0.1/share"}`,
+		`{"action":"url","target":"ssh://root@host"}`,
+		`{"action":"url","target":"ms-msdt:/id"}`,
+		`{"action":"app","target":"Safari; rm -rf /"}`,
+		`{"action":"app","target":"../../bin/sh"}`,
+	} {
+		if _, _, err := ValidateOpenResourceArgs(json.RawMessage(bad)); err == nil {
+			t.Fatalf("expected unsafe open_resource args to be rejected: %s", bad)
+		}
+	}
+}
+
+func TestScreenCaptureVisionPreGuardAndLinuxFallback(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	authSvc, u, tok := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	bot, err := st.CreateBot(context.Background(), store.Bot{
+		ID:               uuid.NewString(),
+		UserID:           u.ID,
+		Name:             "Helper",
+		AllowClientTools: true,
+	})
+	if err != nil {
+		t.Fatalf("create bot: %v", err)
+	}
+
+	hub := NewHub(authSvc, bus, cache, HubOptions{NodeID: "node-sc"})
+	defer hub.Shutdown(context.Background())
+	prov := NewClientToolProvider(hub, st)
+
+	caps := &protocol.ClientCapabilitiesDTO{
+		Platform:      "linux",
+		ScreenCapture: true,
+	}
+
+	// 1. Vision pre-guard: when SupportsVision == false, returns guidance without needing WS!
+	resNoVision, err := prov.Execute(context.Background(), agent.ExecutionContext{
+		UserID:             u.ID,
+		BotID:              bot.ID,
+		AllowClientTools:   true,
+		ClientInstanceID:   "linux-1",
+		ClientOnline:       true,
+		ClientCapabilities: caps,
+		Model:              store.Model{SupportsVision: false},
+	}, llm.ToolCall{ID: "sc_1", Name: "screen_capture", Arguments: json.RawMessage(`{"region":"window"}`)})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !resNoVision.IsError || !strings.Contains(resNoVision.Content, "不支持看图") {
+		t.Fatalf("expected vision pre-guard message, got %+v", resNoVision)
+	}
+
+	// 2. SupportsVision == true + Linux region="window" fallback to region_actual="full" (PM-5).
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"linux-1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+	_ = sendHelloAndReadAck(t, ctx, conn, *caps)
+
+	fakeJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0xAA, 0xBB}
+	go func() {
+		_, raw, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var env protocol.WSClientEnvelope
+		_ = json.Unmarshal(raw, &env)
+		var inv protocol.WSToolInvokePayload
+		_ = json.Unmarshal(env.Payload, &inv)
+		resRaw, _ := json.Marshal(protocol.WSToolResultPayload{
+			CallID:       inv.CallID,
+			OK:           true,
+			MediaType:    "image/jpeg",
+			ImageBase64:  base64.StdEncoding.EncodeToString(fakeJPEG),
+			RegionActual: "full",
+		})
+		outEnv, _ := json.Marshal(protocol.WSClientEnvelope{
+			Type:    protocol.WSMsgToolResult,
+			CallID:  inv.CallID,
+			Payload: resRaw,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, outEnv)
+	}()
+
+	resVision, err := prov.Execute(ctx, agent.ExecutionContext{
+		UserID:             u.ID,
+		BotID:              bot.ID,
+		AllowClientTools:   true,
+		ClientInstanceID:   "linux-1",
+		ClientOnline:       true,
+		ClientCapabilities: caps,
+		Model:              store.Model{SupportsVision: true},
+	}, llm.ToolCall{ID: "sc_2", Name: "screen_capture", Arguments: json.RawMessage(`{"region":"window"}`)})
+	if err != nil {
+		t.Fatalf("screen_capture failed: %v", err)
+	}
+	if resVision.IsError || len(resVision.Images) != 1 || string(resVision.Images[0].Data) != string(fakeJPEG) {
+		t.Fatalf("expected decoded image part, got %+v", resVision)
+	}
+	if !strings.Contains(resVision.Content, `"region_actual":"full"`) || !strings.Contains(resVision.Content, "Linux") {
+		t.Fatalf("expected PM-5 Linux window->full fallback metadata, got %s", resVision.Content)
+	}
+}

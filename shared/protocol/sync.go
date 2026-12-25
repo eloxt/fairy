@@ -13,6 +13,7 @@ const (
 	SyncEntityUserState  SyncEntityType = "user_state"
 	SyncEntityConnection SyncEntityType = "connection"
 	SyncEntityApproval   SyncEntityType = "approval"
+	SyncEntityQuestion   SyncEntityType = "question"
 	SyncEntitySchedule   SyncEntityType = "schedule"
 )
 
@@ -64,6 +65,7 @@ const (
 	UserEventAccountRevoked    UserEventType = "account_revoked"
 	UserEventConnectionUpdated UserEventType = "connection_updated"
 	UserEventApprovalUpdated   UserEventType = "approval_updated"
+	UserEventQuestionUpdated   UserEventType = "question_updated"
 	UserEventScheduleUpdated   UserEventType = "schedule_updated"
 	UserEventScheduleTriggered UserEventType = "schedule_triggered"
 )
@@ -144,6 +146,12 @@ type ApprovalUpdatedEventData struct {
 	BotID     string          `json:"bot_id"`
 	MessageID string          `json:"message_id"`
 	Approval  ToolApprovalDTO `json:"approval"`
+}
+
+type QuestionUpdatedEventData struct {
+	BotID     string          `json:"bot_id"`
+	MessageID string          `json:"message_id"`
+	Question  ToolQuestionDTO `json:"question"`
 }
 
 type ScheduleUpdatedEventData struct {

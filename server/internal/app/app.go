@@ -14,6 +14,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/bot"
 	"github.com/eloxt/fairy/server/internal/chat"
+	"github.com/eloxt/fairy/server/internal/clienttools"
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/connector"
 	chatctx "github.com/eloxt/fairy/server/internal/context"
@@ -42,6 +43,7 @@ type Options struct {
 	ConnectorMCPSafety  *connector.MCPSafetyOverride
 	WebSearchHTTPClient *http.Client
 	WebFetchHTTPClient  *http.Client
+	ClientToolsHubOpts  *clienttools.HubOptions
 	LegacyEagerTools    bool
 	Logger              *slog.Logger
 	ShutdownCtx         context.Context
@@ -59,6 +61,7 @@ type App struct {
 	AttachmentSvc     *attachment.Service
 	ConnectorSvc      *connector.Service
 	WebToolsSvc       *webtools.Service
+	ClientToolsHub    *clienttools.Hub
 	AuthSvc           *auth.Service
 	AdminSvc          *admin.Service
 	BotSvc            *bot.Service
@@ -186,12 +189,28 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	chatSvc := chat.NewService(st, bus, cache, router, memSvc, usageSvc, assembler)
 	chatSvc.SetSecretKey(cfg.JWTSecret)
 	chatSvc.SetLegacyEagerTools(opts.LegacyEagerTools)
+
+	var hubOpts clienttools.HubOptions
+	if opts.ClientToolsHubOpts != nil {
+		hubOpts = *opts.ClientToolsHubOpts
+	}
+	if hubOpts.ShutdownCtx == nil {
+		hubOpts.ShutdownCtx = opts.ShutdownCtx
+	}
+	clientToolsHub := clienttools.NewHub(authSvc, bus, cache, hubOpts)
+	uiToolProv := clienttools.NewUIToolProvider()
+	clientToolProv := clienttools.NewClientToolProvider(clientToolsHub, st)
+
 	schedulerSvc := scheduler.NewService(st, bus, chatSvc)
-	// Register cloud built-in web tools, then schedule tools, then external connectors to preserve deterministic prefix order.
+	// Register cloud built-in web tools, then schedule tools, then V2.4-B UI & client tools, then external connectors to preserve deterministic prefix order.
 	chatSvc.RegisterToolProvider(webToolsSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(schedulerSvc.NewToolProvider())
+	chatSvc.RegisterToolProvider(uiToolProv)
+	chatSvc.RegisterToolProvider(clientToolProv)
 	chatSvc.RegisterToolProvider(connectorSvc.NewToolProvider())
 	chatSvc.SetApprovedToolExecutor(connectorSvc)
+	chatSvc.SetClientToolsHub(clientToolsHub)
+	chatSvc.SetClientApprovedToolExecutor(clientToolProv)
 	connectorSvc.SetOnApprovalCanceled(func(ctx context.Context, row store.ToolApproval) {
 		chatSvc.FinalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
 	})
@@ -207,6 +226,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	})
 	bgWorker.SetApprovalExpire(func(ctx context.Context, now time.Time) error {
 		_, err := chatSvc.ExpirePendingApprovals(ctx, now)
+		if err != nil {
+			return err
+		}
+		_, err = chatSvc.ExpirePendingQuestions(ctx, now)
 		return err
 	})
 	bgWorker.SetScheduleReclaim(func(ctx context.Context, now time.Time) error {
@@ -248,6 +271,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	chatHandler := chat.NewHandler(chatSvc, authSvc)
 	chatHandler.SetShutdownContext(opts.ShutdownCtx)
 	chatHandler.RegisterRoutes(mux)
+	clientToolsHub.RegisterRoutes(mux)
 
 	syncHandler := syncsvc.NewHandler(syncService, authSvc)
 	syncHandler.SetShutdownContext(opts.ShutdownCtx)
@@ -271,6 +295,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		AttachmentSvc:     attSvc,
 		ConnectorSvc:      connectorSvc,
 		WebToolsSvc:       webToolsSvc,
+		ClientToolsHub:    clientToolsHub,
 		AuthSvc:           authSvc,
 		AdminSvc:          adminSvc,
 		BotSvc:            botSvc,

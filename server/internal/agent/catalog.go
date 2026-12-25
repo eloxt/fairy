@@ -100,10 +100,14 @@ type ToolCatalog struct {
 	ByID          map[string]ToolDescriptor
 	ProviderByID  map[string]ToolProvider
 	OriginalIDMap map[string]string // disambiguated ID -> original provider tool name
-	CoreIDs       []string
-	DynamicTailIDs []string
-	DeferredIDs   []string
-	hash          string
+	CoreIDs          []string
+	DynamicTailIDs   []string
+	DeferredIDs      []string
+	ClientOnline     bool
+	ClientPlatform   string
+	AllowClientTools bool
+	IsUnattended     bool
+	hash             string
 }
 
 func (c *ToolCatalog) Hash() string {
@@ -173,47 +177,64 @@ func (c *ToolCatalog) ExpandCompanions(ids []string) []string {
 // RenderCapabilityOverview produces a compact (~80-150 token) domain summary of deferred tools
 // so the model knows what capabilities can be loaded via tool_search without injecting full schemas.
 func (c *ToolCatalog) RenderCapabilityOverview() string {
-	if c == nil || len(c.DeferredIDs) == 0 {
+	if c == nil {
 		return ""
 	}
-	type domainBucket struct {
-		name  string
-		tools []string
-	}
-	buckets := make(map[string]*domainBucket)
-	for _, id := range c.DeferredIDs {
-		d := c.ByID[id]
-		dg := strings.TrimSpace(d.DomainGroup)
-		if dg == "" {
-			dg = "扩展工具"
-		}
-		b := buckets[dg]
-		if b == nil {
-			b = &domainBucket{name: dg}
-			buckets[dg] = b
-		}
-		label := strings.TrimSpace(d.DisplayLabel)
-		if label == "" {
-			label = d.ID
-		}
-		b.tools = append(b.tools, label)
-	}
-	names := make([]string, 0, len(buckets))
-	for k := range buckets {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-
+	hasDeferred := len(c.DeferredIDs) > 0
 	var sb strings.Builder
-	sb.WriteString("[可用能力概览]\n")
-	sb.WriteString("除当前已加载的核心工具外，你还可以通过调用 tool_search 按需加载以下领域工具：\n")
-	for _, name := range names {
-		b := buckets[name]
-		examples := b.tools
-		if len(examples) > 3 {
-			examples = examples[:3]
+	if hasDeferred {
+		type domainBucket struct {
+			name  string
+			tools []string
 		}
-		sb.WriteString(fmt.Sprintf("- %s（%d 项，如：%s）\n", b.name, len(b.tools), strings.Join(examples, "、")))
+		buckets := make(map[string]*domainBucket)
+		for _, id := range c.DeferredIDs {
+			d := c.ByID[id]
+			dg := strings.TrimSpace(d.DomainGroup)
+			if dg == "" {
+				dg = "扩展工具"
+			}
+			b := buckets[dg]
+			if b == nil {
+				b = &domainBucket{name: dg}
+				buckets[dg] = b
+			}
+			label := strings.TrimSpace(d.DisplayLabel)
+			if label == "" {
+				label = d.ID
+			}
+			b.tools = append(b.tools, label)
+		}
+		names := make([]string, 0, len(buckets))
+		for k := range buckets {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+
+		sb.WriteString("[可用能力概览]\n")
+		sb.WriteString("除当前已加载的核心工具外，你还可以通过调用 tool_search 按需加载以下领域工具：\n")
+		for _, name := range names {
+			b := buckets[name]
+			examples := b.tools
+			if len(examples) > 3 {
+				examples = examples[:3]
+			}
+			sb.WriteString(fmt.Sprintf("- %s（%d 项，如：%s）\n", b.name, len(b.tools), strings.Join(examples, "、")))
+		}
+	}
+	if !c.IsUnattended {
+		switch {
+		case !c.AllowClientTools:
+			if sb.Len() == 0 {
+				sb.WriteString("[可用能力概览]\n")
+			}
+			sb.WriteString("- 本机电脑：当前助手已关闭本机客户端工具权限（如需使用截屏、剪贴板或本地操作，请提醒用户在当前助手设置中开启「允许本机工具」）\n")
+		case !c.ClientOnline:
+			if sb.Len() == 0 {
+				sb.WriteString("[可用能力概览]\n")
+			}
+			sb.WriteString("- 本机电脑：当前未连接（如需截屏、读取剪贴板或打开本地资源，请温和提醒用户打开电脑端 Fairy 后再试）\n")
+		}
 	}
 	return strings.TrimSpace(sb.String())
 }
@@ -327,9 +348,13 @@ func (c *ToolCatalog) EnforceActiveToolsInvariant(
 // tools into minimal always-loaded core vs deferred vs dynamic tail.
 func (r *ToolRegistry) BuildCatalog(ctx context.Context, execCtx ExecutionContext) *ToolCatalog {
 	cat := &ToolCatalog{
-		ByID:          make(map[string]ToolDescriptor),
-		ProviderByID:  make(map[string]ToolProvider),
-		OriginalIDMap: make(map[string]string),
+		ByID:             make(map[string]ToolDescriptor),
+		ProviderByID:     make(map[string]ToolProvider),
+		OriginalIDMap:    make(map[string]string),
+		ClientOnline:     execCtx.ClientOnline,
+		ClientPlatform:   execCtx.ClientPlatform,
+		AllowClientTools: execCtx.AllowClientTools,
+		IsUnattended:     execCtx.IsScheduled || execCtx.Unattended,
 	}
 	if r == nil {
 		return cat
@@ -364,6 +389,11 @@ func (r *ToolRegistry) BuildCatalog(ctx context.Context, execCtx ExecutionContex
 			}
 			if d.Source == "" {
 				d.Source = inferToolSource(p.Name(), d.SourceKey)
+			}
+			// Defense-in-depth V2.4-B gate: NEVER expose builtin_client tools when offline,
+			// scheduled/unattended, or disabled for this bot.
+			if d.Source == ToolSourceBuiltinClient && (execCtx.IsScheduled || execCtx.Unattended || !execCtx.AllowClientTools || !execCtx.ClientOnline) {
+				continue
 			}
 			if d.RiskLevel == "" {
 				d.RiskLevel = RiskL1Read

@@ -239,10 +239,37 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 			if m.ToolResult == nil {
 				continue
 			}
+			var contentVal any = m.ToolResult.Content
+			if len(m.ToolResult.Images) > 0 {
+				blocks := make([]map[string]any, 0, len(m.ToolResult.Images)+1)
+				if m.ToolResult.Content != "" {
+					blocks = append(blocks, map[string]any{"type": "text", "text": m.ToolResult.Content})
+				}
+				for _, part := range m.ToolResult.Images {
+					if part.Type != ContentPartImage || len(part.Data) == 0 {
+						continue
+					}
+					mt := strings.TrimSpace(part.MIMEType)
+					if mt == "" {
+						mt = "image/jpeg"
+					}
+					blocks = append(blocks, map[string]any{
+						"type": "image",
+						"source": map[string]any{
+							"type":       "base64",
+							"media_type": mt,
+							"data":       base64.StdEncoding.EncodeToString(part.Data),
+						},
+					})
+				}
+				if len(blocks) > 0 {
+					contentVal = blocks
+				}
+			}
 			appendUserBlock(map[string]any{
 				"type":        "tool_result",
 				"tool_use_id": m.ToolResult.CallID,
-				"content":     m.ToolResult.Content,
+				"content":     contentVal,
 				"is_error":    m.ToolResult.IsError,
 			})
 		}

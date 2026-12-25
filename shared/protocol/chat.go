@@ -14,6 +14,7 @@ type MessageStatus string
 const (
 	MessageStatusStreaming        MessageStatus = "streaming"
 	MessageStatusAwaitingApproval MessageStatus = "awaiting_approval"
+	MessageStatusAwaitingQuestion MessageStatus = "awaiting_question"
 	MessageStatusCompleted        MessageStatus = "completed"
 	MessageStatusStopped          MessageStatus = "stopped"
 	MessageStatusFailed           MessageStatus = "failed"
@@ -110,8 +111,11 @@ type MessageDTO struct {
 	MemoryEvents        []MemoryEventDTO      `json:"memory_events,omitempty"`
 	ToolTraces          []ToolTraceDTO        `json:"tool_traces,omitempty"`
 	Citations           []CitationDTO         `json:"citations,omitempty"`
+	UIBlocks            []UIBlockDTO          `json:"ui_blocks,omitempty"`
+	TodoItems           []TodoItemDTO         `json:"todo_items,omitempty"`
 	Attachments         []AttachmentDTO       `json:"attachments,omitempty"`
 	Approvals           []ToolApprovalDTO     `json:"approvals,omitempty"`
+	Questions           []ToolQuestionDTO     `json:"questions,omitempty"`
 	TokenCount          int                   `json:"token_count"`
 	CreatedAt           time.Time             `json:"created_at"`
 	UpdatedAt           time.Time             `json:"updated_at"`
@@ -122,6 +126,7 @@ type SendMessageRequest struct {
 	Content          string   `json:"content"`
 	ReplyToMessageID *string  `json:"reply_to_message_id,omitempty"`
 	AttachmentIDs    []string `json:"attachment_ids,omitempty"`
+	ClientInstanceID string   `json:"client_instance_id,omitempty"`
 }
 
 type SendMessageResponse struct {

@@ -48,7 +48,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/search/messages", active(h.handleSearchMessages))
 	mux.Handle("POST /v1/approvals/{id}/approve", active(h.handleApproveToolApproval))
 	mux.Handle("POST /v1/approvals/{id}/cancel", active(h.handleCancelToolApproval))
+	mux.Handle("POST /v1/approvals/{id}/stop", active(h.handleStopToolApproval))
 	mux.Handle("GET /v1/bots/{id}/approvals", active(h.handleListBotApprovals))
+	mux.Handle("POST /v1/questions/{id}/answer", active(h.handleAnswerToolQuestion))
+	mux.Handle("POST /v1/questions/{id}/cancel", active(h.handleCancelToolQuestion))
 }
 
 func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +67,7 @@ func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := WithClientTimezone(r.Context(), r.Header.Get(protocol.HeaderFairyTimezone))
+	ctx = WithClientInstanceID(ctx, r.Header.Get(protocol.HeaderFairyClientInstanceID))
 	resp, err := h.svc.SendMessage(ctx, claims.UserID, botID, req)
 	if err != nil {
 		httpx.WriteError(w, err)
@@ -133,6 +137,7 @@ func (h *Handler) handleRetryMessage(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("id")
 	msgID := r.PathValue("msg_id")
 	ctx := WithClientTimezone(r.Context(), r.Header.Get(protocol.HeaderFairyTimezone))
+	ctx = WithClientInstanceID(ctx, r.Header.Get(protocol.HeaderFairyClientInstanceID))
 	resp, err := h.svc.RetryMessage(ctx, claims.UserID, botID, msgID)
 	if err != nil {
 		httpx.WriteError(w, err)
@@ -409,7 +414,8 @@ func (h *Handler) handleApproveToolApproval(w http.ResponseWriter, r *http.Reque
 		httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid remember_for_turn_scope"))
 		return
 	}
-	resp, err := h.svc.ApproveToolApprovalWithOptions(r.Context(), claims.UserID, claims.SessionID, r.PathValue("id"), ApproveOptions{
+	ctx := WithClientInstanceID(r.Context(), r.Header.Get(protocol.HeaderFairyClientInstanceID))
+	resp, err := h.svc.ApproveToolApprovalWithOptions(ctx, claims.UserID, claims.SessionID, r.PathValue("id"), ApproveOptions{
 		RememberForTurnScope: req.RememberForTurnScope,
 		DecidedVia:           "button",
 	})
@@ -427,6 +433,54 @@ func (h *Handler) handleCancelToolApproval(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	resp, err := h.svc.CancelToolApproval(r.Context(), claims.UserID, claims.SessionID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleStopToolApproval(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	resp, err := h.svc.StopToolApproval(r.Context(), claims.UserID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAnswerToolQuestion(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	var req protocol.AnswerToolQuestionRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	ctx := WithClientInstanceID(r.Context(), r.Header.Get(protocol.HeaderFairyClientInstanceID))
+	resp, err := h.svc.AnswerToolQuestion(ctx, claims.UserID, r.PathValue("id"), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleCancelToolQuestion(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	resp, err := h.svc.CancelToolQuestion(r.Context(), claims.UserID, r.PathValue("id"))
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -457,5 +511,6 @@ func isTerminalSSEEvent(ev protocol.SSEEventType) bool {
 	return ev == protocol.SSEEventDone ||
 		ev == protocol.SSEEventStopped ||
 		ev == protocol.SSEEventError ||
-		ev == protocol.SSEEventApprovalRequired
+		ev == protocol.SSEEventApprovalRequired ||
+		ev == protocol.SSEEventQuestionRequired
 }

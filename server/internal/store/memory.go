@@ -72,6 +72,7 @@ type memState struct {
 	scheduleRuns         map[string]ScheduleRun
 	scheduleRunWindows   map[string]string // key: scheduleID + "|" + windowKey -> runID
 	toolOverflowBlobs    map[string]ToolOverflowBlob // key: userID + ":" + refID
+	toolQuestions        map[string]ToolQuestion
 }
 
 func newMemState() *memState {
@@ -129,6 +130,7 @@ func newMemState() *memState {
 		scheduleRuns:         make(map[string]ScheduleRun),
 		scheduleRunWindows:   make(map[string]string),
 		toolOverflowBlobs:    make(map[string]ToolOverflowBlob),
+		toolQuestions:        make(map[string]ToolQuestion),
 	}
 }
 
@@ -165,6 +167,7 @@ func (s *memState) clone() *memState {
 		scheduleRuns:         make(map[string]ScheduleRun, len(s.scheduleRuns)),
 		scheduleRunWindows:   make(map[string]string, len(s.scheduleRunWindows)),
 		toolOverflowBlobs:    make(map[string]ToolOverflowBlob, len(s.toolOverflowBlobs)),
+		toolQuestions:        make(map[string]ToolQuestion, len(s.toolQuestions)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -218,6 +221,12 @@ func (s *memState) clone() *memState {
 		}
 		if len(v.Citations) > 0 {
 			v.Citations = append([]protocol.CitationDTO(nil), v.Citations...)
+		}
+		if len(v.UIBlocks) > 0 {
+			v.UIBlocks = cloneUIBlocks(v.UIBlocks)
+		}
+		if len(v.TodoItems) > 0 {
+			v.TodoItems = append([]protocol.TodoItemDTO(nil), v.TodoItems...)
 		}
 		cp.messages[k] = v
 	}
@@ -276,6 +285,9 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.toolOverflowBlobs {
 		cp.toolOverflowBlobs[k] = v
+	}
+	for k, v := range s.toolQuestions {
+		cp.toolQuestions[k] = cloneToolQuestion(v)
 	}
 	return cp
 }
@@ -1003,6 +1015,7 @@ func (m *MemoryStore) EnsureDefaultBot(_ context.Context, userID string, _ *stri
 		SystemPrompt:      "",
 		ModelID:           nil,
 		AutoMemoryEnabled: true,
+		AllowClientTools:  true,
 		IsPinned:          true,
 		IsDefault:         true,
 		CreatedAt:         now,
@@ -1088,6 +1101,11 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 	for id, msg := range m.state.messages {
 		if msg.UserID == userID && msg.BotID == botID {
 			delete(m.state.messages, id)
+		}
+	}
+	for id, q := range m.state.toolQuestions {
+		if q.UserID == userID && q.BotID == botID {
+			delete(m.state.toolQuestions, id)
 		}
 	}
 	for id, seg := range m.state.topicSegments {

@@ -30,6 +30,12 @@ type ExecutionContext struct {
 	Model               store.Model
 	IsScheduled         bool
 	Unattended          bool
+	AllowClientTools    bool
+	ClientInstanceID    string
+	ClientOnline        bool
+	ClientPlatform      string
+	ClientCapabilities  *protocol.ClientCapabilitiesDTO
+	OnToolProgress      func(protocol.SSEToolProgressPayload)
 	ApprovalTTL         time.Duration
 	LoadedTools         []string
 	FreezeToolExpansion bool
@@ -46,6 +52,11 @@ type ToolExecutionResult struct {
 	Summary          string
 	MemoryEvents     []protocol.MemoryEventDTO
 	Citations        []protocol.CitationDTO
+	Images           []llm.ContentPart
+	UIBlocks         []protocol.UIBlockDTO
+	TodoItems        []protocol.TodoItemDTO
+	HasTodoUpdate    bool
+	PendingQuestions []protocol.ToolQuestionItemDTO
 	ActivatedToolIDs []string
 	CapsuleMode      string
 	RunningLabel     string
@@ -69,8 +80,13 @@ type ToolCallInspection struct {
 	CapsuleMode      string
 	RequiresApproval bool
 	RiskLevel        protocol.ToolApprovalRiskLevel
+	ExecutionTarget  string
+	ClientInstanceID string
 	HumanTitle       string
 	HumanFields      []protocol.ToolApprovalFieldDTO
+	DiffPreview      string
+	RevealPath       string
+	UIMeta           map[string]any
 }
 
 // ToolProvider plugs tools into TurnExecutor (cloud built-ins, memory, schedules, OAuth/MCP connectors, etc.).
@@ -96,12 +112,31 @@ type PendingApproval struct {
 	HumanTitle         string                          `json:"human_title"`
 	HumanFields        []protocol.ToolApprovalFieldDTO `json:"human_fields"`
 	RiskLevel          protocol.ToolApprovalRiskLevel  `json:"risk_level"`
+	ExecutionTarget    string                          `json:"execution_target,omitempty"`
+	ClientInstanceID   string                          `json:"client_instance_id,omitempty"`
+	DiffPreview        string                          `json:"diff_preview,omitempty"`
+	RevealPath         string                          `json:"reveal_path,omitempty"`
+	UIMeta             map[string]any                  `json:"ui_meta,omitempty"`
 	SystemPrefix       string                          `json:"system_prefix"`
 	Messages           []llm.ChatMessage               `json:"messages"`
 	PrefixContent      string                          `json:"prefix_content"`
 	StepsUsed          int                             `json:"steps_used"`
 	MaxSteps           int                             `json:"max_steps"`
 	LoadedTools        []string                        `json:"loaded_tools,omitempty"`
+}
+
+// PendingQuestion captures the stateless pause/resume snapshot when TurnExecutor
+// encounters ask_user_question requiring structured user clarification.
+type PendingQuestion struct {
+	ToolCall           llm.ToolCall                   `json:"tool_call"`
+	RemainingToolCalls []llm.ToolCall                 `json:"remaining_tool_calls,omitempty"`
+	Questions          []protocol.ToolQuestionItemDTO `json:"questions"`
+	SystemPrefix       string                         `json:"system_prefix"`
+	Messages           []llm.ChatMessage              `json:"messages"`
+	PrefixContent      string                         `json:"prefix_content"`
+	StepsUsed          int                            `json:"steps_used"`
+	MaxSteps           int                            `json:"max_steps"`
+	LoadedTools        []string                       `json:"loaded_tools,omitempty"`
 }
 
 type ToolRegistry struct {
@@ -210,11 +245,15 @@ type TurnRequest struct {
 	ToolTimeout          time.Duration
 	RecallMeta           *protocol.RecallMetaDTO
 	InitialLoadedTools   []string
+	InitialUIBlocks      []protocol.UIBlockDTO
+	InitialTodoItems     []protocol.TodoItemDTO
 	FreezeToolExpansion  bool
 	OverflowManager      *OverflowManager
 	MaxToolOutputRunes   int
 	MaxActiveTools       int
 	OnLoadedToolsChanged func(ctx context.Context, loadedTools []string)
+	OnUIBlocksChanged    func(ctx context.Context, blocks []protocol.UIBlockDTO)
+	OnTodoItemsChanged   func(ctx context.Context, items []protocol.TodoItemDTO)
 	OnEvent              func(AgentEvent)
 }
 
@@ -225,11 +264,14 @@ type TurnResult struct {
 	MemoryEvents    []protocol.MemoryEventDTO
 	ToolTraces      []protocol.ToolTraceDTO
 	Citations       []protocol.CitationDTO
+	UIBlocks        []protocol.UIBlockDTO
+	TodoItems       []protocol.TodoItemDTO
 	LoadedTools     []string
 	TotalUsage      llm.TokenUsage
 	TotalCost       int64
 	Steps           int
 	PendingApproval *PendingApproval
+	PendingQuestion *PendingQuestion
 }
 
 type TurnHandler func(ctx context.Context, req TurnRequest) (TurnResult, error)
@@ -344,6 +386,11 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			req.OnEvent(evt)
 		}
 	}
+	if execCtx.OnToolProgress == nil && req.OnEvent != nil {
+		execCtx.OnToolProgress = func(p protocol.SSEToolProgressPayload) {
+			emit(protocol.SSEEventToolProgress, p)
+		}
+	}
 
 	if req.RecallMeta != nil {
 		emit(protocol.SSEEventRecallMeta, req.RecallMeta)
@@ -434,6 +481,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		memoryEvents    []protocol.MemoryEventDTO
 		toolTraces      []protocol.ToolTraceDTO
 		citations       []protocol.CitationDTO
+		uiBlocks        = append([]protocol.UIBlockDTO(nil), req.InitialUIBlocks...)
+		todoItems       = append([]protocol.TodoItemDTO(nil), req.InitialTodoItems...)
 		citationURLSeen = make(map[string]bool)
 		totalUsage      llm.TokenUsage
 		totalCost       int64
@@ -501,12 +550,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		return added
 	}
 
-	// executeToolBatch runs a sequence of tool calls; if any call requires approval,
-	// it stops immediately and returns a non-nil PendingApproval snapshot.
-	executeToolBatch := func(stepNum int, calls []llm.ToolCall, stepEmittedLLMStatus bool) (*PendingApproval, bool) {
+	// executeToolBatch runs a sequence of tool calls; if any call requires approval or user question,
+	// it stops immediately and returns a non-nil PendingApproval or PendingQuestion snapshot.
+	executeToolBatch := func(stepNum int, calls []llm.ToolCall, stepEmittedLLMStatus bool) (*PendingApproval, *PendingQuestion, bool) {
 		for idx, tc := range calls {
 			if ctx.Err() != nil {
-				return nil, true
+				return nil, nil, true
 			}
 
 			// Self-Healing Deferred Call: if lazyMode is active and the model invokes a valid
@@ -564,6 +613,17 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					}
 					// Clear any active Shimmer status right before handing off to confirmation card.
 					emitStatus("")
+					execTarget := insp.ExecutionTarget
+					if execTarget == "" && hasDesc && desc.Target == ExecutionTargetClient {
+						execTarget = string(ExecutionTargetClient)
+					}
+					if execTarget == "" {
+						execTarget = string(ExecutionTargetServer)
+					}
+					clientInstID := insp.ClientInstanceID
+					if clientInstID == "" && execTarget == string(ExecutionTargetClient) {
+						clientInstID = execCtx.ClientInstanceID
+					}
 					return &PendingApproval{
 						SourceKey:          insp.SourceKey,
 						ServiceLabel:       insp.ServiceLabel,
@@ -572,13 +632,18 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						HumanTitle:         insp.HumanTitle,
 						HumanFields:        insp.HumanFields,
 						RiskLevel:          risk,
+						ExecutionTarget:    execTarget,
+						ClientInstanceID:   clientInstID,
+						DiffPreview:        insp.DiffPreview,
+						RevealPath:         insp.RevealPath,
+						UIMeta:             insp.UIMeta,
 						SystemPrefix:       req.SystemPrefix,
 						Messages:           append([]llm.ChatMessage(nil), messages...),
 						PrefixContent:      fullText.String(),
 						StepsUsed:          stepNum,
 						MaxSteps:           maxSteps,
 						LoadedTools:        append([]string(nil), loadedTools...),
-					}, false
+					}, nil, false
 				}
 			}
 
@@ -623,7 +688,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				}
 			}
 
-			suppressToolSSE := tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide"
+			suppressToolSSE := tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide" || tc.Name == "ask_user_question" || tc.Name == "todo_write" || tc.Name == "ui_chart" || tc.Name == "ui_widget"
 			if !suppressToolSSE {
 				stepCounter++
 				var inputMap map[string]any
@@ -656,6 +721,49 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					} else {
 						res.Content = execErr.Error()
 					}
+				}
+			}
+
+			if len(res.PendingQuestions) > 0 && !res.IsError && execErr == nil {
+				var remaining []llm.ToolCall
+				if idx+1 < len(calls) {
+					remaining = append([]llm.ToolCall(nil), calls[idx+1:]...)
+				}
+				emitStatus("")
+				return nil, &PendingQuestion{
+					ToolCall:           tc,
+					RemainingToolCalls: remaining,
+					Questions:          res.PendingQuestions,
+					SystemPrefix:       req.SystemPrefix,
+					Messages:           append([]llm.ChatMessage(nil), messages...),
+					PrefixContent:      fullText.String(),
+					StepsUsed:          stepNum,
+					MaxSteps:           maxSteps,
+					LoadedTools:        append([]string(nil), loadedTools...),
+				}, false
+			}
+
+			if len(res.UIBlocks) > 0 {
+				uiBlocks = append(uiBlocks, res.UIBlocks...)
+				for _, blk := range res.UIBlocks {
+					emit(protocol.SSEEventUIBlockAdded, protocol.SSEUIBlockAddedPayload{
+						MessageID: execCtx.AssistantMessageID,
+						Block:     blk,
+					})
+				}
+				if req.OnUIBlocksChanged != nil {
+					req.OnUIBlocksChanged(ctx, append([]protocol.UIBlockDTO(nil), uiBlocks...))
+				}
+			}
+
+			if res.HasTodoUpdate {
+				todoItems = append([]protocol.TodoItemDTO(nil), res.TodoItems...)
+				emit(protocol.SSEEventTodoUpdated, protocol.SSETodoUpdatedPayload{
+					MessageID: execCtx.AssistantMessageID,
+					Items:     todoItems,
+				})
+				if req.OnTodoItemsChanged != nil {
+					req.OnTodoItemsChanged(ctx, append([]protocol.TodoItemDTO(nil), todoItems...))
 				}
 			}
 
@@ -760,19 +868,20 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					Name:    tc.Name,
 					Content: res.Content,
 					IsError: res.IsError,
+					Images:  res.Images,
 				},
 			})
 		}
-		return nil, false
+		return nil, nil, false
 	}
 
 	stepsRun := startStep - 1
 
-	// If resuming from a paused approval step that had trailing tool calls, drain them first.
+	// If resuming from a paused approval/question step that had trailing tool calls, drain them first.
 	if len(req.PendingToolCalls) > 0 && e.registry != nil {
-		pending, canceled := executeToolBatch(stepsRun, req.PendingToolCalls, false)
+		pending, pendingQ, canceled := executeToolBatch(stepsRun, req.PendingToolCalls, false)
 		if canceled {
-			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
+			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, uiBlocks, todoItems, loadedTools, totalUsage, totalCost, stepsRun), nil
 		}
 		if pending != nil {
 			return TurnResult{
@@ -781,6 +890,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents:    memoryEvents,
 				ToolTraces:      toolTraces,
 				Citations:       citations,
+				UIBlocks:        uiBlocks,
+				TodoItems:       todoItems,
 				LoadedTools:     loadedTools,
 				TotalUsage:      totalUsage,
 				TotalCost:       totalCost,
@@ -788,11 +899,27 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				PendingApproval: pending,
 			}, nil
 		}
+		if pendingQ != nil {
+			return TurnResult{
+				Content:         fullText.String(),
+				Status:          protocol.MessageStatusAwaitingQuestion,
+				MemoryEvents:    memoryEvents,
+				ToolTraces:      toolTraces,
+				Citations:       citations,
+				UIBlocks:        uiBlocks,
+				TodoItems:       todoItems,
+				LoadedTools:     loadedTools,
+				TotalUsage:      totalUsage,
+				TotalCost:       totalCost,
+				Steps:           stepsRun,
+				PendingQuestion: pendingQ,
+			}, nil
+		}
 	}
 
 	for step := startStep; step <= maxSteps; step++ {
 		if ctx.Err() != nil {
-			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
+			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, uiBlocks, todoItems, loadedTools, totalUsage, totalCost, stepsRun), nil
 		}
 		stepsRun = step
 
@@ -811,7 +938,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		})
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-				return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
+				return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, uiBlocks, todoItems, loadedTools, totalUsage, totalCost, stepsRun), nil
 			}
 			emit(protocol.SSEEventError, protocol.SSEErrorPayload{
 				Code:      protocol.ErrInternal,
@@ -824,6 +951,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents: memoryEvents,
 				ToolTraces:   toolTraces,
 				Citations:    citations,
+				UIBlocks:     uiBlocks,
+				TodoItems:    todoItems,
 				LoadedTools:  loadedTools,
 				TotalUsage:   totalUsage,
 				TotalCost:    totalCost,
@@ -883,7 +1012,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				stepUsage.OutputTokens = int64(store.EstimateTokens(stepText.String()))
 			}
 			recordStepUsage(stepUsage)
-			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
+			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, uiBlocks, todoItems, loadedTools, totalUsage, totalCost, stepsRun), nil
 		}
 
 		// Handle streaming runaway tool arguments: 1 silent retry, 2nd triggers circuit break -> direct final answer.
@@ -916,6 +1045,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents: memoryEvents,
 				ToolTraces:   toolTraces,
 				Citations:    citations,
+				UIBlocks:     uiBlocks,
+				TodoItems:    todoItems,
 				LoadedTools:  loadedTools,
 				TotalUsage:   totalUsage,
 				TotalCost:    totalCost,
@@ -957,6 +1088,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents: memoryEvents,
 				ToolTraces:   toolTraces,
 				Citations:    citations,
+				UIBlocks:     uiBlocks,
+				TodoItems:    todoItems,
 				LoadedTools:  loadedTools,
 				TotalUsage:   totalUsage,
 				TotalCost:    totalCost,
@@ -977,9 +1110,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			ToolCalls: toolCalls,
 		})
 
-		pending, canceled := executeToolBatch(step, toolCalls, emittedLLMStatus)
+		pending, pendingQ, canceled := executeToolBatch(step, toolCalls, emittedLLMStatus)
 		if canceled {
-			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
+			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, uiBlocks, todoItems, loadedTools, totalUsage, totalCost, stepsRun), nil
 		}
 		if pending != nil {
 			return TurnResult{
@@ -988,11 +1121,29 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents:    memoryEvents,
 				ToolTraces:      toolTraces,
 				Citations:       citations,
+				UIBlocks:        uiBlocks,
+				TodoItems:       todoItems,
 				LoadedTools:     loadedTools,
 				TotalUsage:      totalUsage,
 				TotalCost:       totalCost,
 				Steps:           stepsRun,
 				PendingApproval: pending,
+			}, nil
+		}
+		if pendingQ != nil {
+			return TurnResult{
+				Content:         fullText.String(),
+				Status:          protocol.MessageStatusAwaitingQuestion,
+				MemoryEvents:    memoryEvents,
+				ToolTraces:      toolTraces,
+				Citations:       citations,
+				UIBlocks:        uiBlocks,
+				TodoItems:       todoItems,
+				LoadedTools:     loadedTools,
+				TotalUsage:      totalUsage,
+				TotalCost:       totalCost,
+				Steps:           stepsRun,
+				PendingQuestion: pendingQ,
 			}, nil
 		}
 	}
@@ -1003,6 +1154,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		MemoryEvents: memoryEvents,
 		ToolTraces:   toolTraces,
 		Citations:    citations,
+		UIBlocks:     uiBlocks,
+		TodoItems:    todoItems,
 		LoadedTools:  loadedTools,
 		TotalUsage:   totalUsage,
 		TotalCost:    totalCost,
@@ -1046,6 +1199,11 @@ func estimateRequestInputTokens(systemPrefix string, messages []llm.ChatMessage)
 		if m.ToolResult != nil {
 			total += int64(store.EstimateTokens(m.ToolResult.Name))
 			total += int64(store.EstimateTokens(m.ToolResult.Content))
+			for _, img := range m.ToolResult.Images {
+				if img.Type == llm.ContentPartImage && len(img.Data) > 0 {
+					total += 1200
+				}
+			}
 		}
 	}
 	return total
@@ -1056,6 +1214,8 @@ func buildStoppedResult(
 	memEvts []protocol.MemoryEventDTO,
 	traces []protocol.ToolTraceDTO,
 	citations []protocol.CitationDTO,
+	uiBlocks []protocol.UIBlockDTO,
+	todoItems []protocol.TodoItemDTO,
 	loadedTools []string,
 	totalUsage llm.TokenUsage,
 	totalCost int64,
@@ -1068,6 +1228,8 @@ func buildStoppedResult(
 		MemoryEvents:  memEvts,
 		ToolTraces:    traces,
 		Citations:     citations,
+		UIBlocks:      uiBlocks,
+		TodoItems:     todoItems,
 		LoadedTools:   loadedTools,
 		TotalUsage:    totalUsage,
 		TotalCost:     totalCost,

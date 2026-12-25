@@ -341,7 +341,7 @@ func SanitizeStatusParam(raw string, maxRunes int) string {
 // (PM-1: memory_upsert/memory_forget never emit status or visible hints; approval_decide is internal).
 func IsSilentStatusTool(toolID string) bool {
 	switch toolID {
-	case "memory_upsert", "memory_forget", "approval_decide":
+	case "memory_upsert", "memory_forget", "approval_decide", "todo_write", "ask_user_question", "ui_chart", "ui_widget":
 		return true
 	default:
 		return false

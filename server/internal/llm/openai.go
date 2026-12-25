@@ -34,81 +34,7 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 	}
 	endpoint := baseURL + "/chat/completions"
 
-	msgs := make([]map[string]any, 0, len(req.Messages)+1)
-	if strings.TrimSpace(req.SystemPrefix) != "" {
-		msgs = append(msgs, map[string]any{
-			"role":    "system",
-			"content": req.SystemPrefix,
-		})
-	}
-	for _, m := range req.Messages {
-		switch m.Role {
-		case RoleUser:
-			if m.HasImageParts() {
-				parts := make([]map[string]any, 0, len(m.Parts))
-				for _, part := range m.Parts {
-					switch part.Type {
-					case ContentPartText:
-						if part.Text != "" {
-							parts = append(parts, map[string]any{
-								"type": "text",
-								"text": part.Text,
-							})
-						}
-					case ContentPartImage:
-						if len(part.Data) == 0 {
-							continue
-						}
-						mt := strings.TrimSpace(part.MIMEType)
-						if mt == "" {
-							mt = "image/jpeg"
-						}
-						dataURI := fmt.Sprintf("data:%s;base64,%s", mt, base64.StdEncoding.EncodeToString(part.Data))
-						parts = append(parts, map[string]any{
-							"type": "image_url",
-							"image_url": map[string]any{
-								"url":    dataURI,
-								"detail": "auto",
-							},
-						})
-					}
-				}
-				msgs = append(msgs, map[string]any{"role": "user", "content": parts})
-			} else {
-				msgs = append(msgs, map[string]any{"role": "user", "content": m.CombinedText()})
-			}
-		case RoleAssistant:
-			item := map[string]any{"role": "assistant", "content": m.Content}
-			if len(m.ToolCalls) > 0 {
-				tcs := make([]map[string]any, 0, len(m.ToolCalls))
-				for _, tc := range m.ToolCalls {
-					argsStr := strings.TrimSpace(string(tc.Arguments))
-					if argsStr == "" {
-						argsStr = "{}"
-					}
-					tcs = append(tcs, map[string]any{
-						"id":   tc.ID,
-						"type": "function",
-						"function": map[string]any{
-							"name":      tc.Name,
-							"arguments": argsStr,
-						},
-					})
-				}
-				item["tool_calls"] = tcs
-			}
-			msgs = append(msgs, item)
-		case RoleTool:
-			if m.ToolResult == nil {
-				continue
-			}
-			msgs = append(msgs, map[string]any{
-				"role":         "tool",
-				"tool_call_id": m.ToolResult.CallID,
-				"content":      m.ToolResult.Content,
-			})
-		}
-	}
+	msgs := buildOpenAIMessages(req.SystemPrefix, req.Messages)
 
 	payload := map[string]any{
 		"model":          req.Model.ProviderModelID,
@@ -183,6 +109,128 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 		parseOpenAISSE(streamCtx, streamCancel, resp.Body, useCaching, out)
 	}()
 	return out, nil
+}
+
+func buildOpenAIMessages(systemPrefix string, reqMsgs []ChatMessage) []map[string]any {
+	msgs := make([]map[string]any, 0, len(reqMsgs)+1)
+	if strings.TrimSpace(systemPrefix) != "" {
+		msgs = append(msgs, map[string]any{
+			"role":    "system",
+			"content": systemPrefix,
+		})
+	}
+	var pendingToolImages []ContentPart
+	flushPendingToolImages := func() {
+		if len(pendingToolImages) == 0 {
+			return
+		}
+		parts := make([]map[string]any, 0, len(pendingToolImages)+1)
+		parts = append(parts, map[string]any{
+			"type": "text",
+			"text": "[Image(s) returned by the preceding tool call(s)]",
+		})
+		for _, part := range pendingToolImages {
+			if part.Type != ContentPartImage || len(part.Data) == 0 {
+				continue
+			}
+			mt := strings.TrimSpace(part.MIMEType)
+			if mt == "" {
+				mt = "image/jpeg"
+			}
+			dataURI := fmt.Sprintf("data:%s;base64,%s", mt, base64.StdEncoding.EncodeToString(part.Data))
+			parts = append(parts, map[string]any{
+				"type": "image_url",
+				"image_url": map[string]any{
+					"url":    dataURI,
+					"detail": "auto",
+				},
+			})
+		}
+		if len(parts) > 1 {
+			msgs = append(msgs, map[string]any{
+				"role":    "user",
+				"content": parts,
+			})
+		}
+		pendingToolImages = nil
+	}
+
+	for _, m := range reqMsgs {
+		if m.Role != RoleTool {
+			flushPendingToolImages()
+		}
+		switch m.Role {
+		case RoleUser:
+			if m.HasImageParts() {
+				parts := make([]map[string]any, 0, len(m.Parts))
+				for _, part := range m.Parts {
+					switch part.Type {
+					case ContentPartText:
+						if part.Text != "" {
+							parts = append(parts, map[string]any{
+								"type": "text",
+								"text": part.Text,
+							})
+						}
+					case ContentPartImage:
+						if len(part.Data) == 0 {
+							continue
+						}
+						mt := strings.TrimSpace(part.MIMEType)
+						if mt == "" {
+							mt = "image/jpeg"
+						}
+						dataURI := fmt.Sprintf("data:%s;base64,%s", mt, base64.StdEncoding.EncodeToString(part.Data))
+						parts = append(parts, map[string]any{
+							"type": "image_url",
+							"image_url": map[string]any{
+								"url":    dataURI,
+								"detail": "auto",
+							},
+						})
+					}
+				}
+				msgs = append(msgs, map[string]any{"role": "user", "content": parts})
+			} else {
+				msgs = append(msgs, map[string]any{"role": "user", "content": m.CombinedText()})
+			}
+		case RoleAssistant:
+			item := map[string]any{"role": "assistant", "content": m.Content}
+			if len(m.ToolCalls) > 0 {
+				tcs := make([]map[string]any, 0, len(m.ToolCalls))
+				for _, tc := range m.ToolCalls {
+					argsStr := strings.TrimSpace(string(tc.Arguments))
+					if argsStr == "" {
+						argsStr = "{}"
+					}
+					tcs = append(tcs, map[string]any{
+						"id":   tc.ID,
+						"type": "function",
+						"function": map[string]any{
+							"name":      tc.Name,
+							"arguments": argsStr,
+						},
+					})
+				}
+				item["tool_calls"] = tcs
+			}
+			msgs = append(msgs, item)
+		case RoleTool:
+			if m.ToolResult == nil {
+				continue
+			}
+			msgs = append(msgs, map[string]any{
+				"role":         "tool",
+				"tool_call_id": m.ToolResult.CallID,
+				"content":      m.ToolResult.Content,
+			})
+			if len(m.ToolResult.Images) > 0 {
+				pendingToolImages = append(pendingToolImages, m.ToolResult.Images...)
+			}
+		}
+	}
+	flushPendingToolImages()
+	return msgs
 }
 
 func isOpenAIReasoningModel(modelID string) bool {

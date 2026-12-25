@@ -104,6 +104,11 @@ type ToolApproval struct {
 	DecidedVia           string
 	DecidedByMessageID   *string
 	CancelReason         string
+	ExecutionTarget      string
+	ClientInstanceID     string
+	DiffPreview          string
+	RevealPath           string
+	UIMeta               map[string]any
 	DecidedAt            *time.Time
 	ExpiresAt            time.Time
 	CreatedAt            time.Time
@@ -149,6 +154,11 @@ func (a ToolApproval) ToDTO() protocol.ToolApprovalDTO {
 		DecidedVia:           a.DecidedVia,
 		DecidedByMessageID:   decidedByMsgID,
 		CancelReason:         a.CancelReason,
+		ExecutionTarget:      a.ExecutionTarget,
+		ClientInstanceID:     a.ClientInstanceID,
+		DiffPreview:          a.DiffPreview,
+		RevealPath:           a.RevealPath,
+		UIMeta:               cloneAnyMap(a.UIMeta),
 		DecidedAt:            decidedAt,
 		ExpiresAt:            a.ExpiresAt,
 		CreatedAt:            a.CreatedAt,
