@@ -408,15 +408,19 @@ func (h *Handler) handleApproveToolApproval(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	if req.RememberForTurnScope != "" &&
-		req.RememberForTurnScope != protocol.RememberForTurnScopeNone &&
-		req.RememberForTurnScope != protocol.RememberForTurnScopeSameTool {
+	scope := strings.TrimSpace(req.RememberForTurnScope)
+	if scope == "" && req.RememberForTurn {
+		scope = protocol.RememberForTurnScopeSameTool
+	}
+	if scope != "" &&
+		scope != protocol.RememberForTurnScopeNone &&
+		scope != protocol.RememberForTurnScopeSameTool {
 		httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid remember_for_turn_scope"))
 		return
 	}
 	ctx := WithClientInstanceID(r.Context(), r.Header.Get(protocol.HeaderFairyClientInstanceID))
 	resp, err := h.svc.ApproveToolApprovalWithOptions(ctx, claims.UserID, claims.SessionID, r.PathValue("id"), ApproveOptions{
-		RememberForTurnScope: req.RememberForTurnScope,
+		RememberForTurnScope: scope,
 		DecidedVia:           "button",
 	})
 	if err != nil {

@@ -573,9 +573,14 @@ func formatConvergedQuestionsBlock(qs []store.ToolQuestion) string {
 func formatPendingApprovalsBlock(apps []store.ToolApproval) string {
 	var sb strings.Builder
 	sb.WriteString("<pending_approvals>\n")
-	sb.WriteString("当前对话存在待用户确认的写入操作卡片。如果用户最新消息明确表示批准（如「好」「执行吧」「确认」）、取消（如「算了」「不用了」）或修改参数重发（如「收件人改成 xxx」），你可以调用 approval_decide 工具处理：\n")
+	sb.WriteString("当前对话存在待用户确认的操作卡片。如果用户最新消息明确表示批准（如「好」「执行吧」「确认」）、取消（如「算了」「不用了」）或修改参数重发（如「收件人改成 xxx」），你可以调用 approval_decide 工具处理。注意：标记为 shell_risk_tier=high_risk 或非普通命令的高危红标卡片（risk=destructive）严禁口头批准，只能由用户亲自点击上方卡片里的『确认执行』按钮；口头仅允许取消或修改参数。\n")
 	for _, ap := range apps {
 		sb.WriteString(fmt.Sprintf("- approval_id=%s | tool=%s | risk=%s | title=%s", ap.ID, ap.ToolName, ap.RiskLevel, ap.HumanTitle))
+		if ap.UIMeta != nil {
+			if tier, ok := ap.UIMeta["shell_risk_tier"].(string); ok && strings.TrimSpace(tier) != "" {
+				sb.WriteString(" | shell_risk_tier=" + strings.TrimSpace(tier))
+			}
+		}
 		if len(ap.HumanFields) > 0 {
 			var parts []string
 			for _, f := range ap.HumanFields {

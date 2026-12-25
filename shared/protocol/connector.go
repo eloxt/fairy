@@ -344,6 +344,7 @@ type ToolApprovalDTO struct {
 
 type ApproveToolApprovalRequest struct {
 	RememberForTurnScope string `json:"remember_for_turn_scope,omitempty"`
+	RememberForTurn      bool   `json:"remember_for_turn,omitempty"`
 }
 
 type ApprovalDecisionResponse struct {

@@ -201,13 +201,17 @@ func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.Execut
 		})
 	}
 
+	out = append(out, v24cDescriptors(caps)...)
 	return out
 }
 
-func (p *ClientToolProvider) InspectTool(_ context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) agent.ToolCallInspection {
+func (p *ClientToolProvider) InspectTool(ctx context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) agent.ToolCallInspection {
 	caps, ok := clientLocalAllowed(execCtx)
 	if !ok {
 		return agent.ToolCallInspection{}
+	}
+	if insp, handled := p.inspectV24CTool(ctx, execCtx, caps, call); handled {
+		return insp
 	}
 	allowAll := caps.PermissionMode.Normalize() == protocol.ClientPermissionAllowAll
 
@@ -383,6 +387,10 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 		}
 	}
 
+	if res, err, handled := p.executeV24CTool(ctx, execCtx, caps, call, onProgress); handled {
+		return res, err
+	}
+
 	switch call.Name {
 	case "screen_capture":
 		return p.execScreenCapture(ctx, execCtx, call)
@@ -435,6 +443,10 @@ func (p *ClientToolProvider) ExecuteApprovedClientTool(
 	callID := strings.TrimSpace(approval.ToolCallID)
 	if callID == "" {
 		callID = "appr_" + approval.OperationID
+	}
+
+	if res, err, handled := p.executeApprovedV24CTool(ctx, approval, runID, instanceID, callID, rawArgs, onProgress); handled {
+		return res, err
 	}
 
 	switch approval.ToolName {

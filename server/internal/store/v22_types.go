@@ -147,7 +147,7 @@ func (a ToolApproval) ToDTO() protocol.ToolApprovalDTO {
 		HumanTitle:           a.HumanTitle,
 		HumanFields:          fields,
 		RiskLevel:            a.RiskLevel,
-		AllowRememberForTurn: a.RiskLevel == protocol.ToolApprovalRiskWrite,
+		AllowRememberForTurn: a.RiskLevel == protocol.ToolApprovalRiskWrite && a.ToolName != "shell_exec",
 		Status:               a.Status,
 		ResultSummary:        a.ResultSummary,
 		ErrorMessage:         a.ErrorMessage,

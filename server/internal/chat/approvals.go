@@ -425,8 +425,10 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 		execIsErr     bool
 		execErr       error
 		clientRes     *agent.ToolExecutionResult
+		execDurMs     int64
 	)
 	isClientApproval := claimedRow.ExecutionTarget == "client" || strings.HasPrefix(claimedRow.SourceKey, "client:")
+	execStart := time.Now()
 	if decErr != nil {
 		execIsErr = true
 		execErr = fmt.Errorf("failed to decrypt approval arguments: %w", decErr)
@@ -437,7 +439,8 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 			execErr = errors.New("client tools executor is not configured")
 			llmOutput = execErr.Error()
 		} else {
-			toolCtx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
+			clientTimeout := computeApprovedClientToolTimeout(claimedRow.ToolName, rawArgsPlain)
+			toolCtx, cancel := context.WithTimeout(context.Background(), clientTimeout)
 			callID := strings.TrimSpace(claimedRow.ToolCallID)
 			if callID == "" {
 				callID = "appr_" + claimedRow.OperationID
@@ -471,6 +474,9 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 			resultSummary = res.Summary
 			execIsErr = res.IsError
 			execErr = cErr
+			if res.DurationMs > 0 {
+				execDurMs = res.DurationMs
+			}
 		}
 	} else if s.approvedToolExec == nil {
 		execIsErr = true
@@ -488,6 +494,9 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 			claimedRow.OperationID,
 		)
 		cancel()
+	}
+	if execDurMs <= 0 {
+		execDurMs = time.Since(execStart).Milliseconds()
 	}
 
 	finalStatus := protocol.ToolApprovalSucceeded
@@ -516,8 +525,30 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	postCtx, cancelPost := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelPost()
 
-	if clientRes != nil && (clientRes.DiffPreview != "" || clientRes.RevealPath != "" || clientRes.OutputPreview != "" || clientRes.LinesAdded > 0 || clientRes.LinesRemoved > 0) {
-		uiMeta := make(map[string]any, len(claimedRow.UIMeta)+4)
+	// V2.4-C: 30KB UTF-8 rune-safe 30/70 truncation + PG tool_overflow_blobs persistence
+	// for large approved tool outputs (e.g. shell_exec returning >30K runes).
+	if llmOutput != "" {
+		if _, wouldTrunc, _ := agent.TruncateToolOutput3070(llmOutput, agent.DefaultMaxToolOutputRunes, ""); wouldTrunc {
+			refID := ""
+			if s.overflowMgr != nil {
+				if rid, oErr := s.overflowMgr.StoreOverflow(postCtx, userID, claimedRow.BotID, claimedRow.ToolName, llmOutput); oErr == nil {
+					refID = rid
+				}
+			}
+			truncatedContent, _, _ := agent.TruncateToolOutput3070(llmOutput, agent.DefaultMaxToolOutputRunes, refID)
+			if clientRes != nil {
+				clientRes.OutputTruncated = true
+				if strings.TrimSpace(clientRes.OutputPreview) == "" {
+					preview, _, _ := agent.TruncateToolOutput3070(llmOutput, 2000, "")
+					clientRes.OutputPreview = preview
+				}
+			}
+			llmOutput = truncatedContent
+		}
+	}
+
+	if clientRes != nil {
+		uiMeta := make(map[string]any, len(claimedRow.UIMeta)+8)
 		for k, v := range claimedRow.UIMeta {
 			uiMeta[k] = v
 		}
@@ -533,7 +564,21 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 		if clientRes.OutputTruncated {
 			uiMeta["output_truncated"] = true
 		}
-		_, _ = s.store.UpdateToolApprovalExecutionMeta(postCtx, userID, approvalID, clientRes.DiffPreview, clientRes.RevealPath, uiMeta, s.now())
+		if clientRes.ExitCode != nil {
+			uiMeta["exit_code"] = *clientRes.ExitCode
+		}
+		if execDurMs > 0 {
+			uiMeta["duration_ms"] = execDurMs
+		}
+		if clientRes.RevealPath != "" {
+			uiMeta["reveal_path"] = clientRes.RevealPath
+		}
+		if clientRes.DiffPreview != "" {
+			uiMeta["diff_preview"] = clientRes.DiffPreview
+		}
+		if updatedMeta, mErr := s.store.UpdateToolApprovalExecutionMeta(postCtx, userID, approvalID, clientRes.DiffPreview, clientRes.RevealPath, uiMeta, s.now()); mErr == nil {
+			claimedRow = updatedMeta
+		}
 	}
 
 	completedRow, err := s.store.CompleteToolApproval(postCtx, userID, approvalID, finalStatus, resultSummary, errMsg, s.now())
@@ -550,11 +595,58 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	}
 	s.broadcastApprovalUpdated(postCtx, completedRow)
 
-	// PM-6: remember_for_turn_scope="same_tool" is strictly limited to L2_WRITE (non-destructive)
+	// Build single-line transparent receipt trace (capsule_mode="receipt") for completed client write/exec operations
+	// and persist it into messages.tool_traces (and forward into continuation so resume preserves it cleanly).
+	var receiptTrace *protocol.ToolTraceDTO
+	if clientRes != nil {
+		callID := strings.TrimSpace(completedRow.ToolCallID)
+		if callID == "" {
+			callID = "appr_" + completedRow.OperationID
+		}
+		riskStr := string(agent.RiskL2Write)
+		if completedRow.RiskLevel == protocol.ToolApprovalRiskDestructive || completedRow.ToolName == "shell_exec" {
+			riskStr = string(agent.RiskL3Exec)
+		}
+		actionLabel := strings.TrimSpace(clientRes.ActionLabel)
+		if actionLabel == "" {
+			actionLabel = completedRow.HumanTitle
+		}
+		revealPath := strings.TrimSpace(clientRes.RevealPath)
+		if revealPath == "" {
+			revealPath = strings.TrimSpace(completedRow.RevealPath)
+		}
+		diffPreview := clientRes.DiffPreview
+		if diffPreview == "" {
+			diffPreview = completedRow.DiffPreview
+		}
+		tr := protocol.ToolTraceDTO{
+			CallID:          callID,
+			ToolName:        completedRow.ToolName,
+			SourceKey:       completedRow.SourceKey,
+			RiskLevel:       riskStr,
+			CapsuleMode:     agent.CapsuleModeReceipt,
+			ActionLabel:     actionLabel,
+			Succeeded:       finalStatus == protocol.ToolApprovalSucceeded,
+			Summary:         resultSummary,
+			DurationMs:      execDurMs,
+			ExitCode:        clientRes.ExitCode,
+			LinesAdded:      clientRes.LinesAdded,
+			LinesRemoved:    clientRes.LinesRemoved,
+			DiffPreview:     diffPreview,
+			OutputPreview:   clientRes.OutputPreview,
+			OutputTruncated: clientRes.OutputTruncated,
+			RevealPath:      revealPath,
+		}
+		receiptTrace = &tr
+		s.appendMessageReceiptTrace(postCtx, userID, completedRow.BotID, completedRow.MessageID, tr)
+	}
+
+	// PM-6: remember_for_turn_scope="same_tool" is strictly limited to L2_WRITE (non-destructive, never shell_exec)
 	// within this single resumed run chain. Red L3_EXEC / destructive cards ALWAYS ignore it.
 	allowedTurnToolID := ""
 	if opts.RememberForTurnScope == protocol.RememberForTurnScopeSameTool &&
 		completedRow.RiskLevel != protocol.ToolApprovalRiskDestructive &&
+		completedRow.ToolName != "shell_exec" &&
 		finalStatus == protocol.ToolApprovalSucceeded {
 		allowedTurnToolID = completedRow.ToolName
 	}
@@ -563,7 +655,7 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	if !opts.SuppressResume {
 		// PM Rule (b): resume follow-up reply ONLY when this card's assistant message is still the latest turn
 		// AND the bot single-flight lock is immediately available.
-		runID = s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false, allowedTurnToolID)
+		runID = s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false, allowedTurnToolID, receiptTrace)
 	}
 
 	return protocol.ApprovalDecisionResponse{
@@ -639,7 +731,7 @@ func (s *Service) CancelToolApprovalWithOptions(ctx context.Context, userID, ses
 	var runID string
 	if !opts.SuppressResume {
 		cancelToolOutput := "User explicitly canceled this write operation. Do not execute or retry it unless the user asks again; briefly acknowledge the cancellation."
-		runID = s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true, "")
+		runID = s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true, "", nil)
 	}
 
 	return protocol.ApprovalDecisionResponse{
@@ -800,6 +892,7 @@ func (s *Service) maybeLaunchApprovalResume(
 	toolIsError bool,
 	dropRemainingCalls bool,
 	allowedTurnToolID string,
+	receiptTrace *protocol.ToolTraceDTO,
 ) string {
 	bot, err := s.store.GetBotByID(ctx, approval.UserID, approval.BotID)
 	if err != nil {
@@ -829,6 +922,9 @@ func (s *Service) maybeLaunchApprovalResume(
 	if err := json.Unmarshal([]byte(contPlain), &cont); err != nil {
 		s.finalizeAwaitingMessageIfNoPending(ctx, approval.UserID, approval.BotID, approval.MessageID)
 		return ""
+	}
+	if receiptTrace != nil {
+		cont.ToolTraces = mergeReceiptTrace(cont.ToolTraces, *receiptTrace)
 	}
 
 	model, err := s.resolveBotModel(ctx, bot)
@@ -1086,7 +1182,7 @@ func (s *Service) executeApprovalResumeRun(
 	})
 
 	if len(cont.ToolTraces) > 0 {
-		result.ToolTraces = append(append([]protocol.ToolTraceDTO(nil), cont.ToolTraces...), result.ToolTraces...)
+		result.ToolTraces = mergeToolTraces(cont.ToolTraces, result.ToolTraces)
 	}
 	if len(cont.Citations) > 0 {
 		result.Citations = mergeCitations(cont.Citations, result.Citations)
@@ -1170,4 +1266,58 @@ func (s *Service) finalizeAwaitingMessageIfNoPending(ctx context.Context, userID
 			Message: dto,
 		},
 	})
+}
+
+func computeApprovedClientToolTimeout(toolName, rawArgsPlain string) time.Duration {
+	if toolName == "shell_exec" {
+		sec := 60
+		if rawArgsPlain != "" {
+			var args struct {
+				TimeoutSeconds int `json:"timeout_seconds"`
+			}
+			if json.Unmarshal([]byte(rawArgsPlain), &args) == nil && args.TimeoutSeconds > 0 {
+				sec = args.TimeoutSeconds
+			}
+		}
+		if sec > 300 {
+			sec = 300
+		}
+		return time.Duration(sec)*time.Second + 10*time.Second
+	}
+	return 65 * time.Second
+}
+
+func (s *Service) appendMessageReceiptTrace(ctx context.Context, userID, botID, messageID string, tr protocol.ToolTraceDTO) {
+	msg, err := s.store.GetMessageByID(ctx, userID, botID, messageID)
+	if err != nil {
+		return
+	}
+	msg.ToolTraces = mergeReceiptTrace(msg.ToolTraces, tr)
+	msg.UpdatedAt = s.now()
+	_, _ = s.store.UpdateMessage(ctx, msg)
+}
+
+func mergeReceiptTrace(existing []protocol.ToolTraceDTO, tr protocol.ToolTraceDTO) []protocol.ToolTraceDTO {
+	out := make([]protocol.ToolTraceDTO, 0, len(existing)+1)
+	replaced := false
+	for _, cur := range existing {
+		if tr.CallID != "" && cur.CallID == tr.CallID {
+			out = append(out, tr)
+			replaced = true
+			continue
+		}
+		out = append(out, cur)
+	}
+	if !replaced {
+		out = append(out, tr)
+	}
+	return out
+}
+
+func mergeToolTraces(prev, next []protocol.ToolTraceDTO) []protocol.ToolTraceDTO {
+	out := append([]protocol.ToolTraceDTO(nil), prev...)
+	for _, tr := range next {
+		out = mergeReceiptTrace(out, tr)
+	}
+	return out
 }
