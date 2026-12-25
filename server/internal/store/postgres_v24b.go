@@ -82,9 +82,13 @@ func (s *PostgresStore) AppendMessageUIBlocks(ctx context.Context, userID, botID
 		return Message{}, err
 	}
 	merged := mergeUIBlocks(existing.UIBlocks, blocks)
-	raw, err := json.Marshal(merged)
-	if err != nil {
-		return Message{}, err
+	payload := "[]"
+	if len(merged) > 0 {
+		raw, err := json.Marshal(merged)
+		if err != nil {
+			return Message{}, err
+		}
+		payload = string(raw)
 	}
 	return scanMessage(s.db.QueryRow(ctx, `
 		UPDATE messages
@@ -92,7 +96,7 @@ func (s *PostgresStore) AppendMessageUIBlocks(ctx context.Context, userID, botID
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid
 		RETURNING `+messageSelectCols,
-		msgID, userID, botID, string(raw),
+		msgID, userID, botID, payload,
 	))
 }
 

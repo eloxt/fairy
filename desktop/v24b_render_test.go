@@ -716,3 +716,65 @@ func TestHeadlessV24B_AskUserQuestionTodoStoppedApprovalAndStandaloneParity(t *t
 
 	assertV24BZeroReactiveDiag(t, tt, "AskUserQuestionTodoAndStopped")
 }
+
+func TestHeadlessV24B_ExecutingApprovalLiveProgressRender(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u-prog", Nickname: "Zane", Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-prog", UserID: "u-prog", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-prog")
+
+	msg := protocol.MessageDTO{
+		ID:        "m-prog",
+		BotID:     "bot-prog",
+		Seq:       1,
+		Role:      protocol.MessageRoleAssistant,
+		Content:   "正在执行本机操作",
+		Status:    protocol.MessageStatusAwaitingApproval,
+		CreatedAt: now,
+		Approvals: []protocol.ToolApprovalDTO{{
+			ID:         "ap-exec-1",
+			BotID:      "bot-prog",
+			MessageID:  "m-prog",
+			SourceKey:  "client:local",
+			ToolName:   "open_resource",
+			HumanTitle: "打开本地文件",
+			RiskLevel:  protocol.ToolApprovalRiskWrite,
+			Status:     protocol.ToolApprovalExecuting,
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(10 * time.Minute),
+		}},
+	}
+	sh.App.Messages.Set([]protocol.MessageDTO{msg})
+	sh.App.BotState("bot-prog").Messages.Set([]protocol.MessageDTO{msg})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1200, 900)
+	tt.Advance(60 * time.Millisecond)
+
+	if !tt.HasText("正在执行…") {
+		t.Fatalf("expected default executing text before progress arrives, texts=%v", tt.Texts())
+	}
+
+	sh.App.SetApprovalProgressLocal(protocol.ApprovalProgressEventData{
+		BotID:      "bot-prog",
+		MessageID:  "m-prog",
+		ApprovalID: "ap-exec-1",
+		Status:     "running",
+		Message:    "正在打开目标文档…",
+		OutputTail: "resolving Projects (2)/report.txt",
+	})
+	tt.Advance(60 * time.Millisecond)
+
+	if !tt.HasText("正在打开目标文档…") || !tt.HasText("resolving Projects (2)/report.txt") {
+		t.Fatalf("expected live executing approval progress & output tail rendered, texts=%v", tt.Texts())
+	}
+	assertV24BZeroReactiveDiag(t, tt, "ExecutingApprovalLiveProgress")
+}

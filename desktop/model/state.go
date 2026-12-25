@@ -354,6 +354,7 @@ type AppState struct {
 	cachedConnectionsOverview *protocol.ConnectionsOverviewResponse
 	cachedBotConnectors       map[string][]protocol.BotConnectorItemDTO
 	approvalInFlight          map[string]bool
+	approvalProgress          map[string]protocol.ApprovalProgressEventData
 	questionInFlight          map[string]bool
 	connCacheGen              uint64
 	cachedSchedules           protocol.ListSchedulesResponse
@@ -424,6 +425,7 @@ type AppState struct {
 	// Usage, Connections & Admin
 	ConnectionsOverview    *ui.Signal[*protocol.ConnectionsOverviewResponse]
 	ApprovalBusyIDs        *ui.Signal[map[string]bool]
+	ApprovalProgress       *ui.Signal[map[string]protocol.ApprovalProgressEventData]
 	QuestionBusyIDs        *ui.Signal[map[string]bool]
 	LocalTools             *ui.Signal[LocalToolsConfig]
 	ClientToolsConnected   *ui.Signal[bool]
@@ -500,6 +502,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		draftGen:                  make(map[string]uint64),
 		cachedBotConnectors:       make(map[string][]protocol.BotConnectorItemDTO),
 		approvalInFlight:          make(map[string]bool),
+		approvalProgress:          make(map[string]protocol.ApprovalProgressEventData),
 		questionInFlight:          make(map[string]bool),
 		clientInstanceID:          clientInstanceID,
 		cachedLocalTools:          defaultLocalTools.Clone(),
@@ -546,6 +549,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		SchedulesError:        ui.NewSignal(""),
 		ConnectionsOverview:    ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
 		ApprovalBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
+		ApprovalProgress:       ui.NewSignalFunc(map[string]protocol.ApprovalProgressEventData{}, nil),
 		QuestionBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
 		LocalTools:             ui.NewSignalFunc(defaultLocalTools.Clone(), nil),
 		ClientToolsConnected:   ui.NewSignal(false),
@@ -1667,6 +1671,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 		s.dispatch(func() {
 			s.ConnectionsOverview.Set(nil)
 			s.ApprovalBusyIDs.Set(map[string]bool{})
+			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
 			s.QuestionBusyIDs.Set(map[string]bool{})
 			s.AdminOAuthApps.Set(nil)
 			s.AdminMCPServers.Set(nil)
@@ -1896,6 +1901,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.SchedulesError.Set("")
 		s.ConnectionsOverview.Set(nil)
 		s.ApprovalBusyIDs.Set(map[string]bool{})
+		s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
 		s.QuestionBusyIDs.Set(map[string]bool{})
 		s.LocalTools.Set(DefaultLocalToolsConfig())
 		s.ClientToolsConnected.Set(false)

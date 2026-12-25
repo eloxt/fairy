@@ -350,6 +350,7 @@ func (s *AppState) clearConnectionsCacheLocked() {
 	s.cachedConnectionsOverview = nil
 	s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
 	s.approvalInFlight = make(map[string]bool)
+	s.approvalProgress = make(map[string]protocol.ApprovalProgressEventData)
 }
 
 func (s *AppState) currentConnGen() (string, uint64) {
@@ -872,11 +873,73 @@ func (s *AppState) CancelToolApproval(ctx context.Context, approval protocol.Too
 	return resp, nil
 }
 
+func copyApprovalProgressMap(m map[string]protocol.ApprovalProgressEventData) map[string]protocol.ApprovalProgressEventData {
+	out := make(map[string]protocol.ApprovalProgressEventData, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// SetApprovalProgressLocal updates the live progress snapshot for an executing approval card.
+func (s *AppState) SetApprovalProgressLocal(data protocol.ApprovalProgressEventData) {
+	if strings.TrimSpace(data.ApprovalID) == "" {
+		return
+	}
+	uid, gen := s.currentConnGen()
+	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	if s.approvalProgress == nil {
+		s.approvalProgress = make(map[string]protocol.ApprovalProgressEventData)
+	}
+	s.approvalProgress[data.ApprovalID] = data
+	snap := copyApprovalProgressMap(s.approvalProgress)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		s.ApprovalProgress.Set(snap)
+	})
+}
+
+// ClearApprovalProgressLocal removes any cached progress state for an approval card once it leaves executing.
+func (s *AppState) ClearApprovalProgressLocal(approvalID string) {
+	if strings.TrimSpace(approvalID) == "" {
+		return
+	}
+	uid, gen := s.currentConnGen()
+	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	if _, ok := s.approvalProgress[approvalID]; !ok {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.approvalProgress, approvalID)
+	snap := copyApprovalProgressMap(s.approvalProgress)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		s.ApprovalProgress.Set(snap)
+	})
+}
+
 // UpsertApprovalLocal merges a ToolApprovalDTO into the target message across SQLite,
 // in-memory caches, BotChatState, and the main window Messages signal without disturbing active runs.
 func (s *AppState) UpsertApprovalLocal(botID, messageID string, approval protocol.ToolApprovalDTO) {
 	if approval.ID == "" {
 		return
+	}
+	if approval.Status != protocol.ToolApprovalExecuting {
+		s.ClearApprovalProgressLocal(approval.ID)
 	}
 	if botID == "" {
 		botID = approval.BotID

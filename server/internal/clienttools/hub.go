@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -89,15 +90,18 @@ type clientConn struct {
 	userID     string
 	instanceID string
 	ws         *websocket.Conn
+	cancel     context.CancelFunc
 	sendCh     chan []byte
 	doneCh     chan struct{}
 	closeOnce  sync.Once
 
-	mu           sync.RWMutex
-	connectedAt  time.Time
-	lastSeenAt   time.Time
-	capabilities protocol.ClientCapabilitiesDTO
-	remoteCalls  map[string]struct{} // callIDs dispatched via cross-replica Pub/Sub
+	mu              sync.RWMutex
+	connectedAt     time.Time
+	lastSeenAt      time.Time
+	capabilities    protocol.ClientCapabilitiesDTO
+	remoteCalls     map[string]struct{} // callIDs dispatched via local or cross-replica RPC
+	presenceMu      sync.Mutex
+	lastPresenceRaw []byte
 }
 
 func (c *clientConn) enqueue(raw []byte) error {
@@ -359,8 +363,21 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// P2-6: CSWSH defense — native desktop clients omit Origin; reject any cross-origin browser upgrade.
+	if rawOrigin := strings.TrimSpace(r.Header.Get("Origin")); rawOrigin != "" {
+		originURL, parseErr := url.Parse(rawOrigin)
+		scheme := ""
+		if originURL != nil {
+			scheme = strings.ToLower(strings.TrimSpace(originURL.Scheme))
+		}
+		if parseErr != nil || (scheme != "http" && scheme != "https") || !strings.EqualFold(originURL.Host, r.Host) {
+			httpx.WriteError(w, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "cross-origin websocket upgrade is not allowed"))
+			return
+		}
+	}
+
 	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // Header-authenticated native desktop WebSocket (no cookie CSRF surface)
+		InsecureSkipVerify: true, // Origin explicitly verified above; header-authenticated native desktop WS
 	})
 	if err != nil {
 		return
@@ -368,11 +385,13 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 	wsConn.SetReadLimit(DefaultWSReadLimitBytes)
 
 	now := time.Now().UTC()
+	connCtx, connCancel := context.WithCancel(h.shutdownCtx)
 	cc := &clientConn{
 		id:          uuid.NewString(),
 		userID:      p.UserID,
 		instanceID:  instanceID,
 		ws:          wsConn,
+		cancel:      connCancel,
 		sendCh:      make(chan []byte, DefaultOutboundQueueSize),
 		doneCh:      make(chan struct{}),
 		connectedAt: now,
@@ -387,11 +406,12 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 	h.registerConn(cc)
 	h.persistPresence(context.Background(), cc)
 
-	connCtx, connCancel := context.WithCancel(h.shutdownCtx)
 	defer func() {
 		connCancel()
 		h.unregisterConn(cc)
-		_ = wsConn.CloseNow()
+		go func() {
+			_ = wsConn.CloseNow()
+		}()
 	}()
 
 	// Subscribe to cross-replica command channel for this (userID, instanceID).
@@ -498,6 +518,34 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 }
 
+const defaultAsyncCloseTimeout = 500 * time.Millisecond
+
+func closeWSBounded(cc *clientConn, code websocket.StatusCode, reason string, timeout time.Duration) {
+	if cc == nil || cc.ws == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = defaultAsyncCloseTimeout
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cc.ws.Close(code, reason)
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		if cc.cancel != nil {
+			cc.cancel()
+		}
+		go func() {
+			_ = cc.ws.CloseNow()
+		}()
+	}
+}
+
 func (h *Hub) registerConn(cc *clientConn) {
 	key := connMapKey(cc.userID, cc.instanceID)
 	h.mu.Lock()
@@ -506,7 +554,9 @@ func (h *Hub) registerConn(cc *clientConn) {
 	h.mu.Unlock()
 	if prev != nil && prev.id != cc.id {
 		prev.closeOnce.Do(func() { close(prev.doneCh) })
-		_ = prev.ws.Close(websocket.StatusNormalClosure, "replaced by newer connection")
+		// P2-7: close replaced connection asynchronously with short timeout so half-open TCP
+		// sockets never cause 5s head-of-line blocking for the new connection's hello_ack.
+		go closeWSBounded(prev, websocket.StatusNormalClosure, "replaced by newer connection", defaultAsyncCloseTimeout)
 	}
 }
 
@@ -520,7 +570,7 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 		delete(h.conns, key)
 		isCurrent = true
 	}
-	// Collect any cross-replica remote calls on this connection to fail immediately.
+	// Collect any active remote calls on this connection to fail immediately.
 	cc.mu.Lock()
 	remoteCallIDs := make([]string, 0, len(cc.remoteCalls))
 	for callID := range cc.remoteCalls {
@@ -531,9 +581,16 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 	h.mu.Unlock()
 
 	if isCurrent && h.cache != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = h.cache.DeleteKV(ctx, PresenceCacheKey(cc.userID, cc.instanceID))
-		cancel()
+		// P2-1: Atomic CompareAndDeleteKV ensures a delayed disconnect on Replica A never
+		// deletes a newer reconnect's PresenceRecord written by Replica B.
+		cc.presenceMu.Lock()
+		expectedRaw := append([]byte(nil), cc.lastPresenceRaw...)
+		cc.presenceMu.Unlock()
+		if len(expectedRaw) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = h.cache.CompareAndDeleteKV(ctx, PresenceCacheKey(cc.userID, cc.instanceID), expectedRaw)
+			cancel()
+		}
 	}
 
 	// Millisecond convergence: fail every in-flight call on this disconnected client immediately.
@@ -551,6 +608,8 @@ func (h *Hub) persistPresence(ctx context.Context, cc *clientConn) {
 	if h.cache == nil {
 		return
 	}
+	cc.presenceMu.Lock()
+	defer cc.presenceMu.Unlock()
 	snap := cc.snapshot(h.nodeID)
 	raw, err := json.Marshal(snap)
 	if err != nil {
@@ -558,7 +617,9 @@ func (h *Hub) persistPresence(ctx context.Context, cc *clientConn) {
 	}
 	wCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_ = h.cache.SetKV(wCtx, PresenceCacheKey(cc.userID, cc.instanceID), raw, h.presenceTTL)
+	if err := h.cache.SetKV(wCtx, PresenceCacheKey(cc.userID, cc.instanceID), raw, h.presenceTTL); err == nil {
+		cc.lastPresenceRaw = raw
+	}
 }
 
 func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte) {
@@ -590,16 +651,18 @@ func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte)
 		})
 
 	case protocol.WSMsgCapabilitiesUpdate:
-		var caps protocol.ClientCapabilitiesDTO
 		if len(env.Payload) > 0 {
-			if err := json.Unmarshal(env.Payload, &caps); err == nil {
-				// Support either direct ClientCapabilitiesDTO or {"capabilities": {...}}
-				if caps.Platform == "" && !caps.UIRich && !caps.ScreenCapture && !caps.ClipboardRead && !caps.ClipboardWrite && !caps.OpenResource && !caps.FileRead && !caps.FileWrite && !caps.ShellExec && !caps.AskUserQuestion && !caps.TodoWrite {
-					var wrapped protocol.WSHelloPayload
-					if json.Unmarshal(env.Payload, &wrapped) == nil {
-						caps = wrapped.Capabilities
-					}
+			// P2-5: Determine wrapper vs flat payload by inspecting top-level "capabilities" key
+			// so a flat object with all toggles turned off is never misread as an empty wrapper.
+			rawCaps := env.Payload
+			var top map[string]json.RawMessage
+			if json.Unmarshal(env.Payload, &top) == nil {
+				if inner, hasKey := top["capabilities"]; hasKey && len(inner) > 0 {
+					rawCaps = inner
 				}
+			}
+			var caps protocol.ClientCapabilitiesDTO
+			if err := json.Unmarshal(rawCaps, &caps); err == nil {
 				cc.mu.Lock()
 				cc.capabilities = SanitizeCapabilities(caps, cc.instanceID)
 				cc.mu.Unlock()
@@ -714,6 +777,9 @@ func (h *Hub) handleBrokerCommand(ctx context.Context, cc *clientConn, raw []byt
 		if cmd.Cancel == nil || cmd.Cancel.CallID == "" {
 			return
 		}
+		cc.mu.Lock()
+		delete(cc.remoteCalls, cmd.Cancel.CallID)
+		cc.mu.Unlock()
 		_ = h.sendEnvelope(cc, protocol.WSMsgToolCancel, cmd.Cancel.CallID, cmd.Cancel)
 	}
 }
@@ -1016,8 +1082,9 @@ func (h *Hub) CancelTool(ctx context.Context, userID, clientInstanceID, callID, 
 	return h.bus.Publish(ctx, instanceCmdChannel(userID, clientInstanceID), raw)
 }
 
-// Shutdown sends CloseGoingAway (1001) to all active WebSocket connections so desktop clients
-// enter exponential backoff reconnect cleanly during rolling upgrades.
+// Shutdown sends CloseGoingAway (1001) concurrently with a short bounded timeout to all active
+// WebSocket connections so desktop clients enter exponential backoff reconnect cleanly during
+// rolling upgrades without half-open sockets causing head-of-line blocking (P2-7).
 func (h *Hub) Shutdown(_ context.Context) {
 	h.mu.Lock()
 	if h.closed {
@@ -1031,10 +1098,17 @@ func (h *Hub) Shutdown(_ context.Context) {
 	}
 	h.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, cc := range conns {
-		_ = cc.ws.Close(websocket.StatusGoingAway, "server shutting down")
-		cc.closeOnce.Do(func() { close(cc.doneCh) })
+		conn := cc
+		conn.closeOnce.Do(func() { close(conn.doneCh) })
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			closeWSBounded(conn, websocket.StatusGoingAway, "server shutting down", defaultAsyncCloseTimeout)
+		}()
 	}
+	wg.Wait()
 	h.shutdownFn()
 }
 

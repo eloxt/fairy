@@ -39,9 +39,10 @@ type ExecutionContext struct {
 	ApprovalTTL         time.Duration
 	LoadedTools         []string
 	FreezeToolExpansion bool
-	LegacyEagerTools    bool   // Test-only backward compatibility mode for pre-V2.4 E2E tests
-	AllowedTurnToolID   string // PM-6: single-run L2_WRITE same_tool remember-for-turn allowance (never L3_EXEC)
-	ActiveCatalog       *ToolCatalog
+	LegacyEagerTools      bool              // Test-only backward compatibility mode for pre-V2.4 E2E tests
+	AllowedTurnToolID     string            // PM-6: single-run L2_WRITE same_tool remember-for-turn allowance (never L3_EXEC)
+	RememberedApprovalIDs map[string]string // PM-6: tool_name -> approved approval_id carried for client tiered execution
+	ActiveCatalog         *ToolCatalog
 	EmitProgress        func(AgentEvent)
 	Metadata            map[string]any
 }

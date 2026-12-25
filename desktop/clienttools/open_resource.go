@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 
@@ -17,11 +18,103 @@ import (
 )
 
 var (
-	ErrUnsafeURLScheme      = errors.New("不支持或存在安全风险的链接协议，仅允许 http/https/mailto")
+	ErrUnsafeURLScheme      = errors.New("不支持或存在安全风险的链接协议，仅允许 http/https")
 	ErrNoAuthorizedDirs     = errors.New("尚未在设置中添加授权文件夹，无法访问本地路径")
 	ErrOutsideAuthorizedDir = errors.New("目标路径不在已授权文件夹范围内，已拒绝访问")
 	ErrSensitiveFileBlocked = errors.New("出于账号与密钥安全保护，Fairy 不会打开或访问密钥、证书及环境变量等敏感文件")
 )
+
+const MaxOpenAppNameRunes = 128
+
+// AuthorizedDirAlias maps a zero-privacy disambiguated top-level folder alias
+// (e.g. "Projects", "Projects (2)") back to its local absolute directory path.
+type AuthorizedDirAlias struct {
+	Alias string
+	Dir   string
+}
+
+// SanitizeTopLevelDirAlias extracts only the sanitized top-level folder base name,
+// strictly stripping any path separators, drive prefixes, home prefixes, control chars, or traversal tokens.
+func SanitizeTopLevelDirAlias(absDir string) string {
+	trimmed := strings.TrimSpace(absDir)
+	if trimmed == "" {
+		return ""
+	}
+	norm := strings.ReplaceAll(trimmed, `\`, "/")
+	norm = strings.TrimRight(norm, "/")
+	if norm == "" {
+		return ""
+	}
+	idx := strings.LastIndex(norm, "/")
+	base := norm
+	if idx >= 0 {
+		base = norm[idx+1:]
+	}
+	base = strings.TrimSpace(base)
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\:`) || strings.HasPrefix(base, "~") {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range base {
+		if r < 32 || r == 127 {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	res := strings.TrimSpace(b.String())
+	if runes := []rune(res); len(runes) > 64 {
+		res = string(runes[:64])
+	}
+	return res
+}
+
+// AssignAuthorizedDirAliases assigns deterministic, collision-disambiguated top-level
+// aliases ("Projects", "Projects (2)", ...) shared between cloud capability reporting
+// and local path resolution.
+func AssignAuthorizedDirAliases(dirs []string) []AuthorizedDirAlias {
+	if len(dirs) == 0 {
+		return nil
+	}
+	out := make([]AuthorizedDirAlias, 0, len(dirs))
+	counts := make(map[string]int, len(dirs))
+	for _, dir := range dirs {
+		base := SanitizeTopLevelDirAlias(dir)
+		if base == "" {
+			continue
+		}
+		counts[base]++
+		alias := base
+		if counts[base] > 1 {
+			alias = fmt.Sprintf("%s (%d)", base, counts[base])
+		}
+		out = append(out, AuthorizedDirAlias{Alias: alias, Dir: dir})
+	}
+	return out
+}
+
+// ValidateOpenResourceAppName enforces strict argument safety on application names
+// before launching (<= 128 runes, no leading '-', no ASCII control characters, no shell/path metachars).
+func ValidateOpenResourceAppName(raw string) (string, error) {
+	target := strings.TrimSpace(raw)
+	if target == "" {
+		return "", errors.New("应用名称不能为空")
+	}
+	if utf8.RuneCountInString(target) > MaxOpenAppNameRunes {
+		return "", fmt.Errorf("应用名称超过最大长度限制（%d 字符）", MaxOpenAppNameRunes)
+	}
+	if strings.HasPrefix(target, "-") {
+		return "", errors.New("应用名称不能以 '-' 开头")
+	}
+	for _, r := range target {
+		if r < 0x20 || r == 0x7F {
+			return "", errors.New("应用名称包含非法控制字符")
+		}
+	}
+	if strings.ContainsAny(target, `/\;|&$<>`+"`") || strings.Contains(target, "..") {
+		return "", errors.New("应用名称包含非法字符，已拒绝启动。")
+	}
+	return target, nil
+}
 
 var sensitiveDirSegments = map[string]struct{}{
 	".ssh":      {},
@@ -44,8 +137,8 @@ var sensitiveExtensions = []string{
 	".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx",
 }
 
-// ValidateOpenResourceURL enforces a strict protocol allowlist (http, https, mailto)
-// and rejects dangerous schemes (javascript:, file:, data:, vbscript:, smb:, ssh:)
+// ValidateOpenResourceURL enforces a strict protocol allowlist (http, https only — aligned with server)
+// and rejects dangerous schemes (javascript:, file:, data:, mailto:, vbscript:, smb:, ssh:)
 // as well as userinfo spoofing URLs (https://trusted.com@evil.com).
 func ValidateOpenResourceURL(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
@@ -68,12 +161,6 @@ func ValidateOpenResourceURL(raw string) (string, error) {
 			return "", errors.New("链接包含非法用户信息")
 		}
 		if strings.TrimSpace(u.Hostname()) == "" {
-			return "", ErrUnsafeURLScheme
-		}
-		return u.String(), nil
-	case "mailto":
-		addr := strings.TrimSpace(u.Opaque)
-		if addr == "" || !strings.Contains(addr, "@") {
 			return "", ErrUnsafeURLScheme
 		}
 		return u.String(), nil
@@ -135,20 +222,20 @@ func ResolveAuthorizedLocalPath(rawPath string, authorizedDirs []string) (string
 		return "", ErrNoAuthorizedDirs
 	}
 
-	// Support relative paths or <alias>/<subpath> resolution against authorizedDirs.
+	// Support relative paths or <alias>/<subpath> resolution against disambiguated authorizedDirs aliases
+	// (e.g. "Projects" vs "Projects (2)"), matching BuildClientCapabilities identically.
 	candidate := trimmed
 	if !filepath.IsAbs(candidate) {
 		normSlash := filepath.ToSlash(candidate)
 		matched := false
-		for _, root := range authorizedDirs {
-			alias := filepath.Base(filepath.Clean(root))
-			if normSlash == alias {
-				candidate = root
+		for _, entry := range AssignAuthorizedDirAliases(authorizedDirs) {
+			if normSlash == entry.Alias {
+				candidate = entry.Dir
 				matched = true
 				break
 			}
-			if strings.HasPrefix(normSlash, alias+"/") {
-				candidate = filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(normSlash, alias+"/")))
+			if strings.HasPrefix(normSlash, entry.Alias+"/") {
+				candidate = filepath.Join(entry.Dir, filepath.FromSlash(strings.TrimPrefix(normSlash, entry.Alias+"/")))
 				matched = true
 				break
 			}
@@ -243,7 +330,9 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ErrorMessage: "本机工具设置中尚未开启「允许打开网页、本地文件和应用」。",
 		}
 	}
-	if cfg.PermissionMode.Normalize() == protocol.ClientPermissionTiered && strings.TrimSpace(req.ApprovalID) == "" && req.PermissionMode.Normalize() != protocol.ClientPermissionAllowAll {
+	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id.
+	// Never trust remote WS frame permission_mode to bypass local tiered authorization.
+	if cfg.PermissionMode.Normalize() == protocol.ClientPermissionTiered && strings.TrimSpace(req.ApprovalID) == "" {
 		return protocol.WSToolResultPayload{
 			CallID:       req.CallID,
 			ToolName:     "open_resource",
@@ -361,17 +450,18 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 		}
 
 	case "app":
-		if strings.ContainsAny(target, `/\;|&$<>`+"`") || strings.Contains(target, "..") {
+		safeApp, appErr := ValidateOpenResourceAppName(target)
+		if appErr != nil {
 			return protocol.WSToolResultPayload{
 				CallID:       req.CallID,
 				ApprovalID:   req.ApprovalID,
 				ToolName:     "open_resource",
 				OK:           false,
 				ErrorCode:    "unsafe_app",
-				ErrorMessage: "应用名称包含非法字符，已拒绝启动。",
+				ErrorMessage: appErr.Error(),
 			}
 		}
-		if err := e.deps.Resource.LaunchApp(target); err != nil {
+		if err := e.deps.Resource.LaunchApp(safeApp); err != nil {
 			return protocol.WSToolResultPayload{
 				CallID:       req.CallID,
 				ApprovalID:   req.ApprovalID,
@@ -386,7 +476,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ApprovalID: req.ApprovalID,
 			ToolName:   "open_resource",
 			OK:         true,
-			Summary:    fmt.Sprintf("已打开应用「%s」", target),
+			Summary:    fmt.Sprintf("已打开应用「%s」", safeApp),
 		}
 
 	default:

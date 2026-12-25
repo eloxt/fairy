@@ -141,8 +141,9 @@ func (e *Executor) execClipboardWrite(ctx context.Context, cfg ConfigSnapshot, r
 			ErrorMessage: "本机工具设置中尚未开启「允许读写剪贴板」。",
 		}
 	}
-	// Defense-in-depth: in tiered mode, require an approval_id unless explicitly approved via allow_all.
-	if cfg.PermissionMode.Normalize() == protocol.ClientPermissionTiered && strings.TrimSpace(req.ApprovalID) == "" && req.PermissionMode.Normalize() != protocol.ClientPermissionAllowAll {
+	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id.
+	// Never trust remote WS frame permission_mode to bypass local tiered authorization.
+	if cfg.PermissionMode.Normalize() == protocol.ClientPermissionTiered && strings.TrimSpace(req.ApprovalID) == "" {
 		return protocol.WSToolResultPayload{
 			CallID:       req.CallID,
 			ToolName:     "clipboard_write",

@@ -2,7 +2,6 @@ package model
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -91,40 +90,9 @@ func (c LocalToolsConfig) toExecutorSnapshot() clienttools.ConfigSnapshot {
 	}
 }
 
-// sanitizeTopLevelDirAlias extracts only the sanitized top-level folder base name,
-// strictly stripping any path separators, drive prefixes, home prefixes, or traversal tokens.
+// sanitizeTopLevelDirAlias delegates to the shared zero-privacy top-level alias sanitizer.
 func sanitizeTopLevelDirAlias(absDir string) string {
-	trimmed := strings.TrimSpace(absDir)
-	if trimmed == "" {
-		return ""
-	}
-	// Handle both Unix and Windows separators cleanly across platforms.
-	norm := strings.ReplaceAll(trimmed, `\`, "/")
-	norm = strings.TrimRight(norm, "/")
-	if norm == "" {
-		return ""
-	}
-	idx := strings.LastIndex(norm, "/")
-	base := norm
-	if idx >= 0 {
-		base = norm[idx+1:]
-	}
-	base = strings.TrimSpace(base)
-	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\:`) || strings.HasPrefix(base, "~") {
-		return ""
-	}
-	var b strings.Builder
-	for _, r := range base {
-		if r < 32 || r == 127 {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	res := strings.TrimSpace(b.String())
-	if runes := []rune(res); len(runes) > 64 {
-		res = string(runes[:64])
-	}
-	return res
+	return clienttools.SanitizeTopLevelDirAlias(absDir)
 }
 
 // BuildClientCapabilities constructs the zero-privacy capability manifest for cloud sync.
@@ -151,19 +119,10 @@ func BuildClientCapabilities(cfg LocalToolsConfig, instanceID, platform, appVers
 		ver = DesktopClientAppVersion
 	}
 
-	aliases := make([]string, 0, len(norm.AuthorizedDirs))
-	counts := make(map[string]int, len(norm.AuthorizedDirs))
-	for _, dir := range norm.AuthorizedDirs {
-		base := sanitizeTopLevelDirAlias(dir)
-		if base == "" {
-			continue
-		}
-		counts[base]++
-		alias := base
-		if counts[base] > 1 {
-			alias = fmt.Sprintf("%s (%d)", base, counts[base])
-		}
-		aliases = append(aliases, alias)
+	assigned := clienttools.AssignAuthorizedDirAliases(norm.AuthorizedDirs)
+	aliases := make([]string, 0, min(len(assigned), 32))
+	for _, entry := range assigned {
+		aliases = append(aliases, entry.Alias)
 		if len(aliases) >= 32 {
 			break
 		}

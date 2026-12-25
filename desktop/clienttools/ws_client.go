@@ -154,36 +154,48 @@ func ReconnectDelay(attempt int, initial, maxDelay time.Duration, jitter func() 
 }
 
 // Start launches the background connection & reconnect loop (idempotent).
+// If a previous runLoop is still shutting down, Start waits for it to exit
+// before launching a new loop so two runLoops never overlap or race on doneCh.
 func (c *WSClient) Start(parent context.Context) {
 	if parent == nil {
 		parent = context.Background()
 	}
-	c.mu.Lock()
-	if c.started {
+	for {
+		c.mu.Lock()
+		if c.started {
+			c.mu.Unlock()
+			return
+		}
+		if c.doneCh != nil {
+			prevDone := c.doneCh
+			c.mu.Unlock()
+			<-prevDone
+			continue
+		}
+		ctx, cancel := context.WithCancel(parent)
+		doneCh := make(chan struct{})
+		c.ctx = ctx
+		c.cancel = cancel
+		c.started = true
+		c.doneCh = doneCh
 		c.mu.Unlock()
+
+		go c.runLoop(ctx, doneCh)
 		return
 	}
-	ctx, cancel := context.WithCancel(parent)
-	c.ctx = ctx
-	c.cancel = cancel
-	c.started = true
-	c.doneCh = make(chan struct{})
-	c.mu.Unlock()
-
-	go c.runLoop(ctx)
 }
 
 // Close immediately disconnects the WebSocket, cancels all in-flight local tool executions,
 // and waits for the background loop to terminate cleanly (zero goroutine/timer leaks).
 func (c *WSClient) Close() {
 	c.mu.Lock()
-	if !c.started {
-		c.mu.Unlock()
-		return
-	}
 	cancel := c.cancel
 	conn := c.activeConn
 	doneCh := c.doneCh
+	if !c.started && doneCh == nil {
+		c.mu.Unlock()
+		return
+	}
 	c.started = false
 	c.cancel = nil
 	c.activeConn = nil
@@ -262,17 +274,17 @@ func (c *WSClient) setConnected(v bool) {
 	}
 }
 
-func (c *WSClient) runLoop(ctx context.Context) {
+func (c *WSClient) runLoop(ctx context.Context, doneCh chan struct{}) {
 	defer func() {
 		c.setConnected(false)
 		c.cancelAllInFlight()
 		c.mu.Lock()
-		doneCh := c.doneCh
-		c.started = false
-		c.mu.Unlock()
-		if doneCh != nil {
-			close(doneCh)
+		if c.doneCh == doneCh {
+			c.started = false
+			c.doneCh = nil
 		}
+		c.mu.Unlock()
+		close(doneCh)
 	}()
 
 	attempt := 0

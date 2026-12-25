@@ -555,19 +555,23 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	// (non-destructive, non-scheduled, non-shell_exec) within this single resumed run chain.
 	// Red L3_EXEC / destructive, shell_exec, and scheduled/unattended cards ALWAYS ignore it.
 	allowedTurnToolID := ""
+	var rememberedApprovalIDs map[string]string
 	if opts.RememberForTurnScope == protocol.RememberForTurnScopeSameTool &&
 		completedRow.RiskLevel != protocol.ToolApprovalRiskDestructive &&
 		completedRow.Source != protocol.ToolApprovalSourceScheduled &&
 		completedRow.ToolName != "shell_exec" &&
 		finalStatus == protocol.ToolApprovalSucceeded {
 		allowedTurnToolID = completedRow.ToolName
+		rememberedApprovalIDs = map[string]string{
+			completedRow.ToolName: completedRow.ID,
+		}
 	}
 
 	var runID string
 	if !opts.SuppressResume {
 		// PM Rule (b): resume follow-up reply ONLY when this card's assistant message is still the latest turn
 		// AND the bot single-flight lock is immediately available.
-		runID = s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false, allowedTurnToolID)
+		runID = s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false, allowedTurnToolID, rememberedApprovalIDs)
 	}
 
 	return protocol.ApprovalDecisionResponse{
@@ -643,7 +647,7 @@ func (s *Service) CancelToolApprovalWithOptions(ctx context.Context, userID, ses
 	var runID string
 	if !opts.SuppressResume {
 		cancelToolOutput := "User explicitly canceled this write operation. Do not execute or retry it unless the user asks again; briefly acknowledge the cancellation."
-		runID = s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true, "")
+		runID = s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true, "", nil)
 	}
 
 	return protocol.ApprovalDecisionResponse{
@@ -704,10 +708,39 @@ func (s *Service) publishApprovalProgress(approval store.ToolApproval, p protoco
 	if status == "" {
 		status = "running"
 	}
+	callID := strings.TrimSpace(p.CallID)
+	if callID == "" {
+		callID = strings.TrimSpace(approval.ToolCallID)
+	}
+	toolName := strings.TrimSpace(p.ToolName)
+	if toolName == "" {
+		toolName = approval.ToolName
+	}
+	// Always publish on the persistent user-level SSE stream (/v1/sync/events) so desktop
+	// receives live executing approval progress even after the original RunID stream has ended.
+	if s.bus != nil && strings.TrimSpace(approval.UserID) != "" {
+		_ = realtime.PublishUserEvent(context.Background(), s.bus, protocol.UserEventEnvelope{
+			Event:  protocol.UserEventApprovalProgress,
+			UserID: approval.UserID,
+			Data: protocol.ApprovalProgressEventData{
+				BotID:      approval.BotID,
+				MessageID:  approval.MessageID,
+				ApprovalID: approval.ID,
+				CallID:     callID,
+				ToolName:   toolName,
+				Status:     status,
+				Message:    p.Message,
+				OutputTail: p.OutputTail,
+				ElapsedMs:  p.ElapsedMs,
+				Percent:    p.Percent,
+			},
+		})
+	}
+
 	payload := protocol.SSEToolProgressPayload{
-		CallID:     p.CallID,
+		CallID:     callID,
 		ApprovalID: approval.ID,
-		ToolName:   approval.ToolName,
+		ToolName:   toolName,
 		Status:     status,
 		Message:    p.Message,
 		OutputTail: p.OutputTail,
@@ -804,6 +837,7 @@ func (s *Service) maybeLaunchApprovalResume(
 	toolIsError bool,
 	dropRemainingCalls bool,
 	allowedTurnToolID string,
+	rememberedApprovalIDs map[string]string,
 ) string {
 	bot, err := s.store.GetBotByID(ctx, approval.UserID, approval.BotID)
 	if err != nil {
@@ -936,7 +970,7 @@ func (s *Service) maybeLaunchApprovalResume(
 		})
 	}
 
-	go s.executeApprovalResumeRun(runCtx, rs, bot, model, assistantMsg, cont, resumedMsgs, remaining, approval.Source, allowedTurnToolID)
+	go s.executeApprovalResumeRun(runCtx, rs, bot, model, assistantMsg, cont, resumedMsgs, remaining, approval.Source, allowedTurnToolID, rememberedApprovalIDs)
 	return resumeRunID
 }
 
@@ -951,6 +985,7 @@ func (s *Service) executeApprovalResumeRun(
 	remainingCalls []llm.ToolCall,
 	source protocol.ToolApprovalSource,
 	allowedTurnToolID string,
+	rememberedApprovalIDs map[string]string,
 ) {
 	bgCtx := context.Background()
 	var releaseOnce sync.Once
@@ -1032,6 +1067,7 @@ func (s *Service) executeApprovalResumeRun(
 
 	if source == protocol.ToolApprovalSourceScheduled || allowedTurnToolID == "shell_exec" {
 		allowedTurnToolID = ""
+		rememberedApprovalIDs = nil
 	}
 	segID := cont.Pending.SegmentID
 	if segID == "" && assistantMsg.TopicSegmentID != nil {
@@ -1065,9 +1101,10 @@ func (s *Service) executeApprovalResumeRun(
 			ClientPlatform:      clientPlatform,
 			ClientCapabilities:  clientCaps,
 			LoadedTools:         cont.Pending.LoadedTools,
-			FreezeToolExpansion: true,
-			LegacyEagerTools:    s.legacyEagerTools,
-			AllowedTurnToolID:   allowedTurnToolID,
+			FreezeToolExpansion:   true,
+			LegacyEagerTools:      s.legacyEagerTools,
+			AllowedTurnToolID:     allowedTurnToolID,
+			RememberedApprovalIDs: rememberedApprovalIDs,
 		},
 		SystemPrefix:            cont.Pending.SystemPrefix,
 		Messages:                resumedMsgs,

@@ -884,3 +884,363 @@ func TestWSCrossUserToolResultHijackingAndCallIDCollisionIsolation(t *testing.T)
 		t.Fatalf("User B call failed or collided: res=%+v err=%v", resB, errB)
 	}
 }
+
+// TestClientToolProviderLiveCapabilityGating verifies P1-2: per-tool capability toggles are
+// enforced in InspectTool, Execute, and ExecuteApprovedClientTool against live Presence with 0 WS dispatch when disabled.
+func TestClientToolProviderLiveCapabilityGating(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	authSvc, u, tok := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	bot, err := st.CreateBot(context.Background(), store.Bot{
+		ID:               uuid.NewString(),
+		UserID:           u.ID,
+		Name:             "GateBot",
+		AllowClientTools: true,
+	})
+	if err != nil {
+		t.Fatalf("create bot: %v", err)
+	}
+
+	hub := NewHub(authSvc, bus, cache, HubOptions{NodeID: "node-p12"})
+	defer hub.Shutdown(context.Background())
+	prov := NewClientToolProvider(hub, st)
+
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-p12"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	_ = sendHelloAndReadAck(t, ctx, conn, protocol.ClientCapabilitiesDTO{
+		Platform:       "macos",
+		PermissionMode: protocol.ClientPermissionTiered,
+		ClipboardRead:  true,
+		ClipboardWrite: false, // explicitly disabled
+		OpenResource:   false,
+	})
+
+	var wsInvokes atomic.Int32
+	go func() {
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var env protocol.WSClientEnvelope
+			if json.Unmarshal(raw, &env) == nil && env.Type == protocol.WSMsgToolInvoke {
+				wsInvokes.Add(1)
+			}
+		}
+	}()
+
+	staleCaps := &protocol.ClientCapabilitiesDTO{
+		Platform:       "macos",
+		PermissionMode: protocol.ClientPermissionTiered,
+		ClipboardRead:  true,
+		ClipboardWrite: true, // stale snapshot claims enabled, live presence has false!
+		OpenResource:   true,
+	}
+	execCtx := agent.ExecutionContext{
+		UserID:             u.ID,
+		BotID:              bot.ID,
+		AllowClientTools:   true,
+		ClientInstanceID:   "mac-p12",
+		ClientOnline:       true,
+		ClientCapabilities: staleCaps,
+	}
+
+	// 1. InspectTool MUST return Found=false for disabled clipboard_write and open_resource.
+	if insp := prov.InspectTool(ctx, execCtx, llm.ToolCall{ID: "c1", Name: "clipboard_write", Arguments: json.RawMessage(`{"text":"hi"}`)}); insp.Found || insp.RequiresApproval {
+		t.Fatalf("expected InspectTool to skip disabled clipboard_write, got %+v", insp)
+	}
+	if insp := prov.InspectTool(ctx, execCtx, llm.ToolCall{ID: "c2", Name: "open_resource", Arguments: json.RawMessage(`{"action":"url","target":"https://example.com"}`)}); insp.Found || insp.RequiresApproval {
+		t.Fatalf("expected InspectTool to skip disabled open_resource, got %+v", insp)
+	}
+	// Enabled clipboard_read MUST still be found.
+	if insp := prov.InspectTool(ctx, execCtx, llm.ToolCall{ID: "c3", Name: "clipboard_read"}); !insp.Found {
+		t.Fatalf("expected enabled clipboard_read to be found in InspectTool")
+	}
+
+	// 2. Execute MUST block disabled clipboard_write with IsError=true and 0 WS frames dispatched.
+	execRes, err := prov.Execute(ctx, execCtx, llm.ToolCall{ID: "c4", Name: "clipboard_write", Arguments: json.RawMessage(`{"text":"hi"}`)})
+	if err != nil || !execRes.IsError || !strings.Contains(execRes.Content, "已关闭") {
+		t.Fatalf("expected Execute to block disabled clipboard_write, res=%+v err=%v", execRes, err)
+	}
+
+	// 3. ExecuteApprovedClientTool MUST block disabled clipboard_write with IsError=true and 0 WS frames dispatched.
+	apprRes, err := prov.ExecuteApprovedClientTool(ctx, store.ToolApproval{
+		ID:               uuid.NewString(),
+		UserID:           u.ID,
+		BotID:            bot.ID,
+		ToolName:         "clipboard_write",
+		ToolCallID:       "c5",
+		ClientInstanceID: "mac-p12",
+	}, json.RawMessage(`{"text":"hi"}`), nil)
+	if err != nil || !apprRes.IsError || !strings.Contains(apprRes.Content, "已关闭") {
+		t.Fatalf("expected ExecuteApprovedClientTool to block disabled tool, res=%+v err=%v", apprRes, err)
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	if wsInvokes.Load() != 0 {
+		t.Fatalf("expected ZERO WS tool_invoke frames for disabled tools, got %d", wsInvokes.Load())
+	}
+}
+
+// TestMultiReplicaPresenceCASReconnectDoesNotDeleteNewerNode verifies P2-1:
+// when a device flash-reconnects from Replica A to Replica B, Replica A's disconnect
+// uses CompareAndDeleteKV and MUST NOT delete Replica B's newer Presence record.
+func TestMultiReplicaPresenceCASReconnectDoesNotDeleteNewerNode(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	authSvc, u, tok := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	hubA := NewHub(authSvc, bus, cache, HubOptions{NodeID: "replica-A"})
+	hubB := NewHub(authSvc, bus, cache, HubOptions{NodeID: "replica-B"})
+	defer hubA.Shutdown(context.Background())
+	defer hubB.Shutdown(context.Background())
+
+	muxA := http.NewServeMux()
+	hubA.RegisterRoutes(muxA)
+	srvA := httptest.NewServer(muxA)
+	defer srvA.Close()
+
+	muxB := http.NewServeMux()
+	hubB.RegisterRoutes(muxB)
+	srvB := httptest.NewServer(muxB)
+	defer srvB.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Connect to Replica A first.
+	connA, _, err := websocket.Dial(ctx, wsURL(srvA.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-roam"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial A: %v", err)
+	}
+	_ = sendHelloAndReadAck(t, ctx, connA, protocol.ClientCapabilitiesDTO{Platform: "macos", ClipboardRead: true})
+
+	// 2. Reconnect same device to Replica B BEFORE Replica A disconnects.
+	connB, _, err := websocket.Dial(ctx, wsURL(srvB.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-roam"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial B: %v", err)
+	}
+	defer connB.Close(websocket.StatusNormalClosure, "done")
+	_ = sendHelloAndReadAck(t, ctx, connB, protocol.ClientCapabilitiesDTO{Platform: "macos", ClipboardRead: true, OpenResource: true})
+
+	// 3. Now close Replica A's stale connection and wait for Replica A's unregisterConn to finish.
+	_ = connA.Close(websocket.StatusGoingAway, "roamed")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		hubA.mu.RLock()
+		_, stillOnA := hubA.conns[connMapKey(u.ID, "mac-roam")]
+		hubA.mu.RUnlock()
+		if !stillOnA {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 4. Shared StateCache Presence MUST still point to Replica B!
+	rec, err := hubA.GetPresence(ctx, u.ID, "mac-roam")
+	if err != nil || rec == nil {
+		t.Fatalf("expected Replica B presence to survive Replica A disconnect, rec=%v err=%v", rec, err)
+	}
+	if rec.NodeID != "replica-B" || !rec.Capabilities.OpenResource {
+		t.Fatalf("expected Replica B presence record intact, got %+v", rec)
+	}
+}
+
+// TestCapabilitiesUpdateAllFalseAndBrokerCancelCleansRemoteCalls verifies P2-5.
+func TestCapabilitiesUpdateAllFalseAndBrokerCancelCleansRemoteCalls(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	authSvc, u, tok := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	hub := NewHub(authSvc, bus, cache, HubOptions{NodeID: "node-p25"})
+	defer hub.Shutdown(context.Background())
+
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-p25"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	_ = sendHelloAndReadAck(t, ctx, conn, protocol.ClientCapabilitiesDTO{
+		Platform:       "macos",
+		ScreenCapture:  true,
+		ClipboardRead:  true,
+		ClipboardWrite: true,
+		OpenResource:   true,
+	})
+
+	// Send flat JSON capabilities_update turning EVERY toggle false (all zero booleans!).
+	allFalseRaw := json.RawMessage(`{"platform":"macos","permission_mode":"tiered","screen_capture":false,"clipboard_read":false,"clipboard_write":false,"open_resource":false}`)
+	updEnv, _ := json.Marshal(protocol.WSClientEnvelope{
+		Type:    protocol.WSMsgCapabilitiesUpdate,
+		Payload: allFalseRaw,
+	})
+	if err := conn.Write(ctx, websocket.MessageText, updEnv); err != nil {
+		t.Fatalf("write all-false capabilities_update: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rec, _ := hub.GetPresence(ctx, u.ID, "mac-p25")
+		if rec != nil && !rec.Capabilities.ScreenCapture && !rec.Capabilities.ClipboardRead && !rec.Capabilities.ClipboardWrite && !rec.Capabilities.OpenResource {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	rec, err := hub.GetPresence(ctx, u.ID, "mac-p25")
+	if err != nil || rec == nil {
+		t.Fatalf("GetPresence failed: rec=%v err=%v", rec, err)
+	}
+	if rec.Capabilities.ScreenCapture || rec.Capabilities.ClipboardRead || rec.Capabilities.ClipboardWrite || rec.Capabilities.OpenResource {
+		t.Fatalf("expected all-false capabilities persisted, got %+v", rec.Capabilities)
+	}
+
+	// Verify broker cancel removes remoteCalls entry cleanly.
+	hub.mu.RLock()
+	cc := hub.conns[connMapKey(u.ID, "mac-p25")]
+	hub.mu.RUnlock()
+	if cc == nil {
+		t.Fatalf("expected registered clientConn")
+	}
+	cc.mu.Lock()
+	cc.remoteCalls["call-leak-check"] = struct{}{}
+	cc.mu.Unlock()
+
+	cancelCmdRaw, _ := json.Marshal(brokerCommand{
+		Kind: "cancel",
+		Cancel: &protocol.WSToolCancelPayload{
+			CallID: "call-leak-check",
+			Reason: "user_stopped",
+		},
+	})
+	hub.handleBrokerCommand(ctx, cc, cancelCmdRaw)
+
+	cc.mu.Lock()
+	_, stillPresent := cc.remoteCalls["call-leak-check"]
+	cc.mu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected broker cancel to delete remoteCalls entry")
+	}
+}
+
+// TestWSOriginCheckAndBoundedCloseOnReplaceAndShutdown verifies P2-6 (WS Origin validation)
+// and P2-7 (non-blocking bounded close when replacing or shutting down stalled peers).
+func TestWSOriginCheckAndBoundedCloseOnReplaceAndShutdown(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	authSvc, _, tok := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	hub := NewHub(authSvc, bus, cache, HubOptions{NodeID: "node-p26-p27"})
+
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// P2-6: Cross-origin browser CSWSH attempt MUST be rejected with 403 Forbidden.
+	_, resp, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-origin"},
+			"Origin":                             []string{"https://evil.example.com"},
+		},
+	})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin WS upgrade, err=%v resp=%v", err, resp)
+	}
+
+	// P2-6: Same-origin Origin header succeeds.
+	stalledConn, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-origin"},
+			"Origin":                             []string{srv.URL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected same-origin WS upgrade to succeed: %v", err)
+	}
+	defer stalledConn.CloseNow()
+	_ = sendHelloAndReadAck(t, ctx, stalledConn, protocol.ClientCapabilitiesDTO{Platform: "macos"})
+	// Intentionally stop reading from stalledConn to simulate a half-open / unresponsive peer.
+
+	// P2-7: Replacing stalledConn with a new connection MUST complete hello_ack rapidly (< 1.5s, not 5s).
+	replaceStart := time.Now()
+	newConn, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tok},
+			protocol.HeaderFairyClientInstanceID: []string{"mac-origin"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("replacement WS dial failed: %v", err)
+	}
+	defer newConn.CloseNow()
+	_ = sendHelloAndReadAck(t, ctx, newConn, protocol.ClientCapabilitiesDTO{Platform: "macos"})
+	if elapsed := time.Since(replaceStart); elapsed > 1500*time.Millisecond {
+		t.Fatalf("replacing stalled peer took too long (%v); expected async bounded close", elapsed)
+	}
+
+	// P2-7: Hub.Shutdown with an unresponsive/stalled peer MUST finish within bounded timeout (< 1.5s).
+	shutdownStart := time.Now()
+	hub.Shutdown(context.Background())
+	if elapsed := time.Since(shutdownStart); elapsed > 1500*time.Millisecond {
+		t.Fatalf("Hub.Shutdown with stalled peer took too long (%v); expected bounded concurrent close", elapsed)
+	}
+}
