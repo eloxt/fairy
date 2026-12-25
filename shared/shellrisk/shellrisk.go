@@ -392,6 +392,143 @@ func tokenizeShell(input string) (tokens []shellToken, subshells []string, procS
 			continue
 		}
 
+		// Array assignment like arr=(a b) or arr+=(a b): keep balanced (...) inside the assignment word
+		// while still extracting any $(...) / `...` subshells within it.
+		if c == '(' && inWord && (reEnvAssign.MatchString(cur.String()) || (strings.HasSuffix(cur.String(), "+=") && reEnvAssign.MatchString(strings.TrimSuffix(cur.String(), "+=")+"="))) {
+			cur.WriteByte('(')
+			curRaw.WriteByte('(')
+			i++
+			arrDepth := 1
+			arrInSingle := false
+			arrInDouble := false
+			for i < n && arrDepth > 0 {
+				ch := input[i]
+				if arrInSingle {
+					if ch == '\'' {
+						arrInSingle = false
+					}
+					cur.WriteByte(ch)
+					curRaw.WriteByte(ch)
+					i++
+					continue
+				}
+				if arrInDouble {
+					if ch == '\\' && i+1 < n {
+						cur.WriteString(input[i : i+2])
+						curRaw.WriteString(input[i : i+2])
+						i += 2
+						continue
+					}
+					if ch == '"' {
+						arrInDouble = false
+						cur.WriteByte(ch)
+						curRaw.WriteByte(ch)
+						i++
+						continue
+					}
+					if ch == '$' && i+1 < n && input[i+1] == '(' {
+						subs, af, nextIdx, ok := extractDollarSubshell(input, i)
+						if !ok && syntaxErr == "" {
+							syntaxErr = "unclosed $(...) subshell"
+						}
+						subshells = append(subshells, subs...)
+						arithFlags = append(arithFlags, af...)
+						cur.WriteString(input[i:nextIdx])
+						curRaw.WriteString(input[i:nextIdx])
+						i = nextIdx
+						continue
+					}
+					if ch == '`' {
+						sub, nextIdx, ok := extractBacktickSubshell(input, i)
+						if !ok && syntaxErr == "" {
+							syntaxErr = "unclosed backtick subshell"
+						}
+						if sub != "" {
+							subshells = append(subshells, sub)
+						}
+						cur.WriteString(input[i:nextIdx])
+						curRaw.WriteString(input[i:nextIdx])
+						i = nextIdx
+						continue
+					}
+					cur.WriteByte(ch)
+					curRaw.WriteByte(ch)
+					i++
+					continue
+				}
+				if ch == '\\' && i+1 < n {
+					cur.WriteString(input[i : i+2])
+					curRaw.WriteString(input[i : i+2])
+					i += 2
+					continue
+				}
+				if ch == '\'' {
+					arrInSingle = true
+					cur.WriteByte(ch)
+					curRaw.WriteByte(ch)
+					i++
+					continue
+				}
+				if ch == '"' {
+					arrInDouble = true
+					cur.WriteByte(ch)
+					curRaw.WriteByte(ch)
+					i++
+					continue
+				}
+				if ch == '$' && i+1 < n && input[i+1] == '(' {
+					subs, af, nextIdx, ok := extractDollarSubshell(input, i)
+					if !ok && syntaxErr == "" {
+						syntaxErr = "unclosed $(...) subshell"
+					}
+					subshells = append(subshells, subs...)
+					arithFlags = append(arithFlags, af...)
+					cur.WriteString(input[i:nextIdx])
+					curRaw.WriteString(input[i:nextIdx])
+					i = nextIdx
+					continue
+				}
+				if ch == '`' {
+					sub, nextIdx, ok := extractBacktickSubshell(input, i)
+					if !ok && syntaxErr == "" {
+						syntaxErr = "unclosed backtick subshell"
+					}
+					if sub != "" {
+						subshells = append(subshells, sub)
+					}
+					cur.WriteString(input[i:nextIdx])
+					curRaw.WriteString(input[i:nextIdx])
+					i = nextIdx
+					continue
+				}
+				if ch == '(' {
+					arrDepth++
+				} else if ch == ')' {
+					arrDepth--
+				}
+				cur.WriteByte(ch)
+				curRaw.WriteByte(ch)
+				i++
+			}
+			if arrDepth != 0 && syntaxErr == "" {
+				syntaxErr = "unclosed array assignment"
+			}
+			continue
+		}
+		// Unquoted subshell grouping parentheses '(' and ')'.
+		if c == '(' {
+			flushWord()
+			tokens = append(tokens, shellToken{kind: tokOp, raw: "(", text: "("})
+			i++
+			continue
+		}
+		if c == ')' {
+			flushWord()
+			tokens = append(tokens, shellToken{kind: tokOp, raw: ")", text: ")"})
+			i++
+			continue
+		}
+
 		// Start or continue a word.
 		inWord = true
 
@@ -596,55 +733,139 @@ func consumeRedirectOp(input string, i int) (string, int) {
 
 func extractDollarSubshell(input string, start int) (subs []string, arithFlags []string, nextIdx int, ok bool) {
 	n := len(input)
-	// Arithmetic expansion $(( ... )): recursively inspect for $(...), backticks, and array subscripts
-	// (e.g. $(( $(rm -rf /) )), $(( a[$(id)] )), $(( `cmd` ))), never silently skipping it.
+	// Arithmetic expansion $(( ... )): require adjacent "))" closure at innerDepth == 0 while
+	// respecting quotes and escapes. If innerDepth == 0 hits a single ")" not immediately followed
+	// by ")", POSIX backtracks $(( into $( followed by a subshell (, so we abandon the arithmetic
+	// scan and fall through to the regular $(...) command-substitution extractor below.
 	if start < n && input[start] == '$' && start+2 < n && input[start+2] == '(' {
-		depth := 2
+		var arithSubs []string
+		var localAF []string
+		innerDepth := 0
+		inSingle := false
+		inDouble := false
+		matchedArith := false
 		i := start + 3
-		for i < n && depth > 0 {
+		for i < n {
 			ch := input[i]
+			if inSingle {
+				if ch == '\'' {
+					inSingle = false
+				}
+				i++
+				continue
+			}
+			if inDouble {
+				if ch == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if ch == '"' {
+					inDouble = false
+					i++
+					continue
+				}
+				if ch == '$' && i+1 < n && input[i+1] == '(' {
+					isArithNested := i+2 < n && input[i+2] == '('
+					if !isArithNested {
+						localAF = append(localAF, "arithmetic expansion contains nested command substitution")
+					}
+					nestedSubs, nestedAF, nIdx, nOK := extractDollarSubshell(input, i)
+					if isArithNested && len(nestedSubs) > 0 {
+						localAF = append(localAF, "arithmetic expansion contains nested command substitution")
+					}
+					arithSubs = append(arithSubs, nestedSubs...)
+					localAF = append(localAF, nestedAF...)
+					if !nOK {
+						break
+					}
+					i = nIdx
+					continue
+				}
+				if ch == '`' {
+					localAF = append(localAF, "arithmetic expansion contains backtick command substitution")
+					btSub, nIdx, nOK := extractBacktickSubshell(input, i)
+					if btSub != "" {
+						arithSubs = append(arithSubs, btSub)
+					}
+					if !nOK {
+						break
+					}
+					i = nIdx
+					continue
+				}
+				i++
+				continue
+			}
 			if ch == '\\' && i+1 < n {
 				i += 2
 				continue
 			}
+			if ch == '\'' {
+				inSingle = true
+				i++
+				continue
+			}
+			if ch == '"' {
+				inDouble = true
+				i++
+				continue
+			}
 			if ch == '$' && i+1 < n && input[i+1] == '(' {
-				if !(i+2 < n && input[i+2] == '(') {
-					arithFlags = append(arithFlags, "arithmetic expansion contains nested command substitution")
+				isArithNested := i+2 < n && input[i+2] == '('
+				if !isArithNested {
+					localAF = append(localAF, "arithmetic expansion contains nested command substitution")
 				}
 				nestedSubs, nestedAF, nIdx, nOK := extractDollarSubshell(input, i)
-				subs = append(subs, nestedSubs...)
-				arithFlags = append(arithFlags, nestedAF...)
+				if isArithNested && len(nestedSubs) > 0 {
+					localAF = append(localAF, "arithmetic expansion contains nested command substitution")
+				}
+				arithSubs = append(arithSubs, nestedSubs...)
+				localAF = append(localAF, nestedAF...)
 				if !nOK {
-					return subs, arithFlags, nIdx, false
+					break
 				}
 				i = nIdx
 				continue
 			}
 			if ch == '`' {
-				arithFlags = append(arithFlags, "arithmetic expansion contains backtick command substitution")
+				localAF = append(localAF, "arithmetic expansion contains backtick command substitution")
 				btSub, nIdx, nOK := extractBacktickSubshell(input, i)
 				if btSub != "" {
-					subs = append(subs, btSub)
+					arithSubs = append(arithSubs, btSub)
 				}
 				if !nOK {
-					return subs, arithFlags, nIdx, false
+					break
 				}
 				i = nIdx
 				continue
 			}
 			if ch == '[' {
-				arithFlags = append(arithFlags, "arithmetic expansion contains array subscript evaluation")
+				localAF = append(localAF, "arithmetic expansion contains array subscript evaluation")
 				i++
 				continue
 			}
 			if ch == '(' {
-				depth++
-			} else if ch == ')' {
-				depth--
+				innerDepth++
+				i++
+				continue
+			}
+			if ch == ')' {
+				if innerDepth > 0 {
+					innerDepth--
+					i++
+					continue
+				}
+				if i+1 < n && input[i+1] == ')' {
+					matchedArith = true
+					i += 2
+				}
+				break
 			}
 			i++
 		}
-		return subs, arithFlags, i, depth == 0
+		if matchedArith {
+			return arithSubs, localAF, i, true
+		}
 	}
 
 	depth := 1
@@ -719,8 +940,30 @@ func extractBacktickSubshell(input string, start int) (inner string, nextIdx int
 func splitLogicalChains(tokens []shellToken) [][]shellToken {
 	var chains [][]shellToken
 	var cur []shellToken
-	for _, tok := range tokens {
+	for i, tok := range tokens {
 		if tok.kind == tokOp && (tok.text == "&&" || tok.text == "||" || tok.text == ";" || tok.text == "&" || tok.text == "\n") {
+			if len(cur) > 0 {
+				chains = append(chains, cur)
+				cur = nil
+			}
+			continue
+		}
+		if tok.kind == tokOp && tok.text == "(" {
+			// Preserve cross-stage pipelines like `curl ... | (sh)` without breaking the pipe.
+			if len(cur) > 0 && cur[len(cur)-1].kind == tokOp && (cur[len(cur)-1].text == "|" || cur[len(cur)-1].text == "|&") {
+				continue
+			}
+			if len(cur) > 0 {
+				chains = append(chains, cur)
+				cur = nil
+			}
+			continue
+		}
+		if tok.kind == tokOp && tok.text == ")" {
+			// Preserve cross-stage pipelines like `(curl ...) | sh` without breaking the pipe.
+			if i+1 < len(tokens) && tokens[i+1].kind == tokOp && (tokens[i+1].text == "|" || tokens[i+1].text == "|&") {
+				continue
+			}
 			if len(cur) > 0 {
 				chains = append(chains, cur)
 				cur = nil
@@ -810,18 +1053,33 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 		}
 	}
 
-	// Strip leading environment variable assignments (FOO=bar ...), escalating dangerous loader/hook vars.
+	// Strip leading unquoted command-group '{', negation '!', and environment variable assignments
+	// (e.g. `{ ! FOO=1 rm -rf /; }`), escalating dangerous loader/hook vars.
 	startIdx := 0
-	for startIdx < len(words) && !words[startIdx].quoted && reEnvAssign.MatchString(words[startIdx].text) {
-		if isDangerousEnvAssignment(words[startIdx].text) {
-			add(TierHighRisk, "dangerous environment variable injection: "+words[startIdx].text)
+	for startIdx < len(words) {
+		w := words[startIdx]
+		if !w.quoted && (w.text == "{" || w.text == "!") {
+			startIdx++
+			continue
 		}
-		startIdx++
-	}
-	if startIdx >= len(words) {
-		return info
+		if !w.quoted && reEnvAssign.MatchString(w.text) {
+			if isDangerousEnvAssignment(w.text) {
+				add(TierHighRisk, "dangerous environment variable injection: "+w.text)
+			}
+			startIdx++
+			continue
+		}
+		break
 	}
 	words = words[startIdx:]
+	// Ignore trailing/isolated unquoted command-group closing '}' tokens without disturbing
+	// arguments like `echo {a,b}` or `find . -exec cat {} \;`.
+	for len(words) > 0 && !words[len(words)-1].quoted && words[len(words)-1].text == "}" {
+		words = words[:len(words)-1]
+	}
+	if len(words) == 0 {
+		return info
+	}
 
 	// Dynamic command name via command substitution: $(curl ...), `wget ...`, etc.
 	if strings.Contains(words[0].text, "$(") || strings.Contains(words[0].text, "`") {
