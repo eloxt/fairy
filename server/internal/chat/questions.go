@@ -57,7 +57,7 @@ func (s *Service) finalizeAwaitingQuestion(
 ) {
 	pending := result.PendingQuestion
 	if pending == nil || len(pending.Questions) == 0 {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, errors.New("missing pending question snapshot"), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, errors.New("missing pending question snapshot"), nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -74,12 +74,12 @@ func (s *Service) finalizeAwaitingQuestion(
 		ClientInstanceID: clientInstanceID,
 	})
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("marshal question continuation: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("marshal question continuation: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 	contEnc, err := config.EncryptSecret(s.secretKey, string(contBytes))
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("encrypt question continuation: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("encrypt question continuation: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -166,7 +166,7 @@ func (s *Service) finalizeAwaitingQuestion(
 		return txErr
 	})
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, err, nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, err, nil, releaseLock, publishEvent)
 		return
 	}
 

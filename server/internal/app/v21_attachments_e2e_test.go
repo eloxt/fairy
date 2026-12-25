@@ -520,7 +520,8 @@ func TestV21_MultimodalChatLifecycle_AttachmentOnly_Retry_DeletePending_AndSSE(t
 		t.Fatalf("SSE message_created missing attachment metadata: %+v", evPayload)
 	}
 
-	waitForAssistantReady(t, env, fairyBot.ID, token, 1)
+	// Wait for the 0-body failed run to finish (P1-6 deletes the empty failed assistant placeholder while keeping the user message retryable).
+	_ = readAllSSE(t, env.server.URL+"/v1/runs/"+sendRes.RunID+"/stream", token, "")
 
 	// Verify bot last_message_preview for attachment-only turn.
 	_, raw = env.doJSON(t, http.MethodGet, "/v1/bots", token, nil)

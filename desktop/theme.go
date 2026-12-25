@@ -1463,6 +1463,8 @@ func callTypeLabel(c protocol.UsageCallType) string {
 		return "向量检索"
 	case protocol.CallTypeScheduledRun:
 		return "定时任务"
+	case protocol.CallTypeToolSearch:
+		return "工具检索"
 	default:
 		return string(c)
 	}

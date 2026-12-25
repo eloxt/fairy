@@ -255,11 +255,20 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 				"schedule_run_id": in.ScheduleRunID,
 			},
 		},
-		SystemPrefix:        asmOut.SystemPrefix,
-		Messages:            asmOut.Messages,
-		MaxSteps:            agent.DefaultMaxSteps,
-		FreezeToolExpansion: true,
-		OverflowManager:     s.overflowMgr,
+		SystemPrefix:            asmOut.SystemPrefix,
+		Messages:                asmOut.Messages,
+		MaxSteps:                agent.DefaultMaxSteps,
+		FreezeToolExpansion:     true,
+		OverflowManager:         s.overflowMgr,
+		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
+		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
+		FoldToolOutputs:         s.makeToolOutputFolder(),
+		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
+			if asmOut.SegmentID != "" && clearedThrough > 0 {
+				wt := clearedThrough
+				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, in.UserID, asmOut.SegmentID, nil, &wt)
+			}
+		},
 	})
 
 	switch result.Status {

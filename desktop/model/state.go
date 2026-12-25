@@ -90,10 +90,11 @@ type ActiveRunStream struct {
 	UserMsgID      string
 	AssistantMsgID string
 	LastEventID    string
-	streamedText   string
-	toolStatus     string
-	statusText     string
-	hasVisibleText bool
+	streamedText    string
+	toolStatus      string
+	statusText      string
+	hasServerStatus bool
+	hasVisibleText  bool
 	Text           *ui.Signal[string]
 	ToolStatus     *ui.Signal[string]
 	StatusText     *ui.Signal[string]
@@ -141,6 +142,26 @@ func (r *ActiveRunStream) GetStatusText() string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.statusText
+}
+
+// SetHasServerStatus tracks whether an explicit SSEEventStatus is currently authoritative.
+func (r *ActiveRunStream) SetHasServerStatus(v bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.hasServerStatus = v
+	r.mu.Unlock()
+}
+
+// HasServerStatus reports whether an explicit SSEEventStatus is currently active.
+func (r *ActiveRunStream) HasServerStatus() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.hasServerStatus
 }
 
 // SetHasVisibleBody updates whether the stream has emitted any visible body text safely.
@@ -3552,6 +3573,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 	defer func() {
 		run.SetToolStatus("")
 		run.SetStatusText("")
+		run.SetHasServerStatus(false)
 		s.dispatch(func() {
 			if run.ToolStatus != nil {
 				run.ToolStatus.Set("")
@@ -3594,6 +3616,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				var p protocol.SSEStatusPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					txt := strings.TrimSpace(p.Text)
+					run.SetHasServerStatus(txt != "")
 					run.SetStatusText(txt)
 					s.dispatch(func() {
 						if run.StatusText != nil {
@@ -3611,12 +3634,15 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					}
 					if status != "" {
 						run.SetToolStatus(status)
-						run.SetStatusText(status)
+						useFallback := !run.HasServerStatus()
+						if useFallback {
+							run.SetStatusText(status)
+						}
 						s.dispatch(func() {
 							if run.ToolStatus != nil {
 								run.ToolStatus.Set(status)
 							}
-							if run.StatusText != nil {
+							if useFallback && run.StatusText != nil {
 								run.StatusText.Set(status)
 							}
 						})
@@ -3646,6 +3672,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					hadToolStatus := false
 					hadStatus := false
 					if clearStatus {
+						run.SetHasServerStatus(false)
 						hadToolStatus = run.GetToolStatus() != ""
 						hadStatus = run.GetStatusText() != ""
 						if hadToolStatus {
@@ -3717,6 +3744,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				terminal = true
 				run.SetToolStatus("")
 				run.SetStatusText("")
+				run.SetHasServerStatus(false)
 				s.dispatch(func() {
 					if run.ToolStatus != nil {
 						run.ToolStatus.Set("")
@@ -3737,6 +3765,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				terminal = true
 				run.SetToolStatus("")
 				run.SetStatusText("")
+				run.SetHasServerStatus(false)
 				var p protocol.SSEDonePayload
 				if json.Unmarshal(ev.RawData, &p) == nil && p.Message.ID != "" {
 					s.finalizeAssistantMessage(run.BotID, p.Message)
@@ -3745,6 +3774,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				terminal = true
 				run.SetToolStatus("")
 				run.SetStatusText("")
+				run.SetHasServerStatus(false)
 				var p protocol.SSEStoppedPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					if p.EmptyCanceled || p.Message == nil || (!HasVisibleBodyText(p.Message.Content) && len(p.Message.Approvals) == 0 && len(p.Message.Questions) == 0 && len(p.Message.UIBlocks) == 0 && len(p.Message.TodoItems) == 0 && !hasReceiptToolTraces(p.Message.ToolTraces)) {
@@ -3758,6 +3788,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				terminal = true
 				run.SetToolStatus("")
 				run.SetStatusText("")
+				run.SetHasServerStatus(false)
 				var p protocol.SSEErrorPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					uID, aID := run.GetMessageIDs()
@@ -3796,6 +3827,21 @@ func (s *AppState) messageHasPreservedArtifacts(botID, msgID string) bool {
 		}
 	}
 	return false
+}
+
+// isGhostEmptyFailedAssistant reports whether msg is a zero-body failed assistant placeholder
+// without approvals, receipt tool traces, or citations that must never be persisted or resurrected.
+func isGhostEmptyFailedAssistant(msg protocol.MessageDTO) bool {
+	if msg.Role != protocol.MessageRoleAssistant || msg.Status != protocol.MessageStatusFailed {
+		return false
+	}
+	if HasVisibleBodyText(msg.Content) {
+		return false
+	}
+	if len(msg.Approvals) > 0 || hasReceiptToolTraces(msg.ToolTraces) || len(msg.Citations) > 0 {
+		return false
+	}
+	return true
 }
 
 func (s *AppState) markStreamingAssistantFailed(botID string, run *ActiveRunStream) {

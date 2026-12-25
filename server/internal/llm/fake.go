@@ -75,13 +75,6 @@ func (f *FakeProvider) Stream(ctx context.Context, req StreamRequest) (<-chan St
 			<-ctx.Done()
 			return
 		}
-		if step.Err != nil {
-			select {
-			case out <- StreamChunk{Err: step.Err}:
-			case <-ctx.Done():
-			}
-			return
-		}
 		for _, ch := range step.Chunks {
 			if step.ChunkDelay > 0 {
 				timer := time.NewTimer(step.ChunkDelay)
@@ -97,6 +90,13 @@ func (f *FakeProvider) Stream(ctx context.Context, req StreamRequest) (<-chan St
 				return
 			case out <- StreamChunk{Delta: ch}:
 			}
+		}
+		if step.Err != nil {
+			select {
+			case out <- StreamChunk{Err: step.Err}:
+			case <-ctx.Done():
+			}
+			return
 		}
 		for _, tc := range step.ToolCalls {
 			cp := tc

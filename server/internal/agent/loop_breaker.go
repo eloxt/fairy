@@ -74,8 +74,52 @@ func canonicalizeJSON(raw json.RawMessage) string {
 	return string(b)
 }
 
+var volatileResultKeys = map[string]struct{}{
+	"timestamp":   {},
+	"duration_ms": {},
+	"request_id":  {},
+	"trace_id":    {},
+	"latency_ms":  {},
+	"elapsed_ms":  {},
+	"created_at":  {},
+	"updated_at":  {},
+	"server_time": {},
+	"now":         {},
+}
+
+func stripVolatileJSONFields(v any) any {
+	switch cur := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(cur))
+		for k, val := range cur {
+			if _, drop := volatileResultKeys[strings.ToLower(strings.TrimSpace(k))]; drop {
+				continue
+			}
+			out[k] = stripVolatileJSONFields(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(cur))
+		for i, item := range cur {
+			out[i] = stripVolatileJSONFields(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 func normalizeResultSnippet(s string) string {
 	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+		var parsed any
+		if err := json.Unmarshal([]byte(s), &parsed); err == nil {
+			cleaned := stripVolatileJSONFields(parsed)
+			if b, mErr := json.Marshal(cleaned); mErr == nil {
+				s = string(b)
+			}
+		}
+	}
 	if len(s) > 1024 {
 		s = s[:1024]
 	}

@@ -99,13 +99,14 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 	switch call.Name {
 	case "web_search":
 		var args struct {
-			Query string `json:"query"`
-			Count int    `json:"count"`
+			Query   string `json:"query"`
+			Count   int    `json:"count"`
+			Recency string `json:"recency"`
 		}
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
 			return agent.ToolExecutionResult{Content: "invalid arguments: " + err.Error(), IsError: true}, err
 		}
-		out, err := p.svc.Search(ctx, args.Query, args.Count)
+		out, err := p.svc.SearchWithRecency(ctx, args.Query, args.Count, args.Recency)
 		if err != nil {
 			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
 		}
@@ -164,6 +165,11 @@ func webSearchDef() llm.ToolDefinition {
 					"type":        "integer",
 					"description": "Number of results to return (1-10, default 5).",
 					"default":     DefaultSearchCount,
+				},
+				"recency": map[string]any{
+					"type":        "string",
+					"description": "Optional recency filter: day, week, month, or year.",
+					"enum":        []string{"day", "week", "month", "year"},
 				},
 			},
 			"required": []string{"query"},

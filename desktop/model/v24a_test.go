@@ -539,3 +539,210 @@ func TestV24A_AdminWebSearchConfigLifecycleAndCrossAccountIsolation(t *testing.T
 		t.Fatalf("expected AdminWebSearchConfig cleared on Logout")
 	}
 }
+
+func TestP1_2_ToolStartDoesNotOverwriteExplicitServerStatus(t *testing.T) {
+	gate1 := make(chan struct{})
+	gate2 := make(chan struct{})
+	var step atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/runs/run-p12-1/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			// 1. Explicit SSEEventStatus arrives first
+			_, _ = w.Write([]byte("id: 1\nevent: status\ndata: {\"event\":\"status\",\"data\":{\"bot_id\":\"bot-1\",\"message_id\":\"a-1\",\"text\":\"正在搜索「上海天气」\"}}\n\n"))
+			// 2. Generic SSEEventToolStart arrives next -> MUST NOT overwrite explicit status!
+			_, _ = w.Write([]byte("id: 2\nevent: tool_start\ndata: {\"event\":\"tool_start\",\"data\":{\"call_id\":\"c1\",\"tool_name\":\"web_search\",\"display_status\":\"正在联网搜索…\",\"running_label\":\"正在联网搜索…\"}}\n\n"))
+			fl.Flush()
+			<-gate1
+			// 3. Visible body delta arrives -> clears StatusText and resets hasServerStatus
+			_, _ = w.Write([]byte("id: 3\nevent: delta\ndata: {\"event\":\"delta\",\"data\":{\"text\":\"上海今天晴，\",\"seq\":1}}\n\n"))
+			fl.Flush()
+			<-gate2
+			_, _ = w.Write([]byte("id: 4\nevent: done\ndata: {\"event\":\"done\",\"data\":{\"message\":{\"id\":\"a-1\",\"bot_id\":\"bot-1\",\"seq\":2,\"role\":\"assistant\",\"content\":\"上海今天晴，22度。\",\"status\":\"completed\"}}}\n\n"))
+			fl.Flush()
+			return
+		}
+		if r.URL.Path == "/v1/runs/run-p12-2/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			// Without prior SSEEventStatus, SSEEventToolStart DOES populate fallback StatusText!
+			_, _ = w.Write([]byte("id: 1\nevent: tool_start\ndata: {\"event\":\"tool_start\",\"data\":{\"call_id\":\"c2\",\"tool_name\":\"web_fetch\",\"display_status\":\"正在查看网页…\"}}\n\n"))
+			fl.Flush()
+			step.Store(1)
+			<-gate2
+			_, _ = w.Write([]byte("id: 2\nevent: done\ndata: {\"event\":\"done\",\"data\":{\"message\":{\"id\":\"a-2\",\"bot_id\":\"bot-1\",\"seq\":4,\"role\":\"assistant\",\"content\":\"完成\",\"status\":\"completed\"}}}\n\n"))
+			fl.Flush()
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "p12.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-p12", secrets, nil)
+	_ = client.SetTokens("tok-p12", time.Now().Add(time.Hour), "ref-p12")
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy"}})
+	app.SelectedBotID.Set("bot-1")
+
+	// Scenario 1: SSEEventStatus followed by SSEEventToolStart preserves specific SSEEventStatus.
+	run1 := app.AttachRunStream("bot-1", "run-p12-1", "u-1", "a-1")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if run1.GetToolStatus() == "正在联网搜索…" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if run1.GetToolStatus() != "正在联网搜索…" {
+		t.Fatalf("expected ToolStatus populated by tool_start, got %q", run1.GetToolStatus())
+	}
+	if got := run1.GetStatusText(); got != "正在搜索「上海天气」" {
+		t.Fatalf("P1-2: SSEEventToolStart MUST NOT overwrite explicit SSEEventStatus! got %q", got)
+	}
+	if !run1.HasServerStatus() {
+		t.Fatalf("P1-2: expected HasServerStatus()==true while explicit status active")
+	}
+
+	close(gate1)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if run1.HasVisibleBody() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if run1.GetStatusText() != "" || run1.HasServerStatus() {
+		t.Fatalf("P1-2: expected visible delta to clear StatusText and reset hasServerStatus, status=%q hasSrv=%v", run1.GetStatusText(), run1.HasServerStatus())
+	}
+
+	// Scenario 2: Without SSEEventStatus, SSEEventToolStart still falls back to StatusText.
+	run2 := app.AttachRunStream("bot-1", "run-p12-2", "u-2", "a-2")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if run2.GetStatusText() == "正在查看网页…" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := run2.GetStatusText(); got != "正在查看网页…" {
+		t.Fatalf("P1-2: expected fallback StatusText from tool_start when no SSEEventStatus sent, got %q", got)
+	}
+	close(gate2)
+	<-run2.finishedCh
+}
+
+func TestP1_3_DesktopRejectsRememberForTurnOnScheduledAndShellExec(t *testing.T) {
+	var mu sync.Mutex
+	scopes := make(map[string]string)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/approvals/") {
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/approvals/"), "/approve")
+			var req protocol.ApproveToolApprovalRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			scopes[id] = req.RememberForTurnScope
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ApprovalDecisionResponse{
+				Approval: protocol.ToolApprovalDTO{ID: id, BotID: "bot-1", MessageID: "m-1", Status: protocol.ToolApprovalSucceeded},
+			}))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "p13.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-p13", secrets, nil)
+	_ = client.SetTokens("tok-p13", time.Now().Add(time.Hour), "ref-p13")
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	ctx := context.Background()
+	for _, card := range []protocol.ToolApprovalDTO{
+		{ID: "ap-sched", BotID: "bot-1", MessageID: "m-1", Source: protocol.ToolApprovalSourceScheduled, ToolName: "gmail_send_message", RiskLevel: protocol.ToolApprovalRiskWrite, AllowRememberForTurn: true, Status: protocol.ToolApprovalPending},
+		{ID: "ap-shell", BotID: "bot-1", MessageID: "m-1", Source: protocol.ToolApprovalSourceChat, ToolName: "shell_exec", RiskLevel: protocol.ToolApprovalRiskWrite, AllowRememberForTurn: true, Status: protocol.ToolApprovalPending},
+	} {
+		if _, err := app.ApproveToolApprovalWithRemember(ctx, card, true); err != nil {
+			t.Fatalf("ApproveToolApprovalWithRemember(%s): %v", card.ID, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if scopes["ap-sched"] != "none" || scopes["ap-shell"] != "none" {
+		t.Fatalf("P1-3: expected scope=none for scheduled and shell_exec, got %+v", scopes)
+	}
+}
+
+func TestP1_6_ZeroBodyErrorAndRealtimeEventsNeverResurrectGhostBubble(t *testing.T) {
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "p16.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient("http://127.0.0.1:1", "dev-p16", secrets, nil)
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u1", Status: protocol.UserStatusActive})
+	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy"}})
+	app.SelectedBotID.Set("bot-1")
+
+	now := time.Now().UTC()
+	parentID := "u-msg-1"
+	userMsg := protocol.MessageDTO{ID: parentID, BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "你好", Status: protocol.MessageStatusCompleted, CreatedAt: now}
+	app.Messages.Set([]protocol.MessageDTO{userMsg})
+	app.mergeCachedBotMessages("bot-1", []protocol.MessageDTO{userMsg})
+
+	// Simulate hostile/legacy UserEventMessageCreated carrying a 0-body failed assistant message.
+	rawMsg, _ := json.Marshal(protocol.MessageCreatedEventData{
+		BotID: "bot-1",
+		Message: protocol.MessageDTO{
+			ID:                  "a-ghost-1",
+			BotID:               "bot-1",
+			Seq:                 2,
+			Role:                protocol.MessageRoleAssistant,
+			ParentUserMessageID: &parentID,
+			Content:             "",
+			Status:              protocol.MessageStatusFailed,
+			CreatedAt:           now.Add(time.Second),
+		},
+	})
+	app.handleRealtimeUserEvent(context.Background(), protocol.UserEventEnvelope{Event: protocol.UserEventMessageCreated}, rawMsg)
+
+	// Simulate UserEventRunFinished with status=failed.
+	rawFin, _ := json.Marshal(protocol.RunFinishedEventData{
+		BotID:              "bot-1",
+		RunID:              "run-ghost-1",
+		AssistantMessageID: "a-ghost-1",
+		Status:             protocol.MessageStatusFailed,
+	})
+	app.handleRealtimeUserEvent(context.Background(), protocol.UserEventEnvelope{Event: protocol.UserEventRunFinished}, rawFin)
+
+	for _, m := range app.Messages.Peek() {
+		if m.ID == "a-ghost-1" {
+			t.Fatalf("P1-6: empty failed assistant message MUST NOT be resurrected into Messages")
+		}
+	}
+	if !app.RetryableMsgIDs.Peek()[parentID] {
+		t.Fatalf("P1-6: expected parent user message %s marked retryable", parentID)
+	}
+}
