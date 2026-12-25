@@ -14,6 +14,7 @@ import (
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/config"
+	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/realtime"
@@ -135,7 +136,7 @@ func (s *Service) finalizeAwaitingApproval(
 ) {
 	pending := result.PendingApproval
 	if pending == nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, errors.New("missing pending approval snapshot"), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, errors.New("missing pending approval snapshot"), nil, releaseLock, publishEvent)
 		return
 	}
 	if source == "" {
@@ -155,7 +156,7 @@ func (s *Service) finalizeAwaitingApproval(
 	}
 	argsEnc, err := config.EncryptSecret(s.secretKey, argsPlain)
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("encrypt approval arguments: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("encrypt approval arguments: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -169,12 +170,12 @@ func (s *Service) finalizeAwaitingApproval(
 		TopicSwitched: topicSwitched,
 	})
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("marshal approval continuation: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("marshal approval continuation: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 	contEnc, err := config.EncryptSecret(s.secretKey, string(contBytes))
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("encrypt approval continuation: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("encrypt approval continuation: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -271,7 +272,7 @@ func (s *Service) finalizeAwaitingApproval(
 		return txErr
 	})
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, err, nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, err, nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -452,11 +453,14 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	}
 	s.broadcastApprovalUpdated(postCtx, completedRow)
 
-	// PM-6: remember_for_turn_scope="same_tool" is strictly limited to L2_WRITE (non-destructive)
-	// within this single resumed run chain. Red L3_EXEC / destructive cards ALWAYS ignore it.
+	// PM-6: remember_for_turn_scope="same_tool" is strictly limited to interactive L2_WRITE
+	// (non-destructive, non-scheduled, non-shell_exec) within this single resumed run chain.
+	// Red L3_EXEC / destructive, shell_exec, and scheduled/unattended cards ALWAYS ignore it.
 	allowedTurnToolID := ""
 	if opts.RememberForTurnScope == protocol.RememberForTurnScopeSameTool &&
 		completedRow.RiskLevel != protocol.ToolApprovalRiskDestructive &&
+		completedRow.Source != protocol.ToolApprovalSourceScheduled &&
+		completedRow.ToolName != "shell_exec" &&
 		finalStatus == protocol.ToolApprovalSucceeded {
 		allowedTurnToolID = completedRow.ToolName
 	}
@@ -842,6 +846,14 @@ func (s *Service) executeApprovalResumeRun(
 		startStep = maxSteps
 	}
 
+	if source == protocol.ToolApprovalSourceScheduled || allowedTurnToolID == "shell_exec" {
+		allowedTurnToolID = ""
+	}
+	segID := cont.Pending.SegmentID
+	if segID == "" && assistantMsg.TopicSegmentID != nil {
+		segID = *assistantMsg.TopicSegmentID
+	}
+
 	var deferredErrPayload *protocol.SSEErrorPayload
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
@@ -849,6 +861,7 @@ func (s *Service) executeApprovalResumeRun(
 			UserID:              bot.UserID,
 			BotID:               bot.ID,
 			RunID:               rs.runID,
+			SegmentID:           segID,
 			UserMessageID:       cont.UserMessageID,
 			AssistantMessageID:  assistantMsg.ID,
 			Model:               model,
@@ -859,15 +872,24 @@ func (s *Service) executeApprovalResumeRun(
 			LegacyEagerTools:    s.legacyEagerTools,
 			AllowedTurnToolID:   allowedTurnToolID,
 		},
-		SystemPrefix:        cont.Pending.SystemPrefix,
-		Messages:            resumedMsgs,
-		MaxSteps:            maxSteps,
-		StartStep:           startStep,
-		InitialContent:      cont.Pending.PrefixContent,
-		PendingToolCalls:    remainingCalls,
-		InitialLoadedTools:  cont.Pending.LoadedTools,
-		FreezeToolExpansion: true,
-		OverflowManager:     s.overflowMgr,
+		SystemPrefix:            cont.Pending.SystemPrefix,
+		Messages:                resumedMsgs,
+		MaxSteps:                maxSteps,
+		StartStep:               startStep,
+		InitialContent:          cont.Pending.PrefixContent,
+		PendingToolCalls:        remainingCalls,
+		InitialLoadedTools:      cont.Pending.LoadedTools,
+		FreezeToolExpansion:     true,
+		OverflowManager:         s.overflowMgr,
+		ContextHardBudgetTokens: chatctx.ComputeHardContextBudget(model.ContextWindow),
+		InitialToolWatermark:    cont.Pending.ToolOutputsClearedThrough,
+		FoldToolOutputs:         s.makeToolOutputFolder(),
+		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
+			if segID != "" && clearedThrough > 0 {
+				wt := clearedThrough
+				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, segID, nil, &wt)
+			}
+		},
 		OnEvent: func(evt agent.AgentEvent) {
 			if evt.Type == protocol.SSEEventError {
 				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {

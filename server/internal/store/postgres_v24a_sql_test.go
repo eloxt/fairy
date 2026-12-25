@@ -32,11 +32,13 @@ func TestPostgresV24A_SQLInvariants(t *testing.T) {
 		return src[idx : idx+len(sig)+end]
 	}
 
-	// UpdateTopicSegmentToolState must keep tool_outputs_cleared_through monotonic with GREATEST.
+	// UpdateTopicSegmentToolState must run in a transaction with FOR UPDATE and keep tool_outputs_cleared_through monotonic.
 	segBody := extractFunc(srcV24, "func (s *PostgresStore) UpdateTopicSegmentToolState(")
-	if !strings.Contains(segBody, "loaded_tools = $3::jsonb") ||
+	if !strings.Contains(segBody, "s.InTx(") ||
+		!strings.Contains(segBody, "FOR UPDATE") ||
+		!strings.Contains(segBody, "loaded_tools = $3::jsonb") ||
 		!strings.Contains(segBody, "GREATEST(tool_outputs_cleared_through, $4)") {
-		t.Fatalf("UpdateTopicSegmentToolState missing monotonic SQL invariants:\n%s", segBody)
+		t.Fatalf("UpdateTopicSegmentToolState missing transactional/monotonic SQL invariants:\n%s", segBody)
 	}
 
 	// AppendMessageToolTraces must update both tool_traces and citations JSONB columns scoped by user & bot.
@@ -47,12 +49,14 @@ func TestPostgresV24A_SQLInvariants(t *testing.T) {
 		t.Fatalf("AppendMessageToolTraces missing expected SQL invariants:\n%s", msgBody)
 	}
 
-	// UpsertToolOverflow must upsert on (user_id, ref_id) and run per-user LRU eviction.
+	// UpsertToolOverflow must upsert on (user_id, ref_id) and run per-user LRU eviction inside the same transaction with error propagation.
 	ovfUpsert := extractFunc(srcV24, "func (s *PostgresStore) UpsertToolOverflow(")
-	if !strings.Contains(ovfUpsert, "ON CONFLICT (user_id, ref_id) DO UPDATE") ||
+	if !strings.Contains(ovfUpsert, "s.InTx(") ||
+		!strings.Contains(ovfUpsert, "ON CONFLICT (user_id, ref_id) DO UPDATE") ||
 		!strings.Contains(ovfUpsert, "ROW_NUMBER() OVER (ORDER BY last_accessed_at DESC") ||
-		!strings.Contains(ovfUpsert, "SUM(byte_size) OVER (ORDER BY last_accessed_at DESC") {
-		t.Fatalf("UpsertToolOverflow missing upsert/LRU SQL invariants:\n%s", ovfUpsert)
+		!strings.Contains(ovfUpsert, "SUM(byte_size) OVER (ORDER BY last_accessed_at DESC") ||
+		strings.Contains(ovfUpsert, "_, _ =") {
+		t.Fatalf("UpsertToolOverflow missing transactional upsert/LRU SQL invariants:\n%s", ovfUpsert)
 	}
 
 	// GetToolOverflow must scope by user_id, enforce expires_at > now, and bump last_accessed_at.

@@ -96,12 +96,14 @@ type PendingApproval struct {
 	HumanTitle         string                          `json:"human_title"`
 	HumanFields        []protocol.ToolApprovalFieldDTO `json:"human_fields"`
 	RiskLevel          protocol.ToolApprovalRiskLevel  `json:"risk_level"`
-	SystemPrefix       string                          `json:"system_prefix"`
-	Messages           []llm.ChatMessage               `json:"messages"`
-	PrefixContent      string                          `json:"prefix_content"`
-	StepsUsed          int                             `json:"steps_used"`
-	MaxSteps           int                             `json:"max_steps"`
-	LoadedTools        []string                        `json:"loaded_tools,omitempty"`
+	SystemPrefix              string                          `json:"system_prefix"`
+	Messages                  []llm.ChatMessage               `json:"messages"`
+	PrefixContent             string                          `json:"prefix_content"`
+	StepsUsed                 int                             `json:"steps_used"`
+	MaxSteps                  int                             `json:"max_steps"`
+	LoadedTools               []string                        `json:"loaded_tools,omitempty"`
+	SegmentID                 string                          `json:"segment_id,omitempty"`
+	ToolOutputsClearedThrough int64                           `json:"tool_outputs_cleared_through,omitempty"`
 }
 
 type ToolRegistry struct {
@@ -212,24 +214,29 @@ type TurnRequest struct {
 	InitialLoadedTools   []string
 	FreezeToolExpansion  bool
 	OverflowManager      *OverflowManager
-	MaxToolOutputRunes   int
-	MaxActiveTools       int
-	OnLoadedToolsChanged func(ctx context.Context, loadedTools []string)
-	OnEvent              func(AgentEvent)
+	MaxToolOutputRunes      int
+	MaxActiveTools          int
+	ContextHardBudgetTokens int
+	InitialToolWatermark    int64
+	FoldToolOutputs         func(messages []llm.ChatMessage, hardBudgetTokens int, currentWatermark int64, messageSeqs []int64) (folded []llm.ChatMessage, foldedCount int, newWatermark int64)
+	OnToolOutputsCleared    func(ctx context.Context, clearedThrough int64)
+	OnLoadedToolsChanged    func(ctx context.Context, loadedTools []string)
+	OnEvent                 func(AgentEvent)
 }
 
 type TurnResult struct {
-	Content         string
-	Status          protocol.MessageStatus
-	EmptyCanceled   bool
-	MemoryEvents    []protocol.MemoryEventDTO
-	ToolTraces      []protocol.ToolTraceDTO
-	Citations       []protocol.CitationDTO
-	LoadedTools     []string
-	TotalUsage      llm.TokenUsage
-	TotalCost       int64
-	Steps           int
-	PendingApproval *PendingApproval
+	Content                   string
+	Status                    protocol.MessageStatus
+	EmptyCanceled             bool
+	MemoryEvents              []protocol.MemoryEventDTO
+	ToolTraces                []protocol.ToolTraceDTO
+	Citations                 []protocol.CitationDTO
+	LoadedTools               []string
+	ToolOutputsClearedThrough int64
+	TotalUsage                llm.TokenUsage
+	TotalCost                 int64
+	Steps                     int
+	PendingApproval           *PendingApproval
 }
 
 type TurnHandler func(ctx context.Context, req TurnRequest) (TurnResult, error)
@@ -428,6 +435,24 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 	}
 
 	messages := append([]llm.ChatMessage(nil), req.Messages...)
+	currentWatermark := req.InitialToolWatermark
+	nextToolSeq := currentWatermark
+	messageSeqs := make([]int64, len(messages))
+	for i, m := range messages {
+		if m.Role == llm.RoleTool && m.ToolResult != nil {
+			nextToolSeq++
+			messageSeqs[i] = nextToolSeq
+		}
+	}
+	appendMessage := func(msg llm.ChatMessage) {
+		var seq int64
+		if msg.Role == llm.RoleTool && msg.ToolResult != nil {
+			nextToolSeq++
+			seq = nextToolSeq
+		}
+		messages = append(messages, msg)
+		messageSeqs = append(messageSeqs, seq)
+	}
 	var (
 		fullText        strings.Builder
 		deltaSeq        int64
@@ -518,7 +543,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					expanded := catalog.ExpandCompanions([]string{tc.Name})
 					appendLoadedUnique(expanded)
 					refreshActiveTools()
-					messages = append(messages, llm.ChatMessage{
+					appendMessage(llm.ChatMessage{
 						Role: llm.RoleTool,
 						ToolResult: &llm.ToolResult{
 							CallID:  tc.ID,
@@ -547,11 +572,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			insp := e.registry.Inspect(ctx, execCtx, tc)
 
-			// PM-6: L2_WRITE same_tool remember-for-turn allowance (strictly single-run, NEVER L3_EXEC / destructive).
+			// PM-6: L2_WRITE same_tool remember-for-turn allowance (strictly single-run, interactive only,
+			// NEVER L3_EXEC / destructive, NEVER shell_exec, NEVER scheduled/unattended).
 			l2Remembered := false
 			if insp.RequiresApproval {
 				isDestructive := insp.RiskLevel == protocol.ToolApprovalRiskDestructive || (hasDesc && desc.RiskLevel == RiskL3Exec)
-				if !isDestructive && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == tc.Name {
+				if !isDestructive && !execCtx.Unattended && !execCtx.IsScheduled && tc.Name != "shell_exec" && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == tc.Name {
 					l2Remembered = true
 				} else {
 					risk := insp.RiskLevel
@@ -565,19 +591,21 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					// Clear any active Shimmer status right before handing off to confirmation card.
 					emitStatus("")
 					return &PendingApproval{
-						SourceKey:          insp.SourceKey,
-						ServiceLabel:       insp.ServiceLabel,
-						ToolCall:           tc,
-						RemainingToolCalls: remaining,
-						HumanTitle:         insp.HumanTitle,
-						HumanFields:        insp.HumanFields,
-						RiskLevel:          risk,
-						SystemPrefix:       req.SystemPrefix,
-						Messages:           append([]llm.ChatMessage(nil), messages...),
-						PrefixContent:      fullText.String(),
-						StepsUsed:          stepNum,
-						MaxSteps:           maxSteps,
-						LoadedTools:        append([]string(nil), loadedTools...),
+						SourceKey:                 insp.SourceKey,
+						ServiceLabel:              insp.ServiceLabel,
+						ToolCall:                  tc,
+						RemainingToolCalls:        remaining,
+						HumanTitle:                insp.HumanTitle,
+						HumanFields:               insp.HumanFields,
+						RiskLevel:                 risk,
+						SystemPrefix:              req.SystemPrefix,
+						Messages:                  append([]llm.ChatMessage(nil), messages...),
+						PrefixContent:             fullText.String(),
+						StepsUsed:                 stepNum,
+						MaxSteps:                  maxSteps,
+						LoadedTools:               append([]string(nil), loadedTools...),
+						SegmentID:                 execCtx.SegmentID,
+						ToolOutputsClearedThrough: currentWatermark,
 					}, false
 				}
 			}
@@ -753,7 +781,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				res.Content = res.Content + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
 			}
 
-			messages = append(messages, llm.ChatMessage{
+			appendMessage(llm.ChatMessage{
 				Role: llm.RoleTool,
 				ToolResult: &llm.ToolResult{
 					CallID:  tc.ID,
@@ -776,16 +804,17 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 		if pending != nil {
 			return TurnResult{
-				Content:         fullText.String(),
-				Status:          protocol.MessageStatusAwaitingApproval,
-				MemoryEvents:    memoryEvents,
-				ToolTraces:      toolTraces,
-				Citations:       citations,
-				LoadedTools:     loadedTools,
-				TotalUsage:      totalUsage,
-				TotalCost:       totalCost,
-				Steps:           stepsRun,
-				PendingApproval: pending,
+				Content:                   fullText.String(),
+				Status:                    protocol.MessageStatusAwaitingApproval,
+				MemoryEvents:              memoryEvents,
+				ToolTraces:                toolTraces,
+				Citations:                 citations,
+				LoadedTools:               loadedTools,
+				ToolOutputsClearedThrough: currentWatermark,
+				TotalUsage:                totalUsage,
+				TotalCost:                 totalCost,
+				Steps:                     stepsRun,
+				PendingApproval:           pending,
 			}, nil
 		}
 	}
@@ -795,6 +824,21 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
 		}
 		stepsRun = step
+
+		// V2.4-A Watermark batch micro-folding: fold old tool outputs when approaching 70% soft threshold
+		// with >= 8,000 reclaimable tokens, keeping latest 3 outputs intact and advancing watermark monotonically.
+		if req.FoldToolOutputs != nil {
+			foldedMsgs, foldedCount, newWatermark := req.FoldToolOutputs(messages, req.ContextHardBudgetTokens, currentWatermark, messageSeqs)
+			if foldedCount > 0 {
+				messages = foldedMsgs
+				if newWatermark > currentWatermark {
+					currentWatermark = newWatermark
+					if req.OnToolOutputsCleared != nil {
+						req.OnToolOutputsCleared(ctx, currentWatermark)
+					}
+				}
+			}
+		}
 
 		stepTools := tools
 		if forceFinalStep {
@@ -891,7 +935,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			recordStepUsage(stepUsage)
 			runawayRetries++
 			if runawayRetries == 1 && step < maxSteps {
-				messages = append(messages, llm.ChatMessage{
+				appendMessage(llm.ChatMessage{
 					Role:    llm.RoleUser,
 					Content: "[系统提示：上一次工具调用参数出现重复复读已被自动中止。请精简参数避免重复后重新调用，或直接回答用户。]",
 				})
@@ -899,7 +943,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 			if step < maxSteps && !forceFinalStep {
 				forceFinalStep = true
-				messages = append(messages, llm.ChatMessage{
+				appendMessage(llm.ChatMessage{
 					Role:    llm.RoleUser,
 					Content: "[系统熔断提示：工具调用参数多次复读异常已熔断。请停止调用工具，直接用简洁清晰的文字回复用户。]",
 				})
@@ -911,15 +955,16 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				Retryable: true,
 			})
 			return TurnResult{
-				Content:      fullText.String(),
-				Status:       protocol.MessageStatusFailed,
-				MemoryEvents: memoryEvents,
-				ToolTraces:   toolTraces,
-				Citations:    citations,
-				LoadedTools:  loadedTools,
-				TotalUsage:   totalUsage,
-				TotalCost:    totalCost,
-				Steps:        stepsRun,
+				Content:                   fullText.String(),
+				Status:                    protocol.MessageStatusFailed,
+				MemoryEvents:              memoryEvents,
+				ToolTraces:                toolTraces,
+				Citations:                 citations,
+				LoadedTools:               loadedTools,
+				ToolOutputsClearedThrough: currentWatermark,
+				TotalUsage:                totalUsage,
+				TotalCost:                 totalCost,
+				Steps:                     stepsRun,
 			}, streamErr
 		}
 
@@ -928,7 +973,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			recordStepUsage(stepUsage)
 			cutoffRetries++
 			if cutoffRetries == 1 && step < maxSteps {
-				messages = append(messages, llm.ChatMessage{
+				appendMessage(llm.ChatMessage{
 					Role:    llm.RoleUser,
 					Content: "[系统提示：上一次工具调用在输出中途被截断（参数未闭合）。请缩短单次工具参数或拆分为更小步骤重试。]",
 				})
@@ -936,7 +981,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 			if step < maxSteps && !forceFinalStep {
 				forceFinalStep = true
-				messages = append(messages, llm.ChatMessage{
+				appendMessage(llm.ChatMessage{
 					Role:    llm.RoleUser,
 					Content: "[系统提示：工具调用连续被截断。请直接基于当前已有信息向用户作答，不要再发起工具调用。]",
 				})
@@ -971,7 +1016,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			break
 		}
 
-		messages = append(messages, llm.ChatMessage{
+		appendMessage(llm.ChatMessage{
 			Role:      llm.RoleAssistant,
 			Content:   stepText.String(),
 			ToolCalls: toolCalls,
@@ -983,30 +1028,32 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 		if pending != nil {
 			return TurnResult{
-				Content:         fullText.String(),
-				Status:          protocol.MessageStatusAwaitingApproval,
-				MemoryEvents:    memoryEvents,
-				ToolTraces:      toolTraces,
-				Citations:       citations,
-				LoadedTools:     loadedTools,
-				TotalUsage:      totalUsage,
-				TotalCost:       totalCost,
-				Steps:           stepsRun,
-				PendingApproval: pending,
+				Content:                   fullText.String(),
+				Status:                    protocol.MessageStatusAwaitingApproval,
+				MemoryEvents:              memoryEvents,
+				ToolTraces:                toolTraces,
+				Citations:                 citations,
+				LoadedTools:               loadedTools,
+				ToolOutputsClearedThrough: currentWatermark,
+				TotalUsage:                totalUsage,
+				TotalCost:                 totalCost,
+				Steps:                     stepsRun,
+				PendingApproval:           pending,
 			}, nil
 		}
 	}
 
 	return TurnResult{
-		Content:      fullText.String(),
-		Status:       protocol.MessageStatusCompleted,
-		MemoryEvents: memoryEvents,
-		ToolTraces:   toolTraces,
-		Citations:    citations,
-		LoadedTools:  loadedTools,
-		TotalUsage:   totalUsage,
-		TotalCost:    totalCost,
-		Steps:        stepsRun,
+		Content:                   fullText.String(),
+		Status:                    protocol.MessageStatusCompleted,
+		MemoryEvents:              memoryEvents,
+		ToolTraces:                toolTraces,
+		Citations:                 citations,
+		LoadedTools:               loadedTools,
+		ToolOutputsClearedThrough: currentWatermark,
+		TotalUsage:                totalUsage,
+		TotalCost:                 totalCost,
+		Steps:                     stepsRun,
 	}, nil
 }
 

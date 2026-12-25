@@ -156,18 +156,19 @@ func (p *OverflowToolProvider) Execute(ctx context.Context, execCtx ExecutionCon
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
 		return ToolExecutionResult{Content: "invalid arguments: " + err.Error(), IsError: true}, err
 	}
-	slice, total, hasMore, err := p.mgr.ReadSlice(ctx, execCtx.UserID, args.RefID, args.Offset, args.Limit)
+	offset := max(0, args.Offset)
+	slice, total, hasMore, err := p.mgr.ReadSlice(ctx, execCtx.UserID, args.RefID, offset, args.Limit)
 	if err != nil {
 		return ToolExecutionResult{
 			Content: fmt.Sprintf("failed to read overflow %q: %v", args.RefID, err),
 			IsError: true,
 		}, err
 	}
-	nextOffset := args.Offset + utf8.RuneCountInString(slice)
-	header := fmt.Sprintf("[overflow ref_id=%s offset=%d..%d total_chars=%d has_more=%v]\n", args.RefID, args.Offset, nextOffset, total, hasMore)
+	nextOffset := offset + utf8.RuneCountInString(slice)
+	header := fmt.Sprintf("[overflow ref_id=%s offset=%d..%d total_chars=%d has_more=%v]\n", args.RefID, offset, nextOffset, total, hasMore)
 	return ToolExecutionResult{
 		Content:      header + slice,
-		Summary:      fmt.Sprintf("已读取分段输出（%d-%d / 共 %d 字符）", args.Offset, nextOffset, total),
+		Summary:      fmt.Sprintf("已读取分段输出（%d-%d / 共 %d 字符）", offset, nextOffset, total),
 		CapsuleMode:  CapsuleModeHidden,
 		RunningLabel: "正在读取完整工具输出…",
 		ActionLabel:  "读取了分段输出",

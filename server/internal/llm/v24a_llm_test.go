@@ -303,3 +303,32 @@ func TestDisableThinkingPayload_OpenAIAndGemini(t *testing.T) {
 	}
 	_ = time.Second
 }
+
+func TestP2_4_RunawayGuardThrottlesChecksAfter1024Bytes(t *testing.T) {
+	g := NewRunawayGuard()
+	// Stream 10 KB of normal non-repetitive text in tiny 8-byte deltas (1,280 Write calls).
+	const totalDeltas = 1280
+	for i := 0; i < totalDeltas; i++ {
+		delta := fmt.Sprintf("x%06d,", i) // 8 bytes each
+		if g.Write(delta) {
+			t.Fatalf("unexpected false positive at delta %d", i)
+		}
+	}
+	// With runawayCheckInterval = 1024 bytes, ~10 KB should trigger ~10 scans, NOT ~1,152 scans!
+	if g.checkCount == 0 || g.checkCount > 20 {
+		t.Fatalf("P2-4: expected RunawayGuard to throttle checks (~10 for 10KB), got checkCount=%d", g.checkCount)
+	}
+
+	// Verify genuine runaway repetition delivered in 8-byte deltas still aborts promptly.
+	gBad := NewRunawayGuard()
+	tripped := false
+	for i := 0; i < 300; i++ {
+		if gBad.Write("repeat12") {
+			tripped = true
+			break
+		}
+	}
+	if !tripped {
+		t.Fatalf("P2-4: expected throttled RunawayGuard to still detect real repetition")
+	}
+}

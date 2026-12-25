@@ -1029,7 +1029,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, releaseLock, publishEvent)
 			return
 		}
-		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, "", nil, nil, err, nil, releaseLock, publishEvent)
+		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, "", nil, nil, nil, err, nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -1079,12 +1079,21 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			LegacyEagerTools:   s.legacyEagerTools,
 			Metadata:           meta,
 		},
-		SystemPrefix:       asmOut.SystemPrefix,
-		Messages:           asmOut.Messages,
-		MaxSteps:           agent.DefaultMaxSteps,
-		RecallMeta:         asmOut.RecallMeta,
-		InitialLoadedTools: asmOut.LoadedTools,
-		OverflowManager:    s.overflowMgr,
+		SystemPrefix:            asmOut.SystemPrefix,
+		Messages:                asmOut.Messages,
+		MaxSteps:                agent.DefaultMaxSteps,
+		RecallMeta:              asmOut.RecallMeta,
+		InitialLoadedTools:      asmOut.LoadedTools,
+		OverflowManager:         s.overflowMgr,
+		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
+		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
+		FoldToolOutputs:         s.makeToolOutputFolder(),
+		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
+			if asmOut.SegmentID != "" && clearedThrough > 0 {
+				wt := clearedThrough
+				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, asmOut.SegmentID, nil, &wt)
+			}
+		},
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if asmOut.SegmentID != "" && len(loaded) > 0 {
 				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, asmOut.SegmentID, loaded, nil)
@@ -1105,6 +1114,13 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 
 	allMemEvents := append(preMemoryEvents, result.MemoryEvents...)
 	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, protocol.ToolApprovalSourceChat, deferredErrPayload, releaseLock, publishEvent)
+}
+
+func (s *Service) makeToolOutputFolder() func([]llm.ChatMessage, int, int64, []int64) ([]llm.ChatMessage, int, int64) {
+	return func(messages []llm.ChatMessage, hardBudgetTokens int, currentWatermark int64, messageSeqs []int64) ([]llm.ChatMessage, int, int64) {
+		res := chatctx.FoldOldToolOutputs(messages, hardBudgetTokens, currentWatermark, messageSeqs)
+		return res.Messages, res.FoldedCount, res.NewWatermarkID
+	}
 }
 
 func (s *Service) makeRunPublisher(bgCtx context.Context, rs *runState) func(protocol.SSEEventType, any) {
@@ -1194,7 +1210,7 @@ func (s *Service) finishTurnResult(
 		s.finalizeAwaitingApproval(bgCtx, rs, bot, userMsgID, assistantMsg, result, recallMeta, allMemEvents, topicSwitched, source, ttl, releaseLock, publishEvent)
 
 	case protocol.MessageStatusStopped:
-		if result.EmptyCanceled {
+		if result.EmptyCanceled && !hasReceiptToolTraces(result.ToolTraces) {
 			// Preserve assistant messages that own tool_approval audit records so ON DELETE CASCADE
 			// never wipes executed/canceled approval cards when a resumed turn is stopped at 0 chars.
 			appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{assistantMsg.ID})
@@ -1309,8 +1325,17 @@ func (s *Service) finishTurnResult(
 		if runErr == nil {
 			runErr = errors.New("chat execution failed")
 		}
-		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, runErr, deferredErrPayload, releaseLock, publishEvent)
+		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, runErr, deferredErrPayload, releaseLock, publishEvent)
 	}
+}
+
+func hasReceiptToolTraces(traces []protocol.ToolTraceDTO) bool {
+	for _, tr := range traces {
+		if tr.CapsuleMode == agent.CapsuleModeReceipt {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) finalizeEmptyCanceled(
@@ -1355,15 +1380,67 @@ func (s *Service) finalizeFailed(
 	partialContent string,
 	recallMeta *protocol.RecallMetaDTO,
 	memEvents []protocol.MemoryEventDTO,
+	toolTraces []protocol.ToolTraceDTO,
 	runErr error,
 	deferredErr *protocol.SSEErrorPayload,
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
+	// P1-6: When a turn fails before any visible body text is produced and owns neither
+	// tool_approvals nor receipt tool_traces, delete the empty streaming placeholder so no
+	// ghost "生成失败" bubble is persisted or resurrected on reload/re-sync.
+	isZeroBody := strings.TrimSpace(partialContent) == "" && !hasReceiptToolTraces(toolTraces)
+	if isZeroBody {
+		appMap, appErr := s.store.ListToolApprovalsByMessageIDs(ctx, bot.UserID, []string{assistantMsg.ID})
+		if appErr == nil && len(appMap[assistantMsg.ID]) == 0 {
+			_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
+			seq := s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpDelete, map[string]string{"id": assistantMsg.ID, "bot_id": bot.ID})
+
+			if releaseLock != nil {
+				releaseLock(protocol.MessageStatusFailed, true)
+			}
+
+			rs.mu.Lock()
+			hasErrorEvt := false
+			for _, ev := range rs.events {
+				if ev.envelope.Event == protocol.SSEEventError {
+					hasErrorEvt = true
+					break
+				}
+			}
+			rs.mu.Unlock()
+			if !hasErrorEvt {
+				payload := protocol.SSEErrorPayload{
+					Code:      protocol.ErrInternal,
+					Message:   runErr.Error(),
+					Retryable: true,
+				}
+				if deferredErr != nil {
+					payload = *deferredErr
+				}
+				publishEvent(protocol.SSEEventError, payload)
+			}
+			rs.markFinished(protocol.MessageStatusFailed, true)
+
+			_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+				Event:     protocol.UserEventRunFinished,
+				UserID:    bot.UserID,
+				ChangeSeq: seq,
+				Data: protocol.RunFinishedEventData{
+					BotID:  bot.ID,
+					RunID:  rs.runID,
+					Status: protocol.MessageStatusFailed,
+				},
+			})
+			return
+		}
+	}
+
 	assistantMsg.Content = partialContent
 	assistantMsg.Status = protocol.MessageStatusFailed
 	assistantMsg.RecallMeta = recallMeta
 	assistantMsg.MemoryEvents = memEvents
+	assistantMsg.ToolTraces = toolTraces
 	assistantMsg.UpdatedAt = s.now()
 	if updated, err := s.store.UpdateMessage(ctx, assistantMsg); err == nil {
 		assistantMsg = updated

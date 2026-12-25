@@ -114,10 +114,10 @@ func (p *ToolSearchProvider) Execute(ctx context.Context, execCtx ExecutionConte
 		}, nil
 	}
 
-	// Build cache key scoped by catalog snapshot hash + user/bot scope + normalized query.
+	// Build cache key scoped by catalog snapshot hash + user/bot scope + normalized query + limit.
 	normQuery := normalizeSearchQuery(query)
 	scopeHash := shortHash(execCtx.UserID + "|" + execCtx.BotID)
-	cacheKey := fmt.Sprintf("%s%s:%s:%s", toolSearchKeyPrefix, catalog.Hash(), scopeHash, shortHash(normQuery))
+	cacheKey := fmt.Sprintf("%s%s:%s:%s:%d", toolSearchKeyPrefix, catalog.Hash(), scopeHash, shortHash(normQuery), limit)
 
 	var matchedIDs []string
 	cacheHit := false
@@ -199,7 +199,7 @@ func (p *ToolSearchProvider) resolveAuxModel(ctx context.Context, current store.
 			if rec, ok, err := p.store.GetSetting(ctx, key); err == nil && ok {
 				var id string
 				if json.Unmarshal(rec.ValueJSON, &id) == nil && strings.TrimSpace(id) != "" {
-					if m, mErr := p.store.GetModelByID(ctx, strings.TrimSpace(id)); mErr == nil && m.IsEnabled {
+					if m, mErr := p.store.GetModelByID(ctx, strings.TrimSpace(id)); mErr == nil && m.Provider.IsChatProvider() {
 						return m
 					}
 				}

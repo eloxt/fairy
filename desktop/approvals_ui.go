@@ -362,7 +362,7 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highlighte
 		switch ap.Status {
 		case protocol.ToolApprovalPending:
 			rememberForTurn := ui.NewSignal(false)
-			canRemember := ap.AllowRememberForTurn && !isDestructive && ap.ToolName != "shell_exec"
+			canRemember := ap.AllowRememberForTurn && !isDestructive && ap.Source != protocol.ToolApprovalSourceScheduled && ap.ToolName != "shell_exec"
 			actionDisabled := func() bool {
 				return sh.App.OfflineMode.Get() || sh.App.ApprovalBusyIDs.Get()[ap.ID]
 			}

@@ -1282,7 +1282,8 @@ func TestRound1_PM5_GlobalEmbeddingConfigAndBilling(t *testing.T) {
 func TestV42_RegenerateRouteReturns404AndRetryBroadcastsSuperseded(t *testing.T) {
 	fp := llm.NewFakeProvider(
 		llm.FakeStreamStep{
-			Err: errors.New("upstream 502"),
+			Chunks: []string{"Partial output before upstream failure"},
+			Err:    errors.New("upstream 502"),
 		},
 		llm.FakeStreamStep{
 			Chunks: []string{"Recovered on retry!"},

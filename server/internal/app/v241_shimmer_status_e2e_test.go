@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -474,14 +473,16 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 	}
 	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages?limit=10", token, nil)
 	msgs = decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
+	foundUser4 := false
 	for _, m := range msgs {
 		if m.ID == send4.AssistantMessage.ID {
-			if m.Content != "" || m.Status != protocol.MessageStatusFailed {
-				t.Fatalf("expected failed message with empty clean content (no <fairy_status> residue), got status=%s content=%q", m.Status, m.Content)
-			}
-			if m.CreatedAt.IsZero() || time.Since(m.CreatedAt) > time.Minute {
-				t.Fatalf("expected valid CreatedAt timestamp, got %v", m.CreatedAt)
-			}
+			t.Fatalf("P1-6: expected 0-body failed assistant placeholder %s to be deleted on reload, got status=%s content=%q", m.ID, m.Status, m.Content)
 		}
+		if m.ID == send4.UserMessage.ID {
+			foundUser4 = true
+		}
+	}
+	if !foundUser4 {
+		t.Fatalf("expected turn 4 user message %s preserved for retry", send4.UserMessage.ID)
 	}
 }

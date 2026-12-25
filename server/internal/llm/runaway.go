@@ -13,9 +13,11 @@ const (
 type RunawayGuard struct {
 	buf          []byte
 	sinceCheck   int
+	checkedOnce  bool
 	detected     bool
 	detectedP    int
 	totalWritten int
+	checkCount   int
 }
 
 func NewRunawayGuard() *RunawayGuard {
@@ -27,9 +29,11 @@ func NewRunawayGuard() *RunawayGuard {
 func (g *RunawayGuard) Reset() {
 	g.buf = g.buf[:0]
 	g.sinceCheck = 0
+	g.checkedOnce = false
 	g.detected = false
 	g.detectedP = 0
 	g.totalWritten = 0
+	g.checkCount = 0
 }
 
 // Write appends delta bytes to the 16 KiB sliding window and returns true if a runaway loop is detected.
@@ -57,10 +61,16 @@ func (g *RunawayGuard) Write(delta string) bool {
 	if len(g.buf) < runawayMinCoverBytes {
 		return false
 	}
-	if g.sinceCheck < runawayCheckInterval && len(g.buf) < runawayMinCoverBytes*2 {
+	if g.checkedOnce {
+		if g.sinceCheck < runawayCheckInterval {
+			return false
+		}
+	} else if g.sinceCheck < runawayCheckInterval && len(g.buf) < runawayMinCoverBytes*2 {
 		return false
 	}
+	g.checkedOnce = true
 	g.sinceCheck = 0
+	g.checkCount++
 
 	if p := detectTrailingPeriod(g.buf); p > 0 {
 		g.detected = true

@@ -298,15 +298,24 @@ func coerceObjectValues(obj map[string]any, props map[string]any) bool {
 				changed = true
 			}
 		case "array":
-			if s, ok := val.(string); ok {
-				trimmed := strings.TrimSpace(s)
+			switch v := val.(type) {
+			case []any:
+				// already an array
+			case string:
+				trimmed := strings.TrimSpace(v)
 				if strings.HasPrefix(trimmed, "[") {
 					var arr []any
 					if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
 						obj[k] = arr
 						changed = true
+						continue
 					}
 				}
+				obj[k] = []any{v}
+				changed = true
+			case float64, int, int64, bool:
+				obj[k] = []any{v}
+				changed = true
 			}
 		case "object":
 			if s, ok := val.(string); ok {
