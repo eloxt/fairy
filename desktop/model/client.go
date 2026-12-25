@@ -1315,6 +1315,24 @@ func (c *Client) AdminUpdateSettings(ctx context.Context, req protocol.UpdateSys
 	return out, err
 }
 
+func (c *Client) AdminGetWebSearchConfig(ctx context.Context) (protocol.WebSearchConfigDTO, error) {
+	var out protocol.WebSearchConfigDTO
+	err := c.doJSON(ctx, http.MethodGet, "/v1/admin/settings/web-search", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminUpdateWebSearchConfig(ctx context.Context, req protocol.UpdateWebSearchConfigRequest) (protocol.WebSearchConfigDTO, error) {
+	var out protocol.WebSearchConfigDTO
+	err := c.doJSON(ctx, http.MethodPut, "/v1/admin/settings/web-search", req, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminTestWebSearch(ctx context.Context, req protocol.TestWebSearchRequest) (protocol.TestWebSearchResponse, error) {
+	var out protocol.TestWebSearchResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/settings/web-search/test", req, true, &out)
+	return out, err
+}
+
 func (c *Client) AdminGetUsage(ctx context.Context, from, to *time.Time) (protocol.AdminUsageResponse, error) {
 	q := url.Values{}
 	if from != nil {

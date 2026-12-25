@@ -77,6 +77,31 @@ func isLocalHTTPServer(serverBaseURL string) bool {
 	return strings.EqualFold(u.Scheme, "http") && isLoopbackHost(u.Hostname())
 }
 
+// ValidateExternalCitationURL enforces a strict http/https external URL boundary before
+// invoking OS shell open on web_search citation pills (rejecting javascript:, file:, data:, userinfo).
+func ValidateExternalCitationURL(rawURL string) error {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return errors.New("链接地址为空")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("无效的网页链接: %w", err)
+	}
+	if u.User != nil {
+		return errors.New("链接包含非法用户信息")
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return errors.New("链接缺少有效域名")
+	}
+	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+	case "https", "http":
+		return nil
+	default:
+		return fmt.Errorf("仅支持打开 http/https 网页链接")
+	}
+}
+
 // --- V2.2 Client Methods: Admin Connections ---
 
 func (c *Client) AdminListOAuthApps(ctx context.Context) ([]protocol.AdminOAuthAppDTO, error) {
@@ -285,9 +310,17 @@ func parseApprovalConflictError(err error) error {
 }
 
 func (c *Client) ApproveToolApproval(ctx context.Context, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	return c.ApproveToolApprovalWithScope(ctx, approvalID, "")
+}
+
+func (c *Client) ApproveToolApprovalWithScope(ctx context.Context, approvalID, rememberScope string) (protocol.ApprovalDecisionResponse, error) {
 	var resp protocol.ApprovalDecisionResponse
 	path := "/v1/approvals/" + url.PathEscape(approvalID) + "/approve"
-	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
+	var body any
+	if scope := strings.TrimSpace(rememberScope); scope != "" {
+		body = protocol.ApproveToolApprovalRequest{RememberForTurnScope: scope}
+	}
+	if err := c.doJSON(ctx, http.MethodPost, path, body, true, &resp); err != nil {
 		return protocol.ApprovalDecisionResponse{}, parseApprovalConflictError(err)
 	}
 	return resp, nil
@@ -747,10 +780,15 @@ func copyBoolMap(m map[string]bool) map[string]bool {
 	return out
 }
 
-// ApproveToolApproval approves a pending write-tool card with strict client-side concurrency
-// deduplication, optimistic executing state, 409 state sync, and non-blocking resume handling
-// (never interrupting any active stream on a newer message).
+// ApproveToolApproval approves a pending write-tool card without turn-scoped auto-remember.
 func (s *AppState) ApproveToolApproval(ctx context.Context, approval protocol.ToolApprovalDTO) (protocol.ApprovalDecisionResponse, error) {
+	return s.ApproveToolApprovalWithRemember(ctx, approval, false)
+}
+
+// ApproveToolApprovalWithRemember approves a pending write-tool card with strict client-side concurrency
+// deduplication, optimistic executing state, optional L2-only remember_for_turn submission, 409 state sync,
+// and non-blocking resume handling (never interrupting any active stream on a newer message).
+func (s *AppState) ApproveToolApprovalWithRemember(ctx context.Context, approval protocol.ToolApprovalDTO, rememberForTurn bool) (protocol.ApprovalDecisionResponse, error) {
 	if approval.ID == "" {
 		return protocol.ApprovalDecisionResponse{}, errors.New("缺少确认卡片 ID")
 	}
@@ -768,7 +806,11 @@ func (s *AppState) ApproveToolApproval(ctx context.Context, approval protocol.To
 	optimistic.Status = protocol.ToolApprovalExecuting
 	s.UpsertApprovalLocal(approval.BotID, approval.MessageID, optimistic)
 
-	resp, err := s.Client.ApproveToolApproval(ctx, approval.ID)
+	scope := protocol.RememberForTurnScopeNone
+	if rememberForTurn && approval.AllowRememberForTurn && approval.RiskLevel != protocol.ToolApprovalRiskDestructive {
+		scope = protocol.RememberForTurnScopeSameTool
+	}
+	resp, err := s.Client.ApproveToolApprovalWithScope(ctx, approval.ID, scope)
 	if !s.isConnGenCurrent(uid, gen) {
 		return resp, err
 	}

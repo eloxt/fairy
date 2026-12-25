@@ -1,0 +1,784 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func assertV24AZeroReactiveDiag(t *testing.T, tt *ui.Tester, name string) {
+	t.Helper()
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("%s: unexpected OwnedWrites: %v", name, ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("%s: unexpected Untracked reads: %v", name, ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("%s: unexpected StaticEffects: %v", name, se)
+	}
+}
+
+func TestHeadlessV24A_DelayedBubbleAndNativeKageShimmerMainAndStandalone(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{
+		ID:          "bot-1",
+		UserID:      "u1",
+		Name:        "Fairy",
+		AvatarIcon:  "spark",
+		AvatarColor: "emerald",
+		IsDefault:   true,
+	}})
+	sh.App.SetSelectedBotID("bot-1")
+
+	stepStatus := make(chan struct{})
+	stepFirstVisible := make(chan struct{})
+	stepPostBodyStatus := make(chan struct{})
+	stepDone := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-shimmer/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			writeSSE := func(ev protocol.SSEEventType, payload any) {
+				b, _ := json.Marshal(protocol.SSEEnvelope{Event: ev, Data: payload})
+				fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev, string(b))
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+			waitStep := func(ch <-chan struct{}) bool {
+				select {
+				case <-ch:
+					return true
+				case <-r.Context().Done():
+					return false
+				}
+			}
+			if !waitStep(stepStatus) {
+				return
+			}
+			writeSSE(protocol.SSEEventStatus, protocol.SSEStatusPayload{Text: "正在联网搜索资料…"})
+			if !waitStep(stepFirstVisible) {
+				return
+			}
+			writeSSE(protocol.SSEEventDelta, protocol.SSEDeltaPayload{Text: "已为你找到最新进展。"})
+			if !waitStep(stepPostBodyStatus) {
+				return
+			}
+			writeSSE(protocol.SSEEventStatus, protocol.SSEStatusPayload{Text: "正在整理来源…"})
+			if !waitStep(stepDone) {
+				return
+			}
+			finalMsg := protocol.MessageDTO{
+				ID:        "a-1",
+				BotID:     "bot-1",
+				Seq:       2,
+				Role:      protocol.MessageRoleAssistant,
+				Content:   "已为你找到最新进展。",
+				Status:    protocol.MessageStatusCompleted,
+				CreatedAt: now.Add(time.Second),
+				ToolTraces: []protocol.ToolTraceDTO{
+					{CallID: "tr-read-1", ToolName: "web_search", Summary: "联网搜索", Succeeded: true, CapsuleMode: "hidden"},
+				},
+			}
+			writeSSE(protocol.SSEEventDone, protocol.SSEDonePayload{Message: finalMsg})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer func() {
+		sh.App.Shutdown()
+		srv.Close()
+	}()
+	sh.App.Client = model.NewClient(srv.URL, "dev-shimmer", sh.App.Secrets, nil)
+	_ = sh.App.Client.SetTokens("tok-shimmer", time.Now().Add(time.Hour), "ref-shimmer")
+
+	msgs := []protocol.MessageDTO{
+		{ID: "u-1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "帮我查一下今天的新闻", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "a-1", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "", Status: protocol.MessageStatusStreaming, CreatedAt: now.Add(50 * time.Millisecond)},
+	}
+	sh.App.Messages.Set(msgs)
+	sh.App.BotState("bot-1").Messages.Set(msgs)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	sh.App.AttachRunStream("bot-1", "run-shimmer", "u-1", "a-1")
+	tt.Advance(50 * time.Millisecond)
+
+	// 1. Pre-body TTFT: optimistic "正在思考…" Shimmer is shown, NO empty assistant bubble!
+	if !tt.HasText(model.DefaultThinkingStatus) {
+		t.Fatalf("expected optimistic Shimmer %q before first token, texts=%v", model.DefaultThinkingStatus, tt.Texts())
+	}
+	if _, hasBubble := tt.AccessNamed("助手消息气泡"); hasBubble {
+		t.Fatalf("expected NO empty assistant bubble before first visible body character")
+	}
+
+	// Verify ReduceMotion static path + Dark theme path render cleanly while Shimmer is visible
+	tt.SetReduceMotion(true)
+	tt.Advance(40 * time.Millisecond)
+	tt.SetDark(true)
+	tt.Advance(40 * time.Millisecond)
+	tt.SetDark(false)
+	tt.SetReduceMotion(false)
+	tt.Advance(40 * time.Millisecond)
+
+	// 2. SSE status event updates Shimmer in place, still NO empty bubble
+	close(stepStatus)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(35 * time.Millisecond)
+		if tt.HasText("正在联网搜索资料…") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tt.HasText("正在联网搜索资料…") {
+		t.Fatalf("expected live Shimmer update to 正在联网搜索资料…, texts=%v", tt.Texts())
+	}
+	if _, hasBubble := tt.AccessNamed("助手消息气泡"); hasBubble {
+		t.Fatalf("expected still NO empty assistant bubble on status-only SSE")
+	}
+
+	// Verify Standalone Single-Bot window shares identical Shimmer & delayed bubble behavior
+	soloInspOpen := ui.NewSignal(false)
+	soloInspTab := ui.NewSignal(InspectorTabMemory)
+	soloSearchOpen := ui.NewSignal(false)
+	ttSolo := ui.NewTester(func() {
+		renderStandaloneBotView(sh, "bot-1", soloInspOpen, soloInspTab, soloSearchOpen, nil)
+	}, 820, 900)
+	ttSolo.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	ttSolo.Advance(60 * time.Millisecond)
+	if !ttSolo.HasText("正在联网搜索资料…") {
+		t.Fatalf("expected standalone window to render live Bot Shimmer status, texts=%v", ttSolo.Texts())
+	}
+	if _, hasBubble := ttSolo.AccessNamed("助手消息气泡"); hasBubble {
+		t.Fatalf("standalone window must NOT show empty assistant bubble before first visible char")
+	}
+	assertV24AZeroReactiveDiag(t, ttSolo, "StandaloneWindowShimmer")
+
+	// 3. First visible body text reveals assistant bubble and clears Shimmer
+	close(stepFirstVisible)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(35 * time.Millisecond)
+		if tt.HasText("已为你找到最新进展。") && !tt.HasText("正在联网搜索资料…") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tt.HasText("已为你找到最新进展。") {
+		t.Fatalf("expected assistant body rendered after first visible char, texts=%v", tt.Texts())
+	}
+	if _, hasBubble := tt.AccessNamed("助手消息气泡"); !hasBubble {
+		t.Fatalf("expected assistant bubble to appear on first visible char")
+	}
+	if tt.HasText("正在联网搜索资料…") {
+		t.Fatalf("expected Shimmer hidden immediately on first visible char")
+	}
+
+	// 4. Post-body status renders Shimmer beneath existing bubble
+	close(stepPostBodyStatus)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(35 * time.Millisecond)
+		if tt.HasText("正在整理来源…") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tt.HasText("正在整理来源…") || !tt.HasText("已为你找到最新进展。") {
+		t.Fatalf("expected post-body Shimmer alongside existing bubble, texts=%v", tt.Texts())
+	}
+
+	// 5. Done removes Shimmer completely; read-only tool trace renders ZERO capsule
+	close(stepDone)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(40 * time.Millisecond)
+		if sh.App.ActiveRunForBot("bot-1") == nil && !tt.HasText("正在整理来源…") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if tt.HasText("正在整理来源…") || tt.HasText("联网搜索") || tt.HasText("web_search") {
+		t.Fatalf("expected Shimmer and read-only tool trace completely gone on done, texts=%v", tt.Texts())
+	}
+
+	assertV24AZeroReactiveDiag(t, tt, "MainWindowShimmerLifecycle")
+}
+
+func TestHeadlessV24A_ZeroCharErrorRemovesShimmerAndShowsRetry(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-1")
+
+	releaseErr := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-err0/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			select {
+			case <-releaseErr:
+			case <-r.Context().Done():
+				return
+			}
+			b, _ := json.Marshal(protocol.SSEEnvelope{
+				Event: protocol.SSEEventError,
+				Data:  protocol.SSEErrorPayload{Code: protocol.ErrorCode("LLM_UPSTREAM"), Message: "upstream down"},
+			})
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", protocol.SSEEventError, string(b))
+			if fl != nil {
+				fl.Flush()
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer func() {
+		sh.App.Shutdown()
+		srv.Close()
+	}()
+	sh.App.Client = model.NewClient(srv.URL, "dev-err0", sh.App.Secrets, nil)
+	_ = sh.App.Client.SetTokens("tok-err0", time.Now().Add(time.Hour), "ref-err0")
+
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{ID: "u-err", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "请回答我", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "a-err", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "", Status: protocol.MessageStatusStreaming, CreatedAt: now.Add(time.Second)},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+
+	sh.App.AttachRunStream("bot-1", "run-err0", "u-err", "a-err")
+	tt.Advance(50 * time.Millisecond)
+	if !tt.HasText(model.DefaultThinkingStatus) {
+		t.Fatalf("expected Shimmer visible before error")
+	}
+
+	close(releaseErr)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(40 * time.Millisecond)
+		if sh.App.ActiveRunForBot("bot-1") == nil && tt.HasText("重试") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if tt.HasText(model.DefaultThinkingStatus) {
+		t.Fatalf("expected Shimmer removed after 0-char error")
+	}
+	if _, hasBubble := tt.AccessNamed("助手消息气泡"); hasBubble {
+		t.Fatalf("expected NO empty assistant bubble after 0-char error")
+	}
+	if !tt.HasText("重试") {
+		t.Fatalf("expected always-visible 重试 button on failed user message, texts=%v", tt.Texts())
+	}
+
+	assertV24AZeroReactiveDiag(t, tt, "ZeroCharErrorRemovesShimmer")
+}
+
+func TestHeadlessV24A_TimeDividersAndOuterSideActions(t *testing.T) {
+	// Unit-check natural 24h Chinese local time formatting across all 4 ranges
+	loc := time.FixedZone("CST", 8*3600)
+	ref := time.Date(2026, 12, 25, 14, 30, 0, 0, loc)
+	if got := formatTimeSeparatorAt(time.Date(2026, 12, 25, 11, 41, 0, 0, loc), ref); got != "今天 11:41" {
+		t.Fatalf("today separator = %q, want 今天 11:41", got)
+	}
+	if got := formatTimeSeparatorAt(time.Date(2026, 12, 24, 18, 52, 0, 0, loc), ref); got != "昨天 18:52" {
+		t.Fatalf("yesterday separator = %q, want 昨天 18:52", got)
+	}
+	if got := formatTimeSeparatorAt(time.Date(2026, 12, 23, 18, 52, 0, 0, loc), ref); got != "12月23日 18:52" {
+		t.Fatalf("same-year separator = %q, want 12月23日 18:52", got)
+	}
+	if got := formatTimeSeparatorAt(time.Date(2025, 12, 23, 18, 52, 0, 0, loc), ref); got != "2025年12月23日 18:52" {
+		t.Fatalf("cross-year separator = %q, want 2025年12月23日 18:52", got)
+	}
+	if got := formatHoverMinuteTimeAt(time.Date(2026, 12, 25, 11, 42, 0, 0, loc), ref); got != "11:42" {
+		t.Fatalf("today hover time = %q, want 11:42", got)
+	}
+
+	// Render timeline with 3 messages: yesterday, today T0, today T0+2m (no divider), today T0+10m (divider)
+	sh := newTestShell(t)
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-1")
+
+	nowLocal := time.Now().In(time.Local)
+	tYesterday := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day()-1, 18, 5, 0, 0, time.Local).UTC()
+	tBase := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 9, 0, 0, 0, time.Local).UTC()
+	tPlus2m := tBase.Add(2 * time.Minute)
+	tPlus10m := tBase.Add(10 * time.Minute)
+
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{ID: "m1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "昨天的消息", Status: protocol.MessageStatusCompleted, CreatedAt: tYesterday},
+		{ID: "m2", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "今天九点回复", Status: protocol.MessageStatusCompleted, CreatedAt: tBase},
+		{ID: "m3", BotID: "bot-1", Seq: 3, Role: protocol.MessageRoleUser, Content: "两分钟后追问", Status: protocol.MessageStatusCompleted, CreatedAt: tPlus2m},
+		{ID: "m4", BotID: "bot-1", Seq: 4, Role: protocol.MessageRoleAssistant, Content: "十分钟后的总结", Status: protocol.MessageStatusCompleted, CreatedAt: tPlus10m},
+	})
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
+	tt.Advance(100 * time.Millisecond)
+
+	// Centered dividers appear for m1 (first), m2 (cross-day), m4 (>=5m), NOT for m3 (2m gap)
+	if !tt.HasText("昨天 18:05") {
+		t.Fatalf("expected yesterday divider 昨天 18:05, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("今天 09:00") {
+		t.Fatalf("expected cross-day divider 今天 09:00, texts=%v", tt.Texts())
+	}
+	if tt.HasText("今天 09:02") {
+		t.Fatalf("expected NO centered divider for 2-minute interval (<5m), texts=%v", tt.Texts())
+	}
+	if !tt.HasText("今天 09:10") {
+		t.Fatalf("expected >=5m divider 今天 09:10, texts=%v", tt.Texts())
+	}
+
+	// Outer bottom-edge side actions: both 引用 and 复制 exist across user & assistant rows
+	var quoteBtns, copyBtns []ui.AccessInfo
+	for _, ai := range tt.AccessAll() {
+		if ai.Name == "引用" && ai.Bounds.W > 0 && ai.Bounds.H > 0 {
+			quoteBtns = append(quoteBtns, ai)
+		}
+		if ai.Name == "复制" && ai.Bounds.W > 0 && ai.Bounds.H > 0 {
+			copyBtns = append(copyBtns, ai)
+		}
+	}
+	if len(quoteBtns) < 4 || len(copyBtns) < 4 {
+		t.Fatalf("expected 引用 & 复制 side buttons on all 4 messages, got quote=%d copy=%d", len(quoteBtns), len(copyBtns))
+	}
+	// Click 引用 on m2 (assistant) -> populates QuoteTarget
+	tt.ClickAt(ui.Point{X: quoteBtns[1].Bounds.X + quoteBtns[1].Bounds.W/2, Y: quoteBtns[1].Bounds.Y + quoteBtns[1].Bounds.H/2})
+	tt.Frame()
+	if qt := sh.App.QuoteTarget.Peek(); qt == nil || qt.ID != "m2" {
+		t.Fatalf("expected QuoteTarget set to m2 after clicking 引用, got %+v", qt)
+	}
+
+	assertV24AZeroReactiveDiag(t, tt, "TimeDividersAndOuterSideActions")
+}
+
+func TestHeadlessV24A_WebSearchCitationsInlineAndBottomBar(t *testing.T) {
+	// Unit-check linkifyInlineCitations safety (skips fenced code, inline code, existing links)
+	cits := []protocol.CitationDTO{
+		{Index: 1, Title: "Go 1.25 Release Notes", URL: "https://go.dev/doc/go1.25", Domain: "go.dev", PublishedAt: "2026-08-01"},
+		{Index: 2, Title: "Unsafe Link", URL: "javascript:alert(1)", Domain: "evil.test"},
+	}
+	src := "根据官方公告[1]，代码 `[1]` 与 [已有链接](https://a.test) 不应改写：\n```\n[1]\n```\n详情见[2]。"
+	linked := linkifyInlineCitations(src, cits)
+	if !strings.Contains(linked, `[\[1\]](citation:1)`) || !strings.Contains(linked, `[\[2\]](citation:2)`) {
+		t.Fatalf("expected [1] and [2] linkified, got %q", linked)
+	}
+	if !strings.Contains(linked, "`[1]`") || !strings.Contains(linked, "```\n[1]\n```") {
+		t.Fatalf("expected code spans/blocks untouched, got %q", linked)
+	}
+
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-1")
+
+	var openedURLs []string
+	sh.OpenExternalURL = func(raw string) error {
+		openedURLs = append(openedURLs, raw)
+		return nil
+	}
+	var toastTitles []string
+	sh.App.OnToast = func(title, body, kind string) {
+		toastTitles = append(toastTitles, title)
+	}
+
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{
+			ID:        "a-cit",
+			BotID:     "bot-1",
+			Seq:       1,
+			Role:      protocol.MessageRoleAssistant,
+			Content:   "最新版本已发布[1]，更多对比见[2]。",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: now,
+			Citations: cits,
+		},
+	})
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
+	tt.Advance(100 * time.Millisecond)
+
+	if !tt.HasText("[1] go.dev") || !tt.HasText("[2] evil.test") {
+		t.Fatalf("expected bottom citation pills [1] go.dev and [2] evil.test, texts=%v", tt.Texts())
+	}
+
+	// Click valid citation pill -> opens via sh.OpenExternalURL
+	if err := tt.Click("[1] go.dev"); err != nil {
+		t.Fatalf("click [1] go.dev: %v", err)
+	}
+	if len(openedURLs) != 1 || openedURLs[0] != "https://go.dev/doc/go1.25" {
+		t.Fatalf("expected https citation opened, got %v", openedURLs)
+	}
+
+	// Click unsafe javascript: citation pill -> blocked by ValidateExternalCitationURL + warning toast
+	if err := tt.Click("[2] evil.test"); err != nil {
+		t.Fatalf("click [2] evil.test: %v", err)
+	}
+	if len(openedURLs) != 1 {
+		t.Fatalf("unsafe javascript: citation MUST NOT open externally, opened=%v", openedURLs)
+	}
+	if len(toastTitles) == 0 || toastTitles[len(toastTitles)-1] != "无法打开链接" {
+		t.Fatalf("expected warning toast for unsafe citation URL, got %v", toastTitles)
+	}
+
+	assertV24AZeroReactiveDiag(t, tt, "WebSearchCitations")
+}
+
+func TestHeadlessV24A_ApprovalsRememberForTurnVerbalEditAndWriteReceipts(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-1")
+
+	var mu sync.Mutex
+	var gotApproveScope string
+	var approveCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/approvals/ap-l2/approve" {
+			var req protocol.ApproveToolApprovalRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			gotApproveScope = req.RememberForTurnScope
+			mu.Unlock()
+			approveCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ApprovalDecisionResponse{
+				Approval: protocol.ToolApprovalDTO{
+					ID:                   "ap-l2",
+					BotID:                "bot-1",
+					MessageID:            "m-ap",
+					ToolName:             "calendar_create_event",
+					HumanTitle:          "创建团队例会",
+					RiskLevel:            protocol.ToolApprovalRiskWrite,
+					Status:               protocol.ToolApprovalSucceeded,
+					ResultSummary:        "已创建团队例会",
+				},
+			}))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	sh.App.Client = model.NewClient(srv.URL, "dev-ap-ui", sh.App.Secrets, nil)
+	_ = sh.App.Client.SetTokens("tok-ap-ui", time.Now().Add(time.Hour), "ref-ap-ui")
+
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{
+			ID:        "m-ap",
+			BotID:     "bot-1",
+			Seq:       1,
+			Role:      protocol.MessageRoleAssistant,
+			Content:   "我为你准备了以下操作，请确认：",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: now,
+			ToolTraces: []protocol.ToolTraceDTO{
+				{
+					CallID:      "tr-hidden",
+					ToolName:    "web_search",
+					Summary:     "不应显示的只读查询",
+					Succeeded:   true,
+					CapsuleMode: "hidden",
+				},
+				{
+					CallID:       "tr-receipt",
+					ToolName:     "file_edit",
+					Summary:      "已更新 config.yaml",
+					Succeeded:    true,
+					CapsuleMode:  "receipt",
+					LinesAdded:   4,
+					LinesRemoved: 1,
+					DiffPreview:  "-port: 8080\n+port: 9090",
+				},
+			},
+			Approvals: []protocol.ToolApprovalDTO{
+				{
+					ID:                   "ap-l2",
+					BotID:                "bot-1",
+					MessageID:            "m-ap",
+					ToolName:             "calendar_create_event",
+					HumanTitle:          "创建团队例会",
+					RiskLevel:            protocol.ToolApprovalRiskWrite,
+					AllowRememberForTurn: true,
+					Status:               protocol.ToolApprovalPending,
+					CreatedAt:            now,
+					ExpiresAt:            now.Add(10 * time.Minute),
+				},
+				{
+					ID:                   "ap-l3",
+					BotID:                "bot-1",
+					MessageID:            "m-ap",
+					ToolName:             "shell_exec",
+					HumanTitle:          "删除旧构建目录",
+					RiskLevel:            protocol.ToolApprovalRiskDestructive,
+					AllowRememberForTurn: false,
+					Status:               protocol.ToolApprovalPending,
+					CreatedAt:            now,
+					ExpiresAt:            now.Add(10 * time.Minute),
+				},
+				{
+					ID:           "ap-superseded",
+					BotID:        "bot-1",
+					MessageID:    "m-ap",
+					ToolName:     "gmail_send_message",
+					HumanTitle:  "发送旧版周报",
+					RiskLevel:    protocol.ToolApprovalRiskWrite,
+					Status:       protocol.ToolApprovalCanceled,
+					CancelReason: "superseded_by_verbal_edit",
+					CreatedAt:    now,
+					ExpiresAt:    now.Add(10 * time.Minute),
+				},
+			},
+		},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 1200)
+	tt.Advance(100 * time.Millisecond)
+
+	// 1. Read-only trace MUST NOT render; Write receipt renders compact row & expands Diff on click
+	if tt.HasText("不应显示的只读查询") {
+		t.Fatalf("read-only hidden trace MUST NOT render in timeline")
+	}
+	if !tt.HasText("已更新 config.yaml") || !tt.HasText("+4 / -1 行") {
+		t.Fatalf("expected compact write receipt row, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("查看详情"); err != nil {
+		t.Fatalf("click write receipt to expand: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("+port: 9090") {
+		t.Fatalf("expected expanded diff preview after clicking write receipt, texts=%v", tt.Texts())
+	}
+
+	// 2. Superseded-by-verbal-edit canceled card renders dedicated V2.4-A status copy
+	if !tt.HasText("已取消 · 已按新要求重新发起") {
+		t.Fatalf("expected verbal-edit superseded label, texts=%v", tt.Texts())
+	}
+
+	// 3. Composer placeholder gently hints verbal approval/cancel/edit and stays unlocked
+	foundVerbalComposer := false
+	for _, ai := range tt.AccessAll() {
+		if ai.Focusable && !ai.Disabled && strings.Contains(ai.Name, "可直接回复确认、取消或修改要求") {
+			foundVerbalComposer = true
+			break
+		}
+	}
+	if !foundVerbalComposer {
+		t.Fatalf("expected unlocked composer with verbal approval hint placeholder")
+	}
+
+	// 4. Exactly ONE "本轮同类不再询问" checkbox (shown on L2, forbidden on L3 destructive)
+	var remCheckboxes []ui.AccessInfo
+	for _, ai := range tt.AccessAll() {
+		if strings.Contains(ai.Name, "本轮同类不再询问") {
+			remCheckboxes = append(remCheckboxes, ai)
+		}
+	}
+	if len(remCheckboxes) != 1 {
+		t.Fatalf("expected exactly 1 本轮同类不再询问 checkbox (L2 only, never L3), got %d", len(remCheckboxes))
+	}
+	// Toggle checkbox ON and click "允许" on L2 card
+	if err := tt.Click("本轮同类不再询问"); err != nil {
+		t.Fatalf("click 本轮同类不再询问: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("允许"); err != nil {
+		t.Fatalf("click 允许: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(30 * time.Millisecond)
+		if approveCalls.Load() == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	scope := gotApproveScope
+	mu.Unlock()
+	if approveCalls.Load() != 1 || scope != "same_tool" {
+		t.Fatalf("expected approve with remember_for_turn_scope=same_tool, calls=%d scope=%q", approveCalls.Load(), scope)
+	}
+
+	assertV24AZeroReactiveDiag(t, tt, "ApprovalsRememberAndReceipts")
+}
+
+func TestHeadlessV24A_AdminWebSearchConfigFourProvidersAndTestSearch(t *testing.T) {
+	sh := newTestShell(t)
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "admin-1", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabSystem)
+	sh.App.AdminWebSearchConfig.Set(&protocol.WebSearchConfigDTO{
+		Enabled:        false,
+		Provider:       protocol.WebSearchProviderTavily,
+		HasAPIKey:      true,
+		APIKeyMasked:   "tvly-****99",
+		TimeoutSeconds: 12,
+	})
+
+	var mu sync.Mutex
+	var savedReq *protocol.UpdateWebSearchConfigRequest
+	var testedReq *protocol.TestWebSearchRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/settings/web-search":
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.WebSearchConfigDTO{
+				Enabled:        false,
+				Provider:       protocol.WebSearchProviderTavily,
+				HasAPIKey:      true,
+				APIKeyMasked:   "tvly-****99",
+				TimeoutSeconds: 12,
+			}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/settings/web-search/test":
+			var req protocol.TestWebSearchRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			testedReq = &req
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.TestWebSearchResponse{
+				OK:        true,
+				Provider:  string(req.Provider),
+				LatencyMs: 142,
+				Count:     3,
+			}))
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/settings/web-search":
+			var req protocol.UpdateWebSearchConfigRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			savedReq = &req
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.WebSearchConfigDTO{
+				Enabled:        req.Enabled,
+				Provider:       req.Provider,
+				BaseURL:        req.BaseURL,
+				HasAPIKey:      !req.ClearAPIKey,
+				APIKeyMasked:   "tvly-****99",
+				TimeoutSeconds: req.TimeoutSeconds,
+			}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	sh.App.Client = model.NewClient(srv.URL, "dev-admin-ws", sh.App.Secrets, nil)
+	_ = sh.App.Client.SetTokens("tok-admin-ws", time.Now().Add(time.Hour), "ref-admin-ws")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 1200)
+	tt.Advance(100 * time.Millisecond)
+
+	// Initial state: shows Web Search section, masked key (never plaintext), disabled status pill
+	for _, want := range []string{"联网搜索", "已停用", "当前密钥：tvly-****99", "测试搜索", "保存联网搜索配置"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected admin web search UI text %q, texts=%v", want, tt.Texts())
+		}
+	}
+
+	// Click "测试搜索" -> invokes POST /v1/admin/settings/web-search/test and displays latency & hit count
+	if err := tt.Click("测试搜索"); err != nil {
+		t.Fatalf("click 测试搜索: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(30 * time.Millisecond)
+		if tt.HasText("测试成功（Tavily · 142ms · 命中 3 条结果）") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("测试成功（Tavily · 142ms · 命中 3 条结果）") {
+		t.Fatalf("expected inline test search success message, texts=%v", tt.Texts())
+	}
+	mu.Lock()
+	if testedReq == nil || testedReq.Provider != protocol.WebSearchProviderTavily {
+		mu.Unlock()
+		t.Fatalf("expected test request sent for Tavily, got %+v", testedReq)
+	}
+	mu.Unlock()
+
+	// Enable switch & click "保存联网搜索配置" -> invokes PUT and flips pill to "已启用 · Tavily"
+	if err := tt.Click("启用联网搜索"); err != nil {
+		t.Fatalf("click 启用联网搜索 switch: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("保存联网搜索配置"); err != nil {
+		t.Fatalf("click 保存联网搜索配置: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(30 * time.Millisecond)
+		if tt.HasText("已启用 · Tavily") && tt.HasText("联网搜索配置已保存") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("已启用 · Tavily") {
+		t.Fatalf("expected status pill updated to 已启用 · Tavily, texts=%v", tt.Texts())
+	}
+	mu.Lock()
+	if savedReq == nil || !savedReq.Enabled || savedReq.Provider != protocol.WebSearchProviderTavily || savedReq.APIKey != "" {
+		mu.Unlock()
+		t.Fatalf("expected saved request with Enabled=true and empty APIKey (preserve stored), got %+v", savedReq)
+	}
+	mu.Unlock()
+
+	assertV24AZeroReactiveDiag(t, tt, "AdminWebSearchConfig")
+}

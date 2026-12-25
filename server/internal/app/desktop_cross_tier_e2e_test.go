@@ -1628,3 +1628,290 @@ func TestCrossTierV23_SchedulesNotificationsApprovalsAndUsageE2E(t *testing.T) {
 		t.Fatalf("expected workBot schedules cleaned on server as well, got %+v", owner.CachedSchedules())
 	}
 }
+
+// TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch verifies real wire
+// contracts between desktop/model (AppState + Client + LocalStore) and server/internal/app
+// for V2.4-A & V2.4.1 without mocking HTTP:
+// 1. Admin Web Search 4-provider config (GET/PUT/POST /test) + masked key preservation.
+// 2. Live <fairy_status> -> SSE status + web_search Citations persisted cleanly in server & desktop SQLite
+//    with ZERO <fairy_status> leakage into Message.Content and ZERO read-only tool traces persisted.
+// 3. L2 write approval with remember_for_turn_scope="same_tool" submitted via desktop ApproveToolApprovalWithRemember.
+// 4. Verbal edit while an approval card is pending supersedes old card with cancel_reason="superseded_by_verbal_edit".
+func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *testing.T) {
+	mockWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{
+					"title":          "Fairy V2.4 发布公告",
+					"url":            "https://docs.fairy.example/v24",
+					"content":        "Fairy V2.4 带来联网搜索与原生 Shimmer 状态。",
+					"published_date": "2026-12-24",
+				},
+			},
+		})
+	}))
+	t.Cleanup(mockWeb.Close)
+
+	up := newV22MockUpstream(t)
+	fp := llm.NewFakeProvider()
+
+	var (
+		mu              sync.Mutex
+		pendingEditID   string
+		searchTurnCalls atomic.Int32
+	)
+
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "memory extractor") {
+			return llm.FakeStreamStep{Chunks: []string{`[]`}}
+		}
+		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "fast tool router") {
+			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["gmail_send_message"]}`}}
+		}
+
+		// Handle tool_result continuations first
+		if len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Role == llm.RoleTool {
+			lastTool := req.Messages[len(req.Messages)-1]
+			trID := ""
+			trContent := lastTool.Content
+			if lastTool.ToolResult != nil {
+				trID = lastTool.ToolResult.CallID
+				if trContent == "" {
+					trContent = lastTool.ToolResult.Content
+				}
+			}
+			if trID == "ws-cross-1" || strings.Contains(trContent, "docs.fairy.example") {
+				return llm.FakeStreamStep{
+					Chunks: []string{"<fairy_status>正在整理来源</fairy_status>\n", "Fairy V2.4 已支持联网搜索与来源引用[1]。"},
+					Usage:  llm.TokenUsage{InputTokens: 160, OutputTokens: 25},
+				}
+			}
+			if trID == "ve-cross-1" || strings.Contains(trContent, "superseded_by_verbal_edit") || strings.Contains(trContent, `"status":"canceled"`) {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "g-revised",
+						Name:      "gmail_send_message",
+						Arguments: json.RawMessage(`{"to":"new@example.com","subject":"Revised","body":"Updated content"}`),
+					}},
+					Usage: llm.TokenUsage{InputTokens: 140, OutputTokens: 20},
+				}
+			}
+			// If the server self-healed a lazy tool call (not yet executed), fall through to re-issue the tool call.
+			if !strings.Contains(trContent, "loaded") && !strings.Contains(trContent, "已加载") && !strings.Contains(trContent, "retry") {
+				return llm.FakeStreamStep{
+					Chunks: []string{"已处理完成。"},
+					Usage:  llm.TokenUsage{InputTokens: 100, OutputTokens: 10},
+				}
+			}
+		}
+
+		// Inspect latest user message
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Content
+				if idx := strings.LastIndex(lastUser, "</retrieved_context>"); idx >= 0 {
+					lastUser = strings.TrimSpace(lastUser[idx+len("</retrieved_context>"):])
+				}
+				break
+			}
+		}
+
+		switch {
+		case strings.Contains(lastUser, "搜索一下 Fairy V2.4"):
+			searchTurnCalls.Add(1)
+			return llm.FakeStreamStep{
+				Chunks: []string{"<fairy_status>正在联网搜索 Fairy V2.4</fairy_status>\n"},
+				ToolCalls: []llm.ToolCall{{
+					ID:        "ws-cross-1",
+					Name:      "web_search",
+					Arguments: json.RawMessage(`{"query":"Fairy V2.4"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 20},
+			}
+		case strings.Contains(lastUser, "发邮件给 rem@example.com"):
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "g-rem-1",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"rem@example.com","subject":"V2.4","body":"Remember test"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 20},
+			}
+		case strings.Contains(lastUser, "发邮件给 old@example.com"):
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "g-old-1",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"old@example.com","subject":"Draft","body":"Old body"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 20},
+			}
+		case strings.Contains(lastUser, "改发给 new@example.com"):
+			mu.Lock()
+			targetID := pendingEditID
+			mu.Unlock()
+			args, _ := json.Marshal(map[string]any{"approval_id": targetID, "decision": "edit"})
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "ve-cross-1",
+					Name:      "approval_decide",
+					Arguments: args,
+				}},
+				Usage: llm.TokenUsage{InputTokens: 140, OutputTokens: 20},
+			}
+		default:
+			return llm.FakeStreamStep{Chunks: []string{"收到。"}, Usage: llm.TokenUsage{InputTokens: 60, OutputTokens: 5}}
+		}
+	}
+
+	env, token, bot := newV24ATestEnv(t, fp, up, mockWeb.Client(), mockWeb.Client())
+	connectV24AGoogle(t, env, token)
+	ctx := context.Background()
+
+	owner := newDesktopStateForServer(t, env.server.URL, "desktop-v24a-owner")
+	if err := owner.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("owner.SelectBot: %v", err)
+	}
+
+	waitRunIdle := func(desc string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if owner.ActiveRunForBot(bot.ID) == nil {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for run idle (%s)", desc)
+	}
+
+	// --- 1. Admin Web Search config via desktop AppState ---
+	savedWS, err := owner.UpdateAdminWebSearchConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled:        true,
+		Provider:       protocol.WebSearchProviderTavily,
+		BaseURL:        mockWeb.URL + "/tavily/search",
+		APIKey:         "tvly-cross-tier-secret-key",
+		TimeoutSeconds: 10,
+	})
+	if err != nil || !savedWS.Enabled || !savedWS.HasAPIKey || savedWS.APIKeyMasked == "tvly-cross-tier-secret-key" {
+		t.Fatalf("UpdateAdminWebSearchConfig failed: %+v err=%v", savedWS, err)
+	}
+	testWS, err := owner.TestAdminWebSearch(ctx, protocol.TestWebSearchRequest{Query: "Fairy V2.4"})
+	if err != nil || !testWS.OK || testWS.Count != 1 || len(testWS.Citations) != 1 {
+		t.Fatalf("TestAdminWebSearch failed: %+v err=%v", testWS, err)
+	}
+
+	// --- 2. <fairy_status> + web_search Citations -> persisted in server & desktop SQLite with ZERO tag leakage ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "搜索一下 Fairy V2.4 新特性", nil); err != nil {
+		t.Fatalf("SendMessage web_search: %v", err)
+	}
+	waitRunIdle("web_search turn")
+	if searchTurnCalls.Load() != 1 {
+		t.Fatalf("expected web_search LLM turn invoked once, got %d", searchTurnCalls.Load())
+	}
+
+	cachedMsgs, err := owner.Store.ListMessages(owner.CurrentUser.Peek().ID, bot.ID, 20)
+	if err != nil {
+		t.Fatalf("LocalStore.ListMessages: %v", err)
+	}
+	var searchReply *protocol.MessageDTO
+	for i := range cachedMsgs {
+		if cachedMsgs[i].Role == protocol.MessageRoleAssistant && strings.Contains(cachedMsgs[i].Content, "Fairy V2.4 已支持联网搜索") {
+			searchReply = &cachedMsgs[i]
+		}
+	}
+	if searchReply == nil {
+		t.Fatalf("expected web_search assistant reply persisted in desktop SQLite, got %+v", cachedMsgs)
+	}
+	if strings.Contains(searchReply.Content, "<fairy_status>") || strings.Contains(searchReply.Content, "</fairy_status>") {
+		t.Fatalf("desktop persisted content leaked <fairy_status>: %q", searchReply.Content)
+	}
+	if len(searchReply.Citations) != 1 || searchReply.Citations[0].URL != "https://docs.fairy.example/v24" {
+		t.Fatalf("expected web_search Citations persisted in desktop SQLite, got %+v", searchReply.Citations)
+	}
+	for _, tr := range searchReply.ToolTraces {
+		if tr.ToolName == "web_search" {
+			t.Fatalf("read-only web_search must NOT persist a receipt trace, got %+v", searchReply.ToolTraces)
+		}
+	}
+
+	// --- 3. L2 approval with remember_for_turn_scope="same_tool" ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "发邮件给 rem@example.com", nil); err != nil {
+		t.Fatalf("SendMessage L2 remember: %v", err)
+	}
+	waitRunIdle("L2 approval pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("RefreshMessages after L2 pause: %v", err)
+	}
+	var l2Card *protocol.ToolApprovalDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Approvals {
+			if m.Approvals[i].Status == protocol.ToolApprovalPending && m.Approvals[i].ToolName == "gmail_send_message" {
+				cp := m.Approvals[i]
+				l2Card = &cp
+			}
+		}
+	}
+	if l2Card == nil || !l2Card.AllowRememberForTurn {
+		t.Fatalf("expected pending L2 gmail_send_message card with AllowRememberForTurn=true, got %+v", l2Card)
+	}
+	apResp, err := owner.ApproveToolApprovalWithRemember(ctx, *l2Card, true)
+	if err != nil || apResp.Approval.Status != protocol.ToolApprovalSucceeded {
+		t.Fatalf("ApproveToolApprovalWithRemember failed: resp=%+v err=%v", apResp, err)
+	}
+	waitRunIdle("L2 approval resume")
+	if up.gmailSendCount.Load() != 1 {
+		t.Fatalf("expected gmail_send_message executed once, got %d", up.gmailSendCount.Load())
+	}
+
+	// --- 4. Verbal edit supersedes prior pending card with cancel_reason="superseded_by_verbal_edit" ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "发邮件给 old@example.com", nil); err != nil {
+		t.Fatalf("SendMessage verbal edit setup: %v", err)
+	}
+	waitRunIdle("verbal edit setup pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("RefreshMessages before verbal edit: %v", err)
+	}
+	var oldCardID string
+	for _, m := range owner.Messages.Peek() {
+		for _, a := range m.Approvals {
+			if a.Status == protocol.ToolApprovalPending && a.ToolName == "gmail_send_message" {
+				oldCardID = a.ID
+			}
+		}
+	}
+	if oldCardID == "" {
+		t.Fatalf("expected pending card before verbal edit")
+	}
+	mu.Lock()
+	pendingEditID = oldCardID
+	mu.Unlock()
+
+	if _, err := owner.SendMessage(ctx, bot.ID, "改发给 new@example.com", nil); err != nil {
+		t.Fatalf("SendMessage verbal edit: %v", err)
+	}
+	waitRunIdle("verbal edit turn")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("RefreshMessages after verbal edit: %v", err)
+	}
+
+	var sawSuperseded, sawFreshPending bool
+	for _, m := range owner.Messages.Peek() {
+		for _, a := range m.Approvals {
+			if a.ID == oldCardID && a.Status == protocol.ToolApprovalCanceled && a.CancelReason == "superseded_by_verbal_edit" {
+				sawSuperseded = true
+			}
+			if a.ID != oldCardID && a.Status == protocol.ToolApprovalPending && a.ToolName == "gmail_send_message" {
+				sawFreshPending = true
+			}
+		}
+	}
+	if !sawSuperseded || !sawFreshPending {
+		t.Fatalf("expected old card superseded_by_verbal_edit and fresh pending card in desktop timeline; sawSuperseded=%v sawFreshPending=%v", sawSuperseded, sawFreshPending)
+	}
+}

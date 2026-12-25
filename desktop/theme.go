@@ -64,6 +64,7 @@ var (
 	animPop200       = ui.Animation{Duration: 200 * time.Millisecond, Ease: easePop}
 	animPop220       = ui.Animation{Duration: 220 * time.Millisecond, Ease: easePop}
 	animHover150     = ui.Animation{Duration: 150 * time.Millisecond, Ease: easeGlide}
+	animHover140     = ui.Animation{Duration: 140 * time.Millisecond, Ease: easeGlide}
 	animQuote180     = ui.Animation{Duration: 180 * time.Millisecond, Ease: easeGlide}
 	animPress120     = ui.Animation{Duration: 120 * time.Millisecond, Ease: easeGlide}
 	animModal200     = ui.Animation{Duration: 200 * time.Millisecond, Ease: easePop}
@@ -1607,22 +1608,67 @@ func formatShortTime(t time.Time) string {
 }
 
 func formatDateSeparator(t time.Time) string {
+	return formatTimeSeparator(t)
+}
+
+// formatTimeSeparator renders a local-timezone natural Chinese timestamp for centered chat dividers:
+// Today: "今天 11:41", Yesterday: "昨天 18:52", Same year: "12月23日 18:52", Cross year: "2025年12月23日 18:52".
+func formatTimeSeparator(t time.Time) string {
+	return formatTimeSeparatorAt(t, time.Now())
+}
+
+func formatTimeSeparatorAt(t, now time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
 	local := t.Local()
-	now := time.Now()
-	if local.Year() == now.Year() && local.YearDay() == now.YearDay() {
-		return "今天"
+	nowLocal := now.Local()
+	hm := local.Format("15:04")
+	if local.Year() == nowLocal.Year() && local.YearDay() == nowLocal.YearDay() {
+		return "今天 " + hm
 	}
-	yesterday := now.AddDate(0, 0, -1)
+	yesterday := nowLocal.AddDate(0, 0, -1)
 	if local.Year() == yesterday.Year() && local.YearDay() == yesterday.YearDay() {
-		return "昨天"
+		return "昨天 " + hm
 	}
-	if local.Year() == now.Year() {
-		return local.Format("01月02日")
+	if local.Year() == nowLocal.Year() {
+		return fmt.Sprintf("%d月%d日 %s", int(local.Month()), local.Day(), hm)
 	}
-	return local.Format("2006年01月02日")
+	return fmt.Sprintf("%d年%d月%d日 %s", local.Year(), int(local.Month()), local.Day(), hm)
+}
+
+// formatHoverMinuteTime renders the compact minute-accurate hover timestamp above side actions:
+// Today: "11:42", Yesterday: "昨天 18:52", Same year: "12月23日 18:52", Cross year: "2025年12月23日 18:52".
+func formatHoverMinuteTime(t time.Time) string {
+	return formatHoverMinuteTimeAt(t, time.Now())
+}
+
+func formatHoverMinuteTimeAt(t, now time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	local := t.Local()
+	nowLocal := now.Local()
+	hm := local.Format("15:04")
+	if local.Year() == nowLocal.Year() && local.YearDay() == nowLocal.YearDay() {
+		return hm
+	}
+	yesterday := nowLocal.AddDate(0, 0, -1)
+	if local.Year() == yesterday.Year() && local.YearDay() == yesterday.YearDay() {
+		return "昨天 " + hm
+	}
+	if local.Year() == nowLocal.Year() {
+		return fmt.Sprintf("%d月%d日 %s", int(local.Month()), local.Day(), hm)
+	}
+	return fmt.Sprintf("%d年%d月%d日 %s", local.Year(), int(local.Month()), local.Day(), hm)
+}
+
+func formatFullMinuteTooltip(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	local := t.Local()
+	return fmt.Sprintf("%d年%d月%d日 %s", local.Year(), int(local.Month()), local.Day(), local.Format("15:04"))
 }
 
 func sameLocalDate(a, b time.Time) bool {

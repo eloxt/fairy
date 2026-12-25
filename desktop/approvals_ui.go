@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -11,24 +12,174 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-// renderReadOnlyToolStatusRow displays the subtle single-line live status when an external
-// read-only tool is running (e.g. "正在查看 Google 日历…") and smoothly collapses when done.
-func renderReadOnlyToolStatusRow(_ *ShellUI, statusSig *ui.Signal[string]) {
-	ui.Row().Label("外部工具只读状态").Style(
-		s.Align(s.Center),
-		s.Gap(7),
-		s.Padding(2, 0, 4, 0),
-		ui.Animate(&ui.Transition{Opacity: true, Height: true, Animation: animHover150}),
-		s.Enter(s.Opacity(0)),
-		s.Exit(s.Collapse(true), s.Opacity(0)),
-	).Children(func() {
-		statusDot(s.Palette.Accent)
-		ui.Text(statusSig).Style(
-			s.FontSize(12.5),
-			s.TextColor(s.Palette.TextMuted),
-			s.LineHeight(1.4),
-		)
+// renderWriteToolReceiptsList renders compact single-line collapsible receipts strictly for
+// write/edit/exec tool traces with capsule_mode == "receipt". Read-only / hidden traces are never rendered.
+func renderWriteToolReceiptsList(sh *ShellUI, tracesMemo *ui.Memo[[]protocol.ToolTraceDTO]) {
+	ui.Dynamic(func() {
+		items := tracesMemo.Get()
+		if len(items) == 0 {
+			return
+		}
+		ui.Column().Style(s.Width(s.Fill), s.MaxWidth(520), s.Gap(6)).Children(func() {
+			for _, tr := range items {
+				if !strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
+					continue
+				}
+				renderWriteToolReceiptRow(sh, tr)
+			}
+		})
 	})
+}
+
+func renderWriteToolReceiptRow(_ *ShellUI, tr protocol.ToolTraceDTO) {
+	hasDetails := strings.TrimSpace(tr.DiffPreview) != "" || strings.TrimSpace(tr.OutputPreview) != ""
+	expanded := ui.NewSignal(false)
+
+	labelText := strings.TrimSpace(tr.Summary)
+	if labelText == "" {
+		labelText = strings.TrimSpace(tr.ActionLabel)
+	}
+	if labelText == "" {
+		labelText = "已完成操作"
+	}
+	statsText := ""
+	if tr.LinesAdded > 0 || tr.LinesRemoved > 0 {
+		statsText = fmt.Sprintf("（+%d / -%d 行）", tr.LinesAdded, tr.LinesRemoved)
+	}
+
+	ui.Column().
+		Label("写操作透明回执").
+		Style(
+			s.Width(s.Fill),
+			s.MaxWidth(520),
+			s.Radius(10),
+			s.Background(insetGroupBgColor()),
+			s.BorderWidth(1),
+			s.BorderColor(insetGroupBorderColor()),
+			s.Overflow(s.Clip),
+		).
+		Children(func() {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.MinHeight(30),
+				s.Padding(5, 11),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(8),
+			).Children(func() {
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Icon(svgCheck).Style(
+						s.Size(13),
+						s.TextColor(emeraldBadgeTextColor()),
+						s.NoShrink(true),
+					)
+					ui.Text(labelText + statsText).Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.FontSize(12.5),
+						s.TextColor(s.Palette.Text),
+						s.SingleLine(true),
+						tnumAttr(),
+					)
+				})
+
+				if hasDetails {
+					toggleName := "查看详情"
+					if strings.TrimSpace(tr.DiffPreview) == "" && strings.TrimSpace(tr.OutputPreview) != "" {
+						toggleName = "查看输出"
+					}
+					ui.ButtonBase().
+						Label(toggleName).
+						Style(
+							s.Padding(2, 6),
+							s.Radius(6),
+							s.Hover(s.Background(insetRowHoverColor())),
+							s.NoShrink(true),
+						).
+						OnClick(func() {
+							expanded.Set(!expanded.Peek())
+						}).
+						Children(func() {
+							ui.Text(func() string {
+								if expanded.Get() {
+									return "收起 ⌃"
+								}
+								return toggleName + " ⌄"
+							}).Style(
+								s.FontSize(11.5),
+								s.FontWeight(s.Medium),
+								s.TextColor(s.Palette.TextMuted),
+							)
+						})
+				}
+			})
+
+			if hasDetails {
+				ui.Show(expanded, func() {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Padding(8, 11, 10, 11),
+						s.Gap(6),
+						s.BorderWidth(1, 0, 0, 0),
+						s.BorderColor(insetDividerColor()),
+					).Children(func() {
+						if diff := strings.TrimSpace(tr.DiffPreview); diff != "" {
+							ui.Column().Style(
+								s.Width(s.Fill),
+								s.Radius(8),
+								s.Background(canvasSurfaceColor()),
+								s.BorderWidth(1),
+								s.BorderColor(insetGroupBorderColor()),
+								s.Padding(8, 10),
+								s.Gap(2),
+							).Children(func() {
+								for _, line := range strings.Split(diff, "\n") {
+									lineCol := s.Palette.Text
+									lineBg := s.Transparent
+									if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+										lineCol = s.LightDark(s.Hex("#15803D"), s.Hex("#6EE7B7"))
+										lineBg = s.LightDark(s.RGBA(22, 154, 86, 0.10), s.RGBA(52, 211, 153, 0.14))
+									} else if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
+										lineCol = s.LightDark(s.Hex("#B91C1C"), s.Hex("#FCA5A5"))
+										lineBg = s.LightDark(s.RGBA(220, 38, 38, 0.09), s.RGBA(248, 113, 113, 0.14))
+									}
+									ui.Box().Style(s.Width(s.Fill), s.Background(lineBg), s.Padding(1, 4), s.Radius(3)).Children(func() {
+										ui.Text(line).Style(
+											s.FontSize(11.5),
+											s.TextColor(lineCol),
+											s.LineHeight(1.45),
+										)
+									})
+								}
+							})
+						}
+						if out := strings.TrimSpace(tr.OutputPreview); out != "" {
+							ui.Column().Style(
+								s.Width(s.Fill),
+								s.Radius(8),
+								s.Background(canvasSurfaceColor()),
+								s.BorderWidth(1),
+								s.BorderColor(insetGroupBorderColor()),
+								s.Padding(8, 10),
+								s.Gap(4),
+							).Children(func() {
+								ui.Text(out).Selectable().Style(
+									s.FontSize(11.5),
+									s.TextColor(s.Palette.Text),
+									s.LineHeight(1.45),
+								)
+								if tr.OutputTruncated {
+									ui.Text("输出较长，已保留首尾关键内容").Style(
+										s.FontSize(11),
+										s.TextColor(textTertiaryColor()),
+									)
+								}
+							})
+						}
+					})
+				})
+			}
+		})
 }
 
 func destructiveActionVerb(title string) string {
@@ -210,6 +361,8 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highlighte
 		// 3. Footer: 6-state interactive / result area
 		switch ap.Status {
 		case protocol.ToolApprovalPending:
+			rememberForTurn := ui.NewSignal(false)
+			canRemember := ap.AllowRememberForTurn && !isDestructive && ap.ToolName != "shell_exec"
 			actionDisabled := func() bool {
 				return sh.App.OfflineMode.Get() || sh.App.ApprovalBusyIDs.Get()[ap.ID]
 			}
@@ -218,12 +371,13 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highlighte
 					sh.App.ClearHighlightedApproval()
 				}
 				snap := ap
+				wantRemember := canRemember && rememberForTurn.Peek()
 				startUID := ""
 				if u := sh.App.CurrentUser.Peek(); u != nil {
 					startUID = u.ID
 				}
 				go func() {
-					_, err := sh.App.ApproveToolApproval(context.Background(), snap)
+					_, err := sh.App.ApproveToolApprovalWithRemember(context.Background(), snap, wantRemember)
 					if err != nil && sh.App.OnToast != nil {
 						sh.App.RunOnUI(func() {
 							curUID := ""
@@ -271,11 +425,16 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highlighte
 				s.Justify(s.SpaceBetween),
 				s.Gap(8),
 			).Children(func() {
-				hint := "等待确认"
-				if ap.Source == protocol.ToolApprovalSourceScheduled {
-					hint = "来自定时提醒 · 2 小时内有效"
+				if canRemember {
+					ui.Checkbox(rememberForTurn, "本轮同类不再询问").
+						Disabled(actionDisabled)
+				} else {
+					hint := "等待确认"
+					if ap.Source == protocol.ToolApprovalSourceScheduled {
+						hint = "来自定时提醒 · 2 小时内有效"
+					}
+					ui.Text(hint).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
 				}
-				ui.Text(hint).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 					renderApprove := func() {
@@ -327,6 +486,13 @@ func renderToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highlighte
 			ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text(errText).Style(s.FontSize(12.5), s.TextColor(s.Palette.Danger), s.LineHeight(1.45))
 			})
+
+		case protocol.ToolApprovalCanceled:
+			if strings.EqualFold(strings.TrimSpace(ap.CancelReason), "superseded_by_verbal_edit") {
+				ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Text("已取消 · 已按新要求重新发起").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
+				})
+			}
 		}
 	})
 }

@@ -92,6 +92,9 @@ func renderAdminViewBody(sh *ShellUI) {
 					})
 					renderNavSidebarItem(sh, "系统", active == AdminTabSystem, 0, func() {
 						sh.AdminTab.Set(AdminTabSystem)
+						if sh.App != nil && sh.App.Client != nil {
+							go func() { _, _ = sh.App.LoadAdminWebSearchConfig(context.Background()) }()
+						}
 					})
 					renderNavSidebarItem(sh, "全站用量", active == AdminTabUsage, 0, func() {
 						sh.AdminTab.Set(AdminTabUsage)
@@ -2110,12 +2113,79 @@ func renderAdminUsersTab(sh *ShellUI) {
 	)
 }
 
+func webSearchProviderOptionLabel(v string) string {
+	switch protocol.WebSearchProvider(v) {
+	case protocol.WebSearchProviderBrave:
+		return "Brave"
+	case protocol.WebSearchProviderSerper:
+		return "Serper"
+	case protocol.WebSearchProviderSearXNG:
+		return "SearXNG（自托管）"
+	default:
+		return "Tavily（默认推荐）"
+	}
+}
+
+func webSearchProviderShortLabel(p protocol.WebSearchProvider) string {
+	switch p {
+	case protocol.WebSearchProviderBrave:
+		return "Brave"
+	case protocol.WebSearchProviderSerper:
+		return "Serper"
+	case protocol.WebSearchProviderSearXNG:
+		return "SearXNG"
+	default:
+		return "Tavily"
+	}
+}
+
+func currentWebSearchConfig(sh *ShellUI, peek bool) *protocol.WebSearchConfigDTO {
+	if sh == nil || sh.App == nil {
+		return nil
+	}
+	var cfg *protocol.WebSearchConfigDTO
+	if peek {
+		if sh.App.AdminWebSearchConfig != nil {
+			cfg = sh.App.AdminWebSearchConfig.Peek()
+		}
+		if cfg == nil && sh.App.AdminSettings != nil {
+			if st := sh.App.AdminSettings.Peek(); st != nil {
+				cfg = st.WebSearch
+			}
+		}
+	} else {
+		if sh.App.AdminWebSearchConfig != nil {
+			cfg = sh.App.AdminWebSearchConfig.Get()
+		}
+		if cfg == nil && sh.App.AdminSettings != nil {
+			if st := sh.App.AdminSettings.Get(); st != nil {
+				cfg = st.WebSearch
+			}
+		}
+	}
+	return cfg
+}
+
+func isWebSearchConfigured(cfg *protocol.WebSearchConfigDTO) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.Provider == protocol.WebSearchProviderSearXNG {
+		return strings.TrimSpace(cfg.BaseURL) != ""
+	}
+	return cfg.HasAPIKey
+}
+
 func renderAdminSettingsTab(sh *ShellUI) {
 	tabAlive := true
 	var saveGen uint64
+	var wsSaveGen uint64
+	var wsTestGen uint64
 	ui.OnCleanup(func() {
 		tabAlive = false
 		saveGen++
+		wsSaveGen++
+		wsTestGen++
 	})
 	currentAccountID := func() string {
 		if u := sh.App.CurrentUser.Peek(); u != nil {
@@ -2150,6 +2220,34 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	errNote := ui.NewSignal("")
 	saving := ui.NewSignal(false)
 
+	// Web search configuration signals (V2.4-A: 4 providers + masked key + test search)
+	initWSEnabled := false
+	initWSProvider := string(protocol.WebSearchProviderTavily)
+	initWSBaseURL := ""
+	initWSTimeout := "12"
+	if wsc := currentWebSearchConfig(sh, true); wsc != nil {
+		initWSEnabled = wsc.Enabled
+		if wsc.Provider.IsValid() {
+			initWSProvider = string(wsc.Provider)
+		}
+		initWSBaseURL = wsc.BaseURL
+		if wsc.TimeoutSeconds > 0 {
+			initWSTimeout = strconv.Itoa(wsc.TimeoutSeconds)
+		}
+	}
+	wsEnabledSig := ui.NewSignal(initWSEnabled)
+	wsProviderSig := ui.NewSignal(initWSProvider)
+	wsAPIKeySig := ui.NewSignal("")
+	wsClearKeySig := ui.NewSignal(false)
+	wsBaseURLSig := ui.NewSignal(initWSBaseURL)
+	wsTimeoutSig := ui.NewSignal(initWSTimeout)
+	wsTestQuerySig := ui.NewSignal("")
+	wsSaving := ui.NewSignal(false)
+	wsTesting := ui.NewSignal(false)
+	wsSavedNote := ui.NewSignal("")
+	wsTestNote := ui.NewSignal("")
+	wsErrNote := ui.NewSignal("")
+
 	applySettings := func(cfg *protocol.SystemSettingsDTO) {
 		if cfg == nil {
 			return
@@ -2168,8 +2266,39 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		}
 	}
 
+	applyWebSearchConfig := func(cfg *protocol.WebSearchConfigDTO) {
+		if cfg == nil {
+			return
+		}
+		wsEnabledSig.Set(cfg.Enabled)
+		if cfg.Provider.IsValid() {
+			wsProviderSig.Set(string(cfg.Provider))
+		} else {
+			wsProviderSig.Set(string(protocol.WebSearchProviderTavily))
+		}
+		wsBaseURLSig.Set(cfg.BaseURL)
+		if cfg.TimeoutSeconds > 0 {
+			wsTimeoutSig.Set(strconv.Itoa(cfg.TimeoutSeconds))
+		} else {
+			wsTimeoutSig.Set("12")
+		}
+		wsClearKeySig.Set(false)
+	}
+
 	ui.Watch(func() *protocol.SystemSettingsDTO { return sh.App.AdminSettings.Get() }, func(cfg, _ *protocol.SystemSettingsDTO) {
 		applySettings(cfg)
+		if cfg != nil && cfg.WebSearch != nil && (sh.App.AdminWebSearchConfig == nil || sh.App.AdminWebSearchConfig.Peek() == nil) {
+			applyWebSearchConfig(cfg.WebSearch)
+		}
+	})
+
+	ui.Watch(func() *protocol.WebSearchConfigDTO {
+		if sh.App.AdminWebSearchConfig == nil {
+			return nil
+		}
+		return sh.App.AdminWebSearchConfig.Get()
+	}, func(cfg, _ *protocol.WebSearchConfigDTO) {
+		applyWebSearchConfig(cfg)
 	})
 
 	userWatchInit := false
@@ -2179,9 +2308,18 @@ func renderAdminSettingsTab(sh *ShellUI) {
 			return
 		}
 		saveGen++
+		wsSaveGen++
+		wsTestGen++
 		saving.Set(false)
+		wsSaving.Set(false)
+		wsTesting.Set(false)
 		errNote.Set("")
 		savedNote.Set("")
+		wsErrNote.Set("")
+		wsSavedNote.Set("")
+		wsTestNote.Set("")
+		wsAPIKeySig.Set("")
+		wsClearKeySig.Set(false)
 	})
 
 	// Pure system technical parameters ONLY (background models live in Models tab; exchange rate removed)
@@ -2189,6 +2327,309 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		ui.Text("系统").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
+			// --- Web Search Configuration (V2.4-A: Tavily / Brave / Serper / SearXNG + Test Search) ---
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("联网搜索", func() {
+					ui.Dynamic(func() {
+						cfg := currentWebSearchConfig(sh, false)
+						if cfg != nil && cfg.Enabled && isWebSearchConfigured(cfg) {
+							statusPill("已启用 · "+webSearchProviderShortLabel(cfg.Provider), emeraldBadgeTextColor(), emeraldBadgeBgColor())
+							return
+						}
+						if cfg != nil && !cfg.Enabled && isWebSearchConfigured(cfg) {
+							statusPill("已停用", mutedBadgeTextColor(), mutedBadgeBgColor())
+							return
+						}
+						statusPill("未配置联网搜索", s.Palette.Warning, warnSoftColor())
+					})
+				})
+
+				insetGroup(func() {
+					insetRow(
+						"启用联网搜索",
+						"启用后助手可主动检索最新网络资讯并在气泡底部附带来源链接；未配置或停用时对用户静默隐藏",
+						false,
+						func() {
+							ui.Switch(wsEnabledSig, "").Label("启用联网搜索")
+						},
+					)
+					insetRow(
+						"搜索服务商",
+						"默认推荐 Tavily；也支持 Brave、Serper 或自托管 SearXNG",
+						false,
+						func() {
+							ui.SelectNamed(wsProviderSig, []string{
+								string(protocol.WebSearchProviderTavily),
+								string(protocol.WebSearchProviderBrave),
+								string(protocol.WebSearchProviderSerper),
+								string(protocol.WebSearchProviderSearXNG),
+							}, webSearchProviderOptionLabel).Label("联网搜索服务商").Style(s.Width(220))
+						},
+					)
+					ui.Dynamic(func() {
+						provider := protocol.WebSearchProvider(wsProviderSig.Get())
+						cfg := currentWebSearchConfig(sh, false)
+						hasSavedKey := cfg != nil && cfg.HasAPIKey
+						maskedKey := ""
+						if cfg != nil {
+							maskedKey = cfg.APIKeyMasked
+						}
+						willClear := wsClearKeySig.Get()
+
+						keySubtitle := "仅加密保存，绝不回显明文；留空将保持已保存密钥不变"
+						if provider == protocol.WebSearchProviderSearXNG {
+							keySubtitle = "可选；若自托管 SearXNG 实例需要鉴权令牌可在此填写"
+						}
+						keyPlaceholder := "输入 API Key"
+						if hasSavedKey && !willClear {
+							if maskedKey != "" {
+								keyPlaceholder = "已保存 " + maskedKey + "（留空保持不变）"
+							} else {
+								keyPlaceholder = "已保存（留空保持不变）"
+							}
+						} else if willClear {
+							keyPlaceholder = "已标记清除（保存后生效）"
+						}
+
+						insetRow("API Key", keySubtitle, false, func() {
+							ui.Column().Style(s.Width(280), s.Gap(6), s.Align(s.End)).Children(func() {
+								ui.TextInput(wsAPIKeySig).
+									Password(true).
+									Placeholder(keyPlaceholder).
+									Label("联网搜索 API Key").
+									Style(s.Width(s.Fill))
+								if hasSavedKey {
+									ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+										if willClear {
+											ui.Text("保存后将清除已存密钥").Style(s.FontSize(11), s.TextColor(s.Palette.Warning))
+										} else if maskedKey != "" {
+											ui.Textf("当前密钥：%s", maskedKey).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr())
+										} else {
+											ui.Text("当前已保存密钥").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+										}
+										btnLabel := "清除密钥"
+										if willClear {
+											btnLabel = "撤销清除"
+										}
+										ui.Button(btnLabel).
+											Style(
+												s.Height(22),
+												s.Padding(0, 8),
+												s.Radius(5),
+												s.FontSize(11),
+												s.Background(s.Transparent),
+												s.TextColor(s.Palette.TextMuted),
+												s.Hover(s.Background(hoverSurfaceColor()), s.TextColor(s.Palette.Text)),
+											).
+											OnClick(func() {
+												next := !wsClearKeySig.Peek()
+												wsClearKeySig.Set(next)
+												if next {
+													wsAPIKeySig.Set("")
+												}
+											})
+									})
+								}
+							})
+						})
+
+						baseURLSubtitle := "可选；默认使用服务商官方接口，留空即可"
+						baseURLPlaceholder := "留空使用默认官方地址"
+						if provider == protocol.WebSearchProviderSearXNG {
+							baseURLSubtitle = "必填：自托管 SearXNG 地址（支持内网/容器地址，例如 http://searxng:8080）"
+							baseURLPlaceholder = "http://searxng:8080"
+						}
+						insetRow("Base URL", baseURLSubtitle, false, func() {
+							ui.TextInput(wsBaseURLSig).
+								Placeholder(baseURLPlaceholder).
+								Label("联网搜索 Base URL").
+								Style(s.Width(280))
+						})
+					})
+					insetRow("请求超时（秒）", "单次联网搜索请求超时上限（默认 12 秒，范围 3–60 秒）", false, func() {
+						ui.TextInput(wsTimeoutSig).Label("联网搜索超时时间").Style(s.Width(120), tnumAttr())
+					})
+					insetRow("测试查询词", "可选；点击「测试搜索」将使用当前表单配置发起一次实时连通性测试", true, func() {
+						ui.TextInput(wsTestQuerySig).
+							Placeholder("Fairy AI").
+							Label("联网搜索测试查询词").
+							Style(s.Width(220))
+					})
+				})
+
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.PaddingTop(10),
+					s.Gap(12),
+				).Children(func() {
+					ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+						ui.Dynamic(func() {
+							if en := wsErrNote.Get(); en != "" {
+								ui.Text(en).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+								return
+							}
+							if tn := wsTestNote.Get(); tn != "" {
+								ui.Text(tn).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+								return
+							}
+							if sn := wsSavedNote.Get(); sn != "" {
+								ui.Text(sn).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+								return
+							}
+							ui.Box()
+						})
+					})
+					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+						ui.Button("测试搜索").
+							Label("测试搜索").
+							Style(
+								s.Height(32),
+								s.Padding(0, 14),
+								s.Radius(7),
+								s.FontSize(13),
+								s.FontWeight(s.Medium),
+								s.Background(s.Transparent),
+								s.TextColor(s.Palette.Text),
+								s.BorderWidth(1),
+								s.BorderColor(btnBorderColor()),
+								s.Hover(s.Background(hoverSurfaceColor())),
+								s.Dynamic(func() s.Attr {
+									if wsTesting.Get() {
+										return s.Opacity(0.55)
+									}
+									return s.Of()
+								}),
+							).
+							OnClick(func() {
+								if wsTesting.Peek() {
+									return
+								}
+								wsErrNote.Set("")
+								wsTestNote.Set("")
+								wsSavedNote.Set("")
+
+								provider := protocol.WebSearchProvider(strings.TrimSpace(wsProviderSig.Peek()))
+								if !provider.IsValid() {
+									provider = protocol.WebSearchProviderTavily
+								}
+								baseURL := strings.TrimSpace(wsBaseURLSig.Peek())
+								if provider == protocol.WebSearchProviderSearXNG && baseURL == "" {
+									wsErrNote.Set("使用 SearXNG 时请先填写自托管 Base URL")
+									return
+								}
+								timeoutSec := 12
+								if rawTimeout := strings.TrimSpace(wsTimeoutSig.Peek()); rawTimeout != "" {
+									parsed, err := strconv.Atoi(rawTimeout)
+									if err != nil || parsed < 3 || parsed > 60 {
+										wsErrNote.Set("请求超时需为 3 到 60 之间的整数（秒）")
+										return
+									}
+									timeoutSec = parsed
+								}
+								req := protocol.TestWebSearchRequest{
+									Query:          strings.TrimSpace(wsTestQuerySig.Peek()),
+									Provider:       provider,
+									BaseURL:        baseURL,
+									APIKey:         strings.TrimSpace(wsAPIKeySig.Peek()),
+									TimeoutSeconds: timeoutSec,
+								}
+								wsTestGen++
+								gen := wsTestGen
+								startUID := currentAccountID()
+								wsTesting.Set(true)
+								go func() {
+									resp, err := sh.App.TestAdminWebSearch(context.Background(), req)
+									sh.App.RunOnUI(func() {
+										if !tabAlive || wsTestGen != gen || currentAccountID() != startUID {
+											return
+										}
+										wsTesting.Set(false)
+										if err != nil {
+											wsErrNote.Set("测试搜索失败：" + formatAdminAPIError(err))
+											return
+										}
+										if !resp.OK {
+											msg := strings.TrimSpace(resp.Message)
+											if msg == "" {
+												msg = "搜索服务未返回有效结果"
+											}
+											wsErrNote.Set("测试搜索失败：" + msg)
+											return
+										}
+										provName := webSearchProviderShortLabel(protocol.WebSearchProvider(resp.Provider))
+										if strings.TrimSpace(resp.Provider) == "" {
+											provName = webSearchProviderShortLabel(provider)
+										}
+										wsErrNote.Set("")
+										wsTestNote.Set(fmt.Sprintf("测试成功（%s · %dms · 命中 %d 条结果）", provName, resp.LatencyMs, resp.Count))
+									})
+								}()
+							})
+
+						primaryActionBtn(sh, "保存联网搜索配置", wsSaving, func() {
+							if wsSaving.Peek() {
+								return
+							}
+							wsErrNote.Set("")
+							wsTestNote.Set("")
+							wsSavedNote.Set("")
+
+							enabled := wsEnabledSig.Peek()
+							provider := protocol.WebSearchProvider(strings.TrimSpace(wsProviderSig.Peek()))
+							if !provider.IsValid() {
+								wsErrNote.Set("请选择有效的联网搜索服务商")
+								return
+							}
+							baseURL := strings.TrimSpace(wsBaseURLSig.Peek())
+							apiKey := strings.TrimSpace(wsAPIKeySig.Peek())
+							clearKey := wsClearKeySig.Peek() && apiKey == ""
+							if enabled && provider == protocol.WebSearchProviderSearXNG && baseURL == "" {
+								wsErrNote.Set("启用 SearXNG 时必须填写自托管 Base URL")
+								return
+							}
+							timeoutSec, err := strconv.Atoi(strings.TrimSpace(wsTimeoutSig.Peek()))
+							if err != nil || timeoutSec < 3 || timeoutSec > 60 {
+								wsErrNote.Set("请求超时需为 3 到 60 之间的整数（秒）")
+								return
+							}
+
+							req := protocol.UpdateWebSearchConfigRequest{
+								Enabled:        enabled,
+								Provider:       provider,
+								BaseURL:        baseURL,
+								APIKey:         apiKey,
+								ClearAPIKey:    clearKey,
+								TimeoutSeconds: timeoutSec,
+							}
+							wsSaveGen++
+							gen := wsSaveGen
+							startUID := currentAccountID()
+							wsSaving.Set(true)
+							go func() {
+								updated, err := sh.App.UpdateAdminWebSearchConfig(context.Background(), req)
+								sh.App.RunOnUI(func() {
+									if !tabAlive || wsSaveGen != gen || currentAccountID() != startUID {
+										return
+									}
+									wsSaving.Set(false)
+									if err != nil {
+										wsErrNote.Set("保存失败：" + formatAdminAPIError(err))
+										return
+									}
+									wsAPIKeySig.Set("")
+									wsClearKeySig.Set(false)
+									applyWebSearchConfig(&updated)
+									wsErrNote.Set("")
+									wsSavedNote.Set("联网搜索配置已保存")
+								})
+							}()
+						})
+					})
+				})
+			})
+
 			ui.Column().Style(s.Width(s.Fill)).Children(func() {
 				sectionHeader("热记忆预算与容量", nil)
 				insetGroup(func() {

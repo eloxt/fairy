@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -535,6 +536,8 @@ func renderSearchHitsOverlay(sh *ShellUI, searchHits *ui.Signal[[]protocol.Searc
 func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindings) {
 	// Immutable row identity list: streaming completion or content updates keep existing rows identical
 	// so ui.List never remakes them or replays Enter animations (V4.1-P1-1).
+	// V2.4.1: insert centered natural Chinese timestamp before the first message, whenever >= 5 minutes
+	// elapsed since the preceding message, or on cross-day transitions.
 	rowsMemo := ui.NewMemoFunc(func() []timelineRow {
 		msgs := bindings.Messages.Get()
 		var rows []timelineRow
@@ -543,14 +546,19 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 			if m.Status == protocol.MessageStatusSuperseded {
 				continue
 			}
-			if !m.CreatedAt.IsZero() && (prevTime == nil || !sameLocalDate(*prevTime, m.CreatedAt)) {
+			if !m.CreatedAt.IsZero() {
+				needDivider := prevTime == nil ||
+					!sameLocalDate(*prevTime, m.CreatedAt) ||
+					m.CreatedAt.Sub(*prevTime) >= 5*time.Minute
+				if needDivider {
+					rows = append(rows, timelineRow{
+						Key:       "time:" + m.ID,
+						IsDate:    true,
+						DateLabel: formatTimeSeparator(m.CreatedAt),
+					})
+				}
 				tCopy := m.CreatedAt
 				prevTime = &tCopy
-				rows = append(rows, timelineRow{
-					Key:       "date:" + m.CreatedAt.Local().Format("2006-01-02"),
-					IsDate:    true,
-					DateLabel: formatDateSeparator(m.CreatedAt),
-				})
 			}
 			rows = append(rows, timelineRow{
 				Key:   "msg:" + m.ID,
@@ -618,8 +626,8 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 					if r.IsDate {
 						ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(10, 0, 4, 0)).Children(func() {
 							ui.Text(r.DateLabel).Style(
-								s.FontSize(11),
-								s.TextColor(textTertiaryColor()),
+								s.FontSize(11.5),
+								s.TextColor(s.Palette.TextMuted),
 								tnumAttr(),
 							)
 						})
@@ -686,6 +694,7 @@ func renderMessageRow(
 	contentMemo := ui.NewMemo(func() string { return msgMemo.Get().Content })
 	statusMemo := ui.NewMemo(func() protocol.MessageStatus { return msgMemo.Get().Status })
 	seqMemo := ui.NewMemo(func() int64 { return msgMemo.Get().Seq })
+	createdAtMemo := ui.NewMemo(func() time.Time { return msgMemo.Get().CreatedAt })
 	attachmentsMemo := ui.NewMemoFunc(func() []protocol.AttachmentDTO {
 		return msgMemo.Get().Attachments
 	}, func(a, b []protocol.AttachmentDTO) bool {
@@ -694,6 +703,23 @@ func renderMessageRow(
 	approvalsMemo := ui.NewMemoFunc(func() []protocol.ToolApprovalDTO {
 		return msgMemo.Get().Approvals
 	}, func(a, b []protocol.ToolApprovalDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+	citationsMemo := ui.NewMemoFunc(func() []protocol.CitationDTO {
+		return msgMemo.Get().Citations
+	}, func(a, b []protocol.CitationDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+	receiptTracesMemo := ui.NewMemoFunc(func() []protocol.ToolTraceDTO {
+		raw := msgMemo.Get().ToolTraces
+		var out []protocol.ToolTraceDTO
+		for _, tr := range raw {
+			if strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
+				out = append(out, tr)
+			}
+		}
+		return out
+	}, func(a, b []protocol.ToolTraceDTO) bool {
 		return reflect.DeepEqual(a, b)
 	})
 	parentAttachmentNoticeMemo := ui.NewMemo(func() string {
@@ -776,148 +802,430 @@ func renderMessageRow(
 			})
 		}).Children(func() {
 			if isUser {
-				// V4.4 User Bubble: Follows BotDTO.AvatarColor dual-mode bubble palette, 18px radius (#3 color transition)
-				ui.Column().Style(
-					s.MaxWidth(500),
-					s.Radius(18),
-					s.Padding(10, 16),
-					s.Gap(6),
-					s.Dynamic(func() s.Attr {
-						bubbleBg := botBubbleColor(sh, bot.ID)
-						seq := seqMemo.Get()
-						if bindings.HighlightedSeq.Get() == seq && seq > 0 {
-							return s.Of(
-								s.Background(bubbleBg),
-								s.BorderWidth(2),
-								s.BorderColor(s.LightDark(s.Hex("#171717"), s.Hex("#FFFFFF"))),
-							)
-						}
-						return s.Of(s.Background(bubbleBg), s.BorderWidth(0))
-					}),
-					ui.Animate(&ui.Transition{Colors: true, Animation: animBotSwitch180}),
+				// V2.4.1 User message row: outer left-bottom side actions + hover minute timestamp + user bubble
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.End),
+					s.Justify(s.End),
+					s.Gap(8),
 				).Children(func() {
-					ui.Dynamic(func() {
-						if rp := replyPreviewMemo.Get(); rp != nil {
-							renderQuotePreviewInline(sh, bot, *rp, true, bindings)
-						}
-					})
-					ui.Dynamic(func() {
-						if atts := attachmentsMemo.Get(); len(atts) > 0 {
-							renderMessageAttachments(sh, bot, atts, true, bindings)
-						}
-					})
-					ui.Show(func() bool { return strings.TrimSpace(contentMemo.Get()) != "" }, func() {
-						ui.Text(contentMemo).Selectable().Style(
-							s.FontSize(13.5),
-							s.LineHeight(1.55),
+					renderSideMessageActions(sh, bot, msgID, msgMemo, createdAtMemo, peekLiveRun, true, bindings)
+
+					// V4.4 User Bubble: Follows BotDTO.AvatarColor dual-mode bubble palette, 18px radius (#3 color transition)
+					// Reserves 76px side safety zone via Shrink(1)+MinWidth(0) alongside NoShrink side actions.
+					ui.Column().
+						Tooltip(formatFullMinuteTooltip(msgMemo.Peek().CreatedAt)).
+						Style(
+							s.MaxWidth(480),
+							s.Shrink(1),
+							s.MinWidth(0),
+							s.Radius(18),
+							s.Padding(10, 16),
+							s.Gap(6),
 							s.Dynamic(func() s.Attr {
-								return s.TextColor(botBubbleTextColor(sh, bot.ID))
+								bubbleBg := botBubbleColor(sh, bot.ID)
+								seq := seqMemo.Get()
+								if bindings.HighlightedSeq.Get() == seq && seq > 0 {
+									return s.Of(
+										s.Background(bubbleBg),
+										s.BorderWidth(2),
+										s.BorderColor(s.LightDark(s.Hex("#171717"), s.Hex("#FFFFFF"))),
+									)
+								}
+								return s.Of(s.Background(bubbleBg), s.BorderWidth(0))
 							}),
-						)
-					})
-					ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
-						ui.Text("发送失败").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.88)))
-					})
-					ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
-						ui.Text("已停止").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
+							ui.Animate(&ui.Transition{Colors: true, Animation: animBotSwitch180}),
+						).Children(func() {
+						ui.Dynamic(func() {
+							if rp := replyPreviewMemo.Get(); rp != nil {
+								renderQuotePreviewInline(sh, bot, *rp, true, bindings)
+							}
+						})
+						ui.Dynamic(func() {
+							if atts := attachmentsMemo.Get(); len(atts) > 0 {
+								renderMessageAttachments(sh, bot, atts, true, bindings)
+							}
+						})
+						ui.Show(func() bool { return strings.TrimSpace(contentMemo.Get()) != "" }, func() {
+							ui.Text(contentMemo).Selectable().Style(
+								s.FontSize(13.5),
+								s.LineHeight(1.55),
+								s.Dynamic(func() s.Attr {
+									return s.TextColor(botBubbleTextColor(sh, bot.ID))
+								}),
+							)
+						})
+						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
+							ui.Text("发送失败").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.88)))
+						})
+						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
+							ui.Text("已停止").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
+						})
 					})
 				})
-
-				renderMessageHoverBar(sh, bot, msgID, msgMemo, peekLiveRun, isUser, bindings)
 				return
 			}
 
-			// V4.3 Silent Assistant Bubble + V2.2 Read-Only Tool Status & 6-State Write Confirmation Cards
-			ui.Column().Style(s.MaxWidth(560), s.Gap(6)).Children(func() {
-				showTextBubble := ui.NewMemo(func() bool {
-					if liveRunForMsg() != nil {
+			// V2.4-A / V2.4.1 Assistant Message:
+			// - Zero empty bubbles before first visible character (native Kage Bot-avatar Shimmer instead)
+			// - Outer right-bottom side actions (Quote + Copy icons) + hover minute timestamp
+			// - Bottom horizontal web_search citation pills + write-only collapsible receipts + 6-state approval cards
+			shimmerStatusMemo := ui.NewMemo(func() string {
+				liveRun := liveRunForMsg()
+				if liveRun == nil {
+					return ""
+				}
+				if liveRun.StatusText != nil {
+					if st := strings.TrimSpace(liveRun.StatusText.Get()); st != "" {
+						return st
+					}
+				}
+				if liveRun.ToolStatus != nil {
+					if ts := strings.TrimSpace(liveRun.ToolStatus.Get()); ts != "" {
+						return ts
+					}
+				}
+				return ""
+			})
+
+			showTextBubble := ui.NewMemo(func() bool {
+				if liveRun := liveRunForMsg(); liveRun != nil {
+					if liveRun.HasVisibleText != nil && liveRun.HasVisibleText.Get() {
 						return true
 					}
-					if strings.TrimSpace(contentMemo.Get()) != "" {
+					if liveRun.Text != nil && model.HasVisibleBodyText(liveRun.Text.Get()) {
 						return true
 					}
-					if replyPreviewMemo.Get() != nil || parentAttachmentNoticeMemo.Get() != "" {
-						return true
+				}
+				if model.HasVisibleBodyText(contentMemo.Get()) {
+					return true
+				}
+				if replyPreviewMemo.Get() != nil || parentAttachmentNoticeMemo.Get() != "" {
+					return true
+				}
+				if len(citationsMemo.Get()) > 0 {
+					return true
+				}
+				st := statusMemo.Get()
+				if st == protocol.MessageStatusStopped || st == protocol.MessageStatusFailed {
+					return true
+				}
+				return false
+			})
+
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				// Pre-body native Kage Shimmer row in assistant left slot (zero bubble container)
+				ui.Dynamic(func() {
+					if showTextBubble.Get() {
+						return
 					}
-					st := statusMemo.Get()
-					if st == protocol.MessageStatusStopped || st == protocol.MessageStatusFailed {
-						return true
+					if txt := shimmerStatusMemo.Get(); txt != "" {
+						renderBotShimmerStatusRow(sh, bot, txt)
 					}
-					return len(approvalsMemo.Get()) == 0
 				})
 
+				// Visible assistant bubble + outer right-bottom side actions
 				ui.Show(showTextBubble, func() {
-					ui.Column().Style(
-						s.Background(assistantBubbleColor()),
-						s.Radius(18),
-						s.Padding(13, 16),
-						s.Gap(6),
-						s.Dynamic(func() s.Attr {
-							seq := seqMemo.Get()
-							if bindings.HighlightedSeq.Get() == seq && seq > 0 {
-								return s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID)))
-							}
-							return s.BorderWidth(0)
-						}),
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Align(s.End),
+						s.Justify(s.Start),
+						s.Gap(8),
 					).Children(func() {
-						ui.Dynamic(func() {
-							if rp := replyPreviewMemo.Get(); rp != nil {
-								renderQuotePreviewInline(sh, bot, *rp, false, bindings)
-							}
-						})
-						ui.Show(func() bool { return parentAttachmentNoticeMemo.Get() != "" }, func() {
-							ui.Text(parentAttachmentNoticeMemo).Style(
-								s.FontSize(11.5),
-								s.TextColor(s.Palette.TextMuted),
-								s.LineHeight(1.4),
-							)
-						})
+						ui.Column().
+							Label("助手消息气泡").
+							Tooltip(formatFullMinuteTooltip(msgMemo.Peek().CreatedAt)).
+							Style(
+								s.MaxWidth(560),
+								s.Shrink(1),
+								s.MinWidth(0),
+								s.Background(assistantBubbleColor()),
+								s.Radius(18),
+								s.Padding(13, 16),
+								s.Gap(6),
+								s.Dynamic(func() s.Attr {
+									seq := seqMemo.Get()
+									if bindings.HighlightedSeq.Get() == seq && seq > 0 {
+										return s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID)))
+									}
+									return s.BorderWidth(0)
+								}),
+								ui.Animate(&ui.Transition{Opacity: true, Animation: animHover140}),
+								s.Enter(s.Opacity(0)),
+							).Children(func() {
+							ui.Dynamic(func() {
+								if rp := replyPreviewMemo.Get(); rp != nil {
+									renderQuotePreviewInline(sh, bot, *rp, false, bindings)
+								}
+							})
+							ui.Show(func() bool { return parentAttachmentNoticeMemo.Get() != "" }, func() {
+								ui.Text(parentAttachmentNoticeMemo).Style(
+									s.FontSize(11.5),
+									s.TextColor(s.Palette.TextMuted),
+									s.LineHeight(1.4),
+								)
+							})
 
-						// V2.2 Read-Only Tool Light Live Status (collapses smoothly on completion with 0 JSON logs)
-						ui.Dynamic(func() {
-							liveRun := liveRunForMsg()
-							if liveRun == nil || liveRun.ToolStatus == nil {
-								return
+							// Markdown body (reactively switches between markdown.Stream and markdown.View on ActiveRunVersion)
+							openExternal := func(rawURL string) {
+								if err := model.ValidateExternalCitationURL(rawURL); err != nil {
+									if sh != nil && sh.App != nil && sh.App.OnToast != nil {
+										sh.App.OnToast("无法打开链接", err.Error(), "warning")
+									}
+									return
+								}
+								opener := defaultOpenExternalURL
+								if sh != nil && sh.OpenExternalURL != nil {
+									opener = sh.OpenExternalURL
+								}
+								if err := opener(rawURL); err != nil && sh != nil && sh.App != nil && sh.App.OnToast != nil {
+									sh.App.OnToast("打开链接失败", err.Error(), "warning")
+								}
 							}
-							ui.Show(func() bool { return strings.TrimSpace(liveRun.ToolStatus.Get()) != "" }, func() {
-								renderReadOnlyToolStatusRow(sh, liveRun.ToolStatus)
+							mdOpts := &markdown.Options{
+								Theme:              assistantMarkdownTheme,
+								PreserveLineBreaks: true,
+								OnLink: func(dest string) bool {
+									if strings.HasPrefix(dest, "citation:") {
+										idxStr := strings.TrimPrefix(dest, "citation:")
+										idx, err := strconv.Atoi(idxStr)
+										if err == nil && idx > 0 {
+											for i, c := range citationsMemo.Peek() {
+												ci := c.Index
+												if ci <= 0 {
+													ci = i + 1
+												}
+												if ci == idx {
+													openExternal(c.URL)
+													return true
+												}
+											}
+										}
+										return true
+									}
+									openExternal(dest)
+									return true
+								},
+								LinkColor: func(dest string) (s.Color, bool) {
+									if strings.HasPrefix(dest, "citation:") {
+										return botAccentColor(sh, bot.ID), true
+									}
+									return s.Color{}, false
+								},
+								Menu: func(menu *ui.Menu, _ string) {
+									menu.Item("引用").OnClick(func() {
+										cp := msgMemo.Peek()
+										bindings.QuoteTarget.Set(&cp)
+									})
+								},
+							}
+							ui.Dynamic(func() {
+								if liveRun := liveRunForMsg(); liveRun != nil {
+									markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
+								} else {
+									rawBody := contentMemo.Get()
+									if cits := citationsMemo.Get(); len(cits) > 0 {
+										rawBody = linkifyInlineCitations(rawBody, cits)
+									}
+									markdown.View(rawBody, mdOpts)
+								}
+							})
+
+							// V2.4-A web_search bottom horizontal citation pills
+							renderMessageCitationsBar(sh, citationsMemo)
+
+							ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
+								ui.Text("已停止").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+							})
+							ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
+								ui.Text("生成失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
 							})
 						})
 
-						// Markdown body (reactively switches between markdown.Stream and markdown.View on ActiveRunVersion)
-						mdOpts := &markdown.Options{
-							Theme:              assistantMarkdownTheme,
-							PreserveLineBreaks: true,
-							Menu: func(menu *ui.Menu, _ string) {
-								menu.Item("引用").OnClick(func() {
-									cp := msgMemo.Peek()
-									bindings.QuoteTarget.Set(&cp)
-								})
-							},
-						}
-						ui.Dynamic(func() {
-							if liveRun := liveRunForMsg(); liveRun != nil {
-								markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
-							} else {
-								markdown.View(contentMemo.Get(), mdOpts)
-							}
-						})
-
-						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
-							ui.Text("已停止").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
-						})
-						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
-							ui.Text("生成失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
-						})
+						renderSideMessageActions(sh, bot, msgID, msgMemo, createdAtMemo, peekLiveRun, false, bindings)
 					})
 				})
 
-				// V2.2 Inline Write-Operation Confirmation Cards (6 states, shared by Main & Standalone windows)
-				renderToolApprovalsList(sh, approvalsMemo, bindings.HighlightedApprovalID)
+				// Post-body Shimmer row (8px below existing assistant bubble when model invokes further tools)
+				ui.Dynamic(func() {
+					if !showTextBubble.Get() {
+						return
+					}
+					if txt := shimmerStatusMemo.Get(); txt != "" {
+						renderBotShimmerStatusRow(sh, bot, txt)
+					}
+				})
 
-				renderMessageHoverBar(sh, bot, msgID, msgMemo, peekLiveRun, isUser, bindings)
+				// V2.4-A Write-only compact transparent receipt bars (strictly capsule_mode == "receipt")
+				renderWriteToolReceiptsList(sh, receiptTracesMemo)
+
+				// V2.2 / V2.4-A Inline Write-Operation Confirmation Cards (6 states, shared by Main & Standalone windows)
+				renderToolApprovalsList(sh, approvalsMemo, bindings.HighlightedApprovalID)
 			})
 		})
+	})
+}
+
+// linkifyInlineCitations turns standalone inline [N] references matching cits into clickable
+// markdown links ([\[N\]](citation:N)) while skipping fenced code blocks, inline code spans,
+// and existing markdown links.
+func linkifyInlineCitations(content string, cits []protocol.CitationDTO) string {
+	if content == "" || len(cits) == 0 || !strings.Contains(content, "[") {
+		return content
+	}
+	validIdx := make(map[int]bool, len(cits))
+	for i, c := range cits {
+		idx := c.Index
+		if idx <= 0 {
+			idx = i + 1
+		}
+		validIdx[idx] = true
+	}
+
+	var b strings.Builder
+	b.Grow(len(content) + len(cits)*16)
+	lines := strings.Split(content, "\n")
+	inFence := false
+	for li, line := range lines {
+		if li > 0 {
+			b.WriteByte('\n')
+		}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			b.WriteString(line)
+			continue
+		}
+		if inFence || !strings.Contains(line, "[") {
+			b.WriteString(line)
+			continue
+		}
+		inCode := false
+		for i := 0; i < len(line); {
+			ch := line[i]
+			if ch == '`' {
+				inCode = !inCode
+				b.WriteByte(ch)
+				i++
+				continue
+			}
+			if !inCode && ch == '[' {
+				// Avoid rewriting already-escaped \[ or nested link text after !
+				if i > 0 && (line[i-1] == '\\' || line[i-1] == '!') {
+					b.WriteByte(ch)
+					i++
+					continue
+				}
+				j := i + 1
+				for j < len(line) && line[j] >= '0' && line[j] <= '9' {
+					j++
+				}
+				if j > i+1 && j < len(line) && line[j] == ']' {
+					// Skip if already followed by '(' or '[' (existing markdown link/reference)
+					nextCh := byte(0)
+					if j+1 < len(line) {
+						nextCh = line[j+1]
+					}
+					if nextCh != '(' && nextCh != '[' {
+						num, err := strconv.Atoi(line[i+1 : j])
+						if err == nil && validIdx[num] {
+							fmt.Fprintf(&b, `[\[`+"%d"+`\]](citation:%d)`, num, num)
+							i = j + 1
+							continue
+						}
+					}
+				}
+			}
+			b.WriteByte(ch)
+			i++
+		}
+	}
+	return b.String()
+}
+
+func renderMessageCitationsBar(sh *ShellUI, citationsMemo *ui.Memo[[]protocol.CitationDTO]) {
+	ui.Dynamic(func() {
+		cits := citationsMemo.Get()
+		if len(cits) == 0 {
+			return
+		}
+		ui.Row().
+			Label("来源引用列表").
+			Style(
+				s.Width(s.Fill),
+				s.Wrap(true),
+				s.Align(s.Center),
+				s.Gap(6),
+				s.PaddingTop(6),
+				s.BorderWidth(1, 0, 0, 0),
+				s.BorderColor(insetDividerColor()),
+			).
+			Children(func() {
+				for i, item := range cits {
+					c := item
+					idx := c.Index
+					if idx <= 0 {
+						idx = i + 1
+					}
+					shortLabel := strings.TrimSpace(c.Domain)
+					if shortLabel == "" {
+						shortLabel = truncateText(c.Title, 18)
+					}
+					if shortLabel == "" {
+						shortLabel = "网页来源"
+					}
+					pillText := fmt.Sprintf("[%d] %s", idx, shortLabel)
+
+					tipParts := make([]string, 0, 3)
+					if t := strings.TrimSpace(c.Title); t != "" {
+						tipParts = append(tipParts, t)
+					}
+					if pub := strings.TrimSpace(c.PublishedAt); pub != "" {
+						tipParts = append(tipParts, pub)
+					}
+					if dom := strings.TrimSpace(c.Domain); dom != "" && len(tipParts) == 0 {
+						tipParts = append(tipParts, dom)
+					}
+					tip := strings.Join(tipParts, " · ")
+
+					ui.ButtonBase().
+						Label(pillText).
+						Tooltip(tip).
+						Style(
+							s.Padding(3, 9),
+							s.Radius(999),
+							s.Background(elevatedSurfaceColor()),
+							s.BorderWidth(1),
+							s.BorderColor(insetGroupBorderColor()),
+							s.Hover(s.Background(hoverSurfaceColor())),
+							s.Pressed(s.Scale(0.96)),
+							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+						).
+						OnClick(func() {
+							if err := model.ValidateExternalCitationURL(c.URL); err != nil {
+								if sh != nil && sh.App != nil && sh.App.OnToast != nil {
+									sh.App.OnToast("无法打开链接", err.Error(), "warning")
+								}
+								return
+							}
+							opener := defaultOpenExternalURL
+							if sh != nil && sh.OpenExternalURL != nil {
+								opener = sh.OpenExternalURL
+							}
+							if err := opener(c.URL); err != nil && sh != nil && sh.App != nil && sh.App.OnToast != nil {
+								sh.App.OnToast("打开链接失败", err.Error(), "warning")
+							}
+						}).
+						Children(func() {
+							ui.Text(pillText).Style(
+								s.FontSize(11.5),
+								s.TextColor(s.Palette.TextMuted),
+								s.SingleLine(true),
+								tnumAttr(),
+							)
+						})
+				}
+			})
 	})
 }
 
@@ -965,81 +1273,176 @@ func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.Quot
 	})
 }
 
-func renderMessageHoverBar(
+// renderSideMessageActions renders the V2.4.1 outer bottom-edge lightweight action icons
+// (Quote + Copy, 15x15px icons inside 26x26px radius-7 hit areas, 4px gap, 4px bottom inset)
+// plus the fixed-height hover minute timestamp directly above them, and keeps Retry always visible
+// on failed / 0-char canceled user messages.
+func renderSideMessageActions(
 	sh *ShellUI,
 	bot protocol.BotDTO,
 	msgID string,
 	msgMemo *ui.Memo[protocol.MessageDTO],
+	createdAtMemo *ui.Memo[time.Time],
 	peekLiveRun func() *model.ActiveRunStream,
 	isUser bool,
 	bindings chatViewBindings,
 ) {
-	// Hover action bar (#8: smooth 150ms fade + subtle 2px slide-up on row hover; retryable stays visible)
-	bar := ui.Row().Style(
-		s.Align(s.Center),
-		s.Gap(2),
-		s.Padding(1, 2),
-		s.Dynamic(func() s.Attr {
-			if isUser && sh.App.RetryableMsgIDs.Get()[msgID] {
-				return s.Of(s.Opacity(1), s.Y(0))
-			}
-			return s.Of(s.Opacity(0), s.Y(2), s.GroupHover(s.Opacity(1), s.Y(0)))
-		}),
-		ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animHover150}),
-	)
-
-	miniAct := func(label string, col s.Color, onClick func()) {
-		ui.ButtonBase().
-			Label(label).
-			Style(
-				s.Padding(3, 7),
-				s.Radius(6),
-				s.Hover(s.Background(hoverSurfaceColor())),
-				s.Pressed(s.Scale(0.93)),
-				ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
-			).
-			OnClick(onClick).
-			Children(func() {
-				ui.Text(label).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(col))
-			})
-	}
-
-	bar.Children(func() {
-		if !isUser {
-			miniAct("复制", textTertiaryColor(), func() {
-				copyMessageToClipboard(sh, msgMemo.Peek(), peekLiveRun())
-			})
+	copied := ui.NewSignal(false)
+	var cancelCopyTimer func()
+	var copyGen uint64
+	alive := true
+	uiCtx := ui.Current()
+	ui.OnCleanup(func() {
+		alive = false
+		copyGen++
+		if cancelCopyTimer != nil {
+			cancelCopyTimer()
+			cancelCopyTimer = nil
 		}
-		miniAct("引用", textTertiaryColor(), func() {
-			cp := msgMemo.Peek()
-			bindings.QuoteTarget.Set(&cp)
+	})
+
+	sideAlign := s.Start
+	if isUser {
+		sideAlign = s.End
+	}
+	iconDefaultCol := s.LightDark(s.Hex("#8E929E"), s.Hex("#7B8090"))
+
+	ui.Column().Style(
+		s.NoShrink(true),
+		s.PaddingBottom(4),
+		s.Gap(2),
+		s.Align(sideAlign),
+	).Children(func() {
+		// Hover-only minute-accurate timestamp directly above side actions (fixed height -> zero jitter)
+		ui.Box().Style(
+			s.Height(15),
+			s.Align(s.Center),
+			s.Opacity(0),
+			s.GroupHover(s.Opacity(1)),
+			ui.Animate(&ui.Transition{Opacity: true, Animation: animHover140}),
+		).Children(func() {
+			ui.Text(func() string {
+				return formatHoverMinuteTime(createdAtMemo.Get())
+			}).Style(
+				s.FontSize(11),
+				s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true),
+				tnumAttr(),
+			)
 		})
-		if isUser {
-			ui.Show(func() bool { return sh.App.RetryableMsgIDs.Get()[msgID] }, func() {
+
+		// Bottom-edge side actions row
+		ui.Row().Style(
+			s.Align(s.Center),
+			s.Gap(4),
+		).Children(func() {
+			// Always-visible Retry button for failed / 0-char stopped user messages
+			if isUser {
+				ui.Show(func() bool { return sh.App.RetryableMsgIDs.Get()[msgID] }, func() {
+					ui.ButtonBase().
+						Label("重试").
+						Tooltip("重新发送").
+						Style(
+							s.Height(26),
+							s.Padding(0, 7),
+							s.Radius(7),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Hover(s.Background(hoverSurfaceColor())),
+							s.Pressed(s.Scale(0.93)),
+							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+						).
+						OnClick(func() {
+							snap := msgMemo.Peek()
+							go func() { _, _ = sh.App.RetryUserMessage(context.Background(), bot.ID, snap) }()
+						}).
+						Children(func() {
+							ui.Text("重试").Style(
+								s.FontSize(11.5),
+								s.FontWeight(s.Medium),
+								s.Dynamic(func() s.Attr {
+									return s.TextColor(botAccentColor(sh, bot.ID))
+								}),
+							)
+						})
+				})
+			}
+
+			// Hover-fading borderless Quote + Copy icon pair (26x26 hit area, 15x15 icons, 4px gap)
+			ui.Row().Style(
+				s.Align(s.Center),
+				s.Gap(4),
+				s.Opacity(0),
+				s.GroupHover(s.Opacity(1)),
+				ui.Animate(&ui.Transition{Opacity: true, Animation: animHover140}),
+			).Children(func() {
+				// Quote icon button
 				ui.ButtonBase().
-					Label("重试").
+					Label("引用").
+					Tooltip("引用").
 					Style(
-						s.Padding(3, 7),
-						s.Radius(6),
+						s.Size(26),
+						s.Radius(7),
+						s.Background(s.Transparent),
+						s.BorderWidth(0),
+						s.Align(s.Center),
+						s.Justify(s.Center),
 						s.Hover(s.Background(hoverSurfaceColor())),
-						s.Pressed(s.Scale(0.93)),
+						s.Pressed(s.Scale(0.92)),
 						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 					).
 					OnClick(func() {
-						snap := msgMemo.Peek()
-						go func() { _, _ = sh.App.RetryUserMessage(context.Background(), bot.ID, snap) }()
+						cp := msgMemo.Peek()
+						bindings.QuoteTarget.Set(&cp)
 					}).
 					Children(func() {
-						ui.Text("重试").Style(
-							s.FontSize(11),
-							s.FontWeight(s.Medium),
-							s.Dynamic(func() s.Attr {
-								return s.TextColor(botAccentColor(sh, bot.ID))
-							}),
-						)
+						ui.Icon(svgReply).Style(s.Size(15), s.TextColor(iconDefaultCol))
+					})
+
+				// Copy icon button (switches to brand-green checkmark for 1.2s on click)
+				ui.ButtonBase().
+					Label("复制").
+					Tooltip("复制").
+					Style(
+						s.Size(26),
+						s.Radius(7),
+						s.Background(s.Transparent),
+						s.BorderWidth(0),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Hover(s.Background(hoverSurfaceColor())),
+						s.Pressed(s.Scale(0.92)),
+						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+					).
+					OnClick(func() {
+						copyMessageToClipboard(sh, msgMemo.Peek(), peekLiveRun())
+						copied.Set(true)
+						copyGen++
+						gen := copyGen
+						if cancelCopyTimer != nil {
+							cancelCopyTimer()
+							cancelCopyTimer = nil
+						}
+						if uiCtx != nil {
+							cancelCopyTimer = uiCtx.After(1200*time.Millisecond, func() {
+								if !alive || copyGen != gen {
+									return
+								}
+								copied.Set(false)
+							})
+						}
+					}).
+					Children(func() {
+						ui.Dynamic(func() {
+							if copied.Get() {
+								ui.Icon(svgCheck).Style(s.Size(15), s.TextColor(s.Palette.Accent))
+								return
+							}
+							ui.Icon(svgCopy).Style(s.Size(15), s.TextColor(iconDefaultCol))
+						})
 					})
 			})
-		}
+		})
 	})
 }
 
