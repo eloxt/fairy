@@ -53,6 +53,50 @@ func (p *ExternalToolProvider) Definitions(ctx context.Context, execCtx agent.Ex
 	return out
 }
 
+func (p *ExternalToolProvider) Descriptors(ctx context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
+	resolved := p.svc.resolveActiveTools(ctx, execCtx.UserID, execCtx.BotID)
+	out := make([]agent.ToolDescriptor, 0, len(resolved))
+	for _, rt := range resolved {
+		src := agent.ToolSourceConnectorOAuth
+		rawMCP := ""
+		if !rt.isBuiltin {
+			src = agent.ToolSourceRemoteMCP
+			rawMCP = rt.mcpTool.Name
+		}
+		risk := agent.RiskL1Read
+		capsule := agent.CapsuleModeReadGroup
+		if rt.RequiresApproval {
+			if rt.RiskLevel == protocol.ToolApprovalRiskDestructive {
+				risk = agent.RiskL3Exec
+			} else {
+				risk = agent.RiskL2Write
+			}
+			capsule = agent.CapsuleModeApproval
+		}
+		domain := rt.ServiceLabel
+		if domain == "" {
+			domain = "外部扩展"
+		}
+		out = append(out, agent.ToolDescriptor{
+			ID:             rt.LLMName,
+			Source:         src,
+			SourceKey:      rt.SourceKey,
+			Target:         agent.ExecutionTargetServer,
+			RiskLevel:      risk,
+			AlwaysLoaded:   false,
+			DisplayLabel:   rt.ServiceLabel + " · " + rt.LLMName,
+			RunningLabel:   rt.DisplayStatus,
+			ActionLabel:    rt.ServiceLabel,
+			CapsuleMode:    capsule,
+			DomainGroup:    domain,
+			SearchKeywords: []string{rt.ServiceLabel, rt.SourceKey, rt.LLMName, rawMCP},
+			RawMCPName:     rawMCP,
+			Definition:     rt.Definition,
+		})
+	}
+	return out
+}
+
 func requiresApprovalForContext(rt resolvedTool, execCtx agent.ExecutionContext) bool {
 	if rt.RequiresApproval {
 		return true
@@ -105,25 +149,46 @@ func (p *ExternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 		if rt.LLMName != call.Name {
 			continue
 		}
+		l2Remembered := false
 		if requiresApprovalForContext(rt, execCtx) {
-			err := errors.New("write tool requires explicit user approval before execution")
-			return agent.ToolExecutionResult{
-				Content: err.Error(),
-				IsError: true,
-			}, err
+			isDestructive := rt.RiskLevel == protocol.ToolApprovalRiskDestructive || rt.mcpDestr
+			if !isDestructive && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == rt.LLMName {
+				l2Remembered = true
+			} else {
+				err := errors.New("write tool requires explicit user approval before execution")
+				return agent.ToolExecutionResult{
+					Content: err.Error(),
+					IsError: true,
+				}, err
+			}
+		}
+		capsule := agent.CapsuleModeReadGroup
+		if l2Remembered {
+			capsule = agent.CapsuleModeReceipt
 		}
 		if rt.isBuiltin {
 			content, summary, err := p.svc.executeBuiltinTool(ctx, execCtx.UserID, rt.builtin, call.Arguments, "")
 			if err != nil {
 				return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
 			}
-			return agent.ToolExecutionResult{Content: content, Summary: summary}, nil
+			return agent.ToolExecutionResult{
+				Content:     content,
+				Summary:     summary,
+				CapsuleMode: capsule,
+				ActionLabel: rt.ServiceLabel,
+			}, nil
 		}
 		content, summary, isErr, err := p.svc.executeMCPTool(ctx, rt.mcpServer, rt.mcpTool, call.Arguments)
 		if err != nil {
 			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
 		}
-		return agent.ToolExecutionResult{Content: content, Summary: summary, IsError: isErr}, nil
+		return agent.ToolExecutionResult{
+			Content:     content,
+			Summary:     summary,
+			IsError:     isErr,
+			CapsuleMode: capsule,
+			ActionLabel: rt.ServiceLabel,
+		}, nil
 	}
 	err := fmt.Errorf("external tool %q is not available for this bot", call.Name)
 	return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err

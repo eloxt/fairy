@@ -25,12 +25,22 @@ type Message struct {
 	TopicSegmentID      *string
 	RecallMeta          *protocol.RecallMetaDTO
 	MemoryEvents        []protocol.MemoryEventDTO
+	ToolTraces          []protocol.ToolTraceDTO
+	Citations           []protocol.CitationDTO
 	TokenCount          int
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
 }
 
 func (m Message) ToDTO() protocol.MessageDTO {
+	var traces []protocol.ToolTraceDTO
+	if len(m.ToolTraces) > 0 {
+		traces = append([]protocol.ToolTraceDTO(nil), m.ToolTraces...)
+	}
+	var citations []protocol.CitationDTO
+	if len(m.Citations) > 0 {
+		citations = append([]protocol.CitationDTO(nil), m.Citations...)
+	}
 	return protocol.MessageDTO{
 		ID:                  m.ID,
 		BotID:               m.BotID,
@@ -45,6 +55,8 @@ func (m Message) ToDTO() protocol.MessageDTO {
 		TopicSegmentID:      m.TopicSegmentID,
 		RecallMeta:          m.RecallMeta,
 		MemoryEvents:        m.MemoryEvents,
+		ToolTraces:          traces,
+		Citations:           citations,
 		TokenCount:          m.TokenCount,
 		CreatedAt:           m.CreatedAt,
 		UpdatedAt:           m.UpdatedAt,
@@ -75,17 +87,19 @@ const (
 )
 
 type TopicSegment struct {
-	ID          string
-	BotID       string
-	UserID      string
-	StartSeq    int64
-	EndSeq      int64
-	Summary     string
-	KeyEntities []string
-	Embedding   []float32
-	Status      TopicSegmentStatus
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID                        string
+	BotID                     string
+	UserID                    string
+	StartSeq                  int64
+	EndSeq                    int64
+	Summary                   string
+	KeyEntities               []string
+	Embedding                 []float32
+	LoadedTools               []string
+	ToolOutputsClearedThrough int64
+	Status                    TopicSegmentStatus
+	CreatedAt                 time.Time
+	UpdatedAt                 time.Time
 }
 
 type ScoredTopicSegment struct {
@@ -240,6 +254,7 @@ const (
 	JobKindTTLSweep       BGJobKind = "ttl_sweep"
 	JobKindAttachmentGC   BGJobKind = "attachment_gc"
 	JobKindApprovalExpire BGJobKind = "approval_expire"
+	JobKindOverflowGC     BGJobKind = "overflow_gc"
 )
 
 // Attachment represents a user-uploaded multimodal image or document stored in V2.1.

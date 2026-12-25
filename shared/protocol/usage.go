@@ -13,11 +13,12 @@ const (
 	CallTypeContextCompact  UsageCallType = "context_compact"
 	CallTypeMemoryEmbedding UsageCallType = "memory_embedding"
 	CallTypeScheduledRun    UsageCallType = "scheduled_run"
+	CallTypeToolSearch      UsageCallType = "tool_search"
 )
 
 func (c UsageCallType) IsValid() bool {
 	switch c {
-	case CallTypeChatMain, CallTypeMemoryExtract, CallTypeContextCompact, CallTypeMemoryEmbedding, CallTypeScheduledRun:
+	case CallTypeChatMain, CallTypeMemoryExtract, CallTypeContextCompact, CallTypeMemoryEmbedding, CallTypeScheduledRun, CallTypeToolSearch:
 		return true
 	default:
 		return false
@@ -37,7 +38,7 @@ func CallTypeToGroup(c UsageCallType) UsageCallGroup {
 	switch c {
 	case CallTypeChatMain:
 		return CallGroupChat
-	case CallTypeMemoryExtract, CallTypeContextCompact:
+	case CallTypeMemoryExtract, CallTypeContextCompact, CallTypeToolSearch:
 		return CallGroupBackgroundMemory
 	case CallTypeMemoryEmbedding:
 		return CallGroupEmbedding

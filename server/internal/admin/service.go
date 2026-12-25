@@ -15,6 +15,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
+	"github.com/eloxt/fairy/server/internal/webtools"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -26,9 +27,12 @@ type Service struct {
 	usageSvc            *usage.Service
 	bus                 realtime.RealtimeBus
 	catalogSvc          *modelcatalog.Service
+	webToolsSvc         *webtools.Service
 	discoveryHTTPClient *http.Client
 	secretKey           string
 	onUserDisabled      func(context.Context, string)
+	onModelUpdated      func(context.Context, store.Model)
+	overflowStatsFn     func(context.Context) (*protocol.ToolOverflowStatsDTO, error)
 	nowFn               func() time.Time
 }
 
@@ -38,6 +42,18 @@ func (s *Service) SetSecretKey(secretKey string) {
 
 func (s *Service) SetOnUserDisabled(fn func(context.Context, string)) {
 	s.onUserDisabled = fn
+}
+
+func (s *Service) SetOnModelUpdated(fn func(context.Context, store.Model)) {
+	s.onModelUpdated = fn
+}
+
+func (s *Service) SetWebToolsService(svc *webtools.Service) {
+	s.webToolsSvc = svc
+}
+
+func (s *Service) SetOverflowStatsProvider(fn func(context.Context) (*protocol.ToolOverflowStatsDTO, error)) {
+	s.overflowStatsFn = fn
 }
 
 func (s *Service) SetModelCatalog(cat *modelcatalog.Service) {
@@ -525,6 +541,9 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 	if err != nil {
 		return protocol.AdminModelDTO{}, err
 	}
+	if s.onModelUpdated != nil {
+		s.onModelUpdated(ctx, created)
+	}
 	return s.modelToAdminDTO(created), nil
 }
 
@@ -660,6 +679,9 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 	if err != nil {
 		return protocol.AdminModelDTO{}, err
 	}
+	if s.onModelUpdated != nil {
+		s.onModelUpdated(ctx, updated)
+	}
 	return s.modelToAdminDTO(updated), nil
 }
 
@@ -689,6 +711,9 @@ func (s *Service) ActivateModel(ctx context.Context, modelID string) (protocol.A
 	})
 	if err != nil {
 		return protocol.ActivateModelResponse{}, err
+	}
+	if s.onModelUpdated != nil {
+		s.onModelUpdated(ctx, activated)
 	}
 
 	dtos := make([]protocol.AdminModelDTO, 0, len(allModels))
@@ -837,6 +862,16 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 			}
 		}
 		trackTime(rec.UpdatedAt)
+	}
+	if s.webToolsSvc != nil {
+		if wsCfg, wsErr := s.webToolsSvc.GetConfig(ctx); wsErr == nil {
+			dto.WebSearch = &wsCfg
+		}
+	}
+	if s.overflowStatsFn != nil {
+		if stats, stErr := s.overflowStatsFn(ctx); stErr == nil && stats != nil {
+			dto.ToolOverflowStats = stats
+		}
 	}
 	dto.UpdatedAt = latestUpdated
 	return dto, nil
@@ -1057,4 +1092,25 @@ func (s *Service) UpdateEmbeddingConfig(ctx context.Context, req protocol.Update
 
 func (s *Service) GetGlobalUsage(ctx context.Context, q usage.AdminQuery) (protocol.AdminUsageResponse, error) {
 	return s.usageSvc.GetAdminUsage(ctx, q)
+}
+
+func (s *Service) GetWebSearchConfig(ctx context.Context) (protocol.WebSearchConfigDTO, error) {
+	if s.webToolsSvc == nil {
+		return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusServiceUnavailable, protocol.ErrInternal, "web search service not configured")
+	}
+	return s.webToolsSvc.GetConfig(ctx)
+}
+
+func (s *Service) UpdateWebSearchConfig(ctx context.Context, req protocol.UpdateWebSearchConfigRequest) (protocol.WebSearchConfigDTO, error) {
+	if s.webToolsSvc == nil {
+		return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusServiceUnavailable, protocol.ErrInternal, "web search service not configured")
+	}
+	return s.webToolsSvc.UpdateConfig(ctx, req)
+}
+
+func (s *Service) TestWebSearch(ctx context.Context, req protocol.TestWebSearchRequest) (protocol.TestWebSearchResponse, error) {
+	if s.webToolsSvc == nil {
+		return protocol.TestWebSearchResponse{}, httpx.NewError(http.StatusServiceUnavailable, protocol.ErrInternal, "web search service not configured")
+	}
+	return s.webToolsSvc.TestSearch(ctx, req)
 }

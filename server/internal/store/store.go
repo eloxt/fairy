@@ -481,4 +481,15 @@ type Store interface {
 	ReclaimStaleRunningScheduleRuns(ctx context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ScheduleRun, error)
 	ConvergeOrphanOnceSchedules(ctx context.Context, staleBefore time.Time, now time.Time, limit int) ([]Schedule, error)
 	CancelPendingToolApprovalsBySchedule(ctx context.Context, userID, scheduleID string, now time.Time) ([]ToolApproval, error)
+
+	// V2.4-A: Tool Engine v2 monotonic loaded_tools, output watermark, tool traces/citations,
+	// verbal approval audit, and content-addressed overflow blobs.
+	UpdateTopicSegmentToolState(ctx context.Context, userID, segmentID string, loadedTools []string, clearedThrough *int64) (TopicSegment, error)
+	AppendMessageToolTraces(ctx context.Context, userID, botID, msgID string, traces []protocol.ToolTraceDTO, citations []protocol.CitationDTO) (Message, error)
+	ClaimToolApprovalForExecutionWithAudit(ctx context.Context, userID, approvalID string, audit ToolApprovalDecisionAudit, now time.Time) (ToolApproval, bool, error)
+	CancelToolApprovalWithAudit(ctx context.Context, userID, approvalID string, audit ToolApprovalDecisionAudit, now time.Time) (ToolApproval, bool, error)
+	UpsertToolOverflow(ctx context.Context, blob ToolOverflowBlob) (ToolOverflowBlob, error)
+	GetToolOverflow(ctx context.Context, userID, refID string, now time.Time) (ToolOverflowBlob, error)
+	DeleteExpiredToolOverflows(ctx context.Context, now time.Time, limit int) (int64, int64, error)
+	GetToolOverflowStats(ctx context.Context) (ToolOverflowStats, error)
 }

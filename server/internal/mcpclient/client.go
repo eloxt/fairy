@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -252,14 +253,62 @@ func SafeToolName(serverID, rawToolName string) string {
 func sanitizeIdent(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
+	prevUnderscore := false
 	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
 			b.WriteRune(r)
+			prevUnderscore = false
 		} else {
-			b.WriteByte('_')
+			if !prevUnderscore {
+				b.WriteByte('_')
+				prevUnderscore = true
+			}
 		}
 	}
 	return strings.Trim(b.String(), "_")
+}
+
+const sseFallbackTTL = 15 * time.Minute
+
+var (
+	sseFallbackMu    sync.RWMutex
+	sseFallbackUntil = make(map[string]time.Time)
+)
+
+func shouldPreferSSEFallback(endpoint string) bool {
+	sseFallbackMu.RLock()
+	exp, ok := sseFallbackUntil[endpoint]
+	sseFallbackMu.RUnlock()
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		sseFallbackMu.Lock()
+		delete(sseFallbackUntil, endpoint)
+		sseFallbackMu.Unlock()
+		return false
+	}
+	return true
+}
+
+func markSSEFallback(endpoint string) {
+	sseFallbackMu.Lock()
+	sseFallbackUntil[endpoint] = time.Now().Add(sseFallbackTTL)
+	sseFallbackMu.Unlock()
+}
+
+func clearSSEFallback(endpoint string) {
+	sseFallbackMu.Lock()
+	delete(sseFallbackUntil, endpoint)
+	sseFallbackMu.Unlock()
+}
+
+func isMCPAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 401") || strings.Contains(msg, "HTTP 403")
 }
 
 type jsonRPCRequest struct {
@@ -312,20 +361,68 @@ func (c *Client) initialize(ctx context.Context, sess rpcSession) error {
 	return nil
 }
 
+func (c *Client) openAndInitializeSession(ctx context.Context) (rpcSession, error) {
+	if c.cfg.Transport == protocol.MCPTransportSSE {
+		sess, err := c.openSSESession(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.initialize(ctx, sess); err != nil {
+			sess.Close()
+			return nil, err
+		}
+		return sess, nil
+	}
+
+	// Streamable HTTP with cached or automatic SSE fallback on non-auth handshake failure.
+	if shouldPreferSSEFallback(c.cfg.EndpointURL) {
+		if sess, err := c.openSSESession(ctx); err == nil {
+			if initErr := c.initialize(ctx, sess); initErr == nil {
+				return sess, nil
+			}
+			sess.Close()
+		}
+		clearSSEFallback(c.cfg.EndpointURL)
+	}
+
+	streamSess := &streamableHTTPSession{client: c}
+	streamErr := c.initialize(ctx, streamSess)
+	if streamErr == nil {
+		return streamSess, nil
+	}
+	streamSess.Close()
+
+	// Do not fall back on explicit 401/403 auth failures, SSRF blocks, or context cancellation.
+	if ctx.Err() != nil || isMCPAuthError(streamErr) || errors.Is(streamErr, ssrfguard.ErrSSRFBlocked) {
+		return nil, streamErr
+	}
+
+	slog.Warn("mcp streamable_http initialize failed, falling back to sse",
+		"endpoint", c.cfg.EndpointURL,
+		"error", streamErr.Error(),
+	)
+	sseSess, sseErr := c.openSSESession(ctx)
+	if sseErr != nil {
+		return nil, streamErr
+	}
+	if initErr := c.initialize(ctx, sseSess); initErr != nil {
+		sseSess.Close()
+		return nil, streamErr
+	}
+	markSSEFallback(c.cfg.EndpointURL)
+	return sseSess, nil
+}
+
 // DiscoverTools initializes the remote MCP server and returns up to 64 deterministically sorted tools.
 func (c *Client) DiscoverTools(ctx context.Context) ([]protocol.MCPToolMeta, error) {
 	callCtx, cancel := context.WithTimeout(ctx, DefaultCallTimeout)
 	defer cancel()
 
-	sess, err := c.openSession(callCtx)
+	sess, err := c.openAndInitializeSession(callCtx)
 	if err != nil {
 		return nil, err
 	}
 	defer sess.Close()
-
-	if err := c.initialize(callCtx, sess); err != nil {
-		return nil, err
-	}
 
 	var (
 		all    []protocol.MCPToolMeta
@@ -378,15 +475,11 @@ func (c *Client) CallTool(ctx context.Context, toolName string, arguments json.R
 	callCtx, cancel := context.WithTimeout(ctx, DefaultCallTimeout)
 	defer cancel()
 
-	sess, err := c.openSession(callCtx)
+	sess, err := c.openAndInitializeSession(callCtx)
 	if err != nil {
 		return "", true, err
 	}
 	defer sess.Close()
-
-	if err := c.initialize(callCtx, sess); err != nil {
-		return "", true, err
-	}
 
 	var argsObj any = map[string]any{}
 	if len(bytes.TrimSpace(arguments)) > 0 {

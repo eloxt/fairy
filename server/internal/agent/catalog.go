@@ -1,0 +1,562 @@
+package agent
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+
+	"github.com/eloxt/fairy/server/internal/llm"
+)
+
+type ToolSource string
+
+const (
+	ToolSourceBuiltinCloud   ToolSource = "builtin_cloud"
+	ToolSourceConnectorOAuth ToolSource = "connector_oauth"
+	ToolSourceRemoteMCP      ToolSource = "remote_mcp"
+	ToolSourceBuiltinClient  ToolSource = "builtin_client"
+)
+
+type ExecutionTarget string
+
+const (
+	ExecutionTargetServer ExecutionTarget = "server"
+	ExecutionTargetClient ExecutionTarget = "client"
+)
+
+type ToolRiskLevel string
+
+const (
+	RiskL0UI    ToolRiskLevel = "L0_UI"
+	RiskL1Read  ToolRiskLevel = "L1_READ"
+	RiskL2Write ToolRiskLevel = "L2_WRITE"
+	RiskL3Exec  ToolRiskLevel = "L3_EXEC"
+)
+
+const (
+	CapsuleModeReadGroup = "read_group"
+	CapsuleModeReceipt   = "receipt"
+	CapsuleModeHidden    = "hidden"
+	CapsuleModeApproval  = "approval"
+
+	DefaultMaxActiveTools = 32
+	MaxAlwaysLoadedCore   = 8
+)
+
+// ToolDescriptor is the unified V2.4-A metadata model for every tool across cloud built-ins,
+// OAuth connectors, remote MCP servers, and (Phase 3) client-side tools.
+type ToolDescriptor struct {
+	ID             string
+	Source         ToolSource
+	SourceKey      string
+	Target         ExecutionTarget
+	RiskLevel      ToolRiskLevel
+	AlwaysLoaded   bool
+	DynamicTail    bool // Mounted at tail only when active (e.g. approval_decide) so prefix stays cacheable
+	CompanionTools []string
+	DisplayLabel   string
+	RunningLabel   string
+	ActionLabel    string
+	CapsuleMode    string // read_group | receipt | hidden | approval
+	DomainGroup    string
+	SearchKeywords []string
+	RawMCPName     string
+	Definition     llm.ToolDefinition
+	ProviderName   string
+}
+
+// ToolCatalogProvider is an optional interface implemented by ToolProviders to supply rich V2.4-A metadata.
+type ToolCatalogProvider interface {
+	Descriptors(ctx context.Context, execCtx ExecutionContext) []ToolDescriptor
+}
+
+// canonicalCoreOrder defines the deterministic Prompt-Cache-friendly order of always-loaded core tools.
+var canonicalCoreOrder = map[string]int{
+	"tool_search":        1,
+	"read_tool_overflow": 2,
+	"web_search":         3,
+	"memory_search":      4,
+	"memory_upsert":      5,
+	"memory_forget":      6,
+	"ask_user_question":  7, // Phase 2 reserved
+	"todo_write":         8, // Phase 2 reserved
+}
+
+// builtInCompanions guarantees strong companion bindings even if a provider omits CompanionTools.
+var builtInCompanions = map[string][]string{
+	"web_search": {"web_fetch"},
+	"shell_exec": {"shell_output", "shell_kill"},
+	"file_write": {"file_read"},
+	"file_edit":  {"file_read"},
+}
+
+// ToolCatalog holds the resolved snapshot of all tools available for a single turn.
+type ToolCatalog struct {
+	All           []ToolDescriptor
+	ByID          map[string]ToolDescriptor
+	ProviderByID  map[string]ToolProvider
+	OriginalIDMap map[string]string // disambiguated ID -> original provider tool name
+	CoreIDs       []string
+	DynamicTailIDs []string
+	DeferredIDs   []string
+	hash          string
+}
+
+func (c *ToolCatalog) Hash() string {
+	if c == nil {
+		return ""
+	}
+	if c.hash != "" {
+		return c.hash
+	}
+	h := sha256.New()
+	for _, d := range c.All {
+		_, _ = h.Write([]byte(d.ID))
+		_, _ = h.Write([]byte("|"))
+		_, _ = h.Write([]byte(d.DomainGroup))
+		_, _ = h.Write([]byte("|"))
+		_, _ = h.Write([]byte(d.Definition.Description))
+		_, _ = h.Write([]byte("\n"))
+	}
+	c.hash = hex.EncodeToString(h.Sum(nil))[:16]
+	return c.hash
+}
+
+// ExpandCompanions performs deterministic BFS closure over CompanionTools, returning unique existing tool IDs.
+func (c *ToolCatalog) ExpandCompanions(ids []string) []string {
+	if c == nil || len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids)*2)
+	queue := make([]string, 0, len(ids)*2)
+	out := make([]string, 0, len(ids)*2)
+
+	enqueue := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := c.ByID[id]; !ok {
+			return
+		}
+		if _, exists := seen[id]; exists {
+			return
+		}
+		seen[id] = struct{}{}
+		queue = append(queue, id)
+		out = append(out, id)
+	}
+
+	for _, id := range ids {
+		enqueue(id)
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		desc := c.ByID[cur]
+		for _, comp := range desc.CompanionTools {
+			enqueue(comp)
+		}
+		if extras, ok := builtInCompanions[cur]; ok {
+			for _, comp := range extras {
+				enqueue(comp)
+			}
+		}
+	}
+	return out
+}
+
+// RenderCapabilityOverview produces a compact (~80-150 token) domain summary of deferred tools
+// so the model knows what capabilities can be loaded via tool_search without injecting full schemas.
+func (c *ToolCatalog) RenderCapabilityOverview() string {
+	if c == nil || len(c.DeferredIDs) == 0 {
+		return ""
+	}
+	type domainBucket struct {
+		name  string
+		tools []string
+	}
+	buckets := make(map[string]*domainBucket)
+	for _, id := range c.DeferredIDs {
+		d := c.ByID[id]
+		dg := strings.TrimSpace(d.DomainGroup)
+		if dg == "" {
+			dg = "扩展工具"
+		}
+		b := buckets[dg]
+		if b == nil {
+			b = &domainBucket{name: dg}
+			buckets[dg] = b
+		}
+		label := strings.TrimSpace(d.DisplayLabel)
+		if label == "" {
+			label = d.ID
+		}
+		b.tools = append(b.tools, label)
+	}
+	names := make([]string, 0, len(buckets))
+	for k := range buckets {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+
+	var sb strings.Builder
+	sb.WriteString("[可用能力概览]\n")
+	sb.WriteString("除当前已加载的核心工具外，你还可以通过调用 tool_search 按需加载以下领域工具：\n")
+	for _, name := range names {
+		b := buckets[name]
+		examples := b.tools
+		if len(examples) > 3 {
+			examples = examples[:3]
+		}
+		sb.WriteString(fmt.Sprintf("- %s（%d 项，如：%s）\n", b.name, len(b.tools), strings.Join(examples, "、")))
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// EnforceActiveToolsInvariant constructs the active tool list for an LLM call in strict monotonic order:
+//   [core always-loaded tools (canonical order)] + [loaded_tools (activation order, filtered)] + [dynamic tail]
+// Enforces hard upper bound maxActive (default 32): never falls back to full catalog; if exceeded,
+// keeps all core tools + tools used in current turn + most recently activated loaded tools.
+func (c *ToolCatalog) EnforceActiveToolsInvariant(
+	loadedIDs []string,
+	usedInTurn map[string]bool,
+	maxActive int,
+) (defs []llm.ToolDefinition, activeIDs []string, pruned bool) {
+	if c == nil {
+		return nil, nil, false
+	}
+	if maxActive <= 0 {
+		maxActive = DefaultMaxActiveTools
+	}
+
+	seen := make(map[string]struct{}, maxActive)
+	coreOrdered := make([]string, 0, len(c.CoreIDs))
+	for _, id := range c.CoreIDs {
+		if _, ok := c.ByID[id]; !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		coreOrdered = append(coreOrdered, id)
+	}
+
+	tailOrdered := make([]string, 0, len(c.DynamicTailIDs))
+	for _, id := range c.DynamicTailIDs {
+		if _, ok := c.ByID[id]; !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		tailOrdered = append(tailOrdered, id)
+	}
+
+	deferredLoaded := make([]string, 0, len(loadedIDs))
+	for _, id := range loadedIDs {
+		if _, ok := c.ByID[id]; !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		deferredLoaded = append(deferredLoaded, id)
+	}
+
+	budgetForDeferred := maxActive - len(coreOrdered) - len(tailOrdered)
+	if budgetForDeferred < 0 {
+		budgetForDeferred = 0
+	}
+
+	if len(deferredLoaded) > budgetForDeferred {
+		pruned = true
+		slog.Warn("active tools invariant exceeded maxActive; pruning oldest unused deferred tools",
+			"core_count", len(coreOrdered),
+			"loaded_count", len(deferredLoaded),
+			"tail_count", len(tailOrdered),
+			"max_active", maxActive,
+		)
+		// Keep all tools used in current turn first, then fill remaining slots with most recently loaded tools,
+		// while preserving their original monotonic relative order!
+		keep := make(map[string]bool, budgetForDeferred)
+		keptCount := 0
+		for _, id := range deferredLoaded {
+			if usedInTurn[id] && keptCount < budgetForDeferred {
+				keep[id] = true
+				keptCount++
+			}
+		}
+		for i := len(deferredLoaded) - 1; i >= 0 && keptCount < budgetForDeferred; i-- {
+			id := deferredLoaded[i]
+			if !keep[id] {
+				keep[id] = true
+				keptCount++
+			}
+		}
+		filtered := make([]string, 0, keptCount)
+		for _, id := range deferredLoaded {
+			if keep[id] {
+				filtered = append(filtered, id)
+			}
+		}
+		deferredLoaded = filtered
+	}
+
+	activeIDs = make([]string, 0, len(coreOrdered)+len(deferredLoaded)+len(tailOrdered))
+	activeIDs = append(activeIDs, coreOrdered...)
+	activeIDs = append(activeIDs, deferredLoaded...)
+	activeIDs = append(activeIDs, tailOrdered...)
+
+	defs = make([]llm.ToolDefinition, 0, len(activeIDs))
+	for _, id := range activeIDs {
+		defs = append(defs, c.ByID[id].Definition)
+	}
+	return defs, activeIDs, pruned
+}
+
+// BuildCatalog builds a unified ToolCatalog across all registered providers, performing global
+// collision deduplication (appending _<hash6> when distinct tools share a name) and categorizing
+// tools into minimal always-loaded core vs deferred vs dynamic tail.
+func (r *ToolRegistry) BuildCatalog(ctx context.Context, execCtx ExecutionContext) *ToolCatalog {
+	cat := &ToolCatalog{
+		ByID:          make(map[string]ToolDescriptor),
+		ProviderByID:  make(map[string]ToolProvider),
+		OriginalIDMap: make(map[string]string),
+	}
+	if r == nil {
+		return cat
+	}
+
+	for _, p := range r.providers {
+		var descs []ToolDescriptor
+		if cp, ok := p.(ToolCatalogProvider); ok {
+			descs = cp.Descriptors(ctx, execCtx)
+		} else {
+			rawDefs := p.Definitions(ctx, execCtx)
+			descs = make([]ToolDescriptor, 0, len(rawDefs))
+			for _, def := range rawDefs {
+				descs = append(descs, synthesizeDescriptor(p.Name(), def))
+			}
+		}
+
+		for _, d := range descs {
+			if strings.TrimSpace(d.ID) == "" {
+				d.ID = d.Definition.Name
+			}
+			if d.ID == "" {
+				continue
+			}
+			origName := d.ID
+			d.ProviderName = p.Name()
+			if d.Definition.Name == "" {
+				d.Definition.Name = d.ID
+			}
+			if d.Target == "" {
+				d.Target = ExecutionTargetServer
+			}
+			if d.Source == "" {
+				d.Source = inferToolSource(p.Name(), d.SourceKey)
+			}
+			if d.RiskLevel == "" {
+				d.RiskLevel = RiskL1Read
+			}
+			if d.CapsuleMode == "" {
+				d.CapsuleMode = inferCapsuleMode(d.ID, d.RiskLevel)
+			}
+
+			// Global collision deduplication (e.g., two MCP servers producing identical prefix).
+			finalID := d.ID
+			if _, exists := cat.ByID[finalID]; exists {
+				finalID = disambiguateToolID(d.ID, d.SourceKey+":"+d.RawMCPName+":"+p.Name())
+				d.ID = finalID
+				d.Definition.Name = finalID
+			}
+
+			cat.All = append(cat.All, d)
+			cat.ByID[finalID] = d
+			cat.ProviderByID[finalID] = p
+			cat.OriginalIDMap[finalID] = origName
+
+			switch {
+			case d.DynamicTail:
+				cat.DynamicTailIDs = append(cat.DynamicTailIDs, finalID)
+			case d.AlwaysLoaded:
+				cat.CoreIDs = append(cat.CoreIDs, finalID)
+			default:
+				cat.DeferredIDs = append(cat.DeferredIDs, finalID)
+			}
+		}
+	}
+
+	// Sort core tools in canonical fixed order (preserving Prompt Cache prefix stability).
+	sort.Slice(cat.CoreIDs, func(i, j int) bool {
+		oi, oki := canonicalCoreOrder[cat.CoreIDs[i]]
+		oj, okj := canonicalCoreOrder[cat.CoreIDs[j]]
+		if oki && okj {
+			return oi < oj
+		}
+		if oki {
+			return true
+		}
+		if okj {
+			return false
+		}
+		return cat.CoreIDs[i] < cat.CoreIDs[j]
+	})
+	if len(cat.CoreIDs) > MaxAlwaysLoadedCore {
+		overflow := cat.CoreIDs[MaxAlwaysLoadedCore:]
+		cat.CoreIDs = cat.CoreIDs[:MaxAlwaysLoadedCore]
+		cat.DeferredIDs = append(cat.DeferredIDs, overflow...)
+	}
+	sort.Strings(cat.DeferredIDs)
+	sort.Strings(cat.DynamicTailIDs)
+	return cat
+}
+
+func disambiguateToolID(base, seed string) string {
+	sum := sha256.Sum256([]byte(base + "|" + seed))
+	suffix := "_" + hex.EncodeToString(sum[:3]) // 7 chars
+	maxBase := 64 - len(suffix)
+	if len(base) > maxBase {
+		base = strings.TrimRight(base[:maxBase], "_")
+	}
+	return base + suffix
+}
+
+func inferToolSource(providerName, sourceKey string) ToolSource {
+	switch {
+	case strings.HasPrefix(sourceKey, "mcp:"):
+		return ToolSourceRemoteMCP
+	case strings.HasPrefix(sourceKey, "oauth:"):
+		return ToolSourceConnectorOAuth
+	case providerName == "external_connectors":
+		return ToolSourceConnectorOAuth
+	default:
+		return ToolSourceBuiltinCloud
+	}
+}
+
+func inferCapsuleMode(toolID string, risk ToolRiskLevel) string {
+	switch toolID {
+	case "tool_search", "memory_upsert", "memory_forget", "approval_decide":
+		return CapsuleModeHidden
+	}
+	switch risk {
+	case RiskL2Write, RiskL3Exec:
+		return CapsuleModeApproval
+	default:
+		return CapsuleModeReadGroup
+	}
+}
+
+func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescriptor {
+	d := ToolDescriptor{
+		ID:           def.Name,
+		Source:       inferToolSource(providerName, ""),
+		Target:       ExecutionTargetServer,
+		RiskLevel:    RiskL1Read,
+		Definition:   def,
+		ProviderName: providerName,
+	}
+	switch def.Name {
+	case "tool_search":
+		d.AlwaysLoaded = true
+		d.CapsuleMode = CapsuleModeHidden
+		d.DomainGroup = "核心工具"
+		d.DisplayLabel = "工具检索"
+	case "read_tool_overflow":
+		d.AlwaysLoaded = true
+		d.CapsuleMode = CapsuleModeReadGroup
+		d.DomainGroup = "核心工具"
+		d.DisplayLabel = "分段读取长输出"
+		d.RunningLabel = "正在分段读取完整输出…"
+		d.ActionLabel = "读取了分段输出"
+	case "web_search":
+		d.AlwaysLoaded = true
+		d.CompanionTools = []string{"web_fetch"}
+		d.CapsuleMode = CapsuleModeReadGroup
+		d.DomainGroup = "联网搜索"
+		d.DisplayLabel = "联网搜索"
+		d.RunningLabel = "正在联网搜索…"
+		d.ActionLabel = "联网搜索"
+	case "web_fetch":
+		d.AlwaysLoaded = false
+		d.CapsuleMode = CapsuleModeReadGroup
+		d.DomainGroup = "联网浏览"
+		d.DisplayLabel = "抓取网页正文"
+		d.RunningLabel = "正在读取网页…"
+		d.ActionLabel = "读取了网页"
+		d.SearchKeywords = []string{"网页", "链接", "抓取", "打开", "阅读", "url", "http", "fetch", "webpage"}
+	case "memory_search":
+		d.AlwaysLoaded = true
+		d.CapsuleMode = CapsuleModeReadGroup
+		d.DomainGroup = "记忆"
+		d.DisplayLabel = "检索历史记忆"
+		d.RunningLabel = "正在检索历史记忆…"
+		d.ActionLabel = "查阅了历史记忆"
+	case "memory_upsert", "memory_forget":
+		d.AlwaysLoaded = true
+		d.CapsuleMode = CapsuleModeHidden // PM-1: strictly silent!
+		d.DomainGroup = "记忆"
+		d.DisplayLabel = def.Name
+	case "schedule_create", "schedule_update", "schedule_delete", "schedule_list":
+		d.AlwaysLoaded = false
+		d.DomainGroup = "定时提醒与日程"
+		d.SearchKeywords = []string{"提醒", "定时", "日程", "闹钟", "计划", "schedule", "reminder", "cron"}
+		switch def.Name {
+		case "schedule_list":
+			d.DisplayLabel = "查看定时提醒"
+			d.RunningLabel = "正在查看定时提醒…"
+			d.ActionLabel = "查看了定时提醒"
+			d.CapsuleMode = CapsuleModeReadGroup
+		case "schedule_create":
+			d.DisplayLabel = "创建定时提醒"
+			d.RunningLabel = "正在创建定时提醒…"
+			d.ActionLabel = "创建了定时提醒"
+			d.CapsuleMode = CapsuleModeReceipt
+		case "schedule_update":
+			d.DisplayLabel = "更新定时提醒"
+			d.RunningLabel = "正在更新定时提醒…"
+			d.ActionLabel = "更新了定时提醒"
+			d.CapsuleMode = CapsuleModeReceipt
+		case "schedule_delete":
+			d.DisplayLabel = "删除定时提醒"
+			d.RunningLabel = "正在删除定时提醒…"
+			d.ActionLabel = "删除了定时提醒"
+			d.CapsuleMode = CapsuleModeReceipt
+		}
+	default:
+		d.AlwaysLoaded = false
+		d.DisplayLabel = def.Name
+		d.CapsuleMode = CapsuleModeReadGroup
+		switch {
+		case strings.HasPrefix(def.Name, "gmail_"):
+			d.DomainGroup = "邮箱 Gmail"
+			d.SearchKeywords = []string{"邮件", "邮箱", "发邮件", "收件箱", "gmail", "email", "mail"}
+		case strings.HasPrefix(def.Name, "google_calendar_"):
+			d.DomainGroup = "日历 Calendar"
+			d.SearchKeywords = []string{"日历", "日程", "会议", "安排", "calendar", "event", "meeting"}
+		case strings.HasPrefix(def.Name, "notion_"):
+			d.DomainGroup = "笔记 Notion"
+			d.SearchKeywords = []string{"笔记", "文档", "页面", "知识库", "notion", "page", "note"}
+		case strings.HasPrefix(def.Name, "github_"):
+			d.DomainGroup = "代码仓库 GitHub"
+			d.SearchKeywords = []string{"代码", "仓库", "issue", "pr", "github", "repo"}
+		case strings.HasPrefix(def.Name, "mcp_"):
+			d.Source = ToolSourceRemoteMCP
+			d.DomainGroup = "外部扩展 MCP"
+			d.SearchKeywords = []string{"mcp", "外部", "插件", "工具"}
+		default:
+			d.DomainGroup = "扩展工具"
+		}
+	}
+	return d
+}

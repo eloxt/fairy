@@ -70,6 +70,11 @@ type SSEToolStartPayload struct {
 	Provider      string         `json:"provider,omitempty"`
 	SourceKey     string         `json:"source_key,omitempty"`
 	DisplayStatus string         `json:"display_status,omitempty"`
+	RiskLevel     string         `json:"risk_level,omitempty"`
+	CapsuleMode   string         `json:"capsule_mode,omitempty"`
+	RunningLabel  string         `json:"running_label,omitempty"`
+	ActionLabel   string         `json:"action_label,omitempty"`
+	StepIndex     int            `json:"step_index,omitempty"`
 	Input         map[string]any `json:"input,omitempty"`
 }
 
@@ -82,12 +87,25 @@ type SSEToolProgressPayload struct {
 }
 
 type SSEToolEndPayload struct {
-	CallID     string `json:"call_id"`
-	ToolName   string `json:"tool_name"`
-	Succeeded  bool   `json:"succeeded"`
-	Summary    string `json:"summary,omitempty"`
-	Output     any    `json:"output,omitempty"`
-	DurationMs int64  `json:"duration_ms,omitempty"`
+	CallID          string        `json:"call_id"`
+	ToolName        string        `json:"tool_name"`
+	SourceKey       string        `json:"source_key,omitempty"`
+	RiskLevel       string        `json:"risk_level,omitempty"`
+	CapsuleMode     string        `json:"capsule_mode,omitempty"`
+	RunningLabel    string        `json:"running_label,omitempty"`
+	ActionLabel     string        `json:"action_label,omitempty"`
+	StepIndex       int           `json:"step_index,omitempty"`
+	Succeeded       bool          `json:"succeeded"`
+	Summary         string        `json:"summary,omitempty"`
+	Output          any           `json:"output,omitempty"`
+	DurationMs      int64         `json:"duration_ms,omitempty"`
+	LinesAdded      int           `json:"lines_added,omitempty"`
+	LinesRemoved    int           `json:"lines_removed,omitempty"`
+	DiffPreview     string        `json:"diff_preview,omitempty"`
+	OutputPreview   string        `json:"output_preview,omitempty"`
+	OutputTruncated bool          `json:"output_truncated,omitempty"`
+	RevealPath      string        `json:"reveal_path,omitempty"`
+	Citations       []CitationDTO `json:"citations,omitempty"`
 }
 
 type SSEApprovalRequiredPayload struct {

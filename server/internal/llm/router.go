@@ -3,11 +3,13 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/eloxt/fairy/server/internal/config"
+	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -23,6 +25,7 @@ type Router struct {
 	secretKey      string
 	store          store.Store
 	usageSvc       *usage.Service
+	cacheCompat    *CacheCompatStore
 }
 
 func NewRouter(st store.Store, usageSvc *usage.Service, httpClient *http.Client) *Router {
@@ -36,11 +39,22 @@ func NewRouter(st store.Store, usageSvc *usage.Service, httpClient *http.Client)
 		geminiEmbedder: NewGeminiEmbedder(httpClient),
 		store:          st,
 		usageSvc:       usageSvc,
+		cacheCompat:    NewCacheCompatStore(nil),
 	}
 }
 
 func (r *Router) SetSecretKey(secretKey string) {
 	r.secretKey = secretKey
+}
+
+func (r *Router) SetStateCache(cache realtime.StateCache) {
+	r.cacheCompat = NewCacheCompatStore(cache)
+}
+
+func (r *Router) InvalidateCacheCompat(ctx context.Context, model store.Model) {
+	if r != nil && r.cacheCompat != nil {
+		r.cacheCompat.Invalidate(ctx, model)
+	}
 }
 
 func (r *Router) RegisterProvider(kind protocol.ModelProvider, p Provider) {
@@ -66,7 +80,81 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 		}
 		req.Model.APIKeyRef = plainKey
 	}
-	return p.Stream(ctx, req)
+
+	if r.cacheCompat != nil && !req.DisableCacheControl && req.Model.SupportsCaching {
+		if r.cacheCompat.IsDowngraded(ctx, req.Model) {
+			req.DisableCacheControl = true
+		}
+	}
+
+	ch, err := p.Stream(ctx, req)
+	if err != nil {
+		if !req.DisableCacheControl && req.Model.SupportsCaching && errors.Is(err, ErrCacheControlUnsupported) {
+			if r.cacheCompat != nil {
+				r.cacheCompat.MarkDowngraded(ctx, req.Model)
+			}
+			retryReq := req
+			retryReq.DisableCacheControl = true
+			return p.Stream(ctx, retryReq)
+		}
+		return nil, err
+	}
+
+	if req.DisableCacheControl || !req.Model.SupportsCaching {
+		return ch, nil
+	}
+
+	// Probe the very first SSE event before emitting any delta so HTTP 200 relays returning an
+	// immediate cache_control error transparently downgrade and retry once with zero user impact.
+	out := make(chan StreamChunk, 32)
+	go func() {
+		defer close(out)
+		first, ok := <-ch
+		if !ok {
+			return
+		}
+		if first.Err != nil && errors.Is(first.Err, ErrCacheControlUnsupported) {
+			// Drain original channel in background if needed and retry without cache_control.
+			go func() {
+				for range ch {
+				}
+			}()
+			if r.cacheCompat != nil {
+				r.cacheCompat.MarkDowngraded(ctx, req.Model)
+			}
+			retryReq := req
+			retryReq.DisableCacheControl = true
+			retryCh, retryErr := p.Stream(ctx, retryReq)
+			if retryErr != nil {
+				select {
+				case out <- StreamChunk{Err: retryErr}:
+				case <-ctx.Done():
+				}
+				return
+			}
+			for c := range retryCh {
+				select {
+				case out <- c:
+				case <-ctx.Done():
+					return
+				}
+			}
+			return
+		}
+		select {
+		case out <- first:
+		case <-ctx.Done():
+			return
+		}
+		for c := range ch {
+			select {
+			case out <- c:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
 }
 
 func (r *Router) Embed(ctx context.Context, req EmbedRequest) (EmbedResponse, error) {

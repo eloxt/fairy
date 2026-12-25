@@ -22,11 +22,12 @@ const (
 	DefaultTTLSweepInterval        = 1 * time.Hour
 	DefaultAttachmentGCInterval    = 15 * time.Minute
 	DefaultApprovalExpireInterval  = 60 * time.Second
+	DefaultOverflowGCInterval      = 1 * time.Hour
 	DefaultStaleScheduleRunTimeout = 10 * time.Minute
 )
 
 // Worker executes asynchronous PostgreSQL SKIP LOCKED background jobs:
-// memory_extract, topic_compact, memory_embed, ttl_sweep, attachment_gc, and approval_expire.
+// memory_extract, topic_compact, memory_embed, ttl_sweep, attachment_gc, approval_expire, and overflow_gc.
 type Worker struct {
 	store           store.Store
 	router          *llm.Router
@@ -39,6 +40,11 @@ type Worker struct {
 	logger          *slog.Logger
 	pollInterval    time.Duration
 	nowFn           func() time.Time
+
+	overflowGCMu      sync.RWMutex
+	lastOverflowGCAt  *time.Time
+	lastOverflowDel   int64
+	lastOverflowFreed int64
 }
 
 func New(st store.Store, router *llm.Router, memSvc *memory.Service, usageSvc *usage.Service, logger *slog.Logger) *Worker {
@@ -76,6 +82,17 @@ func (w *Worker) SetScheduler(fn func(context.Context)) {
 	w.schedulerRun = fn
 }
 
+// OverflowGCStats returns the latest overflow_gc run telemetry for admin status reporting (OPS-4).
+func (w *Worker) OverflowGCStats() (lastAt *time.Time, deleted int64, freedBytes int64) {
+	w.overflowGCMu.RLock()
+	defer w.overflowGCMu.RUnlock()
+	if w.lastOverflowGCAt != nil {
+		cp := *w.lastOverflowGCAt
+		lastAt = &cp
+	}
+	return lastAt, w.lastOverflowDel, w.lastOverflowFreed
+}
+
 func (w *Worker) now() time.Time {
 	if w.nowFn != nil {
 		return w.nowFn().UTC()
@@ -107,6 +124,9 @@ func (w *Worker) Run(ctx context.Context) {
 	approvalExpireTicker := time.NewTicker(DefaultApprovalExpireInterval)
 	defer approvalExpireTicker.Stop()
 
+	overflowGCTicker := time.NewTicker(DefaultOverflowGCInterval)
+	defer overflowGCTicker.Stop()
+
 	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 		Kind:      store.JobKindTTLSweep,
 		DedupeKey: "ttl_sweep",
@@ -122,6 +142,12 @@ func (w *Worker) Run(ctx context.Context) {
 	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 		Kind:      store.JobKindApprovalExpire,
 		DedupeKey: "approval_expire",
+		Payload:   json.RawMessage(`{}`),
+		RunAfter:  w.now(),
+	})
+	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindOverflowGC,
+		DedupeKey: "overflow_gc",
 		Payload:   json.RawMessage(`{}`),
 		RunAfter:  w.now(),
 	})
@@ -148,6 +174,13 @@ func (w *Worker) Run(ctx context.Context) {
 			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 				Kind:      store.JobKindApprovalExpire,
 				DedupeKey: "approval_expire",
+				Payload:   json.RawMessage(`{}`),
+				RunAfter:  w.now(),
+			})
+		case <-overflowGCTicker.C:
+			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+				Kind:      store.JobKindOverflowGC,
+				DedupeKey: "overflow_gc",
 				Payload:   json.RawMessage(`{}`),
 				RunAfter:  w.now(),
 			})
@@ -214,6 +247,35 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 					_, execErr = w.store.ConvergeOrphanOnceSchedules(ctx, staleBefore, now, 100)
 				}
 			}
+		}
+	case store.JobKindOverflowGC:
+		start := time.Now()
+		var totalDeleted, totalFreed int64
+		const batchLimit = 500
+		for {
+			deleted, freedBytes, gcErr := w.store.DeleteExpiredToolOverflows(ctx, now, batchLimit)
+			if gcErr != nil {
+				execErr = gcErr
+				break
+			}
+			totalDeleted += deleted
+			totalFreed += freedBytes
+			if deleted < batchLimit {
+				break
+			}
+		}
+		if execErr == nil {
+			ranAt := now.UTC()
+			w.overflowGCMu.Lock()
+			w.lastOverflowGCAt = &ranAt
+			w.lastOverflowDel = totalDeleted
+			w.lastOverflowFreed = totalFreed
+			w.overflowGCMu.Unlock()
+			w.logger.Info("tool_overflow_blobs gc completed",
+				"deleted", totalDeleted,
+				"freed_bytes", totalFreed,
+				"duration_ms", time.Since(start).Milliseconds(),
+			)
 		}
 	default:
 		execErr = fmt.Errorf("unknown bg_job kind: %s", job.Kind)
@@ -513,12 +575,19 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		return err
 	}
 
+	identifiers := ExtractIdentifiers(transcript.String())
+	userPrompt := transcript.String()
+	if idBlock := FormatIdentifiersBlock(identifiers); idBlock != "" {
+		userPrompt = userPrompt + "\n" + idBlock
+	}
+
 	sysPrompt := `Summarize this closed conversation segment concisely (<= 250 tokens) for future context recall.
+Preserve all exact opaque identifiers from <identifiers> (URLs, file paths, UUIDs, issue/PR IDs, overflow ref_ids, commit hashes) verbatim when relevant.
 Return strict JSON: {"summary":"concise summary","key_entities":["entity1","entity2"]}.`
 
 	botID := payload.BotID
 	jobID := job.ID
-	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeContextCompact, model, sysPrompt, transcript.String())
+	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeContextCompact, model, sysPrompt, userPrompt)
 	if err != nil {
 		return err
 	}
@@ -526,6 +595,31 @@ Return strict JSON: {"summary":"concise summary","key_entities":["entity1","enti
 	summary, entities := parseTopicCompactResponse(rawText)
 	if summary == "" {
 		summary = strings.TrimSpace(rawText)
+	}
+	summary = EnsureIdentifiersInSummary(summary, identifiers)
+	if len(identifiers) > 0 {
+		seenEnt := make(map[string]struct{}, len(entities)+len(identifiers))
+		merged := make([]string, 0, len(entities)+len(identifiers))
+		for _, e := range entities {
+			e = strings.TrimSpace(e)
+			if e == "" {
+				continue
+			}
+			if _, dup := seenEnt[e]; !dup {
+				seenEnt[e] = struct{}{}
+				merged = append(merged, e)
+			}
+		}
+		for _, id := range identifiers {
+			if len(merged) >= 40 {
+				break
+			}
+			if _, dup := seenEnt[id]; !dup {
+				seenEnt[id] = struct{}{}
+				merged = append(merged, id)
+			}
+		}
+		entities = merged
 	}
 	seg.Summary = summary
 	seg.KeyEntities = entities
@@ -617,10 +711,11 @@ func (w *Worker) runLLMAndBill(
 	userPrompt string,
 ) (string, llm.TokenUsage, error) {
 	stream, err := w.router.Stream(ctx, llm.StreamRequest{
-		Model:        model,
-		SystemPrefix: systemPrompt,
-		Messages:     []llm.ChatMessage{{Role: llm.RoleUser, Content: userPrompt}},
-		MaxTokens:    1024,
+		Model:           model,
+		SystemPrefix:    systemPrompt,
+		Messages:        []llm.ChatMessage{{Role: llm.RoleUser, Content: userPrompt}},
+		MaxTokens:       1024,
+		DisableThinking: true,
 	})
 	if err != nil {
 		return "", llm.TokenUsage{}, err

@@ -64,6 +64,35 @@ type QuoteReplyPreviewDTO struct {
 	CreatedAt time.Time   `json:"created_at"`
 }
 
+type CitationDTO struct {
+	Index       int    `json:"index"`
+	Title       string `json:"title"`
+	Domain      string `json:"domain"`
+	URL         string `json:"url"`
+	PublishedAt string `json:"published_at,omitempty"`
+}
+
+type ToolTraceDTO struct {
+	CallID          string        `json:"call_id"`
+	ToolName        string        `json:"tool_name,omitempty"`
+	SourceKey       string        `json:"source_key,omitempty"`
+	RiskLevel       string        `json:"risk_level,omitempty"`
+	CapsuleMode     string        `json:"capsule_mode,omitempty"`
+	RunningLabel    string        `json:"running_label,omitempty"`
+	ActionLabel     string        `json:"action_label,omitempty"`
+	StepIndex       int           `json:"step_index,omitempty"`
+	Succeeded       bool          `json:"succeeded"`
+	Summary         string        `json:"summary,omitempty"`
+	DurationMs      int64         `json:"duration_ms,omitempty"`
+	LinesAdded      int           `json:"lines_added,omitempty"`
+	LinesRemoved    int           `json:"lines_removed,omitempty"`
+	DiffPreview     string        `json:"diff_preview,omitempty"`
+	OutputPreview   string        `json:"output_preview,omitempty"`
+	OutputTruncated bool          `json:"output_truncated,omitempty"`
+	RevealPath      string        `json:"reveal_path,omitempty"`
+	Citations       []CitationDTO `json:"citations,omitempty"`
+}
+
 type MessageDTO struct {
 	ID                  string                `json:"id"`
 	BotID               string                `json:"bot_id"`
@@ -79,6 +108,8 @@ type MessageDTO struct {
 	TopicSegmentID      *string               `json:"topic_segment_id,omitempty"`
 	RecallMeta          *RecallMetaDTO        `json:"recall_meta,omitempty"`
 	MemoryEvents        []MemoryEventDTO      `json:"memory_events,omitempty"`
+	ToolTraces          []ToolTraceDTO        `json:"tool_traces,omitempty"`
+	Citations           []CitationDTO         `json:"citations,omitempty"`
 	Attachments         []AttachmentDTO       `json:"attachments,omitempty"`
 	Approvals           []ToolApprovalDTO     `json:"approvals,omitempty"`
 	TokenCount          int                   `json:"token_count"`

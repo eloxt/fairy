@@ -156,9 +156,11 @@ type Service struct {
 	usageSvc         *usage.Service
 	assembler        *chatctx.Assembler
 	registry         *agent.ToolRegistry
+	overflowMgr      *agent.OverflowManager
 	middlewares      []agent.Middleware
 	secretKey        string
 	approvedToolExec ApprovedToolExecutor
+	legacyEagerTools bool
 	nowMu            sync.RWMutex
 	nowFn            func() time.Time
 
@@ -177,8 +179,13 @@ func NewService(
 	assembler *chatctx.Assembler,
 	middlewares ...agent.Middleware,
 ) *Service {
-	registry := agent.NewToolRegistry(memory.NewInternalToolProvider(memSvc))
-	return &Service{
+	overflowMgr := agent.NewOverflowManager(st)
+	registry := agent.NewToolRegistry(
+		agent.NewToolSearchProvider(st, router, cache, usageSvc),
+		agent.NewOverflowToolProvider(overflowMgr),
+		memory.NewInternalToolProvider(memSvc),
+	)
+	svc := &Service{
 		store:           st,
 		bus:             bus,
 		cache:           cache,
@@ -187,11 +194,24 @@ func NewService(
 		usageSvc:        usageSvc,
 		assembler:       assembler,
 		registry:        registry,
+		overflowMgr:     overflowMgr,
 		middlewares:     middlewares,
 		nowFn:           time.Now,
 		runs:            make(map[string]*runState),
 		unextractedTurn: make(map[string]int),
 	}
+	registry.Register(newVerbalApprovalToolProvider(svc))
+	return svc
+}
+
+// SetLegacyEagerTools enables pre-V2.4 eager tool exposure ONLY for legacy test suites.
+func (s *Service) SetLegacyEagerTools(enabled bool) {
+	s.legacyEagerTools = enabled
+}
+
+// OverflowManager returns the service's overflow blob manager.
+func (s *Service) OverflowManager() *agent.OverflowManager {
+	return s.overflowMgr
 }
 
 func (s *Service) SetNowFunc(fn func() time.Time) {
@@ -967,13 +987,24 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	publishEvent := s.makeRunPublisher(bgCtx, rs)
 
 	// Step 1: Context Assembly (4-segment Prompt-Cache-friendly window).
+	capabilityOverview := ""
+	if !s.legacyEagerTools && model.SupportsTools && s.registry != nil {
+		preCatalog := s.registry.BuildCatalog(runCtx, agent.ExecutionContext{
+			UserID: bot.UserID,
+			BotID:  bot.ID,
+			Model:  model,
+		})
+		capabilityOverview = preCatalog.RenderCapabilityOverview()
+	}
+
 	asmOut, err := s.assembler.Assemble(runCtx, chatctx.AssembleInput{
-		UserID:      bot.UserID,
-		Bot:         bot,
-		Model:       model,
-		UserMessage: userMsg,
-		Now:         s.now(),
-		IsRetry:     isRetry,
+		UserID:             bot.UserID,
+		Bot:                bot,
+		Model:              model,
+		UserMessage:        userMsg,
+		CapabilityOverview: capabilityOverview,
+		Now:                s.now(),
+		IsRetry:            isRetry,
 	})
 	if err != nil {
 		if runCtx.Err() != nil {
@@ -1005,12 +1036,15 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		}
 	}
 
-	// Step 3: Run stateless Agent TurnExecutor (MaxSteps=8).
+	// Step 3: Run stateless Agent TurnExecutor (V2.4-A DefaultMaxSteps=12).
 	usageHook := s.makeUsageHook()
 
-	var meta map[string]any
+	meta := make(map[string]any)
 	if strings.TrimSpace(clientTZ) != "" {
-		meta = map[string]any{"timezone": strings.TrimSpace(clientTZ)}
+		meta["timezone"] = strings.TrimSpace(clientTZ)
+	}
+	if asmOut.HasPendingApprovals {
+		meta["has_pending_approvals"] = true
 	}
 	var deferredErrPayload *protocol.SSEErrorPayload
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
@@ -1019,15 +1053,25 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			UserID:             bot.UserID,
 			BotID:              bot.ID,
 			RunID:              rs.runID,
+			SegmentID:          asmOut.SegmentID,
 			UserMessageID:      userMsg.ID,
 			AssistantMessageID: assistantMsg.ID,
 			Model:              model,
+			LoadedTools:        asmOut.LoadedTools,
+			LegacyEagerTools:   s.legacyEagerTools,
 			Metadata:           meta,
 		},
-		SystemPrefix: asmOut.SystemPrefix,
-		Messages:     asmOut.Messages,
-		MaxSteps:     agent.DefaultMaxSteps,
-		RecallMeta:   asmOut.RecallMeta,
+		SystemPrefix:       asmOut.SystemPrefix,
+		Messages:           asmOut.Messages,
+		MaxSteps:           agent.DefaultMaxSteps,
+		RecallMeta:         asmOut.RecallMeta,
+		InitialLoadedTools: asmOut.LoadedTools,
+		OverflowManager:    s.overflowMgr,
+		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
+			if asmOut.SegmentID != "" && len(loaded) > 0 {
+				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, asmOut.SegmentID, loaded, nil)
+			}
+		},
 		OnEvent: func(evt agent.AgentEvent) {
 			// Defer terminal error SSE event until finalizeFailed releases single-flight lock first.
 			if evt.Type == protocol.SSEEventError {
@@ -1145,6 +1189,8 @@ func (s *Service) finishTurnResult(
 		assistantMsg.Status = protocol.MessageStatusStopped
 		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
+		assistantMsg.ToolTraces = result.ToolTraces
+		assistantMsg.Citations = result.Citations
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = s.now()
 		updated, err := s.store.UpdateMessage(bgCtx, assistantMsg)
@@ -1192,6 +1238,8 @@ func (s *Service) finishTurnResult(
 		assistantMsg.Status = protocol.MessageStatusCompleted
 		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
+		assistantMsg.ToolTraces = result.ToolTraces
+		assistantMsg.Citations = result.Citations
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = s.now()
 		updated, err := s.store.UpdateMessage(bgCtx, assistantMsg)

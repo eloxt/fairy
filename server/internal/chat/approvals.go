@@ -82,8 +82,26 @@ type approvalContinuation struct {
 	Pending       agent.PendingApproval     `json:"pending"`
 	RecallMeta    *protocol.RecallMetaDTO   `json:"recall_meta,omitempty"`
 	MemoryEvents  []protocol.MemoryEventDTO `json:"memory_events,omitempty"`
+	ToolTraces    []protocol.ToolTraceDTO   `json:"tool_traces,omitempty"`
+	Citations     []protocol.CitationDTO    `json:"citations,omitempty"`
 	UserMessageID string                    `json:"user_message_id,omitempty"`
 	TopicSwitched bool                      `json:"topic_switched,omitempty"`
+}
+
+// ApproveOptions configures audit metadata, PM-6 same-tool remember-for-turn scope, and resume control.
+type ApproveOptions struct {
+	RememberForTurnScope string
+	DecidedVia           string // "button" | "verbal"
+	DecidedByMessageID   string
+	SuppressResume       bool
+}
+
+// CancelOptions configures audit metadata and cancel_reason when canceling a pending approval card.
+type CancelOptions struct {
+	DecidedVia         string // "button" | "verbal"
+	DecidedByMessageID string
+	CancelReason       string // "user_canceled" | "superseded_by_verbal_edit"
+	SuppressResume     bool
 }
 
 func (s *Service) SetSecretKey(secretKey string) {
@@ -145,6 +163,8 @@ func (s *Service) finalizeAwaitingApproval(
 		Pending:       *pending,
 		RecallMeta:    recallMeta,
 		MemoryEvents:  allMemEvents,
+		ToolTraces:    result.ToolTraces,
+		Citations:     result.Citations,
 		UserMessageID: userMsgID,
 		TopicSwitched: topicSwitched,
 	})
@@ -206,6 +226,8 @@ func (s *Service) finalizeAwaitingApproval(
 		assistantMsg.Status = protocol.MessageStatusAwaitingApproval
 		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
+		assistantMsg.ToolTraces = result.ToolTraces
+		assistantMsg.Citations = result.Citations
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = now
 		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)
@@ -307,14 +329,35 @@ func (s *Service) finalizeAwaitingApproval(
 // executes the external write without blocking on any active chat stream (PM rule a),
 // and resumes the assistant reply ONLY when the card belongs to the latest turn and the bot is idle (PM rule b).
 func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	return s.ApproveToolApprovalWithOptions(ctx, userID, sessionID, approvalID, ApproveOptions{
+		DecidedVia: "button",
+	})
+}
+
+// ApproveToolApprovalWithOptions extends ApproveToolApproval with V2.4-A audit metadata,
+// PM-6 same_tool remember-for-turn scope (strictly L2_WRITE only), and verbal-approval resume suppression.
+func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, sessionID, approvalID string, opts ApproveOptions) (protocol.ApprovalDecisionResponse, error) {
 	now := s.now()
 	var sessPtr *string
 	if strings.TrimSpace(sessionID) != "" {
 		v := strings.TrimSpace(sessionID)
 		sessPtr = &v
 	}
+	decidedVia := strings.TrimSpace(opts.DecidedVia)
+	if decidedVia == "" {
+		decidedVia = "button"
+	}
+	var decidedByMsgPtr *string
+	if strings.TrimSpace(opts.DecidedByMessageID) != "" {
+		v := strings.TrimSpace(opts.DecidedByMessageID)
+		decidedByMsgPtr = &v
+	}
 
-	claimedRow, claimed, err := s.store.ClaimToolApprovalForExecution(ctx, userID, approvalID, sessPtr, now)
+	claimedRow, claimed, err := s.store.ClaimToolApprovalForExecutionWithAudit(ctx, userID, approvalID, store.ToolApprovalDecisionAudit{
+		SessionID:          sessPtr,
+		DecidedVia:         decidedVia,
+		DecidedByMessageID: decidedByMsgPtr,
+	}, now)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.ApprovalDecisionResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "approval not found")
@@ -409,9 +452,21 @@ func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, ap
 	}
 	s.broadcastApprovalUpdated(postCtx, completedRow)
 
-	// PM Rule (b): resume follow-up reply ONLY when this card's assistant message is still the latest turn
-	// AND the bot single-flight lock is immediately available.
-	runID := s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false)
+	// PM-6: remember_for_turn_scope="same_tool" is strictly limited to L2_WRITE (non-destructive)
+	// within this single resumed run chain. Red L3_EXEC / destructive cards ALWAYS ignore it.
+	allowedTurnToolID := ""
+	if opts.RememberForTurnScope == protocol.RememberForTurnScopeSameTool &&
+		completedRow.RiskLevel != protocol.ToolApprovalRiskDestructive &&
+		finalStatus == protocol.ToolApprovalSucceeded {
+		allowedTurnToolID = completedRow.ToolName
+	}
+
+	var runID string
+	if !opts.SuppressResume {
+		// PM Rule (b): resume follow-up reply ONLY when this card's assistant message is still the latest turn
+		// AND the bot single-flight lock is immediately available.
+		runID = s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false, allowedTurnToolID)
+	}
 
 	return protocol.ApprovalDecisionResponse{
 		Approval: completedRow.ToDTO(),
@@ -421,14 +476,40 @@ func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, ap
 
 // CancelToolApproval atomically transitions a pending approval card to canceled via DB CAS.
 func (s *Service) CancelToolApproval(ctx context.Context, userID, sessionID, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	return s.CancelToolApprovalWithOptions(ctx, userID, sessionID, approvalID, CancelOptions{
+		DecidedVia:   "button",
+		CancelReason: "user_canceled",
+	})
+}
+
+// CancelToolApprovalWithOptions extends CancelToolApproval with V2.4-A audit metadata and cancel_reason.
+func (s *Service) CancelToolApprovalWithOptions(ctx context.Context, userID, sessionID, approvalID string, opts CancelOptions) (protocol.ApprovalDecisionResponse, error) {
 	now := s.now()
 	var sessPtr *string
 	if strings.TrimSpace(sessionID) != "" {
 		v := strings.TrimSpace(sessionID)
 		sessPtr = &v
 	}
+	decidedVia := strings.TrimSpace(opts.DecidedVia)
+	if decidedVia == "" {
+		decidedVia = "button"
+	}
+	cancelReason := strings.TrimSpace(opts.CancelReason)
+	if cancelReason == "" {
+		cancelReason = "user_canceled"
+	}
+	var decidedByMsgPtr *string
+	if strings.TrimSpace(opts.DecidedByMessageID) != "" {
+		v := strings.TrimSpace(opts.DecidedByMessageID)
+		decidedByMsgPtr = &v
+	}
 
-	row, canceled, err := s.store.CancelToolApproval(ctx, userID, approvalID, sessPtr, now)
+	row, canceled, err := s.store.CancelToolApprovalWithAudit(ctx, userID, approvalID, store.ToolApprovalDecisionAudit{
+		SessionID:          sessPtr,
+		DecidedVia:         decidedVia,
+		DecidedByMessageID: decidedByMsgPtr,
+		CancelReason:       cancelReason,
+	}, now)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.ApprovalDecisionResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "approval not found")
@@ -457,8 +538,11 @@ func (s *Service) CancelToolApproval(ctx context.Context, userID, sessionID, app
 
 	s.broadcastApprovalUpdated(ctx, row)
 
-	cancelToolOutput := "User explicitly canceled this write operation. Do not execute or retry it unless the user asks again; briefly acknowledge the cancellation."
-	runID := s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true)
+	var runID string
+	if !opts.SuppressResume {
+		cancelToolOutput := "User explicitly canceled this write operation. Do not execute or retry it unless the user asks again; briefly acknowledge the cancellation."
+		runID = s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true, "")
+	}
 
 	return protocol.ApprovalDecisionResponse{
 		Approval: row.ToDTO(),
@@ -531,6 +615,7 @@ func (s *Service) maybeLaunchApprovalResume(
 	toolResultContent string,
 	toolIsError bool,
 	dropRemainingCalls bool,
+	allowedTurnToolID string,
 ) string {
 	bot, err := s.store.GetBotByID(ctx, approval.UserID, approval.BotID)
 	if err != nil {
@@ -653,7 +738,7 @@ func (s *Service) maybeLaunchApprovalResume(
 		}, completedRunRetainTTL)
 	}
 
-	go s.executeApprovalResumeRun(runCtx, rs, bot, model, assistantMsg, cont, resumedMsgs, remaining, approval.Source)
+	go s.executeApprovalResumeRun(runCtx, rs, bot, model, assistantMsg, cont, resumedMsgs, remaining, approval.Source, allowedTurnToolID)
 	return resumeRunID
 }
 
@@ -667,6 +752,7 @@ func (s *Service) executeApprovalResumeRun(
 	resumedMsgs []llm.ChatMessage,
 	remainingCalls []llm.ToolCall,
 	source protocol.ToolApprovalSource,
+	allowedTurnToolID string,
 ) {
 	bgCtx := context.Background()
 	var releaseOnce sync.Once
@@ -750,21 +836,28 @@ func (s *Service) executeApprovalResumeRun(
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
 		ExecCtx: agent.ExecutionContext{
-			UserID:             bot.UserID,
-			BotID:              bot.ID,
-			RunID:              rs.runID,
-			UserMessageID:      cont.UserMessageID,
-			AssistantMessageID: assistantMsg.ID,
-			Model:              model,
-			IsScheduled:        source == protocol.ToolApprovalSourceScheduled,
-			Unattended:         source == protocol.ToolApprovalSourceScheduled,
+			UserID:              bot.UserID,
+			BotID:               bot.ID,
+			RunID:               rs.runID,
+			UserMessageID:       cont.UserMessageID,
+			AssistantMessageID:  assistantMsg.ID,
+			Model:               model,
+			IsScheduled:         source == protocol.ToolApprovalSourceScheduled,
+			Unattended:          source == protocol.ToolApprovalSourceScheduled,
+			LoadedTools:         cont.Pending.LoadedTools,
+			FreezeToolExpansion: true,
+			LegacyEagerTools:    s.legacyEagerTools,
+			AllowedTurnToolID:   allowedTurnToolID,
 		},
-		SystemPrefix:     cont.Pending.SystemPrefix,
-		Messages:         resumedMsgs,
-		MaxSteps:         maxSteps,
-		StartStep:        startStep,
-		InitialContent:   cont.Pending.PrefixContent,
-		PendingToolCalls: remainingCalls,
+		SystemPrefix:        cont.Pending.SystemPrefix,
+		Messages:            resumedMsgs,
+		MaxSteps:            maxSteps,
+		StartStep:           startStep,
+		InitialContent:      cont.Pending.PrefixContent,
+		PendingToolCalls:    remainingCalls,
+		InitialLoadedTools:  cont.Pending.LoadedTools,
+		FreezeToolExpansion: true,
+		OverflowManager:     s.overflowMgr,
 		OnEvent: func(evt agent.AgentEvent) {
 			if evt.Type == protocol.SSEEventError {
 				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
@@ -777,8 +870,44 @@ func (s *Service) executeApprovalResumeRun(
 		},
 	})
 
+	if len(cont.ToolTraces) > 0 {
+		result.ToolTraces = append(append([]protocol.ToolTraceDTO(nil), cont.ToolTraces...), result.ToolTraces...)
+	}
+	if len(cont.Citations) > 0 {
+		result.Citations = mergeCitations(cont.Citations, result.Citations)
+	}
 	allMemEvents := append(append([]protocol.MemoryEventDTO(nil), cont.MemoryEvents...), result.MemoryEvents...)
 	s.finishTurnResult(bgCtx, rs, bot, cont.UserMessageID, assistantMsg, result, runErr, cont.RecallMeta, allMemEvents, cont.TopicSwitched, source, deferredErrPayload, releaseLock, publishEvent)
+}
+
+func mergeCitations(prev, next []protocol.CitationDTO) []protocol.CitationDTO {
+	if len(prev) == 0 {
+		return next
+	}
+	if len(next) == 0 {
+		return prev
+	}
+	seen := make(map[string]struct{}, len(prev)+len(next))
+	out := make([]protocol.CitationDTO, 0, len(prev)+len(next))
+	for _, c := range prev {
+		key := strings.TrimSpace(c.URL)
+		if key != "" {
+			seen[key] = struct{}{}
+		}
+		out = append(out, c)
+	}
+	for _, c := range next {
+		key := strings.TrimSpace(c.URL)
+		if key != "" {
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
+		c.Index = len(out) + 1
+		out = append(out, c)
+	}
+	return out
 }
 
 func (s *Service) broadcastApprovalUpdated(ctx context.Context, row store.ToolApproval) {

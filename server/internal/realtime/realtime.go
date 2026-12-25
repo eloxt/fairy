@@ -76,6 +76,11 @@ type StateCache interface {
 	// AllowRateLimit increments a fixed-window counter and returns whether the request is within limit.
 	AllowRateLimit(ctx context.Context, key string, limit int, window time.Duration) (bool, int, error)
 
+	// Generic finite-TTL key/value cache (Valkey noeviction safe: SetKV MUST reject ttl <= 0).
+	GetKV(ctx context.Context, key string) ([]byte, bool, error)
+	SetKV(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	DeleteKV(ctx context.Context, key string) error
+
 	Close() error
 }
 

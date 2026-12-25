@@ -15,31 +15,47 @@ import (
 )
 
 const (
-	DefaultMaxSteps        = 8
+	DefaultMaxSteps        = 12
 	DefaultToolCallTimeout = 20 * time.Second
 )
 
 // ExecutionContext carries scoped identity, runtime metadata, and live progress emitter for tool providers.
-// Reserved Metadata map enables V2 MCP/connectors and V3+ sandbox/desktop bridges without changing TurnExecutor.
 type ExecutionContext struct {
-	UserID             string
-	BotID              string
-	RunID              string
-	UserMessageID      string
-	AssistantMessageID string
-	Model              store.Model
-	IsScheduled        bool
-	Unattended         bool
-	ApprovalTTL        time.Duration
-	EmitProgress       func(AgentEvent)
-	Metadata           map[string]any
+	UserID              string
+	BotID               string
+	RunID               string
+	SegmentID           string
+	UserMessageID       string
+	AssistantMessageID  string
+	Model               store.Model
+	IsScheduled         bool
+	Unattended          bool
+	ApprovalTTL         time.Duration
+	LoadedTools         []string
+	FreezeToolExpansion bool
+	LegacyEagerTools    bool   // Test-only backward compatibility mode for pre-V2.4 E2E tests
+	AllowedTurnToolID   string // PM-6: single-run L2_WRITE same_tool remember-for-turn allowance (never L3_EXEC)
+	ActiveCatalog       *ToolCatalog
+	EmitProgress        func(AgentEvent)
+	Metadata            map[string]any
 }
 
 type ToolExecutionResult struct {
-	Content      string
-	IsError      bool
-	Summary      string
-	MemoryEvents []protocol.MemoryEventDTO
+	Content          string
+	IsError          bool
+	Summary          string
+	MemoryEvents     []protocol.MemoryEventDTO
+	Citations        []protocol.CitationDTO
+	ActivatedToolIDs []string
+	CapsuleMode      string
+	RunningLabel     string
+	ActionLabel      string
+	LinesAdded       int
+	LinesRemoved     int
+	DiffPreview      string
+	OutputPreview    string
+	OutputTruncated  bool
+	RevealPath       string
 }
 
 // ToolCallInspection describes metadata and write-approval requirements for a tool call.
@@ -48,13 +64,16 @@ type ToolCallInspection struct {
 	SourceKey        string
 	ServiceLabel     string
 	DisplayStatus    string
+	RunningLabel     string
+	ActionLabel      string
+	CapsuleMode      string
 	RequiresApproval bool
 	RiskLevel        protocol.ToolApprovalRiskLevel
 	HumanTitle       string
 	HumanFields      []protocol.ToolApprovalFieldDTO
 }
 
-// ToolProvider plugs tools into TurnExecutor (V1: InternalMemoryToolProvider; V2: MCP/OAuth connectors; V3+: Sandbox).
+// ToolProvider plugs tools into TurnExecutor (cloud built-ins, memory, schedules, OAuth/MCP connectors, etc.).
 type ToolProvider interface {
 	Name() string
 	Definitions(ctx context.Context, execCtx ExecutionContext) []llm.ToolDefinition
@@ -82,6 +101,7 @@ type PendingApproval struct {
 	PrefixContent      string                          `json:"prefix_content"`
 	StepsUsed          int                             `json:"steps_used"`
 	MaxSteps           int                             `json:"max_steps"`
+	LoadedTools        []string                        `json:"loaded_tools,omitempty"`
 }
 
 type ToolRegistry struct {
@@ -122,6 +142,19 @@ func (r *ToolRegistry) Inspect(ctx context.Context, execCtx ExecutionContext, ca
 	if r == nil {
 		return ToolCallInspection{}
 	}
+	if execCtx.ActiveCatalog != nil {
+		if p, ok := execCtx.ActiveCatalog.ProviderByID[call.Name]; ok {
+			mappedCall := call
+			if orig, ok := execCtx.ActiveCatalog.OriginalIDMap[call.Name]; ok && orig != "" {
+				mappedCall.Name = orig
+			}
+			if inspector, ok := p.(ToolInspector); ok {
+				if insp := inspector.InspectTool(ctx, execCtx, mappedCall); insp.Found {
+					return insp
+				}
+			}
+		}
+	}
 	for _, p := range r.providers {
 		if inspector, ok := p.(ToolInspector); ok {
 			if insp := inspector.InspectTool(ctx, execCtx, call); insp.Found {
@@ -135,6 +168,16 @@ func (r *ToolRegistry) Inspect(ctx context.Context, execCtx ExecutionContext, ca
 func (r *ToolRegistry) Execute(ctx context.Context, execCtx ExecutionContext, call llm.ToolCall) (string, ToolExecutionResult, error) {
 	if r == nil {
 		return "", ToolExecutionResult{Content: "tool registry empty", IsError: true}, fmt.Errorf("unknown tool %q", call.Name)
+	}
+	if execCtx.ActiveCatalog != nil {
+		if p, ok := execCtx.ActiveCatalog.ProviderByID[call.Name]; ok {
+			mappedCall := call
+			if orig, ok := execCtx.ActiveCatalog.OriginalIDMap[call.Name]; ok && orig != "" {
+				mappedCall.Name = orig
+			}
+			res, err := p.Execute(ctx, execCtx, mappedCall)
+			return p.Name(), res, err
+		}
 	}
 	for _, p := range r.providers {
 		for _, def := range p.Definitions(ctx, execCtx) {
@@ -157,16 +200,22 @@ type AgentEvent struct {
 type UsageHook func(ctx context.Context, execCtx ExecutionContext, usage llm.TokenUsage) (costUSDMicros int64, err error)
 
 type TurnRequest struct {
-	ExecCtx          ExecutionContext
-	SystemPrefix     string
-	Messages         []llm.ChatMessage
-	MaxSteps         int
-	StartStep        int
-	InitialContent   string
-	PendingToolCalls []llm.ToolCall
-	ToolTimeout      time.Duration
-	RecallMeta       *protocol.RecallMetaDTO
-	OnEvent          func(AgentEvent)
+	ExecCtx              ExecutionContext
+	SystemPrefix         string
+	Messages             []llm.ChatMessage
+	MaxSteps             int
+	StartStep            int
+	InitialContent       string
+	PendingToolCalls     []llm.ToolCall
+	ToolTimeout          time.Duration
+	RecallMeta           *protocol.RecallMetaDTO
+	InitialLoadedTools   []string
+	FreezeToolExpansion  bool
+	OverflowManager      *OverflowManager
+	MaxToolOutputRunes   int
+	MaxActiveTools       int
+	OnLoadedToolsChanged func(ctx context.Context, loadedTools []string)
+	OnEvent              func(AgentEvent)
 }
 
 type TurnResult struct {
@@ -174,6 +223,9 @@ type TurnResult struct {
 	Status          protocol.MessageStatus
 	EmptyCanceled   bool
 	MemoryEvents    []protocol.MemoryEventDTO
+	ToolTraces      []protocol.ToolTraceDTO
+	Citations       []protocol.CitationDTO
+	LoadedTools     []string
 	TotalUsage      llm.TokenUsage
 	TotalCost       int64
 	Steps           int
@@ -185,14 +237,15 @@ type TurnHandler func(ctx context.Context, req TurnRequest) (TurnResult, error)
 // Middleware wraps TurnExecutor execution for cross-cutting concerns (metrics, V2 approval gates, etc.).
 type Middleware func(next TurnHandler) TurnHandler
 
-// TurnExecutor is a minimal stateless event-driven agent loop inspired by pi-agent-core.
+// TurnExecutor is a stateless event-driven agent loop implementing Fairy V2.4-A Tool Engine v2.
 type TurnExecutor struct {
-	provider    llm.Provider
-	registry    *ToolRegistry
-	usageHook   UsageHook
-	maxSteps    int
-	toolTimeout time.Duration
-	middlewares []Middleware
+	provider        llm.Provider
+	registry        *ToolRegistry
+	usageHook       UsageHook
+	maxSteps        int
+	toolTimeout     time.Duration
+	overflowManager *OverflowManager
+	middlewares     []Middleware
 }
 
 func NewTurnExecutor(provider llm.Provider, registry *ToolRegistry, usageHook UsageHook, middlewares ...Middleware) *TurnExecutor {
@@ -216,6 +269,10 @@ func (e *TurnExecutor) SetToolTimeout(timeout time.Duration) {
 	if timeout > 0 {
 		e.toolTimeout = timeout
 	}
+}
+
+func (e *TurnExecutor) SetOverflowManager(mgr *OverflowManager) {
+	e.overflowManager = mgr
 }
 
 func (e *TurnExecutor) Execute(ctx context.Context, req TurnRequest) (TurnResult, error) {
@@ -245,6 +302,18 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 	if toolTimeout <= 0 {
 		toolTimeout = DefaultToolCallTimeout
 	}
+	maxOutputRunes := req.MaxToolOutputRunes
+	if maxOutputRunes <= 0 {
+		maxOutputRunes = DefaultMaxToolOutputRunes
+	}
+	maxActiveTools := req.MaxActiveTools
+	if maxActiveTools <= 0 {
+		maxActiveTools = DefaultMaxActiveTools
+	}
+	overflowMgr := req.OverflowManager
+	if overflowMgr == nil {
+		overflowMgr = e.overflowManager
+	}
 
 	emit := func(eventType protocol.SSEEventType, data any) {
 		if req.OnEvent != nil {
@@ -257,6 +326,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 	}
 
 	execCtx := req.ExecCtx
+	if req.FreezeToolExpansion {
+		execCtx.FreezeToolExpansion = true
+	}
 	execCtx.EmitProgress = func(evt AgentEvent) {
 		if evt.Timestamp.IsZero() {
 			evt.Timestamp = time.Now().UTC()
@@ -270,18 +342,99 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		emit(protocol.SSEEventRecallMeta, req.RecallMeta)
 	}
 
-	var tools []llm.ToolDefinition
+	// Build unified catalog and determine whether lazy tool loading is active.
+	var (
+		catalog         *ToolCatalog
+		lazyMode        bool
+		loadedTools     []string
+		loadedSet       = make(map[string]bool)
+		activeToolSet   = make(map[string]bool)
+		usedInTurn      = make(map[string]bool)
+		selfHealedTools = make(map[string]bool)
+		tools           []llm.ToolDefinition
+	)
+
+	appendLoadedUnique := func(ids []string) bool {
+		changed := false
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id == "" || loadedSet[id] {
+				continue
+			}
+			if catalog != nil {
+				if _, exists := catalog.ByID[id]; !exists {
+					continue
+				}
+			}
+			loadedSet[id] = true
+			loadedTools = append(loadedTools, id)
+			changed = true
+		}
+		if changed {
+			execCtx.LoadedTools = append([]string(nil), loadedTools...)
+			if req.OnLoadedToolsChanged != nil {
+				req.OnLoadedToolsChanged(ctx, append([]string(nil), loadedTools...))
+			}
+		}
+		return changed
+	}
+
+	// Seed monotonic loaded_tools from request / execCtx.
+	seedLoaded := req.InitialLoadedTools
+	if len(seedLoaded) == 0 {
+		seedLoaded = execCtx.LoadedTools
+	}
+
+	refreshActiveTools := func() {
+		activeToolSet = make(map[string]bool)
+		if !execCtx.Model.SupportsTools || e.registry == nil {
+			tools = nil
+			return
+		}
+		if !lazyMode {
+			tools = e.registry.Definitions(ctx, execCtx)
+			for _, td := range tools {
+				activeToolSet[td.Name] = true
+			}
+			return
+		}
+		defs, activeIDs, _ := catalog.EnforceActiveToolsInvariant(loadedTools, usedInTurn, maxActiveTools)
+		tools = defs
+		for _, id := range activeIDs {
+			activeToolSet[id] = true
+		}
+	}
+
 	if execCtx.Model.SupportsTools && e.registry != nil {
-		tools = e.registry.Definitions(ctx, execCtx)
+		catalog = e.registry.BuildCatalog(ctx, execCtx)
+		execCtx.ActiveCatalog = catalog
+		_, hasToolSearch := catalog.ByID["tool_search"]
+		lazyMode = hasToolSearch && !execCtx.LegacyEagerTools
+		for _, id := range seedLoaded {
+			if _, ok := catalog.ByID[id]; ok && !loadedSet[id] {
+				loadedSet[id] = true
+				loadedTools = append(loadedTools, id)
+			}
+		}
+		execCtx.LoadedTools = append([]string(nil), loadedTools...)
+		refreshActiveTools()
 	}
 
 	messages := append([]llm.ChatMessage(nil), req.Messages...)
 	var (
-		fullText     strings.Builder
-		deltaSeq     int64
-		memoryEvents []protocol.MemoryEventDTO
-		totalUsage   llm.TokenUsage
-		totalCost    int64
+		fullText        strings.Builder
+		deltaSeq        int64
+		memoryEvents    []protocol.MemoryEventDTO
+		toolTraces      []protocol.ToolTraceDTO
+		citations       []protocol.CitationDTO
+		citationURLSeen = make(map[string]bool)
+		totalUsage      llm.TokenUsage
+		totalCost       int64
+		stepCounter     int
+		loopBreaker     = NewLoopBreaker(DefaultLoopBreakThreshold)
+		forceFinalStep  bool
+		runawayRetries  int
+		cutoffRetries   int
 	)
 	if req.InitialContent != "" {
 		fullText.WriteString(req.InitialContent)
@@ -298,7 +451,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 		var cost int64
 		if e.usageHook != nil {
-			// Use background context so cancelled turns still settle consumed tokens into usage_ledger.
 			c, err := e.usageHook(context.Background(), execCtx, stepUsage)
 			if err == nil {
 				cost = c
@@ -323,6 +475,24 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		})
 	}
 
+	mergeCitations := func(incoming []protocol.CitationDTO) []protocol.CitationDTO {
+		if len(incoming) == 0 {
+			return nil
+		}
+		added := make([]protocol.CitationDTO, 0, len(incoming))
+		for _, c := range incoming {
+			key := strings.TrimSpace(c.URL)
+			if key == "" || citationURLSeen[key] {
+				continue
+			}
+			citationURLSeen[key] = true
+			c.Index = len(citations) + 1
+			citations = append(citations, c)
+			added = append(added, c)
+		}
+		return added
+	}
+
 	// executeToolBatch runs a sequence of tool calls; if any call requires approval,
 	// it stops immediately and returns a non-nil PendingApproval snapshot.
 	executeToolBatch := func(stepNum int, calls []llm.ToolCall) (*PendingApproval, bool) {
@@ -330,41 +500,129 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			if ctx.Err() != nil {
 				return nil, true
 			}
-			insp := e.registry.Inspect(ctx, execCtx, tc)
-			if insp.RequiresApproval {
-				risk := insp.RiskLevel
-				if risk == "" {
-					risk = protocol.ToolApprovalRiskWrite
+
+			// Self-Healing Deferred Call: if lazyMode is active and the model invokes a valid
+			// catalog tool that is not yet in activeToolSet, silently activate it + companions
+			// (max 1 per tool per turn) with ZERO SSE events emitted to frontend!
+			if lazyMode && catalog != nil && !activeToolSet[tc.Name] {
+				if _, existsInCatalog := catalog.ByID[tc.Name]; existsInCatalog && !selfHealedTools[tc.Name] {
+					selfHealedTools[tc.Name] = true
+					expanded := catalog.ExpandCompanions([]string{tc.Name})
+					appendLoadedUnique(expanded)
+					refreshActiveTools()
+					messages = append(messages, llm.ChatMessage{
+						Role: llm.RoleTool,
+						ToolResult: &llm.ToolResult{
+							CallID:  tc.ID,
+							Name:    tc.Name,
+							Content: fmt.Sprintf(`{"self_healed":true,"loaded_tools":%s,"instruction":"工具 %s 的完整参数 Schema 已自动加载完毕，请根据已加载的 Schema 重新调用它。"}`, mustMarshalStrings(expanded), tc.Name),
+							IsError: false,
+						},
+					})
+					continue
 				}
-				var remaining []llm.ToolCall
-				if idx+1 < len(calls) {
-					remaining = append([]llm.ToolCall(nil), calls[idx+1:]...)
-				}
-				return &PendingApproval{
-					SourceKey:          insp.SourceKey,
-					ServiceLabel:       insp.ServiceLabel,
-					ToolCall:           tc,
-					RemainingToolCalls: remaining,
-					HumanTitle:         insp.HumanTitle,
-					HumanFields:        insp.HumanFields,
-					RiskLevel:          risk,
-					SystemPrefix:       req.SystemPrefix,
-					Messages:           append([]llm.ChatMessage(nil), messages...),
-					PrefixContent:      fullText.String(),
-					StepsUsed:          stepNum,
-					MaxSteps:           maxSteps,
-				}, false
 			}
 
-			var inputMap map[string]any
-			_ = json.Unmarshal(tc.Arguments, &inputMap)
-			emit(protocol.SSEEventToolStart, protocol.SSEToolStartPayload{
-				CallID:        tc.ID,
-				ToolName:      tc.Name,
-				SourceKey:     insp.SourceKey,
-				DisplayStatus: insp.DisplayStatus,
-				Input:         inputMap,
-			})
+			// Step 1: Deterministic 4-pass toolCallRepair BEFORE inspection and execution.
+			var toolSchema map[string]any
+			var desc ToolDescriptor
+			var hasDesc bool
+			if catalog != nil {
+				desc, hasDesc = catalog.ByID[tc.Name]
+				if hasDesc {
+					toolSchema = desc.Definition.InputSchema
+				}
+			}
+			if repaired, _, repErr := RepairToolCallArguments(tc.Arguments, toolSchema); repErr == nil {
+				tc.Arguments = repaired
+			}
+
+			insp := e.registry.Inspect(ctx, execCtx, tc)
+
+			// PM-6: L2_WRITE same_tool remember-for-turn allowance (strictly single-run, NEVER L3_EXEC / destructive).
+			l2Remembered := false
+			if insp.RequiresApproval {
+				isDestructive := insp.RiskLevel == protocol.ToolApprovalRiskDestructive || (hasDesc && desc.RiskLevel == RiskL3Exec)
+				if !isDestructive && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == tc.Name {
+					l2Remembered = true
+				} else {
+					risk := insp.RiskLevel
+					if risk == "" {
+						risk = protocol.ToolApprovalRiskWrite
+					}
+					var remaining []llm.ToolCall
+					if idx+1 < len(calls) {
+						remaining = append([]llm.ToolCall(nil), calls[idx+1:]...)
+					}
+					return &PendingApproval{
+						SourceKey:          insp.SourceKey,
+						ServiceLabel:       insp.ServiceLabel,
+						ToolCall:           tc,
+						RemainingToolCalls: remaining,
+						HumanTitle:         insp.HumanTitle,
+						HumanFields:        insp.HumanFields,
+						RiskLevel:          risk,
+						SystemPrefix:       req.SystemPrefix,
+						Messages:           append([]llm.ChatMessage(nil), messages...),
+						PrefixContent:      fullText.String(),
+						StepsUsed:          stepNum,
+						MaxSteps:           maxSteps,
+						LoadedTools:        append([]string(nil), loadedTools...),
+					}, false
+				}
+			}
+
+			usedInTurn[tc.Name] = true
+
+			capsuleMode := insp.CapsuleMode
+			if capsuleMode == "" && hasDesc {
+				capsuleMode = desc.CapsuleMode
+			}
+			if l2Remembered {
+				capsuleMode = CapsuleModeReceipt
+			}
+			if capsuleMode == "" {
+				capsuleMode = inferCapsuleMode(tc.Name, RiskL1Read)
+			}
+
+			riskStr := string(desc.RiskLevel)
+			if riskStr == "" {
+				riskStr = string(RiskL1Read)
+			}
+			runningLabel := insp.RunningLabel
+			if runningLabel == "" {
+				runningLabel = insp.DisplayStatus
+			}
+			if runningLabel == "" && hasDesc {
+				runningLabel = desc.RunningLabel
+			}
+			actionLabel := insp.ActionLabel
+			if actionLabel == "" && hasDesc {
+				actionLabel = desc.ActionLabel
+			}
+			sourceKey := insp.SourceKey
+			if sourceKey == "" && hasDesc {
+				sourceKey = desc.SourceKey
+			}
+
+			isHidden := capsuleMode == CapsuleModeHidden
+			if !isHidden {
+				stepCounter++
+				var inputMap map[string]any
+				_ = json.Unmarshal(tc.Arguments, &inputMap)
+				emit(protocol.SSEEventToolStart, protocol.SSEToolStartPayload{
+					CallID:        tc.ID,
+					ToolName:      tc.Name,
+					SourceKey:     sourceKey,
+					DisplayStatus: insp.DisplayStatus,
+					RiskLevel:     riskStr,
+					CapsuleMode:   capsuleMode,
+					RunningLabel:  runningLabel,
+					ActionLabel:   actionLabel,
+					StepIndex:     stepCounter,
+					Input:         inputMap,
+				})
+			}
 
 			start := time.Now()
 			toolCtx, cancelTool := context.WithTimeout(ctx, toolTimeout)
@@ -383,18 +641,96 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				}
 			}
 
+			// Activate tools returned by tool_search (unless frozen).
+			if len(res.ActivatedToolIDs) > 0 && lazyMode && !execCtx.FreezeToolExpansion {
+				if appendLoadedUnique(res.ActivatedToolIDs) {
+					refreshActiveTools()
+				}
+			}
+
+			// 30KB UTF-8 rune-safe 30/70 head/tail truncation + OverflowStore persistence
+			// (skip read_tool_overflow itself so reading slices never recursively overflows).
+			if tc.Name != "read_tool_overflow" && res.Content != "" {
+				if _, wouldTrunc, _ := TruncateToolOutput3070(res.Content, maxOutputRunes, ""); wouldTrunc {
+					refID := ""
+					if overflowMgr != nil && execCtx.UserID != "" {
+						if rid, oErr := overflowMgr.StoreOverflow(ctx, execCtx.UserID, execCtx.BotID, tc.Name, res.Content); oErr == nil {
+							refID = rid
+						}
+					}
+					truncatedContent, _, _ := TruncateToolOutput3070(res.Content, maxOutputRunes, refID)
+					res.Content = truncatedContent
+					res.OutputTruncated = true
+				}
+			}
+
 			for _, me := range res.MemoryEvents {
 				memoryEvents = append(memoryEvents, me)
 				emit(protocol.SSEEventMemoryEvent, me)
 			}
 
-			emit(protocol.SSEEventToolEnd, protocol.SSEToolEndPayload{
-				CallID:     tc.ID,
-				ToolName:   tc.Name,
-				Succeeded:  !res.IsError && execErr == nil,
-				Summary:    res.Summary,
-				DurationMs: durMs,
-			})
+			addedCitations := mergeCitations(res.Citations)
+
+			// Allow provider result to override capsule metadata (e.g., web_search dynamic action label or L2 receipt).
+			if res.CapsuleMode != "" && !l2Remembered {
+				capsuleMode = res.CapsuleMode
+				isHidden = capsuleMode == CapsuleModeHidden
+			}
+			if res.RunningLabel != "" {
+				runningLabel = res.RunningLabel
+			}
+			if res.ActionLabel != "" {
+				actionLabel = res.ActionLabel
+			}
+
+			succeeded := !res.IsError && execErr == nil
+			if !isHidden {
+				emit(protocol.SSEEventToolEnd, protocol.SSEToolEndPayload{
+					CallID:          tc.ID,
+					ToolName:        tc.Name,
+					SourceKey:       sourceKey,
+					Succeeded:       succeeded,
+					Summary:         res.Summary,
+					DurationMs:      durMs,
+					RiskLevel:       riskStr,
+					CapsuleMode:     capsuleMode,
+					RunningLabel:    runningLabel,
+					ActionLabel:     actionLabel,
+					StepIndex:       stepCounter,
+					LinesAdded:      res.LinesAdded,
+					LinesRemoved:    res.LinesRemoved,
+					DiffPreview:     res.DiffPreview,
+					OutputPreview:   res.OutputPreview,
+					OutputTruncated: res.OutputTruncated,
+					RevealPath:      res.RevealPath,
+					Citations:       addedCitations,
+				})
+				toolTraces = append(toolTraces, protocol.ToolTraceDTO{
+					CallID:          tc.ID,
+					ToolName:        tc.Name,
+					SourceKey:       sourceKey,
+					RiskLevel:       riskStr,
+					CapsuleMode:     capsuleMode,
+					RunningLabel:    runningLabel,
+					ActionLabel:     actionLabel,
+					StepIndex:       stepCounter,
+					Succeeded:       succeeded,
+					Summary:         res.Summary,
+					DurationMs:      durMs,
+					LinesAdded:      res.LinesAdded,
+					LinesRemoved:    res.LinesRemoved,
+					DiffPreview:     res.DiffPreview,
+					OutputPreview:   res.OutputPreview,
+					OutputTruncated: res.OutputTruncated,
+					RevealPath:      res.RevealPath,
+				})
+			}
+
+			// 3-consecutive-repeat loop circuit breaker.
+			if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, res.Content, res.IsError); tripped {
+				forceFinalStep = true
+				res.Content = res.Content + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+			}
 
 			messages = append(messages, llm.ChatMessage{
 				Role: llm.RoleTool,
@@ -415,13 +751,16 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 	if len(req.PendingToolCalls) > 0 && e.registry != nil {
 		pending, canceled := executeToolBatch(stepsRun, req.PendingToolCalls)
 		if canceled {
-			return buildStoppedResult(fullText.String(), memoryEvents, totalUsage, totalCost, stepsRun), nil
+			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
 		}
 		if pending != nil {
 			return TurnResult{
 				Content:         fullText.String(),
 				Status:          protocol.MessageStatusAwaitingApproval,
 				MemoryEvents:    memoryEvents,
+				ToolTraces:      toolTraces,
+				Citations:       citations,
+				LoadedTools:     loadedTools,
 				TotalUsage:      totalUsage,
 				TotalCost:       totalCost,
 				Steps:           stepsRun,
@@ -432,20 +771,26 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 	for step := startStep; step <= maxSteps; step++ {
 		if ctx.Err() != nil {
-			return buildStoppedResult(fullText.String(), memoryEvents, totalUsage, totalCost, stepsRun), nil
+			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
 		}
 		stepsRun = step
+
+		stepTools := tools
+		if forceFinalStep {
+			// Clear tools to guarantee convergence to a direct final answer.
+			stepTools = nil
+		}
 
 		stream, err := e.provider.Stream(ctx, llm.StreamRequest{
 			Model:        execCtx.Model,
 			SystemPrefix: req.SystemPrefix,
-			Tools:        tools,
+			Tools:        stepTools,
 			Messages:     messages,
 			MaxTokens:    execCtx.Model.MaxOutputTokens,
 		})
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-				return buildStoppedResult(fullText.String(), memoryEvents, totalUsage, totalCost, stepsRun), nil
+				return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
 			}
 			emit(protocol.SSEEventError, protocol.SSEErrorPayload{
 				Code:      protocol.ErrInternal,
@@ -456,6 +801,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				Content:      fullText.String(),
 				Status:       protocol.MessageStatusFailed,
 				MemoryEvents: memoryEvents,
+				ToolTraces:   toolTraces,
+				Citations:    citations,
+				LoadedTools:  loadedTools,
 				TotalUsage:   totalUsage,
 				TotalCost:    totalCost,
 				Steps:        stepsRun,
@@ -492,13 +840,70 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		if ctx.Err() != nil {
-			// Estimate partial input + output tokens if upstream did not emit final usage before cancellation.
 			if stepUsage.IsZero() && stepText.Len() > 0 {
 				stepUsage.InputTokens = estimateRequestInputTokens(req.SystemPrefix, messages)
 				stepUsage.OutputTokens = int64(store.EstimateTokens(stepText.String()))
 			}
 			recordStepUsage(stepUsage)
-			return buildStoppedResult(fullText.String(), memoryEvents, totalUsage, totalCost, stepsRun), nil
+			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
+		}
+
+		// Handle streaming runaway tool arguments: 1 silent retry, 2nd triggers circuit break -> direct final answer.
+		if streamErr != nil && errors.Is(streamErr, llm.ErrRunawayToolArgs) {
+			recordStepUsage(stepUsage)
+			runawayRetries++
+			if runawayRetries == 1 && step < maxSteps {
+				messages = append(messages, llm.ChatMessage{
+					Role:    llm.RoleUser,
+					Content: "[系统提示：上一次工具调用参数出现重复复读已被自动中止。请精简参数避免重复后重新调用，或直接回答用户。]",
+				})
+				continue
+			}
+			if step < maxSteps && !forceFinalStep {
+				forceFinalStep = true
+				messages = append(messages, llm.ChatMessage{
+					Role:    llm.RoleUser,
+					Content: "[系统熔断提示：工具调用参数多次复读异常已熔断。请停止调用工具，直接用简洁清晰的文字回复用户。]",
+				})
+				continue
+			}
+			emit(protocol.SSEEventError, protocol.SSEErrorPayload{
+				Code:      protocol.ErrInternal,
+				Message:   "工具调用参数生成异常已中止，请重试或精简请求。",
+				Retryable: true,
+			})
+			return TurnResult{
+				Content:      fullText.String(),
+				Status:       protocol.MessageStatusFailed,
+				MemoryEvents: memoryEvents,
+				ToolTraces:   toolTraces,
+				Citations:    citations,
+				LoadedTools:  loadedTools,
+				TotalUsage:   totalUsage,
+				TotalCost:    totalCost,
+				Steps:        stepsRun,
+			}, streamErr
+		}
+
+		// Handle cut-off tool call (EOF or max_tokens): 1 silent recovery retry, then force clean convergence.
+		if streamErr != nil && errors.Is(streamErr, llm.ErrCutoffToolCall) {
+			recordStepUsage(stepUsage)
+			cutoffRetries++
+			if cutoffRetries == 1 && step < maxSteps {
+				messages = append(messages, llm.ChatMessage{
+					Role:    llm.RoleUser,
+					Content: "[系统提示：上一次工具调用在输出中途被截断（参数未闭合）。请缩短单次工具参数或拆分为更小步骤重试。]",
+				})
+				continue
+			}
+			if step < maxSteps && !forceFinalStep {
+				forceFinalStep = true
+				messages = append(messages, llm.ChatMessage{
+					Role:    llm.RoleUser,
+					Content: "[系统提示：工具调用连续被截断。请直接基于当前已有信息向用户作答，不要再发起工具调用。]",
+				})
+				continue
+			}
 		}
 
 		if streamErr != nil {
@@ -512,6 +917,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				Content:      fullText.String(),
 				Status:       protocol.MessageStatusFailed,
 				MemoryEvents: memoryEvents,
+				ToolTraces:   toolTraces,
+				Citations:    citations,
+				LoadedTools:  loadedTools,
 				TotalUsage:   totalUsage,
 				TotalCost:    totalCost,
 				Steps:        stepsRun,
@@ -521,7 +929,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		recordStepUsage(stepUsage)
 
 		// Finish if no tool calls or step budget exhausted.
-		if len(toolCalls) == 0 || step == maxSteps || e.registry == nil {
+		if len(toolCalls) == 0 || step == maxSteps || e.registry == nil || forceFinalStep {
 			break
 		}
 
@@ -533,13 +941,16 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 		pending, canceled := executeToolBatch(step, toolCalls)
 		if canceled {
-			return buildStoppedResult(fullText.String(), memoryEvents, totalUsage, totalCost, stepsRun), nil
+			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
 		}
 		if pending != nil {
 			return TurnResult{
 				Content:         fullText.String(),
 				Status:          protocol.MessageStatusAwaitingApproval,
 				MemoryEvents:    memoryEvents,
+				ToolTraces:      toolTraces,
+				Citations:       citations,
+				LoadedTools:     loadedTools,
 				TotalUsage:      totalUsage,
 				TotalCost:       totalCost,
 				Steps:           stepsRun,
@@ -552,10 +963,21 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		Content:      fullText.String(),
 		Status:       protocol.MessageStatusCompleted,
 		MemoryEvents: memoryEvents,
+		ToolTraces:   toolTraces,
+		Citations:    citations,
+		LoadedTools:  loadedTools,
 		TotalUsage:   totalUsage,
 		TotalCost:    totalCost,
 		Steps:        stepsRun,
 	}, nil
+}
+
+func mustMarshalStrings(xs []string) string {
+	b, err := json.Marshal(xs)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
 }
 
 func estimateRequestInputTokens(systemPrefix string, messages []llm.ChatMessage) int64 {
@@ -591,12 +1013,24 @@ func estimateRequestInputTokens(systemPrefix string, messages []llm.ChatMessage)
 	return total
 }
 
-func buildStoppedResult(content string, memEvts []protocol.MemoryEventDTO, totalUsage llm.TokenUsage, totalCost int64, steps int) TurnResult {
+func buildStoppedResult(
+	content string,
+	memEvts []protocol.MemoryEventDTO,
+	traces []protocol.ToolTraceDTO,
+	citations []protocol.CitationDTO,
+	loadedTools []string,
+	totalUsage llm.TokenUsage,
+	totalCost int64,
+	steps int,
+) TurnResult {
 	return TurnResult{
 		Content:       content,
 		Status:        protocol.MessageStatusStopped,
 		EmptyCanceled: strings.TrimSpace(content) == "",
 		MemoryEvents:  memEvts,
+		ToolTraces:    traces,
+		Citations:     citations,
+		LoadedTools:   loadedTools,
 		TotalUsage:    totalUsage,
 		TotalCost:     totalCost,
 		Steps:         steps,

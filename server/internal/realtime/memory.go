@@ -2,9 +2,13 @@ package realtime
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
+
+// ErrFiniteTTLRequired is returned when SetKV is called with a non-positive TTL (Valkey noeviction redline).
+var ErrFiniteTTLRequired = errors.New("state cache requires a positive finite TTL")
 
 // MemoryBus is a zero-dependency in-memory RealtimeBus for local development, single-instance deploys, and tests.
 type MemoryBus struct {
@@ -145,6 +149,11 @@ type runEventsEntry struct {
 	expiresAt time.Time
 }
 
+type kvEntry struct {
+	value     []byte
+	expiresAt time.Time
+}
+
 // MemoryStateCache is a zero-dependency concurrency-safe StateCache fallback.
 type MemoryStateCache struct {
 	mu        sync.Mutex
@@ -153,6 +162,7 @@ type MemoryStateCache struct {
 	rates     map[string]rateEntry
 	runMeta   map[string]runMetaEntry
 	runEvents map[string]runEventsEntry
+	kv        map[string]kvEntry
 	nowFn     func() time.Time
 }
 
@@ -163,6 +173,7 @@ func NewMemoryStateCache() *MemoryStateCache {
 		rates:     make(map[string]rateEntry),
 		runMeta:   make(map[string]runMetaEntry),
 		runEvents: make(map[string]runEventsEntry),
+		kv:        make(map[string]kvEntry),
 		nowFn:     time.Now,
 	}
 }
@@ -349,6 +360,44 @@ func (c *MemoryStateCache) ListRunEvents(_ context.Context, runID string, afterI
 		}
 	}
 	return out, nil
+}
+
+func (c *MemoryStateCache) GetKV(_ context.Context, key string) ([]byte, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.kv[key]
+	if !ok {
+		return nil, false, nil
+	}
+	if c.now().After(entry.expiresAt) {
+		delete(c.kv, key)
+		return nil, false, nil
+	}
+	cp := make([]byte, len(entry.value))
+	copy(cp, entry.value)
+	return cp, true, nil
+}
+
+func (c *MemoryStateCache) SetKV(_ context.Context, key string, value []byte, ttl time.Duration) error {
+	if ttl <= 0 {
+		return ErrFiniteTTLRequired
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := make([]byte, len(value))
+	copy(cp, value)
+	c.kv[key] = kvEntry{
+		value:     cp,
+		expiresAt: c.now().Add(ttl),
+	}
+	return nil
+}
+
+func (c *MemoryStateCache) DeleteKV(_ context.Context, key string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.kv, key)
+	return nil
 }
 
 func (c *MemoryStateCache) Close() error {

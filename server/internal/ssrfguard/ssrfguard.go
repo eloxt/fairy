@@ -36,15 +36,26 @@ type LookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Ad
 type Options struct {
 	AllowPrivate          bool
 	AllowInsecureHTTP     bool
-	DisableProxy          bool
-	Timeout               time.Duration
-	DialTimeout           time.Duration
-	TLSHandshakeTimeout   time.Duration
-	ResponseHeaderTimeout time.Duration
-	Resolver              LookupNetIPFunc
-	ProxyFunc             func(*http.Request) (*url.URL, error)
-	TLSClientConfig       *tls.Config
+	// AllowFakeIPBenchmarkNet (OPS-3) allows DNS-resolved 198.18.0.0/15 Fake-IP gateway addresses
+	// while STILL strictly rejecting literal 198.18.x.x hostnames and all RFC1918/loopback/CGNAT/metadata IPs.
+	AllowFakeIPBenchmarkNet bool
+	DisableProxy            bool
+	Timeout                 time.Duration
+	DialTimeout             time.Duration
+	TLSHandshakeTimeout     time.Duration
+	ResponseHeaderTimeout   time.Duration
+	Resolver                LookupNetIPFunc
+	ProxyFunc               func(*http.Request) (*url.URL, error)
+	TLSClientConfig         *tls.Config
 }
+
+// RedirectSafeOptions configures NewRedirectSafeHTTPClient (used by web_fetch).
+type RedirectSafeOptions struct {
+	Options
+	MaxRedirects int // defaults to 5
+}
+
+var fakeIPBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
 
 var blockedPrefixes = mustParsePrefixes(
 	// IPv4 loopback, private, link-local/metadata, CGNAT, unspecified, multicast, broadcast, reserved
@@ -288,6 +299,10 @@ func ResolveAndCheckHost(ctx context.Context, host string, opts Options) ([]neti
 		}
 		ip := rawIP.Unmap()
 		if !opts.AllowPrivate && IsBlockedIP(ip) {
+			if opts.AllowFakeIPBenchmarkNet && fakeIPBenchmarkPrefix.Contains(ip) {
+				verified = append(verified, ip)
+				continue
+			}
 			return nil, fmt.Errorf("%w: host %q resolved to blocked ip %s", ErrSSRFBlocked, host, ip.String())
 		}
 		verified = append(verified, ip)
@@ -374,6 +389,62 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
+	}
+}
+
+// NewRedirectSafeHTTPClient constructs an SSRF-hardened *http.Client that follows up to
+// MaxRedirects (default 5) redirects while re-running ValidateURL + ResolveAndCheckHost on
+// every hop and stripping Authorization/Cookie/Proxy-Authorization headers on cross-origin hops.
+func NewRedirectSafeHTTPClient(opts RedirectSafeOptions) *http.Client {
+	maxRedirects := opts.MaxRedirects
+	if maxRedirects <= 0 {
+		maxRedirects = 5
+	}
+	client := NewSafeHTTPClient(opts.Options)
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > maxRedirects {
+			return fmt.Errorf("%w: exceeded max redirects (%d)", ErrRedirectDisallowed, maxRedirects)
+		}
+		if _, err := ValidateURL(req.URL.String(), opts.Options); err != nil {
+			return err
+		}
+		if !opts.AllowPrivate {
+			if _, err := ResolveAndCheckHost(req.Context(), req.URL.Hostname(), opts.Options); err != nil {
+				return err
+			}
+		}
+		if len(via) > 0 && !sameOrigin(via[len(via)-1].URL, req.URL) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("Proxy-Authorization")
+		}
+		return nil
+	}
+	return client
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func (rt *safeRoundTripper) CloseIdleConnections() {
+	if rt != nil && rt.transport != nil {
+		rt.transport.CloseIdleConnections()
 	}
 }
 

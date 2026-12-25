@@ -393,7 +393,23 @@ func (h *Handler) handleApproveToolApproval(w http.ResponseWriter, r *http.Reque
 		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
 		return
 	}
-	resp, err := h.svc.ApproveToolApproval(r.Context(), claims.UserID, claims.SessionID, r.PathValue("id"))
+	var req protocol.ApproveToolApprovalRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := httpx.DecodeJSON(r, &req); err != nil {
+			httpx.WriteError(w, err)
+			return
+		}
+	}
+	if req.RememberForTurnScope != "" &&
+		req.RememberForTurnScope != protocol.RememberForTurnScopeNone &&
+		req.RememberForTurnScope != protocol.RememberForTurnScopeSameTool {
+		httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid remember_for_turn_scope"))
+		return
+	}
+	resp, err := h.svc.ApproveToolApprovalWithOptions(r.Context(), claims.UserID, claims.SessionID, r.PathValue("id"), ApproveOptions{
+		RememberForTurnScope: req.RememberForTurnScope,
+		DecidedVia:           "button",
+	})
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

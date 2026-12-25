@@ -177,15 +177,28 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		}()
 	}
 
+	capabilityOverview := ""
+	if !s.legacyEagerTools && model.SupportsTools && s.registry != nil {
+		preCatalog := s.registry.BuildCatalog(ctx, agent.ExecutionContext{
+			UserID:      in.UserID,
+			BotID:       in.Bot.ID,
+			Model:       model,
+			IsScheduled: true,
+			Unattended:  true,
+		})
+		capabilityOverview = preCatalog.RenderCapabilityOverview()
+	}
+
 	asmOut, err := s.assembler.AssembleScheduled(ctx, chatctx.AssembleScheduledInput{
-		UserID:       in.UserID,
-		Bot:          in.Bot,
-		Model:        model,
-		Title:        in.Schedule.Title,
-		Instruction:  in.Schedule.Instruction,
-		Timezone:     in.Schedule.Timezone,
-		ScheduledFor: in.ScheduledFor,
-		Now:          s.now(),
+		UserID:             in.UserID,
+		Bot:                in.Bot,
+		Model:              model,
+		Title:              in.Schedule.Title,
+		Instruction:        in.Schedule.Instruction,
+		Timezone:           in.Schedule.Timezone,
+		ScheduledFor:       in.ScheduledFor,
+		CapabilityOverview: capabilityOverview,
+		Now:                s.now(),
 	})
 	if err != nil {
 		_ = s.store.DeleteMessage(bgCtx, in.UserID, in.Bot.ID, assistantMsg.ID)
@@ -203,14 +216,17 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(ctx, agent.TurnRequest{
 		ExecCtx: agent.ExecutionContext{
-			UserID:             in.UserID,
-			BotID:              in.Bot.ID,
-			RunID:              runID,
-			AssistantMessageID: assistantMsg.ID,
-			Model:              model,
-			IsScheduled:        true,
-			Unattended:         true,
-			ApprovalTTL:        defaultScheduledApprovalTTL,
+			UserID:              in.UserID,
+			BotID:               in.Bot.ID,
+			RunID:               runID,
+			SegmentID:           asmOut.SegmentID,
+			AssistantMessageID:  assistantMsg.ID,
+			Model:               model,
+			IsScheduled:         true,
+			Unattended:          true,
+			ApprovalTTL:         defaultScheduledApprovalTTL,
+			FreezeToolExpansion: true,
+			LegacyEagerTools:    s.legacyEagerTools,
 			Metadata: map[string]any{
 				"timezone":        in.Schedule.Timezone,
 				"unattended":      true,
@@ -218,9 +234,11 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 				"schedule_run_id": in.ScheduleRunID,
 			},
 		},
-		SystemPrefix: asmOut.SystemPrefix,
-		Messages:     asmOut.Messages,
-		MaxSteps:     agent.DefaultMaxSteps,
+		SystemPrefix:        asmOut.SystemPrefix,
+		Messages:            asmOut.Messages,
+		MaxSteps:            agent.DefaultMaxSteps,
+		FreezeToolExpansion: true,
+		OverflowManager:     s.overflowMgr,
 	})
 
 	switch result.Status {
@@ -232,6 +250,8 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusCompleted
 		assistantMsg.MemoryEvents = result.MemoryEvents
+		assistantMsg.ToolTraces = result.ToolTraces
+		assistantMsg.Citations = result.Citations
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = finNow
 
@@ -327,6 +347,8 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 	contBytes, err := json.Marshal(approvalContinuation{
 		Pending:      *pending,
 		MemoryEvents: result.MemoryEvents,
+		ToolTraces:   result.ToolTraces,
+		Citations:    result.Citations,
 	})
 	if err != nil {
 		_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
@@ -384,6 +406,8 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusAwaitingApproval
 		assistantMsg.MemoryEvents = result.MemoryEvents
+		assistantMsg.ToolTraces = result.ToolTraces
+		assistantMsg.Citations = result.Citations
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = now
 		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)

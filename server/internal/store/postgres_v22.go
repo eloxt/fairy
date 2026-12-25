@@ -516,7 +516,7 @@ func (s *PostgresStore) ListBotConnectorOverrides(ctx context.Context, userID, b
 	return out, rows.Err()
 }
 
-const toolApprovalCols = `id::text, operation_id::text, user_id::text, bot_id::text, message_id::text, run_id::text, source, source_key, service_label, tool_call_id, tool_name, human_title, human_fields, risk_level, arguments_enc, continuation_state_enc, status, result_summary, error_message, decided_by_session_id::text, decided_at, expires_at, created_at, updated_at`
+const toolApprovalCols = `id::text, operation_id::text, user_id::text, bot_id::text, message_id::text, run_id::text, source, source_key, service_label, tool_call_id, tool_name, human_title, human_fields, risk_level, arguments_enc, continuation_state_enc, status, result_summary, error_message, decided_by_session_id::text, decided_via, decided_by_message_id::text, cancel_reason, decided_at, expires_at, created_at, updated_at`
 
 func scanToolApproval(row pgx.Row) (ToolApproval, error) {
 	var (
@@ -531,6 +531,7 @@ func scanToolApproval(row pgx.Row) (ToolApproval, error) {
 		&source, &a.SourceKey, &a.ServiceLabel, &a.ToolCallID, &a.ToolName,
 		&a.HumanTitle, &fieldsRaw, &risk, &a.ArgumentsEnc, &a.ContinuationStateEnc,
 		&status, &a.ResultSummary, &a.ErrorMessage, &a.DecidedBySessionID,
+		&a.DecidedVia, &a.DecidedByMessageID, &a.CancelReason,
 		&a.DecidedAt, &a.ExpiresAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -683,14 +684,21 @@ func (s *PostgresStore) ListToolApprovalsByBot(ctx context.Context, userID, botI
 }
 
 func (s *PostgresStore) ClaimToolApprovalForExecution(ctx context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error) {
-	return s.transitionPendingApproval(ctx, userID, approvalID, protocol.ToolApprovalExecuting, sessionID, now)
+	return s.ClaimToolApprovalForExecutionWithAudit(ctx, userID, approvalID, ToolApprovalDecisionAudit{
+		SessionID:  sessionID,
+		DecidedVia: "button",
+	}, now)
 }
 
 func (s *PostgresStore) CancelToolApproval(ctx context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error) {
-	return s.transitionPendingApproval(ctx, userID, approvalID, protocol.ToolApprovalCanceled, sessionID, now)
+	return s.CancelToolApprovalWithAudit(ctx, userID, approvalID, ToolApprovalDecisionAudit{
+		SessionID:    sessionID,
+		DecidedVia:   "button",
+		CancelReason: "user_canceled",
+	}, now)
 }
 
-func (s *PostgresStore) transitionPendingApproval(ctx context.Context, userID, approvalID string, targetStatus protocol.ToolApprovalStatus, sessionID *string, now time.Time) (ToolApproval, bool, error) {
+func (s *PostgresStore) transitionPendingApproval(ctx context.Context, userID, approvalID string, targetStatus protocol.ToolApprovalStatus, audit ToolApprovalDecisionAudit, now time.Time) (ToolApproval, bool, error) {
 	if _, err := uuid.Parse(strings.TrimSpace(approvalID)); err != nil {
 		return ToolApproval{}, false, ErrNotFound
 	}
@@ -700,11 +708,23 @@ func (s *PostgresStore) transitionPendingApproval(ctx context.Context, userID, a
 		now = now.UTC()
 	}
 	var sessPtr *string
-	if sessionID != nil && strings.TrimSpace(*sessionID) != "" {
-		if _, err := uuid.Parse(strings.TrimSpace(*sessionID)); err == nil {
-			v := strings.TrimSpace(*sessionID)
+	if audit.SessionID != nil && strings.TrimSpace(*audit.SessionID) != "" {
+		if _, err := uuid.Parse(strings.TrimSpace(*audit.SessionID)); err == nil {
+			v := strings.TrimSpace(*audit.SessionID)
 			sessPtr = &v
 		}
+	}
+	var msgPtr *string
+	if audit.DecidedByMessageID != nil && strings.TrimSpace(*audit.DecidedByMessageID) != "" {
+		if _, err := uuid.Parse(strings.TrimSpace(*audit.DecidedByMessageID)); err == nil {
+			v := strings.TrimSpace(*audit.DecidedByMessageID)
+			msgPtr = &v
+		}
+	}
+	decidedVia := strings.TrimSpace(audit.DecidedVia)
+	cancelReason := strings.TrimSpace(audit.CancelReason)
+	if targetStatus != protocol.ToolApprovalCanceled {
+		cancelReason = ""
 	}
 
 	// Atomic CAS: pending -> targetStatus when expires_at > now.
@@ -713,13 +733,16 @@ func (s *PostgresStore) transitionPendingApproval(ctx context.Context, userID, a
 		SET status = $3,
 		    decided_by_session_id = $4::uuid,
 		    decided_at = $5,
-		    updated_at = $5
+		    updated_at = $5,
+		    decided_via = $6,
+		    decided_by_message_id = $7::uuid,
+		    cancel_reason = $8
 		WHERE id = $1::uuid
 		  AND user_id = $2::uuid
 		  AND status = 'pending'
 		  AND expires_at > $5
 		RETURNING `+toolApprovalCols,
-		approvalID, userID, string(targetStatus), sessPtr, now,
+		approvalID, userID, string(targetStatus), sessPtr, now, decidedVia, msgPtr, cancelReason,
 	)
 	claimed, err := scanToolApproval(row)
 	if err == nil {
@@ -733,6 +756,8 @@ func (s *PostgresStore) transitionPendingApproval(ctx context.Context, userID, a
 	expRow := s.db.QueryRow(ctx, `
 		UPDATE tool_approvals
 		SET status = 'expired',
+		    decided_via = CASE WHEN decided_via = '' THEN 'timeout' ELSE decided_via END,
+		    cancel_reason = CASE WHEN cancel_reason = '' THEN 'expired' ELSE cancel_reason END,
 		    updated_at = $3
 		WHERE id = $1::uuid
 		  AND user_id = $2::uuid
@@ -799,10 +824,12 @@ func (s *PostgresStore) ExpirePendingToolApprovals(ctx context.Context, now time
 		)
 		UPDATE tool_approvals t
 		SET status = 'expired',
+		    decided_via = CASE WHEN t.decided_via = '' THEN 'timeout' ELSE t.decided_via END,
+		    cancel_reason = CASE WHEN t.cancel_reason = '' THEN 'expired' ELSE t.cancel_reason END,
 		    updated_at = $1
 		FROM due
 		WHERE t.id = due.id
-		RETURNING `+`t.id::text, t.operation_id::text, t.user_id::text, t.bot_id::text, t.message_id::text, t.run_id::text, t.source, t.source_key, t.service_label, t.tool_call_id, t.tool_name, t.human_title, t.human_fields, t.risk_level, t.arguments_enc, t.continuation_state_enc, t.status, t.result_summary, t.error_message, t.decided_by_session_id::text, t.decided_at, t.expires_at, t.created_at, t.updated_at`,
+		RETURNING `+toolApprovalAliasedCols,
 		now, limit,
 	)
 	if err != nil {
@@ -820,7 +847,7 @@ func (s *PostgresStore) ExpirePendingToolApprovals(ctx context.Context, now time
 	return out, rows.Err()
 }
 
-const toolApprovalAliasedCols = `t.id::text, t.operation_id::text, t.user_id::text, t.bot_id::text, t.message_id::text, t.run_id::text, t.source, t.source_key, t.service_label, t.tool_call_id, t.tool_name, t.human_title, t.human_fields, t.risk_level, t.arguments_enc, t.continuation_state_enc, t.status, t.result_summary, t.error_message, t.decided_by_session_id::text, t.decided_at, t.expires_at, t.created_at, t.updated_at`
+const toolApprovalAliasedCols = `t.id::text, t.operation_id::text, t.user_id::text, t.bot_id::text, t.message_id::text, t.run_id::text, t.source, t.source_key, t.service_label, t.tool_call_id, t.tool_name, t.human_title, t.human_fields, t.risk_level, t.arguments_enc, t.continuation_state_enc, t.status, t.result_summary, t.error_message, t.decided_by_session_id::text, t.decided_via, t.decided_by_message_id::text, t.cancel_reason, t.decided_at, t.expires_at, t.created_at, t.updated_at`
 
 func (s *PostgresStore) FailStaleExecutingToolApprovals(ctx context.Context, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ToolApproval, error) {
 	if now.IsZero() {

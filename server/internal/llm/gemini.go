@@ -61,6 +61,13 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 	if req.Temperature != nil {
 		genCfg["temperature"] = *req.Temperature
 	}
+	if req.DisableThinking {
+		if budget, ok := geminiMinimalThinkingBudget(req.Model.ProviderModelID); ok {
+			genCfg["thinkingConfig"] = map[string]any{
+				"thinkingBudget": budget,
+			}
+		}
+	}
 	if len(genCfg) > 0 {
 		payload["generationConfig"] = genCfg
 	}
@@ -276,6 +283,18 @@ func (e *GeminiEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResp
 		Provider:    "gemini",
 		ModelName:   modelID,
 	}, nil
+}
+
+func geminiMinimalThinkingBudget(modelID string) (int, bool) {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	lower = strings.TrimPrefix(lower, "models/")
+	if !strings.HasPrefix(lower, "gemini-2.5") && !strings.HasPrefix(lower, "gemini-3") {
+		return 0, false
+	}
+	if strings.Contains(lower, "pro") {
+		return 128, true
+	}
+	return 0, true
 }
 
 func parseGeminiSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
