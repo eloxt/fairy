@@ -921,10 +921,6 @@ func renderMessageRow(
 				if len(citationsMemo.Get()) > 0 {
 					return true
 				}
-				st := statusMemo.Get()
-				if st == protocol.MessageStatusStopped || st == protocol.MessageStatusFailed {
-					return true
-				}
 				return false
 			})
 

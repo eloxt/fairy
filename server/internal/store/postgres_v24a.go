@@ -18,33 +18,52 @@ func (s *PostgresStore) UpdateTopicSegmentToolState(ctx context.Context, userID,
 	if _, err := uuid.Parse(strings.TrimSpace(segmentID)); err != nil {
 		return TopicSegment{}, ErrNotFound
 	}
-	cur, err := s.GetTopicSegmentByID(ctx, userID, segmentID)
+	var updated TopicSegment
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		pgTx := tx.(*PostgresStore)
+		cur, err := scanTopicSegment(pgTx.db.QueryRow(ctx, `
+			SELECT `+segmentSelectCols+`
+			FROM topic_segments
+			WHERE id = $1::uuid AND user_id = $2::uuid
+			FOR UPDATE`,
+			segmentID, userID,
+		))
+		if err != nil {
+			return err
+		}
+		merged := cur.LoadedTools
+		if len(loadedTools) > 0 {
+			merged = mergeMonotonicTools(cur.LoadedTools, loadedTools)
+		}
+		loadedJSON := "[]"
+		if len(merged) > 0 {
+			if raw, mErr := json.Marshal(merged); mErr == nil {
+				loadedJSON = string(raw)
+			}
+		}
+		nextCleared := cur.ToolOutputsClearedThrough
+		if clearedThrough != nil && *clearedThrough > nextCleared {
+			nextCleared = *clearedThrough
+		}
+		seg, err := scanTopicSegment(pgTx.db.QueryRow(ctx, `
+			UPDATE topic_segments
+			SET loaded_tools = $3::jsonb,
+			    tool_outputs_cleared_through = GREATEST(tool_outputs_cleared_through, $4),
+			    updated_at = now()
+			WHERE id = $1::uuid AND user_id = $2::uuid
+			RETURNING `+segmentSelectCols,
+			segmentID, userID, loadedJSON, nextCleared,
+		))
+		if err != nil {
+			return err
+		}
+		updated = seg
+		return nil
+	})
 	if err != nil {
 		return TopicSegment{}, err
 	}
-	merged := cur.LoadedTools
-	if len(loadedTools) > 0 {
-		merged = mergeMonotonicTools(cur.LoadedTools, loadedTools)
-	}
-	loadedJSON := "[]"
-	if len(merged) > 0 {
-		if raw, mErr := json.Marshal(merged); mErr == nil {
-			loadedJSON = string(raw)
-		}
-	}
-	nextCleared := cur.ToolOutputsClearedThrough
-	if clearedThrough != nil && *clearedThrough > nextCleared {
-		nextCleared = *clearedThrough
-	}
-	return scanTopicSegment(s.db.QueryRow(ctx, `
-		UPDATE topic_segments
-		SET loaded_tools = $3::jsonb,
-		    tool_outputs_cleared_through = GREATEST(tool_outputs_cleared_through, $4),
-		    updated_at = now()
-		WHERE id = $1::uuid AND user_id = $2::uuid
-		RETURNING `+segmentSelectCols,
-		segmentID, userID, loadedJSON, nextCleared,
-	))
+	return updated, nil
 }
 
 func (s *PostgresStore) AppendMessageToolTraces(ctx context.Context, userID, botID, msgID string, traces []protocol.ToolTraceDTO, citations []protocol.CitationDTO) (Message, error) {
@@ -135,45 +154,57 @@ func (s *PostgresStore) UpsertToolOverflow(ctx context.Context, blob ToolOverflo
 		blob.ExpiresAt = blob.ExpiresAt.UTC()
 	}
 
-	row := s.db.QueryRow(ctx, `
-		INSERT INTO tool_overflow_blobs (
-			user_id, ref_id, content, char_count, byte_size, tool_name, created_at, last_accessed_at, expires_at
+	var saved ToolOverflowBlob
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		pgTx := tx.(*PostgresStore)
+		row := pgTx.db.QueryRow(ctx, `
+			INSERT INTO tool_overflow_blobs (
+				user_id, ref_id, content, char_count, byte_size, tool_name, created_at, last_accessed_at, expires_at
+			)
+			VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (user_id, ref_id) DO UPDATE
+			SET content = EXCLUDED.content,
+			    char_count = EXCLUDED.char_count,
+			    byte_size = EXCLUDED.byte_size,
+			    tool_name = CASE WHEN EXCLUDED.tool_name <> '' THEN EXCLUDED.tool_name ELSE tool_overflow_blobs.tool_name END,
+			    last_accessed_at = EXCLUDED.last_accessed_at,
+			    expires_at = EXCLUDED.expires_at
+			RETURNING `+toolOverflowCols,
+			blob.UserID, blob.RefID, blob.Content, blob.CharCount, blob.ByteSize,
+			blob.ToolName, now, blob.LastAccessedAt, blob.ExpiresAt,
 		)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9)
-		ON CONFLICT (user_id, ref_id) DO UPDATE
-		SET content = EXCLUDED.content,
-		    char_count = EXCLUDED.char_count,
-		    byte_size = EXCLUDED.byte_size,
-		    tool_name = CASE WHEN EXCLUDED.tool_name <> '' THEN EXCLUDED.tool_name ELSE tool_overflow_blobs.tool_name END,
-		    last_accessed_at = EXCLUDED.last_accessed_at,
-		    expires_at = EXCLUDED.expires_at
-		RETURNING `+toolOverflowCols,
-		blob.UserID, blob.RefID, blob.Content, blob.CharCount, blob.ByteSize,
-		blob.ToolName, now, blob.LastAccessedAt, blob.ExpiresAt,
-	)
-	saved, err := scanToolOverflowBlob(row)
+		var scanErr error
+		saved, scanErr = scanToolOverflowBlob(row)
+		if scanErr != nil {
+			return scanErr
+		}
+
+		// Enforce per-user LRU quota atomically inside the same transaction:
+		// max 100 blobs and max 20 MiB total bytes (evict oldest last_accessed_at first).
+		if _, evictErr := pgTx.db.Exec(ctx, `
+			WITH ranked AS (
+				SELECT ref_id,
+				       ROW_NUMBER() OVER (ORDER BY last_accessed_at DESC, ref_id DESC) AS rn,
+				       SUM(byte_size) OVER (ORDER BY last_accessed_at DESC, ref_id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
+				FROM tool_overflow_blobs
+				WHERE user_id = $1::uuid
+			)
+			DELETE FROM tool_overflow_blobs
+			WHERE user_id = $1::uuid
+			  AND ref_id <> $2
+			  AND ref_id IN (
+				SELECT ref_id FROM ranked
+				WHERE rn > $3 OR cum_bytes > $4
+			  )`,
+			blob.UserID, saved.RefID, ToolOverflowMaxUserCount, ToolOverflowMaxUserBytes,
+		); evictErr != nil {
+			return evictErr
+		}
+		return nil
+	})
 	if err != nil {
 		return ToolOverflowBlob{}, err
 	}
-
-	// Enforce per-user LRU quota: max 100 blobs and max 20 MiB total bytes (evict oldest last_accessed_at first).
-	_, _ = s.db.Exec(ctx, `
-		WITH ranked AS (
-			SELECT ref_id,
-			       ROW_NUMBER() OVER (ORDER BY last_accessed_at DESC, ref_id DESC) AS rn,
-			       SUM(byte_size) OVER (ORDER BY last_accessed_at DESC, ref_id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_bytes
-			FROM tool_overflow_blobs
-			WHERE user_id = $1::uuid
-		)
-		DELETE FROM tool_overflow_blobs
-		WHERE user_id = $1::uuid
-		  AND ref_id <> $2
-		  AND ref_id IN (
-			SELECT ref_id FROM ranked
-			WHERE rn > $3 OR cum_bytes > $4
-		  )`,
-		blob.UserID, saved.RefID, ToolOverflowMaxUserCount, ToolOverflowMaxUserBytes,
-	)
 
 	return saved, nil
 }

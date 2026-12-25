@@ -112,8 +112,13 @@ func (nativeScreenCapturer) CaptureWindow(ctx context.Context, windowID uint64) 
 	return screencapture.Capture(ctx, screencapture.WindowSource(windowID), screencapture.Options{})
 }
 
+// MaxCapturedImageBytes caps encoded JPEG screenshots safely below the server's 3 MiB
+// limit and 4 MiB WebSocket frame limit.
+const MaxCapturedImageBytes = 2 << 20
+
 // ResizeImageToJPEG scales img proportionally so width <= maxWidth (default 1024px)
-// and encodes JPEG completely in memory (zero temp files, zero CGO).
+// and encodes JPEG completely in memory (zero temp files, zero CGO), enforcing
+// MaxCapturedImageBytes by stepping down quality/dimensions when needed.
 func ResizeImageToJPEG(img image.Image, maxWidth, quality int) ([]byte, error) {
 	if img == nil {
 		return nil, errors.New("nil image")
@@ -131,24 +136,68 @@ func ResizeImageToJPEG(img image.Image, maxWidth, quality int) ([]byte, error) {
 		return nil, errors.New("empty image dimensions")
 	}
 
-	target := img
-	if w > maxWidth {
-		scale := float64(maxWidth) / float64(w)
-		dstW := maxWidth
-		dstH := int(math.Round(float64(h) * scale))
+	scaleToWidth := func(src image.Image, targetW int) image.Image {
+		sb := src.Bounds()
+		sw, sh := sb.Dx(), sb.Dy()
+		if targetW <= 0 || sw <= targetW {
+			return src
+		}
+		scale := float64(targetW) / float64(sw)
+		dstW := targetW
+		dstH := int(math.Round(float64(sh) * scale))
 		if dstH < 1 {
 			dstH = 1
 		}
 		dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-		draw.CatmullRom.Scale(dst, dst.Bounds(), img, bounds, draw.Over, nil)
-		target = dst
+		draw.CatmullRom.Scale(dst, dst.Bounds(), src, sb, draw.Over, nil)
+		return dst
 	}
 
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, target, &jpeg.Options{Quality: quality}); err != nil {
-		return nil, fmt.Errorf("encode jpeg: %w", err)
+	target := scaleToWidth(img, maxWidth)
+
+	encodeAt := func(src image.Image, q int) ([]byte, error) {
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, src, &jpeg.Options{Quality: q}); err != nil {
+			return nil, fmt.Errorf("encode jpeg: %w", err)
+		}
+		return buf.Bytes(), nil
 	}
-	return buf.Bytes(), nil
+
+	data, err := encodeAt(target, quality)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) <= MaxCapturedImageBytes {
+		return data, nil
+	}
+
+	for _, q := range []int{60, 45, 30} {
+		if q >= quality {
+			continue
+		}
+		if data, err = encodeAt(target, q); err != nil {
+			return nil, err
+		}
+		if len(data) <= MaxCapturedImageBytes {
+			return data, nil
+		}
+	}
+
+	cur := target
+	for i := 0; i < 4 && len(data) > MaxCapturedImageBytes; i++ {
+		nextW := int(math.Round(float64(cur.Bounds().Dx()) * 0.75))
+		if nextW < 64 {
+			break
+		}
+		cur = scaleToWidth(cur, nextW)
+		if data, err = encodeAt(cur, 45); err != nil {
+			return nil, err
+		}
+	}
+	if len(data) > MaxCapturedImageBytes {
+		return nil, fmt.Errorf("encoded screenshot exceeds maximum allowed size (%d bytes)", MaxCapturedImageBytes)
+	}
+	return data, nil
 }
 
 func (e *Executor) execScreenCapture(ctx context.Context, cfg ConfigSnapshot, req protocol.WSToolInvokePayload) protocol.WSToolResultPayload {

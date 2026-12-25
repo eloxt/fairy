@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -288,5 +290,182 @@ func TestWebFetchHTMLToMarkdownAnd5MiBCapAndSSRF(t *testing.T) {
 	})
 	if err != nil || len(ips) != 1 || ips[0].String() != "198.18.0.12" {
 		t.Fatalf("expected DNS-resolved 198.18.0.12 allowed under OPS-3, got %v err=%v", ips, err)
+	}
+}
+
+func TestP1_1_TruncateUTF8Bytes_5MiBWithInvalidByteFastAndSafe(t *testing.T) {
+	// Payload > 5 MiB with an invalid UTF-8 byte (0xFF) near the head must NOT degrade to O(N^2)
+	// and must NOT shrink down to 4 bytes!
+	buf := make([]byte, MaxFetchBytes+4096)
+	for i := range buf {
+		buf[i] = 'a'
+	}
+	buf[4] = 0xFF
+	buf[MaxFetchBytes-1] = 0xE4 // lead byte of a 3-byte UTF-8 rune split right across the 5 MiB boundary
+
+	start := time.Now()
+	out := truncateUTF8Bytes(buf[:MaxFetchBytes])
+	elapsed := time.Since(start)
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("P1-1: truncateUTF8Bytes took too long (%v), suspected O(N^2) regression", elapsed)
+	}
+	if len(out) != MaxFetchBytes-1 {
+		t.Fatalf("P1-1: expected length %d (dropped only incomplete trailing rune), got %d", MaxFetchBytes-1, len(out))
+	}
+
+	// Valid multi-byte Chinese string cut mid-rune must produce valid UTF-8 without trailing garbage.
+	zh := []byte("你好世界Fairy")
+	cut := truncateUTF8Bytes(zh[:5]) // "你" (3 bytes) + 2 bytes of "好" -> should keep only "你" (3 bytes)
+	if !utf8.Valid(cut) || string(cut) != "你" {
+		t.Fatalf("expected clean UTF-8 boundary '你', got %q (valid=%v)", string(cut), utf8.Valid(cut))
+	}
+}
+
+func TestP2_2_WebSearchCitationSanitizationRecencyAndSearXNGIMDSBlock(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	secretKey := "test-master-secret-key-for-webtools-32b"
+
+	var (
+		gotTavilyRange string
+		gotBraveFresh  string
+		gotSerperTbs   string
+		gotSearxRange  string
+	)
+
+	tavilySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotTavilyRange, _ = body["time_range"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{"title": "Good", "url": "https://go.dev/doc", "content": "valid"},
+				{"title": "XSS", "url": "javascript:alert(1)", "content": "bad"},
+				{"title": "File", "url": "file:///etc/passwd", "content": "bad"},
+				{"title": "UserInfo", "url": "https://user:pass@evil.test/x", "content": "bad"},
+			},
+		})
+	}))
+	defer tavilySrv.Close()
+
+	braveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBraveFresh = r.URL.Query().Get("freshness")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"web": map[string]any{"results": []map[string]any{{"title": "Brave", "url": "https://example.org/b", "description": "ok"}}},
+		})
+	}))
+	defer braveSrv.Close()
+
+	serperSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotSerperTbs, _ = body["tbs"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"organic": []map[string]any{{"title": "Serper", "link": "https://example.com/s", "snippet": "ok"}},
+		})
+	}))
+	defer serperSrv.Close()
+
+	searxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSearxRange = r.URL.Query().Get("time_range")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{{"title": "SearX", "url": "https://example.net/x", "content": "ok"}},
+		})
+	}))
+	defer searxSrv.Close()
+
+	svc := NewService(st, secretKey, WithSearchHTTPClient(tavilySrv.Client()))
+
+	// 1. Tavily: unsafe URLs dropped + recency="week" mapped to time_range="week".
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled: true, Provider: protocol.WebSearchProviderTavily, BaseURL: tavilySrv.URL, APIKey: "k1",
+	}); err != nil {
+		t.Fatalf("update tavily: %v", err)
+	}
+	out, err := svc.SearchWithRecency(ctx, "go", 5, "week")
+	if err != nil {
+		t.Fatalf("tavily search: %v", err)
+	}
+	if len(out.Citations) != 1 || out.Citations[0].URL != "https://go.dev/doc" {
+		t.Fatalf("P2-2: expected only safe https citation preserved, got %+v", out.Citations)
+	}
+	if gotTavilyRange != "week" {
+		t.Fatalf("P2-2: expected Tavily time_range=week, got %q", gotTavilyRange)
+	}
+
+	// 2. Brave: recency="day" -> freshness="pd".
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled: true, Provider: protocol.WebSearchProviderBrave, BaseURL: braveSrv.URL, APIKey: "k2",
+	}); err != nil {
+		t.Fatalf("update brave: %v", err)
+	}
+	if _, err := svc.SearchWithRecency(ctx, "go", 3, "day"); err != nil {
+		t.Fatalf("brave search: %v", err)
+	}
+	if gotBraveFresh != "pd" {
+		t.Fatalf("P2-2: expected Brave freshness=pd, got %q", gotBraveFresh)
+	}
+
+	// 3. Serper: recency="month" -> tbs="qdr:m".
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled: true, Provider: protocol.WebSearchProviderSerper, BaseURL: serperSrv.URL, APIKey: "k3",
+	}); err != nil {
+		t.Fatalf("update serper: %v", err)
+	}
+	if _, err := svc.SearchWithRecency(ctx, "go", 3, "month"); err != nil {
+		t.Fatalf("serper search: %v", err)
+	}
+	if gotSerperTbs != "qdr:m" {
+		t.Fatalf("P2-2: expected Serper tbs=qdr:m, got %q", gotSerperTbs)
+	}
+
+	// 4. SearXNG: recency="year" -> time_range="year".
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled: true, Provider: protocol.WebSearchProviderSearXNG, BaseURL: searxSrv.URL, ClearAPIKey: true,
+	}); err != nil {
+		t.Fatalf("update searxng: %v", err)
+	}
+	if _, err := svc.SearchWithRecency(ctx, "go", 3, "year"); err != nil {
+		t.Fatalf("searxng search: %v", err)
+	}
+	if gotSearxRange != "year" {
+		t.Fatalf("P2-2: expected SearXNG time_range=year, got %q", gotSearxRange)
+	}
+
+	// 5. SearXNG with real client (AllowPrivate=true) MUST STILL block cloud metadata IMDS endpoints!
+	realSvc := NewService(st, secretKey)
+	for _, imdsURL := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[fd00:ec2::254]/latest/meta-data/",
+		"http://metadata.google.internal/computeMetadata/v1/",
+	} {
+		if _, err := realSvc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+			Enabled: true, Provider: protocol.WebSearchProviderSearXNG, BaseURL: imdsURL, ClearAPIKey: true,
+		}); err != nil {
+			t.Fatalf("update searxng imds url: %v", err)
+		}
+		if _, err := realSvc.Search(ctx, "test", 3); !errors.Is(err, ssrfguard.ErrSSRFBlocked) {
+			t.Fatalf("P2-2: expected SearXNG IMDS target %q blocked with ErrSSRFBlocked, got %v", imdsURL, err)
+		}
+	}
+}
+
+func TestP2_6_ExtractHTMLToMarkdown_DeepNestingBounded(t *testing.T) {
+	depth := 300
+	rawHTML := "<html><head><title>Deep</title></head><body>" +
+		strings.Repeat("<div>", depth) +
+		"<p>Deep Leaf Text</p>" +
+		strings.Repeat("</div>", depth) +
+		"<p>Shallow Visible</p></body></html>"
+
+	title, md := ExtractHTMLToMarkdown([]byte(rawHTML), "https://example.com/deep")
+	if title != "Deep" {
+		t.Fatalf("expected title Deep, got %q", title)
+	}
+	if !strings.Contains(md, "Shallow Visible") {
+		t.Fatalf("expected shallow content preserved, got %q", md)
+	}
+	if strings.Contains(md, "Deep Leaf Text") {
+		t.Fatalf("P2-6: expected recursion beyond maxHTMLRenderDepth (%d) to stop cleanly, got %q", maxHTMLRenderDepth, md)
 	}
 }

@@ -714,7 +714,7 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 		// 4. Footer: 7-state interactive / result area
 		switch ap.Status {
 		case protocol.ToolApprovalPending:
-			canRemember := ap.AllowRememberForTurn && !isDestructive
+			canRemember := ap.AllowRememberForTurn && !isDestructive && ap.Source != protocol.ToolApprovalSourceScheduled && ap.ToolName != "shell_exec"
 			actionDisabled := func() bool {
 				return sh.App.OfflineMode.Get() || sh.App.ApprovalBusyIDs.Get()[ap.ID]
 			}
@@ -1345,7 +1345,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 		// 3. Footer: 7-state interactive / result area
 		switch ap.Status {
 		case protocol.ToolApprovalPending:
-			canRemember := ap.AllowRememberForTurn && !isDestructive && ap.ToolName != "shell_exec"
+			canRemember := ap.AllowRememberForTurn && !isDestructive && ap.Source != protocol.ToolApprovalSourceScheduled && ap.ToolName != "shell_exec"
 			actionDisabled := func() bool {
 				return sh.App.OfflineMode.Get() || sh.App.ApprovalBusyIDs.Get()[ap.ID]
 			}

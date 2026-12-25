@@ -1070,3 +1070,238 @@ func TestV24A_E2E_VerbalApproval_Approve_Cancel_Edit_AndPM2HighRiskRefusal(t *te
 		t.Fatalf("PM-2: destructive L3 card must remain pending for button confirmation, got %+v", apps)
 	}
 }
+
+func TestV24A_E2E_P1_3_ScheduledRejectsRememberForTurn(t *testing.T) {
+	ctx := context.Background()
+	up := newV22MockUpstream(t)
+	fp := llm.NewFakeProvider()
+	env, token, bot := newV24ATestEnv(t, fp, up, nil, nil)
+	connectV24AGoogle(t, env, token)
+
+	clk := newV23Clock(time.Date(2026, 9, 2, 7, 50, 0, 0, time.UTC))
+	env.app.SchedulerSvc.SetClock(clk)
+
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
+		BotID:       bot.ID,
+		Title:       "定时邮件双发测试",
+		Instruction: "连续发送两封提醒邮件",
+		Kind:        protocol.ScheduleKindDaily,
+		TimeOfDay:   "08:00",
+		Timezone:    "UTC",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create schedule: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	var sentCount atomic.Int32
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if req.DisableThinking && len(req.Tools) == 0 {
+			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["gmail_send_message"]}`}}
+		}
+		last := req.Messages[len(req.Messages)-1]
+		if last.ToolResult != nil && strings.Contains(last.ToolResult.Content, `"self_healed":true`) {
+			// Re-issue the first write call right after self-healing loaded its schema.
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "sc-g1-real",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"a@example.com","subject":"Scheduled 1","body":"First"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 220, OutputTokens: 30},
+			}
+		}
+		if last.ToolResult != nil && (last.ToolResult.CallID == "sc-g1" || last.ToolResult.CallID == "sc-g1-real") {
+			// Resumed after user approved the 1st scheduled email -> attempt a 2nd gmail_send_message!
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "sc-g2",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"b@example.com","subject":"Scheduled 2","body":"Second"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 250, OutputTokens: 30},
+			}
+		}
+		if sentCount.Add(1) == 1 {
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "sc-g1",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"a@example.com","subject":"Scheduled 1","body":"First"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 200, OutputTokens: 30},
+			}
+		}
+		return llm.FakeStreamStep{Chunks: []string{"完成"}, Usage: llm.TokenUsage{InputTokens: 250, OutputTokens: 10}}
+	}
+
+	clk.Set(time.Date(2026, 9, 2, 8, 0, 5, 0, time.UTC))
+	if err := env.app.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("scheduler tick: %v", err)
+	}
+
+	// Wait for scheduled L2 approval card to land.
+	var firstCard protocol.ToolApprovalDTO
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/approvals", token, nil)
+		apps := decodeEnvelope[protocol.ListBotApprovalsResponse](t, raw).Data.Approvals
+		for _, a := range apps {
+			if a.Status == protocol.ToolApprovalPending && a.Source == protocol.ToolApprovalSourceScheduled {
+				firstCard = a
+				break
+			}
+		}
+		if firstCard.ID != "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if firstCard.ID == "" {
+		t.Fatalf("expected pending scheduled approval card")
+	}
+	if firstCard.AllowRememberForTurn {
+		t.Fatalf("P1-3: scheduled approval card MUST have AllowRememberForTurn=false, got %+v", firstCard)
+	}
+
+	// Even if a client forcibly sends remember_for_turn_scope="same_tool", scheduled resume MUST NOT skip 2nd confirmation!
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/approvals/"+firstCard.ID+"/approve", token, protocol.ApproveToolApprovalRequest{
+		RememberForTurnScope: protocol.RememberForTurnScopeSameTool,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve scheduled card: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	dec := decodeEnvelope[protocol.ApprovalDecisionResponse](t, raw).Data
+	if dec.RunID == "" {
+		t.Fatalf("expected resume run_id for scheduled approval")
+	}
+	evts := readRunSSEEvents(t, env.server.URL, token, dec.RunID)
+	var secondCardID string
+	for _, ev := range evts {
+		if ev.Event == protocol.SSEEventApprovalRequired {
+			b, _ := json.Marshal(ev.Data)
+			var p protocol.SSEApprovalRequiredPayload
+			_ = json.Unmarshal(b, &p)
+			secondCardID = p.ApprovalID
+			if p.Approval != nil && p.Approval.AllowRememberForTurn {
+				t.Fatalf("P1-3: second scheduled approval card MUST also have AllowRememberForTurn=false")
+			}
+		}
+	}
+	if secondCardID == "" || up.gmailSendCount.Load() != 1 {
+		t.Fatalf("P1-3 violation: scheduled resume skipped 2nd write confirmation! gmailSendCount=%d secondCardID=%q", up.gmailSendCount.Load(), secondCardID)
+	}
+}
+
+func TestV24A_E2E_P1_5_RuntimeWatermarkFoldingAndSegmentPersistence(t *testing.T) {
+	ctx := context.Background()
+
+	shortBody := "短工具输出内容（小于600字符，绝对不应被折叠）"
+	longBody := strings.Repeat("这是一段用于验证运行时水位线微折叠机制的长网页正文资料。", 950) // ~24,700 runes, < 30,000 overflow limit
+
+	fetchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if r.URL.Path == "/p1" {
+			_, _ = w.Write([]byte(shortBody))
+			return
+		}
+		_, _ = w.Write([]byte(r.URL.Path + "\n" + longBody))
+	}))
+	defer fetchSrv.Close()
+
+	fp := llm.NewFakeProvider()
+	var (
+		stepIdx         atomic.Int32
+		sawFolded       atomic.Bool
+		sawShortIntact  atomic.Bool
+		keptRecentCount atomic.Int32
+	)
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if req.DisableThinking && len(req.Tools) == 0 {
+			return llm.FakeStreamStep{Chunks: []string{`[]`}}
+		}
+		last := req.Messages[len(req.Messages)-1]
+		if last.ToolResult != nil && strings.Contains(last.ToolResult.Content, `"self_healed":true`) {
+			// Retry /p1 immediately after self-healing loaded web_fetch schema.
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "wf-1-real",
+					Name:      "web_fetch",
+					Arguments: json.RawMessage(`{"url":"` + fetchSrv.URL + `/p1"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 1000, OutputTokens: 50},
+			}
+		}
+		n := stepIdx.Add(1)
+		if n <= 6 {
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "wf-" + string(rune('0'+n)),
+					Name:      "web_fetch",
+					Arguments: json.RawMessage(`{"url":"` + fetchSrv.URL + `/p` + string(rune('0'+n)) + `"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 1000, OutputTokens: 50},
+			}
+		}
+		// Inspect all real web_fetch results (excluding any initial self_healed JSON message):
+		// p1 (short <600 runes) stays intact, p2 & p3 (large) are folded, p4..p6 (latest 3) stay intact!
+		var realResults []string
+		for _, m := range req.Messages {
+			if m.Role == llm.RoleTool && m.ToolResult != nil && !strings.Contains(m.ToolResult.Content, `"self_healed":true`) {
+				realResults = append(realResults, m.ToolResult.Content)
+			}
+		}
+		if len(realResults) == 6 {
+			if strings.Contains(realResults[0], shortBody) && !strings.HasPrefix(realResults[0], "[旧工具输出已折叠：") {
+				sawShortIntact.Store(true)
+			}
+			if strings.HasPrefix(realResults[1], "[旧工具输出已折叠：web_fetch") && strings.HasPrefix(realResults[2], "[旧工具输出已折叠：web_fetch") {
+				sawFolded.Store(true)
+			}
+			var recent int32
+			for _, tr := range realResults[3:] {
+				if !strings.HasPrefix(tr, "[旧工具输出已折叠：") && strings.Contains(tr, "水位线微折叠") {
+					recent++
+				}
+			}
+			keptRecentCount.Store(recent)
+		}
+		return llm.FakeStreamStep{
+			Chunks: []string{"已汇总全部 6 篇资料。"},
+			Usage:  llm.TokenUsage{InputTokens: 1500, OutputTokens: 40},
+		}
+	}
+
+	env, token, bot := newV24ATestEnv(t, fp, nil, nil, fetchSrv.Client())
+
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
+		Content: "抓取 6 篇资料并汇总",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	sendResp := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+	_ = readRunSSEEvents(t, env.server.URL, token, sendResp.RunID)
+
+	if !sawFolded.Load() {
+		t.Fatalf("P1-5: expected FoldOldToolOutputs to fold older large tool outputs (p2, p3) before step 7 LLM call")
+	}
+	if !sawShortIntact.Load() {
+		t.Fatalf("P1-5: expected short tool output (<600 runes, p1) to remain unfolded")
+	}
+	if keptRecentCount.Load() != 3 {
+		t.Fatalf("P1-5: expected latest 3 tool outputs (p4..p6) preserved intact, got %d", keptRecentCount.Load())
+	}
+
+	// Verify watermark persisted monotonically on topic_segments.tool_outputs_cleared_through!
+	owner, err := env.store.GetUserByEmail(ctx, "owner@fairy.test")
+	if err != nil {
+		t.Fatalf("get owner: %v", err)
+	}
+	seg, err := env.store.GetOpenTopicSegment(ctx, owner.ID, bot.ID)
+	if err != nil || seg == nil {
+		t.Fatalf("get open topic segment: seg=%+v err=%v", seg, err)
+	}
+	if seg.ToolOutputsClearedThrough <= 0 {
+		t.Fatalf("P1-5: expected topic_segments.tool_outputs_cleared_through > 0 after folding, got %d", seg.ToolOutputsClearedThrough)
+	}
+}

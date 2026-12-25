@@ -172,16 +172,24 @@ func isAllowedFetchMediaType(mt string) bool {
 	}
 }
 
+// truncateUTF8Bytes trims at most 3 trailing incomplete UTF-8 continuation bytes
+// at the boundary of a byte-capped response in O(1) time without scanning the entire buffer.
 func truncateUTF8Bytes(b []byte) []byte {
-	for len(b) > 0 && !utf8.Valid(b) {
-		// Trim at most 3 trailing incomplete UTF-8 continuation bytes.
-		if len(b) <= 4 {
-			break
-		}
-		b = b[:len(b)-1]
+	n := len(b)
+	if n == 0 {
+		return b
+	}
+	i := n - 1
+	for i > 0 && n-i <= 3 && !utf8.RuneStart(b[i]) {
+		i--
+	}
+	if utf8.RuneStart(b[i]) && !utf8.FullRune(b[i:]) {
+		return b[:i]
 	}
 	return b
 }
+
+const maxHTMLRenderDepth = 128
 
 var skipHTMLTags = map[string]bool{
 	"script":   true,
@@ -220,14 +228,14 @@ func ExtractHTMLToMarkdown(raw []byte, pageURL string) (string, string) {
 	}
 
 	var sb strings.Builder
-	renderHTMLNode(&sb, root, baseURL, false)
+	renderHTMLNode(&sb, root, baseURL, false, 0)
 	cleaned := normalizeMarkdownWhitespace(sb.String())
 
 	// If <article>/<main> yielded very little content, retry with full <body>.
 	if len([]rune(cleaned)) < 120 {
 		if body := findFirstElement(doc, "body"); body != nil && body != root {
 			sb.Reset()
-			renderHTMLNode(&sb, body, baseURL, false)
+			renderHTMLNode(&sb, body, baseURL, false, 0)
 			alt := normalizeMarkdownWhitespace(sb.String())
 			if len([]rune(alt)) > len([]rune(cleaned)) {
 				cleaned = alt
@@ -279,7 +287,11 @@ func findPreferredContentRoot(doc *html.Node) *html.Node {
 }
 
 func collectPlainText(n *html.Node) string {
-	if n == nil {
+	return collectPlainTextDepth(n, 0)
+}
+
+func collectPlainTextDepth(n *html.Node, depth int) string {
+	if n == nil || depth >= maxHTMLRenderDepth {
 		return ""
 	}
 	if n.Type == html.TextNode {
@@ -290,13 +302,13 @@ func collectPlainText(n *html.Node) string {
 	}
 	var sb strings.Builder
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		sb.WriteString(collectPlainText(c))
+		sb.WriteString(collectPlainTextDepth(c, depth+1))
 	}
 	return sb.String()
 }
 
-func renderHTMLNode(sb *strings.Builder, n *html.Node, baseURL *url.URL, inPre bool) {
-	if n == nil {
+func renderHTMLNode(sb *strings.Builder, n *html.Node, baseURL *url.URL, inPre bool, depth int) {
+	if n == nil || depth >= maxHTMLRenderDepth {
 		return
 	}
 	switch n.Type {
@@ -320,14 +332,14 @@ func renderHTMLNode(sb *strings.Builder, n *html.Node, baseURL *url.URL, inPre b
 			level := int(tag[1] - '0')
 			sb.WriteString("\n\n" + strings.Repeat("#", level) + " ")
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				renderHTMLNode(sb, c, baseURL, false)
+				renderHTMLNode(sb, c, baseURL, false, depth+1)
 			}
 			sb.WriteString("\n\n")
 			return
 		case "p", "div", "section", "article", "header":
 			sb.WriteString("\n\n")
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				renderHTMLNode(sb, c, baseURL, false)
+				renderHTMLNode(sb, c, baseURL, false, depth+1)
 			}
 			sb.WriteString("\n\n")
 			return
@@ -340,11 +352,11 @@ func renderHTMLNode(sb *strings.Builder, n *html.Node, baseURL *url.URL, inPre b
 		case "li":
 			sb.WriteString("\n- ")
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				renderHTMLNode(sb, c, baseURL, false)
+				renderHTMLNode(sb, c, baseURL, false, depth+1)
 			}
 			return
 		case "blockquote":
-			inner := strings.TrimSpace(collectRendered(n, baseURL, false))
+			inner := strings.TrimSpace(collectRendered(n, baseURL, false, depth+1))
 			if inner != "" {
 				sb.WriteString("\n\n")
 				for _, line := range strings.Split(inner, "\n") {
@@ -354,14 +366,14 @@ func renderHTMLNode(sb *strings.Builder, n *html.Node, baseURL *url.URL, inPre b
 			}
 			return
 		case "pre":
-			code := strings.Trim(collectPlainText(n), "\r\n")
+			code := strings.Trim(collectPlainTextDepth(n, depth+1), "\r\n")
 			if code != "" {
 				sb.WriteString("\n\n```\n" + code + "\n```\n\n")
 			}
 			return
 		case "code":
 			if !inPre {
-				text := cleanSingleLine(collectPlainText(n))
+				text := cleanSingleLine(collectPlainTextDepth(n, depth+1))
 				if text != "" {
 					sb.WriteString("`" + text + "`")
 				}
@@ -369,7 +381,7 @@ func renderHTMLNode(sb *strings.Builder, n *html.Node, baseURL *url.URL, inPre b
 			}
 		case "a":
 			href := getAttr(n, "href")
-			label := cleanSingleLine(collectRendered(n, baseURL, false))
+			label := cleanSingleLine(collectRendered(n, baseURL, false, depth+1))
 			if label == "" {
 				return
 			}
@@ -384,7 +396,7 @@ func renderHTMLNode(sb *strings.Builder, n *html.Node, baseURL *url.URL, inPre b
 			var cells []string
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
 				if c.Type == html.ElementNode && (strings.EqualFold(c.Data, "td") || strings.EqualFold(c.Data, "th")) {
-					cells = append(cells, cleanSingleLine(collectRendered(c, baseURL, false)))
+					cells = append(cells, cleanSingleLine(collectRendered(c, baseURL, false, depth+1)))
 				}
 			}
 			if len(cells) > 0 {
@@ -393,19 +405,22 @@ func renderHTMLNode(sb *strings.Builder, n *html.Node, baseURL *url.URL, inPre b
 			return
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			renderHTMLNode(sb, c, baseURL, inPre)
+			renderHTMLNode(sb, c, baseURL, inPre, depth+1)
 		}
 	default:
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			renderHTMLNode(sb, c, baseURL, inPre)
+			renderHTMLNode(sb, c, baseURL, inPre, depth+1)
 		}
 	}
 }
 
-func collectRendered(n *html.Node, baseURL *url.URL, inPre bool) string {
+func collectRendered(n *html.Node, baseURL *url.URL, inPre bool, depth int) string {
+	if n == nil || depth >= maxHTMLRenderDepth {
+		return ""
+	}
 	var sb strings.Builder
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		renderHTMLNode(&sb, c, baseURL, inPre)
+		renderHTMLNode(&sb, c, baseURL, inPre, depth+1)
 	}
 	return sb.String()
 }

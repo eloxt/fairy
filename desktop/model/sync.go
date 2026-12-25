@@ -216,6 +216,14 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 		}
 		var msg protocol.MessageDTO
 		if json.Unmarshal(raw, &msg) == nil && msg.ID != "" {
+			if isGhostEmptyFailedAssistant(msg) {
+				parentID := ""
+				if msg.ParentUserMessageID != nil {
+					parentID = *msg.ParentUserMessageID
+				}
+				s.handleEmptyCanceled(msg.BotID, parentID, msg.ID)
+				return
+			}
 			if s.Store != nil {
 				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{msg})
 			}
@@ -449,6 +457,14 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 	case protocol.UserEventMessageCreated:
 		var data protocol.MessageCreatedEventData
 		if json.Unmarshal(rawData, &data) == nil && data.Message.ID != "" {
+			if isGhostEmptyFailedAssistant(data.Message) {
+				parentID := ""
+				if data.Message.ParentUserMessageID != nil {
+					parentID = *data.Message.ParentUserMessageID
+				}
+				s.handleEmptyCanceled(data.BotID, parentID, data.Message.ID)
+				return
+			}
 			if uid != "" && s.Store != nil {
 				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{data.Message})
 			}
@@ -488,6 +504,13 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 					b.LastMessagePreview = data.Preview
 				}
 				s.upsertBotLocal(*b)
+			}
+			if data.Status == protocol.MessageStatusFailed {
+				if data.AssistantMessageID != "" {
+					if !s.messageHasPreservedArtifacts(data.BotID, data.AssistantMessageID) {
+						s.handleEmptyCanceled(data.BotID, "", data.AssistantMessageID)
+					}
+				}
 			}
 			if data.Status == protocol.MessageStatusCompleted && s.OnRunFinishedNotify != nil {
 				s.OnRunFinishedNotify(data.BotID, botName, data.Preview)

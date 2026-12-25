@@ -57,6 +57,40 @@ type RedirectSafeOptions struct {
 
 var fakeIPBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
 
+var cloudMetadataPrefixes = mustParsePrefixes(
+	"169.254.0.0/16",
+	"fd00:ec2::254/128",
+)
+
+// IsCloudMetadataIP reports whether ip targets a cloud instance metadata endpoint
+// (IPv4 link-local 169.254.0.0/16 or AWS IPv6 IMDS fd00:ec2::254), which MUST remain
+// blocked even when AllowPrivate is enabled (e.g. admin-configured SearXNG).
+func IsCloudMetadataIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	ip = ip.Unmap()
+	for _, p := range cloudMetadataPrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateCloudMetadataHost(host string) error {
+	lower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if lower == "metadata.google.internal" {
+		return fmt.Errorf("%w: cloud metadata host %q is blocked", ErrSSRFBlocked, host)
+	}
+	if ip, err := netip.ParseAddr(lower); err == nil {
+		if IsCloudMetadataIP(ip) {
+			return fmt.Errorf("%w: cloud metadata ip %s is blocked", ErrSSRFBlocked, ip.Unmap().String())
+		}
+	}
+	return nil
+}
+
 var blockedPrefixes = mustParsePrefixes(
 	// IPv4 loopback, private, link-local/metadata, CGNAT, unspecified, multicast, broadcast, reserved
 	"0.0.0.0/8",
@@ -153,6 +187,9 @@ func ValidateURL(rawURL string, opts Options) (*url.URL, error) {
 		return nil, err
 	}
 
+	if err := validateCloudMetadataHost(host); err != nil {
+		return nil, err
+	}
 	if !opts.AllowPrivate {
 		if err := validatePublicHost(host); err != nil {
 			return nil, err
@@ -271,10 +308,16 @@ func ResolveAndCheckHost(ctx context.Context, host string, opts Options) ([]neti
 			return nil, fmt.Errorf("%w: zoned ip %s is blocked", ErrSSRFBlocked, ip.String())
 		}
 		unmapped := ip.Unmap()
+		if IsCloudMetadataIP(unmapped) {
+			return nil, fmt.Errorf("%w: cloud metadata ip %s is blocked", ErrSSRFBlocked, unmapped.String())
+		}
 		if !opts.AllowPrivate && IsBlockedIP(unmapped) {
 			return nil, fmt.Errorf("%w: ip %s is blocked", ErrSSRFBlocked, unmapped.String())
 		}
 		return []netip.Addr{unmapped}, nil
+	}
+	if err := validateCloudMetadataHost(host); err != nil {
+		return nil, err
 	}
 	if !opts.AllowPrivate {
 		if err := validatePublicHost(host); err != nil {
@@ -298,6 +341,9 @@ func ResolveAndCheckHost(ctx context.Context, host string, opts Options) ([]neti
 			return nil, fmt.Errorf("%w: host %q resolved to zoned ip %s", ErrSSRFBlocked, host, rawIP.String())
 		}
 		ip := rawIP.Unmap()
+		if IsCloudMetadataIP(ip) {
+			return nil, fmt.Errorf("%w: host %q resolved to cloud metadata ip %s", ErrSSRFBlocked, host, ip.String())
+		}
 		if !opts.AllowPrivate && IsBlockedIP(ip) {
 			if opts.AllowFakeIPBenchmarkNet && fakeIPBenchmarkPrefix.Contains(ip) {
 				verified = append(verified, ip)

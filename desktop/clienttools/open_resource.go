@@ -25,7 +25,8 @@ var (
 )
 
 // ValidateOpenResourceURL enforces a strict protocol allowlist (http, https, mailto)
-// and rejects dangerous schemes such as javascript:, file:, data:, smb:, ssh:, etc.
+// and rejects dangerous schemes (javascript:, file:, data:, vbscript:, smb:, ssh:)
+// as well as userinfo spoofing URLs (https://trusted.com@evil.com).
 func ValidateOpenResourceURL(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -43,7 +44,10 @@ func ValidateOpenResourceURL(raw string) (string, error) {
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	switch scheme {
 	case "http", "https":
-		if strings.TrimSpace(u.Host) == "" {
+		if u.User != nil {
+			return "", errors.New("链接包含非法用户信息")
+		}
+		if strings.TrimSpace(u.Hostname()) == "" {
 			return "", ErrUnsafeURLScheme
 		}
 		return u.String(), nil

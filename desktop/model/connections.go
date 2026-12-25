@@ -809,7 +809,10 @@ func (s *AppState) ApproveToolApprovalWithRemember(ctx context.Context, approval
 	s.UpsertApprovalLocal(approval.BotID, approval.MessageID, optimistic)
 
 	scope := protocol.RememberForTurnScopeNone
-	if rememberForTurn && approval.AllowRememberForTurn && approval.RiskLevel != protocol.ToolApprovalRiskDestructive {
+	if rememberForTurn && approval.AllowRememberForTurn &&
+		approval.RiskLevel != protocol.ToolApprovalRiskDestructive &&
+		approval.Source != protocol.ToolApprovalSourceScheduled &&
+		approval.ToolName != "shell_exec" {
 		scope = protocol.RememberForTurnScopeSameTool
 	}
 	resp, err := s.Client.ApproveToolApprovalWithScope(ctx, approval.ID, scope)

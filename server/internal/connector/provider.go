@@ -152,7 +152,7 @@ func (p *ExternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 		l2Remembered := false
 		if requiresApprovalForContext(rt, execCtx) {
 			isDestructive := rt.RiskLevel == protocol.ToolApprovalRiskDestructive || rt.mcpDestr
-			if !isDestructive && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == rt.LLMName {
+			if !isDestructive && !execCtx.Unattended && !execCtx.IsScheduled && rt.LLMName != "shell_exec" && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == rt.LLMName {
 				l2Remembered = true
 			} else {
 				err := errors.New("write tool requires explicit user approval before execution")

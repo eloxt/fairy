@@ -609,6 +609,10 @@ func TestOpenResourceProtocolAllowlist(t *testing.T) {
 	for _, bad := range []string{
 		`{"action":"url","target":"file:///etc/passwd"}`,
 		`{"action":"url","target":"javascript:alert(1)"}`,
+		`{"action":"url","target":"vbscript:msgbox(1)"}`,
+		`{"action":"url","target":"data:text/html,<script>alert(1)</script>"}`,
+		`{"action":"url","target":"https://trusted.com@evil.com/phish"}`,
+		`{"action":"url","target":"http://admin:secret@evil.com"}`,
 		`{"action":"url","target":"smb://10.0.0.1/share"}`,
 		`{"action":"url","target":"ssh://root@host"}`,
 		`{"action":"url","target":"ms-msdt:/id"}`,
@@ -727,5 +731,156 @@ func TestScreenCaptureVisionPreGuardAndLinuxFallback(t *testing.T) {
 	}
 	if !strings.Contains(resVision.Content, `"region_actual":"full"`) || !strings.Contains(resVision.Content, "Linux") {
 		t.Fatalf("expected PM-5 Linux window->full fallback metadata, got %s", resVision.Content)
+	}
+}
+
+func TestWSCrossUserToolResultHijackingAndCallIDCollisionIsolation(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := newRecordingStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	authSvc, userA, tokenA := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	_, userB, tokenB := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+
+	hub := NewHub(authSvc, bus, cache, HubOptions{NodeID: "node-iso"})
+	defer hub.Shutdown(context.Background())
+
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	dial := func(tok, inst string) *websocket.Conn {
+		c, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"Authorization":                      []string{"Bearer " + tok},
+				protocol.HeaderFairyClientInstanceID: []string{inst},
+			},
+		})
+		if err != nil {
+			t.Fatalf("dial %s: %v", inst, err)
+		}
+		_ = sendHelloAndReadAck(t, ctx, c, protocol.ClientCapabilitiesDTO{Platform: "darwin", ClipboardRead: true})
+		return c
+	}
+
+	connA := dial(tokenA, "dev-shared-name")
+	defer connA.Close(websocket.StatusNormalClosure, "done")
+	connB := dial(tokenB, "dev-shared-name")
+	defer connB.Close(websocket.StatusNormalClosure, "done")
+
+	// User A holds its tool_invoke briefly while User B tries to inject a forged tool_progress + tool_result
+	// for the exact same CallID ("call_1"). Then both User A and User B resolve legitimately with the same CallID.
+	aInvoked := make(chan struct{})
+	bSpoofSent := make(chan struct{})
+
+	go func() {
+		_, raw, err := connA.Read(ctx)
+		if err != nil {
+			return
+		}
+		var env protocol.WSClientEnvelope
+		if json.Unmarshal(raw, &env) != nil || env.Type != protocol.WSMsgToolInvoke {
+			return
+		}
+		close(aInvoked)
+		<-bSpoofSent
+		time.Sleep(30 * time.Millisecond)
+
+		resRaw, _ := json.Marshal(protocol.WSToolResultPayload{
+			CallID:  "call_1",
+			OK:      true,
+			Summary: "legit-result-for-user-A",
+		})
+		out, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolResult, CallID: "call_1", Payload: resRaw})
+		_ = connA.Write(ctx, websocket.MessageText, out)
+	}()
+
+	var aSpoofedProgress atomic.Bool
+	var wg sync.WaitGroup
+	var resA, resB protocol.WSToolResultPayload
+	var errA, errB error
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		resA, errA = hub.InvokeTool(ctx, userA.ID, "dev-shared-name", protocol.WSToolInvokePayload{
+			CallID:   "call_1",
+			ToolName: "clipboard_read",
+		}, 5*time.Second, func(p protocol.WSToolProgressPayload) {
+			if strings.Contains(p.OutputTail, "hijack") {
+				aSpoofedProgress.Store(true)
+			}
+		})
+	}()
+
+	<-aInvoked
+
+	// User B attempts unsolicited progress + result injection for User A's active call_1.
+	forgedProg, _ := json.Marshal(protocol.WSToolProgressPayload{
+		CallID:     "call_1",
+		ToolName:   "clipboard_read",
+		Status:     "running",
+		OutputTail: "hijack-from-user-B",
+	})
+	forgedProgEnv, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolProgress, CallID: "call_1", Payload: forgedProg})
+	_ = connB.Write(ctx, websocket.MessageText, forgedProgEnv)
+
+	forgedRes, _ := json.Marshal(protocol.WSToolResultPayload{
+		CallID:  "call_1",
+		OK:      true,
+		Summary: "HIJACKED-BY-USER-B",
+	})
+	forgedResEnv, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolResult, CallID: "call_1", Payload: forgedRes})
+	_ = connB.Write(ctx, websocket.MessageText, forgedResEnv)
+
+	// Wait briefly so the server's read loop processes and drops User B's unsolicited frames
+	// before User B's own legitimate InvokeTool("call_1") begins.
+	time.Sleep(50 * time.Millisecond)
+
+	// Simultaneously invoke User B with the exact same CallID ("call_1") to verify scoped waiters.
+	go func() {
+		_, raw, err := connB.Read(ctx)
+		if err != nil {
+			return
+		}
+		var env protocol.WSClientEnvelope
+		if json.Unmarshal(raw, &env) != nil || env.Type != protocol.WSMsgToolInvoke {
+			return
+		}
+		resRaw, _ := json.Marshal(protocol.WSToolResultPayload{
+			CallID:  "call_1",
+			OK:      true,
+			Summary: "legit-result-for-user-B",
+		})
+		out, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolResult, CallID: "call_1", Payload: resRaw})
+		_ = connB.Write(ctx, websocket.MessageText, out)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		resB, errB = hub.InvokeTool(ctx, userB.ID, "dev-shared-name", protocol.WSToolInvokePayload{
+			CallID:   "call_1",
+			ToolName: "clipboard_read",
+		}, 5*time.Second, nil)
+	}()
+
+	close(bSpoofSent)
+	wg.Wait()
+
+	if errA != nil || !resA.OK || resA.Summary != "legit-result-for-user-A" {
+		t.Fatalf("User A call hijacked or failed: res=%+v err=%v", resA, errA)
+	}
+	if aSpoofedProgress.Load() {
+		t.Fatalf("User A received forged tool_progress from User B")
+	}
+	if errB != nil || !resB.OK || resB.Summary != "legit-result-for-user-B" {
+		t.Fatalf("User B call failed or collided: res=%+v err=%v", resB, errB)
 	}
 }

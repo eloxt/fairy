@@ -782,3 +782,157 @@ func TestHeadlessV24A_AdminWebSearchConfigFourProvidersAndTestSearch(t *testing.
 
 	assertV24AZeroReactiveDiag(t, tt, "AdminWebSearchConfig")
 }
+
+func TestHeadlessV24A_P1_3_ScheduledApprovalHidesRememberShowsHint(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-1")
+
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{
+			ID:        "m-sched-ap",
+			BotID:     "bot-1",
+			Seq:       1,
+			Role:      protocol.MessageRoleAssistant,
+			Content:   "定时任务需要你确认发送邮件：",
+			Status:    protocol.MessageStatusAwaitingApproval,
+			CreatedAt: now,
+			Approvals: []protocol.ToolApprovalDTO{
+				{
+					ID:                   "ap-sched-l2",
+					BotID:                "bot-1",
+					MessageID:            "m-sched-ap",
+					Source:               protocol.ToolApprovalSourceScheduled,
+					ToolName:             "gmail_send_message",
+					HumanTitle:           "发送每日晨报",
+					RiskLevel:            protocol.ToolApprovalRiskWrite,
+					AllowRememberForTurn: true, // even if true, UI must hide remember checkbox for scheduled!
+					Status:               protocol.ToolApprovalPending,
+					CreatedAt:            now,
+					ExpiresAt:            now.Add(2 * time.Hour),
+				},
+			},
+		},
+	})
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
+	tt.Advance(100 * time.Millisecond)
+
+	if tt.HasText("本轮同类不再询问") {
+		t.Fatalf("P1-3: scheduled L2 card MUST NOT show 本轮同类不再询问 checkbox")
+	}
+	if !tt.HasText("来自定时提醒 · 2 小时内有效") {
+		t.Fatalf("P1-3: scheduled L2 card MUST display 来自定时提醒 · 2 小时内有效, texts=%v", tt.Texts())
+	}
+	assertV24AZeroReactiveDiag(t, tt, "P1_3_ScheduledApproval")
+}
+
+func TestHeadlessV24A_P1_6_EmptyFailedAssistantRendersZeroGhostBubble(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-1")
+
+	parentID := "u-p16"
+	sh.App.RetryableMsgIDs.Set(map[string]bool{parentID: true})
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{ID: parentID, BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "请帮我查一下", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "a-empty-fail", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, ParentUserMessageID: &parentID, Content: "", Status: protocol.MessageStatusFailed, CreatedAt: now.Add(time.Second)},
+	})
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
+	tt.Advance(100 * time.Millisecond)
+
+	for _, ai := range tt.AccessAll() {
+		if ai.Name == "助手消息气泡" {
+			t.Fatalf("P1-6: empty failed assistant message MUST NOT render 助手消息气泡")
+		}
+	}
+	if tt.HasText("生成失败") {
+		t.Fatalf("P1-6: empty failed assistant message MUST NOT render 生成失败 badge")
+	}
+	if !tt.HasText("重试") {
+		t.Fatalf("P1-6: expected Retry button visible on parent user message, texts=%v", tt.Texts())
+	}
+	assertV24AZeroReactiveDiag(t, tt, "P1_6_EmptyFailedAssistant")
+}
+
+func TestHeadlessV24A_P2_1_DarkModeGraphiteShimmerAndP2_7_ToolSearchLabel(t *testing.T) {
+	// P2-7: Verify callTypeLabel maps CallTypeToolSearch -> "工具检索".
+	if got := callTypeLabel(protocol.CallTypeToolSearch); got != "工具检索" {
+		t.Fatalf("P2-7: callTypeLabel(CallTypeToolSearch) = %q, want 工具检索", got)
+	}
+
+	// P2-1: Verify dark mode graphite shimmer badge uses high-contrast bubble colors and 0 reactive diagnostics.
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-g", UserID: "u1", Name: "GraphiteBot", AvatarColor: "graphite", AvatarIcon: "spark", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-g")
+
+	doneCh := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/runs/run-g1/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fl, _ := w.(http.Flusher)
+			b, _ := json.Marshal(protocol.SSEEnvelope{Event: protocol.SSEEventStatus, Data: protocol.SSEStatusPayload{Text: "正在查询天气"}})
+			_, _ = fmt.Fprintf(w, "event: status\ndata: %s\n\n", string(b))
+			if fl != nil {
+				fl.Flush()
+			}
+			select {
+			case <-doneCh:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer func() {
+		close(doneCh)
+		srv.Close()
+	}()
+	sh.App.Client = model.NewClient(srv.URL, "dev-p21", sh.App.Secrets, nil)
+	_ = sh.App.Client.SetTokens("tok-p21", time.Now().Add(time.Hour), "ref-p21")
+
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{ID: "u-g1", BotID: "bot-g", Seq: 1, Role: protocol.MessageRoleUser, Content: "查天气", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "a-g1", BotID: "bot-g", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "", Status: protocol.MessageStatusStreaming, CreatedAt: now.Add(time.Second)},
+	})
+
+	preset := lookupBotColorPreset("graphite")
+	if preset.DarkBubbleHex == preset.DarkBubbleFg || preset.DarkBubbleHex == "#E5E5EA" {
+		t.Fatalf("P2-1: expected high-contrast dark bubble palette for graphite, got %+v", preset)
+	}
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1360, 860)
+	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+	tt.SetDark(true)
+	sh.App.AttachRunStream("bot-g", "run-g1", "u-g1", "a-g1")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(30 * time.Millisecond)
+		if tt.HasText("正在查询天气") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("正在查询天气") {
+		t.Fatalf("P2-1: expected dark-mode graphite shimmer status visible, texts=%v", tt.Texts())
+	}
+	assertV24AZeroReactiveDiag(t, tt, "P2_1_DarkModeGraphiteShimmer")
+}

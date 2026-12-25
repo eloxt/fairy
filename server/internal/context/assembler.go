@@ -55,13 +55,15 @@ type AssembleInput struct {
 }
 
 type AssembleOutput struct {
-	SystemPrefix        string
-	Messages            []llm.ChatMessage
-	RecallMeta          *protocol.RecallMetaDTO
-	SegmentID           string
-	TopicSwitched       bool
-	LoadedTools         []string
-	HasPendingApprovals bool
+	SystemPrefix              string
+	Messages                  []llm.ChatMessage
+	RecallMeta                *protocol.RecallMetaDTO
+	SegmentID                 string
+	TopicSwitched             bool
+	LoadedTools               []string
+	ToolOutputsClearedThrough int64
+	HardBudgetTokens          int
+	HasPendingApprovals       bool
 }
 
 // Assembler builds the 4-segment Prompt-Cache-friendly context window for each turn.
@@ -536,18 +538,22 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 
 	var loadedTools []string
+	var clearedThrough int64
 	if openSeg, segErr := a.store.GetOpenTopicSegment(ctx, in.UserID, in.Bot.ID); segErr == nil && openSeg != nil {
 		loadedTools = append([]string(nil), openSeg.LoadedTools...)
+		clearedThrough = openSeg.ToolOutputsClearedThrough
 	}
 
 	return AssembleOutput{
-		SystemPrefix:        sysPrefix,
-		Messages:            messages,
-		RecallMeta:          recallMetaPtr,
-		SegmentID:           segID,
-		TopicSwitched:       topicSwitched,
-		LoadedTools:         loadedTools,
-		HasPendingApprovals: hasPendingApprovals,
+		SystemPrefix:              sysPrefix,
+		Messages:                  messages,
+		RecallMeta:                recallMetaPtr,
+		SegmentID:                 segID,
+		TopicSwitched:             topicSwitched,
+		LoadedTools:               loadedTools,
+		ToolOutputsClearedThrough: clearedThrough,
+		HardBudgetTokens:          hardBudget,
+		HasPendingApprovals:       hasPendingApprovals,
 	}, nil
 }
 
@@ -640,11 +646,13 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 	}
 
 	var (
-		segID       string
-		recentChats []llm.ChatMessage
+		segID          string
+		clearedThrough int64
+		recentChats    []llm.ChatMessage
 	)
 	if openSeg, segErr := a.store.GetOpenTopicSegment(ctx, in.UserID, in.Bot.ID); segErr == nil && openSeg != nil {
 		segID = openSeg.ID
+		clearedThrough = openSeg.ToolOutputsClearedThrough
 		if recentMsgs, mErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, openSeg.ID, 8); mErr == nil && len(recentMsgs) > 0 {
 			for _, m := range recentMsgs {
 				if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
@@ -688,9 +696,11 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 	})
 
 	return AssembleOutput{
-		SystemPrefix: sysPrefix,
-		Messages:     messages,
-		SegmentID:    segID,
+		SystemPrefix:              sysPrefix,
+		Messages:                  messages,
+		SegmentID:                 segID,
+		ToolOutputsClearedThrough: clearedThrough,
+		HardBudgetTokens:          ComputeHardContextBudget(in.Model.ContextWindow),
 	}, nil
 }
 

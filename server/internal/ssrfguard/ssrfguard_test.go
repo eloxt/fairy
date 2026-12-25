@@ -384,3 +384,36 @@ func TestV24A_OPS3_FakeIPBenchmarkNetAndRedirectSafeHTTPClient(t *testing.T) {
 		}
 	}
 }
+
+func TestP2_2_AllowPrivateStillBlocksCloudMetadataIMDS(t *testing.T) {
+	ctx := context.Background()
+	privOpts := Options{AllowPrivate: true, AllowInsecureHTTP: true}
+
+	// Regular internal RFC1918 host remains allowed under AllowPrivate=true.
+	if _, err := ValidateURL("http://10.1.1.10:8080/search", privOpts); err != nil {
+		t.Fatalf("expected RFC1918 host allowed under AllowPrivate=true, got %v", err)
+	}
+
+	// Cloud IMDS literals and metadata hostnames MUST be blocked even with AllowPrivate=true.
+	for _, imds := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://169.254.170.2/v2/credentials",
+		"http://[fd00:ec2::254]/latest/meta-data/",
+		"http://metadata.google.internal/computeMetadata/v1/",
+	} {
+		if _, err := ValidateURL(imds, privOpts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("P2-2: expected ValidateURL(%q, AllowPrivate=true) blocked with ErrSSRFBlocked, got %v", imds, err)
+		}
+	}
+
+	// DNS resolving to IMDS IP MUST also be blocked under AllowPrivate=true.
+	for _, resolvedIP := range []string{"169.254.169.254", "fd00:ec2::254"} {
+		opts := privOpts
+		opts.Resolver = func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr(resolvedIP)}, nil
+		}
+		if _, err := ResolveAndCheckHost(ctx, "searxng.internal", opts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("P2-2: expected ResolveAndCheckHost resolving to %s blocked with ErrSSRFBlocked even with AllowPrivate=true, got %v", resolvedIP, err)
+		}
+	}
+}

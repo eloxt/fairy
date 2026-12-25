@@ -209,7 +209,7 @@ func (s *Service) TestSearch(ctx context.Context, req protocol.TestWebSearchRequ
 	}
 
 	start := time.Now()
-	out, searchErr := s.executeSearchWithConfig(ctx, cfg, apiKey, query, 3)
+	out, searchErr := s.executeSearchWithConfig(ctx, cfg, apiKey, query, 3, "")
 	latency := time.Since(start).Milliseconds()
 	if searchErr != nil {
 		return protocol.TestWebSearchResponse{
@@ -229,6 +229,11 @@ func (s *Service) TestSearch(ctx context.Context, req protocol.TestWebSearchRequ
 }
 
 func (s *Service) Search(ctx context.Context, query string, count int) (SearchOutput, error) {
+	return s.SearchWithRecency(ctx, query, count, "")
+}
+
+// SearchWithRecency executes a web search with optional recency filter ("day" | "week" | "month" | "year").
+func (s *Service) SearchWithRecency(ctx context.Context, query string, count int, recency string) (SearchOutput, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return SearchOutput{}, errors.New("query is required")
@@ -246,7 +251,35 @@ func (s *Service) Search(ctx context.Context, query string, count int) (SearchOu
 	if !cfg.isReady(s.secretKey) {
 		return SearchOutput{}, ErrWebSearchNotConfigured
 	}
-	return s.executeSearchWithConfig(ctx, cfg, cfg.decryptAPIKey(s.secretKey), query, count)
+	return s.executeSearchWithConfig(ctx, cfg, cfg.decryptAPIKey(s.secretKey), query, count, recency)
+}
+
+func normalizeRecency(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "day", "d", "1d", "24h", "pd":
+		return "day"
+	case "week", "w", "7d", "pw":
+		return "week"
+	case "month", "m", "30d", "pm":
+		return "month"
+	case "year", "y", "365d", "py":
+		return "year"
+	default:
+		return ""
+	}
+}
+
+func isSafeCitationURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil || strings.TrimSpace(u.Hostname()) == "" {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	return scheme == "http" || scheme == "https"
 }
 
 func (s *Service) clientForSearch(cfg StoredWebSearchConfig) *http.Client {
@@ -272,13 +305,14 @@ func (s *Service) clientForSearch(cfg StoredWebSearchConfig) *http.Client {
 	})
 }
 
-func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSearchConfig, apiKey, query string, count int) (SearchOutput, error) {
+func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSearchConfig, apiKey, query string, count int, recency string) (SearchOutput, error) {
 	if count <= 0 {
 		count = DefaultSearchCount
 	}
 	if count > MaxSearchCount {
 		count = MaxSearchCount
 	}
+	recency = normalizeRecency(recency)
 	client := s.clientForSearch(cfg)
 	start := time.Now()
 
@@ -291,22 +325,22 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 		if apiKey == "" {
 			return SearchOutput{}, errors.New("tavily api_key is required")
 		}
-		items, err = searchTavily(ctx, client, cfg.BaseURL, apiKey, query, count)
+		items, err = searchTavily(ctx, client, cfg.BaseURL, apiKey, query, count, recency)
 	case protocol.WebSearchProviderBrave:
 		if apiKey == "" {
 			return SearchOutput{}, errors.New("brave api_key is required")
 		}
-		items, err = searchBrave(ctx, client, cfg.BaseURL, apiKey, query, count)
+		items, err = searchBrave(ctx, client, cfg.BaseURL, apiKey, query, count, recency)
 	case protocol.WebSearchProviderSerper:
 		if apiKey == "" {
 			return SearchOutput{}, errors.New("serper api_key is required")
 		}
-		items, err = searchSerper(ctx, client, cfg.BaseURL, apiKey, query, count)
+		items, err = searchSerper(ctx, client, cfg.BaseURL, apiKey, query, count, recency)
 	case protocol.WebSearchProviderSearXNG:
 		if strings.TrimSpace(cfg.BaseURL) == "" {
 			return SearchOutput{}, errors.New("searxng base_url is required")
 		}
-		items, err = searchSearXNG(ctx, client, cfg.BaseURL, apiKey, query, count)
+		items, err = searchSearXNG(ctx, client, cfg.BaseURL, apiKey, query, count, recency)
 	default:
 		return SearchOutput{}, fmt.Errorf("unsupported search provider %q", cfg.Provider)
 	}
@@ -314,9 +348,19 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 		return SearchOutput{}, err
 	}
 
-	if len(items) > count {
-		items = items[:count]
+	// Sanitize citations before returning/persisting: allow only http/https without embedded credentials.
+	safeItems := make([]SearchResultItem, 0, len(items))
+	for _, item := range items {
+		item.URL = strings.TrimSpace(item.URL)
+		if !isSafeCitationURL(item.URL) {
+			continue
+		}
+		safeItems = append(safeItems, item)
+		if len(safeItems) >= count {
+			break
+		}
 	}
+	items = safeItems
 
 	citations := make([]protocol.CitationDTO, 0, len(items))
 	var sb strings.Builder
@@ -367,7 +411,7 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 	}, nil
 }
 
-func searchTavily(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int) ([]SearchResultItem, error) {
+func searchTavily(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int, recency string) ([]SearchResultItem, error) {
 	endpoint := "https://api.tavily.com/search"
 	if strings.TrimSpace(baseURL) != "" {
 		b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
@@ -377,13 +421,17 @@ func searchTavily(ctx context.Context, client *http.Client, baseURL, apiKey, que
 			endpoint = b + "/search"
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{
+	bodyMap := map[string]any{
 		"api_key":        apiKey,
 		"query":          query,
 		"max_results":    count,
 		"search_depth":   "basic",
 		"include_answer": false,
-	})
+	}
+	if recency != "" {
+		bodyMap["time_range"] = recency
+	}
+	payload, _ := json.Marshal(bodyMap)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
@@ -422,7 +470,7 @@ func searchTavily(ctx context.Context, client *http.Client, baseURL, apiKey, que
 	return out, nil
 }
 
-func searchBrave(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int) ([]SearchResultItem, error) {
+func searchBrave(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int, recency string) ([]SearchResultItem, error) {
 	endpoint := "https://api.search.brave.com/res/v1/web/search"
 	if strings.TrimSpace(baseURL) != "" {
 		b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
@@ -439,6 +487,16 @@ func searchBrave(ctx context.Context, client *http.Client, baseURL, apiKey, quer
 	q := u.Query()
 	q.Set("q", query)
 	q.Set("count", strconv.Itoa(count))
+	switch recency {
+	case "day":
+		q.Set("freshness", "pd")
+	case "week":
+		q.Set("freshness", "pw")
+	case "month":
+		q.Set("freshness", "pm")
+	case "year":
+		q.Set("freshness", "py")
+	}
 	u.RawQuery = q.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -486,7 +544,7 @@ func searchBrave(ctx context.Context, client *http.Client, baseURL, apiKey, quer
 	return out, nil
 }
 
-func searchSerper(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int) ([]SearchResultItem, error) {
+func searchSerper(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int, recency string) ([]SearchResultItem, error) {
 	endpoint := "https://google.serper.dev/search"
 	if strings.TrimSpace(baseURL) != "" {
 		b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
@@ -496,10 +554,21 @@ func searchSerper(ctx context.Context, client *http.Client, baseURL, apiKey, que
 			endpoint = b + "/search"
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{
+	bodyMap := map[string]any{
 		"q":   query,
 		"num": count,
-	})
+	}
+	switch recency {
+	case "day":
+		bodyMap["tbs"] = "qdr:d"
+	case "week":
+		bodyMap["tbs"] = "qdr:w"
+	case "month":
+		bodyMap["tbs"] = "qdr:m"
+	case "year":
+		bodyMap["tbs"] = "qdr:y"
+	}
+	payload, _ := json.Marshal(bodyMap)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
@@ -539,7 +608,7 @@ func searchSerper(ctx context.Context, client *http.Client, baseURL, apiKey, que
 	return out, nil
 }
 
-func searchSearXNG(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int) ([]SearchResultItem, error) {
+func searchSearXNG(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int, recency string) ([]SearchResultItem, error) {
 	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	endpoint := b + "/search"
 	if strings.HasSuffix(b, "/search") {
@@ -552,6 +621,9 @@ func searchSearXNG(ctx context.Context, client *http.Client, baseURL, apiKey, qu
 	q := u.Query()
 	q.Set("format", "json")
 	q.Set("q", query)
+	if recency != "" {
+		q.Set("time_range", recency)
+	}
 	u.RawQuery = q.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
