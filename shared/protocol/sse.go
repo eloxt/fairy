@@ -8,6 +8,7 @@ type SSEEventType string
 const (
 	// V1 core run streaming events
 	SSEEventRecallMeta  SSEEventType = "recall_meta"
+	SSEEventStatus      SSEEventType = "status"
 	SSEEventDelta       SSEEventType = "delta"
 	SSEEventMemoryEvent SSEEventType = "memory_event"
 	SSEEventUsage       SSEEventType = "usage"
@@ -33,6 +34,14 @@ type SSEEnvelope struct {
 type SSEDeltaPayload struct {
 	Text string `json:"text"`
 	Seq  int64  `json:"seq,omitempty"`
+}
+
+// SSEStatusPayload carries a transient natural-language status line for the Bot avatar Shimmer row (V2.4.1).
+// An empty Text ("") instructs the client to clear any active Shimmer status immediately.
+type SSEStatusPayload struct {
+	BotID     string `json:"bot_id"`
+	MessageID string `json:"message_id"`
+	Text      string `json:"text"`
 }
 
 type SSEUsagePayload struct {

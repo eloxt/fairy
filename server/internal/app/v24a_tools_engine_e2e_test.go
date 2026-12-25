@@ -272,8 +272,8 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	}
 
 	// 3. Verify SSE events: NO error events, NO tool_start/tool_end for tool_search or memory_upsert (PM-1),
-	//    NO tool_start/tool_end for self-heal transient call-heal, YES tool_end with capsule_mode="read_group" for memory_search and schedule_list.
-	var sawMemorySearchTrace, sawMemoryUpsertSSE, sawToolSearchSSE, sawSelfHealSSE bool
+	//    NO tool_start/tool_end for self-heal transient call-heal, and L1_READ tools use capsule_mode="hidden" (V2.4.1).
+	var sawMemorySearchHidden, sawMemoryUpsertSSE, sawToolSearchSSE, sawSelfHealSSE bool
 	for _, ev := range evts1 {
 		if ev.Event == protocol.SSEEventError {
 			t.Fatalf("unexpected SSE error during self-healing turn: %+v", ev)
@@ -295,8 +295,8 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 			if p.ToolName == "tool_search" {
 				sawToolSearchSSE = true
 			}
-			if ev.Event == protocol.SSEEventToolEnd && p.ToolName == "memory_search" && p.CapsuleMode == "read_group" {
-				sawMemorySearchTrace = true
+			if ev.Event == protocol.SSEEventToolEnd && p.ToolName == "memory_search" && p.CapsuleMode == "hidden" {
+				sawMemorySearchHidden = true
 			}
 		}
 	}
@@ -309,8 +309,8 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	if sawToolSearchSSE {
 		t.Fatalf("tool_search should stay hidden from user-facing tool_start/tool_end SSE events")
 	}
-	if !sawMemorySearchTrace {
-		t.Fatalf("expected memory_search to emit tool_end with capsule_mode=read_group")
+	if !sawMemorySearchHidden {
+		t.Fatalf("expected memory_search to emit tool_end with capsule_mode=hidden under V2.4.1")
 	}
 
 	// 4. Verify usage_ledger recorded call_type="tool_search".
@@ -323,7 +323,8 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 		t.Fatalf("expected >= 1 usage_ledger call with call_type=tool_search, got %+v", usageResp.Total)
 	}
 
-	// 5. Verify persisted assistant message has tool_traces (containing memory_search & schedule_list, NOT memory_upsert).
+	// 5. V2.4.1: Verify persisted assistant message leaves ZERO read-only capsule rows in messages.tool_traces
+	//    (neither memory_search nor schedule_list nor memory_upsert should persist as read-only trace rows).
 	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages?limit=10", token, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("list messages status=%d body=%s", resp.StatusCode, string(raw))
@@ -339,17 +340,8 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	if asstMsg == nil {
 		t.Fatalf("assistant message not found")
 	}
-	hasMemSearchPersisted := false
-	for _, tr := range asstMsg.ToolTraces {
-		if tr.ToolName == "memory_upsert" {
-			t.Fatalf("PM-1 violation: memory_upsert persisted in messages.tool_traces")
-		}
-		if tr.ToolName == "memory_search" {
-			hasMemSearchPersisted = true
-		}
-	}
-	if !hasMemSearchPersisted {
-		t.Fatalf("expected memory_search persisted in messages.tool_traces, got %+v", asstMsg.ToolTraces)
+	if len(asstMsg.ToolTraces) != 0 {
+		t.Fatalf("V2.4.1 violation: read-only tools must not persist in messages.tool_traces, got %+v", asstMsg.ToolTraces)
 	}
 
 	// 6. Turn 2 in same topic segment restores persisted topic_segments.loaded_tools monotonically.

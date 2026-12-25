@@ -126,7 +126,7 @@ func (p *InternalToolProvider) Descriptors(_ context.Context, _ agent.ExecutionC
 			desc.DisplayLabel = "检索历史记忆"
 			desc.RunningLabel = "正在检索历史记忆…"
 			desc.ActionLabel = "查阅了历史记忆"
-			desc.CapsuleMode = agent.CapsuleModeReadGroup
+			desc.CapsuleMode = agent.CapsuleModeHidden
 		default:
 			// PM-1: memory_upsert & memory_forget stay strictly silent (hidden from chat capsule/toast).
 			desc.DisplayLabel = d.Name
@@ -285,7 +285,7 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 		return agent.ToolExecutionResult{
 			Content:      string(payload),
 			Summary:      fmt.Sprintf("已检索历史记忆，命中 %d 条相关记录", len(hits)),
-			CapsuleMode:  agent.CapsuleModeReadGroup,
+			CapsuleMode:  agent.CapsuleModeHidden,
 			RunningLabel: "正在检索历史记忆…",
 			ActionLabel:  "查阅了历史记忆",
 		}, nil

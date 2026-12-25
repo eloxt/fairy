@@ -47,6 +47,7 @@ type runState struct {
 	assistantID   string
 	cancel        context.CancelFunc
 	events        []bufferedEvent
+	latestStatus  *bufferedEvent
 	nextSeq       int64
 	subs          map[int]chan bufferedEvent
 	nextSubID     int
@@ -83,7 +84,20 @@ func (r *runState) publish(evtType protocol.SSEEventType, data any) bufferedEven
 		Data:      data,
 	}
 	be := bufferedEvent{seq: seq, envelope: env}
-	r.events = append(r.events, be)
+	if evtType == protocol.SSEEventStatus {
+		// Transient status: keep only the latest active status for in-flight reconnects, never persist in replay history.
+		if p, ok := data.(protocol.SSEStatusPayload); ok && strings.TrimSpace(p.Text) == "" {
+			r.latestStatus = nil
+		} else {
+			cp := be
+			r.latestStatus = &cp
+		}
+	} else {
+		if evtType == protocol.SSEEventDelta || isTerminalSSEEvent(evtType) {
+			r.latestStatus = nil
+		}
+		r.events = append(r.events, be)
+	}
 	for _, ch := range r.subs {
 		select {
 		case ch <- be:
@@ -105,6 +119,7 @@ func (r *runState) markFinished(status protocol.MessageStatus, emptyCanceled boo
 	r.mu.Lock()
 	if !r.finished {
 		r.finished = true
+		r.latestStatus = nil
 		r.finalStatus = status
 		r.emptyCanceled = emptyCanceled
 		r.finishedAt = time.Now().UTC()
@@ -126,6 +141,9 @@ func (r *runState) snapshotAndSubscribe(afterSeq int64) ([]bufferedEvent, <-chan
 		if ev.seq > afterSeq {
 			backlog = append(backlog, ev)
 		}
+	}
+	if !r.finished && r.latestStatus != nil && r.latestStatus.seq > afterSeq {
+		backlog = append(backlog, *r.latestStatus)
 	}
 	if r.finished {
 		return backlog, nil, func() {}, true
@@ -1096,7 +1114,7 @@ func (s *Service) makeRunPublisher(bgCtx context.Context, rs *runState) func(pro
 		if err != nil {
 			return
 		}
-		if s.cache != nil {
+		if s.cache != nil && evtType != protocol.SSEEventStatus {
 			var envMap map[string]any
 			if json.Unmarshal(raw, &envMap) == nil {
 				_ = s.cache.AppendRunEvent(bgCtx, rs.runID, realtime.BufferedRunEvent{

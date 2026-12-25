@@ -256,6 +256,9 @@ func (h *Handler) streamLocalRun(w http.ResponseWriter, r *http.Request, rs *run
 	if alreadyFinished || ch == nil {
 		return
 	}
+	if flusher != nil {
+		flusher.Flush()
+	}
 
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()

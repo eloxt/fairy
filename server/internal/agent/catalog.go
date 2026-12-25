@@ -453,7 +453,8 @@ func inferCapsuleMode(toolID string, risk ToolRiskLevel) string {
 	case RiskL2Write, RiskL3Exec:
 		return CapsuleModeApproval
 	default:
-		return CapsuleModeReadGroup
+		// V2.4.1: L0/L1 read-only tools leave zero persisted capsule/trace row in chat timeline.
+		return CapsuleModeHidden
 	}
 }
 
@@ -474,7 +475,7 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 		d.DisplayLabel = "工具检索"
 	case "read_tool_overflow":
 		d.AlwaysLoaded = true
-		d.CapsuleMode = CapsuleModeReadGroup
+		d.CapsuleMode = CapsuleModeHidden
 		d.DomainGroup = "核心工具"
 		d.DisplayLabel = "分段读取长输出"
 		d.RunningLabel = "正在分段读取完整输出…"
@@ -482,14 +483,14 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 	case "web_search":
 		d.AlwaysLoaded = true
 		d.CompanionTools = []string{"web_fetch"}
-		d.CapsuleMode = CapsuleModeReadGroup
+		d.CapsuleMode = CapsuleModeHidden
 		d.DomainGroup = "联网搜索"
 		d.DisplayLabel = "联网搜索"
 		d.RunningLabel = "正在联网搜索…"
 		d.ActionLabel = "联网搜索"
 	case "web_fetch":
 		d.AlwaysLoaded = false
-		d.CapsuleMode = CapsuleModeReadGroup
+		d.CapsuleMode = CapsuleModeHidden
 		d.DomainGroup = "联网浏览"
 		d.DisplayLabel = "抓取网页正文"
 		d.RunningLabel = "正在读取网页…"
@@ -497,7 +498,7 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 		d.SearchKeywords = []string{"网页", "链接", "抓取", "打开", "阅读", "url", "http", "fetch", "webpage"}
 	case "memory_search":
 		d.AlwaysLoaded = true
-		d.CapsuleMode = CapsuleModeReadGroup
+		d.CapsuleMode = CapsuleModeHidden
 		d.DomainGroup = "记忆"
 		d.DisplayLabel = "检索历史记忆"
 		d.RunningLabel = "正在检索历史记忆…"
@@ -516,7 +517,7 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 			d.DisplayLabel = "查看定时提醒"
 			d.RunningLabel = "正在查看定时提醒…"
 			d.ActionLabel = "查看了定时提醒"
-			d.CapsuleMode = CapsuleModeReadGroup
+			d.CapsuleMode = CapsuleModeHidden
 		case "schedule_create":
 			d.DisplayLabel = "创建定时提醒"
 			d.RunningLabel = "正在创建定时提醒…"
@@ -536,7 +537,7 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 	default:
 		d.AlwaysLoaded = false
 		d.DisplayLabel = def.Name
-		d.CapsuleMode = CapsuleModeReadGroup
+		d.CapsuleMode = CapsuleModeHidden
 		switch {
 		case strings.HasPrefix(def.Name, "gmail_"):
 			d.DomainGroup = "邮箱 Gmail"

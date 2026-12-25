@@ -1,0 +1,441 @@
+package agent
+
+import (
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	statusOpenTag         = "<fairy_status>"
+	statusCloseTag        = "</fairy_status>"
+	MaxStatusTagRunes     = 64
+	MaxStatusTagBytes     = 192
+	MaxStatusDisplayRunes = 24
+	MaxStatusParamRunes   = 12
+)
+
+type statusParserState int
+
+const (
+	statusStateLeading statusParserState = iota
+	statusStateTagOpen
+	statusStateStatusBody
+	statusStateBodyStreaming
+)
+
+// StatusTagParser incrementally strips <fairy_status>...</fairy_status> protocol tags from
+// an LLM token stream, suppresses leading whitespace before the first real visible body character
+// (preventing empty assistant bubbles), and emits clean UTF-8 body deltas and transient status lines.
+type StatusTagParser struct {
+	state          statusParserState
+	hasVisibleBody bool
+	emittedStatus  bool
+	pendingUTF8    []byte
+	tagBuf         strings.Builder
+	statusBuf      strings.Builder
+	onDelta        func(string)
+	onStatus       func(string)
+}
+
+// NewStatusTagParser constructs a streaming parser for a single LLM step.
+// Pass initialHasVisibleBody=true when an earlier step in the same turn already emitted visible body text.
+func NewStatusTagParser(initialHasVisibleBody bool, onDelta func(string), onStatus func(string)) *StatusTagParser {
+	st := statusStateLeading
+	if initialHasVisibleBody {
+		st = statusStateBodyStreaming
+	}
+	return &StatusTagParser{
+		state:          st,
+		hasVisibleBody: initialHasVisibleBody,
+		onDelta:        onDelta,
+		onStatus:       onStatus,
+	}
+}
+
+// HasVisibleBody reports whether at least one non-whitespace visible body character has been emitted.
+func (p *StatusTagParser) HasVisibleBody() bool {
+	return p.hasVisibleBody
+}
+
+// EmittedStatus reports whether at least one valid <fairy_status> tag was emitted during this step.
+func (p *StatusTagParser) EmittedStatus() bool {
+	return p.emittedStatus
+}
+
+// Feed consumes an arbitrary chunk (including 1-byte split multi-byte UTF-8 sequences and split tags).
+func (p *StatusTagParser) Feed(chunk string) {
+	if chunk == "" {
+		return
+	}
+	p.pendingUTF8 = append(p.pendingUTF8, chunk...)
+	var out strings.Builder
+
+	for len(p.pendingUTF8) > 0 {
+		if !utf8.FullRune(p.pendingUTF8) {
+			break
+		}
+		r, size := utf8.DecodeRune(p.pendingUTF8)
+		p.pendingUTF8 = p.pendingUTF8[size:]
+		p.consumeRune(r, &out)
+	}
+
+	if out.Len() > 0 && p.onDelta != nil {
+		p.onDelta(out.String())
+	}
+}
+
+// Flush drains any trailing buffered characters at stream end / tool_call boundary.
+// Unclosed <fairy_status> tags are never leaked to body deltas.
+func (p *StatusTagParser) Flush() {
+	var out strings.Builder
+
+	// Drain any incomplete trailing UTF-8 bytes if the upstream stream ended abruptly mid-rune.
+	for len(p.pendingUTF8) > 0 {
+		r, size := utf8.DecodeRune(p.pendingUTF8)
+		p.pendingUTF8 = p.pendingUTF8[size:]
+		p.consumeRune(r, &out)
+	}
+
+	switch p.state {
+	case statusStateLeading:
+		// Suppress leading whitespace so 0-body streams never emit a delta or empty bubble.
+	case statusStateTagOpen:
+		buffered := p.tagBuf.String()
+		p.tagBuf.Reset()
+		if buffered != "" {
+			if p.hasVisibleBody {
+				// Preserve trailing literal '<' or partial prefix at end of visible body (e.g. "x <").
+				out.WriteString(buffered)
+			} else if buffered == "<" {
+				// A lone '<' with no tag letters is not a <fairy_status> fragment; keep safe behavior
+				// by dropping partial <fairy_status prefixes (>=2 chars) and emitting lone '<' only if body.
+				slog.Debug("dropping trailing bare '<' before visible body")
+			} else {
+				slog.Debug("dropping incomplete <fairy_status> opening tag at EOF", "fragment_len", len(buffered))
+			}
+		}
+		if p.hasVisibleBody {
+			p.state = statusStateBodyStreaming
+		} else {
+			p.state = statusStateLeading
+		}
+	case statusStateStatusBody:
+		// Never leak an unclosed <fairy_status> block at EOF or before tool_call.
+		slog.Debug("dropping unclosed <fairy_status> block at step boundary", "bytes", p.statusBuf.Len())
+		p.statusBuf.Reset()
+		if p.hasVisibleBody {
+			p.state = statusStateBodyStreaming
+		} else {
+			p.state = statusStateLeading
+		}
+	case statusStateBodyStreaming:
+		// Nothing buffered.
+	}
+
+	if out.Len() > 0 && p.onDelta != nil {
+		p.onDelta(out.String())
+	}
+}
+
+func (p *StatusTagParser) consumeRune(r rune, out *strings.Builder) {
+	switch p.state {
+	case statusStateLeading:
+		if unicode.IsSpace(r) {
+			return
+		}
+		if r == '<' {
+			p.tagBuf.Reset()
+			p.tagBuf.WriteRune(r)
+			p.state = statusStateTagOpen
+			return
+		}
+		p.hasVisibleBody = true
+		p.state = statusStateBodyStreaming
+		out.WriteRune(r)
+
+	case statusStateBodyStreaming:
+		if r == '<' {
+			p.tagBuf.Reset()
+			p.tagBuf.WriteRune(r)
+			p.state = statusStateTagOpen
+			return
+		}
+		out.WriteRune(r)
+
+	case statusStateTagOpen:
+		p.tagBuf.WriteRune(r)
+		cur := p.tagBuf.String()
+		if cur == statusOpenTag {
+			p.tagBuf.Reset()
+			p.statusBuf.Reset()
+			p.state = statusStateStatusBody
+			return
+		}
+		if strings.HasPrefix(statusOpenTag, cur) {
+			// Still a valid prefix of "<fairy_status>"; keep holding.
+			return
+		}
+		// Mismatch (e.g., "<details>", "<a>", "a < b", "<3"): flush buffered prefix as real body.
+		p.tagBuf.Reset()
+		p.hasVisibleBody = true
+		p.state = statusStateBodyStreaming
+		// Re-check if the mismatching rune itself was '<' (e.g. "<<fairy_status>"):
+		// emit everything before the final '<' and restart tag matching from the new '<'.
+		if r == '<' && len(cur) > 1 {
+			out.WriteString(cur[:len(cur)-1])
+			p.tagBuf.WriteRune('<')
+			p.state = statusStateTagOpen
+			return
+		}
+		out.WriteString(cur)
+
+	case statusStateStatusBody:
+		p.statusBuf.WriteRune(r)
+		cur := p.statusBuf.String()
+		if strings.HasSuffix(cur, statusCloseTag) {
+			rawStatus := strings.TrimSuffix(cur, statusCloseTag)
+			p.statusBuf.Reset()
+			if cleaned := SanitizeStatusText(rawStatus); cleaned != "" {
+				p.emittedStatus = true
+				if p.onStatus != nil {
+					p.onStatus(cleaned)
+				}
+			}
+			if p.hasVisibleBody {
+				p.state = statusStateBodyStreaming
+			} else {
+				p.state = statusStateLeading
+			}
+			return
+		}
+
+		// Exclude any trailing partial prefix of "</fairy_status>" when measuring content length
+		// so a 64-rune status followed by "</fairy_status>" is never aborted mid-closing-tag.
+		effective := trimPartialCloseSuffix(cur)
+		if utf8.RuneCountInString(effective) > MaxStatusTagRunes || len(effective) > MaxStatusTagBytes {
+			slog.Debug("unclosed <fairy_status> exceeded safety limit; breaking out to safe state",
+				"runes", utf8.RuneCountInString(effective),
+				"bytes", len(effective),
+				"has_visible_body", p.hasVisibleBody,
+			)
+			// Never leak "<fairy_status>" literal tag.
+			// In StateLeading (before visible body), discard the runaway fragment and return to
+			// StateLeading so subsequent body text streams normally without triggering a polluted bubble.
+			// Once visible body is already open, replay the non-tag content so prose isn't silently lost.
+			if p.hasVisibleBody {
+				out.WriteString(cur)
+				p.statusBuf.Reset()
+				p.state = statusStateBodyStreaming
+			} else {
+				p.statusBuf.Reset()
+				p.state = statusStateLeading
+			}
+		}
+	}
+}
+
+func trimPartialCloseSuffix(s string) string {
+	maxCheck := len(statusCloseTag) - 1
+	if len(s) < maxCheck {
+		maxCheck = len(s)
+	}
+	for n := maxCheck; n >= 1; n-- {
+		if strings.HasSuffix(s, statusCloseTag[:n]) {
+			return s[:len(s)-n]
+		}
+	}
+	return s
+}
+
+var (
+	reStatusURL       = regexp.MustCompile(`(?i)https?://\S+`)
+	reStatusQueryURL  = regexp.MustCompile(`(?i)[?&][a-z0-9_.-]+=`)
+	reStatusSensitive = regexp.MustCompile(`(?i)(bearer\s+\S+|sk-[a-z0-9_-]{8,}|tvly-[a-z0-9_-]{8,}|ghp_[a-z0-9]{8,}|xox[baprs]-[a-z0-9-]+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)\s*[:=]\s*\S+)`)
+	reStatusLongToken = regexp.MustCompile(`[A-Za-z0-9_/-]{20,}`)
+	reRawEnglishID    = regexp.MustCompile(`^[a-z][a-z0-9_.-]{2,}$`)
+)
+
+func containsSensitiveStatusPattern(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.ContainsAny(s, "{}") {
+		return true
+	}
+	if reStatusURL.MatchString(s) || reStatusQueryURL.MatchString(s) {
+		return true
+	}
+	if reStatusSensitive.MatchString(s) || reStatusLongToken.MatchString(s) {
+		return true
+	}
+	return false
+}
+
+func normalizeStatusWhitespace(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	prevSpace := false
+	for _, r := range raw {
+		if r == '\r' || r == '\n' || r == '\t' || unicode.IsSpace(r) {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func truncateStatusRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+// SanitizeStatusText normalizes, redacts sensitive/technical content, and bounds a status line to <= 24 runes.
+func SanitizeStatusText(raw string) string {
+	cleaned := normalizeStatusWhitespace(raw)
+	if cleaned == "" || containsSensitiveStatusPattern(cleaned) {
+		return ""
+	}
+	// Never display raw tool IDs (e.g. "web_search", "gmail_list_messages").
+	if reRawEnglishID.MatchString(cleaned) && strings.Contains(cleaned, "_") {
+		return ""
+	}
+	return truncateStatusRunes(cleaned, MaxStatusDisplayRunes)
+}
+
+// SanitizeStatusParam normalizes, redacts sensitive/URL/secret content, and truncates a tool parameter snippet to <= 12 runes.
+func SanitizeStatusParam(raw string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = MaxStatusParamRunes
+	}
+	cleaned := normalizeStatusWhitespace(raw)
+	if cleaned == "" || containsSensitiveStatusPattern(cleaned) {
+		return ""
+	}
+	return truncateStatusRunes(cleaned, maxRunes)
+}
+
+// IsSilentStatusTool returns true for internal/memory tools that must remain 100% silent
+// (PM-1: memory_upsert/memory_forget never emit status or visible hints; approval_decide is internal).
+func IsSilentStatusTool(toolID string) bool {
+	switch toolID {
+	case "memory_upsert", "memory_forget", "approval_decide":
+		return true
+	default:
+		return false
+	}
+}
+
+// SynthesizeToolStatus generates a natural, sanitized Chinese fallback status line when the model
+// invokes a tool without first emitting a <fairy_status> tag. Returns "" for silent tools.
+func SynthesizeToolStatus(toolID string, rawArgs json.RawMessage, desc ToolDescriptor, insp ToolCallInspection) string {
+	if IsSilentStatusTool(toolID) {
+		return ""
+	}
+
+	var args map[string]any
+	if len(rawArgs) > 0 {
+		_ = json.Unmarshal(rawArgs, &args)
+	}
+	argString := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := args[k]; ok {
+				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+		return ""
+	}
+
+	switch toolID {
+	case "web_search":
+		if q := SanitizeStatusParam(argString("query", "q"), MaxStatusParamRunes); q != "" {
+			return fmt.Sprintf("正在搜索「%s」", q)
+		}
+		return "正在搜索网页"
+	case "web_fetch":
+		return "正在查阅网页资料"
+	case "memory_search":
+		return "正在回忆相关记录"
+	case "tool_search":
+		return "正在准备所需工具"
+	case "read_tool_overflow":
+		return "正在整理完整资料"
+	case "file_read", "file_glob", "file_grep":
+		rawPath := argString("path", "file_path", "filename")
+		if rawPath != "" {
+			base := filepath.Base(strings.ReplaceAll(rawPath, "\\", "/"))
+			if base != "." && base != "/" && base != "" {
+				if safe := SanitizeStatusParam(base, MaxStatusParamRunes); safe != "" {
+					return fmt.Sprintf("正在查看「%s」", safe)
+				}
+			}
+		}
+		return "正在查看本地文件"
+	case "screen_capture":
+		return "正在查看当前屏幕"
+	case "clipboard_read":
+		return "正在读取剪贴板"
+	case "schedule_list":
+		return "正在查看定时提醒"
+	case "schedule_create", "schedule_update", "schedule_delete":
+		return "正在更新定时提醒"
+	}
+
+	// Prefer human-friendly labels from inspector / catalog descriptor; never leak raw English tool_id.
+	candidates := []string{
+		insp.RunningLabel,
+		insp.DisplayStatus,
+		desc.RunningLabel,
+	}
+	for _, cand := range candidates {
+		cleaned := strings.TrimRight(normalizeStatusWhitespace(cand), ".…")
+		if cleaned != "" && !looksLikeRawToolID(cleaned) {
+			if safe := SanitizeStatusText(cleaned); safe != "" {
+				return safe
+			}
+		}
+	}
+
+	if lbl := normalizeStatusWhitespace(insp.ServiceLabel); lbl != "" && !looksLikeRawToolID(lbl) {
+		if safe := SanitizeStatusText("正在查看 " + lbl); safe != "" {
+			return safe
+		}
+	}
+	if dg := normalizeStatusWhitespace(desc.DomainGroup); dg != "" && dg != "扩展工具" && !looksLikeRawToolID(dg) {
+		if safe := SanitizeStatusText("正在查看 " + dg); safe != "" {
+			return safe
+		}
+	}
+	return "正在处理请求"
+}
+
+func looksLikeRawToolID(s string) bool {
+	if s == "" {
+		return true
+	}
+	return reRawEnglishID.MatchString(s) && (strings.Contains(s, "_") || strings.Contains(s, "."))
+}

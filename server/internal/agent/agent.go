@@ -324,6 +324,13 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			})
 		}
 	}
+	emitStatus := func(text string) {
+		emit(protocol.SSEEventStatus, protocol.SSEStatusPayload{
+			BotID:     req.ExecCtx.BotID,
+			MessageID: req.ExecCtx.AssistantMessageID,
+			Text:      text,
+		})
+	}
 
 	execCtx := req.ExecCtx
 	if req.FreezeToolExpansion {
@@ -435,6 +442,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		forceFinalStep  bool
 		runawayRetries  int
 		cutoffRetries   int
+		hasVisibleBody  = strings.TrimSpace(req.InitialContent) != ""
 	)
 	if req.InitialContent != "" {
 		fullText.WriteString(req.InitialContent)
@@ -495,7 +503,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 	// executeToolBatch runs a sequence of tool calls; if any call requires approval,
 	// it stops immediately and returns a non-nil PendingApproval snapshot.
-	executeToolBatch := func(stepNum int, calls []llm.ToolCall) (*PendingApproval, bool) {
+	executeToolBatch := func(stepNum int, calls []llm.ToolCall, stepEmittedLLMStatus bool) (*PendingApproval, bool) {
 		for idx, tc := range calls {
 			if ctx.Err() != nil {
 				return nil, true
@@ -554,6 +562,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					if idx+1 < len(calls) {
 						remaining = append([]llm.ToolCall(nil), calls[idx+1:]...)
 					}
+					// Clear any active Shimmer status right before handing off to confirmation card.
+					emitStatus("")
 					return &PendingApproval{
 						SourceKey:          insp.SourceKey,
 						ServiceLabel:       insp.ServiceLabel,
@@ -605,8 +615,16 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				sourceKey = desc.SourceKey
 			}
 
-			isHidden := capsuleMode == CapsuleModeHidden
-			if !isHidden {
+			// V2.4.1 fallback status: if the model did not emit <fairy_status> in this step,
+			// synthesize a natural, sanitized Chinese status line (keeping PM-1 memory_upsert/forget silent).
+			if !stepEmittedLLMStatus && !IsSilentStatusTool(tc.Name) {
+				if fallbackStatus := SynthesizeToolStatus(tc.Name, tc.Arguments, desc, insp); fallbackStatus != "" {
+					emitStatus(fallbackStatus)
+				}
+			}
+
+			suppressToolSSE := tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide"
+			if !suppressToolSSE {
 				stepCounter++
 				var inputMap map[string]any
 				_ = json.Unmarshal(tc.Arguments, &inputMap)
@@ -671,10 +689,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			addedCitations := mergeCitations(res.Citations)
 
-			// Allow provider result to override capsule metadata (e.g., web_search dynamic action label or L2 receipt).
+			// Allow provider result to override capsule metadata (e.g., L2 receipt).
 			if res.CapsuleMode != "" && !l2Remembered {
 				capsuleMode = res.CapsuleMode
-				isHidden = capsuleMode == CapsuleModeHidden
 			}
 			if res.RunningLabel != "" {
 				runningLabel = res.RunningLabel
@@ -684,7 +701,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 
 			succeeded := !res.IsError && execErr == nil
-			if !isHidden {
+			if !suppressToolSSE {
 				emit(protocol.SSEEventToolEnd, protocol.SSEToolEndPayload{
 					CallID:          tc.ID,
 					ToolName:        tc.Name,
@@ -705,6 +722,10 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					RevealPath:      res.RevealPath,
 					Citations:       addedCitations,
 				})
+			}
+			// V2.4.1: Only persist transparent write/modify/exec receipts (capsule_mode="receipt") in messages.tool_traces.
+			// Read-only tools leave zero persisted capsule/trace rows (web_search citations are persisted in messages.citations).
+			if capsuleMode == CapsuleModeReceipt {
 				toolTraces = append(toolTraces, protocol.ToolTraceDTO{
 					CallID:          tc.ID,
 					ToolName:        tc.Name,
@@ -749,7 +770,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 	// If resuming from a paused approval step that had trailing tool calls, drain them first.
 	if len(req.PendingToolCalls) > 0 && e.registry != nil {
-		pending, canceled := executeToolBatch(stepsRun, req.PendingToolCalls)
+		pending, canceled := executeToolBatch(stepsRun, req.PendingToolCalls, false)
 		if canceled {
 			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
 		}
@@ -811,10 +832,31 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		var (
-			stepText  strings.Builder
-			toolCalls []llm.ToolCall
-			stepUsage llm.TokenUsage
-			streamErr error
+			stepText         strings.Builder
+			toolCalls        []llm.ToolCall
+			stepUsage        llm.TokenUsage
+			streamErr        error
+			emittedLLMStatus bool
+		)
+
+		statusParser := NewStatusTagParser(
+			hasVisibleBody,
+			func(delta string) {
+				if delta == "" {
+					return
+				}
+				stepText.WriteString(delta)
+				fullText.WriteString(delta)
+				deltaSeq++
+				emit(protocol.SSEEventDelta, protocol.SSEDeltaPayload{
+					Text: delta,
+					Seq:  deltaSeq,
+				})
+			},
+			func(statusText string) {
+				emittedLLMStatus = true
+				emitStatus(statusText)
+			},
 		)
 
 		for chunk := range stream {
@@ -823,13 +865,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				break
 			}
 			if chunk.Delta != "" {
-				stepText.WriteString(chunk.Delta)
-				fullText.WriteString(chunk.Delta)
-				deltaSeq++
-				emit(protocol.SSEEventDelta, protocol.SSEDeltaPayload{
-					Text: chunk.Delta,
-					Seq:  deltaSeq,
-				})
+				statusParser.Feed(chunk.Delta)
 			}
 			if chunk.ToolCall != nil {
 				toolCalls = append(toolCalls, *chunk.ToolCall)
@@ -838,6 +874,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				stepUsage = *chunk.Usage
 			}
 		}
+		statusParser.Flush()
+		hasVisibleBody = statusParser.HasVisibleBody()
 
 		if ctx.Err() != nil {
 			if stepUsage.IsZero() && stepText.Len() > 0 {
@@ -939,7 +977,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			ToolCalls: toolCalls,
 		})
 
-		pending, canceled := executeToolBatch(step, toolCalls)
+		pending, canceled := executeToolBatch(step, toolCalls, emittedLLMStatus)
 		if canceled {
 			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, loadedTools, totalUsage, totalCost, stepsRun), nil
 		}

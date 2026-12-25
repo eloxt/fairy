@@ -738,6 +738,16 @@ func (s *Service) maybeLaunchApprovalResume(
 		}, completedRunRetainTTL)
 	}
 
+	if !dropRemainingCalls {
+		// Restore Shimmer status immediately upon approval so SSE subscribers see it right away
+		// without adding latency before TurnExecutor.Execute starts.
+		s.makeRunPublisher(context.Background(), rs)(protocol.SSEEventStatus, protocol.SSEStatusPayload{
+			BotID:     bot.ID,
+			MessageID: assistantMsg.ID,
+			Text:      "正在执行…",
+		})
+	}
+
 	go s.executeApprovalResumeRun(runCtx, rs, bot, model, assistantMsg, cont, resumedMsgs, remaining, approval.Source, allowedTurnToolID)
 	return resumeRunID
 }

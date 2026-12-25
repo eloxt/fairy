@@ -64,7 +64,7 @@ func (p *ExternalToolProvider) Descriptors(ctx context.Context, execCtx agent.Ex
 			rawMCP = rt.mcpTool.Name
 		}
 		risk := agent.RiskL1Read
-		capsule := agent.CapsuleModeReadGroup
+		capsule := agent.CapsuleModeHidden
 		if rt.RequiresApproval {
 			if rt.RiskLevel == protocol.ToolApprovalRiskDestructive {
 				risk = agent.RiskL3Exec
@@ -162,7 +162,7 @@ func (p *ExternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 				}, err
 			}
 		}
-		capsule := agent.CapsuleModeReadGroup
+		capsule := agent.CapsuleModeHidden
 		if l2Remembered {
 			capsule = agent.CapsuleModeReceipt
 		}

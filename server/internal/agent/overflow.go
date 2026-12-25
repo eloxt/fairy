@@ -124,7 +124,7 @@ func (p *OverflowToolProvider) Descriptors(_ context.Context, _ ExecutionContext
 			DisplayLabel: "分段读取长输出",
 			RunningLabel: "正在读取完整工具输出…",
 			ActionLabel:  "读取了分段输出",
-			CapsuleMode:  CapsuleModeReadGroup,
+			CapsuleMode:  CapsuleModeHidden,
 			DomainGroup:  "核心工具",
 			Definition:   readToolOverflowDef(),
 		},
@@ -168,7 +168,7 @@ func (p *OverflowToolProvider) Execute(ctx context.Context, execCtx ExecutionCon
 	return ToolExecutionResult{
 		Content:      header + slice,
 		Summary:      fmt.Sprintf("已读取分段输出（%d-%d / 共 %d 字符）", args.Offset, nextOffset, total),
-		CapsuleMode:  CapsuleModeReadGroup,
+		CapsuleMode:  CapsuleModeHidden,
 		RunningLabel: "正在读取完整工具输出…",
 		ActionLabel:  "读取了分段输出",
 	}, nil
