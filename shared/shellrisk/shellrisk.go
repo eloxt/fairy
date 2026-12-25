@@ -178,49 +178,14 @@ func analyzeDepth(command string, depth int) Analysis {
 		}
 	}
 
-	// Split tokens into logical chains (&&, ||, ;, &, newline) and pipeline stages (|, |&).
-	chains := splitLogicalChains(tokens)
-	for _, chain := range chains {
-		stages := splitPipelineStages(chain)
-		if len(stages) == 0 {
-			continue
-		}
-
-		// Analyze each individual stage.
-		stageInfos := make([]stageInfo, 0, len(stages))
-		for _, st := range stages {
-			info := analyzeStage(st, depth)
-			stageInfos = append(stageInfos, info)
-			if info.tier != TierRead {
-				for _, r := range info.reasons {
-					addRisk(info.tier, r)
-				}
-				addRisk(info.tier, "")
-			}
-		}
-
-		// Cross-stage pipeline risk checks (e.g. curl ... | sh, base64 -d | bash, anything | iex).
-		if len(stageInfos) > 1 {
-			for i := 0; i < len(stageInfos)-1; i++ {
-				src := stageInfos[i]
-				dst := stageInfos[i+1]
-				if isDownloaderCmd(src.cmdName) && isInterpreterOrShellCmd(dst.cmdName) {
-					addRisk(TierHighRisk, "remote download piped to interpreter/shell")
-				}
-				if isDecoderOrTextEmitter(src.cmdName) && isInterpreterOrShellCmd(dst.cmdName) {
-					addRisk(TierHighRisk, "piped data executed by interpreter/shell")
-				}
-				if isShellOrEvalCmd(dst.cmdName) {
-					addRisk(TierHighRisk, "piped output into shell/eval interpreter")
-				}
-				if dst.cmdName == "sudo" || dst.cmdName == "su" || dst.cmdName == "doas" {
-					addRisk(TierHighRisk, "piped into privilege escalation command")
-				}
-				if dst.cmdName == "tee" {
-					addRisk(TierWrite, "pipeline writes via tee")
-				}
-			}
-		}
+	// Split tokens into logical chains and pipeline stages (preserving compound groups),
+	// inspecting each stage and cross-stage pipeline risks.
+	streamTier, streamReasons, _ := analyzeTokenStream(tokens, depth, 0)
+	for _, r := range streamReasons {
+		addRisk(streamTier, r)
+	}
+	if streamTier != TierRead {
+		addRisk(streamTier, "")
 	}
 
 	res.Label = TierLabel(res.Tier)
@@ -839,6 +804,11 @@ func extractDollarSubshell(input string, start int) (subs []string, arithFlags [
 				i = nIdx
 				continue
 			}
+			if ch == ';' || ch == '\n' {
+				// Semicolon and newline are never valid POSIX arithmetic operators:
+				// fail-closed by abandoning the arithmetic branch and falling through to $(...).
+				break
+			}
 			if ch == '[' {
 				localAF = append(localAF, "arithmetic expansion contains array subscript evaluation")
 				i++
@@ -937,59 +907,181 @@ func extractBacktickSubshell(input string, start int) (inner string, nextIdx int
 	return input[start+1:], n, false
 }
 
+const maxGroupNestingDepth = 32
+
+func isPipeOpToken(tok shellToken) bool {
+	return tok.kind == tokOp && (tok.text == "|" || tok.text == "|&")
+}
+
+func isChainSepOpToken(tok shellToken) bool {
+	return tok.kind == tokOp && (tok.text == "&&" || tok.text == "||" || tok.text == ";" || tok.text == "&" || tok.text == "\n")
+}
+
+func isGroupOpenToken(tok shellToken) bool {
+	return (tok.kind == tokOp && tok.text == "(") || (tok.kind == tokWord && !tok.quoted && tok.text == "{")
+}
+
+func isGroupCloseToken(tok shellToken) bool {
+	return (tok.kind == tokOp && tok.text == ")") || (tok.kind == tokWord && !tok.quoted && tok.text == "}")
+}
+
+// closesIntoPipe looks ahead from start across consecutive unquoted group closers (')', '}')
+// and statement terminators (';', '\n') immediately preceding a group closer, reporting whether
+// the closing group sequence feeds directly into a pipe operator ('|' or '|&').
+func closesIntoPipe(tokens []shellToken, start int) bool {
+	for j := start; j < len(tokens); j++ {
+		tok := tokens[j]
+		if isPipeOpToken(tok) {
+			return true
+		}
+		if isGroupCloseToken(tok) {
+			continue
+		}
+		if tok.kind == tokOp && (tok.text == ";" || tok.text == "\n") {
+			if j+1 < len(tokens) && isGroupCloseToken(tokens[j+1]) {
+				continue
+			}
+			return false
+		}
+		return false
+	}
+	return false
+}
+
 func splitLogicalChains(tokens []shellToken) [][]shellToken {
 	var chains [][]shellToken
 	var cur []shellToken
+	var groupStack []byte
+	atCmdStart := true
+
+	flush := func() {
+		if len(cur) > 0 {
+			chains = append(chains, cur)
+			cur = nil
+		}
+	}
+
 	for i, tok := range tokens {
-		if tok.kind == tokOp && (tok.text == "&&" || tok.text == "||" || tok.text == ";" || tok.text == "&" || tok.text == "\n") {
-			if len(cur) > 0 {
-				chains = append(chains, cur)
-				cur = nil
+		if tok.kind == tokOp && tok.text == "(" {
+			if len(groupStack) == 0 && !atCmdStart {
+				// Mid-command subexpression (e.g. PowerShell `Invoke-Expression (Invoke-WebRequest ...)`):
+				// separate the preceding command so both sides are analyzed cleanly.
+				flush()
 			}
+			groupStack = append(groupStack, '(')
+			cur = append(cur, tok)
+			atCmdStart = true
 			continue
 		}
-		if tok.kind == tokOp && tok.text == "(" {
-			// Preserve cross-stage pipelines like `curl ... | (sh)` without breaking the pipe.
-			if len(cur) > 0 && cur[len(cur)-1].kind == tokOp && (cur[len(cur)-1].text == "|" || cur[len(cur)-1].text == "|&") {
-				continue
-			}
-			if len(cur) > 0 {
-				chains = append(chains, cur)
-				cur = nil
-			}
+		if tok.kind == tokWord && !tok.quoted && tok.text == "{" && atCmdStart {
+			groupStack = append(groupStack, '{')
+			cur = append(cur, tok)
+			atCmdStart = true
 			continue
 		}
 		if tok.kind == tokOp && tok.text == ")" {
-			// Preserve cross-stage pipelines like `(curl ...) | sh` without breaking the pipe.
-			if i+1 < len(tokens) && tokens[i+1].kind == tokOp && (tokens[i+1].text == "|" || tokens[i+1].text == "|&") {
+			if len(groupStack) > 0 && groupStack[len(groupStack)-1] == '(' {
+				groupStack = groupStack[:len(groupStack)-1]
+				cur = append(cur, tok)
+				atCmdStart = false
 				continue
 			}
-			if len(cur) > 0 {
-				chains = append(chains, cur)
-				cur = nil
+			if !closesIntoPipe(tokens, i+1) {
+				flush()
+				atCmdStart = true
 			}
 			continue
 		}
+		if tok.kind == tokWord && !tok.quoted && tok.text == "}" && len(groupStack) > 0 && groupStack[len(groupStack)-1] == '{' {
+			groupStack = groupStack[:len(groupStack)-1]
+			cur = append(cur, tok)
+			atCmdStart = false
+			continue
+		}
+		if isChainSepOpToken(tok) {
+			if len(groupStack) > 0 {
+				cur = append(cur, tok)
+				atCmdStart = true
+				continue
+			}
+			if (tok.text == ";" || tok.text == "\n") && closesIntoPipe(tokens, i+1) {
+				continue
+			}
+			flush()
+			atCmdStart = true
+			continue
+		}
+		if isPipeOpToken(tok) {
+			cur = append(cur, tok)
+			atCmdStart = true
+			continue
+		}
+		if tok.kind == tokWord && !tok.quoted && tok.text == "!" && atCmdStart {
+			cur = append(cur, tok)
+			continue
+		}
 		cur = append(cur, tok)
+		atCmdStart = false
 	}
-	if len(cur) > 0 {
-		chains = append(chains, cur)
-	}
+	flush()
 	return chains
 }
 
 func splitPipelineStages(chain []shellToken) [][]shellToken {
 	var stages [][]shellToken
 	var cur []shellToken
+	var groupStack []byte
+	atCmdStart := true
+
 	for _, tok := range chain {
-		if tok.kind == tokOp && (tok.text == "|" || tok.text == "|&") {
-			if len(cur) > 0 {
-				stages = append(stages, cur)
-				cur = nil
+		if tok.kind == tokOp && tok.text == "(" {
+			groupStack = append(groupStack, '(')
+			cur = append(cur, tok)
+			atCmdStart = true
+			continue
+		}
+		if tok.kind == tokWord && !tok.quoted && tok.text == "{" && atCmdStart {
+			groupStack = append(groupStack, '{')
+			cur = append(cur, tok)
+			atCmdStart = true
+			continue
+		}
+		if tok.kind == tokOp && tok.text == ")" && len(groupStack) > 0 && groupStack[len(groupStack)-1] == '(' {
+			groupStack = groupStack[:len(groupStack)-1]
+			cur = append(cur, tok)
+			atCmdStart = false
+			continue
+		}
+		if tok.kind == tokWord && !tok.quoted && tok.text == "}" && len(groupStack) > 0 && groupStack[len(groupStack)-1] == '{' {
+			groupStack = groupStack[:len(groupStack)-1]
+			cur = append(cur, tok)
+			atCmdStart = false
+			continue
+		}
+		if isPipeOpToken(tok) {
+			if len(groupStack) == 0 {
+				if len(cur) > 0 {
+					stages = append(stages, cur)
+					cur = nil
+				}
+				atCmdStart = true
+				continue
 			}
+			cur = append(cur, tok)
+			atCmdStart = true
+			continue
+		}
+		if isChainSepOpToken(tok) {
+			cur = append(cur, tok)
+			atCmdStart = true
+			continue
+		}
+		if tok.kind == tokWord && !tok.quoted && tok.text == "!" && atCmdStart {
+			cur = append(cur, tok)
 			continue
 		}
 		cur = append(cur, tok)
+		atCmdStart = false
 	}
 	if len(cur) > 0 {
 		stages = append(stages, cur)
@@ -997,10 +1089,187 @@ func splitPipelineStages(chain []shellToken) [][]shellToken {
 	return stages
 }
 
+func appendUniqueCmd(cmds []string, name string) []string {
+	if name == "" {
+		return cmds
+	}
+	for _, existing := range cmds {
+		if existing == name {
+			return cmds
+		}
+	}
+	return append(cmds, name)
+}
+
+func splitOuterCompoundGroup(tokens []shellToken) (inner []shellToken, trailing []shellToken, matched bool) {
+	if len(tokens) == 0 || !isGroupOpenToken(tokens[0]) {
+		return nil, nil, false
+	}
+	openKind := byte('(')
+	if tokens[0].kind == tokWord {
+		openKind = '{'
+	}
+	stack := []byte{openKind}
+	atCmdStart := true
+	for i := 1; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok.kind == tokOp && tok.text == "(" {
+			stack = append(stack, '(')
+			atCmdStart = true
+			continue
+		}
+		if tok.kind == tokWord && !tok.quoted && tok.text == "{" && atCmdStart {
+			stack = append(stack, '{')
+			atCmdStart = true
+			continue
+		}
+		if tok.kind == tokOp && tok.text == ")" && len(stack) > 0 && stack[len(stack)-1] == '(' {
+			stack = stack[:len(stack)-1]
+			atCmdStart = false
+			if len(stack) == 0 {
+				return tokens[1:i], tokens[i+1:], true
+			}
+			continue
+		}
+		if tok.kind == tokWord && !tok.quoted && tok.text == "}" && len(stack) > 0 && stack[len(stack)-1] == '{' {
+			stack = stack[:len(stack)-1]
+			atCmdStart = false
+			if len(stack) == 0 {
+				return tokens[1:i], tokens[i+1:], true
+			}
+			continue
+		}
+		if isChainSepOpToken(tok) || isPipeOpToken(tok) {
+			atCmdStart = true
+			continue
+		}
+		if tok.kind == tokWord && !tok.quoted && tok.text == "!" && atCmdStart {
+			continue
+		}
+		atCmdStart = false
+	}
+	return tokens[1:], nil, false
+}
+
+func analyzeTokenStream(tokens []shellToken, depth int, groupDepth int) (RiskTier, []string, []string) {
+	if groupDepth > maxGroupNestingDepth {
+		return TierHighRisk, []string{"excessive command grouping nesting depth"}, nil
+	}
+	tier := TierRead
+	var reasons []string
+	var allCmds []string
+	add := func(t RiskTier, r string) {
+		tier = maxTier(tier, t)
+		if r != "" {
+			for _, existing := range reasons {
+				if existing == r {
+					return
+				}
+			}
+			reasons = append(reasons, r)
+		}
+	}
+
+	chains := splitLogicalChains(tokens)
+	for _, chain := range chains {
+		stages := splitPipelineStages(chain)
+		if len(stages) == 0 {
+			continue
+		}
+
+		stageInfos := make([]stageInfo, 0, len(stages))
+		for _, st := range stages {
+			info := analyzePipelineStage(st, depth, groupDepth)
+			stageInfos = append(stageInfos, info)
+			for _, c := range info.cmdNames {
+				allCmds = appendUniqueCmd(allCmds, c)
+			}
+			if info.tier != TierRead {
+				for _, r := range info.reasons {
+					add(info.tier, r)
+				}
+				add(info.tier, "")
+			}
+		}
+
+		// Cross-stage pipeline risk checks across both simple commands and multi-statement
+		// compound groups (e.g. `{ curl ...; echo ok; } | python3`, `curl ... | { echo hi; python3; }`).
+		if len(stageInfos) > 1 {
+			for i := 0; i < len(stageInfos)-1; i++ {
+				src := stageInfos[i]
+				dst := stageInfos[i+1]
+				for _, srcCmd := range src.cmdNames {
+					for _, dstCmd := range dst.cmdNames {
+						if isDownloaderCmd(srcCmd) && isInterpreterOrShellCmd(dstCmd) {
+							add(TierHighRisk, "remote download piped to interpreter/shell")
+						}
+						if isDecoderOrTextEmitter(srcCmd) && isInterpreterOrShellCmd(dstCmd) {
+							add(TierHighRisk, "piped data executed by interpreter/shell")
+						}
+					}
+				}
+				for _, dstCmd := range dst.cmdNames {
+					if isShellOrEvalCmd(dstCmd) {
+						add(TierHighRisk, "piped output into shell/eval interpreter")
+					}
+					if dstCmd == "sudo" || dstCmd == "su" || dstCmd == "doas" {
+						add(TierHighRisk, "piped into privilege escalation command")
+					}
+					if dstCmd == "tee" {
+						add(TierWrite, "pipeline writes via tee")
+					}
+				}
+			}
+		}
+	}
+
+	return tier, reasons, allCmds
+}
+
+func analyzePipelineStage(tokens []shellToken, depth int, groupDepth int) stageInfo {
+	idx := 0
+	for idx < len(tokens) && tokens[idx].kind == tokWord && !tokens[idx].quoted && tokens[idx].text == "!" {
+		idx++
+	}
+	if idx >= len(tokens) {
+		return stageInfo{tier: TierRead}
+	}
+	trimmed := tokens[idx:]
+	if isGroupOpenToken(trimmed[0]) {
+		inner, trailing, _ := splitOuterCompoundGroup(trimmed)
+		info := stageInfo{tier: TierRead}
+		merge := func(t RiskTier, rs []string, cmds []string) {
+			info.tier = maxTier(info.tier, t)
+			for _, r := range rs {
+				if r != "" {
+					info.reasons = append(info.reasons, r)
+				}
+			}
+			for _, c := range cmds {
+				info.cmdNames = appendUniqueCmd(info.cmdNames, c)
+			}
+		}
+		if len(inner) > 0 {
+			t, rs, cmds := analyzeTokenStream(inner, depth, groupDepth+1)
+			merge(t, rs, cmds)
+		}
+		if len(trailing) > 0 {
+			t, rs, cmds := analyzeTokenStream(trailing, depth, groupDepth+1)
+			merge(t, rs, cmds)
+		}
+		if len(info.cmdNames) > 0 {
+			info.cmdName = info.cmdNames[0]
+		}
+		return info
+	}
+	return analyzeStage(trimmed, depth)
+}
+
 type stageInfo struct {
-	cmdName string
-	tier    RiskTier
-	reasons []string
+	cmdName  string
+	cmdNames []string
+	tier     RiskTier
+	reasons  []string
 }
 
 func analyzeStage(tokens []shellToken, depth int) stageInfo {
@@ -1089,6 +1358,9 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 	cmd := normalizeCmdName(words[0].text)
 	args := extractTexts(words[1:])
 	info.cmdName = cmd
+	if cmd != "" {
+		info.cmdNames = []string{cmd}
+	}
 
 	// Handle transparent wrappers (env, command, nohup, time, nice, timeout).
 	if cmd == "env" {
@@ -1126,6 +1398,7 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 		}
 		sub := analyzeStage(unwrapped, depth+1)
 		info.cmdName = sub.cmdName
+		info.cmdNames = sub.cmdNames
 		for _, r := range sub.reasons {
 			add(sub.tier, r)
 		}
@@ -1142,6 +1415,7 @@ func analyzeStage(tokens []shellToken, depth int) stageInfo {
 		}
 		sub := analyzeStage(subWords, depth+1)
 		info.cmdName = sub.cmdName
+		info.cmdNames = sub.cmdNames
 		if sub.cmdName == "rm" {
 			add(TierHighRisk, "xargs invokes bulk file deletion via rm")
 		}
