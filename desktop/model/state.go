@@ -235,17 +235,6 @@ func (r *ActiveRunStream) GetMessageIDs() (userMsgID, assistantMsgID string) {
 	return r.UserMsgID, r.AssistantMsgID
 }
 
-// ApprovalProgressSnapshot holds live streaming output preview for an executing approval card (e.g., shell_exec).
-type ApprovalProgressSnapshot struct {
-	ApprovalID string
-	CallID     string
-	ToolName   string
-	Status     string
-	OutputTail string
-	ElapsedMs  int64
-	UpdatedAt  time.Time
-}
-
 // MemoryConflictDraft preserves the user's unsaved edit alongside the server's latest snapshot on 409 Conflict.
 // SourceWindowID identifies the originating window ("" = main window, "standalone:<botID>" = standalone bot window)
 // so only that window renders the 409 conflict modal without duplicating modals across open windows.
@@ -366,7 +355,8 @@ type AppState struct {
 	cachedBotConnectors       map[string][]protocol.BotConnectorItemDTO
 	approvalInFlight          map[string]bool
 	approvalStopInFlight      map[string]bool
-	approvalProgress          map[string]ApprovalProgressSnapshot
+	approvalTerminal          map[string]bool
+	approvalProgress          map[string]protocol.ApprovalProgressEventData
 	questionInFlight          map[string]bool
 	connCacheGen              uint64
 	cachedSchedules           protocol.ListSchedulesResponse
@@ -439,7 +429,7 @@ type AppState struct {
 	ConnectionsOverview    *ui.Signal[*protocol.ConnectionsOverviewResponse]
 	ApprovalBusyIDs        *ui.Signal[map[string]bool]
 	ApprovalStopBusyIDs    *ui.Signal[map[string]bool]
-	ApprovalProgress       *ui.Signal[map[string]ApprovalProgressSnapshot]
+	ApprovalProgress       *ui.Signal[map[string]protocol.ApprovalProgressEventData]
 	QuestionBusyIDs        *ui.Signal[map[string]bool]
 	LocalTools             *ui.Signal[LocalToolsConfig]
 	ClientToolsConnected   *ui.Signal[bool]
@@ -517,7 +507,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		cachedBotConnectors:       make(map[string][]protocol.BotConnectorItemDTO),
 		approvalInFlight:          make(map[string]bool),
 		approvalStopInFlight:      make(map[string]bool),
-		approvalProgress:          make(map[string]ApprovalProgressSnapshot),
+		approvalTerminal:          make(map[string]bool),
+		approvalProgress:          make(map[string]protocol.ApprovalProgressEventData),
 		questionInFlight:          make(map[string]bool),
 		clientInstanceID:          clientInstanceID,
 		cachedLocalTools:          defaultLocalTools.Clone(),
@@ -565,7 +556,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		ConnectionsOverview:    ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
 		ApprovalBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
 		ApprovalStopBusyIDs:    ui.NewSignalFunc(map[string]bool{}, nil),
-		ApprovalProgress:       ui.NewSignalFunc(map[string]ApprovalProgressSnapshot{}, nil),
+		ApprovalProgress:       ui.NewSignalFunc(map[string]protocol.ApprovalProgressEventData{}, nil),
 		QuestionBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
 		LocalTools:             ui.NewSignalFunc(defaultLocalTools.Clone(), nil),
 		ClientToolsConnected:   ui.NewSignal(false),
@@ -1687,6 +1678,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 		s.dispatch(func() {
 			s.ConnectionsOverview.Set(nil)
 			s.ApprovalBusyIDs.Set(map[string]bool{})
+			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
 			s.QuestionBusyIDs.Set(map[string]bool{})
 			s.AdminOAuthApps.Set(nil)
 			s.AdminMCPServers.Set(nil)
@@ -1916,6 +1908,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.SchedulesError.Set("")
 		s.ConnectionsOverview.Set(nil)
 		s.ApprovalBusyIDs.Set(map[string]bool{})
+		s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
 		s.QuestionBusyIDs.Set(map[string]bool{})
 		s.LocalTools.Set(DefaultLocalToolsConfig())
 		s.ClientToolsConnected.Set(false)
@@ -3671,9 +3664,10 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			case protocol.SSEEventToolProgress:
 				var p protocol.SSEToolProgressPayload
 				if json.Unmarshal(ev.RawData, &p) == nil && strings.TrimSpace(p.ApprovalID) != "" {
-					s.UpdateApprovalProgress(protocol.WSToolProgressPayload{
-						CallID:     p.CallID,
+					s.SetApprovalProgressLocal(protocol.ApprovalProgressEventData{
+						BotID:      run.BotID,
 						ApprovalID: p.ApprovalID,
+						CallID:     p.CallID,
 						ToolName:   p.ToolName,
 						Status:     p.Status,
 						Message:    p.Message,

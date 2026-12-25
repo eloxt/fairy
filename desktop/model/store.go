@@ -1530,7 +1530,7 @@ func (s *LocalStore) ClearUserData(userID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "cached_connections", "cached_bot_connectors", "cached_schedules", "checklist_item_states", "sync_cursors", "drafts"} {
+	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "cached_connections", "cached_bot_connectors", "cached_schedules", "checklist_item_states", "local_tool_settings", "sync_cursors", "drafts"} {
 		if _, err := tx.Exec(`DELETE FROM `+tbl+` WHERE user_id = ?`, userID); err != nil {
 			return err
 		}

@@ -80,6 +80,7 @@ type StateCache interface {
 	GetKV(ctx context.Context, key string) ([]byte, bool, error)
 	SetKV(ctx context.Context, key string, value []byte, ttl time.Duration) error
 	DeleteKV(ctx context.Context, key string) error
+	CompareAndDeleteKV(ctx context.Context, key string, expectedValue []byte) (bool, error)
 
 	Close() error
 }

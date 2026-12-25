@@ -40,6 +40,11 @@ ALTER TABLE tool_approvals
     ADD CONSTRAINT tool_approvals_status_check
     CHECK (status IN ('pending', 'executing', 'succeeded', 'failed', 'canceled', 'expired', 'stopped'));
 
+ALTER TABLE tool_approvals DROP CONSTRAINT IF EXISTS tool_approvals_cancel_reason_check;
+ALTER TABLE tool_approvals
+    ADD CONSTRAINT tool_approvals_cancel_reason_check
+    CHECK (cancel_reason IN ('', 'user_canceled', 'superseded_by_verbal_edit', 'expired', 'user_stopped'));
+
 -- 4. tool_questions: structured user clarification questionnaire state machine
 CREATE TABLE IF NOT EXISTS tool_questions (
     id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),

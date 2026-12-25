@@ -842,3 +842,92 @@ func TestV24B_HardeningURLUserinfoJPEGCapGhostFilterAndLogoutCleanup(t *testing.
 		t.Fatalf("expected LocalTools reset to defaults on Logout, got %+v", got)
 	}
 }
+
+// TestV24B_ApprovalProgressEventAndClearUserDataLocalTools verifies P2-4 (desktop consumption
+// of UserEventApprovalProgress + cleanup on terminal approval status) and P2-6 (ClearUserData
+// & HandleAccountRevoked wiping local_tool_settings in SQLite).
+func TestV24B_ApprovalProgressEventAndClearUserDataLocalTools(t *testing.T) {
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "p24_p26.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+
+	// P2-6: Save custom local_tool_settings for user-revoked and user-keep.
+	customCfg := LocalToolsConfig{
+		PermissionMode:     protocol.ClientPermissionAllowAll,
+		AllowScreenCapture: true,
+		AllowClipboard:     true,
+		AllowShellExec:     true,
+		AuthorizedDirs:     []string{"/tmp/secret-dir"},
+	}
+	if err := st.SaveLocalToolsConfig("user-revoked", customCfg); err != nil {
+		t.Fatalf("SaveLocalToolsConfig user-revoked: %v", err)
+	}
+	if err := st.SaveLocalToolsConfig("user-keep", customCfg); err != nil {
+		t.Fatalf("SaveLocalToolsConfig user-keep: %v", err)
+	}
+
+	secrets := NewMemorySecretStore()
+	app := NewAppState(st, NewClient("http://127.0.0.1:1", "", secrets, nil), secrets)
+	defer app.Shutdown()
+	app.SetCurrentUser(&protocol.UserDTO{ID: "user-revoked", Status: protocol.UserStatusActive})
+	app.SetGate(GateReady)
+
+	// P2-4: Handle UserEventApprovalProgress and verify ApprovalProgress signal updates.
+	progPayload, _ := json.Marshal(protocol.ApprovalProgressEventData{
+		BotID:      "bot-1",
+		MessageID:  "msg-1",
+		ApprovalID: "appr-live-1",
+		ToolName:   "clipboard_write",
+		Status:     "running",
+		Message:    "正在写入剪贴板…",
+		OutputTail: "step 2/3",
+		ElapsedMs:  120,
+	})
+	app.handleRealtimeUserEvent(context.Background(), protocol.UserEventEnvelope{
+		Event:  protocol.UserEventApprovalProgress,
+		UserID: "user-revoked",
+	}, progPayload)
+
+	gotProg, ok := app.ApprovalProgress.Peek()["appr-live-1"]
+	if !ok || gotProg.Message != "正在写入剪贴板…" || gotProg.OutputTail != "step 2/3" {
+		t.Fatalf("P2-4 violation: expected live ApprovalProgress recorded, got ok=%v prog=%+v", ok, gotProg)
+	}
+
+	// Terminal approval_updated clears ApprovalProgress for that card.
+	updPayload, _ := json.Marshal(protocol.ApprovalUpdatedEventData{
+		BotID:     "bot-1",
+		MessageID: "msg-1",
+		Approval: protocol.ToolApprovalDTO{
+			ID:        "appr-live-1",
+			BotID:     "bot-1",
+			MessageID: "msg-1",
+			Status:    protocol.ToolApprovalSucceeded,
+		},
+	})
+	app.handleRealtimeUserEvent(context.Background(), protocol.UserEventEnvelope{
+		Event:  protocol.UserEventApprovalUpdated,
+		UserID: "user-revoked",
+	}, updPayload)
+	if _, still := app.ApprovalProgress.Peek()["appr-live-1"]; still {
+		t.Fatalf("expected ApprovalProgress cleared when approval transitions to succeeded")
+	}
+
+	// P2-6: HandleAccountRevoked calls ClearUserData -> wipes local_tool_settings for user-revoked ONLY.
+	app.HandleAccountRevoked(protocol.ErrAccountDisabled, "disabled")
+	reloadedRevoked, err := st.LoadLocalToolsConfig("user-revoked")
+	if err != nil {
+		t.Fatalf("LoadLocalToolsConfig user-revoked: %v", err)
+	}
+	if reloadedRevoked.PermissionMode != protocol.ClientPermissionTiered || reloadedRevoked.AllowScreenCapture || reloadedRevoked.AllowShellExec || len(reloadedRevoked.AuthorizedDirs) != 0 {
+		t.Fatalf("P2-6 violation: expected user-revoked local_tool_settings wiped on ClearUserData, got %+v", reloadedRevoked)
+	}
+	reloadedKeep, err := st.LoadLocalToolsConfig("user-keep")
+	if err != nil {
+		t.Fatalf("LoadLocalToolsConfig user-keep: %v", err)
+	}
+	if reloadedKeep.PermissionMode != protocol.ClientPermissionAllowAll || !reloadedKeep.AllowShellExec {
+		t.Fatalf("expected other user's local_tool_settings preserved, got %+v", reloadedKeep)
+	}
+}

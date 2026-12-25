@@ -666,7 +666,9 @@ func (p *ClientToolProvider) inspectFileMutation(
 
 	// PM-6: If this L2_WRITE tool was remembered for the current single Run chain,
 	// or if client is in allow_all mode, skip confirmation card and run directly in Execute.
-	l2Remembered := !allowAll && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == call.Name
+	l2Remembered := !allowAll &&
+		!execCtx.IsScheduled && !execCtx.Unattended &&
+		execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == call.Name
 	if allowAll || l2Remembered {
 		return agent.ToolCallInspection{
 			Found:            true,
@@ -932,6 +934,7 @@ func (p *ClientToolProvider) executeV24CTool(
 	ctx context.Context,
 	execCtx agent.ExecutionContext,
 	caps *protocol.ClientCapabilitiesDTO,
+	rememberedApprovalID string,
 	call llm.ToolCall,
 	onProgress func(protocol.WSToolProgressPayload),
 ) (agent.ToolExecutionResult, error, bool) {
@@ -961,14 +964,14 @@ func (p *ClientToolProvider) executeV24CTool(
 		if !caps.FileWrite || caps.AuthorizedDirCount <= 0 {
 			return agent.ToolExecutionResult{Content: "客户端未启用本地文件写入权限或未配置授权目录。", IsError: true}, nil, true
 		}
-		res, err := p.execFileWriteOrEdit(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, "", "", call.ID, "file_write", call.Arguments, "", caps.PermissionMode, onProgress)
+		res, err := p.execFileWriteOrEdit(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, rememberedApprovalID, "", call.ID, "file_write", call.Arguments, "", caps.PermissionMode, onProgress)
 		return res, err, true
 
 	case "file_edit":
 		if !caps.FileWrite || caps.AuthorizedDirCount <= 0 {
 			return agent.ToolExecutionResult{Content: "客户端未启用本地文件编辑权限或未配置授权目录。", IsError: true}, nil, true
 		}
-		res, err := p.execFileWriteOrEdit(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, "", "", call.ID, "file_edit", call.Arguments, "", caps.PermissionMode, onProgress)
+		res, err := p.execFileWriteOrEdit(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, rememberedApprovalID, "", call.ID, "file_edit", call.Arguments, "", caps.PermissionMode, onProgress)
 		return res, err, true
 
 	case "shell_exec":

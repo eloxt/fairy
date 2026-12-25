@@ -2,7 +2,6 @@ package model
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -91,40 +90,9 @@ func (c LocalToolsConfig) toExecutorSnapshot() clienttools.ConfigSnapshot {
 	}
 }
 
-// sanitizeTopLevelDirAlias extracts only the sanitized top-level folder base name,
-// strictly stripping any path separators, drive prefixes, home prefixes, or traversal tokens.
+// sanitizeTopLevelDirAlias delegates to the shared zero-privacy top-level alias sanitizer.
 func sanitizeTopLevelDirAlias(absDir string) string {
-	trimmed := strings.TrimSpace(absDir)
-	if trimmed == "" {
-		return ""
-	}
-	// Handle both Unix and Windows separators cleanly across platforms.
-	norm := strings.ReplaceAll(trimmed, `\`, "/")
-	norm = strings.TrimRight(norm, "/")
-	if norm == "" {
-		return ""
-	}
-	idx := strings.LastIndex(norm, "/")
-	base := norm
-	if idx >= 0 {
-		base = norm[idx+1:]
-	}
-	base = strings.TrimSpace(base)
-	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\:`) || strings.HasPrefix(base, "~") {
-		return ""
-	}
-	var b strings.Builder
-	for _, r := range base {
-		if r < 32 || r == 127 {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	res := strings.TrimSpace(b.String())
-	if runes := []rune(res); len(runes) > 64 {
-		res = string(runes[:64])
-	}
-	return res
+	return clienttools.SanitizeTopLevelDirAlias(absDir)
 }
 
 // BuildClientCapabilities constructs the zero-privacy capability manifest for cloud sync.
@@ -151,19 +119,10 @@ func BuildClientCapabilities(cfg LocalToolsConfig, instanceID, platform, appVers
 		ver = DesktopClientAppVersion
 	}
 
-	aliases := make([]string, 0, len(norm.AuthorizedDirs))
-	counts := make(map[string]int, len(norm.AuthorizedDirs))
-	for _, dir := range norm.AuthorizedDirs {
-		base := sanitizeTopLevelDirAlias(dir)
-		if base == "" {
-			continue
-		}
-		counts[base]++
-		alias := base
-		if counts[base] > 1 {
-			alias = fmt.Sprintf("%s (%d)", base, counts[base])
-		}
-		aliases = append(aliases, alias)
+	assigned := clienttools.AssignAuthorizedDirAliases(norm.AuthorizedDirs)
+	aliases := make([]string, 0, min(len(assigned), 32))
+	for _, entry := range assigned {
+		aliases = append(aliases, entry.Alias)
 		if len(aliases) >= 32 {
 			break
 		}
@@ -419,23 +378,20 @@ func (s *AppState) StartClientToolsWS(parent context.Context) {
 				if strings.TrimSpace(prog.ToolName) == "" {
 					prog.ToolName = req.ToolName
 				}
-				if strings.TrimSpace(prog.ApprovalID) != "" {
-					s.UpdateApprovalProgress(prog)
-				}
 				if onProgress != nil {
 					onProgress(prog)
 				}
 			}
 			res := exec.Execute(ctx, req, wrappedProgress)
 			if strings.TrimSpace(req.ApprovalID) != "" {
-				s.ClearApprovalProgress(req.ApprovalID)
+				s.ClearApprovalProgressLocal(req.ApprovalID)
 			}
 			return res
 		},
 		OnToolCancel: func(cancel protocol.WSToolCancelPayload) {
 			if strings.TrimSpace(cancel.ApprovalID) != "" {
 				exec.KillApproval(cancel.ApprovalID)
-				s.ClearApprovalProgress(cancel.ApprovalID)
+				s.ClearApprovalProgressLocal(cancel.ApprovalID)
 			} else if strings.TrimSpace(cancel.CallID) != "" {
 				exec.KillCall(cancel.CallID)
 			}
@@ -545,91 +501,6 @@ func (s *AppState) ResolveAuthorizedPathForReveal(rawPath string) (string, error
 	dirs := append([]string(nil), s.cachedLocalTools.AuthorizedDirs...)
 	s.mu.RUnlock()
 	return clienttools.ResolveAuthorizedLocalPath(rawPath, dirs)
-}
-
-func copyApprovalProgressMap(m map[string]ApprovalProgressSnapshot) map[string]ApprovalProgressSnapshot {
-	out := make(map[string]ApprovalProgressSnapshot, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
-// ApprovalProgressFor safely returns the latest streaming progress snapshot for approvalID from any goroutine.
-func (s *AppState) ApprovalProgressFor(approvalID string) (ApprovalProgressSnapshot, bool) {
-	id := strings.TrimSpace(approvalID)
-	if id == "" {
-		return ApprovalProgressSnapshot{}, false
-	}
-	s.mu.RLock()
-	snap, ok := s.approvalProgress[id]
-	s.mu.RUnlock()
-	return snap, ok
-}
-
-// UpdateApprovalProgress records the latest live streaming output tail for an executing approval card.
-func (s *AppState) UpdateApprovalProgress(p protocol.WSToolProgressPayload) {
-	id := strings.TrimSpace(p.ApprovalID)
-	if id == "" {
-		return
-	}
-	s.mu.Lock()
-	if s.approvalProgress == nil {
-		s.approvalProgress = make(map[string]ApprovalProgressSnapshot)
-	}
-	s.approvalProgress[id] = ApprovalProgressSnapshot{
-		ApprovalID: id,
-		CallID:     p.CallID,
-		ToolName:   p.ToolName,
-		Status:     p.Status,
-		OutputTail: p.OutputTail,
-		ElapsedMs:  p.ElapsedMs,
-		UpdatedAt:  time.Now(),
-	}
-	cp := copyApprovalProgressMap(s.approvalProgress)
-	s.mu.Unlock()
-	s.dispatch(func() {
-		if s.ApprovalProgress != nil {
-			s.ApprovalProgress.Set(cp)
-		}
-	})
-}
-
-// ClearApprovalProgress removes any live streaming progress entry for approvalID.
-func (s *AppState) ClearApprovalProgress(approvalID string) {
-	id := strings.TrimSpace(approvalID)
-	if id == "" {
-		return
-	}
-	s.mu.Lock()
-	if _, ok := s.approvalProgress[id]; !ok {
-		s.mu.Unlock()
-		return
-	}
-	delete(s.approvalProgress, id)
-	cp := copyApprovalProgressMap(s.approvalProgress)
-	s.mu.Unlock()
-	s.dispatch(func() {
-		if s.ApprovalProgress != nil {
-			s.ApprovalProgress.Set(cp)
-		}
-	})
-}
-
-// ClearAllApprovalProgress clears all transient live approval progress entries (logout/disconnect).
-func (s *AppState) ClearAllApprovalProgress() {
-	s.mu.Lock()
-	if len(s.approvalProgress) == 0 {
-		s.mu.Unlock()
-		return
-	}
-	s.approvalProgress = make(map[string]ApprovalProgressSnapshot)
-	s.mu.Unlock()
-	s.dispatch(func() {
-		if s.ApprovalProgress != nil {
-			s.ApprovalProgress.Set(map[string]ApprovalProgressSnapshot{})
-		}
-	})
 }
 
 // ClientToolsWSConnected reports whether the cloud-client WS channel is currently connected.

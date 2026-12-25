@@ -41,6 +41,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		s.dispatch(func() {
 			s.ConnectionsOverview.Set(nil)
 			s.ApprovalBusyIDs.Set(map[string]bool{})
+			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
 			s.QuestionBusyIDs.Set(map[string]bool{})
 			s.HighlightedApprovalID.Set("")
 			s.Schedules.Set(protocol.ListSchedulesResponse{})
@@ -562,6 +563,12 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		var data protocol.ApprovalUpdatedEventData
 		if json.Unmarshal(rawData, &data) == nil && data.Approval.ID != "" {
 			s.UpsertApprovalLocal(data.BotID, data.MessageID, data.Approval)
+		}
+
+	case protocol.UserEventApprovalProgress:
+		var data protocol.ApprovalProgressEventData
+		if json.Unmarshal(rawData, &data) == nil && data.ApprovalID != "" {
+			s.SetApprovalProgressLocal(data)
 		}
 
 	case protocol.UserEventQuestionUpdated:

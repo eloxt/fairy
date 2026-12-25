@@ -292,6 +292,14 @@ func (c *RedisStateCache) DeleteKV(ctx context.Context, key string) error {
 	return c.client.Del(ctx, key).Err()
 }
 
+func (c *RedisStateCache) CompareAndDeleteKV(ctx context.Context, key string, expectedValue []byte) (bool, error) {
+	res, err := releaseLockScript.Run(ctx, c.client, []string{key}, string(expectedValue)).Int()
+	if err != nil {
+		return false, err
+	}
+	return res == 1, nil
+}
+
 func (c *RedisStateCache) Close() error {
 	return nil
 }

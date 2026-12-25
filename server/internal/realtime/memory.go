@@ -1,6 +1,7 @@
 package realtime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -398,6 +399,24 @@ func (c *MemoryStateCache) DeleteKV(_ context.Context, key string) error {
 	defer c.mu.Unlock()
 	delete(c.kv, key)
 	return nil
+}
+
+func (c *MemoryStateCache) CompareAndDeleteKV(_ context.Context, key string, expectedValue []byte) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.kv[key]
+	if !ok {
+		return false, nil
+	}
+	if c.now().After(entry.expiresAt) {
+		delete(c.kv, key)
+		return false, nil
+	}
+	if !bytes.Equal(entry.value, expectedValue) {
+		return false, nil
+	}
+	delete(c.kv, key)
+	return true, nil
 }
 
 func (c *MemoryStateCache) Close() error {

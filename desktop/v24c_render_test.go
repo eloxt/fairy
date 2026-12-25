@@ -361,7 +361,7 @@ func TestHeadlessV24C_ShellExecThreeTiersZeroTruncationStreamingAndStop(t *testi
 		},
 	}
 	sh.App.Messages.Set([]protocol.MessageDTO{initMsg})
-	sh.App.UpdateApprovalProgress(protocol.WSToolProgressPayload{
+	sh.App.SetApprovalProgressLocal(protocol.ApprovalProgressEventData{
 		ApprovalID: "appr-sh-run",
 		ToolName:   "shell_exec",
 		Status:     "running",

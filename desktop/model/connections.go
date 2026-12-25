@@ -351,7 +351,8 @@ func (s *AppState) clearConnectionsCacheLocked() {
 	s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
 	s.approvalInFlight = make(map[string]bool)
 	s.approvalStopInFlight = make(map[string]bool)
-	s.approvalProgress = make(map[string]ApprovalProgressSnapshot)
+	s.approvalTerminal = make(map[string]bool)
+	s.approvalProgress = make(map[string]protocol.ApprovalProgressEventData)
 }
 
 func (s *AppState) currentConnGen() (string, uint64) {
@@ -877,6 +878,47 @@ func (s *AppState) CancelToolApproval(ctx context.Context, approval protocol.Too
 	return resp, nil
 }
 
+func isTerminalApprovalStatus(st protocol.ToolApprovalStatus) bool {
+	switch st {
+	case protocol.ToolApprovalSucceeded,
+		protocol.ToolApprovalFailed,
+		protocol.ToolApprovalCanceled,
+		protocol.ToolApprovalStopped,
+		protocol.ToolApprovalExpired:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *AppState) isApprovalTerminalLocked(botID, messageID, approvalID string) bool {
+	if s.approvalTerminal[approvalID] {
+		return true
+	}
+	checkList := func(msgs []protocol.MessageDTO) bool {
+		for _, msg := range msgs {
+			if messageID != "" && msg.ID != messageID {
+				continue
+			}
+			for _, a := range msg.Approvals {
+				if a.ID == approvalID {
+					return isTerminalApprovalStatus(a.Status)
+				}
+			}
+		}
+		return false
+	}
+	if botID != "" {
+		return checkList(s.cachedBotMessages[botID])
+	}
+	for _, msgs := range s.cachedBotMessages {
+		if checkList(msgs) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *AppState) claimApprovalStopInFlight(approvalID string) (string, uint64, bool) {
 	if strings.TrimSpace(approvalID) == "" {
 		return "", 0, false
@@ -959,12 +1001,13 @@ func (s *AppState) StopToolApproval(ctx context.Context, approval protocol.ToolA
 	resp, err := s.Client.StopToolApproval(ctx, approval.ID)
 	// Belt-and-suspenders local process tree termination after server records stopped state.
 	s.KillLocalApprovalExec(approval.ID)
-	s.ClearApprovalProgress(approval.ID)
 
 	if !s.isConnGenCurrent(uid, gen) {
+		s.ClearApprovalProgressLocal(approval.ID)
 		return resp, err
 	}
 	if err != nil {
+		s.ClearApprovalProgressLocal(approval.ID)
 		var conflictErr *ApprovalConflictError
 		if errors.As(err, &conflictErr) && conflictErr.Latest.ID != "" {
 			s.UpsertApprovalLocal(conflictErr.Latest.BotID, conflictErr.Latest.MessageID, conflictErr.Latest)
@@ -974,7 +1017,111 @@ func (s *AppState) StopToolApproval(ctx context.Context, approval protocol.ToolA
 	}
 
 	s.UpsertApprovalLocal(resp.Approval.BotID, resp.Approval.MessageID, resp.Approval)
+	s.ClearApprovalProgressLocal(approval.ID)
 	return resp, nil
+}
+
+func copyApprovalProgressMap(m map[string]protocol.ApprovalProgressEventData) map[string]protocol.ApprovalProgressEventData {
+	out := make(map[string]protocol.ApprovalProgressEventData, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// ApprovalProgressFor safely returns the latest streaming progress snapshot for approvalID from any goroutine.
+func (s *AppState) ApprovalProgressFor(approvalID string) (protocol.ApprovalProgressEventData, bool) {
+	id := strings.TrimSpace(approvalID)
+	if id == "" {
+		return protocol.ApprovalProgressEventData{}, false
+	}
+	s.mu.RLock()
+	snap, ok := s.approvalProgress[id]
+	s.mu.RUnlock()
+	return snap, ok
+}
+
+// SetApprovalProgressLocal updates the live progress snapshot for an executing approval card.
+// Late-arriving progress events for an approval already in a terminal status (e.g. stopped) are ignored.
+func (s *AppState) SetApprovalProgressLocal(data protocol.ApprovalProgressEventData) {
+	id := strings.TrimSpace(data.ApprovalID)
+	if id == "" {
+		return
+	}
+	data.ApprovalID = id
+	uid, gen := s.currentConnGen()
+	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	if s.isApprovalTerminalLocked(data.BotID, data.MessageID, id) {
+		if s.approvalTerminal == nil {
+			s.approvalTerminal = make(map[string]bool)
+		}
+		s.approvalTerminal[id] = true
+		s.mu.Unlock()
+		return
+	}
+	if s.approvalProgress == nil {
+		s.approvalProgress = make(map[string]protocol.ApprovalProgressEventData)
+	}
+	s.approvalProgress[id] = data
+	snap := copyApprovalProgressMap(s.approvalProgress)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		if s.ApprovalProgress != nil {
+			s.ApprovalProgress.Set(snap)
+		}
+	})
+}
+
+// ClearApprovalProgressLocal removes any cached progress state for an approval card once it leaves executing.
+func (s *AppState) ClearApprovalProgressLocal(approvalID string) {
+	id := strings.TrimSpace(approvalID)
+	if id == "" {
+		return
+	}
+	uid, gen := s.currentConnGen()
+	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	if _, ok := s.approvalProgress[id]; !ok {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.approvalProgress, id)
+	snap := copyApprovalProgressMap(s.approvalProgress)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		if s.ApprovalProgress != nil {
+			s.ApprovalProgress.Set(snap)
+		}
+	})
+}
+
+// ClearAllApprovalProgress clears all transient live approval progress entries (logout/disconnect).
+func (s *AppState) ClearAllApprovalProgress() {
+	s.mu.Lock()
+	if len(s.approvalProgress) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.approvalProgress = make(map[string]protocol.ApprovalProgressEventData)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if s.ApprovalProgress != nil {
+			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
+		}
+	})
 }
 
 // UpsertApprovalLocal merges a ToolApprovalDTO into the target message across SQLite,
@@ -983,8 +1130,16 @@ func (s *AppState) UpsertApprovalLocal(botID, messageID string, approval protoco
 	if approval.ID == "" {
 		return
 	}
-	if approval.Status != protocol.ToolApprovalExecuting && approval.Status != protocol.ToolApprovalPending {
-		s.ClearApprovalProgress(approval.ID)
+	if isTerminalApprovalStatus(approval.Status) {
+		s.mu.Lock()
+		if s.approvalTerminal == nil {
+			s.approvalTerminal = make(map[string]bool)
+		}
+		s.approvalTerminal[approval.ID] = true
+		s.mu.Unlock()
+	}
+	if approval.Status != protocol.ToolApprovalExecuting {
+		s.ClearApprovalProgressLocal(approval.ID)
 	}
 	if botID == "" {
 		botID = approval.BotID

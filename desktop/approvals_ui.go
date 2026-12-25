@@ -1392,14 +1392,42 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 			})
 
 		case protocol.ToolApprovalExecuting:
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.PaddingTop(2),
-				s.Align(s.Center),
-				s.Gap(7),
-			).Children(func() {
-				statusDot(s.Palette.Accent)
-				ui.Text("正在执行…").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+			ui.Dynamic(func() {
+				var prog protocol.ApprovalProgressEventData
+				if sh != nil && sh.App != nil && sh.App.ApprovalProgress != nil {
+					prog = sh.App.ApprovalProgress.Get()[ap.ID]
+				}
+				statusText := strings.TrimSpace(prog.Message)
+				if statusText == "" {
+					statusText = "正在执行…"
+				}
+				outputTail := strings.TrimSpace(prog.OutputTail)
+				ui.Column().Style(s.Width(s.Fill), s.PaddingTop(2), s.Gap(6)).Children(func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Align(s.Center),
+						s.Gap(7),
+					).Children(func() {
+						statusDot(s.Palette.Accent)
+						ui.Text(statusText).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+					})
+					if outputTail != "" {
+						ui.Box().Style(
+							s.Width(s.Fill),
+							s.Radius(8),
+							s.Background(canvasSurfaceColor()),
+							s.BorderWidth(1),
+							s.BorderColor(insetGroupBorderColor()),
+							s.Padding(6, 9),
+						).Children(func() {
+							ui.Text(outputTail).Style(
+								s.FontSize(11.5),
+								s.TextColor(s.Palette.TextMuted),
+								s.LineHeight(1.4),
+							)
+						})
+					}
+				})
 			})
 
 		case protocol.ToolApprovalSucceeded:

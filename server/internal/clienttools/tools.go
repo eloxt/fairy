@@ -123,6 +123,46 @@ func clientLocalAllowed(execCtx agent.ExecutionContext) (*protocol.ClientCapabil
 	return execCtx.ClientCapabilities, true
 }
 
+func isClientToolEnabledByPresence(toolName string, caps *protocol.ClientCapabilitiesDTO) bool {
+	if caps == nil {
+		return false
+	}
+	switch strings.TrimSpace(toolName) {
+	case "screen_capture":
+		return caps.ScreenCapture
+	case "clipboard_read":
+		return caps.ClipboardRead
+	case "clipboard_write":
+		return caps.ClipboardWrite
+	case "open_resource":
+		return caps.OpenResource
+	case "file_glob", "file_grep", "file_read":
+		return caps.FileRead && caps.AuthorizedDirCount > 0
+	case "file_write", "file_edit":
+		return caps.FileWrite && caps.AuthorizedDirCount > 0
+	case "shell_exec", "shell_output", "shell_kill":
+		return caps.ShellExec
+	default:
+		return false
+	}
+}
+
+func (p *ClientToolProvider) liveCapabilities(ctx context.Context, userID, instanceID string, fallback *protocol.ClientCapabilitiesDTO) (*protocol.ClientCapabilitiesDTO, bool) {
+	if p.hub != nil {
+		rec, err := p.hub.GetPresence(ctx, userID, instanceID)
+		if err != nil || rec == nil {
+			return nil, false
+		}
+		cp := rec.Capabilities
+		return &cp, true
+	}
+	if fallback == nil {
+		return nil, false
+	}
+	cp := *fallback
+	return &cp, true
+}
+
 func (p *ClientToolProvider) Definitions(ctx context.Context, execCtx agent.ExecutionContext) []llm.ToolDefinition {
 	descs := p.Descriptors(ctx, execCtx)
 	out := make([]llm.ToolDefinition, 0, len(descs))
@@ -132,9 +172,13 @@ func (p *ClientToolProvider) Definitions(ctx context.Context, execCtx agent.Exec
 	return out
 }
 
-func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
-	caps, ok := clientLocalAllowed(execCtx)
+func (p *ClientToolProvider) Descriptors(ctx context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
+	fallbackCaps, ok := clientLocalAllowed(execCtx)
 	if !ok {
+		return nil
+	}
+	caps, online := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, fallbackCaps)
+	if !online || caps == nil {
 		return nil
 	}
 	var out []agent.ToolDescriptor
@@ -275,8 +319,12 @@ func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.Execut
 }
 
 func (p *ClientToolProvider) InspectTool(ctx context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) agent.ToolCallInspection {
-	caps, ok := clientLocalAllowed(execCtx)
+	fallbackCaps, ok := clientLocalAllowed(execCtx)
 	if !ok {
+		return agent.ToolCallInspection{}
+	}
+	caps, online := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, fallbackCaps)
+	if !online || !isClientToolEnabledByPresence(call.Name, caps) {
 		return agent.ToolCallInspection{}
 	}
 	if insp, handled := p.inspectV24CTool(ctx, execCtx, caps, call); handled {
@@ -416,7 +464,7 @@ func (p *ClientToolProvider) verifyBotAllowsClientTools(ctx context.Context, use
 }
 
 func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) (agent.ToolExecutionResult, error) {
-	caps, ok := clientLocalAllowed(execCtx)
+	fallbackCaps, ok := clientLocalAllowed(execCtx)
 	if !ok {
 		return agent.ToolExecutionResult{
 			Content: "当前电脑端未在线或本助手未启用本机工具，无法执行该操作。",
@@ -432,6 +480,33 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 	if p.hub == nil {
 		return agent.ToolExecutionResult{
 			Content: "客户端通道未初始化，请稍后重试。",
+			IsError: true,
+		}, nil
+	}
+
+	liveCaps, online := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, fallbackCaps)
+	if !online {
+		if !isClientToolEnabledByPresence(call.Name, fallbackCaps) {
+			return agent.ToolExecutionResult{
+				Content: fmt.Sprintf("桌面端当前已关闭「%s」权限开关，已拦截本次本机工具调用。", call.Name),
+				Summary: "桌面端已关闭该工具权限",
+				IsError: true,
+			}, nil
+		}
+		// Model vision pre-guard does not depend on WS connectivity.
+		if call.Name == "screen_capture" && !execCtx.Model.SupportsVision {
+			return p.execScreenCapture(ctx, execCtx, call)
+		}
+		return agent.ToolExecutionResult{
+			Content: formatClientInvokeError(ErrClientOffline),
+			Summary: "桌面客户端未在线",
+			IsError: true,
+		}, nil
+	}
+	if !isClientToolEnabledByPresence(call.Name, liveCaps) {
+		return agent.ToolExecutionResult{
+			Content: fmt.Sprintf("桌面端当前已关闭「%s」权限开关，已拦截本次本机工具调用。", call.Name),
+			Summary: "桌面端已关闭该工具权限",
 			IsError: true,
 		}, nil
 	}
@@ -456,7 +531,15 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 		}
 	}
 
-	if res, err, handled := p.executeV24CTool(ctx, execCtx, caps, call, onProgress); handled {
+	rememberedApprovalID := ""
+	if !execCtx.IsScheduled && !execCtx.Unattended &&
+		call.Name != "shell_exec" &&
+		execCtx.AllowedTurnToolID == call.Name &&
+		execCtx.RememberedApprovalIDs != nil {
+		rememberedApprovalID = strings.TrimSpace(execCtx.RememberedApprovalIDs[call.Name])
+	}
+
+	if res, err, handled := p.executeV24CTool(ctx, execCtx, liveCaps, rememberedApprovalID, call, onProgress); handled {
 		return res, err
 	}
 
@@ -466,9 +549,9 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 	case "clipboard_read":
 		return p.execClipboardRead(ctx, execCtx, call)
 	case "clipboard_write":
-		return p.execClipboardWrite(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, "", call.ID, call.Arguments, caps.PermissionMode, onProgress)
+		return p.execClipboardWrite(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, rememberedApprovalID, call.ID, call.Arguments, liveCaps.PermissionMode, onProgress)
 	case "open_resource":
-		return p.execOpenResource(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, "", call.ID, call.Arguments, caps.PermissionMode, onProgress)
+		return p.execOpenResource(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, rememberedApprovalID, call.ID, call.Arguments, liveCaps.PermissionMode, onProgress)
 	default:
 		return agent.ToolExecutionResult{
 			Content: fmt.Sprintf("unknown client tool %q", call.Name),
@@ -504,6 +587,29 @@ func (p *ClientToolProvider) ExecuteApprovedClientTool(
 			Content: "缺少绑定的桌面客户端实例 ID，无法执行本机工具。",
 			IsError: true,
 		}, ErrClientOffline
+	}
+	rec, err := p.hub.GetPresence(ctx, approval.UserID, instanceID)
+	if err != nil {
+		return agent.ToolExecutionResult{
+			Content: fmt.Sprintf("校验客户端在线状态失败：%v", err),
+			Summary: "校验客户端状态失败",
+			IsError: true,
+		}, err
+	}
+	if rec == nil {
+		return agent.ToolExecutionResult{
+			Content: formatClientInvokeError(ErrClientOffline),
+			Summary: formatClientInvokeError(ErrClientOffline),
+			IsError: true,
+		}, ErrClientOffline
+	}
+	if !isClientToolEnabledByPresence(approval.ToolName, &rec.Capabilities) {
+		msg := fmt.Sprintf("桌面端当前已关闭「%s」权限开关，已拦截本次执行。", approval.ToolName)
+		return agent.ToolExecutionResult{
+			Content: msg,
+			Summary: "桌面端已关闭该工具权限",
+			IsError: true,
+		}, nil
 	}
 	runID := ""
 	if approval.RunID != nil {
@@ -908,6 +1014,12 @@ func ValidateOpenResourceArgs(raw json.RawMessage) (action string, target string
 		}
 		return action, target, nil
 	case "app":
+		if utf8.RuneCountInString(target) > 128 {
+			return "", "", fmt.Errorf("app name exceeds 128 characters")
+		}
+		if strings.HasPrefix(target, "-") {
+			return "", "", fmt.Errorf("app name cannot start with '-'")
+		}
 		if strings.ContainsAny(target, `/\;|&$<>`+"`") || strings.Contains(target, "..") {
 			return "", "", fmt.Errorf("app name contains forbidden path or shell characters")
 		}

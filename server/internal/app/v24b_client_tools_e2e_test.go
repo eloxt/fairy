@@ -1244,3 +1244,342 @@ func TestV24B_E2E_ConcurrentDuplicateQuestionAnswerCAS_AndZeroBodyFailedArtifact
 		t.Fatalf("expected assistant message owning UIBlocks to be preserved on zero-body failure")
 	}
 }
+
+// TestV24B_E2E_Round1Regressions_PM6RememberApprovalID_LiveToggleGating_AndApprovalProgressStream
+// verifies P1-1 (PM-6 same-tool remember forwarding real approval_id in tiered mode),
+// P1-2 (live per-tool capability gating before approval creation & before approved execution),
+// and P2-4 (UserEventApprovalProgress delivery on /v1/sync/events after original RunID stream ends).
+func TestV24B_E2E_Round1Regressions_PM6RememberApprovalID_LiveToggleGating_AndApprovalProgressStream(t *testing.T) {
+	fp := llm.NewFakeProvider()
+	var step atomic.Int32
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if len(req.Tools) == 0 || req.DisableThinking {
+			return llm.FakeStreamStep{Chunks: []string{""}, StopReason: "end_turn"}
+		}
+		cur := step.Add(1)
+		u := llm.TokenUsage{InputTokens: 40, OutputTokens: 20}
+		switch cur {
+		case 1:
+			// Turn 1: discover clipboard_write.
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "ts_pm6",
+					Name:      "tool_search",
+					Arguments: json.RawMessage(`{"query":"clipboard write"}`),
+				}},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		case 2:
+			// Turn 1: call clipboard_write #1 (will create approval card).
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "cbw_pm6_1",
+					Name:      "clipboard_write",
+					Arguments: json.RawMessage(`{"text":"first clipboard write"}`),
+				}},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		case 3:
+			// Turn 1 resumed after approve(remember_for_turn_scope=same_tool): call clipboard_write #2.
+			// Must auto-execute WITHOUT a 2nd approval card AND carry the 1st approval_id!
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "cbw_pm6_2",
+					Name:      "clipboard_write",
+					Arguments: json.RawMessage(`{"text":"second clipboard write"}`),
+				}},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		case 4:
+			return llm.FakeStreamStep{
+				Chunks:     []string{"两次剪贴板写入均已完成。"},
+				Usage:      u,
+				StopReason: "end_turn",
+			}
+		case 5:
+			// Turn 2 (P1-2A): clipboard_write is disabled on client, but model hallucinates calling it!
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "cbw_disabled_hallucinated",
+					Name:      "clipboard_write",
+					Arguments: json.RawMessage(`{"text":"should never execute"}`),
+				}},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		case 6:
+			return llm.FakeStreamStep{
+				Chunks:     []string{"该本机权限当前未开启。"},
+				Usage:      u,
+				StopReason: "end_turn",
+			}
+		case 7:
+			// Turn 3 (P1-2B): clipboard_write re-enabled -> create pending approval card,
+			// then user turns clipboard_write=false before clicking Approve.
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "cbw_toggle_off_before_approve",
+					Name:      "clipboard_write",
+					Arguments: json.RawMessage(`{"text":"revoked before click"}`),
+				}},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		default:
+			return llm.FakeStreamStep{
+				Chunks:     []string{"已结束。"},
+				Usage:      u,
+				StopReason: "end_turn",
+			}
+		}
+	}
+
+	env, token, bot := newV24ATestEnv(t, fp, nil, nil, nil)
+	conn := dialV24BClientWS(t, env.server.URL, token, "dev-pm6", fullClientCaps(protocol.ClientPermissionTiered))
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	// Subscribe to /v1/sync/events BEFORE approval execution to verify P2-4 live progress delivery.
+	userEventsCh, stopUserEvents := startUserEventsStream(t, env.server.URL, token)
+	defer stopUserEvents()
+
+	var (
+		invMu          sync.Mutex
+		observedInv    []protocol.WSToolInvokePayload
+		disallowedSeen atomic.Int32
+	)
+	go func() {
+		readCtx := context.Background()
+		for {
+			_, rawFrame, err := conn.Read(readCtx)
+			if err != nil {
+				return
+			}
+			var frame protocol.WSClientEnvelope
+			if json.Unmarshal(rawFrame, &frame) != nil || frame.Type != protocol.WSMsgToolInvoke {
+				continue
+			}
+			var inv protocol.WSToolInvokePayload
+			_ = json.Unmarshal(frame.Payload, &inv)
+			invMu.Lock()
+			observedInv = append(observedInv, inv)
+			invMu.Unlock()
+
+			if inv.CallID == "cbw_disabled_hallucinated" || inv.CallID == "cbw_toggle_off_before_approve" {
+				disallowedSeen.Add(1)
+			}
+
+			// Enforce local tiered-mode desktop security invariant: non-empty ApprovalID required!
+			if strings.TrimSpace(inv.ApprovalID) == "" {
+				resRaw, _ := json.Marshal(protocol.WSToolResultPayload{
+					CallID:       inv.CallID,
+					OK:           false,
+					ErrorCode:    "approval_required",
+					ErrorMessage: "tiered mode requires approval_id",
+				})
+				out, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolResult, CallID: inv.CallID, Payload: resRaw})
+				_ = conn.Write(readCtx, websocket.MessageText, out)
+				continue
+			}
+
+			// Emit WSMsgToolProgress on the 1st approval execution to exercise P2-4.
+			if inv.CallID == "cbw_pm6_1" {
+				progRaw, _ := json.Marshal(protocol.WSToolProgressPayload{
+					CallID:     inv.CallID,
+					ApprovalID: inv.ApprovalID,
+					ToolName:   inv.ToolName,
+					Status:     "running",
+					Message:    "正在写入本机剪贴板…",
+					OutputTail: "bytes=21",
+					ElapsedMs:  42,
+				})
+				progEnv, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolProgress, CallID: inv.CallID, Payload: progRaw})
+				_ = conn.Write(readCtx, websocket.MessageText, progEnv)
+			}
+
+			resRaw, _ := json.Marshal(protocol.WSToolResultPayload{
+				CallID:  inv.CallID,
+				OK:      true,
+				Summary: "已写入剪贴板",
+			})
+			out, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolResult, CallID: inv.CallID, Payload: resRaw})
+			_ = conn.Write(readCtx, websocket.MessageText, out)
+		}
+	}()
+
+	// --- Part 1: P1-1 (PM-6 same_tool remember) + P2-4 (UserEventApprovalProgress) ---
+	resp, raw := doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, map[string]string{
+		protocol.HeaderFairyClientInstanceID: "dev-pm6",
+	}, protocol.SendMessageRequest{Content: "分两次帮我写入剪贴板"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("turn 1 status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+	events1 := <-openLiveSSE(t, env.server.URL, token, send1.RunID)
+
+	var firstApprovalID string
+	for _, ev := range events1 {
+		if ev.Event == protocol.SSEEventApprovalRequired {
+			b, _ := json.Marshal(ev.Data)
+			var p protocol.SSEApprovalRequiredPayload
+			_ = json.Unmarshal(b, &p)
+			firstApprovalID = p.Approval.ID
+		}
+	}
+	if firstApprovalID == "" {
+		t.Fatalf("expected 1st clipboard_write to create pending approval card")
+	}
+
+	// Approve 1st card with remember_for_turn_scope = "same_tool" AFTER original RunID stream ended.
+	apprResp, apprRaw := env.doJSON(t, http.MethodPost, "/v1/approvals/"+firstApprovalID+"/approve", token, protocol.ApproveToolApprovalRequest{
+		RememberForTurnScope: protocol.RememberForTurnScopeSameTool,
+	})
+	if apprResp.StatusCode != http.StatusOK {
+		t.Fatalf("approve 1st card status=%d body=%s", apprResp.StatusCode, string(apprRaw))
+	}
+	dec1 := decodeEnvelope[protocol.ApprovalDecisionResponse](t, apprRaw).Data
+	if dec1.Approval.Status != protocol.ToolApprovalSucceeded || dec1.RunID == "" {
+		t.Fatalf("expected 1st approval succeeded with resumed run_id, got %+v", dec1)
+	}
+	eventsResume := <-openLiveSSE(t, env.server.URL, token, dec1.RunID)
+	for _, ev := range eventsResume {
+		if ev.Event == protocol.SSEEventApprovalRequired {
+			t.Fatalf("PM-6 violation: 2nd clipboard_write in remembered turn must NOT prompt another approval card")
+		}
+	}
+
+	// Verify both WS tool_invoke frames carried firstApprovalID and succeeded under tiered-mode client guard!
+	invMu.Lock()
+	invs := append([]protocol.WSToolInvokePayload(nil), observedInv...)
+	invMu.Unlock()
+	if len(invs) != 2 {
+		t.Fatalf("expected 2 WS tool_invoke frames (1st approved + 2nd remembered), got %d: %+v", len(invs), invs)
+	}
+	if invs[0].CallID != "cbw_pm6_1" || invs[0].ApprovalID != firstApprovalID {
+		t.Fatalf("unexpected 1st WS invoke: %+v", invs[0])
+	}
+	if invs[1].CallID != "cbw_pm6_2" || invs[1].ApprovalID != firstApprovalID {
+		t.Fatalf("P1-1 violation: 2nd remembered WS invoke must carry approval_id=%q, got %+v", firstApprovalID, invs[1])
+	}
+
+	// Verify P2-4: /v1/sync/events delivered UserEventApprovalProgress for firstApprovalID!
+	sawApprovalProgress := false
+	progDeadline := time.After(2 * time.Second)
+	for !sawApprovalProgress {
+		select {
+		case uev := <-userEventsCh:
+			if uev.Event == protocol.UserEventApprovalProgress {
+				b, _ := json.Marshal(uev.Data)
+				var pd protocol.ApprovalProgressEventData
+				if json.Unmarshal(b, &pd) == nil && pd.ApprovalID == firstApprovalID && pd.OutputTail == "bytes=21" && pd.BotID == bot.ID {
+					sawApprovalProgress = true
+				}
+			}
+		case <-progDeadline:
+			t.Fatalf("P2-4 violation: timed out waiting for UserEventApprovalProgress on /v1/sync/events for %s", firstApprovalID)
+		}
+	}
+
+	// Verify 2nd remembered write left a receipt trace on the persisted assistant message.
+	listResp, listRaw := env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages?limit=10", token, nil)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("list messages status=%d", listResp.StatusCode)
+	}
+	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, listRaw).Data.Messages
+	foundReceipt := false
+	for _, m := range msgs {
+		if m.ID == send1.AssistantMessage.ID {
+			for _, tr := range m.ToolTraces {
+				if tr.ToolName == "clipboard_write" && tr.CapsuleMode == "receipt" && tr.Succeeded {
+					foundReceipt = true
+				}
+			}
+		}
+	}
+	if !foundReceipt {
+		t.Fatalf("expected PM-6 remembered 2nd clipboard_write to persist a receipt tool trace")
+	}
+
+	// --- Part 2: P1-2A (Disabled toggle blocks hallucinated tool before approval card) ---
+	capsOff := fullClientCaps(protocol.ClientPermissionTiered)
+	capsOff.ClipboardWrite = false
+	capsOffRaw, _ := json.Marshal(capsOff)
+	updOffEnv, _ := json.Marshal(protocol.WSClientEnvelope{
+		Type:    protocol.WSMsgCapabilitiesUpdate,
+		Payload: capsOffRaw,
+	})
+	if err := conn.Write(context.Background(), websocket.MessageText, updOffEnv); err != nil {
+		t.Fatalf("send capsOff: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	resp2, raw2 := doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, map[string]string{
+		protocol.HeaderFairyClientInstanceID: "dev-pm6",
+	}, protocol.SendMessageRequest{Content: "再写一次剪贴板"})
+	if resp2.StatusCode != http.StatusCreated {
+		t.Fatalf("turn 2 status=%d body=%s", resp2.StatusCode, string(raw2))
+	}
+	send2 := decodeEnvelope[protocol.SendMessageResponse](t, raw2).Data
+	events2 := <-openLiveSSE(t, env.server.URL, token, send2.RunID)
+	for _, ev := range events2 {
+		if ev.Event == protocol.SSEEventApprovalRequired {
+			t.Fatalf("P1-2A violation: disabled clipboard_write must NOT create approval card")
+		}
+	}
+
+	// --- Part 3: P1-2B (Toggle disabled AFTER approval card created, BEFORE clicking Approve) ---
+	capsOn := fullClientCaps(protocol.ClientPermissionTiered)
+	capsOnRaw, _ := json.Marshal(capsOn)
+	updOnEnv, _ := json.Marshal(protocol.WSClientEnvelope{
+		Type:    protocol.WSMsgCapabilitiesUpdate,
+		Payload: capsOnRaw,
+	})
+	if err := conn.Write(context.Background(), websocket.MessageText, updOnEnv); err != nil {
+		t.Fatalf("send capsOn: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	resp3, raw3 := doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, map[string]string{
+		protocol.HeaderFairyClientInstanceID: "dev-pm6",
+	}, protocol.SendMessageRequest{Content: "准备写入剪贴板"})
+	if resp3.StatusCode != http.StatusCreated {
+		t.Fatalf("turn 3 status=%d body=%s", resp3.StatusCode, string(raw3))
+	}
+	send3 := decodeEnvelope[protocol.SendMessageResponse](t, raw3).Data
+	events3 := <-openLiveSSE(t, env.server.URL, token, send3.RunID)
+	var thirdApprovalID string
+	for _, ev := range events3 {
+		if ev.Event == protocol.SSEEventApprovalRequired {
+			b, _ := json.Marshal(ev.Data)
+			var p protocol.SSEApprovalRequiredPayload
+			_ = json.Unmarshal(b, &p)
+			thirdApprovalID = p.Approval.ID
+		}
+	}
+	if thirdApprovalID == "" {
+		t.Fatalf("expected turn 3 to create pending approval card")
+	}
+
+	// Now disable clipboard_write BEFORE clicking Approve!
+	if err := conn.Write(context.Background(), websocket.MessageText, updOffEnv); err != nil {
+		t.Fatalf("send capsOff before approve: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	appr3Resp, appr3Raw := env.doJSON(t, http.MethodPost, "/v1/approvals/"+thirdApprovalID+"/approve", token, nil)
+	if appr3Resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve turn 3 status=%d body=%s", appr3Resp.StatusCode, string(appr3Raw))
+	}
+	dec3 := decodeEnvelope[protocol.ApprovalDecisionResponse](t, appr3Raw).Data
+	if dec3.Approval.Status != protocol.ToolApprovalFailed || !strings.Contains(dec3.Approval.ErrorMessage, "已关闭") {
+		t.Fatalf("P1-2B violation: expected failed approval with disabled message, got %+v", dec3.Approval)
+	}
+	if dec3.RunID != "" {
+		<-openLiveSSE(t, env.server.URL, token, dec3.RunID)
+	}
+	if disallowedSeen.Load() != 0 {
+		t.Fatalf("P1-2 violation: expected ZERO WS tool_invoke frames for disabled clipboard_write, got %d", disallowedSeen.Load())
+	}
+}
