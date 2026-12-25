@@ -36,14 +36,60 @@ type LookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Ad
 type Options struct {
 	AllowPrivate          bool
 	AllowInsecureHTTP     bool
-	DisableProxy          bool
-	Timeout               time.Duration
-	DialTimeout           time.Duration
-	TLSHandshakeTimeout   time.Duration
-	ResponseHeaderTimeout time.Duration
-	Resolver              LookupNetIPFunc
-	ProxyFunc             func(*http.Request) (*url.URL, error)
-	TLSClientConfig       *tls.Config
+	// AllowFakeIPBenchmarkNet (OPS-3) allows DNS-resolved 198.18.0.0/15 Fake-IP gateway addresses
+	// while STILL strictly rejecting literal 198.18.x.x hostnames and all RFC1918/loopback/CGNAT/metadata IPs.
+	AllowFakeIPBenchmarkNet bool
+	DisableProxy            bool
+	Timeout                 time.Duration
+	DialTimeout             time.Duration
+	TLSHandshakeTimeout     time.Duration
+	ResponseHeaderTimeout   time.Duration
+	Resolver                LookupNetIPFunc
+	ProxyFunc               func(*http.Request) (*url.URL, error)
+	TLSClientConfig         *tls.Config
+}
+
+// RedirectSafeOptions configures NewRedirectSafeHTTPClient (used by web_fetch).
+type RedirectSafeOptions struct {
+	Options
+	MaxRedirects int // defaults to 5
+}
+
+var fakeIPBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
+var cloudMetadataPrefixes = mustParsePrefixes(
+	"169.254.0.0/16",
+	"fe80::/10",
+	"fd00:ec2::254/128",
+)
+
+// IsCloudMetadataIP reports whether ip targets a cloud instance metadata or link-local endpoint
+// (IPv4 link-local 169.254.0.0/16, IPv6 link-local fe80::/10, or AWS IPv6 IMDS fd00:ec2::254),
+// which MUST remain blocked even when AllowPrivate is enabled (e.g. admin-configured SearXNG).
+func IsCloudMetadataIP(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	ip = ip.WithZone("").Unmap()
+	for _, p := range cloudMetadataPrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateCloudMetadataHost(host string) error {
+	lower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if lower == "metadata.google.internal" {
+		return fmt.Errorf("%w: cloud metadata host %q is blocked", ErrSSRFBlocked, host)
+	}
+	if ip, err := netip.ParseAddr(lower); err == nil {
+		if IsCloudMetadataIP(ip) {
+			return fmt.Errorf("%w: cloud metadata ip %s is blocked", ErrSSRFBlocked, ip.Unmap().String())
+		}
+	}
+	return nil
 }
 
 var blockedPrefixes = mustParsePrefixes(
@@ -142,6 +188,9 @@ func ValidateURL(rawURL string, opts Options) (*url.URL, error) {
 		return nil, err
 	}
 
+	if err := validateCloudMetadataHost(host); err != nil {
+		return nil, err
+	}
 	if !opts.AllowPrivate {
 		if err := validatePublicHost(host); err != nil {
 			return nil, err
@@ -260,10 +309,16 @@ func ResolveAndCheckHost(ctx context.Context, host string, opts Options) ([]neti
 			return nil, fmt.Errorf("%w: zoned ip %s is blocked", ErrSSRFBlocked, ip.String())
 		}
 		unmapped := ip.Unmap()
+		if IsCloudMetadataIP(unmapped) {
+			return nil, fmt.Errorf("%w: cloud metadata ip %s is blocked", ErrSSRFBlocked, unmapped.String())
+		}
 		if !opts.AllowPrivate && IsBlockedIP(unmapped) {
 			return nil, fmt.Errorf("%w: ip %s is blocked", ErrSSRFBlocked, unmapped.String())
 		}
 		return []netip.Addr{unmapped}, nil
+	}
+	if err := validateCloudMetadataHost(host); err != nil {
+		return nil, err
 	}
 	if !opts.AllowPrivate {
 		if err := validatePublicHost(host); err != nil {
@@ -287,7 +342,14 @@ func ResolveAndCheckHost(ctx context.Context, host string, opts Options) ([]neti
 			return nil, fmt.Errorf("%w: host %q resolved to zoned ip %s", ErrSSRFBlocked, host, rawIP.String())
 		}
 		ip := rawIP.Unmap()
+		if IsCloudMetadataIP(ip) {
+			return nil, fmt.Errorf("%w: host %q resolved to cloud metadata ip %s", ErrSSRFBlocked, host, ip.String())
+		}
 		if !opts.AllowPrivate && IsBlockedIP(ip) {
+			if opts.AllowFakeIPBenchmarkNet && fakeIPBenchmarkPrefix.Contains(ip) {
+				verified = append(verified, ip)
+				continue
+			}
 			return nil, fmt.Errorf("%w: host %q resolved to blocked ip %s", ErrSSRFBlocked, host, ip.String())
 		}
 		verified = append(verified, ip)
@@ -377,6 +439,62 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 	}
 }
 
+// NewRedirectSafeHTTPClient constructs an SSRF-hardened *http.Client that follows up to
+// MaxRedirects (default 5) redirects while re-running ValidateURL + ResolveAndCheckHost on
+// every hop and stripping Authorization/Cookie/Proxy-Authorization headers on cross-origin hops.
+func NewRedirectSafeHTTPClient(opts RedirectSafeOptions) *http.Client {
+	maxRedirects := opts.MaxRedirects
+	if maxRedirects <= 0 {
+		maxRedirects = 5
+	}
+	client := NewSafeHTTPClient(opts.Options)
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > maxRedirects {
+			return fmt.Errorf("%w: exceeded max redirects (%d)", ErrRedirectDisallowed, maxRedirects)
+		}
+		if _, err := ValidateURL(req.URL.String(), opts.Options); err != nil {
+			return err
+		}
+		if !opts.AllowPrivate || !opts.DisableProxy {
+			if _, err := ResolveAndCheckHost(req.Context(), req.URL.Hostname(), opts.Options); err != nil {
+				return err
+			}
+		}
+		if len(via) > 0 && !sameOrigin(via[len(via)-1].URL, req.URL) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("Proxy-Authorization")
+		}
+		return nil
+	}
+	return client
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func (rt *safeRoundTripper) CloseIdleConnections() {
+	if rt != nil && rt.transport != nil {
+		rt.transport.CloseIdleConnections()
+	}
+}
+
 type safeRoundTripper struct {
 	opts      Options
 	proxyFn   func(*http.Request) (*url.URL, error)
@@ -406,6 +524,14 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 			return nil, err
 		}
 		if proxyURL != nil {
+			// When AllowPrivate=true and a proxy is used, DialContext dials the proxy rather than
+			// the target host directly; precheck the target host here so DNS-resolved cloud metadata
+			// endpoints (169.254.0.0/16, fe80::/10, fd00:ec2::254) can never be reached via proxy.
+			if rt.opts.AllowPrivate {
+				if _, err := ResolveAndCheckHost(req.Context(), req.URL.Hostname(), rt.opts); err != nil {
+					return nil, err
+				}
+			}
 			proxyHostPort := proxyURL.Host
 			if _, _, splitErr := net.SplitHostPort(proxyHostPort); splitErr != nil {
 				defaultPort := "80"

@@ -250,3 +250,75 @@ func TestEmbeddedMigration0009V23Schedules(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedMigration0010V24AToolsEngine(t *testing.T) {
+	raw, err := Files.ReadFile("0010_v24a_tools_engine.sql")
+	if err != nil {
+		t.Fatalf("read 0010_v24a_tools_engine.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0010_v24a_tools_engine.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS loaded_tools JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"ADD COLUMN IF NOT EXISTS tool_outputs_cleared_through BIGINT NOT NULL DEFAULT 0",
+		"ADD COLUMN IF NOT EXISTS tool_traces JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"ADD COLUMN IF NOT EXISTS citations JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"CREATE TABLE IF NOT EXISTS tool_overflow_blobs",
+		"PRIMARY KEY (user_id, ref_id)",
+		"idx_tool_overflow_user_lru",
+		"idx_tool_overflow_expires",
+		"ADD COLUMN IF NOT EXISTS decided_via TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS decided_by_message_id UUID NULL REFERENCES messages(id) ON DELETE SET NULL",
+		"ADD COLUMN IF NOT EXISTS cancel_reason TEXT NOT NULL DEFAULT ''",
+		"'superseded_by_verbal_edit'",
+		"'web_search_config'",
+		"'tool_search'",
+		"'overflow_gc'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0010_v24a_tools_engine.sql missing expected fragment: %s", needle)
+		}
+	}
+	if MigrationAdvisoryLockID == 0 {
+		t.Fatal("expected non-zero MigrationAdvisoryLockID for OPS-5 advisory lock")
+	}
+}
+
+func TestEmbeddedMigration0011V24BClientTools(t *testing.T) {
+	raw, err := Files.ReadFile("0011_v24b_client_tools.sql")
+	if err != nil {
+		t.Fatalf("read 0011_v24b_client_tools.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0011_v24b_client_tools.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS ui_blocks JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"ADD COLUMN IF NOT EXISTS todo_items JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"ADD COLUMN IF NOT EXISTS allow_client_tools BOOLEAN NOT NULL DEFAULT true",
+		"ADD COLUMN IF NOT EXISTS execution_target TEXT NOT NULL DEFAULT 'server'",
+		"ADD COLUMN IF NOT EXISTS client_instance_id TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS diff_preview TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS reveal_path TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS ui_meta JSONB NOT NULL DEFAULT '{}'::jsonb",
+		"tool_approvals_status_check",
+		"'stopped'",
+		"CREATE TABLE IF NOT EXISTS tool_questions",
+		"continuation_state_enc",
+		"'answered_by_message'",
+		"idx_tool_questions_user_bot_pending",
+		"messages_status_check",
+		"'awaiting_question'",
+		"sync_events_entity_type_check",
+		"'question'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0011_v24b_client_tools.sql missing expected fragment: %s", needle)
+		}
+	}
+}

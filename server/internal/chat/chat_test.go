@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/config"
 	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
@@ -727,5 +729,117 @@ func TestRetryMessage_ReturnsErrorWhenAttachmentLookupFails(t *testing.T) {
 	}
 	if afterCalls := len(fp.CapturedRequests()); afterCalls != beforeCalls {
 		t.Fatalf("expected RetryMessage NOT to launch LLM run when attachment lookup fails, before=%d after=%d", beforeCalls, afterCalls)
+	}
+}
+
+type interceptExecutingBus struct {
+	*realtime.MemoryBus
+	onExecuting func()
+	fired       atomic.Bool
+}
+
+func (b *interceptExecutingBus) Publish(ctx context.Context, channel string, payload []byte) error {
+	err := b.MemoryBus.Publish(ctx, channel, payload)
+	if b.onExecuting != nil && strings.Contains(string(payload), `"status":"executing"`) && b.fired.CompareAndSwap(false, true) {
+		b.onExecuting()
+	}
+	return err
+}
+
+type spyClientApprovedExec struct {
+	calls atomic.Int32
+}
+
+func (s *spyClientApprovedExec) ExecuteApprovedClientTool(
+	_ context.Context,
+	_ store.ToolApproval,
+	_ json.RawMessage,
+	_ func(protocol.WSToolProgressPayload),
+) (agent.ToolExecutionResult, error) {
+	s.calls.Add(1)
+	return agent.ToolExecutionResult{Content: "should not run"}, nil
+}
+
+func TestP2_3_StopToolApprovalDuringExecutingBroadcastSkipsWSDispatch(t *testing.T) {
+	fp := llm.NewFakeProvider()
+	st := store.NewMemoryStore()
+	memBus := realtime.NewMemoryBus()
+	bus := &interceptExecutingBus{MemoryBus: memBus}
+	cache := realtime.NewMemoryStateCache()
+	usageSvc := usage.NewService(st)
+	router := llm.NewRouter(st, usageSvc, nil)
+	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.SetEmbedder(llm.NewFakeEmbedder(16))
+	memSvc := memory.NewService(st, bus, router)
+	asm := chatctx.NewAssembler(st, memSvc, router)
+	svc := NewService(st, bus, cache, router, memSvc, usageSvc, asm)
+	secretKey := "0123456789abcdef0123456789abcdef"
+	svc.SetSecretKey(secretKey)
+	spyExec := &spyClientApprovedExec{}
+	svc.SetClientApprovedToolExecutor(spyExec)
+
+	ctx := context.Background()
+	bot, err := st.CreateBot(ctx, store.Bot{
+		ID:     "bot-stop-race",
+		UserID: "user-1",
+		Name:   "Fairy",
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	msg, err := st.CreateMessage(ctx, store.Message{
+		ID:     "msg-stop-race",
+		BotID:  bot.ID,
+		Role:   protocol.MessageRoleAssistant,
+		Status: protocol.MessageStatusAwaitingApproval,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	encArgs, err := config.EncryptSecret(secretKey, `{"command":"sleep 30"}`)
+	if err != nil {
+		t.Fatalf("EncryptSecret: %v", err)
+	}
+	now := time.Now().UTC()
+	appr, err := st.CreateToolApproval(ctx, store.ToolApproval{
+		ID:               "appr-stop-race",
+		UserID:           "user-1",
+		BotID:            bot.ID,
+		MessageID:        msg.ID,
+		ToolCallID:       "call-stop-race",
+		OperationID:      "op-stop-race",
+		SourceKey:        "client:local",
+		ToolName:         "shell_exec",
+		HumanTitle:       "执行本机命令",
+		RiskLevel:        protocol.ToolApprovalRiskDestructive,
+		ExecutionTarget:  "client",
+		ClientInstanceID: "inst-stop-race",
+		ArgumentsEnc:     encArgs,
+		Status:           protocol.ToolApprovalPending,
+		ExpiresAt:        now.Add(15 * time.Minute),
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	})
+	if err != nil {
+		t.Fatalf("CreateToolApproval: %v", err)
+	}
+
+	var stopErr error
+	bus.onExecuting = func() {
+		_, stopErr = svc.StopToolApproval(context.Background(), "user-1", appr.ID)
+	}
+
+	dec, err := svc.ApproveToolApprovalWithOptions(ctx, "user-1", "", appr.ID, ApproveOptions{})
+	if err != nil {
+		t.Fatalf("ApproveToolApprovalWithOptions: %v", err)
+	}
+	if stopErr != nil {
+		t.Fatalf("StopToolApproval during executing broadcast failed: %v", stopErr)
+	}
+	if dec.Approval.Status != protocol.ToolApprovalStopped {
+		t.Fatalf("P2-3: expected stopped terminal status, got %q", dec.Approval.Status)
+	}
+	if got := spyExec.calls.Load(); got != 0 {
+		t.Fatalf("P2-3: expected 0 ExecuteApprovedClientTool dispatches when stopped right after executing broadcast, got %d", got)
 	}
 }

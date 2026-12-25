@@ -21,6 +21,7 @@ import (
 )
 
 type clientTimezoneCtxKey struct{}
+type clientInstanceIDCtxKey struct{}
 
 // WithClientTimezone attaches the client's reported IANA timezone (from X-Fairy-Timezone) to ctx.
 func WithClientTimezone(ctx context.Context, tz string) context.Context {
@@ -37,6 +38,26 @@ func ClientTimezoneFromContext(ctx context.Context) string {
 		return ""
 	}
 	if v, ok := ctx.Value(clientTimezoneCtxKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// WithClientInstanceID attaches the caller's X-Fairy-Client-Instance-ID to ctx.
+func WithClientInstanceID(ctx context.Context, instanceID string) context.Context {
+	trimmed := strings.TrimSpace(instanceID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, clientInstanceIDCtxKey{}, trimmed)
+}
+
+// ClientInstanceIDFromContext extracts the caller's X-Fairy-Client-Instance-ID from ctx, or "" if unset.
+func ClientInstanceIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(clientInstanceIDCtxKey{}).(string); ok {
 		return strings.TrimSpace(v)
 	}
 	return ""
@@ -177,15 +198,28 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		}()
 	}
 
+	capabilityOverview := ""
+	if !s.legacyEagerTools && model.SupportsTools && s.registry != nil {
+		preCatalog := s.registry.BuildCatalog(ctx, agent.ExecutionContext{
+			UserID:      in.UserID,
+			BotID:       in.Bot.ID,
+			Model:       model,
+			IsScheduled: true,
+			Unattended:  true,
+		})
+		capabilityOverview = preCatalog.RenderCapabilityOverview()
+	}
+
 	asmOut, err := s.assembler.AssembleScheduled(ctx, chatctx.AssembleScheduledInput{
-		UserID:       in.UserID,
-		Bot:          in.Bot,
-		Model:        model,
-		Title:        in.Schedule.Title,
-		Instruction:  in.Schedule.Instruction,
-		Timezone:     in.Schedule.Timezone,
-		ScheduledFor: in.ScheduledFor,
-		Now:          s.now(),
+		UserID:             in.UserID,
+		Bot:                in.Bot,
+		Model:              model,
+		Title:              in.Schedule.Title,
+		Instruction:        in.Schedule.Instruction,
+		Timezone:           in.Schedule.Timezone,
+		ScheduledFor:       in.ScheduledFor,
+		CapabilityOverview: capabilityOverview,
+		Now:                s.now(),
 	})
 	if err != nil {
 		_ = s.store.DeleteMessage(bgCtx, in.UserID, in.Bot.ID, assistantMsg.ID)
@@ -203,14 +237,17 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(ctx, agent.TurnRequest{
 		ExecCtx: agent.ExecutionContext{
-			UserID:             in.UserID,
-			BotID:              in.Bot.ID,
-			RunID:              runID,
-			AssistantMessageID: assistantMsg.ID,
-			Model:              model,
-			IsScheduled:        true,
-			Unattended:         true,
-			ApprovalTTL:        defaultScheduledApprovalTTL,
+			UserID:              in.UserID,
+			BotID:               in.Bot.ID,
+			RunID:               runID,
+			SegmentID:           asmOut.SegmentID,
+			AssistantMessageID:  assistantMsg.ID,
+			Model:               model,
+			IsScheduled:         true,
+			Unattended:          true,
+			ApprovalTTL:         defaultScheduledApprovalTTL,
+			FreezeToolExpansion: true,
+			LegacyEagerTools:    s.legacyEagerTools,
 			Metadata: map[string]any{
 				"timezone":        in.Schedule.Timezone,
 				"unattended":      true,
@@ -218,9 +255,20 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 				"schedule_run_id": in.ScheduleRunID,
 			},
 		},
-		SystemPrefix: asmOut.SystemPrefix,
-		Messages:     asmOut.Messages,
-		MaxSteps:     agent.DefaultMaxSteps,
+		SystemPrefix:            asmOut.SystemPrefix,
+		Messages:                asmOut.Messages,
+		MaxSteps:                agent.DefaultMaxSteps,
+		FreezeToolExpansion:     true,
+		OverflowManager:         s.overflowMgr,
+		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
+		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
+		FoldToolOutputs:         s.makeToolOutputFolder(),
+		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
+			if asmOut.SegmentID != "" && clearedThrough > 0 {
+				wt := clearedThrough
+				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, in.UserID, asmOut.SegmentID, nil, &wt)
+			}
+		},
 	})
 
 	switch result.Status {
@@ -232,6 +280,10 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusCompleted
 		assistantMsg.MemoryEvents = result.MemoryEvents
+		assistantMsg.ToolTraces = result.ToolTraces
+		assistantMsg.Citations = result.Citations
+		assistantMsg.UIBlocks = result.UIBlocks
+		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = finNow
 
@@ -327,6 +379,8 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 	contBytes, err := json.Marshal(approvalContinuation{
 		Pending:      *pending,
 		MemoryEvents: result.MemoryEvents,
+		ToolTraces:   result.ToolTraces,
+		Citations:    result.Citations,
 	})
 	if err != nil {
 		_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
@@ -384,6 +438,10 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusAwaitingApproval
 		assistantMsg.MemoryEvents = result.MemoryEvents
+		assistantMsg.ToolTraces = result.ToolTraces
+		assistantMsg.Citations = result.Citations
+		assistantMsg.UIBlocks = result.UIBlocks
+		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = now
 		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)

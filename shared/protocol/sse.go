@@ -8,6 +8,7 @@ type SSEEventType string
 const (
 	// V1 core run streaming events
 	SSEEventRecallMeta  SSEEventType = "recall_meta"
+	SSEEventStatus      SSEEventType = "status"
 	SSEEventDelta       SSEEventType = "delta"
 	SSEEventMemoryEvent SSEEventType = "memory_event"
 	SSEEventUsage       SSEEventType = "usage"
@@ -20,6 +21,9 @@ const (
 	SSEEventToolProgress     SSEEventType = "tool_progress"
 	SSEEventToolEnd          SSEEventType = "tool_end"
 	SSEEventApprovalRequired SSEEventType = "approval_required"
+	SSEEventUIBlockAdded     SSEEventType = "ui_block_added"
+	SSEEventTodoUpdated      SSEEventType = "todo_updated"
+	SSEEventQuestionRequired SSEEventType = "question_required"
 )
 
 type SSEEnvelope struct {
@@ -33,6 +37,14 @@ type SSEEnvelope struct {
 type SSEDeltaPayload struct {
 	Text string `json:"text"`
 	Seq  int64  `json:"seq,omitempty"`
+}
+
+// SSEStatusPayload carries a transient natural-language status line for the Bot avatar Shimmer row (V2.4.1).
+// An empty Text ("") instructs the client to clear any active Shimmer status immediately.
+type SSEStatusPayload struct {
+	BotID     string `json:"bot_id"`
+	MessageID string `json:"message_id"`
+	Text      string `json:"text"`
 }
 
 type SSEUsagePayload struct {
@@ -70,24 +82,46 @@ type SSEToolStartPayload struct {
 	Provider      string         `json:"provider,omitempty"`
 	SourceKey     string         `json:"source_key,omitempty"`
 	DisplayStatus string         `json:"display_status,omitempty"`
+	RiskLevel     string         `json:"risk_level,omitempty"`
+	CapsuleMode   string         `json:"capsule_mode,omitempty"`
+	RunningLabel  string         `json:"running_label,omitempty"`
+	ActionLabel   string         `json:"action_label,omitempty"`
+	StepIndex     int            `json:"step_index,omitempty"`
 	Input         map[string]any `json:"input,omitempty"`
 }
 
 type SSEToolProgressPayload struct {
-	CallID   string `json:"call_id"`
-	ToolName string `json:"tool_name"`
-	Status   string `json:"status"`
-	Message  string `json:"message,omitempty"`
-	Percent  *int   `json:"percent,omitempty"`
+	CallID     string `json:"call_id"`
+	ApprovalID string `json:"approval_id,omitempty"`
+	ToolName   string `json:"tool_name"`
+	Status     string `json:"status"`
+	Message    string `json:"message,omitempty"`
+	OutputTail string `json:"output_tail,omitempty"`
+	ElapsedMs  int64  `json:"elapsed_ms,omitempty"`
+	Percent    *int   `json:"percent,omitempty"`
 }
 
 type SSEToolEndPayload struct {
-	CallID     string `json:"call_id"`
-	ToolName   string `json:"tool_name"`
-	Succeeded  bool   `json:"succeeded"`
-	Summary    string `json:"summary,omitempty"`
-	Output     any    `json:"output,omitempty"`
-	DurationMs int64  `json:"duration_ms,omitempty"`
+	CallID          string        `json:"call_id"`
+	ToolName        string        `json:"tool_name"`
+	SourceKey       string        `json:"source_key,omitempty"`
+	RiskLevel       string        `json:"risk_level,omitempty"`
+	CapsuleMode     string        `json:"capsule_mode,omitempty"`
+	RunningLabel    string        `json:"running_label,omitempty"`
+	ActionLabel     string        `json:"action_label,omitempty"`
+	StepIndex       int           `json:"step_index,omitempty"`
+	Succeeded       bool          `json:"succeeded"`
+	Summary         string        `json:"summary,omitempty"`
+	Output          any           `json:"output,omitempty"`
+	DurationMs      int64         `json:"duration_ms,omitempty"`
+	ExitCode        *int          `json:"exit_code,omitempty"`
+	LinesAdded      int           `json:"lines_added,omitempty"`
+	LinesRemoved    int           `json:"lines_removed,omitempty"`
+	DiffPreview     string        `json:"diff_preview,omitempty"`
+	OutputPreview   string        `json:"output_preview,omitempty"`
+	OutputTruncated bool          `json:"output_truncated,omitempty"`
+	RevealPath      string        `json:"reveal_path,omitempty"`
+	Citations       []CitationDTO `json:"citations,omitempty"`
 }
 
 type SSEApprovalRequiredPayload struct {
@@ -100,4 +134,22 @@ type SSEApprovalRequiredPayload struct {
 	ExpiresAt  *time.Time       `json:"expires_at,omitempty"`
 	MessageID  string           `json:"message_id,omitempty"`
 	Approval   *ToolApprovalDTO `json:"approval,omitempty"`
+}
+
+type SSEUIBlockAddedPayload struct {
+	MessageID string     `json:"message_id,omitempty"`
+	Block     UIBlockDTO `json:"block"`
+}
+
+type SSETodoUpdatedPayload struct {
+	MessageID string        `json:"message_id,omitempty"`
+	Items     []TodoItemDTO `json:"items"`
+}
+
+type SSEQuestionRequiredPayload struct {
+	QuestionID string           `json:"question_id"`
+	CallID     string           `json:"call_id"`
+	MessageID  string           `json:"message_id,omitempty"`
+	ExpiresAt  *time.Time       `json:"expires_at,omitempty"`
+	Question   *ToolQuestionDTO `json:"question,omitempty"`
 }

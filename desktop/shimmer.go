@@ -1,0 +1,186 @@
+package main
+
+import (
+	"strings"
+	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/shader"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+// statusShimmerKage sweeps a soft ~35% gaussian highlight band from left to right
+// across status text every ~1.72s (1.6-1.8s cycle), outputting premultiplied RGBA.
+const statusShimmerKage = `package main
+
+var Time float
+var Base vec4
+var Shine vec4
+
+func Fragment(dst vec4, pos vec2) vec4 {
+	w := max(rectSize().x, 1.0)
+	x := pos.x / w
+	s := fract(Time*0.58)*2.2 - 0.6
+	k := exp(-(x - s) * (x - s) * 14.0)
+	c := mix(Base, Shine, k)
+	return vec4(c.rgb*c.a, c.a)
+}
+`
+
+var (
+	statusShimmerShader = shader.MustCompile(statusShimmerKage)
+	shimmerUniformTime  = statusShimmerShader.Uniform("Time")
+	shimmerUniformBase  = statusShimmerShader.Uniform("Base")
+	shimmerUniformShine = statusShimmerShader.Uniform("Shine")
+
+	shimmerLightBase  = s.Hex("#9A9FA9")
+	shimmerLightShine = s.Hex("#3F434D")
+	shimmerDarkBase   = s.Hex("#6E7382")
+	shimmerDarkShine  = s.Hex("#E5E7EB")
+	shimmerMaskWhite  = s.Hex("#FFFFFF")
+
+	shimmerTextStyle = s.Of(
+		s.FontSize(13.5),
+		s.FontWeight(400),
+		s.SingleLine(true),
+	)
+)
+
+func shimmerPaletteColors(dark bool) (base, shine s.Color) {
+	if dark {
+		return shimmerDarkBase, shimmerDarkShine
+	}
+	return shimmerLightBase, shimmerLightShine
+}
+
+func botSyncedAvatarIcon(sh *ShellUI, botID, fallback string) string {
+	if sh != nil && sh.App != nil && sh.App.Bots != nil {
+		for _, b := range sh.App.Bots.Get() {
+			if b.ID == botID {
+				return protocol.NormalizeBotAvatarIcon(b.AvatarIcon)
+			}
+		}
+	}
+	return protocol.NormalizeBotAvatarIcon(fallback)
+}
+
+// renderBotShimmerStatusRow renders the V2.4.1 borderless Bot-avatar + Kage Shimmer status row
+// (28px height, 9px gap, 22x22 radius-6 theme-colored Bot badge with 13px white scene symbol,
+// plus 13.5px native MyGo Kage Shimmer status text with 30 FPS throttling, ReduceMotion fallback,
+// and automatic cleanup on unmount with zero background goroutines/timers).
+func renderBotShimmerStatusRow(sh *ShellUI, bot protocol.BotDTO, text string) {
+	txt := strings.TrimSpace(text)
+	if txt == "" {
+		return
+	}
+	botID := bot.ID
+	fallbackIcon := bot.AvatarIcon
+
+	vals := statusShimmerShader.NewValues()
+	var (
+		startTime    time.Time
+		hasStart     bool
+		cachedLayout *ui.TextLayout
+		cachedWidth  float32 = -1
+	)
+
+	ui.Row().
+		Label("助手实时状态").
+		Style(
+			s.Width(s.Fill),
+			s.Height(28),
+			s.Align(s.Center),
+			s.Gap(9),
+			s.Background(s.Transparent),
+			s.BorderWidth(0),
+			ui.Animate(&ui.Transition{Opacity: true, Animation: animHover150}),
+			s.Enter(s.Opacity(0)),
+			s.Exit(s.Opacity(0)),
+		).
+		Children(func() {
+			// Left: 22x22 rounded-square (radius 6px) solid Bot theme color + centered 13px white scene symbol
+			ui.Box().Style(
+				s.Size(22),
+				s.Radius(6),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.NoShrink(true),
+				s.Dynamic(func() s.Attr {
+					return s.Background(botBubbleColor(sh, botID))
+				}),
+			).Children(func() {
+				ui.Icon(func() *ui.SVG {
+					return botAvatarSVG(botSyncedAvatarIcon(sh, botID, fallbackIcon))
+				}).Style(
+					s.Size(13),
+					s.NoShrink(true),
+					s.Dynamic(func() s.Attr {
+						return s.TextColor(botBubbleTextColor(sh, botID))
+					}),
+				)
+			})
+
+			// Right: 13.5px native Kage shader Shimmer text (Label exposes text for a11y & Headless Tester.HasText)
+			ui.Box().
+				Label(txt).
+				Style(
+					s.Grow(1),
+					s.MinWidth(0),
+					s.Height(22),
+				).
+				Draw(func(p *ui.Painter, r ui.Rect) {
+					if r.W <= 0 || r.H <= 0 {
+						return
+					}
+					if cachedLayout == nil || cachedWidth != r.W {
+						cachedLayout = p.ShapeText(txt, shimmerTextStyle, r.W)
+						cachedWidth = r.W
+					}
+					if cachedLayout == nil {
+						return
+					}
+					y := r.Y + (r.H-cachedLayout.Height)/2
+					dark := p.Theme() != nil && p.Theme().Dark
+					baseCol, shineCol := shimmerPaletteColors(dark)
+
+					if p.ReduceMotion() {
+						p.Text(cachedLayout, r.X, y, baseCol)
+						return
+					}
+
+					now := p.Now()
+					if !hasStart {
+						startTime = now
+						hasStart = true
+					}
+					elapsed := float32(now.Sub(startTime).Seconds())
+					if elapsed < 0 {
+						elapsed = 0
+					}
+
+					vals.Float(shimmerUniformTime, elapsed).
+						Color(shimmerUniformBase, baseCol).
+						Color(shimmerUniformShine, shineCol)
+
+					boxW := cachedLayout.Width
+					if boxW < 1 {
+						boxW = 1
+					}
+					boxH := cachedLayout.Height
+					if boxH < 1 {
+						boxH = r.H
+					}
+					statusShimmerShader.Fill(
+						p,
+						ui.Rect{X: r.X, Y: y, W: boxW, H: boxH},
+						shader.Options{Values: vals},
+						func() {
+							p.Text(cachedLayout, r.X, y, shimmerMaskWhite)
+						},
+					)
+					p.AnimationFrameRate(30)
+				})
+		})
+}

@@ -415,19 +415,30 @@ func appendAttachmentPlaceholders(baseText string, atts []store.Attachment) stri
 }
 
 func estimateChatMessageTokens(m llm.ChatMessage) int {
-	if len(m.Parts) == 0 {
-		return store.EstimateTokens(m.Content)
-	}
 	total := 0
-	for _, p := range m.Parts {
-		switch p.Type {
-		case llm.ContentPartText:
-			total += store.EstimateTokens(p.Text)
-		case llm.ContentPartImage:
-			if len(p.Data) > 0 {
-				total += TokensPerImage
+	if len(m.Parts) == 0 {
+		total += store.EstimateTokens(m.Content)
+	} else {
+		for _, p := range m.Parts {
+			switch p.Type {
+			case llm.ContentPartText:
+				total += store.EstimateTokens(p.Text)
+			case llm.ContentPartImage:
+				if len(p.Data) > 0 {
+					total += TokensPerImage
+				}
 			}
 		}
+	}
+	for _, tc := range m.ToolCalls {
+		total += store.EstimateTokens(tc.Name)
+		if len(tc.Arguments) > 0 {
+			total += store.EstimateTokens(string(tc.Arguments))
+		}
+	}
+	if m.ToolResult != nil {
+		total += store.EstimateTokens(m.ToolResult.Name)
+		total += store.EstimateTokens(m.ToolResult.Content)
 	}
 	return total
 }

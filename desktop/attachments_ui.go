@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -58,6 +59,51 @@ func defaultSaveAttachmentFile(defaultName string) (string, error) {
 
 func defaultOpenLocalFile(path string) error {
 	return mygo.Shell.OpenPath(path)
+}
+
+func defaultRevealLocalPath(path string) error {
+	if err := mygo.Shell.RevealItem(path); err == nil {
+		return nil
+	}
+	// Never execute a regular file/binary on fallback: only open a real directory.
+	if st, err := os.Stat(path); err == nil && st.IsDir() {
+		return mygo.Shell.OpenPath(path)
+	}
+	parent := filepath.Dir(path)
+	if st, err := os.Stat(parent); err == nil && st.IsDir() {
+		return mygo.Shell.OpenPath(parent)
+	}
+	return errors.New("无法在文件管理器中定位该路径")
+}
+
+// RevealAuthorizedFile validates rawPath strictly against the user's authorized directories and
+// sensitive blocklist before revealing it in Finder (macOS) or Explorer/File Manager (Windows/Linux).
+// It never executes binaries/scripts; if RevealItem fails, fallback only opens a directory verified
+// to remain strictly inside the user's authorized directories.
+func (sh *ShellUI) RevealAuthorizedFile(rawPath string) error {
+	if sh == nil || sh.App == nil {
+		return errors.New("应用状态未初始化")
+	}
+	resolved, err := sh.App.ResolveAuthorizedPathForReveal(rawPath)
+	if err != nil {
+		return err
+	}
+	if sh.RevealLocalPath != nil {
+		return sh.RevealLocalPath(resolved)
+	}
+	if err := mygo.Shell.RevealItem(resolved); err == nil {
+		return nil
+	}
+	if st, sErr := os.Stat(resolved); sErr == nil && st.IsDir() {
+		return mygo.Shell.OpenPath(resolved)
+	}
+	parent := filepath.Dir(resolved)
+	if verifiedParent, pErr := sh.App.ResolveAuthorizedPathForReveal(parent); pErr == nil {
+		if st, sErr := os.Stat(verifiedParent); sErr == nil && st.IsDir() {
+			return mygo.Shell.OpenPath(verifiedParent)
+		}
+	}
+	return errors.New("无法在文件管理器中定位该文件")
 }
 
 func defaultReadClipboardFiles() ([]string, error) {

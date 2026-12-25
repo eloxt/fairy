@@ -14,6 +14,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/bot"
 	"github.com/eloxt/fairy/server/internal/chat"
+	"github.com/eloxt/fairy/server/internal/clienttools"
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/connector"
 	chatctx "github.com/eloxt/fairy/server/internal/context"
@@ -26,7 +27,9 @@ import (
 	"github.com/eloxt/fairy/server/internal/store"
 	syncsvc "github.com/eloxt/fairy/server/internal/sync"
 	"github.com/eloxt/fairy/server/internal/usage"
+	"github.com/eloxt/fairy/server/internal/webtools"
 	"github.com/eloxt/fairy/server/internal/worker"
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
 // Options allows injecting custom dependencies (such as FakeProvider/FakeEmbedder in tests).
@@ -38,6 +41,10 @@ type Options struct {
 	ConnectorEndpoints  connector.Endpoints
 	ConnectorOAuthHTTP  *http.Client
 	ConnectorMCPSafety  *connector.MCPSafetyOverride
+	WebSearchHTTPClient *http.Client
+	WebFetchHTTPClient  *http.Client
+	ClientToolsHubOpts  *clienttools.HubOptions
+	LegacyEagerTools    bool
 	Logger              *slog.Logger
 	ShutdownCtx         context.Context
 }
@@ -53,6 +60,8 @@ type App struct {
 	AttachmentStorage attachment.AttachmentStorage
 	AttachmentSvc     *attachment.Service
 	ConnectorSvc      *connector.Service
+	WebToolsSvc       *webtools.Service
+	ClientToolsHub    *clienttools.Hub
 	AuthSvc           *auth.Service
 	AdminSvc          *admin.Service
 	BotSvc            *bot.Service
@@ -126,6 +135,45 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		router = llm.NewRouter(st, usageSvc, nil)
 	}
 	router.SetSecretKey(cfg.JWTSecret)
+	router.SetStateCache(cache)
+
+	webToolsOpts := []webtools.ServiceOption{
+		webtools.WithSSRFAllowFakeIPBenchmarkNet(cfg.SSRFAllowFakeIPBenchmarkNet),
+		webtools.WithWebFetchUseProxy(cfg.WebFetchUseProxy),
+		webtools.WithFocusExtractor(func(fCtx context.Context, model store.Model, focus, pageText string) (string, error) {
+			if model.ID == "" {
+				return pageText, nil
+			}
+			ch, sErr := router.Stream(fCtx, llm.StreamRequest{
+				Model:           model,
+				SystemPrefix:    "You are a precise webpage content extractor. Extract only the facts, sections, and exact figures/links relevant to the user's focus question. Do not invent information.",
+				Messages:        []llm.ChatMessage{{Role: llm.RoleUser, Content: fmt.Sprintf("Focus: %s\n\nWebpage content:\n%s", focus, pageText)}},
+				MaxTokens:       2048,
+				DisableThinking: true,
+			})
+			if sErr != nil {
+				return "", sErr
+			}
+			var sb strings.Builder
+			for chunk := range ch {
+				if chunk.Err != nil {
+					return "", chunk.Err
+				}
+				sb.WriteString(chunk.Delta)
+			}
+			return strings.TrimSpace(sb.String()), nil
+		}),
+	}
+	if opts.WebSearchHTTPClient != nil {
+		webToolsOpts = append(webToolsOpts, webtools.WithSearchHTTPClient(opts.WebSearchHTTPClient))
+	}
+	if opts.WebFetchHTTPClient != nil {
+		webToolsOpts = append(webToolsOpts, webtools.WithFetchHTTPClient(opts.WebFetchHTTPClient))
+	}
+	webToolsSvc := webtools.NewService(st, cfg.JWTSecret, webToolsOpts...)
+	adminSvc.SetWebToolsService(webToolsSvc)
+	adminSvc.SetOnModelUpdated(router.InvalidateCacheCompat)
+
 	memSvc := memory.NewService(st, bus, router)
 	assembler := chatctx.NewAssembler(st, memSvc, router)
 	assembler.SetAttachmentStorage(attStorage)
@@ -140,11 +188,29 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	})
 	chatSvc := chat.NewService(st, bus, cache, router, memSvc, usageSvc, assembler)
 	chatSvc.SetSecretKey(cfg.JWTSecret)
+	chatSvc.SetLegacyEagerTools(opts.LegacyEagerTools)
+
+	var hubOpts clienttools.HubOptions
+	if opts.ClientToolsHubOpts != nil {
+		hubOpts = *opts.ClientToolsHubOpts
+	}
+	if hubOpts.ShutdownCtx == nil {
+		hubOpts.ShutdownCtx = opts.ShutdownCtx
+	}
+	clientToolsHub := clienttools.NewHub(authSvc, bus, cache, hubOpts)
+	uiToolProv := clienttools.NewUIToolProvider()
+	clientToolProv := clienttools.NewClientToolProvider(clientToolsHub, st)
+
 	schedulerSvc := scheduler.NewService(st, bus, chatSvc)
-	// Register fixed built-in schedule tools BEFORE external connectors to preserve Prompt Caching tool prefix order.
+	// Register cloud built-in web tools, then schedule tools, then V2.4-B UI & client tools, then external connectors to preserve deterministic prefix order.
+	chatSvc.RegisterToolProvider(webToolsSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(schedulerSvc.NewToolProvider())
+	chatSvc.RegisterToolProvider(uiToolProv)
+	chatSvc.RegisterToolProvider(clientToolProv)
 	chatSvc.RegisterToolProvider(connectorSvc.NewToolProvider())
 	chatSvc.SetApprovedToolExecutor(connectorSvc)
+	chatSvc.SetClientToolsHub(clientToolsHub)
+	chatSvc.SetClientApprovedToolExecutor(clientToolProv)
 	connectorSvc.SetOnApprovalCanceled(func(ctx context.Context, row store.ToolApproval) {
 		chatSvc.FinalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
 	})
@@ -160,6 +226,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	})
 	bgWorker.SetApprovalExpire(func(ctx context.Context, now time.Time) error {
 		_, err := chatSvc.ExpirePendingApprovals(ctx, now)
+		if err != nil {
+			return err
+		}
+		_, err = chatSvc.ExpirePendingQuestions(ctx, now)
 		return err
 	})
 	bgWorker.SetScheduleReclaim(func(ctx context.Context, now time.Time) error {
@@ -167,6 +237,20 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		return err
 	})
 	bgWorker.SetScheduler(schedulerSvc.Run)
+	adminSvc.SetOverflowStatsProvider(func(sCtx context.Context) (*protocol.ToolOverflowStatsDTO, error) {
+		stStats, sErr := st.GetToolOverflowStats(sCtx)
+		if sErr != nil {
+			return nil, sErr
+		}
+		lastAt, deleted, freed := bgWorker.OverflowGCStats()
+		return &protocol.ToolOverflowStatsDTO{
+			BlobCount:       stStats.BlobCount,
+			TotalBytes:      stStats.TotalBytes,
+			LastGCAt:        lastAt,
+			LastGCDeleted:   deleted,
+			LastGCFreedByte: freed,
+		}, nil
+	})
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -187,6 +271,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	chatHandler := chat.NewHandler(chatSvc, authSvc)
 	chatHandler.SetShutdownContext(opts.ShutdownCtx)
 	chatHandler.RegisterRoutes(mux)
+	clientToolsHub.RegisterRoutes(mux)
 
 	syncHandler := syncsvc.NewHandler(syncService, authSvc)
 	syncHandler.SetShutdownContext(opts.ShutdownCtx)
@@ -209,6 +294,8 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		AttachmentStorage: attStorage,
 		AttachmentSvc:     attSvc,
 		ConnectorSvc:      connectorSvc,
+		WebToolsSvc:       webToolsSvc,
+		ClientToolsHub:    clientToolsHub,
 		AuthSvc:           authSvc,
 		AdminSvc:          adminSvc,
 		BotSvc:            botSvc,

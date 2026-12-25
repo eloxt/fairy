@@ -14,6 +14,7 @@ import (
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/config"
+	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/realtime"
@@ -79,11 +80,32 @@ func sanitizeApprovalText(raw string, maxRunes int) string {
 }
 
 type approvalContinuation struct {
-	Pending       agent.PendingApproval     `json:"pending"`
-	RecallMeta    *protocol.RecallMetaDTO   `json:"recall_meta,omitempty"`
-	MemoryEvents  []protocol.MemoryEventDTO `json:"memory_events,omitempty"`
-	UserMessageID string                    `json:"user_message_id,omitempty"`
-	TopicSwitched bool                      `json:"topic_switched,omitempty"`
+	Pending          agent.PendingApproval     `json:"pending"`
+	RecallMeta       *protocol.RecallMetaDTO   `json:"recall_meta,omitempty"`
+	MemoryEvents     []protocol.MemoryEventDTO `json:"memory_events,omitempty"`
+	ToolTraces       []protocol.ToolTraceDTO   `json:"tool_traces,omitempty"`
+	Citations        []protocol.CitationDTO    `json:"citations,omitempty"`
+	UIBlocks         []protocol.UIBlockDTO     `json:"ui_blocks,omitempty"`
+	TodoItems        []protocol.TodoItemDTO    `json:"todo_items,omitempty"`
+	UserMessageID    string                    `json:"user_message_id,omitempty"`
+	TopicSwitched    bool                      `json:"topic_switched,omitempty"`
+	ClientInstanceID string                    `json:"client_instance_id,omitempty"`
+}
+
+// ApproveOptions configures audit metadata, PM-6 same-tool remember-for-turn scope, and resume control.
+type ApproveOptions struct {
+	RememberForTurnScope string
+	DecidedVia           string // "button" | "verbal"
+	DecidedByMessageID   string
+	SuppressResume       bool
+}
+
+// CancelOptions configures audit metadata and cancel_reason when canceling a pending approval card.
+type CancelOptions struct {
+	DecidedVia         string // "button" | "verbal"
+	DecidedByMessageID string
+	CancelReason       string // "user_canceled" | "superseded_by_verbal_edit"
+	SuppressResume     bool
 }
 
 func (s *Service) SetSecretKey(secretKey string) {
@@ -112,12 +134,13 @@ func (s *Service) finalizeAwaitingApproval(
 	topicSwitched bool,
 	source protocol.ToolApprovalSource,
 	ttl time.Duration,
+	clientInstanceID string,
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
 	pending := result.PendingApproval
 	if pending == nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, errors.New("missing pending approval snapshot"), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, errors.New("missing pending approval snapshot"), nil, releaseLock, publishEvent)
 		return
 	}
 	if source == "" {
@@ -137,24 +160,42 @@ func (s *Service) finalizeAwaitingApproval(
 	}
 	argsEnc, err := config.EncryptSecret(s.secretKey, argsPlain)
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("encrypt approval arguments: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("encrypt approval arguments: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 
+	effectiveInstanceID := strings.TrimSpace(pending.ClientInstanceID)
+	if effectiveInstanceID == "" {
+		effectiveInstanceID = strings.TrimSpace(clientInstanceID)
+	}
+	execTarget := strings.TrimSpace(pending.ExecutionTarget)
+	if execTarget == "" {
+		if strings.HasPrefix(pending.SourceKey, "client:") {
+			execTarget = "client"
+		} else {
+			execTarget = "server"
+		}
+	}
+
 	contBytes, err := json.Marshal(approvalContinuation{
-		Pending:       *pending,
-		RecallMeta:    recallMeta,
-		MemoryEvents:  allMemEvents,
-		UserMessageID: userMsgID,
-		TopicSwitched: topicSwitched,
+		Pending:          *pending,
+		RecallMeta:       recallMeta,
+		MemoryEvents:     allMemEvents,
+		ToolTraces:       result.ToolTraces,
+		Citations:        result.Citations,
+		UIBlocks:         result.UIBlocks,
+		TodoItems:        result.TodoItems,
+		UserMessageID:    userMsgID,
+		TopicSwitched:    topicSwitched,
+		ClientInstanceID: effectiveInstanceID,
 	})
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("marshal approval continuation: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("marshal approval continuation: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 	contEnc, err := config.EncryptSecret(s.secretKey, string(contBytes))
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, fmt.Errorf("encrypt approval continuation: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("encrypt approval continuation: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -186,11 +227,16 @@ func (s *Service) finalizeAwaitingApproval(
 			Source:               source,
 			SourceKey:            pending.SourceKey,
 			ServiceLabel:         pending.ServiceLabel,
+			ExecutionTarget:      execTarget,
+			ClientInstanceID:     effectiveInstanceID,
 			ToolCallID:           pending.ToolCall.ID,
 			ToolName:             pending.ToolCall.Name,
 			HumanTitle:           pending.HumanTitle,
 			HumanFields:          pending.HumanFields,
 			RiskLevel:            risk,
+			DiffPreview:          pending.DiffPreview,
+			RevealPath:           pending.RevealPath,
+			UIMeta:               pending.UIMeta,
 			ArgumentsEnc:         argsEnc,
 			ContinuationStateEnc: contEnc,
 			Status:               protocol.ToolApprovalPending,
@@ -206,6 +252,10 @@ func (s *Service) finalizeAwaitingApproval(
 		assistantMsg.Status = protocol.MessageStatusAwaitingApproval
 		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
+		assistantMsg.ToolTraces = result.ToolTraces
+		assistantMsg.Citations = result.Citations
+		assistantMsg.UIBlocks = result.UIBlocks
+		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = now
 		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)
@@ -249,7 +299,7 @@ func (s *Service) finalizeAwaitingApproval(
 		return txErr
 	})
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, err, nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, err, nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -307,14 +357,35 @@ func (s *Service) finalizeAwaitingApproval(
 // executes the external write without blocking on any active chat stream (PM rule a),
 // and resumes the assistant reply ONLY when the card belongs to the latest turn and the bot is idle (PM rule b).
 func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	return s.ApproveToolApprovalWithOptions(ctx, userID, sessionID, approvalID, ApproveOptions{
+		DecidedVia: "button",
+	})
+}
+
+// ApproveToolApprovalWithOptions extends ApproveToolApproval with V2.4-A audit metadata,
+// PM-6 same_tool remember-for-turn scope (strictly L2_WRITE only), and verbal-approval resume suppression.
+func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, sessionID, approvalID string, opts ApproveOptions) (protocol.ApprovalDecisionResponse, error) {
 	now := s.now()
 	var sessPtr *string
 	if strings.TrimSpace(sessionID) != "" {
 		v := strings.TrimSpace(sessionID)
 		sessPtr = &v
 	}
+	decidedVia := strings.TrimSpace(opts.DecidedVia)
+	if decidedVia == "" {
+		decidedVia = "button"
+	}
+	var decidedByMsgPtr *string
+	if strings.TrimSpace(opts.DecidedByMessageID) != "" {
+		v := strings.TrimSpace(opts.DecidedByMessageID)
+		decidedByMsgPtr = &v
+	}
 
-	claimedRow, claimed, err := s.store.ClaimToolApprovalForExecution(ctx, userID, approvalID, sessPtr, now)
+	claimedRow, claimed, err := s.store.ClaimToolApprovalForExecutionWithAudit(ctx, userID, approvalID, store.ToolApprovalDecisionAudit{
+		SessionID:          sessPtr,
+		DecidedVia:         decidedVia,
+		DecidedByMessageID: decidedByMsgPtr,
+	}, now)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.ApprovalDecisionResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "approval not found")
@@ -341,24 +412,104 @@ func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, ap
 		)
 	}
 
-	// Detach post-claim execution & persistence from the inbound HTTP request context so a client
-	// disconnect cannot interrupt external tool execution or leave the approval stuck in executing.
-	broadcastCtx, cancelBroadcast := context.WithTimeout(context.Background(), 10*time.Second)
-	s.broadcastApprovalUpdated(broadcastCtx, claimedRow)
-	cancelBroadcast()
-
-	// Decrypt raw arguments and execute external write WITHOUT acquiring or waiting on Bot single-flight lock (PM Rule a).
+	// Decrypt raw arguments BEFORE broadcasting executing so we can register the in-flight stop
+	// handle first and eliminate the race window where StopToolApproval fires right after
+	// executing is broadcast but before activeApprovals[id] is registered.
 	rawArgsPlain, decErr := config.DecryptSecret(s.secretKey, claimedRow.ArgumentsEnc)
 	var (
 		llmOutput     string
 		resultSummary string
 		execIsErr     bool
 		execErr       error
+		clientRes     *agent.ToolExecutionResult
+		execDurMs     int64
 	)
+	isClientApproval := claimedRow.ExecutionTarget == "client" || strings.HasPrefix(claimedRow.SourceKey, "client:")
+
+	var (
+		clientToolCtx context.Context
+		clientCancel  context.CancelFunc
+		inflight      *inFlightApproval
+	)
+	if decErr == nil && isClientApproval && s.clientApprovedExec != nil {
+		clientTimeout := computeApprovedClientToolTimeout(claimedRow.ToolName, rawArgsPlain)
+		clientToolCtx, clientCancel = context.WithTimeout(context.Background(), clientTimeout)
+		callID := strings.TrimSpace(claimedRow.ToolCallID)
+		if callID == "" {
+			callID = "appr_" + claimedRow.OperationID
+		}
+		inflight = &inFlightApproval{
+			cancel:           clientCancel,
+			userID:           userID,
+			clientInstanceID: claimedRow.ClientInstanceID,
+			callID:           callID,
+		}
+		s.activeApprovalsMu.Lock()
+		s.activeApprovals[claimedRow.ID] = inflight
+		s.activeApprovalsMu.Unlock()
+		defer func() {
+			s.activeApprovalsMu.Lock()
+			if s.activeApprovals[claimedRow.ID] == inflight {
+				delete(s.activeApprovals, claimedRow.ID)
+			}
+			s.activeApprovalsMu.Unlock()
+			clientCancel()
+		}()
+	}
+
+	// Detach post-claim execution & persistence from the inbound HTTP request context so a client
+	// disconnect cannot interrupt external tool execution or leave the approval stuck in executing.
+	broadcastCtx, cancelBroadcast := context.WithTimeout(context.Background(), 10*time.Second)
+	s.broadcastApprovalUpdated(broadcastCtx, claimedRow)
+	cancelBroadcast()
+
+	// Execute external or client write WITHOUT acquiring or waiting on Bot single-flight lock (PM Rule a).
+	execStart := time.Now()
 	if decErr != nil {
 		execIsErr = true
 		execErr = fmt.Errorf("failed to decrypt approval arguments: %w", decErr)
 		llmOutput = execErr.Error()
+	} else if isClientApproval {
+		if s.clientApprovedExec == nil {
+			execIsErr = true
+			execErr = errors.New("client tools executor is not configured")
+			llmOutput = execErr.Error()
+		} else if inflight != nil && (inflight.stopped.Load() || clientToolCtx.Err() != nil) {
+			// Stopped right after executing was broadcast; skip WS dispatch completely.
+			execIsErr = true
+			execErr = context.Canceled
+			llmOutput = "已手动停止命令执行。"
+			resultSummary = "已手动停止"
+		} else {
+			onProgress := func(p protocol.WSToolProgressPayload) {
+				if inflight.stopped.Load() {
+					return
+				}
+				s.publishApprovalProgress(claimedRow, p)
+			}
+			res, cErr := s.clientApprovedExec.ExecuteApprovedClientTool(
+				clientToolCtx,
+				claimedRow,
+				json.RawMessage(rawArgsPlain),
+				onProgress,
+			)
+
+			s.activeApprovalsMu.Lock()
+			if s.activeApprovals[claimedRow.ID] == inflight {
+				delete(s.activeApprovals, claimedRow.ID)
+			}
+			s.activeApprovalsMu.Unlock()
+			clientCancel()
+
+			clientRes = &res
+			llmOutput = res.Content
+			resultSummary = res.Summary
+			execIsErr = res.IsError
+			execErr = cErr
+			if res.DurationMs > 0 {
+				execDurMs = res.DurationMs
+			}
+		}
 	} else if s.approvedToolExec == nil {
 		execIsErr = true
 		execErr = errors.New("external connector executor is not configured")
@@ -375,6 +526,9 @@ func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, ap
 			claimedRow.OperationID,
 		)
 		cancel()
+	}
+	if execDurMs <= 0 {
+		execDurMs = time.Since(execStart).Milliseconds()
 	}
 
 	finalStatus := protocol.ToolApprovalSucceeded
@@ -403,15 +557,147 @@ func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, ap
 	postCtx, cancelPost := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelPost()
 
+	// V2.4-C: 30KB UTF-8 rune-safe 30/70 truncation + PG tool_overflow_blobs persistence
+	// for large approved tool outputs (e.g. shell_exec returning >30K runes).
+	if llmOutput != "" {
+		if _, wouldTrunc, _ := agent.TruncateToolOutput3070(llmOutput, agent.DefaultMaxToolOutputRunes, ""); wouldTrunc {
+			refID := ""
+			if s.overflowMgr != nil {
+				if rid, oErr := s.overflowMgr.StoreOverflow(postCtx, userID, claimedRow.BotID, claimedRow.ToolName, llmOutput); oErr == nil {
+					refID = rid
+				}
+			}
+			truncatedContent, _, _ := agent.TruncateToolOutput3070(llmOutput, agent.DefaultMaxToolOutputRunes, refID)
+			if clientRes != nil {
+				clientRes.OutputTruncated = true
+				if strings.TrimSpace(clientRes.OutputPreview) == "" {
+					preview, _, _ := agent.TruncateToolOutput3070(llmOutput, 2000, "")
+					clientRes.OutputPreview = preview
+				}
+			}
+			llmOutput = truncatedContent
+		}
+	}
+
+	if clientRes != nil {
+		uiMeta := make(map[string]any, len(claimedRow.UIMeta)+8)
+		for k, v := range claimedRow.UIMeta {
+			uiMeta[k] = v
+		}
+		if clientRes.LinesAdded > 0 {
+			uiMeta["lines_added"] = clientRes.LinesAdded
+		}
+		if clientRes.LinesRemoved > 0 {
+			uiMeta["lines_removed"] = clientRes.LinesRemoved
+		}
+		if clientRes.OutputPreview != "" {
+			uiMeta["output_preview"] = clientRes.OutputPreview
+		}
+		if clientRes.OutputTruncated {
+			uiMeta["output_truncated"] = true
+		}
+		if clientRes.ExitCode != nil {
+			uiMeta["exit_code"] = *clientRes.ExitCode
+		}
+		if execDurMs > 0 {
+			uiMeta["duration_ms"] = execDurMs
+		}
+		if clientRes.RevealPath != "" {
+			uiMeta["reveal_path"] = clientRes.RevealPath
+		}
+		if clientRes.DiffPreview != "" {
+			uiMeta["diff_preview"] = clientRes.DiffPreview
+		}
+		if updatedMeta, mErr := s.store.UpdateToolApprovalExecutionMeta(postCtx, userID, approvalID, clientRes.DiffPreview, clientRes.RevealPath, uiMeta, s.now()); mErr == nil {
+			claimedRow = updatedMeta
+		}
+	}
+
 	completedRow, err := s.store.CompleteToolApproval(postCtx, userID, approvalID, finalStatus, resultSummary, errMsg, s.now())
 	if err != nil {
+		// If POST /v1/approvals/{id}/stop already CAS-transitioned executing -> stopped, honor stopped cleanly.
+		if errors.Is(err, store.ErrNotFound) {
+			if currentRow, gErr := s.store.GetToolApprovalByID(postCtx, userID, approvalID); gErr == nil && currentRow.Status == protocol.ToolApprovalStopped {
+				if clientRes != nil && strings.TrimSpace(clientRes.OutputPreview) != "" {
+					s.broadcastApprovalUpdated(postCtx, currentRow)
+				}
+				return protocol.ApprovalDecisionResponse{
+					Approval: currentRow.ToDTO(),
+				}, nil
+			}
+		}
 		return protocol.ApprovalDecisionResponse{}, err
 	}
 	s.broadcastApprovalUpdated(postCtx, completedRow)
 
-	// PM Rule (b): resume follow-up reply ONLY when this card's assistant message is still the latest turn
-	// AND the bot single-flight lock is immediately available.
-	runID := s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false)
+	// Build single-line transparent receipt trace (capsule_mode="receipt") for completed client write/exec operations
+	// and persist it into messages.tool_traces (and forward into continuation so resume preserves it cleanly).
+	var receiptTrace *protocol.ToolTraceDTO
+	if clientRes != nil {
+		callID := strings.TrimSpace(completedRow.ToolCallID)
+		if callID == "" {
+			callID = "appr_" + completedRow.OperationID
+		}
+		riskStr := string(agent.RiskL2Write)
+		if completedRow.RiskLevel == protocol.ToolApprovalRiskDestructive || completedRow.ToolName == "shell_exec" {
+			riskStr = string(agent.RiskL3Exec)
+		}
+		actionLabel := strings.TrimSpace(clientRes.ActionLabel)
+		if actionLabel == "" {
+			actionLabel = completedRow.HumanTitle
+		}
+		revealPath := strings.TrimSpace(clientRes.RevealPath)
+		if revealPath == "" {
+			revealPath = strings.TrimSpace(completedRow.RevealPath)
+		}
+		diffPreview := clientRes.DiffPreview
+		if diffPreview == "" {
+			diffPreview = completedRow.DiffPreview
+		}
+		tr := protocol.ToolTraceDTO{
+			CallID:          callID,
+			ToolName:        completedRow.ToolName,
+			SourceKey:       completedRow.SourceKey,
+			RiskLevel:       riskStr,
+			CapsuleMode:     agent.CapsuleModeReceipt,
+			ActionLabel:     actionLabel,
+			Succeeded:       finalStatus == protocol.ToolApprovalSucceeded,
+			Summary:         resultSummary,
+			DurationMs:      execDurMs,
+			ExitCode:        clientRes.ExitCode,
+			LinesAdded:      clientRes.LinesAdded,
+			LinesRemoved:    clientRes.LinesRemoved,
+			DiffPreview:     diffPreview,
+			OutputPreview:   clientRes.OutputPreview,
+			OutputTruncated: clientRes.OutputTruncated,
+			RevealPath:      revealPath,
+		}
+		receiptTrace = &tr
+		s.appendMessageReceiptTrace(postCtx, userID, completedRow.BotID, completedRow.MessageID, tr)
+	}
+
+	// PM-6: remember_for_turn_scope="same_tool" is strictly limited to interactive L2_WRITE
+	// (non-destructive, non-scheduled, non-shell_exec) within this single resumed run chain.
+	// Red L3_EXEC / destructive, shell_exec, and scheduled/unattended cards ALWAYS ignore it.
+	allowedTurnToolID := ""
+	var rememberedApprovalIDs map[string]string
+	if opts.RememberForTurnScope == protocol.RememberForTurnScopeSameTool &&
+		completedRow.RiskLevel != protocol.ToolApprovalRiskDestructive &&
+		completedRow.Source != protocol.ToolApprovalSourceScheduled &&
+		completedRow.ToolName != "shell_exec" &&
+		finalStatus == protocol.ToolApprovalSucceeded {
+		allowedTurnToolID = completedRow.ToolName
+		rememberedApprovalIDs = map[string]string{
+			completedRow.ToolName: completedRow.ID,
+		}
+	}
+
+	var runID string
+	if !opts.SuppressResume {
+		// PM Rule (b): resume follow-up reply ONLY when this card's assistant message is still the latest turn
+		// AND the bot single-flight lock is immediately available.
+		runID = s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false, allowedTurnToolID, rememberedApprovalIDs, receiptTrace)
+	}
 
 	return protocol.ApprovalDecisionResponse{
 		Approval: completedRow.ToDTO(),
@@ -421,14 +707,40 @@ func (s *Service) ApproveToolApproval(ctx context.Context, userID, sessionID, ap
 
 // CancelToolApproval atomically transitions a pending approval card to canceled via DB CAS.
 func (s *Service) CancelToolApproval(ctx context.Context, userID, sessionID, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	return s.CancelToolApprovalWithOptions(ctx, userID, sessionID, approvalID, CancelOptions{
+		DecidedVia:   "button",
+		CancelReason: "user_canceled",
+	})
+}
+
+// CancelToolApprovalWithOptions extends CancelToolApproval with V2.4-A audit metadata and cancel_reason.
+func (s *Service) CancelToolApprovalWithOptions(ctx context.Context, userID, sessionID, approvalID string, opts CancelOptions) (protocol.ApprovalDecisionResponse, error) {
 	now := s.now()
 	var sessPtr *string
 	if strings.TrimSpace(sessionID) != "" {
 		v := strings.TrimSpace(sessionID)
 		sessPtr = &v
 	}
+	decidedVia := strings.TrimSpace(opts.DecidedVia)
+	if decidedVia == "" {
+		decidedVia = "button"
+	}
+	cancelReason := strings.TrimSpace(opts.CancelReason)
+	if cancelReason == "" {
+		cancelReason = "user_canceled"
+	}
+	var decidedByMsgPtr *string
+	if strings.TrimSpace(opts.DecidedByMessageID) != "" {
+		v := strings.TrimSpace(opts.DecidedByMessageID)
+		decidedByMsgPtr = &v
+	}
 
-	row, canceled, err := s.store.CancelToolApproval(ctx, userID, approvalID, sessPtr, now)
+	row, canceled, err := s.store.CancelToolApprovalWithAudit(ctx, userID, approvalID, store.ToolApprovalDecisionAudit{
+		SessionID:          sessPtr,
+		DecidedVia:         decidedVia,
+		DecidedByMessageID: decidedByMsgPtr,
+		CancelReason:       cancelReason,
+	}, now)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.ApprovalDecisionResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "approval not found")
@@ -457,13 +769,134 @@ func (s *Service) CancelToolApproval(ctx context.Context, userID, sessionID, app
 
 	s.broadcastApprovalUpdated(ctx, row)
 
-	cancelToolOutput := "User explicitly canceled this write operation. Do not execute or retry it unless the user asks again; briefly acknowledge the cancellation."
-	runID := s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true)
+	var runID string
+	if !opts.SuppressResume {
+		cancelToolOutput := "User explicitly canceled this write operation. Do not execute or retry it unless the user asks again; briefly acknowledge the cancellation."
+		runID = s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true, "", nil, nil)
+	}
 
 	return protocol.ApprovalDecisionResponse{
 		Approval: row.ToDTO(),
 		RunID:    runID,
 	}, nil
+}
+
+// StopToolApproval atomically transitions an executing approval card to stopped via DB CAS,
+// cancels the local in-flight execution context if hosted on this replica, dispatches WS tool_cancel
+// to the bound desktop client (locally or across replicas), and broadcasts approval_updated.
+func (s *Service) StopToolApproval(ctx context.Context, userID, approvalID string) (protocol.ApprovalDecisionResponse, error) {
+	now := s.now()
+	row, stopped, err := s.store.StopExecutingToolApproval(ctx, userID, approvalID, "已手动停止", "", now)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.ApprovalDecisionResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "approval not found")
+		}
+		return protocol.ApprovalDecisionResponse{}, err
+	}
+	if !stopped {
+		dto := row.ToDTO()
+		return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
+			http.StatusConflict,
+			protocol.ErrConflict,
+			fmt.Sprintf("该操作当前处于 %s 状态，无法停止", row.Status),
+			map[string]any{"approval": dto},
+		)
+	}
+
+	// Cancel local in-flight execution context if this replica is running it.
+	s.activeApprovalsMu.Lock()
+	inflight := s.activeApprovals[approvalID]
+	s.activeApprovalsMu.Unlock()
+	if inflight != nil {
+		inflight.stopped.Store(true)
+		if inflight.cancel != nil {
+			inflight.cancel()
+		}
+	}
+
+	// Dispatch WS tool_cancel signal locally or cross-replica.
+	if s.clientToolsHub != nil && strings.TrimSpace(row.ClientInstanceID) != "" {
+		callID := strings.TrimSpace(row.ToolCallID)
+		if callID == "" {
+			callID = "appr_" + row.OperationID
+		}
+		_ = s.clientToolsHub.CancelTool(ctx, userID, row.ClientInstanceID, callID, row.ID, "user_stopped")
+	}
+
+	s.broadcastApprovalUpdated(ctx, row)
+	s.finalizeAwaitingMessageIfNoPending(ctx, userID, row.BotID, row.MessageID)
+
+	return protocol.ApprovalDecisionResponse{
+		Approval: row.ToDTO(),
+	}, nil
+}
+
+func (s *Service) publishApprovalProgress(approval store.ToolApproval, p protocol.WSToolProgressPayload) {
+	status := strings.TrimSpace(p.Status)
+	if status == "" {
+		status = "running"
+	}
+	callID := strings.TrimSpace(p.CallID)
+	if callID == "" {
+		callID = strings.TrimSpace(approval.ToolCallID)
+	}
+	toolName := strings.TrimSpace(p.ToolName)
+	if toolName == "" {
+		toolName = approval.ToolName
+	}
+	// Always publish on the persistent user-level SSE stream (/v1/sync/events) so desktop
+	// receives live executing approval progress even after the original RunID stream has ended.
+	if s.bus != nil && strings.TrimSpace(approval.UserID) != "" {
+		_ = realtime.PublishUserEvent(context.Background(), s.bus, protocol.UserEventEnvelope{
+			Event:  protocol.UserEventApprovalProgress,
+			UserID: approval.UserID,
+			Data: protocol.ApprovalProgressEventData{
+				BotID:      approval.BotID,
+				MessageID:  approval.MessageID,
+				ApprovalID: approval.ID,
+				CallID:     callID,
+				ToolName:   toolName,
+				Status:     status,
+				Message:    p.Message,
+				OutputTail: p.OutputTail,
+				ElapsedMs:  p.ElapsedMs,
+				Percent:    p.Percent,
+			},
+		})
+	}
+
+	payload := protocol.SSEToolProgressPayload{
+		CallID:     callID,
+		ApprovalID: approval.ID,
+		ToolName:   toolName,
+		Status:     status,
+		Message:    p.Message,
+		OutputTail: p.OutputTail,
+		ElapsedMs:  p.ElapsedMs,
+		Percent:    p.Percent,
+	}
+	if approval.RunID == nil || strings.TrimSpace(*approval.RunID) == "" {
+		return
+	}
+	runID := strings.TrimSpace(*approval.RunID)
+	s.runsMu.RLock()
+	rs := s.runs[runID]
+	s.runsMu.RUnlock()
+	if rs != nil {
+		s.makeRunPublisher(context.Background(), rs)(protocol.SSEEventToolProgress, payload)
+		return
+	}
+	if s.bus != nil {
+		env := protocol.SSEEnvelope{
+			Event:     protocol.SSEEventToolProgress,
+			RunID:     runID,
+			Timestamp: time.Now().UTC(),
+			Data:      payload,
+		}
+		if raw, err := json.Marshal(env); err == nil {
+			_ = s.bus.Publish(context.Background(), realtime.RunStreamChannel(runID), raw)
+		}
+	}
 }
 
 func (s *Service) ListBotApprovals(ctx context.Context, userID, botID string, statusFilter *protocol.ToolApprovalStatus) (protocol.ListBotApprovalsResponse, error) {
@@ -531,6 +964,9 @@ func (s *Service) maybeLaunchApprovalResume(
 	toolResultContent string,
 	toolIsError bool,
 	dropRemainingCalls bool,
+	allowedTurnToolID string,
+	rememberedApprovalIDs map[string]string,
+	receiptTrace *protocol.ToolTraceDTO,
 ) string {
 	bot, err := s.store.GetBotByID(ctx, approval.UserID, approval.BotID)
 	if err != nil {
@@ -560,6 +996,9 @@ func (s *Service) maybeLaunchApprovalResume(
 	if err := json.Unmarshal([]byte(contPlain), &cont); err != nil {
 		s.finalizeAwaitingMessageIfNoPending(ctx, approval.UserID, approval.BotID, approval.MessageID)
 		return ""
+	}
+	if receiptTrace != nil {
+		cont.ToolTraces = mergeReceiptTrace(cont.ToolTraces, *receiptTrace)
 	}
 
 	model, err := s.resolveBotModel(ctx, bot)
@@ -653,7 +1092,17 @@ func (s *Service) maybeLaunchApprovalResume(
 		}, completedRunRetainTTL)
 	}
 
-	go s.executeApprovalResumeRun(runCtx, rs, bot, model, assistantMsg, cont, resumedMsgs, remaining, approval.Source)
+	if !dropRemainingCalls {
+		// Restore Shimmer status immediately upon approval so SSE subscribers see it right away
+		// without adding latency before TurnExecutor.Execute starts.
+		s.makeRunPublisher(context.Background(), rs)(protocol.SSEEventStatus, protocol.SSEStatusPayload{
+			BotID:     bot.ID,
+			MessageID: assistantMsg.ID,
+			Text:      "正在执行…",
+		})
+	}
+
+	go s.executeApprovalResumeRun(runCtx, rs, bot, model, assistantMsg, cont, resumedMsgs, remaining, approval.Source, allowedTurnToolID, rememberedApprovalIDs)
 	return resumeRunID
 }
 
@@ -667,6 +1116,8 @@ func (s *Service) executeApprovalResumeRun(
 	resumedMsgs []llm.ChatMessage,
 	remainingCalls []llm.ToolCall,
 	source protocol.ToolApprovalSource,
+	allowedTurnToolID string,
+	rememberedApprovalIDs map[string]string,
 ) {
 	bgCtx := context.Background()
 	var releaseOnce sync.Once
@@ -746,25 +1197,73 @@ func (s *Service) executeApprovalResumeRun(
 		startStep = maxSteps
 	}
 
+	if source == protocol.ToolApprovalSourceScheduled || allowedTurnToolID == "shell_exec" {
+		allowedTurnToolID = ""
+		rememberedApprovalIDs = nil
+	}
+	segID := cont.Pending.SegmentID
+	if segID == "" && assistantMsg.TopicSegmentID != nil {
+		segID = *assistantMsg.TopicSegmentID
+	}
+
+	var resolvedInstanceID string
+	var clientOnline bool
+	var clientPlatform string
+	var clientCaps *protocol.ClientCapabilitiesDTO
+	if source != protocol.ToolApprovalSourceScheduled {
+		resolvedInstanceID, clientOnline, clientPlatform, clientCaps = s.resolveClientPresence(runCtx, bot, cont.ClientInstanceID)
+	}
+
 	var deferredErrPayload *protocol.SSEErrorPayload
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
 		ExecCtx: agent.ExecutionContext{
-			UserID:             bot.UserID,
-			BotID:              bot.ID,
-			RunID:              rs.runID,
-			UserMessageID:      cont.UserMessageID,
-			AssistantMessageID: assistantMsg.ID,
-			Model:              model,
-			IsScheduled:        source == protocol.ToolApprovalSourceScheduled,
-			Unattended:         source == protocol.ToolApprovalSourceScheduled,
+			UserID:              bot.UserID,
+			BotID:               bot.ID,
+			RunID:               rs.runID,
+			SegmentID:           segID,
+			UserMessageID:       cont.UserMessageID,
+			AssistantMessageID:  assistantMsg.ID,
+			Model:               model,
+			IsScheduled:         source == protocol.ToolApprovalSourceScheduled,
+			Unattended:          source == protocol.ToolApprovalSourceScheduled,
+			AllowClientTools:    source != protocol.ToolApprovalSourceScheduled && bot.AllowClientTools,
+			ClientInstanceID:    resolvedInstanceID,
+			ClientOnline:        clientOnline,
+			ClientPlatform:      clientPlatform,
+			ClientCapabilities:  clientCaps,
+			LoadedTools:         cont.Pending.LoadedTools,
+			FreezeToolExpansion:   true,
+			LegacyEagerTools:      s.legacyEagerTools,
+			AllowedTurnToolID:     allowedTurnToolID,
+			RememberedApprovalIDs: rememberedApprovalIDs,
 		},
-		SystemPrefix:     cont.Pending.SystemPrefix,
-		Messages:         resumedMsgs,
-		MaxSteps:         maxSteps,
-		StartStep:        startStep,
-		InitialContent:   cont.Pending.PrefixContent,
-		PendingToolCalls: remainingCalls,
+		SystemPrefix:            cont.Pending.SystemPrefix,
+		Messages:                resumedMsgs,
+		MaxSteps:                maxSteps,
+		StartStep:               startStep,
+		InitialContent:          cont.Pending.PrefixContent,
+		PendingToolCalls:        remainingCalls,
+		InitialLoadedTools:      cont.Pending.LoadedTools,
+		InitialUIBlocks:         cont.UIBlocks,
+		InitialTodoItems:        cont.TodoItems,
+		FreezeToolExpansion:     true,
+		OverflowManager:         s.overflowMgr,
+		ContextHardBudgetTokens: chatctx.ComputeHardContextBudget(model.ContextWindow),
+		InitialToolWatermark:    cont.Pending.ToolOutputsClearedThrough,
+		FoldToolOutputs:         s.makeToolOutputFolder(),
+		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
+			if segID != "" && clearedThrough > 0 {
+				wt := clearedThrough
+				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, segID, nil, &wt)
+			}
+		},
+		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
+			_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, blocks)
+		},
+		OnTodoItemsChanged: func(_ context.Context, items []protocol.TodoItemDTO) {
+			_, _ = s.store.SetMessageTodoItems(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, items)
+		},
 		OnEvent: func(evt agent.AgentEvent) {
 			if evt.Type == protocol.SSEEventError {
 				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
@@ -777,8 +1276,44 @@ func (s *Service) executeApprovalResumeRun(
 		},
 	})
 
+	if len(cont.ToolTraces) > 0 {
+		result.ToolTraces = mergeToolTraces(cont.ToolTraces, result.ToolTraces)
+	}
+	if len(cont.Citations) > 0 {
+		result.Citations = mergeCitations(cont.Citations, result.Citations)
+	}
 	allMemEvents := append(append([]protocol.MemoryEventDTO(nil), cont.MemoryEvents...), result.MemoryEvents...)
-	s.finishTurnResult(bgCtx, rs, bot, cont.UserMessageID, assistantMsg, result, runErr, cont.RecallMeta, allMemEvents, cont.TopicSwitched, source, deferredErrPayload, releaseLock, publishEvent)
+	s.finishTurnResult(bgCtx, rs, bot, cont.UserMessageID, assistantMsg, result, runErr, cont.RecallMeta, allMemEvents, cont.TopicSwitched, source, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
+}
+
+func mergeCitations(prev, next []protocol.CitationDTO) []protocol.CitationDTO {
+	if len(prev) == 0 {
+		return next
+	}
+	if len(next) == 0 {
+		return prev
+	}
+	seen := make(map[string]struct{}, len(prev)+len(next))
+	out := make([]protocol.CitationDTO, 0, len(prev)+len(next))
+	for _, c := range prev {
+		key := strings.TrimSpace(c.URL)
+		if key != "" {
+			seen[key] = struct{}{}
+		}
+		out = append(out, c)
+	}
+	for _, c := range next {
+		key := strings.TrimSpace(c.URL)
+		if key != "" {
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
+		c.Index = len(out) + 1
+		out = append(out, c)
+	}
+	return out
 }
 
 func (s *Service) broadcastApprovalUpdated(ctx context.Context, row store.ToolApproval) {
@@ -804,7 +1339,7 @@ func (s *Service) finalizeAwaitingMessageIfNoPending(ctx context.Context, userID
 	appMap, err := s.store.ListToolApprovalsByMessageIDs(ctx, userID, []string{messageID})
 	if err == nil {
 		for _, a := range appMap[messageID] {
-			if a.Status == protocol.ToolApprovalPending {
+			if a.Status == protocol.ToolApprovalPending || a.Status == protocol.ToolApprovalExecuting {
 				return
 			}
 		}
@@ -826,4 +1361,58 @@ func (s *Service) finalizeAwaitingMessageIfNoPending(ctx context.Context, userID
 			Message: dto,
 		},
 	})
+}
+
+func computeApprovedClientToolTimeout(toolName, rawArgsPlain string) time.Duration {
+	if toolName == "shell_exec" {
+		sec := 60
+		if rawArgsPlain != "" {
+			var args struct {
+				TimeoutSeconds int `json:"timeout_seconds"`
+			}
+			if json.Unmarshal([]byte(rawArgsPlain), &args) == nil && args.TimeoutSeconds > 0 {
+				sec = args.TimeoutSeconds
+			}
+		}
+		if sec > 300 {
+			sec = 300
+		}
+		return time.Duration(sec)*time.Second + 10*time.Second
+	}
+	return 65 * time.Second
+}
+
+func (s *Service) appendMessageReceiptTrace(ctx context.Context, userID, botID, messageID string, tr protocol.ToolTraceDTO) {
+	msg, err := s.store.GetMessageByID(ctx, userID, botID, messageID)
+	if err != nil {
+		return
+	}
+	msg.ToolTraces = mergeReceiptTrace(msg.ToolTraces, tr)
+	msg.UpdatedAt = s.now()
+	_, _ = s.store.UpdateMessage(ctx, msg)
+}
+
+func mergeReceiptTrace(existing []protocol.ToolTraceDTO, tr protocol.ToolTraceDTO) []protocol.ToolTraceDTO {
+	out := make([]protocol.ToolTraceDTO, 0, len(existing)+1)
+	replaced := false
+	for _, cur := range existing {
+		if tr.CallID != "" && cur.CallID == tr.CallID {
+			out = append(out, tr)
+			replaced = true
+			continue
+		}
+		out = append(out, cur)
+	}
+	if !replaced {
+		out = append(out, tr)
+	}
+	return out
+}
+
+func mergeToolTraces(prev, next []protocol.ToolTraceDTO) []protocol.ToolTraceDTO {
+	out := append([]protocol.ToolTraceDTO(nil), prev...)
+	for _, tr := range next {
+		out = mergeReceiptTrace(out, tr)
+	}
+	return out
 }

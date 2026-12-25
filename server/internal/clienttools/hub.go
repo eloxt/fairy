@@ -1,0 +1,1121 @@
+package clienttools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+
+	"github.com/eloxt/fairy/server/internal/auth"
+	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+const (
+	DefaultPingInterval      = 30 * time.Second
+	DefaultPingTimeout       = 10 * time.Second
+	DefaultHeartbeatInterval = 45 * time.Second
+	DefaultPresenceTTL       = 90 * time.Second
+	DefaultCallResultTTL     = 90 * time.Second // 60-120s finite TTL per OPS-2 / arch §5.4
+	DefaultProgressThrottle  = 250 * time.Millisecond
+	DefaultWSReadLimitBytes  = 4 << 20 // 4 MiB
+	DefaultOutboundQueueSize = 64
+)
+
+var (
+	ErrClientOffline      = errors.New("client_offline")
+	ErrClientDisconnected = errors.New("client_disconnected")
+	ErrClientBusy         = errors.New("client_outbound_queue_full")
+	ErrClientTimeout      = errors.New("client_tool_timeout")
+	ErrClientCanceled     = errors.New("client_tool_canceled")
+)
+
+var validInstanceIDRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// PresenceRecord is stored in Redis/Memory StateCache under fairy:client:presence:<userID>:<instanceID>
+// with a strictly finite TTL (DefaultPresenceTTL = 90s).
+type PresenceRecord struct {
+	NodeID       string                         `json:"node_id"`
+	ConnID       string                         `json:"conn_id"`
+	UserID       string                         `json:"user_id"`
+	InstanceID   string                         `json:"instance_id"`
+	ConnectedAt  time.Time                      `json:"connected_at"`
+	LastSeenAt   time.Time                      `json:"last_seen_at"`
+	Capabilities protocol.ClientCapabilitiesDTO `json:"capabilities"`
+}
+
+// HubOptions configures timing and lifecycle parameters for Hub (mostly for deterministic tests).
+type HubOptions struct {
+	NodeID            string
+	PingInterval      time.Duration
+	PingTimeout       time.Duration
+	HeartbeatInterval time.Duration
+	PresenceTTL       time.Duration
+	CallResultTTL     time.Duration
+	ProgressThrottle  time.Duration
+	ShutdownCtx       context.Context
+}
+
+type brokerCommand struct {
+	Kind   string                        `json:"kind"` // "invoke" | "cancel"
+	Invoke *protocol.WSToolInvokePayload `json:"invoke,omitempty"`
+	Cancel *protocol.WSToolCancelPayload `json:"cancel,omitempty"`
+}
+
+type brokerCallEvent struct {
+	Kind     string                          `json:"kind"` // "progress" | "result"
+	Progress *protocol.WSToolProgressPayload `json:"progress,omitempty"`
+	Result   *protocol.WSToolResultPayload   `json:"result,omitempty"`
+}
+
+type localWaiter struct {
+	ch               chan protocol.WSToolResultPayload
+	onProgress       func(protocol.WSToolProgressPayload)
+	lastProgressSent time.Time
+	mu               sync.Mutex
+}
+
+type clientConn struct {
+	id         string
+	userID     string
+	instanceID string
+	ws         *websocket.Conn
+	cancel     context.CancelFunc
+	sendCh     chan []byte
+	doneCh     chan struct{}
+	closeOnce  sync.Once
+
+	mu              sync.RWMutex
+	connectedAt     time.Time
+	lastSeenAt      time.Time
+	capabilities    protocol.ClientCapabilitiesDTO
+	remoteCalls     map[string]struct{} // callIDs dispatched via local or cross-replica RPC
+	presenceMu      sync.Mutex
+	lastPresenceRaw []byte
+}
+
+func (c *clientConn) enqueue(raw []byte) error {
+	select {
+	case <-c.doneCh:
+		return ErrClientDisconnected
+	default:
+	}
+	select {
+	case c.sendCh <- raw:
+		return nil
+	case <-c.doneCh:
+		return ErrClientDisconnected
+	default:
+		return ErrClientBusy
+	}
+}
+
+func (c *clientConn) snapshot(nodeID string) PresenceRecord {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	caps := c.capabilities
+	if len(caps.AuthorizedDirAliases) > 0 {
+		caps.AuthorizedDirAliases = append([]string(nil), caps.AuthorizedDirAliases...)
+	}
+	return PresenceRecord{
+		NodeID:       nodeID,
+		ConnID:       c.id,
+		UserID:       c.userID,
+		InstanceID:   c.instanceID,
+		ConnectedAt:  c.connectedAt,
+		LastSeenAt:   c.lastSeenAt,
+		Capabilities: caps,
+	}
+}
+
+// Hub manages persistent cloud-client WebSocket connections and cross-replica RPC routing.
+type Hub struct {
+	nodeID            string
+	authSvc           *auth.Service
+	bus               realtime.RealtimeBus
+	cache             realtime.StateCache
+	pingInterval      time.Duration
+	pingTimeout       time.Duration
+	heartbeatInterval time.Duration
+	presenceTTL       time.Duration
+	callResultTTL     time.Duration
+	progressThrottle  time.Duration
+
+	mu          sync.RWMutex
+	conns       map[string]*clientConn // key: userID + ":" + instanceID
+	waiters     map[string]*localWaiter
+	closed      bool
+	shutdownCtx context.Context
+	shutdownFn  context.CancelFunc
+}
+
+func NewHub(authSvc *auth.Service, bus realtime.RealtimeBus, cache realtime.StateCache, opts HubOptions) *Hub {
+	nodeID := strings.TrimSpace(opts.NodeID)
+	if nodeID == "" {
+		nodeID = "node_" + uuid.NewString()[:8]
+	}
+	pingInterval := opts.PingInterval
+	if pingInterval <= 0 {
+		pingInterval = DefaultPingInterval
+	}
+	pingTimeout := opts.PingTimeout
+	if pingTimeout <= 0 {
+		pingTimeout = DefaultPingTimeout
+	}
+	hbInterval := opts.HeartbeatInterval
+	if hbInterval <= 0 {
+		hbInterval = DefaultHeartbeatInterval
+	}
+	presenceTTL := opts.PresenceTTL
+	if presenceTTL <= 0 {
+		presenceTTL = DefaultPresenceTTL
+	}
+	callResultTTL := opts.CallResultTTL
+	if callResultTTL <= 0 {
+		callResultTTL = DefaultCallResultTTL
+	}
+	progressThrottle := opts.ProgressThrottle
+	if progressThrottle <= 0 {
+		progressThrottle = DefaultProgressThrottle
+	}
+
+	baseCtx := opts.ShutdownCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	sCtx, sCancel := context.WithCancel(baseCtx)
+	h := &Hub{
+		nodeID:            nodeID,
+		authSvc:           authSvc,
+		bus:               bus,
+		cache:             cache,
+		pingInterval:      pingInterval,
+		pingTimeout:       pingTimeout,
+		heartbeatInterval: hbInterval,
+		presenceTTL:       presenceTTL,
+		callResultTTL:     callResultTTL,
+		progressThrottle:  progressThrottle,
+		conns:             make(map[string]*clientConn),
+		waiters:           make(map[string]*localWaiter),
+		shutdownCtx:       sCtx,
+		shutdownFn:        sCancel,
+	}
+
+	if opts.ShutdownCtx != nil {
+		go func() {
+			<-opts.ShutdownCtx.Done()
+			h.Shutdown(context.Background())
+		}()
+	}
+	return h
+}
+
+func connMapKey(userID, instanceID string) string {
+	return userID + ":" + instanceID
+}
+
+// PresenceCacheKey returns the Redis/StateCache presence key for (userID, instanceID).
+func PresenceCacheKey(userID, instanceID string) string {
+	return fmt.Sprintf("fairy:client:presence:%s:%s", userID, instanceID)
+}
+
+// CallResultCacheKey returns the Redis/StateCache finite-TTL result key for callID.
+func CallResultCacheKey(callID string) string {
+	return fmt.Sprintf("fairy:client:call:%s:res", callID)
+}
+
+func scopedCallKey(userID, instanceID, callID string) string {
+	return userID + ":" + instanceID + ":" + callID
+}
+
+func scopedCallResultCacheKey(userID, instanceID, callID string) string {
+	return fmt.Sprintf("fairy:client:call:%s:%s:%s:res", userID, instanceID, callID)
+}
+
+func instanceCmdChannel(userID, instanceID string) string {
+	return fmt.Sprintf("fairy:client:%s:%s:cmd", userID, instanceID)
+}
+
+func callEventsChannel(userID, instanceID, callID string) string {
+	return fmt.Sprintf("fairy:client:call:%s:%s:%s:events", userID, instanceID, callID)
+}
+
+// RegisterRoutes mounts GET /v1/client-tools/ws on mux.
+func (h *Hub) RegisterRoutes(mux *http.ServeMux) {
+	// Wrap query-token rejection BEFORE Authenticate so query tokens are always refused explicitly.
+	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		for _, forbidden := range []string{"token", "access_token", "auth", "authorization", "jwt"} {
+			if strings.TrimSpace(q.Get(forbidden)) != "" {
+				httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "authentication token must be passed via Authorization header, never URL query parameters"))
+				return
+			}
+		}
+		h.authSvc.Authenticate(false, http.HandlerFunc(h.handleWS)).ServeHTTP(w, r)
+	})
+	mux.Handle("GET /v1/client-tools/ws", wsHandler)
+}
+
+// SanitizeCapabilities enforces the zero-privacy contract:
+//   - Never accepts or stores absolute paths, drive letters, or traversal segments.
+//   - Normalizes platform and permission mode.
+//   - Caps authorized_dir_aliases count and rune length.
+func SanitizeCapabilities(in protocol.ClientCapabilitiesDTO, instanceID string) protocol.ClientCapabilitiesDTO {
+	out := in
+	out.InstanceID = instanceID
+	out.PermissionMode = in.PermissionMode.Normalize()
+	out.AppVersion = truncateRunes(strings.TrimSpace(in.AppVersion), 32)
+	switch strings.ToLower(strings.TrimSpace(in.Platform)) {
+	case "macos", "darwin":
+		out.Platform = "macos"
+	case "windows", "win32":
+		out.Platform = "windows"
+	case "linux":
+		out.Platform = "linux"
+	default:
+		out.Platform = "unknown"
+	}
+	if out.AuthorizedDirCount < 0 {
+		out.AuthorizedDirCount = 0
+	}
+	if len(in.AuthorizedDirAliases) > 0 {
+		clean := make([]string, 0, min(len(in.AuthorizedDirAliases), 32))
+		seen := make(map[string]struct{}, 32)
+		for _, raw := range in.AuthorizedDirAliases {
+			alias := sanitizeDirAlias(raw)
+			if alias == "" {
+				continue
+			}
+			if _, dup := seen[alias]; dup {
+				continue
+			}
+			seen[alias] = struct{}{}
+			clean = append(clean, alias)
+			if len(clean) >= 32 {
+				break
+			}
+		}
+		out.AuthorizedDirAliases = clean
+	} else {
+		out.AuthorizedDirAliases = nil
+	}
+	return out
+}
+
+func sanitizeDirAlias(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Reject any path separators, drive prefixes, home-dir prefixes, or traversal tokens.
+	if strings.ContainsAny(s, `/\:`) || strings.Contains(s, "..") || strings.HasPrefix(s, "~") {
+		return ""
+	}
+	// Strip control characters.
+	var b strings.Builder
+	for _, r := range s {
+		if r < 32 || r == 127 {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return truncateRunes(strings.TrimSpace(b.String()), 64)
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok || strings.TrimSpace(p.UserID) == "" {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "unauthorized"))
+		return
+	}
+	instanceID := strings.TrimSpace(r.Header.Get(protocol.HeaderFairyClientInstanceID))
+	if !validInstanceIDRe.MatchString(instanceID) {
+		httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "missing or invalid X-Fairy-Client-Instance-ID header"))
+		return
+	}
+
+	h.mu.RLock()
+	closed := h.closed
+	h.mu.RUnlock()
+	if closed {
+		httpx.WriteError(w, httpx.NewError(http.StatusServiceUnavailable, protocol.ErrInternal, "server is shutting down"))
+		return
+	}
+
+	// P2-6: CSWSH defense — native desktop clients omit Origin; reject any cross-origin browser upgrade.
+	if rawOrigin := strings.TrimSpace(r.Header.Get("Origin")); rawOrigin != "" {
+		originURL, parseErr := url.Parse(rawOrigin)
+		scheme := ""
+		if originURL != nil {
+			scheme = strings.ToLower(strings.TrimSpace(originURL.Scheme))
+		}
+		if parseErr != nil || (scheme != "http" && scheme != "https") || !strings.EqualFold(originURL.Host, r.Host) {
+			httpx.WriteError(w, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "cross-origin websocket upgrade is not allowed"))
+			return
+		}
+	}
+
+	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true, // Origin explicitly verified above; header-authenticated native desktop WS
+	})
+	if err != nil {
+		return
+	}
+	wsConn.SetReadLimit(DefaultWSReadLimitBytes)
+
+	now := time.Now().UTC()
+	connCtx, connCancel := context.WithCancel(h.shutdownCtx)
+	cc := &clientConn{
+		id:          uuid.NewString(),
+		userID:      p.UserID,
+		instanceID:  instanceID,
+		ws:          wsConn,
+		cancel:      connCancel,
+		sendCh:      make(chan []byte, DefaultOutboundQueueSize),
+		doneCh:      make(chan struct{}),
+		connectedAt: now,
+		lastSeenAt:  now,
+		capabilities: SanitizeCapabilities(protocol.ClientCapabilitiesDTO{
+			InstanceID:           instanceID,
+			PermissionMode:       protocol.ClientPermissionTiered,
+			ConfirmHighRiskShell: true,
+		}, instanceID),
+		remoteCalls: make(map[string]struct{}),
+	}
+
+	h.registerConn(cc)
+	h.persistPresence(context.Background(), cc)
+
+	defer func() {
+		connCancel()
+		h.unregisterConn(cc)
+		go func() {
+			_ = wsConn.CloseNow()
+		}()
+	}()
+
+	// Subscribe to cross-replica command channel for this (userID, instanceID).
+	var (
+		cmdCh <-chan []byte
+		cmdSub realtime.Subscription
+	)
+	if h.bus != nil {
+		sub, subErr := h.bus.Subscribe(connCtx, instanceCmdChannel(p.UserID, instanceID))
+		if subErr == nil && sub != nil {
+			cmdSub = sub
+			cmdCh = sub.Messages()
+			defer cmdSub.Close()
+		}
+	}
+
+	var wg sync.WaitGroup
+
+	// Writer goroutine
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-cc.doneCh:
+				return
+			case msg := <-cc.sendCh:
+				wCtx, wCancel := context.WithTimeout(connCtx, 10*time.Second)
+				err := wsConn.Write(wCtx, websocket.MessageText, msg)
+				wCancel()
+				if err != nil {
+					connCancel()
+					return
+				}
+			}
+		}
+	}()
+
+	// 30s WebSocket Ping keepalive goroutine
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(h.pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-cc.doneCh:
+				return
+			case <-ticker.C:
+				pCtx, pCancel := context.WithTimeout(connCtx, h.pingTimeout)
+				err := wsConn.Ping(pCtx)
+				pCancel()
+				if err != nil {
+					connCancel()
+					return
+				}
+				cc.mu.Lock()
+				cc.lastSeenAt = time.Now().UTC()
+				cc.mu.Unlock()
+				h.persistPresence(connCtx, cc)
+			}
+		}
+	}()
+
+	// Cross-replica command consumer goroutine
+	if cmdCh != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-connCtx.Done():
+					return
+				case <-cc.doneCh:
+					return
+				case raw, ok := <-cmdCh:
+					if !ok {
+						return
+					}
+					h.handleBrokerCommand(connCtx, cc, raw)
+				}
+			}
+		}()
+	}
+
+	// Read loop (blocking on handler goroutine)
+	for {
+		msgType, data, readErr := wsConn.Read(connCtx)
+		if readErr != nil {
+			break
+		}
+		if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
+			continue
+		}
+		h.handleClientFrame(connCtx, cc, data)
+	}
+
+	connCancel()
+	cc.closeOnce.Do(func() { close(cc.doneCh) })
+	wg.Wait()
+}
+
+const defaultAsyncCloseTimeout = 500 * time.Millisecond
+
+func closeWSBounded(cc *clientConn, code websocket.StatusCode, reason string, timeout time.Duration) {
+	if cc == nil || cc.ws == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = defaultAsyncCloseTimeout
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cc.ws.Close(code, reason)
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		if cc.cancel != nil {
+			cc.cancel()
+		}
+		go func() {
+			_ = cc.ws.CloseNow()
+		}()
+	}
+}
+
+func (h *Hub) registerConn(cc *clientConn) {
+	key := connMapKey(cc.userID, cc.instanceID)
+	h.mu.Lock()
+	prev := h.conns[key]
+	h.conns[key] = cc
+	h.mu.Unlock()
+	if prev != nil && prev.id != cc.id {
+		prev.closeOnce.Do(func() { close(prev.doneCh) })
+		// P2-7: close replaced connection asynchronously with short timeout so half-open TCP
+		// sockets never cause 5s head-of-line blocking for the new connection's hello_ack.
+		go closeWSBounded(prev, websocket.StatusNormalClosure, "replaced by newer connection", defaultAsyncCloseTimeout)
+	}
+}
+
+func (h *Hub) unregisterConn(cc *clientConn) {
+	key := connMapKey(cc.userID, cc.instanceID)
+	cc.closeOnce.Do(func() { close(cc.doneCh) })
+
+	var isCurrent bool
+	h.mu.Lock()
+	if cur, ok := h.conns[key]; ok && cur.id == cc.id {
+		delete(h.conns, key)
+		isCurrent = true
+	}
+	// Collect any active remote calls on this connection to fail immediately.
+	cc.mu.Lock()
+	remoteCallIDs := make([]string, 0, len(cc.remoteCalls))
+	for callID := range cc.remoteCalls {
+		remoteCallIDs = append(remoteCallIDs, callID)
+	}
+	cc.remoteCalls = make(map[string]struct{})
+	cc.mu.Unlock()
+	h.mu.Unlock()
+
+	if isCurrent && h.cache != nil {
+		// P2-1: Atomic CompareAndDeleteKV ensures a delayed disconnect on Replica A never
+		// deletes a newer reconnect's PresenceRecord written by Replica B.
+		cc.presenceMu.Lock()
+		expectedRaw := append([]byte(nil), cc.lastPresenceRaw...)
+		cc.presenceMu.Unlock()
+		if len(expectedRaw) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = h.cache.CompareAndDeleteKV(ctx, PresenceCacheKey(cc.userID, cc.instanceID), expectedRaw)
+			cancel()
+		}
+	}
+
+	// Millisecond convergence: fail every in-flight call on this disconnected client immediately.
+	for _, callID := range remoteCallIDs {
+		h.deliverToolResult(context.Background(), cc.userID, cc.instanceID, protocol.WSToolResultPayload{
+			CallID:       callID,
+			OK:           false,
+			ErrorCode:    "client_disconnected",
+			ErrorMessage: "桌面客户端连接已断开，工具执行已中断。",
+		})
+	}
+}
+
+func (h *Hub) persistPresence(ctx context.Context, cc *clientConn) {
+	if h.cache == nil {
+		return
+	}
+	cc.presenceMu.Lock()
+	defer cc.presenceMu.Unlock()
+	snap := cc.snapshot(h.nodeID)
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	wCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := h.cache.SetKV(wCtx, PresenceCacheKey(cc.userID, cc.instanceID), raw, h.presenceTTL); err == nil {
+		cc.lastPresenceRaw = raw
+	}
+}
+
+func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte) {
+	var env protocol.WSClientEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	cc.mu.Lock()
+	cc.lastSeenAt = now
+	cc.mu.Unlock()
+
+	switch env.Type {
+	case protocol.WSMsgHello:
+		var payload protocol.WSHelloPayload
+		if len(env.Payload) > 0 {
+			_ = json.Unmarshal(env.Payload, &payload)
+		}
+		caps := SanitizeCapabilities(payload.Capabilities, cc.instanceID)
+		cc.mu.Lock()
+		cc.capabilities = caps
+		cc.mu.Unlock()
+		h.persistPresence(ctx, cc)
+		_ = h.sendEnvelope(cc, protocol.WSMsgHelloAck, "", protocol.WSHelloAckPayload{
+			InstanceID:        cc.instanceID,
+			ServerTime:        now,
+			HeartbeatInterval: int(h.heartbeatInterval.Seconds()),
+			PresenceTTL:       int(h.presenceTTL.Seconds()),
+		})
+
+	case protocol.WSMsgCapabilitiesUpdate:
+		if len(env.Payload) > 0 {
+			// P2-5: Determine wrapper vs flat payload by inspecting top-level "capabilities" key
+			// so a flat object with all toggles turned off is never misread as an empty wrapper.
+			rawCaps := env.Payload
+			var top map[string]json.RawMessage
+			if json.Unmarshal(env.Payload, &top) == nil {
+				if inner, hasKey := top["capabilities"]; hasKey && len(inner) > 0 {
+					rawCaps = inner
+				}
+			}
+			var caps protocol.ClientCapabilitiesDTO
+			if err := json.Unmarshal(rawCaps, &caps); err == nil {
+				cc.mu.Lock()
+				cc.capabilities = SanitizeCapabilities(caps, cc.instanceID)
+				cc.mu.Unlock()
+				h.persistPresence(ctx, cc)
+			}
+		}
+
+	case protocol.WSMsgHeartbeat:
+		if len(env.Payload) > 0 {
+			var hb protocol.WSHeartbeatPayload
+			if json.Unmarshal(env.Payload, &hb) == nil && hb.Capabilities != nil {
+				cc.mu.Lock()
+				cc.capabilities = SanitizeCapabilities(*hb.Capabilities, cc.instanceID)
+				cc.mu.Unlock()
+			}
+		}
+		h.persistPresence(ctx, cc)
+		_ = h.sendEnvelope(cc, protocol.WSMsgHeartbeatAck, "", map[string]any{"server_time": now})
+
+	case protocol.WSMsgToolProgress:
+		var prog protocol.WSToolProgressPayload
+		if err := json.Unmarshal(env.Payload, &prog); err != nil {
+			return
+		}
+		if prog.CallID == "" {
+			prog.CallID = env.CallID
+		}
+		if prog.CallID == "" {
+			return
+		}
+		cc.mu.RLock()
+		_, owned := cc.remoteCalls[prog.CallID]
+		cc.mu.RUnlock()
+		if !owned {
+			return
+		}
+		h.deliverToolProgress(ctx, cc.userID, cc.instanceID, prog)
+
+	case protocol.WSMsgToolResult:
+		var res protocol.WSToolResultPayload
+		if err := json.Unmarshal(env.Payload, &res); err != nil {
+			return
+		}
+		if res.CallID == "" {
+			res.CallID = env.CallID
+		}
+		if res.CallID == "" {
+			return
+		}
+		cc.mu.Lock()
+		_, owned := cc.remoteCalls[res.CallID]
+		if owned {
+			delete(cc.remoteCalls, res.CallID)
+		}
+		cc.mu.Unlock()
+		if !owned {
+			return
+		}
+		h.deliverToolResult(ctx, cc.userID, cc.instanceID, res)
+	}
+}
+
+func (h *Hub) sendEnvelope(cc *clientConn, msgType protocol.WSMessageType, callID string, payload any) error {
+	now := time.Now().UTC()
+	var payloadRaw json.RawMessage
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		payloadRaw = b
+	}
+	raw, err := json.Marshal(protocol.WSClientEnvelope{
+		Type:      msgType,
+		CallID:    callID,
+		Timestamp: &now,
+		Payload:   payloadRaw,
+	})
+	if err != nil {
+		return err
+	}
+	return cc.enqueue(raw)
+}
+
+func (h *Hub) handleBrokerCommand(ctx context.Context, cc *clientConn, raw []byte) {
+	var cmd brokerCommand
+	if err := json.Unmarshal(raw, &cmd); err != nil {
+		return
+	}
+	switch cmd.Kind {
+	case "invoke":
+		if cmd.Invoke == nil || cmd.Invoke.CallID == "" {
+			return
+		}
+		cc.mu.Lock()
+		cc.remoteCalls[cmd.Invoke.CallID] = struct{}{}
+		cc.mu.Unlock()
+		if err := h.sendEnvelope(cc, protocol.WSMsgToolInvoke, cmd.Invoke.CallID, cmd.Invoke); err != nil {
+			cc.mu.Lock()
+			delete(cc.remoteCalls, cmd.Invoke.CallID)
+			cc.mu.Unlock()
+			h.deliverToolResult(ctx, cc.userID, cc.instanceID, protocol.WSToolResultPayload{
+				CallID:       cmd.Invoke.CallID,
+				ApprovalID:   cmd.Invoke.ApprovalID,
+				ToolName:     cmd.Invoke.ToolName,
+				OK:           false,
+				ErrorCode:    err.Error(),
+				ErrorMessage: "无法向桌面客户端派发工具调用。",
+			})
+		}
+	case "cancel":
+		if cmd.Cancel == nil || cmd.Cancel.CallID == "" {
+			return
+		}
+		cc.mu.Lock()
+		delete(cc.remoteCalls, cmd.Cancel.CallID)
+		cc.mu.Unlock()
+		_ = h.sendEnvelope(cc, protocol.WSMsgToolCancel, cmd.Cancel.CallID, cmd.Cancel)
+	}
+}
+
+func (h *Hub) deliverToolProgress(ctx context.Context, userID, instanceID string, prog protocol.WSToolProgressPayload) {
+	key := scopedCallKey(userID, instanceID, prog.CallID)
+	h.mu.RLock()
+	w := h.waiters[key]
+	h.mu.RUnlock()
+	if w != nil {
+		h.emitThrottledProgress(w, prog)
+		return
+	}
+	if h.bus != nil {
+		raw, err := json.Marshal(brokerCallEvent{Kind: "progress", Progress: &prog})
+		if err == nil {
+			_ = h.bus.Publish(ctx, callEventsChannel(userID, instanceID, prog.CallID), raw)
+		}
+	}
+}
+
+func (h *Hub) emitThrottledProgress(w *localWaiter, prog protocol.WSToolProgressPayload) {
+	if w == nil || w.onProgress == nil {
+		return
+	}
+	now := time.Now()
+	w.mu.Lock()
+	shouldSend := w.lastProgressSent.IsZero() || now.Sub(w.lastProgressSent) >= h.progressThrottle || prog.Status == "completed" || prog.Status == "failed" || prog.Status == "stopped"
+	if shouldSend {
+		w.lastProgressSent = now
+	}
+	w.mu.Unlock()
+	if shouldSend {
+		w.onProgress(prog)
+	}
+}
+
+func (h *Hub) deliverToolResult(ctx context.Context, userID, instanceID string, res protocol.WSToolResultPayload) {
+	// Store finite-TTL fallback result in Redis/Memory StateCache (OPS-2), strictly scoped to (userID, instanceID, callID).
+	if h.cache != nil && res.CallID != "" {
+		if raw, err := json.Marshal(res); err == nil {
+			cCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = h.cache.SetKV(cCtx, scopedCallResultCacheKey(userID, instanceID, res.CallID), raw, h.callResultTTL)
+			cancel()
+		}
+	}
+
+	key := scopedCallKey(userID, instanceID, res.CallID)
+	h.mu.RLock()
+	w := h.waiters[key]
+	h.mu.RUnlock()
+	if w != nil {
+		select {
+		case w.ch <- res:
+		default:
+		}
+		return
+	}
+
+	if h.bus != nil && res.CallID != "" {
+		if raw, err := json.Marshal(brokerCallEvent{Kind: "result", Result: &res}); err == nil {
+			_ = h.bus.Publish(ctx, callEventsChannel(userID, instanceID, res.CallID), raw)
+		}
+	}
+}
+
+// GetPresence returns the live presence record for the exact (userID, clientInstanceID).
+// Strictly scoped: never falls back to another device of the same user.
+func (h *Hub) GetPresence(ctx context.Context, userID, clientInstanceID string) (*PresenceRecord, error) {
+	userID = strings.TrimSpace(userID)
+	clientInstanceID = strings.TrimSpace(clientInstanceID)
+	if userID == "" || clientInstanceID == "" {
+		return nil, nil
+	}
+
+	h.mu.RLock()
+	cc := h.conns[connMapKey(userID, clientInstanceID)]
+	h.mu.RUnlock()
+	if cc != nil {
+		snap := cc.snapshot(h.nodeID)
+		return &snap, nil
+	}
+
+	if h.cache == nil {
+		return nil, nil
+	}
+	raw, found, err := h.cache.GetKV(ctx, PresenceCacheKey(userID, clientInstanceID))
+	if err != nil {
+		return nil, err
+	}
+	if !found || len(raw) == 0 {
+		return nil, nil
+	}
+	var rec PresenceRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return nil, nil
+	}
+	if rec.UserID != userID || rec.InstanceID != clientInstanceID {
+		return nil, nil
+	}
+	return &rec, nil
+}
+
+// InvokeTool sends a tool_invoke RPC to the target (userID, clientInstanceID) — either locally
+// or transparently across replicas via Pub/Sub — and waits for tool_result, disconnect, cancel, or timeout.
+func (h *Hub) InvokeTool(
+	ctx context.Context,
+	userID, clientInstanceID string,
+	req protocol.WSToolInvokePayload,
+	timeout time.Duration,
+	onProgress func(protocol.WSToolProgressPayload),
+) (protocol.WSToolResultPayload, error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(clientInstanceID) == "" {
+		return protocol.WSToolResultPayload{}, ErrClientOffline
+	}
+	if strings.TrimSpace(req.CallID) == "" {
+		req.CallID = "cli_" + uuid.NewString()
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	if req.TimeoutMs <= 0 {
+		req.TimeoutMs = int(timeout.Milliseconds())
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Check local fast path first.
+	h.mu.RLock()
+	localCC := h.conns[connMapKey(userID, clientInstanceID)]
+	h.mu.RUnlock()
+
+	if localCC != nil {
+		waitKey := scopedCallKey(userID, clientInstanceID, req.CallID)
+		w := &localWaiter{
+			ch:         make(chan protocol.WSToolResultPayload, 1),
+			onProgress: onProgress,
+		}
+		h.mu.Lock()
+		h.waiters[waitKey] = w
+		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			delete(h.waiters, waitKey)
+			h.mu.Unlock()
+		}()
+
+		localCC.mu.Lock()
+		localCC.remoteCalls[req.CallID] = struct{}{}
+		localCC.mu.Unlock()
+		defer func() {
+			localCC.mu.Lock()
+			delete(localCC.remoteCalls, req.CallID)
+			localCC.mu.Unlock()
+		}()
+
+		if err := h.sendEnvelope(localCC, protocol.WSMsgToolInvoke, req.CallID, req); err != nil {
+			return protocol.WSToolResultPayload{}, err
+		}
+
+		select {
+		case res := <-w.ch:
+			if !res.OK && res.ErrorCode == "client_disconnected" {
+				return res, ErrClientDisconnected
+			}
+			return res, nil
+		case <-localCC.doneCh:
+			return protocol.WSToolResultPayload{
+				CallID:       req.CallID,
+				OK:           false,
+				ErrorCode:    "client_disconnected",
+				ErrorMessage: "桌面客户端连接已断开，工具执行已中断。",
+			}, ErrClientDisconnected
+		case <-callCtx.Done():
+			_ = h.sendEnvelope(localCC, protocol.WSMsgToolCancel, req.CallID, protocol.WSToolCancelPayload{
+				CallID:     req.CallID,
+				ApprovalID: req.ApprovalID,
+				Reason:     cancelReasonFromCtx(ctx, callCtx),
+			})
+			if ctx.Err() != nil {
+				return protocol.WSToolResultPayload{}, ErrClientCanceled
+			}
+			return protocol.WSToolResultPayload{}, ErrClientTimeout
+		}
+	}
+
+	// Cross-replica routing via presence lookup + RealtimeBus Pub/Sub.
+	presence, err := h.GetPresence(callCtx, userID, clientInstanceID)
+	if err != nil {
+		return protocol.WSToolResultPayload{}, err
+	}
+	if presence == nil {
+		return protocol.WSToolResultPayload{}, ErrClientOffline
+	}
+	if h.bus == nil {
+		return protocol.WSToolResultPayload{}, ErrClientOffline
+	}
+
+	// Subscribe to result/progress channel BEFORE publishing command to prevent races.
+	evtSub, err := h.bus.Subscribe(callCtx, callEventsChannel(userID, clientInstanceID, req.CallID))
+	if err != nil {
+		return protocol.WSToolResultPayload{}, err
+	}
+	defer evtSub.Close()
+	evtCh := evtSub.Messages()
+
+	cmdRaw, err := json.Marshal(brokerCommand{
+		Kind:   "invoke",
+		Invoke: &req,
+	})
+	if err != nil {
+		return protocol.WSToolResultPayload{}, err
+	}
+	if err := h.bus.Publish(callCtx, instanceCmdChannel(userID, clientInstanceID), cmdRaw); err != nil {
+		return protocol.WSToolResultPayload{}, err
+	}
+
+	throttleWaiter := &localWaiter{onProgress: onProgress}
+	for {
+		select {
+		case raw, ok := <-evtCh:
+			if !ok {
+				return protocol.WSToolResultPayload{}, ErrClientDisconnected
+			}
+			var evt brokerCallEvent
+			if json.Unmarshal(raw, &evt) != nil {
+				continue
+			}
+			switch evt.Kind {
+			case "progress":
+				if evt.Progress != nil {
+					h.emitThrottledProgress(throttleWaiter, *evt.Progress)
+				}
+			case "result":
+				if evt.Result != nil {
+					if !evt.Result.OK && evt.Result.ErrorCode == "client_disconnected" {
+						return *evt.Result, ErrClientDisconnected
+					}
+					return *evt.Result, nil
+				}
+			}
+		case <-callCtx.Done():
+			_ = h.CancelTool(context.Background(), userID, clientInstanceID, req.CallID, req.ApprovalID, cancelReasonFromCtx(ctx, callCtx))
+			// Fallback check: maybe the result landed in StateCache just as timeout fired.
+			if h.cache != nil {
+				if cachedRaw, found, cErr := h.cache.GetKV(context.Background(), scopedCallResultCacheKey(userID, clientInstanceID, req.CallID)); cErr == nil && found {
+					var res protocol.WSToolResultPayload
+					if json.Unmarshal(cachedRaw, &res) == nil {
+						return res, nil
+					}
+				}
+			}
+			if ctx.Err() != nil {
+				return protocol.WSToolResultPayload{}, ErrClientCanceled
+			}
+			return protocol.WSToolResultPayload{}, ErrClientTimeout
+		}
+	}
+}
+
+func cancelReasonFromCtx(parentCtx, callCtx context.Context) string {
+	if parentCtx.Err() != nil {
+		return "user_stopped"
+	}
+	if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "canceled"
+}
+
+// CancelTool dispatches a tool_cancel signal to (userID, clientInstanceID) either locally
+// or via cross-replica Pub/Sub.
+func (h *Hub) CancelTool(ctx context.Context, userID, clientInstanceID, callID, approvalID, reason string) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(clientInstanceID) == "" || strings.TrimSpace(callID) == "" {
+		return nil
+	}
+	payload := protocol.WSToolCancelPayload{
+		CallID:     callID,
+		ApprovalID: approvalID,
+		Reason:     reason,
+	}
+
+	h.mu.RLock()
+	localCC := h.conns[connMapKey(userID, clientInstanceID)]
+	h.mu.RUnlock()
+	if localCC != nil {
+		return h.sendEnvelope(localCC, protocol.WSMsgToolCancel, callID, payload)
+	}
+	if h.bus == nil {
+		return nil
+	}
+	raw, err := json.Marshal(brokerCommand{
+		Kind:   "cancel",
+		Cancel: &payload,
+	})
+	if err != nil {
+		return err
+	}
+	return h.bus.Publish(ctx, instanceCmdChannel(userID, clientInstanceID), raw)
+}
+
+// Shutdown sends CloseGoingAway (1001) concurrently with a short bounded timeout to all active
+// WebSocket connections so desktop clients enter exponential backoff reconnect cleanly during
+// rolling upgrades without half-open sockets causing head-of-line blocking (P2-7).
+func (h *Hub) Shutdown(_ context.Context) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.closed = true
+	conns := make([]*clientConn, 0, len(h.conns))
+	for _, cc := range h.conns {
+		conns = append(conns, cc)
+	}
+	h.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, cc := range conns {
+		conn := cc
+		conn.closeOnce.Do(func() { close(conn.doneCh) })
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			closeWSBounded(conn, websocket.StatusGoingAway, "server shutting down", defaultAsyncCloseTimeout)
+		}()
+	}
+	wg.Wait()
+	h.shutdownFn()
+}
+
+// ActiveConnectionCount returns the number of active local WS connections (used in metrics & tests).
+func (h *Hub) ActiveConnectionCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return len(h.conns)
+}

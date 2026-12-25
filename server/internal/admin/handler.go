@@ -48,6 +48,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("PATCH /v1/admin/system-settings", adminOnly(h.handleUpdateSettings))
 	mux.Handle("GET /v1/admin/embedding-config", adminOnly(h.handleGetEmbeddingConfig))
 	mux.Handle("PUT /v1/admin/embedding-config", adminOnly(h.handleUpdateEmbeddingConfig))
+	mux.Handle("GET /v1/admin/settings/web-search", adminOnly(h.handleGetWebSearchConfig))
+	mux.Handle("PUT /v1/admin/settings/web-search", adminOnly(h.handleUpdateWebSearchConfig))
+	mux.Handle("POST /v1/admin/settings/web-search/test", adminOnly(h.handleTestWebSearch))
 
 	mux.Handle("GET /v1/admin/usage", adminOnly(h.handleGetUsage))
 }
@@ -233,6 +236,45 @@ func (h *Handler) handleUpdateEmbeddingConfig(w http.ResponseWriter, r *http.Req
 		return
 	}
 	resp, err := h.svc.UpdateEmbeddingConfig(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleGetWebSearchConfig(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.GetWebSearchConfig(r.Context())
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUpdateWebSearchConfig(w http.ResponseWriter, r *http.Request) {
+	var req protocol.UpdateWebSearchConfigRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpdateWebSearchConfig(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleTestWebSearch(w http.ResponseWriter, r *http.Request) {
+	var req protocol.TestWebSearchRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := httpx.DecodeJSON(r, &req); err != nil {
+			httpx.WriteError(w, err)
+			return
+		}
+	}
+	resp, err := h.svc.TestWebSearch(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

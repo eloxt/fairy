@@ -73,12 +73,22 @@ func cloneToolApproval(a ToolApproval) ToolApproval {
 		v := *a.DecidedBySessionID
 		a.DecidedBySessionID = &v
 	}
+	if a.DecidedByMessageID != nil {
+		v := *a.DecidedByMessageID
+		a.DecidedByMessageID = &v
+	}
 	if a.DecidedAt != nil {
 		t := *a.DecidedAt
 		a.DecidedAt = &t
 	}
 	if a.HumanFields != nil {
 		a.HumanFields = append([]protocol.ToolApprovalFieldDTO(nil), a.HumanFields...)
+	}
+	if a.UIMeta != nil {
+		a.UIMeta = cloneAnyMap(a.UIMeta)
+	}
+	if a.ExecutionTarget == "" {
+		a.ExecutionTarget = "server"
 	}
 	return a
 }
@@ -518,70 +528,19 @@ func (m *MemoryStore) ListToolApprovalsByBot(_ context.Context, userID, botID st
 	return out, nil
 }
 
-func (m *MemoryStore) ClaimToolApprovalForExecution(_ context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error) {
-	unlock := m.lock()
-	defer unlock()
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
-	a, ok := m.state.toolApprovals[strings.TrimSpace(approvalID)]
-	if !ok || a.UserID != userID {
-		return ToolApproval{}, false, ErrNotFound
-	}
-	if a.Status != protocol.ToolApprovalPending {
-		return cloneToolApproval(a), false, nil
-	}
-	if !a.ExpiresAt.After(now) {
-		a.Status = protocol.ToolApprovalExpired
-		a.UpdatedAt = now
-		m.state.toolApprovals[a.ID] = a
-		return cloneToolApproval(a), false, nil
-	}
-	a.Status = protocol.ToolApprovalExecuting
-	if sessionID != nil && *sessionID != "" {
-		v := *sessionID
-		a.DecidedBySessionID = &v
-	}
-	t := now
-	a.DecidedAt = &t
-	a.UpdatedAt = now
-	m.state.toolApprovals[a.ID] = a
-	return cloneToolApproval(a), true, nil
+func (m *MemoryStore) ClaimToolApprovalForExecution(ctx context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error) {
+	return m.ClaimToolApprovalForExecutionWithAudit(ctx, userID, approvalID, ToolApprovalDecisionAudit{
+		SessionID:  sessionID,
+		DecidedVia: "button",
+	}, now)
 }
 
-func (m *MemoryStore) CancelToolApproval(_ context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error) {
-	unlock := m.lock()
-	defer unlock()
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
-	a, ok := m.state.toolApprovals[strings.TrimSpace(approvalID)]
-	if !ok || a.UserID != userID {
-		return ToolApproval{}, false, ErrNotFound
-	}
-	if a.Status != protocol.ToolApprovalPending {
-		return cloneToolApproval(a), false, nil
-	}
-	if !a.ExpiresAt.After(now) {
-		a.Status = protocol.ToolApprovalExpired
-		a.UpdatedAt = now
-		m.state.toolApprovals[a.ID] = a
-		return cloneToolApproval(a), false, nil
-	}
-	a.Status = protocol.ToolApprovalCanceled
-	if sessionID != nil && *sessionID != "" {
-		v := *sessionID
-		a.DecidedBySessionID = &v
-	}
-	t := now
-	a.DecidedAt = &t
-	a.UpdatedAt = now
-	m.state.toolApprovals[a.ID] = a
-	return cloneToolApproval(a), true, nil
+func (m *MemoryStore) CancelToolApproval(ctx context.Context, userID, approvalID string, sessionID *string, now time.Time) (ToolApproval, bool, error) {
+	return m.CancelToolApprovalWithAudit(ctx, userID, approvalID, ToolApprovalDecisionAudit{
+		SessionID:    sessionID,
+		DecidedVia:   "button",
+		CancelReason: "user_canceled",
+	}, now)
 }
 
 func (m *MemoryStore) CompleteToolApproval(_ context.Context, userID, approvalID string, status protocol.ToolApprovalStatus, resultSummary, errMsg string, now time.Time) (ToolApproval, error) {

@@ -13,6 +13,7 @@ const (
 	SyncEntityUserState  SyncEntityType = "user_state"
 	SyncEntityConnection SyncEntityType = "connection"
 	SyncEntityApproval   SyncEntityType = "approval"
+	SyncEntityQuestion   SyncEntityType = "question"
 	SyncEntitySchedule   SyncEntityType = "schedule"
 )
 
@@ -64,6 +65,8 @@ const (
 	UserEventAccountRevoked    UserEventType = "account_revoked"
 	UserEventConnectionUpdated UserEventType = "connection_updated"
 	UserEventApprovalUpdated   UserEventType = "approval_updated"
+	UserEventApprovalProgress  UserEventType = "approval_progress"
+	UserEventQuestionUpdated   UserEventType = "question_updated"
 	UserEventScheduleUpdated   UserEventType = "schedule_updated"
 	UserEventScheduleTriggered UserEventType = "schedule_triggered"
 )
@@ -144,6 +147,25 @@ type ApprovalUpdatedEventData struct {
 	BotID     string          `json:"bot_id"`
 	MessageID string          `json:"message_id"`
 	Approval  ToolApprovalDTO `json:"approval"`
+}
+
+type ApprovalProgressEventData struct {
+	BotID      string `json:"bot_id"`
+	MessageID  string `json:"message_id"`
+	ApprovalID string `json:"approval_id"`
+	CallID     string `json:"call_id,omitempty"`
+	ToolName   string `json:"tool_name,omitempty"`
+	Status     string `json:"status"`
+	Message    string `json:"message,omitempty"`
+	OutputTail string `json:"output_tail,omitempty"`
+	ElapsedMs  int64  `json:"elapsed_ms,omitempty"`
+	Percent    *int   `json:"percent,omitempty"`
+}
+
+type QuestionUpdatedEventData struct {
+	BotID     string          `json:"bot_id"`
+	MessageID string          `json:"message_id"`
+	Question  ToolQuestionDTO `json:"question"`
 }
 
 type ScheduleUpdatedEventData struct {

@@ -3,12 +3,47 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
+
+var (
+	// ErrRunawayToolArgs indicates a streaming tool call's arguments entered a repetitive generation loop.
+	ErrRunawayToolArgs = errors.New("tool call arguments runaway repetition detected")
+	// ErrCutoffToolCall indicates the stream ended mid-tool-call (EOF or max_tokens truncation).
+	ErrCutoffToolCall = errors.New("tool call stream cut off before completion")
+	// ErrCacheControlUnsupported indicates upstream rejected prompt caching cache_control fields.
+	ErrCacheControlUnsupported = errors.New("upstream rejected cache_control")
+)
+
+type CutoffToolCallError struct {
+	CallID     string
+	ToolName   string
+	StopReason string
+	RawArgs    string
+}
+
+func (e *CutoffToolCallError) Error() string {
+	return fmt.Sprintf("%s (tool=%s stop_reason=%s)", ErrCutoffToolCall.Error(), e.ToolName, e.StopReason)
+}
+
+func (e *CutoffToolCallError) Unwrap() error { return ErrCutoffToolCall }
+
+type CacheControlUnsupportedError struct {
+	StatusCode int
+	Detail     string
+}
+
+func (e *CacheControlUnsupportedError) Error() string {
+	return fmt.Sprintf("%s (http=%d): %s", ErrCacheControlUnsupported.Error(), e.StatusCode, e.Detail)
+}
+
+func (e *CacheControlUnsupportedError) Unwrap() error { return ErrCacheControlUnsupported }
 
 type Role string
 
@@ -32,10 +67,11 @@ type ToolCall struct {
 }
 
 type ToolResult struct {
-	CallID  string `json:"call_id"`
-	Name    string `json:"name"`
-	Content string `json:"content"`
-	IsError bool   `json:"is_error,omitempty"`
+	CallID  string        `json:"call_id"`
+	Name    string        `json:"name"`
+	Content string        `json:"content"`
+	IsError bool          `json:"is_error,omitempty"`
+	Images  []ContentPart `json:"-"` // Multimodal image payloads (e.g. screen_capture); never serialized to JSON logs/DB
 }
 
 type ContentPartType string
@@ -103,12 +139,14 @@ func (u TokenUsage) IsZero() bool {
 }
 
 type StreamRequest struct {
-	Model        store.Model
-	SystemPrefix string
-	Tools        []ToolDefinition
-	Messages     []ChatMessage
-	MaxTokens    int
-	Temperature  *float64
+	Model               store.Model
+	SystemPrefix        string
+	Tools               []ToolDefinition
+	Messages            []ChatMessage
+	MaxTokens           int
+	Temperature         *float64
+	DisableThinking     bool // Background auxiliary calls always set true
+	DisableCacheControl bool // Relay compatibility downgrade switch
 }
 
 type StreamChunk struct {

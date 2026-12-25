@@ -227,6 +227,68 @@ type UpdateEmbeddingConfigRequest struct {
 	Enabled          bool          `json:"enabled"`
 }
 
+type WebSearchProvider string
+
+const (
+	WebSearchProviderTavily  WebSearchProvider = "tavily"
+	WebSearchProviderBrave   WebSearchProvider = "brave"
+	WebSearchProviderSerper  WebSearchProvider = "serper"
+	WebSearchProviderSearXNG WebSearchProvider = "searxng"
+)
+
+func (p WebSearchProvider) IsValid() bool {
+	switch p {
+	case WebSearchProviderTavily, WebSearchProviderBrave, WebSearchProviderSerper, WebSearchProviderSearXNG:
+		return true
+	default:
+		return false
+	}
+}
+
+type WebSearchConfigDTO struct {
+	Enabled        bool              `json:"enabled"`
+	Provider       WebSearchProvider `json:"provider"`
+	BaseURL        string            `json:"base_url,omitempty"`
+	HasAPIKey      bool              `json:"has_api_key"`
+	APIKeyMasked   string            `json:"api_key_masked,omitempty"`
+	TimeoutSeconds int               `json:"timeout_seconds"`
+	UpdatedAt      *time.Time        `json:"updated_at,omitempty"`
+}
+
+type UpdateWebSearchConfigRequest struct {
+	Enabled        bool              `json:"enabled"`
+	Provider       WebSearchProvider `json:"provider"`
+	BaseURL        string            `json:"base_url,omitempty"`
+	APIKey         string            `json:"api_key,omitempty"`
+	ClearAPIKey    bool              `json:"clear_api_key,omitempty"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+}
+
+type TestWebSearchRequest struct {
+	Query          string            `json:"query,omitempty"`
+	Provider       WebSearchProvider `json:"provider,omitempty"`
+	BaseURL        string            `json:"base_url,omitempty"`
+	APIKey         string            `json:"api_key,omitempty"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+}
+
+type TestWebSearchResponse struct {
+	OK        bool          `json:"ok"`
+	Provider  string        `json:"provider"`
+	LatencyMs int64         `json:"latency_ms"`
+	Count     int           `json:"count"`
+	Message   string        `json:"message,omitempty"`
+	Citations []CitationDTO `json:"citations,omitempty"`
+}
+
+type ToolOverflowStatsDTO struct {
+	BlobCount       int64      `json:"blob_count"`
+	TotalBytes      int64      `json:"total_bytes"`
+	LastGCAt        *time.Time `json:"last_gc_at,omitempty"`
+	LastGCDeleted   int64      `json:"last_gc_deleted"`
+	LastGCFreedByte int64      `json:"last_gc_freed_bytes"`
+}
+
 type SystemSettingsDTO struct {
 	DefaultChatModelID    *string               `json:"default_chat_model_id,omitempty"`
 	ExtractModelID        *string               `json:"extract_model_id,omitempty"`
@@ -234,6 +296,8 @@ type SystemSettingsDTO struct {
 	EmbeddingModel        *EmbeddingModelConfig `json:"embedding_model,omitempty"`
 	MemoryBudget          MemoryBudgetConfig    `json:"memory_budget"`
 	SchedulePolicy        SchedulePolicyConfig  `json:"schedule_policy"`
+	WebSearch             *WebSearchConfigDTO   `json:"web_search,omitempty"`
+	ToolOverflowStats     *ToolOverflowStatsDTO `json:"tool_overflow_stats,omitempty"`
 	UpdatedAt             *time.Time            `json:"updated_at,omitempty"`
 }
 

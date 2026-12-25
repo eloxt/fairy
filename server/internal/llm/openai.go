@@ -34,14 +34,131 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 	}
 	endpoint := baseURL + "/chat/completions"
 
-	msgs := make([]map[string]any, 0, len(req.Messages)+1)
-	if strings.TrimSpace(req.SystemPrefix) != "" {
+	msgs := buildOpenAIMessages(req.SystemPrefix, req.Messages)
+
+	payload := map[string]any{
+		"model":          req.Model.ProviderModelID,
+		"messages":       msgs,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
+	}
+	if req.MaxTokens > 0 {
+		payload["max_tokens"] = req.MaxTokens
+	} else if req.Model.MaxOutputTokens > 0 {
+		payload["max_tokens"] = req.Model.MaxOutputTokens
+	}
+	if req.Temperature != nil {
+		payload["temperature"] = *req.Temperature
+	}
+	if req.DisableThinking && isOpenAIReasoningModel(req.Model.ProviderModelID) {
+		payload["reasoning_effort"] = "minimal"
+	}
+	if req.Model.SupportsTools && len(req.Tools) > 0 {
+		tools := make([]map[string]any, 0, len(req.Tools))
+		for _, td := range req.Tools {
+			tools = append(tools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        td.Name,
+					"description": td.Description,
+					"parameters":  td.InputSchema,
+				},
+			})
+		}
+		payload["tools"] = tools
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal openai request: %w", err)
+	}
+
+	useCaching := req.Model.SupportsCaching && !req.DisableCacheControl
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	httpReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		streamCancel()
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if apiKey := ResolveAPIKey(req.Model.APIKeyRef); apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+
+	resp, err := p.Client.Do(httpReq)
+	if err != nil {
+		streamCancel()
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		streamCancel()
+		detail := strings.TrimSpace(string(errBody))
+		if useCaching && IsCacheControlError(resp.StatusCode, detail) {
+			return nil, &CacheControlUnsupportedError{StatusCode: resp.StatusCode, Detail: detail}
+		}
+		return nil, fmt.Errorf("openai-compat API error %d: %s", resp.StatusCode, detail)
+	}
+
+	out := make(chan StreamChunk, 32)
+	go func() {
+		defer close(out)
+		defer resp.Body.Close()
+		defer streamCancel()
+		parseOpenAISSE(streamCtx, streamCancel, resp.Body, useCaching, out)
+	}()
+	return out, nil
+}
+
+func buildOpenAIMessages(systemPrefix string, reqMsgs []ChatMessage) []map[string]any {
+	msgs := make([]map[string]any, 0, len(reqMsgs)+1)
+	if strings.TrimSpace(systemPrefix) != "" {
 		msgs = append(msgs, map[string]any{
 			"role":    "system",
-			"content": req.SystemPrefix,
+			"content": systemPrefix,
 		})
 	}
-	for _, m := range req.Messages {
+	var pendingToolImages []ContentPart
+	flushPendingToolImages := func() {
+		if len(pendingToolImages) == 0 {
+			return
+		}
+		parts := make([]map[string]any, 0, len(pendingToolImages)+1)
+		parts = append(parts, map[string]any{
+			"type": "text",
+			"text": "[Image(s) returned by the preceding tool call(s)]",
+		})
+		for _, part := range pendingToolImages {
+			if part.Type != ContentPartImage || len(part.Data) == 0 {
+				continue
+			}
+			mt := strings.TrimSpace(part.MIMEType)
+			if mt == "" {
+				mt = "image/jpeg"
+			}
+			dataURI := fmt.Sprintf("data:%s;base64,%s", mt, base64.StdEncoding.EncodeToString(part.Data))
+			parts = append(parts, map[string]any{
+				"type": "image_url",
+				"image_url": map[string]any{
+					"url":    dataURI,
+					"detail": "auto",
+				},
+			})
+		}
+		if len(parts) > 1 {
+			msgs = append(msgs, map[string]any{
+				"role":    "user",
+				"content": parts,
+			})
+		}
+		pendingToolImages = nil
+	}
+
+	for _, m := range reqMsgs {
+		if m.Role != RoleTool {
+			flushPendingToolImages()
+		}
 		switch m.Role {
 		case RoleUser:
 			if m.HasImageParts() {
@@ -107,85 +224,51 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 				"tool_call_id": m.ToolResult.CallID,
 				"content":      m.ToolResult.Content,
 			})
+			if len(m.ToolResult.Images) > 0 {
+				pendingToolImages = append(pendingToolImages, m.ToolResult.Images...)
+			}
 		}
 	}
-
-	payload := map[string]any{
-		"model":          req.Model.ProviderModelID,
-		"messages":       msgs,
-		"stream":         true,
-		"stream_options": map[string]any{"include_usage": true},
-	}
-	if req.MaxTokens > 0 {
-		payload["max_tokens"] = req.MaxTokens
-	} else if req.Model.MaxOutputTokens > 0 {
-		payload["max_tokens"] = req.Model.MaxOutputTokens
-	}
-	if req.Temperature != nil {
-		payload["temperature"] = *req.Temperature
-	}
-	if req.Model.SupportsTools && len(req.Tools) > 0 {
-		tools := make([]map[string]any, 0, len(req.Tools))
-		for _, td := range req.Tools {
-			tools = append(tools, map[string]any{
-				"type": "function",
-				"function": map[string]any{
-					"name":        td.Name,
-					"description": td.Description,
-					"parameters":  td.InputSchema,
-				},
-			})
-		}
-		payload["tools"] = tools
-	}
-
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("marshal openai request: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if apiKey := ResolveAPIKey(req.Model.APIKeyRef); apiKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := p.Client.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 400 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("openai-compat API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
-	}
-
-	out := make(chan StreamChunk, 32)
-	go func() {
-		defer close(out)
-		defer resp.Body.Close()
-		parseOpenAISSE(ctx, resp.Body, out)
-	}()
-	return out, nil
+	flushPendingToolImages()
+	return msgs
 }
 
-func parseOpenAISSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
+func isOpenAIReasoningModel(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	// Strip provider prefix like "openai/o3-mini".
+	if idx := strings.LastIndex(lower, "/"); idx >= 0 {
+		lower = lower[idx+1:]
+	}
+	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5", "deepseek-reasoner", "qwq"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseOpenAISSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, checkCacheCompat bool, out chan<- StreamChunk) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	type tcAcc struct {
-		id   string
-		name string
-		args strings.Builder
+		id      string
+		name    string
+		args    strings.Builder
+		runaway *RunawayGuard
 	}
 	toolAccs := make(map[int]*tcAcc)
-	var usage TokenUsage
-	var stopReason string
+	var (
+		usage      TokenUsage
+		stopReason string
+		emittedAny bool
+		sawDone    bool
+	)
 
 	send := func(c StreamChunk) bool {
+		if c.Delta != "" || c.ToolCall != nil {
+			emittedAny = true
+		}
 		select {
 		case <-ctx.Done():
 			return false
@@ -194,7 +277,18 @@ func parseOpenAISSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 		}
 	}
 
-	flushTools := func() bool {
+	sendErr := func(err error) {
+		select {
+		case out <- StreamChunk{Err: err}:
+		default:
+			select {
+			case out <- StreamChunk{Err: err}:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+
+	flushTools := func(reachedCleanEnd bool) bool {
 		if len(toolAccs) == 0 {
 			return true
 		}
@@ -208,6 +302,19 @@ func parseOpenAISSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 			rawArgs := strings.TrimSpace(acc.args.String())
 			if rawArgs == "" {
 				rawArgs = "{}"
+			}
+			if !json.Valid([]byte(rawArgs)) && (!reachedCleanEnd || stopReason == "length") {
+				sr := stopReason
+				if sr == "" {
+					sr = "eof"
+				}
+				sendErr(&CutoffToolCallError{
+					CallID:     acc.id,
+					ToolName:   acc.name,
+					StopReason: sr,
+					RawArgs:    rawArgs,
+				})
+				return false
 			}
 			if !send(StreamChunk{ToolCall: &ToolCall{
 				ID:        acc.id,
@@ -226,15 +333,23 @@ func parseOpenAISSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 			return
 		}
 		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
+		if line == "" {
 			continue
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		data := ""
+		if strings.HasPrefix(line, "data:") {
+			data = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		} else if !emittedAny && strings.HasPrefix(line, "{") {
+			data = line
+		} else {
+			continue
+		}
 		if data == "" {
 			continue
 		}
 		if data == "[DONE]" {
-			if !flushTools() {
+			sawDone = true
+			if !flushTools(true) {
 				return
 			}
 			u := usage
@@ -243,6 +358,10 @@ func parseOpenAISSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 		}
 
 		var chunk struct {
+			Error *struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			} `json:"error"`
 			Choices []struct {
 				Delta struct {
 					Content   string `json:"content"`
@@ -268,6 +387,18 @@ func parseOpenAISSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
 		}
+		if chunk.Error != nil && strings.TrimSpace(chunk.Error.Message) != "" {
+			msg := strings.TrimSpace(chunk.Error.Message)
+			if !emittedAny && checkCacheCompat && IsCacheControlError(200, msg) {
+				if cancel != nil {
+					cancel()
+				}
+				sendErr(&CacheControlUnsupportedError{StatusCode: 200, Detail: msg})
+				return
+			}
+			sendErr(fmt.Errorf("openai-compat stream error: %s", msg))
+			return
+		}
 
 		if chunk.Usage != nil {
 			cached := int64(0)
@@ -292,7 +423,7 @@ func parseOpenAISSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 			for _, tc := range ch.Delta.ToolCalls {
 				acc := toolAccs[tc.Index]
 				if acc == nil {
-					acc = &tcAcc{}
+					acc = &tcAcc{runaway: NewRunawayGuard()}
 					toolAccs[tc.Index] = acc
 				}
 				if tc.ID != "" {
@@ -303,6 +434,13 @@ func parseOpenAISSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 				}
 				if tc.Function.Arguments != "" {
 					acc.args.WriteString(tc.Function.Arguments)
+					if acc.runaway.Write(tc.Function.Arguments) {
+						if cancel != nil {
+							cancel()
+						}
+						sendErr(fmt.Errorf("%w: tool=%s period=%d", ErrRunawayToolArgs, acc.name, acc.runaway.DetectedPeriod()))
+						return
+					}
 				}
 			}
 			if ch.FinishReason != "" {
@@ -312,10 +450,10 @@ func parseOpenAISSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 	}
 
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
-		send(StreamChunk{Err: err})
+		sendErr(err)
 		return
 	}
-	if !flushTools() {
+	if !flushTools(sawDone || stopReason == "tool_calls" || stopReason == "stop") {
 		return
 	}
 	u := usage

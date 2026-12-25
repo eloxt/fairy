@@ -270,6 +270,36 @@ func (c *RedisStateCache) ListRunEvents(ctx context.Context, runID string, after
 	return out, nil
 }
 
+func (c *RedisStateCache) GetKV(ctx context.Context, key string) ([]byte, bool, error) {
+	raw, err := c.client.Get(ctx, key).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return raw, true, nil
+}
+
+func (c *RedisStateCache) SetKV(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	if ttl <= 0 {
+		return ErrFiniteTTLRequired
+	}
+	return c.client.Set(ctx, key, value, ttl).Err()
+}
+
+func (c *RedisStateCache) DeleteKV(ctx context.Context, key string) error {
+	return c.client.Del(ctx, key).Err()
+}
+
+func (c *RedisStateCache) CompareAndDeleteKV(ctx context.Context, key string, expectedValue []byte) (bool, error) {
+	res, err := releaseLockScript.Run(ctx, c.client, []string{key}, string(expectedValue)).Int()
+	if err != nil {
+		return false, err
+	}
+	return res == 1, nil
+}
+
 func (c *RedisStateCache) Close() error {
 	return nil
 }

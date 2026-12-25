@@ -464,11 +464,24 @@ func TestHeadlessMessageCopyButtonAndToast(t *testing.T) {
 
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
 	if !tt.HasText("复制") {
-		t.Fatalf("expected explicit 复制 button on assistant message bubble, texts=%v", tt.Texts())
+		t.Fatalf("expected explicit 复制 button on message bubbles, texts=%v", tt.Texts())
 	}
-	if err := tt.Click("复制"); err != nil {
-		t.Fatalf("click 复制: %v", err)
+	var copyBtns []ui.AccessInfo
+	for _, ai := range tt.AccessAll() {
+		if ai.Name == "复制" && ai.Bounds.W > 0 && ai.Bounds.H > 0 {
+			copyBtns = append(copyBtns, ai)
+		}
 	}
+	if len(copyBtns) < 2 {
+		t.Fatalf("expected V2.4.1 复制 button on both user and assistant messages, got %d", len(copyBtns))
+	}
+	// Click user copy (first) -> copies user text
+	tt.ClickAt(ui.Point{X: copyBtns[0].Bounds.X + copyBtns[0].Bounds.W/2, Y: copyBtns[0].Bounds.Y + copyBtns[0].Bounds.H/2})
+	if got := tt.Clipboard(); got != "请帮我总结今天的会议纪要" {
+		t.Fatalf("expected user clipboard text copied, got %q", got)
+	}
+	// Click assistant copy (second) -> copies assistant text & shows toast
+	tt.ClickAt(ui.Point{X: copyBtns[1].Bounds.X + copyBtns[1].Bounds.W/2, Y: copyBtns[1].Bounds.Y + copyBtns[1].Bounds.H/2})
 	if got := tt.Clipboard(); got != "今天会议确定了 V4.3 桌面端去技术化上线节奏。" {
 		t.Fatalf("expected assistant clipboard text copied, got %q", got)
 	}

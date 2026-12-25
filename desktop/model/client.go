@@ -100,12 +100,13 @@ type Client struct {
 	secrets      SecretStore
 	deviceID     string
 
-	mu            sync.RWMutex
-	baseURL       string
-	timezone      string
-	accessToken   string
-	accessExpires time.Time
-	onAuthRevoked func(code protocol.ErrorCode, message string)
+	mu               sync.RWMutex
+	baseURL          string
+	timezone         string
+	clientInstanceID string
+	accessToken      string
+	accessExpires    time.Time
+	onAuthRevoked    func(code protocol.ErrorCode, message string)
 
 	refreshMu sync.Mutex
 }
@@ -170,6 +171,34 @@ func (c *Client) BaseURL() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.baseURL
+}
+
+func (c *Client) SetClientInstanceID(id string) {
+	c.mu.Lock()
+	c.clientInstanceID = strings.TrimSpace(id)
+	c.mu.Unlock()
+}
+
+func (c *Client) ClientInstanceID() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.clientInstanceID
+}
+
+func (c *Client) HTTPClient() *http.Client {
+	return c.httpClient
+}
+
+func (c *Client) AccessToken(ctx context.Context) (string, error) {
+	return c.getAccessToken(ctx)
+}
+
+func (c *Client) ForceRefreshAccessToken(ctx context.Context) (string, error) {
+	res, err := c.Refresh(ctx)
+	if err != nil {
+		return "", err
+	}
+	return res.AccessToken, nil
 }
 
 func (c *Client) SetOnAuthRevoked(fn func(code protocol.ErrorCode, message string)) {
@@ -288,6 +317,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, auth
 		}
 		if tz := c.Timezone(); tz != "" {
 			req.Header.Set(protocol.HeaderFairyTimezone, tz)
+		}
+		if instID := c.ClientInstanceID(); instID != "" {
+			req.Header.Set(protocol.HeaderFairyClientInstanceID, instID)
 		}
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
@@ -1312,6 +1344,24 @@ func (c *Client) AdminGetSettings(ctx context.Context) (protocol.SystemSettingsD
 func (c *Client) AdminUpdateSettings(ctx context.Context, req protocol.UpdateSystemSettingsRequest) (protocol.SystemSettingsDTO, error) {
 	var out protocol.SystemSettingsDTO
 	err := c.doJSON(ctx, http.MethodPatch, "/v1/admin/settings", req, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminGetWebSearchConfig(ctx context.Context) (protocol.WebSearchConfigDTO, error) {
+	var out protocol.WebSearchConfigDTO
+	err := c.doJSON(ctx, http.MethodGet, "/v1/admin/settings/web-search", nil, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminUpdateWebSearchConfig(ctx context.Context, req protocol.UpdateWebSearchConfigRequest) (protocol.WebSearchConfigDTO, error) {
+	var out protocol.WebSearchConfigDTO
+	err := c.doJSON(ctx, http.MethodPut, "/v1/admin/settings/web-search", req, true, &out)
+	return out, err
+}
+
+func (c *Client) AdminTestWebSearch(ctx context.Context, req protocol.TestWebSearchRequest) (protocol.TestWebSearchResponse, error) {
+	var out protocol.TestWebSearchResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/settings/web-search/test", req, true, &out)
 	return out, err
 }
 

@@ -101,6 +101,14 @@ type ToolApproval struct {
 	ResultSummary        string
 	ErrorMessage         string
 	DecidedBySessionID   *string
+	DecidedVia           string
+	DecidedByMessageID   *string
+	CancelReason         string
+	ExecutionTarget      string
+	ClientInstanceID     string
+	DiffPreview          string
+	RevealPath           string
+	UIMeta               map[string]any
 	DecidedAt            *time.Time
 	ExpiresAt            time.Time
 	CreatedAt            time.Time
@@ -115,31 +123,47 @@ func (a ToolApproval) ToDTO() protocol.ToolApprovalDTO {
 		v := *a.RunID
 		runID = &v
 	}
+	var decidedByMsgID *string
+	if a.DecidedByMessageID != nil && *a.DecidedByMessageID != "" {
+		v := *a.DecidedByMessageID
+		decidedByMsgID = &v
+	}
 	var decidedAt *time.Time
 	if a.DecidedAt != nil {
 		t := a.DecidedAt.UTC()
 		decidedAt = &t
 	}
 	return protocol.ToolApprovalDTO{
-		ID:            a.ID,
-		OperationID:   a.OperationID,
-		BotID:         a.BotID,
-		MessageID:     a.MessageID,
-		RunID:         runID,
-		Source:        a.Source,
-		SourceKey:     a.SourceKey,
-		ServiceLabel:  a.ServiceLabel,
-		ToolCallID:    a.ToolCallID,
-		ToolName:      a.ToolName,
-		HumanTitle:    a.HumanTitle,
-		HumanFields:   fields,
-		RiskLevel:     a.RiskLevel,
-		Status:        a.Status,
-		ResultSummary: a.ResultSummary,
-		ErrorMessage:  a.ErrorMessage,
-		DecidedAt:     decidedAt,
-		ExpiresAt:     a.ExpiresAt,
-		CreatedAt:     a.CreatedAt,
-		UpdatedAt:     a.UpdatedAt,
+		ID:                   a.ID,
+		OperationID:          a.OperationID,
+		BotID:                a.BotID,
+		MessageID:            a.MessageID,
+		RunID:                runID,
+		Source:               a.Source,
+		SourceKey:            a.SourceKey,
+		ServiceLabel:         a.ServiceLabel,
+		ToolCallID:           a.ToolCallID,
+		ToolName:             a.ToolName,
+		HumanTitle:           a.HumanTitle,
+		HumanFields:          fields,
+		RiskLevel: a.RiskLevel,
+		AllowRememberForTurn: a.RiskLevel == protocol.ToolApprovalRiskWrite &&
+			a.Source != protocol.ToolApprovalSourceScheduled &&
+			a.ToolName != "shell_exec",
+		Status: a.Status,
+		ResultSummary:        a.ResultSummary,
+		ErrorMessage:         a.ErrorMessage,
+		DecidedVia:           a.DecidedVia,
+		DecidedByMessageID:   decidedByMsgID,
+		CancelReason:         a.CancelReason,
+		ExecutionTarget:      a.ExecutionTarget,
+		ClientInstanceID:     a.ClientInstanceID,
+		DiffPreview:          a.DiffPreview,
+		RevealPath:           a.RevealPath,
+		UIMeta:               cloneAnyMap(a.UIMeta),
+		DecidedAt:            decidedAt,
+		ExpiresAt:            a.ExpiresAt,
+		CreatedAt:            a.CreatedAt,
+		UpdatedAt:            a.UpdatedAt,
 	}
 }

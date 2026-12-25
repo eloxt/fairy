@@ -173,6 +173,7 @@ func newV22TestEnv(t *testing.T, fp *llm.FakeProvider, up *v22MockUpstream, mcpO
 		LLMRouter:          router,
 		ConnectorEndpoints: up.endpoints,
 		ConnectorMCPSafety: mcpOverride,
+		LegacyEagerTools:   true,
 	})
 	if err != nil {
 		t.Fatalf("app.NewWithOptions: %v", err)

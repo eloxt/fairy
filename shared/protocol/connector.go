@@ -272,7 +272,7 @@ type UpdateBotConnectorRequest struct {
 	IsEnabled bool `json:"is_enabled"`
 }
 
-// ToolApprovalStatus enumerates the 6-state write-tool confirmation lifecycle.
+// ToolApprovalStatus enumerates the 7-state write-tool confirmation lifecycle.
 type ToolApprovalStatus string
 
 const (
@@ -282,6 +282,7 @@ const (
 	ToolApprovalFailed    ToolApprovalStatus = "failed"
 	ToolApprovalCanceled  ToolApprovalStatus = "canceled"
 	ToolApprovalExpired   ToolApprovalStatus = "expired"
+	ToolApprovalStopped   ToolApprovalStatus = "stopped"
 )
 
 type ToolApprovalRiskLevel string
@@ -304,27 +305,46 @@ type ToolApprovalFieldDTO struct {
 	Expandable bool   `json:"expandable,omitempty"`
 }
 
+const (
+	RememberForTurnScopeNone     = "none"
+	RememberForTurnScopeSameTool = "same_tool"
+)
+
 type ToolApprovalDTO struct {
-	ID            string                 `json:"id"`
-	OperationID   string                 `json:"operation_id"`
-	BotID         string                 `json:"bot_id"`
-	MessageID     string                 `json:"message_id"`
-	RunID         *string                `json:"run_id,omitempty"`
-	Source        ToolApprovalSource     `json:"source"`
-	SourceKey     string                 `json:"source_key"`
-	ServiceLabel  string                 `json:"service_label"`
-	ToolCallID    string                 `json:"tool_call_id"`
-	ToolName      string                 `json:"tool_name"`
-	HumanTitle    string                 `json:"human_title"`
-	HumanFields   []ToolApprovalFieldDTO `json:"human_fields"`
-	RiskLevel     ToolApprovalRiskLevel  `json:"risk_level"`
-	Status        ToolApprovalStatus     `json:"status"`
-	ResultSummary string                 `json:"result_summary,omitempty"`
-	ErrorMessage  string                 `json:"error_message,omitempty"`
-	DecidedAt     *time.Time             `json:"decided_at,omitempty"`
-	ExpiresAt     time.Time              `json:"expires_at"`
-	CreatedAt     time.Time              `json:"created_at"`
-	UpdatedAt     time.Time              `json:"updated_at"`
+	ID                   string                 `json:"id"`
+	OperationID          string                 `json:"operation_id"`
+	BotID                string                 `json:"bot_id"`
+	MessageID            string                 `json:"message_id"`
+	RunID                *string                `json:"run_id,omitempty"`
+	Source               ToolApprovalSource     `json:"source"`
+	SourceKey            string                 `json:"source_key"`
+	ServiceLabel         string                 `json:"service_label"`
+	ToolCallID           string                 `json:"tool_call_id"`
+	ToolName             string                 `json:"tool_name"`
+	HumanTitle           string                 `json:"human_title"`
+	HumanFields          []ToolApprovalFieldDTO `json:"human_fields"`
+	RiskLevel            ToolApprovalRiskLevel  `json:"risk_level"`
+	AllowRememberForTurn bool                   `json:"allow_remember_for_turn,omitempty"`
+	Status               ToolApprovalStatus     `json:"status"`
+	ResultSummary        string                 `json:"result_summary,omitempty"`
+	ErrorMessage         string                 `json:"error_message,omitempty"`
+	DecidedVia           string                 `json:"decided_via,omitempty"`
+	DecidedByMessageID   *string                `json:"decided_by_message_id,omitempty"`
+	CancelReason         string                 `json:"cancel_reason,omitempty"`
+	ExecutionTarget      string                 `json:"execution_target,omitempty"`
+	ClientInstanceID     string                 `json:"client_instance_id,omitempty"`
+	DiffPreview          string                 `json:"diff_preview,omitempty"`
+	RevealPath           string                 `json:"reveal_path,omitempty"`
+	UIMeta               map[string]any         `json:"ui_meta,omitempty"`
+	DecidedAt            *time.Time             `json:"decided_at,omitempty"`
+	ExpiresAt            time.Time              `json:"expires_at"`
+	CreatedAt            time.Time              `json:"created_at"`
+	UpdatedAt            time.Time              `json:"updated_at"`
+}
+
+type ApproveToolApprovalRequest struct {
+	RememberForTurnScope string `json:"remember_for_turn_scope,omitempty"`
+	RememberForTurn      bool   `json:"remember_for_turn,omitempty"`
 }
 
 type ApprovalDecisionResponse struct {

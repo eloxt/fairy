@@ -64,6 +64,21 @@ type Service struct {
 	onApprovalCanceled    func(ctx context.Context, row store.ToolApproval)
 
 	refreshLocks sync.Map // key: userID + ":" + connectorKey -> *sync.Mutex
+
+	callbackMu       sync.Mutex
+	callbackInflight map[string]*oauthCallbackFlight
+}
+
+type oauthCallbackFlight struct {
+	done chan struct{}
+	res  OAuthCallbackResult
+}
+
+// CloseIdleConnections releases idle HTTP connections held by the OAuth token-exchange client.
+func (s *Service) CloseIdleConnections() {
+	if s != nil && s.oauthHTTP != nil {
+		s.oauthHTTP.CloseIdleConnections()
+	}
 }
 
 func NewService(st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache, cfg ServiceConfig) *Service {
@@ -558,8 +573,40 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, provider protocol.OAu
 		return res
 	}
 
+	// Single-settlement per stateHash: concurrent duplicate browser retries wait on the
+	// first in-flight settlement instead of racing ConsumeOAuthState or double-exchanging codes.
+	stateHash := sha256Hex(stateRaw)
+	s.callbackMu.Lock()
+	if s.callbackInflight == nil {
+		s.callbackInflight = make(map[string]*oauthCallbackFlight)
+	}
+	if existing, ok := s.callbackInflight[stateHash]; ok {
+		s.callbackMu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.res
+		case <-ctx.Done():
+			res.Message = "授权回调超时，请返回 Fairy 查看连接状态。"
+			return res
+		}
+	}
+	flight := &oauthCallbackFlight{done: make(chan struct{})}
+	s.callbackInflight[stateHash] = flight
+	s.callbackMu.Unlock()
+
+	defer func() {
+		flight.res = res
+		close(flight.done)
+		s.callbackMu.Lock()
+		delete(s.callbackInflight, stateHash)
+		s.callbackMu.Unlock()
+		if s.oauthHTTP != nil {
+			s.oauthHTTP.CloseIdleConnections()
+		}
+	}()
+
 	now := s.now()
-	st, err := s.store.ConsumeOAuthState(ctx, sha256Hex(stateRaw), now)
+	st, err := s.store.ConsumeOAuthState(ctx, stateHash, now)
 	if err != nil {
 		res.Message = "授权链接已失效或已被使用，请返回 Fairy 重新发起连接。"
 		return res

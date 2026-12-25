@@ -110,3 +110,45 @@ func TestMemoryStateCache_AuthStateLocksAndRateLimit(t *testing.T) {
 		t.Fatalf("after window reset expected allowed: got (%v, %d, %v)", allowed, count, err)
 	}
 }
+
+func TestStateCache_KVFiniteTTLEnforced(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStateCache()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	mem.nowFn = func() time.Time { return now }
+
+	// OPS-2: SetKV MUST reject ttl <= 0 (Valkey noeviction guard).
+	for _, badTTL := range []time.Duration{0, -1 * time.Second} {
+		if err := mem.SetKV(ctx, "fairy:test:key", []byte("val"), badTTL); err == nil {
+			t.Fatalf("MemoryStateCache.SetKV must reject ttl=%v", badTTL)
+		}
+	}
+
+	// RedisStateCache must also reject ttl <= 0 before hitting Redis.
+	redisCache := &RedisStateCache{}
+	for _, badTTL := range []time.Duration{0, -5 * time.Second} {
+		if err := redisCache.SetKV(ctx, "fairy:test:key", []byte("val"), badTTL); err == nil {
+			t.Fatalf("RedisStateCache.SetKV must reject ttl=%v", badTTL)
+		}
+	}
+
+	if err := mem.SetKV(ctx, "fairy:tool_search:abc", []byte(`["web_fetch"]`), 30*time.Minute); err != nil {
+		t.Fatalf("SetKV valid ttl: %v", err)
+	}
+	got, ok, err := mem.GetKV(ctx, "fairy:tool_search:abc")
+	if err != nil || !ok || string(got) != `["web_fetch"]` {
+		t.Fatalf("GetKV got (%q, %v, %v)", string(got), ok, err)
+	}
+	now = now.Add(31 * time.Minute)
+	if _, ok, _ := mem.GetKV(ctx, "fairy:tool_search:abc"); ok {
+		t.Fatalf("expected KV entry to expire after 30m TTL")
+	}
+
+	_ = mem.SetKV(ctx, "fairy:cache_compat:xyz", []byte("1"), 24*time.Hour)
+	if err := mem.DeleteKV(ctx, "fairy:cache_compat:xyz"); err != nil {
+		t.Fatalf("DeleteKV: %v", err)
+	}
+	if _, ok, _ := mem.GetKV(ctx, "fairy:cache_compat:xyz"); ok {
+		t.Fatalf("expected KV entry deleted")
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/google/uuid"
 
+	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -24,7 +26,60 @@ const (
 	GateDisabled AuthGate = "disabled"
 	GateRejected AuthGate = "rejected"
 	GateReady    AuthGate = "ready"
+
+	// DefaultThinkingStatus is the optimistic TTFT status shown in the Bot avatar Shimmer row
+	// immediately after sending a message or resuming after approval until SSE status/delta arrives.
+	DefaultThinkingStatus = "正在思考…"
 )
+
+// StripHiddenProtocolTags defensively removes <fairy_status>...</fairy_status> and
+// <fairy_internal>...</fairy_internal> protocol blocks (including any unclosed trailing prefix)
+// so internal status protocol tags can never leak into assistant chat bubbles.
+func StripHiddenProtocolTags(raw string) string {
+	if raw == "" || !strings.Contains(raw, "<fairy_") {
+		return raw
+	}
+	s := raw
+	for _, tag := range []string{"fairy_status", "fairy_internal"} {
+		openTag := "<" + tag + ">"
+		closeTag := "</" + tag + ">"
+		for {
+			start := strings.Index(s, openTag)
+			if start < 0 {
+				break
+			}
+			end := strings.Index(s[start+len(openTag):], closeTag)
+			if end < 0 {
+				s = s[:start]
+				break
+			}
+			s = s[:start] + s[start+len(openTag)+end+len(closeTag):]
+		}
+		// Strip partial opening tag at the tail (e.g. "<fairy_sta").
+		if idx := strings.LastIndex(s, "<"); idx >= 0 {
+			tail := s[idx:]
+			if strings.HasPrefix(openTag, tail) || strings.HasPrefix(closeTag, tail) {
+				s = s[:idx]
+			}
+		}
+	}
+	return s
+}
+
+// HasVisibleBodyText reports whether raw contains at least one visible non-whitespace character
+// after removing any hidden protocol tags.
+func HasVisibleBodyText(raw string) bool {
+	return strings.TrimSpace(StripHiddenProtocolTags(raw)) != ""
+}
+
+func hasReceiptToolTraces(traces []protocol.ToolTraceDTO) bool {
+	for _, tr := range traces {
+		if strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
+			return true
+		}
+	}
+	return false
+}
 
 // ActiveRunStream holds live reactive signals for one streaming assistant generation.
 // Keyed per bot_id so multiple bots stream concurrently while each bot enforces single-flight.
@@ -35,10 +90,15 @@ type ActiveRunStream struct {
 	UserMsgID      string
 	AssistantMsgID string
 	LastEventID    string
-	streamedText   string
-	toolStatus     string
+	streamedText    string
+	toolStatus      string
+	statusText      string
+	hasServerStatus bool
+	hasVisibleText  bool
 	Text           *ui.Signal[string]
 	ToolStatus     *ui.Signal[string]
+	StatusText     *ui.Signal[string]
+	HasVisibleText *ui.Signal[bool]
 	Done           *ui.Signal[bool]
 	Cancel         context.CancelFunc
 	finishedCh     chan struct{}
@@ -62,6 +122,66 @@ func (r *ActiveRunStream) GetToolStatus() string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.toolStatus
+}
+
+// SetStatusText updates the V2.4.1 Bot avatar Shimmer status line safely.
+func (r *ActiveRunStream) SetStatusText(status string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.statusText = status
+	r.mu.Unlock()
+}
+
+// GetStatusText safely reads the current V2.4.1 Bot avatar Shimmer status line.
+func (r *ActiveRunStream) GetStatusText() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.statusText
+}
+
+// SetHasServerStatus tracks whether an explicit SSEEventStatus is currently authoritative.
+func (r *ActiveRunStream) SetHasServerStatus(v bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.hasServerStatus = v
+	r.mu.Unlock()
+}
+
+// HasServerStatus reports whether an explicit SSEEventStatus is currently active.
+func (r *ActiveRunStream) HasServerStatus() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.hasServerStatus
+}
+
+// SetHasVisibleBody updates whether the stream has emitted any visible body text safely.
+func (r *ActiveRunStream) SetHasVisibleBody(v bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.hasVisibleText = v
+	r.mu.Unlock()
+}
+
+// HasVisibleBody safely reads whether the stream has emitted any visible body text.
+func (r *ActiveRunStream) HasVisibleBody() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.hasVisibleText
 }
 
 // AppendText appends a streamed delta safely and returns the full accumulated text.
@@ -234,10 +354,22 @@ type AppState struct {
 	cachedConnectionsOverview *protocol.ConnectionsOverviewResponse
 	cachedBotConnectors       map[string][]protocol.BotConnectorItemDTO
 	approvalInFlight          map[string]bool
+	approvalStopInFlight      map[string]bool
+	approvalTerminal          map[string]bool
+	approvalProgress          map[string]protocol.ApprovalProgressEventData
+	questionInFlight          map[string]bool
 	connCacheGen              uint64
 	cachedSchedules           protocol.ListSchedulesResponse
 	schedCacheGen             uint64
 	prefs                     LocalPrefs
+	clientInstanceID          string
+	cachedLocalTools          LocalToolsConfig
+	wsClient                  *clienttools.WSClient
+	wsExec                    *clienttools.Executor
+	wsUserID                  string
+	wsDeps                    clienttools.Dependencies
+	wsHTTPClient              *http.Client
+	wsHeartbeatInterval       time.Duration
 
 	// Callbacks wired by the desktop shell (notifications, toasts, tray badge, standalone window manager).
 	OnToast                   func(title, description, kind string)
@@ -296,10 +428,16 @@ type AppState struct {
 	// Usage, Connections & Admin
 	ConnectionsOverview    *ui.Signal[*protocol.ConnectionsOverviewResponse]
 	ApprovalBusyIDs        *ui.Signal[map[string]bool]
+	ApprovalStopBusyIDs    *ui.Signal[map[string]bool]
+	ApprovalProgress       *ui.Signal[map[string]protocol.ApprovalProgressEventData]
+	QuestionBusyIDs        *ui.Signal[map[string]bool]
+	LocalTools             *ui.Signal[LocalToolsConfig]
+	ClientToolsConnected   *ui.Signal[bool]
 	MyUsage                *ui.Signal[*protocol.UserUsageResponse]
 	AdminUsers             *ui.Signal[[]protocol.UserDTO]
 	AdminModels            *ui.Signal[[]protocol.AdminModelDTO]
 	AdminEmbeddingConfig   *ui.Signal[*AdminEmbeddingConfigDTO]
+	AdminWebSearchConfig   *ui.Signal[*protocol.WebSearchConfigDTO]
 	AdminSettings          *ui.Signal[*protocol.SystemSettingsDTO]
 	AdminUsage             *ui.Signal[*protocol.AdminUsageResponse]
 	AdminOAuthApps         *ui.Signal[[]protocol.AdminOAuthAppDTO]
@@ -336,6 +474,17 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	} else if base := strings.TrimSpace(client.BaseURL()); base != "" {
 		prefs.ServerURL = base
 	}
+	clientInstanceID := ""
+	if localStore != nil {
+		if id, err := localStore.GetOrCreateClientInstanceID(); err == nil && strings.TrimSpace(id) != "" {
+			clientInstanceID = strings.TrimSpace(id)
+		}
+	}
+	if clientInstanceID == "" {
+		clientInstanceID = "inst_" + uuid.NewString()
+	}
+	client.SetClientInstanceID(clientInstanceID)
+	defaultLocalTools := DefaultLocalToolsConfig()
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	st := &AppState{
@@ -357,6 +506,12 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		draftGen:                  make(map[string]uint64),
 		cachedBotConnectors:       make(map[string][]protocol.BotConnectorItemDTO),
 		approvalInFlight:          make(map[string]bool),
+		approvalStopInFlight:      make(map[string]bool),
+		approvalTerminal:          make(map[string]bool),
+		approvalProgress:          make(map[string]protocol.ApprovalProgressEventData),
+		questionInFlight:          make(map[string]bool),
+		clientInstanceID:          clientInstanceID,
+		cachedLocalTools:          defaultLocalTools.Clone(),
 		bgCtx:                     bgCtx,
 		bgCancel:                  bgCancel,
 		cachedGate:                GateLogin,
@@ -400,10 +555,16 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		SchedulesError:        ui.NewSignal(""),
 		ConnectionsOverview:    ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
 		ApprovalBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
+		ApprovalStopBusyIDs:    ui.NewSignalFunc(map[string]bool{}, nil),
+		ApprovalProgress:       ui.NewSignalFunc(map[string]protocol.ApprovalProgressEventData{}, nil),
+		QuestionBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
+		LocalTools:             ui.NewSignalFunc(defaultLocalTools.Clone(), nil),
+		ClientToolsConnected:   ui.NewSignal(false),
 		MyUsage:                ui.NewSignal[*protocol.UserUsageResponse](nil),
 		AdminUsers:             ui.NewSignalFunc([]protocol.UserDTO(nil), nil),
 		AdminModels:            ui.NewSignalFunc([]protocol.AdminModelDTO(nil), nil),
 		AdminEmbeddingConfig:   ui.NewSignal[*AdminEmbeddingConfigDTO](nil),
+		AdminWebSearchConfig:   ui.NewSignal[*protocol.WebSearchConfigDTO](nil),
 		AdminSettings:          ui.NewSignal[*protocol.SystemSettingsDTO](nil),
 		AdminUsage:             ui.NewSignal[*protocol.AdminUsageResponse](nil),
 		AdminOAuthApps:         ui.NewSignalFunc([]protocol.AdminOAuthAppDTO(nil), nil),
@@ -447,9 +608,10 @@ func (s *AppState) RunOnUI(fn func()) {
 	s.dispatch(fn)
 }
 
-// Shutdown cancels all active streams, realtime SSE loops, and background refreshes.
+// Shutdown cancels all active streams, realtime SSE loops, WS channels, and background refreshes.
 func (s *AppState) Shutdown() {
 	s.StopRealtimeLoop()
+	s.stopClientToolsWSSilent()
 	s.cancelAllRuns()
 	s.mu.Lock()
 	if s.bgCancel != nil {
@@ -1373,6 +1535,7 @@ func (s *AppState) HydrateFromCache() bool {
 		})
 	}
 	s.hydrateUserAvatarFromStore(*user)
+	s.LoadLocalToolsForUser(user.ID)
 	s.emitTotalUnread(bots)
 	return true
 }
@@ -1397,6 +1560,7 @@ func (s *AppState) RestoreSession(ctx context.Context) error {
 			s.setCachedOffline(true)
 			s.dispatch(func() { s.OfflineMode.Set(true) })
 			s.StartRealtimeLoop(s.bgCtx)
+			s.StartClientToolsWS(s.bgCtx)
 			return nil
 		}
 		s.setCachedGate(GateLogin)
@@ -1461,6 +1625,7 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 
 func (s *AppState) Login(ctx context.Context, email, password string) error {
 	s.StopRealtimeLoop()
+	s.StopClientToolsWS()
 	s.dispatch(func() {
 		s.AuthError.Set("")
 		s.AuthInfo.Set("")
@@ -1502,22 +1667,28 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.UserDTO) error {
 	prevUID := s.currentUserID()
 	if prevUID != "" && prevUID != user.ID {
+		s.StopClientToolsWS()
 		s.mu.Lock()
 		s.clearAttachmentCachesLocked()
 		s.clearConnectionsCacheLocked()
+		s.questionInFlight = make(map[string]bool)
 		s.mu.Unlock()
 		s.removeAttachmentDiskCache(prevUID, "")
 		s.bumpAttachmentThumbVersion()
 		s.dispatch(func() {
 			s.ConnectionsOverview.Set(nil)
 			s.ApprovalBusyIDs.Set(map[string]bool{})
+			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
+			s.QuestionBusyIDs.Set(map[string]bool{})
 			s.AdminOAuthApps.Set(nil)
 			s.AdminMCPServers.Set(nil)
 			s.AdminPersonalMCPPolicy.Set(nil)
+			s.AdminWebSearchConfig.Set(nil)
 		})
 	}
 	s.setCachedUserID(user.ID)
 	s.setCachedOffline(false)
+	s.LoadLocalToolsForUser(user.ID)
 	if s.Store != nil {
 		_ = s.Store.SaveUser(user)
 		s.mu.Lock()
@@ -1554,6 +1725,7 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 		return err
 	}
 	s.StartRealtimeLoop(s.bgCtx)
+	s.StartClientToolsWS(s.bgCtx)
 	return nil
 }
 
@@ -1590,6 +1762,7 @@ func (s *AppState) ResetPassword(ctx context.Context, req protocol.ResetPassword
 
 func (s *AppState) Logout(ctx context.Context, allDevices bool) {
 	s.StopRealtimeLoop()
+	s.StopClientToolsWS()
 	s.cancelAllRuns()
 	uid := s.currentUserID()
 	_ = s.Client.Logout(ctx, allDevices)
@@ -1613,6 +1786,7 @@ func (s *AppState) Logout(ctx context.Context, allDevices bool) {
 // HandleAccountRevoked immediately wipes tokens & active streams and gates the app on disable/revocation.
 func (s *AppState) HandleAccountRevoked(code protocol.ErrorCode, message string) {
 	s.StopRealtimeLoop()
+	s.StopClientToolsWS()
 	s.cancelAllRuns()
 	s.Client.ClearTokens()
 	uid := s.currentUserID()
@@ -1662,6 +1836,8 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	prevAttUser := s.clearAttachmentCachesLocked()
 	s.clearConnectionsCacheLocked()
 	s.clearSchedulesCacheLocked()
+	s.questionInFlight = make(map[string]bool)
+	s.cachedLocalTools = DefaultLocalToolsConfig()
 	avatarResetSeq := s.clearAvatarCacheLocked()
 	var droppedTasks []*botMutationTask
 	if s.botMutQueue != nil && len(s.botMutQueue.tasks) > 0 {
@@ -1732,10 +1908,15 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.SchedulesError.Set("")
 		s.ConnectionsOverview.Set(nil)
 		s.ApprovalBusyIDs.Set(map[string]bool{})
+		s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
+		s.QuestionBusyIDs.Set(map[string]bool{})
+		s.LocalTools.Set(DefaultLocalToolsConfig())
+		s.ClientToolsConnected.Set(false)
 		s.MyUsage.Set(nil)
 		s.AdminUsers.Set(nil)
 		s.AdminModels.Set(nil)
 		s.AdminEmbeddingConfig.Set(nil)
+		s.AdminWebSearchConfig.Set(nil)
 		s.AdminSettings.Set(nil)
 		s.AdminUsage.Set(nil)
 		s.AdminOAuthApps.Set(nil)
@@ -3078,6 +3259,7 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 		Content:          trimmed,
 		ReplyToMessageID: replyToID,
 		AttachmentIDs:    attachmentIDs,
+		ClientInstanceID: s.ClientInstanceID(),
 	})
 	if err != nil {
 		return protocol.SendMessageResponse{}, err
@@ -3364,14 +3546,21 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 	}
 
 	streamCtx, cancel := context.WithCancel(context.Background())
+	cleanInitial := StripHiddenProtocolTags(initialText)
+	hasVis := HasVisibleBodyText(cleanInitial)
+	initialStatus := DefaultThinkingStatus
 	run := &ActiveRunStream{
 		BotID:          botID,
 		RunID:          runID,
 		UserMsgID:      userMsgID,
 		AssistantMsgID: assistantMsgID,
-		streamedText:   initialText,
-		Text:           ui.NewSignal(initialText),
+		streamedText:   cleanInitial,
+		statusText:     initialStatus,
+		hasVisibleText: hasVis,
+		Text:           ui.NewSignal(cleanInitial),
 		ToolStatus:     ui.NewSignal(""),
+		StatusText:     ui.NewSignal(initialStatus),
+		HasVisibleText: ui.NewSignal(hasVis),
 		Done:           ui.NewSignal(false),
 		Cancel:         cancel,
 		finishedCh:     make(chan struct{}),
@@ -3396,9 +3585,14 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 	defer func() {
 		run.SetToolStatus("")
+		run.SetStatusText("")
+		run.SetHasServerStatus(false)
 		s.dispatch(func() {
 			if run.ToolStatus != nil {
 				run.ToolStatus.Set("")
+			}
+			if run.StatusText != nil {
+				run.StatusText.Set("")
 			}
 			run.Done.Set(true)
 		})
@@ -3431,18 +3625,56 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			case protocol.SSEEventRecallMeta, protocol.SSEEventMemoryEvent:
 				// V4.3: chat timeline and live memory mutations remain completely silent;
 				// authoritative memory scope refresh runs silently on SSEEventDone.
+			case protocol.SSEEventStatus:
+				var p protocol.SSEStatusPayload
+				if json.Unmarshal(ev.RawData, &p) == nil {
+					txt := strings.TrimSpace(p.Text)
+					run.SetHasServerStatus(txt != "")
+					run.SetStatusText(txt)
+					s.dispatch(func() {
+						if run.StatusText != nil {
+							run.StatusText.Set(txt)
+						}
+					})
+				}
 			case protocol.SSEEventToolStart:
 				var p protocol.SSEToolStartPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					// Built-in memory tools leave DisplayStatus empty (V4.3 silent invariant).
-					if status := strings.TrimSpace(p.DisplayStatus); status != "" {
+					status := strings.TrimSpace(p.DisplayStatus)
+					if status == "" && !strings.HasPrefix(p.ToolName, "memory_") && p.ToolName != "save_memory" && p.ToolName != "forget_memory" {
+						status = strings.TrimSpace(p.RunningLabel)
+					}
+					if status != "" {
 						run.SetToolStatus(status)
+						useFallback := !run.HasServerStatus()
+						if useFallback {
+							run.SetStatusText(status)
+						}
 						s.dispatch(func() {
 							if run.ToolStatus != nil {
 								run.ToolStatus.Set(status)
 							}
+							if useFallback && run.StatusText != nil {
+								run.StatusText.Set(status)
+							}
 						})
 					}
+				}
+			case protocol.SSEEventToolProgress:
+				var p protocol.SSEToolProgressPayload
+				if json.Unmarshal(ev.RawData, &p) == nil && strings.TrimSpace(p.ApprovalID) != "" {
+					s.SetApprovalProgressLocal(protocol.ApprovalProgressEventData{
+						BotID:      run.BotID,
+						ApprovalID: p.ApprovalID,
+						CallID:     p.CallID,
+						ToolName:   p.ToolName,
+						Status:     p.Status,
+						Message:    p.Message,
+						OutputTail: p.OutputTail,
+						ElapsedMs:  p.ElapsedMs,
+						Percent:    p.Percent,
+					})
 				}
 			case protocol.SSEEventToolEnd:
 				if run.GetToolStatus() != "" {
@@ -3456,25 +3688,98 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			case protocol.SSEEventDelta:
 				var d protocol.SSEDeltaPayload
 				if json.Unmarshal(ev.RawData, &d) == nil && d.Text != "" {
-					hadToolStatus := run.GetToolStatus() != ""
-					if hadToolStatus {
-						run.SetToolStatus("")
-					}
 					full := run.AppendText(d.Text)
+					cleanFull := StripHiddenProtocolTags(full)
+					deltaVisible := HasVisibleBodyText(d.Text)
+					prevVisible := run.HasVisibleBody()
+					nowVisible := prevVisible || HasVisibleBodyText(cleanFull)
+					if nowVisible && !prevVisible {
+						run.SetHasVisibleBody(true)
+					}
+					clearStatus := deltaVisible || (!prevVisible && nowVisible)
+					hadToolStatus := false
+					hadStatus := false
+					if clearStatus {
+						run.SetHasServerStatus(false)
+						hadToolStatus = run.GetToolStatus() != ""
+						hadStatus = run.GetStatusText() != ""
+						if hadToolStatus {
+							run.SetToolStatus("")
+						}
+						if hadStatus {
+							run.SetStatusText("")
+						}
+					}
 					s.dispatch(func() {
+						if nowVisible && run.HasVisibleText != nil && !run.HasVisibleText.Peek() {
+							run.HasVisibleText.Set(true)
+						}
 						if hadToolStatus && run.ToolStatus != nil {
 							run.ToolStatus.Set("")
 						}
-						run.Text.Set(full)
+						if hadStatus && run.StatusText != nil {
+							run.StatusText.Set("")
+						}
+						run.Text.Set(cleanFull)
 					})
 				}
-			case protocol.SSEEventApprovalRequired:
-				// Terminal run event: releases Bot single-flight lock and lands pending approval card.
+			case protocol.SSEEventUIBlockAdded:
+				var p protocol.SSEUIBlockAddedPayload
+				if json.Unmarshal(ev.RawData, &p) == nil && p.Block.BlockID != "" {
+					msgID := p.MessageID
+					if msgID == "" {
+						_, msgID = run.GetMessageIDs()
+					}
+					s.UpsertUIBlockLocal(run.BotID, msgID, p.Block)
+				}
+			case protocol.SSEEventTodoUpdated:
+				var p protocol.SSETodoUpdatedPayload
+				if json.Unmarshal(ev.RawData, &p) == nil {
+					msgID := p.MessageID
+					if msgID == "" {
+						_, msgID = run.GetMessageIDs()
+					}
+					s.UpdateTodoItemsLocal(run.BotID, msgID, p.Items)
+				}
+			case protocol.SSEEventQuestionRequired:
+				// Terminal run event: releases Bot single-flight lock, immediately hides Shimmer,
+				// and lands the pending ask_user_question card.
 				terminal = true
 				run.SetToolStatus("")
+				run.SetStatusText("")
+				run.SetHasServerStatus(false)
 				s.dispatch(func() {
 					if run.ToolStatus != nil {
 						run.ToolStatus.Set("")
+					}
+					if run.StatusText != nil {
+						run.StatusText.Set("")
+					}
+				})
+				var p protocol.SSEQuestionRequiredPayload
+				if json.Unmarshal(ev.RawData, &p) == nil && p.Question != nil && p.Question.ID != "" {
+					msgID := p.MessageID
+					if msgID == "" {
+						msgID = p.Question.MessageID
+					}
+					if msgID == "" {
+						_, msgID = run.GetMessageIDs()
+					}
+					s.UpsertQuestionLocal(run.BotID, msgID, *p.Question)
+				}
+			case protocol.SSEEventApprovalRequired:
+				// Terminal run event: releases Bot single-flight lock, immediately hides Shimmer,
+				// and lands the pending approval card.
+				terminal = true
+				run.SetToolStatus("")
+				run.SetStatusText("")
+				run.SetHasServerStatus(false)
+				s.dispatch(func() {
+					if run.ToolStatus != nil {
+						run.ToolStatus.Set("")
+					}
+					if run.StatusText != nil {
+						run.StatusText.Set("")
 					}
 				})
 				var p protocol.SSEApprovalRequiredPayload
@@ -3488,6 +3793,8 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			case protocol.SSEEventDone:
 				terminal = true
 				run.SetToolStatus("")
+				run.SetStatusText("")
+				run.SetHasServerStatus(false)
 				var p protocol.SSEDonePayload
 				if json.Unmarshal(ev.RawData, &p) == nil && p.Message.ID != "" {
 					s.finalizeAssistantMessage(run.BotID, p.Message)
@@ -3495,9 +3802,11 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			case protocol.SSEEventStopped:
 				terminal = true
 				run.SetToolStatus("")
+				run.SetStatusText("")
+				run.SetHasServerStatus(false)
 				var p protocol.SSEStoppedPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
-					if p.EmptyCanceled || p.Message == nil {
+					if p.EmptyCanceled || p.Message == nil || (!HasVisibleBodyText(p.Message.Content) && len(p.Message.Approvals) == 0 && len(p.Message.Questions) == 0 && len(p.Message.UIBlocks) == 0 && len(p.Message.TodoItems) == 0 && !hasReceiptToolTraces(p.Message.ToolTraces)) {
 						uID, aID := run.GetMessageIDs()
 						s.handleEmptyCanceled(run.BotID, uID, aID)
 					} else {
@@ -3507,11 +3816,20 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			case protocol.SSEEventError:
 				terminal = true
 				run.SetToolStatus("")
+				run.SetStatusText("")
+				run.SetHasServerStatus(false)
 				var p protocol.SSEErrorPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
-					uID, _ := run.GetMessageIDs()
-					if uID != "" {
-						s.setRetryable(uID, true)
+					uID, aID := run.GetMessageIDs()
+					if !run.HasVisibleBody() && aID != "" && !s.messageHasPreservedArtifacts(run.BotID, aID) {
+						s.handleEmptyCanceled(run.BotID, uID, aID)
+					} else {
+						if aID != "" {
+							s.markStreamingAssistantFailed(run.BotID, run)
+						}
+						if uID != "" {
+							s.setRetryable(uID, true)
+						}
 					}
 					s.toast("生成失败", p.Message, "error")
 				}
@@ -3524,6 +3842,118 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			return
 		}
 	}
+}
+
+func (s *AppState) messageHasPreservedArtifacts(botID, msgID string) bool {
+	if botID == "" || msgID == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, m := range s.cachedBotMessages[botID] {
+		if m.ID == msgID {
+			return HasVisibleBodyText(m.Content) || len(m.Approvals) > 0 || len(m.Questions) > 0 || len(m.UIBlocks) > 0 || len(m.TodoItems) > 0 || hasReceiptToolTraces(m.ToolTraces)
+		}
+	}
+	return false
+}
+
+// isGhostEmptyFailedAssistant reports whether msg is a zero-body failed assistant placeholder
+// without approvals, questions, UI blocks, todo items, receipt tool traces, or citations
+// that must never be persisted or resurrected.
+func isGhostEmptyFailedAssistant(msg protocol.MessageDTO) bool {
+	if msg.Role != protocol.MessageRoleAssistant || msg.Status != protocol.MessageStatusFailed {
+		return false
+	}
+	if HasVisibleBodyText(msg.Content) {
+		return false
+	}
+	if len(msg.Approvals) > 0 || len(msg.Questions) > 0 || len(msg.UIBlocks) > 0 || len(msg.TodoItems) > 0 || hasReceiptToolTraces(msg.ToolTraces) || len(msg.Citations) > 0 {
+		return false
+	}
+	return true
+}
+
+func (s *AppState) markStreamingAssistantFailed(botID string, run *ActiveRunStream) {
+	_, asstID := run.GetMessageIDs()
+	if run == nil || asstID == "" {
+		return
+	}
+	streamedText := StripHiddenProtocolTags(run.GetText())
+
+	var updated *protocol.MessageDTO
+	bs := s.peekBotState(botID)
+	s.mu.Lock()
+	if list, ok := s.cachedBotMessages[botID]; ok {
+		msgs := append([]protocol.MessageDTO(nil), list...)
+		for i := range msgs {
+			if msgs[i].ID == asstID && msgs[i].Status == protocol.MessageStatusStreaming {
+				msgs[i].Status = protocol.MessageStatusFailed
+				if msgs[i].Content == "" && streamedText != "" {
+					msgs[i].Content = streamedText
+				}
+				cp := msgs[i]
+				updated = &cp
+				s.cachedBotMessages[botID] = msgs
+				break
+			}
+		}
+	}
+	if s.cachedMessagesBotID == botID {
+		msgs := append([]protocol.MessageDTO(nil), s.cachedMessages...)
+		for i := range msgs {
+			if msgs[i].ID == asstID && msgs[i].Status == protocol.MessageStatusStreaming {
+				msgs[i].Status = protocol.MessageStatusFailed
+				if msgs[i].Content == "" && streamedText != "" {
+					msgs[i].Content = streamedText
+				}
+				cp := msgs[i]
+				updated = &cp
+				s.cachedMessages = msgs
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if updated != nil {
+		if uid := s.currentUserID(); uid != "" && s.Store != nil {
+			_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{*updated})
+		}
+	}
+
+	s.dispatch(func() {
+		uiStreamText := streamedText
+		if uiStreamText == "" && run.Text != nil {
+			uiStreamText = run.Text.Peek()
+		}
+		patchSignal := func(sig *ui.Signal[[]protocol.MessageDTO]) {
+			if sig == nil {
+				return
+			}
+			msgs := append([]protocol.MessageDTO(nil), sig.Peek()...)
+			changed := false
+			for i := range msgs {
+				if msgs[i].ID == asstID && msgs[i].Status == protocol.MessageStatusStreaming {
+					msgs[i].Status = protocol.MessageStatusFailed
+					if msgs[i].Content == "" && uiStreamText != "" {
+						msgs[i].Content = uiStreamText
+					}
+					changed = true
+					break
+				}
+			}
+			if changed {
+				sig.Set(msgs)
+			}
+		}
+		if bs != nil {
+			patchSignal(bs.Messages)
+		}
+		if s.SelectedBotID.Peek() == botID {
+			patchSignal(s.Messages)
+		}
+	})
 }
 
 func (s *AppState) finalizeAssistantMessage(botID string, msg protocol.MessageDTO) {
@@ -3935,6 +4365,60 @@ func (s *AppState) SaveAdminEmbeddingConfig(ctx context.Context, req UpdateAdmin
 	return cfg, nil
 }
 
+func (s *AppState) LoadAdminWebSearchConfig(ctx context.Context) (protocol.WebSearchConfigDTO, error) {
+	uid, gen := s.currentConnGen()
+	cfg, err := s.Client.AdminGetWebSearchConfig(ctx)
+	if err != nil {
+		return protocol.WebSearchConfigDTO{}, err
+	}
+	if !s.isConnGenCurrent(uid, gen) {
+		return cfg, nil
+	}
+	cp := cfg
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		s.AdminWebSearchConfig.Set(&cp)
+		if cur := s.AdminSettings.Peek(); cur != nil {
+			next := *cur
+			wsCopy := cp
+			next.WebSearch = &wsCopy
+			s.AdminSettings.Set(&next)
+		}
+	})
+	return cfg, nil
+}
+
+func (s *AppState) UpdateAdminWebSearchConfig(ctx context.Context, req protocol.UpdateWebSearchConfigRequest) (protocol.WebSearchConfigDTO, error) {
+	uid, gen := s.currentConnGen()
+	cfg, err := s.Client.AdminUpdateWebSearchConfig(ctx, req)
+	if err != nil {
+		return protocol.WebSearchConfigDTO{}, err
+	}
+	if !s.isConnGenCurrent(uid, gen) {
+		return cfg, nil
+	}
+	cp := cfg
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) {
+			return
+		}
+		s.AdminWebSearchConfig.Set(&cp)
+		if cur := s.AdminSettings.Peek(); cur != nil {
+			next := *cur
+			wsCopy := cp
+			next.WebSearch = &wsCopy
+			s.AdminSettings.Set(&next)
+		}
+	})
+	return cfg, nil
+}
+
+func (s *AppState) TestAdminWebSearch(ctx context.Context, req protocol.TestWebSearchRequest) (protocol.TestWebSearchResponse, error) {
+	return s.Client.AdminTestWebSearch(ctx, req)
+}
+
 // DiscoverAdminModels proxies provider model discovery through the server.
 func (s *AppState) DiscoverAdminModels(ctx context.Context, req protocol.DiscoverModelsRequest) (protocol.DiscoverModelsResponse, error) {
 	return s.Client.DiscoverAdminModels(ctx, req)
@@ -4001,6 +4485,7 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		return err
 	}
 	embCfg, embErr := s.Client.AdminGetEmbeddingConfig(ctx)
+	wsCfg, wsErr := s.Client.AdminGetWebSearchConfig(ctx)
 	oauthApps, oauthErr := s.Client.AdminListOAuthApps(ctx)
 	mcpServers, mcpErr := s.Client.AdminListMCPServers(ctx)
 	mcpPolicy, policyErr := s.Client.AdminGetPersonalMCPPolicy(ctx)
@@ -4029,6 +4514,13 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		if embErr == nil {
 			ec := embCfg
 			s.AdminEmbeddingConfig.Set(&ec)
+		}
+		if wsErr == nil {
+			wc := wsCfg
+			s.AdminWebSearchConfig.Set(&wc)
+		} else if settings.WebSearch != nil {
+			wc := *settings.WebSearch
+			s.AdminWebSearchConfig.Set(&wc)
 		}
 		if oauthErr == nil {
 			s.AdminOAuthApps.Set(append([]protocol.AdminOAuthAppDTO(nil), oauthApps...))

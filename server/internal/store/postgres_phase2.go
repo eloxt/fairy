@@ -70,17 +70,17 @@ func (s *PostgresStore) UpdateBotExtractCursor(ctx context.Context, userID, botI
 	return nil
 }
 
-const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, recall_meta, memory_events, token_count, created_at, updated_at`
+const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, token_count, created_at, updated_at`
 
 func scanMessage(row pgx.Row) (Message, error) {
 	var msg Message
 	var role, status string
-	var recallRaw, memEventsRaw []byte
+	var recallRaw, memEventsRaw, toolTracesRaw, citationsRaw, uiBlocksRaw, todoItemsRaw []byte
 	err := row.Scan(
 		&msg.ID, &msg.BotID, &msg.UserID, &msg.Seq, &msg.ClientMsgID,
 		&role, &msg.Content, &status,
 		&msg.ReplyToMessageID, &msg.ParentUserMessageID, &msg.TopicSegmentID,
-		&recallRaw, &memEventsRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
+		&recallRaw, &memEventsRaw, &toolTracesRaw, &citationsRaw, &uiBlocksRaw, &todoItemsRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Message{}, ErrNotFound
@@ -100,6 +100,30 @@ func scanMessage(row pgx.Row) (Message, error) {
 		var evts []protocol.MemoryEventDTO
 		if json.Unmarshal(memEventsRaw, &evts) == nil {
 			msg.MemoryEvents = evts
+		}
+	}
+	if len(toolTracesRaw) > 0 && string(toolTracesRaw) != "null" {
+		var traces []protocol.ToolTraceDTO
+		if json.Unmarshal(toolTracesRaw, &traces) == nil && len(traces) > 0 {
+			msg.ToolTraces = traces
+		}
+	}
+	if len(citationsRaw) > 0 && string(citationsRaw) != "null" {
+		var cits []protocol.CitationDTO
+		if json.Unmarshal(citationsRaw, &cits) == nil && len(cits) > 0 {
+			msg.Citations = cits
+		}
+	}
+	if len(uiBlocksRaw) > 0 && string(uiBlocksRaw) != "null" {
+		var blocks []protocol.UIBlockDTO
+		if json.Unmarshal(uiBlocksRaw, &blocks) == nil && len(blocks) > 0 {
+			msg.UIBlocks = blocks
+		}
+	}
+	if len(todoItemsRaw) > 0 && string(todoItemsRaw) != "null" {
+		var todos []protocol.TodoItemDTO
+		if json.Unmarshal(todoItemsRaw, &todos) == nil && len(todos) > 0 {
+			msg.TodoItems = todos
 		}
 	}
 	return msg, nil
@@ -135,18 +159,42 @@ func (s *PostgresStore) CreateMessage(ctx context.Context, msg Message) (Message
 		raw, _ := json.Marshal(msg.MemoryEvents)
 		memEventsJSON = string(raw)
 	}
+	toolTracesJSON := "[]"
+	if len(msg.ToolTraces) > 0 {
+		if raw, err := json.Marshal(msg.ToolTraces); err == nil {
+			toolTracesJSON = string(raw)
+		}
+	}
+	citationsJSON := "[]"
+	if len(msg.Citations) > 0 {
+		if raw, err := json.Marshal(msg.Citations); err == nil {
+			citationsJSON = string(raw)
+		}
+	}
+	uiBlocksJSON := "[]"
+	if len(msg.UIBlocks) > 0 {
+		if raw, err := json.Marshal(msg.UIBlocks); err == nil {
+			uiBlocksJSON = string(raw)
+		}
+	}
+	todoItemsJSON := "[]"
+	if len(msg.TodoItems) > 0 {
+		if raw, err := json.Marshal(msg.TodoItems); err == nil {
+			todoItemsJSON = string(raw)
+		}
+	}
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO messages (
 			id, bot_id, user_id, seq, client_msg_id, role, content, status,
 			reply_to_message_id, parent_user_message_id, topic_segment_id,
-			recall_meta, memory_events, token_count
+			recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, token_count
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::jsonb, $13::jsonb, $14)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb, $16::jsonb, $17::jsonb, $18)
 		RETURNING `+messageSelectCols,
 		msg.ID, msg.BotID, msg.UserID, msg.Seq, msg.ClientMsgID,
 		string(msg.Role), msg.Content, string(msg.Status),
 		msg.ReplyToMessageID, msg.ParentUserMessageID, msg.TopicSegmentID,
-		recallJSON, memEventsJSON, msg.TokenCount,
+		recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.TokenCount,
 	)
 	created, err := scanMessage(row)
 	if err != nil && isUniqueViolation(err) && msg.ClientMsgID != nil && *msg.ClientMsgID != "" {
@@ -186,6 +234,30 @@ func (s *PostgresStore) UpdateMessage(ctx context.Context, msg Message) (Message
 		raw, _ := json.Marshal(msg.MemoryEvents)
 		memEventsJSON = string(raw)
 	}
+	toolTracesJSON := "[]"
+	if len(msg.ToolTraces) > 0 {
+		if raw, err := json.Marshal(msg.ToolTraces); err == nil {
+			toolTracesJSON = string(raw)
+		}
+	}
+	citationsJSON := "[]"
+	if len(msg.Citations) > 0 {
+		if raw, err := json.Marshal(msg.Citations); err == nil {
+			citationsJSON = string(raw)
+		}
+	}
+	uiBlocksJSON := "[]"
+	if len(msg.UIBlocks) > 0 {
+		if raw, err := json.Marshal(msg.UIBlocks); err == nil {
+			uiBlocksJSON = string(raw)
+		}
+	}
+	todoItemsJSON := "[]"
+	if len(msg.TodoItems) > 0 {
+		if raw, err := json.Marshal(msg.TodoItems); err == nil {
+			todoItemsJSON = string(raw)
+		}
+	}
 	return scanMessage(s.db.QueryRow(ctx, `
 		UPDATE messages
 		SET content = $4,
@@ -193,12 +265,16 @@ func (s *PostgresStore) UpdateMessage(ctx context.Context, msg Message) (Message
 		    topic_segment_id = $6::uuid,
 		    recall_meta = $7::jsonb,
 		    memory_events = $8::jsonb,
-		    token_count = $9,
+		    tool_traces = $9::jsonb,
+		    citations = $10::jsonb,
+		    ui_blocks = $11::jsonb,
+		    todo_items = $12::jsonb,
+		    token_count = $13,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid
 		RETURNING `+messageSelectCols,
 		msg.ID, msg.UserID, msg.BotID, msg.Content, string(msg.Status),
-		msg.TopicSegmentID, recallJSON, memEventsJSON, msg.TokenCount,
+		msg.TopicSegmentID, recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.TokenCount,
 	))
 }
 
@@ -484,7 +560,7 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 	sqlStr := `
 		SELECT m.id::text, m.bot_id::text, m.user_id::text, m.seq, m.client_msg_id::text,
 		       m.role, m.content, m.status, m.reply_to_message_id::text, m.parent_user_message_id::text,
-		       m.topic_segment_id::text, m.recall_meta, m.memory_events, m.token_count,
+		       m.topic_segment_id::text, m.recall_meta, m.memory_events, m.tool_traces, m.citations, m.token_count,
 		       m.created_at, m.updated_at, b.name,
 		       GREATEST(ts_rank(to_tsvector('simple', m.content), plainto_tsquery('simple', $2)), similarity(m.content, $2)) AS score
 		FROM messages m
@@ -513,13 +589,13 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 	for rows.Next() {
 		var msg Message
 		var role, status, botName string
-		var recallRaw, memEventsRaw []byte
+		var recallRaw, memEventsRaw, toolTracesRaw, citationsRaw []byte
 		var score float64
 		if err := rows.Scan(
 			&msg.ID, &msg.BotID, &msg.UserID, &msg.Seq, &msg.ClientMsgID,
 			&role, &msg.Content, &status,
 			&msg.ReplyToMessageID, &msg.ParentUserMessageID, &msg.TopicSegmentID,
-			&recallRaw, &memEventsRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
+			&recallRaw, &memEventsRaw, &toolTracesRaw, &citationsRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
 			&botName, &score,
 		); err != nil {
 			return nil, err
@@ -538,20 +614,33 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 				msg.MemoryEvents = evts
 			}
 		}
+		if len(toolTracesRaw) > 0 && string(toolTracesRaw) != "null" {
+			var traces []protocol.ToolTraceDTO
+			if json.Unmarshal(toolTracesRaw, &traces) == nil && len(traces) > 0 {
+				msg.ToolTraces = traces
+			}
+		}
+		if len(citationsRaw) > 0 && string(citationsRaw) != "null" {
+			var cits []protocol.CitationDTO
+			if json.Unmarshal(citationsRaw, &cits) == nil && len(cits) > 0 {
+				msg.Citations = cits
+			}
+		}
 		hits = append(hits, MessageSearchHit{Message: msg, BotName: botName, Score: score})
 	}
 	return hits, rows.Err()
 }
 
-const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, status, created_at, updated_at`
+const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, loaded_tools, tool_outputs_cleared_through, status, created_at, updated_at`
 
 func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
 	var seg TopicSegment
 	var vecStr *string
+	var loadedRaw []byte
 	var status string
 	err := row.Scan(
 		&seg.ID, &seg.BotID, &seg.UserID, &seg.StartSeq, &seg.EndSeq,
-		&seg.Summary, &seg.KeyEntities, &vecStr, &status, &seg.CreatedAt, &seg.UpdatedAt,
+		&seg.Summary, &seg.KeyEntities, &vecStr, &loadedRaw, &seg.ToolOutputsClearedThrough, &status, &seg.CreatedAt, &seg.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TopicSegment{}, ErrNotFound
@@ -560,6 +649,12 @@ func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
 		return TopicSegment{}, err
 	}
 	seg.Embedding = ParseVectorLiteral(vecStr)
+	if len(loadedRaw) > 0 && string(loadedRaw) != "null" {
+		var loaded []string
+		if json.Unmarshal(loadedRaw, &loaded) == nil && len(loaded) > 0 {
+			seg.LoadedTools = loaded
+		}
+	}
 	seg.Status = TopicSegmentStatus(status)
 	return seg, nil
 }
@@ -574,12 +669,18 @@ func (s *PostgresStore) CreateTopicSegment(ctx context.Context, seg TopicSegment
 	if seg.KeyEntities == nil {
 		seg.KeyEntities = []string{}
 	}
+	loadedJSON := "[]"
+	if len(seg.LoadedTools) > 0 {
+		if raw, err := json.Marshal(seg.LoadedTools); err == nil {
+			loadedJSON = string(raw)
+		}
+	}
 	return scanTopicSegment(s.db.QueryRow(ctx, `
-		INSERT INTO topic_segments (id, bot_id, user_id, start_seq, end_seq, summary, key_entities, embedding, status)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::vector, $9)
+		INSERT INTO topic_segments (id, bot_id, user_id, start_seq, end_seq, summary, key_entities, embedding, loaded_tools, tool_outputs_cleared_through, status)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::vector, $9::jsonb, $10, $11)
 		RETURNING `+segmentSelectCols,
 		seg.ID, seg.BotID, seg.UserID, seg.StartSeq, seg.EndSeq,
-		seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding), string(seg.Status),
+		seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding), loadedJSON, seg.ToolOutputsClearedThrough, string(seg.Status),
 	))
 }
 
@@ -607,12 +708,18 @@ func (s *PostgresStore) UpdateTopicSegment(ctx context.Context, seg TopicSegment
 	if seg.KeyEntities == nil {
 		seg.KeyEntities = []string{}
 	}
+	loadedJSON := "[]"
+	if len(seg.LoadedTools) > 0 {
+		if raw, err := json.Marshal(seg.LoadedTools); err == nil {
+			loadedJSON = string(raw)
+		}
+	}
 	return scanTopicSegment(s.db.QueryRow(ctx, `
 		UPDATE topic_segments
-		SET end_seq = $3, summary = $4, key_entities = $5, embedding = $6::vector, status = $7, updated_at = now()
+		SET end_seq = $3, summary = $4, key_entities = $5, embedding = $6::vector, loaded_tools = $7::jsonb, tool_outputs_cleared_through = $8, status = $9, updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid
 		RETURNING `+segmentSelectCols,
-		seg.ID, seg.UserID, seg.EndSeq, seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding), string(seg.Status),
+		seg.ID, seg.UserID, seg.EndSeq, seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding), loadedJSON, seg.ToolOutputsClearedThrough, string(seg.Status),
 	))
 }
 

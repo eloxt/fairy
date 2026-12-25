@@ -53,13 +53,17 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 	if req.Temperature != nil {
 		payload["temperature"] = *req.Temperature
 	}
+	if req.DisableThinking && strings.Contains(strings.ToLower(req.Model.ProviderModelID), "thinking") {
+		payload["thinking"] = map[string]any{"type": "disabled"}
+	}
 
+	useCaching := req.Model.SupportsCaching && !req.DisableCacheControl
 	if strings.TrimSpace(req.SystemPrefix) != "" {
 		sysBlock := map[string]any{
 			"type": "text",
 			"text": req.SystemPrefix,
 		}
-		if req.Model.SupportsCaching {
+		if useCaching {
 			sysBlock["cache_control"] = map[string]string{"type": "ephemeral"}
 		}
 		payload["system"] = []map[string]any{sysBlock}
@@ -73,7 +77,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 				"description":  td.Description,
 				"input_schema": td.InputSchema,
 			}
-			if req.Model.SupportsCaching && i == len(req.Tools)-1 {
+			if useCaching && i == len(req.Tools)-1 {
 				item["cache_control"] = map[string]string{"type": "ephemeral"}
 			}
 			tools = append(tools, item)
@@ -86,8 +90,10 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	httpReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
+		streamCancel()
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -98,19 +104,26 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 
 	resp, err := p.Client.Do(httpReq)
 	if err != nil {
+		streamCancel()
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("anthropic API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		streamCancel()
+		detail := strings.TrimSpace(string(errBody))
+		if useCaching && IsCacheControlError(resp.StatusCode, detail) {
+			return nil, &CacheControlUnsupportedError{StatusCode: resp.StatusCode, Detail: detail}
+		}
+		return nil, fmt.Errorf("anthropic API error %d: %s", resp.StatusCode, detail)
 	}
 
 	out := make(chan StreamChunk, 32)
 	go func() {
 		defer close(out)
 		defer resp.Body.Close()
-		parseAnthropicSSE(ctx, resp.Body, out)
+		defer streamCancel()
+		parseAnthropicSSE(streamCtx, streamCancel, resp.Body, useCaching, out)
 	}()
 	return out, nil
 }
@@ -226,10 +239,37 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 			if m.ToolResult == nil {
 				continue
 			}
+			var contentVal any = m.ToolResult.Content
+			if len(m.ToolResult.Images) > 0 {
+				blocks := make([]map[string]any, 0, len(m.ToolResult.Images)+1)
+				if m.ToolResult.Content != "" {
+					blocks = append(blocks, map[string]any{"type": "text", "text": m.ToolResult.Content})
+				}
+				for _, part := range m.ToolResult.Images {
+					if part.Type != ContentPartImage || len(part.Data) == 0 {
+						continue
+					}
+					mt := strings.TrimSpace(part.MIMEType)
+					if mt == "" {
+						mt = "image/jpeg"
+					}
+					blocks = append(blocks, map[string]any{
+						"type": "image",
+						"source": map[string]any{
+							"type":       "base64",
+							"media_type": mt,
+							"data":       base64.StdEncoding.EncodeToString(part.Data),
+						},
+					})
+				}
+				if len(blocks) > 0 {
+					contentVal = blocks
+				}
+			}
 			appendUserBlock(map[string]any{
 				"type":        "tool_result",
 				"tool_use_id": m.ToolResult.CallID,
-				"content":     m.ToolResult.Content,
+				"content":     contentVal,
 				"is_error":    m.ToolResult.IsError,
 			})
 		}
@@ -237,20 +277,27 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 	return out
 }
 
-func parseAnthropicSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
+func parseAnthropicSSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, checkCacheCompat bool, out chan<- StreamChunk) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	var (
-		usage      TokenUsage
-		stopReason string
-		curToolID  string
-		curTool    string
-		toolArgs   strings.Builder
-		inTool     bool
+		usage           TokenUsage
+		stopReason      string
+		curToolID       string
+		curTool         string
+		toolArgs        strings.Builder
+		inTool          bool
+		emittedAny      bool
+		sawMessageStop  bool
+		pendingBadTool  *ToolCall
+		runaway         = NewRunawayGuard()
 	)
 
 	send := func(c StreamChunk) bool {
+		if c.Delta != "" || c.ToolCall != nil {
+			emittedAny = true
+		}
 		select {
 		case <-ctx.Done():
 			return false
@@ -259,15 +306,34 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk)
 		}
 	}
 
+	sendErr := func(err error) {
+		select {
+		case out <- StreamChunk{Err: err}:
+		default:
+			select {
+			case out <- StreamChunk{Err: err}:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+
 	for scanner.Scan() {
 		if ctx.Err() != nil {
 			return
 		}
 		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
+		if line == "" {
 			continue
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		data := ""
+		if strings.HasPrefix(line, "data:") {
+			data = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		} else if !emittedAny && strings.HasPrefix(line, "{") {
+			// Some relays emit a raw JSON error payload under HTTP 200 without SSE "data:" framing.
+			data = line
+		} else {
+			continue
+		}
 		if data == "" || data == "[DONE]" {
 			continue
 		}
@@ -305,6 +371,9 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk)
 		if err := json.Unmarshal([]byte(data), &evt); err != nil {
 			continue
 		}
+		if evt.Type == "" && evt.Error != nil {
+			evt.Type = "error"
+		}
 
 		switch evt.Type {
 		case "message_start":
@@ -320,8 +389,17 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk)
 				curToolID = evt.ContentBlock.ID
 				curTool = evt.ContentBlock.Name
 				toolArgs.Reset()
+				runaway.Reset()
 				if len(evt.ContentBlock.Input) > 0 && string(evt.ContentBlock.Input) != "{}" {
-					toolArgs.Write(evt.ContentBlock.Input)
+					s := string(evt.ContentBlock.Input)
+					toolArgs.WriteString(s)
+					if runaway.Write(s) {
+						if cancel != nil {
+							cancel()
+						}
+						sendErr(fmt.Errorf("%w: tool=%s period=%d", ErrRunawayToolArgs, curTool, runaway.DetectedPeriod()))
+						return
+					}
 				}
 			}
 		case "content_block_delta":
@@ -336,6 +414,13 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk)
 			case "input_json_delta":
 				if inTool {
 					toolArgs.WriteString(evt.Delta.PartialJSON)
+					if runaway.Write(evt.Delta.PartialJSON) {
+						if cancel != nil {
+							cancel()
+						}
+						sendErr(fmt.Errorf("%w: tool=%s period=%d", ErrRunawayToolArgs, curTool, runaway.DetectedPeriod()))
+						return
+					}
 				}
 			}
 		case "content_block_stop":
@@ -350,7 +435,10 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk)
 					Arguments: json.RawMessage(rawArgs),
 				}
 				inTool = false
-				if !send(StreamChunk{ToolCall: tc}) {
+				if !json.Valid([]byte(rawArgs)) {
+					// Hold invalid tool call until stop_reason arrives to distinguish max_tokens cutoff vs repairable JSON.
+					pendingBadTool = tc
+				} else if !send(StreamChunk{ToolCall: tc}) {
 					return
 				}
 			}
@@ -362,6 +450,31 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk)
 				usage.OutputTokens = evt.Usage.OutputTokens
 			}
 		case "message_stop":
+			sawMessageStop = true
+			if inTool {
+				sendErr(&CutoffToolCallError{
+					CallID:     curToolID,
+					ToolName:   curTool,
+					StopReason: stopReason,
+					RawArgs:    toolArgs.String(),
+				})
+				return
+			}
+			if pendingBadTool != nil {
+				if stopReason == "max_tokens" {
+					sendErr(&CutoffToolCallError{
+						CallID:     pendingBadTool.ID,
+						ToolName:   pendingBadTool.Name,
+						StopReason: stopReason,
+						RawArgs:    string(pendingBadTool.Arguments),
+					})
+					return
+				}
+				if !send(StreamChunk{ToolCall: pendingBadTool}) {
+					return
+				}
+				pendingBadTool = nil
+			}
 			u := usage
 			send(StreamChunk{Usage: &u, StopReason: stopReason, Done: true})
 			return
@@ -370,14 +483,52 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk)
 			if evt.Error != nil && evt.Error.Message != "" {
 				msg = evt.Error.Message
 			}
-			send(StreamChunk{Err: fmt.Errorf("%s", msg)})
+			if !emittedAny && checkCacheCompat && IsCacheControlError(200, msg) {
+				if cancel != nil {
+					cancel()
+				}
+				sendErr(&CacheControlUnsupportedError{StatusCode: 200, Detail: msg})
+				return
+			}
+			sendErr(fmt.Errorf("%s", msg))
 			return
 		}
 	}
 
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
-		send(StreamChunk{Err: err})
+		sendErr(err)
 		return
+	}
+	if inTool {
+		sr := stopReason
+		if sr == "" {
+			sr = "eof"
+		}
+		sendErr(&CutoffToolCallError{
+			CallID:     curToolID,
+			ToolName:   curTool,
+			StopReason: sr,
+			RawArgs:    toolArgs.String(),
+		})
+		return
+	}
+	if pendingBadTool != nil {
+		if !sawMessageStop || stopReason == "max_tokens" {
+			sr := stopReason
+			if sr == "" {
+				sr = "eof"
+			}
+			sendErr(&CutoffToolCallError{
+				CallID:     pendingBadTool.ID,
+				ToolName:   pendingBadTool.Name,
+				StopReason: sr,
+				RawArgs:    string(pendingBadTool.Arguments),
+			})
+			return
+		}
+		if !send(StreamChunk{ToolCall: pendingBadTool}) {
+			return
+		}
 	}
 	u := usage
 	send(StreamChunk{Usage: &u, StopReason: stopReason, Done: true})

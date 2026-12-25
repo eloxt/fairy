@@ -1,0 +1,757 @@
+package clienttools
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	_ "golang.org/x/image/webp"
+)
+
+const (
+	localDocMaxBytes            = 20 * 1024 * 1024 // 20 MiB
+	localDocExtractMaxBytes     = 128 * 1024       // 128 KiB extracted UTF-8
+	localDocParseTimeout        = 10 * time.Second
+	localDocxMaxEntries         = 256
+	localDocxMaxSingleEntry     = 8 * 1024 * 1024
+	localDocxMaxTotalUncomp     = 16 * 1024 * 1024
+	localDocxMaxCompressRatio   = 100
+	localDocxRatioCheckMinBytes = 4 * 1024 * 1024
+	localPDFMaxDecompStream     = 8 * 1024 * 1024
+	localPDFMaxTotalDecomp      = 32 * 1024 * 1024
+	localPDFMaxStreams          = 500
+	localImageMaxPixels         = 40_000_000
+	localImageMaxDim            = 20000
+)
+
+var (
+	magicPNG   = []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+	magicGIF87 = []byte("GIF87a")
+	magicGIF89 = []byte("GIF89a")
+	magicPDF   = []byte("%PDF-")
+	magicZIP   = []byte{'P', 'K', 0x03, 0x04}
+)
+
+// detectLocalImageMagic identifies PNG, JPEG, WebP, or GIF purely from magic bytes.
+func detectLocalImageMagic(data []byte) (string, bool) {
+	if len(data) >= len(magicPNG) && bytes.Equal(data[:len(magicPNG)], magicPNG) {
+		return "image/png", true
+	}
+	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return "image/jpeg", true
+	}
+	if len(data) >= 12 && bytes.Equal(data[0:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")) {
+		return "image/webp", true
+	}
+	if len(data) >= 6 && (bytes.Equal(data[:6], magicGIF87) || bytes.Equal(data[:6], magicGIF89)) {
+		return "image/gif", true
+	}
+	return "", false
+}
+
+// decodeAndResizeLocalImage decodes PNG/JPEG/WebP/GIF purely in Go and scales width <= 1024px as JPEG,
+// rejecting decompression-bomb dimensions before allocating pixel buffers.
+func decodeAndResizeLocalImage(data []byte) ([]byte, int, int, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("图片元数据解析失败：%w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, 0, 0, errors.New("图片尺寸无效")
+	}
+	if cfg.Width > localImageMaxDim || cfg.Height > localImageMaxDim || int64(cfg.Width)*int64(cfg.Height) > localImageMaxPixels {
+		return nil, 0, 0, fmt.Errorf("图片分辨率过大（%dx%d），已拒绝解码以防止内存溢出", cfg.Width, cfg.Height)
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("图片解码失败：%w", err)
+	}
+	b := img.Bounds()
+	jpegBytes, err := ResizeImageToJPEG(img, MaxCapturedImageWidth, DefaultJPEGQuality)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return jpegBytes, b.Dx(), b.Dy(), nil
+}
+
+// --- Pure-Go DOCX extraction (zip-bomb safe, zero CGO) ---
+
+func extractDocxTextLocal(ctx context.Context, data []byte) (string, bool, error) {
+	parseCtx, cancel := context.WithTimeout(ctx, localDocParseTimeout)
+	defer cancel()
+
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return "", false, errors.New("无效的 Word (.docx) 文件格式")
+	}
+	if len(zr.File) > localDocxMaxEntries {
+		return "", false, errors.New("Word 文档内部条目数量超限，已拒绝解析")
+	}
+
+	var (
+		hasDocumentXML bool
+		targetEntries  []*zip.File
+	)
+	for _, f := range zr.File {
+		if parseCtx.Err() != nil {
+			return "", false, errors.New("Word 文档解析超时")
+		}
+		name := f.Name
+		if strings.HasPrefix(name, "/") || strings.HasPrefix(name, "\\") || strings.Contains(name, "..") || strings.ContainsRune(name, '\\') {
+			return "", false, errors.New("Word 文档包含非法内部路径，已拒绝")
+		}
+		if f.UncompressedSize64 > localDocxMaxSingleEntry {
+			return "", false, errors.New("Word 文档解压体积超限，已拒绝")
+		}
+		if f.CompressedSize64 > 0 && f.UncompressedSize64 > localDocxRatioCheckMinBytes &&
+			f.UncompressedSize64/f.CompressedSize64 > localDocxMaxCompressRatio {
+			return "", false, errors.New("检测到异常压缩率，已拒绝解析该文档")
+		}
+		lower := strings.ToLower(name)
+		if lower == "word/document.xml" {
+			hasDocumentXML = true
+			targetEntries = append(targetEntries, f)
+		} else if (strings.HasPrefix(lower, "word/header") || strings.HasPrefix(lower, "word/footer")) && strings.HasSuffix(lower, ".xml") {
+			targetEntries = append(targetEntries, f)
+		}
+	}
+	if !hasDocumentXML {
+		return "", false, errors.New("无效的 Word (.docx) 文档（缺少正文内容）")
+	}
+
+	sort.Slice(targetEntries, func(i, j int) bool {
+		return localDocxEntryOrder(targetEntries[i].Name) < localDocxEntryOrder(targetEntries[j].Name)
+	})
+
+	var (
+		totalUncomp int64
+		sb          strings.Builder
+		truncated   bool
+	)
+	for _, f := range targetEntries {
+		if parseCtx.Err() != nil {
+			return "", false, errors.New("Word 文档解析超时")
+		}
+		rawXML, err := readLocalZipEntrySafe(f, &totalUncomp)
+		if err != nil {
+			return "", false, err
+		}
+		part, err := extractLocalWordXMLText(rawXML)
+		if err != nil {
+			return "", false, errors.New("Word 文档 XML 解析失败")
+		}
+		if part == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n")
+		}
+		rem := localDocExtractMaxBytes - sb.Len()
+		if rem <= 0 {
+			truncated = true
+			break
+		}
+		if len(part) > rem {
+			sb.WriteString(truncateUTF8BytesLocal(part, rem))
+			truncated = true
+			break
+		}
+		sb.WriteString(part)
+	}
+	return normalizeLocalDocText(sb.String()), truncated, nil
+}
+
+func localDocxEntryOrder(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.HasPrefix(lower, "word/header"):
+		return "0_" + lower
+	case lower == "word/document.xml":
+		return "1_" + lower
+	default:
+		return "2_" + lower
+	}
+}
+
+func readLocalZipEntrySafe(f *zip.File, totalUncomp *int64) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, errors.New("读取 Word 文档条目失败")
+	}
+	defer rc.Close()
+
+	remGlobal := localDocxMaxTotalUncomp - *totalUncomp
+	if remGlobal < 0 {
+		return nil, errors.New("Word 文档解压总体积超限，已拒绝")
+	}
+	maxRead := int64(localDocxMaxSingleEntry)
+	if remGlobal < maxRead {
+		maxRead = remGlobal
+	}
+	data, err := io.ReadAll(io.LimitReader(rc, maxRead+1))
+	if err != nil {
+		return nil, errors.New("解压 Word 文档失败")
+	}
+	if int64(len(data)) > maxRead {
+		return nil, errors.New("Word 文档解压体积超限，已拒绝")
+	}
+	if f.CompressedSize64 > 0 && int64(len(data)) > localDocxRatioCheckMinBytes &&
+		uint64(len(data))/f.CompressedSize64 > localDocxMaxCompressRatio {
+		return nil, errors.New("检测到异常压缩率，已拒绝解析该文档")
+	}
+	*totalUncomp += int64(len(data))
+	return data, nil
+}
+
+func extractLocalWordXMLText(rawXML []byte) (string, error) {
+	dec := xml.NewDecoder(bytes.NewReader(rawXML))
+	dec.Strict = false
+
+	var (
+		lines      []string
+		inTable    bool
+		inRow      bool
+		inCell     bool
+		rowCells   []string
+		cellBuf    strings.Builder
+		paraBuf    strings.Builder
+		inTextNode bool
+	)
+	flushPara := func() {
+		txt := strings.TrimSpace(paraBuf.String())
+		paraBuf.Reset()
+		if txt == "" {
+			return
+		}
+		if inCell {
+			if cellBuf.Len() > 0 {
+				cellBuf.WriteByte(' ')
+			}
+			cellBuf.WriteString(txt)
+			return
+		}
+		lines = append(lines, txt)
+	}
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "tbl":
+				inTable = true
+			case "tr":
+				if inTable {
+					inRow = true
+					rowCells = rowCells[:0]
+				}
+			case "tc":
+				if inRow {
+					inCell = true
+					cellBuf.Reset()
+				}
+			case "p":
+				paraBuf.Reset()
+			case "t":
+				inTextNode = true
+			case "tab":
+				paraBuf.WriteByte('\t')
+			case "br", "cr":
+				paraBuf.WriteByte('\n')
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "t":
+				inTextNode = false
+			case "p":
+				flushPara()
+			case "tc":
+				if inCell {
+					rowCells = append(rowCells, strings.TrimSpace(cellBuf.String()))
+					cellBuf.Reset()
+					inCell = false
+				}
+			case "tr":
+				if inRow {
+					if len(rowCells) > 0 {
+						lines = append(lines, "| "+strings.Join(rowCells, " | ")+" |")
+					}
+					rowCells = rowCells[:0]
+					inRow = false
+				}
+			case "tbl":
+				inTable = false
+			}
+		case xml.CharData:
+			if inTextNode {
+				paraBuf.Write(t)
+			}
+		}
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// --- Pure-Go zero-CGO PDF text extraction (FlateDecode + uncompressed content streams, page range aware) ---
+
+var (
+	rePDFStreamBlock = regexp.MustCompile(`(?s)<<(.*?)>>\s*stream\r?\n(.*?)\r?\nendstream`)
+	rePDFPageCount   = regexp.MustCompile(`/Type\s*/Page\b`)
+)
+
+func extractPDFTextLocal(ctx context.Context, data []byte, pageStart, pageEnd int) (text string, totalPages int, truncated bool, err error) {
+	if !bytes.HasPrefix(data, magicPDF) {
+		return "", 0, false, errors.New("无效的 PDF 文件格式")
+	}
+	parseCtx, cancel := context.WithTimeout(ctx, localDocParseTimeout)
+	defer cancel()
+
+	type pdfRes struct {
+		text       string
+		totalPages int
+		truncated  bool
+	}
+	ch := make(chan pdfRes, 1)
+	go func() {
+		defer func() {
+			if recover() != nil {
+				ch <- pdfRes{}
+			}
+		}()
+		t, pages, trunc := parsePDFContentStreams(parseCtx, data, pageStart, pageEnd)
+		ch <- pdfRes{text: t, totalPages: pages, truncated: trunc}
+	}()
+
+	select {
+	case r := <-ch:
+		return r.text, r.totalPages, r.truncated, nil
+	case <-parseCtx.Done():
+		return "", 0, true, errors.New("PDF 文件解析超时")
+	}
+}
+
+func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd int) (string, int, bool) {
+	streamLimitTruncated := false
+	pageTexts := make([]string, 0, 16)
+	var totalDecomp int64
+	streamCount := 0
+	pos := 0
+
+	for pos < len(data) {
+		if ctx.Err() != nil {
+			break
+		}
+		loc := rePDFStreamBlock.FindSubmatchIndex(data[pos:])
+		if loc == nil {
+			break
+		}
+		if streamCount >= localPDFMaxStreams {
+			streamLimitTruncated = true
+			break
+		}
+		streamCount++
+
+		dictStart, dictEnd := pos+loc[2], pos+loc[3]
+		bodyStart, bodyEnd := pos+loc[4], pos+loc[5]
+		nextPos := pos + loc[1]
+		if nextPos <= pos {
+			nextPos = pos + 1
+		}
+		pos = nextPos
+
+		if dictStart < 0 || dictEnd < dictStart || bodyStart < 0 || bodyEnd < bodyStart {
+			continue
+		}
+		dict := data[dictStart:dictEnd]
+		streamBody := data[bodyStart:bodyEnd]
+
+		raw := streamBody
+		if bytes.Contains(dict, []byte("/FlateDecode")) {
+			rem := localPDFMaxTotalDecomp - totalDecomp
+			if rem <= 0 {
+				streamLimitTruncated = true
+				break
+			}
+			limit := int64(localPDFMaxDecompStream)
+			if rem < limit {
+				limit = rem
+			}
+			dec, err := inflatePDFStreamSafe(streamBody, limit)
+			if err != nil {
+				continue
+			}
+			totalDecomp += int64(len(dec))
+			raw = dec
+		}
+
+		// Only extract from content streams that contain PDF text operators (BT ... ET).
+		if !bytes.Contains(raw, []byte("BT")) {
+			continue
+		}
+		extracted := extractTextFromPDFStream(raw)
+		if extracted != "" {
+			pageTexts = append(pageTexts, extracted)
+		}
+	}
+
+	if ctx.Err() != nil {
+		return "", len(pageTexts), true
+	}
+
+	totalPages := len(pageTexts)
+	if counted := len(rePDFPageCount.FindAllIndex(data, -1)); counted > totalPages {
+		totalPages = counted
+	}
+	if len(pageTexts) == 0 {
+		return "", totalPages, streamLimitTruncated
+	}
+
+	startIdx := 0
+	if pageStart > 1 {
+		startIdx = pageStart - 1
+	}
+	if startIdx >= len(pageTexts) {
+		return "", totalPages, streamLimitTruncated
+	}
+	endIdx := len(pageTexts)
+	if pageEnd > 0 && pageEnd < endIdx {
+		endIdx = pageEnd
+	}
+	if endIdx < startIdx {
+		endIdx = startIdx
+	}
+
+	var sb strings.Builder
+	truncated := streamLimitTruncated
+	for i := startIdx; i < endIdx; i++ {
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n")
+		}
+		header := fmt.Sprintf("--- 第 %d 页 ---\n", i+1)
+		chunk := header + pageTexts[i]
+		rem := localDocExtractMaxBytes - sb.Len()
+		if rem <= 0 {
+			truncated = true
+			break
+		}
+		if len(chunk) > rem {
+			sb.WriteString(truncateUTF8BytesLocal(chunk, rem))
+			truncated = true
+			break
+		}
+		sb.WriteString(chunk)
+	}
+	return normalizeLocalDocText(sb.String()), totalPages, truncated
+}
+
+func inflatePDFStreamSafe(compressed []byte, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = localPDFMaxDecompStream
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(bytes.TrimSpace(compressed)))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	out, err := io.ReadAll(io.LimitReader(zr, maxBytes+1))
+	if err != nil && len(out) == 0 {
+		return nil, err
+	}
+	if int64(len(out)) > maxBytes {
+		return out[:maxBytes], nil
+	}
+	return out, nil
+}
+
+// extractTextFromPDFStream parses PDF BT..ET text blocks and extracts literal (...) and hex <...> strings
+// passed to Tj, TJ, ', and " operators.
+func extractTextFromPDFStream(stream []byte) string {
+	var out strings.Builder
+	n := len(stream)
+	inBT := false
+
+	for i := 0; i < n; {
+		// Skip whitespace
+		if isPDFSpace(stream[i]) {
+			i++
+			continue
+		}
+		// Skip comments
+		if stream[i] == '%' {
+			for i < n && stream[i] != '\n' && stream[i] != '\r' {
+				i++
+			}
+			continue
+		}
+		if !inBT {
+			if i+2 <= n && stream[i] == 'B' && stream[i+1] == 'T' &&
+				(i == 0 || isPDFDelimOrSpace(stream[i-1])) &&
+				(i+2 == n || isPDFDelimOrSpace(stream[i+2])) {
+				inBT = true
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+
+		// Inside BT..ET
+		if i+2 <= n && stream[i] == 'E' && stream[i+1] == 'T' &&
+			(i == 0 || isPDFDelimOrSpace(stream[i-1])) &&
+			(i+2 == n || isPDFDelimOrSpace(stream[i+2])) {
+			inBT = false
+			if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
+				out.WriteByte('\n')
+			}
+			i += 2
+			continue
+		}
+
+		switch stream[i] {
+		case '(':
+			decoded, nextIdx := readPDFLiteralString(stream, i)
+			if decoded != "" {
+				out.WriteString(decoded)
+			}
+			i = nextIdx
+		case '<':
+			if i+1 < n && stream[i+1] == '<' {
+				i += 2
+				continue
+			}
+			decoded, nextIdx := readPDFHexString(stream, i)
+			if decoded != "" {
+				out.WriteString(decoded)
+			}
+			i = nextIdx
+		case '[':
+			// TJ array: contains literal strings, hex strings, and kerning numbers
+			i++
+			for i < n && stream[i] != ']' {
+				if stream[i] == '(' {
+					decoded, nextIdx := readPDFLiteralString(stream, i)
+					out.WriteString(decoded)
+					i = nextIdx
+				} else if stream[i] == '<' && (i+1 >= n || stream[i+1] != '<') {
+					decoded, nextIdx := readPDFHexString(stream, i)
+					out.WriteString(decoded)
+					i = nextIdx
+				} else if stream[i] == '-' || (stream[i] >= '0' && stream[i] <= '9') {
+					start := i
+					i++
+					for i < n && ((stream[i] >= '0' && stream[i] <= '9') || stream[i] == '.') {
+						i++
+					}
+					if num, err := strconv.ParseFloat(string(stream[start:i]), 64); err == nil && num <= -180 {
+						out.WriteByte(' ')
+					}
+				} else {
+					i++
+				}
+			}
+			if i < n && stream[i] == ']' {
+				i++
+			}
+		default:
+			start := i
+			for i < n && !isPDFDelimOrSpace(stream[i]) {
+				i++
+			}
+			if i == start {
+				i++
+				continue
+			}
+			tok := string(stream[start:i])
+			if tok == "T*" || tok == "TD" || tok == "Td" || tok == "'" || tok == `"` {
+				if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
+					out.WriteByte('\n')
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(out.String())
+}
+
+func readPDFLiteralString(buf []byte, start int) (string, int) {
+	n := len(buf)
+	if start >= n || buf[start] != '(' {
+		return "", start + 1
+	}
+	var raw []byte
+	depth := 1
+	i := start + 1
+	for i < n && depth > 0 {
+		c := buf[i]
+		if c == '\\' && i+1 < n {
+			i++
+			esc := buf[i]
+			switch esc {
+			case 'n':
+				raw = append(raw, '\n')
+			case 'r':
+				raw = append(raw, '\r')
+			case 't':
+				raw = append(raw, '\t')
+			case 'b':
+				raw = append(raw, '\b')
+			case 'f':
+				raw = append(raw, '\f')
+			case '(', ')', '\\':
+				raw = append(raw, esc)
+			case '\r':
+				if i+1 < n && buf[i+1] == '\n' {
+					i++
+				}
+			case '\n':
+				// line continuation
+			default:
+				if esc >= '0' && esc <= '7' {
+					oct := int(esc - '0')
+					for k := 0; k < 2 && i+1 < n && buf[i+1] >= '0' && buf[i+1] <= '7'; k++ {
+						i++
+						oct = oct*8 + int(buf[i]-'0')
+					}
+					raw = append(raw, byte(oct&0xFF))
+				} else {
+					raw = append(raw, esc)
+				}
+			}
+			i++
+			continue
+		}
+		if c == '(' {
+			depth++
+			raw = append(raw, c)
+		} else if c == ')' {
+			depth--
+			if depth > 0 {
+				raw = append(raw, c)
+			}
+		} else {
+			raw = append(raw, c)
+		}
+		i++
+	}
+	return decodePDFStringBytes(raw), i
+}
+
+func readPDFHexString(buf []byte, start int) (string, int) {
+	n := len(buf)
+	if start >= n || buf[start] != '<' {
+		return "", start + 1
+	}
+	var hexChars []byte
+	i := start + 1
+	for i < n && buf[i] != '>' {
+		if !isPDFSpace(buf[i]) {
+			hexChars = append(hexChars, buf[i])
+		}
+		i++
+	}
+	if i < n && buf[i] == '>' {
+		i++
+	}
+	if len(hexChars)%2 == 1 {
+		hexChars = append(hexChars, '0')
+	}
+	decoded, err := hex.DecodeString(string(hexChars))
+	if err != nil {
+		return "", i
+	}
+	return decodePDFStringBytes(decoded), i
+}
+
+func decodePDFStringBytes(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	// UTF-16BE with BOM
+	if len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+		u16 := make([]uint16, 0, (len(raw)-2)/2)
+		for i := 2; i+1 < len(raw); i += 2 {
+			u16 = append(u16, uint16(raw[i])<<8|uint16(raw[i+1]))
+		}
+		return string(utf16.Decode(u16))
+	}
+	if utf8.Valid(raw) {
+		return string(raw)
+	}
+	// Fallback Latin-1 / PDFDocEncoding
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	for _, b := range raw {
+		if b >= 0x20 || b == '\n' || b == '\r' || b == '\t' {
+			sb.WriteRune(rune(b))
+		}
+	}
+	return sb.String()
+}
+
+func isPDFSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f' || b == 0
+}
+
+func isPDFDelimOrSpace(b byte) bool {
+	if isPDFSpace(b) {
+		return true
+	}
+	switch b {
+	case '(', ')', '<', '>', '[', ']', '{', '}', '/', '%':
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeLocalDocText(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	blankRun := 0
+	for _, line := range lines {
+		trimmed := strings.TrimRight(line, " \t")
+		if trimmed == "" {
+			blankRun++
+			if blankRun <= 2 {
+				out = append(out, "")
+			}
+			continue
+		}
+		blankRun = 0
+		out = append(out, trimmed)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+func truncateUTF8BytesLocal(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}

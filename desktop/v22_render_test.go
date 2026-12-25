@@ -819,11 +819,11 @@ func TestHeadlessV22_ChatReadOnlyStatusAndSixStateApprovalsMainAndStandalone(t *
 		t.Fatalf("expected clean assistant reply after read-only tool completion, texts=%v", tt.Texts())
 	}
 
-	// Composer stays non-blocking even while pending cards exist
+	// Composer stays non-blocking even while pending cards exist (V2.4.1 switches placeholder to verbal approval hint)
 	tt.Frame()
 	foundComposer := false
 	for _, ai := range tt.AccessAll() {
-		if ai.Focusable && strings.Contains(ai.Name, "给 Fairy 发消息") && !ai.Disabled {
+		if ai.Focusable && (strings.Contains(ai.Name, "给 Fairy 发消息") || strings.Contains(ai.Name, "可直接回复确认、取消或修改要求")) && !ai.Disabled {
 			foundComposer = true
 			break
 		}

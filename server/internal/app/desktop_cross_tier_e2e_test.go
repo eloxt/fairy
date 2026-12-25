@@ -11,16 +11,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/server/internal/connector"
 	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/shared/filesecurity"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -1626,5 +1631,1282 @@ func TestCrossTierV23_SchedulesNotificationsApprovalsAndUsageE2E(t *testing.T) {
 	}
 	if len(owner.CachedSchedules().Active) != 0 {
 		t.Fatalf("expected workBot schedules cleaned on server as well, got %+v", owner.CachedSchedules())
+	}
+}
+
+// TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch verifies real wire
+// contracts between desktop/model (AppState + Client + LocalStore) and server/internal/app
+// for V2.4-A & V2.4.1 without mocking HTTP:
+// 1. Admin Web Search 4-provider config (GET/PUT/POST /test) + masked key preservation.
+// 2. Live <fairy_status> -> SSE status + web_search Citations persisted cleanly in server & desktop SQLite
+//    with ZERO <fairy_status> leakage into Message.Content and ZERO read-only tool traces persisted.
+// 3. L2 write approval with remember_for_turn_scope="same_tool" submitted via desktop ApproveToolApprovalWithRemember.
+// 4. Verbal edit while an approval card is pending supersedes old card with cancel_reason="superseded_by_verbal_edit".
+func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *testing.T) {
+	mockWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{
+					"title":          "Fairy V2.4 发布公告",
+					"url":            "https://docs.fairy.example/v24",
+					"content":        "Fairy V2.4 带来联网搜索与原生 Shimmer 状态。",
+					"published_date": "2026-12-24",
+				},
+			},
+		})
+	}))
+	t.Cleanup(mockWeb.Close)
+
+	up := newV22MockUpstream(t)
+	fp := llm.NewFakeProvider()
+
+	var (
+		mu              sync.Mutex
+		pendingEditID   string
+		searchTurnCalls atomic.Int32
+	)
+
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "memory extractor") {
+			return llm.FakeStreamStep{Chunks: []string{`[]`}}
+		}
+		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "fast tool router") {
+			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["gmail_send_message"]}`}}
+		}
+
+		// Handle tool_result continuations first
+		if len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Role == llm.RoleTool {
+			lastTool := req.Messages[len(req.Messages)-1]
+			trID := ""
+			trContent := lastTool.Content
+			if lastTool.ToolResult != nil {
+				trID = lastTool.ToolResult.CallID
+				if trContent == "" {
+					trContent = lastTool.ToolResult.Content
+				}
+			}
+			if trID == "ws-cross-1" || strings.Contains(trContent, "docs.fairy.example") {
+				return llm.FakeStreamStep{
+					Chunks: []string{"<fairy_status>正在整理来源</fairy_status>\n", "Fairy V2.4 已支持联网搜索与来源引用[1]。"},
+					Usage:  llm.TokenUsage{InputTokens: 160, OutputTokens: 25},
+				}
+			}
+			if trID == "ve-cross-1" || strings.Contains(trContent, "superseded_by_verbal_edit") || strings.Contains(trContent, `"status":"canceled"`) {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "g-revised",
+						Name:      "gmail_send_message",
+						Arguments: json.RawMessage(`{"to":"new@example.com","subject":"Revised","body":"Updated content"}`),
+					}},
+					Usage: llm.TokenUsage{InputTokens: 140, OutputTokens: 20},
+				}
+			}
+			// If the server self-healed a lazy tool call (not yet executed), fall through to re-issue the tool call.
+			if !strings.Contains(trContent, "loaded") && !strings.Contains(trContent, "已加载") && !strings.Contains(trContent, "retry") {
+				return llm.FakeStreamStep{
+					Chunks: []string{"已处理完成。"},
+					Usage:  llm.TokenUsage{InputTokens: 100, OutputTokens: 10},
+				}
+			}
+		}
+
+		// Inspect latest user message
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Content
+				if idx := strings.LastIndex(lastUser, "</retrieved_context>"); idx >= 0 {
+					lastUser = strings.TrimSpace(lastUser[idx+len("</retrieved_context>"):])
+				}
+				break
+			}
+		}
+
+		switch {
+		case strings.Contains(lastUser, "搜索一下 Fairy V2.4"):
+			searchTurnCalls.Add(1)
+			return llm.FakeStreamStep{
+				Chunks: []string{"<fairy_status>正在联网搜索 Fairy V2.4</fairy_status>\n"},
+				ToolCalls: []llm.ToolCall{{
+					ID:        "ws-cross-1",
+					Name:      "web_search",
+					Arguments: json.RawMessage(`{"query":"Fairy V2.4"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 20},
+			}
+		case strings.Contains(lastUser, "发邮件给 rem@example.com"):
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "g-rem-1",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"rem@example.com","subject":"V2.4","body":"Remember test"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 20},
+			}
+		case strings.Contains(lastUser, "发邮件给 old@example.com"):
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "g-old-1",
+					Name:      "gmail_send_message",
+					Arguments: json.RawMessage(`{"to":"old@example.com","subject":"Draft","body":"Old body"}`),
+				}},
+				Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 20},
+			}
+		case strings.Contains(lastUser, "改发给 new@example.com"):
+			mu.Lock()
+			targetID := pendingEditID
+			mu.Unlock()
+			args, _ := json.Marshal(map[string]any{"approval_id": targetID, "decision": "edit"})
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "ve-cross-1",
+					Name:      "approval_decide",
+					Arguments: args,
+				}},
+				Usage: llm.TokenUsage{InputTokens: 140, OutputTokens: 20},
+			}
+		default:
+			return llm.FakeStreamStep{Chunks: []string{"收到。"}, Usage: llm.TokenUsage{InputTokens: 60, OutputTokens: 5}}
+		}
+	}
+
+	env, token, bot := newV24ATestEnv(t, fp, up, mockWeb.Client(), mockWeb.Client())
+	connectV24AGoogle(t, env, token)
+	ctx := context.Background()
+
+	owner := newDesktopStateForServer(t, env.server.URL, "desktop-v24a-owner")
+	if err := owner.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("owner.SelectBot: %v", err)
+	}
+
+	waitRunIdle := func(desc string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if owner.ActiveRunForBot(bot.ID) == nil {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for run idle (%s)", desc)
+	}
+
+	// --- 1. Admin Web Search config via desktop AppState ---
+	savedWS, err := owner.UpdateAdminWebSearchConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled:        true,
+		Provider:       protocol.WebSearchProviderTavily,
+		BaseURL:        mockWeb.URL + "/tavily/search",
+		APIKey:         "tvly-cross-tier-secret-key",
+		TimeoutSeconds: 10,
+	})
+	if err != nil || !savedWS.Enabled || !savedWS.HasAPIKey || savedWS.APIKeyMasked == "tvly-cross-tier-secret-key" {
+		t.Fatalf("UpdateAdminWebSearchConfig failed: %+v err=%v", savedWS, err)
+	}
+	testWS, err := owner.TestAdminWebSearch(ctx, protocol.TestWebSearchRequest{Query: "Fairy V2.4"})
+	if err != nil || !testWS.OK || testWS.Count != 1 || len(testWS.Citations) != 1 {
+		t.Fatalf("TestAdminWebSearch failed: %+v err=%v", testWS, err)
+	}
+
+	// --- 2. <fairy_status> + web_search Citations -> persisted in server & desktop SQLite with ZERO tag leakage ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "搜索一下 Fairy V2.4 新特性", nil); err != nil {
+		t.Fatalf("SendMessage web_search: %v", err)
+	}
+	waitRunIdle("web_search turn")
+	if searchTurnCalls.Load() != 1 {
+		t.Fatalf("expected web_search LLM turn invoked once, got %d", searchTurnCalls.Load())
+	}
+
+	cachedMsgs, err := owner.Store.ListMessages(owner.CurrentUser.Peek().ID, bot.ID, 20)
+	if err != nil {
+		t.Fatalf("LocalStore.ListMessages: %v", err)
+	}
+	var searchReply *protocol.MessageDTO
+	for i := range cachedMsgs {
+		if cachedMsgs[i].Role == protocol.MessageRoleAssistant && strings.Contains(cachedMsgs[i].Content, "Fairy V2.4 已支持联网搜索") {
+			searchReply = &cachedMsgs[i]
+		}
+	}
+	if searchReply == nil {
+		t.Fatalf("expected web_search assistant reply persisted in desktop SQLite, got %+v", cachedMsgs)
+	}
+	if strings.Contains(searchReply.Content, "<fairy_status>") || strings.Contains(searchReply.Content, "</fairy_status>") {
+		t.Fatalf("desktop persisted content leaked <fairy_status>: %q", searchReply.Content)
+	}
+	if len(searchReply.Citations) != 1 || searchReply.Citations[0].URL != "https://docs.fairy.example/v24" {
+		t.Fatalf("expected web_search Citations persisted in desktop SQLite, got %+v", searchReply.Citations)
+	}
+	for _, tr := range searchReply.ToolTraces {
+		if tr.ToolName == "web_search" {
+			t.Fatalf("read-only web_search must NOT persist a receipt trace, got %+v", searchReply.ToolTraces)
+		}
+	}
+
+	// --- 3. L2 approval with remember_for_turn_scope="same_tool" ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "发邮件给 rem@example.com", nil); err != nil {
+		t.Fatalf("SendMessage L2 remember: %v", err)
+	}
+	waitRunIdle("L2 approval pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("RefreshMessages after L2 pause: %v", err)
+	}
+	var l2Card *protocol.ToolApprovalDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Approvals {
+			if m.Approvals[i].Status == protocol.ToolApprovalPending && m.Approvals[i].ToolName == "gmail_send_message" {
+				cp := m.Approvals[i]
+				l2Card = &cp
+			}
+		}
+	}
+	if l2Card == nil || !l2Card.AllowRememberForTurn {
+		t.Fatalf("expected pending L2 gmail_send_message card with AllowRememberForTurn=true, got %+v", l2Card)
+	}
+	apResp, err := owner.ApproveToolApprovalWithRemember(ctx, *l2Card, true)
+	if err != nil || apResp.Approval.Status != protocol.ToolApprovalSucceeded {
+		t.Fatalf("ApproveToolApprovalWithRemember failed: resp=%+v err=%v", apResp, err)
+	}
+	waitRunIdle("L2 approval resume")
+	if up.gmailSendCount.Load() != 1 {
+		t.Fatalf("expected gmail_send_message executed once, got %d", up.gmailSendCount.Load())
+	}
+
+	// --- 4. Verbal edit supersedes prior pending card with cancel_reason="superseded_by_verbal_edit" ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "发邮件给 old@example.com", nil); err != nil {
+		t.Fatalf("SendMessage verbal edit setup: %v", err)
+	}
+	waitRunIdle("verbal edit setup pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("RefreshMessages before verbal edit: %v", err)
+	}
+	var oldCardID string
+	for _, m := range owner.Messages.Peek() {
+		for _, a := range m.Approvals {
+			if a.Status == protocol.ToolApprovalPending && a.ToolName == "gmail_send_message" {
+				oldCardID = a.ID
+			}
+		}
+	}
+	if oldCardID == "" {
+		t.Fatalf("expected pending card before verbal edit")
+	}
+	mu.Lock()
+	pendingEditID = oldCardID
+	mu.Unlock()
+
+	if _, err := owner.SendMessage(ctx, bot.ID, "改发给 new@example.com", nil); err != nil {
+		t.Fatalf("SendMessage verbal edit: %v", err)
+	}
+	waitRunIdle("verbal edit turn")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("RefreshMessages after verbal edit: %v", err)
+	}
+
+	var sawSuperseded, sawFreshPending bool
+	for _, m := range owner.Messages.Peek() {
+		for _, a := range m.Approvals {
+			if a.ID == oldCardID && a.Status == protocol.ToolApprovalCanceled && a.CancelReason == "superseded_by_verbal_edit" {
+				sawSuperseded = true
+			}
+			if a.ID != oldCardID && a.Status == protocol.ToolApprovalPending && a.ToolName == "gmail_send_message" {
+				sawFreshPending = true
+			}
+		}
+	}
+	if !sawSuperseded || !sawFreshPending {
+		t.Fatalf("expected old card superseded_by_verbal_edit and fresh pending card in desktop timeline; sawSuperseded=%v sawFreshPending=%v", sawSuperseded, sawFreshPending)
+	}
+}
+
+type crossTierScreenCapturer struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (c *crossTierScreenCapturer) HasAccess() bool { return true }
+func (c *crossTierScreenCapturer) ListWindows(_ context.Context) ([]clienttools.ScreenWindowInfo, error) {
+	return []clienttools.ScreenWindowInfo{{ID: 1, Title: "Main", App: "Fairy"}}, nil
+}
+func (c *crossTierScreenCapturer) CaptureFull(_ context.Context) (*image.RGBA, error) {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+	img := image.NewRGBA(image.Rect(0, 0, 2560, 1440))
+	for y := 0; y < 1440; y += 16 {
+		for x := 0; x < 2560; x += 16 {
+			img.SetRGBA(x, y, color.RGBA{R: 22, G: 154, B: 86, A: 255})
+		}
+	}
+	return img, nil
+}
+func (c *crossTierScreenCapturer) CaptureWindow(ctx context.Context, _ uint64) (*image.RGBA, error) {
+	return c.CaptureFull(ctx)
+}
+
+type crossTierPermChecker struct{}
+
+func (crossTierPermChecker) CheckScreenRecording() (bool, bool, error) { return true, true, nil }
+func (crossTierPermChecker) OpenScreenRecordingSettings() error        { return nil }
+
+type crossTierClipboard struct {
+	mu   sync.Mutex
+	text string
+}
+
+func (c *crossTierClipboard) ReadText() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.text
+}
+func (c *crossTierClipboard) WriteText(s string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.text = s
+}
+func (c *crossTierClipboard) ReadImage() []byte { return nil }
+
+type crossTierOpener struct {
+	mu   sync.Mutex
+	urls []string
+}
+
+func (o *crossTierOpener) OpenExternal(u string) error {
+	o.mu.Lock()
+	o.urls = append(o.urls, u)
+	o.mu.Unlock()
+	return nil
+}
+func (o *crossTierOpener) OpenPath(string) error   { return nil }
+func (o *crossTierOpener) RevealItem(string) error { return nil }
+func (o *crossTierOpener) LaunchApp(string) error  { return nil }
+
+// TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation verifies the full
+// V2.4-B stack between real desktop/model + desktop/clienttools (WSClient + Executor) and the
+// real server/internal/app HTTP/SSE/WebSocket server:
+// 1. Real WS header-only auth + live zero-privacy capabilities_update (alias only, zero abs path)
+// 2. Real WS roundtrip for screen_capture (2560x1440 -> <=1024px JPEG), clipboard_write, open_resource
+// 3. Real SSE streaming & SQLite persistence of ui_chart, ui_widget, and todo_write
+// 4. Real ask_user_question pause -> desktop AnswerToolQuestion -> resumed completion
+// 5. Per-bot allow_client_tools=false isolation & Logout WS disconnect
+func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(t *testing.T) {
+	fp := llm.NewFakeProvider()
+	var (
+		mu               sync.Mutex
+		sawMultimodalImg bool
+		turn3ToolNames   []string
+		step             atomic.Int32
+	)
+	validIcon := protocol.ValidBotAvatarIcons[0]
+
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if req.DisableThinking && len(req.Tools) == 0 {
+			return llm.FakeStreamStep{Chunks: []string{`[]`}, StopReason: "end_turn"}
+		}
+
+		for _, m := range req.Messages {
+			if m.Role == llm.RoleTool && m.ToolResult != nil && len(m.ToolResult.Images) > 0 {
+				mu.Lock()
+				sawMultimodalImg = true
+				mu.Unlock()
+			}
+		}
+
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Content
+				if idx := strings.LastIndex(lastUser, "</retrieved_context>"); idx >= 0 {
+					lastUser = strings.TrimSpace(lastUser[idx+len("</retrieved_context>"):])
+				}
+				break
+			}
+		}
+
+		// Turn 3: bot isolation check (allow_client_tools=false)
+		if strings.Contains(lastUser, "检查单助手隔离") {
+			mu.Lock()
+			turn3ToolNames = nil
+			for _, td := range req.Tools {
+				turn3ToolNames = append(turn3ToolNames, td.Name)
+			}
+			mu.Unlock()
+			return llm.FakeStreamStep{
+				Chunks:     []string{"该助手已关闭本机工具。"},
+				Usage:      llm.TokenUsage{InputTokens: 40, OutputTokens: 15},
+				StopReason: "end_turn",
+			}
+		}
+
+		// Turn 2: ask_user_question -> resume
+		if strings.Contains(lastUser, "启动结构化提问") {
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil && m.ToolResult.Name == "ask_user_question" {
+					return llm.FakeStreamStep{
+						Chunks:     []string{"已按你的回答采用 PDF 格式。"},
+						Usage:      llm.TokenUsage{InputTokens: 50, OutputTokens: 20},
+						StopReason: "end_turn",
+					}
+				}
+			}
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:   "cross_q_1",
+					Name: "ask_user_question",
+					Arguments: json.RawMessage(`{
+						"questions": [{
+							"id": "fmt",
+							"prompt": "请选择导出格式",
+							"options": [
+								{"id": "pdf", "label": "PDF", "recommended": true},
+								{"id": "md", "label": "Markdown"}
+							]
+						}]
+					}`),
+				}},
+				Usage:      llm.TokenUsage{InputTokens: 45, OutputTokens: 20},
+				StopReason: "tool_use",
+			}
+		}
+
+		// Turn 1: full WS local tools + native UI blocks + todo_write
+		cur := step.Add(1)
+		u := llm.TokenUsage{InputTokens: 60, OutputTokens: 30}
+		switch cur {
+		case 1:
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					{
+						ID:        "cross_search_1",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"screen clipboard open chart widget"}`),
+					},
+					{
+						ID:   "cross_todo_1",
+						Name: "todo_write",
+						Arguments: json.RawMessage(`{"items":[
+							{"id":"s1","title":"执行本机工具","status":"in_progress"},
+							{"id":"s2","title":"生成图表卡片","status":"pending"},
+							{"id":"s3","title":"汇总结论","status":"pending"}
+						]}`),
+					},
+				},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		case 2:
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					{
+						ID:        "cross_sc_1",
+						Name:      "screen_capture",
+						Arguments: json.RawMessage(`{"region":"full"}`),
+					},
+					{
+						ID:        "cross_cb_1",
+						Name:      "clipboard_write",
+						Arguments: json.RawMessage(`{"text":"Fairy V2.4-B E2E"}`),
+					},
+					{
+						ID:        "cross_open_1",
+						Name:      "open_resource",
+						Arguments: json.RawMessage(`{"action":"url","target":"https://docs.eloxt.cn"}`),
+					},
+					{
+						ID:   "cross_chart_1",
+						Name: "ui_chart",
+						Arguments: json.RawMessage(`{
+							"chart_type": "bar",
+							"title": "跨层性能对比",
+							"labels": ["V2.4-A", "V2.4-B"],
+							"series": [{"name": "得分", "values": [90, 99], "semantic_tone": "emerald"}]
+						}`),
+					},
+					{
+						ID:   "cross_widget_1",
+						Name: "ui_widget",
+						Arguments: json.RawMessage(`{
+							"widget_type": "summary_card",
+							"summary_card": {
+								"icon_id": "` + validIcon + `",
+								"title": "端云联动完成",
+								"bullets": ["WS 通道已打通", "截屏与剪贴板已执行", "原生图表与摘要卡已持久化"]
+							}
+						}`),
+					},
+					{
+						ID:   "cross_todo_2",
+						Name: "todo_write",
+						Arguments: json.RawMessage(`{"items":[
+							{"id":"s1","title":"执行本机工具","status":"completed"},
+							{"id":"s2","title":"生成图表卡片","status":"completed"},
+							{"id":"s3","title":"汇总结论","status":"completed"}
+						]}`),
+					},
+				},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		default:
+			return llm.FakeStreamStep{
+				Chunks:     []string{"端云工具与原生图表均已执行完毕。"},
+				Usage:      u,
+				StopReason: "end_turn",
+			}
+		}
+	}
+
+	env, token, bot := newV24ATestEnv(t, fp, nil, nil, nil)
+	ctx := context.Background()
+
+	// Ensure active default model supports vision for screen_capture.
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/models", token, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4-vision-cross",
+		DisplayName:     "Claude Vision Cross",
+		SupportsVision:  true,
+		SupportsTools:   true,
+		SupportsCaching: true,
+		ContextWindow:   200000,
+		MaxOutputTokens: 4096,
+		IsEnabled:       true,
+		IsDefault:       true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create vision model status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	// Real desktop AppState with injected deterministic OS adapters for clienttools.Executor.
+	fakeScreen := &crossTierScreenCapturer{}
+	fakeCB := &crossTierClipboard{}
+	fakeOpener := &crossTierOpener{}
+
+	owner := newDesktopStateForServer(t, env.server.URL, "desktop-v24b-cross")
+	owner.SetClientToolsDependencies(clienttools.Dependencies{
+		Platform:   "darwin",
+		Screen:     fakeScreen,
+		Permission: crossTierPermChecker{},
+		Clipboard:  fakeCB,
+		Resource:   fakeOpener,
+	})
+	if err := owner.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("owner.SelectBot: %v", err)
+	}
+	owner.StartRealtimeLoopIfReady()
+	owner.StartClientToolsWSIfReady()
+
+	// Wait until real desktop WSClient connects to real server Hub.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if owner.ClientToolsWSConnected() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !owner.ClientToolsWSConnected() {
+		t.Fatalf("expected real desktop WSClient connected to server Hub")
+	}
+
+	// Enable local tools + allow_all + add authorized directory -> live capabilities_update with zero absolute path leak.
+	if err := owner.UpdateLocalToolsConfig(func(cfg *model.LocalToolsConfig) {
+		cfg.PermissionMode = protocol.ClientPermissionAllowAll
+		cfg.AllowScreenCapture = true
+		cfg.AllowClipboard = true
+		cfg.AllowOpenResource = true
+	}); err != nil {
+		t.Fatalf("UpdateLocalToolsConfig: %v", err)
+	}
+	if err := owner.AddAuthorizedDirs([]string{"/Users/secretowner/TopSecretVault/ProjectAlpha"}); err != nil {
+		t.Fatalf("AddAuthorizedDirs: %v", err)
+	}
+
+	// Wait for server Hub to receive live capabilities_update.
+	deadline = time.Now().Add(3 * time.Second)
+	var serverCaps protocol.ClientCapabilitiesDTO
+	for time.Now().Before(deadline) {
+		if rec, err := env.app.ClientToolsHub.GetPresence(ctx, owner.CurrentUser.Peek().ID, owner.ClientInstanceID()); err == nil && rec != nil &&
+			rec.Capabilities.ScreenCapture && rec.Capabilities.ClipboardWrite && rec.Capabilities.OpenResource && rec.Capabilities.AuthorizedDirCount == 1 {
+			serverCaps = rec.Capabilities
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if serverCaps.AuthorizedDirCount != 1 || len(serverCaps.AuthorizedDirAliases) != 1 || serverCaps.AuthorizedDirAliases[0] != "ProjectAlpha" {
+		t.Fatalf("expected server Hub capabilities with alias ProjectAlpha, got %+v", serverCaps)
+	}
+	capsJSON, _ := json.Marshal(serverCaps)
+	if strings.Contains(string(capsJSON), "secretowner") || strings.Contains(string(capsJSON), "TopSecretVault") {
+		t.Fatalf("server Hub capabilities leaked absolute path: %s", string(capsJSON))
+	}
+
+	waitRunIdle := func(desc string) {
+		t.Helper()
+		dl := time.Now().Add(6 * time.Second)
+		for time.Now().Before(dl) {
+			if owner.ActiveRunForBot(bot.ID) == nil {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for run idle (%s)", desc)
+	}
+
+	// --- Turn 1: Real WS roundtrip + Native UI blocks + Todo persistence ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "截屏、复制并打开文档，再画图总结", nil); err != nil {
+		t.Fatalf("SendMessage turn 1: %v", err)
+	}
+	waitRunIdle("V2.4-B WS tools + UI blocks")
+
+	fakeScreen.mu.Lock()
+	screenCalls := fakeScreen.calls
+	fakeScreen.mu.Unlock()
+	if screenCalls != 1 {
+		t.Fatalf("expected desktop screen_capture invoked once over real WS, got %d", screenCalls)
+	}
+	mu.Lock()
+	gotImg := sawMultimodalImg
+	mu.Unlock()
+	if !gotImg {
+		t.Fatalf("expected real server LLM to receive scaled JPEG multimodal image from desktop WS")
+	}
+	if gotCB := fakeCB.ReadText(); gotCB != "Fairy V2.4-B E2E" {
+		t.Fatalf("expected desktop clipboard updated over real WS, got %q", gotCB)
+	}
+	fakeOpener.mu.Lock()
+	openedURLs := append([]string(nil), fakeOpener.urls...)
+	fakeOpener.mu.Unlock()
+	if len(openedURLs) != 1 || openedURLs[0] != "https://docs.eloxt.cn" {
+		t.Fatalf("expected desktop open_resource opened https://docs.eloxt.cn over real WS, got %v", openedURLs)
+	}
+
+	// Verify UIBlocks & TodoItems persisted in desktop SQLite cache.
+	cachedMsgs, err := owner.Store.ListMessages(owner.CurrentUser.Peek().ID, bot.ID, 20)
+	if err != nil {
+		t.Fatalf("LocalStore.ListMessages: %v", err)
+	}
+	var turn1Asst *protocol.MessageDTO
+	for i := range cachedMsgs {
+		if cachedMsgs[i].Role == protocol.MessageRoleAssistant && strings.Contains(cachedMsgs[i].Content, "端云工具与原生图表均已执行完毕") {
+			turn1Asst = &cachedMsgs[i]
+		}
+	}
+	if turn1Asst == nil {
+		t.Fatalf("expected turn 1 assistant message in desktop SQLite, got %+v", cachedMsgs)
+	}
+	if len(turn1Asst.UIBlocks) != 2 {
+		t.Fatalf("expected 2 persisted UIBlocks (chart + summary_card), got %d (%+v)", len(turn1Asst.UIBlocks), turn1Asst.UIBlocks)
+	}
+	if len(turn1Asst.TodoItems) != 3 || turn1Asst.TodoItems[2].Status != protocol.TodoStatusCompleted {
+		t.Fatalf("expected 3 completed TodoItems persisted, got %+v", turn1Asst.TodoItems)
+	}
+
+	// --- Turn 2: Real ask_user_question -> desktop AnswerToolQuestion -> resumed completion ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "启动结构化提问", nil); err != nil {
+		t.Fatalf("SendMessage turn 2: %v", err)
+	}
+	waitRunIdle("ask_user_question pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot refresh after question pause: %v", err)
+	}
+	var pendingQ *protocol.ToolQuestionDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Questions {
+			if m.Questions[i].Status == protocol.ToolQuestionPending {
+				cp := m.Questions[i]
+				pendingQ = &cp
+			}
+		}
+	}
+	if pendingQ == nil {
+		t.Fatalf("expected pending ToolQuestionDTO on desktop timeline")
+	}
+	decResp, err := owner.AnswerToolQuestion(ctx, *pendingQ, []protocol.ToolQuestionAnswerDTO{
+		{QuestionID: "fmt", SelectedOptionIDs: []string{"pdf"}},
+	})
+	if err != nil || decResp.Question.Status != protocol.ToolQuestionAnswered {
+		t.Fatalf("AnswerToolQuestion failed: resp=%+v err=%v", decResp, err)
+	}
+	waitRunIdle("ask_user_question resume")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot refresh after question resume: %v", err)
+	}
+	sawResumedAnswer := false
+	for _, m := range owner.Messages.Peek() {
+		if m.Role == protocol.MessageRoleAssistant && strings.Contains(m.Content, "已按你的回答采用 PDF 格式") {
+			sawResumedAnswer = true
+		}
+	}
+	if !sawResumedAnswer {
+		t.Fatalf("expected resumed assistant reply after AnswerToolQuestion")
+	}
+
+	// --- Turn 3: Per-bot isolation (allow_client_tools=false) hides all client local tools ---
+	allowFalse := false
+	updatedBot, err := owner.UpdateBot(ctx, bot.ID, protocol.UpdateBotRequest{
+		AllowClientTools: &allowFalse,
+	})
+	if err != nil || updatedBot.AllowClientTools {
+		t.Fatalf("UpdateBot allow_client_tools=false failed: bot=%+v err=%v", updatedBot, err)
+	}
+	if _, err := owner.SendMessage(ctx, bot.ID, "检查单助手隔离", nil); err != nil {
+		t.Fatalf("SendMessage turn 3: %v", err)
+	}
+	waitRunIdle("per-bot isolation turn")
+	mu.Lock()
+	tools3 := append([]string(nil), turn3ToolNames...)
+	mu.Unlock()
+	for _, tn := range tools3 {
+		switch tn {
+		case "screen_capture", "clipboard_read", "clipboard_write", "open_resource":
+			t.Fatalf("bot with allow_client_tools=false MUST NOT receive local tool %q, tools=%v", tn, tools3)
+		}
+	}
+
+	// --- Turn 4: Logout immediately disconnects WS ---
+	owner.Logout(ctx, false)
+	if owner.ClientToolsWSConnected() {
+		t.Fatalf("expected real desktop WSClient disconnected immediately after Logout")
+	}
+}
+
+// TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E verifies the complete V2.4-C Phase 3 stack
+// between real desktop/model + desktop/clienttools (WSClient + File Sandbox + Shell Executor)
+// and the real server/internal/app HTTP/SSE/WebSocket server:
+// 1. Zero-privacy capabilities_update with FileRead/FileWrite/ShellExec and alias-only authorized dirs
+// 2. Real WS file_glob + file_grep + file_read + non-bypassable .env sensitive blocklist
+// 3. Real WS dry_run_diff precheck -> approval Diff card -> ApproveToolApprovalWithRemember (PM-6) ->
+//    atomic disk write -> second file_edit auto-executes in same turn without a second card
+// 4. Real WS shell_exec -> approval card (AllowRememberForTurn=false) -> streaming tool_progress ->
+//    StopToolApproval -> stopped ("已手动停止") & zero orphan processes
+// 5. Logout immediately disconnects WS and cleans up all shell sessions
+func TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell syntax cross-tier test")
+	}
+
+	workRoot := filepath.Join(t.TempDir(), "MyProjV24C")
+	if err := os.MkdirAll(filepath.Join(workRoot, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	notesPath := filepath.Join(workRoot, "docs", "notes.md")
+	if err := os.WriteFile(notesPath, []byte("# Notes\nstatus: draft\nowner: zane\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workRoot, ".env"), []byte("SECRET_TOKEN=must-never-leak\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fp := llm.NewFakeProvider()
+	var (
+		mu              sync.Mutex
+		sawGlobOK       bool
+		sawGrepOK       bool
+		sawReadOK       bool
+		sawEnvBlocked   bool
+		turn1Step            atomic.Int32
+		turn2Edit2Fired      atomic.Bool
+		turn3bOverflowReadOK atomic.Bool
+	)
+	reOverflowRef := regexp.MustCompile(`ref_id=([a-zA-Z0-9_-]+)`)
+
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if req.DisableThinking && len(req.Tools) == 0 {
+			return llm.FakeStreamStep{Chunks: []string{`[]`}, StopReason: "end_turn"}
+		}
+
+		for _, m := range req.Messages {
+			if m.Role == llm.RoleTool && m.ToolResult != nil {
+				mu.Lock()
+				switch m.ToolResult.CallID {
+				case "v24c_glob":
+					if strings.Contains(m.ToolResult.Content, "notes.md") && !strings.Contains(m.ToolResult.Content, ".env") {
+						sawGlobOK = true
+					}
+				case "v24c_grep":
+					if strings.Contains(m.ToolResult.Content, "status: draft") && !strings.Contains(m.ToolResult.Content, "must-never-leak") {
+						sawGrepOK = true
+					}
+				case "v24c_read_ok":
+					if strings.Contains(m.ToolResult.Content, "owner: zane") {
+						sawReadOK = true
+					}
+				case "v24c_read_env":
+					if strings.Contains(m.ToolResult.Content, filesecurity.SensitiveBlockUserMessage) || strings.Contains(m.ToolResult.Content, "敏感") {
+						sawEnvBlocked = true
+					}
+				}
+				mu.Unlock()
+			}
+		}
+
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].Content
+				if idx := strings.LastIndex(lastUser, "</retrieved_context>"); idx >= 0 {
+					lastUser = strings.TrimSpace(lastUser[idx+len("</retrieved_context>"):])
+				}
+				break
+			}
+		}
+
+		u := llm.TokenUsage{InputTokens: 90, OutputTokens: 30}
+
+		// Turn 1: discover tools -> file_glob + file_grep + file_read + blocked .env read
+		if strings.Contains(lastUser, "检查本地文件与敏感防护") {
+			switch turn1Step.Add(1) {
+			case 1:
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_search_1",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"file_glob file_grep file_read file_edit shell_exec"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			case 2:
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{
+						{
+							ID:        "v24c_glob",
+							Name:      "file_glob",
+							Arguments: json.RawMessage(`{"pattern":"**/*"}`),
+						},
+						{
+							ID:        "v24c_grep",
+							Name:      "file_grep",
+							Arguments: json.RawMessage(`{"query":"draft"}`),
+						},
+						{
+							ID:        "v24c_read_ok",
+							Name:      "file_read",
+							Arguments: json.RawMessage(`{"path":"MyProjV24C/docs/notes.md"}`),
+						},
+						{
+							ID:        "v24c_read_env",
+							Name:      "file_read",
+							Arguments: json.RawMessage(`{"path":"MyProjV24C/.env"}`),
+						},
+					},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			default:
+				return llm.FakeStreamStep{
+					Chunks:     []string{"已完成本地文件检索并确认敏感文件受保护。"},
+					Usage:      u,
+					StopReason: "end_turn",
+				}
+			}
+		}
+
+		// Turn 2: tool_search(file_edit) -> file_edit #1 (creates Diff card via dry_run_diff) -> after PM-6 approve -> file_edit #2 auto-runs
+		if strings.Contains(lastUser, "修改 notes.md 两处内容") {
+			sawSearch2 := false
+			sawEdit1 := false
+			sawEdit2 := false
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil {
+					switch m.ToolResult.CallID {
+					case "v24c_search_2":
+						sawSearch2 = true
+					case "v24c_edit_1":
+						sawEdit1 = true
+					case "v24c_edit_2":
+						sawEdit2 = true
+					}
+				}
+			}
+			if !sawSearch2 {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_search_2",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"file_edit 编辑本地文件"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			if !sawEdit1 {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_edit_1",
+						Name:      "file_edit",
+						Arguments: json.RawMessage(`{"path":"MyProjV24C/docs/notes.md","old_text":"status: draft","new_text":"status: published"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			if !sawEdit2 {
+				turn2Edit2Fired.Store(true)
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_edit_2",
+						Name:      "file_edit",
+						Arguments: json.RawMessage(`{"path":"MyProjV24C/docs/notes.md","old_text":"owner: zane","new_text":"owner: fairy-v24c"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			return llm.FakeStreamStep{
+				Chunks:     []string{"两处修改均已写入 notes.md。"},
+				Usage:      u,
+				StopReason: "end_turn",
+			}
+		}
+
+		// Turn 3: tool_search(shell_exec) -> shell_exec streaming -> manual StopToolApproval
+		if strings.Contains(lastUser, "运行长耗时本机命令") {
+			sawSearch3 := false
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil && m.ToolResult.CallID == "v24c_search_3" {
+					sawSearch3 = true
+				}
+			}
+			if !sawSearch3 {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_search_3",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"shell_exec 执行本机命令"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "v24c_shell_1",
+					Name:      "shell_exec",
+					Arguments: json.RawMessage(`{"command":"echo LIVE_PROGRESS_PING; sleep 20","cwd":"MyProjV24C"}`),
+				}},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		}
+
+		// Turn 3b (P2-6): Real desktop shell_exec >30K output reaches server 30/70 truncation + overflow store + read_tool_overflow
+		if strings.Contains(lastUser, "输出超长命令结果并回读溢出") {
+			sawSearch3b := false
+			var overflowRefID string
+			sawOverflowRead := false
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil {
+					if m.ToolResult.CallID == "v24c_search_3b" {
+						sawSearch3b = true
+					}
+					if m.ToolResult.CallID == "v24c_shell_big" {
+						if match := reOverflowRef.FindStringSubmatch(m.ToolResult.Content); len(match) == 2 {
+							overflowRefID = match[1]
+						}
+					}
+					if m.ToolResult.CallID == "v24c_read_ovf" {
+						sawOverflowRead = true
+						if strings.Contains(m.ToolResult.Content, "MID_OVERFLOW_MARKER_999") {
+							turn3bOverflowReadOK.Store(true)
+						}
+					}
+				}
+			}
+			if sawOverflowRead {
+				return llm.FakeStreamStep{
+					Chunks:     []string{"已从溢出存储读回中间标记 MID_OVERFLOW_MARKER_999。"},
+					Usage:      u,
+					StopReason: "end_turn",
+				}
+			}
+			if overflowRefID != "" {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_read_ovf",
+						Name:      "read_tool_overflow",
+						Arguments: json.RawMessage(`{"ref_id":"` + overflowRefID + `","offset":19500,"limit":1500}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			if !sawSearch3b {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "v24c_search_3b",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"shell_exec 执行本机命令"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "v24c_shell_big",
+					Name:      "shell_exec",
+					Arguments: json.RawMessage(`{"command":"printf 'HEAD_OVERFLOW_E2E\\n'; awk 'BEGIN{for(i=0;i<2000;i++) printf \"0123456789\"}'; printf 'MID_OVERFLOW_MARKER_999'; awk 'BEGIN{for(i=0;i<2000;i++) printf \"abcdefghij\"}'; printf '\\nTAIL_OVERFLOW_E2E\\n'","cwd":"MyProjV24C"}`),
+				}},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		}
+
+		return llm.FakeStreamStep{
+			Chunks:     []string{"OK"},
+			Usage:      u,
+			StopReason: "end_turn",
+		}
+	}
+
+	env, _, bot := newV24ATestEnv(t, fp, nil, nil, nil)
+	ctx := context.Background()
+
+	owner := newDesktopStateForServer(t, env.server.URL, "desktop-v24c-cross")
+	owner.SetClientToolsDependencies(clienttools.Dependencies{
+		Platform:              "darwin",
+		ShellProgressInterval: 60 * time.Millisecond,
+	})
+	if err := owner.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("owner.SelectBot: %v", err)
+	}
+	owner.StartRealtimeLoopIfReady()
+	owner.StartClientToolsWSIfReady()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if owner.ClientToolsWSConnected() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !owner.ClientToolsWSConnected() {
+		t.Fatalf("expected desktop WSClient connected")
+	}
+
+	// Enable V2.4-C capabilities (tiered mode + authorized dir + file write + shell exec).
+	if err := owner.UpdateLocalToolsConfig(func(cfg *model.LocalToolsConfig) {
+		cfg.PermissionMode = protocol.ClientPermissionTiered
+		cfg.ConfirmHighRiskShell = true
+		cfg.AllowFileWrite = true
+		cfg.AllowShellExec = true
+		cfg.AuthorizedDirs = []string{workRoot}
+	}); err != nil {
+		t.Fatalf("UpdateLocalToolsConfig: %v", err)
+	}
+
+	// Wait for server Hub to observe capabilities_update without leaking absolute path.
+	deadline = time.Now().Add(3 * time.Second)
+	var caps protocol.ClientCapabilitiesDTO
+	for time.Now().Before(deadline) {
+		if rec, err := env.app.ClientToolsHub.GetPresence(ctx, owner.CurrentUser.Peek().ID, owner.ClientInstanceID()); err == nil && rec != nil &&
+			rec.Capabilities.FileRead && rec.Capabilities.FileWrite && rec.Capabilities.ShellExec && rec.Capabilities.AuthorizedDirCount == 1 {
+			caps = rec.Capabilities
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !caps.FileRead || !caps.FileWrite || !caps.ShellExec || len(caps.AuthorizedDirAliases) != 1 || caps.AuthorizedDirAliases[0] != "MyProjV24C" {
+		t.Fatalf("unexpected server Hub capabilities: %+v", caps)
+	}
+	capsRaw, _ := json.Marshal(caps)
+	if strings.Contains(string(capsRaw), filepath.Dir(workRoot)) {
+		t.Fatalf("server capabilities leaked absolute path: %s", string(capsRaw))
+	}
+
+	waitRunIdle := func(desc string) {
+		t.Helper()
+		dl := time.Now().Add(8 * time.Second)
+		for time.Now().Before(dl) {
+			if owner.ActiveRunForBot(bot.ID) == nil {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for run idle (%s)", desc)
+	}
+
+	// --- Turn 1: Real WS file_glob + file_grep + file_read + .env blocked ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "检查本地文件与敏感防护", nil); err != nil {
+		t.Fatalf("SendMessage turn 1: %v", err)
+	}
+	waitRunIdle("V2.4-C file read/glob/grep/.env")
+	mu.Lock()
+	gOK, grOK, rOK, envBlocked := sawGlobOK, sawGrepOK, sawReadOK, sawEnvBlocked
+	mu.Unlock()
+	if !gOK || !grOK || !rOK || !envBlocked {
+		t.Fatalf("expected all Turn 1 file checks true, got glob=%v grep=%v read=%v envBlocked=%v", gOK, grOK, rOK, envBlocked)
+	}
+
+	// --- Turn 2: dry_run_diff -> Diff approval card -> PM-6 remember-for-turn -> both edits on disk ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "修改 notes.md 两处内容", nil); err != nil {
+		t.Fatalf("SendMessage turn 2: %v", err)
+	}
+	waitRunIdle("V2.4-C file_edit dry_run_diff pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot refresh after file_edit pause: %v", err)
+	}
+	var editCard *protocol.ToolApprovalDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Approvals {
+			if m.Approvals[i].ToolName == "file_edit" && m.Approvals[i].Status == protocol.ToolApprovalPending {
+				cp := m.Approvals[i]
+				editCard = &cp
+			}
+		}
+	}
+	if editCard == nil {
+		t.Fatalf("expected pending file_edit Diff approval card")
+	}
+	if editCard.RevealPath != "MyProjV24C/docs/notes.md" || strings.Contains(editCard.RevealPath, filepath.Dir(workRoot)) {
+		t.Fatalf("P1-1: expected alias-relative RevealPath without abs path, got %q", editCard.RevealPath)
+	}
+	if !strings.Contains(editCard.DiffPreview, "-status: draft") || !strings.Contains(editCard.DiffPreview, "+status: published") {
+		t.Fatalf("expected real dry_run_diff preview on approval card, got %q", editCard.DiffPreview)
+	}
+	if !editCard.AllowRememberForTurn {
+		t.Fatalf("expected AllowRememberForTurn=true on L2 file_edit card")
+	}
+
+	// Approve with remember_for_turn=true -> commits edit 1 AND allows edit 2 in same turn without 2nd card!
+	apprResp, err := owner.ApproveToolApprovalWithRemember(ctx, *editCard, true)
+	if err != nil || apprResp.Approval.Status != protocol.ToolApprovalSucceeded {
+		t.Fatalf("ApproveToolApprovalWithRemember failed: resp=%+v err=%v", apprResp, err)
+	}
+	waitRunIdle("V2.4-C file_edit PM-6 resume")
+	if !turn2Edit2Fired.Load() {
+		t.Fatalf("expected second file_edit to auto-execute via PM-6 remember_for_turn")
+	}
+	diskContent, err := os.ReadFile(notesPath)
+	if err != nil {
+		t.Fatalf("read notes.md: %v", err)
+	}
+	if string(diskContent) != "# Notes\nstatus: published\nowner: fairy-v24c\n" {
+		t.Fatalf("unexpected final notes.md disk content: %q", string(diskContent))
+	}
+
+	// --- Turn 3: shell_exec approval card -> live streaming tool_progress -> StopToolApproval -> stopped ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "运行长耗时本机命令", nil); err != nil {
+		t.Fatalf("SendMessage turn 3: %v", err)
+	}
+	waitRunIdle("V2.4-C shell_exec pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot refresh after shell_exec pause: %v", err)
+	}
+	var shellCard *protocol.ToolApprovalDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Approvals {
+			if m.Approvals[i].ToolName == "shell_exec" && m.Approvals[i].Status == protocol.ToolApprovalPending {
+				cp := m.Approvals[i]
+				shellCard = &cp
+			}
+		}
+	}
+	if shellCard == nil {
+		t.Fatalf("expected pending shell_exec approval card")
+	}
+	if shellCard.AllowRememberForTurn {
+		t.Fatalf("Hard Red Line #2 violated: shell_exec card MUST have AllowRememberForTurn=false")
+	}
+
+	// Start approving shell_exec concurrently so we can observe streaming progress and stop it mid-flight!
+	approveDone := make(chan protocol.ApprovalDecisionResponse, 1)
+	go func() {
+		r, _ := owner.ApproveToolApproval(ctx, *shellCard)
+		approveDone <- r
+	}()
+
+	// Wait until desktop receives live streaming output preview containing LIVE_PROGRESS_PING.
+	sawLiveProgress := false
+	progDL := time.Now().Add(4 * time.Second)
+	for time.Now().Before(progDL) {
+		if snap, ok := owner.ApprovalProgressFor(shellCard.ID); ok && strings.Contains(snap.OutputTail, "LIVE_PROGRESS_PING") {
+			sawLiveProgress = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !sawLiveProgress {
+		t.Fatalf("expected live streaming ApprovalProgress containing LIVE_PROGRESS_PING")
+	}
+
+	// Click Stop -> server transitions executing -> stopped & sends WS tool_cancel -> local process killed!
+	execCard := *shellCard
+	execCard.Status = protocol.ToolApprovalExecuting
+	stopResp, err := owner.StopToolApproval(ctx, execCard)
+	if err != nil {
+		t.Fatalf("StopToolApproval failed: %v", err)
+	}
+	if stopResp.Approval.Status != protocol.ToolApprovalStopped || stopResp.Approval.ResultSummary != "已手动停止" {
+		t.Fatalf("expected stopped/已手动停止, got %+v", stopResp.Approval)
+	}
+
+	select {
+	case <-approveDone:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("ApproveToolApproval goroutine did not settle after StopToolApproval")
+	}
+
+	if active := owner.ActiveLocalShellCount(); active != 0 {
+		t.Fatalf("expected 0 active local shells after StopToolApproval, got %d", active)
+	}
+	if _, still := owner.ApprovalProgressFor(shellCard.ID); still {
+		t.Fatalf("expected ApprovalProgress cleared after StopToolApproval")
+	}
+	// P2-4: Late-arriving progress event for a stopped approval MUST be ignored and never resurrect progress.
+	owner.SetApprovalProgressLocal(protocol.ApprovalProgressEventData{
+		BotID:      bot.ID,
+		MessageID:  shellCard.MessageID,
+		ApprovalID: shellCard.ID,
+		ToolName:   "shell_exec",
+		Status:     "running",
+		OutputTail: "LATE_STALE_TAIL_AFTER_STOP",
+		ElapsedMs:  9999,
+	})
+	if _, resurrected := owner.ApprovalProgressFor(shellCard.ID); resurrected {
+		t.Fatalf("P2-4 violation: late ApprovalProgress resurrected progress for stopped approval %s", shellCard.ID)
+	}
+
+	// --- Turn 3b (P2-6): Real desktop shell_exec emitting >30K runes reaches server 30/70 truncation & overflow store ---
+	if _, err := owner.SendMessage(ctx, bot.ID, "输出超长命令结果并回读溢出", nil); err != nil {
+		t.Fatalf("SendMessage turn 3b: %v", err)
+	}
+	waitRunIdle("V2.4-C big shell pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot refresh after big shell pause: %v", err)
+	}
+	var bigShellCard *protocol.ToolApprovalDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Approvals {
+			if m.Approvals[i].ToolName == "shell_exec" && m.Approvals[i].Status == protocol.ToolApprovalPending {
+				cp := m.Approvals[i]
+				bigShellCard = &cp
+			}
+		}
+	}
+	if bigShellCard == nil {
+		t.Fatalf("expected pending approval card for real desktop big shell_exec")
+	}
+	bigResp, err := owner.ApproveToolApproval(ctx, *bigShellCard)
+	if err != nil || bigResp.Approval.Status != protocol.ToolApprovalSucceeded {
+		t.Fatalf("approve real big shell_exec failed: resp=%+v err=%v", bigResp, err)
+	}
+	waitRunIdle("V2.4-C big shell overflow resume")
+	if !turn3bOverflowReadOK.Load() {
+		t.Fatalf("P2-6: expected real desktop >30K shell output to reach server overflow store and be readable via read_tool_overflow")
+	}
+
+	// --- Turn 4: Logout immediately disconnects WS ---
+	owner.Logout(ctx, false)
+	if owner.ClientToolsWSConnected() {
+		t.Fatalf("expected WSClient disconnected after Logout")
 	}
 }
