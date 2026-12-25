@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -186,6 +187,7 @@ type inFlightApproval struct {
 	userID           string
 	clientInstanceID string
 	callID           string
+	stopped          atomic.Bool
 }
 
 // Service orchestrates single-flight chat runs, SSE streaming, stop, retry, history pagination, search, and write approvals.

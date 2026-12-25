@@ -426,6 +426,24 @@ func TestHeadlessV24C_ShellExecThreeTiersZeroTruncationStreamingAndStop(t *testi
 		t.Fatalf("expected StopToolApproval transition to stopped/已手动停止, stopHits=%d texts=%v", stopHits.Load(), tt.Texts())
 	}
 
+	// 3b. P2-4: Late-arriving UserEventApprovalProgress after stopped MUST NOT overwrite or re-populate stopped state.
+	sh.App.SetApprovalProgressLocal(protocol.ApprovalProgressEventData{
+		BotID:      "bot-sh",
+		MessageID:  "msg-sh",
+		ApprovalID: "appr-sh-run",
+		ToolName:   "shell_exec",
+		Status:     "running",
+		OutputTail: "STALE_LATE_OUTPUT_AFTER_STOP",
+		ElapsedMs:  4200,
+	})
+	tt.Advance(40 * time.Millisecond)
+	if tt.HasText("STALE_LATE_OUTPUT_AFTER_STOP") || !tt.HasText("已停止") || !tt.HasText("已手动停止") {
+		t.Fatalf("P2-4 violation: late progress overwrote stopped shell card, texts=%v", tt.Texts())
+	}
+	if _, exists := sh.App.ApprovalProgressFor("appr-sh-run"); exists {
+		t.Fatalf("P2-4 violation: ApprovalProgress map should stay empty for stopped approval")
+	}
+
 	// 4. Expand completed shell output -> shows output preview + truncation hint.
 	if err := tt.Click("查看输出"); err != nil {
 		t.Fatalf("click 查看输出 on shell card: %v", err)

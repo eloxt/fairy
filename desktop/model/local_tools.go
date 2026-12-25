@@ -228,7 +228,12 @@ func (s *AppState) LoadLocalToolsForUser(userID string) {
 	s.mu.Lock()
 	s.cachedLocalTools = cfg.Clone()
 	ws := s.wsClient
+	exec := s.wsExec
 	s.mu.Unlock()
+
+	if !cfg.AllowShellExec && exec != nil {
+		exec.Close()
+	}
 
 	s.dispatch(func() {
 		if s.LocalTools != nil {
@@ -248,12 +253,18 @@ func (s *AppState) UpdateLocalToolsConfig(mutate func(*LocalToolsConfig)) error 
 	}
 	uid := s.currentUserID()
 	s.mu.Lock()
+	prevAllowShell := s.cachedLocalTools.AllowShellExec
 	next := s.cachedLocalTools.Clone()
 	mutate(&next)
 	next = NormalizeLocalToolsConfig(next)
 	s.cachedLocalTools = next.Clone()
 	ws := s.wsClient
+	exec := s.wsExec
 	s.mu.Unlock()
+
+	if prevAllowShell && !next.AllowShellExec && exec != nil {
+		exec.Close()
+	}
 
 	if uid != "" && s.Store != nil {
 		if err := s.Store.SaveLocalToolsConfig(uid, next); err != nil {

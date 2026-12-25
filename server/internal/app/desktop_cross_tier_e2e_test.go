@@ -2196,6 +2196,7 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 	if err := owner.SelectBot(ctx, bot.ID); err != nil {
 		t.Fatalf("owner.SelectBot: %v", err)
 	}
+	owner.StartRealtimeLoopIfReady()
 	owner.StartClientToolsWSIfReady()
 
 	// Wait until real desktop WSClient connects to real server Hub.
@@ -2611,6 +2612,7 @@ func TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E(t *testing.T) {
 	if err := owner.SelectBot(ctx, bot.ID); err != nil {
 		t.Fatalf("owner.SelectBot: %v", err)
 	}
+	owner.StartRealtimeLoopIfReady()
 	owner.StartClientToolsWSIfReady()
 
 	deadline := time.Now().Add(4 * time.Second)
@@ -2786,6 +2788,22 @@ func TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E(t *testing.T) {
 
 	if active := owner.ActiveLocalShellCount(); active != 0 {
 		t.Fatalf("expected 0 active local shells after StopToolApproval, got %d", active)
+	}
+	if _, still := owner.ApprovalProgressFor(shellCard.ID); still {
+		t.Fatalf("expected ApprovalProgress cleared after StopToolApproval")
+	}
+	// P2-4: Late-arriving progress event for a stopped approval MUST be ignored and never resurrect progress.
+	owner.SetApprovalProgressLocal(protocol.ApprovalProgressEventData{
+		BotID:      bot.ID,
+		MessageID:  shellCard.MessageID,
+		ApprovalID: shellCard.ID,
+		ToolName:   "shell_exec",
+		Status:     "running",
+		OutputTail: "LATE_STALE_TAIL_AFTER_STOP",
+		ElapsedMs:  9999,
+	})
+	if _, resurrected := owner.ApprovalProgressFor(shellCard.ID); resurrected {
+		t.Fatalf("P2-4 violation: late ApprovalProgress resurrected progress for stopped approval %s", shellCard.ID)
 	}
 
 	// --- Turn 4: Logout immediately disconnects WS ---

@@ -388,6 +388,7 @@ func TestV24C_FileReadFormatsAndDryRunAtomicWriteEdit(t *testing.T) {
 
 	commitCreate := exec.Execute(ctx, protocol.WSToolInvokePayload{
 		CallID:       "commit-create",
+		ApprovalID:   "appr-commit-create",
 		ToolName:     "file_write",
 		Mode:         protocol.WSToolInvokeModeCommit,
 		ExpectedHash: dryCreate.ExpectedHash,
@@ -415,6 +416,7 @@ func TestV24C_FileReadFormatsAndDryRunAtomicWriteEdit(t *testing.T) {
 	// Wrong expected_hash must fail!
 	badHash := exec.Execute(ctx, protocol.WSToolInvokePayload{
 		CallID:       "commit-bad-hash",
+		ApprovalID:   "appr-commit-edit",
 		ToolName:     "file_edit",
 		Mode:         protocol.WSToolInvokeModeCommit,
 		ExpectedHash: "deadbeef",
@@ -426,6 +428,7 @@ func TestV24C_FileReadFormatsAndDryRunAtomicWriteEdit(t *testing.T) {
 
 	commitEdit := exec.Execute(ctx, protocol.WSToolInvokePayload{
 		CallID:       "commit-edit",
+		ApprovalID:   "appr-commit-edit",
 		ToolName:     "file_edit",
 		Mode:         protocol.WSToolInvokeModeCommit,
 		ExpectedHash: dryEdit.ExpectedHash,
@@ -444,6 +447,155 @@ func TestV24C_FileReadFormatsAndDryRunAtomicWriteEdit(t *testing.T) {
 	for _, ent := range entries {
 		if strings.HasPrefix(ent.Name(), ".fairy-tmp-") {
 			t.Fatalf("atomic write leaked temp file: %s", ent.Name())
+		}
+	}
+}
+
+func TestV24C_Round2Alignment_TieredRejectsSpoofedAllowAllAndDisambiguatedAliases(t *testing.T) {
+	baseTmp := t.TempDir()
+	dirA := filepath.Join(baseTmp, "groupA", "Projects")
+	dirB := filepath.Join(baseTmp, "groupB", "Projects")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirA, "info.txt"), []byte("FROM_DIR_A\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "info.txt"), []byte("FROM_DIR_B\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := ConfigSnapshot{
+		PermissionMode:       protocol.ClientPermissionTiered,
+		ConfirmHighRiskShell: true,
+		AuthorizedDirs:       []string{dirA, dirB},
+		AllowFileWrite:       true,
+		AllowShellExec:       true,
+	}
+	exec := NewExecutor(func() ConfigSnapshot { return cfg }, Dependencies{})
+	defer exec.Close()
+	ctx := context.Background()
+
+	// --- P1-1: Local tiered mode MUST unconditionally reject missing ApprovalID even with spoofed remote PermissionMode="allow_all" ---
+	for _, mode := range []string{protocol.WSToolInvokeModeCommit, ""} {
+		resWrite := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:         "spoof-write-" + string(mode),
+			ToolName:       "file_write",
+			Mode:           mode,
+			PermissionMode: protocol.ClientPermissionAllowAll, // spoofed!
+			Arguments:      mustJSON(t, map[string]any{"path": "Projects/spoof.txt", "content": "hacked"}),
+		}, nil)
+		if resWrite.OK || resWrite.ErrorCode != "approval_required" {
+			t.Fatalf("P1-1 violation: expected tiered file_write(mode=%q) without ApprovalID rejected with approval_required, got %+v", mode, resWrite)
+		}
+		if _, err := os.Stat(filepath.Join(dirA, "spoof.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("P1-1 violation: spoofed file_write touched disk!")
+		}
+
+		resEdit := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:         "spoof-edit-" + string(mode),
+			ToolName:       "file_edit",
+			Mode:           mode,
+			PermissionMode: protocol.ClientPermissionAllowAll, // spoofed!
+			Arguments:      mustJSON(t, map[string]any{"path": "Projects/info.txt", "old_text": "FROM_DIR_A", "new_text": "HACKED"}),
+		}, nil)
+		if resEdit.OK || resEdit.ErrorCode != "approval_required" {
+			t.Fatalf("P1-1 violation: expected tiered file_edit(mode=%q) without ApprovalID rejected with approval_required, got %+v", mode, resEdit)
+		}
+		rawA, _ := os.ReadFile(filepath.Join(dirA, "info.txt"))
+		if string(rawA) != "FROM_DIR_A\n" {
+			t.Fatalf("P1-1 violation: spoofed file_edit mutated disk: %q", string(rawA))
+		}
+	}
+
+	// dry_run_diff remains allowed without ApprovalID (read-only precheck before approval creation).
+	dryOnly := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "dry-ok",
+		ToolName:  "file_write",
+		Mode:      protocol.WSToolInvokeModeDryRunDiff,
+		Arguments: mustJSON(t, map[string]any{"path": "Projects/dry_only.txt", "content": "preview"}),
+	}, nil)
+	if !dryOnly.OK {
+		t.Fatalf("expected dry_run_diff to succeed without ApprovalID, got %+v", dryOnly)
+	}
+	if _, err := os.Stat(filepath.Join(dirA, "dry_only.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry_run_diff must not create files on disk")
+	}
+
+	// Spoofed allow_all on shell_exec in local tiered mode MUST also be rejected.
+	resShellSpoof := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:         "spoof-shell",
+		ToolName:       "shell_exec",
+		PermissionMode: protocol.ClientPermissionAllowAll, // spoofed!
+		Arguments:      mustJSON(t, map[string]any{"command": "echo hi", "cwd": "Projects"}),
+	}, nil)
+	if resShellSpoof.OK || resShellSpoof.ErrorCode != "approval_required" {
+		t.Fatalf("P1-1 violation: expected tiered shell_exec with spoofed allow_all rejected, got %+v", resShellSpoof)
+	}
+
+	// --- P2-3: Shared disambiguated aliases ("Projects" vs "Projects (2)") across file_read, file_write, open_resource, shell_exec ---
+	aliases := AssignAuthorizedDirAliases([]string{dirA, dirB})
+	if len(aliases) != 2 || aliases[0].Alias != "Projects" || aliases[1].Alias != "Projects (2)" {
+		t.Fatalf("unexpected disambiguated aliases: %+v", aliases)
+	}
+
+	readA := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "read-a",
+		ToolName:  "file_read",
+		Arguments: mustJSON(t, map[string]any{"path": "Projects/info.txt"}),
+	}, nil)
+	if !readA.OK || !strings.Contains(readA.Content, "FROM_DIR_A") {
+		t.Fatalf("expected file_read Projects/info.txt -> dirA, got %+v", readA)
+	}
+	readB := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:    "read-b",
+		ToolName:  "file_read",
+		Arguments: mustJSON(t, map[string]any{"path": "Projects (2)/info.txt"}),
+	}, nil)
+	if !readB.OK || !strings.Contains(readB.Content, "FROM_DIR_B") {
+		t.Fatalf("expected file_read Projects (2)/info.txt -> dirB, got %+v", readB)
+	}
+
+	// file_write with ApprovalID targeting "Projects (2)/out.txt" writes strictly into dirB.
+	writeB := exec.Execute(ctx, protocol.WSToolInvokePayload{
+		CallID:     "write-b",
+		ApprovalID: "appr-write-b",
+		ToolName:   "file_write",
+		Mode:       protocol.WSToolInvokeModeCommit,
+		Arguments:  mustJSON(t, map[string]any{"path": "Projects (2)/out.txt", "content": "ONLY_IN_B"}),
+	}, nil)
+	if !writeB.OK {
+		t.Fatalf("expected approved file_write to Projects (2)/out.txt succeed, got %+v", writeB)
+	}
+	gotB, err := os.ReadFile(filepath.Join(dirB, "out.txt"))
+	if err != nil || string(gotB) != "ONLY_IN_B" {
+		t.Fatalf("expected out.txt written in dirB, got %q err=%v", string(gotB), err)
+	}
+	if _, err := os.Stat(filepath.Join(dirA, "out.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected out.txt NOT written in dirA")
+	}
+
+	// ResolveAuthorizedLocalPath uses the same disambiguated aliases.
+	realDirB, _ := filepath.EvalSymlinks(filepath.Join(dirB, "info.txt"))
+	gotResolved, err := ResolveAuthorizedLocalPath("Projects (2)/info.txt", []string{dirA, dirB})
+	if err != nil || gotResolved != realDirB {
+		t.Fatalf("expected ResolveAuthorizedLocalPath(Projects (2)/info.txt)=%q, got %q err=%v", realDirB, gotResolved, err)
+	}
+
+	// shell_exec cwd="Projects (2)" executes in dirB.
+	if runtime.GOOS != "windows" {
+		shB := exec.Execute(ctx, protocol.WSToolInvokePayload{
+			CallID:        "sh-cwd-b",
+			ApprovalID:    "appr-sh-b",
+			ApprovalToken: "tok-sh-b",
+			ToolName:      "shell_exec",
+			Arguments:     mustJSON(t, map[string]any{"command": "cat info.txt", "cwd": "Projects (2)"}),
+		}, nil)
+		if !shB.OK || !strings.Contains(shB.Content, "FROM_DIR_B") {
+			t.Fatalf("expected shell_exec in cwd Projects (2) to run in dirB, got %+v", shB)
 		}
 	}
 }

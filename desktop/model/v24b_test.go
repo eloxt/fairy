@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -929,5 +930,135 @@ func TestV24B_ApprovalProgressEventAndClearUserDataLocalTools(t *testing.T) {
 	}
 	if reloadedKeep.PermissionMode != protocol.ClientPermissionAllowAll || !reloadedKeep.AllowShellExec {
 		t.Fatalf("expected other user's local_tool_settings preserved, got %+v", reloadedKeep)
+	}
+}
+
+func TestV24C_Round2Alignment_StoppedIgnoresLateProgressAndToggleShellKillsActive(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v24c_r2.db")
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	app := NewAppState(st, NewClient("http://127.0.0.1:1", "dev-r2", NewMemorySecretStore(), nil), NewMemorySecretStore())
+	defer app.Shutdown()
+
+	app.setCachedUserID("user-r2")
+	app.cachedBotMessages["bot-1"] = []protocol.MessageDTO{{
+		ID:    "msg-1",
+		BotID: "bot-1",
+		Approvals: []protocol.ToolApprovalDTO{{
+			ID:        "appr-sh-stop",
+			BotID:     "bot-1",
+			MessageID: "msg-1",
+			ToolName:  "shell_exec",
+			Status:    protocol.ToolApprovalExecuting,
+		}},
+	}}
+
+	// 1. Live UserEventApprovalProgress updates AppState.ApprovalProgress.
+	livePayload, _ := json.Marshal(protocol.ApprovalProgressEventData{
+		BotID:      "bot-1",
+		MessageID:  "msg-1",
+		ApprovalID: "appr-sh-stop",
+		ToolName:   "shell_exec",
+		Status:     "running",
+		OutputTail: "LIVE_STREAM_LINE_1",
+		ElapsedMs:  400,
+	})
+	app.handleRealtimeUserEvent(context.Background(), protocol.UserEventEnvelope{
+		Event:  protocol.UserEventApprovalProgress,
+		UserID: "user-r2",
+	}, livePayload)
+	snap, ok := app.ApprovalProgressFor("appr-sh-stop")
+	if !ok || snap.OutputTail != "LIVE_STREAM_LINE_1" || snap.ElapsedMs != 400 {
+		t.Fatalf("expected live shell progress recorded, got ok=%v snap=%+v", ok, snap)
+	}
+
+	// 2. Approval transitions to stopped via UserEventApprovalUpdated -> progress cleared.
+	stopPayload, _ := json.Marshal(protocol.ApprovalUpdatedEventData{
+		BotID:     "bot-1",
+		MessageID: "msg-1",
+		Approval: protocol.ToolApprovalDTO{
+			ID:            "appr-sh-stop",
+			BotID:         "bot-1",
+			MessageID:     "msg-1",
+			ToolName:      "shell_exec",
+			Status:        protocol.ToolApprovalStopped,
+			ResultSummary: "已手动停止",
+		},
+	})
+	app.handleRealtimeUserEvent(context.Background(), protocol.UserEventEnvelope{
+		Event:  protocol.UserEventApprovalUpdated,
+		UserID: "user-r2",
+	}, stopPayload)
+	if _, still := app.ApprovalProgressFor("appr-sh-stop"); still {
+		t.Fatalf("expected ApprovalProgress cleared on stopped transition")
+	}
+
+	// 3. P2-4: Late-arriving UserEventApprovalProgress for the stopped approval MUST be ignored.
+	latePayload, _ := json.Marshal(protocol.ApprovalProgressEventData{
+		BotID:      "bot-1",
+		MessageID:  "msg-1",
+		ApprovalID: "appr-sh-stop",
+		ToolName:   "shell_exec",
+		Status:     "running",
+		OutputTail: "STALE_LATE_LINE_AFTER_STOP",
+		ElapsedMs:  1200,
+	})
+	app.handleRealtimeUserEvent(context.Background(), protocol.UserEventEnvelope{
+		Event:  protocol.UserEventApprovalProgress,
+		UserID: "user-r2",
+	}, latePayload)
+	if _, resurrected := app.ApprovalProgressFor("appr-sh-stop"); resurrected {
+		t.Fatalf("P2-4 violation: late UserEventApprovalProgress resurrected stopped approval progress")
+	}
+	if !app.isApprovalStoppedLocally("bot-1", "msg-1", "appr-sh-stop") {
+		t.Fatalf("expected approval to remain in stopped terminal status")
+	}
+
+	// 4. P1-2: Turning off AllowShellExec in UpdateLocalToolsConfig immediately terminates active local shell processes.
+	if runtime.GOOS != "windows" {
+		workDir := filepath.Join(t.TempDir(), "shwork")
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.UpdateLocalToolsConfig(func(cfg *LocalToolsConfig) {
+			cfg.PermissionMode = protocol.ClientPermissionAllowAll
+			cfg.AllowShellExec = true
+			cfg.AuthorizedDirs = []string{workDir}
+		}); err != nil {
+			t.Fatalf("enable AllowShellExec: %v", err)
+		}
+
+		exec := clienttools.NewExecutor(func() clienttools.ConfigSnapshot {
+			app.mu.RLock()
+			cfg := app.cachedLocalTools.Clone()
+			app.mu.RUnlock()
+			return cfg.toExecutorSnapshot()
+		}, clienttools.Dependencies{})
+		app.mu.Lock()
+		app.wsExec = exec
+		app.mu.Unlock()
+
+		argsRaw, _ := json.Marshal(map[string]any{"command": "sleep 20", "background": true})
+		bgRes := exec.Execute(context.Background(), protocol.WSToolInvokePayload{
+			CallID:        "bg-toggle-off",
+			ApprovalID:    "appr-bg-toggle",
+			ApprovalToken: "tok-bg-toggle",
+			ToolName:      "shell_exec",
+			Arguments:     argsRaw,
+		}, nil)
+		if !bgRes.OK || app.ActiveLocalShellCount() != 1 {
+			t.Fatalf("expected 1 active bg shell before toggle-off, res=%+v count=%d", bgRes, app.ActiveLocalShellCount())
+		}
+
+		if err := app.UpdateLocalToolsConfig(func(cfg *LocalToolsConfig) {
+			cfg.AllowShellExec = false
+		}); err != nil {
+			t.Fatalf("disable AllowShellExec: %v", err)
+		}
+		if got := app.ActiveLocalShellCount(); got != 0 {
+			t.Fatalf("P1-2 violation: expected 0 active local shells after disabling AllowShellExec, got %d", got)
+		}
 	}
 }

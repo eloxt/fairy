@@ -446,16 +446,20 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 			if callID == "" {
 				callID = "appr_" + claimedRow.OperationID
 			}
-			s.activeApprovalsMu.Lock()
-			s.activeApprovals[claimedRow.ID] = &inFlightApproval{
+			inflight := &inFlightApproval{
 				cancel:           cancel,
 				userID:           userID,
 				clientInstanceID: claimedRow.ClientInstanceID,
 				callID:           callID,
 			}
+			s.activeApprovalsMu.Lock()
+			s.activeApprovals[claimedRow.ID] = inflight
 			s.activeApprovalsMu.Unlock()
 
 			onProgress := func(p protocol.WSToolProgressPayload) {
+				if inflight.stopped.Load() {
+					return
+				}
 				s.publishApprovalProgress(claimedRow, p)
 			}
 			res, cErr := s.clientApprovedExec.ExecuteApprovedClientTool(
@@ -776,8 +780,11 @@ func (s *Service) StopToolApproval(ctx context.Context, userID, approvalID strin
 	s.activeApprovalsMu.Lock()
 	inflight := s.activeApprovals[approvalID]
 	s.activeApprovalsMu.Unlock()
-	if inflight != nil && inflight.cancel != nil {
-		inflight.cancel()
+	if inflight != nil {
+		inflight.stopped.Store(true)
+		if inflight.cancel != nil {
+			inflight.cancel()
+		}
 	}
 
 	// Dispatch WS tool_cancel signal locally or cross-replica.

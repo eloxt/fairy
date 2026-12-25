@@ -36,13 +36,13 @@ const (
 )
 
 // buildAuthorizedDirs converts raw local directory paths into deduplicated AuthorizedDir slices
-// matching model.BuildClientCapabilities's top-level alias scheme (including " (2)" disambiguation).
+// using the shared AssignAuthorizedDirAliases disambiguation scheme ("Projects", "Projects (2)")
+// identically to model.BuildClientCapabilities and open_resource.go.
 func buildAuthorizedDirs(rawDirs []string) []filesecurity.AuthorizedDir {
 	if len(rawDirs) == 0 {
 		return nil
 	}
-	out := make([]filesecurity.AuthorizedDir, 0, len(rawDirs))
-	counts := make(map[string]int, len(rawDirs))
+	cleanDirs := make([]string, 0, len(rawDirs))
 	seen := make(map[string]struct{}, len(rawDirs))
 	for _, raw := range rawDirs {
 		trimmed := strings.TrimSpace(raw)
@@ -54,25 +54,17 @@ func buildAuthorizedDirs(rawDirs []string) []filesecurity.AuthorizedDir {
 			continue
 		}
 		seen[clean] = struct{}{}
-
-		norm := strings.ReplaceAll(clean, `\`, "/")
-		norm = strings.TrimRight(norm, "/")
-		base := norm
-		if idx := strings.LastIndex(norm, "/"); idx >= 0 {
-			base = norm[idx+1:]
-		}
-		base = strings.TrimSpace(base)
-		if base == "" || base == "." || base == ".." {
-			base = "dir"
-		}
-		counts[base]++
-		alias := base
-		if counts[base] > 1 {
-			alias = fmt.Sprintf("%s (%d)", base, counts[base])
-		}
+		cleanDirs = append(cleanDirs, clean)
+	}
+	assigned := AssignAuthorizedDirAliases(cleanDirs)
+	if len(assigned) == 0 {
+		return nil
+	}
+	out := make([]filesecurity.AuthorizedDir, 0, len(assigned))
+	for _, entry := range assigned {
 		out = append(out, filesecurity.AuthorizedDir{
-			Alias: alias,
-			Path:  clean,
+			Alias: entry.Alias,
+			Path:  entry.Dir,
 		})
 	}
 	return out
@@ -831,6 +823,14 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 	if !cfg.AllowFileWrite {
 		return fileErrResult(req, "disabled", "本机工具设置中尚未开启「允许新建和修改授权目录内的文件」。")
 	}
+	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id
+	// on actual file commits (never trust remote WS frame permission_mode to bypass local tiered mode).
+	// dry_run_diff is strictly read-only precheck before approval creation.
+	if req.Mode != protocol.WSToolInvokeModeDryRunDiff &&
+		cfg.PermissionMode.Normalize() == protocol.ClientPermissionTiered &&
+		strings.TrimSpace(req.ApprovalID) == "" {
+		return fileErrResult(req, "approval_required", "当前处于分级授权模式，写入本地文件前需要先确认。")
+	}
 
 	var args struct {
 		Path         string `json:"path"`
@@ -983,6 +983,14 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 	}
 	if !cfg.AllowFileWrite {
 		return fileErrResult(req, "disabled", "本机工具设置中尚未开启「允许新建和修改授权目录内的文件」。")
+	}
+	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id
+	// on actual file commits (never trust remote WS frame permission_mode to bypass local tiered mode).
+	// dry_run_diff is strictly read-only precheck before approval creation.
+	if req.Mode != protocol.WSToolInvokeModeDryRunDiff &&
+		cfg.PermissionMode.Normalize() == protocol.ClientPermissionTiered &&
+		strings.TrimSpace(req.ApprovalID) == "" {
+		return fileErrResult(req, "approval_required", "当前处于分级授权模式，编辑本地文件前需要先确认。")
 	}
 
 	var args struct {
