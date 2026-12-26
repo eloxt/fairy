@@ -21,6 +21,7 @@ const (
 	ErrModelDisabled        ErrorCode = "ERR_MODEL_DISABLED"
 	ErrVisionNotSupported   ErrorCode = "ERR_VISION_NOT_SUPPORTED"
 	ErrBotBusy              ErrorCode = "ERR_BOT_BUSY"
+	ErrDefaultBotProtected  ErrorCode = "ERR_DEFAULT_BOT_PROTECTED"
 	ErrMemoryBudgetExceeded ErrorCode = "ERR_MEMORY_BUDGET_EXCEEDED"
 )
 

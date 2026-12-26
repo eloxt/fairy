@@ -152,14 +152,25 @@ func (s *Service) Register(ctx context.Context, req protocol.RegisterRequest, ra
 		return protocol.RegisterResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, err.Error())
 	}
 
-	u, err := s.store.CreateUser(ctx, store.User{
-		Email:        email,
-		PasswordHash: hash,
-		Nickname:     nickname,
-		SignupNote:   signupNote,
-		Role:         protocol.RoleUser,
-		Status:       protocol.UserStatusPending,
-		TokenVersion: 1,
+	var u store.User
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		createdUser, createErr := tx.CreateUser(ctx, store.User{
+			Email:        email,
+			PasswordHash: hash,
+			Nickname:     nickname,
+			SignupNote:   signupNote,
+			Role:         protocol.RoleUser,
+			Status:       protocol.UserStatusPending,
+			TokenVersion: 1,
+		})
+		if createErr != nil {
+			return createErr
+		}
+		if _, _, botErr := tx.EnsureDefaultBot(ctx, createdUser.ID, nil); botErr != nil {
+			return botErr
+		}
+		u = createdUser
+		return nil
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrDuplicateEmail) {

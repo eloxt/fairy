@@ -536,9 +536,12 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 			return err
 		}
 		if existing.IsDefault {
-			return httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "default assistant cannot be deleted")
+			return httpx.NewError(http.StatusForbidden, protocol.ErrDefaultBotProtected, "默认 Fairy 助手不可删除")
 		}
 		if err := tx.DeleteBotIsolated(ctx, userID, botID); err != nil {
+			if errors.Is(err, store.ErrDefaultBotProtected) {
+				return httpx.NewError(http.StatusForbidden, protocol.ErrDefaultBotProtected, "默认 Fairy 助手不可删除")
+			}
 			if errors.Is(err, store.ErrNotFound) {
 				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
 			}

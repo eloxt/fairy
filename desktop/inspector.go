@@ -449,6 +449,9 @@ func renderInspectorForBot(
 						Label:       "确认删除",
 						Destructive: true,
 						OnClick: func() {
+							if cur := sh.App.BotByID(b.ID); cur == nil || cur.IsDefault {
+								return
+							}
 							go func() { _ = sh.App.DeleteBot(context.Background(), b.ID) }()
 						},
 					},
@@ -825,8 +828,15 @@ func renderInspectorConfigTab(
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), form.saveErr)
 		})
 
-		// 5. Delete custom Bot (strictly hidden for default Fairy)
-		if !b.IsDefault {
+		// 5. Delete custom Bot (strictly hidden for default Fairy, reactive to live bot updates)
+		ui.Show(func() bool {
+			for _, it := range sh.App.Bots.Get() {
+				if it.ID == b.ID {
+					return !it.IsDefault
+				}
+			}
+			return !b.IsDefault
+		}, func() {
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Align(s.Center),
@@ -839,7 +849,7 @@ func renderInspectorConfigTab(
 					deleteConfirmOpen.Set(true)
 				})
 			})
-		}
+		})
 	})
 }
 

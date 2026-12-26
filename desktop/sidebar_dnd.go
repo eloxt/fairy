@@ -21,6 +21,12 @@ const (
 	sectionHoverExpandDelay             = 450 * time.Millisecond
 	pinnedGridThreeColMinW      float32 = 224
 	pinnedGridLargeIconMinW     float32 = 280
+	pinnedGridHorizontalPadPx   float32 = 10
+	pinnedGridBorderPx          float32 = 1
+	pinnedGridGapPx             float32 = 6
+	pinnedGridTwoColMaxTileW    float32 = 104
+	pinnedGridThreeColMaxTileW  float32 = 88
+	pinnedGridMinTileW          float32 = 48
 )
 
 // pinnedGridLayout computes the V4.5 adaptive pinned grid column count (2 or 3)
@@ -33,6 +39,32 @@ func pinnedGridLayout(sidebarWidth float32, pinnedCount int) (cols int, iconSize
 		return 3, 44
 	}
 	return 3, 40
+}
+
+// pinnedGridTileWidth computes the fixed uniform slot width for each pinned Bot tile
+// so single-bot rows and partial trailing rows stay horizontally centered without stretching.
+// Formula: floor((sidebarInnerWidth - (cols - 1) * gap) / cols), capped at 104px (2-col) / 88px (3-col).
+func pinnedGridTileWidth(sidebarWidth float32, cols int) float32 {
+	if cols < 2 {
+		cols = 2
+	}
+	innerW := sidebarWidth - 2*pinnedGridHorizontalPadPx - 2*pinnedGridBorderPx
+	if innerW < 0 {
+		innerW = 0
+	}
+	avail := innerW - float32(cols-1)*pinnedGridGapPx
+	w := float32(math.Floor(float64(avail / float32(cols))))
+	maxW := pinnedGridTwoColMaxTileW
+	if cols >= 3 {
+		maxW = pinnedGridThreeColMaxTileW
+	}
+	if w > maxW {
+		w = maxW
+	}
+	if w < pinnedGridMinTileW {
+		w = pinnedGridMinTileW
+	}
+	return w
 }
 
 type sidebarSectionBucket struct {
@@ -541,9 +573,10 @@ func (d *sidebarDragTracker) hitTest(ctx *ui.Context, sh *ShellUI, px, py float3
 
 	// 2. Pinned zone hit-testing (grid tiles in expanded mode, or top rows in compact rail)
 	if len(layout.PinnedIDs) > 0 {
-		var minX, minY, maxX, maxY float32
+		var minY, maxY float32
 		hasPinnedRect := false
-		for _, id := range layout.PinnedIDs {
+		tiles := make([]pinnedTileHitBox, 0, len(layout.PinnedIDs))
+		for i, id := range layout.PinnedIDs {
 			el := pinnedCopy[id]
 			if compact {
 				el = rowCopy[id]
@@ -555,18 +588,17 @@ func (d *sidebarDragTracker) hitTest(ctx *ui.Context, sh *ShellUI, px, py float3
 			if r.W <= 0 || r.H <= 0 {
 				continue
 			}
+			tiles = append(tiles, pinnedTileHitBox{
+				Index: i,
+				BotID: id,
+				Rect:  r,
+			})
 			if !hasPinnedRect {
-				minX, minY, maxX, maxY = r.X, r.Y, r.X+r.W, r.Y+r.H
+				minY, maxY = r.Y, r.Y+r.H
 				hasPinnedRect = true
 			} else {
-				if r.X < minX {
-					minX = r.X
-				}
 				if r.Y < minY {
 					minY = r.Y
-				}
-				if r.X+r.W > maxX {
-					maxX = r.X + r.W
 				}
 				if r.Y+r.H > maxY {
 					maxY = r.Y + r.H
@@ -575,39 +607,29 @@ func (d *sidebarDragTracker) hitTest(ctx *ui.Context, sh *ShellUI, px, py float3
 		}
 		if hasPinnedRect && py >= minY-6 && py <= maxY+6 {
 			d.cancelHoverExpand()
-			// Find nearest pinned tile
 			bestIdx := len(layout.PinnedIDs)
 			bestAnchor := ""
 			bestAfter := false
-			bestDist := float32(math.MaxFloat32)
-			for i, id := range layout.PinnedIDs {
-				el := pinnedCopy[id]
-				if compact {
-					el = rowCopy[id]
-				}
-				if !el.Valid() {
-					continue
-				}
-				r := el.Bounds()
-				cx := r.X + r.W/2
-				cy := r.Y + r.H/2
-				dx := px - cx
-				dy := py - cy
-				dist := dx*dx + dy*dy
-				if dist < bestDist {
-					bestDist = dist
-					bestAnchor = id
-					if compact {
+			if compact {
+				bestDist := float32(math.MaxFloat32)
+				for _, t := range tiles {
+					cy := t.Rect.Y + t.Rect.H/2
+					dist := float32(math.Abs(float64(py - cy)))
+					if dist < bestDist {
+						bestDist = dist
+						bestAnchor = t.BotID
 						bestAfter = py >= cy
-					} else {
-						bestAfter = px >= cx
-					}
-					if bestAfter {
-						bestIdx = i + 1
-					} else {
-						bestIdx = i
+						if bestAfter {
+							bestIdx = t.Index + 1
+						} else {
+							bestIdx = t.Index
+						}
 					}
 				}
+			} else if anchor, after, rawIdx, ok := hitTestPinnedGridTiles(px, py, tiles); ok {
+				bestAnchor = anchor
+				bestAfter = after
+				bestIdx = rawIdx
 			}
 			// Adjust index if dragging within pinned zone from an earlier slot
 			adjIdx := adjustIndexForSameZone(layout.PinnedIDs, draggedID, bestIdx)
@@ -713,6 +735,106 @@ func (d *sidebarDragTracker) hitTest(ctx *ui.Context, sh *ShellUI, px, py float3
 		}
 	}
 	return sidebarDropTarget{Kind: dropZoneUngrouped, TargetIndex: 0}
+}
+
+type pinnedTileHitBox struct {
+	Index int
+	BotID string
+	Rect  ui.Rect
+}
+
+type pinnedGridHitRow struct {
+	top     float32
+	bottom  float32
+	centerY float32
+	tiles   []pinnedTileHitBox
+}
+
+// hitTestPinnedGridTiles resolves a drop slot in the non-compact centered pinned grid
+// by locking the target horizontal row strictly from py first (preferring a row band
+// [top-gap/2, bottom+gap/2], falling back to nearest |py - rowCenterY|), and then
+// choosing the nearest tile horizontally within that row only. This guarantees that
+// dragging over the left/right whitespace of a centered partial trailing row never
+// jumps back to an adjacent row's corner tiles.
+func hitTestPinnedGridTiles(px, py float32, tiles []pinnedTileHitBox) (anchorID string, insertAfter bool, rawIdx int, ok bool) {
+	if len(tiles) == 0 {
+		return "", false, 0, false
+	}
+	rows := make([]pinnedGridHitRow, 0, 4)
+	for _, t := range tiles {
+		if t.Rect.W <= 0 || t.Rect.H <= 0 {
+			continue
+		}
+		placed := false
+		for i := range rows {
+			if float32(math.Abs(float64(t.Rect.Y-rows[i].top))) <= t.Rect.H/2 {
+				rows[i].tiles = append(rows[i].tiles, t)
+				if t.Rect.Y < rows[i].top {
+					rows[i].top = t.Rect.Y
+				}
+				if b := t.Rect.Y + t.Rect.H; b > rows[i].bottom {
+					rows[i].bottom = b
+				}
+				rows[i].centerY = (rows[i].top + rows[i].bottom) / 2
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			top := t.Rect.Y
+			bottom := t.Rect.Y + t.Rect.H
+			rows = append(rows, pinnedGridHitRow{
+				top:     top,
+				bottom:  bottom,
+				centerY: (top + bottom) / 2,
+				tiles:   []pinnedTileHitBox{t},
+			})
+		}
+	}
+	if len(rows) == 0 {
+		return "", false, 0, false
+	}
+
+	halfGap := pinnedGridGapPx / 2
+	targetRowIdx := -1
+	bestBandDist := float32(math.MaxFloat32)
+	for i, row := range rows {
+		if py >= row.top-halfGap && py <= row.bottom+halfGap {
+			d := float32(math.Abs(float64(py - row.centerY)))
+			if targetRowIdx == -1 || d < bestBandDist {
+				targetRowIdx = i
+				bestBandDist = d
+			}
+		}
+	}
+	if targetRowIdx == -1 {
+		bestRowDist := float32(math.MaxFloat32)
+		for i, row := range rows {
+			d := float32(math.Abs(float64(py - row.centerY)))
+			if d < bestRowDist {
+				bestRowDist = d
+				targetRowIdx = i
+			}
+		}
+	}
+
+	bestDistX := float32(math.MaxFloat32)
+	for _, t := range rows[targetRowIdx].tiles {
+		cx := t.Rect.X + t.Rect.W/2
+		distX := float32(math.Abs(float64(px - cx)))
+		if distX < bestDistX {
+			bestDistX = distX
+			anchorID = t.BotID
+			insertAfter = px >= cx
+			if insertAfter {
+				rawIdx = t.Index + 1
+			} else {
+				rawIdx = t.Index
+			}
+			ok = true
+		}
+	}
+	return anchorID, insertAfter, rawIdx, ok
 }
 
 func hitTestVerticalRows(botIDs []string, rowEls map[string]ui.Element, py float32) (idx int, anchorID string, insertAfter bool) {

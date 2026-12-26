@@ -12,8 +12,9 @@ import (
 var (
 	ErrNotFound         = errors.New("record not found")
 	ErrDuplicateEmail   = errors.New("email already exists")
-	ErrInvalidResetCode = errors.New("invalid or expired password reset code")
-	ErrConflict         = errors.New("conflict")
+	ErrInvalidResetCode    = errors.New("invalid or expired password reset code")
+	ErrConflict            = errors.New("conflict")
+	ErrDefaultBotProtected = errors.New("default bot cannot be deleted")
 )
 
 type User struct {

@@ -1004,7 +1004,30 @@ func (m *MemoryStore) EnsureDefaultBot(_ context.Context, userID string, _ *stri
 			return existing, false, nil
 		}
 	}
+	// If the user already has a non-deleted bot named "Fairy" without is_default=true,
+	// promote the earliest one in place to preserve customizations and avoid duplicates.
+	var promote *Bot
+	for _, existing := range m.state.bots {
+		if existing.UserID != userID || existing.DeletedAt != nil {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(existing.Name), "fairy") {
+			continue
+		}
+		if promote == nil ||
+			existing.CreatedAt.Before(promote.CreatedAt) ||
+			(existing.CreatedAt.Equal(promote.CreatedAt) && existing.ID < promote.ID) {
+			cp := existing
+			promote = &cp
+		}
+	}
 	now := time.Now().UTC()
+	if promote != nil {
+		promote.IsDefault = true
+		promote.UpdatedAt = now
+		m.state.bots[promote.ID] = *promote
+		return *promote, true, nil
+	}
 	b := Bot{
 		ID:                uuid.NewString(),
 		UserID:            userID,
@@ -1085,6 +1108,8 @@ func (m *MemoryStore) UpdateBot(_ context.Context, b Bot) (Bot, error) {
 	if !ok || existing.UserID != b.UserID || existing.DeletedAt != nil {
 		return Bot{}, ErrNotFound
 	}
+	// Preserve protected default flag immutably, matching PostgresStore.UpdateBot.
+	b.IsDefault = existing.IsDefault
 	b.UpdatedAt = time.Now().UTC()
 	m.state.bots[b.ID] = b
 	return b, nil
@@ -1096,6 +1121,9 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 	b, ok := m.state.bots[botID]
 	if !ok || b.UserID != userID || b.DeletedAt != nil {
 		return ErrNotFound
+	}
+	if b.IsDefault {
+		return ErrDefaultBotProtected
 	}
 	// Clean ONLY bot-scoped records; strictly preserve bot_id == nil global personal profile & global blocklist.
 	for id, msg := range m.state.messages {

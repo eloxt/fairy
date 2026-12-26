@@ -106,8 +106,10 @@ type Client struct {
 	clientInstanceID string
 	accessToken      string
 	accessExpires    time.Time
+	tokenGen         uint64
 	onAuthRevoked    func(code protocol.ErrorCode, message string)
 
+	tokenOpMu sync.Mutex
 	refreshMu sync.Mutex
 }
 
@@ -207,27 +209,56 @@ func (c *Client) SetOnAuthRevoked(fn func(code protocol.ErrorCode, message strin
 	c.mu.Unlock()
 }
 
+func (c *Client) currentTokenGen() uint64 {
+	c.mu.RLock()
+	gen := c.tokenGen
+	c.mu.RUnlock()
+	return gen
+}
+
 func (c *Client) SetTokens(accessToken string, accessExpires time.Time, refreshToken string) error {
+	c.tokenOpMu.Lock()
+	defer c.tokenOpMu.Unlock()
+	if refreshToken != "" {
+		if err := c.secrets.Set(refreshTokenSecretKey, refreshToken); err != nil {
+			return err
+		}
+	}
 	c.mu.Lock()
 	c.accessToken = accessToken
 	c.accessExpires = accessExpires
+	c.tokenGen++
 	c.mu.Unlock()
-	if refreshToken != "" {
-		return c.secrets.Set(refreshTokenSecretKey, refreshToken)
-	}
 	return nil
 }
 
 func (c *Client) ClearTokens() {
+	c.tokenOpMu.Lock()
+	defer c.tokenOpMu.Unlock()
 	c.mu.Lock()
 	c.accessToken = ""
 	c.accessExpires = time.Time{}
+	c.tokenGen++
 	c.mu.Unlock()
 	_ = c.secrets.Delete(refreshTokenSecretKey)
 }
 
+// BumpTokenGen invalidates any in-flight Refresh or authenticated request belonging to a prior
+// auth session generation without erasing persisted secrets.
+func (c *Client) BumpTokenGen() uint64 {
+	c.tokenOpMu.Lock()
+	defer c.tokenOpMu.Unlock()
+	c.mu.Lock()
+	c.tokenGen++
+	gen := c.tokenGen
+	c.mu.Unlock()
+	return gen
+}
+
 func (c *Client) HasRefreshToken() bool {
+	c.tokenOpMu.Lock()
 	tok, err := c.secrets.Get(refreshTokenSecretKey)
+	c.tokenOpMu.Unlock()
 	return err == nil && strings.TrimSpace(tok) != ""
 }
 
@@ -263,14 +294,34 @@ func (c *Client) getAccessToken(ctx context.Context) (string, error) {
 	return refreshed.AccessToken, nil
 }
 
-func (c *Client) notifyRevoked(code protocol.ErrorCode, message string) {
-	c.ClearTokens()
-	c.mu.RLock()
+// notifyRevokedForGen clears tokens and invokes onAuthRevoked ONLY if tokenGen has not changed
+// since the failing request started, preventing a stale in-flight 401/revocation from evicting
+// a newly logged-in session.
+func (c *Client) notifyRevokedForGen(expectedGen uint64, expectedRefreshTok string, code protocol.ErrorCode, message string) bool {
+	c.tokenOpMu.Lock()
+	if c.currentTokenGen() != expectedGen {
+		c.tokenOpMu.Unlock()
+		return false
+	}
+	if expectedRefreshTok != "" {
+		curRefresh, _ := c.secrets.Get(refreshTokenSecretKey)
+		if curRefresh != expectedRefreshTok {
+			c.tokenOpMu.Unlock()
+			return false
+		}
+	}
+	c.mu.Lock()
+	c.accessToken = ""
+	c.accessExpires = time.Time{}
+	c.tokenGen++
 	cb := c.onAuthRevoked
-	c.mu.RUnlock()
+	c.mu.Unlock()
+	_ = c.secrets.Delete(refreshTokenSecretKey)
+	c.tokenOpMu.Unlock()
 	if cb != nil {
 		cb(code, message)
 	}
+	return true
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, body any, authRequired bool, out any) error {
@@ -283,6 +334,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, auth
 		}
 	}
 
+	var reqTokenGen uint64
 	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
 		var tok string
 		if authRequired {
@@ -299,6 +351,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, auth
 					return nil, nil, err
 				}
 			}
+			reqTokenGen = c.currentTokenGen()
 		}
 
 		var reader io.Reader
@@ -351,9 +404,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, auth
 	if resp.StatusCode >= 400 {
 		apiErr := parseAPIError(resp.StatusCode, raw)
 		if authRequired && (apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected) {
-			c.notifyRevoked(apiErr.Code, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", apiErr.Code, apiErr.Message)
 		} else if authRequired && resp.StatusCode == http.StatusUnauthorized {
-			c.notifyRevoked(protocol.ErrUnauthorized, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", protocol.ErrUnauthorized, apiErr.Message)
 		}
 		return apiErr
 	}
@@ -428,7 +481,10 @@ func (c *Client) Refresh(ctx context.Context) (protocol.AuthTokenResponse, error
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 
+	c.tokenOpMu.Lock()
+	startGen := c.currentTokenGen()
 	refreshTok, err := c.secrets.Get(refreshTokenSecretKey)
+	c.tokenOpMu.Unlock()
 	if err != nil || strings.TrimSpace(refreshTok) == "" {
 		return protocol.AuthTokenResponse{}, &APIError{
 			StatusCode: http.StatusUnauthorized,
@@ -444,15 +500,38 @@ func (c *Client) Refresh(ctx context.Context) (protocol.AuthTokenResponse, error
 		Platform:     c.currentPlatform(),
 	}, false, &out)
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return protocol.AuthTokenResponse{}, ctx.Err()
+		}
+		// Verify tokens were NOT superseded by a concurrent Login/SetTokens/Logout before revoking.
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected) {
-			c.notifyRevoked(apiErr.Code, apiErr.Message)
+			if !c.notifyRevokedForGen(startGen, refreshTok, apiErr.Code, apiErr.Message) {
+				return protocol.AuthTokenResponse{}, context.Canceled
+			}
 		}
 		return out, err
 	}
-	if err := c.SetTokens(out.AccessToken, out.AccessExpiresAt, out.RefreshToken); err != nil {
-		return out, err
+
+	// Atomically commit rotated tokens ONLY if tokenGen & refreshTok still match the pre-request snapshot.
+	c.tokenOpMu.Lock()
+	curRefresh, _ := c.secrets.Get(refreshTokenSecretKey)
+	if c.currentTokenGen() != startGen || curRefresh != refreshTok {
+		c.tokenOpMu.Unlock()
+		return protocol.AuthTokenResponse{}, context.Canceled
 	}
+	if out.RefreshToken != "" {
+		if setErr := c.secrets.Set(refreshTokenSecretKey, out.RefreshToken); setErr != nil {
+			c.tokenOpMu.Unlock()
+			return out, setErr
+		}
+	}
+	c.mu.Lock()
+	c.accessToken = out.AccessToken
+	c.accessExpires = out.AccessExpiresAt
+	c.tokenGen++
+	c.mu.Unlock()
+	c.tokenOpMu.Unlock()
 	return out, nil
 }
 
@@ -514,6 +593,7 @@ func (c *Client) UploadAttachment(ctx context.Context, botID, filename string, d
 	contentType := mw.FormDataContentType()
 	uploadURL := c.BaseURL() + "/v1/bots/" + url.PathEscape(botID) + "/attachments"
 
+	var reqTokenGen uint64
 	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
 		var tok string
 		var tErr error
@@ -529,6 +609,7 @@ func (c *Client) UploadAttachment(ctx context.Context, botID, filename string, d
 				return nil, nil, tErr
 			}
 		}
+		reqTokenGen = c.currentTokenGen()
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(payload))
 		if reqErr != nil {
 			return nil, nil, reqErr
@@ -560,9 +641,9 @@ func (c *Client) UploadAttachment(ctx context.Context, botID, filename string, d
 	if resp.StatusCode >= 400 {
 		apiErr := parseAPIError(resp.StatusCode, raw)
 		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected {
-			c.notifyRevoked(apiErr.Code, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", apiErr.Code, apiErr.Message)
 		} else if resp.StatusCode == http.StatusUnauthorized {
-			c.notifyRevoked(protocol.ErrUnauthorized, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", protocol.ErrUnauthorized, apiErr.Message)
 		}
 		return protocol.AttachmentDTO{}, apiErr
 	}
@@ -580,6 +661,7 @@ func (c *Client) DeleteAttachment(ctx context.Context, attachmentID string) erro
 }
 
 func (c *Client) fetchAttachmentBinary(ctx context.Context, path, ifNoneMatch string, maxBytes int64) (data []byte, contentType string, etag string, notModified bool, err error) {
+	var reqTokenGen uint64
 	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
 		var tok string
 		var tErr error
@@ -595,6 +677,7 @@ func (c *Client) fetchAttachmentBinary(ctx context.Context, path, ifNoneMatch st
 				return nil, nil, tErr
 			}
 		}
+		reqTokenGen = c.currentTokenGen()
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL()+path, nil)
 		if reqErr != nil {
 			return nil, nil, reqErr
@@ -634,9 +717,9 @@ func (c *Client) fetchAttachmentBinary(ctx context.Context, path, ifNoneMatch st
 	if resp.StatusCode >= 400 {
 		apiErr := parseAPIError(resp.StatusCode, raw)
 		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected {
-			c.notifyRevoked(apiErr.Code, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", apiErr.Code, apiErr.Message)
 		} else if resp.StatusCode == http.StatusUnauthorized {
-			c.notifyRevoked(protocol.ErrUnauthorized, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", protocol.ErrUnauthorized, apiErr.Message)
 		}
 		return nil, "", "", false, apiErr
 	}
@@ -662,6 +745,7 @@ func (c *Client) GetAttachmentThumbnail(ctx context.Context, attachmentID, ifNon
 
 func (c *Client) UploadMyAvatar(ctx context.Context, data []byte) (protocol.UserDTO, error) {
 	contentType := http.DetectContentType(data)
+	var reqTokenGen uint64
 	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
 		var tok string
 		var err error
@@ -677,6 +761,7 @@ func (c *Client) UploadMyAvatar(ctx context.Context, data []byte) (protocol.User
 				return nil, nil, err
 			}
 		}
+		reqTokenGen = c.currentTokenGen()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.BaseURL()+"/v1/me/avatar", bytes.NewReader(data))
 		if err != nil {
 			return nil, nil, err
@@ -708,9 +793,9 @@ func (c *Client) UploadMyAvatar(ctx context.Context, data []byte) (protocol.User
 	if resp.StatusCode >= 400 {
 		apiErr := parseAPIError(resp.StatusCode, raw)
 		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected {
-			c.notifyRevoked(apiErr.Code, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", apiErr.Code, apiErr.Message)
 		} else if resp.StatusCode == http.StatusUnauthorized {
-			c.notifyRevoked(protocol.ErrUnauthorized, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", protocol.ErrUnauthorized, apiErr.Message)
 		}
 		return protocol.UserDTO{}, apiErr
 	}
@@ -724,6 +809,7 @@ func (c *Client) UploadMyAvatar(ctx context.Context, data []byte) (protocol.User
 }
 
 func (c *Client) GetMyAvatar(ctx context.Context, ifNoneMatch string) (data []byte, contentType string, etag string, notModified bool, err error) {
+	var reqTokenGen uint64
 	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
 		var tok string
 		var tErr error
@@ -739,6 +825,7 @@ func (c *Client) GetMyAvatar(ctx context.Context, ifNoneMatch string) (data []by
 				return nil, nil, tErr
 			}
 		}
+		reqTokenGen = c.currentTokenGen()
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL()+"/v1/me/avatar", nil)
 		if reqErr != nil {
 			return nil, nil, reqErr
@@ -778,9 +865,9 @@ func (c *Client) GetMyAvatar(ctx context.Context, ifNoneMatch string) (data []by
 	if resp.StatusCode >= 400 {
 		apiErr := parseAPIError(resp.StatusCode, raw)
 		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected {
-			c.notifyRevoked(apiErr.Code, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", apiErr.Code, apiErr.Message)
 		} else if resp.StatusCode == http.StatusUnauthorized {
-			c.notifyRevoked(protocol.ErrUnauthorized, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", protocol.ErrUnauthorized, apiErr.Message)
 		}
 		return nil, "", "", false, apiErr
 	}
@@ -953,6 +1040,7 @@ func (c *Client) StreamRun(ctx context.Context, runID, lastEventID string, onEve
 	if err != nil {
 		return err
 	}
+	reqTokenGen := c.currentTokenGen()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL()+"/v1/runs/"+url.PathEscape(runID)+"/stream", nil)
 	if err != nil {
 		return err
@@ -973,7 +1061,7 @@ func (c *Client) StreamRun(ctx context.Context, runID, lastEventID string, onEve
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		apiErr := parseAPIError(resp.StatusCode, raw)
 		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected {
-			c.notifyRevoked(apiErr.Code, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", apiErr.Code, apiErr.Message)
 		}
 		return apiErr
 	}
@@ -1160,6 +1248,7 @@ func (c *Client) StreamUserEvents(ctx context.Context, onEvent func(protocol.Use
 	if err != nil {
 		return err
 	}
+	reqTokenGen := c.currentTokenGen()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL()+"/v1/sync/events", nil)
 	if err != nil {
 		return err
@@ -1176,7 +1265,7 @@ func (c *Client) StreamUserEvents(ctx context.Context, onEvent func(protocol.Use
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		apiErr := parseAPIError(resp.StatusCode, raw)
 		if apiErr.Code == protocol.ErrAccountDisabled || apiErr.Code == protocol.ErrAccountRejected || resp.StatusCode == http.StatusUnauthorized {
-			c.notifyRevoked(apiErr.Code, apiErr.Message)
+			c.notifyRevokedForGen(reqTokenGen, "", apiErr.Code, apiErr.Message)
 		}
 		return apiErr
 	}
