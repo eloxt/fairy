@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -11,6 +12,9 @@ import (
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
+
+// Test hook (nil in production) to observe Section 3 AuthorizedDirs rebuild count (P1-9).
+var onLocalToolsAuthorizedDirsRenderHook func()
 
 func defaultPickAuthorizedDirs() ([]string, error) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -58,6 +62,14 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 	ui.OnCleanup(func() {
 		alive = false
 	})
+
+	// P1-9: Fine-grained per-field Memos prevent toggling one switch from rebuilding unrelated groups.
+	permModeMemo := ui.NewMemo(func() protocol.ClientPermissionMode {
+		return sh.App.LocalTools.Get().PermissionMode.Normalize()
+	})
+	authorizedDirsMemo := ui.NewMemoFunc(func() []string {
+		return sh.App.LocalTools.Get().AuthorizedDirs
+	}, slices.Equal)
 
 	// Keep switch signals synchronized with AppState.LocalTools (e.g., on account switch or programmatic update).
 	type localToolsBoolSnap struct {
@@ -217,7 +229,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						renderPermissionModeOption(
 							"分级授权（推荐）",
 							"只读操作静默执行；修改文件、写剪贴板或打开外部资源前先向你确认",
-							func() bool { return sh.App.LocalTools.Get().PermissionMode.Normalize() == protocol.ClientPermissionTiered },
+							func() bool { return permModeMemo.Get() == protocol.ClientPermissionTiered },
 							func() {
 								if sh.App.LocalTools.Peek().PermissionMode.Normalize() != protocol.ClientPermissionTiered {
 									saveConfig(func(cfg *model.LocalToolsConfig) {
@@ -229,7 +241,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						renderPermissionModeOption(
 							"全部允许（信任模式）",
 							"已开启的本机能力免确认自动执行，并在消息流留下可折叠回执",
-							func() bool { return sh.App.LocalTools.Get().PermissionMode.Normalize() == protocol.ClientPermissionAllowAll },
+							func() bool { return permModeMemo.Get() == protocol.ClientPermissionAllowAll },
 							func() {
 								if sh.App.LocalTools.Peek().PermissionMode.Normalize() != protocol.ClientPermissionAllowAll {
 									allowAllConfirmOpen.Set(true)
@@ -240,7 +252,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 					// Conditional sub-switch shown only in allow_all mode
 					ui.Show(func() bool {
-						return sh.App.LocalTools.Get().PermissionMode.Normalize() == protocol.ClientPermissionAllowAll
+						return permModeMemo.Get() == protocol.ClientPermissionAllowAll
 					}, func() {
 						ui.Row().Style(
 							s.Width(s.Fill),
@@ -341,7 +353,10 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 			insetGroup(func() {
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
 					ui.Dynamic(func() {
-						dirs := sh.App.LocalTools.Get().AuthorizedDirs
+						dirs := authorizedDirsMemo.Get()
+						if onLocalToolsAuthorizedDirsRenderHook != nil {
+							onLocalToolsAuthorizedDirsRenderHook()
+						}
 						if len(dirs) == 0 {
 							ui.Box().Style(s.Width(s.Fill), s.Padding(18, 16), s.Align(s.Center)).Children(func() {
 								ui.Text("尚未添加授权文件夹，添加后助手仅可访问这些目录内的文件").Style(

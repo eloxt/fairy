@@ -554,9 +554,10 @@ func TestV24B_E2E_TodoWrite_UIChart_UIWidget_Persistence_AndSSE(t *testing.T) {
 func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotToggle(t *testing.T) {
 	fp := llm.NewFakeProvider()
 	var (
-		mu             sync.Mutex
-		observedTools  [][]string
-		observedSys    []string
+		mu                sync.Mutex
+		observedTools     [][]string
+		observedSys       []string
+		observedSysDyn    []string
 	)
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		mu.Lock()
@@ -566,6 +567,7 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 		}
 		observedTools = append(observedTools, names)
 		observedSys = append(observedSys, req.SystemPrefix)
+		observedSysDyn = append(observedSysDyn, req.SystemDynamic)
 		mu.Unlock()
 
 		return llm.FakeStreamStep{
@@ -675,8 +677,11 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 	if !hasAnyClientTool(observedTools[4]) {
 		t.Fatalf("turn 5 (dev-a online + allow_client_tools=true) expected client core tools visible, got %v", observedTools[4])
 	}
-	if !strings.Contains(observedSys[3], "已关闭") {
-		t.Fatalf("turn 4 (allow_client_tools=false) expected capability overview notice, got: %s", observedSys[3])
+	if !strings.Contains(observedSysDyn[3], "已关闭") {
+		t.Fatalf("turn 4 (allow_client_tools=false) expected capability overview notice in SystemDynamic, got: %s", observedSysDyn[3])
+	}
+	if observedSys[3] != observedSys[4] {
+		t.Fatalf("expected cached SystemPrefix to remain byte-identical across allow_client_tools toggle")
 	}
 }
 

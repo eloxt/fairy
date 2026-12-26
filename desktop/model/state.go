@@ -317,6 +317,8 @@ type AppState struct {
 	activeRuns          map[string]*ActiveRunStream // botID -> active run
 	botStates           map[string]*BotChatState    // botID -> shared per-bot timeline & memory signals
 	botUpdateSeq        map[string]uint64           // botID -> single authoritative monotonic bot mutation sequence
+	botLoadSeq          map[string]uint64           // botID -> monotonic conversation load/send sequence dropping stale ListMessages snapshots
+	sseRetryDelays      []time.Duration             // optional override for consumeRunStream backoff delays (tests)
 	organizeSeq         uint64                      // monotonic global OrganizeBot sequence
 	botMutQueue         *botMutationQueue           // single-user strictly FIFO serialized queue for UpdateBot + OrganizeBot
 	deletedBots         map[string]bool             // tombstones preventing stale SSE/in-flight responses/rollbacks from resurrecting deleted bots
@@ -498,6 +500,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		activeRuns:           make(map[string]*ActiveRunStream),
 		botStates:            make(map[string]*BotChatState),
 		botUpdateSeq:         make(map[string]uint64),
+		botLoadSeq:           make(map[string]uint64),
 		botMutQueue:          &botMutationQueue{},
 		deletedBots:               make(map[string]bool),
 		deletedSections:           make(map[string]bool),
@@ -2043,6 +2046,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
 	s.cachedConflict = nil
 	s.botUpdateSeq = make(map[string]uint64)
+	s.botLoadSeq = make(map[string]uint64)
 	s.organizeSeq = 0
 	s.deletedBots = make(map[string]bool)
 	s.deletedSections = make(map[string]bool)
@@ -2234,10 +2238,217 @@ func (s *AppState) SelectBot(ctx context.Context, botID string) error {
 	return s.LoadBotConversation(ctx, botID)
 }
 
+func (s *AppState) nextBotLoadSeq(botID string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.botLoadSeq == nil {
+		s.botLoadSeq = make(map[string]uint64)
+	}
+	s.botLoadSeq[botID]++
+	return s.botLoadSeq[botID]
+}
+
+func (s *AppState) isLatestBotLoadSeq(botID string, seq uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.botLoadSeq[botID] == seq
+}
+
+func approvalStatusRank(st protocol.ToolApprovalStatus) int {
+	switch st {
+	case protocol.ToolApprovalPending:
+		return 1
+	case protocol.ToolApprovalExecuting:
+		return 2
+	case protocol.ToolApprovalSucceeded,
+		protocol.ToolApprovalFailed,
+		protocol.ToolApprovalCanceled,
+		protocol.ToolApprovalExpired,
+		protocol.ToolApprovalStopped:
+		return 3
+	default:
+		return 0
+	}
+}
+
+func questionStatusRank(st protocol.ToolQuestionStatus) int {
+	switch st {
+	case protocol.ToolQuestionPending:
+		return 1
+	case protocol.ToolQuestionAnswered,
+		protocol.ToolQuestionAnsweredByMessage,
+		protocol.ToolQuestionCanceled,
+		protocol.ToolQuestionExpired:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func mergeApprovalSnapshots(serverItems, localItems []protocol.ToolApprovalDTO) []protocol.ToolApprovalDTO {
+	if len(localItems) == 0 {
+		return serverItems
+	}
+	localByID := make(map[string]protocol.ToolApprovalDTO, len(localItems))
+	for _, ap := range localItems {
+		if ap.ID != "" {
+			localByID[ap.ID] = ap
+		}
+	}
+	out := make([]protocol.ToolApprovalDTO, 0, len(serverItems)+len(localItems))
+	seen := make(map[string]bool, len(serverItems))
+	for _, sap := range serverItems {
+		if sap.ID != "" {
+			seen[sap.ID] = true
+			if lap, ok := localByID[sap.ID]; ok && approvalStatusRank(lap.Status) > approvalStatusRank(sap.Status) {
+				out = append(out, lap)
+				continue
+			}
+		}
+		out = append(out, sap)
+	}
+	for _, lap := range localItems {
+		if lap.ID != "" && !seen[lap.ID] {
+			out = append(out, lap)
+		}
+	}
+	return out
+}
+
+func mergeQuestionSnapshots(serverItems, localItems []protocol.ToolQuestionDTO) []protocol.ToolQuestionDTO {
+	if len(localItems) == 0 {
+		return serverItems
+	}
+	localByID := make(map[string]protocol.ToolQuestionDTO, len(localItems))
+	for _, q := range localItems {
+		if q.ID != "" {
+			localByID[q.ID] = q
+		}
+	}
+	out := make([]protocol.ToolQuestionDTO, 0, len(serverItems)+len(localItems))
+	seen := make(map[string]bool, len(serverItems))
+	for _, sq := range serverItems {
+		if sq.ID != "" {
+			seen[sq.ID] = true
+			if lq, ok := localByID[sq.ID]; ok && questionStatusRank(lq.Status) > questionStatusRank(sq.Status) {
+				out = append(out, lq)
+				continue
+			}
+		}
+		out = append(out, sq)
+	}
+	for _, lq := range localItems {
+		if lq.ID != "" && !seen[lq.ID] {
+			out = append(out, lq)
+		}
+	}
+	return out
+}
+
+func mergeUIBlockSnapshots(serverBlocks, localBlocks []protocol.UIBlockDTO) []protocol.UIBlockDTO {
+	if len(localBlocks) == 0 {
+		return serverBlocks
+	}
+	seen := make(map[string]bool, len(serverBlocks))
+	out := make([]protocol.UIBlockDTO, 0, len(serverBlocks)+len(localBlocks))
+	for _, blk := range serverBlocks {
+		if blk.BlockID != "" {
+			seen[blk.BlockID] = true
+		}
+		out = append(out, blk)
+	}
+	for _, lblk := range localBlocks {
+		if lblk.BlockID != "" && !seen[lblk.BlockID] {
+			seen[lblk.BlockID] = true
+			out = append(out, lblk)
+		}
+	}
+	return out
+}
+
+// reconcileLoadedMessages merges a server ListMessages snapshot with local live-stream state so
+// background refreshes never regress terminal approval/question states or discard live SSE
+// UIBlocks, TodoItems, streaming text, or freshly sent messages belonging to an active run.
+func (s *AppState) reconcileLoadedMessages(botID string, serverMsgs []protocol.MessageDTO) []protocol.MessageDTO {
+	s.mu.RLock()
+	localMsgs := append([]protocol.MessageDTO(nil), s.cachedBotMessages[botID]...)
+	activeRun := s.activeRuns[botID]
+	s.mu.RUnlock()
+
+	if len(localMsgs) == 0 && activeRun == nil {
+		return serverMsgs
+	}
+
+	localByID := make(map[string]protocol.MessageDTO, len(localMsgs))
+	for _, m := range localMsgs {
+		if m.ID != "" {
+			localByID[m.ID] = m
+		}
+	}
+
+	var activeUserID, activeAsstID string
+	var liveStreamText string
+	if activeRun != nil {
+		activeUserID, activeAsstID = activeRun.GetMessageIDs()
+		liveStreamText = StripHiddenProtocolTags(activeRun.GetText())
+	}
+
+	merged := make([]protocol.MessageDTO, len(serverMsgs))
+	serverHasID := make(map[string]bool, len(serverMsgs))
+	for i, sm := range serverMsgs {
+		if sm.ID != "" {
+			serverHasID[sm.ID] = true
+		}
+		if lm, ok := localByID[sm.ID]; ok {
+			sm.Approvals = mergeApprovalSnapshots(sm.Approvals, lm.Approvals)
+			sm.Questions = mergeQuestionSnapshots(sm.Questions, lm.Questions)
+			sm.UIBlocks = mergeUIBlockSnapshots(sm.UIBlocks, lm.UIBlocks)
+			if sm.Status == protocol.MessageStatusStreaming || (activeAsstID != "" && sm.ID == activeAsstID) {
+				if len(lm.TodoItems) > len(sm.TodoItems) || (len(sm.TodoItems) == 0 && len(lm.TodoItems) > 0) {
+					sm.TodoItems = append([]protocol.TodoItemDTO(nil), lm.TodoItems...)
+				}
+			}
+			if sm.Status == protocol.MessageStatusStreaming {
+				if len(lm.Content) > len(sm.Content) {
+					sm.Content = lm.Content
+				}
+				if activeAsstID != "" && sm.ID == activeAsstID && len(liveStreamText) > len(sm.Content) {
+					sm.Content = liveStreamText
+				}
+			}
+		}
+		merged[i] = sm
+	}
+
+	// Preserve freshly sent user/assistant messages for an active run if absent from a stale snapshot.
+	var missingActive []protocol.MessageDTO
+	if activeUserID != "" && !serverHasID[activeUserID] {
+		if lm, ok := localByID[activeUserID]; ok {
+			missingActive = append(missingActive, lm)
+		}
+	}
+	if activeAsstID != "" && !serverHasID[activeAsstID] {
+		if lm, ok := localByID[activeAsstID]; ok {
+			if len(liveStreamText) > len(lm.Content) {
+				lm.Content = liveStreamText
+			}
+			missingActive = append(missingActive, lm)
+		}
+	}
+	if len(missingActive) > 0 {
+		merged = mergeMessagesBySeq(merged, missingActive)
+	}
+	return merged
+}
+
 // LoadBotConversation hydrates a specific bot's timeline, active run stream, read cursor, and memory panel
 // into its shared per-bot BotChatState (and mirrors to top-level signals if selected in the main window).
 // Safe to call from standalone single-bot windows without changing SelectedBotID.
 func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error {
+	return s.loadBotConversation(ctx, botID, true)
+}
+
+func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAttachSSE bool) error {
 	if botID == "" {
 		return nil
 	}
@@ -2261,24 +2472,38 @@ func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error 
 		return nil
 	}
 
+	loadSeq := s.nextBotLoadSeq(botID)
+
 	// Fetch latest messages from server.
 	listResp, err := s.Client.ListMessages(ctx, botID, ListMessagesOptions{Limit: 50})
 	if err != nil {
 		return err
 	}
-	if uid != "" && s.Store != nil {
-		_ = s.Store.UpsertMessages(uid, listResp.Messages)
+	if !s.isLatestBotLoadSeq(botID, loadSeq) {
+		// Drop stale out-of-order HTTP snapshot superseded by a newer load or SendMessage.
+		return nil
 	}
-	s.setCachedBotMessages(botID, listResp.Messages)
-	s.setCachedMessagesIfSelected(botID, listResp.Messages)
+
+	reconciled := s.reconcileLoadedMessages(botID, listResp.Messages)
+	if !s.isLatestBotLoadSeq(botID, loadSeq) {
+		return nil
+	}
+	if uid != "" && s.Store != nil {
+		_ = s.Store.UpsertMessages(uid, reconciled)
+	}
+	s.setCachedBotMessages(botID, reconciled)
+	s.setCachedMessagesIfSelected(botID, reconciled)
 	s.dispatch(func() {
+		if !s.isLatestBotLoadSeq(botID, loadSeq) {
+			return
+		}
 		var highlightSeq int64
 		targetAid := s.HighlightedApprovalID.Peek()
 		if bs != nil && bs.HighlightedApprovalID != nil && bs.HighlightedApprovalID.Peek() != "" {
 			targetAid = bs.HighlightedApprovalID.Peek()
 		}
 		if targetAid != "" {
-			for _, m := range listResp.Messages {
+			for _, m := range reconciled {
 				for _, ap := range m.Approvals {
 					if ap.ID == targetAid {
 						highlightSeq = m.Seq
@@ -2291,7 +2516,7 @@ func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error 
 			}
 		}
 		if bs != nil {
-			bs.Messages.Set(listResp.Messages)
+			bs.Messages.Set(reconciled)
 			bs.HasMoreBefore.Set(listResp.HasMoreBefore)
 			bs.HasMoreAfter.Set(listResp.HasMoreAfter)
 			if highlightSeq > 0 {
@@ -2299,7 +2524,7 @@ func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error 
 			}
 		}
 		if s.SelectedBotID.Peek() == botID {
-			s.Messages.Set(listResp.Messages)
+			s.Messages.Set(reconciled)
 			s.HasMoreBefore.Set(listResp.HasMoreBefore)
 			s.HasMoreAfter.Set(listResp.HasMoreAfter)
 			if highlightSeq > 0 {
@@ -2313,18 +2538,31 @@ func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error 
 		if b.UnreadCount > 0 && b.LastMessageSeq > b.LastReadSeq {
 			if updated, err := s.Client.MarkBotRead(ctx, botID, b.LastMessageSeq); err == nil {
 				s.upsertBotLocal(updated)
+				if fresh := s.findBot(botID); fresh != nil {
+					b = fresh
+				} else {
+					cp := updated
+					b = &cp
+				}
 			}
 		}
-		// Single-flight attach: if this bot has an active run on the server and we aren't attached yet, attach SSE!
+		// Single-flight attach: only attach SSE if the timeline actually has a streaming assistant
+		// message and autoAttachSSE is enabled. Otherwise clear any stale local ActiveRunID so
+		// non-terminal SSE fallback reloads cannot trigger an infinite reconnect storm.
 		if b.ActiveRunID != nil && *b.ActiveRunID != "" && s.ActiveRunForBot(botID) == nil {
 			var asstID string
-			for i := len(listResp.Messages) - 1; i >= 0; i-- {
-				if listResp.Messages[i].Role == protocol.MessageRoleAssistant && listResp.Messages[i].Status == protocol.MessageStatusStreaming {
-					asstID = listResp.Messages[i].ID
+			for i := len(reconciled) - 1; i >= 0; i-- {
+				if reconciled[i].Role == protocol.MessageRoleAssistant && reconciled[i].Status == protocol.MessageStatusStreaming {
+					asstID = reconciled[i].ID
 					break
 				}
 			}
-			s.AttachRunStream(botID, *b.ActiveRunID, "", asstID)
+			if asstID == "" {
+				b.ActiveRunID = nil
+				s.upsertBotLocal(*b)
+			} else if autoAttachSSE {
+				s.AttachRunStream(botID, *b.ActiveRunID, "", asstID)
+			}
 		}
 	}
 
@@ -2849,6 +3087,7 @@ func (s *AppState) enqueueBotUpdate(
 	s.mu.Lock()
 	if s.botUpdateSeq == nil {
 		s.botUpdateSeq = make(map[string]uint64)
+	s.botLoadSeq = make(map[string]uint64)
 	}
 	if s.botMutQueue == nil {
 		s.botMutQueue = &botMutationQueue{}
@@ -2902,6 +3141,7 @@ func (s *AppState) enqueueBotOrganize(
 	s.mu.Lock()
 	if s.botUpdateSeq == nil {
 		s.botUpdateSeq = make(map[string]uint64)
+	s.botLoadSeq = make(map[string]uint64)
 	}
 	if s.botMutQueue == nil {
 		s.botMutQueue = &botMutationQueue{}
@@ -3486,6 +3726,9 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 		return protocol.SendMessageResponse{}, err
 	}
 
+	// Invalidate any earlier in-flight LoadBotConversation snapshot for this bot so it cannot overwrite the newly sent turn.
+	s.nextBotLoadSeq(botID)
+
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
 		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
@@ -3543,6 +3786,9 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		s.setRetryable(userMsg.ID, true)
 		return protocol.SendMessageResponse{}, err
 	}
+
+	// Invalidate any earlier in-flight LoadBotConversation snapshot for this bot.
+	s.nextBotLoadSeq(botID)
 
 	// Mark any prior failed assistant reply for this user turn as superseded immediately
 	// in both SQLite cache and the active UI timeline while keeping userMsg's ID/Seq quote anchor intact.
@@ -3803,7 +4049,33 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 	return run
 }
 
+var defaultSSERetryDelays = []time.Duration{
+	0,
+	400 * time.Millisecond,
+	1000 * time.Millisecond,
+	2000 * time.Millisecond,
+	4000 * time.Millisecond,
+}
+
+func (s *AppState) runStreamRetryDelays() []time.Duration {
+	s.mu.RLock()
+	custom := s.sseRetryDelays
+	s.mu.RUnlock()
+	if len(custom) > 0 {
+		return custom
+	}
+	return defaultSSERetryDelays
+}
+
+// SetRunStreamRetryDelaysForTest overrides consumeRunStream retry delays for deterministic fast tests.
+func (s *AppState) SetRunStreamRetryDelaysForTest(delays []time.Duration) {
+	s.mu.Lock()
+	s.sseRetryDelays = append([]time.Duration(nil), delays...)
+	s.mu.Unlock()
+}
+
 func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
+	terminal := false
 	defer func() {
 		run.SetToolStatus("")
 		run.SetStatusText("")
@@ -3821,20 +4093,36 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 		if cur, ok := s.activeRuns[run.BotID]; ok && cur == run {
 			delete(s.activeRuns, run.BotID)
 		}
+		bg := s.bgCtx
 		s.mu.Unlock()
 		s.syncStreamingFlags()
 		if run.finishedCh != nil {
 			close(run.finishedCh)
 		}
+		// If SSE exited non-terminally (e.g., all reconnect attempts failed after network hiccup),
+		// trigger a background conversation reload with autoAttachSSE=false so the UI converges to
+		// the authoritative server state without entering a reconnect storm.
+		if !terminal && ctx.Err() == nil && (bg == nil || bg.Err() == nil) {
+			go func(botID string, parent context.Context) {
+				if parent == nil {
+					parent = context.Background()
+				}
+				reloadCtx, cancel := context.WithTimeout(parent, 10*time.Second)
+				defer cancel()
+				_ = s.loadBotConversation(reloadCtx, botID, false)
+			}(run.BotID, bg)
+		}
 	}()
 
-	terminal := false
-	for attempt := 0; attempt < 3 && !terminal && ctx.Err() == nil; attempt++ {
-		if attempt > 0 {
+	delays := s.runStreamRetryDelays()
+	for attempt := 0; attempt < len(delays) && !terminal && ctx.Err() == nil; attempt++ {
+		if d := delays[attempt]; d > 0 {
+			timer := time.NewTimer(d)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(time.Duration(attempt) * 400 * time.Millisecond):
+			case <-timer.C:
 			}
 		}
 

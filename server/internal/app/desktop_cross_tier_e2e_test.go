@@ -3,10 +3,13 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +23,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
@@ -2908,5 +2913,657 @@ func TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E(t *testing.T) {
 	owner.Logout(ctx, false)
 	if owner.ClientToolsWSConnected() {
 		t.Fatalf("expected WSClient disconnected after Logout")
+	}
+}
+
+func makeCrossTierEXIFOrientation6JPEG(t *testing.T, rawW, rawH int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, rawW, rawH))
+	for y := 0; y < rawH; y++ {
+		for x := 0; x < rawW; x++ {
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((x*7 + y*3) & 0xff),
+				G: uint8((x*3 + y*11) & 0xff),
+				B: uint8((x*13 + y*5) & 0xff),
+				A: 255,
+			})
+		}
+	}
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 92}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	raw := jpgBuf.Bytes()
+	if len(raw) < 2 || raw[0] != 0xFF || raw[1] != 0xD8 {
+		t.Fatalf("invalid JPEG SOI")
+	}
+	// Minimal big-endian TIFF EXIF APP1 block with Orientation=6 (90° CW -> portrait).
+	var tiff bytes.Buffer
+	tiff.WriteString("MM")
+	_ = binary.Write(&tiff, binary.BigEndian, uint16(42))
+	_ = binary.Write(&tiff, binary.BigEndian, uint32(8))
+	_ = binary.Write(&tiff, binary.BigEndian, uint16(1))
+	_ = binary.Write(&tiff, binary.BigEndian, uint16(0x0112)) // Orientation tag
+	_ = binary.Write(&tiff, binary.BigEndian, uint16(3))      // SHORT
+	_ = binary.Write(&tiff, binary.BigEndian, uint32(1))      // count
+	_ = binary.Write(&tiff, binary.BigEndian, uint16(6))      // Orientation=6
+	_ = binary.Write(&tiff, binary.BigEndian, uint16(0))      // pad
+	_ = binary.Write(&tiff, binary.BigEndian, uint32(0))      // next IFD
+
+	payload := append([]byte("Exif\x00\x00"), tiff.Bytes()...)
+	var out bytes.Buffer
+	out.Write([]byte{0xFF, 0xD8, 0xFF, 0xE1})
+	_ = binary.Write(&out, binary.BigEndian, uint16(len(payload)+2))
+	out.Write(payload)
+	out.Write(raw[2:])
+	return out.Bytes()
+}
+
+// TestCrossTier_AlmaAudit_ImageBudget_ShellOverflowSearch_AndCRLFEdit verifies end-to-end
+// cross-tier integration between the merged backend (5f33d49) and desktop (9ff049b):
+//  1. Image size double-insurance (PM-219 + PM-497): real desktop file_read corrects EXIF
+//     Orientation=6 & compresses JPEG <= 320 KiB -> passes server <= 512 KiB guard & reaches
+//     LLM upright; deliberately oversized (>512 KiB) payload is rejected safely by server.
+//  2. Shell streaming + 30K overflow search (P0-5 + P1-2 + P1-7 + PM-228): real desktop
+//     shell_exec strips ANSI, tags [stderr] , emits silent heartbeat progress over WS ->
+//     UserEventApprovalProgress -> desktop AppState; >30K output triggers 30/70 truncation +
+//     PM-228 honest notice + PG/Memory OverflowStore, searchable via read_tool_overflow(query).
+//  3. file_edit CRLF tolerance + dry_run_diff precheck + pure CRLF writeback: LF old_text/new_text
+//     matches CRLF disk file via desktop Level-2 normalization, renders valid DiffPreview in
+//     approval card without abs path leaks, and writes back pure CRLF with zero \r\r\n.
+func TestCrossTier_AlmaAudit_ImageBudget_ShellOverflowSearch_AndCRLFEdit(t *testing.T) {
+	baseTmp := t.TempDir()
+	workRoot := filepath.Join(baseTmp, "AlmaCrossProj")
+	if err := os.MkdirAll(filepath.Join(workRoot, "photos"), 0o755); err != nil {
+		t.Fatalf("mkdir photos: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(workRoot, "src"), 0o755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+
+	// Portrait image stored landscape (1400x900) with EXIF Orientation=6 (upright 900x1400).
+	portraitPath := filepath.Join(workRoot, "photos", "portrait.jpg")
+	if err := os.WriteFile(portraitPath, makeCrossTierEXIFOrientation6JPEG(t, 1400, 900), 0o644); err != nil {
+		t.Fatalf("write portrait.jpg: %v", err)
+	}
+
+	// Pure CRLF Go source file for dry_run_diff + Level 2 LF/CRLF edit test.
+	crlfPath := filepath.Join(workRoot, "src", "config.go")
+	origCRLF := "package cfg\r\n\r\nconst (\r\n\tMode = \"dev\"\r\n\tRetries = 1\r\n)\r\n"
+	if err := os.WriteFile(crlfPath, []byte(origCRLF), 0o644); err != nil {
+		t.Fatalf("write config.go: %v", err)
+	}
+
+	reOverflowRef := regexp.MustCompile(`ref_id=([a-zA-Z0-9_-]+)`)
+
+	var (
+		mu                    sync.Mutex
+		portraitImgBytes      []byte
+		portraitImgMIME       string
+		oversizedBlockedMsg   string
+		oversizedHadImagePart bool
+		shellTruncatedContent string
+		shellOverflowSearch   string
+		crlfEditDone          atomic.Bool
+	)
+
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		lastUser := ""
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == llm.RoleUser {
+				lastUser = req.Messages[i].CombinedText()
+				if idx := strings.LastIndex(lastUser, "</retrieved_context>"); idx >= 0 {
+					lastUser = strings.TrimSpace(lastUser[idx+len("</retrieved_context>"):])
+				}
+				break
+			}
+		}
+		u := llm.TokenUsage{InputTokens: 80, OutputTokens: 30}
+
+		// Turn 1A: read portrait JPEG via real desktop file_read -> upright <=320 KiB image reaches LLM.
+		if strings.Contains(lastUser, "跨层检验竖拍图片压缩") {
+			sawSearch := false
+			sawRead := false
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil {
+					if m.ToolResult.CallID == "ct_img_search" {
+						sawSearch = true
+					}
+					if m.ToolResult.CallID == "ct_img_read" {
+						sawRead = true
+						for _, p := range m.ToolResult.Images {
+							if p.Type == llm.ContentPartImage && len(p.Data) > 0 {
+								mu.Lock()
+								portraitImgBytes = append([]byte(nil), p.Data...)
+								portraitImgMIME = p.MIMEType
+								mu.Unlock()
+							}
+						}
+					}
+				}
+				// Tool image parts are injected alongside tool results in the conversation.
+				for _, p := range m.Parts {
+					if p.Type == llm.ContentPartImage && len(p.Data) > 0 {
+						mu.Lock()
+						portraitImgBytes = append([]byte(nil), p.Data...)
+						portraitImgMIME = p.MIMEType
+						mu.Unlock()
+					}
+				}
+			}
+			if !sawSearch {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "ct_img_search",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"file_read 读取本地文件"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			if !sawRead {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "ct_img_read",
+						Name:      "file_read",
+						Arguments: json.RawMessage(`{"path":"AlmaCrossProj/photos/portrait.jpg"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			return llm.FakeStreamStep{
+				Chunks:     []string{"竖拍图片已矫正并压缩送达。"},
+				Usage:      u,
+				StopReason: "end_turn",
+			}
+		}
+
+		// Turn 1B: deliberately oversized (>512 KiB) screen_capture payload blocked by server guard.
+		if strings.Contains(lastUser, "跨层检验超限图片拦截") {
+			sawSearch := false
+			sawCap := false
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil {
+					if m.ToolResult.CallID == "ct_cap_search" {
+						sawSearch = true
+					}
+					if m.ToolResult.CallID == "ct_cap_big" {
+						sawCap = true
+						mu.Lock()
+						oversizedBlockedMsg = m.ToolResult.Content
+						if len(m.ToolResult.Images) > 0 {
+							oversizedHadImagePart = true
+						}
+						mu.Unlock()
+					}
+				}
+				if sawCap {
+					for _, p := range m.Parts {
+						if p.Type == llm.ContentPartImage && len(p.Data) > 512<<10 {
+							mu.Lock()
+							oversizedHadImagePart = true
+							mu.Unlock()
+						}
+					}
+				}
+			}
+			if !sawSearch {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "ct_cap_search",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"screen_capture 截屏"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			if !sawCap {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "ct_cap_big",
+						Name:      "screen_capture",
+						Arguments: json.RawMessage(`{"region":"full"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			return llm.FakeStreamStep{
+				Chunks:     []string{"超限图片已被服务端安全拦截。"},
+				Usage:      u,
+				StopReason: "end_turn",
+			}
+		}
+
+		// Turn 2: real desktop shell_exec with ANSI + stderr + silent pause + >30K output -> read_tool_overflow(query=...)
+		if strings.Contains(lastUser, "跨层检验Shell心跳与溢出检索") {
+			sawSearch := false
+			var overflowRefID string
+			sawOvfSearch := false
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil {
+					switch m.ToolResult.CallID {
+					case "ct_sh_search":
+						sawSearch = true
+					case "ct_sh_run":
+						mu.Lock()
+						shellTruncatedContent = m.ToolResult.Content
+						mu.Unlock()
+						if match := reOverflowRef.FindStringSubmatch(m.ToolResult.Content); len(match) == 2 {
+							overflowRefID = match[1]
+						}
+					case "ct_ovf_query":
+						sawOvfSearch = true
+						mu.Lock()
+						shellOverflowSearch = m.ToolResult.Content
+						mu.Unlock()
+					}
+				}
+			}
+			if sawOvfSearch {
+				return llm.FakeStreamStep{
+					Chunks:     []string{"已通过溢出检索精准命中 ALMA_OVERFLOW_NEEDLE_7742。"},
+					Usage:      u,
+					StopReason: "end_turn",
+				}
+			}
+			if overflowRefID != "" {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "ct_ovf_query",
+						Name:      "read_tool_overflow",
+						Arguments: json.RawMessage(`{"ref_id":"` + overflowRefID + `","query":"ALMA_OVERFLOW_NEEDLE_7742","context_lines":1}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			if !sawSearch {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "ct_sh_search",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"shell_exec 执行本机命令"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			cmd := `printf '\033[32mANSI_HEAD_OK\033[0m\n{"truncated":false}\n'; printf 'STDERR_PROBE_LINE\n' >&2; sleep 0.55; awk 'BEGIN{for(i=1;i<=1200;i++) printf "line-%04d-padding-payload-0123456789\n", i}'; printf 'NEEDLE_BEFORE\nALMA_OVERFLOW_NEEDLE_7742_VALUE=ok\nNEEDLE_AFTER\n'; awk 'BEGIN{for(i=1201;i<=2400;i++) printf "tail-%04d-padding-payload-abcdefghij\n", i}'`
+			argsJSON, _ := json.Marshal(map[string]any{
+				"command": cmd,
+				"cwd":     "AlmaCrossProj",
+			})
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "ct_sh_run",
+					Name:      "shell_exec",
+					Arguments: argsJSON,
+				}},
+				Usage:      u,
+				StopReason: "tool_use",
+			}
+		}
+
+		// Turn 3: CRLF file edited with pure-LF old_text/new_text via dry_run_diff + Level 2 match.
+		if strings.Contains(lastUser, "跨层检验CRLF编辑预检") {
+			sawSearch := false
+			sawEdit := false
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil {
+					if m.ToolResult.CallID == "ct_crlf_search" {
+						sawSearch = true
+					}
+					if m.ToolResult.CallID == "ct_crlf_edit" {
+						sawEdit = true
+						crlfEditDone.Store(true)
+					}
+				}
+			}
+			if !sawSearch {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "ct_crlf_search",
+						Name:      "tool_search",
+						Arguments: json.RawMessage(`{"query":"file_edit 编辑本地文件"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			if !sawEdit {
+				argsJSON, _ := json.Marshal(map[string]any{
+					"path":     "AlmaCrossProj/src/config.go",
+					"old_text": "const (\n\tMode = \"dev\"\n\tRetries = 1\n)",
+					"new_text": "const (\n\tMode = \"prod\"\n\tRetries = 5\n)",
+				})
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "ct_crlf_edit",
+						Name:      "file_edit",
+						Arguments: argsJSON,
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				}
+			}
+			return llm.FakeStreamStep{
+				Chunks:     []string{"CRLF 文件已安全编辑。"},
+				Usage:      u,
+				StopReason: "end_turn",
+			}
+		}
+
+		return llm.FakeStreamStep{Chunks: []string{"OK"}, Usage: u, StopReason: "end_turn"}
+	}
+
+	env, adminToken, bot := newV24ATestEnv(t, fp, nil, nil, nil)
+	ctx := context.Background()
+
+	// Create default vision-capable model so image tool pipeline executes end-to-end.
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/models", adminToken, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4-cross-vision",
+		DisplayName:     "Cross Vision Model",
+		SupportsVision:  true,
+		SupportsTools:   true,
+		SupportsCaching: true,
+		ContextWindow:   200000,
+		MaxOutputTokens: 4096,
+		IsEnabled:       true,
+		IsDefault:       true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create vision model status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	owner := newDesktopStateForServer(t, env.server.URL, "desktop-alma-cross")
+	owner.SetClientToolsDependencies(clienttools.Dependencies{
+		Platform:                     "darwin",
+		ShellProgressInterval:        25 * time.Millisecond,
+		ShellSilentHeartbeatInterval: 50 * time.Millisecond,
+	})
+	if err := owner.Login(ctx, "owner@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("owner.SelectBot: %v", err)
+	}
+	owner.StartRealtimeLoopIfReady()
+	owner.StartClientToolsWSIfReady()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if owner.ClientToolsWSConnected() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !owner.ClientToolsWSConnected() {
+		t.Fatalf("expected desktop WSClient connected")
+	}
+
+	if err := owner.UpdateLocalToolsConfig(func(cfg *model.LocalToolsConfig) {
+		cfg.PermissionMode = protocol.ClientPermissionTiered
+		cfg.ConfirmHighRiskShell = true
+		cfg.AllowFileWrite = true
+		cfg.AllowShellExec = true
+		cfg.AuthorizedDirs = []string{workRoot}
+	}); err != nil {
+		t.Fatalf("UpdateLocalToolsConfig: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if rec, err := env.app.ClientToolsHub.GetPresence(ctx, owner.CurrentUser.Peek().ID, owner.ClientInstanceID()); err == nil && rec != nil &&
+			rec.Capabilities.FileRead && rec.Capabilities.FileWrite && rec.Capabilities.ShellExec && rec.Capabilities.AuthorizedDirCount == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	waitRunIdle := func(desc string) {
+		t.Helper()
+		dl := time.Now().Add(10 * time.Second)
+		for time.Now().Before(dl) {
+			if owner.ActiveRunForBot(bot.ID) == nil {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for run idle (%s)", desc)
+	}
+
+	// === Scenario 1A: Real desktop EXIF Orientation=6 portrait JPEG <= 320 KiB -> Server <= 512 KiB -> LLM ===
+	if _, err := owner.SendMessage(ctx, bot.ID, "跨层检验竖拍图片压缩", nil); err != nil {
+		t.Fatalf("SendMessage 1A: %v", err)
+	}
+	waitRunIdle("1A portrait EXIF image")
+	mu.Lock()
+	gotImg := append([]byte(nil), portraitImgBytes...)
+	gotMIME := portraitImgMIME
+	mu.Unlock()
+	if len(gotImg) == 0 || gotMIME != "image/jpeg" {
+		t.Fatalf("expected upright JPEG image part delivered to LLM, got mime=%q bytes=%d", gotMIME, len(gotImg))
+	}
+	if len(gotImg) > clienttools.MaxLocalImageBytes {
+		t.Fatalf("desktop output exceeded 320 KiB budget: %d bytes", len(gotImg))
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(gotImg))
+	if err != nil {
+		t.Fatalf("DecodeConfig returned image: %v", err)
+	}
+	if cfg.Height <= cfg.Width {
+		t.Fatalf("expected EXIF Orientation=6 portrait image upright (H > W), got %dx%d", cfg.Width, cfg.Height)
+	}
+
+	// === Scenario 1B: Deliberately oversized (>512 KiB) payload over WS blocked by server guard ===
+	overConn := dialV24BClientWS(t, env.server.URL, adminToken, "rogue-big-img-client", fullClientCaps(protocol.ClientPermissionAllowAll))
+	overDone := make(chan struct{})
+	go func() {
+		defer close(overDone)
+		for {
+			_, msgRaw, rErr := overConn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var envMsg protocol.WSClientEnvelope
+			if json.Unmarshal(msgRaw, &envMsg) != nil || envMsg.Type != protocol.WSMsgToolInvoke {
+				continue
+			}
+			var inv protocol.WSToolInvokePayload
+			if json.Unmarshal(envMsg.Payload, &inv) != nil {
+				continue
+			}
+			oversizedRaw := bytes.Repeat([]byte{0xAB}, 540<<10) // 540 KiB > 512 KiB hard cap
+			resPayload, _ := json.Marshal(protocol.WSToolResultPayload{
+				CallID:       inv.CallID,
+				ToolName:     inv.ToolName,
+				OK:           true,
+				ImageBase64:  base64.StdEncoding.EncodeToString(oversizedRaw),
+				MediaType:    "image/jpeg",
+				RegionActual: "full",
+			})
+			outEnv, _ := json.Marshal(protocol.WSClientEnvelope{
+				Type:    protocol.WSMsgToolResult,
+				Payload: resPayload,
+			})
+			_ = overConn.Write(ctx, websocket.MessageText, outEnv)
+			return
+		}
+	}()
+	sendResp1B, raw1B := doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", adminToken, map[string]string{
+		protocol.HeaderFairyClientInstanceID: "rogue-big-img-client",
+	}, protocol.SendMessageRequest{Content: "跨层检验超限图片拦截"})
+	if sendResp1B.StatusCode != http.StatusCreated {
+		t.Fatalf("send 1B status=%d body=%s", sendResp1B.StatusCode, string(raw1B))
+	}
+	run1B := decodeEnvelope[protocol.SendMessageResponse](t, raw1B).Data.RunID
+	<-openLiveSSE(t, env.server.URL, adminToken, run1B)
+	_ = overConn.Close(websocket.StatusNormalClosure, "1B done")
+	<-overDone
+
+	sendWhenIdle := func(content string) {
+		t.Helper()
+		dl := time.Now().Add(4 * time.Second)
+		for {
+			_, err := owner.SendMessage(ctx, bot.ID, content, nil)
+			if err == nil {
+				return
+			}
+			if !strings.Contains(err.Error(), "ERR_BOT_BUSY") || time.Now().After(dl) {
+				t.Fatalf("SendMessage(%q): %v", content, err)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+
+	mu.Lock()
+	blockedMsg := oversizedBlockedMsg
+	leakedBigImg := oversizedHadImagePart
+	mu.Unlock()
+	if !strings.Contains(blockedMsg, "512 KiB") {
+		t.Fatalf("expected server 512 KiB image size guard rejection, got %q", blockedMsg)
+	}
+	if leakedBigImg {
+		t.Fatalf("oversized >512 KiB image must NEVER reach LLM")
+	}
+
+	// === Scenario 2: Shell ANSI strip + silent heartbeat progress + >30K 30/70 truncation + read_tool_overflow(query) ===
+	if runtime.GOOS != "windows" {
+		sendWhenIdle("跨层检验Shell心跳与溢出检索")
+		waitRunIdle("2 shell_exec pause")
+		if err := owner.SelectBot(ctx, bot.ID); err != nil {
+			t.Fatalf("SelectBot after shell pause: %v", err)
+		}
+		var shCard *protocol.ToolApprovalDTO
+		for _, m := range owner.Messages.Peek() {
+			for i := range m.Approvals {
+				if m.Approvals[i].ToolName == "shell_exec" && m.Approvals[i].Status == protocol.ToolApprovalPending {
+					cp := m.Approvals[i]
+					shCard = &cp
+				}
+			}
+		}
+		if shCard == nil {
+			t.Fatalf("expected pending shell_exec approval card")
+		}
+
+		approveDone := make(chan protocol.ApprovalDecisionResponse, 1)
+		approveErr := make(chan error, 1)
+		go func() {
+			r, e := owner.ApproveToolApproval(ctx, *shCard)
+			approveDone <- r
+			approveErr <- e
+		}()
+
+		var (
+			sawCleanProgress bool
+			sawStderrTag     bool
+			minElapsed       int64 = -1
+			maxElapsed       int64 = -1
+		)
+		progDL := time.Now().Add(5 * time.Second)
+		for time.Now().Before(progDL) {
+			if snap, ok := owner.ApprovalProgressFor(shCard.ID); ok {
+				if strings.Contains(snap.OutputTail, "\x1b[") {
+					t.Fatalf("live ApprovalProgress leaked raw ANSI sequence: %q", snap.OutputTail)
+				}
+				if strings.Contains(snap.OutputTail, "ANSI_HEAD_OK") {
+					sawCleanProgress = true
+				}
+				if strings.Contains(snap.OutputTail, "[stderr] STDERR_PROBE_LINE") {
+					sawStderrTag = true
+				}
+				if minElapsed < 0 || snap.ElapsedMs < minElapsed {
+					minElapsed = snap.ElapsedMs
+				}
+				if snap.ElapsedMs > maxElapsed {
+					maxElapsed = snap.ElapsedMs
+				}
+			}
+			select {
+			case r := <-approveDone:
+				e := <-approveErr
+				if e != nil || r.Approval.Status != protocol.ToolApprovalSucceeded {
+					t.Fatalf("ApproveToolApproval shell failed: resp=%+v err=%v", r, e)
+				}
+				goto shellApproved
+			default:
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		t.Fatalf("timeout waiting for shell_exec approval completion")
+
+	shellApproved:
+		waitRunIdle("2 shell overflow search resume")
+		if !sawCleanProgress || !sawStderrTag || maxElapsed <= minElapsed {
+			t.Fatalf("expected live ANSI-stripped progress + [stderr] tag + advancing silent heartbeat ElapsedMs; clean=%v stderr=%v elapsed=%d..%d",
+				sawCleanProgress, sawStderrTag, minElapsed, maxElapsed)
+		}
+		mu.Lock()
+		truncOut := shellTruncatedContent
+		ovfRes := shellOverflowSearch
+		mu.Unlock()
+		if !strings.Contains(truncOut, "ref_id=ovf_") || !strings.Contains(truncOut, "read_tool_overflow") || !strings.Contains(truncOut, "请勿将其视为完整结论") {
+			t.Fatalf("expected 30/70 truncation + PM-228 honest truncation notice with ref_id, got: %.500s", truncOut)
+		}
+		if strings.Contains(truncOut, "\x1b[") {
+			t.Fatalf("final truncated shell result leaked raw ANSI sequence")
+		}
+		if !strings.Contains(ovfRes, "matches=1") || !strings.Contains(ovfRes, "ALMA_OVERFLOW_NEEDLE_7742_VALUE=ok") || !strings.Contains(ovfRes, "NEEDLE_BEFORE") {
+			t.Fatalf("expected read_tool_overflow(query=...) exact match with context lines, got: %s", ovfRes)
+		}
+	}
+
+	// === Scenario 3: file_edit CRLF tolerance + dry_run_diff precheck + pure CRLF writeback (zero \r\r\n) ===
+	sendWhenIdle("跨层检验CRLF编辑预检")
+	waitRunIdle("3 CRLF file_edit dry_run_diff pause")
+	if err := owner.SelectBot(ctx, bot.ID); err != nil {
+		t.Fatalf("SelectBot after CRLF edit pause: %v", err)
+	}
+	var crlfCard *protocol.ToolApprovalDTO
+	for _, m := range owner.Messages.Peek() {
+		for i := range m.Approvals {
+			if m.Approvals[i].ToolName == "file_edit" && m.Approvals[i].Status == protocol.ToolApprovalPending {
+				cp := m.Approvals[i]
+				crlfCard = &cp
+			}
+		}
+	}
+	if crlfCard == nil {
+		t.Fatalf("expected pending CRLF file_edit approval card after dry_run_diff")
+	}
+	if !strings.Contains(crlfCard.DiffPreview, `Mode = "dev"`) || !strings.Contains(crlfCard.DiffPreview, `Mode = "prod"`) || !strings.Contains(crlfCard.DiffPreview, "@@") {
+		t.Fatalf("expected valid unified DiffPreview for syntax highlighting, got: %q", crlfCard.DiffPreview)
+	}
+	if strings.Contains(crlfCard.RevealPath, filepath.Dir(workRoot)) {
+		t.Fatalf("RevealPath leaked absolute local path: %q", crlfCard.RevealPath)
+	}
+
+	editResp, err := owner.ApproveToolApproval(ctx, *crlfCard)
+	if err != nil || editResp.Approval.Status != protocol.ToolApprovalSucceeded {
+		t.Fatalf("ApproveToolApproval CRLF file_edit failed: resp=%+v err=%v", editResp, err)
+	}
+	waitRunIdle("3 CRLF file_edit resume")
+	if !crlfEditDone.Load() {
+		t.Fatalf("expected CRLF file_edit tool result delivered to LLM")
+	}
+
+	afterBytes, err := os.ReadFile(crlfPath)
+	if err != nil {
+		t.Fatalf("read edited config.go: %v", err)
+	}
+	afterStr := string(afterBytes)
+	wantCRLF := "package cfg\r\n\r\nconst (\r\n\tMode = \"prod\"\r\n\tRetries = 5\r\n)\r\n"
+	if afterStr != wantCRLF {
+		t.Fatalf("CRLF file writeback mismatch:\ngot:  %q\nwant: %q", afterStr, wantCRLF)
+	}
+	if strings.Contains(afterStr, "\r\r\n") {
+		t.Fatalf("CRLF file writeback corrupted with \\r\\r\\n: %q", afterStr)
 	}
 }

@@ -69,14 +69,21 @@ func botSyncedAvatarIcon(sh *ShellUI, botID, fallback string) string {
 // renderBotShimmerStatusRow renders the V2.4.1 borderless Bot-avatar + Kage Shimmer status row
 // (28px height, 9px gap, 22x22 radius-6 theme-colored Bot badge with 13px white scene symbol,
 // plus 13.5px native MyGo Kage Shimmer status text with 30 FPS throttling, ReduceMotion fallback,
-// and automatic cleanup on unmount with zero background goroutines/timers).
-func renderBotShimmerStatusRow(sh *ShellUI, bot protocol.BotDTO, text string) {
+// window-focus gating so unfocused/hidden windows emit 0 animation frames, and automatic cleanup).
+func renderBotShimmerStatusRow(sh *ShellUI, bot protocol.BotDTO, text string, windowFocused ...*ui.Signal[bool]) {
 	txt := strings.TrimSpace(text)
 	if txt == "" {
 		return
 	}
 	botID := bot.ID
 	fallbackIcon := bot.AvatarIcon
+
+	var focusSig *ui.Signal[bool]
+	if len(windowFocused) > 0 && windowFocused[0] != nil {
+		focusSig = windowFocused[0]
+	} else if sh != nil {
+		focusSig = sh.WindowFocused
+	}
 
 	vals := statusShimmerShader.NewValues()
 	var (
@@ -123,64 +130,71 @@ func renderBotShimmerStatusRow(sh *ShellUI, bot protocol.BotDTO, text string) {
 			})
 
 			// Right: 13.5px native Kage shader Shimmer text (Label exposes text for a11y & Headless Tester.HasText)
-			ui.Box().
+			shimmerBox := ui.Box().
 				Label(txt).
 				Style(
 					s.Grow(1),
 					s.MinWidth(0),
 					s.Height(22),
-				).
-				Draw(func(p *ui.Painter, r ui.Rect) {
-					if r.W <= 0 || r.H <= 0 {
-						return
-					}
-					if cachedLayout == nil || cachedWidth != r.W {
-						cachedLayout = p.ShapeText(txt, shimmerTextStyle, r.W)
-						cachedWidth = r.W
-					}
-					if cachedLayout == nil {
-						return
-					}
-					y := r.Y + (r.H-cachedLayout.Height)/2
-					dark := p.Theme() != nil && p.Theme().Dark
-					baseCol, shineCol := shimmerPaletteColors(dark)
-
-					if p.ReduceMotion() {
-						p.Text(cachedLayout, r.X, y, baseCol)
-						return
-					}
-
-					now := p.Now()
-					if !hasStart {
-						startTime = now
-						hasStart = true
-					}
-					elapsed := float32(now.Sub(startTime).Seconds())
-					if elapsed < 0 {
-						elapsed = 0
-					}
-
-					vals.Float(shimmerUniformTime, elapsed).
-						Color(shimmerUniformBase, baseCol).
-						Color(shimmerUniformShine, shineCol)
-
-					boxW := cachedLayout.Width
-					if boxW < 1 {
-						boxW = 1
-					}
-					boxH := cachedLayout.Height
-					if boxH < 1 {
-						boxH = r.H
-					}
-					statusShimmerShader.Fill(
-						p,
-						ui.Rect{X: r.X, Y: y, W: boxW, H: boxH},
-						shader.Options{Values: vals},
-						func() {
-							p.Text(cachedLayout, r.X, y, shimmerMaskWhite)
-						},
-					)
-					p.AnimationFrameRate(30)
+				)
+			if focusSig != nil {
+				ui.Effect(func() {
+					_ = focusSig.Get()
+					shimmerBox.Repaint()
 				})
+			}
+			shimmerBox.Draw(func(p *ui.Painter, r ui.Rect) {
+				if r.W <= 0 || r.H <= 0 {
+					return
+				}
+				if cachedLayout == nil || cachedWidth != r.W {
+					cachedLayout = p.ShapeText(txt, shimmerTextStyle, r.W)
+					cachedWidth = r.W
+				}
+				if cachedLayout == nil {
+					return
+				}
+				y := r.Y + (r.H-cachedLayout.Height)/2
+				dark := p.Theme() != nil && p.Theme().Dark
+				baseCol, shineCol := shimmerPaletteColors(dark)
+
+				active := focusSig == nil || focusSig.Peek()
+				if !active || p.ReduceMotion() {
+					p.Text(cachedLayout, r.X, y, baseCol)
+					return
+				}
+
+				now := p.Now()
+				if !hasStart {
+					startTime = now
+					hasStart = true
+				}
+				elapsed := float32(now.Sub(startTime).Seconds())
+				if elapsed < 0 {
+					elapsed = 0
+				}
+
+				vals.Float(shimmerUniformTime, elapsed).
+					Color(shimmerUniformBase, baseCol).
+					Color(shimmerUniformShine, shineCol)
+
+				boxW := cachedLayout.Width
+				if boxW < 1 {
+					boxW = 1
+				}
+				boxH := cachedLayout.Height
+				if boxH < 1 {
+					boxH = r.H
+				}
+				statusShimmerShader.Fill(
+					p,
+					ui.Rect{X: r.X, Y: y, W: boxW, H: boxH},
+					shader.Options{Values: vals},
+					func() {
+						p.Text(cachedLayout, r.X, y, shimmerMaskWhite)
+					},
+				)
+				p.AnimationFrameRate(30)
+			})
 		})
 }

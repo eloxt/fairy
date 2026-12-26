@@ -1,12 +1,10 @@
 package clienttools
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"image"
 	_ "image/jpeg"
 	_ "image/png"
 	"strings"
@@ -81,7 +79,7 @@ func (e *Executor) execClipboardRead(ctx context.Context, cfg ConfigSnapshot, re
 	}
 
 	if rawImg := e.deps.Clipboard.ReadImage(); len(rawImg) > 0 {
-		img, _, err := image.Decode(bytes.NewReader(rawImg))
+		img, _, err := DecodeImageUpright(rawImg)
 		if err != nil {
 			return protocol.WSToolResultPayload{
 				CallID:       req.CallID,
@@ -91,7 +89,7 @@ func (e *Executor) execClipboardRead(ctx context.Context, cfg ConfigSnapshot, re
 				ErrorMessage: fmt.Sprintf("剪贴板图片解码失败：%v", err),
 			}
 		}
-		jpegBytes, encErr := ResizeImageToJPEG(img, MaxCapturedImageWidth, DefaultJPEGQuality)
+		jpegBytes, encErr := EncodeLocalImageJPEG(img, MaxCapturedImageWidth, MaxLocalImageBytes)
 		if encErr != nil {
 			return protocol.WSToolResultPayload{
 				CallID:       req.CallID,

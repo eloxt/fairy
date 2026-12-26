@@ -10,11 +10,51 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-// renderTodoProgressCard renders the todo_write progress strip anchored at the top of an assistant turn.
-// While incomplete, it shows live step progress and a 3px emerald bar; once all steps are completed,
-// it auto-collapses into a compact clickable pill ("已完成全部 N 个步骤 ⌄") that expands for review.
-func renderTodoProgressCard(_ *ShellUI, todoItemsMemo *ui.Memo[[]protocol.TodoItemDTO]) {
-	expandedWhenDone := ui.NewSignal(false)
+// renderTodoProgressCard renders the todo_write progress strip anchored at the top of an assistant turn (P2-3).
+// Collapse state persists on ShellUI by msgID across list virtualization unmount/remount, supports
+// manual collapse/expand even while running, auto-collapses once when all steps complete, wraps steps
+// in a 220px ScrollView, and subtly tints the in_progress row.
+func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]protocol.TodoItemDTO]) {
+	initialItems := todoItemsMemo.Peek()
+	initialAllDone := len(initialItems) > 0
+	for _, it := range initialItems {
+		if it.Status != protocol.TodoStatusCompleted {
+			initialAllDone = false
+			break
+		}
+	}
+	var collapsedSig *ui.Signal[bool]
+	if sh != nil && msgID != "" {
+		collapsedSig = sh.todoCollapsedSignal(msgID, initialAllDone)
+	} else {
+		collapsedSig = ui.NewSignal(initialAllDone)
+	}
+
+	allDoneMemo := ui.NewMemo(func() bool {
+		items := todoItemsMemo.Get()
+		if len(items) == 0 {
+			return false
+		}
+		for _, it := range items {
+			if it.Status != protocol.TodoStatusCompleted {
+				return false
+			}
+		}
+		return true
+	})
+
+	watchInit := false
+	ui.Watch(allDoneMemo.Get, func(done, prev bool) {
+		if !watchInit {
+			watchInit = true
+			return
+		}
+		if done && !prev {
+			collapsedSig.Set(true)
+		}
+	})
+
+	inProgressRowTint := s.LightDark(s.RGBA(22, 154, 86, 0.05), s.RGBA(52, 211, 153, 0.08))
 
 	ui.Dynamic(func() {
 		items := todoItemsMemo.Get()
@@ -29,10 +69,16 @@ func renderTodoProgressCard(_ *ShellUI, todoItemsMemo *ui.Memo[[]protocol.TodoIt
 		}
 		allDone := doneCount == len(items)
 
-		// Auto-collapsed compact summary pill once all steps complete
-		if allDone && !expandedWhenDone.Get() {
+		// Collapsed compact summary pill (both when all steps complete OR manually collapsed while running)
+		if collapsedSig.Get() {
+			pillLabel := fmt.Sprintf("任务进度 %d / %d ⌄", doneCount, len(items))
+			btnAccessLabel := "展开任务进度清单"
+			if allDone {
+				pillLabel = fmt.Sprintf("已完成全部 %d 个步骤 ⌄", len(items))
+				btnAccessLabel = "展开已完成任务步骤"
+			}
 			ui.ButtonBase().
-				Label("展开已完成任务步骤").
+				Label(btnAccessLabel).
 				Style(
 					s.Width(s.Fill),
 					s.MaxWidth(520),
@@ -48,16 +94,20 @@ func renderTodoProgressCard(_ *ShellUI, todoItemsMemo *ui.Memo[[]protocol.TodoIt
 					ui.Animate(&ui.Transition{Opacity: true, Colors: true, Animation: animHover150}),
 				).
 				OnClick(func() {
-					expandedWhenDone.Set(true)
+					collapsedSig.Set(false)
 				}).
 				Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
-						ui.Icon(svgCheck).Style(
-							s.Size(13),
-							s.TextColor(emeraldBadgeTextColor()),
-							s.NoShrink(true),
-						)
-						ui.Text(fmt.Sprintf("已完成全部 %d 个步骤 ⌄", len(items))).Style(
+						if allDone {
+							ui.Icon(svgCheck).Style(
+								s.Size(13),
+								s.TextColor(emeraldBadgeTextColor()),
+								s.NoShrink(true),
+							)
+						} else {
+							statusDot(s.Palette.Accent)
+						}
+						ui.Text(pillLabel).Style(
 							s.FontSize(12.5),
 							s.FontWeight(s.Medium),
 							s.TextColor(s.Palette.TextMuted),
@@ -84,7 +134,7 @@ func renderTodoProgressCard(_ *ShellUI, todoItemsMemo *ui.Memo[[]protocol.TodoIt
 				ui.Animate(&ui.Transition{Opacity: true, Animation: animHover150}),
 			).
 			Children(func() {
-				// Top header: title + fraction (+ collapse link when completed)
+				// Top header: title + fraction + manual collapse link (available both running and done)
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 					ui.Text("任务进度").Style(
 						s.FontSize(12.5),
@@ -98,11 +148,9 @@ func renderTodoProgressCard(_ *ShellUI, todoItemsMemo *ui.Memo[[]protocol.TodoIt
 							s.TextColor(s.Palette.TextMuted),
 							tnumAttr(),
 						)
-						if allDone {
-							textLinkBtn("收起 ⌃", s.Palette.TextMuted, func() {
-								expandedWhenDone.Set(false)
-							})
-						}
+						textLinkBtn("收起 ⌃", s.Palette.TextMuted, func() {
+							collapsedSig.Set(true)
+						})
 					})
 				})
 
@@ -122,69 +170,81 @@ func renderTodoProgressCard(_ *ShellUI, todoItemsMemo *ui.Memo[[]protocol.TodoIt
 					)
 				})
 
-				// Steps list
-				ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-					for _, item := range items {
-						it := item
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(8)).Children(func() {
-							switch it.Status {
-							case protocol.TodoStatusCompleted:
-								ui.Icon(svgCheck).Style(
-									s.Size(12.5),
-									s.MarginTop(2.5),
-									s.TextColor(emeraldBadgeTextColor()),
-									s.NoShrink(true),
-								)
-								ui.Text(it.Title).Style(
-									s.Grow(1),
-									s.MinWidth(0),
-									s.FontSize(12.5),
-									s.TextColor(s.Palette.TextMuted),
-									s.LineHeight(1.4),
-								)
-							case protocol.TodoStatusInProgress:
-								ui.Box().Style(
-									s.Size(7),
-									s.Radius(999),
-									s.MarginTop(5.5),
-									s.MarginLeft(2.5),
-									s.MarginRight(3),
-									s.Background(s.Palette.Accent),
-									s.NoShrink(true),
-								)
-								label := strings.TrimSpace(it.ActiveForm)
-								if label == "" {
-									label = it.Title
-								}
-								ui.Text(label).Style(
-									s.Grow(1),
-									s.MinWidth(0),
-									s.FontSize(12.5),
-									s.FontWeight(s.Medium),
-									s.TextColor(s.Palette.Text),
-									s.LineHeight(1.4),
-								)
-							default:
-								ui.Box().Style(
-									s.Size(7),
-									s.Radius(999),
-									s.MarginTop(5.5),
-									s.MarginLeft(2.5),
-									s.MarginRight(3),
-									s.BorderWidth(1.5),
-									s.BorderColor(textTertiaryColor()),
-									s.NoShrink(true),
-								)
-								ui.Text(it.Title).Style(
-									s.Grow(1),
-									s.MinWidth(0),
-									s.FontSize(12.5),
-									s.TextColor(s.Palette.TextMuted),
-									s.LineHeight(1.4),
-								)
+				// Steps list bounded to 220px ScrollView
+				ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(220)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+						for _, item := range items {
+							it := item
+							row := ui.Row().Style(
+								s.Width(s.Fill),
+								s.Align(s.Start),
+								s.Gap(8),
+								s.Radius(7),
+								s.Padding(3, 6),
+							)
+							if it.Status == protocol.TodoStatusInProgress {
+								row.Style(s.Background(inProgressRowTint))
 							}
-						})
-					}
+							row.Children(func() {
+								switch it.Status {
+								case protocol.TodoStatusCompleted:
+									ui.Icon(svgCheck).Style(
+										s.Size(12.5),
+										s.MarginTop(2.5),
+										s.TextColor(emeraldBadgeTextColor()),
+										s.NoShrink(true),
+									)
+									ui.Text(it.Title).Style(
+										s.Grow(1),
+										s.MinWidth(0),
+										s.FontSize(12.5),
+										s.TextColor(s.Palette.TextMuted),
+										s.LineHeight(1.4),
+									)
+								case protocol.TodoStatusInProgress:
+									ui.Box().Style(
+										s.Size(7),
+										s.Radius(999),
+										s.MarginTop(5.5),
+										s.MarginLeft(2.5),
+										s.MarginRight(3),
+										s.Background(s.Palette.Accent),
+										s.NoShrink(true),
+									)
+									label := strings.TrimSpace(it.ActiveForm)
+									if label == "" {
+										label = it.Title
+									}
+									ui.Text(label).Style(
+										s.Grow(1),
+										s.MinWidth(0),
+										s.FontSize(12.5),
+										s.FontWeight(s.Medium),
+										s.TextColor(s.Palette.Text),
+										s.LineHeight(1.4),
+									)
+								default:
+									ui.Box().Style(
+										s.Size(7),
+										s.Radius(999),
+										s.MarginTop(5.5),
+										s.MarginLeft(2.5),
+										s.MarginRight(3),
+										s.BorderWidth(1.5),
+										s.BorderColor(textTertiaryColor()),
+										s.NoShrink(true),
+									)
+									ui.Text(it.Title).Style(
+										s.Grow(1),
+										s.MinWidth(0),
+										s.FontSize(12.5),
+										s.TextColor(s.Palette.TextMuted),
+										s.LineHeight(1.4),
+									)
+								}
+							})
+						}
+					})
 				})
 			})
 	})

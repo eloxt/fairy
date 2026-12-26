@@ -50,6 +50,11 @@ func renderRootView(sh *ShellUI) {
 			if sh.MainLightbox != nil {
 				sh.MainLightbox.Close()
 			}
+			if sh.HugeMsgModal != nil {
+				sh.HugeMsgModal.Close()
+			}
+			sh.clearQuestionDrafts()
+			sh.clearTodoCollapsed()
 			sh.clearAttachmentBitmaps()
 			sh.StandaloneWindows.CloseAll()
 		}
@@ -123,6 +128,9 @@ func renderRootView(sh *ShellUI) {
 	ui.ToastViewport(func(v ui.Element) {
 		v.Style(s.AlignSelf(s.End), s.Margin(16))
 	})
+
+	// Global modal overlays mounted once at root.
+	renderHugeMessageModal(sh)
 
 	// V4.1: Pure opaque solid canvas root (zero macOS Vibrancy/Glass, zero black corner bleed).
 	if ctx != nil {

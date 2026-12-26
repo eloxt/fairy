@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -34,8 +35,10 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 	}
 	endpoint := baseURL + "/chat/completions"
 
-	msgs := buildOpenAIMessages(req.SystemPrefix, req.Messages)
+	combinedSys := CombineSystemPrompt(req.SystemPrefix, req.SystemDynamic)
+	msgs := buildOpenAIMessages(combinedSys, req.Messages)
 
+	useCaching := req.Model.SupportsCaching && !req.DisableCacheControl
 	payload := map[string]any{
 		"model":          req.Model.ProviderModelID,
 		"messages":       msgs,
@@ -53,6 +56,11 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 	if req.DisableThinking && isOpenAIReasoningModel(req.Model.ProviderModelID) {
 		payload["reasoning_effort"] = "minimal"
 	}
+	sentCacheKey := false
+	if useCaching && strings.TrimSpace(req.CacheKey) != "" && isOpenAIPromptCacheKeyEndpoint(baseURL) {
+		payload["prompt_cache_key"] = strings.TrimSpace(req.CacheKey)
+		sentCacheKey = true
+	}
 	if req.Model.SupportsTools && len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, td := range req.Tools {
@@ -61,7 +69,7 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 				"function": map[string]any{
 					"name":        td.Name,
 					"description": td.Description,
-					"parameters":  td.InputSchema,
+					"parameters":  SanitizeSchemaForOpenAI(td.InputSchema),
 				},
 			})
 		}
@@ -73,7 +81,7 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 		return nil, fmt.Errorf("marshal openai request: %w", err)
 	}
 
-	useCaching := req.Model.SupportsCaching && !req.DisableCacheControl
+	checkCacheCompat := useCaching || sentCacheKey
 	streamCtx, streamCancel := context.WithCancel(ctx)
 	httpReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -95,7 +103,7 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 		_ = resp.Body.Close()
 		streamCancel()
 		detail := strings.TrimSpace(string(errBody))
-		if useCaching && IsCacheControlError(resp.StatusCode, detail) {
+		if checkCacheCompat && IsCacheControlError(resp.StatusCode, detail) {
 			return nil, &CacheControlUnsupportedError{StatusCode: resp.StatusCode, Detail: detail}
 		}
 		return nil, fmt.Errorf("openai-compat API error %d: %s", resp.StatusCode, detail)
@@ -106,9 +114,27 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 		defer close(out)
 		defer resp.Body.Close()
 		defer streamCancel()
-		parseOpenAISSE(streamCtx, streamCancel, resp.Body, useCaching, out)
+		parseOpenAISSE(streamCtx, streamCancel, resp.Body, checkCacheCompat, out)
 	}()
 	return out, nil
+}
+
+// isOpenAIPromptCacheKeyEndpoint returns true for official OpenAI endpoints, OpenRouter,
+// and local/loopback relay endpoints (when model.SupportsCaching is enabled).
+func isOpenAIPromptCacheKeyEndpoint(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return false
+	}
+	switch host {
+	case "api.openai.com", "openrouter.ai", "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return strings.HasSuffix(host, ".openai.com") || strings.HasSuffix(host, ".openai.azure.com")
 }
 
 func buildOpenAIMessages(systemPrefix string, reqMsgs []ChatMessage) []map[string]any {
@@ -438,7 +464,12 @@ func parseOpenAISSE(ctx context.Context, cancel context.CancelFunc, r io.Reader,
 						if cancel != nil {
 							cancel()
 						}
-						sendErr(fmt.Errorf("%w: tool=%s period=%d", ErrRunawayToolArgs, acc.name, acc.runaway.DetectedPeriod()))
+						sendErr(&RunawayToolArgsError{
+							CallID:         acc.id,
+							ToolName:       acc.name,
+							Period:         acc.runaway.DetectedPeriod(),
+							RepeatedSample: acc.runaway.RepeatedSample(),
+						})
 						return
 					}
 				}

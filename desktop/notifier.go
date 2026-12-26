@@ -106,13 +106,44 @@ func (d *DesktopShell) AttachMainWindowHandle(h MainWindowHandle) {
 	d.mu.Unlock()
 }
 
-// AttachWindow attaches the live MyGo main window and intercepts non-quit close events
-// so closing the main window hides it to Dock / system tray instead of exiting the process.
+// AttachWindow attaches the live MyGo main window, wires focus/blur signals (P0-2 & P1-8),
+// and intercepts non-quit close events so closing the main window hides it to Dock / system tray
+// instead of exiting the process.
 func (d *DesktopShell) AttachWindow(w *mygo.Window) {
 	if w == nil {
 		return
 	}
 	d.AttachMainWindowHandle(&mygoMainWindowHandle{w: w})
+	if d.sh != nil && d.sh.WindowFocused != nil {
+		d.sh.WindowFocused.Set(w.IsFocused())
+		w.OnFocus(func() {
+			if d.sh != nil {
+				if d.sh.App != nil {
+					d.sh.App.RunOnUI(func() {
+						if d.sh.WindowFocused != nil {
+							d.sh.WindowFocused.Set(true)
+						}
+					})
+					d.sh.App.KickClientToolsWS()
+				} else if d.sh.WindowFocused != nil {
+					d.sh.WindowFocused.Set(true)
+				}
+			}
+		})
+		w.OnBlur(func() {
+			if d.sh != nil {
+				if d.sh.App != nil {
+					d.sh.App.RunOnUI(func() {
+						if d.sh.WindowFocused != nil {
+							d.sh.WindowFocused.Set(false)
+						}
+					})
+				} else if d.sh.WindowFocused != nil {
+					d.sh.WindowFocused.Set(false)
+				}
+			}
+		})
+	}
 	w.OnClose(func(e *mygo.CloseEvent) {
 		if d.HandleMainWindowClose(e.Quitting) {
 			e.PreventDefault()
@@ -136,6 +167,17 @@ func (d *DesktopShell) HandleMainWindowClose(quitting bool) (intercepted bool) {
 	}
 	if w != nil {
 		w.Hide()
+	}
+	if d.sh != nil && d.sh.WindowFocused != nil {
+		if d.sh.App != nil {
+			d.sh.App.RunOnUI(func() {
+				if d.sh.WindowFocused != nil {
+					d.sh.WindowFocused.Set(false)
+				}
+			})
+		} else {
+			d.sh.WindowFocused.Set(false)
+		}
 	}
 	return true
 }

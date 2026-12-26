@@ -3,6 +3,8 @@ package worker
 import (
 	"regexp"
 	"strings"
+
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
 const (
@@ -133,6 +135,69 @@ func EnsureIdentifiersInSummary(summary string, ids []string) string {
 		return tail
 	}
 	return summary + "\n" + tail
+}
+
+// FormatActiveTodosBlock formats unfinished todo items (pending / in_progress)
+// into an <active_todos> XML block for injection into the topic_compact prompt.
+func FormatActiveTodosBlock(todos []protocol.TodoItemDTO) string {
+	active := collectActiveTodos(todos)
+	if len(active) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("<active_todos>\n")
+	for _, item := range active {
+		sb.WriteString("- [")
+		sb.WriteString(string(item.Status))
+		sb.WriteString("] ")
+		sb.WriteString(strings.TrimSpace(item.Title))
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("</active_todos>")
+	return sb.String()
+}
+
+// EnsureActiveTodosInSummary deterministically preserves unfinished todo items
+// in a compact <active_todos> tail if the summarizer omitted them.
+func EnsureActiveTodosInSummary(summary string, todos []protocol.TodoItemDTO) string {
+	summary = strings.TrimSpace(summary)
+	active := collectActiveTodos(todos)
+	if len(active) == 0 {
+		return summary
+	}
+	missing := make([]string, 0, len(active))
+	for _, item := range active {
+		title := strings.TrimSpace(item.Title)
+		if title == "" || strings.Contains(summary, title) {
+			continue
+		}
+		missing = append(missing, "["+string(item.Status)+"] "+title)
+	}
+	if len(missing) == 0 {
+		return summary
+	}
+	tail := "<active_todos>" + strings.Join(missing, "; ") + "</active_todos>"
+	if summary == "" {
+		return tail
+	}
+	return summary + "\n" + tail
+}
+
+func collectActiveTodos(todos []protocol.TodoItemDTO) []protocol.TodoItemDTO {
+	if len(todos) == 0 {
+		return nil
+	}
+	out := make([]protocol.TodoItemDTO, 0, len(todos))
+	for _, item := range todos {
+		if item.Status == protocol.TodoStatusCompleted {
+			continue
+		}
+		if strings.TrimSpace(item.Title) == "" {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 func cleanIdentifierToken(raw string) string {

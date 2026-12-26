@@ -21,6 +21,7 @@ import (
 
 const (
 	MaxFetchBytes         = 5 << 20 // 5 MiB hard cap
+	MaxFetchExtractRunes  = 120000  // 120K rune cap before outer 30K 30/70 + OverflowStore pipeline
 	DefaultFetchTimeout   = 15 * time.Second
 	DefaultFetchRedirects = 5
 	FocusThresholdRunes   = 15000
@@ -81,7 +82,16 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP %d", resp.StatusCode)
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP %d（目标网站拒绝自动抓取、开启了反爬保护或需要登录；请改用 web_search 搜索其他公开来源，或请用户直接提供页面内容）", resp.StatusCode)
+		case http.StatusTooManyRequests:
+			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP 429（目标网站触发频率限制，请稍后重试或改用 web_search 获取其他公开来源）")
+		case http.StatusServiceUnavailable:
+			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP 503（目标网站暂时不可用或开启了人机校验，请改用 web_search 查找替代来源）")
+		default:
+			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP %d", resp.StatusCode)
+		}
 	}
 
 	mediaType := parseMediaType(resp.Header.Get("Content-Type"))
@@ -105,9 +115,18 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	}
 
 	var title, text string
+	isHTML := mediaType == "" || mediaType == "text/html" || mediaType == "application/xhtml+xml"
 	switch {
-	case mediaType == "" || mediaType == "text/html" || mediaType == "application/xhtml+xml":
+	case isHTML:
 		title, text = ExtractHTMLToMarkdown(rawBody, finalURL)
+		if len(rawBody) > 2048 && utf8.RuneCountInString(strings.TrimSpace(text)) < 80 {
+			spaNotice := "[提示：该网页提取到的正文内容极少，可能是 JavaScript 动态渲染页面（SPA）或需要登录查看。建议改用 web_search 搜索相关公开资料，或请用户直接提供页面文本。]"
+			if strings.TrimSpace(text) == "" {
+				text = spaNotice
+			} else {
+				text = text + "\n\n" + spaNotice
+			}
+		}
 	default:
 		text = strings.TrimSpace(string(rawBody))
 	}
@@ -116,6 +135,14 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 		if extracted, fErr := s.focusExtractor(ctx, model, focus, text); fErr == nil && strings.TrimSpace(extracted) != "" {
 			text = strings.TrimSpace(extracted)
 		}
+	}
+
+	rawTruncated := truncated
+	extractTruncated := false
+	if runes := []rune(text); len(runes) > MaxFetchExtractRunes {
+		text = string(runes[:MaxFetchExtractRunes])
+		truncated = true
+		extractTruncated = true
 	}
 
 	var wrapped strings.Builder
@@ -128,8 +155,11 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 		wrapped.WriteString("# " + title + "\n\n")
 	}
 	wrapped.WriteString(text)
-	if truncated {
+	if rawTruncated {
 		wrapped.WriteString("\n\n[内容已截断：原始响应体超过 5 MiB 安全上限]")
+	}
+	if extractTruncated {
+		wrapped.WriteString("\n\n[内容已截断：提取文本超过 120,000 字符安全上限]")
 	}
 	wrapped.WriteString("\n</web_page>")
 

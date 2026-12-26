@@ -81,11 +81,11 @@ func mapFileSecurityError(err error) (code string, msg string) {
 	case errors.Is(err, filesecurity.ErrDirectoryRequired):
 		return "directory_required", "目标路径必须为已授权目录内的有效文件夹。"
 	case errors.Is(err, filesecurity.ErrInvalidPath):
-		return "invalid_path", fmt.Sprintf("路径无效：%v", err)
+		return "invalid_path", "目标路径格式无效。"
 	case errors.Is(err, os.ErrNotExist):
 		return "not_found", "目标文件或目录不存在。"
 	default:
-		return "io_error", fmt.Sprintf("本地文件访问失败：%v", err)
+		return "io_error", sanitizeFSError("访问本地文件", err)
 	}
 }
 
@@ -655,6 +655,10 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 		code, msg := mapFileSecurityError(err)
 		return fileErrResult(req, code, msg)
 	}
+	if e.fileLocks != nil {
+		unlock := e.fileLocks.Lock(resolved.RealPath)
+		defer unlock()
+	}
 
 	raw, info, err := readRegularFileBounded(resolved.RealPath, localDocMaxBytes)
 	if err != nil {
@@ -858,6 +862,11 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		return fileErrResult(req, code, msg)
 	}
 
+	if e.fileLocks != nil {
+		unlock := e.fileLocks.Lock(resolved.RealPath)
+		defer unlock()
+	}
+
 	expectedHash := strings.TrimSpace(req.ExpectedHash)
 	if expectedHash == "" {
 		expectedHash = strings.TrimSpace(args.ExpectedHash)
@@ -891,7 +900,7 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 			if errors.Is(rErr, errLocalNotRegular) {
 				return fileErrResult(req, "invalid_file", "目标路径不是普通文件，无法覆写。")
 			}
-			return fileErrResult(req, "io_error", fmt.Sprintf("读取已有文件失败：%v", rErr))
+			return fileErrResult(req, "io_error", sanitizeFSError("读取已有文件", rErr))
 		}
 		actualHash = sha256HexBytes(rawOld)
 		existingContent = string(rawOld)
@@ -901,7 +910,7 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		}
 		opKind = "overwrite"
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fileErrResult(req, "io_error", fmt.Sprintf("检查目标文件失败：%v", statErr))
+		return fileErrResult(req, "io_error", sanitizeFSError("检查目标文件", statErr))
 	}
 
 	if expectedHash != "" && actualHash != expectedHash {
@@ -940,7 +949,7 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 
 	// Commit: create parent directories inside authorized root, re-verify TOCTOU, then atomic write in same dir.
 	if err := os.MkdirAll(filepath.Dir(resolved.RealPath), 0o755); err != nil {
-		return fileErrResult(req, "io_error", fmt.Sprintf("创建父目录失败：%v", err))
+		return fileErrResult(req, "io_error", sanitizeFSError("创建父目录", err))
 	}
 	reResolved, err := filesecurity.ResolveAndValidateFS(dirs, args.Path, filesecurity.ResolveOptions{AllowNonExistent: true})
 	if err != nil {
@@ -1024,6 +1033,10 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		code, msg := mapFileSecurityError(err)
 		return fileErrResult(req, code, msg)
 	}
+	if e.fileLocks != nil {
+		unlock := e.fileLocks.Lock(resolved.RealPath)
+		defer unlock()
+	}
 	rawOld, st, err := readRegularFileBounded(resolved.RealPath, maxFileWriteBytes)
 	if err != nil {
 		if errors.Is(err, errLocalIsDir) {
@@ -1056,15 +1069,10 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 	}
 
 	oldContent := string(rawOld)
-	count := strings.Count(oldContent, args.OldText)
-	if count == 0 {
-		return fileErrResult(req, "old_text_not_found", "未在文件中找到完全匹配的 old_text，请重新读取文件并提供精确上下文。")
+	newContent, matchErrCode, matchErrMsg := matchAndReplaceFileEdit(oldContent, args.OldText, args.NewText)
+	if matchErrCode != "" {
+		return fileErrResult(req, matchErrCode, matchErrMsg)
 	}
-	if count > 1 {
-		return fileErrResult(req, "old_text_ambiguous", fmt.Sprintf("old_text 在文件中命中了 %d 处，请补充更多上下文确保唯一匹配。", count))
-	}
-
-	newContent := strings.Replace(oldContent, args.OldText, args.NewText, 1)
 	if len(newContent) > maxFileWriteBytes {
 		return fileErrResult(req, "content_too_large", "编辑后文件体积超过 2 MiB 上限。")
 	}

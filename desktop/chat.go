@@ -9,12 +9,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
+	"github.com/egoist/mygo/ui/markdown/parser"
 
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
+)
+
+// Test hooks (nil in production) for deterministic regression testing of P0-1 and P1-4.
+var (
+	renderMessageRowPanicHook        func(msgID string)
+	onNonInlinedUIBlocksRebuildHook  func(msgID string)
 )
 
 // Package-level vertical fade gradients for floating top Bot pill & bottom Composer capsule.
@@ -77,7 +85,9 @@ type chatViewBindings struct {
 	IsStandalone          bool
 	SourceWindowID        string // "" for main window, "standalone:<botID>" for standalone single-bot window
 	WindowWidth           *ui.Memo[float32]
+	WindowFocused         *ui.Signal[bool]
 	Lightbox              *lightboxState
+	HugeMsgModal          *hugeMessageModalState
 }
 
 func mainWindowChatBindings(sh *ShellUI) chatViewBindings {
@@ -94,7 +104,9 @@ func mainWindowChatBindings(sh *ShellUI) chatViewBindings {
 		InspectorTab:          sh.InspectorTab,
 		ChatSearchOpen:        sh.ChatSearchOpen,
 		IsStandalone:          false,
+		WindowFocused:         sh.WindowFocused,
 		Lightbox:              sh.MainLightbox,
+		HugeMsgModal:          sh.HugeMsgModal,
 	}
 }
 
@@ -623,20 +635,22 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 				})
 
 				listRef = ui.List(rowsMemo, func(r timelineRow) string { return r.Key }, func(r timelineRow, _ ui.ListRow) {
-					if r.IsDate {
-						ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(10, 0, 4, 0)).Children(func() {
-							ui.Text(r.DateLabel).Style(
-								s.FontSize(11.5),
-								s.TextColor(s.Palette.TextMuted),
-								tnumAttr(),
-							)
-						})
-						return
-					}
-					renderMessageRow(sh, bot, r.MsgID, r.Role, msgMapMemo, bindings)
+					renderSafeTimelineRow(sh, r, msgMapMemo, func() {
+						if r.IsDate {
+							ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(10, 0, 4, 0)).Children(func() {
+								ui.Text(r.DateLabel).Style(
+									s.FontSize(11.5),
+									s.TextColor(s.Palette.TextMuted),
+									tnumAttr(),
+								)
+							})
+							return
+						}
+						renderMessageRow(sh, bot, r.MsgID, r.Role, msgMapMemo, bindings)
+					})
 				})
 				// New message row gentle upward entrance (#6); existing rows stay rock-solid while streaming or appending!
-				listRef.EstimatedRowHeight(90).FollowEnd().RowStyle(s.Of(
+				listRef.EstimatedRowHeight(200).FollowEnd().RowStyle(s.Of(
 					ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animMessageIn200}),
 					s.Enter(s.Opacity(0), s.Y(10), s.Scale(0.985)),
 				)).Style(
@@ -676,6 +690,90 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 	})
 }
 
+func equalUIBlockSlices(a, b []protocol.UIBlockDTO) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].BlockID != b[i].BlockID || a[i].Type != b[i].Type || a[i].Title != b[i].Title {
+			return false
+		}
+		if !reflect.DeepEqual(a[i].Chart, b[i].Chart) || !reflect.DeepEqual(a[i].Widget, b[i].Widget) {
+			return false
+		}
+	}
+	return true
+}
+
+// renderSafeTimelineRow wraps each ui.List row builder with a panic recovery boundary (P1-4)
+// so a malformed message never crashes the timeline, rendering a fallback card with copy-raw action.
+func renderSafeTimelineRow(sh *ShellUI, r timelineRow, msgMapMemo *ui.Memo[map[string]protocol.MessageDTO], renderFn func()) {
+	panicked := false
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				panicked = true
+			}
+		}()
+		renderFn()
+	}()
+	if !panicked {
+		return
+	}
+	rawContent := ""
+	if msgMapMemo != nil && r.MsgID != "" {
+		if m, ok := msgMapMemo.Peek()[r.MsgID]; ok {
+			rawContent = m.Content
+		}
+	}
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.MaxWidth(680),
+		s.AlignSelf(s.Center),
+		s.Padding(6, 0),
+	).Children(func() {
+		ui.Row().
+			Label("消息渲染异常保护卡片").
+			Style(
+				s.Width(s.Fill),
+				s.MaxWidth(520),
+				s.Radius(12),
+				s.Background(insetGroupBgColor()),
+				s.BorderWidth(1),
+				s.BorderColor(insetGroupBorderColor()),
+				s.Padding(10, 14),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(10),
+			).
+			Children(func() {
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(7)).Children(func() {
+					ui.Icon(svgAlert).Style(s.Size(14), s.TextColor(reauthBadgeTextColor()), s.NoShrink(true))
+					ui.Text("该消息渲染异常，已自动保护界面").Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.FontSize(12.5),
+						s.TextColor(s.Palette.TextMuted),
+					)
+				})
+				if rawContent != "" {
+					ghostActionBtn(sh, "复制原始内容", func() {
+						if sh != nil && sh.WriteClipboard != nil {
+							sh.WriteClipboard(rawContent)
+						} else if ctx := ui.Current(); ctx != nil {
+							ctx.Clipboard().SetText(rawContent)
+						} else {
+							mygo.Clipboard.WriteText(rawContent)
+						}
+						if sh != nil && sh.App != nil && sh.App.OnToast != nil {
+							sh.App.OnToast("已复制", "已复制消息原始内容", "info")
+						}
+					})
+				}
+			})
+	})
+}
+
 func renderMessageRow(
 	sh *ShellUI,
 	bot protocol.BotDTO,
@@ -684,6 +782,9 @@ func renderMessageRow(
 	msgMapMemo *ui.Memo[map[string]protocol.MessageDTO],
 	bindings chatViewBindings,
 ) {
+	if renderMessageRowPanicHook != nil {
+		renderMessageRowPanicHook(msgID)
+	}
 	isUser := role == protocol.MessageRoleUser
 
 	msgMemo := ui.NewMemoFunc(func() protocol.MessageDTO {
@@ -862,13 +963,20 @@ func renderMessageRow(
 							}
 						})
 						ui.Show(func() bool { return strings.TrimSpace(contentMemo.Get()) != "" }, func() {
-							ui.Text(contentMemo).Selectable().Style(
-								s.FontSize(13.5),
-								s.LineHeight(1.55),
-								s.Dynamic(func() s.Attr {
-									return s.TextColor(botBubbleTextColor(sh, bot.ID))
-								}),
-							)
+							ui.Dynamic(func() {
+								rawText := contentMemo.Get()
+								displayText, isHuge, omitted := truncateHugeMessageForTimeline(rawText, hugeMessageByteThreshold)
+								ui.Text(displayText).Selectable().Style(
+									s.FontSize(13.5),
+									s.LineHeight(1.55),
+									s.Dynamic(func() s.Attr {
+										return s.TextColor(botBubbleTextColor(sh, bot.ID))
+									}),
+								)
+								if isHuge {
+									renderHugeMessageTruncatedBarWithModal(sh, bindings.HugeMsgModal, rawText, omitted)
+								}
+							})
 						})
 						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
 							ui.Text("发送失败").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.88)))
@@ -924,9 +1032,31 @@ func renderMessageRow(
 				return false
 			})
 
+			// P0-1: Memoize non-inlined UIBlocks with custom equality so 100-token text streaming
+			// triggers 0 rebuilds of the bottom ui_chart / ui_widget container when blocks are unchanged.
+			nonInlinedBlocksMemo := ui.NewMemoFunc(func() []protocol.UIBlockDTO {
+				blocks := uiBlocksMemo.Get()
+				if len(blocks) == 0 {
+					return nil
+				}
+				bodyForInline := contentMemo.Get()
+				if liveRun := liveRunForMsg(); liveRun != nil && liveRun.Text != nil {
+					bodyForInline = liveRun.Text.Get()
+				}
+				inlined := extractReferencedFairyBlockIDs(bodyForInline)
+				var remaining []protocol.UIBlockDTO
+				for _, blk := range blocks {
+					if blk.BlockID != "" && inlined[blk.BlockID] {
+						continue
+					}
+					remaining = append(remaining, blk)
+				}
+				return remaining
+			}, equalUIBlockSlices)
+
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				// V2.4-B Anchored top todo_write progress strip (auto-collapses when all steps complete)
-				renderTodoProgressCard(sh, todoItemsMemo)
+				// V2.4-B / P2-3 Anchored top todo_write progress strip (persistent collapse state + scroll)
+				renderTodoProgressCard(sh, msgID, todoItemsMemo)
 
 				// Pre-body native Kage Shimmer row in assistant left slot (zero bubble container)
 				ui.Dynamic(func() {
@@ -934,19 +1064,27 @@ func renderMessageRow(
 						return
 					}
 					if txt := shimmerStatusMemo.Get(); txt != "" {
-						renderBotShimmerStatusRow(sh, bot, txt)
+						renderBotShimmerStatusRow(sh, bot, txt, bindings.WindowFocused)
 					}
 				})
 
 				// Visible assistant bubble + outer right-bottom side actions
 				ui.Show(showTextBubble, func() {
+					// P2-2: Live Height Floor prevents downward layout jitter while streaming markdown blocks.
+					liveFloorHeight := ui.NewSignal(float32(0))
+					ui.Watch(func() bool { return liveRunForMsg() != nil }, func(streaming, prev bool) {
+						if !streaming && prev && liveFloorHeight.Peek() > 0 {
+							liveFloorHeight.Set(0)
+						}
+					})
+
 					ui.Row().Style(
 						s.Width(s.Fill),
 						s.Align(s.End),
 						s.Justify(s.Start),
 						s.Gap(8),
 					).Children(func() {
-						ui.Column().
+						bubbleEl := ui.Column().
 							Label("助手消息气泡").
 							Tooltip(formatFullMinuteTooltip(msgMemo.Peek().CreatedAt)).
 							Style(
@@ -959,14 +1097,24 @@ func renderMessageRow(
 								s.Gap(6),
 								s.Dynamic(func() s.Attr {
 									seq := seqMemo.Get()
+									borderAttr := s.BorderWidth(0)
 									if bindings.HighlightedSeq.Get() == seq && seq > 0 {
-										return s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID)))
+										borderAttr = s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID)))
 									}
-									return s.BorderWidth(0)
+									if fh := liveFloorHeight.Get(); fh > 0 {
+										return s.Of(borderAttr, s.MinHeight(fh))
+									}
+									return borderAttr
 								}),
 								ui.Animate(&ui.Transition{Opacity: true, Animation: animHover140}),
 								s.Enter(s.Opacity(0)),
-							).Children(func() {
+							)
+						ui.Watch(func() float32 { return bubbleEl.Size().Get().Height }, func(h, _ float32) {
+							if peekLiveRun() != nil && h > liveFloorHeight.Peek() {
+								liveFloorHeight.Set(h)
+							}
+						})
+						bubbleEl.Children(func() {
 							ui.Dynamic(func() {
 								if rp := replyPreviewMemo.Get(); rp != nil {
 									renderQuotePreviewInline(sh, bot, *rp, false, bindings)
@@ -996,9 +1144,13 @@ func renderMessageRow(
 									sh.App.OnToast("打开链接失败", err.Error(), "warning")
 								}
 							}
-							mdOpts := &markdown.Options{
+							var mdOpts *markdown.Options
+							mdOpts = &markdown.Options{
 								Theme:              assistantMarkdownTheme,
 								PreserveLineBreaks: true,
+								Block: func(d *parser.Document, i int) bool {
+									return renderMarkdownTableOverlayBlock(sh, d, i, mdOpts)
+								},
 								OnLink: func(dest string) bool {
 									if strings.HasPrefix(dest, "citation:") {
 										idxStr := strings.TrimPrefix(dest, "citation:")
@@ -1056,10 +1208,14 @@ func renderMessageRow(
 									markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
 								} else {
 									rawBody := contentMemo.Get()
+									displayBody, isHuge, omitted := truncateHugeMessageForTimeline(rawBody, hugeMessageByteThreshold)
 									if cits := citationsMemo.Get(); len(cits) > 0 {
-										rawBody = linkifyInlineCitations(rawBody, cits)
+										displayBody = linkifyInlineCitations(displayBody, cits)
 									}
-									markdown.View(rawBody, mdOpts)
+									markdown.View(displayBody, mdOpts)
+									if isHuge {
+										renderHugeMessageTruncatedBarWithModal(sh, bindings.HugeMsgModal, rawBody, omitted)
+									}
 								}
 							})
 
@@ -1084,27 +1240,16 @@ func renderMessageRow(
 						return
 					}
 					if txt := shimmerStatusMemo.Get(); txt != "" {
-						renderBotShimmerStatusRow(sh, bot, txt)
+						renderBotShimmerStatusRow(sh, bot, txt, bindings.WindowFocused)
 					}
 				})
 
-				// V2.4-B Server-validated native UI blocks (ui_chart / ui_widget) not already mounted inline via fairy-block
+				// V2.4-B / P0-1 Server-validated native UI blocks (ui_chart / ui_widget) not already mounted inline via fairy-block.
+				// Subscribes ONLY to nonInlinedBlocksMemo so streaming text tokens never rebuild mounted charts/widgets.
 				ui.Dynamic(func() {
-					blocks := uiBlocksMemo.Get()
-					if len(blocks) == 0 {
-						return
-					}
-					bodyForInline := contentMemo.Get()
-					if liveRun := liveRunForMsg(); liveRun != nil && liveRun.Text != nil {
-						bodyForInline = liveRun.Text.Get()
-					}
-					inlined := extractReferencedFairyBlockIDs(bodyForInline)
-					var remaining []protocol.UIBlockDTO
-					for _, blk := range blocks {
-						if blk.BlockID != "" && inlined[blk.BlockID] {
-							continue
-						}
-						remaining = append(remaining, blk)
+					remaining := nonInlinedBlocksMemo.Get()
+					if onNonInlinedUIBlocksRebuildHook != nil {
+						onNonInlinedUIBlocksRebuildHook(msgID)
 					}
 					if len(remaining) == 0 {
 						return

@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -19,30 +21,59 @@ import (
 )
 
 const (
-	ToolSearchCacheTTL    = 30 * time.Minute // OPS-2: finite TTL
-	ToolSearchLLMTimeout  = 4 * time.Second
-	ToolSearchDefaultMax  = 6
-	ToolSearchMaxLimit    = 10
-	toolSearchKeyPrefix   = "fairy:tool_search:"
+	ToolSearchCacheTTL   = 30 * time.Minute // OPS-2: finite TTL
+	ToolSearchLLMTimeout = 5 * time.Second  // Configurable default (PM-480)
+	ToolSearchDefaultMax = 6
+	ToolSearchMaxLimit   = 10
+	toolSearchKeyPrefix  = "fairy:tool_search:"
 )
 
 // ToolSearchProvider implements the always-loaded tool_search meta-tool for lazy on-demand
 // tool discovery with 30m StateCache caching, auxiliary non-thinking LLM ranking,
 // deterministic bilingual lexical fallback, and companion-tool closure expansion.
 type ToolSearchProvider struct {
-	store    store.Store
-	router   llm.Provider
-	cache    realtime.StateCache
-	usageSvc *usage.Service
+	store      store.Store
+	router     llm.Provider
+	cache      realtime.StateCache
+	usageSvc   *usage.Service
+	llmTimeout time.Duration
 }
 
 func NewToolSearchProvider(st store.Store, router llm.Provider, cache realtime.StateCache, usageSvc *usage.Service) *ToolSearchProvider {
-	return &ToolSearchProvider{
-		store:    st,
-		router:   router,
-		cache:    cache,
-		usageSvc: usageSvc,
+	timeout := ToolSearchLLMTimeout
+	if raw := strings.TrimSpace(os.Getenv("FAIRY_TOOL_SEARCH_TIMEOUT_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 1000 && ms <= 30000 {
+			timeout = time.Duration(ms) * time.Millisecond
+		}
 	}
+	return &ToolSearchProvider{
+		store:      st,
+		router:     router,
+		cache:      cache,
+		usageSvc:   usageSvc,
+		llmTimeout: timeout,
+	}
+}
+
+// SetLLMTimeout overrides the auxiliary tool-router LLM timeout (clamped to 1s..30s).
+func (p *ToolSearchProvider) SetLLMTimeout(d time.Duration) {
+	if p == nil || d <= 0 {
+		return
+	}
+	if d < time.Second {
+		d = time.Second
+	}
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	p.llmTimeout = d
+}
+
+func (p *ToolSearchProvider) effectiveLLMTimeout() time.Duration {
+	if p != nil && p.llmTimeout > 0 {
+		return p.llmTimeout
+	}
+	return ToolSearchLLMTimeout
 }
 
 func (p *ToolSearchProvider) Name() string { return "internal_tool_search" }
@@ -90,9 +121,10 @@ func (p *ToolSearchProvider) Execute(ctx context.Context, execCtx ExecutionConte
 	var args struct {
 		Query string `json:"query"`
 		Limit int    `json:"limit"`
+		Scope string `json:"scope"`
 	}
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return ToolExecutionResult{Content: "invalid arguments: " + err.Error(), IsError: true}, err
+		return ToolExecutionResult{Content: "invalid arguments for tool_search (expected JSON with query, optional scope in all|cloud|connectors|client, optional limit): " + err.Error(), IsError: true}, err
 	}
 	query := strings.TrimSpace(args.Query)
 	if query == "" {
@@ -105,6 +137,7 @@ func (p *ToolSearchProvider) Execute(ctx context.Context, execCtx ExecutionConte
 	if limit > ToolSearchMaxLimit {
 		limit = ToolSearchMaxLimit
 	}
+	scope := normalizeToolSearchScope(args.Scope)
 
 	catalog := execCtx.ActiveCatalog
 	if catalog == nil || len(catalog.DeferredIDs) == 0 {
@@ -114,10 +147,18 @@ func (p *ToolSearchProvider) Execute(ctx context.Context, execCtx ExecutionConte
 		}, nil
 	}
 
-	// Build cache key scoped by catalog snapshot hash + user/bot scope + normalized query + limit.
+	candidateIDs := filterDeferredByScope(catalog, scope)
+	if len(candidateIDs) == 0 {
+		return ToolExecutionResult{
+			Content:     fmt.Sprintf(`{"loaded_tools":[],"scope":%q,"message":"当前 scope 下没有可额外加载的扩展工具"}`, scope),
+			CapsuleMode: CapsuleModeHidden,
+		}, nil
+	}
+
+	// Build cache key scoped by catalog snapshot hash + user/bot scope + search scope + normalized query + limit.
 	normQuery := normalizeSearchQuery(query)
 	scopeHash := shortHash(execCtx.UserID + "|" + execCtx.BotID)
-	cacheKey := fmt.Sprintf("%s%s:%s:%s:%d", toolSearchKeyPrefix, catalog.Hash(), scopeHash, shortHash(normQuery), limit)
+	cacheKey := fmt.Sprintf("%s%s:%s:%s:%s:%d", toolSearchKeyPrefix, catalog.Hash(), scopeHash, scope, shortHash(normQuery), limit)
 
 	var matchedIDs []string
 	cacheHit := false
@@ -132,20 +173,33 @@ func (p *ToolSearchProvider) Execute(ctx context.Context, execCtx ExecutionConte
 	}
 
 	if !cacheHit {
-		// Per V2.4-A architecture: prefer auxiliary non-thinking LLM (4s timeout, billed as call_type='tool_search')
+		// Per V2.4-A architecture: prefer auxiliary non-thinking LLM (configurable timeout, billed as call_type='tool_search')
 		// and automatically fall back to deterministic bilingual lexical scoring when unavailable, failed, or empty.
 		if p.router != nil {
-			if llmIDs, err := p.llmSearch(ctx, execCtx, catalog, query, limit); err == nil && len(llmIDs) > 0 {
+			if llmIDs, err := p.llmSearch(ctx, execCtx, catalog, candidateIDs, query, limit); err == nil && len(llmIDs) > 0 {
 				matchedIDs = llmIDs
 			}
 		}
 		if len(matchedIDs) == 0 {
-			lexIDs, _ := p.lexicalSearch(catalog, query, limit)
+			lexIDs, _ := p.lexicalSearch(catalog, candidateIDs, query, limit)
 			matchedIDs = lexIDs
 		}
 
-		// Expand companion tools via deterministic BFS closure.
+		// Expand companion tools via deterministic BFS closure (kept within scope when scope != all).
 		matchedIDs = catalog.ExpandCompanions(matchedIDs)
+		if scope != "all" {
+			allowedSet := make(map[string]bool, len(candidateIDs))
+			for _, id := range candidateIDs {
+				allowedSet[id] = true
+			}
+			filtered := make([]string, 0, len(matchedIDs))
+			for _, id := range matchedIDs {
+				if allowedSet[id] {
+					filtered = append(filtered, id)
+				}
+			}
+			matchedIDs = filtered
+		}
 		if len(matchedIDs) > limit+4 {
 			matchedIDs = matchedIDs[:limit+4]
 		}
@@ -209,14 +263,16 @@ func (p *ToolSearchProvider) resolveAuxModel(ctx context.Context, current store.
 	return current
 }
 
-func (p *ToolSearchProvider) llmSearch(ctx context.Context, execCtx ExecutionContext, catalog *ToolCatalog, query string, limit int) ([]string, error) {
+func (p *ToolSearchProvider) llmSearch(ctx context.Context, execCtx ExecutionContext, catalog *ToolCatalog, candidateIDs []string, query string, limit int) ([]string, error) {
 	model := p.resolveAuxModel(ctx, execCtx.Model)
 	if model.ProviderModelID == "" && model.Provider == "" {
 		return nil, fmt.Errorf("no model available for tool_search")
 	}
 
+	allowedSet := make(map[string]bool, len(candidateIDs))
 	var catalogLines strings.Builder
-	for _, id := range catalog.DeferredIDs {
+	for _, id := range candidateIDs {
+		allowedSet[id] = true
 		d := catalog.ByID[id]
 		desc := strings.TrimSpace(d.Definition.Description)
 		if len([]rune(desc)) > 120 {
@@ -229,7 +285,7 @@ func (p *ToolSearchProvider) llmSearch(ctx context.Context, execCtx ExecutionCon
 Return STRICT JSON ONLY: {"tool_ids": ["id1", "id2"]}. Never invent IDs not present in the list.`
 	userPrompt := fmt.Sprintf("Query: %s\nMax tools: %d\n\nAvailable deferred tools:\n%s", query, limit, catalogLines.String())
 
-	callCtx, cancel := context.WithTimeout(ctx, ToolSearchLLMTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, p.effectiveLLMTimeout())
 	defer cancel()
 
 	temp := 0.0
@@ -306,10 +362,16 @@ Return STRICT JSON ONLY: {"tool_ids": ["id1", "id2"]}. Never invent IDs not pres
 		return nil, err
 	}
 	valid := filterExistingIDs(catalog, parsed.ToolIDs)
-	if len(valid) > limit {
-		valid = valid[:limit]
+	scoped := make([]string, 0, len(valid))
+	for _, id := range valid {
+		if allowedSet[id] {
+			scoped = append(scoped, id)
+		}
 	}
-	return valid, nil
+	if len(scoped) > limit {
+		scoped = scoped[:limit]
+	}
+	return scoped, nil
 }
 
 // bilingualSynonyms expands common Chinese/English domain terms for resilient deterministic lexical search.
@@ -356,11 +418,69 @@ var bilingualSynonyms = map[string][]string{
 	"shell":    {"shell_exec", "shell_output", "shell_kill", "命令", "终端"},
 	"bash":     {"shell_exec", "shell", "命令"},
 	"powershell": {"shell_exec", "shell", "命令"},
-	"terminal": {"shell_exec", "shell", "终端"},
-	"exec":     {"shell_exec", "命令"},
+	"terminal":   {"shell_exec", "shell", "终端"},
+	"exec":       {"shell_exec", "命令"},
+	// Phase 2 client & native UI synonyms (P2-1):
+	"截屏":  {"screen_capture", "screenshot", "screen", "capture"},
+	"截图":  {"screen_capture", "screenshot", "screen", "capture"},
+	"看屏幕": {"screen_capture", "screenshot", "screen"},
+	"剪贴板": {"clipboard_read", "clipboard_write", "clipboard", "paste", "copy"},
+	"粘贴板": {"clipboard_read", "clipboard_write", "clipboard"},
+	"图表":  {"ui_chart", "chart", "graph", "plot"},
+	"柱状图": {"ui_chart", "bar", "chart"},
+	"折线图": {"ui_chart", "line", "chart"},
+	"饼图":  {"ui_chart", "pie", "donut", "chart"},
+	"卡片":  {"ui_widget", "widget", "card"},
+	"打开应用": {"open_resource", "app", "open"},
+	"打开文件": {"open_resource", "file", "reveal", "open"},
+	"提问":  {"ask_user_question", "question", "ask"},
+	"单选":  {"ask_user_question", "question", "option"},
+	"多选":  {"ask_user_question", "question", "multi_select"},
+	"待办":  {"todo_write", "todo", "task"},
+	"清单":  {"todo_write", "todo", "checklist", "ui_widget"},
 }
 
-func (p *ToolSearchProvider) lexicalSearch(catalog *ToolCatalog, query string, limit int) ([]string, float64) {
+func normalizeToolSearchScope(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "cloud", "connectors", "client", "all":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "all"
+	}
+}
+
+func filterDeferredByScope(catalog *ToolCatalog, scope string) []string {
+	if catalog == nil {
+		return nil
+	}
+	if scope == "" || scope == "all" {
+		return catalog.DeferredIDs
+	}
+	out := make([]string, 0, len(catalog.DeferredIDs))
+	for _, id := range catalog.DeferredIDs {
+		d, ok := catalog.ByID[id]
+		if !ok {
+			continue
+		}
+		switch scope {
+		case "cloud":
+			if d.Source == ToolSourceBuiltinCloud {
+				out = append(out, id)
+			}
+		case "connectors":
+			if d.Source == ToolSourceConnectorOAuth || d.Source == ToolSourceRemoteMCP {
+				out = append(out, id)
+			}
+		case "client":
+			if d.Source == ToolSourceBuiltinClient || d.Target == ExecutionTargetClient {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+func (p *ToolSearchProvider) lexicalSearch(catalog *ToolCatalog, candidateIDs []string, query string, limit int) ([]string, float64) {
 	tokens := expandQueryTokens(query)
 	if len(tokens) == 0 {
 		return nil, 0
@@ -371,7 +491,7 @@ func (p *ToolSearchProvider) lexicalSearch(catalog *ToolCatalog, query string, l
 		score float64
 	}
 	var results []scored
-	for _, id := range catalog.DeferredIDs {
+	for _, id := range candidateIDs {
 		d := catalog.ByID[id]
 		idLower := strings.ToLower(d.ID)
 		domainLower := strings.ToLower(d.DomainGroup + " " + d.DisplayLabel)
@@ -510,6 +630,12 @@ func toolSearchDef() llm.ToolDefinition {
 					"type":        "integer",
 					"description": "Maximum number of tools to load (default 6, max 10).",
 					"default":     ToolSearchDefaultMax,
+				},
+				"scope": map[string]any{
+					"type":        "string",
+					"description": "Optional tool source scope filter: all (default), cloud, connectors, or client.",
+					"enum":        []string{"all", "cloud", "connectors", "client"},
+					"default":     "all",
 				},
 			},
 			"required": []string{"query"},

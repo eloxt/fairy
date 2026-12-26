@@ -1,6 +1,7 @@
 package clienttools
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -22,7 +23,7 @@ import (
 const (
 	ClientToolSourceKey     = "client:local"
 	ClientToolServiceLabel  = "本机工具"
-	MaxClientImageBytes     = 3 << 20 // 3 MiB decoded image safety cap
+	MaxClientImageBytes     = 512 << 10 // 512 KiB decoded image safety cap (PM-219)
 	MaxClipboardWriteRunes  = 200000
 	MaxOpenTargetRunes      = 2048
 	ScreenCaptureTimeout    = 30 * time.Second
@@ -692,8 +693,13 @@ func (p *ClientToolProvider) execScreenCapture(ctx context.Context, execCtx agen
 	var args struct {
 		Region string `json:"region"`
 	}
-	if len(call.Arguments) > 0 {
-		_ = json.Unmarshal(call.Arguments, &args)
+	if len(bytes.TrimSpace(call.Arguments)) > 0 {
+		if err := json.Unmarshal(call.Arguments, &args); err != nil {
+			return agent.ToolExecutionResult{
+				Content: fmt.Sprintf("screen_capture 参数 JSON 无效：%v。可选参数：region（\"full\" 或 \"window\"）。", err),
+				IsError: true,
+			}, nil
+		}
 	}
 	region := strings.ToLower(strings.TrimSpace(args.Region))
 	if region == "" {
@@ -1053,7 +1059,28 @@ func decodeClientImage(b64, mediaType string) ([]byte, string, error) {
 	}
 	// Strip optional data URI prefix safely.
 	if idx := strings.Index(trimmed, ","); strings.HasPrefix(trimmed, "data:") && idx > 0 {
-		trimmed = trimmed[idx+1:]
+		trimmed = strings.TrimSpace(trimmed[idx+1:])
+	}
+	// Pre-check decoded length upper bound BEFORE allocating decoded byte slice.
+	// Standard base64 ignores \r and \n; reject absurdly large strings before scanning.
+	maxB64Len := base64.StdEncoding.EncodedLen(MaxClientImageBytes)
+	if len(trimmed) > maxB64Len*2 {
+		return nil, "", fmt.Errorf("image payload exceeds %d bytes (512 KiB) limit; please compress or capture a smaller region", MaxClientImageBytes)
+	}
+	nonWSLen := 0
+	padLen := 0
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		nonWSLen++
+		if c == '=' {
+			padLen++
+		}
+	}
+	if estDecoded := base64.StdEncoding.DecodedLen(nonWSLen) - padLen; estDecoded > MaxClientImageBytes {
+		return nil, "", fmt.Errorf("image size %d bytes exceeds %d bytes (512 KiB) limit; please compress or capture a smaller region", estDecoded, MaxClientImageBytes)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(trimmed)
 	if err != nil {
@@ -1063,7 +1090,7 @@ func decodeClientImage(b64, mediaType string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("empty decoded image")
 	}
 	if len(decoded) > MaxClientImageBytes {
-		return nil, "", fmt.Errorf("image exceeds %d bytes limit", MaxClientImageBytes)
+		return nil, "", fmt.Errorf("image size %d bytes exceeds %d bytes (512 KiB) limit; please compress or capture a smaller region", len(decoded), MaxClientImageBytes)
 	}
 	mt := strings.ToLower(strings.TrimSpace(mediaType))
 	switch mt {
