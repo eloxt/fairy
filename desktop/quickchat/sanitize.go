@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/eloxt/fairy/shared/protocol"
@@ -14,14 +15,28 @@ import (
 const (
 	truncatedMiddleMarker = "\n…（已截断中间内容）…\n"
 	redactedPathToken     = "<redacted-path>"
+	redactedSecretToken   = "<redacted-secret>"
 )
 
 var (
-	unixHomePathRe    = regexp.MustCompile(`/(?:Users|home|Volumes)/[^\s"'<>|]+`)
-	unixVarTmpPathRe  = regexp.MustCompile(`/(?:private/)?(?:var/folders|tmp)/[^\s"'<>|]+`)
+	unixHomePathRe    = regexp.MustCompile(`(?i)/(?:Users|home|Volumes)/[^\s"'<>|]+`)
+	unixVarTmpPathRe  = regexp.MustCompile(`(?i)/(?:private/)?(?:var/folders|tmp)/[^\s"'<>|]+`)
 	windowsUserPathRe = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\s"'<>|]+`)
 	windowsAnyPathRe  = regexp.MustCompile(`(?i)[A-Z]:\\(?:Program Files(?: \(x86\))?|Windows|AppData|Temp)\\[^\s"'<>|]+`)
 	fileURLRe         = regexp.MustCompile(`(?i)file://[^\s"'<>|]+`)
+
+	pemPrivateKeyRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+	skKeyRe         = regexp.MustCompile(`\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}`)
+	bearerTokenRe   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}`)
+	githubTokenRe   = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)
+	awsAccessKeyRe  = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	slackTokenRe    = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{16,}\b`)
+	jwtTokenRe      = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	inlineSecretKV  = regexp.MustCompile(`(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|secret(?:[_-]?key)?|client[_-]?secret|private[_-]?key|token|password|passwd|pwd)\s*[:=]\s*)(?:["'][^"'\r\n]{6,}["']|[^\s"'&;,]{6,})`)
+
+	homePathMu     sync.Mutex
+	cachedHomeDir  string
+	cachedHomeRegs []*regexp.Regexp
 )
 
 // blockedAppFragments lists password managers, system security prompts, and Fairy itself.
@@ -132,6 +147,31 @@ func IsBlockedAppOrWindow(appName, bundleOrExe, windowTitle string) bool {
 	return false
 }
 
+func homePathRegexes(home string) []*regexp.Regexp {
+	home = strings.TrimRight(strings.TrimSpace(home), `/\`)
+	if len(home) <= 1 {
+		return nil
+	}
+	homePathMu.Lock()
+	defer homePathMu.Unlock()
+	if home == cachedHomeDir && len(cachedHomeRegs) > 0 {
+		return cachedHomeRegs
+	}
+	variants := []string{home}
+	if slashHome := strings.ReplaceAll(home, `\`, `/`); slashHome != home {
+		variants = append(variants, slashHome)
+	}
+	regs := make([]*regexp.Regexp, 0, len(variants))
+	for _, v := range variants {
+		if re, err := regexp.Compile(`(?i)` + regexp.QuoteMeta(v) + `[^\s"'<>|]*`); err == nil {
+			regs = append(regs, re)
+		}
+	}
+	cachedHomeDir = home
+	cachedHomeRegs = regs
+	return regs
+}
+
 // RedactHostPaths replaces local filesystem paths, OS usernames embedded in home paths,
 // and file:// URLs with a safe placeholder so host paths are never uploaded to the cloud.
 func RedactHostPaths(raw string) string {
@@ -139,40 +179,59 @@ func RedactHostPaths(raw string) string {
 		return ""
 	}
 	out := raw
-	if home, err := os.UserHomeDir(); err == nil && len(home) > 1 {
-		out = strings.ReplaceAll(out, home, redactedPathToken)
-		if slashHome := strings.ReplaceAll(home, `\`, `/`); slashHome != home {
-			out = strings.ReplaceAll(out, slashHome, redactedPathToken)
-		}
-	}
+	// Run full-path patterns FIRST so $HOME prefix replacement can never leave trailing path segments behind.
 	out = fileURLRe.ReplaceAllString(out, redactedPathToken)
 	out = unixHomePathRe.ReplaceAllString(out, redactedPathToken)
 	out = unixVarTmpPathRe.ReplaceAllString(out, redactedPathToken)
 	out = windowsUserPathRe.ReplaceAllString(out, redactedPathToken)
 	out = windowsAnyPathRe.ReplaceAllString(out, redactedPathToken)
+	if home, err := os.UserHomeDir(); err == nil && len(home) > 1 {
+		for _, re := range homePathRegexes(home) {
+			out = re.ReplaceAllString(out, redactedPathToken)
+		}
+	}
 	return out
 }
 
-// SanitizeAppName strips any accidental path prefix and enforces the protocol rune cap.
+// RedactInlineSecrets scrubs common private keys, API keys, bearer tokens, JWTs, and
+// inline key=value credentials before ephemeral context leaves the desktop.
+func RedactInlineSecrets(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	out := pemPrivateKeyRe.ReplaceAllString(raw, redactedSecretToken)
+	out = skKeyRe.ReplaceAllString(out, redactedSecretToken)
+	out = bearerTokenRe.ReplaceAllString(out, redactedSecretToken)
+	out = githubTokenRe.ReplaceAllString(out, redactedSecretToken)
+	out = awsAccessKeyRe.ReplaceAllString(out, redactedSecretToken)
+	out = slackTokenRe.ReplaceAllString(out, redactedSecretToken)
+	out = jwtTokenRe.ReplaceAllString(out, redactedSecretToken)
+	out = inlineSecretKV.ReplaceAllString(out, "${1}"+redactedSecretToken)
+	return out
+}
+
+// SanitizeAppName strips any accidental path prefix/secrets and enforces the protocol rune cap.
 func SanitizeAppName(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
 	s = RedactHostPaths(s)
+	s = RedactInlineSecrets(s)
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.TrimSpace(s)
 	return truncateRunes(s, protocol.MaxEphemeralAppNameRunes)
 }
 
-// SanitizeWindowTitle redacts local host paths and enforces the protocol rune cap.
+// SanitizeWindowTitle redacts local host paths/secrets and enforces the protocol rune cap.
 func SanitizeWindowTitle(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
 	s = RedactHostPaths(s)
+	s = RedactInlineSecrets(s)
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.TrimSpace(s)
@@ -215,11 +274,11 @@ func SanitizeBrowserURL(raw string) string {
 		}
 		u.RawQuery = q.Encode()
 	}
-	cleaned := RedactHostPaths(u.String())
+	cleaned := RedactInlineSecrets(RedactHostPaths(u.String()))
 	return truncateRunes(cleaned, protocol.MaxEphemeralBrowserURLRunes)
 }
 
-// TruncateSelectedText normalizes line endings, redacts host paths, and applies head+tail
+// TruncateSelectedText normalizes line endings, redacts host paths/secrets, and applies head+tail
 // truncation when the selection exceeds MaxEphemeralSelectedTextRunes (4000 runes).
 func TruncateSelectedText(raw string) (text string, truncated bool, totalRunes int) {
 	s := strings.ReplaceAll(raw, "\r\n", "\n")
@@ -228,7 +287,7 @@ func TruncateSelectedText(raw string) (text string, truncated bool, totalRunes i
 	if s == "" {
 		return "", false, 0
 	}
-	s = RedactHostPaths(s)
+	s = RedactInlineSecrets(RedactHostPaths(s))
 	runes := []rune(s)
 	totalRunes = len(runes)
 	if totalRunes <= protocol.MaxEphemeralSelectedTextRunes {

@@ -860,72 +860,30 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		}
 	})
 	// Persist QuickChat Global Hotkey immediately when recorded or reset
-	qcShortcutInit := false
-	ui.Watch(qcShortcutSig.Get, func(ks, prev ui.KeyShortcut) {
-		if !qcShortcutInit {
-			qcShortcutInit = true
-			return
-		}
-		if ks == prev {
-			return
-		}
-		acc := ks.Accelerator()
-		if acc == "" {
-			acc = quickchat.DefaultShortcutForPlatform(platformName)
-		}
-		errMsg.Set("")
-		statusMsg.Set("")
-		qcConflictMsg.Set("")
-		if quickchat.ShortcutsConflict(acc, sh.App.GlobalShortcut.Peek(), platformName) {
-			qcConflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
-			return
-		}
-		if sh.OnQuickChatShortcutChanged != nil {
-			if err := sh.OnQuickChatShortcutChanged(acc); err != nil {
-				qcConflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
-				return
-			}
-		}
-		if err := sh.App.UpdateQuickChatShortcut(acc); err != nil {
-			errMsg.Set("保存失败：" + err.Error())
-			return
-		}
-		statusMsg.Set("快捷键已更新")
-	})
+	watchShortcutRecorder(
+		qcShortcutSig,
+		quickchat.DefaultShortcutForPlatform(platformName),
+		func() string { return sh.App.GlobalShortcut.Peek() },
+		platformName,
+		sh.OnQuickChatShortcutChanged,
+		sh.App.UpdateQuickChatShortcut,
+		qcConflictMsg,
+		errMsg,
+		statusMsg,
+	)
 
 	// Persist Global Hotkey immediately when recorded or reset (skip initial mount callback)
-	shortcutInit := false
-	ui.Watch(shortcutSig.Get, func(ks, prev ui.KeyShortcut) {
-		if !shortcutInit {
-			shortcutInit = true
-			return
-		}
-		if ks == prev {
-			return
-		}
-		acc := ks.Accelerator()
-		if acc == "" {
-			acc = defaultShortcut.Accelerator()
-		}
-		errMsg.Set("")
-		statusMsg.Set("")
-		mainConflictMsg.Set("")
-		if quickchat.ShortcutsConflict(acc, sh.App.QuickChatShortcut.Peek(), platformName) {
-			mainConflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
-			return
-		}
-		if sh.OnShortcutChanged != nil {
-			if err := sh.OnShortcutChanged(acc); err != nil {
-				mainConflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
-				return
-			}
-		}
-		if err := sh.App.UpdateGeneralPrefs(acc, autoUpdate.Peek()); err != nil {
-			errMsg.Set("保存失败：" + err.Error())
-			return
-		}
-		statusMsg.Set("快捷键已更新")
-	})
+	watchShortcutRecorder(
+		shortcutSig,
+		defaultShortcut.Accelerator(),
+		func() string { return sh.App.QuickChatShortcut.Peek() },
+		platformName,
+		sh.OnShortcutChanged,
+		func(acc string) error { return sh.App.UpdateGeneralPrefs(acc, autoUpdate.Peek()) },
+		mainConflictMsg,
+		errMsg,
+		statusMsg,
+	)
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Text("通用").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
@@ -1064,6 +1022,64 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 	})
 }
 
+func watchShortcutRecorder(
+	sig *ui.Signal[ui.KeyShortcut],
+	defaultAcc string,
+	otherAccFn func() string,
+	platformName string,
+	onRegister func(acc string) error,
+	onPersist func(acc string) error,
+	conflictMsg *ui.Signal[string],
+	errMsg *ui.Signal[string],
+	statusMsg *ui.Signal[string],
+) {
+	initDone := false
+	reverting := false
+	ui.Watch(sig.Get, func(ks, prev ui.KeyShortcut) {
+		if !initDone {
+			initDone = true
+			return
+		}
+		if reverting {
+			reverting = false
+			return
+		}
+		if ks == prev {
+			return
+		}
+		acc := ks.Accelerator()
+		if acc == "" {
+			acc = defaultAcc
+		}
+		errMsg.Set("")
+		statusMsg.Set("")
+		conflictMsg.Set("")
+		if otherAccFn != nil && quickchat.ShortcutsConflict(acc, otherAccFn(), platformName) {
+			conflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
+			reverting = true
+			sig.Set(prev)
+			return
+		}
+		if onRegister != nil {
+			if err := onRegister(acc); err != nil {
+				conflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
+				reverting = true
+				sig.Set(prev)
+				return
+			}
+		}
+		if onPersist != nil {
+			if err := onPersist(acc); err != nil {
+				errMsg.Set("保存失败：" + err.Error())
+				reverting = true
+				sig.Set(prev)
+				return
+			}
+		}
+		statusMsg.Set("快捷键已更新")
+	})
+}
+
 func updateRowSubtitle(snap UpdateSnapshot, autoOn bool) string {
 	switch snap.Status {
 	case UpdateStatusChecking:
@@ -1097,6 +1113,11 @@ func updateRowSubtitle(snap UpdateSnapshot, autoOn bool) string {
 			return snap.Message
 		}
 		return msgUpdateCheckFailed
+	case UpdateStatusError:
+		if snap.Message != "" {
+			return snap.Message
+		}
+		return msgUpdateDownloadFailed
 	default:
 		if autoOn {
 			return "自动检查更新已开启"
@@ -1115,7 +1136,8 @@ func shouldShowEmbeddedUpdateCard(st UpdateStatus) bool {
 		UpdateStatusReadyToRelaunch,
 		UpdateStatusVerifyFailed,
 		UpdateStatusFallbackFolderOpened,
-		UpdateStatusCheckFailed:
+		UpdateStatusCheckFailed,
+		UpdateStatusError:
 		return true
 	default:
 		return false
@@ -1222,6 +1244,26 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), msg)
 								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 									ghostActionBtn(sh, "重试", triggerManualCheck)
+								})
+							})
+
+						case UpdateStatusError:
+							msg := snap.Message
+							if msg == "" {
+								msg = msgUpdateDownloadFailed
+							}
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), msg)
+								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ghostActionBtn(sh, "重试", func() {
+										if sh.Updater != nil {
+											if snap.AvailableVersion != "" {
+												sh.Updater.StartUpdate()
+											} else {
+												sh.Updater.CheckNow(true)
+											}
+										}
+									})
 								})
 							})
 

@@ -337,5 +337,10 @@ func (a *App) Bootstrap(ctx context.Context) error {
 
 // RunStartupRecovery executes bounded 30-minute crash/restart convergence before serving traffic.
 func (a *App) RunStartupRecovery(ctx context.Context) (StartupRecoveryReport, error) {
-	return RunStartupRecovery(ctx, a.Store, a.Bus, a.SchedulerSvc, time.Now().UTC(), a.logger)
+	return a.RunStartupRecoveryAt(ctx, time.Now().UTC())
+}
+
+// RunStartupRecoveryAt executes bounded startup recovery using an explicit reference clock.
+func (a *App) RunStartupRecoveryAt(ctx context.Context, now time.Time) (StartupRecoveryReport, error) {
+	return RunStartupRecovery(ctx, a.Store, a.Bus, a.Cache, a.SchedulerSvc, now, a.logger)
 }

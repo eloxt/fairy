@@ -1387,7 +1387,13 @@ func (s *AppState) UpdateQuickChatShortcut(shortcut string) error {
 // ResolveQuickChatBotID returns rememberedID if it still exists in the user's Bots list,
 // otherwise falls back to the default Fairy bot (IsDefault == true), or the first bot.
 func (s *AppState) ResolveQuickChatBotID(rememberedID string) string {
-	bots := s.Bots.Peek()
+	s.mu.RLock()
+	synced := s.botsCacheSynced
+	bots := append([]protocol.BotDTO(nil), s.cachedBots...)
+	s.mu.RUnlock()
+	if !synced && len(bots) == 0 {
+		bots = s.Bots.Peek()
+	}
 	if len(bots) == 0 {
 		return ""
 	}
@@ -1751,6 +1757,7 @@ func (s *AppState) HydrateFromCache() bool {
 	s.cachedUserID = user.ID
 	s.cachedGate = gate
 	s.cachedBots = append([]protocol.BotDTO(nil), bots...)
+	s.botsCacheSynced = true
 	s.cachedBotSections = append([]protocol.BotSectionDTO(nil), sections...)
 	s.cachedSelectedBotID = selectedID
 	s.cachedMessagesBotID = selectedID
@@ -2768,11 +2775,36 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 		return nil
 	}
 
+	var prevLocal []protocol.MessageDTO
+	s.mu.RLock()
+	prevLocal = append(prevLocal, s.cachedBotMessages[botID]...)
+	s.mu.RUnlock()
+
 	reconciled := s.reconcileLoadedMessagesAt(botID, listResp.Messages, fetchStartedAt)
 	if !s.isLatestBotLoadSeq(botID, loadSeq) {
 		return nil
 	}
 	if uid != "" && s.Store != nil {
+		reconciledIDs := make(map[string]bool, len(reconciled))
+		for _, m := range reconciled {
+			reconciledIDs[m.ID] = true
+		}
+		var minServerSeq int64
+		hasServerSeq := false
+		for _, sm := range listResp.Messages {
+			if sm.Seq > 0 && (!hasServerSeq || sm.Seq < minServerSeq) {
+				minServerSeq = sm.Seq
+				hasServerSeq = true
+			}
+		}
+		for _, pm := range prevLocal {
+			if pm.ID == "" || reconciledIDs[pm.ID] {
+				continue
+			}
+			if !hasServerSeq || pm.Seq >= minServerSeq {
+				_ = s.Store.DeleteMessage(uid, pm.ID)
+			}
+		}
 		_ = s.Store.UpsertMessages(uid, reconciled)
 	}
 	s.setCachedBotMessages(botID, reconciled)
@@ -4023,7 +4055,17 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 		}
 	}
 
-	resp, err := s.Client.SendMessage(ctx, botID, protocol.SendMessageRequest{
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+
+	resp, err := s.Client.SendMessage(reqCtx, botID, protocol.SendMessageRequest{
 		ClientMsgID:      uuid.NewString(),
 		Content:          trimmed,
 		ReplyToMessageID: replyToID,
@@ -4033,19 +4075,30 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 	if err != nil {
 		return protocol.SendMessageResponse{}, err
 	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 
 	// Invalidate any earlier in-flight LoadBotConversation snapshot for this bot so it cannot overwrite the newly sent turn.
 	s.nextBotLoadSeq(botID)
 
-	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return protocol.SendMessageResponse{}, context.Canceled
+		}
 		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
 		_ = s.Store.SaveDraft(uid, botID, LocalDraft{})
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
 	}
 	bs := s.peekBotState(botID)
 	s.mergeCachedBotMessages(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
 	s.mergeCachedMessagesIfSelected(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
 		if bs != nil {
 			bs.ComposerText.Set("")
 			bs.QuoteTarget.Set(nil)
@@ -4058,6 +4111,9 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 		}
 	})
 
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
 	return resp, nil
 }
@@ -4080,7 +4136,17 @@ func (s *AppState) SendMessageWithEphemeralContext(ctx context.Context, botID, c
 		}
 	}
 
-	resp, err := s.Client.SendMessage(ctx, botID, protocol.SendMessageRequest{
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+
+	resp, err := s.Client.SendMessage(reqCtx, botID, protocol.SendMessageRequest{
 		ClientMsgID:      uuid.NewString(),
 		Content:          trimmed,
 		ClientInstanceID: s.ClientInstanceID(),
@@ -4089,17 +4155,28 @@ func (s *AppState) SendMessageWithEphemeralContext(ctx context.Context, botID, c
 	if err != nil {
 		return protocol.SendMessageResponse{}, err
 	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 
 	s.nextBotLoadSeq(botID)
 
-	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return protocol.SendMessageResponse{}, context.Canceled
+		}
 		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
 	}
 	bs := s.peekBotState(botID)
 	s.mergeCachedBotMessages(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
 	s.mergeCachedMessagesIfSelected(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
 		if bs != nil {
 			bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
 		}
@@ -4108,6 +4185,9 @@ func (s *AppState) SendMessageWithEphemeralContext(ctx context.Context, botID, c
 		}
 	})
 
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
 	return resp, nil
 }

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eloxt/fairy/shared/protocol"
@@ -314,15 +315,17 @@ func (s *memState) clone() *memState {
 
 // MemoryStore implements Store in memory with full transactional rollback semantics for fast tests.
 type MemoryStore struct {
-	mu    *sync.Mutex
-	state *memState
-	inTx  bool
+	mu           *sync.Mutex
+	state        *memState
+	recoveryLock *atomic.Bool
+	inTx         bool
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		mu:    &sync.Mutex{},
-		state: newMemState(),
+		mu:           &sync.Mutex{},
+		state:        newMemState(),
+		recoveryLock: &atomic.Bool{},
 	}
 }
 
@@ -342,9 +345,10 @@ func (m *MemoryStore) InTx(ctx context.Context, fn func(ctx context.Context, tx 
 	defer m.mu.Unlock()
 
 	txStore := &MemoryStore{
-		mu:    m.mu,
-		state: m.state.clone(),
-		inTx:  true,
+		mu:           m.mu,
+		state:        m.state.clone(),
+		recoveryLock: m.recoveryLock,
+		inTx:         true,
 	}
 	if err := fn(ctx, txStore); err != nil {
 		return err

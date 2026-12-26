@@ -317,6 +317,10 @@ func (s *Service) SendScheduledMessage(ctx context.Context, userID, botID string
 }
 
 func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID string, req protocol.SendMessageRequest, unattended bool) (protocol.SendMessageResponse, error) {
+	// Unattended / scheduled sends must never accept or forward ephemeral desktop context.
+	if unattended {
+		req.EphemeralContext = nil
+	}
 	content := strings.TrimSpace(req.Content)
 	attIDs, err := normalizeAttachmentIDs(req.AttachmentIDs)
 	if err != nil {

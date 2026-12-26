@@ -89,6 +89,23 @@ type TargetArtifact struct {
 	ManifestJSON []byte
 }
 
+// Command runner hooks (overridable in unit tests to assert exact execution order).
+var (
+	runExternalCmd = func(name string, args ...string) ([]byte, error) {
+		return exec.Command(name, args...).CombinedOutput()
+	}
+	isDarwinHost = func() bool {
+		return runtime.GOOS == "darwin"
+	}
+)
+
+func shouldSkipArchiveEntry(name string) bool {
+	if name == ".DS_Store" || strings.HasPrefix(name, "._") || name == ".git" || name == ".env" || strings.HasPrefix(name, ".env.") {
+		return true
+	}
+	return false
+}
+
 // WriteTarGzArchive writes relative entries from baseDir into destPath as a gzip-compressed tar archive
 // with clean relative paths (zero host absolute paths, zero host usernames).
 func WriteTarGzArchive(destPath, baseDir string, entries []string, executables ...string) error {
@@ -112,6 +129,13 @@ func WriteTarGzArchive(destPath, baseDir string, entries []string, executables .
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
+			}
+			base := d.Name()
+			if shouldSkipArchiveEntry(base) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
 			}
 			info, err := d.Info()
 			if err != nil {
@@ -357,13 +381,11 @@ func BuildTargetArtifacts(
 			return TargetArtifact{}, err
 		}
 
-		// Copy app icon if present in desktop/icon.icns or generated via iconutil.
-		iconSrc := filepath.Join(repoRoot, "desktop", "icon.icns")
-		if data, err := os.ReadFile(iconSrc); err == nil {
-			_ = os.WriteFile(filepath.Join(resDir, "AppIcon.icns"), data, 0o644)
-		}
+		// Populate macOS app icon from desktop/assets/icon.png (generating AppIcon.icns on macOS)
+		// or fallback to pre-built desktop/icon.icns if present.
+		populateMacAppIcon(repoRoot, resDir)
 
-		if runtime.GOOS == "darwin" && !skipBuild {
+		if isDarwinHost() && !skipBuild {
 			if err := codesignMacApp(appDir, signIdentity, notaryProfile); err != nil {
 				return TargetArtifact{}, err
 			}
@@ -375,7 +397,7 @@ func BuildTargetArtifacts(
 
 		dmgName := fmt.Sprintf("Fairy-%s-%s.dmg", version, target)
 		dmgPath := filepath.Join(outDir, dmgName)
-		if runtime.GOOS == "darwin" && !skipBuild {
+		if isDarwinHost() && !skipBuild {
 			if err := buildMacDMG(appDir, dmgPath, signIdentity, notaryProfile); err != nil {
 				return TargetArtifact{}, err
 			}
@@ -483,6 +505,10 @@ func renderMacInfoPlist(version string) string {
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 Fairy</string>
+	<key>NSUserNotificationAlertStyle</key>
+	<string>alert</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Fairy 需要读取当前应用的窗口信息，以便在瞬时悬浮问中提供上下文帮助。</string>
 	<key>NSScreenCaptureUsageDescription</key>
@@ -490,6 +516,40 @@ func renderMacInfoPlist(version string) string {
 </dict>
 </plist>
 `, fairyAppIdentifier, version, version)
+}
+
+func populateMacAppIcon(repoRoot, resDir string) {
+	pngSrc := filepath.Join(repoRoot, "desktop", "assets", "icon.png")
+	if data, err := os.ReadFile(pngSrc); err == nil {
+		_ = os.WriteFile(filepath.Join(resDir, "AppIcon.png"), data, 0o644)
+		if isDarwinHost() {
+			if _, err1 := exec.LookPath("sips"); err1 == nil {
+				if _, err2 := exec.LookPath("iconutil"); err2 == nil {
+					tmpDir, err := os.MkdirTemp("", "fairy-iconset-*")
+					if err == nil {
+						defer os.RemoveAll(tmpDir)
+						iconsetDir := filepath.Join(tmpDir, "AppIcon.iconset")
+						if os.MkdirAll(iconsetDir, 0o755) == nil {
+							for _, sz := range []int{16, 32, 128, 256, 512} {
+								szStr := fmt.Sprintf("%d", sz)
+								sz2Str := fmt.Sprintf("%d", sz*2)
+								_, _ = runExternalCmd("sips", "-z", szStr, szStr, pngSrc, "--out", filepath.Join(iconsetDir, fmt.Sprintf("icon_%dx%d.png", sz, sz)))
+								_, _ = runExternalCmd("sips", "-z", sz2Str, sz2Str, pngSrc, "--out", filepath.Join(iconsetDir, fmt.Sprintf("icon_%dx%d@2x.png", sz, sz)))
+							}
+							_, _ = runExternalCmd("iconutil", "-c", "icns", iconsetDir, "-o", filepath.Join(resDir, "AppIcon.icns"))
+						}
+					}
+				}
+			}
+		}
+		if _, err := os.Stat(filepath.Join(resDir, "AppIcon.icns")); err == nil {
+			return
+		}
+	}
+	iconSrc := filepath.Join(repoRoot, "desktop", "icon.icns")
+	if data, err := os.ReadFile(iconSrc); err == nil {
+		_ = os.WriteFile(filepath.Join(resDir, "AppIcon.icns"), data, 0o644)
+	}
 }
 
 func codesignMacApp(appDir, signIdentity, notaryProfile string) error {
@@ -502,13 +562,31 @@ func codesignMacApp(appDir, signIdentity, notaryProfile string) error {
 		args = append(args, "--options", "runtime", "--timestamp")
 	}
 	args = append(args, appDir)
-	cmd := exec.Command("codesign", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runExternalCmd("codesign", args...); err != nil {
 		return fmt.Errorf("codesign app failed: %w\n%s", err, string(out))
 	}
-	verify := exec.Command("codesign", "--verify", "--deep", "--strict", appDir)
-	if out, err := verify.CombinedOutput(); err != nil {
+	if out, err := runExternalCmd("codesign", "--verify", "--deep", "--strict", appDir); err != nil {
 		return fmt.Errorf("codesign verify failed: %w\n%s", err, string(out))
+	}
+	// In Developer ID mode, notarize and staple Fairy.app BEFORE packing .tar.gz / .dmg
+	// so auto-update .tar.gz archives carry a notarized + stapled .app bundle.
+	if id != "-" {
+		notaryZip := filepath.Join(filepath.Dir(appDir), "Fairy-notary.zip")
+		_ = os.Remove(notaryZip)
+		defer os.Remove(notaryZip)
+
+		if out, err := runExternalCmd("ditto", "-c", "-k", "--keepParent", appDir, notaryZip); err != nil {
+			return fmt.Errorf("ditto zip for notarization failed: %w\n%s", err, string(out))
+		}
+		if out, err := runExternalCmd("xcrun", "notarytool", "submit", notaryZip, "--keychain-profile", notaryProfile, "--wait"); err != nil {
+			return fmt.Errorf("notarytool submit app failed: %w\n%s", err, string(out))
+		}
+		if out, err := runExternalCmd("xcrun", "stapler", "staple", appDir); err != nil {
+			return fmt.Errorf("stapler staple app failed: %w\n%s", err, string(out))
+		}
+		if out, err := runExternalCmd("xcrun", "stapler", "validate", appDir); err != nil {
+			return fmt.Errorf("stapler validate app failed: %w\n%s", err, string(out))
+		}
 	}
 	return nil
 }
@@ -522,30 +600,25 @@ func buildMacDMG(appDir, dmgPath, signIdentity, notaryProfile string) error {
 	}
 	defer os.RemoveAll(dmgStage)
 
-	cpCmd := exec.Command("cp", "-R", appDir, filepath.Join(dmgStage, "Fairy.app"))
-	if out, err := cpCmd.CombinedOutput(); err != nil {
+	if out, err := runExternalCmd("cp", "-R", appDir, filepath.Join(dmgStage, "Fairy.app")); err != nil {
 		return fmt.Errorf("stage dmg app failed: %w\n%s", err, string(out))
 	}
 	_ = os.Symlink("/Applications", filepath.Join(dmgStage, "Applications"))
 
-	hdi := exec.Command("hdiutil", "create", "-volname", "Fairy", "-srcfolder", dmgStage, "-ov", "-format", "UDZO", dmgPath)
-	if out, err := hdi.CombinedOutput(); err != nil {
+	if out, err := runExternalCmd("hdiutil", "create", "-volname", "Fairy", "-srcfolder", dmgStage, "-ov", "-format", "UDZO", dmgPath); err != nil {
 		return fmt.Errorf("hdiutil create dmg failed: %w\n%s", err, string(out))
 	}
 
 	id := strings.TrimSpace(signIdentity)
 	if id != "" && id != "-" {
-		cs := exec.Command("codesign", "--force", "--sign", id, "--timestamp", dmgPath)
-		if out, err := cs.CombinedOutput(); err != nil {
+		if out, err := runExternalCmd("codesign", "--force", "--sign", id, "--timestamp", dmgPath); err != nil {
 			return fmt.Errorf("codesign dmg failed: %w\n%s", err, string(out))
 		}
-		notary := exec.Command("xcrun", "notarytool", "submit", dmgPath, "--keychain-profile", notaryProfile, "--wait")
-		if out, err := notary.CombinedOutput(); err != nil {
-			return fmt.Errorf("notarytool submit failed: %w\n%s", err, string(out))
+		if out, err := runExternalCmd("xcrun", "notarytool", "submit", dmgPath, "--keychain-profile", notaryProfile, "--wait"); err != nil {
+			return fmt.Errorf("notarytool submit dmg failed: %w\n%s", err, string(out))
 		}
-		staple := exec.Command("xcrun", "stapler", "staple", dmgPath)
-		if out, err := staple.CombinedOutput(); err != nil {
-			return fmt.Errorf("stapler staple failed: %w\n%s", err, string(out))
+		if out, err := runExternalCmd("xcrun", "stapler", "staple", dmgPath); err != nil {
+			return fmt.Errorf("stapler staple dmg failed: %w\n%s", err, string(out))
 		}
 	}
 	return nil

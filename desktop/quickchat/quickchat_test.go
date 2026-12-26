@@ -176,3 +176,80 @@ func TestPlatformShortcutDefaultsAndConflictDetection(t *testing.T) {
 		t.Fatalf("default QuickChat and Main shortcuts must not conflict on windows")
 	}
 }
+
+func TestRound1Fixes_HostPathCaseInsensitiveHomePrefixAndInlineSecrets(t *testing.T) {
+	t.Setenv("HOME", "/opt/customhome/alice")
+
+	// [P1-1] Custom $HOME prefix must redact the entire path, leaving zero trailing segments like /secret/key.pem.
+	gotHome := RedactHostPaths("open /opt/customhome/alice/secret/key.pem and /OPT/CUSTOMHOME/ALICE/.ssh/id_ed25519")
+	if strings.Contains(gotHome, "alice") || strings.Contains(gotHome, "secret/key.pem") || strings.Contains(gotHome, "id_ed25519") {
+		t.Fatalf("custom $HOME path leaked trailing segments: %q", gotHome)
+	}
+
+	// [P1-1] Case-insensitive Unix & Windows host paths.
+	pathCases := []string{
+		"/users/bob/Documents/plan.md",
+		"/HOME/bob/notes.txt",
+		"/Users/alice",
+		"/var/folders/ab/cd1234/T/secret.tmp",
+		"/PRIVATE/VAR/FOLDERS/xy/zz/token.json",
+		"/Volumes/BackupDrive/private.kdbx",
+		"/tmp/dump_secret.log",
+		`C:\users\alice\`,
+		`D:\Users\Bob\secret.txt`,
+		`file:///Users/Charlie/key.pem`,
+	}
+	for _, p := range pathCases {
+		redacted := RedactHostPaths("path=" + p + " end")
+		if strings.Contains(strings.ToLower(redacted), "alice") ||
+			strings.Contains(strings.ToLower(redacted), "bob") ||
+			strings.Contains(strings.ToLower(redacted), "charlie") ||
+			strings.Contains(redacted, "secret") ||
+			strings.Contains(redacted, "private.kdbx") ||
+			strings.Contains(redacted, "token.json") {
+			t.Fatalf("RedactHostPaths(%q) leaked host path data: %q", p, redacted)
+		}
+		if !strings.Contains(redacted, "<redacted-path>") {
+			t.Fatalf("RedactHostPaths(%q) expected <redacted-path>, got %q", p, redacted)
+		}
+	}
+
+	// [P1-2] Inline secrets scrubbed across AppName, WindowTitle, BrowserURL, and SelectedText.
+	pemKey := "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890abcdef\n-----END RSA PRIVATE KEY-----"
+	rawSecrets := []string{
+		"sk-proj-1234567890abcdef1234567890",
+		"sk-ant-api03-1234567890abcdef123456",
+		"ghp_1234567890abcdefghij1234567890",
+		"AKIAIOSFODNN7EXAMPLE",
+		"xoxb-123456789012-123456789012-abcdef123456",
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef1234567890",
+		"SuperSecretPass99",
+		"my_secret_api_val_999",
+		"MIIEpAIBAAKCAQEA1234567890abcdef",
+	}
+	san := SanitizeFrontContext(FrontContext{
+		AppName:     "Terminal sk-proj-1234567890abcdef1234567890",
+		WindowTitle: "auth Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef1234567890",
+		BrowserURL:  "https://example.com/path/sk-ant-api03-1234567890abcdef123456?view=1",
+		SelectedText: strings.Join([]string{
+			"OPENAI=" + rawSecrets[0],
+			"ANTHROPIC=" + rawSecrets[1],
+			"GH=" + rawSecrets[2],
+			"AWS=" + rawSecrets[3],
+			"SLACK=" + rawSecrets[4],
+			"Authorization: Bearer " + rawSecrets[5],
+			"password=" + rawSecrets[6],
+			`api_key: "` + rawSecrets[7] + `"`,
+			pemKey,
+		}, "\n"),
+	})
+	combined := san.AppName + "\n" + san.WindowTitle + "\n" + san.BrowserURL + "\n" + san.SelectedText
+	for _, secret := range rawSecrets {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("SanitizeFrontContext leaked secret %q in output:\n%s", secret, combined)
+		}
+	}
+	if !strings.Contains(san.SelectedText, "<redacted-secret>") {
+		t.Fatalf("expected <redacted-secret> marker in SelectedText, got %q", san.SelectedText)
+	}
+}

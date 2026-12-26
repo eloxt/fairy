@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -221,6 +222,7 @@ func TestQiniuPublishOrderInsertOnlyUCQueryFusionRefreshAndRollback(t *testing.T
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 			w.WriteHeader(http.StatusOK)
 			if r.Method == http.MethodGet {
 				_, _ = w.Write(data)
@@ -233,12 +235,13 @@ func TestQiniuPublishOrderInsertOnlyUCQueryFusionRefreshAndRollback(t *testing.T
 	srvURL = srv.URL
 	bareHost := strings.TrimPrefix(srvURL, "http://")
 
+	publicBase := "https://" + bareHost + "/fairy/releases"
 	outDir := t.TempDir()
-	artMac, err := BuildTargetArtifacts(outDir, outDir, "darwin-arm64", "2.5.0", "abc1234", "2026-12-26T00:00:00Z", "https://"+bareHost, "beta", "-", "", keys, true, true)
+	artMac, err := BuildTargetArtifacts(outDir, outDir, "darwin-arm64", "2.5.0", "abc1234", "2026-12-26T00:00:00Z", publicBase, "beta", "-", "", keys, true, true)
 	if err != nil {
 		t.Fatalf("BuildTargetArtifacts darwin: %v", err)
 	}
-	artWin, err := BuildTargetArtifacts(outDir, outDir, "windows-amd64", "2.5.0", "abc1234", "2026-12-26T00:00:00Z", "https://"+bareHost, "beta", "-", "", keys, true, true)
+	artWin, err := BuildTargetArtifacts(outDir, outDir, "windows-amd64", "2.5.0", "abc1234", "2026-12-26T00:00:00Z", publicBase, "beta", "-", "", keys, true, true)
 	if err != nil {
 		t.Fatalf("BuildTargetArtifacts windows: %v", err)
 	}
@@ -250,7 +253,7 @@ func TestQiniuPublishOrderInsertOnlyUCQueryFusionRefreshAndRollback(t *testing.T
 		Markdown:     "- 支持签名自动更新",
 	}
 	latestJSON, latestSig, sumsTxt, sumsSig, updatedArts, err := GenerateReleaseManifests(
-		outDir, "https://"+bareHost, "beta", "2.5.0", "", "", cl, []TargetArtifact{artMac, artWin}, keys, time.Now().UTC(),
+		outDir, publicBase, "beta", "2.5.0", "", "", cl, []TargetArtifact{artMac, artWin}, keys, time.Now().UTC(),
 	)
 	if err != nil {
 		t.Fatalf("GenerateReleaseManifests: %v", err)
@@ -281,7 +284,7 @@ func TestQiniuPublishOrderInsertOnlyUCQueryFusionRefreshAndRollback(t *testing.T
 		BackoffBase:   time.Millisecond,
 	}
 
-	if err := PublishToQiniu(context.Background(), cfg, "2.5.0", "beta", updatedArts, latestJSON, latestSig, sumsTxt, sumsSig); err != nil {
+	if err := PublishToQiniu(context.Background(), cfg, "2.5.0", "beta", updatedArts, latestJSON, latestSig, sumsTxt, sumsSig, keys.Public); err != nil {
 		t.Fatalf("PublishToQiniu: %v", err)
 	}
 
@@ -289,21 +292,23 @@ func TestQiniuPublishOrderInsertOnlyUCQueryFusionRefreshAndRollback(t *testing.T
 		t.Fatalf("expected 1 uc/v4/query call, got %d", ucHits.Load())
 	}
 
-	// Verify upload policy & exact channel pointer ordering:
-	// all v2.5.0/* have insertOnly=1; channel updates occur in exact order:
-	//   beta/update-*.json -> beta/latest.json -> beta/latest.json.sig (LAST!).
+	// Verify upload policy & exact channel pointer ordering under default fairy/releases prefix:
+	// all fairy/releases/v2.5.0/* have insertOnly=1; channel updates occur in exact order:
+	//   fairy/releases/beta/update-*.json -> fairy/releases/beta/latest.json -> fairy/releases/beta/latest.json.sig (LAST!).
 	mu.Lock()
 	var channelKeys []string
 	for _, u := range uploads {
-		if strings.HasPrefix(u.key, "v2.5.0/") {
+		if strings.HasPrefix(u.key, "fairy/releases/v2.5.0/") {
 			if !u.insertOnly || u.scope != "fairy-dl" {
 				t.Fatalf("immutable key %q must use insertOnly=1 and bucket-only scope, got insertOnly=%v scope=%q", u.key, u.insertOnly, u.scope)
 			}
-		} else if strings.HasPrefix(u.key, "beta/") {
+		} else if strings.HasPrefix(u.key, "fairy/releases/beta/") {
 			if u.insertOnly || u.scope != "fairy-dl:"+u.key {
 				t.Fatalf("channel key %q must allow overwrite with scope bucket:key, got insertOnly=%v scope=%q", u.key, u.insertOnly, u.scope)
 			}
 			channelKeys = append(channelKeys, u.key)
+		} else {
+			t.Fatalf("unexpected upload key missing fairy/releases/ prefix: %q", u.key)
 		}
 	}
 	mu.Unlock()
@@ -311,10 +316,10 @@ func TestQiniuPublishOrderInsertOnlyUCQueryFusionRefreshAndRollback(t *testing.T
 	if len(channelKeys) != 4 {
 		t.Fatalf("expected 4 channel pointer uploads, got %v", channelKeys)
 	}
-	if !strings.HasPrefix(channelKeys[0], "beta/update-") || !strings.HasPrefix(channelKeys[1], "beta/update-") {
+	if !strings.HasPrefix(channelKeys[0], "fairy/releases/beta/update-") || !strings.HasPrefix(channelKeys[1], "fairy/releases/beta/update-") {
 		t.Fatalf("expected update-<target>.json first, got %v", channelKeys)
 	}
-	if channelKeys[2] != "beta/latest.json" || channelKeys[3] != "beta/latest.json.sig" {
+	if channelKeys[2] != "fairy/releases/beta/latest.json" || channelKeys[3] != "fairy/releases/beta/latest.json.sig" {
 		t.Fatalf("expected latest.json second and latest.json.sig LAST, got %v", channelKeys)
 	}
 
@@ -329,6 +334,11 @@ func TestQiniuPublishOrderInsertOnlyUCQueryFusionRefreshAndRollback(t *testing.T
 	if len(fusionURLs) != 4 {
 		t.Fatalf("expected 4 refreshed channel URLs, got %v", fusionURLs)
 	}
+	for _, u := range fusionURLs {
+		if !strings.Contains(u, "/fairy/releases/beta/") {
+			t.Fatalf("expected refresh URL to include /fairy/releases/beta/, got %q", u)
+		}
+	}
 
 	// Verify QINIU_UPLOAD_HOST override bypasses uc/v4/query.
 	cfgOverride := cfg
@@ -338,7 +348,7 @@ func TestQiniuPublishOrderInsertOnlyUCQueryFusionRefreshAndRollback(t *testing.T
 		t.Fatalf("QINIU_UPLOAD_HOST override failed: host=%q err=%v ucHits=%d", host, err, ucHits.Load())
 	}
 
-	// Verify RollbackChannel restores v2.5.0/manifests/* in strict order and refreshes CDN.
+	// Verify RollbackChannel restores fairy/releases/v2.5.0/manifests/* in strict order and refreshes CDN.
 	mu.Lock()
 	uploads = nil
 	mu.Unlock()
@@ -351,7 +361,7 @@ func TestQiniuPublishOrderInsertOnlyUCQueryFusionRefreshAndRollback(t *testing.T
 		rbKeys = append(rbKeys, u.key)
 	}
 	mu.Unlock()
-	if len(rbKeys) != 4 || rbKeys[2] != "beta/latest.json" || rbKeys[3] != "beta/latest.json.sig" {
+	if len(rbKeys) != 4 || rbKeys[2] != "fairy/releases/beta/latest.json" || rbKeys[3] != "fairy/releases/beta/latest.json.sig" {
 		t.Fatalf("unexpected rollback upload order: %v", rbKeys)
 	}
 }

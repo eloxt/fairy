@@ -52,8 +52,9 @@ func TestStartupRecovery_30MinWindow_3StepOrder_AndResetBroadcast(t *testing.T) 
 	botRecent.UpdatedAt = now.Add(-10 * time.Minute)
 	botRecent, _ = st.UpdateBot(ctx, botRecent)
 	_ = st.UpdateBotActiveRun(ctx, user.ID, botRecent.ID, &recentRunID)
-	// MemoryStore UpdateBotActiveRun sets UpdatedAt to time.Now(), so test clock around time.Now()!
-	now = time.Now().UTC()
+	// MemoryStore UpdateBotActiveRun sets UpdatedAt to time.Now(), so advance recovery clock by 3m
+	// so botRecent is stale (>= StartupRecoveryStaleAge = 2m) while still inside the 30m window.
+	now = time.Now().UTC().Add(3 * time.Minute)
 
 	// Create a second bot whose active_run_id is older than 30 minutes (must be untouched!).
 	botOld, err := st.CreateBot(ctx, store.Bot{
@@ -169,7 +170,10 @@ func TestStartupRecovery_30MinWindow_3StepOrder_AndResetBroadcast(t *testing.T) 
 	defer func() { _ = sub.Close() }()
 	evCh := sub.Messages()
 
-	report, err := app.RunStartupRecovery(ctx, st, bus, nil, now, nil)
+	cache := realtime.NewMemoryStateCache()
+	defer cache.Close()
+
+	report, err := app.RunStartupRecovery(ctx, st, bus, cache, nil, now, nil)
 	if err != nil {
 		t.Fatalf("RunStartupRecovery: %v", err)
 	}
@@ -260,5 +264,193 @@ drain:
 	}
 	if !foundReset {
 		t.Fatal("expected UserEventRunFinished with reason='reset' to be published for recovered bot")
+	}
+}
+
+func TestStartupRecovery_Round1Hardening_FreshLockedPaginationAdvisoryLockAndGhostRealtime(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	defer bus.Close()
+	cache := realtime.NewMemoryStateCache()
+	defer cache.Close()
+
+	user, err := st.CreateUser(ctx, store.User{
+		ID:           uuid.NewString(),
+		Email:        "hardening@fairy.local",
+		Nickname:     "HardenUser",
+		PasswordHash: "hash",
+		Role:         protocol.RoleUser,
+		Status:       protocol.UserStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	baseNow := time.Now().UTC()
+
+	// 1. Fresh (<2m) active run + streaming message must NOT be killed during rolling deploys.
+	freshRunID := uuid.NewString()
+	freshBot, _ := st.CreateBot(ctx, store.Bot{ID: uuid.NewString(), UserID: user.ID, Name: "FreshBot"})
+	_ = st.UpdateBotActiveRun(ctx, user.ID, freshBot.ID, &freshRunID)
+	freshMsg, _ := st.CreateMessage(ctx, store.Message{
+		ID:        uuid.NewString(),
+		BotID:     freshBot.ID,
+		UserID:    user.ID,
+		Role:      protocol.MessageRoleAssistant,
+		Content:   "still streaming",
+		Status:    protocol.MessageStatusStreaming,
+		CreatedAt: baseNow.Add(2*time.Minute + 30*time.Second),
+		UpdatedAt: baseNow.Add(2*time.Minute + 30*time.Second),
+	})
+
+	// 2. Stale (>=2m) active run + streaming message WITH live StateCache lock must NOT be killed.
+	lockedRunID := uuid.NewString()
+	lockedBot, _ := st.CreateBot(ctx, store.Bot{ID: uuid.NewString(), UserID: user.ID, Name: "LockedBot"})
+	_ = st.UpdateBotActiveRun(ctx, user.ID, lockedBot.ID, &lockedRunID)
+	lockedMsg, _ := st.CreateMessage(ctx, store.Message{
+		ID:        uuid.NewString(),
+		BotID:     lockedBot.ID,
+		UserID:    user.ID,
+		Role:      protocol.MessageRoleAssistant,
+		Content:   "active on sibling replica",
+		Status:    protocol.MessageStatusStreaming,
+		CreatedAt: baseNow.Add(-5 * time.Minute),
+		UpdatedAt: baseNow.Add(-5 * time.Minute),
+	})
+	if ok, err := cache.AcquireBotRunLock(ctx, lockedBot.ID, lockedRunID, 5*time.Minute); err != nil || !ok {
+		t.Fatalf("AcquireBotRunLock lockedBot: ok=%v err=%v", ok, err)
+	}
+
+	// 3. Stale (>=2m) unlocked orphan bot + 215 stale empty streaming messages (>200 pagination batch).
+	orphanRunID := uuid.NewString()
+	orphanBot, _ := st.CreateBot(ctx, store.Bot{ID: uuid.NewString(), UserID: user.ID, Name: "OrphanBot"})
+	_ = st.UpdateBotActiveRun(ctx, user.ID, orphanBot.ID, &orphanRunID)
+	var firstGhostID string
+	for i := 0; i < 215; i++ {
+		m, err := st.CreateMessage(ctx, store.Message{
+			ID:        uuid.NewString(),
+			BotID:     orphanBot.ID,
+			UserID:    user.ID,
+			Role:      protocol.MessageRoleAssistant,
+			Content:   "",
+			Status:    protocol.MessageStatusStreaming,
+			CreatedAt: baseNow.Add(-6 * time.Minute),
+			UpdatedAt: baseNow.Add(-6 * time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("CreateMessage %d: %v", i, err)
+		}
+		if i == 0 {
+			firstGhostID = m.ID
+		}
+	}
+
+	// Keep freshBot UpdatedAt fresh relative to recoveryNow while lockedBot & orphanBot are 3m stale.
+	recoveryNow := baseNow.Add(3 * time.Minute)
+	// Refresh freshBot timestamp to 30s before recoveryNow using UpdateBot.
+	gotFreshBot, _ := st.GetBotByID(ctx, user.ID, freshBot.ID)
+	gotFreshBot.UpdatedAt = recoveryNow.Add(-30 * time.Second)
+	// UpdateBot overwrites UpdatedAt to time.Now(), so instead create freshBot at baseNow+2m30s via CreateBot directly.
+	freshRunID2 := uuid.NewString()
+	freshBot2, _ := st.CreateBot(ctx, store.Bot{
+		ID:          uuid.NewString(),
+		UserID:      user.ID,
+		Name:        "FreshBot2",
+		ActiveRunID: &freshRunID2,
+		CreatedAt:   recoveryNow.Add(-30 * time.Second),
+		UpdatedAt:   recoveryNow.Add(-30 * time.Second),
+	})
+	_ = st.UpdateBotActiveRun(ctx, user.ID, freshBot.ID, nil) // clear helper bot
+
+	// 4. Advisory lock mutual exclusion: while held, RunStartupRecovery must skip cleanly.
+	releaseHeld, acquired, err := st.TryAcquireStartupRecoveryLock(ctx)
+	if err != nil || !acquired {
+		t.Fatalf("TryAcquireStartupRecoveryLock: acquired=%v err=%v", acquired, err)
+	}
+	skippedRep, err := app.RunStartupRecovery(ctx, st, bus, cache, nil, recoveryNow, nil)
+	if err != nil {
+		t.Fatalf("RunStartupRecovery while locked: %v", err)
+	}
+	if !skippedRep.SkippedDueToLock || skippedRep.DeletedEmptyStreaming != 0 || skippedRep.ClearedActiveRuns != 0 {
+		t.Fatalf("expected skipped recovery while advisory lock held, got %+v", skippedRep)
+	}
+	releaseHeld(ctx)
+
+	// Subscribe to UserEvents to verify empty streaming deletion publishes realtime ghost purge event.
+	sub, err := bus.Subscribe(ctx, realtime.UserEventsChannel(user.ID))
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	// 5. Run real recovery after advisory lock is released.
+	rep, err := app.RunStartupRecovery(ctx, st, bus, cache, nil, recoveryNow, nil)
+	if err != nil {
+		t.Fatalf("RunStartupRecovery: %v", err)
+	}
+	if rep.SkippedDueToLock {
+		t.Fatal("recovery should not be skipped after advisory lock released")
+	}
+	if rep.DeletedEmptyStreaming != 215 {
+		t.Fatalf("DeletedEmptyStreaming = %d, want 215 (pagination loop must drain >200 rows)", rep.DeletedEmptyStreaming)
+	}
+	if rep.ClearedActiveRuns != 1 {
+		t.Fatalf("ClearedActiveRuns = %d, want 1 (only orphanBot)", rep.ClearedActiveRuns)
+	}
+	if rep.SkippedActiveLockedRuns < 2 {
+		t.Fatalf("SkippedActiveLockedRuns = %d, want >= 2 (lockedMsg + lockedBot)", rep.SkippedActiveLockedRuns)
+	}
+
+	// Fresh (<2m) bot & message must remain untouched.
+	gotFreshBot2, _ := st.GetBotByID(ctx, user.ID, freshBot2.ID)
+	if gotFreshBot2.ActiveRunID == nil || *gotFreshBot2.ActiveRunID != freshRunID2 {
+		t.Fatalf("fresh (<2m) active_run_id must NOT be cleared, got %v", gotFreshBot2.ActiveRunID)
+	}
+	gotFreshMsg, _ := st.GetMessageByID(ctx, user.ID, freshBot.ID, freshMsg.ID)
+	if gotFreshMsg.Status != protocol.MessageStatusStreaming {
+		t.Fatalf("fresh (<2m) streaming message must NOT be touched, got %s", gotFreshMsg.Status)
+	}
+
+	// Live-locked sibling bot & message must remain untouched.
+	gotLockedBot, _ := st.GetBotByID(ctx, user.ID, lockedBot.ID)
+	if gotLockedBot.ActiveRunID == nil || *gotLockedBot.ActiveRunID != lockedRunID {
+		t.Fatalf("live-locked sibling active_run_id must NOT be cleared, got %v", gotLockedBot.ActiveRunID)
+	}
+	gotLockedMsg, _ := st.GetMessageByID(ctx, user.ID, lockedBot.ID, lockedMsg.ID)
+	if gotLockedMsg.Status != protocol.MessageStatusStreaming {
+		t.Fatalf("live-locked sibling streaming message must NOT be touched, got %s", gotLockedMsg.Status)
+	}
+
+	// Orphan bot must be cleared and ghost deletion must have emitted a realtime UserEventMessageCreated.
+	gotOrphanBot, _ := st.GetBotByID(ctx, user.ID, orphanBot.ID)
+	if gotOrphanBot.ActiveRunID != nil {
+		t.Fatalf("orphan bot active_run_id must be cleared, got %v", *gotOrphanBot.ActiveRunID)
+	}
+	if _, err := st.GetMessageByID(ctx, user.ID, orphanBot.ID, firstGhostID); err == nil {
+		t.Fatal("expected ghost streaming message to be deleted")
+	}
+
+	gotGhostRealtime := false
+	deadline := time.After(500 * time.Millisecond)
+drainGhost:
+	for {
+		select {
+		case raw := <-sub.Messages():
+			var env protocol.UserEventEnvelope
+			if json.Unmarshal(raw, &env) == nil && env.Event == protocol.UserEventMessageCreated && env.ChangeSeq > 0 {
+				b, _ := json.Marshal(env.Data)
+				var d protocol.MessageCreatedEventData
+				if json.Unmarshal(b, &d) == nil && d.BotID == orphanBot.ID && d.Message.Status == protocol.MessageStatusFailed && d.Message.Content == "" {
+					gotGhostRealtime = true
+					break drainGhost
+				}
+			}
+		case <-deadline:
+			break drainGhost
+		}
+	}
+	if !gotGhostRealtime {
+		t.Fatal("expected realtime UserEventMessageCreated ghost-purge notification when empty streaming message is deleted")
 	}
 }

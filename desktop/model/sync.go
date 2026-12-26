@@ -138,6 +138,7 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 	s.deletedBots = make(map[string]bool)
 	s.deletedSections = make(map[string]bool)
 	s.cachedBots = append([]protocol.BotDTO(nil), sortedBots...)
+	s.botsCacheSynced = true
 	s.cachedBotSections = append([]protocol.BotSectionDTO(nil), sortedSections...)
 	s.cachedSelectedBotID = selectedID
 	s.cachedOfflineMode = false

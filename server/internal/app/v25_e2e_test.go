@@ -204,7 +204,7 @@ waitDone:
 		Status:  protocol.MessageStatusStreaming,
 		Content: "",
 	})
-	rep, err := application.RunStartupRecovery(ctx)
+	rep, err := application.RunStartupRecoveryAt(ctx, time.Now().UTC().Add(3*time.Minute))
 	if err != nil {
 		t.Fatalf("RunStartupRecovery: %v", err)
 	}

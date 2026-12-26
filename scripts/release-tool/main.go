@@ -15,9 +15,34 @@ const defaultReleaseTargets = "darwin-arm64,darwin-amd64,windows-amd64,windows-a
 
 func main() {
 	if err := runCLI(os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "[release-tool] error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[release-tool] error: %s\n", qiniuQuerySecretRe.ReplaceAllString(err.Error(), "$1=***"))
 		os.Exit(1)
 	}
+}
+
+func resolveQiniuCredentials() (ak, sk string) {
+	ak = strings.TrimSpace(os.Getenv("QINIU_ACCESS_KEY"))
+	if ak == "" {
+		ak = strings.TrimSpace(os.Getenv("QINIU_AK"))
+	}
+	sk = strings.TrimSpace(os.Getenv("QINIU_SECRET_KEY"))
+	if sk == "" {
+		sk = strings.TrimSpace(os.Getenv("QINIU_SK"))
+	}
+	return ak, sk
+}
+
+func checkGitWorktreeClean(repoRoot string) error {
+	cmd := exec.Command("git", "status", "--porcelain")
+	cmd.Dir = repoRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("check git worktree cleanliness: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if strings.TrimSpace(string(out)) != "" {
+		return fmt.Errorf("git worktree has uncommitted changes; commit/stash before publishing or pass --allow-dirty")
+	}
+	return nil
 }
 
 func runCLI(args []string) error {
@@ -28,10 +53,12 @@ func runCLI(args []string) error {
 	targetsFlag := fs.String("targets", defaultReleaseTargets, "Comma-separated target platforms")
 	signIdentityFlag := fs.String("sign-identity", "-", "macOS codesign identity (default '-' ad-hoc; Developer ID requires APPLE_NOTARY_PROFILE)")
 	downloadPageFlag := fs.String("download-page-url", "", "Optional HTTPS fallback download page URL")
+	keyPrefixFlag := fs.String("key-prefix", defaultQiniuKeyPrefix, "Qiniu Kodo object key prefix (default 'fairy/releases')")
 	outDirFlag := fs.String("out-dir", "", "Output directory (defaults to dist/v<version>)")
 	repoRootFlag := fs.String("repo-root", "", "Repository root (defaults to git root or parent of scripts/release-tool)")
 	dryRunFlag := fs.Bool("dry-run", false, "Build, sign, and self-verify locally without uploading to Qiniu")
 	skipBuildFlag := fs.Bool("skip-build", false, "Dry-run fast mode: skip compiling binaries and verify packaging/signing pipeline")
+	allowDirtyFlag := fs.Bool("allow-dirty", false, "Allow non-dry-run publish from a dirty git worktree")
 	rollbackFlag := fs.Bool("rollback", false, "Rollback channel pointers to --to-version from archived v<ver>/manifests/")
 	toVersionFlag := fs.String("to-version", "", "Target version for --rollback")
 
@@ -49,11 +76,13 @@ func runCLI(args []string) error {
 		repoRoot = detectRepoRoot()
 	}
 
+	ak, sk := resolveQiniuCredentials()
 	qCfg := QiniuConfig{
-		AccessKey:  strings.TrimSpace(os.Getenv("QINIU_AK")),
-		SecretKey:  strings.TrimSpace(os.Getenv("QINIU_SK")),
+		AccessKey:  ak,
+		SecretKey:  sk,
 		Bucket:     strings.TrimSpace(os.Getenv("QINIU_BUCKET")),
 		CDNDomain:  strings.TrimSpace(os.Getenv("QINIU_CDN_DOMAIN")),
+		KeyPrefix:  strings.TrimSpace(*keyPrefixFlag),
 		UploadHost: strings.TrimSpace(os.Getenv("QINIU_UPLOAD_HOST")),
 	}
 
@@ -89,6 +118,13 @@ func runCLI(args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		return RollbackChannel(ctx, qCfg, channel, targetVer, keys)
+	}
+
+	// Enforce clean git worktree for real publishes unless --allow-dirty is explicitly set.
+	if !*dryRunFlag && !*allowDirtyFlag {
+		if err := checkGitWorktreeClean(repoRoot); err != nil {
+			return err
+		}
 	}
 
 	// Validate Apple notarization policy fail-closed BEFORE building anything.
@@ -127,8 +163,9 @@ func runCLI(args []string) error {
 		}
 	}
 
-	// Resolve public HTTPS base URL.
+	// Resolve public HTTPS base URL including the Qiniu object key prefix (default fairy/releases).
 	baseURL := ""
+	keyPrefix := qCfg.normalizedPrefix()
 	if qCfg.CDNDomain != "" {
 		if strings.Contains(qCfg.CDNDomain, "://") {
 			return fmt.Errorf("QINIU_CDN_DOMAIN must not include https:// scheme")
@@ -138,6 +175,9 @@ func runCLI(args []string) error {
 		baseURL = "https://dl.dry-run.invalid"
 	} else {
 		return fmt.Errorf("QINIU_CDN_DOMAIN is required when publishing")
+	}
+	if keyPrefix != "" {
+		baseURL += "/" + keyPrefix
 	}
 
 	if !*dryRunFlag {
@@ -208,7 +248,7 @@ func runCLI(args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
-	if err := PublishToQiniu(ctx, qCfg, version, channel, updatedArts, latestJSON, latestSig, sumsTxt, sumsSig); err != nil {
+	if err := PublishToQiniu(ctx, qCfg, version, channel, updatedArts, latestJSON, latestSig, sumsTxt, sumsSig, keys.Public); err != nil {
 		return err
 	}
 

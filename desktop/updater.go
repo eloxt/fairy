@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -44,6 +46,7 @@ const (
 	msgUpdateChecking          = "正在检查更新…"
 	msgUpdateVerifyFailed      = "安装包校验未通过，请稍后重试"
 	msgUpdateCheckFailed       = "暂时无法获取更新信息，请稍后重试"
+	msgUpdateDownloadFailed    = "下载更新失败，请检查网络后重试"
 	msgUpdateSyncDefer         = "更新信息正在同步，请稍后重试"
 	msgUpdateReadyToRelaunch   = "新版本已准备就绪，重启后生效"
 	msgUpdateFallbackReadOnly  = "当前目录暂无法自动替换应用，已为你打开安装包所在文件夹，请手动拖入覆盖后重启"
@@ -87,6 +90,7 @@ const (
 	UpdateStatusVerifyFailed         UpdateStatus = "verify_failed"
 	UpdateStatusFallbackFolderOpened UpdateStatus = "fallback_folder_opened"
 	UpdateStatusCheckFailed          UpdateStatus = "check_failed"
+	UpdateStatusError                UpdateStatus = "error"
 )
 
 // UpdateSnapshot is an immutable reactive snapshot rendered by Settings & Sidebar.
@@ -159,29 +163,32 @@ type UpdateConfigProvider func() (baseURL, channel, pubKey string, configured bo
 type UpdateManager struct {
 	State *ui.Signal[UpdateSnapshot]
 
-	mu               sync.Mutex
-	app              *model.AppState
-	httpClient       *http.Client
-	engine           mygoUpdaterEngine
-	configFn         UpdateConfigProvider
-	allowHTTPInDevFn func() bool
-	currentVerFn     func() string
-	targetPlatform   string
-	cacheDir         string
-	relaunchFn       func()
-	revealItemFn     func(path string) error
-	dispatchFn       func(fn func())
-	rearview         *rearview.Ledger
+	mu                 sync.Mutex
+	app                *model.AppState
+	httpClient         *http.Client // optional test override; always wrapped by clientWithRedirectPolicy
+	metaHTTPClient     *http.Client
+	downloadHTTPClient *http.Client
+	engine             mygoUpdaterEngine
+	configFn           UpdateConfigProvider
+	allowHTTPInDevFn   func() bool
+	currentVerFn       func() string
+	targetPlatform     string
+	cacheDir           string
+	relaunchFn         func()
+	revealItemFn       func(path string) error
+	dispatchFn         func(fn func())
+	rearview           *rearview.Ledger
 
 	initialDelay time.Duration
 	interval     time.Duration
 
-	pendingManifest *LatestManifest
-	pendingPlatform *LatestPlatformEntry
-	pendingMyGo     pendingMyGoUpdate
-	fallbackOnly    bool
-	checking        bool
-	downloading     bool
+	pendingManifest  *LatestManifest
+	pendingPlatform  *LatestPlatformEntry
+	pendingMyGo      pendingMyGoUpdate
+	pendingMandatory bool
+	fallbackOnly     bool
+	checking         bool
+	downloading      bool
 
 	started atomic.Bool
 	stopped atomic.Bool
@@ -210,21 +217,68 @@ func NewUpdateManager(app *model.AppState, rv *rearview.Ledger) *UpdateManager {
 			Status:     UpdateStatusIdle,
 			Configured: configured,
 		}, nil),
-		app:              app,
-		httpClient:       &http.Client{Timeout: 45 * time.Second},
-		engine:           realMyGoUpdaterEngine{},
-		configFn:         buildinfo.UpdateConfig,
-		allowHTTPInDevFn: buildinfo.AllowInsecureDevUpdateURL,
-		currentVerFn:     buildinfo.RawVersion,
-		targetPlatform:   runtime.GOOS + "-" + runtime.GOARCH,
-		cacheDir:         cacheDir,
-		relaunchFn:       func() { mygo.App.Relaunch() },
-		revealItemFn:     defaultRevealLocalPath,
-		dispatchFn:       dispatch,
-		rearview:         rv,
-		initialDelay:     updateCheckInitialDelay,
-		interval:         updateCheckInterval,
+		app:                app,
+		metaHTTPClient:     clientWithRedirectPolicy(&http.Client{Timeout: 30 * time.Second}, false),
+		downloadHTTPClient: clientWithRedirectPolicy(newDownloadHTTPClient(), false),
+		engine:             realMyGoUpdaterEngine{},
+		configFn:           buildinfo.UpdateConfig,
+		allowHTTPInDevFn:   buildinfo.AllowInsecureDevUpdateURL,
+		currentVerFn:       buildinfo.RawVersion,
+		targetPlatform:     runtime.GOOS + "-" + runtime.GOARCH,
+		cacheDir:           cacheDir,
+		relaunchFn:         func() { mygo.App.Relaunch() },
+		revealItemFn:       defaultRevealLocalPath,
+		dispatchFn:         dispatch,
+		rearview:           rv,
+		initialDelay:       updateCheckInitialDelay,
+		interval:           updateCheckInterval,
 	}
+}
+
+func newDownloadHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return &http.Client{
+		Timeout: 0, // Overall deadline enforced by caller context (e.g. 15m).
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          10,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		},
+	}
+}
+
+func (m *UpdateManager) metaClient(allowHTTP bool) *http.Client {
+	m.mu.Lock()
+	base := m.httpClient
+	if base == nil {
+		base = m.metaHTTPClient
+	}
+	m.mu.Unlock()
+	if base == nil {
+		base = &http.Client{Timeout: 30 * time.Second}
+	}
+	return clientWithRedirectPolicy(base, allowHTTP)
+}
+
+func (m *UpdateManager) downloadClient(allowHTTP bool) *http.Client {
+	m.mu.Lock()
+	base := m.httpClient
+	if base == nil {
+		base = m.downloadHTTPClient
+	}
+	m.mu.Unlock()
+	if base == nil {
+		base = newDownloadHTTPClient()
+	}
+	return clientWithRedirectPolicy(base, allowHTTP)
 }
 
 func (m *UpdateManager) SetRearview(rv *rearview.Ledger) {
@@ -428,7 +482,6 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 		return nil
 	}
 	m.checking = true
-	client := m.httpClient
 	eng := m.engine
 	target := m.targetPlatform
 	m.mu.Unlock()
@@ -439,6 +492,8 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 	}()
 
 	allowHTTP := m.allowHTTPInDev()
+	metaClient := m.metaClient(allowHTTP)
+	dlClient := m.downloadClient(allowHTTP)
 	if err := validateUpdateURL(baseURL, allowHTTP); err != nil {
 		if manual {
 			m.setState(UpdateSnapshot{
@@ -465,11 +520,11 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 	latestURL := channelBase + "/latest.json"
 	sigURL := channelBase + "/latest.json.sig"
 
-	rawJSON, err := fetchBoundedBytes(ctx, client, latestURL, latestManifestMaxBytes)
+	rawJSON, err := fetchBoundedBytes(ctx, metaClient, latestURL, latestManifestMaxBytes, allowHTTP)
 	if err != nil {
 		return m.failCheck(manual, err)
 	}
-	rawSig, err := fetchBoundedBytes(ctx, client, sigURL, latestSigMaxBytes)
+	rawSig, err := fetchBoundedBytes(ctx, metaClient, sigURL, latestSigMaxBytes, allowHTTP)
 	if err != nil {
 		return m.failCheck(manual, err)
 	}
@@ -506,6 +561,7 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 		m.pendingManifest = nil
 		m.pendingPlatform = nil
 		m.pendingMyGo = nil
+		m.pendingMandatory = false
 		m.fallbackOnly = false
 		m.mu.Unlock()
 		m.recordRearview(rearview.OutcomeOK)
@@ -538,9 +594,10 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 	fallbackOnly := true
 	if eng != nil && eng.Enabled() {
 		src := &httpUpdateSource{
-			manifestURL: plat.MyGoManifestURL,
-			client:      client,
-			allowHTTP:   allowHTTP,
+			manifestURL:    plat.MyGoManifestURL,
+			metaClient:     metaClient,
+			downloadClient: dlClient,
+			allowHTTP:      allowHTTP,
 		}
 		eng.SetSource(src)
 		up, uErr := eng.Check(ctx)
@@ -581,6 +638,7 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 	m.pendingManifest = &cpManifest
 	m.pendingPlatform = &cpPlat
 	m.pendingMyGo = pendingUp
+	m.pendingMandatory = mandatory
 	m.fallbackOnly = fallbackOnly
 	m.mu.Unlock()
 
@@ -641,7 +699,7 @@ func (m *UpdateManager) InstallPendingSync(ctx context.Context) error {
 	}
 
 	m.mu.Lock()
-	if m.downloading || m.pendingManifest == nil || m.pendingPlatform == nil {
+	if m.checking || m.downloading || m.pendingManifest == nil || m.pendingPlatform == nil {
 		m.mu.Unlock()
 		return nil
 	}
@@ -649,8 +707,8 @@ func (m *UpdateManager) InstallPendingSync(ctx context.Context) error {
 	manifest := *m.pendingManifest
 	plat := *m.pendingPlatform
 	pendingUp := m.pendingMyGo
+	mandatory := m.pendingMandatory
 	fallbackOnly := m.fallbackOnly
-	client := m.httpClient
 	target := m.targetPlatform
 	cacheDir := m.cacheDir
 	revealFn := m.revealItemFn
@@ -661,8 +719,9 @@ func (m *UpdateManager) InstallPendingSync(ctx context.Context) error {
 		m.mu.Unlock()
 	}()
 
+	allowHTTP := m.allowHTTPInDev()
+	dlClient := m.downloadClient(allowHTTP)
 	latestVer := normalizeSemVer(manifest.Version)
-	mandatory := m.State.Peek().Mandatory
 	releasedAt := formatReleaseDate(manifest.ReleasedAt)
 	notes := append([]string(nil), manifest.ReleaseNotes...)
 
@@ -722,12 +781,12 @@ func (m *UpdateManager) InstallPendingSync(ctx context.Context) error {
 		}
 		// If installation failed due to unwritable directory and fallback installer exists, degrade gracefully.
 		if isPermissionError(err) && strings.TrimSpace(plat.InstallerURL) != "" && strings.TrimSpace(plat.InstallerSHA256) != "" && strings.TrimSpace(plat.InstallerSig) != "" {
-			return m.runInstallerFallback(ctx, client, pubKey, target, latestVer, releasedAt, notes, mandatory, plat, cacheDir, revealFn, updateProgress)
+			return m.runInstallerFallback(ctx, dlClient, pubKey, target, latestVer, releasedAt, notes, mandatory, plat, cacheDir, revealFn, updateProgress)
 		}
 		m.recordRearview(rearview.OutcomeError)
 		m.setState(UpdateSnapshot{
-			Status:           UpdateStatusVerifyFailed,
-			Message:          msgUpdateVerifyFailed,
+			Status:           UpdateStatusError,
+			Message:          msgUpdateDownloadFailed,
 			AvailableVersion: latestVer,
 			ReleasedAt:       releasedAt,
 			ReleaseNotes:     notes,
@@ -738,7 +797,7 @@ func (m *UpdateManager) InstallPendingSync(ctx context.Context) error {
 		return err
 	}
 
-	return m.runInstallerFallback(ctx, client, pubKey, target, latestVer, releasedAt, notes, mandatory, plat, cacheDir, revealFn, updateProgress)
+	return m.runInstallerFallback(ctx, dlClient, pubKey, target, latestVer, releasedAt, notes, mandatory, plat, cacheDir, revealFn, updateProgress)
 }
 
 func (m *UpdateManager) runInstallerFallback(
@@ -752,8 +811,21 @@ func (m *UpdateManager) runInstallerFallback(
 	revealFn func(path string) error,
 	updateProgress func(downloaded, total int64),
 ) error {
-	allowHTTP := m.allowHTTPInDev()
-	if err := validateUpdateURL(plat.InstallerURL, allowHTTP); err != nil {
+	failDownload := func(err error) error {
+		m.recordRearview(rearview.OutcomeError)
+		m.setState(UpdateSnapshot{
+			Status:           UpdateStatusError,
+			Message:          msgUpdateDownloadFailed,
+			AvailableVersion: latestVer,
+			ReleasedAt:       releasedAt,
+			ReleaseNotes:     notes,
+			Mandatory:        mandatory,
+			HasUpdateBadge:   true,
+			Configured:       true,
+		})
+		return err
+	}
+	failVerify := func(err error) error {
 		m.recordRearview(rearview.OutcomeError)
 		m.setState(UpdateSnapshot{
 			Status:           UpdateStatusVerifyFailed,
@@ -768,18 +840,27 @@ func (m *UpdateManager) runInstallerFallback(
 		return err
 	}
 
+	allowHTTP := m.allowHTTPInDev()
+	if err := validateUpdateURL(plat.InstallerURL, allowHTTP); err != nil {
+		return failVerify(err)
+	}
+	if client == nil {
+		client = newDownloadHTTPClient()
+	}
+	client = clientWithRedirectPolicy(client, allowHTTP)
+
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		return err
+		return failDownload(err)
 	}
 
 	parsedURL, _ := url.Parse(plat.InstallerURL)
 	baseName := filepath.Base(parsedURL.Path)
-	if baseName == "" || baseName == "." || baseName == "/" {
+	if baseName == "" || baseName == "." || baseName == ".." || baseName == "/" {
 		baseName = fmt.Sprintf("Fairy-%s-%s.bin", latestVer, target)
 	}
 	tmpFile, err := os.CreateTemp(cacheDir, ".fairy-dl-*")
 	if err != nil {
-		return err
+		return failDownload(err)
 	}
 	tmpPath := tmpFile.Name()
 	cleanupTmp := true
@@ -792,39 +873,17 @@ func (m *UpdateManager) runInstallerFallback(
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, plat.InstallerURL, nil)
 	if err != nil {
 		_ = tmpFile.Close()
-		return err
+		return failDownload(err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		_ = tmpFile.Close()
-		m.recordRearview(rearview.OutcomeError)
-		m.setState(UpdateSnapshot{
-			Status:           UpdateStatusCheckFailed,
-			Message:          msgUpdateCheckFailed,
-			AvailableVersion: latestVer,
-			ReleasedAt:       releasedAt,
-			ReleaseNotes:     notes,
-			Mandatory:        mandatory,
-			HasUpdateBadge:   true,
-			Configured:       true,
-		})
-		return err
+		return failDownload(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_ = tmpFile.Close()
-		m.recordRearview(rearview.OutcomeError)
-		m.setState(UpdateSnapshot{
-			Status:           UpdateStatusCheckFailed,
-			Message:          msgUpdateCheckFailed,
-			AvailableVersion: latestVer,
-			ReleasedAt:       releasedAt,
-			ReleaseNotes:     notes,
-			Mandatory:        mandatory,
-			HasUpdateBadge:   true,
-			Configured:       true,
-		})
-		return fmt.Errorf("installer download status %d", resp.StatusCode)
+		return failDownload(fmt.Errorf("installer download status %d", resp.StatusCode))
 	}
 
 	maxSize := int64(installerMaxBytes)
@@ -846,22 +905,11 @@ func (m *UpdateManager) runInstallerFallback(
 			downloaded += int64(n)
 			if downloaded > maxSize {
 				_ = tmpFile.Close()
-				m.recordRearview(rearview.OutcomeError)
-				m.setState(UpdateSnapshot{
-					Status:           UpdateStatusVerifyFailed,
-					Message:          msgUpdateVerifyFailed,
-					AvailableVersion: latestVer,
-					ReleasedAt:       releasedAt,
-					ReleaseNotes:     notes,
-					Mandatory:        mandatory,
-					HasUpdateBadge:   true,
-					Configured:       true,
-				})
-				return errors.New("installer exceeds expected size")
+				return failVerify(errors.New("installer exceeds expected size"))
 			}
 			if _, wErr := tmpFile.Write(buf[:n]); wErr != nil {
 				_ = tmpFile.Close()
-				return wErr
+				return failDownload(wErr)
 			}
 			_, _ = h.Write(buf[:n])
 			updateProgress(downloaded, expectedTotal)
@@ -871,11 +919,11 @@ func (m *UpdateManager) runInstallerFallback(
 		}
 		if rErr != nil {
 			_ = tmpFile.Close()
-			return rErr
+			return failDownload(rErr)
 		}
 	}
 	if err := tmpFile.Close(); err != nil {
-		return err
+		return failDownload(err)
 	}
 
 	m.setState(UpdateSnapshot{
@@ -892,52 +940,19 @@ func (m *UpdateManager) runInstallerFallback(
 
 	actualSHA := hex.EncodeToString(h.Sum(nil))
 	if plat.InstallerSize > 0 && downloaded != plat.InstallerSize {
-		m.recordRearview(rearview.OutcomeError)
-		m.setState(UpdateSnapshot{
-			Status:           UpdateStatusVerifyFailed,
-			Message:          msgUpdateVerifyFailed,
-			AvailableVersion: latestVer,
-			ReleasedAt:       releasedAt,
-			ReleaseNotes:     notes,
-			Mandatory:        mandatory,
-			HasUpdateBadge:   true,
-			Configured:       true,
-		})
-		return errors.New("installer size mismatch")
+		return failVerify(errors.New("installer size mismatch"))
 	}
 	if !strings.EqualFold(actualSHA, strings.TrimSpace(plat.InstallerSHA256)) {
-		m.recordRearview(rearview.OutcomeError)
-		m.setState(UpdateSnapshot{
-			Status:           UpdateStatusVerifyFailed,
-			Message:          msgUpdateVerifyFailed,
-			AvailableVersion: latestVer,
-			ReleasedAt:       releasedAt,
-			ReleaseNotes:     notes,
-			Mandatory:        mandatory,
-			HasUpdateBadge:   true,
-			Configured:       true,
-		})
-		return errors.New("installer sha256 mismatch")
+		return failVerify(errors.New("installer sha256 mismatch"))
 	}
 	if err := VerifyInstallerSignature(pubKey, target, latestVer, actualSHA, plat.InstallerSig); err != nil {
-		m.recordRearview(rearview.OutcomeError)
-		m.setState(UpdateSnapshot{
-			Status:           UpdateStatusVerifyFailed,
-			Message:          msgUpdateVerifyFailed,
-			AvailableVersion: latestVer,
-			ReleasedAt:       releasedAt,
-			ReleaseNotes:     notes,
-			Mandatory:        mandatory,
-			HasUpdateBadge:   true,
-			Configured:       true,
-		})
-		return err
+		return failVerify(err)
 	}
 
 	destPath := filepath.Join(cacheDir, baseName)
 	_ = os.Remove(destPath)
 	if err := os.Rename(tmpPath, destPath); err != nil {
-		return err
+		return failDownload(err)
 	}
 	cleanupTmp = false
 
@@ -1094,8 +1109,11 @@ func ParseAndVerifyLatestManifest(pubKeyB64, expectedChannel, target string, raw
 	if strings.TrimSpace(m.Channel) != strings.TrimSpace(expectedChannel) {
 		return LatestManifest{}, LatestPlatformEntry{}, fmt.Errorf("channel mismatch: got %q want %q", m.Channel, expectedChannel)
 	}
-	if normalizeSemVer(m.Version) == "" {
-		return LatestManifest{}, LatestPlatformEntry{}, errors.New("missing version in latest manifest")
+	if !isStrictSemVer(strings.TrimSpace(m.Version)) {
+		return LatestManifest{}, LatestPlatformEntry{}, fmt.Errorf("invalid version %q in latest manifest", m.Version)
+	}
+	if minSup := strings.TrimSpace(m.MinSupportedVersion); minSup != "" && !isStrictSemVer(minSup) {
+		return LatestManifest{}, LatestPlatformEntry{}, fmt.Errorf("invalid min_supported_version %q in latest manifest", m.MinSupportedVersion)
 	}
 	if dp := strings.TrimSpace(m.DownloadPageURL); dp != "" {
 		if err := validateUpdateURL(dp, allowHTTPInDev); err != nil {
@@ -1117,8 +1135,18 @@ func ParseAndVerifyLatestManifest(pubKeyB64, expectedChannel, target string, raw
 	return m, plat, nil
 }
 
+var strictSemVerRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+
+func isStrictSemVer(v string) bool {
+	return strictSemVerRe.MatchString(v)
+}
+
 func decodeEd25519PublicKey(b64 string) (ed25519.PublicKey, error) {
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	trimmed := strings.TrimSpace(b64)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return nil, errors.New("invalid ed25519 public key")
+	}
+	raw, err := base64.StdEncoding.DecodeString(trimmed)
 	if err != nil || len(raw) != ed25519.PublicKeySize {
 		return nil, errors.New("invalid ed25519 public key")
 	}
@@ -1126,11 +1154,59 @@ func decodeEd25519PublicKey(b64 string) (ed25519.PublicKey, error) {
 }
 
 func decodeEd25519Signature(b64 string) ([]byte, error) {
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	trimmed := strings.TrimSpace(b64)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return nil, errors.New("invalid ed25519 signature length")
+	}
+	raw, err := base64.StdEncoding.DecodeString(trimmed)
 	if err != nil || len(raw) != ed25519.SignatureSize {
 		return nil, errors.New("invalid ed25519 signature length")
 	}
 	return raw, nil
+}
+
+func sameURLOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+// clientWithRedirectPolicy shallow-copies base and enforces strict per-hop URL scheme validation
+// (blocking HTTPS -> HTTP downgrade in release mode), max 10 redirects, and cross-origin header scrubbing.
+func clientWithRedirectPolicy(base *http.Client, allowHTTP bool) *http.Client {
+	var cp http.Client
+	if base != nil {
+		cp = *base
+	} else {
+		cp = http.Client{Timeout: 30 * time.Second}
+	}
+	prevCheck := baseCheckRedirect(base)
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if err := validateUpdateURL(req.URL.String(), allowHTTP); err != nil {
+			return fmt.Errorf("redirect blocked: %w", err)
+		}
+		if len(via) > 0 && !sameURLOrigin(via[len(via)-1].URL, req.URL) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("Proxy-Authorization")
+		}
+		if prevCheck != nil {
+			return prevCheck(req, via)
+		}
+		return nil
+	}
+	return &cp
+}
+
+func baseCheckRedirect(base *http.Client) func(*http.Request, []*http.Request) error {
+	if base == nil {
+		return nil
+	}
+	return base.CheckRedirect
 }
 
 func validateUpdateURL(raw string, allowHTTPInDev bool) error {
@@ -1152,10 +1228,11 @@ func validateUpdateURL(raw string, allowHTTPInDev bool) error {
 	return fmt.Errorf("disallowed url scheme %q", u.Scheme)
 }
 
-func fetchBoundedBytes(ctx context.Context, client *http.Client, targetURL string, limit int64) ([]byte, error) {
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+func fetchBoundedBytes(ctx context.Context, client *http.Client, targetURL string, limit int64, allowHTTP bool) ([]byte, error) {
+	if err := validateUpdateURL(targetURL, allowHTTP); err != nil {
+		return nil, err
 	}
+	client = clientWithRedirectPolicy(client, allowHTTP)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
@@ -1179,30 +1256,40 @@ func fetchBoundedBytes(ctx context.Context, client *http.Client, targetURL strin
 }
 
 type httpUpdateSource struct {
-	manifestURL string
-	client      *http.Client
-	allowHTTP   bool
+	manifestURL    string
+	client         *http.Client // optional legacy/test single client
+	metaClient     *http.Client
+	downloadClient *http.Client
+	allowHTTP      bool
 }
 
 func (s *httpUpdateSource) Manifest(ctx context.Context, _ bool) (io.ReadCloser, error) {
 	if err := validateUpdateURL(s.manifestURL, s.allowHTTP); err != nil {
 		return nil, err
 	}
-	return s.openURL(ctx, s.manifestURL)
+	c := s.metaClient
+	if c == nil {
+		c = s.client
+	}
+	return s.openURL(ctx, c, s.manifestURL)
 }
 
 func (s *httpUpdateSource) Open(ctx context.Context, rawURL string) (io.ReadCloser, error) {
 	if err := validateUpdateURL(rawURL, s.allowHTTP); err != nil {
 		return nil, err
 	}
-	return s.openURL(ctx, rawURL)
+	c := s.downloadClient
+	if c == nil {
+		c = s.client
+	}
+	if c == nil {
+		c = newDownloadHTTPClient()
+	}
+	return s.openURL(ctx, c, rawURL)
 }
 
-func (s *httpUpdateSource) openURL(ctx context.Context, rawURL string) (io.ReadCloser, error) {
-	client := s.client
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Minute}
-	}
+func (s *httpUpdateSource) openURL(ctx context.Context, baseClient *http.Client, rawURL string) (io.ReadCloser, error) {
+	client := clientWithRedirectPolicy(baseClient, s.allowHTTP)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err

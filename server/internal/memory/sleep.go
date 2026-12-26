@@ -159,13 +159,14 @@ func isValidHHMM(s string) bool {
 //   - Layer 3:  Bounded [0.75, 0.95) boundary cluster LLM synthesis with strict anti-hallucination,
 //               blocklist re-check, optimistic concurrency checks, and batch_id atomic undo.
 type SleepConsolidator struct {
-	store         store.Store
-	bus           realtime.RealtimeBus
-	router        *llm.Router
-	usageSvc      *usage.Service
-	logger        *slog.Logger
-	nowFn         func() time.Time
-	manualStartMu sync.Mutex
+	store           store.Store
+	bus             realtime.RealtimeBus
+	router          *llm.Router
+	usageSvc        *usage.Service
+	logger          *slog.Logger
+	nowFn           func() time.Time
+	manualLocksMu   sync.Mutex
+	manualUserLocks map[string]*sync.Mutex
 }
 
 func NewSleepConsolidator(st store.Store, bus realtime.RealtimeBus, router *llm.Router, usageSvc *usage.Service, logger *slog.Logger) *SleepConsolidator {
@@ -173,13 +174,29 @@ func NewSleepConsolidator(st store.Store, bus realtime.RealtimeBus, router *llm.
 		logger = slog.Default()
 	}
 	return &SleepConsolidator{
-		store:    st,
-		bus:      bus,
-		router:   router,
-		usageSvc: usageSvc,
-		logger:   logger,
-		nowFn:    time.Now,
+		store:           st,
+		bus:             bus,
+		router:          router,
+		usageSvc:        usageSvc,
+		logger:          logger,
+		nowFn:           time.Now,
+		manualUserLocks: make(map[string]*sync.Mutex),
 	}
+}
+
+func (c *SleepConsolidator) lockManualUser(userID string) func() {
+	c.manualLocksMu.Lock()
+	if c.manualUserLocks == nil {
+		c.manualUserLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := c.manualUserLocks[userID]
+	if !ok {
+		mu = &sync.Mutex{}
+		c.manualUserLocks[userID] = mu
+	}
+	c.manualLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (c *SleepConsolidator) SetNowFunc(fn func() time.Time) {
@@ -242,44 +259,48 @@ func (c *SleepConsolidator) RunForUser(ctx context.Context, userID string, trigg
 		started bool
 	)
 	if trigger == store.MemorySleepTriggerManual {
-		// Serialize manual cooldown check and running-state claim under one mutex critical section
-		// so concurrent manual triggers or slight backward clock skew can never bypass cooldown.
-		c.manualStartMu.Lock()
-		if recentRuns, rErr := c.store.ListMemorySleepRuns(ctx, userID, 10); rErr == nil {
-			// Check for any in-progress run (scheduled or manual) first so overlapping runs always return 409.
-			for _, rr := range recentRuns {
-				if rr.Status == store.MemorySleepStatusRunning {
-					c.manualStartMu.Unlock()
-					return store.MemorySleepRun{}, httpx.NewError(http.StatusConflict, protocol.ErrConflict, "memory sleep consolidation is already running for this user")
-				}
+		// Serialize manual cooldown check and running-state claim per user so concurrent
+		// manual triggers for the same user can never bypass cooldown, while different users
+		// never block each other. Fail closed if listing recent runs fails.
+		unlockManual := c.lockManualUser(userID)
+		recentRuns, rErr := c.store.ListMemorySleepRuns(ctx, userID, 10)
+		if rErr != nil {
+			unlockManual()
+			return store.MemorySleepRun{}, rErr
+		}
+		// Check for any in-progress run (scheduled or manual) first so overlapping runs always return 409.
+		for _, rr := range recentRuns {
+			if rr.Status == store.MemorySleepStatusRunning {
+				unlockManual()
+				return store.MemorySleepRun{}, httpx.NewError(http.StatusConflict, protocol.ErrConflict, "memory sleep consolidation is already running for this user")
 			}
-			for _, rr := range recentRuns {
-				if rr.Trigger != store.MemorySleepTriggerManual {
-					continue
-				}
-				refAt := rr.StartedAt
-				if rr.FinishedAt != nil && !rr.FinishedAt.IsZero() {
-					refAt = *rr.FinishedAt
-				}
-				elapsed := now.Sub(refAt)
-				if elapsed < sleepManualCooldown {
-					remSecs := int(math.Ceil((sleepManualCooldown - elapsed).Seconds()))
-					if elapsed < 0 || remSecs > int(sleepManualCooldown.Seconds()) {
-						remSecs = int(sleepManualCooldown.Seconds())
-					}
-					if remSecs < 1 {
-						remSecs = 1
-					}
-					c.manualStartMu.Unlock()
-					return store.MemorySleepRun{}, httpx.NewErrorWithDetails(
-						http.StatusTooManyRequests,
-						protocol.ErrRateLimited,
-						fmt.Sprintf("手动整理冷却中，请 %d 秒后再试", remSecs),
-						map[string]any{"retry_after_seconds": remSecs},
-					)
-				}
-				break
+		}
+		for _, rr := range recentRuns {
+			if rr.Trigger != store.MemorySleepTriggerManual {
+				continue
 			}
+			refAt := rr.StartedAt
+			if rr.FinishedAt != nil && !rr.FinishedAt.IsZero() {
+				refAt = *rr.FinishedAt
+			}
+			elapsed := now.Sub(refAt)
+			if elapsed < sleepManualCooldown {
+				remSecs := int(math.Ceil((sleepManualCooldown - elapsed).Seconds()))
+				if elapsed < 0 || remSecs > int(sleepManualCooldown.Seconds()) {
+					remSecs = int(sleepManualCooldown.Seconds())
+				}
+				if remSecs < 1 {
+					remSecs = 1
+				}
+				unlockManual()
+				return store.MemorySleepRun{}, httpx.NewErrorWithDetails(
+					http.StatusTooManyRequests,
+					protocol.ErrRateLimited,
+					fmt.Sprintf("手动整理冷却中，请 %d 秒后再试", remSecs),
+					map[string]any{"retry_after_seconds": remSecs},
+				)
+			}
+			break
 		}
 		runRow, started, err = c.store.TryStartMemorySleepRun(runCtx, store.MemorySleepRun{
 			ID:          uuid.NewString(),
@@ -292,7 +313,7 @@ func (c *SleepConsolidator) RunForUser(ctx context.Context, userID string, trigg
 			HeartbeatAt: now,
 			CreatedAt:   now,
 		})
-		c.manualStartMu.Unlock()
+		unlockManual()
 	} else {
 		runRow, started, err = c.store.TryStartMemorySleepRun(runCtx, store.MemorySleepRun{
 			ID:          uuid.NewString(),

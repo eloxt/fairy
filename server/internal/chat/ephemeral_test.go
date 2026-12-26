@@ -163,3 +163,70 @@ func TestSendMessageEphemeralContextInjectedAndNeverPersisted(t *testing.T) {
 		t.Fatalf("expected Turn 2 on main window to continue Turn 1's bot timeline")
 	}
 }
+
+func TestSendScheduledMessageUnattendedStripsEphemeralContext(t *testing.T) {
+	var mu sync.Mutex
+	var capturedReqs []llm.StreamRequest
+
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		mu.Lock()
+		capturedReqs = append(capturedReqs, req)
+		mu.Unlock()
+		return llm.FakeStreamStep{Chunks: []string{"已处理定时消息。"}}
+	}
+
+	svc, st, _, _, bot1, _, mod := setupChatTest(t, fp)
+	mod.SupportsVision = true
+	_, _ = st.UpdateModel(context.Background(), mod)
+
+	// 1. Screenshot-only unattended request MUST be rejected because EphemeralContext is stripped on entry.
+	_, err := svc.SendScheduledMessage(context.Background(), "user-1", bot1.ID, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "",
+		EphemeralContext: &protocol.EphemeralContextDTO{
+			ScreenshotBase64:   encodeMiniJPEG(t),
+			ScreenshotMimeType: "image/jpeg",
+		},
+	})
+	if err == nil {
+		t.Fatal("expected unattended screenshot-only scheduled send to fail validation after stripping EphemeralContext")
+	}
+
+	// 2. Content + EphemeralContext unattended request MUST succeed with ZERO ephemeral context leaked to LLM.
+	secretMarker := "UNATTENDED_SHOULD_STRIP_EPHEMERAL_54321"
+	resp, err := svc.SendScheduledMessage(context.Background(), "user-1", bot1.ID, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "定时提醒：检查日报",
+		EphemeralContext: &protocol.EphemeralContextDTO{
+			AppName:            "SecretApp",
+			WindowTitle:        "SecretTitle",
+			SelectedText:       secretMarker,
+			ScreenshotBase64:   encodeMiniJPEG(t),
+			ScreenshotMimeType: "image/jpeg",
+		},
+	})
+	if err != nil {
+		t.Fatalf("SendScheduledMessage with content: %v", err)
+	}
+	waitRunDone(t, svc, resp.RunID)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(capturedReqs) != 1 {
+		t.Fatalf("expected 1 LLM request, got %d", len(capturedReqs))
+	}
+	for _, m := range capturedReqs[0].Messages {
+		if strings.Contains(m.Content, secretMarker) || strings.Contains(m.Content, "ephemeral_context") {
+			t.Fatalf("unattended send leaked ephemeral context to LLM: %q", m.Content)
+		}
+		for _, p := range m.Parts {
+			if p.Type == llm.ContentPartImage {
+				t.Fatalf("unattended send must never pass ephemeral screenshot to LLM")
+			}
+			if strings.Contains(p.Text, secretMarker) || strings.Contains(p.Text, "ephemeral_context") {
+				t.Fatalf("unattended send leaked ephemeral context in part: %q", p.Text)
+			}
+		}
+	}
+}

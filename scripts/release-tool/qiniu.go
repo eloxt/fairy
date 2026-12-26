@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
@@ -15,6 +16,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -22,7 +25,11 @@ import (
 const (
 	defaultQiniuUCBaseURL     = "https://uc.qiniuapi.com"
 	defaultQiniuFusionBaseURL = "https://fusion.qiniuapi.com"
+	defaultQiniuKeyPrefix     = "fairy/releases"
+	fusionRefreshMaxBodyBytes = 1 << 20 // 1 MiB
 )
+
+var qiniuQuerySecretRe = regexp.MustCompile(`(?i)\b(ak|sk|token)=([^&\s"']+)`)
 
 // QiniuConfig configures Qiniu Kodo object storage and Fusion CDN refresh.
 type QiniuConfig struct {
@@ -30,6 +37,7 @@ type QiniuConfig struct {
 	SecretKey     string
 	Bucket        string
 	CDNDomain     string // Bare domain without https:// (e.g. dl.fairy.example.com)
+	KeyPrefix     string // Object key prefix; defaults to "fairy/releases"
 	UploadHost    string // Optional explicit override (QINIU_UPLOAD_HOST)
 	UCBaseURL     string // Override for unit tests (defaults to https://uc.qiniuapi.com)
 	FusionBaseURL string // Override for unit tests (defaults to https://fusion.qiniuapi.com)
@@ -40,10 +48,10 @@ type QiniuConfig struct {
 
 func (c QiniuConfig) Validate() error {
 	if strings.TrimSpace(c.AccessKey) == "" {
-		return errors.New("QINIU_AK is required")
+		return errors.New("QINIU_ACCESS_KEY (or QINIU_AK) is required")
 	}
 	if strings.TrimSpace(c.SecretKey) == "" {
-		return errors.New("QINIU_SK is required")
+		return errors.New("QINIU_SECRET_KEY (or QINIU_SK) is required")
 	}
 	if strings.TrimSpace(c.Bucket) == "" {
 		return errors.New("QINIU_BUCKET is required")
@@ -55,6 +63,23 @@ func (c QiniuConfig) Validate() error {
 		return fmt.Errorf("QINIU_CDN_DOMAIN %q must be a bare domain without https://", c.CDNDomain)
 	}
 	return nil
+}
+
+func (c QiniuConfig) normalizedPrefix() string {
+	p := strings.Trim(strings.TrimSpace(c.KeyPrefix), "/")
+	if p == "" {
+		return defaultQiniuKeyPrefix
+	}
+	return p
+}
+
+func (c QiniuConfig) objectKey(rel string) string {
+	rel = strings.TrimLeft(strings.TrimSpace(rel), "/")
+	prefix := c.normalizedPrefix()
+	if prefix == "" {
+		return rel
+	}
+	return prefix + "/" + rel
 }
 
 func (c QiniuConfig) client() *http.Client {
@@ -70,6 +95,41 @@ func (c QiniuConfig) cdnBaseURL() string {
 		scheme = "https"
 	}
 	return scheme + "://" + strings.TrimRight(strings.TrimSpace(c.CDNDomain), "/")
+}
+
+func (c QiniuConfig) cdnPublicBaseURL() string {
+	prefix := c.normalizedPrefix()
+	if prefix == "" {
+		return c.cdnBaseURL()
+	}
+	return c.cdnBaseURL() + "/" + prefix
+}
+
+// sanitizeQiniuError scrubs any query-parameter ak/sk/token and raw AK/SK literals from error text.
+func sanitizeQiniuError(err error, cfg QiniuConfig) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	msg := err.Error()
+	if errors.As(err, &urlErr) && urlErr != nil {
+		scrubbedURL := qiniuQuerySecretRe.ReplaceAllString(urlErr.URL, "$1=***")
+		if urlErr.Err != nil {
+			msg = fmt.Sprintf("%s %q: %v", urlErr.Op, scrubbedURL, urlErr.Err)
+		} else {
+			msg = fmt.Sprintf("%s %q", urlErr.Op, scrubbedURL)
+		}
+	}
+	msg = qiniuQuerySecretRe.ReplaceAllString(msg, "$1=***")
+	if ak := strings.TrimSpace(cfg.AccessKey); ak != "" {
+		msg = strings.ReplaceAll(msg, ak, "***")
+		msg = strings.ReplaceAll(msg, url.QueryEscape(ak), "***")
+	}
+	if sk := strings.TrimSpace(cfg.SecretKey); sk != "" {
+		msg = strings.ReplaceAll(msg, sk, "***")
+		msg = strings.ReplaceAll(msg, url.QueryEscape(sk), "***")
+	}
+	return msg
 }
 
 // MakeKodoUploadToken generates a Qiniu Kodo upload token per official spec:
@@ -120,16 +180,16 @@ func ResolveUploadHost(ctx context.Context, cfg QiniuConfig) (string, error) {
 	qURL := fmt.Sprintf("%s/v4/query?ak=%s&bucket=%s", ucBase, url.QueryEscape(cfg.AccessKey), url.QueryEscape(cfg.Bucket))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, qURL, nil)
 	if err != nil {
-		return "", err
+		return "", errors.New("build qiniu upload host query: " + sanitizeQiniuError(err, cfg))
 	}
 	resp, err := cfg.client().Do(req)
 	if err != nil {
-		return "", fmt.Errorf("query qiniu upload host: %w", err)
+		return "", errors.New("query qiniu upload host: " + sanitizeQiniuError(err, cfg))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("qiniu uc/v4/query status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", fmt.Errorf("qiniu uc/v4/query status %d: %s", resp.StatusCode, sanitizeQiniuError(errors.New(strings.TrimSpace(string(body))), cfg))
 	}
 	var ucResp struct {
 		Hosts []struct {
@@ -208,8 +268,9 @@ func UploadFile(ctx context.Context, cfg QiniuConfig, uploadHost, key, localPath
 	return UploadBytes(ctx, cfg, uploadHost, key, data, insertOnly)
 }
 
-// VerifyCDNHead verifies that object key is accessible on CDN via HTTP HEAD 200 OK.
-func VerifyCDNHead(ctx context.Context, cfg QiniuConfig, key string) error {
+// VerifyCDNHead verifies that object key is accessible on CDN via HTTP HEAD 200 OK
+// and that Content-Length strictly matches expectedSize.
+func VerifyCDNHead(ctx context.Context, cfg QiniuConfig, key string, expectedSize int64) error {
 	targetURL := cfg.cdnBaseURL() + "/" + strings.TrimLeft(key, "/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
 	if err != nil {
@@ -223,10 +284,23 @@ func VerifyCDNHead(ctx context.Context, cfg QiniuConfig, key string) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HEAD %s returned http %d", key, resp.StatusCode)
 	}
+	if resp.ContentLength < 0 || resp.ContentLength != expectedSize {
+		return fmt.Errorf("HEAD %s Content-Length mismatch: got %d want %d", key, resp.ContentLength, expectedSize)
+	}
 	return nil
 }
 
-// RefreshFusionCDN calls POST https://fusion.qiniuapi.com/v2/tune/refresh with QBox auth & exponential backoff.
+type fusionRefreshResponse struct {
+	Code          int      `json:"code"`
+	Error         string   `json:"error"`
+	InvalidURLs   []string `json:"invalidUrls"`
+	InvalidDirs   []string `json:"invalidDirs"`
+	URLSurplusDay int      `json:"urlSurplusDay"`
+}
+
+// RefreshFusionCDN calls POST https://fusion.qiniuapi.com/v2/tune/refresh with QBox auth,
+// parses the JSON business code & invalidUrls (never silently succeeding on HTTP 200 error codes),
+// fails fast on quota/invalidUrls errors, and retries transient 5xx/network failures with backoff.
 func RefreshFusionCDN(ctx context.Context, cfg QiniuConfig, urls []string) error {
 	if len(urls) == 0 {
 		return nil
@@ -270,22 +344,107 @@ func RefreshFusionCDN(ctx context.Context, cfg QiniuConfig, urls []string) error
 			lastErr = err
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, fusionRefreshMaxBodyBytes+1))
 		resp.Body.Close()
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if readErr != nil {
+			lastErr = fmt.Errorf("read fusion refresh response: %w", readErr)
+			continue
+		}
+		if len(body) > fusionRefreshMaxBodyBytes {
+			return fmt.Errorf("fusion refresh response exceeds %d bytes", fusionRefreshMaxBodyBytes)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("fusion refresh status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+				return lastErr
+			}
+			continue
+		}
+
+		var parsed fusionRefreshResponse
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return fmt.Errorf("fusion refresh invalid JSON response: %w", err)
+		}
+		if parsed.Code == 200 && len(parsed.InvalidURLs) == 0 {
 			return nil
 		}
-		lastErr = fmt.Errorf("fusion refresh status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		if parsed.Code == 400034 {
+			return fmt.Errorf("fusion refresh quota exceeded (code=400034): %s", strings.TrimSpace(parsed.Error))
+		}
+		if parsed.Code == 400031 || len(parsed.InvalidURLs) > 0 {
+			return fmt.Errorf("fusion refresh rejected invalid URLs (code=%d, invalidUrls=%v): %s", parsed.Code, parsed.InvalidURLs, strings.TrimSpace(parsed.Error))
+		}
+		errMsg := fmt.Errorf("fusion refresh business error (code=%d): %s", parsed.Code, strings.TrimSpace(parsed.Error))
+		// Fail fast on 4xxxx client/quota errors; retry transient 5xx/other codes.
+		if parsed.Code >= 400000 && parsed.Code < 500000 {
+			return errMsg
+		}
+		lastErr = errMsg
 	}
 	return fmt.Errorf("qiniu fusion CDN refresh failed after retries: %w", lastErr)
 }
 
+// VerifyPublishedChannelSmoke fetches <cdnPublicBaseURL>/<channel>/latest.json and latest.json.sig
+// after CDN refresh and verifies the Ed25519 signature, channel, and version match.
+func VerifyPublishedChannelSmoke(ctx context.Context, cfg QiniuConfig, channel, expectedVersion string, pub ed25519.PublicKey) error {
+	if len(pub) != ed25519.PublicKeySize {
+		return errors.New("invalid ed25519 public key for post-publish smoke check")
+	}
+	channelBase := cfg.cdnPublicBaseURL() + "/" + channel
+	fetch := func(u string, limit int64) ([]byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := cfg.client().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("GET %s returned http %d", u, resp.StatusCode)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > limit {
+			return nil, fmt.Errorf("GET %s exceeded %d bytes", u, limit)
+		}
+		return data, nil
+	}
+
+	rawJSON, err := fetch(channelBase+"/latest.json", 1<<20)
+	if err != nil {
+		return fmt.Errorf("post-publish smoke fetch latest.json: %w", err)
+	}
+	rawSig, err := fetch(channelBase+"/latest.json.sig", 4<<10)
+	if err != nil {
+		return fmt.Errorf("post-publish smoke fetch latest.json.sig: %w", err)
+	}
+	if err := VerifyLatestManifestSig(pub, rawJSON, string(rawSig)); err != nil {
+		return fmt.Errorf("post-publish smoke verify latest.json.sig: %w", err)
+	}
+	var m LatestManifest
+	if err := json.Unmarshal(rawJSON, &m); err != nil {
+		return fmt.Errorf("post-publish smoke parse latest.json: %w", err)
+	}
+	if strings.TrimSpace(m.Channel) != strings.TrimSpace(channel) {
+		return fmt.Errorf("post-publish smoke channel mismatch: got %q want %q", m.Channel, channel)
+	}
+	if strings.TrimPrefix(strings.TrimSpace(m.Version), "v") != strings.TrimPrefix(strings.TrimSpace(expectedVersion), "v") {
+		return fmt.Errorf("post-publish smoke version mismatch: got %q want %q", m.Version, expectedVersion)
+	}
+	return nil
+}
+
 // PublishToQiniu executes the exact Plan A+ upload & refresh protocol:
-//  1. Immutable v<version>/* assets + v<version>/manifests/* snapshot with insertOnly=1.
-//  2. HEAD verification of uploaded immutable artifacts.
-//  3. Overwrite <channel>/* pointers in STRICT order:
+//  1. Immutable <prefix>/v<version>/* assets + <prefix>/v<version>/manifests/* snapshot with insertOnly=1.
+//  2. HEAD verification (HTTP 200 + exact Content-Length) of uploaded immutable artifacts.
+//  3. Overwrite <prefix>/<channel>/* pointers in STRICT order:
 //     update-<target>.json (all targets) -> latest.json -> latest.json.sig.
-//  4. Fusion CDN refresh for all <channel>/* URLs.
+//  4. Fusion CDN refresh for all <prefix>/<channel>/* URLs (with JSON code/invalidUrls validation).
+//  5. Remote smoke pull + Ed25519 signature verification of published latest.json + latest.json.sig.
 func PublishToQiniu(
 	ctx context.Context,
 	cfg QiniuConfig,
@@ -295,6 +454,7 @@ func PublishToQiniu(
 	latestSig string,
 	sumsTxt []byte,
 	sumsSig string,
+	pubKey ed25519.PublicKey,
 ) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -304,92 +464,110 @@ func PublishToQiniu(
 		return err
 	}
 
-	vPrefix := "v" + version
-	var immutableKeys []string
+	type uploadedObj struct {
+		key  string
+		size int64
+	}
+	vRelPrefix := "v" + version
+	var immutableObjs []uploadedObj
 
-	// Step 1: Immutable v<version>/* with insertOnly=1.
+	// Step 1: Immutable <prefix>/v<version>/* with insertOnly=1.
 	for _, art := range artifacts {
-		archKey := vPrefix + "/" + art.ArchiveName
+		archKey := cfg.objectKey(vRelPrefix + "/" + art.ArchiveName)
 		if err := UploadFile(ctx, cfg, uploadHost, archKey, art.ArchivePath, true); err != nil {
 			return err
 		}
-		immutableKeys = append(immutableKeys, archKey)
+		immutableObjs = append(immutableObjs, uploadedObj{key: archKey, size: art.ArchiveSize})
 
 		if art.InstallerPath != "" && art.InstallerName != "" {
-			instKey := vPrefix + "/" + art.InstallerName
+			instKey := cfg.objectKey(vRelPrefix + "/" + art.InstallerName)
 			if err := UploadFile(ctx, cfg, uploadHost, instKey, art.InstallerPath, true); err != nil {
 				return err
 			}
-			immutableKeys = append(immutableKeys, instKey)
+			immutableObjs = append(immutableObjs, uploadedObj{key: instKey, size: art.InstallerSize})
 		}
 
-		// Archive per-target manifest snapshot under v<version>/manifests/ for fast rollback.
-		snapKey := vPrefix + "/manifests/" + art.ManifestName
+		// Archive per-target manifest snapshot under <prefix>/v<version>/manifests/ for fast rollback.
+		snapKey := cfg.objectKey(vRelPrefix + "/manifests/" + art.ManifestName)
 		if err := UploadBytes(ctx, cfg, uploadHost, snapKey, art.ManifestJSON, true); err != nil {
 			return err
 		}
-		immutableKeys = append(immutableKeys, snapKey)
+		immutableObjs = append(immutableObjs, uploadedObj{key: snapKey, size: int64(len(art.ManifestJSON))})
 	}
 
 	for _, pair := range []struct {
-		key  string
+		rel  string
 		data []byte
 	}{
-		{vPrefix + "/SHA256SUMS.txt", sumsTxt},
-		{vPrefix + "/SHA256SUMS.txt.sig", []byte(sumsSig + "\n")},
-		{vPrefix + "/manifests/latest.json", latestJSON},
-		{vPrefix + "/manifests/latest.json.sig", []byte(latestSig + "\n")},
+		{vRelPrefix + "/SHA256SUMS.txt", sumsTxt},
+		{vRelPrefix + "/SHA256SUMS.txt.sig", []byte(sumsSig + "\n")},
+		{vRelPrefix + "/manifests/latest.json", latestJSON},
+		{vRelPrefix + "/manifests/latest.json.sig", []byte(latestSig + "\n")},
 	} {
-		if err := UploadBytes(ctx, cfg, uploadHost, pair.key, pair.data, true); err != nil {
+		key := cfg.objectKey(pair.rel)
+		if err := UploadBytes(ctx, cfg, uploadHost, key, pair.data, true); err != nil {
 			return err
 		}
-		immutableKeys = append(immutableKeys, pair.key)
+		immutableObjs = append(immutableObjs, uploadedObj{key: key, size: int64(len(pair.data))})
 	}
 
-	// Step 2: HEAD verify uploaded immutable artifacts before flipping channel pointers.
-	for _, key := range immutableKeys {
-		if err := VerifyCDNHead(ctx, cfg, key); err != nil {
+	// Step 2: HEAD verify (HTTP 200 + exact Content-Length) all uploaded immutable artifacts before flipping pointers.
+	for _, obj := range immutableObjs {
+		if err := VerifyCDNHead(ctx, cfg, obj.key, obj.size); err != nil {
 			return err
 		}
 	}
 
 	// Step 3: Strict channel pointer overwrite order:
-	//   (a) all <channel>/update-<target>.json
-	//   (b) <channel>/latest.json
-	//   (c) <channel>/latest.json.sig (LAST!)
+	//   (a) all <prefix>/<channel>/update-<target>.json
+	//   (b) <prefix>/<channel>/latest.json
+	//   (c) <prefix>/<channel>/latest.json.sig (LAST!)
 	var refreshURLs []string
 	cdnBase := cfg.cdnBaseURL()
 
 	for _, art := range artifacts {
-		key := channel + "/" + art.ManifestName
+		key := cfg.objectKey(channel + "/" + art.ManifestName)
 		if err := UploadBytes(ctx, cfg, uploadHost, key, art.ManifestJSON, false); err != nil {
 			return err
 		}
 		refreshURLs = append(refreshURLs, cdnBase+"/"+key)
 	}
 
-	latestKey := channel + "/latest.json"
+	latestKey := cfg.objectKey(channel + "/latest.json")
 	if err := UploadBytes(ctx, cfg, uploadHost, latestKey, latestJSON, false); err != nil {
 		return err
 	}
 	refreshURLs = append(refreshURLs, cdnBase+"/"+latestKey)
 
-	latestSigKey := channel + "/latest.json.sig"
+	latestSigKey := cfg.objectKey(channel + "/latest.json.sig")
 	if err := UploadBytes(ctx, cfg, uploadHost, latestSigKey, []byte(latestSig+"\n"), false); err != nil {
 		return err
 	}
 	refreshURLs = append(refreshURLs, cdnBase+"/"+latestSigKey)
 
 	// Step 4: Fusion CDN refresh for all mutable channel pointer URLs.
-	return RefreshFusionCDN(ctx, cfg, refreshURLs)
+	if err := RefreshFusionCDN(ctx, cfg, refreshURLs); err != nil {
+		return err
+	}
+
+	// Step 5: Post-CDN-refresh remote pull + Ed25519 signature verification smoke check.
+	if len(pubKey) == ed25519.PublicKeySize {
+		if err := VerifyPublishedChannelSmoke(ctx, cfg, channel, version, pubKey); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// RollbackChannel restores <channel>/* from the immutable v<toVersion>/manifests/* snapshot
-// in strict order (update-<target>.json -> latest.json -> latest.json.sig) and refreshes Fusion CDN.
+// RollbackChannel pre-validates ALL archived snapshots under <prefix>/v<toVersion>/manifests/*
+// (latest.json, latest.json.sig with Ed25519 + version check, and every platform update-<target>.json)
+// BEFORE overwriting any live channel pointer in strict order
+// (update-<target>.json -> latest.json -> latest.json.sig) and refreshing Fusion CDN.
 func RollbackChannel(ctx context.Context, cfg QiniuConfig, channel, toVersion string, keys ReleaseKeyPair) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	toVersion = strings.TrimPrefix(strings.TrimSpace(toVersion), "v")
 	if err := ValidateSemVer(toVersion); err != nil {
 		return err
 	}
@@ -399,7 +577,8 @@ func RollbackChannel(ctx context.Context, cfg QiniuConfig, channel, toVersion st
 	}
 
 	cdnBase := cfg.cdnBaseURL()
-	snapBase := cdnBase + "/v" + toVersion + "/manifests"
+	publicBase := cfg.cdnPublicBaseURL()
+	snapBase := publicBase + "/v" + toVersion + "/manifests"
 
 	fetch := func(u string) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -417,6 +596,7 @@ func RollbackChannel(ctx context.Context, cfg QiniuConfig, channel, toVersion st
 		return io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	}
 
+	// --- Phase 1: Full pre-validation before ANY live channel pointer overwrite ---
 	latestJSON, err := fetch(snapBase + "/latest.json")
 	if err != nil {
 		return fmt.Errorf("fetch archived latest.json for v%s: %w", toVersion, err)
@@ -433,11 +613,47 @@ func RollbackChannel(ctx context.Context, cfg QiniuConfig, channel, toVersion st
 	if err := json.Unmarshal(latestJSON, &latest); err != nil {
 		return fmt.Errorf("parse archived latest.json: %w", err)
 	}
+	if latest.SchemaVersion != 1 {
+		return fmt.Errorf("archived v%s latest.json unsupported schema_version %d", toVersion, latest.SchemaVersion)
+	}
+	if strings.TrimPrefix(strings.TrimSpace(latest.Version), "v") != toVersion {
+		return fmt.Errorf("archived latest.json version mismatch: got %q want %q", latest.Version, toVersion)
+	}
+	if len(latest.Platforms) == 0 {
+		return fmt.Errorf("archived v%s latest.json has no platforms", toVersion)
+	}
+
+	targets := make([]string, 0, len(latest.Platforms))
+	for t := range latest.Platforms {
+		targets = append(targets, t)
+	}
+	sort.Strings(targets)
+
+	preloadedManifests := make(map[string][]byte, len(targets))
+	for _, t := range targets {
+		name := "update-" + t + ".json"
+		mBytes, err := fetch(snapBase + "/" + name)
+		if err != nil {
+			return fmt.Errorf("pre-validate archived %s for v%s: %w", name, toVersion, err)
+		}
+		var mm MyGoManifest
+		if err := json.Unmarshal(mBytes, &mm); err != nil {
+			return fmt.Errorf("pre-validate parse archived %s: %w", name, err)
+		}
+		if strings.TrimPrefix(strings.TrimSpace(mm.Version), "v") != toVersion {
+			return fmt.Errorf("pre-validate archived %s version mismatch: got %q want %q", name, mm.Version, toVersion)
+		}
+		if strings.TrimSpace(mm.URL) == "" || strings.TrimSpace(mm.Signature2) == "" {
+			return fmt.Errorf("pre-validate archived %s missing url or signature2", name)
+		}
+		preloadedManifests[t] = mBytes
+	}
+
 	if latest.Channel != channel {
 		// Re-bind channel & re-sign if rolling back across channels is explicitly requested.
 		latest.Channel = channel
 		for t, p := range latest.Platforms {
-			p.MyGoManifestURL = cdnBase + "/" + channel + "/update-" + t + ".json"
+			p.MyGoManifestURL = publicBase + "/" + channel + "/update-" + t + ".json"
 			latest.Platforms[t] = p
 		}
 		latestJSON, err = json.MarshalIndent(latest, "", "  ")
@@ -452,37 +668,33 @@ func RollbackChannel(ctx context.Context, cfg QiniuConfig, channel, toVersion st
 		latestSigRaw = []byte(newSig + "\n")
 	}
 
+	// --- Phase 2: Atomic 3-step live channel overwrite (update-<target>.json -> latest.json -> latest.json.sig) ---
 	var refreshURLs []string
-	// Fetch and upload every platform update-<target>.json FIRST.
-	targets := make([]string, 0, len(latest.Platforms))
-	for t := range latest.Platforms {
-		targets = append(targets, t)
-	}
 	for _, t := range targets {
 		name := "update-" + t + ".json"
-		mBytes, err := fetch(snapBase + "/" + name)
-		if err != nil {
-			return fmt.Errorf("fetch archived %s for v%s: %w", name, toVersion, err)
-		}
-		key := channel + "/" + name
-		if err := UploadBytes(ctx, cfg, uploadHost, key, mBytes, false); err != nil {
+		key := cfg.objectKey(channel + "/" + name)
+		if err := UploadBytes(ctx, cfg, uploadHost, key, preloadedManifests[t], false); err != nil {
 			return err
 		}
 		refreshURLs = append(refreshURLs, cdnBase+"/"+key)
 	}
 
-	// Upload latest.json SECOND, latest.json.sig LAST.
-	if err := UploadBytes(ctx, cfg, uploadHost, channel+"/latest.json", latestJSON, false); err != nil {
+	latestKey := cfg.objectKey(channel + "/latest.json")
+	if err := UploadBytes(ctx, cfg, uploadHost, latestKey, latestJSON, false); err != nil {
 		return err
 	}
-	refreshURLs = append(refreshURLs, cdnBase+"/"+channel+"/latest.json")
+	refreshURLs = append(refreshURLs, cdnBase+"/"+latestKey)
 
-	if err := UploadBytes(ctx, cfg, uploadHost, channel+"/latest.json.sig", latestSigRaw, false); err != nil {
+	latestSigKey := cfg.objectKey(channel + "/latest.json.sig")
+	if err := UploadBytes(ctx, cfg, uploadHost, latestSigKey, latestSigRaw, false); err != nil {
 		return err
 	}
-	refreshURLs = append(refreshURLs, cdnBase+"/"+channel+"/latest.json.sig")
+	refreshURLs = append(refreshURLs, cdnBase+"/"+latestSigKey)
 
 	if err := RefreshFusionCDN(ctx, cfg, refreshURLs); err != nil {
+		return err
+	}
+	if err := VerifyPublishedChannelSmoke(ctx, cfg, channel, toVersion, keys.Public); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stdout, "[release-tool] rolled back channel %q to v%s.\n", channel, toVersion)

@@ -80,6 +80,7 @@ type QuickChatManager struct {
 	capturingScreen atomic.Bool
 	copyResetGen    atomic.Uint64
 	sessionGen      atomic.Uint64
+	summonGen       atomic.Uint64
 	copyResetDelay  time.Duration
 
 	// Reactive signals consumed strictly by QuickChat UI (never mutated during render).
@@ -350,6 +351,7 @@ func (m *QuickChatManager) Summon() {
 	}
 	m.mu.Unlock()
 
+	m.summonGen.Add(1)
 	m.clearThumbCache()
 	m.BotID.Set(botID)
 	m.FrontCtx.Set(fc)
@@ -397,6 +399,7 @@ func (m *QuickChatManager) Dismiss() {
 	if m == nil {
 		return
 	}
+	m.summonGen.Add(1)
 	m.BotMenuOpen.Set(false)
 	m.HoverPreviewOpen.Set(false)
 	m.WindowFocused.Set(false)
@@ -423,6 +426,7 @@ func (m *QuickChatManager) ResetForLogout() {
 		return
 	}
 	m.sessionGen.Add(1)
+	m.summonGen.Add(1)
 	m.copyResetGen.Add(1)
 	m.Pinned.Set(false)
 	m.Dismiss()
@@ -658,13 +662,14 @@ func (m *QuickChatManager) AttachCurrentScreen() {
 
 	targetWinID := m.FrontCtx.Peek().WindowID
 	gen := m.sessionGen.Load()
+	sGen := m.summonGen.Load()
 	go func() {
 		defer m.capturingScreen.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		jpegBytes, err := capFn(ctx, targetWinID)
 		m.runUI(func() {
-			if m.sessionGen.Load() != gen {
+			if m.sessionGen.Load() != gen || m.summonGen.Load() != sGen {
 				return
 			}
 			if err != nil {
@@ -777,10 +782,11 @@ func (m *QuickChatManager) Send() {
 	m.HoverPreviewOpen.Set(false)
 
 	gen := m.sessionGen.Load()
+	sGen := m.summonGen.Load()
 	go func() {
 		resp, err := m.sh.App.SendMessageWithEphemeralContext(context.Background(), botID, rawText, ephemeral)
 		m.runUI(func() {
-			if m.sessionGen.Load() != gen {
+			if m.sessionGen.Load() != gen || m.summonGen.Load() != sGen {
 				return
 			}
 			m.Sending.Set(false)

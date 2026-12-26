@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -639,5 +640,96 @@ func TestMemorySleep_Layer2CandidateCap(t *testing.T) {
 	}
 	if run.Status != store.MemorySleepStatusCompleted {
 		t.Fatalf("expected completed run, got %+v", run)
+	}
+}
+
+type sleepHookStore struct {
+	store.Store
+	onListRuns func(ctx context.Context, userID string, limit int) ([]store.MemorySleepRun, error)
+}
+
+func (s *sleepHookStore) ListMemorySleepRuns(ctx context.Context, userID string, limit int) ([]store.MemorySleepRun, error) {
+	if s.onListRuns != nil {
+		return s.onListRuns(ctx, userID, limit)
+	}
+	return s.Store.ListMemorySleepRuns(ctx, userID, limit)
+}
+
+func TestSleepConsolidator_ManualLockPerUserAndFailClosedOnListError(t *testing.T) {
+	ctx := context.Background()
+	base := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	defer bus.Close()
+
+	uA, _ := base.CreateUser(ctx, store.User{ID: "u-lock-a", Email: "a@test.local", Status: protocol.UserStatusActive, Timezone: "Asia/Shanghai"})
+	uB, _ := base.CreateUser(ctx, store.User{ID: "u-lock-b", Email: "b@test.local", Status: protocol.UserStatusActive, Timezone: "Asia/Shanghai"})
+	uC, _ := base.CreateUser(ctx, store.User{ID: "u-lock-c", Email: "c@test.local", Status: protocol.UserStatusActive, Timezone: "Asia/Shanghai"})
+
+	userAEntered := make(chan struct{})
+	releaseUserA := make(chan struct{})
+	errListBoom := errors.New("simulated list sleep runs db outage")
+
+	hookSt := &sleepHookStore{
+		Store: base,
+		onListRuns: func(ctx context.Context, userID string, limit int) ([]store.MemorySleepRun, error) {
+			switch userID {
+			case uA.ID:
+				close(userAEntered)
+				<-releaseUserA
+				return base.ListMemorySleepRuns(ctx, userID, limit)
+			case uC.ID:
+				return nil, errListBoom
+			default:
+				return base.ListMemorySleepRuns(ctx, userID, limit)
+			}
+		},
+	}
+
+	sc := NewSleepConsolidator(hookSt, bus, nil, usage.NewService(hookSt), nil)
+	now := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
+
+	// 1. Start manual run for User A and pause inside User A's per-user manual lock.
+	doneA := make(chan error, 1)
+	go func() {
+		_, err := sc.RunForUser(ctx, uA.ID, store.MemorySleepTriggerManual, now)
+		doneA <- err
+	}()
+	<-userAEntered
+
+	// 2. While User A holds its manual lock, User B MUST complete without blocking on User A!
+	doneB := make(chan error, 1)
+	go func() {
+		runB, err := sc.RunForUser(ctx, uB.ID, store.MemorySleepTriggerManual, now)
+		if err == nil && runB.Status != store.MemorySleepStatusCompleted {
+			err = fmt.Errorf("expected completed run for user B, got %s", runB.Status)
+		}
+		doneB <- err
+	}()
+	select {
+	case errB := <-doneB:
+		if errB != nil {
+			close(releaseUserA)
+			t.Fatalf("User B manual sleep run failed while User A held lock: %v", errB)
+		}
+	case <-time.After(3 * time.Second):
+		close(releaseUserA)
+		t.Fatal("User B blocked on User A manual lock (mutex is still global instead of per-user)")
+	}
+	close(releaseUserA)
+	if errA := <-doneA; errA != nil {
+		t.Fatalf("User A manual sleep run failed: %v", errA)
+	}
+
+	// 3. When ListMemorySleepRuns returns an error, RunForUser MUST fail closed (never start a run).
+	_, errC := sc.RunForUser(ctx, uC.ID, store.MemorySleepTriggerManual, now)
+	if !errors.Is(errC, errListBoom) {
+		t.Fatalf("expected fail-closed error %v, got %v", errListBoom, errC)
+	}
+	runsC, err := base.ListMemorySleepRuns(ctx, uC.ID, 10)
+	if err != nil {
+		t.Fatalf("ListMemorySleepRuns uC: %v", err)
+	}
+	if len(runsC) != 0 {
+		t.Fatalf("expected 0 sleep runs created when ListMemorySleepRuns errors, got %d", len(runsC))
 	}
 }

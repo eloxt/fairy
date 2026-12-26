@@ -408,9 +408,10 @@ func (l *MessageLedger) ApplyAuthoritativeFetch(
 		if !isActive && hasServerSeq && lm.Seq > 0 && lm.Seq < minServerSeq {
 			continue
 		}
-		// Otherwise: either an active run message, or a live write raced with fetchStartedAt,
-		// or an unvouched disappearance at/above the current window -> VanishGuard preserves it!
-		if isActive || liveWriteRaced || (!hasServerSeq && !b.lastLiveWriteAt.IsZero()) || (hasServerSeq && lm.Seq >= minServerSeq) {
+		// VanishGuard only preserves messages belonging to an active run or whose local live write
+		// raced with fetchStartedAt. When fetchStartedAt is strictly after lastLiveWriteAt and no
+		// active run holds the message, accept the server's authoritative deletion cleanly.
+		if isActive || liveWriteRaced {
 			cp := lm
 			if streamID != "" && cp.ID == streamID && len(liveStreamText) > len(cp.Content) {
 				cp.Content = liveStreamText

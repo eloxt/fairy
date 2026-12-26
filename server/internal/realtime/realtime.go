@@ -60,6 +60,7 @@ type StateCache interface {
 
 	// AcquireBotRunLock attempts to acquire a single-flight lease for a bot run.
 	AcquireBotRunLock(ctx context.Context, botID, runID string, ttl time.Duration) (bool, error)
+	GetBotRunLock(ctx context.Context, botID string) (string, bool, error)
 	RenewBotRunLock(ctx context.Context, botID, runID string, ttl time.Duration) (bool, error)
 	ReleaseBotRunLock(ctx context.Context, botID, runID string) error
 

@@ -538,8 +538,13 @@ type Store interface {
 	SetScheduledSendMessageID(ctx context.Context, id, msgID string, now time.Time) error
 	MarkScheduledSendFailed(ctx context.Context, id, errMsg string, now time.Time) (BotScheduledSend, error)
 
-	// V2.5-C: Bounded 30-minute startup recovery queries (strictly scoped by updated_at >= since).
+	// V2.5-C: Bounded 30-minute startup recovery queries (strictly scoped by updated_at >= since)
+	// with distributed advisory lock and conditional SQL mutations.
+	TryAcquireStartupRecoveryLock(ctx context.Context) (release func(context.Context), acquired bool, err error)
 	FailStaleExecutingToolApprovalsSince(ctx context.Context, since, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ToolApproval, error)
-	ListStaleStreamingMessages(ctx context.Context, since time.Time, limit int) ([]Message, error)
-	ListBotsWithActiveRunSince(ctx context.Context, since time.Time, limit int) ([]Bot, error)
+	ListStaleStreamingMessages(ctx context.Context, since, staleBefore time.Time, limit int) ([]Message, error)
+	ListBotsWithActiveRunSince(ctx context.Context, since, staleBefore time.Time, limit int) ([]Bot, error)
+	DeleteStreamingMessageIfEmpty(ctx context.Context, userID, botID, msgID string) (bool, error)
+	FailStreamingMessageIfStreaming(ctx context.Context, userID, botID, msgID string, updatedAt time.Time) (Message, bool, error)
+	ClearBotActiveRunIfMatch(ctx context.Context, userID, botID, expectedRunID string, now time.Time) (bool, error)
 }
