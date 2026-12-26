@@ -65,6 +65,7 @@ type WSClient struct {
 	inFlight    map[string]context.CancelFunc
 	recentCalls map[string]time.Time
 	doneCh      chan struct{}
+	kickCh      chan struct{}
 }
 
 func NewWSClient(opts WSClientOptions) *WSClient {
@@ -87,6 +88,22 @@ func NewWSClient(opts WSClientOptions) *WSClient {
 		opts:        opts,
 		inFlight:    make(map[string]context.CancelFunc),
 		recentCalls: make(map[string]time.Time),
+		kickCh:      make(chan struct{}, 1),
+	}
+}
+
+// Kick wakes the reconnect backoff timer immediately when the WS client is disconnected
+// (for example, when the desktop window regains focus after system sleep/wake).
+func (c *WSClient) Kick() {
+	if c == nil || c.kickCh == nil {
+		return
+	}
+	if c.IsConnected() {
+		return
+	}
+	select {
+	case c.kickCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -301,8 +318,12 @@ func (c *WSClient) runLoop(ctx context.Context, doneCh chan struct{}) {
 			// Invalid config; wait until canceled or retried later.
 			delay := ReconnectDelay(attempt, c.opts.InitialBackoff, c.opts.MaxBackoff, c.opts.JitterFunc)
 			attempt++
-			if !sleepContext(ctx, delay) {
+			kicked, ok := sleepOrKick(ctx, delay, c.kickCh)
+			if !ok {
 				return
+			}
+			if kicked {
+				attempt = 0
 			}
 			continue
 		}
@@ -312,8 +333,12 @@ func (c *WSClient) runLoop(ctx context.Context, doneCh chan struct{}) {
 		if tokErr != nil || strings.TrimSpace(token) == "" {
 			delay := ReconnectDelay(attempt, c.opts.InitialBackoff, c.opts.MaxBackoff, c.opts.JitterFunc)
 			attempt++
-			if !sleepContext(ctx, delay) {
+			kicked, ok := sleepOrKick(ctx, delay, c.kickCh)
+			if !ok {
 				return
+			}
+			if kicked {
+				attempt = 0
 			}
 			continue
 		}
@@ -335,8 +360,12 @@ func (c *WSClient) runLoop(ctx context.Context, doneCh chan struct{}) {
 			}
 			delay := ReconnectDelay(attempt, c.opts.InitialBackoff, c.opts.MaxBackoff, c.opts.JitterFunc)
 			attempt++
-			if !sleepContext(ctx, delay) {
+			kicked, ok := sleepOrKick(ctx, delay, c.kickCh)
+			if !ok {
 				return
+			}
+			if kicked {
+				attempt = 0
 			}
 			continue
 		}
@@ -356,8 +385,12 @@ func (c *WSClient) runLoop(ctx context.Context, doneCh chan struct{}) {
 
 		delay := ReconnectDelay(attempt, c.opts.InitialBackoff, c.opts.MaxBackoff, c.opts.JitterFunc)
 		attempt++
-		if !sleepContext(ctx, delay) {
+		kicked, ok := sleepOrKick(ctx, delay, c.kickCh)
+		if !ok {
 			return
+		}
+		if kicked {
+			attempt = 0
 		}
 	}
 }
@@ -652,13 +685,15 @@ func marshalWSEnvelope(msgType protocol.WSMessageType, callID string, payload an
 	})
 }
 
-func sleepContext(ctx context.Context, d time.Duration) bool {
+func sleepOrKick(ctx context.Context, d time.Duration, kickCh <-chan struct{}) (kicked bool, ok bool) {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return false
+		return false, false
+	case <-kickCh:
+		return true, true
 	case <-timer.C:
-		return true
+		return false, true
 	}
 }

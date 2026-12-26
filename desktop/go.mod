@@ -3,6 +3,7 @@ module github.com/eloxt/fairy/desktop
 go 1.27.5
 
 require (
+	github.com/dslipak/pdf v0.0.2
 	github.com/egoist/mygo v1.0.0-beta.15
 	github.com/eloxt/fairy/shared v0.0.0
 	github.com/google/uuid v1.6.0

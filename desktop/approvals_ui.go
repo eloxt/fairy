@@ -9,10 +9,37 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
 const maxCollapsedDiffLines = 8
+
+// Test hook (nil in production) to observe per-card ApprovalProgress dynamic rebuilds (P1-9).
+var onApprovalProgressDynamicRenderHook func(approvalID string)
+
+// renderShellTerminalOutput strips ANSI/control sequences and renders stdout in primary text color
+// while tinting lines prefixed with clienttools.ShellStderrLinePrefix ("[stderr] ") in soft red.
+func renderShellTerminalOutput(raw string) {
+	cleaned := clienttools.StripANSI(raw)
+	lines := strings.Split(strings.ReplaceAll(cleaned, "\r\n", "\n"), "\n")
+	ui.Column().Style(s.Width(s.Fill), s.Gap(1)).Children(func() {
+		for _, line := range lines {
+			isStderr := strings.HasPrefix(line, clienttools.ShellStderrLinePrefix)
+			col := s.Palette.Text
+			if isStderr {
+				col = s.Palette.Danger
+			}
+			ui.Text(line).Selectable().Style(
+				s.Font("monospace"),
+				s.FontSize(11.5),
+				s.LineHeight(1.45),
+				s.TextColor(col),
+				s.BreakAll(true),
+			)
+		}
+	})
+}
 
 func cobaltBadgeBgColor() s.Color {
 	return s.LightDark(s.RGBA(37, 99, 235, 0.11), s.RGBA(96, 165, 250, 0.16))
@@ -320,16 +347,18 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 						s.BorderColor(insetDividerColor()),
 					).Children(func() {
 						if diff := strings.TrimSpace(tr.DiffPreview); diff != "" {
-							ui.Column().Style(
+							ui.ScrollView().Style(
 								s.Width(s.Fill),
+								s.MaxHeight(340),
 								s.Radius(8),
 								s.Background(canvasSurfaceColor()),
 								s.BorderWidth(1),
 								s.BorderColor(insetGroupBorderColor()),
 								s.Padding(8, 10),
-								s.Gap(2),
 							).Children(func() {
-								renderDiffLines(strings.Split(diff, "\n"), false)
+								ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+									renderHighlightedDiffLines(revealPath, strings.Split(diff, "\n"), false)
+								})
 							})
 						}
 						if out := strings.TrimSpace(tr.OutputPreview); out != "" {
@@ -342,13 +371,9 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 								s.Padding(8, 10),
 								s.Gap(4),
 							).Children(func() {
-								ui.Text(out).Selectable().Style(
-									s.Font("monospace"),
-									s.FontSize(11.5),
-									s.TextColor(s.Palette.Text),
-									s.LineHeight(1.45),
-									s.BreakAll(true),
-								)
+								ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(220)).Children(func() {
+									renderShellTerminalOutput(out)
+								})
 								if tr.OutputTruncated {
 									ui.Text("输出较长，已保留首尾关键内容").Style(
 										s.FontSize(11),
@@ -675,7 +700,7 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 			})
 		}
 
-		// 3. Monospace Diff preview box (10 lines collapsed by default + expand/collapse link)
+		// 3. Syntax-highlighted monospace Diff preview box (8 lines collapsed by default + 340px scrollable expand)
 		if len(diffLines) > 0 {
 			canExpandDiff := len(diffLines) > maxCollapsedDiffLines || diffTotalLines > maxCollapsedDiffLines
 			ui.Column().Style(
@@ -688,11 +713,20 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 				s.Gap(2),
 			).Children(func() {
 				ui.Dynamic(func() {
+					expanded := diffExpanded.Get()
 					visible := diffLines
-					if !diffExpanded.Get() && len(visible) > maxCollapsedDiffLines {
+					if !expanded && len(visible) > maxCollapsedDiffLines {
 						visible = visible[:maxCollapsedDiffLines]
 					}
-					renderDiffLines(visible, desaturated)
+					if expanded {
+						ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(340)).Children(func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+								renderHighlightedDiffLines(relPath, visible, desaturated)
+							})
+						})
+						return
+					}
+					renderHighlightedDiffLines(relPath, visible, desaturated)
 				})
 
 				if canExpandDiff {
@@ -1035,13 +1069,21 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 			})
 
 		case protocol.ToolApprovalExecuting:
-			// Live streaming tail output box (max-height: 140px, scrollable monospace)
-			ui.Box().
+			// P1-9: Slice ApprovalProgress strictly to this card's ID so sibling cards suffer 0 rebuilds.
+			progressMemo := ui.NewMemo(func() protocol.ApprovalProgressEventData {
+				if sh != nil && sh.App != nil && sh.App.ApprovalProgress != nil {
+					return sh.App.ApprovalProgress.Get()[ap.ID]
+				}
+				return protocol.ApprovalProgressEventData{}
+			})
+
+			// P0-5: Live streaming tail ScrollView with FollowEnd() + ANSI strip + red stderr tint (max-height: 140px)
+			ui.ScrollView().
+				FollowEnd().
 				Label("命令实时输出").
 				Style(
 					s.Width(s.Fill),
 					s.MaxHeight(140),
-					s.Overflow(s.Scroll),
 					s.Radius(10),
 					s.Background(canvasSurfaceColor()),
 					s.BorderWidth(1),
@@ -1049,20 +1091,23 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 					s.Padding(8, 10),
 				).
 				Children(func() {
-					ui.Text(func() string {
-						if sh != nil && sh.App != nil && sh.App.ApprovalProgress != nil {
-							if snap, ok := sh.App.ApprovalProgress.Get()[ap.ID]; ok && strings.TrimSpace(snap.OutputTail) != "" {
-								return snap.OutputTail
-							}
+					ui.Dynamic(func() {
+						snap := progressMemo.Get()
+						if onApprovalProgressDynamicRenderHook != nil {
+							onApprovalProgressDynamicRenderHook(ap.ID)
 						}
-						return "等待命令输出…"
-					}).Style(
-						s.Font("monospace"),
-						s.FontSize(11.5),
-						s.LineHeight(1.45),
-						s.TextColor(s.Palette.Text),
-						s.BreakAll(true),
-					)
+						tail := clienttools.StripANSI(snap.OutputTail)
+						if strings.TrimSpace(tail) == "" {
+							ui.Text("等待命令输出…").Style(
+								s.Font("monospace"),
+								s.FontSize(11.5),
+								s.LineHeight(1.45),
+								s.TextColor(s.Palette.TextMuted),
+							)
+							return
+						}
+						renderShellTerminalOutput(tail)
+					})
 				})
 
 			stopDisabled := func() bool {
@@ -1106,10 +1151,8 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 				ui.Row().Style(s.Align(s.Center), s.Gap(7)).Children(func() {
 					statusDot(s.Palette.Accent)
 					ui.Text(func() string {
-						if sh != nil && sh.App != nil && sh.App.ApprovalProgress != nil {
-							if snap, ok := sh.App.ApprovalProgress.Get()[ap.ID]; ok && snap.ElapsedMs > 0 {
-								return fmt.Sprintf("正在执行命令… %.1fs", float64(snap.ElapsedMs)/1000.0)
-							}
+						if snap := progressMemo.Get(); snap.ElapsedMs > 0 {
+							return fmt.Sprintf("正在执行命令… %.1fs", float64(snap.ElapsedMs)/1000.0)
 						}
 						return "正在执行命令…"
 					}).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), tnumAttr())
@@ -1193,8 +1236,6 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 				ui.Show(outputExpanded, func() {
 					ui.Column().Style(
 						s.Width(s.Fill),
-						s.MaxHeight(220),
-						s.Overflow(s.Scroll),
 						s.Radius(10),
 						s.Background(canvasSurfaceColor()),
 						s.BorderWidth(1),
@@ -1202,13 +1243,9 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 						s.Padding(8, 10),
 						s.Gap(4),
 					).Children(func() {
-						ui.Text(outputPreview).Selectable().Style(
-							s.Font("monospace"),
-							s.FontSize(11.5),
-							s.LineHeight(1.45),
-							s.TextColor(s.Palette.Text),
-							s.BreakAll(true),
-						)
+						ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(220)).Children(func() {
+							renderShellTerminalOutput(outputPreview)
+						})
 						if outputTruncated {
 							ui.Text("输出较长，已保留首尾关键内容").Style(
 								s.FontSize(11),
@@ -1392,16 +1429,23 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 			})
 
 		case protocol.ToolApprovalExecuting:
-			ui.Dynamic(func() {
-				var prog protocol.ApprovalProgressEventData
+			// P1-9: Slice ApprovalProgress strictly to this card's ID so sibling cards suffer 0 rebuilds.
+			progressMemo := ui.NewMemo(func() protocol.ApprovalProgressEventData {
 				if sh != nil && sh.App != nil && sh.App.ApprovalProgress != nil {
-					prog = sh.App.ApprovalProgress.Get()[ap.ID]
+					return sh.App.ApprovalProgress.Get()[ap.ID]
+				}
+				return protocol.ApprovalProgressEventData{}
+			})
+			ui.Dynamic(func() {
+				prog := progressMemo.Get()
+				if onApprovalProgressDynamicRenderHook != nil {
+					onApprovalProgressDynamicRenderHook(ap.ID)
 				}
 				statusText := strings.TrimSpace(prog.Message)
 				if statusText == "" {
 					statusText = "正在执行…"
 				}
-				outputTail := strings.TrimSpace(prog.OutputTail)
+				outputTail := strings.TrimSpace(clienttools.StripANSI(prog.OutputTail))
 				ui.Column().Style(s.Width(s.Fill), s.PaddingTop(2), s.Gap(6)).Children(func() {
 					ui.Row().Style(
 						s.Width(s.Fill),

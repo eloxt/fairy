@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -12,6 +13,9 @@ import (
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
+
+// summaryCopyResetDelay controls how long summary_card copy buttons show "已复制" (P2-1).
+var summaryCopyResetDelay = 1200 * time.Millisecond
 
 func renderUIWidgetBlock(sh *ShellUI, bot protocol.BotDTO, msgID string, block protocol.UIBlockDTO, _ chatViewBindings) {
 	spec := block.Widget
@@ -236,7 +240,16 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 	if title == "" {
 		title = strings.TrimSpace(fallbackTitle)
 	}
+	ctx := ui.Current()
 	copiedIdx := ui.NewSignal(-1)
+	alive := true
+	var resetTimer *time.Timer
+	ui.OnCleanup(func() {
+		alive = false
+		if resetTimer != nil {
+			resetTimer.Stop()
+		}
+	})
 
 	ui.Column().Label("信息摘要卡片").Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 		// Header: 32x32 softly tinted preset icon + title + tags
@@ -339,8 +352,31 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 								if strings.TrimSpace(payload) == "" {
 									payload = strings.Join(sc.Bullets, "\n")
 								}
-								mygo.Clipboard.WriteText(payload)
+								if sh != nil && sh.WriteClipboard != nil {
+									sh.WriteClipboard(payload)
+								} else {
+									mygo.Clipboard.WriteText(payload)
+								}
 								copiedIdx.Set(actionIdx)
+								if resetTimer != nil {
+									resetTimer.Stop()
+								}
+								delay := summaryCopyResetDelay
+								if delay <= 0 {
+									delay = 1200 * time.Millisecond
+								}
+								resetTimer = time.AfterFunc(delay, func() {
+									if !alive {
+										return
+									}
+									if ctx != nil {
+										ctx.Post(func() {
+											if alive && copiedIdx.Peek() == actionIdx {
+												copiedIdx.Set(-1)
+											}
+										})
+									}
+								})
 							}).
 							Children(func() {
 								ui.Text(func() string {

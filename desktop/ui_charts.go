@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -11,6 +12,104 @@ import (
 
 	"github.com/eloxt/fairy/shared/protocol"
 )
+
+const (
+	chartMaxXAxisLabelRunes = 10
+	chartMaxBottomTicks     = 12
+)
+
+func isFiniteChartValue(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func truncateChartAxisLabel(label string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = chartMaxXAxisLabelRunes
+	}
+	if utf8.RuneCountInString(label) <= maxRunes {
+		return label
+	}
+	r := []rune(label)
+	return string(r[:maxRunes]) + "…"
+}
+
+func thinBottomTicks(ticks []chart.Tick, maxVisible int) []chart.Tick {
+	if maxVisible <= 0 {
+		maxVisible = chartMaxBottomTicks
+	}
+	if len(ticks) <= maxVisible {
+		return ticks
+	}
+	step := (len(ticks) + maxVisible - 1) / maxVisible
+	if step < 2 {
+		step = 2
+	}
+	out := make([]chart.Tick, 0, maxVisible+1)
+	for i := 0; i < len(ticks); i += step {
+		out = append(out, ticks[i])
+	}
+	last := ticks[len(ticks)-1]
+	if out[len(out)-1].At != last.At {
+		out = append(out, last)
+	}
+	return out
+}
+
+func chartHasValidData(spec *protocol.UIChartSpec) bool {
+	if spec == nil || len(spec.Labels) == 0 || len(spec.Series) == 0 {
+		return false
+	}
+	if spec.ChartType == protocol.UIChartTypePie {
+		ser := spec.Series[0]
+		n := len(spec.Labels)
+		if len(ser.Values) < n {
+			n = len(ser.Values)
+		}
+		total := 0.0
+		for i := 0; i < n; i++ {
+			v := ser.Values[i]
+			if isFiniteChartValue(v) && v > 0 {
+				total += v
+			}
+		}
+		return total > 0
+	}
+	n := len(spec.Labels)
+	for _, ser := range spec.Series {
+		lim := len(ser.Values)
+		if lim > n {
+			lim = n
+		}
+		for i := 0; i < lim; i++ {
+			if isFiniteChartValue(ser.Values[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func renderChartEmptyState() {
+	ui.Box().
+		Label("图表空状态").
+		Style(
+			s.Width(s.Fill),
+			s.Height(140),
+			s.Radius(10),
+			s.Background(canvasSurfaceColor()),
+			s.BorderWidth(1),
+			s.BorderColor(insetGroupBorderColor()),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Padding(16),
+		).
+		Children(func() {
+			ui.Text("暂无可展示的数据").Style(
+				s.FontSize(12.5),
+				s.TextColor(s.Palette.TextMuted),
+			)
+		})
+}
 
 type chartSemanticPaletteEntry struct {
 	Tone      string
@@ -116,7 +215,7 @@ func renderUIBlockCard(sh *ShellUI, bot protocol.BotDTO, msgID string, block pro
 
 func renderUIChartBlock(_ *ShellUI, block protocol.UIBlockDTO) {
 	spec := block.Chart
-	if spec == nil || len(spec.Series) == 0 {
+	if spec == nil {
 		return
 	}
 
@@ -165,6 +264,11 @@ func renderUIChartBlock(_ *ShellUI, block protocol.UIBlockDTO) {
 				}
 			})
 
+			if !chartHasValidData(spec) {
+				renderChartEmptyState()
+				return
+			}
+
 			switch spec.ChartType {
 			case protocol.UIChartTypeLine:
 				renderLineChartBody(spec)
@@ -186,6 +290,9 @@ func chartDataBounds(spec *protocol.UIChartSpec) (float64, float64) {
 			for _, ser := range spec.Series {
 				if i < len(ser.Values) {
 					v := ser.Values[i]
+					if !isFiniteChartValue(v) {
+						continue
+					}
 					if v >= 0 {
 						posSum += v
 					} else {
@@ -295,12 +402,14 @@ func renderBarChartBody(spec *protocol.UIChartSpec) {
 
 	axes := chart.Axes{
 		Left:   yTicks,
-		Bottom: xScale.Ticks(),
+		Bottom: thinBottomTicks(xScale.Ticks(), chartMaxBottomTicks),
 		Gap:    6,
 		Label: func(side chart.Side, t chart.Tick) {
 			txt := t.Label
 			if side == chart.Left {
 				txt = formatChartNumber(t.Value)
+			} else if side == chart.Bottom {
+				txt = truncateChartAxisLabel(txt, chartMaxXAxisLabelRunes)
 			}
 			ui.Text(txt).Style(
 				s.FontSize(11),
@@ -311,121 +420,139 @@ func renderBarChartBody(spec *protocol.UIChartSpec) {
 		},
 	}
 
-	chart.Plot(axes, func(area ui.Element) {
-		area.Label("柱状图绘图区")
-		area.Draw(func(p *ui.Painter, r ui.Rect) {
-			gridCol := chartGridlineColor()
-			for _, tk := range yTicks {
-				yPos := chart.Y(r, tk.At)
-				p.Line(r.X, yPos, r.X+r.W, yPos, 1, gridCol)
-			}
-		})
+	ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative)).Children(func() {
+		chart.Plot(axes, func(area ui.Element) {
+			area.Label("柱状图绘图区")
+			area.Draw(func(p *ui.Painter, r ui.Rect) {
+				gridCol := chartGridlineColor()
+				for _, tk := range yTicks {
+					yPos := chart.Y(r, tk.At)
+					p.Line(r.X, yPos, r.X+r.W, yPos, 1, gridCol)
+				}
+			})
 
-		seriesCount := len(spec.Series)
-		if spec.Stacked && seriesCount > 1 {
-			for li := 0; li < nLabels; li++ {
-				band := xScale.Band(li)
-				posAcc := 0.0
-				negAcc := 0.0
-				for si, ser := range spec.Series {
-					if li >= len(ser.Values) {
-						continue
+			seriesCount := len(spec.Series)
+			if spec.Stacked && seriesCount > 1 {
+				for li := 0; li < nLabels; li++ {
+					band := xScale.Band(li)
+					posAcc := 0.0
+					negAcc := 0.0
+					for si, ser := range spec.Series {
+						if li >= len(ser.Values) {
+							continue
+						}
+						v := ser.Values[li]
+						if !isFiniteChartValue(v) {
+							continue
+						}
+						col := chartToneColor(ser.SemanticTone, si)
+						var ySpan chart.Span
+						if v >= 0 {
+							ySpan = yScale.Span(posAcc, posAcc+v)
+							posAcc += v
+						} else {
+							ySpan = yScale.Span(negAcc+v, negAcc)
+							negAcc += v
+						}
+						radiusAttr := s.Radius(0)
+						if si == seriesCount-1 {
+							radiusAttr = s.Radius(4, 4, 0, 0)
+						}
+						chart.Rect(band, ySpan).Style(s.Background(col), radiusAttr)
 					}
-					v := ser.Values[li]
-					col := chartToneColor(ser.SemanticTone, si)
-					var ySpan chart.Span
-					if v >= 0 {
-						ySpan = yScale.Span(posAcc, posAcc+v)
-						posAcc += v
-					} else {
-						ySpan = yScale.Span(negAcc+v, negAcc)
-						negAcc += v
+				}
+			} else {
+				for li := 0; li < nLabels; li++ {
+					band := xScale.Band(li)
+					bandW := band.Hi - band.Lo
+					// Keep crisp ~4px-equivalent inter-series breathing gap inside each category band
+					gapFrac := float32(0)
+					if seriesCount > 1 {
+						gapFrac = bandW * 0.08
+						if gapFrac > 0.015 {
+							gapFrac = 0.015
+						}
 					}
-					radiusAttr := s.Radius(0)
-					if si == seriesCount-1 {
-						radiusAttr = s.Radius(4, 4, 0, 0)
+					totalGap := gapFrac * float32(seriesCount-1)
+					barW := (bandW - totalGap) / float32(seriesCount)
+					if barW < 0.004 {
+						barW = bandW / float32(seriesCount)
+						gapFrac = 0
 					}
-					chart.Rect(band, ySpan).Style(s.Background(col), radiusAttr)
+					for si, ser := range spec.Series {
+						if li >= len(ser.Values) {
+							continue
+						}
+						v := ser.Values[li]
+						if !isFiniteChartValue(v) {
+							continue
+						}
+						col := chartToneColor(ser.SemanticTone, si)
+						xStart := band.Lo + float32(si)*(barW+gapFrac)
+						xSpan := chart.Span{Lo: xStart, Hi: xStart + barW}
+						ySpan := yScale.Span(0, v)
+						chart.Rect(xSpan, ySpan).Style(
+							s.Background(col),
+							s.Radius(4, 4, 0, 0),
+						)
+					}
 				}
 			}
-		} else {
-			for li := 0; li < nLabels; li++ {
-				band := xScale.Band(li)
-				bandW := band.Hi - band.Lo
-				// Keep crisp ~4px-equivalent inter-series breathing gap inside each category band
-				gapFrac := float32(0)
-				if seriesCount > 1 {
-					gapFrac = bandW * 0.08
-					if gapFrac > 0.015 {
-						gapFrac = 0.015
-					}
-				}
-				totalGap := gapFrac * float32(seriesCount-1)
-				barW := (bandW - totalGap) / float32(seriesCount)
-				if barW < 0.004 {
-					barW = bandW / float32(seriesCount)
-					gapFrac = 0
-				}
-				for si, ser := range spec.Series {
-					if li >= len(ser.Values) {
-						continue
-					}
-					v := ser.Values[li]
-					col := chartToneColor(ser.SemanticTone, si)
-					xStart := band.Lo + float32(si)*(barW+gapFrac)
-					xSpan := chart.Span{Lo: xStart, Hi: xStart + barW}
-					ySpan := yScale.Span(0, v)
-					chart.Rect(xSpan, ySpan).Style(
-						s.Background(col),
-						s.Radius(4, 4, 0, 0),
-					)
-				}
-			}
-		}
 
-		chart.Select(area, chart.Selection{
-			Index: selIdx,
-			Xs:    func() []float32 { return xs },
-			Describe: func(i int) string {
+			chart.Select(area, chart.Selection{
+				Index: selIdx,
+				Xs:    func() []float32 { return xs },
+				Describe: func(i int) string {
+					if i < 0 || i >= nLabels {
+						return ""
+					}
+					var parts []string
+					for _, ser := range spec.Series {
+						if i < len(ser.Values) && isFiniteChartValue(ser.Values[i]) {
+							parts = append(parts, fmt.Sprintf("%s %s", ser.Name, formatChartValueWithUnit(ser.Values[i], spec.Unit)))
+						}
+					}
+					return spec.Labels[i] + ": " + strings.Join(parts, ", ")
+				},
+			})
+
+			ui.Dynamic(func() {
+				i := selIdx.Get()
 				if i < 0 || i >= nLabels {
-					return ""
+					return
 				}
-				var parts []string
-				for _, ser := range spec.Series {
-					if i < len(ser.Values) {
-						parts = append(parts, fmt.Sprintf("%s %s", ser.Name, formatChartValueWithUnit(ser.Values[i], spec.Unit)))
-					}
-				}
-				return spec.Labels[i] + ": " + strings.Join(parts, ", ")
-			},
-		})
+				chart.RuleX(xs[i], 1).Style(s.Background(s.Palette.Border))
+			})
+		}).Style(s.Width(s.Fill), s.Height(220))
 
+		// P1-2: Absolute-positioned overlay tooltip (0px card height jitter on hover)
 		ui.Dynamic(func() {
 			i := selIdx.Get()
 			if i < 0 || i >= nLabels {
 				return
 			}
-			chart.RuleX(xs[i], 1).Style(s.Background(s.Palette.Border))
-		})
-	}).Style(s.Width(s.Fill), s.Height(220))
-
-	// Hover tooltip strip (renders exact tnum values on pointer/keyboard hover)
-	ui.Dynamic(func() {
-		i := selIdx.Get()
-		if i < 0 || i >= nLabels {
-			return
-		}
-		rows := make([]chartTooltipRow, 0, len(spec.Series))
-		for si, ser := range spec.Series {
-			if i < len(ser.Values) {
-				rows = append(rows, chartTooltipRow{
-					Label: ser.Name,
-					Value: formatChartValueWithUnit(ser.Values[i], spec.Unit),
-					Color: chartToneColor(ser.SemanticTone, si),
-				})
+			rows := make([]chartTooltipRow, 0, len(spec.Series))
+			for si, ser := range spec.Series {
+				if i < len(ser.Values) && isFiniteChartValue(ser.Values[i]) {
+					rows = append(rows, chartTooltipRow{
+						Label: ser.Name,
+						Value: formatChartValueWithUnit(ser.Values[i], spec.Unit),
+						Color: chartToneColor(ser.SemanticTone, si),
+					})
+				}
 			}
-		}
-		renderChartTooltipCard(spec.Labels[i], rows)
+			if len(rows) == 0 {
+				return
+			}
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Top(8),
+				s.Right(8),
+				s.ZIndex(6),
+			).PassThrough(true).Children(func() {
+				renderChartTooltipCard(spec.Labels[i], rows)
+			})
+		})
 	})
 
 	// Series legend (shown when multiple series or named series)
@@ -453,7 +580,7 @@ func renderLineChartBody(spec *protocol.UIChartSpec) {
 	for si, ser := range spec.Series {
 		ys := make([]float32, nLabels)
 		for i := 0; i < nLabels; i++ {
-			if i < len(ser.Values) {
+			if i < len(ser.Values) && isFiniteChartValue(ser.Values[i]) {
 				ys[i] = yScale.At(ser.Values[i])
 			} else {
 				ys[i] = float32(math.NaN())
@@ -464,12 +591,14 @@ func renderLineChartBody(spec *protocol.UIChartSpec) {
 
 	axes := chart.Axes{
 		Left:   yTicks,
-		Bottom: xScale.Ticks(),
+		Bottom: thinBottomTicks(xScale.Ticks(), chartMaxBottomTicks),
 		Gap:    6,
 		Label: func(side chart.Side, t chart.Tick) {
 			txt := t.Label
 			if side == chart.Left {
 				txt = formatChartNumber(t.Value)
+			} else if side == chart.Bottom {
+				txt = truncateChartAxisLabel(txt, chartMaxXAxisLabelRunes)
 			}
 			ui.Text(txt).Style(
 				s.FontSize(11),
@@ -480,87 +609,100 @@ func renderLineChartBody(spec *protocol.UIChartSpec) {
 		},
 	}
 
-	chart.Plot(axes, func(area ui.Element) {
-		area.Label("折线图绘图区")
-		area.Draw(func(p *ui.Painter, r ui.Rect) {
-			gridCol := chartGridlineColor()
-			for _, tk := range yTicks {
-				yPos := chart.Y(r, tk.At)
-				p.Line(r.X, yPos, r.X+r.W, yPos, 1, gridCol)
-			}
-			for si, ser := range spec.Series {
-				ys := seriesYs[si]
-				if len(ys) == 0 {
-					continue
+	ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative)).Children(func() {
+		chart.Plot(axes, func(area ui.Element) {
+			area.Label("折线图绘图区")
+			area.Draw(func(p *ui.Painter, r ui.Rect) {
+				gridCol := chartGridlineColor()
+				for _, tk := range yTicks {
+					yPos := chart.Y(r, tk.At)
+					p.Line(r.X, yPos, r.X+r.W, yPos, 1, gridCol)
 				}
-				if spec.ShowArea {
-					fillCol := chartToneAreaFill(ser.SemanticTone, si)
-					p.FillPath(chart.Area(r, xs, nil, ys, chart.CurveMonotone), fillCol)
-				}
-				strokeCol := chartToneColor(ser.SemanticTone, si)
-				p.StrokePath(chart.Line(r, xs, ys, chart.CurveMonotone), 2, strokeCol)
-			}
-		})
-
-		// 3.5px-radius (7x7) crisp data points
-		for si, ser := range spec.Series {
-			col := chartToneColor(ser.SemanticTone, si)
-			ys := seriesYs[si]
-			for i := 0; i < nLabels && i < len(ys); i++ {
-				if math.IsNaN(float64(ys[i])) {
-					continue
-				}
-				chart.Point(xs[i], ys[i], 7, 7).Style(
-					s.Radius(999),
-					s.Background(col),
-					s.BorderWidth(1.5),
-					s.BorderColor(insetGroupBgColor()),
-				)
-			}
-		}
-
-		chart.Select(area, chart.Selection{
-			Index: selIdx,
-			Xs:    func() []float32 { return xs },
-			Describe: func(i int) string {
-				if i < 0 || i >= nLabels {
-					return ""
-				}
-				var parts []string
-				for _, ser := range spec.Series {
-					if i < len(ser.Values) {
-						parts = append(parts, fmt.Sprintf("%s %s", ser.Name, formatChartValueWithUnit(ser.Values[i], spec.Unit)))
+				for si, ser := range spec.Series {
+					ys := seriesYs[si]
+					if len(ys) == 0 {
+						continue
 					}
+					if spec.ShowArea {
+						fillCol := chartToneAreaFill(ser.SemanticTone, si)
+						p.FillPath(chart.Area(r, xs, nil, ys, chart.CurveMonotone), fillCol)
+					}
+					strokeCol := chartToneColor(ser.SemanticTone, si)
+					p.StrokePath(chart.Line(r, xs, ys, chart.CurveMonotone), 2, strokeCol)
 				}
-				return spec.Labels[i] + ": " + strings.Join(parts, ", ")
-			},
-		})
+			})
 
+			// 3.5px-radius (7x7) crisp data points
+			for si, ser := range spec.Series {
+				col := chartToneColor(ser.SemanticTone, si)
+				ys := seriesYs[si]
+				for i := 0; i < nLabels && i < len(ys); i++ {
+					if math.IsNaN(float64(ys[i])) || math.IsInf(float64(ys[i]), 0) {
+						continue
+					}
+					chart.Point(xs[i], ys[i], 7, 7).Style(
+						s.Radius(999),
+						s.Background(col),
+						s.BorderWidth(1.5),
+						s.BorderColor(insetGroupBgColor()),
+					)
+				}
+			}
+
+			chart.Select(area, chart.Selection{
+				Index: selIdx,
+				Xs:    func() []float32 { return xs },
+				Describe: func(i int) string {
+					if i < 0 || i >= nLabels {
+						return ""
+					}
+					var parts []string
+					for _, ser := range spec.Series {
+						if i < len(ser.Values) && isFiniteChartValue(ser.Values[i]) {
+							parts = append(parts, fmt.Sprintf("%s %s", ser.Name, formatChartValueWithUnit(ser.Values[i], spec.Unit)))
+						}
+					}
+					return spec.Labels[i] + ": " + strings.Join(parts, ", ")
+				},
+			})
+
+			ui.Dynamic(func() {
+				i := selIdx.Get()
+				if i < 0 || i >= nLabels {
+					return
+				}
+				chart.RuleX(xs[i], 1).Style(s.Background(s.Palette.Border))
+			})
+		}).Style(s.Width(s.Fill), s.Height(220))
+
+		// P1-2: Absolute-positioned overlay tooltip (0px card height jitter on hover)
 		ui.Dynamic(func() {
 			i := selIdx.Get()
 			if i < 0 || i >= nLabels {
 				return
 			}
-			chart.RuleX(xs[i], 1).Style(s.Background(s.Palette.Border))
-		})
-	}).Style(s.Width(s.Fill), s.Height(220))
-
-	ui.Dynamic(func() {
-		i := selIdx.Get()
-		if i < 0 || i >= nLabels {
-			return
-		}
-		rows := make([]chartTooltipRow, 0, len(spec.Series))
-		for si, ser := range spec.Series {
-			if i < len(ser.Values) {
-				rows = append(rows, chartTooltipRow{
-					Label: ser.Name,
-					Value: formatChartValueWithUnit(ser.Values[i], spec.Unit),
-					Color: chartToneColor(ser.SemanticTone, si),
-				})
+			rows := make([]chartTooltipRow, 0, len(spec.Series))
+			for si, ser := range spec.Series {
+				if i < len(ser.Values) && isFiniteChartValue(ser.Values[i]) {
+					rows = append(rows, chartTooltipRow{
+						Label: ser.Name,
+						Value: formatChartValueWithUnit(ser.Values[i], spec.Unit),
+						Color: chartToneColor(ser.SemanticTone, si),
+					})
+				}
 			}
-		}
-		renderChartTooltipCard(spec.Labels[i], rows)
+			if len(rows) == 0 {
+				return
+			}
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Top(8),
+				s.Right(8),
+				s.ZIndex(6),
+			).PassThrough(true).Children(func() {
+				renderChartTooltipCard(spec.Labels[i], rows)
+			})
+		})
 	})
 
 	if len(spec.Series) > 1 || (len(spec.Series) == 1 && strings.TrimSpace(spec.Series[0].Name) != "") {
@@ -592,121 +734,130 @@ func renderPieChartBody(spec *protocol.UIChartSpec) {
 	isDonut := spec.Donut == nil || *spec.Donut
 	hoveredSlice := ui.NewSignal(-1)
 
-	var lastRect ui.Rect
-	ring := ui.Box().
-		Label("饼图绘图区").
-		Style(
-			s.Width(s.Fill),
-			s.Height(216),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-		)
-
-	ring.Draw(func(p *ui.Painter, r ui.Rect) {
-		lastRect = r
-		cx := r.X + r.W/2
-		cy := r.Y + r.H/2
-		outer := min(r.W, r.H)/2 - 10
-		if outer < 24 {
-			outer = 24
-		}
-		inner := float32(0)
-		if isDonut {
-			inner = outer * 0.52
-		}
-		hi := hoveredSlice.Peek()
-		for i, sl := range slices {
-			o := outer
-			if i == hi {
-				o += 4
-			}
-			col := chartToneColor("", i)
-			p.FillPath(chart.Sector(cx, cy, inner, o, sl), col)
-		}
-	})
-
-	ring.OnPointerMove(func(px, py float32) {
-		if lastRect.W <= 0 || lastRect.H <= 0 {
-			return
-		}
-		outer := min(lastRect.W, lastRect.H)/2 - 10
-		if outer < 24 {
-			outer = 24
-		}
-		inner := float32(0)
-		if isDonut {
-			inner = outer * 0.52
-		}
-		dx := px - lastRect.W/2
-		dy := py - lastRect.H/2
-		if idx, ok := chart.SliceAt(slices, dx, dy, inner, outer+4); ok {
-			if hoveredSlice.Peek() != idx {
-				hoveredSlice.Set(idx)
-			}
-			return
-		}
-		if hoveredSlice.Peek() != -1 {
-			hoveredSlice.Set(-1)
-		}
-	})
-	ring.OnHover(func(in bool) {
-		if !in && hoveredSlice.Peek() != -1 {
-			hoveredSlice.Set(-1)
-		}
-	})
-	ui.Effect(func() {
-		_ = hoveredSlice.Get()
-		ring.Repaint()
-	})
-
-	centerLabel := strings.TrimSpace(spec.CenterLabel)
-	centerValue := strings.TrimSpace(spec.CenterValue)
-	if isDonut && centerLabel == "" && centerValue == "" && total > 0 {
-		centerLabel = "合计"
-		centerValue = formatChartValueWithUnit(total, spec.Unit)
-	}
-	if isDonut && (centerLabel != "" || centerValue != "") {
-		ring.Children(func() {
-			ui.Column().Style(
+	ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative)).Children(func() {
+		var lastRect ui.Rect
+		ring := ui.Box().
+			Label("饼图绘图区").
+			Style(
+				s.Width(s.Fill),
+				s.Height(216),
 				s.Align(s.Center),
 				s.Justify(s.Center),
-				s.Gap(1),
-			).PassThrough(true).Children(func() {
-				if centerValue != "" {
-					ui.Text(centerValue).Style(
-						s.FontSize(16),
-						s.FontWeight(s.Semibold),
-						s.TextColor(s.Palette.Text),
-						tnumAttr(),
-					)
-				}
-				if centerLabel != "" {
-					ui.Text(centerLabel).Style(
-						s.FontSize(11),
-						s.TextColor(s.Palette.TextMuted),
-					)
-				}
-			})
-		})
-	}
+			)
 
-	// Hover tooltip for pie slice
-	ui.Dynamic(func() {
-		i := hoveredSlice.Get()
-		if i < 0 || i >= n {
-			return
+		ring.Draw(func(p *ui.Painter, r ui.Rect) {
+			lastRect = r
+			cx := r.X + r.W/2
+			cy := r.Y + r.H/2
+			outer := min(r.W, r.H)/2 - 10
+			if outer < 24 {
+				outer = 24
+			}
+			inner := float32(0)
+			if isDonut {
+				inner = outer * 0.52
+			}
+			hi := hoveredSlice.Peek()
+			for i, sl := range slices {
+				o := outer
+				if i == hi {
+					o += 4
+				}
+				col := chartToneColor("", i)
+				p.FillPath(chart.Sector(cx, cy, inner, o, sl), col)
+			}
+		})
+
+		ring.OnPointerMove(func(px, py float32) {
+			if lastRect.W <= 0 || lastRect.H <= 0 {
+				return
+			}
+			outer := min(lastRect.W, lastRect.H)/2 - 10
+			if outer < 24 {
+				outer = 24
+			}
+			inner := float32(0)
+			if isDonut {
+				inner = outer * 0.52
+			}
+			dx := px - lastRect.W/2
+			dy := py - lastRect.H/2
+			if idx, ok := chart.SliceAt(slices, dx, dy, inner, outer+4); ok {
+				if hoveredSlice.Peek() != idx {
+					hoveredSlice.Set(idx)
+				}
+				return
+			}
+			if hoveredSlice.Peek() != -1 {
+				hoveredSlice.Set(-1)
+			}
+		})
+		ring.OnHover(func(in bool) {
+			if !in && hoveredSlice.Peek() != -1 {
+				hoveredSlice.Set(-1)
+			}
+		})
+		ui.Effect(func() {
+			_ = hoveredSlice.Get()
+			ring.Repaint()
+		})
+
+		centerLabel := strings.TrimSpace(spec.CenterLabel)
+		centerValue := strings.TrimSpace(spec.CenterValue)
+		if isDonut && centerLabel == "" && centerValue == "" && total > 0 {
+			centerLabel = "合计"
+			centerValue = formatChartValueWithUnit(total, spec.Unit)
 		}
-		pct := 0.0
-		if total > 0 {
-			pct = values[i] / total * 100
+		if isDonut && (centerLabel != "" || centerValue != "") {
+			ring.Children(func() {
+				ui.Column().Style(
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Gap(1),
+				).PassThrough(true).Children(func() {
+					if centerValue != "" {
+						ui.Text(centerValue).Style(
+							s.FontSize(16),
+							s.FontWeight(s.Semibold),
+							s.TextColor(s.Palette.Text),
+							tnumAttr(),
+						)
+					}
+					if centerLabel != "" {
+						ui.Text(centerLabel).Style(
+							s.FontSize(11),
+							s.TextColor(s.Palette.TextMuted),
+						)
+					}
+				})
+			})
 		}
-		valStr := fmt.Sprintf("%s (%.1f%%)", formatChartValueWithUnit(values[i], spec.Unit), pct)
-		renderChartTooltipCard("", []chartTooltipRow{
-			{
-				Label: spec.Labels[i],
-				Value: valStr,
-				Color: chartToneColor("", i),
-			},
+
+		// P1-2: Absolute-positioned overlay tooltip for pie slice (0px card height jitter)
+		ui.Dynamic(func() {
+			i := hoveredSlice.Get()
+			if i < 0 || i >= n {
+				return
+			}
+			pct := 0.0
+			if total > 0 {
+				pct = values[i] / total * 100
+			}
+			valStr := fmt.Sprintf("%s (%.1f%%)", formatChartValueWithUnit(values[i], spec.Unit), pct)
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Top(8),
+				s.Right(8),
+				s.ZIndex(6),
+			).PassThrough(true).Children(func() {
+				renderChartTooltipCard("", []chartTooltipRow{
+					{
+						Label: spec.Labels[i],
+						Value: valStr,
+						Color: chartToneColor("", i),
+					},
+				})
+			})
 		})
 	})
 

@@ -54,6 +54,8 @@ type standaloneWindowEntry struct {
 	botID    string
 	handle   StandaloneWindowHandle
 	lightbox *lightboxState
+	offFocus func()
+	offBlur  func()
 	closed   bool
 }
 
@@ -108,12 +110,13 @@ func (m *StandaloneWindowManager) OpenOrFocus(botID string) bool {
 	inspectorOpen := ui.NewSignal(false)
 	inspectorTab := ui.NewSignal(InspectorTabMemory)
 	chatSearchOpen := ui.NewSignal(false)
+	windowFocused := ui.NewSignal(true)
 	standaloneLightbox := newLightboxState()
 	m.mu.Lock()
 	entry.lightbox = standaloneLightbox
 	m.mu.Unlock()
 
-	opts := buildStandaloneWindowOptions(m.sh, bot.ID, bot.Name, inspectorOpen, inspectorTab, chatSearchOpen, standaloneLightbox, func(nextTitle string) {
+	opts := buildStandaloneWindowOptions(m.sh, bot.ID, bot.Name, inspectorOpen, inspectorTab, chatSearchOpen, windowFocused, standaloneLightbox, func(nextTitle string) {
 		m.mu.Lock()
 		cur := m.windows[botID]
 		var h StandaloneWindowHandle
@@ -130,12 +133,25 @@ func (m *StandaloneWindowManager) OpenOrFocus(botID string) bool {
 		m.mu.Lock()
 		entry.closed = true
 		lb := entry.lightbox
+		offF := entry.offFocus
+		offB := entry.offBlur
+		entry.offFocus = nil
+		entry.offBlur = nil
 		if cur, ok := m.windows[botID]; ok && cur == entry {
 			delete(m.windows, botID)
 		}
 		m.mu.Unlock()
+		if offF != nil {
+			offF()
+		}
+		if offB != nil {
+			offB()
+		}
 		if lb != nil && m.sh != nil && m.sh.App != nil {
-			m.sh.App.RunOnUI(func() { lb.Close() })
+			m.sh.App.RunOnUI(func() {
+				windowFocused.Set(false)
+				lb.Close()
+			})
 		}
 		if m.sh != nil && m.sh.App != nil {
 			m.sh.App.ClearMemoryConflictForWindow("standalone:" + botID)
@@ -143,12 +159,39 @@ func (m *StandaloneWindowManager) OpenOrFocus(botID string) bool {
 	}
 
 	handle := factory(opts, onClosed)
+	var offFocus, offBlur func()
+	if mh, ok := handle.(*mygoStandaloneHandle); ok && mh.w != nil {
+		windowFocused.Set(mh.w.IsFocused())
+		offFocus = mh.w.OnFocus(func() {
+			if m.sh != nil && m.sh.App != nil {
+				m.sh.App.RunOnUI(func() { windowFocused.Set(true) })
+				m.sh.App.KickClientToolsWS()
+			} else {
+				windowFocused.Set(true)
+			}
+		})
+		offBlur = mh.w.OnBlur(func() {
+			if m.sh != nil && m.sh.App != nil {
+				m.sh.App.RunOnUI(func() { windowFocused.Set(false) })
+			} else {
+				windowFocused.Set(false)
+			}
+		})
+	}
 	m.mu.Lock()
 	if cur, ok := m.windows[botID]; ok && cur == entry {
 		entry.handle = handle
+		entry.offFocus = offFocus
+		entry.offBlur = offBlur
 	} else if handle != nil && !handle.IsDestroyed() {
 		// Entry was closed concurrently while creating -> tear down immediately.
 		m.mu.Unlock()
+		if offFocus != nil {
+			offFocus()
+		}
+		if offBlur != nil {
+			offBlur()
+		}
 		handle.Close()
 		return false
 	}
@@ -265,6 +308,7 @@ func buildStandaloneWindowOptions(
 	inspectorOpen *ui.Signal[bool],
 	inspectorTab *ui.Signal[int],
 	chatSearchOpen *ui.Signal[bool],
+	windowFocused *ui.Signal[bool],
 	lightbox *lightboxState,
 	onTitleChange func(string),
 ) mygo.WindowOptions {
@@ -281,7 +325,7 @@ func buildStandaloneWindowOptions(
 		Vibrancy:        mygo.VibrancyNone,
 		BackgroundColor: "light-dark(#ffffff, #131316)",
 		Content: ui.View(func() {
-			renderStandaloneBotViewWithLightbox(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, lightbox, onTitleChange)
+			renderStandaloneBotViewWithFocus(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, windowFocused, lightbox, onTitleChange)
 		}),
 	}
 	if sh.IsMacOS() {
@@ -317,6 +361,19 @@ func renderStandaloneBotViewWithLightbox(
 	inspectorOpen *ui.Signal[bool],
 	inspectorTab *ui.Signal[int],
 	chatSearchOpen *ui.Signal[bool],
+	lightbox *lightboxState,
+	onTitleChange func(string),
+) {
+	renderStandaloneBotViewWithFocus(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, nil, lightbox, onTitleChange)
+}
+
+func renderStandaloneBotViewWithFocus(
+	sh *ShellUI,
+	botID string,
+	inspectorOpen *ui.Signal[bool],
+	inspectorTab *ui.Signal[int],
+	chatSearchOpen *ui.Signal[bool],
+	windowFocused *ui.Signal[bool],
 	lightbox *lightboxState,
 	onTitleChange func(string),
 ) {
@@ -421,6 +478,9 @@ func renderStandaloneBotViewWithLightbox(
 	})
 
 	bindings := standaloneChatBindings(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, winWidthMemo, lightbox)
+	bindings.WindowFocused = windowFocused
+	standaloneHugeModal := newHugeMessageModalState()
+	bindings.HugeMsgModal = standaloneHugeModal
 	inspectorDragging := ui.NewSignal(false)
 
 	dockedWidthMemo := ui.NewMemo(func() float32 {
@@ -482,7 +542,8 @@ func renderStandaloneBotViewWithLightbox(
 		})
 	})
 
-	// P1-2: Standalone 409 Memory Conflict modal & V2.1 Lightbox scoped strictly to this standalone window.
+	// P1-2: Standalone 409 Memory Conflict modal, V2.1 Lightbox & P1-3 Huge Message modal scoped strictly to this standalone window.
 	renderMemoryConflictDialog(sh, bindings.SourceWindowID)
 	renderLightboxOverlay(sh, lightbox)
+	renderHugeMessageModalWithState(sh, standaloneHugeModal)
 }

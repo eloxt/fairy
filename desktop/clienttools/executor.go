@@ -67,15 +67,18 @@ type Dependencies struct {
 	Permission            PermissionChecker
 	Clipboard             ClipboardProvider
 	Resource              ResourceOpener
-	ShellProgressInterval time.Duration // optional; defaults to 250ms
+	ShellProgressInterval        time.Duration // optional; defaults to 250ms
+	ShellSilentHeartbeatInterval time.Duration // optional; defaults to 1s
 }
 
 // Executor runs V2.4-B/V2.4-C native client tools with local defense-in-depth checks.
 type Executor struct {
-	getConfig             func() ConfigSnapshot
-	deps                  Dependencies
-	shells                *ShellSessionManager
-	shellProgressInterval time.Duration
+	getConfig                    func() ConfigSnapshot
+	deps                         Dependencies
+	shells                       *ShellSessionManager
+	fileLocks                    *pathLockTable
+	shellProgressInterval        time.Duration
+	shellSilentHeartbeatInterval time.Duration
 }
 
 func NewExecutor(getConfig func() ConfigSnapshot, deps Dependencies) *Executor {
@@ -95,10 +98,12 @@ func NewExecutor(getConfig func() ConfigSnapshot, deps Dependencies) *Executor {
 		deps.Resource = nativeResourceOpener{}
 	}
 	return &Executor{
-		getConfig:             getConfig,
-		deps:                  deps,
-		shells:                NewShellSessionManager(),
-		shellProgressInterval: deps.ShellProgressInterval,
+		getConfig:                    getConfig,
+		deps:                         deps,
+		shells:                       NewShellSessionManager(),
+		fileLocks:                    newPathLockTable(),
+		shellProgressInterval:        deps.ShellProgressInterval,
+		shellSilentHeartbeatInterval: deps.ShellSilentHeartbeatInterval,
 	}
 }
 

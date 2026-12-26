@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -25,8 +26,10 @@ const (
 	shellRingBufferCapBytes    = 2 << 20 // 2 MiB
 	maxConcurrentBgShells      = 4
 	shellSessionRetention      = 10 * time.Minute
-	shellProgressInterval      = 250 * time.Millisecond
-	shellProgressTailMaxBytes  = 4096
+	shellProgressInterval        = 250 * time.Millisecond
+	shellSilentHeartbeatInterval = 1 * time.Second
+	shellScratchRetention        = 7 * 24 * time.Hour
+	shellProgressTailMaxBytes    = 4096
 	shellOutputPreviewMaxRunes = 8000
 	defaultShellOutputLimit    = 30000
 	maxShellOutputLimit        = 65536
@@ -157,6 +160,43 @@ func (r *shellRingBuffer) ReadFrom(cursor int64, limitBytes int) (chunk string, 
 	return string(trimLeadingIncompleteUTF8(slice)), nextCursor, dropped
 }
 
+// stderrTagWriter forwards stderr bytes to the shared ring buffer while prefixing
+// each non-empty line with ShellStderrLinePrefix ("[stderr] ") so UI cards can tint
+// stderr lines in soft red while preserving chronological stdout/stderr ordering.
+type stderrTagWriter struct {
+	ring        *shellRingBuffer
+	mu          sync.Mutex
+	atLineStart bool
+}
+
+func newStderrTagWriter(ring *shellRingBuffer) *stderrTagWriter {
+	return &stderrTagWriter{ring: ring, atLineStart: true}
+}
+
+func (w *stderrTagWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	var out []byte
+	out = make([]byte, 0, len(p)+len(ShellStderrLinePrefix)*2)
+	for _, b := range p {
+		if w.atLineStart && b != '\n' && b != '\r' {
+			out = append(out, ShellStderrLinePrefix...)
+			w.atLineStart = false
+		}
+		out = append(out, b)
+		if b == '\n' {
+			w.atLineStart = true
+		}
+	}
+	if _, err := w.ring.Write(out); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
 func trimLeadingIncompleteUTF8(b []byte) []byte {
 	for len(b) > 0 && !utf8.RuneStart(b[0]) {
 		b = b[1:]
@@ -471,6 +511,9 @@ func resolveShellCWD(cfg ConfigSnapshot, rawCWD string) (absCWD string, relDispl
 			code, msg := mapFileSecurityError(err)
 			return "", "", code, "工作目录校验失败：" + msg
 		}
+		if errCode, errMsg := verifyExistingShellDir(res.RealPath); errCode != "" {
+			return "", "", errCode, errMsg
+		}
 		return res.RealPath, res.DisplayPath, "", ""
 	}
 
@@ -480,10 +523,26 @@ func resolveShellCWD(cfg ConfigSnapshot, rawCWD string) (absCWD string, relDispl
 			RequireDir: true,
 		})
 		if err == nil && res.RealPath != "" {
-			return res.RealPath, res.DisplayPath, "", ""
+			if errCode, _ := verifyExistingShellDir(res.RealPath); errCode == "" {
+				return res.RealPath, res.DisplayPath, "", ""
+			}
 		}
 	}
-	return "", "", "directory_required", "已配置的授权文件夹均不可访问，无法确定命令工作目录。"
+	return "", "", "directory_required", "已配置的授权文件夹均不可访问或已被删除，无法确定命令工作目录。"
+}
+
+func verifyExistingShellDir(absDir string) (string, string) {
+	st, err := os.Stat(absDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "cwd_not_found", "工作目录不存在或已被删除，请检查授权文件夹路径。"
+		}
+		return "cwd_inaccessible", fmt.Sprintf("无法访问工作目录：%v", err)
+	}
+	if !st.IsDir() {
+		return "directory_required", "指定的工作目录不是有效的文件夹。"
+	}
+	return "", ""
 }
 
 var shellEnvBlockedPrefixes = []string{
@@ -504,10 +563,11 @@ var shellEnvBlockedPrefixes = []string{
 }
 
 var shellEnvBlockedExact = map[string]struct{}{
-	"DATABASE_URL": {},
-	"REDIS_URL":    {},
-	"PGPASSWORD":   {},
-	"MYSQL_PWD":    {},
+	"DATABASE_URL":         {},
+	"REDIS_URL":            {},
+	"PGPASSWORD":           {},
+	"MYSQL_PWD":            {},
+	"__CFBUNDLEIDENTIFIER": {},
 }
 
 var shellEnvBlockedSubstrings = []string{
@@ -544,10 +604,55 @@ func isSensitiveShellEnvKey(key string) bool {
 	return false
 }
 
-// sanitizeShellEnv removes sensitive credential, token, secret, database, and dynamic-loader
-// environment variables before spawning child shell processes while keeping safe runtime vars (PATH, HOME, LANG, etc.).
+var shellScratchSweepOnce sync.Once
+
+// prepareShellScratchDir returns an app-owned temporary scratch directory for child shell
+// processes (TMPDIR/TMP/TEMP) and schedules a once-per-process cleanup of entries older than 7 days.
+func prepareShellScratchDir() string {
+	base, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, "fairy", "shell-scratch")
+	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+		return ""
+	}
+	shellScratchSweepOnce.Do(func() {
+		go pruneOldScratchEntries(dir, shellScratchRetention, time.Now())
+	})
+	return dir
+}
+
+// pruneOldScratchEntries removes files and subdirectories inside dir whose ModTime is older than maxAge.
+func pruneOldScratchEntries(dir string, maxAge time.Duration, now time.Time) {
+	if strings.TrimSpace(dir) == "" || maxAge <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := now.Add(-maxAge)
+	for _, ent := range entries {
+		info, iErr := ent.Info()
+		if iErr != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join(dir, ent.Name()))
+		}
+	}
+}
+
+// sanitizeShellEnv removes sensitive credential, token, secret, database, dynamic-loader, and
+// macOS __CFBundleIdentifier environment variables before spawning child shell processes while
+// keeping safe runtime vars (PATH, HOME, LANG, etc.).
 func sanitizeShellEnv(environ []string) []string {
-	out := make([]string, 0, len(environ))
+	return sanitizeShellEnvWithScratch(environ, "")
+}
+
+func sanitizeShellEnvWithScratch(environ []string, scratchDir string) []string {
+	out := make([]string, 0, len(environ)+3)
 	for _, entry := range environ {
 		idx := strings.IndexByte(entry, '=')
 		if idx <= 0 {
@@ -557,7 +662,20 @@ func sanitizeShellEnv(environ []string) []string {
 		if isSensitiveShellEnvKey(key) {
 			continue
 		}
+		if scratchDir != "" {
+			upper := strings.ToUpper(strings.TrimSpace(key))
+			if upper == "TMPDIR" || upper == "TMP" || upper == "TEMP" {
+				continue
+			}
+		}
 		out = append(out, entry)
+	}
+	if scratchDir != "" {
+		out = append(out,
+			"TMPDIR="+scratchDir,
+			"TMP="+scratchDir,
+			"TEMP="+scratchDir,
+		)
 	}
 	return out
 }
@@ -616,11 +734,11 @@ func (e *Executor) execShellExec(
 		return failResult(req, "shell_unavailable", err.Error())
 	}
 	cmd.Dir = absCWD
-	cmd.Env = sanitizeShellEnv(os.Environ())
+	cmd.Env = sanitizeShellEnvWithScratch(os.Environ(), prepareShellScratchDir())
 
 	ring := newShellRingBuffer(shellRingBufferCapBytes)
 	cmd.Stdout = ring
-	cmd.Stderr = ring
+	cmd.Stderr = newStderrTagWriter(ring)
 
 	sess := &ShellSession{
 		ID:         "sh_" + uuid.NewString()[:8],
@@ -691,9 +809,17 @@ func (e *Executor) execShellExec(
 	// Foreground mode: stream throttled 250ms tool_progress until process exits, times out, or is canceled/stopped.
 	defer e.shells.Remove(sess.ID)
 
+	silentHeartbeat := e.shellSilentHeartbeatInterval
+	if silentHeartbeat <= 0 {
+		silentHeartbeat = shellSilentHeartbeatInterval
+	}
+
 	progressInterval := e.shellProgressInterval
 	if progressInterval <= 0 {
 		progressInterval = shellProgressInterval
+	}
+	if silentHeartbeat < progressInterval {
+		progressInterval = silentHeartbeat
 	}
 	progressTicker := time.NewTicker(progressInterval)
 	defer progressTicker.Stop()
@@ -702,22 +828,27 @@ func (e *Executor) execShellExec(
 	defer timeoutTimer.Stop()
 
 	var lastReportedBytes int64 = -1
+	lastEmit := sess.StartedAt
 	emitProgress := func(force bool) {
 		if onProgress == nil {
 			return
 		}
+		now := time.Now()
 		written := ring.TotalWritten()
 		if !force && written == lastReportedBytes {
-			return
+			if now.Sub(lastEmit) < silentHeartbeat {
+				return
+			}
 		}
 		lastReportedBytes = written
+		lastEmit = now
 		onProgress(protocol.WSToolProgressPayload{
 			CallID:     req.CallID,
 			ApprovalID: req.ApprovalID,
 			ToolName:   req.ToolName,
 			Status:     "running",
-			OutputTail: ring.TailString(shellProgressTailMaxBytes),
-			ElapsedMs:  time.Since(sess.StartedAt).Milliseconds(),
+			OutputTail: StripANSI(ring.TailString(shellProgressTailMaxBytes)),
+			ElapsedMs:  now.Sub(sess.StartedAt).Milliseconds(),
 		})
 	}
 
@@ -748,7 +879,7 @@ WaitLoop:
 	}
 
 	status, exitCode, durMs, _ := sess.snapshotState()
-	rawOut := ring.SnapshotString()
+	rawOut := StripANSI(ring.SnapshotString())
 	truncatedContent, contentTruncated := TruncateUTF83070(rawOut, MaxLocalRawOutputRunes)
 	outputPreview, previewTruncated := TruncateUTF83070(rawOut, shellOutputPreviewMaxRunes)
 	anyTruncated := contentTruncated || previewTruncated
@@ -866,6 +997,7 @@ func (e *Executor) execShellOutput(_ context.Context, cfg ConfigSnapshot, req pr
 	}
 
 	chunk, nextCursor, dropped := sess.buf.ReadFrom(args.Cursor, args.LimitBytes)
+	chunk = StripANSI(chunk)
 	status, exitCode, elapsedMs, running := sess.snapshotState()
 
 	payload, _ := json.Marshal(map[string]any{

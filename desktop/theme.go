@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
@@ -103,6 +104,13 @@ type ShellUI struct {
 	// V4.5 Focused Single-Bot Standalone Window Manager (shared state keyed by botID).
 	StandaloneWindows *StandaloneWindowManager
 
+	// WindowFocused tracks whether the main desktop window currently has OS focus (P0-2).
+	// Defaults to true so headless UI tests run identically to a focused window.
+	WindowFocused *ui.Signal[bool]
+
+	// HugeMsgModal hosts the virtualized 4 KiB full-text viewer for >64 KiB messages (P1-3).
+	HugeMsgModal *hugeMessageModalState
+
 	// Optional hook registered by active sidebar drag tracker so root Escape handler cancels drag without shadowing.
 	CancelSidebarDrag func() bool
 
@@ -110,23 +118,33 @@ type ShellUI struct {
 	PlatformOS string
 
 	// Optional callbacks wired to OS shell (global shortcut, updater & native file pickers/clipboard).
-	OnShortcutChanged   func(accelerator string) error
-	OnCheckUpdates      func()
-	OnAutoUpdateSet     func(on bool)
+	OnShortcutChanged           func(accelerator string) error
+	OnCheckUpdates              func()
+	OnAutoUpdateSet             func(on bool)
 	PickAvatarFile              func() (string, error)
 	PickAttachmentFiles         func() ([]string, error)
 	PickAuthorizedDirs          func() ([]string, error)
 	CheckScreenRecording        func() clienttools.ScreenRecordingStatus
 	OpenScreenRecordingSettings func() error
 	SaveAttachmentFile          func(defaultName string) (string, error)
-	OpenLocalFile       func(path string) error
-	RevealLocalPath     func(path string) error
-	OpenExternalURL     func(rawURL string) error
-	ReadClipboardFiles  func() ([]string, error)
-	ReadClipboardImage  func() []byte
+	SaveCSVFile                 func(defaultName string) (string, error)
+	WriteClipboard              func(text string)
+	OpenLocalFile               func(path string) error
+	RevealLocalPath             func(path string) error
+	OpenExternalURL             func(rawURL string) error
+	ReadClipboardFiles          func() ([]string, error)
+	ReadClipboardImage          func() []byte
 
 	// V2.1 Main window Lightbox state (standalone windows own their own window-scoped lightboxState).
 	MainLightbox *lightboxState
+
+	// Persistent ask_user_question drafts keyed by question ID (P0-4: survives scroll recycle & stream rebuilds).
+	questionDraftsMu sync.Mutex
+	questionDrafts   map[string]*questionCardDraft
+
+	// Persistent todo_write collapse state keyed by message ID (P2-3: survives scroll recycle).
+	todoCollapsedMu sync.Mutex
+	todoCollapsed   map[string]*ui.Signal[bool]
 
 	// Cached decoded user avatar bitmap keyed by UserAvatarSnapshot.Version.
 	avatarMu        sync.Mutex
@@ -175,18 +193,24 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		DeleteSectionConfirmOpen: ui.NewSignal(false),
 		DeleteSectionTarget:      ui.NewSignal[*protocol.BotSectionDTO](nil),
 		DeleteBotConfirmOpen:     ui.NewSignal(false),
-		DeleteBotTarget:          ui.NewSignal[*protocol.BotDTO](nil),
+		DeleteBotTarget:             ui.NewSignal[*protocol.BotDTO](nil),
+		WindowFocused:               ui.NewSignal(true),
+		HugeMsgModal:                newHugeMessageModalState(),
 		PickAvatarFile:              defaultPickAvatarFile,
 		PickAttachmentFiles:         defaultPickAttachmentFiles,
 		PickAuthorizedDirs:          defaultPickAuthorizedDirs,
 		OpenScreenRecordingSettings: clienttools.OpenScreenRecordingSettings,
 		SaveAttachmentFile:          defaultSaveAttachmentFile,
-		OpenLocalFile:            defaultOpenLocalFile,
-		RevealLocalPath:          defaultRevealLocalPath,
-		OpenExternalURL:          defaultOpenExternalURL,
-		ReadClipboardFiles:       defaultReadClipboardFiles,
-		ReadClipboardImage:       defaultReadClipboardImage,
-		MainLightbox:             newLightboxState(),
+		SaveCSVFile:                 defaultSaveCSVFile,
+		WriteClipboard:              mygo.Clipboard.WriteText,
+		OpenLocalFile:               defaultOpenLocalFile,
+		RevealLocalPath:             defaultRevealLocalPath,
+		OpenExternalURL:             defaultOpenExternalURL,
+		ReadClipboardFiles:          defaultReadClipboardFiles,
+		ReadClipboardImage:          defaultReadClipboardImage,
+		MainLightbox:                newLightboxState(),
+		questionDrafts:              make(map[string]*questionCardDraft),
+		todoCollapsed:               make(map[string]*ui.Signal[bool]),
 		attThumbBitmaps:          make(map[string]*ui.Bitmap),
 		attThumbBotIDs:           make(map[string]string),
 		draftThumbBitmaps:        make(map[string]*ui.Bitmap),
@@ -227,6 +251,50 @@ func (sh *ShellUI) ShortcutLabel(mac, win string) string {
 		return mac
 	}
 	return win
+}
+
+func (sh *ShellUI) clearQuestionDrafts() {
+	if sh == nil {
+		return
+	}
+	sh.questionDraftsMu.Lock()
+	sh.questionDrafts = make(map[string]*questionCardDraft)
+	sh.questionDraftsMu.Unlock()
+}
+
+func (sh *ShellUI) deleteQuestionDraft(questionID string) {
+	if sh == nil || questionID == "" {
+		return
+	}
+	sh.questionDraftsMu.Lock()
+	delete(sh.questionDrafts, questionID)
+	sh.questionDraftsMu.Unlock()
+}
+
+func (sh *ShellUI) todoCollapsedSignal(msgID string, defaultCollapsed bool) *ui.Signal[bool] {
+	if sh == nil || msgID == "" {
+		return ui.NewSignal(defaultCollapsed)
+	}
+	sh.todoCollapsedMu.Lock()
+	defer sh.todoCollapsedMu.Unlock()
+	if sh.todoCollapsed == nil {
+		sh.todoCollapsed = make(map[string]*ui.Signal[bool])
+	}
+	sig, ok := sh.todoCollapsed[msgID]
+	if !ok {
+		sig = ui.NewSignal(defaultCollapsed)
+		sh.todoCollapsed[msgID] = sig
+	}
+	return sig
+}
+
+func (sh *ShellUI) clearTodoCollapsed() {
+	if sh == nil {
+		return
+	}
+	sh.todoCollapsedMu.Lock()
+	sh.todoCollapsed = make(map[string]*ui.Signal[bool])
+	sh.todoCollapsedMu.Unlock()
 }
 
 func (sh *ShellUI) ControlRadius() float32 {

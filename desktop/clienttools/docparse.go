@@ -22,6 +22,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/dslipak/pdf"
 	_ "golang.org/x/image/webp"
 )
 
@@ -66,8 +67,9 @@ func detectLocalImageMagic(data []byte) (string, bool) {
 	return "", false
 }
 
-// decodeAndResizeLocalImage decodes PNG/JPEG/WebP/GIF purely in Go and scales width <= 1024px as JPEG,
-// rejecting decompression-bomb dimensions before allocating pixel buffers.
+// decodeAndResizeLocalImage decodes PNG/JPEG/WebP/GIF purely in Go, applies EXIF orientation
+// correction for JPEGs, scales longest side <= 1024px (within 1600px multimodal cap), and
+// encodes JPEG strictly <= 320 KiB while rejecting decompression-bomb dimensions beforehand.
 func decodeAndResizeLocalImage(data []byte) ([]byte, int, int, error) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
@@ -79,12 +81,12 @@ func decodeAndResizeLocalImage(data []byte) ([]byte, int, int, error) {
 	if cfg.Width > localImageMaxDim || cfg.Height > localImageMaxDim || int64(cfg.Width)*int64(cfg.Height) > localImageMaxPixels {
 		return nil, 0, 0, fmt.Errorf("图片分辨率过大（%dx%d），已拒绝解码以防止内存溢出", cfg.Width, cfg.Height)
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, _, err := DecodeImageUpright(data)
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("图片解码失败：%w", err)
 	}
 	b := img.Bounds()
-	jpegBytes, err := ResizeImageToJPEG(img, MaxCapturedImageWidth, DefaultJPEGQuality)
+	jpegBytes, err := EncodeLocalImageJPEG(img, MaxCapturedImageWidth, MaxLocalImageBytes)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -339,7 +341,11 @@ func extractPDFTextLocal(ctx context.Context, data []byte, pageStart, pageEnd in
 				ch <- pdfRes{}
 			}
 		}()
-		t, pages, trunc := parsePDFContentStreams(parseCtx, data, pageStart, pageEnd)
+		t, pages, trunc, ok := extractPDFWithDslipak(parseCtx, data, pageStart, pageEnd)
+		if !ok {
+			// Fallback to raw content-stream scanner for xref-less or synthetic PDFs.
+			t, pages, trunc = parsePDFContentStreams(parseCtx, data, pageStart, pageEnd)
+		}
 		ch <- pdfRes{text: t, totalPages: pages, truncated: trunc}
 	}()
 
@@ -349,6 +355,96 @@ func extractPDFTextLocal(ctx context.Context, data []byte, pageStart, pageEnd in
 	case <-parseCtx.Done():
 		return "", 0, true, errors.New("PDF 文件解析超时")
 	}
+}
+
+func extractPDFWithDslipak(ctx context.Context, data []byte, pageStart, pageEnd int) (text string, totalPages int, truncated bool, ok bool) {
+	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return "", 0, false, false
+	}
+	numPages := r.NumPage()
+	if numPages <= 0 {
+		return "", 0, false, false
+	}
+
+	startPage := 1
+	if pageStart > 1 {
+		startPage = pageStart
+	}
+	if startPage > numPages {
+		return "", numPages, false, true
+	}
+	endPage := numPages
+	if pageEnd > 0 && pageEnd < endPage {
+		endPage = pageEnd
+	}
+	if endPage < startPage {
+		endPage = startPage
+	}
+
+	const maxPagesPerCall = 200
+	if endPage-startPage+1 > maxPagesPerCall {
+		endPage = startPage + maxPagesPerCall - 1
+		truncated = true
+	}
+
+	var sb strings.Builder
+	for pNum := startPage; pNum <= endPage; pNum++ {
+		if ctx.Err() != nil {
+			truncated = true
+			break
+		}
+		pageText := extractDslipakPageSafe(r, pNum)
+		if pageText == "" {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n")
+		}
+		chunk := fmt.Sprintf("--- 第 %d 页 ---\n%s", pNum, pageText)
+		rem := localDocExtractMaxBytes - sb.Len()
+		if rem <= 0 {
+			truncated = true
+			break
+		}
+		if len(chunk) > rem {
+			sb.WriteString(truncateUTF8BytesLocal(chunk, rem))
+			truncated = true
+			break
+		}
+		sb.WriteString(chunk)
+	}
+
+	normalized := normalizeLocalDocText(sb.String())
+	if normalized == "" {
+		// If dslipak/pdf opened the file but returned 0 chars (e.g. non-standard stream),
+		// attempt content-stream fallback before concluding it is scanned/empty.
+		fbText, fbPages, fbTrunc := parsePDFContentStreams(ctx, data, pageStart, pageEnd)
+		if fbText != "" {
+			if fbPages < numPages {
+				fbPages = numPages
+			}
+			return fbText, fbPages, fbTrunc || truncated, true
+		}
+	}
+	return normalized, numPages, truncated, true
+}
+
+func extractDslipakPageSafe(r *pdf.Reader, pageNum int) (out string) {
+	defer func() {
+		if recover() != nil {
+			out = ""
+		}
+	}()
+	p := r.Page(pageNum)
+	if p.V.IsNull() || p.V.Key("Contents").IsNull() {
+		return ""
+	}
+	txt, err := p.GetPlainText(nil)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(txt)
 }
 
 func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd int) (string, int, bool) {

@@ -453,6 +453,20 @@ func (s *AppState) StartClientToolsWSIfReady() {
 	}
 }
 
+// KickClientToolsWS immediately wakes the WebSocket reconnect backoff timer when disconnected
+// (for example when the desktop window regains focus after sleep/wake or network switch).
+func (s *AppState) KickClientToolsWS() {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	wsc := s.wsClient
+	s.mu.RUnlock()
+	if wsc != nil {
+		wsc.Kick()
+	}
+}
+
 // StopClientToolsWS immediately closes any active cloud-client WebSocket connection and cleans up.
 func (s *AppState) StopClientToolsWS() {
 	if !s.stopClientToolsWSSilent() {
