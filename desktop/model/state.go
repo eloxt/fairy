@@ -2324,6 +2324,12 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 		if b.UnreadCount > 0 && b.LastMessageSeq > b.LastReadSeq {
 			if updated, err := s.Client.MarkBotRead(ctx, botID, b.LastMessageSeq); err == nil {
 				s.upsertBotLocal(updated)
+				if fresh := s.findBot(botID); fresh != nil {
+					b = fresh
+				} else {
+					cp := updated
+					b = &cp
+				}
 			}
 		}
 		// Single-flight attach: only attach SSE if the timeline actually has a streaming assistant

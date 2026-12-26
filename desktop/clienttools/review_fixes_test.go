@@ -21,18 +21,36 @@ import (
 )
 
 type fakeResourceOpener struct {
-	openPathFn func(absPath string) error
+	openExternalFn func(rawURL string) error
+	openPathFn     func(absPath string) error
+	revealItemFn   func(absPath string) error
+	launchAppFn    func(appName string) error
 }
 
-func (f fakeResourceOpener) OpenExternal(string) error { return nil }
+func (f fakeResourceOpener) OpenExternal(rawURL string) error {
+	if f.openExternalFn != nil {
+		return f.openExternalFn(rawURL)
+	}
+	return nil
+}
 func (f fakeResourceOpener) OpenPath(absPath string) error {
 	if f.openPathFn != nil {
 		return f.openPathFn(absPath)
 	}
 	return nil
 }
-func (f fakeResourceOpener) RevealItem(string) error { return nil }
-func (f fakeResourceOpener) LaunchApp(string) error  { return nil }
+func (f fakeResourceOpener) RevealItem(absPath string) error {
+	if f.revealItemFn != nil {
+		return f.revealItemFn(absPath)
+	}
+	return nil
+}
+func (f fakeResourceOpener) LaunchApp(appName string) error {
+	if f.launchAppFn != nil {
+		return f.launchAppFn(appName)
+	}
+	return nil
+}
 
 type fakeClipboardProvider struct {
 	img  []byte
@@ -70,7 +88,7 @@ func TestReviewFix_P0_1_FSErrorSanitizationNoHostPaths(t *testing.T) {
 	linkErr := &os.LinkError{Op: "rename", Old: fakeAbs, New: fakeAbs + ".new", Err: os.ErrNotExist}
 	assertNoHostPathLeak("sanitizeFSError(LinkError)", sanitizeFSError("写入失败", linkErr))
 
-	// 2. OpenResource failure must never leak host paths.
+	// 2. OpenResource failures (file/reveal/url/app + nonexistent alias target) must never leak host paths.
 	cfg := ConfigSnapshot{
 		AuthorizedDirs:    []string{secretDir},
 		AllowShellExec:    true,
@@ -80,8 +98,20 @@ func TestReviewFix_P0_1_FSErrorSanitizationNoHostPaths(t *testing.T) {
 	}
 	exec := NewExecutor(func() ConfigSnapshot { return cfg }, Dependencies{
 		Resource: fakeResourceOpener{
+			openExternalFn: func(rawURL string) error {
+				return &os.PathError{Op: "open", Path: fakeAbs, Err: os.ErrPermission}
+			},
 			openPathFn: func(p string) error {
 				return &os.PathError{Op: "open", Path: p, Err: os.ErrPermission}
+			},
+			revealItemFn: func(p string) error {
+				return &os.PathError{Op: "reveal", Path: p, Err: os.ErrPermission}
+			},
+			launchAppFn: func(appName string) error {
+				if appName == "MissingApp" {
+					return fmt.Errorf("%w「%s」", ErrAppNotFound, appName)
+				}
+				return &os.PathError{Op: "fork/exec", Path: fakeAbs, Err: os.ErrPermission}
 			},
 		},
 	})
@@ -93,14 +123,82 @@ func TestReviewFix_P0_1_FSErrorSanitizationNoHostPaths(t *testing.T) {
 		CallID:   "c-open-err",
 		ToolName: "open_resource",
 		Arguments: mustJSON(t, map[string]any{
-			"action": "open_file",
+			"action": "file",
 			"target": sampleFile,
 		}),
 	})
-	if openRes.OK {
-		t.Fatalf("expected open_resource error")
+	if openRes.OK || openRes.ErrorCode != "open_failed" {
+		t.Fatalf("expected open_resource action=file error with ErrorCode=open_failed, got %+v", openRes)
 	}
-	assertNoHostPathLeak("open_resource error", openRes.ErrorMessage)
+	assertNoHostPathLeak("open_resource file error", openRes.ErrorMessage)
+
+	revealRes := exec.execOpenResource(context.Background(), cfg, protocol.WSToolInvokePayload{
+		CallID:   "c-reveal-err",
+		ToolName: "open_resource",
+		Arguments: mustJSON(t, map[string]any{
+			"action": "reveal",
+			"target": sampleFile,
+		}),
+	})
+	if revealRes.OK || revealRes.ErrorCode != "open_failed" {
+		t.Fatalf("expected open_resource action=reveal error with ErrorCode=open_failed, got %+v", revealRes)
+	}
+	assertNoHostPathLeak("open_resource reveal error", revealRes.ErrorMessage)
+
+	urlRes := exec.execOpenResource(context.Background(), cfg, protocol.WSToolInvokePayload{
+		CallID:   "c-url-err",
+		ToolName: "open_resource",
+		Arguments: mustJSON(t, map[string]any{
+			"action": "url",
+			"target": "https://example.com",
+		}),
+	})
+	if urlRes.OK || urlRes.ErrorCode != "open_failed" {
+		t.Fatalf("expected open_resource action=url error with ErrorCode=open_failed, got %+v", urlRes)
+	}
+	assertNoHostPathLeak("open_resource url error", urlRes.ErrorMessage)
+
+	appNotFoundRes := exec.execOpenResource(context.Background(), cfg, protocol.WSToolInvokePayload{
+		CallID:   "c-app-notfound",
+		ToolName: "open_resource",
+		Arguments: mustJSON(t, map[string]any{
+			"action": "app",
+			"target": "MissingApp",
+		}),
+	})
+	if appNotFoundRes.OK || appNotFoundRes.ErrorCode != "launch_failed" || appNotFoundRes.ErrorMessage != "未找到已安装的应用「MissingApp」" {
+		t.Fatalf("expected safe Chinese app-not-found message, got %+v", appNotFoundRes)
+	}
+
+	appOSRes := exec.execOpenResource(context.Background(), cfg, protocol.WSToolInvokePayload{
+		CallID:   "c-app-oserr",
+		ToolName: "open_resource",
+		Arguments: mustJSON(t, map[string]any{
+			"action": "app",
+			"target": "Safari",
+		}),
+	})
+	if appOSRes.OK || appOSRes.ErrorCode != "launch_failed" {
+		t.Fatalf("expected open_resource action=app OS error with ErrorCode=launch_failed, got %+v", appOSRes)
+	}
+	assertNoHostPathLeak("open_resource app OS error", appOSRes.ErrorMessage)
+
+	// Non-existent target under authorized alias for both action="file" and action="reveal"
+	aliasMissing := filepath.Base(secretDir) + "/nonexistent_report.pdf"
+	for _, act := range []string{"file", "reveal"} {
+		missRes := exec.execOpenResource(context.Background(), cfg, protocol.WSToolInvokePayload{
+			CallID:   "c-missing-" + act,
+			ToolName: "open_resource",
+			Arguments: mustJSON(t, map[string]any{
+				"action": act,
+				"target": aliasMissing,
+			}),
+		})
+		if missRes.OK || missRes.ErrorCode != "path_denied" {
+			t.Fatalf("expected open_resource action=%s missing target to fail with path_denied, got %+v", act, missRes)
+		}
+		assertNoHostPathLeak("open_resource missing "+act, missRes.ErrorMessage)
+	}
 
 	// 3. Permission-denied directory test (Unix non-root only).
 	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
@@ -146,6 +244,23 @@ func TestReviewFix_P0_1_FSErrorSanitizationNoHostPaths(t *testing.T) {
 			t.Fatalf("expected file_write to fail in unreadable parent")
 		}
 		assertNoHostPathLeak("file_write EACCES", fwRes.ErrorMessage)
+
+		// open_resource action="file" and action="reveal" into unreadable subdir under authorized alias
+		aliasLocked := filepath.Base(secretDir) + "/no_access/inner/secret.txt"
+		for _, act := range []string{"file", "reveal"} {
+			lockedRes := exec.execOpenResource(context.Background(), cfg, protocol.WSToolInvokePayload{
+				CallID:   "c-open-eperm-" + act,
+				ToolName: "open_resource",
+				Arguments: mustJSON(t, map[string]any{
+					"action": act,
+					"target": aliasLocked,
+				}),
+			})
+			if lockedRes.OK || lockedRes.ErrorCode != "path_denied" {
+				t.Fatalf("expected open_resource action=%s EACCES to fail with path_denied, got %+v", act, lockedRes)
+			}
+			assertNoHostPathLeak("open_resource EACCES "+act, lockedRes.ErrorMessage)
+		}
 	}
 }
 
@@ -361,5 +476,106 @@ func TestReviewFix_D_P2_7_CaseInsensitiveLockKeyAndStoppedShellProgress(t *testi
 	mu.Unlock()
 	if after != 0 {
 		t.Fatalf("expected 0 trailing 'running' progress frames after cancel, got %d", after)
+	}
+}
+
+// [R2-P2-1] Verify checkPDFDecompressionBudget catches FlateDecode bombs even when
+// there is no newline before endstream (stream\n<zlib>endstream) or CR-only after stream (stream\r<zlib>endstream).
+func TestReviewFix_R2_P2_1_PDFDecompressionBudgetNoNewlineAndCRStream(t *testing.T) {
+	var comp bytes.Buffer
+	zw := zlib.NewWriter(&comp)
+	_, _ = zw.Write(bytes.Repeat([]byte{'Z'}, 2*1024*1024))
+	_ = zw.Close()
+
+	cases := []struct {
+		name      string
+		streamSep string
+		endSep    string
+	}{
+		{name: "no_newline_before_endstream", streamSep: "\n", endSep: ""},
+		{name: "cr_only_after_stream_and_no_end_newline", streamSep: "\r", endSep: ""},
+		{name: "cr_only_both_sides", streamSep: "\r", endSep: "\r"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var pdfBuf bytes.Buffer
+			pdfBuf.WriteString("%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length ")
+			pdfBuf.WriteString(fmt.Sprintf("%d", comp.Len()))
+			pdfBuf.WriteString(" >>\nstream")
+			pdfBuf.WriteString(tc.streamSep)
+			pdfBuf.Write(comp.Bytes())
+			pdfBuf.WriteString(tc.endSep)
+			pdfBuf.WriteString("endstream\nendobj\n%%EOF\n")
+
+			if err := checkPDFDecompressionBudget(context.Background(), pdfBuf.Bytes()); err == nil {
+				t.Fatalf("%s: expected FlateDecode bomb to be blocked by checkPDFDecompressionBudget", tc.name)
+			}
+		})
+	}
+}
+
+// [R2-P2-3] Verify execShellExec does NOT emit a trailing "running" progress frame when
+// terminated externally via sess.Stop("stopped") (e.g. KillByApprovalID / shell_kill / StopAll).
+func TestReviewFix_R2_P2_3_ExternalShellStopSuppressesTrailingRunningProgress(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	dir := t.TempDir()
+	cfg := ConfigSnapshot{
+		AuthorizedDirs: []string{dir},
+		AllowShellExec: true,
+		PermissionMode: protocol.ClientPermissionAllowAll,
+	}
+	// Long progress/heartbeat intervals ensure output accumulates in ring with lastReportedBytes == 0
+	// so WaitLoop exiting on <-sess.done would emit a trailing "running" frame unless guarded by status.
+	exec := NewExecutor(func() ConfigSnapshot { return cfg }, Dependencies{
+		ShellProgressInterval:        5 * time.Second,
+		ShellSilentHeartbeatInterval: 5 * time.Second,
+	})
+
+	var mu sync.Mutex
+	var runningFrames int
+
+	doneKill := make(chan bool, 1)
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			time.Sleep(40 * time.Millisecond)
+			if exec.shells.KillByApprovalID("ap-ext-stop") {
+				doneKill <- true
+				return
+			}
+		}
+		doneKill <- false
+	}()
+
+	res := exec.execShellExec(context.Background(), cfg, protocol.WSToolInvokePayload{
+		CallID:     "c-ext-stop",
+		ApprovalID: "ap-ext-stop",
+		ToolName:   "shell_exec",
+		Arguments: mustJSON(t, map[string]any{
+			"command": "echo 'buffered output before external stop'; sleep 5",
+			"cwd":     dir,
+		}),
+	}, func(ev protocol.WSToolProgressPayload) {
+		mu.Lock()
+		if ev.Status == "running" {
+			runningFrames++
+		}
+		mu.Unlock()
+	})
+
+	if killed := <-doneKill; !killed {
+		t.Fatalf("expected KillByApprovalID to find and stop active shell session")
+	}
+	if res.OK || res.ErrorCode != "stopped" {
+		t.Fatalf("expected externally stopped shell_exec to return ErrorCode=stopped, got %+v", res)
+	}
+	mu.Lock()
+	gotRunning := runningFrames
+	mu.Unlock()
+	if gotRunning != 0 {
+		t.Fatalf("expected 0 trailing 'running' progress frames on external sess.Stop, got %d", gotRunning)
 	}
 }

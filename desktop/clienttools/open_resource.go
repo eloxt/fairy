@@ -184,7 +184,7 @@ func ResolveAuthorizedLocalPath(rawPath string, authorizedDirs []string) (string
 		case errors.Is(err, filesecurity.ErrPathOutsideAuthorizedDirs), errors.Is(err, filesecurity.ErrInvalidPath):
 			return "", ErrOutsideAuthorizedDir
 		default:
-			return "", fmt.Errorf("无法定位目标文件：%w", err)
+			return "", errors.New(sanitizeFSError("定位目标文件", err))
 		}
 	}
 	if IsSensitivePath(resolved.RealPath) {
@@ -192,6 +192,9 @@ func ResolveAuthorizedLocalPath(rawPath string, authorizedDirs []string) (string
 	}
 	return resolved.RealPath, nil
 }
+
+// ErrAppNotFound indicates the requested application could not be located on this host.
+var ErrAppNotFound = errors.New("未找到已安装的应用")
 
 type nativeResourceOpener struct{}
 
@@ -222,7 +225,7 @@ func (nativeResourceOpener) LaunchApp(appName string) error {
 		// Direct argv execution with zero shell interpolation.
 		return exec.Command("open", "-a", appName).Run()
 	}
-	return fmt.Errorf("未找到已安装的应用「%s」", appName)
+	return fmt.Errorf("%w「%s」", ErrAppNotFound, appName)
 }
 
 func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req protocol.WSToolInvokePayload) protocol.WSToolResultPayload {
@@ -305,7 +308,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 				ToolName:     "open_resource",
 				OK:           false,
 				ErrorCode:    "open_failed",
-				ErrorMessage: fmt.Sprintf("打开网页失败：%v", err),
+				ErrorMessage: sanitizeFSError("打开网页", err),
 			}
 		}
 		displayHost := safeURL
@@ -353,13 +356,17 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			summary = fmt.Sprintf("已打开文件「%s」", base)
 		}
 		if opErr != nil {
+			actionLabel := "打开本地文件"
+			if action == "reveal" {
+				actionLabel = "定位本地文件"
+			}
 			return protocol.WSToolResultPayload{
 				CallID:       req.CallID,
 				ApprovalID:   req.ApprovalID,
 				ToolName:     "open_resource",
 				OK:           false,
 				ErrorCode:    "open_failed",
-				ErrorMessage: sanitizeFSError("打开本地文件", opErr),
+				ErrorMessage: sanitizeFSError(actionLabel, opErr),
 			}
 		}
 		return protocol.WSToolResultPayload{
@@ -384,13 +391,17 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			}
 		}
 		if err := e.deps.Resource.LaunchApp(safeApp); err != nil {
+			msg := sanitizeFSError("启动应用", err)
+			if errors.Is(err, ErrAppNotFound) || strings.HasPrefix(err.Error(), "未找到已安装的应用") {
+				msg = fmt.Sprintf("未找到已安装的应用「%s」", safeApp)
+			}
 			return protocol.WSToolResultPayload{
 				CallID:       req.CallID,
 				ApprovalID:   req.ApprovalID,
 				ToolName:     "open_resource",
 				OK:           false,
 				ErrorCode:    "launch_failed",
-				ErrorMessage: fmt.Sprintf("启动应用失败：%v", err),
+				ErrorMessage: msg,
 			}
 		}
 		return protocol.WSToolResultPayload{

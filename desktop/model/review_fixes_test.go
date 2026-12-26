@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -160,4 +161,105 @@ func TestReviewFix_D_P1_3_NonTerminalSSEFallbackClearsStaleActiveRunNoStorm(t *t
 			t.Fatalf("expected autoAttachSSE=false to stop reconnect storm at 5 attempts, got %d", got)
 		}
 	})
+}
+
+// [R2-P2-2] Verify loadBotConversation refreshes bot state after MarkBotRead before clearing
+// stale ActiveRunID so UnreadCount=0 and updated LastReadSeq are preserved in both memory and SQLite.
+func TestReviewFix_R2_P2_2_LoadBotConversationPreservesMarkBotReadWhenClearingStaleActiveRun(t *testing.T) {
+	now := time.Now().UTC()
+	staleRunID := "run-stale-unread-1"
+	var markReadCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bots/bot-1/messages":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ListMessagesResponse{
+				Messages: []protocol.MessageDTO{
+					{ID: "u-1", BotID: "bot-1", Seq: 9, Role: protocol.MessageRoleUser, Content: "hi", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+					{ID: "a-1", BotID: "bot-1", Seq: 10, Role: protocol.MessageRoleAssistant, Content: "done", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+				},
+			}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/bot-1/read":
+			markReadCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			// Server updates UnreadCount=0 & LastReadSeq=10 while still carrying stale ActiveRunID.
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.BotDTO{
+				ID:             "bot-1",
+				UserID:         "u-1",
+				Name:           "Bot 1",
+				UnreadCount:    0,
+				LastMessageSeq: 10,
+				LastReadSeq:    10,
+				ActiveRunID:    &staleRunID,
+				UpdatedAt:      now.Add(time.Second),
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bots/bot-1/memories":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ListMemoriesResponse{}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bots/bot-1/connectors":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{"connectors": []any{}}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "state-r2-p2-2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-r2-p2-2", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test"})
+
+	app.upsertBotLocal(protocol.BotDTO{
+		ID:             "bot-1",
+		UserID:         "u-1",
+		Name:           "Bot 1",
+		UnreadCount:    3,
+		LastMessageSeq: 10,
+		LastReadSeq:    7,
+		ActiveRunID:    &staleRunID,
+		UpdatedAt:      now,
+	})
+	app.SelectedBotID.Set("bot-1")
+
+	if err := app.LoadBotConversation(context.Background(), "bot-1"); err != nil {
+		t.Fatalf("LoadBotConversation failed: %v", err)
+	}
+
+	if markReadCalls.Load() != 1 {
+		t.Fatalf("expected MarkBotRead called once, got %d", markReadCalls.Load())
+	}
+	if app.ActiveRunForBot("bot-1") != nil {
+		t.Fatalf("expected no SSE attached for completed timeline")
+	}
+
+	// Verify in-memory cache: stale ActiveRunID cleared AND UnreadCount==0 / LastReadSeq==10 preserved.
+	b := app.findBot("bot-1")
+	if b == nil {
+		t.Fatalf("expected bot-1 in local cache")
+	}
+	if b.ActiveRunID != nil {
+		t.Fatalf("expected stale ActiveRunID cleared to nil, got %q", *b.ActiveRunID)
+	}
+	if b.UnreadCount != 0 || b.LastReadSeq != 10 {
+		t.Fatalf("expected UnreadCount=0 and LastReadSeq=10 preserved after clearing ActiveRunID, got unread=%d lastRead=%d",
+			b.UnreadCount, b.LastReadSeq)
+	}
+
+	// Verify SQLite persistence matches memory.
+	persisted, err := st.ListBots("u-1")
+	if err != nil {
+		t.Fatalf("ListBots from SQLite failed: %v", err)
+	}
+	if len(persisted) != 1 || persisted[0].ActiveRunID != nil || persisted[0].UnreadCount != 0 || persisted[0].LastReadSeq != 10 {
+		t.Fatalf("expected SQLite persisted bot to have ActiveRunID=nil, UnreadCount=0, LastReadSeq=10, got %+v", persisted)
+	}
 }

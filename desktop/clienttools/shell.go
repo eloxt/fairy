@@ -913,12 +913,12 @@ WaitLoop:
 		}
 	}
 
-	// Emit one final progress snapshot if output arrived after the last tick and run was not canceled/timed out.
-	if stoppedReason == "" && ring.TotalWritten() > lastReportedBytes && ring.TotalWritten() > 0 {
+	status, exitCode, durMs, _ := sess.snapshotState()
+
+	// Emit one final progress snapshot if output arrived after the last tick and run was not externally stopped/killed/canceled/timed out.
+	if stoppedReason == "" && status != "stopped" && status != "killed" && status != "timed_out" && ring.TotalWritten() > lastReportedBytes && ring.TotalWritten() > 0 {
 		emitProgress(true)
 	}
-
-	status, exitCode, durMs, _ := sess.snapshotState()
 	rawOut := StripANSI(ring.SnapshotString())
 	truncatedContent, contentTruncated := TruncateUTF83070(rawOut, MaxLocalRawOutputRunes)
 	outputPreview, previewTruncated := TruncateUTF83070(rawOut, shellOutputPreviewMaxRunes)

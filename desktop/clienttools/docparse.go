@@ -318,7 +318,7 @@ func extractLocalWordXMLText(rawXML []byte) (string, error) {
 // --- Pure-Go zero-CGO PDF text extraction (FlateDecode + uncompressed content streams, page range aware) ---
 
 var (
-	rePDFStreamBlock    = regexp.MustCompile(`(?s)<<(.*?)>>\s*stream\r?\n(.*?)\r?\nendstream`)
+	rePDFStreamBlock    = regexp.MustCompile(`(?s)<<(.*?)>>\s*stream(?:\r\n|\n|\r)(.*?)(?:\r\n|\n|\r)?endstream`)
 	rePDFPageCount      = regexp.MustCompile(`/Type\s*/Page\b`)
 	pdfParseSem         = make(chan struct{}, 2)
 	dslipakPDFReaderFn  = func(data []byte) (*pdf.Reader, error) { return pdf.NewReader(bytes.NewReader(data), int64(len(data))) }
