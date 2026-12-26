@@ -310,7 +310,11 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 	if err != nil {
 		return protocol.SendMessageResponse{}, err
 	}
-	if content == "" && len(attIDs) == 0 {
+	ephemeralCtx, err := chatctx.ValidateAndSanitizeEphemeralContext(req.EphemeralContext)
+	if err != nil {
+		return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, err.Error())
+	}
+	if content == "" && len(attIDs) == 0 && !ephemeralCtx.HasScreenshot() {
 		return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "message content or attachments is required")
 	}
 
@@ -542,7 +546,11 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 			return txErr
 		}
 		userAt := userMsg.CreatedAt
-		if txErr = tx.UpdateBotLastMessage(ctx, userID, bot.ID, userMsg.Seq, &userAt, buildMessagePreview(userMsg.Content, boundAtts)); txErr != nil {
+		preview := buildMessagePreview(userMsg.Content, boundAtts)
+		if preview == "" && ephemeralCtx.HasScreenshot() {
+			preview = "[当前画面]"
+		}
+		if txErr = tx.UpdateBotLastMessage(ctx, userID, bot.ID, userMsg.Seq, &userAt, preview); txErr != nil {
 			return txErr
 		}
 
@@ -604,7 +612,7 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false, ClientTimezoneFromContext(ctx), clientInstanceID, convergedQuestions)
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false, ClientTimezoneFromContext(ctx), clientInstanceID, convergedQuestions, ephemeralCtx)
 
 	return protocol.SendMessageResponse{
 		UserMessage:      userDTO,
@@ -849,7 +857,7 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true, ClientTimezoneFromContext(ctx), ClientInstanceIDFromContext(ctx), nil)
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true, ClientTimezoneFromContext(ctx), ClientInstanceIDFromContext(ctx), nil, nil)
 
 	return protocol.SendMessageResponse{
 		UserMessage:      s.enrichMessageDTO(ctx, userMsg),
@@ -1105,7 +1113,7 @@ func (s *Service) releaseSingleFlight(ctx context.Context, userID, botID, runID 
 	}
 }
 
-func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion) {
+func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	rs := newRunState(runID, bot.UserID, bot.ID, assistantMsg.ID, cancel)
 
@@ -1125,7 +1133,7 @@ func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Mess
 		}, completedRunRetainTTL)
 	}
 
-	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry, clientTZ, clientInstanceID, convergedQuestions)
+	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry, clientTZ, clientInstanceID, convergedQuestions, ephemeralCtx)
 }
 
 func (s *Service) pruneExpiredRunsLocked() {
@@ -1140,7 +1148,7 @@ func (s *Service) pruneExpiredRunsLocked() {
 	}
 }
 
-func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion) {
+func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext) {
 	bgCtx := context.Background()
 	var releaseOnce sync.Once
 	releaseLock := func(finalStatus protocol.MessageStatus, emptyCanceled bool) {
@@ -1236,6 +1244,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		Timezone:           clientTZ,
 		CapabilityOverview: capabilityOverview,
 		ConvergedQuestions: convergedQuestions,
+		EphemeralContext:   ephemeralCtx,
 		Now:                s.now(),
 		IsRetry:            isRetry,
 	})

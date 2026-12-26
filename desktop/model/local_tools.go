@@ -28,6 +28,7 @@ type LocalToolsConfig struct {
 	AllowFileWrite       bool                          `json:"allow_file_write"`
 	AllowOpenResource    bool                          `json:"allow_open_resource"`
 	AllowShellExec       bool                          `json:"allow_shell_exec"`
+	QuickChatAutoContext bool                          `json:"quickchat_auto_context"`
 }
 
 func DefaultLocalToolsConfig() LocalToolsConfig {
@@ -40,6 +41,7 @@ func DefaultLocalToolsConfig() LocalToolsConfig {
 		AllowFileWrite:       false,
 		AllowOpenResource:    false,
 		AllowShellExec:       false,
+		QuickChatAutoContext: true,
 	}
 }
 

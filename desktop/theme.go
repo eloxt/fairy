@@ -18,6 +18,7 @@ import (
 
 	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/desktop/quickchat"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -104,6 +105,9 @@ type ShellUI struct {
 	// V4.5 Focused Single-Bot Standalone Window Manager (shared state keyed by botID).
 	StandaloneWindows *StandaloneWindowManager
 
+	// V2.5-B QuickChat Global Instant Floating Panel Manager.
+	QuickChat *QuickChatManager
+
 	// WindowFocused tracks whether the main desktop window currently has OS focus (P0-2).
 	// Defaults to true so headless UI tests run identically to a focused window.
 	WindowFocused *ui.Signal[bool]
@@ -119,6 +123,7 @@ type ShellUI struct {
 
 	// Optional callbacks wired to OS shell (global shortcut, updater & native file pickers/clipboard).
 	OnShortcutChanged           func(accelerator string) error
+	OnQuickChatShortcutChanged  func(accelerator string) error
 	OnCheckUpdates              func()
 	OnAutoUpdateSet             func(on bool)
 	PickAvatarFile              func() (string, error)
@@ -126,6 +131,8 @@ type ShellUI struct {
 	PickAuthorizedDirs          func() ([]string, error)
 	CheckScreenRecording        func() clienttools.ScreenRecordingStatus
 	OpenScreenRecordingSettings func() error
+	CheckAccessibility          func() quickchat.AccessibilityStatus
+	OpenAccessibilitySettings   func() error
 	SaveAttachmentFile          func(defaultName string) (string, error)
 	SaveCSVFile                 func(defaultName string) (string, error)
 	WriteClipboard              func(text string)
@@ -247,11 +254,18 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		draftThumbBotIDs:         make(map[string]string),
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
+	sh.QuickChat = NewQuickChatManager(sh)
+	nativeProber := quickchat.NewNativeProber()
+	sh.CheckAccessibility = nativeProber.CheckAccessibility
+	sh.OpenAccessibilitySettings = nativeProber.OpenAccessibilitySettings
 	sh.cachedRoute.Store(RouteChat)
 	if app != nil {
 		prevDeleted := app.OnBotDeleted
 		app.OnBotDeleted = func(botID string) {
 			sh.StandaloneWindows.CloseForBot(botID)
+			if sh.QuickChat != nil {
+				sh.QuickChat.HandleBotDeleted(botID)
+			}
 			if sh.MainLightbox != nil {
 				app.RunOnUI(func() {
 					sh.MainLightbox.CloseIfBot(botID)

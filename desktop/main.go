@@ -211,6 +211,7 @@ func main() {
 	desktopShell := NewDesktopShell(shellUI)
 
 	shellUI.OnShortcutChanged = desktopShell.RegisterGlobalShortcut
+	shellUI.OnQuickChatShortcutChanged = desktopShell.RegisterQuickChatShortcut
 	shellUI.OnCheckUpdates = triggerCheckForUpdates
 	shellUI.OnAutoUpdateSet = setAutomaticUpdates
 
@@ -262,6 +263,9 @@ func main() {
 	})
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
 		shellUI.StandaloneWindows.CloseAll()
+		if shellUI.QuickChat != nil {
+			shellUI.QuickChat.Close()
+		}
 		mygo.GlobalShortcut.UnregisterAll()
 		appState.Shutdown()
 	})
@@ -271,6 +275,7 @@ func main() {
 
 		desktopShell.InitTrayAndNotifications()
 		_ = desktopShell.RegisterGlobalShortcut(appState.GlobalShortcut.Peek())
+		_ = desktopShell.RegisterQuickChatShortcut(appState.QuickChatShortcut.Peek())
 
 		win := mygo.NewWindow(buildPlatformWindowOptions(shellUI, func(c *ui.Context) {
 			uiCtx = c

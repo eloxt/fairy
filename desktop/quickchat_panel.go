@@ -1,0 +1,1824 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
+	_ "image/jpeg"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/screencapture"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
+	"github.com/egoist/mygo/ui/markdown/parser"
+
+	"github.com/eloxt/fairy/desktop/clienttools"
+	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/desktop/quickchat"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+// QuickChatWindowHandle abstracts the native QuickChat floating panel so window sizing,
+// positioning, blur auto-dismiss, and lifecycle can be verified headlessly.
+type QuickChatWindowHandle interface {
+	Show()
+	Hide()
+	Focus()
+	IsVisible() bool
+	IsFocused() bool
+	SetPosition(x, y int)
+	SetSize(width, height int)
+	Close()
+	IsDestroyed() bool
+}
+
+type mygoQuickChatWindowHandle struct {
+	w *mygo.Window
+}
+
+func (h *mygoQuickChatWindowHandle) Show()                     { h.w.Show() }
+func (h *mygoQuickChatWindowHandle) Hide()                     { h.w.Hide() }
+func (h *mygoQuickChatWindowHandle) Focus()                    { h.w.Focus() }
+func (h *mygoQuickChatWindowHandle) IsVisible() bool           { return h.w.IsVisible() }
+func (h *mygoQuickChatWindowHandle) IsFocused() bool           { return h.w.IsFocused() }
+func (h *mygoQuickChatWindowHandle) SetPosition(x, y int)      { h.w.SetPosition(x, y) }
+func (h *mygoQuickChatWindowHandle) SetSize(width, height int) { h.w.SetSize(width, height) }
+func (h *mygoQuickChatWindowHandle) Close()                    { h.w.Close() }
+func (h *mygoQuickChatWindowHandle) IsDestroyed() bool         { return h.w.IsDestroyed() }
+
+// QuickChatScreenCaptureFunc captures the active window (if windowID > 0) or display
+// and returns an in-memory JPEG byte slice capped to <=2 MiB.
+type QuickChatScreenCaptureFunc func(ctx context.Context, windowID uint64) ([]byte, error)
+
+// QuickChatManager owns the lazy-created QuickChat floating panel, its reactive state,
+// top-edge anchored layout controller, foreground prober, and blur-protection guards.
+type QuickChatManager struct {
+	sh *ShellUI
+
+	mu              sync.Mutex
+	win             QuickChatWindowHandle
+	windowFactory   func() QuickChatWindowHandle
+	layout          *quickchat.LayoutController
+	prober          quickchat.Prober
+	workAreaFn      func() quickchat.DisplayWorkArea
+	screenCaptureFn QuickChatScreenCaptureFunc
+	onNeedLogin     func()
+	onOpenMainBot   func(botID string)
+	rememberedBotID string
+	prevHWND        uintptr
+	closed          bool
+
+	capturingScreen atomic.Bool
+	copyResetGen    atomic.Uint64
+	copyResetDelay  time.Duration
+
+	// Reactive signals consumed strictly by QuickChat UI (never mutated during render).
+	BotID                 *ui.Signal[string]
+	FrontCtx              *ui.Signal[quickchat.FrontContext]
+	AppChipDismissed      *ui.Signal[bool]
+	SelectedChipDismissed *ui.Signal[bool]
+	ScreenshotJPEG        *ui.Signal[[]byte]
+	ScreenshotDismissed   *ui.Signal[bool]
+	InputText             *ui.Signal[string]
+	Expanded              *ui.Signal[bool]
+	BotMenuOpen           *ui.Signal[bool]
+	HoverPreviewOpen      *ui.Signal[bool]
+	Pinned                *ui.Signal[bool]
+	PermissionBanner      *ui.Signal[string]
+	ErrorMsg              *ui.Signal[string]
+	Sending               *ui.Signal[bool]
+	LastQuestionText      *ui.Signal[string]
+	LastUserMsgID         *ui.Signal[string]
+	LastAssistantMsgID    *ui.Signal[string]
+	LastRunID             *ui.Signal[string]
+	CopiedFeedback        *ui.Signal[bool]
+	WindowFocused         *ui.Signal[bool]
+	FocusInputSeq         *ui.Signal[uint64]
+
+	thumbMu  sync.Mutex
+	thumbLen int
+	thumbBmp *ui.Bitmap
+}
+
+// NewQuickChatManager constructs a QuickChat manager bound to ShellUI.
+func NewQuickChatManager(sh *ShellUI) *QuickChatManager {
+	m := &QuickChatManager{
+		sh:                    sh,
+		layout:                quickchat.NewLayoutController(),
+		prober:                quickchat.NewNativeProber(),
+		workAreaFn:            defaultQuickChatWorkArea,
+		screenCaptureFn:       defaultQuickChatScreenCapture,
+		copyResetDelay:        1200 * time.Millisecond,
+		BotID:                 ui.NewSignal(""),
+		FrontCtx:              ui.NewSignalFunc(quickchat.FrontContext{}, nil),
+		AppChipDismissed:      ui.NewSignal(false),
+		SelectedChipDismissed: ui.NewSignal(false),
+		ScreenshotJPEG:        ui.NewSignalFunc([]byte(nil), nil),
+		ScreenshotDismissed:   ui.NewSignal(false),
+		InputText:             ui.NewSignal(""),
+		Expanded:              ui.NewSignal(false),
+		BotMenuOpen:           ui.NewSignal(false),
+		HoverPreviewOpen:      ui.NewSignal(false),
+		Pinned:                ui.NewSignal(false),
+		PermissionBanner:      ui.NewSignal(""),
+		ErrorMsg:              ui.NewSignal(""),
+		Sending:               ui.NewSignal(false),
+		LastQuestionText:      ui.NewSignal(""),
+		LastUserMsgID:         ui.NewSignal(""),
+		LastAssistantMsgID:    ui.NewSignal(""),
+		LastRunID:             ui.NewSignal(""),
+		CopiedFeedback:        ui.NewSignal(false),
+		WindowFocused:         ui.NewSignal(false),
+		FocusInputSeq:         ui.NewSignal[uint64](0),
+	}
+	m.windowFactory = m.createNativePanelWindow
+	return m
+}
+
+func defaultQuickChatWorkArea() quickchat.DisplayWorkArea {
+	pt := mygo.Screen.CursorScreenPoint()
+	disp := mygo.Screen.DisplayNearestPoint(pt)
+	wa := disp.WorkArea
+	if wa.Width <= 0 || wa.Height <= 0 {
+		wa = disp.Bounds
+	}
+	return quickchat.DisplayWorkArea{
+		X:      wa.X,
+		Y:      wa.Y,
+		Width:  wa.Width,
+		Height: wa.Height,
+	}
+}
+
+func defaultQuickChatScreenCapture(ctx context.Context, windowID uint64) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		img *image.RGBA
+		err error
+	)
+	if windowID > 0 {
+		img, err = screencapture.Capture(ctx, screencapture.WindowSource(windowID), screencapture.Options{})
+	}
+	if err != nil || img == nil {
+		img, err = screencapture.Capture(ctx, screencapture.DisplaySource(0), screencapture.Options{})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return clienttools.ResizeImageToJPEG(img, clienttools.MaxCapturedImageWidth, clienttools.DefaultJPEGQuality)
+}
+
+func (m *QuickChatManager) createNativePanelWindow() QuickChatWindowHandle {
+	w := mygo.NewWindow(mygo.WindowOptions{
+		Title:             "Fairy QuickChat",
+		Width:             quickchat.MaxPanelWidth,
+		Height:            quickchat.HeightCompactBase,
+		Frameless:         true,
+		Panel:             true,
+		AlwaysOnTop:       true,
+		SkipTaskbar:       true,
+		DisableResize:     true,
+		DisableMinimize:   true,
+		DisableMaximize:   true,
+		DisableFullScreen: true,
+		CornerRadius:      18,
+		Hidden:            true,
+		BackgroundColor:   "light-dark(#ffffff, #1e1e24)",
+		Content: ui.View(func() {
+			renderQuickChatPanel(m.sh, m)
+		}),
+	})
+	w.OnFocus(func() {
+		m.runUI(func() {
+			m.WindowFocused.Set(true)
+		})
+	})
+	w.OnBlur(func() {
+		m.runUI(func() {
+			m.WindowFocused.Set(false)
+			m.HandleBlur()
+		})
+	})
+	w.OnClose(func(e *mygo.CloseEvent) {
+		if !e.Quitting {
+			e.PreventDefault()
+			m.runUI(func() {
+				m.Dismiss()
+			})
+		}
+	})
+	return &mygoQuickChatWindowHandle{w: w}
+}
+
+// SetWindowFactory overrides native window creation (used in headless tests).
+func (m *QuickChatManager) SetWindowFactory(fn func() QuickChatWindowHandle) {
+	m.mu.Lock()
+	if fn != nil {
+		m.windowFactory = fn
+	}
+	m.mu.Unlock()
+}
+
+// SetProber overrides the foreground window prober (used in headless tests).
+func (m *QuickChatManager) SetProber(p quickchat.Prober) {
+	m.mu.Lock()
+	if p != nil {
+		m.prober = p
+	}
+	m.mu.Unlock()
+}
+
+// SetWorkAreaFunc overrides screen work area lookup (used in headless tests).
+func (m *QuickChatManager) SetWorkAreaFunc(fn func() quickchat.DisplayWorkArea) {
+	m.mu.Lock()
+	if fn != nil {
+		m.workAreaFn = fn
+	}
+	m.mu.Unlock()
+}
+
+// SetScreenCaptureFunc overrides screen capture (used in headless tests).
+func (m *QuickChatManager) SetScreenCaptureFunc(fn QuickChatScreenCaptureFunc) {
+	m.mu.Lock()
+	if fn != nil {
+		m.screenCaptureFn = fn
+	}
+	m.mu.Unlock()
+}
+
+// SetNavigationHooks wires callbacks to show/focus main window for login or bot continuation.
+func (m *QuickChatManager) SetNavigationHooks(onNeedLogin func(), onOpenMainBot func(botID string)) {
+	m.mu.Lock()
+	m.onNeedLogin = onNeedLogin
+	m.onOpenMainBot = onOpenMainBot
+	m.mu.Unlock()
+}
+
+func (m *QuickChatManager) runUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	if m.sh != nil && m.sh.App != nil {
+		m.sh.App.RunOnUI(fn)
+		return
+	}
+	fn()
+}
+
+func (m *QuickChatManager) ensureWindowLocked() QuickChatWindowHandle {
+	if m.win != nil && !m.win.IsDestroyed() {
+		return m.win
+	}
+	if m.windowFactory == nil {
+		return nil
+	}
+	m.win = m.windowFactory()
+	return m.win
+}
+
+// IsVisible reports whether the QuickChat floating panel is currently shown.
+func (m *QuickChatManager) IsVisible() bool {
+	m.mu.Lock()
+	w := m.win
+	m.mu.Unlock()
+	return w != nil && !w.IsDestroyed() && w.IsVisible()
+}
+
+// Toggle summons QuickChat when hidden, or dismisses it when visible.
+// If the user is not signed in, it routes focus to the main window login view.
+func (m *QuickChatManager) Toggle() {
+	if m == nil {
+		return
+	}
+	if m.IsVisible() {
+		m.Dismiss()
+		return
+	}
+	m.Summon()
+}
+
+// Summon probes the foreground window (when auto-context is enabled), positions the
+// panel horizontally centered in the upper 20% of the cursor's display, and shows it.
+func (m *QuickChatManager) Summon() {
+	if m == nil || m.sh == nil || m.sh.App == nil {
+		return
+	}
+	if m.sh.App.Gate.Peek() != model.GateReady {
+		m.mu.Lock()
+		loginFn := m.onNeedLogin
+		m.mu.Unlock()
+		if loginFn != nil {
+			loginFn()
+		}
+		return
+	}
+
+	m.mu.Lock()
+	prober := m.prober
+	waFn := m.workAreaFn
+	remembered := m.rememberedBotID
+	m.mu.Unlock()
+
+	autoCtx := m.sh.App.LocalTools.Peek().QuickChatAutoContext
+	var fc quickchat.FrontContext
+	if autoCtx && prober != nil {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		fc = prober.ProbeFrontmost(probeCtx)
+		cancel()
+	} else if prober != nil {
+		fc = quickchat.FrontContext{AccessibilityGranted: prober.CheckAccessibility().Granted}
+	}
+
+	botID := m.sh.App.ResolveQuickChatBotID(remembered)
+
+	m.mu.Lock()
+	m.prevHWND = fc.PrevHWND
+	if botID != "" {
+		m.rememberedBotID = botID
+	}
+	m.mu.Unlock()
+
+	m.clearThumbCache()
+	m.BotID.Set(botID)
+	m.FrontCtx.Set(fc)
+	m.AppChipDismissed.Set(false)
+	m.SelectedChipDismissed.Set(false)
+	m.ScreenshotJPEG.Set(nil)
+	m.ScreenshotDismissed.Set(false)
+	m.InputText.Set("")
+	m.Expanded.Set(false)
+	m.BotMenuOpen.Set(false)
+	m.HoverPreviewOpen.Set(false)
+	m.PermissionBanner.Set("")
+	m.ErrorMsg.Set("")
+	m.Sending.Set(false)
+	m.LastQuestionText.Set("")
+	m.LastUserMsgID.Set("")
+	m.LastAssistantMsgID.Set("")
+	m.LastRunID.Set("")
+	m.CopiedFeedback.Set(false)
+
+	var wa quickchat.DisplayWorkArea
+	if waFn != nil {
+		wa = waFn()
+	}
+	in := m.buildLayoutInput()
+
+	m.mu.Lock()
+	rect := m.layout.SummonBounds(wa, in)
+	w := m.ensureWindowLocked()
+	m.mu.Unlock()
+
+	if w != nil {
+		w.SetPosition(rect.X, rect.Y)
+		w.SetSize(rect.Width, rect.Height)
+		w.Show()
+		w.Focus()
+	}
+	m.WindowFocused.Set(true)
+	m.FocusInputSeq.Set(m.FocusInputSeq.Peek() + 1)
+}
+
+// Dismiss hides QuickChat without canceling any running cloud generation and restores
+// OS focus to the previous foreground window (Windows HWND; macOS Panel restores automatically).
+func (m *QuickChatManager) Dismiss() {
+	if m == nil {
+		return
+	}
+	m.BotMenuOpen.Set(false)
+	m.HoverPreviewOpen.Set(false)
+	m.WindowFocused.Set(false)
+
+	m.mu.Lock()
+	w := m.win
+	prevHWND := m.prevHWND
+	m.prevHWND = 0
+	prober := m.prober
+	m.layout.Reset()
+	m.mu.Unlock()
+
+	if w != nil && !w.IsDestroyed() && w.IsVisible() {
+		w.Hide()
+	}
+	if prevHWND != 0 && prober != nil {
+		prober.RestoreForegroundWindow(prevHWND)
+	}
+}
+
+// ResetForLogout hides and clears all QuickChat state when the user logs out or is revoked.
+func (m *QuickChatManager) ResetForLogout() {
+	if m == nil {
+		return
+	}
+	m.Pinned.Set(false)
+	m.Dismiss()
+	m.clearThumbCache()
+	m.mu.Lock()
+	m.rememberedBotID = ""
+	m.mu.Unlock()
+	m.BotID.Set("")
+	m.FrontCtx.Set(quickchat.FrontContext{})
+	m.ScreenshotJPEG.Set(nil)
+	m.InputText.Set("")
+	m.Expanded.Set(false)
+	m.PermissionBanner.Set("")
+	m.ErrorMsg.Set("")
+	m.LastQuestionText.Set("")
+	m.LastUserMsgID.Set("")
+	m.LastAssistantMsgID.Set("")
+	m.LastRunID.Set("")
+}
+
+// HandleBotDeleted falls back to the default Fairy bot if QuickChat's active bot was deleted.
+func (m *QuickChatManager) HandleBotDeleted(botID string) {
+	if m == nil || m.sh == nil || m.sh.App == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.rememberedBotID == botID {
+		m.rememberedBotID = ""
+	}
+	m.mu.Unlock()
+
+	m.runUI(func() {
+		if m.BotID.Peek() == botID {
+			fallback := m.sh.App.ResolveQuickChatBotID("")
+			m.BotID.Set(fallback)
+			if m.Expanded.Peek() {
+				m.Expanded.Set(false)
+				m.LastAssistantMsgID.Set("")
+				m.LastUserMsgID.Set("")
+				m.LastRunID.Set("")
+				m.SyncWindowSize()
+			}
+		}
+	})
+}
+
+// Close destroys the QuickChat panel on explicit application quit.
+func (m *QuickChatManager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.closed = true
+	w := m.win
+	m.win = nil
+	m.mu.Unlock()
+	if w != nil && !w.IsDestroyed() {
+		w.Close()
+	}
+}
+
+// HandleBlur auto-hides QuickChat on focus loss unless protected by Pin, an active
+// screenshot/permission handoff, or a pending confirmation/clarification card.
+func (m *QuickChatManager) HandleBlur() {
+	if m == nil || !m.IsVisible() {
+		return
+	}
+	if m.capturingScreen.Load() {
+		return
+	}
+	if m.Pinned.Peek() {
+		return
+	}
+	if m.hasPendingConfirmation() {
+		return
+	}
+	m.Dismiss()
+}
+
+func (m *QuickChatManager) hasPendingConfirmation() bool {
+	if m.sh == nil || m.sh.App == nil || !m.Expanded.Peek() {
+		return false
+	}
+	botID := m.BotID.Peek()
+	asstID := m.LastAssistantMsgID.Peek()
+	if botID == "" || asstID == "" {
+		return false
+	}
+	bs := m.sh.App.BotState(botID)
+	if bs == nil {
+		return false
+	}
+	for _, msg := range bs.Messages.Peek() {
+		if msg.ID != asstID {
+			continue
+		}
+		if msg.Status == protocol.MessageStatusAwaitingApproval || msg.Status == protocol.MessageStatusAwaitingQuestion {
+			return true
+		}
+		for _, a := range msg.Approvals {
+			if a.Status == protocol.ToolApprovalPending {
+				return true
+			}
+		}
+		for _, q := range msg.Questions {
+			if q.Status == protocol.ToolQuestionPending {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SelectBot switches QuickChat's active Bot and remembers it for subsequent summons.
+func (m *QuickChatManager) SelectBot(botID string) {
+	if strings.TrimSpace(botID) == "" {
+		return
+	}
+	m.mu.Lock()
+	m.rememberedBotID = botID
+	m.mu.Unlock()
+	m.BotID.Set(botID)
+	m.BotMenuOpen.Set(false)
+	m.ErrorMsg.Set("")
+	m.SyncWindowSize()
+}
+
+// HasActiveAppChip reports whether the foreground app/window chip is visible.
+func (m *QuickChatManager) HasActiveAppChip() bool {
+	fc := m.FrontCtx.Peek()
+	return fc.HasAppChip() && !m.AppChipDismissed.Peek()
+}
+
+// HasActiveSelectedChip reports whether the selected-text chip is visible.
+func (m *QuickChatManager) HasActiveSelectedChip() bool {
+	fc := m.FrontCtx.Peek()
+	return fc.HasSelectedTextChip() && !m.SelectedChipDismissed.Peek()
+}
+
+// HasActiveScreenshotChip reports whether the attached screenshot chip is visible.
+func (m *QuickChatManager) HasActiveScreenshotChip() bool {
+	return len(m.ScreenshotJPEG.Peek()) > 0 && !m.ScreenshotDismissed.Peek()
+}
+
+// HasAnyActiveChip reports whether any context chip is currently attached.
+func (m *QuickChatManager) HasAnyActiveChip() bool {
+	return m.HasActiveAppChip() || m.HasActiveSelectedChip() || m.HasActiveScreenshotChip()
+}
+
+// DismissAppChip removes the app/window chip from the current turn.
+func (m *QuickChatManager) DismissAppChip() {
+	m.AppChipDismissed.Set(true)
+	if !m.HasAnyActiveChip() {
+		m.HoverPreviewOpen.Set(false)
+	}
+	m.SyncWindowSize()
+}
+
+// DismissSelectedChip removes the selected-text chip from the current turn.
+func (m *QuickChatManager) DismissSelectedChip() {
+	m.SelectedChipDismissed.Set(true)
+	if !m.HasAnyActiveChip() {
+		m.HoverPreviewOpen.Set(false)
+	}
+	m.SyncWindowSize()
+}
+
+// DismissScreenshotChip removes the attached screenshot chip from the current turn.
+func (m *QuickChatManager) DismissScreenshotChip() {
+	m.ScreenshotDismissed.Set(true)
+	m.ScreenshotJPEG.Set(nil)
+	m.clearThumbCache()
+	if !m.HasAnyActiveChip() {
+		m.HoverPreviewOpen.Set(false)
+	}
+	m.SyncWindowSize()
+}
+
+// PopLastChip removes the rightmost active chip (invoked on Backspace when input is empty).
+func (m *QuickChatManager) PopLastChip() bool {
+	if m.HasActiveScreenshotChip() {
+		m.DismissScreenshotChip()
+		return true
+	}
+	if m.HasActiveSelectedChip() {
+		m.DismissSelectedChip()
+		return true
+	}
+	if m.HasActiveAppChip() {
+		m.DismissAppChip()
+		return true
+	}
+	return false
+}
+
+// AttachCurrentScreen captures the target foreground window (or full display fallback)
+// in memory as JPEG and attaches it as the screenshot chip.
+func (m *QuickChatManager) AttachCurrentScreen() {
+	if m == nil || m.sh == nil {
+		return
+	}
+	if m.capturingScreen.Swap(true) {
+		return
+	}
+
+	if m.sh.IsMacOS() {
+		check := m.sh.CheckScreenRecording
+		if check == nil {
+			check = func() clienttools.ScreenRecordingStatus {
+				return clienttools.CheckScreenRecordingPermission("darwin")
+			}
+		}
+		st := check()
+		if st.Supported && !st.Granted {
+			m.capturingScreen.Store(false)
+			m.PermissionBanner.Set("尚未开启屏幕录制权限")
+			m.SyncWindowSize()
+			return
+		}
+	}
+
+	m.mu.Lock()
+	capFn := m.screenCaptureFn
+	m.mu.Unlock()
+	if capFn == nil {
+		m.capturingScreen.Store(false)
+		return
+	}
+
+	targetWinID := m.FrontCtx.Peek().WindowID
+	go func() {
+		defer m.capturingScreen.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		jpegBytes, err := capFn(ctx, targetWinID)
+		m.runUI(func() {
+			if err != nil {
+				if strings.Contains(strings.ToLower(err.Error()), "denied") ||
+					strings.Contains(err.Error(), "权限") {
+					m.PermissionBanner.Set("尚未开启屏幕录制权限")
+				} else {
+					m.ErrorMsg.Set("未能获取当前画面，请稍后重试")
+				}
+				m.SyncWindowSize()
+				return
+			}
+			m.PermissionBanner.Set("")
+			m.ErrorMsg.Set("")
+			m.clearThumbCache()
+			m.ScreenshotDismissed.Set(false)
+			m.ScreenshotJPEG.Set(jpegBytes)
+			m.SyncWindowSize()
+		})
+	}()
+}
+
+// OpenAccessibilitySettingsFromPreview opens macOS Accessibility settings without
+// triggering an accidental QuickChat blur dismiss during the handoff.
+func (m *QuickChatManager) OpenAccessibilitySettingsFromPreview() {
+	if m == nil {
+		return
+	}
+	m.capturingScreen.Store(true)
+	defer func() {
+		time.AfterFunc(400*time.Millisecond, func() {
+			m.capturingScreen.Store(false)
+		})
+	}()
+	if m.sh != nil && m.sh.OpenAccessibilitySettings != nil {
+		_ = m.sh.OpenAccessibilitySettings()
+		return
+	}
+	m.mu.Lock()
+	prober := m.prober
+	m.mu.Unlock()
+	if prober != nil {
+		_ = prober.OpenAccessibilitySettings()
+	}
+}
+
+// OpenScreenRecordingSettingsFromBanner opens macOS Screen Recording settings safely.
+func (m *QuickChatManager) OpenScreenRecordingSettingsFromBanner() {
+	if m == nil {
+		return
+	}
+	m.capturingScreen.Store(true)
+	defer func() {
+		time.AfterFunc(400*time.Millisecond, func() {
+			m.capturingScreen.Store(false)
+		})
+	}()
+	if m.sh != nil && m.sh.OpenScreenRecordingSettings != nil {
+		_ = m.sh.OpenScreenRecordingSettings()
+		return
+	}
+	_ = clienttools.OpenScreenRecordingSettings()
+}
+
+// Send dispatches the current QuickChat message and attached ephemeral context to the
+// selected Bot, expanding the panel ONCE to TierReplyExpanded while keeping the top edge fixed.
+func (m *QuickChatManager) Send() {
+	if m == nil || m.sh == nil || m.sh.App == nil {
+		return
+	}
+	if m.Sending.Peek() {
+		return
+	}
+	botID := m.BotID.Peek()
+	if botID == "" {
+		botID = m.sh.App.ResolveQuickChatBotID("")
+		m.BotID.Set(botID)
+	}
+	if botID == "" {
+		m.ErrorMsg.Set("当前没有可用的助手")
+		m.SyncWindowSize()
+		return
+	}
+
+	rawText := strings.TrimSpace(m.InputText.Peek())
+	var shot []byte
+	if m.HasActiveScreenshotChip() {
+		shot = m.ScreenshotJPEG.Peek()
+	}
+	ephemeral := quickchat.ToEphemeralDTO(
+		m.FrontCtx.Peek(),
+		m.HasActiveAppChip(),
+		m.HasActiveSelectedChip(),
+		shot,
+	)
+
+	if rawText == "" && (ephemeral == nil || ephemeral.ScreenshotBase64 == "") {
+		return
+	}
+
+	questionLabel := rawText
+	if questionLabel == "" && ephemeral != nil && ephemeral.ScreenshotBase64 != "" {
+		questionLabel = "[当前画面]"
+	}
+
+	m.Sending.Set(true)
+	m.ErrorMsg.Set("")
+	m.PermissionBanner.Set("")
+	m.BotMenuOpen.Set(false)
+	m.HoverPreviewOpen.Set(false)
+
+	go func() {
+		resp, err := m.sh.App.SendMessageWithEphemeralContext(context.Background(), botID, rawText, ephemeral)
+		m.runUI(func() {
+			m.Sending.Set(false)
+			if err != nil {
+				m.ErrorMsg.Set(err.Error())
+				m.SyncWindowSize()
+				return
+			}
+			// Ephemeral context is strictly single-turn: clear chips after dispatch.
+			m.InputText.Set("")
+			m.AppChipDismissed.Set(true)
+			m.SelectedChipDismissed.Set(true)
+			m.ScreenshotDismissed.Set(true)
+			m.ScreenshotJPEG.Set(nil)
+			m.clearThumbCache()
+
+			m.LastQuestionText.Set(questionLabel)
+			m.LastUserMsgID.Set(resp.UserMessage.ID)
+			m.LastAssistantMsgID.Set(resp.AssistantMessage.ID)
+			m.LastRunID.Set(resp.RunID)
+			m.CopiedFeedback.Set(false)
+			m.Expanded.Set(true)
+			m.SyncWindowSize()
+		})
+	}()
+}
+
+// StopActiveRun stops the currently streaming run for QuickChat's active Bot.
+func (m *QuickChatManager) StopActiveRun() {
+	if m == nil || m.sh == nil || m.sh.App == nil {
+		return
+	}
+	botID := m.BotID.Peek()
+	if botID == "" {
+		return
+	}
+	go func() {
+		_, _ = m.sh.App.StopRun(context.Background(), botID)
+	}()
+}
+
+// CopyLastReply copies the latest QuickChat assistant response to clipboard and flashes
+// "✓ 已复制" for 1.2s using an atomic generation guard.
+func (m *QuickChatManager) CopyLastReply() {
+	if m == nil || m.sh == nil {
+		return
+	}
+	body := m.currentAssistantBody()
+	if strings.TrimSpace(body) == "" {
+		return
+	}
+	if m.sh.WriteClipboard != nil {
+		m.sh.WriteClipboard(body)
+	}
+	gen := m.copyResetGen.Add(1)
+	m.CopiedFeedback.Set(true)
+	delay := m.copyResetDelay
+	if delay <= 0 {
+		delay = 1200 * time.Millisecond
+	}
+	time.AfterFunc(delay, func() {
+		if m.copyResetGen.Load() != gen {
+			return
+		}
+		m.runUI(func() {
+			if m.copyResetGen.Load() == gen {
+				m.CopiedFeedback.Set(false)
+			}
+		})
+	})
+}
+
+// FocusFollowUp prepares the input box for an immediate follow-up turn inside QuickChat.
+func (m *QuickChatManager) FocusFollowUp() {
+	if m == nil {
+		return
+	}
+	m.ErrorMsg.Set("")
+	m.BotMenuOpen.Set(false)
+	m.HoverPreviewOpen.Set(false)
+	m.FocusInputSeq.Set(m.FocusInputSeq.Peek() + 1)
+}
+
+// OpenInMainWindow hands the active QuickChat bot conversation off to the main Fairy window
+// and hides the QuickChat panel.
+func (m *QuickChatManager) OpenInMainWindow() {
+	if m == nil {
+		return
+	}
+	botID := m.BotID.Peek()
+	if botID == "" && m.sh != nil && m.sh.App != nil {
+		botID = m.sh.App.ResolveQuickChatBotID("")
+	}
+	m.Pinned.Set(false)
+	m.Dismiss()
+	m.mu.Lock()
+	openFn := m.onOpenMainBot
+	m.mu.Unlock()
+	if openFn != nil {
+		openFn(botID)
+	}
+}
+
+func (m *QuickChatManager) currentAssistantBody() string {
+	if m.sh == nil || m.sh.App == nil {
+		return ""
+	}
+	botID := m.BotID.Peek()
+	asstID := m.LastAssistantMsgID.Peek()
+	if botID == "" {
+		return ""
+	}
+	if live := m.sh.App.ActiveRunForBot(botID); live != nil && (asstID == "" || live.AssistantMsgID == asstID) {
+		if txt := live.GetText(); txt != "" {
+			return txt
+		}
+	}
+	if bs := m.sh.App.BotState(botID); bs != nil {
+		for _, msg := range bs.Messages.Peek() {
+			if msg.ID == asstID {
+				return msg.Content
+			}
+		}
+	}
+	return ""
+}
+
+func (m *QuickChatManager) buildLayoutInput() quickchat.LayoutInput {
+	hasChips := m.HasAnyActiveChip()
+	tier := quickchat.TierCompactInput
+	if m.Expanded.Peek() {
+		tier = quickchat.TierReplyExpanded
+	} else if hasChips {
+		tier = quickchat.TierContextChips
+	}
+	return quickchat.LayoutInput{
+		Tier:             tier,
+		HasChips:         hasChips,
+		InputLines:       quickchat.EstimateInputLines(m.InputText.Peek()),
+		PermissionBanner: m.PermissionBanner.Peek() != "",
+		HoverPreviewOpen: m.HoverPreviewOpen.Peek() && hasChips,
+		BotMenuOpen:      m.BotMenuOpen.Peek(),
+		HasErrorBanner:   m.ErrorMsg.Peek() != "",
+	}
+}
+
+// SyncWindowSize recomputes the explicit top-edge anchored height from discrete UI state
+// and calls win.SetSize only when the height tier actually changed.
+func (m *QuickChatManager) SyncWindowSize() {
+	if m == nil {
+		return
+	}
+	in := m.buildLayoutInput()
+	m.mu.Lock()
+	w := m.win
+	visible := w != nil && !w.IsDestroyed() && w.IsVisible()
+	width, height, changed := m.layout.ComputeResize(in)
+	m.mu.Unlock()
+
+	if visible && changed {
+		w.SetSize(width, height)
+	}
+}
+
+// LayoutAnchor exposes the current pinned anchor rectangle (used in unit tests).
+func (m *QuickChatManager) LayoutAnchor() quickchat.WindowRect {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.layout.Anchor()
+}
+
+func (m *QuickChatManager) clearThumbCache() {
+	m.thumbMu.Lock()
+	m.thumbBmp = nil
+	m.thumbLen = 0
+	m.thumbMu.Unlock()
+}
+
+func (m *QuickChatManager) screenshotThumbnail(raw []byte) *ui.Bitmap {
+	if len(raw) == 0 {
+		return nil
+	}
+	m.thumbMu.Lock()
+	defer m.thumbMu.Unlock()
+	if m.thumbBmp != nil && m.thumbLen == len(raw) {
+		return m.thumbBmp
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	bmp := ui.NewBitmap(img)
+	m.thumbBmp = bmp
+	m.thumbLen = len(raw)
+	return bmp
+}
+
+func quickChatCardBg() s.Color {
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1E1E24"))
+}
+
+func quickChatChipBg() s.Color {
+	return s.LightDark(s.Hex("#F3F4F6"), s.Hex("#28282F"))
+}
+
+func quickChatChipHoverBg() s.Color {
+	return s.LightDark(s.Hex("#E7E9EE"), s.Hex("#32323B"))
+}
+
+func quickChatBorderColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.12), s.RGBA(255, 255, 255, 0.14))
+}
+
+func quickChatPreviewBg() s.Color {
+	return s.LightDark(s.Hex("#FAFAFB"), s.Hex("#25252D"))
+}
+
+func quickChatSortedBots(bots []protocol.BotDTO) []protocol.BotDTO {
+	out := make([]protocol.BotDTO, len(bots))
+	copy(out, bots)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].IsDefault != out[j].IsDefault {
+			return out[i].IsDefault
+		}
+		if out[i].IsPinned != out[j].IsPinned {
+			return out[i].IsPinned
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func formatQuickChatAppChip(fc quickchat.FrontContext) string {
+	app := strings.TrimSpace(fc.AppName)
+	title := strings.TrimSpace(fc.WindowTitle)
+	if app == "" {
+		return ""
+	}
+	if title == "" {
+		return app
+	}
+	return fmt.Sprintf("%s · 「%s」", app, truncateQuickChatRunes(title, 26))
+}
+
+func formatQuickChatSelectedChip(fc quickchat.FrontContext) string {
+	n := fc.SelectedTextRunes
+	if n <= 0 {
+		n = utf8.RuneCountInString(fc.SelectedText)
+	}
+	if fc.SelectedTruncated {
+		return fmt.Sprintf("已选文字（%d 字，已截断）", n)
+	}
+	return fmt.Sprintf("已选文字（%d 字）", n)
+}
+
+func truncateQuickChatRunes(str string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(str) <= maxRunes {
+		return str
+	}
+	r := []rune(str)
+	if maxRunes <= 1 {
+		return string(r[:maxRunes])
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+// renderQuickChatPanel renders the complete V2.5-B QuickChat floating panel UI
+// strictly adhering to V5.2 Light/Dark tokens and MyGo reactive safety (0 render writes).
+func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
+	// Sync explicit height when composer line count changes (never inside render closures).
+	linesMemo := ui.NewMemo(func() int {
+		return quickchat.EstimateInputLines(m.InputText.Get())
+	})
+	linesInit := false
+	ui.Watch(linesMemo.Get, func(cur, prev int) {
+		if !linesInit {
+			linesInit = true
+			return
+		}
+		if cur != prev {
+			m.SyncWindowSize()
+		}
+	})
+
+	// Reactive active Bot snapshot.
+	activeBotMemo := ui.NewMemoFunc(func() protocol.BotDTO {
+		bots := sh.App.Bots.Get()
+		targetID := m.BotID.Get()
+		for _, b := range bots {
+			if b.ID == targetID {
+				return b
+			}
+		}
+		for _, b := range bots {
+			if b.IsDefault {
+				return b
+			}
+		}
+		if len(bots) > 0 {
+			return bots[0]
+		}
+		return protocol.BotDTO{Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald"}
+	}, func(a, b protocol.BotDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+
+	hasAnyChipMemo := ui.NewMemo(func() bool {
+		fc := m.FrontCtx.Get()
+		appOK := fc.HasAppChip() && !m.AppChipDismissed.Get()
+		selOK := fc.HasSelectedTextChip() && !m.SelectedChipDismissed.Get()
+		shotOK := len(m.ScreenshotJPEG.Get()) > 0 && !m.ScreenshotDismissed.Get()
+		return appOK || selOK || shotOK
+	})
+
+	isRunningMemo := ui.NewMemo(func() bool {
+		_ = sh.App.ActiveRunVersion.Get()
+		botID := m.BotID.Get()
+		return botID != "" && sh.App.ActiveRunForBot(botID) != nil
+	})
+
+	canSendMemo := ui.NewMemo(func() bool {
+		if m.Sending.Get() {
+			return false
+		}
+		if strings.TrimSpace(m.InputText.Get()) != "" {
+			return true
+		}
+		return len(m.ScreenshotJPEG.Get()) > 0 && !m.ScreenshotDismissed.Get()
+	})
+
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if m.BotMenuOpen.Peek() {
+			m.BotMenuOpen.Set(false)
+			m.SyncWindowSize()
+			return
+		}
+		if m.HoverPreviewOpen.Peek() {
+			m.HoverPreviewOpen.Set(false)
+			m.SyncWindowSize()
+			return
+		}
+		m.Dismiss()
+	})
+
+	ui.Box().Label("QuickChat 瞬时悬浮问").Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(quickChatCardBg()),
+		s.BorderWidth(1),
+		s.BorderColor(quickChatBorderColor()),
+		s.Radius(18),
+	).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			// --- Top Bar (42px): Bot Switcher Pill + Pin + Open Main Window + Esc Hint ---
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Height(42),
+				s.Padding(0, 14),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(8),
+			).Children(func() {
+				// Left: Bot Switcher Pill
+				ui.Dynamic(func() {
+					bot := activeBotMemo.Get()
+					menuOpen := m.BotMenuOpen.Get()
+					bg := quickChatChipBg()
+					if menuOpen {
+						bg = quickChatChipHoverBg()
+					}
+					ui.Box().Label("切换助手").Style(
+						s.Height(28),
+						s.Padding(0, 10, 0, 5),
+						s.Radius(14),
+						s.Background(bg),
+						s.Hover(s.Background(quickChatChipHoverBg())),
+						s.Cursor(s.CursorPointer),
+						s.Align(s.Center),
+					).OnClick(func() {
+						m.BotMenuOpen.Set(!m.BotMenuOpen.Peek())
+						m.HoverPreviewOpen.Set(false)
+						m.SyncWindowSize()
+					}).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+							renderBotAvatar(bot.AvatarIcon, bot.AvatarColor, 20, 11)
+							ui.Text(bot.Name).Style(
+								s.FontSize(13),
+								s.FontWeight(s.Medium),
+								s.TextColor(s.Palette.Text),
+								s.MaxLines(1),
+							)
+							renderIcon(sh, "chevron.down", svgChevronDown, 11, textTertiaryColor())
+						})
+					})
+				})
+
+				// Right: Pin + Open Main Window + Esc hint (NEVER hardcode summon hotkey)
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Dynamic(func() {
+						pinned := m.Pinned.Get()
+						col := textTertiaryColor()
+						bg := s.Color{}
+						if pinned {
+							col = s.Palette.Accent
+							bg = s.LightDark(s.RGBA(16, 185, 129, 0.12), s.RGBA(52, 211, 153, 0.16))
+						}
+						ui.Box().Label("固定浮窗").Style(
+							s.Size(24),
+							s.Radius(6),
+							s.Background(bg),
+							s.Hover(s.Background(quickChatChipBg())),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Cursor(s.CursorPointer),
+						).OnClick(func() {
+							m.Pinned.Set(!m.Pinned.Peek())
+						}).Children(func() {
+							renderIcon(sh, "pin", svgPin, 12, col)
+						})
+					})
+
+					ui.Box().Label("在主窗口打开").Style(
+						s.Height(24),
+						s.Padding(0, 6),
+						s.Radius(6),
+						s.Hover(s.Background(quickChatChipBg())),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Cursor(s.CursorPointer),
+					).OnClick(func() {
+						m.OpenInMainWindow()
+					}).Children(func() {
+						ui.Text("↗").Style(s.FontSize(13), s.TextColor(textTertiaryColor()))
+					})
+
+					ui.Box().Style(
+						s.Height(22),
+						s.Padding(0, 7),
+						s.Radius(6),
+						s.Background(quickChatChipBg()),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					).Children(func() {
+						ui.Text("Esc").Style(
+							s.FontSize(11),
+							s.FontWeight(s.Medium),
+							s.TextColor(textTertiaryColor()),
+						)
+					})
+				})
+			})
+
+			// Optional Bot Switcher Dropdown (pinned & default first)
+			ui.Show(m.BotMenuOpen, func() {
+				ui.Dynamic(func() {
+					bots := quickChatSortedBots(sh.App.Bots.Get())
+					curID := m.BotID.Get()
+					ui.Box().Style(
+						s.Width(s.Fill),
+						s.Padding(0, 14, 8, 14),
+					).Children(func() {
+						ui.Box().Style(
+							s.Width(s.Fill),
+							s.MaxHeight(172),
+							s.Radius(12),
+							s.Background(quickChatPreviewBg()),
+							s.BorderWidth(1),
+							s.BorderColor(elevatedBorderColor()),
+							s.Padding(4),
+						).Children(func() {
+							ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(162)).Children(func() {
+								ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+									for _, b := range bots {
+										bot := b
+										selected := bot.ID == curID
+										rowBg := s.Color{}
+										if selected {
+											rowBg = quickChatChipBg()
+										}
+										ui.Box().Label("选择助手 " + bot.Name).Style(
+											s.Width(s.Fill),
+											s.Height(32),
+											s.Padding(0, 8),
+											s.Radius(8),
+											s.Background(rowBg),
+											s.Hover(s.Background(quickChatChipHoverBg())),
+											s.Align(s.Center),
+											s.Cursor(s.CursorPointer),
+										).OnClick(func() {
+											m.SelectBot(bot.ID)
+										}).Children(func() {
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
+													renderBotAvatar(bot.AvatarIcon, bot.AvatarColor, 20, 11)
+													ui.Text(bot.Name).Style(
+														s.FontSize(13),
+														s.FontWeight(s.Medium),
+														s.TextColor(s.Palette.Text),
+														s.MaxLines(1),
+													)
+													if bot.IsDefault {
+														ui.Text("默认").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+													}
+												})
+												if selected {
+													ui.Icon(svgCheck).Style(s.Size(13), s.TextColor(s.Palette.Accent))
+												}
+											})
+										})
+									}
+								})
+							})
+						})
+					})
+				})
+			})
+
+			// --- Context Chips Bar (shown when any chip is attached) ---
+			ui.Show(hasAnyChipMemo, func() {
+				ui.Dynamic(func() {
+					fc := m.FrontCtx.Get()
+					appOK := fc.HasAppChip() && !m.AppChipDismissed.Get()
+					selOK := fc.HasSelectedTextChip() && !m.SelectedChipDismissed.Get()
+					shotBytes := m.ScreenshotJPEG.Get()
+					shotOK := len(shotBytes) > 0 && !m.ScreenshotDismissed.Get()
+
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.MinHeight(30),
+						s.Padding(0, 14, 4, 14),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(8),
+					).Children(func() {
+						ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
+							if appOK {
+								renderQuickChatChip(sh, formatQuickChatAppChip(fc), nil, func() {
+									m.HoverPreviewOpen.Set(!m.HoverPreviewOpen.Peek())
+									m.BotMenuOpen.Set(false)
+									m.SyncWindowSize()
+								}, func() {
+									m.DismissAppChip()
+								})
+							}
+							if selOK {
+								renderQuickChatChip(sh, formatQuickChatSelectedChip(fc), nil, func() {
+									m.HoverPreviewOpen.Set(!m.HoverPreviewOpen.Peek())
+									m.BotMenuOpen.Set(false)
+									m.SyncWindowSize()
+								}, func() {
+									m.DismissSelectedChip()
+								})
+							}
+							if shotOK {
+								thumb := m.screenshotThumbnail(shotBytes)
+								renderQuickChatChip(sh, "当前画面", thumb, func() {
+									m.HoverPreviewOpen.Set(!m.HoverPreviewOpen.Peek())
+									m.BotMenuOpen.Set(false)
+									m.SyncWindowSize()
+								}, func() {
+									m.DismissScreenshotChip()
+								})
+							}
+						})
+
+						if !shotOK {
+							renderQuickChatAttachScreenBtn(sh, m)
+						}
+					})
+				})
+			})
+
+			// --- Chip Hover / Click Preview Card (with macOS Accessibility light link when ungranted) ---
+			ui.Show(func() bool { return m.HoverPreviewOpen.Get() && hasAnyChipMemo.Get() }, func() {
+				ui.Dynamic(func() {
+					fc := m.FrontCtx.Get()
+					appOK := fc.HasAppChip() && !m.AppChipDismissed.Get()
+					selOK := fc.HasSelectedTextChip() && !m.SelectedChipDismissed.Get()
+					shotOK := len(m.ScreenshotJPEG.Get()) > 0 && !m.ScreenshotDismissed.Get()
+
+					ui.Box().Style(s.Width(s.Fill), s.Padding(2, 14, 6, 14)).Children(func() {
+						ui.Column().Label("上下文预览卡").Style(
+							s.Width(s.Fill),
+							s.MaxWidth(320),
+							s.Padding(10, 12),
+							s.Radius(10),
+							s.Background(quickChatPreviewBg()),
+							s.BorderWidth(1),
+							s.BorderColor(elevatedBorderColor()),
+							s.Gap(4),
+						).Children(func() {
+							if appOK {
+								ui.Text("当前应用：" + fc.AppName).Style(
+									s.FontSize(12),
+									s.FontWeight(s.Medium),
+									s.TextColor(s.Palette.Text),
+									s.MaxLines(1),
+								)
+								if fc.WindowTitle != "" {
+									ui.Text("窗口标题：" + fc.WindowTitle).Style(
+										s.FontSize(11.5),
+										s.TextColor(s.Palette.TextMuted),
+										s.MaxLines(2),
+									)
+								}
+								if fc.BrowserURL != "" {
+									ui.Text("网页地址：" + fc.BrowserURL).Style(
+										s.FontSize(11),
+										s.TextColor(textTertiaryColor()),
+										s.MaxLines(1),
+									)
+								}
+							}
+							if selOK {
+								ui.Text("选中文字：" + truncateQuickChatRunes(fc.SelectedText, 140)).Style(
+									s.FontSize(11.5),
+									s.TextColor(s.Palette.TextMuted),
+									s.LineHeight(1.4),
+									s.MaxLines(3),
+								)
+							}
+							if shotOK {
+								ui.Text("已附带当前窗口画面（仅用于本轮提问，不保存到聊天记录）").Style(
+									s.FontSize(11.5),
+									s.TextColor(s.Palette.TextMuted),
+								)
+							}
+							if sh.IsMacOS() && appOK && !fc.AccessibilityGranted {
+								ui.Box().Label("去设置开启辅助功能权限").Style(
+									s.Padding(4, 0, 0, 0),
+									s.Cursor(s.CursorPointer),
+								).OnClick(func() {
+									m.OpenAccessibilitySettingsFromPreview()
+								}).Children(func() {
+									ui.Text("开启辅助功能权限后可自动感知标题与选中文字 · 去设置").Style(
+										s.FontSize(11),
+										s.TextColor(s.Palette.Accent),
+									)
+								})
+							}
+						})
+					})
+				})
+			})
+
+			// --- Inline Screen Recording Permission Guide (soft orange, never modal crash) ---
+			ui.Show(func() bool { return m.PermissionBanner.Get() != "" }, func() {
+				ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 6, 14)).Children(func() {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Padding(8, 10),
+						s.Radius(10),
+						s.Background(reauthBadgeBgColor()),
+						s.Gap(4),
+					).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+							ui.Text(m.PermissionBanner).Style(
+								s.FontSize(12),
+								s.FontWeight(s.Medium),
+								s.TextColor(reauthBadgeTextColor()),
+							)
+							ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+								textLinkBtn("前往系统设置", s.Palette.Accent, func() {
+									m.OpenScreenRecordingSettingsFromBanner()
+								})
+								renderIconButton(sh, "关闭权限提示", "关闭", "xmark", svgClose, 10, false, func() {
+									m.PermissionBanner.Set("")
+									m.SyncWindowSize()
+								})
+							})
+						})
+						ui.Text(clienttools.MacOSScreenPermissionRestartHint).Style(
+							s.FontSize(11),
+							s.TextColor(textTertiaryColor()),
+						)
+					})
+				})
+			})
+
+			// --- Inline Error Banner ---
+			ui.Show(func() bool { return m.ErrorMsg.Get() != "" }, func() {
+				ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 6, 14)).Children(func() {
+					flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), m.ErrorMsg)
+				})
+			})
+
+			// --- Input Row (borderless 1-4 line composer + Attach Screen when no chips + Send/Stop) ---
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.MinHeight(56),
+				s.Padding(6, 14, 10, 14),
+				s.Align(s.Center),
+				s.Gap(8),
+			).Children(func() {
+				ui.Dynamic(func() {
+					bot := activeBotMemo.Get()
+					placeholder := fmt.Sprintf("问 %s 任何问题…（Enter 发送）", bot.Name)
+					ui.TextAreaBase(m.InputText).
+						Lines(1, 4).
+						Placeholder(placeholder).
+						OnTextKey(func(k ui.TextKey) bool {
+							switch k.Key {
+							case ui.KeyEnter:
+								if (k.Mods & ui.Shift) == 0 {
+									m.Send()
+									return true
+								}
+							case ui.KeyBackspace:
+								if m.InputText.Peek() == "" && m.HasAnyActiveChip() {
+									m.PopLastChip()
+									return true
+								}
+							case ui.KeyEscape:
+								m.Dismiss()
+								return true
+							}
+							return false
+						}).
+						Label("瞬时提问输入框").
+						Style(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.MinHeight(34),
+							s.MaxHeight(96),
+							s.FontSize(14),
+							s.LineHeight(1.45),
+							s.TextColor(s.Palette.Text),
+							s.Background(s.Color{}),
+						)
+				})
+
+				// When no chips bar is expanded, show compact "附带当前画面" trigger inline
+				ui.Show(func() bool { return !hasAnyChipMemo.Get() }, func() {
+					renderQuickChatAttachScreenBtn(sh, m)
+				})
+
+				// Circular 30x30 Send / Stop Button
+				ui.Dynamic(func() {
+					running := isRunningMemo.Get()
+					canSend := canSendMemo.Get()
+					bot := activeBotMemo.Get()
+
+					if running {
+						ui.Box().Label("停止生成").Style(
+							s.Size(30),
+							s.Radius(15),
+							s.Background(botAccentColor(sh, bot.ID)),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Cursor(s.CursorPointer),
+						).OnClick(func() {
+							m.StopActiveRun()
+						}).Children(func() {
+							renderIcon(sh, "stop.fill", svgStopSquare, 10.5, botBubbleTextColor(sh, bot.ID))
+						})
+						return
+					}
+
+					bg := quickChatChipBg()
+					iconCol := textTertiaryColor()
+					if canSend {
+						bg = botAccentColor(sh, bot.ID)
+						iconCol = botBubbleTextColor(sh, bot.ID)
+					}
+					ui.Box().Label("发送提问").Style(
+						s.Size(30),
+						s.Radius(15),
+						s.Background(bg),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Cursor(s.CursorPointer),
+					).OnClick(func() {
+						if canSend {
+							m.Send()
+						}
+					}).Children(func() {
+						renderIcon(sh, "arrow.up", svgArrowUp, 13.5, iconCol)
+					})
+				})
+			})
+
+			// --- Tier 3 Reply Area (expanded ONCE on send; internal scroll; 0 SetSize on stream deltas) ---
+			ui.Show(m.Expanded, func() {
+				renderQuickChatReplySection(sh, m, activeBotMemo)
+			})
+		})
+	})
+}
+
+func renderQuickChatChip(sh *ShellUI, label string, thumb *ui.Bitmap, onPreview func(), onDismiss func()) {
+	ui.Row().Style(
+		s.Height(24),
+		s.Padding(0, 6, 0, 8),
+		s.Radius(12),
+		s.Background(quickChatChipBg()),
+		s.Hover(s.Background(quickChatChipHoverBg())),
+		s.Align(s.Center),
+		s.Gap(5),
+	).Children(func() {
+		ui.Box().Label("查看上下文 " + label).Style(
+			s.Align(s.Center),
+			s.Cursor(s.CursorPointer),
+		).OnClick(func() {
+			if onPreview != nil {
+				onPreview()
+			}
+		}).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+				if thumb != nil {
+					ui.Image(thumb).Fit(ui.Cover).Style(s.Size(18), s.Radius(4))
+				}
+				ui.Text(label).Style(
+					s.FontSize(12),
+					s.TextColor(s.Palette.Text),
+					s.MaxLines(1),
+				)
+			})
+		})
+
+		ui.Box().Label("移除 " + label).Style(
+			s.Size(16),
+			s.Radius(8),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Cursor(s.CursorPointer),
+		).OnClick(func() {
+			if onDismiss != nil {
+				onDismiss()
+			}
+		}).Children(func() {
+			renderIcon(sh, "xmark", svgClose, 9.5, textTertiaryColor())
+		})
+	})
+}
+
+func renderQuickChatAttachScreenBtn(sh *ShellUI, m *QuickChatManager) {
+	ui.Box().Label("附带当前画面").Style(
+		s.Height(24),
+		s.Padding(0, 8),
+		s.Radius(12),
+		s.Background(quickChatChipBg()),
+		s.Hover(s.Background(quickChatChipHoverBg())),
+		s.Align(s.Center),
+		s.Cursor(s.CursorPointer),
+	).OnClick(func() {
+		m.AttachCurrentScreen()
+	}).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+			renderIcon(sh, "photo", svgImageFile, 11.5, s.Palette.TextMuted)
+			ui.Text("附带当前画面").Style(
+				s.FontSize(11.5),
+				s.TextColor(s.Palette.TextMuted),
+			)
+		})
+	})
+}
+
+func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo *ui.Memo[protocol.BotDTO]) {
+	msgMemo := ui.NewMemoFunc(func() *protocol.MessageDTO {
+		botID := m.BotID.Get()
+		asstID := m.LastAssistantMsgID.Get()
+		if botID == "" || asstID == "" {
+			return nil
+		}
+		bs := sh.App.BotState(botID)
+		if bs == nil {
+			return nil
+		}
+		for _, msg := range bs.Messages.Get() {
+			if msg.ID == asstID {
+				cp := msg
+				return &cp
+			}
+		}
+		return nil
+	}, func(a, b *protocol.MessageDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+
+	approvalsMemo := ui.NewMemoFunc(func() []protocol.ToolApprovalDTO {
+		msg := msgMemo.Get()
+		if msg == nil {
+			return nil
+		}
+		return msg.Approvals
+	}, func(a, b []protocol.ToolApprovalDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+
+	questionsMemo := ui.NewMemoFunc(func() []protocol.ToolQuestionDTO {
+		msg := msgMemo.Get()
+		if msg == nil {
+			return nil
+		}
+		return msg.Questions
+	}, func(a, b []protocol.ToolQuestionDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+
+	highlightedApprovalSig := ui.NewSignal("")
+
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		// Hairline divider separating composer and reply area
+		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(elevatedBorderColor()))
+
+		// Middle scrollable reply content
+		ui.ScrollView().Label("QuickChat 回复区").Style(
+			s.Width(s.Fill),
+			s.Grow(1),
+			s.MinHeight(0),
+		).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(10)).Children(func() {
+				// Compact user question summary
+				ui.Show(func() bool { return m.LastQuestionText.Get() != "" }, func() {
+					ui.Text(m.LastQuestionText).Style(
+						s.FontSize(12.5),
+						s.TextColor(s.Palette.TextMuted),
+						s.LineHeight(1.4),
+						s.MaxLines(2),
+					)
+				})
+
+				// Assistant stream / Shimmer / Markdown
+				ui.Dynamic(func() {
+					_ = sh.App.ActiveRunVersion.Get()
+					bot := activeBotMemo.Get()
+					msg := msgMemo.Get()
+					asstID := m.LastAssistantMsgID.Get()
+
+					var liveRun *model.ActiveRunStream
+					if r := sh.App.ActiveRunForBot(bot.ID); r != nil && (asstID == "" || r.AssistantMsgID == asstID) {
+						liveRun = r
+					}
+
+					hasVisible := false
+					if liveRun != nil {
+						hasVisible = liveRun.HasVisibleBody() || strings.TrimSpace(liveRun.GetText()) != ""
+					} else if msg != nil {
+						hasVisible = strings.TrimSpace(msg.Content) != ""
+					}
+
+					if !hasVisible {
+						statusTxt := "正在思考…"
+						if liveRun != nil {
+							if st := strings.TrimSpace(liveRun.GetStatusText()); st != "" {
+								statusTxt = st
+							} else if ts := strings.TrimSpace(liveRun.GetToolStatus()); ts != "" {
+								statusTxt = ts
+							}
+						} else if msg != nil && msg.Status == protocol.MessageStatusFailed {
+							ui.Text("生成失败，请重试或在主窗口查看").Style(
+								s.FontSize(13),
+								s.TextColor(s.Palette.Danger),
+							)
+							return
+						} else if msg != nil && msg.Status == protocol.MessageStatusStopped {
+							ui.Text("已停止").Style(
+								s.FontSize(12.5),
+								s.TextColor(textTertiaryColor()),
+							)
+							return
+						}
+						renderBotShimmerStatusRow(sh, bot, statusTxt, m.WindowFocused)
+						return
+					}
+
+					var mdOpts *markdown.Options
+					mdOpts = &markdown.Options{
+						Theme:              assistantMarkdownTheme,
+						PreserveLineBreaks: true,
+						Block: func(d *parser.Document, i int) bool {
+							return renderMarkdownTableOverlayBlock(sh, d, i, mdOpts)
+						},
+						OnLink: func(dest string) bool {
+							if err := model.ValidateExternalCitationURL(dest); err != nil {
+								return true
+							}
+							opener := defaultOpenExternalURL
+							if sh != nil && sh.OpenExternalURL != nil {
+								opener = sh.OpenExternalURL
+							}
+							_ = opener(dest)
+							return true
+						},
+					}
+
+					if liveRun != nil {
+						markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
+					} else if msg != nil {
+						markdown.View(msg.Content, mdOpts)
+						if msg.Status == protocol.MessageStatusStopped {
+							ui.Text("已停止").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
+						} else if msg.Status == protocol.MessageStatusFailed {
+							ui.Text("生成失败").Style(s.FontSize(11.5), s.TextColor(s.Palette.Danger))
+						}
+					}
+				})
+
+				// Inline approval & clarification cards + "转主窗口处理 ↗" escape hatch
+				ui.Dynamic(func() {
+					bot := activeBotMemo.Get()
+					hasA := len(approvalsMemo.Get()) > 0
+					hasQ := len(questionsMemo.Get()) > 0
+					if !hasA && !hasQ {
+						return
+					}
+					ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+						if hasQ {
+							renderToolQuestionsList(sh, bot, questionsMemo)
+						}
+						if hasA {
+							renderToolApprovalsList(sh, approvalsMemo, highlightedApprovalSig)
+						}
+						ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+							textLinkBtn("转主窗口处理 ↗", s.Palette.Accent, func() {
+								m.OpenInMainWindow()
+							})
+						})
+					})
+				})
+			})
+		})
+
+		// Fixed 40px Bottom Action Bar (复制回答 / 继续追问 / 在主窗口打开)
+		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(elevatedBorderColor()))
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(40),
+			s.Padding(0, 14),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(8),
+		).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(12)).Children(func() {
+				ui.Dynamic(func() {
+					copied := m.CopiedFeedback.Get()
+					label := "复制回答"
+					col := s.Palette.TextMuted
+					if copied {
+						label = "✓ 已复制"
+						col = emeraldBadgeTextColor()
+					}
+					textLinkBtn(label, col, func() {
+						m.CopyLastReply()
+					})
+				})
+				textLinkBtn("继续追问", s.Palette.TextMuted, func() {
+					m.FocusFollowUp()
+				})
+			})
+			textLinkBtn("在主窗口打开", s.Palette.Accent, func() {
+				m.OpenInMainWindow()
+			})
+		})
+	})
+}

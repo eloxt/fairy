@@ -57,6 +57,9 @@ func renderRootView(sh *ShellUI) {
 			sh.clearTodoCollapsed()
 			sh.clearAttachmentBitmaps()
 			sh.StandaloneWindows.CloseAll()
+			if sh.QuickChat != nil {
+				sh.QuickChat.ResetForLogout()
+			}
 		}
 	})
 

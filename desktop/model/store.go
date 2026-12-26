@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 
+	"github.com/eloxt/fairy/desktop/quickchat"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -146,6 +147,7 @@ type LocalPrefs struct {
 	LastUserID          string
 	DeviceID            string
 	GlobalShortcut      string
+	QuickChatShortcut   string
 	AutoUpdate          bool
 	Appearance          string   // "auto" | "light" | "dark"
 	SidebarWidth        float32  // 180..340, default 240 (expanded width)
@@ -536,6 +538,7 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 	p := LocalPrefs{
 		ServerURL:         DefaultServerURL,
 		GlobalShortcut:    "CommandOrControl+Shift+F",
+		QuickChatShortcut: quickchat.DefaultShortcutForPlatform(""),
 		AutoUpdate:        true,
 		Appearance:        "auto",
 		SidebarWidth:      DefaultSidebarWidth,
@@ -558,6 +561,9 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 	}
 	if v, err := s.getMeta("global_shortcut"); err == nil && strings.TrimSpace(v) != "" {
 		p.GlobalShortcut = strings.TrimSpace(v)
+	}
+	if v, err := s.getMeta("quickchat_shortcut"); err == nil && strings.TrimSpace(v) != "" {
+		p.QuickChatShortcut = strings.TrimSpace(v)
 	}
 	if v, err := s.getMeta("auto_update"); err == nil && v != "" {
 		p.AutoUpdate = v == "1" || strings.EqualFold(v, "true")
@@ -639,6 +645,11 @@ func (s *LocalStore) SavePrefs(p LocalPrefs) error {
 	}
 	if strings.TrimSpace(p.GlobalShortcut) != "" {
 		if err := s.setMeta("global_shortcut", strings.TrimSpace(p.GlobalShortcut)); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(p.QuickChatShortcut) != "" {
+		if err := s.setMeta("quickchat_shortcut", strings.TrimSpace(p.QuickChatShortcut)); err != nil {
 			return err
 		}
 	}

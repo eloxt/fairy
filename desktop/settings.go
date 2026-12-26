@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/desktop/quickchat"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -619,7 +620,7 @@ func formatQuietHourOptionStr(raw string) string {
 // renderPersonalPrefsTab implements "设置 → 通用" with 3 Inset Groups:
 // 1. 外观与更新
 // 2. 通知 (V2.5-A 本地安静时段)
-// 3. 快捷键 (全局唤起 Fairy)
+// 3. 快捷键 (V2.5-B 瞬时悬浮问 QuickChat + 全局唤起 Fairy)
 func renderPersonalPrefsTab(sh *ShellUI) {
 	appearanceIdx := ui.NewSignal(appearanceModeToIndex(sh.App.Appearance.Peek()))
 	autoUpdate := ui.NewSignal(sh.App.AutoUpdate.Peek())
@@ -627,12 +628,32 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 	quietEnabled := ui.NewSignal(initQHEnabled)
 	quietStartSig := ui.NewSignal(strconv.Itoa(initQHStart))
 	quietEndSig := ui.NewSignal(strconv.Itoa(initQHEnd))
+	platformName := strings.TrimSpace(sh.PlatformOS)
+	if platformName == "" {
+		if sh.IsMacOS() {
+			platformName = "darwin"
+		} else {
+			platformName = "windows"
+		}
+	}
 	defaultShortcut := ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyF}
 	initialKey, err := ui.ParseKeyShortcut(sh.App.GlobalShortcut.Peek())
 	if err != nil || initialKey.IsZero() {
 		initialKey = defaultShortcut
 	}
 	shortcutSig := ui.NewSignal(initialKey)
+
+	defaultQCShortcut := ui.KeyShortcut{Mods: ui.Alt | ui.Shift, Key: ui.KeySpace}
+	if sh.IsMacOS() {
+		defaultQCShortcut = ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeySpace}
+	}
+	initialQCKey, qcErr := ui.ParseKeyShortcut(sh.App.QuickChatShortcut.Peek())
+	if qcErr != nil || initialQCKey.IsZero() {
+		initialQCKey = defaultQCShortcut
+	}
+	qcShortcutSig := ui.NewSignal(initialQCKey)
+	qcConflictMsg := ui.NewSignal("")
+	mainConflictMsg := ui.NewSignal("")
 	statusMsg := ui.NewSignal("")
 	errMsg := ui.NewSignal("")
 
@@ -740,6 +761,40 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			sh.OnAutoUpdateSet(on)
 		}
 	})
+	// Persist QuickChat Global Hotkey immediately when recorded or reset
+	qcShortcutInit := false
+	ui.Watch(qcShortcutSig.Get, func(ks, prev ui.KeyShortcut) {
+		if !qcShortcutInit {
+			qcShortcutInit = true
+			return
+		}
+		if ks == prev {
+			return
+		}
+		acc := ks.Accelerator()
+		if acc == "" {
+			acc = quickchat.DefaultShortcutForPlatform(platformName)
+		}
+		errMsg.Set("")
+		statusMsg.Set("")
+		qcConflictMsg.Set("")
+		if quickchat.ShortcutsConflict(acc, sh.App.GlobalShortcut.Peek(), platformName) {
+			qcConflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
+			return
+		}
+		if sh.OnQuickChatShortcutChanged != nil {
+			if err := sh.OnQuickChatShortcutChanged(acc); err != nil {
+				qcConflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
+				return
+			}
+		}
+		if err := sh.App.UpdateQuickChatShortcut(acc); err != nil {
+			errMsg.Set("保存失败：" + err.Error())
+			return
+		}
+		statusMsg.Set("快捷键已更新")
+	})
+
 	// Persist Global Hotkey immediately when recorded or reset (skip initial mount callback)
 	shortcutInit := false
 	ui.Watch(shortcutSig.Get, func(ks, prev ui.KeyShortcut) {
@@ -756,15 +811,20 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		}
 		errMsg.Set("")
 		statusMsg.Set("")
-		if err := sh.App.UpdateGeneralPrefs(acc, autoUpdate.Peek()); err != nil {
-			errMsg.Set("保存失败：" + err.Error())
+		mainConflictMsg.Set("")
+		if quickchat.ShortcutsConflict(acc, sh.App.QuickChatShortcut.Peek(), platformName) {
+			mainConflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
 			return
 		}
 		if sh.OnShortcutChanged != nil {
 			if err := sh.OnShortcutChanged(acc); err != nil {
-				errMsg.Set("快捷键注册失败：" + err.Error())
+				mainConflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
 				return
 			}
+		}
+		if err := sh.App.UpdateGeneralPrefs(acc, autoUpdate.Peek()); err != nil {
+			errMsg.Set("保存失败：" + err.Error())
+			return
 		}
 		statusMsg.Set("快捷键已更新")
 	})
@@ -835,14 +895,31 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			})
 		})
 
-		// Section 3: 快捷键 (ONLY 全局唤起 Fairy)
+		// Section 3: 快捷键 (V2.5-B 瞬时悬浮问 + 全局唤起 Fairy)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
 			sectionHeader("快捷键", nil)
 			insetGroup(func() {
+				insetRow("瞬时悬浮问（QuickChat）", "在任意应用上方呼出轻量悬浮提问窗", false, func() {
+					ui.ShortcutRecorder(qcShortcutSig).Label("瞬时悬浮问（QuickChat）")
+					textLinkBtn("重置", s.Palette.TextMuted, func() {
+						qcShortcutSig.Set(defaultQCShortcut)
+					})
+				})
+				ui.Show(func() bool { return qcConflictMsg.Get() != "" }, func() {
+					ui.Box().Style(s.Width(s.Fill), s.Padding(0, 16, 10, 16)).Children(func() {
+						flatInlineNoticeSig(reauthBadgeTextColor(), reauthBadgeBgColor(), qcConflictMsg)
+					})
+				})
+				insetGroupDivider()
 				insetRow("全局唤起 Fairy", "", false, func() {
 					ui.ShortcutRecorder(shortcutSig).Label("全局唤起 Fairy")
 					textLinkBtn("重置", s.Palette.TextMuted, func() {
 						shortcutSig.Set(defaultShortcut)
+					})
+				})
+				ui.Show(func() bool { return mainConflictMsg.Get() != "" }, func() {
+					ui.Box().Style(s.Width(s.Fill), s.Padding(0, 16, 10, 16)).Children(func() {
+						flatInlineNoticeSig(reauthBadgeTextColor(), reauthBadgeBgColor(), mainConflictMsg)
 					})
 				})
 			})

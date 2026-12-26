@@ -1,0 +1,246 @@
+package context
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+const hiddenEphemeralScreenPrompt = "请结合我当前附带的屏幕画面回答或提供帮助。"
+
+// EphemeralContext is the validated, sanitized, memory-only QuickChat context for a single LLM turn.
+// It is NEVER written to PostgreSQL, attachments, sync_events, or memories.
+type EphemeralContext struct {
+	AppName            string
+	WindowTitle        string
+	BrowserURL         string
+	SelectedText       string
+	ScreenshotData     []byte
+	ScreenshotMimeType string
+}
+
+// HasScreenshot reports whether this ephemeral context carries an inline screenshot.
+func (e *EphemeralContext) HasScreenshot() bool {
+	return e != nil && len(e.ScreenshotData) > 0
+}
+
+// HasTextContext reports whether any text metadata field is populated.
+func (e *EphemeralContext) HasTextContext() bool {
+	if e == nil {
+		return false
+	}
+	return e.AppName != "" || e.WindowTitle != "" || e.BrowserURL != "" || e.SelectedText != ""
+}
+
+var (
+	reHostPathUnix    = regexp.MustCompile(`(?i)(?:/Users/|/home/|/private/var/folders/)[^\s"'<>|]+`)
+	reHostPathWindows = regexp.MustCompile(`(?i)[A-Za-z]:\\Users\\[^\s"'<>|]+`)
+	reFileURL         = regexp.MustCompile(`(?i)file://[^\s"'<>|]+`)
+)
+
+var sensitiveQueryTokens = []string{
+	"token", "code", "key", "secret", "session", "sig", "auth",
+	"password", "passwd", "jwt", "cookie", "credential", "apikey",
+}
+
+// ValidateAndSanitizeEphemeralContext validates sizes, MIME types, base64 screenshot payload,
+// and applies defense-in-depth host path & sensitive URL redaction.
+func ValidateAndSanitizeEphemeralContext(dto *protocol.EphemeralContextDTO) (*EphemeralContext, error) {
+	if dto == nil {
+		return nil, nil
+	}
+
+	appName := sanitizeEphemeralLine(dto.AppName, protocol.MaxEphemeralAppNameRunes)
+	windowTitle := sanitizeEphemeralLine(dto.WindowTitle, protocol.MaxEphemeralWindowTitleRunes)
+	browserURL := sanitizeEphemeralURL(dto.BrowserURL, protocol.MaxEphemeralBrowserURLRunes)
+	selectedText := sanitizeEphemeralSelectedText(dto.SelectedText, protocol.MaxEphemeralSelectedTextRunes)
+
+	var shotBytes []byte
+	var shotMime string
+	rawB64 := strings.TrimSpace(dto.ScreenshotBase64)
+	if rawB64 != "" {
+		shotMime = strings.ToLower(strings.TrimSpace(dto.ScreenshotMimeType))
+		if shotMime != "image/jpeg" && shotMime != "image/png" {
+			return nil, errors.New("ephemeral_context.screenshot_mime_type must be image/jpeg or image/png")
+		}
+		if base64.StdEncoding.DecodedLen(len(rawB64)) > protocol.MaxEphemeralScreenshotBytes+4 {
+			return nil, fmt.Errorf("ephemeral_context.screenshot_base64 exceeds %d bytes limit", protocol.MaxEphemeralScreenshotBytes)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			return nil, errors.New("ephemeral_context.screenshot_base64 is not valid base64")
+		}
+		if len(decoded) == 0 {
+			return nil, errors.New("ephemeral_context.screenshot_base64 cannot be empty")
+		}
+		if len(decoded) > protocol.MaxEphemeralScreenshotBytes {
+			return nil, fmt.Errorf("ephemeral_context.screenshot_base64 exceeds %d bytes limit", protocol.MaxEphemeralScreenshotBytes)
+		}
+		shotBytes = decoded
+	}
+
+	out := &EphemeralContext{
+		AppName:            appName,
+		WindowTitle:        windowTitle,
+		BrowserURL:         browserURL,
+		SelectedText:       selectedText,
+		ScreenshotData:     shotBytes,
+		ScreenshotMimeType: shotMime,
+	}
+	if !out.HasTextContext() && !out.HasScreenshot() {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func sanitizeEphemeralLine(raw string, maxRunes int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = redactHostPaths(s)
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if maxRunes > 0 && utf8.RuneCountInString(s) > maxRunes {
+		s = truncateRunes(s, maxRunes)
+	}
+	return s
+}
+
+func redactHostPaths(s string) string {
+	replaceLastSeg := func(m string) string {
+		trimmed := strings.TrimRight(m, `/\`)
+		idx := strings.LastIndexAny(trimmed, `/\`)
+		if idx >= 0 && idx+1 < len(trimmed) {
+			return trimmed[idx+1:]
+		}
+		return ""
+	}
+	s = reFileURL.ReplaceAllStringFunc(s, replaceLastSeg)
+	s = reHostPathUnix.ReplaceAllStringFunc(s, replaceLastSeg)
+	s = reHostPathWindows.ReplaceAllStringFunc(s, replaceLastSeg)
+	return s
+}
+
+func sanitizeEphemeralURL(raw string, maxRunes int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	u.Scheme = scheme
+	u.User = nil
+	u.Fragment = ""
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			low := strings.ToLower(k)
+			for _, tok := range sensitiveQueryTokens {
+				if strings.Contains(low, tok) {
+					q.Del(k)
+					break
+				}
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	out := u.String()
+	if maxRunes > 0 && utf8.RuneCountInString(out) > maxRunes {
+		out = truncateRunes(out, maxRunes)
+	}
+	return out
+}
+
+func sanitizeEphemeralSelectedText(raw string, maxRunes int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if r == '\r' {
+			return -1
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = redactHostPaths(strings.TrimSpace(s))
+	if maxRunes <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	const marker = "\n…（已省略中间内容）…\n"
+	markerLen := utf8.RuneCountInString(marker)
+	budget := maxRunes - markerLen
+	if budget < 2 {
+		return string(runes[:maxRunes])
+	}
+	head := budget / 2
+	tail := budget - head
+	return string(runes[:head]) + marker + string(runes[len(runes)-tail:])
+}
+
+// FormatEphemeralContextBlock builds the single-turn <ephemeral_context> block injected into the
+// current user LLM message only (never cached in system prefix, never persisted to DB).
+func FormatEphemeralContextBlock(e *EphemeralContext) string {
+	if e == nil || (!e.HasTextContext() && !e.HasScreenshot()) {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("<ephemeral_context policy=\"current_turn_reference_only_never_persist\">\n")
+	sb.WriteString("以下内容是用户通过瞬时悬浮问（QuickChat）临时附带的当前桌面上下文，仅用于回答本轮问题，除非用户明确要求，否则不要将其作为长期记忆写入：\n")
+	if e.AppName != "" {
+		sb.WriteString("当前应用：")
+		sb.WriteString(e.AppName)
+		sb.WriteString("\n")
+	}
+	if e.WindowTitle != "" {
+		sb.WriteString("窗口标题：")
+		sb.WriteString(e.WindowTitle)
+		sb.WriteString("\n")
+	}
+	if e.BrowserURL != "" {
+		sb.WriteString("页面链接：")
+		sb.WriteString(e.BrowserURL)
+		sb.WriteString("\n")
+	}
+	if e.SelectedText != "" {
+		sb.WriteString("用户当前选中文字：\n")
+		sb.WriteString(e.SelectedText)
+		sb.WriteString("\n")
+	}
+	if e.HasScreenshot() {
+		sb.WriteString("用户已随本轮附带一张当前画面临时截图。\n")
+	}
+	sb.WriteString("</ephemeral_context>")
+	return sb.String()
+}

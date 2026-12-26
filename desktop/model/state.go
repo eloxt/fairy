@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/eloxt/fairy/desktop/clienttools"
+	"github.com/eloxt/fairy/desktop/quickchat"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -407,6 +408,7 @@ type AppState struct {
 	// --- Reactive Signals ---
 	ServerURL           *ui.Signal[string]
 	GlobalShortcut      *ui.Signal[string]
+	QuickChatShortcut   *ui.Signal[string]
 	AutoUpdate          *ui.Signal[bool]
 	Appearance          *ui.Signal[string]
 	SidebarWidth        *ui.Signal[float32]
@@ -481,6 +483,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	prefs := LocalPrefs{
 		ServerURL:         ResolveServerURL("", os.Getenv(ServerURLEnvVar)),
 		GlobalShortcut:    "CommandOrControl+Shift+F",
+		QuickChatShortcut: quickchat.DefaultShortcutForPlatform(""),
 		AutoUpdate:        true,
 		Appearance:        "auto",
 		SidebarWidth:      DefaultSidebarWidth,
@@ -560,6 +563,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		prefs:                     prefs,
 		ServerURL:                 ui.NewSignal(prefs.ServerURL),
 		GlobalShortcut:            ui.NewSignal(prefs.GlobalShortcut),
+		QuickChatShortcut:         ui.NewSignal(prefs.QuickChatShortcut),
 		AutoUpdate:                ui.NewSignal(prefs.AutoUpdate),
 		Appearance:                ui.NewSignal(normalizeAppearance(prefs.Appearance)),
 		SidebarWidth:              ui.NewSignal(prefs.SidebarWidth),
@@ -1225,6 +1229,49 @@ func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) erro
 		return s.Store.SavePrefs(p)
 	}
 	return nil
+}
+
+// UpdateQuickChatShortcut updates and persists the QuickChat global shortcut independently
+// from the main Fairy window global shortcut.
+func (s *AppState) UpdateQuickChatShortcut(shortcut string) error {
+	trimmed := strings.TrimSpace(shortcut)
+	if trimmed == "" {
+		return errors.New("快捷键不能为空")
+	}
+	s.mu.Lock()
+	s.prefs.QuickChatShortcut = trimmed
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.QuickChatShortcut.Set(p.QuickChatShortcut)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// ResolveQuickChatBotID returns rememberedID if it still exists in the user's Bots list,
+// otherwise falls back to the default Fairy bot (IsDefault == true), or the first bot.
+func (s *AppState) ResolveQuickChatBotID(rememberedID string) string {
+	bots := s.Bots.Peek()
+	if len(bots) == 0 {
+		return ""
+	}
+	if remembered := strings.TrimSpace(rememberedID); remembered != "" {
+		for _, b := range bots {
+			if b.ID == remembered {
+				return b.ID
+			}
+		}
+	}
+	for _, b := range bots {
+		if b.IsDefault {
+			return b.ID
+		}
+	}
+	return bots[0].ID
 }
 
 func normalizeAppearance(mode string) string {
@@ -3852,6 +3899,56 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 		if s.SelectedBotID.Peek() == botID {
 			s.ComposerText.Set("")
 			s.QuoteTarget.Set(nil)
+			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+		}
+	})
+
+	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
+	return resp, nil
+}
+
+// SendMessageWithEphemeralContext sends a QuickChat turn carrying optional memory-only
+// desktop context (app/title/URL/selected text/screenshot). Unlike SendMessageWithAttachments,
+// it preserves any unsent draft in the main window composer while seamlessly appending the turn
+// into the bot's continuous timeline and attaching the shared SSE stream.
+func (s *AppState) SendMessageWithEphemeralContext(ctx context.Context, botID, content string, ephemeral *protocol.EphemeralContextDTO) (protocol.SendMessageResponse, error) {
+	trimmed := strings.TrimSpace(content)
+	hasScreenshot := ephemeral != nil && strings.TrimSpace(ephemeral.ScreenshotBase64) != ""
+	if trimmed == "" && !hasScreenshot {
+		return protocol.SendMessageResponse{}, errors.New("消息不能为空")
+	}
+	if s.ActiveRunForBot(botID) != nil {
+		return protocol.SendMessageResponse{}, &APIError{
+			StatusCode: 409,
+			Code:       protocol.ErrBotBusy,
+			Message:    "当前 Bot 正在生成回复，请等待完成或先停止。",
+		}
+	}
+
+	resp, err := s.Client.SendMessage(ctx, botID, protocol.SendMessageRequest{
+		ClientMsgID:      uuid.NewString(),
+		Content:          trimmed,
+		ClientInstanceID: s.ClientInstanceID(),
+		EphemeralContext: ephemeral,
+	})
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+
+	s.nextBotLoadSeq(botID)
+
+	uid := s.currentUserID()
+	if uid != "" && s.Store != nil {
+		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+	}
+	bs := s.peekBotState(botID)
+	s.mergeCachedBotMessages(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+	s.mergeCachedMessagesIfSelected(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+	s.dispatch(func() {
+		if bs != nil {
+			bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+		}
+		if s.SelectedBotID.Peek() == botID {
 			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
 		}
 	})

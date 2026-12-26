@@ -122,12 +122,33 @@ type MessageDTO struct {
 	UpdatedAt           time.Time             `json:"updated_at"`
 }
 
+const (
+	MaxEphemeralAppNameRunes      = 80
+	MaxEphemeralWindowTitleRunes  = 200
+	MaxEphemeralBrowserURLRunes   = 512
+	MaxEphemeralSelectedTextRunes = 4000
+	MaxEphemeralScreenshotBytes   = 2 << 20 // 2 MiB raw JPEG/PNG
+)
+
+// EphemeralContextDTO carries single-turn QuickChat desktop context.
+// It is strictly memory-only for the current inference turn and NEVER persisted
+// to messages, attachments, sync_events, or memories.
+type EphemeralContextDTO struct {
+	AppName            string `json:"app_name,omitempty"`             // <= 80 runes
+	WindowTitle        string `json:"window_title,omitempty"`         // <= 200 runes
+	BrowserURL         string `json:"browser_url,omitempty"`          // <= 512 runes
+	SelectedText       string `json:"selected_text,omitempty"`        // <= 4000 runes
+	ScreenshotBase64   string `json:"screenshot_base64,omitempty"`    // <= 2 MiB raw JPEG/PNG
+	ScreenshotMimeType string `json:"screenshot_mime_type,omitempty"` // "image/jpeg" | "image/png"
+}
+
 type SendMessageRequest struct {
-	ClientMsgID      string   `json:"client_msg_id"`
-	Content          string   `json:"content"`
-	ReplyToMessageID *string  `json:"reply_to_message_id,omitempty"`
-	AttachmentIDs    []string `json:"attachment_ids,omitempty"`
-	ClientInstanceID string   `json:"client_instance_id,omitempty"`
+	ClientMsgID      string               `json:"client_msg_id"`
+	Content          string               `json:"content"`
+	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
+	AttachmentIDs    []string             `json:"attachment_ids,omitempty"`
+	ClientInstanceID string               `json:"client_instance_id,omitempty"`
+	EphemeralContext *EphemeralContextDTO `json:"ephemeral_context,omitempty"`
 }
 
 type SendMessageResponse struct {

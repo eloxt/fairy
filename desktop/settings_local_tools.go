@@ -10,6 +10,7 @@ import (
 
 	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/desktop/quickchat"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -41,6 +42,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 	allowFileWriteSig := ui.NewSignal(initial.AllowFileWrite)
 	allowOpenResSig := ui.NewSignal(initial.AllowOpenResource)
 	allowShellExecSig := ui.NewSignal(initial.AllowShellExec)
+	quickChatAutoCtxSig := ui.NewSignal(initial.QuickChatAutoContext)
 
 	allowAllConfirmOpen := ui.NewSignal(false)
 	shellConfirmOpen := ui.NewSignal(false)
@@ -58,6 +60,17 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 	}
 	screenStatusSig := ui.NewSignal(checkScreenStatus())
 
+	checkAccStatus := func() quickchat.AccessibilityStatus {
+		if !sh.IsMacOS() {
+			return quickchat.AccessibilityStatus{Supported: false, Granted: true}
+		}
+		if sh.CheckAccessibility != nil {
+			return sh.CheckAccessibility()
+		}
+		return quickchat.NewNativeProber().CheckAccessibility()
+	}
+	accStatusSig := ui.NewSignal(checkAccStatus())
+
 	alive := true
 	ui.OnCleanup(func() {
 		alive = false
@@ -73,22 +86,24 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 	// Keep switch signals synchronized with AppState.LocalTools (e.g., on account switch or programmatic update).
 	type localToolsBoolSnap struct {
-		confirmHighRisk bool
-		allowScreen     bool
-		allowClipboard  bool
-		allowFileWrite  bool
-		allowOpenRes    bool
-		allowShellExec  bool
+		confirmHighRisk  bool
+		allowScreen      bool
+		allowClipboard   bool
+		allowFileWrite   bool
+		allowOpenRes     bool
+		allowShellExec   bool
+		quickChatAutoCtx bool
 	}
 	boolSnapMemo := ui.NewMemo(func() localToolsBoolSnap {
 		cur := sh.App.LocalTools.Get()
 		return localToolsBoolSnap{
-			confirmHighRisk: cur.ConfirmHighRiskShell,
-			allowScreen:     cur.AllowScreenCapture,
-			allowClipboard:  cur.AllowClipboard,
-			allowFileWrite:  cur.AllowFileWrite,
-			allowOpenRes:    cur.AllowOpenResource,
-			allowShellExec:  cur.AllowShellExec,
+			confirmHighRisk:  cur.ConfirmHighRiskShell,
+			allowScreen:      cur.AllowScreenCapture,
+			allowClipboard:   cur.AllowClipboard,
+			allowFileWrite:   cur.AllowFileWrite,
+			allowOpenRes:     cur.AllowOpenResource,
+			allowShellExec:   cur.AllowShellExec,
+			quickChatAutoCtx: cur.QuickChatAutoContext,
 		}
 	})
 	syncInit := false
@@ -114,6 +129,9 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		}
 		if allowShellExecSig.Peek() != cur.allowShellExec {
 			allowShellExecSig.Set(cur.allowShellExec)
+		}
+		if quickChatAutoCtxSig.Peek() != cur.quickChatAutoCtx {
+			quickChatAutoCtxSig.Set(cur.quickChatAutoCtx)
 		}
 	})
 
@@ -159,6 +177,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 	watchBoolToggle(allowClipboardSig, func(c model.LocalToolsConfig) bool { return c.AllowClipboard }, func(c *model.LocalToolsConfig, v bool) { c.AllowClipboard = v })
 	watchBoolToggle(allowFileWriteSig, func(c model.LocalToolsConfig) bool { return c.AllowFileWrite }, func(c *model.LocalToolsConfig, v bool) { c.AllowFileWrite = v })
 	watchBoolToggle(allowOpenResSig, func(c model.LocalToolsConfig) bool { return c.AllowOpenResource }, func(c *model.LocalToolsConfig, v bool) { c.AllowOpenResource = v })
+	watchBoolToggle(quickChatAutoCtxSig, func(c model.LocalToolsConfig) bool { return c.QuickChatAutoContext }, func(c *model.LocalToolsConfig, v bool) { c.QuickChatAutoContext = v })
 
 	// Shell exec requires explicit risk confirmation modal when enabling.
 	shellInit := false
@@ -274,6 +293,58 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 							})
 							ui.Switch(confirmHighRiskSig, "").Label("高危删除或系统级命令仍需确认")
 						})
+					})
+				})
+			})
+		})
+
+		// Section 1.5: 瞬时悬浮问感知 (V2.5-B)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("瞬时悬浮问感知", nil)
+			insetGroup(func() {
+				ui.Column().Style(s.Width(s.Fill)).Children(func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.MinHeight(54),
+						s.Padding(12, 16),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(14),
+					).Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+							ui.Text("呼出瞬时悬浮问时自动感知当前上下文").Style(
+								s.FontSize(13.5),
+								s.FontWeight(s.Medium),
+								s.TextColor(s.Palette.Text),
+							)
+							ui.Text("自动感知当前应用、窗口标题与选中文字（最多 4,000 字），发送前可一键移除，且不会写入聊天记录或记忆").Style(
+								s.FontSize(11.5),
+								s.TextColor(s.Palette.TextMuted),
+								s.LineHeight(1.45),
+							)
+							if sh.IsMacOS() {
+								ui.Show(quickChatAutoCtxSig, func() {
+									ui.Dynamic(func() {
+										st := accStatusSig.Get()
+										if !st.Supported || st.Granted {
+											return
+										}
+										ui.Row().Style(s.Padding(2, 0, 0, 0), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
+											statusPill("尚未开启辅助功能权限（当前仅感知应用名）", reauthBadgeTextColor(), reauthBadgeBgColor())
+											ghostActionBtn(sh, "前往系统设置", func() {
+												opener := sh.OpenAccessibilitySettings
+												if opener == nil {
+													opener = quickchat.NewNativeProber().OpenAccessibilitySettings
+												}
+												_ = opener()
+												accStatusSig.Set(checkAccStatus())
+											})
+										})
+									})
+								})
+							}
+						})
+						ui.Switch(quickChatAutoCtxSig, "").Label("呼出瞬时悬浮问时自动感知当前上下文")
 					})
 				})
 			})
