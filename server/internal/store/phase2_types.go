@@ -29,6 +29,8 @@ type Message struct {
 	Citations           []protocol.CitationDTO
 	UIBlocks            []protocol.UIBlockDTO
 	TodoItems           []protocol.TodoItemDTO
+	SentTimezone        string
+	TimeClues           []TimeClueDTO
 	TokenCount          int
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
@@ -135,6 +137,9 @@ type Memory struct {
 	ContentHash     string
 	TokenEstimate   int
 	Embedding       []float32
+	ArchivedReason  string
+	MergedIntoID    *string
+	SleepRunID      *string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
@@ -195,6 +200,7 @@ type MemoryRevision struct {
 	Actor                protocol.MemoryRevisionActor
 	TriggerMessageID     *string
 	RevertedByRevisionID *string
+	BatchID              *string
 	CreatedAt            time.Time
 }
 
@@ -265,8 +271,10 @@ const (
 	JobKindMemoryEmbed    BGJobKind = "memory_embed"
 	JobKindTTLSweep       BGJobKind = "ttl_sweep"
 	JobKindAttachmentGC   BGJobKind = "attachment_gc"
-	JobKindApprovalExpire BGJobKind = "approval_expire"
-	JobKindOverflowGC     BGJobKind = "overflow_gc"
+	JobKindApprovalExpire   BGJobKind = "approval_expire"
+	JobKindOverflowGC       BGJobKind = "overflow_gc"
+	JobKindMemorySleepSweep BGJobKind = "memory_sleep_sweep"
+	JobKindMemorySleepUser  BGJobKind = "memory_sleep_user"
 )
 
 // Attachment represents a user-uploaded multimodal image or document stored in V2.1.

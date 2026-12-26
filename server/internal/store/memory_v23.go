@@ -31,6 +31,10 @@ func cloneSchedule(sc Schedule) Schedule {
 		t := sc.LastRunAt.UTC()
 		sc.LastRunAt = &t
 	}
+	if sc.LastCheckedAt != nil {
+		t := sc.LastCheckedAt.UTC()
+		sc.LastCheckedAt = &t
+	}
 	return sc
 }
 

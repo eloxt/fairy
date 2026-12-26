@@ -34,10 +34,11 @@ const (
 var errAutoExtractPaused = errors.New("auto extract paused in soft buffer")
 
 type Service struct {
-	store    store.Store
-	bus      realtime.RealtimeBus
-	embedder *llm.Router
-	nowFn    func() time.Time
+	store             store.Store
+	bus               realtime.RealtimeBus
+	embedder          *llm.Router
+	sleepConsolidator *SleepConsolidator
+	nowFn             func() time.Time
 }
 
 func NewService(st store.Store, bus realtime.RealtimeBus, embedder *llm.Router) *Service {
@@ -47,6 +48,25 @@ func NewService(st store.Store, bus realtime.RealtimeBus, embedder *llm.Router) 
 		embedder: embedder,
 		nowFn:    time.Now,
 	}
+}
+
+func (s *Service) SetSleepConsolidator(sc *SleepConsolidator) {
+	s.sleepConsolidator = sc
+}
+
+type ListMemoriesResponseV25 struct {
+	Scope    protocol.MemoryScope    `json:"scope"`
+	BotID    *string                 `json:"bot_id,omitempty"`
+	Memories []store.MemoryDTOV25    `json:"memories"`
+	Budget   protocol.MemoryBudgetDTO `json:"budget"`
+}
+
+type ListMemoryRevisionsResponseV25 struct {
+	Revisions []store.MemoryRevisionDTOV25 `json:"revisions"`
+}
+
+type ListMemorySleepRunsResponse struct {
+	Runs []store.MemorySleepRun `json:"runs"`
 }
 
 func (s *Service) now() time.Time {
@@ -121,6 +141,24 @@ func semanticKey(content string) string {
 
 // ListMemories returns non-expired active memories for a scope along with its hot budget telemetry.
 func (s *Service) ListMemories(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string, tier *protocol.MemoryTier) (protocol.ListMemoriesResponse, error) {
+	v25, err := s.ListMemoriesV25(ctx, userID, scope, botID, tier)
+	if err != nil {
+		return protocol.ListMemoriesResponse{}, err
+	}
+	dtos := make([]protocol.MemoryDTO, len(v25.Memories))
+	for i, m := range v25.Memories {
+		dtos[i] = m.MemoryDTO
+	}
+	return protocol.ListMemoriesResponse{
+		Scope:    v25.Scope,
+		BotID:    v25.BotID,
+		Memories: dtos,
+		Budget:   v25.Budget,
+	}, nil
+}
+
+// ListMemoriesV25 returns memories including V2.5-A governance metadata (archived_reason, merged_into_id, sleep_run_id).
+func (s *Service) ListMemoriesV25(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string, tier *protocol.MemoryTier) (ListMemoriesResponseV25, error) {
 	if scope == "" {
 		if botID != nil && *botID != "" {
 			scope = protocol.MemoryScopeBot
@@ -129,7 +167,7 @@ func (s *Service) ListMemories(ctx context.Context, userID string, scope protoco
 		}
 	}
 	if scope == protocol.MemoryScopeBot && (botID == nil || strings.TrimSpace(*botID) == "") {
-		return protocol.ListMemoriesResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot_id is required for bot scope")
+		return ListMemoriesResponseV25{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot_id is required for bot scope")
 	}
 
 	now := s.now()
@@ -142,7 +180,7 @@ func (s *Service) ListMemories(ctx context.Context, userID string, scope protoco
 		Now:      now,
 	})
 	if err != nil {
-		return protocol.ListMemoriesResponse{}, err
+		return ListMemoriesResponseV25{}, err
 	}
 
 	hotTier := protocol.MemoryTierHot
@@ -155,14 +193,14 @@ func (s *Service) ListMemories(ctx context.Context, userID string, scope protoco
 		Now:      now,
 	})
 	if err != nil {
-		return protocol.ListMemoriesResponse{}, err
+		return ListMemoriesResponseV25{}, err
 	}
 
-	dtos := make([]protocol.MemoryDTO, 0, len(mems))
+	dtos := make([]store.MemoryDTOV25, 0, len(mems))
 	for _, m := range mems {
-		dtos = append(dtos, m.ToDTO())
+		dtos = append(dtos, m.ToDTOV25())
 	}
-	return protocol.ListMemoriesResponse{
+	return ListMemoriesResponseV25{
 		Scope:    scope,
 		BotID:    botID,
 		Memories: dtos,
@@ -1152,6 +1190,7 @@ func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string)
 
 		var restoredIDs []string
 		var deactivatedBL []string
+		revisionsToMark := []string{rev.ID}
 
 		switch rev.Action {
 		case protocol.MemoryActionCreate:
@@ -1190,6 +1229,61 @@ func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string)
 						Op:         protocol.SyncOpUpsert,
 						Payload:    payload,
 					})
+				}
+			}
+
+		case store.MemoryActionSleepArchive, store.MemoryActionSleepMerge:
+			// V2.5-A: If batch_id is set, atomically roll back the entire sleep consolidation batch
+			// (soft-delete synthesized hot memory AND restore all archived source memories from before_snapshot).
+			batchRevs := []store.MemoryRevision{rev}
+			if rev.BatchID != nil && strings.TrimSpace(*rev.BatchID) != "" {
+				if listed, bErr := tx.ListMemoryRevisionsByBatch(ctx, userID, strings.TrimSpace(*rev.BatchID)); bErr == nil && len(listed) > 0 {
+					batchRevs = listed
+				}
+			}
+			revisionsToMark = make([]string, 0, len(batchRevs))
+			for _, br := range batchRevs {
+				if br.RevertedByRevisionID != nil {
+					continue
+				}
+				revisionsToMark = append(revisionsToMark, br.ID)
+				if len(br.BeforeSnapshot) > 0 {
+					var prev store.Memory
+					if uErr := json.Unmarshal(br.BeforeSnapshot, &prev); uErr == nil && prev.ID != "" {
+						saved, sErr := tx.UpdateMemoryForce(ctx, prev)
+						if sErr != nil {
+							return sErr
+						}
+						restoredIDs = append(restoredIDs, saved.ID)
+						payload, _ := json.Marshal(saved.ToDTOV25())
+						if seq, seqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+							UserID:     userID,
+							EntityType: protocol.SyncEntityMemory,
+							EntityID:   saved.ID,
+							Op:         protocol.SyncOpUpsert,
+							Payload:    payload,
+						}); seqErr == nil {
+							changeSeq = seq
+						}
+					}
+				} else if br.MemoryID != nil {
+					// Newly synthesized memory created by sleep_merge -> soft-delete it.
+					if cur, gErr := tx.GetMemoryByID(ctx, userID, *br.MemoryID); gErr == nil {
+						cur.Status = protocol.MemoryStatusDeleted
+						if _, sErr := tx.UpdateMemoryForce(ctx, cur); sErr != nil {
+							return sErr
+						}
+						delPayload, _ := json.Marshal(map[string]any{"id": cur.ID, "deleted": true})
+						if seq, seqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+							UserID:     userID,
+							EntityType: protocol.SyncEntityMemory,
+							EntityID:   cur.ID,
+							Op:         protocol.SyncOpDelete,
+							Payload:    delPayload,
+						}); seqErr == nil {
+							changeSeq = seq
+						}
+					}
 				}
 			}
 
@@ -1249,12 +1343,15 @@ func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string)
 			Action:       protocol.MemoryActionRevert,
 			BlocklistIDs: deactivatedBL,
 			Actor:        protocol.MemoryActorUser,
+			BatchID:      rev.BatchID,
 		})
 		if err != nil {
 			return err
 		}
-		if err := tx.MarkRevisionReverted(ctx, userID, rev.ID, revertRev.ID); err != nil {
-			return err
+		for _, rid := range revisionsToMark {
+			if err := tx.MarkRevisionReverted(ctx, userID, rid, revertRev.ID); err != nil {
+				return err
+			}
 		}
 
 		resp = protocol.RevertMemoryRevisionResponse{
@@ -1283,6 +1380,18 @@ func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string)
 }
 
 func (s *Service) ListRevisions(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string, limit int) (protocol.ListMemoryRevisionsResponse, error) {
+	v25, err := s.ListRevisionsV25(ctx, userID, scope, botID, limit)
+	if err != nil {
+		return protocol.ListMemoryRevisionsResponse{}, err
+	}
+	out := make([]protocol.MemoryRevisionDTO, len(v25.Revisions))
+	for i, r := range v25.Revisions {
+		out[i] = r.MemoryRevisionDTO
+	}
+	return protocol.ListMemoryRevisionsResponse{Revisions: out}, nil
+}
+
+func (s *Service) ListRevisionsV25(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string, limit int) (ListMemoryRevisionsResponseV25, error) {
 	var filterBotID *string
 	if scope == protocol.MemoryScopeGlobal {
 		empty := ""
@@ -1292,13 +1401,34 @@ func (s *Service) ListRevisions(ctx context.Context, userID string, scope protoc
 	}
 	revs, err := s.store.ListMemoryRevisions(ctx, userID, filterBotID, limit)
 	if err != nil {
-		return protocol.ListMemoryRevisionsResponse{}, err
+		return ListMemoryRevisionsResponseV25{}, err
 	}
-	out := make([]protocol.MemoryRevisionDTO, 0, len(revs))
+	out := make([]store.MemoryRevisionDTOV25, 0, len(revs))
 	for _, r := range revs {
-		out = append(out, r.ToDTO())
+		out = append(out, r.ToDTOV25())
 	}
-	return protocol.ListMemoryRevisionsResponse{Revisions: out}, nil
+	return ListMemoryRevisionsResponseV25{Revisions: out}, nil
+}
+
+func (s *Service) ListSleepRuns(ctx context.Context, userID string, limit int) (ListMemorySleepRunsResponse, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	runs, err := s.store.ListMemorySleepRuns(ctx, userID, limit)
+	if err != nil {
+		return ListMemorySleepRunsResponse{}, err
+	}
+	return ListMemorySleepRunsResponse{Runs: runs}, nil
+}
+
+func (s *Service) TriggerSleepRun(ctx context.Context, userID string) (store.MemorySleepRun, error) {
+	if s.sleepConsolidator == nil {
+		return store.MemorySleepRun{}, httpx.NewError(http.StatusServiceUnavailable, protocol.ErrInternal, "memory sleep consolidator unavailable")
+	}
+	return s.sleepConsolidator.RunForUser(ctx, userID, store.MemorySleepTriggerManual, s.now())
 }
 
 func (s *Service) ListBlocklist(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string) (protocol.ListMemoryBlocklistResponse, error) {

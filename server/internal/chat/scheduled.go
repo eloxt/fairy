@@ -219,6 +219,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		Timezone:           in.Schedule.Timezone,
 		ScheduledFor:       in.ScheduledFor,
 		CapabilityOverview: capabilityOverview,
+		SilentIfNoChange:   in.Schedule.SilentIfNoChange,
 		Now:                s.now(),
 	})
 	if err != nil {
@@ -245,6 +246,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 			Model:               model,
 			IsScheduled:      true,
 			Unattended:       true,
+			SilentIfNoChange: in.Schedule.SilentIfNoChange,
 			ApprovalTTL:      defaultScheduledApprovalTTL,
 			LoadedTools:      asmOut.LoadedTools,
 			LegacyEagerTools: s.legacyEagerTools,
@@ -282,6 +284,17 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		return s.finalizeScheduledAwaitingApproval(bgCtx, runID, in.Bot, assistantMsg, result, releaseLock)
 
 	case protocol.MessageStatusCompleted:
+		if result.SuppressedNoOutput {
+			// Silent monitoring check found nothing to report: delete placeholder message,
+			// do NOT advance bot last_message_seq / preview / unread, and emit NO message event.
+			_ = s.store.DeleteMessage(bgCtx, in.UserID, in.Bot.ID, assistantMsg.ID)
+			releaseLock()
+			return scheduler.ScheduledTurnResult{
+				Status:             protocol.MessageStatusCompleted,
+				SuppressedNoOutput: true,
+			}, nil
+		}
+
 		finNow := s.now()
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusCompleted
@@ -338,10 +351,14 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 				Message: dto,
 			},
 		})
+		notifyPreview := strings.TrimSpace(result.NotificationSummary)
+		if notifyPreview == "" {
+			notifyPreview = preview
+		}
 		return scheduler.ScheduledTurnResult{
 			Status:             protocol.MessageStatusCompleted,
 			AssistantMessageID: assistantMsg.ID,
-			Preview:            preview,
+			Preview:            notifyPreview,
 		}, nil
 
 	default:

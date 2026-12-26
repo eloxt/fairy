@@ -26,6 +26,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/schedules", active(h.handleCreateSchedule))
 	mux.Handle("PATCH /v1/schedules/{id}", active(h.handleUpdateSchedule))
 	mux.Handle("DELETE /v1/schedules/{id}", active(h.handleDeleteSchedule))
+
+	mux.Handle("GET /v1/bots/{id}/scheduled-send", active(h.handleGetScheduledSend))
+	mux.Handle("PUT /v1/bots/{id}/scheduled-send", active(h.handleUpsertScheduledSend))
+	mux.Handle("DELETE /v1/bots/{id}/scheduled-send", active(h.handleCancelScheduledSend))
 }
 
 func (h *Handler) handleListSchedules(w http.ResponseWriter, r *http.Request) {
@@ -44,7 +48,7 @@ func (h *Handler) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 		includeCompleted = strings.EqualFold(raw, "true") || raw == "1"
 	}
 
-	resp, err := h.svc.ListSchedules(r.Context(), p.UserID, botIDPtr, includeCompleted)
+	resp, err := h.svc.ListSchedulesV25(r.Context(), p.UserID, botIDPtr, includeCompleted)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -58,13 +62,13 @@ func (h *Handler) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
 		return
 	}
-	var req protocol.CreateScheduleRequest
+	var req CreateScheduleRequestV25
 	if err := httpx.DecodeJSON(r, &req); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
 	headerTZ := strings.TrimSpace(r.Header.Get(protocol.HeaderFairyTimezone))
-	dto, err := h.svc.CreateSchedule(r.Context(), p.UserID, req, "ui", headerTZ)
+	dto, err := h.svc.CreateScheduleV25(r.Context(), p.UserID, req, "ui", headerTZ)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -78,12 +82,12 @@ func (h *Handler) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
 		return
 	}
-	var req protocol.UpdateScheduleRequest
+	var req UpdateScheduleRequestV25
 	if err := httpx.DecodeJSON(r, &req); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	dto, err := h.svc.UpdateSchedule(r.Context(), p.UserID, r.PathValue("id"), req)
+	dto, err := h.svc.UpdateScheduleV25(r.Context(), p.UserID, r.PathValue("id"), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -102,4 +106,51 @@ func (h *Handler) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteOK(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleGetScheduledSend(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	dto, err := h.svc.GetScheduledSend(r.Context(), p.UserID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, GetScheduledSendResponse{ScheduledSend: dto})
+}
+
+func (h *Handler) handleUpsertScheduledSend(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	var req UpsertScheduledSendRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	dto, err := h.svc.UpsertScheduledSend(r.Context(), p.UserID, r.PathValue("id"), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, dto)
+}
+
+func (h *Handler) handleCancelScheduledSend(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	canceled, err := h.svc.CancelScheduledSend(r.Context(), p.UserID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, map[string]bool{"canceled": canceled})
 }

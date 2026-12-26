@@ -33,6 +33,7 @@ type ExecutionContext struct {
 	Model               store.Model
 	IsScheduled         bool
 	Unattended          bool
+	SilentIfNoChange    bool
 	AllowClientTools    bool
 	ClientInstanceID    string
 	ClientOnline        bool
@@ -285,6 +286,8 @@ type TurnResult struct {
 	Content                   string
 	Status                    protocol.MessageStatus
 	EmptyCanceled             bool
+	SuppressedNoOutput        bool
+	NotificationSummary       string
 	MemoryEvents              []protocol.MemoryEventDTO
 	ToolTraces                []protocol.ToolTraceDTO
 	Citations                 []protocol.CitationDTO
@@ -552,9 +555,11 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		loopBreaker     = NewLoopBreaker(DefaultLoopBreakThreshold)
 		forceFinalStep    bool
 		runawayRetries    int
-		cutoffRetries     int
-		tokenLimitRetried bool
-		hasVisibleBody    = strings.TrimSpace(req.InitialContent) != ""
+		cutoffRetries       int
+		tokenLimitRetried   bool
+		hasVisibleBody      = strings.TrimSpace(req.InitialContent) != ""
+		notificationSummary string
+		stepSuppressed      bool
 	)
 	cacheKey := computePromptCacheKey(execCtx.UserID, execCtx.BotID, execCtx.SegmentID)
 	if req.InitialContent != "" {
@@ -1120,11 +1125,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					continue
 				}
 			}
-			emit(protocol.SSEEventError, protocol.SSEErrorPayload{
-				Code:      protocol.ErrInternal,
-				Message:   err.Error(),
-				Retryable: true,
-			})
+			emit(protocol.SSEEventError, buildSSEErrorPayload(err))
 			return TurnResult{
 				Content:      fullText.String(),
 				Status:       protocol.MessageStatusFailed,
@@ -1167,6 +1168,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				emitStatus(statusText)
 			},
 		)
+		statusParser.SetSilentIfNoChange(execCtx.SilentIfNoChange)
+		statusParser.SetOnNotification(func(summary string) {
+			if summary != "" {
+				notificationSummary = summary
+			}
+		})
 
 		for chunk := range stream {
 			if chunk.Err != nil {
@@ -1185,6 +1192,10 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 		statusParser.Flush()
 		hasVisibleBody = statusParser.HasVisibleBody()
+		if s := statusParser.NotificationSummary(); s != "" {
+			notificationSummary = s
+		}
+		stepSuppressed = statusParser.SuppressedNoOutput()
 
 		if ctx.Err() != nil {
 			if stepUsage.IsZero() && stepText.Len() > 0 {
@@ -1307,11 +1318,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 		if streamErr != nil {
 			recordStepUsage(stepUsage)
-			emit(protocol.SSEEventError, protocol.SSEErrorPayload{
-				Code:      protocol.ErrInternal,
-				Message:   streamErr.Error(),
-				Retryable: true,
-			})
+			emit(protocol.SSEEventError, buildSSEErrorPayload(streamErr))
 			return TurnResult{
 				Content:      fullText.String(),
 				Status:       protocol.MessageStatusFailed,
@@ -1384,9 +1391,25 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 	}
 
+	hasReceiptTrace := false
+	for _, tr := range toolTraces {
+		if tr.CapsuleMode == CapsuleModeReceipt {
+			hasReceiptTrace = true
+			break
+		}
+	}
+	suppressedNoOutput := execCtx.SilentIfNoChange &&
+		!hasVisibleBody &&
+		strings.TrimSpace(fullText.String()) == "" &&
+		len(uiBlocks) == 0 &&
+		!hasReceiptTrace &&
+		(stepSuppressed || strings.TrimSpace(fullText.String()) == "")
+
 	return TurnResult{
 		Content:                   fullText.String(),
 		Status:                    protocol.MessageStatusCompleted,
+		SuppressedNoOutput:        suppressedNoOutput,
+		NotificationSummary:       notificationSummary,
 		MemoryEvents:              memoryEvents,
 		ToolTraces:                toolTraces,
 		Citations:                 citations,
@@ -1400,6 +1423,43 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		TotalCost:                 totalCost,
 		Steps:                     stepsRun,
 	}, nil
+}
+
+func buildSSEErrorPayload(err error) any {
+	if err == nil {
+		return protocol.SSEErrorPayload{
+			Code:      protocol.ErrInternal,
+			Message:   "internal error",
+			Retryable: true,
+		}
+	}
+	var rlErr *llm.RateLimitError
+	if errors.As(err, &rlErr) {
+		return store.SSEErrorPayloadV25{
+			SSEErrorPayload: protocol.SSEErrorPayload{
+				Code:      protocol.ErrRateLimited,
+				Message:   rlErr.Error(),
+				Retryable: true,
+			},
+			RateLimited:  true,
+			RetryAfterAt: rlErr.RetryAfterAt,
+		}
+	}
+	if llm.IsRateLimitText(err.Error()) {
+		return store.SSEErrorPayloadV25{
+			SSEErrorPayload: protocol.SSEErrorPayload{
+				Code:      protocol.ErrRateLimited,
+				Message:   err.Error(),
+				Retryable: true,
+			},
+			RateLimited: true,
+		}
+	}
+	return protocol.SSEErrorPayload{
+		Code:      protocol.ErrInternal,
+		Message:   err.Error(),
+		Retryable: true,
+	}
 }
 
 // extractExistingOverflowRefID extracts an existing ref_id=ovf_... marker from an already-truncated

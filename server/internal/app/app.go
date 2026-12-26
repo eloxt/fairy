@@ -67,6 +67,7 @@ type App struct {
 	BotSvc            *bot.Service
 	UsageSvc          *usage.Service
 	MemorySvc         *memory.Service
+	SleepConsolidator *memory.SleepConsolidator
 	Assembler         *chatctx.Assembler
 	ChatSvc           *chat.Service
 	SchedulerSvc      *scheduler.Service
@@ -175,6 +176,8 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	adminSvc.SetOnModelUpdated(router.InvalidateCacheCompat)
 
 	memSvc := memory.NewService(st, bus, router)
+	sleepConsolidator := memory.NewSleepConsolidator(st, bus, router, usageSvc, opts.Logger)
+	memSvc.SetSleepConsolidator(sleepConsolidator)
 	assembler := chatctx.NewAssembler(st, memSvc, router)
 	assembler.SetAttachmentStorage(attStorage)
 	connectorSvc := connector.NewService(st, bus, cache, connector.ServiceConfig{
@@ -202,6 +205,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	clientToolProv := clienttools.NewClientToolProvider(clientToolsHub, st)
 
 	schedulerSvc := scheduler.NewService(st, bus, chatSvc)
+	schedulerSvc.SetScheduledSendSender(chatSvc)
 	// Register cloud built-in web tools, then schedule tools, then V2.4-B UI & client tools, then external connectors to preserve deterministic prefix order.
 	chatSvc.RegisterToolProvider(webToolsSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(schedulerSvc.NewToolProvider())
@@ -220,6 +224,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	adminSvc.SetOnUserDisabled(chatSvc.CancelUserRuns)
 	syncService := syncsvc.NewService(st, bus)
 	bgWorker := worker.New(st, router, memSvc, usageSvc, opts.Logger)
+	bgWorker.SetSleepConsolidator(sleepConsolidator)
 	bgWorker.SetAttachmentGC(func(ctx context.Context, now time.Time) error {
 		_, _, err := attSvc.RunGC(ctx, now)
 		return err
@@ -301,6 +306,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		BotSvc:            botSvc,
 		UsageSvc:          usageSvc,
 		MemorySvc:         memSvc,
+		SleepConsolidator: sleepConsolidator,
 		Assembler:         assembler,
 		ChatSvc:           chatSvc,
 		SchedulerSvc:      schedulerSvc,

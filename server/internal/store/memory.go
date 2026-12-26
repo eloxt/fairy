@@ -73,6 +73,8 @@ type memState struct {
 	scheduleRunWindows   map[string]string // key: scheduleID + "|" + windowKey -> runID
 	toolOverflowBlobs    map[string]ToolOverflowBlob // key: userID + ":" + refID
 	toolQuestions        map[string]ToolQuestion
+	memorySleepRuns      map[string]MemorySleepRun
+	scheduledSends       map[string]BotScheduledSend
 }
 
 func newMemState() *memState {
@@ -104,6 +106,11 @@ func newMemState() *memState {
 				ValueJSON: []byte(`{"enabled":false,"provider":"tavily","base_url":"","api_key_enc":"","timeout_seconds":12}`),
 				UpdatedAt: now,
 			},
+			"memory_sleep_policy": {
+				Key:       "memory_sleep_policy",
+				ValueJSON: []byte(`{"enabled":true,"daily_time":"03:00","temporary_grace_days":7,"similarity_merge_threshold":0.95,"llm_merge_low":0.75,"llm_batch_size":20,"max_cluster_size":50,"max_llm_calls_per_user_run":10,"max_users_per_tick":20,"consecutive_fail_backoff":3}`),
+				UpdatedAt: now,
+			},
 		},
 		bots:                 make(map[string]Bot),
 		botSections:          make(map[string]BotSection),
@@ -131,6 +138,8 @@ func newMemState() *memState {
 		scheduleRunWindows:   make(map[string]string),
 		toolOverflowBlobs:    make(map[string]ToolOverflowBlob),
 		toolQuestions:        make(map[string]ToolQuestion),
+		memorySleepRuns:      make(map[string]MemorySleepRun),
+		scheduledSends:       make(map[string]BotScheduledSend),
 	}
 }
 
@@ -168,6 +177,8 @@ func (s *memState) clone() *memState {
 		scheduleRunWindows:   make(map[string]string, len(s.scheduleRunWindows)),
 		toolOverflowBlobs:    make(map[string]ToolOverflowBlob, len(s.toolOverflowBlobs)),
 		toolQuestions:        make(map[string]ToolQuestion, len(s.toolQuestions)),
+		memorySleepRuns:      make(map[string]MemorySleepRun, len(s.memorySleepRuns)),
+		scheduledSends:       make(map[string]BotScheduledSend, len(s.scheduledSends)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -227,6 +238,9 @@ func (s *memState) clone() *memState {
 		}
 		if len(v.TodoItems) > 0 {
 			v.TodoItems = append([]protocol.TodoItemDTO(nil), v.TodoItems...)
+		}
+		if len(v.TimeClues) > 0 {
+			v.TimeClues = append([]TimeClueDTO(nil), v.TimeClues...)
 		}
 		cp.messages[k] = v
 	}
@@ -288,6 +302,12 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.toolQuestions {
 		cp.toolQuestions[k] = cloneToolQuestion(v)
+	}
+	for k, v := range s.memorySleepRuns {
+		cp.memorySleepRuns[k] = cloneMemorySleepRun(v)
+	}
+	for k, v := range s.scheduledSends {
+		cp.scheduledSends[k] = cloneBotScheduledSend(v)
 	}
 	return cp
 }
@@ -468,6 +488,9 @@ func (m *MemoryStore) CreateUser(_ context.Context, u User) (User, error) {
 	}
 	if u.TokenVersion <= 0 {
 		u.TokenVersion = 1
+	}
+	if strings.TrimSpace(u.Timezone) == "" {
+		u.Timezone = "Asia/Shanghai"
 	}
 	if u.CreatedAt.IsZero() {
 		u.CreatedAt = now

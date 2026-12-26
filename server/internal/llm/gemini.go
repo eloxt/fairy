@@ -101,7 +101,11 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("gemini API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		detail := strings.TrimSpace(string(errBody))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, ParseRateLimitError("gemini", resp.StatusCode, resp.Header, detail, time.Now().UTC())
+		}
+		return nil, fmt.Errorf("gemini API error %d: %s", resp.StatusCode, detail)
 	}
 
 	out := make(chan StreamChunk, 32)

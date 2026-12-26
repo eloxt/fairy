@@ -70,17 +70,17 @@ func (s *PostgresStore) UpdateBotExtractCursor(ctx context.Context, userID, botI
 	return nil
 }
 
-const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, token_count, created_at, updated_at`
+const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count, created_at, updated_at`
 
 func scanMessage(row pgx.Row) (Message, error) {
 	var msg Message
 	var role, status string
-	var recallRaw, memEventsRaw, toolTracesRaw, citationsRaw, uiBlocksRaw, todoItemsRaw []byte
+	var recallRaw, memEventsRaw, toolTracesRaw, citationsRaw, uiBlocksRaw, todoItemsRaw, timeCluesRaw []byte
 	err := row.Scan(
 		&msg.ID, &msg.BotID, &msg.UserID, &msg.Seq, &msg.ClientMsgID,
 		&role, &msg.Content, &status,
 		&msg.ReplyToMessageID, &msg.ParentUserMessageID, &msg.TopicSegmentID,
-		&recallRaw, &memEventsRaw, &toolTracesRaw, &citationsRaw, &uiBlocksRaw, &todoItemsRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
+		&recallRaw, &memEventsRaw, &toolTracesRaw, &citationsRaw, &uiBlocksRaw, &todoItemsRaw, &msg.SentTimezone, &timeCluesRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Message{}, ErrNotFound
@@ -124,6 +124,12 @@ func scanMessage(row pgx.Row) (Message, error) {
 		var todos []protocol.TodoItemDTO
 		if json.Unmarshal(todoItemsRaw, &todos) == nil && len(todos) > 0 {
 			msg.TodoItems = todos
+		}
+	}
+	if len(timeCluesRaw) > 0 && string(timeCluesRaw) != "null" {
+		var clues []TimeClueDTO
+		if json.Unmarshal(timeCluesRaw, &clues) == nil && len(clues) > 0 {
+			msg.TimeClues = clues
 		}
 	}
 	return msg, nil
@@ -183,18 +189,24 @@ func (s *PostgresStore) CreateMessage(ctx context.Context, msg Message) (Message
 			todoItemsJSON = string(raw)
 		}
 	}
+	timeCluesJSON := "[]"
+	if len(msg.TimeClues) > 0 {
+		if raw, err := json.Marshal(msg.TimeClues); err == nil {
+			timeCluesJSON = string(raw)
+		}
+	}
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO messages (
 			id, bot_id, user_id, seq, client_msg_id, role, content, status,
 			reply_to_message_id, parent_user_message_id, topic_segment_id,
-			recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, token_count
+			recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb, $16::jsonb, $17::jsonb, $18)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb, $16::jsonb, $17::jsonb, $18, $19::jsonb, $20)
 		RETURNING `+messageSelectCols,
 		msg.ID, msg.BotID, msg.UserID, msg.Seq, msg.ClientMsgID,
 		string(msg.Role), msg.Content, string(msg.Status),
 		msg.ReplyToMessageID, msg.ParentUserMessageID, msg.TopicSegmentID,
-		recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.TokenCount,
+		recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.SentTimezone, timeCluesJSON, msg.TokenCount,
 	)
 	created, err := scanMessage(row)
 	if err != nil && isUniqueViolation(err) && msg.ClientMsgID != nil && *msg.ClientMsgID != "" {
@@ -822,7 +834,7 @@ func (s *PostgresStore) AcquireMemoryScopeLock(ctx context.Context, userID strin
 	return err
 }
 
-const memorySelectCols = `id::text, user_id::text, bot_id::text, tier, status, content, source, source_message_id::text, source_quote, is_pinned, expires_at, version, content_hash, token_estimate, embedding::text, created_at, updated_at`
+const memorySelectCols = `id::text, user_id::text, bot_id::text, tier, status, content, source, source_message_id::text, source_quote, is_pinned, expires_at, version, content_hash, token_estimate, embedding::text, archived_reason, merged_into_id::text, sleep_run_id::text, created_at, updated_at`
 
 func scanMemory(row pgx.Row) (Memory, error) {
 	var mem Memory
@@ -831,7 +843,9 @@ func scanMemory(row pgx.Row) (Memory, error) {
 	err := row.Scan(
 		&mem.ID, &mem.UserID, &mem.BotID, &tier, &status, &mem.Content, &source,
 		&mem.SourceMessageID, &mem.SourceQuote, &mem.IsPinned, &mem.ExpiresAt,
-		&mem.Version, &mem.ContentHash, &mem.TokenEstimate, &vecStr, &mem.CreatedAt, &mem.UpdatedAt,
+		&mem.Version, &mem.ContentHash, &mem.TokenEstimate, &vecStr,
+		&mem.ArchivedReason, &mem.MergedIntoID, &mem.SleepRunID,
+		&mem.CreatedAt, &mem.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Memory{}, ErrNotFound
@@ -863,13 +877,15 @@ func (s *PostgresStore) CreateMemory(ctx context.Context, mem Memory) (Memory, e
 		INSERT INTO memories (
 			id, user_id, bot_id, tier, status, content, source,
 			source_message_id, source_quote, is_pinned, expires_at,
-			version, content_hash, token_estimate, embedding
+			version, content_hash, token_estimate, embedding,
+			archived_reason, merged_into_id, sleep_run_id
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::uuid, $9, $10, $11, $12, $13, $14, $15::vector)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::uuid, $9, $10, $11, $12, $13, $14, $15::vector, $16, $17::uuid, $18::uuid)
 		RETURNING `+memorySelectCols,
 		mem.ID, mem.UserID, mem.BotID, string(mem.Tier), string(mem.Status), mem.Content, string(mem.Source),
 		mem.SourceMessageID, mem.SourceQuote, mem.IsPinned, mem.ExpiresAt,
 		mem.Version, mem.ContentHash, mem.TokenEstimate, FormatVectorLiteral(mem.Embedding),
+		mem.ArchivedReason, normalizeOptionalUUIDPtr(mem.MergedIntoID), normalizeOptionalUUIDPtr(mem.SleepRunID),
 	))
 }
 
@@ -947,11 +963,15 @@ func (s *PostgresStore) UpdateMemoryOptimistic(ctx context.Context, mem Memory, 
 		UPDATE memories
 		SET tier = $3, status = $4, content = $5, is_pinned = $6, expires_at = $7,
 		    version = version + 1, content_hash = $8, token_estimate = $9,
-		    embedding = COALESCE($10::vector, embedding), updated_at = now()
-		WHERE id = $1::uuid AND user_id = $2::uuid AND version = $11
+		    embedding = COALESCE($10::vector, embedding),
+		    archived_reason = $11, merged_into_id = $12::uuid, sleep_run_id = $13::uuid,
+		    updated_at = now()
+		WHERE id = $1::uuid AND user_id = $2::uuid AND version = $14
 		RETURNING `+memorySelectCols,
 		mem.ID, mem.UserID, string(mem.Tier), string(mem.Status), mem.Content, mem.IsPinned, mem.ExpiresAt,
-		mem.ContentHash, mem.TokenEstimate, FormatVectorLiteral(mem.Embedding), expectedVersion,
+		mem.ContentHash, mem.TokenEstimate, FormatVectorLiteral(mem.Embedding),
+		mem.ArchivedReason, normalizeOptionalUUIDPtr(mem.MergedIntoID), normalizeOptionalUUIDPtr(mem.SleepRunID),
+		expectedVersion,
 	))
 	if errors.Is(err, ErrNotFound) {
 		latest, getErr := s.GetMemoryByID(ctx, mem.UserID, mem.ID)
@@ -968,11 +988,14 @@ func (s *PostgresStore) UpdateMemoryForce(ctx context.Context, mem Memory) (Memo
 		UPDATE memories
 		SET tier = $3, status = $4, content = $5, is_pinned = $6, expires_at = $7,
 		    version = version + 1, content_hash = $8, token_estimate = $9,
-		    embedding = COALESCE($10::vector, embedding), updated_at = now()
+		    embedding = COALESCE($10::vector, embedding),
+		    archived_reason = $11, merged_into_id = $12::uuid, sleep_run_id = $13::uuid,
+		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid
 		RETURNING `+memorySelectCols,
 		mem.ID, mem.UserID, string(mem.Tier), string(mem.Status), mem.Content, mem.IsPinned, mem.ExpiresAt,
 		mem.ContentHash, mem.TokenEstimate, FormatVectorLiteral(mem.Embedding),
+		mem.ArchivedReason, normalizeOptionalUUIDPtr(mem.MergedIntoID), normalizeOptionalUUIDPtr(mem.SleepRunID),
 	))
 }
 
@@ -1081,7 +1104,7 @@ func (s *PostgresStore) SweepExpiredMemories(ctx context.Context, now time.Time)
 	return tag.RowsAffected(), nil
 }
 
-const revisionSelectCols = `id::text, memory_id::text, user_id::text, bot_id::text, action, before_snapshot, after_snapshot, blocklist_ids::text[], actor, trigger_message_id::text, reverted_by_revision_id::text, created_at`
+const revisionSelectCols = `id::text, memory_id::text, user_id::text, bot_id::text, action, before_snapshot, after_snapshot, blocklist_ids::text[], actor, trigger_message_id::text, reverted_by_revision_id::text, batch_id::text, created_at`
 
 func scanMemoryRevision(row pgx.Row) (MemoryRevision, error) {
 	var rev MemoryRevision
@@ -1090,7 +1113,7 @@ func scanMemoryRevision(row pgx.Row) (MemoryRevision, error) {
 	err := row.Scan(
 		&rev.ID, &rev.MemoryID, &rev.UserID, &rev.BotID, &action,
 		&beforeRaw, &afterRaw, &rev.BlocklistIDs, &actor,
-		&rev.TriggerMessageID, &rev.RevertedByRevisionID, &rev.CreatedAt,
+		&rev.TriggerMessageID, &rev.RevertedByRevisionID, &rev.BatchID, &rev.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return MemoryRevision{}, ErrNotFound
@@ -1122,13 +1145,13 @@ func (s *PostgresStore) CreateMemoryRevision(ctx context.Context, rev MemoryRevi
 	return scanMemoryRevision(s.db.QueryRow(ctx, `
 		INSERT INTO memory_revisions (
 			id, memory_id, user_id, bot_id, action, before_snapshot, after_snapshot,
-			blocklist_ids, actor, trigger_message_id, reverted_by_revision_id
+			blocklist_ids, actor, trigger_message_id, reverted_by_revision_id, batch_id
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, $6::jsonb, $7::jsonb, $8::uuid[], $9, $10::uuid, $11::uuid)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, $6::jsonb, $7::jsonb, $8::uuid[], $9, $10::uuid, $11::uuid, $12::uuid)
 		RETURNING `+revisionSelectCols,
 		rev.ID, rev.MemoryID, rev.UserID, rev.BotID, string(rev.Action),
 		beforeArg, afterArg, rev.BlocklistIDs, string(rev.Actor),
-		rev.TriggerMessageID, rev.RevertedByRevisionID,
+		rev.TriggerMessageID, rev.RevertedByRevisionID, normalizeOptionalUUIDPtr(rev.BatchID),
 	))
 }
 

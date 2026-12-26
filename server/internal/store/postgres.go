@@ -69,7 +69,7 @@ func scanUser(row pgx.Row) (User, error) {
 	var role, status string
 	err := row.Scan(
 		&u.ID, &u.Email, &u.PasswordHash, &u.Nickname, &u.SignupNote,
-		&role, &status, &u.TokenVersion, &u.AvatarUpdatedAt, &u.ReviewedBy, &u.ReviewedAt,
+		&role, &status, &u.TokenVersion, &u.Timezone, &u.AvatarUpdatedAt, &u.ReviewedBy, &u.ReviewedAt,
 		&u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -80,10 +80,13 @@ func scanUser(row pgx.Row) (User, error) {
 	}
 	u.Role = protocol.UserRole(role)
 	u.Status = protocol.UserStatus(status)
+	if strings.TrimSpace(u.Timezone) == "" {
+		u.Timezone = "Asia/Shanghai"
+	}
 	return u, nil
 }
 
-const userSelectCols = `id::text, email::text, password_hash, nickname, signup_note, role, status, token_version, avatar_updated_at, reviewed_by::text, reviewed_at, created_at, updated_at`
+const userSelectCols = `id::text, email::text, password_hash, nickname, signup_note, role, status, token_version, timezone, avatar_updated_at, reviewed_by::text, reviewed_at, created_at, updated_at`
 
 func (s *PostgresStore) CreateUser(ctx context.Context, u User) (User, error) {
 	if u.ID == "" {
@@ -92,12 +95,15 @@ func (s *PostgresStore) CreateUser(ctx context.Context, u User) (User, error) {
 	if u.TokenVersion <= 0 {
 		u.TokenVersion = 1
 	}
+	if strings.TrimSpace(u.Timezone) == "" {
+		u.Timezone = "Asia/Shanghai"
+	}
 	row := s.db.QueryRow(ctx, `
-		INSERT INTO users (id, email, password_hash, nickname, signup_note, role, status, token_version, reviewed_by, reviewed_at)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10)
+		INSERT INTO users (id, email, password_hash, nickname, signup_note, role, status, token_version, timezone, reviewed_by, reviewed_at)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid, $11)
 		RETURNING `+userSelectCols,
 		u.ID, strings.TrimSpace(u.Email), u.PasswordHash, u.Nickname, u.SignupNote,
-		string(u.Role), string(u.Status), u.TokenVersion, u.ReviewedBy, u.ReviewedAt,
+		string(u.Role), string(u.Status), u.TokenVersion, u.Timezone, u.ReviewedBy, u.ReviewedAt,
 	)
 	created, err := scanUser(row)
 	if err != nil {

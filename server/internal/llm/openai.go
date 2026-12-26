@@ -103,6 +103,9 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 		_ = resp.Body.Close()
 		streamCancel()
 		detail := strings.TrimSpace(string(errBody))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, ParseRateLimitError("openai-compat", resp.StatusCode, resp.Header, detail, time.Now().UTC())
+		}
 		if checkCacheCompat && IsCacheControlError(resp.StatusCode, detail) {
 			return nil, &CacheControlUnsupportedError{StatusCode: resp.StatusCode, Detail: detail}
 		}

@@ -26,6 +26,7 @@ type User struct {
 	Role            protocol.UserRole
 	Status          protocol.UserStatus
 	TokenVersion    int
+	Timezone        string
 	AvatarUpdatedAt *time.Time
 	ReviewedBy      *string
 	ReviewedAt      *time.Time
@@ -509,4 +510,26 @@ type Store interface {
 	CancelToolQuestion(ctx context.Context, userID, questionID string, now time.Time) (ToolQuestion, bool, error)
 	MarkPendingToolQuestionsAnsweredByMessage(ctx context.Context, userID, botID, userMessageID string, now time.Time) ([]ToolQuestion, error)
 	ExpirePendingToolQuestions(ctx context.Context, now time.Time, limit int) ([]ToolQuestion, error)
+
+	// V2.5-A: User timezone, memory sleep consolidation, batch revisions, and per-bot one-shot scheduled sends.
+	UpdateUserTimezone(ctx context.Context, userID, tz string) error
+	ListMemoryRevisionsByBatch(ctx context.Context, userID, batchID string) ([]MemoryRevision, error)
+
+	TryStartMemorySleepRun(ctx context.Context, run MemorySleepRun) (MemorySleepRun, bool, error)
+	UpdateMemorySleepRunHeartbeat(ctx context.Context, runID string, now time.Time) error
+	CompleteMemorySleepRun(ctx context.Context, run MemorySleepRun) (MemorySleepRun, error)
+	HealInterruptedSleepRuns(ctx context.Context, staleBefore, now time.Time) (int64, error)
+	ListMemorySleepRuns(ctx context.Context, userID string, limit int) ([]MemorySleepRun, error)
+	GetMemorySleepOverview(ctx context.Context, since time.Time) (MemorySleepOverviewDTO, error)
+	ListMemorySleepDueUsers(ctx context.Context, now time.Time, dailyTime string, maxConsecutiveFail int, limit int) ([]User, error)
+
+	GetActiveScheduledSend(ctx context.Context, userID, botID string) (*BotScheduledSend, error)
+	ListActiveScheduledSendsByUser(ctx context.Context, userID string) ([]BotScheduledSend, error)
+	UpsertScheduledSend(ctx context.Context, send BotScheduledSend) (BotScheduledSend, error)
+	CancelScheduledSend(ctx context.Context, userID, botID string, now time.Time) (bool, error)
+	ListDueScheduledSends(ctx context.Context, now time.Time, limit int) ([]BotScheduledSend, error)
+	MarkScheduledSendHolding(ctx context.Context, id string, nextRetryAt time.Time, attempts int, lastErr string, now time.Time) (BotScheduledSend, error)
+	ClaimAndMarkScheduledSendSent(ctx context.Context, id string, now time.Time) (BotScheduledSend, bool, error)
+	SetScheduledSendMessageID(ctx context.Context, id, msgID string, now time.Time) error
+	MarkScheduledSendFailed(ctx context.Context, id, errMsg string, now time.Time) (BotScheduledSend, error)
 }
