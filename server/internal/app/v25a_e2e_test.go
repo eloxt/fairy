@@ -404,3 +404,215 @@ func waitBotIdle(t *testing.T, st *store.MemoryStore, userID, botID string) {
 	}
 	t.Fatalf("timed out waiting for bot %s to become idle", botID)
 }
+
+func TestV25A_ScheduledSendUnattendedAndSilentUnreadE2E(t *testing.T) {
+	// B-P1-8 & B-P2-8 E2E:
+	// 1. Scheduled send executes via SendScheduledMessage with Unattended=true (blocks schedule mutation tools).
+	// 2. 1 silent monitoring run + 1 alerting run produces UnreadCount == 1 (zero unread inflation).
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	t.Cleanup(func() {
+		_ = bus.Close()
+		_ = cache.Close()
+	})
+
+	var stepMu sync.Mutex
+	var stepQueue []llm.FakeStreamStep
+	var seenToolNames [][]string
+	pushStep := func(step llm.FakeStreamStep) {
+		stepMu.Lock()
+		stepQueue = append(stepQueue, step)
+		stepMu.Unlock()
+	}
+
+	fakeProv := llm.NewFakeProvider()
+	fakeProv.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		stepMu.Lock()
+		defer stepMu.Unlock()
+		names := make([]string, 0, len(req.Tools))
+		for _, td := range req.Tools {
+			names = append(names, td.Name)
+		}
+		seenToolNames = append(seenToolNames, names)
+		if len(stepQueue) > 0 {
+			s := stepQueue[0]
+			stepQueue = stepQueue[1:]
+			return s
+		}
+		return llm.FakeStreamStep{Chunks: []string{"ok"}}
+	}
+	usageSvc := usage.NewService(st)
+	router := llm.NewRouter(st, usageSvc, nil)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, fakeProv)
+	router.SetEmbedder(llm.NewFakeEmbedder(8))
+
+	baseTime := time.Date(2026, 12, 26, 7, 0, 0, 0, time.UTC) // 15:00 Asia/Shanghai
+	clk := newV23Clock(baseTime)
+
+	cfg := config.Config{
+		Addr:                   ":0",
+		Mode:                   config.ModeAll,
+		JWTSecret:              "v25a-e2e-unattended-secret-32b!!",
+		AccessTokenTTL:         15 * time.Minute,
+		RefreshTokenTTL:        30 * 24 * time.Hour,
+		LoginRateLimitMax:      200,
+		LoginRateLimitWindow:   time.Minute,
+		BootstrapAdminEmail:    "v25unattended@test.local",
+		BootstrapAdminPassword: "Password123!",
+		BootstrapAdminNickname: "Admin",
+		AllowOrigin:            "*",
+	}
+	a, err := app.NewWithOptions(cfg, st, bus, cache, app.Options{LLMRouter: router})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions: %v", err)
+	}
+	if err := a.Bootstrap(ctx); err != nil {
+		t.Fatalf("app.Bootstrap: %v", err)
+	}
+	a.SchedulerSvc.SetClock(clk)
+	a.ChatSvc.SetNowFunc(clk.Now)
+	a.SleepConsolidator.SetNowFunc(clk.Now)
+	a.Worker.SetNowFunc(clk.Now)
+
+	srv := httptest.NewServer(a.Handler())
+	defer srv.Close()
+
+	_, _ = st.CreateModel(ctx, store.Model{
+		Provider:        protocol.ProviderOpenAICompat,
+		ProviderModelID: "gpt-v25-unattended",
+		DisplayName:     "GPT V25 Unattended",
+		SupportsTools:   true,
+		ContextWindow:   64000,
+		MaxOutputTokens: 2048,
+		IsEnabled:       true,
+		IsDefault:       true,
+	})
+
+	loginResp, loginBody := doJSONWithHeaders(t, srv.URL, http.MethodPost, "/v1/auth/login", "", nil, map[string]any{
+		"email":     "v25unattended@test.local",
+		"password":  "Password123!",
+		"device_id": "dev-v25-unattended",
+		"platform":  "macos",
+	})
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login: %d %s", loginResp.StatusCode, string(loginBody))
+	}
+	var authOut struct {
+		Data struct {
+			AccessToken string           `json:"access_token"`
+			User        protocol.UserDTO `json:"user"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(loginBody, &authOut)
+	tok := authOut.Data.AccessToken
+	userID := authOut.Data.User.ID
+
+	bootResp, bootBody := doJSONWithHeaders(t, srv.URL, http.MethodGet, "/v1/sync/bootstrap", tok, nil, nil)
+	if bootResp.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap: %d %s", bootResp.StatusCode, string(bootBody))
+	}
+	var bootOut struct {
+		Data struct {
+			Bots []protocol.BotDTO `json:"bots"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(bootBody, &bootOut)
+	if len(bootOut.Data.Bots) == 0 {
+		t.Fatalf("expected default bot")
+	}
+	botID := bootOut.Data.Bots[0].ID
+
+	// 1. Trigger a due scheduled send via SchedulerSvc -> must execute with Unattended=true (schedule tools excluded from tool definitions!).
+	sendAt := clk.Now().Add(time.Minute)
+	putResp, putBody := doJSONWithHeaders(t, srv.URL, http.MethodPut, "/v1/bots/"+botID+"/scheduled-send", tok, nil, map[string]any{
+		"content": "继续执行",
+		"send_at": sendAt.Format(time.RFC3339),
+		"source":  "rate_limit_resume",
+	})
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT scheduled-send failed: %d %s", putResp.StatusCode, string(putBody))
+	}
+
+	pushStep(llm.FakeStreamStep{Chunks: []string{"已继续完成。"}})
+	clk.Set(sendAt.Add(time.Second))
+	processed, _, err := a.SchedulerSvc.ProcessDueScheduledSends(ctx)
+	if err != nil || processed != 1 {
+		t.Fatalf("ProcessDueScheduledSends: processed=%d err=%v", processed, err)
+	}
+	waitBotIdle(t, st, userID, botID)
+
+	stepMu.Lock()
+	if len(seenToolNames) == 0 {
+		stepMu.Unlock()
+		t.Fatalf("expected LLM call from scheduled send")
+	}
+	for _, tn := range seenToolNames[0] {
+		if strings.Contains(tn, "schedule") {
+			stepMu.Unlock()
+			t.Fatalf("B-P1-8 violated: unattended scheduled send exposed schedule mutation tool %q", tn)
+		}
+	}
+	stepMu.Unlock()
+
+	// Mark bot read so unread starts at 0 before silent + alert schedule runs.
+	msgsNow, _, _, _ := st.ListMessages(ctx, store.MessageListFilter{UserID: userID, BotID: botID, Limit: 50})
+	if len(msgsNow) > 0 {
+		_, _ = st.MarkBotRead(ctx, userID, botID, msgsNow[len(msgsNow)-1].Seq)
+	}
+
+	// 2. Create silent monitoring schedule, run 1 silent turn + 1 alerting turn -> UnreadCount MUST equal 1 (B-P2-8)!
+	scResp, scBody := doJSONWithHeaders(t, srv.URL, http.MethodPost, "/v1/schedules", tok, nil, map[string]any{
+		"bot_id":              botID,
+		"title":               "静默未读测试",
+		"instruction":         "巡检集群状态",
+		"kind":                protocol.ScheduleKindDaily,
+		"time_of_day":         "15:10",
+		"timezone":            "Asia/Shanghai",
+		"silent_if_no_change": true,
+	})
+	if scResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/schedules failed: %d %s", scResp.StatusCode, string(scBody))
+	}
+
+	// Run 1: wrapped silent tag `<fairy_no_output/>` -> suppressed!
+	pushStep(llm.FakeStreamStep{Chunks: []string{"`<fairy_no_output/>`"}})
+	clk.Set(time.Date(2026, 12, 26, 7, 10, 5, 0, time.UTC))
+	if err := a.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("Tick(silent): %v", err)
+	}
+	waitBotIdle(t, st, userID, botID)
+
+	bAfterSilent, _ := st.GetBotByID(ctx, userID, botID)
+	if bAfterSilent.ToDTO().UnreadCount != 0 {
+		t.Fatalf("B-P2-8: expected UnreadCount=0 after silent run, got %d", bAfterSilent.ToDTO().UnreadCount)
+	}
+
+	// Run 2 (next day): alerting message -> UnreadCount MUST be exactly 1 (not 2)!
+	pushStep(llm.FakeStreamStep{Chunks: []string{"告警：主节点负载过高"}})
+	clk.Set(time.Date(2026, 12, 27, 7, 10, 5, 0, time.UTC))
+	if err := a.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("Tick(alert): %v", err)
+	}
+	waitBotIdle(t, st, userID, botID)
+
+	bAfterAlert, _ := st.GetBotByID(ctx, userID, botID)
+	if bAfterAlert.ToDTO().UnreadCount != 1 {
+		t.Fatalf("B-P2-8: expected UnreadCount=1 after 1 silent run + 1 alert, got %d", bAfterAlert.ToDTO().UnreadCount)
+	}
+
+	// 3. B-P1-7 HTTP Retry-After header verification on manual sleep cooldown (2nd POST /v1/memories/sleep/run within 10m).
+	resp1, body1 := doJSONWithHeaders(t, srv.URL, http.MethodPost, "/v1/memories/sleep/run", tok, nil, nil)
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("first POST /v1/memories/sleep/run failed: %d %s", resp1.StatusCode, string(body1))
+	}
+
+	resp2, body2 := doJSONWithHeaders(t, srv.URL, http.MethodPost, "/v1/memories/sleep/run", tok, nil, nil)
+	if resp2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("B-P1-7: expected 429 on 2nd POST /v1/memories/sleep/run, got %d %s", resp2.StatusCode, string(body2))
+	}
+	if resp2.Header.Get("Retry-After") == "" {
+		t.Fatalf("B-P1-7: expected Retry-After header on 429 manual sleep cooldown")
+	}
+}

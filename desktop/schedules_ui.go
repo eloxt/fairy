@@ -147,6 +147,8 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 
 	// Zero-Cron Create / Edit modal state
 	modalOpen := ui.NewSignal(false)
+	sh.BindBlockingModal(modalOpen)
+	sh.BindBlockingModal(deleteConfirmOpen)
 	modalMode := ui.NewSignal("create") // "create" | "edit"
 	editingID := ui.NewSignal("")
 	targetBotID := ui.NewSignal(bot.ID)
@@ -328,7 +330,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 		setToggling(sc.ID, true)
 		startUID := currentAccountID()
 		go func(item protocol.ScheduleDTO, on bool) {
-			_, err := sh.App.ToggleScheduleEnabled(context.Background(), item, on)
+			_, err := sh.App.ToggleScheduleEnabled(sh.App.SessionContext(), item, on)
 			sh.App.RunOnUI(func() {
 				if !tabAlive || currentAccountID() != startUID {
 					return
@@ -421,7 +423,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 					}
 				}
 				silentVal := silentIfNoChange
-				_, saveErr = sh.App.UpdateScheduleWithSilent(context.Background(), editID, req, &silentVal)
+				_, saveErr = sh.App.UpdateScheduleWithSilent(sh.App.SessionContext(), editID, req, &silentVal)
 			} else {
 				req := protocol.CreateScheduleRequest{
 					BotID:       chosenBotID,
@@ -448,7 +450,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 						req.DayOfMonth = &d
 					}
 				}
-				_, saveErr = sh.App.CreateScheduleWithSilent(context.Background(), req, silentIfNoChange)
+				_, saveErr = sh.App.CreateScheduleWithSilent(sh.App.SessionContext(), req, silentIfNoChange)
 			}
 
 			sh.App.RunOnUI(func() {
@@ -961,7 +963,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 				id := target.ID
 				startUID := currentAccountID()
 				go func() {
-					err := sh.App.DeleteSchedule(context.Background(), id)
+					err := sh.App.DeleteSchedule(sh.App.SessionContext(), id)
 					if err != nil {
 						sh.App.RunOnUI(func() {
 							if tabAlive && currentAccountID() == startUID {

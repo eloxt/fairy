@@ -97,14 +97,13 @@ func hasReceiptToolTraces(traces []protocol.ToolTraceDTO) bool {
 // ActiveRunStream holds live reactive signals for one streaming assistant generation.
 // Keyed per bot_id so multiple bots stream concurrently while each bot enforces single-flight.
 type ActiveRunStream struct {
-	mu             sync.RWMutex
-	BotID            string
-	RunID            string
-	UserMsgID        string
-	AssistantMsgID   string
-	LastEventID      string
-	SilentIfNoChange bool
-	streamedText     string
+	mu              sync.RWMutex
+	BotID           string
+	RunID           string
+	UserMsgID       string
+	AssistantMsgID  string
+	LastEventID     string
+	streamedText    string
 	toolStatus      string
 	statusText      string
 	hasServerStatus bool
@@ -387,6 +386,9 @@ type AppState struct {
 	cachedScheduleMeta        map[string]ScheduleV25Meta
 	cachedScheduledSends      map[string]ScheduledSendDTO
 	cachedRateLimitFails      map[string]RateLimitFailureInfo
+	scheduledSendInFlight     map[string]bool
+	memoryRestoreInFlight     map[string]bool
+	memoryRevertInFlight      map[string]bool
 	schedCacheGen             uint64
 	prefs                     LocalPrefs
 	clientInstanceID          string
@@ -454,11 +456,14 @@ type AppState struct {
 	MemoryConflict *ui.Signal[*MemoryConflictDraft]
 
 	// Schedules & Scheduled Sends (V2.3 / V2.5-A)
-	Schedules         *ui.Signal[protocol.ListSchedulesResponse]
-	ScheduleMeta      *ui.Signal[map[string]ScheduleV25Meta]
-	BotScheduledSends *ui.Signal[map[string]ScheduledSendDTO]
-	SchedulesLoading  *ui.Signal[bool]
-	SchedulesError    *ui.Signal[string]
+	Schedules            *ui.Signal[protocol.ListSchedulesResponse]
+	ScheduleMeta         *ui.Signal[map[string]ScheduleV25Meta]
+	BotScheduledSends    *ui.Signal[map[string]ScheduledSendDTO]
+	ScheduledSendBusyIDs *ui.Signal[map[string]bool]
+	MemoryRestoreBusyIDs *ui.Signal[map[string]bool]
+	MemoryRevertBusyIDs  *ui.Signal[map[string]bool]
+	SchedulesLoading     *ui.Signal[bool]
+	SchedulesError       *ui.Signal[string]
 
 	// Usage, Connections & Admin
 	ConnectionsOverview    *ui.Signal[*protocol.ConnectionsOverviewResponse]
@@ -556,6 +561,9 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		cachedScheduleMeta:        make(map[string]ScheduleV25Meta),
 		cachedScheduledSends:      make(map[string]ScheduledSendDTO),
 		cachedRateLimitFails:      make(map[string]RateLimitFailureInfo),
+		scheduledSendInFlight:     make(map[string]bool),
+		memoryRestoreInFlight:     make(map[string]bool),
+		memoryRevertInFlight:      make(map[string]bool),
 		clientInstanceID:          clientInstanceID,
 		cachedLocalTools:          defaultLocalTools.Clone(),
 		bgCtx:                     bgCtx,
@@ -606,6 +614,9 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		Schedules:             ui.NewSignalFunc(protocol.ListSchedulesResponse{}, nil),
 		ScheduleMeta:          ui.NewSignalFunc(map[string]ScheduleV25Meta{}, nil),
 		BotScheduledSends:     ui.NewSignalFunc(map[string]ScheduledSendDTO{}, nil),
+		ScheduledSendBusyIDs:  ui.NewSignalFunc(map[string]bool{}, nil),
+		MemoryRestoreBusyIDs:  ui.NewSignalFunc(map[string]bool{}, nil),
+		MemoryRevertBusyIDs:   ui.NewSignalFunc(map[string]bool{}, nil),
 		SchedulesLoading:      ui.NewSignal(false),
 		SchedulesError:        ui.NewSignal(""),
 		ConnectionsOverview:    ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
@@ -1687,18 +1698,21 @@ func (s *AppState) HydrateFromCache() bool {
 	bots, _ := s.Store.ListBots(user.ID)
 	sections, _ := s.Store.ListBotSections(user.ID)
 	models, _ := s.Store.ListModels()
-	globalMems, _ := s.Store.ListMemories(user.ID, protocol.MemoryScopeGlobal, "")
+	globalMems, globalMeta, _ := s.Store.ListMemoriesWithMeta(user.ID, protocol.MemoryScopeGlobal, "")
 	cachedConns, _ := s.Store.LoadConnectionsOverview(user.ID)
 	cachedScheds, cachedSchedMeta, _ := s.Store.ListSchedulesWithMeta(user.ID)
 	cachedSchedSends, _ := s.Store.ListScheduledSends(user.ID)
 
 	var selectedID string
 	var msgs []protocol.MessageDTO
+	var botMems []protocol.MemoryDTO
+	var botMeta map[string]MemoryV25Meta
 	var draft LocalDraft
 	var cachedBotConns []protocol.BotConnectorItemDTO
 	if len(bots) > 0 {
 		selectedID = pickInitialSelectedBotID(bots)
 		msgs, _ = s.Store.ListMessages(user.ID, selectedID, 100)
+		botMems, botMeta, _ = s.Store.ListMemoriesWithMeta(user.ID, protocol.MemoryScopeBot, selectedID)
 		draft, _ = s.Store.LoadDraft(user.ID, selectedID)
 		cachedBotConns, _ = s.Store.LoadBotConnectors(user.ID, selectedID)
 	}
@@ -1755,6 +1769,11 @@ func (s *AppState) HydrateFromCache() bool {
 		s.BotSections.Set(sections)
 		s.Bots.Set(bots)
 		s.GlobalMemory.Memories.Set(globalMems)
+		s.GlobalMemory.MemoryMeta.Set(globalMeta)
+		if selectedID != "" {
+			s.BotMemory.Memories.Set(botMems)
+			s.BotMemory.MemoryMeta.Set(botMeta)
+		}
 		s.Schedules.Set(cloneSchedulesResponse(cachedScheds))
 		s.ScheduleMeta.Set(CloneScheduleMetaMap(cachedSchedMeta))
 		s.BotScheduledSends.Set(CloneScheduledSendMap(cachedSchedSends))
@@ -1787,6 +1806,8 @@ func (s *AppState) HydrateFromCache() bool {
 			bs.ComposerText.Set(draft.Content)
 			bs.DraftAttachments.Set(restoredDrafts)
 			bs.Connectors.Set(append([]protocol.BotConnectorItemDTO(nil), cachedBotConns...))
+			bs.Memory.Memories.Set(botMems)
+			bs.Memory.MemoryMeta.Set(botMeta)
 		})
 	}
 	s.hydrateUserAvatarFromStore(*user)
@@ -1828,6 +1849,12 @@ func (s *AppState) isCurrentAuthGen(expectedGen uint64) bool {
 	ok := s.authGen == expectedGen
 	s.mu.RUnlock()
 	return ok
+}
+
+// SessionContext returns the current auth-session-scoped context, which is canceled immediately
+// on Logout, account switch, or Shutdown.
+func (s *AppState) SessionContext() context.Context {
+	return s.sessionContext()
 }
 
 func (s *AppState) sessionContext() context.Context {
@@ -2066,7 +2093,15 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 		s.mu.Lock()
 		s.clearAttachmentCachesLocked()
 		s.clearConnectionsCacheLocked()
+		s.clearSchedulesCacheLocked()
+		s.cachedRateLimitFails = make(map[string]RateLimitFailureInfo)
+		s.scheduledSendInFlight = make(map[string]bool)
+		s.memoryRestoreInFlight = make(map[string]bool)
+		s.memoryRevertInFlight = make(map[string]bool)
 		s.questionInFlight = make(map[string]bool)
+		if s.ledger != nil {
+			s.ledger.ResetAll()
+		}
 		s.mu.Unlock()
 		s.removeAttachmentDiskCache(prevUID, "")
 		s.bumpAttachmentThumbVersion()
@@ -2078,6 +2113,13 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 			s.ApprovalBusyIDs.Set(map[string]bool{})
 			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
 			s.QuestionBusyIDs.Set(map[string]bool{})
+			s.ScheduledSendBusyIDs.Set(map[string]bool{})
+			s.MemoryRestoreBusyIDs.Set(map[string]bool{})
+			s.MemoryRevertBusyIDs.Set(map[string]bool{})
+			s.Schedules.Set(protocol.ListSchedulesResponse{})
+			s.ScheduleMeta.Set(map[string]ScheduleV25Meta{})
+			s.BotScheduledSends.Set(map[string]ScheduledSendDTO{})
+			s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
 			s.AdminOAuthApps.Set(nil)
 			s.AdminMCPServers.Set(nil)
 			s.AdminPersonalMCPPolicy.Set(nil)
@@ -2287,6 +2329,9 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.cachedMessagesBotID = ""
 	s.cachedMessages = nil
 	s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
+	if s.ledger != nil {
+		s.ledger.ResetAll()
+	}
 	s.cachedConflict = nil
 	s.botUpdateSeq = make(map[string]uint64)
 	s.botLoadSeq = make(map[string]uint64)
@@ -2298,6 +2343,9 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.clearConnectionsCacheLocked()
 	s.clearSchedulesCacheLocked()
 	s.cachedRateLimitFails = make(map[string]RateLimitFailureInfo)
+	s.scheduledSendInFlight = make(map[string]bool)
+	s.memoryRestoreInFlight = make(map[string]bool)
+	s.memoryRevertInFlight = make(map[string]bool)
 	s.questionInFlight = make(map[string]bool)
 	s.cachedLocalTools = DefaultLocalToolsConfig()
 	avatarResetSeq := s.clearAvatarCacheLocked()
@@ -2373,6 +2421,9 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.Schedules.Set(protocol.ListSchedulesResponse{})
 		s.ScheduleMeta.Set(map[string]ScheduleV25Meta{})
 		s.BotScheduledSends.Set(map[string]ScheduledSendDTO{})
+		s.ScheduledSendBusyIDs.Set(map[string]bool{})
+		s.MemoryRestoreBusyIDs.Set(map[string]bool{})
+		s.MemoryRevertBusyIDs.Set(map[string]bool{})
 		s.SchedulesLoading.Set(false)
 		s.SchedulesError.Set("")
 		s.ConnectionsOverview.Set(nil)
@@ -2668,15 +2719,17 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 
 	if s.isOffline() {
 		if uid != "" && s.Store != nil {
-			botMems, _ := s.Store.ListMemories(uid, protocol.MemoryScopeBot, botID)
+			botMems, botMeta, _ := s.Store.ListMemoriesWithMeta(uid, protocol.MemoryScopeBot, botID)
 			cachedBotConns, _ := s.Store.LoadBotConnectors(uid, botID)
 			s.dispatch(func() {
 				if bs != nil {
 					bs.Memory.Memories.Set(botMems)
+					bs.Memory.MemoryMeta.Set(botMeta)
 					bs.Connectors.Set(cachedBotConns)
 				}
 				if s.SelectedBotID.Peek() == botID {
 					s.BotMemory.Memories.Set(botMems)
+					s.BotMemory.MemoryMeta.Set(botMeta)
 				}
 			})
 		}
@@ -4054,11 +4107,18 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 			Message:    "当前 Bot 正在生成回复，请等待完成或先停止。",
 		}
 	}
+	authGen := s.currentAuthGen()
+	prevRL, hadRL := s.RateLimitFailureFor(userMsg.ID)
 	s.setRetryable(userMsg.ID, false)
 	s.clearRateLimitFailure(userMsg.ID)
 	resp, err := s.Client.RetryMessage(ctx, botID, userMsg.ID)
 	if err != nil {
-		s.setRetryable(userMsg.ID, true)
+		if s.isCurrentAuthGen(authGen) {
+			s.setRetryable(userMsg.ID, true)
+			if hadRL {
+				s.setRateLimitFailure(prevRL)
+			}
+		}
 		return protocol.SendMessageResponse{}, err
 	}
 
@@ -4496,11 +4556,6 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 							s.ledger.ApplyStreamDelta(run.BotID, asstID, cleanFull)
 						}
 					}
-					// Hold back short sentinel prefixes on silent-capable runs so tokens like
-					// (no output) / HEARTBEAT_OK / （无输出） never flicker before completion.
-					if run.SilentIfNoChange && !run.HasVisibleBody() && CouldBecomeNoOutputSentinel(cleanFull) {
-						return
-					}
 					deltaVisible := HasVisibleBodyText(d.Text)
 					prevVisible := run.HasVisibleBody()
 					nowVisible := prevVisible || HasVisibleBodyText(cleanFull)
@@ -4608,14 +4663,6 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				run.SetHasServerStatus(false)
 				var p protocol.SSEDonePayload
 				if json.Unmarshal(ev.RawData, &p) == nil && p.Message.ID != "" {
-					if run.SilentIfNoChange && IsWholeNoOutputSentinel(p.Message.Content) {
-						uID, aID := run.GetMessageIDs()
-						if aID == "" {
-							aID = p.Message.ID
-						}
-						s.handleEmptyCanceled(run.BotID, uID, aID)
-						return
-					}
 					p.Message.Content = StripHiddenProtocolTags(p.Message.Content)
 					s.finalizeAssistantMessage(run.BotID, p.Message)
 				}
@@ -4995,13 +5042,13 @@ func (s *AppState) LoadMemoryScope(ctx context.Context, scope protocol.MemorySco
 	bl, _ := s.Client.ListMemoryBlocklist(ctx, scope, botID)
 
 	uid := s.currentUserID()
-	if uid != "" && s.Store != nil {
-		_ = s.Store.ReplaceMemories(uid, scope, bID, resp.Memories)
-		_ = s.Store.ReplaceBlocklist(uid, scope, bID, bl)
-	}
 	metaCopy := make(map[string]MemoryV25Meta, len(meta))
 	for k, v := range meta {
 		metaCopy[k] = CloneMemoryV25Meta(v)
+	}
+	if uid != "" && s.Store != nil {
+		_ = s.Store.ReplaceMemoriesWithMeta(uid, scope, bID, resp.Memories, metaCopy)
+		_ = s.Store.ReplaceBlocklist(uid, scope, bID, bl)
 	}
 	s.dispatch(func() {
 		for _, panel := range s.resolveMemoryPanelsOnUI(scope, bID, bs) {
@@ -5212,6 +5259,104 @@ func (s *AppState) DeleteMemory(ctx context.Context, mem protocol.MemoryDTO) err
 	return nil
 }
 
+func (s *AppState) claimMemoryRestoreInFlight(memID string) (string, uint64, bool) {
+	id := strings.TrimSpace(memID)
+	if id == "" {
+		return "", 0, false
+	}
+	s.mu.Lock()
+	uid := s.cachedUserID
+	gen := s.authGen
+	if s.memoryRestoreInFlight == nil {
+		s.memoryRestoreInFlight = make(map[string]bool)
+	}
+	if s.memoryRestoreInFlight[id] {
+		s.mu.Unlock()
+		return "", 0, false
+	}
+	s.memoryRestoreInFlight[id] = true
+	busyCopy := copyBoolMap(s.memoryRestoreInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(gen) || (uid != "" && s.currentUserID() != uid) {
+			return
+		}
+		if s.MemoryRestoreBusyIDs != nil {
+			s.MemoryRestoreBusyIDs.Set(busyCopy)
+		}
+	})
+	return uid, gen, true
+}
+
+func (s *AppState) releaseMemoryRestoreInFlight(uid string, gen uint64, memID string) {
+	id := strings.TrimSpace(memID)
+	s.mu.Lock()
+	if s.authGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.memoryRestoreInFlight, id)
+	busyCopy := copyBoolMap(s.memoryRestoreInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(gen) || (uid != "" && s.currentUserID() != uid) {
+			return
+		}
+		if s.MemoryRestoreBusyIDs != nil {
+			s.MemoryRestoreBusyIDs.Set(busyCopy)
+		}
+	})
+}
+
+func (s *AppState) claimMemoryRevertInFlight(revisionID string) (string, uint64, bool) {
+	id := strings.TrimSpace(revisionID)
+	if id == "" {
+		return "", 0, false
+	}
+	s.mu.Lock()
+	uid := s.cachedUserID
+	gen := s.authGen
+	if s.memoryRevertInFlight == nil {
+		s.memoryRevertInFlight = make(map[string]bool)
+	}
+	if s.memoryRevertInFlight[id] {
+		s.mu.Unlock()
+		return "", 0, false
+	}
+	s.memoryRevertInFlight[id] = true
+	busyCopy := copyBoolMap(s.memoryRevertInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(gen) || (uid != "" && s.currentUserID() != uid) {
+			return
+		}
+		if s.MemoryRevertBusyIDs != nil {
+			s.MemoryRevertBusyIDs.Set(busyCopy)
+		}
+	})
+	return uid, gen, true
+}
+
+func (s *AppState) releaseMemoryRevertInFlight(uid string, gen uint64, revisionID string) {
+	id := strings.TrimSpace(revisionID)
+	s.mu.Lock()
+	if s.authGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.memoryRevertInFlight, id)
+	busyCopy := copyBoolMap(s.memoryRevertInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(gen) || (uid != "" && s.currentUserID() != uid) {
+			return
+		}
+		if s.MemoryRevertBusyIDs != nil {
+			s.MemoryRevertBusyIDs.Set(busyCopy)
+		}
+	})
+}
+
 // RestoreMemory promotes an archived cold memory back to active hot memory.
 func (s *AppState) RestoreMemory(ctx context.Context, mem protocol.MemoryDTO) (protocol.MemoryDTO, error) {
 	if s.isOffline() {
@@ -5219,15 +5364,27 @@ func (s *AppState) RestoreMemory(ctx context.Context, mem protocol.MemoryDTO) (p
 		s.toast("无法恢复记忆", err.Error(), "warning")
 		return protocol.MemoryDTO{}, err
 	}
+	uid, authGen, ok := s.claimMemoryRestoreInFlight(mem.ID)
+	if !ok {
+		return protocol.MemoryDTO{}, nil
+	}
+	defer s.releaseMemoryRestoreInFlight(uid, authGen, mem.ID)
+
 	bID, bs := s.botStateForMemoryScope(mem.Scope, mem.BotID)
 	hot := protocol.MemoryTierHot
 	updated, err := s.Client.UpdateMemory(ctx, mem.ID, protocol.UpdateMemoryRequest{
 		Tier:    &hot,
 		Version: mem.Version,
 	})
+	if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
+		return protocol.MemoryDTO{}, nil
+	}
 	if err != nil {
 		msg := friendlyMemoryError(err)
 		s.dispatch(func() {
+			if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
+				return
+			}
 			for _, panel := range s.resolveMemoryPanelsOnUI(mem.Scope, bID, bs) {
 				panel.Error.Set(msg)
 			}
@@ -5236,14 +5393,33 @@ func (s *AppState) RestoreMemory(ctx context.Context, mem protocol.MemoryDTO) (p
 		return protocol.MemoryDTO{}, err
 	}
 	_ = s.LoadMemoryScope(ctx, mem.Scope, mem.BotID)
-	s.toast("记忆已恢复", updated.Content, "info")
+	if s.isCurrentAuthGen(authGen) && (uid == "" || s.currentUserID() == uid) {
+		s.toast("记忆已恢复", updated.Content, "info")
+	}
 	return updated, nil
 }
 
 func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope protocol.MemoryScope, botID *string) error {
+	if s.isOffline() {
+		err := errors.New("当前处于离线只读模式，暂无法撤销记忆变更")
+		s.toast("撤销失败", err.Error(), "warning")
+		return err
+	}
+	uid, authGen, ok := s.claimMemoryRevertInFlight(revisionID)
+	if !ok {
+		return nil
+	}
+	defer s.releaseMemoryRevertInFlight(uid, authGen, revisionID)
+
 	if _, err := s.Client.RevertMemoryRevision(ctx, revisionID); err != nil {
+		if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
+			return nil
+		}
 		s.toast("撤销失败", err.Error(), "error")
 		return err
+	}
+	if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
+		return nil
 	}
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
 	if botID != nil && *botID != "" {
@@ -5252,7 +5428,9 @@ func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope 
 		b := curBot
 		_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeBot, &b)
 	}
-	s.toast("已撤销记忆变更", "已恢复到变更前状态", "info")
+	if s.isCurrentAuthGen(authGen) && (uid == "" || s.currentUserID() == uid) {
+		s.toast("已撤销记忆变更", "已恢复到变更前状态", "info")
+	}
 	return nil
 }
 

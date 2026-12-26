@@ -46,6 +46,7 @@ type StatusTagParser struct {
 	suppressedNoOutput  bool
 	notifOverflow       bool
 	notificationSummary string
+	silentClosingRunes  []rune
 	pendingUTF8         []byte
 	tagBuf              strings.Builder
 	statusBuf           strings.Builder
@@ -227,8 +228,8 @@ func (p *StatusTagParser) consumeRune(r rune, out *strings.Builder) {
 		out.WriteRune(r)
 
 	case statusStateNoOutputHold:
-		if r == '<' {
-			// Release buffered prefix and start tag match on '<'.
+		if r == '<' && normalizeNoOutputPrefix(p.noOutputBuf.String()) != "" {
+			// Release buffered non-wrapper prefix and start tag match on '<'.
 			buffered := p.noOutputBuf.String()
 			p.noOutputBuf.Reset()
 			if buffered != "" {
@@ -242,6 +243,15 @@ func (p *StatusTagParser) consumeRune(r rune, out *strings.Builder) {
 		}
 		p.noOutputBuf.WriteRune(r)
 		cur := p.noOutputBuf.String()
+		if r == '>' {
+			if closing, ok := extractSilentNoOutputTagPrefix(cur); ok {
+				p.noOutputBuf.Reset()
+				p.suppressedNoOutput = true
+				p.silentClosingRunes = closing
+				p.state = statusStateSilentMatched
+				return
+			}
+		}
 		if CouldBecomeNoOutputSentinel(cur) {
 			return
 		}
@@ -251,8 +261,27 @@ func (p *StatusTagParser) consumeRune(r rune, out *strings.Builder) {
 		out.WriteString(cur)
 
 	case statusStateSilentMatched:
-		// Once <fairy_no_output/> has matched before any visible body, ignore trailing whitespace/control chars.
-		return
+		// Ignore trailing whitespace and closing wrappers matching the leading wrapper prefix.
+		if unicode.IsSpace(r) {
+			return
+		}
+		if len(p.silentClosingRunes) > 0 && r == p.silentClosingRunes[0] {
+			p.silentClosingRunes = p.silentClosingRunes[1:]
+			return
+		}
+		// Any other visible character means real alert body follows <fairy_no_output/>:
+		// immediately revoke suppression and stream body (never swallow real alerts).
+		p.suppressedNoOutput = false
+		p.silentClosingRunes = nil
+		if r == '<' {
+			p.tagBuf.Reset()
+			p.tagBuf.WriteRune('<')
+			p.state = statusStateTagOpen
+			return
+		}
+		p.hasVisibleBody = true
+		p.state = statusStateBodyStreaming
+		out.WriteRune(r)
 
 	case statusStateBodyStreaming:
 		if r == '<' {
@@ -279,15 +308,17 @@ func (p *StatusTagParser) consumeRune(r rune, out *strings.Builder) {
 			p.state = statusStateNotifBody
 			return
 		}
-		if p.silentIfNoChange && !p.hasVisibleBody && (cur == noOutputOpenTag || cur == noOutputOpenTagSpaced) {
+		lowerCur := strings.ToLower(cur)
+		if p.silentIfNoChange && !p.hasVisibleBody && (lowerCur == noOutputOpenTag || lowerCur == noOutputOpenTagSpaced) {
 			p.tagBuf.Reset()
 			p.suppressedNoOutput = true
+			p.silentClosingRunes = nil
 			p.state = statusStateSilentMatched
 			return
 		}
 		if strings.HasPrefix(statusOpenTag, cur) ||
 			strings.HasPrefix(notifOpenTag, cur) ||
-			(p.silentIfNoChange && !p.hasVisibleBody && (strings.HasPrefix(noOutputOpenTag, cur) || strings.HasPrefix(noOutputOpenTagSpaced, cur))) {
+			(p.silentIfNoChange && !p.hasVisibleBody && (strings.HasPrefix(noOutputOpenTag, lowerCur) || strings.HasPrefix(noOutputOpenTagSpaced, lowerCur))) {
 			// Still a valid prefix of a Fairy protocol tag; keep holding.
 			return
 		}

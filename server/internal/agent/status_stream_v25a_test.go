@@ -1,8 +1,14 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/store"
 )
 
 func feedOneByteAtATime(p *StatusTagParser, s string) {
@@ -126,5 +132,103 @@ func TestSanitizeNotificationSummary(t *testing.T) {
 	}
 	if len([]rune(got)) > MaxNotifSummaryRunes {
 		t.Fatalf("expected <= %d runes, got %d (%q)", MaxNotifSummaryRunes, len([]rune(got)), got)
+	}
+}
+
+func TestStatusTagParserV25A_WrappedNoOutputTag(t *testing.T) {
+	// B-P1-1: Wrapped <fairy_no_output/> forms must be suppressed without anti-flash body leakage.
+	cases := []string{
+		"`<fairy_no_output/>`",
+		"\"<fairy_no_output/>\"",
+		"**<fairy_no_output/>**",
+		"'<fairy_no_output/>'",
+		"  `<fairy_no_output/>`  \n",
+		"<fairy_status>正在巡检</fairy_status>\n`<fairy_no_output/>`",
+	}
+	for _, tc := range cases {
+		var body strings.Builder
+		p := NewStatusTagParser(false, func(d string) { body.WriteString(d) }, nil)
+		p.SetSilentIfNoChange(true)
+		feedOneByteAtATime(p, tc)
+		if !p.SuppressedNoOutput() {
+			t.Fatalf("case %q: expected SuppressedNoOutput=true", tc)
+		}
+		if body.Len() != 0 {
+			t.Fatalf("case %q: expected 0 emitted body bytes, got %q", tc, body.String())
+		}
+	}
+}
+
+func TestStatusTagParserV25A_TrailingAlertRevokesSilent(t *testing.T) {
+	// B-P1-2: Trailing real alert content after <fairy_no_output/> MUST revoke silent suppression and emit the alert!
+	cases := []struct {
+		raw      string
+		wantSub  string
+	}{
+		{"<fairy_no_output/> 实际上主库连接池已耗尽", "主库连接池已耗尽"},
+		{"\"<fairy_no_output/>\" 警告：磁盘满", "警告：磁盘满"},
+		{"`<fairy_no_output/>`\n发现 2 个高危异常", "发现 2 个高危异常"},
+	}
+	for _, tc := range cases {
+		var body strings.Builder
+		p := NewStatusTagParser(false, func(d string) { body.WriteString(d) }, nil)
+		p.SetSilentIfNoChange(true)
+		feedOneByteAtATime(p, tc.raw)
+		if p.SuppressedNoOutput() {
+			t.Fatalf("case %q: expected SuppressedNoOutput=false when trailing alert exists", tc.raw)
+		}
+		if !strings.Contains(body.String(), tc.wantSub) {
+			t.Fatalf("case %q: expected trailing alert %q in body, got %q", tc.raw, tc.wantSub, body.String())
+		}
+		if strings.Contains(body.String(), "fairy_no_output") {
+			t.Fatalf("case %q: tag leaked into body: %q", tc.raw, body.String())
+		}
+	}
+}
+
+func TestTurnExecutor_SilentModeEmptyResponseNotSuppressed(t *testing.T) {
+	// B-P1-3: An empty/truncated LLM turn without an explicit no-output sentinel must NOT be marked SuppressedNoOutput.
+	fakeLLM := llm.NewFakeProvider(llm.FakeStreamStep{
+		Chunks: []string{""},
+		Usage:  llm.TokenUsage{InputTokens: 50, OutputTokens: 0},
+	})
+	exec := NewTurnExecutor(fakeLLM, NewToolRegistry(), nil)
+	res, err := exec.Execute(context.Background(), TurnRequest{
+		ExecCtx: ExecutionContext{
+			UserID:           "u-empty-silent",
+			BotID:            "b-empty-silent",
+			Model:            store.Model{ID: "m1", ProviderModelID: "fake-model"},
+			SilentIfNoChange: true,
+		},
+		Messages: []llm.ChatMessage{{Role: llm.RoleUser, Content: "巡检"}},
+		MaxSteps: 2,
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.SuppressedNoOutput {
+		t.Fatalf("expected SuppressedNoOutput=false for empty response without explicit no-output sentinel")
+	}
+}
+
+func TestBuildSSEErrorPayload_RateLimitTextExtractsRetryAfter(t *testing.T) {
+	// B-P2-7: Plain rate-limit error text (not *llm.RateLimitError) must still extract retry_after_at.
+	payload := buildSSEErrorPayload(errors.New("429 Too Many Requests: please try again in 90s"))
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	var decoded struct {
+		RateLimited  bool   `json:"rate_limited"`
+		RetryAfterAt string `json:"retry_after_at"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if !decoded.RateLimited {
+		t.Fatalf("expected rate_limited=true, got %s", string(raw))
+	}
+	if decoded.RetryAfterAt == "" {
+		t.Fatalf("expected non-empty retry_after_at extracted from text, got %s", string(raw))
 	}
 }

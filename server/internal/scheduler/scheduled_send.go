@@ -19,17 +19,24 @@ import (
 )
 
 const (
-	DefaultScheduledSendInterval = 5 * time.Second
-	HoldingScheduledSendInterval = 3 * time.Second
-	MaxScheduledSendContentRunes = 4000
-	MaxScheduledSendAhead        = 30 * 24 * time.Hour
-	MaxScheduledSendHoldDuration = 2 * time.Hour
-	scheduledSendBatchSize       = 20
+	DefaultScheduledSendInterval  = 5 * time.Second
+	HoldingScheduledSendInterval  = 3 * time.Second
+	MaxScheduledSendContentRunes  = 4000
+	MaxScheduledSendAhead         = 30 * 24 * time.Hour
+	MaxScheduledSendHoldDuration  = 2 * time.Hour
+	StaleDispatchingSendTimeout   = 2 * time.Minute
+	scheduledSendBatchSize        = 20
 )
 
-// ScheduledSendSender dispatches a due one-shot scheduled message through the standard chat send pipeline.
+// ScheduledSendSender dispatches a due one-shot scheduled message through the chat send pipeline.
 type ScheduledSendSender interface {
 	SendMessage(ctx context.Context, userID, botID string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error)
+}
+
+// UnattendedScheduledSendSender is implemented by chat.Service to enforce unattended security
+// boundaries (write-tool depth approval, no verbal approval, no schedule mutation, 2h approval TTL).
+type UnattendedScheduledSendSender interface {
+	SendScheduledMessage(ctx context.Context, userID, botID string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error)
 }
 
 // UpsertScheduledSendRequest is the wire request body for PUT /v1/bots/{id}/scheduled-send.
@@ -213,6 +220,10 @@ func (s *Service) ProcessDueScheduledSends(ctx context.Context) (processed int, 
 		return 0, false, nil
 	}
 	now := s.now()
+	// Reclaim any rows left in 'dispatching' across process restarts before scanning due rows.
+	if _, rErr := s.store.ReclaimStaleDispatchingScheduledSends(ctx, now.Add(-StaleDispatchingSendTimeout), now, MaxScheduledSendHoldDuration); rErr != nil {
+		slog.Warn("reclaim stale dispatching scheduled sends failed", "error", rErr)
+	}
 	due, err := s.store.ListDueScheduledSends(ctx, now, scheduledSendBatchSize)
 	if err != nil {
 		return 0, false, err
@@ -241,7 +252,7 @@ func (s *Service) ProcessDueScheduledSends(ctx context.Context) (processed int, 
 			continue
 		}
 
-		claimedRow, claimed, cErr := s.store.ClaimAndMarkScheduledSendSent(ctx, ss.ID, now)
+		claimedRow, claimed, cErr := s.store.ClaimScheduledSendForDispatch(ctx, ss.ID, now)
 		if cErr != nil {
 			slog.Warn("scheduled_send claim failed", "id", ss.ID, "error", cErr)
 			continue
@@ -250,34 +261,32 @@ func (s *Service) ProcessDueScheduledSends(ctx context.Context) (processed int, 
 			continue
 		}
 
-		resp, sendErr := sender.SendMessage(ctx, ss.UserID, ss.BotID, protocol.SendMessageRequest{
+		sendReq := protocol.SendMessageRequest{
 			ClientMsgID: ss.ID,
 			Content:     ss.Content,
-		})
+		}
+		var (
+			resp    protocol.SendMessageResponse
+			sendErr error
+		)
+		if unattendedSender, ok := sender.(UnattendedScheduledSendSender); ok {
+			resp, sendErr = unattendedSender.SendScheduledMessage(ctx, ss.UserID, ss.BotID, sendReq)
+		} else {
+			resp, sendErr = sender.SendMessage(ctx, ss.UserID, ss.BotID, sendReq)
+		}
 		if sendErr != nil {
 			if isBotBusyError(sendErr) && now.Sub(ss.SendAt) < MaxScheduledSendHoldDuration {
-				// Narrow race with live user message right after pre-check: re-hold unless user scheduled a newer one.
-				existing, _ := s.store.GetActiveScheduledSend(ctx, ss.UserID, ss.BotID)
-				if existing == nil {
-					recreated, uErr := s.store.UpsertScheduledSend(ctx, store.BotScheduledSend{
-						ID:        uuid.NewString(),
-						UserID:    ss.UserID,
-						BotID:     ss.BotID,
-						Content:   ss.Content,
-						SendAt:    ss.SendAt,
-						Status:    store.ScheduledSendStatusPending,
-						Source:    ss.Source,
-						CreatedAt: ss.CreatedAt,
-						UpdatedAt: now,
-					})
-					if uErr == nil {
-						if held, hErr := s.store.MarkScheduledSendHolding(ctx, recreated.ID, now.Add(HoldingScheduledSendInterval), ss.Attempts+1, "bot_busy", now); hErr == nil {
-							dto := held.ToDTO()
-							s.publishScheduledSendUpdated(ctx, ss.UserID, ss.BotID, &dto, 0)
-							hasHolding = true
-							continue
-						}
+				// Atomically return this exact dispatching row to 'holding' unless the user
+				// concurrently created a newer scheduled send (in which case this stale row
+				// is cleanly canceled without touching the newer one or leaving a ghost row).
+				held, reheld, rErr := s.store.ReholdDispatchingScheduledSend(ctx, claimedRow.ID, now.Add(HoldingScheduledSendInterval), ss.Attempts+1, "bot_busy", s.now())
+				if rErr == nil {
+					if reheld {
+						dto := held.ToDTO()
+						s.publishScheduledSendUpdated(ctx, ss.UserID, ss.BotID, &dto, 0)
+						hasHolding = true
 					}
+					continue
 				}
 			}
 			s.failScheduledSend(ctx, claimedRow, sendErr.Error(), s.now())
@@ -285,8 +294,8 @@ func (s *Service) ProcessDueScheduledSends(ctx context.Context) (processed int, 
 		}
 
 		processed++
-		if resp.UserMessage.ID != "" {
-			_ = s.store.SetScheduledSendMessageID(ctx, ss.ID, resp.UserMessage.ID, s.now())
+		if _, mErr := s.store.MarkScheduledSendSent(ctx, claimedRow.ID, resp.UserMessage.ID, s.now()); mErr != nil {
+			slog.Warn("scheduled_send mark sent failed", "id", claimedRow.ID, "error", mErr)
 		}
 		raw, _ := json.Marshal(store.ScheduledSendUpdatedEventData{
 			BotID:         ss.BotID,
@@ -300,6 +309,11 @@ func (s *Service) ProcessDueScheduledSends(ctx context.Context) (processed int, 
 			Payload:    raw,
 		})
 		s.publishScheduledSendUpdated(ctx, ss.UserID, ss.BotID, nil, seq)
+	}
+	if !hasHolding {
+		if activeHolding, hErr := s.store.HasActiveHoldingScheduledSends(ctx); hErr == nil && activeHolding {
+			hasHolding = true
+		}
 	}
 	return processed, hasHolding, nil
 }

@@ -281,19 +281,15 @@ func FormatArchivedReasonLabel(reason string) string {
 	case "budget_evict", "budget_evicted", "capacity", "overflow":
 		return "容量自动移出"
 	default:
-		// Never surface raw ASCII snake_case internal codes.
+		// Never surface raw ASCII internal reason codes (single-word or snake_case).
 		hasNonASCII := false
-		hasUnderscore := false
 		for _, r := range reason {
 			if r > 0x7f {
 				hasNonASCII = true
 				break
 			}
-			if r == '_' {
-				hasUnderscore = true
-			}
 		}
-		if !hasNonASCII && hasUnderscore {
+		if !hasNonASCII {
 			return "已自动整理"
 		}
 		return strings.TrimSpace(reason)

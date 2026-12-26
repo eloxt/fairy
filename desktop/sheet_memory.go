@@ -203,6 +203,10 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	revErr := ui.NewSignal("")
 
 	editOpen := ui.NewSignal(false)
+	sh.BindBlockingModal(createOpen)
+	sh.BindBlockingModal(editOpen)
+	sh.BindBlockingModal(revisionsOpen)
+	sh.BindBlockingModal(blocklistOpen)
 	editingMem := ui.NewSignalFunc[*protocol.MemoryDTO](nil, nil)
 	editContent := ui.NewSignal("")
 	editPinned := ui.NewSignal(false)
@@ -421,14 +425,26 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				ui.Animate(&ui.Transition{Opacity: true, Animation: animHover150}),
 			).Children(func() {
 				if older {
-					textLinkBtn("恢复", s.Palette.Accent, func() {
-						if sh.App.OfflineMode.Peek() {
-							panel.Error.Set("当前处于离线只读模式，暂无法恢复记忆")
-							return
+					ui.Dynamic(func() {
+						offline := sh.App.OfflineMode.Get()
+						restoring := sh.App.MemoryRestoreBusyIDs.Get()[mem.ID]
+						lbl := "恢复"
+						if restoring {
+							lbl = "恢复中…"
 						}
-						go func() {
-							_, _ = sh.App.RestoreMemory(context.Background(), mem)
-						}()
+						btn := textLinkBtn(lbl, s.Palette.Accent, func() {
+							if sh.App.OfflineMode.Peek() {
+								panel.Error.Set("当前处于离线只读模式，暂无法恢复记忆")
+								return
+							}
+							if sh.App.MemoryRestoreBusyIDs.Peek()[mem.ID] {
+								return
+							}
+							go func() {
+								_, _ = sh.App.RestoreMemory(sh.App.SessionContext(), mem)
+							}()
+						})
+						btn.Disabled(offline || restoring)
 					})
 				} else {
 					pinTxt := "置顶"
@@ -443,7 +459,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 							return
 						}
 						go func() {
-							_, _ = sh.App.UpdateMemoryFromWindow(context.Background(), sourceWindowID, mem, mem.Content, nextPin, mem.ExpiresAt, false)
+							_, _ = sh.App.UpdateMemoryFromWindow(sh.App.SessionContext(), sourceWindowID, mem, mem.Content, nextPin, mem.ExpiresAt, false)
 						}()
 					})
 				}
@@ -459,7 +475,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						panel.Error.Set("当前处于离线只读模式，暂无法删除记忆")
 						return
 					}
-					go func() { _ = sh.App.DeleteMemory(context.Background(), mem) }()
+					go func() { _ = sh.App.DeleteMemory(sh.App.SessionContext(), mem) }()
 				})
 			})
 		})
@@ -941,6 +957,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			ui.Dynamic(func() {
 				revs := panel.Revisions.Get()
 				busyID := revBusyID.Get()
+				appRevertBusy := sh.App.MemoryRevertBusyIDs.Get()
 				offline := sh.App.OfflineMode.Get()
 				if len(revs) == 0 {
 					ui.Text("暂无变更记录").Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(12, 0))
@@ -980,12 +997,14 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 								}
 							})
 							if rev.RevertedByRevisionID == nil && rev.Action != protocol.MemoryActionRevert {
+								isRevBusy := busyID == rev.ID || appRevertBusy[rev.ID]
+								anyRevBusy := busyID != "" || len(appRevertBusy) > 0
 								lbl := "撤销"
-								if busyID == rev.ID {
+								if isRevBusy {
 									lbl = "撤销中…"
 								}
 								btn := ghostActionBtn(sh, lbl, func() {
-									if revBusyID.Peek() != "" {
+									if revBusyID.Peek() != "" || len(sh.App.MemoryRevertBusyIDs.Peek()) > 0 {
 										return
 									}
 									if sh.App.OfflineMode.Peek() {
@@ -995,7 +1014,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 									revErr.Set("")
 									revBusyID.Set(rev.ID)
 									go func(rID string) {
-										err := sh.App.RevertRevision(context.Background(), rID, scope, botID)
+										err := sh.App.RevertRevision(sh.App.SessionContext(), rID, scope, botID)
 										sh.App.RunOnUI(func() {
 											if revBusyID.Peek() == rID {
 												revBusyID.Set("")
@@ -1006,7 +1025,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 										})
 									}(rev.ID)
 								})
-								btn.Disabled(offline || busyID != "")
+								btn.Disabled(offline || anyRevBusy)
 							}
 						})
 					}

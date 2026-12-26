@@ -49,6 +49,9 @@ func isPastDailyTime(now time.Time, tz, dailyTime string) (bool, string) {
 }
 
 func (s *PostgresStore) UpdateUserTimezone(ctx context.Context, userID, tz string) error {
+	if _, err := uuid.Parse(strings.TrimSpace(userID)); err != nil {
+		return ErrNotFound
+	}
 	tz = strings.TrimSpace(tz)
 	if tz == "" {
 		return nil
@@ -58,14 +61,17 @@ func (s *PostgresStore) UpdateUserTimezone(ctx context.Context, userID, tz strin
 	}
 	tag, err := s.db.Exec(ctx, `
 		UPDATE users
-		SET timezone = $2, updated_at = now()
-		WHERE id = $1::uuid AND timezone <> $2`,
+		SET timezone = $2,
+		    updated_at = CASE WHEN timezone <> $2 THEN now() ELSE updated_at END
+		WHERE id = $1::uuid`,
 		userID, tz,
 	)
 	if err != nil {
 		return err
 	}
-	_ = tag
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
 	return nil
 }
 
@@ -149,12 +155,13 @@ func (s *PostgresStore) TryStartMemorySleepRun(ctx context.Context, run MemorySl
 			id, user_id, run_date, timezone, trigger, status, started_at, heartbeat_at
 		)
 		VALUES ($1::uuid, $2::uuid, $3::date, $4, $5, 'running', $6, $7)
+		ON CONFLICT (user_id) WHERE status = 'running' DO NOTHING
 		RETURNING `+memorySleepRunSelectCols,
 		run.ID, run.UserID, run.RunDate, run.Timezone, string(run.Trigger), now, run.HeartbeatAt.UTC(),
 	)
 	created, err := scanMemorySleepRun(row)
 	if err != nil {
-		if isUniqueViolation(err) {
+		if errors.Is(err, ErrNotFound) {
 			return MemorySleepRun{}, false, nil
 		}
 		return MemorySleepRun{}, false, err
@@ -307,70 +314,64 @@ func (s *PostgresStore) ListMemorySleepDueUsers(ctx context.Context, now time.Ti
 	if limit <= 0 {
 		limit = 20
 	}
+	hour, minute := parseDailyTimeHM(dailyTime)
 
-	// Fairly order active users by their last completed sleep run ASC NULLS FIRST,
-	// excluding anyone who already has a running sleep run.
+	// Single aggregated SQL query with LIMIT, per-user local timezone conversion,
+	// and COALESCE(finished_at, started_at) aligned with MemoryStore & GetMemorySleepOverview.
 	rows, err := s.db.Query(ctx, `
-		SELECT u.id::text, u.email::text, u.password_hash, u.nickname, u.signup_note,
-		       u.role, u.status, u.token_version, u.timezone, u.avatar_updated_at,
-		       u.reviewed_by::text, u.reviewed_at, u.created_at, u.updated_at
-		FROM users u
-		LEFT JOIN (
-			SELECT user_id, MAX(finished_at) AS last_completed_at
-			FROM memory_sleep_runs
-			WHERE status = 'completed'
-			GROUP BY user_id
-		) lr ON lr.user_id = u.id
-		WHERE u.status = 'active'
-		  AND NOT EXISTS (
-			SELECT 1 FROM memory_sleep_runs r
-			WHERE r.user_id = u.id AND r.status = 'running'
-		  )
-		ORDER BY lr.last_completed_at ASC NULLS FIRST, u.created_at ASC, u.id ASC`,
+		WITH user_local AS (
+			SELECT
+				u.id, u.email, u.password_hash, u.nickname, u.signup_note,
+				u.role, u.status, u.token_version, u.timezone, u.avatar_updated_at,
+				u.reviewed_by, u.reviewed_at, u.created_at, u.updated_at,
+				($1::timestamptz AT TIME ZONE COALESCE(
+					(SELECT name FROM pg_timezone_names WHERE name = NULLIF(BTRIM(u.timezone), '') LIMIT 1),
+					'Asia/Shanghai'
+				)) AS local_now
+			FROM users u
+			WHERE u.status = 'active'
+			  AND NOT EXISTS (
+				SELECT 1 FROM memory_sleep_runs rr
+				WHERE rr.user_id = u.id AND rr.status = 'running'
+			  )
+		),
+		run_stats AS (
+			SELECT
+				r.user_id,
+				MAX(CASE WHEN r.status = 'completed' THEN COALESCE(r.finished_at, r.started_at) END) AS last_completed_at,
+				COUNT(*) FILTER (WHERE r.status = 'completed' AND r.run_date = ul.local_now::date) AS completed_today,
+				COUNT(*) FILTER (WHERE r.status = 'failed' AND r.run_date = ul.local_now::date) AS failed_today
+			FROM user_local ul
+			JOIN memory_sleep_runs r ON r.user_id = ul.id
+			GROUP BY r.user_id
+		)
+		SELECT
+			ul.id::text, ul.email::text, ul.password_hash, ul.nickname, ul.signup_note,
+			ul.role, ul.status, ul.token_version, ul.timezone, ul.avatar_updated_at,
+			ul.reviewed_by::text, ul.reviewed_at, ul.created_at, ul.updated_at
+		FROM user_local ul
+		LEFT JOIN run_stats rs ON rs.user_id = ul.id
+		WHERE ul.local_now::time >= make_time($2::int, $3::int, 0)
+		  AND COALESCE(rs.completed_today, 0) = 0
+		  AND COALESCE(rs.failed_today, 0) < $4
+		ORDER BY rs.last_completed_at ASC NULLS FIRST, ul.created_at ASC, ul.id ASC
+		LIMIT $5`,
+		now, hour, minute, maxConsecutiveFail, limit,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	candidates := make([]User, 0)
+	due := make([]User, 0, limit)
 	for rows.Next() {
 		u, err := scanUser(rows)
 		if err != nil {
 			return nil, err
 		}
-		candidates = append(candidates, u)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	due := make([]User, 0, limit)
-	for _, u := range candidates {
-		if len(due) >= limit {
-			break
-		}
-		ok, runDate := isPastDailyTime(now, u.Timezone, dailyTime)
-		if !ok {
-			continue
-		}
-		var completedCount, failedCount int
-		if err := s.db.QueryRow(ctx, `
-			SELECT
-				COUNT(*) FILTER (WHERE status = 'completed'),
-				COUNT(*) FILTER (WHERE status = 'failed')
-			FROM memory_sleep_runs
-			WHERE user_id = $1::uuid AND run_date = $2::date`,
-			u.ID, runDate,
-		).Scan(&completedCount, &failedCount); err != nil {
-			return nil, err
-		}
-		if completedCount > 0 || failedCount >= maxConsecutiveFail {
-			continue
-		}
 		due = append(due, u)
 	}
-	return due, nil
+	return due, rows.Err()
 }
 
 const scheduledSendSelectCols = `id::text, user_id::text, bot_id::text, content, send_at, status, source, attempts, next_retry_at, sent_message_id::text, last_error, created_at, updated_at`
@@ -535,6 +536,19 @@ func (s *PostgresStore) ListDueScheduledSends(ctx context.Context, now time.Time
 	return out, rows.Err()
 }
 
+func (s *PostgresStore) HasActiveHoldingScheduledSends(ctx context.Context) (bool, error) {
+	var exists bool
+	err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM bot_scheduled_sends ss
+			JOIN users u ON u.id = ss.user_id
+			JOIN bots b ON b.id = ss.bot_id AND b.deleted_at IS NULL
+			WHERE ss.status = 'holding' AND u.status = 'active'
+		)`).Scan(&exists)
+	return exists, err
+}
+
 func (s *PostgresStore) MarkScheduledSendHolding(ctx context.Context, id string, nextRetryAt time.Time, attempts int, lastErr string, now time.Time) (BotScheduledSend, error) {
 	if _, err := uuid.Parse(strings.TrimSpace(id)); err != nil {
 		return BotScheduledSend{}, ErrNotFound
@@ -553,6 +567,180 @@ func (s *PostgresStore) MarkScheduledSendHolding(ctx context.Context, id string,
 		RETURNING `+scheduledSendSelectCols,
 		id, nextRetryAt.UTC(), attempts, lastErr, now.UTC(),
 	))
+}
+
+func (s *PostgresStore) ClaimScheduledSendForDispatch(ctx context.Context, id string, now time.Time) (BotScheduledSend, bool, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(id)); err != nil {
+		return BotScheduledSend{}, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ss, err := scanBotScheduledSend(s.db.QueryRow(ctx, `
+		UPDATE bot_scheduled_sends
+		SET status = 'dispatching',
+		    next_retry_at = NULL,
+		    updated_at = $2
+		WHERE id = $1::uuid AND status IN ('pending', 'holding')
+		RETURNING `+scheduledSendSelectCols,
+		id, now.UTC(),
+	))
+	if errors.Is(err, ErrNotFound) {
+		return BotScheduledSend{}, false, nil
+	}
+	if err != nil {
+		return BotScheduledSend{}, false, err
+	}
+	return ss, true, nil
+}
+
+func (s *PostgresStore) ReholdDispatchingScheduledSend(ctx context.Context, id string, nextRetryAt time.Time, attempts int, lastErr string, now time.Time) (BotScheduledSend, bool, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(id)); err != nil {
+		return BotScheduledSend{}, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var (
+		out      BotScheduledSend
+		reheld   bool
+	)
+	err := s.InTx(ctx, func(txCtx context.Context, tx Store) error {
+		ptx := tx.(*PostgresStore)
+		cur, gErr := scanBotScheduledSend(ptx.db.QueryRow(txCtx, `
+			SELECT `+scheduledSendSelectCols+`
+			FROM bot_scheduled_sends
+			WHERE id = $1::uuid AND status = 'dispatching'
+			FOR UPDATE`,
+			id,
+		))
+		if errors.Is(gErr, ErrNotFound) {
+			return nil
+		}
+		if gErr != nil {
+			return gErr
+		}
+		if _, err := ptx.db.Exec(txCtx, `SELECT pg_advisory_xact_lock(hashtext('ssend:' || $1 || ':' || $2))`, cur.UserID, cur.BotID); err != nil {
+			return err
+		}
+		var hasActive bool
+		if err := ptx.db.QueryRow(txCtx, `
+			SELECT EXISTS (
+				SELECT 1 FROM bot_scheduled_sends
+				WHERE user_id = $1::uuid AND bot_id = $2::uuid
+				  AND status IN ('pending', 'holding') AND id <> $3::uuid
+			)`,
+			cur.UserID, cur.BotID, cur.ID,
+		).Scan(&hasActive); err != nil {
+			return err
+		}
+		if hasActive {
+			// User concurrently created a newer scheduled send while this row was dispatching:
+			// cleanly cancel this stale dispatching row without touching the newer one.
+			canceledRow, cErr := scanBotScheduledSend(ptx.db.QueryRow(txCtx, `
+				UPDATE bot_scheduled_sends
+				SET status = 'canceled',
+				    next_retry_at = NULL,
+				    last_error = 'superseded by newer scheduled send',
+				    updated_at = $2
+				WHERE id = $1::uuid AND status = 'dispatching'
+				RETURNING `+scheduledSendSelectCols,
+				cur.ID, now.UTC(),
+			))
+			if cErr != nil {
+				return cErr
+			}
+			out = canceledRow
+			reheld = false
+			return nil
+		}
+		heldRow, hErr := scanBotScheduledSend(ptx.db.QueryRow(txCtx, `
+			UPDATE bot_scheduled_sends
+			SET status = 'holding',
+			    next_retry_at = $2,
+			    attempts = $3,
+			    last_error = $4,
+			    updated_at = $5
+			WHERE id = $1::uuid AND status = 'dispatching'
+			RETURNING `+scheduledSendSelectCols,
+			cur.ID, nextRetryAt.UTC(), attempts, lastErr, now.UTC(),
+		))
+		if hErr != nil {
+			return hErr
+		}
+		out = heldRow
+		reheld = true
+		return nil
+	})
+	if err != nil {
+		return BotScheduledSend{}, false, err
+	}
+	return out, reheld, nil
+}
+
+func (s *PostgresStore) MarkScheduledSendSent(ctx context.Context, id, msgID string, now time.Time) (BotScheduledSend, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(id)); err != nil {
+		return BotScheduledSend{}, ErrNotFound
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return scanBotScheduledSend(s.db.QueryRow(ctx, `
+		UPDATE bot_scheduled_sends
+		SET status = 'sent',
+		    sent_message_id = $2::uuid,
+		    next_retry_at = NULL,
+		    updated_at = $3
+		WHERE id = $1::uuid AND status IN ('dispatching', 'pending', 'holding')
+		RETURNING `+scheduledSendSelectCols,
+		id, normalizeOptionalUUIDPtr(&msgID), now.UTC(),
+	))
+}
+
+func (s *PostgresStore) ReclaimStaleDispatchingScheduledSends(ctx context.Context, staleBefore, now time.Time, maxHoldDuration time.Duration) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	staleBefore = staleBefore.UTC()
+	rows, err := s.db.Query(ctx, `
+		SELECT `+scheduledSendSelectCols+`
+		FROM bot_scheduled_sends
+		WHERE status = 'dispatching' AND updated_at < $1
+		ORDER BY updated_at ASC, id ASC
+		LIMIT 50`,
+		staleBefore,
+	)
+	if err != nil {
+		return 0, err
+	}
+	var stale []BotScheduledSend
+	for rows.Next() {
+		ss, scanErr := scanBotScheduledSend(rows)
+		if scanErr != nil {
+			rows.Close()
+			return 0, scanErr
+		}
+		stale = append(stale, ss)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	var reclaimed int64
+	for _, ss := range stale {
+		if maxHoldDuration > 0 && now.Sub(ss.SendAt) < maxHoldDuration {
+			if _, _, rErr := s.ReholdDispatchingScheduledSend(ctx, ss.ID, now, ss.Attempts+1, "reclaimed after dispatch interruption", now); rErr == nil {
+				reclaimed++
+			}
+		} else {
+			if _, fErr := s.MarkScheduledSendFailed(ctx, ss.ID, "定时发送派发中断且已超过等待窗口", now); fErr == nil {
+				reclaimed++
+			}
+		}
+	}
+	return reclaimed, nil
 }
 
 func (s *PostgresStore) ClaimAndMarkScheduledSendSent(ctx context.Context, id string, now time.Time) (BotScheduledSend, bool, error) {
@@ -587,13 +775,19 @@ func (s *PostgresStore) SetScheduledSendMessageID(ctx context.Context, id, msgID
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	_, err := s.db.Exec(ctx, `
+	tag, err := s.db.Exec(ctx, `
 		UPDATE bot_scheduled_sends
 		SET sent_message_id = $2::uuid, updated_at = $3
 		WHERE id = $1::uuid`,
 		id, normalizeOptionalUUIDPtr(&msgID), now.UTC(),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *PostgresStore) MarkScheduledSendFailed(ctx context.Context, id, errMsg string, now time.Time) (BotScheduledSend, error) {
@@ -609,7 +803,7 @@ func (s *PostgresStore) MarkScheduledSendFailed(ctx context.Context, id, errMsg 
 		    next_retry_at = NULL,
 		    last_error = $2,
 		    updated_at = $3
-		WHERE id = $1::uuid AND status IN ('pending', 'holding', 'sent')
+		WHERE id = $1::uuid AND status IN ('pending', 'holding', 'dispatching', 'sent')
 		RETURNING `+scheduledSendSelectCols,
 		id, errMsg, now.UTC(),
 	))

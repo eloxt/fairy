@@ -1094,10 +1094,16 @@ func (s *PostgresStore) SweepExpiredMemories(ctx context.Context, now time.Time)
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	// Mark unpinned expired memories as expired without prematurely demoting tier='cold';
+	// cold-archiving with temporary_grace_days + archived_reason='expired' + undo revisions
+	// is owned strictly by Sleep Layer 1b.
 	tag, err := s.db.Exec(ctx, `
 		UPDATE memories
-		SET status = 'expired', tier = 'cold', version = version + 1, updated_at = $1
-		WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= $1`, now.UTC())
+		SET status = 'expired', version = version + 1, updated_at = $1
+		WHERE status = 'active'
+		  AND is_pinned = false
+		  AND expires_at IS NOT NULL
+		  AND expires_at <= $1`, now.UTC())
 	if err != nil {
 		return 0, err
 	}

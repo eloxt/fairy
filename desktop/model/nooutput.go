@@ -29,7 +29,7 @@ var canonicalNoOutputSentinels = []string{
 
 func isNoOutputWrapperRune(r rune) bool {
 	switch r {
-	case '"', '\'', '“', '”', '‘', '’', '`', '*', '_', '(', ')', '（', '）', '[', ']', '【', '】', '「', '」', '『', '』', '~':
+	case '"', '\'', '“', '”', '‘', '’', '`', '*', '_', '(', ')', '（', '）', '[', ']', '【', '】', '~':
 		return true
 	}
 	return false
@@ -37,7 +37,7 @@ func isNoOutputWrapperRune(r rune) bool {
 
 func isNoOutputTrailingPunct(r rune) bool {
 	switch r {
-	case '.', '。', '!', '！', '?', '？', ';', '；':
+	case '.', '。', '!', '！', ';', '；':
 		return true
 	}
 	return false

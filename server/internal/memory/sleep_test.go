@@ -2,6 +2,8 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"testing"
@@ -262,7 +264,7 @@ func TestSleepConsolidator_Layer3LLMSynthesisSafetyFallbackAndBatchRevert(t *tes
 
 	// Case B: Hallucinated source_id -> rejected cleanly!
 	stepQueue = append(stepQueue, llm.FakeStreamStep{Chunks: []string{`{"actions":[{"op":"merge","source_ids":["` + m1.ID + `","hallucinated-id"],"content":"fake"}]}`}})
-	runHalluc, err := sc.RunForUser(ctx, u.ID, store.MemorySleepTriggerManual, now.Add(time.Minute))
+	runHalluc, err := sc.RunForUser(ctx, u.ID, store.MemorySleepTriggerManual, now.Add(15*time.Minute))
 	if err != nil || runHalluc.SynthesizedCount != 0 {
 		t.Fatalf("expected hallucinated source_id rejected, got %+v err=%v", runHalluc, err)
 	}
@@ -275,7 +277,7 @@ func TestSleepConsolidator_Layer3LLMSynthesisSafetyFallbackAndBatchRevert(t *tes
 		IsActive:           true,
 	})
 	stepQueue = append(stepQueue, llm.FakeStreamStep{Chunks: []string{`{"actions":[{"op":"merge","source_ids":["` + m1.ID + `","` + m2.ID + `"],"content":"用户住在徐家汇"}]}`}})
-	runBlocked, err := sc.RunForUser(ctx, u.ID, store.MemorySleepTriggerManual, now.Add(2*time.Minute))
+	runBlocked, err := sc.RunForUser(ctx, u.ID, store.MemorySleepTriggerManual, now.Add(30*time.Minute))
 	if err != nil || runBlocked.SynthesizedCount != 0 {
 		t.Fatalf("expected blocklisted synthesis rejected, got %+v err=%v", runBlocked, err)
 	}
@@ -285,7 +287,7 @@ func TestSleepConsolidator_Layer3LLMSynthesisSafetyFallbackAndBatchRevert(t *tes
 		Chunks: []string{`{"actions":[{"op":"merge","source_ids":["` + m1.ID + `","` + m2.ID + `"],"content":"用户居住在上海徐汇区"}]}`},
 		Usage:  llm.TokenUsage{InputTokens: 120, OutputTokens: 45},
 	})
-	runOK, err := sc.RunForUser(ctx, u.ID, store.MemorySleepTriggerManual, now.Add(3*time.Minute))
+	runOK, err := sc.RunForUser(ctx, u.ID, store.MemorySleepTriggerManual, now.Add(45*time.Minute))
 	if err != nil {
 		t.Fatalf("RunForUser valid merge: %v", err)
 	}
@@ -395,4 +397,241 @@ func errorsAsAppErr(err error, target **httpx.AppError) bool {
 		return true
 	}
 	return false
+}
+
+func TestMemoryRevertRevision_PreFlightConflictAndBatchIDNil(t *testing.T) {
+	// B-P1-4 & B-P2-2: RevertRevision must pre-flight verify all batch memories (409 on edit/pin/forget with zero partial mutation),
+	// and on clean revert must set BatchID=nil on the newly created revert revision.
+	ctx := context.Background()
+	st, memSvc, sc, _, u1, _ := setupSleepTestEnv(t, nil)
+	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+
+	vecA := []float32{1, 0, 0, 0, 0, 0, 0, 0}
+	vecB := []float32{0.995, float32(math.Sqrt(1 - 0.995*0.995)), 0, 0, 0, 0, 0, 0}
+	m1, _ := st.CreateMemory(ctx, store.Memory{
+		UserID: u1.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+		Content: "我偏好暗色主题", ContentHash: "h-rv-1", TokenEstimate: 8, Embedding: vecA, Version: 1,
+		CreatedAt: now.Add(-10 * 24 * time.Hour), UpdatedAt: now.Add(-10 * 24 * time.Hour),
+	})
+	m2, _ := st.CreateMemory(ctx, store.Memory{
+		UserID: u1.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+		Content: "我偏好暗色主题和紧凑布局", ContentHash: "h-rv-2", TokenEstimate: 12, Embedding: vecB, Version: 1,
+		CreatedAt: now.Add(-9 * 24 * time.Hour), UpdatedAt: now.Add(-9 * 24 * time.Hour),
+	})
+
+	run, err := sc.RunForUser(ctx, u1.ID, store.MemorySleepTriggerManual, now)
+	if err != nil || run.ArchivedSimilarity < 1 {
+		t.Fatalf("expected sleep merge >= 1, run=%+v err=%v", run, err)
+	}
+
+	revs, _ := st.ListMemoryRevisions(ctx, u1.ID, nil, 20)
+	var batchRev store.MemoryRevision
+	for _, r := range revs {
+		if r.BatchID != nil && *r.BatchID != "" {
+			batchRev = r
+			break
+		}
+	}
+	if batchRev.ID == "" {
+		t.Fatalf("expected a sleep batch revision, got %+v", revs)
+	}
+
+	// 1. Manually pin m2 (or edit m1/m2) -> RevertRevision must fail 409 without mutating the batch!
+	m1Cur, _ := st.GetMemoryByID(ctx, u1.ID, m1.ID)
+	m2Cur, _ := st.GetMemoryByID(ctx, u1.ID, m2.ID)
+	targetToEdit := m1Cur
+	if batchRev.MemoryID != nil && *batchRev.MemoryID == m2.ID {
+		targetToEdit = m2Cur
+	}
+	newContent := targetToEdit.Content + "（手动修改）"
+	if _, err := memSvc.UpdateMemory(ctx, u1.ID, targetToEdit.ID, protocol.UpdateMemoryRequest{
+		Content: &newContent,
+		Version: targetToEdit.Version,
+	}); err != nil {
+		t.Fatalf("manual UpdateMemory: %v", err)
+	}
+
+	_, err = memSvc.RevertRevision(ctx, u1.ID, batchRev.ID)
+	var appErr *httpx.AppError
+	if err == nil || !errorsAsAppErr(err, &appErr) || appErr.HTTPStatus != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when batch memory was manually edited, got %v", err)
+	}
+
+	// 2. Now run a fresh clean merge on two new memories, revert cleanly, and verify BatchID==nil on the revert revision!
+	vecC := []float32{0, 1, 0, 0, 0, 0, 0, 0}
+	vecD := []float32{float32(math.Sqrt(1 - 0.995*0.995)), 0.995, 0, 0, 0, 0, 0, 0}
+	m3, _ := st.CreateMemory(ctx, store.Memory{
+		UserID: u1.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+		Content: "我常用 Go 语言开发后端", ContentHash: "h-rv-3", TokenEstimate: 10, Embedding: vecC, Version: 1,
+		CreatedAt: now.Add(-5 * 24 * time.Hour), UpdatedAt: now.Add(-5 * 24 * time.Hour),
+	})
+	_, _ = st.CreateMemory(ctx, store.Memory{
+		UserID: u1.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+		Content: "我常用 Go 语言开发后端服务", ContentHash: "h-rv-4", TokenEstimate: 12, Embedding: vecD, Version: 1,
+		CreatedAt: now.Add(-4 * 24 * time.Hour), UpdatedAt: now.Add(-4 * 24 * time.Hour),
+	})
+	run2, err := sc.RunForUser(ctx, u1.ID, store.MemorySleepTriggerManual, now.Add(15*time.Minute))
+	if err != nil || run2.ArchivedSimilarity < 1 {
+		t.Fatalf("expected 2nd sleep merge >= 1, run2=%+v err=%v", run2, err)
+	}
+	revs2, _ := st.ListMemoryRevisions(ctx, u1.ID, nil, 30)
+	var cleanBatchRev store.MemoryRevision
+	for _, r := range revs2 {
+		if r.MemoryID != nil && *r.MemoryID == m3.ID && r.BatchID != nil {
+			cleanBatchRev = r
+			break
+		}
+	}
+	if cleanBatchRev.ID == "" {
+		t.Fatalf("expected batch revision for m3, got %+v", revs2)
+	}
+	if _, err := memSvc.RevertRevision(ctx, u1.ID, cleanBatchRev.ID); err != nil {
+		t.Fatalf("expected clean batch revert to succeed, got %v", err)
+	}
+	revsAfter, _ := st.ListMemoryRevisions(ctx, u1.ID, nil, 30)
+	var foundRevert bool
+	for _, r := range revsAfter {
+		if r.Action == protocol.MemoryActionRevert {
+			foundRevert = true
+			if r.BatchID != nil {
+				t.Fatalf("B-P2-2 violated: revert revision %s must have BatchID == nil, got %q", r.ID, *r.BatchID)
+			}
+		}
+	}
+	if !foundRevert {
+		t.Fatalf("expected at least one MemoryActionRevert revision")
+	}
+}
+
+func TestMemorySleep_SweepExpiredPreserves7DayGraceAndPin(t *testing.T) {
+	// B-P1-5: SweepExpiredMemories marks expired unpinned memories as status='expired' WITHOUT demoting tier to cold,
+	// skips pinned memories completely, and lets Sleep Layer 1b enforce the 7-day grace period with archived_reason='expired'.
+	ctx := context.Background()
+	st, _, sc, _, u1, _ := setupSleepTestEnv(t, nil)
+	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+
+	exp3d := now.Add(-3 * 24 * time.Hour)
+	exp10d := now.Add(-10 * 24 * time.Hour)
+
+	mRecentExp, _ := st.CreateMemory(ctx, store.Memory{
+		UserID: u1.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+		Content: "3天前过期的临时事项", ContentHash: "h-exp-3d", TokenEstimate: 10, ExpiresAt: &exp3d, Version: 1,
+		CreatedAt: now.Add(-20 * 24 * time.Hour), UpdatedAt: now.Add(-20 * 24 * time.Hour),
+	})
+	mOldExp, _ := st.CreateMemory(ctx, store.Memory{
+		UserID: u1.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+		Content: "10天前过期的临时事项", ContentHash: "h-exp-10d", TokenEstimate: 10, ExpiresAt: &exp10d, Version: 1,
+		CreatedAt: now.Add(-20 * 24 * time.Hour), UpdatedAt: now.Add(-20 * 24 * time.Hour),
+	})
+	mPinnedExp, _ := st.CreateMemory(ctx, store.Memory{
+		UserID: u1.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+		IsPinned: true, Content: "置顶但带过期时间的记忆", ContentHash: "h-exp-pin", TokenEstimate: 10, ExpiresAt: &exp10d, Version: 1,
+		CreatedAt: now.Add(-20 * 24 * time.Hour), UpdatedAt: now.Add(-20 * 24 * time.Hour),
+	})
+
+	swept, err := st.SweepExpiredMemories(ctx, now)
+	if err != nil {
+		t.Fatalf("SweepExpiredMemories: %v", err)
+	}
+	if swept != 2 {
+		t.Fatalf("expected 2 unpinned expired memories marked expired, got %d", swept)
+	}
+	gotRecent, _ := st.GetMemoryByID(ctx, u1.ID, mRecentExp.ID)
+	gotOld, _ := st.GetMemoryByID(ctx, u1.ID, mOldExp.ID)
+	gotPin, _ := st.GetMemoryByID(ctx, u1.ID, mPinnedExp.ID)
+	if gotRecent.Tier != protocol.MemoryTierHot || gotRecent.Status != protocol.MemoryStatusExpired {
+		t.Fatalf("expected <7d expired memory kept hot+expired, got %+v", gotRecent)
+	}
+	if gotOld.Tier != protocol.MemoryTierHot || gotOld.Status != protocol.MemoryStatusExpired {
+		t.Fatalf("expected >7d expired memory kept hot+expired until Sleep Layer 1b, got %+v", gotOld)
+	}
+	if gotPin.Tier != protocol.MemoryTierHot || gotPin.Status != protocol.MemoryStatusActive {
+		t.Fatalf("expected pinned expired memory untouched (hot+active), got %+v", gotPin)
+	}
+
+	// Run Sleep Layer 1b -> archives ONLY mOldExp (>7d unpinned) with archived_reason='expired' + undo revision!
+	if _, err := sc.RunForUser(ctx, u1.ID, store.MemorySleepTriggerManual, now); err != nil {
+		t.Fatalf("RunForUser: %v", err)
+	}
+	gotRecent, _ = st.GetMemoryByID(ctx, u1.ID, mRecentExp.ID)
+	gotOld, _ = st.GetMemoryByID(ctx, u1.ID, mOldExp.ID)
+	gotPin, _ = st.GetMemoryByID(ctx, u1.ID, mPinnedExp.ID)
+	if gotRecent.Tier != protocol.MemoryTierHot {
+		t.Fatalf("expected <7d expired memory still in 7-day grace period (hot), got %+v", gotRecent)
+	}
+	if gotOld.Tier != protocol.MemoryTierCold || gotOld.ArchivedReason != store.MemoryArchivedReasonExpired {
+		t.Fatalf("expected >7d expired memory cold with archived_reason='expired', got %+v", gotOld)
+	}
+	if gotPin.Tier != protocol.MemoryTierHot || gotPin.Status != protocol.MemoryStatusActive {
+		t.Fatalf("expected pinned memory still hot+active after Sleep, got %+v", gotPin)
+	}
+}
+
+func TestMemorySleep_Disabled403AndManualCooldown429(t *testing.T) {
+	// B-P1-7: memory_sleep_policy.enabled=false returns 403 on manual trigger;
+	// 2nd manual trigger within 10m returns 429 with details.retry_after_seconds + HTTP Retry-After header.
+	ctx := context.Background()
+	st, memSvc, sc, _, u1, _ := setupSleepTestEnv(t, nil)
+	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+
+	pol := store.DefaultMemorySleepPolicy()
+	pol.Enabled = false
+	raw, _ := json.Marshal(pol)
+	_, _ = st.SetSetting(ctx, "memory_sleep_policy", raw)
+
+	_, err := sc.RunForUser(ctx, u1.ID, store.MemorySleepTriggerManual, now)
+	var appErr *httpx.AppError
+	if err == nil || !errorsAsAppErr(err, &appErr) || appErr.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden when policy disabled, got %v", err)
+	}
+
+	// Re-enable policy and trigger twice within 10 minutes -> 2nd returns 429 with details.retry_after_seconds > 0.
+	pol.Enabled = true
+	raw, _ = json.Marshal(pol)
+	_, _ = st.SetSetting(ctx, "memory_sleep_policy", raw)
+
+	if _, err := sc.RunForUser(ctx, u1.ID, store.MemorySleepTriggerManual, now); err != nil {
+		t.Fatalf("expected first manual sleep run to succeed, got %v", err)
+	}
+	_, err = sc.RunForUser(ctx, u1.ID, store.MemorySleepTriggerManual, now.Add(2*time.Minute))
+	var appErr2 *httpx.AppError
+	if err == nil || !errorsAsAppErr(err, &appErr2) || appErr2.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests on 2nd manual run within 10m, got %v", err)
+	}
+	details, _ := appErr2.Details.(map[string]any)
+	secs, _ := details["retry_after_seconds"].(int)
+	if secs <= 0 {
+		t.Fatalf("expected positive details.retry_after_seconds, got %+v", appErr2.Details)
+	}
+	_ = memSvc
+}
+
+func TestMemorySleep_Layer2CandidateCap(t *testing.T) {
+	// B-P2-3: Layer 2 vector clustering caps candidates at sleepLayer2MaxCandidates (1000) cleanly.
+	ctx := context.Background()
+	st, _, sc, _, u1, _ := setupSleepTestEnv(t, nil)
+	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+
+	total := sleepLayer2MaxCandidates + 25
+	for i := 0; i < total; i++ {
+		angle := float64(i) * (math.Pi / float64(total))
+		_, _ = st.CreateMemory(ctx, store.Memory{
+			UserID: u1.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+			Content:       fmt.Sprintf("记忆条目 #%d", i),
+			ContentHash:   fmt.Sprintf("cap-hash-%d", i),
+			TokenEstimate: 6,
+			Version:       1,
+			Embedding:     []float32{float32(math.Cos(angle)), float32(math.Sin(angle)), 0, 0, 0, 0, 0, 0},
+			CreatedAt:     now.Add(-time.Duration(total-i) * time.Minute),
+			UpdatedAt:     now.Add(-time.Duration(total-i) * time.Minute),
+		})
+	}
+
+	run, err := sc.RunForUser(ctx, u1.ID, store.MemorySleepTriggerManual, now)
+	if err != nil {
+		t.Fatalf("RunForUser with >1000 candidates failed: %v", err)
+	}
+	if run.Status != store.MemorySleepStatusCompleted {
+		t.Fatalf("expected completed run, got %+v", run)
+	}
 }

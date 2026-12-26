@@ -128,11 +128,12 @@ type MemorySleepRun struct {
 type ScheduledSendStatus string
 
 const (
-	ScheduledSendStatusPending  ScheduledSendStatus = "pending"
-	ScheduledSendStatusHolding  ScheduledSendStatus = "holding"
-	ScheduledSendStatusSent     ScheduledSendStatus = "sent"
-	ScheduledSendStatusCanceled ScheduledSendStatus = "canceled"
-	ScheduledSendStatusFailed   ScheduledSendStatus = "failed"
+	ScheduledSendStatusPending     ScheduledSendStatus = "pending"
+	ScheduledSendStatusHolding     ScheduledSendStatus = "holding"
+	ScheduledSendStatusDispatching ScheduledSendStatus = "dispatching"
+	ScheduledSendStatusSent        ScheduledSendStatus = "sent"
+	ScheduledSendStatusCanceled    ScheduledSendStatus = "canceled"
+	ScheduledSendStatusFailed      ScheduledSendStatus = "failed"
 )
 
 type ScheduledSendSource string

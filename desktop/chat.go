@@ -1644,7 +1644,7 @@ func renderSideMessageActions(
 							).
 							OnClick(func() {
 								snap := msgMemo.Peek()
-								go func() { _, _ = sh.App.RetryUserMessage(context.Background(), bot.ID, snap) }()
+								go func() { _, _ = sh.App.RetryUserMessage(sh.App.SessionContext(), bot.ID, snap) }()
 							}).
 							Children(func() {
 								ui.Text("重试").Style(
@@ -1662,16 +1662,19 @@ func renderSideMessageActions(
 								return
 							}
 							offline := sh.App.OfflineMode.Get()
+							busy := sh.App.ScheduledSendBusyIDs.Get()[bot.ID]
 							loc := model.LoadLocationOrLocal(sh.App.LocalTimezone())
-							btnLabel, targetTime := model.FormatRateLimitResumeButtonLabel(rlInfo, loc, time.Now())
+							btnLabel, _ := model.FormatRateLimitResumeButtonLabel(rlInfo, loc, time.Now())
 							tip := "到点自动向当前助手发送「继续」"
 							if offline {
 								tip = "离线状态下暂无法设置自动发送计划"
+							} else if busy {
+								tip = "正在设置自动发送计划…"
 							}
 							ui.ButtonBase().
 								Label(btnLabel).
 								Tooltip(tip).
-								Disabled(offline).
+								Disabled(offline || busy).
 								Style(
 									s.Height(26),
 									s.Padding(0, 10),
@@ -1684,16 +1687,22 @@ func renderSideMessageActions(
 									ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 								).
 								OnClick(func() {
-									if sh.App.OfflineMode.Peek() {
+									if sh.App.OfflineMode.Peek() || sh.App.ScheduledSendBusyIDs.Peek()[bot.ID] {
 										return
 									}
-									go func(bID string, sendAt time.Time) {
-										_, _ = sh.App.UpsertScheduledSend(context.Background(), bID, model.UpsertScheduledSendRequest{
+									curInfo, exists := sh.App.RateLimitFailureFor(msgID)
+									if !exists {
+										curInfo = rlInfo
+									}
+									clickLoc := model.LoadLocationOrLocal(sh.App.LocalTimezone())
+									_, sendAt := model.FormatRateLimitResumeButtonLabel(curInfo, clickLoc, time.Now())
+									go func(bID string, target time.Time) {
+										_, _ = sh.App.UpsertScheduledSend(sh.App.SessionContext(), bID, model.UpsertScheduledSendRequest{
 											Content: "继续",
-											SendAt:  sendAt,
+											SendAt:  target,
 											Source:  "rate_limit_resume",
 										})
-									}(bot.ID, targetTime)
+									}(bot.ID, sendAt)
 								}).
 								Children(func() {
 									ui.Text(btnLabel).Style(

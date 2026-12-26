@@ -59,3 +59,59 @@ func TestParseRateLimitError_HeadersAndBodyAndSafetyBuffer(t *testing.T) {
 		t.Fatalf("expected RateLimitError with nil RetryAfterAt, got %+v", rlNoTime)
 	}
 }
+
+func TestParseRateLimitError_ExtremeAndNonFiniteValuesClamped(t *testing.T) {
+	// B-P1-6: Non-finite (NaN/+Inf/-Inf), negative, or huge Retry-After / reset values must never wrap past or exceed 24h.
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	maxAllowed := now.Add(maxRateLimitRetryAfter)
+
+	nilCases := []struct {
+		name   string
+		header http.Header
+		body   string
+	}{
+		{"nan_header", http.Header{"Retry-After": []string{"NaN"}}, ""},
+		{"pos_inf_header", http.Header{"Retry-After": []string{"+Inf"}}, ""},
+		{"neg_inf_header", http.Header{"Retry-After": []string{"-Inf"}}, ""},
+		{"negative_header", http.Header{"Retry-After": []string{"-30"}}, ""},
+	}
+	for _, tc := range nilCases {
+		rl := ParseRateLimitError("openai", http.StatusTooManyRequests, tc.header, tc.body, now)
+		if rl == nil {
+			t.Fatalf("%s: expected non-nil RateLimitError", tc.name)
+		}
+		if rl.RetryAfterAt != nil {
+			t.Fatalf("%s: expected nil RetryAfterAt, got %v", tc.name, *rl.RetryAfterAt)
+		}
+	}
+
+	clampedCases := []struct {
+		name   string
+		header http.Header
+		body   string
+	}{
+		{"huge_seconds_overflow", http.Header{"Retry-After": []string{"999999999999"}}, ""},
+		{"one_year_seconds", http.Header{"Retry-After": []string{"31536000"}}, ""},
+		{"far_future_http_date", http.Header{"Retry-After": []string{"Mon, 01 Jan 2035 00:00:00 GMT"}}, ""},
+		{"huge_reset_duration", http.Header{"X-Ratelimit-Reset-Requests": []string{"999999h"}}, ""},
+		{"huge_body_seconds", http.Header{}, "Rate limit exceeded. Retry after 999999999999s."},
+	}
+	for _, tc := range clampedCases {
+		rl := ParseRateLimitError("openai", http.StatusTooManyRequests, tc.header, tc.body, now)
+		if rl == nil || rl.RetryAfterAt == nil {
+			t.Fatalf("%s: expected clamped non-nil RetryAfterAt, got %+v", tc.name, rl)
+		}
+		if !rl.RetryAfterAt.After(now) {
+			t.Fatalf("%s: RetryAfterAt wrapped into past: %v <= %v", tc.name, *rl.RetryAfterAt, now)
+		}
+		if rl.RetryAfterAt.After(maxAllowed) {
+			t.Fatalf("%s: RetryAfterAt %v exceeds 24h cap %v", tc.name, *rl.RetryAfterAt, maxAllowed)
+		}
+	}
+
+	// ParseRateLimitRetryAfter helper extracts and clamps from plain text too.
+	extracted := ParseRateLimitRetryAfter("429 too many requests, retry after 999999999999s", now)
+	if extracted == nil || !extracted.After(now) || extracted.After(maxAllowed) {
+		t.Fatalf("ParseRateLimitRetryAfter failed clamp: got %v", extracted)
+	}
+}

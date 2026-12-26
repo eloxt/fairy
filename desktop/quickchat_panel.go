@@ -79,6 +79,7 @@ type QuickChatManager struct {
 
 	capturingScreen atomic.Bool
 	copyResetGen    atomic.Uint64
+	sessionGen      atomic.Uint64
 	copyResetDelay  time.Duration
 
 	// Reactive signals consumed strictly by QuickChat UI (never mutated during render).
@@ -421,6 +422,8 @@ func (m *QuickChatManager) ResetForLogout() {
 	if m == nil {
 		return
 	}
+	m.sessionGen.Add(1)
+	m.copyResetGen.Add(1)
 	m.Pinned.Set(false)
 	m.Dismiss()
 	m.clearThumbCache()
@@ -432,6 +435,10 @@ func (m *QuickChatManager) ResetForLogout() {
 	m.ScreenshotJPEG.Set(nil)
 	m.InputText.Set("")
 	m.Expanded.Set(false)
+	m.BotMenuOpen.Set(false)
+	m.HoverPreviewOpen.Set(false)
+	m.Sending.Set(false)
+	m.CopiedFeedback.Set(false)
 	m.PermissionBanner.Set("")
 	m.ErrorMsg.Set("")
 	m.LastQuestionText.Set("")
@@ -650,12 +657,16 @@ func (m *QuickChatManager) AttachCurrentScreen() {
 	}
 
 	targetWinID := m.FrontCtx.Peek().WindowID
+	gen := m.sessionGen.Load()
 	go func() {
 		defer m.capturingScreen.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		jpegBytes, err := capFn(ctx, targetWinID)
 		m.runUI(func() {
+			if m.sessionGen.Load() != gen {
+				return
+			}
 			if err != nil {
 				if strings.Contains(strings.ToLower(err.Error()), "denied") ||
 					strings.Contains(err.Error(), "权限") {
@@ -765,9 +776,13 @@ func (m *QuickChatManager) Send() {
 	m.BotMenuOpen.Set(false)
 	m.HoverPreviewOpen.Set(false)
 
+	gen := m.sessionGen.Load()
 	go func() {
 		resp, err := m.sh.App.SendMessageWithEphemeralContext(context.Background(), botID, rawText, ephemeral)
 		m.runUI(func() {
+			if m.sessionGen.Load() != gen {
+				return
+			}
 			m.Sending.Set(false)
 			if err != nil {
 				m.ErrorMsg.Set(err.Error())

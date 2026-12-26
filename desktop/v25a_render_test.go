@@ -743,7 +743,7 @@ func TestHeadlessV25AMemoryGovernanceAdminAndDualTheme(t *testing.T) {
 		t.Fatalf("click 恢复 on cold memory: %v", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && !restoreCalled.Load() {
+	for time.Now().Before(deadline) && (!restoreCalled.Load() || app.MemoryRestoreBusyIDs.Peek()["mem-old-1"]) {
 		tt.Frame()
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -763,4 +763,114 @@ func TestHeadlessV25AMemoryGovernanceAdminAndDualTheme(t *testing.T) {
 	tt.Frame()
 
 	assertV25AZeroReactiveDiag(t, tt, "MemoryGovernanceAdminAndDualTheme")
+}
+
+func TestInspectorLocalModals_BlockChatShortcutsAndCleanup(t *testing.T) {
+	// D-P1-3: Inspector view-local schedule/memory modals registered via BindBlockingModal must flip
+	// ShellUI.HasBlockingModalOpen()=true while open, return to false on close, and release cleanly on unmount.
+	sh := newTestShell(t)
+	openSig := ui.NewSignal(false)
+	mounted := ui.NewSignal(true)
+
+	tt := ui.NewTester(func() {
+		ui.Show(mounted.Get, func() {
+			sh.BindBlockingModal(openSig)
+			ui.Text("panel")
+		})
+	}, 400, 300)
+	tt.Frame()
+
+	if sh.HasBlockingModalOpen() {
+		t.Fatalf("expected HasBlockingModalOpen()=false initially")
+	}
+
+	openSig.Set(true)
+	tt.Frame()
+	if !sh.HasBlockingModalOpen() {
+		t.Fatalf("D-P1-3: expected HasBlockingModalOpen()=true while local modal is open")
+	}
+
+	openSig.Set(false)
+	tt.Frame()
+	if sh.HasBlockingModalOpen() {
+		t.Fatalf("D-P1-3: expected HasBlockingModalOpen()=false after local modal closes")
+	}
+
+	// Open again, then unmount the view directly without closing -> OnCleanup must decrement counter!
+	openSig.Set(true)
+	tt.Frame()
+	if !sh.HasBlockingModalOpen() {
+		t.Fatalf("expected HasBlockingModalOpen()=true before unmount")
+	}
+	mounted.Set(false)
+	tt.Frame()
+	if sh.HasBlockingModalOpen() {
+		t.Fatalf("D-P1-3: expected OnCleanup to release blocking modal count on unmount")
+	}
+
+	assertV25AZeroReactiveDiag(t, tt, "InspectorLocalModalsBlocking")
+}
+
+func TestStandaloneBotWindow_V25A_LightAndDarkZeroWarnings(t *testing.T) {
+	// D-P2-3: Standalone single-bot window renders V2.5-A rate-limit pill, scheduled-send banner,
+	// and Inspector tabs cleanly in both Light & Dark themes with 0 reactive warnings.
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	bot := protocol.BotDTO{ID: "bot-solo", UserID: "u1", Name: "SoloFairy", AvatarIcon: "spark", AvatarColor: "emerald"}
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{bot})
+
+	bs := sh.App.BotState(bot.ID)
+	bs.Messages.Set([]protocol.MessageDTO{{
+		ID: "u-msg-1", BotID: bot.ID, Role: protocol.MessageRoleUser, Status: protocol.MessageStatusCompleted, Content: "请继续分析", Seq: 1, CreatedAt: now,
+	}})
+	bs.Memory.Memories.Set([]protocol.MemoryDTO{{
+		ID: "m-solo-cold", UserID: "u1", Scope: protocol.MemoryScopeBot, BotID: &bot.ID, Tier: protocol.MemoryTierCold, Status: protocol.MemoryStatusActive, Content: "单独窗口历史记忆", CreatedAt: now, UpdatedAt: now,
+	}})
+	bs.Memory.MemoryMeta.Set(map[string]model.MemoryV25Meta{
+		"m-solo-cold": {ArchivedReason: "sleep_archive"},
+	})
+	retryAt := now.Add(20 * time.Minute)
+	sh.App.SetRateLimitFailureForTest(model.RateLimitFailureInfo{
+		BotID:        bot.ID,
+		UserMsgID:    "u-msg-1",
+		RetryAfterAt: &retryAt,
+	})
+	sh.App.SetScheduledSendLocal(bot.ID, &model.ScheduledSendDTO{
+		ID: "ss-solo", BotID: bot.ID, Content: "继续", SendAt: retryAt, Status: model.ScheduledSendStatusPending, Source: "rate_limit_resume",
+	})
+
+	inspOpen := ui.NewSignal(true)
+	inspTab := ui.NewSignal(InspectorTabMemory)
+	searchOpen := ui.NewSignal(false)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderStandaloneBotView(sh, bot.ID, inspOpen, inspTab, searchOpen, nil)
+	}, 1100, 760)
+	tt.Frame()
+
+	for _, tc := range []struct {
+		name  string
+		theme *ui.Theme
+	}{
+		{"light", buildMacLightTheme(ui.Preferences{})},
+		{"dark", buildMacDarkTheme(ui.Preferences{})},
+	} {
+		uiCtx.SetTheme(tc.theme)
+		inspTab.Set(InspectorTabMemory)
+		tt.Frame()
+		assertNoTechnicalJargon(t, tt.Texts(), "StandaloneMemory-"+tc.name)
+
+		inspTab.Set(InspectorTabSchedules)
+		tt.Frame()
+		assertNoTechnicalJargon(t, tt.Texts(), "StandaloneSchedules-"+tc.name)
+	}
+
+	assertV25AZeroReactiveDiag(t, tt, "StandaloneBotWindowV25ADualTheme")
 }

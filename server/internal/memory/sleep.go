@@ -29,6 +29,9 @@ import (
 
 const (
 	sleepHeartbeatInterval       = 30 * time.Second
+	sleepUserRunTimeout          = 5 * time.Minute
+	sleepManualCooldown          = 10 * time.Minute
+	sleepLayer2MaxCandidates     = 1000
 	sleepMaxClusterPromptRunes   = 16000
 	sleepMaxSingleItemPromptRune = 2000
 	sleepMaxSynthesizedRunes     = 2000
@@ -223,8 +226,50 @@ func (c *SleepConsolidator) RunForUser(ctx context.Context, userID string, trigg
 	}
 	runDate := now.In(loc).Format("2006-01-02")
 	policy := LoadSleepPolicy(ctx, c.store)
+	if !policy.Enabled {
+		if trigger == store.MemorySleepTriggerManual {
+			return store.MemorySleepRun{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭记忆夜间整理功能，当前无法手动触发")
+		}
+		return store.MemorySleepRun{}, nil
+	}
+	if trigger == store.MemorySleepTriggerManual {
+		if recentRuns, rErr := c.store.ListMemorySleepRuns(ctx, userID, 10); rErr == nil {
+			// Check for any in-progress run (scheduled or manual) first so overlapping runs always return 409.
+			for _, rr := range recentRuns {
+				if rr.Status == store.MemorySleepStatusRunning {
+					return store.MemorySleepRun{}, httpx.NewError(http.StatusConflict, protocol.ErrConflict, "memory sleep consolidation is already running for this user")
+				}
+			}
+			for _, rr := range recentRuns {
+				if rr.Trigger != store.MemorySleepTriggerManual {
+					continue
+				}
+				refAt := rr.StartedAt
+				if rr.FinishedAt != nil && !rr.FinishedAt.IsZero() {
+					refAt = *rr.FinishedAt
+				}
+				elapsed := now.Sub(refAt)
+				if elapsed >= 0 && elapsed < sleepManualCooldown {
+					remSecs := int(math.Ceil((sleepManualCooldown - elapsed).Seconds()))
+					if remSecs < 1 {
+						remSecs = 1
+					}
+					return store.MemorySleepRun{}, httpx.NewErrorWithDetails(
+						http.StatusTooManyRequests,
+						protocol.ErrRateLimited,
+						fmt.Sprintf("手动整理冷却中，请 %d 秒后再试", remSecs),
+						map[string]any{"retry_after_seconds": remSecs},
+					)
+				}
+				break
+			}
+		}
+	}
 
-	runRow, started, err := c.store.TryStartMemorySleepRun(ctx, store.MemorySleepRun{
+	runCtx, cancelRun := context.WithTimeout(ctx, sleepUserRunTimeout)
+	defer cancelRun()
+
+	runRow, started, err := c.store.TryStartMemorySleepRun(runCtx, store.MemorySleepRun{
 		ID:          uuid.NewString(),
 		UserID:      userID,
 		RunDate:     runDate,
@@ -246,7 +291,7 @@ func (c *SleepConsolidator) RunForUser(ctx context.Context, userID string, trigg
 	}
 
 	// Periodic heartbeat renewal so long-running consolidations are never misclassified as crashed.
-	hbCtx, cancelHB := context.WithCancel(ctx)
+	hbCtx, cancelHB := context.WithCancel(runCtx)
 	hbDone := make(chan struct{})
 	go func() {
 		defer close(hbDone)
@@ -266,7 +311,7 @@ func (c *SleepConsolidator) RunForUser(ctx context.Context, userID string, trigg
 		<-hbDone
 	}()
 
-	runErr := c.executeScopes(ctx, &runRow, policy, now)
+	runErr := c.executeScopes(runCtx, &runRow, policy, now)
 	finishTime := c.now(nowOverride)
 	if finishTime.Before(now) {
 		finishTime = now
@@ -277,9 +322,14 @@ func (c *SleepConsolidator) RunForUser(ctx context.Context, userID string, trigg
 	defer cancelPersist()
 
 	if runErr != nil {
-		if ctx.Err() != nil {
+		if runCtx.Err() != nil {
 			runRow.Status = store.MemorySleepStatusCancelled
-			runRow.ErrorMessage = "cancelled"
+			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				runRow.Status = store.MemorySleepStatusFailed
+				runRow.ErrorMessage = "memory sleep consolidation timed out"
+			} else {
+				runRow.ErrorMessage = "cancelled"
+			}
 		} else {
 			runRow.Status = store.MemorySleepStatusFailed
 			runRow.ErrorMessage = runErr.Error()
@@ -796,6 +846,9 @@ func (c *SleepConsolidator) runLayer2VectorClustering(
 		}
 		embeddedIdx = append(embeddedIdx, i)
 		vecs = append(vecs, uv)
+		if len(vecs) >= sleepLayer2MaxCandidates {
+			break
+		}
 	}
 	n := len(vecs)
 	if n < 2 {

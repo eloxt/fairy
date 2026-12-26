@@ -110,7 +110,7 @@ CREATE TABLE IF NOT EXISTS bot_scheduled_sends (
     content         TEXT NOT NULL,
     send_at         TIMESTAMPTZ NOT NULL,
     status          TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending', 'holding', 'sent', 'canceled', 'failed')),
+                    CHECK (status IN ('pending', 'holding', 'dispatching', 'sent', 'canceled', 'failed')),
     source          TEXT NOT NULL DEFAULT 'manual'
                     CHECK (source IN ('manual', 'rate_limit_resume')),
     attempts        INT NOT NULL DEFAULT 0,
@@ -120,6 +120,11 @@ CREATE TABLE IF NOT EXISTS bot_scheduled_sends (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE bot_scheduled_sends DROP CONSTRAINT IF EXISTS bot_scheduled_sends_status_check;
+ALTER TABLE bot_scheduled_sends
+    ADD CONSTRAINT bot_scheduled_sends_status_check
+    CHECK (status IN ('pending', 'holding', 'dispatching', 'sent', 'canceled', 'failed'));
 
 -- 强不变量：每条 (user_id, bot_id) 时间线最多挂 1 条 pending/holding 定时发送
 CREATE UNIQUE INDEX IF NOT EXISTS uq_bot_scheduled_sends_active

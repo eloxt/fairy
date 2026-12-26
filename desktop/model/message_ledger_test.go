@@ -215,3 +215,26 @@ func TestRunFinishedReasonResetIsolation(t *testing.T) {
 		t.Fatalf("expected preview updated on completed run, got %q", got)
 	}
 }
+
+func TestMessageLedgerClearedOnLogout(t *testing.T) {
+	app := NewAppState(nil, nil, nil)
+	app.SetDispatch(func(fn func()) { fn() })
+	defer app.Shutdown()
+
+	app.ledger.ApplyLiveWrite("bot-secret", protocol.MessageDTO{
+		ID:      "m-secret",
+		BotID:   "bot-secret",
+		Seq:     1,
+		Role:    protocol.MessageRoleUser,
+		Content: "Account A private message",
+	})
+	if len(app.ledger.Snapshot("bot-secret")) != 1 {
+		t.Fatalf("expected seeded message in ledger")
+	}
+
+	app.Logout(context.Background(), false)
+
+	if snap := app.ledger.Snapshot("bot-secret"); len(snap) != 0 {
+		t.Fatalf("expected MessageLedger wiped on Logout, still had %d messages", len(snap))
+	}
+}
