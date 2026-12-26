@@ -1483,6 +1483,10 @@ func memoryActionLabel(a protocol.MemoryRevisionAction) string {
 		return "新增"
 	case protocol.MemoryActionUpdate, protocol.MemoryActionArchive:
 		return "修改"
+	case model.MemoryActionSleepArchive:
+		return "自动归档"
+	case model.MemoryActionSleepMerge:
+		return "自动整合"
 	case protocol.MemoryActionDelete, protocol.MemoryActionForget:
 		return "删除"
 	case protocol.MemoryActionRevert:

@@ -156,6 +156,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 	timeSig := ui.NewSignal("08:30")
 	weekdaysSig := ui.NewSignalFunc(map[int]bool{1: true}, nil)
 	monthDaySig := ui.NewSignal("1")
+	silentSig := ui.NewSignal(false)
 	modalErr := ui.NewSignal("")
 	modalSaving := ui.NewSignal(false)
 
@@ -193,6 +194,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 		timeSig.Set("08:30")
 		weekdaysSig.Set(map[int]bool{1: true})
 		monthDaySig.Set("1")
+		silentSig.Set(false)
 		modalErr.Set("")
 		modalSaving.Set(false)
 	}
@@ -254,6 +256,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 		} else {
 			monthDaySig.Set("1")
 		}
+		silentSig.Set(sh.App.ScheduleMetaFor(sc.ID).SilentIfNoChange)
 	}
 
 	openCreateModal := func(prefill *protocol.ScheduleDTO) {
@@ -388,6 +391,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 		if chosenBotID == "" {
 			chosenBotID = bot.ID
 		}
+		silentIfNoChange := silentSig.Peek()
 
 		go func() {
 			var saveErr error
@@ -416,7 +420,8 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 						req.DayOfMonth = &d
 					}
 				}
-				_, saveErr = sh.App.UpdateSchedule(context.Background(), editID, req)
+				silentVal := silentIfNoChange
+				_, saveErr = sh.App.UpdateScheduleWithSilent(context.Background(), editID, req, &silentVal)
 			} else {
 				req := protocol.CreateScheduleRequest{
 					BotID:       chosenBotID,
@@ -443,7 +448,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 						req.DayOfMonth = &d
 					}
 				}
-				_, saveErr = sh.App.CreateSchedule(context.Background(), req)
+				_, saveErr = sh.App.CreateScheduleWithSilent(context.Background(), req, silentIfNoChange)
 			}
 
 			sh.App.RunOnUI(func() {
@@ -510,6 +515,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 		// 2. Active & Paused Cards + Collapsible Completed Section
 		ui.Dynamic(func() {
 			all := sh.App.Schedules.Get()
+			schedMeta := sh.App.ScheduleMeta.Get()
 			showAll := scopeAll.Get()
 			bots := sh.App.Bots.Get()
 			botMap := make(map[string]protocol.BotDTO, len(bots))
@@ -558,6 +564,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 						renderScheduleCard(
 							sh,
 							sc,
+							schedMeta[sc.ID],
 							showAll,
 							botMap[sc.BotID],
 							togglingIDs,
@@ -870,6 +877,22 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 			}
 		})
 
+		// 4.5) V2.5-A Silent-if-no-change option (independent checkbox, default unchecked)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.PaddingTop(2)).Children(func() {
+			ui.Checkbox(silentSig, "无异常或无新内容时静默不打扰").
+				Label("无异常或无新内容时静默不打扰")
+			ui.Show(silentSig, func() {
+				ui.Text("例行检查无变化时仅记录巡检时间，不发消息也不弹通知").Style(
+					s.FontSize(11.5),
+					s.TextColor(s.Palette.TextMuted),
+					s.LineHeight(1.45),
+					s.PaddingLeft(22),
+					ui.Animate(&ui.Transition{Opacity: true, Animation: animHover140}),
+					s.Enter(s.Opacity(0)),
+				)
+			})
+		})
+
 		// 5) Local Timezone & Next Trigger Preview
 		ui.Text(func() string {
 			tz := sh.App.LocalTimezone()
@@ -982,6 +1005,7 @@ func renderScheduleScopeBtn(scopeAll *ui.Signal[bool], label string, isAll bool)
 func renderScheduleCard(
 	sh *ShellUI,
 	sc protocol.ScheduleDTO,
+	meta model.ScheduleV25Meta,
 	showBotBadge bool,
 	botMeta protocol.BotDTO,
 	togglingIDs *ui.Signal[map[string]bool],
@@ -1046,6 +1070,10 @@ func renderScheduleCard(
 			autoPausedNotice = fmt.Sprintf("连续 %d 次失败已自动暂停", protocol.DefaultMaxConsecutiveFailures)
 		}
 	}
+	lastCheckLine := ""
+	if autoPausedNotice == "" {
+		lastCheckLine = model.FormatScheduleLastCheckLine(meta, sc.Timezone, time.Now())
+	}
 
 	titleCol := s.Palette.Text
 	if isPaused {
@@ -1109,6 +1137,14 @@ func renderScheduleCard(
 					s.LineHeight(1.35),
 					tnumAttr(),
 				)
+				if lastCheckLine != "" {
+					ui.Text(lastCheckLine).Style(
+						s.FontSize(11.5),
+						s.TextColor(s.Palette.TextMuted),
+						s.LineHeight(1.35),
+						tnumAttr(),
+					)
+				}
 			})
 
 			ui.Box().Style(s.NoShrink(true), s.PaddingTop(1)).Children(func() {

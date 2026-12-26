@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -10,6 +11,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -598,12 +600,33 @@ func renderAccountTab(sh *ShellUI) {
 	)
 }
 
-// renderPersonalPrefsTab implements the V4.7 slimmed-down "设置 → 通用" page:
-// ONLY 2 clean Inset Groups ("外观与更新" and "快捷键" with global Fairy hotkey).
-// Server URL and "切换左栏图标模式" shortcut row are permanently removed.
+func quietHourOptionValues() []string {
+	out := make([]string, 24)
+	for h := 0; h < 24; h++ {
+		out[h] = strconv.Itoa(h)
+	}
+	return out
+}
+
+func formatQuietHourOptionStr(raw string) string {
+	h, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return "00:00"
+	}
+	return model.FormatQuietHourOption(h)
+}
+
+// renderPersonalPrefsTab implements "设置 → 通用" with 3 Inset Groups:
+// 1. 外观与更新
+// 2. 通知 (V2.5-A 本地安静时段)
+// 3. 快捷键 (全局唤起 Fairy)
 func renderPersonalPrefsTab(sh *ShellUI) {
 	appearanceIdx := ui.NewSignal(appearanceModeToIndex(sh.App.Appearance.Peek()))
 	autoUpdate := ui.NewSignal(sh.App.AutoUpdate.Peek())
+	initQHEnabled, initQHStart, initQHEnd := sh.App.QuietHoursPrefs()
+	quietEnabled := ui.NewSignal(initQHEnabled)
+	quietStartSig := ui.NewSignal(strconv.Itoa(initQHStart))
+	quietEndSig := ui.NewSignal(strconv.Itoa(initQHEnd))
 	defaultShortcut := ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyF}
 	initialKey, err := ui.ParseKeyShortcut(sh.App.GlobalShortcut.Peek())
 	if err != nil || initialKey.IsZero() {
@@ -612,6 +635,21 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 	shortcutSig := ui.NewSignal(initialKey)
 	statusMsg := ui.NewSignal("")
 	errMsg := ui.NewSignal("")
+
+	persistQuietHours := func(enabled bool, startRaw, endRaw string) {
+		startH, err1 := strconv.Atoi(strings.TrimSpace(startRaw))
+		if err1 != nil {
+			startH = model.DefaultQuietHoursStart
+		}
+		endH, err2 := strconv.Atoi(strings.TrimSpace(endRaw))
+		if err2 != nil {
+			endH = model.DefaultQuietHoursEnd
+		}
+		errMsg.Set("")
+		if err := sh.App.SetQuietHours(enabled, startH, endH); err != nil {
+			errMsg.Set("保存安静时段失败：" + err.Error())
+		}
+	}
 
 	// Persist Appearance immediately when Segmented changes (skip initial mount callback)
 	appearanceInit := false
@@ -624,6 +662,68 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			return
 		}
 		_ = sh.App.SetAppearance(appearanceIndexToMode(idx))
+	})
+	// Persist Quiet Hours immediately when toggled or hour bounds change (skip initial mount callback)
+	syncingQuietFromApp := false
+	quietEnabledInit := false
+	ui.Watch(quietEnabled.Get, func(on, prev bool) {
+		if !quietEnabledInit {
+			quietEnabledInit = true
+			return
+		}
+		if syncingQuietFromApp || on == prev {
+			return
+		}
+		persistQuietHours(on, quietStartSig.Peek(), quietEndSig.Peek())
+	})
+	quietStartInit := false
+	ui.Watch(quietStartSig.Get, func(val, prev string) {
+		if !quietStartInit {
+			quietStartInit = true
+			return
+		}
+		if syncingQuietFromApp || val == prev {
+			return
+		}
+		persistQuietHours(quietEnabled.Peek(), val, quietEndSig.Peek())
+	})
+	quietEndInit := false
+	ui.Watch(quietEndSig.Get, func(val, prev string) {
+		if !quietEndInit {
+			quietEndInit = true
+			return
+		}
+		if syncingQuietFromApp || val == prev {
+			return
+		}
+		persistQuietHours(quietEnabled.Peek(), quietStartSig.Peek(), val)
+	})
+	// Keep local quiet-hours controls in sync if AppState quiet hours are updated externally (e.g. cache hydration).
+	ui.Watch(sh.App.QuietHoursEnabled.Get, func(on, _ bool) {
+		if syncingQuietFromApp || quietEnabled.Peek() == on {
+			return
+		}
+		syncingQuietFromApp = true
+		quietEnabled.Set(on)
+		syncingQuietFromApp = false
+	})
+	ui.Watch(sh.App.QuietHoursStart.Get, func(h, _ int) {
+		sVal := strconv.Itoa(model.NormalizeQuietHour(h, model.DefaultQuietHoursStart))
+		if syncingQuietFromApp || quietStartSig.Peek() == sVal {
+			return
+		}
+		syncingQuietFromApp = true
+		quietStartSig.Set(sVal)
+		syncingQuietFromApp = false
+	})
+	ui.Watch(sh.App.QuietHoursEnd.Get, func(h, _ int) {
+		eVal := strconv.Itoa(model.NormalizeQuietHour(h, model.DefaultQuietHoursEnd))
+		if syncingQuietFromApp || quietEndSig.Peek() == eVal {
+			return
+		}
+		syncingQuietFromApp = true
+		quietEndSig.Set(eVal)
+		syncingQuietFromApp = false
 	})
 	// Persist AutoUpdate immediately when Switch changes (skip initial mount callback)
 	autoUpdateInit := false
@@ -699,7 +799,43 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			})
 		})
 
-		// Section 2: 快捷键 (ONLY 全局唤起 Fairy)
+		// Section 2: 通知 (V2.5-A 本地安静时段)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			sectionHeader("通知", nil)
+			insetGroup(func() {
+				insetRow(
+					"通知安静时段",
+					"开启后在设定时段内仍会执行提醒与接收回复，但暂停弹出桌面通知和提示音",
+					false,
+					func() {
+						ui.Switch(quietEnabled, "").Label("通知安静时段")
+					},
+				)
+				ui.Show(quietEnabled, func() {
+					insetGroupDivider()
+					insetRow("安静时段", "", false, func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.SelectNamed(quietStartSig, quietHourOptionValues(), formatQuietHourOptionStr).
+								Label("安静时段开始").
+								Style(s.Width(96), tnumAttr())
+							ui.Text("至").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+							ui.Show(func() bool {
+								shVal, _ := strconv.Atoi(strings.TrimSpace(quietStartSig.Get()))
+								ehVal, _ := strconv.Atoi(strings.TrimSpace(quietEndSig.Get()))
+								return model.QuietHoursCrossesMidnight(shVal, ehVal)
+							}, func() {
+								ui.Text("次日").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+							})
+							ui.SelectNamed(quietEndSig, quietHourOptionValues(), formatQuietHourOptionStr).
+								Label("安静时段结束").
+								Style(s.Width(96), tnumAttr())
+						})
+					})
+				})
+			})
+		})
+
+		// Section 3: 快捷键 (ONLY 全局唤起 Fairy)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
 			sectionHeader("快捷键", nil)
 			insetGroup(func() {

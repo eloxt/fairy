@@ -32,15 +32,19 @@ const (
 	DefaultThinkingStatus = "正在思考…"
 )
 
-// StripHiddenProtocolTags defensively removes <fairy_status>...</fairy_status> and
-// <fairy_internal>...</fairy_internal> protocol blocks (including any unclosed trailing prefix)
-// so internal status protocol tags can never leak into assistant chat bubbles.
+// StripHiddenProtocolTags defensively removes <fairy_status>...</fairy_status>,
+// <fairy_internal>...</fairy_internal>, <fairy_notification>...</fairy_notification>,
+// and <fairy_no_output/> protocol blocks (including any unclosed trailing prefix)
+// so internal status/notification/no-output protocol tags can never leak into assistant chat bubbles.
 func StripHiddenProtocolTags(raw string) string {
 	if raw == "" || !strings.Contains(raw, "<fairy_") {
 		return raw
 	}
 	s := raw
-	for _, tag := range []string{"fairy_status", "fairy_internal"} {
+	for _, selfClosing := range []string{"<fairy_no_output/>", "<fairy_no_output />"} {
+		s = strings.ReplaceAll(s, selfClosing, "")
+	}
+	for _, tag := range []string{"fairy_status", "fairy_internal", "fairy_notification"} {
 		openTag := "<" + tag + ">"
 		closeTag := "</" + tag + ">"
 		for {
@@ -55,11 +59,19 @@ func StripHiddenProtocolTags(raw string) string {
 			}
 			s = s[:start] + s[start+len(openTag)+end+len(closeTag):]
 		}
-		// Strip partial opening tag at the tail (e.g. "<fairy_sta").
-		if idx := strings.LastIndex(s, "<"); idx >= 0 {
-			tail := s[idx:]
-			if strings.HasPrefix(openTag, tail) || strings.HasPrefix(closeTag, tail) {
+	}
+	// Strip partial opening or closing protocol tag at the tail (e.g. "<fairy_sta", "<fairy_no_o", "<fairy_noti").
+	if idx := strings.LastIndex(s, "<"); idx >= 0 {
+		tail := s[idx:]
+		for _, candidate := range []string{
+			"<fairy_status>", "</fairy_status>",
+			"<fairy_internal>", "</fairy_internal>",
+			"<fairy_notification>", "</fairy_notification>",
+			"<fairy_no_output/>", "<fairy_no_output />",
+		} {
+			if strings.HasPrefix(candidate, tail) {
 				s = s[:idx]
+				break
 			}
 		}
 	}
@@ -85,12 +97,13 @@ func hasReceiptToolTraces(traces []protocol.ToolTraceDTO) bool {
 // Keyed per bot_id so multiple bots stream concurrently while each bot enforces single-flight.
 type ActiveRunStream struct {
 	mu             sync.RWMutex
-	BotID          string
-	RunID          string
-	UserMsgID      string
-	AssistantMsgID string
-	LastEventID    string
-	streamedText    string
+	BotID            string
+	RunID            string
+	UserMsgID        string
+	AssistantMsgID   string
+	LastEventID      string
+	SilentIfNoChange bool
+	streamedText     string
 	toolStatus      string
 	statusText      string
 	hasServerStatus bool
@@ -252,22 +265,26 @@ type MemoryConflictDraft struct {
 
 // MemoryPanelState holds reactive data for either Global or Bot memory views.
 type MemoryPanelState struct {
-	Memories  *ui.Signal[[]protocol.MemoryDTO]
-	Budget    *ui.Signal[protocol.MemoryBudgetDTO]
-	Revisions *ui.Signal[[]protocol.MemoryRevisionDTO]
-	Blocklist *ui.Signal[[]protocol.MemoryBlocklistDTO]
-	Error     *ui.Signal[string]
-	Warning   *ui.Signal[string]
+	Memories   *ui.Signal[[]protocol.MemoryDTO]
+	MemoryMeta *ui.Signal[map[string]MemoryV25Meta]
+	Budget     *ui.Signal[protocol.MemoryBudgetDTO]
+	Revisions  *ui.Signal[[]protocol.MemoryRevisionDTO]
+	Blocklist  *ui.Signal[[]protocol.MemoryBlocklistDTO]
+	Loading    *ui.Signal[bool]
+	Error      *ui.Signal[string]
+	Warning    *ui.Signal[string]
 }
 
 func newMemoryPanelState() *MemoryPanelState {
 	return &MemoryPanelState{
-		Memories:  ui.NewSignalFunc([]protocol.MemoryDTO(nil), nil),
-		Budget:    ui.NewSignal(protocol.MemoryBudgetDTO{MaxTokens: 2500, MaxCount: 100, SoftMaxTokens: 3000, SoftMaxCount: 120}),
-		Revisions: ui.NewSignalFunc([]protocol.MemoryRevisionDTO(nil), nil),
-		Blocklist: ui.NewSignalFunc([]protocol.MemoryBlocklistDTO(nil), nil),
-		Error:     ui.NewSignal(""),
-		Warning:   ui.NewSignal(""),
+		Memories:   ui.NewSignalFunc([]protocol.MemoryDTO(nil), nil),
+		MemoryMeta: ui.NewSignalFunc(map[string]MemoryV25Meta{}, nil),
+		Budget:     ui.NewSignal(protocol.MemoryBudgetDTO{MaxTokens: 2500, MaxCount: 100, SoftMaxTokens: 3000, SoftMaxCount: 120}),
+		Revisions:  ui.NewSignalFunc([]protocol.MemoryRevisionDTO(nil), nil),
+		Blocklist:  ui.NewSignalFunc([]protocol.MemoryBlocklistDTO(nil), nil),
+		Loading:    ui.NewSignal(false),
+		Error:      ui.NewSignal(""),
+		Warning:    ui.NewSignal(""),
 	}
 }
 
@@ -365,6 +382,9 @@ type AppState struct {
 	questionInFlight          map[string]bool
 	connCacheGen              uint64
 	cachedSchedules           protocol.ListSchedulesResponse
+	cachedScheduleMeta        map[string]ScheduleV25Meta
+	cachedScheduledSends      map[string]ScheduledSendDTO
+	cachedRateLimitFails      map[string]RateLimitFailureInfo
 	schedCacheGen             uint64
 	prefs                     LocalPrefs
 	clientInstanceID          string
@@ -393,6 +413,9 @@ type AppState struct {
 	SidebarCompact      *ui.Signal[bool]
 	InspectorWidth      *ui.Signal[float32]
 	CollapsedSectionIDs *ui.Signal[map[string]bool]
+	QuietHoursEnabled   *ui.Signal[bool]
+	QuietHoursStart     *ui.Signal[int]
+	QuietHoursEnd       *ui.Signal[int]
 
 	Gate        *ui.Signal[AuthGate]
 	CurrentUser *ui.Signal[*protocol.UserDTO]
@@ -417,18 +440,21 @@ type AppState struct {
 	HighlightedApprovalID *ui.Signal[string]
 	QuoteTarget           *ui.Signal[*protocol.MessageDTO]
 	ComposerText          *ui.Signal[string]
-	RetryableMsgIDs       *ui.Signal[map[string]bool] // userMsgIDs eligible for Retry (failed or 0-char stopped)
-	StreamingBotIDs       *ui.Signal[map[string]bool] // botIDs currently generating (drives sidebar Spinner & composer Stop)
+	RetryableMsgIDs       *ui.Signal[map[string]bool]                 // userMsgIDs eligible for Retry (failed or 0-char stopped)
+	RateLimitFailures     *ui.Signal[map[string]RateLimitFailureInfo] // userMsgID -> rate-limit metadata for auto-resume pill
+	StreamingBotIDs       *ui.Signal[map[string]bool]                 // botIDs currently generating (drives sidebar Spinner & composer Stop)
 	ActiveRunVersion      *ui.Signal[int]             // bumped when activeRuns map changes so chat re-reads current bot's stream
 
 	GlobalMemory   *MemoryPanelState
 	BotMemory      *MemoryPanelState
 	MemoryConflict *ui.Signal[*MemoryConflictDraft]
 
-	// Schedules (V2.3)
-	Schedules        *ui.Signal[protocol.ListSchedulesResponse]
-	SchedulesLoading *ui.Signal[bool]
-	SchedulesError   *ui.Signal[string]
+	// Schedules & Scheduled Sends (V2.3 / V2.5-A)
+	Schedules         *ui.Signal[protocol.ListSchedulesResponse]
+	ScheduleMeta      *ui.Signal[map[string]ScheduleV25Meta]
+	BotScheduledSends *ui.Signal[map[string]ScheduledSendDTO]
+	SchedulesLoading  *ui.Signal[bool]
+	SchedulesError    *ui.Signal[string]
 
 	// Usage, Connections & Admin
 	ConnectionsOverview    *ui.Signal[*protocol.ConnectionsOverviewResponse]
@@ -444,6 +470,7 @@ type AppState struct {
 	AdminEmbeddingConfig   *ui.Signal[*AdminEmbeddingConfigDTO]
 	AdminWebSearchConfig   *ui.Signal[*protocol.WebSearchConfigDTO]
 	AdminSettings          *ui.Signal[*protocol.SystemSettingsDTO]
+	AdminMemorySleep       *ui.Signal[*SystemSettingsV25Meta]
 	AdminUsage             *ui.Signal[*protocol.AdminUsageResponse]
 	AdminOAuthApps         *ui.Signal[[]protocol.AdminOAuthAppDTO]
 	AdminMCPServers        *ui.Signal[[]protocol.MCPServerDTO]
@@ -452,13 +479,16 @@ type AppState struct {
 
 func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *AppState {
 	prefs := LocalPrefs{
-		ServerURL:      ResolveServerURL("", os.Getenv(ServerURLEnvVar)),
-		GlobalShortcut: "CommandOrControl+Shift+F",
-		AutoUpdate:     true,
-		Appearance:     "auto",
-		SidebarWidth:   DefaultSidebarWidth,
-		SidebarCompact: false,
-		InspectorWidth: DefaultInspectorWidth,
+		ServerURL:         ResolveServerURL("", os.Getenv(ServerURLEnvVar)),
+		GlobalShortcut:    "CommandOrControl+Shift+F",
+		AutoUpdate:        true,
+		Appearance:        "auto",
+		SidebarWidth:      DefaultSidebarWidth,
+		SidebarCompact:    false,
+		InspectorWidth:    DefaultInspectorWidth,
+		QuietHoursEnabled: false,
+		QuietHoursStart:   DefaultQuietHoursStart,
+		QuietHoursEnd:     DefaultQuietHoursEnd,
 	}
 	if localStore != nil {
 		if loaded, err := localStore.LoadPrefs(); err == nil {
@@ -517,6 +547,9 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		approvalTerminal:          make(map[string]bool),
 		approvalProgress:          make(map[string]protocol.ApprovalProgressEventData),
 		questionInFlight:          make(map[string]bool),
+		cachedScheduleMeta:        make(map[string]ScheduleV25Meta),
+		cachedScheduledSends:      make(map[string]ScheduledSendDTO),
+		cachedRateLimitFails:      make(map[string]RateLimitFailureInfo),
 		clientInstanceID:          clientInstanceID,
 		cachedLocalTools:          defaultLocalTools.Clone(),
 		bgCtx:                     bgCtx,
@@ -533,6 +566,9 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		SidebarCompact:            ui.NewSignal(prefs.SidebarCompact),
 		InspectorWidth:            ui.NewSignal(prefs.InspectorWidth),
 		CollapsedSectionIDs:       ui.NewSignalFunc(collapsedMap, nil),
+		QuietHoursEnabled:         ui.NewSignal(prefs.QuietHoursEnabled),
+		QuietHoursStart:           ui.NewSignal(NormalizeQuietHour(prefs.QuietHoursStart, DefaultQuietHoursStart)),
+		QuietHoursEnd:             ui.NewSignal(NormalizeQuietHour(prefs.QuietHoursEnd, DefaultQuietHoursEnd)),
 		Gate:                      ui.NewSignal(GateLogin),
 		CurrentUser:               ui.NewSignal[*protocol.UserDTO](nil),
 		UserAvatar:                ui.NewSignalFunc(UserAvatarSnapshot{}, userAvatarSnapshotEqual),
@@ -554,12 +590,15 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		QuoteTarget:           ui.NewSignal[*protocol.MessageDTO](nil),
 		ComposerText:          ui.NewSignal(""),
 		RetryableMsgIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
+		RateLimitFailures:     ui.NewSignalFunc(map[string]RateLimitFailureInfo{}, nil),
 		StreamingBotIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
 		ActiveRunVersion:      ui.NewSignal(0),
 		GlobalMemory:          newMemoryPanelState(),
 		BotMemory:             newMemoryPanelState(),
 		MemoryConflict:        ui.NewSignal[*MemoryConflictDraft](nil),
 		Schedules:             ui.NewSignalFunc(protocol.ListSchedulesResponse{}, nil),
+		ScheduleMeta:          ui.NewSignalFunc(map[string]ScheduleV25Meta{}, nil),
+		BotScheduledSends:     ui.NewSignalFunc(map[string]ScheduledSendDTO{}, nil),
 		SchedulesLoading:      ui.NewSignal(false),
 		SchedulesError:        ui.NewSignal(""),
 		ConnectionsOverview:    ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
@@ -575,6 +614,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		AdminEmbeddingConfig:   ui.NewSignal[*AdminEmbeddingConfigDTO](nil),
 		AdminWebSearchConfig:   ui.NewSignal[*protocol.WebSearchConfigDTO](nil),
 		AdminSettings:          ui.NewSignal[*protocol.SystemSettingsDTO](nil),
+		AdminMemorySleep:       ui.NewSignal[*SystemSettingsV25Meta](nil),
 		AdminUsage:             ui.NewSignal[*protocol.AdminUsageResponse](nil),
 		AdminOAuthApps:         ui.NewSignalFunc([]protocol.AdminOAuthAppDTO(nil), nil),
 		AdminMCPServers:        ui.NewSignalFunc([]protocol.MCPServerDTO(nil), nil),
@@ -1215,6 +1255,47 @@ func (s *AppState) SetAppearance(mode string) error {
 	return nil
 }
 
+// QuietHoursPrefs returns the thread-safe local quiet hours configuration.
+func (s *AppState) QuietHoursPrefs() (enabled bool, startHour int, endHour int) {
+	if s == nil {
+		return false, DefaultQuietHoursStart, DefaultQuietHoursEnd
+	}
+	s.mu.RLock()
+	enabled = s.prefs.QuietHoursEnabled
+	startHour = NormalizeQuietHour(s.prefs.QuietHoursStart, DefaultQuietHoursStart)
+	endHour = NormalizeQuietHour(s.prefs.QuietHoursEnd, DefaultQuietHoursEnd)
+	s.mu.RUnlock()
+	return enabled, startHour, endHour
+}
+
+// IsWithinQuietHours checks whether local time now falls inside the user's local quiet hours window.
+func (s *AppState) IsWithinQuietHours(now time.Time) bool {
+	enabled, startHour, endHour := s.QuietHoursPrefs()
+	return IsWithinQuietHours(now, enabled, startHour, endHour)
+}
+
+// SetQuietHours updates and persists the local quiet hours toggle and [startHour:00, endHour:00) range in SQLite.
+func (s *AppState) SetQuietHours(enabled bool, startHour, endHour int) error {
+	start := NormalizeQuietHour(startHour, DefaultQuietHoursStart)
+	end := NormalizeQuietHour(endHour, DefaultQuietHoursEnd)
+	s.mu.Lock()
+	s.prefs.QuietHoursEnabled = enabled
+	s.prefs.QuietHoursStart = start
+	s.prefs.QuietHoursEnd = end
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.QuietHoursEnabled.Set(enabled)
+		s.QuietHoursStart.Set(start)
+		s.QuietHoursEnd.Set(end)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
 // SetSidebarWidth clamps and persists the left sidebar expanded width in [180, 340].
 func (s *AppState) SetSidebarWidth(w float32) error {
 	clamped := ClampSidebarWidth(w)
@@ -1458,7 +1539,8 @@ func (s *AppState) HydrateFromCache() bool {
 	models, _ := s.Store.ListModels()
 	globalMems, _ := s.Store.ListMemories(user.ID, protocol.MemoryScopeGlobal, "")
 	cachedConns, _ := s.Store.LoadConnectionsOverview(user.ID)
-	cachedScheds, _ := s.Store.ListSchedules(user.ID)
+	cachedScheds, cachedSchedMeta, _ := s.Store.ListSchedulesWithMeta(user.ID)
+	cachedSchedSends, _ := s.Store.ListScheduledSends(user.ID)
 
 	var selectedID string
 	var msgs []protocol.MessageDTO
@@ -1508,6 +1590,12 @@ func (s *AppState) HydrateFromCache() bool {
 		s.cachedConnectionsOverview = &cp
 	}
 	s.cachedSchedules = cloneSchedulesResponse(cachedScheds)
+	s.cachedScheduleMeta = CloneScheduleMetaMap(cachedSchedMeta)
+	s.cachedScheduledSends = CloneScheduledSendMap(cachedSchedSends)
+	s.prefs.QuietHoursEnabled = prefs.QuietHoursEnabled
+	s.prefs.QuietHoursStart = NormalizeQuietHour(prefs.QuietHoursStart, DefaultQuietHoursStart)
+	s.prefs.QuietHoursEnd = NormalizeQuietHour(prefs.QuietHoursEnd, DefaultQuietHoursEnd)
+	qhEn, qhStart, qhEnd := s.prefs.QuietHoursEnabled, s.prefs.QuietHoursStart, s.prefs.QuietHoursEnd
 	s.mu.Unlock()
 
 	s.dispatch(func() {
@@ -1518,6 +1606,11 @@ func (s *AppState) HydrateFromCache() bool {
 		s.Bots.Set(bots)
 		s.GlobalMemory.Memories.Set(globalMems)
 		s.Schedules.Set(cloneSchedulesResponse(cachedScheds))
+		s.ScheduleMeta.Set(CloneScheduleMetaMap(cachedSchedMeta))
+		s.BotScheduledSends.Set(CloneScheduledSendMap(cachedSchedSends))
+		s.QuietHoursEnabled.Set(qhEn)
+		s.QuietHoursStart.Set(qhStart)
+		s.QuietHoursEnd.Set(qhEnd)
 		if cachedConns != nil {
 			cp := cloneConnectionsOverview(*cachedConns)
 			s.ConnectionsOverview.Set(&cp)
@@ -2054,6 +2147,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	prevAttUser := s.clearAttachmentCachesLocked()
 	s.clearConnectionsCacheLocked()
 	s.clearSchedulesCacheLocked()
+	s.cachedRateLimitFails = make(map[string]RateLimitFailureInfo)
 	s.questionInFlight = make(map[string]bool)
 	s.cachedLocalTools = DefaultLocalToolsConfig()
 	avatarResetSeq := s.clearAvatarCacheLocked()
@@ -2101,10 +2195,15 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.ComposerText.Set("")
 		s.StreamingBotIDs.Set(map[string]bool{})
 		s.RetryableMsgIDs.Set(map[string]bool{})
+		s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
 		s.GlobalMemory.Memories.Set(nil)
+		s.GlobalMemory.MemoryMeta.Set(map[string]MemoryV25Meta{})
+		s.GlobalMemory.Loading.Set(false)
 		s.GlobalMemory.Warning.Set("")
 		s.GlobalMemory.Error.Set("")
 		s.BotMemory.Memories.Set(nil)
+		s.BotMemory.MemoryMeta.Set(map[string]MemoryV25Meta{})
+		s.BotMemory.Loading.Set(false)
 		s.BotMemory.Warning.Set("")
 		s.BotMemory.Error.Set("")
 		s.MemoryConflict.Set(nil)
@@ -2122,6 +2221,8 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 			}
 		}
 		s.Schedules.Set(protocol.ListSchedulesResponse{})
+		s.ScheduleMeta.Set(map[string]ScheduleV25Meta{})
+		s.BotScheduledSends.Set(map[string]ScheduledSendDTO{})
 		s.SchedulesLoading.Set(false)
 		s.SchedulesError.Set("")
 		s.ConnectionsOverview.Set(nil)
@@ -2136,6 +2237,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.AdminEmbeddingConfig.Set(nil)
 		s.AdminWebSearchConfig.Set(nil)
 		s.AdminSettings.Set(nil)
+		s.AdminMemorySleep.Set(nil)
 		s.AdminUsage.Set(nil)
 		s.AdminOAuthApps.Set(nil)
 		s.AdminMCPServers.Set(nil)
@@ -3559,6 +3661,8 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 	s.clearBotAttachmentCacheLocked(botID)
 	delete(s.cachedBotConnectors, botID)
 	nextScheds := s.removeBotSchedulesLocked(botID)
+	nextSchedMeta := CloneScheduleMetaMap(s.cachedScheduleMeta)
+	nextSchedSends := CloneScheduledSendMap(s.cachedScheduledSends)
 	s.mu.Unlock()
 	if activeCancel != nil {
 		activeCancel()
@@ -3583,6 +3687,8 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 		}
 		s.Bots.Set(filtered)
 		s.Schedules.Set(nextScheds)
+		s.ScheduleMeta.Set(nextSchedMeta)
+		s.BotScheduledSends.Set(nextSchedSends)
 		s.emitTotalUnread(filtered)
 		if s.SelectedBotID.Peek() == botID && nextID == "" {
 			s.SelectedBotID.Set("")
@@ -3781,6 +3887,7 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		}
 	}
 	s.setRetryable(userMsg.ID, false)
+	s.clearRateLimitFailure(userMsg.ID)
 	resp, err := s.Client.RetryMessage(ctx, botID, userMsg.ID)
 	if err != nil {
 		s.setRetryable(userMsg.ID, true)
@@ -4199,6 +4306,11 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				if json.Unmarshal(ev.RawData, &d) == nil && d.Text != "" {
 					full := run.AppendText(d.Text)
 					cleanFull := StripHiddenProtocolTags(full)
+					// Hold back short sentinel prefixes on silent-capable runs so tokens like
+					// (no output) / HEARTBEAT_OK / （无输出） never flicker before completion.
+					if run.SilentIfNoChange && !run.HasVisibleBody() && CouldBecomeNoOutputSentinel(cleanFull) {
+						return
+					}
 					deltaVisible := HasVisibleBodyText(d.Text)
 					prevVisible := run.HasVisibleBody()
 					nowVisible := prevVisible || HasVisibleBodyText(cleanFull)
@@ -4306,6 +4418,15 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				run.SetHasServerStatus(false)
 				var p protocol.SSEDonePayload
 				if json.Unmarshal(ev.RawData, &p) == nil && p.Message.ID != "" {
+					if run.SilentIfNoChange && IsWholeNoOutputSentinel(p.Message.Content) {
+						uID, aID := run.GetMessageIDs()
+						if aID == "" {
+							aID = p.Message.ID
+						}
+						s.handleEmptyCanceled(run.BotID, uID, aID)
+						return
+					}
+					p.Message.Content = StripHiddenProtocolTags(p.Message.Content)
 					s.finalizeAssistantMessage(run.BotID, p.Message)
 				}
 			case protocol.SSEEventStopped:
@@ -4328,6 +4449,8 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				run.SetStatusText("")
 				run.SetHasServerStatus(false)
 				var p protocol.SSEErrorPayload
+				var rl SSEErrorRateLimitMeta
+				_ = json.Unmarshal(ev.RawData, &rl)
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					uID, aID := run.GetMessageIDs()
 					if !run.HasVisibleBody() && aID != "" && !s.messageHasPreservedArtifacts(run.BotID, aID) {
@@ -4339,6 +4462,20 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 						if uID != "" {
 							s.setRetryable(uID, true)
 						}
+					}
+					isRateLimited := rl.RateLimited ||
+						strings.EqualFold(strings.TrimSpace(string(p.Code)), "ERR_RATE_LIMITED") ||
+						strings.Contains(strings.ToLower(p.Message), "rate limit") ||
+						strings.Contains(p.Message, "限流") ||
+						strings.Contains(p.Message, "频率")
+					if isRateLimited && uID != "" {
+						s.setRateLimitFailure(RateLimitFailureInfo{
+							BotID:        run.BotID,
+							UserMsgID:    uID,
+							RetryAfterAt: rl.RetryAfterAt,
+							Message:      p.Message,
+							RecordedAt:   time.Now().UTC(),
+						})
 					}
 					s.toast("生成失败", p.Message, "error")
 				}
@@ -4531,6 +4668,50 @@ func (s *AppState) setRetryable(userMsgID string, retryable bool) {
 	})
 }
 
+func (s *AppState) setRateLimitFailure(info RateLimitFailureInfo) {
+	if strings.TrimSpace(info.UserMsgID) == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.cachedRateLimitFails == nil {
+		s.cachedRateLimitFails = make(map[string]RateLimitFailureInfo)
+	}
+	cp := info
+	if info.RetryAfterAt != nil {
+		t := *info.RetryAfterAt
+		cp.RetryAfterAt = &t
+	}
+	s.cachedRateLimitFails[info.UserMsgID] = cp
+	snap := CloneRateLimitFailureMap(s.cachedRateLimitFails)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		s.RateLimitFailures.Set(snap)
+	})
+}
+
+// SetRateLimitFailureForTest records a rate-limit failure for a user message (useful for UI/integration tests).
+func (s *AppState) SetRateLimitFailureForTest(info RateLimitFailureInfo) {
+	s.setRetryable(info.UserMsgID, true)
+	s.setRateLimitFailure(info)
+}
+
+func (s *AppState) clearRateLimitFailure(userMsgID string) {
+	if strings.TrimSpace(userMsgID) == "" {
+		return
+	}
+	s.mu.Lock()
+	if _, ok := s.cachedRateLimitFails[userMsgID]; !ok {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.cachedRateLimitFails, userMsgID)
+	snap := CloneRateLimitFailureMap(s.cachedRateLimitFails)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		s.RateLimitFailures.Set(snap)
+	})
+}
+
 func (s *AppState) syncStreamingFlags() {
 	s.mu.RLock()
 	flags := make(map[string]bool, len(s.activeRuns))
@@ -4586,11 +4767,21 @@ func (s *AppState) resolveMemoryPanelsOnUI(scope protocol.MemoryScope, bID strin
 
 func (s *AppState) LoadMemoryScope(ctx context.Context, scope protocol.MemoryScope, botID *string) error {
 	bID, bs := s.botStateForMemoryScope(scope, botID)
-	resp, err := s.Client.ListMemories(ctx, scope, botID, nil)
+	s.dispatch(func() {
+		for _, panel := range s.resolveMemoryPanelsOnUI(scope, bID, bs) {
+			panel.Loading.Set(true)
+		}
+	})
+	resp, meta, err := s.Client.ListMemoriesV25(ctx, scope, botID, nil)
 	if err != nil {
+		msg := friendlyMemoryError(err)
+		if s.isOffline() {
+			msg = "当前处于离线状态，已展示本地缓存的记忆内容"
+		}
 		s.dispatch(func() {
 			for _, panel := range s.resolveMemoryPanelsOnUI(scope, bID, bs) {
-				panel.Error.Set(err.Error())
+				panel.Loading.Set(false)
+				panel.Error.Set(msg)
 			}
 		})
 		return err
@@ -4603,12 +4794,18 @@ func (s *AppState) LoadMemoryScope(ctx context.Context, scope protocol.MemorySco
 		_ = s.Store.ReplaceMemories(uid, scope, bID, resp.Memories)
 		_ = s.Store.ReplaceBlocklist(uid, scope, bID, bl)
 	}
+	metaCopy := make(map[string]MemoryV25Meta, len(meta))
+	for k, v := range meta {
+		metaCopy[k] = CloneMemoryV25Meta(v)
+	}
 	s.dispatch(func() {
 		for _, panel := range s.resolveMemoryPanelsOnUI(scope, bID, bs) {
 			panel.Memories.Set(resp.Memories)
+			panel.MemoryMeta.Set(metaCopy)
 			panel.Budget.Set(resp.Budget)
 			panel.Revisions.Set(revs)
 			panel.Blocklist.Set(bl)
+			panel.Loading.Set(false)
 			panel.Error.Set("")
 		}
 	})
@@ -4799,12 +4996,43 @@ func (s *AppState) ResolveMemoryConflictUseLatest(ctx context.Context) {
 }
 
 func (s *AppState) DeleteMemory(ctx context.Context, mem protocol.MemoryDTO) error {
+	if s.isOffline() {
+		return errors.New("当前处于离线只读模式，暂无法删除记忆")
+	}
 	if err := s.Client.DeleteMemory(ctx, mem.ID); err != nil {
 		return err
 	}
 	_ = s.LoadMemoryScope(ctx, mem.Scope, mem.BotID)
 	s.toast("记忆已删除", "", "info")
 	return nil
+}
+
+// RestoreMemory promotes an archived cold memory back to active hot memory.
+func (s *AppState) RestoreMemory(ctx context.Context, mem protocol.MemoryDTO) (protocol.MemoryDTO, error) {
+	if s.isOffline() {
+		err := errors.New("当前处于离线只读模式，暂无法恢复记忆")
+		s.toast("无法恢复记忆", err.Error(), "warning")
+		return protocol.MemoryDTO{}, err
+	}
+	bID, bs := s.botStateForMemoryScope(mem.Scope, mem.BotID)
+	hot := protocol.MemoryTierHot
+	updated, err := s.Client.UpdateMemory(ctx, mem.ID, protocol.UpdateMemoryRequest{
+		Tier:    &hot,
+		Version: mem.Version,
+	})
+	if err != nil {
+		msg := friendlyMemoryError(err)
+		s.dispatch(func() {
+			for _, panel := range s.resolveMemoryPanelsOnUI(mem.Scope, bID, bs) {
+				panel.Error.Set(msg)
+			}
+		})
+		s.toast("恢复记忆失败", msg, "error")
+		return protocol.MemoryDTO{}, err
+	}
+	_ = s.LoadMemoryScope(ctx, mem.Scope, mem.BotID)
+	s.toast("记忆已恢复", updated.Content, "info")
+	return updated, nil
 }
 
 func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope protocol.MemoryScope, botID *string) error {
@@ -4985,7 +5213,7 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	settings, err := s.Client.AdminGetSettings(ctx)
+	settings, sleepMeta, err := s.Client.AdminGetSettingsV25(ctx)
 	if err != nil {
 		return err
 	}
@@ -5018,6 +5246,8 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		s.AdminModels.Set(models)
 		st := settings
 		s.AdminSettings.Set(&st)
+		sm := CloneSystemSettingsV25Meta(sleepMeta)
+		s.AdminMemorySleep.Set(&sm)
 		u := usageResp
 		s.AdminUsage.Set(&u)
 		if embErr == nil {
@@ -5043,6 +5273,25 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		}
 	})
 	return nil
+}
+
+// UpdateAdminMemorySleep updates the server's V2.5-A nightly memory sleep consolidation switch/policy.
+func (s *AppState) UpdateAdminMemorySleep(ctx context.Context, cfg MemorySleepPolicyConfig) (SystemSettingsV25Meta, error) {
+	settings, meta, err := s.Client.AdminUpdateSettingsV25(ctx, protocol.UpdateSystemSettingsRequest{}, &cfg)
+	if err != nil {
+		return SystemSettingsV25Meta{}, err
+	}
+	if meta.MemorySleep == nil {
+		cp := cfg
+		meta.MemorySleep = &cp
+	}
+	s.dispatch(func() {
+		st := settings
+		s.AdminSettings.Set(&st)
+		sm := CloneSystemSettingsV25Meta(meta)
+		s.AdminMemorySleep.Set(&sm)
+	})
+	return meta, nil
 }
 
 func mergeMessagesBySeq(base, incoming []protocol.MessageDTO) []protocol.MessageDTO {

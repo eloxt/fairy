@@ -188,6 +188,79 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), sendErr)
 		})
 
+		// V2.5-A Pending Scheduled Send Strip (32px height, 10px radius, 6px gap above composer)
+		ui.Dynamic(func() {
+			ss, ok := sh.App.BotScheduledSends.Get()[bot.ID]
+			if !ok || !ss.IsActive() {
+				return
+			}
+			offline := sh.App.OfflineMode.Get()
+			loc := model.LoadLocationOrLocal(sh.App.LocalTimezone())
+			stripText := model.FormatScheduledSendStripText(ss, loc, time.Now())
+			cancelTip := "取消自动发送"
+			if offline {
+				cancelTip = "离线状态下暂无法修改待发送计划"
+			}
+			ui.Row().
+				Label("待发送计划条").
+				Style(
+					s.Width(s.Fill),
+					s.Height(32),
+					s.Radius(10),
+					s.Background(insetGroupBgColor()),
+					s.BorderWidth(1),
+					s.BorderColor(insetGroupBorderColor()),
+					s.Padding(0, 12),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(8),
+				).
+				Children(func() {
+					ui.Row().
+						Tooltip(ss.Content).
+						Style(s.Align(s.Center), s.Gap(7), s.Grow(1), s.MinWidth(0)).
+						Children(func() {
+							renderIcon(sh, "clock", svgClock, 14, botAccentColor(sh, bot.ID))
+							ui.Text(stripText).Style(
+								s.FontSize(12.5),
+								s.TextColor(s.Palette.TextMuted),
+								s.SingleLine(true),
+								tnumAttr(),
+							)
+						})
+
+					ui.ButtonBase().
+						Label("取消自动发送").
+						Tooltip(cancelTip).
+						Disabled(offline).
+						Style(
+							s.Padding(3, 6),
+							s.Radius(6),
+							s.Background(s.Transparent),
+							s.Hover(s.Background(hoverSurfaceColor())),
+							s.Pressed(s.Scale(0.95)),
+							s.Disabled(s.Opacity(0.42)),
+							s.NoShrink(true),
+							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+						).
+						OnClick(func() {
+							if sh.App.OfflineMode.Peek() {
+								return
+							}
+							go func(bID string) {
+								_ = sh.App.CancelScheduledSend(context.Background(), bID)
+							}(bot.ID)
+						}).
+						Children(func() {
+							ui.Text("取消").Style(
+								s.FontSize(12),
+								s.FontWeight(s.Medium),
+								s.TextColor(s.Palette.TextMuted),
+							)
+						})
+				})
+		})
+
 		// V4.2 / V5.0 Pure-White Floating Capsule Composer: static neutral 1px border in all focus states (no focus highlight ring)
 		ui.Column().Label("消息输入框容器").Style(
 			s.Width(s.Fill),

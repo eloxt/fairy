@@ -111,6 +111,7 @@ var (
 	svgArrowDown    = mustLoadEmbeddedSVG("assets/icons/arrow-down.svg")
 	svgStopSquare   = mustLoadEmbeddedSVG("assets/icons/square.svg")
 	svgPin          = mustLoadEmbeddedSVG("assets/icons/pin.svg")
+	svgClock        = mustLoadEmbeddedSVG("assets/icons/clock.svg")
 	svgHistory      = mustLoadEmbeddedSVG("assets/icons/history.svg")
 	svgBan          = mustLoadEmbeddedSVG("assets/icons/ban.svg")
 	svgChevronLeft  = mustLoadEmbeddedSVG("assets/icons/chevron-left.svg")

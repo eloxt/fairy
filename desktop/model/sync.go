@@ -23,7 +23,7 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 		return context.Canceled
 	}
 
-	boot, err := s.Client.SyncBootstrap(ctx)
+	boot, scheduledSends, err := s.Client.SyncBootstrapV25(ctx)
 	if err != nil {
 		return err
 	}
@@ -69,10 +69,14 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 			s.QuestionBusyIDs.Set(map[string]bool{})
 			s.HighlightedApprovalID.Set("")
 			s.Schedules.Set(protocol.ListSchedulesResponse{})
+			s.ScheduleMeta.Set(map[string]ScheduleV25Meta{})
+			s.BotScheduledSends.Set(map[string]ScheduledSendDTO{})
+			s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
 			s.SchedulesError.Set("")
 			s.AdminOAuthApps.Set(nil)
 			s.AdminMCPServers.Set(nil)
 			s.AdminPersonalMCPPolicy.Set(nil)
+			s.AdminMemorySleep.Set(nil)
 		})
 	}
 	if isStale() {
@@ -90,6 +94,7 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 		_ = s.Store.ReplaceBotSections(boot.User.ID, sortedSections)
 		_ = s.Store.ReplaceBots(boot.User.ID, sortedBots)
 		_ = s.Store.ReplaceMemories(boot.User.ID, protocol.MemoryScopeGlobal, "", boot.GlobalMemories)
+		_ = s.Store.ReplaceScheduledSends(boot.User.ID, scheduledSends)
 		_ = s.Store.SetSyncCursor(boot.User.ID, boot.ChangeSeq)
 	}
 
@@ -126,6 +131,13 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 	s.cachedBotSections = append([]protocol.BotSectionDTO(nil), sortedSections...)
 	s.cachedSelectedBotID = selectedID
 	s.cachedOfflineMode = false
+	ssMap := make(map[string]ScheduledSendDTO, len(scheduledSends))
+	for _, ss := range scheduledSends {
+		if ss.IsActive() {
+			ssMap[ss.BotID] = CloneScheduledSendDTO(ss)
+		}
+	}
+	s.cachedScheduledSends = CloneScheduledSendMap(ssMap)
 	s.mu.Unlock()
 
 	s.LoadLocalToolsForUser(boot.User.ID)
@@ -147,6 +159,7 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 			s.Messages.Set(nil)
 		}
 		s.GlobalMemory.Memories.Set(boot.GlobalMemories)
+		s.BotScheduledSends.Set(CloneScheduledSendMap(ssMap))
 		s.OfflineMode.Set(false)
 		s.emitTotalUnread(sortedBots)
 	})
@@ -350,7 +363,27 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 		}
 		var sc protocol.ScheduleDTO
 		if json.Unmarshal(raw, &sc) == nil && sc.ID != "" {
-			s.UpsertScheduleLocal(sc)
+			var meta ScheduleV25Meta
+			_ = json.Unmarshal(raw, &meta)
+			s.UpsertScheduleLocalWithMeta(sc, &meta)
+		}
+
+	case SyncEntityScheduledSend:
+		if evt.Op == protocol.SyncOpDelete {
+			var payload struct {
+				BotID string `json:"bot_id"`
+			}
+			_ = json.Unmarshal(raw, &payload)
+			targetBot := payload.BotID
+			if targetBot == "" {
+				targetBot = evt.EntityID
+			}
+			s.SetScheduledSendLocal(targetBot, nil)
+			return
+		}
+		var ss ScheduledSendDTO
+		if json.Unmarshal(raw, &ss) == nil && ss.BotID != "" {
+			s.SetScheduledSendLocal(ss.BotID, &ss)
 		}
 	}
 }
@@ -554,13 +587,15 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 
 	case protocol.UserEventRunFinished:
 		var data protocol.RunFinishedEventData
+		var v25 RunFinishedV25Meta
+		_ = json.Unmarshal(rawData, &v25)
 		if json.Unmarshal(rawData, &data) == nil && data.BotID != "" {
 			var botName string
 			if b := s.findBot(data.BotID); b != nil {
 				botName = b.Name
 				b.ActiveRunID = nil
 				if data.Preview != "" {
-					b.LastMessagePreview = data.Preview
+					b.LastMessagePreview = StripHiddenProtocolTags(data.Preview)
 				}
 				s.upsertBotLocal(*b)
 			}
@@ -572,7 +607,8 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 				}
 			}
 			if data.Status == protocol.MessageStatusCompleted && s.OnRunFinishedNotify != nil {
-				s.OnRunFinishedNotify(data.BotID, botName, data.Preview)
+				summary := SanitizeNotificationSummary(v25.NotificationSummary, data.Preview)
+				s.OnRunFinishedNotify(data.BotID, botName, summary)
 			}
 		}
 
@@ -637,11 +673,19 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 
 	case protocol.UserEventScheduleUpdated:
 		var data protocol.ScheduleUpdatedEventData
+		var rawWrap struct {
+			Schedule json.RawMessage `json:"schedule"`
+		}
+		_ = json.Unmarshal(rawData, &rawWrap)
 		if json.Unmarshal(rawData, &data) == nil {
 			if data.Deleted || (data.Schedule != nil && data.Schedule.Status == protocol.ScheduleStatusDeleted) {
 				s.RemoveScheduleLocal(data.ScheduleID)
 			} else if data.Schedule != nil && data.Schedule.ID != "" {
-				s.UpsertScheduleLocal(*data.Schedule)
+				var meta ScheduleV25Meta
+				if len(rawWrap.Schedule) > 0 {
+					_ = json.Unmarshal(rawWrap.Schedule, &meta)
+				}
+				s.UpsertScheduleLocalWithMeta(*data.Schedule, &meta)
 			} else {
 				s.mu.RLock()
 				bgCtx := s.bgCtx
@@ -649,6 +693,18 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 				go func() {
 					_, _ = s.LoadSchedules(bgCtx)
 				}()
+			}
+		}
+
+	case UserEventScheduledSendUpdated:
+		var data ScheduledSendUpdatedEventData
+		if json.Unmarshal(rawData, &data) == nil {
+			botID := data.BotID
+			if botID == "" && data.ScheduledSend != nil {
+				botID = data.ScheduledSend.BotID
+			}
+			if botID != "" {
+				s.SetScheduledSendLocal(botID, data.ScheduledSend)
 			}
 		}
 

@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 
@@ -49,6 +50,7 @@ type DesktopShell struct {
 	notificationsSupported func() bool
 	sendNativeNotification func(opts mygo.NotificationOptions) error
 	appIsActive            func() bool
+	nowFn                  func() time.Time
 }
 
 func NewDesktopShell(sh *ShellUI) *DesktopShell {
@@ -67,7 +69,33 @@ func NewDesktopShell(sh *ShellUI) *DesktopShell {
 			return mygo.NewNotification(opts).Show()
 		},
 		appIsActive: mygo.App.IsActive,
+		nowFn:       time.Now,
 	}
+}
+
+// SetNowFunc overrides the wall clock used for local quiet-hours evaluation (deterministic tests).
+func (d *DesktopShell) SetNowFunc(fn func() time.Time) {
+	d.mu.Lock()
+	if fn == nil {
+		d.nowFn = time.Now
+	} else {
+		d.nowFn = fn
+	}
+	d.mu.Unlock()
+}
+
+func (d *DesktopShell) isWithinQuietHours() bool {
+	if d == nil || d.sh == nil || d.sh.App == nil {
+		return false
+	}
+	d.mu.Lock()
+	fn := d.nowFn
+	d.mu.Unlock()
+	now := time.Now()
+	if fn != nil {
+		now = fn()
+	}
+	return d.sh.App.IsWithinQuietHours(now)
 }
 
 // SetPlatformOS overrides the OS identifier for headless cross-platform lifecycle testing.
@@ -407,6 +435,9 @@ func (d *DesktopShell) NotifyRunFinishedIfUnfocused(botID, botName, preview stri
 	if d.isBotActivelyFocused(botID) {
 		return
 	}
+	if d.isWithinQuietHours() {
+		return
+	}
 	notifID := model.FormatChatNotificationID(botID)
 	if notifID == "" {
 		return
@@ -415,7 +446,8 @@ func (d *DesktopShell) NotifyRunFinishedIfUnfocused(botID, botName, preview stri
 	if title == "" {
 		title = "Fairy"
 	}
-	body := truncateText(preview, 100)
+	cleanPreview := model.SanitizeNotificationSummary(preview, "")
+	body := truncateText(cleanPreview, 100)
 	if body == "" {
 		body = "回复已完成，点击查看"
 	}
@@ -430,6 +462,7 @@ func (d *DesktopShell) NotifyRunFinishedIfUnfocused(botID, botName, preview stri
 // NotifyScheduleTriggered delivers a stateless V2.3 OS notification for a proactive schedule delivery
 // (or an unattended external write confirmation card), degrading gracefully to in-app Toast when
 // native notifications are unsupported or denied.
+// Respects local quiet hours (V2.5-A) without affecting timeline persistence, unread counters, or badges.
 func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEventData) {
 	if strings.TrimSpace(ev.BotID) == "" {
 		return
@@ -437,11 +470,15 @@ func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEven
 	if d.isBotActivelyFocused(ev.BotID) {
 		return
 	}
+	if d.isWithinQuietHours() {
+		return
+	}
 
 	title := strings.TrimSpace(ev.BotName)
 	if title == "" {
 		title = "Fairy"
 	}
+	cleanPreview := model.SanitizeNotificationSummary(ev.Preview, "")
 
 	var notifID, group, body, toastKind string
 	if ev.ApprovalID != nil && strings.TrimSpace(*ev.ApprovalID) != "" {
@@ -451,7 +488,7 @@ func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEven
 		if strings.TrimSpace(ev.ScheduleTitle) != "" {
 			title = title + " · 请求确认"
 		}
-		body = truncateText(ev.Preview, 100)
+		body = truncateText(cleanPreview, 100)
 		if body == "" {
 			body = "定时提醒发起了一项外部写操作，请在 2 小时内确认"
 		}
@@ -459,7 +496,7 @@ func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEven
 		notifID = model.FormatScheduleNotificationID(ev.BotID, ev.ScheduleRunID)
 		group = "fairy-schedule"
 		toastKind = "info"
-		body = truncateText(ev.Preview, 100)
+		body = truncateText(cleanPreview, 100)
 		if body == "" {
 			if strings.TrimSpace(ev.ScheduleTitle) != "" {
 				body = "定时提醒「" + strings.TrimSpace(ev.ScheduleTitle) + "」已送达"

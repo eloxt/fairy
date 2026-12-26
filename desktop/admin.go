@@ -2179,11 +2179,13 @@ func isWebSearchConfigured(cfg *protocol.WebSearchConfigDTO) bool {
 func renderAdminSettingsTab(sh *ShellUI) {
 	tabAlive := true
 	var saveGen uint64
+	var sleepSaveGen uint64
 	var wsSaveGen uint64
 	var wsTestGen uint64
 	ui.OnCleanup(func() {
 		tabAlive = false
 		saveGen++
+		sleepSaveGen++
 		wsSaveGen++
 		wsTestGen++
 	})
@@ -2216,6 +2218,13 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	hotCountSig := ui.NewSignal(initHotCount)
 	softRatioSig := ui.NewSignal(initSoftRatio)
 	maxActiveSchedSig := ui.NewSignal(initMaxActiveSchedules)
+	initSleepEnabled := true
+	if sm := sh.App.AdminMemorySleep.Peek(); sm != nil && sm.MemorySleep != nil {
+		initSleepEnabled = sm.MemorySleep.Enabled
+	}
+	memorySleepEnabledSig := ui.NewSignal(initSleepEnabled)
+	memorySleepSaving := ui.NewSignal(false)
+	memorySleepSyncing := false
 	savedNote := ui.NewSignal("")
 	errNote := ui.NewSignal("")
 	saving := ui.NewSignal(false)
@@ -2299,6 +2308,60 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		return sh.App.AdminWebSearchConfig.Get()
 	}, func(cfg, _ *protocol.WebSearchConfigDTO) {
 		applyWebSearchConfig(cfg)
+	})
+
+	ui.Watch(func() *model.SystemSettingsV25Meta {
+		if sh.App.AdminMemorySleep == nil {
+			return nil
+		}
+		return sh.App.AdminMemorySleep.Get()
+	}, func(meta, _ *model.SystemSettingsV25Meta) {
+		if meta != nil && meta.MemorySleep != nil {
+			memorySleepSyncing = true
+			memorySleepEnabledSig.Set(meta.MemorySleep.Enabled)
+			memorySleepSyncing = false
+		}
+	})
+
+	sleepSwitchInit := false
+	ui.Watch(memorySleepEnabledSig.Get, func(on, prev bool) {
+		if !sleepSwitchInit {
+			sleepSwitchInit = true
+			return
+		}
+		if memorySleepSyncing || on == prev {
+			return
+		}
+		sleepCfg := model.DefaultMemorySleepPolicy()
+		if sh.App.AdminMemorySleep != nil {
+			if cur := sh.App.AdminMemorySleep.Peek(); cur != nil && cur.MemorySleep != nil {
+				sleepCfg = *cur.MemorySleep
+			}
+		}
+		sleepCfg.Enabled = on
+		sleepSaveGen++
+		gen := sleepSaveGen
+		startUID := currentAccountID()
+		memorySleepSaving.Set(true)
+		errNote.Set("")
+		savedNote.Set("")
+		go func(cfg model.MemorySleepPolicyConfig, prevVal bool) {
+			_, err := sh.App.UpdateAdminMemorySleep(context.Background(), cfg)
+			sh.App.RunOnUI(func() {
+				if !tabAlive || sleepSaveGen != gen || currentAccountID() != startUID {
+					return
+				}
+				memorySleepSaving.Set(false)
+				if err != nil {
+					memorySleepSyncing = true
+					memorySleepEnabledSig.Set(prevVal)
+					memorySleepSyncing = false
+					errNote.Set("更新夜间记忆自动整理失败：" + formatAdminAPIError(err))
+					return
+				}
+				savedNote.Set("记忆长期治理设置已更新")
+			})
+		}(sleepCfg, prev)
 	})
 
 	userWatchInit := false
@@ -2727,12 +2790,20 @@ func renderAdminSettingsTab(sh *ShellUI) {
 						},
 						SchedulePolicy: &schedPolicy,
 					}
+					sleepCfg := model.DefaultMemorySleepPolicy()
+					if sh.App.AdminMemorySleep != nil {
+						if cur := sh.App.AdminMemorySleep.Peek(); cur != nil && cur.MemorySleep != nil {
+							sleepCfg = *cur.MemorySleep
+						}
+					}
+					sleepCfg.Enabled = memorySleepEnabledSig.Peek()
+
 					saveGen++
 					gen := saveGen
 					startUID := currentAccountID()
 					saving.Set(true)
 					go func() {
-						updated, err := sh.App.Client.AdminUpdateSettings(context.Background(), req)
+						updated, sleepMeta, err := sh.App.Client.AdminUpdateSettingsV25(context.Background(), req, &sleepCfg)
 						sh.App.RunOnUI(func() {
 							if !tabAlive || saveGen != gen || currentAccountID() != startUID {
 								return
@@ -2743,10 +2814,47 @@ func renderAdminSettingsTab(sh *ShellUI) {
 								return
 							}
 							sh.App.AdminSettings.Set(&updated)
+							if sleepMeta.MemorySleep == nil {
+								cp := sleepCfg
+								sleepMeta.MemorySleep = &cp
+							}
+							sm := model.CloneSystemSettingsV25Meta(sleepMeta)
+							sh.App.AdminMemorySleep.Set(&sm)
 							errNote.Set("")
 							savedNote.Set("系统设置已更新")
 						})
 					}()
+				})
+			})
+
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("记忆长期治理", nil)
+				insetGroup(func() {
+					insetRow(
+						"夜间记忆自动整理",
+						"每日凌晨按用户本地时区自动归并冗余记忆与归档过期项（置顶与「不再记住」项始终豁免）",
+						false,
+						func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(12)).Children(func() {
+								ui.Text(func() string {
+									var ov *model.MemorySleepOverviewDTO
+									if sh.App.AdminMemorySleep != nil {
+										if sm := sh.App.AdminMemorySleep.Get(); sm != nil {
+											ov = sm.MemorySleepStatus
+										}
+									}
+									return model.FormatMemorySleepOverview(ov, model.LoadLocationOrLocal(sh.App.LocalTimezone()), time.Now())
+								}).Style(
+									s.FontSize(12),
+									s.TextColor(s.Palette.TextMuted),
+									s.SingleLine(true),
+									tnumAttr(),
+								)
+								sw := ui.Switch(memorySleepEnabledSig, "").Label("夜间记忆自动整理")
+								sw.Disabled(memorySleepSaving.Get)
+							})
+						},
+					)
 				})
 			})
 		})

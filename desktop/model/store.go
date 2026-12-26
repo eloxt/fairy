@@ -152,6 +152,9 @@ type LocalPrefs struct {
 	SidebarCompact      bool     // 88px icon-only rail mode, default false
 	InspectorWidth      float32  // 248..420, default 282
 	CollapsedSectionIDs []string // locally remembered collapsed section IDs
+	QuietHoursEnabled   bool     // V2.5-A local quiet hours (default false)
+	QuietHoursStart     int      // 0..23, default 23 (23:00)
+	QuietHoursEnd       int      // 0..23, default 8 (08:00)
 }
 
 // LocalStore provides zero-cgo SQLite local caching isolated strictly by user_id.
@@ -305,10 +308,20 @@ func (s *LocalStore) migrate() error {
 			bot_id TEXT NOT NULL,
 			status TEXT NOT NULL,
 			payload TEXT NOT NULL,
+			silent_if_no_change INTEGER NOT NULL DEFAULT 0,
+			last_check_status TEXT NOT NULL DEFAULT '',
+			last_checked_at INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL,
 			PRIMARY KEY (user_id, schedule_id)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_cached_schedules_user_bot ON cached_schedules (user_id, bot_id, status);`,
+		`CREATE TABLE IF NOT EXISTS cached_scheduled_sends (
+			user_id TEXT NOT NULL,
+			bot_id TEXT NOT NULL,
+			payload TEXT NOT NULL,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, bot_id)
+		);`,
 		`CREATE TABLE IF NOT EXISTS local_tool_settings (
 			user_id TEXT PRIMARY KEY,
 			payload TEXT NOT NULL,
@@ -334,6 +347,53 @@ func (s *LocalStore) migrate() error {
 	}
 	if err := s.ensureDraftsAttachmentColumn(); err != nil {
 		return err
+	}
+	if err := s.ensureCachedSchedulesV25Columns(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureCachedSchedulesV25Columns idempotently migrates pre-V2.5-A local SQLite databases
+// by adding silent_if_no_change, last_check_status, and last_checked_at columns to cached_schedules.
+func (s *LocalStore) ensureCachedSchedulesV25Columns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(cached_schedules)`)
+	if err != nil {
+		return fmt.Errorf("sqlite pragma table_info(cached_schedules): %w", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("sqlite scan table_info(cached_schedules): %w", scanErr)
+		}
+		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("sqlite table_info(cached_schedules) rows: %w", err)
+	}
+	_ = rows.Close()
+
+	if !cols["silent_if_no_change"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_schedules ADD COLUMN silent_if_no_change INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("sqlite add cached_schedules.silent_if_no_change: %w", err)
+		}
+	}
+	if !cols["last_check_status"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_schedules ADD COLUMN last_check_status TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("sqlite add cached_schedules.last_check_status: %w", err)
+		}
+	}
+	if !cols["last_checked_at"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_schedules ADD COLUMN last_checked_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("sqlite add cached_schedules.last_checked_at: %w", err)
+		}
 	}
 	return nil
 }
@@ -474,13 +534,16 @@ func (s *LocalStore) setMeta(key, value string) error {
 
 func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 	p := LocalPrefs{
-		ServerURL:      DefaultServerURL,
-		GlobalShortcut: "CommandOrControl+Shift+F",
-		AutoUpdate:     true,
-		Appearance:     "auto",
-		SidebarWidth:   DefaultSidebarWidth,
-		SidebarCompact: false,
-		InspectorWidth: DefaultInspectorWidth,
+		ServerURL:         DefaultServerURL,
+		GlobalShortcut:    "CommandOrControl+Shift+F",
+		AutoUpdate:        true,
+		Appearance:        "auto",
+		SidebarWidth:      DefaultSidebarWidth,
+		SidebarCompact:    false,
+		InspectorWidth:    DefaultInspectorWidth,
+		QuietHoursEnabled: false,
+		QuietHoursStart:   DefaultQuietHoursStart,
+		QuietHoursEnd:     DefaultQuietHoursEnd,
 	}
 	// V4.7: Do NOT read legacy server_url from SQLite meta so stale local test addresses
 	// never hijack the production DefaultServerURL (https://fairy.eloxt.cn).
@@ -525,6 +588,19 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 		var ids []string
 		if json.Unmarshal([]byte(v), &ids) == nil {
 			p.CollapsedSectionIDs = normalizeSectionIDList(ids)
+		}
+	}
+	if v, err := s.getMeta("quiet_hours_enabled"); err == nil && strings.TrimSpace(v) != "" {
+		p.QuietHoursEnabled = v == "1" || strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	if v, err := s.getMeta("quiet_hours_start"); err == nil && strings.TrimSpace(v) != "" {
+		if n, parseErr := strconv.Atoi(strings.TrimSpace(v)); parseErr == nil {
+			p.QuietHoursStart = NormalizeQuietHour(n, DefaultQuietHoursStart)
+		}
+	}
+	if v, err := s.getMeta("quiet_hours_end"); err == nil && strings.TrimSpace(v) != "" {
+		if n, parseErr := strconv.Atoi(strings.TrimSpace(v)); parseErr == nil {
+			p.QuietHoursEnd = NormalizeQuietHour(n, DefaultQuietHoursEnd)
 		}
 	}
 	return p, nil
@@ -600,6 +676,19 @@ func (s *LocalStore) SavePrefs(p LocalPrefs) error {
 		return err
 	}
 	if err := s.setMeta("collapsed_section_ids", string(collapsedJSON)); err != nil {
+		return err
+	}
+	qhEnabled := "0"
+	if p.QuietHoursEnabled {
+		qhEnabled = "1"
+	}
+	if err := s.setMeta("quiet_hours_enabled", qhEnabled); err != nil {
+		return err
+	}
+	if err := s.setMeta("quiet_hours_start", strconv.Itoa(NormalizeQuietHour(p.QuietHoursStart, DefaultQuietHoursStart))); err != nil {
+		return err
+	}
+	if err := s.setMeta("quiet_hours_end", strconv.Itoa(NormalizeQuietHour(p.QuietHoursEnd, DefaultQuietHoursEnd))); err != nil {
 		return err
 	}
 	return nil
@@ -985,6 +1074,9 @@ func (s *LocalStore) DeleteBot(userID, botID string) error {
 	if _, err := tx.Exec(`DELETE FROM cached_schedules WHERE user_id = ? AND bot_id = ?`, userID, botID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM cached_scheduled_sends WHERE user_id = ? AND bot_id = ?`, userID, botID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -1367,6 +1459,10 @@ func (s *LocalStore) LoadBotConnectors(userID, botID string) ([]protocol.BotConn
 }
 
 func (s *LocalStore) ReplaceSchedules(userID string, resp protocol.ListSchedulesResponse) error {
+	return s.ReplaceSchedulesWithMeta(userID, resp, nil)
+}
+
+func (s *LocalStore) ReplaceSchedulesWithMeta(userID string, resp protocol.ListSchedulesResponse, meta map[string]ScheduleV25Meta) error {
 	if strings.TrimSpace(userID) == "" {
 		return nil
 	}
@@ -1388,10 +1484,22 @@ func (s *LocalStore) ReplaceSchedules(userID string, resp protocol.ListSchedules
 			if err != nil {
 				return err
 			}
+			var m ScheduleV25Meta
+			if meta != nil {
+				m = meta[sc.ID]
+			}
+			silentInt := 0
+			if m.SilentIfNoChange {
+				silentInt = 1
+			}
+			var lastCheckedUnix int64
+			if m.LastCheckedAt != nil && !m.LastCheckedAt.IsZero() {
+				lastCheckedUnix = m.LastCheckedAt.UTC().Unix()
+			}
 			if _, err := tx.Exec(
-				`INSERT INTO cached_schedules(user_id, schedule_id, bot_id, status, payload, updated_at) VALUES(?, ?, ?, ?, ?, ?)
-				 ON CONFLICT(user_id, schedule_id) DO UPDATE SET bot_id=excluded.bot_id, status=excluded.status, payload=excluded.payload, updated_at=excluded.updated_at`,
-				userID, sc.ID, sc.BotID, string(sc.Status), string(raw), now,
+				`INSERT INTO cached_schedules(user_id, schedule_id, bot_id, status, payload, silent_if_no_change, last_check_status, last_checked_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(user_id, schedule_id) DO UPDATE SET bot_id=excluded.bot_id, status=excluded.status, payload=excluded.payload, silent_if_no_change=excluded.silent_if_no_change, last_check_status=excluded.last_check_status, last_checked_at=excluded.last_checked_at, updated_at=excluded.updated_at`,
+				userID, sc.ID, sc.BotID, string(sc.Status), string(raw), silentInt, string(m.LastCheckStatus), lastCheckedUnix, now,
 			); err != nil {
 				return err
 			}
@@ -1429,6 +1537,33 @@ func (s *LocalStore) UpsertSchedule(userID string, sc protocol.ScheduleDTO) erro
 	return err
 }
 
+func (s *LocalStore) UpsertScheduleWithMeta(userID string, sc protocol.ScheduleDTO, meta ScheduleV25Meta) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(sc.ID) == "" {
+		return nil
+	}
+	if sc.Status == protocol.ScheduleStatusDeleted {
+		return s.DeleteSchedule(userID, sc.ID)
+	}
+	raw, err := json.Marshal(sc)
+	if err != nil {
+		return err
+	}
+	silentInt := 0
+	if meta.SilentIfNoChange {
+		silentInt = 1
+	}
+	var lastCheckedUnix int64
+	if meta.LastCheckedAt != nil && !meta.LastCheckedAt.IsZero() {
+		lastCheckedUnix = meta.LastCheckedAt.UTC().Unix()
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO cached_schedules(user_id, schedule_id, bot_id, status, payload, silent_if_no_change, last_check_status, last_checked_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id, schedule_id) DO UPDATE SET bot_id=excluded.bot_id, status=excluded.status, payload=excluded.payload, silent_if_no_change=excluded.silent_if_no_change, last_check_status=excluded.last_check_status, last_checked_at=excluded.last_checked_at, updated_at=excluded.updated_at`,
+		userID, sc.ID, sc.BotID, string(sc.Status), string(raw), silentInt, string(meta.LastCheckStatus), lastCheckedUnix, time.Now().UTC().Unix(),
+	)
+	return err
+}
+
 func (s *LocalStore) DeleteSchedule(userID, scheduleID string) error {
 	if strings.TrimSpace(userID) == "" || strings.TrimSpace(scheduleID) == "" {
 		return nil
@@ -1438,19 +1573,28 @@ func (s *LocalStore) DeleteSchedule(userID, scheduleID string) error {
 }
 
 func (s *LocalStore) ListSchedules(userID string) (protocol.ListSchedulesResponse, error) {
+	resp, _, err := s.ListSchedulesWithMeta(userID)
+	return resp, err
+}
+
+func (s *LocalStore) ListSchedulesWithMeta(userID string) (protocol.ListSchedulesResponse, map[string]ScheduleV25Meta, error) {
 	if strings.TrimSpace(userID) == "" {
-		return protocol.ListSchedulesResponse{}, nil
+		return protocol.ListSchedulesResponse{}, map[string]ScheduleV25Meta{}, nil
 	}
-	rows, err := s.db.Query(`SELECT payload FROM cached_schedules WHERE user_id = ?`, userID)
+	rows, err := s.db.Query(`SELECT payload, silent_if_no_change, last_check_status, last_checked_at FROM cached_schedules WHERE user_id = ?`, userID)
 	if err != nil {
-		return protocol.ListSchedulesResponse{}, err
+		return protocol.ListSchedulesResponse{}, nil, err
 	}
 	defer rows.Close()
 	resp := protocol.ListSchedulesResponse{}
+	meta := make(map[string]ScheduleV25Meta)
 	for rows.Next() {
 		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return protocol.ListSchedulesResponse{}, err
+		var silentInt int
+		var lastStatus string
+		var lastCheckedUnix int64
+		if err := rows.Scan(&raw, &silentInt, &lastStatus, &lastCheckedUnix); err != nil {
+			return protocol.ListSchedulesResponse{}, nil, err
 		}
 		var sc protocol.ScheduleDTO
 		if json.Unmarshal([]byte(raw), &sc) == nil && sc.ID != "" {
@@ -1462,12 +1606,110 @@ func (s *LocalStore) ListSchedules(userID string) (protocol.ListSchedulesRespons
 			case protocol.ScheduleStatusCompleted:
 				resp.Completed = append(resp.Completed, sc)
 			}
+			var m ScheduleV25Meta
+			_ = json.Unmarshal([]byte(raw), &m)
+			if silentInt != 0 {
+				m.SilentIfNoChange = true
+			}
+			if strings.TrimSpace(lastStatus) != "" {
+				m.LastCheckStatus = ScheduleCheckStatus(strings.TrimSpace(lastStatus))
+			}
+			if lastCheckedUnix > 0 {
+				t := time.Unix(lastCheckedUnix, 0).UTC()
+				m.LastCheckedAt = &t
+			}
+			meta[sc.ID] = m
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return protocol.ListSchedulesResponse{}, err
+		return protocol.ListSchedulesResponse{}, nil, err
 	}
-	return normalizeSchedulesResponse(resp), nil
+	return normalizeSchedulesResponse(resp), meta, nil
+}
+
+func (s *LocalStore) ReplaceScheduledSends(userID string, items []ScheduledSendDTO) error {
+	if strings.TrimSpace(userID) == "" {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM cached_scheduled_sends WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Unix()
+	for _, item := range items {
+		if !item.IsActive() {
+			continue
+		}
+		raw, err := json.Marshal(item)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO cached_scheduled_sends(user_id, bot_id, payload, updated_at) VALUES(?, ?, ?, ?)
+			 ON CONFLICT(user_id, bot_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
+			userID, item.BotID, string(raw), now,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *LocalStore) UpsertScheduledSend(userID string, item ScheduledSendDTO) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(item.BotID) == "" {
+		return nil
+	}
+	if !item.IsActive() {
+		return s.DeleteScheduledSend(userID, item.BotID)
+	}
+	raw, err := json.Marshal(item)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO cached_scheduled_sends(user_id, bot_id, payload, updated_at) VALUES(?, ?, ?, ?)
+		 ON CONFLICT(user_id, bot_id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
+		userID, item.BotID, string(raw), time.Now().UTC().Unix(),
+	)
+	return err
+}
+
+func (s *LocalStore) DeleteScheduledSend(userID, botID string) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(botID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM cached_scheduled_sends WHERE user_id = ? AND bot_id = ?`, userID, botID)
+	return err
+}
+
+func (s *LocalStore) ListScheduledSends(userID string) (map[string]ScheduledSendDTO, error) {
+	out := make(map[string]ScheduledSendDTO)
+	if strings.TrimSpace(userID) == "" {
+		return out, nil
+	}
+	rows, err := s.db.Query(`SELECT bot_id, payload FROM cached_scheduled_sends WHERE user_id = ?`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var botID, raw string
+		if err := rows.Scan(&botID, &raw); err != nil {
+			return nil, err
+		}
+		var item ScheduledSendDTO
+		if json.Unmarshal([]byte(raw), &item) == nil && item.IsActive() {
+			if item.BotID == "" {
+				item.BotID = botID
+			}
+			out[item.BotID] = item
+		}
+	}
+	return out, rows.Err()
 }
 
 // GetOrCreateClientInstanceID returns the persistent unique desktop device instance ID.
@@ -1572,7 +1814,7 @@ func (s *LocalStore) ClearUserData(userID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "cached_connections", "cached_bot_connectors", "cached_schedules", "checklist_item_states", "local_tool_settings", "sync_cursors", "drafts"} {
+	for _, tbl := range []string{"cached_users", "cached_user_avatars", "cached_attachment_thumbs", "cached_bot_sections", "cached_bots", "cached_messages", "cached_memories", "cached_blocklist", "cached_connections", "cached_bot_connectors", "cached_schedules", "cached_scheduled_sends", "checklist_item_states", "local_tool_settings", "sync_cursors", "drafts"} {
 		if _, err := tx.Exec(`DELETE FROM `+tbl+` WHERE user_id = ?`, userID); err != nil {
 			return err
 		}
