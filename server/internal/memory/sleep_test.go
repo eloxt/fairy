@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -732,4 +734,137 @@ func TestSleepConsolidator_ManualLockPerUserAndFailClosedOnListError(t *testing.
 	if len(runsC) != 0 {
 		t.Fatalf("expected 0 sleep runs created when ListMemorySleepRuns errors, got %d", len(runsC))
 	}
+}
+
+func TestSleepConsolidator_ShardedManualLocksMutexIsolationAndConstantMemory(t *testing.T) {
+	ctx := context.Background()
+	base := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	defer bus.Close()
+
+	uSame, _ := base.CreateUser(ctx, store.User{ID: "u-shard-same", Email: "same@test.local", Status: protocol.UserStatusActive, Timezone: "Asia/Shanghai"})
+	uDiff1, _ := base.CreateUser(ctx, store.User{ID: "u-shard-alpha", Email: "alpha@test.local", Status: protocol.UserStatusActive, Timezone: "Asia/Shanghai"})
+	// Pick a second user ID guaranteed to map to a distinct shard from uDiff1.
+	uDiff2ID := "u-shard-beta"
+	if manualLockShardIndex(uDiff1.ID, 256) == manualLockShardIndex(uDiff2ID, 256) {
+		uDiff2ID = "u-shard-gamma-alt"
+	}
+	uDiff2, _ := base.CreateUser(ctx, store.User{ID: uDiff2ID, Email: "beta@test.local", Status: protocol.UserStatusActive, Timezone: "Asia/Shanghai"})
+
+	if manualLockShardIndex(uDiff1.ID, 256) == manualLockShardIndex(uDiff2.ID, 256) {
+		t.Fatalf("expected distinct shards for %q and %q", uDiff1.ID, uDiff2.ID)
+	}
+
+	var sameConcurrent atomic.Int32
+	var sameMaxConcurrent atomic.Int32
+	sameEntered := make(chan struct{}, 1)
+	releaseSame := make(chan struct{})
+	diff1Entered := make(chan struct{})
+	releaseDiff1 := make(chan struct{})
+
+	hookSt := &sleepHookStore{
+		Store: base,
+		onListRuns: func(ctx context.Context, userID string, limit int) ([]store.MemorySleepRun, error) {
+			switch userID {
+			case uSame.ID:
+				cur := sameConcurrent.Add(1)
+				for {
+					prev := sameMaxConcurrent.Load()
+					if cur <= prev || sameMaxConcurrent.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				select {
+				case sameEntered <- struct{}{}:
+					<-releaseSame
+				default:
+				}
+				res, err := base.ListMemorySleepRuns(ctx, userID, limit)
+				sameConcurrent.Add(-1)
+				return res, err
+			case uDiff1.ID:
+				close(diff1Entered)
+				<-releaseDiff1
+				return base.ListMemorySleepRuns(ctx, userID, limit)
+			default:
+				return base.ListMemorySleepRuns(ctx, userID, limit)
+			}
+		},
+	}
+
+	sc := NewSleepConsolidator(hookSt, bus, nil, usage.NewService(hookSt), nil)
+	if len(sc.manualLockShards) != 256 {
+		t.Fatalf("expected fixed 256 sharded locks, got %d", len(sc.manualLockShards))
+	}
+	now := time.Date(2026, 12, 26, 5, 0, 0, 0, time.UTC)
+
+	// 1. Same user concurrent manual triggers are strictly serialized (max in-flight == 1, second hits cooldown/conflict).
+	errCh := make(chan error, 2)
+	go func() {
+		_, err := sc.RunForUser(ctx, uSame.ID, store.MemorySleepTriggerManual, now)
+		errCh <- err
+	}()
+	<-sameEntered
+	go func() {
+		_, err := sc.RunForUser(ctx, uSame.ID, store.MemorySleepTriggerManual, now)
+		errCh <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(releaseSame)
+	err1, err2 := <-errCh, <-errCh
+	if sameMaxConcurrent.Load() != 1 {
+		t.Fatalf("expected same-user manual lock to serialize ListMemorySleepRuns (max=1), got max=%d", sameMaxConcurrent.Load())
+	}
+	successes := 0
+	if err1 == nil {
+		successes++
+	}
+	if err2 == nil {
+		successes++
+	}
+	if successes != 1 {
+		t.Fatalf("expected exactly 1 succeeded manual run and 1 rejected (409/429) for concurrent same-user triggers, got err1=%v err2=%v", err1, err2)
+	}
+
+	// 2. Different-shard users do NOT block each other.
+	doneDiff1 := make(chan error, 1)
+	go func() {
+		_, err := sc.RunForUser(ctx, uDiff1.ID, store.MemorySleepTriggerManual, now)
+		doneDiff1 <- err
+	}()
+	<-diff1Entered
+
+	doneDiff2 := make(chan error, 1)
+	go func() {
+		_, err := sc.RunForUser(ctx, uDiff2.ID, store.MemorySleepTriggerManual, now)
+		doneDiff2 <- err
+	}()
+	select {
+	case err := <-doneDiff2:
+		if err != nil {
+			close(releaseDiff1)
+			t.Fatalf("different-shard user failed while first user held shard lock: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		close(releaseDiff1)
+		t.Fatal("different-shard user blocked on unrelated user's shard lock")
+	}
+	close(releaseDiff1)
+	if err := <-doneDiff1; err != nil {
+		t.Fatalf("first user manual sleep run failed: %v", err)
+	}
+
+	// 3. Concurrency & O(1) memory smoke across 2,000 distinct user IDs under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 250; i++ {
+				unlock := sc.lockManualUser(fmt.Sprintf("user-o1-%d-%d", worker, i))
+				unlock()
+			}
+		}(g)
+	}
+	wg.Wait()
 }

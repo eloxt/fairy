@@ -3935,19 +3935,33 @@ func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
 			Message:    "默认 Fairy 助手不可删除",
 		}
 	}
-	if err := s.Client.DeleteBot(ctx, botID); err != nil {
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	if err := s.Client.DeleteBot(reqCtx, botID); err != nil {
 		return err
 	}
-	s.removeBotLocal(ctx, botID)
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
+	}
+	s.removeBotLocal(reqCtx, botID)
 	return nil
 }
 
 // --- Messaging, Streaming, Stop, Retry, Pagination & Search ---
 
 func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
 	oldest, ok := s.oldestCachedMessageSeq(botID)
 	if !ok {
-		if uid := s.currentUserID(); uid != "" && s.Store != nil {
+		if uid != "" && s.Store != nil {
 			if cached, err := s.Store.ListMessages(uid, botID, 100); err == nil && len(cached) > 0 {
 				oldest = cached[0].Seq
 				ok = true
@@ -3957,15 +3971,31 @@ func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
 	if !ok {
 		return nil
 	}
-	resp, err := s.Client.ListMessages(ctx, botID, ListMessagesOptions{
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	resp, err := s.Client.ListMessages(reqCtx, botID, ListMessagesOptions{
 		BeforeSeq: &oldest,
 		Limit:     50,
 	})
 	if err != nil {
 		return err
 	}
-	if uid := s.currentUserID(); uid != "" && s.Store != nil {
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
+	}
+	if uid != "" && s.Store != nil {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return context.Canceled
+		}
 		_ = s.Store.UpsertMessages(uid, resp.Messages)
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
 	}
 	bs := s.peekBotState(botID)
 	if s.ledger != nil {
@@ -3977,6 +4007,9 @@ func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
 		s.mergeCachedMessagesIfSelected(botID, resp.Messages)
 	}
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
 		if bs != nil {
 			bs.Messages.Set(mergeMessagesBySeq(resp.Messages, bs.Messages.Peek()))
 			bs.HasMoreBefore.Set(resp.HasMoreBefore)
@@ -4001,22 +4034,48 @@ func (s *AppState) JumpToMessage(ctx context.Context, botID string, seq int64) e
 // JumpToMessageForBot loads messages around seq for botID into its BotChatState
 // (and mirrors to main window signals when SelectedBotID == botID) without switching SelectedBotID.
 func (s *AppState) JumpToMessageForBot(ctx context.Context, botID string, seq int64) error {
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+
 	fetchStartedAt := time.Now()
-	resp, err := s.Client.ListMessages(ctx, botID, ListMessagesOptions{
+	resp, err := s.Client.ListMessages(reqCtx, botID, ListMessagesOptions{
 		AroundSeq: &seq,
 		Limit:     50,
 	})
 	if err != nil {
 		return err
 	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
+	}
+
 	reconciled := s.reconcileLoadedMessagesAt(botID, resp.Messages, fetchStartedAt)
-	if uid := s.currentUserID(); uid != "" && s.Store != nil {
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
+	}
+	if uid != "" && s.Store != nil {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return context.Canceled
+		}
 		_ = s.Store.UpsertMessages(uid, reconciled)
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
 	}
 	bs := s.BotState(botID)
 	s.setCachedBotMessages(botID, reconciled)
 	s.setCachedMessagesIfSelected(botID, reconciled)
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
 		if bs != nil {
 			bs.Messages.Set(reconciled)
 			bs.HasMoreBefore.Set(resp.HasMoreBefore)
@@ -4219,12 +4278,21 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		}
 	}
 	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+
 	prevRL, hadRL := s.RateLimitFailureFor(userMsg.ID)
 	s.setRetryable(userMsg.ID, false)
 	s.clearRateLimitFailure(userMsg.ID)
-	resp, err := s.Client.RetryMessage(ctx, botID, userMsg.ID)
+	resp, err := s.Client.RetryMessage(reqCtx, botID, userMsg.ID)
 	if err != nil {
-		if s.isCurrentAuthGen(authGen) {
+		if s.isCurrentAuthGen(authGen) && s.currentUserID() == uid {
 			s.setRetryable(userMsg.ID, true)
 			if hadRL {
 				s.setRateLimitFailure(prevRL)
@@ -4232,17 +4300,25 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		}
 		return protocol.SendMessageResponse{}, err
 	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 
 	// Invalidate any earlier in-flight LoadBotConversation snapshot for this bot.
 	s.nextBotLoadSeq(botID)
 
 	// Mark any prior failed assistant reply for this user turn as superseded immediately
 	// in both SQLite cache and the active UI timeline while keeping userMsg's ID/Seq quote anchor intact.
-	uid := s.currentUserID()
 	var storeSuperseded []protocol.MessageDTO
 	if uid != "" && s.Store != nil {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return protocol.SendMessageResponse{}, context.Canceled
+		}
 		if cached, listErr := s.Store.ListMessages(uid, botID, 100); listErr == nil {
 			storeSuperseded = collectFailedAssistantForTurn(cached, userMsg, resp.AssistantMessage.ID)
+		}
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return protocol.SendMessageResponse{}, context.Canceled
 		}
 		storeBatch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+2)
 		storeBatch = append(storeBatch, storeSuperseded...)
@@ -4251,6 +4327,10 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 	}
 	bs := s.peekBotState(botID)
 	s.mu.Lock()
+	if s.authGen != authGen || s.cachedUserID != uid {
+		s.mu.Unlock()
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 	if s.cachedBotMessages == nil {
 		s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
 	}
@@ -4283,6 +4363,9 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 	}
 	s.mu.Unlock()
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
 		if bs != nil {
 			cur := bs.Messages.Peek()
 			uiSup := collectFailedAssistantForTurn(cur, userMsg, resp.AssistantMessage.ID)
@@ -4303,6 +4386,9 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		batch = append(batch, resp.UserMessage, resp.AssistantMessage)
 		s.Messages.Set(mergeMessagesBySeq(cur, batch))
 	})
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
 	return resp, nil
 }
@@ -4322,9 +4408,21 @@ func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunR
 	if run == nil {
 		return protocol.StopRunResponse{}, nil
 	}
-	resp, err := s.Client.StopRun(ctx, run.RunID)
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.StopRunResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	resp, err := s.Client.StopRun(reqCtx, run.RunID)
 	if err != nil {
 		return resp, err
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return resp, context.Canceled
 	}
 
 	// Do NOT immediately cancel SSE; wait for server terminal stopped/done event
@@ -4334,6 +4432,9 @@ func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunR
 
 	select {
 	case <-run.finishedCh:
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return resp, context.Canceled
+		}
 		if resp.EmptyCanceled {
 			uID, aID := run.GetMessageIDs()
 			s.handleEmptyCanceled(botID, uID, aID)
@@ -4342,15 +4443,21 @@ func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunR
 		if run.Cancel != nil {
 			run.Cancel()
 		}
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return resp, context.Canceled
+		}
 		if resp.EmptyCanceled {
 			uID, aID := run.GetMessageIDs()
 			s.handleEmptyCanceled(botID, uID, aID)
 		} else {
 			s.markStreamingAssistantStopped(botID, run)
 		}
-	case <-ctx.Done():
+	case <-reqCtx.Done():
 		if run.Cancel != nil {
 			run.Cancel()
+		}
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return resp, context.Canceled
 		}
 		if resp.EmptyCanceled {
 			uID, aID := run.GetMessageIDs()

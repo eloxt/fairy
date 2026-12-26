@@ -263,3 +263,149 @@ func TestHydrateAndResolveQuickChatBotIDReadsMutexCache(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+// TestRetryAndJumpInFlightSessionGuardZeroCrossAccountPollution validates [R2-P1-1]:
+// When User A has in-flight RetryUserMessage and JumpToMessageForBot calls and logs out /
+// switches to User B before they return, both calls are canceled/dropped cleanly with zero
+// pollution to User B's SQLite, MessageLedger, cachedBotMessages, UI signals, or active SSE runs.
+func TestRetryAndJumpInFlightSessionGuardZeroCrossAccountPollution(t *testing.T) {
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	var sseHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/bots/bot-shared/messages/u-retry-A/retry":
+			started <- "retry"
+			<-release
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.SendMessageResponse{
+				UserMessage: protocol.MessageDTO{
+					ID: "u-retry-A", BotID: "bot-shared", Seq: 41,
+					Role: protocol.MessageRoleUser, Content: "Account A retry prompt",
+				},
+				AssistantMessage: protocol.MessageDTO{
+					ID: "a-retry-leak", BotID: "bot-shared", Seq: 42,
+					Role: protocol.MessageRoleAssistant, Status: protocol.MessageStatusStreaming,
+				},
+				RunID: "run-retry-leak",
+			}))
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bots/bot-shared/messages":
+			started <- "jump"
+			<-release
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ListMessagesResponse{
+				Messages: []protocol.MessageDTO{
+					{
+						ID: "u-jump-leak", BotID: "bot-shared", Seq: 12,
+						Role: protocol.MessageRoleUser, Content: "Account A jump secret",
+					},
+				},
+				HasMoreBefore: true,
+				HasMoreAfter:  true,
+			}))
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-retry-leak/stream":
+			sseHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "r2_p1_1.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-r2-p1-1", secrets, nil)
+	app := NewAppState(st, client, secrets)
+	app.SetDispatch(func(fn func()) { fn() })
+	defer app.Shutdown()
+
+	// Account A active
+	app.SetCurrentUser(&protocol.UserDTO{ID: "user-A", Nickname: "Alice"})
+	app.SetGate(GateReady)
+	app.SetBots([]protocol.BotDTO{{ID: "bot-shared", UserID: "user-A", Name: "Fairy", IsDefault: true}})
+	app.SetSelectedBotID("bot-shared")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err := app.RetryUserMessage(context.Background(), "bot-shared", protocol.MessageDTO{
+			ID: "u-retry-A", BotID: "bot-shared", Seq: 41, Role: protocol.MessageRoleUser, Content: "Account A retry prompt",
+		})
+		errs <- err
+	}()
+	go func() {
+		defer wg.Done()
+		err := app.JumpToMessageForBot(context.Background(), "bot-shared", 12)
+		errs <- err
+	}()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for in-flight retry/jump requests")
+		}
+	}
+
+	// Logout User A and switch to User B while HTTP requests are still in flight.
+	app.Logout(context.Background(), false)
+	app.SetCurrentUser(&protocol.UserDTO{ID: "user-B", Nickname: "Bob"})
+	app.SetGate(GateReady)
+	app.SetBots([]protocol.BotDTO{{ID: "bot-shared", UserID: "user-B", Name: "Fairy", IsDefault: true}})
+	app.SetSelectedBotID("bot-shared")
+
+	close(release)
+	wg.Wait()
+	close(errs)
+
+	for callErr := range errs {
+		if callErr == nil {
+			t.Fatal("expected in-flight RetryUserMessage/JumpToMessageForBot across logout to return cancellation error, got nil")
+		}
+	}
+
+	// Assert 0 pollution in User B SQLite, MessageLedger, cachedBotMessages, UI signals, and active SSE runs.
+	msgsB, err := st.ListMessages("user-B", "bot-shared", 50)
+	if err != nil {
+		t.Fatalf("ListMessages user-B: %v", err)
+	}
+	if len(msgsB) != 0 {
+		t.Fatalf("User B SQLite polluted by User A retry/jump: %+v", msgsB)
+	}
+	if snap := app.Ledger().Snapshot("bot-shared"); len(snap) != 0 {
+		t.Fatalf("MessageLedger polluted by User A retry/jump: %+v", snap)
+	}
+	app.mu.RLock()
+	cachedBot := append([]protocol.MessageDTO(nil), app.cachedBotMessages["bot-shared"]...)
+	cachedSel := append([]protocol.MessageDTO(nil), app.cachedMessages...)
+	app.mu.RUnlock()
+	if len(cachedBot) != 0 || len(cachedSel) != 0 {
+		t.Fatalf("cachedBotMessages/cachedMessages polluted: bot=%+v sel=%+v", cachedBot, cachedSel)
+	}
+	if uiMsgs := app.Messages.Peek(); len(uiMsgs) != 0 {
+		t.Fatalf("UI Messages signal polluted: %+v", uiMsgs)
+	}
+	if bs := app.peekBotState("bot-shared"); bs != nil && len(bs.Messages.Peek()) != 0 {
+		t.Fatalf("BotChatState Messages polluted: %+v", bs.Messages.Peek())
+	}
+	if app.HighlightedSeq.Peek() != 0 {
+		t.Fatalf("UI HighlightedSeq polluted: %d", app.HighlightedSeq.Peek())
+	}
+	if run := app.ActiveRunForBot("bot-shared"); run != nil {
+		t.Fatalf("ActiveRunStream polluted by User A retry: %+v", run)
+	}
+	if sseHits.Load() != 0 {
+		t.Fatalf("expected 0 SSE stream hits for canceled Account A retry run, got %d", sseHits.Load())
+	}
+}

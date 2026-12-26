@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"math"
 	"net/http"
@@ -159,14 +160,13 @@ func isValidHHMM(s string) bool {
 //   - Layer 3:  Bounded [0.75, 0.95) boundary cluster LLM synthesis with strict anti-hallucination,
 //               blocklist re-check, optimistic concurrency checks, and batch_id atomic undo.
 type SleepConsolidator struct {
-	store           store.Store
-	bus             realtime.RealtimeBus
-	router          *llm.Router
-	usageSvc        *usage.Service
-	logger          *slog.Logger
-	nowFn           func() time.Time
-	manualLocksMu   sync.Mutex
-	manualUserLocks map[string]*sync.Mutex
+	store            store.Store
+	bus              realtime.RealtimeBus
+	router           *llm.Router
+	usageSvc         *usage.Service
+	logger           *slog.Logger
+	nowFn            func() time.Time
+	manualLockShards [256]sync.Mutex
 }
 
 func NewSleepConsolidator(st store.Store, bus realtime.RealtimeBus, router *llm.Router, usageSvc *usage.Service, logger *slog.Logger) *SleepConsolidator {
@@ -174,29 +174,25 @@ func NewSleepConsolidator(st store.Store, bus realtime.RealtimeBus, router *llm.
 		logger = slog.Default()
 	}
 	return &SleepConsolidator{
-		store:           st,
-		bus:             bus,
-		router:          router,
-		usageSvc:        usageSvc,
-		logger:          logger,
-		nowFn:           time.Now,
-		manualUserLocks: make(map[string]*sync.Mutex),
+		store:    st,
+		bus:      bus,
+		router:   router,
+		usageSvc: usageSvc,
+		logger:   logger,
+		nowFn:    time.Now,
 	}
 }
 
+func manualLockShardIndex(userID string, numShards int) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(userID))
+	return int(h.Sum32() % uint32(numShards))
+}
+
 func (c *SleepConsolidator) lockManualUser(userID string) func() {
-	c.manualLocksMu.Lock()
-	if c.manualUserLocks == nil {
-		c.manualUserLocks = make(map[string]*sync.Mutex)
-	}
-	mu, ok := c.manualUserLocks[userID]
-	if !ok {
-		mu = &sync.Mutex{}
-		c.manualUserLocks[userID] = mu
-	}
-	c.manualLocksMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+	shard := &c.manualLockShards[manualLockShardIndex(userID, len(c.manualLockShards))]
+	shard.Lock()
+	return shard.Unlock
 }
 
 func (c *SleepConsolidator) SetNowFunc(fn func() time.Time) {
