@@ -28,9 +28,14 @@ func TestPostgresDefaultFairyBotSQLInvariants(t *testing.T) {
 	}
 	for _, needle := range []string{
 		"ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE",
+		"WITH ranked_defaults AS (",
+		"ROW_NUMBER() OVER (",
+		"PARTITION BY user_id",
+		"ORDER BY (LOWER(BTRIM(name)) = 'fairy') DESC, created_at ASC, id ASC",
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_user_default",
 		"ON bots (user_id)",
 		"WHERE is_default = TRUE AND deleted_at IS NULL",
+		"DROP INDEX IF EXISTS idx_bots_user_single_default",
 		"SELECT DISTINCT ON (b.user_id) b.id",
 		"LOWER(BTRIM(b.name)) = 'fairy'",
 		"ORDER BY b.user_id, b.created_at ASC, b.id ASC",
@@ -42,6 +47,15 @@ func TestPostgresDefaultFairyBotSQLInvariants(t *testing.T) {
 			t.Errorf("0012_default_fairy_bot.sql missing required SQL invariant: %s", needle)
 		}
 	}
+	dedupeIdx := strings.Index(migSQL, "WITH ranked_defaults AS (")
+	uniqIdx := strings.Index(migSQL, "CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_user_default")
+	dropLegacyIdx := strings.Index(migSQL, "DROP INDEX IF EXISTS idx_bots_user_single_default")
+	if dedupeIdx < 0 || uniqIdx < 0 || dedupeIdx >= uniqIdx {
+		t.Fatalf("0012_default_fairy_bot.sql must deduplicate multiple active is_default=TRUE rows BEFORE creating idx_bots_user_default (dedupe=%d, uniq=%d)", dedupeIdx, uniqIdx)
+	}
+	if dropLegacyIdx <= uniqIdx {
+		t.Fatalf("0012_default_fairy_bot.sql must drop legacy idx_bots_user_single_default after creating idx_bots_user_default (uniq=%d, drop=%d)", uniqIdx, dropLegacyIdx)
+	}
 
 	rawPG, err := os.ReadFile(filepath.Join(".", "postgres.go"))
 	if err != nil {
@@ -49,13 +63,16 @@ func TestPostgresDefaultFairyBotSQLInvariants(t *testing.T) {
 	}
 	pgSrc := string(rawPG)
 	for _, needle := range []string{
+		"pg_advisory_xact_lock(hashtext('fairy_default_bot'), hashtext($1))",
 		"LOWER(BTRIM(name)) = 'fairy'",
 		"SET is_default = true, updated_at = now()",
-		"isUniqueViolation(promoErr)",
-		"ON CONFLICT DO NOTHING",
-		"SELECT is_default FROM bots WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL",
-		"return ErrDefaultBotProtected",
 		"AND is_default = false",
+		"AND NOT EXISTS (",
+		"ON CONFLICT DO NOTHING",
+		"SELECT is_default FROM bots WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL FOR UPDATE",
+		"return ErrDefaultBotProtected",
+		"if tag.RowsAffected() == 0 {",
+		"return ErrNotFound",
 	} {
 		if !strings.Contains(pgSrc, needle) {
 			t.Errorf("postgres.go missing required default-bot SQL invariant: %s", needle)
@@ -177,9 +194,48 @@ func TestMemoryStoreDefaultFairyBotIdempotencyPromotionAndProtection(t *testing.
 		t.Fatalf("second EnsureDefaultBot should be no-op: id=%s changed=%v err=%v", again.ID, changedAgain, err)
 	}
 
-	// Custom (non-default) bot can still be deleted cleanly.
+	// P2-3: UpdateBot must lock IsDefault immutably (cannot demote default Fairy or promote custom bot via UpdateBot).
+	demoteAttempt := promoted
+	demoteAttempt.IsDefault = false
+	demoteAttempt.Name = "Fairy Renamed"
+	updatedDefault, err := st.UpdateBot(ctx, demoteAttempt)
+	if err != nil {
+		t.Fatalf("UpdateBot on default Fairy failed: %v", err)
+	}
+	if !updatedDefault.IsDefault {
+		t.Fatalf("UpdateBot must lock IsDefault=true on default Fairy, got false")
+	}
+	if updatedDefault.Name != "Fairy Renamed" {
+		t.Fatalf("UpdateBot should still update mutable fields, got %q", updatedDefault.Name)
+	}
+
+	customForUpdate, err := st.CreateBot(ctx, Bot{
+		ID:          "00000000-0000-0000-0000-000000000030",
+		UserID:      legacyUser,
+		Name:        "Custom",
+		Avatar:      "book",
+		AvatarColor: "amber",
+		IsDefault:   false,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot customForUpdate: %v", err)
+	}
+	promoteAttempt := customForUpdate
+	promoteAttempt.IsDefault = true
+	updatedCustom, err := st.UpdateBot(ctx, promoteAttempt)
+	if err != nil {
+		t.Fatalf("UpdateBot on custom bot failed: %v", err)
+	}
+	if updatedCustom.IsDefault {
+		t.Fatalf("UpdateBot must lock IsDefault=false on custom bot, got true")
+	}
+
+	// Custom (non-default) bot can still be deleted cleanly, and concurrent/double delete returns ErrNotFound.
 	if err := st.DeleteBotIsolated(ctx, legacyUser, "00000000-0000-0000-0000-000000000020"); err != nil {
 		t.Fatalf("expected non-default bot deletable, got %v", err)
+	}
+	if err := st.DeleteBotIsolated(ctx, legacyUser, "00000000-0000-0000-0000-000000000020"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second delete of non-default bot must return ErrNotFound, got %v", err)
 	}
 	if err := st.DeleteBotIsolated(ctx, legacyUser, older.ID); !errors.Is(err, ErrDefaultBotProtected) {
 		t.Fatalf("promoted default Fairy must not be deletable, got %v", err)

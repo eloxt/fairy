@@ -504,6 +504,171 @@ func TestHeadless_PinnedBotsGridHorizontallyCenteredAndUniformSlotWidth(t *testi
 	assertNoReactiveDiagnostics(t, tt)
 }
 
+// TestHeadless_PinnedGridMultiRowCenteredWhitespaceHitTest verifies P2-1:
+// In a 240px sidebar with 4 pinned bots (row 1: 3 bots, row 2: 1 centered bot),
+// dragging an external bot over row 2's left whitespace (x=16) or right whitespace (x=224)
+// locks hit-testing to row 2 and resolves TargetIndex=3 (before row 2's bot) and
+// TargetIndex=4 (after row 2's bot), NEVER jumping back to row 1's corner tiles.
+func TestHeadless_PinnedGridMultiRowCenteredWhitespaceHitTest(t *testing.T) {
+	now := time.Now().UTC()
+	bots := []protocol.BotDTO{
+		{ID: "bot-p0", UserID: "u1", Name: "Fairy", AvatarIcon: protocol.DefaultBotAvatarIcon, AvatarColor: protocol.DefaultBotAvatarColor, IsPinned: true, IsDefault: true, PinnedOrder: 0, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-p1", UserID: "u1", Name: "研发", AvatarIcon: "terminal", AvatarColor: "sky", IsPinned: true, PinnedOrder: 10, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-p2", UserID: "u1", Name: "写作", AvatarIcon: "book", AvatarColor: "amber", IsPinned: true, PinnedOrder: 20, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-p3", UserID: "u1", Name: "翻译", AvatarIcon: "compass", AvatarColor: "coral", IsPinned: true, PinnedOrder: 30, CreatedAt: now, UpdatedAt: now},
+		{ID: "bot-ext", UserID: "u1", Name: "外部助手", AvatarIcon: "code", AvatarColor: "violet", IsPinned: false, SortOrder: 10, CreatedAt: now, UpdatedAt: now},
+	}
+
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Email: "u1@fairy.test", Nickname: "Owner", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots(bots)
+	sh.App.SetSelectedBotID("bot-p0")
+	sh.App.SidebarWidth.Set(240)
+	sh.App.SidebarCompact.Set(false)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	tileLabels := []struct {
+		id    string
+		label string
+	}{
+		{"bot-p0", "置顶助手 Fairy"},
+		{"bot-p1", "置顶助手 研发"},
+		{"bot-p2", "置顶助手 写作"},
+		{"bot-p3", "置顶助手 翻译"},
+	}
+	tiles := make([]pinnedTileHitBox, 0, len(tileLabels))
+	for i, tl := range tileLabels {
+		r, ok := tt.Find(tl.label)
+		if !ok {
+			t.Fatalf("pinned tile %q not found", tl.label)
+		}
+		tiles = append(tiles, pinnedTileHitBox{Index: i, BotID: tl.id, Rect: r})
+	}
+
+	row2Rect := tiles[3].Rect
+	row2CenterY := row2Rect.Y + row2Rect.H/2
+	if row2Rect.X <= 16.0 || row2Rect.X+row2Rect.W >= 224.0 {
+		t.Fatalf("expected row 2 single tile centered inside 240px sidebar with left/right whitespace at x=16/x=224, got rect=%+v", row2Rect)
+	}
+
+	// 1. Direct row-locked hitTestPinnedGridTiles verification on rendered geometry.
+	if anchor, after, rawIdx, ok := hitTestPinnedGridTiles(16.0, row2CenterY, tiles); !ok || anchor != "bot-p3" || after || rawIdx != 3 {
+		t.Fatalf("left whitespace (16.0, %.1f): got ok=%v anchor=%q after=%v rawIdx=%d, want ok=true anchor=bot-p3 after=false rawIdx=3",
+			row2CenterY, ok, anchor, after, rawIdx)
+	}
+	if anchor, after, rawIdx, ok := hitTestPinnedGridTiles(224.0, row2CenterY, tiles); !ok || anchor != "bot-p3" || !after || rawIdx != 4 {
+		t.Fatalf("right whitespace (224.0, %.1f): got ok=%v anchor=%q after=%v rawIdx=%d, want ok=true anchor=bot-p3 after=true rawIdx=4",
+			row2CenterY, ok, anchor, after, rawIdx)
+	}
+
+	// 2. End-to-end headless pointer drags from ungrouped "外部助手" onto row 2 left (x=16) and right (x=224) whitespace.
+	runDragSubtest := func(t *testing.T, dropX float32, wantIdx int) {
+		t.Helper()
+		subGotCh := make(chan protocol.OrganizeBotRequest, 2)
+		subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/organize") {
+				var req protocol.OrganizeBotRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+					subGotCh <- req
+				}
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(protocol.OK(protocol.OrganizeBotResponse{
+					Bot:   bots[4],
+					Bots:  bots,
+				}))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}))
+		defer subSrv.Close()
+
+		subSt, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "pinned_drag_sub.db"))
+		if err != nil {
+			t.Fatalf("OpenLocalStore: %v", err)
+		}
+		t.Cleanup(func() { _ = subSt.Close() })
+		subSec := model.NewMemorySecretStore()
+		subCli := model.NewClient(subSrv.URL, "dev-pinned-dnd-sub", subSec, subSrv.Client())
+		_ = subCli.SetTokens("tok-dnd-sub", now.Add(time.Hour), "ref-dnd-sub")
+		subApp := model.NewAppState(subSt, subCli, subSec)
+		t.Cleanup(subApp.Shutdown)
+
+		subSh := NewShellUI(subApp)
+		subSh.PlatformOS = "darwin"
+		subSh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Email: "u1@fairy.test", Nickname: "Owner", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+		subSh.App.SetGate(model.GateReady)
+		subSh.App.SetBots(bots)
+		subSh.App.SetSelectedBotID("bot-p0")
+		subSh.App.SidebarWidth.Set(240)
+		subSh.App.SidebarCompact.Set(false)
+
+		var subCtx *ui.Context
+		subTT := ui.NewTester(func() {
+			if subCtx == nil {
+				subCtx = ui.Current()
+				subSh.App.SetDispatch(func(fn func()) { subCtx.Post(fn) })
+			}
+			renderRootView(subSh)
+		}, 1280, 820)
+		subTT.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+		subTT.Frame()
+
+		extRect, ok := subTT.Find("外部助手")
+		if !ok {
+			t.Fatalf("external bot 外部助手 not found")
+		}
+		origin := ui.Point{X: extRect.X + extRect.W/2, Y: extRect.Y + extRect.H/2}
+		target := ui.Point{X: dropX, Y: row2CenterY}
+		subTT.PressButton(origin, 0, 1)
+		subTT.MoveTo(ui.Point{X: origin.X, Y: origin.Y - 12})
+		subTT.Frame()
+		subTT.MoveTo(target)
+		subTT.Frame()
+		subTT.ReleaseButton(target, 0)
+		subTT.Frame()
+
+		select {
+		case req := <-subGotCh:
+			if req.IsPinned == nil || !*req.IsPinned {
+				t.Fatalf("drop at (%.1f, %.1f): expected IsPinned=true, got %+v", dropX, row2CenterY, req)
+			}
+			if req.TargetIndex == nil || *req.TargetIndex != wantIdx {
+				got := -1
+				if req.TargetIndex != nil {
+					got = *req.TargetIndex
+				}
+				t.Fatalf("drop at (%.1f, %.1f): expected TargetIndex=%d (locked to row 2), got %d", dropX, row2CenterY, wantIdx, got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for organize request on drop at (%.1f, %.1f)", dropX, row2CenterY)
+		}
+		assertNoReactiveDiagnostics(t, subTT)
+	}
+
+	t.Run("row2_left_whitespace_x16_inserts_before_row2_tile", func(t *testing.T) {
+		runDragSubtest(t, 16.0, 3)
+	})
+	t.Run("row2_right_whitespace_x224_inserts_after_row2_tile", func(t *testing.T) {
+		runDragSubtest(t, 224.0, 4)
+	})
+
+	assertNoReactiveDiagnostics(t, tt)
+}
+
 func assertNoReactiveDiagnostics(t *testing.T, tt *ui.Tester) {
 	t.Helper()
 	if u := tt.Untracked(); len(u) > 0 {

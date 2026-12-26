@@ -325,6 +325,8 @@ type AppState struct {
 	syncUserID          string
 	syncGen             uint64
 	authGen             uint64
+	sessionCtx          context.Context
+	sessionCancel       context.CancelFunc
 	stopWaitTimeout     time.Duration
 	bgCtx               context.Context
 	bgCancel            context.CancelFunc
@@ -488,6 +490,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	defaultLocalTools := DefaultLocalToolsConfig()
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	sessionCtx, sessionCancel := context.WithCancel(bgCtx)
 	st := &AppState{
 		Store:                localStore,
 		Client:               client,
@@ -515,6 +518,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		cachedLocalTools:          defaultLocalTools.Clone(),
 		bgCtx:                     bgCtx,
 		bgCancel:                  bgCancel,
+		sessionCtx:                sessionCtx,
+		sessionCancel:             sessionCancel,
 		cachedGate:                GateLogin,
 		prefs:                     prefs,
 		ServerURL:                 ui.NewSignal(prefs.ServerURL),
@@ -615,6 +620,9 @@ func (s *AppState) Shutdown() {
 	s.stopClientToolsWSSilent()
 	s.cancelAllRuns()
 	s.mu.Lock()
+	if s.sessionCancel != nil {
+		s.sessionCancel()
+	}
 	if s.bgCancel != nil {
 		s.bgCancel()
 	}
@@ -1545,7 +1553,20 @@ func (s *AppState) bumpAuthGen() uint64 {
 	s.mu.Lock()
 	s.authGen++
 	gen := s.authGen
+	prevCancel := s.sessionCancel
+	parent := s.bgCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	s.sessionCtx, s.sessionCancel = context.WithCancel(parent)
+	client := s.Client
 	s.mu.Unlock()
+	if client != nil {
+		client.BumpTokenGen()
+	}
+	if prevCancel != nil {
+		prevCancel()
+	}
 	return gen
 }
 
@@ -1556,6 +1577,64 @@ func (s *AppState) currentAuthGen() uint64 {
 	return gen
 }
 
+func (s *AppState) isCurrentAuthGen(expectedGen uint64) bool {
+	s.mu.RLock()
+	ok := s.authGen == expectedGen
+	s.mu.RUnlock()
+	return ok
+}
+
+func (s *AppState) sessionContext() context.Context {
+	s.mu.RLock()
+	ctx := s.sessionCtx
+	bg := s.bgCtx
+	s.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	if bg != nil {
+		return bg
+	}
+	return context.Background()
+}
+
+func (s *AppState) sessionContextForGen(expectedGen uint64) (context.Context, bool) {
+	s.mu.RLock()
+	if s.authGen != expectedGen {
+		s.mu.RUnlock()
+		return nil, false
+	}
+	ctx := s.sessionCtx
+	bg := s.bgCtx
+	s.mu.RUnlock()
+	if ctx != nil {
+		return ctx, true
+	}
+	if bg != nil {
+		return bg, true
+	}
+	return context.Background(), true
+}
+
+func (s *AppState) deriveSessionRequestContext(callerCtx context.Context, expectedGen uint64) (context.Context, func(), bool) {
+	sessCtx, ok := s.sessionContextForGen(expectedGen)
+	if !ok || sessCtx.Err() != nil {
+		return nil, nil, false
+	}
+	if callerCtx == nil {
+		return sessCtx, nil, true
+	}
+	if callerCtx.Err() != nil {
+		return callerCtx, nil, true
+	}
+	reqCtx, cancel := context.WithCancel(sessCtx)
+	stop := context.AfterFunc(callerCtx, cancel)
+	return reqCtx, func() {
+		stop()
+		cancel()
+	}, true
+}
+
 // RestoreSession attempts silent session resume via Keychain Refresh Token; falls back to offline cache on network failure.
 // When no refresh token exists, it always forces GateLogin so a logged-out user can never remain on GateReady from cache.
 func (s *AppState) RestoreSession(ctx context.Context) error {
@@ -1563,16 +1642,24 @@ func (s *AppState) RestoreSession(ctx context.Context) error {
 	if !s.Client.HasRefreshToken() {
 		// Guard against racing with an explicit Login/Register started while RestoreSession runs in background
 		// (Login/Register bumps authGen; HydrateFromCache does not, so stale cache without refresh token still resets to GateLogin).
-		if s.currentAuthGen() == gen {
+		if s.isCurrentAuthGen(gen) {
 			s.resetSessionSignals(GateLogin, "")
 		}
 		return nil
 	}
 	hydrated := s.HydrateFromCache()
 
-	tokResp, err := s.Client.Refresh(ctx)
+	refreshCtx, cancelRefresh, ok := s.deriveSessionRequestContext(ctx, gen)
+	if !ok {
+		return nil
+	}
+	if cancelRefresh != nil {
+		defer cancelRefresh()
+	}
+
+	tokResp, err := s.Client.Refresh(refreshCtx)
 	if err != nil {
-		if s.currentAuthGen() != gen {
+		if !s.isCurrentAuthGen(gen) {
 			return nil
 		}
 		var apiErr *APIError
@@ -1581,17 +1668,31 @@ func (s *AppState) RestoreSession(ctx context.Context) error {
 		}
 		// Network offline while we have cached active user -> enter offline read-only mode.
 		if hydrated && s.cachedGateState() == GateReady {
+			sessCtx, ok := s.sessionContextForGen(gen)
+			if !ok {
+				return nil
+			}
 			s.setCachedOffline(true)
-			s.dispatch(func() { s.OfflineMode.Set(true) })
-			s.StartRealtimeLoop(s.bgCtx)
-			s.StartClientToolsWS(s.bgCtx)
+			s.dispatch(func() {
+				if !s.isCurrentAuthGen(gen) {
+					return
+				}
+				s.OfflineMode.Set(true)
+			})
+			s.StartRealtimeLoop(sessCtx)
+			s.StartClientToolsWS(sessCtx)
 			return nil
 		}
 		s.setCachedGate(GateLogin)
-		s.dispatch(func() { s.Gate.Set(GateLogin) })
+		s.dispatch(func() {
+			if !s.isCurrentAuthGen(gen) {
+				return
+			}
+			s.Gate.Set(GateLogin)
+		})
 		return err
 	}
-	if s.currentAuthGen() != gen {
+	if !s.isCurrentAuthGen(gen) {
 		return nil
 	}
 	return s.applyAuthenticatedUser(ctx, tokResp.User, gen)
@@ -1709,7 +1810,8 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 }
 
 func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserDTO, expectedGen uint64) error {
-	if s.currentAuthGen() != expectedGen {
+	sessCtx, ok := s.sessionContextForGen(expectedGen)
+	if !ok || sessCtx.Err() != nil {
 		return context.Canceled
 	}
 	prevUID := s.currentUserID()
@@ -1723,6 +1825,9 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 		s.removeAttachmentDiskCache(prevUID, "")
 		s.bumpAttachmentThumbVersion()
 		s.dispatch(func() {
+			if !s.isCurrentAuthGen(expectedGen) {
+				return
+			}
 			s.ConnectionsOverview.Set(nil)
 			s.ApprovalBusyIDs.Set(map[string]bool{})
 			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
@@ -1733,12 +1838,23 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 			s.AdminWebSearchConfig.Set(nil)
 		})
 	}
+	if !s.isCurrentAuthGen(expectedGen) || sessCtx.Err() != nil {
+		return context.Canceled
+	}
 	s.setCachedUserID(user.ID)
 	s.setCachedOffline(false)
 	s.LoadLocalToolsForUser(user.ID)
-	if s.Store != nil {
+
+	persistUser := func() {
+		if s.Store == nil || !s.isCurrentAuthGen(expectedGen) || sessCtx.Err() != nil {
+			return
+		}
 		_ = s.Store.SaveUser(user)
 		s.mu.Lock()
+		if s.authGen != expectedGen {
+			s.mu.Unlock()
+			return
+		}
 		s.prefs.LastUserID = user.ID
 		p := s.prefs
 		s.mu.Unlock()
@@ -1746,17 +1862,26 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 	}
 
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(expectedGen) {
+			return
+		}
 		u := user
 		s.CurrentUser.Set(&u)
 		s.OfflineMode.Set(false)
 		s.AuthError.Set("")
 	})
-	s.syncUserAvatarAsync(user)
 
 	switch user.Status {
 	case protocol.UserStatusPending:
+		persistUser()
+		s.syncUserAvatarAsync(user)
 		s.setCachedGate(GatePending)
-		s.dispatch(func() { s.Gate.Set(GatePending) })
+		s.dispatch(func() {
+			if !s.isCurrentAuthGen(expectedGen) {
+				return
+			}
+			s.Gate.Set(GatePending)
+		})
 		return nil
 	case protocol.UserStatusDisabled:
 		s.HandleAccountRevoked(protocol.ErrAccountDisabled, "账号已被管理员禁用。")
@@ -1767,31 +1892,45 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 	}
 
 	// Detach post-login bootstrap from any view-scoped request context (e.g. auth_view ui.OnCleanup)
-	// and finish hydrating Bots + SelectedBotID before switching Gate to GateReady so the first
-	// rendered workspace frame immediately shows the full Bot list with default Fairy selected.
-	bootCtx := s.bgCtx
-	if bootCtx == nil {
-		bootCtx = context.Background()
-	}
-	if err := s.BootstrapAndSync(bootCtx); err != nil {
-		if s.currentAuthGen() != expectedGen {
+	// using sessionCtx (derived from bgCtx and canceled immediately on Logout/Login/Shutdown).
+	// Finish hydrating Bots + SelectedBotID BEFORE persisting LastUserID/SaveUser or switching Gate to GateReady
+	// so first login immediately shows the full Bot list and failed first-login bootstrap never leaves
+	// an empty active-user SQLite cache that could falsely offline-hydrate into GateReady.
+	if err := s.bootstrapAndSyncForGen(sessCtx, expectedGen); err != nil {
+		if !s.isCurrentAuthGen(expectedGen) || sessCtx.Err() != nil {
 			return context.Canceled
 		}
 		if s.cachedGateState() == GateReady {
-			s.StartRealtimeLoop(s.bgCtx)
-			s.StartClientToolsWS(s.bgCtx)
+			s.StartRealtimeLoop(sessCtx)
+			s.StartClientToolsWS(sessCtx)
 			return err
 		}
-		s.dispatch(func() { s.AuthError.Set("加载助手列表失败，请重试：" + err.Error()) })
+		s.setCachedUserID("")
+		s.dispatch(func() {
+			if !s.isCurrentAuthGen(expectedGen) {
+				return
+			}
+			s.CurrentUser.Set(nil)
+			s.AuthError.Set("加载助手列表失败，请重试：" + err.Error())
+		})
 		return err
 	}
-	if s.currentAuthGen() != expectedGen {
+	if !s.isCurrentAuthGen(expectedGen) || sessCtx.Err() != nil {
 		return context.Canceled
 	}
+	persistUser()
 	s.setCachedGate(GateReady)
-	s.dispatch(func() { s.Gate.Set(GateReady) })
-	s.StartRealtimeLoop(s.bgCtx)
-	s.StartClientToolsWS(s.bgCtx)
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(expectedGen) {
+			return
+		}
+		s.Gate.Set(GateReady)
+	})
+	if !s.isCurrentAuthGen(expectedGen) || sessCtx.Err() != nil {
+		return context.Canceled
+	}
+	s.StartRealtimeLoop(sessCtx)
+	s.StartClientToolsWS(sessCtx)
 	return nil
 }
 

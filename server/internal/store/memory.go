@@ -1108,6 +1108,8 @@ func (m *MemoryStore) UpdateBot(_ context.Context, b Bot) (Bot, error) {
 	if !ok || existing.UserID != b.UserID || existing.DeletedAt != nil {
 		return Bot{}, ErrNotFound
 	}
+	// Preserve protected default flag immutably, matching PostgresStore.UpdateBot.
+	b.IsDefault = existing.IsDefault
 	b.UpdatedAt = time.Now().UTC()
 	m.state.bots[b.ID] = b
 	return b, nil

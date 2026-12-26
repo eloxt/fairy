@@ -334,9 +334,14 @@ func TestEmbeddedMigration0012DefaultFairyBot(t *testing.T) {
 	}
 	required := []string{
 		"ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE",
+		"WITH ranked_defaults AS (",
+		"ROW_NUMBER() OVER (",
+		"PARTITION BY user_id",
+		"ORDER BY (LOWER(BTRIM(name)) = 'fairy') DESC, created_at ASC, id ASC",
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_user_default",
 		"ON bots (user_id)",
 		"WHERE is_default = TRUE AND deleted_at IS NULL",
+		"DROP INDEX IF EXISTS idx_bots_user_single_default",
 		"LOWER(BTRIM(b.name)) = 'fairy'",
 		"SELECT DISTINCT ON (b.user_id) b.id",
 		"'Fairy', 'spark', 'emerald'",
@@ -347,5 +352,14 @@ func TestEmbeddedMigration0012DefaultFairyBot(t *testing.T) {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0012_default_fairy_bot.sql missing expected fragment: %s", needle)
 		}
+	}
+	dedupeIdx := strings.Index(sql, "WITH ranked_defaults AS (")
+	uniqIdx := strings.Index(sql, "CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_user_default")
+	dropIdx := strings.Index(sql, "DROP INDEX IF EXISTS idx_bots_user_single_default")
+	if dedupeIdx < 0 || uniqIdx < 0 || dedupeIdx >= uniqIdx {
+		t.Fatalf("0012_default_fairy_bot.sql must deduplicate active defaults before creating idx_bots_user_default")
+	}
+	if dropIdx <= uniqIdx {
+		t.Fatalf("0012_default_fairy_bot.sql must drop idx_bots_user_single_default after creating idx_bots_user_default")
 	}
 }

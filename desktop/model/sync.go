@@ -12,9 +12,23 @@ import (
 // BootstrapAndSync runs initial full bootstrap (or incremental catch-up when cursor exists)
 // and hydrates local SQLite + reactive UI state.
 func (s *AppState) BootstrapAndSync(ctx context.Context) error {
+	return s.bootstrapAndSyncForGen(ctx, s.currentAuthGen())
+}
+
+func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint64) error {
+	isStale := func() bool {
+		return !s.isCurrentAuthGen(expectedGen) || (ctx != nil && ctx.Err() != nil)
+	}
+	if isStale() {
+		return context.Canceled
+	}
+
 	boot, err := s.Client.SyncBootstrap(ctx)
 	if err != nil {
 		return err
+	}
+	if isStale() {
+		return context.Canceled
 	}
 
 	sortedBots := make([]protocol.BotDTO, len(boot.Bots))
@@ -29,8 +43,15 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 
 	prevUserID := s.currentUserID()
 	if prevUserID != "" && prevUserID != boot.User.ID {
+		if isStale() {
+			return context.Canceled
+		}
 		s.StopClientToolsWS()
 		s.mu.Lock()
+		if s.authGen != expectedGen || (ctx != nil && ctx.Err() != nil) {
+			s.mu.Unlock()
+			return context.Canceled
+		}
 		s.clearAttachmentCachesLocked()
 		s.clearConnectionsCacheLocked()
 		s.clearSchedulesCacheLocked()
@@ -39,6 +60,9 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		s.removeAttachmentDiskCache(prevUserID, "")
 		s.bumpAttachmentThumbVersion()
 		s.dispatch(func() {
+			if !s.isCurrentAuthGen(expectedGen) {
+				return
+			}
 			s.ConnectionsOverview.Set(nil)
 			s.ApprovalBusyIDs.Set(map[string]bool{})
 			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
@@ -51,10 +75,17 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 			s.AdminPersonalMCPPolicy.Set(nil)
 		})
 	}
-	s.setCachedUserID(boot.User.ID)
-	s.LoadLocalToolsForUser(boot.User.ID)
+	if isStale() {
+		return context.Canceled
+	}
 	if s.Store != nil {
+		if isStale() {
+			return context.Canceled
+		}
 		_ = s.Store.SaveUser(boot.User)
+		if isStale() {
+			return context.Canceled
+		}
 		_ = s.Store.ReplaceModels(boot.Models)
 		_ = s.Store.ReplaceBotSections(boot.User.ID, sortedSections)
 		_ = s.Store.ReplaceBots(boot.User.ID, sortedBots)
@@ -77,6 +108,10 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 
 	var removedBotIDs []string
 	s.mu.Lock()
+	if s.authGen != expectedGen || (ctx != nil && ctx.Err() != nil) {
+		s.mu.Unlock()
+		return context.Canceled
+	}
 	if prevUserID == boot.User.ID {
 		for _, prev := range s.cachedBots {
 			if !presentIDs[prev.ID] {
@@ -84,6 +119,7 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 			}
 		}
 	}
+	s.cachedUserID = boot.User.ID
 	s.deletedBots = make(map[string]bool)
 	s.deletedSections = make(map[string]bool)
 	s.cachedBots = append([]protocol.BotDTO(nil), sortedBots...)
@@ -92,8 +128,15 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 	s.cachedOfflineMode = false
 	s.mu.Unlock()
 
+	s.LoadLocalToolsForUser(boot.User.ID)
 	s.SyncActiveModelVisionFromModels(boot.Models)
+	if isStale() {
+		return context.Canceled
+	}
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(expectedGen) {
+			return
+		}
 		u := boot.User
 		s.CurrentUser.Set(&u)
 		s.Models.Set(boot.Models)
@@ -108,15 +151,30 @@ func (s *AppState) BootstrapAndSync(ctx context.Context) error {
 		s.emitTotalUnread(sortedBots)
 	})
 
+	if isStale() {
+		return context.Canceled
+	}
 	for _, removedID := range removedBotIDs {
 		s.notifyBotDeleted(removedID)
 	}
 
 	s.syncUserAvatarAsync(boot.User)
 
+	if isStale() {
+		return context.Canceled
+	}
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
+	if isStale() {
+		return context.Canceled
+	}
 	_, _ = s.LoadConnectionsOverview(ctx)
+	if isStale() {
+		return context.Canceled
+	}
 	_, _ = s.LoadSchedules(ctx)
+	if isStale() {
+		return context.Canceled
+	}
 	if selectedID != "" {
 		_ = s.SelectBot(ctx, selectedID)
 	}
@@ -362,7 +420,7 @@ func (s *AppState) StartRealtimeLoop(parent context.Context) {
 // StartRealtimeLoopIfReady safely checks GateReady and starts the single-instance realtime loop.
 func (s *AppState) StartRealtimeLoopIfReady() {
 	if s.cachedGateState() == GateReady {
-		s.StartRealtimeLoop(s.bgCtx)
+		s.StartRealtimeLoop(s.sessionContext())
 	}
 }
 

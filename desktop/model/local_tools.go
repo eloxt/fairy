@@ -449,7 +449,7 @@ func (s *AppState) currentUserIDLocked() string {
 // StartClientToolsWSIfReady starts the WS client when authenticated at GateReady.
 func (s *AppState) StartClientToolsWSIfReady() {
 	if s.cachedGateState() == GateReady {
-		s.StartClientToolsWS(s.bgCtx)
+		s.StartClientToolsWS(s.sessionContext())
 	}
 }
 
