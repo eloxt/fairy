@@ -138,6 +138,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 		_ = resp.Body.Close()
 		streamCancel()
 		detail := strings.TrimSpace(string(errBody))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, ParseRateLimitError("anthropic", resp.StatusCode, resp.Header, detail, time.Now().UTC())
+		}
 		if useCaching && IsCacheControlError(resp.StatusCode, detail) {
 			return nil, &CacheControlUnsupportedError{StatusCode: resp.StatusCode, Detail: detail}
 		}

@@ -13,9 +13,9 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-const scheduleSelectCols = `id::text, user_id::text, bot_id::text, title, instruction, kind, run_at, time_of_day, weekdays, day_of_month, last_day_of_month, timezone, status, pause_reason, next_run_at, last_run_at, consecutive_failures, last_error, created_by, created_at, updated_at`
+const scheduleSelectCols = `id::text, user_id::text, bot_id::text, title, instruction, kind, run_at, time_of_day, weekdays, day_of_month, last_day_of_month, timezone, status, pause_reason, next_run_at, last_run_at, consecutive_failures, last_error, silent_if_no_change, last_check_status, last_checked_at, created_by, created_at, updated_at`
 
-const scheduleAliasedSelectCols = `s.id::text, s.user_id::text, s.bot_id::text, s.title, s.instruction, s.kind, s.run_at, s.time_of_day, s.weekdays, s.day_of_month, s.last_day_of_month, s.timezone, s.status, s.pause_reason, s.next_run_at, s.last_run_at, s.consecutive_failures, s.last_error, s.created_by, s.created_at, s.updated_at`
+const scheduleAliasedSelectCols = `s.id::text, s.user_id::text, s.bot_id::text, s.title, s.instruction, s.kind, s.run_at, s.time_of_day, s.weekdays, s.day_of_month, s.last_day_of_month, s.timezone, s.status, s.pause_reason, s.next_run_at, s.last_run_at, s.consecutive_failures, s.last_error, s.silent_if_no_change, s.last_check_status, s.last_checked_at, s.created_by, s.created_at, s.updated_at`
 
 func normalizeOptionalUUIDPtr(p *string) *string {
 	if p == nil {
@@ -70,8 +70,8 @@ func scanSchedule(row pgx.Row) (Schedule, error) {
 		&sc.ID, &sc.UserID, &sc.BotID, &sc.Title, &sc.Instruction, &kind,
 		&sc.RunAt, &sc.TimeOfDay, &weekdays, &dom, &sc.LastDayOfMonth,
 		&sc.Timezone, &status, &sc.PauseReason, &sc.NextRunAt, &sc.LastRunAt,
-		&sc.ConsecutiveFailures, &sc.LastError, &sc.CreatedBy,
-		&sc.CreatedAt, &sc.UpdatedAt,
+		&sc.ConsecutiveFailures, &sc.LastError, &sc.SilentIfNoChange, &sc.LastCheckStatus, &sc.LastCheckedAt,
+		&sc.CreatedBy, &sc.CreatedAt, &sc.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Schedule{}, ErrNotFound
@@ -111,14 +111,16 @@ func (s *PostgresStore) CreateSchedule(ctx context.Context, sc Schedule) (Schedu
 		INSERT INTO schedules (
 			id, user_id, bot_id, title, instruction, kind, run_at, time_of_day,
 			weekdays, day_of_month, last_day_of_month, timezone, status, pause_reason,
-			next_run_at, last_run_at, consecutive_failures, last_error, created_by
+			next_run_at, last_run_at, consecutive_failures, last_error, silent_if_no_change,
+			last_check_status, last_checked_at, created_by
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
 		RETURNING `+scheduleSelectCols,
 		sc.ID, sc.UserID, sc.BotID, sc.Title, sc.Instruction, string(sc.Kind),
 		sc.RunAt, sc.TimeOfDay, intsToInt16s(sc.Weekdays), intPtrToInt16Ptr(sc.DayOfMonth),
 		sc.LastDayOfMonth, sc.Timezone, string(sc.Status), sc.PauseReason,
-		sc.NextRunAt, sc.LastRunAt, sc.ConsecutiveFailures, sc.LastError, sc.CreatedBy,
+		sc.NextRunAt, sc.LastRunAt, sc.ConsecutiveFailures, sc.LastError, sc.SilentIfNoChange,
+		sc.LastCheckStatus, sc.LastCheckedAt, sc.CreatedBy,
 	)
 	return scanSchedule(row)
 }
@@ -229,6 +231,9 @@ func (s *PostgresStore) UpdateSchedule(ctx context.Context, sc Schedule) (Schedu
 		    last_run_at = $15,
 		    consecutive_failures = $16,
 		    last_error = $17,
+		    silent_if_no_change = $18,
+		    last_check_status = $19,
+		    last_checked_at = $20,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND status <> 'deleted'
 		RETURNING `+scheduleSelectCols,
@@ -236,6 +241,7 @@ func (s *PostgresStore) UpdateSchedule(ctx context.Context, sc Schedule) (Schedu
 		sc.RunAt, sc.TimeOfDay, intsToInt16s(sc.Weekdays), intPtrToInt16Ptr(sc.DayOfMonth),
 		sc.LastDayOfMonth, sc.Timezone, string(sc.Status), sc.PauseReason,
 		sc.NextRunAt, sc.LastRunAt, sc.ConsecutiveFailures, sc.LastError,
+		sc.SilentIfNoChange, sc.LastCheckStatus, sc.LastCheckedAt,
 	)
 	return scanSchedule(row)
 }

@@ -416,6 +416,20 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 	}
 
 	now := s.now()
+	headerTZ := strings.TrimSpace(ClientTimezoneFromContext(ctx))
+	userTZ := ""
+	if u, uErr := s.store.GetUserByID(ctx, userID); uErr == nil {
+		userTZ = strings.TrimSpace(u.Timezone)
+		if headerTZ != "" {
+			if _, tzErr := time.LoadLocation(headerTZ); tzErr == nil && headerTZ != userTZ {
+				_ = s.store.UpdateUserTimezone(ctx, userID, headerTZ)
+				userTZ = headerTZ
+			}
+		}
+	}
+	effectiveTZ := chatctx.ResolveTimezone(headerTZ, userTZ)
+	frozenClues := chatctx.ExtractTimeClues(content, now, effectiveTZ)
+
 	var (
 		userMsg                 store.Message
 		assistantPlaceholder    store.Message
@@ -438,6 +452,8 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 			Status:           protocol.MessageStatusCompleted,
 			ReplyToMessageID: replyToID,
 			TokenCount:       store.EstimateTokens(content),
+			SentTimezone:     effectiveTZ,
+			TimeClues:        frozenClues,
 			CreatedAt:        now,
 			UpdatedAt:        now,
 		})
@@ -1217,6 +1233,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		Bot:                bot,
 		Model:              model,
 		UserMessage:        userMsg,
+		Timezone:           clientTZ,
 		CapabilityOverview: capabilityOverview,
 		ConvergedQuestions: convergedQuestions,
 		Now:                s.now(),
@@ -1262,7 +1279,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	if asmOut.HasPendingApprovals {
 		meta["has_pending_approvals"] = true
 	}
-	var deferredErrPayload *protocol.SSEErrorPayload
+	var deferredErrPayload any
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
 		ExecCtx: agent.ExecutionContext{
@@ -1312,9 +1329,17 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		OnEvent: func(evt agent.AgentEvent) {
 			// Defer terminal error SSE event until finalizeFailed releases single-flight lock first.
 			if evt.Type == protocol.SSEEventError {
-				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
+				switch p := evt.Data.(type) {
+				case protocol.SSEErrorPayload:
 					cp := p
-					deferredErrPayload = &cp
+					deferredErrPayload = cp
+				case store.SSEErrorPayloadV25:
+					cp := p
+					deferredErrPayload = cp
+				case *store.SSEErrorPayloadV25:
+					if p != nil {
+						deferredErrPayload = *p
+					}
 				}
 				return
 			}
@@ -1425,7 +1450,7 @@ func (s *Service) finishTurnResult(
 	topicSwitched bool,
 	source protocol.ToolApprovalSource,
 	clientInstanceID string,
-	deferredErrPayload *protocol.SSEErrorPayload,
+	deferredErrPayload any,
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
@@ -1551,12 +1576,15 @@ func (s *Service) finishTurnResult(
 			Event:     protocol.UserEventRunFinished,
 			UserID:    bot.UserID,
 			ChangeSeq: seq,
-			Data: protocol.RunFinishedEventData{
-				BotID:              bot.ID,
-				RunID:              rs.runID,
-				AssistantMessageID: assistantMsg.ID,
-				Status:             protocol.MessageStatusCompleted,
-				Preview:            preview,
+			Data: store.RunFinishedEventDataV25{
+				RunFinishedEventData: protocol.RunFinishedEventData{
+					BotID:              bot.ID,
+					RunID:              rs.runID,
+					AssistantMessageID: assistantMsg.ID,
+					Status:             protocol.MessageStatusCompleted,
+					Preview:            preview,
+				},
+				NotificationSummary: strings.TrimSpace(result.NotificationSummary),
 			},
 		})
 
@@ -1627,7 +1655,7 @@ func (s *Service) finalizeFailed(
 	memEvents []protocol.MemoryEventDTO,
 	toolTraces []protocol.ToolTraceDTO,
 	runErr error,
-	deferredErr *protocol.SSEErrorPayload,
+	deferredErr any,
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
@@ -1672,13 +1700,13 @@ func (s *Service) finalizeFailed(
 			}
 			rs.mu.Unlock()
 			if !hasErrorEvt {
-				payload := protocol.SSEErrorPayload{
+				var payload any = protocol.SSEErrorPayload{
 					Code:      protocol.ErrInternal,
 					Message:   runErr.Error(),
 					Retryable: true,
 				}
 				if deferredErr != nil {
-					payload = *deferredErr
+					payload = deferredErr
 				}
 				publishEvent(protocol.SSEEventError, payload)
 			}
@@ -1726,13 +1754,13 @@ func (s *Service) finalizeFailed(
 	}
 	rs.mu.Unlock()
 	if !hasErrorEvt {
-		payload := protocol.SSEErrorPayload{
+		var payload any = protocol.SSEErrorPayload{
 			Code:      protocol.ErrInternal,
 			Message:   runErr.Error(),
 			Retryable: true,
 		}
 		if deferredErr != nil {
-			payload = *deferredErr
+			payload = deferredErr
 		}
 		publishEvent(protocol.SSEEventError, payload)
 	}

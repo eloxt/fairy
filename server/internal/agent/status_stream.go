@@ -14,6 +14,10 @@ import (
 const (
 	statusOpenTag         = "<fairy_status>"
 	statusCloseTag        = "</fairy_status>"
+	notifOpenTag          = "<fairy_notification>"
+	notifCloseTag         = "</fairy_notification>"
+	noOutputOpenTag       = "<fairy_no_output/>"
+	noOutputOpenTagSpaced = "<fairy_no_output />"
 	MaxStatusTagRunes     = 64
 	MaxStatusTagBytes     = 192
 	MaxStatusDisplayRunes = 24
@@ -26,21 +30,30 @@ const (
 	statusStateLeading statusParserState = iota
 	statusStateTagOpen
 	statusStateStatusBody
+	statusStateNotifBody
+	statusStateNoOutputHold
+	statusStateSilentMatched
 	statusStateBodyStreaming
 )
 
-// StatusTagParser incrementally strips <fairy_status>...</fairy_status> protocol tags from
-// an LLM token stream, suppresses leading whitespace before the first real visible body character
-// (preventing empty assistant bubbles), and emits clean UTF-8 body deltas and transient status lines.
+// StatusTagParser incrementally strips <fairy_status>, <fairy_notification>, and (when silentIfNoChange is enabled)
+// <fairy_no_output/> / sentinel variants from an LLM token stream in a single zero-backtrack UTF-8 pass.
 type StatusTagParser struct {
-	state          statusParserState
-	hasVisibleBody bool
-	emittedStatus  bool
-	pendingUTF8    []byte
-	tagBuf         strings.Builder
-	statusBuf      strings.Builder
-	onDelta        func(string)
-	onStatus       func(string)
+	state               statusParserState
+	hasVisibleBody      bool
+	emittedStatus       bool
+	silentIfNoChange    bool
+	suppressedNoOutput  bool
+	notifOverflow       bool
+	notificationSummary string
+	pendingUTF8         []byte
+	tagBuf              strings.Builder
+	statusBuf           strings.Builder
+	notifBuf            strings.Builder
+	noOutputBuf         strings.Builder
+	onDelta             func(string)
+	onStatus            func(string)
+	onNotification      func(string)
 }
 
 // NewStatusTagParser constructs a streaming parser for a single LLM step.
@@ -66,6 +79,26 @@ func (p *StatusTagParser) HasVisibleBody() bool {
 // EmittedStatus reports whether at least one valid <fairy_status> tag was emitted during this step.
 func (p *StatusTagParser) EmittedStatus() bool {
 	return p.emittedStatus
+}
+
+// SetSilentIfNoChange enables or disables silent no-output sentinel detection before visible body starts.
+func (p *StatusTagParser) SetSilentIfNoChange(enabled bool) {
+	p.silentIfNoChange = enabled
+}
+
+// SetOnNotification registers a callback fired when a sanitized <fairy_notification> summary closes.
+func (p *StatusTagParser) SetOnNotification(fn func(string)) {
+	p.onNotification = fn
+}
+
+// SuppressedNoOutput reports whether this step matched a silent no-output sentinel with zero visible body.
+func (p *StatusTagParser) SuppressedNoOutput() bool {
+	return p.suppressedNoOutput && !p.hasVisibleBody
+}
+
+// NotificationSummary returns the latest sanitized <fairy_notification> summary captured during this step.
+func (p *StatusTagParser) NotificationSummary() string {
+	return p.notificationSummary
 }
 
 // Feed consumes an arbitrary chunk (including 1-byte split multi-byte UTF-8 sequences and split tags).
@@ -134,6 +167,31 @@ func (p *StatusTagParser) Flush() {
 		} else {
 			p.state = statusStateLeading
 		}
+	case statusStateNotifBody:
+		// Never leak an unclosed <fairy_notification> block at EOF or before tool_call.
+		slog.Debug("dropping unclosed <fairy_notification> block at step boundary", "bytes", p.notifBuf.Len())
+		p.notifBuf.Reset()
+		p.notifOverflow = false
+		if p.hasVisibleBody {
+			p.state = statusStateBodyStreaming
+		} else {
+			p.state = statusStateLeading
+		}
+	case statusStateNoOutputHold:
+		buffered := p.noOutputBuf.String()
+		p.noOutputBuf.Reset()
+		if p.silentIfNoChange && !p.hasVisibleBody && IsWholeNoOutputSentinel(buffered) {
+			p.suppressedNoOutput = true
+			p.state = statusStateSilentMatched
+		} else if buffered != "" {
+			p.hasVisibleBody = true
+			p.state = statusStateBodyStreaming
+			out.WriteString(buffered)
+		} else {
+			p.state = statusStateLeading
+		}
+	case statusStateSilentMatched:
+		// Suppressed no-output sentinel; emit nothing.
 	case statusStateBodyStreaming:
 		// Nothing buffered.
 	}
@@ -155,9 +213,46 @@ func (p *StatusTagParser) consumeRune(r rune, out *strings.Builder) {
 			p.state = statusStateTagOpen
 			return
 		}
+		if p.silentIfNoChange {
+			p.noOutputBuf.Reset()
+			p.noOutputBuf.WriteRune(r)
+			if CouldBecomeNoOutputSentinel(p.noOutputBuf.String()) {
+				p.state = statusStateNoOutputHold
+				return
+			}
+			p.noOutputBuf.Reset()
+		}
 		p.hasVisibleBody = true
 		p.state = statusStateBodyStreaming
 		out.WriteRune(r)
+
+	case statusStateNoOutputHold:
+		if r == '<' {
+			// Release buffered prefix and start tag match on '<'.
+			buffered := p.noOutputBuf.String()
+			p.noOutputBuf.Reset()
+			if buffered != "" {
+				p.hasVisibleBody = true
+				out.WriteString(buffered)
+			}
+			p.tagBuf.Reset()
+			p.tagBuf.WriteRune('<')
+			p.state = statusStateTagOpen
+			return
+		}
+		p.noOutputBuf.WriteRune(r)
+		cur := p.noOutputBuf.String()
+		if CouldBecomeNoOutputSentinel(cur) {
+			return
+		}
+		p.noOutputBuf.Reset()
+		p.hasVisibleBody = true
+		p.state = statusStateBodyStreaming
+		out.WriteString(cur)
+
+	case statusStateSilentMatched:
+		// Once <fairy_no_output/> has matched before any visible body, ignore trailing whitespace/control chars.
+		return
 
 	case statusStateBodyStreaming:
 		if r == '<' {
@@ -177,8 +272,23 @@ func (p *StatusTagParser) consumeRune(r rune, out *strings.Builder) {
 			p.state = statusStateStatusBody
 			return
 		}
-		if strings.HasPrefix(statusOpenTag, cur) {
-			// Still a valid prefix of "<fairy_status>"; keep holding.
+		if cur == notifOpenTag {
+			p.tagBuf.Reset()
+			p.notifBuf.Reset()
+			p.notifOverflow = false
+			p.state = statusStateNotifBody
+			return
+		}
+		if p.silentIfNoChange && !p.hasVisibleBody && (cur == noOutputOpenTag || cur == noOutputOpenTagSpaced) {
+			p.tagBuf.Reset()
+			p.suppressedNoOutput = true
+			p.state = statusStateSilentMatched
+			return
+		}
+		if strings.HasPrefix(statusOpenTag, cur) ||
+			strings.HasPrefix(notifOpenTag, cur) ||
+			(p.silentIfNoChange && !p.hasVisibleBody && (strings.HasPrefix(noOutputOpenTag, cur) || strings.HasPrefix(noOutputOpenTagSpaced, cur))) {
+			// Still a valid prefix of a Fairy protocol tag; keep holding.
 			return
 		}
 		// Mismatch (e.g., "<details>", "<a>", "a < b", "<3"): flush buffered prefix as real body.
@@ -217,17 +327,13 @@ func (p *StatusTagParser) consumeRune(r rune, out *strings.Builder) {
 
 		// Exclude any trailing partial prefix of "</fairy_status>" when measuring content length
 		// so a 64-rune status followed by "</fairy_status>" is never aborted mid-closing-tag.
-		effective := trimPartialCloseSuffix(cur)
+		effective := trimPartialSuffix(cur, statusCloseTag)
 		if utf8.RuneCountInString(effective) > MaxStatusTagRunes || len(effective) > MaxStatusTagBytes {
 			slog.Debug("unclosed <fairy_status> exceeded safety limit; breaking out to safe state",
 				"runes", utf8.RuneCountInString(effective),
 				"bytes", len(effective),
 				"has_visible_body", p.hasVisibleBody,
 			)
-			// Never leak "<fairy_status>" literal tag.
-			// In StateLeading (before visible body), discard the runaway fragment and return to
-			// StateLeading so subsequent body text streams normally without triggering a polluted bubble.
-			// Once visible body is already open, replay the non-tag content so prose isn't silently lost.
 			if p.hasVisibleBody {
 				out.WriteString(cur)
 				p.statusBuf.Reset()
@@ -237,16 +343,64 @@ func (p *StatusTagParser) consumeRune(r rune, out *strings.Builder) {
 				p.state = statusStateLeading
 			}
 		}
+
+	case statusStateNotifBody:
+		p.notifBuf.WriteRune(r)
+		cur := p.notifBuf.String()
+		if strings.HasSuffix(cur, notifCloseTag) {
+			rawNotif := strings.TrimSuffix(cur, notifCloseTag)
+			overflowed := p.notifOverflow
+			p.notifBuf.Reset()
+			p.notifOverflow = false
+			if !overflowed {
+				if cleaned := SanitizeNotificationSummary(rawNotif); cleaned != "" {
+					p.notificationSummary = cleaned
+					if p.onNotification != nil {
+						p.onNotification(cleaned)
+					}
+				}
+			}
+			if p.hasVisibleBody {
+				p.state = statusStateBodyStreaming
+			} else {
+				p.state = statusStateLeading
+			}
+			return
+		}
+		if p.notifOverflow {
+			// Keep only a bounded O(1) tail large enough to match "</fairy_notification>".
+			keep := len(notifCloseTag) - 1
+			if len(cur) > keep*2 {
+				tail := cur[len(cur)-keep:]
+				p.notifBuf.Reset()
+				p.notifBuf.WriteString(tail)
+			}
+			return
+		}
+		effective := trimPartialSuffix(cur, notifCloseTag)
+		if utf8.RuneCountInString(effective) > MaxNotifTagRunes || len(effective) > MaxNotifTagBytes {
+			slog.Debug("oversized <fairy_notification> exceeded safety limit; discarding until closing tag or EOF",
+				"runes", utf8.RuneCountInString(effective),
+				"bytes", len(effective),
+			)
+			p.notifOverflow = true
+			keep := len(notifCloseTag) - 1
+			if len(cur) > keep {
+				tail := cur[len(cur)-keep:]
+				p.notifBuf.Reset()
+				p.notifBuf.WriteString(tail)
+			}
+		}
 	}
 }
 
-func trimPartialCloseSuffix(s string) string {
-	maxCheck := len(statusCloseTag) - 1
+func trimPartialSuffix(s, closeTag string) string {
+	maxCheck := len(closeTag) - 1
 	if len(s) < maxCheck {
 		maxCheck = len(s)
 	}
 	for n := maxCheck; n >= 1; n-- {
-		if strings.HasSuffix(s, statusCloseTag[:n]) {
+		if strings.HasSuffix(s, closeTag[:n]) {
 			return s[:len(s)-n]
 		}
 	}

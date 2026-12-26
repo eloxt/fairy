@@ -42,13 +42,21 @@ Follow these core operational rules:
 约束：
 1. 只用自然口语化的日常中文短句（如「正在查询上海天气」「正在核对本周日程」「正在查看项目文档」），严禁出现工具英文原名、参数名、URL、JSON 或技术术语。
 2. 每次切换阶段最多输出一条，紧接正文开始时直接输出回答内容，不再重复标签。
-3. 严禁把 <fairy_status> 当作正文的一部分向用户解释或提及。`
+3. 严禁把 <fairy_status> 当作正文的一部分向用户解释或提及。
+
+[一句话通知简报协议]
+当你完成一条较长回复或定时提醒汇报时，可在整段回复的最后追加一行桌面通知简报标签（仅供系统通知栏展示，不会出现在聊天正文里）：
+<fairy_notification>20到45字纯文本通知简报，直接说出核心结论或动作结果</fairy_notification>
+约束：
+1. 仅使用纯文本，严禁 Markdown 符号、URL、密钥或“好的，我来看一下”类寒暄开场白。
+2. 严禁在正文里提及或解释 <fairy_notification> 标签。`
 
 type AssembleInput struct {
 	UserID             string
 	Bot                store.Bot
 	Model              store.Model
 	UserMessage        store.Message
+	Timezone           string // V2.5-A optional active client timezone for cross-day time-clue annotation
 	Now                time.Time
 	IsRetry            bool
 	CapabilityOverview string               // V2.4-A compact [可用能力概览] for deferred tools
@@ -286,12 +294,18 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		}
 
 		// Historical messages search (current bot, skipping recent/quoted/current).
+		activeTZ := a.resolveUserTimezone(ctx, in.UserID, in.Timezone, in.UserMessage.SentTimezone)
 		if msgHits, err := a.store.SearchMessages(ctx, in.UserID, &botID, in.UserMessage.Content, 8); err == nil {
 			for _, hit := range msgHits {
 				if _, skip := recentIDSet[hit.Message.ID]; skip {
 					continue
 				}
 				snippet := truncateToTokens(strings.TrimSpace(hit.Message.Content), 250)
+				if hit.Message.Role == protocol.MessageRoleUser {
+					if hdr := FormatCrossDayTimeClueHeader(hit.Message, now, activeTZ); hdr != "" {
+						snippet = hdr + " " + snippet
+					}
+				}
 				entryText := fmt.Sprintf("[Historical %s Message (seq %d)] %s", hit.Message.Role, hit.Message.Seq, snippet)
 				toks := store.EstimateTokens(entryText)
 				if usedRecallTokens+toks > RecallBudgetTokens {
@@ -379,12 +393,19 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 
 	// Build recent messages: allocate fidelity budget to fidelityIndices newest-first, degrade older ones to summary_placeholder.
+	activeTZ := a.resolveUserTimezone(ctx, in.UserID, in.Timezone, in.UserMessage.SentTimezone)
 	recentChats := make([]llm.ChatMessage, len(recentMsgs))
 	for _, idx := range fidelityIndices {
 		m := recentMsgs[idx]
+		msgText := m.Content
+		if m.Role == protocol.MessageRoleUser {
+			if hdr := FormatCrossDayTimeClueHeader(m, now, activeTZ); hdr != "" {
+				msgText = hdr + "\n" + msgText
+			}
+		}
 		recentChats[idx] = a.buildMultimodalUserMessage(
 			ctx,
-			m.Content,
+			msgText,
 			attByMsgID[m.ID],
 			in.UserMessage.Content,
 			in.Model.SupportsVision,
@@ -402,6 +423,11 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			role = llm.RoleAssistant
 		}
 		content := m.Content
+		if m.Role == protocol.MessageRoleUser {
+			if hdr := FormatCrossDayTimeClueHeader(m, now, activeTZ); hdr != "" {
+				content = hdr + "\n" + content
+			}
+		}
 		if atts := attByMsgID[m.ID]; len(atts) > 0 {
 			content = appendAttachmentPlaceholders(content, atts)
 		}
@@ -612,6 +638,7 @@ type AssembleScheduledInput struct {
 	ScheduledFor       time.Time
 	Now                time.Time
 	CapabilityOverview string
+	SilentIfNoChange   bool
 }
 
 // AssembleScheduled builds a Prompt-Cache-friendly context window for a scheduled run without persisting any fake user message.
@@ -654,6 +681,7 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 		segID = openSeg.ID
 		loadedTools = append([]string(nil), openSeg.LoadedTools...)
 		clearedThrough = openSeg.ToolOutputsClearedThrough
+		activeTZ := a.resolveUserTimezone(ctx, in.UserID, in.Timezone)
 		if recentMsgs, mErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, openSeg.ID, 8); mErr == nil && len(recentMsgs) > 0 {
 			for _, m := range recentMsgs {
 				if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
@@ -666,6 +694,8 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 				role := llm.RoleUser
 				if m.Role == protocol.MessageRoleAssistant {
 					role = llm.RoleAssistant
+				} else if hdr := FormatCrossDayTimeClueHeader(m, now, activeTZ); hdr != "" {
+					content = hdr + "\n" + content
 				}
 				recentChats = append(recentChats, llm.ChatMessage{
 					Role:    role,
@@ -688,6 +718,9 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 		localTimeStr,
 		strings.TrimSpace(in.Instruction),
 	)
+	if in.SilentIfNoChange {
+		triggerPrompt += "\n\n[Silent Monitoring Mode]\nThis routine has silent_if_no_change=true. If everything is normal, there are no anomalies, and there is nothing new that requires notifying the user, output ONLY <fairy_no_output/> and nothing else so the user is not disturbed. Only produce a visible message when there is an actionable update or anomaly to report."
+	}
 
 	messages := make([]llm.ChatMessage, 0, len(recentChats)+1)
 	messages = append(messages, recentChats...)
@@ -705,6 +738,28 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 		ToolOutputsClearedThrough: clearedThrough,
 		HardBudgetTokens:          ComputeHardContextBudget(in.Model.ContextWindow),
 	}, nil
+}
+
+func (a *Assembler) resolveUserTimezone(ctx stdctx.Context, userID string, candidates ...string) string {
+	for _, c := range candidates {
+		tz := strings.TrimSpace(c)
+		if tz == "" {
+			continue
+		}
+		if _, err := time.LoadLocation(tz); err == nil {
+			return tz
+		}
+	}
+	if a.store != nil && strings.TrimSpace(userID) != "" {
+		if u, err := a.store.GetUserByID(ctx, userID); err == nil {
+			if tz := strings.TrimSpace(u.Timezone); tz != "" {
+				if _, lErr := time.LoadLocation(tz); lErr == nil {
+					return tz
+				}
+			}
+		}
+	}
+	return DefaultTimeClueTimezone
 }
 
 type recallBlockEntry struct {

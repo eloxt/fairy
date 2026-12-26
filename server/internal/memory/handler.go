@@ -31,6 +31,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/memories/revisions/{id}/revert", active(h.handleRevertRevision))
 	mux.Handle("GET /v1/memories/blocklist", active(h.handleListBlocklist))
 	mux.Handle("DELETE /v1/memories/blocklist/{id}", active(h.handleDeleteBlocklistItem))
+	mux.Handle("GET /v1/memories/sleep/runs", active(h.handleListSleepRuns))
+	mux.Handle("POST /v1/memories/sleep/run", active(h.handleTriggerSleepRun))
 }
 
 func (h *Handler) handleListMemories(w http.ResponseWriter, r *http.Request) {
@@ -46,7 +48,7 @@ func (h *Handler) handleListMemories(w http.ResponseWriter, r *http.Request) {
 		t := protocol.MemoryTier(v)
 		tier = &t
 	}
-	resp, err := h.svc.ListMemories(r.Context(), p.UserID, scope, botID, tier)
+	resp, err := h.svc.ListMemoriesV25(r.Context(), p.UserID, scope, botID, tier)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -125,7 +127,7 @@ func (h *Handler) handleListRevisions(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	resp, err := h.svc.ListRevisions(r.Context(), p.UserID, scope, botID, limit)
+	resp, err := h.svc.ListRevisionsV25(r.Context(), p.UserID, scope, botID, limit)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -166,4 +168,30 @@ func (h *Handler) handleDeleteBlocklistItem(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	httpx.WriteOK(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleListSleepRuns(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	limit := 20
+	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	resp, err := h.svc.ListSleepRuns(r.Context(), p.UserID, limit)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleTriggerSleepRun(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	run, err := h.svc.TriggerSleepRun(r.Context(), p.UserID)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, run)
 }

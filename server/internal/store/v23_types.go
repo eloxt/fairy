@@ -25,6 +25,9 @@ type Schedule struct {
 	LastRunAt           *time.Time
 	ConsecutiveFailures int
 	LastError           string
+	SilentIfNoChange    bool
+	LastCheckStatus     string
+	LastCheckedAt       *time.Time
 	CreatedBy           string
 	CreatedAt           time.Time
 	UpdatedAt           time.Time

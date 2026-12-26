@@ -53,7 +53,11 @@ func (s *Service) Run(ctx context.Context) {
 	queueTicker := time.NewTicker(queueInterval)
 	defer queueTicker.Stop()
 
-	// Run an immediate initial pass on startup so recently missed reminders are caught up right away.
+	sendInterval := DefaultScheduledSendInterval
+	scheduledSendTicker := time.NewTicker(sendInterval)
+	defer scheduledSendTicker.Stop()
+
+	// Run an immediate initial pass on startup so recently missed reminders & due scheduled sends are caught up right away.
 	if err := s.Tick(ctx); err != nil && ctx.Err() == nil {
 		slog.Warn("scheduler initial tick failed", "error", err)
 	}
@@ -70,16 +74,32 @@ func (s *Service) Run(ctx context.Context) {
 			if _, err := s.ProcessQueuedRuns(ctx); err != nil && ctx.Err() == nil {
 				slog.Warn("scheduler process queued runs failed", "error", err)
 			}
+		case <-scheduledSendTicker.C:
+			_, hasHolding, err := s.ProcessDueScheduledSends(ctx)
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("scheduler process due scheduled sends failed", "error", err)
+			}
+			wantInterval := DefaultScheduledSendInterval
+			if hasHolding {
+				wantInterval = HoldingScheduledSendInterval
+			}
+			if wantInterval != sendInterval {
+				sendInterval = wantInterval
+				scheduledSendTicker.Reset(sendInterval)
+			}
 		}
 	}
 }
 
-// Tick executes one full Phase A (due scan) + Phase B (queued run execution) pass deterministically.
+// Tick executes one full Phase A (due scan) + Phase B (queued run execution) + one-shot scheduled send pass deterministically.
 func (s *Service) Tick(ctx context.Context) error {
 	if _, err := s.ScanDueSchedules(ctx); err != nil {
 		return err
 	}
-	_, err := s.ProcessQueuedRuns(ctx)
+	if _, err := s.ProcessQueuedRuns(ctx); err != nil {
+		return err
+	}
+	_, _, err := s.ProcessDueScheduledSends(ctx)
 	return err
 }
 
@@ -102,7 +122,7 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 		userID    string
 		botID     string
 		schedID   string
-		dto       protocol.ScheduleDTO
+		dto       store.ScheduleDTOV25
 		changeSeq int64
 	}
 	type staleOnceCompletion struct {
@@ -215,7 +235,7 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 				if upErr != nil {
 					return upErr
 				}
-				dto := enrichScheduleDTOWithBot(saved, &bot)
+				dto := enrichScheduleDTOV25WithBot(saved, &bot)
 				raw, _ := json.Marshal(dto)
 				seq, seqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
 					UserID:     saved.UserID,
@@ -269,7 +289,7 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 				if upErr != nil {
 					return upErr
 				}
-				dto := enrichScheduleDTOWithBot(saved, &bot)
+				dto := enrichScheduleDTOV25WithBot(saved, &bot)
 				raw, _ := json.Marshal(dto)
 				seq, seqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
 					UserID:     saved.UserID,
@@ -325,7 +345,7 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 				if upErr != nil {
 					return upErr
 				}
-				dto := enrichScheduleDTOWithBot(saved, &bot)
+				dto := enrichScheduleDTOV25WithBot(saved, &bot)
 				raw, _ := json.Marshal(dto)
 				seq, seqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
 					UserID:     saved.UserID,
@@ -384,7 +404,7 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 				if upErr != nil {
 					return upErr
 				}
-				dto := enrichScheduleDTOWithBot(saved, &bot)
+				dto := enrichScheduleDTOV25WithBot(saved, &bot)
 				raw, _ := json.Marshal(dto)
 				seq, seqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
 					UserID:     saved.UserID,
@@ -450,7 +470,7 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 			if b, bErr := tx.GetBotByID(txCtx, saved.UserID, saved.BotID); bErr == nil {
 				botPtr = &b
 			}
-			dto := enrichScheduleDTOWithBot(saved, botPtr)
+			dto := enrichScheduleDTOV25WithBot(saved, botPtr)
 			raw, _ := json.Marshal(dto)
 			seq, seqErr := tx.AppendSyncEvent(txCtx, store.SyncEvent{
 				UserID:     saved.UserID,
@@ -477,7 +497,7 @@ func (s *Service) ScanDueSchedules(ctx context.Context) (int, error) {
 
 	for _, ev := range updatedEvts {
 		d := ev.dto
-		s.publishScheduleUpdated(ctx, ev.userID, ev.botID, ev.schedID, &d, false, ev.changeSeq)
+		s.publishScheduleUpdatedV25(ctx, ev.userID, ev.botID, ev.schedID, &d, false, ev.changeSeq)
 	}
 
 	// Post gentle late-notice messages outside the scan transaction.
@@ -601,11 +621,15 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 	finishTime := s.now()
 	if succeeded {
 		runStatus := protocol.ScheduleRunStatusSucceeded
-		if res.Status == protocol.MessageStatusAwaitingApproval {
+		checkStatus := store.ScheduleLastCheckAlerted
+		if res.SuppressedNoOutput {
+			runStatus = store.ScheduleRunStatusSilentNoOutput
+			checkStatus = store.ScheduleLastCheckNormal
+		} else if res.Status == protocol.MessageStatusAwaitingApproval {
 			runStatus = protocol.ScheduleRunStatusAwaitingApproval
 		}
 		var msgIDPtr *string
-		if strings.TrimSpace(res.AssistantMessageID) != "" {
+		if !res.SuppressedNoOutput && strings.TrimSpace(res.AssistantMessageID) != "" {
 			v := strings.TrimSpace(res.AssistantMessageID)
 			msgIDPtr = &v
 		}
@@ -616,7 +640,7 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 		// P1-3: Acquire user schedule lock and re-read latest row to avoid resurrecting deleted schedules,
 		// clobbering concurrent edits, or prematurely completing a rescheduled `once` reminder.
 		var (
-			updatedDTO protocol.ScheduleDTO
+			updatedDTO store.ScheduleDTOV25
 			changeSeq  int64
 		)
 		if txErr := s.store.InTx(persistCtx, func(txCtx context.Context, tx store.Store) error {
@@ -637,6 +661,9 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 			latest.LastError = ""
 			t := finishTime
 			latest.LastRunAt = &t
+			latest.LastCheckStatus = checkStatus
+			checkedAt := finishTime
+			latest.LastCheckedAt = &checkedAt
 			if latest.Kind == protocol.ScheduleKindOnce && latest.NextRunAt == nil && latest.Status == protocol.ScheduleStatusActive {
 				latest.Status = protocol.ScheduleStatusCompleted
 			}
@@ -648,7 +675,7 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 				}
 				return uErr
 			}
-			updatedDTO = enrichScheduleDTOWithBot(saved, &bot)
+			updatedDTO = enrichScheduleDTOV25WithBot(saved, &bot)
 			raw, _ := json.Marshal(updatedDTO)
 			changeSeq, uErr = tx.AppendSyncEvent(txCtx, store.SyncEvent{
 				UserID:     saved.UserID,
@@ -662,7 +689,11 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 			slog.Warn("scheduler success writeback failed", "schedule_id", sc.ID, "run_id", run.ID, "error", txErr)
 		}
 		if updatedDTO.ID != "" {
-			s.publishScheduleUpdated(persistCtx, sc.UserID, sc.BotID, sc.ID, &updatedDTO, false, changeSeq)
+			s.publishScheduleUpdatedV25(persistCtx, sc.UserID, sc.BotID, sc.ID, &updatedDTO, false, changeSeq)
+		}
+		if res.SuppressedNoOutput {
+			// Silent monitoring suppressed: never push schedule.triggered, never wake unread badge or OS notification.
+			return
 		}
 		triggerTitle := sc.Title
 		if updatedDTO.Title != "" {
@@ -696,7 +727,7 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 	policy := s.GetPolicy(persistCtx)
 	var (
 		autoPaused bool
-		updatedDTO protocol.ScheduleDTO
+		updatedDTO store.ScheduleDTOV25
 		changeSeq  int64
 	)
 	if txErr := s.store.InTx(persistCtx, func(txCtx context.Context, tx store.Store) error {
@@ -717,6 +748,9 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 		latest.LastError = errMsg
 		t := finishTime
 		latest.LastRunAt = &t
+		latest.LastCheckStatus = store.ScheduleLastCheckFailed
+		checkedAt := finishTime
+		latest.LastCheckedAt = &checkedAt
 		if latest.Status == protocol.ScheduleStatusActive {
 			if latest.ConsecutiveFailures >= policy.MaxConsecutiveFailures {
 				latest.Status = protocol.ScheduleStatusPaused
@@ -738,7 +772,7 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 			}
 			return uErr
 		}
-		updatedDTO = enrichScheduleDTOWithBot(saved, &bot)
+		updatedDTO = enrichScheduleDTOV25WithBot(saved, &bot)
 		raw, _ := json.Marshal(updatedDTO)
 		changeSeq, uErr = tx.AppendSyncEvent(txCtx, store.SyncEvent{
 			UserID:     saved.UserID,
@@ -753,7 +787,7 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 	}
 
 	if updatedDTO.ID != "" {
-		s.publishScheduleUpdated(persistCtx, sc.UserID, sc.BotID, sc.ID, &updatedDTO, false, changeSeq)
+		s.publishScheduleUpdatedV25(persistCtx, sc.UserID, sc.BotID, sc.ID, &updatedDTO, false, changeSeq)
 	}
 	if autoPaused && updatedDTO.ID != "" {
 		notice := fmt.Sprintf(
@@ -799,7 +833,7 @@ func (s *Service) ReclaimStaleRunsAndOrphans(ctx context.Context, now time.Time)
 	convergedCount := 0
 	for _, r := range reclaimedRuns {
 		var (
-			updatedDTO protocol.ScheduleDTO
+			updatedDTO store.ScheduleDTOV25
 			changeSeq  int64
 		)
 		txErr := s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
@@ -834,7 +868,7 @@ func (s *Service) ReclaimStaleRunsAndOrphans(ctx context.Context, now time.Time)
 			if b, bErr := tx.GetBotByID(txCtx, saved.UserID, saved.BotID); bErr == nil {
 				botPtr = &b
 			}
-			updatedDTO = enrichScheduleDTOWithBot(saved, botPtr)
+			updatedDTO = enrichScheduleDTOV25WithBot(saved, botPtr)
 			raw, _ := json.Marshal(updatedDTO)
 			changeSeq, uErr = tx.AppendSyncEvent(txCtx, store.SyncEvent{
 				UserID:     saved.UserID,
@@ -851,7 +885,7 @@ func (s *Service) ReclaimStaleRunsAndOrphans(ctx context.Context, now time.Time)
 		}
 		if updatedDTO.ID != "" {
 			convergedCount++
-			s.publishScheduleUpdated(ctx, r.UserID, r.BotID, r.ScheduleID, &updatedDTO, false, changeSeq)
+			s.publishScheduleUpdatedV25(ctx, r.UserID, r.BotID, r.ScheduleID, &updatedDTO, false, changeSeq)
 		}
 	}
 
@@ -865,7 +899,7 @@ func (s *Service) ReclaimStaleRunsAndOrphans(ctx context.Context, now time.Time)
 		if b, bErr := s.store.GetBotByID(ctx, sc.UserID, sc.BotID); bErr == nil {
 			botPtr = &b
 		}
-		dto := enrichScheduleDTOWithBot(sc, botPtr)
+		dto := enrichScheduleDTOV25WithBot(sc, botPtr)
 		raw, _ := json.Marshal(dto)
 		seq, _ := s.store.AppendSyncEvent(ctx, store.SyncEvent{
 			UserID:     sc.UserID,
@@ -874,7 +908,7 @@ func (s *Service) ReclaimStaleRunsAndOrphans(ctx context.Context, now time.Time)
 			Op:         protocol.SyncOpUpsert,
 			Payload:    raw,
 		})
-		s.publishScheduleUpdated(ctx, sc.UserID, sc.BotID, sc.ID, &dto, false, seq)
+		s.publishScheduleUpdatedV25(ctx, sc.UserID, sc.BotID, sc.ID, &dto, false, seq)
 	}
 
 	return len(reclaimedRuns), convergedCount, nil

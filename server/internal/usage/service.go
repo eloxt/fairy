@@ -66,13 +66,24 @@ func (s *Service) now() time.Time {
 	return time.Now().UTC()
 }
 
+func isValidUsageCallType(ct protocol.UsageCallType) bool {
+	return ct.IsValid() || ct == store.CallTypeMemorySleep
+}
+
+func usageCallTypeToGroup(ct protocol.UsageCallType) protocol.UsageCallGroup {
+	if ct == store.CallTypeMemorySleep {
+		return protocol.CallGroupBackgroundMemory
+	}
+	return protocol.CallTypeToGroup(ct)
+}
+
 // RecordUsage calculates immutable integer micro-USD cost using the model's pricing snapshot
 // at invocation time and writes one row into usage_ledger.
 func (s *Service) RecordUsage(ctx context.Context, in RecordInput) (store.UsageEntry, error) {
 	if strings.TrimSpace(in.UserID) == "" {
 		return store.UsageEntry{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "user_id is required")
 	}
-	if !in.CallType.IsValid() {
+	if !isValidUsageCallType(in.CallType) {
 		return store.UsageEntry{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid usage call_type")
 	}
 
@@ -218,14 +229,14 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		case string(protocol.CallGroupChat):
 			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeChatMain}
 		case string(protocol.CallGroupBackgroundMemory):
-			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryExtract, protocol.CallTypeContextCompact}
+			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryExtract, protocol.CallTypeContextCompact, store.CallTypeMemorySleep}
 		case string(protocol.CallGroupEmbedding):
 			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryEmbedding}
 		case string(protocol.CallGroupScheduled):
 			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeScheduledRun}
 		default:
 			parsed := protocol.UsageCallType(ct)
-			if !parsed.IsValid() {
+			if !isValidUsageCallType(parsed) {
 				return protocol.AdminUsageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid call_type filter")
 			}
 			filter.CallTypes = []protocol.UsageCallType{parsed}
@@ -257,6 +268,7 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		protocol.CallTypeChatMain:        newSummaryAcc(),
 		protocol.CallTypeMemoryExtract:   newSummaryAcc(),
 		protocol.CallTypeContextCompact:  newSummaryAcc(),
+		store.CallTypeMemorySleep:       newSummaryAcc(),
 		protocol.CallTypeMemoryEmbedding: newSummaryAcc(),
 		protocol.CallTypeScheduledRun:    newSummaryAcc(),
 	}
@@ -271,7 +283,7 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 
 	for _, e := range entries {
 		totalAcc.add(e)
-		grp := protocol.CallTypeToGroup(e.CallType)
+		grp := usageCallTypeToGroup(e.CallType)
 		if acc, ok := groupAccs[grp]; ok {
 			acc.add(e)
 		}
@@ -308,6 +320,7 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		{CallType: protocol.CallTypeChatMain, Group: protocol.CallGroupChat, Summary: typeAccs[protocol.CallTypeChatMain].build()},
 		{CallType: protocol.CallTypeMemoryExtract, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeMemoryExtract].build()},
 		{CallType: protocol.CallTypeContextCompact, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeContextCompact].build()},
+		{CallType: store.CallTypeMemorySleep, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[store.CallTypeMemorySleep].build()},
 		{CallType: protocol.CallTypeMemoryEmbedding, Group: protocol.CallGroupEmbedding, Summary: typeAccs[protocol.CallTypeMemoryEmbedding].build()},
 		{CallType: protocol.CallTypeScheduledRun, Group: protocol.CallGroupScheduled, Summary: typeAccs[protocol.CallTypeScheduledRun].build()},
 	}

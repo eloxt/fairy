@@ -44,6 +44,33 @@ type ScheduledTurnResult struct {
 	ApprovalID         *string
 	Preview            string
 	ErrorMessage       string
+	SuppressedNoOutput bool
+}
+
+// CreateScheduleRequestV25 extends protocol.CreateScheduleRequest with V2.5-A silent monitoring.
+type CreateScheduleRequestV25 struct {
+	protocol.CreateScheduleRequest
+	SilentIfNoChange *bool `json:"silent_if_no_change,omitempty"`
+}
+
+// UpdateScheduleRequestV25 extends protocol.UpdateScheduleRequest with V2.5-A silent monitoring.
+type UpdateScheduleRequestV25 struct {
+	protocol.UpdateScheduleRequest
+	SilentIfNoChange *bool `json:"silent_if_no_change,omitempty"`
+}
+
+// ListSchedulesResponseV25 mirrors protocol.ListSchedulesResponse using V2.5-A schedule DTOs.
+type ListSchedulesResponseV25 struct {
+	Active    []store.ScheduleDTOV25 `json:"active"`
+	Paused    []store.ScheduleDTOV25 `json:"paused"`
+	Completed []store.ScheduleDTOV25 `json:"completed"`
+}
+
+type scheduleUpdatedEventDataV25 struct {
+	ScheduleID string                `json:"schedule_id"`
+	BotID      string                `json:"bot_id"`
+	Deleted    bool                  `json:"deleted,omitempty"`
+	Schedule   *store.ScheduleDTOV25 `json:"schedule,omitempty"`
 }
 
 // TurnRunner executes proactive scheduled turns and posts system assistant notices into bot timelines.
@@ -56,11 +83,12 @@ type Service struct {
 	store store.Store
 	bus   realtime.RealtimeBus
 
-	cfgMu              sync.RWMutex
-	turnRunner         TurnRunner
-	onApprovalCanceled func(context.Context, store.ToolApproval)
-	scanInterval       time.Duration
-	queueInterval      time.Duration
+	cfgMu               sync.RWMutex
+	turnRunner          TurnRunner
+	scheduledSendSender ScheduledSendSender
+	onApprovalCanceled  func(context.Context, store.ToolApproval)
+	scanInterval        time.Duration
+	queueInterval       time.Duration
 
 	clockMu sync.RWMutex
 	clock   Clock
@@ -200,13 +228,35 @@ func LoadSchedulePolicy(ctx context.Context, st store.Store) protocol.SchedulePo
 }
 
 func (s *Service) ListSchedules(ctx context.Context, userID string, botID *string, includeCompleted bool) (protocol.ListSchedulesResponse, error) {
+	v25, err := s.ListSchedulesV25(ctx, userID, botID, includeCompleted)
+	if err != nil {
+		return protocol.ListSchedulesResponse{}, err
+	}
+	resp := protocol.ListSchedulesResponse{
+		Active:    make([]protocol.ScheduleDTO, 0, len(v25.Active)),
+		Paused:    make([]protocol.ScheduleDTO, 0, len(v25.Paused)),
+		Completed: make([]protocol.ScheduleDTO, 0, len(v25.Completed)),
+	}
+	for _, item := range v25.Active {
+		resp.Active = append(resp.Active, item.ScheduleDTO)
+	}
+	for _, item := range v25.Paused {
+		resp.Paused = append(resp.Paused, item.ScheduleDTO)
+	}
+	for _, item := range v25.Completed {
+		resp.Completed = append(resp.Completed, item.ScheduleDTO)
+	}
+	return resp, nil
+}
+
+func (s *Service) ListSchedulesV25(ctx context.Context, userID string, botID *string, includeCompleted bool) (ListSchedulesResponseV25, error) {
 	if botID != nil && strings.TrimSpace(*botID) != "" {
 		bid := strings.TrimSpace(*botID)
 		if _, err := s.store.GetBotByID(ctx, userID, bid); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				return protocol.ListSchedulesResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
+				return ListSchedulesResponseV25{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
 			}
-			return protocol.ListSchedulesResponse{}, err
+			return ListSchedulesResponseV25{}, err
 		}
 		botID = &bid
 	} else {
@@ -219,7 +269,7 @@ func (s *Service) ListSchedules(ctx context.Context, userID string, botID *strin
 		IncludeCompleted: includeCompleted,
 	})
 	if err != nil {
-		return protocol.ListSchedulesResponse{}, err
+		return ListSchedulesResponseV25{}, err
 	}
 
 	botCache := make(map[string]store.Bot)
@@ -229,13 +279,13 @@ func (s *Service) ListSchedules(ctx context.Context, userID string, botID *strin
 		}
 	}
 
-	resp := protocol.ListSchedulesResponse{
-		Active:    []protocol.ScheduleDTO{},
-		Paused:    []protocol.ScheduleDTO{},
-		Completed: []protocol.ScheduleDTO{},
+	resp := ListSchedulesResponseV25{
+		Active:    []store.ScheduleDTOV25{},
+		Paused:    []store.ScheduleDTOV25{},
+		Completed: []store.ScheduleDTOV25{},
 	}
 	for _, sc := range rows {
-		dto := enrichScheduleDTO(sc, botCache)
+		dto := enrichScheduleDTOV25(sc, botCache)
 		switch sc.Status {
 		case protocol.ScheduleStatusActive:
 			resp.Active = append(resp.Active, dto)
@@ -249,9 +299,17 @@ func (s *Service) ListSchedules(ctx context.Context, userID string, botID *strin
 }
 
 func (s *Service) CreateSchedule(ctx context.Context, userID string, req protocol.CreateScheduleRequest, createdBy string, headerTimezone string) (protocol.ScheduleDTO, error) {
+	dto, err := s.CreateScheduleV25(ctx, userID, CreateScheduleRequestV25{CreateScheduleRequest: req}, createdBy, headerTimezone)
+	if err != nil {
+		return protocol.ScheduleDTO{}, err
+	}
+	return dto.ScheduleDTO, nil
+}
+
+func (s *Service) CreateScheduleV25(ctx context.Context, userID string, req CreateScheduleRequestV25, createdBy string, headerTimezone string) (store.ScheduleDTOV25, error) {
 	botID := strings.TrimSpace(req.BotID)
 	if botID == "" {
-		return protocol.ScheduleDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot_id is required")
+		return store.ScheduleDTOV25{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "bot_id is required")
 	}
 	title := strings.TrimSpace(req.Title)
 	instruction := strings.TrimSpace(req.Instruction)
@@ -262,18 +320,18 @@ func (s *Service) CreateSchedule(ctx context.Context, userID string, req protoco
 		instruction = title
 	}
 	if title == "" {
-		return protocol.ScheduleDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "title or instruction is required")
+		return store.ScheduleDTOV25{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "title or instruction is required")
 	}
 	if utf8.RuneCountInString(title) > 120 {
-		return protocol.ScheduleDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "title must be at most 120 characters")
+		return store.ScheduleDTOV25{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "title must be at most 120 characters")
 	}
 	if utf8.RuneCountInString(instruction) > 2000 {
-		return protocol.ScheduleDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "instruction must be at most 2000 characters")
+		return store.ScheduleDTOV25{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "instruction must be at most 2000 characters")
 	}
 
 	_, tz, err := ResolveOptionalTimezone(req.Timezone, headerTimezone)
 	if err != nil {
-		return protocol.ScheduleDTO{}, err
+		return store.ScheduleDTOV25{}, err
 	}
 
 	spec := RecurrenceSpec{
@@ -287,24 +345,28 @@ func (s *Service) CreateSchedule(ctx context.Context, userID string, req protoco
 	}
 	normSpec, _, err := NormalizeAndValidateSpec(spec)
 	if err != nil {
-		return protocol.ScheduleDTO{}, err
+		return store.ScheduleDTOV25{}, err
 	}
 
 	now := s.now()
 	nextRun, err := ComputeNextRun(normSpec, now)
 	if err != nil {
-		return protocol.ScheduleDTO{}, err
+		return store.ScheduleDTOV25{}, err
 	}
 
 	if createdBy != "chat" && createdBy != "ui" {
 		createdBy = "ui"
+	}
+	silent := false
+	if req.SilentIfNoChange != nil {
+		silent = *req.SilentIfNoChange
 	}
 
 	var (
 		saved     store.Schedule
 		bot       store.Bot
 		changeSeq int64
-		dto       protocol.ScheduleDTO
+		dto       store.ScheduleDTOV25
 	)
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		var txErr error
@@ -334,29 +396,30 @@ func (s *Service) CreateSchedule(ctx context.Context, userID string, req protoco
 
 		nextPtr := nextRun
 		saved, txErr = tx.CreateSchedule(ctx, store.Schedule{
-			ID:             uuid.NewString(),
-			UserID:         userID,
-			BotID:          bot.ID,
-			Title:          title,
-			Instruction:    instruction,
-			Kind:           normSpec.Kind,
-			RunAt:          normSpec.RunAt,
-			TimeOfDay:      normSpec.TimeOfDay,
-			Weekdays:       normSpec.Weekdays,
-			DayOfMonth:     normSpec.DayOfMonth,
-			LastDayOfMonth: normSpec.LastDayOfMonth,
-			Timezone:       normSpec.Timezone,
-			Status:         protocol.ScheduleStatusActive,
-			NextRunAt:      &nextPtr,
-			CreatedBy:      createdBy,
-			CreatedAt:      now,
-			UpdatedAt:      now,
+			ID:               uuid.NewString(),
+			UserID:           userID,
+			BotID:            bot.ID,
+			Title:            title,
+			Instruction:      instruction,
+			Kind:             normSpec.Kind,
+			RunAt:            normSpec.RunAt,
+			TimeOfDay:        normSpec.TimeOfDay,
+			Weekdays:         normSpec.Weekdays,
+			DayOfMonth:       normSpec.DayOfMonth,
+			LastDayOfMonth:   normSpec.LastDayOfMonth,
+			Timezone:         normSpec.Timezone,
+			Status:           protocol.ScheduleStatusActive,
+			NextRunAt:        &nextPtr,
+			SilentIfNoChange: silent,
+			CreatedBy:        createdBy,
+			CreatedAt:        now,
+			UpdatedAt:        now,
 		})
 		if txErr != nil {
 			return txErr
 		}
 
-		dto = enrichScheduleDTOWithBot(saved, &bot)
+		dto = enrichScheduleDTOV25WithBot(saved, &bot)
 		raw, _ := json.Marshal(dto)
 		changeSeq, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
 			UserID:     userID,
@@ -368,18 +431,26 @@ func (s *Service) CreateSchedule(ctx context.Context, userID string, req protoco
 		return txErr
 	})
 	if err != nil {
-		return protocol.ScheduleDTO{}, err
+		return store.ScheduleDTOV25{}, err
 	}
 
-	s.publishScheduleUpdated(ctx, userID, saved.BotID, saved.ID, &dto, false, changeSeq)
+	s.publishScheduleUpdatedV25(ctx, userID, saved.BotID, saved.ID, &dto, false, changeSeq)
 	return dto, nil
 }
 
 func (s *Service) UpdateSchedule(ctx context.Context, userID, scheduleID string, req protocol.UpdateScheduleRequest) (protocol.ScheduleDTO, error) {
+	dto, err := s.UpdateScheduleV25(ctx, userID, scheduleID, UpdateScheduleRequestV25{UpdateScheduleRequest: req})
+	if err != nil {
+		return protocol.ScheduleDTO{}, err
+	}
+	return dto.ScheduleDTO, nil
+}
+
+func (s *Service) UpdateScheduleV25(ctx context.Context, userID, scheduleID string, req UpdateScheduleRequestV25) (store.ScheduleDTOV25, error) {
 	now := s.now()
 	var (
 		updated   store.Schedule
-		dto       protocol.ScheduleDTO
+		dto       store.ScheduleDTOV25
 		changeSeq int64
 	)
 
@@ -443,6 +514,9 @@ func (s *Service) UpdateSchedule(ctx context.Context, userID, scheduleID string,
 		}
 		if req.Timezone != nil {
 			existing.Timezone = strings.TrimSpace(*req.Timezone)
+		}
+		if req.SilentIfNoChange != nil {
+			existing.SilentIfNoChange = *req.SilentIfNoChange
 		}
 		if req.Status != nil {
 			st := *req.Status
@@ -520,7 +594,7 @@ func (s *Service) UpdateSchedule(ctx context.Context, userID, scheduleID string,
 		if b, bErr := tx.GetBotByID(ctx, userID, updated.BotID); bErr == nil {
 			botPtr = &b
 		}
-		dto = enrichScheduleDTOWithBot(updated, botPtr)
+		dto = enrichScheduleDTOV25WithBot(updated, botPtr)
 		raw, _ := json.Marshal(dto)
 		changeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
 			UserID:     userID,
@@ -532,10 +606,10 @@ func (s *Service) UpdateSchedule(ctx context.Context, userID, scheduleID string,
 		return err
 	})
 	if err != nil {
-		return protocol.ScheduleDTO{}, err
+		return store.ScheduleDTOV25{}, err
 	}
 
-	s.publishScheduleUpdated(ctx, userID, updated.BotID, updated.ID, &dto, false, changeSeq)
+	s.publishScheduleUpdatedV25(ctx, userID, updated.BotID, updated.ID, &dto, false, changeSeq)
 	return dto, nil
 }
 
@@ -622,7 +696,7 @@ func (s *Service) DeleteSchedule(ctx context.Context, userID, scheduleID string)
 	return nil
 }
 
-func (s *Service) publishScheduleUpdated(ctx context.Context, userID, botID, scheduleID string, dto *protocol.ScheduleDTO, deleted bool, changeSeq int64) {
+func (s *Service) publishScheduleUpdatedV25(ctx context.Context, userID, botID, scheduleID string, dto *store.ScheduleDTOV25, deleted bool, changeSeq int64) {
 	if s.bus == nil {
 		return
 	}
@@ -630,13 +704,21 @@ func (s *Service) publishScheduleUpdated(ctx context.Context, userID, botID, sch
 		Event:     protocol.UserEventScheduleUpdated,
 		UserID:    userID,
 		ChangeSeq: changeSeq,
-		Data: protocol.ScheduleUpdatedEventData{
+		Data: scheduleUpdatedEventDataV25{
 			ScheduleID: scheduleID,
 			BotID:      botID,
 			Deleted:    deleted,
 			Schedule:   dto,
 		},
 	})
+}
+
+func (s *Service) publishScheduleUpdated(ctx context.Context, userID, botID, scheduleID string, dto *protocol.ScheduleDTO, deleted bool, changeSeq int64) {
+	var v25 *store.ScheduleDTOV25
+	if dto != nil {
+		v25 = &store.ScheduleDTOV25{ScheduleDTO: *dto}
+	}
+	s.publishScheduleUpdatedV25(ctx, userID, botID, scheduleID, v25, deleted, changeSeq)
 }
 
 func (s *Service) publishScheduleTriggered(ctx context.Context, userID string, data protocol.ScheduleTriggeredEventData, changeSeq int64) {
@@ -652,14 +734,22 @@ func (s *Service) publishScheduleTriggered(ctx context.Context, userID string, d
 }
 
 func enrichScheduleDTO(sc store.Schedule, bots map[string]store.Bot) protocol.ScheduleDTO {
-	if b, ok := bots[sc.BotID]; ok {
-		return enrichScheduleDTOWithBot(sc, &b)
-	}
-	return sc.ToDTO()
+	return enrichScheduleDTOV25(sc, bots).ScheduleDTO
 }
 
 func enrichScheduleDTOWithBot(sc store.Schedule, bot *store.Bot) protocol.ScheduleDTO {
-	dto := sc.ToDTO()
+	return enrichScheduleDTOV25WithBot(sc, bot).ScheduleDTO
+}
+
+func enrichScheduleDTOV25(sc store.Schedule, bots map[string]store.Bot) store.ScheduleDTOV25 {
+	if b, ok := bots[sc.BotID]; ok {
+		return enrichScheduleDTOV25WithBot(sc, &b)
+	}
+	return sc.ToDTOV25()
+}
+
+func enrichScheduleDTOV25WithBot(sc store.Schedule, bot *store.Bot) store.ScheduleDTOV25 {
+	dto := sc.ToDTOV25()
 	if bot != nil {
 		dto.BotName = bot.Name
 		dto.BotAvatarIcon = protocol.NormalizeBotAvatarIcon(bot.Avatar)
