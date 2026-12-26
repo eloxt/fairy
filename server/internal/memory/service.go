@@ -1180,6 +1180,17 @@ func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string)
 			}
 			return err
 		}
+		if err := tx.AcquireMemoryScopeLock(ctx, userID, rev.BotID); err != nil {
+			return err
+		}
+		// Re-fetch inside scope lock to serialize concurrent reverts and manual edits.
+		rev, err = tx.GetMemoryRevisionByID(ctx, userID, revisionID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "memory revision not found")
+			}
+			return err
+		}
 		if rev.RevertedByRevisionID != nil {
 			return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "revision has already been reverted")
 		}
@@ -1235,17 +1246,70 @@ func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string)
 		case store.MemoryActionSleepArchive, store.MemoryActionSleepMerge:
 			// V2.5-A: If batch_id is set, atomically roll back the entire sleep consolidation batch
 			// (soft-delete synthesized hot memory AND restore all archived source memories from before_snapshot).
+			// Pre-validate every affected memory before mutating anything so user edits/pins/forgets are
+			// never silently overwritten or resurrected (returns 409 Conflict atomically).
 			batchRevs := []store.MemoryRevision{rev}
 			if rev.BatchID != nil && strings.TrimSpace(*rev.BatchID) != "" {
 				if listed, bErr := tx.ListMemoryRevisionsByBatch(ctx, userID, strings.TrimSpace(*rev.BatchID)); bErr == nil && len(listed) > 0 {
 					batchRevs = listed
 				}
 			}
-			revisionsToMark = make([]string, 0, len(batchRevs))
+			pendingRevs := make([]store.MemoryRevision, 0, len(batchRevs))
 			for _, br := range batchRevs {
 				if br.RevertedByRevisionID != nil {
 					continue
 				}
+				if br.Action != store.MemoryActionSleepArchive && br.Action != store.MemoryActionSleepMerge {
+					continue
+				}
+				pendingRevs = append(pendingRevs, br)
+			}
+			if len(pendingRevs) == 0 {
+				return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该整理批次已被撤销")
+			}
+			for _, br := range pendingRevs {
+				if len(br.AfterSnapshot) > 0 {
+					var afterSnap store.Memory
+					if uErr := json.Unmarshal(br.AfterSnapshot, &afterSnap); uErr == nil && afterSnap.ID != "" {
+						cur, gErr := tx.GetMemoryByID(ctx, userID, afterSnap.ID)
+						if errors.Is(gErr, store.ErrNotFound) {
+							return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该整理批次涉及的记忆已被删除或变更，无法安全撤销")
+						}
+						if gErr != nil {
+							return gErr
+						}
+						if cur.Version != afterSnap.Version ||
+							cur.Status != afterSnap.Status ||
+							cur.Tier != afterSnap.Tier ||
+							cur.IsPinned != afterSnap.IsPinned ||
+							cur.Content != afterSnap.Content {
+							return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该整理批次中的记忆在整理后已被手动编辑、置顶或删除，为避免覆盖你的修改，已取消自动撤销")
+						}
+					}
+				} else if len(br.BeforeSnapshot) > 0 {
+					var prev store.Memory
+					if uErr := json.Unmarshal(br.BeforeSnapshot, &prev); uErr == nil && prev.ID != "" {
+						cur, gErr := tx.GetMemoryByID(ctx, userID, prev.ID)
+						if errors.Is(gErr, store.ErrNotFound) || (gErr == nil && cur.Status == protocol.MemoryStatusDeleted) {
+							return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该整理批次涉及的记忆已被遗忘或删除，为避免复活已遗忘记忆，已取消自动撤销")
+						}
+						if gErr != nil {
+							return gErr
+						}
+					}
+				} else if br.MemoryID != nil {
+					cur, gErr := tx.GetMemoryByID(ctx, userID, *br.MemoryID)
+					if errors.Is(gErr, store.ErrNotFound) || (gErr == nil && (cur.IsPinned || cur.Version > 1 || cur.Status == protocol.MemoryStatusDeleted)) {
+						return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该整理批次生成的记忆已被手动修改或删除，无法安全撤销")
+					}
+					if gErr != nil {
+						return gErr
+					}
+				}
+			}
+
+			revisionsToMark = make([]string, 0, len(pendingRevs))
+			for _, br := range pendingRevs {
 				revisionsToMark = append(revisionsToMark, br.ID)
 				if len(br.BeforeSnapshot) > 0 {
 					var prev store.Memory
@@ -1343,7 +1407,7 @@ func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string)
 			Action:       protocol.MemoryActionRevert,
 			BlocklistIDs: deactivatedBL,
 			Actor:        protocol.MemoryActorUser,
-			BatchID:      rev.BatchID,
+			BatchID:      nil,
 		})
 		if err != nil {
 			return err

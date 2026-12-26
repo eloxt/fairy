@@ -195,11 +195,14 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 				return
 			}
 			offline := sh.App.OfflineMode.Get()
+			busy := sh.App.ScheduledSendBusyIDs.Get()[bot.ID]
 			loc := model.LoadLocationOrLocal(sh.App.LocalTimezone())
 			stripText := model.FormatScheduledSendStripText(ss, loc, time.Now())
 			cancelTip := "取消自动发送"
 			if offline {
 				cancelTip = "离线状态下暂无法修改待发送计划"
+			} else if busy {
+				cancelTip = "正在处理自动发送计划…"
 			}
 			ui.Row().
 				Label("待发送计划条").
@@ -232,7 +235,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 					ui.ButtonBase().
 						Label("取消自动发送").
 						Tooltip(cancelTip).
-						Disabled(offline).
+						Disabled(offline || busy).
 						Style(
 							s.Padding(3, 6),
 							s.Radius(6),
@@ -244,11 +247,11 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 						).
 						OnClick(func() {
-							if sh.App.OfflineMode.Peek() {
+							if sh.App.OfflineMode.Peek() || sh.App.ScheduledSendBusyIDs.Peek()[bot.ID] {
 								return
 							}
 							go func(bID string) {
-								_ = sh.App.CancelScheduledSend(context.Background(), bID)
+								_ = sh.App.CancelScheduledSend(sh.App.SessionContext(), bID)
 							}(bot.ID)
 						}).
 						Children(func() {

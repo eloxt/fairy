@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -190,6 +191,14 @@ func (h *Handler) handleTriggerSleepRun(w http.ResponseWriter, r *http.Request) 
 	p, _ := auth.PrincipalFromContext(r.Context())
 	run, err := h.svc.TriggerSleepRun(r.Context(), p.UserID)
 	if err != nil {
+		var appErr *httpx.AppError
+		if errors.As(err, &appErr) && appErr.HTTPStatus == http.StatusTooManyRequests {
+			if details, ok := appErr.Details.(map[string]any); ok {
+				if secs, ok := details["retry_after_seconds"].(int); ok && secs > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(secs))
+				}
+			}
+		}
 		httpx.WriteError(w, err)
 		return
 	}

@@ -149,6 +149,15 @@ func (m *MemoryStore) DeleteMessage(_ context.Context, userID, botID, msgID stri
 		return ErrNotFound
 	}
 	delete(m.state.messages, msgID)
+	// Align with PostgresStore CreateMessage (`COALESCE(MAX(seq), 0) + 1`) so deleting
+	// a silent-run placeholder never leaves a permanent seq gap that inflates unread_count.
+	var maxSeq int64
+	for _, msg := range m.state.messages {
+		if msg.BotID == botID && msg.Seq > maxSeq {
+			maxSeq = msg.Seq
+		}
+	}
+	m.state.botNextSeq[botID] = maxSeq
 	return nil
 }
 
@@ -700,9 +709,8 @@ func (m *MemoryStore) SweepExpiredMemories(_ context.Context, now time.Time) (in
 	}
 	var count int64
 	for id, mem := range m.state.memories {
-		if mem.Status == protocol.MemoryStatusActive && mem.ExpiresAt != nil && !mem.ExpiresAt.After(now) {
+		if mem.Status == protocol.MemoryStatusActive && !mem.IsPinned && mem.ExpiresAt != nil && !mem.ExpiresAt.After(now) {
 			mem.Status = protocol.MemoryStatusExpired
-			mem.Tier = protocol.MemoryTierCold
 			mem.Version++
 			mem.UpdatedAt = now
 			m.state.memories[id] = mem

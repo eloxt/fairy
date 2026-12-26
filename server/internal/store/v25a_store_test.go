@@ -218,3 +218,78 @@ func TestMemoryStoreV25A_ScheduledSendAtomicityAndIsolation(t *testing.T) {
 		t.Fatalf("expected u2 scheduled send intact, got %+v err=%v", activeU2, err)
 	}
 }
+
+func TestPostgresV25A_ReviewP2SQLContracts(t *testing.T) {
+	// B-P2-1: Verify SQL contracts for UpdateUserTimezone, SetScheduledSendMessageID, TryStartMemorySleepRun, and ListMemorySleepDueUsers.
+	raw, err := os.ReadFile("postgres_v25a.go")
+	if err != nil {
+		t.Fatalf("read postgres_v25a.go: %v", err)
+	}
+	src := string(raw)
+	extractFunc := func(sig string) string {
+		idx := strings.Index(src, sig)
+		if idx < 0 {
+			t.Fatalf("%s not found in postgres_v25a.go", sig)
+		}
+		end := strings.Index(src[idx+len(sig):], "\nfunc (s *PostgresStore)")
+		if end < 0 {
+			return src[idx:]
+		}
+		return src[idx : idx+len(sig)+end]
+	}
+
+	tzBody := extractFunc("func (s *PostgresStore) UpdateUserTimezone(")
+	if !strings.Contains(tzBody, "RowsAffected() == 0") || !strings.Contains(tzBody, "ErrNotFound") {
+		t.Fatalf("UpdateUserTimezone must check RowsAffected()==0 -> ErrNotFound:\n%s", tzBody)
+	}
+	setMsgBody := extractFunc("func (s *PostgresStore) SetScheduledSendMessageID(")
+	if !strings.Contains(setMsgBody, "RowsAffected() == 0") || !strings.Contains(setMsgBody, "ErrNotFound") {
+		t.Fatalf("SetScheduledSendMessageID must check RowsAffected()==0 -> ErrNotFound:\n%s", setMsgBody)
+	}
+	startBody := extractFunc("func (s *PostgresStore) TryStartMemorySleepRun(")
+	if !strings.Contains(startBody, "ON CONFLICT (user_id) WHERE status = 'running' DO NOTHING") {
+		t.Fatalf("TryStartMemorySleepRun must use ON CONFLICT DO NOTHING:\n%s", startBody)
+	}
+	dueBody := extractFunc("func (s *PostgresStore) ListMemorySleepDueUsers(")
+	if !strings.Contains(dueBody, "COALESCE(r.finished_at, r.started_at)") || !strings.Contains(dueBody, "LIMIT $5") {
+		t.Fatalf("ListMemorySleepDueUsers must use COALESCE(r.finished_at, r.started_at) and LIMIT $5:\n%s", dueBody)
+	}
+}
+
+func TestMemoryStore_DeleteMessageRecomputesNextSeqForUnreadCount(t *testing.T) {
+	// B-P2-8: Deleting a silent monitoring message must roll back botNextSeq so 1 silent run + 1 alert leaves UnreadCount == 1.
+	ctx := context.Background()
+	st := NewMemoryStore()
+	u, _ := st.CreateUser(ctx, User{ID: "u-seq", Email: "seq@local", Status: protocol.UserStatusActive})
+	b, _ := st.CreateBot(ctx, Bot{ID: "b-seq", UserID: u.ID, Name: "OpsBot"})
+
+	// Silent run creates a placeholder assistant message (seq=1) then deletes it.
+	mSilent, err := st.CreateMessage(ctx, Message{
+		UserID: u.ID, BotID: b.ID, Role: protocol.MessageRoleAssistant, Status: protocol.MessageStatusStreaming, Content: "",
+	})
+	if err != nil || mSilent.Seq != 1 {
+		t.Fatalf("expected silent message seq=1, got %+v err=%v", mSilent, err)
+	}
+	if err := st.DeleteMessage(ctx, u.ID, b.ID, mSilent.ID); err != nil {
+		t.Fatalf("DeleteMessage: %v", err)
+	}
+
+	// Next alerting message should receive seq=1 (matching Postgres COALESCE(MAX(seq),0)+1), so UnreadCount == 1!
+	mAlert, err := st.CreateMessage(ctx, Message{
+		UserID: u.ID, BotID: b.ID, Role: protocol.MessageRoleAssistant, Status: protocol.MessageStatusCompleted, Content: "告警：磁盘 95%",
+	})
+	if err != nil || mAlert.Seq != 1 {
+		t.Fatalf("expected alert message seq=1 after silent delete, got seq=%d err=%v", mAlert.Seq, err)
+	}
+	now := time.Now().UTC()
+	if err := st.UpdateBotLastMessage(ctx, u.ID, b.ID, mAlert.Seq, &now, mAlert.Content); err != nil {
+		t.Fatalf("UpdateBotLastMessage: %v", err)
+	}
+	gotBot, err := st.GetBotByID(ctx, u.ID, b.ID)
+	if err != nil {
+		t.Fatalf("GetBotByID: %v", err)
+	}
+	if gotBot.ToDTO().UnreadCount != 1 {
+		t.Fatalf("B-P2-8: expected UnreadCount=1 after 1 silent run + 1 alert, got %d", gotBot.ToDTO().UnreadCount)
+	}
+}

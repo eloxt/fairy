@@ -1403,7 +1403,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		strings.TrimSpace(fullText.String()) == "" &&
 		len(uiBlocks) == 0 &&
 		!hasReceiptTrace &&
-		(stepSuppressed || strings.TrimSpace(fullText.String()) == "")
+		stepSuppressed
 
 	return TurnResult{
 		Content:                   fullText.String(),
@@ -1452,7 +1452,8 @@ func buildSSEErrorPayload(err error) any {
 				Message:   err.Error(),
 				Retryable: true,
 			},
-			RateLimited: true,
+			RateLimited:  true,
+			RetryAfterAt: llm.ParseRateLimitRetryAfter(err.Error(), time.Now().UTC()),
 		}
 	}
 	return protocol.SSEErrorPayload{

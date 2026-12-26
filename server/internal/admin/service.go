@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -825,6 +826,18 @@ func (s *Service) UpdateSystemSettingsV25(ctx context.Context, req UpdateSystemS
 		if _, err := s.store.SetSetting(ctx, "memory_sleep_policy", raw); err != nil {
 			return store.SystemSettingsDTOV25{}, err
 		}
+		slog.Info("admin updated memory_sleep_policy",
+			"enabled", mergedSleep.Enabled,
+			"daily_time", mergedSleep.DailyTime,
+			"temporary_grace_days", mergedSleep.TemporaryGraceDays,
+			"similarity_merge_threshold", mergedSleep.SimilarityMergeThreshold,
+			"llm_merge_low", mergedSleep.LLMMergeLow,
+			"llm_batch_size", mergedSleep.LLMBatchSize,
+			"max_cluster_size", mergedSleep.MaxClusterSize,
+			"max_llm_calls_per_user_run", mergedSleep.MaxLLMCallsPerUserRun,
+			"max_users_per_tick", mergedSleep.MaxUsersPerTick,
+			"consecutive_fail_backoff", mergedSleep.ConsecutiveFailBackoff,
+		)
 	}
 	return s.GetSystemSettingsV25(ctx)
 }

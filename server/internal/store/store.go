@@ -528,7 +528,12 @@ type Store interface {
 	UpsertScheduledSend(ctx context.Context, send BotScheduledSend) (BotScheduledSend, error)
 	CancelScheduledSend(ctx context.Context, userID, botID string, now time.Time) (bool, error)
 	ListDueScheduledSends(ctx context.Context, now time.Time, limit int) ([]BotScheduledSend, error)
+	HasActiveHoldingScheduledSends(ctx context.Context) (bool, error)
 	MarkScheduledSendHolding(ctx context.Context, id string, nextRetryAt time.Time, attempts int, lastErr string, now time.Time) (BotScheduledSend, error)
+	ClaimScheduledSendForDispatch(ctx context.Context, id string, now time.Time) (BotScheduledSend, bool, error)
+	ReholdDispatchingScheduledSend(ctx context.Context, id string, nextRetryAt time.Time, attempts int, lastErr string, now time.Time) (BotScheduledSend, bool, error)
+	MarkScheduledSendSent(ctx context.Context, id, msgID string, now time.Time) (BotScheduledSend, error)
+	ReclaimStaleDispatchingScheduledSends(ctx context.Context, staleBefore, now time.Time, maxHoldDuration time.Duration) (int64, error)
 	ClaimAndMarkScheduledSendSent(ctx context.Context, id string, now time.Time) (BotScheduledSend, bool, error)
 	SetScheduledSendMessageID(ctx context.Context, id, msgID string, now time.Time) error
 	MarkScheduledSendFailed(ctx context.Context, id, errMsg string, now time.Time) (BotScheduledSend, error)

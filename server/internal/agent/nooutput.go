@@ -49,6 +49,54 @@ func isNoOutputTrailingPunct(r rune) bool {
 	return false
 }
 
+func matchingClosingWrapperRune(r rune) rune {
+	switch r {
+	case '(':
+		return ')'
+	case '（':
+		return '）'
+	case '[':
+		return ']'
+	case '【':
+		return '】'
+	case '“':
+		return '”'
+	case '‘':
+		return '’'
+	default:
+		return r
+	}
+}
+
+// extractSilentNoOutputTagPrefix checks whether s consists solely of leading whitespace/wrapper runes
+// followed by <fairy_no_output/> (or <fairy_no_output />), returning the expected closing wrapper sequence.
+func extractSilentNoOutputTagPrefix(s string) ([]rune, bool) {
+	lt := strings.IndexByte(s, '<')
+	if lt < 0 {
+		return nil, false
+	}
+	prefix := s[:lt]
+	tag := s[lt:]
+	if !strings.EqualFold(tag, noOutputOpenTag) && !strings.EqualFold(tag, noOutputOpenTagSpaced) {
+		return nil, false
+	}
+	var wrappers []rune
+	for _, r := range prefix {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		if !isNoOutputWrapperRune(r) {
+			return nil, false
+		}
+		wrappers = append(wrappers, r)
+	}
+	closing := make([]rune, len(wrappers))
+	for i := range wrappers {
+		closing[len(wrappers)-1-i] = matchingClosingWrapperRune(wrappers[i])
+	}
+	return closing, true
+}
+
 // normalizeNoOutputPrefix strips leading whitespace and outer wrapper runes,
 // collapses internal whitespace to single spaces, and lowercases ASCII.
 func normalizeNoOutputPrefix(s string) string {

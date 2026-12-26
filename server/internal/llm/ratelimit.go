@@ -2,6 +2,7 @@ package llm
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -9,7 +10,10 @@ import (
 	"time"
 )
 
-const rateLimitSafetyBuffer = 60 * time.Second
+const (
+	rateLimitSafetyBuffer  = 60 * time.Second
+	maxRateLimitRetryAfter = 24 * time.Hour
+)
 
 // RateLimitError represents an upstream HTTP 429 / rate-limit error with an optional
 // computed retry-after timestamp (buffered by +60s for safe auto-resume).
@@ -33,7 +37,7 @@ var (
 // ParseRateLimitError builds a *RateLimitError from an upstream 429 response.
 // It inspects standard Retry-After headers (delta-seconds or HTTP-date), x-ratelimit-reset-*
 // headers, and common error body phrases, then adds a +60s safety buffer when a concrete
-// reset time is found.
+// reset time is found and clamps the lookahead to maxRateLimitRetryAfter (24h).
 func ParseRateLimitError(provider string, statusCode int, hdr http.Header, detail string, now time.Time) *RateLimitError {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -49,20 +53,63 @@ func ParseRateLimitError(provider string, statusCode int, hdr http.Header, detai
 	}
 }
 
+// ParseRateLimitRetryAfter extracts a bounded retry-after timestamp from a rate-limit error message.
+func ParseRateLimitRetryAfter(detail string, now time.Time) *time.Time {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	return parseRetryAfterTime(nil, detail, now)
+}
+
+func retryAfterFromSeconds(secs float64, now time.Time) *time.Time {
+	if math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 0 {
+		return nil
+	}
+	maxSecs := maxRateLimitRetryAfter.Seconds()
+	totalSecs := secs + rateLimitSafetyBuffer.Seconds()
+	if math.IsNaN(totalSecs) || math.IsInf(totalSecs, 0) || totalSecs >= maxSecs {
+		t := now.Add(maxRateLimitRetryAfter).UTC()
+		return &t
+	}
+	t := now.Add(time.Duration(totalSecs * float64(time.Second))).UTC()
+	return &t
+}
+
+func clampRetryAfterTime(target, now time.Time, clampPast bool) *time.Time {
+	if target.IsZero() {
+		return nil
+	}
+	t := target.UTC().Add(rateLimitSafetyBuffer)
+	if clampPast {
+		minAllowed := now.Add(rateLimitSafetyBuffer)
+		if t.Before(minAllowed) {
+			t = minAllowed
+		}
+	} else if t.Before(now) {
+		return nil
+	}
+	maxAllowed := now.Add(maxRateLimitRetryAfter)
+	if t.After(maxAllowed) {
+		t = maxAllowed
+	}
+	t = t.UTC()
+	return &t
+}
+
 func parseRetryAfterTime(hdr http.Header, detail string, now time.Time) *time.Time {
 	// 1. Standard Retry-After header (delta-seconds or HTTP-date).
 	if hdr != nil {
 		if raw := strings.TrimSpace(hdr.Get("Retry-After")); raw != "" {
-			if secs, err := strconv.ParseFloat(raw, 64); err == nil && secs >= 0 {
-				t := now.Add(time.Duration(secs*float64(time.Second)) + rateLimitSafetyBuffer).UTC()
-				return &t
+			if secs, err := strconv.ParseFloat(raw, 64); err == nil {
+				if math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 0 {
+					return nil
+				}
+				return retryAfterFromSeconds(secs, now)
 			}
 			if parsed, err := http.ParseTime(raw); err == nil {
-				t := parsed.UTC().Add(rateLimitSafetyBuffer)
-				if t.Before(now.Add(rateLimitSafetyBuffer)) {
-					t = now.Add(rateLimitSafetyBuffer)
-				}
-				return &t
+				return clampRetryAfterTime(parsed, now, true)
 			}
 		}
 		// 2. Common provider reset headers (OpenAI / Anthropic).
@@ -72,14 +119,12 @@ func parseRetryAfterTime(hdr http.Header, detail string, now time.Time) *time.Ti
 				continue
 			}
 			if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
-				t := parsed.UTC().Add(rateLimitSafetyBuffer)
-				if !t.Before(now) {
-					return &t
+				if clamped := clampRetryAfterTime(parsed, now, false); clamped != nil {
+					return clamped
 				}
 			}
 			if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-				t := now.Add(d + rateLimitSafetyBuffer).UTC()
-				return &t
+				return retryAfterFromSeconds(d.Seconds(), now)
 			}
 		}
 	}
@@ -87,34 +132,32 @@ func parseRetryAfterTime(hdr http.Header, detail string, now time.Time) *time.Ti
 	// 3. Explicit RFC3339 timestamp in error body.
 	if m := reRFC3339Time.FindStringSubmatch(detail); len(m) == 2 {
 		if parsed, err := time.Parse(time.RFC3339, m[1]); err == nil {
-			t := parsed.UTC().Add(rateLimitSafetyBuffer)
-			if !t.Before(now) {
-				return &t
+			if clamped := clampRetryAfterTime(parsed, now, false); clamped != nil {
+				return clamped
 			}
 		}
 	}
 
 	// 4. Relative duration in error body: "Please try again in 2m30s" / "retry in 45s".
 	if m := reTryAgainDur.FindStringSubmatch(detail); len(m) == 4 && (m[1] != "" || m[2] != "" || m[3] != "") {
-		var dur time.Duration
+		var totalSecs float64
 		if m[1] != "" {
-			if v, err := strconv.Atoi(m[1]); err == nil {
-				dur += time.Duration(v) * time.Hour
+			if v, err := strconv.ParseFloat(m[1], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+				totalSecs += v * 3600
 			}
 		}
 		if m[2] != "" {
-			if v, err := strconv.Atoi(m[2]); err == nil {
-				dur += time.Duration(v) * time.Minute
+			if v, err := strconv.ParseFloat(m[2], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+				totalSecs += v * 60
 			}
 		}
 		if m[3] != "" {
-			if v, err := strconv.ParseFloat(m[3], 64); err == nil {
-				dur += time.Duration(v * float64(time.Second))
+			if v, err := strconv.ParseFloat(m[3], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+				totalSecs += v
 			}
 		}
-		if dur > 0 {
-			t := now.Add(dur + rateLimitSafetyBuffer).UTC()
-			return &t
+		if totalSecs > 0 {
+			return retryAfterFromSeconds(totalSecs, now)
 		}
 	}
 
@@ -127,8 +170,7 @@ func parseRetryAfterTime(hdr http.Header, detail string, now time.Time) *time.Ti
 			if !cand.After(now) {
 				cand = cand.Add(24 * time.Hour)
 			}
-			t := cand.Add(rateLimitSafetyBuffer).UTC()
-			return &t
+			return clampRetryAfterTime(cand, now, false)
 		}
 	}
 

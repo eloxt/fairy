@@ -401,36 +401,104 @@ func (s *AppState) enrichScheduleBotMetaLocked(sc *protocol.ScheduleDTO) {
 	}
 }
 
+func (s *AppState) isSchedGenCurrent(uid string, gen uint64) bool {
+	s.mu.RLock()
+	ok := s.schedCacheGen == gen && (uid == "" || s.cachedUserID == uid)
+	s.mu.RUnlock()
+	return ok
+}
+
+func (s *AppState) currentSchedGen() (string, uint64) {
+	s.mu.RLock()
+	uid := s.cachedUserID
+	gen := s.schedCacheGen
+	s.mu.RUnlock()
+	return uid, gen
+}
+
+func (s *AppState) claimScheduledSendInFlight(botID string) (string, uint64, bool) {
+	bid := strings.TrimSpace(botID)
+	if bid == "" {
+		return "", 0, false
+	}
+	s.mu.Lock()
+	uid := s.cachedUserID
+	gen := s.schedCacheGen
+	if s.scheduledSendInFlight == nil {
+		s.scheduledSendInFlight = make(map[string]bool)
+	}
+	if s.scheduledSendInFlight[bid] {
+		s.mu.Unlock()
+		return "", 0, false
+	}
+	s.scheduledSendInFlight[bid] = true
+	busyCopy := copyBoolMap(s.scheduledSendInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isSchedGenCurrent(uid, gen) {
+			return
+		}
+		if s.ScheduledSendBusyIDs != nil {
+			s.ScheduledSendBusyIDs.Set(busyCopy)
+		}
+	})
+	return uid, gen, true
+}
+
+func (s *AppState) releaseScheduledSendInFlight(uid string, gen uint64, botID string) {
+	bid := strings.TrimSpace(botID)
+	s.mu.Lock()
+	if s.schedCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.scheduledSendInFlight, bid)
+	busyCopy := copyBoolMap(s.scheduledSendInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isSchedGenCurrent(uid, gen) {
+			return
+		}
+		if s.ScheduledSendBusyIDs != nil {
+			s.ScheduledSendBusyIDs.Set(busyCopy)
+		}
+	})
+}
+
 // LoadSchedules fetches all schedules (active, paused, completed) for the current user
 // so switching between "当前助手" and "全部助手" in the Inspector is instantaneous (0ms).
 func (s *AppState) LoadSchedules(ctx context.Context) (protocol.ListSchedulesResponse, error) {
-	uid := s.currentUserID()
-	gen := s.currentSchedCacheGen()
+	uid, gen := s.currentSchedGen()
 	if uid == "" || s.Client == nil {
 		return protocol.ListSchedulesResponse{}, nil
 	}
 
 	s.dispatch(func() {
+		if !s.isSchedGenCurrent(uid, gen) {
+			return
+		}
 		s.SchedulesLoading.Set(true)
 	})
 	resp, meta, err := s.Client.ListSchedulesV25(ctx, "", true)
 	if err != nil {
-		s.dispatch(func() {
-			s.SchedulesLoading.Set(false)
-			s.SchedulesError.Set(err.Error())
-		})
+		if s.isSchedGenCurrent(uid, gen) {
+			s.dispatch(func() {
+				if !s.isSchedGenCurrent(uid, gen) {
+					return
+				}
+				s.SchedulesLoading.Set(false)
+				s.SchedulesError.Set(err.Error())
+			})
+		}
 		return protocol.ListSchedulesResponse{}, err
 	}
 
 	// Guard against stale response after logout / account switch.
-	if s.currentUserID() != uid || s.currentSchedCacheGen() != gen {
-		s.dispatch(func() {
-			s.SchedulesLoading.Set(false)
-		})
+	s.mu.Lock()
+	if s.cachedUserID != uid || s.schedCacheGen != gen {
+		s.mu.Unlock()
 		return protocol.ListSchedulesResponse{}, nil
 	}
-
-	s.mu.Lock()
 	for i := range resp.Active {
 		s.enrichScheduleBotMetaLocked(&resp.Active[i])
 	}
@@ -446,11 +514,14 @@ func (s *AppState) LoadSchedules(ctx context.Context) (protocol.ListSchedulesRes
 	metaSnap := CloneScheduleMetaMap(meta)
 	s.mu.Unlock()
 
-	if s.Store != nil {
+	if s.Store != nil && s.isSchedGenCurrent(uid, gen) {
 		_ = s.Store.ReplaceSchedulesWithMeta(uid, norm, metaSnap)
 	}
 	snap := cloneSchedulesResponse(norm)
 	s.dispatch(func() {
+		if !s.isSchedGenCurrent(uid, gen) {
+			return
+		}
 		s.Schedules.Set(snap)
 		s.ScheduleMeta.Set(metaSnap)
 		s.SchedulesLoading.Set(false)
@@ -464,6 +535,7 @@ func (s *AppState) CreateSchedule(ctx context.Context, req protocol.CreateSchedu
 }
 
 func (s *AppState) CreateScheduleWithSilent(ctx context.Context, req protocol.CreateScheduleRequest, silentIfNoChange bool) (protocol.ScheduleDTO, error) {
+	uid, gen := s.currentSchedGen()
 	if strings.TrimSpace(req.Timezone) == "" {
 		req.Timezone = s.LocalTimezone()
 	}
@@ -471,7 +543,10 @@ func (s *AppState) CreateScheduleWithSilent(ctx context.Context, req protocol.Cr
 	if err != nil {
 		return protocol.ScheduleDTO{}, err
 	}
-	s.UpsertScheduleLocalWithMeta(created, &meta)
+	if !s.isSchedGenCurrent(uid, gen) {
+		return created, nil
+	}
+	s.upsertScheduleLocalWithMetaForGen(uid, gen, created, &meta)
 	return created, nil
 }
 
@@ -480,9 +555,13 @@ func (s *AppState) UpdateSchedule(ctx context.Context, scheduleID string, req pr
 }
 
 func (s *AppState) UpdateScheduleWithSilent(ctx context.Context, scheduleID string, req protocol.UpdateScheduleRequest, silentIfNoChange *bool) (protocol.ScheduleDTO, error) {
+	uid, gen := s.currentSchedGen()
 	updated, meta, err := s.Client.UpdateScheduleV25(ctx, scheduleID, req, silentIfNoChange)
 	if err != nil {
 		return protocol.ScheduleDTO{}, err
+	}
+	if !s.isSchedGenCurrent(uid, gen) {
+		return updated, nil
 	}
 	if silentIfNoChange != nil {
 		meta.SilentIfNoChange = *silentIfNoChange
@@ -500,7 +579,7 @@ func (s *AppState) UpdateScheduleWithSilent(ctx context.Context, scheduleID stri
 			meta.LastCheckedAt = &t
 		}
 	}
-	s.UpsertScheduleLocalWithMeta(updated, &meta)
+	s.upsertScheduleLocalWithMetaForGen(uid, gen, updated, &meta)
 	return updated, nil
 }
 
@@ -527,10 +606,14 @@ func (s *AppState) ToggleScheduleEnabled(ctx context.Context, sc protocol.Schedu
 }
 
 func (s *AppState) DeleteSchedule(ctx context.Context, scheduleID string) error {
+	uid, gen := s.currentSchedGen()
 	if err := s.Client.DeleteSchedule(ctx, scheduleID); err != nil {
 		return err
 	}
-	s.RemoveScheduleLocal(scheduleID)
+	if !s.isSchedGenCurrent(uid, gen) {
+		return nil
+	}
+	s.removeScheduleLocalForGen(uid, gen, scheduleID)
 	return nil
 }
 
@@ -541,19 +624,27 @@ func (s *AppState) UpsertScheduleLocal(sc protocol.ScheduleDTO) {
 
 // UpsertScheduleLocalWithMeta merges a schedule and its optional V2.5-A metadata into cache, SQLite, and UI signals.
 func (s *AppState) UpsertScheduleLocalWithMeta(sc protocol.ScheduleDTO, meta *ScheduleV25Meta) {
+	uid, gen := s.currentSchedGen()
+	s.upsertScheduleLocalWithMetaForGen(uid, gen, sc, meta)
+}
+
+func (s *AppState) upsertScheduleLocalWithMetaForGen(uid string, gen uint64, sc protocol.ScheduleDTO, meta *ScheduleV25Meta) {
 	if strings.TrimSpace(sc.ID) == "" {
 		return
 	}
 	if sc.Status == protocol.ScheduleStatusDeleted {
-		s.RemoveScheduleLocal(sc.ID)
+		s.removeScheduleLocalForGen(uid, gen, sc.ID)
 		return
 	}
-	uid := s.currentUserID()
 	if uid != "" && sc.UserID != "" && sc.UserID != uid {
 		return
 	}
 
 	s.mu.Lock()
+	if s.schedCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
 	if s.deletedBots[sc.BotID] {
 		s.mu.Unlock()
 		return
@@ -599,7 +690,7 @@ func (s *AppState) UpsertScheduleLocalWithMeta(sc protocol.ScheduleDTO, meta *Sc
 	metaSnap := CloneScheduleMetaMap(s.cachedScheduleMeta)
 	s.mu.Unlock()
 
-	if uid != "" && s.Store != nil {
+	if uid != "" && s.Store != nil && s.isSchedGenCurrent(uid, gen) {
 		if meta != nil {
 			_ = s.Store.UpsertScheduleWithMeta(uid, cp, resolvedMeta)
 		} else {
@@ -608,6 +699,9 @@ func (s *AppState) UpsertScheduleLocalWithMeta(sc protocol.ScheduleDTO, meta *Sc
 	}
 	snap := cloneSchedulesResponse(next)
 	s.dispatch(func() {
+		if !s.isSchedGenCurrent(uid, gen) {
+			return
+		}
 		s.Schedules.Set(snap)
 		s.ScheduleMeta.Set(metaSnap)
 	})
@@ -615,13 +709,21 @@ func (s *AppState) UpsertScheduleLocalWithMeta(sc protocol.ScheduleDTO, meta *Sc
 
 // RemoveScheduleLocal deletes a schedule from memory cache, SQLite, and reactive UI signal.
 func (s *AppState) RemoveScheduleLocal(scheduleID string) {
+	uid, gen := s.currentSchedGen()
+	s.removeScheduleLocalForGen(uid, gen, scheduleID)
+}
+
+func (s *AppState) removeScheduleLocalForGen(uid string, gen uint64, scheduleID string) {
 	id := strings.TrimSpace(scheduleID)
 	if id == "" {
 		return
 	}
-	uid := s.currentUserID()
 
 	s.mu.Lock()
+	if s.schedCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
 	filterOut := func(list []protocol.ScheduleDTO) []protocol.ScheduleDTO {
 		out := make([]protocol.ScheduleDTO, 0, len(list))
 		for _, item := range list {
@@ -641,11 +743,14 @@ func (s *AppState) RemoveScheduleLocal(scheduleID string) {
 	metaSnap := CloneScheduleMetaMap(s.cachedScheduleMeta)
 	s.mu.Unlock()
 
-	if uid != "" && s.Store != nil {
+	if uid != "" && s.Store != nil && s.isSchedGenCurrent(uid, gen) {
 		_ = s.Store.DeleteSchedule(uid, id)
 	}
 	snap := cloneSchedulesResponse(next)
 	s.dispatch(func() {
+		if !s.isSchedGenCurrent(uid, gen) {
+			return
+		}
 		s.Schedules.Set(snap)
 		s.ScheduleMeta.Set(metaSnap)
 	})
@@ -713,6 +818,11 @@ func (s *AppState) ReplaceScheduledSendsLocal(items []ScheduledSendDTO) {
 }
 
 func (s *AppState) SetScheduledSendLocal(botID string, item *ScheduledSendDTO) {
+	uid, gen := s.currentSchedGen()
+	s.setScheduledSendLocalForGen(uid, gen, botID, item)
+}
+
+func (s *AppState) setScheduledSendLocalForGen(uid string, gen uint64, botID string, item *ScheduledSendDTO) {
 	bid := strings.TrimSpace(botID)
 	if bid == "" && item != nil {
 		bid = strings.TrimSpace(item.BotID)
@@ -720,8 +830,11 @@ func (s *AppState) SetScheduledSendLocal(botID string, item *ScheduledSendDTO) {
 	if bid == "" {
 		return
 	}
-	uid := s.currentUserID()
 	s.mu.Lock()
+	if s.schedCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
 	if s.cachedScheduledSends == nil {
 		s.cachedScheduledSends = make(map[string]ScheduledSendDTO)
 	}
@@ -737,7 +850,7 @@ func (s *AppState) SetScheduledSendLocal(botID string, item *ScheduledSendDTO) {
 	snap := CloneScheduledSendMap(s.cachedScheduledSends)
 	s.mu.Unlock()
 
-	if uid != "" && s.Store != nil {
+	if uid != "" && s.Store != nil && s.isSchedGenCurrent(uid, gen) {
 		if item == nil || !item.IsActive() {
 			_ = s.Store.DeleteScheduledSend(uid, bid)
 		} else {
@@ -745,6 +858,9 @@ func (s *AppState) SetScheduledSendLocal(botID string, item *ScheduledSendDTO) {
 		}
 	}
 	s.dispatch(func() {
+		if !s.isSchedGenCurrent(uid, gen) {
+			return
+		}
 		s.BotScheduledSends.Set(snap)
 	})
 }
@@ -753,11 +869,15 @@ func (s *AppState) LoadScheduledSend(ctx context.Context, botID string) (*Schedu
 	if s.Client == nil || strings.TrimSpace(botID) == "" {
 		return nil, nil
 	}
+	uid, gen := s.currentSchedGen()
 	item, err := s.Client.GetScheduledSend(ctx, botID)
 	if err != nil {
 		return nil, err
 	}
-	s.SetScheduledSendLocal(botID, item)
+	if !s.isSchedGenCurrent(uid, gen) {
+		return nil, nil
+	}
+	s.setScheduledSendLocalForGen(uid, gen, botID, item)
 	return item, nil
 }
 
@@ -765,6 +885,12 @@ func (s *AppState) UpsertScheduledSend(ctx context.Context, botID string, req Up
 	if s.isOffline() {
 		return ScheduledSendDTO{}, fmt.Errorf("离线状态下暂无法设置自动发送计划")
 	}
+	uid, gen, ok := s.claimScheduledSendInFlight(botID)
+	if !ok {
+		return ScheduledSendDTO{}, nil
+	}
+	defer s.releaseScheduledSendInFlight(uid, gen, botID)
+
 	if strings.TrimSpace(req.Content) == "" {
 		req.Content = "继续"
 	}
@@ -773,8 +899,13 @@ func (s *AppState) UpsertScheduledSend(ctx context.Context, botID string, req Up
 	}
 	created, err := s.Client.UpsertScheduledSend(ctx, botID, req)
 	if err != nil {
-		s.toast("设置自动续发失败", err.Error(), "error")
+		if s.isSchedGenCurrent(uid, gen) {
+			s.toast("设置自动续发失败", err.Error(), "error")
+		}
 		return ScheduledSendDTO{}, err
+	}
+	if !s.isSchedGenCurrent(uid, gen) {
+		return created, nil
 	}
 	if created.BotID == "" {
 		created.BotID = botID
@@ -782,9 +913,13 @@ func (s *AppState) UpsertScheduledSend(ctx context.Context, botID string, req Up
 	if created.Status == "" {
 		created.Status = ScheduledSendStatusPending
 	}
-	s.SetScheduledSendLocal(botID, &created)
+	s.setScheduledSendLocalForGen(uid, gen, botID, &created)
 	// Clear rate-limit resume pills for this bot now that a scheduled send is active.
 	s.mu.Lock()
+	if s.schedCacheGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return created, nil
+	}
 	rlChanged := false
 	for msgID, info := range s.cachedRateLimitFails {
 		if info.BotID == botID {
@@ -799,10 +934,15 @@ func (s *AppState) UpsertScheduledSend(ctx context.Context, botID string, req Up
 	s.mu.Unlock()
 	if rlChanged {
 		s.dispatch(func() {
+			if !s.isSchedGenCurrent(uid, gen) {
+				return
+			}
 			s.RateLimitFailures.Set(rlSnap)
 		})
 	}
-	s.toast("已设置自动发送", FormatScheduledSendStripText(created, LoadLocationOrLocal(s.LocalTimezone()), time.Now()), "info")
+	if s.isSchedGenCurrent(uid, gen) {
+		s.toast("已设置自动发送", FormatScheduledSendStripText(created, LoadLocationOrLocal(s.LocalTimezone()), time.Now()), "info")
+	}
 	return created, nil
 }
 
@@ -810,12 +950,25 @@ func (s *AppState) CancelScheduledSend(ctx context.Context, botID string) error 
 	if s.isOffline() {
 		return fmt.Errorf("离线状态下暂无法修改待发送计划")
 	}
+	uid, gen, ok := s.claimScheduledSendInFlight(botID)
+	if !ok {
+		return nil
+	}
+	defer s.releaseScheduledSendInFlight(uid, gen, botID)
+
 	if err := s.Client.DeleteScheduledSend(ctx, botID); err != nil {
-		s.toast("取消自动发送失败", err.Error(), "error")
+		if s.isSchedGenCurrent(uid, gen) {
+			s.toast("取消自动发送失败", err.Error(), "error")
+		}
 		return err
 	}
-	s.SetScheduledSendLocal(botID, nil)
-	s.toast("已取消自动发送", "", "info")
+	if !s.isSchedGenCurrent(uid, gen) {
+		return nil
+	}
+	s.setScheduledSendLocalForGen(uid, gen, botID, nil)
+	if s.isSchedGenCurrent(uid, gen) {
+		s.toast("已取消自动发送", "", "info")
+	}
 	return nil
 }
 

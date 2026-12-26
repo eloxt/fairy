@@ -475,6 +475,26 @@ func (m *MemoryStore) ListDueScheduledSends(_ context.Context, now time.Time, li
 	return out, nil
 }
 
+func (m *MemoryStore) HasActiveHoldingScheduledSends(_ context.Context) (bool, error) {
+	unlock := m.lock()
+	defer unlock()
+	for _, ss := range m.state.scheduledSends {
+		if ss.Status != ScheduledSendStatusHolding {
+			continue
+		}
+		u, ok := m.state.users[ss.UserID]
+		if !ok || u.Status != protocol.UserStatusActive {
+			continue
+		}
+		b, ok := m.state.bots[ss.BotID]
+		if !ok || b.DeletedAt != nil {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (m *MemoryStore) MarkScheduledSendHolding(_ context.Context, id string, nextRetryAt time.Time, attempts int, lastErr string, now time.Time) (BotScheduledSend, error) {
 	unlock := m.lock()
 	defer unlock()
@@ -493,6 +513,124 @@ func (m *MemoryStore) MarkScheduledSendHolding(_ context.Context, id string, nex
 	ss.UpdatedAt = now.UTC()
 	m.state.scheduledSends[id] = ss
 	return cloneBotScheduledSend(ss), nil
+}
+
+func (m *MemoryStore) ClaimScheduledSendForDispatch(_ context.Context, id string, now time.Time) (BotScheduledSend, bool, error) {
+	unlock := m.lock()
+	defer unlock()
+	ss, ok := m.state.scheduledSends[id]
+	if !ok || (ss.Status != ScheduledSendStatusPending && ss.Status != ScheduledSendStatusHolding) {
+		return BotScheduledSend{}, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ss.Status = ScheduledSendStatusDispatching
+	ss.NextRetryAt = nil
+	ss.UpdatedAt = now.UTC()
+	m.state.scheduledSends[id] = ss
+	return cloneBotScheduledSend(ss), true, nil
+}
+
+func (m *MemoryStore) ReholdDispatchingScheduledSend(_ context.Context, id string, nextRetryAt time.Time, attempts int, lastErr string, now time.Time) (BotScheduledSend, bool, error) {
+	unlock := m.lock()
+	defer unlock()
+	ss, ok := m.state.scheduledSends[id]
+	if !ok || ss.Status != ScheduledSendStatusDispatching {
+		return BotScheduledSend{}, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	for otherID, other := range m.state.scheduledSends {
+		if otherID != id && other.UserID == ss.UserID && other.BotID == ss.BotID &&
+			(other.Status == ScheduledSendStatusPending || other.Status == ScheduledSendStatusHolding) {
+			ss.Status = ScheduledSendStatusCanceled
+			ss.NextRetryAt = nil
+			ss.LastError = "superseded by newer scheduled send"
+			ss.UpdatedAt = now.UTC()
+			m.state.scheduledSends[id] = ss
+			return cloneBotScheduledSend(ss), false, nil
+		}
+	}
+	t := nextRetryAt.UTC()
+	ss.Status = ScheduledSendStatusHolding
+	ss.NextRetryAt = &t
+	ss.Attempts = attempts
+	ss.LastError = lastErr
+	ss.UpdatedAt = now.UTC()
+	m.state.scheduledSends[id] = ss
+	return cloneBotScheduledSend(ss), true, nil
+}
+
+func (m *MemoryStore) MarkScheduledSendSent(_ context.Context, id, msgID string, now time.Time) (BotScheduledSend, error) {
+	unlock := m.lock()
+	defer unlock()
+	ss, ok := m.state.scheduledSends[id]
+	if !ok || (ss.Status != ScheduledSendStatusDispatching && ss.Status != ScheduledSendStatusPending && ss.Status != ScheduledSendStatusHolding) {
+		return BotScheduledSend{}, ErrNotFound
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ss.Status = ScheduledSendStatusSent
+	ss.SentMessageID = normalizeOptionalUUIDPtr(&msgID)
+	ss.NextRetryAt = nil
+	ss.UpdatedAt = now.UTC()
+	m.state.scheduledSends[id] = ss
+	return cloneBotScheduledSend(ss), nil
+}
+
+func (m *MemoryStore) ReclaimStaleDispatchingScheduledSends(_ context.Context, staleBefore, now time.Time, maxHoldDuration time.Duration) (int64, error) {
+	unlock := m.lock()
+	defer unlock()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	staleBefore = staleBefore.UTC()
+	var reclaimed int64
+	for id, ss := range m.state.scheduledSends {
+		if ss.Status != ScheduledSendStatusDispatching || !ss.UpdatedAt.Before(staleBefore) {
+			continue
+		}
+		hasActive := false
+		for otherID, other := range m.state.scheduledSends {
+			if otherID != id && other.UserID == ss.UserID && other.BotID == ss.BotID &&
+				(other.Status == ScheduledSendStatusPending || other.Status == ScheduledSendStatusHolding) {
+				hasActive = true
+				break
+			}
+		}
+		if hasActive {
+			ss.Status = ScheduledSendStatusCanceled
+			ss.NextRetryAt = nil
+			ss.LastError = "superseded by newer scheduled send"
+			ss.UpdatedAt = now
+			m.state.scheduledSends[id] = ss
+			reclaimed++
+			continue
+		}
+		if maxHoldDuration > 0 && now.Sub(ss.SendAt) < maxHoldDuration {
+			t := now
+			ss.Status = ScheduledSendStatusHolding
+			ss.NextRetryAt = &t
+			ss.Attempts++
+			ss.LastError = "reclaimed after dispatch interruption"
+			ss.UpdatedAt = now
+			m.state.scheduledSends[id] = ss
+			reclaimed++
+			continue
+		}
+		ss.Status = ScheduledSendStatusFailed
+		ss.NextRetryAt = nil
+		ss.LastError = "定时发送派发中断且已超过等待窗口"
+		ss.UpdatedAt = now
+		m.state.scheduledSends[id] = ss
+		reclaimed++
+	}
+	return reclaimed, nil
 }
 
 func (m *MemoryStore) ClaimAndMarkScheduledSendSent(_ context.Context, id string, now time.Time) (BotScheduledSend, bool, error) {
@@ -532,7 +670,7 @@ func (m *MemoryStore) MarkScheduledSendFailed(_ context.Context, id, errMsg stri
 	unlock := m.lock()
 	defer unlock()
 	ss, ok := m.state.scheduledSends[id]
-	if !ok || (ss.Status != ScheduledSendStatusPending && ss.Status != ScheduledSendStatusHolding && ss.Status != ScheduledSendStatusSent) {
+	if !ok || (ss.Status != ScheduledSendStatusPending && ss.Status != ScheduledSendStatusHolding && ss.Status != ScheduledSendStatusDispatching && ss.Status != ScheduledSendStatusSent) {
 		return BotScheduledSend{}, ErrNotFound
 	}
 	if now.IsZero() {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -738,5 +739,423 @@ func TestV25AMemoryGovernanceMetaRestoreAndAdminSleepPolicy(t *testing.T) {
 	mu.Unlock()
 	if cur := app.AdminMemorySleep.Peek(); cur == nil || cur.MemorySleep == nil || cur.MemorySleep.Enabled {
 		t.Fatalf("expected AppState.AdminMemorySleep updated to enabled=false, got %+v", cur)
+	}
+}
+
+func TestNoOutputSentinel_ParityWithServer(t *testing.T) {
+	// B-P2-4: Desktop no-output sentinel wrapper/punct sets must match server/internal/agent/nooutput.go 100%
+	// (rejecting 「」『』 and ?/？).
+	for _, wantTrue := range []string{
+		"<fairy_no_output/>",
+		"`<fairy_no_output/>`",
+		"\"(no output)\"",
+		"**HEARTBEAT_OK**",
+		"（无输出）",
+		"没有输出。",
+	} {
+		if !IsWholeNoOutputSentinel(wantTrue) {
+			t.Fatalf("expected IsWholeNoOutputSentinel(%q)=true", wantTrue)
+		}
+	}
+	for _, wantFalse := range []string{
+		"「HEARTBEAT_OK」",
+		"『(no output)』",
+		"没有输出？",
+		"nothing to report?",
+	} {
+		if IsWholeNoOutputSentinel(wantFalse) {
+			t.Fatalf("B-P2-4: expected IsWholeNoOutputSentinel(%q)=false (must match server rune set)", wantFalse)
+		}
+	}
+}
+
+func TestAccountSwitch_V25A4_AsyncScheduledSendAndScheduleIsolation(t *testing.T) {
+	// D-P1-1: In-flight UpsertScheduledSend / CreateScheduleWithSilent / LoadScheduledSend from User A
+	// returning AFTER switching to User B must NOT pollute User B's signals, memory caches, or SQLite,
+	// and cachedRateLimitFails must be wiped on account switch.
+	gateCh := make(chan struct{})
+	startedCh := make(chan string, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/scheduled-send"):
+			startedCh <- "upsert_ss"
+			<-gateCh
+			_ = json.NewEncoder(w).Encode(protocol.OK(ScheduledSendDTO{
+				ID:      "ss-user-a",
+				UserID:  "user-a",
+				BotID:   "bot-a",
+				Content: "A的自动续发",
+				SendAt:  time.Now().Add(10 * time.Minute).UTC(),
+				Status:  ScheduledSendStatusPending,
+				Source:  "rate_limit_resume",
+			}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/schedules":
+			startedCh <- "create_sched"
+			<-gateCh
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{
+				"id":                  "sc-user-a",
+				"user_id":             "user-a",
+				"bot_id":              "bot-a",
+				"title":               "A的巡检",
+				"instruction":         "A的巡检指令",
+				"kind":                protocol.ScheduleKindDaily,
+				"time_of_day":         "09:00",
+				"timezone":            "Asia/Shanghai",
+				"status":              protocol.ScheduleStatusActive,
+				"silent_if_no_change": true,
+			}))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/scheduled-send"):
+			startedCh <- "load_ss"
+			<-gateCh
+			_ = json.NewEncoder(w).Encode(protocol.OK(GetScheduledSendResponse{
+				ScheduledSend: &ScheduledSendDTO{
+					ID:      "ss-load-a",
+					UserID:  "user-a",
+					BotID:   "bot-a-2",
+					Content: "A的旧计划",
+					SendAt:  time.Now().Add(15 * time.Minute).UTC(),
+					Status:  ScheduledSendStatusPending,
+				},
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sync/bootstrap":
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{
+				"user": protocol.UserDTO{
+					ID: "user-b", Email: "b@test.local", Nickname: "UserB", Status: protocol.UserStatusActive,
+				},
+				"bots":            []protocol.BotDTO{{ID: "bot-b", UserID: "user-b", Name: "BotB", IsDefault: true}},
+				"bot_sections":    []protocol.BotSectionDTO{},
+				"models":          []protocol.ModelDTO{},
+				"global_memories": []protocol.MemoryDTO{},
+				"scheduled_sends": []ScheduledSendDTO{},
+				"change_seq":      1,
+			}))
+		default:
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "switch_iso.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-switch", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	// Seed User A active session + rate-limit failure
+	app.mu.Lock()
+	app.cachedUserID = "user-a"
+	app.cachedGate = GateReady
+	app.mu.Unlock()
+	app.SetRateLimitFailureForTest(RateLimitFailureInfo{
+		BotID:     "bot-a",
+		UserMsgID: "msg-rl-a",
+	})
+
+	// Launch 3 in-flight User A requests
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		_, _ = app.UpsertScheduledSend(context.Background(), "bot-a", UpsertScheduledSendRequest{
+			Content: "继续",
+			SendAt:  time.Now().Add(10 * time.Minute),
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = app.CreateScheduleWithSilent(context.Background(), protocol.CreateScheduleRequest{
+			BotID:       "bot-a",
+			Title:       "A的巡检",
+			Instruction: "A的巡检指令",
+			Kind:        protocol.ScheduleKindDaily,
+			TimeOfDay:   "09:00",
+			Timezone:    "Asia/Shanghai",
+		}, true)
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = app.LoadScheduledSend(context.Background(), "bot-a-2")
+	}()
+
+	for i := 0; i < 3; i++ {
+		<-startedCh
+	}
+
+	// Switch to User B via BootstrapAndSync while User A's 3 requests are still in-flight!
+	if err := app.BootstrapAndSync(context.Background()); err != nil {
+		t.Fatalf("BootstrapAndSync(UserB): %v", err)
+	}
+
+	// Verify User A's cachedRateLimitFails was wiped on switch!
+	if _, ok := app.RateLimitFailureFor("msg-rl-a"); ok {
+		t.Fatalf("D-P1-1: expected cachedRateLimitFails cleared on account switch")
+	}
+
+	// Now release User A's slow HTTP responses and wait for them to finish.
+	close(gateCh)
+	wg.Wait()
+
+	// Assert ZERO pollution in User B's signals, memory caches, and SQLite!
+	if ss := app.BotScheduledSends.Peek(); len(ss) != 0 {
+		t.Fatalf("D-P1-1: User A scheduled send leaked into User B signal: %+v", ss)
+	}
+	if app.ScheduledSendForBot("bot-a") != nil || app.ScheduledSendForBot("bot-a-2") != nil {
+		t.Fatalf("D-P1-1: User A scheduled send leaked into User B memory cache")
+	}
+	if scs := app.Schedules.Peek(); len(scs.Active) != 0 {
+		t.Fatalf("D-P1-1: User A schedule leaked into User B signal: %+v", scs)
+	}
+	if dbSS, _ := st.ListScheduledSends("user-b"); len(dbSS) != 0 {
+		t.Fatalf("D-P1-1: User A scheduled send leaked into User B SQLite: %+v", dbSS)
+	}
+	if dbSc, _, _ := st.ListSchedulesWithMeta("user-b"); len(dbSc.Active) != 0 {
+		t.Fatalf("D-P1-1: User A schedule leaked into User B SQLite: %+v", dbSc)
+	}
+}
+
+func TestRateLimitResume_ClickTimeRecomputeSingleFlightAndRetryRollback(t *testing.T) {
+	// D-P1-2:
+	// 1. FormatRateLimitResumeButtonLabel recomputed >10m after RetryAfterAt returns a future sendAt (+10m).
+	// 2. Concurrent double-click on UpsertScheduledSend / CancelScheduledSend sends strictly 1 HTTP request per bot.
+	// 3. RetryUserMessage failure preserves RateLimitFailures[userMsgID].
+	pastReset := time.Now().Add(-15 * time.Minute).UTC()
+	now := time.Now().UTC()
+	lbl, sendAt := FormatRateLimitResumeButtonLabel(RateLimitFailureInfo{
+		BotID:        "bot-1",
+		UserMsgID:    "msg-1",
+		RetryAfterAt: &pastReset,
+	}, time.UTC, now)
+	if lbl != "10 分钟后自动继续" || !sendAt.After(now.Add(9*time.Minute)) {
+		t.Fatalf("expected fallback +10m future sendAt when RetryAfterAt is past, got lbl=%q sendAt=%v", lbl, sendAt)
+	}
+
+	var putCount, delCount atomic.Int32
+	gate := make(chan struct{})
+	putStarted := make(chan struct{}, 2)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/scheduled-send"):
+			putCount.Add(1)
+			putStarted <- struct{}{}
+			<-gate
+			_ = json.NewEncoder(w).Encode(protocol.OK(ScheduledSendDTO{
+				ID: "ss-1", BotID: "bot-1", Content: "继续", SendAt: time.Now().Add(10 * time.Minute).UTC(), Status: ScheduledSendStatusPending,
+			}))
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/scheduled-send"):
+			delCount.Add(1)
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{"canceled": true}))
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/retry"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "internal_error", "message": "temporary failure"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "rl_sf.db"))
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-rl-sf", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	// Concurrent double-click on UpsertScheduledSend -> strictly 1 PUT!
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = app.UpsertScheduledSend(context.Background(), "bot-1", UpsertScheduledSendRequest{Content: "继续", SendAt: time.Now().Add(10 * time.Minute)})
+	}()
+	<-putStarted
+	if !app.ScheduledSendBusyIDs.Peek()["bot-1"] {
+		t.Fatalf("expected ScheduledSendBusyIDs['bot-1']=true while in-flight")
+	}
+	go func() {
+		defer wg.Done()
+		_, _ = app.UpsertScheduledSend(context.Background(), "bot-1", UpsertScheduledSendRequest{Content: "继续", SendAt: time.Now().Add(10 * time.Minute)})
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if putCount.Load() != 1 {
+		t.Fatalf("expected strictly 1 PUT on concurrent UpsertScheduledSend, got %d", putCount.Load())
+	}
+	if app.ScheduledSendBusyIDs.Peek()["bot-1"] {
+		t.Fatalf("expected ScheduledSendBusyIDs['bot-1'] cleared after completion")
+	}
+
+	// RetryUserMessage failure preserves RateLimitFailures!
+	futureReset := time.Now().Add(12 * time.Minute).UTC()
+	app.SetRateLimitFailureForTest(RateLimitFailureInfo{
+		BotID:        "bot-1",
+		UserMsgID:    "msg-retry-fail",
+		RetryAfterAt: &futureReset,
+	})
+	_, err := app.RetryUserMessage(context.Background(), "bot-1", protocol.MessageDTO{ID: "msg-retry-fail", Role: protocol.MessageRoleUser})
+	if err == nil {
+		t.Fatalf("expected RetryUserMessage to fail on 500")
+	}
+	restoredInfo, ok := app.RateLimitFailureFor("msg-retry-fail")
+	if !ok || restoredInfo.RetryAfterAt == nil || !restoredInfo.RetryAfterAt.Equal(futureReset) {
+		t.Fatalf("D-P1-2: expected RateLimitFailureInfo restored on retry failure, got ok=%v info=%+v", ok, restoredInfo)
+	}
+	if _, okSig := app.RateLimitFailures.Peek()["msg-retry-fail"]; !okSig {
+		t.Fatalf("D-P1-2: expected RateLimitFailures signal restored on retry failure")
+	}
+}
+
+func TestMemoryActions_SingleFlightRestoreAndRevert(t *testing.T) {
+	// D-P1-3: Concurrent RestoreMemory and RevertRevision send strictly 1 HTTP request each.
+	var restoreCalls, revertCalls atomic.Int32
+	gateRestore := make(chan struct{})
+	gateRevert := make(chan struct{})
+	restoreStarted := make(chan struct{}, 2)
+	revertStarted := make(chan struct{}, 2)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/memories/mem-1":
+			restoreCalls.Add(1)
+			restoreStarted <- struct{}{}
+			<-gateRestore
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.MemoryDTO{ID: "mem-1", Scope: protocol.MemoryScopeGlobal, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive, Content: "偏好"}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/memories/revisions/rev-1/revert":
+			revertCalls.Add(1)
+			revertStarted <- struct{}{}
+			<-gateRevert
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{"reverted": true}))
+		default:
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{"memories": []any{}, "revisions": []any{}, "items": []any{}}))
+		}
+	}))
+	defer srv.Close()
+
+	st, _ := OpenLocalStore(filepath.Join(t.TempDir(), "mem_sf.db"))
+	defer st.Close()
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-mem-sf", secrets, srv.Client())
+	app := NewAppState(st, client, secrets)
+	defer app.Shutdown()
+
+	mem := protocol.MemoryDTO{ID: "mem-1", Scope: protocol.MemoryScopeGlobal, Tier: protocol.MemoryTierCold, Content: "偏好"}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = app.RestoreMemory(context.Background(), mem) }()
+	<-restoreStarted
+	if !app.MemoryRestoreBusyIDs.Peek()["mem-1"] {
+		t.Fatalf("expected MemoryRestoreBusyIDs['mem-1']=true while in-flight")
+	}
+	go func() { defer wg.Done(); _, _ = app.RestoreMemory(context.Background(), mem) }()
+	time.Sleep(30 * time.Millisecond)
+	close(gateRestore)
+	wg.Wait()
+	if restoreCalls.Load() != 1 {
+		t.Fatalf("expected strictly 1 RestoreMemory PATCH, got %d", restoreCalls.Load())
+	}
+
+	wg.Add(2)
+	go func() { defer wg.Done(); _ = app.RevertRevision(context.Background(), "rev-1", protocol.MemoryScopeGlobal, nil) }()
+	<-revertStarted
+	if !app.MemoryRevertBusyIDs.Peek()["rev-1"] {
+		t.Fatalf("expected MemoryRevertBusyIDs['rev-1']=true while in-flight")
+	}
+	go func() { defer wg.Done(); _ = app.RevertRevision(context.Background(), "rev-1", protocol.MemoryScopeGlobal, nil) }()
+	time.Sleep(30 * time.Millisecond)
+	close(gateRevert)
+	wg.Wait()
+	if revertCalls.Load() != 1 {
+		t.Fatalf("expected strictly 1 RevertRevision POST, got %d", revertCalls.Load())
+	}
+}
+
+func TestLocalStore_MemoryMetaPersistenceAndOfflineHydration(t *testing.T) {
+	// D-P2-1: archived_reason persists in SQLite cached_memories, migrates legacy DBs,
+	// and hydrates GlobalMemory.MemoryMeta & BotMemory.MemoryMeta on cold-start and offline bot switch.
+	dbPath := filepath.Join(t.TempDir(), "mem_meta_v25.db")
+	// 1. Seed a legacy SQLite DB WITHOUT archived_reason column to prove idempotent migration!
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	_, err = rawDB.Exec(`CREATE TABLE cached_memories (
+		user_id TEXT NOT NULL,
+		memory_id TEXT NOT NULL,
+		scope TEXT NOT NULL,
+		bot_id TEXT NOT NULL DEFAULT '',
+		payload TEXT NOT NULL,
+		PRIMARY KEY (user_id, memory_id)
+	)`)
+	if err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+	_ = rawDB.Close()
+
+	st, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenLocalStore migration: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	botID := "bot-offline-1"
+	_ = st.SaveUser(protocol.UserDTO{ID: "u-off", Email: "off@local", Status: protocol.UserStatusActive})
+	_ = st.SavePrefs(LocalPrefs{LastUserID: "u-off"})
+	_ = st.ReplaceBots("u-off", []protocol.BotDTO{{ID: botID, UserID: "u-off", Name: "Fairy", IsDefault: true}})
+	_ = st.ReplaceMemoriesWithMeta("u-off", protocol.MemoryScopeGlobal, "", []protocol.MemoryDTO{{
+		ID: "gm-cold", UserID: "u-off", Scope: protocol.MemoryScopeGlobal, Tier: protocol.MemoryTierCold, Status: protocol.MemoryStatusActive, Content: "全局旧记忆", CreatedAt: now, UpdatedAt: now,
+	}}, map[string]MemoryV25Meta{"gm-cold": {ArchivedReason: "sleep_archive"}})
+	_ = st.ReplaceMemoriesWithMeta("u-off", protocol.MemoryScopeBot, botID, []protocol.MemoryDTO{{
+		ID: "bm-cold", UserID: "u-off", Scope: protocol.MemoryScopeBot, BotID: &botID, Tier: protocol.MemoryTierCold, Status: protocol.MemoryStatusActive, Content: "助手旧记忆", CreatedAt: now, UpdatedAt: now,
+	}}, map[string]MemoryV25Meta{"bm-cold": {ArchivedReason: "expired"}})
+	_ = st.Close()
+
+	// 2. Reopen LocalStore and cold-start HydrateFromCache -> both global & bot MemoryMeta hydrated!
+	st2, err := OpenLocalStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen LocalStore: %v", err)
+	}
+	defer st2.Close()
+	secrets := NewMemorySecretStore()
+	app := NewAppState(st2, NewClient("http://127.0.0.1:1", "dev-off", secrets, nil), secrets)
+	defer app.Shutdown()
+
+	if !app.HydrateFromCache() {
+		t.Fatalf("expected HydrateFromCache()=true")
+	}
+	if got := app.GlobalMemory.MemoryMeta.Peek()["gm-cold"].ArchivedReason; got != "sleep_archive" {
+		t.Fatalf("D-P2-1: expected GlobalMemory.MemoryMeta['gm-cold']='sleep_archive', got %q", got)
+	}
+	if got := app.BotMemory.MemoryMeta.Peek()["bm-cold"].ArchivedReason; got != "expired" {
+		t.Fatalf("D-P2-1: expected BotMemory.MemoryMeta['bm-cold']='expired', got %q", got)
+	}
+
+	// 3. Offline LoadBotConversation also hydrates BotMemory.MemoryMeta!
+	app.BotMemory.MemoryMeta.Set(map[string]MemoryV25Meta{})
+	app.SetOfflineMode(true)
+	if err := app.LoadBotConversation(context.Background(), botID); err != nil {
+		t.Fatalf("offline LoadBotConversation: %v", err)
+	}
+	if got := app.BotMemory.MemoryMeta.Peek()["bm-cold"].ArchivedReason; got != "expired" {
+		t.Fatalf("D-P2-1: expected offline LoadBotConversation to hydrate MemoryMeta='expired', got %q", got)
+	}
+}
+
+func TestFormatArchivedReasonLabel_UnknownSingleWordASCII(t *testing.T) {
+	// D-P2-2: Unknown single-word ASCII codes must map to "已自动整理" instead of leaking raw ASCII.
+	for _, code := range []string{"decay", "dedup", "pruned", "merged_v2", "ttl"} {
+		if got := FormatArchivedReasonLabel(code); got != "已自动整理" {
+			t.Fatalf("FormatArchivedReasonLabel(%q) = %q, want 已自动整理", code, got)
+		}
+	}
+	if got := FormatArchivedReasonLabel("手动归档"); got != "手动归档" {
+		t.Fatalf("expected Chinese reason preserved, got %q", got)
 	}
 }

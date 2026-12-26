@@ -162,6 +162,58 @@ type ShellUI struct {
 
 	// Thread-safe mirror of ActiveRoute for background notification focus checks.
 	cachedRoute atomic.Value
+
+	// Reference count of view-local blocking modals (e.g. Inspector schedule/memory dialogs)
+	// registered via BindBlockingModal so Chat shortcuts (1..9, Escape) never leak through.
+	blockingModalCount atomic.Int32
+}
+
+// PushBlockingModal increments the active view-local blocking modal counter.
+func (sh *ShellUI) PushBlockingModal() {
+	if sh == nil {
+		return
+	}
+	sh.blockingModalCount.Add(1)
+}
+
+// PopBlockingModal decrements the active view-local blocking modal counter (clamped at 0).
+func (sh *ShellUI) PopBlockingModal() {
+	if sh == nil {
+		return
+	}
+	for {
+		cur := sh.blockingModalCount.Load()
+		if cur <= 0 {
+			return
+		}
+		if sh.blockingModalCount.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
+
+// BindBlockingModal ties a view-local dialog's open signal to ShellUI.HasBlockingModalOpen
+// with automatic cleanup on unmount. Performs no signal writes.
+func (sh *ShellUI) BindBlockingModal(openSig *ui.Signal[bool]) {
+	if sh == nil || openSig == nil {
+		return
+	}
+	pushed := false
+	ui.Watch(openSig.Get, func(open, _ bool) {
+		if open && !pushed {
+			sh.PushBlockingModal()
+			pushed = true
+		} else if !open && pushed {
+			sh.PopBlockingModal()
+			pushed = false
+		}
+	})
+	ui.OnCleanup(func() {
+		if pushed {
+			sh.PopBlockingModal()
+			pushed = false
+		}
+	})
 }
 
 // HasBlockingModalOpen reports whether any top-level modal, dialog, command palette, or
@@ -169,6 +221,9 @@ type ShellUI struct {
 func (sh *ShellUI) HasBlockingModalOpen() bool {
 	if sh == nil {
 		return false
+	}
+	if sh.blockingModalCount.Load() > 0 {
+		return true
 	}
 	if sh.HugeMsgModal != nil && sh.HugeMsgModal.Open != nil && sh.HugeMsgModal.Open.Peek() {
 		return true

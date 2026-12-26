@@ -265,6 +265,7 @@ func (s *LocalStore) migrate() error {
 			scope TEXT NOT NULL,
 			bot_id TEXT NOT NULL DEFAULT '',
 			payload TEXT NOT NULL,
+			archived_reason TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (user_id, memory_id)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_cached_memories_scope ON cached_memories (user_id, scope, bot_id);`,
@@ -350,6 +351,44 @@ func (s *LocalStore) migrate() error {
 	}
 	if err := s.ensureCachedSchedulesV25Columns(); err != nil {
 		return err
+	}
+	if err := s.ensureCachedMemoriesV25Columns(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureCachedMemoriesV25Columns idempotently migrates pre-V2.5-A local SQLite databases
+// by adding archived_reason to cached_memories for offline cold-memory attribution.
+func (s *LocalStore) ensureCachedMemoriesV25Columns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(cached_memories)`)
+	if err != nil {
+		return fmt.Errorf("sqlite pragma table_info(cached_memories): %w", err)
+	}
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("sqlite scan table_info(cached_memories): %w", scanErr)
+		}
+		if strings.EqualFold(strings.TrimSpace(name), "archived_reason") {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("sqlite table_info(cached_memories) rows: %w", err)
+	}
+	_ = rows.Close()
+	if !hasCol {
+		if _, err := s.db.Exec(`ALTER TABLE cached_memories ADD COLUMN archived_reason TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("sqlite add cached_memories.archived_reason: %w", err)
+		}
 	}
 	return nil
 }
@@ -1227,6 +1266,10 @@ func (s *LocalStore) ListMessages(userID, botID string, limit int) ([]protocol.M
 }
 
 func (s *LocalStore) ReplaceMemories(userID string, scope protocol.MemoryScope, botID string, mems []protocol.MemoryDTO) error {
+	return s.ReplaceMemoriesWithMeta(userID, scope, botID, mems, nil)
+}
+
+func (s *LocalStore) ReplaceMemoriesWithMeta(userID string, scope protocol.MemoryScope, botID string, mems []protocol.MemoryDTO, meta map[string]MemoryV25Meta) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -1244,10 +1287,14 @@ func (s *LocalStore) ReplaceMemories(userID string, scope protocol.MemoryScope, 
 		if m.BotID != nil {
 			bID = *m.BotID
 		}
+		archivedReason := ""
+		if meta != nil {
+			archivedReason = strings.TrimSpace(meta[m.ID].ArchivedReason)
+		}
 		if _, err := tx.Exec(
-			`INSERT INTO cached_memories(user_id, memory_id, scope, bot_id, payload) VALUES(?, ?, ?, ?, ?)
-			 ON CONFLICT(user_id, memory_id) DO UPDATE SET scope=excluded.scope, bot_id=excluded.bot_id, payload=excluded.payload`,
-			userID, m.ID, string(m.Scope), bID, string(raw),
+			`INSERT INTO cached_memories(user_id, memory_id, scope, bot_id, payload, archived_reason) VALUES(?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(user_id, memory_id) DO UPDATE SET scope=excluded.scope, bot_id=excluded.bot_id, payload=excluded.payload, archived_reason=excluded.archived_reason`,
+			userID, m.ID, string(m.Scope), bID, string(raw), archivedReason,
 		); err != nil {
 			return err
 		}
@@ -1256,20 +1303,29 @@ func (s *LocalStore) ReplaceMemories(userID string, scope protocol.MemoryScope, 
 }
 
 func (s *LocalStore) ListMemories(userID string, scope protocol.MemoryScope, botID string) ([]protocol.MemoryDTO, error) {
-	rows, err := s.db.Query(`SELECT payload FROM cached_memories WHERE user_id = ? AND scope = ? AND bot_id = ?`, userID, string(scope), botID)
+	mems, _, err := s.ListMemoriesWithMeta(userID, scope, botID)
+	return mems, err
+}
+
+func (s *LocalStore) ListMemoriesWithMeta(userID string, scope protocol.MemoryScope, botID string) ([]protocol.MemoryDTO, map[string]MemoryV25Meta, error) {
+	rows, err := s.db.Query(`SELECT payload, archived_reason FROM cached_memories WHERE user_id = ? AND scope = ? AND bot_id = ?`, userID, string(scope), botID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	var out []protocol.MemoryDTO
+	meta := make(map[string]MemoryV25Meta)
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return nil, err
+		var raw, archivedReason string
+		if err := rows.Scan(&raw, &archivedReason); err != nil {
+			return nil, nil, err
 		}
 		var m protocol.MemoryDTO
 		if json.Unmarshal([]byte(raw), &m) == nil {
 			out = append(out, m)
+			if r := strings.TrimSpace(archivedReason); r != "" {
+				meta[m.ID] = MemoryV25Meta{ArchivedReason: r}
+			}
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -1278,7 +1334,7 @@ func (s *LocalStore) ListMemories(userID string, scope protocol.MemoryScope, bot
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out, rows.Err()
+	return out, meta, rows.Err()
 }
 
 func (s *LocalStore) ReplaceBlocklist(userID string, scope protocol.MemoryScope, botID string, items []protocol.MemoryBlocklistDTO) error {

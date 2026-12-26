@@ -317,3 +317,124 @@ func TestScheduler_SilentMonitoringNoOutputAndCheckStatus(t *testing.T) {
 		t.Fatalf("expected last_check_status='failed', got %+v", list3.Active)
 	}
 }
+
+type stubUnattendedScheduledSender struct {
+	mu          sync.Mutex
+	unattended  int
+	normal      int
+	onSend      func() error
+}
+
+func (s *stubUnattendedScheduledSender) SendMessage(_ context.Context, _, _ string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error) {
+	s.mu.Lock()
+	s.normal++
+	s.mu.Unlock()
+	return protocol.SendMessageResponse{UserMessage: protocol.MessageDTO{ID: uuid.NewString(), Content: req.Content}}, nil
+}
+
+func (s *stubUnattendedScheduledSender) SendScheduledMessage(_ context.Context, _, _ string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error) {
+	s.mu.Lock()
+	s.unattended++
+	fn := s.onSend
+	s.mu.Unlock()
+	if fn != nil {
+		if err := fn(); err != nil {
+			return protocol.SendMessageResponse{}, err
+		}
+	}
+	return protocol.SendMessageResponse{UserMessage: protocol.MessageDTO{ID: uuid.NewString(), Content: req.Content}}, nil
+}
+
+func TestScheduledSend_UnattendedDispatchConcurrentReplaceAndStaleReclaim(t *testing.T) {
+	// B-P1-8 & B-P2-6:
+	// 1. Dispatches through SendScheduledMessage (unattended) when sender implements UnattendedScheduledSendSender.
+	// 2. Concurrent user Upsert while row is 'dispatching' and hits bot_busy does NOT overwrite new send and leaves zero ghost 'sent' row.
+	// 3. Stale 'dispatching' row (>2m) is reclaimed and dispatched.
+	// 4. Future holding row (next_retry_at not yet due) still keeps hasHolding=true (B-P2-6).
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	curTime := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+
+	svc := NewService(st, bus, nil)
+	svc.SetNowFunc(func() time.Time { return curTime })
+
+	u1, _ := st.CreateUser(ctx, store.User{ID: "u-ss-p18", Email: "p18@local", Status: protocol.UserStatusActive})
+	b1, _ := st.CreateBot(ctx, store.Bot{ID: "b-ss-p18", UserID: u1.ID, Name: "Fairy"})
+
+	// Case 1 + 2: During SendScheduledMessage, user concurrently replaces scheduled send AND sender returns bot_busy.
+	var newReplacementID string
+	sender := &stubUnattendedScheduledSender{}
+	sender.onSend = func() error {
+		rep, err := svc.UpsertScheduledSend(ctx, u1.ID, b1.ID, UpsertScheduledSendRequest{
+			Content: "新计划内容",
+			SendAt:  curTime.Add(5 * time.Minute),
+			Source:  store.ScheduledSendSourceManual,
+		})
+		if err != nil {
+			return err
+		}
+		newReplacementID = rep.ID
+		return errors.New("bot_busy")
+	}
+	svc.SetScheduledSendSender(sender)
+
+	_, err := svc.UpsertScheduledSend(ctx, u1.ID, b1.ID, UpsertScheduledSendRequest{
+		Content: "旧计划内容",
+		SendAt:  curTime,
+		Source:  store.ScheduledSendSourceRateLimitResume,
+	})
+	if err != nil {
+		t.Fatalf("upsert old: %v", err)
+	}
+	processed, _, err := svc.ProcessDueScheduledSends(ctx)
+	if err != nil || processed != 0 {
+		t.Fatalf("expected 0 processed on bot_busy, got processed=%d err=%v", processed, err)
+	}
+	if sender.unattended != 1 || sender.normal != 0 {
+		t.Fatalf("expected SendScheduledMessage called once (normal=0), got unattended=%d normal=%d", sender.unattended, sender.normal)
+	}
+	active, err := svc.GetScheduledSend(ctx, u1.ID, b1.ID)
+	if err != nil || active == nil || active.ID != newReplacementID || active.Content != "新计划内容" {
+		t.Fatalf("expected concurrent replacement preserved intact, got %+v err=%v", active, err)
+	}
+
+	// Case 3: Stale 'dispatching' row (>2m) is reclaimed and dispatched on next tick.
+	sender.onSend = nil
+	_, _ = svc.CancelScheduledSend(ctx, u1.ID, b1.ID)
+	ss3, err := svc.UpsertScheduledSend(ctx, u1.ID, b1.ID, UpsertScheduledSendRequest{
+		Content: "崩溃恢复测试",
+		SendAt:  curTime,
+		Source:  store.ScheduledSendSourceManual,
+	})
+	if err != nil {
+		t.Fatalf("upsert ss3: %v", err)
+	}
+	if _, ok, err := st.ClaimScheduledSendForDispatch(ctx, ss3.ID, curTime); err != nil || !ok {
+		t.Fatalf("claim dispatching: ok=%v err=%v", ok, err)
+	}
+	curTime = curTime.Add(3 * time.Minute)
+	processed, _, err = svc.ProcessDueScheduledSends(ctx)
+	if err != nil || processed != 1 {
+		t.Fatalf("expected stale dispatching row reclaimed and dispatched (processed=1), got processed=%d err=%v", processed, err)
+	}
+
+	// Case 4 (B-P2-6): Active holding row with next_retry_at in the future still returns hasHolding=true!
+	ss4, err := svc.UpsertScheduledSend(ctx, u1.ID, b1.ID, UpsertScheduledSendRequest{
+		Content: "退避中",
+		SendAt:  curTime,
+		Source:  store.ScheduledSendSourceManual,
+	})
+	if err != nil {
+		t.Fatalf("upsert ss4: %v", err)
+	}
+	if _, err := st.MarkScheduledSendHolding(ctx, ss4.ID, curTime.Add(3*time.Second), 1, "bot_busy", curTime); err != nil {
+		t.Fatalf("MarkScheduledSendHolding: %v", err)
+	}
+	// Advance only 1s (not due yet, still 2s until next_retry_at)
+	curTime = curTime.Add(1 * time.Second)
+	processed, hasHolding, err := svc.ProcessDueScheduledSends(ctx)
+	if err != nil || processed != 0 || !hasHolding {
+		t.Fatalf("B-P2-6: expected hasHolding=true while holding row waits for next_retry_at, got processed=%d hasHolding=%v err=%v", processed, hasHolding, err)
+	}
+}

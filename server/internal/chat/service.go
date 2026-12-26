@@ -305,6 +305,18 @@ func (s *Service) now() time.Time {
 }
 
 func (s *Service) SendMessage(ctx context.Context, userID, botID string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error) {
+	return s.sendMessageWithOptions(ctx, userID, botID, req, false)
+}
+
+// SendScheduledMessage dispatches a due one-shot scheduled send under strict unattended
+// security boundaries: write tools enforce depth-approval (never silently executing non-readonly
+// MCP tools), verbal approval is structurally disabled, schedule mutation tools are blocked,
+// and approval cards receive the 2-hour unattended TTL.
+func (s *Service) SendScheduledMessage(ctx context.Context, userID, botID string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error) {
+	return s.sendMessageWithOptions(ctx, userID, botID, req, true)
+}
+
+func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID string, req protocol.SendMessageRequest, unattended bool) (protocol.SendMessageResponse, error) {
 	content := strings.TrimSpace(req.Content)
 	attIDs, err := normalizeAttachmentIDs(req.AttachmentIDs)
 	if err != nil {
@@ -604,7 +616,7 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false, ClientTimezoneFromContext(ctx), clientInstanceID, convergedQuestions)
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false, ClientTimezoneFromContext(ctx), clientInstanceID, convergedQuestions, unattended)
 
 	return protocol.SendMessageResponse{
 		UserMessage:      userDTO,
@@ -849,7 +861,7 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true, ClientTimezoneFromContext(ctx), ClientInstanceIDFromContext(ctx), nil)
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true, ClientTimezoneFromContext(ctx), ClientInstanceIDFromContext(ctx), nil, false)
 
 	return protocol.SendMessageResponse{
 		UserMessage:      s.enrichMessageDTO(ctx, userMsg),
@@ -1105,7 +1117,7 @@ func (s *Service) releaseSingleFlight(ctx context.Context, userID, botID, runID 
 	}
 }
 
-func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion) {
+func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, unattended bool) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	rs := newRunState(runID, bot.UserID, bot.ID, assistantMsg.ID, cancel)
 
@@ -1125,7 +1137,7 @@ func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Mess
 		}, completedRunRetainTTL)
 	}
 
-	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry, clientTZ, clientInstanceID, convergedQuestions)
+	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry, clientTZ, clientInstanceID, convergedQuestions, unattended)
 }
 
 func (s *Service) pruneExpiredRunsLocked() {
@@ -1140,7 +1152,7 @@ func (s *Service) pruneExpiredRunsLocked() {
 	}
 }
 
-func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion) {
+func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, unattended bool) {
 	bgCtx := context.Background()
 	var releaseOnce sync.Once
 	releaseLock := func(finalStatus protocol.MessageStatus, emptyCanceled bool) {
@@ -1219,7 +1231,8 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			UserID:             bot.UserID,
 			BotID:              bot.ID,
 			Model:              model,
-			AllowClientTools:   bot.AllowClientTools,
+			Unattended:         unattended,
+			AllowClientTools:   bot.AllowClientTools && !unattended,
 			ClientInstanceID:   resolvedInstanceID,
 			ClientOnline:       clientOnline,
 			ClientPlatform:     clientPlatform,
@@ -1276,8 +1289,16 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	if strings.TrimSpace(clientTZ) != "" {
 		meta["timezone"] = strings.TrimSpace(clientTZ)
 	}
-	if asmOut.HasPendingApprovals {
+	if unattended {
+		meta["unattended"] = true
+	} else if asmOut.HasPendingApprovals {
 		meta["has_pending_approvals"] = true
+	}
+	approvalTTL := defaultChatApprovalTTL
+	approvalSource := protocol.ToolApprovalSourceChat
+	if unattended {
+		approvalTTL = defaultScheduledApprovalTTL
+		approvalSource = protocol.ToolApprovalSourceScheduled
 	}
 	var deferredErrPayload any
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
@@ -1290,7 +1311,9 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			UserMessageID:      userMsg.ID,
 			AssistantMessageID: assistantMsg.ID,
 			Model:              model,
-			AllowClientTools:   bot.AllowClientTools,
+			Unattended:         unattended,
+			ApprovalTTL:        approvalTTL,
+			AllowClientTools:   bot.AllowClientTools && !unattended,
 			ClientInstanceID:   resolvedInstanceID,
 			ClientOnline:       clientOnline,
 			ClientPlatform:     clientPlatform,
@@ -1348,7 +1371,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	})
 
 	allMemEvents := append(preMemoryEvents, result.MemoryEvents...)
-	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, protocol.ToolApprovalSourceChat, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
+	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, approvalSource, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
 }
 
 func (s *Service) makeToolOutputFolder(ctx context.Context, userID, botID string) func([]llm.ChatMessage, int, int64, []int64) ([]llm.ChatMessage, int, int64) {
