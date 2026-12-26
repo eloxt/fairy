@@ -18,17 +18,20 @@ import (
 )
 
 func TestRunawayGuard_DetectsPeriods1To256AndAllowsNormalJSON(t *testing.T) {
-	// Period 1
+	// Period 1 (>16 KiB strict cover)
 	g1 := NewRunawayGuard()
-	if !g1.Write(strings.Repeat("a", 1200)) {
+	if !g1.Write(strings.Repeat("a", 17*1024)) {
 		t.Fatalf("expected period-1 runaway detected")
 	}
+	if g1.DetectedPeriod() != 1 || g1.RepeatedSample() == "" {
+		t.Fatalf("expected period=1 and non-empty sample, got period=%d sample=%q", g1.DetectedPeriod(), g1.RepeatedSample())
+	}
 
-	// Period 17
+	// Period 18 (>16 KiB strict cover)
 	g17 := NewRunawayGuard()
 	chunk := `{"k":"repeat123"},`
 	triggered := false
-	for i := 0; i < 120; i++ {
+	for i := 0; i < 1000; i++ {
 		if g17.Write(chunk) {
 			triggered = true
 			break
@@ -38,11 +41,11 @@ func TestRunawayGuard_DetectsPeriods1To256AndAllowsNormalJSON(t *testing.T) {
 		t.Fatalf("expected period-%d runaway detected", len(chunk))
 	}
 
-	// Period 200
+	// Period 200 (>16 KiB strict cover)
 	g200 := NewRunawayGuard()
 	pat200 := strings.Repeat("x", 190) + "0123456789"
 	triggered200 := false
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 90; i++ {
 		if g200.Write(pat200) {
 			triggered200 = true
 			break
@@ -52,9 +55,33 @@ func TestRunawayGuard_DetectsPeriods1To256AndAllowsNormalJSON(t *testing.T) {
 		t.Fatalf("expected period-200 runaway detected")
 	}
 
-	// Normal non-repetitive JSON arguments must NOT trigger false positive.
+	// Period 380 (tests extended maxPeriod=512)
+	g380 := NewRunawayGuard()
+	pat380 := strings.Repeat("y", 370) + "abcdefghij"
+	triggered380 := false
+	for i := 0; i < 50; i++ {
+		if g380.Write(pat380) {
+			triggered380 = true
+			break
+		}
+	}
+	if !triggered380 || g380.DetectedPeriod() != 380 {
+		t.Fatalf("expected period-380 runaway detected, got triggered=%v period=%d", triggered380, g380.DetectedPeriod())
+	}
+
+	// 2 KB Markdown table & 4 KB repetitive JSON array MUST NOT trigger false positive (PM-158 / 16 KiB guard).
+	gTable := NewRunawayGuard()
+	if gTable.Write(strings.Repeat("| col1 | col2 | col3 |\n", 100)) {
+		t.Fatalf("unexpected false positive on 2.3 KB Markdown table")
+	}
+	gArr := NewRunawayGuard()
+	if gArr.Write(strings.Repeat(`{"status":"ok","count":0},`, 160)) {
+		t.Fatalf("unexpected false positive on 4 KB JSON array")
+	}
+
+	// Normal non-repetitive JSON arguments must NOT trigger false positive even beyond 20 KB.
 	gn := NewRunawayGuard()
-	for i := 0; i < 200; i++ {
+	for i := 0; i < 600; i++ {
 		seg := fmt.Sprintf(`"item_%03d":"unique_payload_value_%d_%d",`, i, i*17, i*31+7)
 		if gn.Write(seg) {
 			t.Fatalf("unexpected false positive on normal JSON at step %d", i)
@@ -72,7 +99,7 @@ func TestAnthropicProvider_RunawayAbortCutoffAndDisableThinking(t *testing.T) {
 		_, _ = fmt.Fprint(w, "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"web_search\",\"input\":{}}}\n\n")
 		flusher.Flush()
 		rep := `{\"q\":\"looping_text_123\"}`
-		for i := 0; i < 200; i++ {
+		for i := 0; i < 900; i++ {
 			select {
 			case <-r.Context().Done():
 				return
@@ -105,6 +132,10 @@ func TestAnthropicProvider_RunawayAbortCutoffAndDisableThinking(t *testing.T) {
 	}
 	if !errors.Is(gotErr, ErrRunawayToolArgs) {
 		t.Fatalf("expected ErrRunawayToolArgs, got %v", gotErr)
+	}
+	var runErr *RunawayToolArgsError
+	if !errors.As(gotErr, &runErr) || runErr.ToolName != "web_search" || runErr.RepeatedSample == "" {
+		t.Fatalf("expected structured RunawayToolArgsError with tool name and sample, got %#v", gotErr)
 	}
 
 	// 2. Cut-off tool call at max_tokens emits CutoffToolCallError.
@@ -306,23 +337,23 @@ func TestDisableThinkingPayload_OpenAIAndGemini(t *testing.T) {
 
 func TestP2_4_RunawayGuardThrottlesChecksAfter1024Bytes(t *testing.T) {
 	g := NewRunawayGuard()
-	// Stream 10 KB of normal non-repetitive text in tiny 8-byte deltas (1,280 Write calls).
-	const totalDeltas = 1280
+	// Stream 26 KB of normal non-repetitive text in tiny 8-byte deltas (3,328 Write calls).
+	// Scans begin once the 16 KiB minimum cover window is filled, then throttle to 1 scan per 1024 bytes (~10 scans).
+	const totalDeltas = 3328
 	for i := 0; i < totalDeltas; i++ {
 		delta := fmt.Sprintf("x%06d,", i) // 8 bytes each
 		if g.Write(delta) {
 			t.Fatalf("unexpected false positive at delta %d", i)
 		}
 	}
-	// With runawayCheckInterval = 1024 bytes, ~10 KB should trigger ~10 scans, NOT ~1,152 scans!
 	if g.checkCount == 0 || g.checkCount > 20 {
-		t.Fatalf("P2-4: expected RunawayGuard to throttle checks (~10 for 10KB), got checkCount=%d", g.checkCount)
+		t.Fatalf("P2-4: expected RunawayGuard to throttle checks (~10 for 10KB past 16KiB cover), got checkCount=%d", g.checkCount)
 	}
 
-	// Verify genuine runaway repetition delivered in 8-byte deltas still aborts promptly.
+	// Verify genuine runaway repetition delivered in 8-byte deltas still aborts promptly once 16 KiB cover is met.
 	gBad := NewRunawayGuard()
 	tripped := false
-	for i := 0; i < 300; i++ {
+	for i := 0; i < 2200; i++ {
 		if gBad.Write("repeat12") {
 			tripped = true
 			break

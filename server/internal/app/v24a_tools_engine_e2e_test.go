@@ -165,6 +165,7 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	var (
 		turn1Step0Tools   map[string]bool
 		turn1Step0Prefix  string
+		turn1Step0Dynamic string
 		turn1Step1Tools   map[string]bool
 		turn2Step0Tools   map[string]bool
 		toolSearchLLMUsed atomic.Bool
@@ -187,6 +188,7 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 		case 1:
 			turn1Step0Tools = toolNames(req.Tools)
 			turn1Step0Prefix = req.SystemPrefix
+			turn1Step0Dynamic = req.SystemDynamic
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
 					{ID: "call-ts", Name: "tool_search", Arguments: json.RawMessage(`{"query":"查看谷歌日历"}`)},
@@ -253,8 +255,11 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 			t.Fatalf("did not expect deferred/hidden tool %q in step 0, got %v", forbid, turn1Step0Tools)
 		}
 	}
-	if !strings.Contains(turn1Step0Prefix, "[可用能力概览]") {
-		t.Fatalf("expected capability overview in SystemPrefix")
+	if strings.Contains(turn1Step0Prefix, "[可用能力概览]") {
+		t.Fatalf("expected capability overview split out of cached SystemPrefix into SystemDynamic")
+	}
+	if !strings.Contains(turn1Step0Dynamic, "[可用能力概览]") {
+		t.Fatalf("expected capability overview in SystemDynamic")
 	}
 
 	// 2. Step 1 should monotonically contain tool_search result + self-healed schedule_list.

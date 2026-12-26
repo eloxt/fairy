@@ -79,6 +79,13 @@ func NewService(st store.Store, secretKey string, opts ...ServiceOption) *Servic
 	return svc
 }
 
+type SearchOptions struct {
+	Count          int
+	Recency        string
+	AllowedDomains []string
+	BlockedDomains []string
+}
+
 type SearchResultItem struct {
 	Title       string `json:"title"`
 	URL         string `json:"url"`
@@ -209,7 +216,7 @@ func (s *Service) TestSearch(ctx context.Context, req protocol.TestWebSearchRequ
 	}
 
 	start := time.Now()
-	out, searchErr := s.executeSearchWithConfig(ctx, cfg, apiKey, query, 3, "")
+	out, searchErr := s.executeSearchWithConfig(ctx, cfg, apiKey, query, SearchOptions{Count: 3})
 	latency := time.Since(start).Milliseconds()
 	if searchErr != nil {
 		return protocol.TestWebSearchResponse{
@@ -229,20 +236,25 @@ func (s *Service) TestSearch(ctx context.Context, req protocol.TestWebSearchRequ
 }
 
 func (s *Service) Search(ctx context.Context, query string, count int) (SearchOutput, error) {
-	return s.SearchWithRecency(ctx, query, count, "")
+	return s.SearchWithOptions(ctx, query, SearchOptions{Count: count})
 }
 
 // SearchWithRecency executes a web search with optional recency filter ("day" | "week" | "month" | "year").
 func (s *Service) SearchWithRecency(ctx context.Context, query string, count int, recency string) (SearchOutput, error) {
+	return s.SearchWithOptions(ctx, query, SearchOptions{Count: count, Recency: recency})
+}
+
+// SearchWithOptions executes a web search with optional recency and domain allow/block filters.
+func (s *Service) SearchWithOptions(ctx context.Context, query string, opts SearchOptions) (SearchOutput, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return SearchOutput{}, errors.New("query is required")
 	}
-	if count <= 0 {
-		count = DefaultSearchCount
+	if opts.Count <= 0 {
+		opts.Count = DefaultSearchCount
 	}
-	if count > MaxSearchCount {
-		count = MaxSearchCount
+	if opts.Count > MaxSearchCount {
+		opts.Count = MaxSearchCount
 	}
 	cfg, _, err := loadStoredConfig(ctx, s.store)
 	if err != nil {
@@ -251,7 +263,7 @@ func (s *Service) SearchWithRecency(ctx context.Context, query string, count int
 	if !cfg.isReady(s.secretKey) {
 		return SearchOutput{}, ErrWebSearchNotConfigured
 	}
-	return s.executeSearchWithConfig(ctx, cfg, cfg.decryptAPIKey(s.secretKey), query, count, recency)
+	return s.executeSearchWithConfig(ctx, cfg, cfg.decryptAPIKey(s.secretKey), query, opts)
 }
 
 func normalizeRecency(raw string) string {
@@ -305,14 +317,25 @@ func (s *Service) clientForSearch(cfg StoredWebSearchConfig) *http.Client {
 	})
 }
 
-func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSearchConfig, apiKey, query string, count int, recency string) (SearchOutput, error) {
+func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSearchConfig, apiKey, query string, opts SearchOptions) (SearchOutput, error) {
+	count := opts.Count
 	if count <= 0 {
 		count = DefaultSearchCount
 	}
 	if count > MaxSearchCount {
 		count = MaxSearchCount
 	}
-	recency = normalizeRecency(recency)
+	recency := normalizeRecency(opts.Recency)
+	allowedDomains := normalizeDomainFilterList(opts.AllowedDomains)
+	blockedDomains := normalizeDomainFilterList(opts.BlockedDomains)
+
+	fetchCount := count
+	if len(allowedDomains) > 0 || len(blockedDomains) > 0 {
+		if fetchCount < MaxSearchCount {
+			fetchCount = MaxSearchCount
+		}
+	}
+
 	client := s.clientForSearch(cfg)
 	start := time.Now()
 
@@ -325,22 +348,22 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 		if apiKey == "" {
 			return SearchOutput{}, errors.New("tavily api_key is required")
 		}
-		items, err = searchTavily(ctx, client, cfg.BaseURL, apiKey, query, count, recency)
+		items, err = searchTavily(ctx, client, cfg.BaseURL, apiKey, query, fetchCount, recency, allowedDomains, blockedDomains)
 	case protocol.WebSearchProviderBrave:
 		if apiKey == "" {
 			return SearchOutput{}, errors.New("brave api_key is required")
 		}
-		items, err = searchBrave(ctx, client, cfg.BaseURL, apiKey, query, count, recency)
+		items, err = searchBrave(ctx, client, cfg.BaseURL, apiKey, applyQueryDomainOperators(query, allowedDomains, blockedDomains), fetchCount, recency)
 	case protocol.WebSearchProviderSerper:
 		if apiKey == "" {
 			return SearchOutput{}, errors.New("serper api_key is required")
 		}
-		items, err = searchSerper(ctx, client, cfg.BaseURL, apiKey, query, count, recency)
+		items, err = searchSerper(ctx, client, cfg.BaseURL, apiKey, applyQueryDomainOperators(query, allowedDomains, blockedDomains), fetchCount, recency)
 	case protocol.WebSearchProviderSearXNG:
 		if strings.TrimSpace(cfg.BaseURL) == "" {
 			return SearchOutput{}, errors.New("searxng base_url is required")
 		}
-		items, err = searchSearXNG(ctx, client, cfg.BaseURL, apiKey, query, count, recency)
+		items, err = searchSearXNG(ctx, client, cfg.BaseURL, apiKey, applyQueryDomainOperators(query, allowedDomains, blockedDomains), fetchCount, recency)
 	default:
 		return SearchOutput{}, fmt.Errorf("unsupported search provider %q", cfg.Provider)
 	}
@@ -348,11 +371,19 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 		return SearchOutput{}, err
 	}
 
-	// Sanitize citations before returning/persisting: allow only http/https without embedded credentials.
+	// Sanitize citations before returning/persisting: allow only http/https without embedded credentials,
+	// and deterministically enforce allowed_domains / blocked_domains across all providers.
 	safeItems := make([]SearchResultItem, 0, len(items))
 	for _, item := range items {
 		item.URL = strings.TrimSpace(item.URL)
 		if !isSafeCitationURL(item.URL) {
+			continue
+		}
+		dom := extractDomain(item.URL)
+		if len(allowedDomains) > 0 && !domainMatchesAny(dom, allowedDomains) {
+			continue
+		}
+		if len(blockedDomains) > 0 && domainMatchesAny(dom, blockedDomains) {
 			continue
 		}
 		safeItems = append(safeItems, item)
@@ -411,7 +442,7 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 	}, nil
 }
 
-func searchTavily(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int, recency string) ([]SearchResultItem, error) {
+func searchTavily(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int, recency string, allowedDomains, blockedDomains []string) ([]SearchResultItem, error) {
 	endpoint := "https://api.tavily.com/search"
 	if strings.TrimSpace(baseURL) != "" {
 		b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
@@ -430,6 +461,12 @@ func searchTavily(ctx context.Context, client *http.Client, baseURL, apiKey, que
 	}
 	if recency != "" {
 		bodyMap["time_range"] = recency
+	}
+	if len(allowedDomains) > 0 {
+		bodyMap["include_domains"] = allowedDomains
+	}
+	if len(blockedDomains) > 0 {
+		bodyMap["exclude_domains"] = blockedDomains
 	}
 	payload, _ := json.Marshal(bodyMap)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
@@ -697,6 +734,97 @@ func extractDomain(rawURL string) string {
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	return strings.TrimPrefix(host, "www.")
+}
+
+func normalizeDomainFilterList(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		d := normalizeDomainFilterEntry(entry)
+		if d == "" {
+			continue
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+		if len(out) >= 20 {
+			break
+		}
+	}
+	return out
+}
+
+func normalizeDomainFilterEntry(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && strings.TrimSpace(u.Hostname()) != "" {
+			s = strings.ToLower(strings.TrimSpace(u.Hostname()))
+		}
+	}
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	if idx := strings.IndexByte(s, ':'); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimPrefix(s, "*.")
+	s = strings.TrimPrefix(s, ".")
+	s = strings.TrimPrefix(s, "www.")
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || !strings.Contains(s, ".") || strings.ContainsAny(s, " \t\r\n") {
+		return ""
+	}
+	return s
+}
+
+func domainMatchesAny(domain string, patterns []string) bool {
+	dom := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), "www.")
+	if dom == "" {
+		return false
+	}
+	for _, p := range patterns {
+		if dom == p || strings.HasSuffix(dom, "."+p) {
+			return true
+		}
+	}
+	return false
+}
+
+func applyQueryDomainOperators(query string, allowed, blocked []string) string {
+	q := strings.TrimSpace(query)
+	if len(allowed) > 0 && !strings.Contains(strings.ToLower(q), "site:") {
+		if len(allowed) == 1 {
+			q += " site:" + allowed[0]
+		} else {
+			limit := len(allowed)
+			if limit > 5 {
+				limit = 5
+			}
+			parts := make([]string, 0, limit)
+			for _, d := range allowed[:limit] {
+				parts = append(parts, "site:"+d)
+			}
+			q += " (" + strings.Join(parts, " OR ") + ")"
+		}
+	}
+	if len(blocked) > 0 {
+		limit := len(blocked)
+		if limit > 5 {
+			limit = 5
+		}
+		for _, d := range blocked[:limit] {
+			q += " -site:" + d
+		}
+	}
+	return q
 }
 
 func cleanSingleLine(s string) string {

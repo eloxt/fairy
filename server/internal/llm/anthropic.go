@@ -44,11 +44,37 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 		}
 	}
 
+	useCaching := req.Model.SupportsCaching && !req.DisableCacheControl
+	const maxAnthropicCacheBreakpoints = 4
+	usedBreakpoints := 0
+
+	var sysBlocks []map[string]any
+	if strings.TrimSpace(req.SystemPrefix) != "" {
+		sysBlock := map[string]any{
+			"type": "text",
+			"text": req.SystemPrefix,
+		}
+		if useCaching && usedBreakpoints < maxAnthropicCacheBreakpoints {
+			sysBlock["cache_control"] = map[string]string{"type": "ephemeral"}
+			usedBreakpoints++
+		}
+		sysBlocks = append(sysBlocks, sysBlock)
+	}
+	if strings.TrimSpace(req.SystemDynamic) != "" {
+		// Dynamic block (e.g. [可用能力概览]) stays uncached so block 0 Prompt Cache remains stable.
+		sysBlocks = append(sysBlocks, map[string]any{
+			"type": "text",
+			"text": req.SystemDynamic,
+		})
+	}
+
+	anthropicMsgs := buildAnthropicMessages(req.Messages)
+
 	payload := map[string]any{
 		"model":      req.Model.ProviderModelID,
 		"max_tokens": maxTokens,
 		"stream":     true,
-		"messages":   buildAnthropicMessages(req.Messages),
+		"messages":   anthropicMsgs,
 	}
 	if req.Temperature != nil {
 		payload["temperature"] = *req.Temperature
@@ -56,17 +82,8 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 	if req.DisableThinking && strings.Contains(strings.ToLower(req.Model.ProviderModelID), "thinking") {
 		payload["thinking"] = map[string]any{"type": "disabled"}
 	}
-
-	useCaching := req.Model.SupportsCaching && !req.DisableCacheControl
-	if strings.TrimSpace(req.SystemPrefix) != "" {
-		sysBlock := map[string]any{
-			"type": "text",
-			"text": req.SystemPrefix,
-		}
-		if useCaching {
-			sysBlock["cache_control"] = map[string]string{"type": "ephemeral"}
-		}
-		payload["system"] = []map[string]any{sysBlock}
+	if len(sysBlocks) > 0 {
+		payload["system"] = sysBlocks
 	}
 
 	if req.Model.SupportsTools && len(req.Tools) > 0 {
@@ -77,12 +94,21 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 				"description":  td.Description,
 				"input_schema": td.InputSchema,
 			}
-			if useCaching && i == len(req.Tools)-1 {
+			if useCaching && i == len(req.Tools)-1 && usedBreakpoints < maxAnthropicCacheBreakpoints {
 				item["cache_control"] = map[string]string{"type": "ephemeral"}
+				usedBreakpoints++
 			}
 			tools = append(tools, item)
 		}
 		payload["tools"] = tools
+	}
+
+	if useCaching && usedBreakpoints < maxAnthropicCacheBreakpoints {
+		msgBudget := maxAnthropicCacheBreakpoints - usedBreakpoints
+		if msgBudget > 2 {
+			msgBudget = 2
+		}
+		applyAnthropicMessageCacheBreakpoints(anthropicMsgs, msgBudget)
 	}
 
 	bodyBytes, err := json.Marshal(payload)
@@ -126,6 +152,43 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 		parseAnthropicSSE(streamCtx, streamCancel, resp.Body, useCaching, out)
 	}()
 	return out, nil
+}
+
+func applyAnthropicMessageCacheBreakpoints(msgs []map[string]any, maxBreakpoints int) {
+	if maxBreakpoints <= 0 || len(msgs) == 0 {
+		return
+	}
+	placed := 0
+	for i := len(msgs) - 1; i >= 0 && placed < maxBreakpoints; i-- {
+		msg := msgs[i]
+		switch c := msg["content"].(type) {
+		case string:
+			if strings.TrimSpace(c) == "" {
+				continue
+			}
+			msg["content"] = []map[string]any{{
+				"type":          "text",
+				"text":          c,
+				"cache_control": map[string]string{"type": "ephemeral"},
+			}}
+			placed++
+		case []map[string]any:
+			for j := len(c) - 1; j >= 0; j-- {
+				blk := c[j]
+				if blk == nil {
+					continue
+				}
+				if t, _ := blk["type"].(string); t == "text" {
+					if txt, _ := blk["text"].(string); strings.TrimSpace(txt) == "" {
+						continue
+					}
+				}
+				blk["cache_control"] = map[string]string{"type": "ephemeral"}
+				placed++
+				break
+			}
+		}
+	}
 }
 
 func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
@@ -397,7 +460,12 @@ func parseAnthropicSSE(ctx context.Context, cancel context.CancelFunc, r io.Read
 						if cancel != nil {
 							cancel()
 						}
-						sendErr(fmt.Errorf("%w: tool=%s period=%d", ErrRunawayToolArgs, curTool, runaway.DetectedPeriod()))
+						sendErr(&RunawayToolArgsError{
+							CallID:         curToolID,
+							ToolName:       curTool,
+							Period:         runaway.DetectedPeriod(),
+							RepeatedSample: runaway.RepeatedSample(),
+						})
 						return
 					}
 				}
@@ -418,7 +486,12 @@ func parseAnthropicSSE(ctx context.Context, cancel context.CancelFunc, r io.Read
 						if cancel != nil {
 							cancel()
 						}
-						sendErr(fmt.Errorf("%w: tool=%s period=%d", ErrRunawayToolArgs, curTool, runaway.DetectedPeriod()))
+						sendErr(&RunawayToolArgsError{
+							CallID:         curToolID,
+							ToolName:       curTool,
+							Period:         runaway.DetectedPeriod(),
+							RepeatedSample: runaway.RepeatedSample(),
+						})
 						return
 					}
 				}

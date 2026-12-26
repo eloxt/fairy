@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -87,6 +88,7 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 		}
 	}
 
+	hasImages := HasImageInput(req.Messages)
 	ch, err := p.Stream(ctx, req)
 	if err != nil {
 		if !req.DisableCacheControl && req.Model.SupportsCaching && errors.Is(err, ErrCacheControlUnsupported) {
@@ -97,15 +99,25 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 			retryReq.DisableCacheControl = true
 			return p.Stream(ctx, retryReq)
 		}
+		if hasImages && IsImageInputRejectionError(err) {
+			slog.Warn("llm upstream rejected image input; retrying single request without images",
+				"provider", req.Model.Provider,
+				"model", req.Model.ProviderModelID,
+			)
+			retryReq := req
+			retryReq.Messages = StripImagesFromMessages(req.Messages)
+			return p.Stream(ctx, retryReq)
+		}
 		return nil, err
 	}
 
-	if req.DisableCacheControl || !req.Model.SupportsCaching {
+	needFirstChunkProbe := (!req.DisableCacheControl && req.Model.SupportsCaching) || hasImages
+	if !needFirstChunkProbe {
 		return ch, nil
 	}
 
 	// Probe the very first SSE event before emitting any delta so HTTP 200 relays returning an
-	// immediate cache_control error transparently downgrade and retry once with zero user impact.
+	// immediate cache_control or image-rejection error transparently downgrade and retry once.
 	out := make(chan StreamChunk, 32)
 	go func() {
 		defer close(out)
@@ -113,33 +125,46 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 		if !ok {
 			return
 		}
-		if first.Err != nil && errors.Is(first.Err, ErrCacheControlUnsupported) {
-			// Drain original channel in background if needed and retry without cache_control.
-			go func() {
-				for range ch {
+		if first.Err != nil {
+			var retryReq *StreamRequest
+			if !req.DisableCacheControl && req.Model.SupportsCaching && errors.Is(first.Err, ErrCacheControlUnsupported) {
+				if r.cacheCompat != nil {
+					r.cacheCompat.MarkDowngraded(ctx, req.Model)
 				}
-			}()
-			if r.cacheCompat != nil {
-				r.cacheCompat.MarkDowngraded(ctx, req.Model)
+				cp := req
+				cp.DisableCacheControl = true
+				retryReq = &cp
+			} else if hasImages && IsImageInputRejectionError(first.Err) {
+				slog.Warn("llm stream rejected image input; retrying single request without images",
+					"provider", req.Model.Provider,
+					"model", req.Model.ProviderModelID,
+				)
+				cp := req
+				cp.Messages = StripImagesFromMessages(req.Messages)
+				retryReq = &cp
 			}
-			retryReq := req
-			retryReq.DisableCacheControl = true
-			retryCh, retryErr := p.Stream(ctx, retryReq)
-			if retryErr != nil {
-				select {
-				case out <- StreamChunk{Err: retryErr}:
-				case <-ctx.Done():
+			if retryReq != nil {
+				go func() {
+					for range ch {
+					}
+				}()
+				retryCh, retryErr := p.Stream(ctx, *retryReq)
+				if retryErr != nil {
+					select {
+					case out <- StreamChunk{Err: retryErr}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				for c := range retryCh {
+					select {
+					case out <- c:
+					case <-ctx.Done():
+						return
+					}
 				}
 				return
 			}
-			for c := range retryCh {
-				select {
-				case out <- c:
-				case <-ctx.Done():
-					return
-				}
-			}
-			return
 		}
 		select {
 		case out <- first:

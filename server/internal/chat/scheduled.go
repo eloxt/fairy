@@ -243,11 +243,11 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 			SegmentID:           asmOut.SegmentID,
 			AssistantMessageID:  assistantMsg.ID,
 			Model:               model,
-			IsScheduled:         true,
-			Unattended:          true,
-			ApprovalTTL:         defaultScheduledApprovalTTL,
-			FreezeToolExpansion: true,
-			LegacyEagerTools:    s.legacyEagerTools,
+			IsScheduled:      true,
+			Unattended:       true,
+			ApprovalTTL:      defaultScheduledApprovalTTL,
+			LoadedTools:      asmOut.LoadedTools,
+			LegacyEagerTools: s.legacyEagerTools,
 			Metadata: map[string]any{
 				"timezone":        in.Schedule.Timezone,
 				"unattended":      true,
@@ -256,13 +256,19 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 			},
 		},
 		SystemPrefix:            asmOut.SystemPrefix,
+		SystemDynamic:           asmOut.SystemDynamic,
 		Messages:                asmOut.Messages,
 		MaxSteps:                agent.DefaultMaxSteps,
-		FreezeToolExpansion:     true,
+		InitialLoadedTools:      asmOut.LoadedTools,
 		OverflowManager:         s.overflowMgr,
 		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
 		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
-		FoldToolOutputs:         s.makeToolOutputFolder(),
+		FoldToolOutputs:         s.makeToolOutputFolder(bgCtx, in.UserID, in.Bot.ID),
+		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
+			if asmOut.SegmentID != "" {
+				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, in.UserID, asmOut.SegmentID, loaded, nil)
+			}
+		},
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
 			if asmOut.SegmentID != "" && clearedThrough > 0 {
 				wt := clearedThrough

@@ -1,23 +1,28 @@
 package llm
 
+import (
+	"bytes"
+	"strings"
+)
+
 const (
-	runawayWindowBytes    = 16 * 1024 // 16 KiB sliding window
-	runawayCheckInterval  = 1024      // check every 1 KiB of new tool args
-	runawayMinPeriod      = 1
-	runawayMaxPeriod      = 256
-	runawayMinCoverBytes  = 512
-	runawayTailCheckBytes = 4096
+	runawayWindowBytes   = 16 * 1024 // 16 KiB sliding window (aligned with Alma RUNAWAY_WINDOW)
+	runawayCheckInterval = 1024      // check every 1 KiB of new tool args once window is full
+	runawayMinPeriod     = 1
+	runawayMaxPeriod     = 512       // period <= 512 across 16 KiB window => >= 32 exact repetitions
+	runawayMinCoverBytes = 16 * 1024 // full 16 KiB strict periodic cover prevents false positives on tables/JSON
 )
 
 // RunawayGuard detects streaming tool-call argument repetition loops inside a 16 KiB sliding window.
 type RunawayGuard struct {
-	buf          []byte
-	sinceCheck   int
-	checkedOnce  bool
-	detected     bool
-	detectedP    int
-	totalWritten int
-	checkCount   int
+	buf            []byte
+	sinceCheck     int
+	checkedOnce    bool
+	detected       bool
+	detectedP      int
+	repeatedSample string
+	totalWritten   int
+	checkCount     int
 }
 
 func NewRunawayGuard() *RunawayGuard {
@@ -32,6 +37,7 @@ func (g *RunawayGuard) Reset() {
 	g.checkedOnce = false
 	g.detected = false
 	g.detectedP = 0
+	g.repeatedSample = ""
 	g.totalWritten = 0
 	g.checkCount = 0
 }
@@ -61,11 +67,7 @@ func (g *RunawayGuard) Write(delta string) bool {
 	if len(g.buf) < runawayMinCoverBytes {
 		return false
 	}
-	if g.checkedOnce {
-		if g.sinceCheck < runawayCheckInterval {
-			return false
-		}
-	} else if g.sinceCheck < runawayCheckInterval && len(g.buf) < runawayMinCoverBytes*2 {
+	if g.checkedOnce && g.sinceCheck < runawayCheckInterval {
 		return false
 	}
 	g.checkedOnce = true
@@ -75,6 +77,7 @@ func (g *RunawayGuard) Write(delta string) bool {
 	if p := detectTrailingPeriod(g.buf); p > 0 {
 		g.detected = true
 		g.detectedP = p
+		g.repeatedSample = readableUnit(g.buf[len(g.buf)-p:])
 		return true
 	}
 	return false
@@ -87,48 +90,55 @@ func (g *RunawayGuard) DetectedPeriod() int {
 	return g.detectedP
 }
 
-// detectTrailingPeriod checks periods p in [1, 256] on the tail of buf.
-// A period p triggers if over max(512, 8*p) trailing bytes (capped at available tail up to 4096 bytes),
-// at least 95% of positions satisfy buf[i] == buf[i-p].
+// RepeatedSample returns a concise human-readable excerpt of the detected repeating unit.
+func (g *RunawayGuard) RepeatedSample() string {
+	if g == nil {
+		return ""
+	}
+	return g.repeatedSample
+}
+
+// detectTrailingPeriod checks periods p in [1, 512] across the full 16 KiB window.
+// A period p triggers ONLY when 100% of the trailing 16 KiB window satisfies buf[i] == buf[i-p],
+// corresponding to at least 32 exact consecutive repetitions and eliminating false positives on
+// structured Markdown tables or repetitive-looking normal JSON payloads.
 func detectTrailingPeriod(buf []byte) int {
 	n := len(buf)
 	if n < runawayMinCoverBytes {
 		return 0
 	}
-	tail := buf
-	if n > runawayTailCheckBytes {
-		tail = buf[n-runawayTailCheckBytes:]
-	}
+	tail := buf[n-runawayMinCoverBytes:]
 	m := len(tail)
 	last := m - 1
 
 	for p := runawayMinPeriod; p <= runawayMaxPeriod; p++ {
-		req := runawayMinCoverBytes
-		if 8*p > req {
-			req = 8 * p
-		}
-		if m < req+p {
+		if m <= p {
 			continue
 		}
-		// Fast O(1) pre-filter on 3 tail probe positions before full scan.
-		if tail[last] != tail[last-p] && tail[last-1] != tail[last-1-p] {
+		// Fast O(1) probe before SIMD bytes.Equal full-window verification.
+		if tail[last] != tail[last-p] || tail[m/2] != tail[m/2-p] || tail[p] != tail[0] {
 			continue
 		}
-		mid := last - req/2
-		if tail[mid] != tail[mid-p] && tail[mid-1] != tail[mid-1-p] {
-			continue
-		}
-		matches := 0
-		start := m - req
-		for i := start; i < m; i++ {
-			if tail[i] == tail[i-p] {
-				matches++
-			}
-		}
-		// Require >= 95% periodicity match over req bytes.
-		if matches*100 >= req*95 {
+		if bytes.Equal(tail[p:], tail[:m-p]) {
 			return p
 		}
 	}
 	return 0
+}
+
+// readableUnit formats a detected repeating byte unit into a compact single-line snippet for model recovery prompts.
+func readableUnit(unit []byte) string {
+	if len(unit) == 0 {
+		return ""
+	}
+	s := string(unit)
+	s = strings.ReplaceAll(s, "\r", `\r`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
+	s = strings.ReplaceAll(s, "\t", `\t`)
+	runes := []rune(s)
+	const maxRunes = 48
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "…"
+	}
+	return s
 }

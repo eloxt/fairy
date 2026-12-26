@@ -27,7 +27,7 @@ import (
 
 const (
 	MaxDiscoveredTools = 64
-	MaxToolOutputBytes = 16 * 1024
+	MaxToolOutputBytes = 512 * 1024 // Transport OOM guard; normal outputs flow to agent 30K 30/70 + OverflowStore
 	DefaultCallTimeout = 20 * time.Second
 	MCPProtocolVersion = "2025-03-26"
 )
@@ -525,12 +525,14 @@ func (c *Client) CallTool(ctx context.Context, toolName string, arguments json.R
 	return TruncateToolOutput(out), parsed.IsError, nil
 }
 
-// TruncateToolOutput caps tool output to MaxToolOutputBytes (16 KiB) on a clean UTF-8 rune boundary.
+// TruncateToolOutput caps raw MCP transport payloads to MaxToolOutputBytes (512 KiB)
+// as an OOM guard on a clean UTF-8 rune boundary; normal large outputs (30K..512K) are handled
+// downstream by agent 30/70 truncation and OverflowStore.
 func TruncateToolOutput(s string) string {
 	if len(s) <= MaxToolOutputBytes {
 		return s
 	}
-	const notice = "\n... [输出过长已截断，仅保留前 16 KiB 内容]"
+	const notice = "\n... [MCP 响应超过 512 KiB 传输安全上限，已截断]"
 	limit := MaxToolOutputBytes - len(notice)
 	if limit < 64 {
 		limit = 64

@@ -21,6 +21,22 @@ var (
 	ErrCacheControlUnsupported = errors.New("upstream rejected cache_control")
 )
 
+type RunawayToolArgsError struct {
+	CallID         string
+	ToolName       string
+	Period         int
+	RepeatedSample string
+}
+
+func (e *RunawayToolArgsError) Error() string {
+	if e.RepeatedSample != "" {
+		return fmt.Sprintf("%s (tool=%s period=%d sample=%q)", ErrRunawayToolArgs.Error(), e.ToolName, e.Period, e.RepeatedSample)
+	}
+	return fmt.Sprintf("%s (tool=%s period=%d)", ErrRunawayToolArgs.Error(), e.ToolName, e.Period)
+}
+
+func (e *RunawayToolArgsError) Unwrap() error { return ErrRunawayToolArgs }
+
 type CutoffToolCallError struct {
 	CallID     string
 	ToolName   string
@@ -141,12 +157,145 @@ func (u TokenUsage) IsZero() bool {
 type StreamRequest struct {
 	Model               store.Model
 	SystemPrefix        string
+	SystemDynamic       string // Dynamic system block (e.g. [可用能力概览]); kept outside cached SystemPrefix block 0
+	CacheKey            string // Anonymized prompt cache routing key (e.g. sha256(user:bot:seg)[:24])
 	Tools               []ToolDefinition
 	Messages            []ChatMessage
 	MaxTokens           int
 	Temperature         *float64
 	DisableThinking     bool // Background auxiliary calls always set true
 	DisableCacheControl bool // Relay compatibility downgrade switch
+}
+
+// CombineSystemPrompt joins SystemPrefix and SystemDynamic for providers that accept a single system text block.
+func CombineSystemPrompt(prefix, dynamic string) string {
+	p := strings.TrimSpace(prefix)
+	d := strings.TrimSpace(dynamic)
+	switch {
+	case p == "":
+		return d
+	case d == "":
+		return p
+	default:
+		return p + "\n\n" + d
+	}
+}
+
+// HasImageInput reports whether any message or tool result carries inline image data.
+func HasImageInput(messages []ChatMessage) bool {
+	for _, m := range messages {
+		if m.HasImageParts() {
+			return true
+		}
+		if m.ToolResult != nil {
+			for _, img := range m.ToolResult.Images {
+				if img.Type == ContentPartImage && len(img.Data) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// StripImagesFromMessages returns a deep-enough copy of messages with all inline images removed,
+// used for single-shot fallback when an upstream model/relay rejects image payloads.
+func StripImagesFromMessages(messages []ChatMessage) []ChatMessage {
+	out := make([]ChatMessage, len(messages))
+	for i, m := range messages {
+		cp := m
+		if len(m.Parts) > 0 {
+			filtered := make([]ContentPart, 0, len(m.Parts))
+			removed := 0
+			for _, part := range m.Parts {
+				if part.Type == ContentPartImage && len(part.Data) > 0 {
+					removed++
+					continue
+				}
+				filtered = append(filtered, part)
+			}
+			if removed > 0 {
+				filtered = append(filtered, ContentPart{
+					Type: ContentPartText,
+					Text: "[图片已省略：当前上游模型拒绝图像输入，请仅基于文本继续处理或向用户说明]",
+				})
+			}
+			cp.Parts = filtered
+		}
+		if m.ToolResult != nil {
+			tr := *m.ToolResult
+			if len(tr.Images) > 0 {
+				tr.Images = nil
+				if !strings.Contains(tr.Content, "图片已省略") {
+					tr.Content = strings.TrimSpace(tr.Content + "\n[图片已省略：当前上游模型拒绝图像输入]")
+				}
+			}
+			cp.ToolResult = &tr
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+// IsTokenLimitError reports whether an upstream LLM error indicates prompt/context token overflow.
+func IsTokenLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	indicators := []string{
+		"context_length_exceeded",
+		"maximum context length",
+		"prompt is too long",
+		"input is too long",
+		"input_too_long",
+		"exceeds the maximum number of tokens",
+		"exceeds the context window",
+		"too many tokens",
+		"request entity too large",
+		"api error 413",
+		"token limit",
+		"max_prompt_tokens",
+	}
+	for _, needle := range indicators {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsImageInputRejectionError reports whether an upstream LLM error indicates the model/relay rejected image parts.
+func IsImageInputRejectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	hasMediaCue := strings.Contains(lower, "image") ||
+		strings.Contains(lower, "vision") ||
+		strings.Contains(lower, "multimodal") ||
+		strings.Contains(lower, "image_url")
+	if !hasMediaCue {
+		return false
+	}
+	rejectCues := []string{
+		"not support",
+		"unsupported",
+		"does not support",
+		"cannot process",
+		"cannot read",
+		"not allowed",
+		"invalid_image",
+		"no vision",
+		"not a vision",
+		"only supports text",
+	}
+	for _, cue := range rejectCues {
+		if strings.Contains(lower, cue) {
+			return true
+		}
+	}
+	return false
 }
 
 type StreamChunk struct {

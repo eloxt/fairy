@@ -1231,14 +1231,14 @@ func (s *Service) executeApprovalResumeRun(
 			ClientInstanceID:    resolvedInstanceID,
 			ClientOnline:        clientOnline,
 			ClientPlatform:      clientPlatform,
-			ClientCapabilities:  clientCaps,
-			LoadedTools:         cont.Pending.LoadedTools,
-			FreezeToolExpansion:   true,
+			ClientCapabilities:    clientCaps,
+			LoadedTools:           cont.Pending.LoadedTools,
 			LegacyEagerTools:      s.legacyEagerTools,
 			AllowedTurnToolID:     allowedTurnToolID,
 			RememberedApprovalIDs: rememberedApprovalIDs,
 		},
 		SystemPrefix:            cont.Pending.SystemPrefix,
+		SystemDynamic:           cont.Pending.SystemDynamic,
 		Messages:                resumedMsgs,
 		MaxSteps:                maxSteps,
 		StartStep:               startStep,
@@ -1247,11 +1247,15 @@ func (s *Service) executeApprovalResumeRun(
 		InitialLoadedTools:      cont.Pending.LoadedTools,
 		InitialUIBlocks:         cont.UIBlocks,
 		InitialTodoItems:        cont.TodoItems,
-		FreezeToolExpansion:     true,
 		OverflowManager:         s.overflowMgr,
 		ContextHardBudgetTokens: chatctx.ComputeHardContextBudget(model.ContextWindow),
 		InitialToolWatermark:    cont.Pending.ToolOutputsClearedThrough,
-		FoldToolOutputs:         s.makeToolOutputFolder(),
+		FoldToolOutputs:         s.makeToolOutputFolder(bgCtx, bot.UserID, bot.ID),
+		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
+			if segID != "" {
+				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, segID, loaded, nil)
+			}
+		},
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
 			if segID != "" && clearedThrough > 0 {
 				wt := clearedThrough

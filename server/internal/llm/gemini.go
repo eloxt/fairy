@@ -47,9 +47,9 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 	payload := map[string]any{
 		"contents": buildGeminiContents(req.Messages),
 	}
-	if strings.TrimSpace(req.SystemPrefix) != "" {
+	if combinedSys := CombineSystemPrompt(req.SystemPrefix, req.SystemDynamic); combinedSys != "" {
 		payload["system_instruction"] = map[string]any{
-			"parts": []map[string]any{{"text": req.SystemPrefix}},
+			"parts": []map[string]any{{"text": combinedSys}},
 		}
 	}
 	genCfg := map[string]any{}
@@ -77,7 +77,7 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 			decls = append(decls, map[string]any{
 				"name":        td.Name,
 				"description": td.Description,
-				"parameters":  td.InputSchema,
+				"parameters":  SanitizeSchemaForGemini(td.InputSchema),
 			})
 		}
 		payload["tools"] = []map[string]any{{"function_declarations": decls}}
@@ -318,6 +318,7 @@ func parseGeminiSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 
 	var usage TokenUsage
 	var stopReason string
+	var pendingCalls []*ToolCall
 	callSeq := 0
 
 	send := func(c StreamChunk) bool {
@@ -327,6 +328,31 @@ func parseGeminiSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 		case out <- c:
 			return true
 		}
+	}
+
+	flushPendingCalls := func(reason string) bool {
+		if len(pendingCalls) == 0 {
+			return true
+		}
+		upperReason := strings.ToUpper(strings.TrimSpace(reason))
+		if upperReason == "MAX_TOKENS" || upperReason == "MALFORMED_FUNCTION_CALL" {
+			last := pendingCalls[len(pendingCalls)-1]
+			send(StreamChunk{Err: &CutoffToolCallError{
+				CallID:     last.ID,
+				ToolName:   last.Name,
+				StopReason: upperReason,
+				RawArgs:    string(last.Arguments),
+			}})
+			pendingCalls = nil
+			return false
+		}
+		for _, tc := range pendingCalls {
+			if !send(StreamChunk{ToolCall: tc}) {
+				return false
+			}
+		}
+		pendingCalls = nil
+		return true
 	}
 
 	for scanner.Scan() {
@@ -382,21 +408,38 @@ func parseGeminiSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 				}
 				if part.FunctionCall != nil {
 					callSeq++
+					callID := fmt.Sprintf("gemini_call_%d", callSeq)
 					rawArgs := part.FunctionCall.Args
 					if len(rawArgs) == 0 {
 						rawArgs = json.RawMessage("{}")
 					}
-					if !send(StreamChunk{ToolCall: &ToolCall{
-						ID:        fmt.Sprintf("gemini_call_%d", callSeq),
-						Name:      part.FunctionCall.Name,
-						Arguments: rawArgs,
-					}}) {
+					if period, sample, bad := detectGeminiArgsRunaway(rawArgs); bad {
+						send(StreamChunk{Err: &RunawayToolArgsError{
+							CallID:         callID,
+							ToolName:       part.FunctionCall.Name,
+							Period:         period,
+							RepeatedSample: sample,
+						}})
 						return
 					}
+					pendingCalls = append(pendingCalls, &ToolCall{
+						ID:        callID,
+						Name:      part.FunctionCall.Name,
+						Arguments: rawArgs,
+					})
 				}
 			}
 			if cand.FinishReason != "" {
 				stopReason = cand.FinishReason
+				if strings.EqualFold(stopReason, "MALFORMED_FUNCTION_CALL") && len(pendingCalls) == 0 {
+					send(StreamChunk{Err: &CutoffToolCallError{
+						StopReason: "MALFORMED_FUNCTION_CALL",
+					}})
+					return
+				}
+				if !flushPendingCalls(stopReason) {
+					return
+				}
 			}
 		}
 	}
@@ -405,6 +448,52 @@ func parseGeminiSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 		send(StreamChunk{Err: err})
 		return
 	}
+	if !flushPendingCalls(stopReason) {
+		return
+	}
 	u := usage
 	send(StreamChunk{Usage: &u, StopReason: stopReason, Done: true})
+}
+
+// detectGeminiArgsRunaway checks both the raw FunctionCall JSON bytes and any long decoded
+// string fields inside it (since Gemini delivers complete JSON objects whose closing `"}`
+// delimiters would otherwise break strict tail-periodic matching on raw JSON alone).
+func detectGeminiArgsRunaway(rawArgs json.RawMessage) (int, string, bool) {
+	if len(rawArgs) < runawayMinCoverBytes {
+		return 0, "", false
+	}
+	guard := NewRunawayGuard()
+	if guard.Write(string(rawArgs)) {
+		return guard.DetectedPeriod(), guard.RepeatedSample(), true
+	}
+	var parsed any
+	if err := json.Unmarshal(rawArgs, &parsed); err != nil {
+		return 0, "", false
+	}
+	return scanJSONForRunawayStrings(parsed)
+}
+
+func scanJSONForRunawayStrings(v any) (int, string, bool) {
+	switch x := v.(type) {
+	case string:
+		if len(x) >= runawayMinCoverBytes {
+			g := NewRunawayGuard()
+			if g.Write(x) {
+				return g.DetectedPeriod(), g.RepeatedSample(), true
+			}
+		}
+	case map[string]any:
+		for _, val := range x {
+			if p, s, ok := scanJSONForRunawayStrings(val); ok {
+				return p, s, true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if p, s, ok := scanJSONForRunawayStrings(item); ok {
+				return p, s, true
+			}
+		}
+	}
+	return 0, "", false
 }

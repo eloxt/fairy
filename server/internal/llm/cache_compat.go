@@ -114,6 +114,7 @@ func IsCacheControlError(statusCode int, detail string) bool {
 		return false
 	}
 	if strings.Contains(lower, "cache_control") ||
+		strings.Contains(lower, "prompt_cache_key") ||
 		strings.Contains(lower, "prompt_caching") ||
 		strings.Contains(lower, "prompt caching") {
 		return true
