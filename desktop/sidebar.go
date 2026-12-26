@@ -629,16 +629,19 @@ func renderPinnedIconGrid(
 		cols, _ := pinnedGridLayout(effectiveWidth.Get(), len(pinnedIDsMemo.Get()))
 		return cols
 	})
+	tileWidthMemo := ui.NewMemo(func() float32 {
+		return pinnedGridTileWidth(effectiveWidth.Get(), gridMeta.Get())
+	})
 
 	ui.Box().Label("置顶助手网格").Style(
 		s.Width(s.Fill),
-		s.Padding(0, 10, 10, 10),
+		s.Padding(0, pinnedGridHorizontalPadPx, 10, pinnedGridHorizontalPadPx),
 		s.Radius(14),
 		s.Dynamic(func() s.Attr {
 			if dnd.State.Get().Active && dnd.State.Get().Target.Kind == dropZonePinned {
-				return s.Of(s.BorderWidth(1), s.BorderColor(dragAccentBlueColor()))
+				return s.Of(s.BorderWidth(pinnedGridBorderPx), s.BorderColor(dragAccentBlueColor()))
 			}
-			return s.Of(s.BorderWidth(1), s.BorderColor(s.Transparent))
+			return s.Of(s.BorderWidth(pinnedGridBorderPx), s.BorderColor(s.Transparent))
 		}),
 	).Children(func() {
 		ui.Dynamic(func() {
@@ -647,20 +650,21 @@ func renderPinnedIconGrid(
 			if cols < 2 {
 				cols = 2
 			}
-			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(pinnedGridGapPx)).Children(func() {
 				for start := 0; start < len(ids); start += cols {
 					end := start + cols
 					if end > len(ids) {
 						end = len(ids)
 					}
 					rowIDs := ids[start:end]
-					ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Stretch)).Children(func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Gap(pinnedGridGapPx),
+						s.Align(s.Stretch),
+						s.Justify(s.Center),
+					).Children(func() {
 						for _, id := range rowIDs {
-							renderPinnedBotTile(sh, id, botMapMemo, dnd, compactMemo, effectiveWidth, pinnedIDsMemo)
-						}
-						// Fill trailing grid columns with invisible spacers so 2-col/3-col tile widths stay uniform
-						for pad := len(rowIDs); pad < cols; pad++ {
-							ui.Box().Style(s.Grow(1), s.MinWidth(0))
+							renderPinnedBotTile(sh, id, botMapMemo, dnd, compactMemo, effectiveWidth, pinnedIDsMemo, tileWidthMemo)
 						}
 					})
 				}
@@ -677,6 +681,7 @@ func renderPinnedBotTile(
 	compactMemo *ui.Memo[bool],
 	effectiveWidth *ui.Memo[float32],
 	pinnedIDsMemo *ui.Memo[[]string],
+	tileWidthMemo *ui.Memo[float32],
 ) {
 	metaMemo := newSidebarBotRowMetaMemo(botID, botMapMemo)
 	selectedMemo := ui.NewMemo(func() bool {
@@ -689,8 +694,7 @@ func renderPinnedBotTile(
 	tile := ui.Column().Group().
 		Label(func() string { return "置顶助手 " + metaMemo.Get().Name }).
 		Style(
-			s.Grow(1),
-			s.MinWidth(0),
+			s.NoShrink(true),
 			s.Radius(14),
 			s.Padding(10, 6, 8, 6),
 			s.Align(s.Center),
@@ -700,6 +704,7 @@ func renderPinnedBotTile(
 			s.Pressed(s.Scale(0.97)),
 			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
 			s.Dynamic(func() s.Attr {
+				w := tileWidthMemo.Get()
 				dragSt := dnd.State.Get()
 				op := float32(1)
 				if dragSt.Active && dragSt.BotID == botID {
@@ -707,12 +712,14 @@ func renderPinnedBotTile(
 				}
 				if selectedMemo.Get() {
 					return s.Of(
+						s.Width(w),
 						s.Opacity(op),
 						sidebarSelectedStyle(),
 						s.Hover(s.Background(sidebarSelectedBg())),
 					)
 				}
 				return s.Of(
+					s.Width(w),
 					s.Opacity(op),
 					s.Background(s.Transparent),
 					s.BorderColor(s.Transparent),

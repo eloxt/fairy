@@ -322,3 +322,30 @@ func TestEmbeddedMigration0011V24BClientTools(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedMigration0012DefaultFairyBot(t *testing.T) {
+	raw, err := Files.ReadFile("0012_default_fairy_bot.sql")
+	if err != nil {
+		t.Fatalf("read 0012_default_fairy_bot.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0012_default_fairy_bot.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_user_default",
+		"ON bots (user_id)",
+		"WHERE is_default = TRUE AND deleted_at IS NULL",
+		"LOWER(BTRIM(b.name)) = 'fairy'",
+		"SELECT DISTINCT ON (b.user_id) b.id",
+		"'Fairy', 'spark', 'emerald'",
+		"allow_client_tools",
+		"ON CONFLICT DO NOTHING",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0012_default_fairy_bot.sql missing expected fragment: %s", needle)
+		}
+	}
+}

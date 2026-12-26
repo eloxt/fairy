@@ -324,6 +324,7 @@ type AppState struct {
 	syncCancel          context.CancelFunc
 	syncUserID          string
 	syncGen             uint64
+	authGen             uint64
 	stopWaitTimeout     time.Duration
 	bgCtx               context.Context
 	bgCancel            context.CancelFunc
@@ -1540,17 +1541,40 @@ func (s *AppState) HydrateFromCache() bool {
 	return true
 }
 
+func (s *AppState) bumpAuthGen() uint64 {
+	s.mu.Lock()
+	s.authGen++
+	gen := s.authGen
+	s.mu.Unlock()
+	return gen
+}
+
+func (s *AppState) currentAuthGen() uint64 {
+	s.mu.RLock()
+	gen := s.authGen
+	s.mu.RUnlock()
+	return gen
+}
+
 // RestoreSession attempts silent session resume via Keychain Refresh Token; falls back to offline cache on network failure.
 // When no refresh token exists, it always forces GateLogin so a logged-out user can never remain on GateReady from cache.
 func (s *AppState) RestoreSession(ctx context.Context) error {
+	gen := s.currentAuthGen()
 	if !s.Client.HasRefreshToken() {
-		s.resetSessionSignals(GateLogin, "")
+		// Guard against racing with an explicit Login/Register started while RestoreSession runs in background
+		// (Login/Register bumps authGen; HydrateFromCache does not, so stale cache without refresh token still resets to GateLogin).
+		if s.currentAuthGen() == gen {
+			s.resetSessionSignals(GateLogin, "")
+		}
 		return nil
 	}
 	hydrated := s.HydrateFromCache()
 
 	tokResp, err := s.Client.Refresh(ctx)
 	if err != nil {
+		if s.currentAuthGen() != gen {
+			return nil
+		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
 			return err
@@ -1567,10 +1591,14 @@ func (s *AppState) RestoreSession(ctx context.Context) error {
 		s.dispatch(func() { s.Gate.Set(GateLogin) })
 		return err
 	}
-	return s.applyAuthenticatedUser(ctx, tokResp.User)
+	if s.currentAuthGen() != gen {
+		return nil
+	}
+	return s.applyAuthenticatedUser(ctx, tokResp.User, gen)
 }
 
 func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (protocol.UserDTO, error) {
+	gen := s.bumpAuthGen()
 	s.dispatch(func() {
 		s.AuthError.Set("")
 		s.AuthInfo.Set("")
@@ -1579,6 +1607,9 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
 			return protocol.UserDTO{}, err
+		}
+		if s.currentAuthGen() != gen {
+			return protocol.UserDTO{}, context.Canceled
 		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.Code == protocol.ErrEmailExists {
@@ -1595,6 +1626,9 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 	if loginErr != nil {
 		if ctx != nil && ctx.Err() != nil {
 			return resp.User, loginErr
+		}
+		if s.currentAuthGen() != gen {
+			return resp.User, context.Canceled
 		}
 		s.setCachedUserID(resp.User.ID)
 		if resp.User.Status == protocol.UserStatusPending {
@@ -1613,17 +1647,21 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 		})
 		return resp.User, loginErr
 	}
+	if s.currentAuthGen() != gen {
+		return tokResp.User, context.Canceled
+	}
 
 	if tokResp.User.Status == protocol.UserStatusPending {
 		s.dispatch(func() { s.AuthInfo.Set("注册成功，账号正在等待管理员审核。") })
 	}
-	if err := s.applyAuthenticatedUser(ctx, tokResp.User); err != nil {
+	if err := s.applyAuthenticatedUser(ctx, tokResp.User, gen); err != nil {
 		return tokResp.User, err
 	}
 	return tokResp.User, nil
 }
 
 func (s *AppState) Login(ctx context.Context, email, password string) error {
+	gen := s.bumpAuthGen()
 	s.StopRealtimeLoop()
 	s.StopClientToolsWS()
 	s.dispatch(func() {
@@ -1634,6 +1672,9 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
 			return err
+		}
+		if s.currentAuthGen() != gen {
+			return context.Canceled
 		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
@@ -1661,10 +1702,16 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 		s.dispatch(func() { s.AuthError.Set(err.Error()) })
 		return err
 	}
-	return s.applyAuthenticatedUser(ctx, resp.User)
+	if s.currentAuthGen() != gen {
+		return context.Canceled
+	}
+	return s.applyAuthenticatedUser(ctx, resp.User, gen)
 }
 
-func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.UserDTO) error {
+func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserDTO, expectedGen uint64) error {
+	if s.currentAuthGen() != expectedGen {
+		return context.Canceled
+	}
 	prevUID := s.currentUserID()
 	if prevUID != "" && prevUID != user.ID {
 		s.StopClientToolsWS()
@@ -1719,24 +1766,50 @@ func (s *AppState) applyAuthenticatedUser(ctx context.Context, user protocol.Use
 		return nil
 	}
 
-	s.setCachedGate(GateReady)
-	s.dispatch(func() { s.Gate.Set(GateReady) })
-	if err := s.BootstrapAndSync(ctx); err != nil {
+	// Detach post-login bootstrap from any view-scoped request context (e.g. auth_view ui.OnCleanup)
+	// and finish hydrating Bots + SelectedBotID before switching Gate to GateReady so the first
+	// rendered workspace frame immediately shows the full Bot list with default Fairy selected.
+	bootCtx := s.bgCtx
+	if bootCtx == nil {
+		bootCtx = context.Background()
+	}
+	if err := s.BootstrapAndSync(bootCtx); err != nil {
+		if s.currentAuthGen() != expectedGen {
+			return context.Canceled
+		}
+		if s.cachedGateState() == GateReady {
+			s.StartRealtimeLoop(s.bgCtx)
+			s.StartClientToolsWS(s.bgCtx)
+			return err
+		}
+		s.dispatch(func() { s.AuthError.Set("加载助手列表失败，请重试：" + err.Error()) })
 		return err
 	}
+	if s.currentAuthGen() != expectedGen {
+		return context.Canceled
+	}
+	s.setCachedGate(GateReady)
+	s.dispatch(func() { s.Gate.Set(GateReady) })
 	s.StartRealtimeLoop(s.bgCtx)
 	s.StartClientToolsWS(s.bgCtx)
 	return nil
 }
 
 func (s *AppState) RefreshAccountStatus(ctx context.Context) error {
+	gen := s.currentAuthGen()
 	me, err := s.Client.MeFull(ctx)
 	if err != nil {
+		if s.currentAuthGen() != gen {
+			return nil
+		}
 		s.dispatch(func() { s.AuthError.Set(err.Error()) })
 		return err
 	}
+	if s.currentAuthGen() != gen {
+		return nil
+	}
 	s.SetActiveModelSupportsVision(me.ActiveModelSupportsVision)
-	return s.applyAuthenticatedUser(ctx, me.User)
+	return s.applyAuthenticatedUser(ctx, me.User, gen)
 }
 
 func (s *AppState) ResetPassword(ctx context.Context, req protocol.ResetPasswordRequest) error {
@@ -1761,6 +1834,7 @@ func (s *AppState) ResetPassword(ctx context.Context, req protocol.ResetPassword
 }
 
 func (s *AppState) Logout(ctx context.Context, allDevices bool) {
+	s.bumpAuthGen()
 	s.StopRealtimeLoop()
 	s.StopClientToolsWS()
 	s.cancelAllRuns()
@@ -1785,6 +1859,7 @@ func (s *AppState) Logout(ctx context.Context, allDevices bool) {
 
 // HandleAccountRevoked immediately wipes tokens & active streams and gates the app on disable/revocation.
 func (s *AppState) HandleAccountRevoked(code protocol.ErrorCode, message string) {
+	s.bumpAuthGen()
 	s.StopRealtimeLoop()
 	s.StopClientToolsWS()
 	s.cancelAllRuns()
@@ -3142,6 +3217,13 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 }
 
 func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
+	if b := s.BotByID(botID); b != nil && b.IsDefault {
+		return &APIError{
+			StatusCode: 403,
+			Code:       protocol.ErrDefaultBotProtected,
+			Message:    "默认 Fairy 助手不可删除",
+		}
+	}
 	if err := s.Client.DeleteBot(ctx, botID); err != nil {
 		return err
 	}

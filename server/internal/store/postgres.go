@@ -796,6 +796,37 @@ func (s *PostgresStore) EnsureDefaultBot(ctx context.Context, userID string, _ *
 		return Bot{}, false, err
 	}
 
+	// If the user already has a non-deleted bot named "Fairy" without is_default=true,
+	// promote the earliest one in place to preserve customizations and prevent duplicate Fairy bots.
+	promoted, promoErr := scanBot(s.db.QueryRow(ctx, `
+		UPDATE bots
+		SET is_default = true, updated_at = now()
+		WHERE id = (
+			SELECT id FROM bots
+			WHERE user_id = $1::uuid AND deleted_at IS NULL AND LOWER(BTRIM(name)) = 'fairy'
+			ORDER BY created_at ASC, id ASC
+			LIMIT 1
+		)
+		  AND user_id = $1::uuid
+		  AND deleted_at IS NULL
+		RETURNING `+botSelectCols, userID))
+	if promoErr == nil {
+		return promoted, true, nil
+	}
+	if isUniqueViolation(promoErr) {
+		existing, getErr := scanBot(s.db.QueryRow(ctx, `
+			SELECT `+botSelectCols+` FROM bots
+			WHERE user_id = $1::uuid AND is_default = true AND deleted_at IS NULL
+			LIMIT 1`, userID))
+		if getErr != nil {
+			return Bot{}, false, getErr
+		}
+		return existing, false, nil
+	}
+	if !errors.Is(promoErr, ErrNotFound) {
+		return Bot{}, false, promoErr
+	}
+
 	newID := uuid.NewString()
 	b, err := scanBot(s.db.QueryRow(ctx, `
 		INSERT INTO bots (
@@ -808,7 +839,7 @@ func (s *PostgresStore) EnsureDefaultBot(ctx context.Context, userID string, _ *
 		newID, userID, "Fairy", protocol.DefaultBotAvatarIcon, protocol.DefaultBotAvatarColor,
 		"", "", nil, true, true, nil, 0, 0, true, true,
 	))
-	if errors.Is(err, ErrNotFound) {
+	if errors.Is(err, ErrNotFound) || isUniqueViolation(err) {
 		existing, getErr := scanBot(s.db.QueryRow(ctx, `
 			SELECT `+botSelectCols+` FROM bots
 			WHERE user_id = $1::uuid AND is_default = true AND deleted_at IS NULL
@@ -909,15 +940,19 @@ func (s *PostgresStore) UpdateBot(ctx context.Context, b Bot) (Bot, error) {
 
 // DeleteBotIsolated removes ONLY records scoped to (user_id, bot_id) while strictly preserving
 // bot_id IS NULL global personal profile memories and global blocklist entries.
+// Protected default bots (is_default = true) are strictly rejected at the store layer.
 func (s *PostgresStore) DeleteBotIsolated(ctx context.Context, userID, botID string) error {
 	return s.InTx(ctx, func(ctx context.Context, tx Store) error {
 		ptx := tx.(*PostgresStore)
-		var exists bool
-		if err := ptx.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bots WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL)`, botID, userID).Scan(&exists); err != nil {
+		var isDefault bool
+		if err := ptx.db.QueryRow(ctx, `SELECT is_default FROM bots WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL`, botID, userID).Scan(&isDefault); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
 			return err
 		}
-		if !exists {
-			return ErrNotFound
+		if isDefault {
+			return ErrDefaultBotProtected
 		}
 		if _, err := ptx.db.Exec(ctx, `DELETE FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid`, userID, botID); err != nil {
 			return err
@@ -950,8 +985,14 @@ func (s *PostgresStore) DeleteBotIsolated(ctx context.Context, userID, botID str
 		if _, err := ptx.db.Exec(ctx, `DELETE FROM schedules WHERE user_id = $1::uuid AND bot_id = $2::uuid`, userID, botID); err != nil {
 			return err
 		}
-		_, err := ptx.db.Exec(ctx, `UPDATE bots SET deleted_at = now(), updated_at = now() WHERE id = $1::uuid AND user_id = $2::uuid`, botID, userID)
-		return err
+		tag, err := ptx.db.Exec(ctx, `UPDATE bots SET deleted_at = now(), updated_at = now() WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL AND is_default = false`, botID, userID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrDefaultBotProtected
+		}
+		return nil
 	})
 }
 

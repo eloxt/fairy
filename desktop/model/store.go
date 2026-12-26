@@ -236,6 +236,7 @@ func (s *LocalStore) migrate() error {
 			user_id TEXT NOT NULL,
 			bot_id TEXT NOT NULL,
 			is_pinned INTEGER NOT NULL DEFAULT 0,
+			is_default INTEGER NOT NULL DEFAULT 0,
 			last_message_at INTEGER NOT NULL DEFAULT 0,
 			avatar_icon TEXT NOT NULL DEFAULT 'spark',
 			avatar_color TEXT NOT NULL DEFAULT 'emerald',
@@ -419,6 +420,39 @@ func (s *LocalStore) ensureCachedBotsAvatarColumns() error {
 	if !cols["pinned_order"] {
 		if _, err := s.db.Exec(`ALTER TABLE cached_bots ADD COLUMN pinned_order INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("sqlite add cached_bots.pinned_order: %w", err)
+		}
+	}
+	if !cols["is_default"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_bots ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("sqlite add cached_bots.is_default: %w", err)
+		}
+		// Backfill is_default column from existing cached JSON payloads without losing any legacy cache rows.
+		bRows, qErr := s.db.Query(`SELECT user_id, bot_id, payload FROM cached_bots`)
+		if qErr != nil {
+			return fmt.Errorf("sqlite backfill cached_bots.is_default query: %w", qErr)
+		}
+		type keyPair struct{ userID, botID string }
+		var defaultKeys []keyPair
+		for bRows.Next() {
+			var uid, bid, raw string
+			if scanErr := bRows.Scan(&uid, &bid, &raw); scanErr != nil {
+				_ = bRows.Close()
+				return fmt.Errorf("sqlite backfill cached_bots.is_default scan: %w", scanErr)
+			}
+			var b protocol.BotDTO
+			if json.Unmarshal([]byte(raw), &b) == nil && b.IsDefault {
+				defaultKeys = append(defaultKeys, keyPair{userID: uid, botID: bid})
+			}
+		}
+		if rErr := bRows.Err(); rErr != nil {
+			_ = bRows.Close()
+			return fmt.Errorf("sqlite backfill cached_bots.is_default rows: %w", rErr)
+		}
+		_ = bRows.Close()
+		for _, k := range defaultKeys {
+			if _, uErr := s.db.Exec(`UPDATE cached_bots SET is_default = 1 WHERE user_id = ? AND bot_id = ?`, k.userID, k.botID); uErr != nil {
+				return fmt.Errorf("sqlite backfill cached_bots.is_default update: %w", uErr)
+			}
 		}
 	}
 	return nil
@@ -899,6 +933,10 @@ func upsertBotTx(tx *sql.Tx, userID string, b protocol.BotDTO) error {
 	if b.IsPinned {
 		pinned = 1
 	}
+	isDefault := 0
+	if b.IsDefault {
+		isDefault = 1
+	}
 	var lastAt int64
 	if b.LastMessageAt != nil {
 		lastAt = b.LastMessageAt.UTC().UnixNano()
@@ -910,9 +948,9 @@ func upsertBotTx(tx *sql.Tx, userID string, b protocol.BotDTO) error {
 		secID = sql.NullString{String: strings.TrimSpace(*b.SectionID), Valid: true}
 	}
 	_, err = tx.Exec(
-		`INSERT INTO cached_bots(user_id, bot_id, is_pinned, last_message_at, avatar_icon, avatar_color, section_id, sort_order, pinned_order, payload) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(user_id, bot_id) DO UPDATE SET is_pinned=excluded.is_pinned, last_message_at=excluded.last_message_at, avatar_icon=excluded.avatar_icon, avatar_color=excluded.avatar_color, section_id=excluded.section_id, sort_order=excluded.sort_order, pinned_order=excluded.pinned_order, payload=excluded.payload`,
-		userID, b.ID, pinned, lastAt, b.AvatarIcon, b.AvatarColor, secID, b.SortOrder, b.PinnedOrder, string(raw),
+		`INSERT INTO cached_bots(user_id, bot_id, is_pinned, is_default, last_message_at, avatar_icon, avatar_color, section_id, sort_order, pinned_order, payload) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(user_id, bot_id) DO UPDATE SET is_pinned=excluded.is_pinned, is_default=excluded.is_default, last_message_at=excluded.last_message_at, avatar_icon=excluded.avatar_icon, avatar_color=excluded.avatar_color, section_id=excluded.section_id, sort_order=excluded.sort_order, pinned_order=excluded.pinned_order, payload=excluded.payload`,
+		userID, b.ID, pinned, isDefault, lastAt, b.AvatarIcon, b.AvatarColor, secID, b.SortOrder, b.PinnedOrder, string(raw),
 	)
 	return err
 }
@@ -951,7 +989,7 @@ func (s *LocalStore) DeleteBot(userID, botID string) error {
 }
 
 func (s *LocalStore) ListBots(userID string) ([]protocol.BotDTO, error) {
-	rows, err := s.db.Query(`SELECT payload, avatar_icon, avatar_color, section_id, sort_order, pinned_order FROM cached_bots WHERE user_id = ? ORDER BY is_pinned DESC, pinned_order ASC, sort_order ASC, last_message_at DESC, bot_id ASC`, userID)
+	rows, err := s.db.Query(`SELECT payload, is_default, avatar_icon, avatar_color, section_id, sort_order, pinned_order FROM cached_bots WHERE user_id = ? ORDER BY is_pinned DESC, pinned_order ASC, sort_order ASC, last_message_at DESC, bot_id ASC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -959,13 +997,17 @@ func (s *LocalStore) ListBots(userID string) ([]protocol.BotDTO, error) {
 	var out []protocol.BotDTO
 	for rows.Next() {
 		var raw, colIcon, colColor string
+		var colIsDefault int
 		var colSecID sql.NullString
 		var colSortOrder, colPinnedOrder int
-		if err := rows.Scan(&raw, &colIcon, &colColor, &colSecID, &colSortOrder, &colPinnedOrder); err != nil {
+		if err := rows.Scan(&raw, &colIsDefault, &colIcon, &colColor, &colSecID, &colSortOrder, &colPinnedOrder); err != nil {
 			return nil, err
 		}
 		var b protocol.BotDTO
 		if json.Unmarshal([]byte(raw), &b) == nil {
+			if !b.IsDefault && colIsDefault != 0 {
+				b.IsDefault = true
+			}
 			if strings.TrimSpace(b.AvatarIcon) == "" {
 				var legacy struct {
 					Avatar string `json:"avatar"`

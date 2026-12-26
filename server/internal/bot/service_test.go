@@ -90,8 +90,8 @@ func TestBotService_LegacyFallbackAndDefaultProtection(t *testing.T) {
 	}
 	err = svc.DeleteBot(ctx, userID, defBot.ID)
 	var appErr *httpx.AppError
-	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusForbidden || appErr.Code != protocol.ErrForbidden {
-		t.Fatalf("expected 403 ERR_FORBIDDEN when deleting default bot, got %v", err)
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusForbidden || appErr.Code != protocol.ErrDefaultBotProtected || appErr.Message != "默认 Fairy 助手不可删除" {
+		t.Fatalf("expected 403 ERR_DEFAULT_BOT_PROTECTED when deleting default bot, got %v", err)
 	}
 
 	// Legacy bot with emoji avatar, empty avatar_color, old model_id, auto_memory_enabled=false, old system_prompt/bio.

@@ -21,6 +21,12 @@ const (
 	sectionHoverExpandDelay             = 450 * time.Millisecond
 	pinnedGridThreeColMinW      float32 = 224
 	pinnedGridLargeIconMinW     float32 = 280
+	pinnedGridHorizontalPadPx   float32 = 10
+	pinnedGridBorderPx          float32 = 1
+	pinnedGridGapPx             float32 = 6
+	pinnedGridTwoColMaxTileW    float32 = 104
+	pinnedGridThreeColMaxTileW  float32 = 88
+	pinnedGridMinTileW          float32 = 48
 )
 
 // pinnedGridLayout computes the V4.5 adaptive pinned grid column count (2 or 3)
@@ -33,6 +39,32 @@ func pinnedGridLayout(sidebarWidth float32, pinnedCount int) (cols int, iconSize
 		return 3, 44
 	}
 	return 3, 40
+}
+
+// pinnedGridTileWidth computes the fixed uniform slot width for each pinned Bot tile
+// so single-bot rows and partial trailing rows stay horizontally centered without stretching.
+// Formula: floor((sidebarInnerWidth - (cols - 1) * gap) / cols), capped at 104px (2-col) / 88px (3-col).
+func pinnedGridTileWidth(sidebarWidth float32, cols int) float32 {
+	if cols < 2 {
+		cols = 2
+	}
+	innerW := sidebarWidth - 2*pinnedGridHorizontalPadPx - 2*pinnedGridBorderPx
+	if innerW < 0 {
+		innerW = 0
+	}
+	avail := innerW - float32(cols-1)*pinnedGridGapPx
+	w := float32(math.Floor(float64(avail / float32(cols))))
+	maxW := pinnedGridTwoColMaxTileW
+	if cols >= 3 {
+		maxW = pinnedGridThreeColMaxTileW
+	}
+	if w > maxW {
+		w = maxW
+	}
+	if w < pinnedGridMinTileW {
+		w = pinnedGridMinTileW
+	}
+	return w
 }
 
 type sidebarSectionBucket struct {
