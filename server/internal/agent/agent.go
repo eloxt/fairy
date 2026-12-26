@@ -133,6 +133,8 @@ type PendingApproval struct {
 	LoadedTools               []string                        `json:"loaded_tools,omitempty"`
 	SegmentID                 string                          `json:"segment_id,omitempty"`
 	ToolOutputsClearedThrough int64                           `json:"tool_outputs_cleared_through,omitempty"`
+	MessageSeqs               []int64                         `json:"message_seqs,omitempty"`
+	NextToolSeq               int64                           `json:"next_tool_seq,omitempty"`
 }
 
 // PendingQuestion captures the stateless pause/resume snapshot when TurnExecutor
@@ -150,6 +152,8 @@ type PendingQuestion struct {
 	LoadedTools               []string                       `json:"loaded_tools,omitempty"`
 	SegmentID                 string                         `json:"segment_id,omitempty"`
 	ToolOutputsClearedThrough int64                          `json:"tool_outputs_cleared_through,omitempty"`
+	MessageSeqs               []int64                        `json:"message_seqs,omitempty"`
+	NextToolSeq               int64                          `json:"next_tool_seq,omitempty"`
 }
 
 type ToolRegistry struct {
@@ -267,6 +271,8 @@ type TurnRequest struct {
 	MaxActiveTools          int
 	ContextHardBudgetTokens int
 	InitialToolWatermark    int64
+	MessageSeqs             []int64
+	NextToolSeq             int64
 	FoldToolOutputs         func(messages []llm.ChatMessage, hardBudgetTokens int, currentWatermark int64, messageSeqs []int64) (folded []llm.ChatMessage, foldedCount int, newWatermark int64)
 	OnToolOutputsCleared    func(ctx context.Context, clearedThrough int64)
 	OnLoadedToolsChanged    func(ctx context.Context, loadedTools []string)
@@ -286,6 +292,8 @@ type TurnResult struct {
 	TodoItems                 []protocol.TodoItemDTO
 	LoadedTools               []string
 	ToolOutputsClearedThrough int64
+	MessageSeqs               []int64
+	NextToolSeq               int64
 	TotalUsage                llm.TokenUsage
 	TotalCost                 int64
 	Steps                     int
@@ -495,12 +503,29 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 	messages := append([]llm.ChatMessage(nil), req.Messages...)
 	currentWatermark := req.InitialToolWatermark
-	nextToolSeq := currentWatermark
-	messageSeqs := make([]int64, len(messages))
-	for i, m := range messages {
-		if m.Role == llm.RoleTool && m.ToolResult != nil {
-			nextToolSeq++
-			messageSeqs[i] = nextToolSeq
+	var (
+		nextToolSeq int64
+		messageSeqs []int64
+	)
+	if len(req.MessageSeqs) == len(messages) && req.NextToolSeq > 0 {
+		messageSeqs = append([]int64(nil), req.MessageSeqs...)
+		nextToolSeq = req.NextToolSeq
+		if nextToolSeq < currentWatermark {
+			nextToolSeq = currentWatermark
+		}
+	} else {
+		// Fresh turn: number existing RoleTool messages starting from 1 so historical
+		// seq <= currentWatermark matches Phase 1 deterministic replay in watermark.go,
+		// then ensure new tool calls continue from max(nextToolSeq, currentWatermark)+1.
+		messageSeqs = make([]int64, len(messages))
+		for i, m := range messages {
+			if m.Role == llm.RoleTool && m.ToolResult != nil {
+				nextToolSeq++
+				messageSeqs[i] = nextToolSeq
+			}
+		}
+		if nextToolSeq < currentWatermark {
+			nextToolSeq = currentWatermark
 		}
 	}
 	appendMessage := func(msg llm.ChatMessage) {
@@ -744,6 +769,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						LoadedTools:               append([]string(nil), loadedTools...),
 						SegmentID:                 execCtx.SegmentID,
 						ToolOutputsClearedThrough: currentWatermark,
+						MessageSeqs:               append([]int64(nil), messageSeqs...),
+						NextToolSeq:               nextToolSeq,
 					}, nil, false
 				}
 			}
@@ -848,6 +875,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					LoadedTools:               append([]string(nil), loadedTools...),
 					SegmentID:                 execCtx.SegmentID,
 					ToolOutputsClearedThrough: currentWatermark,
+					MessageSeqs:               append([]int64(nil), messageSeqs...),
+					NextToolSeq:               nextToolSeq,
 				}, false
 			}
 
@@ -881,6 +910,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					refreshActiveTools()
 				}
 			}
+
+			// Preserve full pre-truncation tool output for accurate loopBreaker hashing (B-P1-5).
+			rawResultContent := res.Content
 
 			// 30KB UTF-8 rune-safe 30/70 head/tail truncation + OverflowStore persistence
 			// (skip read_tool_overflow itself so reading slices never recursively overflows).
@@ -965,8 +997,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				})
 			}
 
-			// 3-consecutive-repeat loop circuit breaker.
-			if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, res.Content, res.IsError); tripped {
+			// 3-consecutive-repeat loop circuit breaker (hashes full pre-truncation result).
+			if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, rawResultContent, res.IsError); tripped {
 				forceFinalStep = true
 				res.Content = res.Content + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
 			}
@@ -1004,6 +1036,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
+				MessageSeqs:               append([]int64(nil), messageSeqs...),
+				NextToolSeq:               nextToolSeq,
 				TotalUsage:                totalUsage,
 				TotalCost:                 totalCost,
 				Steps:                     stepsRun,
@@ -1021,6 +1055,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
+				MessageSeqs:               append([]int64(nil), messageSeqs...),
+				NextToolSeq:               nextToolSeq,
 				TotalUsage:                totalUsage,
 				TotalCost:                 totalCost,
 				Steps:                     stepsRun,
@@ -1319,6 +1355,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
+				MessageSeqs:               append([]int64(nil), messageSeqs...),
+				NextToolSeq:               nextToolSeq,
 				TotalUsage:                totalUsage,
 				TotalCost:                 totalCost,
 				Steps:                     stepsRun,
@@ -1336,6 +1374,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
+				MessageSeqs:               append([]int64(nil), messageSeqs...),
+				NextToolSeq:               nextToolSeq,
 				TotalUsage:                totalUsage,
 				TotalCost:                 totalCost,
 				Steps:                     stepsRun,
@@ -1354,10 +1394,39 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		TodoItems:                 todoItems,
 		LoadedTools:               loadedTools,
 		ToolOutputsClearedThrough: currentWatermark,
+		MessageSeqs:               append([]int64(nil), messageSeqs...),
+		NextToolSeq:               nextToolSeq,
 		TotalUsage:                totalUsage,
 		TotalCost:                 totalCost,
 		Steps:                     stepsRun,
 	}, nil
+}
+
+// extractExistingOverflowRefID extracts an existing ref_id=ovf_... marker from an already-truncated
+// tool output so emergency slimming reuses the original full overflow blob rather than overwriting it.
+func extractExistingOverflowRefID(s string) string {
+	const prefix = "ref_id="
+	idx := strings.Index(s, prefix)
+	if idx < 0 {
+		return ""
+	}
+	rest := s[idx+len(prefix):]
+	if !strings.HasPrefix(rest, "ovf_") {
+		return ""
+	}
+	end := 0
+	for end < len(rest) {
+		c := rest[end]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			end++
+			continue
+		}
+		break
+	}
+	if end <= len("ovf_") {
+		return ""
+	}
+	return rest[:end]
 }
 
 func computePromptCacheKey(userID, botID, segmentID string) string {
@@ -1401,8 +1470,8 @@ func emergencySlimMessagesForTokenLimit(
 			if rc < 200 {
 				continue
 			}
-			refID := ""
-			if overflowMgr != nil && userID != "" {
+			refID := extractExistingOverflowRefID(tr.Content)
+			if refID == "" && overflowMgr != nil && userID != "" {
 				if rid, err := overflowMgr.StoreOverflow(ctx, userID, botID, tr.Name, tr.Content); err == nil {
 					refID = rid
 				}

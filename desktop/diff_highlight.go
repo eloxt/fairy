@@ -194,9 +194,14 @@ func parseAndHighlightDiff(filePath string, rawLines []string) []parsedDiffLine 
 	var oldState, newState uint64
 	var tokBuf []syntax.Token
 
+	const maxDiffHighlightLineBytes = 2048
+
 	tokenizeBody := func(code string, state uint64) ([]diffTokenSpan, uint64) {
 		if tok == nil || code == "" {
 			return nil, state
+		}
+		if len(code) > maxDiffHighlightLineBytes {
+			return []diffTokenSpan{{text: code, kind: syntax.TokenText}}, state
 		}
 		tokBuf = tokBuf[:0]
 		toks, nextState := tok.Tokenize(code, state, tokBuf)

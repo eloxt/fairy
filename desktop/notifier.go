@@ -168,6 +168,17 @@ func (d *DesktopShell) HandleMainWindowClose(quitting bool) (intercepted bool) {
 	if w != nil {
 		w.Hide()
 	}
+	if d.sh != nil && d.sh.WindowFocused != nil {
+		if d.sh.App != nil {
+			d.sh.App.RunOnUI(func() {
+				if d.sh.WindowFocused != nil {
+					d.sh.WindowFocused.Set(false)
+				}
+			})
+		} else {
+			d.sh.WindowFocused.Set(false)
+		}
+	}
 	return true
 }
 

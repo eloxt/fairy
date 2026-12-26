@@ -2231,6 +2231,10 @@ func (s *AppState) reconcileLoadedMessages(botID string, serverMsgs []protocol.M
 // into its shared per-bot BotChatState (and mirrors to top-level signals if selected in the main window).
 // Safe to call from standalone single-bot windows without changing SelectedBotID.
 func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error {
+	return s.loadBotConversation(ctx, botID, true)
+}
+
+func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAttachSSE bool) error {
 	if botID == "" {
 		return nil
 	}
@@ -2322,7 +2326,9 @@ func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error 
 				s.upsertBotLocal(updated)
 			}
 		}
-		// Single-flight attach: if this bot has an active run on the server and we aren't attached yet, attach SSE!
+		// Single-flight attach: only attach SSE if the timeline actually has a streaming assistant
+		// message and autoAttachSSE is enabled. Otherwise clear any stale local ActiveRunID so
+		// non-terminal SSE fallback reloads cannot trigger an infinite reconnect storm.
 		if b.ActiveRunID != nil && *b.ActiveRunID != "" && s.ActiveRunForBot(botID) == nil {
 			var asstID string
 			for i := len(reconciled) - 1; i >= 0; i-- {
@@ -2331,7 +2337,12 @@ func (s *AppState) LoadBotConversation(ctx context.Context, botID string) error 
 					break
 				}
 			}
-			s.AttachRunStream(botID, *b.ActiveRunID, "", asstID)
+			if asstID == "" {
+				b.ActiveRunID = nil
+				s.upsertBotLocal(*b)
+			} else if autoAttachSSE {
+				s.AttachRunStream(botID, *b.ActiveRunID, "", asstID)
+			}
 		}
 	}
 
@@ -3862,7 +3873,8 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			close(run.finishedCh)
 		}
 		// If SSE exited non-terminally (e.g., all reconnect attempts failed after network hiccup),
-		// trigger a background LoadBotConversation so the UI converges to the authoritative server state.
+		// trigger a background conversation reload with autoAttachSSE=false so the UI converges to
+		// the authoritative server state without entering a reconnect storm.
 		if !terminal && ctx.Err() == nil && (bg == nil || bg.Err() == nil) {
 			go func(botID string, parent context.Context) {
 				if parent == nil {
@@ -3870,7 +3882,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				}
 				reloadCtx, cancel := context.WithTimeout(parent, 10*time.Second)
 				defer cancel()
-				_ = s.LoadBotConversation(reloadCtx, botID)
+				_ = s.loadBotConversation(reloadCtx, botID, false)
 			}(run.BotID, bg)
 		}
 	}()

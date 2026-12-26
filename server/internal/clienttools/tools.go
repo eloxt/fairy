@@ -1059,7 +1059,28 @@ func decodeClientImage(b64, mediaType string) ([]byte, string, error) {
 	}
 	// Strip optional data URI prefix safely.
 	if idx := strings.Index(trimmed, ","); strings.HasPrefix(trimmed, "data:") && idx > 0 {
-		trimmed = trimmed[idx+1:]
+		trimmed = strings.TrimSpace(trimmed[idx+1:])
+	}
+	// Pre-check decoded length upper bound BEFORE allocating decoded byte slice.
+	// Standard base64 ignores \r and \n; reject absurdly large strings before scanning.
+	maxB64Len := base64.StdEncoding.EncodedLen(MaxClientImageBytes)
+	if len(trimmed) > maxB64Len*2 {
+		return nil, "", fmt.Errorf("image payload exceeds %d bytes (512 KiB) limit; please compress or capture a smaller region", MaxClientImageBytes)
+	}
+	nonWSLen := 0
+	padLen := 0
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		nonWSLen++
+		if c == '=' {
+			padLen++
+		}
+	}
+	if estDecoded := base64.StdEncoding.DecodedLen(nonWSLen) - padLen; estDecoded > MaxClientImageBytes {
+		return nil, "", fmt.Errorf("image size %d bytes exceeds %d bytes (512 KiB) limit; please compress or capture a smaller region", estDecoded, MaxClientImageBytes)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(trimmed)
 	if err != nil {

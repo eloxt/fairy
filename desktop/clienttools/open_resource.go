@@ -359,7 +359,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 				ToolName:     "open_resource",
 				OK:           false,
 				ErrorCode:    "open_failed",
-				ErrorMessage: fmt.Sprintf("打开本地文件失败：%v", opErr),
+				ErrorMessage: sanitizeFSError("打开本地文件", opErr),
 			}
 		}
 		return protocol.WSToolResultPayload{

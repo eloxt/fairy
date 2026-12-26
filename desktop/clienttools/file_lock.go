@@ -30,7 +30,19 @@ func newPathLockTable() *pathLockTable {
 
 func normalizeLockPath(realPath string) string {
 	clean := filepath.Clean(strings.TrimSpace(realPath))
-	if runtime.GOOS == "windows" {
+	if clean == "" || clean == "." {
+		return clean
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		clean = filepath.Clean(resolved)
+	} else {
+		dir := filepath.Dir(clean)
+		base := filepath.Base(clean)
+		if resolvedDir, dErr := filepath.EvalSymlinks(dir); dErr == nil && resolvedDir != "" {
+			clean = filepath.Clean(filepath.Join(resolvedDir, base))
+		}
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		clean = strings.ToLower(clean)
 	}
 	return clean

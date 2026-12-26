@@ -415,7 +415,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 
 	hardBudget := ComputeHardContextBudget(in.Model.ContextWindow)
-	sysTokens := store.EstimateTokens(sysPrefix)
+	sysTokens := store.EstimateTokens(sysPrefix) + store.EstimateTokens(sysDynamic)
 	userTokens := estimateChatMessageTokens(currBuilt)
 	quoteTokens := store.EstimateTokens(quoteBlock)
 

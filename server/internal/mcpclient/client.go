@@ -470,7 +470,7 @@ func (c *Client) DiscoverTools(ctx context.Context) ([]protocol.MCPToolMeta, err
 	return all, nil
 }
 
-// CallTool invokes a single remote MCP tool and returns its text output (capped at 16 KiB) and isError flag.
+// CallTool invokes a single remote MCP tool and returns its text output (capped at 512 KiB) and isError flag.
 func (c *Client) CallTool(ctx context.Context, toolName string, arguments json.RawMessage) (string, bool, error) {
 	callCtx, cancel := context.WithTimeout(ctx, DefaultCallTimeout)
 	defer cancel()
@@ -537,11 +537,32 @@ func TruncateToolOutput(s string) string {
 	if limit < 64 {
 		limit = 64
 	}
-	b := []byte(s[:limit])
-	for len(b) > 0 && !utf8.Valid(b) {
-		b = b[:len(b)-1]
+	cut := trimUTF8TailBoundary(s, limit)
+	return s[:cut] + notice
+}
+
+// trimUTF8TailBoundary backs up by at most utf8.UTFMax bytes from limit so a valid
+// multi-byte UTF-8 rune at the cut boundary is never split in half, in O(1) time
+// regardless of invalid bytes earlier in s.
+func trimUTF8TailBoundary(s string, limit int) int {
+	if limit >= len(s) {
+		return len(s)
 	}
-	return string(b) + notice
+	if limit <= 0 {
+		return 0
+	}
+	start := limit
+	for i := 0; i < utf8.UTFMax && start > 0 && (s[start-1]&0xC0) == 0x80; i++ {
+		start--
+	}
+	if start > 0 && (s[start-1]&0xC0) == 0xC0 {
+		starter := start - 1
+		tail := s[starter:limit]
+		if !utf8.FullRuneInString(tail) {
+			return starter
+		}
+	}
+	return limit
 }
 
 func (c *Client) applyAuthHeaders(req *http.Request) {

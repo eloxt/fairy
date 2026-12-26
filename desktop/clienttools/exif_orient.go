@@ -165,8 +165,19 @@ func ApplyExifOrientation(img image.Image, orient int) image.Image {
 	return dst
 }
 
-// DecodeImageUpright decodes an image and applies EXIF orientation correction for JPEGs.
+// DecodeImageUpright validates pixel-bomb dimensions via image.DecodeConfig before decoding
+// an image and applying EXIF orientation correction for JPEGs.
 func DecodeImageUpright(data []byte) (image.Image, string, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, "", fmt.Errorf("图片元数据解析失败：%w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, "", errors.New("图片尺寸无效")
+	}
+	if cfg.Width > localImageMaxDim || cfg.Height > localImageMaxDim || int64(cfg.Width)*int64(cfg.Height) > localImageMaxPixels {
+		return nil, "", fmt.Errorf("图片分辨率过大（%dx%d），已拒绝解码以防止内存溢出", cfg.Width, cfg.Height)
+	}
 	img, format, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, "", err

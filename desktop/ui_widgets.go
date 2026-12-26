@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -242,10 +243,11 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 	}
 	ctx := ui.Current()
 	copiedIdx := ui.NewSignal(-1)
-	alive := true
+	var alive atomic.Bool
+	alive.Store(true)
 	var resetTimer *time.Timer
 	ui.OnCleanup(func() {
-		alive = false
+		alive.Store(false)
 		if resetTimer != nil {
 			resetTimer.Stop()
 		}
@@ -366,12 +368,12 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 									delay = 1200 * time.Millisecond
 								}
 								resetTimer = time.AfterFunc(delay, func() {
-									if !alive {
+									if !alive.Load() {
 										return
 									}
 									if ctx != nil {
 										ctx.Post(func() {
-											if alive && copiedIdx.Peek() == actionIdx {
+											if alive.Load() && copiedIdx.Peek() == actionIdx {
 												copiedIdx.Set(-1)
 											}
 										})

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -13,8 +14,9 @@ import (
 )
 
 const (
-	hugeMessageByteThreshold = 64 * 1024 // 64 KiB inline timeline cap
-	hugeMessageChunkBytes    = 4 * 1024  // ~4 KiB virtualized dialog chunks
+	hugeMessageByteThreshold      = 64 * 1024 // 64 KiB inline timeline cap
+	hugeMessageChunkBytes         = 4 * 1024  // ~4 KiB virtualized dialog chunks
+	hugeMessageSingleLineMaxBytes = 1024      // hard-split cap for newline-free huge lines
 )
 
 type hugeMessageChunk struct {
@@ -126,8 +128,42 @@ func detectOpenCodeFence(text string) (fenceChar byte, fenceLen int, open bool) 
 	return fenceChar, fenceLen, open
 }
 
+// splitLongLineUTF8 splits a single newline-free line exceeding maxBytes into UTF-8-safe
+// segments so huge minified payloads (JSON/base64/logs) never collapse into one giant chunk.
+func splitLongLineUTF8(line string, maxBytes int) []string {
+	if maxBytes <= 0 {
+		maxBytes = hugeMessageSingleLineMaxBytes
+	}
+	if len(line) <= maxBytes {
+		return []string{line}
+	}
+	parts := make([]string, 0, (len(line)+maxBytes-1)/maxBytes)
+	rem := line
+	for len(rem) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(rem[cut]) {
+			cut--
+		}
+		if cut == 0 {
+			_, size := utf8.DecodeRuneInString(rem)
+			if size <= 0 {
+				size = 1
+			}
+			cut = size
+		}
+		parts = append(parts, rem[:cut])
+		rem = rem[cut:]
+	}
+	if len(rem) > 0 {
+		parts = append(parts, rem)
+	}
+	return parts
+}
+
 // splitHugeMessageIntoChunks splits content into ~targetBytes chunks on line boundaries while
 // preserving fenced code blocks (closing and reopening fences across chunk boundaries if needed).
+// Newline-free lines longer than hugeMessageSingleLineMaxBytes (or targetBytes) are hard-split
+// on UTF-8 rune boundaries so virtualized list rows remain bounded.
 func splitHugeMessageIntoChunks(content string, targetBytes int) []hugeMessageChunk {
 	if targetBytes <= 0 {
 		targetBytes = hugeMessageChunkBytes
@@ -135,8 +171,20 @@ func splitHugeMessageIntoChunks(content string, targetBytes int) []hugeMessageCh
 	if content == "" {
 		return nil
 	}
+	lineCap := hugeMessageSingleLineMaxBytes
+	if targetBytes < lineCap {
+		lineCap = targetBytes
+	}
 	norm := strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(norm, "\n")
+	rawLines := strings.Split(norm, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, rawLine := range rawLines {
+		if len(rawLine) > lineCap {
+			lines = append(lines, splitLongLineUTF8(rawLine, lineCap)...)
+		} else {
+			lines = append(lines, rawLine)
+		}
+	}
 
 	var (
 		chunks     []hugeMessageChunk
@@ -312,6 +360,13 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 	if sh == nil || m == nil {
 		return
 	}
+	// Release full-text backing string even when the dialog closes via Esc or backdrop click.
+	ui.Watch(m.Open.Get, func(open, prev bool) {
+		if !open && prev && m.FullText.Peek() != "" {
+			m.FullText.Set("")
+		}
+	})
+
 	chunksMemo := ui.NewMemoFunc(func() []hugeMessageChunk {
 		if !m.Open.Get() {
 			return nil
@@ -322,10 +377,11 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 	ui.Dialog(m.Open, func(panel ui.Element) {
 		ctx := ui.Current()
 		copied := ui.NewSignal(false)
-		alive := true
+		var alive atomic.Bool
+		alive.Store(true)
 		var resetTimer *time.Timer
 		ui.OnCleanup(func() {
-			alive = false
+			alive.Store(false)
 			if resetTimer != nil {
 				resetTimer.Stop()
 			}
@@ -381,12 +437,12 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 							resetTimer.Stop()
 						}
 						resetTimer = time.AfterFunc(1200*time.Millisecond, func() {
-							if !alive {
+							if !alive.Load() {
 								return
 							}
 							if ctx != nil {
 								ctx.Post(func() {
-									if alive {
+									if alive.Load() {
 										copied.Set(false)
 									}
 								})

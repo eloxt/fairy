@@ -253,6 +253,9 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 			if sh != nil && sh.ActiveRoute != nil && sh.ActiveRoute.Peek() != RouteChat {
 				return
 			}
+			if sh != nil && sh.HasBlockingModalOpen() {
+				return
+			}
 			qi := 0
 			if paginated {
 				qi = pageIdx.Peek()

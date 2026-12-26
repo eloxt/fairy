@@ -1,6 +1,11 @@
 package llm
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
+
+const maxSchemaDepth = 32
 
 // SanitizeSchemaForGemini returns a deep-copied JSON Schema safe for Gemini v1beta
 // function_declarations.parameters, stripping unsupported keywords (PM-007) without mutating input.
@@ -11,7 +16,7 @@ func SanitizeSchemaForGemini(schema map[string]any) map[string]any {
 			"properties": map[string]any{},
 		}
 	}
-	cleaned := sanitizeGeminiNode(deepCopyMap(schema))
+	cleaned := sanitizeGeminiNode(deepCopyMapDepth(schema, 0), 0)
 	if _, hasType := cleaned["type"]; !hasType {
 		cleaned["type"] = "object"
 	}
@@ -61,8 +66,8 @@ var geminiSupportedFormats = map[string]bool{
 	"int64":     true,
 }
 
-func sanitizeGeminiNode(node map[string]any) map[string]any {
-	if node == nil {
+func sanitizeGeminiNode(node map[string]any, depth int) map[string]any {
+	if node == nil || depth >= maxSchemaDepth {
 		return map[string]any{"type": "string"}
 	}
 
@@ -74,7 +79,8 @@ func sanitizeGeminiNode(node map[string]any) map[string]any {
 		}
 	}
 
-	// Collapse anyOf / oneOf into a single Gemini-compatible schema branch.
+	// Collapse anyOf / oneOf into a single Gemini-compatible schema branch, recursively sanitizing
+	// the selected branch so nested const/anyOf/oneOf/unsupported keywords are never silently lost.
 	for _, unionKey := range []string{"anyOf", "oneOf"} {
 		if rawBranches, ok := node[unionKey]; ok {
 			branches := toAnySlice(rawBranches)
@@ -92,7 +98,7 @@ func sanitizeGeminiNode(node map[string]any) map[string]any {
 						continue
 					}
 					if chosen == nil {
-						chosen = deepCopyMap(bm)
+						chosen = sanitizeGeminiNode(deepCopyMapDepth(bm, depth+1), depth+1)
 					}
 				}
 				if chosen != nil {
@@ -129,10 +135,11 @@ func sanitizeGeminiNode(node map[string]any) map[string]any {
 			if !ok {
 				continue
 			}
-			if t, ok := bm["type"].(string); ok && node["type"] == nil {
+			sanitizedBranch := sanitizeGeminiNode(deepCopyMapDepth(bm, depth+1), depth+1)
+			if t, ok := sanitizedBranch["type"].(string); ok && node["type"] == nil {
 				node["type"] = t
 			}
-			if bp, ok := bm["properties"].(map[string]any); ok {
+			if bp, ok := sanitizedBranch["properties"].(map[string]any); ok {
 				if mergedProps == nil {
 					mergedProps = make(map[string]any, len(bp))
 				}
@@ -140,7 +147,7 @@ func sanitizeGeminiNode(node map[string]any) map[string]any {
 					mergedProps[k] = v
 				}
 			}
-			mergedReq = append(mergedReq, toStringSlice(bm["required"])...)
+			mergedReq = append(mergedReq, toStringSlice(sanitizedBranch["required"])...)
 		}
 		if mergedProps != nil {
 			node["properties"] = mergedProps
@@ -196,13 +203,50 @@ func sanitizeGeminiNode(node map[string]any) map[string]any {
 		}
 	}
 
-	// Normalize enum values to non-empty slice; Gemini requires string type for enum values.
+	// Gemini v1beta only allows enum on STRING schemas with string values.
+	// For non-string schemas (integer/number/boolean) or mixed non-string enums,
+	// remove enum and preserve allowed values in description to avoid HTTP 400.
 	if rawEnum, ok := node["enum"]; ok {
 		enumVals := toAnySlice(rawEnum)
 		if len(enumVals) == 0 {
 			delete(node, "enum")
 		} else {
-			node["enum"] = enumVals
+			nodeType, _ := node["type"].(string)
+			allStrings := true
+			strVals := make([]string, 0, len(enumVals))
+			for _, ev := range enumVals {
+				if sv, isStr := ev.(string); isStr {
+					strVals = append(strVals, sv)
+				} else {
+					allStrings = false
+					strVals = append(strVals, fmt.Sprint(ev))
+				}
+			}
+			switch {
+			case strings.EqualFold(nodeType, "string"):
+				enumStrings := make([]any, len(strVals))
+				for i, sv := range strVals {
+					enumStrings[i] = sv
+				}
+				node["enum"] = enumStrings
+			case nodeType == "" && allStrings:
+				node["type"] = "string"
+				enumStrings := make([]any, len(strVals))
+				for i, sv := range strVals {
+					enumStrings[i] = sv
+				}
+				node["enum"] = enumStrings
+			default:
+				delete(node, "enum")
+				hint := "Allowed values: " + strings.Join(strVals, ", ")
+				if existingDesc, _ := node["description"].(string); strings.TrimSpace(existingDesc) != "" {
+					if !strings.Contains(existingDesc, hint) {
+						node["description"] = strings.TrimSpace(existingDesc) + " (" + hint + ")"
+					}
+				} else {
+					node["description"] = hint
+				}
+			}
 		}
 	}
 
@@ -211,7 +255,7 @@ func sanitizeGeminiNode(node map[string]any) map[string]any {
 		cleanProps := make(map[string]any, len(props))
 		for k, rawProp := range props {
 			if pm, ok := rawProp.(map[string]any); ok {
-				cleanProps[k] = sanitizeGeminiNode(pm)
+				cleanProps[k] = sanitizeGeminiNode(pm, depth+1)
 			} else {
 				cleanProps[k] = map[string]any{"type": "string"}
 			}
@@ -235,12 +279,12 @@ func sanitizeGeminiNode(node map[string]any) map[string]any {
 	if t, _ := node["type"].(string); strings.EqualFold(t, "array") {
 		switch iv := node["items"].(type) {
 		case map[string]any:
-			node["items"] = sanitizeGeminiNode(iv)
+			node["items"] = sanitizeGeminiNode(iv, depth+1)
 		default:
 			node["items"] = map[string]any{"type": "string"}
 		}
 	} else if iv, ok := node["items"].(map[string]any); ok {
-		node["items"] = sanitizeGeminiNode(iv)
+		node["items"] = sanitizeGeminiNode(iv, depth+1)
 	}
 
 	return node
@@ -255,7 +299,7 @@ func SanitizeSchemaForOpenAI(schema map[string]any) map[string]any {
 			"properties": map[string]any{},
 		}
 	}
-	cleaned := sanitizeOpenAINode(deepCopyMap(schema), true)
+	cleaned := sanitizeOpenAINode(deepCopyMapDepth(schema, 0), true, 0)
 	cleaned["type"] = "object"
 	if _, ok := cleaned["properties"].(map[string]any); !ok {
 		cleaned["properties"] = map[string]any{}
@@ -263,8 +307,8 @@ func SanitizeSchemaForOpenAI(schema map[string]any) map[string]any {
 	return cleaned
 }
 
-func sanitizeOpenAINode(node map[string]any, isRoot bool) map[string]any {
-	if node == nil {
+func sanitizeOpenAINode(node map[string]any, isRoot bool, depth int) map[string]any {
+	if node == nil || depth >= maxSchemaDepth {
 		if isRoot {
 			return map[string]any{"type": "object", "properties": map[string]any{}}
 		}
@@ -280,7 +324,7 @@ func sanitizeOpenAINode(node map[string]any, isRoot bool) map[string]any {
 			cleanBranches := make([]any, 0, len(branches))
 			for _, b := range branches {
 				if bm, ok := b.(map[string]any); ok {
-					cleanBranches = append(cleanBranches, sanitizeOpenAINode(bm, false))
+					cleanBranches = append(cleanBranches, sanitizeOpenAINode(bm, false, depth+1))
 				}
 			}
 			if len(cleanBranches) > 0 {
@@ -295,7 +339,7 @@ func sanitizeOpenAINode(node map[string]any, isRoot bool) map[string]any {
 		cleanProps := make(map[string]any, len(props))
 		for k, rawProp := range props {
 			if pm, ok := rawProp.(map[string]any); ok {
-				cleanProps[k] = sanitizeOpenAINode(pm, false)
+				cleanProps[k] = sanitizeOpenAINode(pm, false, depth+1)
 			} else {
 				cleanProps[k] = map[string]any{"type": "string"}
 			}
@@ -317,36 +361,59 @@ func sanitizeOpenAINode(node map[string]any, isRoot bool) map[string]any {
 	if hasTypeString(node["type"], "array") {
 		switch iv := node["items"].(type) {
 		case map[string]any:
-			node["items"] = sanitizeOpenAINode(iv, false)
+			node["items"] = sanitizeOpenAINode(iv, false, depth+1)
 		default:
 			node["items"] = map[string]any{"type": "string"}
 		}
 	} else if iv, ok := node["items"].(map[string]any); ok {
-		node["items"] = sanitizeOpenAINode(iv, false)
+		node["items"] = sanitizeOpenAINode(iv, false, depth+1)
 	}
 
 	return node
 }
 
 func deepCopyMap(m map[string]any) map[string]any {
+	return deepCopyMapDepth(m, 0)
+}
+
+func deepCopyMapDepth(m map[string]any, depth int) map[string]any {
 	if m == nil {
 		return nil
 	}
+	if depth >= maxSchemaDepth {
+		return map[string]any{}
+	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		out[k] = deepCopyAny(v)
+		out[k] = deepCopyAnyDepth(v, depth+1)
 	}
 	return out
 }
 
 func deepCopyAny(v any) any {
+	return deepCopyAnyDepth(v, 0)
+}
+
+func deepCopyAnyDepth(v any, depth int) any {
+	if depth >= maxSchemaDepth {
+		switch v.(type) {
+		case map[string]any:
+			return map[string]any{}
+		case []any:
+			return []any{}
+		case []string:
+			return []string{}
+		default:
+			return v
+		}
+	}
 	switch tv := v.(type) {
 	case map[string]any:
-		return deepCopyMap(tv)
+		return deepCopyMapDepth(tv, depth)
 	case []any:
 		cp := make([]any, len(tv))
 		for i, elem := range tv {
-			cp[i] = deepCopyAny(elem)
+			cp[i] = deepCopyAnyDepth(elem, depth+1)
 		}
 		return cp
 	case []string:

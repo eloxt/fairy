@@ -3193,7 +3193,7 @@ func TestCrossTier_AlmaAudit_ImageBudget_ShellOverflowSearch_AndCRLFEdit(t *test
 					StopReason: "tool_use",
 				}
 			}
-			cmd := `printf '\033[32mANSI_HEAD_OK\033[0m\n'; printf 'STDERR_PROBE_LINE\n' >&2; sleep 0.55; awk 'BEGIN{for(i=1;i<=1200;i++) printf "line-%04d-padding-payload-0123456789\n", i}'; printf 'NEEDLE_BEFORE\nALMA_OVERFLOW_NEEDLE_7742_VALUE=ok\nNEEDLE_AFTER\n'; awk 'BEGIN{for(i=1201;i<=2400;i++) printf "tail-%04d-padding-payload-abcdefghij\n", i}'`
+			cmd := `printf '\033[32mANSI_HEAD_OK\033[0m\n{"truncated":false}\n'; printf 'STDERR_PROBE_LINE\n' >&2; sleep 0.55; awk 'BEGIN{for(i=1;i<=1200;i++) printf "line-%04d-padding-payload-0123456789\n", i}'; printf 'NEEDLE_BEFORE\nALMA_OVERFLOW_NEEDLE_7742_VALUE=ok\nNEEDLE_AFTER\n'; awk 'BEGIN{for(i=1201;i<=2400;i++) printf "tail-%04d-padding-payload-abcdefghij\n", i}'`
 			argsJSON, _ := json.Marshal(map[string]any{
 				"command": cmd,
 				"cwd":     "AlmaCrossProj",
@@ -3509,7 +3509,7 @@ func TestCrossTier_AlmaAudit_ImageBudget_ShellOverflowSearch_AndCRLFEdit(t *test
 		truncOut := shellTruncatedContent
 		ovfRes := shellOverflowSearch
 		mu.Unlock()
-		if !strings.Contains(truncOut, "ref_id=ovf_") || !strings.Contains(truncOut, "read_tool_overflow") || !strings.Contains(truncOut, "截断") {
+		if !strings.Contains(truncOut, "ref_id=ovf_") || !strings.Contains(truncOut, "read_tool_overflow") || !strings.Contains(truncOut, "请勿将其视为完整结论") {
 			t.Fatalf("expected 30/70 truncation + PM-228 honest truncation notice with ref_id, got: %.500s", truncOut)
 		}
 		if strings.Contains(truncOut, "\x1b[") {

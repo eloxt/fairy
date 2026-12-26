@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -51,6 +52,7 @@ func extractMarkdownTableCSV(d *parser.Document, tableIdx int) string {
 	var sb strings.Builder
 	sb.WriteString("\xEF\xBB\xBF")
 	w := csv.NewWriter(&sb)
+	w.UseCRLF = true
 	for r := tableIdx + 1; r < tbl.Next; r = d.Block(r).Next {
 		rb := d.Block(r)
 		if rb.Kind != parser.TableRow {
@@ -64,6 +66,7 @@ func extractMarkdownTableCSV(d *parser.Document, tableIdx int) string {
 			}
 			text := strings.TrimSpace(src[cb.Start:cb.End])
 			text = strings.ReplaceAll(text, "\r\n", "\n")
+			text = strings.ReplaceAll(text, `\|`, "|")
 			rec = append(rec, text)
 		}
 		if len(rec) > 0 {
@@ -115,10 +118,11 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 
 	ctx := ui.Current()
 	copied := ui.NewSignal(false)
-	alive := true
+	var alive atomic.Bool
+	alive.Store(true)
 	var resetTimer *time.Timer
 	ui.OnCleanup(func() {
-		alive = false
+		alive.Store(false)
 		if resetTimer != nil {
 			resetTimer.Stop()
 		}
@@ -219,12 +223,12 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 								resetTimer.Stop()
 							}
 							resetTimer = time.AfterFunc(1200*time.Millisecond, func() {
-								if !alive {
+								if !alive.Load() {
 									return
 								}
 								if ctx != nil {
 									ctx.Post(func() {
-										if alive {
+										if alive.Load() {
 											copied.Set(false)
 										}
 									})

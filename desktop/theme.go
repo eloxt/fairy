@@ -164,6 +164,36 @@ type ShellUI struct {
 	cachedRoute atomic.Value
 }
 
+// HasBlockingModalOpen reports whether any top-level modal, dialog, command palette, or
+// lightbox overlay is currently open and should block underlying Chat keyboard shortcuts.
+func (sh *ShellUI) HasBlockingModalOpen() bool {
+	if sh == nil {
+		return false
+	}
+	if sh.HugeMsgModal != nil && sh.HugeMsgModal.Open != nil && sh.HugeMsgModal.Open.Peek() {
+		return true
+	}
+	if sh.PaletteState != nil && sh.PaletteState.Open != nil && sh.PaletteState.Open.Peek() {
+		return true
+	}
+	if sh.NewBotDialogOpen != nil && sh.NewBotDialogOpen.Peek() {
+		return true
+	}
+	if sh.SectionDialogOpen != nil && sh.SectionDialogOpen.Peek() {
+		return true
+	}
+	if sh.DeleteSectionConfirmOpen != nil && sh.DeleteSectionConfirmOpen.Peek() {
+		return true
+	}
+	if sh.DeleteBotConfirmOpen != nil && sh.DeleteBotConfirmOpen.Peek() {
+		return true
+	}
+	if sh.MainLightbox != nil && sh.MainLightbox.open != nil && sh.MainLightbox.open.Peek() {
+		return true
+	}
+	return false
+}
+
 func NewShellUI(app *model.AppState) *ShellUI {
 	pal := command.NewState()
 	pal.Label = "快速切换与全局消息搜索"

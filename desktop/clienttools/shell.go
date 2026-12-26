@@ -537,7 +537,7 @@ func verifyExistingShellDir(absDir string) (string, string) {
 		if errors.Is(err, os.ErrNotExist) {
 			return "cwd_not_found", "工作目录不存在或已被删除，请检查授权文件夹路径。"
 		}
-		return "cwd_inaccessible", fmt.Sprintf("无法访问工作目录：%v", err)
+		return "cwd_inaccessible", sanitizeFSError("访问工作目录", err)
 	}
 	if !st.IsDir() {
 		return "directory_required", "指定的工作目录不是有效的文件夹。"
@@ -610,11 +610,13 @@ var shellScratchSweepOnce sync.Once
 // processes (TMPDIR/TMP/TEMP) and schedules a once-per-process cleanup of entries older than 7 days.
 func prepareShellScratchDir() string {
 	base, err := os.UserCacheDir()
+	sharedFallback := false
 	if err != nil || strings.TrimSpace(base) == "" {
 		base = os.TempDir()
+		sharedFallback = true
 	}
-	dir := filepath.Join(base, "fairy", "shell-scratch")
-	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+	dir := ensureShellScratchDir(base, sharedFallback)
+	if dir == "" {
 		return ""
 	}
 	shellScratchSweepOnce.Do(func() {
@@ -623,9 +625,41 @@ func prepareShellScratchDir() string {
 	return dir
 }
 
+// ensureShellScratchDir creates and verifies the app-owned scratch directory using Lstat
+// (rejecting symlinks and wrong owners under shared /tmp fallbacks).
+func ensureShellScratchDir(base string, sharedFallback bool) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return ""
+	}
+	parentName := "fairy"
+	if sharedFallback {
+		parentName = shellFallbackUserDirName()
+	}
+	parent := filepath.Join(base, parentName)
+	if err := os.Mkdir(parent, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return ""
+	}
+	if !verifySafeDirOwned(parent, sharedFallback) {
+		return ""
+	}
+	dir := filepath.Join(parent, "shell-scratch")
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return ""
+	}
+	if !verifySafeDirOwned(dir, sharedFallback) {
+		return ""
+	}
+	return dir
+}
+
 // pruneOldScratchEntries removes files and subdirectories inside dir whose ModTime is older than maxAge.
+// Directory-level and child-level symlinks are never traversed or passed to os.RemoveAll.
 func pruneOldScratchEntries(dir string, maxAge time.Duration, now time.Time) {
 	if strings.TrimSpace(dir) == "" || maxAge <= 0 {
+		return
+	}
+	if !verifySafeDirOwned(dir, false) {
 		return
 	}
 	entries, err := os.ReadDir(dir)
@@ -634,13 +668,19 @@ func pruneOldScratchEntries(dir string, maxAge time.Duration, now time.Time) {
 	}
 	cutoff := now.Add(-maxAge)
 	for _, ent := range entries {
-		info, iErr := ent.Info()
-		if iErr != nil {
+		childPath := filepath.Join(dir, ent.Name())
+		linfo, lErr := os.Lstat(childPath)
+		if lErr != nil {
 			continue
 		}
-		if info.ModTime().Before(cutoff) {
-			_ = os.RemoveAll(filepath.Join(dir, ent.Name()))
+		if !linfo.ModTime().Before(cutoff) {
+			continue
 		}
+		if ent.Type()&os.ModeSymlink != 0 || linfo.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(childPath)
+			continue
+		}
+		_ = os.RemoveAll(childPath)
 	}
 }
 
@@ -763,7 +803,7 @@ func (e *Executor) execShellExec(
 	}
 
 	if err := cmd.Start(); err != nil {
-		return failResult(req, "exec_start_failed", fmt.Sprintf("无法启动命令进程：%v", err))
+		return failResult(req, "exec_start_failed", sanitizeFSError("启动命令进程", err))
 	}
 	sess.procHandle = attachPlatformProcessHandle(cmd)
 
@@ -873,8 +913,8 @@ WaitLoop:
 		}
 	}
 
-	// Emit one final progress snapshot if output arrived after the last tick.
-	if ring.TotalWritten() > lastReportedBytes && ring.TotalWritten() > 0 {
+	// Emit one final progress snapshot if output arrived after the last tick and run was not canceled/timed out.
+	if stoppedReason == "" && ring.TotalWritten() > lastReportedBytes && ring.TotalWritten() > 0 {
 		emitProgress(true)
 	}
 

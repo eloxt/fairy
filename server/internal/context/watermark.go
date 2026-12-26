@@ -97,6 +97,11 @@ func FoldOldToolOutputsWithOptions(
 			refID = m[1]
 		} else if allowSpill && opts.SpillOverflow != nil {
 			refID = strings.TrimSpace(opts.SpillOverflow(tr.Name, tr.Content))
+			if refID == "" && !opts.Force {
+				// Spill failed during non-emergency folding: preserve original output rather than
+				// silently dropping content without a recoverable overflow ref_id.
+				return "", 0, false
+			}
 		}
 		refPart := ""
 		if refID != "" {

@@ -14,8 +14,11 @@ import (
 )
 
 const (
-	chartMaxXAxisLabelRunes = 10
-	chartMaxBottomTicks     = 12
+	chartMaxXAxisLabelRunes  = 10
+	chartMaxBottomTicks      = 12
+	chartTooltipMaxWidth     = 260
+	chartTooltipMaxTitleRunes = 28
+	chartTooltipMaxLabelRunes = 20
 )
 
 func isFiniteChartValue(v float64) bool {
@@ -342,9 +345,11 @@ func chartDataBounds(spec *protocol.UIChartSpec) (float64, float64) {
 }
 
 func renderChartTooltipCard(title string, rows []chartTooltipRow) {
+	displayTitle := truncateChartAxisLabel(title, chartTooltipMaxTitleRunes)
 	ui.Column().
 		Label("图表悬浮提示").
 		Style(
+			s.MaxWidth(chartTooltipMaxWidth),
 			s.Radius(10),
 			s.Background(elevatedSurfaceColor()),
 			s.BorderWidth(1),
@@ -354,24 +359,31 @@ func renderChartTooltipCard(title string, rows []chartTooltipRow) {
 			s.Gap(4),
 		).
 		Children(func() {
-			if title != "" {
-				ui.Text(title).Style(
+			if displayTitle != "" {
+				ui.Text(displayTitle).Style(
 					s.FontSize(11.5),
 					s.FontWeight(s.Semibold),
 					s.TextColor(s.Palette.Text),
+					s.SingleLine(true),
 				)
 			}
 			for _, row := range rows {
 				r := row
+				displayLabel := truncateChartAxisLabel(r.Label, chartTooltipMaxLabelRunes)
 				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Row().Style(s.MinWidth(0), s.Align(s.Center), s.Gap(6)).Children(func() {
 						ui.Box().Style(s.Size(7), s.Radius(999), s.Background(r.Color), s.NoShrink(true))
-						ui.Text(r.Label).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+						ui.Text(displayLabel).Style(
+							s.FontSize(11.5),
+							s.TextColor(s.Palette.TextMuted),
+							s.SingleLine(true),
+						)
 					})
 					ui.Text(r.Value).Style(
 						s.FontSize(11.5),
 						s.FontWeight(s.Semibold),
 						s.TextColor(s.Palette.Text),
+						s.NoShrink(true),
 						tnumAttr(),
 					)
 				})

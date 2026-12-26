@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
 
-var (
-	reTrailingComma = regexp.MustCompile(`,\s*([}\]])`)
-)
+const maxSchemaRepairDepth = 16
 
 // commonArgAliases maps commonly hallucinated LLM parameter names to canonical schema keys.
 var commonArgAliases = map[string][]string{
@@ -114,11 +112,32 @@ func ResolveToolName(rawName string, catalog *ToolCatalog) (string, bool) {
 		return rawName, false
 	}
 
-	// Case / separator-insensitive exact match against catalog IDs.
-	for id := range catalog.ByID {
-		if normalizeKeyToken(id) == norm {
-			return id, id != rawName
+	// Case / separator-insensitive exact match against catalog IDs in deterministic order.
+	// If multiple tools normalize to the same token, refuse ambiguous rewrite and return rawName.
+	var candidates []string
+	if len(catalog.All) > 0 {
+		for _, desc := range catalog.All {
+			if normalizeKeyToken(desc.ID) == norm {
+				candidates = append(candidates, desc.ID)
+			}
 		}
+	} else {
+		ids := make([]string, 0, len(catalog.ByID))
+		for id := range catalog.ByID {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			if normalizeKeyToken(id) == norm {
+				candidates = append(candidates, id)
+			}
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates[0], candidates[0] != rawName
+	}
+	if len(candidates) > 1 {
+		return rawName, false
 	}
 
 	// Common tool-name alias fallback (only when target actually exists in catalog).
@@ -204,10 +223,14 @@ func RepairToolCallArguments(raw json.RawMessage, schema map[string]any) (json.R
 }
 
 func repairObjectWithSchema(obj map[string]any, schema map[string]any) bool {
-	if obj == nil || schema == nil {
+	return repairObjectWithSchemaDepth(obj, schema, 0)
+}
+
+func repairObjectWithSchemaDepth(obj map[string]any, schema map[string]any, depth int) bool {
+	if obj == nil || schema == nil || depth >= maxSchemaRepairDepth {
 		return false
 	}
-	resolved := resolveObjectSchema(schema)
+	resolved := resolveObjectSchemaDepth(schema, depth)
 	props, _ := resolved["properties"].(map[string]any)
 	if len(props) == 0 {
 		return false
@@ -223,11 +246,11 @@ func repairObjectWithSchema(obj map[string]any, schema map[string]any) bool {
 		changed = true
 	}
 	// Pass 3: Safe type coercion (including double-encoded JSON, union types, and nested objects/arrays).
-	if coerceObjectValues(obj, props) {
+	if coerceObjectValuesDepth(obj, props, depth) {
 		changed = true
 	}
 	// Pass 3b: Case-insensitive enum repair.
-	if fixEnumCase(obj, props) {
+	if fixEnumCaseDepth(obj, props, depth) {
 		changed = true
 	}
 	// Pass 4: Schema default fill.
@@ -286,8 +309,8 @@ func repairMalformedJSON(s string) (string, bool) {
 		s = relaxed
 	}
 
-	// Strip trailing commas.
-	noTrailing := reTrailingComma.ReplaceAllString(s, "$1")
+	// Strip trailing commas outside quoted strings.
+	noTrailing := stripTrailingCommasJSON(s)
 	if json.Valid([]byte(noTrailing)) {
 		return noTrailing, true
 	}
@@ -297,7 +320,7 @@ func repairMalformedJSON(s string) (string, bool) {
 	if strings.Contains(s, "'") {
 		sq := convertSingleQuotedJSON(s)
 		sq = sanitizeRelaxedStringLiterals(sq)
-		sq = reTrailingComma.ReplaceAllString(sq, "$1")
+		sq = stripTrailingCommasJSON(sq)
 		if trimmed := normalizeObjectBraces(sq); trimmed != "" {
 			sq = trimmed
 		}
@@ -310,11 +333,50 @@ func repairMalformedJSON(s string) (string, bool) {
 	// Try closing unclosed strings / brackets / braces.
 	closed := autoCloseJSON(s)
 	closed = sanitizeRelaxedStringLiterals(closed)
-	closed = reTrailingComma.ReplaceAllString(closed, "$1")
+	closed = stripTrailingCommasJSON(closed)
 	if json.Valid([]byte(closed)) {
 		return closed, true
 	}
 	return "", false
+}
+
+// stripTrailingCommasJSON removes JSON trailing commas (`,` followed only by whitespace before
+// `}` or `]`) while leaving string literals (including `\"` and `\\` escapes) untouched.
+func stripTrailingCommasJSON(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			sb.WriteByte(c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			sb.WriteByte(c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') {
+				j++
+			}
+			if j < len(s) && (s[j] == '}' || s[j] == ']') {
+				continue
+			}
+		}
+		sb.WriteByte(c)
+	}
+	return sb.String()
 }
 
 // sanitizeRelaxedStringLiterals fixes illegal backslash escapes (such as regex \d, \s, \( or Windows C:\Users)
@@ -727,8 +789,12 @@ func normalizeKeyToken(k string) string {
 }
 
 func resolveObjectSchema(schema map[string]any) map[string]any {
-	if schema == nil {
-		return nil
+	return resolveObjectSchemaDepth(schema, 0)
+}
+
+func resolveObjectSchemaDepth(schema map[string]any, depth int) map[string]any {
+	if schema == nil || depth >= maxSchemaRepairDepth {
+		return schema
 	}
 	if _, hasProps := schema["properties"].(map[string]any); hasProps {
 		return schema
@@ -741,7 +807,7 @@ func resolveObjectSchema(schema map[string]any) map[string]any {
 			if !ok {
 				continue
 			}
-			res := resolveObjectSchema(bm)
+			res := resolveObjectSchemaDepth(bm, depth+1)
 			if bp, ok := res["properties"].(map[string]any); ok {
 				for k, v := range bp {
 					mergedProps[k] = v
@@ -769,7 +835,7 @@ func resolveObjectSchema(schema map[string]any) map[string]any {
 				if bt, _ := bm["type"].(string); strings.EqualFold(bt, "null") {
 					continue
 				}
-				res := resolveObjectSchema(bm)
+				res := resolveObjectSchemaDepth(bm, depth+1)
 				if _, hasProps := res["properties"].(map[string]any); hasProps {
 					return res
 				}
@@ -780,8 +846,12 @@ func resolveObjectSchema(schema map[string]any) map[string]any {
 }
 
 func resolvePropertySchema(propSchema map[string]any) (string, map[string]any) {
-	if propSchema == nil {
-		return "", nil
+	return resolvePropertySchemaDepth(propSchema, 0)
+}
+
+func resolvePropertySchemaDepth(propSchema map[string]any, depth int) (string, map[string]any) {
+	if propSchema == nil || depth >= maxSchemaRepairDepth {
+		return "", propSchema
 	}
 	switch tv := propSchema["type"].(type) {
 	case string:
@@ -822,7 +892,7 @@ func resolvePropertySchema(propSchema map[string]any) (string, map[string]any) {
 				if bt, _ := bm["type"].(string); strings.EqualFold(strings.TrimSpace(bt), "null") {
 					continue
 				}
-				if t, resolved := resolvePropertySchema(bm); t != "" {
+				if t, resolved := resolvePropertySchemaDepth(bm, depth+1); t != "" {
 					return t, resolved
 				}
 			}
@@ -832,6 +902,13 @@ func resolvePropertySchema(propSchema map[string]any) (string, map[string]any) {
 }
 
 func coerceObjectValues(obj map[string]any, props map[string]any) bool {
+	return coerceObjectValuesDepth(obj, props, 0)
+}
+
+func coerceObjectValuesDepth(obj map[string]any, props map[string]any, depth int) bool {
+	if depth >= maxSchemaRepairDepth {
+		return false
+	}
 	changed := false
 	for k, val := range obj {
 		rawProp, ok := props[k]
@@ -842,7 +919,7 @@ func coerceObjectValues(obj map[string]any, props map[string]any) bool {
 		if !ok {
 			continue
 		}
-		expectedType, resolvedProp := resolvePropertySchema(propSchema)
+		expectedType, resolvedProp := resolvePropertySchemaDepth(propSchema, depth+1)
 		switch expectedType {
 		case "boolean":
 			if s, ok := val.(string); ok {
@@ -908,11 +985,11 @@ func coerceObjectValues(obj map[string]any, props map[string]any) bool {
 			// Recurse into array element objects when items schema is defined.
 			if arr != nil && resolvedProp != nil {
 				if itemSchema, ok := resolvedProp["items"].(map[string]any); ok {
-					itemType, resolvedItem := resolvePropertySchema(itemSchema)
+					itemType, resolvedItem := resolvePropertySchemaDepth(itemSchema, depth+1)
 					for idx, elem := range arr {
 						if itemType == "object" {
 							if elemMap, ok := elem.(map[string]any); ok {
-								if repairObjectWithSchema(elemMap, resolvedItem) {
+								if repairObjectWithSchemaDepth(elemMap, resolvedItem, depth+1) {
 									changed = true
 								}
 							}
@@ -940,7 +1017,7 @@ func coerceObjectValues(obj map[string]any, props map[string]any) bool {
 				}
 			}
 			if m, ok := val.(map[string]any); ok && resolvedProp != nil {
-				if repairObjectWithSchema(m, resolvedProp) {
+				if repairObjectWithSchemaDepth(m, resolvedProp, depth+1) {
 					changed = true
 				}
 			}
@@ -950,6 +1027,13 @@ func coerceObjectValues(obj map[string]any, props map[string]any) bool {
 }
 
 func fixEnumCase(obj map[string]any, props map[string]any) bool {
+	return fixEnumCaseDepth(obj, props, 0)
+}
+
+func fixEnumCaseDepth(obj map[string]any, props map[string]any, depth int) bool {
+	if depth >= maxSchemaRepairDepth {
+		return false
+	}
 	changed := false
 	for k, val := range obj {
 		s, ok := val.(string)
@@ -964,7 +1048,7 @@ func fixEnumCase(obj map[string]any, props map[string]any) bool {
 		if !ok {
 			continue
 		}
-		_, resolved := resolvePropertySchema(propSchema)
+		_, resolved := resolvePropertySchemaDepth(propSchema, depth+1)
 		enumRaw := propSchema["enum"]
 		if enumRaw == nil && resolved != nil {
 			enumRaw = resolved["enum"]

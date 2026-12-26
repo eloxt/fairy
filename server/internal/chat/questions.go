@@ -656,6 +656,26 @@ func (s *Service) executeQuestionResumeRun(
 
 	resolvedInstanceID, clientOnline, clientPlatform, clientCaps := s.resolveClientPresence(runCtx, bot, clientInstanceID)
 
+	var (
+		resumedSeqs []int64
+		nextToolSeq int64
+	)
+	if len(cont.Pending.MessageSeqs) == len(cont.Pending.Messages) && cont.Pending.NextToolSeq > 0 {
+		resumedSeqs = append([]int64(nil), cont.Pending.MessageSeqs...)
+		nextToolSeq = cont.Pending.NextToolSeq
+		if nextToolSeq < cont.Pending.ToolOutputsClearedThrough {
+			nextToolSeq = cont.Pending.ToolOutputsClearedThrough
+		}
+		for i := len(cont.Pending.Messages); i < len(resumedMsgs); i++ {
+			if resumedMsgs[i].Role == llm.RoleTool && resumedMsgs[i].ToolResult != nil {
+				nextToolSeq++
+				resumedSeqs = append(resumedSeqs, nextToolSeq)
+			} else {
+				resumedSeqs = append(resumedSeqs, 0)
+			}
+		}
+	}
+
 	var deferredErrPayload *protocol.SSEErrorPayload
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
@@ -688,6 +708,8 @@ func (s *Service) executeQuestionResumeRun(
 		OverflowManager:         s.overflowMgr,
 		ContextHardBudgetTokens: chatctx.ComputeHardContextBudget(model.ContextWindow),
 		InitialToolWatermark:    cont.Pending.ToolOutputsClearedThrough,
+		MessageSeqs:             resumedSeqs,
+		NextToolSeq:             nextToolSeq,
 		FoldToolOutputs:         s.makeToolOutputFolder(bgCtx, bot.UserID, bot.ID),
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if segID != "" {

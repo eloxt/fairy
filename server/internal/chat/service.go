@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -1332,6 +1333,12 @@ func (s *Service) makeToolOutputFolder(ctx context.Context, userID, botID string
 			spillFn = func(toolName, content string) string {
 				rid, err := s.overflowMgr.StoreOverflow(ctx, userID, botID, toolName, content)
 				if err != nil {
+					slog.Warn("watermark overflow spill failed; skipping non-force fold",
+						"user_id", userID,
+						"bot_id", botID,
+						"tool", toolName,
+						"err", err,
+					)
 					return ""
 				}
 				return rid
