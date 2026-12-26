@@ -4689,6 +4689,21 @@ func (s *AppState) setRateLimitFailure(info RateLimitFailureInfo) {
 	})
 }
 
+// RateLimitFailureFor returns the thread-safe cached rate-limit metadata for a user message, if any.
+func (s *AppState) RateLimitFailureFor(userMsgID string) (RateLimitFailureInfo, bool) {
+	s.mu.RLock()
+	info, ok := s.cachedRateLimitFails[userMsgID]
+	s.mu.RUnlock()
+	if !ok {
+		return RateLimitFailureInfo{}, false
+	}
+	if info.RetryAfterAt != nil {
+		t := *info.RetryAfterAt
+		info.RetryAfterAt = &t
+	}
+	return info, true
+}
+
 // SetRateLimitFailureForTest records a rate-limit failure for a user message (useful for UI/integration tests).
 func (s *AppState) SetRateLimitFailureForTest(info RateLimitFailureInfo) {
 	s.setRetryable(info.UserMsgID, true)

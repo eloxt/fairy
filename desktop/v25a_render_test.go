@@ -560,14 +560,10 @@ func TestHeadlessV25AMemoryGovernanceAdminAndDualTheme(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPatch && r.URL.Path == "/v1/admin/settings":
 			sleepPatched.Store(true)
+			pol := model.DefaultMemorySleepPolicy()
+			pol.Enabled = false
 			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{
-				"memory_sleep": model.MemorySleepPolicyConfig{
-					Enabled:           false,
-					LocalHour:         3,
-					HotColdCutoffDays: 30,
-					MaxUsersPerTick:   20,
-					MaxMemoriesPerRun: 120,
-				},
+				"memory_sleep": pol,
 				"memory_sleep_status": model.MemorySleepOverviewDTO{
 					LastRunAt:  &now,
 					LastStatus: "idle",

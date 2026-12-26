@@ -1208,6 +1208,11 @@ func (c *Client) DeleteMemory(ctx context.Context, memoryID string) error {
 }
 
 func (c *Client) ListMemoryRevisions(ctx context.Context, scope protocol.MemoryScope, botID *string, limit int) ([]protocol.MemoryRevisionDTO, error) {
+	revs, _, err := c.ListMemoryRevisionsV25(ctx, scope, botID, limit)
+	return revs, err
+}
+
+func (c *Client) ListMemoryRevisionsV25(ctx context.Context, scope protocol.MemoryScope, botID *string, limit int) ([]protocol.MemoryRevisionDTO, map[string]MemoryRevisionV25Meta, error) {
 	q := url.Values{}
 	if scope != "" {
 		q.Set("scope", string(scope))
@@ -1222,9 +1227,51 @@ func (c *Client) ListMemoryRevisions(ctx context.Context, scope protocol.MemoryS
 	if enc := q.Encode(); enc != "" {
 		path += "?" + enc
 	}
+	var raw json.RawMessage
+	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &raw)
+	if err != nil {
+		return nil, nil, err
+	}
 	var out protocol.ListMemoryRevisionsResponse
+	if len(raw) > 0 {
+		if uErr := json.Unmarshal(raw, &out); uErr != nil {
+			return nil, nil, fmt.Errorf("decode memory revisions: %w", uErr)
+		}
+	}
+	meta := make(map[string]MemoryRevisionV25Meta, len(out.Revisions))
+	var rawWrap struct {
+		Revisions []json.RawMessage `json:"revisions"`
+	}
+	if len(raw) > 0 && json.Unmarshal(raw, &rawWrap) == nil {
+		for _, item := range rawWrap.Revisions {
+			var header struct {
+				ID string `json:"id"`
+			}
+			var m MemoryRevisionV25Meta
+			if json.Unmarshal(item, &header) == nil && header.ID != "" && json.Unmarshal(item, &m) == nil {
+				if m.BatchID != nil && strings.TrimSpace(*m.BatchID) != "" {
+					meta[header.ID] = m
+				}
+			}
+		}
+	}
+	return out.Revisions, meta, nil
+}
+
+func (c *Client) ListMemorySleepRuns(ctx context.Context, limit int) (ListMemorySleepRunsResponse, error) {
+	path := "/v1/memories/sleep/runs"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out ListMemorySleepRunsResponse
 	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &out)
-	return out.Revisions, err
+	return out, err
+}
+
+func (c *Client) TriggerMemorySleepRun(ctx context.Context) (MemorySleepRunDTO, error) {
+	var out MemorySleepRunDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/memories/sleep/run", nil, true, &out)
+	return out, err
 }
 
 func (c *Client) RevertMemoryRevision(ctx context.Context, revisionID string) (protocol.RevertMemoryRevisionResponse, error) {

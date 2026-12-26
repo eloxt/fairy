@@ -86,12 +86,11 @@ func FormatScheduleLastCheckLine(meta ScheduleV25Meta, tzName string, now time.T
 type ScheduledSendStatus string
 
 const (
-	ScheduledSendStatusPending   ScheduledSendStatus = "pending"
-	ScheduledSendStatusHolding   ScheduledSendStatus = "holding"
-	ScheduledSendStatusSending   ScheduledSendStatus = "sending"
-	ScheduledSendStatusSent      ScheduledSendStatus = "sent"
-	ScheduledSendStatusCancelled ScheduledSendStatus = "cancelled"
-	ScheduledSendStatusFailed    ScheduledSendStatus = "failed"
+	ScheduledSendStatusPending  ScheduledSendStatus = "pending"
+	ScheduledSendStatusHolding  ScheduledSendStatus = "holding"
+	ScheduledSendStatusSent     ScheduledSendStatus = "sent"
+	ScheduledSendStatusCanceled ScheduledSendStatus = "canceled"
+	ScheduledSendStatusFailed   ScheduledSendStatus = "failed"
 )
 
 // ScheduledSendDTO matches GET/PUT /v1/bots/{id}/scheduled-send and sync payloads.
@@ -117,7 +116,7 @@ func (s ScheduledSendDTO) IsActive() bool {
 		return false
 	}
 	switch s.Status {
-	case "", ScheduledSendStatusPending, ScheduledSendStatusHolding, ScheduledSendStatusSending:
+	case "", ScheduledSendStatusPending, ScheduledSendStatusHolding:
 		return true
 	default:
 		return false
@@ -271,13 +270,15 @@ func FormatArchivedReasonLabel(reason string) string {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "":
 		return ""
+	case "exact_dup":
+		return "已去重归档"
 	case "expired", "ttl_expired", "sleep_expired":
 		return "已过期归档"
+	case "similarity_merge", "llm_synthesis", "sleep_merge", "sleep_merged", "merged", "deduplicated":
+		return "已自动整合"
 	case "sleep_archive", "sleep_archived", "stale", "sleep_stale", "inactive":
 		return "夜间自动归档"
-	case "sleep_merge", "sleep_merged", "merged", "deduplicated":
-		return "已自动整合"
-	case "budget_evicted", "capacity", "overflow":
+	case "budget_evict", "budget_evicted", "capacity", "overflow":
 		return "容量自动移出"
 	default:
 		// Never surface raw ASCII snake_case internal codes.
@@ -299,23 +300,84 @@ func FormatArchivedReasonLabel(reason string) string {
 	}
 }
 
-// MemorySleepPolicyConfig mirrors docs/arch/v2.5.md §3.6 memory_sleep policy.
+// MemoryRevisionV25Meta captures V2.5-A batch_id metadata on MemoryRevisionDTO wire payloads.
+type MemoryRevisionV25Meta struct {
+	BatchID *string `json:"batch_id,omitempty"`
+}
+
+// MemorySleepPolicyConfig mirrors docs/arch/v2.5.md §3.1 & server/internal/store/v25a_types.go.
 type MemorySleepPolicyConfig struct {
-	Enabled           bool `json:"enabled"`
-	LocalHour         int  `json:"local_hour"`
-	HotColdCutoffDays int  `json:"hot_cold_cutoff_days"`
-	MaxUsersPerTick   int  `json:"max_users_per_tick"`
-	MaxMemoriesPerRun int  `json:"max_memories_per_run"`
+	Enabled                  bool    `json:"enabled"`
+	DailyTime                string  `json:"daily_time"`
+	TemporaryGraceDays       int     `json:"temporary_grace_days"`
+	SimilarityMergeThreshold float64 `json:"similarity_merge_threshold"`
+	LLMMergeLow              float64 `json:"llm_merge_low"`
+	LLMBatchSize             int     `json:"llm_batch_size"`
+	MaxClusterSize           int     `json:"max_cluster_size"`
+	MaxLLMCallsPerUserRun    int     `json:"max_llm_calls_per_user_run"`
+	MaxUsersPerTick          int     `json:"max_users_per_tick"`
+	ConsecutiveFailBackoff   int     `json:"consecutive_fail_backoff"`
 }
 
 func DefaultMemorySleepPolicy() MemorySleepPolicyConfig {
 	return MemorySleepPolicyConfig{
-		Enabled:           true,
-		LocalHour:         3,
-		HotColdCutoffDays: 30,
-		MaxUsersPerTick:   20,
-		MaxMemoriesPerRun: 120,
+		Enabled:                  true,
+		DailyTime:                "03:00",
+		TemporaryGraceDays:       7,
+		SimilarityMergeThreshold: 0.95,
+		LLMMergeLow:              0.75,
+		LLMBatchSize:             20,
+		MaxClusterSize:           50,
+		MaxLLMCallsPerUserRun:    10,
+		MaxUsersPerTick:          20,
+		ConsecutiveFailBackoff:   3,
 	}
+}
+
+type MemorySleepRunTrigger string
+
+const (
+	MemorySleepTriggerScheduled MemorySleepRunTrigger = "scheduled"
+	MemorySleepTriggerManual    MemorySleepRunTrigger = "manual"
+)
+
+type MemorySleepRunStatus string
+
+const (
+	MemorySleepStatusRunning   MemorySleepRunStatus = "running"
+	MemorySleepStatusCompleted MemorySleepRunStatus = "completed"
+	MemorySleepStatusFailed    MemorySleepRunStatus = "failed"
+	MemorySleepStatusCancelled MemorySleepRunStatus = "cancelled"
+)
+
+// MemorySleepRunDTO matches GET /v1/memories/sleep/runs and POST /v1/memories/sleep/run.
+type MemorySleepRunDTO struct {
+	ID                 string                `json:"id"`
+	UserID             string                `json:"user_id"`
+	RunDate            string                `json:"run_date"`
+	Timezone           string                `json:"timezone"`
+	Trigger            MemorySleepRunTrigger `json:"trigger"`
+	Status             MemorySleepRunStatus  `json:"status"`
+	ExaminedCount      int                   `json:"examined_count"`
+	ArchivedExact      int                   `json:"archived_exact"`
+	ArchivedExpired    int                   `json:"archived_expired"`
+	ArchivedSimilarity int                   `json:"archived_similarity"`
+	ArchivedLLM        int                   `json:"archived_llm"`
+	SynthesizedCount   int                   `json:"synthesized_count"`
+	LLMCalls           int                   `json:"llm_calls"`
+	InputTokens        int                   `json:"input_tokens"`
+	OutputTokens       int                   `json:"output_tokens"`
+	CostUSDMicros      int64                 `json:"cost_usd_micros"`
+	ErrorMessage       string                `json:"error_message,omitempty"`
+	StartedAt          time.Time             `json:"started_at"`
+	HeartbeatAt        time.Time             `json:"heartbeat_at"`
+	FinishedAt         *time.Time            `json:"finished_at,omitempty"`
+	CreatedAt          time.Time             `json:"created_at"`
+}
+
+// ListMemorySleepRunsResponse matches GET /v1/memories/sleep/runs {"data": {"runs": [...]}}.
+type ListMemorySleepRunsResponse struct {
+	Runs []MemorySleepRunDTO `json:"runs"`
 }
 
 // MemorySleepOverviewDTO mirrors docs/arch/v2.5.md §3.6 memory_sleep_status overview.

@@ -616,14 +616,9 @@ func TestV25AMemoryGovernanceMetaRestoreAndAdminSleepPolicy(t *testing.T) {
 				UpdatedAt: now,
 			}))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/settings":
+			pol := DefaultMemorySleepPolicy()
 			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{
-				"memory_sleep": MemorySleepPolicyConfig{
-					Enabled:           true,
-					LocalHour:         3,
-					HotColdCutoffDays: 30,
-					MaxUsersPerTick:   20,
-					MaxMemoriesPerRun: 120,
-				},
+				"memory_sleep": pol,
 				"memory_sleep_status": MemorySleepOverviewDTO{
 					LastRunAt:         &now,
 					LastStatus:        "healthy",
@@ -637,14 +632,10 @@ func TestV25AMemoryGovernanceMetaRestoreAndAdminSleepPolicy(t *testing.T) {
 			mu.Lock()
 			patchBody = body
 			mu.Unlock()
+			pol := DefaultMemorySleepPolicy()
+			pol.Enabled = false
 			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{
-				"memory_sleep": MemorySleepPolicyConfig{
-					Enabled:           false,
-					LocalHour:         3,
-					HotColdCutoffDays: 30,
-					MaxUsersPerTick:   20,
-					MaxMemoriesPerRun: 120,
-				},
+				"memory_sleep": pol,
 				"memory_sleep_status": MemorySleepOverviewDTO{
 					LastRunAt:  &now,
 					LastStatus: "idle",
@@ -675,15 +666,20 @@ func TestV25AMemoryGovernanceMetaRestoreAndAdminSleepPolicy(t *testing.T) {
 		t.Fatalf("expected archived_reason=sleep_archive, got %+v", metaMap)
 	}
 
-	// FormatArchivedReasonLabel de-technifies all codes and hides raw snake_case
-	if got := FormatArchivedReasonLabel("sleep_archive"); got != "夜间自动归档" {
-		t.Fatalf("unexpected sleep_archive label: %q", got)
-	}
-	if got := FormatArchivedReasonLabel("sleep_merge"); got != "已自动整合" {
-		t.Fatalf("unexpected sleep_merge label: %q", got)
-	}
-	if got := FormatArchivedReasonLabel("unknown_internal_code"); got != "已自动整理" {
-		t.Fatalf("expected raw snake_case hidden, got %q", got)
+	// FormatArchivedReasonLabel de-technifies all 5 server codes and hides raw snake_case
+	for code, want := range map[string]string{
+		"exact_dup":             "已去重归档",
+		"expired":               "已过期归档",
+		"similarity_merge":      "已自动整合",
+		"llm_synthesis":         "已自动整合",
+		"budget_evict":          "容量自动移出",
+		"sleep_archive":         "夜间自动归档",
+		"sleep_merge":           "已自动整合",
+		"unknown_internal_code": "已自动整理",
+	} {
+		if got := FormatArchivedReasonLabel(code); got != want {
+			t.Fatalf("FormatArchivedReasonLabel(%q) = %q, want %q", code, got, want)
+		}
 	}
 
 	// Offline RestoreMemory fails cleanly
