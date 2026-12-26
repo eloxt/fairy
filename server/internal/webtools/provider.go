@@ -99,14 +99,21 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 	switch call.Name {
 	case "web_search":
 		var args struct {
-			Query   string `json:"query"`
-			Count   int    `json:"count"`
-			Recency string `json:"recency"`
+			Query          string   `json:"query"`
+			Count          int      `json:"count"`
+			Recency        string   `json:"recency"`
+			AllowedDomains []string `json:"allowed_domains"`
+			BlockedDomains []string `json:"blocked_domains"`
 		}
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
 			return agent.ToolExecutionResult{Content: "invalid arguments: " + err.Error(), IsError: true}, err
 		}
-		out, err := p.svc.SearchWithRecency(ctx, args.Query, args.Count, args.Recency)
+		out, err := p.svc.SearchWithOptions(ctx, args.Query, SearchOptions{
+			Count:          args.Count,
+			Recency:        args.Recency,
+			AllowedDomains: args.AllowedDomains,
+			BlockedDomains: args.BlockedDomains,
+		})
 		if err != nil {
 			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
 		}
@@ -170,6 +177,16 @@ func webSearchDef() llm.ToolDefinition {
 					"type":        "string",
 					"description": "Optional recency filter: day, week, month, or year.",
 					"enum":        []string{"day", "week", "month", "year"},
+				},
+				"allowed_domains": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional allowlist of domains to restrict search results to (e.g. [\"go.dev\", \"github.com\"]).",
+				},
+				"blocked_domains": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional blocklist of domains to exclude from search results.",
 				},
 			},
 			"required": []string{"query"},

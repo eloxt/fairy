@@ -1282,6 +1282,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			Metadata:           meta,
 		},
 		SystemPrefix:            asmOut.SystemPrefix,
+		SystemDynamic:           asmOut.SystemDynamic,
 		Messages:                asmOut.Messages,
 		MaxSteps:                agent.DefaultMaxSteps,
 		RecallMeta:              asmOut.RecallMeta,
@@ -1289,7 +1290,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		OverflowManager:         s.overflowMgr,
 		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
 		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
-		FoldToolOutputs:         s.makeToolOutputFolder(),
+		FoldToolOutputs:         s.makeToolOutputFolder(bgCtx, bot.UserID, bot.ID),
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
 			if asmOut.SegmentID != "" && clearedThrough > 0 {
 				wt := clearedThrough
@@ -1324,9 +1325,21 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, protocol.ToolApprovalSourceChat, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
 }
 
-func (s *Service) makeToolOutputFolder() func([]llm.ChatMessage, int, int64, []int64) ([]llm.ChatMessage, int, int64) {
+func (s *Service) makeToolOutputFolder(ctx context.Context, userID, botID string) func([]llm.ChatMessage, int, int64, []int64) ([]llm.ChatMessage, int, int64) {
 	return func(messages []llm.ChatMessage, hardBudgetTokens int, currentWatermark int64, messageSeqs []int64) ([]llm.ChatMessage, int, int64) {
-		res := chatctx.FoldOldToolOutputs(messages, hardBudgetTokens, currentWatermark, messageSeqs)
+		var spillFn func(toolName, content string) string
+		if s.overflowMgr != nil && userID != "" {
+			spillFn = func(toolName, content string) string {
+				rid, err := s.overflowMgr.StoreOverflow(ctx, userID, botID, toolName, content)
+				if err != nil {
+					return ""
+				}
+				return rid
+			}
+		}
+		res := chatctx.FoldOldToolOutputsWithOptions(messages, hardBudgetTokens, currentWatermark, messageSeqs, chatctx.WatermarkFoldOptions{
+			SpillOverflow: spillFn,
+		})
 		return res.Messages, res.FoldedCount, res.NewWatermarkID
 	}
 }

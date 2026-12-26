@@ -1,6 +1,7 @@
 package clienttools
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -22,7 +23,7 @@ import (
 const (
 	ClientToolSourceKey     = "client:local"
 	ClientToolServiceLabel  = "本机工具"
-	MaxClientImageBytes     = 3 << 20 // 3 MiB decoded image safety cap
+	MaxClientImageBytes     = 512 << 10 // 512 KiB decoded image safety cap (PM-219)
 	MaxClipboardWriteRunes  = 200000
 	MaxOpenTargetRunes      = 2048
 	ScreenCaptureTimeout    = 30 * time.Second
@@ -692,8 +693,13 @@ func (p *ClientToolProvider) execScreenCapture(ctx context.Context, execCtx agen
 	var args struct {
 		Region string `json:"region"`
 	}
-	if len(call.Arguments) > 0 {
-		_ = json.Unmarshal(call.Arguments, &args)
+	if len(bytes.TrimSpace(call.Arguments)) > 0 {
+		if err := json.Unmarshal(call.Arguments, &args); err != nil {
+			return agent.ToolExecutionResult{
+				Content: fmt.Sprintf("screen_capture 参数 JSON 无效：%v。可选参数：region（\"full\" 或 \"window\"）。", err),
+				IsError: true,
+			}, nil
+		}
 	}
 	region := strings.ToLower(strings.TrimSpace(args.Region))
 	if region == "" {
@@ -1063,7 +1069,7 @@ func decodeClientImage(b64, mediaType string) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("empty decoded image")
 	}
 	if len(decoded) > MaxClientImageBytes {
-		return nil, "", fmt.Errorf("image exceeds %d bytes limit", MaxClientImageBytes)
+		return nil, "", fmt.Errorf("image size %d bytes exceeds %d bytes (512 KiB) limit; please compress or capture a smaller region", len(decoded), MaxClientImageBytes)
 	}
 	mt := strings.ToLower(strings.TrimSpace(mediaType))
 	switch mt {

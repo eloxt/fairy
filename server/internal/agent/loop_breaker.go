@@ -120,8 +120,7 @@ func normalizeResultSnippet(s string) string {
 			}
 		}
 	}
-	if len(s) > 1024 {
-		s = s[:1024]
-	}
+	// Hash full whitespace-normalized result (no 1 KiB head truncation) so tail changes in
+	// long outputs (e.g. shell_output polling) are never falsely treated as identical loops.
 	return strings.Join(strings.Fields(s), " ")
 }

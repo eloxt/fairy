@@ -541,9 +541,13 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 	attMap, _ := w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
 
 	var transcript strings.Builder
+	var latestTodos []protocol.TodoItemDTO
 	for _, m := range msgs {
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
+		}
+		if len(m.TodoItems) > 0 {
+			latestTodos = m.TodoItems
 		}
 		lineContent := strings.TrimSpace(m.Content)
 		if atts := attMap[m.ID]; len(atts) > 0 {
@@ -577,11 +581,19 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 
 	identifiers := ExtractIdentifiers(transcript.String())
 	userPrompt := transcript.String()
+	if todoBlock := FormatActiveTodosBlock(latestTodos); todoBlock != "" {
+		userPrompt = userPrompt + "\n" + todoBlock
+	}
 	if idBlock := FormatIdentifiersBlock(identifiers); idBlock != "" {
 		userPrompt = userPrompt + "\n" + idBlock
 	}
 
 	sysPrompt := `Summarize this closed conversation segment concisely (<= 250 tokens) for future context recall.
+Organize the summary using this compact structure when applicable:
+- 当前诉求 / Goal
+- 已完成 / Completed
+- 未完成与下一步 / Pending & Next Steps (must retain all unfinished items from <active_todos>)
+- 关键事实 / Key Facts & Decisions
 Preserve all exact opaque identifiers from <identifiers> (URLs, file paths, UUIDs, issue/PR IDs, overflow ref_ids, commit hashes) verbatim when relevant.
 Return strict JSON: {"summary":"concise summary","key_entities":["entity1","entity2"]}.`
 
@@ -596,6 +608,7 @@ Return strict JSON: {"summary":"concise summary","key_entities":["entity1","enti
 	if summary == "" {
 		summary = strings.TrimSpace(rawText)
 	}
+	summary = EnsureActiveTodosInSummary(summary, latestTodos)
 	summary = EnsureIdentifiersInSummary(summary, identifiers)
 	if len(identifiers) > 0 {
 		seenEnt := make(map[string]struct{}, len(entities)+len(identifiers))

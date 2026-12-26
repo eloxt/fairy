@@ -261,7 +261,14 @@ func TestSafeToolName_AndOutputTruncation(t *testing.T) {
 		t.Fatalf("invalid SafeToolName: %q", name1)
 	}
 
-	big := strings.Repeat("你好world", 4000)
+	// 44 KB output passes through MCP transport untouched so outer agent 30/70 + OverflowStore preserves it.
+	medium := strings.Repeat("你好world", 4000)
+	if got := TruncateToolOutput(medium); got != medium {
+		t.Fatalf("expected 44KB output to pass through untouched (limit=%d bytes)", MaxToolOutputBytes)
+	}
+
+	// > 512 KiB transport cap truncates cleanly on UTF-8 rune boundary with notice.
+	big := strings.Repeat("你好world", 60000)
 	trunc := TruncateToolOutput(big)
 	if len(trunc) > MaxToolOutputBytes {
 		t.Fatalf("truncated output exceeded limit: %d > %d", len(trunc), MaxToolOutputBytes)

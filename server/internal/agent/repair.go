@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -11,32 +12,154 @@ import (
 
 var (
 	reTrailingComma = regexp.MustCompile(`,\s*([}\]])`)
-	reSingleQuoted  = regexp.MustCompile(`'([^'\\]*(?:\\.[^'\\]*)*)'`)
 )
 
 // commonArgAliases maps commonly hallucinated LLM parameter names to canonical schema keys.
 var commonArgAliases = map[string][]string{
-	"query":       {"q", "search_query", "keyword", "keywords", "search", "term"},
-	"url":         {"uri", "link", "href", "webpage", "page_url"},
-	"path":        {"file_path", "filepath", "file", "filename", "target_path"},
-	"content":     {"text", "body", "data", "value", "message"},
-	"command":     {"cmd", "shell_command", "script"},
-	"cwd":         {"dir", "directory", "workdir", "working_dir", "working_directory"},
-	"old_text":    {"old_string", "search", "find", "before"},
-	"new_text":    {"new_string", "replace", "replacement", "after"},
-	"limit":       {"count", "max_results", "top_k", "size", "num"},
-	"offset":      {"start", "skip", "from"},
-	"ref_id":      {"ref", "overflow_id", "blob_id", "id"},
-	"schedule_id": {"id", "reminder_id"},
-	"approval_id": {"id", "card_id"},
-	"scope":       {"memory_scope", "target_scope"},
+	"query":           {"q", "search_query", "keyword", "keywords", "search", "term", "pattern", "regex"},
+	"pattern":         {"glob", "glob_pattern", "file_pattern"},
+	"url":             {"uri", "link", "href", "webpage", "page_url"},
+	"path":            {"file_path", "filepath", "file", "filename", "target_path"},
+	"content":         {"text", "body", "data", "value", "message"},
+	"title":           {"content", "task", "text", "label", "name"},
+	"items":           {"todos", "tasks", "todo_items"},
+	"command":         {"cmd", "shell_command", "script"},
+	"cwd":             {"dir", "directory", "workdir", "working_dir", "working_directory"},
+	"old_text":        {"old_string", "search", "find", "before"},
+	"new_text":        {"new_string", "replace", "replacement", "after"},
+	"limit":           {"count", "max_results", "top_k", "size", "num"},
+	"offset":          {"start", "skip", "from"},
+	"ref_id":          {"ref", "overflow_id", "blob_id", "id"},
+	"schedule_id":     {"id", "reminder_id"},
+	"approval_id":     {"id", "card_id"},
+	"scope":           {"memory_scope", "target_scope"},
+	"timeout_seconds": {"timeout", "timeout_ms", "timeout_sec"},
+	"background":      {"run_in_background", "async", "bg"},
 }
 
-// RepairToolCallArguments applies 4 deterministic repair passes to raw tool-call JSON arguments:
-//  1. Malformed JSON cleanup (code fences, trailing commas, single quotes, unclosed braces/brackets).
-//  2. Schema-guarded parameter alias normalization (camelCase/snake_case + common aliases).
-//  3. Safe type coercion (double-encoded JSON objects/arrays, string->bool, string->int/number, num->string).
-//  4. Schema default injection for missing properties defining "default".
+var toolNamespacePrefixes = []string{
+	"default_api:",
+	"functions.",
+	"tools.",
+	"tool_code.",
+	"call:",
+	"mcp:",
+}
+
+var commonToolNameAliases = map[string]string{
+	"searchweb":       "web_search",
+	"websearch":       "web_search",
+	"fetchurl":        "web_fetch",
+	"readurl":         "web_fetch",
+	"getwebpage":      "web_fetch",
+	"fetchwebpage":    "web_fetch",
+	"readfile":        "file_read",
+	"catfile":         "file_read",
+	"viewfile":        "file_read",
+	"writefile":       "file_write",
+	"createfile":      "file_write",
+	"savefile":        "file_write",
+	"editfile":        "file_edit",
+	"patchfile":       "file_edit",
+	"modifyfile":      "file_edit",
+	"replaceinfile":   "file_edit",
+	"bash":            "shell_exec",
+	"runcommand":      "shell_exec",
+	"execcommand":     "shell_exec",
+	"executecommand":  "shell_exec",
+	"shell":           "shell_exec",
+	"terminal":        "shell_exec",
+	"grep":            "file_grep",
+	"grepsearch":      "file_grep",
+	"searchfiles":     "file_grep",
+	"ripgrep":         "file_grep",
+	"glob":            "file_glob",
+	"findfiles":       "file_glob",
+	"listfiles":       "file_glob",
+	"screenshot":      "screen_capture",
+	"capturescreen":   "screen_capture",
+	"takescreenshot":  "screen_capture",
+	"readclipboard":   "clipboard_read",
+	"getclipboard":    "clipboard_read",
+	"writeclipboard":  "clipboard_write",
+	"setclipboard":    "clipboard_write",
+	"copytoclipboard": "clipboard_write",
+	"todo":            "todo_write",
+	"updatetodos":     "todo_write",
+	"writetodos":      "todo_write",
+	"askuser":         "ask_user_question",
+	"askquestion":     "ask_user_question",
+}
+
+// ResolveToolName normalizes provider-prefixed, cased, or aliased tool names against catalog.
+// Returns (resolvedName, changed).
+func ResolveToolName(rawName string, catalog *ToolCatalog) (string, bool) {
+	trimmed := strings.TrimSpace(rawName)
+	if trimmed == "" || catalog == nil || len(catalog.ByID) == 0 {
+		return rawName, false
+	}
+	if _, ok := catalog.ByID[trimmed]; ok {
+		return trimmed, trimmed != rawName
+	}
+
+	stripped := stripToolNamespace(trimmed)
+	if stripped != "" {
+		if _, ok := catalog.ByID[stripped]; ok {
+			return stripped, stripped != rawName
+		}
+	}
+
+	norm := normalizeKeyToken(stripped)
+	if norm == "" {
+		return rawName, false
+	}
+
+	// Case / separator-insensitive exact match against catalog IDs.
+	for id := range catalog.ByID {
+		if normalizeKeyToken(id) == norm {
+			return id, id != rawName
+		}
+	}
+
+	// Common tool-name alias fallback (only when target actually exists in catalog).
+	if target, ok := commonToolNameAliases[norm]; ok {
+		if _, exists := catalog.ByID[target]; exists {
+			return target, target != rawName
+		}
+	}
+
+	return rawName, false
+}
+
+func stripToolNamespace(name string) string {
+	cur := strings.TrimSpace(name)
+	for {
+		lower := strings.ToLower(cur)
+		matched := false
+		for _, prefix := range toolNamespacePrefixes {
+			if strings.HasPrefix(lower, prefix) {
+				cur = strings.TrimSpace(cur[len(prefix):])
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			break
+		}
+	}
+	return cur
+}
+
+// RepairToolCallArguments applies deterministic repair passes to raw tool-call JSON arguments:
+//  1. Malformed JSON cleanup (code fences, relaxed string escapes & raw control chars, trailing commas,
+//     extra trailing braces, state-machine single quotes preserving apostrophes, unclosed braces/brackets).
+//  2. Recursive schema-driven object repair:
+//     - Strip null optional non-nullable fields
+//     - Schema-guarded parameter alias & case normalization (including timeout_ms -> timeout_seconds)
+//     - Safe type coercion (union/anyOf/oneOf/allOf, double-encoded JSON, scalar->array, string<->bool/number)
+//     - Case-insensitive enum value repair
+//     - Nested object & array.items recursive repair
+//     - Schema default injection for missing properties defining "default"
 func RepairToolCallArguments(raw json.RawMessage, schema map[string]any) (json.RawMessage, bool, error) {
 	orig := bytes.TrimSpace(raw)
 	if len(orig) == 0 {
@@ -64,18 +187,8 @@ func RepairToolCallArguments(raw json.RawMessage, schema map[string]any) (json.R
 		changed = true
 	}
 
-	props, _ := schema["properties"].(map[string]any)
-	if len(props) > 0 {
-		// Pass 2: Schema-guarded alias & case normalization.
-		if normalizeObjectKeys(obj, props) {
-			changed = true
-		}
-		// Pass 3: Safe type coercion (including double-encoded JSON).
-		if coerceObjectValues(obj, props) {
-			changed = true
-		}
-		// Pass 4: Schema default fill.
-		if applySchemaDefaults(obj, props) {
+	if schema != nil {
+		if repairObjectWithSchema(obj, schema) {
 			changed = true
 		}
 	}
@@ -88,6 +201,40 @@ func RepairToolCallArguments(raw json.RawMessage, schema map[string]any) (json.R
 		return orig, false, err
 	}
 	return reEncoded, true, nil
+}
+
+func repairObjectWithSchema(obj map[string]any, schema map[string]any) bool {
+	if obj == nil || schema == nil {
+		return false
+	}
+	resolved := resolveObjectSchema(schema)
+	props, _ := resolved["properties"].(map[string]any)
+	if len(props) == 0 {
+		return false
+	}
+
+	changed := false
+	// Pass 2a: Alias & case normalization first so aliased keys also participate in null-stripping/coercion/enum repair.
+	if normalizeObjectKeys(obj, props) {
+		changed = true
+	}
+	// Pass 2b: Strip null values on optional non-nullable fields.
+	if stripNullOptionalFields(obj, resolved, props) {
+		changed = true
+	}
+	// Pass 3: Safe type coercion (including double-encoded JSON, union types, and nested objects/arrays).
+	if coerceObjectValues(obj, props) {
+		changed = true
+	}
+	// Pass 3b: Case-insensitive enum repair.
+	if fixEnumCase(obj, props) {
+		changed = true
+	}
+	// Pass 4: Schema default fill.
+	if applySchemaDefaults(obj, props) {
+		changed = true
+	}
+	return changed
 }
 
 func repairMalformedJSON(s string) (string, bool) {
@@ -103,40 +250,57 @@ func repairMalformedJSON(s string) (string, bool) {
 		s = strings.TrimSpace(s)
 	}
 
-	// Extract outermost {...} if surrounded by chatter.
-	if start := strings.IndexByte(s, '{'); start >= 0 {
-		s = s[start:]
-		if end := strings.LastIndexByte(s, '}'); end > 0 {
-			candidate := s[:end+1]
-			if json.Valid([]byte(candidate)) {
-				return candidate, true
+	// Handle double-encoded top-level JSON string: "{\"a\":1}"
+	if strings.HasPrefix(s, `"`) {
+		var unquoted string
+		if err := json.Unmarshal([]byte(s), &unquoted); err == nil {
+			unquoted = strings.TrimSpace(unquoted)
+			if strings.HasPrefix(unquoted, "{") && json.Valid([]byte(unquoted)) {
+				return unquoted, true
+			}
+			if strings.HasPrefix(unquoted, "{") {
+				s = unquoted
 			}
 		}
 	}
 
-	// Handle double-encoded top-level JSON string: "{\"a\":1}"
-	var unquoted string
-	if err := json.Unmarshal([]byte(s), &unquoted); err == nil {
-		unquoted = strings.TrimSpace(unquoted)
-		if strings.HasPrefix(unquoted, "{") && json.Valid([]byte(unquoted)) {
-			return unquoted, true
+	// Extract from first '{' if surrounded by chatter.
+	if start := strings.IndexByte(s, '{'); start > 0 {
+		s = s[start:]
+	}
+
+	// Try normalizing extra trailing braces (e.g. {"q":"a"}}) and validating early.
+	if trimmed := normalizeObjectBraces(s); trimmed != "" {
+		if json.Valid([]byte(trimmed)) {
+			return trimmed, true
 		}
+		s = trimmed
+	}
+
+	// Fix invalid escapes (\d, \s, C:\Users) and raw control chars (\n, \r, \t) inside double-quoted strings.
+	relaxed := sanitizeRelaxedStringLiterals(s)
+	if relaxed != s {
+		if json.Valid([]byte(relaxed)) {
+			return relaxed, true
+		}
+		s = relaxed
 	}
 
 	// Strip trailing commas.
-	s = reTrailingComma.ReplaceAllString(s, "$1")
-	if json.Valid([]byte(s)) {
-		return s, true
+	noTrailing := reTrailingComma.ReplaceAllString(s, "$1")
+	if json.Valid([]byte(noTrailing)) {
+		return noTrailing, true
 	}
+	s = noTrailing
 
-	// Try converting single-quoted strings to double-quoted if still invalid.
+	// State-machine single-quote conversion (preserves apostrophes inside double-quoted strings like "don't").
 	if strings.Contains(s, "'") {
-		sq := reSingleQuoted.ReplaceAllStringFunc(s, func(match string) string {
-			inner := match[1 : len(match)-1]
-			inner = strings.ReplaceAll(inner, `"`, `\"`)
-			return `"` + inner + `"`
-		})
+		sq := convertSingleQuotedJSON(s)
+		sq = sanitizeRelaxedStringLiterals(sq)
 		sq = reTrailingComma.ReplaceAllString(sq, "$1")
+		if trimmed := normalizeObjectBraces(sq); trimmed != "" {
+			sq = trimmed
+		}
 		if json.Valid([]byte(sq)) {
 			return sq, true
 		}
@@ -145,11 +309,210 @@ func repairMalformedJSON(s string) (string, bool) {
 
 	// Try closing unclosed strings / brackets / braces.
 	closed := autoCloseJSON(s)
+	closed = sanitizeRelaxedStringLiterals(closed)
 	closed = reTrailingComma.ReplaceAllString(closed, "$1")
 	if json.Valid([]byte(closed)) {
 		return closed, true
 	}
 	return "", false
+}
+
+// sanitizeRelaxedStringLiterals fixes illegal backslash escapes (such as regex \d, \s, \( or Windows C:\Users)
+// and raw unescaped control characters (\n, \r, \t) inside JSON double-quoted string literals.
+func sanitizeRelaxedStringLiterals(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s) + 16)
+	inStr := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !inStr {
+			if c == '"' {
+				inStr = true
+			}
+			sb.WriteByte(c)
+			continue
+		}
+		// Inside double-quoted string literal:
+		if c == '"' {
+			inStr = false
+			sb.WriteByte(c)
+			continue
+		}
+		if c == '\\' {
+			if i+1 >= len(s) {
+				sb.WriteString(`\\`)
+				continue
+			}
+			next := s[i+1]
+			switch next {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				sb.WriteByte('\\')
+				sb.WriteByte(next)
+				i++
+			case 'u':
+				if i+5 < len(s) && isHexByte(s[i+2]) && isHexByte(s[i+3]) && isHexByte(s[i+4]) && isHexByte(s[i+5]) {
+					sb.WriteString(s[i : i+6])
+					i += 5
+				} else {
+					sb.WriteString(`\\u`)
+					i++
+				}
+			default:
+				// Illegal escape like \d, \s, \., C:\Users -> double the backslash.
+				sb.WriteString(`\\`)
+			}
+			continue
+		}
+		switch c {
+		case '\n':
+			sb.WriteString(`\n`)
+		case '\r':
+			sb.WriteString(`\r`)
+		case '\t':
+			sb.WriteString(`\t`)
+		default:
+			if c < 0x20 {
+				sb.WriteString(fmt.Sprintf(`\u%04x`, c))
+			} else {
+				sb.WriteByte(c)
+			}
+		}
+	}
+	return sb.String()
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// normalizeObjectBraces walks the JSON object tracking brace depth outside strings and strips
+// excess trailing closing braces/chatter after the root object closes (e.g. {"q":"a"}} -> {"q":"a"}).
+func normalizeObjectBraces(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "{") {
+		return trimmed
+	}
+	depth := 0
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return trimmed[:i+1]
+			}
+		}
+	}
+	return trimmed
+}
+
+// convertSingleQuotedJSON converts single-quoted keys/strings to double-quoted JSON strings
+// while leaving apostrophes inside already double-quoted strings (e.g. "don't") untouched.
+func convertSingleQuotedJSON(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s) + 8)
+	inDouble := false
+	inSingle := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inDouble {
+			sb.WriteByte(c)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if escaped {
+				escaped = false
+				if c == '\'' {
+					sb.WriteByte('\'')
+				} else {
+					sb.WriteByte('\\')
+					sb.WriteByte(c)
+				}
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '\'' {
+				inSingle = false
+				sb.WriteByte('"')
+				continue
+			}
+			if c == '"' {
+				sb.WriteString(`\"`)
+				continue
+			}
+			sb.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+			sb.WriteByte('"')
+		case '\'':
+			inSingle = true
+			sb.WriteByte('"')
+		default:
+			sb.WriteByte(c)
+		}
+	}
+	if inSingle {
+		if escaped {
+			sb.WriteByte('\\')
+		}
+		sb.WriteByte('"')
+	}
+	return sb.String()
 }
 
 func autoCloseJSON(s string) string {
@@ -213,7 +576,12 @@ func normalizeObjectKeys(obj map[string]any, props map[string]any) bool {
 			continue
 		}
 		for _, al := range aliases {
-			aliasToProp[normalizeKeyToken(al)] = canon
+			nal := normalizeKeyToken(al)
+			if _, existsAsDirect := normToProp[nal]; !existsAsDirect {
+				if _, already := aliasToProp[nal]; !already {
+					aliasToProp[nal] = canon
+				}
+			}
 		}
 	}
 
@@ -235,13 +603,117 @@ func normalizeObjectKeys(obj map[string]any, props map[string]any) bool {
 		}
 		if target != "" {
 			if _, exists := obj[target]; !exists {
-				obj[target] = obj[k]
+				val := obj[k]
+				// Conservative unit conversion ONLY for explicit millisecond key timeout_ms -> timeout_seconds.
+				if nk == "timeoutms" && target == "timeout_seconds" {
+					if ms, ok := asFloat64(val); ok && ms > 0 {
+						secs := int64(math.Ceil(ms / 1000.0))
+						if secs < 1 {
+							secs = 1
+						}
+						val = secs
+					}
+				}
+				obj[target] = val
 				delete(obj, k)
 				changed = true
 			}
 		}
 	}
 	return changed
+}
+
+func asFloat64(v any) (float64, bool) {
+	switch tv := v.(type) {
+	case float64:
+		return tv, true
+	case int:
+		return float64(tv), true
+	case int64:
+		return float64(tv), true
+	case string:
+		if f, err := strconv.ParseFloat(strings.TrimSpace(tv), 64); err == nil {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+func stripNullOptionalFields(obj map[string]any, schema map[string]any, props map[string]any) bool {
+	reqSet := extractRequiredSet(schema["required"])
+	changed := false
+	for k, val := range obj {
+		if val != nil {
+			continue
+		}
+		if reqSet[k] {
+			continue
+		}
+		if rawProp, ok := props[k]; ok {
+			if pm, ok := rawProp.(map[string]any); ok && schemaAllowsNull(pm) {
+				continue
+			}
+		}
+		delete(obj, k)
+		changed = true
+	}
+	return changed
+}
+
+func extractRequiredSet(raw any) map[string]bool {
+	out := make(map[string]bool)
+	switch tv := raw.(type) {
+	case []string:
+		for _, s := range tv {
+			out[s] = true
+		}
+	case []any:
+		for _, item := range tv {
+			if s, ok := item.(string); ok {
+				out[s] = true
+			}
+		}
+	}
+	return out
+}
+
+func schemaAllowsNull(prop map[string]any) bool {
+	if prop == nil {
+		return false
+	}
+	if nullable, ok := prop["nullable"].(bool); ok && nullable {
+		return true
+	}
+	switch tv := prop["type"].(type) {
+	case string:
+		if strings.EqualFold(strings.TrimSpace(tv), "null") {
+			return true
+		}
+	case []string:
+		for _, s := range tv {
+			if strings.EqualFold(strings.TrimSpace(s), "null") {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range tv {
+			if s, ok := item.(string); ok && strings.EqualFold(strings.TrimSpace(s), "null") {
+				return true
+			}
+		}
+	}
+	for _, uk := range []string{"anyOf", "oneOf"} {
+		if raw, ok := prop[uk].([]any); ok {
+			for _, b := range raw {
+				if bm, ok := b.(map[string]any); ok {
+					if bt, _ := bm["type"].(string); strings.EqualFold(strings.TrimSpace(bt), "null") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func normalizeKeyToken(k string) string {
@@ -252,6 +724,111 @@ func normalizeKeyToken(k string) string {
 		}
 	}
 	return sb.String()
+}
+
+func resolveObjectSchema(schema map[string]any) map[string]any {
+	if schema == nil {
+		return nil
+	}
+	if _, hasProps := schema["properties"].(map[string]any); hasProps {
+		return schema
+	}
+	if allOf, ok := schema["allOf"].([]any); ok && len(allOf) > 0 {
+		mergedProps := make(map[string]any)
+		var mergedReq []string
+		for _, b := range allOf {
+			bm, ok := b.(map[string]any)
+			if !ok {
+				continue
+			}
+			res := resolveObjectSchema(bm)
+			if bp, ok := res["properties"].(map[string]any); ok {
+				for k, v := range bp {
+					mergedProps[k] = v
+				}
+			}
+			for k := range extractRequiredSet(res["required"]) {
+				mergedReq = append(mergedReq, k)
+			}
+		}
+		if len(mergedProps) > 0 {
+			return map[string]any{
+				"type":       "object",
+				"properties": mergedProps,
+				"required":   mergedReq,
+			}
+		}
+	}
+	for _, uk := range []string{"anyOf", "oneOf"} {
+		if branches, ok := schema[uk].([]any); ok {
+			for _, b := range branches {
+				bm, ok := b.(map[string]any)
+				if !ok {
+					continue
+				}
+				if bt, _ := bm["type"].(string); strings.EqualFold(bt, "null") {
+					continue
+				}
+				res := resolveObjectSchema(bm)
+				if _, hasProps := res["properties"].(map[string]any); hasProps {
+					return res
+				}
+			}
+		}
+	}
+	return schema
+}
+
+func resolvePropertySchema(propSchema map[string]any) (string, map[string]any) {
+	if propSchema == nil {
+		return "", nil
+	}
+	switch tv := propSchema["type"].(type) {
+	case string:
+		lt := strings.ToLower(strings.TrimSpace(tv))
+		if lt != "" && lt != "null" {
+			return lt, propSchema
+		}
+	case []string:
+		for _, s := range tv {
+			lt := strings.ToLower(strings.TrimSpace(s))
+			if lt != "" && lt != "null" {
+				return lt, propSchema
+			}
+		}
+	case []any:
+		for _, item := range tv {
+			if s, ok := item.(string); ok {
+				lt := strings.ToLower(strings.TrimSpace(s))
+				if lt != "" && lt != "null" {
+					return lt, propSchema
+				}
+			}
+		}
+	}
+	if _, hasProps := propSchema["properties"].(map[string]any); hasProps {
+		return "object", propSchema
+	}
+	if _, hasItems := propSchema["items"].(map[string]any); hasItems {
+		return "array", propSchema
+	}
+	for _, uk := range []string{"anyOf", "oneOf", "allOf"} {
+		if branches, ok := propSchema[uk].([]any); ok {
+			for _, b := range branches {
+				bm, ok := b.(map[string]any)
+				if !ok {
+					continue
+				}
+				if bt, _ := bm["type"].(string); strings.EqualFold(strings.TrimSpace(bt), "null") {
+					continue
+				}
+				if t, resolved := resolvePropertySchema(bm); t != "" {
+					return t, resolved
+				}
+			}
+		}
+	}
+	return "", propSchema
 }
 
 func coerceObjectValues(obj map[string]any, props map[string]any) bool {
@@ -265,7 +842,7 @@ func coerceObjectValues(obj map[string]any, props map[string]any) bool {
 		if !ok {
 			continue
 		}
-		expectedType, _ := propSchema["type"].(string)
+		expectedType, resolvedProp := resolvePropertySchema(propSchema)
 		switch expectedType {
 		case "boolean":
 			if s, ok := val.(string); ok {
@@ -302,24 +879,53 @@ func coerceObjectValues(obj map[string]any, props map[string]any) bool {
 				changed = true
 			}
 		case "array":
+			var arr []any
 			switch v := val.(type) {
 			case []any:
-				// already an array
+				arr = v
 			case string:
 				trimmed := strings.TrimSpace(v)
 				if strings.HasPrefix(trimmed, "[") {
-					var arr []any
 					if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
 						obj[k] = arr
 						changed = true
-						continue
 					}
 				}
-				obj[k] = []any{v}
-				changed = true
+				if arr == nil {
+					arr = []any{v}
+					obj[k] = arr
+					changed = true
+				}
 			case float64, int, int64, bool:
-				obj[k] = []any{v}
+				arr = []any{v}
+				obj[k] = arr
 				changed = true
+			case map[string]any:
+				arr = []any{v}
+				obj[k] = arr
+				changed = true
+			}
+			// Recurse into array element objects when items schema is defined.
+			if arr != nil && resolvedProp != nil {
+				if itemSchema, ok := resolvedProp["items"].(map[string]any); ok {
+					itemType, resolvedItem := resolvePropertySchema(itemSchema)
+					for idx, elem := range arr {
+						if itemType == "object" {
+							if elemMap, ok := elem.(map[string]any); ok {
+								if repairObjectWithSchema(elemMap, resolvedItem) {
+									changed = true
+								}
+							}
+						} else if itemType == "string" {
+							if s, ok := elem.(string); ok {
+								if fixed, ok := matchEnumValue(s, resolvedItem["enum"]); ok {
+									arr[idx] = fixed
+									changed = true
+								}
+							}
+						}
+					}
+				}
 			}
 		case "object":
 			if s, ok := val.(string); ok {
@@ -328,13 +934,85 @@ func coerceObjectValues(obj map[string]any, props map[string]any) bool {
 					var m map[string]any
 					if err := json.Unmarshal([]byte(trimmed), &m); err == nil {
 						obj[k] = m
+						val = m
 						changed = true
 					}
+				}
+			}
+			if m, ok := val.(map[string]any); ok && resolvedProp != nil {
+				if repairObjectWithSchema(m, resolvedProp) {
+					changed = true
 				}
 			}
 		}
 	}
 	return changed
+}
+
+func fixEnumCase(obj map[string]any, props map[string]any) bool {
+	changed := false
+	for k, val := range obj {
+		s, ok := val.(string)
+		if !ok {
+			continue
+		}
+		rawProp, exists := props[k]
+		if !exists {
+			continue
+		}
+		propSchema, ok := rawProp.(map[string]any)
+		if !ok {
+			continue
+		}
+		_, resolved := resolvePropertySchema(propSchema)
+		enumRaw := propSchema["enum"]
+		if enumRaw == nil && resolved != nil {
+			enumRaw = resolved["enum"]
+		}
+		if fixed, ok := matchEnumValue(s, enumRaw); ok {
+			obj[k] = fixed
+			changed = true
+		}
+	}
+	return changed
+}
+
+func matchEnumValue(val string, enumRaw any) (string, bool) {
+	var options []string
+	switch ev := enumRaw.(type) {
+	case []string:
+		options = ev
+	case []any:
+		for _, item := range ev {
+			if s, ok := item.(string); ok {
+				options = append(options, s)
+			}
+		}
+	}
+	if len(options) == 0 {
+		return "", false
+	}
+	// Exact match -> no change needed.
+	for _, opt := range options {
+		if val == opt {
+			return "", false
+		}
+	}
+	// Case-insensitive match.
+	trimmed := strings.TrimSpace(val)
+	for _, opt := range options {
+		if strings.EqualFold(trimmed, opt) {
+			return opt, true
+		}
+	}
+	// Separator-insensitive match (e.g. "in-progress" -> "in_progress").
+	norm := normalizeKeyToken(trimmed)
+	for _, opt := range options {
+		if normalizeKeyToken(opt) == norm {
+			return opt, true
+		}
+	}
+	return "", false
 }
 
 func applySchemaDefaults(obj map[string]any, props map[string]any) bool {

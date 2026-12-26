@@ -2,12 +2,15 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -122,6 +125,7 @@ type PendingApproval struct {
 	RevealPath                string                          `json:"reveal_path,omitempty"`
 	UIMeta                    map[string]any                  `json:"ui_meta,omitempty"`
 	SystemPrefix              string                          `json:"system_prefix"`
+	SystemDynamic             string                          `json:"system_dynamic,omitempty"`
 	Messages                  []llm.ChatMessage               `json:"messages"`
 	PrefixContent             string                          `json:"prefix_content"`
 	StepsUsed                 int                             `json:"steps_used"`
@@ -138,6 +142,7 @@ type PendingQuestion struct {
 	RemainingToolCalls        []llm.ToolCall                 `json:"remaining_tool_calls,omitempty"`
 	Questions                 []protocol.ToolQuestionItemDTO `json:"questions"`
 	SystemPrefix              string                         `json:"system_prefix"`
+	SystemDynamic             string                         `json:"system_dynamic,omitempty"`
 	Messages                  []llm.ChatMessage              `json:"messages"`
 	PrefixContent             string                         `json:"prefix_content"`
 	StepsUsed                 int                            `json:"steps_used"`
@@ -245,6 +250,7 @@ type UsageHook func(ctx context.Context, execCtx ExecutionContext, usage llm.Tok
 type TurnRequest struct {
 	ExecCtx              ExecutionContext
 	SystemPrefix         string
+	SystemDynamic        string
 	Messages             []llm.ChatMessage
 	MaxSteps             int
 	StartStep            int
@@ -519,11 +525,13 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		totalCost       int64
 		stepCounter     int
 		loopBreaker     = NewLoopBreaker(DefaultLoopBreakThreshold)
-		forceFinalStep  bool
-		runawayRetries  int
-		cutoffRetries   int
-		hasVisibleBody  = strings.TrimSpace(req.InitialContent) != ""
+		forceFinalStep    bool
+		runawayRetries    int
+		cutoffRetries     int
+		tokenLimitRetried bool
+		hasVisibleBody    = strings.TrimSpace(req.InitialContent) != ""
 	)
+	cacheKey := computePromptCacheKey(execCtx.UserID, execCtx.BotID, execCtx.SegmentID)
 	if req.InitialContent != "" {
 		fullText.WriteString(req.InitialContent)
 	}
@@ -589,6 +597,26 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				return nil, nil, true
 			}
 
+			// Step 0 (P0-6): Normalize provider-prefixed, cased, or aliased tool names before self-heal/repair.
+			if catalog != nil {
+				if resolvedName, nameChanged := ResolveToolName(tc.Name, catalog); nameChanged {
+					tc.Name = resolvedName
+					// Keep the preceding assistant message's ToolCall.Name consistent with ToolResult.Name.
+					for mi := len(messages) - 1; mi >= 0; mi-- {
+						if messages[mi].Role == llm.RoleAssistant && len(messages[mi].ToolCalls) > 0 {
+							updatedCalls := append([]llm.ToolCall(nil), messages[mi].ToolCalls...)
+							for ci := range updatedCalls {
+								if updatedCalls[ci].ID == tc.ID {
+									updatedCalls[ci].Name = resolvedName
+								}
+							}
+							messages[mi].ToolCalls = updatedCalls
+							break
+						}
+					}
+				}
+			}
+
 			// Self-Healing Deferred Call: if lazyMode is active and the model invokes a valid
 			// catalog tool that is not yet in activeToolSet, silently activate it + companions
 			// (max 1 per tool per turn) with ZERO SSE events emitted to frontend!
@@ -611,7 +639,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				}
 			}
 
-			// Step 1: Deterministic 4-pass toolCallRepair BEFORE inspection and execution.
+			// Step 1: Deterministic toolCallRepair BEFORE inspection and execution.
 			var toolSchema map[string]any
 			var desc ToolDescriptor
 			var hasDesc bool
@@ -621,9 +649,26 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					toolSchema = desc.Definition.InputSchema
 				}
 			}
-			if repaired, _, repErr := RepairToolCallArguments(tc.Arguments, toolSchema); repErr == nil {
-				tc.Arguments = repaired
+			repaired, _, repErr := RepairToolCallArguments(tc.Arguments, toolSchema)
+			if repErr != nil {
+				usedInTurn[tc.Name] = true
+				errContent := fmt.Sprintf("工具 %s 的参数不是合法的 JSON 对象（%v）。请严格按照该工具的参数 Schema 重新生成合法 JSON 参数后再调用。", tc.Name, repErr)
+				if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, errContent, true); tripped {
+					forceFinalStep = true
+					errContent = errContent + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+				}
+				appendMessage(llm.ChatMessage{
+					Role: llm.RoleTool,
+					ToolResult: &llm.ToolResult{
+						CallID:  tc.ID,
+						Name:    tc.Name,
+						Content: errContent,
+						IsError: true,
+					},
+				})
+				continue
 			}
+			tc.Arguments = repaired
 
 			insp := e.registry.Inspect(ctx, execCtx, tc)
 
@@ -636,7 +681,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					forceFinalStep = true
 					precheckMsg = precheckMsg + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
 				}
-				messages = append(messages, llm.ChatMessage{
+				appendMessage(llm.ChatMessage{
 					Role: llm.RoleTool,
 					ToolResult: &llm.ToolResult{
 						CallID:  tc.ID,
@@ -691,6 +736,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						RevealPath:                insp.RevealPath,
 						UIMeta:                    insp.UIMeta,
 						SystemPrefix:              req.SystemPrefix,
+						SystemDynamic:             req.SystemDynamic,
 						Messages:                  append([]llm.ChatMessage(nil), messages...),
 						PrefixContent:             fullText.String(),
 						StepsUsed:                 stepNum,
@@ -794,6 +840,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					RemainingToolCalls:        remaining,
 					Questions:                 res.PendingQuestions,
 					SystemPrefix:              req.SystemPrefix,
+					SystemDynamic:             req.SystemDynamic,
 					Messages:                  append([]llm.ChatMessage(nil), messages...),
 					PrefixContent:             fullText.String(),
 					StepsUsed:                 stepNum,
@@ -1010,15 +1057,32 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		stream, err := e.provider.Stream(ctx, llm.StreamRequest{
-			Model:        execCtx.Model,
-			SystemPrefix: req.SystemPrefix,
-			Tools:        stepTools,
-			Messages:     messages,
-			MaxTokens:    execCtx.Model.MaxOutputTokens,
+			Model:         execCtx.Model,
+			SystemPrefix:  req.SystemPrefix,
+			SystemDynamic: req.SystemDynamic,
+			CacheKey:      cacheKey,
+			Tools:         stepTools,
+			Messages:      messages,
+			MaxTokens:     execCtx.Model.MaxOutputTokens,
 		})
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, citations, uiBlocks, todoItems, loadedTools, totalUsage, totalCost, stepsRun), nil
+			}
+			// P2-2: Single emergency token-limit recovery (aggressively fold old tool outputs + drop retrieved_context).
+			if !tokenLimitRetried && llm.IsTokenLimitError(err) && step < maxSteps {
+				tokenLimitRetried = true
+				trimmedMsgs, newWM, slimmed := emergencySlimMessagesForTokenLimit(ctx, messages, messageSeqs, currentWatermark, overflowMgr, execCtx.UserID, execCtx.BotID)
+				if slimmed {
+					messages = trimmedMsgs
+					if newWM > currentWatermark {
+						currentWatermark = newWM
+						if req.OnToolOutputsCleared != nil {
+							req.OnToolOutputsCleared(ctx, currentWatermark)
+						}
+					}
+					continue
+				}
 			}
 			emit(protocol.SSEEventError, protocol.SSEErrorPayload{
 				Code:      protocol.ErrInternal,
@@ -1099,10 +1163,29 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		if streamErr != nil && errors.Is(streamErr, llm.ErrRunawayToolArgs) {
 			recordStepUsage(stepUsage)
 			runawayRetries++
+			var rErr *llm.RunawayToolArgsError
+			toolHint := ""
+			sampleHint := ""
+			if errors.As(streamErr, &rErr) {
+				if strings.TrimSpace(rErr.ToolName) != "" {
+					toolHint = fmt.Sprintf("（工具：%s）", strings.TrimSpace(rErr.ToolName))
+				}
+				if strings.TrimSpace(rErr.RepeatedSample) != "" {
+					sampleHint = fmt.Sprintf("，检测到重复片段 %q", strings.TrimSpace(rErr.RepeatedSample))
+				}
+			}
+			noRepeatHint := ""
+			if partial := strings.TrimSpace(stepText.String()); partial != "" {
+				appendMessage(llm.ChatMessage{
+					Role:    llm.RoleAssistant,
+					Content: partial,
+				})
+				noRepeatHint = "不要重复前文已输出的内容，直接"
+			}
 			if runawayRetries == 1 && step < maxSteps {
 				appendMessage(llm.ChatMessage{
 					Role:    llm.RoleUser,
-					Content: "[系统提示：上一次工具调用参数出现重复复读已被自动中止。请精简参数避免重复后重新调用，或直接回答用户。]",
+					Content: fmt.Sprintf("[系统提示：上一次工具调用参数%s出现重复复读已被自动中止%s。请%s精简参数避免重复后重新调用，或直接回答用户。]", toolHint, sampleHint, noRepeatHint),
 				})
 				continue
 			}
@@ -1110,7 +1193,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				forceFinalStep = true
 				appendMessage(llm.ChatMessage{
 					Role:    llm.RoleUser,
-					Content: "[系统熔断提示：工具调用参数多次复读异常已熔断。请停止调用工具，直接用简洁清晰的文字回复用户。]",
+					Content: fmt.Sprintf("[系统熔断提示：工具调用参数%s多次复读异常已熔断。请停止调用工具，%s用简洁清晰的文字回复用户。]", toolHint, noRepeatHint),
 				})
 				continue
 			}
@@ -1139,10 +1222,23 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		if streamErr != nil && errors.Is(streamErr, llm.ErrCutoffToolCall) {
 			recordStepUsage(stepUsage)
 			cutoffRetries++
+			var cErr *llm.CutoffToolCallError
+			toolHint := ""
+			if errors.As(streamErr, &cErr) && strings.TrimSpace(cErr.ToolName) != "" {
+				toolHint = fmt.Sprintf("（工具：%s）", strings.TrimSpace(cErr.ToolName))
+			}
+			noRepeatHint := ""
+			if partial := strings.TrimSpace(stepText.String()); partial != "" {
+				appendMessage(llm.ChatMessage{
+					Role:    llm.RoleAssistant,
+					Content: partial,
+				})
+				noRepeatHint = "不要重复前文已输出内容，直接"
+			}
 			if cutoffRetries == 1 && step < maxSteps {
 				appendMessage(llm.ChatMessage{
 					Role:    llm.RoleUser,
-					Content: "[系统提示：上一次工具调用在输出中途被截断（参数未闭合）。请缩短单次工具参数或拆分为更小步骤重试。]",
+					Content: fmt.Sprintf("[系统提示：上一次工具调用%s在输出中途被截断（参数未闭合）。请%s缩短单次工具参数或拆分为更小步骤重试。]", toolHint, noRepeatHint),
 				})
 				continue
 			}
@@ -1150,8 +1246,25 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				forceFinalStep = true
 				appendMessage(llm.ChatMessage{
 					Role:    llm.RoleUser,
-					Content: "[系统提示：工具调用连续被截断。请直接基于当前已有信息向用户作答，不要再发起工具调用。]",
+					Content: fmt.Sprintf("[系统提示：工具调用%s连续被截断。请%s基于当前已有信息向用户作答，不要再发起工具调用。]", toolHint, noRepeatHint),
 				})
+				continue
+			}
+		}
+
+		// P2-2: Single emergency token-limit recovery if stream failed before producing visible output.
+		if streamErr != nil && !tokenLimitRetried && stepText.Len() == 0 && llm.IsTokenLimitError(streamErr) && step < maxSteps {
+			recordStepUsage(stepUsage)
+			tokenLimitRetried = true
+			trimmedMsgs, newWM, slimmed := emergencySlimMessagesForTokenLimit(ctx, messages, messageSeqs, currentWatermark, overflowMgr, execCtx.UserID, execCtx.BotID)
+			if slimmed {
+				messages = trimmedMsgs
+				if newWM > currentWatermark {
+					currentWatermark = newWM
+					if req.OnToolOutputsCleared != nil {
+						req.OnToolOutputsCleared(ctx, currentWatermark)
+					}
+				}
 				continue
 			}
 		}
@@ -1245,6 +1358,111 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		TotalCost:                 totalCost,
 		Steps:                     stepsRun,
 	}, nil
+}
+
+func computePromptCacheKey(userID, botID, segmentID string) string {
+	u := strings.TrimSpace(userID)
+	b := strings.TrimSpace(botID)
+	s := strings.TrimSpace(segmentID)
+	if u == "" && b == "" && s == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(u + ":" + b + ":" + s))
+	return hex.EncodeToString(sum[:])[:24]
+}
+
+// emergencySlimMessagesForTokenLimit aggressively folds older tool outputs (keeping only the latest 1)
+// and drops <retrieved_context> recall blocks for a single emergency retry after upstream token overflow (P2-2).
+func emergencySlimMessagesForTokenLimit(
+	ctx context.Context,
+	messages []llm.ChatMessage,
+	messageSeqs []int64,
+	currentWatermark int64,
+	overflowMgr *OverflowManager,
+	userID, botID string,
+) ([]llm.ChatMessage, int64, bool) {
+	out := append([]llm.ChatMessage(nil), messages...)
+	newWM := currentWatermark
+	slimmed := false
+
+	var toolIndices []int
+	for i, m := range out {
+		if m.Role == llm.RoleTool && m.ToolResult != nil {
+			toolIndices = append(toolIndices, i)
+		}
+	}
+	if len(toolIndices) > 1 {
+		for _, idx := range toolIndices[:len(toolIndices)-1] {
+			tr := out[idx].ToolResult
+			if tr == nil || len(tr.Images) > 0 || strings.HasPrefix(strings.TrimSpace(tr.Content), "[旧工具输出已折叠：") {
+				continue
+			}
+			rc := utf8.RuneCountInString(tr.Content)
+			if rc < 200 {
+				continue
+			}
+			refID := ""
+			if overflowMgr != nil && userID != "" {
+				if rid, err := overflowMgr.StoreOverflow(ctx, userID, botID, tr.Name, tr.Content); err == nil {
+					refID = rid
+				}
+			}
+			refPart := ""
+			if refID != "" {
+				refPart = fmt.Sprintf(" · ref_id=%s，如需查看完整原文请调用 read_tool_overflow(ref_id=%q)", refID, refID)
+			}
+			cp := *tr
+			cp.Content = fmt.Sprintf("[旧工具输出已折叠：%s · 原长 %d 字符%s]", tr.Name, rc, refPart)
+			out[idx].ToolResult = &cp
+			slimmed = true
+			if idx < len(messageSeqs) && messageSeqs[idx] > newWM {
+				newWM = messageSeqs[idx]
+			}
+		}
+	}
+
+	// Strip <retrieved_context ...>...</retrieved_context> blocks from user messages if present.
+	for i, m := range out {
+		if m.Role != llm.RoleUser {
+			continue
+		}
+		if stripped, ok := stripRetrievedContextBlock(m.Content); ok {
+			out[i].Content = stripped
+			slimmed = true
+		}
+		if len(m.Parts) > 0 {
+			partsCopy := append([]llm.ContentPart(nil), m.Parts...)
+			partChanged := false
+			for pi := range partsCopy {
+				if partsCopy[pi].Type == llm.ContentPartText {
+					if stripped, ok := stripRetrievedContextBlock(partsCopy[pi].Text); ok {
+						partsCopy[pi].Text = stripped
+						partChanged = true
+					}
+				}
+			}
+			if partChanged {
+				out[i].Parts = partsCopy
+				slimmed = true
+			}
+		}
+	}
+
+	return out, newWM, slimmed
+}
+
+func stripRetrievedContextBlock(s string) (string, bool) {
+	start := strings.Index(s, "<retrieved_context")
+	if start < 0 {
+		return s, false
+	}
+	const closeTag = "</retrieved_context>"
+	end := strings.Index(s[start:], closeTag)
+	if end < 0 {
+		return s, false
+	}
+	trimmed := strings.TrimSpace(s[:start] + s[start+end+len(closeTag):])
+	return trimmed, true
 }
 
 func mustMarshalStrings(xs []string) string {

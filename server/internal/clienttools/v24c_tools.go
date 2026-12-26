@@ -752,6 +752,9 @@ func (p *ClientToolProvider) inspectFileMutation(
 	if !res.OK {
 		errCode := firstNonEmpty(res.ErrorCode, "dry_run_diff_failed")
 		errMsg := firstNonEmpty(res.ErrorMessage, "文件变更预检未通过，未生成确认卡片。")
+		if call.Name == "file_edit" && !strings.Contains(errMsg, "file_read") {
+			errMsg += " 请先调用 file_read 确认目标文件最新内容与精确上下文后再重试。"
+		}
 		errPayload, _ := json.Marshal(map[string]any{
 			"ok":              false,
 			"precheck_failed": true,
@@ -1266,6 +1269,9 @@ func (p *ClientToolProvider) execFileWriteOrEdit(
 	}
 	if !res.OK {
 		msg := firstNonEmpty(res.ErrorMessage, "本地文件写入失败")
+		if toolName == "file_edit" && !strings.Contains(msg, "file_read") {
+			msg += " 请先调用 file_read 确认目标文件最新内容与精确上下文后再重试。"
+		}
 		return agent.ToolExecutionResult{
 			Content: msg,
 			Summary: msg,
