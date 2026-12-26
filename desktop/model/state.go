@@ -353,6 +353,7 @@ type AppState struct {
 	cachedGate          AuthGate
 	cachedOfflineMode   bool
 	cachedBots          []protocol.BotDTO
+	botsCacheSynced     bool
 	cachedBotSections   []protocol.BotSectionDTO
 	cachedSelectedBotID string
 	cachedMessagesBotID string
@@ -852,6 +853,7 @@ func (s *AppState) setCachedBots(list []protocol.BotDTO) {
 	cp := append([]protocol.BotDTO(nil), list...)
 	s.mu.Lock()
 	s.cachedBots = cp
+	s.botsCacheSynced = true
 	s.mu.Unlock()
 }
 
@@ -926,6 +928,7 @@ func (s *AppState) upsertCachedBot(b protocol.BotDTO) {
 	}
 	sortBots(list)
 	s.cachedBots = list
+	s.botsCacheSynced = true
 	s.mu.Unlock()
 }
 
@@ -1102,9 +1105,24 @@ func (s *AppState) SelectedBot() *protocol.BotDTO {
 	return nil
 }
 
-// BotByID reads a BotDTO snapshot without subscribing to the Bots slice.
+// BotByID reads a BotDTO snapshot from the mutex-protected bot cache without subscribing to UI signals.
+// Only if the mutex-protected cache has never been populated (e.g. headless unit tests writing
+// Bots.Set directly without SetBots/Bootstrap) does it fall back to Bots.Peek().
 func (s *AppState) BotByID(id string) *protocol.BotDTO {
 	if id == "" {
+		return nil
+	}
+	s.mu.RLock()
+	synced := s.botsCacheSynced
+	for _, b := range s.cachedBots {
+		if b.ID == id {
+			cp := b
+			s.mu.RUnlock()
+			return &cp
+		}
+	}
+	s.mu.RUnlock()
+	if synced {
 		return nil
 	}
 	for _, b := range s.Bots.Peek() {
@@ -2324,6 +2342,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.cachedUserID = ""
 	s.cachedOfflineMode = false
 	s.cachedBots = nil
+	s.botsCacheSynced = true
 	s.cachedBotSections = nil
 	s.cachedSelectedBotID = ""
 	s.cachedMessagesBotID = ""
@@ -2853,24 +2872,35 @@ func (s *AppState) findBot(botID string) *protocol.BotDTO {
 
 func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
 	b = normalizeBotDTO(b)
-	s.mu.RLock()
+	s.mu.Lock()
 	if s.deletedBots[b.ID] {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return
 	}
 	if b.SectionID != nil && s.deletedSections[*b.SectionID] {
 		b.SectionID = nil
 	}
-	for _, cur := range s.cachedBots {
-		if cur.ID == b.ID {
-			if !cur.UpdatedAt.IsZero() && !b.UpdatedAt.IsZero() && b.UpdatedAt.Before(cur.UpdatedAt) {
-				s.mu.RUnlock()
+	list := append([]protocol.BotDTO(nil), s.cachedBots...)
+	found := false
+	for i := range list {
+		if list[i].ID == b.ID {
+			if !list[i].UpdatedAt.IsZero() && !b.UpdatedAt.IsZero() && b.UpdatedAt.Before(list[i].UpdatedAt) {
+				s.mu.Unlock()
 				return
 			}
+			list[i] = b
+			found = true
 			break
 		}
 	}
-	s.mu.RUnlock()
+	if !found {
+		list = append(list, b)
+	}
+	sortBots(list)
+	s.cachedBots = list
+	s.botsCacheSynced = true
+	s.mu.Unlock()
+
 	uid := b.UserID
 	if uid == "" {
 		uid = s.currentUserID()
@@ -2878,7 +2908,6 @@ func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
 	if uid != "" && s.Store != nil {
 		_ = s.Store.UpsertBot(uid, b)
 	}
-	s.upsertCachedBot(b)
 	s.dispatch(func() {
 		list := append([]protocol.BotDTO(nil), s.Bots.Peek()...)
 		found := false
@@ -2902,13 +2931,12 @@ func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
 }
 
 func (s *AppState) replaceBotsLocal(bots []protocol.BotDTO) {
-	s.mu.RLock()
+	s.mu.Lock()
 	sanitized := s.filterDeletedBotsLocked(bots)
 	cachedByID := make(map[string]protocol.BotDTO, len(s.cachedBots))
 	for _, cur := range s.cachedBots {
 		cachedByID[cur.ID] = cur
 	}
-	s.mu.RUnlock()
 	norm := make([]protocol.BotDTO, len(sanitized))
 	for i, b := range sanitized {
 		nb := normalizeBotDTO(b)
@@ -2918,11 +2946,14 @@ func (s *AppState) replaceBotsLocal(bots []protocol.BotDTO) {
 		norm[i] = nb
 	}
 	sortBots(norm)
+	s.cachedBots = append([]protocol.BotDTO(nil), norm...)
+	s.botsCacheSynced = true
+	s.mu.Unlock()
+
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
 		_ = s.Store.ReplaceBots(uid, norm)
 	}
-	s.setCachedBots(norm)
 	s.dispatch(func() {
 		curBots := s.Bots.Peek()
 		curByID := make(map[string]protocol.BotDTO, len(curBots))
@@ -5415,7 +5446,7 @@ func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope 
 		if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
 			return nil
 		}
-		s.toast("撤销失败", err.Error(), "error")
+		s.toast("撤销失败", FormatMemoryActionError(err), "error")
 		return err
 	}
 	if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {

@@ -743,7 +743,7 @@ func TestHeadlessV25AMemoryGovernanceAdminAndDualTheme(t *testing.T) {
 		t.Fatalf("click 恢复 on cold memory: %v", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && (!restoreCalled.Load() || app.MemoryRestoreBusyIDs.Peek()["mem-old-1"]) {
+	for time.Now().Before(deadline) && (!restoreCalled.Load() || app.MemoryRestoreBusyIDs.Peek()["mem-old-1"] || app.GlobalMemory.Loading.Peek()) {
 		tt.Frame()
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -873,4 +873,37 @@ func TestStandaloneBotWindow_V25A_LightAndDarkZeroWarnings(t *testing.T) {
 	}
 
 	assertV25AZeroReactiveDiag(t, tt, "StandaloneBotWindowV25ADualTheme")
+}
+
+func TestMemoryConflictDialog_BindBlockingModal(t *testing.T) {
+	sh := newTestShell(t)
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderMemoryConflictDialog(sh, "")
+	}, 900, 600)
+	tt.Frame()
+	if sh.HasBlockingModalOpen() {
+		t.Fatal("expected HasBlockingModalOpen()=false before conflict")
+	}
+
+	sh.App.MemoryConflict.Set(&model.MemoryConflictDraft{
+		SourceWindowID: "",
+		DraftContent:   "用户本地草稿",
+		ServerLatest:   protocol.MemoryDTO{ID: "m-1", Content: "服务端最新内容", Version: 2},
+	})
+	tt.Frame()
+	if !sh.HasBlockingModalOpen() {
+		t.Fatal("expected renderMemoryConflictDialog to set HasBlockingModalOpen()=true via BindBlockingModal")
+	}
+
+	sh.App.MemoryConflict.Set(nil)
+	tt.Frame()
+	if sh.HasBlockingModalOpen() {
+		t.Fatal("expected HasBlockingModalOpen()=false after conflict clears")
+	}
+	assertV25AZeroReactiveDiag(t, tt, "MemoryConflictDialogBlocking")
 }

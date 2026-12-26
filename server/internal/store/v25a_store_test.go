@@ -254,6 +254,52 @@ func TestPostgresV25A_ReviewP2SQLContracts(t *testing.T) {
 	if !strings.Contains(dueBody, "COALESCE(r.finished_at, r.started_at)") || !strings.Contains(dueBody, "LIMIT $5") {
 		t.Fatalf("ListMemorySleepDueUsers must use COALESCE(r.finished_at, r.started_at) and LIMIT $5:\n%s", dueBody)
 	}
+	reclaimBody := extractFunc("func (s *PostgresStore) ReclaimStaleDispatchingScheduledSends(")
+	idxActive := strings.Index(reclaimBody, "if hasActive")
+	idxHold := strings.Index(reclaimBody, "now.Sub(ss.SendAt) < maxHoldDuration")
+	if idxActive < 0 || idxHold < 0 || idxActive > idxHold || !strings.Contains(reclaimBody, "status = 'canceled'") {
+		t.Fatalf("PostgresStore.ReclaimStaleDispatchingScheduledSends must check hasActive -> canceled BEFORE maxHoldDuration:\n%s", reclaimBody)
+	}
+}
+
+func TestMemoryStore_ReclaimExpiredSupersededDispatchingCancelsConsistently(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	u, _ := st.CreateUser(ctx, User{ID: "u-reclaim", Email: "reclaim@local", Status: protocol.UserStatusActive})
+	b, _ := st.CreateBot(ctx, Bot{ID: "b-reclaim", UserID: u.ID, Name: "ReclaimBot"})
+
+	// Create and claim an old scheduled send (>3h ago, beyond 2h maxHoldDuration).
+	oldSend, err := st.UpsertScheduledSend(ctx, BotScheduledSend{
+		UserID: u.ID, BotID: b.ID, Content: "stale-old", SendAt: now.Add(-3 * time.Hour), Source: ScheduledSendSourceManual,
+	})
+	if err != nil {
+		t.Fatalf("upsert old: %v", err)
+	}
+	if _, claimed, err := st.ClaimScheduledSendForDispatch(ctx, oldSend.ID, now.Add(-10*time.Minute)); err != nil || !claimed {
+		t.Fatalf("claim old: claimed=%v err=%v", claimed, err)
+	}
+	// User creates a newer active scheduled send while the old one is stuck in dispatching.
+	newer, err := st.UpsertScheduledSend(ctx, BotScheduledSend{
+		UserID: u.ID, BotID: b.ID, Content: "newer-active", SendAt: now.Add(time.Hour), Source: ScheduledSendSourceManual,
+	})
+	if err != nil {
+		t.Fatalf("upsert newer: %v", err)
+	}
+	reclaimed, err := st.ReclaimStaleDispatchingScheduledSends(ctx, now.Add(-2*time.Minute), now, 2*time.Hour)
+	if err != nil || reclaimed != 1 {
+		t.Fatalf("expected 1 reclaimed stale dispatching row, got %d err=%v", reclaimed, err)
+	}
+	st.mu.Lock()
+	gotOld := st.state.scheduledSends[oldSend.ID]
+	gotNew := st.state.scheduledSends[newer.ID]
+	st.mu.Unlock()
+	if gotOld.Status != ScheduledSendStatusCanceled {
+		t.Fatalf("expected expired+superseded dispatching row to terminate as canceled, got %s", gotOld.Status)
+	}
+	if gotNew.Status != ScheduledSendStatusPending {
+		t.Fatalf("expected newer active scheduled send untouched (pending), got %s", gotNew.Status)
+	}
 }
 
 func TestMemoryStore_DeleteMessageRecomputesNextSeqForUnreadCount(t *testing.T) {

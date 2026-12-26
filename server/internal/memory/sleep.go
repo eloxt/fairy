@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -158,12 +159,13 @@ func isValidHHMM(s string) bool {
 //   - Layer 3:  Bounded [0.75, 0.95) boundary cluster LLM synthesis with strict anti-hallucination,
 //               blocklist re-check, optimistic concurrency checks, and batch_id atomic undo.
 type SleepConsolidator struct {
-	store    store.Store
-	bus      realtime.RealtimeBus
-	router   *llm.Router
-	usageSvc *usage.Service
-	logger   *slog.Logger
-	nowFn    func() time.Time
+	store         store.Store
+	bus           realtime.RealtimeBus
+	router        *llm.Router
+	usageSvc      *usage.Service
+	logger        *slog.Logger
+	nowFn         func() time.Time
+	manualStartMu sync.Mutex
 }
 
 func NewSleepConsolidator(st store.Store, bus realtime.RealtimeBus, router *llm.Router, usageSvc *usage.Service, logger *slog.Logger) *SleepConsolidator {
@@ -232,11 +234,22 @@ func (c *SleepConsolidator) RunForUser(ctx context.Context, userID string, trigg
 		}
 		return store.MemorySleepRun{}, nil
 	}
+	runCtx, cancelRun := context.WithTimeout(ctx, sleepUserRunTimeout)
+	defer cancelRun()
+
+	var (
+		runRow  store.MemorySleepRun
+		started bool
+	)
 	if trigger == store.MemorySleepTriggerManual {
+		// Serialize manual cooldown check and running-state claim under one mutex critical section
+		// so concurrent manual triggers or slight backward clock skew can never bypass cooldown.
+		c.manualStartMu.Lock()
 		if recentRuns, rErr := c.store.ListMemorySleepRuns(ctx, userID, 10); rErr == nil {
 			// Check for any in-progress run (scheduled or manual) first so overlapping runs always return 409.
 			for _, rr := range recentRuns {
 				if rr.Status == store.MemorySleepStatusRunning {
+					c.manualStartMu.Unlock()
 					return store.MemorySleepRun{}, httpx.NewError(http.StatusConflict, protocol.ErrConflict, "memory sleep consolidation is already running for this user")
 				}
 			}
@@ -249,11 +262,15 @@ func (c *SleepConsolidator) RunForUser(ctx context.Context, userID string, trigg
 					refAt = *rr.FinishedAt
 				}
 				elapsed := now.Sub(refAt)
-				if elapsed >= 0 && elapsed < sleepManualCooldown {
+				if elapsed < sleepManualCooldown {
 					remSecs := int(math.Ceil((sleepManualCooldown - elapsed).Seconds()))
+					if elapsed < 0 || remSecs > int(sleepManualCooldown.Seconds()) {
+						remSecs = int(sleepManualCooldown.Seconds())
+					}
 					if remSecs < 1 {
 						remSecs = 1
 					}
+					c.manualStartMu.Unlock()
 					return store.MemorySleepRun{}, httpx.NewErrorWithDetails(
 						http.StatusTooManyRequests,
 						protocol.ErrRateLimited,
@@ -264,22 +281,31 @@ func (c *SleepConsolidator) RunForUser(ctx context.Context, userID string, trigg
 				break
 			}
 		}
+		runRow, started, err = c.store.TryStartMemorySleepRun(runCtx, store.MemorySleepRun{
+			ID:          uuid.NewString(),
+			UserID:      userID,
+			RunDate:     runDate,
+			Timezone:    tz,
+			Trigger:     trigger,
+			Status:      store.MemorySleepStatusRunning,
+			StartedAt:   now,
+			HeartbeatAt: now,
+			CreatedAt:   now,
+		})
+		c.manualStartMu.Unlock()
+	} else {
+		runRow, started, err = c.store.TryStartMemorySleepRun(runCtx, store.MemorySleepRun{
+			ID:          uuid.NewString(),
+			UserID:      userID,
+			RunDate:     runDate,
+			Timezone:    tz,
+			Trigger:     trigger,
+			Status:      store.MemorySleepStatusRunning,
+			StartedAt:   now,
+			HeartbeatAt: now,
+			CreatedAt:   now,
+		})
 	}
-
-	runCtx, cancelRun := context.WithTimeout(ctx, sleepUserRunTimeout)
-	defer cancelRun()
-
-	runRow, started, err := c.store.TryStartMemorySleepRun(runCtx, store.MemorySleepRun{
-		ID:          uuid.NewString(),
-		UserID:      userID,
-		RunDate:     runDate,
-		Timezone:    tz,
-		Trigger:     trigger,
-		Status:      store.MemorySleepStatusRunning,
-		StartedAt:   now,
-		HeartbeatAt: now,
-		CreatedAt:   now,
-	})
 	if err != nil {
 		return store.MemorySleepRun{}, err
 	}

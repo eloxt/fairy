@@ -730,14 +730,75 @@ func (s *PostgresStore) ReclaimStaleDispatchingScheduledSends(ctx context.Contex
 	}
 	var reclaimed int64
 	for _, ss := range stale {
-		if maxHoldDuration > 0 && now.Sub(ss.SendAt) < maxHoldDuration {
-			if _, _, rErr := s.ReholdDispatchingScheduledSend(ctx, ss.ID, now, ss.Attempts+1, "reclaimed after dispatch interruption", now); rErr == nil {
-				reclaimed++
+		didReclaim := false
+		txErr := s.InTx(ctx, func(txCtx context.Context, tx Store) error {
+			ptx := tx.(*PostgresStore)
+			if _, err := ptx.db.Exec(txCtx, `SELECT pg_advisory_xact_lock(hashtext('ssend:' || $1 || ':' || $2))`, ss.UserID, ss.BotID); err != nil {
+				return err
 			}
-		} else {
-			if _, fErr := s.MarkScheduledSendFailed(ctx, ss.ID, "定时发送派发中断且已超过等待窗口", now); fErr == nil {
-				reclaimed++
+			// Always check hasActive FIRST (matching MemoryStore) so an expired stale dispatching row
+			// superseded by a newer pending/holding send consistently terminates as 'canceled'.
+			var hasActive bool
+			if err := ptx.db.QueryRow(txCtx, `
+				SELECT EXISTS (
+					SELECT 1 FROM bot_scheduled_sends
+					WHERE user_id = $1::uuid AND bot_id = $2::uuid
+					  AND status IN ('pending', 'holding') AND id <> $3::uuid
+				)`,
+				ss.UserID, ss.BotID, ss.ID,
+			).Scan(&hasActive); err != nil {
+				return err
 			}
+			if hasActive {
+				tag, err := ptx.db.Exec(txCtx, `
+					UPDATE bot_scheduled_sends
+					SET status = 'canceled',
+					    next_retry_at = NULL,
+					    last_error = 'superseded by newer scheduled send',
+					    updated_at = $2
+					WHERE id = $1::uuid AND status = 'dispatching'`,
+					ss.ID, now,
+				)
+				if err != nil {
+					return err
+				}
+				didReclaim = tag.RowsAffected() > 0
+				return nil
+			}
+			if maxHoldDuration > 0 && now.Sub(ss.SendAt) < maxHoldDuration {
+				tag, err := ptx.db.Exec(txCtx, `
+					UPDATE bot_scheduled_sends
+					SET status = 'holding',
+					    next_retry_at = $2,
+					    attempts = attempts + 1,
+					    last_error = 'reclaimed after dispatch interruption',
+					    updated_at = $2
+					WHERE id = $1::uuid AND status = 'dispatching'`,
+					ss.ID, now,
+				)
+				if err != nil {
+					return err
+				}
+				didReclaim = tag.RowsAffected() > 0
+				return nil
+			}
+			tag, err := ptx.db.Exec(txCtx, `
+				UPDATE bot_scheduled_sends
+				SET status = 'failed',
+				    next_retry_at = NULL,
+				    last_error = '定时发送派发中断且已超过等待窗口',
+				    updated_at = $2
+				WHERE id = $1::uuid AND status = 'dispatching'`,
+				ss.ID, now,
+			)
+			if err != nil {
+				return err
+			}
+			didReclaim = tag.RowsAffected() > 0
+			return nil
+		})
+		if txErr == nil && didReclaim {
+			reclaimed++
 		}
 	}
 	return reclaimed, nil

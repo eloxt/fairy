@@ -40,6 +40,68 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("http %d: %s", e.StatusCode, e.Message)
 }
 
+// FormatMemoryActionError converts memory mutation/revert API errors into consumer-grade Chinese
+// messages without technical error codes such as "ERR_CONFLICT:".
+func FormatMemoryActionError(err error) string {
+	if err == nil {
+		return ""
+	}
+	stripCodePrefix := func(s string) string {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "ERR_") {
+			if idx := strings.IndexByte(s, ':'); idx > 0 && idx < 48 {
+				return strings.TrimSpace(s[idx+1:])
+			}
+		}
+		return s
+	}
+	mapKnownEnglish := func(msg string, isConflict bool) string {
+		clean := stripCodePrefix(msg)
+		low := strings.ToLower(clean)
+		switch {
+		case strings.Contains(low, "already been reverted") || strings.Contains(low, "already reverted"):
+			return "该整理记录此前已撤销"
+		case strings.Contains(low, "cannot revert") || strings.Contains(low, "not revertible") || strings.Contains(low, "cannot be reverted"):
+			return "该整理记录暂不支持撤销"
+		case strings.Contains(low, "soft buffer") || strings.Contains(low, "memory_budget_exceeded") || strings.Contains(low, "hot memory full") || strings.Contains(low, "token limit"):
+			return "记忆已满，请先清理几条后再添加"
+		case isConflict && clean == "":
+			return "记忆状态已变化，请刷新后重试"
+		case isConflict && !containsCJK(clean) && (strings.Contains(low, "conflict") || strings.Contains(low, "version") || strings.Contains(low, "modified")):
+			return "记忆已被其他端更新，请刷新后重试"
+		default:
+			return clean
+		}
+	}
+
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		lower := strings.ToLower(apiErr.Message + " " + string(apiErr.Code))
+		if apiErr.Code == protocol.ErrMemoryBudgetExceeded ||
+			(apiErr.StatusCode == http.StatusUnprocessableEntity &&
+				(strings.Contains(lower, "budget") || strings.Contains(lower, "buffer") || strings.Contains(lower, "token") || strings.Contains(lower, "full") || strings.Contains(lower, "limit"))) {
+			return "记忆已满，请先清理几条后再添加"
+		}
+		isConflict := apiErr.StatusCode == http.StatusConflict || apiErr.Code == protocol.ErrConflict
+		if mapped := mapKnownEnglish(apiErr.Message, isConflict); mapped != "" {
+			return mapped
+		}
+		if isConflict {
+			return "记忆状态已变化，请刷新后重试"
+		}
+	}
+	return mapKnownEnglish(err.Error(), false)
+}
+
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if r >= 0x4E00 && r <= 0x9FFF {
+			return true
+		}
+	}
+	return false
+}
+
 // MemoryConflictError carries the server's latest memory snapshot on 409 ERR_CONFLICT
 // so the UI preserves the user's draft and offers side-by-side resolution.
 type MemoryConflictError struct {

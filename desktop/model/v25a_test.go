@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1157,5 +1158,52 @@ func TestFormatArchivedReasonLabel_UnknownSingleWordASCII(t *testing.T) {
 	}
 	if got := FormatArchivedReasonLabel("手动归档"); got != "手动归档" {
 		t.Fatalf("expected Chinese reason preserved, got %q", got)
+	}
+}
+
+func TestBotByIDConcurrentRaceAndRevertErrorFormatting(t *testing.T) {
+	// Item 1: BotByID must be race-free against concurrent upsertBotLocal background updates.
+	app := NewAppState(nil, nil, nil)
+	app.SetDispatch(func(fn func()) { fn() })
+	defer app.Shutdown()
+	app.SetBots([]protocol.BotDTO{{ID: "bot-race", Name: "Initial"}})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			app.upsertBotLocal(protocol.BotDTO{ID: "bot-race", Name: "Updated"})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			b := app.BotByID("bot-race")
+			if b == nil || b.ID != "bot-race" {
+				t.Errorf("expected bot-race from BotByID, got %+v", b)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	// Item 2: RevertRevision 409 errors strip ERR_CONFLICT: and localize English messages.
+	if got := FormatMemoryActionError(&APIError{
+		StatusCode: http.StatusConflict,
+		Code:       protocol.ErrConflict,
+		Message:    "revision has already been reverted",
+	}); got != "该整理记录此前已撤销" {
+		t.Fatalf("expected localized already-reverted message, got %q", got)
+	}
+	if got := FormatMemoryActionError(&APIError{
+		StatusCode: http.StatusConflict,
+		Code:       protocol.ErrConflict,
+		Message:    "无法撤销：涉及的记忆已被后续修改",
+	}); got != "无法撤销：涉及的记忆已被后续修改" {
+		t.Fatalf("expected Chinese conflict message without ERR_CONFLICT prefix, got %q", got)
+	}
+	if got := FormatMemoryActionError(errors.New("ERR_CONFLICT: revision already been reverted")); got != "该整理记录此前已撤销" {
+		t.Fatalf("expected plain ERR_CONFLICT stripped & localized, got %q", got)
 	}
 }

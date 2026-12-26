@@ -603,6 +603,12 @@ func TestMemorySleep_Disabled403AndManualCooldown429(t *testing.T) {
 	if secs <= 0 {
 		t.Fatalf("expected positive details.retry_after_seconds, got %+v", appErr2.Details)
 	}
+	// Slight backward clock skew (elapsed < 0) must still enforce cooldown rather than bypassing it.
+	_, errSkew := sc.RunForUser(ctx, u1.ID, store.MemorySleepTriggerManual, now.Add(-5*time.Second))
+	var appErrSkew *httpx.AppError
+	if errSkew == nil || !errorsAsAppErr(errSkew, &appErrSkew) || appErrSkew.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on backward clock skew within cooldown, got %v", errSkew)
+	}
 	_ = memSvc
 }
 

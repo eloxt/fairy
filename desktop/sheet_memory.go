@@ -59,22 +59,7 @@ func formatMemoryPanelWarning(raw string) string {
 }
 
 func formatMemoryActionError(err error) string {
-	if err == nil {
-		return ""
-	}
-	var apiErr *model.APIError
-	if errors.As(err, &apiErr) {
-		lower := strings.ToLower(apiErr.Message + " " + string(apiErr.Code))
-		if apiErr.Code == protocol.ErrMemoryBudgetExceeded ||
-			(apiErr.StatusCode == 422 && (strings.Contains(lower, "budget") || strings.Contains(lower, "buffer") || strings.Contains(lower, "token") || strings.Contains(lower, "full") || strings.Contains(lower, "limit"))) {
-			return "记忆已满，请先清理几条后再添加"
-		}
-	}
-	lower := strings.ToLower(err.Error())
-	if strings.Contains(lower, "soft buffer") || strings.Contains(lower, "memory_budget_exceeded") || strings.Contains(lower, "hot memory full") || strings.Contains(lower, "token limit") {
-		return "记忆已满，请先清理几条后再添加"
-	}
-	return err.Error()
+	return model.FormatMemoryActionError(err)
 }
 
 func extractSnapshotText(snap any) string {
@@ -1092,6 +1077,7 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 		initialDraft = initialConflict.DraftContent
 	}
 	open := ui.NewSignal(matchesWindow(initialConflict))
+	sh.BindBlockingModal(open)
 	mergedDraft := ui.NewSignal(initialDraft)
 	conflictErr := ui.NewSignal("")
 	submitting := ui.NewSignal(false)
