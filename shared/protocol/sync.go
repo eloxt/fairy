@@ -101,12 +101,23 @@ type RunStartedEventData struct {
 	AssistantMessageID string `json:"assistant_message_id"`
 }
 
+// RunFinishedReason distinguishes genuine turn completion from defensive state resets.
+type RunFinishedReason string
+
+const (
+	RunFinishedReasonCompleted RunFinishedReason = "completed"
+	RunFinishedReasonStopped   RunFinishedReason = "stopped"
+	RunFinishedReasonFailed    RunFinishedReason = "failed"
+	RunFinishedReasonReset     RunFinishedReason = "reset"
+)
+
 type RunFinishedEventData struct {
-	BotID              string        `json:"bot_id"`
-	RunID              string        `json:"run_id"`
-	AssistantMessageID string        `json:"assistant_message_id,omitempty"`
-	Status             MessageStatus `json:"status"`
-	Preview            string        `json:"preview,omitempty"`
+	BotID              string            `json:"bot_id"`
+	RunID              string            `json:"run_id"`
+	AssistantMessageID string            `json:"assistant_message_id,omitempty"`
+	Status             MessageStatus     `json:"status"`
+	Reason             RunFinishedReason `json:"reason,omitempty"`
+	Preview            string            `json:"preview,omitempty"`
 }
 
 type MessageCreatedEventData struct {

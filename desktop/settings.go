@@ -5,18 +5,37 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/eloxt/fairy/desktop/buildinfo"
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/desktop/quickchat"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-var pwdSuccessDismissDelay = 1500 * time.Millisecond
+var (
+	pwdSuccessDismissDelay        = 1500 * time.Millisecond
+	diagExportSuccessDismissDelay = 1500 * time.Millisecond
+)
+
+func defaultSaveDiagnosticLogFile(defaultName string) (string, error) {
+	if strings.TrimSpace(defaultName) == "" {
+		defaultName = "fairy-diagnostics.txt"
+	}
+	return mygo.Dialog.Save(mygo.SaveDialogOptions{
+		Title:       "导出诊断日志",
+		DefaultPath: defaultName,
+		Filters: []mygo.FileFilter{
+			{Name: "文本文件", Extensions: []string{"txt"}},
+		},
+	})
+}
 
 func renderSettingsView(sh *ShellUI) {
 	ctx := ui.Current()
@@ -617,10 +636,12 @@ func formatQuietHourOptionStr(raw string) string {
 	return model.FormatQuietHourOption(h)
 }
 
-// renderPersonalPrefsTab implements "设置 → 通用" with 3 Inset Groups:
-// 1. 外观与更新
+// renderPersonalPrefsTab implements "设置 → 通用" with 4 Inset Groups (V5.2):
+// 1. 外观
 // 2. 通知 (V2.5-A 本地安静时段)
 // 3. 快捷键 (V2.5-B 瞬时悬浮问 QuickChat + 全局唤起 Fairy)
+// 4. 关于与更新 (V2.5-C 方案 A+ 内嵌更新卡片)
+// Plus a subtle bottom row for privacy-first local diagnostic log export.
 func renderPersonalPrefsTab(sh *ShellUI) {
 	appearanceIdx := ui.NewSignal(appearanceModeToIndex(sh.App.Appearance.Peek()))
 	autoUpdate := ui.NewSignal(sh.App.AutoUpdate.Peek())
@@ -656,6 +677,83 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 	mainConflictMsg := ui.NewSignal("")
 	statusMsg := ui.NewSignal("")
 	errMsg := ui.NewSignal("")
+	diagExportBusy := ui.NewSignal(false)
+	diagStatusMsg := ui.NewSignal("")
+	var tabClosed atomic.Bool
+	var diagStatusGen atomic.Uint64
+	var diagTimerMu atomic.Pointer[time.Timer]
+
+	ui.OnCleanup(func() {
+		tabClosed.Store(true)
+		if t := diagTimerMu.Swap(nil); t != nil {
+			t.Stop()
+		}
+	})
+
+	handleExportDiagnostics := func() {
+		if diagExportBusy.Peek() {
+			return
+		}
+		saver := sh.SaveDiagnosticLogFile
+		if saver == nil {
+			saver = defaultSaveDiagnosticLogFile
+		}
+		diagExportBusy.Set(true)
+		errMsg.Set("")
+		diagStatusMsg.Set("")
+		go func() {
+			dest, saveErr := saver("fairy-diagnostics.txt")
+			if saveErr != nil {
+				sh.App.RunOnUI(func() {
+					if tabClosed.Load() {
+						return
+					}
+					diagExportBusy.Set(false)
+					errMsg.Set("导出诊断日志失败，请稍后重试")
+				})
+				return
+			}
+			if strings.TrimSpace(dest) == "" {
+				sh.App.RunOnUI(func() {
+					if tabClosed.Load() {
+						return
+					}
+					diagExportBusy.Set(false)
+				})
+				return
+			}
+			var writeErr error
+			if sh.Rearview != nil {
+				writeErr = sh.Rearview.ExportToFile(dest)
+			}
+			sh.App.RunOnUI(func() {
+				if tabClosed.Load() {
+					return
+				}
+				diagExportBusy.Set(false)
+				if writeErr != nil {
+					errMsg.Set("导出诊断日志失败，请稍后重试")
+					return
+				}
+				gen := diagStatusGen.Add(1)
+				diagStatusMsg.Set("诊断日志已导出")
+				if old := diagTimerMu.Swap(nil); old != nil {
+					old.Stop()
+				}
+				t := time.AfterFunc(diagExportSuccessDismissDelay, func() {
+					if tabClosed.Load() {
+						return
+					}
+					sh.App.RunOnUI(func() {
+						if !tabClosed.Load() && diagStatusGen.Load() == gen {
+							diagStatusMsg.Set("")
+						}
+					})
+				})
+				diagTimerMu.Store(t)
+			})
+		}()
+	}
 
 	persistQuietHours := func(enabled bool, startRaw, endRaw string) {
 		startH, err1 := strconv.Atoi(strings.TrimSpace(startRaw))
@@ -839,22 +937,12 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), statusMsg)
 		})
 
-		// Section 1: 外观与更新 (0 internal dividers)
+		// Section 1: 外观
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("外观与更新", nil)
+			sectionHeader("外观", nil)
 			insetGroup(func() {
 				insetRow("外观", "", false, func() {
 					ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观").Style(s.Width(210))
-				})
-				insetRow("自动检查更新", "当前版本 v1.0.0", true, func() {
-					textLinkBtn("检查更新", s.Palette.Accent, func() {
-						if sh.OnCheckUpdates != nil {
-							sh.OnCheckUpdates()
-						} else {
-							statusMsg.Set("当前已是最新版本")
-						}
-					})
-					ui.Switch(autoUpdate, "").Label("自动检查更新")
 				})
 			})
 		})
@@ -920,6 +1008,372 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 				ui.Show(func() bool { return mainConflictMsg.Get() != "" }, func() {
 					ui.Box().Style(s.Width(s.Fill), s.Padding(0, 16, 10, 16)).Children(func() {
 						flatInlineNoticeSig(reauthBadgeTextColor(), reauthBadgeBgColor(), mainConflictMsg)
+					})
+				})
+			})
+		})
+
+		// Section 4: 关于与更新 (V2.5-C 方案 A+ 内嵌更新卡片)
+		renderAboutAndUpdatesSection(sh, autoUpdate)
+
+		// Subtle bottom row: 导出诊断日志 (V2.5-C 本地脱敏诊断轨迹，仅用户主动导出)
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			insetGroup(func() {
+				insetRow(
+					"导出诊断日志",
+					"仅包含脱敏后的运行状态与操作轨迹，不含任何聊天内容、文件路径或凭据，不会自动上传",
+					false,
+					func() {
+						ui.ButtonBase().
+							Label(func() string {
+								if diagExportBusy.Get() {
+									return "导出中…"
+								}
+								return "导出…"
+							}).
+							Disabled(diagExportBusy).
+							Style(
+								s.Padding(6, 13),
+								s.Radius(sh.ControlRadius()),
+								s.Background(elevatedSurfaceColor()),
+								s.BorderWidth(1),
+								s.BorderColor(btnBorderColor()),
+								s.Hover(s.Background(hoverSurfaceColor())),
+								s.Pressed(s.Scale(0.96)),
+								s.Disabled(s.Opacity(0.45)),
+								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+							).
+							OnClick(handleExportDiagnostics).
+							Children(func() {
+								ui.Text(func() string {
+									if diagExportBusy.Get() {
+										return "导出中…"
+									}
+									return "导出…"
+								}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+							})
+					},
+				)
+				ui.Show(func() bool { return diagStatusMsg.Get() != "" }, func() {
+					ui.Box().Style(s.Width(s.Fill), s.Padding(0, 16, 12, 16)).Children(func() {
+						flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), diagStatusMsg)
+					})
+				})
+			})
+		})
+	})
+}
+
+func updateRowSubtitle(snap UpdateSnapshot, autoOn bool) string {
+	switch snap.Status {
+	case UpdateStatusChecking:
+		return msgUpdateChecking
+	case UpdateStatusUpToDate:
+		return msgUpdateUpToDate
+	case UpdateStatusUnconfigured:
+		return msgUpdateUnconfigured
+	case UpdateStatusAvailable:
+		if snap.AvailableVersion != "" {
+			return "发现新版本 Fairy " + snap.AvailableVersion
+		}
+		return "发现新版本"
+	case UpdateStatusMandatoryRequired:
+		return msgUpdateMandatorySubtitle
+	case UpdateStatusDownloading:
+		if snap.Message != "" {
+			return snap.Message
+		}
+		return fmt.Sprintf("正在下载更新… %d%%", snap.DownloadPercent)
+	case UpdateStatusVerifying:
+		return "正在校验安装包…"
+	case UpdateStatusReadyToRelaunch:
+		return msgUpdateReadyToRelaunch
+	case UpdateStatusVerifyFailed:
+		return msgUpdateVerifyFailed
+	case UpdateStatusFallbackFolderOpened:
+		return "已下载新版安装包，请手动覆盖后重启"
+	case UpdateStatusCheckFailed:
+		if snap.Message != "" {
+			return snap.Message
+		}
+		return msgUpdateCheckFailed
+	default:
+		if autoOn {
+			return "自动检查更新已开启"
+		}
+		return "自动检查更新已关闭"
+	}
+}
+
+func shouldShowEmbeddedUpdateCard(st UpdateStatus) bool {
+	switch st {
+	case UpdateStatusUnconfigured,
+		UpdateStatusAvailable,
+		UpdateStatusMandatoryRequired,
+		UpdateStatusDownloading,
+		UpdateStatusVerifying,
+		UpdateStatusReadyToRelaunch,
+		UpdateStatusVerifyFailed,
+		UpdateStatusFallbackFolderOpened,
+		UpdateStatusCheckFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
+	getSnap := func() UpdateSnapshot {
+		if sh.Updater == nil {
+			return UpdateSnapshot{Status: UpdateStatusIdle}
+		}
+		return sh.Updater.State.Get()
+	}
+	checkBusyMemo := ui.NewMemo(func() bool {
+		st := getSnap().Status
+		return st == UpdateStatusChecking || st == UpdateStatusDownloading || st == UpdateStatusVerifying
+	})
+	triggerManualCheck := func() {
+		if sh.OnCheckUpdates != nil {
+			sh.OnCheckUpdates()
+			return
+		}
+		if sh.Updater != nil {
+			sh.Updater.CheckNow(true)
+		}
+	}
+
+	ui.Column().Style(s.Width(s.Fill)).Children(func() {
+		sectionHeader("关于与更新", nil)
+		insetGroup(func() {
+			// Primary row: Fairy <version> + dynamic status subtitle | 检查更新 + 自动检查更新 Switch
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(13, 16),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(16),
+			).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+					ui.Text("Fairy "+buildinfo.DisplayVersion()).Style(
+						s.FontSize(13.5),
+						s.FontWeight(s.Medium),
+						s.TextColor(s.Palette.Text),
+					)
+					ui.Text(func() string {
+						return updateRowSubtitle(getSnap(), autoUpdate.Get())
+					}).Style(
+						s.FontSize(12),
+						s.TextColor(s.Palette.TextMuted),
+						tnumAttr(),
+					)
+				})
+				ui.Row().Style(s.Align(s.Center), s.Gap(12), s.NoShrink(true)).Children(func() {
+					ui.ButtonBase().
+						Label("检查更新").
+						Disabled(checkBusyMemo).
+						Style(
+							s.Padding(6, 12),
+							s.Radius(sh.ControlRadius()),
+							s.Background(elevatedSurfaceColor()),
+							s.BorderWidth(1),
+							s.BorderColor(btnBorderColor()),
+							s.Hover(s.Background(hoverSurfaceColor())),
+							s.Pressed(s.Scale(0.96)),
+							s.Disabled(s.Opacity(0.45)),
+							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+						).
+						OnClick(triggerManualCheck).
+						Children(func() {
+							ui.Text(func() string {
+								if getSnap().Status == UpdateStatusChecking {
+									return "检查中…"
+								}
+								return "检查更新"
+							}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+						})
+					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Text("自动更新").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						ui.Switch(autoUpdate, "").Label("自动检查更新")
+					})
+				})
+			})
+
+			// Non-intrusive embedded update card (V5.2)
+			ui.Show(func() bool { return shouldShowEmbeddedUpdateCard(getSnap().Status) }, func() {
+				insetGroupDivider()
+				ui.Box().Label("版本更新卡片").Style(
+					s.Width(s.Fill),
+					s.Padding(14, 16),
+				).Children(func() {
+					ui.Dynamic(func() {
+						snap := getSnap()
+						switch snap.Status {
+						case UpdateStatusUnconfigured:
+							// Owner + UI&UX requirement: gentle neutral inline notice, zero red box, zero technical terms.
+							flatInlineNotice(s.Palette.TextMuted, subtleFillColor(), msgUpdateUnconfigured)
+
+						case UpdateStatusCheckFailed:
+							msg := snap.Message
+							if msg == "" {
+								msg = msgUpdateCheckFailed
+							}
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), msg)
+								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ghostActionBtn(sh, "重试", triggerManualCheck)
+								})
+							})
+
+						case UpdateStatusVerifyFailed:
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), msgUpdateVerifyFailed)
+								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ghostActionBtn(sh, "重试", func() {
+										if sh.Updater != nil {
+											if snap.AvailableVersion != "" {
+												sh.Updater.StartUpdate()
+											} else {
+												sh.Updater.CheckNow(true)
+											}
+										}
+									})
+								})
+							})
+
+						case UpdateStatusAvailable, UpdateStatusMandatoryRequired:
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+										ui.Text("发现新版本 Fairy "+snap.AvailableVersion).Style(
+											s.FontSize(13.5),
+											s.FontWeight(s.Semibold),
+											s.TextColor(s.Palette.Text),
+										)
+										if snap.Mandatory {
+											statusPill("需要更新", reauthBadgeTextColor(), reauthBadgeBgColor())
+										}
+									})
+									if snap.ReleasedAt != "" {
+										ui.Text(snap.ReleasedAt).Style(s.FontSize(12), s.TextColor(textTertiaryColor()), tnumAttr())
+									}
+								})
+								if snap.Mandatory {
+									ui.Text(msgUpdateMandatorySubtitle).Style(
+										s.FontSize(12.5),
+										s.TextColor(reauthBadgeTextColor()),
+									)
+								}
+								if len(snap.ReleaseNotes) > 0 {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+										maxNotes := len(snap.ReleaseNotes)
+										if maxNotes > 4 {
+											maxNotes = 4
+										}
+										for i := 0; i < maxNotes; i++ {
+											ui.Text("• "+snap.ReleaseNotes[i]).Style(
+												s.FontSize(12.5),
+												s.TextColor(s.Palette.TextMuted),
+											)
+										}
+									})
+								}
+								ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+									primaryActionBtn(sh, "立即更新", nil, func() {
+										if sh.Updater != nil {
+											sh.Updater.StartUpdate()
+										}
+									})
+									if !snap.Mandatory {
+										ghostActionBtn(sh, "稍后提醒", func() {
+											if sh.Updater != nil {
+												sh.Updater.RemindLater()
+											}
+										})
+										textLinkBtn("跳过此版本", s.Palette.TextMuted, func() {
+											if sh.Updater != nil {
+												sh.Updater.SkipAvailableVersion()
+											}
+										})
+									}
+								})
+							})
+
+						case UpdateStatusDownloading, UpdateStatusVerifying:
+							pct := float32(snap.DownloadPercent)
+							if pct < 0 {
+								pct = 0
+							}
+							if pct > 100 {
+								pct = 100
+							}
+							label := snap.Message
+							if snap.Status == UpdateStatusVerifying {
+								label = "正在校验安装包…"
+								pct = 100
+							} else if label == "" {
+								label = fmt.Sprintf("正在下载更新… %d%%", snap.DownloadPercent)
+							}
+							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+								ui.Text(label).Style(
+									s.FontSize(12.5),
+									s.FontWeight(s.Medium),
+									s.TextColor(s.Palette.Text),
+									tnumAttr(),
+								)
+								ui.Box().Style(
+									s.Width(s.Fill),
+									s.Height(3),
+									s.Radius(99),
+									s.Background(subtleFillColor()),
+									s.Overflow(s.Clip),
+								).Children(func() {
+									if pct > 0 {
+										ui.Box().Style(
+											s.Width(s.Percent(pct)),
+											s.Height(s.Fill),
+											s.Radius(99),
+											s.Background(s.Palette.Accent),
+										)
+									}
+								})
+							})
+
+						case UpdateStatusReadyToRelaunch:
+							title := msgUpdateReadyToRelaunch
+							if snap.AvailableVersion != "" {
+								title = fmt.Sprintf("Fairy %s 已准备就绪，重启后生效", snap.AvailableVersion)
+							}
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								flatInlineNotice(emeraldBadgeTextColor(), emeraldBadgeBgColor(), title)
+								ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+									primaryActionBtn(sh, "立即重启完成更新", nil, func() {
+										if sh.Updater != nil {
+											sh.Updater.RelaunchNow()
+										}
+									})
+									if !snap.Mandatory {
+										ghostActionBtn(sh, "稍后重启", func() {
+											if sh.Updater != nil {
+												sh.Updater.RemindLater()
+											}
+										})
+									}
+								})
+							})
+
+						case UpdateStatusFallbackFolderOpened:
+							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), msgUpdateFallbackReadOnly)
+								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ghostActionBtn(sh, "打开安装包文件夹", func() {
+										if sh.Updater != nil {
+											sh.Updater.RevealFallbackInstaller()
+										}
+									})
+								})
+							})
+						}
 					})
 				})
 			})

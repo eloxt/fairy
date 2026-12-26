@@ -334,3 +334,8 @@ func (a *App) Bootstrap(ctx context.Context) error {
 	a.ConnectorSvc.WarnIfInsecureOAuthCallback(ctx, a.logger, !a.Config.IsDevEnv())
 	return nil
 }
+
+// RunStartupRecovery executes bounded 30-minute crash/restart convergence before serving traffic.
+func (a *App) RunStartupRecovery(ctx context.Context) (StartupRecoveryReport, error) {
+	return RunStartupRecovery(ctx, a.Store, a.Bus, a.SchedulerSvc, time.Now().UTC(), a.logger)
+}

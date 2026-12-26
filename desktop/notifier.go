@@ -297,7 +297,7 @@ func (d *DesktopShell) InitTrayAndNotifications() {
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "瞬时悬浮问（QuickChat）", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ToggleQuickChat() }},
 		{Label: "显示 Fairy 主窗口", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ShowAndFocus() }},
-		updaterMenuItem(),
+		updaterMenuItem(d.sh),
 		mygo.Separator(),
 		{Label: "退出 Fairy", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.RequestQuit() }},
 	})

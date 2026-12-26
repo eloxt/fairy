@@ -1014,7 +1014,9 @@ func (m *MemoryStore) CreateBot(_ context.Context, b Bot) (Bot, error) {
 	if b.CreatedAt.IsZero() {
 		b.CreatedAt = now
 	}
-	b.UpdatedAt = now
+	if b.UpdatedAt.IsZero() {
+		b.UpdatedAt = now
+	}
 	m.state.bots[b.ID] = b
 	return b, nil
 }

@@ -336,22 +336,38 @@ func renderSidebar(sh *ShellUI) {
 						}
 					})
 				})
-				ui.ButtonBase().
-					Label("设置").
-					Tooltip("打开设置 (" + sh.ShortcutLabel("⌘,", "Ctrl+,") + ")").
-					Style(
-						s.Size(36),
-						s.Radius(999),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						s.Hover(s.Background(sidebarHoverColor())),
-						s.Pressed(s.Scale(0.93)),
-						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
-					).
-					OnClick(openSettings).
-					Children(func() {
-						renderUserAvatarCircle(sh, 32, 13, "侧栏用户头像")
+				ui.Box().Style(s.NoShrink(true)).Children(func() {
+					ui.ButtonBase().
+						Label("设置").
+						Tooltip("打开设置 (" + sh.ShortcutLabel("⌘,", "Ctrl+,") + ")").
+						Style(
+							s.Size(36),
+							s.Radius(999),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Hover(s.Background(sidebarHoverColor())),
+							s.Pressed(s.Scale(0.93)),
+							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+						).
+						OnClick(openSettings).
+						Children(func() {
+							renderUserAvatarCircle(sh, 32, 13, "侧栏用户头像")
+						})
+					ui.Show(func() bool {
+						return sh.Updater != nil && sh.Updater.State.Get().HasUpdateBadge
+					}, func() {
+						ui.Box().Label("有新版本可用").Style(
+							s.Position(s.Absolute),
+							s.Top(2),
+							s.Right(2),
+							s.Size(6),
+							s.Radius(999),
+							s.Background(s.Palette.Danger),
+							s.BorderWidth(1.5),
+							s.BorderColor(sidebarSurfaceColor()),
+						).PassThrough(true)
 					})
+				})
 			})
 		}, func() {
 			// Expanded footer (NO top border divider)
@@ -380,7 +396,23 @@ func renderSidebar(sh *ShellUI) {
 					).
 					OnClick(openSettings).
 					Children(func() {
-						renderUserAvatarCircle(sh, 30, 12, "侧栏用户头像")
+						ui.Box().Style(s.NoShrink(true)).Children(func() {
+							renderUserAvatarCircle(sh, 30, 12, "侧栏用户头像")
+							ui.Show(func() bool {
+								return sh.Updater != nil && sh.Updater.State.Get().HasUpdateBadge
+							}, func() {
+								ui.Box().Label("有新版本可用").Style(
+									s.Position(s.Absolute),
+									s.Top(-1),
+									s.Right(-1),
+									s.Size(6),
+									s.Radius(999),
+									s.Background(s.Palette.Danger),
+									s.BorderWidth(1.5),
+									s.BorderColor(sidebarSurfaceColor()),
+								).PassThrough(true)
+							})
+						})
 						ui.Dynamic(func() {
 							nick := "设置"
 							if u := sh.App.CurrentUser.Get(); u != nil && strings.TrimSpace(u.Nickname) != "" {

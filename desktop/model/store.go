@@ -154,9 +154,11 @@ type LocalPrefs struct {
 	SidebarCompact      bool     // 88px icon-only rail mode, default false
 	InspectorWidth      float32  // 248..420, default 282
 	CollapsedSectionIDs []string // locally remembered collapsed section IDs
-	QuietHoursEnabled   bool     // V2.5-A local quiet hours (default false)
-	QuietHoursStart     int      // 0..23, default 23 (23:00)
-	QuietHoursEnd       int      // 0..23, default 8 (08:00)
+	QuietHoursEnabled    bool     // V2.5-A local quiet hours (default false)
+	QuietHoursStart      int      // 0..23, default 23 (23:00)
+	QuietHoursEnd        int      // 0..23, default 8 (08:00)
+	SkippedUpdateVersion string   // V2.5-C skipped update semver (non-mandatory only)
+	LastUpdateCheckAt    int64    // V2.5-C last update check unix timestamp
 }
 
 // LocalStore provides zero-cgo SQLite local caching isolated strictly by user_id.
@@ -609,6 +611,14 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 			p.QuietHoursEnd = NormalizeQuietHour(n, DefaultQuietHoursEnd)
 		}
 	}
+	if v, err := s.getMeta("skipped_update_version"); err == nil {
+		p.SkippedUpdateVersion = strings.TrimSpace(v)
+	}
+	if v, err := s.getMeta("last_update_check_at"); err == nil && strings.TrimSpace(v) != "" {
+		if ts, parseErr := strconv.ParseInt(strings.TrimSpace(v), 10, 64); parseErr == nil && ts >= 0 {
+			p.LastUpdateCheckAt = ts
+		}
+	}
 	return p, nil
 }
 
@@ -700,6 +710,12 @@ func (s *LocalStore) SavePrefs(p LocalPrefs) error {
 		return err
 	}
 	if err := s.setMeta("quiet_hours_end", strconv.Itoa(NormalizeQuietHour(p.QuietHoursEnd, DefaultQuietHoursEnd))); err != nil {
+		return err
+	}
+	if err := s.setMeta("skipped_update_version", strings.TrimSpace(p.SkippedUpdateVersion)); err != nil {
+		return err
+	}
+	if err := s.setMeta("last_update_check_at", strconv.FormatInt(p.LastUpdateCheckAt, 10)); err != nil {
 		return err
 	}
 	return nil

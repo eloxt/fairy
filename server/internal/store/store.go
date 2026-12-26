@@ -532,4 +532,9 @@ type Store interface {
 	ClaimAndMarkScheduledSendSent(ctx context.Context, id string, now time.Time) (BotScheduledSend, bool, error)
 	SetScheduledSendMessageID(ctx context.Context, id, msgID string, now time.Time) error
 	MarkScheduledSendFailed(ctx context.Context, id, errMsg string, now time.Time) (BotScheduledSend, error)
+
+	// V2.5-C: Bounded 30-minute startup recovery queries (strictly scoped by updated_at >= since).
+	FailStaleExecutingToolApprovalsSince(ctx context.Context, since, staleBefore time.Time, errMsg string, now time.Time, limit int) ([]ToolApproval, error)
+	ListStaleStreamingMessages(ctx context.Context, since time.Time, limit int) ([]Message, error)
+	ListBotsWithActiveRunSince(ctx context.Context, since time.Time, limit int) ([]Bot, error)
 }

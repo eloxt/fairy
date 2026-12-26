@@ -216,6 +216,7 @@ func (s *Service) finalizeAwaitingQuestion(
 			RunID:              rs.runID,
 			AssistantMessageID: assistantMsg.ID,
 			Status:             protocol.MessageStatusAwaitingQuestion,
+			Reason:             protocol.RunFinishedReasonCompleted,
 			Preview:            preview,
 		},
 	})

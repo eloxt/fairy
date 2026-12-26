@@ -932,6 +932,24 @@ func (s *Service) StopRun(ctx context.Context, userID, runID string) (protocol.S
 		}
 	}
 
+	// If the run was only discovered via a stale DB active_run_id (not in live memory/cache and never finished),
+	// defensively clear the stale lock and emit a reset-only UserEventRunFinished so clients do not trigger completion side-effects.
+	if !finalMeta.Finished && s.cache != nil {
+		if _, found, _ := s.cache.GetRunMeta(ctx, runID); !found && finalMeta.BotID != "" {
+			_ = s.store.UpdateBotActiveRun(ctx, userID, finalMeta.BotID, nil)
+			_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+				Event:  protocol.UserEventRunFinished,
+				UserID: userID,
+				Data: protocol.RunFinishedEventData{
+					BotID:  finalMeta.BotID,
+					RunID:  runID,
+					Status: protocol.MessageStatusStopped,
+					Reason: protocol.RunFinishedReasonReset,
+				},
+			})
+		}
+	}
+
 	status := finalMeta.FinalStatus
 	if status == "" {
 		status = protocol.MessageStatusStopped
@@ -1534,6 +1552,7 @@ func (s *Service) finishTurnResult(
 				RunID:              rs.runID,
 				AssistantMessageID: assistantMsg.ID,
 				Status:             protocol.MessageStatusStopped,
+				Reason:             protocol.RunFinishedReasonStopped,
 				Preview:            preview,
 			},
 		})
@@ -1591,6 +1610,7 @@ func (s *Service) finishTurnResult(
 					RunID:              rs.runID,
 					AssistantMessageID: assistantMsg.ID,
 					Status:             protocol.MessageStatusCompleted,
+					Reason:             protocol.RunFinishedReasonCompleted,
 					Preview:            preview,
 				},
 				NotificationSummary: strings.TrimSpace(result.NotificationSummary),
@@ -1650,6 +1670,7 @@ func (s *Service) finalizeEmptyCanceled(
 			BotID:  bot.ID,
 			RunID:  rs.runID,
 			Status: protocol.MessageStatusStopped,
+			Reason: protocol.RunFinishedReasonStopped,
 		},
 	})
 }
@@ -1729,6 +1750,7 @@ func (s *Service) finalizeFailed(
 					BotID:  bot.ID,
 					RunID:  rs.runID,
 					Status: protocol.MessageStatusFailed,
+					Reason: protocol.RunFinishedReasonFailed,
 				},
 			})
 			return
@@ -1784,6 +1806,7 @@ func (s *Service) finalizeFailed(
 			RunID:              rs.runID,
 			AssistantMessageID: assistantMsg.ID,
 			Status:             protocol.MessageStatusFailed,
+			Reason:             protocol.RunFinishedReasonFailed,
 		},
 	})
 }

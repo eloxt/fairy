@@ -348,6 +348,7 @@ func (s *Service) finalizeAwaitingApproval(
 			RunID:              rs.runID,
 			AssistantMessageID: assistantMsg.ID,
 			Status:             protocol.MessageStatusAwaitingApproval,
+			Reason:             protocol.RunFinishedReasonCompleted,
 			Preview:            preview,
 		},
 	})

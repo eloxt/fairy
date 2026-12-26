@@ -19,6 +19,7 @@ import (
 	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/desktop/quickchat"
+	"github.com/eloxt/fairy/desktop/rearview"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -108,6 +109,10 @@ type ShellUI struct {
 	// V2.5-B QuickChat Global Instant Floating Panel Manager.
 	QuickChat *QuickChatManager
 
+	// V2.5-C Plan A+ Signed Auto-Updater & Privacy-First Local Rearview Ledger.
+	Updater  *UpdateManager
+	Rearview *rearview.Ledger
+
 	// WindowFocused tracks whether the main desktop window currently has OS focus (P0-2).
 	// Defaults to true so headless UI tests run identically to a focused window.
 	WindowFocused *ui.Signal[bool]
@@ -135,6 +140,7 @@ type ShellUI struct {
 	OpenAccessibilitySettings   func() error
 	SaveAttachmentFile          func(defaultName string) (string, error)
 	SaveCSVFile                 func(defaultName string) (string, error)
+	SaveDiagnosticLogFile       func(defaultName string) (string, error)
 	WriteClipboard              func(text string)
 	OpenLocalFile               func(path string) error
 	RevealLocalPath             func(path string) error
@@ -239,6 +245,7 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		OpenScreenRecordingSettings: clienttools.OpenScreenRecordingSettings,
 		SaveAttachmentFile:          defaultSaveAttachmentFile,
 		SaveCSVFile:                 defaultSaveCSVFile,
+		SaveDiagnosticLogFile:       defaultSaveDiagnosticLogFile,
 		WriteClipboard:              mygo.Clipboard.WriteText,
 		OpenLocalFile:               defaultOpenLocalFile,
 		RevealLocalPath:             defaultRevealLocalPath,
@@ -255,6 +262,8 @@ func NewShellUI(app *model.AppState) *ShellUI {
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
 	sh.QuickChat = NewQuickChatManager(sh)
+	sh.Rearview = rearview.NewLedger("")
+	sh.Updater = NewUpdateManager(app, sh.Rearview)
 	nativeProber := quickchat.NewNativeProber()
 	sh.CheckAccessibility = nativeProber.CheckAccessibility
 	sh.OpenAccessibilitySettings = nativeProber.OpenAccessibilitySettings

@@ -359,6 +359,7 @@ type AppState struct {
 	cachedMessagesBotID string
 	cachedMessages      []protocol.MessageDTO
 	cachedBotMessages   map[string][]protocol.MessageDTO
+	ledger              *MessageLedger
 	cachedConflict      *MemoryConflictDraft
 	avatarSeq             uint64
 	avatarCacheKey        string
@@ -404,6 +405,7 @@ type AppState struct {
 	OnUnreadChanged           func(totalUnread int64)
 	OnBotDeleted              func(botID string)
 	HasOpenWindowForBot       func(botID string) bool
+	OnVanishGuarded           func(botID string, preservedIDs []string)
 
 	// --- Reactive Signals ---
 	ServerURL           *ui.Signal[string]
@@ -538,6 +540,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		deletedBots:               make(map[string]bool),
 		deletedSections:           make(map[string]bool),
 		cachedBotMessages:         make(map[string][]protocol.MessageDTO),
+		ledger:                    NewMessageLedger(),
 		thumbBytes:                make(map[string][]byte),
 		thumbETags:                make(map[string]string),
 		thumbBotIDs:               make(map[string]string),
@@ -633,7 +636,17 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	client.SetOnAuthRevoked(func(code protocol.ErrorCode, message string) {
 		st.HandleAccountRevoked(code, message)
 	})
+	st.ledger.SetOnVanishGuarded(func(botID string, preservedIDs []string) {
+		if st.OnVanishGuarded != nil {
+			st.OnVanishGuarded(botID, preservedIDs)
+		}
+	})
 	return st
+}
+
+// Ledger returns the desktop MessageLedger enforcing monotonic timeline updates and VanishGuard.
+func (s *AppState) Ledger() *MessageLedger {
+	return s.ledger
 }
 
 // fallbackUIMu serializes headless/test Signal mutations across all AppState instances in the
@@ -932,6 +945,9 @@ func (s *AppState) deleteCachedBot(botID string) (nextID string, wasSelected boo
 
 func (s *AppState) setCachedMessages(botID string, msgs []protocol.MessageDTO) {
 	cp := append([]protocol.MessageDTO(nil), msgs...)
+	if s.ledger != nil && botID != "" {
+		cp = s.ledger.SetHydratedCache(botID, cp)
+	}
 	s.mu.Lock()
 	s.cachedMessagesBotID = botID
 	s.cachedMessages = cp
@@ -947,6 +963,9 @@ func (s *AppState) setCachedBotMessages(botID string, msgs []protocol.MessageDTO
 		return
 	}
 	cp := append([]protocol.MessageDTO(nil), msgs...)
+	if s.ledger != nil {
+		s.ledger.ReplaceSnapshot(botID, cp)
+	}
 	s.mu.Lock()
 	if s.cachedBotMessages == nil {
 		s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
@@ -959,11 +978,19 @@ func (s *AppState) mergeCachedBotMessages(botID string, incoming []protocol.Mess
 	if botID == "" {
 		return
 	}
+	var next []protocol.MessageDTO
+	if s.ledger != nil {
+		next = s.ledger.ApplyLiveWrite(botID, incoming...)
+	}
 	s.mu.Lock()
 	if s.cachedBotMessages == nil {
 		s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
 	}
-	s.cachedBotMessages[botID] = mergeMessagesBySeq(s.cachedBotMessages[botID], incoming)
+	if len(next) > 0 {
+		s.cachedBotMessages[botID] = next
+	} else {
+		s.cachedBotMessages[botID] = mergeMessagesBySeq(s.cachedBotMessages[botID], incoming)
+	}
 	s.mu.Unlock()
 }
 
@@ -992,6 +1019,9 @@ func (s *AppState) mergeCachedMessagesIfSelected(botID string, incoming []protoc
 func (s *AppState) removeCachedMessage(botID, msgID string) {
 	if msgID == "" {
 		return
+	}
+	if s.ledger != nil {
+		s.ledger.MarkTombstone(botID, msgID)
 	}
 	s.mu.Lock()
 	if botID == "" || s.cachedMessagesBotID == botID {
@@ -1158,6 +1188,9 @@ func (s *AppState) peekBotState(botID string) *BotChatState {
 }
 
 func (s *AppState) deleteBotState(botID string) {
+	if s.ledger != nil {
+		s.ledger.ResetBot(botID)
+	}
 	s.mu.Lock()
 	delete(s.botStates, botID)
 	s.mu.Unlock()
@@ -1205,6 +1238,76 @@ func (s *AppState) SetServerURL(raw string) {
 // UpdateGeneralPrefs updates non-server general preferences (global shortcut & auto-update).
 func (s *AppState) UpdateGeneralPrefs(shortcut string, autoUpdate bool) error {
 	return s.UpdatePrefs("", shortcut, autoUpdate)
+}
+
+// AutoUpdateEnabled returns the single-source SQLite-backed AutoUpdate preference safely from any goroutine.
+func (s *AppState) AutoUpdateEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	on := s.prefs.AutoUpdate
+	s.mu.RUnlock()
+	return on
+}
+
+// SkippedUpdateVersion returns the persisted non-mandatory update version skipped by the user.
+func (s *AppState) SkippedUpdateVersion() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	v := s.prefs.SkippedUpdateVersion
+	s.mu.RUnlock()
+	return v
+}
+
+// SetSkippedUpdateVersion persists the skipped update semver in SQLite AppPreferences.
+func (s *AppState) SetSkippedUpdateVersion(ver string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.prefs.SkippedUpdateVersion = strings.TrimPrefix(strings.TrimSpace(ver), "v")
+	p := s.prefs
+	s.mu.Unlock()
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// LastUpdateCheckAt returns the timestamp of the last successful update check (zero if never).
+func (s *AppState) LastUpdateCheckAt() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	s.mu.RLock()
+	ts := s.prefs.LastUpdateCheckAt
+	s.mu.RUnlock()
+	if ts <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(ts, 0).UTC()
+}
+
+// SetLastUpdateCheckAt records the timestamp of the last successful update check in SQLite.
+func (s *AppState) SetLastUpdateCheckAt(at time.Time) error {
+	if s == nil {
+		return nil
+	}
+	ts := int64(0)
+	if !at.IsZero() {
+		ts = at.UTC().Unix()
+	}
+	s.mu.Lock()
+	s.prefs.LastUpdateCheckAt = ts
+	p := s.prefs
+	s.mu.Unlock()
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
 }
 
 func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) error {
@@ -2519,21 +2622,14 @@ func mergeUIBlockSnapshots(serverBlocks, localBlocks []protocol.UIBlockDTO) []pr
 // background refreshes never regress terminal approval/question states or discard live SSE
 // UIBlocks, TodoItems, streaming text, or freshly sent messages belonging to an active run.
 func (s *AppState) reconcileLoadedMessages(botID string, serverMsgs []protocol.MessageDTO) []protocol.MessageDTO {
+	return s.reconcileLoadedMessagesAt(botID, serverMsgs, time.Time{})
+}
+
+func (s *AppState) reconcileLoadedMessagesAt(botID string, serverMsgs []protocol.MessageDTO, fetchStartedAt time.Time) []protocol.MessageDTO {
 	s.mu.RLock()
 	localMsgs := append([]protocol.MessageDTO(nil), s.cachedBotMessages[botID]...)
 	activeRun := s.activeRuns[botID]
 	s.mu.RUnlock()
-
-	if len(localMsgs) == 0 && activeRun == nil {
-		return serverMsgs
-	}
-
-	localByID := make(map[string]protocol.MessageDTO, len(localMsgs))
-	for _, m := range localMsgs {
-		if m.ID != "" {
-			localByID[m.ID] = m
-		}
-	}
 
 	var activeUserID, activeAsstID string
 	var liveStreamText string
@@ -2542,52 +2638,18 @@ func (s *AppState) reconcileLoadedMessages(botID string, serverMsgs []protocol.M
 		liveStreamText = StripHiddenProtocolTags(activeRun.GetText())
 	}
 
-	merged := make([]protocol.MessageDTO, len(serverMsgs))
-	serverHasID := make(map[string]bool, len(serverMsgs))
-	for i, sm := range serverMsgs {
-		if sm.ID != "" {
-			serverHasID[sm.ID] = true
+	if s.ledger != nil {
+		// Seed ledger from cachedBotMessages if populated directly by legacy tests before fetch.
+		if len(localMsgs) > 0 && len(s.ledger.Snapshot(botID)) == 0 {
+			s.ledger.SetHydratedCache(botID, localMsgs)
 		}
-		if lm, ok := localByID[sm.ID]; ok {
-			sm.Approvals = mergeApprovalSnapshots(sm.Approvals, lm.Approvals)
-			sm.Questions = mergeQuestionSnapshots(sm.Questions, lm.Questions)
-			sm.UIBlocks = mergeUIBlockSnapshots(sm.UIBlocks, lm.UIBlocks)
-			if sm.Status == protocol.MessageStatusStreaming || (activeAsstID != "" && sm.ID == activeAsstID) {
-				if len(lm.TodoItems) > len(sm.TodoItems) || (len(sm.TodoItems) == 0 && len(lm.TodoItems) > 0) {
-					sm.TodoItems = append([]protocol.TodoItemDTO(nil), lm.TodoItems...)
-				}
-			}
-			if sm.Status == protocol.MessageStatusStreaming {
-				if len(lm.Content) > len(sm.Content) {
-					sm.Content = lm.Content
-				}
-				if activeAsstID != "" && sm.ID == activeAsstID && len(liveStreamText) > len(sm.Content) {
-					sm.Content = liveStreamText
-				}
-			}
+		if activeAsstID != "" {
+			s.ledger.SetStreamingMessage(botID, activeAsstID)
 		}
-		merged[i] = sm
+		merged, _ := s.ledger.ApplyAuthoritativeFetch(botID, serverMsgs, fetchStartedAt, activeUserID, activeAsstID, liveStreamText)
+		return merged
 	}
-
-	// Preserve freshly sent user/assistant messages for an active run if absent from a stale snapshot.
-	var missingActive []protocol.MessageDTO
-	if activeUserID != "" && !serverHasID[activeUserID] {
-		if lm, ok := localByID[activeUserID]; ok {
-			missingActive = append(missingActive, lm)
-		}
-	}
-	if activeAsstID != "" && !serverHasID[activeAsstID] {
-		if lm, ok := localByID[activeAsstID]; ok {
-			if len(liveStreamText) > len(lm.Content) {
-				lm.Content = liveStreamText
-			}
-			missingActive = append(missingActive, lm)
-		}
-	}
-	if len(missingActive) > 0 {
-		merged = mergeMessagesBySeq(merged, missingActive)
-	}
-	return merged
+	return serverMsgs
 }
 
 // LoadBotConversation hydrates a specific bot's timeline, active run stream, read cursor, and memory panel
@@ -2622,6 +2684,7 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 	}
 
 	loadSeq := s.nextBotLoadSeq(botID)
+	fetchStartedAt := time.Now()
 
 	// Fetch latest messages from server.
 	listResp, err := s.Client.ListMessages(ctx, botID, ListMessagesOptions{Limit: 50})
@@ -2633,7 +2696,7 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 		return nil
 	}
 
-	reconciled := s.reconcileLoadedMessages(botID, listResp.Messages)
+	reconciled := s.reconcileLoadedMessagesAt(botID, listResp.Messages, fetchStartedAt)
 	if !s.isLatestBotLoadSeq(botID, loadSeq) {
 		return nil
 	}
@@ -3789,8 +3852,14 @@ func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
 		_ = s.Store.UpsertMessages(uid, resp.Messages)
 	}
 	bs := s.peekBotState(botID)
-	s.mergeCachedBotMessages(botID, resp.Messages)
-	s.mergeCachedMessagesIfSelected(botID, resp.Messages)
+	if s.ledger != nil {
+		olderMerged := s.ledger.ApplyOlderPage(botID, resp.Messages)
+		s.setCachedBotMessages(botID, olderMerged)
+		s.setCachedMessagesIfSelected(botID, olderMerged)
+	} else {
+		s.mergeCachedBotMessages(botID, resp.Messages)
+		s.mergeCachedMessagesIfSelected(botID, resp.Messages)
+	}
 	s.dispatch(func() {
 		if bs != nil {
 			bs.Messages.Set(mergeMessagesBySeq(resp.Messages, bs.Messages.Peek()))
@@ -3816,6 +3885,7 @@ func (s *AppState) JumpToMessage(ctx context.Context, botID string, seq int64) e
 // JumpToMessageForBot loads messages around seq for botID into its BotChatState
 // (and mirrors to main window signals when SelectedBotID == botID) without switching SelectedBotID.
 func (s *AppState) JumpToMessageForBot(ctx context.Context, botID string, seq int64) error {
+	fetchStartedAt := time.Now()
 	resp, err := s.Client.ListMessages(ctx, botID, ListMessagesOptions{
 		AroundSeq: &seq,
 		Limit:     50,
@@ -3823,21 +3893,22 @@ func (s *AppState) JumpToMessageForBot(ctx context.Context, botID string, seq in
 	if err != nil {
 		return err
 	}
+	reconciled := s.reconcileLoadedMessagesAt(botID, resp.Messages, fetchStartedAt)
 	if uid := s.currentUserID(); uid != "" && s.Store != nil {
-		_ = s.Store.UpsertMessages(uid, resp.Messages)
+		_ = s.Store.UpsertMessages(uid, reconciled)
 	}
 	bs := s.BotState(botID)
-	s.setCachedBotMessages(botID, resp.Messages)
-	s.setCachedMessagesIfSelected(botID, resp.Messages)
+	s.setCachedBotMessages(botID, reconciled)
+	s.setCachedMessagesIfSelected(botID, reconciled)
 	s.dispatch(func() {
 		if bs != nil {
-			bs.Messages.Set(resp.Messages)
+			bs.Messages.Set(reconciled)
 			bs.HasMoreBefore.Set(resp.HasMoreBefore)
 			bs.HasMoreAfter.Set(resp.HasMoreAfter)
 			bs.HighlightedSeq.Set(seq)
 		}
 		if s.SelectedBotID.Peek() == botID {
-			s.Messages.Set(resp.Messages)
+			s.Messages.Set(reconciled)
 			s.HasMoreBefore.Set(resp.HasMoreBefore)
 			s.HasMoreAfter.Set(resp.HasMoreAfter)
 			s.HighlightedSeq.Set(seq)
@@ -4017,6 +4088,15 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 	botBatch = append(botBatch, storeSuperseded...)
 	botBatch = append(botBatch, botSuperseded...)
 	botBatch = append(botBatch, resp.UserMessage, resp.AssistantMessage)
+	if s.ledger != nil {
+		for _, sup := range botSuperseded {
+			s.ledger.MarkPendingReplacement(botID, sup.ID, resp.AssistantMessage.ID)
+		}
+		for _, sup := range storeSuperseded {
+			s.ledger.MarkPendingReplacement(botID, sup.ID, resp.AssistantMessage.ID)
+		}
+		s.ledger.ApplyLiveWrite(botID, botBatch...)
+	}
 	s.cachedBotMessages[botID] = mergeMessagesBySeq(s.cachedBotMessages[botID], botBatch)
 	if s.cachedSelectedBotID == botID {
 		if s.cachedMessagesBotID != botID {
@@ -4248,6 +4328,9 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 		prevCancel()
 	}
 	s.syncStreamingFlags()
+	if s.ledger != nil && assistantMsgID != "" {
+		s.ledger.SetStreamingMessage(botID, assistantMsgID)
+	}
 
 	go s.consumeRunStream(streamCtx, run)
 	return run
@@ -4299,6 +4382,10 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 		}
 		bg := s.bgCtx
 		s.mu.Unlock()
+		if s.ledger != nil {
+			_, asstID := run.GetMessageIDs()
+			s.ledger.ClearStreamingMessage(run.BotID, asstID)
+		}
 		s.syncStreamingFlags()
 		if run.finishedCh != nil {
 			close(run.finishedCh)
@@ -4403,6 +4490,12 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				if json.Unmarshal(ev.RawData, &d) == nil && d.Text != "" {
 					full := run.AppendText(d.Text)
 					cleanFull := StripHiddenProtocolTags(full)
+					if s.ledger != nil {
+						_, asstID := run.GetMessageIDs()
+						if asstID != "" {
+							s.ledger.ApplyStreamDelta(run.BotID, asstID, cleanFull)
+						}
+					}
 					// Hold back short sentinel prefixes on silent-capable runs so tokens like
 					// (no output) / HEARTBEAT_OK / （无输出） never flicker before completion.
 					if run.SilentIfNoChange && !run.HasVisibleBody() && CouldBecomeNoOutputSentinel(cleanFull) {

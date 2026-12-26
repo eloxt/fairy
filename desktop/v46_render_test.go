@@ -183,10 +183,10 @@ func TestHeadlessV46_SettingsAndAdminInsetGroupedPureUSDDualMode(t *testing.T) {
 		}
 		assertNoCNY("Settings Account (" + mode + ")")
 
-		// 1b. Settings -> General (V4.7 slimmed-down: ONLY 外观与更新 & 快捷键)
+		// 1b. Settings -> General (V5.2: 外观 / 通知 / 快捷键 / 关于与更新)
 		sh.SettingsTab.Set(SettingsTabGeneral)
 		tt.Frame()
-		for _, want := range []string{"通用", "外观与更新", "外观", "自动检查更新", "快捷键", "全局唤起 Fairy"} {
+		for _, want := range []string{"通用", "外观", "关于与更新", "自动检查更新", "快捷键", "全局唤起 Fairy"} {
 			if !tt.HasText(want) {
 				t.Fatalf("[%s] Settings General missing %q, texts=%v", mode, want, tt.Texts())
 			}

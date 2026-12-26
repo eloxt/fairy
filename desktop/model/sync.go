@@ -56,6 +56,9 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 		s.clearConnectionsCacheLocked()
 		s.clearSchedulesCacheLocked()
 		s.questionInFlight = make(map[string]bool)
+		if s.ledger != nil {
+			s.ledger.ResetAll()
+		}
 		s.mu.Unlock()
 		s.removeAttachmentDiskCache(prevUserID, "")
 		s.bumpAttachmentThumbVersion()
@@ -590,25 +593,31 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		var v25 RunFinishedV25Meta
 		_ = json.Unmarshal(rawData, &v25)
 		if json.Unmarshal(rawData, &data) == nil && data.BotID != "" {
+			isTurnTransition := data.Reason != protocol.RunFinishedReasonReset
 			var botName string
 			if b := s.findBot(data.BotID); b != nil {
 				botName = b.Name
+				// Always clear ActiveRunID even on defensive reset so bot lock unblocks cleanly.
 				b.ActiveRunID = nil
-				if data.Preview != "" {
+				if isTurnTransition && data.Preview != "" {
 					b.LastMessagePreview = StripHiddenProtocolTags(data.Preview)
 				}
 				s.upsertBotLocal(*b)
 			}
-			if data.Status == protocol.MessageStatusFailed {
-				if data.AssistantMessageID != "" {
-					if !s.messageHasPreservedArtifacts(data.BotID, data.AssistantMessageID) {
-						s.handleEmptyCanceled(data.BotID, "", data.AssistantMessageID)
+			// Defensive reset (reason == "reset") MUST NOT trigger completion side-effects
+			// such as empty-failed cleanup or desktop notifications (docs/arch/v2.5.md §5.2.3).
+			if isTurnTransition {
+				if data.Status == protocol.MessageStatusFailed {
+					if data.AssistantMessageID != "" {
+						if !s.messageHasPreservedArtifacts(data.BotID, data.AssistantMessageID) {
+							s.handleEmptyCanceled(data.BotID, "", data.AssistantMessageID)
+						}
 					}
 				}
-			}
-			if data.Status == protocol.MessageStatusCompleted && s.OnRunFinishedNotify != nil {
-				summary := SanitizeNotificationSummary(v25.NotificationSummary, data.Preview)
-				s.OnRunFinishedNotify(data.BotID, botName, summary)
+				if data.Status == protocol.MessageStatusCompleted && s.OnRunFinishedNotify != nil {
+					summary := SanitizeNotificationSummary(v25.NotificationSummary, data.Preview)
+					s.OnRunFinishedNotify(data.BotID, botName, summary)
+				}
 			}
 		}
 
