@@ -119,6 +119,11 @@ func newMemState() *memState {
 				ValueJSON: []byte(`{"procedural_max_count":15,"procedural_max_tokens":600,"query_rewrite_enabled":true,"query_rewrite_timeout_ms":1500,"query_rewrite_cb_threshold":3,"query_rewrite_cb_cooldown_minutes":30,"query_rewrite_fallback_to_main":false,"backfill_batch_size":200}`),
 				UpdatedAt: now,
 			},
+			SettingKeyIdleTopicRoutingPolicy: {
+				Key:       SettingKeyIdleTopicRoutingPolicy,
+				ValueJSON: []byte(`{"enabled":true,"idle_minutes":30,"long_idle_hours":24,"min_turns":4,"min_tokens":2000,"timeout_ms":1000,"circuit_failures":3,"circuit_cooldown_minutes":30,"preheat_idle_minutes":10,"carryover_max_tokens":300}`),
+				UpdatedAt: now,
+			},
 		},
 		bots:                 make(map[string]Bot),
 		botSections:          make(map[string]BotSection),
@@ -259,13 +264,7 @@ func (s *memState) clone() *memState {
 		cp.botNextSeq[k] = v
 	}
 	for k, v := range s.topicSegments {
-		v.KeyEntities = append([]string(nil), v.KeyEntities...)
-		v.Embedding = append([]float32(nil), v.Embedding...)
-		v.LoadedTools = append([]string(nil), v.LoadedTools...)
-		if len(v.ToolClearMarks) > 0 {
-			v.ToolClearMarks = append([]ToolClearMark(nil), v.ToolClearMarks...)
-		}
-		cp.topicSegments[k] = v
+		cp.topicSegments[k] = cloneTopicSegment(v)
 	}
 	for k, v := range s.blocklist {
 		v.NormalizedKeywords = append([]string(nil), v.NormalizedKeywords...)

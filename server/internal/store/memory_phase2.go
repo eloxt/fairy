@@ -421,6 +421,11 @@ func (m *MemoryStore) CreateTopicSegment(_ context.Context, seg TopicSegment) (T
 	if seg.CompactionState == "" {
 		seg.CompactionState = CompactionStateNormal
 	}
+	if seg.Status == TopicSegmentClosed && seg.EndedAt == nil {
+		t := now
+		seg.EndedAt = &t
+	}
+	seg.RoutingMeta = normalizeRoutingMetaJSON(seg.RoutingMeta)
 	if seg.CreatedAt.IsZero() {
 		seg.CreatedAt = now
 	}
@@ -438,8 +443,8 @@ func (m *MemoryStore) GetOpenTopicSegment(_ context.Context, userID, botID strin
 	var latest *TopicSegment
 	for _, seg := range m.state.topicSegments {
 		if seg.UserID == userID && seg.BotID == botID && seg.Status == TopicSegmentOpen {
-			if latest == nil || seg.StartSeq > latest.StartSeq {
-				cp := seg
+			if latest == nil || seg.StartSeq > latest.StartSeq || (seg.StartSeq == latest.StartSeq && seg.CreatedAt.After(latest.CreatedAt)) {
+				cp := cloneTopicSegment(seg)
 				latest = &cp
 			}
 		}
@@ -454,7 +459,7 @@ func (m *MemoryStore) GetTopicSegmentByID(_ context.Context, userID, segmentID s
 	if !ok || seg.UserID != userID {
 		return TopicSegment{}, ErrNotFound
 	}
-	return seg, nil
+	return cloneTopicSegment(seg), nil
 }
 
 func (m *MemoryStore) UpdateTopicSegment(_ context.Context, seg TopicSegment) (TopicSegment, error) {
@@ -464,11 +469,46 @@ func (m *MemoryStore) UpdateTopicSegment(_ context.Context, seg TopicSegment) (T
 	if !ok || existing.UserID != seg.UserID {
 		return TopicSegment{}, ErrNotFound
 	}
+	now := time.Now().UTC()
 	if seg.CompactionState == "" {
 		seg.CompactionState = CompactionStateNormal
 	}
+	if seg.EndedAt == nil {
+		if seg.Status == TopicSegmentClosed {
+			if existing.EndedAt != nil {
+				t := *existing.EndedAt
+				seg.EndedAt = &t
+			} else {
+				t := now
+				seg.EndedAt = &t
+			}
+		} else {
+			seg.EndedAt = existing.EndedAt
+		}
+	}
+	if seg.LastUserInteractionAt == nil {
+		seg.LastUserInteractionAt = existing.LastUserInteractionAt
+	}
+	if seg.PreheatedSummary == "" {
+		seg.PreheatedSummary = existing.PreheatedSummary
+	}
+	if seg.PreheatedThroughSeq < existing.PreheatedThroughSeq {
+		seg.PreheatedThroughSeq = existing.PreheatedThroughSeq
+	}
+	if seg.PreheatedAt == nil {
+		seg.PreheatedAt = existing.PreheatedAt
+	}
+	if seg.CarryoverSummary == "" {
+		seg.CarryoverSummary = existing.CarryoverSummary
+	}
+	normalizedMeta := normalizeRoutingMetaJSON(seg.RoutingMeta)
+	if string(normalizedMeta) == "{}" && len(existing.RoutingMeta) > 0 {
+		seg.RoutingMeta = existing.RoutingMeta
+	} else {
+		seg.RoutingMeta = normalizedMeta
+	}
 	seg.SearchTokens = topicSegmentSearchTokensForMemoryStore(seg.Summary, seg.KeyEntities)
-	seg.UpdatedAt = time.Now().UTC()
+	seg.UpdatedAt = now
 	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
 	return cloneTopicSegment(seg), nil
 }
@@ -482,7 +522,7 @@ func (m *MemoryStore) ListClosedTopicSegments(_ context.Context, userID, botID s
 	out := make([]TopicSegment, 0)
 	for _, seg := range m.state.topicSegments {
 		if seg.UserID == userID && seg.BotID == botID && seg.Status == TopicSegmentClosed {
-			out = append(out, seg)
+			out = append(out, cloneTopicSegment(seg))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].EndSeq > out[j].EndSeq })
@@ -1035,11 +1075,16 @@ func (m *MemoryStore) EnqueueJob(_ context.Context, job BGJob) (BGJob, error) {
 	now := time.Now().UTC()
 	if job.RunAfter.IsZero() {
 		job.RunAfter = now
+	} else {
+		job.RunAfter = job.RunAfter.UTC()
 	}
 	if job.MaxAttempts <= 0 {
-		if job.Kind == JobKindMemoryExtract {
+		switch job.Kind {
+		case JobKindMemoryExtract:
 			job.MaxAttempts = 5
-		} else {
+		case JobKindTopicPreheat:
+			job.MaxAttempts = 2
+		default:
 			job.MaxAttempts = 3
 		}
 	}

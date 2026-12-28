@@ -581,4 +581,10 @@ type Store interface {
 	BackfillMemorySearchTokensBatch(ctx context.Context, limit int, tokenize func(string) string) (int, error)
 	BackfillTopicSegmentSearchTokensBatch(ctx context.Context, limit int, tokenize func(string) string) (int, error)
 	BackfillMessageSearchTokensBatch(ctx context.Context, limit int, tokenize func(string) string) (int, error)
+
+	// V2.9: Idle topic routing atomic segment switch, authoritative user interaction clock,
+	// and conditional idempotent background preheat writeback.
+	SwitchTopicSegmentAtomic(ctx context.Context, in SwitchTopicSegmentInput) (closedOld *TopicSegment, activeNew TopicSegment, switched bool, err error)
+	UpdateTopicSegmentLastUserInteraction(ctx context.Context, userID, botID, segmentID string, at time.Time) error
+	UpdateTopicSegmentPreheat(ctx context.Context, userID, botID, segmentID, summary string, throughSeq int64, at time.Time) (updated bool, err error)
 }
