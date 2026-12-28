@@ -27,8 +27,8 @@ const (
 	QuoteBudgetTokens     = 2000
 	RecallBudgetTokens    = 3000
 	PrevSummaryMaxTokens  = 300
-	TopicGapThreshold     = 4 * time.Hour // Legacy constant; V2.7 removes automatic time-gap splitting
-	TopicCosineThreshold  = 0.45          // Legacy constant; V2.7 removes automatic cosine splitting
+	TopicGapThreshold     = 4 * time.Hour // Legacy deprecated constant; V2.9 uses IdleTopicRouter
+	TopicCosineThreshold  = 0.45          // Legacy deprecated constant; V2.9 uses IdleTopicRouter
 )
 
 const fixedFairySystemInstructions = `You are Fairy, a warm, concise, and capable personal AI assistant.
@@ -61,6 +61,7 @@ type AssembleInput struct {
 	Timezone              string // Active client timezone for local date + frozen <time_anchor>
 	Now                   time.Time
 	IsRetry               bool
+	Unattended            bool                 // True for unattended/scheduled runs; never idle-splits or updates last_user_interaction_at
 	CapabilityOverview    string               // Compact [可用能力概览] injected as <available_capabilities> once-block
 	DeferredToolNames     []string             // Unloaded deferred tool IDs for <tools_to_load> during 32K freeze
 	ConvergedQuestions    []store.ToolQuestion // Pending questions answered by this free-text user message
@@ -91,7 +92,7 @@ type AssembleOutput struct {
 	NextCompactedThroughSeq   int64
 }
 
-// Assembler builds the V2.7/V2.8 Prompt-Cache-friendly, append-only context window for each turn.
+// Assembler builds the V2.7/V2.8/V2.9 Prompt-Cache-friendly, append-only context window for each turn.
 type Assembler struct {
 	store      store.Store
 	memSvc     *memory.Service
@@ -99,17 +100,19 @@ type Assembler struct {
 	usageSvc   *usage.Service
 	stateCache realtime.StateCache
 	rewriter   *memory.QueryRewriter
+	idleRouter *IdleTopicRouter
 	attStorage attachment.AttachmentStorage
 	nowFn      func() time.Time
 }
 
 func NewAssembler(st store.Store, memSvc *memory.Service, router *llm.Router) *Assembler {
 	return &Assembler{
-		store:    st,
-		memSvc:   memSvc,
-		router:   router,
-		rewriter: memory.NewQueryRewriter(st, router, nil, nil),
-		nowFn:    time.Now,
+		store:      st,
+		memSvc:     memSvc,
+		router:     router,
+		rewriter:   memory.NewQueryRewriter(st, router, nil, nil),
+		idleRouter: NewIdleTopicRouter(st, router, nil, nil),
+		nowFn:      time.Now,
 	}
 }
 
@@ -122,13 +125,19 @@ func (a *Assembler) SetUsageService(svc *usage.Service) {
 	if a.rewriter != nil {
 		a.rewriter.SetUsageService(svc)
 	}
+	if a.idleRouter != nil {
+		a.idleRouter.SetUsageService(svc)
+	}
 }
 
-// SetStateCache wires the shared Redis/in-memory StateCache for the query rewriter circuit breaker.
+// SetStateCache wires the shared Redis/in-memory StateCache for the query rewriter and idle topic router circuit breakers.
 func (a *Assembler) SetStateCache(cache realtime.StateCache) {
 	a.stateCache = cache
 	if a.rewriter != nil {
 		a.rewriter.SetStateCache(cache)
+	}
+	if a.idleRouter != nil {
+		a.idleRouter.SetStateCache(cache)
 	}
 }
 
@@ -142,10 +151,23 @@ func (a *Assembler) QueryRewriter() *memory.QueryRewriter {
 	return a.rewriter
 }
 
+// SetIdleTopicRouter allows replacing the IdleTopicRouter (primarily for testing or custom wiring).
+func (a *Assembler) SetIdleTopicRouter(ir *IdleTopicRouter) {
+	a.idleRouter = ir
+}
+
+// IdleTopicRouter returns the active IdleTopicRouter instance.
+func (a *Assembler) IdleTopicRouter() *IdleTopicRouter {
+	return a.idleRouter
+}
+
 func (a *Assembler) SetNowFunc(fn func() time.Time) {
 	a.nowFn = fn
 	if a.rewriter != nil {
 		a.rewriter.SetNowFunc(fn)
+	}
+	if a.idleRouter != nil {
+		a.idleRouter.SetNowFunc(fn)
 	}
 }
 
@@ -280,6 +302,157 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	turnCtxByMsgID, _ := a.store.ListMessageTurnContextsByIDs(ctx, in.UserID, append(histUserIDs, in.UserMessage.ID))
 	currAtts := attByMsgID[in.UserMessage.ID]
 	existingTC, hasExistingTC := turnCtxByMsgID[in.UserMessage.ID]
+
+	// Load bot approvals early so HasPendingApprovals feeds V2.9 L1-P1 routing protection
+	// before any topic segment switch is evaluated.
+	hasPendingApprovals := false
+	var pendingApps []store.ToolApproval
+	botApps, botAppsErr := a.store.ListToolApprovalsByBot(ctx, in.UserID, in.Bot.ID, nil)
+	if botAppsErr == nil && len(botApps) > 0 {
+		for _, ap := range botApps {
+			if ap.Status == protocol.ToolApprovalPending && ap.ExpiresAt.After(now) {
+				pendingApps = append(pendingApps, ap)
+			}
+		}
+		if len(pendingApps) > 0 {
+			hasPendingApprovals = true
+		}
+	}
+
+	// --- 2.5. V2.9 Idle Topic Routing (L0 -> L1 -> L2) & Atomic Soft Switch ---
+	topicSwitched := false
+	reanchorReason := ""
+	prevCarryoverSegID := ""
+	prevCarryoverStartSeq := int64(0)
+	prevCarryoverEndSeq := int64(0)
+
+	if a.idleRouter != nil && !hasExistingTC && openSeg != nil && len(activeHistory) > 0 {
+		decision, policy := a.idleRouter.Evaluate(ctx, IdleRouteInput{
+			UserID:                 in.UserID,
+			BotID:                  in.Bot.ID,
+			OpenSegment:            openSeg,
+			ActiveHistory:          activeHistory,
+			AttachmentsByMsgID:     attByMsgID,
+			UserMessage:            in.UserMessage,
+			CurrentAttachments:     currAtts,
+			HasEphemeralScreenshot: in.EphemeralContext.HasScreenshot(),
+			HasPendingApprovals:    hasPendingApprovals,
+			ConvergedQuestions:     in.ConvergedQuestions,
+			IsRetry:                in.IsRetry,
+			Unattended:             in.Unattended,
+			Now:                    now,
+		})
+		if decision.Switch {
+			carryoverSummary, summarySource := ResolveCarryoverSummary(openSeg, activeHistory, attByMsgID, policy.CarryoverMaxTokens)
+			closedEndSeq := int64(0)
+			for _, m := range activeHistory {
+				if in.UserMessage.Seq > 0 && m.Seq >= in.UserMessage.Seq {
+					continue
+				}
+				if m.Seq > closedEndSeq {
+					closedEndSeq = m.Seq
+				}
+			}
+			if closedEndSeq <= 0 {
+				closedEndSeq = openSeg.EndSeq
+				if in.UserMessage.Seq > 1 && closedEndSeq >= in.UserMessage.Seq {
+					closedEndSeq = in.UserMessage.Seq - 1
+				}
+			}
+			if closedEndSeq < openSeg.StartSeq {
+				closedEndSeq = openSeg.StartSeq
+			}
+
+			routingMetaBytes, _ := json.Marshal(map[string]any{
+				"reason":            decision.Reason,
+				"idle_seconds":      int64(decision.IdleDuration.Seconds()),
+				"active_turns":      decision.ActiveTurns,
+				"active_est_tokens": decision.ActiveEstTokens,
+				"prev_segment_id":   openSeg.ID,
+				"summary_source":    summarySource,
+				"model_key":         decision.ModelKey,
+			})
+
+			closedOld, activeNew, switched, swErr := a.store.SwitchTopicSegmentAtomic(ctx, store.SwitchTopicSegmentInput{
+				UserID:             in.UserID,
+				BotID:              in.Bot.ID,
+				ExpectedOpenSegID:  openSeg.ID,
+				ClosedEndSeq:       closedEndSeq,
+				NewSegmentID:       uuid.NewString(),
+				NewStartSeq:        in.UserMessage.Seq,
+				UserMessageID:      strings.TrimSpace(in.UserMessage.ID),
+				CarryoverSummary:   carryoverSummary,
+				ProceduralSnapshot: currentProcSnapshot,
+				RoutingMeta:        routingMetaBytes,
+				Now:                now,
+			})
+			if swErr != nil {
+				slog.Warn("idle_topic_switch_atomic_failed",
+					"user_id", in.UserID,
+					"bot_id", in.Bot.ID,
+					"segment_id", openSeg.ID,
+					"err", swErr,
+				)
+			} else if switched {
+				openSeg = &activeNew
+				activeHistory = nil
+				topicSwitched = true
+				reanchorReason = "idle_topic_switch"
+				if closedOld != nil {
+					prevCarryoverSegID = closedOld.ID
+					prevCarryoverStartSeq = closedOld.StartSeq
+					prevCarryoverEndSeq = closedOld.EndSeq
+					compactPayload, _ := json.Marshal(map[string]string{
+						"user_id":    in.UserID,
+						"bot_id":     in.Bot.ID,
+						"segment_id": closedOld.ID,
+					})
+					_, _ = a.store.EnqueueJob(ctx, store.BGJob{
+						Kind:      store.JobKindTopicCompact,
+						DedupeKey: "topic_compact:" + closedOld.ID,
+						Payload:   compactPayload,
+						RunAfter:  now,
+					})
+				}
+			} else if activeNew.ID != "" && activeNew.ID != openSeg.ID {
+				// Another concurrent request already switched the segment; adopt the new open segment cleanly.
+				openSeg = &activeNew
+				if reloadedHist, reloadedAtt, reloadedSteps, rErr := a.loadActiveSegmentMessages(ctx, in.UserID, in.Bot.ID, openSeg, in.UserMessage.Seq, in.UserMessage.ID); rErr == nil {
+					activeHistory = reloadedHist
+					attByMsgID = reloadedAtt
+					toolStepsByMsgID = reloadedSteps
+					currAtts = attByMsgID[in.UserMessage.ID]
+					histUserIDs = histUserIDs[:0]
+					for _, m := range activeHistory {
+						if m.Role == protocol.MessageRoleUser {
+							histUserIDs = append(histUserIDs, m.ID)
+						}
+					}
+					turnCtxByMsgID, _ = a.store.ListMessageTurnContextsByIDs(ctx, in.UserID, append(histUserIDs, in.UserMessage.ID))
+					existingTC, hasExistingTC = turnCtxByMsgID[in.UserMessage.ID]
+				}
+			}
+		}
+	}
+
+	// When staying on the current open segment, advance end_seq and (for interactive turns)
+	// the authoritative last_user_interaction_at clock AFTER routing confirms KEEP.
+	if !topicSwitched && openSeg != nil {
+		if in.UserMessage.Seq > openSeg.EndSeq {
+			openSeg.EndSeq = in.UserMessage.Seq
+			if updated, uErr := a.store.UpdateTopicSegment(ctx, *openSeg); uErr == nil {
+				openSeg = &updated
+			}
+		}
+		if !in.Unattended && !in.IsRetry {
+			if err := a.store.UpdateTopicSegmentLastUserInteraction(ctx, in.UserID, in.Bot.ID, openSeg.ID, now); err == nil {
+				if openSeg.LastUserInteractionAt == nil || openSeg.LastUserInteractionAt.Before(now) {
+					t := now
+					openSeg.LastUserInteractionAt = &t
+				}
+			}
+		}
+	}
 
 	// D1 Epoch-Pinned Procedural Snapshot (INV-2 KV Cache Synergy):
 	//   - First turn of Epoch (len(activeHistory) == 0 && !hasExistingTC): anchor currentProcSnapshot into SystemPrefix.
@@ -469,7 +642,6 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		(calibratedEst >= budgets.TriggerTokens || (!openSeg.LastPromptWasCompacted && openSeg.LastPromptInputTokens >= int64(budgets.TriggerTokens)))
 
 	compactionTriggered := false
-	reanchorReason := ""
 	nextCompactedThroughSeq := openSeg.CompactedThroughSeq
 
 	if shouldCompact {
@@ -522,8 +694,8 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 
 	// D1 Controlled Re-Anchor for Procedural Short Slot:
 	// Refresh and persist topic_segments.procedural_snapshot ONLY on new Epoch init,
-	// Checkpoint Compaction, local midnight rollover, or explicit deletion/forgetting of an anchored rule.
-	shouldReanchorProc := isNewEpochTurn || compactionTriggered || reanchorReason == "local_midnight_rollover" || proceduralDeleted
+	// idle topic switch, Checkpoint Compaction, local midnight rollover, or explicit deletion/forgetting of an anchored rule.
+	shouldReanchorProc := isNewEpochTurn || topicSwitched || compactionTriggered || reanchorReason == "local_midnight_rollover" || proceduralDeleted
 	if proceduralDeleted && reanchorReason == "" {
 		reanchorReason = "procedural_deleted"
 	}
@@ -583,17 +755,11 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 
 	currImgParts, currImgMetas, currFallbackPH := a.loadUserMessageImages(ctx, currAtts, in.Model.SupportsVision, hasExistingTC)
 
-	// Load bot approvals once to determine HasPendingApprovals + terminal <approval_updates>.
-	hasPendingApprovals := false
-	var pendingApps []store.ToolApproval
+	// Compute terminal <approval_updates> from the already-loaded bot approvals using activeIDSet.
 	var terminalApps []store.ToolApproval
-	if botApps, appErr := a.store.ListToolApprovalsByBot(ctx, in.UserID, in.Bot.ID, nil); appErr == nil && len(botApps) > 0 {
+	if botAppsErr == nil && len(botApps) > 0 {
 		terminalCutoff := now.Add(-24 * time.Hour)
 		for _, ap := range botApps {
-			if ap.Status == protocol.ToolApprovalPending && ap.ExpiresAt.After(now) {
-				pendingApps = append(pendingApps, ap)
-				continue
-			}
 			if ap.Status == protocol.ToolApprovalPending {
 				continue
 			}
@@ -604,9 +770,6 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			if _, inActive := activeIDSet[ap.MessageID]; inActive || !ts.Before(terminalCutoff) {
 				terminalApps = append(terminalApps, ap)
 			}
-		}
-		if len(pendingApps) > 0 {
-			hasPendingApprovals = true
 		}
 	}
 
@@ -657,22 +820,56 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			onceCandidates = append(onceCandidates, capBlk)
 		}
 
-		// Previous closed topic summary (<= 300 tokens) as a once-block so it isn't re-emitted every turn.
+		// V2.9 Epoch Turn-1 Single-Shot <prev_topic_summary>:
+		// Emit ONLY on Epoch Turn 1 (isNewEpochTurn && openSeg.CompactedThroughSeq == 0),
+		// preferring the frozen openSeg.CarryoverSummary (or manual CloseTopicSegment fallback).
+		// Turn 2..N never re-emit <prev_topic_summary> (preserving KV cache stability even when
+		// async topic_compact updates oldSeg.Summary) and never block V2.8 cross-segment recall.
 		seenSegmentIDs := make(map[string]struct{})
-		if closedSegs, cErr := a.store.ListClosedTopicSegments(ctx, in.UserID, in.Bot.ID, 1); cErr == nil && len(closedSegs) > 0 {
-			prev := closedSegs[0]
-			rawSummary := strings.TrimSpace(prev.Summary)
-			if rawSummary == "" {
-				if prevMsgs, msgErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, prev.ID, 6); msgErr == nil && len(prevMsgs) > 0 {
-					rawSummary = buildFallbackSegmentSummary(prevMsgs, PrevSummaryMaxTokens)
+		if isNewEpochTurn && openSeg != nil && openSeg.CompactedThroughSeq == 0 {
+			carryoverText := strings.TrimSpace(openSeg.CarryoverSummary)
+			prevStartSeq := prevCarryoverStartSeq
+			prevEndSeq := prevCarryoverEndSeq
+			prevID := prevCarryoverSegID
+
+			if prevID == "" || carryoverText == "" {
+				if closedSegs, cErr := a.store.ListClosedTopicSegments(ctx, in.UserID, in.Bot.ID, 1); cErr == nil && len(closedSegs) > 0 {
+					prev := closedSegs[0]
+					if prevID == "" {
+						prevID = prev.ID
+						prevStartSeq = prev.StartSeq
+						prevEndSeq = prev.EndSeq
+					}
+					if carryoverText == "" {
+						carryoverText = strings.TrimSpace(prev.Summary)
+						if carryoverText == "" {
+							carryoverText = strings.TrimSpace(prev.PreheatedSummary)
+						}
+						if carryoverText == "" {
+							carryoverText = strings.TrimSpace(prev.CompactionSummary)
+						}
+						if carryoverText == "" {
+							if prevMsgs, msgErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, prev.ID, 6); msgErr == nil && len(prevMsgs) > 0 {
+								carryoverText = buildFallbackSegmentSummary(prevMsgs, PrevSummaryMaxTokens)
+							}
+						}
+					}
 				}
 			}
-			if rawSummary != "" {
-				summary := truncateToTokens(rawSummary, PrevSummaryMaxTokens)
-				prevBody := fmt.Sprintf("[Previous Topic Summary (seq %d-%d)]\n%s", prev.StartSeq, prev.EndSeq, summary)
+
+			if carryoverText != "" {
+				summary := truncateToTokens(carryoverText, PrevSummaryMaxTokens)
+				var prevBody string
+				if prevStartSeq > 0 || prevEndSeq > 0 {
+					prevBody = fmt.Sprintf("[Previous Topic Summary (seq %d-%d)]\n%s", prevStartSeq, prevEndSeq, summary)
+				} else {
+					prevBody = fmt.Sprintf("[Previous Topic Summary]\n%s", summary)
+				}
 				if prevBlk := WrapXMLBlock("prev_topic_summary", prevBody); prevBlk != "" {
 					onceCandidates = append(onceCandidates, prevBlk)
-					seenSegmentIDs[prev.ID] = struct{}{}
+					if prevID != "" {
+						seenSegmentIDs[prevID] = struct{}{}
+					}
 				}
 			}
 		}
@@ -1189,7 +1386,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		NextToolSeq:               nextToolSeq,
 		RecallMeta:                recallMetaPtr,
 		SegmentID:                 openSeg.ID,
-		TopicSwitched:             false,
+		TopicSwitched:             topicSwitched,
 		LoadedTools:               append([]string(nil), openSeg.LoadedTools...),
 		ToolOutputsClearedThrough: openSeg.ToolOutputsClearedThrough,
 		ToolClearMarks:            append([]store.ToolClearMark(nil), openSeg.ToolClearMarks...),
@@ -1497,13 +1694,19 @@ func (a *Assembler) resolveOpenSegmentAndHistory(ctx stdctx.Context, in Assemble
 		openSeg = seg
 	}
 	if openSeg == nil {
+		var lastInter *time.Time
+		if !in.Unattended {
+			t := a.now(in.Now)
+			lastInter = &t
+		}
 		created, err := a.store.CreateTopicSegment(ctx, store.TopicSegment{
-			ID:       uuid.NewString(),
-			BotID:    in.Bot.ID,
-			UserID:   in.UserID,
-			StartSeq: in.UserMessage.Seq,
-			EndSeq:   in.UserMessage.Seq,
-			Status:   store.TopicSegmentOpen,
+			ID:                    uuid.NewString(),
+			BotID:                 in.Bot.ID,
+			UserID:                in.UserID,
+			StartSeq:              in.UserMessage.Seq,
+			EndSeq:                in.UserMessage.Seq,
+			LastUserInteractionAt: lastInter,
+			Status:                store.TopicSegmentOpen,
 		})
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("create initial topic segment: %w", err)
@@ -1518,13 +1721,8 @@ func (a *Assembler) resolveOpenSegmentAndHistory(ctx stdctx.Context, in Assemble
 		return &created, nil, attMap, map[string][]store.MessageToolStep{}, nil
 	}
 
-	if in.UserMessage.Seq > openSeg.EndSeq {
-		openSeg.EndSeq = in.UserMessage.Seq
-		if updated, err := a.store.UpdateTopicSegment(ctx, *openSeg); err == nil {
-			openSeg = &updated
-		}
-	}
-
+	// Defer advancing openSeg.EndSeq until after V2.9 IdleTopicRouter confirms KEEP,
+	// so a soft switch never contaminates closedOld.EndSeq with U_N.Seq.
 	history, attMap, stepMap, err := a.loadActiveSegmentMessages(ctx, in.UserID, in.Bot.ID, openSeg, in.UserMessage.Seq, in.UserMessage.ID)
 	if err != nil {
 		return nil, nil, nil, nil, err

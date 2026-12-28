@@ -28,6 +28,7 @@ const (
 	resetCodeTTL                      = 15 * time.Minute
 	SettingKeyOutboundSSRFMode        = "outbound_ssrf_mode"
 	SettingKeyOutboundSSRFFakeIPCIDRs = "outbound_ssrf_fakeip_cidrs"
+	idleTopicRouterCircuitRedisPrefix = "fairy:idle_topic_router_cb:"
 )
 
 type outboundSSRFSyncEvent struct {
@@ -125,6 +126,39 @@ func (s *Service) resetExtractHealth(ctx context.Context) {
 		return
 	}
 	_ = memory.ResetMemoryExtractHealth(ctx, s.store, s.cache)
+}
+
+func idleTopicRouterCircuitKey(modelKey string) string {
+	clean := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == ':' || r == '.' {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(modelKey))
+	if clean == "" {
+		clean = "default"
+	}
+	return idleTopicRouterCircuitRedisPrefix + clean
+}
+
+// clearIdleTopicRouterCircuit immediately removes the fairy:-prefixed L2 idle topic router
+// circuit-breaker key(s) from the shared StateCache across replicas (local mirrors auto-clear on read).
+func (s *Service) clearIdleTopicRouterCircuit(ctx context.Context, modelKeys ...string) {
+	if s.cache == nil {
+		return
+	}
+	seen := make(map[string]struct{}, len(modelKeys))
+	for _, k := range modelKeys {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		_ = s.cache.DeleteKV(ctx, idleTopicRouterCircuitKey(trimmed))
+	}
 }
 
 func NewService(st store.Store, authSvc *auth.Service, usageSvc *usage.Service, bus realtime.RealtimeBus) *Service {
@@ -698,7 +732,11 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 }
 
 func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.UpdateModelRequest) (protocol.AdminModelDTO, error) {
-	var updated store.Model
+	var (
+		updated             store.Model
+		prevProvider        protocol.ModelProvider
+		prevProviderModelID string
+	)
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		existing, err := tx.GetModelByID(ctx, modelID)
 		if err != nil {
@@ -707,6 +745,8 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 			}
 			return err
 		}
+		prevProvider = existing.Provider
+		prevProviderModelID = existing.ProviderModelID
 
 		wasActive := existing.Provider.IsChatProvider() && (existing.IsEnabled || existing.IsDefault)
 
@@ -845,6 +885,13 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 		extID := s.configuredExtractModelID(ctx)
 		if updated.ID == extID || (extID == "" && updated.IsDefault) {
 			s.resetExtractHealth(ctx)
+		}
+		if extID != "" && updated.ID == extID {
+			s.clearIdleTopicRouterCircuit(ctx,
+				updated.ID,
+				string(prevProvider)+":"+prevProviderModelID,
+				string(updated.Provider)+":"+updated.ProviderModelID,
+			)
 		}
 	}
 	return s.modelToAdminDTO(updated), nil
@@ -1160,6 +1207,7 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 		}
 	}
 
+	prevExtID := s.configuredExtractModelID(ctx)
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		if req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) != "" {
 			m, err := tx.GetModelByID(ctx, strings.TrimSpace(*req.ExtractModelID))
@@ -1263,6 +1311,7 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 	}
 	if req.ExtractModelID != nil {
 		s.resetExtractHealth(ctx)
+		s.clearIdleTopicRouterCircuit(ctx, prevExtID, strings.TrimSpace(*req.ExtractModelID))
 	}
 	if normalizedSSRFMode != nil || canonicalSSRFCodecs != nil {
 		prev := ssrfguard.GetGlobalPolicy()

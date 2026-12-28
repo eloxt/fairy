@@ -1310,8 +1310,9 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 				Text:      text,
 			})
 		},
-		Now:     s.now(),
-		IsRetry: isRetry,
+		Now:        s.now(),
+		IsRetry:    isRetry,
+		Unattended: unattended,
 	})
 	if err != nil {
 		if runCtx.Err() != nil {
@@ -1323,11 +1324,14 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	}
 
 	// Persist segment association onto user & assistant messages.
+	// When TopicSwitched is true, SwitchTopicSegmentAtomic already persisted userMsg.TopicSegmentID.
 	if asmOut.SegmentID != "" {
 		segID := asmOut.SegmentID
-		if userMsg.TopicSegmentID == nil || *userMsg.TopicSegmentID == "" {
+		if !asmOut.TopicSwitched && (userMsg.TopicSegmentID == nil || *userMsg.TopicSegmentID == "") {
 			userMsg.TopicSegmentID = &segID
 			_, _ = s.store.UpdateMessage(bgCtx, userMsg)
+		} else {
+			userMsg.TopicSegmentID = &segID
 		}
 		assistantMsg.TopicSegmentID = &segID
 	}
@@ -1743,8 +1747,9 @@ func (s *Service) finishTurnResult(
 		assistantMsg.Citations = result.Citations
 		assistantMsg.UIBlocks = result.UIBlocks
 		assistantMsg.TodoItems = result.TodoItems
+		finNow := s.now()
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
-		assistantMsg.UpdatedAt = s.now()
+		assistantMsg.UpdatedAt = finNow
 		updated, err := s.store.UpdateMessage(bgCtx, assistantMsg)
 		if err == nil {
 			assistantMsg = updated
@@ -1753,6 +1758,9 @@ func (s *Service) finishTurnResult(
 		at := assistantMsg.UpdatedAt
 		preview := previewSnippet(assistantMsg.Content)
 		_ = s.store.UpdateBotLastMessage(bgCtx, bot.UserID, bot.ID, assistantMsg.Seq, &at, preview)
+		if source != protocol.ToolApprovalSourceScheduled && assistantMsg.TopicSegmentID != nil && strings.TrimSpace(*assistantMsg.TopicSegmentID) != "" {
+			_ = s.store.UpdateTopicSegmentLastUserInteraction(bgCtx, bot.UserID, bot.ID, strings.TrimSpace(*assistantMsg.TopicSegmentID), finNow)
+		}
 
 		dto := s.enrichMessageDTO(bgCtx, assistantMsg)
 		seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
@@ -1796,8 +1804,9 @@ func (s *Service) finishTurnResult(
 		assistantMsg.Citations = result.Citations
 		assistantMsg.UIBlocks = result.UIBlocks
 		assistantMsg.TodoItems = result.TodoItems
+		finNow := s.now()
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
-		assistantMsg.UpdatedAt = s.now()
+		assistantMsg.UpdatedAt = finNow
 		updated, err := s.store.UpdateMessage(bgCtx, assistantMsg)
 		if err == nil {
 			assistantMsg = updated
@@ -1806,6 +1815,14 @@ func (s *Service) finishTurnResult(
 		at := assistantMsg.UpdatedAt
 		preview := previewSnippet(assistantMsg.Content)
 		_ = s.store.UpdateBotLastMessage(bgCtx, bot.UserID, bot.ID, assistantMsg.Seq, &at, preview)
+
+		// V2.9: advance authoritative interactive clock and enqueue debounced background topic_preheat
+		// (strictly skipped for unattended/scheduled runs).
+		if source != protocol.ToolApprovalSourceScheduled && assistantMsg.TopicSegmentID != nil && strings.TrimSpace(*assistantMsg.TopicSegmentID) != "" {
+			segID := strings.TrimSpace(*assistantMsg.TopicSegmentID)
+			_ = s.store.UpdateTopicSegmentLastUserInteraction(bgCtx, bot.UserID, bot.ID, segID, finNow)
+			s.scheduleTopicPreheat(bgCtx, bot.UserID, bot.ID, segID)
+		}
 
 		// Schedule asynchronous memory_extract job BEFORE publishing done / marking finished
 		// so downstream consumers & tests observe the queued job immediately after SSE done without races.
@@ -2068,6 +2085,36 @@ func (s *Service) scheduleMemoryExtract(ctx context.Context, userID, botID strin
 		Payload:     payload,
 		RunAfter:    runAfter,
 		MaxAttempts: 5,
+	})
+}
+
+func (s *Service) scheduleTopicPreheat(ctx context.Context, userID, botID, segmentID string) {
+	userID = strings.TrimSpace(userID)
+	botID = strings.TrimSpace(botID)
+	segmentID = strings.TrimSpace(segmentID)
+	if userID == "" || botID == "" || segmentID == "" {
+		return
+	}
+	policy := store.DefaultIdleTopicRoutingPolicy()
+	if rec, ok, err := s.store.GetSetting(ctx, store.SettingKeyIdleTopicRoutingPolicy); err == nil && ok && len(rec.ValueJSON) > 0 {
+		policy = store.ParseIdleTopicRoutingPolicy(rec.ValueJSON)
+	}
+	if !policy.Enabled {
+		return
+	}
+	now := s.now()
+	runAfter := now.Add(time.Duration(policy.PreheatIdleMinutes) * time.Minute)
+	payload, _ := json.Marshal(map[string]string{
+		"user_id":    userID,
+		"bot_id":     botID,
+		"segment_id": segmentID,
+	})
+	_, _ = s.store.EnqueueJob(ctx, store.BGJob{
+		Kind:        store.JobKindTopicPreheat,
+		DedupeKey:   "topic_preheat:" + segmentID,
+		Payload:     payload,
+		RunAfter:    runAfter,
+		MaxAttempts: 2,
 	})
 }
 
