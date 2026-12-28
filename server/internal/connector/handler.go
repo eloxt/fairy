@@ -28,9 +28,22 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 		return h.authSvc.Authenticate(false, fn)
 	}
 
-	// Admin OAuth Apps
+	// Admin Dynamic OAuth Connector Apps (canonical V2.6 + /v1/admin/connections/oauth-apps aliases)
+	mux.Handle("GET /v1/admin/oauth-apps", adminOnly(h.handleAdminListOAuthApps))
+	mux.Handle("POST /v1/admin/oauth-apps", adminOnly(h.handleAdminCreateOAuthApp))
+	mux.Handle("PUT /v1/admin/oauth-apps/{id}", adminOnly(h.handleAdminUpdateOAuthApp))
+	mux.Handle("PATCH /v1/admin/oauth-apps/{id}", adminOnly(h.handleAdminUpdateOAuthApp))
+	mux.Handle("DELETE /v1/admin/oauth-apps/{id}", adminOnly(h.handleAdminDeleteOAuthApp))
+	mux.Handle("POST /v1/admin/oauth-apps/test", adminOnly(h.handleAdminTestOAuthAppConfig))
+	mux.Handle("POST /v1/admin/oauth-apps/{id}/test", adminOnly(h.handleAdminTestOAuthApp))
+
 	mux.Handle("GET /v1/admin/connections/oauth-apps", adminOnly(h.handleAdminListOAuthApps))
-	mux.Handle("PUT /v1/admin/connections/oauth-apps/{provider}", adminOnly(h.handleAdminUpsertOAuthApp))
+	mux.Handle("POST /v1/admin/connections/oauth-apps", adminOnly(h.handleAdminCreateOAuthApp))
+	mux.Handle("PUT /v1/admin/connections/oauth-apps/{id}", adminOnly(h.handleAdminUpdateOAuthApp))
+	mux.Handle("PATCH /v1/admin/connections/oauth-apps/{id}", adminOnly(h.handleAdminUpdateOAuthApp))
+	mux.Handle("DELETE /v1/admin/connections/oauth-apps/{id}", adminOnly(h.handleAdminDeleteOAuthApp))
+	mux.Handle("POST /v1/admin/connections/oauth-apps/test", adminOnly(h.handleAdminTestOAuthAppConfig))
+	mux.Handle("POST /v1/admin/connections/oauth-apps/{id}/test", adminOnly(h.handleAdminTestOAuthApp))
 
 	// Admin Shared Remote MCP Servers
 	mux.Handle("GET /v1/admin/connections/mcp-servers", adminOnly(h.handleAdminListMCPServers))
@@ -45,16 +58,18 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/admin/connections/policy", adminOnly(h.handleAdminGetPolicy))
 	mux.Handle("PUT /v1/admin/connections/policy", adminOnly(h.handleAdminUpdatePolicy))
 
-	// User Connections Overview & OAuth
+	// User Connections Overview & Dynamic OAuth 2.1 Flow
+	mux.Handle("GET /v1/connectors", activeUser(h.handleUserConnectionsOverview))
 	mux.Handle("GET /v1/connections", activeUser(h.handleUserConnectionsOverview))
-	mux.Handle("POST /v1/connections/oauth/{connector}/start", activeUser(h.handleUserStartOAuth))
-	mux.Handle("DELETE /v1/connections/oauth/{connector}", activeUser(h.handleUserDisconnectOAuth))
-	// Route aliases for /v1/connectors/oauth/... compatibility
-	mux.Handle("POST /v1/connectors/oauth/{connector}/start", activeUser(h.handleUserStartOAuth))
-	mux.Handle("DELETE /v1/connectors/oauth/{connector}", activeUser(h.handleUserDisconnectOAuth))
+	mux.Handle("POST /v1/connectors/oauth/{app_id}/start", activeUser(h.handleUserStartOAuth))
+	mux.Handle("POST /v1/connectors/oauth/{app_id}/sync", activeUser(h.handleUserSyncOAuthTools))
+	mux.Handle("DELETE /v1/connectors/oauth/{app_id}", activeUser(h.handleUserDisconnectOAuth))
+	mux.Handle("POST /v1/connections/oauth/{app_id}/start", activeUser(h.handleUserStartOAuth))
+	mux.Handle("POST /v1/connections/oauth/{app_id}/sync", activeUser(h.handleUserSyncOAuthTools))
+	mux.Handle("DELETE /v1/connections/oauth/{app_id}", activeUser(h.handleUserDisconnectOAuth))
 
-	// Public OAuth Callback (authenticated strictly via single-use SHA-256 hashed state)
-	mux.HandleFunc("GET /v1/oauth/callback/{provider}", h.handleOAuthCallback)
+	// Public Unified Fixed OAuth 2.1 Callback (authenticated strictly via single-use SHA-256 hashed state)
+	mux.HandleFunc("GET /v1/oauth/callback", h.handleOAuthCallback)
 
 	// User Shared MCP Preference & Personal MCP CRUD
 	mux.Handle("PATCH /v1/connections/shared-mcp/{id}", activeUser(h.handleUserSetSharedMCPPref))
@@ -79,15 +94,60 @@ func (h *Handler) handleAdminListOAuthApps(w http.ResponseWriter, r *http.Reques
 	httpx.WriteOK(w, http.StatusOK, resp)
 }
 
-func (h *Handler) handleAdminUpsertOAuthApp(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleAdminCreateOAuthApp(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	provider := protocol.OAuthProvider(strings.TrimSpace(r.PathValue("provider")))
-	var req protocol.UpsertOAuthAppRequest
+	var req protocol.UpsertAdminOAuthConnectorAppRequest
 	if err := httpx.DecodeJSON(r, &req); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	resp, err := h.svc.UpsertAdminOAuthApp(r.Context(), p.UserID, provider, req)
+	resp, err := h.svc.CreateAdminOAuthApp(r.Context(), p.UserID, req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusCreated, resp)
+}
+
+func (h *Handler) handleAdminUpdateOAuthApp(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.UpsertAdminOAuthConnectorAppRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpdateAdminOAuthApp(r.Context(), p.UserID, strings.TrimSpace(r.PathValue("id")), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminDeleteOAuthApp(w http.ResponseWriter, r *http.Request) {
+	if err := h.svc.DeleteAdminOAuthApp(r.Context(), strings.TrimSpace(r.PathValue("id"))); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleAdminTestOAuthAppConfig(w http.ResponseWriter, r *http.Request) {
+	var req protocol.UpsertAdminOAuthConnectorAppRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.TestAdminOAuthAppConfig(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminTestOAuthApp(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.TestAdminOAuthApp(r.Context(), strings.TrimSpace(r.PathValue("id")))
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -198,8 +258,19 @@ func (h *Handler) handleUserConnectionsOverview(w http.ResponseWriter, r *http.R
 
 func (h *Handler) handleUserStartOAuth(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	ck := protocol.OAuthConnectorKey(strings.TrimSpace(r.PathValue("connector")))
-	resp, err := h.svc.StartOAuth(r.Context(), p.UserID, ck)
+	appID := strings.TrimSpace(r.PathValue("app_id"))
+	resp, err := h.svc.StartOAuth(r.Context(), p.UserID, appID)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUserSyncOAuthTools(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	appID := strings.TrimSpace(r.PathValue("app_id"))
+	resp, err := h.svc.SyncUserOAuthTools(r.Context(), p.UserID, appID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -209,8 +280,8 @@ func (h *Handler) handleUserStartOAuth(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleUserDisconnectOAuth(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
-	ck := protocol.OAuthConnectorKey(strings.TrimSpace(r.PathValue("connector")))
-	if err := h.svc.DisconnectOAuth(r.Context(), p.UserID, ck); err != nil {
+	appID := strings.TrimSpace(r.PathValue("app_id"))
+	if err := h.svc.DisconnectOAuth(r.Context(), p.UserID, appID); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
@@ -218,15 +289,14 @@ func (h *Handler) handleUserDisconnectOAuth(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
-	provider := protocol.OAuthProvider(strings.TrimSpace(r.PathValue("provider")))
 	q := r.URL.Query()
 	res := h.svc.HandleOAuthCallback(
 		r.Context(),
-		provider,
 		q.Get("code"),
 		q.Get("state"),
 		q.Get("error"),
 		q.Get("error_description"),
+		q.Get("iss"),
 	)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -370,7 +440,7 @@ var oauthCallbackTemplate = template.Must(template.New("oauth_callback").Parse(`
     {{if .Success}}
       <div class="badge ok">授权成功</div>
       <h1>已连接到 Fairy</h1>
-      {{if .ConnectorsText}}<p>已启用：{{.ConnectorsText}}</p>{{end}}
+      {{if .AppName}}<p>已连接应用：{{.AppName}}</p>{{end}}
       {{if .AccountLabel}}<p class="acct">{{.AccountLabel}}</p>{{end}}
       <p>{{.Message}}</p>
     {{else}}
@@ -384,15 +454,15 @@ var oauthCallbackTemplate = template.Must(template.New("oauth_callback").Parse(`
 
 func renderOAuthCallbackHTML(res OAuthCallbackResult) []byte {
 	data := struct {
-		Success        bool
-		AccountLabel   string
-		ConnectorsText string
-		Message        string
+		Success      bool
+		AppName      string
+		AccountLabel string
+		Message      string
 	}{
-		Success:        res.Success,
-		AccountLabel:   res.AccountLabel,
-		ConnectorsText: strings.Join(res.ConnectorLabels, "、"),
-		Message:        res.Message,
+		Success:      res.Success,
+		AppName:      res.AppName,
+		AccountLabel: res.AccountLabel,
+		Message:      res.Message,
 	}
 	var buf bytes.Buffer
 	_ = oauthCallbackTemplate.Execute(&buf, data)

@@ -38,7 +38,6 @@ type Options struct {
 	ModelCatalog        *modelcatalog.Service
 	AttachmentStorage   attachment.AttachmentStorage
 	DiscoveryHTTPClient *http.Client
-	ConnectorEndpoints  connector.Endpoints
 	ConnectorOAuthHTTP  *http.Client
 	ConnectorMCPSafety  *connector.MCPSafetyOverride
 	WebSearchHTTPClient *http.Client
@@ -181,13 +180,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	assembler := chatctx.NewAssembler(st, memSvc, router)
 	assembler.SetAttachmentStorage(attStorage)
 	connectorSvc := connector.NewService(st, bus, cache, connector.ServiceConfig{
-		SecretKey:             cfg.JWTSecret,
-		PublicBaseURL:         cfg.PublicBaseURL,
-		AllowPrivateSharedMCP: cfg.AllowPrivateSharedMCP,
-		AllowInsecureMCPInDev: cfg.AllowInsecureMCPInDev,
-		Endpoints:             opts.ConnectorEndpoints,
-		OAuthHTTPClient:       opts.ConnectorOAuthHTTP,
-		MCPSafetyOverride:     opts.ConnectorMCPSafety,
+		SecretKey:         cfg.JWTSecret,
+		PublicBaseURL:     cfg.PublicBaseURL,
+		OAuthHTTPClient:   opts.ConnectorOAuthHTTP,
+		MCPSafetyOverride: opts.ConnectorMCPSafety,
 	})
 	chatSvc := chat.NewService(st, bus, cache, router, memSvc, usageSvc, assembler)
 	chatSvc.SetSecretKey(cfg.JWTSecret)

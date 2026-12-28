@@ -569,18 +569,6 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 		d.DisplayLabel = def.Name
 		d.CapsuleMode = CapsuleModeHidden
 		switch {
-		case strings.HasPrefix(def.Name, "gmail_"):
-			d.DomainGroup = "邮箱 Gmail"
-			d.SearchKeywords = []string{"邮件", "邮箱", "发邮件", "收件箱", "gmail", "email", "mail"}
-		case strings.HasPrefix(def.Name, "google_calendar_"):
-			d.DomainGroup = "日历 Calendar"
-			d.SearchKeywords = []string{"日历", "日程", "会议", "安排", "calendar", "event", "meeting"}
-		case strings.HasPrefix(def.Name, "notion_"):
-			d.DomainGroup = "笔记 Notion"
-			d.SearchKeywords = []string{"笔记", "文档", "页面", "知识库", "notion", "page", "note"}
-		case strings.HasPrefix(def.Name, "github_"):
-			d.DomainGroup = "代码仓库 GitHub"
-			d.SearchKeywords = []string{"代码", "仓库", "issue", "pr", "github", "repo"}
 		case strings.HasPrefix(def.Name, "mcp_"):
 			d.Source = ToolSourceRemoteMCP
 			d.DomainGroup = "外部扩展 MCP"

@@ -1344,7 +1344,7 @@ func TestP2_1_DeleteScheduleCascadeCancelsPendingApprovalsAndBroadcasts(t *testi
 	})
 	ap, _ := st.CreateToolApproval(ctx, store.ToolApproval{
 		UserID: user.ID, BotID: bot.ID, MessageID: msg.ID, Source: protocol.ToolApprovalSourceScheduled,
-		SourceKey: protocol.ConnectorGoogleGmail.SourceKey(), ToolCallID: "tc-p21", ToolName: "gmail_send_message",
+		SourceKey: protocol.OAuthAppSourceKey("app-mail-test"), ToolCallID: "tc-p21", ToolName: "oauth_appmailt_mail_send",
 		HumanTitle: "发送邮件", Status: protocol.ToolApprovalPending, ExpiresAt: now.Add(2 * time.Hour),
 	})
 	apID := ap.ID

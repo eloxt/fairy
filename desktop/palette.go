@@ -196,13 +196,15 @@ func renderCommandPalette(sh *ShellUI) {
 		case id == "action:settings":
 			sh.ActiveRoute.Set(RouteSettings)
 			go func() {
-				_ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
-				_, _ = sh.App.LoadConnectionsOverview(context.Background())
-				_ = sh.App.LoadMyUsage(context.Background())
+				sessCtx := sh.App.SessionContext()
+				_ = sh.App.LoadMemoryScope(sessCtx, protocol.MemoryScopeGlobal, nil)
+				_, _ = sh.App.LoadConnectionsOverview(sessCtx)
+				_ = sh.App.LoadMyUsage(sessCtx)
 			}()
 		case id == "action:admin":
 			sh.ActiveRoute.Set(RouteAdmin)
-			go func() { _ = sh.App.LoadAdminAll(context.Background()) }()
+			sessCtx := sh.App.SessionContext()
+			go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
 		}
 	}
 

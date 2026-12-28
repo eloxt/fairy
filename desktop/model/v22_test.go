@@ -93,7 +93,7 @@ func TestV22_ValidateOAuthAuthorizeURL(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ValidateOAuthAuthorizeURL(tc.authURL, tc.serverURL)
+			err := ValidateOAuthAuthorizeURL(tc.authURL, tc.serverURL, false)
 			if tc.wantErr && err == nil {
 				t.Fatalf("expected error for authURL=%q serverURL=%q, got nil", tc.authURL, tc.serverURL)
 			}
@@ -113,29 +113,32 @@ func TestV22_ConnectionsLifecycleLogoutAndCrossAccountIsolation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/connections":
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.ConnectionsOverviewResponse{
 				OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
 					{
-						ConnectorKey: protocol.ConnectorGoogleCalendar,
-						Provider:     protocol.OAuthProviderGoogle,
-						SourceKey:    "oauth:google_calendar",
-						DisplayName:  "Google 日历",
+						AppID:        "app-cal",
+						SourceKey:    "oauth:app-cal",
+						Name:         "日程同步",
+						Icon:         "calendar",
+						Color:        "sky",
 						Status:       protocol.OAuthStatusConnected,
-						AccountLabel: "userA@gmail.com",
+						AccountLabel: "userA@example.com",
+						ToolCount:    4,
 					},
 					{
-						ConnectorKey: protocol.ConnectorGoogleGmail,
-						Provider:     protocol.OAuthProviderGoogle,
-						SourceKey:    "oauth:google_gmail",
-						DisplayName:  "Gmail",
+						AppID:        "app-docs",
+						SourceKey:    "oauth:app-docs",
+						Name:         "团队知识库",
+						Icon:         "book",
+						Color:        "violet",
 						Status:       protocol.OAuthStatusNeedsReauth,
-						AccountLabel: "userA@gmail.com",
+						AccountLabel: "userA@example.com",
 					},
 				},
 				PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
 			}})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/connections/oauth/notion/start":
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/connectors/oauth/app-notion/start":
 			mu.Lock()
 			evil := returnEvilURL
 			mu.Unlock()
@@ -144,8 +147,8 @@ func TestV22_ConnectionsLifecycleLogoutAndCrossAccountIsolation(t *testing.T) {
 				authURL = "javascript:alert(1)"
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.StartOAuthResponse{
+				AppID:        "app-notion",
 				AuthorizeURL: authURL,
-				Provider:     protocol.OAuthProviderNotion,
 			}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/bots/bot-1/connectors":
 			mu.Lock()
@@ -154,8 +157,8 @@ func TestV22_ConnectionsLifecycleLogoutAndCrossAccountIsolation(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.BotConnectorsResponse{
 				BotID: "bot-1",
 				Connectors: []protocol.BotConnectorItemDTO{
-					{SourceKey: "oauth:google_calendar", Kind: protocol.BotConnectorKindOAuth, DisplayName: "Google 日历", IsEnabled: cOn},
-					{SourceKey: "oauth:google_gmail", Kind: protocol.BotConnectorKindOAuth, DisplayName: "Gmail", IsEnabled: gOn},
+					{SourceKey: "oauth:app-cal", Kind: protocol.BotConnectorKindOAuth, DisplayName: "日程同步", Icon: "calendar", Color: "sky", IsEnabled: cOn},
+					{SourceKey: "oauth:app-docs", Kind: protocol.BotConnectorKindOAuth, DisplayName: "团队知识库", Icon: "book", Color: "violet", IsEnabled: gOn},
 				},
 			}})
 		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/bots/bot-1/connectors/"):
@@ -163,9 +166,9 @@ func TestV22_ConnectionsLifecycleLogoutAndCrossAccountIsolation(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			src := strings.TrimPrefix(r.URL.Path, "/v1/bots/bot-1/connectors/")
 			mu.Lock()
-			if src == "oauth:google_gmail" {
+			if src == "oauth:app-docs" {
 				gmailEnabled = req.IsEnabled
-			} else if src == "oauth:google_calendar" {
+			} else if src == "oauth:app-cal" {
 				calEnabled = req.IsEnabled
 			}
 			cOn, gOn := calEnabled, gmailEnabled
@@ -173,8 +176,8 @@ func TestV22_ConnectionsLifecycleLogoutAndCrossAccountIsolation(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.BotConnectorsResponse{
 				BotID: "bot-1",
 				Connectors: []protocol.BotConnectorItemDTO{
-					{SourceKey: "oauth:google_calendar", Kind: protocol.BotConnectorKindOAuth, DisplayName: "Google 日历", IsEnabled: cOn},
-					{SourceKey: "oauth:google_gmail", Kind: protocol.BotConnectorKindOAuth, DisplayName: "Gmail", IsEnabled: gOn},
+					{SourceKey: "oauth:app-cal", Kind: protocol.BotConnectorKindOAuth, DisplayName: "日程同步", Icon: "calendar", Color: "sky", IsEnabled: cOn},
+					{SourceKey: "oauth:app-docs", Kind: protocol.BotConnectorKindOAuth, DisplayName: "团队知识库", Icon: "book", Color: "violet", IsEnabled: gOn},
 				},
 			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/logout":
@@ -224,35 +227,35 @@ func TestV22_ConnectionsLifecycleLogoutAndCrossAccountIsolation(t *testing.T) {
 	mu.Lock()
 	returnEvilURL = true
 	mu.Unlock()
-	if _, err := st.StartOAuthConnection(ctx, protocol.ConnectorNotion); err == nil {
+	if _, err := st.StartOAuthConnection(ctx, "app-notion"); err == nil {
 		t.Fatalf("expected StartOAuthConnection to reject javascript: URL")
 	}
 	mu.Lock()
 	returnEvilURL = false
 	mu.Unlock()
-	startResp, err := st.StartOAuthConnection(ctx, protocol.ConnectorNotion)
+	startResp, err := st.StartOAuthConnection(ctx, "app-notion")
 	if err != nil || !strings.HasPrefix(startResp.AuthorizeURL, "https://") {
 		t.Fatalf("expected valid https authorize url, got %+v err=%v", startResp, err)
 	}
 
-	// 3. Per-bot source-level toggle: Google Calendar & Gmail toggle independently
+	// 3. Per-bot source-level toggle: dynamic apps toggle independently
 	conns, err := st.LoadBotConnectors(ctx, "bot-1")
 	if err != nil || len(conns) != 2 {
 		t.Fatalf("LoadBotConnectors: %+v err=%v", conns, err)
 	}
-	updated, err := st.UpdateBotConnector(ctx, "bot-1", "oauth:google_gmail", true)
+	updated, err := st.UpdateBotConnector(ctx, "bot-1", "oauth:app-docs", true)
 	if err != nil {
 		t.Fatalf("UpdateBotConnector: %v", err)
 	}
 	if !updated[0].IsEnabled || !updated[1].IsEnabled {
-		t.Fatalf("expected both calendar & gmail enabled, got %+v", updated)
+		t.Fatalf("expected both apps enabled, got %+v", updated)
 	}
-	updated, err = st.UpdateBotConnector(ctx, "bot-1", "oauth:google_calendar", false)
+	updated, err = st.UpdateBotConnector(ctx, "bot-1", "oauth:app-cal", false)
 	if err != nil {
-		t.Fatalf("UpdateBotConnector disable calendar: %v", err)
+		t.Fatalf("UpdateBotConnector disable app-cal: %v", err)
 	}
 	if updated[0].IsEnabled || !updated[1].IsEnabled {
-		t.Fatalf("expected calendar disabled while gmail remains enabled, got %+v", updated)
+		t.Fatalf("expected app-cal disabled while app-docs remains enabled, got %+v", updated)
 	}
 
 	// 4. Logout wipes memory & SQLite connection caches cleanly

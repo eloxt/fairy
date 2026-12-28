@@ -249,6 +249,9 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 		execErr = w.handleMemoryEmbed(ctx, *job)
 	case store.JobKindTTLSweep:
 		_, execErr = w.store.SweepExpiredMemories(ctx, now)
+		if execErr == nil {
+			_, _ = w.store.DeleteExpiredOAuthStates(ctx, now)
+		}
 	case store.JobKindAttachmentGC:
 		if w.attachmentGC != nil {
 			execErr = w.attachmentGC(ctx, now)

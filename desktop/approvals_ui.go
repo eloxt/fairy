@@ -1266,6 +1266,53 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 	})
 }
 
+func resolveApprovalConnectorIconColor(sh *ShellUI, ap protocol.ToolApprovalDTO) (string, string) {
+	icon := strings.TrimSpace(ap.Icon)
+	color := strings.TrimSpace(ap.Color)
+	if icon == "" {
+		icon = approvalMetaString(ap.UIMeta, "connector_icon")
+	}
+	if icon == "" {
+		icon = approvalMetaString(ap.UIMeta, "icon")
+	}
+	if color == "" {
+		color = approvalMetaString(ap.UIMeta, "connector_color")
+	}
+	if color == "" {
+		color = approvalMetaString(ap.UIMeta, "color")
+	}
+	if icon != "" {
+		return icon, color
+	}
+	src := strings.TrimSpace(ap.SourceKey)
+	if !strings.HasPrefix(src, "oauth:") || sh == nil || sh.App == nil {
+		return "", ""
+	}
+	ov := sh.App.ConnectionsOverview.Peek()
+	if ov == nil {
+		ov = sh.App.CachedConnectionsOverview()
+	}
+	if ov != nil {
+		for _, item := range ov.OAuthConnectors {
+			if item.SourceKey == src || protocol.OAuthAppSourceKey(item.AppID) == src {
+				return item.Icon, item.Color
+			}
+		}
+	}
+	if ap.BotID != "" {
+		botConns := sh.App.BotState(ap.BotID).Connectors.Peek()
+		if len(botConns) == 0 {
+			botConns = sh.App.CachedBotConnectors(ap.BotID)
+		}
+		for _, item := range botConns {
+			if item.SourceKey == src {
+				return item.Icon, item.Color
+			}
+		}
+	}
+	return "", ""
+}
+
 func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highlightedApprovalID *ui.Signal[string]) {
 	desaturated := ap.Status == protocol.ToolApprovalCanceled || ap.Status == protocol.ToolApprovalExpired || ap.Status == protocol.ToolApprovalStopped
 	isDestructive := ap.RiskLevel == protocol.ToolApprovalRiskDestructive
@@ -1297,7 +1344,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 	}
 
 	card.Children(func() {
-		// 1. Header: 20px service icon + natural title + status/risk pill
+		// 1. Header: 18px dynamic service icon + natural title + status/risk pill
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Align(s.Center),
@@ -1305,7 +1352,8 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 			s.Gap(8),
 		).Children(func() {
 			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
-				renderConnectorServiceIcon(ap.SourceKey, 20)
+				connIcon, connColor := resolveApprovalConnectorIconColor(sh, ap)
+				renderConnectorServiceIcon(connIcon, connColor, 18)
 				title := strings.TrimSpace(ap.HumanTitle)
 				if title == "" {
 					title = "确认外部写操作"

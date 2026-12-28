@@ -10,9 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
-	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -26,10 +25,11 @@ import (
 )
 
 const (
-	MaxDiscoveredTools = 64
-	MaxToolOutputBytes = 512 * 1024 // Transport OOM guard; normal outputs flow to agent 30K 30/70 + OverflowStore
-	DefaultCallTimeout = 20 * time.Second
-	MCPProtocolVersion = "2025-03-26"
+	MaxDiscoveredTools    = 64
+	maxDiscoveryScanTools = 512
+	MaxToolOutputBytes    = 512 * 1024 // Transport OOM guard; normal outputs flow to agent 30/70 + OverflowStore
+	DefaultCallTimeout    = 20 * time.Second
+	MCPProtocolVersion    = "2025-03-26"
 )
 
 var forbiddenHeaderNames = map[string]struct{}{
@@ -41,6 +41,74 @@ var forbiddenHeaderNames = map[string]struct{}{
 	"te":                  {},
 	"trailer":             {},
 	"upgrade":             {},
+}
+
+// AuthRequiredError is returned when a remote Streamable HTTP MCP server responds with HTTP 401.
+// It exposes structured WWW-Authenticate Bearer challenge attributes (RFC 9728 / OAuth 2.1).
+type AuthRequiredError struct {
+	StatusCode          int
+	WWWAuthenticate     string
+	ResourceMetadataURL string
+	Scope               string
+	AuthError           string
+	ErrorDescription    string
+	BodySummary         string
+}
+
+func (e *AuthRequiredError) Error() string {
+	if e.ErrorDescription != "" {
+		return fmt.Sprintf("mcp HTTP %d: %s", e.StatusCode, e.ErrorDescription)
+	}
+	if e.AuthError != "" {
+		return fmt.Sprintf("mcp HTTP %d: %s", e.StatusCode, e.AuthError)
+	}
+	if e.BodySummary != "" {
+		return fmt.Sprintf("mcp HTTP %d: %s", e.StatusCode, e.BodySummary)
+	}
+	return fmt.Sprintf("mcp HTTP %d: unauthorized", e.StatusCode)
+}
+
+var wwwAuthParamRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^\s,]+))`)
+
+// ParseWWWAuthenticate extracts OAuth 2.1 / RFC 9728 Bearer challenge attributes from WWW-Authenticate headers.
+func ParseWWWAuthenticate(headers []string) (resourceMetadataURL, scope, authError, errorDescription string) {
+	for _, h := range headers {
+		trimmed := strings.TrimSpace(h)
+		if trimmed == "" {
+			continue
+		}
+		matches := wwwAuthParamRe.FindAllStringSubmatch(trimmed, -1)
+		for _, m := range matches {
+			if len(m) < 4 {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(m[1]))
+			val := m[2]
+			if val == "" {
+				val = m[3]
+			}
+			val = strings.TrimSpace(val)
+			switch key {
+			case "resource_metadata":
+				if resourceMetadataURL == "" && val != "" {
+					resourceMetadataURL = val
+				}
+			case "scope":
+				if scope == "" && val != "" {
+					scope = val
+				}
+			case "error":
+				if authError == "" && val != "" {
+					authError = val
+				}
+			case "error_description":
+				if errorDescription == "" && val != "" {
+					errorDescription = val
+				}
+			}
+		}
+	}
+	return resourceMetadataURL, scope, authError, errorDescription
 }
 
 type AuthConfig struct {
@@ -65,8 +133,11 @@ type Client struct {
 }
 
 func New(cfg Config) (*Client, error) {
-	if cfg.Transport == "" {
+	if strings.TrimSpace(string(cfg.Transport)) == "" {
 		cfg.Transport = protocol.MCPTransportStreamableHTTP
+	}
+	if strings.EqualFold(strings.TrimSpace(string(cfg.Transport)), "sse") {
+		return nil, errors.New("已不再支持 SSE 连接方式，请使用 Streamable HTTP 地址")
 	}
 	if !cfg.Transport.IsValid() {
 		return nil, fmt.Errorf("unsupported mcp transport %q", cfg.Transport)
@@ -143,21 +214,27 @@ func ValidateCustomHeaders(headers map[string]string) error {
 	return nil
 }
 
-// ClassifyMCPToolWrite enforces the conservative write-approval boundary from docs/arch/v2.md §4.4:
-// any remote MCP tool without explicit readOnlyHint=true (unless global server is marked force_read_only)
-// is treated as a write operation requiring user confirmation.
-// Defense in depth: an explicit destructiveHint=true ALWAYS requires confirmation even when force_read_only=true.
-func ClassifyMCPToolWrite(server store.MCPServer, tool protocol.MCPToolMeta) (requiresApproval bool, isDestructive bool) {
+// ClassifyMCPToolWriteFlags enforces the conservative write-approval boundary shared by
+// global MCP servers and admin dynamic OAuth connector apps (personal MCP passes allowForceReadOnly=false):
+//   1. Explicit destructiveHint=true ALWAYS requires confirmation even when forceReadOnly=true.
+//   2. When allowForceReadOnly && forceReadOnly, non-destructive tools are treated as read-only.
+//   3. Otherwise, only tools with explicit readOnlyHint=true are silent; unannotated or readOnlyHint=false tools require approval.
+func ClassifyMCPToolWriteFlags(allowForceReadOnly, forceReadOnly bool, tool protocol.MCPToolMeta) (requiresApproval bool, isDestructive bool) {
 	if tool.Annotations != nil && tool.Annotations.DestructiveHint != nil && *tool.Annotations.DestructiveHint {
 		return true, true
 	}
-	if server.Scope == protocol.MCPScopeGlobal && server.ForceReadOnly {
+	if allowForceReadOnly && forceReadOnly {
 		return false, false
 	}
 	if tool.Annotations != nil && tool.Annotations.ReadOnlyHint != nil && *tool.Annotations.ReadOnlyHint {
 		return false, false
 	}
 	return true, false
+}
+
+// ClassifyMCPToolWrite classifies a tool belonging to a configured MCPServer.
+func ClassifyMCPToolWrite(server store.MCPServer, tool protocol.MCPToolMeta) (requiresApproval bool, isDestructive bool) {
+	return ClassifyMCPToolWriteFlags(server.Scope == protocol.MCPScopeGlobal, server.ForceReadOnly, tool)
 }
 
 const maxUpstreamErrorRunes = 256
@@ -208,7 +285,6 @@ func sanitizeUpstreamError(raw []byte, maxRunes int) string {
 	}
 	out := strings.TrimSpace(sb.String())
 	if truncated && out != "" {
-		// Keep total rune count strictly <= maxRunes including ellipsis.
 		if utf8.RuneCountInString(out) >= maxRunes {
 			rs := []rune(out)
 			out = strings.TrimSpace(string(rs[:maxRunes-1]))
@@ -221,7 +297,17 @@ func sanitizeUpstreamError(raw []byte, maxRunes int) string {
 // SafeToolName maps an MCP server ID + raw tool name into a deterministic LLM-safe identifier
 // matching ^[a-zA-Z0-9_-]{1,64}$ (compatible with Anthropic, OpenAI, and Gemini).
 func SafeToolName(serverID, rawToolName string) string {
-	short := sanitizeIdent(strings.ReplaceAll(serverID, "-", ""))
+	return safePrefixedToolName("mcp", serverID, rawToolName)
+}
+
+// SafeOAuthToolName maps a dynamic OAuth connector app ID + raw tool name into a deterministic
+// LLM-safe identifier matching ^[a-zA-Z0-9_-]{1,64}$ disjoint from MCP server tool names.
+func SafeOAuthToolName(appID, rawToolName string) string {
+	return safePrefixedToolName("oauth", appID, rawToolName)
+}
+
+func safePrefixedToolName(kind, id, rawToolName string) string {
+	short := sanitizeIdent(strings.ReplaceAll(id, "-", ""))
 	if len(short) > 8 {
 		short = short[:8]
 	}
@@ -232,13 +318,12 @@ func SafeToolName(serverID, rawToolName string) string {
 	if cleanName == "" {
 		cleanName = "tool"
 	}
-	prefix := "mcp_" + short + "_"
+	prefix := kind + "_" + short + "_"
 	maxNameLen := 64 - len(prefix)
 	if len(cleanName) <= maxNameLen && cleanName == rawToolName {
 		return prefix + cleanName
 	}
-	// Append short deterministic hash if truncated or sanitized so distinct raw names never collide.
-	sum := sha256.Sum256([]byte(serverID + ":" + rawToolName))
+	sum := sha256.Sum256([]byte(kind + ":" + id + ":" + rawToolName))
 	suffix := "_" + hex.EncodeToString(sum[:3]) // 7 chars
 	avail := maxNameLen - len(suffix)
 	if avail < 1 {
@@ -268,49 +353,6 @@ func sanitizeIdent(s string) string {
 	return strings.Trim(b.String(), "_")
 }
 
-const sseFallbackTTL = 15 * time.Minute
-
-var (
-	sseFallbackMu    sync.RWMutex
-	sseFallbackUntil = make(map[string]time.Time)
-)
-
-func shouldPreferSSEFallback(endpoint string) bool {
-	sseFallbackMu.RLock()
-	exp, ok := sseFallbackUntil[endpoint]
-	sseFallbackMu.RUnlock()
-	if !ok {
-		return false
-	}
-	if time.Now().After(exp) {
-		sseFallbackMu.Lock()
-		delete(sseFallbackUntil, endpoint)
-		sseFallbackMu.Unlock()
-		return false
-	}
-	return true
-}
-
-func markSSEFallback(endpoint string) {
-	sseFallbackMu.Lock()
-	sseFallbackUntil[endpoint] = time.Now().Add(sseFallbackTTL)
-	sseFallbackMu.Unlock()
-}
-
-func clearSSEFallback(endpoint string) {
-	sseFallbackMu.Lock()
-	delete(sseFallbackUntil, endpoint)
-	sseFallbackMu.Unlock()
-}
-
-func isMCPAuthError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "HTTP 401") || strings.Contains(msg, "HTTP 403")
-}
-
 type jsonRPCRequest struct {
 	JSONRPC string `json:"jsonrpc"`
 	ID      any    `json:"id,omitempty"`
@@ -330,103 +372,59 @@ type jsonRPCResponse struct {
 	Error   *jsonRPCError   `json:"error,omitempty"`
 }
 
-type rpcSession interface {
-	Call(ctx context.Context, method string, params any) (json.RawMessage, error)
-	Notify(ctx context.Context, method string, params any) error
-	Close()
-}
-
-func (c *Client) openSession(ctx context.Context) (rpcSession, error) {
-	switch c.cfg.Transport {
-	case protocol.MCPTransportSSE:
-		return c.openSSESession(ctx)
-	default:
-		return &streamableHTTPSession{client: c}, nil
+func (c *Client) openAndInitializeSession(ctx context.Context) (*streamableHTTPSession, error) {
+	sess := &streamableHTTPSession{
+		client:          c,
+		protocolVersion: MCPProtocolVersion,
 	}
-}
-
-func (c *Client) initialize(ctx context.Context, sess rpcSession) error {
 	params := map[string]any{
 		"protocolVersion": MCPProtocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "fairy-server",
-			"version": "2.2.0",
+			"version": "2.6.0",
 		},
 	}
-	if _, err := sess.Call(ctx, "initialize", params); err != nil {
-		return fmt.Errorf("mcp initialize: %w", err)
+	rawInit, err := sess.Call(ctx, "initialize", params)
+	if err != nil {
+		return nil, fmt.Errorf("mcp initialize: %w", err)
+	}
+	var initResult struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if err := json.Unmarshal(rawInit, &initResult); err == nil {
+		if pv := strings.TrimSpace(initResult.ProtocolVersion); pv != "" {
+			sess.mu.Lock()
+			sess.protocolVersion = pv
+			sess.mu.Unlock()
+		}
 	}
 	_ = sess.Notify(ctx, "notifications/initialized", map[string]any{})
-	return nil
+	return sess, nil
 }
 
-func (c *Client) openAndInitializeSession(ctx context.Context) (rpcSession, error) {
-	if c.cfg.Transport == protocol.MCPTransportSSE {
-		sess, err := c.openSSESession(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if err := c.initialize(ctx, sess); err != nil {
-			sess.Close()
-			return nil, err
-		}
-		return sess, nil
-	}
-
-	// Streamable HTTP with cached or automatic SSE fallback on non-auth handshake failure.
-	if shouldPreferSSEFallback(c.cfg.EndpointURL) {
-		if sess, err := c.openSSESession(ctx); err == nil {
-			if initErr := c.initialize(ctx, sess); initErr == nil {
-				return sess, nil
-			}
-			sess.Close()
-		}
-		clearSSEFallback(c.cfg.EndpointURL)
-	}
-
-	streamSess := &streamableHTTPSession{client: c}
-	streamErr := c.initialize(ctx, streamSess)
-	if streamErr == nil {
-		return streamSess, nil
-	}
-	streamSess.Close()
-
-	// Do not fall back on explicit 401/403 auth failures, SSRF blocks, or context cancellation.
-	if ctx.Err() != nil || isMCPAuthError(streamErr) || errors.Is(streamErr, ssrfguard.ErrSSRFBlocked) {
-		return nil, streamErr
-	}
-
-	slog.Warn("mcp streamable_http initialize failed, falling back to sse",
-		"endpoint", c.cfg.EndpointURL,
-		"error", streamErr.Error(),
-	)
-	sseSess, sseErr := c.openSSESession(ctx)
-	if sseErr != nil {
-		return nil, streamErr
-	}
-	if initErr := c.initialize(ctx, sseSess); initErr != nil {
-		sseSess.Close()
-		return nil, streamErr
-	}
-	markSSEFallback(c.cfg.EndpointURL)
-	return sseSess, nil
-}
-
-// DiscoverTools initializes the remote MCP server and returns up to 64 deterministically sorted tools.
+// DiscoverTools initializes the remote Streamable HTTP MCP server and returns up to 64 deterministically sorted tools.
 func (c *Client) DiscoverTools(ctx context.Context) ([]protocol.MCPToolMeta, error) {
+	tools, _, err := c.DiscoverToolsWithMeta(ctx)
+	return tools, err
+}
+
+// DiscoverToolsWithMeta initializes the remote Streamable HTTP MCP server, returns up to 64 deterministically
+// sorted tools, and reports truncated=true when the upstream server exposed more than 64 tools.
+func (c *Client) DiscoverToolsWithMeta(ctx context.Context) ([]protocol.MCPToolMeta, bool, error) {
 	callCtx, cancel := context.WithTimeout(ctx, DefaultCallTimeout)
 	defer cancel()
 
 	sess, err := c.openAndInitializeSession(callCtx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer sess.Close()
 
 	var (
-		all    []protocol.MCPToolMeta
-		cursor string
+		all     []protocol.MCPToolMeta
+		cursor  string
+		hasMore bool
 	)
 	for page := 0; page < 8; page++ {
 		var params any
@@ -437,14 +435,14 @@ func (c *Client) DiscoverTools(ctx context.Context) ([]protocol.MCPToolMeta, err
 		}
 		rawResult, err := sess.Call(callCtx, "tools/list", params)
 		if err != nil {
-			return nil, fmt.Errorf("mcp tools/list: %w", err)
+			return nil, false, fmt.Errorf("mcp tools/list: %w", err)
 		}
 		var parsed struct {
 			Tools      []protocol.MCPToolMeta `json:"tools"`
 			NextCursor string                 `json:"nextCursor"`
 		}
 		if err := json.Unmarshal(rawResult, &parsed); err != nil {
-			return nil, fmt.Errorf("decode mcp tools/list: %w", err)
+			return nil, false, fmt.Errorf("decode mcp tools/list: %w", err)
 		}
 		for _, t := range parsed.Tools {
 			if strings.TrimSpace(t.Name) == "" {
@@ -455,7 +453,11 @@ func (c *Client) DiscoverTools(ctx context.Context) ([]protocol.MCPToolMeta, err
 			}
 			all = append(all, t)
 		}
-		if parsed.NextCursor == "" || len(all) >= MaxDiscoveredTools {
+		if parsed.NextCursor == "" {
+			break
+		}
+		if len(all) >= maxDiscoveryScanTools || page == 7 {
+			hasMore = true
 			break
 		}
 		cursor = parsed.NextCursor
@@ -464,10 +466,12 @@ func (c *Client) DiscoverTools(ctx context.Context) ([]protocol.MCPToolMeta, err
 	sort.Slice(all, func(i, j int) bool {
 		return all[i].Name < all[j].Name
 	})
+	truncated := hasMore
 	if len(all) > MaxDiscoveredTools {
 		all = all[:MaxDiscoveredTools]
+		truncated = true
 	}
-	return all, nil
+	return all, truncated, nil
 }
 
 // CallTool invokes a single remote MCP tool and returns its text output (capped at 512 KiB) and isError flag.
@@ -592,12 +596,26 @@ func (c *Client) applyAuthHeaders(req *http.Request) {
 // --- Streamable HTTP transport (MCP 2025-03+) ---
 
 type streamableHTTPSession struct {
-	client    *Client
-	mu        sync.Mutex
-	sessionID string
+	client          *Client
+	mu              sync.Mutex
+	sessionID       string
+	protocolVersion string
 }
 
 func (s *streamableHTTPSession) Close() {}
+
+func (s *streamableHTTPSession) applySessionHeaders(req *http.Request) {
+	s.mu.Lock()
+	sid := s.sessionID
+	pv := s.protocolVersion
+	s.mu.Unlock()
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
+	if pv != "" {
+		req.Header.Set("MCP-Protocol-Version", pv)
+	}
+}
 
 func (s *streamableHTTPSession) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	id := s.client.reqSeq.Add(1)
@@ -618,11 +636,7 @@ func (s *streamableHTTPSession) Call(ctx context.Context, method string, params 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	s.client.applyAuthHeaders(req)
-	s.mu.Lock()
-	if s.sessionID != "" {
-		req.Header.Set("Mcp-Session-Id", s.sessionID)
-	}
-	s.mu.Unlock()
+	s.applySessionHeaders(req)
 
 	resp, err := s.client.http.Do(req)
 	if err != nil {
@@ -639,25 +653,45 @@ func (s *streamableHTTPSession) Call(ctx context.Context, method string, params 
 		s.mu.Unlock()
 	}
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		wwwHeaders := resp.Header.Values("WWW-Authenticate")
+		prmURL, scope, authErr, errDesc := ParseWWWAuthenticate(wwwHeaders)
+		return nil, &AuthRequiredError{
+			StatusCode:          resp.StatusCode,
+			WWWAuthenticate:     strings.Join(wwwHeaders, ", "),
+			ResourceMetadataURL: prmURL,
+			Scope:               scope,
+			AuthError:           authErr,
+			ErrorDescription:    errDesc,
+			BodySummary:         sanitizeUpstreamError(errBody, maxUpstreamErrorRunes),
+		}
+	}
+
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, sanitizeUpstreamError(errBody, maxUpstreamErrorRunes))
 	}
 
-	body, err := ssrfguard.ReadLimitedBody(resp.Body, ssrfguard.DefaultMaxResponseBytes)
-	if err != nil {
-		return nil, err
-	}
-
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	var rpcResp jsonRPCResponse
+	// Standard Streamable HTTP allows a single POST response to stream JSON-RPC frames over text/event-stream.
+	// Stream frame-by-frame without buffering until EOF so long-lived SSE responses return as soon as the matching id arrives.
 	if strings.Contains(ct, "text/event-stream") {
-		found, parseErr := extractRPCResponseFromSSE(body, id)
+		lr := &io.LimitedReader{R: resp.Body, N: ssrfguard.DefaultMaxResponseBytes + 1}
+		found, parseErr := extractRPCResponseFromSSE(lr, id)
 		if parseErr != nil {
+			if lr.N <= 0 {
+				return nil, fmt.Errorf("%w: limit %d bytes", ssrfguard.ErrResponseTooLarge, ssrfguard.DefaultMaxResponseBytes)
+			}
 			return nil, parseErr
 		}
 		rpcResp = found
 	} else {
+		body, err := ssrfguard.ReadLimitedBody(resp.Body, ssrfguard.DefaultMaxResponseBytes)
+		if err != nil {
+			return nil, err
+		}
 		if err := json.Unmarshal(body, &rpcResp); err != nil {
 			return nil, fmt.Errorf("decode mcp json-rpc response: %w", err)
 		}
@@ -684,11 +718,7 @@ func (s *streamableHTTPSession) Notify(ctx context.Context, method string, param
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	s.client.applyAuthHeaders(req)
-	s.mu.Lock()
-	if s.sessionID != "" {
-		req.Header.Set("Mcp-Session-Id", s.sessionID)
-	}
-	s.mu.Unlock()
+	s.applySessionHeaders(req)
 
 	resp, err := s.client.http.Do(req)
 	if err != nil {
@@ -699,8 +729,8 @@ func (s *streamableHTTPSession) Notify(ctx context.Context, method string, param
 	return nil
 }
 
-func extractRPCResponseFromSSE(raw []byte, expectedID int64) (jsonRPCResponse, error) {
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
+func extractRPCResponseFromSSE(r io.Reader, expectedID int64) (jsonRPCResponse, error) {
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 16*1024), ssrfguard.DefaultMaxResponseBytes)
 	expectedStr := fmt.Sprintf("%d", expectedID)
 	var dataBuf []string
@@ -714,16 +744,16 @@ func extractRPCResponseFromSSE(raw []byte, expectedID int64) (jsonRPCResponse, e
 		if payload == "" || payload == "[DONE]" {
 			return nil, false
 		}
-		var r jsonRPCResponse
-		if err := json.Unmarshal([]byte(payload), &r); err != nil {
+		var resp jsonRPCResponse
+		if err := json.Unmarshal([]byte(payload), &resp); err != nil {
 			return nil, false
 		}
-		idStr := strings.Trim(strings.TrimSpace(string(r.ID)), `"`)
+		idStr := strings.Trim(strings.TrimSpace(string(resp.ID)), `"`)
 		if idStr == expectedStr {
-			return &r, true
+			return &resp, true
 		}
-		if r.Result != nil || r.Error != nil {
-			cp := r
+		if resp.Result != nil || resp.Error != nil {
+			cp := resp
 			lastResp = &cp
 		}
 		return nil, false
@@ -743,283 +773,14 @@ func extractRPCResponseFromSSE(raw []byte, expectedID int64) (jsonRPCResponse, e
 	if matched, ok := flush(); ok {
 		return *matched, nil
 	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return jsonRPCResponse{}, fmt.Errorf("%w: limit %d bytes", ssrfguard.ErrResponseTooLarge, ssrfguard.DefaultMaxResponseBytes)
+		}
+		return jsonRPCResponse{}, err
+	}
 	if lastResp != nil {
 		return *lastResp, nil
 	}
 	return jsonRPCResponse{}, errors.New("no JSON-RPC response found in SSE stream")
-}
-
-// --- Legacy HTTP + SSE transport (MCP 2024-11) ---
-
-type sseSession struct {
-	client     *Client
-	cancel     context.CancelFunc
-	postURL    string
-	respBody   io.ReadCloser
-	mu         sync.Mutex
-	waiters    map[string]chan jsonRPCResponse
-	streamErr  error
-	streamDone chan struct{}
-	closeOnce  sync.Once
-}
-
-func (c *Client) openSSESession(ctx context.Context) (*sseSession, error) {
-	sseCtx, cancel := context.WithCancel(ctx)
-	req, err := http.NewRequestWithContext(sseCtx, http.MethodGet, c.cfg.EndpointURL, nil)
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	req.Header.Set("Accept", "text/event-stream")
-	c.applyAuthHeaders(req)
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		_ = resp.Body.Close()
-		cancel()
-		return nil, fmt.Errorf("%w: status %d", ssrfguard.ErrRedirectDisallowed, resp.StatusCode)
-	}
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		cancel()
-		return nil, fmt.Errorf("mcp SSE HTTP %d: %s", resp.StatusCode, sanitizeUpstreamError(body, maxUpstreamErrorRunes))
-	}
-
-	baseURL, err := url.Parse(c.cfg.EndpointURL)
-	if err != nil {
-		_ = resp.Body.Close()
-		cancel()
-		return nil, err
-	}
-
-	sess := &sseSession{
-		client:     c,
-		cancel:     cancel,
-		respBody:   resp.Body,
-		waiters:    make(map[string]chan jsonRPCResponse),
-		streamDone: make(chan struct{}),
-	}
-
-	endpointCh := make(chan string, 1)
-	endpointErrCh := make(chan error, 1)
-
-	go sess.readLoop(baseURL, endpointCh, endpointErrCh)
-
-	select {
-	case ep := <-endpointCh:
-		sess.postURL = ep
-		return sess, nil
-	case err := <-endpointErrCh:
-		sess.Close()
-		return nil, err
-	case <-ctx.Done():
-		sess.Close()
-		return nil, ctx.Err()
-	}
-}
-
-func (s *sseSession) readLoop(baseURL *url.URL, endpointCh chan<- string, endpointErrCh chan<- error) {
-	defer close(s.streamDone)
-	scanner := bufio.NewScanner(io.LimitReader(s.respBody, ssrfguard.DefaultMaxResponseBytes))
-	scanner.Buffer(make([]byte, 0, 16*1024), ssrfguard.DefaultMaxResponseBytes)
-
-	var (
-		eventName   string
-		dataLines   []string
-		gotEndpoint bool
-	)
-
-	dispatch := func() {
-		if len(dataLines) == 0 {
-			eventName = ""
-			return
-		}
-		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
-		ev := strings.TrimSpace(eventName)
-		dataLines = dataLines[:0]
-		eventName = ""
-		if payload == "" {
-			return
-		}
-
-		if ev == "endpoint" && !gotEndpoint {
-			ref, err := url.Parse(payload)
-			if err != nil {
-				endpointErrCh <- fmt.Errorf("invalid SSE endpoint event: %w", err)
-				return
-			}
-			resolved := baseURL.ResolveReference(ref)
-			// Enforce same-origin + SSRF guard on advertised SSE message endpoint!
-			if !strings.EqualFold(resolved.Scheme, baseURL.Scheme) || !strings.EqualFold(resolved.Host, baseURL.Host) {
-				endpointErrCh <- fmt.Errorf("%w: SSE endpoint %q escaped origin %q", ssrfguard.ErrSSRFBlocked, resolved.String(), baseURL.Host)
-				return
-			}
-			if _, err := ssrfguard.ValidateURL(resolved.String(), s.client.cfg.SSRFOptions); err != nil {
-				endpointErrCh <- err
-				return
-			}
-			gotEndpoint = true
-			endpointCh <- resolved.String()
-			return
-		}
-
-		var rpcResp jsonRPCResponse
-		if err := json.Unmarshal([]byte(payload), &rpcResp); err != nil {
-			return
-		}
-		idKey := strings.Trim(strings.TrimSpace(string(rpcResp.ID)), `"`)
-		if idKey == "" {
-			return
-		}
-		s.mu.Lock()
-		ch, ok := s.waiters[idKey]
-		if ok {
-			delete(s.waiters, idKey)
-		}
-		s.mu.Unlock()
-		if ok {
-			ch <- rpcResp
-		}
-	}
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			dispatch()
-			continue
-		}
-		if strings.HasPrefix(line, "event:") {
-			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-		} else if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-		}
-	}
-	dispatch()
-
-	err := scanner.Err()
-	if err == nil {
-		err = io.EOF
-	}
-	s.mu.Lock()
-	s.streamErr = err
-	s.mu.Unlock()
-	if !gotEndpoint {
-		select {
-		case endpointErrCh <- fmt.Errorf("mcp SSE closed before endpoint event: %w", err):
-		default:
-		}
-	}
-}
-
-func (s *sseSession) Close() {
-	s.closeOnce.Do(func() {
-		s.cancel()
-		_ = s.respBody.Close()
-		<-s.streamDone
-	})
-}
-
-func (s *sseSession) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	id := s.client.reqSeq.Add(1)
-	idKey := fmt.Sprintf("%d", id)
-	ch := make(chan jsonRPCResponse, 1)
-
-	s.mu.Lock()
-	s.waiters[idKey] = ch
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.waiters, idKey)
-		s.mu.Unlock()
-	}()
-
-	payload, err := json.Marshal(jsonRPCRequest{
-		JSONRPC: "2.0",
-		ID:      id,
-		Method:  method,
-		Params:  params,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.postURL, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	s.client.applyAuthHeaders(req)
-
-	resp, err := s.client.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return nil, fmt.Errorf("%w: status %d", ssrfguard.ErrRedirectDisallowed, resp.StatusCode)
-	}
-	if resp.StatusCode >= 400 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("mcp SSE post HTTP %d: %s", resp.StatusCode, sanitizeUpstreamError(errBody, maxUpstreamErrorRunes))
-	}
-	body, err := ssrfguard.ReadLimitedBody(resp.Body, ssrfguard.DefaultMaxResponseBytes)
-	if err != nil {
-		return nil, err
-	}
-
-	// Some SSE servers return the JSON-RPC response inline on 200 OK.
-	if resp.StatusCode == http.StatusOK && len(bytes.TrimSpace(body)) > 0 {
-		var inline jsonRPCResponse
-		if json.Unmarshal(body, &inline) == nil && (inline.Result != nil || inline.Error != nil) {
-			if inline.Error != nil {
-				return nil, fmt.Errorf("mcp error (%d): %s", inline.Error.Code, sanitizeUpstreamError([]byte(inline.Error.Message), maxUpstreamErrorRunes))
-			}
-			return inline.Result, nil
-		}
-	}
-
-	select {
-	case rpcResp := <-ch:
-		if rpcResp.Error != nil {
-			return nil, fmt.Errorf("mcp error (%d): %s", rpcResp.Error.Code, sanitizeUpstreamError([]byte(rpcResp.Error.Message), maxUpstreamErrorRunes))
-		}
-		return rpcResp.Result, nil
-	case <-s.streamDone:
-		s.mu.Lock()
-		se := s.streamErr
-		s.mu.Unlock()
-		return nil, fmt.Errorf("mcp SSE stream closed awaiting response: %v", se)
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func (s *sseSession) Notify(ctx context.Context, method string, params any) error {
-	payload, err := json.Marshal(jsonRPCRequest{
-		JSONRPC: "2.0",
-		Method:  method,
-		Params:  params,
-	})
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.postURL, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	s.client.applyAuthHeaders(req)
-	resp, err := s.client.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	return nil
 }

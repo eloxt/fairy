@@ -5,66 +5,116 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-func adminOAuthDisplayName(provider protocol.OAuthProvider, fallback string) string {
-	switch provider {
-	case protocol.OAuthProviderGoogle:
-		return "Google（日历 + Gmail）"
-	case protocol.OAuthProviderNotion:
-		return "Notion"
-	case protocol.OAuthProviderGitHub:
-		return "GitHub"
-	default:
-		if strings.TrimSpace(fallback) != "" {
-			return fallback
-		}
-		return string(provider)
-	}
+// renderEndpointWithPrivateIPField renders the shared V5.3 URL input + per-record allow_private_ip
+// checkbox with reactive label, placeholder, and fade-in helper text (without rebuilding the input).
+func renderEndpointWithPrivateIPField(
+	endpointSig *ui.Signal[string],
+	allowPrivSig *ui.Signal[bool],
+	inputLabel string,
+	checkboxLabel string,
+) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+			ui.Text(func() string {
+				if allowPrivSig.Get() {
+					return "服务地址（支持本地或内网 HTTP）"
+				}
+				return "服务地址（HTTPS）"
+			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+
+			inp := ui.TextInput(endpointSig).
+				Placeholder("https://mcp.example.com/mcp").
+				Label(inputLabel)
+			inp.Style(s.Width(s.Fill))
+			ui.Effect(func() {
+				if allowPrivSig.Get() {
+					inp.Placeholder("http://127.0.0.1:8080/mcp 或 https://...")
+				} else {
+					inp.Placeholder("https://mcp.example.com/mcp")
+				}
+			})
+		})
+
+		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+			ui.Checkbox(allowPrivSig, "允许访问本地或内网地址").Label(checkboxLabel)
+			ui.Show(allowPrivSig, func() {
+				ui.Box().Style(
+					s.Width(s.Fill),
+					s.Padding(0, 0, 0, 22),
+					ui.Animate(&ui.Transition{Opacity: true, Animation: animHover150}),
+					s.Enter(s.Opacity(0)),
+				).Children(func() {
+					ui.Text("允许连接本机、局域网或 Docker 内网中的 MCP 服务，且支持使用 http:// 地址").Style(
+						s.FontSize(11.5),
+						s.TextColor(s.Palette.TextMuted),
+						s.LineHeight(1.45),
+					)
+				})
+			})
+		})
+	})
 }
 
-func defaultAdminOAuthAppPlaceholders(baseURL string) []protocol.AdminOAuthAppDTO {
-	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	return []protocol.AdminOAuthAppDTO{
-		{Provider: protocol.OAuthProviderGoogle, DisplayName: "Google（日历 + Gmail）", CallbackURL: base + "/v1/oauth/callback/google"},
-		{Provider: protocol.OAuthProviderNotion, DisplayName: "Notion", CallbackURL: base + "/v1/oauth/callback/notion"},
-		{Provider: protocol.OAuthProviderGitHub, DisplayName: "GitHub", CallbackURL: base + "/v1/oauth/callback/github"},
-	}
-}
-
-// renderAdminConnectionsTab implements V2.2 "管理后台 → 连接" (840px centered, 3 Inset Groups).
+// renderAdminConnectionsTab implements V2.6 / V5.3 "管理后台 → 连接" (840px centered, 3 Inset Groups):
+//   - Group 1: 连接器应用（用户 OAuth）— dynamic CRUD + 480px modal + cascade delete confirm
+//   - Group 2: 全站共享远端 MCP — Streamable HTTP only + per-record allow_private_ip + legacy SSE notice
+//   - Group 3: 个人连接策略
 func renderAdminConnectionsTab(sh *ShellUI) {
 	pageErr := ui.NewSignal("")
 	pageNotice := ui.NewSignal("")
+	testingAdminMCPs := ui.NewSignalFunc(map[string]bool{}, nil)
 
-	// --- Group 1: OAuth App Config Modal (440px, oauthModalGen guarded) ---
+	// --- Group 1: Dynamic OAuth Connector App Modal (480px, oauthModalGen guarded) ---
 	oauthModalOpen := ui.NewSignal(false)
-	oauthProviderSig := ui.NewSignal(string(protocol.OAuthProviderGoogle))
-	oauthTitleSig := ui.NewSignal("Google（日历 + Gmail）")
+	oauthModalMode := ui.NewSignal("create") // "create" | "edit"
+	oauthEditID := ui.NewSignal("")
+	oauthNameSig := ui.NewSignal("")
+	oauthDescSig := ui.NewSignal("")
+	oauthIconSig := ui.NewSignal(protocol.DefaultBotAvatarIcon)
+	oauthColorSig := ui.NewSignal(protocol.DefaultBotAvatarColor)
+	oauthEndpointSig := ui.NewSignal("")
+	oauthAllowPrivSig := ui.NewSignal(false)
 	oauthCallbackSig := ui.NewSignal("")
+	oauthModeIdxSig := ui.NewSignal(0) // 0=自动发现（推荐）, 1=手动配置
+	oauthAutoPreRegOpen := ui.NewSignal(false)
+	oauthManualAuthSig := ui.NewSignal("")
+	oauthManualTokenSig := ui.NewSignal("")
+	oauthManualScopesSig := ui.NewSignal("")
 	oauthClientIDSig := ui.NewSignal("")
 	oauthSecretSig := ui.NewSignal("")
 	oauthHasSecretSig := ui.NewSignal(false)
+	oauthForceReadOnlySig := ui.NewSignal(false)
 	oauthEnabledSig := ui.NewSignal(true)
 	oauthSavingSig := ui.NewSignal(false)
+	oauthTestingSig := ui.NewSignal(false)
 	oauthErrSig := ui.NewSignal("")
+	oauthTestOKSig := ui.NewSignal("")
 	oauthCopiedSig := ui.NewSignal(false)
 
-	// --- Group 2: Shared Remote MCP Modal (460px, mcpModalGen guarded) ---
+	deleteOAuthOpen := ui.NewSignal(false)
+	deleteOAuthTarget := ui.NewSignalFunc[*protocol.AdminOAuthConnectorAppDTO](nil, nil)
+
+	// --- Group 2: Shared Remote MCP Modal (460px, mcpModalGen guarded, Streamable HTTP only) ---
 	mcpModalOpen := ui.NewSignal(false)
 	mcpModalMode := ui.NewSignal("create") // "create" | "edit"
 	mcpEditID := ui.NewSignal("")
 	mcpEditHasSecret := ui.NewSignal(false)
 	mcpNameSig := ui.NewSignal("")
 	mcpDescSig := ui.NewSignal("")
-	mcpTransportIdx := ui.NewSignal(0) // 0=Streamable HTTP, 1=SSE
 	mcpEndpointSig := ui.NewSignal("")
+	mcpAllowPrivSig := ui.NewSignal(false)
 	mcpAuthTypeSig := ui.NewSignal(string(protocol.MCPAuthNone))
 	mcpAuthHeaderSig := ui.NewSignal("X-API-Key")
 	mcpAuthSecretSig := ui.NewSignal("")
@@ -77,6 +127,12 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 	deleteSharedOpen := ui.NewSignal(false)
 	deleteSharedTarget := ui.NewSignalFunc[*protocol.MCPServerDTO](nil, nil)
+
+	// Register every modal via BindBlockingModal so underlying shortcuts never leak through.
+	sh.BindBlockingModal(oauthModalOpen)
+	sh.BindBlockingModal(deleteOAuthOpen)
+	sh.BindBlockingModal(mcpModalOpen)
+	sh.BindBlockingModal(deleteSharedOpen)
 
 	// --- Group 3: Personal MCP Policy ---
 	initAllow := true
@@ -96,9 +152,15 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 	var oauthModalGen uint64
 	var mcpModalGen uint64
 	var policyGen uint64
-	var copyGen uint64
+	var copyGen atomic.Uint64
+	var copyTimerMu sync.Mutex
 	var copyTimer *time.Timer
-	tabAlive := true
+	var tabAlive atomic.Bool
+	tabAlive.Store(true)
+
+	// Track initial snapshots when editing so "测试配置"/"测试连接" know if form is unchanged.
+	var oauthEditBaseline *protocol.AdminOAuthConnectorAppDTO
+	var mcpEditBaseline *protocol.MCPServerDTO
 
 	currentAccountID := func() string {
 		if u := sh.App.CurrentUser.Peek(); u != nil {
@@ -107,19 +169,45 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		return ""
 	}
 
+	resolveUnifiedCallbackURL := func(appCallback string) string {
+		if cb := strings.TrimSpace(appCallback); cb != "" {
+			return cb
+		}
+		if cb := strings.TrimSpace(sh.App.AdminOAuthCallbackURL.Peek()); cb != "" {
+			return cb
+		}
+		baseURL := ""
+		if sh.App.Client != nil {
+			baseURL = sh.App.Client.BaseURL()
+		}
+		return model.DefaultOAuthCallbackURL(baseURL)
+	}
+
 	stopCopyTimer := func() {
+		copyTimerMu.Lock()
 		if copyTimer != nil {
 			copyTimer.Stop()
 			copyTimer = nil
 		}
+		copyTimerMu.Unlock()
+	}
+
+	setTestingAdminMCP := func(serverID string, busy bool) {
+		next := cloneStringBoolMap(testingAdminMCPs.Peek())
+		if busy {
+			next[serverID] = true
+		} else {
+			delete(next, serverID)
+		}
+		testingAdminMCPs.Set(next)
 	}
 
 	ui.OnCleanup(func() {
-		tabAlive = false
+		tabAlive.Store(false)
 		oauthModalGen++
 		mcpModalGen++
 		policyGen++
-		copyGen++
+		copyGen.Add(1)
 		stopCopyTimer()
 	})
 
@@ -133,13 +221,19 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		oauthModalGen++
 		mcpModalGen++
 		policyGen++
-		copyGen++
+		copyGen.Add(1)
 		stopCopyTimer()
+		oauthEditBaseline = nil
+		mcpEditBaseline = nil
+		testingAdminMCPs.Set(map[string]bool{})
 		oauthModalOpen.Set(false)
+		deleteOAuthOpen.Set(false)
 		mcpModalOpen.Set(false)
 		deleteSharedOpen.Set(false)
 		oauthSavingSig.Set(false)
+		oauthTestingSig.Set(false)
 		oauthErrSig.Set("")
+		oauthTestOKSig.Set("")
 		oauthSecretSig.Set("")
 		oauthCopiedSig.Set(false)
 		mcpSavingSig.Set(false)
@@ -173,10 +267,13 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		}
 		if !open && prev {
 			oauthModalGen++
-			copyGen++
+			copyGen.Add(1)
 			stopCopyTimer()
+			oauthEditBaseline = nil
 			oauthSavingSig.Set(false)
+			oauthTestingSig.Set(false)
 			oauthErrSig.Set("")
+			oauthTestOKSig.Set("")
 			oauthSecretSig.Set("")
 			oauthCopiedSig.Set(false)
 		}
@@ -199,52 +296,276 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		}
 	})
 
-	openOAuthConfigModal := func(app protocol.AdminOAuthAppDTO) {
+	openCreateOAuthApp := func() {
 		oauthModalGen++
-		copyGen++
+		copyGen.Add(1)
 		stopCopyTimer()
-		oauthProviderSig.Set(string(app.Provider))
-		oauthTitleSig.Set(adminOAuthDisplayName(app.Provider, app.DisplayName))
-		oauthCallbackSig.Set(app.CallbackURL)
-		oauthClientIDSig.Set(app.ClientID)
+		oauthEditBaseline = nil
+		oauthModalMode.Set("create")
+		oauthEditID.Set("")
+		oauthNameSig.Set("")
+		oauthDescSig.Set("")
+		oauthIconSig.Set(protocol.DefaultBotAvatarIcon)
+		oauthColorSig.Set(protocol.DefaultBotAvatarColor)
+		oauthEndpointSig.Set("")
+		oauthAllowPrivSig.Set(false)
+		oauthCallbackSig.Set(resolveUnifiedCallbackURL(""))
+		oauthModeIdxSig.Set(0)
+		oauthAutoPreRegOpen.Set(false)
+		oauthManualAuthSig.Set("")
+		oauthManualTokenSig.Set("")
+		oauthManualScopesSig.Set("")
+		oauthClientIDSig.Set("")
 		oauthSecretSig.Set("")
-		oauthHasSecretSig.Set(app.HasClientSecret)
-		oauthEnabledSig.Set(app.IsEnabled || strings.TrimSpace(app.ClientID) == "")
+		oauthHasSecretSig.Set(false)
+		oauthForceReadOnlySig.Set(false)
+		oauthEnabledSig.Set(true)
 		oauthSavingSig.Set(false)
+		oauthTestingSig.Set(false)
 		oauthErrSig.Set("")
+		oauthTestOKSig.Set("")
 		oauthCopiedSig.Set(false)
 		oauthModalOpen.Set(true)
 	}
 
-	submitOAuthApp := func() {
-		if oauthSavingSig.Peek() {
-			return
+	openEditOAuthApp := func(app protocol.AdminOAuthConnectorAppDTO) {
+		oauthModalGen++
+		copyGen.Add(1)
+		stopCopyTimer()
+		cp := app
+		oauthEditBaseline = &cp
+		oauthModalMode.Set("edit")
+		oauthEditID.Set(app.ID)
+		oauthNameSig.Set(app.Name)
+		oauthDescSig.Set(app.Description)
+		oauthIconSig.Set(protocol.NormalizeBotAvatarIcon(app.Icon))
+		oauthColorSig.Set(protocol.NormalizeBotAvatarColor(app.Color))
+		oauthEndpointSig.Set(app.MCPEndpointURL)
+		oauthAllowPrivSig.Set(app.AllowPrivateIP)
+		oauthCallbackSig.Set(resolveUnifiedCallbackURL(app.CallbackURL))
+		isManual := strings.EqualFold(strings.TrimSpace(app.ConfigMode), protocol.OAuthConfigModeManual)
+		if isManual {
+			oauthModeIdxSig.Set(1)
+		} else {
+			oauthModeIdxSig.Set(0)
 		}
-		provider := protocol.OAuthProvider(oauthProviderSig.Peek())
+		oauthAutoPreRegOpen.Set(!isManual && (strings.TrimSpace(app.ManualClientID) != "" || app.HasManualClientSecret))
+		oauthManualAuthSig.Set(app.ManualAuthEndpoint)
+		oauthManualTokenSig.Set(app.ManualTokenEndpoint)
+		oauthManualScopesSig.Set(model.FormatScopesInput(app.ManualScopes))
+		oauthClientIDSig.Set(app.ManualClientID)
+		oauthSecretSig.Set("")
+		oauthHasSecretSig.Set(app.HasManualClientSecret)
+		oauthForceReadOnlySig.Set(app.ForceReadOnly)
+		oauthEnabledSig.Set(app.IsEnabled)
+		oauthSavingSig.Set(false)
+		oauthTestingSig.Set(false)
+		oauthErrSig.Set("")
+		oauthTestOKSig.Set("")
+		oauthCopiedSig.Set(false)
+		oauthModalOpen.Set(true)
+	}
+
+	buildOAuthAppRequest := func(requireName bool) (protocol.UpsertAdminOAuthConnectorAppRequest, string) {
+		name := strings.TrimSpace(oauthNameSig.Peek())
+		desc := strings.TrimSpace(oauthDescSig.Peek())
+		endpoint := strings.TrimSpace(oauthEndpointSig.Peek())
+		allowPriv := oauthAllowPrivSig.Peek()
+		icon := protocol.NormalizeBotAvatarIcon(oauthIconSig.Peek())
+		color := protocol.NormalizeBotAvatarColor(oauthColorSig.Peek())
+		isManual := oauthModeIdxSig.Peek() == 1
+		configMode := protocol.OAuthConfigModeAuto
+		if isManual {
+			configMode = protocol.OAuthConfigModeManual
+		}
+
+		if requireName {
+			if name == "" {
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "请输入应用名称"
+			}
+			if utf8.RuneCountInString(name) > 40 {
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "应用名称不能超过 40 个字"
+			}
+		}
+		if utf8.RuneCountInString(desc) > 80 {
+			return protocol.UpsertAdminOAuthConnectorAppRequest{}, "一句话用途说明不能超过 80 个字"
+		}
+		if errMsg := model.ValidateMCPEndpointInput(endpoint, allowPriv); errMsg != "" {
+			return protocol.UpsertAdminOAuthConnectorAppRequest{}, errMsg
+		}
+
 		clientID := strings.TrimSpace(oauthClientIDSig.Peek())
 		secret := strings.TrimSpace(oauthSecretSig.Peek())
+		manualAuth := strings.TrimSpace(oauthManualAuthSig.Peek())
+		manualToken := strings.TrimSpace(oauthManualTokenSig.Peek())
+		manualScopes := model.ParseScopesInput(oauthManualScopesSig.Peek())
+
+		if isManual {
+			if manualAuth == "" {
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "请填写授权地址"
+			}
+			if errMsg := model.ValidateMCPEndpointInput(manualAuth, allowPriv); errMsg != "" {
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "授权地址无效：" + errMsg
+			}
+			if manualToken == "" {
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "请填写令牌地址"
+			}
+			if errMsg := model.ValidateMCPEndpointInput(manualToken, allowPriv); errMsg != "" {
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "令牌地址无效：" + errMsg
+			}
+			if clientID == "" {
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "手动配置模式请填写 Client ID"
+			}
+		} else {
+			manualAuth = ""
+			manualToken = ""
+			manualScopes = nil
+		}
+
 		enabled := oauthEnabledSig.Peek()
-		if clientID == "" {
-			oauthErrSig.Set("请输入 Client ID")
+		req := protocol.UpsertAdminOAuthConnectorAppRequest{
+			Name:                name,
+			Description:         desc,
+			Icon:                icon,
+			Color:               color,
+			MCPEndpointURL:      endpoint,
+			AllowPrivateIP:      allowPriv,
+			ConfigMode:          configMode,
+			ManualClientID:      clientID,
+			ManualClientSecret:  secret,
+			ManualAuthEndpoint:  manualAuth,
+			ManualTokenEndpoint: manualToken,
+			ManualScopes:        manualScopes,
+			ForceReadOnly:       oauthForceReadOnlySig.Peek(),
+			IsEnabled:           &enabled,
+		}
+		return req, ""
+	}
+
+	isOAuthEditConfigUnchanged := func(req protocol.UpsertAdminOAuthConnectorAppRequest) bool {
+		if oauthEditBaseline == nil {
+			return false
+		}
+		b := oauthEditBaseline
+		baseMode := strings.TrimSpace(b.ConfigMode)
+		if baseMode == "" {
+			baseMode = protocol.OAuthConfigModeAuto
+		}
+		return strings.TrimSpace(b.MCPEndpointURL) == req.MCPEndpointURL &&
+			b.AllowPrivateIP == req.AllowPrivateIP &&
+			baseMode == req.ConfigMode &&
+			strings.TrimSpace(b.ManualClientID) == req.ManualClientID &&
+			req.ManualClientSecret == "" &&
+			strings.TrimSpace(b.ManualAuthEndpoint) == req.ManualAuthEndpoint &&
+			strings.TrimSpace(b.ManualTokenEndpoint) == req.ManualTokenEndpoint &&
+			model.FormatScopesInput(b.ManualScopes) == model.FormatScopesInput(req.ManualScopes)
+	}
+
+	testOAuthApp := func() {
+		if oauthSavingSig.Peek() || oauthTestingSig.Peek() {
 			return
 		}
-		if !oauthHasSecretSig.Peek() && secret == "" {
-			oauthErrSig.Set("首次配置请输入 Client Secret")
+		req, valErr := buildOAuthAppRequest(false)
+		if valErr != "" {
+			oauthErrSig.Set(valErr)
+			oauthTestOKSig.Set("")
 			return
 		}
+		isEdit := oauthModalMode.Peek() == "edit" && oauthEditID.Peek() != ""
+		targetID := oauthEditID.Peek()
+		useSavedEndpoint := isEdit && isOAuthEditConfigUnchanged(req)
+
 		oauthModalGen++
 		gen := oauthModalGen
 		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		oauthErrSig.Set("")
+		oauthTestOKSig.Set("")
+		oauthTestingSig.Set(true)
+		go func() {
+			var (
+				resp protocol.TestOAuthConnectorAppResponse
+				err  error
+			)
+			if useSavedEndpoint {
+				resp, err = sh.App.AdminTestOAuthApp(sessCtx, targetID)
+			} else {
+				resp, err = sh.App.AdminTestOAuthAppDraft(sessCtx, req)
+			}
+			sh.App.RunOnUI(func() {
+				if !tabAlive.Load() || oauthModalGen != gen || currentAccountID() != startUID {
+					return
+				}
+				oauthTestingSig.Set(false)
+				if err != nil {
+					oauthErrSig.Set(formatAdminAPIError(err))
+					return
+				}
+				if resp.RequiresManualClient {
+					oauthAutoPreRegOpen.Set(true)
+					msg := strings.TrimSpace(resp.Message)
+					if msg == "" {
+						msg = strings.TrimSpace(resp.Error)
+					}
+					if msg == "" {
+						msg = "已自动发现授权服务，但该服务要求填写预先申请的 Client ID"
+					}
+					oauthErrSig.Set(msg)
+					oauthTestOKSig.Set("")
+					return
+				}
+				if !resp.OK {
+					msg := strings.TrimSpace(resp.Error)
+					if msg == "" {
+						msg = strings.TrimSpace(resp.Message)
+					}
+					if msg == "" {
+						msg = "无法自动发现授权配置，请检查服务地址或改用「手动配置」"
+					}
+					oauthErrSig.Set(msg)
+					oauthTestOKSig.Set("")
+					return
+				}
+				msg := strings.TrimSpace(resp.Message)
+				if msg == "" || strings.Contains(msg, "OAuth 2.1") || strings.Contains(msg, "手动 OAuth") {
+					if resp.SupportsDCR {
+						msg = "配置检测通过，已自动发现授权地址且支持自动注册"
+					} else {
+						msg = "配置检测通过，授权地址校验成功"
+					}
+				}
+				oauthErrSig.Set("")
+				oauthTestOKSig.Set(msg)
+			})
+		}()
+	}
+
+	submitOAuthApp := func() {
+		if oauthSavingSig.Peek() || oauthTestingSig.Peek() {
+			return
+		}
+		req, valErr := buildOAuthAppRequest(true)
+		if valErr != "" {
+			oauthErrSig.Set(valErr)
+			return
+		}
+		isEdit := oauthModalMode.Peek() == "edit" && oauthEditID.Peek() != ""
+		targetID := oauthEditID.Peek()
+		oauthModalGen++
+		gen := oauthModalGen
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
 		oauthErrSig.Set("")
 		oauthSavingSig.Set(true)
 		go func() {
-			_, err := sh.App.AdminUpsertOAuthApp(context.Background(), provider, protocol.UpsertOAuthAppRequest{
-				ClientID:     clientID,
-				ClientSecret: secret,
-				IsEnabled:    enabled,
-			})
+			var err error
+			if isEdit {
+				_, err = sh.App.AdminUpdateOAuthApp(sessCtx, targetID, req)
+			} else {
+				_, err = sh.App.AdminCreateOAuthApp(sessCtx, req)
+			}
 			sh.App.RunOnUI(func() {
-				if !tabAlive || oauthModalGen != gen || currentAccountID() != startUID {
+				if !tabAlive.Load() || oauthModalGen != gen || currentAccountID() != startUID {
 					return
 				}
 				oauthSavingSig.Set(false)
@@ -254,20 +575,25 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				}
 				oauthModalOpen.Set(false)
 				pageErr.Set("")
-				pageNotice.Set(adminOAuthDisplayName(provider, "") + " 配置已保存")
+				if isEdit {
+					pageNotice.Set("连接器应用「" + req.Name + "」已更新")
+				} else {
+					pageNotice.Set("连接器应用「" + req.Name + "」已添加")
+				}
 			})
 		}()
 	}
 
 	openCreateSharedMCP := func() {
 		mcpModalGen++
+		mcpEditBaseline = nil
 		mcpModalMode.Set("create")
 		mcpEditID.Set("")
 		mcpEditHasSecret.Set(false)
 		mcpNameSig.Set("")
 		mcpDescSig.Set("")
-		mcpTransportIdx.Set(0)
 		mcpEndpointSig.Set("")
+		mcpAllowPrivSig.Set(false)
 		mcpAuthTypeSig.Set(string(protocol.MCPAuthNone))
 		mcpAuthHeaderSig.Set("X-API-Key")
 		mcpAuthSecretSig.Set("")
@@ -282,17 +608,15 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 	openEditSharedMCP := func(srv protocol.MCPServerDTO) {
 		mcpModalGen++
+		cp := srv
+		mcpEditBaseline = &cp
 		mcpModalMode.Set("edit")
 		mcpEditID.Set(srv.ID)
 		mcpEditHasSecret.Set(srv.HasAuthSecret)
 		mcpNameSig.Set(srv.Name)
 		mcpDescSig.Set(srv.Description)
-		if srv.Transport == protocol.MCPTransportSSE {
-			mcpTransportIdx.Set(1)
-		} else {
-			mcpTransportIdx.Set(0)
-		}
 		mcpEndpointSig.Set(srv.EndpointURL)
+		mcpAllowPrivSig.Set(srv.AllowPrivateIP)
 		if srv.AuthType.IsValid() && srv.AuthType != protocol.MCPAuthOAuth {
 			mcpAuthTypeSig.Set(string(srv.AuthType))
 		} else {
@@ -315,7 +639,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 	buildAdminMCPForm := func() (
 		name, desc, endpoint string,
-		transport protocol.MCPTransport,
+		allowPrivateIP bool,
 		authType protocol.MCPAuthType,
 		headerName, secret string,
 		headers map[string]string,
@@ -325,15 +649,12 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		name = strings.TrimSpace(mcpNameSig.Peek())
 		desc = strings.TrimSpace(mcpDescSig.Peek())
 		endpoint = strings.TrimSpace(mcpEndpointSig.Peek())
+		allowPrivateIP = mcpAllowPrivSig.Peek()
 		if name == "" {
-			return "", "", "", "", "", "", "", nil, false, "请输入显示名称"
+			return "", "", "", false, "", "", "", nil, false, "请输入显示名称"
 		}
-		if endpoint == "" {
-			return "", "", "", "", "", "", "", nil, false, "请输入服务地址（HTTPS）"
-		}
-		transport = protocol.MCPTransportStreamableHTTP
-		if mcpTransportIdx.Peek() == 1 {
-			transport = protocol.MCPTransportSSE
+		if errMsg := model.ValidateMCPEndpointInput(endpoint, allowPrivateIP); errMsg != "" {
+			return "", "", "", false, "", "", "", nil, false, errMsg
 		}
 		authType = protocol.MCPAuthType(strings.TrimSpace(mcpAuthTypeSig.Peek()))
 		if !authType.IsValid() {
@@ -344,21 +665,23 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		if authType == protocol.MCPAuthCustomHeaders {
 			parsed, pErr := parseCustomHeadersInput(mcpCustomHeadersSig.Peek())
 			if pErr != nil {
-				return "", "", "", "", "", "", "", nil, false, pErr.Error()
+				return "", "", "", false, "", "", "", nil, false, pErr.Error()
 			}
 			headers = parsed
 		}
 		forceReadOnly = mcpForceReadOnlySig.Peek()
-		return name, desc, endpoint, transport, authType, headerName, secret, headers, forceReadOnly, ""
+		return name, desc, endpoint, allowPrivateIP, authType, headerName, secret, headers, forceReadOnly, ""
 	}
 
-	saveOrUpdateAdminMCP := func(ctx context.Context, isEdit bool, targetID, name, desc, endpoint string, transport protocol.MCPTransport, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string, forceReadOnly bool) (protocol.MCPServerDTO, error) {
+	saveOrUpdateAdminMCP := func(ctx context.Context, isEdit bool, targetID, name, desc, endpoint string, allowPrivateIP bool, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string, forceReadOnly bool) (protocol.MCPServerDTO, error) {
+		transport := protocol.MCPTransportStreamableHTTP
 		if !isEdit || targetID == "" {
 			return sh.App.AdminCreateMCPServer(ctx, protocol.CreateMCPServerRequest{
 				Name:           name,
 				Description:    desc,
 				EndpointURL:    endpoint,
 				Transport:      transport,
+				AllowPrivateIP: allowPrivateIP,
 				AuthType:       authType,
 				AuthHeaderName: headerName,
 				AuthSecret:     secret,
@@ -367,12 +690,13 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 			})
 		}
 		req := protocol.UpdateMCPServerRequest{
-			Name:          &name,
-			Description:   &desc,
-			EndpointURL:   &endpoint,
-			Transport:     &transport,
-			AuthType:      &authType,
-			ForceReadOnly: &forceReadOnly,
+			Name:           &name,
+			Description:    &desc,
+			EndpointURL:    &endpoint,
+			Transport:      &transport,
+			AllowPrivateIP: &allowPrivateIP,
+			AuthType:       &authType,
+			ForceReadOnly:  &forceReadOnly,
 		}
 		if authType == protocol.MCPAuthAPIKey && headerName != "" {
 			req.AuthHeaderName = &headerName
@@ -386,11 +710,73 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		return sh.App.AdminUpdateMCPServer(ctx, targetID, req)
 	}
 
+	isAdminMCPEditUnchanged := func(endpoint string, allowPrivateIP bool, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string, forceReadOnly bool) bool {
+		if mcpEditBaseline == nil {
+			return false
+		}
+		b := mcpEditBaseline
+		baseAuth := b.AuthType
+		if baseAuth == "" {
+			baseAuth = protocol.MCPAuthNone
+		}
+		if strings.TrimSpace(b.EndpointURL) != endpoint || b.AllowPrivateIP != allowPrivateIP || baseAuth != authType || b.ForceReadOnly != forceReadOnly {
+			return false
+		}
+		if secret != "" || len(headers) > 0 {
+			return false
+		}
+		if authType == protocol.MCPAuthAPIKey {
+			baseHdr := strings.TrimSpace(b.AuthHeaderName)
+			if baseHdr == "" {
+				baseHdr = "X-API-Key"
+			}
+			if baseHdr != headerName {
+				return false
+			}
+		}
+		return true
+	}
+
+	testSavedSharedMCP := func(srv protocol.MCPServerDTO) {
+		if testingAdminMCPs.Peek()[srv.ID] {
+			return
+		}
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		pageErr.Set("")
+		setTestingAdminMCP(srv.ID, true)
+		go func(serverID, serverName string) {
+			resp, err := sh.App.AdminTestMCPServer(sessCtx, serverID)
+			sh.App.RunOnUI(func() {
+				if !tabAlive.Load() || currentAccountID() != startUID {
+					return
+				}
+				setTestingAdminMCP(serverID, false)
+				if err != nil {
+					pageNotice.Set("")
+					pageErr.Set(formatAdminAPIError(err))
+					return
+				}
+				if !resp.OK {
+					pageNotice.Set("")
+					msg := strings.TrimSpace(resp.Message)
+					if msg == "" {
+						msg = "连接测试失败，请检查地址与认证配置"
+					}
+					pageErr.Set(msg)
+					return
+				}
+				pageErr.Set("")
+				pageNotice.Set(fmt.Sprintf("「%s」测试通过，已发现 %d 项工具", serverName, resp.ToolCount))
+			})
+		}(srv.ID, srv.Name)
+	}
+
 	submitSharedMCP := func() {
 		if mcpSavingSig.Peek() || mcpTestingSig.Peek() {
 			return
 		}
-		name, desc, endpoint, transport, authType, headerName, secret, headers, forceRO, valErr := buildAdminMCPForm()
+		name, desc, endpoint, allowPriv, authType, headerName, secret, headers, forceRO, valErr := buildAdminMCPForm()
 		if valErr != "" {
 			mcpErrSig.Set(valErr)
 			return
@@ -400,12 +786,21 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		mcpModalGen++
 		gen := mcpModalGen
 		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
 		mcpErrSig.Set("")
 		mcpSavingSig.Set(true)
 		go func() {
-			_, err := saveOrUpdateAdminMCP(context.Background(), isEdit, targetID, name, desc, endpoint, transport, authType, headerName, secret, headers, forceRO)
+			saved, err := saveOrUpdateAdminMCP(sessCtx, isEdit, targetID, name, desc, endpoint, allowPriv, authType, headerName, secret, headers, forceRO)
+			var (
+				testResp protocol.TestMCPServerResponse
+				testErr  error
+			)
+			if err == nil && saved.ID != "" {
+				// Run persistent server test so discovered tools are stored and stale last_error (e.g. legacy SSE migration notice) is cleared.
+				testResp, testErr = sh.App.AdminTestMCPServer(sessCtx, saved.ID)
+			}
 			sh.App.RunOnUI(func() {
-				if !tabAlive || mcpModalGen != gen || currentAccountID() != startUID {
+				if !tabAlive.Load() || mcpModalGen != gen || currentAccountID() != startUID {
 					return
 				}
 				mcpSavingSig.Set(false)
@@ -414,8 +809,22 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					return
 				}
 				mcpModalOpen.Set(false)
+				if testErr != nil {
+					pageNotice.Set("全站共享远端 MCP 服务已保存")
+					pageErr.Set("连接测试未完成：" + formatAdminAPIError(testErr))
+					return
+				}
+				if !testResp.OK {
+					pageNotice.Set("全站共享远端 MCP 服务已保存")
+					msg := strings.TrimSpace(testResp.Message)
+					if msg == "" {
+						msg = "连接测试未通过，请检查地址与认证配置"
+					}
+					pageErr.Set(msg)
+					return
+				}
 				pageErr.Set("")
-				pageNotice.Set("全站共享远端 MCP 服务已保存")
+				pageNotice.Set(fmt.Sprintf("全站共享远端 MCP 服务已保存，已发现 %d 项工具", testResp.ToolCount))
 			})
 		}()
 	}
@@ -424,7 +833,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		if mcpSavingSig.Peek() || mcpTestingSig.Peek() {
 			return
 		}
-		name, _, endpoint, transport, authType, headerName, secret, headers, forceRO, valErr := buildAdminMCPForm()
+		name, _, endpoint, allowPriv, authType, headerName, secret, headers, forceRO, valErr := buildAdminMCPForm()
 		if valErr != "" {
 			mcpErrSig.Set(valErr)
 			return
@@ -434,11 +843,13 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		if isEdit {
 			targetID = mcpEditID.Peek()
 		}
+		useSavedTest := isEdit && isAdminMCPEditUnchanged(endpoint, allowPriv, authType, headerName, secret, headers, forceRO)
 		req := protocol.TestMCPServerRequest{
 			ServerID:       targetID,
 			Name:           name,
 			EndpointURL:    endpoint,
-			Transport:      transport,
+			Transport:      protocol.MCPTransportStreamableHTTP,
+			AllowPrivateIP: allowPriv,
 			AuthType:       authType,
 			AuthHeaderName: headerName,
 			AuthSecret:     secret,
@@ -448,13 +859,22 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		mcpModalGen++
 		gen := mcpModalGen
 		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
 		mcpErrSig.Set("")
 		mcpTestOKSig.Set("")
 		mcpTestingSig.Set(true)
 		go func() {
-			resp, testErr := sh.App.AdminTestMCPServerConfig(context.Background(), req)
+			var (
+				resp    protocol.TestMCPServerResponse
+				testErr error
+			)
+			if useSavedTest {
+				resp, testErr = sh.App.AdminTestMCPServer(sessCtx, targetID)
+			} else {
+				resp, testErr = sh.App.AdminTestMCPServerConfig(sessCtx, req)
+			}
 			sh.App.RunOnUI(func() {
-				if !tabAlive || mcpModalGen != gen || currentAccountID() != startUID {
+				if !tabAlive.Load() || mcpModalGen != gen || currentAccountID() != startUID {
 					return
 				}
 				mcpTestingSig.Set(false)
@@ -486,28 +906,33 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 			flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), pageNotice)
 		})
 
-		// Group 1: 精选连接器应用（OAuth App）
+		// Group 1: 连接器应用（用户 OAuth）
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("精选连接器应用（OAuth App）", nil)
+			sectionHeader("连接器应用（用户 OAuth）", func() {
+				primaryActionBtn(sh, "+ 添加连接器应用", nil, openCreateOAuthApp)
+			})
 			insetGroup(func() {
 				ui.Dynamic(func() {
 					apps := sh.App.AdminOAuthApps.Get()
 					if len(apps) == 0 {
-						baseURL := ""
-						if sh.App.Client != nil {
-							baseURL = sh.App.Client.BaseURL()
-						}
-						apps = defaultAdminOAuthAppPlaceholders(baseURL)
+						ui.Box().Style(s.Width(s.Fill), s.Padding(20, 16), s.Align(s.Center)).Children(func() {
+							ui.Text("暂未添加连接器应用，点击右上角添加支持用户账号授权的远端 MCP 应用").Style(
+								s.FontSize(12.5),
+								s.TextColor(s.Palette.TextMuted),
+								s.LineHeight(1.5),
+							)
+						})
+						return
 					}
 					for i, item := range apps {
 						if i > 0 {
 							insetGroupDivider()
 						}
 						app := item
-						configured := strings.TrimSpace(app.ClientID) != "" && app.HasClientSecret
 						rowSwitch := ui.NewSignal(app.IsEnabled)
 						swInit := false
 						swReverting := false
+						swInFlight := false
 						ui.Watch(rowSwitch.Get, func(on, prev bool) {
 							if !swInit {
 								swInit = true
@@ -520,66 +945,103 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 							if on == prev {
 								return
 							}
-							if !configured {
+							if swInFlight {
 								swReverting = true
-								rowSwitch.Set(false)
-								openOAuthConfigModal(app)
+								rowSwitch.Set(prev)
 								return
 							}
+							swInFlight = true
 							startUID := currentAccountID()
-							go func(a protocol.AdminOAuthAppDTO, next bool) {
-								_, err := sh.App.AdminUpsertOAuthApp(context.Background(), a.Provider, protocol.UpsertOAuthAppRequest{
-									ClientID:  a.ClientID,
-									IsEnabled: next,
+							sessCtx := sh.App.SessionContext()
+							go func(a protocol.AdminOAuthConnectorAppDTO, next bool) {
+								en := next
+								_, err := sh.App.AdminUpdateOAuthApp(sessCtx, a.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+									Name:                a.Name,
+									Description:         a.Description,
+									Icon:                a.Icon,
+									Color:               a.Color,
+									MCPEndpointURL:      a.MCPEndpointURL,
+									AllowPrivateIP:      a.AllowPrivateIP,
+									ConfigMode:          a.ConfigMode,
+									ManualClientID:      a.ManualClientID,
+									ManualAuthEndpoint:  a.ManualAuthEndpoint,
+									ManualTokenEndpoint: a.ManualTokenEndpoint,
+									ManualScopes:        a.ManualScopes,
+									ForceReadOnly:       a.ForceReadOnly,
+									IsEnabled:           &en,
 								})
-								if err != nil {
-									sh.App.RunOnUI(func() {
-										if !tabAlive || currentAccountID() != startUID {
-											return
-										}
+								sh.App.RunOnUI(func() {
+									if !tabAlive.Load() || currentAccountID() != startUID {
+										return
+									}
+									swInFlight = false
+									if err != nil {
 										swReverting = true
 										rowSwitch.Set(!next)
 										pageErr.Set(formatAdminAPIError(err))
-									})
-								}
+									}
+								})
 							}(app, on)
 						})
 
+						subText := strings.TrimSpace(app.Description)
+						if subText == "" {
+							subText = truncateText(app.MCPEndpointURL, 48)
+						}
+						if app.ConnectedUserCount > 0 {
+							if subText != "" {
+								subText = fmt.Sprintf("%s · 已授权 %d 人", subText, app.ConnectedUserCount)
+							} else {
+								subText = fmt.Sprintf("已授权 %d 人", app.ConnectedUserCount)
+							}
+						}
+
 						ui.Row().Style(
 							s.Width(s.Fill),
-							s.MinHeight(60),
+							s.MinHeight(62),
 							s.Padding(12, 16),
 							s.Align(s.Center),
 							s.Justify(s.SpaceBetween),
 							s.Gap(12),
 						).Children(func() {
 							ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(12)).Children(func() {
-								renderConnectorServiceIcon(string(app.Provider), 32)
+								renderConnectorServiceIcon(app.Icon, app.Color, 32)
 								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-										ui.Text(adminOAuthDisplayName(app.Provider, app.DisplayName)).Style(
+									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+										ui.Text(app.Name).Style(
 											s.FontSize(14),
 											s.FontWeight(s.Semibold),
 											s.TextColor(s.Palette.Text),
+											s.SingleLine(true),
 										)
-										if app.IsEnabled && configured {
-											statusPill("已启用", emeraldBadgeTextColor(), emeraldBadgeBgColor())
-										} else if configured {
-											statusPill("未启用", mutedBadgeTextColor(), mutedBadgeBgColor())
-										} else {
-											statusPill("未配置", reauthBadgeTextColor(), reauthBadgeBgColor())
+										if app.ForceReadOnly {
+											statusPill("仅只读", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+										}
+										if app.AllowPrivateIP {
+											statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
+										}
+										if !app.IsEnabled {
+											statusPill("已停用", mutedBadgeTextColor(), mutedBadgeBgColor())
 										}
 									})
-									if configured {
-										ui.Text("Client ID: "+truncateText(app.ClientID, 36)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-									} else {
-										ui.Text("尚未配置 OAuth 应用凭据").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+									if subText != "" {
+										ui.Text(subText).Style(
+											s.FontSize(12),
+											s.TextColor(s.Palette.TextMuted),
+											s.LineHeight(1.4),
+											tnumAttr(),
+										)
 									}
 								})
 							})
-							ui.Row().Style(s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
-								ghostActionBtn(sh, "配置…", func() { openOAuthConfigModal(app) })
-								ui.Switch(rowSwitch, "").Label("启用 " + adminOAuthDisplayName(app.Provider, app.DisplayName))
+							ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+								ui.Switch(rowSwitch, "").Label("启用 " + app.Name)
+								ghostActionBtn(sh, "编辑", func() { openEditOAuthApp(app) })
+								textLinkBtn("删除", s.Palette.Danger, func() {
+									cp := app
+									deleteOAuthTarget.Set(&cp)
+									deleteOAuthOpen.Set(true)
+								})
 							})
 						})
 					}
@@ -609,6 +1071,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						rowSwitch := ui.NewSignal(srv.IsEnabled)
 						swInit := false
 						swReverting := false
+						swInFlight := false
 						ui.Watch(rowSwitch.Get, func(on, prev bool) {
 							if !swInit {
 								swInit = true
@@ -621,26 +1084,37 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 							if on == prev {
 								return
 							}
+							if swInFlight {
+								swReverting = true
+								rowSwitch.Set(prev)
+								return
+							}
+							swInFlight = true
 							startUID := currentAccountID()
+							sessCtx := sh.App.SessionContext()
 							go func(id string, next bool) {
-								_, err := sh.App.AdminUpdateMCPServer(context.Background(), id, protocol.UpdateMCPServerRequest{
+								_, err := sh.App.AdminUpdateMCPServer(sessCtx, id, protocol.UpdateMCPServerRequest{
 									IsEnabled: &next,
 								})
-								if err != nil {
-									sh.App.RunOnUI(func() {
-										if !tabAlive || currentAccountID() != startUID {
-											return
-										}
+								sh.App.RunOnUI(func() {
+									if !tabAlive.Load() || currentAccountID() != startUID {
+										return
+									}
+									swInFlight = false
+									if err != nil {
 										swReverting = true
 										rowSwitch.Set(!next)
 										pageErr.Set(formatAdminAPIError(err))
-									})
-								}
+									}
+								})
 							}(srv.ID, on)
 						})
 
+						legacySSEDisabled := !srv.IsEnabled && model.IsLegacySSEMigrationNotice(srv.LastError)
 						dotCol := s.Palette.Success
-						if !srv.IsEnabled {
+						if legacySSEDisabled {
+							dotCol = s.Palette.Warning
+						} else if !srv.IsEnabled {
 							dotCol = textTertiaryColor()
 						} else if strings.TrimSpace(srv.LastError) != "" {
 							dotCol = s.Palette.Warning
@@ -649,7 +1123,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						if srv.LastSyncedAt != nil && !srv.LastSyncedAt.IsZero() {
 							syncLabel = "上次同步 " + formatRelativeTime(*srv.LastSyncedAt)
 						}
-						metaLine := fmt.Sprintf("%s · %d 项工具 · %s", mcpTransportLabel(srv.Transport), srv.ToolCount, syncLabel)
+						metaLine := fmt.Sprintf("%d 项工具 · %s", srv.ToolCount, syncLabel)
 
 						ui.Row().Style(
 							s.Width(s.Fill),
@@ -660,9 +1134,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 							s.Gap(12),
 						).Children(func() {
 							ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(12)).Children(func() {
-								renderConnectorServiceIcon("mcp:"+srv.ID, 32)
+								renderConnectorServiceIcon("", "", 32)
 								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 										statusDot(dotCol)
 										ui.Text(srv.Name).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 										if srv.ForceReadOnly {
@@ -670,12 +1144,48 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 										} else {
 											statusPill("写操作需确认", mutedBadgeTextColor(), mutedBadgeBgColor())
 										}
+										if srv.AllowPrivateIP {
+											statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
+										}
 									})
 									ui.Text(metaLine).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), tnumAttr())
+									if legacySSEDisabled {
+										ui.Text(model.LegacySSEMigrationDefaultNotice).Style(
+											s.FontSize(11.5),
+											s.TextColor(reauthBadgeTextColor()),
+											s.LineHeight(1.4),
+										)
+									}
 								})
 							})
 							ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 								ui.Switch(rowSwitch, "").Label("启用 " + srv.Name)
+								ui.ButtonBase().
+									Label("测试 " + srv.Name).
+									Style(
+										s.Padding(5, 8),
+										s.Radius(sh.PillRadius()),
+										s.Background(s.Transparent),
+										s.Hover(s.Background(insetRowHoverColor())),
+										s.Pressed(s.Scale(0.96)),
+										s.Disabled(s.Opacity(0.4)),
+										s.NoShrink(true),
+										ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+									).
+									Disabled(func() bool {
+										return testingAdminMCPs.Get()[srv.ID]
+									}).
+									OnClick(func() {
+										testSavedSharedMCP(srv)
+									}).
+									Children(func() {
+										ui.Text(func() string {
+											if testingAdminMCPs.Get()[srv.ID] {
+												return "测试中…"
+											}
+											return "测试"
+										}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+									})
 								ghostActionBtn(sh, "编辑", func() { openEditSharedMCP(srv) })
 								textLinkBtn("删除", s.Palette.Danger, func() {
 									cp := srv
@@ -736,11 +1246,12 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					policyGen++
 					gen := policyGen
 					startUID := currentAccountID()
+					sessCtx := sh.App.SessionContext()
 					policySavingSig.Set(true)
 					go func() {
-						_, err := sh.App.AdminUpdatePersonalMCPPolicy(context.Background(), req)
+						_, err := sh.App.AdminUpdatePersonalMCPPolicy(sessCtx, req)
 						sh.App.RunOnUI(func() {
-							if !tabAlive || policyGen != gen || currentAccountID() != startUID {
+							if !tabAlive.Load() || policyGen != gen || currentAccountID() != startUID {
 								return
 							}
 							policySavingSig.Set(false)
@@ -756,89 +1267,304 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		})
 	})
 
-	// OAuth App Config Modal (440px)
+	// Dynamic OAuth Connector App Add / Edit Modal (480px)
 	ui.Dialog(oauthModalOpen, func(panel ui.Element) {
-		panel.Label("配置 OAuth 应用").Style(modalPanelStyle(440, 520))
+		panel.Label("连接器应用配置").Style(modalPanelStyle(480, 680))
 		ui.Text(func() string {
-			return "配置 " + oauthTitleSig.Get()
+			if oauthModalMode.Get() == "edit" {
+				return "编辑连接器应用"
+			}
+			return "添加连接器应用"
 		}).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
-		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-				ui.Text("回调地址（Redirect URI）").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Padding(8, 10),
-					s.Radius(9),
-					s.Background(insetGroupBgColor()),
-					s.BorderWidth(1),
-					s.BorderColor(insetGroupBorderColor()),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-					s.Gap(8),
-				).Children(func() {
-					ui.Text(oauthCallbackSig).Selectable().Style(
-						s.Grow(1),
-						s.MinWidth(0),
-						s.FontSize(11.5),
-						s.TextColor(s.Palette.Text),
+		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(510)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(2, 0)).Children(func() {
+				ui.Field("名称", func() {
+					ui.TextInput(oauthNameSig).
+						Placeholder("例如：Notion、GitHub、企业知识库").
+						Label("连接器应用名称").
+						Style(s.Width(s.Fill))
+				})
+				ui.Field("一句话用途说明", func() {
+					ui.TextInput(oauthDescSig).
+						Placeholder("例如：搜索与阅读页面，经确认后新建或追加内容").
+						Label("连接器应用用途说明").
+						Style(s.Width(s.Fill))
+				})
+
+				// 11-Color single row + 16-Icon 8x2 grid (reusing Bot palette & avatar presets)
+				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					ui.Text("配色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+					renderBotColorSwatches(
+						oauthColorSig,
+						22,
+						8,
+						[][]botColorPreset{botColorPresets},
+						canvasSurfaceColor(),
+						nil,
 					)
-					ui.Dynamic(func() {
-						label := "一键复制"
-						if oauthCopiedSig.Get() {
-							label = "已复制"
-						}
-						ghostActionBtn(sh, label, func() {
-							cb := oauthCallbackSig.Peek()
-							if ctx := ui.Current(); ctx != nil {
-								ctx.Clipboard().SetText(cb)
+				})
+				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					ui.Text("图标").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+					renderBotAvatarGrid(
+						oauthIconSig,
+						oauthColorSig,
+						8,
+						0,
+						40,
+						24,
+						6,
+						nil,
+					)
+				})
+
+				// Remote MCP Endpoint URL + per-record allow_private_ip checkbox
+				renderEndpointWithPrivateIPField(
+					oauthEndpointSig,
+					oauthAllowPrivSig,
+					"连接器服务地址",
+					"允许连接器访问本地或内网地址",
+				)
+
+				// Unified fixed Redirect URI copy box (works immediately before saving)
+				ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+					ui.Text("统一回调地址（Redirect URI）").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(8, 10),
+						s.Radius(9),
+						s.Background(insetGroupBgColor()),
+						s.BorderWidth(1),
+						s.BorderColor(insetGroupBorderColor()),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(8),
+					).Children(func() {
+						ui.Text(oauthCallbackSig).Selectable().Style(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.FontSize(11.5),
+							s.TextColor(s.Palette.Text),
+						)
+						ui.Dynamic(func() {
+							label := "一键复制"
+							if oauthCopiedSig.Get() {
+								label = "已复制"
 							}
-							copyGen++
-							g := copyGen
-							stopCopyTimer()
-							oauthCopiedSig.Set(true)
-							copyTimer = time.AfterFunc(1200*time.Millisecond, func() {
-								sh.App.RunOnUI(func() {
-									if tabAlive && copyGen == g {
-										oauthCopiedSig.Set(false)
-										copyTimer = nil
-									}
+							ghostActionBtn(sh, label, func() {
+								cb := oauthCallbackSig.Peek()
+								if ctx := ui.Current(); ctx != nil {
+									ctx.Clipboard().SetText(cb)
+								}
+								g := copyGen.Add(1)
+								stopCopyTimer()
+								oauthCopiedSig.Set(true)
+								t := time.AfterFunc(1200*time.Millisecond, func() {
+									sh.App.RunOnUI(func() {
+										if tabAlive.Load() && copyGen.Load() == g {
+											oauthCopiedSig.Set(false)
+											stopCopyTimer()
+										}
+									})
 								})
+								copyTimerMu.Lock()
+								copyTimer = t
+								copyTimerMu.Unlock()
 							})
 						})
 					})
 				})
-			})
 
-			ui.Field("Client ID", func() {
-				ui.TextInput(oauthClientIDSig).Placeholder("输入 OAuth Client ID").Label("Client ID").Style(s.Width(s.Fill))
-			})
-			ui.Field("Client Secret", func() {
-				ui.Dynamic(func() {
-					ph := "输入 OAuth Client Secret"
-					if oauthHasSecretSig.Get() {
-						ph = "已加密保存（留空保持不变）"
-					}
-					ui.TextInput(oauthSecretSig).Password(true).Placeholder(ph).Label("Client Secret").Style(s.Width(s.Fill))
+				// Segmented config mode: 自动发现（推荐） | 手动配置
+				ui.Field("授权配置", func() {
+					ui.Segmented(oauthModeIdxSig, "自动发现（推荐）", "手动配置").
+						Label("授权配置模式").
+						Style(s.Width(s.Fill))
 				})
-			})
-			kvRow("全站启用此连接器", func() {
-				ui.Switch(oauthEnabledSig, "").Label("全站启用此连接器")
-			})
 
-			ui.Show(func() bool { return oauthErrSig.Get() != "" }, func() {
-				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), oauthErrSig)
+				ui.Dynamic(func() {
+					hasSec := oauthHasSecretSig.Get()
+					secPlaceholder := "输入 Client Secret（可选）"
+					if hasSec {
+						secPlaceholder = "已加密保存（留空保持不变）"
+					}
+					if oauthModeIdxSig.Get() == 0 {
+						// Auto discovery mode + collapsible pre-registered Client ID / Secret
+						ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+							ui.Text("自动从目标服务发现授权地址，并在支持时自动完成应用注册。").Style(
+								s.FontSize(11.5),
+								s.TextColor(s.Palette.TextMuted),
+								s.LineHeight(1.45),
+							)
+							ui.ButtonBase().
+								Label("展开预先申请的凭据").
+								Style(
+									s.Padding(2, 0),
+									s.Align(s.Center),
+									s.Justify(s.Start),
+								).
+								OnClick(func() {
+									oauthAutoPreRegOpen.Set(!oauthAutoPreRegOpen.Peek())
+								}).
+								Children(func() {
+									ui.Text(func() string {
+										if oauthAutoPreRegOpen.Get() {
+											return "▾ 收起预先申请的 Client ID / Secret"
+										}
+										return "▸ 填写预先申请的 Client ID / Secret（可选）"
+									}).Style(
+										s.FontSize(12),
+										s.FontWeight(s.Medium),
+										s.TextColor(s.Palette.Accent),
+									)
+								})
+
+							ui.Show(oauthAutoPreRegOpen, func() {
+								ui.Column().Style(
+									s.Width(s.Fill),
+									s.Gap(10),
+									s.Padding(10, 12),
+									s.Radius(10),
+									s.Background(insetGroupBgColor()),
+									s.BorderWidth(1),
+									s.BorderColor(insetGroupBorderColor()),
+								).Children(func() {
+									ui.Field("Client ID（可选）", func() {
+										ui.TextInput(oauthClientIDSig).
+											Placeholder("仅当目标服务要求预先申请时填写").
+											Label("预申请 Client ID").
+											Style(s.Width(s.Fill))
+									})
+									ui.Field("Client Secret（可选）", func() {
+										ui.TextInput(oauthSecretSig).
+											Password(true).
+											Placeholder(secPlaceholder).
+											Label("预申请 Client Secret").
+											Style(s.Width(s.Fill))
+									})
+								})
+							})
+						})
+						return
+					}
+
+					// Manual mode (5 fields)
+					ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						ui.Field("授权地址（Authorization URL）", func() {
+							ui.TextInput(oauthManualAuthSig).
+								Placeholder("https://provider.example.com/oauth/authorize").
+								Label("授权地址").
+								Style(s.Width(s.Fill))
+						})
+						ui.Field("令牌地址（Token URL）", func() {
+							ui.TextInput(oauthManualTokenSig).
+								Placeholder("https://provider.example.com/oauth/token").
+								Label("令牌地址").
+								Style(s.Width(s.Fill))
+						})
+						ui.Field("Client ID", func() {
+							ui.TextInput(oauthClientIDSig).
+								Placeholder("输入预先申请的 Client ID").
+								Label("手动 Client ID").
+								Style(s.Width(s.Fill))
+						})
+						ui.Field("Client Secret", func() {
+							ui.TextInput(oauthSecretSig).
+								Password(true).
+								Placeholder(secPlaceholder).
+								Label("手动 Client Secret").
+								Style(s.Width(s.Fill))
+						})
+						ui.Field("权限范围（Scopes，空格分隔，可选）", func() {
+							ui.TextInput(oauthManualScopesSig).
+								Placeholder("例如：read:pages write:pages").
+								Label("权限范围").
+								Style(s.Width(s.Fill))
+						})
+					})
+				})
+
+				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+					kvRow("将此应用标记为仅只读（免确认）", func() {
+						ui.Switch(oauthForceReadOnlySig, "").Label("将此应用标记为仅只读（免确认）")
+					})
+					ui.Text("开启后普通查询可静默执行，但破坏性操作与定时任务写操作仍须确认").Style(
+						s.FontSize(11.5),
+						s.TextColor(s.Palette.TextMuted),
+						s.LineHeight(1.4),
+					)
+				})
+
+				kvRow("全站启用此连接器", func() {
+					ui.Switch(oauthEnabledSig, "").Label("全站启用此连接器")
+				})
+
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+					ghostActionBtn(sh, "测试配置", testOAuthApp)
+					ui.Show(func() bool { return oauthTestingSig.Get() }, func() {
+						ui.Text("正在测试连接与授权配置…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					})
+				})
+
+				ui.Show(func() bool { return oauthTestOKSig.Get() != "" }, func() {
+					flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), oauthTestOKSig)
+				})
+				ui.Show(func() bool { return oauthErrSig.Get() != "" }, func() {
+					flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), oauthErrSig)
+				})
 			})
 		})
 
 		dialogFooter(sh, func() {
 			ghostActionBtn(sh, "取消", func() { oauthModalOpen.Set(false) })
 		}, func() {
-			primaryActionBtn(sh, "保存", oauthSavingSig, submitOAuthApp)
+			primaryActionBtn(sh, "保存", func() bool {
+				return oauthSavingSig.Get() || oauthTestingSig.Get()
+			}, submitOAuthApp)
 		})
 	})
 
-	// Shared Remote MCP Add / Edit Modal (460px)
+	// Delete OAuth Connector App cascade-disconnect confirmation dialog
+	platformAlertDialog(
+		sh,
+		deleteOAuthOpen,
+		func() string {
+			if t := deleteOAuthTarget.Get(); t != nil {
+				return "删除连接器应用“" + t.Name + "”？"
+			}
+			return "删除连接器应用？"
+		},
+		"删除后，所有已授权该应用的用户的连接将同步断开，且无法恢复。",
+		ui.AlertButton{Label: "取消"},
+		ui.AlertButton{
+			Label:       "确认删除",
+			Destructive: true,
+			OnClick: func() {
+				t := deleteOAuthTarget.Peek()
+				if t == nil {
+					return
+				}
+				startUID := currentAccountID()
+				sessCtx := sh.App.SessionContext()
+				go func(id, name string) {
+					err := sh.App.AdminDeleteOAuthApp(sessCtx, id)
+					sh.App.RunOnUI(func() {
+						if !tabAlive.Load() || currentAccountID() != startUID {
+							return
+						}
+						if err != nil {
+							pageErr.Set(formatAdminAPIError(err))
+							return
+						}
+						pageErr.Set("")
+						pageNotice.Set("已删除连接器应用「" + name + "」")
+					})
+				}(t.ID, t.Name)
+			},
+		},
+	)
+
+	// Shared Remote MCP Add / Edit Modal (460px, Streamable HTTP only + allow_private_ip)
 	ui.Dialog(mcpModalOpen, func(panel ui.Element) {
 		panel.Label("全站共享远端 MCP").Style(modalPanelStyle(460, 620))
 		ui.Text(func() string {
@@ -848,7 +1574,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 			return "添加全站共享远端 MCP"
 		}).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(440)).Children(func() {
+		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(450)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(2, 0)).Children(func() {
 				ui.Field("显示名称", func() {
 					ui.TextInput(mcpNameSig).Placeholder("例如：公司知识库").Label("显示名称").Style(s.Width(s.Fill))
@@ -856,12 +1582,14 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				ui.Field("一句话用途说明", func() {
 					ui.TextInput(mcpDescSig).Placeholder("展示给普通用户的通俗用途说明").Label("一句话用途说明").Style(s.Width(s.Fill))
 				})
-				ui.Field("传输协议", func() {
-					ui.Segmented(mcpTransportIdx, "Streamable HTTP", "SSE").Label("共享传输协议").Style(s.Width(s.Fill))
-				})
-				ui.Field("服务地址（HTTPS）", func() {
-					ui.TextInput(mcpEndpointSig).Placeholder("https://mcp.company.internal/mcp").Label("共享服务地址").Style(s.Width(s.Fill))
-				})
+
+				renderEndpointWithPrivateIPField(
+					mcpEndpointSig,
+					mcpAllowPrivSig,
+					"共享服务地址",
+					"允许共享服务访问本地或内网地址",
+				)
+
 				ui.Field("认证方式", func() {
 					ui.SelectNamed(mcpAuthTypeSig, []string{
 						string(protocol.MCPAuthNone),
@@ -955,10 +1683,11 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					return
 				}
 				startUID := currentAccountID()
+				sessCtx := sh.App.SessionContext()
 				go func(id, name string) {
-					err := sh.App.AdminDeleteMCPServer(context.Background(), id)
+					err := sh.App.AdminDeleteMCPServer(sessCtx, id)
 					sh.App.RunOnUI(func() {
-						if !tabAlive || currentAccountID() != startUID {
+						if !tabAlive.Load() || currentAccountID() != startUID {
 							return
 						}
 						if err != nil {

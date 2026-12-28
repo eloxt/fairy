@@ -1,8 +1,6 @@
 package main
 
 import (
-	"context"
-
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -102,9 +100,10 @@ func renderRootView(sh *ShellUI) {
 		}
 		sh.ActiveRoute.Set(RouteSettings)
 		go func() {
-			_ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
-			_, _ = sh.App.LoadConnectionsOverview(context.Background())
-			_ = sh.App.LoadMyUsage(context.Background())
+			sessCtx := sh.App.SessionContext()
+			_ = sh.App.LoadMemoryScope(sessCtx, protocol.MemoryScopeGlobal, nil)
+			_, _ = sh.App.LoadConnectionsOverview(sessCtx)
+			_ = sh.App.LoadMyUsage(sessCtx)
 		}()
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyN, func() {

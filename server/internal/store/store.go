@@ -422,20 +422,28 @@ type Store interface {
 	DeleteAttachmentBlobGC(ctx context.Context, id string) error
 	MarkAttachmentBlobGCAttempt(ctx context.Context, id string, nextDeleteAfter time.Time) error
 
-	// V2.2: OAuth apps, states, user OAuth connections, remote MCP servers, bot overrides, and write-tool approvals
-	UpsertOAuthApp(ctx context.Context, app OAuthApp) (OAuthApp, error)
-	GetOAuthApp(ctx context.Context, provider protocol.OAuthProvider) (OAuthApp, error)
-	ListOAuthApps(ctx context.Context) ([]OAuthApp, error)
+	// V2.6: Dynamic OAuth connector apps, one-time PKCE/CSRF states, per-user OAuth connections,
+	// remote MCP servers, bot overrides, and write-tool approvals
+	CreateOAuthConnectorApp(ctx context.Context, app OAuthConnectorApp) (OAuthConnectorApp, error)
+	GetOAuthConnectorAppByID(ctx context.Context, appID string) (OAuthConnectorApp, error)
+	ListOAuthConnectorApps(ctx context.Context, enabledOnly bool) ([]OAuthConnectorApp, error)
+	UpdateOAuthConnectorApp(ctx context.Context, app OAuthConnectorApp) (OAuthConnectorApp, error)
+	UpdateOAuthConnectorAppDiscovery(ctx context.Context, appID string, disc OAuthConnectorAppDiscovery) (OAuthConnectorApp, error)
+	UpdateOAuthConnectorAppDCR(ctx context.Context, appID string, dcr OAuthConnectorAppDCR) (OAuthConnectorApp, error)
+	DeleteOAuthConnectorApp(ctx context.Context, appID string) ([]string, error)
+	CountUserOAuthConnectionsByApp(ctx context.Context) (map[string]int, error)
+	ListUserIDsByOAuthApp(ctx context.Context, appID string) ([]string, error)
 
 	CreateOAuthState(ctx context.Context, st OAuthState) (OAuthState, error)
 	ConsumeOAuthState(ctx context.Context, stateHash string, now time.Time) (OAuthState, error)
 	DeleteExpiredOAuthStates(ctx context.Context, now time.Time) (int64, error)
 
 	UpsertUserOAuthConnection(ctx context.Context, conn UserOAuthConnection) (UserOAuthConnection, error)
-	GetUserOAuthConnection(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey) (UserOAuthConnection, error)
+	GetUserOAuthConnection(ctx context.Context, userID, appID string) (UserOAuthConnection, error)
 	ListUserOAuthConnections(ctx context.Context, userID string) ([]UserOAuthConnection, error)
-	UpdateUserOAuthConnectionStatus(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey, status protocol.OAuthConnectionStatus, lastError string) (UserOAuthConnection, error)
-	DeleteUserOAuthConnection(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey) error
+	UpdateUserOAuthConnectionStatus(ctx context.Context, userID, appID string, status protocol.OAuthConnectionStatus, lastError string) (UserOAuthConnection, error)
+	UpdateUserOAuthConnectionTools(ctx context.Context, userID, appID string, tools []protocol.MCPToolMeta, truncated bool, syncedAt time.Time, lastError string) (UserOAuthConnection, error)
+	DeleteUserOAuthConnection(ctx context.Context, userID, appID string) error
 
 	CreateMCPServer(ctx context.Context, srv MCPServer) (MCPServer, error)
 	GetMCPServerByID(ctx context.Context, id string) (MCPServer, error)

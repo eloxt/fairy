@@ -77,9 +77,10 @@ func renderSidebar(sh *ShellUI) {
 	openSettings := func() {
 		sh.ActiveRoute.Set(RouteSettings)
 		go func() {
-			_ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
-			_, _ = sh.App.LoadConnectionsOverview(context.Background())
-			_ = sh.App.LoadMyUsage(context.Background())
+			sessCtx := sh.App.SessionContext()
+			_ = sh.App.LoadMemoryScope(sessCtx, protocol.MemoryScopeGlobal, nil)
+			_, _ = sh.App.LoadConnectionsOverview(sessCtx)
+			_ = sh.App.LoadMyUsage(sessCtx)
 		}()
 	}
 
@@ -320,7 +321,8 @@ func renderSidebar(sh *ShellUI) {
 					ui.Box().Style(s.NoShrink(true)).Children(func() {
 						renderRailIconBtn(sh, "管理后台", "管理后台", "square.grid.2x2", svgLayoutGrid, 16, func() {
 							sh.ActiveRoute.Set(RouteAdmin)
-							go func() { _ = sh.App.LoadAdminAll(context.Background()) }()
+							sessCtx := sh.App.SessionContext()
+							go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
 						})
 						if pending > 0 {
 							ui.Box().Style(
@@ -436,7 +438,8 @@ func renderSidebar(sh *ShellUI) {
 						ui.Box().Style(s.NoShrink(true)).Children(func() {
 							renderSquareIconBtn(sh, "管理后台", "管理后台", "square.grid.2x2", svgLayoutGrid, 14, func() {
 								sh.ActiveRoute.Set(RouteAdmin)
-								go func() { _ = sh.App.LoadAdminAll(context.Background()) }()
+								sessCtx := sh.App.SessionContext()
+								go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
 							})
 							if pending > 0 {
 								ui.Box().Style(

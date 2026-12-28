@@ -18,20 +18,22 @@ import (
 type resolvedTool struct {
 	SourceKey        string
 	ServiceLabel     string
+	Icon             string
+	Color            string
 	LLMName          string
 	Definition       llm.ToolDefinition
 	DisplayStatus    string
 	RequiresApproval bool
 	RiskLevel        protocol.ToolApprovalRiskLevel
 
-	isBuiltin  bool
-	builtin    BuiltinToolSpec
-	mcpServer  store.MCPServer
-	mcpTool    protocol.MCPToolMeta
-	mcpDestr   bool
+	isOAuth   bool
+	oauthApp  store.OAuthConnectorApp
+	mcpServer store.MCPServer
+	mcpTool   protocol.MCPToolMeta
+	mcpDestr  bool
 }
 
-// ExternalToolProvider bridges curated OAuth connectors and remote MCP servers into agent.TurnExecutor.
+// ExternalToolProvider bridges dynamic OAuth 2.1 MCP connectors and remote MCP servers into agent.TurnExecutor.
 type ExternalToolProvider struct {
 	svc *Service
 }
@@ -57,12 +59,11 @@ func (p *ExternalToolProvider) Descriptors(ctx context.Context, execCtx agent.Ex
 	resolved := p.svc.resolveActiveTools(ctx, execCtx.UserID, execCtx.BotID)
 	out := make([]agent.ToolDescriptor, 0, len(resolved))
 	for _, rt := range resolved {
-		src := agent.ToolSourceConnectorOAuth
-		rawMCP := ""
-		if !rt.isBuiltin {
-			src = agent.ToolSourceRemoteMCP
-			rawMCP = rt.mcpTool.Name
+		src := agent.ToolSourceRemoteMCP
+		if rt.isOAuth {
+			src = agent.ToolSourceConnectorOAuth
 		}
+		rawMCP := rt.mcpTool.Name
 		risk := agent.RiskL1Read
 		capsule := agent.CapsuleModeHidden
 		if rt.RequiresApproval {
@@ -101,9 +102,10 @@ func requiresApprovalForContext(rt resolvedTool, execCtx agent.ExecutionContext)
 	if rt.RequiresApproval {
 		return true
 	}
-	// Defense-in-depth for unattended scheduled runs: even if a global MCP server has
-	// force_read_only=true, never silently execute a tool that explicitly declares readOnlyHint=false.
-	if execCtx.Unattended && !rt.isBuiltin && rt.mcpTool.Annotations != nil &&
+	// Defense-in-depth for unattended scheduled runs: even if an admin global MCP server or
+	// dynamic OAuth connector app has force_read_only=true, never silently execute a tool
+	// that explicitly declares readOnlyHint=false.
+	if execCtx.Unattended && rt.mcpTool.Annotations != nil &&
 		rt.mcpTool.Annotations.ReadOnlyHint != nil && !*rt.mcpTool.Annotations.ReadOnlyHint {
 		return true
 	}
@@ -125,18 +127,17 @@ func (p *ExternalToolProvider) InspectTool(ctx context.Context, execCtx agent.Ex
 			RequiresApproval: reqApproval,
 			RiskLevel:        rt.RiskLevel,
 		}
-		if reqApproval {
-			if rt.isBuiltin {
-				title, fields, risk := HumanizeBuiltinApproval(rt.builtin, call.Arguments)
-				insp.HumanTitle = title
-				insp.HumanFields = fields
-				insp.RiskLevel = risk
-			} else {
-				title, fields, risk := HumanizeMCPApproval(rt.mcpServer.Name, rt.mcpTool, rt.mcpDestr, call.Arguments)
-				insp.HumanTitle = title
-				insp.HumanFields = fields
-				insp.RiskLevel = risk
+		if rt.Icon != "" || rt.Color != "" {
+			insp.UIMeta = map[string]any{
+				"connector_icon":  rt.Icon,
+				"connector_color": rt.Color,
 			}
+		}
+		if reqApproval {
+			title, fields, risk := HumanizeMCPApproval(rt.ServiceLabel, rt.mcpTool, rt.mcpDestr, call.Arguments)
+			insp.HumanTitle = title
+			insp.HumanFields = fields
+			insp.RiskLevel = risk
 		}
 		return insp
 	}
@@ -166,21 +167,22 @@ func (p *ExternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 		if l2Remembered {
 			capsule = agent.CapsuleModeReceipt
 		}
-		if rt.isBuiltin {
-			content, summary, err := p.svc.executeBuiltinTool(ctx, execCtx.UserID, rt.builtin, call.Arguments, "")
+		if rt.isOAuth {
+			content, summary, isErr, err := p.svc.callUserOAuthMCPTool(ctx, execCtx.UserID, rt.oauthApp, rt.mcpTool.Name, call.Arguments)
 			if err != nil {
-				return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
+				return agent.ToolExecutionResult{Content: content, IsError: true}, err
 			}
 			return agent.ToolExecutionResult{
 				Content:     content,
 				Summary:     summary,
+				IsError:     isErr,
 				CapsuleMode: capsule,
 				ActionLabel: rt.ServiceLabel,
 			}, nil
 		}
 		content, summary, isErr, err := p.svc.executeMCPTool(ctx, rt.mcpServer, rt.mcpTool, call.Arguments)
 		if err != nil {
-			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
+			return agent.ToolExecutionResult{Content: content, IsError: true}, err
 		}
 		return agent.ToolExecutionResult{
 			Content:     content,
@@ -220,25 +222,28 @@ func (s *Service) ExecuteApprovedTool(
 	}
 
 	if strings.HasPrefix(sourceKey, "oauth:") {
-		ck := protocol.OAuthConnectorKey(strings.TrimPrefix(sourceKey, "oauth:"))
-		spec, ok := BuiltinSpecByName(toolName)
-		if !ok || spec.ConnectorKey != ck {
-			return "", "", true, fmt.Errorf("unknown built-in tool %q for %s", toolName, sourceKey)
-		}
-		// Re-verify admin OAuth app enablement and user connection status.
-		app, err := s.store.GetOAuthApp(ctx, ck.Provider())
-		if err != nil || !app.IsEnabled || strings.TrimSpace(app.ClientID) == "" || app.ClientSecretEnc == "" {
+		appID := strings.TrimSpace(strings.TrimPrefix(sourceKey, "oauth:"))
+		app, err := s.store.GetOAuthConnectorAppByID(ctx, appID)
+		if err != nil || !app.IsEnabled {
 			return "", "", true, errors.New("该外部服务已被管理员停用，无法执行写入操作")
 		}
-		conn, err := s.store.GetUserOAuthConnection(ctx, userID, ck)
+		conn, err := s.store.GetUserOAuthConnection(ctx, userID, app.ID)
 		if err != nil || conn.Status != protocol.OAuthStatusConnected {
 			return "", "", true, errors.New("该外部服务未连接或授权已失效，请前往「设置 → 连接」重新连接")
 		}
-		content, summary, err := s.executeBuiltinTool(ctx, userID, spec, rawArgs, operationID)
-		if err != nil {
-			return err.Error(), "", true, err
+		var targetTool *protocol.MCPToolMeta
+		for i := range conn.DiscoveredTools {
+			t := conn.DiscoveredTools[i]
+			if mcpclient.SafeOAuthToolName(app.ID, t.Name) == toolName || t.Name == toolName {
+				cp := t
+				targetTool = &cp
+				break
+			}
 		}
-		return content, summary, false, nil
+		if targetTool == nil {
+			return "", "", true, fmt.Errorf("OAuth connector tool %q not found on %s", toolName, app.Name)
+		}
+		return s.callUserOAuthMCPTool(ctx, userID, app, targetTool.Name, rawArgs)
 	}
 
 	if strings.HasPrefix(sourceKey, "mcp:") {
@@ -290,11 +295,13 @@ func (s *Service) ExecuteApprovedTool(
 func (s *Service) executeMCPTool(ctx context.Context, srv store.MCPServer, tool protocol.MCPToolMeta, rawArgs json.RawMessage) (string, string, bool, error) {
 	client, err := s.newMCPClientForServer(srv)
 	if err != nil {
-		return err.Error(), "", true, err
+		msg := formatOutboundError(err)
+		return msg, "", true, errors.New(msg)
 	}
 	text, isErr, err := client.CallTool(ctx, tool.Name, rawArgs)
 	if err != nil {
-		return err.Error(), "", true, err
+		msg := formatOutboundError(err)
+		return msg, "", true, errors.New(msg)
 	}
 	summary := truncateRunes(strings.TrimSpace(text), 140)
 	if summary == "" {
@@ -330,29 +337,25 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 
 	var out []resolvedTool
 
-	// 1. Curated OAuth connections (only those whose admin OAuth app is enabled, user connected, and bot allows).
-	enabledProviders := s.enabledOAuthProviders(ctx)
-	if conns, err := s.store.ListUserOAuthConnections(ctx, userID); err == nil {
-		for _, c := range conns {
-			if c.Status != protocol.OAuthStatusConnected || !enabledProviders[c.Provider] {
-				continue
+	// 1. Dynamic OAuth 2.1 MCP apps (admin enabled + user connected + per-user tools discovered + bot allows).
+	if apps, err := s.store.ListOAuthConnectorApps(ctx, true); err == nil && len(apps) > 0 {
+		if conns, cErr := s.store.ListUserOAuthConnections(ctx, userID); cErr == nil && len(conns) > 0 {
+			connByApp := make(map[string]store.UserOAuthConnection, len(conns))
+			for _, c := range conns {
+				if c.Status == protocol.OAuthStatusConnected && len(c.DiscoveredTools) > 0 {
+					connByApp[c.AppID] = c
+				}
 			}
-			sk := c.ConnectorKey.SourceKey()
-			if !botAllows(sk) {
-				continue
-			}
-			for _, spec := range builtinCatalogByConnector[c.ConnectorKey] {
-				out = append(out, resolvedTool{
-					SourceKey:        sk,
-					ServiceLabel:     spec.ServiceLabel,
-					LLMName:          spec.Name,
-					Definition:       spec.ToLLMDefinition(),
-					DisplayStatus:    spec.DisplayStatus,
-					RequiresApproval: spec.RequiresApproval,
-					RiskLevel:        spec.RiskLevel,
-					isBuiltin:        true,
-					builtin:          spec,
-				})
+			for _, app := range apps {
+				conn, ok := connByApp[app.ID]
+				if !ok {
+					continue
+				}
+				sk := protocol.OAuthAppSourceKey(app.ID)
+				if !botAllows(sk) {
+					continue
+				}
+				out = append(out, buildResolvedOAuthMCPTools(app, conn.DiscoveredTools, sk)...)
 			}
 		}
 	}
@@ -406,6 +409,48 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 	return out
 }
 
+func buildResolvedOAuthMCPTools(app store.OAuthConnectorApp, tools []protocol.MCPToolMeta, sourceKey string) []resolvedTool {
+	out := make([]resolvedTool, 0, len(tools))
+	icon := protocol.NormalizeBotAvatarIcon(app.Icon)
+	color := protocol.NormalizeBotAvatarColor(app.Color)
+	for _, tool := range tools {
+		safeName := mcpclient.SafeOAuthToolName(app.ID, tool.Name)
+		reqApproval, isDestr := mcpclient.ClassifyMCPToolWriteFlags(true, app.ForceReadOnly, tool)
+		risk := protocol.ToolApprovalRiskWrite
+		if isDestr {
+			risk = protocol.ToolApprovalRiskDestructive
+		}
+		params := tool.InputSchema
+		if params == nil {
+			params = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		desc := strings.TrimSpace(tool.Description)
+		if desc == "" {
+			desc = fmt.Sprintf("Tool %s from %s", tool.Name, app.Name)
+		}
+		out = append(out, resolvedTool{
+			SourceKey:    sourceKey,
+			ServiceLabel: app.Name,
+			Icon:         icon,
+			Color:        color,
+			LLMName:      safeName,
+			Definition: llm.ToolDefinition{
+				Name:        safeName,
+				Description: desc,
+				InputSchema: params,
+			},
+			DisplayStatus:    fmt.Sprintf("正在使用 %s…", app.Name),
+			RequiresApproval: reqApproval,
+			RiskLevel:        risk,
+			isOAuth:          true,
+			oauthApp:         app,
+			mcpTool:          tool,
+			mcpDestr:         isDestr,
+		})
+	}
+	return out
+}
+
 func buildResolvedMCPTools(srv store.MCPServer, sourceKey string) []resolvedTool {
 	out := make([]resolvedTool, 0, len(srv.DiscoveredTools))
 	for _, tool := range srv.DiscoveredTools {
@@ -435,7 +480,7 @@ func buildResolvedMCPTools(srv store.MCPServer, sourceKey string) []resolvedTool
 			DisplayStatus:    fmt.Sprintf("正在使用 %s…", srv.Name),
 			RequiresApproval: reqApproval,
 			RiskLevel:        risk,
-			isBuiltin:        false,
+			isOAuth:          false,
 			mcpServer:        srv,
 			mcpTool:          tool,
 			mcpDestr:         isDestr,

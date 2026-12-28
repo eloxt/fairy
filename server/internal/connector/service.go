@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -31,42 +33,32 @@ import (
 
 const (
 	personalMCPPolicyKey       = "personal_mcp_policy"
-	oauthStateTTL              = 10 * time.Minute
+	oauthStateTTL              = 15 * time.Minute
+	callbackReplayTTL          = 60 * time.Second
 	tokenRefreshEarlyWindow    = 5 * time.Minute
 	oauthRefreshDistLockTTL    = 15 * time.Second
 	defaultMaxPersonalMCPCount = 10
 	maxPersonalMCPLimit        = 50
 	maxStoredErrorRunes        = 512
+
+	msgSSERemoved        = "已不再支持 SSE 连接方式，请使用 Streamable HTTP 地址"
+	msgToolsTruncated               = "该服务提供工具较多，已加载前 64 项"
+	msgCallbackSyncRetry            = "授权成功，但同步能力列表超时，可点击「刷新」重试"
+	oauthExpectedIssuerOriginPrefix = "origin:"
 )
 
 type OAuthCallbackResult struct {
-	Success         bool
-	Provider        protocol.OAuthProvider
-	AccountLabel    string
-	ConnectorLabels []string
-	Message         string
+	Success      bool
+	AppID        string
+	AppName      string
+	AccountLabel string
+	ToolCount    int
+	Message      string
 }
 
-// Service manages OAuth applications, per-user OAuth bindings, remote MCP servers,
-// per-bot connector overrides, and execution of curated + remote MCP tools.
-type Service struct {
-	store                 store.Store
-	bus                   realtime.RealtimeBus
-	cache                 realtime.StateCache
-	secretKey             string
-	publicBaseURL         string
-	allowPrivateSharedMCP bool
-	allowInsecureMCPInDev bool
-	endpoints             Endpoints
-	oauthHTTP             *http.Client
-	mcpSafetyOverride     *MCPSafetyOverride
-	nowFn                 func() time.Time
-	onApprovalCanceled    func(ctx context.Context, row store.ToolApproval)
-
-	refreshLocks sync.Map // key: userID + ":" + connectorKey -> *sync.Mutex
-
-	callbackMu       sync.Mutex
-	callbackInflight map[string]*oauthCallbackFlight
+type recentCallbackEntry struct {
+	res       OAuthCallbackResult
+	expiresAt time.Time
 }
 
 type oauthCallbackFlight struct {
@@ -74,26 +66,46 @@ type oauthCallbackFlight struct {
 	res  OAuthCallbackResult
 }
 
-// CloseIdleConnections releases idle HTTP connections held by the OAuth token-exchange client.
+// Service manages dynamic admin OAuth 2.1 Streamable HTTP MCP apps, per-user OAuth bindings,
+// remote MCP servers, per-bot connector overrides, and execution of external MCP tools.
+type Service struct {
+	store              store.Store
+	bus                realtime.RealtimeBus
+	cache              realtime.StateCache
+	secretKey          string
+	publicBaseURL      string
+	oauthHTTP          *http.Client
+	safeClientPublic   *http.Client
+	safeClientPrivate  *http.Client
+	mcpSafetyOverride  *MCPSafetyOverride
+	nowFn              func() time.Time
+	onApprovalCanceled func(ctx context.Context, row store.ToolApproval)
+
+	refreshLocks [256]sync.Mutex
+	dcrLocks     [64]sync.Mutex
+
+	callbackMu       sync.Mutex
+	callbackInflight map[string]*oauthCallbackFlight
+	recentCallbacks  map[string]recentCallbackEntry
+}
+
+// CloseIdleConnections releases idle HTTP connections held by outbound connector HTTP clients.
 func (s *Service) CloseIdleConnections() {
-	if s != nil && s.oauthHTTP != nil {
+	if s == nil {
+		return
+	}
+	if s.oauthHTTP != nil {
 		s.oauthHTTP.CloseIdleConnections()
+	}
+	if s.safeClientPublic != nil {
+		s.safeClientPublic.CloseIdleConnections()
+	}
+	if s.safeClientPrivate != nil {
+		s.safeClientPrivate.CloseIdleConnections()
 	}
 }
 
 func NewService(st store.Store, bus realtime.RealtimeBus, cache realtime.StateCache, cfg ServiceConfig) *Service {
-	oauthClient := cfg.OAuthHTTPClient
-	if oauthClient == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.Proxy = http.ProxyFromEnvironment
-		oauthClient = &http.Client{
-			Transport: tr,
-			Timeout:   20 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-	}
 	nowFn := cfg.NowFn
 	if nowFn == nil {
 		nowFn = time.Now
@@ -102,19 +114,21 @@ func NewService(st store.Store, bus realtime.RealtimeBus, cache realtime.StateCa
 	if pubBase == "" {
 		pubBase = "http://127.0.0.1:8080"
 	}
-	return &Service{
-		store:                 st,
-		bus:                   bus,
-		cache:                 cache,
-		secretKey:             cfg.SecretKey,
-		publicBaseURL:         pubBase,
-		allowPrivateSharedMCP: cfg.AllowPrivateSharedMCP,
-		allowInsecureMCPInDev: cfg.AllowInsecureMCPInDev,
-		endpoints:             cfg.Endpoints.withDefaults(),
-		oauthHTTP:             oauthClient,
-		mcpSafetyOverride:     cfg.MCPSafetyOverride,
-		nowFn:                 nowFn,
+	svc := &Service{
+		store:             st,
+		bus:               bus,
+		cache:             cache,
+		secretKey:         cfg.SecretKey,
+		publicBaseURL:     pubBase,
+		oauthHTTP:         cfg.OAuthHTTPClient,
+		mcpSafetyOverride: cfg.MCPSafetyOverride,
+		nowFn:             nowFn,
 	}
+	if cfg.OAuthHTTPClient == nil && cfg.MCPSafetyOverride == nil {
+		svc.safeClientPublic = ssrfguard.NewSafeHTTPClient(svc.appSSRFOptions(false))
+		svc.safeClientPrivate = ssrfguard.NewSafeHTTPClient(svc.appSSRFOptions(true))
+	}
+	return svc
 }
 
 func (s *Service) now() time.Time {
@@ -131,7 +145,11 @@ func (s *Service) SetOnApprovalCanceled(fn func(ctx context.Context, row store.T
 	s.onApprovalCanceled = fn
 }
 
-// WarnIfInsecureOAuthCallback emits a clear startup warning if any OAuth app is enabled
+func (s *Service) unifiedCallbackURL() string {
+	return s.publicBaseURL + "/v1/oauth/callback"
+}
+
+// WarnIfInsecureOAuthCallback emits a clear startup warning if any dynamic OAuth app is enabled
 // while PublicBaseURL falls back to a non-HTTPS localhost address in non-dev/test environments.
 func (s *Service) WarnIfInsecureOAuthCallback(ctx context.Context, logger *slog.Logger, nonDev bool) bool {
 	if !nonDev {
@@ -147,41 +165,22 @@ func (s *Service) WarnIfInsecureOAuthCallback(ctx context.Context, logger *slog.
 	if !isInsecureLocal {
 		return false
 	}
-	apps, err := s.store.ListOAuthApps(ctx)
-	if err != nil {
+	apps, err := s.store.ListOAuthConnectorApps(ctx, true)
+	if err != nil || len(apps) == 0 {
 		return false
 	}
-	var enabled []string
+	names := make([]string, 0, len(apps))
 	for _, a := range apps {
-		if a.IsEnabled {
-			enabled = append(enabled, string(a.Provider))
-		}
-	}
-	if len(enabled) == 0 {
-		return false
+		names = append(names, a.Name)
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	logger.Warn("enabled OAuth applications detected with non-HTTPS localhost FAIRY_PUBLIC_BASE_URL; remote OAuth callbacks will fail",
+	logger.Warn("enabled OAuth connector apps detected with non-HTTPS localhost FAIRY_PUBLIC_BASE_URL; remote OAuth callbacks may fail",
 		"public_base_url", s.publicBaseURL,
-		"enabled_providers", strings.Join(enabled, ","),
+		"enabled_app_count", len(names),
 	)
 	return true
-}
-
-func (s *Service) enabledOAuthProviders(ctx context.Context) map[protocol.OAuthProvider]bool {
-	out := make(map[protocol.OAuthProvider]bool)
-	apps, err := s.store.ListOAuthApps(ctx)
-	if err != nil {
-		return out
-	}
-	for _, a := range apps {
-		if a.IsEnabled && strings.TrimSpace(a.ClientID) != "" && a.ClientSecretEnc != "" {
-			out[a.Provider] = true
-		}
-	}
-	return out
 }
 
 func sanitizeBoundedError(msg string, maxRunes int) string {
@@ -213,105 +212,543 @@ func sanitizeBoundedError(msg string, maxRunes int) string {
 	return truncateRunes(strings.TrimSpace(sb.String()), maxRunes)
 }
 
-func (s *Service) callbackURL(provider protocol.OAuthProvider) string {
-	return fmt.Sprintf("%s/v1/oauth/callback/%s", s.publicBaseURL, provider)
+func formatOutboundError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if msg := ssrfguard.UserMessage(err); msg != "" {
+		return msg
+	}
+	return sanitizeBoundedError(err.Error(), maxStoredErrorRunes)
 }
 
-// --- Admin OAuth App Management ---
+func normalizeMCPTransport(t protocol.MCPTransport) (protocol.MCPTransport, error) {
+	trimmed := strings.TrimSpace(string(t))
+	if trimmed == "" {
+		return protocol.MCPTransportStreamableHTTP, nil
+	}
+	if strings.EqualFold(trimmed, "sse") {
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, msgSSERemoved)
+	}
+	parsed := protocol.MCPTransport(trimmed)
+	if !parsed.IsValid() {
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持的 MCP 连接方式，仅支持 Streamable HTTP")
+	}
+	return parsed, nil
+}
+
+func validateConnectorIconColor(icon, color string) (string, string, error) {
+	icon = strings.TrimSpace(icon)
+	if icon == "" {
+		icon = protocol.DefaultBotAvatarIcon
+	} else if !containsStringExact(protocol.ValidBotAvatarIcons, icon) {
+		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持的连接器图标")
+	}
+	color = strings.TrimSpace(color)
+	if color == "" {
+		color = protocol.DefaultBotAvatarColor
+	} else if !containsStringExact(protocol.ValidBotAvatarColors, color) {
+		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持的连接器配色")
+	}
+	return icon, color, nil
+}
+
+func containsStringExact(items []string, target string) bool {
+	for _, it := range items {
+		if it == target {
+			return true
+		}
+	}
+	return false
+}
+
+func computeAppAuthMode(app store.OAuthConnectorApp) string {
+	if app.ConfigMode == protocol.OAuthConfigModeManual ||
+		(strings.TrimSpace(app.ManualAuthEndpoint) != "" && strings.TrimSpace(app.ManualTokenEndpoint) != "" && strings.TrimSpace(app.ManualClientID) != "") {
+		return "manual"
+	}
+	if strings.TrimSpace(app.ManualClientID) != "" {
+		return "hybrid"
+	}
+	return "auto_dcr"
+}
+
+// --- Admin Dynamic OAuth Connector App Management ---
 
 func (s *Service) ListAdminOAuthApps(ctx context.Context) (protocol.AdminOAuthAppsResponse, error) {
-	rows, err := s.store.ListOAuthApps(ctx)
+	apps, err := s.store.ListOAuthConnectorApps(ctx, false)
 	if err != nil {
 		return protocol.AdminOAuthAppsResponse{}, err
 	}
-	byProvider := make(map[protocol.OAuthProvider]store.OAuthApp, len(rows))
-	for _, r := range rows {
-		byProvider[r.Provider] = r
+	counts, err := s.store.CountUserOAuthConnectionsByApp(ctx)
+	if err != nil {
+		counts = map[string]int{}
 	}
-	out := make([]protocol.AdminOAuthAppDTO, 0, len(adminProviderOrder))
-	for _, pm := range adminProviderOrder {
-		if app, ok := byProvider[pm.Provider]; ok {
-			out = append(out, s.toAdminOAuthAppDTO(pm, app))
-		} else {
-			out = append(out, protocol.AdminOAuthAppDTO{
-				Provider:    pm.Provider,
-				DisplayName: pm.DisplayName,
-				CallbackURL: s.callbackURL(pm.Provider),
-				IsEnabled:   false,
-			})
-		}
+	out := make([]protocol.AdminOAuthConnectorAppDTO, 0, len(apps))
+	for _, a := range apps {
+		out = append(out, s.toAdminOAuthAppDTO(a, counts[a.ID]))
 	}
-	return protocol.AdminOAuthAppsResponse{Apps: out}, nil
+	return protocol.AdminOAuthAppsResponse{
+		CallbackURL: s.unifiedCallbackURL(),
+		Apps:        out,
+	}, nil
 }
 
-func (s *Service) UpsertAdminOAuthApp(ctx context.Context, adminUserID string, provider protocol.OAuthProvider, req protocol.UpsertOAuthAppRequest) (protocol.AdminOAuthAppDTO, error) {
-	if !provider.IsValid() {
-		return protocol.AdminOAuthAppDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported oauth provider")
+func (s *Service) CreateAdminOAuthApp(ctx context.Context, adminUserID string, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.AdminOAuthConnectorAppDTO, error) {
+	app, err := s.validateAndBuildOAuthApp(adminUserID, nil, req)
+	if err != nil {
+		return protocol.AdminOAuthConnectorAppDTO{}, err
 	}
-	clientID := strings.TrimSpace(req.ClientID)
-	clientSecret := strings.TrimSpace(req.ClientSecret)
+	saved, err := s.store.CreateOAuthConnectorApp(ctx, app)
+	if err != nil {
+		return protocol.AdminOAuthConnectorAppDTO{}, err
+	}
+	return s.toAdminOAuthAppDTO(saved, 0), nil
+}
 
-	existing, err := s.store.GetOAuthApp(ctx, provider)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return protocol.AdminOAuthAppDTO{}, err
+func (s *Service) UpdateAdminOAuthApp(ctx context.Context, adminUserID, appID string, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.AdminOAuthConnectorAppDTO, error) {
+	existing, err := s.store.GetOAuthConnectorAppByID(ctx, appID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.AdminOAuthConnectorAppDTO{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "连接器应用不存在")
+		}
+		return protocol.AdminOAuthConnectorAppDTO{}, err
 	}
-	secretEnc := existing.ClientSecretEnc
-	if clientSecret != "" {
-		enc, err := config.EncryptSecret(s.secretKey, clientSecret)
-		if err != nil {
-			return protocol.AdminOAuthAppDTO{}, fmt.Errorf("encrypt oauth client secret: %w", err)
+	updated, err := s.validateAndBuildOAuthApp(adminUserID, &existing, req)
+	if err != nil {
+		return protocol.AdminOAuthConnectorAppDTO{}, err
+	}
+
+	var (
+		canceledApprovals []store.ToolApproval
+		affectedUsers     []string
+		saved             store.OAuthConnectorApp
+	)
+	disabledTransition := existing.IsEnabled && !updated.IsEnabled
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		var txErr error
+		saved, txErr = tx.UpdateOAuthConnectorApp(ctx, updated)
+		if txErr != nil {
+			return txErr
+		}
+		if disabledTransition {
+			sk := protocol.OAuthAppSourceKey(appID)
+			rows, cancelErr := tx.CancelPendingToolApprovalsBySourceKey(ctx, nil, sk, s.now())
+			if cancelErr != nil {
+				return cancelErr
+			}
+			canceledApprovals = rows
+			uids, listErr := tx.ListUserIDsByOAuthApp(ctx, appID)
+			if listErr == nil {
+				affectedUsers = uids
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return protocol.AdminOAuthConnectorAppDTO{}, err
+	}
+
+	if disabledTransition {
+		s.broadcastCanceledApprovals(ctx, canceledApprovals)
+		sk := protocol.OAuthAppSourceKey(appID)
+		for _, uid := range affectedUsers {
+			s.publishConnectionEvent(ctx, uid, sk, protocol.SyncOpUpsert, "oauth", string(protocol.OAuthStatusNotConnected))
+		}
+	}
+
+	counts, _ := s.store.CountUserOAuthConnectionsByApp(ctx)
+	return s.toAdminOAuthAppDTO(saved, counts[saved.ID]), nil
+}
+
+func (s *Service) DeleteAdminOAuthApp(ctx context.Context, appID string) error {
+	if _, err := s.store.GetOAuthConnectorAppByID(ctx, appID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "连接器应用不存在")
+		}
+		return err
+	}
+	sk := protocol.OAuthAppSourceKey(appID)
+	var (
+		canceledApprovals []store.ToolApproval
+		affectedUsers     []string
+	)
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		rows, cancelErr := tx.CancelPendingToolApprovalsBySourceKey(ctx, nil, sk, s.now())
+		if cancelErr != nil {
+			return cancelErr
+		}
+		canceledApprovals = rows
+		uids, delErr := tx.DeleteOAuthConnectorApp(ctx, appID)
+		if delErr != nil {
+			return delErr
+		}
+		affectedUsers = uids
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "连接器应用不存在")
+		}
+		return err
+	}
+	s.broadcastCanceledApprovals(ctx, canceledApprovals)
+	for _, uid := range affectedUsers {
+		s.publishConnectionEvent(ctx, uid, sk, protocol.SyncOpDelete, "oauth", string(protocol.OAuthStatusNotConnected))
+	}
+	return nil
+}
+
+func (s *Service) validateAndBuildOAuthApp(adminUserID string, existing *store.OAuthConnectorApp, req protocol.UpsertAdminOAuthConnectorAppRequest) (store.OAuthConnectorApp, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" || utf8.RuneCountInString(name) > 40 {
+		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "应用名称长度需在 1–40 字之间")
+	}
+	desc := strings.TrimSpace(req.Description)
+	if utf8.RuneCountInString(desc) > 80 {
+		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "应用描述不能超过 80 字")
+	}
+	icon, color, err := validateConnectorIconColor(req.Icon, req.Color)
+	if err != nil {
+		return store.OAuthConnectorApp{}, err
+	}
+	configMode := strings.ToLower(strings.TrimSpace(req.ConfigMode))
+	if configMode == "" {
+		configMode = protocol.OAuthConfigModeAuto
+	}
+	if configMode != protocol.OAuthConfigModeAuto && configMode != protocol.OAuthConfigModeManual {
+		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的配置模式，仅支持 auto 或 manual")
+	}
+
+	opts := s.appSSRFOptions(req.AllowPrivateIP)
+	mcpURL := strings.TrimSpace(req.MCPEndpointURL)
+	if _, err := ssrfguard.ValidateURL(mcpURL, opts); err != nil {
+		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+	}
+
+	manualClientID := strings.TrimSpace(req.ManualClientID)
+	manualAuthEP := strings.TrimSpace(req.ManualAuthEndpoint)
+	manualTokenEP := strings.TrimSpace(req.ManualTokenEndpoint)
+	manualScopes := cleanScopes(req.ManualScopes)
+
+	if manualAuthEP != "" {
+		if _, err := ssrfguard.ValidateURL(manualAuthEP, opts); err != nil {
+			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+		}
+	}
+	if manualTokenEP != "" {
+		if _, err := ssrfguard.ValidateURL(manualTokenEP, opts); err != nil {
+			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+		}
+	}
+	if configMode == protocol.OAuthConfigModeManual {
+		if manualAuthEP == "" || manualTokenEP == "" || manualClientID == "" {
+			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "手动配置模式需要填写 Client ID、授权地址和 Token 地址")
+		}
+	}
+
+	var secretEnc string
+	if existing != nil {
+		secretEnc = existing.ManualClientSecretEnc
+	}
+	if req.ClearManualSecret {
+		secretEnc = ""
+	} else if plain := strings.TrimSpace(req.ManualClientSecret); plain != "" {
+		enc, encErr := config.EncryptSecret(s.secretKey, plain)
+		if encErr != nil {
+			return store.OAuthConnectorApp{}, fmt.Errorf("encrypt oauth manual client secret: %w", encErr)
 		}
 		secretEnc = enc
-	}
-	if req.IsEnabled && (clientID == "" || secretEnc == "") {
-		return protocol.AdminOAuthAppDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "enabling OAuth app requires both client_id and client_secret")
+	} else if existing != nil && existing.ManualClientSecretEnc != "" {
+		// Prevent reusing a stored client secret across a changed token or MCP endpoint origin.
+		// Compare semantically equivalent targets so cross-origin AS Hybrid apps (RFC 9728) can
+		// still be edited or disabled without re-submitting ManualClientSecret.
+		var crossOrigin bool
+		if manualTokenEP != "" {
+			prevTokenTarget := strings.TrimSpace(existing.ManualTokenEndpoint)
+			if prevTokenTarget == "" {
+				prevTokenTarget = strings.TrimSpace(existing.ResolvedTokenEndpoint)
+			}
+			if prevTokenTarget == "" {
+				prevTokenTarget = strings.TrimSpace(existing.MCPEndpointURL)
+			}
+			crossOrigin = prevTokenTarget != "" && !sameURLOrigin(prevTokenTarget, manualTokenEP)
+		} else {
+			crossOrigin = !sameURLOrigin(existing.MCPEndpointURL, mcpURL)
+			if !crossOrigin && strings.TrimSpace(existing.ManualTokenEndpoint) != "" {
+				fallbackTarget := strings.TrimSpace(existing.ResolvedTokenEndpoint)
+				if fallbackTarget == "" {
+					fallbackTarget = mcpURL
+				}
+				crossOrigin = !sameURLOrigin(existing.ManualTokenEndpoint, fallbackTarget)
+			}
+		}
+		if crossOrigin {
+			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "修改服务或令牌地址后请重新输入 Client Secret，禁止将已保存凭据发送至跨源地址")
+		}
 	}
 
 	now := s.now()
 	uid := adminUserID
-	saved, err := s.store.UpsertOAuthApp(ctx, store.OAuthApp{
-		Provider:        provider,
-		ClientID:        clientID,
-		ClientSecretEnc: secretEnc,
-		IsEnabled:       req.IsEnabled,
-		UpdatedBy:       &uid,
-		CreatedAt:       now,
-		UpdatedAt:       now,
-	})
-	if err != nil {
-		return protocol.AdminOAuthAppDTO{}, err
-	}
-	var pm providerMetadata
-	for _, item := range adminProviderOrder {
-		if item.Provider == provider {
-			pm = item
-			break
+	var out store.OAuthConnectorApp
+	if existing != nil {
+		out = *existing
+	} else {
+		out = store.OAuthConnectorApp{
+			ID:        uuid.NewString(),
+			IsEnabled: true,
+			CreatedBy: &uid,
+			CreatedAt: now,
 		}
 	}
-	return s.toAdminOAuthAppDTO(pm, saved), nil
+	out.Name = name
+	out.Description = desc
+	out.Icon = icon
+	out.Color = color
+	endpointChanged := existing != nil && existing.MCPEndpointURL != mcpURL
+	manualChanged := existing != nil && (existing.ManualAuthEndpoint != manualAuthEP || existing.ManualTokenEndpoint != manualTokenEP || existing.ManualClientID != manualClientID)
+	out.MCPEndpointURL = mcpURL
+	out.AllowPrivateIP = req.AllowPrivateIP
+	out.ConfigMode = configMode
+	out.ManualClientID = manualClientID
+	out.ManualClientSecretEnc = secretEnc
+	out.ManualAuthEndpoint = manualAuthEP
+	out.ManualTokenEndpoint = manualTokenEP
+	out.ManualScopes = manualScopes
+	out.ForceReadOnly = req.ForceReadOnly
+	if req.IsEnabled != nil {
+		out.IsEnabled = *req.IsEnabled
+	}
+	if req.SortOrder != nil {
+		out.SortOrder = *req.SortOrder
+	}
+	if endpointChanged {
+		// Clear stale discovery & DCR caches when MCP endpoint changes.
+		out.ResolvedResourceURL = ""
+		out.ResolvedIssuer = ""
+		out.ResolvedAuthEndpoint = ""
+		out.ResolvedTokenEndpoint = ""
+		out.ResolvedRegistrationEndpoint = ""
+		out.ResolvedScopes = nil
+		out.ResolvedAuthMethods = nil
+		out.MetadataRefreshedAt = nil
+		out.DCRClientID = ""
+		out.DCRClientSecretEnc = ""
+		out.DCRClientAuthMethod = ""
+		out.DCRRedirectURI = ""
+		out.DCRRegisteredAt = nil
+		out.DCRSecretExpiresAt = nil
+	} else if manualChanged {
+		out.LastTestStatus = ""
+		out.LastTestError = ""
+	}
+	out.UpdatedBy = &uid
+	out.UpdatedAt = now
+	return out, nil
 }
 
-func (s *Service) toAdminOAuthAppDTO(pm providerMetadata, app store.OAuthApp) protocol.AdminOAuthAppDTO {
-	dto := protocol.AdminOAuthAppDTO{
-		Provider:        pm.Provider,
-		DisplayName:     pm.DisplayName,
-		ClientID:        app.ClientID,
-		HasClientSecret: app.ClientSecretEnc != "",
-		CallbackURL:     s.callbackURL(pm.Provider),
-		IsEnabled:       app.IsEnabled,
-	}
-	if !app.UpdatedAt.IsZero() {
-		t := app.UpdatedAt.UTC()
-		dto.UpdatedAt = &t
-	}
-	if app.ClientSecretEnc != "" {
-		if plain, err := config.DecryptSecret(s.secretKey, app.ClientSecretEnc); err == nil && plain != "" {
-			dto.ClientSecretMasked = config.MaskAPIKey(plain)
-		} else {
-			dto.ClientSecretMasked = "****"
+func (s *Service) TestAdminOAuthAppConfig(ctx context.Context, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.TestOAuthConnectorAppResponse, error) {
+	resp, _ := s.evaluateOAuthAppConfig(ctx, req)
+	return resp, nil
+}
+
+func (s *Service) TestAdminOAuthApp(ctx context.Context, appID string) (protocol.TestOAuthConnectorAppResponse, error) {
+	app, err := s.store.GetOAuthConnectorAppByID(ctx, appID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.TestOAuthConnectorAppResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "连接器应用不存在")
 		}
+		return protocol.TestOAuthConnectorAppResponse{}, err
 	}
-	return dto
+	req := protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                app.Name,
+		Description:         app.Description,
+		Icon:                app.Icon,
+		Color:               app.Color,
+		MCPEndpointURL:      app.MCPEndpointURL,
+		AllowPrivateIP:      app.AllowPrivateIP,
+		ConfigMode:          app.ConfigMode,
+		ManualClientID:      app.ManualClientID,
+		ManualAuthEndpoint:  app.ManualAuthEndpoint,
+		ManualTokenEndpoint: app.ManualTokenEndpoint,
+		ManualScopes:        app.ManualScopes,
+		ForceReadOnly:       app.ForceReadOnly,
+	}
+	resp, disc := s.evaluateOAuthAppConfig(ctx, req)
+	now := s.now()
+	statusStr := "failed"
+	errStr := resp.Error
+	if resp.OK {
+		statusStr = "ok"
+		errStr = ""
+	}
+	upd := store.OAuthConnectorAppDiscovery{
+		ResolvedResourceURL:          app.ResolvedResourceURL,
+		ResolvedIssuer:               app.ResolvedIssuer,
+		ResolvedAuthEndpoint:         app.ResolvedAuthEndpoint,
+		ResolvedTokenEndpoint:        app.ResolvedTokenEndpoint,
+		ResolvedRegistrationEndpoint: app.ResolvedRegistrationEndpoint,
+		ResolvedScopes:               app.ResolvedScopes,
+		ResolvedAuthMethods:          app.ResolvedAuthMethods,
+		MetadataRefreshedAt:          app.MetadataRefreshedAt,
+		LastTestStatus:               &statusStr,
+		LastTestError:                &errStr,
+		LastTestedAt:                 &now,
+	}
+	if disc != nil {
+		upd.ResolvedResourceURL = disc.ResourceURL
+		upd.ResolvedIssuer = disc.AuthorizationServer
+		upd.ResolvedAuthEndpoint = disc.AuthEndpoint
+		upd.ResolvedTokenEndpoint = disc.TokenEndpoint
+		upd.ResolvedRegistrationEndpoint = disc.RegistrationEndpoint
+		upd.ResolvedScopes = disc.Scopes
+		upd.ResolvedAuthMethods = disc.AuthMethods
+		upd.MetadataRefreshedAt = &now
+	}
+	_, _ = s.store.UpdateOAuthConnectorAppDiscovery(ctx, appID, upd)
+	return resp, nil
+}
+
+func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.TestOAuthConnectorAppResponse, *oauthDiscoveryResult) {
+	opts := s.appSSRFOptions(req.AllowPrivateIP)
+	mcpURL := strings.TrimSpace(req.MCPEndpointURL)
+	mcpU, err := ssrfguard.ValidateURL(mcpURL, opts)
+	if err != nil {
+		return protocol.TestOAuthConnectorAppResponse{OK: false, Error: formatOutboundError(err)}, nil
+	}
+
+	configMode := strings.ToLower(strings.TrimSpace(req.ConfigMode))
+	if configMode == "" {
+		configMode = protocol.OAuthConfigModeAuto
+	}
+	manualAuthEP := strings.TrimSpace(req.ManualAuthEndpoint)
+	manualTokenEP := strings.TrimSpace(req.ManualTokenEndpoint)
+	manualClientID := strings.TrimSpace(req.ManualClientID)
+
+	if configMode == protocol.OAuthConfigModeManual || (manualAuthEP != "" && manualTokenEP != "" && manualClientID != "") {
+		if manualAuthEP == "" || manualTokenEP == "" || manualClientID == "" {
+			return protocol.TestOAuthConnectorAppResponse{
+				OK:                   false,
+				AuthMode:             "manual",
+				RequiresManualClient: manualClientID == "",
+				Error:                "手动配置模式需要填写 Client ID、授权地址和 Token 地址",
+			}, nil
+		}
+		authU, err := ssrfguard.ValidateURL(manualAuthEP, opts)
+		if err != nil {
+			return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+		}
+		tokU, err := ssrfguard.ValidateURL(manualTokenEP, opts)
+		if err != nil {
+			return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+		}
+		if s.oauthHTTP == nil && (s.mcpSafetyOverride == nil || s.mcpSafetyOverride.HTTPClient == nil) {
+			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, mcpU.Hostname(), mcpU.Scheme, opts); err != nil {
+				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+			}
+			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, authU.Hostname(), authU.Scheme, opts); err != nil {
+				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+			}
+			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, tokU.Hostname(), tokU.Scheme, opts); err != nil {
+				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+			}
+		}
+		return protocol.TestOAuthConnectorAppResponse{
+			OK:                    true,
+			AuthMode:              "manual",
+			AuthorizationEndpoint: manualAuthEP,
+			TokenEndpoint:         manualTokenEP,
+			DiscoveredScopes:      cleanScopes(req.ManualScopes),
+			Message:               "配置检测通过，授权地址校验成功",
+		}, nil
+	}
+
+	disc, err := s.discoverOAuthMetadata(ctx, mcpURL, req.AllowPrivateIP)
+	if err != nil {
+		if errors.Is(err, errMCPNoOAuthRequired) {
+			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: msgMCPNoOAuthRequired}, nil
+		}
+		if msg := ssrfguard.UserMessage(err); msg != "" {
+			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: msg}, nil
+		}
+		return protocol.TestOAuthConnectorAppResponse{OK: false, Error: msgOAuthDiscoverFailed}, nil
+	}
+
+	authEP := disc.AuthEndpoint
+	if manualAuthEP != "" {
+		if _, vErr := ssrfguard.ValidateURL(manualAuthEP, opts); vErr != nil {
+			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: formatOutboundError(vErr)}, &disc
+		}
+		authEP = manualAuthEP
+	}
+	tokenEP := disc.TokenEndpoint
+	if manualTokenEP != "" {
+		if _, vErr := ssrfguard.ValidateURL(manualTokenEP, opts); vErr != nil {
+			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: formatOutboundError(vErr)}, &disc
+		}
+		tokenEP = manualTokenEP
+	}
+	supportsDCR := strings.TrimSpace(disc.RegistrationEndpoint) != ""
+	if manualClientID == "" && !supportsDCR {
+		return protocol.TestOAuthConnectorAppResponse{
+			OK:                    false,
+			AuthMode:              "hybrid",
+			AuthorizationEndpoint: authEP,
+			TokenEndpoint:         tokenEP,
+			SupportsDCR:           false,
+			RequiresManualClient:  true,
+			DiscoveredScopes:      disc.Scopes,
+			Error:                 msgOAuthManualClientNeeded,
+		}, &disc
+	}
+	authMode := "auto_dcr"
+	msg := "配置检测通过，已自动发现授权地址且支持自动注册"
+	if manualClientID != "" {
+		authMode = "hybrid"
+		msg = "配置检测通过，已自动发现授权地址"
+	}
+	return protocol.TestOAuthConnectorAppResponse{
+		OK:                    true,
+		AuthMode:              authMode,
+		AuthorizationEndpoint: authEP,
+		TokenEndpoint:         tokenEP,
+		SupportsDCR:           supportsDCR,
+		DiscoveredScopes:      disc.Scopes,
+		Message:               msg,
+	}, &disc
+}
+
+func (s *Service) toAdminOAuthAppDTO(app store.OAuthConnectorApp, connectedCount int) protocol.AdminOAuthConnectorAppDTO {
+	return protocol.AdminOAuthConnectorAppDTO{
+		ID:                    app.ID,
+		Name:                  app.Name,
+		Description:           app.Description,
+		Icon:                  protocol.NormalizeBotAvatarIcon(app.Icon),
+		Color:                 protocol.NormalizeBotAvatarColor(app.Color),
+		MCPEndpointURL:        app.MCPEndpointURL,
+		AllowPrivateIP:        app.AllowPrivateIP,
+		ConfigMode:            app.ConfigMode,
+		CallbackURL:           s.unifiedCallbackURL(),
+		ManualClientID:        app.ManualClientID,
+		HasManualClientSecret: app.ManualClientSecretEnc != "",
+		ManualAuthEndpoint:    app.ManualAuthEndpoint,
+		ManualTokenEndpoint:   app.ManualTokenEndpoint,
+		ManualScopes:          app.ManualScopes,
+		AuthMode:              computeAppAuthMode(app),
+		HasDCRClient:          strings.TrimSpace(app.DCRClientID) != "",
+		ResolvedAuthEndpoint:  app.ResolvedAuthEndpoint,
+		ResolvedTokenEndpoint: app.ResolvedTokenEndpoint,
+		ResolvedSupportsDCR:   strings.TrimSpace(app.ResolvedRegistrationEndpoint) != "",
+		ForceReadOnly:         app.ForceReadOnly,
+		IsEnabled:             app.IsEnabled,
+		SortOrder:             app.SortOrder,
+		ConnectedUserCount:    connectedCount,
+		LastTestStatus:        app.LastTestStatus,
+		LastTestError:         app.LastTestError,
+		LastTestedAt:          app.LastTestedAt,
+		CreatedAt:             app.CreatedAt,
+		UpdatedAt:             app.UpdatedAt,
+	}
 }
 
 // --- Personal MCP Policy ---
@@ -348,47 +785,27 @@ func (s *Service) UpdatePersonalMCPPolicy(ctx context.Context, req protocol.Pers
 // --- User Connections Overview ---
 
 func (s *Service) GetUserConnectionsOverview(ctx context.Context, userID string) (protocol.ConnectionsOverviewResponse, error) {
-	apps, err := s.store.ListOAuthApps(ctx)
+	apps, err := s.store.ListOAuthConnectorApps(ctx, true)
 	if err != nil {
 		return protocol.ConnectionsOverviewResponse{}, err
 	}
-	enabledProviders := make(map[protocol.OAuthProvider]bool, len(apps))
-	for _, a := range apps {
-		if a.IsEnabled && strings.TrimSpace(a.ClientID) != "" && a.ClientSecretEnc != "" {
-			enabledProviders[a.Provider] = true
-		}
-	}
-
 	userConns, err := s.store.ListUserOAuthConnections(ctx, userID)
 	if err != nil {
 		return protocol.ConnectionsOverviewResponse{}, err
 	}
-	connByKey := make(map[protocol.OAuthConnectorKey]store.UserOAuthConnection, len(userConns))
+	connByApp := make(map[string]store.UserOAuthConnection, len(userConns))
 	for _, c := range userConns {
-		connByKey[c.ConnectorKey] = c
+		connByApp[c.AppID] = c
 	}
 
-	oauthItems := make([]protocol.UserOAuthConnectorItemDTO, 0, len(userConnectorOrder))
-	for _, meta := range userConnectorOrder {
-		if !enabledProviders[meta.Provider] {
-			continue
+	oauthItems := make([]protocol.UserOAuthConnectorItemDTO, 0, len(apps))
+	for _, app := range apps {
+		var connPtr *store.UserOAuthConnection
+		if c, ok := connByApp[app.ID]; ok {
+			cp := c
+			connPtr = &cp
 		}
-		item := protocol.UserOAuthConnectorItemDTO{
-			ConnectorKey: meta.Key,
-			Provider:     meta.Provider,
-			SourceKey:    meta.Key.SourceKey(),
-			DisplayName:  meta.DisplayName,
-			Description:  meta.Description,
-			Status:       protocol.OAuthStatusDisconnected,
-		}
-		if c, ok := connByKey[meta.Key]; ok {
-			item.Status = c.Status
-			item.AccountLabel = c.AccountLabel
-			item.LastError = c.LastError
-			t := c.UpdatedAt.UTC()
-			item.UpdatedAt = &t
-		}
-		oauthItems = append(oauthItems, item)
+		oauthItems = append(oauthItems, toUserOAuthConnectorItemDTO(app, connPtr))
 	}
 
 	globalServers, err := s.store.ListMCPServers(ctx, protocol.MCPScopeGlobal, nil)
@@ -434,42 +851,152 @@ func (s *Service) GetUserConnectionsOverview(ctx context.Context, userID string)
 	}
 
 	return protocol.ConnectionsOverviewResponse{
-		OAuthConnectors:     oauthItems,
-		CanConnectGoogleAll: enabledProviders[protocol.OAuthProviderGoogle],
-		SharedMCPServers:    sharedDTOs,
-		PersonalMCPServers:  personalDTOs,
-		PersonalPolicy:      policy,
+		OAuthConnectors:    oauthItems,
+		SharedMCPServers:   sharedDTOs,
+		PersonalMCPServers: personalDTOs,
+		PersonalPolicy:     policy,
 	}, nil
 }
 
-// --- OAuth Cloud Flow ---
-
-func (s *Service) StartOAuth(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey) (protocol.StartOAuthResponse, error) {
-	provider := connectorKey.Provider()
-	if provider == "" {
-		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported oauth connector")
+func toUserOAuthConnectorItemDTO(app store.OAuthConnectorApp, conn *store.UserOAuthConnection) protocol.UserOAuthConnectorItemDTO {
+	item := protocol.UserOAuthConnectorItemDTO{
+		AppID:          app.ID,
+		SourceKey:      protocol.OAuthAppSourceKey(app.ID),
+		Name:           app.Name,
+		Description:    app.Description,
+		Icon:           protocol.NormalizeBotAvatarIcon(app.Icon),
+		Color:          protocol.NormalizeBotAvatarColor(app.Color),
+		AllowPrivateIP: app.AllowPrivateIP,
+		ForceReadOnly:  app.ForceReadOnly,
+		Status:         protocol.OAuthStatusNotConnected,
 	}
-
-	var keys []protocol.OAuthConnectorKey
-	if connectorKey == protocol.ConnectorGoogleAll {
-		keys = []protocol.OAuthConnectorKey{protocol.ConnectorGoogleCalendar, protocol.ConnectorGoogleGmail}
-	} else if connectorKey.IsStoredConnector() {
-		keys = []protocol.OAuthConnectorKey{connectorKey}
-	} else {
-		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported oauth connector")
+	if conn != nil {
+		item.Status = conn.Status
+		item.AccountLabel = conn.AccountLabel
+		item.ToolCount = conn.ToolCount
+		item.ToolsTruncated = conn.ToolsTruncated
+		item.LastSyncedAt = conn.LastSyncedAt
+		item.LastError = conn.LastError
+		t := conn.UpdatedAt.UTC()
+		item.UpdatedAt = &t
 	}
+	return item
+}
 
-	app, err := s.store.GetOAuthApp(ctx, provider)
+// --- Dynamic MCP OAuth 2.1 User Flow ---
+
+func (s *Service) StartOAuth(ctx context.Context, userID, appID string) (protocol.StartOAuthResponse, error) {
+	app, err := s.store.GetOAuthConnectorAppByID(ctx, strings.TrimSpace(appID))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "OAuth application is not configured by administrator")
+			return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "连接器应用不存在")
 		}
 		return protocol.StartOAuthResponse{}, err
 	}
-	if !app.IsEnabled || strings.TrimSpace(app.ClientID) == "" || app.ClientSecretEnc == "" {
-		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "OAuth application is disabled")
+	if !app.IsEnabled {
+		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "该连接器应用当前未启用")
 	}
 
+	opts := s.appSSRFOptions(app.AllowPrivateIP)
+	now := s.now()
+	redirectURI := s.unifiedCallbackURL()
+
+	// Step 1: Resolve OAuth endpoints (manual full config short-circuits auto-discovery).
+	authEndpoint := strings.TrimSpace(app.ManualAuthEndpoint)
+	tokenEndpoint := strings.TrimSpace(app.ManualTokenEndpoint)
+	resourceURL := strings.TrimSpace(app.ResolvedResourceURL)
+
+	manualComplete := authEndpoint != "" && tokenEndpoint != "" && strings.TrimSpace(app.ManualClientID) != ""
+	if !manualComplete {
+		needDiscover := (authEndpoint == "" && strings.TrimSpace(app.ResolvedAuthEndpoint) == "") ||
+			(tokenEndpoint == "" && strings.TrimSpace(app.ResolvedTokenEndpoint) == "") ||
+			(strings.TrimSpace(app.ManualClientID) == "" && !s.isDCRCacheValid(app, redirectURI, now) && strings.TrimSpace(app.ResolvedRegistrationEndpoint) == "" && app.MetadataRefreshedAt == nil)
+		if needDiscover {
+			disc, discErr := s.discoverOAuthMetadata(ctx, app.MCPEndpointURL, app.AllowPrivateIP)
+			if discErr != nil {
+				if errors.Is(discErr, errMCPNoOAuthRequired) {
+					return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, msgMCPNoOAuthRequired)
+				}
+				if msg := ssrfguard.UserMessage(discErr); msg != "" {
+					return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, msg)
+				}
+				return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, msgOAuthDiscoverFailed)
+			}
+			updated, updErr := s.store.UpdateOAuthConnectorAppDiscovery(ctx, app.ID, store.OAuthConnectorAppDiscovery{
+				ResolvedResourceURL:          disc.ResourceURL,
+				ResolvedIssuer:               disc.AuthorizationServer,
+				ResolvedAuthEndpoint:         disc.AuthEndpoint,
+				ResolvedTokenEndpoint:        disc.TokenEndpoint,
+				ResolvedRegistrationEndpoint: disc.RegistrationEndpoint,
+				ResolvedScopes:               disc.Scopes,
+				ResolvedAuthMethods:          disc.AuthMethods,
+				MetadataRefreshedAt:          &now,
+			})
+			if updErr == nil {
+				app = updated
+			} else {
+				app.ResolvedResourceURL = disc.ResourceURL
+				app.ResolvedIssuer = disc.AuthorizationServer
+				app.ResolvedAuthEndpoint = disc.AuthEndpoint
+				app.ResolvedTokenEndpoint = disc.TokenEndpoint
+				app.ResolvedRegistrationEndpoint = disc.RegistrationEndpoint
+				app.ResolvedScopes = disc.Scopes
+				app.ResolvedAuthMethods = disc.AuthMethods
+			}
+		}
+		if authEndpoint == "" {
+			authEndpoint = strings.TrimSpace(app.ResolvedAuthEndpoint)
+		}
+		if tokenEndpoint == "" {
+			tokenEndpoint = strings.TrimSpace(app.ResolvedTokenEndpoint)
+		}
+		resourceURL = strings.TrimSpace(app.ResolvedResourceURL)
+	} else {
+		// In pure manual mode, only pass resource if PRM previously discovered one.
+		resourceURL = ""
+	}
+
+	if authEndpoint == "" || tokenEndpoint == "" {
+		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, msgOAuthDiscoverFailed)
+	}
+	if _, err := ssrfguard.ValidateURL(authEndpoint, opts); err != nil {
+		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+	}
+	if _, err := ssrfguard.ValidateURL(tokenEndpoint, opts); err != nil {
+		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+	}
+
+	// Step 2: Resolve OAuth client credentials (manual > valid cached DCR > RFC 7591 DCR).
+	var (
+		clientID        string
+		clientSecretEnc string
+		authMethod      string
+	)
+	if strings.TrimSpace(app.ManualClientID) != "" {
+		clientID = strings.TrimSpace(app.ManualClientID)
+		clientSecretEnc = app.ManualClientSecretEnc
+		authMethod = selectClientAuthMethod(app.ResolvedAuthMethods, "", clientSecretEnc != "")
+	} else if s.isDCRCacheValid(app, redirectURI, now) {
+		clientID = strings.TrimSpace(app.DCRClientID)
+		clientSecretEnc = app.DCRClientSecretEnc
+		authMethod = selectClientAuthMethod(app.ResolvedAuthMethods, app.DCRClientAuthMethod, clientSecretEnc != "")
+	} else {
+		regApp, dcrErr := s.registerDCRClient(ctx, app, app.ResolvedRegistrationEndpoint, app.ResolvedAuthMethods, redirectURI)
+		if dcrErr != nil {
+			return protocol.StartOAuthResponse{}, dcrErr
+		}
+		app = regApp
+		clientID = strings.TrimSpace(app.DCRClientID)
+		clientSecretEnc = app.DCRClientSecretEnc
+		authMethod = selectClientAuthMethod(app.ResolvedAuthMethods, app.DCRClientAuthMethod, clientSecretEnc != "")
+	}
+
+	scopes := cleanScopes(app.ManualScopes)
+	if len(scopes) == 0 {
+		scopes = cleanScopes(app.ResolvedScopes)
+	}
+
+	// Step 3: Generate CSRF state (256-bit), PKCE S256 verifier, and nonce; snapshot state in DB.
 	stateRaw, err := randomBase64URL(32)
 	if err != nil {
 		return protocol.StartOAuthResponse{}, err
@@ -478,89 +1005,81 @@ func (s *Service) StartOAuth(ctx context.Context, userID string, connectorKey pr
 	if err != nil {
 		return protocol.StartOAuthResponse{}, err
 	}
+	nonce, err := randomBase64URL(16)
+	if err != nil {
+		return protocol.StartOAuthResponse{}, err
+	}
 	verifierEnc, err := config.EncryptSecret(s.secretKey, verifier)
 	if err != nil {
 		return protocol.StartOAuthResponse{}, err
 	}
 
-	now := s.now()
-	expiresAt := now.Add(oauthStateTTL)
-	keyStrs := make([]string, len(keys))
-	for i, k := range keys {
-		keyStrs[i] = string(k)
+	u, err := url.Parse(authEndpoint)
+	if err != nil {
+		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的授权地址")
 	}
+	var expectedIssuer string
+	if !manualComplete && strings.TrimSpace(app.ResolvedIssuer) != "" {
+		if norm, ok := normalizeOAuthIssuer(app.ResolvedIssuer); ok {
+			expectedIssuer = norm
+		}
+	}
+	if expectedIssuer == "" {
+		if norm, ok := normalizeOAuthIssuer(originOfURL(u)); ok {
+			expectedIssuer = oauthExpectedIssuerOriginPrefix + norm
+		}
+	}
+
+	expiresAt := now.Add(oauthStateTTL)
 	_, err = s.store.CreateOAuthState(ctx, store.OAuthState{
-		StateHash:       sha256Hex(stateRaw),
-		UserID:          userID,
-		Provider:        string(provider),
-		ConnectorKeys:   keyStrs,
-		CodeVerifierEnc: verifierEnc,
-		ExpiresAt:       expiresAt,
-		CreatedAt:       now,
+		StateHash:        sha256Hex(stateRaw),
+		UserID:           userID,
+		AppID:            app.ID,
+		RedirectURI:      redirectURI,
+		ResourceURL:      resourceURL,
+		ExpectedIssuer:   expectedIssuer,
+		TokenEndpoint:    tokenEndpoint,
+		ClientID:         clientID,
+		ClientSecretEnc:  clientSecretEnc,
+		ClientAuthMethod: authMethod,
+		CodeVerifierEnc:  verifierEnc,
+		Nonce:            nonce,
+		Scopes:           scopes,
+		ExpiresAt:        expiresAt,
+		CreatedAt:        now,
 	})
 	if err != nil {
 		return protocol.StartOAuthResponse{}, err
 	}
-
-	scopes := scopesForConnectorKeys(keys)
-	challenge := pkceS256(verifier)
-	redirectURI := s.callbackURL(provider)
-
-	authURL, err := s.buildAuthorizeURL(provider, app.ClientID, redirectURI, scopes, stateRaw, challenge)
-	if err != nil {
-		return protocol.StartOAuthResponse{}, err
+	q := u.Query()
+	q.Set("response_type", "code")
+	q.Set("client_id", clientID)
+	q.Set("redirect_uri", redirectURI)
+	q.Set("state", stateRaw)
+	q.Set("code_challenge", pkceS256(verifier))
+	q.Set("code_challenge_method", "S256")
+	if len(scopes) > 0 {
+		q.Set("scope", strings.Join(scopes, " "))
 	}
+	if resourceURL != "" {
+		q.Set("resource", resourceURL)
+	}
+	u.RawQuery = q.Encode()
 
 	return protocol.StartOAuthResponse{
-		AuthorizeURL:  authURL,
-		Provider:      provider,
-		ConnectorKeys: keys,
-		ExpiresAt:     expiresAt,
+		AppID:          app.ID,
+		AuthorizeURL:   u.String(),
+		ExpiresAt:      expiresAt,
+		AllowPrivateIP: app.AllowPrivateIP,
 	}, nil
 }
 
-func (s *Service) buildAuthorizeURL(provider protocol.OAuthProvider, clientID, redirectURI string, scopes []string, state, challenge string) (string, error) {
-	var rawBase string
-	q := url.Values{}
-	q.Set("client_id", clientID)
-	q.Set("redirect_uri", redirectURI)
-	q.Set("response_type", "code")
-	q.Set("state", state)
-
-	switch provider {
-	case protocol.OAuthProviderGoogle:
-		rawBase = s.endpoints.GoogleAuthURL
-		q.Set("scope", strings.Join(scopes, " "))
-		q.Set("access_type", "offline")
-		q.Set("prompt", "consent")
-		q.Set("code_challenge", challenge)
-		q.Set("code_challenge_method", "S256")
-	case protocol.OAuthProviderNotion:
-		rawBase = s.endpoints.NotionAuthURL
-		q.Set("owner", "user")
-	case protocol.OAuthProviderGitHub:
-		rawBase = s.endpoints.GitHubAuthURL
-		q.Set("scope", strings.Join(scopes, " "))
-		q.Set("code_challenge", challenge)
-		q.Set("code_challenge_method", "S256")
-	default:
-		return "", fmt.Errorf("unsupported provider %q", provider)
+func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauthErr, oauthErrDesc string, iss ...string) OAuthCallbackResult {
+	var callbackIssuer string
+	if len(iss) > 0 {
+		callbackIssuer = strings.TrimSpace(iss[0])
 	}
-
-	u, err := url.Parse(rawBase)
-	if err != nil {
-		return "", err
-	}
-	u.RawQuery = q.Encode()
-	return u.String(), nil
-}
-
-func (s *Service) HandleOAuthCallback(ctx context.Context, provider protocol.OAuthProvider, code, stateRaw, oauthErr, oauthErrDesc string) OAuthCallbackResult {
-	res := OAuthCallbackResult{Provider: provider}
-	if !provider.IsValid() {
-		res.Message = "不支持的授权服务类型。"
-		return res
-	}
+	var res OAuthCallbackResult
 	if strings.TrimSpace(oauthErr) != "" {
 		// Never echo untrusted provider error parameters directly into user-facing text.
 		res.Message = "授权未完成或已取消，你可以关闭此页面后在 Fairy 中重试。"
@@ -573,12 +1092,25 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, provider protocol.OAu
 		return res
 	}
 
-	// Single-settlement per stateHash: concurrent duplicate browser retries wait on the
-	// first in-flight settlement instead of racing ConsumeOAuthState or double-exchanging codes.
 	stateHash := sha256Hex(stateRaw)
+	now := s.now()
+
 	s.callbackMu.Lock()
 	if s.callbackInflight == nil {
 		s.callbackInflight = make(map[string]*oauthCallbackFlight)
+	}
+	if s.recentCallbacks == nil {
+		s.recentCallbacks = make(map[string]recentCallbackEntry)
+	}
+	// Prune expired recent callback entries.
+	for k, v := range s.recentCallbacks {
+		if now.After(v.expiresAt) {
+			delete(s.recentCallbacks, k)
+		}
+	}
+	if recent, ok := s.recentCallbacks[stateHash]; ok {
+		s.callbackMu.Unlock()
+		return recent.res
 	}
 	if existing, ok := s.callbackInflight[stateHash]; ok {
 		s.callbackMu.Unlock()
@@ -599,21 +1131,45 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, provider protocol.OAu
 		close(flight.done)
 		s.callbackMu.Lock()
 		delete(s.callbackInflight, stateHash)
-		s.callbackMu.Unlock()
-		if s.oauthHTTP != nil {
-			s.oauthHTTP.CloseIdleConnections()
+		if res.Success {
+			s.recentCallbacks[stateHash] = recentCallbackEntry{
+				res:       res,
+				expiresAt: s.now().Add(callbackReplayTTL),
+			}
 		}
+		s.callbackMu.Unlock()
 	}()
 
-	now := s.now()
 	st, err := s.store.ConsumeOAuthState(ctx, stateHash, now)
 	if err != nil {
-		res.Message = "授权链接已失效或已被使用，请返回 Fairy 重新发起连接。"
+		res.Message = "授权链接已过期或已使用，请返回 Fairy 重新点击连接。"
 		return res
 	}
-	if st.Provider != string(provider) || len(st.ConnectorKeys) == 0 {
-		res.Message = "授权状态与服务不匹配，请返回 Fairy 重新发起连接。"
-		return res
+
+	// RFC 9207: if callback carries `iss`, verify it against the expected issuer snapshotted at StartOAuth.
+	// Auto-discovered RFC 8414 issuers require strict exact matching; manual mode synthesizes an origin-only
+	// expectation so path-based IdP issuers (Keycloak /realms/..., Okta /oauth2/default, Entra ID /<tenant>/v2.0)
+	// are permitted while cross-origin mix-up attacks remain blocked.
+	if callbackIssuer != "" {
+		normIss, okIss := normalizeOAuthIssuer(callbackIssuer)
+		if !okIss {
+			res.Message = "授权来源校验失败，请返回 Fairy 重新发起连接。"
+			return res
+		}
+		if strings.HasPrefix(st.ExpectedIssuer, oauthExpectedIssuerOriginPrefix) {
+			expectedOrigin := strings.TrimPrefix(st.ExpectedIssuer, oauthExpectedIssuerOriginPrefix)
+			normExp, okExp := normalizeOAuthIssuer(expectedOrigin)
+			if !okExp || !sameURLOrigin(normIss, normExp) {
+				res.Message = "授权来源校验失败，请返回 Fairy 重新发起连接。"
+				return res
+			}
+		} else {
+			normExp, okExp := normalizeOAuthIssuer(st.ExpectedIssuer)
+			if !okExp || normIss != normExp {
+				res.Message = "授权来源校验失败，请返回 Fairy 重新发起连接。"
+				return res
+			}
+		}
 	}
 
 	user, userErr := s.store.GetUserByID(ctx, st.UserID)
@@ -622,38 +1178,64 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, provider protocol.OAu
 		return res
 	}
 
-	app, err := s.store.GetOAuthApp(ctx, provider)
-	if err != nil || !app.IsEnabled || app.ClientID == "" || app.ClientSecretEnc == "" {
-		res.Message = "该外部服务当前未启用，请联系管理员。"
+	app, err := s.store.GetOAuthConnectorAppByID(ctx, st.AppID)
+	if err != nil || !app.IsEnabled {
+		res.Message = "该连接器应用当前未启用，请联系管理员。"
 		return res
 	}
-	clientSecret, err := config.DecryptSecret(s.secretKey, app.ClientSecretEnc)
+	res.AppID = app.ID
+	res.AppName = app.Name
+
+	var clientSecret string
+	if st.ClientSecretEnc != "" {
+		plain, decErr := config.DecryptSecret(s.secretKey, st.ClientSecretEnc)
+		if decErr != nil {
+			res.Message = "服务端密钥配置异常，请联系管理员。"
+			return res
+		}
+		clientSecret = plain
+	}
+	verifier, err := config.DecryptSecret(s.secretKey, st.CodeVerifierEnc)
 	if err != nil {
 		res.Message = "服务端密钥配置异常，请联系管理员。"
 		return res
 	}
-	verifier, _ := config.DecryptSecret(s.secretKey, st.CodeVerifierEnc)
 
-	tokenRes, err := s.exchangeOAuthCode(ctx, provider, app.ClientID, clientSecret, s.callbackURL(provider), code, verifier)
+	tokenRes, err := s.exchangeOAuth21Code(
+		ctx,
+		app.AllowPrivateIP,
+		st.TokenEndpoint,
+		st.ClientID,
+		clientSecret,
+		st.ClientAuthMethod,
+		st.RedirectURI,
+		code,
+		verifier,
+		st.ResourceURL,
+	)
 	if err != nil {
+		var tokErr *oauthTokenError
+		if errors.As(err, &tokErr) && (tokErr.OAuthError == "invalid_client" || tokErr.OAuthError == "unauthorized_client") && strings.TrimSpace(app.ManualClientID) == "" && strings.TrimSpace(app.DCRClientID) != "" {
+			_, _ = s.store.UpdateOAuthConnectorAppDCR(ctx, app.ID, store.OAuthConnectorAppDCR{})
+		}
 		res.Message = "无法换取授权凭据，请返回 Fairy 重新连接。"
 		return res
 	}
 
-	accountLabel := tokenRes.AccountLabel
-	if accountLabel == "" {
-		accountLabel = s.fetchAccountLabel(ctx, provider, tokenRes.AccessToken)
-	}
-
+	accountLabel := extractAccountLabelFromToken(tokenRes.IDToken, tokenRes.AccessToken)
 	accessEnc, err := config.EncryptSecret(s.secretKey, tokenRes.AccessToken)
 	if err != nil {
 		res.Message = "保存授权凭据失败，请稍后重试。"
 		return res
 	}
-	refreshEnc, err := config.EncryptSecret(s.secretKey, tokenRes.RefreshToken)
-	if err != nil {
-		res.Message = "保存刷新凭据失败，请稍后重试。"
-		return res
+	var refreshEnc string
+	if tokenRes.RefreshToken != "" {
+		enc, encErr := config.EncryptSecret(s.secretKey, tokenRes.RefreshToken)
+		if encErr != nil {
+			res.Message = "保存刷新凭据失败，请稍后重试。"
+			return res
+		}
+		refreshEnc = enc
 	}
 
 	var expiresAt *time.Time
@@ -661,292 +1243,179 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, provider protocol.OAu
 		t := now.Add(time.Duration(tokenRes.ExpiresIn) * time.Second)
 		expiresAt = &t
 	}
+	scopes := tokenRes.Scopes
+	if len(scopes) == 0 {
+		scopes = st.Scopes
+	}
 
-	var (
-		labels     []string
-		sourceKeys []string
-		lastSeq    int64
-	)
+	// Preserve existing refresh_token & discovered_tools while persisting the new connection.
+	var existingTools []protocol.MCPToolMeta
+	var existingTruncated bool
+	var existingSyncedAt *time.Time
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-		for _, rawKey := range st.ConnectorKeys {
-			ck := protocol.OAuthConnectorKey(rawKey)
-			if !ck.IsStoredConnector() {
-				continue
+		effRefreshEnc := refreshEnc
+		if prev, getErr := tx.GetUserOAuthConnection(ctx, st.UserID, app.ID); getErr == nil {
+			if effRefreshEnc == "" && prev.RefreshTokenEnc != "" {
+				effRefreshEnc = prev.RefreshTokenEnc
 			}
-			meta, _ := connectorMetaByKey(ck)
-			scopes := meta.Scopes
-			if len(tokenRes.Scopes) > 0 && len(st.ConnectorKeys) == 1 {
-				scopes = tokenRes.Scopes
-			}
-			// Preserve existing refresh_token if upstream omitted it on re-consent.
-			effRefreshEnc := refreshEnc
-			if effRefreshEnc == "" {
-				if prev, getErr := tx.GetUserOAuthConnection(ctx, st.UserID, ck); getErr == nil && prev.RefreshTokenEnc != "" {
-					effRefreshEnc = prev.RefreshTokenEnc
-				}
-			}
-			saved, txErr := tx.UpsertUserOAuthConnection(ctx, store.UserOAuthConnection{
-				ID:              uuid.NewString(),
-				UserID:          st.UserID,
-				Provider:        provider,
-				ConnectorKey:    ck,
-				AccountLabel:    accountLabel,
-				Scopes:          scopes,
-				AccessTokenEnc:  accessEnc,
-				RefreshTokenEnc: effRefreshEnc,
-				TokenExpiresAt:  expiresAt,
-				Status:          protocol.OAuthStatusConnected,
-				LastError:       "",
-				CreatedAt:       now,
-				UpdatedAt:       now,
-			})
-			if txErr != nil {
-				return txErr
-			}
-			payload, _ := json.Marshal(protocol.ConnectionUpdatedEventData{
-				Kind:         "oauth",
-				SourceKey:    saved.ConnectorKey.SourceKey(),
-				ConnectorKey: string(saved.ConnectorKey),
-				Status:       string(saved.Status),
-			})
-			seq, txErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
-				UserID:     st.UserID,
-				EntityType: protocol.SyncEntityConnection,
-				EntityID:   saved.ConnectorKey.SourceKey(),
-				Op:         protocol.SyncOpUpsert,
-				Payload:    payload,
-			})
-			if txErr != nil {
-				return txErr
-			}
-			lastSeq = seq
-			sourceKeys = append(sourceKeys, saved.ConnectorKey.SourceKey())
-			if meta.DisplayName != "" {
-				labels = append(labels, meta.DisplayName)
-			}
+			existingTools = prev.DiscoveredTools
+			existingTruncated = prev.ToolsTruncated
+			existingSyncedAt = prev.LastSyncedAt
 		}
-		return nil
+		_, txErr := tx.UpsertUserOAuthConnection(ctx, store.UserOAuthConnection{
+			ID:              uuid.NewString(),
+			UserID:          st.UserID,
+			AppID:           app.ID,
+			Status:          protocol.OAuthStatusConnected,
+			AccountLabel:    accountLabel,
+			AccessTokenEnc:  accessEnc,
+			RefreshTokenEnc: effRefreshEnc,
+			TokenType:       tokenRes.TokenType,
+			Scopes:          scopes,
+			TokenExpiresAt:  expiresAt,
+			DiscoveredTools: existingTools,
+			ToolCount:       len(existingTools),
+			ToolsTruncated:  existingTruncated,
+			LastSyncedAt:    existingSyncedAt,
+			LastError:       "",
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		})
+		return txErr
 	})
 	if err != nil {
 		res.Message = "保存授权状态失败，请稍后重试。"
 		return res
 	}
 
-	for _, sk := range sourceKeys {
-		ck := strings.TrimPrefix(sk, "oauth:")
-		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
-			Event:     protocol.UserEventConnectionUpdated,
-			UserID:    st.UserID,
-			ChangeSeq: lastSeq,
-			Data: protocol.ConnectionUpdatedEventData{
-				Kind:         "oauth",
-				SourceKey:    sk,
-				ConnectorKey: ck,
-				Status:       string(protocol.OAuthStatusConnected),
-			},
-		})
+	// Immediately discover per-user MCP tools over Streamable HTTP with the fresh Bearer token.
+	toolCount := len(existingTools)
+	if mcpClient, cErr := s.newMCPClientForOAuthApp(app, tokenRes.AccessToken); cErr == nil {
+		tools, truncated, discErr := mcpClient.DiscoverToolsWithMeta(ctx)
+		if discErr == nil {
+			syncedAt := s.now()
+			_, _ = s.store.UpdateUserOAuthConnectionTools(ctx, st.UserID, app.ID, tools, truncated, syncedAt, "")
+			toolCount = len(tools)
+		} else {
+			// Keep status=connected so user doesn't lose their fresh token on transient tools/list timeout.
+			_, _ = s.store.UpdateUserOAuthConnectionStatus(ctx, st.UserID, app.ID, protocol.OAuthStatusConnected, msgCallbackSyncRetry)
+		}
+	} else {
+		_, _ = s.store.UpdateUserOAuthConnectionStatus(ctx, st.UserID, app.ID, protocol.OAuthStatusConnected, formatOutboundError(cErr))
 	}
+
+	s.publishConnectionEvent(ctx, st.UserID, protocol.OAuthAppSourceKey(app.ID), protocol.SyncOpUpsert, "oauth", string(protocol.OAuthStatusConnected))
 
 	res.Success = true
 	res.AccountLabel = accountLabel
-	res.ConnectorLabels = labels
+	res.ToolCount = toolCount
 	res.Message = "已成功连接，你可以关闭此窗口并返回 Fairy。"
 	return res
 }
 
-type oauthTokenResponse struct {
-	AccessToken  string
-	RefreshToken string
-	ExpiresIn    int64
-	Scopes       []string
-	AccountLabel string
-}
-
-func (s *Service) exchangeOAuthCode(ctx context.Context, provider protocol.OAuthProvider, clientID, clientSecret, redirectURI, code, verifier string) (oauthTokenResponse, error) {
-	var req *http.Request
-	var err error
-
-	switch provider {
-	case protocol.OAuthProviderGoogle:
-		form := url.Values{}
-		form.Set("code", code)
-		form.Set("client_id", clientID)
-		form.Set("client_secret", clientSecret)
-		form.Set("redirect_uri", redirectURI)
-		form.Set("grant_type", "authorization_code")
-		if verifier != "" {
-			form.Set("code_verifier", verifier)
-		}
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, s.endpoints.GoogleTokenURL, strings.NewReader(form.Encode()))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			req.Header.Set("Accept", "application/json")
-		}
-
-	case protocol.OAuthProviderNotion:
-		body, _ := json.Marshal(map[string]string{
-			"grant_type":   "authorization_code",
-			"code":         code,
-			"redirect_uri": redirectURI,
-		})
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, s.endpoints.NotionTokenURL, strings.NewReader(string(body)))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Accept", "application/json")
-			req.SetBasicAuth(clientID, clientSecret)
-		}
-
-	case protocol.OAuthProviderGitHub:
-		form := url.Values{}
-		form.Set("client_id", clientID)
-		form.Set("client_secret", clientSecret)
-		form.Set("code", code)
-		form.Set("redirect_uri", redirectURI)
-		if verifier != "" {
-			form.Set("code_verifier", verifier)
-		}
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, s.endpoints.GitHubTokenURL, strings.NewReader(form.Encode()))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			req.Header.Set("Accept", "application/json")
-		}
-	default:
-		return oauthTokenResponse{}, fmt.Errorf("unsupported provider %q", provider)
-	}
+func (s *Service) SyncUserOAuthTools(ctx context.Context, userID, appID string) (protocol.SyncOAuthConnectorToolsResponse, error) {
+	app, err := s.store.GetOAuthConnectorAppByID(ctx, strings.TrimSpace(appID))
 	if err != nil {
-		return oauthTokenResponse{}, err
-	}
-
-	resp, err := s.oauthHTTP.Do(req)
-	if err != nil {
-		return oauthTokenResponse{}, err
-	}
-	defer resp.Body.Close()
-
-	raw, err := ssrfguard.ReadLimitedBody(resp.Body, ssrfguard.DefaultMaxResponseBytes)
-	if err != nil {
-		return oauthTokenResponse{}, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return oauthTokenResponse{}, fmt.Errorf("oauth token exchange failed with status %d", resp.StatusCode)
-	}
-
-	var parsed struct {
-		AccessToken   string `json:"access_token"`
-		RefreshToken  string `json:"refresh_token"`
-		ExpiresIn     int64  `json:"expires_in"`
-		Scope         string `json:"scope"`
-		Error         string `json:"error"`
-		WorkspaceName string `json:"workspace_name"`
-		Owner         *struct {
-			User *struct {
-				Name   string `json:"name"`
-				Person *struct {
-					Email string `json:"email"`
-				} `json:"person"`
-			} `json:"user"`
-		} `json:"owner"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return oauthTokenResponse{}, fmt.Errorf("decode oauth token response: %w", err)
-	}
-	if parsed.Error != "" || strings.TrimSpace(parsed.AccessToken) == "" {
-		return oauthTokenResponse{}, fmt.Errorf("oauth provider returned error %q", parsed.Error)
-	}
-
-	var scopes []string
-	if strings.TrimSpace(parsed.Scope) != "" {
-		scopes = strings.FieldsFunc(parsed.Scope, func(r rune) bool { return r == ' ' || r == ',' })
-	}
-	accountLabel := strings.TrimSpace(parsed.WorkspaceName)
-	if accountLabel == "" && parsed.Owner != nil && parsed.Owner.User != nil {
-		if parsed.Owner.User.Person != nil && strings.TrimSpace(parsed.Owner.User.Person.Email) != "" {
-			accountLabel = strings.TrimSpace(parsed.Owner.User.Person.Email)
-		} else {
-			accountLabel = strings.TrimSpace(parsed.Owner.User.Name)
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.SyncOAuthConnectorToolsResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "连接器应用不存在")
 		}
+		return protocol.SyncOAuthConnectorToolsResponse{}, err
+	}
+	if !app.IsEnabled {
+		return protocol.SyncOAuthConnectorToolsResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "该连接器应用当前未启用")
+	}
+	conn, err := s.store.GetUserOAuthConnection(ctx, userID, app.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.SyncOAuthConnectorToolsResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "尚未连接该应用")
+		}
+		return protocol.SyncOAuthConnectorToolsResponse{}, err
+	}
+	if conn.Status != protocol.OAuthStatusConnected {
+		return protocol.SyncOAuthConnectorToolsResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "授权已失效，请重新连接")
 	}
 
-	return oauthTokenResponse{
-		AccessToken:  strings.TrimSpace(parsed.AccessToken),
-		RefreshToken: strings.TrimSpace(parsed.RefreshToken),
-		ExpiresIn:    parsed.ExpiresIn,
-		Scopes:       scopes,
-		AccountLabel: accountLabel,
+	tools, truncated, syncErr := s.discoverUserOAuthToolsWithRetry(ctx, userID, app)
+	if syncErr != nil {
+		msg := formatOutboundError(syncErr)
+		latest, _ := s.store.GetUserOAuthConnection(ctx, userID, app.ID)
+		if latest.ID == "" {
+			latest = conn
+		}
+		return protocol.SyncOAuthConnectorToolsResponse{
+			OK:        false,
+			ToolCount: latest.ToolCount,
+			Message:   msg,
+			Connector: toUserOAuthConnectorItemDTO(app, &latest),
+		}, nil
+	}
+
+	now := s.now()
+	updated, err := s.store.UpdateUserOAuthConnectionTools(ctx, userID, app.ID, tools, truncated, now, "")
+	if err != nil {
+		return protocol.SyncOAuthConnectorToolsResponse{}, err
+	}
+	s.publishConnectionEvent(ctx, userID, protocol.OAuthAppSourceKey(app.ID), protocol.SyncOpUpsert, "oauth", string(updated.Status))
+
+	msg := fmt.Sprintf("已同步 %d 项工具", len(tools))
+	if truncated {
+		msg = msgToolsTruncated
+	}
+	return protocol.SyncOAuthConnectorToolsResponse{
+		OK:             true,
+		ToolCount:      len(tools),
+		ToolsTruncated: truncated,
+		Message:        msg,
+		Connector:      toUserOAuthConnectorItemDTO(app, &updated),
 	}, nil
 }
 
-func (s *Service) fetchAccountLabel(ctx context.Context, provider protocol.OAuthProvider, accessToken string) string {
-	switch provider {
-	case protocol.OAuthProviderGoogle:
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.endpoints.GoogleUserInfoURL, nil)
-		if err != nil {
-			return "Google 账号"
-		}
-		req.Header.Set("Authorization", "Bearer "+accessToken)
-		resp, err := s.oauthHTTP.Do(req)
-		if err != nil {
-			return "Google 账号"
-		}
-		defer resp.Body.Close()
-		raw, err := ssrfguard.ReadLimitedBody(resp.Body, 1<<20)
-		if err != nil || resp.StatusCode >= 300 {
-			return "Google 账号"
-		}
-		var info struct {
-			Email string `json:"email"`
-			Name  string `json:"name"`
-		}
-		if json.Unmarshal(raw, &info) == nil {
-			if strings.TrimSpace(info.Email) != "" {
-				return strings.TrimSpace(info.Email)
-			}
-			if strings.TrimSpace(info.Name) != "" {
-				return strings.TrimSpace(info.Name)
-			}
-		}
-		return "Google 账号"
-
-	case protocol.OAuthProviderGitHub:
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.endpoints.GitHubAPIBaseURL, "/")+"/user", nil)
-		if err != nil {
-			return "GitHub 账号"
-		}
-		req.Header.Set("Authorization", "Bearer "+accessToken)
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("User-Agent", "Fairy-Cloud/2.2")
-		resp, err := s.oauthHTTP.Do(req)
-		if err != nil {
-			return "GitHub 账号"
-		}
-		defer resp.Body.Close()
-		raw, err := ssrfguard.ReadLimitedBody(resp.Body, 1<<20)
-		if err != nil || resp.StatusCode >= 300 {
-			return "GitHub 账号"
-		}
-		var info struct {
-			Login string `json:"login"`
-		}
-		if json.Unmarshal(raw, &info) == nil && strings.TrimSpace(info.Login) != "" {
-			return "@" + strings.TrimSpace(info.Login)
-		}
-		return "GitHub 账号"
-
-	case protocol.OAuthProviderNotion:
-		return "Notion Workspace"
-	default:
-		return ""
+func (s *Service) discoverUserOAuthToolsWithRetry(ctx context.Context, userID string, app store.OAuthConnectorApp) ([]protocol.MCPToolMeta, bool, error) {
+	accessToken, err := s.getValidAccessToken(ctx, userID, app.ID, "")
+	if err != nil {
+		return nil, false, err
 	}
+	client, err := s.newMCPClientForOAuthApp(app, accessToken)
+	if err != nil {
+		return nil, false, err
+	}
+	tools, truncated, discErr := client.DiscoverToolsWithMeta(ctx)
+	if discErr == nil {
+		return tools, truncated, nil
+	}
+	var authErr *mcpclient.AuthRequiredError
+	if !errors.As(discErr, &authErr) {
+		return nil, false, discErr
+	}
+	// Single refresh + single retry on 401 (passing failedAccessToken so concurrent 401s reuse the refreshed token).
+	refreshedToken, rErr := s.getValidAccessToken(ctx, userID, app.ID, accessToken)
+	if rErr != nil {
+		return nil, false, rErr
+	}
+	retryClient, err := s.newMCPClientForOAuthApp(app, refreshedToken)
+	if err != nil {
+		return nil, false, err
+	}
+	tools, truncated, retryErr := retryClient.DiscoverToolsWithMeta(ctx)
+	if retryErr != nil {
+		var retryAuthErr *mcpclient.AuthRequiredError
+		if errors.As(retryErr, &retryAuthErr) {
+			s.markConnectionNeedsReauth(ctx, userID, app.ID, "登录已过期，请重新授权")
+		}
+		return nil, false, retryErr
+	}
+	return tools, truncated, nil
 }
 
-func (s *Service) DisconnectOAuth(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey) error {
-	if !connectorKey.IsStoredConnector() {
-		return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported oauth connector")
+func (s *Service) DisconnectOAuth(ctx context.Context, userID, appID string) error {
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的应用 ID")
 	}
-	sk := connectorKey.SourceKey()
+	sk := protocol.OAuthAppSourceKey(appID)
 	var canceledApprovals []store.ToolApproval
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-		if delErr := tx.DeleteUserOAuthConnection(ctx, userID, connectorKey); delErr != nil {
+		if delErr := tx.DeleteUserOAuthConnection(ctx, userID, appID); delErr != nil {
 			return delErr
 		}
 		uid := userID
@@ -959,12 +1428,12 @@ func (s *Service) DisconnectOAuth(ctx context.Context, userID string, connectorK
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "oauth connection not found")
+			return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "未找到该连接器授权记录")
 		}
 		return err
 	}
 	s.broadcastCanceledApprovals(ctx, canceledApprovals)
-	s.publishConnectionEvent(ctx, userID, sk, protocol.SyncOpDelete, "disconnected", string(protocol.OAuthStatusDisconnected))
+	s.publishConnectionEvent(ctx, userID, sk, protocol.SyncOpDelete, "oauth", string(protocol.OAuthStatusNotConnected))
 	return nil
 }
 
@@ -995,17 +1464,16 @@ func (s *Service) broadcastCanceledApprovals(ctx context.Context, rows []store.T
 	}
 }
 
-func (s *Service) acquireOAuthRefreshDistLock(ctx context.Context, userID string, provider protocol.OAuthProvider) (func(), error) {
+func (s *Service) acquireOAuthRefreshDistLock(ctx context.Context, userID, appID string) (func(), error) {
 	if s.cache == nil {
 		return func() {}, nil
 	}
-	lockKey := fmt.Sprintf("oauth_refresh:%s:%s", userID, provider)
+	lockKey := fmt.Sprintf("oauth_refresh:%s:%s", userID, appID)
 	token := uuid.NewString()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		ok, err := s.cache.AcquireLock(ctx, lockKey, token, oauthRefreshDistLockTTL)
 		if err != nil {
-			// Fall back to process mutex if cache is transiently unavailable.
 			return func() {}, nil
 		}
 		if ok {
@@ -1024,76 +1492,142 @@ func (s *Service) acquireOAuthRefreshDistLock(ctx context.Context, userID string
 	}
 }
 
-// getValidAccessToken returns a valid decrypted OAuth access token for (userID, connectorKey),
-// serializing concurrent refreshes per user+provider across processes via Redis lock + local mutex.
-func (s *Service) getValidAccessToken(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey, forceRefresh bool) (string, error) {
-	conn, err := s.store.GetUserOAuthConnection(ctx, userID, connectorKey)
+func shardIndex(key string, shards uint32) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return h.Sum32() % shards
+}
+
+func (s *Service) userAppMutex(userID, appID string) *sync.Mutex {
+	return &s.refreshLocks[shardIndex(userID+":"+appID, uint32(len(s.refreshLocks)))]
+}
+
+func (s *Service) markConnectionNeedsReauth(ctx context.Context, userID, appID, reason string) {
+	_, _ = s.store.UpdateUserOAuthConnectionStatus(ctx, userID, appID, protocol.OAuthStatusNeedsReauth, reason)
+	s.publishConnectionEvent(ctx, userID, protocol.OAuthAppSourceKey(appID), protocol.SyncOpUpsert, "oauth", string(protocol.OAuthStatusNeedsReauth))
+}
+
+// getValidAccessToken returns a valid decrypted OAuth access token for (userID, appID),
+// serializing concurrent refreshes per user+app via fixed-shard mutex + distributed lock + DB double-check.
+// When failedAccessToken is non-empty (on 401), a refresh is only executed if the persisted token
+// still matches failedAccessToken (preventing duplicate refresh_token submissions under concurrency).
+func (s *Service) getValidAccessToken(ctx context.Context, userID, appID, failedAccessToken string) (string, error) {
+	conn, err := s.store.GetUserOAuthConnection(ctx, userID, appID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return "", fmt.Errorf("未连接 %s，请先在「设置 → 连接」中授权", connectorKey)
+			return "", errors.New("未连接该外部应用，请先在「设置 → 连接」中授权")
 		}
 		return "", err
 	}
 	if conn.Status != protocol.OAuthStatusConnected {
-		return "", fmt.Errorf("%s 授权已失效，请前往「设置 → 连接」重新连接", connectorKey)
+		return "", errors.New("授权已失效，请前往「设置 → 连接」重新连接")
 	}
-	app, appErr := s.store.GetOAuthApp(ctx, conn.Provider)
-	if appErr != nil || !app.IsEnabled || strings.TrimSpace(app.ClientID) == "" || app.ClientSecretEnc == "" {
-		return "", fmt.Errorf("%s OAuth 应用当前未启用", conn.Provider)
+	app, appErr := s.store.GetOAuthConnectorAppByID(ctx, appID)
+	if appErr != nil || !app.IsEnabled {
+		return "", errors.New("该外部连接器应用当前未启用")
 	}
 
 	now := s.now()
-	needsRefresh := forceRefresh || (conn.TokenExpiresAt != nil && !conn.TokenExpiresAt.After(now.Add(tokenRefreshEarlyWindow)))
-	if !needsRefresh {
-		return config.DecryptSecret(s.secretKey, conn.AccessTokenEnc)
+	curAccess, curDecErr := config.DecryptSecret(s.secretKey, conn.AccessTokenEnc)
+	notExpired := conn.TokenExpiresAt == nil || conn.TokenExpiresAt.After(now.Add(tokenRefreshEarlyWindow))
+	if curDecErr == nil && curAccess != "" && notExpired && (failedAccessToken == "" || curAccess != failedAccessToken) {
+		return curAccess, nil
 	}
 
-	mu := s.userConnectorMutex(userID, connectorKey)
+	mu := s.userAppMutex(userID, appID)
 	mu.Lock()
 	defer mu.Unlock()
 
-	releaseDist, lockErr := s.acquireOAuthRefreshDistLock(ctx, userID, conn.Provider)
+	releaseDist, lockErr := s.acquireOAuthRefreshDistLock(ctx, userID, appID)
 	if lockErr != nil {
 		return "", lockErr
 	}
 	defer releaseDist()
 
-	// Double-check after acquiring local + distributed lock in case a sibling instance just refreshed it.
-	conn, err = s.store.GetUserOAuthConnection(ctx, userID, connectorKey)
+	// Double-check after acquiring local + distributed lock in case a sibling goroutine/instance already refreshed it.
+	conn, err = s.store.GetUserOAuthConnection(ctx, userID, appID)
 	if err != nil {
 		return "", err
 	}
 	if conn.Status != protocol.OAuthStatusConnected {
-		return "", fmt.Errorf("%s 授权已失效，请前往「设置 → 连接」重新连接", connectorKey)
+		return "", errors.New("授权已失效，请前往「设置 → 连接」重新连接")
 	}
-	app, err = s.store.GetOAuthApp(ctx, conn.Provider)
-	if err != nil || !app.IsEnabled || strings.TrimSpace(app.ClientID) == "" || app.ClientSecretEnc == "" {
-		return "", fmt.Errorf("%s OAuth 应用当前未启用", conn.Provider)
+	app, err = s.store.GetOAuthConnectorAppByID(ctx, appID)
+	if err != nil || !app.IsEnabled {
+		return "", errors.New("该外部连接器应用当前未启用")
 	}
 	now = s.now()
-	if !forceRefresh && (conn.TokenExpiresAt == nil || conn.TokenExpiresAt.After(now.Add(tokenRefreshEarlyWindow))) {
-		return config.DecryptSecret(s.secretKey, conn.AccessTokenEnc)
+	freshAccess, freshDecErr := config.DecryptSecret(s.secretKey, conn.AccessTokenEnc)
+	freshNotExpired := conn.TokenExpiresAt == nil || conn.TokenExpiresAt.After(now.Add(tokenRefreshEarlyWindow))
+	if freshDecErr == nil && freshAccess != "" && freshNotExpired && (failedAccessToken == "" || freshAccess != failedAccessToken) {
+		return freshAccess, nil
 	}
 
 	if conn.RefreshTokenEnc == "" {
-		s.markConnectionNeedsReauth(ctx, userID, connectorKey, "授权已失效，请重新连接")
-		return "", fmt.Errorf("%s 授权已过期，请前往「设置 → 连接」重新连接", connectorKey)
+		s.markConnectionNeedsReauth(ctx, userID, appID, "登录已过期，请重新授权")
+		return "", errors.New("授权已过期，请前往「设置 → 连接」重新连接")
 	}
 	refreshToken, err := config.DecryptSecret(s.secretKey, conn.RefreshTokenEnc)
 	if err != nil || strings.TrimSpace(refreshToken) == "" {
-		s.markConnectionNeedsReauth(ctx, userID, connectorKey, "授权已失效，请重新连接")
-		return "", fmt.Errorf("%s 授权已失效，请前往「设置 → 连接」重新连接", connectorKey)
+		s.markConnectionNeedsReauth(ctx, userID, appID, "登录已过期，请重新授权")
+		return "", errors.New("授权已失效，请前往「设置 → 连接」重新连接")
 	}
 
-	clientSecret, err := config.DecryptSecret(s.secretKey, app.ClientSecretEnc)
-	if err != nil {
-		return "", err
+	tokenEndpoint := strings.TrimSpace(app.ManualTokenEndpoint)
+	if tokenEndpoint == "" {
+		tokenEndpoint = strings.TrimSpace(app.ResolvedTokenEndpoint)
+	}
+	if tokenEndpoint == "" {
+		s.markConnectionNeedsReauth(ctx, userID, appID, "授权配置已变更，请重新连接")
+		return "", errors.New("授权配置已变更，请前往「设置 → 连接」重新连接")
 	}
 
-	refreshed, refreshErr := s.refreshOAuthToken(ctx, conn.Provider, app.ClientID, clientSecret, refreshToken)
+	var (
+		clientID        string
+		clientSecretEnc string
+		authMethod      string
+		usingDCR        bool
+	)
+	if strings.TrimSpace(app.ManualClientID) != "" {
+		clientID = strings.TrimSpace(app.ManualClientID)
+		clientSecretEnc = app.ManualClientSecretEnc
+		authMethod = selectClientAuthMethod(app.ResolvedAuthMethods, "", clientSecretEnc != "")
+	} else {
+		clientID = strings.TrimSpace(app.DCRClientID)
+		clientSecretEnc = app.DCRClientSecretEnc
+		authMethod = selectClientAuthMethod(app.ResolvedAuthMethods, app.DCRClientAuthMethod, clientSecretEnc != "")
+		usingDCR = true
+	}
+	if clientID == "" {
+		s.markConnectionNeedsReauth(ctx, userID, appID, "授权配置已变更，请重新连接")
+		return "", errors.New("授权配置已变更，请前往「设置 → 连接」重新连接")
+	}
+	var clientSecret string
+	if clientSecretEnc != "" {
+		plain, decErr := config.DecryptSecret(s.secretKey, clientSecretEnc)
+		if decErr != nil {
+			return "", decErr
+		}
+		clientSecret = plain
+	}
+
+	resourceURL := strings.TrimSpace(app.ResolvedResourceURL)
+	if app.ConfigMode == protocol.OAuthConfigModeManual && strings.TrimSpace(app.ManualAuthEndpoint) != "" && strings.TrimSpace(app.ManualTokenEndpoint) != "" {
+		resourceURL = ""
+	}
+
+	refreshed, refreshErr := s.refreshOAuth21Token(ctx, app.AllowPrivateIP, tokenEndpoint, clientID, clientSecret, authMethod, refreshToken, resourceURL)
 	if refreshErr != nil {
-		s.markConnectionNeedsReauth(ctx, userID, connectorKey, "授权已失效，请重新连接")
-		return "", fmt.Errorf("%s 授权已失效，请前往「设置 → 连接」重新连接", connectorKey)
+		var tokErr *oauthTokenError
+		if errors.As(refreshErr, &tokErr) && tokErr.Permanent {
+			if usingDCR && (tokErr.OAuthError == "invalid_client" || tokErr.OAuthError == "unauthorized_client") {
+				_, _ = s.store.UpdateOAuthConnectorAppDCR(ctx, app.ID, store.OAuthConnectorAppDCR{})
+			}
+			s.markConnectionNeedsReauth(ctx, userID, appID, "登录已过期，请重新授权")
+			return "", errors.New("授权已失效，请前往「设置 → 连接」重新连接")
+		}
+		// Transient failure (5xx / 429 / network timeout): do NOT downgrade status to needs_reauth.
+		return "", fmt.Errorf("刷新授权暂不可用，请稍后重试: %s", formatOutboundError(refreshErr))
 	}
 
 	newAccessEnc, err := config.EncryptSecret(s.secretKey, refreshed.AccessToken)
@@ -1116,13 +1650,16 @@ func (s *Service) getValidAccessToken(ctx context.Context, userID string, connec
 		if lockErr := tx.AcquireUserAuthLock(ctx, userID); lockErr != nil {
 			return lockErr
 		}
-		cur, getErr := tx.GetUserOAuthConnection(ctx, userID, connectorKey)
+		cur, getErr := tx.GetUserOAuthConnection(ctx, userID, appID)
 		if getErr != nil {
 			return getErr
 		}
 		cur.AccessTokenEnc = newAccessEnc
 		if refreshed.RefreshToken != "" {
 			cur.RefreshTokenEnc = newRefreshEnc
+		}
+		if refreshed.TokenType != "" {
+			cur.TokenType = refreshed.TokenType
 		}
 		cur.TokenExpiresAt = newExpiresAt
 		cur.Status = protocol.OAuthStatusConnected
@@ -1137,127 +1674,109 @@ func (s *Service) getValidAccessToken(ctx context.Context, userID string, connec
 	return refreshed.AccessToken, nil
 }
 
-func (s *Service) refreshOAuthToken(ctx context.Context, provider protocol.OAuthProvider, clientID, clientSecret, refreshToken string) (oauthTokenResponse, error) {
-	var (
-		req *http.Request
-		err error
-	)
-	switch provider {
-	case protocol.OAuthProviderGoogle:
-		form := url.Values{}
-		form.Set("grant_type", "refresh_token")
-		form.Set("refresh_token", refreshToken)
-		form.Set("client_id", clientID)
-		form.Set("client_secret", clientSecret)
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, s.endpoints.GoogleTokenURL, strings.NewReader(form.Encode()))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			req.Header.Set("Accept", "application/json")
+func (s *Service) newMCPClientForOAuthApp(app store.OAuthConnectorApp, accessToken string) (*mcpclient.Client, error) {
+	opts := s.appSSRFOptions(app.AllowPrivateIP)
+	var httpClient *http.Client
+	if s.mcpSafetyOverride != nil && s.mcpSafetyOverride.HTTPClient != nil {
+		httpClient = s.mcpSafetyOverride.HTTPClient
+	} else if s.oauthHTTP != nil {
+		httpClient = s.oauthHTTP
+	} else if s.mcpSafetyOverride == nil {
+		if app.AllowPrivateIP {
+			httpClient = s.safeClientPrivate
+		} else {
+			httpClient = s.safeClientPublic
 		}
-	case protocol.OAuthProviderGitHub:
-		form := url.Values{}
-		form.Set("grant_type", "refresh_token")
-		form.Set("refresh_token", refreshToken)
-		form.Set("client_id", clientID)
-		form.Set("client_secret", clientSecret)
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, s.endpoints.GitHubTokenURL, strings.NewReader(form.Encode()))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			req.Header.Set("Accept", "application/json")
-		}
-	case protocol.OAuthProviderNotion:
-		body, _ := json.Marshal(map[string]string{
-			"grant_type":    "refresh_token",
-			"refresh_token": refreshToken,
-		})
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, s.endpoints.NotionTokenURL, strings.NewReader(string(body)))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Accept", "application/json")
-			req.SetBasicAuth(clientID, clientSecret)
-		}
-	default:
-		return oauthTokenResponse{}, fmt.Errorf("unsupported provider %q", provider)
 	}
-	if err != nil {
-		return oauthTokenResponse{}, err
-	}
-
-	resp, err := s.oauthHTTP.Do(req)
-	if err != nil {
-		return oauthTokenResponse{}, err
-	}
-	defer resp.Body.Close()
-
-	raw, err := ssrfguard.ReadLimitedBody(resp.Body, ssrfguard.DefaultMaxResponseBytes)
-	if err != nil {
-		return oauthTokenResponse{}, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return oauthTokenResponse{}, fmt.Errorf("refresh failed with status %d", resp.StatusCode)
-	}
-	var parsed struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int64  `json:"expires_in"`
-		Error        string `json:"error"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return oauthTokenResponse{}, err
-	}
-	if parsed.Error != "" || strings.TrimSpace(parsed.AccessToken) == "" {
-		return oauthTokenResponse{}, fmt.Errorf("refresh returned error %q", parsed.Error)
-	}
-	return oauthTokenResponse{
-		AccessToken:  strings.TrimSpace(parsed.AccessToken),
-		RefreshToken: strings.TrimSpace(parsed.RefreshToken),
-		ExpiresIn:    parsed.ExpiresIn,
-	}, nil
+	return mcpclient.New(mcpclient.Config{
+		EndpointURL: app.MCPEndpointURL,
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		Auth: mcpclient.AuthConfig{
+			Type:   protocol.MCPAuthOAuth,
+			Secret: accessToken,
+		},
+		SSRFOptions: opts,
+		HTTPClient:  httpClient,
+	})
 }
 
-func (s *Service) markConnectionNeedsReauth(ctx context.Context, userID string, connectorKey protocol.OAuthConnectorKey, reason string) {
-	_, _ = s.store.UpdateUserOAuthConnectionStatus(ctx, userID, connectorKey, protocol.OAuthStatusNeedsReauth, reason)
-	s.publishConnectionEvent(ctx, userID, connectorKey.SourceKey(), protocol.SyncOpUpsert, "needs_reauth", string(protocol.OAuthStatusNeedsReauth))
-}
-
-func (s *Service) userConnectorMutex(userID string, connectorKey protocol.OAuthConnectorKey) *sync.Mutex {
-	k := userID + ":" + string(connectorKey)
-	if existing, ok := s.refreshLocks.Load(k); ok {
-		return existing.(*sync.Mutex)
+func (s *Service) callUserOAuthMCPTool(ctx context.Context, userID string, app store.OAuthConnectorApp, rawToolName string, rawArgs json.RawMessage) (string, string, bool, error) {
+	accessToken, err := s.getValidAccessToken(ctx, userID, app.ID, "")
+	if err != nil {
+		return err.Error(), "", true, err
 	}
-	created := &sync.Mutex{}
-	actual, _ := s.refreshLocks.LoadOrStore(k, created)
-	return actual.(*sync.Mutex)
+	client, err := s.newMCPClientForOAuthApp(app, accessToken)
+	if err != nil {
+		msg := formatOutboundError(err)
+		return msg, "", true, errors.New(msg)
+	}
+	text, isErr, callErr := client.CallTool(ctx, rawToolName, rawArgs)
+	if callErr != nil {
+		var authErr *mcpclient.AuthRequiredError
+		if errors.As(callErr, &authErr) {
+			refreshed, rErr := s.getValidAccessToken(ctx, userID, app.ID, accessToken)
+			if rErr != nil {
+				return rErr.Error(), "", true, rErr
+			}
+			retryClient, cErr := s.newMCPClientForOAuthApp(app, refreshed)
+			if cErr != nil {
+				msg := formatOutboundError(cErr)
+				return msg, "", true, errors.New(msg)
+			}
+			text, isErr, callErr = retryClient.CallTool(ctx, rawToolName, rawArgs)
+			if callErr != nil {
+				var retryAuthErr *mcpclient.AuthRequiredError
+				if errors.As(callErr, &retryAuthErr) {
+					s.markConnectionNeedsReauth(ctx, userID, app.ID, "登录已过期，请重新授权")
+					errMsg := "授权已失效，请前往「设置 → 连接」重新连接"
+					return errMsg, "", true, errors.New(errMsg)
+				}
+			}
+		}
+	}
+	if callErr != nil {
+		msg := formatOutboundError(callErr)
+		return msg, "", true, errors.New(msg)
+	}
+	summary := truncateRunes(strings.TrimSpace(text), 140)
+	if summary == "" {
+		if isErr {
+			summary = fmt.Sprintf("%s 返回错误", app.Name)
+		} else {
+			summary = fmt.Sprintf("已在 %s 完成操作", app.Name)
+		}
+	}
+	return text, summary, isErr, nil
 }
 
 // --- Remote MCP Management (Admin Global & User Personal) ---
 
-func (s *Service) mcpSSRFOptions(scope protocol.MCPScope) ssrfguard.Options {
+func (s *Service) mcpSSRFOptions(scope protocol.MCPScope, allowPrivateIP bool) ssrfguard.Options {
 	opts := ssrfguard.Options{
-		AllowPrivate:      false,
-		AllowInsecureHTTP: s.allowInsecureMCPInDev,
-		DisableProxy:      scope == protocol.MCPScopeUser,
-		Timeout:           mcpclient.DefaultCallTimeout,
-	}
-	if scope == protocol.MCPScopeGlobal && s.allowPrivateSharedMCP {
-		opts.AllowPrivate = true
+		AllowPrivate:        allowPrivateIP,
+		AllowHTTPForPrivate: allowPrivateIP,
+		AllowInsecureHTTP:   false,
+		DisableProxy:        scope == protocol.MCPScopeUser || allowPrivateIP,
+		Timeout:             mcpclient.DefaultCallTimeout,
 	}
 	if s.mcpSafetyOverride != nil {
+		if s.mcpSafetyOverride.Resolver != nil {
+			opts.Resolver = s.mcpSafetyOverride.Resolver
+		}
 		if s.mcpSafetyOverride.AllowInsecureHTTP {
 			opts.AllowInsecureHTTP = true
 		}
 		if s.mcpSafetyOverride.AllowPrivateForTests {
 			if scope == protocol.MCPScopeGlobal || !s.mcpSafetyOverride.ForceBlockPrivatePersonal {
 				opts.AllowPrivate = true
+				opts.AllowHTTPForPrivate = true
+				opts.DisableProxy = true
 			}
 		}
 	}
-	// Hard invariant: personal MCP NEVER inherits FAIRY_ALLOW_PRIVATE_SHARED_MCP and NEVER routes through HTTP_PROXY.
+	// Personal MCP never routes through HTTP_PROXY.
 	if scope == protocol.MCPScopeUser {
 		opts.DisableProxy = true
-		if s.mcpSafetyOverride == nil || !s.mcpSafetyOverride.AllowPrivateForTests || s.mcpSafetyOverride.ForceBlockPrivatePersonal {
-			opts.AllowPrivate = false
-		}
 	}
 	return opts
 }
@@ -1267,7 +1786,7 @@ func (s *Service) newMCPClientForServer(srv store.MCPServer) (*mcpclient.Client,
 	if err != nil {
 		return nil, err
 	}
-	opts := s.mcpSSRFOptions(srv.Scope)
+	opts := s.mcpSSRFOptions(srv.Scope, srv.AllowPrivateIP)
 	var overrideHTTP *http.Client
 	if s.mcpSafetyOverride != nil && s.mcpSafetyOverride.HTTPClient != nil {
 		if srv.Scope == protocol.MCPScopeGlobal || !s.mcpSafetyOverride.ForceBlockPrivatePersonal {
@@ -1548,16 +2067,13 @@ func sameURLOrigin(a, b string) bool {
 }
 
 func (s *Service) buildEphemeralTestMCPServer(ctx context.Context, scope protocol.MCPScope, userID string, req protocol.TestMCPServerRequest) (store.MCPServer, error) {
+	transport, err := normalizeMCPTransport(req.Transport)
+	if err != nil {
+		return store.MCPServer{}, err
+	}
 	endpointURL := strings.TrimSpace(req.EndpointURL)
-	if _, err := ssrfguard.ValidateURL(endpointURL, s.mcpSSRFOptions(scope)); err != nil {
-		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid or forbidden endpoint_url: "+err.Error())
-	}
-	transport := req.Transport
-	if transport == "" {
-		transport = protocol.MCPTransportStreamableHTTP
-	}
-	if !transport.IsValid() {
-		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported mcp transport")
+	if _, err := ssrfguard.ValidateURL(endpointURL, s.mcpSSRFOptions(scope, req.AllowPrivateIP)); err != nil {
+		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
 	}
 	authType := req.AuthType
 	if authType == "" {
@@ -1583,8 +2099,6 @@ func (s *Service) buildEphemeralTestMCPServer(ctx context.Context, scope protoco
 			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, err.Error())
 		}
 		secretEnc = enc
-		// In edit-mode stateless testing without a new secret, reuse the existing encrypted secret
-		// ONLY when the server is owned/scoped properly, AuthType matches, and EndpointURL is strictly same-origin.
 		if secretEnc == "" && strings.TrimSpace(req.ServerID) != "" {
 			var existing store.MCPServer
 			var loadErr error
@@ -1630,6 +2144,7 @@ func (s *Service) buildEphemeralTestMCPServer(ctx context.Context, scope protoco
 		Name:           strings.TrimSpace(req.Name),
 		EndpointURL:    endpointURL,
 		Transport:      transport,
+		AllowPrivateIP: req.AllowPrivateIP,
 		AuthType:       authType,
 		AuthHeaderName: authHeaderName,
 		AuthSecretEnc:  secretEnc,
@@ -1657,16 +2172,13 @@ func (s *Service) buildNewMCPServer(scope protocol.MCPScope, ownerUserID *string
 	if name == "" {
 		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "name is required")
 	}
+	transport, err := normalizeMCPTransport(req.Transport)
+	if err != nil {
+		return store.MCPServer{}, err
+	}
 	endpointURL := strings.TrimSpace(req.EndpointURL)
-	if _, err := ssrfguard.ValidateURL(endpointURL, s.mcpSSRFOptions(scope)); err != nil {
-		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid or forbidden endpoint_url: "+err.Error())
-	}
-	transport := req.Transport
-	if transport == "" {
-		transport = protocol.MCPTransportStreamableHTTP
-	}
-	if !transport.IsValid() {
-		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported mcp transport")
+	if _, err := ssrfguard.ValidateURL(endpointURL, s.mcpSSRFOptions(scope, req.AllowPrivateIP)); err != nil {
+		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
 	}
 	authType := req.AuthType
 	if authType == "" {
@@ -1705,6 +2217,7 @@ func (s *Service) buildNewMCPServer(scope protocol.MCPScope, ownerUserID *string
 		Description:     strings.TrimSpace(req.Description),
 		EndpointURL:     endpointURL,
 		Transport:       transport,
+		AllowPrivateIP:  req.AllowPrivateIP,
 		AuthType:        authType,
 		AuthHeaderName:  authHeaderName,
 		AuthSecretEnc:   secretEnc,
@@ -1728,18 +2241,23 @@ func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.Up
 	if req.Description != nil {
 		out.Description = strings.TrimSpace(*req.Description)
 	}
+	if req.AllowPrivateIP != nil {
+		out.AllowPrivateIP = *req.AllowPrivateIP
+	}
 	if req.EndpointURL != nil {
-		ep := strings.TrimSpace(*req.EndpointURL)
-		if _, err := ssrfguard.ValidateURL(ep, s.mcpSSRFOptions(existing.Scope)); err != nil {
-			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid or forbidden endpoint_url: "+err.Error())
+		out.EndpointURL = strings.TrimSpace(*req.EndpointURL)
+	}
+	if req.EndpointURL != nil || req.AllowPrivateIP != nil {
+		if _, err := ssrfguard.ValidateURL(out.EndpointURL, s.mcpSSRFOptions(existing.Scope, out.AllowPrivateIP)); err != nil {
+			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
 		}
-		out.EndpointURL = ep
 	}
 	if req.Transport != nil {
-		if !req.Transport.IsValid() {
-			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported mcp transport")
+		tr, err := normalizeMCPTransport(*req.Transport)
+		if err != nil {
+			return store.MCPServer{}, err
 		}
-		out.Transport = *req.Transport
+		out.Transport = tr
 	}
 	if req.AuthType != nil {
 		if !req.AuthType.IsValid() {
@@ -1763,6 +2281,8 @@ func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.Up
 		out.AuthSecretEnc = ""
 	} else {
 		authTypeChanged := req.AuthType != nil && *req.AuthType != existing.AuthType
+		endpointOriginChanged := req.EndpointURL != nil && existing.EndpointURL != "" && !sameURLOrigin(existing.EndpointURL, out.EndpointURL)
+		newSecretSupplied := false
 		if req.AuthSecret != nil || req.CustomHeaders != nil {
 			var secretVal string
 			if req.AuthSecret != nil {
@@ -1774,11 +2294,15 @@ func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.Up
 			}
 			if enc != "" {
 				out.AuthSecretEnc = enc
+				newSecretSupplied = true
 			} else if authTypeChanged {
 				out.AuthSecretEnc = ""
 			}
 		} else if authTypeChanged {
 			out.AuthSecretEnc = ""
+		}
+		if endpointOriginChanged && !newSecretSupplied && existing.AuthSecretEnc != "" && out.AuthSecretEnc == existing.AuthSecretEnc {
+			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "修改服务地址后请重新输入认证凭据，禁止将已保存凭据发送至跨源地址")
 		}
 	}
 	if req.ForceReadOnly != nil && existing.Scope == protocol.MCPScopeGlobal {
@@ -1862,14 +2386,13 @@ func countMCPToolClassification(srv store.MCPServer, tools []protocol.MCPToolMet
 func (s *Service) runMCPStatelessTest(ctx context.Context, srv store.MCPServer) (protocol.TestMCPServerResponse, error) {
 	client, err := s.newMCPClientForServer(srv)
 	if err != nil {
-		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, sanitizeBoundedError(err.Error(), maxStoredErrorRunes))
+		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
 	}
 	tools, discErr := client.DiscoverTools(ctx)
 	if discErr != nil {
-		msg := sanitizeBoundedError(discErr.Error(), maxStoredErrorRunes)
 		return protocol.TestMCPServerResponse{
 			OK:      false,
-			Message: msg,
+			Message: formatOutboundError(discErr),
 		}, nil
 	}
 	roCount, writeCount := countMCPToolClassification(srv, tools)
@@ -1885,12 +2408,12 @@ func (s *Service) runMCPStatelessTest(ctx context.Context, srv store.MCPServer) 
 func (s *Service) runMCPTestAndPersist(ctx context.Context, srv store.MCPServer, includeSecretMask bool) (protocol.TestMCPServerResponse, error) {
 	client, err := s.newMCPClientForServer(srv)
 	if err != nil {
-		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, sanitizeBoundedError(err.Error(), maxStoredErrorRunes))
+		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
 	}
 	tools, discErr := client.DiscoverTools(ctx)
 	now := s.now()
 	if discErr != nil {
-		boundedErr := sanitizeBoundedError(discErr.Error(), maxStoredErrorRunes)
+		boundedErr := formatOutboundError(discErr)
 		srv.LastError = boundedErr
 		srv.UpdatedAt = now
 		saved, _ := s.store.UpdateMCPServer(ctx, srv)
@@ -1929,6 +2452,7 @@ func (s *Service) toMCPServerDTO(srv store.MCPServer, includeSecretMask bool) pr
 		Description:    srv.Description,
 		EndpointURL:    srv.EndpointURL,
 		Transport:      srv.Transport,
+		AllowPrivateIP: srv.AllowPrivateIP,
 		AuthType:       srv.AuthType,
 		AuthHeaderName: srv.AuthHeaderName,
 		HasAuthSecret:  srv.AuthSecretEnc != "",
@@ -1979,28 +2503,34 @@ func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (
 
 	items := make([]protocol.BotConnectorItemDTO, 0)
 
-	// 1. Connected curated OAuth connectors (only when admin OAuth app is enabled; google_calendar & google_gmail strictly separate).
-	enabledProviders := s.enabledOAuthProviders(ctx)
+	// 1. Connected dynamic OAuth connector apps (only enabled apps).
+	apps, err := s.store.ListOAuthConnectorApps(ctx, true)
+	if err != nil {
+		return protocol.BotConnectorsResponse{}, err
+	}
 	conns, err := s.store.ListUserOAuthConnections(ctx, userID)
 	if err != nil {
 		return protocol.BotConnectorsResponse{}, err
 	}
-	connByKey := make(map[protocol.OAuthConnectorKey]store.UserOAuthConnection, len(conns))
+	connByApp := make(map[string]store.UserOAuthConnection, len(conns))
 	for _, c := range conns {
-		if c.Status == protocol.OAuthStatusConnected && enabledProviders[c.Provider] {
-			connByKey[c.ConnectorKey] = c
+		if c.Status == protocol.OAuthStatusConnected {
+			connByApp[c.AppID] = c
 		}
 	}
-	for _, meta := range userConnectorOrder {
-		if c, ok := connByKey[meta.Key]; ok {
-			sk := meta.Key.SourceKey()
+	for _, app := range apps {
+		if c, ok := connByApp[app.ID]; ok {
+			sk := protocol.OAuthAppSourceKey(app.ID)
 			items = append(items, protocol.BotConnectorItemDTO{
-				SourceKey:    sk,
-				Kind:         protocol.BotConnectorKindOAuth,
-				DisplayName:  meta.DisplayName,
-				Description:  meta.Description,
-				AccountLabel: c.AccountLabel,
-				IsEnabled:    isEnabledForBot(sk),
+				SourceKey:      sk,
+				Kind:           protocol.BotConnectorKindOAuth,
+				DisplayName:    app.Name,
+				Description:    app.Description,
+				Icon:           protocol.NormalizeBotAvatarIcon(app.Icon),
+				Color:          protocol.NormalizeBotAvatarColor(app.Color),
+				AccountLabel:   c.AccountLabel,
+				AllowPrivateIP: app.AllowPrivateIP,
+				IsEnabled:      isEnabledForBot(sk),
 			})
 		}
 	}
@@ -2033,11 +2563,12 @@ func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (
 		}
 		sk := protocol.MCPSourceKey(srv.ID)
 		items = append(items, protocol.BotConnectorItemDTO{
-			SourceKey:   sk,
-			Kind:        protocol.BotConnectorKindMCPGlobal,
-			DisplayName: srv.Name,
-			Description: srv.Description,
-			IsEnabled:   isEnabledForBot(sk),
+			SourceKey:      sk,
+			Kind:           protocol.BotConnectorKindMCPGlobal,
+			DisplayName:    srv.Name,
+			Description:    srv.Description,
+			AllowPrivateIP: srv.AllowPrivateIP,
+			IsEnabled:      isEnabledForBot(sk),
 		})
 	}
 
@@ -2060,11 +2591,12 @@ func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (
 			}
 			sk := protocol.MCPSourceKey(srv.ID)
 			items = append(items, protocol.BotConnectorItemDTO{
-				SourceKey:   sk,
-				Kind:        protocol.BotConnectorKindMCPUser,
-				DisplayName: srv.Name,
-				Description: srv.Description,
-				IsEnabled:   isEnabledForBot(sk),
+				SourceKey:      sk,
+				Kind:           protocol.BotConnectorKindMCPUser,
+				DisplayName:    srv.Name,
+				Description:    srv.Description,
+				AllowPrivateIP: srv.AllowPrivateIP,
+				IsEnabled:      isEnabledForBot(sk),
 			})
 		}
 	}
@@ -2087,9 +2619,19 @@ func (s *Service) SetBotConnectorEnabled(ctx context.Context, userID, botID, sou
 		return protocol.BotConnectorsResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid connector source_key")
 	}
 	if strings.HasPrefix(sourceKey, "oauth:") {
-		ck := protocol.OAuthConnectorKey(strings.TrimPrefix(sourceKey, "oauth:"))
-		if !ck.IsStoredConnector() {
-			return protocol.BotConnectorsResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported oauth source_key")
+		appID := strings.TrimSpace(strings.TrimPrefix(sourceKey, "oauth:"))
+		if appID == "" {
+			return protocol.BotConnectorsResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid oauth source_key")
+		}
+		app, aErr := s.store.GetOAuthConnectorAppByID(ctx, appID)
+		if aErr != nil {
+			if errors.Is(aErr, store.ErrNotFound) {
+				return protocol.BotConnectorsResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "连接器应用不存在")
+			}
+			return protocol.BotConnectorsResponse{}, aErr
+		}
+		if !app.IsEnabled {
+			return protocol.BotConnectorsResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "连接器应用未启用")
 		}
 	} else if strings.HasPrefix(sourceKey, "mcp:") {
 		serverID := strings.TrimSpace(strings.TrimPrefix(sourceKey, "mcp:"))
@@ -2145,7 +2687,7 @@ func (s *Service) publishConnectionEvent(ctx context.Context, userID, sourceKey 
 		Status:    status,
 	}
 	if strings.HasPrefix(sourceKey, "oauth:") {
-		data.ConnectorKey = strings.TrimPrefix(sourceKey, "oauth:")
+		data.AppID = strings.TrimPrefix(sourceKey, "oauth:")
 		if data.Kind == "" || data.Kind == "disconnected" || data.Kind == "needs_reauth" {
 			data.Kind = "oauth"
 		}

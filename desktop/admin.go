@@ -85,7 +85,7 @@ func renderAdminViewBody(sh *ShellUI) {
 					})
 					renderNavSidebarItem(sh, "连接", active == AdminTabConnections, 0, func() {
 						sh.AdminTab.Set(AdminTabConnections)
-						go func() { _ = sh.App.LoadAdminConnections(context.Background()) }()
+						go func() { _ = sh.App.LoadAdminConnections(sh.App.SessionContext()) }()
 					})
 					renderNavSidebarItem(sh, "用户", active == AdminTabUsers, pending, func() {
 						sh.AdminTab.Set(AdminTabUsers)
@@ -1827,7 +1827,8 @@ func renderAdminUsersTab(sh *ShellUI) {
 	}
 
 	refreshUsers := func() {
-		go func() { _ = sh.App.LoadAdminAll(context.Background()) }()
+		sessCtx := sh.App.SessionContext()
+		go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {

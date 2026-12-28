@@ -482,7 +482,8 @@ type AppState struct {
 	AdminSettings          *ui.Signal[*protocol.SystemSettingsDTO]
 	AdminMemorySleep       *ui.Signal[*SystemSettingsV25Meta]
 	AdminUsage             *ui.Signal[*protocol.AdminUsageResponse]
-	AdminOAuthApps         *ui.Signal[[]protocol.AdminOAuthAppDTO]
+	AdminOAuthApps         *ui.Signal[[]protocol.AdminOAuthConnectorAppDTO]
+	AdminOAuthCallbackURL  *ui.Signal[string]
 	AdminMCPServers        *ui.Signal[[]protocol.MCPServerDTO]
 	AdminPersonalMCPPolicy *ui.Signal[*protocol.PersonalMCPPolicyDTO]
 }
@@ -635,7 +636,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		AdminSettings:          ui.NewSignal[*protocol.SystemSettingsDTO](nil),
 		AdminMemorySleep:       ui.NewSignal[*SystemSettingsV25Meta](nil),
 		AdminUsage:             ui.NewSignal[*protocol.AdminUsageResponse](nil),
-		AdminOAuthApps:         ui.NewSignalFunc([]protocol.AdminOAuthAppDTO(nil), nil),
+		AdminOAuthApps:         ui.NewSignalFunc([]protocol.AdminOAuthConnectorAppDTO(nil), nil),
+		AdminOAuthCallbackURL:  ui.NewSignal(""),
 		AdminMCPServers:        ui.NewSignalFunc([]protocol.MCPServerDTO(nil), nil),
 		AdminPersonalMCPPolicy: ui.NewSignal[*protocol.PersonalMCPPolicyDTO](nil),
 	}
@@ -2146,6 +2148,7 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 			s.BotScheduledSends.Set(map[string]ScheduledSendDTO{})
 			s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
 			s.AdminOAuthApps.Set(nil)
+			s.AdminOAuthCallbackURL.Set("")
 			s.AdminMCPServers.Set(nil)
 			s.AdminPersonalMCPPolicy.Set(nil)
 			s.AdminWebSearchConfig.Set(nil)
@@ -2467,6 +2470,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.AdminMemorySleep.Set(nil)
 		s.AdminUsage.Set(nil)
 		s.AdminOAuthApps.Set(nil)
+		s.AdminOAuthCallbackURL.Set("")
 		s.AdminMCPServers.Set(nil)
 		s.AdminPersonalMCPPolicy.Set(nil)
 	})
@@ -5805,29 +5809,37 @@ func (s *AppState) ActivateAdminModel(ctx context.Context, modelID string) (prot
 }
 
 func (s *AppState) LoadAdminAll(ctx context.Context) error {
+	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()
-	users, err := s.Client.AdminListUsers(ctx, "")
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	users, err := s.Client.AdminListUsers(reqCtx, "")
 	if err != nil {
 		return err
 	}
-	models, err := s.Client.AdminListModels(ctx)
+	models, err := s.Client.AdminListModels(reqCtx)
 	if err != nil {
 		return err
 	}
-	settings, sleepMeta, err := s.Client.AdminGetSettingsV25(ctx)
+	settings, sleepMeta, err := s.Client.AdminGetSettingsV25(reqCtx)
 	if err != nil {
 		return err
 	}
-	usageResp, err := s.Client.AdminGetUsage(ctx, nil, nil)
+	usageResp, err := s.Client.AdminGetUsage(reqCtx, nil, nil)
 	if err != nil {
 		return err
 	}
-	embCfg, embErr := s.Client.AdminGetEmbeddingConfig(ctx)
-	wsCfg, wsErr := s.Client.AdminGetWebSearchConfig(ctx)
-	oauthApps, oauthErr := s.Client.AdminListOAuthApps(ctx)
-	mcpServers, mcpErr := s.Client.AdminListMCPServers(ctx)
-	mcpPolicy, policyErr := s.Client.AdminGetPersonalMCPPolicy(ctx)
-	if !s.isConnGenCurrent(uid, connGen) {
+	embCfg, embErr := s.Client.AdminGetEmbeddingConfig(reqCtx)
+	wsCfg, wsErr := s.Client.AdminGetWebSearchConfig(reqCtx)
+	oauthApps, oauthErr := s.Client.AdminListOAuthApps(reqCtx)
+	mcpServers, mcpErr := s.Client.AdminListMCPServers(reqCtx)
+	mcpPolicy, policyErr := s.Client.AdminGetPersonalMCPPolicy(reqCtx)
+	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
 		return nil
 	}
 	var publicModels []protocol.ModelDTO
@@ -5840,7 +5852,7 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		s.SyncActiveModelVisionFromModels(publicModels)
 	}
 	s.dispatch(func() {
-		if !s.isConnGenCurrent(uid, connGen) {
+		if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
 			return
 		}
 		s.AdminUsers.Set(users)
@@ -5863,7 +5875,12 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 			s.AdminWebSearchConfig.Set(&wc)
 		}
 		if oauthErr == nil {
-			s.AdminOAuthApps.Set(append([]protocol.AdminOAuthAppDTO(nil), oauthApps...))
+			cbURL := strings.TrimSpace(oauthApps.CallbackURL)
+			if cbURL == "" && s.Client != nil {
+				cbURL = DefaultOAuthCallbackURL(s.Client.BaseURL())
+			}
+			s.AdminOAuthCallbackURL.Set(cbURL)
+			s.AdminOAuthApps.Set(append([]protocol.AdminOAuthConnectorAppDTO(nil), oauthApps.Apps...))
 		}
 		if mcpErr == nil {
 			s.AdminMCPServers.Set(append([]protocol.MCPServerDTO(nil), mcpServers...))

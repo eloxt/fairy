@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -116,27 +117,56 @@ func TestValidateURL_SchemeUserinfoHostPorts(t *testing.T) {
 }
 
 func TestSafeHTTPClient_BlocksDNSRebindingAtDialTime(t *testing.T) {
-	var calls atomic.Int32
-	// First resolution (pre-flight) returns public IP; second resolution (at TCP dial time) rebinds to 127.0.0.1!
-	rebindResolver := func(_ context.Context, _, host string) ([]netip.Addr, error) {
-		n := calls.Add(1)
+	// Case 1: Single-resolution DNS Pinning — DialContext resolves ONCE and never performs a second lookup
+	// that could rebind to another IP.
+	var pinCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	srvURL, _ := url.Parse(srv.URL)
+
+	pinResolver := func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		n := pinCalls.Add(1)
 		if n == 1 {
-			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
 		}
-		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		// If a second resolution ever happened, this would fail or rebind.
+		return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+	}
+	pinClient := NewSafeHTTPClient(Options{
+		AllowPrivate:        true,
+		AllowHTTPForPrivate: true,
+		DisableProxy:        true,
+		Resolver:            pinResolver,
+	})
+	reqPin, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://rebind-once.internal:"+srvURL.Port()+"/mcp", nil)
+	respPin, err := pinClient.Do(reqPin)
+	if err != nil {
+		t.Fatalf("expected single-resolution pinned dial to succeed, got err=%v", err)
+	}
+	respPin.Body.Close()
+	if pinCalls.Load() != 1 {
+		t.Fatalf("expected single-resolution DNS pinning (calls == 1), got calls=%d", pinCalls.Load())
 	}
 
+	// Case 2: Public-only client resolving to loopback at dial time is blocked with ErrSSRFBlocked.
+	var blockCalls atomic.Int32
+	rebindResolver := func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		blockCalls.Add(1)
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
 	client := NewSafeHTTPClient(Options{
 		Resolver:  rebindResolver,
 		ProxyFunc: func(*http.Request) (*url.URL, error) { return nil, nil },
 	})
 	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://rebind.example.com/mcp", nil)
-	_, err := client.Do(req)
+	_, err = client.Do(req)
 	if err == nil || !errors.Is(err, ErrSSRFBlocked) {
-		t.Fatalf("expected ErrSSRFBlocked on DNS rebinding, got err=%v", err)
+		t.Fatalf("expected ErrSSRFBlocked on private dial target, got err=%v", err)
 	}
-	if calls.Load() < 2 {
-		t.Fatalf("expected resolver to be called at both pre-flight and dial time, calls=%d", calls.Load())
+	if blockCalls.Load() != 1 {
+		t.Fatalf("expected single lookup in DialContext, calls=%d", blockCalls.Load())
 	}
 }
 
@@ -453,3 +483,233 @@ func TestP2_2_AllowPrivateStillBlocksCloudMetadataIMDS(t *testing.T) {
 		t.Fatalf("proxy MUST NEVER be contacted for cloud metadata targets even with AllowPrivate=true, hits=%d", proxyHits.Load())
 	}
 }
+
+func TestV26_SSRF_22PortsPermanentBlacklistAndHTTPPrivateGate(t *testing.T) {
+	ctx := context.Background()
+	privOpts := Options{
+		AllowPrivate:        true,
+		AllowHTTPForPrivate: true,
+		AllowInsecureHTTP:   false,
+		DisableProxy:        true,
+	}
+
+	// 1. All 22 high-risk infrastructure ports (including 2379 etcd) MUST be permanently blocked
+	//    even when AllowPrivate=true and targeting 127.0.0.1.
+	all22Ports := []int{
+		22, 23, 25, 53, 110, 135, 139, 143, 445,
+		1433, 1521, 2375, 2376, 2379, 3306, 3389, 5432, 6379,
+		9200, 9300, 11211, 27017,
+	}
+	if len(all22Ports) != 22 || len(sensitiveBlockedPorts) != 22 {
+		t.Fatalf("expected exactly 22 blocked infrastructure ports, map has %d", len(sensitiveBlockedPorts))
+	}
+	for _, port := range all22Ports {
+		rawURL := "http://127.0.0.1:" + strconv.Itoa(port) + "/mcp"
+		_, err := ValidateURL(rawURL, privOpts)
+		if !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("expected port %d permanently blocked even with AllowPrivate=true, got err=%v", port, err)
+		}
+		userMsg := UserMessage(err)
+		if userMsg != MsgBlockedSecurity {
+			t.Fatalf("unexpected user message for blocked port %d: %q", port, userMsg)
+		}
+		for _, forbidden := range []string{"SSRF", "RFC1918", "169.254", strconv.Itoa(port)} {
+			if strings.Contains(userMsg, forbidden) {
+				t.Fatalf("user message leaked technical detail %q: %q", forbidden, userMsg)
+			}
+		}
+	}
+
+	// 2. Permanent IP blacklist (including Alibaba Cloud IMDS 100.100.100.200 and IPv4-mapped IPv6)
+	//    MUST be permanently blocked regardless of AllowPrivate=true.
+	alwaysBlockedIPs := []string{
+		"169.254.169.254",
+		"169.254.170.2",
+		"100.100.100.200",
+		"::ffff:169.254.169.254",
+		"::ffff:100.100.100.200",
+		"fe80::1",
+		"fe80::1%en0",
+		"fd00:ec2::254",
+		"0.0.0.0",
+		"0.1.2.3",
+		"::",
+		"224.0.0.1",
+		"ff02::1",
+		"240.0.0.1",
+		"255.255.255.255",
+	}
+	for _, rawIP := range alwaysBlockedIPs {
+		addr := netip.MustParseAddr(rawIP)
+		if !IsAlwaysBlockedIP(addr) {
+			t.Fatalf("expected IsAlwaysBlockedIP(%q) == true", rawIP)
+		}
+		if IsAllowedPrivateIP(addr) {
+			t.Fatalf("expected IsAllowedPrivateIP(%q) == false", rawIP)
+		}
+		opts := privOpts
+		opts.Resolver = func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{addr}, nil
+		}
+		if _, err := ResolveAndCheckHostForScheme(ctx, "sneaky.internal", "http", opts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("expected resolved %s blocked under AllowPrivate=true, got %v", rawIP, err)
+		}
+	}
+	// Literal Alibaba Cloud IMDS and IPv4-mapped IPv6 URLs must fail ValidateURL even with AllowPrivate=true.
+	for _, badURL := range []string{
+		"http://100.100.100.200/latest/meta-data/",
+		"https://100.100.100.200/latest/meta-data/",
+		"http://[::ffff:169.254.169.254]/latest/meta-data/",
+		"http://[::ffff:100.100.100.200]/latest/meta-data/",
+		"http://0.0.0.0:8080/mcp",
+		"http://[::]:8080/mcp",
+		"http://224.0.0.1:8080/mcp",
+		"http://255.255.255.255:8080/mcp",
+		"http://metadata.google.internal/computeMetadata/v1/",
+	} {
+		_, err := ValidateURL(badURL, privOpts)
+		if !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("expected ValidateURL(%q, AllowPrivate=true) blocked, got %v", badURL, err)
+		}
+		if msg := UserMessage(err); msg != MsgBlockedSecurity {
+			t.Fatalf("expected sanitized MsgBlockedSecurity for %q, got %q", badURL, msg)
+		}
+	}
+
+	// 3. Allowed private/local IPs (including CGNAT/Tailscale other than 100.100.100.200 and ULA other than fd00:ec2::254).
+	allowedPrivIPs := []string{
+		"127.0.0.1",
+		"::1",
+		"10.0.0.8",
+		"172.16.5.4",
+		"192.168.1.50",
+		"fd12:3456::1",
+		"100.64.0.1",
+		"100.100.100.201",
+	}
+	for _, rawIP := range allowedPrivIPs {
+		addr := netip.MustParseAddr(rawIP)
+		if !IsAllowedPrivateIP(addr) {
+			t.Fatalf("expected IsAllowedPrivateIP(%q) == true", rawIP)
+		}
+	}
+
+	// 4. Plaintext http:// gate under AllowPrivate=true + AllowHTTPForPrivate=true:
+	//    - Allowed for private IPs (127.0.0.1, 192.168.1.50)
+	//    - Rejected for public literal IP (http://8.8.8.8/mcp) with "公网地址请使用 https://"
+	//    - Rejected for mixed public+private DNS ([127.0.0.1, 93.184.216.34]) over http:// with "公网地址请使用 https://"
+	//    - Allowed for public DNS over https://
+	for _, okHTTP := range []string{"http://127.0.0.1:8080/mcp", "http://192.168.1.50:3000/mcp", "http://[::1]:8080/mcp"} {
+		if _, err := ValidateURL(okHTTP, privOpts); err != nil {
+			t.Fatalf("expected private http URL %q allowed with AllowPrivate+AllowHTTPForPrivate, got %v", okHTTP, err)
+		}
+	}
+	if _, err := ValidateURL("http://8.8.8.8/mcp", privOpts); !errors.Is(err, ErrSSRFBlocked) || UserMessage(err) != MsgPublicMustHTTPS {
+		t.Fatalf("expected http://8.8.8.8/mcp rejected with %q, got err=%v msg=%q", MsgPublicMustHTTPS, err, UserMessage(err))
+	}
+
+	mixedOpts := privOpts
+	mixedOpts.Resolver = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("127.0.0.1"),
+			netip.MustParseAddr("93.184.216.34"),
+		}, nil
+	}
+	mixedClient := NewSafeHTTPClient(mixedOpts)
+	reqMixedHTTP, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://dual-stack.example.com/mcp", nil)
+	if _, err := mixedClient.Do(reqMixedHTTP); !errors.Is(err, ErrSSRFBlocked) || UserMessage(err) != MsgPublicMustHTTPS {
+		t.Fatalf("expected mixed public+private http:// rejected with %q, got err=%v msg=%q", MsgPublicMustHTTPS, err, UserMessage(err))
+	}
+	// Over https://, ResolveAndCheckHostForScheme allows mixed public+private when AllowPrivate=true.
+	if ips, err := ResolveAndCheckHostForScheme(ctx, "dual-stack.example.com", "https", mixedOpts); err != nil || len(ips) != 2 {
+		t.Fatalf("expected mixed public+private https:// allowed with AllowPrivate=true, got ips=%v err=%v", ips, err)
+	}
+
+	// 5. AllowPrivate=false rejects http:// and private https:// with MsgPrivateNotAllowed.
+	strictOpts := Options{AllowPrivate: false, AllowHTTPForPrivate: false, DisableProxy: true}
+	for _, blockedStrict := range []string{"http://127.0.0.1:8080/mcp", "https://127.0.0.1:8443/mcp", "https://192.168.1.50/mcp", "http://example.com/mcp"} {
+		_, err := ValidateURL(blockedStrict, strictOpts)
+		if !errors.Is(err, ErrSSRFBlocked) || UserMessage(err) != MsgPrivateNotAllowed {
+			t.Fatalf("expected %q rejected with %q, got err=%v msg=%q", blockedStrict, MsgPrivateNotAllowed, err, UserMessage(err))
+		}
+	}
+}
+
+func TestR2_SSRFGuard_IPv6TransitionPortsAndMetadataGoog(t *testing.T) {
+	ctx := context.Background()
+	privOpts := Options{
+		AllowPrivate:        true,
+		AllowHTTPForPrivate: true,
+		DisableProxy:        true,
+	}
+
+	// [P1-1] IPv6 transition/translation prefixes MUST be permanently blocked even under AllowPrivate=true,
+	// while IPv6 loopback ::1 remains explicitly allowed.
+	transitionIPs := []string{
+		"64:ff9b::169.254.169.254",
+		"64:ff9b::100.100.100.200",
+		"64:ff9b:1::10.0.0.1",
+		"::169.254.169.254",
+		"::127.0.0.1",
+		"2002:a9fe:a9fe::1",
+		"2001:0:4136:e378::1",
+		"100::1",
+	}
+	for _, rawIP := range transitionIPs {
+		addr := netip.MustParseAddr(rawIP)
+		if !IsAlwaysBlockedIP(addr) {
+			t.Fatalf("P1-1: expected IsAlwaysBlockedIP(%q) == true", rawIP)
+		}
+		if IsAllowedPrivateIP(addr) {
+			t.Fatalf("P1-1: expected IsAllowedPrivateIP(%q) == false", rawIP)
+		}
+		if _, err := ValidateURL("http://["+rawIP+"]/mcp", privOpts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("P1-1: expected literal [%s] blocked under AllowPrivate=true, got %v", rawIP, err)
+		}
+		opts := privOpts
+		opts.Resolver = func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{addr}, nil
+		}
+		if _, err := ResolveAndCheckHostForScheme(ctx, "nat64.internal", "http", opts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("P1-1: expected DNS-resolved %s blocked under AllowPrivate=true, got %v", rawIP, err)
+		}
+	}
+	if IsAlwaysBlockedIP(netip.MustParseAddr("::1")) || !IsAllowedPrivateIP(netip.MustParseAddr("::1")) {
+		t.Fatalf("P1-1: ::1 must remain allowed when AllowPrivate=true")
+	}
+	if _, err := ValidateURL("http://[::1]:8080/mcp", privOpts); err != nil {
+		t.Fatalf("P1-1: expected http://[::1]:8080/mcp allowed, got %v", err)
+	}
+
+	// [P2-2] AllowPrivate=true permits only ports 80, 443, and 1024..65535 minus 22 sensitive ports;
+	// other privileged ports <1024 (e.g. 1, 79, 514) MUST be rejected.
+	for _, blockedPrivPort := range []int{1, 79, 514, 993} {
+		rawURL := "http://127.0.0.1:" + strconv.Itoa(blockedPrivPort) + "/mcp"
+		if _, err := ValidateURL(rawURL, privOpts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("P2-2: expected privileged port %d blocked under AllowPrivate=true, got %v", blockedPrivPort, err)
+		}
+	}
+	for _, okURL := range []string{
+		"http://127.0.0.1:80/mcp",
+		"https://127.0.0.1:443/mcp",
+		"http://127.0.0.1:1024/mcp",
+		"http://127.0.0.1:8080/mcp",
+	} {
+		if _, err := ValidateURL(okURL, privOpts); err != nil {
+			t.Fatalf("P2-2: expected %q allowed under AllowPrivate=true, got %v", okURL, err)
+		}
+	}
+
+	// [P2-3] GCP metadata alias metadata.goog and subdomains MUST be statically blocked even under AllowPrivate=true.
+	for _, metaURL := range []string{
+		"http://metadata.goog/computeMetadata/v1/",
+		"https://metadata.goog/computeMetadata/v1/",
+		"http://sub.metadata.goog/computeMetadata/v1/",
+		"https://sub.metadata.goog/computeMetadata/v1/",
+	} {
+		if _, err := ValidateURL(metaURL, privOpts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("P2-3: expected %q blocked under AllowPrivate=true, got %v", metaURL, err)
+		}
+	}
+}
+

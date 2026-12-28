@@ -146,12 +146,12 @@ type AccountRevokedEventData struct {
 }
 
 type ConnectionUpdatedEventData struct {
-	Kind         string `json:"kind"` // "oauth" | "mcp_global" | "mcp_user" | "bot_override" | "policy"
-	SourceKey    string `json:"source_key,omitempty"`
-	ConnectorKey string `json:"connector_key,omitempty"`
-	MCPServerID  string `json:"mcp_server_id,omitempty"`
-	BotID        string `json:"bot_id,omitempty"`
-	Status       string `json:"status,omitempty"`
+	Kind        string `json:"kind"` // "oauth" | "mcp_global" | "mcp_user" | "bot_override" | "policy"
+	SourceKey   string `json:"source_key,omitempty"`
+	AppID       string `json:"app_id,omitempty"`
+	MCPServerID string `json:"mcp_server_id,omitempty"`
+	BotID       string `json:"bot_id,omitempty"`
+	Status      string `json:"status,omitempty"`
 }
 
 type ApprovalUpdatedEventData struct {
