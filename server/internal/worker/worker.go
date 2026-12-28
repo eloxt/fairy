@@ -13,6 +13,7 @@ import (
 	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/memory"
+	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -31,20 +32,26 @@ const (
 
 // Worker executes asynchronous PostgreSQL SKIP LOCKED background jobs:
 // memory_extract, topic_compact, memory_embed, ttl_sweep, attachment_gc, approval_expire, overflow_gc,
-// memory_sleep_sweep, and memory_sleep_user.
+// memory_sleep_sweep, memory_sleep_user, and search_tokens_backfill.
 type Worker struct {
-	store             store.Store
-	router            *llm.Router
-	memSvc            *memory.Service
-	sleepConsolidator *memory.SleepConsolidator
-	usageSvc          *usage.Service
-	attachmentGC      func(context.Context, time.Time) error
-	approvalExpire    func(context.Context, time.Time) error
-	scheduleReclaim   func(context.Context, time.Time) error
-	schedulerRun      func(context.Context)
-	logger            *slog.Logger
-	pollInterval      time.Duration
-	nowFn             func() time.Time
+	store              store.Store
+	router             *llm.Router
+	memSvc             *memory.Service
+	sleepConsolidator  *memory.SleepConsolidator
+	usageSvc           *usage.Service
+	cache              realtime.StateCache
+	extractHealth      *memory.ExtractHealthTracker
+	backfillBatchDelay time.Duration
+	attachmentGC       func(context.Context, time.Time) error
+	approvalExpire     func(context.Context, time.Time) error
+	scheduleReclaim    func(context.Context, time.Time) error
+	schedulerRun       func(context.Context)
+	logger             *slog.Logger
+	pollInterval       time.Duration
+	nowFn              func() time.Time
+
+	poisonMu    sync.Mutex
+	poisonState map[string]extractPoisonRecord
 
 	overflowGCMu      sync.RWMutex
 	lastOverflowGCAt  *time.Time
@@ -68,7 +75,12 @@ func New(st store.Store, router *llm.Router, memSvc *memory.Service, usageSvc *u
 }
 
 func (w *Worker) SetNowFunc(fn func() time.Time) {
+	w.poisonMu.Lock()
+	defer w.poisonMu.Unlock()
 	w.nowFn = fn
+	if w.extractHealth != nil {
+		w.extractHealth.SetNowFunc(fn)
+	}
 }
 
 func (w *Worker) SetAttachmentGC(fn func(context.Context, time.Time) error) {
@@ -89,6 +101,39 @@ func (w *Worker) SetScheduler(fn func(context.Context)) {
 
 func (w *Worker) SetSleepConsolidator(sc *memory.SleepConsolidator) {
 	w.sleepConsolidator = sc
+}
+
+// SetStateCache wires the shared StateCache (Valkey/Redis or MemoryStateCache) for
+// extraction health OK-throttling, D5 poison-batch state, and search_tokens_backfill leases.
+func (w *Worker) SetStateCache(cache realtime.StateCache) {
+	w.poisonMu.Lock()
+	defer w.poisonMu.Unlock()
+	w.cache = cache
+	if w.extractHealth == nil {
+		w.extractHealth = memory.NewExtractHealthTracker(w.store, cache)
+		if w.nowFn != nil {
+			w.extractHealth.SetNowFunc(w.nowFn)
+		}
+	}
+}
+
+// SetExtractHealthTracker injects a shared ExtractHealthTracker (e.g. shared with admin.Service).
+func (w *Worker) SetExtractHealthTracker(tracker *memory.ExtractHealthTracker) {
+	w.poisonMu.Lock()
+	defer w.poisonMu.Unlock()
+	w.extractHealth = tracker
+}
+
+// ExtractHealthTracker returns the worker's ExtractHealthTracker, lazily creating one if needed.
+func (w *Worker) ExtractHealthTracker() *memory.ExtractHealthTracker {
+	return w.healthTracker()
+}
+
+// SetBackfillBatchDelay overrides the delay between consecutive search_tokens_backfill batches.
+func (w *Worker) SetBackfillBatchDelay(d time.Duration) {
+	if d > 0 {
+		w.backfillBatchDelay = d
+	}
 }
 
 // OverflowGCStats returns the latest overflow_gc run telemetry for admin status reporting (OPS-4).
@@ -169,6 +214,7 @@ func (w *Worker) Run(ctx context.Context) {
 		Payload:   json.RawMessage(`{}`),
 		RunAfter:  w.now(),
 	})
+	_ = w.EnqueueSearchTokensBackfill(ctx, w.now())
 
 	for {
 		select {
@@ -239,7 +285,10 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 		return false, nil
 	}
 
-	var execErr error
+	var (
+		execErr          error
+		backfillMoreWork bool
+	)
 	switch job.Kind {
 	case store.JobKindMemoryExtract:
 		execErr = w.handleMemoryExtract(ctx, *job, now)
@@ -330,6 +379,8 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 		execErr = w.handleMemorySleepSweep(ctx, now)
 	case store.JobKindMemorySleepUser:
 		execErr = w.handleMemorySleepUser(ctx, *job, now)
+	case store.JobKindSearchTokensBackfill:
+		backfillMoreWork, execErr = w.handleSearchTokensBackfill(ctx, now)
 	default:
 		execErr = fmt.Errorf("unknown bg_job kind: %s", job.Kind)
 	}
@@ -346,6 +397,11 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 	}
 	if err := w.store.CompleteJob(ctx, job.ID); err != nil {
 		return true, err
+	}
+	// Re-enqueue the next search_tokens_backfill batch strictly AFTER CompleteJob marks the
+	// current singleton job done so EnqueueJob's dedupe_key check admits the next batch.
+	if backfillMoreWork && ctx.Err() == nil {
+		_ = w.EnqueueSearchTokensBackfill(ctx, now.Add(w.backfillDelay()))
 	}
 	return true, nil
 }
@@ -425,16 +481,37 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		userTZ = chatctx.ResolveTimezone(u.Timezone)
 	}
 
+	// V2.8: Inject Top-15 active temporary/episodic memories (user_id isolated, token-bounded)
+	// into the single extraction call for zero-extra-LLM-call complete/cancel cooldown.
+	tempMemories, tempMemByID := w.selectActiveTemporaryMemories(ctx, payload.UserID, payload.BotID, now)
+
 	hasUserMsg := false
 	var maxSeq int64
 	var userPrompt strings.Builder
 	if len(existingGlobal) > 0 || len(existingBot) > 0 {
-		userPrompt.WriteString("## Existing Active Memories\n")
+		var regularBuilder strings.Builder
 		for _, m := range existingGlobal {
-			userPrompt.WriteString(fmt.Sprintf("[id=%s scope=global] %s\n", m.ID, m.Content))
+			if _, inTemp := tempMemByID[m.ID]; inTemp {
+				continue
+			}
+			regularBuilder.WriteString(fmt.Sprintf("[id=%s scope=global] %s\n", m.ID, m.Content))
 		}
 		for _, m := range existingBot {
-			userPrompt.WriteString(fmt.Sprintf("[id=%s scope=bot] %s\n", m.ID, m.Content))
+			if _, inTemp := tempMemByID[m.ID]; inTemp {
+				continue
+			}
+			regularBuilder.WriteString(fmt.Sprintf("[id=%s scope=bot] %s\n", m.ID, m.Content))
+		}
+		if regularBuilder.Len() > 0 {
+			userPrompt.WriteString("## Existing Active Memories\n")
+			userPrompt.WriteString(regularBuilder.String())
+			userPrompt.WriteString("\n")
+		}
+	}
+	if len(tempMemories) > 0 {
+		userPrompt.WriteString("## Active Temporary & Episodic Memories (eligible for complete/cancel)\n")
+		for _, m := range tempMemories {
+			userPrompt.WriteString(formatTempMemoryPromptLine(m))
 		}
 		userPrompt.WriteString("\n")
 	}
@@ -475,37 +552,57 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		return nil
 	}
 
+	health := w.healthTracker()
 	model, err := w.resolveTaskModel(ctx, "extract_model_id", "memory_extract_model")
 	if err != nil {
-		return err
+		wrapped := fmt.Errorf("%w: %v", memory.ErrExtractNoModel, err)
+		_, _ = health.RecordFailure(ctx, wrapped)
+		// Watermark protection: never advance last_extracted_seq on model/config error.
+		return wrapped
 	}
 	if w.router == nil {
-		return errors.New("llm router not configured")
+		wrapped := fmt.Errorf("%w: llm router not configured", memory.ErrExtractNoModel)
+		_, _ = health.RecordFailure(ctx, wrapped)
+		return wrapped
 	}
-
-	sysPrompt := `You are Fairy's strict background memory extractor.
-Extract ONLY durable, factual user preferences or personal profile statements explicitly stated by the user.
-Return a strict JSON array of objects:
-[{"scope":"global|bot","action":"create|update","target_memory_id":"optional existing memory id when updating","content":"...","source_message_id":"...","source_quote":"exact quote from user message","expires_at":"optional RFC3339"}]
-Rules:
-- source_message_id MUST refer to a message with role=user.
-- source_quote MUST be a verbatim substring from that user message.
-- If a new statement updates or contradicts an existing active memory listed above, set action="update" and target_memory_id to that memory's id.
-- When a user message includes frozen time_clues (e.g. [sent_date=..., time_clues: “下周五”=2026-12-18]), ALWAYS write absolute YYYY-MM-DD dates in content instead of relative words, and for temporary dated plans/trips set expires_at to the end of that absolute end date (RFC3339).
-- Never invent numbers, dates, URLs, emails, or file paths not present in the user message or its frozen time_clues.
-- If there are no durable facts to extract, return [].`
 
 	botID := payload.BotID
 	jobID := job.ID
-	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeMemoryExtract, model, sysPrompt, userPrompt.String())
+	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeMemoryExtract, model, memoryExtractSystemPromptV28, userPrompt.String())
 	if err != nil {
+		_, _ = health.RecordFailure(ctx, err)
+		// Watermark protection: never advance last_extracted_seq on provider_error (auth/429/network/5xx/timeout).
 		return err
 	}
 
 	candidates, err := parseExtractionCandidates(rawText)
 	if err != nil {
-		return fmt.Errorf("parse memory extraction JSON: %w", err)
+		parseErr := fmt.Errorf("%w: invalid extraction JSON output", memory.ErrExtractParse)
+		attempts := w.recordExtractParseAttempt(ctx, payload.BotID, afterSeq, maxSeq)
+		if attempts >= extractPoisonThreshold {
+			// D5 poison-batch guard: structured dead-letter metadata ONLY (ZERO conversation plaintext!),
+			// record sanitized health failure, and safely advance watermark past the poison batch.
+			w.logger.Error("memory_extract_poison_batch_skipped",
+				"bot_id", payload.BotID,
+				"user_id", payload.UserID,
+				"from_seq", afterSeq,
+				"to_seq", maxSeq,
+				"attempt", attempts,
+				"error_kind", string(memory.ExtractErrorKindParse),
+			)
+			_, _ = health.RecordFailure(ctx, memory.ErrExtractParsePoison)
+			w.clearExtractPoisonState(ctx, payload.BotID)
+			if maxSeq > bot.LastExtractedSeq {
+				_ = w.store.UpdateBotExtractCursor(ctx, payload.UserID, payload.BotID, maxSeq)
+			}
+			return nil
+		}
+		_, _ = health.RecordFailure(ctx, parseErr)
+		// Below D5 threshold: do NOT advance watermark yet so retry can recover.
+		return parseErr
 	}
+
+	w.clearExtractPoisonState(ctx, payload.BotID)
 
 	for _, cand := range candidates {
 		ver := memory.VerifyGrounding(cand, msgs)
@@ -515,6 +612,40 @@ Rules:
 				"bot_id", payload.BotID,
 				"reason", ver.Reason,
 			)
+			continue
+		}
+
+		action := strings.ToLower(strings.TrimSpace(cand.Action))
+		srcID := cand.SourceMessageID
+
+		// V2.8 zero-extra-LLM-call temporary memory cooldown (complete | cancel).
+		if action == string(store.MemoryActionComplete) || action == string(store.MemoryActionCancel) {
+			if w.memSvc == nil || cand.TargetMemoryID == nil {
+				continue
+			}
+			tid := strings.TrimSpace(*cand.TargetMemoryID)
+			if _, allowed := tempMemByID[tid]; !allowed {
+				w.logger.Info("skipped complete/cancel for non-temporary or unknown memory",
+					"user_id", payload.UserID,
+					"bot_id", payload.BotID,
+					"target_memory_id", tid,
+				)
+				continue
+			}
+			revAction := store.MemoryActionComplete
+			if action == string(store.MemoryActionCancel) {
+				revAction = store.MemoryActionCancel
+			}
+			if _, cErr := w.memSvc.CompleteOrCancelMemory(ctx, memory.CompleteOrCancelInput{
+				UserID:           payload.UserID,
+				TargetMemoryID:   tid,
+				Action:           revAction,
+				Actor:            protocol.MemoryActorAsyncWorker,
+				SourceMessageID:  &srcID,
+				TriggerMessageID: &srcID,
+			}); cErr != nil {
+				w.logger.Info("skipped auto-memory complete/cancel", "reason", cErr.Error())
+			}
 			continue
 		}
 
@@ -532,29 +663,57 @@ Rules:
 		}
 		var expiresAt *time.Time
 		if cand.ExpiresAt != nil && strings.TrimSpace(*cand.ExpiresAt) != "" {
-			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(*cand.ExpiresAt)); err == nil {
+			if t, pErr := time.Parse(time.RFC3339, strings.TrimSpace(*cand.ExpiresAt)); pErr == nil {
 				utc := t.UTC()
 				expiresAt = &utc
 			}
 		}
+
+		memKind := store.NormalizeMemoryKind(cand.MemoryKind, expiresAt)
+
+		// V2.8 bi-temporal fact evolution for explicit supersede action.
+		if action == string(store.MemoryActionSupersede) &&
+			cand.TargetMemoryID != nil && strings.TrimSpace(*cand.TargetMemoryID) != "" {
+			tid := strings.TrimSpace(*cand.TargetMemoryID)
+			if _, sErr := w.memSvc.SupersedeExtractedMemory(ctx, memory.ExtractSupersedeInput{
+				UserID:           payload.UserID,
+				Scope:            scope,
+				BotID:            targetBotID,
+				TargetMemoryID:   tid,
+				Content:          cand.Content,
+				MemoryKind:       memKind,
+				Source:           protocol.MemorySourceAuto,
+				Actor:            protocol.MemoryActorAsyncWorker,
+				SourceMessageID:  &srcID,
+				SourceQuote:      cand.SourceQuote,
+				TriggerMessageID: &srcID,
+				ExpiresAt:        expiresAt,
+			}); sErr != nil {
+				w.logger.Info("skipped auto-memory supersede", "reason", sErr.Error())
+			}
+			continue
+		}
+
 		var targetMemID *string
-		if strings.EqualFold(strings.TrimSpace(cand.Action), "update") && cand.TargetMemoryID != nil && strings.TrimSpace(*cand.TargetMemoryID) != "" {
+		if action == "update" && cand.TargetMemoryID != nil && strings.TrimSpace(*cand.TargetMemoryID) != "" {
 			tid := strings.TrimSpace(*cand.TargetMemoryID)
 			targetMemID = &tid
 		}
-		srcID := cand.SourceMessageID
 
-		_, err := w.memSvc.UpsertMemory(ctx, memory.UpsertInput{
-			UserID:          payload.UserID,
-			Scope:           scope,
-			BotID:           targetBotID,
-			Content:         cand.Content,
-			Source:          protocol.MemorySourceAuto,
-			Actor:           protocol.MemoryActorAsyncWorker,
-			SourceMessageID: &srcID,
-			SourceQuote:     cand.SourceQuote,
-			ExpiresAt:       expiresAt,
-			TargetMemoryID:  targetMemID,
+		_, err := w.memSvc.CreateExtractedMemory(ctx, memory.ExtractCreateInput{
+			UpsertInput: memory.UpsertInput{
+				UserID:          payload.UserID,
+				Scope:           scope,
+				BotID:           targetBotID,
+				Content:         cand.Content,
+				Source:          protocol.MemorySourceAuto,
+				Actor:           protocol.MemoryActorAsyncWorker,
+				SourceMessageID: &srcID,
+				SourceQuote:     cand.SourceQuote,
+				ExpiresAt:       expiresAt,
+				TargetMemoryID:  targetMemID,
+			},
+			MemoryKind: memKind,
 		})
 		if err != nil {
 			w.logger.Info("skipped auto-memory upsert", "reason", err.Error())
@@ -565,7 +724,7 @@ Rules:
 	if maxSeq > bot.LastExtractedSeq {
 		_ = w.store.UpdateBotExtractCursor(ctx, payload.UserID, payload.BotID, maxSeq)
 	}
-	_ = now
+	_, _ = health.RecordSuccess(ctx)
 	return nil
 }
 

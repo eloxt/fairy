@@ -40,6 +40,8 @@ type Service struct {
 	authSvc               *auth.Service
 	usageSvc              *usage.Service
 	bus                   realtime.RealtimeBus
+	cache                 realtime.StateCache
+	extractHealth         *memory.ExtractHealthTracker
 	catalogSvc            *modelcatalog.Service
 	webToolsSvc           *webtools.Service
 	discoveryHTTPClient   *http.Client
@@ -82,6 +84,47 @@ func (s *Service) SetDiscoveryHTTPClient(client *http.Client) {
 
 func (s *Service) SetOutboundSSRFEnvPreset(policy ssrfguard.OutboundPolicy) {
 	s.outboundSSRFEnvPreset = policy
+}
+
+// SetStateCache wires the shared StateCache so extraction health resets clear OK-throttle keys across replicas.
+func (s *Service) SetStateCache(cache realtime.StateCache) {
+	s.cache = cache
+}
+
+// SetExtractHealthTracker injects a shared ExtractHealthTracker (e.g. shared with background Worker).
+func (s *Service) SetExtractHealthTracker(tracker *memory.ExtractHealthTracker) {
+	s.extractHealth = tracker
+}
+
+func (s *Service) configuredExtractModelID(ctx context.Context) string {
+	if s.store == nil {
+		return ""
+	}
+	for _, key := range []string{"extract_model_id", "memory_extract_model"} {
+		rec, ok, err := s.store.GetSetting(ctx, key)
+		if err != nil || !ok || len(rec.ValueJSON) == 0 {
+			continue
+		}
+		var rawStr string
+		if json.Unmarshal(rec.ValueJSON, &rawStr) == nil && strings.TrimSpace(rawStr) != "" {
+			return strings.TrimSpace(rawStr)
+		}
+		var cfg struct {
+			ModelID string `json:"model_id"`
+		}
+		if json.Unmarshal(rec.ValueJSON, &cfg) == nil && strings.TrimSpace(cfg.ModelID) != "" {
+			return strings.TrimSpace(cfg.ModelID)
+		}
+	}
+	return ""
+}
+
+func (s *Service) resetExtractHealth(ctx context.Context) {
+	if s.extractHealth != nil {
+		_, _ = s.extractHealth.Reset(ctx)
+		return
+	}
+	_ = memory.ResetMemoryExtractHealth(ctx, s.store, s.cache)
 }
 
 func NewService(st store.Store, authSvc *auth.Service, usageSvc *usage.Service, bus realtime.RealtimeBus) *Service {
@@ -648,6 +691,9 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 	if s.onModelUpdated != nil {
 		s.onModelUpdated(ctx, created)
 	}
+	if created.IsDefault && s.configuredExtractModelID(ctx) == "" {
+		s.resetExtractHealth(ctx)
+	}
 	return s.modelToAdminDTO(created), nil
 }
 
@@ -793,6 +839,14 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 	if s.onModelUpdated != nil {
 		s.onModelUpdated(ctx, updated)
 	}
+	if req.Provider != nil || req.ProviderModelID != nil || req.APIFormat != nil ||
+		req.BaseURL != nil || req.APIKey != nil || req.APIKeyRef != nil ||
+		req.IsEnabled != nil || req.IsDefault != nil {
+		extID := s.configuredExtractModelID(ctx)
+		if updated.ID == extID || (extID == "" && updated.IsDefault) {
+			s.resetExtractHealth(ctx)
+		}
+	}
 	return s.modelToAdminDTO(updated), nil
 }
 
@@ -825,6 +879,9 @@ func (s *Service) ActivateModel(ctx context.Context, modelID string) (protocol.A
 	}
 	if s.onModelUpdated != nil {
 		s.onModelUpdated(ctx, activated)
+	}
+	if s.configuredExtractModelID(ctx) == "" {
+		s.resetExtractHealth(ctx)
 	}
 
 	dtos := make([]protocol.AdminModelDTO, 0, len(allModels))
@@ -1041,6 +1098,18 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 			dto.ToolOverflowStats = stats
 		}
 	}
+	var extractHealthDTO protocol.MemoryExtractHealthDTO
+	if s.extractHealth != nil {
+		if hDTO, hErr := s.extractHealth.GetDTO(ctx); hErr == nil {
+			extractHealthDTO = hDTO
+		}
+	} else if hDTO, hErr := memory.LoadExtractHealthDTO(ctx, s.store); hErr == nil {
+		extractHealthDTO = hDTO
+	}
+	dto.MemoryExtractHealth = &extractHealthDTO
+	if rec, ok := all[memory.SettingKeyMemoryExtractHealth]; ok {
+		trackTime(rec.UpdatedAt)
+	}
 	ssrfPol, ssrfUpdatedAt := s.resolveOutboundSSRFPolicyFromSettings(all)
 	dto.OutboundSSRFMode = ssrfPol.Mode
 	dto.OutboundSSRFFakeIPCIDRs = ssrfPol.FakeIPCIDRsRaw
@@ -1191,6 +1260,9 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 	})
 	if err != nil {
 		return protocol.SystemSettingsDTO{}, err
+	}
+	if req.ExtractModelID != nil {
+		s.resetExtractHealth(ctx)
 	}
 	if normalizedSSRFMode != nil || canonicalSSRFCodecs != nil {
 		prev := ssrfguard.GetGlobalPolicy()

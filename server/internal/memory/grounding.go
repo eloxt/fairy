@@ -9,10 +9,12 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-// ExtractionCandidate represents a single JSON memory fact produced by the async extraction model.
+// ExtractionCandidate represents a single JSON memory fact or temporary-memory lifecycle transition
+// produced by the async extraction model.
 type ExtractionCandidate struct {
 	Scope           protocol.MemoryScope `json:"scope"`
-	Action          string               `json:"action"` // create | update
+	Action          string               `json:"action"` // create | update | supersede | complete | cancel
+	MemoryKind      store.MemoryKind     `json:"memory_kind,omitempty"`
 	TargetMemoryID  *string              `json:"target_memory_id,omitempty"`
 	Content         string               `json:"content"`
 	SourceMessageID string               `json:"source_message_id"`
@@ -37,9 +39,19 @@ var (
 // VerifyGrounding enforces anti-hallucination rules on asynchronously extracted memory candidates:
 //  1. source_message_id must exist in batch and have role == user;
 //  2. normalized source_quote must match the source message with similarity >= 0.85;
-//  3. key factual entities (numbers, dates, file paths, URLs, emails) in candidate content must appear in the source message.
+//  3. for complete/cancel actions, target_memory_id is required and empty content is permitted;
+//  4. for create/update/supersede actions, content must be non-empty and key factual entities
+//     (numbers, dates, file paths, URLs, emails) in candidate content must appear in the source message
+//     or its deterministically frozen time_clues.
 func VerifyGrounding(cand ExtractionCandidate, batchMessages []store.Message) GroundingResult {
-	if strings.TrimSpace(cand.Content) == "" {
+	action := strings.ToLower(strings.TrimSpace(cand.Action))
+	isCooldownAction := action == string(store.MemoryActionComplete) || action == string(store.MemoryActionCancel)
+
+	if isCooldownAction {
+		if cand.TargetMemoryID == nil || strings.TrimSpace(*cand.TargetMemoryID) == "" {
+			return GroundingResult{Passed: false, Reason: "missing target_memory_id for complete/cancel action"}
+		}
+	} else if strings.TrimSpace(cand.Content) == "" {
 		return GroundingResult{Passed: false, Reason: "empty candidate content"}
 	}
 	if strings.TrimSpace(cand.SourceMessageID) == "" || strings.TrimSpace(cand.SourceQuote) == "" {
@@ -63,6 +75,10 @@ func VerifyGrounding(cand ExtractionCandidate, batchMessages []store.Message) Gr
 	ratio := normalizedQuoteMatchRatio(cand.SourceQuote, srcMsg.Content)
 	if ratio < 0.85 {
 		return GroundingResult{Passed: false, QuoteRatio: ratio, Reason: "source_quote match ratio below 0.85"}
+	}
+
+	if isCooldownAction {
+		return GroundingResult{Passed: true, QuoteRatio: ratio}
 	}
 
 	// Verify key entities in candidate content trace back to the user's original message
