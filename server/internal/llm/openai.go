@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -38,12 +37,23 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 	combinedSys := CombineSystemPrompt(req.SystemPrefix, req.SystemDynamic)
 	msgs := buildOpenAIMessages(combinedSys, req.Messages)
 
-	useCaching := req.Model.SupportsCaching && !req.DisableCacheControl
+	sentParams := make(map[CompatParam]bool)
+	useCaching := req.effectiveSupportsCaching()
+
+	if ShouldInjectOpenAICacheControl(req) {
+		if RefreshOpenAICacheMarkers(msgs) > 0 {
+			sentParams[ParamCacheControl] = true
+		}
+	}
+
 	payload := map[string]any{
-		"model":          req.Model.ProviderModelID,
-		"messages":       msgs,
-		"stream":         true,
-		"stream_options": map[string]any{"include_usage": true},
+		"model":    req.Model.ProviderModelID,
+		"messages": msgs,
+		"stream":   true,
+	}
+	if !req.isParamRefused(ParamStreamOptions) {
+		payload["stream_options"] = map[string]any{"include_usage": true}
+		sentParams[ParamStreamOptions] = true
 	}
 	if req.MaxTokens > 0 {
 		payload["max_tokens"] = req.MaxTokens
@@ -56,10 +66,19 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 	if req.DisableThinking && isOpenAIReasoningModel(req.Model.ProviderModelID) {
 		payload["reasoning_effort"] = "minimal"
 	}
-	sentCacheKey := false
-	if useCaching && strings.TrimSpace(req.CacheKey) != "" && isOpenAIPromptCacheKeyEndpoint(baseURL) {
+	if useCaching && strings.TrimSpace(req.CacheKey) != "" && !req.isParamRefused(ParamPromptCacheKey) {
 		payload["prompt_cache_key"] = strings.TrimSpace(req.CacheKey)
-		sentCacheKey = true
+		sentParams[ParamPromptCacheKey] = true
+	}
+	if useCaching && !req.isParamRefused(ParamPromptCacheRetention) {
+		retention := strings.TrimSpace(req.PromptCacheRetention)
+		if retention == "" && supportsOpenAIPromptCacheRetention(req.Model.ProviderModelID) {
+			retention = "24h"
+		}
+		if retention != "" {
+			payload["prompt_cache_retention"] = retention
+			sentParams[ParamPromptCacheRetention] = true
+		}
 	}
 	if req.Model.SupportsTools && len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
@@ -74,6 +93,10 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 			})
 		}
 		payload["tools"] = tools
+		if strings.EqualFold(strings.TrimSpace(req.ToolChoice), "none") && !req.isParamRefused(ParamToolChoiceNone) {
+			payload["tool_choice"] = "none"
+			sentParams[ParamToolChoiceNone] = true
+		}
 	}
 
 	bodyBytes, err := json.Marshal(payload)
@@ -81,7 +104,6 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 		return nil, fmt.Errorf("marshal openai request: %w", err)
 	}
 
-	checkCacheCompat := useCaching || sentCacheKey
 	streamCtx, streamCancel := context.WithCancel(ctx)
 	httpReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -106,8 +128,8 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 		if resp.StatusCode == http.StatusTooManyRequests {
 			return nil, ParseRateLimitError("openai-compat", resp.StatusCode, resp.Header, detail, time.Now().UTC())
 		}
-		if checkCacheCompat && IsCacheControlError(resp.StatusCode, detail) {
-			return nil, &CacheControlUnsupportedError{StatusCode: resp.StatusCode, Detail: detail}
+		if refused := DetectRefusedParams(resp.StatusCode, detail, sentParams); len(refused) > 0 {
+			return nil, &ParamRefusedError{StatusCode: resp.StatusCode, Params: refused, Detail: detail}
 		}
 		return nil, fmt.Errorf("openai-compat API error %d: %s", resp.StatusCode, detail)
 	}
@@ -117,27 +139,9 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 		defer close(out)
 		defer resp.Body.Close()
 		defer streamCancel()
-		parseOpenAISSE(streamCtx, streamCancel, resp.Body, checkCacheCompat, out)
+		parseOpenAISSE(streamCtx, streamCancel, resp.Body, sentParams, out)
 	}()
 	return out, nil
-}
-
-// isOpenAIPromptCacheKeyEndpoint returns true for official OpenAI endpoints, OpenRouter,
-// and local/loopback relay endpoints (when model.SupportsCaching is enabled).
-func isOpenAIPromptCacheKeyEndpoint(baseURL string) bool {
-	u, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host == "" {
-		return false
-	}
-	switch host {
-	case "api.openai.com", "openrouter.ai", "localhost", "127.0.0.1", "::1":
-		return true
-	}
-	return strings.HasSuffix(host, ".openai.com") || strings.HasSuffix(host, ".openai.azure.com")
 }
 
 func buildOpenAIMessages(systemPrefix string, reqMsgs []ChatMessage) []map[string]any {
@@ -276,7 +280,7 @@ func isOpenAIReasoningModel(modelID string) bool {
 	return false
 }
 
-func parseOpenAISSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, checkCacheCompat bool, out chan<- StreamChunk) {
+func parseOpenAISSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, sentParams map[CompatParam]bool, out chan<- StreamChunk) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
@@ -390,6 +394,8 @@ func parseOpenAISSE(ctx context.Context, cancel context.CancelFunc, r io.Reader,
 			Error *struct {
 				Message string `json:"message"`
 				Type    string `json:"type"`
+				Param   string `json:"param"`
+				Code    any    `json:"code"`
 			} `json:"error"`
 			Choices []struct {
 				Delta struct {
@@ -405,42 +411,35 @@ func parseOpenAISSE(ctx context.Context, cancel context.CancelFunc, r io.Reader,
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
-			Usage *struct {
-				PromptTokens        int64 `json:"prompt_tokens"`
-				CompletionTokens    int64 `json:"completion_tokens"`
-				PromptTokensDetails *struct {
-					CachedTokens int64 `json:"cached_tokens"`
-				} `json:"prompt_tokens_details"`
-			} `json:"usage"`
+			Usage *OpenAIChatRawUsage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
 		}
 		if chunk.Error != nil && strings.TrimSpace(chunk.Error.Message) != "" {
 			msg := strings.TrimSpace(chunk.Error.Message)
-			if !emittedAny && checkCacheCompat && IsCacheControlError(200, msg) {
-				if cancel != nil {
-					cancel()
+			if !emittedAny {
+				if refused := DetectRefusedParams(200, data, sentParams); len(refused) > 0 {
+					if cancel != nil {
+						cancel()
+					}
+					sendErr(&ParamRefusedError{StatusCode: 200, Params: refused, Detail: msg})
+					return
 				}
-				sendErr(&CacheControlUnsupportedError{StatusCode: 200, Detail: msg})
-				return
+				if IsRateLimitText(msg) {
+					if cancel != nil {
+						cancel()
+					}
+					sendErr(ParseRateLimitError("openai-compat", http.StatusTooManyRequests, nil, msg, time.Now().UTC()))
+					return
+				}
 			}
 			sendErr(fmt.Errorf("openai-compat stream error: %s", msg))
 			return
 		}
 
 		if chunk.Usage != nil {
-			cached := int64(0)
-			if chunk.Usage.PromptTokensDetails != nil {
-				cached = chunk.Usage.PromptTokensDetails.CachedTokens
-			}
-			nonCached := chunk.Usage.PromptTokens - cached
-			if nonCached < 0 {
-				nonCached = 0
-			}
-			usage.InputTokens = nonCached
-			usage.CacheReadTokens = cached
-			usage.OutputTokens = chunk.Usage.CompletionTokens
+			usage = NormalizeOpenAIChatUsage(*chunk.Usage)
 		}
 
 		for _, ch := range chunk.Choices {

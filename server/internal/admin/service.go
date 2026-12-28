@@ -505,7 +505,7 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 	if !apiFormat.IsValid() {
 		return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid api_format; expected auto, openai_chat, or openai_responses")
 	}
-	supportsCaching := protocol.InferDefaultSupportsCaching(provider, req.ProviderModelID)
+	supportsCaching := modelcatalog.InferDefaultSupportsCaching(provider, req.ProviderModelID)
 	if req.SupportsCaching != nil {
 		supportsCaching = *req.SupportsCaching
 	}

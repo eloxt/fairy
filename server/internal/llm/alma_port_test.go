@@ -388,8 +388,8 @@ func TestOpenAI_PromptCacheKeyAndAutoDowngrade(t *testing.T) {
 	if out.String() != "recovered" {
 		t.Fatalf("expected recovered output, got %q", out.String())
 	}
-	if !isOpenAIPromptCacheKeyEndpoint("https://api.openai.com/v1") || isOpenAIPromptCacheKeyEndpoint("https://custom-relay.example.org/v1") {
-		t.Fatalf("unexpected allowlist decision for prompt_cache_key endpoint")
+	if !router.CompatStore().IsRefused(ctx, model, ParamPromptCacheKey) {
+		t.Fatalf("expected prompt_cache_key refusal cached in ProviderCompatStore")
 	}
 }
 

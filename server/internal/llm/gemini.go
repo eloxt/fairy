@@ -71,6 +71,7 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 	if len(genCfg) > 0 {
 		payload["generationConfig"] = genCfg
 	}
+	sentParams := make(map[CompatParam]bool)
 	if req.Model.SupportsTools && len(req.Tools) > 0 {
 		decls := make([]map[string]any, 0, len(req.Tools))
 		for _, td := range req.Tools {
@@ -81,6 +82,14 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 			})
 		}
 		payload["tools"] = []map[string]any{{"function_declarations": decls}}
+		if strings.EqualFold(strings.TrimSpace(req.ToolChoice), "none") && !req.isParamRefused(ParamToolChoiceNone) {
+			payload["toolConfig"] = map[string]any{
+				"functionCallingConfig": map[string]any{
+					"mode": "NONE",
+				},
+			}
+			sentParams[ParamToolChoiceNone] = true
+		}
 	}
 
 	bodyBytes, err := json.Marshal(payload)
@@ -105,6 +114,9 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 		if resp.StatusCode == http.StatusTooManyRequests {
 			return nil, ParseRateLimitError("gemini", resp.StatusCode, resp.Header, detail, time.Now().UTC())
 		}
+		if refused := DetectRefusedParams(resp.StatusCode, detail, sentParams); len(refused) > 0 {
+			return nil, &ParamRefusedError{StatusCode: resp.StatusCode, Params: refused, Detail: detail}
+		}
 		return nil, fmt.Errorf("gemini API error %d: %s", resp.StatusCode, detail)
 	}
 
@@ -112,7 +124,7 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 	go func() {
 		defer close(out)
 		defer resp.Body.Close()
-		parseGeminiSSE(ctx, resp.Body, out)
+		parseGeminiSSE(ctx, resp.Body, sentParams, out)
 	}()
 	return out, nil
 }
@@ -316,16 +328,20 @@ func geminiMinimalThinkingBudget(modelID string) (int, bool) {
 	return 0, true
 }
 
-func parseGeminiSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
+func parseGeminiSSE(ctx context.Context, r io.Reader, sentParams map[CompatParam]bool, out chan<- StreamChunk) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	var usage TokenUsage
 	var stopReason string
 	var pendingCalls []*ToolCall
+	emittedAny := false
 	callSeq := 0
 
 	send := func(c StreamChunk) bool {
+		if c.Delta != "" || c.ToolCall != nil {
+			emittedAny = true
+		}
 		select {
 		case <-ctx.Done():
 			return false
@@ -364,14 +380,23 @@ func parseGeminiSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 			return
 		}
 		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
+		data := ""
+		if strings.HasPrefix(line, "data:") {
+			data = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		} else if !emittedAny && strings.HasPrefix(line, "{") {
+			data = line
+		} else {
 			continue
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" || data == "[DONE]" {
 			continue
 		}
 		var resp struct {
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+				Status  string `json:"status"`
+			} `json:"error"`
 			Candidates []struct {
 				Content struct {
 					Parts []struct {
@@ -393,15 +418,27 @@ func parseGeminiSSE(ctx context.Context, r io.Reader, out chan<- StreamChunk) {
 		if err := json.Unmarshal([]byte(data), &resp); err != nil {
 			continue
 		}
-		if resp.UsageMetadata != nil {
-			cached := resp.UsageMetadata.CachedContentTokenCount
-			nonCached := resp.UsageMetadata.PromptTokenCount - cached
-			if nonCached < 0 {
-				nonCached = 0
+		if resp.Error != nil && strings.TrimSpace(resp.Error.Message) != "" {
+			msg := strings.TrimSpace(resp.Error.Message)
+			if !emittedAny {
+				if refused := DetectRefusedParams(200, data, sentParams); len(refused) > 0 {
+					send(StreamChunk{Err: &ParamRefusedError{StatusCode: 200, Params: refused, Detail: msg}})
+					return
+				}
+				if resp.Error.Code == http.StatusTooManyRequests || IsRateLimitText(msg) {
+					send(StreamChunk{Err: ParseRateLimitError("gemini", http.StatusTooManyRequests, nil, msg, time.Now().UTC())})
+					return
+				}
 			}
-			usage.InputTokens = nonCached
-			usage.CacheReadTokens = cached
-			usage.OutputTokens = resp.UsageMetadata.CandidatesTokenCount
+			send(StreamChunk{Err: fmt.Errorf("gemini stream error: %s", msg)})
+			return
+		}
+		if resp.UsageMetadata != nil {
+			usage = NormalizeGeminiUsage(
+				resp.UsageMetadata.PromptTokenCount,
+				resp.UsageMetadata.CachedContentTokenCount,
+				resp.UsageMetadata.CandidatesTokenCount,
+			)
 		}
 		for _, cand := range resp.Candidates {
 			for _, part := range cand.Content.Parts {
