@@ -1496,3 +1496,274 @@ func TestR2_P2_6_And_P2_8_ManualDraftDNSCheckCallbackCopyAndNoJargon(t *testing.
 		t.Fatalf("P2-6: LastError must never promise automatic retry: %q", conn.LastError)
 	}
 }
+
+func TestR2_P1_1_HybridCrossOriginAS_EditDisableAndCrossOriginRejection(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := newTestConnectorService(t, nil)
+	admin, _ := seedActiveUserAndBot(t, st, "r2-p1-1-admin@fairy.test")
+
+	// Create a Hybrid OAuth App (ConfigMode=auto + pre-registered ManualClientID/Secret, no ManualTokenEndpoint)
+	// and persist RFC 9728 cross-origin AS discovery metadata (auth.idp.example != mcp.resource.example).
+	created, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:               "Hybrid Cross-Origin AS",
+		Description:        "Initial desc",
+		Icon:               "book",
+		Color:              "sky",
+		MCPEndpointURL:     "https://mcp.resource.example/mcp",
+		ConfigMode:         protocol.OAuthConfigModeAuto,
+		ManualClientID:     "hybrid-cid",
+		ManualClientSecret: "hybrid-top-secret",
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminOAuthApp: %v", err)
+	}
+	discoveredAt := time.Now().UTC()
+	_, err = st.UpdateOAuthConnectorAppDiscovery(ctx, created.ID, store.OAuthConnectorAppDiscovery{
+		ResolvedResourceURL:   "https://mcp.resource.example/mcp",
+		ResolvedIssuer:        "https://auth.idp.example",
+		ResolvedAuthEndpoint:  "https://auth.idp.example/oauth/authorize",
+		ResolvedTokenEndpoint: "https://auth.idp.example/oauth/token",
+		ResolvedScopes:        []string{"docs:read"},
+		MetadataRefreshedAt:   &discoveredAt,
+	})
+	if err != nil {
+		t.Fatalf("UpdateOAuthConnectorAppDiscovery: %v", err)
+	}
+	beforeRow, err := st.GetOAuthConnectorAppByID(ctx, created.ID)
+	if err != nil || beforeRow.ManualClientSecretEnc == "" {
+		t.Fatalf("expected encrypted secret stored, row=%+v err=%v", beforeRow, err)
+	}
+
+	// 1. Editing name/description/icon/force_read_only without re-sending ManualClientSecret MUST succeed & keep secret!
+	enTrue := true
+	edited, err := svc.UpdateAdminOAuthApp(ctx, admin.ID, created.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:           "Hybrid Renamed",
+		Description:    "Updated desc",
+		Icon:           "briefcase",
+		Color:          "violet",
+		MCPEndpointURL: "https://mcp.resource.example/mcp",
+		ConfigMode:     protocol.OAuthConfigModeAuto,
+		ManualClientID: "hybrid-cid",
+		ForceReadOnly:  true,
+		IsEnabled:      &enTrue,
+	})
+	if err != nil {
+		t.Fatalf("R2-P1-1: editing cross-origin AS Hybrid app without re-sending secret failed: %v", err)
+	}
+	if edited.Name != "Hybrid Renamed" || !edited.ForceReadOnly || !edited.HasManualClientSecret {
+		t.Fatalf("R2-P1-1: unexpected edited DTO: %+v", edited)
+	}
+	afterEditRow, _ := st.GetOAuthConnectorAppByID(ctx, created.ID)
+	if afterEditRow.ManualClientSecretEnc != beforeRow.ManualClientSecretEnc {
+		t.Fatalf("R2-P1-1: expected original encrypted ManualClientSecret preserved on edit")
+	}
+
+	// 2. Disabling (is_enabled: false) without re-sending ManualClientSecret MUST succeed & keep secret!
+	enFalse := false
+	disabled, err := svc.UpdateAdminOAuthApp(ctx, admin.ID, created.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:           "Hybrid Renamed",
+		Description:    "Updated desc",
+		Icon:           "briefcase",
+		Color:          "violet",
+		MCPEndpointURL: "https://mcp.resource.example/mcp",
+		ConfigMode:     protocol.OAuthConfigModeAuto,
+		ManualClientID: "hybrid-cid",
+		ForceReadOnly:  true,
+		IsEnabled:      &enFalse,
+	})
+	if err != nil {
+		t.Fatalf("R2-P1-1: disabling cross-origin AS Hybrid app without re-sending secret failed: %v", err)
+	}
+	if disabled.IsEnabled || !disabled.HasManualClientSecret {
+		t.Fatalf("R2-P1-1: expected disabled=true and HasManualClientSecret=true, got %+v", disabled)
+	}
+	afterDisableRow, _ := st.GetOAuthConnectorAppByID(ctx, created.ID)
+	if afterDisableRow.ManualClientSecretEnc != beforeRow.ManualClientSecretEnc {
+		t.Fatalf("R2-P1-1: expected original encrypted ManualClientSecret preserved on disable")
+	}
+
+	// 3. Changing MCPEndpointURL to a cross-origin URL without re-sending secret MUST return HTTP 400!
+	_, crossMCPErr := svc.UpdateAdminOAuthApp(ctx, admin.ID, created.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:           "Hybrid Renamed",
+		MCPEndpointURL: "https://evil-mcp.other.example/mcp",
+		ConfigMode:     protocol.OAuthConfigModeAuto,
+		ManualClientID: "hybrid-cid",
+		IsEnabled:      &enTrue,
+	})
+	var appErr *httpx.AppError
+	if !errors.As(crossMCPErr, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("R2-P1-1: expected HTTP 400 on cross-origin MCPEndpointURL without secret, got %v", crossMCPErr)
+	}
+
+	// 4. Setting a cross-origin ManualTokenEndpoint without re-sending secret MUST return HTTP 400!
+	_, crossTokErr := svc.UpdateAdminOAuthApp(ctx, admin.ID, created.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Hybrid Renamed",
+		MCPEndpointURL:      "https://mcp.resource.example/mcp",
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "hybrid-cid",
+		ManualAuthEndpoint:  "https://evil-auth.other.example/authorize",
+		ManualTokenEndpoint: "https://evil-auth.other.example/token",
+		IsEnabled:           &enTrue,
+	})
+	if !errors.As(crossTokErr, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("R2-P1-1: expected HTTP 400 on cross-origin ManualTokenEndpoint without secret, got %v", crossTokErr)
+	}
+
+	// 5. Switching a manual app (ManualTokenEndpoint cross-origin from MCPEndpointURL, no ResolvedTokenEndpoint)
+	// back to auto mode (manualTokenEP == "") without re-sending secret MUST return HTTP 400!
+	manualCross, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Manual Cross AS",
+		MCPEndpointURL:      "https://mcp.corp.example/mcp",
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "man-cid",
+		ManualClientSecret:  "man-secret",
+		ManualAuthEndpoint:  "https://sso.corp.example/authorize",
+		ManualTokenEndpoint: "https://sso.corp.example/token",
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminOAuthApp manualCross: %v", err)
+	}
+	_, switchAutoErr := svc.UpdateAdminOAuthApp(ctx, admin.ID, manualCross.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:           "Manual Cross AS",
+		MCPEndpointURL: "https://mcp.corp.example/mcp",
+		ConfigMode:     protocol.OAuthConfigModeAuto,
+		ManualClientID: "man-cid",
+	})
+	if !errors.As(switchAutoErr, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("R2-P1-1: expected HTTP 400 when switching manual cross-origin token endpoint back to auto without secret, got %v", switchAutoErr)
+	}
+}
+
+func TestR2_P2_1_ManualModePathBasedIssAllowedAndAutoModeStrictPathRejected(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := newTestConnectorService(t, nil)
+	admin, _ := seedActiveUserAndBot(t, st, "r2-p2-1-admin@fairy.test")
+	user, _ := seedActiveUserAndBot(t, st, "r2-p2-1-user@fairy.test")
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/mcp":
+			if r.Header.Get("Authorization") != "Bearer p21-tok" {
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp"`, srv.URL))
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var rpc struct {
+				ID     any    `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&rpc)
+			switch rpc.Method {
+			case "initialize":
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"protocolVersion": "2025-03-26"}})
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+			case "tools/list":
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"tools": []map[string]any{{"name": "echo"}}}})
+			}
+		case r.URL.Path == "/.well-known/oauth-protected-resource/mcp":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resource":              srv.URL + "/mcp",
+				"authorization_servers": []string{srv.URL + "/as"},
+			})
+		case r.URL.Path == "/.well-known/oauth-authorization-server/as":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                           srv.URL + "/as",
+				"authorization_endpoint":           srv.URL + "/as/auth",
+				"token_endpoint":                   srv.URL + "/as/token",
+				"registration_endpoint":            srv.URL + "/as/register",
+				"code_challenge_methods_supported": []string{"S256"},
+			})
+		case r.URL.Path == "/as/register":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"client_id": "auto-cid", "client_secret": "auto-sec"})
+		case r.URL.Path == "/as/token", r.URL.Path == "/realms/corp/protocol/openid-connect/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "p21-tok", "expires_in": 3600})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Manual mode (Keycloak / Okta / Entra ID path-based issuers)
+	manualApp, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Manual Keycloak",
+		MCPEndpointURL:      srv.URL + "/mcp",
+		AllowPrivateIP:      true,
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "kc-cid",
+		ManualClientSecret:  "kc-sec",
+		ManualAuthEndpoint:  srv.URL + "/realms/corp/protocol/openid-connect/auth",
+		ManualTokenEndpoint: srv.URL + "/realms/corp/protocol/openid-connect/token",
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminOAuthApp manual: %v", err)
+	}
+
+	// 1a. Path-based same-origin issuers MUST succeed in manual mode!
+	for _, pathIss := range []string{
+		srv.URL + "/realms/corp",
+		srv.URL + "/oauth2/default",
+		srv.URL + "/tenant-123/v2.0",
+	} {
+		startResp, err := svc.StartOAuth(ctx, user.ID, manualApp.ID)
+		if err != nil {
+			t.Fatalf("StartOAuth manual (%s): %v", pathIss, err)
+		}
+		u, _ := url.Parse(startResp.AuthorizeURL)
+		cb := svc.HandleOAuthCallback(ctx, "code-ok", u.Query().Get("state"), "", "", pathIss)
+		if !cb.Success {
+			t.Fatalf("R2-P2-1: expected manual mode to accept path-based same-origin iss %q, got %+v", pathIss, cb)
+		}
+	}
+
+	// 1b. Cross-origin or malformed `iss` MUST still be rejected in manual mode!
+	for _, badIss := range []string{
+		"https://evil.attacker.example/realms/corp",
+		"not-a-url",
+		srv.URL + "/realms/corp?injected=1",
+	} {
+		startResp, err := svc.StartOAuth(ctx, user.ID, manualApp.ID)
+		if err != nil {
+			t.Fatalf("StartOAuth manual bad (%s): %v", badIss, err)
+		}
+		u, _ := url.Parse(startResp.AuthorizeURL)
+		cb := svc.HandleOAuthCallback(ctx, "code-bad", u.Query().Get("state"), "", "", badIss)
+		if cb.Success {
+			t.Fatalf("R2-P2-1: expected manual mode to reject invalid/cross-origin iss %q, got %+v", badIss, cb)
+		}
+	}
+
+	// 2. Auto-discovery mode (RFC 8414 ResolvedIssuer = srv.URL + "/as"):
+	//    same-origin DIFFERENT path MUST still be strictly rejected!
+	autoApp, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:           "Auto Strict ISS",
+		MCPEndpointURL: srv.URL + "/mcp",
+		AllowPrivateIP: true,
+		ConfigMode:     protocol.OAuthConfigModeAuto,
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminOAuthApp auto: %v", err)
+	}
+	startAuto1, err := svc.StartOAuth(ctx, user.ID, autoApp.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth auto 1: %v", err)
+	}
+	uAuto1, _ := url.Parse(startAuto1.AuthorizeURL)
+	cbWrongPath := svc.HandleOAuthCallback(ctx, "code-1", uAuto1.Query().Get("state"), "", "", srv.URL+"/other-realm")
+	if cbWrongPath.Success {
+		t.Fatalf("R2-P2-1: auto-discovery mode must strictly reject same-origin mismatched path iss, got %+v", cbWrongPath)
+	}
+
+	startAuto2, err := svc.StartOAuth(ctx, user.ID, autoApp.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth auto 2: %v", err)
+	}
+	uAuto2, _ := url.Parse(startAuto2.AuthorizeURL)
+	cbExact := svc.HandleOAuthCallback(ctx, "code-2", uAuto2.Query().Get("state"), "", "", srv.URL+"/as")
+	if !cbExact.Success {
+		t.Fatalf("R2-P2-1: auto-discovery mode must accept exact matching iss, got %+v", cbExact)
+	}
+}

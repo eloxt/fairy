@@ -42,8 +42,9 @@ const (
 	maxStoredErrorRunes        = 512
 
 	msgSSERemoved        = "已不再支持 SSE 连接方式，请使用 Streamable HTTP 地址"
-	msgToolsTruncated    = "该服务提供工具较多，已加载前 64 项"
-	msgCallbackSyncRetry = "授权成功，但同步能力列表超时，可点击「刷新」重试"
+	msgToolsTruncated               = "该服务提供工具较多，已加载前 64 项"
+	msgCallbackSyncRetry            = "授权成功，但同步能力列表超时，可点击「刷新」重试"
+	oauthExpectedIssuerOriginPrefix = "origin:"
 )
 
 type OAuthCallbackResult struct {
@@ -460,20 +461,29 @@ func (s *Service) validateAndBuildOAuthApp(adminUserID string, existing *store.O
 		secretEnc = enc
 	} else if existing != nil && existing.ManualClientSecretEnc != "" {
 		// Prevent reusing a stored client secret across a changed token or MCP endpoint origin.
-		prevTarget := strings.TrimSpace(existing.ManualTokenEndpoint)
-		if prevTarget == "" {
-			prevTarget = strings.TrimSpace(existing.ResolvedTokenEndpoint)
+		// Compare semantically equivalent targets so cross-origin AS Hybrid apps (RFC 9728) can
+		// still be edited or disabled without re-submitting ManualClientSecret.
+		var crossOrigin bool
+		if manualTokenEP != "" {
+			prevTokenTarget := strings.TrimSpace(existing.ManualTokenEndpoint)
+			if prevTokenTarget == "" {
+				prevTokenTarget = strings.TrimSpace(existing.ResolvedTokenEndpoint)
+			}
+			if prevTokenTarget == "" {
+				prevTokenTarget = strings.TrimSpace(existing.MCPEndpointURL)
+			}
+			crossOrigin = prevTokenTarget != "" && !sameURLOrigin(prevTokenTarget, manualTokenEP)
+		} else {
+			crossOrigin = !sameURLOrigin(existing.MCPEndpointURL, mcpURL)
+			if !crossOrigin && strings.TrimSpace(existing.ManualTokenEndpoint) != "" {
+				fallbackTarget := strings.TrimSpace(existing.ResolvedTokenEndpoint)
+				if fallbackTarget == "" {
+					fallbackTarget = mcpURL
+				}
+				crossOrigin = !sameURLOrigin(existing.ManualTokenEndpoint, fallbackTarget)
+			}
 		}
-		if prevTarget == "" {
-			prevTarget = strings.TrimSpace(existing.MCPEndpointURL)
-		}
-		nextTarget := manualTokenEP
-		if nextTarget == "" {
-			nextTarget = mcpURL
-		}
-		crossOriginToken := prevTarget != "" && nextTarget != "" && !sameURLOrigin(prevTarget, nextTarget)
-		crossOriginMCP := manualTokenEP == "" && !sameURLOrigin(existing.MCPEndpointURL, mcpURL)
-		if crossOriginToken || crossOriginMCP {
+		if crossOrigin {
 			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "修改服务或令牌地址后请重新输入 Client Secret，禁止将已保存凭据发送至跨源地址")
 		}
 	}
@@ -1008,10 +1018,15 @@ func (s *Service) StartOAuth(ctx context.Context, userID, appID string) (protoco
 	if err != nil {
 		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的授权地址")
 	}
-	expectedIssuer := strings.TrimSpace(app.ResolvedIssuer)
-	if expectedIssuer == "" || manualComplete {
-		if norm, ok := normalizeOAuthIssuer(originOfURL(u)); ok {
+	var expectedIssuer string
+	if !manualComplete && strings.TrimSpace(app.ResolvedIssuer) != "" {
+		if norm, ok := normalizeOAuthIssuer(app.ResolvedIssuer); ok {
 			expectedIssuer = norm
+		}
+	}
+	if expectedIssuer == "" {
+		if norm, ok := normalizeOAuthIssuer(originOfURL(u)); ok {
+			expectedIssuer = oauthExpectedIssuerOriginPrefix + norm
 		}
 	}
 
@@ -1131,13 +1146,29 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 		return res
 	}
 
-	// RFC 9207: if callback carries `iss`, strictly verify it matches the expected issuer snapshotted at StartOAuth.
+	// RFC 9207: if callback carries `iss`, verify it against the expected issuer snapshotted at StartOAuth.
+	// Auto-discovered RFC 8414 issuers require strict exact matching; manual mode synthesizes an origin-only
+	// expectation so path-based IdP issuers (Keycloak /realms/..., Okta /oauth2/default, Entra ID /<tenant>/v2.0)
+	// are permitted while cross-origin mix-up attacks remain blocked.
 	if callbackIssuer != "" {
 		normIss, okIss := normalizeOAuthIssuer(callbackIssuer)
-		normExp, okExp := normalizeOAuthIssuer(st.ExpectedIssuer)
-		if !okIss || !okExp || normIss != normExp {
+		if !okIss {
 			res.Message = "授权来源校验失败，请返回 Fairy 重新发起连接。"
 			return res
+		}
+		if strings.HasPrefix(st.ExpectedIssuer, oauthExpectedIssuerOriginPrefix) {
+			expectedOrigin := strings.TrimPrefix(st.ExpectedIssuer, oauthExpectedIssuerOriginPrefix)
+			normExp, okExp := normalizeOAuthIssuer(expectedOrigin)
+			if !okExp || !sameURLOrigin(normIss, normExp) {
+				res.Message = "授权来源校验失败，请返回 Fairy 重新发起连接。"
+				return res
+			}
+		} else {
+			normExp, okExp := normalizeOAuthIssuer(st.ExpectedIssuer)
+			if !okExp || normIss != normExp {
+				res.Message = "授权来源校验失败，请返回 Fairy 重新发起连接。"
+				return res
+			}
 		}
 	}
 

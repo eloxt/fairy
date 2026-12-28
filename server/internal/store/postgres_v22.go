@@ -760,7 +760,9 @@ func (s *PostgresStore) DeleteMCPServer(ctx context.Context, id string) error {
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	_, _ = s.db.Exec(ctx, `DELETE FROM bot_connector_overrides WHERE source_key = $1`, protocol.MCPSourceKey(id))
+	if _, err := s.db.Exec(ctx, `DELETE FROM bot_connector_overrides WHERE source_key = $1`, protocol.MCPSourceKey(id)); err != nil {
+		return err
+	}
 	return nil
 }
 
