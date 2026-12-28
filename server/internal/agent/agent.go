@@ -1300,11 +1300,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		var (
-			stepText         strings.Builder
-			toolCalls        []llm.ToolCall
-			stepUsage        llm.TokenUsage
-			streamErr        error
-			emittedLLMStatus bool
+			stepText           strings.Builder
+			toolCalls          []llm.ToolCall
+			stepReasoningItems []llm.ReasoningItem
+			stepUsage          llm.TokenUsage
+			streamErr          error
+			emittedLLMStatus   bool
 		)
 
 		statusParser := NewStatusTagParser(
@@ -1343,6 +1344,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 			if chunk.ToolCall != nil {
 				toolCalls = append(toolCalls, *chunk.ToolCall)
+			}
+			if chunk.ReasoningItem != nil && strings.TrimSpace(chunk.ReasoningItem.EncryptedContent) != "" {
+				stepReasoningItems = append(stepReasoningItems, *chunk.ReasoningItem)
 			}
 			if chunk.Usage != nil {
 				stepUsage = *chunk.Usage
@@ -1522,9 +1526,10 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		appendMessage(llm.ChatMessage{
-			Role:      llm.RoleAssistant,
-			Content:   stepText.String(),
-			ToolCalls: toolCalls,
+			Role:           llm.RoleAssistant,
+			Content:        stepText.String(),
+			ToolCalls:      toolCalls,
+			ReasoningItems: stepReasoningItems,
 		})
 
 		pending, pendingQ, canceled := executeToolBatch(step, stepText.String(), toolCalls, emittedLLMStatus, false)

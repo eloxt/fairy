@@ -34,15 +34,53 @@ func clickInModalWithScroll(t *testing.T, tt *ui.Tester, target string) {
 	if err := tt.Click(target); err == nil {
 		return
 	}
-	tt.Scroll(ui.Point{X: 680, Y: 440}, 0, -600)
-	tt.Frame()
-	if err := tt.Click(target); err == nil {
-		return
+	for _, dy := range []float32{-240, -240, -240, -240, 480, 480, 480} {
+		tt.Scroll(ui.Point{X: 680, Y: 440}, 0, dy)
+		tt.Frame()
+		if err := tt.Click(target); err == nil {
+			return
+		}
 	}
-	tt.Scroll(ui.Point{X: 680, Y: 440}, 0, 1200)
-	tt.Frame()
 	if err := tt.Click(target); err != nil {
 		t.Fatalf("click %q failed even after modal scroll: %v (texts=%v)", target, err, tt.Texts())
+	}
+}
+
+func waitForModelLookupAndExpandTuning(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	// Clicking out of 模型 ID triggers OnFocusLeave -> async catalog lookup; wait for it to settle
+	// so tuningExpanded & supportsCaching state are completely deterministic under parallel test load.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if !tt.HasText("正在查询模型参数…") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tt.Frame()
+	if tt.HasText("手动微调参数") && tt.HasText("支持提示词缓存") {
+		return
+	}
+	if tt.HasText("手动微调参数 ▸") {
+		if err := tt.Click("手动微调参数 ▸"); err != nil {
+			t.Fatalf("expand tuning: %v", err)
+		}
+		tt.Frame()
+		for time.Now().Before(deadline) {
+			tt.Frame()
+			if !tt.HasText("正在查询模型参数…") {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		tt.Frame()
+	}
+	if tt.HasText("切换手动微调参数") && !tt.HasText("支持提示词缓存") {
+		if err := tt.Click("切换手动微调参数"); err != nil {
+			t.Fatalf("expand tuning summary: %v", err)
+		}
+		tt.Frame()
 	}
 }
 
@@ -379,10 +417,7 @@ func TestHeadlessV27_AdminModelModalAPIFormatAndSupportsCaching(t *testing.T) {
 			}
 			tt.Type("gpt-5")
 			tt.Frame()
-			if err := tt.Click("手动微调参数 ▸"); err != nil {
-				t.Fatalf("expand tuning: %v", err)
-			}
-			tt.Frame()
+			waitForModelLookupAndExpandTuning(t, tt)
 			clickInModalWithScroll(t, tt, "选择接口协议")
 			tt.Frame()
 			if err := tt.Click("Responses API"); err != nil {
@@ -417,10 +452,7 @@ func TestHeadlessV27_AdminModelModalAPIFormatAndSupportsCaching(t *testing.T) {
 			}
 			tt.Type("my-local-llama")
 			tt.Frame()
-			if err := tt.Click("手动微调参数 ▸"); err != nil {
-				t.Fatalf("expand tuning: %v", err)
-			}
-			tt.Frame()
+			waitForModelLookupAndExpandTuning(t, tt)
 			// my-local-llama auto-inferred supportsCaching=false; toggle it ON so Create sends explicit &true
 			clickInModalWithScroll(t, tt, "支持提示词缓存")
 			tt.Frame()

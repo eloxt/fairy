@@ -46,42 +46,54 @@ func BoolPtr(b bool) *bool {
 }
 
 // InferDefaultSupportsCaching returns true for known prompt-cache-capable chat model families
-// (Claude 3.5+/4, Gemini 2.0/2.5/3, GPT-4o/4.1/5, o3/o4, DeepSeek), stripping common gateway prefixes.
+// (Claude 3.5+/4, Gemini 2.0/2.5/3, GPT-4o/4.1/5, o3/o4, DeepSeek), stripping common gateway prefixes
+// and optional colon tags (e.g. ":free", ":thinking").
 func InferDefaultSupportsCaching(provider ModelProvider, providerModelID string) bool {
 	if !provider.IsChatProvider() {
 		return false
 	}
 	id := strings.ToLower(strings.TrimSpace(providerModelID))
+	id = strings.TrimPrefix(id, "models/")
 	if idx := strings.LastIndex(id, "/"); idx >= 0 {
 		id = id[idx+1:]
 	}
+	if idx := strings.IndexByte(id, ':'); idx > 0 {
+		id = id[:idx]
+	}
+	id = strings.TrimSpace(id)
 	if id == "" {
 		return false
 	}
-	switch {
-	case strings.HasPrefix(id, "claude-3-5"),
-		strings.HasPrefix(id, "claude-3.5"),
-		strings.HasPrefix(id, "claude-3-7"),
-		strings.HasPrefix(id, "claude-3.7"),
-		strings.HasPrefix(id, "claude-4"),
-		strings.HasPrefix(id, "claude-sonnet-4"),
-		strings.HasPrefix(id, "claude-opus-4"),
-		strings.HasPrefix(id, "claude-haiku-4"):
-		return provider == ProviderAnthropic || provider == ProviderOpenAICompat
-	case strings.HasPrefix(id, "gemini-2.0"),
-		strings.HasPrefix(id, "gemini-2.5"),
-		strings.HasPrefix(id, "gemini-3"):
-		return provider == ProviderGemini || provider == ProviderOpenAICompat
-	case strings.HasPrefix(id, "gpt-4o"),
-		strings.HasPrefix(id, "gpt-4.1"),
-		strings.HasPrefix(id, "gpt-5"),
-		strings.HasPrefix(id, "o3"),
-		strings.HasPrefix(id, "o4"),
-		strings.HasPrefix(id, "deepseek-"):
-		return provider == ProviderOpenAICompat
-	default:
-		return false
+	isClaude := strings.HasPrefix(id, "claude-4")
+	if !isClaude {
+		for _, tok := range []string{
+			"claude-3-5", "claude-3.5",
+			"claude-3-7", "claude-3.7",
+			"claude-sonnet-4", "claude-opus-4", "claude-haiku-4",
+		} {
+			if strings.Contains(id, tok) {
+				isClaude = true
+				break
+			}
+		}
 	}
+	if isClaude {
+		return provider == ProviderAnthropic || provider == ProviderOpenAICompat
+	}
+	if strings.HasPrefix(id, "gemini-2.0") ||
+		strings.HasPrefix(id, "gemini-2.5") ||
+		strings.HasPrefix(id, "gemini-3") {
+		return provider == ProviderGemini || provider == ProviderOpenAICompat
+	}
+	if strings.HasPrefix(id, "gpt-4o") ||
+		strings.HasPrefix(id, "gpt-4.1") ||
+		strings.HasPrefix(id, "gpt-5") ||
+		strings.HasPrefix(id, "deepseek-") ||
+		id == "o3" || strings.HasPrefix(id, "o3-") ||
+		id == "o4" || strings.HasPrefix(id, "o4-") {
+		return provider == ProviderOpenAICompat
+	}
+	return false
 }
 
 func (p ModelProvider) IsValid() bool {

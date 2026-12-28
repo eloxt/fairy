@@ -260,13 +260,26 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			steps := toolStepsByMsgID[m.ID]
 			expanded := make([]llm.ChatMessage, 0, len(steps)*2+1)
 			for _, st := range steps {
+				resultByCallID := make(map[string]store.PersistedToolResult, len(st.ToolResults))
+				for _, tr := range st.ToolResults {
+					if tr.ToolCallID != "" {
+						resultByCallID[tr.ToolCallID] = tr
+					}
+				}
 				var llmCalls []llm.ToolCall
+				var pairedResults []store.PersistedToolResult
 				for _, tc := range st.ToolCalls {
+					tr, hasRes := resultByCallID[tc.ID]
+					if !hasRes {
+						// Never emit an unpaired tool_use (e.g. from an abandoned awaiting_approval turn).
+						continue
+					}
 					llmCalls = append(llmCalls, llm.ToolCall{
 						ID:        tc.ID,
 						Name:      tc.Name,
 						Arguments: tc.Arguments,
 					})
+					pairedResults = append(pairedResults, tr)
 				}
 				if len(llmCalls) > 0 || strings.TrimSpace(st.AssistantText) != "" {
 					expanded = append(expanded, llm.ChatMessage{
@@ -275,7 +288,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 						ToolCalls: llmCalls,
 					})
 				}
-				for _, tr := range st.ToolResults {
+				for _, tr := range pairedResults {
 					expanded = append(expanded, llm.ChatMessage{
 						Role: llm.RoleTool,
 						ToolResult: &llm.ToolResult{

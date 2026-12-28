@@ -1476,6 +1476,68 @@ func (s *Service) persistMessageToolSteps(userID, botID, assistantMsgID string, 
 	_ = s.store.SaveMessageToolSteps(tCtx, userID, botID, assistantMsgID, steps)
 }
 
+// appendResumedToolResultsToSteps appends resolved RoleTool messages (from approval execution,
+// cancellation, or question answers) into the latest MessageToolStep so persisted cross-turn
+// tool trajectories remain 100% paired and byte-identical with the live resumed prompt.
+func appendResumedToolResultsToSteps(
+	steps []store.MessageToolStep,
+	resumedMsgs []llm.ChatMessage,
+	startIdx int,
+	resumedSeqs []int64,
+) []store.MessageToolStep {
+	if len(steps) == 0 || startIdx < 0 || startIdx >= len(resumedMsgs) {
+		return steps
+	}
+	out := make([]store.MessageToolStep, len(steps))
+	for i, st := range steps {
+		cp := st
+		cp.ToolCalls = append([]store.PersistedToolCall(nil), st.ToolCalls...)
+		cp.ToolResults = append([]store.PersistedToolResult(nil), st.ToolResults...)
+		out[i] = cp
+	}
+	last := &out[len(out)-1]
+	seen := make(map[string]struct{}, len(last.ToolResults))
+	for _, tr := range last.ToolResults {
+		if tr.ToolCallID != "" {
+			seen[tr.ToolCallID] = struct{}{}
+		}
+	}
+	for i := startIdx; i < len(resumedMsgs); i++ {
+		m := resumedMsgs[i]
+		if m.Role != llm.RoleTool || m.ToolResult == nil {
+			continue
+		}
+		tr := m.ToolResult
+		if tr.CallID != "" {
+			if _, ok := seen[tr.CallID]; ok {
+				continue
+			}
+			seen[tr.CallID] = struct{}{}
+		}
+		persistedContent := tr.Content
+		if len(tr.Images) > 0 {
+			imgNote := fmt.Sprintf("[工具返回图片共 %d 张，已省略原始图像数据以节省存储]", len(tr.Images))
+			if strings.TrimSpace(persistedContent) == "" {
+				persistedContent = imgNote
+			} else {
+				persistedContent = persistedContent + "\n" + imgNote
+			}
+		}
+		var toolSeq int64
+		if i < len(resumedSeqs) {
+			toolSeq = resumedSeqs[i]
+		}
+		last.ToolResults = append(last.ToolResults, store.PersistedToolResult{
+			ToolCallID: tr.CallID,
+			ToolName:   tr.Name,
+			Content:    persistedContent,
+			IsError:    tr.IsError,
+			ToolSeq:    toolSeq,
+		})
+	}
+	return out
+}
+
 func (s *Service) makeToolOutputFolderV27(ctx context.Context, userID, botID string) func([]llm.ChatMessage, int, int64, []int64, []store.ToolClearMark) ([]llm.ChatMessage, int, int64, *store.ToolClearMark) {
 	return func(messages []llm.ChatMessage, hardBudgetTokens int, currentWatermark int64, messageSeqs []int64, clearMarks []store.ToolClearMark) ([]llm.ChatMessage, int, int64, *store.ToolClearMark) {
 		var spillFn func(toolName, content string) string

@@ -1272,7 +1272,7 @@ func (s *Service) executeApprovalResumeRun(
 		ContextHardBudgetTokens: chatctx.ComputeHardContextBudget(model.ContextWindow),
 		InitialToolWatermark:    cont.Pending.ToolOutputsClearedThrough,
 		InitialToolClearMarks:   cont.Pending.ToolClearMarks,
-		InitialToolSteps:        cont.Pending.ToolSteps,
+		InitialToolSteps:        appendResumedToolResultsToSteps(cont.Pending.ToolSteps, resumedMsgs, len(cont.Pending.Messages), resumedSeqs),
 		MessageSeqs:             resumedSeqs,
 		NextToolSeq:             nextToolSeq,
 		PrefixDiagCache:         s.prefixDiagCache,
