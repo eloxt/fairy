@@ -494,18 +494,42 @@ func (p *ToolSearchProvider) lexicalSearch(catalog *ToolCatalog, candidateIDs []
 	for _, id := range candidateIDs {
 		d := catalog.ByID[id]
 		idLower := strings.ToLower(d.ID)
+		rawMCPLower := strings.ToLower(d.RawMCPName)
+		displayLower := strings.ToLower(d.DisplayLabel)
 		domainLower := strings.ToLower(d.DomainGroup + " " + d.DisplayLabel)
 		descLower := strings.ToLower(d.Definition.Description)
 		kwLower := strings.ToLower(strings.Join(d.SearchKeywords, " "))
+
+		// V2.7 Large MCP Server guard (>12 tools): require explicit per-tool match on exact ID,
+		// raw MCP tool name (excluding shared server prefix), or display label rather than generic
+		// server/domain keywords so a single broad query cannot bulk-load an entire large MCP server.
+		largeMCP := d.Source == ToolSourceRemoteMCP && catalog.IsLargeMCPServer(d.SourceKey)
+		toolNameOnly := rawMCPLower
+		if toolNameOnly == "" && largeMCP {
+			// Strip "mcp_<serverSlug>_" prefix derived from SourceKey (e.g. "mcp:bigsrv" -> "mcp_bigsrv_").
+			serverPrefix := strings.ToLower(strings.ReplaceAll(d.SourceKey, ":", "_")) + "_"
+			if strings.HasPrefix(idLower, serverPrefix) {
+				toolNameOnly = strings.TrimPrefix(idLower, serverPrefix)
+			}
+		}
+		explicitToolMatch := false
 
 		score := 0.0
 		for _, tok := range tokens {
 			if tok == "" {
 				continue
 			}
-			if idLower == tok {
+			if idLower == tok || (toolNameOnly != "" && toolNameOnly == tok) {
 				score += 10.0
-			} else if strings.Contains(idLower, tok) {
+				explicitToolMatch = true
+			} else if largeMCP {
+				if (toolNameOnly != "" && len(tok) >= 3 && strings.Contains(toolNameOnly, tok)) ||
+					(displayLower != "" && len(tok) >= 3 && strings.Contains(displayLower, tok)) {
+					score += 5.0
+					explicitToolMatch = true
+				}
+				continue
+			} else if strings.Contains(idLower, tok) || (rawMCPLower != "" && strings.Contains(rawMCPLower, tok)) {
 				score += 5.0
 			}
 			if strings.Contains(kwLower, tok) {
@@ -517,6 +541,9 @@ func (p *ToolSearchProvider) lexicalSearch(catalog *ToolCatalog, candidateIDs []
 			if strings.Contains(descLower, tok) {
 				score += 1.5
 			}
+		}
+		if largeMCP && !explicitToolMatch {
+			continue
 		}
 		if score > 0 {
 			results = append(results, scored{id: id, score: score})

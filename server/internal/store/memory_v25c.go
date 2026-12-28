@@ -138,6 +138,12 @@ func (m *MemoryStore) DeleteStreamingMessageIfEmpty(_ context.Context, userID, b
 		return false, nil
 	}
 	delete(m.state.messages, msgID)
+	delete(m.state.messageTurnContexts, msgID)
+	for id, step := range m.state.messageToolSteps {
+		if step.AssistantMessageID == msgID {
+			delete(m.state.messageToolSteps, id)
+		}
+	}
 	return true, nil
 }
 

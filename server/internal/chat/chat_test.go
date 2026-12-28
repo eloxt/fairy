@@ -98,7 +98,7 @@ func waitRunDone(t *testing.T, svc *Service, runID string) {
 func TestSingleFlightPerBotAndCrossBotConcurrency(t *testing.T) {
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
-		if len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Content == "Hold bot 1" {
+		if len(req.Messages) > 0 && strings.Contains(req.Messages[len(req.Messages)-1].Content, "Hold bot 1") {
 			return llm.FakeStreamStep{WaitOnCancel: true}
 		}
 		return llm.FakeStreamStep{Chunks: []string{"Bot 2 reply"}, Usage: llm.TokenUsage{InputTokens: 50, OutputTokens: 10}}

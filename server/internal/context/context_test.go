@@ -98,9 +98,10 @@ func TestSystemPrefix_ByteIdenticalAcrossTurnsSameDay(t *testing.T) {
 	}
 
 	out1, err := asm.Assemble(ctx, AssembleInput{
-		UserID: "user-1",
-		Bot:    bot,
-		Model:  model,
+		UserID:   "user-1",
+		Bot:      bot,
+		Model:    model,
+		Timezone: "UTC",
 		UserMessage: store.Message{
 			ID:      "u1",
 			BotID:   bot.ID,
@@ -115,9 +116,10 @@ func TestSystemPrefix_ByteIdenticalAcrossTurnsSameDay(t *testing.T) {
 		t.Fatalf("Assemble 1: %v", err)
 	}
 	out2, err := asm.Assemble(ctx, AssembleInput{
-		UserID: "user-1",
-		Bot:    bot,
-		Model:  model,
+		UserID:   "user-1",
+		Bot:      bot,
+		Model:    model,
+		Timezone: "UTC",
 		UserMessage: store.Message{
 			ID:      "u2",
 			BotID:   bot.ID,
@@ -305,7 +307,7 @@ func TestTopicSwitch_GapAndCosineWithShortFollowUpExemption(t *testing.T) {
 		t.Fatalf("expected 2 recent msgs + 1 current msg = 3, got %d", len(out2.Messages))
 	}
 
-	// Turn 3: Distinct topic with cosine=0 (< 0.45) MUST split topic and enqueue topic_compact!
+	// Turn 3: V2.7 removed automatic cosine < 0.45 topic switching to preserve KV cache prefix!
 	out3, err := asm.Assemble(ctx, AssembleInput{
 		UserID: "user-1",
 		Bot:    bot,
@@ -323,22 +325,11 @@ func TestTopicSwitch_GapAndCosineWithShortFollowUpExemption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("turn 3 err: %v", err)
 	}
-	if !out3.TopicSwitched || out3.SegmentID == seg1 {
-		t.Fatalf("expected topic switch on cosine < 0.45")
-	}
-	jobs, _ := st.ListJobs(ctx, store.JobStatusPending)
-	foundCompact := false
-	for _, j := range jobs {
-		if j.Kind == store.JobKindTopicCompact && j.DedupeKey == "topic_compact:"+seg1 {
-			foundCompact = true
-		}
-	}
-	if !foundCompact {
-		t.Fatalf("expected topic_compact job enqueued for closed segment %s, got %+v", seg1, jobs)
+	if out3.TopicSwitched || out3.SegmentID != seg1 {
+		t.Fatalf("V2.7: cosine change must NOT auto-split topic segment: switched=%v seg=%s want=%s", out3.TopicSwitched, out3.SegmentID, seg1)
 	}
 
-	// Turn 4: Time gap > 4h also splits topic.
-	seg2 := out3.SegmentID
+	// Turn 4: V2.7 also removed automatic >4h time-gap topic splitting.
 	_, _ = st.CreateMessage(ctx, store.Message{
 		ID:             "u3",
 		BotID:          bot.ID,
@@ -346,7 +337,7 @@ func TestTopicSwitch_GapAndCosineWithShortFollowUpExemption(t *testing.T) {
 		Role:           protocol.MessageRoleUser,
 		Content:        "Let's talk about Cooking Italian pasta recipes",
 		Status:         protocol.MessageStatusCompleted,
-		TopicSegmentID: &seg2,
+		TopicSegmentID: &seg1,
 		CreatedAt:      t0.Add(10 * time.Minute),
 	})
 	out4, err := asm.Assemble(ctx, AssembleInput{
@@ -366,14 +357,52 @@ func TestTopicSwitch_GapAndCosineWithShortFollowUpExemption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("turn 4 err: %v", err)
 	}
-	if !out4.TopicSwitched || out4.SegmentID == seg2 {
-		t.Fatalf("expected topic switch on >4h time gap")
+	if out4.TopicSwitched || out4.SegmentID != seg1 {
+		t.Fatalf("V2.7: >4h gap must NOT auto-split topic segment: switched=%v seg=%s want=%s", out4.TopicSwitched, out4.SegmentID, seg1)
+	}
+
+	// Explicit manual CloseTopicSegment closes seg1, enqueues topic_compact, and opens a fresh segment next turn.
+	closedSeg, err := asm.CloseTopicSegment(ctx, "user-1", bot.ID, t0.Add(5*time.Hour+time.Minute))
+	if err != nil || closedSeg == nil || closedSeg.ID != seg1 {
+		t.Fatalf("CloseTopicSegment: closed=%+v err=%v", closedSeg, err)
+	}
+	jobs, _ := st.ListJobs(ctx, store.JobStatusPending)
+	foundCompact := false
+	for _, j := range jobs {
+		if j.Kind == store.JobKindTopicCompact && j.DedupeKey == "topic_compact:"+seg1 {
+			foundCompact = true
+		}
+	}
+	if !foundCompact {
+		t.Fatalf("expected topic_compact job enqueued for manually closed segment %s, got %+v", seg1, jobs)
+	}
+	out5, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1",
+		Bot:    bot,
+		Model:  model,
+		UserMessage: store.Message{
+			ID:      "u5",
+			BotID:   bot.ID,
+			UserID:  "user-1",
+			Seq:     9,
+			Role:    protocol.MessageRoleUser,
+			Content: "Fresh topic after manual close",
+		},
+		Now: t0.Add(6 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("turn 5 err: %v", err)
+	}
+	if out5.SegmentID == seg1 {
+		t.Fatalf("expected fresh segment after manual CloseTopicSegment, still got %s", seg1)
 	}
 }
 
 func TestHardContextBudget_TrimsRecallThenRecent(t *testing.T) {
 	st, _, asm, bot, model := setupContextEnv(t, nil)
 	ctx := stdctx.Background()
+	model.Provider = "" // deterministic compaction fallback without outbound HTTP
+	model.ProviderModelID = ""
 	model.ContextWindow = 1000 // hard budget = 750 tokens
 	now := time.Now().UTC()
 
@@ -558,7 +587,11 @@ func TestAssembler_TopicSwitchImmediateFallbackSummary(t *testing.T) {
 		CreatedAt:      t0.Add(time.Minute),
 	})
 
-	// 6 hours later (> 4h gap) -> topic switch happens BEFORE async compaction worker ever runs.
+	// V2.7: explicit manual CloseTopicSegment closes seg1 BEFORE async compaction worker runs;
+	// next turn opens a new segment and injects immediate fallback <prev_topic_summary>.
+	if _, err := asm.CloseTopicSegment(ctx, "user-1", bot.ID, t0.Add(6*time.Hour)); err != nil {
+		t.Fatalf("CloseTopicSegment: %v", err)
+	}
 	out2, err := asm.Assemble(ctx, AssembleInput{
 		UserID: "user-1",
 		Bot:    bot,
@@ -576,18 +609,15 @@ func TestAssembler_TopicSwitchImmediateFallbackSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("turn 2: %v", err)
 	}
-	if !out2.TopicSwitched {
-		t.Fatalf("expected topic switch after 6h gap")
+	if out2.SegmentID == seg1 {
+		t.Fatalf("expected new segment after manual CloseTopicSegment")
 	}
 	lastContent := out2.Messages[len(out2.Messages)-1].Content
-	if !strings.Contains(lastContent, "[Previous Topic Summary") {
-		t.Fatalf("expected immediate fallback [Previous Topic Summary] on topic-switch turn without worker compaction, got:\n%s", lastContent)
+	if !strings.Contains(lastContent, "<prev_topic_summary>") || !strings.Contains(lastContent, "[Previous Topic Summary") {
+		t.Fatalf("expected immediate fallback <prev_topic_summary> on new segment without worker compaction, got:\n%s", lastContent)
 	}
 	if !strings.Contains(lastContent, "pgvector HNSW") {
 		t.Fatalf("expected fallback summary to contain previous segment context, got:\n%s", lastContent)
-	}
-	if out2.RecallMeta == nil {
-		t.Fatalf("expected non-nil RecallMeta on topic switch")
 	}
 }
 
@@ -616,9 +646,10 @@ func TestSystemPrefix_IgnoresLegacyBotSystemPromptAndBio(t *testing.T) {
 	}
 
 	out1, err := asm.Assemble(ctx, AssembleInput{
-		UserID: "user-1",
-		Bot:    legacyBot,
-		Model:  model,
+		UserID:   "user-1",
+		Bot:      legacyBot,
+		Model:    model,
+		Timezone: "UTC",
 		UserMessage: store.Message{
 			ID:      "u-leg-1",
 			BotID:   legacyBot.ID,
@@ -633,9 +664,10 @@ func TestSystemPrefix_IgnoresLegacyBotSystemPromptAndBio(t *testing.T) {
 		t.Fatalf("Assemble 1: %v", err)
 	}
 	out2, err := asm.Assemble(ctx, AssembleInput{
-		UserID: "user-1",
-		Bot:    legacyBot,
-		Model:  model,
+		UserID:   "user-1",
+		Bot:      legacyBot,
+		Model:    model,
+		Timezone: "UTC",
 		UserMessage: store.Message{
 			ID:      "u-leg-2",
 			BotID:   legacyBot.ID,
@@ -656,8 +688,12 @@ func TestSystemPrefix_IgnoresLegacyBotSystemPromptAndBio(t *testing.T) {
 	if strings.Contains(out1.SystemPrefix, "SECRET_LEGACY_BIO_SHOULD_NOT_APPEAR") {
 		t.Fatalf("SystemPrefix must not inject deprecated bot.Bio: %s", out1.SystemPrefix)
 	}
-	if !strings.Contains(out1.SystemPrefix, "User writes technical RFCs in Chinese") {
-		t.Fatalf("expected global hot memory in SystemPrefix: %s", out1.SystemPrefix)
+	if strings.Contains(out1.SystemPrefix, "User writes technical RFCs in Chinese") {
+		t.Fatalf("V2.7: hot memory must live in user <hot_memories> block, not SystemPrefix: %s", out1.SystemPrefix)
+	}
+	if !strings.Contains(out1.Messages[len(out1.Messages)-1].Content, "<hot_memories>") ||
+		!strings.Contains(out1.Messages[len(out1.Messages)-1].Content, "User writes technical RFCs in Chinese") {
+		t.Fatalf("V2.7: expected global hot memory in U_1 <hot_memories>: %s", out1.Messages[len(out1.Messages)-1].Content)
 	}
 	if out1.SystemPrefix != out2.SystemPrefix {
 		t.Fatalf("expected byte-identical SystemPrefix across same-day turns")
@@ -795,15 +831,15 @@ func TestAssembler_LatestTurnImagePriorityAndMultiDocQuoteBudget(t *testing.T) {
 	}
 
 	lastMsg := out.Messages[len(out.Messages)-1]
-	// Total image parts must be capped at MaxTurnImages (4): all 3 current images + 1 quoted image!
+	// V2.7: batch image offload triggers at >=8 images (batch=4), so 3 current + 2 quoted = 5 images stay intact.
 	var imgCount int
 	for _, p := range lastMsg.Parts {
 		if p.Type == llm.ContentPartImage {
 			imgCount++
 		}
 	}
-	if imgCount != MaxTurnImages {
-		t.Fatalf("expected exactly %d image parts (3 current + 1 quoted), got %d", MaxTurnImages, imgCount)
+	if imgCount != 5 {
+		t.Fatalf("V2.7: expected all 5 image parts (3 current + 2 quoted, under batch threshold 8), got %d", imgCount)
 	}
 	combined := lastMsg.CombinedText()
 	// Verify NONE of the 3 current images were downgraded to a placeholder!

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/eloxt/fairy/server/internal/llm"
@@ -12,9 +13,9 @@ import (
 
 const (
 	// Watermark batch micro-folding constants:
-	// Fold old tool outputs in batches when approaching 70% soft threshold AND reclaimable tokens >= 2,000
-	// (scaled to Fairy's 24K context budget), preserving at least the latest 3 tool outputs and a dynamic
-	// protection window min(40000, hardBudgetTokens/4), skipping short outputs < 600 chars and image outputs.
+	// Fold old tool outputs in batches when approaching 70% soft threshold AND reclaimable tokens >= 2,000,
+	// preserving at least the latest 3 tool outputs and a dynamic protection window min(40000, hardBudgetTokens/4),
+	// skipping short outputs < 600 chars and image outputs.
 	WatermarkSoftThresholdRatio = 0.70
 	MinReclaimableToolTokens    = 2000
 	KeepRecentToolOutputs       = 3
@@ -24,11 +25,14 @@ const (
 
 var reOverflowRefID = regexp.MustCompile(`ref_id=(ovf_[a-fA-F0-9]+)`)
 
-// WatermarkFoldOptions configures spill-before-fold archival and emergency force folding.
+// WatermarkFoldOptions configures spill-before-fold archival, multi-mark replay, and emergency force folding.
 type WatermarkFoldOptions struct {
 	// SpillOverflow persists a foldable output lacking an existing ovf_ ref_id into OverflowStore
 	// before replacing it with a compact placeholder, guaranteeing zero data loss.
 	SpillOverflow func(toolName, content string) string
+	// ClearMarks provides persisted PM-719 multi-mark cutoffs (anchored by tool_call_id)
+	// for deterministic cross-turn replay even if earlier marks were compacted out.
+	ClearMarks []store.ToolClearMark
 	// Force bypasses the 70% soft threshold and MinReclaimableToolTokens (used for emergency token-limit recovery).
 	Force bool
 	// KeepRecentOverride overrides KeepRecentToolOutputs when > 0 (e.g., 1 during emergency token-limit recovery).
@@ -40,6 +44,92 @@ type WatermarkFoldResult struct {
 	FoldedCount    int
 	ReclaimedToks  int
 	NewWatermarkID int64
+	NewClearMark   *store.ToolClearMark
+}
+
+// ResolveActiveToolClearCutoff scans persisted marks from newest to oldest and returns the index
+// of the first RoleTool message in msgs whose CallID matches a mark (Alma PM-719 compaction/toolclear.go).
+// Returns -1 when no mark exists in the current active window.
+func ResolveActiveToolClearCutoff(marks []store.ToolClearMark, msgs []llm.ChatMessage) int {
+	if len(marks) == 0 || len(msgs) == 0 {
+		return -1
+	}
+	callIDIndex := make(map[string]int, len(msgs))
+	for i, m := range msgs {
+		if m.Role == llm.RoleTool && m.ToolResult != nil && strings.TrimSpace(m.ToolResult.CallID) != "" {
+			callIDIndex[strings.TrimSpace(m.ToolResult.CallID)] = i
+		}
+	}
+	for i := len(marks) - 1; i >= 0; i-- {
+		cid := strings.TrimSpace(marks[i].ToolCallID)
+		if cid == "" {
+			continue
+		}
+		if idx, ok := callIDIndex[cid]; ok {
+			return idx
+		}
+	}
+	return -1
+}
+
+// FormatFoldedToolOutput builds the deterministic folded placeholder for a tool result so live
+// watermark folding and cross-turn message_tool_steps replay produce byte-identical strings.
+func FormatFoldedToolOutput(toolName, content, refID string) (string, int, bool) {
+	if strings.HasPrefix(strings.TrimSpace(content), "[旧工具输出已折叠：") {
+		return "", 0, false
+	}
+	runeCount := utf8.RuneCountInString(content)
+	if runeCount < MinFoldableToolOutputRunes {
+		return "", 0, false
+	}
+	refPart := ""
+	if strings.TrimSpace(refID) != "" {
+		refID = strings.TrimSpace(refID)
+		refPart = fmt.Sprintf(" · ref_id=%s，如需查看完整原文请调用 read_tool_overflow(ref_id=%q)", refID, refID)
+	}
+	replacement := fmt.Sprintf("[旧工具输出已折叠：%s · 原长 %d 字符%s]", toolName, runeCount, refPart)
+	origToks := store.EstimateTokens(content)
+	newToks := store.EstimateTokens(replacement)
+	saved := origToks - newToks
+	if saved <= 0 {
+		return "", 0, false
+	}
+	return replacement, saved, true
+}
+
+// ReplayToolClearMarks deterministically folds all foldable RoleTool messages at or before the
+// active multi-mark cutoff so replayed historical tool trajectories match live folded prefixes.
+func ReplayToolClearMarks(messages []llm.ChatMessage, marks []store.ToolClearMark, refIDByCallID map[string]string) ([]llm.ChatMessage, int) {
+	cutoffIdx := ResolveActiveToolClearCutoff(marks, messages)
+	if cutoffIdx < 0 {
+		return messages, 0
+	}
+	out := append([]llm.ChatMessage(nil), messages...)
+	folded := 0
+	for i := 0; i <= cutoffIdx && i < len(out); i++ {
+		m := out[i]
+		if m.Role != llm.RoleTool || m.ToolResult == nil || len(m.ToolResult.Images) > 0 {
+			continue
+		}
+		refID := ""
+		if match := reOverflowRefID.FindStringSubmatch(m.ToolResult.Content); len(match) == 2 {
+			refID = match[1]
+		} else if refIDByCallID != nil {
+			refID = strings.TrimSpace(refIDByCallID[m.ToolResult.CallID])
+		}
+		if refID == "" && utf8.RuneCountInString(m.ToolResult.Content) >= MinFoldableToolOutputRunes {
+			// OverflowManager.StoreOverflow uses content-addressed ovf_<sha256[:12]>, so computing
+			// the deterministic ref_id matches what live SpillOverflow produced when folded.
+			refID = store.ComputeOverflowRefID(m.ToolResult.Content)
+		}
+		if replacement, _, ok := FormatFoldedToolOutput(m.ToolResult.Name, m.ToolResult.Content, refID); ok {
+			cp := *m.ToolResult
+			cp.Content = replacement
+			out[i].ToolResult = &cp
+			folded++
+		}
+	}
+	return out, folded
 }
 
 // FoldOldToolOutputs applies watermark-based batch micro-folding to llm.ChatMessage slices
@@ -117,11 +207,17 @@ func FoldOldToolOutputsWithOptions(
 		return replacement, saved, true
 	}
 
-	// Phase 1: Deterministic replay of persisted watermark (seq <= currentWatermark),
-	// ensuring resumed/subsequent turns keep byte-identical folded prefixes even below soft threshold.
-	if currentWatermark > 0 && len(messageSeqs) > 0 {
+	// Phase 1: Deterministic replay of persisted PM-719 ClearMarks (tool_call_id cutoff).
+	// Legacy seq <= currentWatermark replay is ONLY active for pre-V2.7 segments with zero ClearMarks;
+	// once ClearMarks exist, legacy watermark replay is disabled so post-compaction replayed tool outputs
+	// can never collide with an older segment watermark.
+	clearCutoffIdx := ResolveActiveToolClearCutoff(opts.ClearMarks, res.Messages)
+	useLegacyWM := len(opts.ClearMarks) == 0 && currentWatermark > 0 && len(messageSeqs) > 0
+	if clearCutoffIdx >= 0 || useLegacyWM {
 		for i, m := range res.Messages {
-			if i >= len(messageSeqs) || messageSeqs[i] <= 0 || messageSeqs[i] > currentWatermark {
+			inClearMark := clearCutoffIdx >= 0 && i <= clearCutoffIdx
+			inLegacyWM := useLegacyWM && i < len(messageSeqs) && messageSeqs[i] > 0 && messageSeqs[i] <= currentWatermark
+			if !inClearMark && !inLegacyWM {
 				continue
 			}
 			if m.Role != llm.RoleTool || m.ToolResult == nil {
@@ -212,6 +308,10 @@ func FoldOldToolOutputsWithOptions(
 	}
 
 	// Second pass: commit fold with spill-to-OverflowStore so 600..30K outputs remain recoverable.
+	var (
+		lastFoldedCallID string
+		lastFoldedSeq    int64
+	)
 	for _, fc := range toFold {
 		tr := res.Messages[fc.msgIdx].ToolResult
 		replacement, saved, ok := buildReplacement(tr, true)
@@ -223,8 +323,21 @@ func FoldOldToolOutputsWithOptions(
 		res.Messages[fc.msgIdx].ToolResult = &cp
 		res.FoldedCount++
 		res.ReclaimedToks += saved
+		if cid := strings.TrimSpace(tr.CallID); cid != "" {
+			lastFoldedCallID = cid
+			if fc.msgIdx < len(messageSeqs) && messageSeqs[fc.msgIdx] > 0 {
+				lastFoldedSeq = messageSeqs[fc.msgIdx]
+			}
+		}
 		if fc.msgIdx < len(messageSeqs) && messageSeqs[fc.msgIdx] > res.NewWatermarkID {
 			res.NewWatermarkID = messageSeqs[fc.msgIdx]
+		}
+	}
+	if lastFoldedCallID != "" {
+		res.NewClearMark = &store.ToolClearMark{
+			ToolCallID: lastFoldedCallID,
+			ToolSeq:    lastFoldedSeq,
+			ClearedAt:  time.Now().UTC(),
 		}
 	}
 	return res

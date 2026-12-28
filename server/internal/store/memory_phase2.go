@@ -149,6 +149,12 @@ func (m *MemoryStore) DeleteMessage(_ context.Context, userID, botID, msgID stri
 		return ErrNotFound
 	}
 	delete(m.state.messages, msgID)
+	delete(m.state.messageTurnContexts, msgID)
+	for id, step := range m.state.messageToolSteps {
+		if step.AssistantMessageID == msgID {
+			delete(m.state.messageToolSteps, id)
+		}
+	}
 	// Align with PostgresStore CreateMessage (`COALESCE(MAX(seq), 0) + 1`) so deleting
 	// a silent-run placeholder never leaves a permanent seq gap that inflates unread_count.
 	var maxSeq int64
@@ -382,12 +388,15 @@ func (m *MemoryStore) CreateTopicSegment(_ context.Context, seg TopicSegment) (T
 	if seg.Status == "" {
 		seg.Status = TopicSegmentOpen
 	}
+	if seg.CompactionState == "" {
+		seg.CompactionState = CompactionStateNormal
+	}
 	if seg.CreatedAt.IsZero() {
 		seg.CreatedAt = now
 	}
 	seg.UpdatedAt = now
-	m.state.topicSegments[seg.ID] = seg
-	return seg, nil
+	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
+	return cloneTopicSegment(seg), nil
 }
 
 func (m *MemoryStore) GetOpenTopicSegment(_ context.Context, userID, botID string) (*TopicSegment, error) {
@@ -422,9 +431,12 @@ func (m *MemoryStore) UpdateTopicSegment(_ context.Context, seg TopicSegment) (T
 	if !ok || existing.UserID != seg.UserID {
 		return TopicSegment{}, ErrNotFound
 	}
+	if seg.CompactionState == "" {
+		seg.CompactionState = CompactionStateNormal
+	}
 	seg.UpdatedAt = time.Now().UTC()
-	m.state.topicSegments[seg.ID] = seg
-	return seg, nil
+	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
+	return cloneTopicSegment(seg), nil
 }
 
 func (m *MemoryStore) ListClosedTopicSegments(_ context.Context, userID, botID string, limit int) ([]TopicSegment, error) {

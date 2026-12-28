@@ -93,6 +93,7 @@ type Model struct {
 	ID                    string
 	Provider              protocol.ModelProvider
 	ProviderModelID       string
+	APIFormat             string
 	BaseURL               *string
 	APIKeyRef             string
 	DisplayName           string
@@ -113,10 +114,12 @@ type Model struct {
 }
 
 func (m Model) ToDTO() protocol.ModelDTO {
+	apiFormat := string(protocol.NormalizeModelAPIFormat(m.APIFormat))
 	return protocol.ModelDTO{
 		ID:                    m.ID,
 		Provider:              m.Provider,
 		ProviderModelID:       m.ProviderModelID,
+		APIFormat:             apiFormat,
 		DisplayName:           m.DisplayName,
 		SupportsTools:         m.SupportsTools,
 		SupportsCaching:       m.SupportsCaching,
@@ -555,4 +558,15 @@ type Store interface {
 	DeleteStreamingMessageIfEmpty(ctx context.Context, userID, botID, msgID string) (bool, error)
 	FailStreamingMessageIfStreaming(ctx context.Context, userID, botID, msgID string, updatedAt time.Time) (Message, bool, error)
 	ClearBotActiveRunIfMatch(ctx context.Context, userID, botID, expectedRunID string, now time.Time) (bool, error)
+
+	// V2.7: Immutable message_turn_contexts snapshots, checkpoint compaction state/telemetry,
+	// multi-mark tool output clearing, and cross-turn tool call trajectory persistence.
+	SaveMessageTurnContextOnce(ctx context.Context, tc MessageTurnContext) (MessageTurnContext, bool, error)
+	ListMessageTurnContextsByIDs(ctx context.Context, userID string, messageIDs []string) (map[string]MessageTurnContext, error)
+	UpdateTopicSegmentCompaction(ctx context.Context, userID, segmentID string, patch TopicSegmentCompactionPatch) (TopicSegment, error)
+	UpdateTopicSegmentPromptTelemetry(ctx context.Context, userID, segmentID string, measuredInput, estInput int64, wasCompacted bool, nextState string) error
+	AppendTopicSegmentToolClearMark(ctx context.Context, userID, segmentID string, mark ToolClearMark) error
+	SaveMessageToolSteps(ctx context.Context, userID, botID, assistantMessageID string, steps []MessageToolStep) error
+	ListMessageToolStepsByAssistantIDs(ctx context.Context, userID, botID string, assistantMessageIDs []string) (map[string][]MessageToolStep, error)
+	PruneOldCompactedToolSteps(ctx context.Context, olderThan time.Time, limit int) (int64, error)
 }

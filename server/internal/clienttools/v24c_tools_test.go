@@ -46,34 +46,50 @@ func TestV24C_CapabilityGatingAndCompanions(t *testing.T) {
 		return false
 	}
 
-	// 1. AuthorizedDirCount == 0 hides file_read/file_glob/file_grep/file_write/file_edit even when flags are true.
-	descs := prov.Descriptors(context.Background(), baseExec(&protocol.ClientCapabilitiesDTO{
+	// 1. V2.7 P1-4: Descriptors stay KV-cache-stable even when AuthorizedDirCount == 0 and ShellExec == false,
+	// while InspectTool/Execute enforce runtime permission gating with clear Chinese errors and zero WS dispatch.
+	zeroDirCtx := baseExec(&protocol.ClientCapabilitiesDTO{
 		FileRead:           true,
 		FileWrite:          true,
 		AuthorizedDirCount: 0,
 		ShellExec:          false,
-	}))
+	})
+	descs := prov.Descriptors(context.Background(), zeroDirCtx)
 	for _, id := range []string{"file_glob", "file_grep", "file_read", "file_write", "file_edit", "shell_exec", "shell_output", "shell_kill"} {
-		if hasTool(descs, id) {
-			t.Fatalf("expected %q hidden when AuthorizedDirCount=0 and ShellExec=false", id)
+		if !hasTool(descs, id) {
+			t.Fatalf("V2.7 P1-4: expected %q stably exposed in Descriptors for KV cache prefix stability", id)
+		}
+		if insp := prov.InspectTool(context.Background(), zeroDirCtx, llm.ToolCall{ID: "c-" + id, Name: id, Arguments: json.RawMessage(`{}`)}); insp.Found || insp.RequiresApproval {
+			t.Fatalf("expected InspectTool(%q) to block disabled tool without approval card, got %+v", id, insp)
+		}
+		res, err := prov.Execute(context.Background(), zeroDirCtx, llm.ToolCall{ID: "e-" + id, Name: id, Arguments: json.RawMessage(`{}`)})
+		if err != nil || !res.IsError || !strings.Contains(res.Content, "已关闭") {
+			t.Fatalf("expected Execute(%q) clear Chinese disabled error, got res=%+v err=%v", id, res, err)
 		}
 	}
 
-	// 2. FileRead + AuthorizedDirCount > 0 exposes only L1 read file tools.
-	descs = prov.Descriptors(context.Background(), baseExec(&protocol.ClientCapabilitiesDTO{
+	// 2. Partial caps (FileRead=true, FileWrite=false, ShellExec=false) keep Descriptors identical while
+	// enabling read tools and runtime-blocking write/shell tools.
+	partialCtx := baseExec(&protocol.ClientCapabilitiesDTO{
 		FileRead:             true,
 		FileWrite:            false,
 		AuthorizedDirCount:   2,
 		AuthorizedDirAliases: []string{"文档", "代码"},
-	}))
-	for _, id := range []string{"file_glob", "file_grep", "file_read"} {
+	})
+	descs = prov.Descriptors(context.Background(), partialCtx)
+	for _, id := range []string{"file_glob", "file_grep", "file_read", "file_write", "file_edit", "shell_exec"} {
 		if !hasTool(descs, id) {
-			t.Fatalf("expected %q exposed when FileRead=true and AuthorizedDirCount=2", id)
+			t.Fatalf("expected %q stably exposed in Descriptors", id)
+		}
+	}
+	for _, id := range []string{"file_glob", "file_grep", "file_read"} {
+		if insp := prov.InspectTool(context.Background(), partialCtx, llm.ToolCall{ID: "ok-" + id, Name: id, Arguments: json.RawMessage(`{"path":"文档/a.txt","pattern":"*","query":"x"}`)}); !insp.Found {
+			t.Fatalf("expected enabled %q found in InspectTool", id)
 		}
 	}
 	for _, id := range []string{"file_write", "file_edit", "shell_exec"} {
-		if hasTool(descs, id) {
-			t.Fatalf("expected %q hidden", id)
+		if insp := prov.InspectTool(context.Background(), partialCtx, llm.ToolCall{ID: "blk-" + id, Name: id, Arguments: json.RawMessage(`{}`)}); insp.Found || insp.RequiresApproval {
+			t.Fatalf("expected disabled %q blocked in InspectTool, got %+v", id, insp)
 		}
 	}
 
@@ -92,11 +108,17 @@ func TestV24C_CapabilityGatingAndCompanions(t *testing.T) {
 		}
 	}
 
-	// 4. Offline / scheduled / allow_client_tools=false hides everything.
+	// 4. V2.7: Offline keeps local tool descriptors stable when AllowClientTools=true (KV cache stability)
+	// while returning a clean offline error on Execute; scheduled / allow_client_tools=false still hide everything.
 	offCtx := baseExec(&protocol.ClientCapabilitiesDTO{FileRead: true, FileWrite: true, ShellExec: true, AuthorizedDirCount: 1})
 	offCtx.ClientOnline = false
-	if len(prov.Descriptors(context.Background(), offCtx)) != 0 {
-		t.Fatal("expected 0 descriptors when ClientOnline=false")
+	offDescs := prov.Descriptors(context.Background(), offCtx)
+	if len(offDescs) == 0 {
+		t.Fatal("V2.7: expected stable local tool descriptors even when ClientOnline=false")
+	}
+	offExecRes, offExecErr := prov.Execute(context.Background(), offCtx, llm.ToolCall{ID: "c-off", Name: "file_read", Arguments: json.RawMessage(`{"path":"a.txt"}`)})
+	if offExecErr != nil || !offExecRes.IsError || offExecRes.Content != ClientOfflineToolError {
+		t.Fatalf("expected clean ClientOfflineToolError when offline, got res=%+v err=%v", offExecRes, offExecErr)
 	}
 	schedCtx := baseExec(&protocol.ClientCapabilitiesDTO{FileRead: true, FileWrite: true, ShellExec: true, AuthorizedDirCount: 1})
 	schedCtx.IsScheduled = true
@@ -830,17 +852,22 @@ func TestV24C_Round2Alignment_LivePresenceGatingAll8Tools_AndPM6ApprovalID(t *te
 		t.Fatalf("P1-2 violation: expected 0 WS dispatches for disabled shell tools, got %d", got)
 	}
 
-	// 3b. Round 2 P0-2: ShellExec=true with AuthorizedDirCount=0 MUST hide & block shell_exec/shell_output/shell_kill with ZERO WS dispatches.
+	// 3b. Round 2 P0-2 + V2.7 P1-4: ShellExec=true with AuthorizedDirCount=0 keeps Descriptors KV-cache-stable
+	// while strictly blocking shell_exec/shell_output/shell_kill in InspectTool, Execute, and ExecuteApprovedClientTool with ZERO WS dispatches.
 	noDirsShellOn := allEnabled
 	noDirsShellOn.AuthorizedDirCount = 0
 	noDirsShellOn.AuthorizedDirAliases = nil
 	noDirsShellOn.ShellExec = true
 	pushCaps(noDirsShellOn, func(c protocol.ClientCapabilitiesDTO) bool { return c.ShellExec && c.AuthorizedDirCount == 0 })
 
+	foundShellDesc := 0
 	for _, d := range prov.Descriptors(ctx, staleAllOnCtx) {
 		if d.ID == "shell_exec" || d.ID == "shell_output" || d.ID == "shell_kill" {
-			t.Fatalf("P0-2 violation: expected %q hidden when AuthorizedDirCount=0", d.ID)
+			foundShellDesc++
 		}
+	}
+	if foundShellDesc != 3 {
+		t.Fatalf("V2.7 P1-4: expected all 3 shell descriptors stably present when AuthorizedDirCount=0, got %d", foundShellDesc)
 	}
 	for _, name := range []string{"shell_exec", "shell_output", "shell_kill"} {
 		if insp := prov.InspectTool(ctx, staleAllOnCtx, toolCalls[name]); insp.Found {

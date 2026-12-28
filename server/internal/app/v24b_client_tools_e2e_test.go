@@ -558,6 +558,7 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 		observedTools     [][]string
 		observedSys       []string
 		observedSysDyn    []string
+		observedLastUser  []string
 	)
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		mu.Lock()
@@ -568,6 +569,11 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 		observedTools = append(observedTools, names)
 		observedSys = append(observedSys, req.SystemPrefix)
 		observedSysDyn = append(observedSysDyn, req.SystemDynamic)
+		lastU := ""
+		if len(req.Messages) > 0 {
+			lastU = req.Messages[len(req.Messages)-1].CombinedText()
+		}
+		observedLastUser = append(observedLastUser, lastU)
 		mu.Unlock()
 
 		return llm.FakeStreamStep{
@@ -585,10 +591,18 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 	// Connect Device A ONLY.
 	_ = dialV24BClientWS(t, env.server.URL, token, "dev-a", fullClientCaps(protocol.ClientPermissionAllowAll))
 
-	hasAnyClientTool := func(tools []string) bool {
+	hasAnyLocalClientTool := func(tools []string) bool {
 		for _, n := range tools {
 			switch n {
-			case "ask_user_question", "todo_write", "ui_chart", "ui_widget", "screen_capture", "clipboard_read", "clipboard_write", "open_resource":
+			case "ui_chart", "ui_widget", "screen_capture", "clipboard_read", "clipboard_write", "open_resource":
+				return true
+			}
+		}
+		return false
+	}
+	hasServerUITool := func(tools []string) bool {
+		for _, n := range tools {
+			if n == "ask_user_question" || n == "todo_write" {
 				return true
 			}
 		}
@@ -669,16 +683,25 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 	if len(observedTools) != 5 {
 		t.Fatalf("expected 5 turns observed, got %d", len(observedTools))
 	}
-	for i := 0; i < 4; i++ {
-		if hasAnyClientTool(observedTools[i]) {
-			t.Fatalf("turn %d MUST hide all builtin_client tools, got %v", i+1, observedTools[i])
+	// V2.7: ask_user_question & todo_write are server-side core tools (available in interactive turns
+	// even when desktop client is offline or allow_client_tools=false, hidden only on scheduled turn 3).
+	// Local client tools stay deferred (not in step-0 core tools) and capability overview lives in user messages.
+	for i := 0; i < 5; i++ {
+		if hasAnyLocalClientTool(observedTools[i]) {
+			t.Fatalf("turn %d MUST keep local builtin_client tools deferred on step 0, got %v", i+1, observedTools[i])
+		}
+		if observedSysDyn[i] != "" {
+			t.Fatalf("turn %d expected empty SystemDynamic in V2.7, got %q", i+1, observedSysDyn[i])
 		}
 	}
-	if !hasAnyClientTool(observedTools[4]) {
-		t.Fatalf("turn 5 (dev-a online + allow_client_tools=true) expected client core tools visible, got %v", observedTools[4])
+	if !hasServerUITool(observedTools[0]) || !hasServerUITool(observedTools[1]) || !hasServerUITool(observedTools[3]) || !hasServerUITool(observedTools[4]) {
+		t.Fatalf("V2.7: interactive turns expected ask_user_question/todo_write available regardless of ClientOnline/AllowClientTools")
 	}
-	if !strings.Contains(observedSysDyn[3], "已关闭") {
-		t.Fatalf("turn 4 (allow_client_tools=false) expected capability overview notice in SystemDynamic, got: %s", observedSysDyn[3])
+	if hasServerUITool(observedTools[2]) {
+		t.Fatalf("turn 3 (scheduled) MUST hide ask_user_question/todo_write, got %v", observedTools[2])
+	}
+	if !strings.Contains(observedLastUser[3], "已关闭") {
+		t.Fatalf("turn 4 (allow_client_tools=false) expected capability overview notice in user <available_capabilities>, got: %s", observedLastUser[3])
 	}
 	if observedSys[3] != observedSys[4] {
 		t.Fatalf("expected cached SystemPrefix to remain byte-identical across allow_client_tools toggle")
@@ -806,7 +829,7 @@ func TestV24B_E2E_ScreenCaptureMultimodal_TieredVsAllowAllReceipt_AndApprovalSto
 		DisplayName:     "Claude Sonnet 4 Vision",
 		SupportsVision:  true,
 		SupportsTools:   true,
-		SupportsCaching: true,
+		SupportsCaching: protocol.BoolPtr(true),
 		ContextWindow:   200000,
 		MaxOutputTokens: 4096,
 		IsEnabled:       true,

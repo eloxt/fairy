@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/eloxt/fairy/server/internal/config"
@@ -19,14 +20,16 @@ import (
 // Router dispatches LLM streaming and embedding calls to the configured provider adapter
 // and optionally records immutable 4-dimensional token usage snapshots into usage_ledger.
 type Router struct {
-	providers      map[protocol.ModelProvider]Provider
-	openaiEmbedder Embedder
-	geminiEmbedder Embedder
-	customEmbedder Embedder
-	secretKey      string
-	store          store.Store
-	usageSvc       *usage.Service
-	cacheCompat    *CacheCompatStore
+	providers       map[protocol.ModelProvider]Provider
+	customProviders map[protocol.ModelProvider]bool
+	openaiResponses Provider
+	openaiEmbedder  Embedder
+	geminiEmbedder  Embedder
+	customEmbedder  Embedder
+	secretKey       string
+	store           store.Store
+	usageSvc        *usage.Service
+	cacheCompat     *ProviderCompatStore
 }
 
 func NewRouter(st store.Store, usageSvc *usage.Service, httpClient *http.Client) *Router {
@@ -36,11 +39,13 @@ func NewRouter(st store.Store, usageSvc *usage.Service, httpClient *http.Client)
 			protocol.ProviderOpenAICompat: NewOpenAICompatProvider(httpClient),
 			protocol.ProviderGemini:       NewGeminiProvider(httpClient),
 		},
-		openaiEmbedder: NewOpenAIEmbedder(httpClient),
-		geminiEmbedder: NewGeminiEmbedder(httpClient),
-		store:          st,
-		usageSvc:       usageSvc,
-		cacheCompat:    NewCacheCompatStore(nil),
+		customProviders: make(map[protocol.ModelProvider]bool),
+		openaiResponses: NewOpenAIResponsesProvider(httpClient),
+		openaiEmbedder:  NewOpenAIEmbedder(httpClient),
+		geminiEmbedder:  NewGeminiEmbedder(httpClient),
+		store:           st,
+		usageSvc:        usageSvc,
+		cacheCompat:     NewProviderCompatStore(nil),
 	}
 }
 
@@ -49,7 +54,14 @@ func (r *Router) SetSecretKey(secretKey string) {
 }
 
 func (r *Router) SetStateCache(cache realtime.StateCache) {
-	r.cacheCompat = NewCacheCompatStore(cache)
+	r.cacheCompat = NewProviderCompatStore(cache)
+}
+
+func (r *Router) CompatStore() *ProviderCompatStore {
+	if r == nil {
+		return nil
+	}
+	return r.cacheCompat
 }
 
 func (r *Router) InvalidateCacheCompat(ctx context.Context, model store.Model) {
@@ -62,7 +74,15 @@ func (r *Router) RegisterProvider(kind protocol.ModelProvider, p Provider) {
 	if r.providers == nil {
 		r.providers = make(map[protocol.ModelProvider]Provider)
 	}
+	if r.customProviders == nil {
+		r.customProviders = make(map[protocol.ModelProvider]bool)
+	}
 	r.providers[kind] = p
+	r.customProviders[kind] = true
+}
+
+func (r *Router) RegisterOpenAIResponsesProvider(p Provider) {
+	r.openaiResponses = p
 }
 
 func (r *Router) SetEmbedder(e Embedder) {
@@ -70,8 +90,7 @@ func (r *Router) SetEmbedder(e Embedder) {
 }
 
 func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamChunk, error) {
-	p, ok := r.providers[req.Model.Provider]
-	if !ok {
+	if _, ok := r.providers[req.Model.Provider]; !ok {
 		return nil, fmt.Errorf("unsupported LLM provider %q", req.Model.Provider)
 	}
 	if strings.HasPrefix(strings.TrimSpace(req.Model.APIKeyRef), "enc:v1:") {
@@ -82,28 +101,107 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 		req.Model.APIKeyRef = plainKey
 	}
 
-	if r.cacheCompat != nil && !req.DisableCacheControl && req.Model.SupportsCaching {
-		if r.cacheCompat.IsDowngraded(ctx, req.Model) {
-			req.DisableCacheControl = true
+	curReq := req
+	refused := make(map[CompatParam]bool)
+	for p, v := range req.RefusedParams {
+		if v && IsAllowedCompatParam(p) {
+			refused[p] = true
 		}
 	}
+	if r.cacheCompat != nil {
+		for p, v := range r.cacheCompat.GetRefused(ctx, curReq.Model) {
+			if v && IsAllowedCompatParam(p) {
+				refused[p] = true
+			}
+		}
+	}
+	if refused[ParamCacheControl] {
+		curReq.DisableCacheControl = true
+	}
+	curReq.RefusedParams = refused
 
-	// Allow up to 1 cache_control downgrade AND up to 1 image-strip retry independently (total <= 2).
-	curReq := req
-	cacheRetried := false
+	normBaseURL := NormalizeCompatBaseURL(curReq.Model.Provider, curReq.Model.BaseURL)
+	responsesFallback := false
+	paramRetries := 0
 	imageRetried := false
+
+	selectProvider := func() Provider {
+		if curReq.Model.Provider == protocol.ProviderOpenAICompat &&
+			!r.customProviders[protocol.ProviderOpenAICompat] &&
+			r.openaiResponses != nil &&
+			!responsesFallback &&
+			shouldUseOpenAIResponses(curReq.Model, curReq.RefusedParams) {
+			return r.openaiResponses
+		}
+		return r.providers[curReq.Model.Provider]
+	}
+
 	tryDowngrade := func(err error) bool {
 		if err == nil {
 			return false
 		}
-		if !cacheRetried && !curReq.DisableCacheControl && curReq.Model.SupportsCaching && errors.Is(err, ErrCacheControlUnsupported) {
-			cacheRetried = true
+
+		var respErr *ResponsesUnsupportedError
+		if errors.As(err, &respErr) && !responsesFallback && curReq.Model.Provider == protocol.ProviderOpenAICompat {
+			responsesFallback = true
+			curReq.RefusedParams[ParamResponsesUnsupported] = true
 			if r.cacheCompat != nil {
-				r.cacheCompat.MarkDowngraded(ctx, curReq.Model)
+				r.cacheCompat.MarkRefused(ctx, curReq.Model, ParamResponsesUnsupported)
 			}
-			curReq.DisableCacheControl = true
+			slog.Warn("llm_param_refused_downgraded",
+				"base_url", normBaseURL,
+				"model", curReq.Model.ProviderModelID,
+				"param", string(ParamResponsesUnsupported),
+				"http_status", respErr.StatusCode,
+			)
 			return true
 		}
+
+		var paramErr *ParamRefusedError
+		if errors.As(err, &paramErr) && paramRetries < maxParamRefusedRetries {
+			var newlyRefused []CompatParam
+			for _, p := range paramErr.Params {
+				if IsAllowedCompatParam(p) && !curReq.RefusedParams[p] {
+					newlyRefused = append(newlyRefused, p)
+				}
+			}
+			if len(newlyRefused) > 0 {
+				paramRetries++
+				if r.cacheCompat != nil {
+					r.cacheCompat.MarkRefused(ctx, curReq.Model, newlyRefused...)
+				}
+				for _, p := range newlyRefused {
+					curReq.RefusedParams[p] = true
+					if p == ParamCacheControl {
+						curReq.DisableCacheControl = true
+					}
+					slog.Warn("llm_param_refused_downgraded",
+						"base_url", normBaseURL,
+						"model", curReq.Model.ProviderModelID,
+						"param", string(p),
+						"http_status", paramErr.StatusCode,
+					)
+				}
+				return true
+			}
+		}
+
+		// Legacy ErrCacheControlUnsupported compatibility (including mock providers in tests).
+		if paramRetries < maxParamRefusedRetries && !curReq.DisableCacheControl && curReq.effectiveSupportsCaching() && errors.Is(err, ErrCacheControlUnsupported) {
+			paramRetries++
+			curReq.DisableCacheControl = true
+			curReq.RefusedParams[ParamCacheControl] = true
+			if r.cacheCompat != nil {
+				r.cacheCompat.MarkRefused(ctx, curReq.Model, ParamCacheControl)
+			}
+			slog.Warn("llm_param_refused_downgraded",
+				"base_url", normBaseURL,
+				"model", curReq.Model.ProviderModelID,
+				"param", string(ParamCacheControl),
+			)
+			return true
+		}
+
 		if !imageRetried && HasImageInput(curReq.Messages) && IsImageInputRejectionError(err) {
 			imageRetried = true
 			slog.Warn("llm upstream rejected image input; retrying single request without images",
@@ -121,7 +219,7 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 		err error
 	)
 	for {
-		ch, err = p.Stream(ctx, curReq)
+		ch, err = selectProvider().Stream(ctx, curReq)
 		if err == nil {
 			break
 		}
@@ -130,14 +228,9 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 		}
 	}
 
-	needFirstChunkProbe := (!cacheRetried && !curReq.DisableCacheControl && curReq.Model.SupportsCaching) ||
-		(!imageRetried && HasImageInput(curReq.Messages))
-	if !needFirstChunkProbe {
-		return ch, nil
-	}
-
-	// Probe the very first SSE event before emitting any delta so HTTP 200 relays returning an
-	// immediate cache_control or image-rejection error transparently downgrade and retry.
+	// Probe the very first SSE chunk before emitting any Delta or ToolCall so HTTP 200 relays
+	// returning an immediate param-refusal, responses-mismatch, or image-rejection error
+	// transparently downgrade and retry without leaking partial errors to callers.
 	out := make(chan StreamChunk, 32)
 	go func() {
 		defer close(out)
@@ -155,7 +248,7 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 				}()
 				var retryErr error
 				for {
-					curCh, retryErr = p.Stream(ctx, curReq)
+					curCh, retryErr = selectProvider().Stream(ctx, curReq)
 					if retryErr == nil {
 						break
 					}
@@ -185,6 +278,51 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 		}
 	}()
 	return out, nil
+}
+
+func shouldUseOpenAIResponses(model store.Model, refused map[CompatParam]bool) bool {
+	apiFmt := protocol.NormalizeModelAPIFormat(model.APIFormat)
+	if apiFmt == protocol.ModelAPIFormatOpenAIChat {
+		return false
+	}
+	if refused != nil && refused[ParamResponsesUnsupported] {
+		return false
+	}
+	if apiFmt == protocol.ModelAPIFormatOpenAIResponses {
+		return true
+	}
+	// api_format == "auto": prefer /responses for official OpenAI endpoints or native Responses model families.
+	return isOfficialOpenAIBaseURL(model.BaseURL) || isResponsesNativeModelFamily(model.ProviderModelID)
+}
+
+func isOfficialOpenAIBaseURL(baseURL *string) bool {
+	if baseURL == nil || strings.TrimSpace(*baseURL) == "" {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(*baseURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "api.openai.com" || strings.HasSuffix(host, ".openai.com")
+}
+
+func isResponsesNativeModelFamily(modelID string) bool {
+	bare := bareModelName(modelID)
+	if bare == "" {
+		return false
+	}
+	for _, prefix := range []string{"gpt-5", "gpt-4.1"} {
+		if strings.HasPrefix(bare, prefix) {
+			return true
+		}
+	}
+	for _, prefix := range []string{"o3", "o4"} {
+		if bare == prefix || strings.HasPrefix(bare, prefix+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Router) Embed(ctx context.Context, req EmbedRequest) (EmbedResponse, error) {

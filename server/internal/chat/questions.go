@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -661,9 +662,14 @@ func (s *Service) executeQuestionResumeRun(
 		resumedSeqs []int64
 		nextToolSeq int64
 	)
-	if len(cont.Pending.MessageSeqs) == len(cont.Pending.Messages) && cont.Pending.NextToolSeq > 0 {
+	if len(cont.Pending.MessageSeqs) == len(cont.Pending.Messages) {
 		resumedSeqs = append([]int64(nil), cont.Pending.MessageSeqs...)
 		nextToolSeq = cont.Pending.NextToolSeq
+		for _, s := range resumedSeqs {
+			if s > nextToolSeq {
+				nextToolSeq = s
+			}
+		}
 		if nextToolSeq < cont.Pending.ToolOutputsClearedThrough {
 			nextToolSeq = cont.Pending.ToolOutputsClearedThrough
 		}
@@ -676,6 +682,9 @@ func (s *Service) executeQuestionResumeRun(
 			}
 		}
 	}
+
+	compactionCeiling := chatctx.ResolveCompactionCeiling(bgCtx, s.store)
+	compactionBudgets := chatctx.ComputeCompactionBudgets(model.ContextWindow, model.MaxOutputTokens, compactionCeiling)
 
 	var deferredErrPayload any
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
@@ -692,9 +701,10 @@ func (s *Service) executeQuestionResumeRun(
 			ClientInstanceID:    resolvedInstanceID,
 			ClientOnline:        clientOnline,
 			ClientPlatform:      clientPlatform,
-			ClientCapabilities: clientCaps,
-			LoadedTools:        cont.Pending.LoadedTools,
-			LegacyEagerTools:   s.legacyEagerTools,
+			ClientCapabilities:  clientCaps,
+			LoadedTools:         cont.Pending.LoadedTools,
+			FreezeToolExpansion: cont.Pending.FreezeToolExpansion,
+			LegacyEagerTools:    s.legacyEagerTools,
 		},
 		SystemPrefix:            cont.Pending.SystemPrefix,
 		SystemDynamic:           cont.Pending.SystemDynamic,
@@ -704,25 +714,49 @@ func (s *Service) executeQuestionResumeRun(
 		InitialContent:          cont.Pending.PrefixContent,
 		PendingToolCalls:        cont.Pending.RemainingToolCalls,
 		InitialLoadedTools:      cont.Pending.LoadedTools,
+		FreezeToolExpansion:     cont.Pending.FreezeToolExpansion,
+		CompactionState:         cont.Pending.CompactionState,
 		InitialUIBlocks:         cont.UIBlocks,
 		InitialTodoItems:        cont.TodoItems,
 		OverflowManager:         s.overflowMgr,
-		ContextHardBudgetTokens: chatctx.ComputeHardContextBudget(model.ContextWindow),
+		ContextHardBudgetTokens: compactionBudgets.EffectiveWindow,
 		InitialToolWatermark:    cont.Pending.ToolOutputsClearedThrough,
+		InitialToolClearMarks:   cont.Pending.ToolClearMarks,
+		InitialToolSteps:        appendResumedToolResultsToSteps(cont.Pending.ToolSteps, resumedMsgs, len(cont.Pending.Messages), resumedSeqs),
 		MessageSeqs:             resumedSeqs,
 		NextToolSeq:             nextToolSeq,
-		FoldToolOutputs:         s.makeToolOutputFolder(bgCtx, bot.UserID, bot.ID),
+		PrefixDiagCache:         s.prefixDiagCache,
+		FoldToolOutputsV27:      s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if segID != "" {
-				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, segID, loaded, nil)
+				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if _, err := s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, segID, loaded, nil); err != nil {
+					slog.Warn("persist_topic_segment_loaded_tools_failed",
+						"user_id", bot.UserID,
+						"bot_id", bot.ID,
+						"segment_id", segID,
+						"err", err,
+					)
+				}
 			}
 		},
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
 			if segID != "" && clearedThrough > 0 {
+				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
 				wt := clearedThrough
-				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, segID, nil, &wt)
+				if _, err := s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, segID, nil, &wt); err != nil {
+					slog.Warn("persist_topic_segment_watermark_failed",
+						"user_id", bot.UserID,
+						"bot_id", bot.ID,
+						"segment_id", segID,
+						"err", err,
+					)
+				}
 			}
 		},
+		OnToolClearMark: s.makeToolClearMarkRecorder(bot.UserID, segID),
 		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
 			_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, blocks)
 		},
@@ -749,6 +783,16 @@ func (s *Service) executeQuestionResumeRun(
 		},
 	})
 
+	if segID != "" {
+		prevState := strings.TrimSpace(cont.Pending.CompactionState)
+		if seg, sErr := s.store.GetTopicSegmentByID(bgCtx, bot.UserID, segID); sErr == nil && strings.TrimSpace(seg.CompactionState) != "" {
+			prevState = seg.CompactionState
+		}
+		if prevState == "" {
+			prevState = store.CompactionStateNormal
+		}
+		s.recordTurnPromptTelemetry(bot.UserID, segID, prevState, compactionBudgets.TriggerTokens, false, result)
+	}
 	if len(cont.ToolTraces) > 0 {
 		result.ToolTraces = append(append([]protocol.ToolTraceDTO(nil), cont.ToolTraces...), result.ToolTraces...)
 	}

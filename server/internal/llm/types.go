@@ -19,6 +19,8 @@ var (
 	ErrCutoffToolCall = errors.New("tool call stream cut off before completion")
 	// ErrCacheControlUnsupported indicates upstream rejected prompt caching cache_control fields.
 	ErrCacheControlUnsupported = errors.New("upstream rejected cache_control")
+	// ErrResponsesUnsupported indicates upstream does not support the OpenAI Responses API (/responses).
+	ErrResponsesUnsupported = errors.New("upstream does not support OpenAI Responses API")
 )
 
 type RunawayToolArgsError struct {
@@ -60,6 +62,24 @@ func (e *CacheControlUnsupportedError) Error() string {
 }
 
 func (e *CacheControlUnsupportedError) Unwrap() error { return ErrCacheControlUnsupported }
+
+type ResponsesUnsupportedError struct {
+	StatusCode int
+	Detail     string
+}
+
+func (e *ResponsesUnsupportedError) Error() string {
+	return fmt.Sprintf("%s (http=%d): %s", ErrResponsesUnsupported.Error(), e.StatusCode, e.Detail)
+}
+
+func (e *ResponsesUnsupportedError) Unwrap() error { return ErrResponsesUnsupported }
+
+// ReasoningItem holds an opaque encrypted reasoning item returned by OpenAI Responses API
+// for stateless same-turn multi-step passthrough (never serialized to DB or logs).
+type ReasoningItem struct {
+	ID               string `json:"id,omitempty"`
+	EncryptedContent string `json:"encrypted_content,omitempty"`
+}
 
 type Role string
 
@@ -105,11 +125,12 @@ type ContentPart struct {
 }
 
 type ChatMessage struct {
-	Role       Role          `json:"role"`
-	Content    string        `json:"content"`
-	Parts      []ContentPart `json:"parts,omitempty"`
-	ToolCalls  []ToolCall    `json:"tool_calls,omitempty"`
-	ToolResult *ToolResult   `json:"tool_result,omitempty"`
+	Role           Role            `json:"role"`
+	Content        string          `json:"content"`
+	Parts          []ContentPart   `json:"parts,omitempty"`
+	ToolCalls      []ToolCall      `json:"tool_calls,omitempty"`
+	ToolResult     *ToolResult     `json:"tool_result,omitempty"`
+	ReasoningItems []ReasoningItem `json:"-"` // Stateless OpenAI Responses encrypted reasoning passthrough; never serialized to DB/logs
 }
 
 // HasImageParts reports whether the message carries at least one non-empty image part.
@@ -155,16 +176,34 @@ func (u TokenUsage) IsZero() bool {
 }
 
 type StreamRequest struct {
-	Model               store.Model
-	SystemPrefix        string
-	SystemDynamic       string // Dynamic system block (e.g. [可用能力概览]); kept outside cached SystemPrefix block 0
-	CacheKey            string // Anonymized prompt cache routing key (e.g. sha256(user:bot:seg)[:24])
-	Tools               []ToolDefinition
-	Messages            []ChatMessage
-	MaxTokens           int
-	Temperature         *float64
-	DisableThinking     bool // Background auxiliary calls always set true
-	DisableCacheControl bool // Relay compatibility downgrade switch
+	Model                store.Model
+	SystemPrefix         string
+	SystemDynamic        string // Dynamic system block (e.g. [可用能力概览]); kept outside cached SystemPrefix block 0
+	CacheKey             string // Anonymized prompt cache routing key (e.g. fairy_<sha256(user:bot)[:24]>)
+	PromptCacheRetention string // Optional OpenAI prompt_cache_retention value (e.g. "24h")
+	ToolChoice           string // Optional tool_choice override ("", "auto", "none")
+	SupportsCaching      bool   // Optional request-level prompt caching override (providers also inspect Model.SupportsCaching)
+	Tools                []ToolDefinition
+	Messages             []ChatMessage
+	MaxTokens            int
+	Temperature          *float64
+	DisableThinking      bool                 // Background auxiliary calls always set true
+	DisableCacheControl  bool                 // Relay compatibility downgrade switch
+	RefusedParams        map[CompatParam]bool // Per-(baseURL, model) downgraded optional parameters
+}
+
+func (r StreamRequest) isParamRefused(p CompatParam) bool {
+	if r.RefusedParams != nil && r.RefusedParams[p] {
+		return true
+	}
+	if p == ParamCacheControl && r.DisableCacheControl {
+		return true
+	}
+	return false
+}
+
+func (r StreamRequest) effectiveSupportsCaching() bool {
+	return r.Model.SupportsCaching || r.SupportsCaching
 }
 
 // CombineSystemPrompt joins SystemPrefix and SystemDynamic for providers that accept a single system text block.
@@ -299,12 +338,13 @@ func IsImageInputRejectionError(err error) bool {
 }
 
 type StreamChunk struct {
-	Delta      string
-	ToolCall   *ToolCall
-	Usage      *TokenUsage
-	StopReason string
-	Done       bool
-	Err        error
+	Delta         string
+	ToolCall      *ToolCall
+	ReasoningItem *ReasoningItem
+	Usage         *TokenUsage
+	StopReason    string
+	Done          bool
+	Err           error
 }
 
 // Provider streams completion tokens and tool calls from a backing LLM API.

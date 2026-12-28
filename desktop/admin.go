@@ -141,22 +141,10 @@ func renderAdminViewBody(sh *ShellUI) {
 }
 
 func refreshAdminAndUserModels(ctx context.Context, sh *ShellUI) {
-	_ = sh.App.LoadAdminAll(ctx)
-	userModels, err := sh.App.Client.ListModels(ctx)
-	sh.App.RunOnUI(func() {
-		var enabledFromAdmin []protocol.ModelDTO
-		for _, m := range sh.App.AdminModels.Peek() {
-			if m.IsEnabled && m.Provider != protocol.ProviderEmbedding {
-				enabledFromAdmin = append(enabledFromAdmin, m.ModelDTO)
-			}
-		}
-		nextModels := enabledFromAdmin
-		if err == nil && (len(userModels) > 0 || len(enabledFromAdmin) == 0) {
-			nextModels = userModels
-		}
-		sh.App.Models.Set(nextModels)
-		sh.App.SyncActiveModelVisionOnUI(nextModels)
-	})
+	if sh == nil || sh.App == nil {
+		return
+	}
+	_ = sh.App.RefreshAdminAndUserModels(ctx)
 }
 
 func providerIndexFromModelProvider(p protocol.ModelProvider) int {
@@ -195,6 +183,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 	editAPIKeyMasked := ui.NewSignal("")
 
 	providerIdx := ui.NewSignal(0) // 0=Anthropic, 1=OpenAI 兼容, 2=Gemini
+	apiFormat := ui.NewSignal(string(protocol.ModelAPIFormatAuto))
 	baseURL := ui.NewSignal("")
 	apiKey := ui.NewSignal("")
 	apiKeyRef := ui.NewSignal("")
@@ -207,7 +196,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 	pCRUSD := ui.NewSignal("0.00")
 	pCWUSD := ui.NewSignal("0.00")
 	supportsTools := ui.NewSignal(true)
-	supportsCaching := ui.NewSignal(true)
+	supportsCaching := ui.NewSignal(false)
 	supportsVision := ui.NewSignal(false)
 	activateOnSave := ui.NewSignal(true)
 
@@ -229,12 +218,46 @@ func renderAdminModelsTab(sh *ShellUI) {
 	var modalGen uint64
 	var discoverSeq uint64
 	var lookupSeq uint64
-	suppressProviderWatch := false
+	var tabAlive atomic.Bool
+	tabAlive.Store(true)
+
+	lastExpectedProviderIdx := 0
+	lastExpectedCaching := supportsCaching.Peek()
+	supportsCachingTouched := false
+	supportsCachingFromCatalog := false
+	lastCatalogMatchedModelID := ""
 	suppressDiscoveredWatch := false
 	displayNameAutoFilled := false
 
 	deleteConfirmOpen := ui.NewSignal(false)
 	pendingDeleteModel := ui.NewSignalFunc[*protocol.AdminModelDTO](nil, nil)
+
+	sh.BindBlockingModal(modalOpen)
+	sh.BindBlockingModal(deleteConfirmOpen)
+
+	currentAccountID := func() string {
+		if u := sh.App.CurrentUser.Peek(); u != nil {
+			return u.ID
+		}
+		return ""
+	}
+
+	setProviderIdxProgrammatic := func(idx int) {
+		lastExpectedProviderIdx = idx
+		providerIdx.Set(idx)
+	}
+
+	setSupportsCachingProgrammatic := func(v bool) {
+		lastExpectedCaching = v
+		supportsCaching.Set(v)
+	}
+
+	syncInferredSupportsCaching := func(prov protocol.ModelProvider, rawModelID string) {
+		if modalMode.Peek() != "create" || supportsCachingTouched || supportsCachingFromCatalog {
+			return
+		}
+		setSupportsCachingProgrammatic(protocol.InferDefaultSupportsCaching(prov, rawModelID))
+	}
 
 	countSavedChatModels := func() int {
 		n := 0
@@ -250,16 +273,19 @@ func renderAdminModelsTab(sh *ShellUI) {
 		modalGen++
 		discoverSeq++
 		lookupSeq++
-		suppressProviderWatch = true
 		suppressDiscoveredWatch = true
 		displayNameAutoFilled = false
+		supportsCachingTouched = false
+		supportsCachingFromCatalog = false
+		lastCatalogMatchedModelID = ""
 
 		modalMode.Set("create")
 		editingID.Set("")
 		editingWasActive.Set(false)
 		editHasAPIKey.Set(false)
 		editAPIKeyMasked.Set("")
-		providerIdx.Set(0)
+		setProviderIdxProgrammatic(0)
+		apiFormat.Set(string(protocol.ModelAPIFormatAuto))
 		baseURL.Set("")
 		apiKey.Set("")
 		apiKeyRef.Set("")
@@ -272,7 +298,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		pCRUSD.Set("0.00")
 		pCWUSD.Set("0.00")
 		supportsTools.Set(true)
-		supportsCaching.Set(true)
+		setSupportsCachingProgrammatic(false)
 		supportsVision.Set(false)
 		activateOnSave.Set(countSavedChatModels() == 0)
 
@@ -290,7 +316,6 @@ func renderAdminModelsTab(sh *ShellUI) {
 		modalErr.Set("")
 		modalSaving.Set(false)
 
-		suppressProviderWatch = false
 		suppressDiscoveredWatch = false
 	}
 
@@ -306,7 +331,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}
 	})
 
-	applyCatalogMatch := func(match *protocol.ModelCatalogLookupMatch, fallbackID string) {
+	applyCatalogMatch := func(match *protocol.ModelCatalogLookupMatch, fallbackID string, explicitLookup bool) {
 		if match == nil {
 			return
 		}
@@ -329,11 +354,16 @@ func renderAdminModelsTab(sh *ShellUI) {
 		pCRUSD.Set(formatUSDPerMillionInput(match.PriceCacheReadMicros))
 		pCWUSD.Set(formatUSDPerMillionInput(match.PriceCacheWriteMicros))
 		supportsTools.Set(match.SupportsTools)
-		supportsCaching.Set(match.SupportsCaching)
+		if explicitLookup || !supportsCachingTouched {
+			setSupportsCachingProgrammatic(match.SupportsCaching)
+			supportsCachingFromCatalog = true
+			supportsCachingTouched = false
+		}
+		lastCatalogMatchedModelID = strings.TrimSpace(fallbackID)
 		supportsVision.Set(match.SupportsVision)
 	}
 
-	triggerCatalogLookup := func(prov protocol.ModelProvider, rawModelID string) {
+	triggerCatalogLookup := func(prov protocol.ModelProvider, rawModelID string, explicitLookup bool) {
 		mid := strings.TrimSpace(rawModelID)
 		if mid == "" {
 			lookupSeq++
@@ -345,17 +375,19 @@ func renderAdminModelsTab(sh *ShellUI) {
 		myGen := modalGen
 		lookupSeq++
 		mySeq := lookupSeq
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
 		lookupLoading.Set(true)
 		lookupMatched.Set(false)
 		lookupMessage.Set("")
 
-		go func(p protocol.ModelProvider, id string, gen, seq uint64) {
-			resp, err := sh.App.LookupAdminModelCatalog(context.Background(), protocol.LookupModelMetadataRequest{
+		go func(p protocol.ModelProvider, id string, explicit bool, gen, seq uint64, uid string, reqCtx context.Context) {
+			resp, err := sh.App.LookupAdminModelCatalog(reqCtx, protocol.LookupModelMetadataRequest{
 				Provider: p,
 				ModelID:  id,
 			})
 			sh.App.RunOnUI(func() {
-				if !modalOpen.Peek() || modalGen != gen || lookupSeq != seq {
+				if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || lookupSeq != seq || currentAccountID() != uid {
 					return
 				}
 				lookupLoading.Set(false)
@@ -364,6 +396,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 				}
 				if err != nil {
 					lookupMatched.Set(false)
+					supportsCachingFromCatalog = false
+					lastCatalogMatchedModelID = ""
+					syncInferredSupportsCaching(p, id)
 					lookupMessage.Set("未匹配到 models.dev 参数，请核对或手动填写（可随时保存）")
 					tuningExpanded.Set(true)
 					return
@@ -371,11 +406,14 @@ func renderAdminModelsTab(sh *ShellUI) {
 				if resp.Found && resp.Match != nil {
 					lookupMatched.Set(true)
 					lookupMessage.Set("")
-					applyCatalogMatch(resp.Match, id)
+					applyCatalogMatch(resp.Match, id, explicit)
 					tuningExpanded.Set(false)
 					return
 				}
 				lookupMatched.Set(false)
+				supportsCachingFromCatalog = false
+				lastCatalogMatchedModelID = ""
+				syncInferredSupportsCaching(p, id)
 				msg := strings.TrimSpace(resp.Message)
 				if msg == "" {
 					msg = "未匹配到 models.dev 参数，请核对或手动填写（可随时保存）"
@@ -383,7 +421,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				lookupMessage.Set(msg)
 				tuningExpanded.Set(true)
 			})
-		}(prov, mid, myGen, mySeq)
+		}(prov, mid, explicitLookup, myGen, mySeq, startUID, sessCtx)
 	}
 
 	triggerDiscoverModels := func() {
@@ -403,13 +441,15 @@ func renderAdminModelsTab(sh *ShellUI) {
 		myGen := modalGen
 		discoverSeq++
 		mySeq := discoverSeq
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
 		discoverLoading.Set(true)
 		discoverErr.Set("")
 
-		go func(r protocol.DiscoverModelsRequest, gen, seq uint64) {
-			resp, err := sh.App.DiscoverAdminModels(context.Background(), r)
+		go func(r protocol.DiscoverModelsRequest, gen, seq uint64, uid string, reqCtx context.Context) {
+			resp, err := sh.App.DiscoverAdminModels(reqCtx, r)
 			sh.App.RunOnUI(func() {
-				if !modalOpen.Peek() || modalGen != gen || discoverSeq != seq {
+				if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || discoverSeq != seq || currentAccountID() != uid {
 					return
 				}
 				discoverLoading.Set(false)
@@ -442,22 +482,24 @@ func renderAdminModelsTab(sh *ShellUI) {
 				selectedDiscoveredID.Set(chosenID)
 				modelID.Set(chosenID)
 				suppressDiscoveredWatch = false
+				syncInferredSupportsCaching(r.Provider, chosenID)
 
-				triggerCatalogLookup(r.Provider, chosenID)
+				triggerCatalogLookup(r.Provider, chosenID, false)
 			})
-		}(req, myGen, mySeq)
+		}(req, myGen, mySeq, startUID, sessCtx)
 	}
 
-	// Switching provider in Create mode clears previous discovered models and invalidates stale async requests
+	// Switching provider in Create mode clears previous discovered models, resets api_format, and invalidates stale async requests
 	providerWatchInit := false
 	ui.Watch(providerIdx.Get, func(idx, prev int) {
 		if !providerWatchInit {
 			providerWatchInit = true
 			return
 		}
-		if suppressProviderWatch || idx == prev {
+		if idx == lastExpectedProviderIdx || idx == prev {
 			return
 		}
+		lastExpectedProviderIdx = idx
 		discoverSeq++
 		lookupSeq++
 		discoverLoading.Set(false)
@@ -470,6 +512,41 @@ func renderAdminModelsTab(sh *ShellUI) {
 		lookupLoading.Set(false)
 		lookupMatched.Set(false)
 		lookupMessage.Set("")
+		apiFormat.Set(string(protocol.ModelAPIFormatAuto))
+		supportsCachingFromCatalog = false
+		lastCatalogMatchedModelID = ""
+		syncInferredSupportsCaching(modelProviderFromIndex(idx), modelID.Peek())
+	})
+
+	// Typing or changing model ID in Create mode keeps supportsCaching synced to InferDefaultSupportsCaching
+	// unless the user explicitly toggled the switch or the current model ID matched the catalog.
+	modelIDWatchInit := false
+	ui.Watch(modelID.Get, func(val, prev string) {
+		if !modelIDWatchInit {
+			modelIDWatchInit = true
+			return
+		}
+		if val == prev || modalMode.Peek() != "create" {
+			return
+		}
+		if strings.TrimSpace(val) != lastCatalogMatchedModelID {
+			supportsCachingFromCatalog = false
+		}
+		syncInferredSupportsCaching(modelProviderFromIndex(providerIdx.Peek()), val)
+	})
+
+	// Detect explicit user toggles on the supportsCaching switch without racing MyGo handler batching.
+	cachingWatchInit := false
+	ui.Watch(supportsCaching.Get, func(val, prev bool) {
+		if !cachingWatchInit {
+			cachingWatchInit = true
+			return
+		}
+		if val == lastExpectedCaching {
+			return
+		}
+		supportsCachingTouched = true
+		lastExpectedCaching = val
 	})
 
 	// Selecting a discovered model updates modelID and triggers catalog lookup
@@ -483,7 +560,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			return
 		}
 		modelID.Set(val)
-		triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), val)
+		triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), val, false)
 	})
 
 	openAddModal := func() {
@@ -495,13 +572,13 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 	openEditModal := func(m protocol.AdminModelDTO) {
 		resetModalTransient()
-		suppressProviderWatch = true
 		modalMode.Set("edit")
 		editingID.Set(m.ID)
 		editingWasActive.Set(m.IsEnabled)
 		editHasAPIKey.Set(m.HasAPIKey)
 		editAPIKeyMasked.Set(m.APIKeyMasked)
-		providerIdx.Set(providerIndexFromModelProvider(m.Provider))
+		setProviderIdxProgrammatic(providerIndexFromModelProvider(m.Provider))
+		apiFormat.Set(string(model.ResolveModelAPIFormat(m.Provider, m.APIFormat)))
 		if m.BaseURL != nil {
 			baseURL.Set(*m.BaseURL)
 		}
@@ -516,12 +593,11 @@ func renderAdminModelsTab(sh *ShellUI) {
 		pCRUSD.Set(formatUSDPerMillionInput(m.PriceCacheReadMicros))
 		pCWUSD.Set(formatUSDPerMillionInput(m.PriceCacheWriteMicros))
 		supportsTools.Set(m.SupportsTools)
-		supportsCaching.Set(m.SupportsCaching)
+		setSupportsCachingProgrammatic(m.SupportsCaching)
 		supportsVision.Set(m.SupportsVision)
 		activateOnSave.Set(m.IsEnabled)
 		lookupMatched.Set(true) // Show compact existing-parameter summary; admin can expand manual tuning if needed
 		tuningExpanded.Set(false)
-		suppressProviderWatch = false
 		modalOpen.Set(true)
 	}
 
@@ -531,15 +607,20 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}
 		errMsg.Set("")
 		activatingID.Set(m.ID)
-		go func(id string) {
-			_, err := sh.App.ActivateAdminModel(context.Background(), id)
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		go func(id, uid string, reqCtx context.Context) {
+			_, err := sh.App.ActivateAdminModel(reqCtx, id)
 			sh.App.RunOnUI(func() {
+				if !tabAlive.Load() || currentAccountID() != uid {
+					return
+				}
 				activatingID.Set("")
 				if err != nil {
 					errMsg.Set(formatAdminAPIError(err))
 				}
 			})
-		}(m.ID)
+		}(m.ID, startUID, sessCtx)
 	}
 
 	// --- Group 2: Background Task Models (migrated from System page) ---
@@ -583,16 +664,18 @@ func renderAdminModelsTab(sh *ShellUI) {
 		cm := strings.TrimSpace(compactModelID.Peek())
 		bgSaveSeq++
 		mySeq := bgSaveSeq
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
 		bgErrNote.Set("")
 		bgSavedNote.Set("")
 		req := protocol.UpdateSystemSettingsRequest{
 			ExtractModelID:        &em,
 			ContextCompactModelID: &cm,
 		}
-		go func(r protocol.UpdateSystemSettingsRequest, seq uint64) {
-			updated, err := sh.App.Client.AdminUpdateSettings(context.Background(), r)
+		go func(r protocol.UpdateSystemSettingsRequest, seq uint64, uid string, reqCtx context.Context) {
+			updated, err := sh.App.Client.AdminUpdateSettings(reqCtx, r)
 			sh.App.RunOnUI(func() {
-				if bgSaveSeq != seq {
+				if !tabAlive.Load() || bgSaveSeq != seq || currentAccountID() != uid {
 					return
 				}
 				if err != nil {
@@ -603,7 +686,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				bgErrNote.Set("")
 				bgSavedNote.Set("已保存")
 			})
-		}(req, mySeq)
+		}(req, mySeq, startUID, sessCtx)
 	}
 
 	extractWatchInit := false
@@ -730,6 +813,18 @@ func renderAdminModelsTab(sh *ShellUI) {
 	embSwitchConfirmOpen := ui.NewSignal(false)
 	var embModalGen uint64
 
+	sh.BindBlockingModal(embModalOpen)
+	sh.BindBlockingModal(embSwitchConfirmOpen)
+
+	ui.OnCleanup(func() {
+		tabAlive.Store(false)
+		modalGen++
+		discoverSeq++
+		lookupSeq++
+		bgSaveSeq++
+		embModalGen++
+	})
+
 	hydrateEmbForm := func(cfg *model.AdminEmbeddingConfigDTO) {
 		if cfg == nil {
 			embProvider.Set(string(protocol.ProviderOpenAICompat))
@@ -841,10 +936,12 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}
 		embSaving.Set(true)
 		myEmbGen := embModalGen
-		go func(r model.UpdateAdminEmbeddingConfigRequest, gen uint64) {
-			_, err := sh.App.SaveAdminEmbeddingConfig(context.Background(), r)
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		go func(r model.UpdateAdminEmbeddingConfigRequest, gen uint64, uid string, reqCtx context.Context) {
+			_, err := sh.App.SaveAdminEmbeddingConfig(reqCtx, r)
 			sh.App.RunOnUI(func() {
-				if !embModalOpen.Peek() || embModalGen != gen {
+				if !tabAlive.Load() || !embModalOpen.Peek() || embModalGen != gen || currentAccountID() != uid {
 					return
 				}
 				embSaving.Set(false)
@@ -860,7 +957,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					embSavedNote.Set("向量检索模型配置已保存")
 				}
 			})
-		}(req, myEmbGen)
+		}(req, myEmbGen, startUID, sessCtx)
 	}
 
 	// === Main Models Page Layout: 3 Independent Inset Groups (24px spacing, 0 full-width dividers) ===
@@ -1142,13 +1239,20 @@ func renderAdminModelsTab(sh *ShellUI) {
 					return
 				}
 				errMsg.Set("")
-				go func(id string) {
-					if err := sh.App.Client.AdminDeleteModel(context.Background(), id); err != nil {
-						sh.App.RunOnUI(func() { errMsg.Set(formatAdminAPIError(err)) })
+				startUID := currentAccountID()
+				sessCtx := sh.App.SessionContext()
+				go func(id, uid string, reqCtx context.Context) {
+					if err := sh.App.DeleteAdminModel(reqCtx, id); err != nil {
+						sh.App.RunOnUI(func() {
+							if !tabAlive.Load() || currentAccountID() != uid {
+								return
+							}
+							errMsg.Set(formatAdminAPIError(err))
+						})
 						return
 					}
-					refreshAdminAndUserModels(context.Background(), sh)
-				}(m.ID)
+					refreshAdminAndUserModels(reqCtx, sh)
+				}(m.ID, startUID, sessCtx)
 			},
 		},
 	)
@@ -1300,15 +1404,15 @@ func renderAdminModelsTab(sh *ShellUI) {
 							inp := ui.TextInput(modelID).
 								Placeholder("例如：claude-sonnet-4-20250514 或 gpt-4o-mini").
 								OnSubmit(func() {
-									triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek())
+									triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), false)
 								}).
 								Label("模型 ID").
 								Style(s.Grow(1), s.MinWidth(0))
 							inp.OnFocusLeave(func() {
-								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek())
+								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), false)
 							})
 							ghostActionBtn(sh, "查询参数", func() {
-								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek())
+								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), true)
 							}).Label("查询模型参数")
 						})
 					})
@@ -1383,6 +1487,21 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 						ui.Field("展示名称（可选）", func() {
 							ui.TextInput(displayName).Placeholder("留空默认使用模型 ID").Label("展示名称").Style(s.Width(s.Fill))
+						})
+
+						ui.Show(func() bool { return modelProviderFromIndex(providerIdx.Get()) == protocol.ProviderOpenAICompat }, func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+								ui.Field("接口协议", func() {
+									ui.SelectNamed(apiFormat, model.ModelAPIFormatOptionValues(), model.ModelAPIFormatOptionLabel).
+										Label("选择接口协议").
+										Style(s.Width(s.Fill))
+								})
+								ui.Text(model.ModelAPIFormatHelperText).Style(
+									s.FontSize(11),
+									s.TextColor(textTertiaryColor()),
+									s.LineHeight(1.4),
+								)
+							})
 						})
 
 						ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
@@ -1532,21 +1651,29 @@ func renderAdminModelsTab(sh *ShellUI) {
 				modalErr.Set("")
 				modalSaving.Set(true)
 				mySaveGen := modalGen
+				startUID := currentAccountID()
+				sessCtx := sh.App.SessionContext()
 				mode := modalMode.Peek()
+				prov := modelProviderFromIndex(providerIdx.Peek())
+				resolvedAPIFormat := string(model.ResolveModelAPIFormat(prov, apiFormat.Peek()))
 				trimmedKey := strings.TrimSpace(apiKey.Peek())
 				trimmedKeyRef := strings.TrimSpace(apiKeyRef.Peek())
 				trimmedBaseURL := strings.TrimSpace(baseURL.Peek())
 				wantActive := activateOnSave.Peek()
 				tools := supportsTools.Peek()
 				caching := supportsCaching.Peek()
+				cachingTouched := supportsCachingTouched
+				cachingFromCatalog := supportsCachingFromCatalog
 				vision := supportsVision.Peek()
 
 				if mode == "edit" {
 					mid := editingID.Peek()
 					wasActive := editingWasActive.Peek()
+					apiFmtVal := resolvedAPIFormat
 					req := protocol.UpdateModelRequest{
 						DisplayName:           &dn,
 						ProviderModelID:       &pmID,
+						APIFormat:             &apiFmtVal,
 						BaseURL:               &trimmedBaseURL,
 						APIKeyRef:             &trimmedKeyRef,
 						SupportsTools:         &tools,
@@ -1567,10 +1694,10 @@ func renderAdminModelsTab(sh *ShellUI) {
 						req.IsEnabled = &t
 						req.IsDefault = &t
 					}
-					go func(id string, r protocol.UpdateModelRequest, gen uint64) {
-						if _, err := sh.App.Client.AdminUpdateModel(context.Background(), id, r); err != nil {
+					go func(id string, p protocol.ModelProvider, r protocol.UpdateModelRequest, gen uint64, uid string, reqCtx context.Context) {
+						if _, err := sh.App.UpdateAdminModel(reqCtx, id, p, r); err != nil {
 							sh.App.RunOnUI(func() {
-								if !modalOpen.Peek() || modalGen != gen {
+								if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
 									return
 								}
 								modalSaving.Set(false)
@@ -1578,15 +1705,15 @@ func renderAdminModelsTab(sh *ShellUI) {
 							})
 							return
 						}
-						refreshAdminAndUserModels(context.Background(), sh)
+						refreshAdminAndUserModels(reqCtx, sh)
 						sh.App.RunOnUI(func() {
-							if !modalOpen.Peek() || modalGen != gen {
+							if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
 								return
 							}
 							modalSaving.Set(false)
 							modalOpen.Set(false)
 						})
-					}(mid, req, mySaveGen)
+					}(mid, prov, req, mySaveGen, startUID, sessCtx)
 					return
 				}
 
@@ -1595,14 +1722,15 @@ func renderAdminModelsTab(sh *ShellUI) {
 					bURLPtr = &trimmedBaseURL
 				}
 				req := protocol.CreateModelRequest{
-					Provider:              modelProviderFromIndex(providerIdx.Peek()),
+					Provider:              prov,
 					ProviderModelID:       pmID,
+					APIFormat:             resolvedAPIFormat,
 					BaseURL:               bURLPtr,
 					APIKey:                trimmedKey,
 					APIKeyRef:             trimmedKeyRef,
 					DisplayName:           dn,
 					SupportsTools:         tools,
-					SupportsCaching:       caching,
+					SupportsCaching:       model.ResolveCreateSupportsCaching(caching, cachingTouched, cachingFromCatalog),
 					SupportsVision:        vision,
 					ContextWindow:         cw,
 					MaxOutputTokens:       mo,
@@ -1613,10 +1741,10 @@ func renderAdminModelsTab(sh *ShellUI) {
 					IsDefault:             wantActive,
 					IsEnabled:             wantActive,
 				}
-				go func(r protocol.CreateModelRequest, gen uint64) {
-					if _, err := sh.App.Client.AdminCreateModel(context.Background(), r); err != nil {
+				go func(r protocol.CreateModelRequest, gen uint64, uid string, reqCtx context.Context) {
+					if _, err := sh.App.CreateAdminModel(reqCtx, r); err != nil {
 						sh.App.RunOnUI(func() {
-							if !modalOpen.Peek() || modalGen != gen {
+							if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
 								return
 							}
 							modalSaving.Set(false)
@@ -1624,15 +1752,15 @@ func renderAdminModelsTab(sh *ShellUI) {
 						})
 						return
 					}
-					refreshAdminAndUserModels(context.Background(), sh)
+					refreshAdminAndUserModels(reqCtx, sh)
 					sh.App.RunOnUI(func() {
-						if !modalOpen.Peek() || modalGen != gen {
+						if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
 							return
 						}
 						modalSaving.Set(false)
 						modalOpen.Set(false)
 					})
-				}(req, mySaveGen)
+				}(req, mySaveGen, startUID, sessCtx)
 			}
 
 			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {

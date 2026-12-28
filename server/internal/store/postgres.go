@@ -474,13 +474,13 @@ func (s *PostgresStore) ConsumePasswordResetCode(ctx context.Context, userID, co
 	return rc, nil
 }
 
-const modelSelectCols = `id::text, provider, provider_model_id, base_url, api_key_ref, display_name, supports_tools, supports_caching, supports_vision, context_window, max_output_tokens, price_input_micros, price_cache_write_micros, price_cache_read_micros, price_output_micros, is_default, is_enabled, sort_order, created_at, updated_at`
+const modelSelectCols = `id::text, provider, provider_model_id, api_format, base_url, api_key_ref, display_name, supports_tools, supports_caching, supports_vision, context_window, max_output_tokens, price_input_micros, price_cache_write_micros, price_cache_read_micros, price_output_micros, is_default, is_enabled, sort_order, created_at, updated_at`
 
 func scanModel(row pgx.Row) (Model, error) {
 	var m Model
 	var provider string
 	err := row.Scan(
-		&m.ID, &provider, &m.ProviderModelID, &m.BaseURL, &m.APIKeyRef,
+		&m.ID, &provider, &m.ProviderModelID, &m.APIFormat, &m.BaseURL, &m.APIKeyRef,
 		&m.DisplayName, &m.SupportsTools, &m.SupportsCaching, &m.SupportsVision,
 		&m.ContextWindow, &m.MaxOutputTokens,
 		&m.PriceInputMicros, &m.PriceCacheWriteMicros, &m.PriceCacheReadMicros, &m.PriceOutputMicros,
@@ -493,6 +493,7 @@ func scanModel(row pgx.Row) (Model, error) {
 		return Model{}, err
 	}
 	m.Provider = protocol.ModelProvider(provider)
+	m.APIFormat = string(protocol.NormalizeModelAPIFormat(m.APIFormat))
 	return m, nil
 }
 
@@ -529,16 +530,17 @@ func (s *PostgresStore) CreateModel(ctx context.Context, m Model) (Model, error)
 	} else {
 		m.IsDefault = false
 	}
+	m.APIFormat = string(protocol.NormalizeModelAPIFormat(m.APIFormat))
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO models (
-			id, provider, provider_model_id, base_url, api_key_ref, display_name,
+			id, provider, provider_model_id, api_format, base_url, api_key_ref, display_name,
 			supports_tools, supports_caching, supports_vision, context_window, max_output_tokens,
 			price_input_micros, price_cache_write_micros, price_cache_read_micros, price_output_micros,
 			is_default, is_enabled, sort_order
 		)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 		RETURNING `+modelSelectCols,
-		m.ID, string(m.Provider), m.ProviderModelID, m.BaseURL, m.APIKeyRef, m.DisplayName,
+		m.ID, string(m.Provider), m.ProviderModelID, m.APIFormat, m.BaseURL, m.APIKeyRef, m.DisplayName,
 		m.SupportsTools, m.SupportsCaching, m.SupportsVision, m.ContextWindow, m.MaxOutputTokens,
 		m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros,
 		m.IsDefault, m.IsEnabled, m.SortOrder,
@@ -618,29 +620,31 @@ func (s *PostgresStore) UpdateModel(ctx context.Context, m Model) (Model, error)
 	} else {
 		m.IsDefault = false
 	}
+	m.APIFormat = string(protocol.NormalizeModelAPIFormat(m.APIFormat))
 	row := s.db.QueryRow(ctx, `
 		UPDATE models
 		SET provider = $2,
 		    provider_model_id = $3,
-		    base_url = $4,
-		    api_key_ref = $5,
-		    display_name = $6,
-		    supports_tools = $7,
-		    supports_caching = $8,
-		    supports_vision = $9,
-		    context_window = $10,
-		    max_output_tokens = $11,
-		    price_input_micros = $12,
-		    price_cache_write_micros = $13,
-		    price_cache_read_micros = $14,
-		    price_output_micros = $15,
-		    is_default = $16,
-		    is_enabled = $17,
-		    sort_order = $18,
+		    api_format = $4,
+		    base_url = $5,
+		    api_key_ref = $6,
+		    display_name = $7,
+		    supports_tools = $8,
+		    supports_caching = $9,
+		    supports_vision = $10,
+		    context_window = $11,
+		    max_output_tokens = $12,
+		    price_input_micros = $13,
+		    price_cache_write_micros = $14,
+		    price_cache_read_micros = $15,
+		    price_output_micros = $16,
+		    is_default = $17,
+		    is_enabled = $18,
+		    sort_order = $19,
 		    updated_at = now()
 		WHERE id = $1::uuid
 		RETURNING `+modelSelectCols,
-		m.ID, string(m.Provider), m.ProviderModelID, m.BaseURL, m.APIKeyRef, m.DisplayName,
+		m.ID, string(m.Provider), m.ProviderModelID, m.APIFormat, m.BaseURL, m.APIKeyRef, m.DisplayName,
 		m.SupportsTools, m.SupportsCaching, m.SupportsVision, m.ContextWindow, m.MaxOutputTokens,
 		m.PriceInputMicros, m.PriceCacheWriteMicros, m.PriceCacheReadMicros, m.PriceOutputMicros,
 		m.IsDefault, m.IsEnabled, m.SortOrder,

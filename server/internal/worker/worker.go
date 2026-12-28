@@ -304,6 +304,27 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 				"freed_bytes", totalFreed,
 				"duration_ms", time.Since(start).Milliseconds(),
 			)
+
+			// V2.7: Prune compacted message_tool_steps older than 90 days in bounded batches.
+			cutoff := now.Add(-90 * 24 * time.Hour)
+			var totalPrunedSteps int64
+			for {
+				pruned, pErr := w.store.PruneOldCompactedToolSteps(ctx, cutoff, batchLimit)
+				if pErr != nil {
+					w.logger.Warn("message_tool_steps gc failed", "error", pErr)
+					break
+				}
+				totalPrunedSteps += pruned
+				if pruned < batchLimit {
+					break
+				}
+			}
+			if totalPrunedSteps > 0 {
+				w.logger.Info("message_tool_steps gc completed",
+					"pruned", totalPrunedSteps,
+					"cutoff", cutoff.UTC().Format(time.RFC3339),
+				)
+			}
 		}
 	case store.JobKindMemorySleepSweep:
 		execErr = w.handleMemorySleepSweep(ctx, now)

@@ -41,8 +41,10 @@ var validChartToneSet = func() map[string]struct{} {
 }()
 
 // UIToolProvider implements the 4 zero-permission native UI tools (ask_user_question, todo_write,
-// ui_chart, ui_widget). They are executed server-side with strict schema validation and zero WS RTT,
-// and are only mounted when an online desktop client supports native UI rendering and the bot permits client tools.
+// ui_chart, ui_widget). All 4 execute server-side with strict schema validation and zero WS RTT.
+// V2.7: ask_user_question and todo_write are server-native built-in core tools (ToolSourceBuiltinServer),
+// exposed whenever the turn is interactive (!IsScheduled && !Unattended) regardless of desktop online state.
+// ui_chart and ui_widget are bound to persisted AllowClientTools (never transient ClientOnline).
 type UIToolProvider struct{}
 
 func NewUIToolProvider() *UIToolProvider {
@@ -53,14 +55,15 @@ func (p *UIToolProvider) Name() string {
 	return "builtin_client_ui"
 }
 
-func clientUIAllowed(execCtx agent.ExecutionContext) (*protocol.ClientCapabilitiesDTO, bool) {
-	if execCtx.IsScheduled || execCtx.Unattended || !execCtx.AllowClientTools || !execCtx.ClientOnline {
-		return nil, false
-	}
-	if execCtx.ClientCapabilities == nil {
-		return nil, false
-	}
-	return execCtx.ClientCapabilities, true
+func serverInteractiveUIAllowed(execCtx agent.ExecutionContext) bool {
+	return !execCtx.IsScheduled && !execCtx.Unattended
+}
+
+func richClientUIAllowed(execCtx agent.ExecutionContext) bool {
+	// V2.7: Expose rich UI tools strictly by persisted bot.AllowClientTools (and interactive mode),
+	// never by transient live ClientCapabilities.UIRich, so tools[] stays byte-identical across
+	// partial-capability / offline / reconnect transitions.
+	return !execCtx.IsScheduled && !execCtx.Unattended && execCtx.AllowClientTools
 }
 
 func (p *UIToolProvider) Definitions(ctx context.Context, execCtx agent.ExecutionContext) []llm.ToolDefinition {
@@ -73,116 +76,113 @@ func (p *UIToolProvider) Definitions(ctx context.Context, execCtx agent.Executio
 }
 
 func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
-	caps, ok := clientUIAllowed(execCtx)
-	if !ok {
+	if !serverInteractiveUIAllowed(execCtx) {
 		return nil
 	}
 	var out []agent.ToolDescriptor
 
-	if caps.AskUserQuestion || caps.UIRich {
-		out = append(out, agent.ToolDescriptor{
-			ID:           "ask_user_question",
-			Source:       agent.ToolSourceBuiltinClient,
-			SourceKey:    "client:ui",
-			Target:       agent.ExecutionTargetServer,
-			RiskLevel:    agent.RiskL0UI,
-			AlwaysLoaded: true,
-			DisplayLabel: "结构化澄清提问",
-			RunningLabel: "等待确认偏好",
-			ActionLabel:  "澄清提问",
-			CapsuleMode:  agent.CapsuleModeHidden,
-			DomainGroup:  "原生交互组件",
-			SearchKeywords: []string{
-				"ask", "question", "clarify", "questionnaire", "提问", "澄清", "选择", "选项",
-			},
-			Definition: llm.ToolDefinition{
-				Name:        "ask_user_question",
-				Description: "当存在多个关键决策分支需要用户明确偏好时，向用户呈现 1-4 道结构化单选/多选卡片（前端会自动附带「其他」自由输入项，无需手动添加「其他」选项）。调用后会暂停等待用户作答。",
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"questions": map[string]any{
-							"type":        "array",
-							"minItems":    1,
-							"maxItems":    MaxQuestionItems,
-							"description": "1 至 4 道需要用户确认的问题",
-							"items": map[string]any{
-								"type": "object",
-								"properties": map[string]any{
-									"id":           map[string]any{"type": "string", "description": "问题唯一 ID，例如 q1"},
-									"prompt":       map[string]any{"type": "string", "description": "简明扼要的问题描述"},
-									"multi_select": map[string]any{"type": "boolean", "description": "是否允许多选，默认 false"},
-									"options": map[string]any{
-										"type":     "array",
-										"minItems": 1,
-										"maxItems": MaxQuestionOptions,
-										"items": map[string]any{
-											"type": "object",
-											"properties": map[string]any{
-												"id":          map[string]any{"type": "string"},
-												"label":       map[string]any{"type": "string"},
-												"description": map[string]any{"type": "string"},
-												"recommended": map[string]any{"type": "boolean"},
-											},
-											"required": []string{"label"},
+	// V2.7: ask_user_question and todo_write are server-native always-loaded core tools
+	// independent of ClientOnline and AllowClientTools so the core tools[] prefix stays 100% stable.
+	out = append(out, agent.ToolDescriptor{
+		ID:           "ask_user_question",
+		Source:       agent.ToolSourceBuiltinServer,
+		SourceKey:    "builtin:ui",
+		Target:       agent.ExecutionTargetServer,
+		RiskLevel:    agent.RiskL0UI,
+		AlwaysLoaded: true,
+		DisplayLabel: "结构化澄清提问",
+		RunningLabel: "等待确认偏好",
+		ActionLabel:  "澄清提问",
+		CapsuleMode:  agent.CapsuleModeHidden,
+		DomainGroup:  "原生交互组件",
+		SearchKeywords: []string{
+			"ask", "question", "clarify", "questionnaire", "提问", "澄清", "选择", "选项",
+		},
+		Definition: llm.ToolDefinition{
+			Name:        "ask_user_question",
+			Description: "当存在多个关键决策分支需要用户明确偏好时，向用户呈现 1-4 道结构化单选/多选卡片（前端会自动附带「其他」自由输入项，无需手动添加「其他」选项）。调用后会暂停等待用户作答。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"questions": map[string]any{
+						"type":        "array",
+						"minItems":    1,
+						"maxItems":    MaxQuestionItems,
+						"description": "1 至 4 道需要用户确认的问题",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"id":           map[string]any{"type": "string", "description": "问题唯一 ID，例如 q1"},
+								"prompt":       map[string]any{"type": "string", "description": "简明扼要的问题描述"},
+								"multi_select": map[string]any{"type": "boolean", "description": "是否允许多选，默认 false"},
+								"options": map[string]any{
+									"type":     "array",
+									"minItems": 1,
+									"maxItems": MaxQuestionOptions,
+									"items": map[string]any{
+										"type": "object",
+										"properties": map[string]any{
+											"id":          map[string]any{"type": "string"},
+											"label":       map[string]any{"type": "string"},
+											"description": map[string]any{"type": "string"},
+											"recommended": map[string]any{"type": "boolean"},
 										},
+										"required": []string{"label"},
 									},
 								},
-								"required": []string{"prompt", "options"},
 							},
+							"required": []string{"prompt", "options"},
 						},
 					},
-					"required": []string{"questions"},
 				},
+				"required": []string{"questions"},
 			},
-		})
-	}
+		},
+	})
 
-	if caps.TodoWrite || caps.UIRich {
-		out = append(out, agent.ToolDescriptor{
-			ID:           "todo_write",
-			Source:       agent.ToolSourceBuiltinClient,
-			SourceKey:    "client:ui",
-			Target:       agent.ExecutionTargetServer,
-			RiskLevel:    agent.RiskL0UI,
-			AlwaysLoaded: true,
-			DisplayLabel: "任务进度清单",
-			RunningLabel: "正在更新任务进度",
-			ActionLabel:  "更新任务清单",
-			CapsuleMode:  agent.CapsuleModeHidden,
-			DomainGroup:  "原生交互组件",
-			SearchKeywords: []string{
-				"todo", "plan", "progress", "steps", "任务", "清单", "进度", "步骤",
-			},
-			Definition: llm.ToolDefinition{
-				Name:        "todo_write",
-				Description: "在执行 3 步及以上复杂任务时，实时维护顶部紧凑型任务进度条（1-15 项）。每次调用传入完整最新列表。",
-				InputSchema: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
+	out = append(out, agent.ToolDescriptor{
+		ID:           "todo_write",
+		Source:       agent.ToolSourceBuiltinServer,
+		SourceKey:    "builtin:ui",
+		Target:       agent.ExecutionTargetServer,
+		RiskLevel:    agent.RiskL0UI,
+		AlwaysLoaded: true,
+		DisplayLabel: "任务进度清单",
+		RunningLabel: "正在更新任务进度",
+		ActionLabel:  "更新任务清单",
+		CapsuleMode:  agent.CapsuleModeHidden,
+		DomainGroup:  "原生交互组件",
+		SearchKeywords: []string{
+			"todo", "plan", "progress", "steps", "任务", "清单", "进度", "步骤",
+		},
+		Definition: llm.ToolDefinition{
+			Name:        "todo_write",
+			Description: "在执行 3 步及以上复杂任务时，实时维护顶部紧凑型任务进度条（1-15 项）。每次调用传入完整最新列表。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"items": map[string]any{
+						"type":     "array",
+						"minItems": 1,
+						"maxItems": MaxTodoItems,
 						"items": map[string]any{
-							"type":     "array",
-							"minItems": 1,
-							"maxItems": MaxTodoItems,
-							"items": map[string]any{
-								"type": "object",
-								"properties": map[string]any{
-									"id":          map[string]any{"type": "string"},
-									"title":       map[string]any{"type": "string"},
-									"status":      map[string]any{"type": "string", "enum": []string{"pending", "in_progress", "completed"}},
-									"active_form": map[string]any{"type": "string"},
-								},
-								"required": []string{"title", "status"},
+							"type": "object",
+							"properties": map[string]any{
+								"id":          map[string]any{"type": "string"},
+								"title":       map[string]any{"type": "string"},
+								"status":      map[string]any{"type": "string", "enum": []string{"pending", "in_progress", "completed"}},
+								"active_form": map[string]any{"type": "string"},
 							},
+							"required": []string{"title", "status"},
 						},
 					},
-					"required": []string{"items"},
 				},
+				"required": []string{"items"},
 			},
-		})
-	}
+		},
+	})
 
-	if caps.UIRich {
+	if richClientUIAllowed(execCtx) {
 		out = append(out,
 			agent.ToolDescriptor{
 				ID:           "ui_chart",
@@ -273,9 +273,9 @@ func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionC
 }
 
 func (p *UIToolProvider) Execute(_ context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) (agent.ToolExecutionResult, error) {
-	if _, ok := clientUIAllowed(execCtx); !ok {
+	if !serverInteractiveUIAllowed(execCtx) {
 		return agent.ToolExecutionResult{
-			Content: "当前桌面端未在线或本助手未启用本机交互组件，无法使用该工具。",
+			Content: "当前为定时或无人值守任务，无法使用交互组件。",
 			IsError: true,
 		}, nil
 	}
@@ -286,8 +286,32 @@ func (p *UIToolProvider) Execute(_ context.Context, execCtx agent.ExecutionConte
 	case "todo_write":
 		return executeTodoWrite(call.Arguments)
 	case "ui_chart":
+		if !richClientUIAllowed(execCtx) {
+			return agent.ToolExecutionResult{
+				Content: "本助手未启用富交互图表组件，无法使用该工具。",
+				IsError: true,
+			}, nil
+		}
+		if execCtx.ClientOnline && execCtx.ClientCapabilities != nil && !execCtx.ClientCapabilities.UIRich {
+			return agent.ToolExecutionResult{
+				Content: "当前桌面端未开启富交互组件权限（ui_rich），无法渲染图表，请改用纯文本或 Markdown 表格呈现。",
+				IsError: true,
+			}, nil
+		}
 		return executeUIChart(call.Arguments)
 	case "ui_widget":
+		if !richClientUIAllowed(execCtx) {
+			return agent.ToolExecutionResult{
+				Content: "本助手未启用富交互卡片组件，无法使用该工具。",
+				IsError: true,
+			}, nil
+		}
+		if execCtx.ClientOnline && execCtx.ClientCapabilities != nil && !execCtx.ClientCapabilities.UIRich {
+			return agent.ToolExecutionResult{
+				Content: "当前桌面端未开启富交互组件权限（ui_rich），无法渲染富卡片，请改用纯文本或 Markdown 呈现。",
+				IsError: true,
+			}, nil
+		}
 		return executeUIWidget(call.Arguments)
 	default:
 		return agent.ToolExecutionResult{

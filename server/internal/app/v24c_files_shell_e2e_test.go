@@ -165,7 +165,7 @@ func TestV24C_E2E_FileTools_DryRunDiffPrecheck_AndPM6SameToolRememberForTurn(t *
 		DisplayName:     "Claude Vision V24C",
 		SupportsVision:  true,
 		SupportsTools:   true,
-		SupportsCaching: true,
+		SupportsCaching: protocol.BoolPtr(true),
 		ContextWindow:   200000,
 		MaxOutputTokens: 4096,
 		IsEnabled:       true,

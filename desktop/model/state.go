@@ -5763,21 +5763,51 @@ func (s *AppState) TestAdminWebSearch(ctx context.Context, req protocol.TestWebS
 
 // DiscoverAdminModels proxies provider model discovery through the server.
 func (s *AppState) DiscoverAdminModels(ctx context.Context, req protocol.DiscoverModelsRequest) (protocol.DiscoverModelsResponse, error) {
-	return s.Client.DiscoverAdminModels(ctx, req)
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.DiscoverModelsResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	return s.Client.DiscoverAdminModels(reqCtx, req)
 }
 
 // LookupAdminModelCatalog queries the server's cached models.dev metadata catalog.
 func (s *AppState) LookupAdminModelCatalog(ctx context.Context, req protocol.LookupModelMetadataRequest) (protocol.LookupModelMetadataResponse, error) {
-	return s.Client.LookupAdminModelCatalog(ctx, req)
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.LookupModelMetadataResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	return s.Client.LookupAdminModelCatalog(reqCtx, req)
 }
 
 // ActivateAdminModel atomically switches the sole active main chat model and syncs desktop signals.
 func (s *AppState) ActivateAdminModel(ctx context.Context, modelID string) (protocol.ActivateModelResponse, error) {
-	resp, err := s.Client.ActivateAdminModel(ctx, modelID)
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.ActivateModelResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	resp, err := s.Client.ActivateAdminModel(reqCtx, modelID)
 	if err != nil {
 		return protocol.ActivateModelResponse{}, err
 	}
-	settings, settingsErr := s.Client.AdminGetSettings(ctx)
+	if !s.isCurrentAuthGen(authGen) {
+		return resp, nil
+	}
+	settings, settingsErr := s.Client.AdminGetSettings(reqCtx)
+	if !s.isCurrentAuthGen(authGen) {
+		return resp, nil
+	}
 	adminModels := append([]protocol.AdminModelDTO(nil), resp.Models...)
 	enabledModels := make([]protocol.ModelDTO, 0, 1)
 	for _, m := range adminModels {
@@ -5791,6 +5821,9 @@ func (s *AppState) ActivateAdminModel(ctx context.Context, modelID string) (prot
 	s.SyncActiveModelVisionFromModels(enabledModels)
 	activeID := resp.Model.ID
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) {
+			return
+		}
 		if len(adminModels) > 0 {
 			s.AdminModels.Set(adminModels)
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -265,22 +266,45 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		OverflowManager:         s.overflowMgr,
 		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
 		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
-		FoldToolOutputs:         s.makeToolOutputFolder(bgCtx, in.UserID, in.Bot.ID),
+		InitialToolClearMarks:   asmOut.ToolClearMarks,
+		PrefixDiagCache:         s.prefixDiagCache,
+		FoldToolOutputsV27:      s.makeToolOutputFolderV27(bgCtx, in.UserID, in.Bot.ID),
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if asmOut.SegmentID != "" {
-				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, in.UserID, asmOut.SegmentID, loaded, nil)
+				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				if _, uErr := s.store.UpdateTopicSegmentToolState(tCtx, in.UserID, asmOut.SegmentID, loaded, nil); uErr != nil {
+					slog.Warn("persist_topic_segment_loaded_tools_failed",
+						"user_id", in.UserID,
+						"bot_id", in.Bot.ID,
+						"segment_id", asmOut.SegmentID,
+						"err", uErr.Error(),
+					)
+				}
 			}
 		},
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
 			if asmOut.SegmentID != "" && clearedThrough > 0 {
+				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
 				wt := clearedThrough
-				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, in.UserID, asmOut.SegmentID, nil, &wt)
+				if _, uErr := s.store.UpdateTopicSegmentToolState(tCtx, in.UserID, asmOut.SegmentID, nil, &wt); uErr != nil {
+					slog.Warn("persist_topic_segment_watermark_failed",
+						"user_id", in.UserID,
+						"bot_id", in.Bot.ID,
+						"segment_id", asmOut.SegmentID,
+						"cleared_through", clearedThrough,
+						"err", uErr.Error(),
+					)
+				}
 			}
 		},
+		OnToolClearMark: s.makeToolClearMarkRecorder(in.UserID, asmOut.SegmentID),
 	})
 
 	switch result.Status {
 	case protocol.MessageStatusAwaitingApproval:
+		s.persistMessageToolSteps(in.UserID, in.Bot.ID, assistantMsg.ID, result.ToolSteps)
 		return s.finalizeScheduledAwaitingApproval(bgCtx, runID, in.Bot, assistantMsg, result, releaseLock)
 
 	case protocol.MessageStatusCompleted:
@@ -340,6 +364,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 				ErrorMessage: err.Error(),
 			}, err
 		}
+		s.persistMessageToolSteps(in.UserID, in.Bot.ID, assistantMsg.ID, result.ToolSteps)
 
 		releaseLock()
 		_ = realtime.PublishUserEvent(bgCtx, s.bus, protocol.UserEventEnvelope{
