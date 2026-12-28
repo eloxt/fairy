@@ -47,7 +47,49 @@ const (
 	DefaultMaxActiveTools       = 32
 	MaxAlwaysLoadedCore         = 9
 	MaxAutoExpandMCPServerTools = 12
+
+	// V2.10 Track B cloud read-only attachment tools.
+	ToolNameAttachmentRead     = "attachment_read"
+	ToolNameAttachmentSearch   = "attachment_search"
+	SourceKeyBuiltinAttachment = "builtin:attachment"
 )
+
+// BuiltinAttachmentToolIDs returns the fixed monotonic activation order for Track B attachment tools.
+func BuiltinAttachmentToolIDs() []string {
+	return []string{ToolNameAttachmentRead, ToolNameAttachmentSearch}
+}
+
+// AppendMonotonicLoadedTools appends candidate tool IDs to existing in fixed order without
+// reordering or removing any previously activated prefix entries.
+func AppendMonotonicLoadedTools(existing []string, toAdd ...string) ([]string, bool) {
+	seen := make(map[string]struct{}, len(existing)+len(toAdd))
+	out := make([]string, 0, len(existing)+len(toAdd))
+	for _, id := range existing {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	changed := false
+	for _, id := range toAdd {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		changed = true
+	}
+	return out, changed
+}
 
 // ToolDescriptor is the unified V2.4-A metadata model for every tool across cloud built-ins,
 // OAuth connectors, remote MCP servers, and (Phase 3) client-side tools.
@@ -91,10 +133,12 @@ var canonicalCoreOrder = map[string]int{
 
 // builtInCompanions guarantees strong companion bindings even if a provider omits CompanionTools.
 var builtInCompanions = map[string][]string{
-	"web_search": {"web_fetch"},
-	"shell_exec": {"shell_output", "shell_kill"},
-	"file_write": {"file_read"},
-	"file_edit":  {"file_read"},
+	"web_search":             {"web_fetch"},
+	"shell_exec":             {"shell_output", "shell_kill"},
+	"file_write":             {"file_read"},
+	"file_edit":              {"file_read"},
+	ToolNameAttachmentRead:   {ToolNameAttachmentSearch},
+	ToolNameAttachmentSearch: {ToolNameAttachmentRead},
 }
 
 // ToolCatalog holds the resolved snapshot of all tools available for a single turn.
@@ -360,6 +404,136 @@ func (c *ToolCatalog) EnforceActiveToolsInvariant(
 	return defs, activeIDs, pruned
 }
 
+// EnforceActiveToolsWithPriority enforces the maxActive (32-slot) active tools invariant while
+// guaranteeing that requiredIDs (e.g. built-in Track B attachment tools) are monotonically appended
+// in fixed order and prioritized over excess external dynamic tools without disturbing the frozen prefix.
+func (c *ToolCatalog) EnforceActiveToolsWithPriority(
+	loadedIDs []string,
+	requiredIDs []string,
+	usedInTurn map[string]bool,
+	maxActive int,
+) (defs []llm.ToolDefinition, activeIDs []string, updatedLoaded []string, pruned bool) {
+	if c == nil {
+		return nil, nil, nil, false
+	}
+	if maxActive <= 0 {
+		maxActive = DefaultMaxActiveTools
+	}
+
+	seen := make(map[string]struct{}, maxActive)
+	coreOrdered := make([]string, 0, len(c.CoreIDs))
+	for _, id := range c.CoreIDs {
+		if _, ok := c.ByID[id]; !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		coreOrdered = append(coreOrdered, id)
+	}
+
+	tailOrdered := make([]string, 0, len(c.DynamicTailIDs))
+	for _, id := range c.DynamicTailIDs {
+		if _, ok := c.ByID[id]; !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		tailOrdered = append(tailOrdered, id)
+	}
+
+	// Build candidate deferred list: existing frozen prefix first, then newly required IDs in fixed order.
+	requiredSet := make(map[string]bool, len(requiredIDs))
+	deferredLoaded := make([]string, 0, len(loadedIDs)+len(requiredIDs))
+	for _, id := range loadedIDs {
+		if _, ok := c.ByID[id]; !ok {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		deferredLoaded = append(deferredLoaded, id)
+	}
+	for _, id := range requiredIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := c.ByID[id]; !ok {
+			continue
+		}
+		requiredSet[id] = true
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		deferredLoaded = append(deferredLoaded, id)
+	}
+
+	budgetForDeferred := maxActive - len(coreOrdered) - len(tailOrdered)
+	if budgetForDeferred < 0 {
+		budgetForDeferred = 0
+	}
+
+	if len(deferredLoaded) > budgetForDeferred {
+		pruned = true
+		slog.Warn("active tools invariant exceeded maxActive; preserving frozen prefix and priority tools",
+			"core_count", len(coreOrdered),
+			"loaded_count", len(deferredLoaded),
+			"required_count", len(requiredSet),
+			"tail_count", len(tailOrdered),
+			"max_active", maxActive,
+		)
+		keep := make(map[string]bool, budgetForDeferred)
+		keptCount := 0
+		// 1. Always protect required turn tools (e.g. attachment_read, attachment_search) first.
+		for _, id := range deferredLoaded {
+			if requiredSet[id] && keptCount < budgetForDeferred {
+				keep[id] = true
+				keptCount++
+			}
+		}
+		// 2. Protect tools already used in the current turn.
+		for _, id := range deferredLoaded {
+			if usedInTurn[id] && !keep[id] && keptCount < budgetForDeferred {
+				keep[id] = true
+				keptCount++
+			}
+		}
+		// 3. Preserve the longest possible frozen prefix from earlier turns, deferring excess tail tools.
+		for _, id := range deferredLoaded {
+			if !keep[id] && keptCount < budgetForDeferred {
+				keep[id] = true
+				keptCount++
+			}
+		}
+		filtered := make([]string, 0, keptCount)
+		for _, id := range deferredLoaded {
+			if keep[id] {
+				filtered = append(filtered, id)
+			}
+		}
+		deferredLoaded = filtered
+	}
+
+	updatedLoaded = append([]string(nil), deferredLoaded...)
+
+	activeIDs = make([]string, 0, len(coreOrdered)+len(deferredLoaded)+len(tailOrdered))
+	activeIDs = append(activeIDs, coreOrdered...)
+	activeIDs = append(activeIDs, deferredLoaded...)
+	activeIDs = append(activeIDs, tailOrdered...)
+
+	defs = make([]llm.ToolDefinition, 0, len(activeIDs))
+	for _, id := range activeIDs {
+		defs = append(defs, c.ByID[id].Definition)
+	}
+	return defs, activeIDs, updatedLoaded, pruned
+}
+
 // BuildCatalog builds a unified ToolCatalog across all registered providers, performing global
 // collision deduplication (appending _<hash6> when distinct tools share a name) and categorizing
 // tools into minimal always-loaded core vs deferred vs dynamic tail.
@@ -555,6 +729,28 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 		d.CapsuleMode = CapsuleModeHidden // PM-1: strictly silent!
 		d.DomainGroup = "记忆"
 		d.DisplayLabel = def.Name
+	case ToolNameAttachmentRead:
+		d.AlwaysLoaded = false
+		d.SourceKey = SourceKeyBuiltinAttachment
+		d.RiskLevel = RiskL1Read
+		d.CapsuleMode = CapsuleModeHidden
+		d.CompanionTools = []string{ToolNameAttachmentSearch}
+		d.DomainGroup = "文档附件"
+		d.DisplayLabel = "分页阅读附件"
+		d.RunningLabel = "正在阅读附件…"
+		d.ActionLabel = "阅读了附件"
+		d.SearchKeywords = []string{"附件", "文档", "表格", "pdf", "docx", "xlsx", "pptx", "阅读", "read", "attachment"}
+	case ToolNameAttachmentSearch:
+		d.AlwaysLoaded = false
+		d.SourceKey = SourceKeyBuiltinAttachment
+		d.RiskLevel = RiskL1Read
+		d.CapsuleMode = CapsuleModeHidden
+		d.CompanionTools = []string{ToolNameAttachmentRead}
+		d.DomainGroup = "文档附件"
+		d.DisplayLabel = "检索附件内容"
+		d.RunningLabel = "正在检索附件…"
+		d.ActionLabel = "检索了附件"
+		d.SearchKeywords = []string{"附件", "文档", "搜索", "查找", "检索", "search", "attachment"}
 	case "schedule_create", "schedule_update", "schedule_delete", "schedule_list":
 		d.AlwaysLoaded = false
 		d.DomainGroup = "定时提醒与日程"
