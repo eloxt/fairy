@@ -179,6 +179,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	memSvc.SetSleepConsolidator(sleepConsolidator)
 	assembler := chatctx.NewAssembler(st, memSvc, router)
 	assembler.SetAttachmentStorage(attStorage)
+	assembler.SetUsageService(usageSvc)
 	connectorSvc := connector.NewService(st, bus, cache, connector.ServiceConfig{
 		SecretKey:         cfg.JWTSecret,
 		PublicBaseURL:     cfg.PublicBaseURL,

@@ -149,7 +149,25 @@ func TestFormatCrossDayTimeClueHeader_AndAssemblerZeroMutation(t *testing.T) {
 		t.Fatalf("unexpected cross-day header: %q", hdr)
 	}
 
-	// Assemble on day2 (within same segment) must inject header into LLM message WITHOUT mutating DB content!
+	// V2.7: Day 1 Assemble freezes m1's <time_anchor> (including "下周五"=2026-12-18) into message_turn_contexts
+	// without mutating DB content; Day 2 Assemble replays m1 byte-identically and freezes Day 2's <time_anchor> on m3.
+	asm := NewAssembler(st, nil, nil)
+	outDay1, err := asm.Assemble(ctx, AssembleInput{
+		UserID:      u.ID,
+		Bot:         bot,
+		Model:       model,
+		UserMessage: m1,
+		Timezone:    "Asia/Shanghai",
+		Now:         day1,
+	})
+	if err != nil {
+		t.Fatalf("Assemble day1: %v", err)
+	}
+	m1WireDay1 := outDay1.Messages[len(outDay1.Messages)-1].Content
+	if !strings.Contains(m1WireDay1, "<time_anchor>") || !strings.Contains(m1WireDay1, "“下周五”=2026-12-18") {
+		t.Fatalf("expected Day 1 frozen <time_anchor> on m1, got %q", m1WireDay1)
+	}
+
 	m3, _ := st.CreateMessage(ctx, store.Message{
 		ID:             "m3",
 		UserID:         u.ID,
@@ -163,7 +181,6 @@ func TestFormatCrossDayTimeClueHeader_AndAssemblerZeroMutation(t *testing.T) {
 		UpdatedAt:      day2,
 	})
 
-	asm := NewAssembler(st, nil, nil)
 	out, err := asm.Assemble(ctx, AssembleInput{
 		UserID:      u.ID,
 		Bot:         bot,
@@ -173,18 +190,18 @@ func TestFormatCrossDayTimeClueHeader_AndAssemblerZeroMutation(t *testing.T) {
 		Now:         day2,
 	})
 	if err != nil {
-		t.Fatalf("Assemble: %v", err)
+		t.Fatalf("Assemble day2: %v", err)
 	}
 
-	foundAnnotated := false
-	for _, cm := range out.Messages {
-		if cm.Role == "user" && strings.Contains(cm.Content, "“下周五”=2026-12-18") && strings.Contains(cm.Content, origText) {
-			foundAnnotated = true
-			break
-		}
+	if len(out.Messages) < 3 {
+		t.Fatalf("expected 3 messages on day2, got %d", len(out.Messages))
 	}
-	if !foundAnnotated {
-		t.Fatalf("expected cross-day time clue header injected into assembled messages, got %+v", out.Messages)
+	if out.Messages[0].Content != m1WireDay1 {
+		t.Fatalf("V2.7: expected m1 replayed byte-identically on day2 without retro-mutation!\nday1=%q\nday2=%q", m1WireDay1, out.Messages[0].Content)
+	}
+	m3WireDay2 := out.Messages[len(out.Messages)-1].Content
+	if !strings.Contains(m3WireDay2, "<time_anchor>") || !strings.Contains(m3WireDay2, "2026-12-13") {
+		t.Fatalf("V2.7: expected Day 2 <time_anchor> on m3 after crossing calendar day, got %q", m3WireDay2)
 	}
 
 	// Verify persisted DB message content was NEVER mutated.

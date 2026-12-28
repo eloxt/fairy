@@ -647,19 +647,17 @@ func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t 
 	if req4.SystemPrefix != sysPrefixTurn1 {
 		t.Fatalf("Segment 1 SystemPrefix mutated between Turn 1 and Turn 4 (breaks Prompt Caching)!\nTurn 1: %q\nTurn 4: %q", sysPrefixTurn1, req4.SystemPrefix)
 	}
-	// Turn 1 in req4 must have degraded to summary_placeholder (no image part, no ALPHA_SECRET_DOC_TOKEN_9876).
+	// V2.7: Turn 1 in req4 retains its frozen document excerpt (message_turn_contexts.attachment_block)
+	// and image part (total images=4 < batch offload threshold=8) for zero KV cache prefix mutation!
 	foundTurn1 := false
 	for _, m := range req4.Messages {
-		if m.Role == llm.RoleUser && strings.HasPrefix(m.CombinedText(), "Check alpha doc and chart\n") {
+		if m.Role == llm.RoleUser && strings.Contains(m.CombinedText(), "Check alpha doc and chart") {
 			foundTurn1 = true
-			if m.HasImageParts() {
-				t.Fatalf("Turn 1 image should have decayed outside fidelity window")
+			if !m.HasImageParts() {
+				t.Fatalf("V2.7: Turn 1 image should remain intact while total active images (4) < offload threshold (8)")
 			}
-			if strings.Contains(m.CombinedText(), "<user_attachment") || strings.Contains(m.CombinedText(), "ALPHA_SECRET_DOC_TOKEN_9876") {
-				t.Fatalf("Turn 1 full doc text should have decayed outside fidelity window: %q", m.CombinedText())
-			}
-			if !strings.Contains(m.CombinedText(), "[曾发送图片：") || !strings.Contains(m.CombinedText(), "[曾发送文档：") {
-				t.Fatalf("Turn 1 decayed message missing summary_placeholder: %q", m.CombinedText())
+			if !strings.Contains(m.CombinedText(), "<user_attachment") || !strings.Contains(m.CombinedText(), "ALPHA_SECRET_DOC_TOKEN_9876") {
+				t.Fatalf("V2.7: Turn 1 frozen doc excerpt should remain intact until checkpoint compaction: %q", m.CombinedText())
 			}
 		}
 	}

@@ -279,7 +279,7 @@ func TestV24A_Repair_Truncate3070_Overflow_LoopBreaker_RunawayAndCutoff(t *testi
 		t.Fatalf("ReadSlice middle failed: total=%d hasMore=%v err=%v", total, hasMore, err)
 	}
 
-	// 3. 3-repeat LoopBreaker clears Tools on step 4 and forces convergence.
+	// 3. 3-repeat LoopBreaker keeps Tools intact (V2.7 KV cache) and sets ToolChoice="none" on step 4.
 	repeatProv := &catalogStubProvider{
 		name: "repeat_prov",
 		descs: []ToolDescriptor{{
@@ -291,6 +291,7 @@ func TestV24A_Repair_Truncate3070_Overflow_LoopBreaker_RunawayAndCutoff(t *testi
 		},
 	}
 	var fourthStepTools int = -1
+	var fourthStepToolChoice string
 	loopLLM := &scriptLLMProvider{
 		fn: func(callIdx int, req llm.StreamRequest) []llm.StreamChunk {
 			if callIdx < 3 {
@@ -300,6 +301,7 @@ func TestV24A_Repair_Truncate3070_Overflow_LoopBreaker_RunawayAndCutoff(t *testi
 				}
 			}
 			fourthStepTools = len(req.Tools)
+			fourthStepToolChoice = req.ToolChoice
 			return []llm.StreamChunk{{Delta: "Stopped looping."}, {Done: true}}
 		},
 	}
@@ -308,8 +310,8 @@ func TestV24A_Repair_Truncate3070_Overflow_LoopBreaker_RunawayAndCutoff(t *testi
 		ExecCtx:  ExecutionContext{UserID: "u1", Model: store.Model{ID: "m1", SupportsTools: true}},
 		Messages: []llm.ChatMessage{{Role: llm.RoleUser, Content: "loop"}},
 	})
-	if err != nil || loopRes.Status != protocol.MessageStatusCompleted || fourthStepTools != 0 {
-		t.Fatalf("expected loop breaker to clear Tools on step 4, got status=%v fourthStepTools=%d err=%v", loopRes.Status, fourthStepTools, err)
+	if err != nil || loopRes.Status != protocol.MessageStatusCompleted || fourthStepTools != 1 || fourthStepToolChoice != "none" {
+		t.Fatalf("expected loop breaker to preserve Tools=1 with ToolChoice=none on step 4, got status=%v fourthStepTools=%d choice=%q err=%v", loopRes.Status, fourthStepTools, fourthStepToolChoice, err)
 	}
 
 	// 4. Runaway retry-1 + Cutoff retry-1 recover transparently.

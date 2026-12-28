@@ -140,10 +140,15 @@ func TestAssembler_DualSystemBlockStabilityAndScheduledLoadedTools(t *testing.T)
 		t.Fatalf("expected SystemPrefix byte-identical across capability overview changes")
 	}
 	if strings.Contains(outOnline.SystemPrefix, "[可用能力概览]") {
-		t.Fatalf("CapabilityOverview must be in SystemDynamic, not SystemPrefix")
+		t.Fatalf("CapabilityOverview must NOT be in SystemPrefix")
 	}
-	if !strings.Contains(outOnline.SystemDynamic, "电脑已在线") || !strings.Contains(outOffline.SystemDynamic, "电脑未在线") {
-		t.Fatalf("expected capability overview in SystemDynamic")
+	if outOnline.SystemDynamic != "" || outOffline.SystemDynamic != "" {
+		t.Fatalf("V2.7: expected empty SystemDynamic (single static system block), got %q / %q", outOnline.SystemDynamic, outOffline.SystemDynamic)
+	}
+	if !strings.Contains(outOnline.Messages[len(outOnline.Messages)-1].Content, "<available_capabilities>") ||
+		!strings.Contains(outOnline.Messages[len(outOnline.Messages)-1].Content, "电脑已在线") ||
+		!strings.Contains(outOffline.Messages[len(outOffline.Messages)-1].Content, "电脑未在线") {
+		t.Fatalf("expected capability overview in <available_capabilities> user message block")
 	}
 	if !strings.Contains(outOnline.SystemPrefix, "NEVER fabricate unverified file contents") {
 		t.Fatalf("expected P2-4 anti-fabrication operational rule in SystemPrefix")
@@ -166,7 +171,7 @@ func TestAssembler_DualSystemBlockStabilityAndScheduledLoadedTools(t *testing.T)
 	if schedOut.SegmentID != seg.ID || len(schedOut.LoadedTools) != 2 {
 		t.Fatalf("expected AssembleScheduled to restore open segment LoadedTools, got seg=%s loaded=%v", schedOut.SegmentID, schedOut.LoadedTools)
 	}
-	if strings.Contains(schedOut.SystemPrefix, "[可用能力概览]") || !strings.Contains(schedOut.SystemDynamic, "定时任务模式") {
-		t.Fatalf("expected scheduled CapabilityOverview in SystemDynamic")
+	if strings.Contains(schedOut.SystemPrefix, "[可用能力概览]") || schedOut.SystemDynamic != "" || !strings.Contains(schedOut.Messages[0].Content, "定时任务模式") {
+		t.Fatalf("V2.7: expected scheduled CapabilityOverview in user message with empty SystemDynamic, got dyn=%q msg=%q", schedOut.SystemDynamic, schedOut.Messages[0].Content)
 	}
 }

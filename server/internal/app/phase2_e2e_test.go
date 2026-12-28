@@ -194,9 +194,9 @@ func TestPhase2_ChatSSE_PromptCache_QuoteReply_Pagination_AndSearch(t *testing.T
 	)
 	env, token, bot, _ := newPhase2TestEnv(t, fp, nil)
 
-	// Fix clock to same day different times to assert Prompt Caching SystemPrefix determinism.
-	dayMorning := time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC)
-	dayEvening := time.Date(2026, 6, 15, 21, 30, 0, 0, time.UTC)
+	// Fix clock to same local day (both UTC and Asia/Shanghai) different times to assert Prompt Caching SystemPrefix determinism.
+	dayMorning := time.Date(2026, 6, 15, 1, 0, 0, 0, time.UTC)
+	dayEvening := time.Date(2026, 6, 15, 13, 30, 0, 0, time.UTC)
 	env.app.ChatSvc.SetNowFunc(func() time.Time { return dayMorning })
 
 	// Turn 1

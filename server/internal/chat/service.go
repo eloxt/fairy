@@ -202,6 +202,7 @@ type Service struct {
 	assembler          *chatctx.Assembler
 	registry           *agent.ToolRegistry
 	overflowMgr        *agent.OverflowManager
+	prefixDiagCache    *agent.PrefixDiagCache
 	middlewares        []agent.Middleware
 	secretKey          string
 	approvedToolExec   ApprovedToolExecutor
@@ -245,6 +246,7 @@ func NewService(
 		assembler:       assembler,
 		registry:        registry,
 		overflowMgr:     overflowMgr,
+		prefixDiagCache: agent.NewPrefixDiagCache(agent.DefaultPrefixDiagCacheCapacity),
 		middlewares:     middlewares,
 		nowFn:           time.Now,
 		activeApprovals: make(map[string]*inFlightApproval),
@@ -258,6 +260,18 @@ func NewService(
 // SetClientToolsHub attaches the WebSocket client tools hub for live presence & cancellation.
 func (s *Service) SetClientToolsHub(hub ClientToolsHub) {
 	s.clientToolsHub = hub
+}
+
+// CloseTopicSegment explicitly closes the current open topic segment (manual New Topic / Clear),
+// enqueues background topic compaction, and resets the KV prefix diagnostic cache for this bot.
+func (s *Service) CloseTopicSegment(ctx context.Context, userID, botID string) (*store.TopicSegment, error) {
+	if s.prefixDiagCache != nil {
+		s.prefixDiagCache.Delete(userID, botID)
+	}
+	if s.assembler == nil {
+		return nil, nil
+	}
+	return s.assembler.CloseTopicSegment(ctx, userID, botID, s.now())
 }
 
 // SetClientApprovedToolExecutor attaches the executor for approved client-targeted write tools.
@@ -1259,6 +1273,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	resolvedInstanceID, clientOnline, clientPlatform, clientCaps := s.resolveClientPresence(runCtx, bot, clientInstanceID)
 
 	capabilityOverview := ""
+	var deferredToolNames []string
 	if !s.legacyEagerTools && model.SupportsTools && s.registry != nil {
 		preCatalog := s.registry.BuildCatalog(runCtx, agent.ExecutionContext{
 			UserID:             bot.UserID,
@@ -1272,6 +1287,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			ClientCapabilities: clientCaps,
 		})
 		capabilityOverview = preCatalog.RenderCapabilityOverview()
+		deferredToolNames = append([]string(nil), preCatalog.DeferredIDs...)
 	}
 
 	asmOut, err := s.assembler.Assemble(runCtx, chatctx.AssembleInput{
@@ -1281,10 +1297,18 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		UserMessage:        userMsg,
 		Timezone:           clientTZ,
 		CapabilityOverview: capabilityOverview,
+		DeferredToolNames:  deferredToolNames,
 		ConvergedQuestions: convergedQuestions,
 		EphemeralContext:   ephemeralCtx,
-		Now:                s.now(),
-		IsRetry:            isRetry,
+		OnStatus: func(text string) {
+			publishEvent(protocol.SSEEventStatus, protocol.SSEStatusPayload{
+				BotID:     bot.ID,
+				MessageID: assistantMsg.ID,
+				Text:      text,
+			})
+		},
+		Now:     s.now(),
+		IsRetry: isRetry,
 	})
 	if err != nil {
 		if runCtx.Err() != nil {
@@ -1362,19 +1386,29 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		MaxSteps:                agent.DefaultMaxSteps,
 		RecallMeta:              asmOut.RecallMeta,
 		InitialLoadedTools:      asmOut.LoadedTools,
+		FreezeToolExpansion:     asmOut.FreezeToolExpansion,
 		OverflowManager:         s.overflowMgr,
 		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
 		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
-		FoldToolOutputs:         s.makeToolOutputFolder(bgCtx, bot.UserID, bot.ID),
+		InitialToolClearMarks:   asmOut.ToolClearMarks,
+		PrefixDiagCache:         s.prefixDiagCache,
+		ReanchorReason:          asmOut.ReanchorReason,
+		CompactionState:         asmOut.CompactionState,
+		FoldToolOutputsV27:      s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
 			if asmOut.SegmentID != "" && clearedThrough > 0 {
+				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
 				wt := clearedThrough
-				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, asmOut.SegmentID, nil, &wt)
+				_, _ = s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, asmOut.SegmentID, nil, &wt)
 			}
 		},
+		OnToolClearMark: s.makeToolClearMarkRecorder(bot.UserID, asmOut.SegmentID),
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if asmOut.SegmentID != "" && len(loaded) > 0 {
-				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, asmOut.SegmentID, loaded, nil)
+				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_, _ = s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, asmOut.SegmentID, loaded, nil)
 			}
 		},
 		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
@@ -1404,8 +1438,68 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		},
 	})
 
+	s.recordTurnPromptTelemetry(bot.UserID, asmOut.SegmentID, asmOut.CompactionState, asmOut.TriggerTokens, asmOut.CompactionTriggered, result)
 	allMemEvents := append(preMemoryEvents, result.MemoryEvents...)
 	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, approvalSource, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
+}
+
+func (s *Service) makeToolClearMarkRecorder(userID, segmentID string) func(context.Context, store.ToolClearMark) {
+	return func(_ context.Context, mark store.ToolClearMark) {
+		if segmentID == "" || strings.TrimSpace(mark.ToolCallID) == "" {
+			return
+		}
+		tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = s.store.AppendTopicSegmentToolClearMark(tCtx, userID, segmentID, mark)
+	}
+}
+
+func (s *Service) recordTurnPromptTelemetry(userID, segmentID, prevCompactionState string, triggerTokens int, wasCompacted bool, result agent.TurnResult) {
+	if segmentID == "" {
+		return
+	}
+	if result.LastPromptInputTokens <= 0 && result.LastPromptEstTokens <= 0 && !wasCompacted {
+		return
+	}
+	tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	nextState := chatctx.NextCompactionState(prevCompactionState, result.LastPromptInputTokens, int64(triggerTokens), wasCompacted)
+	_ = s.store.UpdateTopicSegmentPromptTelemetry(tCtx, userID, segmentID, result.LastPromptInputTokens, result.LastPromptEstTokens, wasCompacted, nextState)
+}
+
+func (s *Service) persistMessageToolSteps(userID, botID, assistantMsgID string, steps []store.MessageToolStep) {
+	if len(steps) == 0 || assistantMsgID == "" {
+		return
+	}
+	tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = s.store.SaveMessageToolSteps(tCtx, userID, botID, assistantMsgID, steps)
+}
+
+func (s *Service) makeToolOutputFolderV27(ctx context.Context, userID, botID string) func([]llm.ChatMessage, int, int64, []int64, []store.ToolClearMark) ([]llm.ChatMessage, int, int64, *store.ToolClearMark) {
+	return func(messages []llm.ChatMessage, hardBudgetTokens int, currentWatermark int64, messageSeqs []int64, clearMarks []store.ToolClearMark) ([]llm.ChatMessage, int, int64, *store.ToolClearMark) {
+		var spillFn func(toolName, content string) string
+		if s.overflowMgr != nil && userID != "" {
+			spillFn = func(toolName, content string) string {
+				rid, err := s.overflowMgr.StoreOverflow(ctx, userID, botID, toolName, content)
+				if err != nil {
+					slog.Warn("watermark overflow spill failed; skipping non-force fold",
+						"user_id", userID,
+						"bot_id", botID,
+						"tool", toolName,
+						"err", err,
+					)
+					return ""
+				}
+				return rid
+			}
+		}
+		res := chatctx.FoldOldToolOutputsWithOptions(messages, hardBudgetTokens, currentWatermark, messageSeqs, chatctx.WatermarkFoldOptions{
+			SpillOverflow: spillFn,
+			ClearMarks:    clearMarks,
+		})
+		return res.Messages, res.FoldedCount, res.NewWatermarkID, res.NewClearMark
+	}
 }
 
 func (s *Service) makeToolOutputFolder(ctx context.Context, userID, botID string) func([]llm.ChatMessage, int, int64, []int64) ([]llm.ChatMessage, int, int64) {
@@ -1514,6 +1608,7 @@ func (s *Service) finishTurnResult(
 	// Step 4: Finalize message, release single-flight lock FIRST, then broadcast terminal SSE events.
 	switch result.Status {
 	case protocol.MessageStatusAwaitingApproval:
+		s.persistMessageToolSteps(bot.UserID, bot.ID, assistantMsg.ID, result.ToolSteps)
 		ttl := defaultChatApprovalTTL
 		if source == protocol.ToolApprovalSourceScheduled {
 			ttl = defaultScheduledApprovalTTL
@@ -1521,10 +1616,11 @@ func (s *Service) finishTurnResult(
 		s.finalizeAwaitingApproval(bgCtx, rs, bot, userMsgID, assistantMsg, result, recallMeta, allMemEvents, topicSwitched, source, ttl, clientInstanceID, releaseLock, publishEvent)
 
 	case protocol.MessageStatusAwaitingQuestion:
+		s.persistMessageToolSteps(bot.UserID, bot.ID, assistantMsg.ID, result.ToolSteps)
 		s.finalizeAwaitingQuestion(bgCtx, rs, bot, userMsgID, assistantMsg, result, recallMeta, allMemEvents, topicSwitched, clientInstanceID, releaseLock, publishEvent)
 
 	case protocol.MessageStatusStopped:
-		if result.EmptyCanceled && !hasReceiptToolTraces(result.ToolTraces) {
+		if result.EmptyCanceled && !hasReceiptToolTraces(result.ToolTraces) && len(result.ToolSteps) == 0 {
 			// Preserve assistant messages that own tool_approval / tool_question audit records or UI blocks / todos
 			// so ON DELETE CASCADE never wipes them when a resumed turn is stopped at 0 chars.
 			appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{assistantMsg.ID})
@@ -1550,6 +1646,7 @@ func (s *Service) finishTurnResult(
 		if err == nil {
 			assistantMsg = updated
 		}
+		s.persistMessageToolSteps(bot.UserID, bot.ID, assistantMsg.ID, result.ToolSteps)
 		at := assistantMsg.UpdatedAt
 		preview := previewSnippet(assistantMsg.Content)
 		_ = s.store.UpdateBotLastMessage(bgCtx, bot.UserID, bot.ID, assistantMsg.Seq, &at, preview)
@@ -1602,6 +1699,7 @@ func (s *Service) finishTurnResult(
 		if err == nil {
 			assistantMsg = updated
 		}
+		s.persistMessageToolSteps(bot.UserID, bot.ID, assistantMsg.ID, result.ToolSteps)
 		at := assistantMsg.UpdatedAt
 		preview := previewSnippet(assistantMsg.Content)
 		_ = s.store.UpdateBotLastMessage(bgCtx, bot.UserID, bot.ID, assistantMsg.Seq, &at, preview)

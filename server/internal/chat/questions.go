@@ -709,20 +709,28 @@ func (s *Service) executeQuestionResumeRun(
 		OverflowManager:         s.overflowMgr,
 		ContextHardBudgetTokens: chatctx.ComputeHardContextBudget(model.ContextWindow),
 		InitialToolWatermark:    cont.Pending.ToolOutputsClearedThrough,
+		InitialToolClearMarks:   cont.Pending.ToolClearMarks,
+		InitialToolSteps:        cont.Pending.ToolSteps,
 		MessageSeqs:             resumedSeqs,
 		NextToolSeq:             nextToolSeq,
-		FoldToolOutputs:         s.makeToolOutputFolder(bgCtx, bot.UserID, bot.ID),
+		PrefixDiagCache:         s.prefixDiagCache,
+		FoldToolOutputsV27:      s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if segID != "" {
-				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, segID, loaded, nil)
+				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_, _ = s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, segID, loaded, nil)
 			}
 		},
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
 			if segID != "" && clearedThrough > 0 {
+				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
 				wt := clearedThrough
-				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, bot.UserID, segID, nil, &wt)
+				_, _ = s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, segID, nil, &wt)
 			}
 		},
+		OnToolClearMark: s.makeToolClearMarkRecorder(bot.UserID, segID),
 		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
 			_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, blocks)
 		},
@@ -749,6 +757,14 @@ func (s *Service) executeQuestionResumeRun(
 		},
 	})
 
+	if segID != "" {
+		budgets := chatctx.ComputeCompactionBudgets(model.ContextWindow, model.MaxOutputTokens, chatctx.DefaultCompactionCeiling)
+		prevState := store.CompactionStateNormal
+		if seg, sErr := s.store.GetTopicSegmentByID(bgCtx, bot.UserID, segID); sErr == nil && seg.CompactionState != "" {
+			prevState = seg.CompactionState
+		}
+		s.recordTurnPromptTelemetry(bot.UserID, segID, prevState, budgets.TriggerTokens, false, result)
+	}
 	if len(cont.ToolTraces) > 0 {
 		result.ToolTraces = append(append([]protocol.ToolTraceDTO(nil), cont.ToolTraces...), result.ToolTraces...)
 	}

@@ -15,10 +15,10 @@ import (
 )
 
 const (
-	FidelityAttachmentTurns = 2    // Keep full multimodal fidelity for current message + last 2 attachment-bearing user messages in active segment
-	MaxTurnImages           = 4    // Maximum full images injected in a single LLM turn
-	MaxQuoteImages          = 2    // Maximum historical quoted images re-anchored into the current turn
-	TokensPerImage          = 1200 // Conservative token budget estimate per injected image
+	FidelityAttachmentTurns = 2                        // Legacy constant kept for compatibility; V2.7 uses batch image offloading
+	MaxTurnImages           = 4                        // Legacy per-turn cap constant; V2.7 uses DefaultImageOffloadThreshold (8) + batch offload (4)
+	MaxQuoteImages          = 2                        // Maximum historical quoted images re-anchored into the current turn
+	TokensPerImage          = TokensPerImageCompaction // PM-212: fixed 1600 tokens/image, never len(base64)/4
 	MaxTurnDocTokens        = 8000 // Total document token budget across the fidelity window
 	MaxSingleDocTokens      = 4000 // Per-document token budget
 	DocHeadTokens           = 2400 // Leading core section budget when splitting a long document
@@ -439,15 +439,26 @@ func estimateChatMessageTokens(m llm.ChatMessage) int {
 	if m.ToolResult != nil {
 		total += store.EstimateTokens(m.ToolResult.Name)
 		total += store.EstimateTokens(m.ToolResult.Content)
+		for _, img := range m.ToolResult.Images {
+			if img.Type == llm.ContentPartImage && len(img.Data) > 0 {
+				total += TokensPerImage
+			}
+		}
 	}
 	return total
 }
 
 func (a *Assembler) loadQuotedImages(ctx stdctx.Context, atts []store.Attachment, supportsVision bool, maxCount int) []llm.ContentPart {
+	imgs, _ := a.loadQuotedImagesWithMeta(ctx, atts, supportsVision, maxCount)
+	return imgs
+}
+
+func (a *Assembler) loadQuotedImagesWithMeta(ctx stdctx.Context, atts []store.Attachment, supportsVision bool, maxCount int) ([]llm.ContentPart, []ImagePartMeta) {
 	if !supportsVision || maxCount <= 0 || a.attStorage == nil || len(atts) == 0 {
-		return nil
+		return nil, nil
 	}
 	var out []llm.ContentPart
+	var metas []ImagePartMeta
 	for _, att := range atts {
 		if len(out) >= maxCount {
 			break
@@ -455,17 +466,152 @@ func (a *Assembler) loadQuotedImages(ctx stdctx.Context, atts []store.Attachment
 		if att.Kind == protocol.AttachmentKindImage {
 			if part, ok := a.loadPreparedImagePart(ctx, att.StorageKey, att.MIMEType); ok {
 				out = append(out, part)
+				metas = append(metas, ImagePartMeta{
+					AttachmentID: att.ID,
+					Filename:     att.Filename,
+					Width:        derefInt(att.Width),
+					Height:       derefInt(att.Height),
+				})
 			}
 		} else if att.IsScannedPDF && len(att.ScannedPageKeys) > 0 {
-			for _, pk := range att.ScannedPageKeys {
+			for pageIdx, pk := range att.ScannedPageKeys {
 				if len(out) >= maxCount {
 					break
 				}
 				if part, ok := a.loadRawImagePart(ctx, pk, "image/jpeg"); ok {
 					out = append(out, part)
+					metas = append(metas, ImagePartMeta{
+						AttachmentID: att.ID,
+						Filename:     fmt.Sprintf("%s#p%d", att.Filename, pageIdx+1),
+					})
 				}
 			}
 		}
 	}
-	return out
+	return out, metas
+}
+
+// buildDocumentAttachmentBlock extracts document attachment excerpts for a single user message
+// using ONLY that message's own query and an independent per-message token budget so the
+// resulting text can be frozen immutably into message_turn_contexts.attachment_block.
+func (a *Assembler) buildDocumentAttachmentBlock(
+	ctx stdctx.Context,
+	atts []store.Attachment,
+	query string,
+	supportsVision bool,
+) (docBlock string, scannedPageImgs []llm.ContentPart, scannedPageMetas []ImagePartMeta) {
+	if len(atts) == 0 {
+		return "", nil, nil
+	}
+	budget := &multimodalBudget{
+		remainingImages:    protocol.MaxScannedPDFPages * 4,
+		remainingDocTokens: MaxTurnDocTokens,
+	}
+	var docBlocks []string
+	for _, att := range atts {
+		if att.Kind != protocol.AttachmentKindDocument {
+			continue
+		}
+		blk, pageImgs := a.renderDocumentAttachment(ctx, att, query, supportsVision, budget)
+		if strings.TrimSpace(blk) != "" {
+			docBlocks = append(docBlocks, strings.TrimSpace(blk))
+		}
+		for i, img := range pageImgs {
+			scannedPageImgs = append(scannedPageImgs, img)
+			scannedPageMetas = append(scannedPageMetas, ImagePartMeta{
+				AttachmentID: att.ID,
+				Filename:     fmt.Sprintf("%s#p%d", att.Filename, i+1),
+			})
+		}
+	}
+	return strings.Join(docBlocks, "\n\n"), scannedPageImgs, scannedPageMetas
+}
+
+// loadUserMessageImages loads all image attachments (and scanned PDF page bitmaps when already
+// frozen in attachment_block) for a user message, returning fallback placeholders for any image
+// that cannot be sent natively (e.g. non-vision model or missing object).
+func (a *Assembler) loadUserMessageImages(
+	ctx stdctx.Context,
+	atts []store.Attachment,
+	supportsVision bool,
+	includeScannedPDFPages bool,
+) (imgParts []llm.ContentPart, imgMetas []ImagePartMeta, fallbackPlaceholders []string) {
+	if len(atts) == 0 {
+		return nil, nil, nil
+	}
+	for _, att := range atts {
+		switch att.Kind {
+		case protocol.AttachmentKindImage:
+			if supportsVision && a.attStorage != nil {
+				if part, ok := a.loadPreparedImagePart(ctx, att.StorageKey, att.MIMEType); ok {
+					imgParts = append(imgParts, part)
+					imgMetas = append(imgMetas, ImagePartMeta{
+						AttachmentID: att.ID,
+						Filename:     att.Filename,
+						Width:        derefInt(att.Width),
+						Height:       derefInt(att.Height),
+					})
+					continue
+				}
+			}
+			if ph := strings.TrimSpace(att.SummaryPlaceholder); ph != "" {
+				fallbackPlaceholders = append(fallbackPlaceholders, ph)
+			}
+		case protocol.AttachmentKindDocument:
+			if includeScannedPDFPages && att.IsScannedPDF && strings.TrimSpace(att.ExtractedText) == "" && supportsVision && a.attStorage != nil && len(att.ScannedPageKeys) > 0 {
+				maxPages := min(len(att.ScannedPageKeys), protocol.MaxScannedPDFPages)
+				for i := 0; i < maxPages; i++ {
+					if part, ok := a.loadRawImagePart(ctx, att.ScannedPageKeys[i], "image/jpeg"); ok {
+						imgParts = append(imgParts, part)
+						imgMetas = append(imgMetas, ImagePartMeta{
+							AttachmentID: att.ID,
+							Filename:     fmt.Sprintf("%s#p%d", att.Filename, i+1),
+						})
+					}
+				}
+			}
+		}
+	}
+	return imgParts, imgMetas, fallbackPlaceholders
+}
+
+// buildBaseUserChatMessage combines raw user text, optional non-vision image fallback placeholders,
+// and native inline images into a ChatMessage ready for ApplyTurnContextToChatMessage.
+func buildBaseUserChatMessage(baseText string, fallbackPlaceholders []string, imgParts []llm.ContentPart) llm.ChatMessage {
+	var textBlocks []string
+	if strings.TrimSpace(baseText) != "" {
+		textBlocks = append(textBlocks, baseText)
+	}
+	for _, ph := range fallbackPlaceholders {
+		if strings.TrimSpace(ph) != "" {
+			textBlocks = append(textBlocks, strings.TrimSpace(ph))
+		}
+	}
+	combined := strings.Join(textBlocks, "\n\n")
+	if len(imgParts) == 0 {
+		return llm.ChatMessage{
+			Role:    llm.RoleUser,
+			Content: combined,
+		}
+	}
+	parts := make([]llm.ContentPart, 0, 1+len(imgParts))
+	if combined != "" {
+		parts = append(parts, llm.ContentPart{
+			Type: llm.ContentPartText,
+			Text: combined,
+		})
+	}
+	parts = append(parts, imgParts...)
+	return llm.ChatMessage{
+		Role:    llm.RoleUser,
+		Content: combined,
+		Parts:   parts,
+	}
+}
+
+func derefInt(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
 }

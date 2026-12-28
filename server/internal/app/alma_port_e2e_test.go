@@ -38,7 +38,7 @@ func TestP1_3_ScheduledTurnCanExpandDeferredToolsViaToolSearch(t *testing.T) {
 		cur := step.Add(1)
 		switch cur {
 		case 1:
-			if strings.Contains(req.SystemDynamic, "[可用能力概览]") {
+			if req.SystemDynamic == "" && len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "[可用能力概览]") {
 				sawSysDyn.Store(true)
 			}
 			if strings.Contains(req.SystemPrefix, "[可用能力概览]") {
@@ -102,7 +102,7 @@ func TestP1_3_ScheduledTurnCanExpandDeferredToolsViaToolSearch(t *testing.T) {
 		t.Fatalf("P1-3: expected scheduled turn to dynamically expand deferred connector tool %s via tool_search", oauthApps.CalListTool)
 	}
 	if !sawSysDyn.Load() || sawPrefixCap.Load() {
-		t.Fatalf("expected CapabilityOverview in SystemDynamic (not SystemPrefix) for scheduled turn, dyn=%v prefixHasCap=%v", sawSysDyn.Load(), sawPrefixCap.Load())
+		t.Fatalf("V2.7: expected CapabilityOverview in scheduled user message with empty SystemDynamic (not SystemPrefix), userCap=%v prefixHasCap=%v", sawSysDyn.Load(), sawPrefixCap.Load())
 	}
 
 	openSeg, err := env.store.GetOpenTopicSegment(context.Background(), bot.UserID, bot.ID)

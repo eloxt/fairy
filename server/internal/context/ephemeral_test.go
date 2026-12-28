@@ -285,9 +285,10 @@ func TestRound1Fixes_ServerEphemeralRedactionTagEscapeAndTokenBudget(t *testing.
 			t.Fatalf("CreateMessage %d: %v", i, err)
 		}
 	}
-	// ContextWindow=4000 => hardBudget=3000 tokens. Large ephemeral SelectedText (~2400 tokens)
-	// MUST cause older recentMsgs to be trimmed compared to assembling without EphemeralContext.
-	smallMod := store.Model{ID: "m-small", ContextWindow: 4000, MaxOutputTokens: 512}
+	// ContextWindow=6000 => EffectiveWindow=4800, Trigger=3840 tokens.
+	// Without EphemeralContext (~2950 tokens) stays below trigger; large EphemeralContext (~2400 tokens)
+	// pushes total above trigger and triggers V2.7 Checkpoint Compaction.
+	smallMod := store.Model{ID: "m-small", ContextWindow: 6000, MaxOutputTokens: 512}
 	currMsg := store.Message{ID: "u-curr", BotID: bot.ID, UserID: "u-budget", Role: protocol.MessageRoleUser, Content: "请总结"}
 
 	outWithout, err := asm.Assemble(ctx, AssembleInput{
@@ -313,8 +314,11 @@ func TestRound1Fixes_ServerEphemeralRedactionTagEscapeAndTokenBudget(t *testing.
 	if err != nil {
 		t.Fatalf("Assemble with eph: %v", err)
 	}
-	if len(outWith.Messages) >= len(outWithout.Messages) {
-		t.Fatalf("expected large EphemeralContext to trim older recent messages within hardBudget=%d: with=%d msgs vs without=%d msgs",
-			outWith.HardBudgetTokens, len(outWith.Messages), len(outWithout.Messages))
+	if outWithout.CompactionTriggered {
+		t.Fatalf("expected Assemble without EphemeralContext NOT to trigger compaction")
+	}
+	if !outWith.CompactionTriggered || outWith.NextCompactedThroughSeq <= 0 || len(outWith.Messages) == 0 || !strings.Contains(outWith.Messages[0].Content, "<context_summary>") {
+		t.Fatalf("expected large EphemeralContext to trigger Checkpoint Compaction within hardBudget=%d: compacted=%v seq=%d msgs=%d",
+			outWith.HardBudgetTokens, outWith.CompactionTriggered, outWith.NextCompactedThroughSeq, len(outWith.Messages))
 	}
 }

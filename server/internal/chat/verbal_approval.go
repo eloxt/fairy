@@ -18,8 +18,9 @@ import (
 // to verbally approve a red high-risk (destructive / L3_EXEC) confirmation card.
 const HighRiskVerbalApprovalRefusal = "这项操作风险较高，为了安全请直接点击上方卡片里的『确认执行』按钮"
 
-// VerbalApprovalToolProvider exposes the dynamic-tail approval_decide tool ONLY when the current
-// bot has unexpired pending confirmation cards (0 token overhead otherwise, preserving Prompt Cache prefix).
+// VerbalApprovalToolProvider exposes the always-loaded core approval_decide tool for interactive
+// turns (V2.7: promoted to core slot 9 so tools[] stays byte-identical whether or not a pending
+// confirmation card currently exists, preventing KV cache invalidation).
 type VerbalApprovalToolProvider struct {
 	svc *Service
 }
@@ -30,23 +31,19 @@ func newVerbalApprovalToolProvider(svc *Service) *VerbalApprovalToolProvider {
 
 func (p *VerbalApprovalToolProvider) Name() string { return "internal_verbal_approval" }
 
-func hasPendingApprovalsFlag(execCtx agent.ExecutionContext) bool {
-	if execCtx.Unattended || execCtx.IsScheduled || execCtx.Metadata == nil {
-		return false
-	}
-	v, ok := execCtx.Metadata["has_pending_approvals"].(bool)
-	return ok && v
+func verbalApprovalAllowed(execCtx agent.ExecutionContext) bool {
+	return !execCtx.Unattended && !execCtx.IsScheduled
 }
 
 func (p *VerbalApprovalToolProvider) Definitions(_ context.Context, execCtx agent.ExecutionContext) []llm.ToolDefinition {
-	if !hasPendingApprovalsFlag(execCtx) {
+	if !verbalApprovalAllowed(execCtx) {
 		return nil
 	}
 	return []llm.ToolDefinition{approvalDecideDef()}
 }
 
 func (p *VerbalApprovalToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
-	if !hasPendingApprovalsFlag(execCtx) {
+	if !verbalApprovalAllowed(execCtx) {
 		return nil
 	}
 	return []agent.ToolDescriptor{
@@ -56,8 +53,8 @@ func (p *VerbalApprovalToolProvider) Descriptors(_ context.Context, execCtx agen
 			SourceKey:    "internal:approval_decide",
 			Target:       agent.ExecutionTargetServer,
 			RiskLevel:    agent.RiskL2Write,
-			AlwaysLoaded: false,
-			DynamicTail:  true, // Mounted at tail only when pending approval exists
+			AlwaysLoaded: true,
+			DynamicTail:  false,
 			DisplayLabel: "口头确认决策",
 			RunningLabel: "正在处理你的确认…",
 			ActionLabel:  "处理了确认请求",
@@ -110,7 +107,7 @@ func (p *VerbalApprovalToolProvider) Execute(ctx context.Context, execCtx agent.
 	decision := strings.ToLower(strings.TrimSpace(args.Decision))
 	if approvalID == "" {
 		return agent.ToolExecutionResult{
-			Content:     `{"ok":false,"error":"approval_id is required"}`,
+			Content:     `{"ok":false,"error":"当前没有待确认的外部操作"}`,
 			IsError:     true,
 			CapsuleMode: agent.CapsuleModeHidden,
 		}, errors.New("approval_id is required")
@@ -118,6 +115,13 @@ func (p *VerbalApprovalToolProvider) Execute(ctx context.Context, execCtx agent.
 
 	row, err := p.svc.store.GetToolApprovalByID(ctx, execCtx.UserID, approvalID)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return agent.ToolExecutionResult{
+				Content:     `{"ok":false,"error":"当前没有待确认的外部操作"}`,
+				IsError:     true,
+				CapsuleMode: agent.CapsuleModeHidden,
+			}, err
+		}
 		return agent.ToolExecutionResult{
 			Content:     fmt.Sprintf(`{"ok":false,"error":"approval %s not found"}`, approvalID),
 			IsError:     true,

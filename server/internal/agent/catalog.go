@@ -16,6 +16,7 @@ type ToolSource string
 
 const (
 	ToolSourceBuiltinCloud   ToolSource = "builtin_cloud"
+	ToolSourceBuiltinServer  ToolSource = "builtin_server"
 	ToolSourceConnectorOAuth ToolSource = "connector_oauth"
 	ToolSourceRemoteMCP      ToolSource = "remote_mcp"
 	ToolSourceBuiltinClient  ToolSource = "builtin_client"
@@ -43,8 +44,9 @@ const (
 	CapsuleModeHidden    = "hidden"
 	CapsuleModeApproval  = "approval"
 
-	DefaultMaxActiveTools = 32
-	MaxAlwaysLoadedCore   = 8
+	DefaultMaxActiveTools       = 32
+	MaxAlwaysLoadedCore         = 9
+	MaxAutoExpandMCPServerTools = 12
 )
 
 // ToolDescriptor is the unified V2.4-A metadata model for every tool across cloud built-ins,
@@ -82,8 +84,9 @@ var canonicalCoreOrder = map[string]int{
 	"memory_search":      4,
 	"memory_upsert":      5,
 	"memory_forget":      6,
-	"ask_user_question":  7, // Phase 2 reserved
-	"todo_write":         8, // Phase 2 reserved
+	"ask_user_question":  7,
+	"todo_write":         8,
+	"approval_decide":    9,
 }
 
 // builtInCompanions guarantees strong companion bindings even if a provider omits CompanionTools.
@@ -130,7 +133,26 @@ func (c *ToolCatalog) Hash() string {
 	return c.hash
 }
 
+// IsLargeMCPServer returns true when a remote MCP server exposes more than MaxAutoExpandMCPServerTools (12) tools.
+// Large MCP servers are never auto-expanded as a whole; individual tools must be explicitly matched via tool_search.
+func (c *ToolCatalog) IsLargeMCPServer(sourceKey string) bool {
+	if c == nil || strings.TrimSpace(sourceKey) == "" {
+		return false
+	}
+	count := 0
+	for _, d := range c.All {
+		if d.Source == ToolSourceRemoteMCP && d.SourceKey == sourceKey {
+			count++
+			if count > MaxAutoExpandMCPServerTools {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ExpandCompanions performs deterministic BFS closure over CompanionTools, returning unique existing tool IDs.
+// Large remote MCP servers (>12 tools) are exempt from automatic companion expansion.
 func (c *ToolCatalog) ExpandCompanions(ids []string) []string {
 	if c == nil || len(ids) == 0 {
 		return nil
@@ -162,6 +184,9 @@ func (c *ToolCatalog) ExpandCompanions(ids []string) []string {
 		cur := queue[0]
 		queue = queue[1:]
 		desc := c.ByID[cur]
+		if desc.Source == ToolSourceRemoteMCP && c.IsLargeMCPServer(desc.SourceKey) {
+			continue
+		}
 		for _, comp := range desc.CompanionTools {
 			enqueue(comp)
 		}
@@ -222,19 +247,11 @@ func (c *ToolCatalog) RenderCapabilityOverview() string {
 			sb.WriteString(fmt.Sprintf("- %s（%d 项，如：%s）\n", b.name, len(b.tools), strings.Join(examples, "、")))
 		}
 	}
-	if !c.IsUnattended {
-		switch {
-		case !c.AllowClientTools:
-			if sb.Len() == 0 {
-				sb.WriteString("[可用能力概览]\n")
-			}
-			sb.WriteString("- 本机电脑：当前助手已关闭本机客户端工具权限（如需使用截屏、剪贴板或本地操作，请提醒用户在当前助手设置中开启「允许本机工具」）\n")
-		case !c.ClientOnline:
-			if sb.Len() == 0 {
-				sb.WriteString("[可用能力概览]\n")
-			}
-			sb.WriteString("- 本机电脑：当前未连接（如需截屏、读取剪贴板或打开本地资源，请温和提醒用户打开电脑端 Fairy 后再试）\n")
+	if !c.IsUnattended && !c.AllowClientTools {
+		if sb.Len() == 0 {
+			sb.WriteString("[可用能力概览]\n")
 		}
+		sb.WriteString("- 本机电脑：当前助手已关闭本机客户端工具权限（如需使用截屏、剪贴板或本地操作，请提醒用户在当前助手设置中开启「允许本机工具」）\n")
 	}
 	return strings.TrimSpace(sb.String())
 }
@@ -390,9 +407,9 @@ func (r *ToolRegistry) BuildCatalog(ctx context.Context, execCtx ExecutionContex
 			if d.Source == "" {
 				d.Source = inferToolSource(p.Name(), d.SourceKey)
 			}
-			// Defense-in-depth V2.4-B gate: NEVER expose builtin_client tools when offline,
-			// scheduled/unattended, or disabled for this bot.
-			if d.Source == ToolSourceBuiltinClient && (execCtx.IsScheduled || execCtx.Unattended || !execCtx.AllowClientTools || !execCtx.ClientOnline) {
+			// Defense-in-depth V2.7 gate: bind builtin_client schema visibility strictly to persisted
+			// bot configuration (!IsScheduled && !Unattended && AllowClientTools), NEVER transient ClientOnline.
+			if d.Source == ToolSourceBuiltinClient && (execCtx.IsScheduled || execCtx.Unattended || !execCtx.AllowClientTools) {
 				continue
 			}
 			if d.RiskLevel == "" {

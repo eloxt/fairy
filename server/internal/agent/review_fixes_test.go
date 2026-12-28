@@ -277,7 +277,8 @@ func TestReviewFix_B_P1_5_LoopBreakerHashesRawPreTruncationOutput(t *testing.T) 
 		t.Fatalf("expected NO false-positive loop break when raw middle content varies")
 	}
 
-	// Case 2: truly identical raw >30K outputs 3 times MUST still trip loopBreaker (clearing req.Tools on step 4).
+	// Case 2: truly identical raw >30K outputs 3 times MUST still trip loopBreaker
+	// (V2.7: preserves req.Tools byte-identically for KV cache and passes ToolChoice="none").
 	regSame := NewToolRegistry()
 	regSame.Register(&reviewToolProvider{
 		name: "reader_same",
@@ -297,7 +298,7 @@ func TestReviewFix_B_P1_5_LoopBreakerHashesRawPreTruncationOutput(t *testing.T) 
 	var sawRealLoopBreak atomic.Bool
 	fpSame.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		s := sameStep.Add(1)
-		if s == 4 && len(req.Tools) == 0 {
+		if s == 4 && len(req.Tools) == 1 && req.ToolChoice == "none" {
 			sawRealLoopBreak.Store(true)
 		}
 		if s <= 3 {

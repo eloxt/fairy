@@ -92,11 +92,17 @@ func TestV24C_CapabilityGatingAndCompanions(t *testing.T) {
 		}
 	}
 
-	// 4. Offline / scheduled / allow_client_tools=false hides everything.
+	// 4. V2.7: Offline keeps local tool descriptors stable when AllowClientTools=true (KV cache stability)
+	// while returning a clean offline error on Execute; scheduled / allow_client_tools=false still hide everything.
 	offCtx := baseExec(&protocol.ClientCapabilitiesDTO{FileRead: true, FileWrite: true, ShellExec: true, AuthorizedDirCount: 1})
 	offCtx.ClientOnline = false
-	if len(prov.Descriptors(context.Background(), offCtx)) != 0 {
-		t.Fatal("expected 0 descriptors when ClientOnline=false")
+	offDescs := prov.Descriptors(context.Background(), offCtx)
+	if len(offDescs) == 0 {
+		t.Fatal("V2.7: expected stable local tool descriptors even when ClientOnline=false")
+	}
+	offExecRes, offExecErr := prov.Execute(context.Background(), offCtx, llm.ToolCall{ID: "c-off", Name: "file_read", Arguments: json.RawMessage(`{"path":"a.txt"}`)})
+	if offExecErr != nil || !offExecRes.IsError || offExecRes.Content != ClientOfflineToolError {
+		t.Fatalf("expected clean ClientOfflineToolError when offline, got res=%+v err=%v", offExecRes, offExecErr)
 	}
 	schedCtx := baseExec(&protocol.ClientCapabilitiesDTO{FileRead: true, FileWrite: true, ShellExec: true, AuthorizedDirCount: 1})
 	schedCtx.IsScheduled = true

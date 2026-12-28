@@ -207,25 +207,26 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
 
-	// 1. Minimal core set: web_search unconfigured -> strictly 5 core tools (no schedule_*, no calendar/mail OAuth tools, no web_search).
-	if len(turn1Step0Tools) != 5 {
-		t.Fatalf("expected 5 always-loaded core tools when web_search unconfigured, got %d: %v", len(turn1Step0Tools), turn1Step0Tools)
+	// 1. V2.7 minimal core set: web_search unconfigured -> strictly 8 core tools
+	// (tool_search, read_tool_overflow, memory_*, ask_user_question, todo_write, approval_decide).
+	if len(turn1Step0Tools) != 8 {
+		t.Fatalf("expected 8 always-loaded core tools when web_search unconfigured, got %d: %v", len(turn1Step0Tools), turn1Step0Tools)
 	}
-	for _, want := range []string{"tool_search", "read_tool_overflow", "memory_search", "memory_upsert", "memory_forget"} {
+	for _, want := range []string{"tool_search", "read_tool_overflow", "memory_search", "memory_upsert", "memory_forget", "ask_user_question", "todo_write", "approval_decide"} {
 		if !turn1Step0Tools[want] {
 			t.Fatalf("expected core tool %q in step 0, got %v", want, turn1Step0Tools)
 		}
 	}
-	for _, forbid := range []string{"web_search", "web_fetch", "schedule_list", oauthApps.CalListTool, oauthApps.MailSendTool, "approval_decide"} {
+	for _, forbid := range []string{"web_search", "web_fetch", "schedule_list", oauthApps.CalListTool, oauthApps.MailSendTool} {
 		if turn1Step0Tools[forbid] {
 			t.Fatalf("did not expect deferred/hidden tool %q in step 0, got %v", forbid, turn1Step0Tools)
 		}
 	}
 	if strings.Contains(turn1Step0Prefix, "[可用能力概览]") {
-		t.Fatalf("expected capability overview split out of cached SystemPrefix into SystemDynamic")
+		t.Fatalf("expected capability overview kept out of cached SystemPrefix")
 	}
-	if !strings.Contains(turn1Step0Dynamic, "[可用能力概览]") {
-		t.Fatalf("expected capability overview in SystemDynamic")
+	if turn1Step0Dynamic != "" {
+		t.Fatalf("V2.7: expected empty SystemDynamic (single static system block), got %q", turn1Step0Dynamic)
 	}
 
 	// 2. Step 1 should monotonically contain tool_search result + self-healed schedule_list.
@@ -443,8 +444,8 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SearXNGInternal_Citations_A
 	sendResp := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts := readRunSSEEvents(t, env.server.URL, token, sendResp.RunID)
 
-	if len(step0Tools) != 6 || !step0Tools["web_search"] {
-		t.Fatalf("expected exactly 6 core tools including web_search, got %d: %v", len(step0Tools), step0Tools)
+	if len(step0Tools) != 9 || !step0Tools["web_search"] {
+		t.Fatalf("V2.7: expected exactly 9 core tools including web_search, got %d: %v", len(step0Tools), step0Tools)
 	}
 	sawCitationsSSE := false
 	for _, ev := range evts {

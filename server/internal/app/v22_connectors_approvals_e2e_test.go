@@ -908,7 +908,8 @@ func TestV22_PMRulesAAndB_NonBlockingApprovalWhileStreamingAndStaleTurnContextIn
 			}
 		case 4:
 			for _, m := range req.Messages {
-				if strings.Contains(m.Content, "[外部操作确认结果：在 团队邮件 执行「发送邮件」 -> succeeded:") &&
+				if strings.Contains(m.Content, "<approval_updates>") &&
+					strings.Contains(m.Content, "在 团队邮件 执行「发送邮件」 -> succeeded:") &&
 					strings.Contains(m.Content, "rule-b@example.com") {
 					turn5SawApprovalSummary.Store(true)
 				}

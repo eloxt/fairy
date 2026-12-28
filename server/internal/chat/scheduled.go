@@ -265,22 +265,30 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		OverflowManager:         s.overflowMgr,
 		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
 		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
-		FoldToolOutputs:         s.makeToolOutputFolder(bgCtx, in.UserID, in.Bot.ID),
+		InitialToolClearMarks:   asmOut.ToolClearMarks,
+		PrefixDiagCache:         s.prefixDiagCache,
+		FoldToolOutputsV27:      s.makeToolOutputFolderV27(bgCtx, in.UserID, in.Bot.ID),
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if asmOut.SegmentID != "" {
-				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, in.UserID, asmOut.SegmentID, loaded, nil)
+				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_, _ = s.store.UpdateTopicSegmentToolState(tCtx, in.UserID, asmOut.SegmentID, loaded, nil)
 			}
 		},
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
 			if asmOut.SegmentID != "" && clearedThrough > 0 {
+				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
 				wt := clearedThrough
-				_, _ = s.store.UpdateTopicSegmentToolState(bgCtx, in.UserID, asmOut.SegmentID, nil, &wt)
+				_, _ = s.store.UpdateTopicSegmentToolState(tCtx, in.UserID, asmOut.SegmentID, nil, &wt)
 			}
 		},
+		OnToolClearMark: s.makeToolClearMarkRecorder(in.UserID, asmOut.SegmentID),
 	})
 
 	switch result.Status {
 	case protocol.MessageStatusAwaitingApproval:
+		s.persistMessageToolSteps(in.UserID, in.Bot.ID, assistantMsg.ID, result.ToolSteps)
 		return s.finalizeScheduledAwaitingApproval(bgCtx, runID, in.Bot, assistantMsg, result, releaseLock)
 
 	case protocol.MessageStatusCompleted:
@@ -340,6 +348,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 				ErrorMessage: err.Error(),
 			}, err
 		}
+		s.persistMessageToolSteps(in.UserID, in.Bot.ID, assistantMsg.ID, result.ToolSteps)
 
 		releaseLock()
 		_ = realtime.PublishUserEvent(bgCtx, s.bus, protocol.UserEventEnvelope{

@@ -23,6 +23,7 @@ import (
 const (
 	ClientToolSourceKey     = "client:local"
 	ClientToolServiceLabel  = "本机工具"
+	ClientOfflineToolError  = "桌面客户端当前离线，无法执行本地操作，请提示用户打开桌面端或改用云端方案"
 	MaxClientImageBytes     = 512 << 10 // 512 KiB decoded image safety cap (PM-219)
 	MaxClipboardWriteRunes  = 200000
 	MaxOpenTargetRunes      = 2048
@@ -114,14 +115,32 @@ func (p *ClientToolProvider) Name() string {
 	return "builtin_client_local"
 }
 
-func clientLocalAllowed(execCtx agent.ExecutionContext) (*protocol.ClientCapabilitiesDTO, bool) {
-	if execCtx.IsScheduled || execCtx.Unattended || !execCtx.AllowClientTools || !execCtx.ClientOnline {
-		return nil, false
+func clientLocalConfigAllowed(execCtx agent.ExecutionContext) bool {
+	return !execCtx.IsScheduled && !execCtx.Unattended && execCtx.AllowClientTools
+}
+
+func defaultStableClientCaps() *protocol.ClientCapabilitiesDTO {
+	return &protocol.ClientCapabilitiesDTO{
+		ScreenCapture:      true,
+		ClipboardRead:      true,
+		ClipboardWrite:     true,
+		OpenResource:       true,
+		FileRead:           true,
+		FileWrite:          true,
+		ShellExec:          true,
+		AuthorizedDirCount: 1,
 	}
-	if strings.TrimSpace(execCtx.ClientInstanceID) == "" || execCtx.ClientCapabilities == nil {
-		return nil, false
+}
+
+func isKnownClientLocalTool(toolName string) bool {
+	switch strings.TrimSpace(toolName) {
+	case "screen_capture", "clipboard_read", "clipboard_write", "open_resource",
+		"file_glob", "file_grep", "file_read", "file_write", "file_edit",
+		"shell_exec", "shell_output", "shell_kill":
+		return true
+	default:
+		return false
 	}
-	return execCtx.ClientCapabilities, true
 }
 
 func isClientToolEnabledByPresence(toolName string, caps *protocol.ClientCapabilitiesDTO) bool {
@@ -150,6 +169,9 @@ func isClientToolEnabledByPresence(toolName string, caps *protocol.ClientCapabil
 
 func (p *ClientToolProvider) liveCapabilities(ctx context.Context, userID, instanceID string, fallback *protocol.ClientCapabilitiesDTO) (*protocol.ClientCapabilitiesDTO, bool) {
 	if p.hub != nil {
+		if strings.TrimSpace(instanceID) == "" {
+			return nil, false
+		}
 		rec, err := p.hub.GetPresence(ctx, userID, instanceID)
 		if err != nil || rec == nil {
 			return nil, false
@@ -174,13 +196,23 @@ func (p *ClientToolProvider) Definitions(ctx context.Context, execCtx agent.Exec
 }
 
 func (p *ClientToolProvider) Descriptors(ctx context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
-	fallbackCaps, ok := clientLocalAllowed(execCtx)
-	if !ok {
+	// V2.7: Decouple schema exposure from transient ClientOnline so disconnecting/reconnecting
+	// never drops client tools from tools[] and never busts Prompt Cache.
+	if !clientLocalConfigAllowed(execCtx) {
 		return nil
 	}
-	caps, online := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, fallbackCaps)
-	if !online || caps == nil {
-		return nil
+	var caps *protocol.ClientCapabilitiesDTO
+	if execCtx.ClientOnline && p.hub != nil && strings.TrimSpace(execCtx.ClientInstanceID) != "" {
+		if live, ok := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, execCtx.ClientCapabilities); ok && live != nil {
+			caps = live
+		}
+	}
+	if caps == nil && execCtx.ClientCapabilities != nil {
+		cp := *execCtx.ClientCapabilities
+		caps = &cp
+	}
+	if caps == nil {
+		caps = defaultStableClientCaps()
 	}
 	var out []agent.ToolDescriptor
 
@@ -320,12 +352,33 @@ func (p *ClientToolProvider) Descriptors(ctx context.Context, execCtx agent.Exec
 }
 
 func (p *ClientToolProvider) InspectTool(ctx context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) agent.ToolCallInspection {
-	fallbackCaps, ok := clientLocalAllowed(execCtx)
-	if !ok {
+	if !clientLocalConfigAllowed(execCtx) || !isKnownClientLocalTool(call.Name) {
 		return agent.ToolCallInspection{}
 	}
-	caps, online := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, fallbackCaps)
-	if !online || !isClientToolEnabledByPresence(call.Name, caps) {
+	if !execCtx.ClientOnline || strings.TrimSpace(execCtx.ClientInstanceID) == "" {
+		// V2.7: Keep tool discoverable and bypass approval cards when offline so Execute returns
+		// a clean structured Chinese offline error without creating dead confirmation cards.
+		return agent.ToolCallInspection{
+			Found:            true,
+			SourceKey:        ClientToolSourceKey,
+			ServiceLabel:     ClientToolServiceLabel,
+			CapsuleMode:      agent.CapsuleModeHidden,
+			RequiresApproval: false,
+			ExecutionTarget:  string(agent.ExecutionTargetClient),
+		}
+	}
+	caps, online := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, execCtx.ClientCapabilities)
+	if !online || caps == nil {
+		return agent.ToolCallInspection{
+			Found:            true,
+			SourceKey:        ClientToolSourceKey,
+			ServiceLabel:     ClientToolServiceLabel,
+			CapsuleMode:      agent.CapsuleModeHidden,
+			RequiresApproval: false,
+			ExecutionTarget:  string(agent.ExecutionTargetClient),
+		}
+	}
+	if !isClientToolEnabledByPresence(call.Name, caps) {
 		return agent.ToolCallInspection{}
 	}
 	if insp, handled := p.inspectV24CTool(ctx, execCtx, caps, call); handled {
@@ -465,10 +518,9 @@ func (p *ClientToolProvider) verifyBotAllowsClientTools(ctx context.Context, use
 }
 
 func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) (agent.ToolExecutionResult, error) {
-	fallbackCaps, ok := clientLocalAllowed(execCtx)
-	if !ok {
+	if !clientLocalConfigAllowed(execCtx) {
 		return agent.ToolExecutionResult{
-			Content: "当前电脑端未在线或本助手未启用本机工具，无法执行该操作。",
+			Content: "当前助手未启用本机工具或处于无人值守模式，无法执行该操作。",
 			IsError: true,
 		}, nil
 	}
@@ -478,16 +530,24 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 			IsError: true,
 		}, nil
 	}
+	if !execCtx.ClientOnline || strings.TrimSpace(execCtx.ClientInstanceID) == "" {
+		return agent.ToolExecutionResult{
+			Content: ClientOfflineToolError,
+			Summary: "桌面客户端当前离线",
+			IsError: true,
+		}, nil
+	}
 	if p.hub == nil {
 		return agent.ToolExecutionResult{
-			Content: "客户端通道未初始化，请稍后重试。",
+			Content: ClientOfflineToolError,
+			Summary: "桌面客户端当前离线",
 			IsError: true,
 		}, nil
 	}
 
-	liveCaps, online := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, fallbackCaps)
-	if !online {
-		if !isClientToolEnabledByPresence(call.Name, fallbackCaps) {
+	liveCaps, online := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, execCtx.ClientCapabilities)
+	if !online || liveCaps == nil {
+		if execCtx.ClientCapabilities != nil && !isClientToolEnabledByPresence(call.Name, execCtx.ClientCapabilities) {
 			return agent.ToolExecutionResult{
 				Content: fmt.Sprintf("桌面端当前已关闭「%s」权限开关，已拦截本次本机工具调用。", call.Name),
 				Summary: "桌面端已关闭该工具权限",
@@ -499,8 +559,8 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 			return p.execScreenCapture(ctx, execCtx, call)
 		}
 		return agent.ToolExecutionResult{
-			Content: formatClientInvokeError(ErrClientOffline),
-			Summary: "桌面客户端未在线",
+			Content: ClientOfflineToolError,
+			Summary: "桌面客户端当前离线",
 			IsError: true,
 		}, nil
 	}
@@ -1106,7 +1166,7 @@ func decodeClientImage(b64, mediaType string) ([]byte, string, error) {
 func formatClientInvokeError(err error) string {
 	switch {
 	case errors.Is(err, ErrClientOffline):
-		return "桌面客户端当前未在线，无法执行该本机操作。请提醒用户打开电脑端 Fairy 后重试。"
+		return ClientOfflineToolError
 	case errors.Is(err, ErrClientDisconnected):
 		return "桌面客户端连接已断开，本次本机工具执行已中断。"
 	case errors.Is(err, ErrClientTimeout):

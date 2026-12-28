@@ -34,10 +34,9 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 	}
 	var out []agent.ToolDescriptor
 
-	aliasHint := ""
-	if len(caps.AuthorizedDirAliases) > 0 {
-		aliasHint = fmt.Sprintf("（当前已授权目录别名：%s）", strings.Join(caps.AuthorizedDirAliases, "、"))
-	}
+	// V2.7: Keep tool descriptions strictly static (never embed transient AuthorizedDirAliases)
+	// so tools[] schemas stay byte-identical across disconnects and directory list updates.
+	const aliasHint = ""
 
 	if caps.FileRead && caps.AuthorizedDirCount > 0 {
 		out = append(out,
