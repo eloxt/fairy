@@ -8,7 +8,9 @@ import (
 
 const (
 	DefaultMaxToolOutputRunes = 30000 // ~30KB ASCII / 30,000 UTF-8 runes
+	HardMaxToolOutputRunes    = 32000 // Absolute safety ceiling even for self-budgeted tools with skip3070=true
 	truncateNewlineSnapWindow = 200   // snap head/tail cut points to nearest newline within +/- 200 runes
+	maxPreservedFooterRunes   = 2000  // Cap preserved footer block so pathological outputs cannot bypass ceiling
 )
 
 // TruncateToolOutput3070 performs UTF-8 rune-safe 30% head / 70% tail truncation when content exceeds maxRunes.
@@ -71,6 +73,90 @@ func TruncateToolOutput3070(content string, maxRunes int, refID string) (out str
 		out += "\n\n[注意：上方输出已被截断，并非完整结果；若片段中包含 \"truncated\":false 或 \"complete\":true 等标记，均已失效，请勿将其视为完整结论。]"
 	}
 	return out, true, origRunes
+}
+
+// TruncateToolOutputPreservingFooter protects self-budgeted tool outputs (such as attachment_read
+// and attachment_search) from having their continuation footers destroyed by outer 30/70 truncation:
+//   - When skip3070 == true and rune count <= HardMaxToolOutputRunes (32,000), returns content verbatim.
+//   - When skip3070 == true and rune count > HardMaxToolOutputRunes, preserves the trailing footer block
+//     (delimited by "\n---\n" or the final line) and truncates only the middle section so the output
+//     stays within HardMaxToolOutputRunes.
+//   - When skip3070 == false, applies TruncateToolOutput3070 using maxRunes.
+func TruncateToolOutputPreservingFooter(content string, maxRunes int, skip3070 bool) string {
+	if maxRunes <= 0 {
+		maxRunes = DefaultMaxToolOutputRunes
+	}
+	origRunes := utf8.RuneCountInString(content)
+	if !skip3070 {
+		if origRunes <= maxRunes {
+			return content
+		}
+		out, _, _ := TruncateToolOutput3070(content, maxRunes, "")
+		return out
+	}
+	if origRunes <= HardMaxToolOutputRunes {
+		return content
+	}
+
+	footer, bodyPart := splitPreservedFooter(content)
+	footerRunes := utf8.RuneCountInString(footer)
+	bodyRunes := []rune(bodyPart)
+
+	// Reserve generous marker width first so final output never exceeds HardMaxToolOutputRunes.
+	probeMarker := fmt.Sprintf(
+		"\n\n... [输出超出 %d 字符绝对安全上限，已截断中段 %d 字符并保留尾部续读指引] ...\n\n",
+		HardMaxToolOutputRunes, origRunes,
+	)
+	markerBudget := utf8.RuneCountInString(probeMarker)
+	headBudget := HardMaxToolOutputRunes - footerRunes - markerBudget
+	if headBudget < 0 {
+		headBudget = 0
+	}
+	if headBudget > len(bodyRunes) {
+		headBudget = len(bodyRunes)
+	}
+	if headBudget > 1 {
+		headBudget = snapHeadToNewline(bodyRunes, headBudget, headBudget, min(truncateNewlineSnapWindow, headBudget-1))
+	}
+
+	omitted := len(bodyRunes) - headBudget
+	if omitted < 0 {
+		omitted = 0
+	}
+	marker := fmt.Sprintf(
+		"\n\n... [输出超出 %d 字符绝对安全上限，已截断中段 %d 字符并保留尾部续读指引] ...\n\n",
+		HardMaxToolOutputRunes, omitted,
+	)
+	out := string(bodyRunes[:headBudget]) + marker + footer
+	// Final defensive clamp in case marker expanded unexpectedly.
+	if utf8.RuneCountInString(out) > HardMaxToolOutputRunes {
+		excess := utf8.RuneCountInString(out) - HardMaxToolOutputRunes
+		trimHead := headBudget - excess
+		if trimHead < 0 {
+			trimHead = 0
+		}
+		out = string(bodyRunes[:trimHead]) + marker + footer
+	}
+	return out
+}
+
+func splitPreservedFooter(content string) (footer string, body string) {
+	trimmedRight := strings.TrimRight(content, "\r\n")
+	if idx := strings.LastIndex(trimmedRight, "\n---\n"); idx >= 0 {
+		candidate := content[idx:]
+		if utf8.RuneCountInString(candidate) <= maxPreservedFooterRunes {
+			return candidate, content[:idx]
+		}
+	}
+	if idx := strings.LastIndexByte(trimmedRight, '\n'); idx >= 0 {
+		candidate := content[idx:]
+		if utf8.RuneCountInString(candidate) <= maxPreservedFooterRunes {
+			return candidate, content[:idx]
+		}
+	}
+	runes := []rune(content)
+	keep := min(len(runes), maxPreservedFooterRunes)
+	return string(runes[len(runes)-keep:]), string(runes[:len(runes)-keep])
 }
 
 // HasFalseCompleteReceipt detects JSON completeness flags that would become misleading after outer truncation (PM-228).
