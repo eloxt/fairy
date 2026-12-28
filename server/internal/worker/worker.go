@@ -792,9 +792,13 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 
 	var transcript strings.Builder
 	var latestTodos []protocol.TodoItemDTO
+	var maxRegularSeq int64
 	for _, m := range msgs {
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
+		}
+		if isRegularInteractiveMessage(m) && m.Seq > maxRegularSeq {
+			maxRegularSeq = m.Seq
 		}
 		if len(m.TodoItems) > 0 {
 			latestTodos = m.TodoItems
@@ -826,10 +830,15 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 	policy := w.loadIdleTopicRoutingPolicy(ctx)
 	identifiers := ExtractIdentifiers(transcript.String())
 
-	// V2.9 zero-cost preheat reuse: when preheated_summary already covers through seg.EndSeq,
+	// V2.9 zero-cost preheat reuse: when preheated_summary already covers through all regular
+	// interactive messages in the segment (ignoring trailing unattended scheduled broadcasts),
 	// directly reuse it as seg.Summary, enrich key_entities purely in Go, skip LLM summarization,
 	// and only backfill embedding + search_tsv via UpdateTopicSegment.
-	if pre := strings.TrimSpace(seg.PreheatedSummary); pre != "" && seg.EndSeq > 0 && seg.PreheatedThroughSeq >= seg.EndSeq {
+	effectiveEndSeq := seg.EndSeq
+	if maxRegularSeq > 0 {
+		effectiveEndSeq = maxRegularSeq
+	}
+	if pre := strings.TrimSpace(seg.PreheatedSummary); pre != "" && seg.EndSeq > 0 && seg.PreheatedThroughSeq >= effectiveEndSeq {
 		seg.Summary = pre
 		seg.KeyEntities = mergeCompactEntities(seg.KeyEntities, ExtractIdentifiers(pre+"\n"+transcript.String()))
 		seg.Status = store.TopicSegmentClosed
