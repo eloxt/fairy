@@ -96,7 +96,7 @@ func TestHeadless_FirstLoginFromColdStartShowsBotsAndSelectsFairyWithoutRestart(
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
 			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoryBlocklistResponse{}))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
-			writeJSON(w, http.StatusOK, protocol.OK(model.ConnectionsOverviewResponse{}))
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ConnectionsOverviewResponse{}))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/schedules":
 			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListSchedulesResponse{}))
 		default:

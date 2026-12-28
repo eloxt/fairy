@@ -10,7 +10,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/eloxt/fairy/desktop/clienttools"
-	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -1268,11 +1267,17 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 }
 
 func resolveApprovalConnectorIconColor(sh *ShellUI, ap protocol.ToolApprovalDTO) (string, string) {
-	icon := approvalMetaString(ap.UIMeta, "connector_icon")
+	icon := strings.TrimSpace(ap.Icon)
+	color := strings.TrimSpace(ap.Color)
+	if icon == "" {
+		icon = approvalMetaString(ap.UIMeta, "connector_icon")
+	}
 	if icon == "" {
 		icon = approvalMetaString(ap.UIMeta, "icon")
 	}
-	color := approvalMetaString(ap.UIMeta, "connector_color")
+	if color == "" {
+		color = approvalMetaString(ap.UIMeta, "connector_color")
+	}
 	if color == "" {
 		color = approvalMetaString(ap.UIMeta, "color")
 	}
@@ -1289,7 +1294,7 @@ func resolveApprovalConnectorIconColor(sh *ShellUI, ap protocol.ToolApprovalDTO)
 	}
 	if ov != nil {
 		for _, item := range ov.OAuthConnectors {
-			if item.SourceKey == src || model.OAuthAppSourceKey(item.AppID) == src {
+			if item.SourceKey == src || protocol.OAuthAppSourceKey(item.AppID) == src {
 				return item.Icon, item.Color
 			}
 		}

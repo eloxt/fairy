@@ -103,7 +103,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 	oauthCopiedSig := ui.NewSignal(false)
 
 	deleteOAuthOpen := ui.NewSignal(false)
-	deleteOAuthTarget := ui.NewSignalFunc[*model.AdminOAuthConnectorAppDTO](nil, nil)
+	deleteOAuthTarget := ui.NewSignalFunc[*protocol.AdminOAuthConnectorAppDTO](nil, nil)
 
 	// --- Group 2: Shared Remote MCP Modal (460px, mcpModalGen guarded, Streamable HTTP only) ---
 	mcpModalOpen := ui.NewSignal(false)
@@ -125,7 +125,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 	mcpTestOKSig := ui.NewSignal("")
 
 	deleteSharedOpen := ui.NewSignal(false)
-	deleteSharedTarget := ui.NewSignalFunc[*model.MCPServerDTO](nil, nil)
+	deleteSharedTarget := ui.NewSignalFunc[*protocol.MCPServerDTO](nil, nil)
 
 	// Register every modal via BindBlockingModal so underlying shortcuts never leak through.
 	sh.BindBlockingModal(oauthModalOpen)
@@ -158,7 +158,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 	tabAlive.Store(true)
 
 	// Track initial snapshot when editing an OAuth app so "测试配置" knows if form is unchanged.
-	var oauthEditBaseline *model.AdminOAuthConnectorAppDTO
+	var oauthEditBaseline *protocol.AdminOAuthConnectorAppDTO
 
 	currentAccountID := func() string {
 		if u := sh.App.CurrentUser.Peek(); u != nil {
@@ -314,7 +314,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		oauthModalOpen.Set(true)
 	}
 
-	openEditOAuthApp := func(app model.AdminOAuthConnectorAppDTO) {
+	openEditOAuthApp := func(app protocol.AdminOAuthConnectorAppDTO) {
 		oauthModalGen++
 		copyGen.Add(1)
 		stopCopyTimer()
@@ -329,7 +329,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		oauthEndpointSig.Set(app.MCPEndpointURL)
 		oauthAllowPrivSig.Set(app.AllowPrivateIP)
 		oauthCallbackSig.Set(resolveUnifiedCallbackURL(app.CallbackURL))
-		isManual := strings.EqualFold(strings.TrimSpace(app.ConfigMode), model.OAuthConfigModeManual)
+		isManual := strings.EqualFold(strings.TrimSpace(app.ConfigMode), protocol.OAuthConfigModeManual)
 		if isManual {
 			oauthModeIdxSig.Set(1)
 		} else {
@@ -352,7 +352,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		oauthModalOpen.Set(true)
 	}
 
-	buildOAuthAppRequest := func(requireName bool) (model.UpsertAdminOAuthConnectorAppRequest, string) {
+	buildOAuthAppRequest := func(requireName bool) (protocol.UpsertAdminOAuthConnectorAppRequest, string) {
 		name := strings.TrimSpace(oauthNameSig.Peek())
 		desc := strings.TrimSpace(oauthDescSig.Peek())
 		endpoint := strings.TrimSpace(oauthEndpointSig.Peek())
@@ -360,24 +360,24 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		icon := protocol.NormalizeBotAvatarIcon(oauthIconSig.Peek())
 		color := protocol.NormalizeBotAvatarColor(oauthColorSig.Peek())
 		isManual := oauthModeIdxSig.Peek() == 1
-		configMode := model.OAuthConfigModeAuto
+		configMode := protocol.OAuthConfigModeAuto
 		if isManual {
-			configMode = model.OAuthConfigModeManual
+			configMode = protocol.OAuthConfigModeManual
 		}
 
 		if requireName {
 			if name == "" {
-				return model.UpsertAdminOAuthConnectorAppRequest{}, "请输入应用名称"
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "请输入应用名称"
 			}
 			if utf8.RuneCountInString(name) > 40 {
-				return model.UpsertAdminOAuthConnectorAppRequest{}, "应用名称不能超过 40 个字"
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "应用名称不能超过 40 个字"
 			}
 		}
 		if utf8.RuneCountInString(desc) > 80 {
-			return model.UpsertAdminOAuthConnectorAppRequest{}, "一句话用途说明不能超过 80 个字"
+			return protocol.UpsertAdminOAuthConnectorAppRequest{}, "一句话用途说明不能超过 80 个字"
 		}
 		if errMsg := model.ValidateMCPEndpointInput(endpoint, allowPriv); errMsg != "" {
-			return model.UpsertAdminOAuthConnectorAppRequest{}, errMsg
+			return protocol.UpsertAdminOAuthConnectorAppRequest{}, errMsg
 		}
 
 		clientID := strings.TrimSpace(oauthClientIDSig.Peek())
@@ -388,19 +388,19 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 		if isManual {
 			if manualAuth == "" {
-				return model.UpsertAdminOAuthConnectorAppRequest{}, "请填写授权地址"
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "请填写授权地址"
 			}
 			if errMsg := model.ValidateMCPEndpointInput(manualAuth, allowPriv); errMsg != "" {
-				return model.UpsertAdminOAuthConnectorAppRequest{}, "授权地址无效：" + errMsg
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "授权地址无效：" + errMsg
 			}
 			if manualToken == "" {
-				return model.UpsertAdminOAuthConnectorAppRequest{}, "请填写令牌地址"
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "请填写令牌地址"
 			}
 			if errMsg := model.ValidateMCPEndpointInput(manualToken, allowPriv); errMsg != "" {
-				return model.UpsertAdminOAuthConnectorAppRequest{}, "令牌地址无效：" + errMsg
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "令牌地址无效：" + errMsg
 			}
 			if clientID == "" {
-				return model.UpsertAdminOAuthConnectorAppRequest{}, "手动配置模式请填写 Client ID"
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "手动配置模式请填写 Client ID"
 			}
 		} else {
 			manualAuth = ""
@@ -409,7 +409,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		}
 
 		enabled := oauthEnabledSig.Peek()
-		req := model.UpsertAdminOAuthConnectorAppRequest{
+		req := protocol.UpsertAdminOAuthConnectorAppRequest{
 			Name:                name,
 			Description:         desc,
 			Icon:                icon,
@@ -428,14 +428,14 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		return req, ""
 	}
 
-	isOAuthEditConfigUnchanged := func(req model.UpsertAdminOAuthConnectorAppRequest) bool {
+	isOAuthEditConfigUnchanged := func(req protocol.UpsertAdminOAuthConnectorAppRequest) bool {
 		if oauthEditBaseline == nil {
 			return false
 		}
 		b := oauthEditBaseline
 		baseMode := strings.TrimSpace(b.ConfigMode)
 		if baseMode == "" {
-			baseMode = model.OAuthConfigModeAuto
+			baseMode = protocol.OAuthConfigModeAuto
 		}
 		return strings.TrimSpace(b.MCPEndpointURL) == req.MCPEndpointURL &&
 			b.AllowPrivateIP == req.AllowPrivateIP &&
@@ -470,7 +470,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		oauthTestingSig.Set(true)
 		go func() {
 			var (
-				resp model.TestOAuthConnectorAppResponse
+				resp protocol.TestOAuthConnectorAppResponse
 				err  error
 			)
 			if useSavedEndpoint {
@@ -591,7 +591,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		mcpModalOpen.Set(true)
 	}
 
-	openEditSharedMCP := func(srv model.MCPServerDTO) {
+	openEditSharedMCP := func(srv protocol.MCPServerDTO) {
 		mcpModalGen++
 		mcpModalMode.Set("edit")
 		mcpEditID.Set(srv.ID)
@@ -656,10 +656,10 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		return name, desc, endpoint, allowPrivateIP, authType, headerName, secret, headers, forceReadOnly, ""
 	}
 
-	saveOrUpdateAdminMCP := func(ctx context.Context, isEdit bool, targetID, name, desc, endpoint string, allowPrivateIP bool, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string, forceReadOnly bool) (model.MCPServerDTO, error) {
+	saveOrUpdateAdminMCP := func(ctx context.Context, isEdit bool, targetID, name, desc, endpoint string, allowPrivateIP bool, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string, forceReadOnly bool) (protocol.MCPServerDTO, error) {
 		transport := protocol.MCPTransportStreamableHTTP
 		if !isEdit || targetID == "" {
-			return sh.App.AdminCreateMCPServer(ctx, model.CreateMCPServerRequest{
+			return sh.App.AdminCreateMCPServer(ctx, protocol.CreateMCPServerRequest{
 				Name:           name,
 				Description:    desc,
 				EndpointURL:    endpoint,
@@ -672,7 +672,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				ForceReadOnly:  forceReadOnly,
 			})
 		}
-		req := model.UpdateMCPServerRequest{
+		req := protocol.UpdateMCPServerRequest{
 			Name:           &name,
 			Description:    &desc,
 			EndpointURL:    &endpoint,
@@ -742,7 +742,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		if isEdit {
 			targetID = mcpEditID.Peek()
 		}
-		req := model.TestMCPServerRequest{
+		req := protocol.TestMCPServerRequest{
 			ServerID:       targetID,
 			Name:           name,
 			EndpointURL:    endpoint,
@@ -836,9 +836,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 							}
 							startUID := currentAccountID()
 							sessCtx := sh.App.SessionContext()
-							go func(a model.AdminOAuthConnectorAppDTO, next bool) {
+							go func(a protocol.AdminOAuthConnectorAppDTO, next bool) {
 								en := next
-								_, err := sh.App.AdminUpdateOAuthApp(sessCtx, a.ID, model.UpsertAdminOAuthConnectorAppRequest{
+								_, err := sh.App.AdminUpdateOAuthApp(sessCtx, a.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
 									Name:                a.Name,
 									Description:         a.Description,
 									Icon:                a.Icon,
@@ -968,7 +968,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 							startUID := currentAccountID()
 							sessCtx := sh.App.SessionContext()
 							go func(id string, next bool) {
-								_, err := sh.App.AdminUpdateMCPServer(sessCtx, id, model.UpdateMCPServerRequest{
+								_, err := sh.App.AdminUpdateMCPServer(sessCtx, id, protocol.UpdateMCPServerRequest{
 									IsEnabled: &next,
 								})
 								if err != nil {

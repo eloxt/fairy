@@ -115,37 +115,37 @@ func TestV26_ValidateMCPEndpointInput(t *testing.T) {
 func TestV26_FormatUserOAuthStatusMeta(t *testing.T) {
 	cases := []struct {
 		name string
-		item UserOAuthConnectorItemDTO
+		item protocol.UserOAuthConnectorItemDTO
 		want string
 	}{
 		{
 			name: "connected with label not truncated",
-			item: UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, AccountLabel: "zane@acme.com", ToolCount: 12},
+			item: protocol.UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, AccountLabel: "zane@acme.com", ToolCount: 12},
 			want: "zane@acme.com",
 		},
 		{
 			name: "connected with label and truncated",
-			item: UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, AccountLabel: "zane@acme.com", ToolCount: 64, ToolsTruncated: true},
+			item: protocol.UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, AccountLabel: "zane@acme.com", ToolCount: 64, ToolsTruncated: true},
 			want: "zane@acme.com · 已加载前 64 项能力",
 		},
 		{
 			name: "connected without label not truncated",
-			item: UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, ToolCount: 8},
+			item: protocol.UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, ToolCount: 8},
 			want: "已连接 · 8 项能力",
 		},
 		{
 			name: "connected without label and truncated",
-			item: UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, ToolCount: 64, ToolsTruncated: true},
+			item: protocol.UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, ToolCount: 64, ToolsTruncated: true},
 			want: "已连接 · 已加载前 64 项能力",
 		},
 		{
 			name: "needs_reauth with label",
-			item: UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusNeedsReauth, AccountLabel: "zane@acme.com"},
+			item: protocol.UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusNeedsReauth, AccountLabel: "zane@acme.com"},
 			want: "zane@acme.com",
 		},
 		{
 			name: "not_connected empty",
-			item: UserOAuthConnectorItemDTO{Status: OAuthStatusNotConnected, AccountLabel: "ignored"},
+			item: protocol.UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusNotConnected, AccountLabel: "ignored"},
 			want: "",
 		},
 	}
@@ -160,7 +160,7 @@ func TestV26_FormatUserOAuthStatusMeta(t *testing.T) {
 
 func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 	var mu sync.Mutex
-	apps := []AdminOAuthConnectorAppDTO{}
+	apps := []protocol.AdminOAuthConnectorAppDTO{}
 	toolCount := 5
 	startAuthURL := "http://192.168.1.20:8080/realms/team/auth?state=lan1"
 	startAllowPriv := true
@@ -170,25 +170,25 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/oauth-apps":
 			mu.Lock()
-			cp := append([]AdminOAuthConnectorAppDTO(nil), apps...)
+			cp := append([]protocol.AdminOAuthConnectorAppDTO(nil), apps...)
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": AdminOAuthConnectorAppsResponse{
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.AdminOAuthAppsResponse{
 				CallbackURL: "https://fairy.example.com/v1/oauth/callback",
 				Apps:        cp,
 			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/oauth-apps/test":
-			var req UpsertAdminOAuthConnectorAppRequest
+			var req protocol.UpsertAdminOAuthConnectorAppRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": TestOAuthConnectorAppResponse{
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.TestOAuthConnectorAppResponse{
 				OK:          true,
 				AuthMode:    "auto_dcr",
 				SupportsDCR: true,
 				Message:     "配置检测通过，已自动发现授权地址",
 			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/oauth-apps":
-			var req UpsertAdminOAuthConnectorAppRequest
+			var req protocol.UpsertAdminOAuthConnectorAppRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			dto := AdminOAuthConnectorAppDTO{
+			dto := protocol.AdminOAuthConnectorAppDTO{
 				ID:             "app-lan-1",
 				Name:           req.Name,
 				Description:    req.Description,
@@ -207,7 +207,7 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": dto})
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/oauth-apps/app-lan-1":
-			var req UpsertAdminOAuthConnectorAppRequest
+			var req protocol.UpsertAdminOAuthConnectorAppRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
 			for i := range apps {
@@ -223,7 +223,7 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": updated})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/oauth-apps/app-lan-1/test":
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": TestOAuthConnectorAppResponse{
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.TestOAuthConnectorAppResponse{
 				OK:      true,
 				Message: "已保存配置检测通过",
 			}})
@@ -233,7 +233,7 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]bool{"ok": true}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/connections/mcp-servers":
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": ListMCPServersResponse{}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.ListMCPServersResponse{}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/connections/policy":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
@@ -241,11 +241,11 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 			tc := toolCount
 			hasApp := len(apps) > 0
 			mu.Unlock()
-			var items []UserOAuthConnectorItemDTO
+			var items []protocol.UserOAuthConnectorItemDTO
 			if hasApp {
-				items = []UserOAuthConnectorItemDTO{{
+				items = []protocol.UserOAuthConnectorItemDTO{{
 					AppID:          "app-lan-1",
-					SourceKey:      OAuthAppSourceKey("app-lan-1"),
+					SourceKey:      protocol.OAuthAppSourceKey("app-lan-1"),
 					Name:           "内网工单",
 					Description:    "查询和更新工单",
 					Icon:           "briefcase",
@@ -255,7 +255,7 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 					ToolCount:      tc,
 				}}
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": ConnectionsOverviewResponse{
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.ConnectionsOverviewResponse{
 				OAuthConnectors: items,
 				PersonalPolicy:  protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
 			}})
@@ -263,7 +263,7 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 			mu.Lock()
 			u, priv := startAuthURL, startAllowPriv
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": StartOAuthResponse{
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.StartOAuthResponse{
 				AppID:          "app-lan-1",
 				AuthorizeURL:   u,
 				AllowPrivateIP: priv,
@@ -273,12 +273,16 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 			mu.Lock()
 			toolCount = 14
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": UserOAuthConnectorItemDTO{
-				AppID:     "app-lan-1",
-				SourceKey: OAuthAppSourceKey("app-lan-1"),
-				Name:      "内网工单",
-				Status:    protocol.OAuthStatusConnected,
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.SyncOAuthConnectorToolsResponse{
+				OK:        true,
 				ToolCount: 14,
+				Connector: protocol.UserOAuthConnectorItemDTO{
+					AppID:     "app-lan-1",
+					SourceKey: protocol.OAuthAppSourceKey("app-lan-1"),
+					Name:      "内网工单",
+					Status:    protocol.OAuthStatusConnected,
+					ToolCount: 14,
+				},
 			}})
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/connectors/oauth/app-lan-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]bool{"ok": true}})
@@ -316,14 +320,14 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 
 	// 2. Test draft + Create + Test saved + Update
 	en := true
-	draftReq := UpsertAdminOAuthConnectorAppRequest{
+	draftReq := protocol.UpsertAdminOAuthConnectorAppRequest{
 		Name:           "内网工单",
 		Description:    "查询和更新工单",
 		Icon:           "briefcase",
 		Color:          "sky",
 		MCPEndpointURL: "http://192.168.1.20:8080/mcp",
 		AllowPrivateIP: true,
-		ConfigMode:     OAuthConfigModeAuto,
+		ConfigMode:     protocol.OAuthConfigModeAuto,
 		IsEnabled:      &en,
 	}
 	testDraftResp, err := st.AdminTestOAuthAppDraft(ctx, draftReq)
@@ -366,8 +370,8 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 
 	// 4. SyncOAuthConnection refreshes tools count and reloads overview
 	synced, err := st.SyncOAuthConnection(ctx, created.ID)
-	if err != nil || synced.ToolCount != 14 {
-		t.Fatalf("SyncOAuthConnection: item=%+v err=%v", synced, err)
+	if err != nil || !synced.OK || synced.ToolCount != 14 || synced.Connector.ToolCount != 14 {
+		t.Fatalf("SyncOAuthConnection: resp=%+v err=%v", synced, err)
 	}
 	if ov := st.CachedConnectionsOverview(); ov == nil || len(ov.OAuthConnectors) != 1 || ov.OAuthConnectors[0].ToolCount != 14 {
 		t.Fatalf("expected refreshed overview tool count 14, got %+v", ov)

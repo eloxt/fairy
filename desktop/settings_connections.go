@@ -95,10 +95,10 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 	syncingOAuthApps := ui.NewSignalFunc(map[string]bool{}, nil)
 
 	disconnectOpen := ui.NewSignal(false)
-	disconnectTarget := ui.NewSignalFunc[*model.UserOAuthConnectorItemDTO](nil, nil)
+	disconnectTarget := ui.NewSignalFunc[*protocol.UserOAuthConnectorItemDTO](nil, nil)
 
 	deleteMCPOpen := ui.NewSignal(false)
-	deleteMCPTarget := ui.NewSignalFunc[*model.MCPServerDTO](nil, nil)
+	deleteMCPTarget := ui.NewSignalFunc[*protocol.MCPServerDTO](nil, nil)
 
 	// Custom Remote MCP Add/Edit Modal state (guarded by connModalGen, Streamable HTTP only).
 	modalOpen := ui.NewSignal(false)
@@ -177,7 +177,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 
 	// Clear waiting OAuth badge automatically when SSE refreshes the connector to connected.
 	ovWatchInit := false
-	ui.Watch(sh.App.ConnectionsOverview.Get, func(ov, _ *model.ConnectionsOverviewResponse) {
+	ui.Watch(sh.App.ConnectionsOverview.Get, func(ov, _ *protocol.ConnectionsOverviewResponse) {
 		if !ovWatchInit {
 			ovWatchInit = true
 			return
@@ -232,7 +232,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		modalOpen.Set(true)
 	}
 
-	openEditModal := func(srv model.MCPServerDTO) {
+	openEditModal := func(srv protocol.MCPServerDTO) {
 		connModalGen++
 		modalMode.Set("edit")
 		editingID.Set(srv.ID)
@@ -259,7 +259,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		modalOpen.Set(true)
 	}
 
-	startOAuth := func(conn model.UserOAuthConnectorItemDTO) {
+	startOAuth := func(conn protocol.UserOAuthConnectorItemDTO) {
 		if sh.App.OfflineMode.Peek() {
 			pageErr.Set("当前处于离线状态，无法连接外部服务")
 			return
@@ -298,7 +298,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		}(conn.AppID)
 	}
 
-	syncOAuth := func(conn model.UserOAuthConnectorItemDTO) {
+	syncOAuth := func(conn protocol.UserOAuthConnectorItemDTO) {
 		if sh.App.OfflineMode.Peek() || syncingOAuthApps.Peek()[conn.AppID] {
 			return
 		}
@@ -358,10 +358,10 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		return name, endpoint, allowPrivateIP, authType, headerName, secret, headers, ""
 	}
 
-	saveOrUpdateUserMCP := func(ctx context.Context, isEdit bool, targetID string, name, endpoint string, allowPrivateIP bool, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string) (model.MCPServerDTO, error) {
+	saveOrUpdateUserMCP := func(ctx context.Context, isEdit bool, targetID string, name, endpoint string, allowPrivateIP bool, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string) (protocol.MCPServerDTO, error) {
 		transport := protocol.MCPTransportStreamableHTTP
 		if !isEdit || targetID == "" {
-			return sh.App.CreateUserMCPServer(ctx, model.CreateMCPServerRequest{
+			return sh.App.CreateUserMCPServer(ctx, protocol.CreateMCPServerRequest{
 				Name:           name,
 				EndpointURL:    endpoint,
 				Transport:      transport,
@@ -372,7 +372,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 				CustomHeaders:  headers,
 			})
 		}
-		req := model.UpdateMCPServerRequest{
+		req := protocol.UpdateMCPServerRequest{
 			Name:           &name,
 			EndpointURL:    &endpoint,
 			Transport:      &transport,
@@ -440,7 +440,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		if isEdit {
 			targetID = editingID.Peek()
 		}
-		req := model.TestMCPServerRequest{
+		req := protocol.TestMCPServerRequest{
 			ServerID:       targetID,
 			Name:           name,
 			EndpointURL:    endpoint,
@@ -534,7 +534,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 									desc = "连接外部服务供助手安全调用"
 								}
 								statusMeta := model.FormatUserOAuthStatusMeta(conn)
-								needsReauth := conn.Status == protocol.OAuthStatusNeedsReauth || conn.Status == model.OAuthStatusError
+								needsReauth := conn.Status == protocol.OAuthStatusNeedsReauth || conn.Status == protocol.OAuthStatusError
 
 								ui.Row().Style(
 									s.Width(s.Fill),
@@ -614,7 +614,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 													disconnectTarget.Set(&cp)
 													disconnectOpen.Set(true)
 												})
-											case protocol.OAuthStatusNeedsReauth, model.OAuthStatusError:
+											case protocol.OAuthStatusNeedsReauth, protocol.OAuthStatusError:
 												primaryActionBtn(sh, "重新连接", sh.App.OfflineMode, func() {
 													startOAuth(conn)
 												})
@@ -768,7 +768,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 									startUID := currentAccountID()
 									sessCtx := sh.App.SessionContext()
 									go func(serverID string, next bool) {
-										_, err := sh.App.UpdateUserMCPServer(sessCtx, serverID, model.UpdateMCPServerRequest{
+										_, err := sh.App.UpdateUserMCPServer(sessCtx, serverID, protocol.UpdateMCPServerRequest{
 											IsEnabled: &next,
 										})
 										if err != nil {

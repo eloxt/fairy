@@ -655,7 +655,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		}
 
 	case protocol.UserEventConnectionUpdated:
-		var data ConnectionUpdatedV26EventData
+		var data protocol.ConnectionUpdatedEventData
 		_ = json.Unmarshal(rawData, &data)
 		sessCtx := s.sessionContext()
 		go func() {

@@ -55,7 +55,7 @@ func TestHeadlessV26_ZeroSSEControlsAndLegacySSEMigrationHint(t *testing.T) {
 			})
 			sh.App.SetGate(model.GateReady)
 			sh.App.AdminOAuthCallbackURL.Set("https://fairy.example.com/v1/oauth/callback")
-			sh.App.AdminMCPServers.Set([]model.MCPServerDTO{
+			sh.App.AdminMCPServers.Set([]protocol.MCPServerDTO{
 				{
 					ID:          "smcp-active",
 					Scope:       protocol.MCPScopeGlobal,
@@ -80,8 +80,8 @@ func TestHeadlessV26_ZeroSSEControlsAndLegacySSEMigrationHint(t *testing.T) {
 				AllowPersonalMCP: true,
 				MaxPerUser:       10,
 			})
-			sh.App.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
-				PersonalMCPServers: []model.MCPServerDTO{
+			sh.App.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+				PersonalMCPServers: []protocol.MCPServerDTO{
 					{
 						ID:          "pmcp-legacy-sse",
 						Scope:       protocol.MCPScopeUser,
@@ -175,9 +175,9 @@ func TestHeadlessV26_AdminDynamicOAuthCRUDModalAndBlocking(t *testing.T) {
 	for _, mode := range []string{"light", "dark"} {
 		t.Run("theme_"+mode, func(t *testing.T) {
 			var mu sync.Mutex
-			var apps []model.AdminOAuthConnectorAppDTO
-			var lastTestReq model.UpsertAdminOAuthConnectorAppRequest
-			var lastCreateReq model.UpsertAdminOAuthConnectorAppRequest
+			var apps []protocol.AdminOAuthConnectorAppDTO
+			var lastTestReq protocol.UpsertAdminOAuthConnectorAppRequest
+			var lastCreateReq protocol.UpsertAdminOAuthConnectorAppRequest
 			var testCalls atomic.Int32
 			var createCalls atomic.Int32
 			var deleteCalls atomic.Int32
@@ -187,33 +187,33 @@ func TestHeadlessV26_AdminDynamicOAuthCRUDModalAndBlocking(t *testing.T) {
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/oauth-apps":
 					mu.Lock()
-					list := append([]model.AdminOAuthConnectorAppDTO(nil), apps...)
+					list := append([]protocol.AdminOAuthConnectorAppDTO(nil), apps...)
 					mu.Unlock()
-					writeJSON(w, http.StatusOK, protocol.OK(model.AdminOAuthConnectorAppsResponse{
+					writeJSON(w, http.StatusOK, protocol.OK(protocol.AdminOAuthAppsResponse{
 						Apps:        list,
 						CallbackURL: "https://fairy.example.com/v1/oauth/callback",
 					}))
 				case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/oauth-apps/test":
 					testCalls.Add(1)
-					var req model.UpsertAdminOAuthConnectorAppRequest
+					var req protocol.UpsertAdminOAuthConnectorAppRequest
 					_ = json.NewDecoder(r.Body).Decode(&req)
 					mu.Lock()
 					lastTestReq = req
 					mu.Unlock()
-					writeJSON(w, http.StatusOK, protocol.OK(model.TestOAuthConnectorAppResponse{
+					writeJSON(w, http.StatusOK, protocol.OK(protocol.TestOAuthConnectorAppResponse{
 						OK:          true,
 						SupportsDCR: true,
 						Message:     "配置检测通过，已自动发现授权地址且支持自动注册",
 					}))
 				case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/oauth-apps":
 					createCalls.Add(1)
-					var req model.UpsertAdminOAuthConnectorAppRequest
+					var req protocol.UpsertAdminOAuthConnectorAppRequest
 					_ = json.NewDecoder(r.Body).Decode(&req)
 					enabled := true
 					if req.IsEnabled != nil {
 						enabled = *req.IsEnabled
 					}
-					created := model.AdminOAuthConnectorAppDTO{
+					created := protocol.AdminOAuthConnectorAppDTO{
 						ID:             "app-lan-1",
 						Name:           req.Name,
 						Description:    req.Description,
@@ -487,10 +487,10 @@ func TestHeadlessV26_UserSettingsConnectionsDynamicCopyRefreshAndPrivateIP(t *te
 			releaseSync := make(chan struct{})
 			var syncCalls atomic.Int32
 			var createCalls atomic.Int32
-			var lastCreateReq model.CreateMCPServerRequest
-			var personalServers []model.MCPServerDTO
+			var lastCreateReq protocol.CreateMCPServerRequest
+			var personalServers []protocol.MCPServerDTO
 
-			oauthItems := []model.UserOAuthConnectorItemDTO{
+			oauthItems := []protocol.UserOAuthConnectorItemDTO{
 				{
 					AppID:          "app-1",
 					SourceKey:      "oauth:app-1",
@@ -546,7 +546,7 @@ func TestHeadlessV26_UserSettingsConnectionsDynamicCopyRefreshAndPrivateIP(t *te
 					Description: "尚未授权的外部服务",
 					Icon:        "globe",
 					Color:       "cobalt",
-					Status:      model.OAuthStatusNotConnected,
+					Status:      protocol.OAuthStatusNotConnected,
 				},
 				{
 					AppID:        "app-6",
@@ -570,12 +570,16 @@ func TestHeadlessV26_UserSettingsConnectionsDynamicCopyRefreshAndPrivateIP(t *te
 					default:
 					}
 					<-releaseSync
-					writeJSON(w, http.StatusOK, protocol.OK(map[string]any{"synced": true}))
+					writeJSON(w, http.StatusOK, protocol.OK(protocol.SyncOAuthConnectorToolsResponse{
+						OK:        true,
+						ToolCount: 12,
+						Connector: oauthItems[0],
+					}))
 				case r.Method == http.MethodPost && r.URL.Path == "/v1/connections/mcp-servers":
 					createCalls.Add(1)
-					var req model.CreateMCPServerRequest
+					var req protocol.CreateMCPServerRequest
 					_ = json.NewDecoder(r.Body).Decode(&req)
-					created := model.MCPServerDTO{
+					created := protocol.MCPServerDTO{
 						ID:             "pmcp-lan-1",
 						Scope:          protocol.MCPScopeUser,
 						Name:           req.Name,
@@ -593,9 +597,9 @@ func TestHeadlessV26_UserSettingsConnectionsDynamicCopyRefreshAndPrivateIP(t *te
 					writeJSON(w, http.StatusCreated, protocol.OK(created))
 				case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
 					mu.Lock()
-					ps := append([]model.MCPServerDTO(nil), personalServers...)
+					ps := append([]protocol.MCPServerDTO(nil), personalServers...)
 					mu.Unlock()
-					writeJSON(w, http.StatusOK, protocol.OK(model.ConnectionsOverviewResponse{
+					writeJSON(w, http.StatusOK, protocol.OK(protocol.ConnectionsOverviewResponse{
 						OAuthConnectors:    oauthItems,
 						PersonalMCPServers: ps,
 						PersonalPolicy:     protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
@@ -642,8 +646,8 @@ func TestHeadlessV26_UserSettingsConnectionsDynamicCopyRefreshAndPrivateIP(t *te
 
 			// 1. 0 enabled OAuth apps with shared MCP -> 常用服务 hidden, 平台共享能力 shown
 			enabledTrue := true
-			app.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
-				SharedMCPServers: []model.MCPServerDTO{
+			app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+				SharedMCPServers: []protocol.MCPServerDTO{
 					{
 						ID:             "smcp-lan",
 						Scope:          protocol.MCPScopeGlobal,
@@ -666,7 +670,7 @@ func TestHeadlessV26_UserSettingsConnectionsDynamicCopyRefreshAndPrivateIP(t *te
 			}
 
 			// 2. All 3 groups unavailable -> single-line gentle guidance
-			app.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
+			app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
 				PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: false, MaxPerUser: 10},
 			})
 			tt.Frame()
@@ -675,7 +679,7 @@ func TestHeadlessV26_UserSettingsConnectionsDynamicCopyRefreshAndPrivateIP(t *te
 			}
 
 			// 3. Populate all 6 OAuth states + PersonalPolicy enabled
-			app.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
+			app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
 				OAuthConnectors: oauthItems,
 				PersonalPolicy:  protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
 			})
@@ -873,8 +877,8 @@ func TestHeadlessV26_InspectorAndApprovalDynamicIcons(t *testing.T) {
 				{ID: "bot-1", UserID: "u1", Name: "工作助手", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true},
 			})
 			sh.App.SetSelectedBotID("bot-1")
-			sh.App.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
-				OAuthConnectors: []model.UserOAuthConnectorItemDTO{
+			sh.App.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+				OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
 					{
 						AppID:     "app-fallback",
 						SourceKey: "oauth:app-fallback",
@@ -887,7 +891,7 @@ func TestHeadlessV26_InspectorAndApprovalDynamicIcons(t *testing.T) {
 			})
 
 			bs := sh.App.BotState("bot-1")
-			bs.Connectors.Set([]model.BotConnectorItemDTO{
+			bs.Connectors.Set([]protocol.BotConnectorItemDTO{
 				{
 					SourceKey:    "oauth:app-doc",
 					Kind:         protocol.BotConnectorKindOAuth,
@@ -929,13 +933,11 @@ func TestHeadlessV26_InspectorAndApprovalDynamicIcons(t *testing.T) {
 							BotID:      "bot-1",
 							MessageID:  "m-a1",
 							SourceKey:  "oauth:app-doc",
+							Icon:       "book",
+							Color:      "violet",
 							HumanTitle: "在企业文档新建页面",
 							RiskLevel:  protocol.ToolApprovalRiskWrite,
 							Status:     protocol.ToolApprovalPending,
-							UIMeta: map[string]any{
-								"connector_icon":  "book",
-								"connector_color": "violet",
-							},
 							HumanFields: []protocol.ToolApprovalFieldDTO{
 								{Label: "标题", Value: "V2.6 接入指南"},
 							},

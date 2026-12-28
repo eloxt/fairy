@@ -35,19 +35,19 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 	var openedURLs []string
 	var createCalls atomic.Int32
 	var statelessTestCalls atomic.Int32
-	personalServers := []model.MCPServerDTO{}
+	personalServers := []protocol.MCPServerDTO{}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/connectors/oauth/app-cal/start":
-			writeJSON(w, http.StatusOK, protocol.OK(model.StartOAuthResponse{
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.StartOAuthResponse{
 				AppID:        "app-cal",
 				AuthorizeURL: "https://accounts.example.com/oauth/authorize?client_id=g-1&state=ok",
 			}))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/me/mcp-servers/test":
 			statelessTestCalls.Add(1)
-			writeJSON(w, http.StatusOK, protocol.OK(model.TestMCPServerResponse{
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.TestMCPServerResponse{
 				OK:            true,
 				ToolCount:     2,
 				ReadOnlyCount: 1,
@@ -56,9 +56,9 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 			}))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/connections/mcp-servers":
 			createCalls.Add(1)
-			var req model.CreateMCPServerRequest
+			var req protocol.CreateMCPServerRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			created := model.MCPServerDTO{
+			created := protocol.MCPServerDTO{
 				ID:             "pmcp-1",
 				Scope:          protocol.MCPScopeUser,
 				Name:           req.Name,
@@ -75,10 +75,10 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 			writeJSON(w, http.StatusCreated, protocol.OK(created))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
 			mu.Lock()
-			ps := append([]model.MCPServerDTO(nil), personalServers...)
+			ps := append([]protocol.MCPServerDTO(nil), personalServers...)
 			mu.Unlock()
-			writeJSON(w, http.StatusOK, protocol.OK(model.ConnectionsOverviewResponse{
-				OAuthConnectors: []model.UserOAuthConnectorItemDTO{
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ConnectionsOverviewResponse{
+				OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
 					{
 						AppID:       "app-cal",
 						SourceKey:   "oauth:app-cal",
@@ -86,7 +86,7 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 						Description: "查看日程与空闲时间",
 						Icon:        "calendar",
 						Color:       "sky",
-						Status:      model.OAuthStatusNotConnected,
+						Status:      protocol.OAuthStatusNotConnected,
 					},
 					{
 						AppID:        "app-mail",
@@ -132,10 +132,10 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 	app.SetSelectedBotID("bot-1")
 
 	// Start with empty OAuth + no shared MCP + policy disabled (EVEN WITH existing personal MCP servers!) -> verify single-line empty state & all 3 groups hidden!
-	app.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
+	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
 		OAuthConnectors:  nil,
 		SharedMCPServers: nil,
-		PersonalMCPServers: []model.MCPServerDTO{
+		PersonalMCPServers: []protocol.MCPServerDTO{
 			{ID: "legacy-p1", Scope: protocol.MCPScopeUser, Name: "旧个人服务", IsEnabled: true},
 		},
 		PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: false, MaxPerUser: 10},
@@ -176,8 +176,8 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 
 	// 3. Populate dynamic OAuth connectors, Shared MCP, and Personal policy
 	enabledTrue := true
-	app.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
-		OAuthConnectors: []model.UserOAuthConnectorItemDTO{
+	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+		OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
 			{
 				AppID:       "app-cal",
 				SourceKey:   "oauth:app-cal",
@@ -185,7 +185,7 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 				Description: "查看日程与空闲时间",
 				Icon:        "calendar",
 				Color:       "sky",
-				Status:      model.OAuthStatusNotConnected,
+				Status:      protocol.OAuthStatusNotConnected,
 			},
 			{
 				AppID:        "app-mail",
@@ -209,7 +209,7 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 				ToolCount:    12,
 			},
 		},
-		SharedMCPServers: []model.MCPServerDTO{
+		SharedMCPServers: []protocol.MCPServerDTO{
 			{
 				ID:            "smcp-1",
 				Scope:         protocol.MCPScopeGlobal,
@@ -336,7 +336,7 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/mcp-servers/test":
 			adminStatelessTestCalls.Add(1)
-			writeJSON(w, http.StatusOK, protocol.OK(model.TestMCPServerResponse{
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.TestMCPServerResponse{
 				OK:            true,
 				ToolCount:     3,
 				ReadOnlyCount: 2,
@@ -345,7 +345,7 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 			}))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/connections/mcp-servers":
 			adminCreateCalls.Add(1)
-			writeJSON(w, http.StatusCreated, protocol.OK(model.MCPServerDTO{ID: "unexpected"}))
+			writeJSON(w, http.StatusCreated, protocol.OK(protocol.MCPServerDTO{ID: "unexpected"}))
 		default:
 			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
 		}
@@ -374,7 +374,7 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 	})
 	sh.App.SetGate(model.GateReady)
 	sh.App.AdminOAuthCallbackURL.Set("https://fairy.example.com/v1/oauth/callback")
-	sh.App.AdminOAuthApps.Set([]model.AdminOAuthConnectorAppDTO{
+	sh.App.AdminOAuthApps.Set([]protocol.AdminOAuthConnectorAppDTO{
 		{
 			ID:                 "app-notion",
 			Name:               "Notion",
@@ -382,7 +382,7 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 			Icon:               "book",
 			Color:              "graphite",
 			MCPEndpointURL:     "https://mcp.notion.com/mcp",
-			ConfigMode:         model.OAuthConfigModeAuto,
+			ConfigMode:         protocol.OAuthConfigModeAuto,
 			CallbackURL:        "https://fairy.example.com/v1/oauth/callback",
 			IsEnabled:          true,
 			ConnectedUserCount: 3,
@@ -395,12 +395,12 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 			Color:          "sky",
 			MCPEndpointURL: "http://10.0.0.12:8080/mcp",
 			AllowPrivateIP: true,
-			ConfigMode:     model.OAuthConfigModeManual,
+			ConfigMode:     protocol.OAuthConfigModeManual,
 			CallbackURL:    "https://fairy.example.com/v1/oauth/callback",
 			IsEnabled:      false,
 		},
 	})
-	sh.App.AdminMCPServers.Set([]model.MCPServerDTO{
+	sh.App.AdminMCPServers.Set([]protocol.MCPServerDTO{
 		{
 			ID:            "smcp-1",
 			Scope:         protocol.MCPScopeGlobal,
@@ -563,7 +563,7 @@ func TestHeadlessV22_InspectorExternalConnectionsExceptionOnlyAndNewBotUnchanged
 	}
 
 	// 2. When user has >=1 connection, "外部连接" appears with independent source-level toggles
-	bs.Connectors.Set([]model.BotConnectorItemDTO{
+	bs.Connectors.Set([]protocol.BotConnectorItemDTO{
 		{SourceKey: "oauth:app-cal", Kind: protocol.BotConnectorKindOAuth, DisplayName: "企业日历", AccountLabel: "zane@example.com", Icon: "calendar", Color: "sky", IsEnabled: true},
 		{SourceKey: "oauth:app-mail", Kind: protocol.BotConnectorKindOAuth, DisplayName: "企业邮箱", AccountLabel: "zane@example.com", Icon: "feather", Color: "coral", IsEnabled: false},
 		{SourceKey: "mcp:smcp-1", Kind: protocol.BotConnectorKindMCPGlobal, DisplayName: "公司知识库", IsEnabled: true},
@@ -918,8 +918,8 @@ func TestHeadlessV22_RowToggleRevertSingleRequestAndAccountSwitchReset(t *testin
 	app.SetSelectedBotID("bot-1")
 
 	enabledTrue := true
-	app.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
-		SharedMCPServers: []model.MCPServerDTO{
+	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+		SharedMCPServers: []protocol.MCPServerDTO{
 			{
 				ID:          "smcp-1",
 				Scope:       protocol.MCPScopeGlobal,

@@ -233,27 +233,27 @@ func ValidateExternalCitationURL(rawURL string) error {
 
 // --- V2.6 Client Methods: Admin Connections (Dynamic OAuth Connector Apps & Shared MCP) ---
 
-func (c *Client) AdminListOAuthApps(ctx context.Context) (AdminOAuthConnectorAppsResponse, error) {
-	var resp AdminOAuthConnectorAppsResponse
+func (c *Client) AdminListOAuthApps(ctx context.Context) (protocol.AdminOAuthAppsResponse, error) {
+	var resp protocol.AdminOAuthAppsResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/v1/admin/oauth-apps", nil, true, &resp); err != nil {
-		return AdminOAuthConnectorAppsResponse{}, err
+		return protocol.AdminOAuthAppsResponse{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) AdminCreateOAuthApp(ctx context.Context, req UpsertAdminOAuthConnectorAppRequest) (AdminOAuthConnectorAppDTO, error) {
-	var resp AdminOAuthConnectorAppDTO
+func (c *Client) AdminCreateOAuthApp(ctx context.Context, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.AdminOAuthConnectorAppDTO, error) {
+	var resp protocol.AdminOAuthConnectorAppDTO
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/admin/oauth-apps", req, true, &resp); err != nil {
-		return AdminOAuthConnectorAppDTO{}, err
+		return protocol.AdminOAuthConnectorAppDTO{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) AdminUpdateOAuthApp(ctx context.Context, appID string, req UpsertAdminOAuthConnectorAppRequest) (AdminOAuthConnectorAppDTO, error) {
-	var resp AdminOAuthConnectorAppDTO
+func (c *Client) AdminUpdateOAuthApp(ctx context.Context, appID string, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.AdminOAuthConnectorAppDTO, error) {
+	var resp protocol.AdminOAuthConnectorAppDTO
 	path := "/v1/admin/oauth-apps/" + url.PathEscape(appID)
 	if err := c.doJSON(ctx, http.MethodPut, path, req, true, &resp); err != nil {
-		return AdminOAuthConnectorAppDTO{}, err
+		return protocol.AdminOAuthConnectorAppDTO{}, err
 	}
 	return resp, nil
 }
@@ -263,44 +263,44 @@ func (c *Client) AdminDeleteOAuthApp(ctx context.Context, appID string) error {
 	return c.doJSON(ctx, http.MethodDelete, path, nil, true, nil)
 }
 
-func (c *Client) AdminTestOAuthAppDraft(ctx context.Context, req UpsertAdminOAuthConnectorAppRequest) (TestOAuthConnectorAppResponse, error) {
-	var resp TestOAuthConnectorAppResponse
+func (c *Client) AdminTestOAuthAppDraft(ctx context.Context, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.TestOAuthConnectorAppResponse, error) {
+	var resp protocol.TestOAuthConnectorAppResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/admin/oauth-apps/test", req, true, &resp); err != nil {
-		return TestOAuthConnectorAppResponse{}, err
+		return protocol.TestOAuthConnectorAppResponse{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) AdminTestOAuthApp(ctx context.Context, appID string) (TestOAuthConnectorAppResponse, error) {
-	var resp TestOAuthConnectorAppResponse
+func (c *Client) AdminTestOAuthApp(ctx context.Context, appID string) (protocol.TestOAuthConnectorAppResponse, error) {
+	var resp protocol.TestOAuthConnectorAppResponse
 	path := "/v1/admin/oauth-apps/" + url.PathEscape(appID) + "/test"
 	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
-		return TestOAuthConnectorAppResponse{}, err
+		return protocol.TestOAuthConnectorAppResponse{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) AdminListMCPServers(ctx context.Context) ([]MCPServerDTO, error) {
-	var resp ListMCPServersResponse
+func (c *Client) AdminListMCPServers(ctx context.Context) ([]protocol.MCPServerDTO, error) {
+	var resp protocol.ListMCPServersResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/v1/admin/connections/mcp-servers", nil, true, &resp); err != nil {
 		return nil, err
 	}
 	return resp.Servers, nil
 }
 
-func (c *Client) AdminCreateMCPServer(ctx context.Context, req CreateMCPServerRequest) (MCPServerDTO, error) {
-	var resp MCPServerDTO
+func (c *Client) AdminCreateMCPServer(ctx context.Context, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/admin/connections/mcp-servers", req, true, &resp); err != nil {
-		return MCPServerDTO{}, err
+		return protocol.MCPServerDTO{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) AdminUpdateMCPServer(ctx context.Context, serverID string, req UpdateMCPServerRequest) (MCPServerDTO, error) {
-	var resp MCPServerDTO
+func (c *Client) AdminUpdateMCPServer(ctx context.Context, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
 	path := "/v1/admin/connections/mcp-servers/" + url.PathEscape(serverID)
 	if err := c.doJSON(ctx, http.MethodPatch, path, req, true, &resp); err != nil {
-		return MCPServerDTO{}, err
+		return protocol.MCPServerDTO{}, err
 	}
 	return resp, nil
 }
@@ -310,19 +310,19 @@ func (c *Client) AdminDeleteMCPServer(ctx context.Context, serverID string) erro
 	return c.doJSON(ctx, http.MethodDelete, path, nil, true, nil)
 }
 
-func (c *Client) AdminTestMCPServer(ctx context.Context, serverID string) (TestMCPServerResponse, error) {
-	var resp TestMCPServerResponse
+func (c *Client) AdminTestMCPServer(ctx context.Context, serverID string) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
 	path := "/v1/admin/connections/mcp-servers/" + url.PathEscape(serverID) + "/test"
 	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
-		return TestMCPServerResponse{}, err
+		return protocol.TestMCPServerResponse{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) AdminTestMCPServerConfig(ctx context.Context, req TestMCPServerRequest) (TestMCPServerResponse, error) {
-	var resp TestMCPServerResponse
+func (c *Client) AdminTestMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/admin/mcp-servers/test", req, true, &resp); err != nil {
-		return TestMCPServerResponse{}, err
+		return protocol.TestMCPServerResponse{}, err
 	}
 	return resp, nil
 }
@@ -345,28 +345,28 @@ func (c *Client) AdminUpdatePersonalMCPPolicy(ctx context.Context, req protocol.
 
 // --- V2.6 Client Methods: User Connections & Bot Connectors ---
 
-func (c *Client) GetConnectionsOverview(ctx context.Context) (ConnectionsOverviewResponse, error) {
-	var resp ConnectionsOverviewResponse
+func (c *Client) GetConnectionsOverview(ctx context.Context) (protocol.ConnectionsOverviewResponse, error) {
+	var resp protocol.ConnectionsOverviewResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/v1/connectors", nil, true, &resp); err != nil {
-		return ConnectionsOverviewResponse{}, err
+		return protocol.ConnectionsOverviewResponse{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) StartOAuthConnection(ctx context.Context, appID string) (StartOAuthResponse, error) {
-	var resp StartOAuthResponse
+func (c *Client) StartOAuthConnection(ctx context.Context, appID string) (protocol.StartOAuthResponse, error) {
+	var resp protocol.StartOAuthResponse
 	path := "/v1/connectors/oauth/" + url.PathEscape(appID) + "/start"
 	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
-		return StartOAuthResponse{}, err
+		return protocol.StartOAuthResponse{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) SyncOAuthConnection(ctx context.Context, appID string) (UserOAuthConnectorItemDTO, error) {
-	var resp UserOAuthConnectorItemDTO
+func (c *Client) SyncOAuthConnection(ctx context.Context, appID string) (protocol.SyncOAuthConnectorToolsResponse, error) {
+	var resp protocol.SyncOAuthConnectorToolsResponse
 	path := "/v1/connectors/oauth/" + url.PathEscape(appID) + "/sync"
 	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
-		return UserOAuthConnectorItemDTO{}, err
+		return protocol.SyncOAuthConnectorToolsResponse{}, err
 	}
 	return resp, nil
 }
@@ -376,29 +376,29 @@ func (c *Client) DisconnectOAuthConnection(ctx context.Context, appID string) er
 	return c.doJSON(ctx, http.MethodDelete, path, nil, true, nil)
 }
 
-func (c *Client) SetSharedMCPPreference(ctx context.Context, serverID string, isEnabled bool) (MCPServerDTO, error) {
-	var resp MCPServerDTO
+func (c *Client) SetSharedMCPPreference(ctx context.Context, serverID string, isEnabled bool) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
 	path := "/v1/connections/shared-mcp/" + url.PathEscape(serverID)
 	req := protocol.UpdateSharedMCPPreferenceRequest{IsEnabled: isEnabled}
 	if err := c.doJSON(ctx, http.MethodPatch, path, req, true, &resp); err != nil {
-		return MCPServerDTO{}, err
+		return protocol.MCPServerDTO{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) CreateUserMCPServer(ctx context.Context, req CreateMCPServerRequest) (MCPServerDTO, error) {
-	var resp MCPServerDTO
+func (c *Client) CreateUserMCPServer(ctx context.Context, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/connections/mcp-servers", req, true, &resp); err != nil {
-		return MCPServerDTO{}, err
+		return protocol.MCPServerDTO{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) UpdateUserMCPServer(ctx context.Context, serverID string, req UpdateMCPServerRequest) (MCPServerDTO, error) {
-	var resp MCPServerDTO
+func (c *Client) UpdateUserMCPServer(ctx context.Context, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
 	path := "/v1/connections/mcp-servers/" + url.PathEscape(serverID)
 	if err := c.doJSON(ctx, http.MethodPatch, path, req, true, &resp); err != nil {
-		return MCPServerDTO{}, err
+		return protocol.MCPServerDTO{}, err
 	}
 	return resp, nil
 }
@@ -408,38 +408,38 @@ func (c *Client) DeleteUserMCPServer(ctx context.Context, serverID string) error
 	return c.doJSON(ctx, http.MethodDelete, path, nil, true, nil)
 }
 
-func (c *Client) TestUserMCPServer(ctx context.Context, serverID string) (TestMCPServerResponse, error) {
-	var resp TestMCPServerResponse
+func (c *Client) TestUserMCPServer(ctx context.Context, serverID string) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
 	path := "/v1/connections/mcp-servers/" + url.PathEscape(serverID) + "/test"
 	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
-		return TestMCPServerResponse{}, err
+		return protocol.TestMCPServerResponse{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) TestUserMCPServerConfig(ctx context.Context, req TestMCPServerRequest) (TestMCPServerResponse, error) {
-	var resp TestMCPServerResponse
+func (c *Client) TestUserMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/me/mcp-servers/test", req, true, &resp); err != nil {
-		return TestMCPServerResponse{}, err
+		return protocol.TestMCPServerResponse{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) ListBotConnectors(ctx context.Context, botID string) (BotConnectorsResponse, error) {
-	var resp BotConnectorsResponse
+func (c *Client) ListBotConnectors(ctx context.Context, botID string) (protocol.BotConnectorsResponse, error) {
+	var resp protocol.BotConnectorsResponse
 	path := "/v1/bots/" + url.PathEscape(botID) + "/connectors"
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, true, &resp); err != nil {
-		return BotConnectorsResponse{}, err
+		return protocol.BotConnectorsResponse{}, err
 	}
 	return resp, nil
 }
 
-func (c *Client) UpdateBotConnector(ctx context.Context, botID, sourceKey string, isEnabled bool) (BotConnectorsResponse, error) {
-	var resp BotConnectorsResponse
+func (c *Client) UpdateBotConnector(ctx context.Context, botID, sourceKey string, isEnabled bool) (protocol.BotConnectorsResponse, error) {
+	var resp protocol.BotConnectorsResponse
 	path := "/v1/bots/" + url.PathEscape(botID) + "/connectors/" + url.PathEscape(sourceKey)
 	req := protocol.UpdateBotConnectorRequest{IsEnabled: isEnabled}
 	if err := c.doJSON(ctx, http.MethodPut, path, req, true, &resp); err != nil {
-		return BotConnectorsResponse{}, err
+		return protocol.BotConnectorsResponse{}, err
 	}
 	return resp, nil
 }
@@ -505,18 +505,18 @@ func (c *Client) CancelToolApproval(ctx context.Context, approvalID string) (pro
 
 // --- AppState V2.6 Connections & Approvals State Management ---
 
-func cloneConnectionsOverview(ov ConnectionsOverviewResponse) ConnectionsOverviewResponse {
+func cloneConnectionsOverview(ov protocol.ConnectionsOverviewResponse) protocol.ConnectionsOverviewResponse {
 	cp := ov
-	cp.OAuthConnectors = append([]UserOAuthConnectorItemDTO(nil), ov.OAuthConnectors...)
-	cp.SharedMCPServers = append([]MCPServerDTO(nil), ov.SharedMCPServers...)
-	cp.PersonalMCPServers = append([]MCPServerDTO(nil), ov.PersonalMCPServers...)
+	cp.OAuthConnectors = append([]protocol.UserOAuthConnectorItemDTO(nil), ov.OAuthConnectors...)
+	cp.SharedMCPServers = append([]protocol.MCPServerDTO(nil), ov.SharedMCPServers...)
+	cp.PersonalMCPServers = append([]protocol.MCPServerDTO(nil), ov.PersonalMCPServers...)
 	return cp
 }
 
 func (s *AppState) clearConnectionsCacheLocked() {
 	s.connCacheGen++
 	s.cachedConnectionsOverview = nil
-	s.cachedBotConnectors = make(map[string][]BotConnectorItemDTO)
+	s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
 	s.approvalInFlight = make(map[string]bool)
 	s.approvalStopInFlight = make(map[string]bool)
 	s.approvalTerminal = make(map[string]bool)
@@ -539,7 +539,7 @@ func (s *AppState) isConnGenCurrent(uid string, gen uint64) bool {
 }
 
 // CachedConnectionsOverview returns a thread-safe copy of the current user's cached connections overview.
-func (s *AppState) CachedConnectionsOverview() *ConnectionsOverviewResponse {
+func (s *AppState) CachedConnectionsOverview() *protocol.ConnectionsOverviewResponse {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.cachedConnectionsOverview == nil {
@@ -550,17 +550,17 @@ func (s *AppState) CachedConnectionsOverview() *ConnectionsOverviewResponse {
 }
 
 // CachedBotConnectors returns a thread-safe copy of the cached connector list for botID.
-func (s *AppState) CachedBotConnectors(botID string) []BotConnectorItemDTO {
+func (s *AppState) CachedBotConnectors(botID string) []protocol.BotConnectorItemDTO {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	list := s.cachedBotConnectors[botID]
 	if len(list) == 0 {
 		return nil
 	}
-	return append([]BotConnectorItemDTO(nil), list...)
+	return append([]protocol.BotConnectorItemDTO(nil), list...)
 }
 
-func (s *AppState) LoadConnectionsOverview(ctx context.Context) (ConnectionsOverviewResponse, error) {
+func (s *AppState) LoadConnectionsOverview(ctx context.Context) (protocol.ConnectionsOverviewResponse, error) {
 	authGen := s.currentAuthGen()
 	uid, gen := s.currentConnGen()
 	if s.isOffline() {
@@ -582,12 +582,12 @@ func (s *AppState) LoadConnectionsOverview(ctx context.Context) (ConnectionsOver
 				return cp, nil
 			}
 		}
-		return ConnectionsOverviewResponse{}, errors.New("当前处于离线状态")
+		return protocol.ConnectionsOverviewResponse{}, errors.New("当前处于离线状态")
 	}
 
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return ConnectionsOverviewResponse{}, context.Canceled
+		return protocol.ConnectionsOverviewResponse{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
@@ -595,7 +595,7 @@ func (s *AppState) LoadConnectionsOverview(ctx context.Context) (ConnectionsOver
 
 	resp, err := s.Client.GetConnectionsOverview(reqCtx)
 	if err != nil {
-		return ConnectionsOverviewResponse{}, err
+		return protocol.ConnectionsOverviewResponse{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, gen) {
 		return resp, nil
@@ -621,45 +621,45 @@ func (s *AppState) LoadConnectionsOverview(ctx context.Context) (ConnectionsOver
 
 // StartOAuthConnection requests a server-generated OAuth authorization URL and strictly validates
 // its scheme/host/private-IP boundary before returning it for external browser launch.
-func (s *AppState) StartOAuthConnection(ctx context.Context, appID string) (StartOAuthResponse, error) {
+func (s *AppState) StartOAuthConnection(ctx context.Context, appID string) (protocol.StartOAuthResponse, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return StartOAuthResponse{}, context.Canceled
+		return protocol.StartOAuthResponse{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	resp, err := s.Client.StartOAuthConnection(reqCtx, appID)
 	if err != nil {
-		return StartOAuthResponse{}, err
+		return protocol.StartOAuthResponse{}, err
 	}
 	if err := ValidateOAuthAuthorizeURL(resp.AuthorizeURL, s.Client.BaseURL(), resp.AllowPrivateIP); err != nil {
-		return StartOAuthResponse{}, err
+		return protocol.StartOAuthResponse{}, err
 	}
 	return resp, nil
 }
 
 // SyncOAuthConnection refreshes a connected user OAuth connector's per-user tools/list and reloads overview.
-func (s *AppState) SyncOAuthConnection(ctx context.Context, appID string) (UserOAuthConnectorItemDTO, error) {
+func (s *AppState) SyncOAuthConnection(ctx context.Context, appID string) (protocol.SyncOAuthConnectorToolsResponse, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return UserOAuthConnectorItemDTO{}, context.Canceled
+		return protocol.SyncOAuthConnectorToolsResponse{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
-	item, err := s.Client.SyncOAuthConnection(reqCtx, appID)
+	resp, err := s.Client.SyncOAuthConnection(reqCtx, appID)
 	if err != nil {
-		return UserOAuthConnectorItemDTO{}, err
+		return protocol.SyncOAuthConnectorToolsResponse{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) {
-		return item, nil
+		return resp, nil
 	}
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
-	return item, nil
+	return resp, nil
 }
 
 func (s *AppState) DisconnectOAuthConnection(ctx context.Context, appID string) error {
@@ -682,18 +682,18 @@ func (s *AppState) DisconnectOAuthConnection(ctx context.Context, appID string) 
 	return nil
 }
 
-func (s *AppState) SetSharedMCPPreference(ctx context.Context, serverID string, isEnabled bool) (MCPServerDTO, error) {
+func (s *AppState) SetSharedMCPPreference(ctx context.Context, serverID string, isEnabled bool) (protocol.MCPServerDTO, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return MCPServerDTO{}, context.Canceled
+		return protocol.MCPServerDTO{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	srv, err := s.Client.SetSharedMCPPreference(reqCtx, serverID, isEnabled)
 	if err != nil {
-		return MCPServerDTO{}, err
+		return protocol.MCPServerDTO{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
@@ -703,18 +703,18 @@ func (s *AppState) SetSharedMCPPreference(ctx context.Context, serverID string, 
 	return srv, nil
 }
 
-func (s *AppState) CreateUserMCPServer(ctx context.Context, req CreateMCPServerRequest) (MCPServerDTO, error) {
+func (s *AppState) CreateUserMCPServer(ctx context.Context, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return MCPServerDTO{}, context.Canceled
+		return protocol.MCPServerDTO{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	srv, err := s.Client.CreateUserMCPServer(reqCtx, req)
 	if err != nil {
-		return MCPServerDTO{}, err
+		return protocol.MCPServerDTO{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
@@ -724,18 +724,18 @@ func (s *AppState) CreateUserMCPServer(ctx context.Context, req CreateMCPServerR
 	return srv, nil
 }
 
-func (s *AppState) UpdateUserMCPServer(ctx context.Context, serverID string, req UpdateMCPServerRequest) (MCPServerDTO, error) {
+func (s *AppState) UpdateUserMCPServer(ctx context.Context, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return MCPServerDTO{}, context.Canceled
+		return protocol.MCPServerDTO{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	srv, err := s.Client.UpdateUserMCPServer(reqCtx, serverID, req)
 	if err != nil {
-		return MCPServerDTO{}, err
+		return protocol.MCPServerDTO{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
@@ -765,18 +765,18 @@ func (s *AppState) DeleteUserMCPServer(ctx context.Context, serverID string) err
 	return nil
 }
 
-func (s *AppState) TestUserMCPServer(ctx context.Context, serverID string) (TestMCPServerResponse, error) {
+func (s *AppState) TestUserMCPServer(ctx context.Context, serverID string) (protocol.TestMCPServerResponse, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return TestMCPServerResponse{}, context.Canceled
+		return protocol.TestMCPServerResponse{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	resp, err := s.Client.TestUserMCPServer(reqCtx, serverID)
 	if err != nil {
-		return TestMCPServerResponse{}, err
+		return protocol.TestMCPServerResponse{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) {
 		return resp, nil
@@ -786,11 +786,11 @@ func (s *AppState) TestUserMCPServer(ctx context.Context, serverID string) (Test
 	return resp, nil
 }
 
-func (s *AppState) TestUserMCPServerConfig(ctx context.Context, req TestMCPServerRequest) (TestMCPServerResponse, error) {
+func (s *AppState) TestUserMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return TestMCPServerResponse{}, context.Canceled
+		return protocol.TestMCPServerResponse{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
@@ -798,7 +798,7 @@ func (s *AppState) TestUserMCPServerConfig(ctx context.Context, req TestMCPServe
 	return s.Client.TestUserMCPServerConfig(reqCtx, req)
 }
 
-func (s *AppState) LoadBotConnectors(ctx context.Context, botID string) ([]BotConnectorItemDTO, error) {
+func (s *AppState) LoadBotConnectors(ctx context.Context, botID string) ([]protocol.BotConnectorItemDTO, error) {
 	if strings.TrimSpace(botID) == "" {
 		return nil, nil
 	}
@@ -838,7 +838,7 @@ func (s *AppState) LoadBotConnectors(ctx context.Context, botID string) ([]BotCo
 	return resp.Connectors, nil
 }
 
-func (s *AppState) UpdateBotConnector(ctx context.Context, botID, sourceKey string, isEnabled bool) ([]BotConnectorItemDTO, error) {
+func (s *AppState) UpdateBotConnector(ctx context.Context, botID, sourceKey string, isEnabled bool) ([]protocol.BotConnectorItemDTO, error) {
 	if strings.TrimSpace(botID) == "" || strings.TrimSpace(sourceKey) == "" {
 		return nil, errors.New("botID 和 sourceKey 不能为空")
 	}
@@ -866,15 +866,15 @@ func (s *AppState) UpdateBotConnector(ctx context.Context, botID, sourceKey stri
 	return resp.Connectors, nil
 }
 
-func (s *AppState) applyBotConnectors(uid string, gen uint64, botID string, bs *BotChatState, items []BotConnectorItemDTO) {
-	cp := append([]BotConnectorItemDTO(nil), items...)
+func (s *AppState) applyBotConnectors(uid string, gen uint64, botID string, bs *BotChatState, items []protocol.BotConnectorItemDTO) {
+	cp := append([]protocol.BotConnectorItemDTO(nil), items...)
 	s.mu.Lock()
 	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) || s.deletedBots[botID] {
 		s.mu.Unlock()
 		return
 	}
 	if s.cachedBotConnectors == nil {
-		s.cachedBotConnectors = make(map[string][]BotConnectorItemDTO)
+		s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
 	}
 	s.cachedBotConnectors[botID] = cp
 	s.mu.Unlock()
@@ -884,7 +884,7 @@ func (s *AppState) applyBotConnectors(uid string, gen uint64, botID string, bs *
 			return
 		}
 		if bs != nil {
-			bs.Connectors.Set(append([]BotConnectorItemDTO(nil), cp...))
+			bs.Connectors.Set(append([]protocol.BotConnectorItemDTO(nil), cp...))
 		}
 	})
 }
@@ -959,26 +959,26 @@ func (s *AppState) LoadAdminConnections(ctx context.Context) error {
 			return
 		}
 		s.AdminOAuthCallbackURL.Set(cbURL)
-		s.AdminOAuthApps.Set(append([]AdminOAuthConnectorAppDTO(nil), oauthResp.Apps...))
-		s.AdminMCPServers.Set(append([]MCPServerDTO(nil), servers...))
+		s.AdminOAuthApps.Set(append([]protocol.AdminOAuthConnectorAppDTO(nil), oauthResp.Apps...))
+		s.AdminMCPServers.Set(append([]protocol.MCPServerDTO(nil), servers...))
 		p := policy
 		s.AdminPersonalMCPPolicy.Set(&p)
 	})
 	return nil
 }
 
-func (s *AppState) AdminCreateOAuthApp(ctx context.Context, req UpsertAdminOAuthConnectorAppRequest) (AdminOAuthConnectorAppDTO, error) {
+func (s *AppState) AdminCreateOAuthApp(ctx context.Context, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.AdminOAuthConnectorAppDTO, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return AdminOAuthConnectorAppDTO{}, context.Canceled
+		return protocol.AdminOAuthConnectorAppDTO{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	dto, err := s.Client.AdminCreateOAuthApp(reqCtx, req)
 	if err != nil {
-		return AdminOAuthConnectorAppDTO{}, err
+		return protocol.AdminOAuthConnectorAppDTO{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) {
 		return dto, nil
@@ -989,18 +989,18 @@ func (s *AppState) AdminCreateOAuthApp(ctx context.Context, req UpsertAdminOAuth
 	return dto, nil
 }
 
-func (s *AppState) AdminUpdateOAuthApp(ctx context.Context, appID string, req UpsertAdminOAuthConnectorAppRequest) (AdminOAuthConnectorAppDTO, error) {
+func (s *AppState) AdminUpdateOAuthApp(ctx context.Context, appID string, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.AdminOAuthConnectorAppDTO, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return AdminOAuthConnectorAppDTO{}, context.Canceled
+		return protocol.AdminOAuthConnectorAppDTO{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	dto, err := s.Client.AdminUpdateOAuthApp(reqCtx, appID, req)
 	if err != nil {
-		return AdminOAuthConnectorAppDTO{}, err
+		return protocol.AdminOAuthConnectorAppDTO{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) {
 		return dto, nil
@@ -1032,11 +1032,11 @@ func (s *AppState) AdminDeleteOAuthApp(ctx context.Context, appID string) error 
 	return nil
 }
 
-func (s *AppState) AdminTestOAuthAppDraft(ctx context.Context, req UpsertAdminOAuthConnectorAppRequest) (TestOAuthConnectorAppResponse, error) {
+func (s *AppState) AdminTestOAuthAppDraft(ctx context.Context, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.TestOAuthConnectorAppResponse, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return TestOAuthConnectorAppResponse{}, context.Canceled
+		return protocol.TestOAuthConnectorAppResponse{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
@@ -1044,18 +1044,18 @@ func (s *AppState) AdminTestOAuthAppDraft(ctx context.Context, req UpsertAdminOA
 	return s.Client.AdminTestOAuthAppDraft(reqCtx, req)
 }
 
-func (s *AppState) AdminTestOAuthApp(ctx context.Context, appID string) (TestOAuthConnectorAppResponse, error) {
+func (s *AppState) AdminTestOAuthApp(ctx context.Context, appID string) (protocol.TestOAuthConnectorAppResponse, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return TestOAuthConnectorAppResponse{}, context.Canceled
+		return protocol.TestOAuthConnectorAppResponse{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	resp, err := s.Client.AdminTestOAuthApp(reqCtx, appID)
 	if err != nil {
-		return TestOAuthConnectorAppResponse{}, err
+		return protocol.TestOAuthConnectorAppResponse{}, err
 	}
 	if s.isCurrentAuthGen(authGen) {
 		_ = s.LoadAdminConnections(reqCtx)
@@ -1063,18 +1063,18 @@ func (s *AppState) AdminTestOAuthApp(ctx context.Context, appID string) (TestOAu
 	return resp, nil
 }
 
-func (s *AppState) AdminCreateMCPServer(ctx context.Context, req CreateMCPServerRequest) (MCPServerDTO, error) {
+func (s *AppState) AdminCreateMCPServer(ctx context.Context, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return MCPServerDTO{}, context.Canceled
+		return protocol.MCPServerDTO{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	srv, err := s.Client.AdminCreateMCPServer(reqCtx, req)
 	if err != nil {
-		return MCPServerDTO{}, err
+		return protocol.MCPServerDTO{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
@@ -1085,18 +1085,18 @@ func (s *AppState) AdminCreateMCPServer(ctx context.Context, req CreateMCPServer
 	return srv, nil
 }
 
-func (s *AppState) AdminUpdateMCPServer(ctx context.Context, serverID string, req UpdateMCPServerRequest) (MCPServerDTO, error) {
+func (s *AppState) AdminUpdateMCPServer(ctx context.Context, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return MCPServerDTO{}, context.Canceled
+		return protocol.MCPServerDTO{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	srv, err := s.Client.AdminUpdateMCPServer(reqCtx, serverID, req)
 	if err != nil {
-		return MCPServerDTO{}, err
+		return protocol.MCPServerDTO{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
@@ -1128,18 +1128,18 @@ func (s *AppState) AdminDeleteMCPServer(ctx context.Context, serverID string) er
 	return nil
 }
 
-func (s *AppState) AdminTestMCPServer(ctx context.Context, serverID string) (TestMCPServerResponse, error) {
+func (s *AppState) AdminTestMCPServer(ctx context.Context, serverID string) (protocol.TestMCPServerResponse, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return TestMCPServerResponse{}, context.Canceled
+		return protocol.TestMCPServerResponse{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()
 	}
 	resp, err := s.Client.AdminTestMCPServer(reqCtx, serverID)
 	if err != nil {
-		return TestMCPServerResponse{}, err
+		return protocol.TestMCPServerResponse{}, err
 	}
 	if !s.isCurrentAuthGen(authGen) {
 		return resp, nil
@@ -1149,11 +1149,11 @@ func (s *AppState) AdminTestMCPServer(ctx context.Context, serverID string) (Tes
 	return resp, nil
 }
 
-func (s *AppState) AdminTestMCPServerConfig(ctx context.Context, req TestMCPServerRequest) (TestMCPServerResponse, error) {
+func (s *AppState) AdminTestMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
 	if !ok {
-		return TestMCPServerResponse{}, context.Canceled
+		return protocol.TestMCPServerResponse{}, context.Canceled
 	}
 	if cancelReq != nil {
 		defer cancelReq()

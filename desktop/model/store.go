@@ -1471,7 +1471,7 @@ func (s *LocalStore) LoadDraft(userID, botID string) (LocalDraft, error) {
 	return d, nil
 }
 
-func (s *LocalStore) SaveConnectionsOverview(userID string, ov ConnectionsOverviewResponse) error {
+func (s *LocalStore) SaveConnectionsOverview(userID string, ov protocol.ConnectionsOverviewResponse) error {
 	if strings.TrimSpace(userID) == "" {
 		return nil
 	}
@@ -1487,7 +1487,7 @@ func (s *LocalStore) SaveConnectionsOverview(userID string, ov ConnectionsOvervi
 	return err
 }
 
-func (s *LocalStore) LoadConnectionsOverview(userID string) (*ConnectionsOverviewResponse, error) {
+func (s *LocalStore) LoadConnectionsOverview(userID string) (*protocol.ConnectionsOverviewResponse, error) {
 	if strings.TrimSpace(userID) == "" {
 		return nil, nil
 	}
@@ -1499,14 +1499,14 @@ func (s *LocalStore) LoadConnectionsOverview(userID string) (*ConnectionsOvervie
 	if err != nil {
 		return nil, err
 	}
-	var ov ConnectionsOverviewResponse
+	var ov protocol.ConnectionsOverviewResponse
 	if err := json.Unmarshal([]byte(raw), &ov); err != nil {
 		return nil, err
 	}
 	return &ov, nil
 }
 
-func (s *LocalStore) SaveBotConnectors(userID, botID string, items []BotConnectorItemDTO) error {
+func (s *LocalStore) SaveBotConnectors(userID, botID string, items []protocol.BotConnectorItemDTO) error {
 	if strings.TrimSpace(userID) == "" || strings.TrimSpace(botID) == "" {
 		return nil
 	}
@@ -1522,7 +1522,7 @@ func (s *LocalStore) SaveBotConnectors(userID, botID string, items []BotConnecto
 	return err
 }
 
-func (s *LocalStore) LoadBotConnectors(userID, botID string) ([]BotConnectorItemDTO, error) {
+func (s *LocalStore) LoadBotConnectors(userID, botID string) ([]protocol.BotConnectorItemDTO, error) {
 	if strings.TrimSpace(userID) == "" || strings.TrimSpace(botID) == "" {
 		return nil, nil
 	}
@@ -1534,7 +1534,7 @@ func (s *LocalStore) LoadBotConnectors(userID, botID string) ([]BotConnectorItem
 	if err != nil {
 		return nil, err
 	}
-	var items []BotConnectorItemDTO
+	var items []protocol.BotConnectorItemDTO
 	if err := json.Unmarshal([]byte(raw), &items); err != nil {
 		return nil, err
 	}

@@ -114,8 +114,8 @@ func TestV22_ConnectionsLifecycleLogoutAndCrossAccountIsolation(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": ConnectionsOverviewResponse{
-				OAuthConnectors: []UserOAuthConnectorItemDTO{
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.ConnectionsOverviewResponse{
+				OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
 					{
 						AppID:        "app-cal",
 						SourceKey:    "oauth:app-cal",
@@ -146,7 +146,7 @@ func TestV22_ConnectionsLifecycleLogoutAndCrossAccountIsolation(t *testing.T) {
 			if evil {
 				authURL = "javascript:alert(1)"
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": StartOAuthResponse{
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.StartOAuthResponse{
 				AppID:        "app-notion",
 				AuthorizeURL: authURL,
 			}})
@@ -154,9 +154,9 @@ func TestV22_ConnectionsLifecycleLogoutAndCrossAccountIsolation(t *testing.T) {
 			mu.Lock()
 			cOn, gOn := calEnabled, gmailEnabled
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": BotConnectorsResponse{
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.BotConnectorsResponse{
 				BotID: "bot-1",
-				Connectors: []BotConnectorItemDTO{
+				Connectors: []protocol.BotConnectorItemDTO{
 					{SourceKey: "oauth:app-cal", Kind: protocol.BotConnectorKindOAuth, DisplayName: "日程同步", Icon: "calendar", Color: "sky", IsEnabled: cOn},
 					{SourceKey: "oauth:app-docs", Kind: protocol.BotConnectorKindOAuth, DisplayName: "团队知识库", Icon: "book", Color: "violet", IsEnabled: gOn},
 				},
@@ -173,9 +173,9 @@ func TestV22_ConnectionsLifecycleLogoutAndCrossAccountIsolation(t *testing.T) {
 			}
 			cOn, gOn := calEnabled, gmailEnabled
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": BotConnectorsResponse{
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.BotConnectorsResponse{
 				BotID: "bot-1",
-				Connectors: []BotConnectorItemDTO{
+				Connectors: []protocol.BotConnectorItemDTO{
 					{SourceKey: "oauth:app-cal", Kind: protocol.BotConnectorKindOAuth, DisplayName: "日程同步", Icon: "calendar", Color: "sky", IsEnabled: cOn},
 					{SourceKey: "oauth:app-docs", Kind: protocol.BotConnectorKindOAuth, DisplayName: "团队知识库", Icon: "book", Color: "violet", IsEnabled: gOn},
 				},

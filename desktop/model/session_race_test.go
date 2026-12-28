@@ -234,7 +234,7 @@ func TestRace_AccountALateRestoreSessionCannotOverwriteAccountBLogin(t *testing.
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories/blocklist":
 			writeRaceTestJSON(w, http.StatusOK, protocol.OK(protocol.ListMemoryBlocklistResponse{}))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
-			writeRaceTestJSON(w, http.StatusOK, protocol.OK(ConnectionsOverviewResponse{}))
+			writeRaceTestJSON(w, http.StatusOK, protocol.OK(protocol.ConnectionsOverviewResponse{}))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/schedules":
 			writeRaceTestJSON(w, http.StatusOK, protocol.OK(protocol.ListSchedulesResponse{}))
 		default:
