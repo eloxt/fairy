@@ -447,3 +447,59 @@ func TestPrepareImagesForLLM_VerticalSlice_And_RetinaNoFalseSlice(t *testing.T) 
 		t.Fatalf("expected upright vertical slices (W <= H), got %dx%d", exifSlices[0].Width, exifSlices[0].Height)
 	}
 }
+
+func TestPrepareImagesForLLMWithMaxSlices_R1_P23_PreservesTailAndBoundsAggregateBytes(t *testing.T) {
+	// 1. 1080x20000 tall banded image (Red top, Green mid, Blue bottom) constrained to maxSlices=4
+	// MUST scale proportionally and cover 100% of [0, 20000] so the bottom blue band is preserved.
+	ultraImg := makeBandedImage(1080, 20000, true)
+	plans := planImageSlicesWithMax(ultraImg.Bounds(), 4)
+	if len(plans) != 4 {
+		t.Fatalf("planImageSlicesWithMax(4) count = %d, want 4", len(plans))
+	}
+	if plans[0].srcRect.Min.Y != 0 || plans[len(plans)-1].srcRect.Max.Y != 20000 {
+		t.Fatalf("maxSlices=4 failed to cover full [0, 20000]: first=%v last=%v", plans[0].srcRect, plans[len(plans)-1].srcRect)
+	}
+
+	rawTall := encodeTestPNGImage(t, makeBandedImage(1080, 7500, true))
+	slices4, err := PrepareImagesForLLMWithMaxSlices(rawTall, "image/png", 4)
+	if err != nil {
+		t.Fatalf("PrepareImagesForLLMWithMaxSlices(4): %v", err)
+	}
+	if len(slices4) < 2 || len(slices4) > 4 {
+		t.Fatalf("expected 2..4 slices for 1080x7500 with maxSlices=4, got %d", len(slices4))
+	}
+	lastImg, err := jpeg.Decode(bytes.NewReader(slices4[len(slices4)-1].Data))
+	if err != nil {
+		t.Fatalf("decode last slice: %v", err)
+	}
+	assertColorClose(t, "maxSlices=4 last slice bottom (tail preserved)", lastImg.At(lastImg.Bounds().Dx()/2, lastImg.Bounds().Dy()-4), color.NRGBA{R: 0, G: 0, B: 255, A: 255})
+
+	// 2. Multi-slice aggregate byte budget: noisy tall image sliced into n > 1 slices
+	// obeys per-slice tightened cap min(MaxAttachmentLLMImageBytes, 18_000_000/n) and total <= 18_000_000.
+	rng := rand.New(rand.NewSource(99))
+	noisy := image.NewNRGBA(image.Rect(0, 0, 600, 4000))
+	for i := 0; i < len(noisy.Pix); i += 4 {
+		noisy.Pix[i] = uint8(rng.Intn(256))
+		noisy.Pix[i+1] = uint8(rng.Intn(256))
+		noisy.Pix[i+2] = uint8(rng.Intn(256))
+		noisy.Pix[i+3] = 255
+	}
+	noisySlices, err := prepareLLMImagesFromImageWithMax(noisy, "png", 8)
+	if err != nil {
+		t.Fatalf("prepareLLMImagesFromImageWithMax noisy: %v", err)
+	}
+	if len(noisySlices) < 2 {
+		t.Fatalf("expected >=2 slices for 600x4000 noisy image, got %d", len(noisySlices))
+	}
+	wantPerSliceCap := min(protocol.MaxAttachmentLLMImageBytes, llmMultiSliceAggregateBudgetBytes/len(noisySlices))
+	var totalBytes int
+	for i, s := range noisySlices {
+		if len(s.Data) > wantPerSliceCap {
+			t.Fatalf("slice %d size %d exceeds tightened per-slice cap %d", i, len(s.Data), wantPerSliceCap)
+		}
+		totalBytes += len(s.Data)
+	}
+	if totalBytes > llmMultiSliceAggregateBudgetBytes {
+		t.Fatalf("aggregate multi-slice raw bytes %d exceed %d", totalBytes, llmMultiSliceAggregateBudgetBytes)
+	}
+}

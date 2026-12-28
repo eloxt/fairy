@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -186,7 +188,7 @@ func (s *Service) UpdateAttachmentStorageConfig(ctx context.Context, req protoco
 			)
 		}
 		normEndpoint, normRegion, normBucket, normPrefix, vErr := config.ValidateAndNormalizeS3Config(
-			req.S3.Endpoint, req.S3.Region, req.S3.Bucket, req.S3.KeyPrefix, req.S3.AllowPrivateEndpoint,
+			req.S3.Endpoint, req.S3.Region, req.S3.Bucket, req.S3.KeyPrefix, req.S3.PathStyle, req.S3.AllowPrivateEndpoint,
 		)
 		if vErr != nil {
 			return protocol.AttachmentStorageConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, vErr.Error())
@@ -215,6 +217,12 @@ func (s *Service) UpdateAttachmentStorageConfig(ctx context.Context, req protoco
 			}
 			cipherText = enc
 		case strings.TrimSpace(storedS3.SecretAccessKeyCiphertext) != "":
+			if !sameSavedS3Target(storedS3ToEffective(storedS3), req.S3) {
+				return protocol.AttachmentStorageConfigDTO{}, httpx.NewError(
+					http.StatusBadRequest, protocol.ErrValidation,
+					"修改端点地址、存储空间、Access Key、路径风格或内网端点开关后，出于安全原因请重新输入 Secret Access Key",
+				)
+			}
 			cipherText = strings.TrimSpace(storedS3.SecretAccessKeyCiphertext)
 			dec, decErr := config.DecryptSecret(s.secretKey, cipherText)
 			if decErr != nil || strings.TrimSpace(dec) == "" {
@@ -225,6 +233,12 @@ func (s *Service) UpdateAttachmentStorageConfig(ctx context.Context, req protoco
 			}
 			secretPlain = strings.TrimSpace(dec)
 		case strings.TrimSpace(s.attachmentStorageEnv.S3SecretKey) != "":
+			if !sameSavedS3Target(envS3ToEffective(s.attachmentStorageEnv), req.S3) {
+				return protocol.AttachmentStorageConfigDTO{}, httpx.NewError(
+					http.StatusBadRequest, protocol.ErrValidation,
+					"修改端点地址、存储空间、Access Key、路径风格或内网端点开关后，出于安全原因请重新输入 Secret Access Key",
+				)
+			}
 			secretPlain = strings.TrimSpace(s.attachmentStorageEnv.S3SecretKey)
 			enc, encErr := config.EncryptSecret(s.secretKey, secretPlain)
 			if encErr != nil {
@@ -263,29 +277,69 @@ func (s *Service) UpdateAttachmentStorageConfig(ctx context.Context, req protoco
 			AllowPrivateEndpoint:      req.S3.AllowPrivateEndpoint,
 		}
 	} else if req.S3 != nil && hasAnyS3DraftField(req.S3) {
-		// When switching to local, optionally validate and save any S3 fields if complete,
-		// otherwise preserve existing stored S3 config so historical S3 blobs remain readable/GC-able.
-		if normEndpoint, normRegion, normBucket, normPrefix, vErr := config.ValidateAndNormalizeS3Config(
-			req.S3.Endpoint, req.S3.Region, req.S3.Bucket, req.S3.KeyPrefix, req.S3.AllowPrivateEndpoint,
-		); vErr == nil && strings.TrimSpace(req.S3.AccessKeyID) != "" {
-			cipherText := strings.TrimSpace(storedS3.SecretAccessKeyCiphertext)
-			if secretPlain := strings.TrimSpace(req.S3.SecretAccessKey); secretPlain != "" {
-				enc, encErr := config.EncryptSecret(s.secretKey, secretPlain)
-				if encErr != nil {
-					return protocol.AttachmentStorageConfigDTO{}, encErr
-				}
-				cipherText = enc
+		// When switching to local with S3 draft fields supplied, enforce the same S3 validation,
+		// SSRF checks, and target-binding secret guards as driver=="s3" to block two-step attacks
+		// (PUT local with altered endpoint + empty secret -> POST /test {}).
+		// When req.S3 == nil, storedS3 is preserved untouched so s3 -> local switching stays seamless.
+		normEndpoint, normRegion, normBucket, normPrefix, vErr := config.ValidateAndNormalizeS3Config(
+			req.S3.Endpoint, req.S3.Region, req.S3.Bucket, req.S3.KeyPrefix, req.S3.PathStyle, req.S3.AllowPrivateEndpoint,
+		)
+		if vErr != nil {
+			return protocol.AttachmentStorageConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, vErr.Error())
+		}
+		accessKey := strings.TrimSpace(req.S3.AccessKeyID)
+		if accessKey == "" {
+			return protocol.AttachmentStorageConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "请填写 Access Key")
+		}
+		ssrfOpts := attachment.BuildS3SSRFOptions(req.S3.AllowPrivateEndpoint, s.attachmentStorageS3Opts)
+		if _, sErr := ssrfguard.ValidateURL(normEndpoint, ssrfOpts); sErr != nil {
+			msg := ssrfguard.AdminMessage(sErr)
+			if msg == "" {
+				msg = sErr.Error()
 			}
-			storedS3 = config.StoredAttachmentStorageS3Config{
-				Endpoint:                  normEndpoint,
-				Region:                    normRegion,
-				Bucket:                    normBucket,
-				AccessKeyID:               strings.TrimSpace(req.S3.AccessKeyID),
-				SecretAccessKeyCiphertext: cipherText,
-				KeyPrefix:                 normPrefix,
-				PathStyle:                 req.S3.PathStyle,
-				AllowPrivateEndpoint:      req.S3.AllowPrivateEndpoint,
+			return protocol.AttachmentStorageConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, msg)
+		}
+
+		var cipherText string
+		secretPlain := strings.TrimSpace(req.S3.SecretAccessKey)
+		switch {
+		case secretPlain != "":
+			enc, encErr := config.EncryptSecret(s.secretKey, secretPlain)
+			if encErr != nil {
+				return protocol.AttachmentStorageConfigDTO{}, encErr
 			}
+			cipherText = enc
+		case strings.TrimSpace(storedS3.SecretAccessKeyCiphertext) != "":
+			if !sameSavedS3Target(storedS3ToEffective(storedS3), req.S3) {
+				return protocol.AttachmentStorageConfigDTO{}, httpx.NewError(
+					http.StatusBadRequest, protocol.ErrValidation,
+					"修改端点地址、存储空间、Access Key、路径风格或内网端点开关后，出于安全原因请重新输入 Secret Access Key",
+				)
+			}
+			cipherText = strings.TrimSpace(storedS3.SecretAccessKeyCiphertext)
+		case strings.TrimSpace(s.attachmentStorageEnv.S3SecretKey) != "":
+			if !sameSavedS3Target(envS3ToEffective(s.attachmentStorageEnv), req.S3) {
+				return protocol.AttachmentStorageConfigDTO{}, httpx.NewError(
+					http.StatusBadRequest, protocol.ErrValidation,
+					"修改端点地址、存储空间、Access Key、路径风格或内网端点开关后，出于安全原因请重新输入 Secret Access Key",
+				)
+			}
+			enc, encErr := config.EncryptSecret(s.secretKey, strings.TrimSpace(s.attachmentStorageEnv.S3SecretKey))
+			if encErr != nil {
+				return protocol.AttachmentStorageConfigDTO{}, encErr
+			}
+			cipherText = enc
+		}
+
+		storedS3 = config.StoredAttachmentStorageS3Config{
+			Endpoint:                  normEndpoint,
+			Region:                    normRegion,
+			Bucket:                    normBucket,
+			AccessKeyID:               accessKey,
+			SecretAccessKeyCiphertext: cipherText,
+			KeyPrefix:                 normPrefix,
+			PathStyle:                 req.S3.PathStyle,
+			AllowPrivateEndpoint:      req.S3.AllowPrivateEndpoint,
 		}
 	}
 
@@ -394,14 +448,14 @@ func (s *Service) TestAttachmentStorageConfig(ctx context.Context, req protocol.
 			if !sameSavedS3Target(curEff.S3, req.S3) {
 				return protocol.TestAttachmentStorageResponse{}, httpx.NewError(
 					http.StatusBadRequest, protocol.ErrValidation,
-					"修改端点地址、存储空间或 Access Key 后，出于安全原因请重新输入 Secret Access Key 再测试连接",
+					"修改端点地址、存储空间、Access Key、路径风格或内网端点开关后，出于安全原因请重新输入 Secret Access Key 再测试连接",
 				)
 			}
 			secretPlain = curEff.S3.SecretAccessKey
 		}
 
 		normEndpoint, normRegion, normBucket, normPrefix, vErr := config.ValidateAndNormalizeS3Config(
-			req.S3.Endpoint, req.S3.Region, req.S3.Bucket, req.S3.KeyPrefix, req.S3.AllowPrivateEndpoint,
+			req.S3.Endpoint, req.S3.Region, req.S3.Bucket, req.S3.KeyPrefix, req.S3.PathStyle, req.S3.AllowPrivateEndpoint,
 		)
 		if vErr != nil {
 			return protocol.TestAttachmentStorageResponse{
@@ -473,6 +527,30 @@ func hasAnyS3DraftField(s3 *protocol.UpdateAttachmentStorageS3Request) bool {
 		strings.TrimSpace(s3.SecretAccessKey) != ""
 }
 
+func storedS3ToEffective(s config.StoredAttachmentStorageS3Config) config.EffectiveAttachmentStorageS3Config {
+	return config.EffectiveAttachmentStorageS3Config{
+		Endpoint:             s.Endpoint,
+		Region:               s.Region,
+		Bucket:               s.Bucket,
+		AccessKeyID:          s.AccessKeyID,
+		KeyPrefix:            s.KeyPrefix,
+		PathStyle:            s.PathStyle,
+		AllowPrivateEndpoint: s.AllowPrivateEndpoint,
+	}
+}
+
+func envS3ToEffective(env config.AttachmentStorageEnvConfig) config.EffectiveAttachmentStorageS3Config {
+	return config.EffectiveAttachmentStorageS3Config{
+		Endpoint:             env.S3Endpoint,
+		Region:               env.S3Region,
+		Bucket:               env.S3Bucket,
+		AccessKeyID:          env.S3AccessKey,
+		KeyPrefix:            env.S3KeyPrefix,
+		PathStyle:            env.S3PathStyle,
+		AllowPrivateEndpoint: env.S3AllowPrivateEndpoint,
+	}
+}
+
 func sameSavedS3Target(saved config.EffectiveAttachmentStorageS3Config, draft *protocol.UpdateAttachmentStorageS3Request) bool {
 	if draft == nil {
 		return false
@@ -486,6 +564,12 @@ func sameSavedS3Target(saved config.EffectiveAttachmentStorageS3Config, draft *p
 		return false
 	}
 	if strings.TrimSpace(saved.AccessKeyID) == "" || strings.TrimSpace(saved.AccessKeyID) != strings.TrimSpace(draft.AccessKeyID) {
+		return false
+	}
+	if saved.PathStyle != draft.PathStyle {
+		return false
+	}
+	if saved.AllowPrivateEndpoint != draft.AllowPrivateEndpoint {
 		return false
 	}
 	return true
@@ -506,5 +590,25 @@ func canonicalS3EndpointForCompare(raw string) string {
 	if u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return strings.ToLower(strings.TrimRight(trimmed, "/"))
 	}
-	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	hostname := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if hostname == "" {
+		return strings.ToLower(strings.TrimRight(trimmed, "/"))
+	}
+	if addr, pErr := netip.ParseAddr(hostname); pErr == nil {
+		hostname = addr.String()
+	}
+	port := strings.TrimSpace(u.Port())
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	var host string
+	if port != "" {
+		host = net.JoinHostPort(hostname, port)
+	} else if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	} else {
+		host = hostname
+	}
+	return scheme + "://" + host
 }

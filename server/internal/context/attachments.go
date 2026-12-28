@@ -497,7 +497,7 @@ func (a *Assembler) loadPreparedImageParts(ctx stdctx.Context, att store.Attachm
 			return nil, nil, false
 		}
 	} else {
-		llmSlices, prepErr := attachment.PrepareImagesForLLM(raw, att.MIMEType)
+		llmSlices, prepErr := attachment.PrepareImagesForLLMWithMaxSlices(raw, att.MIMEType, maxSlices)
 		if prepErr != nil || len(llmSlices) == 0 {
 			return nil, nil, false
 		}
@@ -822,7 +822,7 @@ func (a *Assembler) loadUserMessageMediaV210(
 				}
 				failedDirectPDFIDs[att.ID] = true
 				hasTrackB = true
-				if frozenAttachmentBlock != "" && !strings.Contains(frozenAttachmentBlock, att.ID) {
+				if includeScannedPDFPages && !strings.Contains(frozenAttachmentBlock, att.ID) {
 					fallbackPlaceholders = append(fallbackPlaceholders, FormatAttachedFileHandle(att, false))
 				}
 				continue

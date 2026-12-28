@@ -50,7 +50,9 @@ const (
 	maxSearchQueryRunes     = 200
 	searchSnippetContext    = 80
 
-	maxPPTXOverviewSlides = 50
+	maxPPTXOverviewSlides         = 50
+	maxOverviewListRunes          = 2000
+	maxXLSXOverviewSheetNameRunes = 60
 )
 
 // AttachmentBlobOpener abstracts opening raw attachment bytes (e.g. StorageRouter.OpenForAttachment).
@@ -321,9 +323,10 @@ func (p *AttachmentToolProvider) Execute(ctx context.Context, execCtx agent.Exec
 	}
 
 	execRes := agent.ToolExecutionResult{
-		Content:     res.Content,
-		IsError:     res.IsError,
-		CapsuleMode: agent.CapsuleModeHidden,
+		Content:          res.Content,
+		IsError:          res.IsError,
+		CapsuleMode:      agent.CapsuleModeHidden,
+		Skip3070Truncate: res.Skip3070Truncate,
 	}
 	if len(res.Images) > 0 {
 		execRes.Images = make([]llm.ContentPart, 0, len(res.Images))
@@ -441,6 +444,9 @@ func (p *AttachmentToolProvider) Read(ctx context.Context, args AttachmentReadAr
 	if err != nil {
 		return attachmentErrorResult("attachment not found")
 	}
+	if att.Kind != protocol.AttachmentKindDocument {
+		return attachmentErrorResult("该附件为图片类型，不能通过文档阅读工具读取；图片附件会直接作为视觉输入提供给模型。")
+	}
 
 	doc, raw, err := p.loadParsedDoc(ctx, tc, &att)
 	if err != nil {
@@ -493,12 +499,16 @@ func (p *AttachmentToolProvider) readText(att *store.Attachment, doc *ParsedDocu
 	}
 
 	if total == 0 {
-		header.WriteString("\n=== 内容 ===\n（文件内容为空）\n---\n[已到达末尾]")
-		return AttachmentToolResult{Content: header.String(), Skip3070Truncate: true}
+		return AttachmentToolResult{
+			Content:          assembleClampedOutput(header.String(), "\n=== 内容 ===\n（文件内容为空）", "\n---\n[已到达末尾]"),
+			Skip3070Truncate: true,
+		}
 	}
 	if offset > total {
-		header.WriteString(fmt.Sprintf("\n=== 内容 ===\n请求的起始行 %d 超出总行数 %d。\n---\n[已到达末尾]", offset, total))
-		return AttachmentToolResult{Content: header.String(), Skip3070Truncate: true}
+		return AttachmentToolResult{
+			Content:          assembleClampedOutput(header.String(), fmt.Sprintf("\n=== 内容 ===\n请求的起始行 %d 超出总行数 %d。", offset, total), "\n---\n[已到达末尾]"),
+			Skip3070Truncate: true,
+		}
 	}
 
 	header.WriteString(fmt.Sprintf("\n=== 内容（从第 %d 行起） ===", offset))
@@ -592,7 +602,7 @@ func (p *AttachmentToolProvider) readText(att *store.Attachment, doc *ParsedDocu
 	}
 
 	return AttachmentToolResult{
-		Content:          headerStr + body.String() + footer,
+		Content:          assembleClampedOutput(headerStr, body.String(), footer),
 		Skip3070Truncate: true,
 	}
 }
@@ -622,25 +632,42 @@ func (p *AttachmentToolProvider) readDOCX(att *store.Attachment, doc *ParsedDocu
 			doc.Filename, total, docFormatSizeHuman(doc.SizeBytes)))
 		if len(doc.Headings) > 0 {
 			header.WriteString("\n标题目录：")
-			for i, h := range doc.Headings {
-				if i >= docMaxDOCXHeadingsTOC {
+			usedListRunes := 0
+			shownHeadings := 0
+			maxHeadings := min(len(doc.Headings), docMaxDOCXHeadingsTOC)
+			for i := 0; i < maxHeadings; i++ {
+				h := doc.Headings[i]
+				entry := fmt.Sprintf("H%d %s(第%d行)", h.Level, docTruncateRunes(h.Title, 40), h.Line)
+				sep := ""
+				if i > 0 {
+					sep = "；"
+				}
+				entryRunes := utf8.RuneCountInString(sep) + utf8.RuneCountInString(entry)
+				if shownHeadings > 0 && usedListRunes+entryRunes > maxOverviewListRunes {
 					break
 				}
-				if i > 0 {
-					header.WriteString("；")
-				}
-				header.WriteString(fmt.Sprintf("H%d %s(第%d行)", h.Level, docTruncateRunes(h.Title, 40), h.Line))
+				header.WriteString(sep)
+				header.WriteString(entry)
+				usedListRunes += entryRunes
+				shownHeadings++
+			}
+			if remaining := len(doc.Headings) - shownHeadings; remaining > 0 {
+				header.WriteString(fmt.Sprintf("…其余 %d 项略", remaining))
 			}
 		}
 	}
 
 	if total == 0 {
-		header.WriteString("\n=== 内容 ===\n（文档无文本内容）\n---\n[已到达末尾]")
-		return AttachmentToolResult{Content: header.String(), Skip3070Truncate: true}
+		return AttachmentToolResult{
+			Content:          assembleClampedOutput(header.String(), "\n=== 内容 ===\n（文档无文本内容）", "\n---\n[已到达末尾]"),
+			Skip3070Truncate: true,
+		}
 	}
 	if offset > total {
-		header.WriteString(fmt.Sprintf("\n=== 内容 ===\n请求的起始行 %d 超出总行数 %d。\n---\n[已到达末尾]", offset, total))
-		return AttachmentToolResult{Content: header.String(), Skip3070Truncate: true}
+		return AttachmentToolResult{
+			Content:          assembleClampedOutput(header.String(), fmt.Sprintf("\n=== 内容 ===\n请求的起始行 %d 超出总行数 %d。", offset, total), "\n---\n[已到达末尾]"),
+			Skip3070Truncate: true,
+		}
 	}
 
 	header.WriteString(fmt.Sprintf("\n=== 内容（从第 %d 行起） ===", offset))
@@ -690,7 +717,7 @@ func (p *AttachmentToolProvider) readDOCX(att *store.Attachment, doc *ParsedDocu
 		)
 	}
 	return AttachmentToolResult{
-		Content:          headerStr + body.String() + footer,
+		Content:          assembleClampedOutput(headerStr, body.String(), footer),
 		Skip3070Truncate: true,
 	}
 }
@@ -868,17 +895,36 @@ func (p *AttachmentToolProvider) readXLSX(att *store.Attachment, doc *ParsedDocu
 	}
 
 	if len(doc.Sheets) == 0 {
-		header.WriteString("\n=== 概览 ===\n文件名：" + doc.Filename + " | 格式：XLSX | 无工作表\n---\n[已到达末尾]")
-		return AttachmentToolResult{Content: header.String(), Skip3070Truncate: true}
+		return AttachmentToolResult{
+			Content:          assembleClampedOutput(header.String()+"\n=== 概览 ===\n文件名："+doc.Filename+" | 格式：XLSX | 无工作表", "", "\n---\n[已到达末尾]"),
+			Skip3070Truncate: true,
+		}
 	}
 
 	if isFirstCall {
-		parts := make([]string, 0, len(doc.Sheets))
+		var listBuf strings.Builder
+		usedListRunes := 0
+		shownSheets := 0
 		for i, sh := range doc.Sheets {
-			parts = append(parts, fmt.Sprintf("%d. %s(%d行×%d列)", i+1, sh.Name, sh.NonEmptyRows, sh.MaxCols))
+			entry := fmt.Sprintf("%d. %s(%d行×%d列)", i+1, docTruncateRunes(sh.Name, maxXLSXOverviewSheetNameRunes), sh.NonEmptyRows, sh.MaxCols)
+			sep := ""
+			if i > 0 {
+				sep = ", "
+			}
+			entryRunes := utf8.RuneCountInString(sep) + utf8.RuneCountInString(entry)
+			if shownSheets > 0 && usedListRunes+entryRunes > maxOverviewListRunes {
+				break
+			}
+			listBuf.WriteString(sep)
+			listBuf.WriteString(entry)
+			usedListRunes += entryRunes
+			shownSheets++
+		}
+		if remaining := len(doc.Sheets) - shownSheets; remaining > 0 {
+			listBuf.WriteString(fmt.Sprintf("…其余 %d 项略", remaining))
 		}
 		header.WriteString(fmt.Sprintf("\n=== 概览 ===\n文件名：%s | 格式：XLSX | 共 %d 个工作表：%s",
-			doc.Filename, len(doc.Sheets), strings.Join(parts, ", ")))
+			doc.Filename, len(doc.Sheets), listBuf.String()))
 	}
 
 	sheetIdx := 0
@@ -923,12 +969,16 @@ func (p *AttachmentToolProvider) readXLSX(att *store.Attachment, doc *ParsedDocu
 	}
 
 	if totalRows == 0 {
-		header.WriteString(fmt.Sprintf("\n=== 内容（工作表：%s） ===\n（该工作表为空）\n---\n[已到达末尾]", sh.Name))
-		return AttachmentToolResult{Content: header.String(), Skip3070Truncate: true}
+		return AttachmentToolResult{
+			Content:          assembleClampedOutput(header.String(), fmt.Sprintf("\n=== 内容（工作表：%s） ===\n（该工作表为空）", sh.Name), "\n---\n[已到达末尾]"),
+			Skip3070Truncate: true,
+		}
 	}
 	if offset > totalRows {
-		header.WriteString(fmt.Sprintf("\n=== 内容（工作表：%s） ===\n请求的起始行 %d 超出非空总行数 %d。\n---\n[已到达末尾]", sh.Name, offset, totalRows))
-		return AttachmentToolResult{Content: header.String(), Skip3070Truncate: true}
+		return AttachmentToolResult{
+			Content:          assembleClampedOutput(header.String(), fmt.Sprintf("\n=== 内容（工作表：%s） ===\n请求的起始行 %d 超出非空总行数 %d。", sh.Name, offset, totalRows), "\n---\n[已到达末尾]"),
+			Skip3070Truncate: true,
+		}
 	}
 
 	header.WriteString(fmt.Sprintf("\n=== 内容（工作表：%s，第 %d 行起） ===", sh.Name, offset))
@@ -1005,7 +1055,7 @@ func (p *AttachmentToolProvider) readXLSX(att *store.Attachment, doc *ParsedDocu
 		)
 	}
 	return AttachmentToolResult{
-		Content:          headerStr + body.String() + footer,
+		Content:          assembleClampedOutput(headerStr, body.String(), footer),
 		Skip3070Truncate: true,
 	}
 }
@@ -1055,29 +1105,44 @@ func (p *AttachmentToolProvider) readPPTX(att *store.Attachment, doc *ParsedDocu
 		if total > 0 {
 			header.WriteString("\n幻灯片目录：")
 			tocMax := min(total, maxPPTXOverviewSlides)
+			usedListRunes := 0
+			shownSlides := 0
 			for i := 0; i < tocMax; i++ {
-				if i > 0 {
-					header.WriteString("；")
-				}
 				title := doc.Slides[i].Title
 				if title == "" {
 					title = "（无标题）"
 				}
-				header.WriteString(fmt.Sprintf("第%d页：%s", doc.Slides[i].Number, docTruncateRunes(title, 36)))
+				entry := fmt.Sprintf("第%d页：%s", doc.Slides[i].Number, docTruncateRunes(title, 36))
+				sep := ""
+				if i > 0 {
+					sep = "；"
+				}
+				entryRunes := utf8.RuneCountInString(sep) + utf8.RuneCountInString(entry)
+				if shownSlides > 0 && usedListRunes+entryRunes > maxOverviewListRunes {
+					break
+				}
+				header.WriteString(sep)
+				header.WriteString(entry)
+				usedListRunes += entryRunes
+				shownSlides++
 			}
-			if total > tocMax {
-				header.WriteString(fmt.Sprintf("…（其余 %d 页略）", total-tocMax))
+			if remaining := total - shownSlides; remaining > 0 {
+				header.WriteString(fmt.Sprintf("…其余 %d 项略", remaining))
 			}
 		}
 	}
 
 	if total == 0 {
-		header.WriteString("\n=== 内容 ===\n（演示文稿无幻灯片内容）\n---\n[已到达末尾]")
-		return AttachmentToolResult{Content: header.String(), Skip3070Truncate: true}
+		return AttachmentToolResult{
+			Content:          assembleClampedOutput(header.String(), "\n=== 内容 ===\n（演示文稿无幻灯片内容）", "\n---\n[已到达末尾]"),
+			Skip3070Truncate: true,
+		}
 	}
 	if offset > total {
-		header.WriteString(fmt.Sprintf("\n=== 内容 ===\n请求的起始页 %d 超出总页数 %d。\n---\n[已到达末尾]", offset, total))
-		return AttachmentToolResult{Content: header.String(), Skip3070Truncate: true}
+		return AttachmentToolResult{
+			Content:          assembleClampedOutput(header.String(), fmt.Sprintf("\n=== 内容 ===\n请求的起始页 %d 超出总页数 %d。", offset, total), "\n---\n[已到达末尾]"),
+			Skip3070Truncate: true,
+		}
 	}
 
 	endSlide := min(total, offset+limit-1)
@@ -1127,7 +1192,7 @@ func (p *AttachmentToolProvider) readPPTX(att *store.Attachment, doc *ParsedDocu
 		)
 	}
 	return AttachmentToolResult{
-		Content:          headerStr + body.String() + footer,
+		Content:          assembleClampedOutput(headerStr, body.String(), footer),
 		Skip3070Truncate: true,
 	}
 }
@@ -1164,6 +1229,9 @@ func (p *AttachmentToolProvider) Search(ctx context.Context, args AttachmentSear
 	tc, att, err := p.authorizeAndLoadAttachment(ctx, args.AttachmentID)
 	if err != nil {
 		return attachmentErrorResult("attachment not found")
+	}
+	if att.Kind != protocol.AttachmentKindDocument {
+		return attachmentErrorResult("该附件为图片类型，不能通过文档搜索工具检索；图片附件会直接作为视觉输入提供给模型。")
 	}
 
 	query := strings.TrimSpace(args.Query)
@@ -1308,7 +1376,7 @@ func (p *AttachmentToolProvider) Search(ctx context.Context, args AttachmentSear
 	if len(hits) == 0 {
 		footer := fmt.Sprintf("\n---\n[搜索完成：共命中 0 处；未找到包含 %q 的内容]", query)
 		return AttachmentToolResult{
-			Content:          headerStr + "\n（未找到匹配内容）" + footer,
+			Content:          assembleClampedOutput(headerStr, "\n（未找到匹配内容）", footer),
 			Skip3070Truncate: true,
 		}
 	}
@@ -1349,7 +1417,7 @@ func (p *AttachmentToolProvider) Search(ctx context.Context, args AttachmentSear
 	)
 
 	return AttachmentToolResult{
-		Content:          headerStr + body.String() + footer,
+		Content:          assembleClampedOutput(headerStr, body.String(), footer),
 		Skip3070Truncate: true,
 	}
 }
@@ -1419,11 +1487,31 @@ func assembleClampedOutput(header, body, footer string) string {
 	if utf8.RuneCountInString(out) <= MaxAttachmentToolOutputRunes {
 		return out
 	}
-	maxBodyRunes := MaxAttachmentToolOutputRunes - utf8.RuneCountInString(header) - utf8.RuneCountInString(footer) - 32
-	if maxBodyRunes < 0 {
-		maxBodyRunes = 0
+	footerRunes := utf8.RuneCountInString(footer)
+	const headerTruncSuffix = "…[概览已略]"
+	const bodyTruncSuffix = "\n...[内容已按预算截断]"
+
+	// Always keep the continuation footer 100% intact; clamp oversized overview headers first.
+	maxHeaderRunes := MaxAttachmentToolOutputRunes - footerRunes - 2048
+	if maxHeaderRunes < 256 {
+		maxHeaderRunes = max(0, MaxAttachmentToolOutputRunes-footerRunes-utf8.RuneCountInString(headerTruncSuffix))
 	}
-	clampedBody := docTruncateRunes(body, maxBodyRunes) + "\n...[内容已按预算截断]"
+	if utf8.RuneCountInString(header) > maxHeaderRunes {
+		keep := max(0, maxHeaderRunes-utf8.RuneCountInString(headerTruncSuffix))
+		header = docTruncateRunes(header, keep) + headerTruncSuffix
+	}
+
+	headerRunes := utf8.RuneCountInString(header)
+	if headerRunes+utf8.RuneCountInString(body)+footerRunes <= MaxAttachmentToolOutputRunes {
+		return header + body + footer
+	}
+
+	truncRunes := utf8.RuneCountInString(bodyTruncSuffix)
+	maxBodyRunes := MaxAttachmentToolOutputRunes - headerRunes - footerRunes - truncRunes
+	if maxBodyRunes < 0 {
+		return header + footer
+	}
+	clampedBody := docTruncateRunes(body, maxBodyRunes) + bodyTruncSuffix
 	return header + clampedBody + footer
 }
 

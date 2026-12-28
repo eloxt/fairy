@@ -399,7 +399,7 @@ func parsePDFDocument(ctx context.Context, att *store.Attachment, raw []byte) (*
 		Format:       DocFormatPDF,
 		Filename:     att.Filename,
 		SizeBytes:    int64(len(raw)),
-		PDFEncrypted: att.IsEncrypted || looksLikeEncryptedPDF(raw),
+		PDFEncrypted: att.IsEncrypted || detectPDFEncrypted(raw),
 	}
 	if att.PageCount != nil && *att.PageCount > 0 {
 		doc.PDFTotalPages = *att.PageCount
@@ -446,8 +446,7 @@ func parsePDFDocument(ctx context.Context, att *store.Attachment, raw []byte) (*
 }
 
 func looksLikeEncryptedPDF(raw []byte) bool {
-	// Fast check for /Encrypt dictionary key in trailer/xref or object dictionaries.
-	return bytes.Contains(raw, []byte("/Encrypt"))
+	return detectPDFEncrypted(raw)
 }
 
 func docExtractPDFPageTextSafe(r *dpdf.Reader, pageNum int) (out string) {

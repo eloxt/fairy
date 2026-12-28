@@ -25,6 +25,8 @@ const (
 	llmSliceMaxCount        = 8
 	llmSliceMaxTotalLong    = llmSliceLong + llmSliceStride*(llmSliceMaxCount-1) // 11840
 
+	llmMultiSliceAggregateBudgetBytes = 18_000_000
+
 	llmDownscaleMinLongEdge = 512
 	llmDownscaleMaxRounds   = 4
 )
@@ -63,9 +65,19 @@ func PrepareImageForLLM(raw []byte, mimeType string) ([]byte, string, error) {
 // enforces MaxAttachmentLLMImageBytes (3,700,000 B so Base64 stays strictly < 5 MB),
 // and sets MIMEType exclusively from real magic-byte sniffing of the final encoded output.
 func PrepareImagesForLLM(raw []byte, declaredMIME string) ([]PreparedLLMImage, error) {
+	return PrepareImagesForLLMWithMaxSlices(raw, declaredMIME, llmSliceMaxCount)
+}
+
+// PrepareImagesForLLMWithMaxSlices behaves like PrepareImagesForLLM while bounding the slice count
+// to maxSlices (clamped to [1, llmSliceMaxCount]) so multi-image messages proportionally scale
+// long images across 100% of their span within remaining slice quota instead of dropping tail slices.
+func PrepareImagesForLLMWithMaxSlices(raw []byte, declaredMIME string, maxSlices int) ([]PreparedLLMImage, error) {
 	_ = declaredMIME // Never trust client- or DB-declared MIME; always sniff real magic bytes.
 	if len(raw) == 0 {
 		return nil, errors.New("empty image data")
+	}
+	if maxSlices <= 0 || maxSlices > llmSliceMaxCount {
+		maxSlices = llmSliceMaxCount
 	}
 
 	img, format, oriented, err := DecodeUprightImage(raw)
@@ -95,7 +107,7 @@ func PrepareImagesForLLM(raw []byte, declaredMIME string) ([]PreparedLLMImage, e
 		}
 	}
 
-	return prepareLLMImagesFromImage(img, format)
+	return prepareLLMImagesFromImageWithMax(img, format, maxSlices)
 }
 
 func shouldSliceLLMImage(w, h int) bool {
@@ -110,9 +122,16 @@ func shouldSliceLLMImage(w, h int) bool {
 }
 
 func planImageSlices(bounds image.Rectangle) []imageSlicePlan {
+	return planImageSlicesWithMax(bounds, llmSliceMaxCount)
+}
+
+func planImageSlicesWithMax(bounds image.Rectangle, maxSlices int) []imageSlicePlan {
 	w, h := bounds.Dx(), bounds.Dy()
 	if w <= 0 || h <= 0 {
 		return nil
+	}
+	if maxSlices <= 0 || maxSlices > llmSliceMaxCount {
+		maxSlices = llmSliceMaxCount
 	}
 	if !shouldSliceLLMImage(w, h) {
 		dstW, dstH := fitMaxEdgeDims(w, h, protocol.MaxAttachmentLLMImageEdge)
@@ -125,22 +144,23 @@ func planImageSlices(bounds image.Rectangle) []imageSlicePlan {
 
 	isVertical := h >= w
 	longSide, shortSide := max(w, h), min(w, h)
+	maxTotalLong := llmSliceLong + llmSliceStride*(maxSlices-1)
 
 	scale := math.Min(1.0, float64(llmSliceShortMax)/float64(shortSide))
-	if float64(longSide)*scale > float64(llmSliceMaxTotalLong) {
-		scale = float64(llmSliceMaxTotalLong) / float64(longSide)
+	if float64(longSide)*scale > float64(maxTotalLong) {
+		scale = float64(maxTotalLong) / float64(longSide)
 	}
 
 	drawnLong := int(math.Round(float64(longSide) * scale))
-	if drawnLong > llmSliceMaxTotalLong {
-		drawnLong = llmSliceMaxTotalLong
+	if drawnLong > maxTotalLong {
+		drawnLong = maxTotalLong
 	}
 	if drawnLong < 1 {
 		drawnLong = 1
 	}
 	drawnShort := max(1, int(math.Round(float64(shortSide)*scale)))
 
-	if drawnLong <= llmSliceLong {
+	if drawnLong <= llmSliceLong || maxSlices == 1 {
 		dstW, dstH := drawnShort, drawnLong
 		if !isVertical {
 			dstW, dstH = drawnLong, drawnShort
@@ -152,8 +172,8 @@ func planImageSlices(bounds image.Rectangle) []imageSlicePlan {
 		}}
 	}
 
-	plans := make([]imageSlicePlan, 0, llmSliceMaxCount)
-	for i := 0; i < llmSliceMaxCount; i++ {
+	plans := make([]imageSlicePlan, 0, maxSlices)
+	for i := 0; i < maxSlices; i++ {
 		dStart := i * llmSliceStride
 		if dStart >= drawnLong {
 			break
@@ -169,7 +189,7 @@ func planImageSlices(bounds image.Rectangle) []imageSlicePlan {
 
 		srcStart := int(math.Floor(float64(dStart) / scale))
 		srcEnd := int(math.Ceil(float64(dEnd) / scale))
-		if dEnd == drawnLong {
+		if dEnd == drawnLong || i == maxSlices-1 {
 			srcEnd = longSide
 		}
 		if srcStart < 0 {
@@ -207,16 +227,27 @@ func planImageSlices(bounds image.Rectangle) []imageSlicePlan {
 }
 
 func prepareLLMImagesFromImage(img image.Image, srcFormat string) ([]PreparedLLMImage, error) {
-	plans := planImageSlices(img.Bounds())
+	return prepareLLMImagesFromImageWithMax(img, srcFormat, llmSliceMaxCount)
+}
+
+func prepareLLMImagesFromImageWithMax(img image.Image, srcFormat string, maxSlices int) ([]PreparedLLMImage, error) {
+	plans := planImageSlicesWithMax(img.Bounds(), maxSlices)
 	if len(plans) == 0 {
 		return nil, errors.New("image has empty dimensions")
 	}
 
 	out := make([]PreparedLLMImage, 0, len(plans))
 	total := len(plans)
+	perSliceCap := protocol.MaxAttachmentLLMImageBytes
+	if total > 1 {
+		aggCap := llmMultiSliceAggregateBudgetBytes / total
+		if aggCap < perSliceCap {
+			perSliceCap = aggCap
+		}
+	}
 	for idx, p := range plans {
 		sliceImg := scaleCropNRGBA(img, p.srcRect, p.dstW, p.dstH)
-		encoded, realMIME, outW, outH, err := encodeLLMImageUnderBudget(sliceImg, srcFormat, protocol.MaxAttachmentLLMImageBytes)
+		encoded, realMIME, outW, outH, err := encodeLLMImageUnderBudget(sliceImg, srcFormat, perSliceCap)
 		if err != nil {
 			return nil, err
 		}

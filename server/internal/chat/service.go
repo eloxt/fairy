@@ -1364,6 +1364,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			Seq:  1,
 		})
 		s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, agent.TurnResult{
+			Status:  protocol.MessageStatusCompleted,
 			Content: trackBNoToolsUserMessage,
 		}, nil, asmOut.RecallMeta, preMemoryEvents, asmOut.TopicSwitched, approvalSource, resolvedInstanceID, nil, releaseLock, publishEvent)
 		return

@@ -237,9 +237,10 @@ func (r *StorageRouter) PutScannedPage(ctx context.Context, primaryRef StorageOb
 		if snap.s3 == nil {
 			return StorageObjectRef{}, fmt.Errorf("%w: s3 storage not initialized", ErrStorageDriverUnavailable)
 		}
-		if primaryRef.Bucket != "" && primaryRef.Bucket != snap.s3.Bucket() {
+		primaryBucket := strings.TrimSpace(primaryRef.Bucket)
+		if primaryBucket == "" || primaryBucket != snap.s3.Bucket() {
 			return StorageObjectRef{}, fmt.Errorf("%w: primary bucket %q != active s3 bucket %q",
-				ErrStorageBucketMismatch, primaryRef.Bucket, snap.s3.Bucket())
+				ErrStorageBucketMismatch, primaryBucket, snap.s3.Bucket())
 		}
 		key := BuildS3ScannedPageKey(snap.s3.KeyPrefix(), userID, attID, page, now)
 		if err := snap.s3.Put(ctx, key, bytes.NewReader(data), int64(len(data))); err != nil {
@@ -281,7 +282,7 @@ func (r *StorageRouter) OpenForAttachment(ctx context.Context, att store.Attachm
 			return nil, fmt.Errorf("%w: s3 storage is not configured", ErrStorageDriverUnavailable)
 		}
 		attBucket := strings.TrimSpace(att.StorageBucket)
-		if attBucket != "" && attBucket != snap.s3.Bucket() {
+		if attBucket == "" || attBucket != snap.s3.Bucket() {
 			return nil, fmt.Errorf("%w: attachment bucket %q does not match active s3 bucket %q",
 				ErrStorageBucketMismatch, attBucket, snap.s3.Bucket())
 		}
@@ -309,7 +310,7 @@ func (r *StorageRouter) DeleteForGC(ctx context.Context, item store.AttachmentBl
 			return fmt.Errorf("%w: s3 storage is not configured", ErrStorageDriverUnavailable)
 		}
 		itemBucket := strings.TrimSpace(item.StorageBucket)
-		if itemBucket != "" && itemBucket != snap.s3.Bucket() {
+		if itemBucket == "" || itemBucket != snap.s3.Bucket() {
 			return fmt.Errorf("%w: gc item bucket %q does not match active s3 bucket %q",
 				ErrStorageBucketMismatch, itemBucket, snap.s3.Bucket())
 		}

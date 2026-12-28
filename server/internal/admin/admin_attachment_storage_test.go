@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -455,5 +456,271 @@ func TestAdminAttachmentStorage_TestProbe_And_SSRFExfiltrationGuard(t *testing.T
 	}
 	if legitS3.hits.Load() < 3 {
 		t.Fatalf("expected PUT+GET+DELETE probe hits >= 3, got %d", legitS3.hits.Load())
+	}
+}
+
+type adminRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f adminRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestAdminAttachmentStorage_R1_P02_TargetBindingAndTwoStepAttackGuard(t *testing.T) {
+	env := setupAdminAttachmentStorageTest(t)
+	legitS3 := newMiniMockS3(t)
+	attackerS3 := newMiniMockS3(t)
+
+	// Save baseline S3 configuration.
+	baseS3 := protocol.UpdateAttachmentStorageS3Request{
+		Endpoint:             legitS3.srv.URL,
+		Region:               "cn-east-1",
+		Bucket:               "legit-bucket",
+		AccessKeyID:          "AK_LEGIT",
+		SecretAccessKey:      "SK_LEGIT_SECRET_9999",
+		KeyPrefix:            "fairy",
+		PathStyle:            true,
+		AllowPrivateEndpoint: true,
+	}
+	recSave := httptest.NewRecorder()
+	env.mux.ServeHTTP(recSave, bearerReq(http.MethodPut, "/v1/admin/attachment-storage", protocol.UpdateAttachmentStorageRequest{
+		Driver: protocol.AttachmentStorageDriverS3,
+		S3:     &baseS3,
+	}, env.adminToken))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("baseline PUT S3 failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+
+	// Put a historical object in legitS3 via router to verify s3 -> local preserves read access.
+	ref, err := env.router.PutNew(context.Background(), "u1", "att_hist_1", time.Now().UTC(), []byte("hist-s3-blob"))
+	if err != nil {
+		t.Fatalf("PutNew historical blob: %v", err)
+	}
+
+	// Table-driven check across PUT(s3), PUT(local), and POST(/test) with empty secret:
+	// mutating ANY of the 5 security-sensitive fields MUST return 400.
+	mutations := []struct {
+		name   string
+		mutate func(r *protocol.UpdateAttachmentStorageS3Request)
+	}{
+		{
+			name: "change_endpoint",
+			mutate: func(r *protocol.UpdateAttachmentStorageS3Request) {
+				r.Endpoint = attackerS3.srv.URL
+			},
+		},
+		{
+			name: "change_bucket",
+			mutate: func(r *protocol.UpdateAttachmentStorageS3Request) {
+				r.Bucket = "different-bucket"
+			},
+		},
+		{
+			name: "change_access_key_id",
+			mutate: func(r *protocol.UpdateAttachmentStorageS3Request) {
+				r.AccessKeyID = "AK_OTHER"
+			},
+		},
+		{
+			name: "flip_path_style",
+			mutate: func(r *protocol.UpdateAttachmentStorageS3Request) {
+				r.PathStyle = !r.PathStyle
+			},
+		},
+		{
+			name: "flip_allow_private_endpoint",
+			mutate: func(r *protocol.UpdateAttachmentStorageS3Request) {
+				r.AllowPrivateEndpoint = !r.AllowPrivateEndpoint
+			},
+		},
+	}
+
+	for _, m := range mutations {
+		for _, mode := range []string{"put_s3", "put_local", "post_test"} {
+			t.Run(mode+"/"+m.name, func(t *testing.T) {
+				draft := baseS3
+				draft.SecretAccessKey = ""
+				m.mutate(&draft)
+
+				rec := httptest.NewRecorder()
+				switch mode {
+				case "put_s3":
+					env.mux.ServeHTTP(rec, bearerReq(http.MethodPut, "/v1/admin/attachment-storage", protocol.UpdateAttachmentStorageRequest{
+						Driver: protocol.AttachmentStorageDriverS3,
+						S3:     &draft,
+					}, env.adminToken))
+				case "put_local":
+					env.mux.ServeHTTP(rec, bearerReq(http.MethodPut, "/v1/admin/attachment-storage", protocol.UpdateAttachmentStorageRequest{
+						Driver: protocol.AttachmentStorageDriverLocal,
+						S3:     &draft,
+					}, env.adminToken))
+				case "post_test":
+					env.mux.ServeHTTP(rec, bearerReq(http.MethodPost, "/v1/admin/attachment-storage/test", protocol.TestAttachmentStorageRequest{
+						S3: &draft,
+					}, env.adminToken))
+				}
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("%s (%s) with empty secret MUST return 400, got %d (%s)", mode, m.name, rec.Code, rec.Body.String())
+				}
+			})
+		}
+	}
+	if attackerS3.hits.Load() != 0 {
+		t.Fatalf("attacker S3 received unexpected hits: %d", attackerS3.hits.Load())
+	}
+
+	// Explicit two-step attack: PUT driver=local changing endpoint to attacker + empty secret -> MUST be blocked at step 1!
+	step1Draft := baseS3
+	step1Draft.Endpoint = attackerS3.srv.URL
+	step1Draft.SecretAccessKey = ""
+	recStep1 := httptest.NewRecorder()
+	env.mux.ServeHTTP(recStep1, bearerReq(http.MethodPut, "/v1/admin/attachment-storage", protocol.UpdateAttachmentStorageRequest{
+		Driver: protocol.AttachmentStorageDriverLocal,
+		S3:     &step1Draft,
+	}, env.adminToken))
+	if recStep1.Code != http.StatusBadRequest {
+		t.Fatalf("two-step attack step 1 MUST be blocked with 400, got %d (%s)", recStep1.Code, recStep1.Body.String())
+	}
+	// Step 2: POST /test {} still only probes legitS3, zero hits to attackerS3!
+	recStep2 := httptest.NewRecorder()
+	env.mux.ServeHTTP(recStep2, bearerReq(http.MethodPost, "/v1/admin/attachment-storage/test", protocol.TestAttachmentStorageRequest{}, env.adminToken))
+	if recStep2.Code != http.StatusOK {
+		t.Fatalf("legit POST /test {} expected 200, got %d (%s)", recStep2.Code, recStep2.Body.String())
+	}
+	if attackerS3.hits.Load() != 0 {
+		t.Fatalf("two-step attack leaked hits to attacker S3: %d", attackerS3.hits.Load())
+	}
+
+	// SSRF draft via PUT driver=local even WITH non-empty secret MUST be blocked with 400!
+	recLocalSSRF := httptest.NewRecorder()
+	env.mux.ServeHTTP(recLocalSSRF, bearerReq(http.MethodPut, "/v1/admin/attachment-storage", protocol.UpdateAttachmentStorageRequest{
+		Driver: protocol.AttachmentStorageDriverLocal,
+		S3: &protocol.UpdateAttachmentStorageS3Request{
+			Endpoint:             "http://169.254.169.254",
+			Region:               "us-east-1",
+			Bucket:               "meta-bucket",
+			AccessKeyID:          "AK_META",
+			SecretAccessKey:      "SK_META",
+			PathStyle:            true,
+			AllowPrivateEndpoint: true,
+		},
+	}, env.adminToken))
+	if recLocalSSRF.Code != http.StatusBadRequest {
+		t.Fatalf("PUT local with metadata SSRF draft MUST return 400, got %d (%s)", recLocalSSRF.Code, recLocalSSRF.Body.String())
+	}
+
+	// Legal s3 -> local switch #1: S3 fields unchanged + empty secret -> 200 & historical S3 readable!
+	unchangedDraft := baseS3
+	unchangedDraft.SecretAccessKey = ""
+	recSwitchUnchanged := httptest.NewRecorder()
+	env.mux.ServeHTTP(recSwitchUnchanged, bearerReq(http.MethodPut, "/v1/admin/attachment-storage", protocol.UpdateAttachmentStorageRequest{
+		Driver: protocol.AttachmentStorageDriverLocal,
+		S3:     &unchangedDraft,
+	}, env.adminToken))
+	if recSwitchUnchanged.Code != http.StatusOK {
+		t.Fatalf("legal s3 -> local (unchanged S3) expected 200, got %d (%s)", recSwitchUnchanged.Code, recSwitchUnchanged.Body.String())
+	}
+	if env.router.ActiveDriver() == "s3" {
+		t.Fatalf("expected active driver switched away from s3, got %s", env.router.ActiveDriver())
+	}
+
+	// Legal s3 -> local switch #2: s3 == nil -> 200 & historical S3 still readable!
+	recSwitchNil := httptest.NewRecorder()
+	env.mux.ServeHTTP(recSwitchNil, bearerReq(http.MethodPut, "/v1/admin/attachment-storage", protocol.UpdateAttachmentStorageRequest{
+		Driver: protocol.AttachmentStorageDriverLocal,
+		S3:     nil,
+	}, env.adminToken))
+	if recSwitchNil.Code != http.StatusOK {
+		t.Fatalf("legal s3 -> local (s3=nil) expected 200, got %d (%s)", recSwitchNil.Code, recSwitchNil.Body.String())
+	}
+	rc, openErr := env.router.OpenForAttachment(context.Background(), store.Attachment{
+		StorageDriver: ref.Driver,
+		StorageBucket: ref.Bucket,
+		StorageKey:    ref.Key,
+	})
+	if openErr != nil {
+		t.Fatalf("historical S3 blob should remain readable after s3 -> local switch: %v", openErr)
+	}
+	data, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(data) != "hist-s3-blob" {
+		t.Fatalf("unexpected historical blob content: %q", string(data))
+	}
+}
+
+func TestAdminAttachmentStorage_R1_P26_DefaultPortEquivalenceOnEmptySecretTest(t *testing.T) {
+	env := setupAdminAttachmentStorageTest(t)
+	legitS3 := newMiniMockS3(t)
+	mockURL, err := url.Parse(legitS3.srv.URL)
+	if err != nil {
+		t.Fatalf("parse mock URL: %v", err)
+	}
+
+	// Route https://s3.cn-east-1.qiniucs.com requests transparently to local mock S3.
+	env.svc.SetAttachmentStorageS3Options(attachment.S3StorageOptions{
+		HTTPClient: &http.Client{
+			Transport: adminRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				cloned := req.Clone(req.Context())
+				cloned.URL.Scheme = mockURL.Scheme
+				cloned.URL.Host = mockURL.Host
+				cloned.Host = req.Host
+				return http.DefaultTransport.RoundTrip(cloned)
+			}),
+		},
+	})
+
+	// Save without explicit :443.
+	recSave := httptest.NewRecorder()
+	env.mux.ServeHTTP(recSave, bearerReq(http.MethodPut, "/v1/admin/attachment-storage", protocol.UpdateAttachmentStorageRequest{
+		Driver: protocol.AttachmentStorageDriverS3,
+		S3: &protocol.UpdateAttachmentStorageS3Request{
+			Endpoint:             "https://s3.cn-east-1.qiniucs.com",
+			Region:               "cn-east-1",
+			Bucket:               "qiniu-bucket",
+			AccessKeyID:          "AK_QINIU",
+			SecretAccessKey:      "SK_QINIU_SECRET_1234",
+			PathStyle:            false,
+			AllowPrivateEndpoint: false,
+		},
+	}, env.adminToken))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("PUT https endpoint failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+
+	// POST /test with explicit :443 and empty secret MUST treat endpoints as equivalent and succeed!
+	recTest := httptest.NewRecorder()
+	env.mux.ServeHTTP(recTest, bearerReq(http.MethodPost, "/v1/admin/attachment-storage/test", protocol.TestAttachmentStorageRequest{
+		S3: &protocol.UpdateAttachmentStorageS3Request{
+			Endpoint:             "https://s3.cn-east-1.qiniucs.com:443",
+			Region:               "cn-east-1",
+			Bucket:               "qiniu-bucket",
+			AccessKeyID:          "AK_QINIU",
+			SecretAccessKey:      "",
+			PathStyle:            false,
+			AllowPrivateEndpoint: false,
+		},
+	}, env.adminToken))
+	if recTest.Code != http.StatusOK {
+		t.Fatalf("POST /test with equivalent :443 endpoint + empty secret expected 200, got %d (%s)", recTest.Code, recTest.Body.String())
+	}
+	var testResp struct {
+		OK   bool                                   `json:"ok"`
+		Data protocol.TestAttachmentStorageResponse `json:"data"`
+	}
+	if err := json.Unmarshal(recTest.Body.Bytes(), &testResp); err != nil {
+		t.Fatalf("unmarshal test response: %v", err)
+	}
+	if !testResp.Data.OK || testResp.Data.Stage != "complete" {
+		t.Fatalf("expected complete probe for :443 equivalent endpoint, got %+v", testResp.Data)
+	}
+
+	// Also assert canonicalS3EndpointForCompare strips default ports while preserving IPv6 brackets.
+	if got, want := canonicalS3EndpointForCompare("https://[fd12::10]:443"), "https://[fd12::10]"; got != want {
+		t.Fatalf("canonicalS3EndpointForCompare IPv6 :443 = %q, want %q", got, want)
+	}
+	if got, want := canonicalS3EndpointForCompare("http://[fd12::10]:80"), "http://[fd12::10]"; got != want {
+		t.Fatalf("canonicalS3EndpointForCompare IPv6 :80 = %q, want %q", got, want)
+	}
+	if got, want := canonicalS3EndpointForCompare("http://[fd12::10]:9000"), "http://[fd12::10]:9000"; got != want {
+		t.Fatalf("canonicalS3EndpointForCompare IPv6 :9000 = %q, want %q", got, want)
 	}
 }

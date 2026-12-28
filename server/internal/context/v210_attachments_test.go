@@ -4,6 +4,10 @@ import (
 	"bytes"
 	stdctx "context"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"strings"
 	"testing"
@@ -497,5 +501,252 @@ func TestAssembler_V210_PDFOffload_TrackBPrompt_QuoteReanchor_AndMultiSliceHook(
 	}
 	if imgSliceCount != MaxMessageImageSlices {
 		t.Fatalf("expected per-message slice cap %d (8+8 clamped to 12), got %d", MaxMessageImageSlices, imgSliceCount)
+	}
+}
+
+func TestV210_R1_P13_TrackAPDFReplayStorageFailureEmitsHandleAndActivatesTools(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	memSvc := memory.NewService(st, nil, nil)
+	attStore := &stubAttachmentStorage{blobs: map[string][]byte{
+		"pdf/track-a-only.pdf": []byte("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"),
+	}}
+	asm := NewAssembler(st, memSvc, nil)
+	asm.SetAttachmentStorage(attStore)
+
+	bot := store.Bot{ID: "bot-p13", UserID: "user-1", Name: "Fairy"}
+	model := store.Model{
+		ID:              "claude-sonnet",
+		Provider:        protocol.ProviderAnthropic,
+		SupportsVision:  true,
+		SupportsTools:   true,
+		ContextWindow:   200000,
+		MaxOutputTokens: 8192,
+	}
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	// Turn 1: User sends ONLY a Track A small PDF -> AttachmentBlock frozen as "" (empty).
+	pages := 3
+	msg1ID := "msg-p13-u1"
+	_, err := st.CreateAttachment(ctx, store.Attachment{
+		ID:            "att_p13_pdf",
+		UserID:        "user-1",
+		BotID:         bot.ID,
+		MessageID:     &msg1ID,
+		Kind:          protocol.AttachmentKindDocument,
+		Filename:      "small.pdf",
+		MIMEType:      protocol.AttachmentMIMEPDF,
+		SizeBytes:     2048,
+		SHA256:        "sha-p13",
+		StorageKey:    "pdf/track-a-only.pdf",
+		PageCount:     &pages,
+		Status:        protocol.AttachmentStatusAttached,
+	})
+	if err != nil {
+		t.Fatalf("CreateAttachment: %v", err)
+	}
+	u1, err := st.CreateMessage(ctx, store.Message{
+		ID:      msg1ID,
+		UserID:  "user-1",
+		BotID:   bot.ID,
+		Seq:     1,
+		Role:    protocol.MessageRoleUser,
+		Content: "Summarize small.pdf",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage u1: %v", err)
+	}
+	out1, err := asm.Assemble(ctx, AssembleInput{
+		UserID:      "user-1",
+		Bot:         bot,
+		Model:       model,
+		UserMessage: u1,
+		Timezone:    "UTC",
+		Now:         now,
+	})
+	if err != nil {
+		t.Fatalf("Assemble turn 1: %v", err)
+	}
+	if out1.NeedsAttachmentTools {
+		t.Fatalf("turn 1 Track A PDF should not require attachment tools")
+	}
+	tcMap, err := st.ListMessageTurnContextsByIDs(ctx, "user-1", []string{msg1ID})
+	if err != nil {
+		t.Fatalf("ListMessageTurnContextsByIDs: %v", err)
+	}
+	if tcMap[msg1ID].AttachmentBlock != "" {
+		t.Fatalf("expected empty frozen AttachmentBlock on turn 1 Track-A-only PDF, got %q", tcMap[msg1ID].AttachmentBlock)
+	}
+
+	segID := out1.SegmentID
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID:             "msg-p13-a1",
+		UserID:         "user-1",
+		BotID:          bot.ID,
+		TopicSegmentID: &segID,
+		Seq:            2,
+		Role:           protocol.MessageRoleAssistant,
+		Content:        "Here is the summary.",
+		Status:         protocol.MessageStatusCompleted,
+	})
+
+	// Turn 2: Simulate storage read failure on the historical Track A PDF.
+	delete(attStore.blobs, "pdf/track-a-only.pdf")
+	u2, err := st.CreateMessage(ctx, store.Message{
+		ID:             "msg-p13-u2",
+		UserID:         "user-1",
+		BotID:          bot.ID,
+		TopicSegmentID: &segID,
+		Seq:            3,
+		Role:           protocol.MessageRoleUser,
+		Content:        "Check page 2 again",
+		Status:         protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage u2: %v", err)
+	}
+	out2, err := asm.Assemble(ctx, AssembleInput{
+		UserID:      "user-1",
+		Bot:         bot,
+		Model:       model,
+		UserMessage: u2,
+		Timezone:    "UTC",
+		Now:         now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Assemble turn 2: %v", err)
+	}
+	if !out2.NeedsAttachmentTools {
+		t.Fatalf("P1-3: expected NeedsAttachmentTools=true when replayed Track A PDF storage open fails")
+	}
+	foundHandle := false
+	for _, m := range out2.Messages {
+		if m.Role == llm.RoleUser && strings.Contains(m.CombinedText(), `<attached_file id="att_p13_pdf"`) {
+			foundHandle = true
+			break
+		}
+	}
+	if !foundHandle {
+		t.Fatalf("P1-3: expected <attached_file id=\"att_p13_pdf\" ... /> handle emitted on turn 2 replay after storage failure")
+	}
+}
+
+func TestV210_R1_P23_MultiTallImagesPreserveSecondImageBottom(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	memSvc := memory.NewService(st, nil, nil)
+
+	makeBandedTallPNG := func(w, h int) []byte {
+		img := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			c := color.NRGBA{R: 0, G: 255, B: 0, A: 255}
+			if y < 200 {
+				c = color.NRGBA{R: 255, G: 0, B: 0, A: 255}
+			} else if y >= h-200 {
+				c = color.NRGBA{R: 0, G: 0, B: 255, A: 255}
+			}
+			for x := 0; x < w; x++ {
+				img.SetNRGBA(x, y, c)
+			}
+		}
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatalf("png.Encode: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	// Dimensions stay within MaxImageDimension (8192px):
+	// img1 (400x8000) -> 6 slices, img2 (400x5000) -> 4 slices, leaving remainingSlices = 2
+	// for img3 (400x8000, which naturally slices into 6). With P2-3, img3 proportionally scales
+	// to 2 slices covering 100% top-to-bottom so its blue bottom band is preserved.
+	tall1 := makeBandedTallPNG(400, 8000)
+	tall2 := makeBandedTallPNG(400, 5000)
+	tall3 := makeBandedTallPNG(400, 8000)
+
+	attStore := &stubAttachmentStorage{blobs: map[string][]byte{
+		"tall/1.png": tall1,
+		"tall/2.png": tall2,
+		"tall/3.png": tall3,
+	}}
+	// Do NOT set prepareImagesFn so production PrepareImagesForLLMWithMaxSlices runs!
+	asm := NewAssembler(st, memSvc, nil)
+	asm.SetAttachmentStorage(attStore)
+	bot := store.Bot{ID: "bot-p23", UserID: "user-1", Name: "Fairy"}
+	model := store.Model{
+		ID:              "gpt-4o",
+		Provider:        protocol.ProviderAnthropic,
+		SupportsVision:  true,
+		SupportsTools:   true,
+		ContextWindow:   128000,
+		MaxOutputTokens: 4096,
+	}
+	msgID := "msg-p23-tall3"
+	rawSizes := []int64{int64(len(tall1)), int64(len(tall2)), int64(len(tall3))}
+	for i := 1; i <= 3; i++ {
+		_, err := st.CreateAttachment(ctx, store.Attachment{
+			ID:                 fmt.Sprintf("att_p23_%d", i),
+			UserID:             "user-1",
+			BotID:              bot.ID,
+			MessageID:          &msgID,
+			Kind:               protocol.AttachmentKindImage,
+			Filename:           fmt.Sprintf("tall_%d.png", i),
+			MIMEType:           "image/png",
+			SizeBytes:          rawSizes[i-1],
+			SHA256:             fmt.Sprintf("sha-p23-%d", i),
+			StorageKey:         fmt.Sprintf("tall/%d.png", i),
+			SummaryPlaceholder: fmt.Sprintf("[曾发送图片：tall_%d.png]", i),
+			Status:             protocol.AttachmentStatusAttached,
+		})
+		if err != nil {
+			t.Fatalf("CreateAttachment %d: %v", i, err)
+		}
+	}
+	uMsg, err := st.CreateMessage(ctx, store.Message{
+		ID:      msgID,
+		UserID:  "user-1",
+		BotID:   bot.ID,
+		Seq:     1,
+		Role:    protocol.MessageRoleUser,
+		Content: "Inspect all tall screenshots",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	out, err := asm.Assemble(ctx, AssembleInput{
+		UserID:                "user-1",
+		Bot:                   bot,
+		Model:                 model,
+		UserMessage:           uMsg,
+		ImageOffloadThreshold: 100,
+		Timezone:              "UTC",
+		Now:                   time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+
+	var imgParts []llm.ContentPart
+	for _, p := range out.Messages[len(out.Messages)-1].Parts {
+		if p.Type == llm.ContentPartImage && len(p.Data) > 0 {
+			imgParts = append(imgParts, p)
+		}
+	}
+	if len(imgParts) != MaxMessageImageSlices {
+		t.Fatalf("expected exactly %d total slices (6 + 4 + 2), got %d", MaxMessageImageSlices, len(imgParts))
+	}
+
+	// Decode the very last slice (slice 2 of image 3) and confirm the bottom blue band is preserved!
+	lastPart := imgParts[len(imgParts)-1]
+	decoded, err := jpeg.Decode(bytes.NewReader(lastPart.Data))
+	if err != nil {
+		t.Fatalf("jpeg.Decode last slice: %v", err)
+	}
+	r, g, b, _ := decoded.At(decoded.Bounds().Dx()/2, decoded.Bounds().Dy()-4).RGBA()
+	r8, g8, b8 := uint8(r>>8), uint8(g>>8), uint8(b>>8)
+	if b8 < 200 || r8 > 50 || g8 > 50 {
+		t.Fatalf("P2-3: final tall image bottom blue band was lost (tail dropped)! got RGB(%d,%d,%d)", r8, g8, b8)
 	}
 }

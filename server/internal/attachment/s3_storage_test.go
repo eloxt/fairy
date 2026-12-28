@@ -656,3 +656,116 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
+
+func TestS3Storage_R1_P24_IPv6BracketsAndRejectIPVirtualHost(t *testing.T) {
+	cases := []struct {
+		endpoint string
+		wantHost string
+	}{
+		{"https://[fd12::10]", "[fd12::10]"},
+		{"https://[fd12::10]:443", "[fd12::10]"},
+		{"http://[fd12::10]:9000", "[fd12::10]:9000"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			st, err := NewS3Storage(config.EffectiveAttachmentStorageS3Config{
+				Endpoint:             tc.endpoint,
+				Region:               "us-east-1",
+				Bucket:               "ipv6-bucket",
+				AccessKeyID:          "AK_V6",
+				SecretAccessKey:      "SK_V6_SECRET",
+				KeyPrefix:            "fairy",
+				PathStyle:            true,
+				AllowPrivateEndpoint: true,
+			})
+			if err != nil {
+				t.Fatalf("NewS3Storage(%q) with PathStyle=true failed: %v", tc.endpoint, err)
+			}
+			req, err := st.newSignedRequest(context.Background(), http.MethodPut, "fairy/u/u1/2026/12/aa/a.bin", []byte("hi"))
+			if err != nil {
+				t.Fatalf("newSignedRequest(%q) failed: %v", tc.endpoint, err)
+			}
+			if req.Host != tc.wantHost || req.URL.Host != tc.wantHost {
+				t.Fatalf("endpoint %q: got req.Host=%q req.URL.Host=%q, want %q", tc.endpoint, req.Host, req.URL.Host, tc.wantHost)
+			}
+		})
+	}
+
+	// IPv4 & IPv6 literals MUST be rejected when PathStyle=false (Virtual-Host).
+	for _, ep := range []string{"https://[fd12::10]", "https://[fd12::10]:443", "http://[fd12::10]:9000", "http://127.0.0.1:9000"} {
+		if _, err := NewS3Storage(config.EffectiveAttachmentStorageS3Config{
+			Endpoint:             ep,
+			Region:               "us-east-1",
+			Bucket:               "ipv6-bucket",
+			AccessKeyID:          "AK_V6",
+			SecretAccessKey:      "SK_V6_SECRET",
+			PathStyle:            false,
+			AllowPrivateEndpoint: true,
+		}); err == nil {
+			t.Fatalf("expected IP endpoint %q with PathStyle=false to be rejected", ep)
+		}
+	}
+}
+
+type boundedCheckReader struct {
+	remaining int64
+	readTotal int64
+}
+
+func (r *boundedCheckReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := int64(len(p))
+	if n > r.remaining {
+		n = r.remaining
+	}
+	for i := int64(0); i < n; i++ {
+		p[i] = 'A'
+	}
+	r.remaining -= n
+	r.readTotal += n
+	return int(n), nil
+}
+
+func TestS3Storage_R1_P25_PutBoundedReaderRejectsOversized(t *testing.T) {
+	mock := newMockS3Server(t, "AK_LIM", "SK_LIM_SECRET", "us-east-1", "lim-bucket", true)
+	st, err := NewS3Storage(config.EffectiveAttachmentStorageS3Config{
+		Endpoint:             mock.URL(),
+		Region:               "us-east-1",
+		Bucket:               "lim-bucket",
+		AccessKeyID:          "AK_LIM",
+		SecretAccessKey:      "SK_LIM_SECRET",
+		PathStyle:            true,
+		AllowPrivateEndpoint: true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Storage: %v", err)
+	}
+
+	// Case 1: size >= 0 with oversized reader -> stops at size+1 bytes and errors with 0 HTTP requests.
+	rd1 := &boundedCheckReader{remaining: 1024 * 1024}
+	err = st.Put(context.Background(), "u/u1/2026/12/aa/over1.bin", rd1, 16)
+	if err == nil {
+		t.Fatalf("expected error for oversized reader when size=16")
+	}
+	if rd1.readTotal > 17 {
+		t.Fatalf("P2-5: reader was not bounded to size+1 (17); read %d bytes", rd1.readTotal)
+	}
+
+	// Case 2: size < 0 with payload > MaxDocumentAttachmentBytes -> stops at MaxDocumentAttachmentBytes+1 and errors.
+	overLimit := int64(protocol.MaxDocumentAttachmentBytes) + 4096
+	rd2 := &boundedCheckReader{remaining: overLimit + 1024*1024}
+	err = st.Put(context.Background(), "u/u1/2026/12/aa/over2.bin", rd2, -1)
+	if err == nil {
+		t.Fatalf("expected error for oversized unknown-size reader")
+	}
+	if rd2.readTotal > int64(protocol.MaxDocumentAttachmentBytes)+1 {
+		t.Fatalf("P2-5: unknown-size reader was not bounded to MaxDocumentAttachmentBytes+1; read %d bytes", rd2.readTotal)
+	}
+
+	if reqs := mock.requestCount.Load(); reqs != 0 {
+		t.Fatalf("expected 0 outbound S3 requests for rejected oversized Put payloads, got %d", reqs)
+	}
+}

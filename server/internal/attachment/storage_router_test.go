@@ -244,3 +244,52 @@ func TestLazyLocalFSStorage_ReadOnlyContainerWithS3ZeroLocalWrites(t *testing.T)
 		t.Fatalf("expected zero local filesystem writes, found %d entries", len(entries))
 	}
 }
+
+func TestStorageRouter_R1_P11_FailClosedEmptyS3Bucket(t *testing.T) {
+	mock := newMockS3Server(t, "AK_GUARD", "SK_GUARD_SECRET", "cn-east-1", "bucket-active", true)
+	s3Store, err := NewS3Storage(config.EffectiveAttachmentStorageS3Config{
+		Endpoint:             mock.URL(),
+		Region:               "cn-east-1",
+		Bucket:               "bucket-active",
+		AccessKeyID:          "AK_GUARD",
+		SecretAccessKey:      "SK_GUARD_SECRET",
+		KeyPrefix:            "fairy",
+		PathStyle:            true,
+		AllowPrivateEndpoint: true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Storage: %v", err)
+	}
+	router := NewStorageRouter(NewMemoryAttachmentStorage(), s3Store, "s3")
+	ctx := context.Background()
+
+	for _, emptyBucket := range []string{"", "   "} {
+		if _, err := router.OpenForAttachment(ctx, store.Attachment{
+			StorageDriver: "s3",
+			StorageBucket: emptyBucket,
+			StorageKey:    "fairy/u/u1/2026/12/aa/att1.bin",
+		}); !errors.Is(err, ErrStorageBucketMismatch) {
+			t.Fatalf("OpenForAttachment(bucket=%q): expected ErrStorageBucketMismatch, got %v", emptyBucket, err)
+		}
+
+		if err := router.DeleteForGC(ctx, store.AttachmentBlobGC{
+			StorageDriver: "s3",
+			StorageBucket: emptyBucket,
+			StorageKey:    "fairy/u/u1/2026/12/aa/att1.bin",
+		}); !errors.Is(err, ErrStorageBucketMismatch) {
+			t.Fatalf("DeleteForGC(bucket=%q): expected ErrStorageBucketMismatch, got %v", emptyBucket, err)
+		}
+
+		if _, err := router.PutScannedPage(ctx, StorageObjectRef{
+			Driver: "s3",
+			Bucket: emptyBucket,
+			Key:    "fairy/u/u1/2026/12/aa/att1.bin",
+		}, "u1", "att1", 1, time.Now().UTC(), []byte("fake-jpeg")); !errors.Is(err, ErrStorageBucketMismatch) {
+			t.Fatalf("PutScannedPage(bucket=%q): expected ErrStorageBucketMismatch, got %v", emptyBucket, err)
+		}
+	}
+
+	if reqs := mock.requestCount.Load(); reqs != 0 {
+		t.Fatalf("P1-1 fail-closed violation: expected ZERO outbound S3 HTTP requests, got %d", reqs)
+	}
+}

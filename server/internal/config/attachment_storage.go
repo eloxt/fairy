@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -262,11 +263,12 @@ func ResolveEffectiveAttachmentStorageConfig(
 // ValidateAndNormalizeS3Config validates and normalizes S3 endpoint, region, bucket, and key prefix.
 // Public endpoints strictly require https:// regardless of allowPrivate; http:// is permitted only
 // when allowPrivate is true AND the host is a private/loopback/internal target (never cloud metadata).
+// IPv4/IPv6 literal endpoints require pathStyle=true (Virtual-Host style is invalid on IP literals).
 func ValidateAndNormalizeS3Config(
 	endpoint, region, bucket, keyPrefix string,
-	allowPrivate bool,
+	pathStyle, allowPrivate bool,
 ) (normEndpoint, normRegion, normBucket, normPrefix string, err error) {
-	normEndpoint, err = validateAndNormalizeS3Endpoint(endpoint, allowPrivate)
+	normEndpoint, err = validateAndNormalizeS3Endpoint(endpoint, pathStyle, allowPrivate)
 	if err != nil {
 		return "", "", "", "", err
 	}
@@ -285,7 +287,7 @@ func ValidateAndNormalizeS3Config(
 	return normEndpoint, normRegion, normBucket, normPrefix, nil
 }
 
-func validateAndNormalizeS3Endpoint(raw string, allowPrivate bool) (string, error) {
+func validateAndNormalizeS3Endpoint(raw string, pathStyle, allowPrivate bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", errors.New("对象存储端点地址不能为空")
@@ -315,12 +317,38 @@ func validateAndNormalizeS3Endpoint(raw string, allowPrivate bool) (string, erro
 	if isForbiddenCloudMetadataOrZeroHost(hostname) {
 		return "", errors.New("对象存储端点地址禁止指向云元数据或未指定地址")
 	}
+	if !pathStyle && isS3IPLiteral(hostname) {
+		return "", errors.New("对象存储端点使用 IP 地址时不支持虚拟主机风格，请开启路径风格（Path-Style）")
+	}
 	if scheme == "http" {
 		if !allowPrivate || !isPrivateOrInternalS3Host(hostname) {
 			return "", errors.New("公网对象存储端点必须使用 https://；仅自建内网端点在开启「允许访问本地或内网端点」后可使用 http://")
 		}
 	}
-	return scheme + "://" + strings.ToLower(host), nil
+	port := strings.TrimSpace(u.Port())
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	normHost := formatCanonicalS3Host(hostname, port)
+	return scheme + "://" + normHost, nil
+}
+
+func isS3IPLiteral(hostname string) bool {
+	if net.ParseIP(hostname) != nil {
+		return true
+	}
+	_, err := netip.ParseAddr(hostname)
+	return err == nil
+}
+
+func formatCanonicalS3Host(hostname, port string) string {
+	if port != "" {
+		return net.JoinHostPort(hostname, port)
+	}
+	if strings.Contains(hostname, ":") {
+		return "[" + hostname + "]"
+	}
+	return hostname
 }
 
 var alwaysBlockedS3Prefixes = []netip.Prefix{

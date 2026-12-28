@@ -20,6 +20,7 @@ import (
 
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
 const (
@@ -191,7 +192,7 @@ func NewS3Storage(cfg config.EffectiveAttachmentStorageS3Config, opts ...S3Stora
 	}
 
 	normEndpoint, normRegion, normBucket, normPrefix, err := config.ValidateAndNormalizeS3Config(
-		cfg.Endpoint, cfg.Region, cfg.Bucket, cfg.KeyPrefix, cfg.AllowPrivateEndpoint,
+		cfg.Endpoint, cfg.Region, cfg.Bucket, cfg.KeyPrefix, cfg.PathStyle, cfg.AllowPrivateEndpoint,
 	)
 	if err != nil {
 		return nil, err
@@ -311,13 +312,16 @@ func (s *S3Storage) buildObjectTarget(key string) (reqURL *url.URL, canonicalURI
 		targetHostName = s.bucket + "." + hostname
 	}
 
-	hostWithPort := targetHostName
-	if port != "" {
-		hostWithPort = net.JoinHostPort(targetHostName, port)
+	effectivePort := port
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		effectivePort = ""
 	}
 
-	canonicalHost = hostWithPort
-	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+	if effectivePort != "" {
+		canonicalHost = net.JoinHostPort(targetHostName, effectivePort)
+	} else if strings.Contains(targetHostName, ":") {
+		canonicalHost = "[" + targetHostName + "]"
+	} else {
 		canonicalHost = targetHostName
 	}
 
@@ -458,13 +462,26 @@ func (s *S3Storage) Put(ctx context.Context, key string, r io.Reader, size int64
 	var payload []byte
 	var err error
 	if r != nil {
-		payload, err = io.ReadAll(r)
-		if err != nil {
-			return fmt.Errorf("read attachment payload: %w", err)
+		if size >= 0 {
+			payload, err = io.ReadAll(io.LimitReader(r, size+1))
+			if err != nil {
+				return fmt.Errorf("read attachment payload: %w", err)
+			}
+			if int64(len(payload)) != size {
+				return fmt.Errorf("attachment write size mismatch: read %d, expected %d", len(payload), size)
+			}
+		} else {
+			maxBytes := int64(protocol.MaxDocumentAttachmentBytes)
+			payload, err = io.ReadAll(io.LimitReader(r, maxBytes+1))
+			if err != nil {
+				return fmt.Errorf("read attachment payload: %w", err)
+			}
+			if int64(len(payload)) > maxBytes {
+				return fmt.Errorf("attachment payload exceeds maximum size of %d bytes", maxBytes)
+			}
 		}
-	}
-	if size >= 0 && int64(len(payload)) != size {
-		return fmt.Errorf("attachment write size mismatch: wrote %d, expected %d", len(payload), size)
+	} else if size > 0 {
+		return fmt.Errorf("attachment write size mismatch: wrote 0, expected %d", size)
 	}
 
 	req, err := s.newSignedRequest(ctx, http.MethodPut, key, payload)

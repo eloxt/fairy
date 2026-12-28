@@ -44,5 +44,39 @@ BEGIN
     END IF;
 END $$;
 
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE c.conname = 'chk_attachments_s3_bucket_nonempty'
+          AND t.relname = 'attachments'
+          AND n.nspname = current_schema()
+    ) THEN
+        ALTER TABLE attachments
+            ADD CONSTRAINT chk_attachments_s3_bucket_nonempty
+            CHECK (storage_driver <> 's3' OR storage_bucket <> '');
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE c.conname = 'chk_attachment_blob_gc_s3_bucket_nonempty'
+          AND t.relname = 'attachment_blob_gc'
+          AND n.nspname = current_schema()
+    ) THEN
+        ALTER TABLE attachment_blob_gc
+            ADD CONSTRAINT chk_attachment_blob_gc_s3_bucket_nonempty
+            CHECK (storage_driver <> 's3' OR storage_bucket <> '');
+    END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_attachment_blob_gc_driver_due
     ON attachment_blob_gc (storage_driver, delete_after);

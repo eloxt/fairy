@@ -954,3 +954,203 @@ func TestAttachmentToolProvider_AgentCatalogAndExecuteIntegration(t *testing.T) 
 		t.Fatalf("unexpected inspection: %+v", insp)
 	}
 }
+
+func TestAttachmentTools_R1_P12_ExecuteSkip3070AndExtremeOverviewClamping(t *testing.T) {
+	st, blobs, prov, _ := newTestAttachmentEnv(t)
+	execCtx := agent.ExecutionContext{
+		UserID: "u1",
+		BotID:  "b1",
+		Model:  store.Model{SupportsVision: true},
+	}
+
+	// 1. Direct Execute asserts Skip3070Truncate == true on both attachment_read and attachment_search.
+	txtAtt := registerTestDoc(st, blobs, "att_skip3070", "u1", "b1", "notes.txt", "text/plain", []byte("alpha\nbeta\ngamma\n"))
+	for _, tc := range []llm.ToolCall{
+		{ID: "c1", Name: agent.ToolNameAttachmentRead, Arguments: json.RawMessage(fmt.Sprintf(`{"attachment_id":%q}`, txtAtt.ID))},
+		{ID: "c2", Name: agent.ToolNameAttachmentSearch, Arguments: json.RawMessage(fmt.Sprintf(`{"attachment_id":%q,"query":"beta"}`, txtAtt.ID))},
+	} {
+		execRes, err := prov.Execute(context.Background(), execCtx, tc)
+		if err != nil || execRes.IsError {
+			t.Fatalf("Execute(%s) failed: err=%v res=%+v", tc.Name, err, execRes)
+		}
+		if !execRes.Skip3070Truncate {
+			t.Fatalf("Execute(%s) MUST propagate Skip3070Truncate=true", tc.Name)
+		}
+	}
+
+	// 2. 64 long-named XLSX sheets + large body through real Execute + agent.TruncateToolOutputPreservingFooter.
+	xlsxFiles := map[string][]byte{
+		"[Content_Types].xml": []byte(`<Types/>`),
+	}
+	var wbSheets strings.Builder
+	var wbRels strings.Builder
+	wbSheets.WriteString(`<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>`)
+	wbRels.WriteString(`<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`)
+	for i := 1; i <= 64; i++ {
+		sheetName := fmt.Sprintf("Sheet_%02d_%s", i, strings.Repeat("超长工作表名称", 15))
+		fmt.Fprintf(&wbSheets, `<sheet name="%s" sheetId="%d" r:id="rId%d"/>`, sheetName, i, i)
+		fmt.Fprintf(&wbRels, `<Relationship Id="rId%d" Target="worksheets/sheet%d.xml"/>`, i, i)
+		var shXML strings.Builder
+		shXML.WriteString(`<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>`)
+		rowsToWrite := 2
+		if i == 1 {
+			rowsToWrite = 250
+		}
+		for r := 1; r <= rowsToWrite; r++ {
+			fmt.Fprintf(&shXML, `<row r="%d"><c r="A%d" t="inlineStr"><is><t>Row-%d-%s</t></is></c><c r="B%d" t="inlineStr"><is><t>Val-%d</t></is></c></row>`,
+				r, r, r, strings.Repeat("数据内容字段", 25), r, r)
+		}
+		shXML.WriteString(`</sheetData></worksheet>`)
+		xlsxFiles[fmt.Sprintf("xl/worksheets/sheet%d.xml", i)] = []byte(shXML.String())
+	}
+	wbSheets.WriteString(`</sheets></workbook>`)
+	wbRels.WriteString(`</Relationships>`)
+	xlsxFiles["xl/workbook.xml"] = []byte(wbSheets.String())
+	xlsxFiles["xl/_rels/workbook.xml.rels"] = []byte(wbRels.String())
+	xlsxRaw := buildZipArchive(t, xlsxFiles)
+	xlsxAtt := registerTestDoc(st, blobs, "att_64sheets", "u1", "b1", "wide64.xlsx", protocol.AttachmentMIMEXLSX, xlsxRaw)
+
+	xlsxArgs, _ := json.Marshal(AttachmentReadArgs{AttachmentID: xlsxAtt.ID, Limit: 300})
+	xlsxRes, err := prov.Execute(context.Background(), execCtx, llm.ToolCall{
+		ID:        "c_xlsx64",
+		Name:      agent.ToolNameAttachmentRead,
+		Arguments: xlsxArgs,
+	})
+	if err != nil || xlsxRes.IsError {
+		t.Fatalf("Execute 64-sheet XLSX failed: err=%v res=%+v", err, xlsxRes)
+	}
+	if !xlsxRes.Skip3070Truncate {
+		t.Fatalf("expected Skip3070Truncate=true for XLSX Execute")
+	}
+	if rCount := utf8.RuneCountInString(xlsxRes.Content); rCount > MaxAttachmentToolOutputRunes {
+		t.Fatalf("64-sheet XLSX output runes %d > MaxAttachmentToolOutputRunes %d", rCount, MaxAttachmentToolOutputRunes)
+	}
+	if !strings.Contains(xlsxRes.Content, "…其余 ") {
+		t.Fatalf("expected bounded XLSX sheet overview with ellipsis notice, got head:\n%s", docTruncateRunes(xlsxRes.Content, 800))
+	}
+	footerIdx := strings.LastIndex(xlsxRes.Content, "\n---\n")
+	if footerIdx < 0 || !strings.Contains(xlsxRes.Content[footerIdx:], "attachment_read(") {
+		t.Fatalf("64-sheet XLSX missing intact continuation footer, tail:\n%s", xlsxRes.Content[max(0, len(xlsxRes.Content)-300):])
+	}
+	// Passing through agent's footer-preserving truncator MUST leave the footer 100% intact.
+	afterAgent := agent.TruncateToolOutputPreservingFooter(xlsxRes.Content, agent.DefaultMaxToolOutputRunes, xlsxRes.Skip3070Truncate)
+	if afterAgent != xlsxRes.Content {
+		t.Fatalf("expected clamped XLSX output to pass agent.TruncateToolOutputPreservingFooter untouched")
+	}
+
+	// 3. 40 long DOCX headings + large body through real Execute + agent.TruncateToolOutputPreservingFooter.
+	var docxBody strings.Builder
+	docxBody.WriteString(`<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`)
+	for i := 1; i <= 45; i++ {
+		title := fmt.Sprintf("第%02d章_%s", i, strings.Repeat("长标题内容", 15))
+		fmt.Fprintf(&docxBody, `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>%s</w:t></w:r></w:p>`, title)
+		for j := 1; j <= 8; j++ {
+			fmt.Fprintf(&docxBody, `<w:p><w:r><w:t>正文段落 %d-%d %s</w:t></w:r></w:p>`, i, j, strings.Repeat("详细说明文本", 20))
+		}
+	}
+	docxBody.WriteString(`</w:body></w:document>`)
+	docxRaw := buildZipArchive(t, map[string][]byte{
+		"[Content_Types].xml": []byte(`<Types/>`),
+		"word/document.xml":   []byte(docxBody.String()),
+	})
+	docxAtt := registerTestDoc(st, blobs, "att_40headings", "u1", "b1", "spec40.docx", protocol.AttachmentMIMEDOCX, docxRaw)
+
+	docxArgs, _ := json.Marshal(AttachmentReadArgs{AttachmentID: docxAtt.ID, Limit: 500})
+	docxRes, err := prov.Execute(context.Background(), execCtx, llm.ToolCall{
+		ID:        "c_docx40",
+		Name:      agent.ToolNameAttachmentRead,
+		Arguments: docxArgs,
+	})
+	if err != nil || docxRes.IsError {
+		t.Fatalf("Execute 40-heading DOCX failed: err=%v res=%+v", err, docxRes)
+	}
+	if !docxRes.Skip3070Truncate {
+		t.Fatalf("expected Skip3070Truncate=true for DOCX Execute")
+	}
+	if rCount := utf8.RuneCountInString(docxRes.Content); rCount > MaxAttachmentToolOutputRunes {
+		t.Fatalf("40-heading DOCX output runes %d > MaxAttachmentToolOutputRunes %d", rCount, MaxAttachmentToolOutputRunes)
+	}
+	if !strings.Contains(docxRes.Content, "…其余 ") {
+		t.Fatalf("expected bounded DOCX TOC with ellipsis notice, got head:\n%s", docTruncateRunes(docxRes.Content, 800))
+	}
+	docxFooterIdx := strings.LastIndex(docxRes.Content, "\n---\n")
+	if docxFooterIdx < 0 || !strings.Contains(docxRes.Content[docxFooterIdx:], "attachment_read(") {
+		t.Fatalf("40-heading DOCX missing intact continuation footer, tail:\n%s", docxRes.Content[max(0, len(docxRes.Content)-300):])
+	}
+	if afterAgentDOCX := agent.TruncateToolOutputPreservingFooter(docxRes.Content, agent.DefaultMaxToolOutputRunes, docxRes.Skip3070Truncate); afterAgentDOCX != docxRes.Content {
+		t.Fatalf("expected clamped DOCX output to pass agent.TruncateToolOutputPreservingFooter untouched")
+	}
+}
+
+func TestAttachmentTools_R1_P21_UnencryptedPDFWithLiteralEncryptInBody(t *testing.T) {
+	st, blobs, prov, _ := newTestAttachmentEnv(t)
+	pdfBytes := buildMultiPageTextPDF([]string{
+		"Security spec explains how PDF /Encrypt dictionary and /Encrypted flags work in trailers.",
+	})
+	att := registerTestDoc(st, blobs, "att_pdf_literal_encrypt", "u1", "b1", "pdf_spec.pdf", protocol.AttachmentMIMEPDF, pdfBytes)
+	ctx := WithAttachmentToolContext(context.Background(), AttachmentToolContext{UserID: "u1", BotID: "b1"})
+
+	res := prov.Read(ctx, AttachmentReadArgs{AttachmentID: att.ID})
+	if res.IsError {
+		t.Fatalf("unencrypted PDF with literal /Encrypt in body should succeed, got error: %s", res.Content)
+	}
+	if strings.Contains(res.Content, "状态：已加密") {
+		t.Fatalf("false positive encryption detection for literal /Encrypt in text stream:\n%s", res.Content)
+	}
+	if !strings.Contains(res.Content, "/Encrypt") || !strings.Contains(res.Content, "/Encrypted") {
+		t.Fatalf("expected extracted body containing /Encrypt and /Encrypted, got:\n%s", res.Content)
+	}
+}
+
+func TestAttachmentTools_R1_P22_RejectSameTenantImageAndHideCrossTenantImage(t *testing.T) {
+	st, blobs, prov, _ := newTestAttachmentEnv(t)
+	pngBytes := makeTestPNG(t, 64, 64)
+	sum := sha256.Sum256(pngBytes)
+	msgID := "msg_img_p22"
+	key := "2026/12/aa/att_img_p22.bin"
+	st.put(store.Attachment{
+		ID:            "att_img_p22",
+		UserID:        "user_a",
+		BotID:         "bot_1",
+		MessageID:     &msgID,
+		Kind:          protocol.AttachmentKindImage,
+		Filename:      "photo.png",
+		MIMEType:      "image/png",
+		SizeBytes:     int64(len(pngBytes)),
+		SHA256:        hex.EncodeToString(sum[:]),
+		StorageDriver: "memory",
+		StorageKey:    key,
+		Status:        protocol.AttachmentStatusAttached,
+	})
+	blobs[key] = pngBytes
+
+	// 1. Same tenant + same bot -> friendly error rejecting image kind (NOT GB18030 decoded PNG garbage).
+	ctxOwner := WithAttachmentToolContext(context.Background(), AttachmentToolContext{UserID: "user_a", BotID: "bot_1"})
+	rOwner := prov.Read(ctxOwner, AttachmentReadArgs{AttachmentID: "att_img_p22"})
+	if !rOwner.IsError || !strings.Contains(rOwner.Content, "图片") {
+		t.Fatalf("same-tenant image read expected friendly image error, got err=%v content=%q", rOwner.IsError, rOwner.Content)
+	}
+	if strings.Contains(rOwner.Content, "PNG") || strings.Contains(rOwner.Content, "gb18030") {
+		t.Fatalf("same-tenant image read leaked decoded binary or encoding: %q", rOwner.Content)
+	}
+	sOwner := prov.Search(ctxOwner, AttachmentSearchArgs{AttachmentID: "att_img_p22", Query: "IHDR"})
+	if !sOwner.IsError || !strings.Contains(sOwner.Content, "图片") {
+		t.Fatalf("same-tenant image search expected friendly image error, got err=%v content=%q", sOwner.IsError, sOwner.Content)
+	}
+
+	// 2. Cross-tenant and cross-bot -> MUST still return exact "attachment not found" (no existence leak).
+	for _, tc := range []AttachmentToolContext{
+		{UserID: "user_b", BotID: "bot_1"},
+		{UserID: "user_a", BotID: "bot_2"},
+	} {
+		ctxOther := WithAttachmentToolContext(context.Background(), tc)
+		for _, res := range []AttachmentToolResult{
+			prov.Read(ctxOther, AttachmentReadArgs{AttachmentID: "att_img_p22"}),
+			prov.Search(ctxOther, AttachmentSearchArgs{AttachmentID: "att_img_p22", Query: "IHDR"}),
+		} {
+			if !res.IsError || res.Content != "attachment not found" {
+				t.Fatalf("cross-tenant/bot (%+v) image access MUST return exact 'attachment not found', got err=%v content=%q", tc, res.IsError, res.Content)
+			}
+		}
+	}
+}

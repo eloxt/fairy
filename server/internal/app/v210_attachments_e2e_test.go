@@ -1867,3 +1867,117 @@ func TestV210_RedTeam_10_ReadOnlyContainer_MockS3FullLifecycle_Fallback_Switch_A
 		t.Fatalf("expected 0 orphan objects in fairy-v2 after bot delete GC, got %d", mockS3.objectCount("fairy-v2"))
 	}
 }
+
+// ---------------------------------------------------------------------------
+// R1 Regression [P0-1]: Non-tool model + Track B document ends with SSE `done`
+// (zero `event: error`), DB status=="completed", and Bot LastMessage updated.
+// ---------------------------------------------------------------------------
+func TestV210_R1_P01_NonToolModelTrackB_CompletedSSEAndBotPreview(t *testing.T) {
+	fp := llm.NewFakeProvider()
+	env, token, bot, _ := newV21TestEnv(t, fp, nil, true)
+
+	// Switch the active default model to SupportsTools=false.
+	models, err := env.store.ListModels(context.Background(), false)
+	if err != nil || len(models) == 0 {
+		t.Fatalf("ListModels: err=%v len=%d", err, len(models))
+	}
+	toolsFalse := false
+	resp, raw := env.doJSON(t, http.MethodPatch, "/v1/admin/models/"+models[0].ID, token, protocol.UpdateModelRequest{
+		SupportsTools: &toolsFalse,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH model SupportsTools=false: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// Upload a Track B document (.xlsx).
+	xlsxBytes := makeZipBytes(t, map[string][]byte{
+		"[Content_Types].xml": []byte(`<Types/>`),
+		"xl/workbook.xml":     []byte(`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+		"xl/_rels/workbook.xml.rels": []byte(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>`),
+		"xl/worksheets/sheet1.xml":   []byte(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Header</t></is></c></row></sheetData></worksheet>`),
+	})
+	resp, raw = uploadAttachment(t, env.server.URL, bot.ID, token, "report.xlsx", protocol.AttachmentMIMEXLSX, xlsxBytes)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload report.xlsx: %d %s", resp.StatusCode, string(raw))
+	}
+	att := decodeEnvelope[protocol.AttachmentDTO](t, raw).Data
+
+	beforeLLM := len(fp.CapturedRequests())
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
+		Content:       "Please read report.xlsx",
+		AttachmentIDs: []string{att.ID},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send message: %d %s", resp.StatusCode, string(raw))
+	}
+	sendData := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+
+	// 1. Read the full SSE stream and assert terminal `done` with ZERO `event: error` / `ERR_INTERNAL`.
+	frames := readAllSSE(t, env.server.URL+"/v1/runs/"+sendData.RunID+"/stream", token, "")
+	var sawDone bool
+	for _, f := range frames {
+		if f.Event == string(protocol.SSEEventDone) {
+			sawDone = true
+		}
+		if f.Event == string(protocol.SSEEventError) || strings.Contains(f.Data, "ERR_INTERNAL") {
+			t.Fatalf("P0-1: unexpected SSE error event in non-tool Track B response: %+v", f)
+		}
+	}
+	if !sawDone {
+		t.Fatalf("P0-1: expected SSE terminal 'event: done', got frames=%+v", frames)
+	}
+
+	// 2. Zero LLM calls made.
+	if gotLLM := len(fp.CapturedRequests()); gotLLM != beforeLLM {
+		t.Fatalf("expected 0 outbound LLM calls, got %d", gotLLM-beforeLLM)
+	}
+
+	// 3. DB assistant message has status == "completed" and friendly Chinese guidance.
+	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages?limit=10", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list messages: %d %s", resp.StatusCode, string(raw))
+	}
+	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
+	var foundAsst *protocol.MessageDTO
+	for i := range msgs {
+		if msgs[i].ID == sendData.AssistantMessage.ID {
+			foundAsst = &msgs[i]
+			break
+		}
+	}
+	if foundAsst == nil {
+		t.Fatalf("assistant message %s not found in DB", sendData.AssistantMessage.ID)
+	}
+	if foundAsst.Status != protocol.MessageStatusCompleted {
+		t.Fatalf("P0-1: expected assistant message status=%q, got %q", protocol.MessageStatusCompleted, foundAsst.Status)
+	}
+	if !strings.Contains(foundAsst.Content, "当前对话模型不支持查阅此类文档，请切换支持工具调用的模型后再试") {
+		t.Fatalf("unexpected assistant content: %q", foundAsst.Content)
+	}
+	if strings.Contains(foundAsst.Content, "attachment_read") {
+		t.Fatalf("assistant content leaked internal tool name: %q", foundAsst.Content)
+	}
+
+	// 4. Bot's LastMessagePreview and LastMessageAt were updated by UpdateBotLastMessage.
+	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots", token, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list bots: %d %s", resp.StatusCode, string(raw))
+	}
+	bots := decodeEnvelope[struct {
+		Bots []protocol.BotDTO `json:"bots"`
+	}](t, raw).Data.Bots
+	var updatedBot *protocol.BotDTO
+	for i := range bots {
+		if bots[i].ID == bot.ID {
+			updatedBot = &bots[i]
+			break
+		}
+	}
+	if updatedBot == nil {
+		t.Fatalf("bot %s not found in list", bot.ID)
+	}
+	if updatedBot.LastMessageAt == nil || !strings.Contains(updatedBot.LastMessagePreview, "当前对话模型不支持查阅此类文档") {
+		t.Fatalf("P0-1: expected bot LastMessageAt and LastMessagePreview updated, got at=%v preview=%q",
+			updatedBot.LastMessageAt, updatedBot.LastMessagePreview)
+	}
+}
