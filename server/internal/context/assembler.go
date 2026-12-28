@@ -68,6 +68,8 @@ type AssembleInput struct {
 	EphemeralContext      *EphemeralContext    // Single-turn QuickChat context (memory-only, never persisted)
 	OnStatus              func(string)         // Optional SSE status callback for synchronous Checkpoint Compaction
 	ImageOffloadThreshold int                  // Optional override for batch image offloading (defaults to 8)
+	PDFOffloadThreshold   int                  // Optional override for batch PDF count offloading (defaults to 4)
+	PDFOffloadMaxPages    int                  // Optional override for batch PDF cumulative page offloading (defaults to 40)
 }
 
 type AssembleOutput struct {
@@ -90,19 +92,22 @@ type AssembleOutput struct {
 	CompactionState           string
 	TriggerTokens             int
 	NextCompactedThroughSeq   int64
+	NeedsAttachmentTools      bool // PM D3: true whenever any Track B attachment or status="offloaded" PDF exists in active segment
+	OffloadedPDFCount         int  // Number of native PDFs batch-offloaded in this turn
 }
 
 // Assembler builds the V2.7/V2.8/V2.9 Prompt-Cache-friendly, append-only context window for each turn.
 type Assembler struct {
-	store      store.Store
-	memSvc     *memory.Service
-	router     *llm.Router
-	usageSvc   *usage.Service
-	stateCache realtime.StateCache
-	rewriter   *memory.QueryRewriter
-	idleRouter *IdleTopicRouter
-	attStorage attachment.AttachmentStorage
-	nowFn      func() time.Time
+	store           store.Store
+	memSvc          *memory.Service
+	router          *llm.Router
+	usageSvc        *usage.Service
+	stateCache      realtime.StateCache
+	rewriter        *memory.QueryRewriter
+	idleRouter      *IdleTopicRouter
+	attStorage      attachment.AttachmentStorage
+	prepareImagesFn PrepareImagesFunc
+	nowFn           func() time.Time
 }
 
 func NewAssembler(st store.Store, memSvc *memory.Service, router *llm.Router) *Assembler {
@@ -118,6 +123,11 @@ func NewAssembler(st store.Store, memSvc *memory.Service, router *llm.Router) *A
 
 func (a *Assembler) SetAttachmentStorage(st attachment.AttachmentStorage) {
 	a.attStorage = st
+}
+
+// SetPrepareImagesFunc injects an optional multi-slice image preparation callback (e.g. tall screenshot slicing).
+func (a *Assembler) SetPrepareImagesFunc(fn PrepareImagesFunc) {
+	a.prepareImagesFn = fn
 }
 
 func (a *Assembler) SetUsageService(svc *usage.Service) {
@@ -472,6 +482,19 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 	sysPrefix := BuildSystemPrefixWithProcedural(in.Bot, now, activeTZ, anchoredProcSnapshot)
 
+	// Compute Track A/B attachment delivery capabilities once for this turn.
+	providerSupportsPDF := llm.ProviderSupportsNativePDF(string(in.Model.Provider))
+	nativePDFUnsupported := false
+	if providerSupportsPDF && a.router != nil {
+		nativePDFUnsupported = a.router.IsNativePDFUnsupported(ctx, in.Model)
+	}
+	deliveryOpts := AttachmentDeliveryOptions{
+		SupportsVision:            in.Model.SupportsVision,
+		ProviderSupportsNativePDF: providerSupportsPDF,
+		NativePDFUnsupported:      nativePDFUnsupported,
+	}
+	needsAttachmentTools := false
+
 	// Render every historical message deterministically (immutable replay, zero retro-mutation).
 	renderedByMsgID := make(map[string][]llm.ChatMessage, len(activeHistory))
 	toolSeqsByMsgID := make(map[string][]int64, len(activeHistory))
@@ -482,20 +505,34 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		switch m.Role {
 		case protocol.MessageRoleUser:
 			atts := attByMsgID[m.ID]
-			rawText := m.Content
-			if strings.TrimSpace(rawText) == "" && len(atts) > 0 {
-				rawText = hiddenAttachmentOnlyPrompt
-			}
 			tc, hasTC := turnCtxByMsgID[m.ID]
-			imgParts, imgMetas, fallbackPH := a.loadUserMessageImages(ctx, atts, in.Model.SupportsVision, hasTC)
+			if strings.Contains(tc.AttachmentBlock, "<attached_file ") {
+				needsAttachmentTools = true
+			}
+			mediaParts, imgMetas, fallbackPH, failedDirectPDFs, histHasTrackB := a.loadUserMessageMediaV210(ctx, atts, deliveryOpts, hasTC, tc.AttachmentBlock)
+			if histHasTrackB {
+				needsAttachmentTools = true
+			}
 			if !hasTC && len(atts) > 0 {
-				// Legacy pre-V2.7 user message: extract docs using ONLY its own content (never U_N.Content).
-				docBlk, scannedImgs, scannedMetas := a.buildDocumentAttachmentBlock(ctx, atts, m.Content, in.Model.SupportsVision)
+				// Legacy pre-V2.7 user message: extract docs / handles using ONLY its own content (never U_N.Content).
+				docBlk, scannedImgs, scannedMetas, docHasTrackB := a.buildDocumentAttachmentBlockV210(ctx, atts, m.Content, deliveryOpts, failedDirectPDFs)
 				tc.AttachmentBlock = docBlk
-				imgParts = append(imgParts, scannedImgs...)
+				if docHasTrackB {
+					histHasTrackB = true
+					needsAttachmentTools = true
+				}
+				mediaParts = append(mediaParts, scannedImgs...)
 				imgMetas = append(imgMetas, scannedMetas...)
 			}
-			baseMsg := buildBaseUserChatMessage(rawText, fallbackPH, imgParts)
+			rawText := m.Content
+			if strings.TrimSpace(rawText) == "" && len(atts) > 0 {
+				if histHasTrackB {
+					rawText = trackBAttachmentOnlyPrompt
+				} else {
+					rawText = hiddenAttachmentOnlyPrompt
+				}
+			}
+			baseMsg := buildBaseUserChatMessage(rawText, fallbackPH, mediaParts)
 			rendered := ApplyTurnContextToChatMessage(baseMsg, tc, "")
 			renderedByMsgID[m.ID] = []llm.ChatMessage{rendered}
 			toolSeqsByMsgID[m.ID] = []int64{0}
@@ -633,7 +670,18 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 
 	sysTokens := store.EstimateTokens(sysPrefix)
-	currRoughEst := store.EstimateTokens(in.UserMessage.Content) + store.EstimateTokens(ephBlock) + capRoughTokens + len(currAtts)*TokensPerImage
+	currAttEstTokens := 0
+	for _, att := range currAtts {
+		switch ResolveAttachmentDelivery(att, deliveryOpts) {
+		case DeliveryDirectImage:
+			currAttEstTokens += TokensPerImage
+		case DeliveryDirectPDF:
+			currAttEstTokens += EstimatePDFTokens(derefInt(att.PageCount))
+		default:
+			currAttEstTokens += 60
+		}
+	}
+	currRoughEst := store.EstimateTokens(in.UserMessage.Content) + store.EstimateTokens(ephBlock) + capRoughTokens + currAttEstTokens
 	rawEst := sysTokens + estimateSliceTokens(summaryMsgs) + estimateSliceTokens(historyFlat) + currRoughEst
 	wireRatio := ComputeWireToEstimateRatio(openSeg.LastPromptInputTokens, openSeg.LastPromptEstTokens)
 	calibratedEst := int(float64(rawEst) * wireRatio)
@@ -752,14 +800,21 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 
 	// --- 5. Build Current User Message U_N (First-Send-Wins message_turn_contexts) ---
+	currMediaParts, currImgMetas, currFallbackPH, currFailedDirectPDFs, currHasTrackB := a.loadUserMessageMediaV210(ctx, currAtts, deliveryOpts, hasExistingTC, existingTC.AttachmentBlock)
+	if currHasTrackB || strings.Contains(existingTC.AttachmentBlock, "<attached_file ") {
+		needsAttachmentTools = true
+	}
+
 	currText := in.UserMessage.Content
 	if strings.TrimSpace(currText) == "" && len(currAtts) > 0 {
-		currText = hiddenAttachmentOnlyPrompt
+		if currHasTrackB || strings.Contains(existingTC.AttachmentBlock, "<attached_file ") {
+			currText = trackBAttachmentOnlyPrompt
+		} else {
+			currText = hiddenAttachmentOnlyPrompt
+		}
 	} else if strings.TrimSpace(currText) == "" && in.EphemeralContext.HasScreenshot() {
 		currText = hiddenEphemeralScreenPrompt
 	}
-
-	currImgParts, currImgMetas, currFallbackPH := a.loadUserMessageImages(ctx, currAtts, in.Model.SupportsVision, hasExistingTC)
 
 	// Compute terminal <approval_updates> from the already-loaded bot approvals using activeIDSet.
 	var terminalApps []store.ToolApproval
@@ -784,16 +839,21 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		recallMeta      protocol.RecallMetaDTO
 		quoteImages     []llm.ContentPart
 		quoteImageMetas []ImagePartMeta
+		quotePDFs       []llm.ContentPart
 	)
 
 	if hasExistingTC {
 		// First-Send-Wins: reuse exact persisted turn context snapshot on retry (zero KV prefix drift),
-		// while still reconstructing quote images and RecallMeta for UI/persistence parity.
+		// while still reconstructing quote images/PDFs and RecallMeta for UI/persistence parity.
 		savedTC = existingTC
 		if in.UserMessage.ReplyToMessageID != nil && strings.TrimSpace(*in.UserMessage.ReplyToMessageID) != "" {
-			if qb, qImgs, qMetas, items, pairAdded, qErr := a.buildQuoteAnchor(ctx, in.UserID, in.Bot.ID, strings.TrimSpace(*in.UserMessage.ReplyToMessageID), in.Model.SupportsVision, in.UserMessage.Content); qErr == nil && qb != "" {
+			if qb, qImgs, qMetas, qPDFs, qNeedsTools, items, pairAdded, qErr := a.buildQuoteAnchor(ctx, in.UserID, in.Bot.ID, strings.TrimSpace(*in.UserMessage.ReplyToMessageID), deliveryOpts, in.UserMessage.Content); qErr == nil && qb != "" {
 				quoteImages = qImgs
 				quoteImageMetas = qMetas
+				quotePDFs = qPDFs
+				if qNeedsTools {
+					needsAttachmentTools = true
+				}
 				recallMeta.QuotePairAdded = pairAdded
 				recallMeta.Items = append(recallMeta.Items, items...)
 			}
@@ -815,9 +875,15 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		}
 		memBlock := strings.Join(memParts, "\n\n")
 
-		// 5B. Attachment Block: frozen document excerpts computed strictly from U_N.Content.
-		docBlock, scannedImgs, scannedMetas := a.buildDocumentAttachmentBlock(ctx, currAtts, in.UserMessage.Content, in.Model.SupportsVision)
-		currImgParts = append(currImgParts, scannedImgs...)
+		// 5B. Attachment Block: frozen Track B handles (and legacy excerpts) computed strictly from U_N.Content.
+		docBlock, scannedImgs, scannedMetas, docHasTrackB := a.buildDocumentAttachmentBlockV210(ctx, currAtts, in.UserMessage.Content, deliveryOpts, currFailedDirectPDFs)
+		if docHasTrackB {
+			needsAttachmentTools = true
+			if strings.TrimSpace(in.UserMessage.Content) == "" {
+				currText = trackBAttachmentOnlyPrompt
+			}
+		}
+		currMediaParts = append(currMediaParts, scannedImgs...)
 		currImgMetas = append(currImgMetas, scannedMetas...)
 
 		// 5C. Dynamic Block: once-blocks + time_anchor + approval_updates + pending_approvals + answered_questions + retrieved_context.
@@ -926,11 +992,15 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			recallBlocks []recallBlockEntry
 		)
 		if in.UserMessage.ReplyToMessageID != nil && strings.TrimSpace(*in.UserMessage.ReplyToMessageID) != "" {
-			qb, qImgs, qMetas, items, pairAdded, qErr := a.buildQuoteAnchor(ctx, in.UserID, in.Bot.ID, strings.TrimSpace(*in.UserMessage.ReplyToMessageID), in.Model.SupportsVision, in.UserMessage.Content)
+			qb, qImgs, qMetas, qPDFs, qNeedsTools, items, pairAdded, qErr := a.buildQuoteAnchor(ctx, in.UserID, in.Bot.ID, strings.TrimSpace(*in.UserMessage.ReplyToMessageID), deliveryOpts, in.UserMessage.Content)
 			if qErr == nil && qb != "" {
 				quoteBlock = qb
 				quoteImages = qImgs
 				quoteImageMetas = qMetas
+				quotePDFs = qPDFs
+				if qNeedsTools {
+					needsAttachmentTools = true
+				}
 				recallMeta.QuotePairAdded = pairAdded
 				recallMeta.Items = append(recallMeta.Items, items...)
 				for _, it := range items {
@@ -1210,9 +1280,22 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		}
 
 		// Trim lowest-priority recall blocks if total exceeds EffectiveWindow.
+		currMediaTokens := 0
+		for _, mp := range currMediaParts {
+			switch mp.Type {
+			case llm.ContentPartImage:
+				if len(mp.Data) > 0 {
+					currMediaTokens += TokensPerImage
+				}
+			case llm.ContentPartDocument:
+				if len(mp.Data) > 0 {
+					currMediaTokens += EstimatePDFTokens(mp.PageCount)
+				}
+			}
+		}
 		baseBudgetUsed := sysTokens + estimateSliceTokens(summaryMsgs) + estimateSliceTokens(historyFlat) +
 			store.EstimateTokens(memBlock) + store.EstimateTokens(docBlock) + store.EstimateTokens(currText) +
-			store.EstimateTokens(quoteBlock) + store.EstimateTokens(ephBlock) + len(currImgParts)*TokensPerImage
+			store.EstimateTokens(quoteBlock) + store.EstimateTokens(ephBlock) + currMediaTokens
 		recallTokens := 0
 		for _, rb := range recallBlocks {
 			recallTokens += rb.tokens
@@ -1294,9 +1377,10 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		}
 	}
 
-	// Attach ephemeral screenshot (single-turn, never persisted) and quoted images (bounded by MaxQuoteImages).
+	// Attach ephemeral screenshot (single-turn, never persisted), quoted images (bounded by MaxQuoteImages),
+	// and re-anchored Track A quoted PDFs.
 	if in.EphemeralContext.HasScreenshot() && in.Model.SupportsVision {
-		currImgParts = append(currImgParts, llm.ContentPart{
+		currMediaParts = append(currMediaParts, llm.ContentPart{
 			Type:     llm.ContentPartImage,
 			MIMEType: in.EphemeralContext.ScreenshotMimeType,
 			Data:     in.EphemeralContext.ScreenshotData,
@@ -1305,7 +1389,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 	if len(quoteImages) > 0 {
 		limit := min(len(quoteImages), MaxQuoteImages)
-		currImgParts = append(currImgParts, quoteImages[:limit]...)
+		currMediaParts = append(currMediaParts, quoteImages[:limit]...)
 		for i := 0; i < limit; i++ {
 			if i < len(quoteImageMetas) {
 				currImgMetas = append(currImgMetas, quoteImageMetas[i])
@@ -1314,8 +1398,11 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			}
 		}
 	}
+	if len(quotePDFs) > 0 {
+		currMediaParts = append(currMediaParts, quotePDFs...)
+	}
 
-	currBase := buildBaseUserChatMessage(currText, currFallbackPH, currImgParts)
+	currBase := buildBaseUserChatMessage(currText, currFallbackPH, currMediaParts)
 	finalUserMsg := ApplyTurnContextToChatMessage(currBase, savedTC, ephBlock)
 
 	// --- 6. Assemble Final Messages & Apply Batch Image Offloading (at=8, batch=4) ---
@@ -1384,6 +1471,24 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		reanchorReason = "batch_image_offload"
 	}
 
+	pdfThreshold := in.PDFOffloadThreshold
+	if pdfThreshold <= 0 {
+		pdfThreshold = DefaultPDFOffloadThreshold
+	}
+	pdfMaxPages := in.PDFOffloadMaxPages
+	if pdfMaxPages <= 0 {
+		pdfMaxPages = DefaultPDFOffloadMaxPages
+	}
+	var offloadedPDFCount int
+	messages, offloadedPDFCount = OffloadOldestPDFs(messages, pdfThreshold, pdfMaxPages)
+	if offloadedPDFCount > 0 {
+		// PM D3 invariant: any status="offloaded" PDF MUST activate attachment tools so the model can re-read it.
+		needsAttachmentTools = true
+		if reanchorReason == "" {
+			reanchorReason = "batch_pdf_offload"
+		}
+	}
+
 	var recallMetaPtr *protocol.RecallMetaDTO
 	if recallMeta.QuotePairAdded || recallMeta.ColdMemoryCount > 0 || recallMeta.HistorySegmentCount > 0 || len(recallMeta.Items) > 0 {
 		recallMeta.Summary = buildRecallSummary(recallMeta)
@@ -1410,6 +1515,8 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		CompactionState:           compactionState,
 		TriggerTokens:             budgets.TriggerTokens,
 		NextCompactedThroughSeq:   nextCompactedThroughSeq,
+		NeedsAttachmentTools:      needsAttachmentTools,
+		OffloadedPDFCount:         offloadedPDFCount,
 	}, nil
 }
 
@@ -1818,17 +1925,20 @@ func (a *Assembler) loadActiveSegmentMessages(ctx stdctx.Context, userID, botID 
 
 // buildQuoteAnchor builds the quoted message context (2,000 token budget, including headers).
 // Strictly guarantees the full quoted message body is preserved first (truncated head+tail only if it exceeds available budget),
-// re-anchors document attachment excerpts within the quote budget and up to 2 quoted images when supportsVision is true,
-// and uses only remaining budget for adjacent paired turn(s). Returns pairAdded=true only when at least one adjacent message was added.
-func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToID string, supportsVision bool, query string) (string, []llm.ContentPart, []ImagePartMeta, []protocol.RecallItemDTO, bool, error) {
+// re-anchors document attachments (native PDF inline if Track A eligible, otherwise lightweight handle / legacy excerpt)
+// and up to 2 quoted images when supportsVision is true, and uses only remaining budget for adjacent paired turn(s).
+// Returns pairAdded=true only when at least one adjacent message was added.
+func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToID string, deliveryOpts AttachmentDeliveryOptions, query string) (string, []llm.ContentPart, []ImagePartMeta, []llm.ContentPart, bool, []protocol.RecallItemDTO, bool, error) {
 	quoted, err := a.store.GetMessageByID(ctx, userID, botID, replyToID)
 	if err != nil {
-		return "", nil, nil, nil, false, err
+		return "", nil, nil, nil, false, nil, false, err
 	}
 
 	quotedAttMap, _ := a.store.ListAttachmentsByMessageIDs(ctx, userID, []string{quoted.ID})
 	quotedAtts := quotedAttMap[quoted.ID]
-	quotedImgs, quotedMetas := a.loadQuotedImagesWithMeta(ctx, quotedAtts, supportsVision, MaxQuoteImages)
+	quotedImgs, quotedMetas := a.loadQuotedImagesWithMeta(ctx, quotedAtts, deliveryOpts.SupportsVision, MaxQuoteImages)
+	var quotedPDFs []llm.ContentPart
+	quoteNeedsTools := false
 
 	headerLine := "[Quoted Message Anchor]\n"
 	targetPrefix := fmt.Sprintf("Quoted Target (%s, seq %d): ", quoted.Role, quoted.Seq)
@@ -1855,41 +1965,66 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 			if remainingDocBudget <= 0 {
 				break
 			}
-			if att.Kind == protocol.AttachmentKindDocument && strings.TrimSpace(att.ExtractedText) != "" {
-				wrapperSkeleton := fmt.Sprintf(
-					"<user_attachment filename=%q kind=\"document\" truncated=\"true\">\n%s\n\n</user_attachment>",
-					att.Filename, attachmentPromptNotice,
-				)
-				wrapperTokens := store.EstimateTokens(wrapperSkeleton) + 4
-				availForDoc := remainingDocBudget - wrapperTokens
-				if availForDoc >= 60 {
-					excerpt, trunc := selectDocumentContent(att.ExtractedText, query, availForDoc, att.ExtractedTruncated)
-					truncStr := "false"
-					if trunc {
-						truncStr = "true"
+			if att.Kind == protocol.AttachmentKindDocument {
+				mode := ResolveAttachmentDelivery(att, deliveryOpts)
+				if mode == DeliveryDirectPDF {
+					if docPart, ok := a.loadNativePDFPart(ctx, att); ok {
+						quotedPDFs = append(quotedPDFs, docPart)
+						if ph := strings.TrimSpace(att.SummaryPlaceholder); ph != "" {
+							phToks := store.EstimateTokens(ph)
+							if phToks <= remainingDocBudget {
+								attSections = append(attSections, ph)
+								remainingDocBudget -= phToks
+							}
+						}
+						continue
 					}
-					section := fmt.Sprintf(
-						"<user_attachment filename=%q kind=\"document\" truncated=\"%s\">\n%s\n%s\n</user_attachment>",
-						att.Filename, truncStr, attachmentPromptNotice, excerpt,
+				}
+				quoteNeedsTools = true
+				if strings.TrimSpace(att.ExtractedText) != "" {
+					wrapperSkeleton := fmt.Sprintf(
+						"<user_attachment filename=%q kind=\"document\" truncated=\"true\">\n%s\n\n</user_attachment>",
+						att.Filename, attachmentPromptNotice,
 					)
-					secToks := store.EstimateTokens(section)
-					if secToks > remainingDocBudget {
-						trimBudget := availForDoc - (secToks - remainingDocBudget) - 4
-						if trimBudget >= 40 {
-							excerpt = truncateToTokens(excerpt, trimBudget)
-							section = fmt.Sprintf(
-								"<user_attachment filename=%q kind=\"document\" truncated=\"true\">\n%s\n%s\n</user_attachment>",
-								att.Filename, attachmentPromptNotice, excerpt,
-							)
-							secToks = store.EstimateTokens(section)
+					wrapperTokens := store.EstimateTokens(wrapperSkeleton) + 4
+					availForDoc := remainingDocBudget - wrapperTokens
+					if availForDoc >= 60 {
+						excerpt, trunc := selectDocumentContent(att.ExtractedText, query, availForDoc, att.ExtractedTruncated)
+						truncStr := "false"
+						if trunc {
+							truncStr = "true"
+						}
+						section := fmt.Sprintf(
+							"<user_attachment filename=%q kind=\"document\" truncated=\"%s\">\n%s\n%s\n</user_attachment>",
+							att.Filename, truncStr, attachmentPromptNotice, excerpt,
+						)
+						secToks := store.EstimateTokens(section)
+						if secToks > remainingDocBudget {
+							trimBudget := availForDoc - (secToks - remainingDocBudget) - 4
+							if trimBudget >= 40 {
+								excerpt = truncateToTokens(excerpt, trimBudget)
+								section = fmt.Sprintf(
+									"<user_attachment filename=%q kind=\"document\" truncated=\"true\">\n%s\n%s\n</user_attachment>",
+									att.Filename, attachmentPromptNotice, excerpt,
+								)
+								secToks = store.EstimateTokens(section)
+							}
+						}
+						if secToks <= remainingDocBudget {
+							attSections = append(attSections, section)
+							remainingDocBudget -= secToks
+							if remainingDocBudget < 0 {
+								remainingDocBudget = 0
+							}
+							continue
 						}
 					}
-					if secToks <= remainingDocBudget {
-						attSections = append(attSections, section)
-						remainingDocBudget -= secToks
-						if remainingDocBudget < 0 {
-							remainingDocBudget = 0
-						}
+				} else {
+					handle := FormatAttachedFileHandle(att, false)
+					hToks := store.EstimateTokens(handle)
+					if hToks <= remainingDocBudget {
+						attSections = append(attSections, handle)
+						remainingDocBudget -= hToks
 						continue
 					}
 				}
@@ -2036,7 +2171,7 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 			CreatedAt:  &nc,
 		})
 	}
-	return strings.TrimSpace(sb.String()), quotedImgs, quotedMetas, items, len(neighbors) > 0, nil
+	return strings.TrimSpace(sb.String()), quotedImgs, quotedMetas, quotedPDFs, quoteNeedsTools, items, len(neighbors) > 0, nil
 }
 
 func buildFallbackSegmentSummary(msgs []store.Message, maxTokens int) string {

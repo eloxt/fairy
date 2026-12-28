@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/eloxt/fairy/server/internal/store"
 )
 
 // OpenAIResponsesProvider streams completions via the stateless OpenAI Responses API
@@ -39,6 +41,7 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest)
 
 	sentParams := make(map[CompatParam]bool)
 	useCaching := req.effectiveSupportsCaching()
+	hasDoc := HasDocumentInput(req.Messages)
 
 	payload := map[string]any{
 		"model":  req.Model.ProviderModelID,
@@ -146,6 +149,9 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest)
 		if refused := DetectRefusedParams(resp.StatusCode, detail, sentParams); len(refused) > 0 {
 			return nil, &ParamRefusedError{StatusCode: resp.StatusCode, Params: refused, Detail: detail}
 		}
+		if hasDoc && isNativePDFUnsupportedError(resp.StatusCode, detail) {
+			return nil, newNativePDFUnsupportedError("openai-responses", req.Model, resp.StatusCode)
+		}
 		if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && isResponsesUnsupportedMessage(detail) {
 			return nil, &ResponsesUnsupportedError{StatusCode: resp.StatusCode, Detail: detail}
 		}
@@ -166,7 +172,7 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest)
 		defer close(out)
 		defer resp.Body.Close()
 		defer streamCancel()
-		parseOpenAIResponsesSSE(streamCtx, streamCancel, resp.Body, sentParams, out)
+		parseOpenAIResponsesSSE(streamCtx, streamCancel, resp.Body, sentParams, hasDoc, req.Model, out)
 	}()
 	return out, nil
 }
@@ -222,6 +228,20 @@ func buildOpenAIResponsesInput(reqMsgs []ChatMessage) []map[string]any {
 						parts = append(parts, map[string]any{
 							"type":      "input_image",
 							"image_url": dataURI,
+						})
+					case ContentPartDocument:
+						if len(part.Data) == 0 {
+							continue
+						}
+						mt := strings.TrimSpace(part.MIMEType)
+						if mt == "" {
+							mt = "application/pdf"
+						}
+						dataURI := fmt.Sprintf("data:%s;base64,%s", mt, base64.StdEncoding.EncodeToString(part.Data))
+						parts = append(parts, map[string]any{
+							"type":      "input_file",
+							"filename":  normalizePDFFilename(part.Filename),
+							"file_data": dataURI,
 						})
 					}
 				}
@@ -317,7 +337,7 @@ func buildOpenAIResponsesInput(reqMsgs []ChatMessage) []map[string]any {
 	return items
 }
 
-func parseOpenAIResponsesSSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, sentParams map[CompatParam]bool, out chan<- StreamChunk) {
+func parseOpenAIResponsesSSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, sentParams map[CompatParam]bool, hasDoc bool, model store.Model, out chan<- StreamChunk) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
@@ -812,6 +832,13 @@ func parseOpenAIResponsesSSE(ctx context.Context, cancel context.CancelFunc, r i
 						cancel()
 					}
 					sendErr(&ParamRefusedError{StatusCode: 200, Params: refused, Detail: msg})
+					return
+				}
+				if hasDoc && isNativePDFUnsupportedError(http.StatusOK, data) {
+					if cancel != nil {
+						cancel()
+					}
+					sendErr(newNativePDFUnsupportedError("openai-responses", model, http.StatusOK))
 					return
 				}
 				if isResponsesUnsupportedMessage(msg) {

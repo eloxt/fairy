@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/eloxt/fairy/server/internal/store"
@@ -21,6 +23,8 @@ var (
 	ErrCacheControlUnsupported = errors.New("upstream rejected cache_control")
 	// ErrResponsesUnsupported indicates upstream does not support the OpenAI Responses API (/responses).
 	ErrResponsesUnsupported = errors.New("upstream does not support OpenAI Responses API")
+	// ErrNativePDFUnsupported indicates upstream rejected native PDF document payloads.
+	ErrNativePDFUnsupported = errors.New("upstream does not support native PDF input")
 )
 
 type RunawayToolArgsError struct {
@@ -74,6 +78,28 @@ func (e *ResponsesUnsupportedError) Error() string {
 
 func (e *ResponsesUnsupportedError) Unwrap() error { return ErrResponsesUnsupported }
 
+// NativePDFUnsupportedError signals that an upstream model or relay rejected a native PDF
+// document block before any visible output was emitted. Detail is strictly sanitized and
+// never contains raw upstream response bodies or credentials.
+type NativePDFUnsupportedError struct {
+	ModelKey   string
+	Provider   string
+	StatusCode int
+	Detail     string
+}
+
+func (e *NativePDFUnsupportedError) Error() string {
+	if e == nil {
+		return ErrNativePDFUnsupported.Error()
+	}
+	if e.Detail != "" {
+		return fmt.Sprintf("%s (provider=%s http=%d): %s", ErrNativePDFUnsupported.Error(), e.Provider, e.StatusCode, e.Detail)
+	}
+	return fmt.Sprintf("%s (provider=%s http=%d)", ErrNativePDFUnsupported.Error(), e.Provider, e.StatusCode)
+}
+
+func (e *NativePDFUnsupportedError) Unwrap() error { return ErrNativePDFUnsupported }
+
 // ReasoningItem holds an opaque encrypted reasoning item returned by OpenAI Responses API
 // for stateless same-turn multi-step passthrough (never serialized to DB or logs).
 type ReasoningItem struct {
@@ -113,15 +139,20 @@ type ToolResult struct {
 type ContentPartType string
 
 const (
-	ContentPartText  ContentPartType = "text"
-	ContentPartImage ContentPartType = "image"
+	ContentPartText     ContentPartType = "text"
+	ContentPartImage    ContentPartType = "image"
+	ContentPartDocument ContentPartType = "document"
 )
 
 type ContentPart struct {
-	Type     ContentPartType `json:"type"`
-	Text     string          `json:"text,omitempty"`
-	MIMEType string          `json:"mime_type,omitempty"`
-	Data     []byte          `json:"-"`
+	Type         ContentPartType `json:"type"`
+	Text         string          `json:"text,omitempty"`
+	MIMEType     string          `json:"mime_type,omitempty"`
+	Filename     string          `json:"filename,omitempty"`
+	Data         []byte          `json:"-"`
+	AttachmentID string          `json:"-"` // Internal metadata for same-turn fallback; never serialized to upstream LLM
+	PageCount    int             `json:"-"` // Internal metadata for same-turn fallback & token estimation; never serialized
+	SizeBytes    int64           `json:"-"` // Internal metadata for same-turn fallback; never serialized
 }
 
 type ChatMessage struct {
@@ -137,6 +168,16 @@ type ChatMessage struct {
 func (m ChatMessage) HasImageParts() bool {
 	for _, p := range m.Parts {
 		if p.Type == ContentPartImage && len(p.Data) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDocumentParts reports whether the message carries at least one non-empty document part.
+func (m ChatMessage) HasDocumentParts() bool {
+	for _, p := range m.Parts {
+		if p.Type == ContentPartDocument && len(p.Data) > 0 {
 			return true
 		}
 	}
@@ -235,6 +276,155 @@ func HasImageInput(messages []ChatMessage) bool {
 		}
 	}
 	return false
+}
+
+// HasDocumentInput reports whether any message carries at least one non-empty inline document part.
+func HasDocumentInput(messages []ChatMessage) bool {
+	for _, m := range messages {
+		if m.HasDocumentParts() {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizePDFFilename ensures a non-empty PDF filename with a .pdf suffix for upstream wire formats.
+func normalizePDFFilename(name string) string {
+	clean := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(name))
+	if clean == "" {
+		return "document.pdf"
+	}
+	if !strings.HasSuffix(strings.ToLower(clean), ".pdf") {
+		return clean + ".pdf"
+	}
+	return clean
+}
+
+// EstimatePDFTokens estimates token consumption for a native Track A PDF:
+// clamp(pageCount * 1200, 1600, 24000).
+func EstimatePDFTokens(pageCount int) int {
+	const (
+		tokensPerPage = 1200
+		minTokens     = 1600
+		maxTokens     = 24000
+	)
+	if pageCount <= 0 {
+		return minTokens
+	}
+	est := pageCount * tokensPerPage
+	if est < minTokens {
+		return minTokens
+	}
+	if est > maxTokens {
+		return maxTokens
+	}
+	return est
+}
+
+// FormatAttachedFileHandle formats a compact, single-line, XML-escaped lightweight handle
+// for Track B attachments, same-turn PDF fallbacks, and offloaded PDFs.
+func FormatAttachedFileHandle(att store.Attachment, offloaded bool) string {
+	var sb strings.Builder
+	sb.WriteString(`<attached_file id="`)
+	sb.WriteString(xmlEscapeAttr(strings.TrimSpace(att.ID)))
+	sb.WriteString(`" name="`)
+	name := strings.TrimSpace(att.Filename)
+	if name == "" {
+		name = "attachment"
+	}
+	sb.WriteString(xmlEscapeAttr(name))
+	sb.WriteString(`" type="`)
+	sb.WriteString(xmlEscapeAttr(classifyAttachedFileType(att)))
+	sb.WriteString(`" size="`)
+	sb.WriteString(xmlEscapeAttr(formatAttachedFileSize(att.SizeBytes)))
+	sb.WriteString(`"`)
+	if att.PageCount != nil && *att.PageCount > 0 {
+		sb.WriteString(` pages="`)
+		sb.WriteString(strconv.Itoa(*att.PageCount))
+		sb.WriteString(`"`)
+	}
+	if att.IsEncrypted {
+		sb.WriteString(` encrypted="true"`)
+	}
+	if offloaded {
+		sb.WriteString(` status="offloaded"`)
+	}
+	sb.WriteString(` />`)
+	return sb.String()
+}
+
+func xmlEscapeAttr(s string) string {
+	clean := strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
+	return strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		`"`, "&quot;",
+		"'", "&apos;",
+	).Replace(clean)
+}
+
+func classifyAttachedFileType(att store.Attachment) string {
+	mime := strings.ToLower(strings.TrimSpace(att.MIMEType))
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(att.Filename)))
+
+	if mime == protocol.AttachmentMIMEPDF || ext == ".pdf" {
+		return "pdf"
+	}
+	switch ext {
+	case ".xlsx", ".xls", ".ods", ".csv", ".tsv":
+		return "spreadsheet"
+	case ".pptx", ".ppt", ".odp":
+		return "presentation"
+	case ".docx", ".doc", ".odt", ".rtf", ".md", ".markdown":
+		return "document"
+	case ".go", ".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".java", ".kt", ".swift",
+		".c", ".h", ".cpp", ".cc", ".hpp", ".cs", ".rb", ".php", ".scala", ".sh",
+		".bash", ".zsh", ".sql", ".json", ".yaml", ".yml", ".toml", ".xml",
+		".html", ".htm", ".css", ".scss", ".less", ".vue", ".svelte", ".proto", ".tf", ".ini":
+		return "code"
+	}
+	switch {
+	case mime == protocol.AttachmentMIMEXLSX || strings.Contains(mime, "spreadsheet") || mime == "text/csv" || mime == "text/tab-separated-values":
+		return "spreadsheet"
+	case mime == protocol.AttachmentMIMEPPTX || strings.Contains(mime, "presentation"):
+		return "presentation"
+	case mime == protocol.AttachmentMIMEDOCX || strings.Contains(mime, "wordprocessing") || mime == "text/markdown":
+		return "document"
+	case mime == "application/json" || mime == "application/xml" || mime == "text/xml" ||
+		mime == "application/javascript" || mime == "text/javascript" || strings.HasPrefix(mime, "text/x-"):
+		return "code"
+	}
+	if att.Kind == protocol.AttachmentKindImage {
+		return "image"
+	}
+	return "text"
+}
+
+func formatAttachedFileSize(n int64) string {
+	if n < 0 {
+		n = 0
+	}
+	const (
+		kb = 1024
+		mb = 1024 * 1024
+	)
+	switch {
+	case n < kb:
+		return fmt.Sprintf("%d B", n)
+	case n < mb:
+		val := float64(n) / float64(kb)
+		if n%kb == 0 {
+			return fmt.Sprintf("%d KB", n/kb)
+		}
+		return fmt.Sprintf("%.1f KB", val)
+	default:
+		val := float64(n) / float64(mb)
+		if n%mb == 0 {
+			return fmt.Sprintf("%d MB", n/mb)
+		}
+		return fmt.Sprintf("%.1f MB", val)
+	}
 }
 
 // StripImagesFromMessages returns a deep-enough copy of messages with all inline images removed,
