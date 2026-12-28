@@ -431,19 +431,92 @@ type MemoryExtractHealthDTO struct {
 	LastErrorSummary    string                    `json:"last_error_summary,omitempty"`
 }
 
+type AttachmentStorageDriver string
+
+const (
+	AttachmentStorageDriverLocal AttachmentStorageDriver = "local"
+	AttachmentStorageDriverS3    AttachmentStorageDriver = "s3"
+)
+
+func (d AttachmentStorageDriver) IsValid() bool {
+	switch d {
+	case AttachmentStorageDriverLocal, AttachmentStorageDriverS3:
+		return true
+	default:
+		return false
+	}
+}
+
+type AttachmentStorageSource string
+
+const (
+	AttachmentStorageSourceAdmin      AttachmentStorageSource = "admin_setting"
+	AttachmentStorageSourceEnvDefault AttachmentStorageSource = "env_default"
+	AttachmentStorageSourceDefault    AttachmentStorageSource = "default"
+)
+
+// AttachmentStorageS3ConfigDTO is the admin-safe S3 view (never includes plaintext SecretAccessKey).
+type AttachmentStorageS3ConfigDTO struct {
+	Endpoint             string `json:"endpoint"`
+	Region               string `json:"region"`
+	Bucket               string `json:"bucket"`
+	AccessKeyID          string `json:"access_key_id"`
+	HasSecretKey         bool   `json:"has_secret_key"`
+	SecretKeyMasked      string `json:"secret_key_masked,omitempty"`
+	KeyPrefix            string `json:"key_prefix,omitempty"`
+	PathStyle            bool   `json:"path_style"`
+	AllowPrivateEndpoint bool   `json:"allow_private_endpoint"`
+}
+
+// AttachmentStorageConfigDTO is returned only by admin endpoints (ordinary users receive 403).
+type AttachmentStorageConfigDTO struct {
+	Driver    AttachmentStorageDriver       `json:"driver"`
+	Source    AttachmentStorageSource       `json:"source"`
+	S3        *AttachmentStorageS3ConfigDTO `json:"s3,omitempty"`
+	UpdatedAt *time.Time                    `json:"updated_at,omitempty"`
+}
+
+type UpdateAttachmentStorageS3Request struct {
+	Endpoint             string `json:"endpoint"`
+	Region               string `json:"region"`
+	Bucket               string `json:"bucket"`
+	AccessKeyID          string `json:"access_key_id"`
+	SecretAccessKey      string `json:"secret_access_key,omitempty"`
+	KeyPrefix            string `json:"key_prefix,omitempty"`
+	PathStyle            bool   `json:"path_style"`
+	AllowPrivateEndpoint bool   `json:"allow_private_endpoint"`
+}
+
+type UpdateAttachmentStorageRequest struct {
+	Driver AttachmentStorageDriver           `json:"driver"`
+	S3     *UpdateAttachmentStorageS3Request `json:"s3,omitempty"`
+}
+
+type TestAttachmentStorageRequest struct {
+	S3 *UpdateAttachmentStorageS3Request `json:"s3,omitempty"`
+}
+
+type TestAttachmentStorageResponse struct {
+	OK        bool   `json:"ok"`
+	Stage     string `json:"stage"`
+	LatencyMs int64  `json:"latency_ms"`
+	Message   string `json:"message"`
+}
+
 type SystemSettingsDTO struct {
-	DefaultChatModelID      *string                 `json:"default_chat_model_id,omitempty"`
-	ExtractModelID          *string                 `json:"extract_model_id,omitempty"`
-	ContextCompactModelID   *string                 `json:"context_compact_model_id,omitempty"`
-	EmbeddingModel          *EmbeddingModelConfig   `json:"embedding_model,omitempty"`
-	MemoryBudget            MemoryBudgetConfig      `json:"memory_budget"`
-	SchedulePolicy          SchedulePolicyConfig    `json:"schedule_policy"`
-	WebSearch               *WebSearchConfigDTO     `json:"web_search,omitempty"`
-	ToolOverflowStats       *ToolOverflowStatsDTO   `json:"tool_overflow_stats,omitempty"`
-	MemoryExtractHealth     *MemoryExtractHealthDTO `json:"memory_extract_health,omitempty"`
-	OutboundSSRFMode        OutboundSSRFMode        `json:"outbound_ssrf_mode"`
-	OutboundSSRFFakeIPCIDRs string                  `json:"outbound_ssrf_fakeip_cidrs"`
-	UpdatedAt               *time.Time              `json:"updated_at,omitempty"`
+	DefaultChatModelID      *string                     `json:"default_chat_model_id,omitempty"`
+	ExtractModelID          *string                     `json:"extract_model_id,omitempty"`
+	ContextCompactModelID   *string                     `json:"context_compact_model_id,omitempty"`
+	EmbeddingModel          *EmbeddingModelConfig       `json:"embedding_model,omitempty"`
+	MemoryBudget            MemoryBudgetConfig          `json:"memory_budget"`
+	SchedulePolicy          SchedulePolicyConfig        `json:"schedule_policy"`
+	WebSearch               *WebSearchConfigDTO         `json:"web_search,omitempty"`
+	ToolOverflowStats       *ToolOverflowStatsDTO       `json:"tool_overflow_stats,omitempty"`
+	MemoryExtractHealth     *MemoryExtractHealthDTO     `json:"memory_extract_health,omitempty"`
+	AttachmentStorage       *AttachmentStorageConfigDTO `json:"attachment_storage,omitempty"`
+	OutboundSSRFMode        OutboundSSRFMode            `json:"outbound_ssrf_mode"`
+	OutboundSSRFFakeIPCIDRs string                      `json:"outbound_ssrf_fakeip_cidrs"`
+	UpdatedAt               *time.Time                  `json:"updated_at,omitempty"`
 }
 
 type UpdateSystemSettingsRequest struct {

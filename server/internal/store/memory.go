@@ -1224,6 +1224,7 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 				m.state.blobGC[gcID] = AttachmentBlobGC{
 					ID:            gcID,
 					StorageDriver: att.StorageDriver,
+					StorageBucket: att.StorageBucket,
 					StorageKey:    key,
 					DeleteAfter:   now,
 					Attempts:      0,

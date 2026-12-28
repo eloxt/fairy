@@ -102,6 +102,15 @@ func RunCancelChannel(runID string) string {
 	return fmt.Sprintf("fairy:run:%s:cancel", runID)
 }
 
+const AttachmentStorageUpdatedChannel = "fairy:system:attachment_storage_updated"
+
+// AttachmentStorageUpdatedEvent is broadcast across API/Worker replicas when attachment storage
+// settings change. It carries only version/driver metadata and NEVER includes secrets.
+type AttachmentStorageUpdatedEvent struct {
+	ConfigVersion int64  `json:"config_version"`
+	Driver        string `json:"driver"`
+}
+
 func OutboundSSRFUpdatedChannel() string {
 	return "fairy:system:outbound_ssrf_updated"
 }

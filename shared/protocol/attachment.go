@@ -16,8 +16,13 @@ const (
 	MaxAttachmentThumbBytes     = 128 * 1024       // 128 KiB
 	MaxAttachmentThumbEdge      = 360
 	MaxAttachmentLLMImageEdge   = 1568
-	MaxAttachmentLLMImageBytes  = 5 * 1024 * 1024 // 5 MiB
+	MaxAttachmentLLMImageBytes  = 3_700_000 // ~3.53 MiB raw so Base64 expansion stays strictly < 5 MB (Anthropic limit)
 	MaxScannedPDFPages          = 5
+
+	AttachmentMIMEPDF  = "application/pdf"
+	AttachmentMIMEDOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	AttachmentMIMEXLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	AttachmentMIMEPPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 	ScannedPDFUnreadableWarning = "这份 PDF 为扫描图片或加密/特殊格式，暂无法提取文字"
 	DocumentTruncatedNotice     = "文档较长，已优先读取重点内容"
@@ -157,7 +162,7 @@ func TextDocumentMIMEForFilename(filename string) (string, bool) {
 func AllowedAttachmentPickerExtensions() []string {
 	seen := map[string]struct{}{
 		"png": {}, "jpg": {}, "jpeg": {}, "webp": {}, "gif": {},
-		"pdf": {}, "docx": {},
+		"pdf": {}, "docx": {}, "xlsx": {}, "pptx": {},
 	}
 	for ext := range AttachmentTextCodeExtensions {
 		trimmed := strings.TrimPrefix(strings.ToLower(ext), ".")

@@ -765,3 +765,133 @@ func TestV28MemoryExtractHealthAndMemoryDTOIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestV210AttachmentConstantsAndStorageAdminDTOs(t *testing.T) {
+	if MaxAttachmentLLMImageBytes != 3_700_000 {
+		t.Fatalf("MaxAttachmentLLMImageBytes = %d, want 3700000", MaxAttachmentLLMImageBytes)
+	}
+	base64Len := ((MaxAttachmentLLMImageBytes + 2) / 3) * 4
+	if base64Len >= 5_000_000 {
+		t.Fatalf("base64 length %d must stay strictly < 5000000 bytes", base64Len)
+	}
+
+	extSet := make(map[string]struct{})
+	for _, ext := range AllowedAttachmentPickerExtensions() {
+		extSet[ext] = struct{}{}
+	}
+	for _, want := range []string{"xlsx", "pptx", "docx", "pdf", "png", "jpg", "csv"} {
+		if _, ok := extSet[want]; !ok {
+			t.Fatalf("AllowedAttachmentPickerExtensions missing %q", want)
+		}
+	}
+
+	// Ordinary-user redline: AttachmentDTO must never expose internal storage driver or bucket.
+	attRaw, err := json.Marshal(AttachmentDTO{
+		ID:         "att-1",
+		BotID:      "bot-1",
+		Kind:       AttachmentKindDocument,
+		Filename:   "budget.xlsx",
+		MIMEType:   AttachmentMIMEXLSX,
+		SizeBytes:  1024,
+		ContentURL: "/v1/attachments/att-1/content",
+		Status:     AttachmentStatusAttached,
+	})
+	if err != nil {
+		t.Fatalf("marshal AttachmentDTO: %v", err)
+	}
+	attStr := string(attRaw)
+	for _, forbidden := range []string{"storage_driver", "storage_bucket", "storage_key", "secret_access_key"} {
+		if strings.Contains(attStr, forbidden) {
+			t.Fatalf("AttachmentDTO must not expose %q: %s", forbidden, attStr)
+		}
+	}
+
+	// Admin AttachmentStorageConfigDTO must never include plaintext or ciphertext secret keys.
+	now := time.Now().UTC().Truncate(time.Second)
+	cfgDTO := AttachmentStorageConfigDTO{
+		Driver: AttachmentStorageDriverS3,
+		Source: AttachmentStorageSourceAdmin,
+		S3: &AttachmentStorageS3ConfigDTO{
+			Endpoint:             "https://s3.cn-east-1.qiniucs.com",
+			Region:               "cn-east-1",
+			Bucket:               "fairy-prod",
+			AccessKeyID:          "AKIA123456",
+			HasSecretKey:         true,
+			SecretKeyMasked:      "****9x2f",
+			KeyPrefix:            "fairy/attachments",
+			PathStyle:            false,
+			AllowPrivateEndpoint: false,
+		},
+		UpdatedAt: &now,
+	}
+	rawCfg, err := json.Marshal(cfgDTO)
+	if err != nil {
+		t.Fatalf("marshal AttachmentStorageConfigDTO: %v", err)
+	}
+	cfgStr := string(rawCfg)
+	for _, forbidden := range []string{"secret_access_key", "secret_access_key_ciphertext"} {
+		if strings.Contains(cfgStr, forbidden) {
+			t.Fatalf("AttachmentStorageConfigDTO must never expose %q: %s", forbidden, cfgStr)
+		}
+	}
+
+	settings := SystemSettingsDTO{AttachmentStorage: &cfgDTO}
+	rawSettings, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatalf("marshal SystemSettingsDTO: %v", err)
+	}
+	var decodedSettings SystemSettingsDTO
+	if err := json.Unmarshal(rawSettings, &decodedSettings); err != nil {
+		t.Fatalf("unmarshal SystemSettingsDTO: %v", err)
+	}
+	if decodedSettings.AttachmentStorage == nil ||
+		decodedSettings.AttachmentStorage.Driver != AttachmentStorageDriverS3 ||
+		decodedSettings.AttachmentStorage.Source != AttachmentStorageSourceAdmin ||
+		decodedSettings.AttachmentStorage.S3 == nil ||
+		!decodedSettings.AttachmentStorage.S3.HasSecretKey ||
+		decodedSettings.AttachmentStorage.S3.SecretKeyMasked != "****9x2f" {
+		t.Fatalf("unexpected decoded AttachmentStorage: %+v", decodedSettings.AttachmentStorage)
+	}
+
+	emptySettingsRaw, err := json.Marshal(SystemSettingsDTO{})
+	if err != nil {
+		t.Fatalf("marshal empty SystemSettingsDTO: %v", err)
+	}
+	if strings.Contains(string(emptySettingsRaw), "attachment_storage") {
+		t.Fatalf("expected attachment_storage omitted when nil, got %s", string(emptySettingsRaw))
+	}
+
+	if !AttachmentStorageDriverLocal.IsValid() || !AttachmentStorageDriverS3.IsValid() || AttachmentStorageDriver("gcs").IsValid() {
+		t.Fatal("unexpected AttachmentStorageDriver.IsValid() result")
+	}
+
+	testReq := TestAttachmentStorageRequest{
+		S3: &UpdateAttachmentStorageS3Request{
+			Endpoint:        "https://s3.cn-east-1.qiniucs.com",
+			Region:          "cn-east-1",
+			Bucket:          "fairy-prod",
+			AccessKeyID:     "AKIA123456",
+			SecretAccessKey: "super-secret",
+		},
+	}
+	if _, err := json.Marshal(testReq); err != nil {
+		t.Fatalf("marshal TestAttachmentStorageRequest: %v", err)
+	}
+	testResp := TestAttachmentStorageResponse{
+		OK:        true,
+		Stage:     "complete",
+		LatencyMs: 184,
+		Message:   "连接正常（184 ms）：读写删探针已通过",
+	}
+	respRaw, err := json.Marshal(testResp)
+	if err != nil {
+		t.Fatalf("marshal TestAttachmentStorageResponse: %v", err)
+	}
+	var decodedResp TestAttachmentStorageResponse
+	if err := json.Unmarshal(respRaw, &decodedResp); err != nil {
+		t.Fatalf("unmarshal TestAttachmentStorageResponse: %v", err)
+	}
+	if !decodedResp.OK || decodedResp.Stage != "complete" || decodedResp.LatencyMs != 184 {
+		t.Fatalf("unexpected decoded TestAttachmentStorageResponse: %+v", decodedResp)
+	}
+}

@@ -612,8 +612,8 @@ func TestEmbeddedMigration0017V29IdleTopicRouting(t *testing.T) {
 			sqlCount++
 		}
 	}
-	if sqlCount != 17 {
-		t.Fatalf("expected exactly 17 embedded SQL migrations, got %d", sqlCount)
+	if sqlCount < 17 {
+		t.Fatalf("expected at least 17 embedded SQL migrations, got %d", sqlCount)
 	}
 
 	raw, err := Files.ReadFile("0017_v29_idle_topic_routing.sql")
@@ -663,6 +663,59 @@ func TestEmbeddedMigration0017V29IdleTopicRouting(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedMigration0018V210Attachments(t *testing.T) {
+	entries, err := fs.ReadDir(Files, ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations dir: %v", err)
+	}
+	sqlCount := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			sqlCount++
+		}
+	}
+	if sqlCount != 18 {
+		t.Fatalf("expected exactly 18 embedded SQL migrations, got %d", sqlCount)
+	}
+
+	raw, err := Files.ReadFile("0018_v210_attachments.sql")
+	if err != nil {
+		t.Fatalf("read 0018_v210_attachments.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	if strings.Contains(upper, "CREATE EXTENSION") {
+		t.Errorf("0018_v210_attachments.sql must not introduce any CREATE EXTENSION statements")
+	}
+	if strings.Contains(upper, "CONCURRENTLY") {
+		t.Errorf("0018_v210_attachments.sql must not use CONCURRENTLY inside migration transaction")
+	}
+	if strings.Contains(sql, "nspname = 'public'") || strings.Contains(sql, "table_schema = 'public'") {
+		t.Errorf("0018_v210_attachments.sql must use current_schema(), not hardcoded 'public'")
+	}
+
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS is_encrypted BOOLEAN NOT NULL DEFAULT false",
+		"ADD COLUMN IF NOT EXISTS exif_oriented BOOLEAN NOT NULL DEFAULT false",
+		"ADD COLUMN IF NOT EXISTS text_encoding TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS storage_bucket TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE attachment_blob_gc",
+		"n.nspname = current_schema()",
+		"chk_attachments_text_encoding",
+		"'utf-8', 'utf-16le', 'utf-16be', 'gb18030'",
+		"chk_attachments_storage_driver_v210",
+		"'local', 's3', 'memory'",
+		"CREATE INDEX IF NOT EXISTS idx_attachment_blob_gc_driver_due",
+		"ON attachment_blob_gc (storage_driver, delete_after)",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0018_v210_attachments.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
 
 
 
