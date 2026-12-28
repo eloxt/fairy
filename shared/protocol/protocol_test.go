@@ -3,7 +3,9 @@ package protocol
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestCalculateCostUSDMicros_ExactIntegerMath(t *testing.T) {
@@ -692,5 +694,74 @@ func TestV27ModelAPIFormatAndSupportsCachingDefaults(t *testing.T) {
 	}
 	if explicitFalse.SupportsCaching == nil || *explicitFalse.SupportsCaching {
 		t.Fatalf("expected explicit false SupportsCaching pointer")
+	}
+}
+
+func TestV28MemoryExtractHealthAndMemoryDTOIsolation(t *testing.T) {
+	for _, st := range []MemoryExtractHealthStatus{
+		MemoryExtractHealthOK,
+		MemoryExtractHealthEmpty,
+		MemoryExtractHealthDegraded,
+	} {
+		if !st.IsValid() {
+			t.Fatalf("expected %q to be valid MemoryExtractHealthStatus", st)
+		}
+	}
+	if MemoryExtractHealthStatus("error").IsValid() {
+		t.Fatal("unexpected valid status for 'error'")
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	settings := SystemSettingsDTO{
+		MemoryExtractHealth: &MemoryExtractHealthDTO{
+			Status:              MemoryExtractHealthDegraded,
+			ConsecutiveFailures: 3,
+			LastFailureAt:       &now,
+			LastErrorSummary:    "记忆模型鉴权失败（403），请检查模型配置或 API Key",
+		},
+	}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatalf("marshal SystemSettingsDTO: %v", err)
+	}
+	var decoded SystemSettingsDTO
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal SystemSettingsDTO: %v", err)
+	}
+	if decoded.MemoryExtractHealth == nil ||
+		decoded.MemoryExtractHealth.Status != MemoryExtractHealthDegraded ||
+		decoded.MemoryExtractHealth.ConsecutiveFailures != 3 ||
+		decoded.MemoryExtractHealth.LastErrorSummary != "记忆模型鉴权失败（403），请检查模型配置或 API Key" {
+		t.Fatalf("unexpected decoded MemoryExtractHealth: %+v", decoded.MemoryExtractHealth)
+	}
+
+	// Verify omitempty when nil.
+	emptyRaw, err := json.Marshal(SystemSettingsDTO{})
+	if err != nil {
+		t.Fatalf("marshal empty SystemSettingsDTO: %v", err)
+	}
+	if strings.Contains(string(emptyRaw), "memory_extract_health") {
+		t.Fatalf("expected memory_extract_health to be omitted when nil, got %s", string(emptyRaw))
+	}
+
+	// Redline: ordinary user MemoryDTO must NOT expose any V2.8 internal technical fields.
+	memRaw, err := json.Marshal(MemoryDTO{
+		ID:      "m-1",
+		UserID:  "u-1",
+		Scope:   MemoryScopeGlobal,
+		Tier:    MemoryTierHot,
+		Status:  MemoryStatusActive,
+		Content: "喜欢喝拿铁",
+		Source:  MemorySourceAuto,
+		Version: 1,
+	})
+	if err != nil {
+		t.Fatalf("marshal MemoryDTO: %v", err)
+	}
+	memStr := string(memRaw)
+	for _, forbidden := range []string{"memory_kind", "access_count", "last_accessed_at", "valid_from", "valid_until", "superseded_by", "fact_group_id", "search_tokens"} {
+		if strings.Contains(memStr, forbidden) {
+			t.Fatalf("MemoryDTO must not expose internal field %q: %s", forbidden, memStr)
+		}
 	}
 }

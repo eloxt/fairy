@@ -402,18 +402,48 @@ type ToolOverflowStatsDTO struct {
 	LastGCFreedByte int64      `json:"last_gc_freed_bytes"`
 }
 
+// MemoryExtractHealthStatus represents the coarse runtime health of background memory extraction
+// surfaced strictly in the Admin System settings page (never exposed to ordinary users).
+type MemoryExtractHealthStatus string
+
+const (
+	MemoryExtractHealthOK       MemoryExtractHealthStatus = "ok"
+	MemoryExtractHealthEmpty    MemoryExtractHealthStatus = "empty"
+	MemoryExtractHealthDegraded MemoryExtractHealthStatus = "degraded"
+)
+
+func (s MemoryExtractHealthStatus) IsValid() bool {
+	switch s {
+	case MemoryExtractHealthOK, MemoryExtractHealthEmpty, MemoryExtractHealthDegraded:
+		return true
+	default:
+		return false
+	}
+}
+
+// MemoryExtractHealthDTO carries sanitized admin-only extraction health metadata.
+// LastErrorSummary MUST contain only sanitized single-line Chinese admin reason (zero keys/stacks).
+type MemoryExtractHealthDTO struct {
+	Status              MemoryExtractHealthStatus `json:"status"`
+	ConsecutiveFailures int                       `json:"consecutive_failures"`
+	LastSuccessAt       *time.Time                `json:"last_success_at,omitempty"`
+	LastFailureAt       *time.Time                `json:"last_failure_at,omitempty"`
+	LastErrorSummary    string                    `json:"last_error_summary,omitempty"`
+}
+
 type SystemSettingsDTO struct {
-	DefaultChatModelID      *string               `json:"default_chat_model_id,omitempty"`
-	ExtractModelID          *string               `json:"extract_model_id,omitempty"`
-	ContextCompactModelID   *string               `json:"context_compact_model_id,omitempty"`
-	EmbeddingModel          *EmbeddingModelConfig `json:"embedding_model,omitempty"`
-	MemoryBudget            MemoryBudgetConfig    `json:"memory_budget"`
-	SchedulePolicy          SchedulePolicyConfig  `json:"schedule_policy"`
-	WebSearch               *WebSearchConfigDTO   `json:"web_search,omitempty"`
-	ToolOverflowStats       *ToolOverflowStatsDTO `json:"tool_overflow_stats,omitempty"`
-	OutboundSSRFMode        OutboundSSRFMode      `json:"outbound_ssrf_mode"`
-	OutboundSSRFFakeIPCIDRs string                `json:"outbound_ssrf_fakeip_cidrs"`
-	UpdatedAt               *time.Time            `json:"updated_at,omitempty"`
+	DefaultChatModelID      *string                 `json:"default_chat_model_id,omitempty"`
+	ExtractModelID          *string                 `json:"extract_model_id,omitempty"`
+	ContextCompactModelID   *string                 `json:"context_compact_model_id,omitempty"`
+	EmbeddingModel          *EmbeddingModelConfig   `json:"embedding_model,omitempty"`
+	MemoryBudget            MemoryBudgetConfig      `json:"memory_budget"`
+	SchedulePolicy          SchedulePolicyConfig    `json:"schedule_policy"`
+	WebSearch               *WebSearchConfigDTO     `json:"web_search,omitempty"`
+	ToolOverflowStats       *ToolOverflowStatsDTO   `json:"tool_overflow_stats,omitempty"`
+	MemoryExtractHealth     *MemoryExtractHealthDTO `json:"memory_extract_health,omitempty"`
+	OutboundSSRFMode        OutboundSSRFMode        `json:"outbound_ssrf_mode"`
+	OutboundSSRFFakeIPCIDRs string                  `json:"outbound_ssrf_fakeip_cidrs"`
+	UpdatedAt               *time.Time              `json:"updated_at,omitempty"`
 }
 
 type UpdateSystemSettingsRequest struct {

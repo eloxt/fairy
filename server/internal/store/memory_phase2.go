@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/eloxt/fairy/server/internal/searchtok"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -94,6 +95,9 @@ func (m *MemoryStore) CreateMessage(_ context.Context, msg Message) (Message, er
 	if msg.UpdatedAt.IsZero() {
 		msg.UpdatedAt = now
 	}
+	if msg.SearchTokens == "" {
+		msg.SearchTokens = messageSearchTokens(msg.Content, msg.Status)
+	}
 	m.state.messages[msg.ID] = msg
 	return msg, nil
 }
@@ -136,6 +140,7 @@ func (m *MemoryStore) UpdateMessage(_ context.Context, msg Message) (Message, er
 	if !ok || existing.UserID != msg.UserID || existing.BotID != msg.BotID {
 		return Message{}, ErrNotFound
 	}
+	msg.SearchTokens = messageSearchTokens(msg.Content, msg.Status)
 	msg.UpdatedAt = time.Now().UTC()
 	m.state.messages[msg.ID] = msg
 	return msg, nil
@@ -338,7 +343,14 @@ func (m *MemoryStore) SearchMessages(_ context.Context, userID string, botID *st
 	if limit <= 0 {
 		limit = 20
 	}
-	hits := make([]MessageSearchHit, 0)
+	qTokens := searchtok.TokenizeQuery(q)
+	type cand struct {
+		msg     Message
+		botName string
+		docFreq map[string]float64
+	}
+	cands := make([]cand, 0)
+	docs := make([]map[string]float64, 0)
 	for _, msg := range m.state.messages {
 		if msg.UserID != userID {
 			continue
@@ -349,10 +361,6 @@ func (m *MemoryStore) SearchMessages(_ context.Context, userID string, botID *st
 		if msg.Status == protocol.MessageStatusSuperseded || msg.Status == protocol.MessageStatusFailed {
 			continue
 		}
-		score := lexicalScore(msg.Content, q)
-		if score <= 0 {
-			continue
-		}
 		botName := ""
 		if b, ok := m.state.bots[msg.BotID]; ok {
 			if b.DeletedAt != nil {
@@ -360,9 +368,31 @@ func (m *MemoryStore) SearchMessages(_ context.Context, userID string, botID *st
 			}
 			botName = b.Name
 		}
+		var freq map[string]float64
+		if strings.TrimSpace(msg.SearchTokens) != "" {
+			freq = searchtok.BuildTokenFreq(msg.SearchTokens)
+			if len(freq) > 0 {
+				docs = append(docs, freq)
+			}
+		}
+		cands = append(cands, cand{msg: msg, botName: botName, docFreq: freq})
+	}
+	idf := searchtok.BuildIDF(docs)
+
+	hits := make([]MessageSearchHit, 0)
+	for _, c := range cands {
+		var score float64
+		if len(c.docFreq) > 0 && len(qTokens) > 0 {
+			score = searchtok.ScoreLexicalMemoryStore(qTokens, c.docFreq, idf)
+		} else {
+			score = lexicalScore(c.msg.Content, q)
+		}
+		if score <= 0 {
+			continue
+		}
 		hits = append(hits, MessageSearchHit{
-			Message: msg,
-			BotName: botName,
+			Message: c.msg,
+			BotName: c.botName,
 			Score:   score,
 		})
 	}
@@ -393,6 +423,9 @@ func (m *MemoryStore) CreateTopicSegment(_ context.Context, seg TopicSegment) (T
 	}
 	if seg.CreatedAt.IsZero() {
 		seg.CreatedAt = now
+	}
+	if seg.SearchTokens == "" {
+		seg.SearchTokens = topicSegmentSearchTokens(seg.Summary, seg.KeyEntities)
 	}
 	seg.UpdatedAt = now
 	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
@@ -434,6 +467,7 @@ func (m *MemoryStore) UpdateTopicSegment(_ context.Context, seg TopicSegment) (T
 	if seg.CompactionState == "" {
 		seg.CompactionState = CompactionStateNormal
 	}
+	seg.SearchTokens = topicSegmentSearchTokens(seg.Summary, seg.KeyEntities)
 	seg.UpdatedAt = time.Now().UTC()
 	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
 	return cloneTopicSegment(seg), nil
@@ -464,53 +498,85 @@ func (m *MemoryStore) SearchTopicSegmentsHybrid(_ context.Context, userID, botID
 	if topK <= 0 {
 		topK = 15
 	}
+	candLimit := candidateLimitForTopK(topK)
 	type item struct {
 		seg   TopicSegment
 		score float64
 	}
-	var vecRank, lexRank []item
+	q := strings.TrimSpace(query)
+	qTokens := searchtok.TokenizeQuery(q)
+
+	var cands []TopicSegment
+	var docs []map[string]float64
+	docFreqByID := make(map[string]map[string]float64)
 	for _, seg := range m.state.topicSegments {
 		if seg.UserID != userID || seg.BotID != botID || seg.Status != TopicSegmentClosed || strings.TrimSpace(seg.Summary) == "" {
 			continue
 		}
+		cands = append(cands, seg)
+		if strings.TrimSpace(seg.SearchTokens) != "" {
+			if freq := searchtok.BuildTokenFreq(seg.SearchTokens); len(freq) > 0 {
+				docFreqByID[seg.ID] = freq
+				docs = append(docs, freq)
+			}
+		}
+	}
+	idf := searchtok.BuildIDF(docs)
+
+	var vecRank, lexRank []item
+	for _, seg := range cands {
 		if len(queryVec) > 0 && len(seg.Embedding) > 0 {
 			if sim := CosineSimilarity(queryVec, seg.Embedding); sim > 0.2 {
 				vecRank = append(vecRank, item{seg: seg, score: sim})
 			}
 		}
-		if ls := lexicalScore(seg.Summary+" "+strings.Join(seg.KeyEntities, " "), query); ls > 0 {
-			lexRank = append(lexRank, item{seg: seg, score: ls})
+		if q != "" {
+			var ls float64
+			if freq, ok := docFreqByID[seg.ID]; ok && len(qTokens) > 0 {
+				ls = searchtok.ScoreLexicalMemoryStore(qTokens, freq, idf)
+			} else {
+				ls = lexicalScore(seg.Summary+" "+strings.Join(seg.KeyEntities, " "), q)
+			}
+			if ls > 0 {
+				lexRank = append(lexRank, item{seg: seg, score: ls})
+			}
 		}
 	}
 	sort.Slice(vecRank, func(i, j int) bool { return vecRank[i].score > vecRank[j].score })
 	sort.Slice(lexRank, func(i, j int) bool { return lexRank[i].score > lexRank[j].score })
-	if len(vecRank) > topK {
-		vecRank = vecRank[:topK]
+	if len(vecRank) > candLimit {
+		vecRank = vecRank[:candLimit]
 	}
-	if len(lexRank) > topK {
-		lexRank = lexRank[:topK]
+	if len(lexRank) > candLimit {
+		lexRank = lexRank[:candLimit]
 	}
 
 	rrf := make(map[string]ScoredTopicSegment)
-	const k = 60.0
 	for idx, it := range vecRank {
 		cur := rrf[it.seg.ID]
-		cur.Segment = it.seg
-		cur.Score += 1.0 / (k + float64(idx+1))
+		cur.Segment = cloneTopicSegment(it.seg)
+		cur.Score += 1.0 / (rrfConstant + float64(idx+1))
 		rrf[it.seg.ID] = cur
 	}
 	for idx, it := range lexRank {
 		cur := rrf[it.seg.ID]
-		cur.Segment = it.seg
-		cur.Score += 1.0 / (k + float64(idx+1))
+		cur.Segment = cloneTopicSegment(it.seg)
+		cur.Score += 1.0 / (rrfConstant + float64(idx+1))
 		rrf[it.seg.ID] = cur
 	}
 
+	now := time.Now().UTC()
 	out := make([]ScoredTopicSegment, 0, len(rrf))
 	for _, v := range rrf {
+		v.Score = ComputeTopicSegmentScore(v.Score, v.Segment, now)
 		out = append(out, v)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].Segment.ID < out[j].Segment.ID
+	})
 	if len(out) > topK {
 		out = out[:topK]
 	}
@@ -538,14 +604,27 @@ func (m *MemoryStore) CreateMemory(_ context.Context, mem Memory) (Memory, error
 	if mem.Status == "" {
 		mem.Status = protocol.MemoryStatusActive
 	}
+	mem.MemoryKind = NormalizeMemoryKind(mem.MemoryKind, mem.ExpiresAt)
 	if mem.CreatedAt.IsZero() {
 		mem.CreatedAt = now
 	}
 	if mem.UpdatedAt.IsZero() {
 		mem.UpdatedAt = now
 	}
-	m.state.memories[mem.ID] = mem
-	return mem, nil
+	if mem.ValidFrom.IsZero() {
+		mem.ValidFrom = mem.CreatedAt
+	} else {
+		mem.ValidFrom = mem.ValidFrom.UTC()
+	}
+	if strings.TrimSpace(mem.FactGroupID) == "" {
+		mem.FactGroupID = mem.ID
+	}
+	if mem.SearchTokens == "" {
+		mem.SearchTokens = memorySearchTokens(mem.Content)
+	}
+	stored := cloneMemory(mem)
+	m.state.memories[mem.ID] = stored
+	return cloneMemory(stored), nil
 }
 
 func (m *MemoryStore) GetMemoryByID(_ context.Context, userID, memoryID string) (Memory, error) {
@@ -555,7 +634,7 @@ func (m *MemoryStore) GetMemoryByID(_ context.Context, userID, memoryID string) 
 	if !ok || mem.UserID != userID {
 		return Memory{}, ErrNotFound
 	}
-	return mem, nil
+	return cloneMemory(mem), nil
 }
 
 func (m *MemoryStore) ListMemories(_ context.Context, filter MemoryFilter) ([]Memory, error) {
@@ -568,6 +647,14 @@ func (m *MemoryStore) ListMemories(_ context.Context, filter MemoryFilter) ([]Me
 	statusSet := make(map[protocol.MemoryStatus]struct{}, len(filter.Statuses))
 	for _, st := range filter.Statuses {
 		statusSet[st] = struct{}{}
+	}
+	includeKindSet := make(map[MemoryKind]struct{}, len(filter.MemoryKinds))
+	for _, k := range filter.MemoryKinds {
+		includeKindSet[k] = struct{}{}
+	}
+	excludeKindSet := make(map[MemoryKind]struct{}, len(filter.ExcludeKinds))
+	for _, k := range filter.ExcludeKinds {
+		excludeKindSet[k] = struct{}{}
 	}
 	out := make([]Memory, 0)
 	for _, mem := range m.state.memories {
@@ -598,10 +685,30 @@ func (m *MemoryStore) ListMemories(_ context.Context, filter MemoryFilter) ([]Me
 				continue
 			}
 		}
+		kind := NormalizeMemoryKind(mem.MemoryKind, mem.ExpiresAt)
+		if len(includeKindSet) > 0 {
+			if _, ok := includeKindSet[kind]; !ok {
+				continue
+			}
+		}
+		if len(excludeKindSet) > 0 {
+			if _, excluded := excludeKindSet[kind]; excluded {
+				continue
+			}
+		}
+		if !filter.IncludeHistory {
+			if filter.IncludeExpired {
+				if mem.ValidUntil != nil && mem.Status != protocol.MemoryStatusExpired {
+					continue
+				}
+			} else if mem.ValidUntil != nil {
+				continue
+			}
+		}
 		if !filter.IncludeExpired && mem.ExpiresAt != nil && !mem.ExpiresAt.After(now) {
 			continue
 		}
-		out = append(out, mem)
+		out = append(out, cloneMemory(mem))
 	}
 	// Deterministic order for Prompt Caching stability: created_at ASC, id ASC.
 	sort.Slice(out, func(i, j int) bool {
@@ -621,12 +728,26 @@ func (m *MemoryStore) UpdateMemoryOptimistic(_ context.Context, mem Memory, expe
 		return Memory{}, ErrNotFound
 	}
 	if existing.Version != expectedVersion {
-		return existing, ErrConflict
+		return cloneMemory(existing), ErrConflict
 	}
+	mem.MemoryKind = NormalizeMemoryKind(mem.MemoryKind, mem.ExpiresAt)
+	mem.AccessCount = existing.AccessCount
+	mem.LastAccessedAt = existing.LastAccessedAt
+	if mem.ValidFrom.IsZero() {
+		mem.ValidFrom = existing.ValidFrom
+	}
+	if strings.TrimSpace(mem.FactGroupID) == "" {
+		mem.FactGroupID = existing.FactGroupID
+	}
+	if len(mem.Embedding) == 0 && len(existing.Embedding) > 0 {
+		mem.Embedding = existing.Embedding
+	}
+	mem.SearchTokens = memorySearchTokens(mem.Content)
 	mem.Version = existing.Version + 1
 	mem.UpdatedAt = time.Now().UTC()
-	m.state.memories[mem.ID] = mem
-	return mem, nil
+	stored := cloneMemory(mem)
+	m.state.memories[mem.ID] = stored
+	return cloneMemory(stored), nil
 }
 
 func (m *MemoryStore) UpdateMemoryForce(_ context.Context, mem Memory) (Memory, error) {
@@ -636,81 +757,44 @@ func (m *MemoryStore) UpdateMemoryForce(_ context.Context, mem Memory) (Memory, 
 	if !ok || existing.UserID != mem.UserID {
 		return Memory{}, ErrNotFound
 	}
+	mem.MemoryKind = NormalizeMemoryKind(mem.MemoryKind, mem.ExpiresAt)
+	mem.AccessCount = existing.AccessCount
+	mem.LastAccessedAt = existing.LastAccessedAt
+	if mem.ValidFrom.IsZero() {
+		mem.ValidFrom = existing.ValidFrom
+	}
+	if strings.TrimSpace(mem.FactGroupID) == "" {
+		mem.FactGroupID = existing.FactGroupID
+	}
+	if len(mem.Embedding) == 0 && len(existing.Embedding) > 0 {
+		mem.Embedding = existing.Embedding
+	}
+	mem.SearchTokens = memorySearchTokens(mem.Content)
 	if mem.Version <= existing.Version {
 		mem.Version = existing.Version + 1
 	}
 	mem.UpdatedAt = time.Now().UTC()
-	m.state.memories[mem.ID] = mem
-	return mem, nil
+	stored := cloneMemory(mem)
+	m.state.memories[mem.ID] = stored
+	return cloneMemory(stored), nil
 }
 
-func (m *MemoryStore) SearchColdMemoriesHybrid(_ context.Context, userID string, botID *string, query string, queryVec []float32, now time.Time, topK int) ([]ScoredMemory, error) {
-	unlock := m.lock()
-	defer unlock()
-	if now.IsZero() {
-		now = time.Now().UTC()
+func (m *MemoryStore) SearchColdMemoriesHybrid(ctx context.Context, userID string, botID *string, query string, queryVec []float32, now time.Time, topK int) ([]ScoredMemory, error) {
+	scope := protocol.MemoryScopeGlobal
+	if botID != nil && *botID != "" {
+		scope = protocol.MemoryScopeAll
 	}
-	if topK <= 0 {
-		topK = 15
-	}
-	type item struct {
-		mem   Memory
-		score float64
-	}
-	var vecRank, lexRank []item
-	for _, mem := range m.state.memories {
-		if mem.UserID != userID || mem.Tier != protocol.MemoryTierCold || mem.Status != protocol.MemoryStatusActive {
-			continue
-		}
-		if mem.ExpiresAt != nil && !mem.ExpiresAt.After(now) {
-			continue
-		}
-		if mem.BotID != nil {
-			if botID == nil || *mem.BotID != *botID {
-				continue
-			}
-		}
-		if len(queryVec) > 0 && len(mem.Embedding) > 0 {
-			if sim := CosineSimilarity(queryVec, mem.Embedding); sim > 0.2 {
-				vecRank = append(vecRank, item{mem: mem, score: sim})
-			}
-		}
-		if ls := lexicalScore(mem.Content, query); ls > 0 {
-			lexRank = append(lexRank, item{mem: mem, score: ls})
-		}
-	}
-	sort.Slice(vecRank, func(i, j int) bool { return vecRank[i].score > vecRank[j].score })
-	sort.Slice(lexRank, func(i, j int) bool { return lexRank[i].score > lexRank[j].score })
-	if len(vecRank) > topK {
-		vecRank = vecRank[:topK]
-	}
-	if len(lexRank) > topK {
-		lexRank = lexRank[:topK]
-	}
-
-	rrf := make(map[string]ScoredMemory)
-	const k = 60.0
-	for idx, it := range vecRank {
-		cur := rrf[it.mem.ID]
-		cur.Memory = it.mem
-		cur.Score += 1.0 / (k + float64(idx+1))
-		rrf[it.mem.ID] = cur
-	}
-	for idx, it := range lexRank {
-		cur := rrf[it.mem.ID]
-		cur.Memory = it.mem
-		cur.Score += 1.0 / (k + float64(idx+1))
-		rrf[it.mem.ID] = cur
-	}
-	out := make([]ScoredMemory, 0, len(rrf))
-	for _, v := range rrf {
-		out = append(out, v)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
-	if len(out) > topK {
-		out = out[:topK]
-	}
-	return out, nil
+	return m.SearchMemoriesHybridV28(ctx, MemorySearchOptions{
+		UserID:         userID,
+		BotID:          botID,
+		Scope:          scope,
+		Tiers:          []protocol.MemoryTier{protocol.MemoryTierCold},
+		Query:          query,
+		QueryVec:       queryVec,
+		IncludeHistory: false,
+		Now:            now,
+		TopK:           topK,
+	})
 }
 
 func (m *MemoryStore) SweepExpiredMemories(_ context.Context, now time.Time) (int64, error) {

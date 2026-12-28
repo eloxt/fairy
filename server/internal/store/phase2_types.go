@@ -31,6 +31,7 @@ type Message struct {
 	TodoItems           []protocol.TodoItemDTO
 	SentTimezone        string
 	TimeClues           []TimeClueDTO
+	SearchTokens        string
 	TokenCount          int
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
@@ -178,6 +179,8 @@ type TopicSegment struct {
 	LastPromptEstTokens       int64
 	LastPromptWasCompacted    bool
 	ToolClearMarks            []ToolClearMark
+	ProceduralSnapshot        string
+	SearchTokens              string
 	Status                    TopicSegmentStatus
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time
@@ -207,6 +210,14 @@ type Memory struct {
 	ArchivedReason  string
 	MergedIntoID    *string
 	SleepRunID      *string
+	MemoryKind      MemoryKind
+	AccessCount     int
+	LastAccessedAt  *time.Time
+	ValidFrom       time.Time
+	ValidUntil      *time.Time
+	SupersededBy    *string
+	FactGroupID     string
+	SearchTokens    string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
@@ -246,7 +257,10 @@ type MemoryFilter struct {
 	BotID          *string
 	Tier           *protocol.MemoryTier
 	Statuses       []protocol.MemoryStatus
+	MemoryKinds    []MemoryKind
+	ExcludeKinds   []MemoryKind
 	IncludeExpired bool
+	IncludeHistory bool
 	Now            time.Time
 }
 
