@@ -1,6 +1,9 @@
 package protocol
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type ModelProvider string
 
@@ -10,6 +13,76 @@ const (
 	ProviderGemini       ModelProvider = "gemini"
 	ProviderEmbedding    ModelProvider = "embedding"
 )
+
+type ModelAPIFormat string
+
+const (
+	ModelAPIFormatAuto            ModelAPIFormat = "auto"
+	ModelAPIFormatOpenAIChat      ModelAPIFormat = "openai_chat"
+	ModelAPIFormatOpenAIResponses ModelAPIFormat = "openai_responses"
+)
+
+func (f ModelAPIFormat) IsValid() bool {
+	switch f {
+	case ModelAPIFormatAuto, ModelAPIFormatOpenAIChat, ModelAPIFormatOpenAIResponses:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeModelAPIFormat trims/lowercases raw and maps empty string to "auto".
+func NormalizeModelAPIFormat(raw string) ModelAPIFormat {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return ModelAPIFormatAuto
+	}
+	return ModelAPIFormat(v)
+}
+
+// BoolPtr returns a pointer to b for optional boolean protocol fields.
+func BoolPtr(b bool) *bool {
+	return &b
+}
+
+// InferDefaultSupportsCaching returns true for known prompt-cache-capable chat model families
+// (Claude 3.5+/4, Gemini 2.0/2.5/3, GPT-4o/4.1/5, o3/o4, DeepSeek), stripping common gateway prefixes.
+func InferDefaultSupportsCaching(provider ModelProvider, providerModelID string) bool {
+	if !provider.IsChatProvider() {
+		return false
+	}
+	id := strings.ToLower(strings.TrimSpace(providerModelID))
+	if idx := strings.LastIndex(id, "/"); idx >= 0 {
+		id = id[idx+1:]
+	}
+	if id == "" {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(id, "claude-3-5"),
+		strings.HasPrefix(id, "claude-3.5"),
+		strings.HasPrefix(id, "claude-3-7"),
+		strings.HasPrefix(id, "claude-3.7"),
+		strings.HasPrefix(id, "claude-4"),
+		strings.HasPrefix(id, "claude-sonnet-4"),
+		strings.HasPrefix(id, "claude-opus-4"),
+		strings.HasPrefix(id, "claude-haiku-4"):
+		return provider == ProviderAnthropic || provider == ProviderOpenAICompat
+	case strings.HasPrefix(id, "gemini-2.0"),
+		strings.HasPrefix(id, "gemini-2.5"),
+		strings.HasPrefix(id, "gemini-3"):
+		return provider == ProviderGemini || provider == ProviderOpenAICompat
+	case strings.HasPrefix(id, "gpt-4o"),
+		strings.HasPrefix(id, "gpt-4.1"),
+		strings.HasPrefix(id, "gpt-5"),
+		strings.HasPrefix(id, "o3"),
+		strings.HasPrefix(id, "o4"),
+		strings.HasPrefix(id, "deepseek-"):
+		return provider == ProviderOpenAICompat
+	default:
+		return false
+	}
+}
 
 func (p ModelProvider) IsValid() bool {
 	switch p {
@@ -45,6 +118,7 @@ type ModelDTO struct {
 	ID                    string        `json:"id"`
 	Provider              ModelProvider `json:"provider"`
 	ProviderModelID       string        `json:"provider_model_id"`
+	APIFormat             string        `json:"api_format,omitempty"`
 	DisplayName           string        `json:"display_name"`
 	SupportsTools         bool          `json:"supports_tools"`
 	SupportsCaching       bool          `json:"supports_caching"`
@@ -75,12 +149,13 @@ type AdminModelDTO struct {
 type CreateModelRequest struct {
 	Provider              ModelProvider `json:"provider"`
 	ProviderModelID       string        `json:"provider_model_id"`
+	APIFormat             string        `json:"api_format,omitempty"`
 	BaseURL               *string       `json:"base_url,omitempty"`
 	APIKey                string        `json:"api_key,omitempty"`
 	APIKeyRef             string        `json:"api_key_ref,omitempty"`
 	DisplayName           string        `json:"display_name"`
 	SupportsTools         bool          `json:"supports_tools"`
-	SupportsCaching       bool          `json:"supports_caching"`
+	SupportsCaching       *bool         `json:"supports_caching,omitempty"`
 	SupportsVision        bool          `json:"supports_vision"`
 	ContextWindow         int           `json:"context_window"`
 	MaxOutputTokens       int           `json:"max_output_tokens"`
@@ -96,6 +171,7 @@ type CreateModelRequest struct {
 type UpdateModelRequest struct {
 	Provider              *ModelProvider `json:"provider,omitempty"`
 	ProviderModelID       *string        `json:"provider_model_id,omitempty"`
+	APIFormat             *string        `json:"api_format,omitempty"`
 	BaseURL               *string        `json:"base_url,omitempty"`
 	APIKey                *string        `json:"api_key,omitempty"`
 	APIKeyRef             *string        `json:"api_key_ref,omitempty"`

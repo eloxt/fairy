@@ -458,4 +458,50 @@ func TestEmbeddedMigration0014V26MCPStreamableOAuthSSRF(t *testing.T) {
 	}
 }
 
+func TestEmbeddedMigration0015V27ContextKVCache(t *testing.T) {
+	raw, err := Files.ReadFile("0015_v27_context_kv_cache.sql")
+	if err != nil {
+		t.Fatalf("read 0015_v27_context_kv_cache.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0015_v27_context_kv_cache.sql must not introduce any CREATE EXTENSION statements")
+	}
+	if strings.Contains(sql, "nspname = 'public'") || strings.Contains(sql, "table_schema = 'public'") {
+		t.Errorf("0015_v27_context_kv_cache.sql must use current_schema(), not hardcoded 'public'")
+	}
+	required := []string{
+		"CREATE TABLE IF NOT EXISTS message_turn_contexts",
+		"message_id       UUID        PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE",
+		"idx_message_turn_contexts_user_bot",
+		"idx_message_turn_contexts_segment",
+		"ADD COLUMN IF NOT EXISTS compacted_through_seq",
+		"ADD COLUMN IF NOT EXISTS compaction_summary",
+		"ADD COLUMN IF NOT EXISTS compaction_state",
+		"ADD COLUMN IF NOT EXISTS compaction_count",
+		"ADD COLUMN IF NOT EXISTS last_prompt_input_tokens",
+		"ADD COLUMN IF NOT EXISTS last_prompt_est_tokens",
+		"ADD COLUMN IF NOT EXISTS last_prompt_was_compacted",
+		"ADD COLUMN IF NOT EXISTS tool_clear_marks",
+		"chk_topic_segments_compaction_state",
+		"CHECK (compaction_state IN ('normal', 'verify', 'suspended'))",
+		"CREATE TABLE IF NOT EXISTS message_tool_steps",
+		"CONSTRAINT uq_message_tool_steps_msg_step UNIQUE (assistant_message_id, step_index)",
+		"idx_message_tool_steps_lookup",
+		"idx_message_tool_steps_created_at",
+		"ADD COLUMN IF NOT EXISTS api_format TEXT NOT NULL DEFAULT 'auto'",
+		"chk_models_api_format",
+		"CHECK (api_format IN ('auto', 'openai_chat', 'openai_responses'))",
+		"n.nspname = current_schema()",
+		"SET supports_caching = true",
+		"WHERE supports_caching = false",
+		"regexp_replace(lower(btrim(provider_model_id)), '^.*/', '')",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0015_v27_context_kv_cache.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
 

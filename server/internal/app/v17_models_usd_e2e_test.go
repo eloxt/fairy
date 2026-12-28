@@ -264,7 +264,7 @@ func TestV17_E2E_Discover_Lookup_SingleActiveModel_BackgroundDecoupling_AndPureU
 		APIKey:                "sk-ant-main-3333",
 		DisplayName:           "Claude Sonnet 4",
 		SupportsTools:         true,
-		SupportsCaching:       true,
+		SupportsCaching:       protocol.BoolPtr(true),
 		ContextWindow:         200000,
 		MaxOutputTokens:       64000,
 		PriceInputMicros:      3_000_000,

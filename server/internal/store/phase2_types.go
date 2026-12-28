@@ -100,6 +100,65 @@ const (
 	TopicSegmentClosed TopicSegmentStatus = "closed"
 )
 
+const (
+	CompactionStateNormal    = "normal"
+	CompactionStateVerify    = "verify"
+	CompactionStateSuspended = "suspended"
+	MaxTopicToolClearMarks   = 32
+)
+
+type ToolClearMark struct {
+	ToolCallID string    `json:"tool_call_id"`
+	ToolSeq    int64     `json:"tool_seq"`
+	ClearedAt  time.Time `json:"cleared_at"`
+}
+
+type TopicSegmentCompactionPatch struct {
+	CompactedThroughSeq int64
+	CompactionSummary   string
+	CompactionState     string // Optional: "", "normal", "verify", "suspended"
+	IncrementCount      bool
+}
+
+type MessageTurnContext struct {
+	MessageID       string    `json:"message_id"`
+	UserID          string    `json:"user_id"`
+	BotID           string    `json:"bot_id"`
+	SegmentID       *string   `json:"segment_id,omitempty"`
+	MemoryBlock     string    `json:"memory_block"`
+	DynamicBlock    string    `json:"dynamic_block"`
+	AttachmentBlock string    `json:"attachment_block"`
+	OnceTags        []string  `json:"once_tags,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type PersistedToolCall struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type PersistedToolResult struct {
+	ToolCallID    string `json:"tool_call_id"`
+	ToolName      string `json:"tool_name"`
+	Content       string `json:"content"`
+	IsError       bool   `json:"is_error,omitempty"`
+	ToolSeq       int64  `json:"tool_seq,omitempty"`
+	OverflowRefID string `json:"overflow_ref_id,omitempty"`
+}
+
+type MessageToolStep struct {
+	ID                 string                `json:"id"`
+	UserID             string                `json:"user_id"`
+	BotID              string                `json:"bot_id"`
+	AssistantMessageID string                `json:"assistant_message_id"`
+	StepIndex          int                   `json:"step_index"`
+	AssistantText      string                `json:"assistant_text"`
+	ToolCalls          []PersistedToolCall   `json:"tool_calls"`
+	ToolResults        []PersistedToolResult `json:"tool_results"`
+	CreatedAt          time.Time             `json:"created_at"`
+}
+
 type TopicSegment struct {
 	ID                        string
 	BotID                     string
@@ -111,6 +170,14 @@ type TopicSegment struct {
 	Embedding                 []float32
 	LoadedTools               []string
 	ToolOutputsClearedThrough int64
+	CompactedThroughSeq       int64
+	CompactionSummary         string
+	CompactionState           string
+	CompactionCount           int
+	LastPromptInputTokens     int64
+	LastPromptEstTokens       int64
+	LastPromptWasCompacted    bool
+	ToolClearMarks            []ToolClearMark
 	Status                    TopicSegmentStatus
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time

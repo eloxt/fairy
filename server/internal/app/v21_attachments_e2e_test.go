@@ -92,7 +92,7 @@ func newV21TestEnv(t *testing.T, fp *llm.FakeProvider, attStorage attachment.Att
 		ProviderModelID: "claude-sonnet-4",
 		DisplayName:     "Claude Sonnet 4",
 		SupportsTools:   true,
-		SupportsCaching: true,
+		SupportsCaching: protocol.BoolPtr(true),
 		SupportsVision:  supportsVision,
 		ContextWindow:   200000,
 		MaxOutputTokens: 4096,

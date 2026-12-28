@@ -1601,7 +1601,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					APIKeyRef:             trimmedKeyRef,
 					DisplayName:           dn,
 					SupportsTools:         tools,
-					SupportsCaching:       caching,
+					SupportsCaching:       &caching,
 					SupportsVision:        vision,
 					ContextWindow:         cw,
 					MaxOutputTokens:       mo,

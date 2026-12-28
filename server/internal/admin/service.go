@@ -501,6 +501,15 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 		}
 	}
 
+	apiFormat := protocol.NormalizeModelAPIFormat(req.APIFormat)
+	if !apiFormat.IsValid() {
+		return protocol.AdminModelDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid api_format; expected auto, openai_chat, or openai_responses")
+	}
+	supportsCaching := protocol.InferDefaultSupportsCaching(provider, req.ProviderModelID)
+	if req.SupportsCaching != nil {
+		supportsCaching = *req.SupportsCaching
+	}
+
 	// Single active chat model invariant:
 	// - an enabled chat model becomes the sole active/default model;
 	// - if no enabled chat model exists yet, automatically promote the created chat model so the system never remains in a 0-active state.
@@ -522,11 +531,12 @@ func (s *Service) CreateModel(ctx context.Context, req protocol.CreateModelReque
 		created, createErr = tx.CreateModel(ctx, store.Model{
 			Provider:              provider,
 			ProviderModelID:       strings.TrimSpace(req.ProviderModelID),
+			APIFormat:             string(apiFormat),
 			BaseURL:               baseURL,
 			APIKeyRef:             encryptedKeyRef,
 			DisplayName:           strings.TrimSpace(req.DisplayName),
 			SupportsTools:         req.SupportsTools,
-			SupportsCaching:       req.SupportsCaching,
+			SupportsCaching:       supportsCaching,
 			SupportsVision:        req.SupportsVision,
 			ContextWindow:         ctxWindow,
 			MaxOutputTokens:       maxOutput,
@@ -577,6 +587,13 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "provider_model_id cannot be empty")
 			}
 			existing.ProviderModelID = strings.TrimSpace(*req.ProviderModelID)
+		}
+		if req.APIFormat != nil {
+			apiFormat := protocol.NormalizeModelAPIFormat(*req.APIFormat)
+			if !apiFormat.IsValid() {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid api_format; expected auto, openai_chat, or openai_responses")
+			}
+			existing.APIFormat = string(apiFormat)
 		}
 		if req.BaseURL != nil {
 			trimmed := strings.TrimSpace(*req.BaseURL)

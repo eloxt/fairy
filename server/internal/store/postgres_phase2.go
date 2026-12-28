@@ -643,16 +643,20 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 	return hits, rows.Err()
 }
 
-const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, loaded_tools, tool_outputs_cleared_through, status, created_at, updated_at`
+const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, loaded_tools, tool_outputs_cleared_through, compacted_through_seq, compaction_summary, compaction_state, compaction_count, last_prompt_input_tokens, last_prompt_est_tokens, last_prompt_was_compacted, tool_clear_marks, status, created_at, updated_at`
 
 func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
 	var seg TopicSegment
 	var vecStr *string
 	var loadedRaw []byte
+	var clearMarksRaw []byte
 	var status string
 	err := row.Scan(
 		&seg.ID, &seg.BotID, &seg.UserID, &seg.StartSeq, &seg.EndSeq,
-		&seg.Summary, &seg.KeyEntities, &vecStr, &loadedRaw, &seg.ToolOutputsClearedThrough, &status, &seg.CreatedAt, &seg.UpdatedAt,
+		&seg.Summary, &seg.KeyEntities, &vecStr, &loadedRaw, &seg.ToolOutputsClearedThrough,
+		&seg.CompactedThroughSeq, &seg.CompactionSummary, &seg.CompactionState, &seg.CompactionCount,
+		&seg.LastPromptInputTokens, &seg.LastPromptEstTokens, &seg.LastPromptWasCompacted, &clearMarksRaw,
+		&status, &seg.CreatedAt, &seg.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TopicSegment{}, ErrNotFound
@@ -666,6 +670,15 @@ func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
 		if json.Unmarshal(loadedRaw, &loaded) == nil && len(loaded) > 0 {
 			seg.LoadedTools = loaded
 		}
+	}
+	if len(clearMarksRaw) > 0 && string(clearMarksRaw) != "null" {
+		var marks []ToolClearMark
+		if json.Unmarshal(clearMarksRaw, &marks) == nil && len(marks) > 0 {
+			seg.ToolClearMarks = marks
+		}
+	}
+	if seg.CompactionState == "" {
+		seg.CompactionState = CompactionStateNormal
 	}
 	seg.Status = TopicSegmentStatus(status)
 	return seg, nil
@@ -681,18 +694,37 @@ func (s *PostgresStore) CreateTopicSegment(ctx context.Context, seg TopicSegment
 	if seg.KeyEntities == nil {
 		seg.KeyEntities = []string{}
 	}
+	if seg.CompactionState == "" {
+		seg.CompactionState = CompactionStateNormal
+	}
 	loadedJSON := "[]"
 	if len(seg.LoadedTools) > 0 {
 		if raw, err := json.Marshal(seg.LoadedTools); err == nil {
 			loadedJSON = string(raw)
 		}
 	}
+	marksJSON := "[]"
+	if len(seg.ToolClearMarks) > 0 {
+		if raw, err := json.Marshal(seg.ToolClearMarks); err == nil {
+			marksJSON = string(raw)
+		}
+	}
 	return scanTopicSegment(s.db.QueryRow(ctx, `
-		INSERT INTO topic_segments (id, bot_id, user_id, start_seq, end_seq, summary, key_entities, embedding, loaded_tools, tool_outputs_cleared_through, status)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::vector, $9::jsonb, $10, $11)
+		INSERT INTO topic_segments (
+			id, bot_id, user_id, start_seq, end_seq, summary, key_entities, embedding,
+			loaded_tools, tool_outputs_cleared_through,
+			compacted_through_seq, compaction_summary, compaction_state, compaction_count,
+			last_prompt_input_tokens, last_prompt_est_tokens, last_prompt_was_compacted, tool_clear_marks,
+			status
+		)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::vector, $9::jsonb, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19)
 		RETURNING `+segmentSelectCols,
 		seg.ID, seg.BotID, seg.UserID, seg.StartSeq, seg.EndSeq,
-		seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding), loadedJSON, seg.ToolOutputsClearedThrough, string(seg.Status),
+		seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding),
+		loadedJSON, seg.ToolOutputsClearedThrough,
+		seg.CompactedThroughSeq, seg.CompactionSummary, seg.CompactionState, seg.CompactionCount,
+		seg.LastPromptInputTokens, seg.LastPromptEstTokens, seg.LastPromptWasCompacted, marksJSON,
+		string(seg.Status),
 	))
 }
 
@@ -720,18 +752,46 @@ func (s *PostgresStore) UpdateTopicSegment(ctx context.Context, seg TopicSegment
 	if seg.KeyEntities == nil {
 		seg.KeyEntities = []string{}
 	}
+	if seg.CompactionState == "" {
+		seg.CompactionState = CompactionStateNormal
+	}
 	loadedJSON := "[]"
 	if len(seg.LoadedTools) > 0 {
 		if raw, err := json.Marshal(seg.LoadedTools); err == nil {
 			loadedJSON = string(raw)
 		}
 	}
+	marksJSON := "[]"
+	if len(seg.ToolClearMarks) > 0 {
+		if raw, err := json.Marshal(seg.ToolClearMarks); err == nil {
+			marksJSON = string(raw)
+		}
+	}
 	return scanTopicSegment(s.db.QueryRow(ctx, `
 		UPDATE topic_segments
-		SET end_seq = $3, summary = $4, key_entities = $5, embedding = $6::vector, loaded_tools = $7::jsonb, tool_outputs_cleared_through = $8, status = $9, updated_at = now()
+		SET end_seq = $3,
+		    summary = $4,
+		    key_entities = $5,
+		    embedding = $6::vector,
+		    loaded_tools = $7::jsonb,
+		    tool_outputs_cleared_through = $8,
+		    compacted_through_seq = $9,
+		    compaction_summary = $10,
+		    compaction_state = $11,
+		    compaction_count = $12,
+		    last_prompt_input_tokens = $13,
+		    last_prompt_est_tokens = $14,
+		    last_prompt_was_compacted = $15,
+		    tool_clear_marks = $16::jsonb,
+		    status = $17,
+		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid
 		RETURNING `+segmentSelectCols,
-		seg.ID, seg.UserID, seg.EndSeq, seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding), loadedJSON, seg.ToolOutputsClearedThrough, string(seg.Status),
+		seg.ID, seg.UserID, seg.EndSeq, seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding),
+		loadedJSON, seg.ToolOutputsClearedThrough,
+		seg.CompactedThroughSeq, seg.CompactionSummary, seg.CompactionState, seg.CompactionCount,
+		seg.LastPromptInputTokens, seg.LastPromptEstTokens, seg.LastPromptWasCompacted, marksJSON,
+		string(seg.Status),
 	))
 }
 

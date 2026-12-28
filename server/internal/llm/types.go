@@ -155,16 +155,19 @@ func (u TokenUsage) IsZero() bool {
 }
 
 type StreamRequest struct {
-	Model               store.Model
-	SystemPrefix        string
-	SystemDynamic       string // Dynamic system block (e.g. [可用能力概览]); kept outside cached SystemPrefix block 0
-	CacheKey            string // Anonymized prompt cache routing key (e.g. sha256(user:bot:seg)[:24])
-	Tools               []ToolDefinition
-	Messages            []ChatMessage
-	MaxTokens           int
-	Temperature         *float64
-	DisableThinking     bool // Background auxiliary calls always set true
-	DisableCacheControl bool // Relay compatibility downgrade switch
+	Model                store.Model
+	SystemPrefix         string
+	SystemDynamic        string // Dynamic system block (e.g. [可用能力概览]); kept outside cached SystemPrefix block 0
+	CacheKey             string // Anonymized prompt cache routing key (e.g. fairy_<sha256(user:bot)[:24]>)
+	PromptCacheRetention string // Optional OpenAI prompt_cache_retention value (e.g. "24h")
+	ToolChoice           string // Optional tool_choice override ("", "auto", "none")
+	SupportsCaching      bool   // Optional request-level prompt caching override (providers also inspect Model.SupportsCaching)
+	Tools                []ToolDefinition
+	Messages             []ChatMessage
+	MaxTokens            int
+	Temperature          *float64
+	DisableThinking      bool // Background auxiliary calls always set true
+	DisableCacheControl  bool // Relay compatibility downgrade switch
 }
 
 // CombineSystemPrompt joins SystemPrefix and SystemDynamic for providers that accept a single system text block.

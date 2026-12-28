@@ -91,7 +91,7 @@ func newV24ATestEnv(
 		ProviderModelID: "claude-sonnet-4",
 		DisplayName:     "Claude Sonnet 4",
 		SupportsTools:   true,
-		SupportsCaching: true,
+		SupportsCaching: protocol.BoolPtr(true),
 		ContextWindow:   200000,
 		MaxOutputTokens: 4096,
 		IsDefault:       true,

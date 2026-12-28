@@ -630,3 +630,67 @@ func TestV23SchedulesAndScheduledRunUsageSerialization(t *testing.T) {
 		t.Fatalf("unexpected default schedule policy: %+v", pol)
 	}
 }
+
+func TestV27ModelAPIFormatAndSupportsCachingDefaults(t *testing.T) {
+	if NormalizeModelAPIFormat("") != ModelAPIFormatAuto {
+		t.Fatalf("empty api_format should normalize to auto")
+	}
+	if NormalizeModelAPIFormat(" OpenAI_Responses ") != ModelAPIFormatOpenAIResponses {
+		t.Fatalf("expected openai_responses normalization")
+	}
+	if !ModelAPIFormatAuto.IsValid() || !ModelAPIFormatOpenAIChat.IsValid() || !ModelAPIFormatOpenAIResponses.IsValid() {
+		t.Fatalf("expected built-in ModelAPIFormat values to be valid")
+	}
+	if ModelAPIFormat("legacy_v1").IsValid() {
+		t.Fatalf("unexpected valid api_format")
+	}
+
+	// InferDefaultSupportsCaching matrix
+	cases := []struct {
+		provider ModelProvider
+		modelID  string
+		want     bool
+	}{
+		{ProviderAnthropic, "claude-sonnet-4-20250514", true},
+		{ProviderAnthropic, "claude-3-5-sonnet-20241022", true},
+		{ProviderAnthropic, "claude-3-7-sonnet", true},
+		{ProviderOpenAICompat, "anthropic/claude-sonnet-4", true},
+		{ProviderOpenAICompat, "openai/gpt-4o-mini", true},
+		{ProviderOpenAICompat, "gpt-4.1", true},
+		{ProviderOpenAICompat, "gpt-5", true},
+		{ProviderOpenAICompat, "o3-mini", true},
+		{ProviderOpenAICompat, "o4-mini", true},
+		{ProviderOpenAICompat, "deepseek/deepseek-chat", true},
+		{ProviderGemini, "gemini-2.5-pro", true},
+		{ProviderGemini, "gemini-3-flash-preview", true},
+		{ProviderOpenAICompat, "google/gemini-2.5-flash", true},
+		{ProviderOpenAICompat, "gpt-3.5-turbo", false},
+		{ProviderOpenAICompat, "meta-llama/llama-3.3-70b", false},
+		{ProviderEmbedding, "text-embedding-3-small", false},
+	}
+	for _, tc := range cases {
+		if got := InferDefaultSupportsCaching(tc.provider, tc.modelID); got != tc.want {
+			t.Errorf("InferDefaultSupportsCaching(%q, %q) = %v, want %v", tc.provider, tc.modelID, got, tc.want)
+		}
+	}
+
+	// CreateModelRequest JSON unmarshaling distinguishes omitted SupportsCaching (nil) vs explicit false/true.
+	var omitted CreateModelRequest
+	if err := json.Unmarshal([]byte(`{"provider":"openai_compat","provider_model_id":"gpt-5","display_name":"GPT-5","api_format":"openai_responses"}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted CreateModelRequest: %v", err)
+	}
+	if omitted.SupportsCaching != nil {
+		t.Fatalf("expected nil SupportsCaching when omitted, got %v", *omitted.SupportsCaching)
+	}
+	if omitted.APIFormat != string(ModelAPIFormatOpenAIResponses) {
+		t.Fatalf("expected api_format=openai_responses, got %q", omitted.APIFormat)
+	}
+
+	var explicitFalse CreateModelRequest
+	if err := json.Unmarshal([]byte(`{"provider":"openai_compat","provider_model_id":"gpt-5","display_name":"GPT-5","supports_caching":false}`), &explicitFalse); err != nil {
+		t.Fatalf("unmarshal explicit false CreateModelRequest: %v", err)
+	}
+	if explicitFalse.SupportsCaching == nil || *explicitFalse.SupportsCaching {
+		t.Fatalf("expected explicit false SupportsCaching pointer")
+	}
+}

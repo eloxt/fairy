@@ -806,7 +806,7 @@ func TestV24B_E2E_ScreenCaptureMultimodal_TieredVsAllowAllReceipt_AndApprovalSto
 		DisplayName:     "Claude Sonnet 4 Vision",
 		SupportsVision:  true,
 		SupportsTools:   true,
-		SupportsCaching: true,
+		SupportsCaching: protocol.BoolPtr(true),
 		ContextWindow:   200000,
 		MaxOutputTokens: 4096,
 		IsEnabled:       true,

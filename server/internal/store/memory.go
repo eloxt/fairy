@@ -76,6 +76,8 @@ type memState struct {
 	toolQuestions        map[string]ToolQuestion
 	memorySleepRuns      map[string]MemorySleepRun
 	scheduledSends       map[string]BotScheduledSend
+	messageTurnContexts  map[string]MessageTurnContext // key: message_id
+	messageToolSteps     map[string]MessageToolStep    // key: step id
 }
 
 func newMemState() *memState {
@@ -141,6 +143,8 @@ func newMemState() *memState {
 		toolQuestions:        make(map[string]ToolQuestion),
 		memorySleepRuns:      make(map[string]MemorySleepRun),
 		scheduledSends:       make(map[string]BotScheduledSend),
+		messageTurnContexts:  make(map[string]MessageTurnContext),
+		messageToolSteps:     make(map[string]MessageToolStep),
 	}
 }
 
@@ -180,6 +184,8 @@ func (s *memState) clone() *memState {
 		toolQuestions:        make(map[string]ToolQuestion, len(s.toolQuestions)),
 		memorySleepRuns:      make(map[string]MemorySleepRun, len(s.memorySleepRuns)),
 		scheduledSends:       make(map[string]BotScheduledSend, len(s.scheduledSends)),
+		messageTurnContexts:  make(map[string]MessageTurnContext, len(s.messageTurnContexts)),
+		messageToolSteps:     make(map[string]MessageToolStep, len(s.messageToolSteps)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -252,6 +258,9 @@ func (s *memState) clone() *memState {
 		v.KeyEntities = append([]string(nil), v.KeyEntities...)
 		v.Embedding = append([]float32(nil), v.Embedding...)
 		v.LoadedTools = append([]string(nil), v.LoadedTools...)
+		if len(v.ToolClearMarks) > 0 {
+			v.ToolClearMarks = append([]ToolClearMark(nil), v.ToolClearMarks...)
+		}
 		cp.topicSegments[k] = v
 	}
 	for k, v := range s.blocklist {
@@ -309,6 +318,12 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.scheduledSends {
 		cp.scheduledSends[k] = cloneBotScheduledSend(v)
+	}
+	for k, v := range s.messageTurnContexts {
+		cp.messageTurnContexts[k] = cloneMessageTurnContext(v)
+	}
+	for k, v := range s.messageToolSteps {
+		cp.messageToolSteps[k] = cloneMessageToolStep(v)
 	}
 	return cp
 }
@@ -808,6 +823,7 @@ func (m *MemoryStore) CreateModel(_ context.Context, mod Model) (Model, error) {
 	if mod.ID == "" {
 		mod.ID = uuid.NewString()
 	}
+	mod.APIFormat = string(protocol.NormalizeModelAPIFormat(mod.APIFormat))
 	if mod.CreatedAt.IsZero() {
 		mod.CreatedAt = now
 	}
@@ -893,6 +909,7 @@ func (m *MemoryStore) UpdateModel(_ context.Context, mod Model) (Model, error) {
 	if _, ok := m.state.models[mod.ID]; !ok {
 		return Model{}, ErrNotFound
 	}
+	mod.APIFormat = string(protocol.NormalizeModelAPIFormat(mod.APIFormat))
 	now := time.Now().UTC()
 	if mod.Provider != protocol.ProviderEmbedding {
 		if mod.IsEnabled {
@@ -1158,6 +1175,17 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 	for id, msg := range m.state.messages {
 		if msg.UserID == userID && msg.BotID == botID {
 			delete(m.state.messages, id)
+			delete(m.state.messageTurnContexts, id)
+		}
+	}
+	for id, tc := range m.state.messageTurnContexts {
+		if tc.UserID == userID && tc.BotID == botID {
+			delete(m.state.messageTurnContexts, id)
+		}
+	}
+	for id, st := range m.state.messageToolSteps {
+		if st.UserID == userID && st.BotID == botID {
+			delete(m.state.messageToolSteps, id)
 		}
 	}
 	for id, q := range m.state.toolQuestions {
