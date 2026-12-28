@@ -98,6 +98,7 @@ func renderAdminViewBody(sh *ShellUI) {
 								ctx := sh.App.SessionContext()
 								_, _, _ = sh.App.LoadAdminSystemSettings(ctx)
 								_, _ = sh.App.LoadAdminWebSearchConfig(ctx)
+								_, _ = sh.App.LoadAdminAttachmentStorage(ctx)
 							}()
 						}
 					})
@@ -2319,23 +2320,94 @@ func isWebSearchConfigured(cfg *protocol.WebSearchConfigDTO) bool {
 	return cfg.HasAPIKey
 }
 
+func currentAttachmentStorageConfig(sh *ShellUI, peek bool) *protocol.AttachmentStorageConfigDTO {
+	if sh == nil || sh.App == nil || sh.App.AdminSettings == nil {
+		return nil
+	}
+	var st *protocol.SystemSettingsDTO
+	if peek {
+		st = sh.App.AdminSettings.Peek()
+	} else {
+		st = sh.App.AdminSettings.Get()
+	}
+	if st == nil {
+		return nil
+	}
+	return st.AttachmentStorage
+}
+
+func normalizeAttachmentEndpointCompare(raw string) string {
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), "/")
+}
+
+type attStorageServerFingerprint struct {
+	Present         bool
+	Driver          protocol.AttachmentStorageDriver
+	Source          protocol.AttachmentStorageSource
+	HasS3           bool
+	Endpoint        string
+	Region          string
+	Bucket          string
+	AccessKeyID     string
+	HasSecretKey    bool
+	SecretKeyMasked string
+	KeyPrefix       string
+	PathStyle       bool
+	AllowPrivate    bool
+	UpdatedAtUnix   int64
+}
+
+func fingerprintAttachmentStorage(cfg *protocol.AttachmentStorageConfigDTO) attStorageServerFingerprint {
+	if cfg == nil {
+		return attStorageServerFingerprint{}
+	}
+	fp := attStorageServerFingerprint{
+		Present: true,
+		Driver:  model.NormalizeAttachmentStorageDriver(cfg.Driver),
+		Source:  cfg.Source,
+	}
+	if cfg.UpdatedAt != nil {
+		fp.UpdatedAtUnix = cfg.UpdatedAt.UnixNano()
+	}
+	if cfg.S3 != nil {
+		fp.HasS3 = true
+		fp.Endpoint = cfg.S3.Endpoint
+		fp.Region = cfg.S3.Region
+		fp.Bucket = cfg.S3.Bucket
+		fp.AccessKeyID = cfg.S3.AccessKeyID
+		fp.HasSecretKey = cfg.S3.HasSecretKey
+		fp.SecretKeyMasked = cfg.S3.SecretKeyMasked
+		fp.KeyPrefix = cfg.S3.KeyPrefix
+		fp.PathStyle = cfg.S3.PathStyle
+		fp.AllowPrivate = cfg.S3.AllowPrivateEndpoint
+	}
+	return fp
+}
+
 func renderAdminSettingsTab(sh *ShellUI) {
 	tabAlive := true
 	var ssrfTabAlive atomic.Bool
 	ssrfTabAlive.Store(true)
+	var attTabAlive atomic.Bool
+	attTabAlive.Store(true)
 	var saveGen uint64
 	var sleepSaveGen uint64
 	var wsSaveGen uint64
 	var wsTestGen uint64
 	var ssrfSaveGen uint64
+	var attSaveGen uint64
+	var attTestGen uint64
 	ui.OnCleanup(func() {
 		tabAlive = false
 		ssrfTabAlive.Store(false)
+		attTabAlive.Store(false)
 		saveGen++
 		sleepSaveGen++
 		wsSaveGen++
 		wsTestGen++
 		ssrfSaveGen++
+		attSaveGen++
+		attTestGen++
 	})
 	currentAccountID := func() string {
 		if u := sh.App.CurrentUser.Peek(); u != nil {
@@ -2422,6 +2494,80 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	ssrfSavedNote := ui.NewSignal("")
 	ssrfErrNote := ui.NewSignal("")
 
+	// Attachment storage configuration signals (V2.10 D5: Local disk + S3/Qiniu/R2/OSS/MinIO)
+	initAttCfg := currentAttachmentStorageConfig(sh, true)
+	initAttDriver := protocol.AttachmentStorageDriverLocal
+	initAttEndpoint := ""
+	initAttRegion := ""
+	initAttBucket := ""
+	initAttAccessKey := ""
+	initAttKeyPrefix := ""
+	initAttPathStyle := false
+	initAttAllowPrivate := false
+	if initAttCfg != nil {
+		initAttDriver = model.NormalizeAttachmentStorageDriver(initAttCfg.Driver)
+		if initAttCfg.S3 != nil {
+			initAttEndpoint = initAttCfg.S3.Endpoint
+			initAttRegion = initAttCfg.S3.Region
+			initAttBucket = initAttCfg.S3.Bucket
+			initAttAccessKey = initAttCfg.S3.AccessKeyID
+			initAttKeyPrefix = initAttCfg.S3.KeyPrefix
+			initAttPathStyle = initAttCfg.S3.PathStyle
+			initAttAllowPrivate = initAttCfg.S3.AllowPrivateEndpoint
+		}
+	}
+	attDriverSig := ui.NewSignal(initAttDriver)
+	attEndpointSig := ui.NewSignal(initAttEndpoint)
+	attRegionSig := ui.NewSignal(initAttRegion)
+	attBucketSig := ui.NewSignal(initAttBucket)
+	attAccessKeySig := ui.NewSignal(initAttAccessKey)
+	attSecretKeySig := ui.NewSignal("")
+	attKeyPrefixSig := ui.NewSignal(initAttKeyPrefix)
+	attPathStyleSig := ui.NewSignal(initAttPathStyle)
+	attAllowPrivateSig := ui.NewSignal(initAttAllowPrivate)
+	attTesting := ui.NewSignal(false)
+	attSaving := ui.NewSignal(false)
+	attTestPassedSig := ui.NewSignal(false)
+	attTestSuccessMsg := ui.NewSignal("")
+	attTestErrMsg := ui.NewSignal("")
+	attSavedNote := ui.NewSignal("")
+	attErrNote := ui.NewSignal("")
+	attConfirmUnverified := ui.NewSignal(false)
+	attSyncingFromServer := false
+	lastAppliedAttFP := fingerprintAttachmentStorage(initAttCfg)
+
+	applyAttachmentStorageConfig := func(cfg *protocol.AttachmentStorageConfigDTO, force bool) {
+		if cfg == nil {
+			return
+		}
+		fp := fingerprintAttachmentStorage(cfg)
+		if !force && fp == lastAppliedAttFP {
+			return
+		}
+		lastAppliedAttFP = fp
+		attSyncingFromServer = true
+		attDriverSig.Set(model.NormalizeAttachmentStorageDriver(cfg.Driver))
+		if cfg.S3 != nil {
+			attEndpointSig.Set(cfg.S3.Endpoint)
+			attRegionSig.Set(cfg.S3.Region)
+			attBucketSig.Set(cfg.S3.Bucket)
+			attAccessKeySig.Set(cfg.S3.AccessKeyID)
+			attKeyPrefixSig.Set(cfg.S3.KeyPrefix)
+			attPathStyleSig.Set(cfg.S3.PathStyle)
+			attAllowPrivateSig.Set(cfg.S3.AllowPrivateEndpoint)
+		} else {
+			attEndpointSig.Set("")
+			attRegionSig.Set("")
+			attBucketSig.Set("")
+			attAccessKeySig.Set("")
+			attKeyPrefixSig.Set("")
+			attPathStyleSig.Set(false)
+			attAllowPrivateSig.Set(false)
+		}
+		attSecretKeySig.Set("")
+		attSyncingFromServer = false
+	}
+
 	applySettings := func(cfg *protocol.SystemSettingsDTO) {
 		if cfg == nil {
 			return
@@ -2470,6 +2616,47 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		if cfg != nil && cfg.WebSearch != nil && (sh.App.AdminWebSearchConfig == nil || sh.App.AdminWebSearchConfig.Peek() == nil) {
 			applyWebSearchConfig(cfg.WebSearch)
 		}
+		if cfg != nil && cfg.AttachmentStorage != nil {
+			applyAttachmentStorageConfig(cfg.AttachmentStorage, false)
+		}
+	})
+
+	type attS3DraftSnapshot struct {
+		Endpoint     string
+		Region       string
+		Bucket       string
+		AccessKey    string
+		SecretKey    string
+		KeyPrefix    string
+		PathStyle    bool
+		AllowPrivate bool
+	}
+	attS3DraftWatchInit := false
+	ui.Watch(func() attS3DraftSnapshot {
+		return attS3DraftSnapshot{
+			Endpoint:     attEndpointSig.Get(),
+			Region:       attRegionSig.Get(),
+			Bucket:       attBucketSig.Get(),
+			AccessKey:    attAccessKeySig.Get(),
+			SecretKey:    attSecretKeySig.Get(),
+			KeyPrefix:    attKeyPrefixSig.Get(),
+			PathStyle:    attPathStyleSig.Get(),
+			AllowPrivate: attAllowPrivateSig.Get(),
+		}
+	}, func(cur, prev attS3DraftSnapshot) {
+		if !attS3DraftWatchInit {
+			attS3DraftWatchInit = true
+			return
+		}
+		if attSyncingFromServer || cur == prev {
+			return
+		}
+		attTestPassedSig.Set(false)
+		attTestSuccessMsg.Set("")
+		attTestErrMsg.Set("")
+		attConfirmUnverified.Set(false)
+		attSavedNote.Set("")
+		attErrNote.Set("")
 	})
 
 	ui.Watch(func() *protocol.WebSearchConfigDTO {
@@ -2545,10 +2732,14 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		wsSaveGen++
 		wsTestGen++
 		ssrfSaveGen++
+		attSaveGen++
+		attTestGen++
 		saving.Set(false)
 		wsSaving.Set(false)
 		wsTesting.Set(false)
 		ssrfSaving.Set(false)
+		attSaving.Set(false)
+		attTesting.Set(false)
 		errNote.Set("")
 		savedNote.Set("")
 		wsErrNote.Set("")
@@ -2558,6 +2749,13 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		wsClearKeySig.Set(false)
 		ssrfErrNote.Set("")
 		ssrfSavedNote.Set("")
+		attSecretKeySig.Set("")
+		attTestPassedSig.Set(false)
+		attTestSuccessMsg.Set("")
+		attTestErrMsg.Set("")
+		attSavedNote.Set("")
+		attErrNote.Set("")
+		attConfirmUnverified.Set(false)
 	})
 
 	// Pure system technical parameters ONLY (background models live in Models tab; exchange rate removed)
@@ -3033,6 +3231,537 @@ func renderAdminSettingsTab(sh *ShellUI) {
 					)
 					insetGroupDivider()
 					renderMemoryExtractHealthRow(sh)
+				})
+			})
+
+			// --- Attachment Storage Configuration (V2.10 D5: Local disk + S3 / Qiniu Kodo / R2 / OSS / MinIO) ---
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				buildAttS3Draft := func() *protocol.UpdateAttachmentStorageS3Request {
+					return &protocol.UpdateAttachmentStorageS3Request{
+						Endpoint:             strings.TrimSpace(attEndpointSig.Peek()),
+						Region:               strings.TrimSpace(attRegionSig.Peek()),
+						Bucket:               strings.TrimSpace(attBucketSig.Peek()),
+						AccessKeyID:          strings.TrimSpace(attAccessKeySig.Peek()),
+						SecretAccessKey:      strings.TrimSpace(attSecretKeySig.Peek()),
+						KeyPrefix:            strings.TrimSpace(attKeyPrefixSig.Peek()),
+						PathStyle:            attPathStyleSig.Peek(),
+						AllowPrivateEndpoint: attAllowPrivateSig.Peek(),
+					}
+				}
+
+				validateAttS3Draft := func(draft *protocol.UpdateAttachmentStorageS3Request, requireSecret bool) string {
+					if draft.Endpoint == "" {
+						return "请填写对象存储端点地址"
+					}
+					if draft.Bucket == "" {
+						return "请填写存储空间（Bucket）"
+					}
+					if draft.AccessKeyID == "" {
+						return "请填写 Access Key"
+					}
+					if requireSecret && draft.SecretAccessKey == "" {
+						saved := currentAttachmentStorageConfig(sh, true)
+						if saved == nil || saved.S3 == nil || !saved.S3.HasSecretKey {
+							return "请填写 Secret Key"
+						}
+					}
+					return ""
+				}
+
+				runAttachmentStorageTest := func() {
+					if attTesting.Peek() || attSaving.Peek() {
+						return
+					}
+					attConfirmUnverified.Set(false)
+					attErrNote.Set("")
+					attSavedNote.Set("")
+					attTestSuccessMsg.Set("")
+					attTestErrMsg.Set("")
+					attTestPassedSig.Set(false)
+
+					draft := buildAttS3Draft()
+					if msg := validateAttS3Draft(draft, true); msg != "" {
+						attTestErrMsg.Set(msg)
+						return
+					}
+
+					attTestGen++
+					gen := attTestGen
+					startUID := currentAccountID()
+					sessCtx := sh.App.SessionContext()
+					attTesting.Set(true)
+					go func() {
+						resp, err := sh.App.TestAdminAttachmentStorage(sessCtx, protocol.TestAttachmentStorageRequest{S3: draft})
+						sh.App.RunOnUI(func() {
+							if !attTabAlive.Load() || attTestGen != gen || currentAccountID() != startUID {
+								return
+							}
+							attTesting.Set(false)
+							if err != nil {
+								attTestPassedSig.Set(false)
+								attTestErrMsg.Set(formatAdminAPIError(err))
+								return
+							}
+							if !resp.OK {
+								attTestPassedSig.Set(false)
+								msg := strings.TrimSpace(resp.Message)
+								if msg == "" {
+									msg = "连接测试失败，请检查端点与凭证配置"
+								}
+								attTestErrMsg.Set(msg)
+								return
+							}
+							attTestPassedSig.Set(true)
+							attTestErrMsg.Set("")
+							attTestSuccessMsg.Set(fmt.Sprintf("连接正常（%d ms）：读写删探针已通过", resp.LatencyMs))
+						})
+					}()
+				}
+
+				runAttachmentStorageSave := func() {
+					if attSaving.Peek() || attTesting.Peek() {
+						return
+					}
+					attConfirmUnverified.Set(false)
+					attErrNote.Set("")
+					attSavedNote.Set("")
+
+					driver := attDriverSig.Peek()
+					if !driver.IsValid() {
+						driver = protocol.AttachmentStorageDriverLocal
+					}
+					req := protocol.UpdateAttachmentStorageRequest{Driver: driver}
+					if driver == protocol.AttachmentStorageDriverS3 {
+						draft := buildAttS3Draft()
+						if msg := validateAttS3Draft(draft, true); msg != "" {
+							attErrNote.Set(msg)
+							return
+						}
+						req.S3 = draft
+					}
+
+					attSaveGen++
+					gen := attSaveGen
+					startUID := currentAccountID()
+					sessCtx := sh.App.SessionContext()
+					attSaving.Set(true)
+					go func() {
+						updated, err := sh.App.UpdateAdminAttachmentStorage(sessCtx, req)
+						sh.App.RunOnUI(func() {
+							if !attTabAlive.Load() || attSaveGen != gen || currentAccountID() != startUID {
+								return
+							}
+							attSaving.Set(false)
+							if err != nil {
+								attErrNote.Set("保存失败：" + formatAdminAPIError(err))
+								return
+							}
+							applyAttachmentStorageConfig(&updated, true)
+							attErrNote.Set("")
+							attSavedNote.Set("附件存储配置已保存并生效")
+						})
+					}()
+				}
+
+				sectionHeader("附件存储", func() {
+					ui.Dynamic(func() {
+						label, tone := model.AttachmentStorageStatusBadge(currentAttachmentStorageConfig(sh, false))
+						if tone == "muted" {
+							statusPill(label, mutedBadgeTextColor(), mutedBadgeBgColor())
+							return
+						}
+						statusPill(label, emeraldBadgeTextColor(), emeraldBadgeBgColor())
+					})
+				})
+				ui.Text("控制新上传图片与文档的存储位置；切换驱动不影响历史文件读取。").Style(
+					s.FontSize(12),
+					s.TextColor(s.Palette.TextMuted),
+					s.Padding(0, 6),
+					s.MarginBottom(8),
+				)
+
+				type attDriverOption struct {
+					driver protocol.AttachmentStorageDriver
+					title  string
+					desc   string
+				}
+				attDriverOptions := []attDriverOption{
+					{
+						driver: protocol.AttachmentStorageDriverLocal,
+						title:  "本地磁盘存储",
+						desc:   "将附件保存在服务端本地目录，适合单机部署",
+					},
+					{
+						driver: protocol.AttachmentStorageDriverS3,
+						title:  "对象存储（S3 兼容 / 七牛云）",
+						desc:   "支持七牛云 Kodo、Cloudflare R2、AWS S3、阿里云 OSS 与 MinIO，兼容只读容器",
+					},
+				}
+
+				insetGroup(func() {
+					for idx, opt := range attDriverOptions {
+						opt := opt
+						if idx > 0 {
+							insetGroupDivider()
+						}
+						ui.ButtonBase().
+							Label("附件存储：" + opt.title).
+							Style(
+								s.Width(s.Fill),
+								s.Padding(12, 16),
+								s.Background(s.Transparent),
+								s.Hover(s.Background(insetRowHoverColor())),
+								ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
+							).
+							OnClick(func() {
+								if attDriverSig.Peek() == opt.driver {
+									return
+								}
+								attDriverSig.Set(opt.driver)
+								attConfirmUnverified.Set(false)
+								attErrNote.Set("")
+								attSavedNote.Set("")
+								attTestErrMsg.Set("")
+								if opt.driver == protocol.AttachmentStorageDriverLocal {
+									attTestPassedSig.Set(false)
+									attTestSuccessMsg.Set("")
+								}
+							}).
+							Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(12)).Children(func() {
+									ui.Box().Style(
+										s.Size(18),
+										s.MarginTop(2),
+										s.Radius(999),
+										s.Align(s.Center),
+										s.Justify(s.Center),
+										s.NoShrink(true),
+										s.Dynamic(func() s.Attr {
+											if attDriverSig.Get() == opt.driver {
+												return s.Of(
+													s.Background(s.Palette.Accent),
+													s.BorderWidth(2),
+													s.BorderColor(s.Palette.Accent),
+												)
+											}
+											return s.Of(
+												s.Background(s.Transparent),
+												s.BorderWidth(1.5),
+												s.BorderColor(s.Palette.BorderStrong),
+											)
+										}),
+									).Children(func() {
+										ui.Show(func() bool { return attDriverSig.Get() == opt.driver }, func() {
+											ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Hex("#FFFFFF")))
+										})
+									})
+
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+										ui.Text(opt.title).Style(
+											s.FontSize(13),
+											s.FontWeight(s.Semibold),
+											s.TextColor(s.Palette.Text),
+										)
+										ui.Text(opt.desc).Style(
+											s.FontSize(12),
+											s.TextColor(s.Palette.TextMuted),
+										)
+									})
+								})
+							})
+					}
+
+					ui.Show(func() bool {
+						return attDriverSig.Get() == protocol.AttachmentStorageDriverS3
+					}, func() {
+						insetGroupDivider()
+						ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(12)).Children(func() {
+							// Row 1: Endpoint (full width)
+							ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+								ui.Text("端点地址").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+								ui.TextInput(attEndpointSig).
+									Placeholder("https://s3.cn-east-1.qiniucs.com").
+									Label("对象存储端点地址").
+									Style(s.Width(s.Fill))
+							})
+
+							// Row 2: Bucket & Region (2-column wrapping)
+							ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(12)).Children(func() {
+								ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
+									ui.Text("存储空间（Bucket）").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+									ui.TextInput(attBucketSig).
+										Placeholder("fairy-attachments").
+										Label("对象存储 Bucket").
+										Style(s.Width(s.Fill))
+								})
+								ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
+									ui.Text("区域（Region）").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+									ui.TextInput(attRegionSig).
+										Placeholder("cn-east-1").
+										Label("对象存储 Region").
+										Style(s.Width(s.Fill))
+								})
+							})
+
+							// Row 3: Access Key & Secret Key (2-column wrapping, masked placeholder only)
+							ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(12)).Children(func() {
+								ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
+									ui.Text("Access Key").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+									ui.TextInput(attAccessKeySig).
+										Placeholder("输入 Access Key ID").
+										Label("对象存储 Access Key").
+										Style(s.Width(s.Fill))
+								})
+								ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
+									ui.Text("Secret Key").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+									ui.Dynamic(func() {
+										var hasSecret bool
+										var masked string
+										if cfg := currentAttachmentStorageConfig(sh, false); cfg != nil && cfg.S3 != nil {
+											hasSecret = cfg.S3.HasSecretKey
+											masked = cfg.S3.SecretKeyMasked
+										}
+										placeholder := model.FormatAttachmentStorageSecretPlaceholder(hasSecret, masked)
+										ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+											ui.TextInput(attSecretKeySig).
+												Password(true).
+												Placeholder(placeholder).
+												Label("对象存储 Secret Key").
+												Style(s.Width(s.Fill))
+											if hasSecret {
+												ui.Text(placeholder).Style(
+													s.FontSize(11),
+													s.TextColor(textTertiaryColor()),
+													tnumAttr(),
+												)
+											}
+										})
+									})
+								})
+							})
+
+							// Row 4: Optional Key Prefix (full width)
+							ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+								ui.Text("路径前缀（可选）").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+								ui.TextInput(attKeyPrefixSig).
+									Placeholder("fairy/attachments").
+									Label("对象存储路径前缀").
+									Style(s.Width(s.Fill))
+							})
+						})
+
+						insetGroupDivider()
+						insetRow(
+							"路径风格（Path-Style）",
+							"七牛云 / R2 / AWS 通常保持关闭；自建 MinIO 请开启",
+							false,
+							func() {
+								ui.Switch(attPathStyleSig, "").Label("路径风格（Path-Style）")
+							},
+						)
+						insetGroupDivider()
+						insetRow(
+							"允许访问本地或内网端点",
+							"仅自建内网 MinIO 或内网对象存储时开启，仍禁止访问云元数据地址",
+							false,
+							func() {
+								ui.Switch(attAllowPrivateSig, "").Label("允许访问本地或内网端点")
+							},
+						)
+					})
+				})
+
+				// Dual-scenario gentle notices (s3 -> local, or s3 bucket/endpoint change)
+				ui.Dynamic(func() {
+					saved := currentAttachmentStorageConfig(sh, false)
+					if saved == nil || saved.Driver != protocol.AttachmentStorageDriverS3 {
+						ui.Box()
+						return
+					}
+					draftDriver := attDriverSig.Get()
+					if draftDriver == protocol.AttachmentStorageDriverLocal {
+						ui.Box().Style(s.Width(s.Fill), s.PaddingTop(10)).Children(func() {
+							flatInlineNotice(
+								s.Palette.TextMuted,
+								mutedBadgeBgColor(),
+								"仅影响此后新上传的附件，历史已存储在对象存储中的文件仍可正常打开。",
+							)
+						})
+						return
+					}
+					if draftDriver == protocol.AttachmentStorageDriverS3 && saved.S3 != nil {
+						curBucket := strings.TrimSpace(attBucketSig.Get())
+						curEndpoint := normalizeAttachmentEndpointCompare(attEndpointSig.Get())
+						savedBucket := strings.TrimSpace(saved.S3.Bucket)
+						savedEndpoint := normalizeAttachmentEndpointCompare(saved.S3.Endpoint)
+						if (curBucket != "" && curBucket != savedBucket) || (curEndpoint != "" && curEndpoint != savedEndpoint) {
+							ui.Box().Style(s.Width(s.Fill), s.PaddingTop(10)).Children(func() {
+								flatInlineNotice(
+									reauthBadgeTextColor(),
+									warnSoftColor(),
+									"更换存储位置仅影响此后新上传的附件，历史文件仍按原位置读取，请勿立即删除旧空间中的文件。",
+								)
+							})
+							return
+						}
+					}
+					ui.Box()
+				})
+
+				// Inline test feedback banner (emerald pass / danger fail)
+				ui.Dynamic(func() {
+					if okMsg := attTestSuccessMsg.Get(); okMsg != "" {
+						ui.Box().Style(s.Width(s.Fill), s.PaddingTop(10)).Children(func() {
+							ui.Box().Style(
+								s.Width(s.Fill),
+								s.Background(emeraldBadgeBgColor()),
+								s.Radius(8),
+								s.Padding(8, 12),
+							).Children(func() {
+								ui.Text(okMsg).Style(s.FontSize(12), s.TextColor(emeraldBadgeTextColor()), s.LineHeight(1.45), tnumAttr())
+							})
+						})
+						return
+					}
+					if failMsg := attTestErrMsg.Get(); failMsg != "" {
+						ui.Box().Style(s.Width(s.Fill), s.PaddingTop(10)).Children(func() {
+							flatInlineNotice(s.Palette.Danger, dangerSoftColor(), failMsg)
+						})
+						return
+					}
+					ui.Box()
+				})
+
+				// D5 Option A: gentle inline confirmation when saving unverified S3 draft
+				ui.Show(attConfirmUnverified.Get, func() {
+					ui.Box().Style(s.Width(s.Fill), s.PaddingTop(10)).Children(func() {
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Background(warnSoftColor()),
+							s.BorderWidth(1),
+							s.BorderColor(reauthBadgeBgColor()),
+							s.Radius(10),
+							s.Padding(10, 14),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Wrap(true),
+							s.Gap(10),
+						).Children(func() {
+							ui.Text("当前对象存储配置尚未测试通过，仍要保存吗？").Style(
+								s.FontSize(12.5),
+								s.FontWeight(s.Medium),
+								s.TextColor(reauthBadgeTextColor()),
+							)
+							ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+								ghostActionBtn(sh, "先测试连接", func() {
+									runAttachmentStorageTest()
+								})
+								primaryActionBtn(sh, "仍要保存", func() bool {
+									return attSaving.Get() || attTesting.Get()
+								}, func() {
+									runAttachmentStorageSave()
+								})
+							})
+						})
+					})
+				})
+
+				// Bottom Action Bar
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.PaddingTop(10),
+					s.Gap(12),
+				).Children(func() {
+					ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+						ui.Dynamic(func() {
+							if en := attErrNote.Get(); en != "" {
+								ui.Text(en).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+								return
+							}
+							if sn := attSavedNote.Get(); sn != "" {
+								ui.Text(sn).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+								return
+							}
+							ui.Box()
+						})
+					})
+					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+						ui.Show(func() bool {
+							return attDriverSig.Get() == protocol.AttachmentStorageDriverS3
+						}, func() {
+							testBtn := ui.ButtonBase().
+								Label("测试连接").
+								Style(
+									s.Padding(6, 13),
+									s.Radius(sh.PillRadius()),
+									s.Background(elevatedSurfaceColor()),
+									s.BorderWidth(1),
+									s.BorderColor(btnBorderColor()),
+									s.Hover(s.Background(hoverSurfaceColor())),
+									s.Pressed(s.Scale(0.96)),
+									s.Disabled(s.Opacity(0.45)),
+									ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+								).
+								OnClick(func() {
+									runAttachmentStorageTest()
+								}).
+								Children(func() {
+									ui.Text(func() string {
+										if attTesting.Get() {
+											return "测试中…"
+										}
+										return "测试连接"
+									}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+								})
+							testBtn.Disabled(func() bool { return attTesting.Get() || attSaving.Get() })
+						})
+
+						saveBtn := ui.ButtonBase().
+							Label("保存配置").
+							Style(
+								s.Padding(6.5, 15),
+								s.Radius(sh.PillRadius()),
+								s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F5"))),
+								s.Hover(s.Opacity(0.88)),
+								s.Pressed(s.Scale(0.96)),
+								s.Disabled(s.Opacity(0.35)),
+								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+							).
+							OnClick(func() {
+								if attSaving.Peek() || attTesting.Peek() {
+									return
+								}
+								attErrNote.Set("")
+								attSavedNote.Set("")
+								if attDriverSig.Peek() == protocol.AttachmentStorageDriverS3 {
+									draft := buildAttS3Draft()
+									if msg := validateAttS3Draft(draft, true); msg != "" {
+										attErrNote.Set(msg)
+										return
+									}
+									if !attTestPassedSig.Peek() {
+										attConfirmUnverified.Set(true)
+										return
+									}
+								}
+								runAttachmentStorageSave()
+							}).
+							Children(func() {
+								ui.Text(func() string {
+									if attSaving.Get() {
+										return "保存中…"
+									}
+									return "保存配置"
+								}).Style(
+									s.FontSize(12.5),
+									s.FontWeight(s.Medium),
+									s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))),
+								)
+							})
+						saveBtn.Disabled(func() bool { return attSaving.Get() || attTesting.Get() })
+					})
 				})
 			})
 

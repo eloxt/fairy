@@ -15,17 +15,27 @@ import (
 )
 
 var (
-	ErrInvalidStorageKey = errors.New("invalid attachment storage key")
-	ErrBlobNotFound      = errors.New("attachment blob not found")
+	ErrInvalidStorageKey        = errors.New("invalid attachment storage key")
+	ErrBlobNotFound             = errors.New("attachment blob not found")
+	ErrStorageBucketMismatch    = errors.New("attachment storage bucket mismatch")
+	ErrStorageDriverUnavailable = errors.New("attachment storage driver unavailable")
 )
+
+// StorageObjectRef identifies a physical blob across local, memory, and S3 storage drivers.
+type StorageObjectRef struct {
+	Driver string // "local" | "s3" | "memory"
+	Bucket string // S3 bucket name; empty for local/memory
+	Key    string
+}
 
 // storageKeyRegexp strictly constrains object keys to YYYY/MM/xx/<uuid>[_p1..5].(bin|jpg)
 // preventing any path traversal, symlinks, control characters, or arbitrary filesystem writes.
 var storageKeyRegexp = regexp.MustCompile(`^[0-9]{4}/[0-9]{2}/[0-9a-f]{2}/[0-9a-f-]+(?:_p[1-5])?\.(?:bin|jpg)$`)
 
-// AttachmentStorage abstracts physical attachment blob persistence (local FS in V2.1, S3-ready later).
+// AttachmentStorage abstracts physical attachment blob persistence (local FS, S3, or in-memory).
 type AttachmentStorage interface {
 	Driver() string
+	Bucket() string
 	Put(ctx context.Context, key string, r io.Reader, size int64) error
 	Open(ctx context.Context, key string) (io.ReadCloser, error)
 	Delete(ctx context.Context, key string) error
@@ -88,12 +98,31 @@ func NewLocalFSStorage(baseDir string) (*LocalFSStorage, error) {
 	return &LocalFSStorage{baseDir: absDir}, nil
 }
 
+// NewLazyLocalFSStorage constructs a LocalFSStorage without eagerly creating baseDir on disk.
+// This allows read_only: true containers running with activeDriver == "s3" to mount local storage
+// for read-only historical fallback while performing zero filesystem writes unless Put is called.
+func NewLazyLocalFSStorage(baseDir string) (*LocalFSStorage, error) {
+	cleaned := strings.TrimSpace(baseDir)
+	if cleaned == "" {
+		return nil, errors.New("attachment storage baseDir is required")
+	}
+	absDir, err := filepath.Abs(cleaned)
+	if err != nil {
+		return nil, fmt.Errorf("resolve attachment storage baseDir: %w", err)
+	}
+	return &LocalFSStorage{baseDir: absDir}, nil
+}
+
 func (s *LocalFSStorage) BaseDir() string {
 	return s.baseDir
 }
 
 func (s *LocalFSStorage) Driver() string {
 	return "local"
+}
+
+func (s *LocalFSStorage) Bucket() string {
+	return ""
 }
 
 func (s *LocalFSStorage) resolvePath(key string) (string, error) {
@@ -227,6 +256,10 @@ func NewMemoryAttachmentStorage() *MemoryAttachmentStorage {
 
 func (m *MemoryAttachmentStorage) Driver() string {
 	return "memory"
+}
+
+func (m *MemoryAttachmentStorage) Bucket() string {
+	return ""
 }
 
 func (m *MemoryAttachmentStorage) Put(ctx context.Context, key string, r io.Reader, size int64) error {
