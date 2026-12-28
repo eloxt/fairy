@@ -99,9 +99,12 @@ func FormatScopesInput(scopes []string) string {
 }
 
 // ValidateMCPEndpointInput performs polite, consumer-friendly pre-validation of an MCP or OAuth URL
-// aligned with V5.3 §4.3 (never leaking SSRF/RFC1918/169.254 jargon).
+// aligned with V5.3 §4.3 (never leaking SSRF/RFC1918/169.254 jargon) and server ssrfguard boundaries.
 func ValidateMCPEndpointInput(rawURL string, allowPrivateIP bool) string {
-	raw := strings.TrimSpace(rawURL)
+	raw, sErr := sanitizeRawURLInput(rawURL)
+	if sErr != nil {
+		return sErr.Error()
+	}
 	if raw == "" {
 		if allowPrivateIP {
 			return "请输入服务地址"
@@ -125,6 +128,9 @@ func ValidateMCPEndpointInput(rawURL string, allowPrivateIP bool) string {
 			return "请填写有效的地址（以 https:// 或内网 http:// 开头）"
 		}
 		return "请填写有效的 HTTPS 服务地址"
+	}
+	if portErr := validateURLPort(u, allowPrivateIP, false); portErr != nil {
+		return portErr.Error()
 	}
 	if isAlwaysBlockedHostname(host) {
 		return "出于安全限制，不允许访问该地址或端口"

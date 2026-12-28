@@ -143,6 +143,26 @@ func originOfURL(u *url.URL) string {
 	return u.Scheme + "://" + u.Host
 }
 
+// normalizeOAuthIssuer canonicalizes an OAuth 2.1 / OIDC issuer identifier (RFC 8414 §3.3 / RFC 9207)
+// by lowercasing scheme & host and trimming any trailing slash on the path.
+func normalizeOAuthIssuer(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || strings.TrimSpace(u.Scheme) == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return "", false
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSpace(u.Host))
+	path := strings.TrimRight(u.Path, "/")
+	return scheme + "://" + host + path, true
+}
+
 // resourceAllowed validates RFC 9728 Protected Resource Metadata `resource` against the target MCP URL
 // to prevent phishing/mix-up redirection of access tokens to an unrelated audience.
 func resourceAllowed(prmResource, mcpRawURL string) bool {
@@ -297,6 +317,10 @@ func (s *Service) discoverOAuthMetadata(ctx context.Context, mcpRawURL string, a
 	if err != nil {
 		return oauthDiscoveryResult{}, err
 	}
+	normASBase, okAS := normalizeOAuthIssuer(asBaseURL)
+	if !okAS {
+		return oauthDiscoveryResult{}, errOAuthDiscoverFail
+	}
 
 	// Step 3: Fetch RFC 8414 / OIDC Authorization Server Metadata.
 	asOrigin := originOfURL(asURL)
@@ -326,8 +350,9 @@ func (s *Service) discoverOAuthMetadata(ctx context.Context, mcpRawURL string, a
 		TokenEndpointAuthMethods      []string `json:"token_endpoint_auth_methods_supported"`
 	}
 	var (
-		asDoc  *asMetadataDoc
-		asSSRF error
+		asDoc          *asMetadataDoc
+		verifiedIssuer string
+		asSSRF         error
 	)
 	for _, cand := range asCandidates {
 		raw, status, fetchErr := s.fetchWellKnownJSON(ctx, cand, allowPrivateIP)
@@ -343,6 +368,12 @@ func (s *Service) discoverOAuthMetadata(ctx context.Context, mcpRawURL string, a
 		}
 		var doc asMetadataDoc
 		if json.Unmarshal(raw, &doc) == nil && strings.TrimSpace(doc.AuthorizationEndpoint) != "" && strings.TrimSpace(doc.TokenEndpoint) != "" {
+			// RFC 8414 §3.3: authorization server metadata `issuer` MUST strictly match the expected AS URL.
+			normDocIssuer, okDoc := normalizeOAuthIssuer(doc.Issuer)
+			if !okDoc || normDocIssuer != normASBase {
+				return oauthDiscoveryResult{}, fmt.Errorf("%w: authorization server issuer mismatch", ssrfguard.ErrSSRFBlocked)
+			}
+			verifiedIssuer = normDocIssuer
 			asDoc = &doc
 			break
 		}
@@ -392,7 +423,7 @@ func (s *Service) discoverOAuthMetadata(ctx context.Context, mcpRawURL string, a
 
 	return oauthDiscoveryResult{
 		ResourceURL:          resourceURL,
-		AuthorizationServer:  asBaseURL,
+		AuthorizationServer:  verifiedIssuer,
 		AuthEndpoint:         authEP,
 		TokenEndpoint:        tokenEP,
 		RegistrationEndpoint: regEP,
@@ -465,12 +496,7 @@ func selectDCRRequestedAuthMethod(supported []string) string {
 }
 
 func (s *Service) appDCRMutex(appID string) *sync.Mutex {
-	if existing, ok := s.dcrLocks.Load(appID); ok {
-		return existing.(*sync.Mutex)
-	}
-	created := &sync.Mutex{}
-	actual, _ := s.dcrLocks.LoadOrStore(appID, created)
-	return actual.(*sync.Mutex)
+	return &s.dcrLocks[shardIndex(appID, uint32(len(s.dcrLocks)))]
 }
 
 func (s *Service) acquireAppDCRDistLock(ctx context.Context, appID string) (func(), error) {

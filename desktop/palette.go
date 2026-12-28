@@ -203,7 +203,8 @@ func renderCommandPalette(sh *ShellUI) {
 			}()
 		case id == "action:admin":
 			sh.ActiveRoute.Set(RouteAdmin)
-			go func() { _ = sh.App.LoadAdminAll(context.Background()) }()
+			sessCtx := sh.App.SessionContext()
+			go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
 		}
 	}
 

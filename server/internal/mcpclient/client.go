@@ -673,21 +673,25 @@ func (s *streamableHTTPSession) Call(ctx context.Context, method string, params 
 		return nil, fmt.Errorf("mcp HTTP %d: %s", resp.StatusCode, sanitizeUpstreamError(errBody, maxUpstreamErrorRunes))
 	}
 
-	body, err := ssrfguard.ReadLimitedBody(resp.Body, ssrfguard.DefaultMaxResponseBytes)
-	if err != nil {
-		return nil, err
-	}
-
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	var rpcResp jsonRPCResponse
 	// Standard Streamable HTTP allows a single POST response to stream JSON-RPC frames over text/event-stream.
+	// Stream frame-by-frame without buffering until EOF so long-lived SSE responses return as soon as the matching id arrives.
 	if strings.Contains(ct, "text/event-stream") {
-		found, parseErr := extractRPCResponseFromSSE(body, id)
+		lr := &io.LimitedReader{R: resp.Body, N: ssrfguard.DefaultMaxResponseBytes + 1}
+		found, parseErr := extractRPCResponseFromSSE(lr, id)
 		if parseErr != nil {
+			if lr.N <= 0 {
+				return nil, fmt.Errorf("%w: limit %d bytes", ssrfguard.ErrResponseTooLarge, ssrfguard.DefaultMaxResponseBytes)
+			}
 			return nil, parseErr
 		}
 		rpcResp = found
 	} else {
+		body, err := ssrfguard.ReadLimitedBody(resp.Body, ssrfguard.DefaultMaxResponseBytes)
+		if err != nil {
+			return nil, err
+		}
 		if err := json.Unmarshal(body, &rpcResp); err != nil {
 			return nil, fmt.Errorf("decode mcp json-rpc response: %w", err)
 		}
@@ -725,8 +729,8 @@ func (s *streamableHTTPSession) Notify(ctx context.Context, method string, param
 	return nil
 }
 
-func extractRPCResponseFromSSE(raw []byte, expectedID int64) (jsonRPCResponse, error) {
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
+func extractRPCResponseFromSSE(r io.Reader, expectedID int64) (jsonRPCResponse, error) {
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 16*1024), ssrfguard.DefaultMaxResponseBytes)
 	expectedStr := fmt.Sprintf("%d", expectedID)
 	var dataBuf []string
@@ -740,16 +744,16 @@ func extractRPCResponseFromSSE(raw []byte, expectedID int64) (jsonRPCResponse, e
 		if payload == "" || payload == "[DONE]" {
 			return nil, false
 		}
-		var r jsonRPCResponse
-		if err := json.Unmarshal([]byte(payload), &r); err != nil {
+		var resp jsonRPCResponse
+		if err := json.Unmarshal([]byte(payload), &resp); err != nil {
 			return nil, false
 		}
-		idStr := strings.Trim(strings.TrimSpace(string(r.ID)), `"`)
+		idStr := strings.Trim(strings.TrimSpace(string(resp.ID)), `"`)
 		if idStr == expectedStr {
-			return &r, true
+			return &resp, true
 		}
-		if r.Result != nil || r.Error != nil {
-			cp := r
+		if resp.Result != nil || resp.Error != nil {
+			cp := resp
 			lastResp = &cp
 		}
 		return nil, false
@@ -768,6 +772,12 @@ func extractRPCResponseFromSSE(raw []byte, expectedID int64) (jsonRPCResponse, e
 	}
 	if matched, ok := flush(); ok {
 		return *matched, nil
+	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return jsonRPCResponse{}, fmt.Errorf("%w: limit %d bytes", ssrfguard.ErrResponseTooLarge, ssrfguard.DefaultMaxResponseBytes)
+		}
+		return jsonRPCResponse{}, err
 	}
 	if lastResp != nil {
 		return *lastResp, nil

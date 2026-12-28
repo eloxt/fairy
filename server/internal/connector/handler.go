@@ -296,6 +296,7 @@ func (h *Handler) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		q.Get("state"),
 		q.Get("error"),
 		q.Get("error_description"),
+		q.Get("iss"),
 	)
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

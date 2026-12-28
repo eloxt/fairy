@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 const oauthConnectorAppCols = `id::text, name, description, icon, color, mcp_endpoint_url, allow_private_ip, config_mode,
 	manual_client_id, manual_client_secret_enc, manual_auth_endpoint, manual_token_endpoint, manual_scopes,
 	dcr_client_id, dcr_client_secret_enc, dcr_client_auth_method, dcr_redirect_uri, dcr_registered_at, dcr_secret_expires_at,
-	resolved_resource_url, resolved_auth_endpoint, resolved_token_endpoint, resolved_registration_endpoint, resolved_scopes, resolved_auth_methods, metadata_refreshed_at,
+	resolved_resource_url, resolved_issuer, resolved_auth_endpoint, resolved_token_endpoint, resolved_registration_endpoint, resolved_scopes, resolved_auth_methods, metadata_refreshed_at,
 	force_read_only, is_enabled, sort_order, last_test_status, last_test_error, last_tested_at,
 	created_by::text, updated_by::text, created_at, updated_at`
 
@@ -26,7 +27,7 @@ func scanOAuthConnectorApp(row pgx.Row) (OAuthConnectorApp, error) {
 		&a.ID, &a.Name, &a.Description, &a.Icon, &a.Color, &a.MCPEndpointURL, &a.AllowPrivateIP, &a.ConfigMode,
 		&a.ManualClientID, &a.ManualClientSecretEnc, &a.ManualAuthEndpoint, &a.ManualTokenEndpoint, &a.ManualScopes,
 		&a.DCRClientID, &a.DCRClientSecretEnc, &a.DCRClientAuthMethod, &a.DCRRedirectURI, &a.DCRRegisteredAt, &a.DCRSecretExpiresAt,
-		&a.ResolvedResourceURL, &a.ResolvedAuthEndpoint, &a.ResolvedTokenEndpoint, &a.ResolvedRegistrationEndpoint, &a.ResolvedScopes, &a.ResolvedAuthMethods, &a.MetadataRefreshedAt,
+		&a.ResolvedResourceURL, &a.ResolvedIssuer, &a.ResolvedAuthEndpoint, &a.ResolvedTokenEndpoint, &a.ResolvedRegistrationEndpoint, &a.ResolvedScopes, &a.ResolvedAuthMethods, &a.MetadataRefreshedAt,
 		&a.ForceReadOnly, &a.IsEnabled, &a.SortOrder, &a.LastTestStatus, &a.LastTestError, &a.LastTestedAt,
 		&a.CreatedBy, &a.UpdatedBy, &a.CreatedAt, &a.UpdatedAt,
 	)
@@ -64,7 +65,7 @@ func (s *PostgresStore) CreateOAuthConnectorApp(ctx context.Context, app OAuthCo
 			id, name, description, icon, color, mcp_endpoint_url, allow_private_ip, config_mode,
 			manual_client_id, manual_client_secret_enc, manual_auth_endpoint, manual_token_endpoint, manual_scopes,
 			dcr_client_id, dcr_client_secret_enc, dcr_client_auth_method, dcr_redirect_uri, dcr_registered_at, dcr_secret_expires_at,
-			resolved_resource_url, resolved_auth_endpoint, resolved_token_endpoint, resolved_registration_endpoint, resolved_scopes, resolved_auth_methods, metadata_refreshed_at,
+			resolved_resource_url, resolved_issuer, resolved_auth_endpoint, resolved_token_endpoint, resolved_registration_endpoint, resolved_scopes, resolved_auth_methods, metadata_refreshed_at,
 			force_read_only, is_enabled, sort_order, last_test_status, last_test_error, last_tested_at,
 			created_by, updated_by
 		)
@@ -72,15 +73,15 @@ func (s *PostgresStore) CreateOAuthConnectorApp(ctx context.Context, app OAuthCo
 			$1::uuid, $2, $3, $4, $5, $6, $7, $8,
 			$9, $10, $11, $12, $13,
 			$14, $15, $16, $17, $18, $19,
-			$20, $21, $22, $23, $24, $25, $26,
-			$27, $28, $29, $30, $31, $32,
-			$33::uuid, $34::uuid
+			$20, $21, $22, $23, $24, $25, $26, $27,
+			$28, $29, $30, $31, $32, $33,
+			$34::uuid, $35::uuid
 		)
 		RETURNING `+oauthConnectorAppCols,
 		app.ID, app.Name, app.Description, app.Icon, app.Color, app.MCPEndpointURL, app.AllowPrivateIP, app.ConfigMode,
 		app.ManualClientID, app.ManualClientSecretEnc, app.ManualAuthEndpoint, app.ManualTokenEndpoint, nonNilStrings(app.ManualScopes),
 		app.DCRClientID, app.DCRClientSecretEnc, app.DCRClientAuthMethod, app.DCRRedirectURI, app.DCRRegisteredAt, app.DCRSecretExpiresAt,
-		app.ResolvedResourceURL, app.ResolvedAuthEndpoint, app.ResolvedTokenEndpoint, app.ResolvedRegistrationEndpoint, nonNilStrings(app.ResolvedScopes), nonNilStrings(app.ResolvedAuthMethods), app.MetadataRefreshedAt,
+		app.ResolvedResourceURL, app.ResolvedIssuer, app.ResolvedAuthEndpoint, app.ResolvedTokenEndpoint, app.ResolvedRegistrationEndpoint, nonNilStrings(app.ResolvedScopes), nonNilStrings(app.ResolvedAuthMethods), app.MetadataRefreshedAt,
 		app.ForceReadOnly, app.IsEnabled, app.SortOrder, app.LastTestStatus, app.LastTestError, app.LastTestedAt,
 		app.CreatedBy, app.UpdatedBy,
 	)
@@ -151,26 +152,27 @@ func (s *PostgresStore) UpdateOAuthConnectorApp(ctx context.Context, app OAuthCo
 		    dcr_registered_at = $18,
 		    dcr_secret_expires_at = $19,
 		    resolved_resource_url = $20,
-		    resolved_auth_endpoint = $21,
-		    resolved_token_endpoint = $22,
-		    resolved_registration_endpoint = $23,
-		    resolved_scopes = $24,
-		    resolved_auth_methods = $25,
-		    metadata_refreshed_at = $26,
-		    force_read_only = $27,
-		    is_enabled = $28,
-		    sort_order = $29,
-		    last_test_status = $30,
-		    last_test_error = $31,
-		    last_tested_at = $32,
-		    updated_by = $33::uuid,
+		    resolved_issuer = $21,
+		    resolved_auth_endpoint = $22,
+		    resolved_token_endpoint = $23,
+		    resolved_registration_endpoint = $24,
+		    resolved_scopes = $25,
+		    resolved_auth_methods = $26,
+		    metadata_refreshed_at = $27,
+		    force_read_only = $28,
+		    is_enabled = $29,
+		    sort_order = $30,
+		    last_test_status = $31,
+		    last_test_error = $32,
+		    last_tested_at = $33,
+		    updated_by = $34::uuid,
 		    updated_at = now()
 		WHERE id = $1::uuid
 		RETURNING `+oauthConnectorAppCols,
 		app.ID, app.Name, app.Description, app.Icon, app.Color, app.MCPEndpointURL, app.AllowPrivateIP, app.ConfigMode,
 		app.ManualClientID, app.ManualClientSecretEnc, app.ManualAuthEndpoint, app.ManualTokenEndpoint, nonNilStrings(app.ManualScopes),
 		app.DCRClientID, app.DCRClientSecretEnc, app.DCRClientAuthMethod, app.DCRRedirectURI, app.DCRRegisteredAt, app.DCRSecretExpiresAt,
-		app.ResolvedResourceURL, app.ResolvedAuthEndpoint, app.ResolvedTokenEndpoint, app.ResolvedRegistrationEndpoint, nonNilStrings(app.ResolvedScopes), nonNilStrings(app.ResolvedAuthMethods), app.MetadataRefreshedAt,
+		app.ResolvedResourceURL, app.ResolvedIssuer, app.ResolvedAuthEndpoint, app.ResolvedTokenEndpoint, app.ResolvedRegistrationEndpoint, nonNilStrings(app.ResolvedScopes), nonNilStrings(app.ResolvedAuthMethods), app.MetadataRefreshedAt,
 		app.ForceReadOnly, app.IsEnabled, app.SortOrder, app.LastTestStatus, app.LastTestError, app.LastTestedAt,
 		app.UpdatedBy,
 	)
@@ -184,20 +186,22 @@ func (s *PostgresStore) UpdateOAuthConnectorAppDiscovery(ctx context.Context, ap
 	row := s.db.QueryRow(ctx, `
 		UPDATE oauth_connector_apps
 		SET resolved_resource_url = $2,
-		    resolved_auth_endpoint = $3,
-		    resolved_token_endpoint = $4,
-		    resolved_registration_endpoint = $5,
-		    resolved_scopes = $6,
-		    resolved_auth_methods = $7,
-		    metadata_refreshed_at = COALESCE($8, metadata_refreshed_at),
-		    last_test_status = COALESCE($9, last_test_status),
-		    last_test_error = COALESCE($10, last_test_error),
-		    last_tested_at = COALESCE($11, last_tested_at),
+		    resolved_issuer = $3,
+		    resolved_auth_endpoint = $4,
+		    resolved_token_endpoint = $5,
+		    resolved_registration_endpoint = $6,
+		    resolved_scopes = $7,
+		    resolved_auth_methods = $8,
+		    metadata_refreshed_at = COALESCE($9, metadata_refreshed_at),
+		    last_test_status = COALESCE($10, last_test_status),
+		    last_test_error = COALESCE($11, last_test_error),
+		    last_tested_at = COALESCE($12, last_tested_at),
 		    updated_at = now()
 		WHERE id = $1::uuid
 		RETURNING `+oauthConnectorAppCols,
 		appID,
 		disc.ResolvedResourceURL,
+		disc.ResolvedIssuer,
 		disc.ResolvedAuthEndpoint,
 		disc.ResolvedTokenEndpoint,
 		disc.ResolvedRegistrationEndpoint,
@@ -241,9 +245,13 @@ func (s *PostgresStore) DeleteOAuthConnectorApp(ctx context.Context, appID strin
 	if _, err := uuid.Parse(strings.TrimSpace(appID)); err != nil {
 		return nil, ErrNotFound
 	}
-	affected, err := s.ListUserIDsByOAuthApp(ctx, appID)
+	affectedMap := make(map[string]struct{})
+	connUsers, err := s.ListUserIDsByOAuthApp(ctx, appID)
 	if err != nil {
 		return nil, err
+	}
+	for _, uid := range connUsers {
+		affectedMap[uid] = struct{}{}
 	}
 	tag, err := s.db.Exec(ctx, `DELETE FROM oauth_connector_apps WHERE id = $1::uuid`, appID)
 	if err != nil {
@@ -252,7 +260,33 @@ func (s *PostgresStore) DeleteOAuthConnectorApp(ctx context.Context, appID strin
 	if tag.RowsAffected() == 0 {
 		return nil, ErrNotFound
 	}
-	_, _ = s.db.Exec(ctx, `DELETE FROM bot_connector_overrides WHERE source_key = $1`, protocol.OAuthAppSourceKey(appID))
+	rows, err := s.db.Query(ctx, `
+		DELETE FROM bot_connector_overrides
+		WHERE source_key = $1
+		RETURNING user_id::text`,
+		protocol.OAuthAppSourceKey(appID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid string
+		if scanErr := rows.Scan(&uid); scanErr != nil {
+			return nil, scanErr
+		}
+		if uid != "" {
+			affectedMap[uid] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	affected := make([]string, 0, len(affectedMap))
+	for uid := range affectedMap {
+		affected = append(affected, uid)
+	}
+	sort.Strings(affected)
 	return affected, nil
 }
 
@@ -304,12 +338,12 @@ func (s *PostgresStore) ListUserIDsByOAuthApp(ctx context.Context, appID string)
 	return out, rows.Err()
 }
 
-const oauthStateCols = `state_hash, user_id::text, app_id::text, redirect_uri, resource_url, token_endpoint, client_id, client_secret_enc, client_auth_method, code_verifier_enc, nonce, scopes, expires_at, consumed_at, created_at`
+const oauthStateCols = `state_hash, user_id::text, app_id::text, redirect_uri, resource_url, expected_issuer, token_endpoint, client_id, client_secret_enc, client_auth_method, code_verifier_enc, nonce, scopes, expires_at, consumed_at, created_at`
 
 func scanOAuthState(row pgx.Row) (OAuthState, error) {
 	var st OAuthState
 	err := row.Scan(
-		&st.StateHash, &st.UserID, &st.AppID, &st.RedirectURI, &st.ResourceURL,
+		&st.StateHash, &st.UserID, &st.AppID, &st.RedirectURI, &st.ResourceURL, &st.ExpectedIssuer,
 		&st.TokenEndpoint, &st.ClientID, &st.ClientSecretEnc, &st.ClientAuthMethod,
 		&st.CodeVerifierEnc, &st.Nonce, &st.Scopes, &st.ExpiresAt, &st.ConsumedAt, &st.CreatedAt,
 	)
@@ -325,17 +359,17 @@ func scanOAuthState(row pgx.Row) (OAuthState, error) {
 func (s *PostgresStore) CreateOAuthState(ctx context.Context, st OAuthState) (OAuthState, error) {
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO oauth_states (
-			state_hash, user_id, app_id, redirect_uri, resource_url,
+			state_hash, user_id, app_id, redirect_uri, resource_url, expected_issuer,
 			token_endpoint, client_id, client_secret_enc, client_auth_method,
 			code_verifier_enc, nonce, scopes, expires_at
 		)
 		VALUES (
-			$1, $2::uuid, $3::uuid, $4, $5,
-			$6, $7, $8, $9,
-			$10, $11, $12, $13
+			$1, $2::uuid, $3::uuid, $4, $5, $6,
+			$7, $8, $9, $10,
+			$11, $12, $13, $14
 		)
 		RETURNING `+oauthStateCols,
-		st.StateHash, st.UserID, st.AppID, st.RedirectURI, st.ResourceURL,
+		st.StateHash, st.UserID, st.AppID, st.RedirectURI, st.ResourceURL, st.ExpectedIssuer,
 		st.TokenEndpoint, st.ClientID, st.ClientSecretEnc, st.ClientAuthMethod,
 		st.CodeVerifierEnc, st.Nonce, nonNilStrings(st.Scopes), st.ExpiresAt.UTC(),
 	)
@@ -534,11 +568,13 @@ func (s *PostgresStore) DeleteUserOAuthConnection(ctx context.Context, userID, a
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	_, _ = s.db.Exec(ctx, `
+	if _, err := s.db.Exec(ctx, `
 		DELETE FROM bot_connector_overrides
 		WHERE user_id = $1::uuid AND source_key = $2`,
 		userID, protocol.OAuthAppSourceKey(appID),
-	)
+	); err != nil {
+		return err
+	}
 	return nil
 }
 

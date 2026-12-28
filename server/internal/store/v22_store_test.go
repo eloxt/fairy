@@ -149,3 +149,72 @@ func TestMemoryStore_V22OAuthMCPAndApprovalCAS(t *testing.T) {
 		t.Fatalf("expired claim should transition to expired: ok=%v err=%v row=%+v", ok3, err, expRow)
 	}
 }
+
+func TestR2_P2_4_MemoryStoreUpsertPreservesToolsAndDeleteReturnsOverrideUsers(t *testing.T) {
+	st := NewMemoryStore()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	app, err := st.CreateOAuthConnectorApp(ctx, OAuthConnectorApp{
+		Name:           "Parity App",
+		Icon:           "book",
+		Color:          "sky",
+		MCPEndpointURL: "https://mcp.example.com/mcp",
+		ConfigMode:     protocol.OAuthConfigModeAuto,
+		IsEnabled:      true,
+	})
+	if err != nil {
+		t.Fatalf("CreateOAuthConnectorApp: %v", err)
+	}
+
+	// Seed u1 connection with discovered tools snapshot.
+	_, err = st.UpsertUserOAuthConnection(ctx, UserOAuthConnection{
+		UserID:         "u1",
+		AppID:          app.ID,
+		AccessTokenEnc: "enc:v1:tok-1",
+		Status:         protocol.OAuthStatusConnected,
+	})
+	if err != nil {
+		t.Fatalf("initial UpsertUserOAuthConnection: %v", err)
+	}
+	_, err = st.UpdateUserOAuthConnectionTools(ctx, "u1", app.ID, []protocol.MCPToolMeta{{Name: "list_items"}, {Name: "get_item"}}, true, now, "")
+	if err != nil {
+		t.Fatalf("UpdateUserOAuthConnectionTools: %v", err)
+	}
+
+	// Re-upserting with empty DiscoveredTools MUST preserve existing tool snapshot (matching Postgres ON CONFLICT DO UPDATE).
+	reUpserted, err := st.UpsertUserOAuthConnection(ctx, UserOAuthConnection{
+		UserID:         "u1",
+		AppID:          app.ID,
+		AccessTokenEnc: "enc:v1:tok-2",
+		Status:         protocol.OAuthStatusConnected,
+	})
+	if err != nil {
+		t.Fatalf("second UpsertUserOAuthConnection: %v", err)
+	}
+	if len(reUpserted.DiscoveredTools) != 2 || reUpserted.ToolCount != 2 || !reUpserted.ToolsTruncated || reUpserted.LastSyncedAt == nil {
+		t.Fatalf("P2-4: expected UpsertUserOAuthConnection to preserve tool snapshot, got %+v", reUpserted)
+	}
+
+	// u2 only has a bot_connector_override (no user_oauth_connections row); DeleteOAuthConnectorApp must return both u1 and u2.
+	_, err = st.UpsertBotConnectorOverride(ctx, BotConnectorOverride{
+		BotID:     "b2",
+		UserID:    "u2",
+		SourceKey: protocol.OAuthAppSourceKey(app.ID),
+		IsEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("UpsertBotConnectorOverride: %v", err)
+	}
+	affected, err := st.DeleteOAuthConnectorApp(ctx, app.ID)
+	if err != nil {
+		t.Fatalf("DeleteOAuthConnectorApp: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, uid := range affected {
+		seen[uid] = true
+	}
+	if !seen["u1"] || !seen["u2"] || len(seen) != 2 {
+		t.Fatalf("P2-4: expected affected users {u1, u2}, got %v", affected)
+	}
+}

@@ -1002,3 +1002,452 @@ func TestHeadlessV26_InspectorAndApprovalDynamicIcons(t *testing.T) {
 		})
 	}
 }
+
+func TestR2_P0_1_OpenExternalOAuthURL_TrimsAndBlocksUnsafe(t *testing.T) {
+	sh := newTestShell(t)
+	var opened []string
+	sh.OpenExternalURL = func(raw string) error {
+		opened = append(opened, raw)
+		return nil
+	}
+
+	// Leading/trailing plain ASCII space must be trimmed BEFORE passing to opener.
+	if err := sh.openExternalOAuthURL("  https://accounts.example.com/authorize?state=ok  ", false); err != nil {
+		t.Fatalf("expected trimmed HTTPS URL to succeed, got %v", err)
+	}
+	if len(opened) != 1 || opened[0] != "https://accounts.example.com/authorize?state=ok" {
+		t.Fatalf("P0-1: expected opener to receive exact trimmed URL, got %v", opened)
+	}
+
+	// Control characters, non-canonical IPv4, sensitive ports, metadata.goog, and IPv6 transition prefixes MUST NEVER reach opener.
+	for _, bad := range []string{
+		"https://accounts.example.com/auth\n",
+		"https://accounts.example.com/auth\r\n",
+		"http://2852039166/latest/meta-data/",
+		"http://127.0.0.1:6379/auth",
+		"http://127.0.0.1:79/auth",
+		"https://metadata.goog/computeMetadata/v1/",
+		"http://[64:ff9b::169.254.169.254]/auth",
+	} {
+		if err := sh.openExternalOAuthURL(bad, true); err == nil {
+			t.Fatalf("P0-1: expected openExternalOAuthURL(%q) to fail", bad)
+		}
+	}
+	if len(opened) != 1 {
+		t.Fatalf("P0-1: blocked URLs must never invoke OpenExternalURL, got %v", opened)
+	}
+}
+
+func TestR2_P1_6_P1_7_P2_10_SettingsOAuthCancelSyncFailureOverviewClearAndSwitchSingleFlight(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		openedURLs     []string
+		startStarted   = make(chan struct{}, 2)
+		releaseStart   = make(chan struct{})
+		prefStarted    = make(chan struct{}, 2)
+		releasePref    = make(chan struct{})
+		prefCalls      atomic.Int32
+		syncCalls      atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/connectors/oauth/app-slow/start":
+			select {
+			case startStarted <- struct{}{}:
+			default:
+			}
+			<-releaseStart
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.StartOAuthResponse{
+				AppID:        "app-slow",
+				AuthorizeURL: "https://accounts.example.com/authorize?state=late",
+			}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/connectors/oauth/app-conn/sync":
+			syncCalls.Add(1)
+			// HTTP 200 with ok=false must surface error, never green success banner!
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.SyncOAuthConnectorToolsResponse{
+				OK:      false,
+				Message: "授权已失效，请重新连接",
+				Connector: protocol.UserOAuthConnectorItemDTO{
+					AppID:     "app-conn",
+					SourceKey: "oauth:app-conn",
+					Name:      "团队文档",
+					Status:    protocol.OAuthStatusNeedsReauth,
+				},
+			}))
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/connections/shared-mcp/smcp-1":
+			prefCalls.Add(1)
+			select {
+			case prefStarted <- struct{}{}:
+			default:
+			}
+			<-releasePref
+			en := false
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.MCPServerDTO{
+				ID: "smcp-1", Scope: protocol.MCPScopeGlobal, Name: "共享知识库", IsEnabled: true, UserEnabled: &en,
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
+			en := true
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ConnectionsOverviewResponse{
+				OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
+					{AppID: "app-slow", SourceKey: "oauth:app-slow", Name: "慢速授权", Icon: "globe", Color: "sky", Status: protocol.OAuthStatusNotConnected},
+					{AppID: "app-conn", SourceKey: "oauth:app-conn", Name: "团队文档", Icon: "book", Color: "violet", Status: protocol.OAuthStatusNeedsReauth},
+				},
+				SharedMCPServers: []protocol.MCPServerDTO{
+					{ID: "smcp-1", Scope: protocol.MCPScopeGlobal, Name: "共享知识库", IsEnabled: true, UserEnabled: &en},
+				},
+				PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
+			}))
+		default:
+			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "r2_settings_oauth.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-r2-settings", sec, srv.Client())
+	app := model.NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	sh.OpenExternalURL = func(raw string) error {
+		mu.Lock()
+		openedURLs = append(openedURLs, raw)
+		mu.Unlock()
+		return nil
+	}
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u1", Email: "u1@fairy.test", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	en := true
+	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+		OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
+			{AppID: "app-slow", SourceKey: "oauth:app-slow", Name: "慢速授权", Icon: "globe", Color: "sky", Status: protocol.OAuthStatusNotConnected},
+			{AppID: "app-conn", SourceKey: "oauth:app-conn", Name: "团队文档", Icon: "book", Color: "violet", Status: protocol.OAuthStatusConnected, ToolCount: 3},
+		},
+		SharedMCPServers: []protocol.MCPServerDTO{
+			{ID: "smcp-1", Scope: protocol.MCPScopeGlobal, Name: "共享知识库", IsEnabled: true, UserEnabled: &en},
+		},
+		PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
+	})
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabConnections)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 960)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	// [P1-7] Sync returning HTTP 200 {ok: false, message: "..."} MUST show error, NOT green success banner!
+	if err := tt.Click("刷新 团队文档"); err != nil {
+		t.Fatalf("click 刷新 团队文档: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("授权已失效，请重新连接") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if syncCalls.Load() != 1 || !tt.HasText("授权已失效，请重新连接") {
+		t.Fatalf("P1-7: expected sync ok=false error displayed, calls=%d texts=%v", syncCalls.Load(), tt.Texts())
+	}
+	if tt.HasText("已同步 团队文档 的最新能力") {
+		t.Fatalf("P1-7: green sync success notice must NOT appear when ok=false")
+	}
+
+	// [P2-10] Rapid double-click on shared MCP row Switch stays single-flight (only 1 PUT in flight).
+	if err := tt.Click("启用 共享知识库"); err != nil {
+		t.Fatalf("click 启用 共享知识库 #1: %v", err)
+	}
+	select {
+	case <-prefStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for first preference PUT")
+	}
+	tt.Frame()
+	_ = tt.Click("启用 共享知识库")
+	tt.Frame()
+	if prefCalls.Load() != 1 {
+		t.Fatalf("P2-10: expected single-flight row switch (1 in-flight request), got %d", prefCalls.Load())
+	}
+	close(releasePref)
+	time.Sleep(40 * time.Millisecond)
+	tt.Frame()
+
+	// [P1-6] + [P2-10] Start OAuth -> while /start is in flight, admin disables/removes app from ConnectionsOverview
+	// -> "授权中…" badge clears AND releasing /start MUST NOT open system browser!
+	clickedConnect := false
+	for _, ai := range tt.AccessAll() {
+		if ai.Name == "连接" && ai.Role == ui.RoleButton && ai.Bounds.X > 300 {
+			tt.ClickAt(ui.Point{X: ai.Bounds.X + ai.Bounds.W/2, Y: ai.Bounds.Y + ai.Bounds.H/2})
+			clickedConnect = true
+			break
+		}
+	}
+	if !clickedConnect {
+		t.Fatalf("could not find 连接 button in access tree")
+	}
+	select {
+	case <-startStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for /start request")
+	}
+	tt.Frame()
+	if !tt.HasText("授权中…") {
+		t.Fatalf("expected 授权中… while /start is pending, texts=%v", tt.Texts())
+	}
+	// Admin disables app-slow -> ConnectionsOverview no longer contains app-slow.
+	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+		OAuthConnectors:  nil,
+		SharedMCPServers: []protocol.MCPServerDTO{{ID: "smcp-1", Scope: protocol.MCPScopeGlobal, Name: "共享知识库", IsEnabled: true, UserEnabled: &en}},
+		PersonalPolicy:   protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
+	})
+	tt.Frame()
+	if tt.HasText("授权中…") {
+		t.Fatalf("P2-10: pending 授权中… badge must clear when pending app disappears from overview")
+	}
+	// Now release the slow /start response and pump frames -> OpenExternalURL MUST stay 0!
+	close(releaseStart)
+	for i := 0; i < 6; i++ {
+		time.Sleep(25 * time.Millisecond)
+		tt.Frame()
+	}
+	mu.Lock()
+	gotOpened := append([]string(nil), openedURLs...)
+	mu.Unlock()
+	if len(gotOpened) != 0 {
+		t.Fatalf("P1-6: cancelled/stale OAuth start must NEVER open system browser, got %v", gotOpened)
+	}
+
+	assertReactiveClean(t, tt, "R2_SettingsOAuthAndSwitch")
+}
+
+func TestR2_P1_8_P1_9_P2_8_PersistentMCPRecoveryAndAdminCopy(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		adminTestCalls atomic.Int32
+		userTestCalls  atomic.Int32
+		adminMCP       = protocol.MCPServerDTO{
+			ID:          "smcp-legacy",
+			Scope:       protocol.MCPScopeGlobal,
+			Name:        "旧版共享服务",
+			EndpointURL: "https://legacy-shared.example.com/mcp",
+			Transport:   protocol.MCPTransportStreamableHTTP,
+			IsEnabled:   false,
+			LastError:   model.LegacySSEMigrationDefaultNotice,
+		}
+		userMCP = protocol.MCPServerDTO{
+			ID:          "pmcp-legacy",
+			Scope:       protocol.MCPScopeUser,
+			Name:        "旧版个人服务",
+			EndpointURL: "https://legacy-user.example.com/mcp",
+			Transport:   protocol.MCPTransportStreamableHTTP,
+			IsEnabled:   false,
+			LastError:   model.LegacySSEMigrationDefaultNotice,
+		}
+		draftTestStarted = make(chan struct{}, 1)
+		releaseDraftTest = make(chan struct{})
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/connections/mcp-servers/smcp-legacy/test":
+			adminTestCalls.Add(1)
+			now := time.Now().UTC()
+			mu.Lock()
+			adminMCP.LastError = ""
+			adminMCP.ToolCount = 4
+			adminMCP.LastSyncedAt = &now
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.TestMCPServerResponse{
+				OK:            true,
+				ToolCount:     4,
+				ReadOnlyCount: 3,
+				WriteCount:    1,
+				Message:       "已发现 4 项工具：3 项只读 · 1 项写操作",
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/connections/mcp-servers":
+			mu.Lock()
+			item := adminMCP
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ListMCPServersResponse{Servers: []protocol.MCPServerDTO{item}}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/connections/mcp-servers/pmcp-legacy/test":
+			userTestCalls.Add(1)
+			now := time.Now().UTC()
+			mu.Lock()
+			userMCP.LastError = ""
+			userMCP.ToolCount = 2
+			userMCP.LastSyncedAt = &now
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.TestMCPServerResponse{
+				OK:            true,
+				ToolCount:     2,
+				ReadOnlyCount: 2,
+				WriteCount:    0,
+				Message:       "已发现 2 项能力：2 项只读 · 0 项写操作",
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
+			mu.Lock()
+			item := userMCP
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.ConnectionsOverviewResponse{
+				PersonalMCPServers: []protocol.MCPServerDTO{item},
+				PersonalPolicy:     protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
+			}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/oauth-apps/test":
+			select {
+			case draftTestStarted <- struct{}{}:
+			default:
+			}
+			<-releaseDraftTest
+			writeJSON(w, http.StatusOK, protocol.OK(protocol.TestOAuthConnectorAppResponse{
+				OK:      true,
+				Message: "配置检测通过，已自动发现授权地址",
+			}))
+		default:
+			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "r2_mcp_recovery.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-r2-recovery", sec, srv.Client())
+	app := model.NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-admin", Email: "owner@fairy.test", Role: protocol.RoleAdmin, Status: protocol.UserStatusActive})
+	app.SetGate(model.GateReady)
+	app.AdminOAuthCallbackURL.Set("https://fairy.example.com/v1/oauth/callback")
+	app.AdminMCPServers.Set([]protocol.MCPServerDTO{adminMCP})
+	app.AdminPersonalMCPPolicy.Set(&protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10})
+	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+		PersonalMCPServers: []protocol.MCPServerDTO{userMCP},
+		PersonalPolicy:     protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
+	})
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabConnections)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1320, 900)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	// [P1-8] Admin Shared MCP per-row "测试 旧版共享服务" calls persistent /v1/admin/connections/mcp-servers/smcp-legacy/test
+	// and clears the legacy SSE warning banner!
+	if !tt.HasText(model.LegacySSEMigrationDefaultNotice) {
+		t.Fatalf("expected legacy SSE warning before test, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("测试 旧版共享服务"); err != nil {
+		t.Fatalf("click 测试 旧版共享服务: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if adminTestCalls.Load() == 1 && !tt.HasText(model.LegacySSEMigrationDefaultNotice) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if adminTestCalls.Load() != 1 || tt.HasText(model.LegacySSEMigrationDefaultNotice) {
+		t.Fatalf("P1-8: expected persistent admin MCP test to clear legacy SSE notice, calls=%d texts=%v", adminTestCalls.Load(), tt.Texts())
+	}
+
+	// [P1-9] & [P2-8] Open Admin OAuth App modal -> verify exact force_read_only copy & "正在测试连接与授权配置…" hint!
+	if err := tt.Click("+ 添加连接器应用"); err != nil {
+		t.Fatalf("click + 添加连接器应用: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("连接器应用名称"); err != nil {
+		t.Fatalf("focus name: %v", err)
+	}
+	tt.Type("研发助手")
+	if err := tt.Click("连接器服务地址"); err != nil {
+		t.Fatalf("focus endpoint: %v", err)
+	}
+	tt.Type("https://mcp.example.com/mcp")
+	tt.Scroll(ui.Point{X: 660, Y: 450}, 0, 700)
+	tt.Frame()
+
+	const wantForceReadOnlyCopy = "开启后普通查询可静默执行，但破坏性操作与定时任务写操作仍须确认"
+	if !tt.HasText(wantForceReadOnlyCopy) {
+		t.Fatalf("P1-9: expected exact force_read_only copy %q, texts=%v", wantForceReadOnlyCopy, tt.Texts())
+	}
+	if err := tt.Click("测试配置"); err != nil {
+		t.Fatalf("click 测试配置: %v", err)
+	}
+	select {
+	case <-draftTestStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for OAuth draft test")
+	}
+	tt.Frame()
+	if !tt.HasText("正在测试连接与授权配置…") {
+		t.Fatalf("P2-8: expected testing hint '正在测试连接与授权配置…', texts=%v", tt.Texts())
+	}
+	close(releaseDraftTest)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("配置检测通过，已自动发现授权地址") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	assertNoForbiddenJargon(t, tt.Texts(), "R2_AdminOAuthModalCopy")
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("close modal: %v", err)
+	}
+	tt.Frame()
+
+	// [P1-8] Switch to User Settings -> Connections and click per-row "测试 旧版个人服务" -> clears legacy SSE notice!
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabConnections)
+	tt.Frame()
+	if !tt.HasText(model.LegacySSEMigrationDefaultNotice) {
+		t.Fatalf("expected user legacy SSE warning before test, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("测试 旧版个人服务"); err != nil {
+		t.Fatalf("click 测试 旧版个人服务: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if userTestCalls.Load() == 1 && !tt.HasText(model.LegacySSEMigrationDefaultNotice) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if userTestCalls.Load() != 1 || tt.HasText(model.LegacySSEMigrationDefaultNotice) {
+		t.Fatalf("P1-8: expected persistent user MCP test to clear legacy SSE notice, calls=%d texts=%v", userTestCalls.Load(), tt.Texts())
+	}
+
+	assertReactiveClean(t, tt, "R2_PersistentMCPRecoveryAndAdminCopy")
+}

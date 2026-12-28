@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -36,7 +38,126 @@ var (
 	prefixAWSIMDSv2IPv6    = netip.MustParsePrefix("fd00:ec2::254/128")
 	prefixIPv4ReservedHigh = netip.MustParsePrefix("240.0.0.0/4")
 	prefixIPv4CGNAT        = netip.MustParsePrefix("100.64.0.0/10")
+	prefixIPv4Compatible   = netip.MustParsePrefix("::/96")
+	addrIPv6Loopback       = netip.MustParseAddr("::1")
+	prefixNAT64WellKnown   = netip.MustParsePrefix("64:ff9b::/96")
+	prefixNAT64LocalUse    = netip.MustParsePrefix("64:ff9b:1::/48")
+	prefix6to4             = netip.MustParsePrefix("2002::/16")
+	prefixTeredo           = netip.MustParsePrefix("2001::/32")
+	prefixDiscardOnly      = netip.MustParsePrefix("100::/64")
+
+	// 22 high-risk infrastructure ports permanently blocked regardless of allowPrivateIP (aligned with server ssrfguard).
+	sensitiveBlockedPorts = map[int]struct{}{
+		22: {}, 23: {}, 25: {}, 53: {}, 110: {}, 135: {}, 139: {}, 143: {}, 445: {},
+		1433: {}, 1521: {}, 2375: {}, 2376: {}, 2379: {}, 3306: {}, 3389: {}, 5432: {}, 6379: {},
+		9200: {}, 9300: {}, 11211: {}, 27017: {},
+	}
 )
+
+// sanitizeRawURLInput rejects any ASCII control characters (r < 0x20 || r == 0x7f) or non-ASCII
+// leading/trailing whitespace BEFORE trimming, then trims surrounding ASCII spaces and rejects
+// any embedded whitespace inside the URL.
+func sanitizeRawURLInput(rawURL string) (string, error) {
+	for _, r := range rawURL {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("地址包含非法控制字符")
+		}
+		if unicode.IsSpace(r) && r != ' ' {
+			return "", errors.New("地址包含非法空白字符")
+		}
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", nil
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			return "", errors.New("地址不能包含空白字符")
+		}
+	}
+	return trimmed, nil
+}
+
+func isNumericIPv4Label(part string) bool {
+	if part == "" {
+		return false
+	}
+	if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
+		if len(part) <= 2 {
+			return false
+		}
+		for i := 2; i < len(part); i++ {
+			c := part[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(part); i++ {
+		if part[i] < '0' || part[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isNonCanonicalIPv4Host statically rejects BSD/inet_aton non-canonical IPv4 hostnames
+// (decimal integers like 2852039166, hex like 0xa9fea9fe, octal like 0251.0376.0251.0376,
+// or compressed dotted forms like 169.254.43518 / 127.1), aligned with server ssrfguard.
+func isNonCanonicalIPv4Host(lower string) bool {
+	parts := strings.Split(lower, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if !isNumericIPv4Label(p) {
+			return false
+		}
+	}
+	if len(parts) != 4 {
+		return true
+	}
+	for _, p := range parts {
+		if strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X") {
+			return true
+		}
+		if len(p) > 1 && p[0] == '0' {
+			return true
+		}
+	}
+	_, err := netip.ParseAddr(lower)
+	return err != nil
+}
+
+// validateURLPort enforces port rules aligned with server ssrfguard:
+//   - Port must be in 1..65535.
+//   - All 22 high-risk infrastructure ports are permanently blocked regardless of allowPrivateIP.
+//   - Port 443 is always allowed; port 80 is allowed when allowPrivateIP (or allowPort80) is true.
+//   - Other privileged ports (<1024) are always blocked.
+func validateURLPort(u *url.URL, allowPrivateIP, allowPort80 bool) error {
+	rawPort := strings.TrimSpace(u.Port())
+	if rawPort == "" {
+		return nil
+	}
+	port, err := strconv.Atoi(rawPort)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("连接地址端口无效，请检查后重试")
+	}
+	if _, blocked := sensitiveBlockedPorts[port]; blocked {
+		return errors.New("出于安全限制，不允许访问该地址或端口")
+	}
+	if port == 443 {
+		return nil
+	}
+	if port == 80 && strings.EqualFold(u.Scheme, "http") && (allowPrivateIP || allowPort80) {
+		return nil
+	}
+	if port < 1024 {
+		return errors.New("出于安全限制，不允许访问该地址或端口")
+	}
+	return nil
+}
 
 func normalizeURLHost(host string) string {
 	h := strings.TrimSpace(host)
@@ -63,11 +184,14 @@ func isAlwaysBlockedHostname(host string) bool {
 		"metadata.oraclecloud.com":
 		return true
 	}
-	return strings.HasSuffix(h, ".metadata.google.internal")
+	if strings.HasSuffix(h, ".metadata.google.internal") || strings.HasSuffix(h, ".metadata.goog") {
+		return true
+	}
+	return isNonCanonicalIPv4Host(h)
 }
 
 func isAlwaysBlockedAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	addr = addr.Unmap()
@@ -82,7 +206,16 @@ func isAlwaysBlockedAddr(addr netip.Addr) bool {
 			prefixAlibabaMetadata.Contains(addr) ||
 			prefixIPv4ReservedHigh.Contains(addr)
 	}
-	return prefixAWSIMDSv2IPv6.Contains(addr)
+	if addr == addrIPv6Loopback {
+		return false
+	}
+	return prefixAWSIMDSv2IPv6.Contains(addr) ||
+		prefixIPv4Compatible.Contains(addr) ||
+		prefixNAT64WellKnown.Contains(addr) ||
+		prefixNAT64LocalUse.Contains(addr) ||
+		prefix6to4.Contains(addr) ||
+		prefixTeredo.Contains(addr) ||
+		prefixDiscardOnly.Contains(addr)
 }
 
 func isAllowedPrivateAddr(addr netip.Addr) bool {
@@ -117,66 +250,72 @@ func isAllowedPrivateHostname(host string) bool {
 	return !strings.Contains(h, ".")
 }
 
-// ValidateOAuthAuthorizeURL enforces the V2.6 system-browser OAuth launch security boundary:
-//   - Never allows non-http/https schemes (`javascript:`, `file:`, `data:`), empty host, or embedded userinfo.
-//   - Always blocks cloud metadata, link-local, unspecified, multicast, and reserved IP literals / hostnames
-//     (169.254.0.0/16, fe80::/10, 100.100.100.200, fd00:ec2::254, metadata.google.internal, 0.0.0.0/8, ::/128, etc.)
-//     regardless of allowPrivateIP.
-//   - `https` is allowed for non-blocked destinations.
-//   - `http` is allowed ONLY when:
-//     (a) allowPrivateIP == true AND the target host is loopback / RFC1918 / ULA / CGNAT (excl. cloud metadata) /
-//         localhost / .local / .internal / single-label LAN/Docker service host; OR
-//     (b) local dev fallback when both serverBaseURL and authURL target loopback.
-//   - Public plaintext `http://` is always rejected.
+// ValidateOAuthAuthorizeURL enforces the V2.6 system-browser OAuth launch security boundary.
 func ValidateOAuthAuthorizeURL(authURL, serverBaseURL string, allowPrivateIP bool) error {
-	raw := strings.TrimSpace(authURL)
+	_, err := NormalizeAndValidateOAuthAuthorizeURL(authURL, serverBaseURL, allowPrivateIP)
+	return err
+}
+
+// NormalizeAndValidateOAuthAuthorizeURL validates the OAuth authorize URL against control chars,
+// embedded whitespace, non-http(s) schemes, embedded userinfo, non-canonical IPv4, metadata hosts,
+// IPv6 transition prefixes, high-risk/privileged ports, and private-IP boundaries, returning the
+// trimmed clean URL suitable for OS shell launch.
+func NormalizeAndValidateOAuthAuthorizeURL(authURL, serverBaseURL string, allowPrivateIP bool) (string, error) {
+	raw, sErr := sanitizeRawURLInput(authURL)
+	if sErr != nil {
+		return "", sErr
+	}
 	if raw == "" {
-		return errors.New("授权链接为空")
+		return "", errors.New("授权链接为空")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("无效的授权链接: %w", err)
+		return "", fmt.Errorf("无效的授权链接: %w", err)
 	}
 	if u.User != nil {
-		return errors.New("授权链接包含非法用户信息")
+		return "", errors.New("授权链接包含非法用户信息")
 	}
 	host := normalizeURLHost(u.Hostname())
 	if host == "" {
-		return errors.New("授权链接缺少主机地址")
+		return "", errors.New("授权链接缺少主机地址")
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if scheme != "https" && scheme != "http" {
-		return fmt.Errorf("不允许的授权链接协议: %s", scheme)
+		return "", fmt.Errorf("不允许的授权链接协议: %s", scheme)
+	}
+	localDevLoopback := scheme == "http" && isLocalHTTPServer(serverBaseURL) && isLoopbackHost(host)
+	if err := validateURLPort(u, allowPrivateIP, localDevLoopback); err != nil {
+		return "", err
 	}
 	if isAlwaysBlockedHostname(host) {
-		return errors.New("出于安全限制，不允许访问该授权地址")
+		return "", errors.New("出于安全限制，不允许访问该授权地址")
 	}
 	addr, isIP := parseHostAddr(host)
 	if isIP {
 		if addr.Zone() != "" || isAlwaysBlockedAddr(addr.Unmap()) {
-			return errors.New("出于安全限制，不允许访问该授权地址")
+			return "", errors.New("出于安全限制，不允许访问该授权地址")
 		}
 	}
 	if scheme == "https" {
-		return nil
+		return raw, nil
 	}
 	// Plaintext http://
 	if allowPrivateIP {
 		if isIP {
 			if isAllowedPrivateAddr(addr.Unmap()) {
-				return nil
+				return raw, nil
 			}
-			return errors.New("公网地址请使用 https://")
+			return "", errors.New("公网地址请使用 https://")
 		}
 		if isAllowedPrivateHostname(host) {
-			return nil
+			return raw, nil
 		}
-		return errors.New("公网地址请使用 https://")
+		return "", errors.New("公网地址请使用 https://")
 	}
-	if isLocalHTTPServer(serverBaseURL) && isLoopbackHost(host) {
-		return nil
+	if localDevLoopback {
+		return raw, nil
 	}
-	return errors.New("仅允许通过 HTTPS 打开外部授权链接")
+	return "", errors.New("仅允许通过 HTTPS 打开外部授权链接")
 }
 
 func parseHostAddr(host string) (netip.Addr, bool) {
@@ -634,9 +773,14 @@ func (s *AppState) StartOAuthConnection(ctx context.Context, appID string) (prot
 	if err != nil {
 		return protocol.StartOAuthResponse{}, err
 	}
-	if err := ValidateOAuthAuthorizeURL(resp.AuthorizeURL, s.Client.BaseURL(), resp.AllowPrivateIP); err != nil {
+	if !s.isCurrentAuthGen(authGen) {
+		return protocol.StartOAuthResponse{}, context.Canceled
+	}
+	cleanURL, err := NormalizeAndValidateOAuthAuthorizeURL(resp.AuthorizeURL, s.Client.BaseURL(), resp.AllowPrivateIP)
+	if err != nil {
 		return protocol.StartOAuthResponse{}, err
 	}
+	resp.AuthorizeURL = cleanURL
 	return resp, nil
 }
 
@@ -1146,6 +1290,7 @@ func (s *AppState) AdminTestMCPServer(ctx context.Context, serverID string) (pro
 	}
 	_ = s.LoadAdminConnections(reqCtx)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
+	s.refreshOpenBotConnectorsAsync()
 	return resp, nil
 }
 

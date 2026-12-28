@@ -635,3 +635,81 @@ func TestV26_SSRF_22PortsPermanentBlacklistAndHTTPPrivateGate(t *testing.T) {
 	}
 }
 
+func TestR2_SSRFGuard_IPv6TransitionPortsAndMetadataGoog(t *testing.T) {
+	ctx := context.Background()
+	privOpts := Options{
+		AllowPrivate:        true,
+		AllowHTTPForPrivate: true,
+		DisableProxy:        true,
+	}
+
+	// [P1-1] IPv6 transition/translation prefixes MUST be permanently blocked even under AllowPrivate=true,
+	// while IPv6 loopback ::1 remains explicitly allowed.
+	transitionIPs := []string{
+		"64:ff9b::169.254.169.254",
+		"64:ff9b::100.100.100.200",
+		"64:ff9b:1::10.0.0.1",
+		"::169.254.169.254",
+		"::127.0.0.1",
+		"2002:a9fe:a9fe::1",
+		"2001:0:4136:e378::1",
+		"100::1",
+	}
+	for _, rawIP := range transitionIPs {
+		addr := netip.MustParseAddr(rawIP)
+		if !IsAlwaysBlockedIP(addr) {
+			t.Fatalf("P1-1: expected IsAlwaysBlockedIP(%q) == true", rawIP)
+		}
+		if IsAllowedPrivateIP(addr) {
+			t.Fatalf("P1-1: expected IsAllowedPrivateIP(%q) == false", rawIP)
+		}
+		if _, err := ValidateURL("http://["+rawIP+"]/mcp", privOpts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("P1-1: expected literal [%s] blocked under AllowPrivate=true, got %v", rawIP, err)
+		}
+		opts := privOpts
+		opts.Resolver = func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{addr}, nil
+		}
+		if _, err := ResolveAndCheckHostForScheme(ctx, "nat64.internal", "http", opts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("P1-1: expected DNS-resolved %s blocked under AllowPrivate=true, got %v", rawIP, err)
+		}
+	}
+	if IsAlwaysBlockedIP(netip.MustParseAddr("::1")) || !IsAllowedPrivateIP(netip.MustParseAddr("::1")) {
+		t.Fatalf("P1-1: ::1 must remain allowed when AllowPrivate=true")
+	}
+	if _, err := ValidateURL("http://[::1]:8080/mcp", privOpts); err != nil {
+		t.Fatalf("P1-1: expected http://[::1]:8080/mcp allowed, got %v", err)
+	}
+
+	// [P2-2] AllowPrivate=true permits only ports 80, 443, and 1024..65535 minus 22 sensitive ports;
+	// other privileged ports <1024 (e.g. 1, 79, 514) MUST be rejected.
+	for _, blockedPrivPort := range []int{1, 79, 514, 993} {
+		rawURL := "http://127.0.0.1:" + strconv.Itoa(blockedPrivPort) + "/mcp"
+		if _, err := ValidateURL(rawURL, privOpts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("P2-2: expected privileged port %d blocked under AllowPrivate=true, got %v", blockedPrivPort, err)
+		}
+	}
+	for _, okURL := range []string{
+		"http://127.0.0.1:80/mcp",
+		"https://127.0.0.1:443/mcp",
+		"http://127.0.0.1:1024/mcp",
+		"http://127.0.0.1:8080/mcp",
+	} {
+		if _, err := ValidateURL(okURL, privOpts); err != nil {
+			t.Fatalf("P2-2: expected %q allowed under AllowPrivate=true, got %v", okURL, err)
+		}
+	}
+
+	// [P2-3] GCP metadata alias metadata.goog and subdomains MUST be statically blocked even under AllowPrivate=true.
+	for _, metaURL := range []string{
+		"http://metadata.goog/computeMetadata/v1/",
+		"https://metadata.goog/computeMetadata/v1/",
+		"http://sub.metadata.goog/computeMetadata/v1/",
+		"https://sub.metadata.goog/computeMetadata/v1/",
+	} {
+		if _, err := ValidateURL(metaURL, privOpts); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("P2-3: expected %q blocked under AllowPrivate=true, got %v", metaURL, err)
+		}
+	}
+}
+

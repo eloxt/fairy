@@ -883,6 +883,7 @@ func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Si
 						rowSig := ui.NewSignal(conn.IsEnabled)
 						swInit := false
 						swReverting := false
+						swInFlight := false
 						ui.Watch(rowSig.Get, func(on, prev bool) {
 							if !swInit {
 								swInit = true
@@ -895,6 +896,11 @@ func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Si
 							if on == prev {
 								return
 							}
+							if swInFlight {
+								swReverting = true
+								rowSig.Set(prev)
+								return
+							}
 							if sh.App.OfflineMode.Peek() {
 								swReverting = true
 								rowSig.Set(!on)
@@ -903,6 +909,7 @@ func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Si
 								}
 								return
 							}
+							swInFlight = true
 							startUID := ""
 							if u := sh.App.CurrentUser.Peek(); u != nil {
 								startUID = u.ID
@@ -910,22 +917,23 @@ func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Si
 							sessCtx := sh.App.SessionContext()
 							go func(srcKey string, next bool) {
 								_, err := sh.App.UpdateBotConnector(sessCtx, botID, srcKey, next)
-								if err != nil {
-									sh.App.RunOnUI(func() {
-										curUID := ""
-										if u := sh.App.CurrentUser.Peek(); u != nil {
-											curUID = u.ID
-										}
-										if !alive.Load() || curUID != startUID {
-											return
-										}
+								sh.App.RunOnUI(func() {
+									curUID := ""
+									if u := sh.App.CurrentUser.Peek(); u != nil {
+										curUID = u.ID
+									}
+									if !alive.Load() || curUID != startUID {
+										return
+									}
+									swInFlight = false
+									if err != nil {
 										swReverting = true
 										rowSig.Set(!next)
 										if errSig != nil {
 											errSig.Set("更新外部连接失败：" + formatAdminAPIError(err))
 										}
-									})
-								}
+									}
+								})
 							}(conn.SourceKey, on)
 						})
 

@@ -1827,7 +1827,8 @@ func renderAdminUsersTab(sh *ShellUI) {
 	}
 
 	refreshUsers := func() {
-		go func() { _ = sh.App.LoadAdminAll(context.Background()) }()
+		sessCtx := sh.App.SessionContext()
+		go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {

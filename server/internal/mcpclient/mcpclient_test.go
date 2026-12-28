@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -323,5 +324,79 @@ func TestP1_7_UpstreamErrorSanitizedAndBounded(t *testing.T) {
 		if r < 0x20 || r == 0x7f {
 			t.Fatalf("expected control chars stripped from error message, found %q in %q", r, msg)
 		}
+	}
+}
+
+func TestR2_P1_4_StreamableHTTP_SSE_ReturnsWithoutWaitingForEOF(t *testing.T) {
+	serverCanceled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		switch rpc.Method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result":  map[string]any{"protocolVersion": MCPProtocolVersion},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/call":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flusher", http.StatusInternalServerError)
+				return
+			}
+			// Send a leading notification frame, then the matching response frame,
+			// then hold the stream open indefinitely until the client closes it!
+			fmt.Fprintf(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\n")
+			flusher.Flush()
+			respJSON, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "streamed-ok"}},
+				},
+			})
+			fmt.Fprintf(w, "event: message\ndata: %s\n\n", respJSON)
+			flusher.Flush()
+			<-r.Context().Done()
+			select {
+			case serverCanceled <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer srv.Close()
+
+	client, err := New(Config{
+		EndpointURL: srv.URL + "/mcp",
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowHTTPForPrivate: true},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	out, isErr, err := client.CallTool(ctx, "live_tool", json.RawMessage(`{}`))
+	elapsed := time.Since(start)
+	if err != nil || isErr || out != "streamed-ok" {
+		t.Fatalf("P1-4: expected immediate streamed result, got out=%q isErr=%v err=%v", out, isErr, err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("P1-4: CallTool took %v; expected immediate return upon matching SSE frame without waiting for EOF", elapsed)
+	}
+	select {
+	case <-serverCanceled:
+	case <-time.After(time.Second):
+		t.Fatalf("P1-4: expected server to observe client closing SSE body after matching frame")
 	}
 }

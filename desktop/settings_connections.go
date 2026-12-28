@@ -23,14 +23,15 @@ func (sh *ShellUI) openExternalOAuthURL(rawURL string, allowPrivateIP bool) erro
 	if sh != nil && sh.App != nil && sh.App.Client != nil {
 		baseURL = sh.App.Client.BaseURL()
 	}
-	if err := model.ValidateOAuthAuthorizeURL(rawURL, baseURL, allowPrivateIP); err != nil {
+	cleanURL, err := model.NormalizeAndValidateOAuthAuthorizeURL(rawURL, baseURL, allowPrivateIP)
+	if err != nil {
 		return err
 	}
 	opener := defaultOpenExternalURL
 	if sh != nil && sh.OpenExternalURL != nil {
 		opener = sh.OpenExternalURL
 	}
-	return opener(rawURL)
+	return opener(cleanURL)
 }
 
 func mcpAuthTypeLabel(a protocol.MCPAuthType) string {
@@ -93,6 +94,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 	pageErr := ui.NewSignal("")
 	pendingOAuthAppID := ui.NewSignal("")
 	syncingOAuthApps := ui.NewSignalFunc(map[string]bool{}, nil)
+	testingPersonalMCPs := ui.NewSignalFunc(map[string]bool{}, nil)
 
 	disconnectOpen := ui.NewSignal(false)
 	disconnectTarget := ui.NewSignalFunc[*protocol.UserOAuthConnectorItemDTO](nil, nil)
@@ -124,9 +126,19 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 	sh.BindBlockingModal(modalOpen)
 
 	var connModalGen uint64
-	var oauthGen uint64
+	var oauthGen atomic.Uint64
+	var oauthStartCancel context.CancelFunc
+	var mcpEditBaseline *protocol.MCPServerDTO
 	var tabAlive atomic.Bool
 	tabAlive.Store(true)
+
+	cancelPendingOAuth := func() {
+		oauthGen.Add(1)
+		if oauthStartCancel != nil {
+			oauthStartCancel()
+			oauthStartCancel = nil
+		}
+	}
 
 	currentAccountID := func() string {
 		if u := sh.App.CurrentUser.Peek(); u != nil {
@@ -145,10 +157,20 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		syncingOAuthApps.Set(next)
 	}
 
+	setTestingPersonalMCP := func(serverID string, busy bool) {
+		next := cloneStringBoolMap(testingPersonalMCPs.Peek())
+		if busy {
+			next[serverID] = true
+		} else {
+			delete(next, serverID)
+		}
+		testingPersonalMCPs.Set(next)
+	}
+
 	ui.OnCleanup(func() {
 		tabAlive.Store(false)
 		connModalGen++
-		oauthGen++
+		cancelPendingOAuth()
 	})
 
 	// Reset modals, pending OAuth state, and busy flags on account switch or logout.
@@ -159,9 +181,11 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 			return
 		}
 		connModalGen++
-		oauthGen++
+		cancelPendingOAuth()
+		mcpEditBaseline = nil
 		pendingOAuthAppID.Set("")
 		syncingOAuthApps.Set(map[string]bool{})
+		testingPersonalMCPs.Set(map[string]bool{})
 		disconnectOpen.Set(false)
 		deleteMCPOpen.Set(false)
 		modalOpen.Set(false)
@@ -175,7 +199,8 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		pageNotice.Set("")
 	})
 
-	// Clear waiting OAuth badge automatically when SSE refreshes the connector to connected.
+	// Clear waiting OAuth badge automatically when SSE refreshes the connector to connected,
+	// or when the app is disabled/deleted by an admin while waiting.
 	ovWatchInit := false
 	ui.Watch(sh.App.ConnectionsOverview.Get, func(ov, _ *protocol.ConnectionsOverviewResponse) {
 		if !ovWatchInit {
@@ -186,12 +211,21 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		if pending == "" || ov == nil {
 			return
 		}
+		found := false
 		for _, item := range ov.OAuthConnectors {
-			if item.AppID == pending && item.Status == protocol.OAuthStatusConnected {
-				pendingOAuthAppID.Set("")
-				pageNotice.Set(item.Name + " 已连接")
+			if item.AppID == pending {
+				found = true
+				if item.Status == protocol.OAuthStatusConnected {
+					pendingOAuthAppID.Set("")
+					pageNotice.Set(item.Name + " 已连接")
+				}
 				return
 			}
+		}
+		if !found {
+			cancelPendingOAuth()
+			pendingOAuthAppID.Set("")
+			pageNotice.Set("")
 		}
 	})
 
@@ -215,6 +249,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 
 	openCreateModal := func() {
 		connModalGen++
+		mcpEditBaseline = nil
 		modalMode.Set("create")
 		editingID.Set("")
 		editHasSecret.Set(false)
@@ -234,6 +269,8 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 
 	openEditModal := func(srv protocol.MCPServerDTO) {
 		connModalGen++
+		cp := srv
+		mcpEditBaseline = &cp
 		modalMode.Set("edit")
 		editingID.Set(srv.ID)
 		editHasSecret.Set(srv.HasAuthSecret)
@@ -264,30 +301,32 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 			pageErr.Set("当前处于离线状态，无法连接外部服务")
 			return
 		}
-		oauthGen++
-		gen := oauthGen
+		if pendingOAuthAppID.Peek() == conn.AppID {
+			return
+		}
+		cancelPendingOAuth()
+		gen := oauthGen.Load()
 		startUID := currentAccountID()
 		sessCtx := sh.App.SessionContext()
+		reqCtx, cancelReq := context.WithCancel(sessCtx)
+		oauthStartCancel = cancelReq
 		pageErr.Set("")
 		pageNotice.Set("")
 		pendingOAuthAppID.Set(conn.AppID)
 		go func(appID string) {
-			resp, err := sh.App.StartOAuthConnection(sessCtx, appID)
-			if err != nil {
-				sh.App.RunOnUI(func() {
-					if !tabAlive.Load() || oauthGen != gen || currentAccountID() != startUID {
-						return
-					}
-					pendingOAuthAppID.Set("")
-					pageErr.Set(formatAdminAPIError(err))
-				})
-				return
-			}
-			openErr := sh.openExternalOAuthURL(resp.AuthorizeURL, resp.AllowPrivateIP)
+			resp, err := sh.App.StartOAuthConnection(reqCtx, appID)
 			sh.App.RunOnUI(func() {
-				if !tabAlive.Load() || oauthGen != gen || currentAccountID() != startUID {
+				defer cancelReq()
+				if !tabAlive.Load() || oauthGen.Load() != gen || reqCtx.Err() != nil || sessCtx.Err() != nil || currentAccountID() != startUID {
 					return
 				}
+				oauthStartCancel = nil
+				if err != nil {
+					pendingOAuthAppID.Set("")
+					pageErr.Set(formatAdminAPIError(err))
+					return
+				}
+				openErr := sh.openExternalOAuthURL(resp.AuthorizeURL, resp.AllowPrivateIP)
 				if openErr != nil {
 					pendingOAuthAppID.Set("")
 					pageErr.Set("无法打开系统浏览器：" + openErr.Error())
@@ -302,19 +341,33 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		if sh.App.OfflineMode.Peek() || syncingOAuthApps.Peek()[conn.AppID] {
 			return
 		}
+		gen := oauthGen.Load()
 		startUID := currentAccountID()
 		sessCtx := sh.App.SessionContext()
 		pageErr.Set("")
 		setSyncingOAuthApp(conn.AppID, true)
 		go func(appID, appName string) {
-			_, err := sh.App.SyncOAuthConnection(sessCtx, appID)
+			resp, err := sh.App.SyncOAuthConnection(sessCtx, appID)
 			sh.App.RunOnUI(func() {
 				if !tabAlive.Load() || currentAccountID() != startUID {
 					return
 				}
 				setSyncingOAuthApp(appID, false)
+				if oauthGen.Load() != gen {
+					return
+				}
 				if err != nil {
+					pageNotice.Set("")
 					pageErr.Set(formatAdminAPIError(err))
+					return
+				}
+				if !resp.OK {
+					pageNotice.Set("")
+					msg := strings.TrimSpace(resp.Message)
+					if msg == "" {
+						msg = "刷新 " + appName + " 能力失败，请检查授权状态后重试"
+					}
+					pageErr.Set(msg)
 					return
 				}
 				pageErr.Set("")
@@ -391,6 +444,68 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		return sh.App.UpdateUserMCPServer(ctx, targetID, req)
 	}
 
+	isPersonalMCPEditUnchanged := func(endpoint string, allowPrivateIP bool, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string) bool {
+		if mcpEditBaseline == nil {
+			return false
+		}
+		b := mcpEditBaseline
+		baseAuth := b.AuthType
+		if baseAuth == "" {
+			baseAuth = protocol.MCPAuthNone
+		}
+		if strings.TrimSpace(b.EndpointURL) != endpoint || b.AllowPrivateIP != allowPrivateIP || baseAuth != authType {
+			return false
+		}
+		if secret != "" || len(headers) > 0 {
+			return false
+		}
+		if authType == protocol.MCPAuthAPIKey {
+			baseHdr := strings.TrimSpace(b.AuthHeaderName)
+			if baseHdr == "" {
+				baseHdr = "X-API-Key"
+			}
+			if baseHdr != headerName {
+				return false
+			}
+		}
+		return true
+	}
+
+	testSavedPersonalMCP := func(srv protocol.MCPServerDTO) {
+		if sh.App.OfflineMode.Peek() || testingPersonalMCPs.Peek()[srv.ID] {
+			return
+		}
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		pageErr.Set("")
+		setTestingPersonalMCP(srv.ID, true)
+		go func(serverID, serverName string) {
+			resp, err := sh.App.TestUserMCPServer(sessCtx, serverID)
+			sh.App.RunOnUI(func() {
+				if !tabAlive.Load() || currentAccountID() != startUID {
+					return
+				}
+				setTestingPersonalMCP(serverID, false)
+				if err != nil {
+					pageNotice.Set("")
+					pageErr.Set(formatAdminAPIError(err))
+					return
+				}
+				if !resp.OK {
+					pageNotice.Set("")
+					msg := strings.TrimSpace(resp.Message)
+					if msg == "" {
+						msg = "无法连接到该地址，请检查服务地址与凭据"
+					}
+					pageErr.Set(msg)
+					return
+				}
+				pageErr.Set("")
+				pageNotice.Set(fmt.Sprintf("「%s」测试通过，已发现 %d 项能力", serverName, resp.ToolCount))
+			})
+		}(srv.ID, srv.Name)
+	}
+
 	submitUserMCP := func() {
 		if modalSaving.Peek() || modalTesting.Peek() {
 			return
@@ -409,7 +524,15 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		modalErr.Set("")
 		modalSaving.Set(true)
 		go func() {
-			_, err := saveOrUpdateUserMCP(sessCtx, isEdit, targetID, name, endpoint, allowPriv, authType, headerName, secret, headers)
+			saved, err := saveOrUpdateUserMCP(sessCtx, isEdit, targetID, name, endpoint, allowPriv, authType, headerName, secret, headers)
+			var (
+				testResp protocol.TestMCPServerResponse
+				testErr  error
+			)
+			if err == nil && saved.ID != "" {
+				// Run persistent server test so discovered tools are stored and stale last_error (e.g. legacy SSE migration notice) is cleared.
+				testResp, testErr = sh.App.TestUserMCPServer(sessCtx, saved.ID)
+			}
 			sh.App.RunOnUI(func() {
 				if !tabAlive.Load() || connModalGen != gen || currentAccountID() != startUID {
 					return
@@ -420,8 +543,22 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 					return
 				}
 				modalOpen.Set(false)
+				if testErr != nil {
+					pageNotice.Set("自定义连接已保存")
+					pageErr.Set("连接测试未完成：" + formatAdminAPIError(testErr))
+					return
+				}
+				if !testResp.OK {
+					pageNotice.Set("自定义连接已保存")
+					msg := strings.TrimSpace(testResp.Message)
+					if msg == "" {
+						msg = "连接测试未通过，请检查服务地址与凭据"
+					}
+					pageErr.Set(msg)
+					return
+				}
 				pageErr.Set("")
-				pageNotice.Set("自定义连接已保存")
+				pageNotice.Set(fmt.Sprintf("自定义连接已保存，已发现 %d 项能力", testResp.ToolCount))
 			})
 		}()
 	}
@@ -440,6 +577,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		if isEdit {
 			targetID = editingID.Peek()
 		}
+		useSavedTest := isEdit && isPersonalMCPEditUnchanged(endpoint, allowPriv, authType, headerName, secret, headers)
 		req := protocol.TestMCPServerRequest{
 			ServerID:       targetID,
 			Name:           name,
@@ -459,7 +597,15 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		modalTestOK.Set("")
 		modalTesting.Set(true)
 		go func() {
-			testResp, testErr := sh.App.TestUserMCPServerConfig(sessCtx, req)
+			var (
+				testResp protocol.TestMCPServerResponse
+				testErr  error
+			)
+			if useSavedTest {
+				testResp, testErr = sh.App.TestUserMCPServer(sessCtx, targetID)
+			} else {
+				testResp, testErr = sh.App.TestUserMCPServerConfig(sessCtx, req)
+			}
 			sh.App.RunOnUI(func() {
 				if !tabAlive.Load() || connModalGen != gen || currentAccountID() != startUID {
 					return
@@ -567,7 +713,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 												ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 													ui.Text("授权中…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 													ghostActionBtn(sh, "取消", func() {
-														oauthGen++
+														cancelPendingOAuth()
 														pendingOAuthAppID.Set("")
 													})
 												})
@@ -648,6 +794,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 								rowToggle := ui.NewSignal(enabledInit)
 								swInit := false
 								swReverting := false
+								swInFlight := false
 								ui.Watch(rowToggle.Get, func(on, prev bool) {
 									if !swInit {
 										swInit = true
@@ -660,20 +807,27 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 									if on == prev {
 										return
 									}
+									if swInFlight {
+										swReverting = true
+										rowToggle.Set(prev)
+										return
+									}
+									swInFlight = true
 									startUID := currentAccountID()
 									sessCtx := sh.App.SessionContext()
 									go func(serverID string, next bool) {
 										_, err := sh.App.SetSharedMCPPreference(sessCtx, serverID, next)
-										if err != nil {
-											sh.App.RunOnUI(func() {
-												if !tabAlive.Load() || currentAccountID() != startUID {
-													return
-												}
+										sh.App.RunOnUI(func() {
+											if !tabAlive.Load() || currentAccountID() != startUID {
+												return
+											}
+											swInFlight = false
+											if err != nil {
 												swReverting = true
 												rowToggle.Set(!next)
 												pageErr.Set(formatAdminAPIError(err))
-											})
-										}
+											}
+										})
 									}(srv.ID, on)
 								})
 
@@ -753,6 +907,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 								rowToggle := ui.NewSignal(srv.IsEnabled)
 								swInit := false
 								swReverting := false
+								swInFlight := false
 								ui.Watch(rowToggle.Get, func(on, prev bool) {
 									if !swInit {
 										swInit = true
@@ -765,22 +920,29 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 									if on == prev {
 										return
 									}
+									if swInFlight {
+										swReverting = true
+										rowToggle.Set(prev)
+										return
+									}
+									swInFlight = true
 									startUID := currentAccountID()
 									sessCtx := sh.App.SessionContext()
 									go func(serverID string, next bool) {
 										_, err := sh.App.UpdateUserMCPServer(sessCtx, serverID, protocol.UpdateMCPServerRequest{
 											IsEnabled: &next,
 										})
-										if err != nil {
-											sh.App.RunOnUI(func() {
-												if !tabAlive.Load() || currentAccountID() != startUID {
-													return
-												}
+										sh.App.RunOnUI(func() {
+											if !tabAlive.Load() || currentAccountID() != startUID {
+												return
+											}
+											swInFlight = false
+											if err != nil {
 												swReverting = true
 												rowToggle.Set(!next)
 												pageErr.Set(formatAdminAPIError(err))
-											})
-										}
+											}
+										})
 									}(srv.ID, on)
 								})
 
@@ -825,6 +987,32 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 									})
 									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 										ui.Switch(rowToggle, "").Label("启用 " + srv.Name)
+										ui.ButtonBase().
+											Label("测试 " + srv.Name).
+											Style(
+												s.Padding(5, 8),
+												s.Radius(sh.PillRadius()),
+												s.Background(s.Transparent),
+												s.Hover(s.Background(insetRowHoverColor())),
+												s.Pressed(s.Scale(0.96)),
+												s.Disabled(s.Opacity(0.4)),
+												s.NoShrink(true),
+												ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+											).
+											Disabled(func() bool {
+												return sh.App.OfflineMode.Get() || testingPersonalMCPs.Get()[srv.ID]
+											}).
+											OnClick(func() {
+												testSavedPersonalMCP(srv)
+											}).
+											Children(func() {
+												ui.Text(func() string {
+													if testingPersonalMCPs.Get()[srv.ID] {
+														return "测试中…"
+													}
+													return "测试"
+												}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+											})
 										ghostActionBtn(sh, "编辑", func() { openEditModal(srv) })
 										textLinkBtn("删除", s.Palette.Danger, func() {
 											cp := srv

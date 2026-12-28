@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -595,6 +596,7 @@ func TestV26_OAuth21_SecurityGuards_PRMHijack_NoS256_NoDCR_AndMetadataSSRF(t *te
 		if strings.HasPrefix(r.URL.Path, "/.well-known/oauth-authorization-server") {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                           noS256Srv.URL,
 				"authorization_endpoint":           noS256Srv.URL + "/auth",
 				"token_endpoint":                   noS256Srv.URL + "/token",
 				"code_challenge_methods_supported": []string{"plain"},
@@ -621,6 +623,7 @@ func TestV26_OAuth21_SecurityGuards_PRMHijack_NoS256_NoDCR_AndMetadataSSRF(t *te
 		if strings.HasPrefix(r.URL.Path, "/.well-known/oauth-authorization-server") {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                           noDCRSrv.URL,
 				"authorization_endpoint":           noDCRSrv.URL + "/auth",
 				"token_endpoint":                   noDCRSrv.URL + "/token",
 				"code_challenge_methods_supported": []string{"S256"},
@@ -664,6 +667,7 @@ func TestV26_OAuth21_SecurityGuards_PRMHijack_NoS256_NoDCR_AndMetadataSSRF(t *te
 			if strings.HasPrefix(r.URL.Path, "/.well-known/oauth-authorization-server") {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{
+					"issuer":                 evilSrv.URL,
 					"authorization_endpoint": evilSrv.URL + "/auth",
 					"token_endpoint":         evilEndpoint,
 				})
@@ -782,7 +786,7 @@ func TestV26_OAuth21_SingleFlightRefresh_TokenRotation_401SingleRetry_AndTransie
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			tokens[idx], errs[idx] = svc.getValidAccessToken(ctx, user.ID, appRow.ID, false)
+			tokens[idx], errs[idx] = svc.getValidAccessToken(ctx, user.ID, appRow.ID, "")
 		}(i)
 	}
 	wg.Wait()
@@ -813,7 +817,7 @@ func TestV26_OAuth21_SingleFlightRefresh_TokenRotation_401SingleRetry_AndTransie
 	// 3. Transient 503 during refresh must NOT mark needs_reauth!
 	refreshMode.Store("transient503")
 	seedConn("expiring-2", "rotated-refresh-2", time.Now().UTC().Add(1*time.Minute))
-	if _, err := svc.getValidAccessToken(ctx, user.ID, appRow.ID, false); err == nil {
+	if _, err := svc.getValidAccessToken(ctx, user.ID, appRow.ID, ""); err == nil {
 		t.Fatal("expected error on 503 refresh")
 	}
 	after503, _ := st.GetUserOAuthConnection(ctx, user.ID, appRow.ID)
@@ -823,7 +827,7 @@ func TestV26_OAuth21_SingleFlightRefresh_TokenRotation_401SingleRetry_AndTransie
 
 	// 4. Permanent invalid_grant MUST mark needs_reauth!
 	refreshMode.Store("invalid_grant")
-	if _, err := svc.getValidAccessToken(ctx, user.ID, appRow.ID, false); err == nil {
+	if _, err := svc.getValidAccessToken(ctx, user.ID, appRow.ID, ""); err == nil {
 		t.Fatal("expected error on invalid_grant refresh")
 	}
 	afterGrant, _ := st.GetUserOAuthConnection(ctx, user.ID, appRow.ID)
@@ -1016,5 +1020,479 @@ func TestV26_PerConnectionAllowPrivateIP_SSRFMatrix(t *testing.T) {
 		}); err == nil || !strings.Contains(err.Error(), tc.wantMsg) {
 			t.Fatalf("url=%q: expected %q, got %v", tc.url, tc.wantMsg, err)
 		}
+	}
+}
+
+func TestR2_P1_2_ShardedFixedSizeLocks(t *testing.T) {
+	svc, _, _, _ := newTestConnectorService(t, nil)
+	if len(svc.refreshLocks) != 256 {
+		t.Fatalf("P1-2: expected fixed-size 256 refreshLocks array, got %d", len(svc.refreshLocks))
+	}
+	if len(svc.dcrLocks) != 64 {
+		t.Fatalf("P1-2: expected fixed-size 64 dcrLocks array, got %d", len(svc.dcrLocks))
+	}
+	// Verify lock helpers serialize concurrent critical sections safely across many distinct keys.
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mu := svc.userAppMutex("user-1", "app-1")
+			mu.Lock()
+			cur := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+			active.Add(-1)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if maxActive.Load() != 1 {
+		t.Fatalf("P1-2: expected mutual exclusion on same shard key, got maxActive=%d", maxActive.Load())
+	}
+}
+
+func TestR2_P1_3_OAuthIssuerDiscoveryAndCallbackIssVerification(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := newTestConnectorService(t, nil)
+	admin, _ := seedActiveUserAndBot(t, st, "iss-admin@fairy.test")
+	user, _ := seedActiveUserAndBot(t, st, "iss-user@fairy.test")
+
+	// 1. AS returning forged/mismatched issuer MUST be rejected during discovery (RFC 8414 §3.3).
+	for _, badIssuer := range []string{"", "https://evil.attacker.example/as", "http://127.0.0.1:9999/wrong"} {
+		var forgedSrv *httptest.Server
+		forgedSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/mcp" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/.well-known/oauth-authorization-server") {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"issuer":                           badIssuer,
+					"authorization_endpoint":           forgedSrv.URL + "/auth",
+					"token_endpoint":                   forgedSrv.URL + "/token",
+					"registration_endpoint":            forgedSrv.URL + "/register",
+					"code_challenge_methods_supported": []string{"S256"},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		res, _ := svc.TestAdminOAuthAppConfig(ctx, protocol.UpsertAdminOAuthConnectorAppRequest{
+			Name: "Forged Issuer", MCPEndpointURL: forgedSrv.URL + "/mcp", AllowPrivateIP: true,
+		})
+		forgedSrv.Close()
+		if res.OK || res.Error != ssrfguard.MsgBlockedSecurity {
+			t.Fatalf("P1-3: expected issuer %q rejected with %q, got %+v", badIssuer, ssrfguard.MsgBlockedSecurity, res)
+		}
+	}
+
+	// 2. Valid AS with issuer matching AS base URL -> callback validates RFC 9207 `iss` query param!
+	var validSrv *httptest.Server
+	validSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/mcp":
+			if r.Header.Get("Authorization") != "Bearer iss-tok" {
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp"`, validSrv.URL))
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var rpc struct {
+				ID     any    `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&rpc)
+			switch rpc.Method {
+			case "initialize":
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"protocolVersion": "2025-03-26"}})
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+			case "tools/list":
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"tools": []map[string]any{{"name": "ping"}}}})
+			}
+		case r.URL.Path == "/.well-known/oauth-protected-resource/mcp":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resource":              validSrv.URL + "/mcp",
+				"authorization_servers": []string{validSrv.URL + "/as"},
+			})
+		case r.URL.Path == "/.well-known/oauth-authorization-server/as":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                           validSrv.URL + "/as",
+				"authorization_endpoint":           validSrv.URL + "/as/auth",
+				"token_endpoint":                   validSrv.URL + "/as/token",
+				"registration_endpoint":            validSrv.URL + "/as/register",
+				"code_challenge_methods_supported": []string{"S256"},
+			})
+		case r.URL.Path == "/as/register":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"client_id": "iss-cid", "client_secret": "iss-sec"})
+		case r.URL.Path == "/as/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "iss-tok", "expires_in": 3600})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer validSrv.Close()
+
+	appDTO, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name: "ISS App", MCPEndpointURL: validSrv.URL + "/mcp", AllowPrivateIP: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminOAuthApp: %v", err)
+	}
+
+	// 2a. Mismatched `iss` in callback MUST be rejected and NOT create connection!
+	start1, err := svc.StartOAuth(ctx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth 1: %v", err)
+	}
+	u1, _ := url.Parse(start1.AuthorizeURL)
+	cbBad := svc.HandleOAuthCallback(ctx, "code-1", u1.Query().Get("state"), "", "", "https://evil.example/as")
+	if cbBad.Success {
+		t.Fatalf("P1-3: expected callback with mismatched iss to fail, got %+v", cbBad)
+	}
+	if _, err := st.GetUserOAuthConnection(ctx, user.ID, appDTO.ID); err == nil {
+		t.Fatalf("P1-3: mismatched iss callback must not persist connection")
+	}
+
+	// 2b. Matching `iss` (with trailing slash normalization) succeeds!
+	start2, err := svc.StartOAuth(ctx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth 2: %v", err)
+	}
+	u2, _ := url.Parse(start2.AuthorizeURL)
+	cbGood := svc.HandleOAuthCallback(ctx, "code-2", u2.Query().Get("state"), "", "", validSrv.URL+"/as/")
+	if !cbGood.Success || cbGood.ToolCount != 1 {
+		t.Fatalf("P1-3: expected callback with matching iss to succeed, got %+v", cbGood)
+	}
+}
+
+func TestR2_P1_5_Concurrent401SingleFlightRotatingRefreshToken(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu              sync.Mutex
+		validRefreshTok = "refresh-v1"
+		refreshCalls    atomic.Int32
+		invalidGrants   atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = r.ParseForm()
+			gotRefresh := r.FormValue("refresh_token")
+			refreshCalls.Add(1)
+			// Hold lock/sleep to widen race window across 20 concurrent 401 callers.
+			time.Sleep(35 * time.Millisecond)
+			mu.Lock()
+			ok := gotRefresh == validRefreshTok
+			if ok {
+				validRefreshTok = "refresh-v2"
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if !ok {
+				invalidGrants.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "rotated-access-2",
+				"refresh_token": "refresh-v2",
+				"expires_in":    3600,
+			})
+		case "/mcp":
+			auth := r.Header.Get("Authorization")
+			if auth == "Bearer stale-access-1" {
+				w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if auth != "Bearer rotated-access-2" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var rpc struct {
+				ID     any    `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&rpc)
+			w.Header().Set("Content-Type", "application/json")
+			switch rpc.Method {
+			case "initialize":
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"protocolVersion": "2025-03-26"}})
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+			case "tools/call":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID,
+					"result": map[string]any{"content": []map[string]any{{"type": "text", "text": "ok:" + auth}}},
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	svc, st, _, _ := newTestConnectorService(t, nil)
+	admin, _ := seedActiveUserAndBot(t, st, "rot-admin@fairy.test")
+	user, _ := seedActiveUserAndBot(t, st, "rot-user@fairy.test")
+	appDTO, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Rotating IdP",
+		MCPEndpointURL:      srv.URL + "/mcp",
+		AllowPrivateIP:      true,
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "rot-cid",
+		ManualClientSecret:  "rot-sec",
+		ManualAuthEndpoint:  srv.URL + "/auth",
+		ManualTokenEndpoint: srv.URL + "/token",
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminOAuthApp: %v", err)
+	}
+	appRow, _ := st.GetOAuthConnectorAppByID(ctx, appDTO.ID)
+
+	aEnc, _ := config.EncryptSecret(svc.secretKey, "stale-access-1")
+	rEnc, _ := config.EncryptSecret(svc.secretKey, "refresh-v1")
+	exp := time.Now().UTC().Add(30 * time.Minute)
+	_, _ = st.UpsertUserOAuthConnection(ctx, store.UserOAuthConnection{
+		UserID: user.ID, AppID: appRow.ID, Status: protocol.OAuthStatusConnected,
+		AccessTokenEnc: aEnc, RefreshTokenEnc: rEnc, TokenExpiresAt: &exp,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	})
+
+	const workers = 20
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	texts := make([]string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			texts[idx], _, _, errs[idx] = svc.callUserOAuthMCPTool(ctx, user.ID, appRow, "echo", json.RawMessage(`{}`))
+		}(i)
+	}
+	wg.Wait()
+
+	if refreshCalls.Load() != 1 || invalidGrants.Load() != 0 {
+		t.Fatalf("P1-5: expected EXACTLY 1 refresh call and 0 invalid_grant under 20 concurrent 401s, got refresh=%d invalid_grant=%d", refreshCalls.Load(), invalidGrants.Load())
+	}
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil || !strings.Contains(texts[i], "rotated-access-2") {
+			t.Fatalf("P1-5: worker %d failed: text=%q err=%v", i, texts[i], errs[i])
+		}
+	}
+	conn, _ := st.GetUserOAuthConnection(ctx, user.ID, appRow.ID)
+	if conn.Status != protocol.OAuthStatusConnected {
+		t.Fatalf("P1-5: connection must stay connected, got %s", conn.Status)
+	}
+	savedRef, _ := config.DecryptSecret(svc.secretKey, conn.RefreshTokenEnc)
+	if savedRef != "refresh-v2" {
+		t.Fatalf("P1-5: expected refresh-v2 persisted, got %q", savedRef)
+	}
+}
+
+func TestR2_P2_1_CrossOriginSecretReuseRejected(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _, _ := newTestConnectorService(t, nil)
+	admin, _ := seedActiveUserAndBot(t, st, "sec-admin@fairy.test")
+	user, _ := seedActiveUserAndBot(t, st, "sec-user@fairy.test")
+
+	// 1. Admin OAuth App with saved ManualClientSecret
+	appDTO, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Secret OAuth App",
+		MCPEndpointURL:      "https://api.origin-a.example/mcp",
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "cid-a",
+		ManualClientSecret:  "super-secret-a",
+		ManualAuthEndpoint:  "https://auth.origin-a.example/authorize",
+		ManualTokenEndpoint: "https://auth.origin-a.example/token",
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminOAuthApp: %v", err)
+	}
+	// Cross-origin token endpoint without new secret -> REJECTED!
+	if _, err := svc.UpdateAdminOAuthApp(ctx, admin.ID, appDTO.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Secret OAuth App",
+		MCPEndpointURL:      "https://api.origin-a.example/mcp",
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "cid-a",
+		ManualAuthEndpoint:  "https://auth.origin-a.example/authorize",
+		ManualTokenEndpoint: "https://evil.origin-b.example/token",
+	}); err == nil {
+		t.Fatalf("P2-1: expected cross-origin token endpoint update without new secret to be rejected")
+	}
+	// Same-origin path change preserves secret!
+	if _, err := svc.UpdateAdminOAuthApp(ctx, admin.ID, appDTO.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Secret OAuth App",
+		MCPEndpointURL:      "https://api.origin-a.example/mcp/v2",
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "cid-a",
+		ManualAuthEndpoint:  "https://auth.origin-a.example/v2/authorize",
+		ManualTokenEndpoint: "https://auth.origin-a.example/v2/token",
+	}); err != nil {
+		t.Fatalf("P2-1: same-origin path change should succeed: %v", err)
+	}
+	// Cross-origin with explicit ClearManualSecret=true succeeds!
+	if _, err := svc.UpdateAdminOAuthApp(ctx, admin.ID, appDTO.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Secret OAuth App",
+		MCPEndpointURL:      "https://api.origin-b.example/mcp",
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "cid-b",
+		ClearManualSecret:   true,
+		ManualAuthEndpoint:  "https://auth.origin-b.example/authorize",
+		ManualTokenEndpoint: "https://auth.origin-b.example/token",
+	}); err != nil {
+		t.Fatalf("P2-1: cross-origin with ClearManualSecret=true should succeed: %v", err)
+	}
+
+	// 2. Admin Shared MCP & User Personal MCP with saved AuthSecret
+	sharedMCP, err := svc.CreateAdminMCPServer(ctx, protocol.CreateMCPServerRequest{
+		Name:        "Shared Secret MCP",
+		EndpointURL: "https://mcp.origin-a.example/v1",
+		AuthType:    protocol.MCPAuthBearer,
+		AuthSecret:  "bearer-secret-a",
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminMCPServer: %v", err)
+	}
+	crossURL := "https://evil.origin-b.example/v1"
+	if _, err := svc.UpdateAdminMCPServer(ctx, sharedMCP.ID, protocol.UpdateMCPServerRequest{
+		EndpointURL: &crossURL,
+	}); err == nil {
+		t.Fatalf("P2-1: expected cross-origin Shared MCP EndpointURL update without new AuthSecret to be rejected")
+	}
+	sameOriginURL := "https://mcp.origin-a.example/v2"
+	if _, err := svc.UpdateAdminMCPServer(ctx, sharedMCP.ID, protocol.UpdateMCPServerRequest{
+		EndpointURL: &sameOriginURL,
+	}); err != nil {
+		t.Fatalf("P2-1: same-origin Shared MCP path update should succeed: %v", err)
+	}
+	newSecret := "bearer-secret-b"
+	if _, err := svc.UpdateAdminMCPServer(ctx, sharedMCP.ID, protocol.UpdateMCPServerRequest{
+		EndpointURL: &crossURL,
+		AuthSecret:  &newSecret,
+	}); err != nil {
+		t.Fatalf("P2-1: cross-origin Shared MCP update with new AuthSecret should succeed: %v", err)
+	}
+
+	userMCP, err := svc.CreateUserMCPServer(ctx, user.ID, protocol.CreateMCPServerRequest{
+		Name:        "User Secret MCP",
+		EndpointURL: "https://user-mcp.origin-a.example/v1",
+		AuthType:    protocol.MCPAuthAPIKey,
+		AuthSecret:  "key-a",
+	})
+	if err != nil {
+		t.Fatalf("CreateUserMCPServer: %v", err)
+	}
+	if _, err := svc.UpdateUserMCPServer(ctx, user.ID, userMCP.ID, protocol.UpdateMCPServerRequest{
+		EndpointURL: &crossURL,
+	}); err == nil {
+		t.Fatalf("P2-1: expected cross-origin User MCP EndpointURL update without new AuthSecret to be rejected")
+	}
+}
+
+func TestR2_P2_6_And_P2_8_ManualDraftDNSCheckCallbackCopyAndNoJargon(t *testing.T) {
+	ctx := context.Background()
+	// [P2-6] Manual draft test MUST check mcpURL DNS via ResolveAndCheckHostForScheme (block metadata IP!).
+	svcDNS, _, _, _ := newTestConnectorService(t, &MCPSafetyOverride{
+		Resolver: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+			if host == "rebind-mcp.example.com" {
+				return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+			}
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+	})
+	draftRes, err := svcDNS.TestAdminOAuthAppConfig(ctx, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Manual Rebind MCP",
+		MCPEndpointURL:      "https://rebind-mcp.example.com/mcp",
+		AllowPrivateIP:      true,
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "cid",
+		ManualAuthEndpoint:  "https://auth.example.com/authorize",
+		ManualTokenEndpoint: "https://auth.example.com/token",
+	})
+	if err != nil {
+		t.Fatalf("TestAdminOAuthAppConfig returned unexpected error: %v", err)
+	}
+	if draftRes.OK || draftRes.Error != ssrfguard.MsgBlockedSecurity {
+		t.Fatalf("P2-6: expected manual draft test to block mcpURL resolving to IMDS, got %+v", draftRes)
+	}
+
+	// [P2-8] Successful manual draft test message MUST NOT contain "OAuth 2.1" or "手动 OAuth".
+	okDraftRes, err := svcDNS.TestAdminOAuthAppConfig(ctx, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Manual OK",
+		MCPEndpointURL:      "https://mcp.example.com/mcp",
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "cid",
+		ManualAuthEndpoint:  "https://auth.example.com/authorize",
+		ManualTokenEndpoint: "https://auth.example.com/token",
+	})
+	if err != nil || !okDraftRes.OK {
+		t.Fatalf("expected valid manual draft to pass, res=%+v err=%v", okDraftRes, err)
+	}
+	for _, jargon := range []string{"OAuth 2.1", "手动 OAuth"} {
+		if strings.Contains(okDraftRes.Message, jargon) || strings.Contains(okDraftRes.Error, jargon) {
+			t.Fatalf("P2-8: draft test response must not contain %q: %+v", jargon, okDraftRes)
+		}
+	}
+
+	// [P2-6] Callback tools/list timeout stores exact msgCallbackSyncRetry ("可点击「刷新」重试", NOT "稍后将自动重试").
+	svc, st, _, _ := newTestConnectorService(t, nil)
+	admin, _ := seedActiveUserAndBot(t, st, "p26-admin@fairy.test")
+	user, _ := seedActiveUserAndBot(t, st, "p26-user@fairy.test")
+	var failToolsSrv *httptest.Server
+	failToolsSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "cb-tok", "expires_in": 3600})
+		case "/mcp":
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer failToolsSrv.Close()
+
+	appDTO, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Callback Retry Copy",
+		MCPEndpointURL:      failToolsSrv.URL + "/mcp",
+		AllowPrivateIP:      true,
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "cb-cid",
+		ManualAuthEndpoint:  failToolsSrv.URL + "/auth",
+		ManualTokenEndpoint: failToolsSrv.URL + "/token",
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminOAuthApp: %v", err)
+	}
+	startResp, err := svc.StartOAuth(ctx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth: %v", err)
+	}
+	u, _ := url.Parse(startResp.AuthorizeURL)
+	cbRes := svc.HandleOAuthCallback(ctx, "code-ok", u.Query().Get("state"), "", "")
+	if !cbRes.Success {
+		t.Fatalf("expected callback success even when initial tools/list fails: %+v", cbRes)
+	}
+	conn, err := st.GetUserOAuthConnection(ctx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("GetUserOAuthConnection: %v", err)
+	}
+	if conn.LastError != "授权成功，但同步能力列表超时，可点击「刷新」重试" {
+		t.Fatalf("P2-6: unexpected LastError copy: %q", conn.LastError)
+	}
+	if strings.Contains(conn.LastError, "稍后将自动重试") {
+		t.Fatalf("P2-6: LastError must never promise automatic retry: %q", conn.LastError)
 	}
 }

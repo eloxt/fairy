@@ -124,6 +124,11 @@ var cloudMetadataPrefixes = mustParsePrefixes(
 	"fd00:ec2::254/128",   // AWS IPv6 IMDS
 )
 
+var (
+	ipv4CompatiblePrefix = netip.MustParsePrefix("::/96")
+	ipv6LoopbackAddr     = netip.MustParseAddr("::1")
+)
+
 // alwaysBlockedPrefixes are permanently blocked regardless of AllowPrivate.
 var alwaysBlockedPrefixes = mustParsePrefixes(
 	"169.254.0.0/16",      // IPv4 link-local & cloud metadata
@@ -132,6 +137,12 @@ var alwaysBlockedPrefixes = mustParsePrefixes(
 	"fd00:ec2::254/128",   // AWS IPv6 IMDS
 	"0.0.0.0/8",           // IPv4 unspecified / this-network
 	"::/128",              // IPv6 unspecified
+	"::/96",               // IPv4-compatible IPv6 (explicitly excludes ::1 loopback in IsAlwaysBlockedIP)
+	"64:ff9b::/96",        // NAT64 well-known prefix (RFC 6052)
+	"64:ff9b:1::/48",      // Local-Use NAT64 prefix (RFC 8215)
+	"2002::/16",           // 6to4 transition prefix
+	"2001::/32",           // Teredo transition prefix
+	"100::/64",            // Discard-Only prefix (RFC 6666)
 	"224.0.0.0/4",         // IPv4 multicast
 	"ff00::/8",            // IPv6 multicast
 	"240.0.0.0/4",         // IPv4 reserved
@@ -178,6 +189,9 @@ func IsAlwaysBlockedIP(ip netip.Addr) bool {
 		return true
 	}
 	for _, p := range alwaysBlockedPrefixes {
+		if p == ipv4CompatiblePrefix && ip == ipv6LoopbackAddr {
+			continue
+		}
 		if p.Contains(ip) {
 			return true
 		}
@@ -267,7 +281,8 @@ func IsBlockedIP(ip netip.Addr) bool {
 
 func validateAlwaysBlockedHost(host string) error {
 	lower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if lower == "metadata.google.internal" || strings.HasSuffix(lower, ".metadata.google.internal") {
+	if lower == "metadata.google.internal" || strings.HasSuffix(lower, ".metadata.google.internal") ||
+		lower == "metadata.goog" || strings.HasSuffix(lower, ".metadata.goog") {
 		slog.Warn("ssrfguard blocked metadata hostname", "host", host)
 		return newBlockedError(MsgBlockedSecurity, "metadata host blocked")
 	}
@@ -350,10 +365,10 @@ func validatePort(u *url.URL, scheme string, opts Options) error {
 		slog.Warn("ssrfguard blocked high-risk infrastructure port", "port", port)
 		return newBlockedError(MsgBlockedSecurity, fmt.Sprintf("port %d is blocked", port))
 	}
-	if opts.AllowPrivate {
+	if port == 443 {
 		return nil
 	}
-	if port == 443 || (scheme == "http" && opts.AllowInsecureHTTP && port == 80) {
+	if port == 80 && (opts.AllowPrivate || (scheme == "http" && opts.AllowInsecureHTTP)) {
 		return nil
 	}
 	if port < 1024 {

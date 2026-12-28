@@ -645,6 +645,69 @@ func TestCrossTier_V26_DynamicOAuthConnector_SSRFPrivateIP_AndNoSSE(t *testing.T
 	}
 
 	// =========================================================================
+	// 5b. [P1-8] Legacy SSE-Disabled MCP Recovery via Persistent /test Endpoint
+	// =========================================================================
+	// Simulate a migrated legacy SSE server (disabled + last_error set) for both Admin Shared and User Personal MCP,
+	// then verify persistent /test clears last_error, populates tools, and allows re-enabling!
+	legacyShared, err := ownerDesktop.AdminCreateMCPServer(ctx, protocol.CreateMCPServerRequest{
+		Name:           "Legacy Migrated Shared",
+		EndpointURL:    mockMCP.server.URL + "/mcp/docs",
+		Transport:      protocol.MCPTransportStreamableHTTP,
+		AllowPrivateIP: true,
+		AuthType:       protocol.MCPAuthBearer,
+		AuthSecret:     "v26-mock-access-token",
+	})
+	if err != nil {
+		t.Fatalf("AdminCreateMCPServer for P1-8: %v", err)
+	}
+	legacySharedRow, err := memStore.GetMCPServerByID(ctx, legacyShared.ID)
+	if err != nil {
+		t.Fatalf("GetMCPServerByID: %v", err)
+	}
+	legacySharedRow.IsEnabled = false
+	legacySharedRow.LastError = model.LegacySSEMigrationDefaultNotice
+	if _, err := memStore.UpdateMCPServer(ctx, legacySharedRow); err != nil {
+		t.Fatalf("seed legacy SSE disabled state: %v", err)
+	}
+	adminTestRes, err := ownerDesktop.AdminTestMCPServer(ctx, legacyShared.ID)
+	if err != nil || !adminTestRes.OK || adminTestRes.ToolCount == 0 {
+		t.Fatalf("P1-8: AdminTestMCPServer failed: resp=%+v err=%v", adminTestRes, err)
+	}
+	recoveredShared, err := memStore.GetMCPServerByID(ctx, legacyShared.ID)
+	if err != nil || recoveredShared.LastError != "" || recoveredShared.LastSyncedAt == nil || recoveredShared.ToolCount == 0 {
+		t.Fatalf("P1-8: expected persistent AdminTestMCPServer to clear last_error and persist tools, got %+v err=%v", recoveredShared, err)
+	}
+
+	legacyPersonal, err := aliceDesktop.CreateUserMCPServer(ctx, protocol.CreateMCPServerRequest{
+		Name:           "Legacy Migrated Personal",
+		EndpointURL:    mockMCP.server.URL + "/mcp/docs",
+		Transport:      protocol.MCPTransportStreamableHTTP,
+		AllowPrivateIP: true,
+		AuthType:       protocol.MCPAuthBearer,
+		AuthSecret:     "v26-mock-access-token",
+	})
+	if err != nil {
+		t.Fatalf("CreateUserMCPServer for P1-8: %v", err)
+	}
+	legacyPersonalRow, err := memStore.GetMCPServerByID(ctx, legacyPersonal.ID)
+	if err != nil {
+		t.Fatalf("GetMCPServerByID personal: %v", err)
+	}
+	legacyPersonalRow.IsEnabled = false
+	legacyPersonalRow.LastError = model.LegacySSEMigrationDefaultNotice
+	if _, err := memStore.UpdateMCPServer(ctx, legacyPersonalRow); err != nil {
+		t.Fatalf("seed personal legacy SSE disabled state: %v", err)
+	}
+	userTestRes, err := aliceDesktop.TestUserMCPServer(ctx, legacyPersonal.ID)
+	if err != nil || !userTestRes.OK || userTestRes.ToolCount == 0 {
+		t.Fatalf("P1-8: TestUserMCPServer failed: resp=%+v err=%v", userTestRes, err)
+	}
+	recoveredPersonal, err := memStore.GetMCPServerByID(ctx, legacyPersonal.ID)
+	if err != nil || recoveredPersonal.LastError != "" || recoveredPersonal.LastSyncedAt == nil || recoveredPersonal.ToolCount == 0 {
+		t.Fatalf("P1-8: expected persistent TestUserMCPServer to clear last_error and persist tools, got %+v err=%v", recoveredPersonal, err)
+	}
+
+	// =========================================================================
 	// 6. web_fetch SSRF Physical Isolation While MCP allow_private_ip=true Is Active
 	// =========================================================================
 	webSvc := webtools.NewService(memStore, cfg.JWTSecret)

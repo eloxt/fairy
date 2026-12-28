@@ -34,6 +34,7 @@ type OAuthConnectorApp struct {
 
 	// Auto-discovered OAuth 2.1 metadata (RFC 9728 PRM + RFC 8414 / OIDC AS)
 	ResolvedResourceURL          string
+	ResolvedIssuer               string
 	ResolvedAuthEndpoint         string
 	ResolvedTokenEndpoint        string
 	ResolvedRegistrationEndpoint string
@@ -58,6 +59,7 @@ type OAuthConnectorApp struct {
 // OAuthConnectorAppDiscovery carries refreshed auto-discovery metadata and optional test status updates.
 type OAuthConnectorAppDiscovery struct {
 	ResolvedResourceURL          string
+	ResolvedIssuer               string
 	ResolvedAuthEndpoint         string
 	ResolvedTokenEndpoint        string
 	ResolvedRegistrationEndpoint string
@@ -85,6 +87,7 @@ type OAuthState struct {
 	AppID            string
 	RedirectURI      string
 	ResourceURL      string
+	ExpectedIssuer   string
 	TokenEndpoint    string
 	ClientID         string
 	ClientSecretEnc  string

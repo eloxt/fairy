@@ -146,11 +146,6 @@ type UpsertAdminOAuthConnectorAppRequest struct {
 // UpsertOAuthAppRequest is a compatibility alias for UpsertAdminOAuthConnectorAppRequest.
 type UpsertOAuthAppRequest = UpsertAdminOAuthConnectorAppRequest
 
-// Compatibility type aliases retained with zero hardcoded provider/key constants so unmodified
-// sibling packages compiling in the shared workspace remain buildable while desktop V2.6 lands.
-type OAuthProvider = string
-type OAuthConnectorKey = string
-
 type TestOAuthConnectorAppResponse struct {
 	OK                    bool     `json:"ok"`
 	AuthMode              string   `json:"auth_mode,omitempty"` // "auto_dcr" | "manual" | "hybrid"

@@ -5809,29 +5809,37 @@ func (s *AppState) ActivateAdminModel(ctx context.Context, modelID string) (prot
 }
 
 func (s *AppState) LoadAdminAll(ctx context.Context) error {
+	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()
-	users, err := s.Client.AdminListUsers(ctx, "")
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	users, err := s.Client.AdminListUsers(reqCtx, "")
 	if err != nil {
 		return err
 	}
-	models, err := s.Client.AdminListModels(ctx)
+	models, err := s.Client.AdminListModels(reqCtx)
 	if err != nil {
 		return err
 	}
-	settings, sleepMeta, err := s.Client.AdminGetSettingsV25(ctx)
+	settings, sleepMeta, err := s.Client.AdminGetSettingsV25(reqCtx)
 	if err != nil {
 		return err
 	}
-	usageResp, err := s.Client.AdminGetUsage(ctx, nil, nil)
+	usageResp, err := s.Client.AdminGetUsage(reqCtx, nil, nil)
 	if err != nil {
 		return err
 	}
-	embCfg, embErr := s.Client.AdminGetEmbeddingConfig(ctx)
-	wsCfg, wsErr := s.Client.AdminGetWebSearchConfig(ctx)
-	oauthApps, oauthErr := s.Client.AdminListOAuthApps(ctx)
-	mcpServers, mcpErr := s.Client.AdminListMCPServers(ctx)
-	mcpPolicy, policyErr := s.Client.AdminGetPersonalMCPPolicy(ctx)
-	if !s.isConnGenCurrent(uid, connGen) {
+	embCfg, embErr := s.Client.AdminGetEmbeddingConfig(reqCtx)
+	wsCfg, wsErr := s.Client.AdminGetWebSearchConfig(reqCtx)
+	oauthApps, oauthErr := s.Client.AdminListOAuthApps(reqCtx)
+	mcpServers, mcpErr := s.Client.AdminListMCPServers(reqCtx)
+	mcpPolicy, policyErr := s.Client.AdminGetPersonalMCPPolicy(reqCtx)
+	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
 		return nil
 	}
 	var publicModels []protocol.ModelDTO
@@ -5844,7 +5852,7 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		s.SyncActiveModelVisionFromModels(publicModels)
 	}
 	s.dispatch(func() {
-		if !s.isConnGenCurrent(uid, connGen) {
+		if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
 			return
 		}
 		s.AdminUsers.Set(users)

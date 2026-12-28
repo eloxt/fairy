@@ -397,3 +397,211 @@ func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
 		t.Fatalf("expected CachedConnectionsOverview cleared on Logout")
 	}
 }
+
+func TestR2_P0_1_DesktopURLValidationHardening(t *testing.T) {
+	const prodServer = "https://fairy.eloxt.cn"
+
+	// 1. Control characters (\r, \n, \t, \x00, \x7f) and embedded spaces MUST be rejected BEFORE trimming!
+	controlAndSpaceBad := []string{
+		"https://oauth.example.com/auth\n",
+		"\nhttps://oauth.example.com/auth",
+		"https://oauth.example.com/auth\r\nHost: evil",
+		"\thttps://oauth.example.com/auth",
+		"https://oauth.example.com/auth\t",
+		"https://oauth.example.com/\x00auth",
+		"https://oauth.example.com/\x7fauth",
+		"https://oauth.example.com/auth?a=1 b=2",
+		"https://oauth.example.com/a\u00a0b",
+	}
+	for _, raw := range controlAndSpaceBad {
+		if _, err := NormalizeAndValidateOAuthAuthorizeURL(raw, prodServer, true); err == nil {
+			t.Fatalf("P0-1: NormalizeAndValidateOAuthAuthorizeURL must reject %q", raw)
+		}
+		if msg := ValidateMCPEndpointInput(raw, true); msg == "" {
+			t.Fatalf("P0-1: ValidateMCPEndpointInput must reject %q", raw)
+		}
+	}
+	// Leading/trailing plain ASCII space is trimmed and returned cleanly by NormalizeAndValidateOAuthAuthorizeURL.
+	clean, err := NormalizeAndValidateOAuthAuthorizeURL("  https://oauth.example.com/auth?state=1  ", prodServer, false)
+	if err != nil || clean != "https://oauth.example.com/auth?state=1" {
+		t.Fatalf("P0-1: expected trimmed clean URL, got clean=%q err=%v", clean, err)
+	}
+
+	// 2. Non-canonical IPv4 hosts MUST be rejected in both OAuth and MCP validators.
+	nonCanonicalIPs := []string{
+		"http://2852039166/latest/meta-data/",
+		"https://2852039166/mcp",
+		"http://1684300900/latest/meta-data/",
+		"http://134744072/mcp",
+		"http://0xa9fea9fe/latest/meta-data/",
+		"http://0251.0376.0251.0376/latest/meta-data/",
+		"http://169.254.43518/latest/meta-data/",
+		"http://127.1:8080/mcp",
+		"http://0177.0.0.1:8080/mcp",
+	}
+	for _, raw := range nonCanonicalIPs {
+		if err := ValidateOAuthAuthorizeURL(raw, prodServer, true); err == nil {
+			t.Fatalf("P0-1: ValidateOAuthAuthorizeURL must reject non-canonical IPv4 %q", raw)
+		}
+		if msg := ValidateMCPEndpointInput(raw, true); msg == "" {
+			t.Fatalf("P0-1: ValidateMCPEndpointInput must reject non-canonical IPv4 %q", raw)
+		}
+	}
+
+	// 3. Invalid ports, 22 sensitive ports, and non-80/443 privileged ports (<1024) MUST be rejected even with allowPrivateIP=true.
+	blockedPortURLs := []string{
+		"http://127.0.0.1:0/mcp",
+		"http://127.0.0.1:65536/mcp",
+		"http://127.0.0.1:22/mcp",
+		"http://127.0.0.1:2379/mcp",
+		"http://127.0.0.1:5432/mcp",
+		"http://127.0.0.1:6379/mcp",
+		"http://127.0.0.1:1/mcp",
+		"http://127.0.0.1:79/mcp",
+		"http://127.0.0.1:514/mcp",
+		"https://oauth.example.com:6379/auth",
+		"https://oauth.example.com:80/auth",
+	}
+	for _, raw := range blockedPortURLs {
+		if err := ValidateOAuthAuthorizeURL(raw, prodServer, true); err == nil {
+			t.Fatalf("P0-1: ValidateOAuthAuthorizeURL must reject blocked port URL %q", raw)
+		}
+		if msg := ValidateMCPEndpointInput(raw, true); msg == "" {
+			t.Fatalf("P0-1: ValidateMCPEndpointInput must reject blocked port URL %q", raw)
+		}
+	}
+	// Valid ports 80, 443, 1024, 8080 allowed on private host when allowPrivateIP=true.
+	for _, okURL := range []string{
+		"http://127.0.0.1:80/mcp",
+		"https://127.0.0.1:443/mcp",
+		"http://127.0.0.1:1024/mcp",
+		"http://127.0.0.1:8080/mcp",
+	} {
+		if err := ValidateOAuthAuthorizeURL(okURL, prodServer, true); err != nil {
+			t.Fatalf("P0-1: ValidateOAuthAuthorizeURL should allow %q, got %v", okURL, err)
+		}
+		if msg := ValidateMCPEndpointInput(okURL, true); msg != "" {
+			t.Fatalf("P0-1: ValidateMCPEndpointInput should allow %q, got %q", okURL, msg)
+		}
+	}
+
+	// 4. metadata.goog / *.metadata.goog and IPv6 transition prefixes MUST be blocked even with allowPrivateIP=true,
+	// while [::1] stays allowed.
+	blockedMetaAndV6 := []string{
+		"http://metadata.goog/computeMetadata/v1/",
+		"https://metadata.goog/computeMetadata/v1/",
+		"https://sub.metadata.goog/computeMetadata/v1/",
+		"http://[64:ff9b::169.254.169.254]/mcp",
+		"http://[64:ff9b::100.100.100.200]/mcp",
+		"http://[64:ff9b:1::10.0.0.1]/mcp",
+		"http://[::169.254.169.254]/mcp",
+		"http://[2002:a9fe:a9fe::1]/mcp",
+		"http://[2001:0:4136:e378::1]/mcp",
+		"http://[100::1]/mcp",
+	}
+	for _, raw := range blockedMetaAndV6 {
+		if err := ValidateOAuthAuthorizeURL(raw, prodServer, true); err == nil {
+			t.Fatalf("P0-1: ValidateOAuthAuthorizeURL must reject %q", raw)
+		}
+		if msg := ValidateMCPEndpointInput(raw, true); msg == "" {
+			t.Fatalf("P0-1: ValidateMCPEndpointInput must reject %q", raw)
+		}
+	}
+	if err := ValidateOAuthAuthorizeURL("http://[::1]:8080/auth", prodServer, true); err != nil {
+		t.Fatalf("P0-1: [::1] must remain allowed with allowPrivateIP=true, got %v", err)
+	}
+}
+
+func TestR2_P2_9_And_P1_6_AuthGenGuardsLoadAdminAllAndStartOAuth(t *testing.T) {
+	adminReqStarted := make(chan struct{}, 1)
+	releaseAdmin := make(chan struct{})
+	oauthStartStarted := make(chan struct{}, 1)
+	releaseOAuthStart := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/models":
+			select {
+			case adminReqStarted <- struct{}{}:
+			default:
+			}
+			<-releaseAdmin
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []protocol.ModelDTO{{ID: "m-stale", DisplayName: "Stale Model"}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/oauth-apps":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.AdminOAuthAppsResponse{
+				CallbackURL: "https://stale.example/v1/oauth/callback",
+				Apps:        []protocol.AdminOAuthConnectorAppDTO{{ID: "stale-app", Name: "Stale App"}},
+			}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/connectors/oauth/app-1/start":
+			select {
+			case oauthStartStarted <- struct{}{}:
+			default:
+			}
+			<-releaseOAuthStart
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.StartOAuthResponse{
+				AppID:        "app-1",
+				AuthorizeURL: "https://accounts.example.com/authorize?state=stale",
+			}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+
+	store, err := OpenLocalStore(filepath.Join(t.TempDir(), "r2-authgen.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer store.Close()
+
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-r2-authgen", secrets, srv.Client())
+	_ = client.SetTokens("tok-admin", time.Now().Add(time.Hour), "ref-admin")
+	st := NewAppState(store, client, secrets)
+	defer st.Shutdown()
+
+	st.SetCurrentUser(&protocol.UserDTO{ID: "admin-1", Email: "admin@fairy.test", Role: protocol.RoleAdmin, Status: protocol.UserStatusActive})
+	st.SetGate(GateReady)
+
+	// 1. Start LoadAdminAll with detached context (simulating stale caller) and Logout while in flight.
+	doneAdmin := make(chan struct{})
+	go func() {
+		defer close(doneAdmin)
+		st.LoadAdminAll(context.Background())
+	}()
+	select {
+	case <-adminReqStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for LoadAdminAll request")
+	}
+
+	// Start StartOAuthConnection in parallel before Logout.
+	var oauthErr error
+	doneOAuth := make(chan struct{})
+	go func() {
+		defer close(doneOAuth)
+		_, oauthErr = st.StartOAuthConnection(context.Background(), "app-1")
+	}()
+	select {
+	case <-oauthStartStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for StartOAuthConnection request")
+	}
+
+	// Logout bumps authGen and cancels session context while both requests are in flight!
+	st.Logout(context.Background(), false)
+	close(releaseAdmin)
+	close(releaseOAuthStart)
+
+	<-doneAdmin
+	<-doneOAuth
+
+	if len(st.AdminModels.Peek()) != 0 || len(st.AdminOAuthApps.Peek()) != 0 || st.AdminOAuthCallbackURL.Peek() != "" {
+		t.Fatalf("P2-9: stale LoadAdminAll polluted post-logout state: models=%d apps=%d cb=%q",
+			len(st.AdminModels.Peek()), len(st.AdminOAuthApps.Peek()), st.AdminOAuthCallbackURL.Peek())
+	}
+	if oauthErr == nil {
+		t.Fatalf("P1-6: StartOAuthConnection must return error when authGen changes mid-flight")
+	}
+}

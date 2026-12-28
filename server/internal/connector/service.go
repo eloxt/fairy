@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"net/http"
@@ -42,7 +43,7 @@ const (
 
 	msgSSERemoved        = "已不再支持 SSE 连接方式，请使用 Streamable HTTP 地址"
 	msgToolsTruncated    = "该服务提供工具较多，已加载前 64 项"
-	msgCallbackSyncRetry = "授权成功，但同步工具列表超时，稍后将自动重试"
+	msgCallbackSyncRetry = "授权成功，但同步能力列表超时，可点击「刷新」重试"
 )
 
 type OAuthCallbackResult struct {
@@ -79,8 +80,8 @@ type Service struct {
 	nowFn              func() time.Time
 	onApprovalCanceled func(ctx context.Context, row store.ToolApproval)
 
-	refreshLocks sync.Map // key: userID + ":" + appID -> *sync.Mutex
-	dcrLocks     sync.Map // key: appID -> *sync.Mutex
+	refreshLocks [256]sync.Mutex
+	dcrLocks     [64]sync.Mutex
 
 	callbackMu       sync.Mutex
 	callbackInflight map[string]*oauthCallbackFlight
@@ -457,6 +458,24 @@ func (s *Service) validateAndBuildOAuthApp(adminUserID string, existing *store.O
 			return store.OAuthConnectorApp{}, fmt.Errorf("encrypt oauth manual client secret: %w", encErr)
 		}
 		secretEnc = enc
+	} else if existing != nil && existing.ManualClientSecretEnc != "" {
+		// Prevent reusing a stored client secret across a changed token or MCP endpoint origin.
+		prevTarget := strings.TrimSpace(existing.ManualTokenEndpoint)
+		if prevTarget == "" {
+			prevTarget = strings.TrimSpace(existing.ResolvedTokenEndpoint)
+		}
+		if prevTarget == "" {
+			prevTarget = strings.TrimSpace(existing.MCPEndpointURL)
+		}
+		nextTarget := manualTokenEP
+		if nextTarget == "" {
+			nextTarget = mcpURL
+		}
+		crossOriginToken := prevTarget != "" && nextTarget != "" && !sameURLOrigin(prevTarget, nextTarget)
+		crossOriginMCP := manualTokenEP == "" && !sameURLOrigin(existing.MCPEndpointURL, mcpURL)
+		if crossOriginToken || crossOriginMCP {
+			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "修改服务或令牌地址后请重新输入 Client Secret，禁止将已保存凭据发送至跨源地址")
+		}
 	}
 
 	now := s.now()
@@ -496,6 +515,7 @@ func (s *Service) validateAndBuildOAuthApp(adminUserID string, existing *store.O
 	if endpointChanged {
 		// Clear stale discovery & DCR caches when MCP endpoint changes.
 		out.ResolvedResourceURL = ""
+		out.ResolvedIssuer = ""
 		out.ResolvedAuthEndpoint = ""
 		out.ResolvedTokenEndpoint = ""
 		out.ResolvedRegistrationEndpoint = ""
@@ -554,6 +574,7 @@ func (s *Service) TestAdminOAuthApp(ctx context.Context, appID string) (protocol
 	}
 	upd := store.OAuthConnectorAppDiscovery{
 		ResolvedResourceURL:          app.ResolvedResourceURL,
+		ResolvedIssuer:               app.ResolvedIssuer,
 		ResolvedAuthEndpoint:         app.ResolvedAuthEndpoint,
 		ResolvedTokenEndpoint:        app.ResolvedTokenEndpoint,
 		ResolvedRegistrationEndpoint: app.ResolvedRegistrationEndpoint,
@@ -566,6 +587,7 @@ func (s *Service) TestAdminOAuthApp(ctx context.Context, appID string) (protocol
 	}
 	if disc != nil {
 		upd.ResolvedResourceURL = disc.ResourceURL
+		upd.ResolvedIssuer = disc.AuthorizationServer
 		upd.ResolvedAuthEndpoint = disc.AuthEndpoint
 		upd.ResolvedTokenEndpoint = disc.TokenEndpoint
 		upd.ResolvedRegistrationEndpoint = disc.RegistrationEndpoint
@@ -580,7 +602,8 @@ func (s *Service) TestAdminOAuthApp(ctx context.Context, appID string) (protocol
 func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.TestOAuthConnectorAppResponse, *oauthDiscoveryResult) {
 	opts := s.appSSRFOptions(req.AllowPrivateIP)
 	mcpURL := strings.TrimSpace(req.MCPEndpointURL)
-	if _, err := ssrfguard.ValidateURL(mcpURL, opts); err != nil {
+	mcpU, err := ssrfguard.ValidateURL(mcpURL, opts)
+	if err != nil {
 		return protocol.TestOAuthConnectorAppResponse{OK: false, Error: formatOutboundError(err)}, nil
 	}
 
@@ -610,6 +633,9 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 			return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
 		}
 		if s.oauthHTTP == nil && (s.mcpSafetyOverride == nil || s.mcpSafetyOverride.HTTPClient == nil) {
+			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, mcpU.Hostname(), mcpU.Scheme, opts); err != nil {
+				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+			}
 			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, authU.Hostname(), authU.Scheme, opts); err != nil {
 				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
 			}
@@ -623,7 +649,7 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 			AuthorizationEndpoint: manualAuthEP,
 			TokenEndpoint:         manualTokenEP,
 			DiscoveredScopes:      cleanScopes(req.ManualScopes),
-			Message:               "手动 OAuth 配置校验通过",
+			Message:               "配置检测通过，授权地址校验成功",
 		}, nil
 	}
 
@@ -666,8 +692,10 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 		}, &disc
 	}
 	authMode := "auto_dcr"
+	msg := "配置检测通过，已自动发现授权地址且支持自动注册"
 	if manualClientID != "" {
 		authMode = "hybrid"
+		msg = "配置检测通过，已自动发现授权地址"
 	}
 	return protocol.TestOAuthConnectorAppResponse{
 		OK:                    true,
@@ -676,7 +704,7 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 		TokenEndpoint:         tokenEP,
 		SupportsDCR:           supportsDCR,
 		DiscoveredScopes:      disc.Scopes,
-		Message:               "已自动发现 OAuth 2.1 授权配置",
+		Message:               msg,
 	}, &disc
 }
 
@@ -886,6 +914,7 @@ func (s *Service) StartOAuth(ctx context.Context, userID, appID string) (protoco
 			}
 			updated, updErr := s.store.UpdateOAuthConnectorAppDiscovery(ctx, app.ID, store.OAuthConnectorAppDiscovery{
 				ResolvedResourceURL:          disc.ResourceURL,
+				ResolvedIssuer:               disc.AuthorizationServer,
 				ResolvedAuthEndpoint:         disc.AuthEndpoint,
 				ResolvedTokenEndpoint:        disc.TokenEndpoint,
 				ResolvedRegistrationEndpoint: disc.RegistrationEndpoint,
@@ -897,6 +926,7 @@ func (s *Service) StartOAuth(ctx context.Context, userID, appID string) (protoco
 				app = updated
 			} else {
 				app.ResolvedResourceURL = disc.ResourceURL
+				app.ResolvedIssuer = disc.AuthorizationServer
 				app.ResolvedAuthEndpoint = disc.AuthEndpoint
 				app.ResolvedTokenEndpoint = disc.TokenEndpoint
 				app.ResolvedRegistrationEndpoint = disc.RegistrationEndpoint
@@ -974,6 +1004,17 @@ func (s *Service) StartOAuth(ctx context.Context, userID, appID string) (protoco
 		return protocol.StartOAuthResponse{}, err
 	}
 
+	u, err := url.Parse(authEndpoint)
+	if err != nil {
+		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的授权地址")
+	}
+	expectedIssuer := strings.TrimSpace(app.ResolvedIssuer)
+	if expectedIssuer == "" || manualComplete {
+		if norm, ok := normalizeOAuthIssuer(originOfURL(u)); ok {
+			expectedIssuer = norm
+		}
+	}
+
 	expiresAt := now.Add(oauthStateTTL)
 	_, err = s.store.CreateOAuthState(ctx, store.OAuthState{
 		StateHash:        sha256Hex(stateRaw),
@@ -981,6 +1022,7 @@ func (s *Service) StartOAuth(ctx context.Context, userID, appID string) (protoco
 		AppID:            app.ID,
 		RedirectURI:      redirectURI,
 		ResourceURL:      resourceURL,
+		ExpectedIssuer:   expectedIssuer,
 		TokenEndpoint:    tokenEndpoint,
 		ClientID:         clientID,
 		ClientSecretEnc:  clientSecretEnc,
@@ -993,11 +1035,6 @@ func (s *Service) StartOAuth(ctx context.Context, userID, appID string) (protoco
 	})
 	if err != nil {
 		return protocol.StartOAuthResponse{}, err
-	}
-
-	u, err := url.Parse(authEndpoint)
-	if err != nil {
-		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的授权地址")
 	}
 	q := u.Query()
 	q.Set("response_type", "code")
@@ -1022,7 +1059,11 @@ func (s *Service) StartOAuth(ctx context.Context, userID, appID string) (protoco
 	}, nil
 }
 
-func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauthErr, oauthErrDesc string) OAuthCallbackResult {
+func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauthErr, oauthErrDesc string, iss ...string) OAuthCallbackResult {
+	var callbackIssuer string
+	if len(iss) > 0 {
+		callbackIssuer = strings.TrimSpace(iss[0])
+	}
 	var res OAuthCallbackResult
 	if strings.TrimSpace(oauthErr) != "" {
 		// Never echo untrusted provider error parameters directly into user-facing text.
@@ -1088,6 +1129,16 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 	if err != nil {
 		res.Message = "授权链接已过期或已使用，请返回 Fairy 重新点击连接。"
 		return res
+	}
+
+	// RFC 9207: if callback carries `iss`, strictly verify it matches the expected issuer snapshotted at StartOAuth.
+	if callbackIssuer != "" {
+		normIss, okIss := normalizeOAuthIssuer(callbackIssuer)
+		normExp, okExp := normalizeOAuthIssuer(st.ExpectedIssuer)
+		if !okIss || !okExp || normIss != normExp {
+			res.Message = "授权来源校验失败，请返回 Fairy 重新发起连接。"
+			return res
+		}
 	}
 
 	user, userErr := s.store.GetUserByID(ctx, st.UserID)
@@ -1289,7 +1340,7 @@ func (s *Service) SyncUserOAuthTools(ctx context.Context, userID, appID string) 
 }
 
 func (s *Service) discoverUserOAuthToolsWithRetry(ctx context.Context, userID string, app store.OAuthConnectorApp) ([]protocol.MCPToolMeta, bool, error) {
-	accessToken, err := s.getValidAccessToken(ctx, userID, app.ID, false)
+	accessToken, err := s.getValidAccessToken(ctx, userID, app.ID, "")
 	if err != nil {
 		return nil, false, err
 	}
@@ -1305,8 +1356,8 @@ func (s *Service) discoverUserOAuthToolsWithRetry(ctx context.Context, userID st
 	if !errors.As(discErr, &authErr) {
 		return nil, false, discErr
 	}
-	// Single refresh + single retry on 401.
-	refreshedToken, rErr := s.getValidAccessToken(ctx, userID, app.ID, true)
+	// Single refresh + single retry on 401 (passing failedAccessToken so concurrent 401s reuse the refreshed token).
+	refreshedToken, rErr := s.getValidAccessToken(ctx, userID, app.ID, accessToken)
 	if rErr != nil {
 		return nil, false, rErr
 	}
@@ -1410,14 +1461,14 @@ func (s *Service) acquireOAuthRefreshDistLock(ctx context.Context, userID, appID
 	}
 }
 
+func shardIndex(key string, shards uint32) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return h.Sum32() % shards
+}
+
 func (s *Service) userAppMutex(userID, appID string) *sync.Mutex {
-	k := userID + ":" + appID
-	if existing, ok := s.refreshLocks.Load(k); ok {
-		return existing.(*sync.Mutex)
-	}
-	created := &sync.Mutex{}
-	actual, _ := s.refreshLocks.LoadOrStore(k, created)
-	return actual.(*sync.Mutex)
+	return &s.refreshLocks[shardIndex(userID+":"+appID, uint32(len(s.refreshLocks)))]
 }
 
 func (s *Service) markConnectionNeedsReauth(ctx context.Context, userID, appID, reason string) {
@@ -1426,8 +1477,10 @@ func (s *Service) markConnectionNeedsReauth(ctx context.Context, userID, appID, 
 }
 
 // getValidAccessToken returns a valid decrypted OAuth access token for (userID, appID),
-// serializing concurrent refreshes per user+app via process mutex + distributed lock + DB double-check.
-func (s *Service) getValidAccessToken(ctx context.Context, userID, appID string, forceRefresh bool) (string, error) {
+// serializing concurrent refreshes per user+app via fixed-shard mutex + distributed lock + DB double-check.
+// When failedAccessToken is non-empty (on 401), a refresh is only executed if the persisted token
+// still matches failedAccessToken (preventing duplicate refresh_token submissions under concurrency).
+func (s *Service) getValidAccessToken(ctx context.Context, userID, appID, failedAccessToken string) (string, error) {
 	conn, err := s.store.GetUserOAuthConnection(ctx, userID, appID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1444,9 +1497,10 @@ func (s *Service) getValidAccessToken(ctx context.Context, userID, appID string,
 	}
 
 	now := s.now()
-	needsRefresh := forceRefresh || (conn.TokenExpiresAt != nil && !conn.TokenExpiresAt.After(now.Add(tokenRefreshEarlyWindow)))
-	if !needsRefresh {
-		return config.DecryptSecret(s.secretKey, conn.AccessTokenEnc)
+	curAccess, curDecErr := config.DecryptSecret(s.secretKey, conn.AccessTokenEnc)
+	notExpired := conn.TokenExpiresAt == nil || conn.TokenExpiresAt.After(now.Add(tokenRefreshEarlyWindow))
+	if curDecErr == nil && curAccess != "" && notExpired && (failedAccessToken == "" || curAccess != failedAccessToken) {
+		return curAccess, nil
 	}
 
 	mu := s.userAppMutex(userID, appID)
@@ -1472,8 +1526,10 @@ func (s *Service) getValidAccessToken(ctx context.Context, userID, appID string,
 		return "", errors.New("该外部连接器应用当前未启用")
 	}
 	now = s.now()
-	if !forceRefresh && (conn.TokenExpiresAt == nil || conn.TokenExpiresAt.After(now.Add(tokenRefreshEarlyWindow))) {
-		return config.DecryptSecret(s.secretKey, conn.AccessTokenEnc)
+	freshAccess, freshDecErr := config.DecryptSecret(s.secretKey, conn.AccessTokenEnc)
+	freshNotExpired := conn.TokenExpiresAt == nil || conn.TokenExpiresAt.After(now.Add(tokenRefreshEarlyWindow))
+	if freshDecErr == nil && freshAccess != "" && freshNotExpired && (failedAccessToken == "" || freshAccess != failedAccessToken) {
+		return freshAccess, nil
 	}
 
 	if conn.RefreshTokenEnc == "" {
@@ -1614,7 +1670,7 @@ func (s *Service) newMCPClientForOAuthApp(app store.OAuthConnectorApp, accessTok
 }
 
 func (s *Service) callUserOAuthMCPTool(ctx context.Context, userID string, app store.OAuthConnectorApp, rawToolName string, rawArgs json.RawMessage) (string, string, bool, error) {
-	accessToken, err := s.getValidAccessToken(ctx, userID, app.ID, false)
+	accessToken, err := s.getValidAccessToken(ctx, userID, app.ID, "")
 	if err != nil {
 		return err.Error(), "", true, err
 	}
@@ -1627,7 +1683,7 @@ func (s *Service) callUserOAuthMCPTool(ctx context.Context, userID string, app s
 	if callErr != nil {
 		var authErr *mcpclient.AuthRequiredError
 		if errors.As(callErr, &authErr) {
-			refreshed, rErr := s.getValidAccessToken(ctx, userID, app.ID, true)
+			refreshed, rErr := s.getValidAccessToken(ctx, userID, app.ID, accessToken)
 			if rErr != nil {
 				return rErr.Error(), "", true, rErr
 			}
@@ -2194,6 +2250,8 @@ func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.Up
 		out.AuthSecretEnc = ""
 	} else {
 		authTypeChanged := req.AuthType != nil && *req.AuthType != existing.AuthType
+		endpointOriginChanged := req.EndpointURL != nil && existing.EndpointURL != "" && !sameURLOrigin(existing.EndpointURL, out.EndpointURL)
+		newSecretSupplied := false
 		if req.AuthSecret != nil || req.CustomHeaders != nil {
 			var secretVal string
 			if req.AuthSecret != nil {
@@ -2205,11 +2263,15 @@ func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.Up
 			}
 			if enc != "" {
 				out.AuthSecretEnc = enc
+				newSecretSupplied = true
 			} else if authTypeChanged {
 				out.AuthSecretEnc = ""
 			}
 		} else if authTypeChanged {
 			out.AuthSecretEnc = ""
+		}
+		if endpointOriginChanged && !newSecretSupplied && existing.AuthSecretEnc != "" && out.AuthSecretEnc == existing.AuthSecretEnc {
+			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "修改服务地址后请重新输入认证凭据，禁止将已保存凭据发送至跨源地址")
 		}
 	}
 	if req.ForceReadOnly != nil && existing.Scope == protocol.MCPScopeGlobal {

@@ -74,6 +74,7 @@ func renderEndpointWithPrivateIPField(
 func renderAdminConnectionsTab(sh *ShellUI) {
 	pageErr := ui.NewSignal("")
 	pageNotice := ui.NewSignal("")
+	testingAdminMCPs := ui.NewSignalFunc(map[string]bool{}, nil)
 
 	// --- Group 1: Dynamic OAuth Connector App Modal (480px, oauthModalGen guarded) ---
 	oauthModalOpen := ui.NewSignal(false)
@@ -157,8 +158,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 	var tabAlive atomic.Bool
 	tabAlive.Store(true)
 
-	// Track initial snapshot when editing an OAuth app so "测试配置" knows if form is unchanged.
+	// Track initial snapshots when editing so "测试配置"/"测试连接" know if form is unchanged.
 	var oauthEditBaseline *protocol.AdminOAuthConnectorAppDTO
+	var mcpEditBaseline *protocol.MCPServerDTO
 
 	currentAccountID := func() string {
 		if u := sh.App.CurrentUser.Peek(); u != nil {
@@ -190,6 +192,16 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		copyTimerMu.Unlock()
 	}
 
+	setTestingAdminMCP := func(serverID string, busy bool) {
+		next := cloneStringBoolMap(testingAdminMCPs.Peek())
+		if busy {
+			next[serverID] = true
+		} else {
+			delete(next, serverID)
+		}
+		testingAdminMCPs.Set(next)
+	}
+
 	ui.OnCleanup(func() {
 		tabAlive.Store(false)
 		oauthModalGen++
@@ -212,6 +224,8 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		copyGen.Add(1)
 		stopCopyTimer()
 		oauthEditBaseline = nil
+		mcpEditBaseline = nil
+		testingAdminMCPs.Set(map[string]bool{})
 		oauthModalOpen.Set(false)
 		deleteOAuthOpen.Set(false)
 		mcpModalOpen.Set(false)
@@ -513,7 +527,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					return
 				}
 				msg := strings.TrimSpace(resp.Message)
-				if msg == "" {
+				if msg == "" || strings.Contains(msg, "OAuth 2.1") || strings.Contains(msg, "手动 OAuth") {
 					if resp.SupportsDCR {
 						msg = "配置检测通过，已自动发现授权地址且支持自动注册"
 					} else {
@@ -572,6 +586,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 	openCreateSharedMCP := func() {
 		mcpModalGen++
+		mcpEditBaseline = nil
 		mcpModalMode.Set("create")
 		mcpEditID.Set("")
 		mcpEditHasSecret.Set(false)
@@ -593,6 +608,8 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 	openEditSharedMCP := func(srv protocol.MCPServerDTO) {
 		mcpModalGen++
+		cp := srv
+		mcpEditBaseline = &cp
 		mcpModalMode.Set("edit")
 		mcpEditID.Set(srv.ID)
 		mcpEditHasSecret.Set(srv.HasAuthSecret)
@@ -693,6 +710,68 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		return sh.App.AdminUpdateMCPServer(ctx, targetID, req)
 	}
 
+	isAdminMCPEditUnchanged := func(endpoint string, allowPrivateIP bool, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string, forceReadOnly bool) bool {
+		if mcpEditBaseline == nil {
+			return false
+		}
+		b := mcpEditBaseline
+		baseAuth := b.AuthType
+		if baseAuth == "" {
+			baseAuth = protocol.MCPAuthNone
+		}
+		if strings.TrimSpace(b.EndpointURL) != endpoint || b.AllowPrivateIP != allowPrivateIP || baseAuth != authType || b.ForceReadOnly != forceReadOnly {
+			return false
+		}
+		if secret != "" || len(headers) > 0 {
+			return false
+		}
+		if authType == protocol.MCPAuthAPIKey {
+			baseHdr := strings.TrimSpace(b.AuthHeaderName)
+			if baseHdr == "" {
+				baseHdr = "X-API-Key"
+			}
+			if baseHdr != headerName {
+				return false
+			}
+		}
+		return true
+	}
+
+	testSavedSharedMCP := func(srv protocol.MCPServerDTO) {
+		if testingAdminMCPs.Peek()[srv.ID] {
+			return
+		}
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		pageErr.Set("")
+		setTestingAdminMCP(srv.ID, true)
+		go func(serverID, serverName string) {
+			resp, err := sh.App.AdminTestMCPServer(sessCtx, serverID)
+			sh.App.RunOnUI(func() {
+				if !tabAlive.Load() || currentAccountID() != startUID {
+					return
+				}
+				setTestingAdminMCP(serverID, false)
+				if err != nil {
+					pageNotice.Set("")
+					pageErr.Set(formatAdminAPIError(err))
+					return
+				}
+				if !resp.OK {
+					pageNotice.Set("")
+					msg := strings.TrimSpace(resp.Message)
+					if msg == "" {
+						msg = "连接测试失败，请检查地址与认证配置"
+					}
+					pageErr.Set(msg)
+					return
+				}
+				pageErr.Set("")
+				pageNotice.Set(fmt.Sprintf("「%s」测试通过，已发现 %d 项工具", serverName, resp.ToolCount))
+			})
+		}(srv.ID, srv.Name)
+	}
+
 	submitSharedMCP := func() {
 		if mcpSavingSig.Peek() || mcpTestingSig.Peek() {
 			return
@@ -711,7 +790,15 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		mcpErrSig.Set("")
 		mcpSavingSig.Set(true)
 		go func() {
-			_, err := saveOrUpdateAdminMCP(sessCtx, isEdit, targetID, name, desc, endpoint, allowPriv, authType, headerName, secret, headers, forceRO)
+			saved, err := saveOrUpdateAdminMCP(sessCtx, isEdit, targetID, name, desc, endpoint, allowPriv, authType, headerName, secret, headers, forceRO)
+			var (
+				testResp protocol.TestMCPServerResponse
+				testErr  error
+			)
+			if err == nil && saved.ID != "" {
+				// Run persistent server test so discovered tools are stored and stale last_error (e.g. legacy SSE migration notice) is cleared.
+				testResp, testErr = sh.App.AdminTestMCPServer(sessCtx, saved.ID)
+			}
 			sh.App.RunOnUI(func() {
 				if !tabAlive.Load() || mcpModalGen != gen || currentAccountID() != startUID {
 					return
@@ -722,8 +809,22 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					return
 				}
 				mcpModalOpen.Set(false)
+				if testErr != nil {
+					pageNotice.Set("全站共享远端 MCP 服务已保存")
+					pageErr.Set("连接测试未完成：" + formatAdminAPIError(testErr))
+					return
+				}
+				if !testResp.OK {
+					pageNotice.Set("全站共享远端 MCP 服务已保存")
+					msg := strings.TrimSpace(testResp.Message)
+					if msg == "" {
+						msg = "连接测试未通过，请检查地址与认证配置"
+					}
+					pageErr.Set(msg)
+					return
+				}
 				pageErr.Set("")
-				pageNotice.Set("全站共享远端 MCP 服务已保存")
+				pageNotice.Set(fmt.Sprintf("全站共享远端 MCP 服务已保存，已发现 %d 项工具", testResp.ToolCount))
 			})
 		}()
 	}
@@ -742,6 +843,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		if isEdit {
 			targetID = mcpEditID.Peek()
 		}
+		useSavedTest := isEdit && isAdminMCPEditUnchanged(endpoint, allowPriv, authType, headerName, secret, headers, forceRO)
 		req := protocol.TestMCPServerRequest{
 			ServerID:       targetID,
 			Name:           name,
@@ -762,7 +864,15 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		mcpTestOKSig.Set("")
 		mcpTestingSig.Set(true)
 		go func() {
-			resp, testErr := sh.App.AdminTestMCPServerConfig(sessCtx, req)
+			var (
+				resp    protocol.TestMCPServerResponse
+				testErr error
+			)
+			if useSavedTest {
+				resp, testErr = sh.App.AdminTestMCPServer(sessCtx, targetID)
+			} else {
+				resp, testErr = sh.App.AdminTestMCPServerConfig(sessCtx, req)
+			}
 			sh.App.RunOnUI(func() {
 				if !tabAlive.Load() || mcpModalGen != gen || currentAccountID() != startUID {
 					return
@@ -822,6 +932,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						rowSwitch := ui.NewSignal(app.IsEnabled)
 						swInit := false
 						swReverting := false
+						swInFlight := false
 						ui.Watch(rowSwitch.Get, func(on, prev bool) {
 							if !swInit {
 								swInit = true
@@ -834,6 +945,12 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 							if on == prev {
 								return
 							}
+							if swInFlight {
+								swReverting = true
+								rowSwitch.Set(prev)
+								return
+							}
+							swInFlight = true
 							startUID := currentAccountID()
 							sessCtx := sh.App.SessionContext()
 							go func(a protocol.AdminOAuthConnectorAppDTO, next bool) {
@@ -853,16 +970,17 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 									ForceReadOnly:       a.ForceReadOnly,
 									IsEnabled:           &en,
 								})
-								if err != nil {
-									sh.App.RunOnUI(func() {
-										if !tabAlive.Load() || currentAccountID() != startUID {
-											return
-										}
+								sh.App.RunOnUI(func() {
+									if !tabAlive.Load() || currentAccountID() != startUID {
+										return
+									}
+									swInFlight = false
+									if err != nil {
 										swReverting = true
 										rowSwitch.Set(!next)
 										pageErr.Set(formatAdminAPIError(err))
-									})
-								}
+									}
+								})
 							}(app, on)
 						})
 
@@ -953,6 +1071,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						rowSwitch := ui.NewSignal(srv.IsEnabled)
 						swInit := false
 						swReverting := false
+						swInFlight := false
 						ui.Watch(rowSwitch.Get, func(on, prev bool) {
 							if !swInit {
 								swInit = true
@@ -965,22 +1084,29 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 							if on == prev {
 								return
 							}
+							if swInFlight {
+								swReverting = true
+								rowSwitch.Set(prev)
+								return
+							}
+							swInFlight = true
 							startUID := currentAccountID()
 							sessCtx := sh.App.SessionContext()
 							go func(id string, next bool) {
 								_, err := sh.App.AdminUpdateMCPServer(sessCtx, id, protocol.UpdateMCPServerRequest{
 									IsEnabled: &next,
 								})
-								if err != nil {
-									sh.App.RunOnUI(func() {
-										if !tabAlive.Load() || currentAccountID() != startUID {
-											return
-										}
+								sh.App.RunOnUI(func() {
+									if !tabAlive.Load() || currentAccountID() != startUID {
+										return
+									}
+									swInFlight = false
+									if err != nil {
 										swReverting = true
 										rowSwitch.Set(!next)
 										pageErr.Set(formatAdminAPIError(err))
-									})
-								}
+									}
+								})
 							}(srv.ID, on)
 						})
 
@@ -1034,6 +1160,32 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 							})
 							ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 								ui.Switch(rowSwitch, "").Label("启用 " + srv.Name)
+								ui.ButtonBase().
+									Label("测试 " + srv.Name).
+									Style(
+										s.Padding(5, 8),
+										s.Radius(sh.PillRadius()),
+										s.Background(s.Transparent),
+										s.Hover(s.Background(insetRowHoverColor())),
+										s.Pressed(s.Scale(0.96)),
+										s.Disabled(s.Opacity(0.4)),
+										s.NoShrink(true),
+										ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+									).
+									Disabled(func() bool {
+										return testingAdminMCPs.Get()[srv.ID]
+									}).
+									OnClick(func() {
+										testSavedSharedMCP(srv)
+									}).
+									Children(func() {
+										ui.Text(func() string {
+											if testingAdminMCPs.Get()[srv.ID] {
+												return "测试中…"
+											}
+											return "测试"
+										}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+									})
 								ghostActionBtn(sh, "编辑", func() { openEditSharedMCP(srv) })
 								textLinkBtn("删除", s.Palette.Danger, func() {
 									cp := srv
@@ -1336,7 +1488,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					kvRow("将此应用标记为仅只读（免确认）", func() {
 						ui.Switch(oauthForceReadOnlySig, "").Label("将此应用标记为仅只读（免确认）")
 					})
-					ui.Text("开启后，该应用的所有能力均按只读处理，不再弹出写操作确认卡").Style(
+					ui.Text("开启后普通查询可静默执行，但破坏性操作与定时任务写操作仍须确认").Style(
 						s.FontSize(11.5),
 						s.TextColor(s.Palette.TextMuted),
 						s.LineHeight(1.4),
@@ -1350,7 +1502,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 					ghostActionBtn(sh, "测试配置", testOAuthApp)
 					ui.Show(func() bool { return oauthTestingSig.Get() }, func() {
-						ui.Text("正在检测配置…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						ui.Text("正在测试连接与授权配置…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 					})
 				})
 

@@ -28,7 +28,7 @@ BEGIN
     -- 仅当仍为 V2.2 旧 schema（user_oauth_connections 含 connector_key 列）时清理重建
     IF EXISTS (
         SELECT 1 FROM information_schema.columns
-        WHERE table_schema = 'public'
+        WHERE table_schema = current_schema()
           AND table_name = 'user_oauth_connections'
           AND column_name = 'connector_key'
     ) THEN
@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS oauth_connector_apps (
 
     -- 自动发现缓存元数据（RFC 9728 PRM + RFC 8414 / OIDC AS）
     resolved_resource_url          TEXT        NOT NULL DEFAULT '',
+    resolved_issuer                TEXT        NOT NULL DEFAULT '',
     resolved_auth_endpoint         TEXT        NOT NULL DEFAULT '',
     resolved_token_endpoint        TEXT        NOT NULL DEFAULT '',
     resolved_registration_endpoint TEXT        NOT NULL DEFAULT '',
@@ -116,6 +117,9 @@ CREATE TABLE IF NOT EXISTS oauth_connector_apps (
     created_at                     TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at                     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE oauth_connector_apps
+    ADD COLUMN IF NOT EXISTS resolved_issuer TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_oauth_connector_apps_enabled_sort
     ON oauth_connector_apps (is_enabled, sort_order, created_at);
@@ -162,6 +166,7 @@ CREATE TABLE IF NOT EXISTS oauth_states (
     app_id             UUID        NOT NULL REFERENCES oauth_connector_apps(id) ON DELETE CASCADE,
     redirect_uri       TEXT        NOT NULL,
     resource_url       TEXT        NOT NULL DEFAULT '',
+    expected_issuer    TEXT        NOT NULL DEFAULT '',
     token_endpoint     TEXT        NOT NULL,
     client_id          TEXT        NOT NULL,
     client_secret_enc  TEXT        NOT NULL DEFAULT '',
@@ -173,6 +178,9 @@ CREATE TABLE IF NOT EXISTS oauth_states (
     consumed_at        TIMESTAMPTZ NULL,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE oauth_states
+    ADD COLUMN IF NOT EXISTS expected_issuer TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_oauth_states_expires_at
     ON oauth_states (expires_at);

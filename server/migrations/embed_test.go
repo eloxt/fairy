@@ -444,6 +444,12 @@ func TestEmbeddedMigration0014V26MCPStreamableOAuthSSRF(t *testing.T) {
 		"nonce              TEXT        NOT NULL DEFAULT ''",
 		"code_verifier_enc",
 		"idx_oauth_states_expires_at",
+		"table_schema = current_schema()",
+		"resolved_issuer",
+		"expected_issuer",
+	}
+	if strings.Contains(sql, "table_schema = 'public'") {
+		t.Errorf("0014_v26_mcp_streamable_oauth_ssrf.sql must use current_schema(), not hardcoded 'public'")
 	}
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {

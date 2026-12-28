@@ -202,6 +202,7 @@ func (m *MemoryStore) UpdateOAuthConnectorAppDiscovery(_ context.Context, appID 
 		return OAuthConnectorApp{}, ErrNotFound
 	}
 	app.ResolvedResourceURL = disc.ResolvedResourceURL
+	app.ResolvedIssuer = disc.ResolvedIssuer
 	app.ResolvedAuthEndpoint = disc.ResolvedAuthEndpoint
 	app.ResolvedTokenEndpoint = disc.ResolvedTokenEndpoint
 	app.ResolvedRegistrationEndpoint = disc.ResolvedRegistrationEndpoint
@@ -365,12 +366,12 @@ func (m *MemoryStore) UpsertUserOAuthConnection(_ context.Context, conn UserOAut
 	if existing, ok := m.state.userOAuthConns[key]; ok {
 		conn.ID = existing.ID
 		conn.CreatedAt = existing.CreatedAt
-		if conn.DiscoveredTools == nil && existing.DiscoveredTools != nil {
-			conn.DiscoveredTools = existing.DiscoveredTools
-			conn.ToolCount = existing.ToolCount
-			conn.ToolsTruncated = existing.ToolsTruncated
-			conn.LastSyncedAt = cloneTimePtr(existing.LastSyncedAt)
-		}
+		// Match Postgres ON CONFLICT DO UPDATE semantics: UpsertUserOAuthConnection preserves
+		// existing tool discovery snapshots (updated exclusively via UpdateUserOAuthConnectionTools).
+		conn.DiscoveredTools = existing.DiscoveredTools
+		conn.ToolCount = existing.ToolCount
+		conn.ToolsTruncated = existing.ToolsTruncated
+		conn.LastSyncedAt = cloneTimePtr(existing.LastSyncedAt)
 	} else {
 		if conn.ID == "" {
 			conn.ID = uuid.NewString()
