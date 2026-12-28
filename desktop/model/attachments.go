@@ -3,6 +3,7 @@ package model
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image/gif"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -359,7 +361,7 @@ func ValidateLocalAttachment(rawFilename string, data []byte) (protocol.Attachme
 		return "", "", errors.New("仅支持有效的 PNG、JPEG、WebP 或 GIF 图片")
 	}
 	if _, blocked := protocol.AttachmentDisallowedExtensions[ext]; blocked {
-		return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word 或常见文本/代码文件")
+		return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word、Excel、PPT 或常见文本/代码文件")
 	}
 	if looksLikeExecutableBinary(data) {
 		return "", "", errors.New("不支持可执行程序或二进制文件")
@@ -369,39 +371,185 @@ func ValidateLocalAttachment(rawFilename string, data []byte) (protocol.Attachme
 	}
 
 	if bytes.HasPrefix(data, attPDFMagic) {
-		return protocol.AttachmentKindDocument, "application/pdf", nil
+		return protocol.AttachmentKindDocument, protocol.AttachmentMIMEPDF, nil
 	}
 	if bytes.HasPrefix(data, attZIPMagic) {
-		if ext == ".docx" {
-			return protocol.AttachmentKindDocument, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", nil
+		switch ext {
+		case ".docx":
+			return protocol.AttachmentKindDocument, protocol.AttachmentMIMEDOCX, nil
+		case ".xlsx":
+			return protocol.AttachmentKindDocument, protocol.AttachmentMIMEXLSX, nil
+		case ".pptx":
+			return protocol.AttachmentKindDocument, protocol.AttachmentMIMEPPTX, nil
+		default:
+			return "", "", errors.New("仅支持 .docx、.xlsx 或 .pptx 格式的办公文档")
 		}
-		return "", "", errors.New("仅支持 .docx 格式的 Word 文档")
 	}
-	if ext == ".pdf" || ext == ".docx" {
+	if ext == ".pdf" || ext == ".docx" || ext == ".xlsx" || ext == ".pptx" {
 		return "", "", errors.New("文件内容与格式不匹配，请检查后重试")
 	}
 
-	// Plain text / Markdown / structured / source code heuristic: no NUL in first 8 KiB + valid UTF-8.
-	cleanedBytes := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
-	sniff := cleanedBytes
-	if len(sniff) > 8*1024 {
-		sniff = sniff[:8*1024]
-	}
-	if bytes.IndexByte(sniff, 0) >= 0 || !utf8.Valid(cleanedBytes) {
-		return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word 或常见文本/代码文件")
+	// Plain text / Markdown / CSV / structured / source code preflight (first 8 KiB):
+	// supports UTF-8, UTF-16LE/BE BOM, and GBK/GB18030 without requiring extra Go dependencies.
+	sniffLen := min(len(data), 8*1024)
+	enc, ok := detectLocalTextEncoding(data[:sniffLen], len(data) > sniffLen)
+	if !ok {
+		return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word、Excel、PPT 或常见文本/代码文件")
 	}
 	mimeType, knownExt := protocol.TextDocumentMIMEForFilename(filename)
 	if !knownExt {
 		if ext == "" {
-			if !looksLikePrintableText(cleanedBytes[:min(len(cleanedBytes), 4096)]) {
-				return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word 或常见文本/代码文件")
+			if enc == "utf-8" {
+				cleanedBytes := bytes.TrimPrefix(data[:sniffLen], []byte{0xEF, 0xBB, 0xBF})
+				if !looksLikePrintableText(cleanedBytes[:min(len(cleanedBytes), 4096)]) {
+					return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word、Excel、PPT 或常见文本/代码文件")
+				}
 			}
 			mimeType = "text/plain; charset=utf-8"
 		} else {
-			return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word 或常见文本/代码文件")
+			return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word、Excel、PPT 或常见文本/代码文件")
 		}
 	}
 	return protocol.AttachmentKindDocument, mimeType, nil
+}
+
+func detectLocalTextEncoding(head []byte, truncated bool) (string, bool) {
+	if len(head) == 0 {
+		return "", false
+	}
+	// 1. UTF-8 BOM.
+	if len(head) >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF {
+		rest := head[3:]
+		if bytes.IndexByte(rest, 0) >= 0 {
+			return "", false
+		}
+		if validLocalUTF8(rest, truncated) {
+			return "utf-8", true
+		}
+		return "", false
+	}
+	// 2. UTF-16LE / UTF-16BE BOM.
+	if len(head) >= 2 && ((head[0] == 0xFF && head[1] == 0xFE) || (head[0] == 0xFE && head[1] == 0xFF)) {
+		encName := "utf-16le"
+		var bo binary.ByteOrder = binary.LittleEndian
+		if head[0] == 0xFE {
+			encName = "utf-16be"
+			bo = binary.BigEndian
+		}
+		rest := head[2:]
+		if len(rest) < 2 {
+			return "", false
+		}
+		if len(rest)%2 == 1 {
+			if !truncated {
+				return "", false
+			}
+			rest = rest[:len(rest)-1]
+		}
+		units := make([]uint16, len(rest)/2)
+		for i := range units {
+			units[i] = bo.Uint16(rest[i*2 : i*2+2])
+		}
+		runes := utf16.Decode(units)
+		if len(runes) == 0 {
+			return "", false
+		}
+		if truncated && len(runes) > 1 && runes[len(runes)-1] == utf8.RuneError {
+			runes = runes[:len(runes)-1]
+		}
+		var printable, total int
+		for _, r := range runes {
+			if r == 0 || r == utf8.RuneError {
+				return "", false
+			}
+			total++
+			if r == '\n' || r == '\r' || r == '\t' || !unicode.IsControl(r) {
+				printable++
+			}
+		}
+		if total > 0 && printable*100 >= total*85 {
+			return encName, true
+		}
+		return "", false
+	}
+	// 3 & 4. No NUL bytes allowed for UTF-8 / GB18030.
+	if bytes.IndexByte(head, 0) >= 0 {
+		return "", false
+	}
+	if validLocalUTF8(head, truncated) {
+		return "utf-8", true
+	}
+	if looksLikeGB18030(head, truncated) {
+		return "gb18030", true
+	}
+	return "", false
+}
+
+func validLocalUTF8(sample []byte, truncated bool) bool {
+	if utf8.Valid(sample) {
+		return true
+	}
+	if !truncated {
+		return false
+	}
+	for trim := 1; trim <= 3 && trim < len(sample); trim++ {
+		if utf8.Valid(sample[:len(sample)-trim]) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeGB18030(sample []byte, truncated bool) bool {
+	var printable, total int
+	i := 0
+	for i < len(sample) {
+		b0 := sample[i]
+		if b0 < 0x80 {
+			if b0 == 0 {
+				return false
+			}
+			total++
+			if b0 == '\n' || b0 == '\r' || b0 == '\t' || (b0 >= 0x20 && b0 <= 0x7E) {
+				printable++
+			}
+			i++
+			continue
+		}
+		if b0 < 0x81 || b0 > 0xFE {
+			return false
+		}
+		if i+1 >= len(sample) {
+			if truncated {
+				break
+			}
+			return false
+		}
+		b1 := sample[i+1]
+		if (b1 >= 0x40 && b1 <= 0x7E) || (b1 >= 0x80 && b1 <= 0xFE) {
+			total++
+			printable++
+			i += 2
+			continue
+		}
+		if b1 >= 0x30 && b1 <= 0x39 {
+			if i+3 >= len(sample) {
+				if truncated {
+					break
+				}
+				return false
+			}
+			b2, b3 := sample[i+2], sample[i+3]
+			if b2 >= 0x81 && b2 <= 0xFE && b3 >= 0x30 && b3 <= 0x39 {
+				total++
+				printable++
+				i += 4
+				continue
+			}
+		}
+		return false
+	}
+	return total > 0 && printable*100 >= total*85
 }
 
 // ValidateAndReadAttachmentPath stats a local path (rejecting directories and oversized files before reading)

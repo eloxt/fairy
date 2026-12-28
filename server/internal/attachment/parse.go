@@ -1,7 +1,6 @@
 package attachment
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -20,7 +19,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -30,27 +28,17 @@ import (
 	dpdf "github.com/dslipak/pdf"
 	"golang.org/x/image/draw"
 	"golang.org/x/image/webp"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	xunicode "golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 
 	"github.com/eloxt/fairy/server/internal/httpx"
-	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
 const (
-	maxExtractedTextBytes  = 128 * 1024 // 128 KiB UTF-8
-	maxDocSingleTurnTokens = 4000
-	maxPDFPagesToScan      = 200
-	pdfParseTimeout        = 10 * time.Second
-	scannedPDFMinChars     = 40
-
-	docxMaxEntries            = 256
-	docxMaxSingleEntryBytes   = 8 * 1024 * 1024
-	docxMaxTotalUncompressed  = 16 * 1024 * 1024
-	docxMaxCompressionRatio   = 100
-	docxRatioCheckMinBytes    = 4 * 1024 * 1024
-	docxParseTimeout          = 10 * time.Second
+	pdfSniffTimeout           = 2 * time.Second
 	textSniffNULBytes         = 8 * 1024
-	summaryExcerptMaxRunes    = 160
 	maxFilenameBytes          = 255
 	maxScannedBitmapRawBytes  = 32 * 1024 * 1024
 	maxScannedBitmapDimension = 8192
@@ -64,7 +52,7 @@ var (
 	zipMagic  = []byte{'P', 'K', 0x03, 0x04}
 )
 
-// ParsedAttachment holds the validated and extracted metadata from an uploaded file.
+// ParsedAttachment holds the validated lightweight metadata from an uploaded file.
 type ParsedAttachment struct {
 	Kind                protocol.AttachmentKind
 	Filename            string
@@ -81,8 +69,11 @@ type ParsedAttachment struct {
 	ExtractedTokenCount int
 	SummaryPlaceholder  string
 	IsScannedPDF        bool
-	ScannedPageImages   [][]byte // Up to 5 JPEG-encoded page images (maxEdge=1568px)
+	ScannedPageImages   [][]byte // Retained for backward compatibility; always nil on V2.10 lightweight upload
 	ParseWarning        string
+	IsEncrypted         bool
+	EXIFOriented        bool
+	TextEncoding        string
 }
 
 // Shared extension maps live in shared/protocol so client preflight and server validation stay 100% aligned.
@@ -161,28 +152,38 @@ func ParseUpload(ctx context.Context, rawFilename string, declaredContentType st
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持可执行程序或二进制文件")
 	}
 
-	// 2. PDF branch (%PDF- magic).
+	// 2. PDF branch (%PDF- magic): lightweight metadata sniff only (2s timeout, zero full-text/bitmap extraction).
 	if bytes.HasPrefix(data, pdfMagic) {
 		return parsePDFAttachment(ctx, filename, shaHex, data)
 	}
 
-	// 3. Word (.docx) branch (ZIP magic with word/document.xml).
+	// 3. OOXML Office branch (.docx / .xlsx / .pptx): 5-layer Zip Bomb audit + required XML manifest check only.
 	if bytes.HasPrefix(data, zipMagic) {
-		if ext != ".docx" {
-			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "仅支持 .docx 格式的 Word 文档")
+		switch ext {
+		case ".docx":
+			return parseOfficeAttachment(ctx, filename, shaHex, data, protocol.AttachmentMIMEDOCX, []string{"[Content_Types].xml", "word/document.xml"}, "Word (.docx)")
+		case ".xlsx":
+			return parseOfficeAttachment(ctx, filename, shaHex, data, protocol.AttachmentMIMEXLSX, []string{"[Content_Types].xml", "xl/workbook.xml"}, "Excel (.xlsx)")
+		case ".pptx":
+			return parseOfficeAttachment(ctx, filename, shaHex, data, protocol.AttachmentMIMEPPTX, []string{"[Content_Types].xml", "ppt/presentation.xml"}, "PowerPoint (.pptx)")
+		default:
+			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "仅支持 .docx、.xlsx 或 .pptx 格式的办公文档")
 		}
-		return parseDocxAttachment(ctx, filename, shaHex, data)
 	}
 
 	// Reject mismatched document extensions whose magic bytes don't match.
-	if ext == ".pdf" {
+	switch ext {
+	case ".pdf":
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的 PDF 文件格式")
-	}
-	if ext == ".docx" {
+	case ".docx":
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的 Word (.docx) 文件格式")
+	case ".xlsx":
+		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的 Excel (.xlsx) 文件格式")
+	case ".pptx":
+		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的 PowerPoint (.pptx) 文件格式")
 	}
 
-	// 4. Plain text / Markdown / structured / code branch.
+	// 4. Plain text / Markdown / CSV / structured / code branch (UTF-8 / UTF-16 BOM / GB18030).
 	return parseTextDocumentAttachment(filename, ext, shaHex, data)
 }
 
@@ -226,36 +227,19 @@ func isWithinAttachmentImageDimensions(w, h int) bool {
 }
 
 func parseImageAttachment(filename, mimeType, shaHex string, data []byte) (*ParsedAttachment, error) {
-	var (
-		w, h int
-		ok   bool
-	)
-	switch mimeType {
-	case "image/png":
-		w, h, ok = parsePNGDimensions(data)
-	case "image/jpeg":
-		w, h, ok = parseJPEGDimensions(data)
-	case "image/webp":
-		w, h, ok = parseWebPDimensions(data)
-	case "image/gif":
-		w, h, ok = parseGIFDimensions(data)
-	}
-	if !ok {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "图片文件已损坏或格式不受支持")
-	}
-	if !isWithinAttachmentImageDimensions(w, h) {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "图片分辨率不能超过 8192×8192（总像素不超过 3200 万）")
-	}
-
-	img, err := decodeImageFrame(data, mimeType)
+	img, _, oriented, err := DecodeUprightImage(data)
 	if err != nil {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "图片解码失败，请上传有效的图片文件")
+		switch {
+		case errors.Is(err, ErrImageDimensionsExceeded):
+			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "图片分辨率不能超过 8192×8192（总像素不超过 3200 万）")
+		case errors.Is(err, ErrImageDecodeFailed):
+			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "图片解码失败，请上传有效的图片文件")
+		default:
+			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "图片文件已损坏或格式不受支持")
+		}
 	}
 	bounds := img.Bounds()
-	if bounds.Dx() <= 0 || bounds.Dy() <= 0 || !isWithinAttachmentImageDimensions(bounds.Dx(), bounds.Dy()) {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "图片分辨率超出允许范围")
-	}
-	w, h = bounds.Dx(), bounds.Dy()
+	w, h := bounds.Dx(), bounds.Dy()
 
 	thumbData, thumbMIME, err := buildThumbnail(img)
 	if err != nil {
@@ -263,7 +247,7 @@ func parseImageAttachment(filename, mimeType, shaHex string, data []byte) (*Pars
 	}
 
 	wVal, hVal := w, h
-	summary := fmt.Sprintf("[曾发送图片：%s (%d×%d)]", filename, w, h)
+	summary := fmt.Sprintf("[图片: %s (%dx%d)]", filename, w, h)
 	return &ParsedAttachment{
 		Kind:               protocol.AttachmentKindImage,
 		Filename:           filename,
@@ -275,6 +259,7 @@ func parseImageAttachment(filename, mimeType, shaHex string, data []byte) (*Pars
 		ThumbMIMEType:      &thumbMIME,
 		ThumbData:          thumbData,
 		SummaryPlaceholder: summary,
+		EXIFOriented:       oriented,
 	}, nil
 }
 
@@ -497,233 +482,155 @@ func buildThumbnail(src image.Image) ([]byte, string, error) {
 	return buf.Bytes(), "image/jpeg", nil
 }
 
-// PrepareImageForLLM ensures image bytes sent to LLM providers respect maxEdge <= 1568px,
-// <= 5 MiB raw bytes, and converts GIF first frames to static PNG/JPEG for universal provider support.
-func PrepareImageForLLM(raw []byte, mimeType string) ([]byte, string, error) {
-	if len(raw) == 0 {
-		return nil, "", errors.New("empty image data")
-	}
-	img, err := decodeImageFrame(raw, mimeType)
-	if err != nil {
-		return nil, "", err
-	}
-	b := img.Bounds()
-	needsResize := b.Dx() > protocol.MaxAttachmentLLMImageEdge || b.Dy() > protocol.MaxAttachmentLLMImageEdge
-	needsConvert := mimeType == "image/gif" || mimeType == "image/webp" || len(raw) > protocol.MaxAttachmentLLMImageBytes
+// --- Lightweight PDF metadata sniff (2s timeout + panic recovery + /Encrypt detection) ---
 
-	if !needsResize && !needsConvert && (mimeType == "image/png" || mimeType == "image/jpeg") {
-		return raw, mimeType, nil
-	}
-
-	scaled := resizeImageMaxEdge(img, protocol.MaxAttachmentLLMImageEdge)
-	if mimeType == "image/png" || mimeType == "image/gif" {
-		var pngBuf bytes.Buffer
-		if err := png.Encode(&pngBuf, scaled); err == nil && pngBuf.Len() <= protocol.MaxAttachmentLLMImageBytes {
-			return pngBuf.Bytes(), "image/png", nil
-		}
-	}
-
-	flat := flattenOnWhite(scaled)
-	for _, quality := range []int{85, 75, 65, 50} {
-		var jpgBuf bytes.Buffer
-		if err := jpeg.Encode(&jpgBuf, flat, &jpeg.Options{Quality: quality}); err != nil {
-			return nil, "", err
-		}
-		if jpgBuf.Len() <= protocol.MaxAttachmentLLMImageBytes {
-			return jpgBuf.Bytes(), "image/jpeg", nil
-		}
-	}
-	return nil, "", errors.New("image exceeds LLM byte limit after compression")
+type pdfSniffResult struct {
+	pageCount    *int
+	isEncrypted  bool
+	parseWarning string
 }
 
-// --- Pure-Go PDF extraction (timeout + panic recovery + scanned PDF bitmap fallback) ---
+// SniffPDFMetadata performs a fast upload-time PDF inspection (2s timeout + panic guard):
+// detects /Encrypt dictionaries outside content streams and reads only r.NumPage() without
+// extracting full text or page bitmaps.
+func SniffPDFMetadata(ctx context.Context, data []byte) (pageCount *int, isEncrypted bool, parseWarning string) {
+	if detectPDFEncrypted(data) {
+		return nil, true, "该 PDF 已加密，暂无法直接读取内容"
+	}
 
-type pdfExtractResult struct {
-	pageCount         int
-	text              string
-	truncated         bool
-	isScanned         bool
-	scannedPageImages [][]byte
-	parseWarning      string
-}
-
-func parsePDFAttachment(ctx context.Context, filename, shaHex string, data []byte) (*ParsedAttachment, error) {
-	parseCtx, cancel := context.WithTimeout(ctx, pdfParseTimeout)
+	sniffCtx, cancel := context.WithTimeout(ctx, pdfSniffTimeout)
 	defer cancel()
 
-	resCh := make(chan pdfExtractResult, 1)
+	resCh := make(chan pdfSniffResult, 1)
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				resCh <- pdfExtractResult{
-					isScanned:    true,
-					parseWarning: protocol.ScannedPDFUnreadableWarning,
+				resCh <- pdfSniffResult{
+					parseWarning: "PDF 结构较特殊，将在对话中按需读取",
 				}
 			}
 		}()
-		resCh <- extractPDFSafe(parseCtx, data)
+
+		r, err := dpdf.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			errLower := strings.ToLower(err.Error())
+			if strings.Contains(errLower, "encrypt") || strings.Contains(errLower, "password") {
+				resCh <- pdfSniffResult{
+					isEncrypted:  true,
+					parseWarning: "该 PDF 已加密，暂无法直接读取内容",
+				}
+				return
+			}
+			resCh <- pdfSniffResult{
+				parseWarning: "PDF 结构较特殊，将在对话中按需读取",
+			}
+			return
+		}
+
+		n := r.NumPage()
+		var pc *int
+		if n >= 1 {
+			v := n
+			pc = &v
+		}
+		resCh <- pdfSniffResult{pageCount: pc}
 	}()
 
-	var res pdfExtractResult
 	select {
-	case res = <-resCh:
-	case <-parseCtx.Done():
-		res = pdfExtractResult{
-			isScanned:    true,
-			parseWarning: protocol.ScannedPDFUnreadableWarning,
+	case res := <-resCh:
+		return res.pageCount, res.isEncrypted, sanitizeUserParseWarning(res.parseWarning)
+	case <-sniffCtx.Done():
+		return nil, false, "PDF 页数嗅探超时，将在对话中按需读取"
+	}
+}
+
+// detectPDFEncrypted scans PDF dictionary regions outside stream...endstream payloads
+// for an /Encrypt key followed by a PDF delimiter.
+func detectPDFEncrypted(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	needle := []byte("/Encrypt")
+	streamKw := []byte("stream")
+	endStreamKw := []byte("endstream")
+
+	pos := 0
+	for pos < len(data) {
+		encIdx := bytes.Index(data[pos:], needle)
+		if encIdx < 0 {
+			return false
 		}
-	}
+		streamIdx := bytes.Index(data[pos:], streamKw)
+		if streamIdx >= 0 && streamIdx < encIdx {
+			sPos := pos + streamIdx
+			prevOK := sPos == 0 || isPDFDelimiterOrSpace(data[sPos-1])
+			after := sPos + len(streamKw)
+			nextOK := after < len(data) && (data[after] == '\n' || (data[after] == '\r' && after+1 < len(data) && data[after+1] == '\n'))
+			if prevOK && nextOK {
+				endIdx := bytes.Index(data[after:], endStreamKw)
+				if endIdx < 0 {
+					return false
+				}
+				pos = after + endIdx + len(endStreamKw)
+				continue
+			}
+			pos = sPos + len(streamKw)
+			continue
+		}
 
-	extracted := normalizeExtractedText(res.text)
-	truncated := res.truncated
-	if len(extracted) > maxExtractedTextBytes {
-		extracted = truncateUTF8Bytes(extracted, maxExtractedTextBytes)
-		truncated = true
+		hit := pos + encIdx
+		afterHit := hit + len(needle)
+		if afterHit >= len(data) || isPDFDelimiterOrSpace(data[afterHit]) {
+			prevOK := hit == 0 || isPDFDelimiterOrSpace(data[hit-1])
+			if prevOK && hasNearbyDictMarker(data, hit) {
+				return true
+			}
+		}
+		pos = afterHit
 	}
-	tokCount := store.EstimateTokens(extracted)
-	if tokCount > maxDocSingleTurnTokens {
-		truncated = true
+	return false
+}
+
+func isPDFDelimiterOrSpace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', '\f', 0x00, '<', '>', '[', ']', '(', ')', '/', '%':
+		return true
+	default:
+		return false
 	}
+}
 
-	parseWarning := sanitizeUserParseWarning(res.parseWarning)
-
-	var pagePtr *int
-	if res.pageCount > 0 {
-		pc := res.pageCount
-		pagePtr = &pc
+func hasNearbyDictMarker(data []byte, hit int) bool {
+	start := hit - 512
+	if start < 0 {
+		start = 0
 	}
+	end := hit + 512
+	if end > len(data) {
+		end = len(data)
+	}
+	return bytes.Contains(data[start:hit], []byte("<<")) || bytes.Contains(data[hit:end], []byte(">>"))
+}
 
-	summary := buildDocumentSummaryPlaceholder(filename, pagePtr, extracted, res.isScanned, parseWarning)
+func parsePDFAttachment(ctx context.Context, filename, shaHex string, data []byte) (*ParsedAttachment, error) {
+	pageCount, isEncrypted, parseWarning := SniffPDFMetadata(ctx, data)
+	summary := buildLightSummaryPlaceholder(filename, protocol.AttachmentMIMEPDF, int64(len(data)), pageCount, isEncrypted)
 	return &ParsedAttachment{
 		Kind:                protocol.AttachmentKindDocument,
 		Filename:            filename,
-		MIMEType:            "application/pdf",
+		MIMEType:            protocol.AttachmentMIMEPDF,
 		SizeBytes:           int64(len(data)),
 		SHA256:              shaHex,
-		PageCount:           pagePtr,
-		ExtractedText:       extracted,
-		ExtractedTruncated:  truncated,
-		ExtractedTokenCount: tokCount,
+		PageCount:           pageCount,
+		ExtractedText:       "",
+		ExtractedTruncated:  false,
+		ExtractedTokenCount: 0,
 		SummaryPlaceholder:  summary,
-		IsScannedPDF:        res.isScanned,
-		ScannedPageImages:   res.scannedPageImages,
+		IsScannedPDF:        false,
+		ScannedPageImages:   nil,
 		ParseWarning:        parseWarning,
+		IsEncrypted:         isEncrypted,
 	}, nil
-}
-
-func extractPDFSafe(ctx context.Context, data []byte) pdfExtractResult {
-	r, err := dpdf.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		// Encrypted or unsupported PDF structure: gracefully degrade with fixed user-facing notice.
-		return pdfExtractResult{
-			isScanned:    true,
-			parseWarning: protocol.ScannedPDFUnreadableWarning,
-		}
-	}
-
-	numPages := r.NumPage()
-	if numPages < 0 {
-		numPages = 0
-	}
-
-	var sb strings.Builder
-	truncated := false
-	limitPages := numPages
-	if limitPages > maxPDFPagesToScan {
-		limitPages = maxPDFPagesToScan
-		truncated = true
-	}
-
-	for i := 1; i <= limitPages; i++ {
-		if ctx.Err() != nil {
-			truncated = true
-			break
-		}
-		pageText := extractPDFPageTextSafe(r, i)
-		if pageText != "" {
-			if sb.Len() > 0 {
-				sb.WriteString("\n\n")
-			}
-			remaining := maxExtractedTextBytes - sb.Len()
-			if remaining <= 0 {
-				truncated = true
-				break
-			}
-			if len(pageText) > remaining {
-				sb.WriteString(truncateUTF8Bytes(pageText, remaining))
-				truncated = true
-				break
-			}
-			sb.WriteString(pageText)
-		}
-	}
-
-	extracted := strings.TrimSpace(sb.String())
-	effectiveChars := countNonWhitespaceRunes(extracted)
-
-	if numPages >= 1 && effectiveChars < scannedPDFMinChars {
-		// Scanned PDF path: try extracting up to 5 embedded JPEG/Flate page images safely in pure Go.
-		pageImages := extractScannedPDFBitmaps(ctx, r, data, numPages)
-		warning := ""
-		if len(pageImages) == 0 {
-			warning = protocol.ScannedPDFUnreadableWarning
-		}
-		return pdfExtractResult{
-			pageCount:         numPages,
-			text:              extracted,
-			truncated:         truncated,
-			isScanned:         true,
-			scannedPageImages: pageImages,
-			parseWarning:      warning,
-		}
-	}
-
-	return pdfExtractResult{
-		pageCount: numPages,
-		text:      extracted,
-		truncated: truncated,
-	}
-}
-
-func extractPDFPageTextSafe(r *dpdf.Reader, pageNum int) (out string) {
-	defer func() {
-		if recover() != nil {
-			out = ""
-		}
-	}()
-	p := r.Page(pageNum)
-	if p.V.IsNull() || p.V.Key("Contents").IsNull() {
-		return ""
-	}
-	txt, err := p.GetPlainText(nil)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(txt)
-}
-
-func extractScannedPDFBitmaps(ctx context.Context, r *dpdf.Reader, rawPDF []byte, numPages int) [][]byte {
-	var out [][]byte
-
-	// Strategy 1: safely scan raw PDF for embedded JPEG (DCTDecode) image streams without invoking dslipak/pdf's
-	// Reader() on DCTDecode (which panics in dslipak/pdf@v0.0.2).
-	if jpgs := extractRawPDFJPEGStreams(ctx, rawPDF, protocol.MaxScannedPDFPages); len(jpgs) > 0 {
-		out = append(out, jpgs...)
-	}
-
-	// Strategy 2: if still under page cap, inspect page XObjects for FlateDecode RGB/Grayscale bitmaps.
-	if len(out) < protocol.MaxScannedPDFPages && r != nil {
-		scanPages := min(numPages, protocol.MaxScannedPDFPages)
-		for pIdx := 1; pIdx <= scanPages && len(out) < protocol.MaxScannedPDFPages; pIdx++ {
-			if ctx.Err() != nil {
-				break
-			}
-			if encoded := extractFlatePageBitmapSafe(r, pIdx); len(encoded) > 0 {
-				out = append(out, encoded)
-			}
-		}
-	}
-	return out
 }
 
 func extractRawPDFJPEGStreams(ctx context.Context, rawPDF []byte, maxImages int) [][]byte {
@@ -882,160 +789,24 @@ func encodeScannedPageJPEG(img image.Image) ([]byte, error) {
 	return nil, errors.New("scanned page image exceeds budget")
 }
 
-// --- Pure-Go .docx extraction with strict Zip Bomb defenses ---
+// --- Lightweight OOXML (.docx / .xlsx / .pptx) upload audit ---
 
-func parseDocxAttachment(ctx context.Context, filename, shaHex string, data []byte) (*ParsedAttachment, error) {
-	parseCtx, cancel := context.WithTimeout(ctx, docxParseTimeout)
-	defer cancel()
-
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的 Word (.docx) 压缩包")
+func parseOfficeAttachment(ctx context.Context, filename, shaHex string, data []byte, mimeType string, requiredEntries []string, formatLabel string) (*ParsedAttachment, error) {
+	if err := auditOfficeZip(ctx, data, requiredEntries, formatLabel); err != nil {
+		return nil, err
 	}
-	if len(zr.File) > docxMaxEntries {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "Word 文档包含过多内部条目，已拒绝解析")
-	}
-
-	var (
-		hasDocumentXML bool
-		targetEntries  []*zip.File
-	)
-	for _, f := range zr.File {
-		if err := parseCtx.Err(); err != nil {
-			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "Word 文档解析超时")
-		}
-		name := f.Name
-		if strings.HasPrefix(name, "/") || strings.HasPrefix(name, "\\") || strings.Contains(name, "..") || strings.ContainsRune(name, '\\') {
-			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "Word 文档包含非法内部路径，已拒绝")
-		}
-		if f.UncompressedSize64 > docxMaxSingleEntryBytes {
-			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "Word 文档解压体积超限，已拒绝")
-		}
-		if f.CompressedSize64 > 0 && f.UncompressedSize64 > docxRatioCheckMinBytes &&
-			f.UncompressedSize64/f.CompressedSize64 > docxMaxCompressionRatio {
-			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "检测到异常压缩率，已拒绝解析该文档")
-		}
-
-		lower := strings.ToLower(name)
-		if lower == "word/document.xml" {
-			hasDocumentXML = true
-			targetEntries = append(targetEntries, f)
-		} else if (strings.HasPrefix(lower, "word/header") || strings.HasPrefix(lower, "word/footer")) && strings.HasSuffix(lower, ".xml") {
-			targetEntries = append(targetEntries, f)
-		}
-	}
-
-	if !hasDocumentXML {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的 Word (.docx) 文档（缺少正文内容）")
-	}
-
-	// Deterministic ordering: headers -> document.xml -> footers.
-	sort.Slice(targetEntries, func(i, j int) bool {
-		return docxEntryOrder(targetEntries[i].Name) < docxEntryOrder(targetEntries[j].Name)
-	})
-
-	var (
-		totalUncompressed int64
-		textBuilder       strings.Builder
-		truncated         bool
-	)
-	for _, f := range targetEntries {
-		if err := parseCtx.Err(); err != nil {
-			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "Word 文档解析超时")
-		}
-		rawXML, err := readZipEntrySafe(f, &totalUncompressed)
-		if err != nil {
-			return nil, err
-		}
-		extractedPart, err := extractWordXMLText(rawXML)
-		if err != nil {
-			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "Word 文档 XML 解析失败")
-		}
-		if extractedPart == "" {
-			continue
-		}
-		if textBuilder.Len() > 0 {
-			textBuilder.WriteString("\n\n")
-		}
-		remaining := maxExtractedTextBytes - textBuilder.Len()
-		if remaining <= 0 {
-			truncated = true
-			break
-		}
-		if len(extractedPart) > remaining {
-			textBuilder.WriteString(truncateUTF8Bytes(extractedPart, remaining))
-			truncated = true
-			break
-		}
-		textBuilder.WriteString(extractedPart)
-	}
-
-	extracted := normalizeExtractedText(textBuilder.String())
-	if len(extracted) > maxExtractedTextBytes {
-		extracted = truncateUTF8Bytes(extracted, maxExtractedTextBytes)
-		truncated = true
-	}
-	tokCount := store.EstimateTokens(extracted)
-	if tokCount > maxDocSingleTurnTokens {
-		truncated = true
-	}
-	parseWarning := ""
-	summary := buildDocumentSummaryPlaceholder(filename, nil, extracted, false, parseWarning)
+	summary := buildLightSummaryPlaceholder(filename, mimeType, int64(len(data)), nil, false)
 	return &ParsedAttachment{
 		Kind:                protocol.AttachmentKindDocument,
 		Filename:            filename,
-		MIMEType:            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		MIMEType:            mimeType,
 		SizeBytes:           int64(len(data)),
 		SHA256:              shaHex,
-		ExtractedText:       extracted,
-		ExtractedTruncated:  truncated,
-		ExtractedTokenCount: tokCount,
+		ExtractedText:       "",
+		ExtractedTruncated:  false,
+		ExtractedTokenCount: 0,
 		SummaryPlaceholder:  summary,
-		ParseWarning:        parseWarning,
 	}, nil
-}
-
-func docxEntryOrder(name string) string {
-	lower := strings.ToLower(name)
-	switch {
-	case strings.HasPrefix(lower, "word/header"):
-		return "0_" + lower
-	case lower == "word/document.xml":
-		return "1_" + lower
-	default:
-		return "2_" + lower
-	}
-}
-
-func readZipEntrySafe(f *zip.File, totalUncompressed *int64) ([]byte, error) {
-	rc, err := f.Open()
-	if err != nil {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "读取 Word 文档条目失败")
-	}
-	defer rc.Close()
-
-	remainingGlobal := docxMaxTotalUncompressed - *totalUncompressed
-	if remainingGlobal < 0 {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "Word 文档解压总体积超限，已拒绝")
-	}
-	maxRead := int64(docxMaxSingleEntryBytes)
-	if remainingGlobal < maxRead {
-		maxRead = remainingGlobal
-	}
-
-	data, err := io.ReadAll(io.LimitReader(rc, maxRead+1))
-	if err != nil {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "解压 Word 文档失败")
-	}
-	if int64(len(data)) > maxRead {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "Word 文档解压体积超限，已拒绝")
-	}
-	if f.CompressedSize64 > 0 && int64(len(data)) > docxRatioCheckMinBytes &&
-		uint64(len(data))/f.CompressedSize64 > docxMaxCompressionRatio {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "检测到异常压缩率，已拒绝解析该文档")
-	}
-	*totalUncompressed += int64(len(data))
-	return data, nil
 }
 
 func extractWordXMLText(rawXML []byte) (string, error) {
@@ -1166,27 +937,146 @@ func headingPrefixFromWordStyle(style string) string {
 	return ""
 }
 
-// --- Plain text / Markdown / structured / code files ---
+// --- Plain text / Markdown / CSV / structured / code files (UTF-8 / UTF-16 BOM / GB18030) ---
 
-func parseTextDocumentAttachment(filename, ext, shaHex string, data []byte) (*ParsedAttachment, error) {
-	// Reject NUL bytes in first 8 KiB.
-	sniffLen := min(len(data), textSniffNULBytes)
-	if bytes.IndexByte(data[:sniffLen], 0) >= 0 {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持二进制文件或包含空字节的文件")
+// DetectTextEncoding inspects up to the first 8 KiB of a file and identifies whether it is
+// valid UTF-8, UTF-16LE/BE (with BOM), or GB18030/GBK text. Binary payloads return ("", false).
+func DetectTextEncoding(head []byte) (encoding string, ok bool) {
+	if len(head) == 0 {
+		return "", false
+	}
+	maybeTruncated := len(head) >= textSniffNULBytes
+	sample := head
+	if len(sample) > textSniffNULBytes {
+		sample = sample[:textSniffNULBytes]
 	}
 
-	// Strip UTF-8 BOM if present, then strictly validate UTF-8.
-	cleanedBytes := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
-	if !utf8.Valid(cleanedBytes) {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "仅支持 UTF-8 编码的纯文本或代码文档")
+	// 1. UTF-8 BOM (EF BB BF).
+	if len(sample) >= 3 && sample[0] == 0xEF && sample[1] == 0xBB && sample[2] == 0xBF {
+		rest := sample[3:]
+		if bytes.IndexByte(rest, 0) >= 0 {
+			return "", false
+		}
+		if isValidUTF8Sample(rest, maybeTruncated) {
+			return "utf-8", true
+		}
+		return "", false
+	}
+
+	// 2. UTF-16LE (FF FE) or UTF-16BE (FE FF) BOM.
+	if len(sample) >= 2 && ((sample[0] == 0xFF && sample[1] == 0xFE) || (sample[0] == 0xFE && sample[1] == 0xFF)) {
+		encName := "utf-16le"
+		endian := xunicode.LittleEndian
+		if sample[0] == 0xFE {
+			encName = "utf-16be"
+			endian = xunicode.BigEndian
+		}
+		rest := sample[2:]
+		if len(rest) < 2 {
+			return "", false
+		}
+		if len(rest)%2 == 1 {
+			if !maybeTruncated {
+				return "", false
+			}
+			rest = rest[:len(rest)-1]
+		}
+		decoded, _, err := transform.Bytes(xunicode.UTF16(endian, xunicode.IgnoreBOM).NewDecoder(), rest)
+		if err != nil || len(decoded) == 0 || bytes.IndexByte(decoded, 0) >= 0 {
+			return "", false
+		}
+		if !isCleanDecodedText(string(decoded), maybeTruncated) {
+			return "", false
+		}
+		return encName, true
+	}
+
+	// 3 & 4. No NUL byte allowed for un-BOM'd UTF-8 / GB18030.
+	if bytes.IndexByte(sample, 0) >= 0 {
+		return "", false
+	}
+
+	// 3. Plain UTF-8 (with trailing <=3-byte rune boundary tolerance when truncated at 8 KiB).
+	if isValidUTF8Sample(sample, maybeTruncated) {
+		return "utf-8", true
+	}
+
+	// 4. GB18030 / GBK (decodes cleanly with >=85% printable runes and zero replacement errors).
+	var decoded []byte
+	var decErr error
+	maxTrim := 0
+	if maybeTruncated {
+		maxTrim = 3
+	}
+	for trim := 0; trim <= maxTrim && trim < len(sample); trim++ {
+		decoded, _, decErr = transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), sample[:len(sample)-trim])
+		if decErr == nil {
+			break
+		}
+		if !errors.Is(decErr, transform.ErrShortSrc) {
+			return "", false
+		}
+	}
+	if decErr != nil || len(decoded) == 0 {
+		return "", false
+	}
+	if !isCleanDecodedText(string(decoded), false) {
+		return "", false
+	}
+	return "gb18030", true
+}
+
+func isValidUTF8Sample(sample []byte, maybeTruncated bool) bool {
+	if utf8.Valid(sample) {
+		return true
+	}
+	if !maybeTruncated {
+		return false
+	}
+	for trim := 1; trim <= 3 && trim < len(sample); trim++ {
+		if utf8.Valid(sample[:len(sample)-trim]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCleanDecodedText(s string, allowTrailingReplacement bool) bool {
+	if s == "" {
+		return false
+	}
+	runes := []rune(s)
+	if allowTrailingReplacement && len(runes) > 1 && runes[len(runes)-1] == utf8.RuneError {
+		runes = runes[:len(runes)-1]
+	}
+	var printable, total int
+	for _, r := range runes {
+		if r == utf8.RuneError || r == 0 {
+			return false
+		}
+		total++
+		if r == '\n' || r == '\r' || r == '\t' || !unicode.IsControl(r) {
+			printable++
+		}
+	}
+	return total > 0 && printable*100 >= total*85
+}
+
+func parseTextDocumentAttachment(filename, ext, shaHex string, data []byte) (*ParsedAttachment, error) {
+	sniffLen := min(len(data), textSniffNULBytes)
+	enc, ok := DetectTextEncoding(data[:sniffLen])
+	if !ok {
+		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "仅支持 UTF-8、UTF-16 或 GBK/GB18030 编码的纯文本或代码文档")
 	}
 
 	mimeType, knownExt := protocol.TextDocumentMIMEForFilename(filename)
 	if !knownExt {
 		if ext == "" {
-			// Extensionless pure UTF-8 text is allowed if it contains mostly printable characters.
-			if !looksLikePrintableText(cleanedBytes[:min(len(cleanedBytes), 4096)]) {
-				return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持的文件格式")
+			if enc == "utf-8" {
+				cleaned := bytes.TrimPrefix(data[:sniffLen], []byte{0xEF, 0xBB, 0xBF})
+				if !looksLikePrintableText(cleaned[:min(len(cleaned), 4096)]) {
+					return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持的文件格式")
+				}
 			}
 			mimeType = "text/plain; charset=utf-8"
 		} else {
@@ -1194,32 +1084,53 @@ func parseTextDocumentAttachment(filename, ext, shaHex string, data []byte) (*Pa
 		}
 	}
 
-	truncated := false
-	rawText := string(cleanedBytes)
-	if len(rawText) > maxExtractedTextBytes {
-		rawText = truncateUTF8Bytes(rawText, maxExtractedTextBytes)
-		truncated = true
-	}
-	extracted := normalizeExtractedText(rawText)
-	tokCount := store.EstimateTokens(extracted)
-	if tokCount > maxDocSingleTurnTokens {
-		truncated = true
-	}
-	parseWarning := ""
-	summary := buildDocumentSummaryPlaceholder(filename, nil, extracted, false, parseWarning)
-
+	summary := buildLightSummaryPlaceholder(filename, mimeType, int64(len(data)), nil, false)
 	return &ParsedAttachment{
 		Kind:                protocol.AttachmentKindDocument,
 		Filename:            filename,
 		MIMEType:            mimeType,
 		SizeBytes:           int64(len(data)),
 		SHA256:              shaHex,
-		ExtractedText:       extracted,
-		ExtractedTruncated:  truncated,
-		ExtractedTokenCount: tokCount,
+		ExtractedText:       "",
+		ExtractedTruncated:  false,
+		ExtractedTokenCount: 0,
 		SummaryPlaceholder:  summary,
-		ParseWarning:        parseWarning,
+		ParseWarning:        "",
+		TextEncoding:        enc,
 	}, nil
+}
+
+func formatAttachmentSize(sizeBytes int64) string {
+	switch {
+	case sizeBytes >= 1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(sizeBytes)/(1024*1024))
+	case sizeBytes >= 1024:
+		return fmt.Sprintf("%.1f KB", float64(sizeBytes)/1024)
+	default:
+		return fmt.Sprintf("%d B", sizeBytes)
+	}
+}
+
+func buildLightSummaryPlaceholder(filename, mimeType string, sizeBytes int64, pageCount *int, isEncrypted bool) string {
+	sizeStr := formatAttachmentSize(sizeBytes)
+	switch mimeType {
+	case protocol.AttachmentMIMEPDF:
+		if pageCount != nil && *pageCount > 0 {
+			return fmt.Sprintf("[文档: %s (%d页, %s)]", filename, *pageCount, sizeStr)
+		}
+		if isEncrypted {
+			return fmt.Sprintf("[文档: %s (已加密, %s)]", filename, sizeStr)
+		}
+		return fmt.Sprintf("[文档: %s (%s)]", filename, sizeStr)
+	case protocol.AttachmentMIMEXLSX:
+		return fmt.Sprintf("[表格: %s (%s)]", filename, sizeStr)
+	case protocol.AttachmentMIMEPPTX:
+		return fmt.Sprintf("[演示文稿: %s (%s)]", filename, sizeStr)
+	case protocol.AttachmentMIMEDOCX:
+		return fmt.Sprintf("[文档: %s (%s)]", filename, sizeStr)
+	default:
+		return fmt.Sprintf("[文本: %s (%s)]", filename, sizeStr)
+	}
 }
 
 func looksLikePrintableText(sample []byte) bool {
@@ -1239,22 +1150,6 @@ func looksLikePrintableText(sample []byte) bool {
 	return total > 0 && bad*20 <= total
 }
 
-func normalizeExtractedText(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	return strings.TrimSpace(s)
-}
-
-func countNonWhitespaceRunes(s string) int {
-	n := 0
-	for _, r := range s {
-		if !unicode.IsSpace(r) {
-			n++
-		}
-	}
-	return n
-}
-
 func truncateUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
@@ -1264,42 +1159,6 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut]
-}
-
-func truncateRunes(s string, maxRunes int) string {
-	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
-		return s
-	}
-	runes := []rune(s)
-	return string(runes[:maxRunes]) + "..."
-}
-
-func buildDocumentSummaryPlaceholder(filename string, pageCount *int, extracted string, isScanned bool, parseWarning string) string {
-	var metaParts []string
-	if pageCount != nil && *pageCount > 0 {
-		metaParts = append(metaParts, fmt.Sprintf("%d 页", *pageCount))
-	}
-	charCount := countNonWhitespaceRunes(extracted)
-	if charCount > 0 {
-		metaParts = append(metaParts, fmt.Sprintf("约 %d 字", charCount))
-	} else if isScanned {
-		metaParts = append(metaParts, "扫描版 PDF")
-	}
-
-	meta := ""
-	if len(metaParts) > 0 {
-		meta = "（" + strings.Join(metaParts, "/") + "）"
-	}
-
-	excerpt := strings.Join(strings.Fields(extracted), " ")
-	if excerpt != "" {
-		excerpt = truncateRunes(excerpt, summaryExcerptMaxRunes)
-		return fmt.Sprintf("[曾发送文档：%s%s — 摘录：%s]", filename, meta, excerpt)
-	}
-	if parseWarning != "" {
-		return fmt.Sprintf("[曾发送文档：%s%s — %s]", filename, meta, parseWarning)
-	}
-	return fmt.Sprintf("[曾发送文档：%s%s]", filename, meta)
 }
 
 func sanitizeUserParseWarning(w string) string {

@@ -723,6 +723,10 @@ func attachmentFileBadge(filename string) (badge string, accent s.Color) {
 		return "PDF", s.LightDark(s.Hex("#DC2626"), s.Hex("#F87171"))
 	case "docx":
 		return "DOCX", s.LightDark(s.Hex("#2563EB"), s.Hex("#60A5FA"))
+	case "xlsx":
+		return "XLSX", s.LightDark(s.Hex("#059669"), s.Hex("#34D399"))
+	case "pptx":
+		return "PPTX", s.LightDark(s.Hex("#EA580C"), s.Hex("#FB923C"))
 	case "md", "markdown":
 		return "MD", s.LightDark(s.Hex("#7C3AED"), s.Hex("#A78BFA"))
 	case "csv":
