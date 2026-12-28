@@ -573,3 +573,147 @@ func TestRouter_APIFormatRoutingMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIResponses_HTTP200HTMLTriggersFallbackToChatCompletions(t *testing.T) {
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{
+			name:        "text_html_content_type",
+			contentType: "text/html; charset=utf-8",
+			body:        "<html><body>Nginx SPA Fallback</body></html>",
+		},
+		{
+			name:        "sse_content_type_with_doctype_html_body",
+			contentType: "text/event-stream",
+			body:        "<!DOCTYPE html>\n<html><body>Not Found</body></html>\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu             sync.Mutex
+				responsesHits  int
+				completionsHit int
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				switch r.URL.Path {
+				case "/v1/responses":
+					responsesHits++
+					mu.Unlock()
+					w.Header().Set("Content-Type", tc.contentType)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.body))
+				case "/v1/chat/completions":
+					completionsHit++
+					mu.Unlock()
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"html-fallback-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+				default:
+					mu.Unlock()
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			baseURL := srv.URL + "/v1"
+			router := NewRouter(nil, nil, srv.Client())
+			router.SetStateCache(realtime.NewMemoryStateCache())
+			model := store.Model{
+				Provider:        protocol.ProviderOpenAICompat,
+				ProviderModelID: "gpt-5",
+				APIFormat:       string(protocol.ModelAPIFormatAuto),
+				BaseURL:         &baseURL,
+				SupportsCaching: true,
+			}
+
+			ch, err := router.Stream(context.Background(), StreamRequest{
+				Model:    model,
+				Messages: []ChatMessage{{Role: RoleUser, Content: "hi"}},
+			})
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			var out strings.Builder
+			for c := range ch {
+				if c.Err != nil {
+					t.Fatalf("chunk err: %v", c.Err)
+				}
+				out.WriteString(c.Delta)
+			}
+			if out.String() != "html-fallback-ok" {
+				t.Fatalf("got %q, want html-fallback-ok", out.String())
+			}
+			if !router.CompatStore().IsRefused(context.Background(), model, ParamResponsesUnsupported) {
+				t.Fatalf("expected ParamResponsesUnsupported cached after HTTP 200 HTML")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if responsesHits != 1 || completionsHit != 1 {
+				t.Fatalf("expected responsesHits=1 completionsHit=1, got %d / %d", responsesHits, completionsHit)
+			}
+		})
+	}
+}
+
+func TestOpenAIResponses_FunctionCallArgsDeltaNilOutputIndexNoCollision(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		sse := strings.Join([]string{
+			`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"tool_a","arguments":""}}`,
+			``,
+			`data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"a\":1}"}`,
+			``,
+			// Second tool arrives via delta WITHOUT output_index and with distinct item_id -> must NOT overwrite toolsByIndex[0]!
+			`data: {"type":"response.function_call_arguments.delta","item_id":"fc_2","delta":"{\"b\":2}"}`,
+			``,
+			`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"tool_a","arguments":"{\"a\":1}"}}`,
+			``,
+			`data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"tool_b","arguments":"{\"b\":2}"}}`,
+			``,
+			`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`,
+			``,
+		}, "\n")
+		_, _ = w.Write([]byte(sse))
+	}))
+	defer srv.Close()
+
+	baseURL := srv.URL
+	p := NewOpenAIResponsesProvider(srv.Client())
+	ch, err := p.Stream(context.Background(), StreamRequest{
+		Model: store.Model{
+			Provider:        protocol.ProviderOpenAICompat,
+			ProviderModelID: "gpt-5",
+			BaseURL:         &baseURL,
+			SupportsTools:   true,
+		},
+		Messages: []ChatMessage{{Role: RoleUser, Content: "run two tools"}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var calls []ToolCall
+	for c := range ch {
+		if c.Err != nil {
+			t.Fatalf("chunk err: %v", c.Err)
+		}
+		if c.ToolCall != nil {
+			calls = append(calls, *c.ToolCall)
+		}
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 distinct tool calls, got %d: %+v", len(calls), calls)
+	}
+	if calls[0].ID != "call_1" || calls[0].Name != "tool_a" || string(calls[0].Arguments) != `{"a":1}` {
+		t.Fatalf("tool 0 corrupted: %+v", calls[0])
+	}
+	if calls[1].ID != "call_2" || calls[1].Name != "tool_b" || string(calls[1].Arguments) != `{"b":2}` {
+		t.Fatalf("tool 1 corrupted: %+v", calls[1])
+	}
+}

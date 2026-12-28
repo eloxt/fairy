@@ -413,6 +413,7 @@ func parseGeminiSSE(ctx context.Context, r io.Reader, sentParams map[CompatParam
 				PromptTokenCount        int64 `json:"promptTokenCount"`
 				CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
 				CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+				ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
 			} `json:"usageMetadata"`
 		}
 		if err := json.Unmarshal([]byte(data), &resp); err != nil {
@@ -438,6 +439,7 @@ func parseGeminiSSE(ctx context.Context, r io.Reader, sentParams map[CompatParam
 				resp.UsageMetadata.PromptTokenCount,
 				resp.UsageMetadata.CachedContentTokenCount,
 				resp.UsageMetadata.CandidatesTokenCount,
+				resp.UsageMetadata.ThoughtsTokenCount,
 			)
 		}
 		for _, cand := range resp.Candidates {

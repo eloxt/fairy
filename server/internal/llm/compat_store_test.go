@@ -569,3 +569,32 @@ func TestAnthropicAndGemini_ToolChoiceNoneAndAutoDowngrade(t *testing.T) {
 		}
 	})
 }
+
+func TestProviderCompatStore_IsolatesByProviderForSameBaseURLAndModelID(t *testing.T) {
+	ctx := context.Background()
+	cs := NewProviderCompatStore(realtime.NewMemoryStateCache())
+	baseURL := "https://proxy.example.com/v1"
+
+	anthModel := store.Model{
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4",
+		BaseURL:         &baseURL,
+	}
+	oaiModel := store.Model{
+		Provider:        protocol.ProviderOpenAICompat,
+		ProviderModelID: "claude-sonnet-4",
+		BaseURL:         &baseURL,
+	}
+
+	if compatStoreKey(anthModel) == compatStoreKey(oaiModel) {
+		t.Fatalf("expected distinct compatStoreKey for different providers sharing baseURL+modelID")
+	}
+
+	cs.MarkRefused(ctx, anthModel, ParamCacheControl)
+	if !cs.IsRefused(ctx, anthModel, ParamCacheControl) {
+		t.Fatalf("expected ParamCacheControl refused for Anthropic model")
+	}
+	if cs.IsRefused(ctx, oaiModel, ParamCacheControl) {
+		t.Fatalf("expected ParamCacheControl NOT leaked to OpenAICompat model sharing same baseURL+modelID")
+	}
+}

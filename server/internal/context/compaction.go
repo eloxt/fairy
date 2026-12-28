@@ -272,11 +272,13 @@ func BuildDeterministicCheckpointSummary(prevSummary string, dropped []Compactio
 	return truncateToTokens(strings.TrimSpace(sb.String()), maxTokens)
 }
 
-func (a *Assembler) resolveCompactionCeiling(ctx stdctx.Context) int {
-	if a.store == nil {
+// ResolveCompactionCeiling reads the configured compaction_ceiling setting (min 16,000),
+// falling back to DefaultCompactionCeiling (128,000) when unset or invalid.
+func ResolveCompactionCeiling(ctx stdctx.Context, st store.Store) int {
+	if st == nil {
 		return DefaultCompactionCeiling
 	}
-	rec, ok, err := a.store.GetSetting(ctx, CompactionCeilingSettingKey)
+	rec, ok, err := st.GetSetting(ctx, CompactionCeilingSettingKey)
 	if err != nil || !ok || len(rec.ValueJSON) == 0 {
 		return DefaultCompactionCeiling
 	}
@@ -285,6 +287,10 @@ func (a *Assembler) resolveCompactionCeiling(ctx stdctx.Context) int {
 		return val
 	}
 	return DefaultCompactionCeiling
+}
+
+func (a *Assembler) resolveCompactionCeiling(ctx stdctx.Context) int {
+	return ResolveCompactionCeiling(ctx, a.store)
 }
 
 func (a *Assembler) resolveCompactionModel(ctx stdctx.Context, activeModel store.Model) store.Model {

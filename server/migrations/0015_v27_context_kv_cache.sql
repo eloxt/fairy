@@ -105,4 +105,4 @@ SET supports_caching = true,
     updated_at = now()
 WHERE supports_caching = false
   AND provider IN ('anthropic', 'openai_compat', 'gemini')
-  AND regexp_replace(lower(btrim(provider_model_id)), '^.*/', '') ~ '^(claude-(3[-.]5|3[-.]7|4|sonnet-4|opus-4|haiku-4)|gemini-(2\.0|2\.5|3)|gpt-(4o|4\.1|5)|o3|o4|deepseek-)';
+  AND regexp_replace(lower(btrim(provider_model_id)), '^.*/', '') ~ '^(claude-(3[-.]5|3[-.]7|4|sonnet-4|opus-4|haiku-4)|gemini-(2\.0|2\.5|3)|gpt-(4o|4\.1|5)|o3($|[-.])|o4($|[-.])|deepseek-)';

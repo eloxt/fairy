@@ -207,14 +207,16 @@ func FoldOldToolOutputsWithOptions(
 		return replacement, saved, true
 	}
 
-	// Phase 1: Deterministic replay of persisted PM-719 ClearMarks (tool_call_id cutoff)
-	// and legacy persisted watermark (seq <= currentWatermark), ensuring resumed/subsequent
-	// turns keep byte-identical folded prefixes even below soft threshold.
+	// Phase 1: Deterministic replay of persisted PM-719 ClearMarks (tool_call_id cutoff).
+	// Legacy seq <= currentWatermark replay is ONLY active for pre-V2.7 segments with zero ClearMarks;
+	// once ClearMarks exist, legacy watermark replay is disabled so post-compaction replayed tool outputs
+	// can never collide with an older segment watermark.
 	clearCutoffIdx := ResolveActiveToolClearCutoff(opts.ClearMarks, res.Messages)
-	if clearCutoffIdx >= 0 || (currentWatermark > 0 && len(messageSeqs) > 0) {
+	useLegacyWM := len(opts.ClearMarks) == 0 && currentWatermark > 0 && len(messageSeqs) > 0
+	if clearCutoffIdx >= 0 || useLegacyWM {
 		for i, m := range res.Messages {
 			inClearMark := clearCutoffIdx >= 0 && i <= clearCutoffIdx
-			inLegacyWM := currentWatermark > 0 && i < len(messageSeqs) && messageSeqs[i] > 0 && messageSeqs[i] <= currentWatermark
+			inLegacyWM := useLegacyWM && i < len(messageSeqs) && messageSeqs[i] > 0 && messageSeqs[i] <= currentWatermark
 			if !inClearMark && !inLegacyWM {
 				continue
 			}

@@ -68,8 +68,22 @@ func (m *MemoryStore) SaveMessageTurnContextOnce(_ context.Context, tc MessageTu
 	if msgID == "" || userID == "" || botID == "" {
 		return MessageTurnContext{}, false, ErrNotFound
 	}
+	msg, ok := m.state.messages[msgID]
+	if !ok || msg.UserID != userID || msg.BotID != botID {
+		return MessageTurnContext{}, false, ErrNotFound
+	}
+	if tc.SegmentID != nil && strings.TrimSpace(*tc.SegmentID) != "" {
+		segID := strings.TrimSpace(*tc.SegmentID)
+		seg, segOK := m.state.topicSegments[segID]
+		if !segOK || seg.UserID != userID || seg.BotID != botID {
+			return MessageTurnContext{}, false, ErrNotFound
+		}
+		tc.SegmentID = &segID
+	} else {
+		tc.SegmentID = nil
+	}
 	if existing, ok := m.state.messageTurnContexts[msgID]; ok {
-		if existing.UserID != userID {
+		if existing.UserID != userID || existing.BotID != botID {
 			return MessageTurnContext{}, false, ErrNotFound
 		}
 		return cloneMessageTurnContext(existing), false, nil
@@ -77,9 +91,6 @@ func (m *MemoryStore) SaveMessageTurnContextOnce(_ context.Context, tc MessageTu
 	tc.MessageID = msgID
 	tc.UserID = userID
 	tc.BotID = botID
-	if tc.SegmentID != nil && strings.TrimSpace(*tc.SegmentID) == "" {
-		tc.SegmentID = nil
-	}
 	if tc.CreatedAt.IsZero() {
 		tc.CreatedAt = time.Now().UTC()
 	} else {

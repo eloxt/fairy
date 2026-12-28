@@ -39,9 +39,12 @@ func TestPostgresV27_SQLInvariants(t *testing.T) {
 
 	saveTC := extractFunc(srcV27, "func (s *PostgresStore) SaveMessageTurnContextOnce(")
 	for _, needle := range []string{
+		"s.InTx(",
+		"FROM messages",
+		"FROM topic_segments",
 		"INSERT INTO message_turn_contexts",
 		"ON CONFLICT (message_id) DO NOTHING",
-		"WHERE message_id = $1::uuid AND user_id = $2::uuid",
+		"WHERE message_id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid",
 	} {
 		if !strings.Contains(saveTC, needle) {
 			t.Fatalf("SaveMessageTurnContextOnce missing %q:\n%s", needle, saveTC)
@@ -162,10 +165,66 @@ func TestMemoryStore_V27TurnContextsImmutabilityAndIsolation(t *testing.T) {
 	u1 := uuid.NewString()
 	u2 := uuid.NewString()
 	b1 := uuid.NewString()
-	segID := uuid.NewString()
-	m1 := uuid.NewString()
-	m2 := uuid.NewString()
+	b2 := uuid.NewString()
 
+	segU1, err := st.CreateTopicSegment(ctx, TopicSegment{
+		BotID: b1, UserID: u1, StartSeq: 1, EndSeq: 10, Status: TopicSegmentOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment u1: %v", err)
+	}
+	segU2, err := st.CreateTopicSegment(ctx, TopicSegment{
+		BotID: b1, UserID: u2, StartSeq: 1, EndSeq: 10, Status: TopicSegmentOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment u2: %v", err)
+	}
+	segID := segU1.ID
+
+	msg1, err := st.CreateMessage(ctx, Message{
+		ID: uuid.NewString(), UserID: u1, BotID: b1, Role: protocol.MessageRoleUser, Content: "u1 msg1", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage m1: %v", err)
+	}
+	msg2, err := st.CreateMessage(ctx, Message{
+		ID: uuid.NewString(), UserID: u2, BotID: b1, Role: protocol.MessageRoleUser, Content: "u2 msg2", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage m2: %v", err)
+	}
+	msg3, err := st.CreateMessage(ctx, Message{
+		ID: uuid.NewString(), UserID: u1, BotID: b1, Role: protocol.MessageRoleUser, Content: "u1 msg3", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage m3: %v", err)
+	}
+	m1 := msg1.ID
+	m2 := msg2.ID
+
+	// P1-3: Cross-tenant preemption BEFORE u1 persists m1 MUST be rejected with ErrNotFound!
+	if _, _, err := st.SaveMessageTurnContextOnce(ctx, MessageTurnContext{
+		MessageID:    m1,
+		UserID:       u2,
+		BotID:        b1,
+		DynamicBlock: "poisoned-by-u2",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound when u2 attempts to preempt u1's unpersisted m1, got %v", err)
+	}
+	// Wrong bot_id or foreign segment_id MUST also be rejected with ErrNotFound.
+	if _, _, err := st.SaveMessageTurnContextOnce(ctx, MessageTurnContext{
+		MessageID: m1, UserID: u1, BotID: b2,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for wrong bot_id, got %v", err)
+	}
+	foreignSegID := segU2.ID
+	if _, _, err := st.SaveMessageTurnContextOnce(ctx, MessageTurnContext{
+		MessageID: m1, UserID: u1, BotID: b1, SegmentID: &foreignSegID,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for foreign segment_id, got %v", err)
+	}
+
+	// Owner u1 now writes m1 cleanly (was NOT preempted by u2).
 	saved, created, err := st.SaveMessageTurnContextOnce(ctx, MessageTurnContext{
 		MessageID:       m1,
 		UserID:          u1,
@@ -232,18 +291,17 @@ func TestMemoryStore_V27TurnContextsImmutabilityAndIsolation(t *testing.T) {
 
 	// Transaction rollback preserves state cleanly.
 	_ = st.InTx(ctx, func(ctx context.Context, tx Store) error {
-		m3 := uuid.NewString()
 		_, _, err := tx.SaveMessageTurnContextOnce(ctx, MessageTurnContext{
-			MessageID: m3, UserID: u1, BotID: b1, DynamicBlock: "rolled-back",
+			MessageID: msg3.ID, UserID: u1, BotID: b1, DynamicBlock: "rolled-back",
 		})
 		if err != nil {
 			t.Fatalf("tx save: %v", err)
 		}
 		return errors.New("force rollback")
 	})
-	gotAfterTx, _ := st.ListMessageTurnContextsByIDs(ctx, u1, []string{m1})
+	gotAfterTx, _ := st.ListMessageTurnContextsByIDs(ctx, u1, []string{m1, msg3.ID})
 	if len(gotAfterTx) != 1 {
-		t.Fatalf("expected u1 m1 intact after rolled-back tx, got %d", len(gotAfterTx))
+		t.Fatalf("expected only u1 m1 intact after rolled-back tx, got %d", len(gotAfterTx))
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -272,7 +273,14 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 			if asmOut.SegmentID != "" {
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
-				_, _ = s.store.UpdateTopicSegmentToolState(tCtx, in.UserID, asmOut.SegmentID, loaded, nil)
+				if _, uErr := s.store.UpdateTopicSegmentToolState(tCtx, in.UserID, asmOut.SegmentID, loaded, nil); uErr != nil {
+					slog.Warn("persist_topic_segment_loaded_tools_failed",
+						"user_id", in.UserID,
+						"bot_id", in.Bot.ID,
+						"segment_id", asmOut.SegmentID,
+						"err", uErr.Error(),
+					)
+				}
 			}
 		},
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
@@ -280,7 +288,15 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				wt := clearedThrough
-				_, _ = s.store.UpdateTopicSegmentToolState(tCtx, in.UserID, asmOut.SegmentID, nil, &wt)
+				if _, uErr := s.store.UpdateTopicSegmentToolState(tCtx, in.UserID, asmOut.SegmentID, nil, &wt); uErr != nil {
+					slog.Warn("persist_topic_segment_watermark_failed",
+						"user_id", in.UserID,
+						"bot_id", in.Bot.ID,
+						"segment_id", asmOut.SegmentID,
+						"cleared_through", clearedThrough,
+						"err", uErr.Error(),
+					)
+				}
 			}
 		},
 		OnToolClearMark: s.makeToolClearMarkRecorder(in.UserID, asmOut.SegmentID),

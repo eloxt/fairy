@@ -167,14 +167,15 @@ func NormalizeOpenAIResponsesUsage(raw OpenAIResponsesRawUsage) TokenUsage {
 }
 
 // NormalizeGeminiUsage normalizes Gemini usageMetadata where promptTokenCount includes
-// cachedContentTokenCount.
-func NormalizeGeminiUsage(promptTokenCount, cachedContentTokenCount, candidatesTokenCount int64) TokenUsage {
+// cachedContentTokenCount and reasoning models report billed thinking tokens separately in
+// thoughtsTokenCount (not included in candidatesTokenCount).
+func NormalizeGeminiUsage(promptTokenCount, cachedContentTokenCount, candidatesTokenCount, thoughtsTokenCount int64) TokenUsage {
 	cacheRead := clampNonNeg(cachedContentTokenCount)
 	nonCached := clampNonNeg(clampNonNeg(promptTokenCount) - cacheRead)
 	return TokenUsage{
 		InputTokens:      nonCached,
 		CacheWriteTokens: 0,
 		CacheReadTokens:  cacheRead,
-		OutputTokens:     clampNonNeg(candidatesTokenCount),
+		OutputTokens:     clampNonNeg(candidatesTokenCount) + clampNonNeg(thoughtsTokenCount),
 	}
 }

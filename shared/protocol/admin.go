@@ -47,9 +47,10 @@ func BoolPtr(b bool) *bool {
 
 // InferDefaultSupportsCaching returns true for known prompt-cache-capable chat model families
 // (Claude 3.5+/4, Gemini 2.0/2.5/3, GPT-4o/4.1/5, o3/o4, DeepSeek), stripping common gateway prefixes
-// and optional colon tags (e.g. ":free", ":thinking").
+// and optional colon tags (e.g. ":free", ":thinking"). An empty provider acts as a wildcard across
+// all supported chat model families; non-chat providers (e.g. embedding) always return false.
 func InferDefaultSupportsCaching(provider ModelProvider, providerModelID string) bool {
-	if !provider.IsChatProvider() {
+	if provider != "" && !provider.IsChatProvider() {
 		return false
 	}
 	id := strings.ToLower(strings.TrimSpace(providerModelID))
@@ -77,23 +78,28 @@ func InferDefaultSupportsCaching(provider ModelProvider, providerModelID string)
 			}
 		}
 	}
-	if isClaude {
-		return provider == ProviderAnthropic || provider == ProviderOpenAICompat
-	}
-	if strings.HasPrefix(id, "gemini-2.0") ||
+	isGemini := strings.HasPrefix(id, "gemini-2.0") ||
 		strings.HasPrefix(id, "gemini-2.5") ||
-		strings.HasPrefix(id, "gemini-3") {
-		return provider == ProviderGemini || provider == ProviderOpenAICompat
-	}
-	if strings.HasPrefix(id, "gpt-4o") ||
+		strings.HasPrefix(id, "gemini-3")
+	isOpenAIOrDeepSeek := strings.HasPrefix(id, "gpt-4o") ||
 		strings.HasPrefix(id, "gpt-4.1") ||
 		strings.HasPrefix(id, "gpt-5") ||
 		strings.HasPrefix(id, "deepseek-") ||
-		id == "o3" || strings.HasPrefix(id, "o3-") ||
-		id == "o4" || strings.HasPrefix(id, "o4-") {
-		return provider == ProviderOpenAICompat
+		id == "o3" || strings.HasPrefix(id, "o3-") || strings.HasPrefix(id, "o3.") ||
+		id == "o4" || strings.HasPrefix(id, "o4-") || strings.HasPrefix(id, "o4.")
+
+	switch provider {
+	case ProviderAnthropic:
+		return isClaude
+	case ProviderGemini:
+		return isGemini
+	case ProviderOpenAICompat:
+		return isOpenAIOrDeepSeek || isClaude || isGemini
+	case "":
+		return isClaude || isGemini || isOpenAIOrDeepSeek
+	default:
+		return false
 	}
-	return false
 }
 
 func (p ModelProvider) IsValid() bool {

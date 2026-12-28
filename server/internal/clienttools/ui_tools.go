@@ -60,13 +60,10 @@ func serverInteractiveUIAllowed(execCtx agent.ExecutionContext) bool {
 }
 
 func richClientUIAllowed(execCtx agent.ExecutionContext) bool {
-	if execCtx.IsScheduled || execCtx.Unattended || !execCtx.AllowClientTools {
-		return false
-	}
-	if execCtx.ClientCapabilities != nil {
-		return execCtx.ClientCapabilities.UIRich
-	}
-	return true
+	// V2.7: Expose rich UI tools strictly by persisted bot.AllowClientTools (and interactive mode),
+	// never by transient live ClientCapabilities.UIRich, so tools[] stays byte-identical across
+	// partial-capability / offline / reconnect transitions.
+	return !execCtx.IsScheduled && !execCtx.Unattended && execCtx.AllowClientTools
 }
 
 func (p *UIToolProvider) Definitions(ctx context.Context, execCtx agent.ExecutionContext) []llm.ToolDefinition {
@@ -295,11 +292,23 @@ func (p *UIToolProvider) Execute(_ context.Context, execCtx agent.ExecutionConte
 				IsError: true,
 			}, nil
 		}
+		if execCtx.ClientOnline && execCtx.ClientCapabilities != nil && !execCtx.ClientCapabilities.UIRich {
+			return agent.ToolExecutionResult{
+				Content: "当前桌面端未开启富交互组件权限（ui_rich），无法渲染图表，请改用纯文本或 Markdown 表格呈现。",
+				IsError: true,
+			}, nil
+		}
 		return executeUIChart(call.Arguments)
 	case "ui_widget":
 		if !richClientUIAllowed(execCtx) {
 			return agent.ToolExecutionResult{
 				Content: "本助手未启用富交互卡片组件，无法使用该工具。",
+				IsError: true,
+			}, nil
+		}
+		if execCtx.ClientOnline && execCtx.ClientCapabilities != nil && !execCtx.ClientCapabilities.UIRich {
+			return agent.ToolExecutionResult{
+				Content: "当前桌面端未开启富交互组件权限（ui_rich），无法渲染富卡片，请改用纯文本或 Markdown 呈现。",
 				IsError: true,
 			}, nil
 		}

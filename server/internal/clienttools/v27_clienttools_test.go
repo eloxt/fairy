@@ -163,3 +163,116 @@ func TestV27_LocalClientTools_StableSchemasOfflineAndCleanOfflineError(t *testin
 		t.Fatalf("expected clean ClientOfflineToolError, got res=%+v err=%v", res, err)
 	}
 }
+
+func TestV27_R1_P1_4_ToolsPrefixByteIdenticalAcrossPartialCapsZeroDirsOfflineReconnect(t *testing.T) {
+	localProv := NewClientToolProvider(nil, nil)
+	uiProv := NewUIToolProvider()
+
+	fullCaps := &protocol.ClientCapabilitiesDTO{
+		Platform:             "macos",
+		ScreenCapture:        true,
+		ClipboardRead:        true,
+		ClipboardWrite:       true,
+		OpenResource:         true,
+		FileRead:             true,
+		FileWrite:            true,
+		ShellExec:            true,
+		UIRich:               true,
+		AuthorizedDirCount:   2,
+		AuthorizedDirAliases: []string{"Docs", "Code"},
+	}
+	partialZeroDirCaps := &protocol.ClientCapabilitiesDTO{
+		Platform:           "macos",
+		ScreenCapture:      false,
+		ClipboardRead:      true,
+		ClipboardWrite:     false,
+		OpenResource:       false,
+		FileRead:           true,
+		FileWrite:          false,
+		ShellExec:          false,
+		UIRich:             false,
+		AuthorizedDirCount: 0,
+	}
+
+	states := []struct {
+		name string
+		ctx  agent.ExecutionContext
+	}{
+		{
+			name: "online_full",
+			ctx: agent.ExecutionContext{
+				UserID: "u1", BotID: "b1", AllowClientTools: true, ClientOnline: true,
+				ClientInstanceID: "inst-1", ClientCapabilities: fullCaps,
+				Model: store.Model{SupportsTools: true, SupportsVision: true},
+			},
+		},
+		{
+			name: "online_partial_zero_dirs",
+			ctx: agent.ExecutionContext{
+				UserID: "u1", BotID: "b1", AllowClientTools: true, ClientOnline: true,
+				ClientInstanceID: "inst-1", ClientCapabilities: partialZeroDirCaps,
+				Model: store.Model{SupportsTools: true, SupportsVision: true},
+			},
+		},
+		{
+			name: "offline_nil_caps",
+			ctx: agent.ExecutionContext{
+				UserID: "u1", BotID: "b1", AllowClientTools: true, ClientOnline: false,
+				ClientInstanceID: "", ClientCapabilities: nil,
+				Model: store.Model{SupportsTools: true, SupportsVision: true},
+			},
+		},
+		{
+			name: "reconnected_full",
+			ctx: agent.ExecutionContext{
+				UserID: "u1", BotID: "b1", AllowClientTools: true, ClientOnline: true,
+				ClientInstanceID: "inst-2", ClientCapabilities: fullCaps,
+				Model: store.Model{SupportsTools: true, SupportsVision: true},
+			},
+		},
+	}
+
+	serializeTools := func(ec agent.ExecutionContext) string {
+		var defs []llm.ToolDefinition
+		for _, d := range localProv.Descriptors(context.Background(), ec) {
+			defs = append(defs, d.Definition)
+		}
+		for _, d := range uiProv.Descriptors(context.Background(), ec) {
+			defs = append(defs, d.Definition)
+		}
+		raw, err := json.Marshal(defs)
+		if err != nil {
+			t.Fatalf("marshal defs: %v", err)
+		}
+		return string(raw)
+	}
+
+	baseline := serializeTools(states[0].ctx)
+	for _, st := range states[1:] {
+		got := serializeTools(st.ctx)
+		if got != baseline {
+			t.Fatalf("tools[] prefix diverged in state %q (KV cache invalidated!)", st.name)
+		}
+	}
+
+	// Runtime gating under online_partial_zero_dirs: clear Chinese errors & no approval card.
+	partialCtx := states[1].ctx
+	fileRes, err := localProv.Execute(context.Background(), partialCtx, llm.ToolCall{
+		ID: "tc-file", Name: "file_read", Arguments: json.RawMessage(`{"path":"Docs/a.txt"}`),
+	})
+	if err != nil || !fileRes.IsError || !strings.Contains(fileRes.Content, "授权") {
+		t.Fatalf("expected clear Chinese authorized-dir error for file_read, got res=%+v err=%v", fileRes, err)
+	}
+	shellRes, err := localProv.Execute(context.Background(), partialCtx, llm.ToolCall{
+		ID: "tc-shell", Name: "shell_exec", Arguments: json.RawMessage(`{"command":"pwd"}`),
+	})
+	if err != nil || !shellRes.IsError || !strings.Contains(shellRes.Content, "已关闭") {
+		t.Fatalf("expected clear Chinese disabled error for shell_exec, got res=%+v err=%v", shellRes, err)
+	}
+	chartRes, err := uiProv.Execute(context.Background(), partialCtx, llm.ToolCall{
+		ID: "tc-chart", Name: "ui_chart", Arguments: json.RawMessage(`{"chart_type":"bar","title":"T","series":[{"name":"s","data":[1]}],"labels":["a"]}`),
+	})
+	if err != nil || !chartRes.IsError || !strings.Contains(chartRes.Content, "图表") {
+		t.Fatalf("expected clear Chinese UIRich disabled error for ui_chart, got res=%+v err=%v", chartRes, err)
+	}
+}

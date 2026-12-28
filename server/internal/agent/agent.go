@@ -138,6 +138,8 @@ type PendingApproval struct {
 	ToolSteps                 []store.MessageToolStep         `json:"tool_steps,omitempty"`
 	MessageSeqs               []int64                         `json:"message_seqs,omitempty"`
 	NextToolSeq               int64                           `json:"next_tool_seq,omitempty"`
+	FreezeToolExpansion       bool                            `json:"freeze_tool_expansion,omitempty"`
+	CompactionState           string                          `json:"compaction_state,omitempty"`
 }
 
 // PendingQuestion captures the stateless pause/resume snapshot when TurnExecutor
@@ -159,6 +161,8 @@ type PendingQuestion struct {
 	ToolSteps                 []store.MessageToolStep        `json:"tool_steps,omitempty"`
 	MessageSeqs               []int64                        `json:"message_seqs,omitempty"`
 	NextToolSeq               int64                          `json:"next_tool_seq,omitempty"`
+	FreezeToolExpansion       bool                           `json:"freeze_tool_expansion,omitempty"`
+	CompactionState           string                         `json:"compaction_state,omitempty"`
 }
 
 type ToolRegistry struct {
@@ -525,16 +529,20 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		nextToolSeq int64
 		messageSeqs []int64
 	)
-	if len(req.MessageSeqs) == len(messages) && req.NextToolSeq > 0 {
+	if len(req.MessageSeqs) == len(messages) {
 		messageSeqs = append([]int64(nil), req.MessageSeqs...)
 		nextToolSeq = req.NextToolSeq
+		for _, s := range messageSeqs {
+			if s > nextToolSeq {
+				nextToolSeq = s
+			}
+		}
 		if nextToolSeq < currentWatermark {
 			nextToolSeq = currentWatermark
 		}
 	} else {
-		// Fresh turn: number existing RoleTool messages starting from 1 so historical
-		// seq <= currentWatermark matches Phase 1 deterministic replay in watermark.go,
-		// then ensure new tool calls continue from max(nextToolSeq, currentWatermark)+1.
+		// Legacy caller without explicit MessageSeqs: number existing RoleTool messages
+		// starting from 1 for pre-V2.7 watermark replay, then continue above currentWatermark.
 		messageSeqs = make([]int64, len(messages))
 		for i, m := range messages {
 			if m.Role == llm.RoleTool && m.ToolResult != nil {
@@ -867,6 +875,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						ToolSteps:                 append([]store.MessageToolStep(nil), toolSteps...),
 						MessageSeqs:               append([]int64(nil), messageSeqs...),
 						NextToolSeq:               nextToolSeq,
+						FreezeToolExpansion:       execCtx.FreezeToolExpansion,
+						CompactionState:           req.CompactionState,
 					}, nil, false
 				}
 			}
@@ -975,6 +985,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					ToolSteps:                 append([]store.MessageToolStep(nil), toolSteps...),
 					MessageSeqs:               append([]int64(nil), messageSeqs...),
 					NextToolSeq:               nextToolSeq,
+					FreezeToolExpansion:       execCtx.FreezeToolExpansion,
+					CompactionState:           req.CompactionState,
 				}, false
 			}
 

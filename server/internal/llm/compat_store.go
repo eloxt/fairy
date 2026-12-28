@@ -157,9 +157,10 @@ func NormalizeCompatBaseURL(provider protocol.ModelProvider, baseURL *string) st
 }
 
 func compatStoreKey(model store.Model) string {
+	normProvider := strings.ToLower(strings.TrimSpace(string(model.Provider)))
 	normBase := NormalizeCompatBaseURL(model.Provider, model.BaseURL)
 	normModel := strings.ToLower(strings.TrimSpace(model.ProviderModelID))
-	sum := sha256.Sum256([]byte(normBase + "\x00" + normModel))
+	sum := sha256.Sum256([]byte(normProvider + "\x00" + normBase + "\x00" + normModel))
 	return providerCompatKeyPrefix + hex.EncodeToString(sum[:16])
 }
 

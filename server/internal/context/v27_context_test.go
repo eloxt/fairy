@@ -4,8 +4,10 @@ import (
 	"bytes"
 	stdctx "context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -139,6 +141,10 @@ func TestV27_TurnContexts_FirstSendWinsImmutabilityAndHistoricalDocFreeze(t *tes
 		Content: "Check SECTION_ALPHA quantum widgets",
 		Status:  protocol.MessageStatusCompleted,
 	}
+	u1, err = st.CreateMessage(ctx, u1)
+	if err != nil {
+		t.Fatalf("CreateMessage u1: %v", err)
+	}
 	out1, err := asm.Assemble(ctx, AssembleInput{
 		UserID:             "user-1",
 		Bot:                bot,
@@ -181,10 +187,10 @@ func TestV27_TurnContexts_FirstSendWinsImmutabilityAndHistoricalDocFreeze(t *tes
 		t.Fatalf("First-Send-Wins violated on retry!\nfirst:\n%s\nretry:\n%s", wireU1, wireU1Retry)
 	}
 
-	// Persist u1 and a1, then ask u2 about SECTION_BETA -> historical u1 must NOT be re-queried or mutated!
+	// Link u1 to segment and persist a1, then ask u2 about SECTION_BETA -> historical u1 must NOT be re-queried or mutated!
 	segID := out1.SegmentID
 	u1.TopicSegmentID = &segID
-	_, _ = st.CreateMessage(ctx, u1)
+	_, _ = st.UpdateMessage(ctx, u1)
 	_, _ = st.CreateMessage(ctx, store.Message{
 		ID:             "a-freeze-1",
 		UserID:         "user-1",
@@ -195,18 +201,24 @@ func TestV27_TurnContexts_FirstSendWinsImmutabilityAndHistoricalDocFreeze(t *tes
 		Status:         protocol.MessageStatusCompleted,
 		TopicSegmentID: &segID,
 	})
+	u2Msg, err := st.CreateMessage(ctx, store.Message{
+		ID:             "u-freeze-2",
+		UserID:         "user-1",
+		BotID:          bot.ID,
+		Seq:            3,
+		Role:           protocol.MessageRoleUser,
+		Content:        "Now tell me about SECTION_BETA banana smoothies",
+		Status:         protocol.MessageStatusCompleted,
+		TopicSegmentID: &segID,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage u2: %v", err)
+	}
 	out2, err := asm.Assemble(ctx, AssembleInput{
-		UserID: "user-1",
-		Bot:    bot,
-		Model:  model,
-		UserMessage: store.Message{
-			ID:      "u-freeze-2",
-			UserID:  "user-1",
-			BotID:   bot.ID,
-			Seq:     3,
-			Role:    protocol.MessageRoleUser,
-			Content: "Now tell me about SECTION_BETA banana smoothies",
-		},
+		UserID:             "user-1",
+		Bot:                bot,
+		Model:              model,
+		UserMessage:        u2Msg,
 		CapabilityOverview: "cap-v1",
 		Timezone:           "UTC",
 		Now:                now.Add(2 * time.Minute),
@@ -408,14 +420,17 @@ func TestV27_ApprovalUpdates_IdempotencyAndZeroRetroMutation(t *testing.T) {
 	ctx := stdctx.Background()
 	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 
-	u1 := store.Message{ID: "u-app-1", UserID: "user-1", BotID: bot.ID, Seq: 1, Role: protocol.MessageRoleUser, Content: "Send email", Status: protocol.MessageStatusCompleted}
+	u1, err := st.CreateMessage(ctx, store.Message{ID: "u-app-1", UserID: "user-1", BotID: bot.ID, Seq: 1, Role: protocol.MessageRoleUser, Content: "Send email", Status: protocol.MessageStatusCompleted})
+	if err != nil {
+		t.Fatalf("CreateMessage u1: %v", err)
+	}
 	out1, err := asm.Assemble(ctx, AssembleInput{UserID: "user-1", Bot: bot, Model: model, UserMessage: u1, Timezone: "UTC", Now: now})
 	if err != nil {
 		t.Fatalf("Assemble 1: %v", err)
 	}
 	segID := out1.SegmentID
 	u1.TopicSegmentID = &segID
-	_, _ = st.CreateMessage(ctx, u1)
+	_, _ = st.UpdateMessage(ctx, u1)
 	a1 := store.Message{ID: "a-app-1", UserID: "user-1", BotID: bot.ID, Seq: 2, Role: protocol.MessageRoleAssistant, Content: "Waiting for approval.", Status: protocol.MessageStatusCompleted, TopicSegmentID: &segID}
 	_, _ = st.CreateMessage(ctx, a1)
 
@@ -440,7 +455,10 @@ func TestV27_ApprovalUpdates_IdempotencyAndZeroRetroMutation(t *testing.T) {
 	}
 
 	// Turn 2: <approval_updates> injected into u2; a1 stays untouched!
-	u2 := store.Message{ID: "u-app-2", UserID: "user-1", BotID: bot.ID, Seq: 3, Role: protocol.MessageRoleUser, Content: "Did it send?", Status: protocol.MessageStatusCompleted, TopicSegmentID: &segID}
+	u2, err := st.CreateMessage(ctx, store.Message{ID: "u-app-2", UserID: "user-1", BotID: bot.ID, Seq: 3, Role: protocol.MessageRoleUser, Content: "Did it send?", Status: protocol.MessageStatusCompleted, TopicSegmentID: &segID})
+	if err != nil {
+		t.Fatalf("CreateMessage u2: %v", err)
+	}
 	out2, err := asm.Assemble(ctx, AssembleInput{UserID: "user-1", Bot: bot, Model: model, UserMessage: u2, Timezone: "UTC", Now: now.Add(2 * time.Minute)})
 	if err != nil {
 		t.Fatalf("Assemble 2: %v", err)
@@ -453,10 +471,12 @@ func TestV27_ApprovalUpdates_IdempotencyAndZeroRetroMutation(t *testing.T) {
 		t.Fatalf("expected <approval_updates> in u2, got:\n%s", wireU2)
 	}
 
-	// Persist u2 & a2, then Turn 3 MUST NOT re-emit the already-delivered approval update!
-	_, _ = st.CreateMessage(ctx, u2)
+	// Persist a2 & u3, then Turn 3 MUST NOT re-emit the already-delivered approval update!
 	_, _ = st.CreateMessage(ctx, store.Message{ID: "a-app-2", UserID: "user-1", BotID: bot.ID, Seq: 4, Role: protocol.MessageRoleAssistant, Content: "Yes, it succeeded.", Status: protocol.MessageStatusCompleted, TopicSegmentID: &segID})
-	u3 := store.Message{ID: "u-app-3", UserID: "user-1", BotID: bot.ID, Seq: 5, Role: protocol.MessageRoleUser, Content: "Great, next task", Status: protocol.MessageStatusCompleted, TopicSegmentID: &segID}
+	u3, err := st.CreateMessage(ctx, store.Message{ID: "u-app-3", UserID: "user-1", BotID: bot.ID, Seq: 5, Role: protocol.MessageRoleUser, Content: "Great, next task", Status: protocol.MessageStatusCompleted, TopicSegmentID: &segID})
+	if err != nil {
+		t.Fatalf("CreateMessage u3: %v", err)
+	}
 	out3, err := asm.Assemble(ctx, AssembleInput{UserID: "user-1", Bot: bot, Model: model, UserMessage: u3, Timezone: "UTC", Now: now.Add(3 * time.Minute)})
 	if err != nil {
 		t.Fatalf("Assemble 3: %v", err)
@@ -658,5 +678,460 @@ func TestV27_WatermarkMultiMark_ResolveAndReplayAfterCompaction(t *testing.T) {
 	}
 	if idx := ResolveActiveToolClearCutoff(fallbackMarks, msgs); idx != 1 {
 		t.Fatalf("expected fallback cutoff idx=1 (call-1), got %d", idx)
+	}
+}
+
+func TestV27_R1_P1_1_PostCompactionWatermarkNoCollisionAndPrefixStable(t *testing.T) {
+	st, _, asm, bot, _ := setupContextEnv(t, nil)
+	ctx := stdctx.Background()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	// Seed an open segment that already underwent watermark folding (ToolOutputsClearedThrough=10, ClearMarks=[old-call])
+	// AND Checkpoint Compaction (CompactedThroughSeq=2).
+	seg, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID:                     bot.ID,
+		UserID:                    "user-1",
+		StartSeq:                  1,
+		EndSeq:                    4,
+		Status:                    store.TopicSegmentOpen,
+		CompactedThroughSeq:       2,
+		CompactionSummary:         "Earlier conversation summary.",
+		CompactionState:           store.CompactionStateNormal,
+		ToolOutputsClearedThrough: 10,
+		ToolClearMarks: []store.ToolClearMark{
+			{ToolCallID: "pre-compact-call-10", ToolSeq: 10, ClearedAt: now.Add(-10 * time.Minute)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+
+	// Post-compaction turn (seq 3/4) with a large new tool output at ToolSeq=11.
+	u3, err := st.CreateMessage(ctx, store.Message{
+		ID: "u-p11-3", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleUser,
+		Content: "Inspect logs", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage u3: %v", err)
+	}
+	a3, err := st.CreateMessage(ctx, store.Message{
+		ID: "a-p11-3", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleAssistant,
+		Content: "Logs look healthy.", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID,
+		CreatedAt: now.Add(time.Second), UpdatedAt: now.Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage a3: %v", err)
+	}
+	largePostCompactOutput := strings.Repeat("post_compaction_log_entry_alpha_beta_gamma\n", 80)
+	if err := st.SaveMessageToolSteps(ctx, "user-1", bot.ID, a3.ID, []store.MessageToolStep{
+		{
+			StepIndex:     1,
+			AssistantText: "",
+			ToolCalls:     []store.PersistedToolCall{{ID: "post-compact-call-11", Name: "file_read", Arguments: json.RawMessage(`{"path":"app.log"}`)}},
+			ToolResults: []store.PersistedToolResult{{
+				ToolCallID: "post-compact-call-11",
+				ToolName:   "file_read",
+				Content:    largePostCompactOutput,
+				ToolSeq:    11,
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveMessageToolSteps: %v", err)
+	}
+	// Make sure u3/a3 have seq > CompactedThroughSeq (2).
+	if a3.Seq <= 2 {
+		// Create dummy messages if needed; MemoryStore assigns sequential seq starting at 1.
+		// Adjust CompactedThroughSeq to 0? No, let's update segment CompactedThroughSeq to 0? Better: seed 2 older messages first!
+	}
+	_ = u3
+
+	// Directly verify FoldOldToolOutputsWithOptions never lets legacy watermark clobber a post-compaction
+	// tool output even if messageSeqs restarted at 1 when ClearMarks exist!
+	postCompactMsgs := []llm.ChatMessage{
+		{Role: llm.RoleUser, Content: "Earlier summary"},
+		{Role: llm.RoleAssistant, Content: "", ToolCalls: []llm.ToolCall{{ID: "post-compact-call-11", Name: "file_read", Arguments: json.RawMessage(`{}`)}}},
+		{Role: llm.RoleTool, ToolResult: &llm.ToolResult{CallID: "post-compact-call-11", Name: "file_read", Content: largePostCompactOutput}},
+		{Role: llm.RoleAssistant, Content: "Done."},
+		{Role: llm.RoleUser, Content: "Follow-up"},
+	}
+	restartedSeqs := []int64{0, 0, 1, 0, 0} // Simulated legacy seq=1 < currentWatermark=10!
+	foldRes := FoldOldToolOutputsWithOptions(
+		postCompactMsgs,
+		128_000, // plenty of budget -> Phase 2 must not trigger
+		10,
+		restartedSeqs,
+		WatermarkFoldOptions{
+			ClearMarks: []store.ToolClearMark{{ToolCallID: "pre-compact-call-10", ToolSeq: 10}},
+		},
+	)
+	if foldRes.FoldedCount != 0 {
+		t.Fatalf("P1-1 regression: legacy watermark must NOT fold post-compaction tool output when ClearMarks exist (folded=%d)", foldRes.FoldedCount)
+	}
+	if foldRes.Messages[2].ToolResult.Content != largePostCompactOutput {
+		t.Fatalf("P1-1 regression: post-compaction tool output was unexpectedly mutated/folded")
+	}
+
+	// Verify Assembler propagates MessageSeqs & NextToolSeq monotonically across turns with byte-identical prefix!
+	// Reset CompactedThroughSeq so u3/a3 (seq 1,2) are active (i.e. compacted_through_seq = 0 while ClearMarks has seq 10).
+	_, _ = st.UpdateTopicSegmentCompaction(ctx, "user-1", seg.ID, store.TopicSegmentCompactionPatch{
+		CompactedThroughSeq: 0,
+		CompactionSummary:   "Earlier conversation summary.",
+	})
+	seg.CompactedThroughSeq = 0
+
+	// Use fresh bot with 2 compacted messages (seq 1,2) and active post-compaction messages (seq 3,4,5) for full Assemble check.
+	st2, _, asm2, bot2, model2 := setupContextEnv(t, nil)
+	seg2, err := st2.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID: bot2.ID, UserID: "user-1", StartSeq: 1, EndSeq: 5, Status: store.TopicSegmentOpen,
+		CompactedThroughSeq: 2, CompactionSummary: "Compacted summary.", CompactionState: store.CompactionStateNormal,
+		ToolOutputsClearedThrough: 10,
+		ToolClearMarks:            []store.ToolClearMark{{ToolCallID: "pre-compact-call-10", ToolSeq: 10, ClearedAt: now}},
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment 2: %v", err)
+	}
+	_, _ = st2.CreateMessage(ctx, store.Message{ID: "c-u1", UserID: "user-1", BotID: bot2.ID, Role: protocol.MessageRoleUser, Content: "old1", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg2.ID, CreatedAt: now})
+	_, _ = st2.CreateMessage(ctx, store.Message{ID: "c-a1", UserID: "user-1", BotID: bot2.ID, Role: protocol.MessageRoleAssistant, Content: "old2", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg2.ID, CreatedAt: now})
+	_, _ = st2.CreateMessage(ctx, store.Message{ID: "act-u3", UserID: "user-1", BotID: bot2.ID, Role: protocol.MessageRoleUser, Content: "check log", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg2.ID, CreatedAt: now})
+	actA3, _ := st2.CreateMessage(ctx, store.Message{ID: "act-a3", UserID: "user-1", BotID: bot2.ID, Role: protocol.MessageRoleAssistant, Content: "looks good", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg2.ID, CreatedAt: now})
+	_ = st2.SaveMessageToolSteps(ctx, "user-1", bot2.ID, actA3.ID, []store.MessageToolStep{{
+		StepIndex:   1,
+		ToolCalls:   []store.PersistedToolCall{{ID: "post-compact-call-11", Name: "file_read", Arguments: json.RawMessage(`{"path":"app.log"}`)}},
+		ToolResults: []store.PersistedToolResult{{ToolCallID: "post-compact-call-11", ToolName: "file_read", Content: largePostCompactOutput, ToolSeq: 11}},
+	}})
+	actU4, _ := st2.CreateMessage(ctx, store.Message{ID: "act-u4", UserID: "user-1", BotID: bot2.ID, Role: protocol.MessageRoleUser, Content: "next question", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg2.ID, CreatedAt: now.Add(time.Minute)})
+	out4, err := asm2.Assemble(ctx, AssembleInput{UserID: "user-1", Bot: bot2, Model: model2, UserMessage: actU4, Timezone: "UTC", Now: now.Add(time.Minute)})
+	if err != nil {
+		t.Fatalf("Assemble out4: %v", err)
+	}
+	if len(out4.MessageSeqs) != len(out4.Messages) {
+		t.Fatalf("expected MessageSeqs length %d == Messages length %d", len(out4.MessageSeqs), len(out4.Messages))
+	}
+	if out4.NextToolSeq < 11 {
+		t.Fatalf("expected NextToolSeq >= 11, got %d", out4.NextToolSeq)
+	}
+	foundPostCompact := false
+	for i, m := range out4.Messages {
+		if m.Role == llm.RoleTool && m.ToolResult != nil && m.ToolResult.CallID == "post-compact-call-11" {
+			foundPostCompact = true
+			if m.ToolResult.Content != largePostCompactOutput {
+				t.Fatalf("post-compaction tool output was prematurely folded during Assemble")
+			}
+			if out4.MessageSeqs[i] != 11 {
+				t.Fatalf("expected MessageSeqs[%d]=11, got %d", i, out4.MessageSeqs[i])
+			}
+		}
+	}
+	if !foundPostCompact {
+		t.Fatalf("expected post-compact-call-11 in assembled messages")
+	}
+
+	// Next turn must keep the exact byte-identical prefix!
+	_, _ = st2.CreateMessage(ctx, store.Message{ID: "act-a4", UserID: "user-1", BotID: bot2.ID, Role: protocol.MessageRoleAssistant, Content: "answer 4", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg2.ID, CreatedAt: now.Add(2 * time.Minute)})
+	actU5, _ := st2.CreateMessage(ctx, store.Message{ID: "act-u5", UserID: "user-1", BotID: bot2.ID, Role: protocol.MessageRoleUser, Content: "follow up 5", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg2.ID, CreatedAt: now.Add(3 * time.Minute)})
+	out5, err := asm2.Assemble(ctx, AssembleInput{UserID: "user-1", Bot: bot2, Model: model2, UserMessage: actU5, Timezone: "UTC", Now: now.Add(3 * time.Minute)})
+	if err != nil {
+		t.Fatalf("Assemble out5: %v", err)
+	}
+	prefix4, _ := json.Marshal(out4.Messages)
+	prefix5, _ := json.Marshal(out5.Messages[:len(out4.Messages)])
+	if string(prefix4) != string(prefix5) {
+		t.Fatalf("P1-1 prefix stability broken across post-compaction turns!\nturn4=%s\nturn5=%s", string(prefix4), string(prefix5))
+	}
+	_ = asm
+}
+
+func TestV27_R1_P1_2_VerifyStateBlocksReCompactionAndTransitionsToSuspended(t *testing.T) {
+	var compactCalls atomic.Int32
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ stdctx.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		compactCalls.Add(1)
+		return llm.FakeStreamStep{Chunks: []string{"should not be called"}}
+	}
+	st, memSvc, _, bot, model := setupContextEnv(t, nil)
+	router := llm.NewRouter(st, nil, nil)
+	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
+	asm := NewAssembler(st, memSvc, router)
+	model.ContextWindow = 20_000
+	model.MaxOutputTokens = 2_000
+	ctx := stdctx.Background()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	seg, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID:               bot.ID,
+		UserID:              "user-1",
+		StartSeq:            1,
+		EndSeq:              20,
+		Status:              store.TopicSegmentOpen,
+		CompactionState:     store.CompactionStateVerify,
+		CompactionCount:     1,
+		CompactionSummary:   "First compaction summary.",
+		CompactedThroughSeq: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+	// Seed heavy active messages that easily exceed TriggerTokens (16,000 for 20K window).
+	heavy := strings.Repeat("verbose technical context payload ", 800)
+	for i := 0; i < 6; i++ {
+		_, _ = st.CreateMessage(ctx, store.Message{
+			ID: fmt.Sprintf("v-u-%d", i), UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleUser,
+			Content: heavy, Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: now,
+		})
+		_, _ = st.CreateMessage(ctx, store.Message{
+			ID: fmt.Sprintf("v-a-%d", i), UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleAssistant,
+			Content: heavy, Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: now,
+		})
+	}
+	currU, _ := st.CreateMessage(ctx, store.Message{
+		ID: "v-curr", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleUser,
+		Content: "verify turn", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: now.Add(time.Minute),
+	})
+
+	out, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1", Bot: bot, Model: model, UserMessage: currU, Timezone: "UTC", Now: now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Assemble in verify state: %v", err)
+	}
+	if out.CompactionTriggered {
+		t.Fatalf("P1-2 regression: verify state must NOT trigger immediate re-compaction")
+	}
+	if compactCalls.Load() != 0 {
+		t.Fatalf("P1-2 regression: expected 0 compaction LLM calls in verify state, got %d", compactCalls.Load())
+	}
+	if out.CompactionState != store.CompactionStateVerify {
+		t.Fatalf("expected CompactionState=verify preserved for telemetry transition, got %q", out.CompactionState)
+	}
+	// Simulate high real LastPromptInputTokens -> transitions verify -> suspended!
+	nextState := NextCompactionState(out.CompactionState, int64(out.TriggerTokens)+100, int64(out.TriggerTokens), false)
+	if nextState != store.CompactionStateSuspended {
+		t.Fatalf("expected verify -> suspended on high real prompt tokens, got %q", nextState)
+	}
+}
+
+func TestV27_R1_P2_1_TurnContextPersistsSegmentIDAndOnceTags(t *testing.T) {
+	st, memSvc, asm, bot, model := setupContextEnv(t, nil)
+	ctx := stdctx.Background()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	_, _ = memSvc.UpsertMemory(ctx, memory.UpsertInput{
+		UserID: "user-1", Scope: protocol.MemoryScopeGlobal, Content: "Likes dark mode",
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser,
+	})
+	u1, err := st.CreateMessage(ctx, store.Message{
+		ID: "u-p21-1", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleUser,
+		Content: "Hello", Status: protocol.MessageStatusCompleted, CreatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+
+	out, err := asm.Assemble(ctx, AssembleInput{
+		UserID:             "user-1",
+		Bot:                bot,
+		Model:              model,
+		UserMessage:        u1,
+		CapabilityOverview: "tools: web_search",
+		Timezone:           "UTC",
+		Now:                now,
+	})
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+
+	tcMap, err := st.ListMessageTurnContextsByIDs(ctx, "user-1", []string{u1.ID})
+	if err != nil {
+		t.Fatalf("ListMessageTurnContextsByIDs: %v", err)
+	}
+	tc, ok := tcMap[u1.ID]
+	if !ok {
+		t.Fatalf("expected persisted MessageTurnContext for %s", u1.ID)
+	}
+	if tc.SegmentID == nil || *tc.SegmentID != out.SegmentID {
+		t.Fatalf("P2-1 regression: expected SegmentID=%q persisted, got %v", out.SegmentID, tc.SegmentID)
+	}
+	hasCapTag := false
+	for _, tag := range tc.OnceTags {
+		if tag == "<available_capabilities>" {
+			hasCapTag = true
+		}
+	}
+	if !hasCapTag {
+		t.Fatalf("P2-1 regression: expected OnceTags to contain <available_capabilities>, got %v", tc.OnceTags)
+	}
+}
+
+func TestV27_R1_P2_2_MultiStepReplayNoDuplicatePreambleAndSkipsEmptySteps(t *testing.T) {
+	st, _, asm, bot, model := setupContextEnv(t, nil)
+	ctx := stdctx.Background()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	seg, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID: bot.ID, UserID: "user-1", StartSeq: 1, EndSeq: 4, Status: store.TopicSegmentOpen,
+	})
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID: "u-p22-1", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleUser,
+		Content: "Search and write", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: now,
+	})
+	// m.Content contains Step 1's preamble text concatenated with the final assistant text (as produced by TurnExecutor.fullText).
+	a1, _ := st.CreateMessage(ctx, store.Message{
+		ID: "a-p22-1", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleAssistant,
+		Content: "Checking docs first.\nAll set, answer is 42.", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: now,
+	})
+	if err := st.SaveMessageToolSteps(ctx, "user-1", bot.ID, a1.ID, []store.MessageToolStep{
+		{
+			StepIndex:     1,
+			AssistantText: "Checking docs first.\n",
+			ToolCalls:     []store.PersistedToolCall{{ID: "c1", Name: "web_search", Arguments: json.RawMessage(`{"q":"42"}`)}},
+			ToolResults:   []store.PersistedToolResult{{ToolCallID: "c1", ToolName: "web_search", Content: "found 42", ToolSeq: 1}},
+		},
+		{
+			// Abandoned step with 0 ToolResults: must be skipped so we never emit consecutive RoleAssistant messages!
+			StepIndex:     2,
+			AssistantText: "About to run write tool...",
+			ToolCalls:     []store.PersistedToolCall{{ID: "c2-unpaired", Name: "file_write", Arguments: json.RawMessage(`{"path":"x"}`)}},
+			ToolResults:   nil,
+		},
+	}); err != nil {
+		t.Fatalf("SaveMessageToolSteps: %v", err)
+	}
+	u2, _ := st.CreateMessage(ctx, store.Message{
+		ID: "u-p22-2", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleUser,
+		Content: "Thanks", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: now.Add(time.Minute),
+	})
+
+	out, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1", Bot: bot, Model: model, UserMessage: u2, Timezone: "UTC", Now: now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+
+	// Expected sequence: User(u1) -> Assistant("Checking docs first.\n", [c1]) -> Tool(c1) -> Assistant("All set, answer is 42.") -> User(u2)
+	if len(out.Messages) != 5 {
+		t.Fatalf("expected 5 messages (no empty-step assistant, no duplicate preamble), got %d: %+v", len(out.Messages), out.Messages)
+	}
+	for i := 1; i < len(out.Messages); i++ {
+		if out.Messages[i-1].Role == llm.RoleAssistant && out.Messages[i].Role == llm.RoleAssistant {
+			t.Fatalf("P2-2 regression: consecutive RoleAssistant messages at indices %d and %d", i-1, i)
+		}
+	}
+	if out.Messages[1].Content != "Checking docs first.\n" || len(out.Messages[1].ToolCalls) != 1 {
+		t.Fatalf("unexpected step 1 assistant msg: %+v", out.Messages[1])
+	}
+	if out.Messages[3].Role != llm.RoleAssistant || out.Messages[3].Content != "All set, answer is 42." {
+		t.Fatalf("P2-2 regression: expected deduplicated trailing assistant content %q, got %q", "All set, answer is 42.", out.Messages[3].Content)
+	}
+}
+
+type p25CountingStore struct {
+	store.Store
+	attCalls           atomic.Int32
+	stepCalls          atomic.Int32
+	failCompactionSave bool
+}
+
+func (s *p25CountingStore) ListAttachmentsByMessageIDs(ctx stdctx.Context, userID string, messageIDs []string) (map[string][]store.Attachment, error) {
+	s.attCalls.Add(1)
+	return s.Store.ListAttachmentsByMessageIDs(ctx, userID, messageIDs)
+}
+
+func (s *p25CountingStore) ListMessageToolStepsByAssistantIDs(ctx stdctx.Context, userID, botID string, assistantMessageIDs []string) (map[string][]store.MessageToolStep, error) {
+	s.stepCalls.Add(1)
+	return s.Store.ListMessageToolStepsByAssistantIDs(ctx, userID, botID, assistantMessageIDs)
+}
+
+func (s *p25CountingStore) UpdateTopicSegmentCompaction(ctx stdctx.Context, userID, segmentID string, patch store.TopicSegmentCompactionPatch) (store.TopicSegment, error) {
+	if s.failCompactionSave {
+		return store.TopicSegment{}, errors.New("simulated db error")
+	}
+	return s.Store.UpdateTopicSegmentCompaction(ctx, userID, segmentID, patch)
+}
+
+func TestV27_R1_P2_5_LocalMidnightRolloverReanchorAndCompactionErrorSafety(t *testing.T) {
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ stdctx.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		return llm.FakeStreamStep{Chunks: []string{"Compacted summary body."}}
+	}
+	rawSt, memSvc, _, bot, model := setupContextEnv(t, nil)
+	wrapSt := &p25CountingStore{Store: rawSt}
+	router := llm.NewRouter(wrapSt, nil, nil)
+	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
+	asm := NewAssembler(wrapSt, memSvc, router)
+
+	ctx := stdctx.Background()
+	tDay1 := time.Date(2026, 12, 28, 23, 55, 0, 0, time.UTC)
+	tDay2 := time.Date(2026, 12, 29, 0, 5, 0, 0, time.UTC)
+
+	seg, _ := rawSt.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID: bot.ID, UserID: "user-1", StartSeq: 1, EndSeq: 4, Status: store.TopicSegmentOpen,
+	})
+	_, _ = rawSt.CreateMessage(ctx, store.Message{
+		ID: "mid-u1", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleUser,
+		Content: "Late night question", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: tDay1,
+	})
+	_, _ = rawSt.CreateMessage(ctx, store.Message{
+		ID: "mid-a1", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleAssistant,
+		Content: "Late night answer", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: tDay1.Add(time.Minute),
+	})
+	uDay2, _ := rawSt.CreateMessage(ctx, store.Message{
+		ID: "mid-u2", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleUser,
+		Content: "After midnight question", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: tDay2,
+	})
+
+	// 1. Cross-midnight turn sets ReanchorReason="local_midnight_rollover" and avoids duplicate DB queries.
+	wrapSt.attCalls.Store(0)
+	wrapSt.stepCalls.Store(0)
+	outRollover, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1", Bot: bot, Model: model, UserMessage: uDay2, Timezone: "UTC", Now: tDay2,
+	})
+	if err != nil {
+		t.Fatalf("Assemble midnight rollover: %v", err)
+	}
+	if outRollover.ReanchorReason != "local_midnight_rollover" {
+		t.Fatalf("P2-5 regression: expected ReanchorReason=local_midnight_rollover, got %q", outRollover.ReanchorReason)
+	}
+	if wrapSt.attCalls.Load() > 1 {
+		t.Fatalf("P2-5 regression: expected <= 1 ListAttachmentsByMessageIDs query, got %d", wrapSt.attCalls.Load())
+	}
+	if wrapSt.stepCalls.Load() > 1 {
+		t.Fatalf("P2-5 regression: expected <= 1 ListMessageToolStepsByAssistantIDs query, got %d", wrapSt.stepCalls.Load())
+	}
+
+	// 2. When UpdateTopicSegmentCompaction fails, CompactionTriggered stays false and active history stays intact.
+	wrapSt.failCompactionSave = true
+	smallModel := model
+	smallModel.ContextWindow = 20_000
+	smallModel.MaxOutputTokens = 2_000
+	heavy := strings.Repeat("long history payload for compaction failure test ", 600)
+	for i := 0; i < 6; i++ {
+		_, _ = rawSt.CreateMessage(ctx, store.Message{
+			ID: fmt.Sprintf("fail-u-%d", i), UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleUser,
+			Content: heavy, Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: tDay2,
+		})
+		_, _ = rawSt.CreateMessage(ctx, store.Message{
+			ID: fmt.Sprintf("fail-a-%d", i), UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleAssistant,
+			Content: heavy, Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: tDay2,
+		})
+	}
+	uFail, _ := rawSt.CreateMessage(ctx, store.Message{
+		ID: "fail-curr", UserID: "user-1", BotID: bot.ID, Role: protocol.MessageRoleUser,
+		Content: "trigger compact", Status: protocol.MessageStatusCompleted, TopicSegmentID: &seg.ID, CreatedAt: tDay2.Add(time.Minute),
+	})
+	outFail, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "user-1", Bot: bot, Model: smallModel, UserMessage: uFail, Timezone: "UTC", Now: tDay2.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Assemble with failing compaction save: %v", err)
+	}
+	if outFail.CompactionTriggered {
+		t.Fatalf("P2-5 regression: expected CompactionTriggered=false when UpdateTopicSegmentCompaction fails")
+	}
+	if outFail.CompactionState != store.CompactionStateNormal {
+		t.Fatalf("P2-5 regression: expected CompactionState to remain normal on DB error, got %q", outFail.CompactionState)
 	}
 }

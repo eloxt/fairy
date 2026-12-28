@@ -43,16 +43,28 @@ func TestInferDefaultSupportsCaching_Matrix(t *testing.T) {
 		{protocol.ProviderOpenAICompat, "anthropic/claude-sonnet-4", true},
 		{protocol.ProviderOpenAICompat, "google/gemini-2.5-pro:thinking", true},
 
-		// Unknown / legacy models default to false
+		// Unknown / legacy models and o3/o4 non-boundary names default to false
 		{protocol.ProviderOpenAICompat, "gpt-3.5-turbo", false},
 		{protocol.ProviderOpenAICompat, "meta-llama/llama-3.3-70b-instruct", false},
 		{protocol.ProviderOpenAICompat, "custom-internal-model", false},
+		{protocol.ProviderOpenAICompat, "o300", false},
+		{protocol.ProviderOpenAICompat, "o3_custom", false},
+		{protocol.ProviderOpenAICompat, "o4k", false},
+		{protocol.ProviderOpenAICompat, "o3.1", true},
 		{protocol.ProviderOpenAICompat, "", false},
+		{"", "claude-sonnet-4", true},
+		{"", "o300", false},
+		{protocol.ProviderEmbedding, "o3-mini", false},
 	}
 
 	for _, tc := range cases {
-		if got := InferDefaultSupportsCaching(tc.provider, tc.modelID); got != tc.want {
+		got := InferDefaultSupportsCaching(tc.provider, tc.modelID)
+		protoGot := protocol.InferDefaultSupportsCaching(tc.provider, tc.modelID)
+		if got != tc.want {
 			t.Errorf("InferDefaultSupportsCaching(%q, %q) = %v, want %v", tc.provider, tc.modelID, got, tc.want)
+		}
+		if got != protoGot {
+			t.Errorf("parity mismatch for (%q, %q): modelcatalog=%v protocol=%v", tc.provider, tc.modelID, got, protoGot)
 		}
 	}
 }

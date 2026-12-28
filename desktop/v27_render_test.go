@@ -637,3 +637,162 @@ func TestHeadlessV27_AdminModelModalAPIFormatAndSupportsCaching(t *testing.T) {
 		})
 	}
 }
+
+// TestHeadlessV27_R1_P2_9_AutoLookupDoesNotOverwriteManualSupportsCachingToggle verifies that
+// once an admin manually toggles "支持提示词缓存" in the Create modal, an automatic catalog lookup
+// (OnFocusLeave / OnSubmit) returning a different SupportsCaching value MUST NOT overwrite the
+// user's explicit choice, while clicking the explicit "查询参数" button still intentionally refreshes it.
+func TestHeadlessV27_R1_P2_9_AutoLookupDoesNotOverwriteManualSupportsCachingToggle(t *testing.T) {
+	for _, themeMode := range []string{"light", "dark"} {
+		t.Run("theme_"+themeMode, func(t *testing.T) {
+			var (
+				mu         sync.Mutex
+				createReqs []protocol.CreateModelRequest
+				lookupHits int
+			)
+			lookupGate := make(chan struct{})
+			var closeGate sync.Once
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/models/lookup":
+					mu.Lock()
+					lookupHits++
+					hit := lookupHits
+					mu.Unlock()
+					if hit == 1 {
+						<-lookupGate
+					}
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(protocol.OK(protocol.LookupModelMetadataResponse{
+						Found:  true,
+						Source: "models.dev",
+						Match: &protocol.ModelCatalogLookupMatch{
+							CatalogProvider: "openai",
+							CatalogModelID:  "gpt-4.1",
+							DisplayName:     "GPT-4.1",
+							ContextWindow:   1000000,
+							MaxOutputTokens: 32768,
+							SupportsTools:   true,
+							SupportsCaching: true,
+							SupportsVision:  true,
+						},
+					}))
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/models":
+					var req protocol.CreateModelRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					mu.Lock()
+					createReqs = append(createReqs, req)
+					mu.Unlock()
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminModelDTO{
+						ModelDTO: protocol.ModelDTO{ID: "m-p29", Provider: req.Provider, ProviderModelID: req.ProviderModelID, DisplayName: req.DisplayName},
+					}))
+				default:
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+				}
+			}))
+			defer func() {
+				closeGate.Do(func() { close(lookupGate) })
+				srv.Close()
+			}()
+
+			st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v27_p29_"+themeMode+".db"))
+			if err != nil {
+				t.Fatalf("OpenLocalStore: %v", err)
+			}
+			defer st.Close()
+			secrets := model.NewMemorySecretStore()
+			client := model.NewClient(srv.URL, "dev-p29-"+themeMode, secrets, srv.Client())
+			app := model.NewAppState(st, client, secrets)
+			defer app.Shutdown()
+
+			_ = app.SetAppearance(themeMode)
+			app.SetCurrentUser(&protocol.UserDTO{
+				ID: "u-owner", Email: "owner@fairy.test", Nickname: "Owner",
+				Role: protocol.RoleOwner, Status: protocol.UserStatusActive,
+			})
+			app.SetGate(model.GateReady)
+
+			sh := NewShellUI(app)
+			sh.PlatformOS = "darwin"
+			sh.ActiveRoute.Set(RouteAdmin)
+			sh.AdminTab.Set(AdminTabModels)
+
+			var uiCtx *ui.Context
+			tt := ui.NewTester(func() {
+				if uiCtx == nil {
+					uiCtx = ui.Current()
+					app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+				}
+				renderRootView(sh)
+			}, 1360, 920)
+			defer tt.Close()
+			tt.Frame()
+
+			if err := tt.Click("+ 添加模型"); err != nil {
+				t.Fatalf("click + 添加模型: %v", err)
+			}
+			tt.Frame()
+			if err := tt.Click("OpenAI 兼容"); err != nil {
+				t.Fatalf("select OpenAI 兼容: %v", err)
+			}
+			tt.Frame()
+			// Expand tuning BEFORE typing so "支持提示词缓存" is already visible while OnFocusLeave lookup is in-flight!
+			if err := tt.Click("手动微调参数 ▸"); err != nil {
+				t.Fatalf("expand tuning: %v", err)
+			}
+			tt.Frame()
+			if err := tt.Click("模型 ID"); err != nil {
+				t.Fatalf("focus 模型 ID: %v", err)
+			}
+			tt.Type("gpt-4.1")
+			tt.Frame()
+			// Clicking "支持提示词缓存" both leaves focus on 模型 ID (triggering auto OnFocusLeave lookup)
+			// and manually toggles SupportsCaching OFF while the auto lookup is still in flight!
+			clickInModalWithScroll(t, tt, "支持提示词缓存")
+			tt.Frame()
+
+			// Now release the in-flight auto catalog lookup (which returns SupportsCaching=true).
+			closeGate.Do(func() { close(lookupGate) })
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				tt.Frame()
+				if tt.HasText("模型参数摘要") && !tt.HasText("正在查询模型参数…") {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+
+			// Save immediately: the user's manual toggle (&false) MUST NOT have been clobbered by auto lookup!
+			if err := tt.Click("保存"); err != nil {
+				t.Fatalf("click 保存: %v", err)
+			}
+			deadline = time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				tt.Frame()
+				mu.Lock()
+				n := len(createReqs)
+				mu.Unlock()
+				if n >= 1 && !tt.HasText("添加对话模型") {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			mu.Lock()
+			if len(createReqs) != 1 {
+				mu.Unlock()
+				t.Fatalf("expected 1 create request, got %d", len(createReqs))
+			}
+			got := createReqs[0]
+			mu.Unlock()
+			if got.SupportsCaching == nil || *got.SupportsCaching {
+				t.Fatalf("P2-9 regression: auto OnFocusLeave catalog lookup clobbered manual SupportsCaching=false toggle (got %v)", got.SupportsCaching)
+			}
+
+			assertV27CleanReactive(t, tt, "V27_P2_9_"+themeMode)
+		})
+	}
+}

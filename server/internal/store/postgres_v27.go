@@ -76,13 +76,16 @@ func mergeToolClearMarks(existing []ToolClearMark, mark ToolClearMark, now time.
 }
 
 func (s *PostgresStore) SaveMessageTurnContextOnce(ctx context.Context, tc MessageTurnContext) (MessageTurnContext, bool, error) {
-	if _, err := uuid.Parse(strings.TrimSpace(tc.MessageID)); err != nil {
+	msgID := strings.TrimSpace(tc.MessageID)
+	userID := strings.TrimSpace(tc.UserID)
+	botID := strings.TrimSpace(tc.BotID)
+	if _, err := uuid.Parse(msgID); err != nil {
 		return MessageTurnContext{}, false, ErrNotFound
 	}
-	if _, err := uuid.Parse(strings.TrimSpace(tc.UserID)); err != nil {
+	if _, err := uuid.Parse(userID); err != nil {
 		return MessageTurnContext{}, false, ErrNotFound
 	}
-	if _, err := uuid.Parse(strings.TrimSpace(tc.BotID)); err != nil {
+	if _, err := uuid.Parse(botID); err != nil {
 		return MessageTurnContext{}, false, ErrNotFound
 	}
 	var segID *string
@@ -106,35 +109,75 @@ func (s *PostgresStore) SaveMessageTurnContextOnce(ctx context.Context, tc Messa
 		createdAt = createdAt.UTC()
 	}
 
-	inserted, err := scanMessageTurnContext(s.db.QueryRow(ctx, `
-		INSERT INTO message_turn_contexts (
-			message_id, user_id, bot_id, segment_id,
-			memory_block, dynamic_block, attachment_block, once_tags, created_at
-		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, $6, $7, $8::jsonb, $9)
-		ON CONFLICT (message_id) DO NOTHING
-		RETURNING `+turnContextSelectCols,
-		strings.TrimSpace(tc.MessageID), strings.TrimSpace(tc.UserID), strings.TrimSpace(tc.BotID), segID,
-		tc.MemoryBlock, tc.DynamicBlock, tc.AttachmentBlock, onceTagsJSON, createdAt,
-	))
-	if err == nil {
-		return inserted, true, nil
-	}
-	if !errors.Is(err, ErrNotFound) {
-		return MessageTurnContext{}, false, err
-	}
+	var (
+		out     MessageTurnContext
+		created bool
+	)
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		pgTx := tx.(*PostgresStore)
+		var msgExists int
+		if err := pgTx.db.QueryRow(ctx, `
+			SELECT 1 FROM messages
+			WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid`,
+			msgID, userID, botID,
+		).Scan(&msgExists); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if segID != nil {
+			var segExists int
+			if err := pgTx.db.QueryRow(ctx, `
+				SELECT 1 FROM topic_segments
+				WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid`,
+				*segID, userID, botID,
+			).Scan(&segExists); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrNotFound
+				}
+				return err
+			}
+		}
 
-	// Row already existed: return the immutable first-send snapshot scoped strictly by user_id.
-	existing, err := scanMessageTurnContext(s.db.QueryRow(ctx, `
-		SELECT `+turnContextSelectCols+`
-		FROM message_turn_contexts
-		WHERE message_id = $1::uuid AND user_id = $2::uuid`,
-		strings.TrimSpace(tc.MessageID), strings.TrimSpace(tc.UserID),
-	))
+		inserted, err := scanMessageTurnContext(pgTx.db.QueryRow(ctx, `
+			INSERT INTO message_turn_contexts (
+				message_id, user_id, bot_id, segment_id,
+				memory_block, dynamic_block, attachment_block, once_tags, created_at
+			)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, $6, $7, $8::jsonb, $9)
+			ON CONFLICT (message_id) DO NOTHING
+			RETURNING `+turnContextSelectCols,
+			msgID, userID, botID, segID,
+			tc.MemoryBlock, tc.DynamicBlock, tc.AttachmentBlock, onceTagsJSON, createdAt,
+		))
+		if err == nil {
+			out = inserted
+			created = true
+			return nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return err
+		}
+
+		// Row already existed: return the immutable first-send snapshot scoped strictly by user_id & bot_id.
+		existing, err := scanMessageTurnContext(pgTx.db.QueryRow(ctx, `
+			SELECT `+turnContextSelectCols+`
+			FROM message_turn_contexts
+			WHERE message_id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid`,
+			msgID, userID, botID,
+		))
+		if err != nil {
+			return err
+		}
+		out = existing
+		created = false
+		return nil
+	})
 	if err != nil {
 		return MessageTurnContext{}, false, err
 	}
-	return existing, false, nil
+	return out, created, nil
 }
 
 func (s *PostgresStore) ListMessageTurnContextsByIDs(ctx context.Context, userID string, messageIDs []string) (map[string]MessageTurnContext, error) {

@@ -183,7 +183,7 @@ func TestUsageNormalization_AllSevenProviders_NoDoubleBilling(t *testing.T) {
 		},
 		{
 			name: "7_gemini_cached_content_token_count",
-			got:  NormalizeGeminiUsage(1_000_000, 800_000, 100_000),
+			got:  NormalizeGeminiUsage(1_000_000, 800_000, 100_000, 0),
 			// nonCached=200k, cacheRead=800k, totalInput=1M
 			wantInput:         200_000,
 			wantCacheWrite:    0,
@@ -192,6 +192,19 @@ func TestUsageNormalization_AllSevenProviders_NoDoubleBilling(t *testing.T) {
 			wantTotalInput:    1_000_000,
 			wantCacheHitRate:  0.80,
 			wantCostUSDMicros: 2_340_000,
+		},
+		{
+			name: "7b_gemini_with_thoughts_token_count",
+			got:  NormalizeGeminiUsage(1_000_000, 800_000, 100_000, 250_000),
+			// nonCached=200k, cacheRead=800k, output=100k+250k=350k
+			// cost = 0.2*3 + 0.8*0.3 + 0.35*15 = 0.60 + 0.24 + 5.25 = $6.09 = 6_090_000 micros
+			wantInput:         200_000,
+			wantCacheWrite:    0,
+			wantCacheRead:     800_000,
+			wantOutput:        350_000,
+			wantTotalInput:    1_000_000,
+			wantCacheHitRate:  0.80,
+			wantCostUSDMicros: 6_090_000,
 		},
 	}
 
@@ -260,7 +273,7 @@ func TestUsageNormalization_EndToEndSSE_DeepSeekAndGemini(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":6000,\"cachedContentTokenCount\":4500,\"candidatesTokenCount\":300}}\n\n"))
+			_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":6000,\"cachedContentTokenCount\":4500,\"candidatesTokenCount\":300,\"thoughtsTokenCount\":700}}\n\n"))
 		}))
 		defer srv.Close()
 
@@ -282,8 +295,8 @@ func TestUsageNormalization_EndToEndSSE_DeepSeekAndGemini(t *testing.T) {
 				u = c.Usage
 			}
 		}
-		if u == nil || u.InputTokens != 1500 || u.CacheReadTokens != 4500 || u.OutputTokens != 300 {
-			t.Fatalf("unexpected Gemini SSE usage: %+v", u)
+		if u == nil || u.InputTokens != 1500 || u.CacheReadTokens != 4500 || u.OutputTokens != 1000 {
+			t.Fatalf("unexpected Gemini SSE usage (expected OutputTokens=300+700=1000): %+v", u)
 		}
 	})
 }

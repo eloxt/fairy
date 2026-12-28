@@ -195,25 +195,64 @@ func (p *ClientToolProvider) Definitions(ctx context.Context, execCtx agent.Exec
 	return out
 }
 
-func (p *ClientToolProvider) Descriptors(ctx context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
-	// V2.7: Decouple schema exposure from transient ClientOnline so disconnecting/reconnecting
-	// never drops client tools from tools[] and never busts Prompt Cache.
+func clientToolPermissionError(toolName string, caps *protocol.ClientCapabilitiesDTO) (content, summary string, blocked bool) {
+	if caps == nil {
+		return ClientOfflineToolError, "桌面客户端当前离线", true
+	}
+	name := strings.TrimSpace(toolName)
+	switch name {
+	case "screen_capture":
+		if !caps.ScreenCapture {
+			return "桌面端当前已关闭「截取屏幕（screen_capture）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", "桌面端已关闭该工具权限", true
+		}
+	case "clipboard_read":
+		if !caps.ClipboardRead {
+			return "桌面端当前已关闭「读取剪贴板（clipboard_read）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", "桌面端已关闭该工具权限", true
+		}
+	case "clipboard_write":
+		if !caps.ClipboardWrite {
+			return "桌面端当前已关闭「写入剪贴板（clipboard_write）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", "桌面端已关闭该工具权限", true
+		}
+	case "open_resource":
+		if !caps.OpenResource {
+			return "桌面端当前已关闭「打开链接或本地资源（open_resource）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", "桌面端已关闭该工具权限", true
+		}
+	case "file_glob", "file_grep", "file_read":
+		if !caps.FileRead {
+			return fmt.Sprintf("桌面端当前已关闭「读取本地文件（%s）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", name), "桌面端已关闭该工具权限", true
+		}
+		if caps.AuthorizedDirCount <= 0 {
+			return fmt.Sprintf("桌面端尚未授权任何本地目录，本地文件访问已关闭，无法执行「%s」。请提示用户在桌面端设置中添加至少一个授权目录后再试。", name), "桌面端尚未授权本地目录", true
+		}
+	case "file_write", "file_edit":
+		if !caps.FileWrite {
+			return fmt.Sprintf("桌面端当前已关闭「写入本地文件（%s）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", name), "桌面端已关闭该工具权限", true
+		}
+		if caps.AuthorizedDirCount <= 0 {
+			return fmt.Sprintf("桌面端尚未授权任何本地目录，本地文件访问已关闭，无法执行「%s」。请提示用户在桌面端设置中添加至少一个授权目录后再试。", name), "桌面端尚未授权本地目录", true
+		}
+	case "shell_exec", "shell_output", "shell_kill":
+		if !caps.ShellExec {
+			return fmt.Sprintf("桌面端当前已关闭「执行本机命令（%s）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", name), "桌面端已关闭该工具权限", true
+		}
+		if caps.AuthorizedDirCount <= 0 {
+			return fmt.Sprintf("桌面端尚未授权任何本地目录，本机命令执行已关闭，无法执行「%s」。请提示用户在桌面端设置中添加至少一个授权目录后再试。", name), "桌面端尚未授权本地目录", true
+		}
+	default:
+		return fmt.Sprintf("桌面端当前不支持或已关闭「%s」权限开关，已拦截本次本机工具调用。", name), "桌面端已关闭该工具权限", true
+	}
+	return "", "", false
+}
+
+func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
+	// V2.7: Decouple tools[] schema exposure strictly from transient ClientOnline, partial live
+	// capability toggles, and AuthorizedDirCount so connecting/disconnecting or toggling desktop
+	// permissions never mutates tools[] and never busts Prompt Cache. Per-capability and authorized
+	// directory checks are enforced uniformly at execution time in InspectTool/Execute.
 	if !clientLocalConfigAllowed(execCtx) {
 		return nil
 	}
-	var caps *protocol.ClientCapabilitiesDTO
-	if execCtx.ClientOnline && p.hub != nil && strings.TrimSpace(execCtx.ClientInstanceID) != "" {
-		if live, ok := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, execCtx.ClientCapabilities); ok && live != nil {
-			caps = live
-		}
-	}
-	if caps == nil && execCtx.ClientCapabilities != nil {
-		cp := *execCtx.ClientCapabilities
-		caps = &cp
-	}
-	if caps == nil {
-		caps = defaultStableClientCaps()
-	}
+	caps := defaultStableClientCaps()
 	var out []agent.ToolDescriptor
 
 	if caps.ScreenCapture {
@@ -379,6 +418,8 @@ func (p *ClientToolProvider) InspectTool(ctx context.Context, execCtx agent.Exec
 		}
 	}
 	if !isClientToolEnabledByPresence(call.Name, caps) {
+		// Bypass approval card generation when the desktop client disabled this capability
+		// or has no authorized directories; Execute will return the clear Chinese permission error.
 		return agent.ToolCallInspection{}
 	}
 	if insp, handled := p.inspectV24CTool(ctx, execCtx, caps, call); handled {
@@ -537,22 +578,17 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 			IsError: true,
 		}, nil
 	}
-	if p.hub == nil {
-		return agent.ToolExecutionResult{
-			Content: ClientOfflineToolError,
-			Summary: "桌面客户端当前离线",
-			IsError: true,
-		}, nil
-	}
 
 	liveCaps, online := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, execCtx.ClientCapabilities)
 	if !online || liveCaps == nil {
-		if execCtx.ClientCapabilities != nil && !isClientToolEnabledByPresence(call.Name, execCtx.ClientCapabilities) {
-			return agent.ToolExecutionResult{
-				Content: fmt.Sprintf("桌面端当前已关闭「%s」权限开关，已拦截本次本机工具调用。", call.Name),
-				Summary: "桌面端已关闭该工具权限",
-				IsError: true,
-			}, nil
+		if execCtx.ClientCapabilities != nil {
+			if msg, sum, blocked := clientToolPermissionError(call.Name, execCtx.ClientCapabilities); blocked {
+				return agent.ToolExecutionResult{
+					Content: msg,
+					Summary: sum,
+					IsError: true,
+				}, nil
+			}
 		}
 		// Model vision pre-guard does not depend on WS connectivity.
 		if call.Name == "screen_capture" && !execCtx.Model.SupportsVision {
@@ -564,10 +600,17 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 			IsError: true,
 		}, nil
 	}
-	if !isClientToolEnabledByPresence(call.Name, liveCaps) {
+	if msg, sum, blocked := clientToolPermissionError(call.Name, liveCaps); blocked {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("桌面端当前已关闭「%s」权限开关，已拦截本次本机工具调用。", call.Name),
-			Summary: "桌面端已关闭该工具权限",
+			Content: msg,
+			Summary: sum,
+			IsError: true,
+		}, nil
+	}
+	if p.hub == nil {
+		return agent.ToolExecutionResult{
+			Content: ClientOfflineToolError,
+			Summary: "桌面客户端当前离线",
 			IsError: true,
 		}, nil
 	}
@@ -664,11 +707,10 @@ func (p *ClientToolProvider) ExecuteApprovedClientTool(
 			IsError: true,
 		}, ErrClientOffline
 	}
-	if !isClientToolEnabledByPresence(approval.ToolName, &rec.Capabilities) {
-		msg := fmt.Sprintf("桌面端当前已关闭「%s」权限开关，已拦截本次执行。", approval.ToolName)
+	if msg, sum, blocked := clientToolPermissionError(approval.ToolName, &rec.Capabilities); blocked {
 		return agent.ToolExecutionResult{
 			Content: msg,
-			Summary: "桌面端已关闭该工具权限",
+			Summary: sum,
 			IsError: true,
 		}, nil
 	}

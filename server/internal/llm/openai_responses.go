@@ -151,6 +151,15 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest)
 		}
 		return nil, fmt.Errorf("openai-responses API error %d: %s", resp.StatusCode, detail)
 	}
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); strings.Contains(ct, "text/html") {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		streamCancel()
+		return nil, &ResponsesUnsupportedError{
+			StatusCode: resp.StatusCode,
+			Detail:     "received text/html response from /responses endpoint",
+		}
+	}
 
 	out := make(chan StreamChunk, 32)
 	go func() {
@@ -447,6 +456,19 @@ func parseOpenAIResponsesSSE(ctx context.Context, cancel context.CancelFunc, r i
 			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 			continue
 		}
+		if !emittedAny {
+			lowerLine := strings.ToLower(line)
+			if strings.HasPrefix(lowerLine, "<!doctype") || strings.HasPrefix(lowerLine, "<html") {
+				if cancel != nil {
+					cancel()
+				}
+				sendErr(&ResponsesUnsupportedError{
+					StatusCode: 200,
+					Detail:     "received HTML body from /responses endpoint",
+				})
+				return
+			}
+		}
 		data := ""
 		if strings.HasPrefix(line, "data:") {
 			data = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
@@ -579,9 +601,13 @@ func parseOpenAIResponsesSSE(ctx context.Context, cancel context.CancelFunc, r i
 		case "response.function_call_arguments.delta":
 			acc := lookupTool(evt.OutputIndex, evt.ItemID)
 			if acc == nil {
-				idx := 0
+				idx := len(toolsByIndex)
 				if evt.OutputIndex != nil {
 					idx = *evt.OutputIndex
+				} else {
+					for _, exists := toolsByIndex[idx]; exists; _, exists = toolsByIndex[idx] {
+						idx++
+					}
 				}
 				acc = &respToolAcc{
 					outputIndex: idx,

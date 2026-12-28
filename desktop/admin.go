@@ -331,7 +331,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}
 	})
 
-	applyCatalogMatch := func(match *protocol.ModelCatalogLookupMatch, fallbackID string) {
+	applyCatalogMatch := func(match *protocol.ModelCatalogLookupMatch, fallbackID string, explicitLookup bool) {
 		if match == nil {
 			return
 		}
@@ -354,14 +354,16 @@ func renderAdminModelsTab(sh *ShellUI) {
 		pCRUSD.Set(formatUSDPerMillionInput(match.PriceCacheReadMicros))
 		pCWUSD.Set(formatUSDPerMillionInput(match.PriceCacheWriteMicros))
 		supportsTools.Set(match.SupportsTools)
-		setSupportsCachingProgrammatic(match.SupportsCaching)
-		supportsCachingFromCatalog = true
-		supportsCachingTouched = false
+		if explicitLookup || !supportsCachingTouched {
+			setSupportsCachingProgrammatic(match.SupportsCaching)
+			supportsCachingFromCatalog = true
+			supportsCachingTouched = false
+		}
 		lastCatalogMatchedModelID = strings.TrimSpace(fallbackID)
 		supportsVision.Set(match.SupportsVision)
 	}
 
-	triggerCatalogLookup := func(prov protocol.ModelProvider, rawModelID string) {
+	triggerCatalogLookup := func(prov protocol.ModelProvider, rawModelID string, explicitLookup bool) {
 		mid := strings.TrimSpace(rawModelID)
 		if mid == "" {
 			lookupSeq++
@@ -379,7 +381,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		lookupMatched.Set(false)
 		lookupMessage.Set("")
 
-		go func(p protocol.ModelProvider, id string, gen, seq uint64, uid string, reqCtx context.Context) {
+		go func(p protocol.ModelProvider, id string, explicit bool, gen, seq uint64, uid string, reqCtx context.Context) {
 			resp, err := sh.App.LookupAdminModelCatalog(reqCtx, protocol.LookupModelMetadataRequest{
 				Provider: p,
 				ModelID:  id,
@@ -404,7 +406,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				if resp.Found && resp.Match != nil {
 					lookupMatched.Set(true)
 					lookupMessage.Set("")
-					applyCatalogMatch(resp.Match, id)
+					applyCatalogMatch(resp.Match, id, explicit)
 					tuningExpanded.Set(false)
 					return
 				}
@@ -419,7 +421,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				lookupMessage.Set(msg)
 				tuningExpanded.Set(true)
 			})
-		}(prov, mid, myGen, mySeq, startUID, sessCtx)
+		}(prov, mid, explicitLookup, myGen, mySeq, startUID, sessCtx)
 	}
 
 	triggerDiscoverModels := func() {
@@ -482,7 +484,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				suppressDiscoveredWatch = false
 				syncInferredSupportsCaching(r.Provider, chosenID)
 
-				triggerCatalogLookup(r.Provider, chosenID)
+				triggerCatalogLookup(r.Provider, chosenID, false)
 			})
 		}(req, myGen, mySeq, startUID, sessCtx)
 	}
@@ -558,7 +560,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			return
 		}
 		modelID.Set(val)
-		triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), val)
+		triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), val, false)
 	})
 
 	openAddModal := func() {
@@ -1402,15 +1404,15 @@ func renderAdminModelsTab(sh *ShellUI) {
 							inp := ui.TextInput(modelID).
 								Placeholder("例如：claude-sonnet-4-20250514 或 gpt-4o-mini").
 								OnSubmit(func() {
-									triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek())
+									triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), false)
 								}).
 								Label("模型 ID").
 								Style(s.Grow(1), s.MinWidth(0))
 							inp.OnFocusLeave(func() {
-								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek())
+								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), false)
 							})
 							ghostActionBtn(sh, "查询参数", func() {
-								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek())
+								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), true)
 							}).Label("查询模型参数")
 						})
 					})

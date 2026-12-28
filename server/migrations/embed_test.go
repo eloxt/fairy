@@ -1,6 +1,7 @@
 package migrations
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -496,10 +497,39 @@ func TestEmbeddedMigration0015V27ContextKVCache(t *testing.T) {
 		"SET supports_caching = true",
 		"WHERE supports_caching = false",
 		"regexp_replace(lower(btrim(provider_model_id)), '^.*/', '')",
+		"o3($|[-.])|o4($|[-.])",
 	}
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0015_v27_context_kv_cache.sql missing expected fragment: %s", needle)
+		}
+	}
+
+	// Verify the backfill regex matches o3/o4 with proper word boundaries and rejects o300/o4k.
+	reExtract := regexp.MustCompile(`~ '([^']+)'`)
+	m := reExtract.FindStringSubmatch(sql)
+	if len(m) < 2 {
+		t.Fatalf("could not extract backfill regex from 0015_v27_context_kv_cache.sql")
+	}
+	backfillRE := regexp.MustCompile(m[1])
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"o3", true},
+		{"o3-mini", true},
+		{"o3.1", true},
+		{"o4", true},
+		{"o4-mini", true},
+		{"o300", false},
+		{"o3_custom", false},
+		{"o4k", false},
+		{"claude-sonnet-4-20250514", true},
+		{"gpt-5", true},
+		{"deepseek-chat", true},
+	} {
+		if got := backfillRE.MatchString(tc.id); got != tc.want {
+			t.Errorf("0015 backfill regex match(%q) = %v, want %v", tc.id, got, tc.want)
 		}
 	}
 }

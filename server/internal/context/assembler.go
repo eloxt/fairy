@@ -4,6 +4,7 @@ import (
 	stdctx "context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -71,6 +72,8 @@ type AssembleOutput struct {
 	SystemPrefix              string
 	SystemDynamic             string // Always "" in V2.7 (dynamic blocks live in immutable user message turn contexts)
 	Messages                  []llm.ChatMessage
+	MessageSeqs               []int64
+	NextToolSeq               int64
 	RecallMeta                *protocol.RecallMetaDTO
 	SegmentID                 string
 	TopicSwitched             bool
@@ -203,31 +206,24 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 
 	// --- 2. Resolve Open Topic Segment & Load Full Active History (> compacted_through_seq) ---
-	openSeg, activeHistory, err := a.resolveOpenSegmentAndHistory(ctx, in)
+	openSeg, activeHistory, attByMsgID, toolStepsByMsgID, err := a.resolveOpenSegmentAndHistory(ctx, in)
 	if err != nil {
 		return AssembleOutput{}, err
 	}
 
-	// Batch load turn contexts, multi-step tool trajectories, and attachments for active window + U_N.
-	allMsgIDs := make([]string, 0, len(activeHistory)+1)
-	allMsgIDs = append(allMsgIDs, in.UserMessage.ID)
-	histUserIDs := make([]string, 0, len(activeHistory))
-	histAssistantIDs := make([]string, 0, len(activeHistory))
+	// Batch load turn contexts for active window + U_N (attachments & tool steps were loaded once above).
+	histUserIDs := make([]string, 0, len(activeHistory)+1)
 	for _, m := range activeHistory {
-		allMsgIDs = append(allMsgIDs, m.ID)
 		if m.Role == protocol.MessageRoleUser {
 			histUserIDs = append(histUserIDs, m.ID)
-		} else if m.Role == protocol.MessageRoleAssistant {
-			histAssistantIDs = append(histAssistantIDs, m.ID)
 		}
 	}
 	turnCtxByMsgID, _ := a.store.ListMessageTurnContextsByIDs(ctx, in.UserID, append(histUserIDs, in.UserMessage.ID))
-	toolStepsByMsgID, _ := a.store.ListMessageToolStepsByAssistantIDs(ctx, in.UserID, in.Bot.ID, histAssistantIDs)
-	attByMsgID, _ := a.store.ListAttachmentsByMessageIDs(ctx, in.UserID, allMsgIDs)
 	currAtts := attByMsgID[in.UserMessage.ID]
 
 	// Render every historical message deterministically (immutable replay, zero retro-mutation).
 	renderedByMsgID := make(map[string][]llm.ChatMessage, len(activeHistory))
+	toolSeqsByMsgID := make(map[string][]int64, len(activeHistory))
 	imgMetasByMsgID := make(map[string][]ImagePartMeta, len(activeHistory))
 	effectiveHistTC := make(map[string]store.MessageTurnContext, len(histUserIDs))
 	refIDByCallID := make(map[string]string)
@@ -251,6 +247,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			baseMsg := buildBaseUserChatMessage(rawText, fallbackPH, imgParts)
 			rendered := ApplyTurnContextToChatMessage(baseMsg, tc, "")
 			renderedByMsgID[m.ID] = []llm.ChatMessage{rendered}
+			toolSeqsByMsgID[m.ID] = []int64{0}
 			if len(imgMetas) > 0 {
 				imgMetasByMsgID[m.ID] = imgMetas
 			}
@@ -259,6 +256,8 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		case protocol.MessageRoleAssistant:
 			steps := toolStepsByMsgID[m.ID]
 			expanded := make([]llm.ChatMessage, 0, len(steps)*2+1)
+			expandedSeqs := make([]int64, 0, len(steps)*2+1)
+			remainingContent := m.Content
 			for _, st := range steps {
 				resultByCallID := make(map[string]store.PersistedToolResult, len(st.ToolResults))
 				for _, tr := range st.ToolResults {
@@ -281,12 +280,19 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 					})
 					pairedResults = append(pairedResults, tr)
 				}
-				if len(llmCalls) > 0 || strings.TrimSpace(st.AssistantText) != "" {
-					expanded = append(expanded, llm.ChatMessage{
-						Role:      llm.RoleAssistant,
-						Content:   st.AssistantText,
-						ToolCalls: llmCalls,
-					})
+				// Skip abandoned/unexecuted steps with 0 paired tool calls so we never emit
+				// consecutive RoleAssistant messages without an intervening RoleTool.
+				if len(llmCalls) == 0 {
+					continue
+				}
+				expanded = append(expanded, llm.ChatMessage{
+					Role:      llm.RoleAssistant,
+					Content:   st.AssistantText,
+					ToolCalls: llmCalls,
+				})
+				expandedSeqs = append(expandedSeqs, 0)
+				if st.AssistantText != "" && strings.HasPrefix(remainingContent, st.AssistantText) {
+					remainingContent = strings.TrimPrefix(remainingContent, st.AssistantText)
 				}
 				for _, tr := range pairedResults {
 					expanded = append(expanded, llm.ChatMessage{
@@ -298,29 +304,39 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 							IsError: tr.IsError,
 						},
 					})
+					expandedSeqs = append(expandedSeqs, tr.ToolSeq)
 					if tr.OverflowRefID != "" && tr.ToolCallID != "" {
 						refIDByCallID[tr.ToolCallID] = tr.OverflowRefID
 					}
 				}
 			}
-			if strings.TrimSpace(m.Content) != "" || len(expanded) == 0 {
+			if strings.TrimSpace(remainingContent) != "" || len(expanded) == 0 {
 				expanded = append(expanded, llm.ChatMessage{
 					Role:    llm.RoleAssistant,
-					Content: m.Content,
+					Content: remainingContent,
 				})
+				expandedSeqs = append(expandedSeqs, 0)
 			}
 			renderedByMsgID[m.ID] = expanded
+			toolSeqsByMsgID[m.ID] = expandedSeqs
 		}
 	}
 
 	// Helper to flatten surviving history messages and replay persisted PM-719 ToolClearMarks.
-	flattenHistory := func(msgs []store.Message) ([]llm.ChatMessage, [][]ImagePartMeta) {
+	flattenHistory := func(msgs []store.Message) ([]llm.ChatMessage, []int64, [][]ImagePartMeta) {
 		var flat []llm.ChatMessage
+		var flatSeqs []int64
 		var metas [][]ImagePartMeta
 		for _, m := range msgs {
 			cms := renderedByMsgID[m.ID]
+			seqs := toolSeqsByMsgID[m.ID]
 			for idx, cm := range cms {
 				flat = append(flat, cm)
+				if idx < len(seqs) {
+					flatSeqs = append(flatSeqs, seqs[idx])
+				} else {
+					flatSeqs = append(flatSeqs, 0)
+				}
 				if idx == 0 && len(imgMetasByMsgID[m.ID]) > 0 {
 					metas = append(metas, imgMetasByMsgID[m.ID])
 				} else {
@@ -331,7 +347,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		if len(openSeg.ToolClearMarks) > 0 && len(flat) > 0 {
 			flat, _ = ReplayToolClearMarks(flat, openSeg.ToolClearMarks, refIDByCallID)
 		}
-		return flat, metas
+		return flat, flatSeqs, metas
 	}
 
 	// --- 3. Compute Compaction Budgets & Evaluate Synchronous Checkpoint Compaction ---
@@ -340,7 +356,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	ephBlock := FormatEphemeralContextBlock(in.EphemeralContext)
 
 	summaryMsgs := FormatCompactionSummaryMessages(openSeg.CompactionSummary)
-	historyFlat, historyImgMetas := flattenHistory(activeHistory)
+	historyFlat, historySeqs, historyImgMetas := flattenHistory(activeHistory)
 
 	estimateSliceTokens := func(ms []llm.ChatMessage) int {
 		tot := 0
@@ -376,7 +392,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		compactionState = store.CompactionStateNormal
 	}
 	turns := GroupHistoryTurns(activeHistory, renderedByMsgID)
-	shouldCompact := compactionState != store.CompactionStateSuspended &&
+	shouldCompact := compactionState == store.CompactionStateNormal &&
 		len(turns) >= 2 &&
 		(calibratedEst >= budgets.TriggerTokens || (!openSeg.LastPromptWasCompacted && openSeg.LastPromptInputTokens >= int64(budgets.TriggerTokens)))
 
@@ -388,31 +404,47 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		dropped, kept, newSeq := SelectCompactionSplit(turns, budgets.KeptBudgetTokens, MinKeepCompactionTurns)
 		if len(dropped) > 0 && newSeq > openSeg.CompactedThroughSeq {
 			newSummary := a.runCheckpointCompaction(ctx, in, openSeg.CompactionSummary, dropped)
-			if updatedSeg, pErr := a.store.UpdateTopicSegmentCompaction(ctx, in.UserID, openSeg.ID, store.TopicSegmentCompactionPatch{
+			updatedSeg, pErr := a.store.UpdateTopicSegmentCompaction(ctx, in.UserID, openSeg.ID, store.TopicSegmentCompactionPatch{
 				CompactedThroughSeq: newSeq,
 				CompactionSummary:   newSummary,
 				CompactionState:     store.CompactionStateVerify,
 				IncrementCount:      true,
-			}); pErr == nil {
-				openSeg = &updatedSeg
+			})
+			if pErr != nil {
+				slog.Warn("checkpoint_compaction_persist_failed",
+					"user_id", in.UserID,
+					"bot_id", in.Bot.ID,
+					"segment_id", openSeg.ID,
+					"err", pErr,
+				)
 			} else {
-				openSeg.CompactedThroughSeq = newSeq
-				openSeg.CompactionSummary = newSummary
-				openSeg.CompactionState = store.CompactionStateVerify
-			}
-			compactionTriggered = true
-			compactionState = store.CompactionStateVerify
-			reanchorReason = "checkpoint_compaction"
-			nextCompactedThroughSeq = newSeq
+				openSeg = &updatedSeg
+				compactionTriggered = true
+				compactionState = store.CompactionStateVerify
+				reanchorReason = "checkpoint_compaction"
+				nextCompactedThroughSeq = newSeq
 
-			// Keep only messages belonging to kept turns.
-			var keptMsgs []store.Message
-			for _, trn := range kept {
-				keptMsgs = append(keptMsgs, trn.Messages...)
+				// Keep only messages belonging to kept turns.
+				var keptMsgs []store.Message
+				for _, trn := range kept {
+					keptMsgs = append(keptMsgs, trn.Messages...)
+				}
+				activeHistory = keptMsgs
+				summaryMsgs = FormatCompactionSummaryMessages(openSeg.CompactionSummary)
+				historyFlat, historySeqs, historyImgMetas = flattenHistory(activeHistory)
 			}
-			activeHistory = keptMsgs
-			summaryMsgs = FormatCompactionSummaryMessages(openSeg.CompactionSummary)
-			historyFlat, historyImgMetas = flattenHistory(activeHistory)
+		}
+	}
+
+	// Annotate planned local midnight rollover so cache_diag logs Info rather than false-positive Warn
+	// when BuildSystemPrefix's local YYYY-MM-DD rolls over between turns.
+	if reanchorReason == "" && len(activeHistory) > 0 {
+		prevMsg := activeHistory[len(activeHistory)-1]
+		if !prevMsg.CreatedAt.IsZero() {
+			loc, _ := loadLocationOrDefault(activeTZ)
+			if prevMsg.CreatedAt.In(loc).Format("2006-01-02") != now.In(loc).Format("2006-01-02") {
+				reanchorReason = "local_midnight_rollover"
+			}
 		}
 	}
 
@@ -543,7 +575,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		}
 
 		var dynamicSections []string
-		keptOnce, _ := NewOnceBlocks(onceCandidates, earlierRenderedUsers)
+		keptOnce, keptOnceTags := NewOnceBlocks(onceCandidates, earlierRenderedUsers)
 		dynamicSections = append(dynamicSections, keptOnce...)
 
 		// Frozen <time_anchor> for U_N when it has TimeClues or crosses local calendar day vs previous active msg.
@@ -733,18 +765,31 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		}
 
 		dynamicBlock := strings.Join(dynamicSections, "\n\n")
+		var segIDPtr *string
+		if openSeg != nil && strings.TrimSpace(openSeg.ID) != "" {
+			sid := strings.TrimSpace(openSeg.ID)
+			segIDPtr = &sid
+		}
 		candidateTC := store.MessageTurnContext{
 			MessageID:       in.UserMessage.ID,
 			UserID:          in.UserID,
 			BotID:           in.Bot.ID,
+			SegmentID:       segIDPtr,
 			MemoryBlock:     memBlock,
 			DynamicBlock:    dynamicBlock,
 			AttachmentBlock: docBlock,
+			OnceTags:        keptOnceTags,
 		}
 		if strings.TrimSpace(in.UserMessage.ID) != "" {
 			if persisted, _, pErr := a.store.SaveMessageTurnContextOnce(ctx, candidateTC); pErr == nil {
 				savedTC = persisted
 			} else {
+				slog.Warn("persist_message_turn_context_failed",
+					"user_id", in.UserID,
+					"bot_id", in.Bot.ID,
+					"message_id", in.UserMessage.ID,
+					"err", pErr.Error(),
+				)
 				savedTC = candidateTC
 			}
 		} else {
@@ -778,15 +823,31 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 
 	// --- 6. Assemble Final Messages & Apply Batch Image Offloading (at=8, batch=4) ---
 	messages := make([]llm.ChatMessage, 0, len(summaryMsgs)+len(historyFlat)+1)
+	messageSeqs := make([]int64, 0, len(summaryMsgs)+len(historyFlat)+1)
 	allImgMetas := make([][]ImagePartMeta, 0, len(summaryMsgs)+len(historyFlat)+1)
 	for _, sm := range summaryMsgs {
 		messages = append(messages, sm)
+		messageSeqs = append(messageSeqs, 0)
 		allImgMetas = append(allImgMetas, nil)
 	}
 	messages = append(messages, historyFlat...)
+	messageSeqs = append(messageSeqs, historySeqs...)
 	allImgMetas = append(allImgMetas, historyImgMetas...)
 	messages = append(messages, finalUserMsg)
+	messageSeqs = append(messageSeqs, 0)
 	allImgMetas = append(allImgMetas, currImgMetas)
+
+	nextToolSeq := openSeg.ToolOutputsClearedThrough
+	for _, mk := range openSeg.ToolClearMarks {
+		if mk.ToolSeq > nextToolSeq {
+			nextToolSeq = mk.ToolSeq
+		}
+	}
+	for _, s := range messageSeqs {
+		if s > nextToolSeq {
+			nextToolSeq = s
+		}
+	}
 
 	threshold := in.ImageOffloadThreshold
 	if threshold <= 0 {
@@ -836,6 +897,8 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		SystemPrefix:              sysPrefix,
 		SystemDynamic:             "",
 		Messages:                  messages,
+		MessageSeqs:               messageSeqs,
+		NextToolSeq:               nextToolSeq,
 		RecallMeta:                recallMetaPtr,
 		SegmentID:                 openSeg.ID,
 		TopicSwitched:             false,
@@ -1073,7 +1136,7 @@ func BuildSystemPrefix(bot store.Bot, now time.Time, timezone string) string {
 	return sb.String()
 }
 
-func (a *Assembler) resolveOpenSegmentAndHistory(ctx stdctx.Context, in AssembleInput) (*store.TopicSegment, []store.Message, error) {
+func (a *Assembler) resolveOpenSegmentAndHistory(ctx stdctx.Context, in AssembleInput) (*store.TopicSegment, []store.Message, map[string][]store.Attachment, map[string][]store.MessageToolStep, error) {
 	var openSeg *store.TopicSegment
 	if in.IsRetry && in.UserMessage.TopicSegmentID != nil && strings.TrimSpace(*in.UserMessage.TopicSegmentID) != "" {
 		segID := strings.TrimSpace(*in.UserMessage.TopicSegmentID)
@@ -1084,7 +1147,7 @@ func (a *Assembler) resolveOpenSegmentAndHistory(ctx stdctx.Context, in Assemble
 	if openSeg == nil {
 		seg, err := a.store.GetOpenTopicSegment(ctx, in.UserID, in.Bot.ID)
 		if err != nil {
-			return nil, nil, fmt.Errorf("get open topic segment: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("get open topic segment: %w", err)
 		}
 		openSeg = seg
 	}
@@ -1098,9 +1161,16 @@ func (a *Assembler) resolveOpenSegmentAndHistory(ctx stdctx.Context, in Assemble
 			Status:   store.TopicSegmentOpen,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("create initial topic segment: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("create initial topic segment: %w", err)
 		}
-		return &created, nil, nil
+		var attMap map[string][]store.Attachment
+		if strings.TrimSpace(in.UserMessage.ID) != "" {
+			attMap, _ = a.store.ListAttachmentsByMessageIDs(ctx, in.UserID, []string{in.UserMessage.ID})
+		}
+		if attMap == nil {
+			attMap = map[string][]store.Attachment{}
+		}
+		return &created, nil, attMap, map[string][]store.MessageToolStep{}, nil
 	}
 
 	if in.UserMessage.Seq > openSeg.EndSeq {
@@ -1110,16 +1180,24 @@ func (a *Assembler) resolveOpenSegmentAndHistory(ctx stdctx.Context, in Assemble
 		}
 	}
 
-	history, err := a.loadActiveSegmentMessages(ctx, in.UserID, in.Bot.ID, openSeg, in.UserMessage.Seq, in.UserMessage.ID)
+	history, attMap, stepMap, err := a.loadActiveSegmentMessages(ctx, in.UserID, in.Bot.ID, openSeg, in.UserMessage.Seq, in.UserMessage.ID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return openSeg, history, nil
+	return openSeg, history, attMap, stepMap, nil
 }
 
-func (a *Assembler) loadActiveSegmentMessages(ctx stdctx.Context, userID, botID string, seg *store.TopicSegment, beforeSeq int64, excludeMsgID string) ([]store.Message, error) {
+func (a *Assembler) loadActiveSegmentMessages(ctx stdctx.Context, userID, botID string, seg *store.TopicSegment, beforeSeq int64, excludeMsgID string) ([]store.Message, map[string][]store.Attachment, map[string][]store.MessageToolStep, error) {
+	loadCurrAttsOnly := func() map[string][]store.Attachment {
+		if strings.TrimSpace(excludeMsgID) != "" {
+			if m, err := a.store.ListAttachmentsByMessageIDs(ctx, userID, []string{excludeMsgID}); err == nil && m != nil {
+				return m
+			}
+		}
+		return map[string][]store.Attachment{}
+	}
 	if seg == nil {
-		return nil, nil
+		return nil, loadCurrAttsOnly(), map[string][]store.MessageToolStep{}, nil
 	}
 	fromSeq := seg.StartSeq
 	if fromSeq <= 0 {
@@ -1130,18 +1208,21 @@ func (a *Assembler) loadActiveSegmentMessages(ctx stdctx.Context, userID, botID 
 	}
 	toSeq := beforeSeq - 1
 	if beforeSeq > 0 && toSeq < fromSeq {
-		return nil, nil
+		return nil, loadCurrAttsOnly(), map[string][]store.MessageToolStep{}, nil
 	}
 
 	raw, err := a.store.ListMessagesBySeqRange(ctx, userID, botID, fromSeq, toSeq)
 	if err != nil {
-		return nil, fmt.Errorf("list active segment messages: %w", err)
+		return nil, nil, nil, fmt.Errorf("list active segment messages: %w", err)
 	}
 	if len(raw) == 0 {
-		return nil, nil
+		return nil, loadCurrAttsOnly(), map[string][]store.MessageToolStep{}, nil
 	}
 
-	rawIDs := make([]string, 0, len(raw))
+	rawIDs := make([]string, 0, len(raw)+1)
+	if strings.TrimSpace(excludeMsgID) != "" {
+		rawIDs = append(rawIDs, excludeMsgID)
+	}
 	assistantIDs := make([]string, 0, len(raw))
 	for _, m := range raw {
 		rawIDs = append(rawIDs, m.ID)
@@ -1150,7 +1231,13 @@ func (a *Assembler) loadActiveSegmentMessages(ctx stdctx.Context, userID, botID 
 		}
 	}
 	attMap, _ := a.store.ListAttachmentsByMessageIDs(ctx, userID, rawIDs)
+	if attMap == nil {
+		attMap = map[string][]store.Attachment{}
+	}
 	stepMap, _ := a.store.ListMessageToolStepsByAssistantIDs(ctx, userID, botID, assistantIDs)
+	if stepMap == nil {
+		stepMap = map[string][]store.MessageToolStep{}
+	}
 
 	filtered := make([]store.Message, 0, len(raw))
 	for _, m := range raw {
@@ -1171,7 +1258,7 @@ func (a *Assembler) loadActiveSegmentMessages(ctx stdctx.Context, userID, botID 
 		}
 		filtered = append(filtered, m)
 	}
-	return filtered, nil
+	return filtered, attMap, stepMap, nil
 }
 
 // buildQuoteAnchor builds the quoted message context (2,000 token budget, including headers).

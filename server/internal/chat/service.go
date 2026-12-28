@@ -1391,6 +1391,8 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
 		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
 		InitialToolClearMarks:   asmOut.ToolClearMarks,
+		MessageSeqs:             asmOut.MessageSeqs,
+		NextToolSeq:             asmOut.NextToolSeq,
 		PrefixDiagCache:         s.prefixDiagCache,
 		ReanchorReason:          asmOut.ReanchorReason,
 		CompactionState:         asmOut.CompactionState,
@@ -1400,7 +1402,14 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				wt := clearedThrough
-				_, _ = s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, asmOut.SegmentID, nil, &wt)
+				if _, err := s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, asmOut.SegmentID, nil, &wt); err != nil {
+					slog.Warn("persist_topic_segment_watermark_failed",
+						"user_id", bot.UserID,
+						"bot_id", bot.ID,
+						"segment_id", asmOut.SegmentID,
+						"err", err,
+					)
+				}
 			}
 		},
 		OnToolClearMark: s.makeToolClearMarkRecorder(bot.UserID, asmOut.SegmentID),
@@ -1408,7 +1417,14 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			if asmOut.SegmentID != "" && len(loaded) > 0 {
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
-				_, _ = s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, asmOut.SegmentID, loaded, nil)
+				if _, err := s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, asmOut.SegmentID, loaded, nil); err != nil {
+					slog.Warn("persist_topic_segment_loaded_tools_failed",
+						"user_id", bot.UserID,
+						"bot_id", bot.ID,
+						"segment_id", asmOut.SegmentID,
+						"err", err,
+					)
+				}
 			}
 		},
 		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
@@ -1450,7 +1466,14 @@ func (s *Service) makeToolClearMarkRecorder(userID, segmentID string) func(conte
 		}
 		tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = s.store.AppendTopicSegmentToolClearMark(tCtx, userID, segmentID, mark)
+		if err := s.store.AppendTopicSegmentToolClearMark(tCtx, userID, segmentID, mark); err != nil {
+			slog.Warn("persist_topic_segment_tool_clear_mark_failed",
+				"user_id", userID,
+				"segment_id", segmentID,
+				"tool_call_id", mark.ToolCallID,
+				"err", err,
+			)
+		}
 	}
 }
 
@@ -1464,7 +1487,14 @@ func (s *Service) recordTurnPromptTelemetry(userID, segmentID, prevCompactionSta
 	tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	nextState := chatctx.NextCompactionState(prevCompactionState, result.LastPromptInputTokens, int64(triggerTokens), wasCompacted)
-	_ = s.store.UpdateTopicSegmentPromptTelemetry(tCtx, userID, segmentID, result.LastPromptInputTokens, result.LastPromptEstTokens, wasCompacted, nextState)
+	if err := s.store.UpdateTopicSegmentPromptTelemetry(tCtx, userID, segmentID, result.LastPromptInputTokens, result.LastPromptEstTokens, wasCompacted, nextState); err != nil {
+		slog.Warn("persist_topic_segment_prompt_telemetry_failed",
+			"user_id", userID,
+			"segment_id", segmentID,
+			"next_state", nextState,
+			"err", err,
+		)
+	}
 }
 
 func (s *Service) persistMessageToolSteps(userID, botID, assistantMsgID string, steps []store.MessageToolStep) {
@@ -1473,7 +1503,15 @@ func (s *Service) persistMessageToolSteps(userID, botID, assistantMsgID string, 
 	}
 	tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = s.store.SaveMessageToolSteps(tCtx, userID, botID, assistantMsgID, steps)
+	if err := s.store.SaveMessageToolSteps(tCtx, userID, botID, assistantMsgID, steps); err != nil {
+		slog.Warn("persist_message_tool_steps_failed",
+			"user_id", userID,
+			"bot_id", botID,
+			"assistant_message_id", assistantMsgID,
+			"step_count", len(steps),
+			"err", err,
+		)
+	}
 }
 
 // appendResumedToolResultsToSteps appends resolved RoleTool messages (from approval execution,
