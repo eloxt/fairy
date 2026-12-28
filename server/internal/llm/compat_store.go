@@ -36,6 +36,7 @@ const (
 	ParamInclude              CompatParam = "include"
 	ParamContextManagement    CompatParam = "context_management"
 	ParamResponsesUnsupported CompatParam = "responses_unsupported"
+	ParamNativePDFUnsupported CompatParam = "native_pdf_unsupported"
 )
 
 const (
@@ -55,6 +56,7 @@ var allowedCompatParams = map[CompatParam]bool{
 	ParamInclude:              true,
 	ParamContextManagement:    true,
 	ParamResponsesUnsupported: true,
+	ParamNativePDFUnsupported: true,
 }
 
 // IsAllowedCompatParam reports whether p is in the strict system-optional downgrade whitelist.
@@ -164,6 +166,12 @@ func compatStoreKey(model store.Model) string {
 	return providerCompatKeyPrefix + hex.EncodeToString(sum[:16])
 }
 
+// CompatModelKey returns the anonymized per-(provider, baseURL, modelID) cache key
+// used by ProviderCompatStore (format: "fairy:llm_compat:<sha256[:16]>").
+func CompatModelKey(model store.Model) string {
+	return compatStoreKey(model)
+}
+
 func (s *ProviderCompatStore) now() time.Time {
 	if s != nil && s.nowFn != nil {
 		return s.nowFn().UTC()
@@ -186,7 +194,13 @@ func (s *ProviderCompatStore) GetRefused(ctx context.Context, model store.Model)
 	if s == nil {
 		return nil
 	}
-	key := compatStoreKey(model)
+	return s.getRefusedByKey(ctx, compatStoreKey(model))
+}
+
+func (s *ProviderCompatStore) getRefusedByKey(ctx context.Context, key string) map[CompatParam]bool {
+	if s == nil || !strings.HasPrefix(key, providerCompatKeyPrefix) {
+		return nil
+	}
 	now := s.now()
 
 	s.mu.Lock()
@@ -238,10 +252,28 @@ func (s *ProviderCompatStore) IsRefused(ctx context.Context, model store.Model, 
 	return refused[param]
 }
 
+// IsRefusedByKey reports whether param has been recorded as refused for a precomputed compat key.
+func (s *ProviderCompatStore) IsRefusedByKey(ctx context.Context, modelKey string, param CompatParam) bool {
+	if s == nil || !IsAllowedCompatParam(param) {
+		return false
+	}
+	refused := s.getRefusedByKey(ctx, modelKey)
+	return refused[param]
+}
+
 // MarkRefused records one or more system-optional params as refused for (baseURL, modelID).
 // Unknown/non-whitelisted params are silently ignored to protect user business fields.
 func (s *ProviderCompatStore) MarkRefused(ctx context.Context, model store.Model, params ...CompatParam) {
 	if s == nil || len(params) == 0 {
+		return
+	}
+	s.MarkRefusedByKey(ctx, compatStoreKey(model), params...)
+}
+
+// MarkRefusedByKey records one or more whitelisted compat params as refused using an existing
+// compat key produced by CompatModelKey.
+func (s *ProviderCompatStore) MarkRefusedByKey(ctx context.Context, key string, params ...CompatParam) {
+	if s == nil || len(params) == 0 || !strings.HasPrefix(key, providerCompatKeyPrefix) {
 		return
 	}
 	var valid []CompatParam
@@ -254,7 +286,6 @@ func (s *ProviderCompatStore) MarkRefused(ctx context.Context, model store.Model
 		return
 	}
 
-	key := compatStoreKey(model)
 	now := s.now()
 
 	merged := make(map[CompatParam]struct{}, len(valid))

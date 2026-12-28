@@ -106,6 +106,7 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 		endpoint += "&key=" + url.QueryEscape(apiKey)
 	}
 
+	hasDoc := HasDocumentInput(req.Messages)
 	payload := map[string]any{
 		"contents": buildGeminiContents(req.Messages),
 	}
@@ -179,6 +180,9 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 		if refused := DetectRefusedParams(resp.StatusCode, detail, sentParams); len(refused) > 0 {
 			return nil, &ParamRefusedError{StatusCode: resp.StatusCode, Params: refused, Detail: detail}
 		}
+		if hasDoc && isNativePDFUnsupportedError(resp.StatusCode, detail) {
+			return nil, newNativePDFUnsupportedError("gemini", req.Model, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("gemini API error %d: %s", resp.StatusCode, detail)
 	}
 
@@ -186,7 +190,7 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 	go func() {
 		defer close(out)
 		defer resp.Body.Close()
-		parseGeminiSSE(ctx, resp.Body, sentParams, out)
+		parseGeminiSSE(ctx, resp.Body, sentParams, hasDoc, req.Model, out)
 	}()
 	return out, nil
 }
@@ -224,6 +228,21 @@ func buildGeminiContents(msgs []ChatMessage) []map[string]any {
 						mt := strings.TrimSpace(part.MIMEType)
 						if mt == "" {
 							mt = "image/jpeg"
+						}
+						appendUserPart(map[string]any{
+							"inline_data": map[string]any{
+								"mime_type": mt,
+								"data":      base64.StdEncoding.EncodeToString(part.Data),
+							},
+						})
+						added = true
+					case ContentPartDocument:
+						if len(part.Data) == 0 {
+							continue
+						}
+						mt := strings.TrimSpace(part.MIMEType)
+						if mt == "" {
+							mt = "application/pdf"
 						}
 						appendUserPart(map[string]any{
 							"inline_data": map[string]any{
@@ -390,7 +409,7 @@ func geminiMinimalThinkingBudget(modelID string) (int, bool) {
 	return 0, true
 }
 
-func parseGeminiSSE(ctx context.Context, r io.Reader, sentParams map[CompatParam]bool, out chan<- StreamChunk) {
+func parseGeminiSSE(ctx context.Context, r io.Reader, sentParams map[CompatParam]bool, hasDoc bool, model store.Model, out chan<- StreamChunk) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
@@ -482,10 +501,15 @@ func parseGeminiSSE(ctx context.Context, r io.Reader, sentParams map[CompatParam
 			continue
 		}
 		if resp.Error != nil && strings.TrimSpace(resp.Error.Message) != "" {
-			msg := strings.TrimSpace(resp.Error.Message)
+			msg := redactGeminiKeyInText(strings.TrimSpace(resp.Error.Message))
+			safeData := redactGeminiKeyInText(data)
 			if !emittedAny {
-				if refused := DetectRefusedParams(200, data, sentParams); len(refused) > 0 {
+				if refused := DetectRefusedParams(200, safeData, sentParams); len(refused) > 0 {
 					send(StreamChunk{Err: &ParamRefusedError{StatusCode: 200, Params: refused, Detail: msg}})
+					return
+				}
+				if hasDoc && isNativePDFUnsupportedError(http.StatusOK, safeData) {
+					send(StreamChunk{Err: newNativePDFUnsupportedError("gemini", model, http.StatusOK)})
 					return
 				}
 				if resp.Error.Code == http.StatusTooManyRequests || IsRateLimitText(msg) {
