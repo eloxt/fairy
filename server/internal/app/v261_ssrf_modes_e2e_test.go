@@ -313,3 +313,142 @@ func TestV261_EnvPresets_BackwardCompat_And_ClusterBusHotReload(t *testing.T) {
 	}
 	t.Fatalf("expected cluster bus listener to hot-reload outbound SSRF policy, got %+v", ssrfguard.GetGlobalPolicy())
 }
+
+func TestV261_AdminGlobalMCPLastError_SanitizedForNormalUserConnections(t *testing.T) {
+	t.Cleanup(func() { ssrfguard.SetGlobalPolicy(ssrfguard.DefaultOutboundPolicy()) })
+	ssrfguard.SetGlobalPolicy(ssrfguard.DefaultOutboundPolicy())
+
+	env := newTestEnv(t)
+	ownerAuth := env.loginOwner(t)
+
+	// Register and approve a normal member user.
+	regResp, regRaw := env.doJSON(t, http.MethodPost, "/v1/auth/register", "", protocol.RegisterRequest{
+		Email:    "member-lasterr@example.com",
+		Password: "password1234",
+		Nickname: "MemberLastErr",
+	})
+	if regResp.StatusCode != http.StatusCreated {
+		t.Fatalf("register member failed status=%d body=%s", regResp.StatusCode, string(regRaw))
+	}
+	memberUser := decodeEnvelope[protocol.RegisterResponse](t, regRaw).Data.User
+	if appResp, appRaw := env.doJSON(t, http.MethodPost, "/v1/admin/users/"+memberUser.ID+"/approve", ownerAuth.AccessToken, nil); appResp.StatusCode != http.StatusOK {
+		t.Fatalf("approve member failed status=%d body=%s", appResp.StatusCode, string(appRaw))
+	}
+	loginResp, loginRaw := env.doJSON(t, http.MethodPost, "/v1/auth/login", "", protocol.LoginRequest{
+		Email:    "member-lasterr@example.com",
+		Password: "password1234",
+	})
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("login member failed status=%d body=%s", loginResp.StatusCode, string(loginRaw))
+	}
+	memberAuth := decodeEnvelope[protocol.AuthTokenResponse](t, loginRaw).Data
+
+	// Build a service sharing the same store whose DNS resolves public domains to Fake-IP 198.18.0.10.
+	fakeIPResolver := func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.18.0.10")}, nil
+	}
+	fakeApp, err := app.NewWithOptions(config.Config{
+		Env:       "test",
+		Mode:      config.ModeAll,
+		JWTSecret: "test-secret",
+	}, env.store, env.bus, env.cache, app.Options{
+		ConnectorMCPSafety: &connector.MCPSafetyOverride{
+			Resolver: fakeIPResolver,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWithOptions: %v", err)
+	}
+
+	ctx := context.Background()
+	enabledTrue := true
+	// 1. Admin creates a global shared MCP server and runs TestAdminMCPServer in strict mode -> stores admin diagnostic LastError.
+	created, err := fakeApp.ConnectorSvc.CreateAdminMCPServer(ctx, protocol.CreateMCPServerRequest{
+		Name:        "Shared FakeIP MCP",
+		EndpointURL: "https://mcp.example.com/mcp",
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		AuthType:    protocol.MCPAuthNone,
+		IsEnabled:   &enabledTrue,
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminMCPServer: %v", err)
+	}
+	testRes, err := fakeApp.ConnectorSvc.TestAdminMCPServer(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("TestAdminMCPServer: %v", err)
+	}
+	if testRes.OK {
+		t.Fatalf("expected TestAdminMCPServer to fail in strict mode against Fake-IP")
+	}
+	if !strings.Contains(testRes.Server.LastError, "管理后台 → 系统 → 出站网络防护") || !strings.Contains(testRes.Server.LastError, "198.18.x.x") {
+		t.Fatalf("expected admin view to retain transparent proxy diagnostic hint, got %q", testRes.Server.LastError)
+	}
+
+	// 2. Normal user queries GET /v1/connections -> LastError MUST be sanitized and MUST NOT leak any admin/Fake-IP strings!
+	connResp, connRaw := env.doJSON(t, http.MethodGet, "/v1/connections", memberAuth.AccessToken, nil)
+	if connResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/connections status=%d body=%s", connResp.StatusCode, string(connRaw))
+	}
+	connBody := string(connRaw)
+	forbidden := []string{"198.18", "fc00", "sing-box", "Clash", "Mihomo", "Fake-IP", "管理后台", "SSRF"}
+	for _, needle := range forbidden {
+		if strings.Contains(connBody, needle) {
+			t.Fatalf("normal user GET /v1/connections leaked forbidden string %q in body: %s", needle, connBody)
+		}
+	}
+	overview := decodeEnvelope[protocol.ConnectionsOverviewResponse](t, connRaw).Data
+	if len(overview.SharedMCPServers) != 1 {
+		t.Fatalf("expected 1 shared MCP server, got %d", len(overview.SharedMCPServers))
+	}
+	if overview.SharedMCPServers[0].LastError != "服务暂不可用，请联系管理员" {
+		t.Fatalf("expected sanitized LastError for normal user, got %q", overview.SharedMCPServers[0].LastError)
+	}
+
+	// 3. SetUserSharedMCPPreference response also sanitizes LastError for normal users.
+	prefDTO, err := fakeApp.ConnectorSvc.SetUserSharedMCPPreference(ctx, memberUser.ID, created.ID, true)
+	if err != nil {
+		t.Fatalf("SetUserSharedMCPPreference: %v", err)
+	}
+	if prefDTO.LastError != "服务暂不可用，请联系管理员" {
+		t.Fatalf("expected sanitized LastError from SetUserSharedMCPPreference, got %q", prefDTO.LastError)
+	}
+
+	// 4. Admin view (GET /v1/admin/connections/mcp-servers) still preserves the full admin diagnostic LastError.
+	adminMCPResp, adminMCPRaw := env.doJSON(t, http.MethodGet, "/v1/admin/connections/mcp-servers", ownerAuth.AccessToken, nil)
+	if adminMCPResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/admin/connections/mcp-servers status=%d body=%s", adminMCPResp.StatusCode, string(adminMCPRaw))
+	}
+	if !strings.Contains(string(adminMCPRaw), "管理后台 → 系统 → 出站网络防护") {
+		t.Fatalf("expected admin MCP list to still see diagnostic LastError, got %s", string(adminMCPRaw))
+	}
+
+	// 5. Personal user MCP test against Fake-IP in strict mode never leaks admin diagnostics.
+	if _, err := fakeApp.ConnectorSvc.UpdatePersonalMCPPolicy(ctx, protocol.PersonalMCPPolicyDTO{
+		AllowPersonalMCP: true,
+		MaxPerUser:       5,
+	}); err != nil {
+		t.Fatalf("UpdatePersonalMCPPolicy: %v", err)
+	}
+	userMCP, err := fakeApp.ConnectorSvc.CreateUserMCPServer(ctx, memberUser.ID, protocol.CreateMCPServerRequest{
+		Name:        "My FakeIP MCP",
+		EndpointURL: "https://personal.example.com/mcp",
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		AuthType:    protocol.MCPAuthNone,
+		IsEnabled:   &enabledTrue,
+	})
+	if err != nil {
+		t.Fatalf("CreateUserMCPServer: %v", err)
+	}
+	userTestRes, err := fakeApp.ConnectorSvc.TestUserMCPServer(ctx, memberUser.ID, userMCP.ID)
+	if err != nil {
+		t.Fatalf("TestUserMCPServer: %v", err)
+	}
+	if userTestRes.OK {
+		t.Fatalf("expected TestUserMCPServer to fail in strict mode against Fake-IP")
+	}
+	for _, needle := range forbidden {
+		if strings.Contains(userTestRes.Message, needle) || strings.Contains(userTestRes.Server.LastError, needle) {
+			t.Fatalf("personal MCP test leaked forbidden string %q: msg=%q lastErr=%q", needle, userTestRes.Message, userTestRes.Server.LastError)
+		}
+	}
+}

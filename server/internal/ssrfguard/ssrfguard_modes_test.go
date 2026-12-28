@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -81,6 +84,8 @@ func TestParseAndValidateFakeIPCIDRs_Matrix(t *testing.T) {
 		{"multicast_ipv4", "224.0.0.0/4"},
 		{"multicast_ipv6", "ff00::/8"},
 		{"ipv4_mapped_ipv6", "::ffff:198.18.0.0/111"},
+		{"ipv4_mapped_prefix_exact", "::ffff:0:0/96"},
+		{"ipv4_mapped_supernet_slash95", "::fffe:0:0/95"},
 	}
 	for _, tc := range invalidCases {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
@@ -453,4 +458,153 @@ func TestGlobalPolicy_HotSwitchConcurrencyRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestSafeHTTPClient_KeepAlivePoolRotatedOnGlobalPolicyTighten(t *testing.T) {
+	t.Cleanup(func() { SetGlobalPolicy(DefaultOutboundPolicy()) })
+
+	var newConns atomic.Int32
+	var reqCount atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	parsed, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+	targetURL := "http://keepalive.example.com:" + parsed.Port() + "/ping"
+
+	client := NewSafeHTTPClient(Options{
+		AllowInsecureHTTP: true,
+		DisableProxy:      true,
+		Resolver: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		},
+	})
+
+	basicPol, err := NewOutboundPolicy(ModeBasic, DefaultFakeIPCIDRs)
+	if err != nil {
+		t.Fatalf("basic policy: %v", err)
+	}
+	SetGlobalPolicy(basicPol)
+
+	// 1. Establish and reuse a Keep-Alive connection in basic mode.
+	for i := 0; i < 2; i++ {
+		resp, doErr := client.Get(targetURL)
+		if doErr != nil {
+			t.Fatalf("basic mode request #%d failed: %v", i+1, doErr)
+		}
+		_, _ = ReadLimitedBody(resp.Body, 1024)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("basic mode request #%d status=%d", i+1, resp.StatusCode)
+		}
+	}
+	if reqCount.Load() != 2 || newConns.Load() != 1 {
+		t.Fatalf("expected 2 requests reusing 1 keep-alive connection, got reqs=%d conns=%d", reqCount.Load(), newConns.Load())
+	}
+
+	// 2. Hot-tighten global policy to strict -> next request on SAME client MUST NOT reuse idle connection!
+	SetGlobalPolicy(DefaultOutboundPolicy())
+	if resp, doErr := client.Get(targetURL); !errors.Is(doErr, ErrSSRFBlocked) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("expected strict hot-tighten to immediately block pooled keep-alive client, got resp=%v err=%v", resp, doErr)
+	}
+	if reqCount.Load() != 2 {
+		t.Fatalf("strict mode leaked request to server via keep-alive pool: reqCount=%d", reqCount.Load())
+	}
+
+	// 3. Re-open basic -> succeeds; then tighten to transparent_proxy -> loopback 127.0.0.1 immediately blocked!
+	SetGlobalPolicy(basicPol)
+	resp, doErr := client.Get(targetURL)
+	if doErr != nil {
+		t.Fatalf("basic mode reopen failed: %v", doErr)
+	}
+	_, _ = ReadLimitedBody(resp.Body, 1024)
+	_ = resp.Body.Close()
+	if reqCount.Load() != 3 {
+		t.Fatalf("expected reqCount=3 after basic reopen, got %d", reqCount.Load())
+	}
+
+	tpPol, err := NewOutboundPolicy(ModeTransparentProxy, DefaultFakeIPCIDRs)
+	if err != nil {
+		t.Fatalf("tp policy: %v", err)
+	}
+	SetGlobalPolicy(tpPol)
+	if resp2, doErr2 := client.Get(targetURL); !errors.Is(doErr2, ErrSSRFBlocked) {
+		if resp2 != nil {
+			_ = resp2.Body.Close()
+		}
+		t.Fatalf("expected transparent_proxy hot-tighten to block loopback on pooled client, got resp=%v err=%v", resp2, doErr2)
+	}
+	if reqCount.Load() != 3 {
+		t.Fatalf("transparent_proxy leaked loopback request via keep-alive pool: reqCount=%d", reqCount.Load())
+	}
+}
+
+func TestCheckResolvedIP_FakeIPStillEnforcesAllowInsecureHTTPFalse(t *testing.T) {
+	ctx := context.Background()
+	tpPol, err := NewOutboundPolicy(ModeTransparentProxy, DefaultFakeIPCIDRs)
+	if err != nil {
+		t.Fatalf("tp policy: %v", err)
+	}
+	strictPol := DefaultOutboundPolicy()
+
+	for _, fakeIP := range []string{"198.18.0.10", "fc00::10"} {
+		resolver := func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr(fakeIP)}, nil
+		}
+		// AllowInsecureHTTP=false + http:// + Fake-IP MUST be blocked in transparent_proxy!
+		if _, rErr := ResolveAndCheckHostForScheme(ctx, "api.example.com", "http", Options{
+			AllowPrivate:      false,
+			AllowInsecureHTTP: false,
+			Policy:            &tpPol,
+			Resolver:          resolver,
+		}); !errors.Is(rErr, ErrSSRFBlocked) {
+			t.Fatalf("expected http:// + AllowInsecureHTTP=false + Fake-IP (%s) blocked in transparent_proxy, got %v", fakeIP, rErr)
+		}
+		// Same Fake-IP over https:// MUST succeed!
+		if _, rErr := ResolveAndCheckHostForScheme(ctx, "api.example.com", "https", Options{
+			AllowPrivate:      false,
+			AllowInsecureHTTP: false,
+			Policy:            &tpPol,
+			Resolver:          resolver,
+		}); rErr != nil {
+			t.Fatalf("expected https:// + Fake-IP (%s) allowed in transparent_proxy, got %v", fakeIP, rErr)
+		}
+		// Same Fake-IP over http:// with AllowInsecureHTTP=true MUST succeed!
+		if _, rErr := ResolveAndCheckHostForScheme(ctx, "api.example.com", "http", Options{
+			AllowPrivate:      false,
+			AllowInsecureHTTP: true,
+			Policy:            &tpPol,
+			Resolver:          resolver,
+		}); rErr != nil {
+			t.Fatalf("expected http:// + AllowInsecureHTTP=true + Fake-IP (%s) allowed in transparent_proxy, got %v", fakeIP, rErr)
+		}
+	}
+
+	// Legacy AllowFakeIPBenchmarkNet=true MUST also still enforce AllowInsecureHTTP=false!
+	if _, rErr := ResolveAndCheckHostForScheme(ctx, "api.example.com", "http", Options{
+		AllowPrivate:            false,
+		AllowInsecureHTTP:       false,
+		AllowFakeIPBenchmarkNet: true,
+		Policy:                  &strictPol,
+		Resolver: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("198.18.0.10")}, nil
+		},
+	}); !errors.Is(rErr, ErrSSRFBlocked) {
+		t.Fatalf("expected http:// + AllowInsecureHTTP=false + AllowFakeIPBenchmarkNet blocked, got %v", rErr)
+	}
 }

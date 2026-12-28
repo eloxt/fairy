@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/eloxt/fairy/server/internal/auth"
@@ -44,6 +45,7 @@ type Service struct {
 	discoveryHTTPClient   *http.Client
 	secretKey             string
 	outboundSSRFEnvPreset ssrfguard.OutboundPolicy
+	ssrfSyncMu            sync.Mutex
 	onUserDisabled        func(context.Context, string)
 	onModelUpdated        func(context.Context, store.Model)
 	overflowStatsFn       func(context.Context) (*protocol.ToolOverflowStatsDTO, error)
@@ -159,6 +161,8 @@ func (s *Service) LoadEffectiveOutboundSSRFPolicy(ctx context.Context) ssrfguard
 
 // SyncGlobalOutboundSSRFPolicy loads the effective outbound SSRF policy and applies it atomically to ssrfguard.
 func (s *Service) SyncGlobalOutboundSSRFPolicy(ctx context.Context) ssrfguard.OutboundPolicy {
+	s.ssrfSyncMu.Lock()
+	defer s.ssrfSyncMu.Unlock()
 	pol := s.LoadEffectiveOutboundSSRFPolicy(ctx)
 	ssrfguard.SetGlobalPolicy(pol)
 	return pol
@@ -1179,7 +1183,13 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 				Mode:        updated.Mode,
 				FakeIPCIDRs: updated.FakeIPCIDRsRaw,
 			})
-			_ = s.bus.Publish(ctx, realtime.OutboundSSRFUpdatedChannel(), payload)
+			if pubErr := s.bus.Publish(ctx, realtime.OutboundSSRFUpdatedChannel(), payload); pubErr != nil {
+				slog.Warn("failed to publish outbound SSRF policy update",
+					"channel", realtime.OutboundSSRFUpdatedChannel(),
+					"mode", updated.Mode,
+					"error", pubErr,
+				)
+			}
 		}
 		actorID := ""
 		if p, ok := auth.PrincipalFromContext(ctx); ok {

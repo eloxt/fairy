@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -63,6 +64,7 @@ func (p OutboundPolicy) clone() OutboundPolicy {
 var (
 	defaultFakeIPPrefixes = mustParsePrefixes("198.18.0.0/15", "fc00::/18")
 	globalPolicy          atomic.Pointer[OutboundPolicy]
+	globalPolicyGen       atomic.Uint64
 )
 
 // DefaultOutboundPolicy returns the default strict outbound SSRF policy with standard Fake-IP CIDRs.
@@ -82,10 +84,12 @@ func GetGlobalPolicy() OutboundPolicy {
 	return DefaultOutboundPolicy()
 }
 
-// SetGlobalPolicy atomically replaces the runtime outbound SSRF policy snapshot for all outbound paths.
+// SetGlobalPolicy atomically replaces the runtime outbound SSRF policy snapshot for all outbound paths
+// and increments the policy generation counter so long-lived HTTP clients rotate idle connection pools.
 func SetGlobalPolicy(p OutboundPolicy) {
 	norm := normalizePolicy(p)
 	globalPolicy.Store(&norm)
+	globalPolicyGen.Add(1)
 }
 
 // NewOutboundPolicy validates mode and rawCIDRs and builds a canonical immutable OutboundPolicy.
@@ -167,6 +171,7 @@ var forbiddenFakeIPOverlapPrefixes = []forbiddenOverlapRule{
 	{netip.MustParsePrefix("127.0.0.0/8"), "本机回环网段 127.0.0.0/8"},
 	{netip.MustParsePrefix("::1/128"), "IPv6 本机回环地址 ::1/128"},
 	{netip.MustParsePrefix("::/96"), "IPv4 兼容 IPv6 网段 ::/96"},
+	{netip.MustParsePrefix("::ffff:0:0/96"), "IPv4 映射 IPv6 网段 ::ffff:0:0/96"},
 	{netip.MustParsePrefix("169.254.0.0/16"), "云元数据与链路本地网段 169.254.0.0/16"},
 	{netip.MustParsePrefix("100.100.100.200/32"), "阿里云元数据地址 100.100.100.200/32"},
 	{netip.MustParsePrefix("fd00:ec2::254/128"), "AWS IPv6 元数据地址 fd00:ec2::254/128"},
@@ -722,14 +727,16 @@ func checkResolvedIP(rawIP netip.Addr, host, scheme string, isLiteral bool, opts
 		return ip, nil
 	}
 	if !opts.AllowPrivate && IsBlockedIP(ip) {
+		allowedByFakeIP := false
 		if !isLiteral {
 			if policy.Mode == ModeTransparentProxy && matchesAnyPrefix(ip, policy.FakeIPPrefixes) {
-				return ip, nil
+				allowedByFakeIP = true
+			} else if opts.AllowFakeIPBenchmarkNet && fakeIPBenchmarkPrefix.Contains(ip) {
+				allowedByFakeIP = true
 			}
-			if opts.AllowFakeIPBenchmarkNet && fakeIPBenchmarkPrefix.Contains(ip) {
-				return ip, nil
-			}
-			if policy.Mode == ModeStrict && (matchesAnyPrefix(ip, defaultFakeIPPrefixes) || matchesAnyPrefix(ip, policy.FakeIPPrefixes)) {
+		}
+		if !allowedByFakeIP {
+			if !isLiteral && policy.Mode == ModeStrict && (matchesAnyPrefix(ip, defaultFakeIPPrefixes) || matchesAnyPrefix(ip, policy.FakeIPPrefixes)) {
 				slog.Warn("ssrfguard blocked DNS-resolved Fake-IP in strict mode; if transparent proxy (sing-box/Clash/Mihomo) is enabled, switch to transparent_proxy in Admin -> System -> Outbound Network Protection",
 					"host", host, "ip", ip.String(), "mode", policy.Mode)
 				return netip.Addr{}, &blockedError{
@@ -738,8 +745,8 @@ func checkResolvedIP(rawIP netip.Addr, host, scheme string, isLiteral bool, opts
 					detail:   "fake-ip blocked in strict mode",
 				}
 			}
+			return netip.Addr{}, newBlockedError(MsgPrivateNotAllowed, "private ip blocked")
 		}
-		return netip.Addr{}, newBlockedError(MsgPrivateNotAllowed, "private ip blocked")
 	}
 	if strings.EqualFold(scheme, "http") && !opts.AllowInsecureHTTP {
 		if !opts.AllowPrivate || !opts.AllowHTTPForPrivate {
@@ -832,54 +839,62 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 		KeepAlive: 30 * time.Second,
 	}
 
-	baseTransport := &http.Transport{
-		Proxy:                 proxyFn,
-		TLSHandshakeTimeout:   opts.TLSHandshakeTimeout,
-		ResponseHeaderTimeout: opts.ResponseHeaderTimeout,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		IdleConnTimeout:       60 * time.Second,
-		TLSClientConfig:       opts.TLSClientConfig,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// When dialing a configured Homelab proxy, the target URL has already been
-			// validated & DNS-checked in safeRoundTripper before delegating to Transport.
-			if allowedProxyAddr, ok := ctx.Value(proxyCtxKey{}).(string); ok && allowedProxyAddr != "" && addr == allowedProxyAddr {
-				return dialer.DialContext(ctx, network, addr)
-			}
-
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, newBlockedError(MsgInvalidURL, fmt.Sprintf("invalid dial address %q", addr))
-			}
-			scheme, _ := ctx.Value(schemeCtxKey{}).(string)
-			if scheme == "" {
-				scheme = "https"
-			}
-			// Single-resolution DNS Pinning: resolve once, validate 100% of IPs against scheme & opts,
-			// and dial the verified IP literal directly (zero TOCTOU window).
-			ips, err := ResolveAndCheckHostForScheme(ctx, host, scheme, opts)
-			if err != nil {
-				return nil, err
-			}
-			var lastErr error
-			for _, ip := range ips {
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				if dialErr == nil {
-					return conn, nil
+	newTransport := func() *http.Transport {
+		var tlsCfg *tls.Config
+		if opts.TLSClientConfig != nil {
+			tlsCfg = opts.TLSClientConfig.Clone()
+		}
+		return &http.Transport{
+			Proxy:                 proxyFn,
+			TLSHandshakeTimeout:   opts.TLSHandshakeTimeout,
+			ResponseHeaderTimeout: opts.ResponseHeaderTimeout,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          32,
+			IdleConnTimeout:       60 * time.Second,
+			TLSClientConfig:       tlsCfg,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				// When dialing a configured Homelab proxy, the target URL has already been
+				// validated & DNS-checked in safeRoundTripper before delegating to Transport.
+				if allowedProxyAddr, ok := ctx.Value(proxyCtxKey{}).(string); ok && allowedProxyAddr != "" && addr == allowedProxyAddr {
+					return dialer.DialContext(ctx, network, addr)
 				}
-				lastErr = dialErr
-			}
-			if lastErr == nil {
-				lastErr = newBlockedError(MsgBlockedSecurity, "no reachable verified IP")
-			}
-			return nil, lastErr
-		},
+
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, newBlockedError(MsgInvalidURL, fmt.Sprintf("invalid dial address %q", addr))
+				}
+				scheme, _ := ctx.Value(schemeCtxKey{}).(string)
+				if scheme == "" {
+					scheme = "https"
+				}
+				// Single-resolution DNS Pinning: resolve once, validate 100% of IPs against scheme & opts,
+				// and dial the verified IP literal directly (zero TOCTOU window).
+				ips, err := ResolveAndCheckHostForScheme(ctx, host, scheme, opts)
+				if err != nil {
+					return nil, err
+				}
+				var lastErr error
+				for _, ip := range ips {
+					conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+					if dialErr == nil {
+						return conn, nil
+					}
+					lastErr = dialErr
+				}
+				if lastErr == nil {
+					lastErr = newBlockedError(MsgBlockedSecurity, "no reachable verified IP")
+				}
+				return nil, lastErr
+			},
+		}
 	}
 
 	rt := &safeRoundTripper{
-		opts:      opts,
-		proxyFn:   proxyFn,
-		transport: baseTransport,
+		opts:         opts,
+		proxyFn:      proxyFn,
+		newTransport: newTransport,
+		transport:    newTransport(),
+		policyGen:    globalPolicyGen.Load(),
 	}
 
 	return &http.Client{
@@ -942,15 +957,60 @@ func effectivePort(u *url.URL) string {
 }
 
 func (rt *safeRoundTripper) CloseIdleConnections() {
-	if rt != nil && rt.transport != nil {
-		rt.transport.CloseIdleConnections()
+	if rt == nil {
+		return
+	}
+	rt.mu.RLock()
+	tr := rt.transport
+	rt.mu.RUnlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
 	}
 }
 
 type safeRoundTripper struct {
-	opts      Options
-	proxyFn   func(*http.Request) (*url.URL, error)
+	opts         Options
+	proxyFn      func(*http.Request) (*url.URL, error)
+	newTransport func() *http.Transport
+
+	mu        sync.RWMutex
 	transport *http.Transport
+	policyGen uint64
+}
+
+func (rt *safeRoundTripper) currentTransport() *http.Transport {
+	if rt.opts.Policy != nil {
+		rt.mu.RLock()
+		tr := rt.transport
+		rt.mu.RUnlock()
+		return tr
+	}
+	curGen := globalPolicyGen.Load()
+	rt.mu.RLock()
+	if rt.policyGen == curGen && rt.transport != nil {
+		tr := rt.transport
+		rt.mu.RUnlock()
+		return tr
+	}
+	rt.mu.RUnlock()
+
+	rt.mu.Lock()
+	curGen = globalPolicyGen.Load()
+	if rt.policyGen == curGen && rt.transport != nil {
+		tr := rt.transport
+		rt.mu.Unlock()
+		return tr
+	}
+	old := rt.transport
+	fresh := rt.newTransport()
+	rt.transport = fresh
+	rt.policyGen = curGen
+	rt.mu.Unlock()
+
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+	return fresh
 }
 
 func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -992,7 +1052,7 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	// When not using a proxy, DNS resolution happens exactly once inside DialContext
 	// (single-resolution DNS Pinning with zero TOCTOU window).
 
-	return rt.transport.RoundTrip(req.Clone(ctx))
+	return rt.currentTransport().RoundTrip(req.Clone(ctx))
 }
 
 // ReadLimitedBody reads at most maxBytes from r, failing with ErrResponseTooLarge if exceeded.

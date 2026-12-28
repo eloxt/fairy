@@ -2463,6 +2463,10 @@ func (s *Service) runMCPTestAndPersist(ctx context.Context, srv store.MCPServer,
 }
 
 func (s *Service) toMCPServerDTO(srv store.MCPServer, includeSecretMask bool) protocol.MCPServerDTO {
+	lastErr := srv.LastError
+	if !includeSecretMask && srv.Scope == protocol.MCPScopeGlobal && strings.TrimSpace(lastErr) != "" {
+		lastErr = "服务暂不可用，请联系管理员"
+	}
 	dto := protocol.MCPServerDTO{
 		ID:             srv.ID,
 		Scope:          srv.Scope,
@@ -2478,7 +2482,7 @@ func (s *Service) toMCPServerDTO(srv store.MCPServer, includeSecretMask bool) pr
 		IsEnabled:      srv.IsEnabled,
 		ToolCount:      srv.ToolCount,
 		LastSyncedAt:   srv.LastSyncedAt,
-		LastError:      srv.LastError,
+		LastError:      lastErr,
 		CreatedAt:      srv.CreatedAt,
 		UpdatedAt:      srv.UpdatedAt,
 	}

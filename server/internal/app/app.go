@@ -146,7 +146,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		"fakeip_cidrs", effectiveSSRF.FakeIPCIDRsRaw,
 	)
 	if opts.ShutdownCtx != nil && bus != nil {
-		startOutboundSSRFSyncListener(opts.ShutdownCtx, bus, logger)
+		startOutboundSSRFSyncListener(opts.ShutdownCtx, bus, adminSvc.SyncGlobalOutboundSSRFPolicy, logger)
 	}
 
 	router := opts.LLMRouter
@@ -399,38 +399,186 @@ type outboundSSRFSyncPayload struct {
 	FakeIPCIDRs string                    `json:"fakeip_cidrs"`
 }
 
-func startOutboundSSRFSyncListener(ctx context.Context, bus realtime.RealtimeBus, logger *slog.Logger) {
-	sub, err := bus.Subscribe(ctx, realtime.OutboundSSRFUpdatedChannel())
-	if err != nil {
-		logger.Warn("failed to subscribe outbound SSRF sync channel", "error", err)
-		return
+type outboundSSRFSyncConfig struct {
+	initialBackoff    time.Duration
+	maxBackoff        time.Duration
+	reconcileInterval time.Duration
+}
+
+func defaultOutboundSSRFSyncConfig() outboundSSRFSyncConfig {
+	return outboundSSRFSyncConfig{
+		initialBackoff:    time.Second,
+		maxBackoff:        30 * time.Second,
+		reconcileInterval: 60 * time.Second,
 	}
+}
+
+func startOutboundSSRFSyncListener(ctx context.Context, bus realtime.RealtimeBus, syncPolicy func(context.Context) ssrfguard.OutboundPolicy, logger *slog.Logger) {
+	startOutboundSSRFSyncListenerWithConfig(ctx, bus, syncPolicy, logger, defaultOutboundSSRFSyncConfig())
+}
+
+func startOutboundSSRFSyncListenerWithConfig(ctx context.Context, bus realtime.RealtimeBus, syncPolicy func(context.Context) ssrfguard.OutboundPolicy, logger *slog.Logger, cfg outboundSSRFSyncConfig) <-chan struct{} {
+	done := make(chan struct{})
+	if ctx == nil || bus == nil {
+		close(done)
+		return done
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if cfg.initialBackoff <= 0 {
+		cfg.initialBackoff = time.Second
+	}
+	if cfg.maxBackoff < cfg.initialBackoff {
+		cfg.maxBackoff = max(30*time.Second, cfg.initialBackoff)
+	}
+	if cfg.reconcileInterval <= 0 {
+		cfg.reconcileInterval = 60 * time.Second
+	}
+
+	reconcileNow := func() {
+		if syncPolicy == nil || ctx.Err() != nil {
+			return
+		}
+		syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		pol := syncPolicy(syncCtx)
+		cancel()
+		logger.Debug("reconciled outbound SSRF policy from store",
+			"mode", pol.Mode,
+			"fakeip_cidrs", pol.FakeIPCIDRsRaw,
+		)
+	}
+
+	// Attempt initial subscription synchronously so healthy startups are immediately subscribed
+	// before NewWithOptions returns, while failed initial subscribes seamlessly enter retry backoff.
+	var initialSub realtime.Subscription
+	if ctx.Err() == nil {
+		if sub, err := bus.Subscribe(ctx, realtime.OutboundSSRFUpdatedChannel()); err == nil {
+			initialSub = sub
+			reconcileNow()
+		} else if ctx.Err() == nil {
+			logger.Warn("failed to subscribe outbound SSRF sync channel; will retry with backoff",
+				"backoff", cfg.initialBackoff,
+				"error", err,
+			)
+		}
+	}
+
 	go func() {
-		defer sub.Close()
+		defer close(done)
+		reconcileTicker := time.NewTicker(cfg.reconcileInterval)
+		defer reconcileTicker.Stop()
+
+		backoff := cfg.initialBackoff
+		sub := initialSub
+
+		waitBackoff := func(d time.Duration) bool {
+			timer := time.NewTimer(d)
+			defer func() {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			}()
+			for {
+				select {
+				case <-ctx.Done():
+					return false
+				case <-reconcileTicker.C:
+					reconcileNow()
+				case <-timer.C:
+					return true
+				}
+			}
+		}
+
+		nextBackoff := func(cur time.Duration) time.Duration {
+			n := cur * 2
+			if n > cfg.maxBackoff || n <= 0 {
+				return cfg.maxBackoff
+			}
+			return n
+		}
+
 		for {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
+				if sub != nil {
+					_ = sub.Close()
+				}
 				return
-			case raw, ok := <-sub.Messages():
-				if !ok {
+			}
+			if sub == nil {
+				if !waitBackoff(backoff) {
 					return
 				}
-				var evt outboundSSRFSyncPayload
-				if err := json.Unmarshal(raw, &evt); err != nil {
-					logger.Warn("ignored malformed outbound SSRF sync event", "error", err)
-					continue
-				}
-				pol, err := ssrfguard.NewOutboundPolicy(evt.Mode, evt.FakeIPCIDRs)
+				s, err := bus.Subscribe(ctx, realtime.OutboundSSRFUpdatedChannel())
 				if err != nil {
-					logger.Warn("ignored invalid outbound SSRF sync event", "error", err)
+					if ctx.Err() != nil {
+						return
+					}
+					logger.Warn("failed to resubscribe outbound SSRF sync channel; will retry",
+						"backoff", backoff,
+						"error", err,
+					)
+					backoff = nextBackoff(backoff)
 					continue
 				}
-				ssrfguard.SetGlobalPolicy(pol)
-				logger.Info("hot-reloaded outbound SSRF policy from cluster bus",
-					"mode", pol.Mode,
-					"fakeip_cidrs", pol.FakeIPCIDRsRaw,
-				)
+				sub = s
+				reconcileNow()
+			}
+
+			subscribedAt := time.Now()
+			gotMsg := false
+			closed := false
+			for !closed {
+				select {
+				case <-ctx.Done():
+					_ = sub.Close()
+					return
+				case <-reconcileTicker.C:
+					reconcileNow()
+				case raw, ok := <-sub.Messages():
+					if !ok {
+						_ = sub.Close()
+						sub = nil
+						closed = true
+						if gotMsg || time.Since(subscribedAt) >= cfg.initialBackoff {
+							backoff = cfg.initialBackoff
+						}
+						if ctx.Err() != nil {
+							return
+						}
+						logger.Warn("outbound SSRF sync subscription closed; reconnecting",
+							"backoff", backoff,
+						)
+						break
+					}
+					gotMsg = true
+					backoff = cfg.initialBackoff
+					var evt outboundSSRFSyncPayload
+					if err := json.Unmarshal(raw, &evt); err != nil {
+						logger.Warn("ignored malformed outbound SSRF sync event", "error", err)
+						continue
+					}
+					pol, err := ssrfguard.NewOutboundPolicy(evt.Mode, evt.FakeIPCIDRs)
+					if err != nil {
+						logger.Warn("ignored invalid outbound SSRF sync event", "error", err)
+						continue
+					}
+					ssrfguard.SetGlobalPolicy(pol)
+					logger.Info("hot-reloaded outbound SSRF policy from cluster bus",
+						"mode", pol.Mode,
+						"fakeip_cidrs", pol.FakeIPCIDRsRaw,
+					)
+				}
+			}
+			if !gotMsg && time.Since(subscribedAt) < cfg.initialBackoff {
+				backoff = nextBackoff(backoff)
 			}
 		}
 	}()
+
+	return done
 }
