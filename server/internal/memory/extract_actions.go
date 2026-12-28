@@ -414,24 +414,12 @@ type ExtractCreateInput struct {
 }
 
 // CreateExtractedMemory runs UpsertMemory (preserving redaction, blocklist, budget, and sync events)
-// and ensures the validated V2.8 MemoryKind is persisted on the created record.
+// with the validated V2.8 MemoryKind so procedural memories use the decoupled short-slot budget.
 func (s *Service) CreateExtractedMemory(ctx context.Context, in ExtractCreateInput) (UpsertOutput, error) {
 	kind := store.NormalizeMemoryKind(in.MemoryKind, in.ExpiresAt)
-	out, err := s.UpsertMemory(ctx, in.UpsertInput)
-	if err != nil {
-		return UpsertOutput{}, err
+	up := in.UpsertInput
+	if !up.MemoryKind.IsValid() {
+		up.MemoryKind = kind
 	}
-	if out.SkippedByBudget || out.SkippedByUndo || out.BlockedByGate || out.Memory.ID == "" {
-		return out, nil
-	}
-	if out.Memory.MemoryKind != kind {
-		cur, gErr := s.store.GetMemoryByID(ctx, in.UserID, out.Memory.ID)
-		if gErr == nil {
-			cur.MemoryKind = kind
-			if updated, uErr := s.store.UpdateMemoryForce(ctx, cur); uErr == nil {
-				out.Memory = updated
-			}
-		}
-	}
-	return out, nil
+	return s.UpsertMemory(ctx, up)
 }

@@ -469,13 +469,20 @@ func TestRound1_P1_WorkerActionUpdateAndPersistedCursor(t *testing.T) {
 		t.Fatalf("ProcessOne 1: %v", err)
 	}
 
-	// Verify memory updated in-place and LastExtractedSeq persisted on bot
+	// Verify V2.8 D3 bi-temporal supersede of target_memory_id and LastExtractedSeq persisted on bot
 	updatedMem, err := memStore.GetMemoryByID(ctx, owner.ID, existing.Memory.ID)
 	if err != nil {
 		t.Fatalf("GetMemoryByID: %v", err)
 	}
-	if updatedMem.Content != "User switched from Vim to Neovim" || updatedMem.Version < 2 {
-		t.Fatalf("expected in-place update of target_memory_id, got %+v", updatedMem)
+	if updatedMem.Status != protocol.MemoryStatusSuperseded || updatedMem.ValidUntil == nil || updatedMem.SupersededBy == nil || *updatedMem.SupersededBy == "" {
+		t.Fatalf("expected V2.8 D3 bi-temporal supersede on target_memory_id, got %+v", updatedMem)
+	}
+	newMem, err := memStore.GetMemoryByID(ctx, owner.ID, *updatedMem.SupersededBy)
+	if err != nil {
+		t.Fatalf("GetMemoryByID superseded_by: %v", err)
+	}
+	if newMem.Status != protocol.MemoryStatusActive || newMem.ValidUntil != nil || newMem.Content != "User switched from Vim to Neovim" || newMem.FactGroupID != updatedMem.FactGroupID {
+		t.Fatalf("expected new active superseded version sharing fact_group_id, got %+v (old=%+v)", newMem, updatedMem)
 	}
 	updatedBot, _ := memStore.GetBotByID(ctx, owner.ID, bot.ID)
 	if updatedBot.LastExtractedSeq < 2 {

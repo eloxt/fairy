@@ -67,11 +67,11 @@ func (s *Service) now() time.Time {
 }
 
 func isValidUsageCallType(ct protocol.UsageCallType) bool {
-	return ct.IsValid() || ct == store.CallTypeMemorySleep
+	return ct.IsValid() || ct == store.CallTypeMemorySleep || ct == store.CallTypeMemoryRewrite
 }
 
 func usageCallTypeToGroup(ct protocol.UsageCallType) protocol.UsageCallGroup {
-	if ct == store.CallTypeMemorySleep {
+	if ct == store.CallTypeMemorySleep || ct == store.CallTypeMemoryRewrite {
 		return protocol.CallGroupBackgroundMemory
 	}
 	return protocol.CallTypeToGroup(ct)
