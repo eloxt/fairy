@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eloxt/fairy/server/internal/attachment"
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/httpx"
@@ -47,9 +48,14 @@ type Service struct {
 	webToolsSvc           *webtools.Service
 	discoveryHTTPClient   *http.Client
 	secretKey             string
-	outboundSSRFEnvPreset ssrfguard.OutboundPolicy
-	ssrfSyncMu            sync.Mutex
-	onUserDisabled        func(context.Context, string)
+	outboundSSRFEnvPreset      ssrfguard.OutboundPolicy
+	ssrfSyncMu                 sync.Mutex
+	attachmentStorageEnv       config.AttachmentStorageEnvConfig
+	attachmentStorageMgr       AttachmentStorageManager
+	attachmentStorageS3Opts    attachment.S3StorageOptions
+	onAttachmentStorageUpdated func(context.Context, config.EffectiveAttachmentStorageConfig)
+	attachmentStorageMu        sync.Mutex
+	onUserDisabled             func(context.Context, string)
 	onModelUpdated        func(context.Context, store.Model)
 	overflowStatsFn       func(context.Context) (*protocol.ToolOverflowStatsDTO, error)
 	nowFn                 func() time.Time
@@ -1162,6 +1168,15 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 	dto.OutboundSSRFFakeIPCIDRs = ssrfPol.FakeIPCIDRsRaw
 	if ssrfUpdatedAt != nil {
 		trackTime(*ssrfUpdatedAt)
+	}
+	if attCfg, attUpdatedAt, attErr := s.resolveAttachmentStorageFromSettings(all); attErr == nil {
+		attDTO := attCfg.ToAdminDTO(attUpdatedAt)
+		dto.AttachmentStorage = &attDTO
+		if attUpdatedAt != nil {
+			trackTime(*attUpdatedAt)
+		}
+	} else {
+		slog.Warn("failed to resolve attachment_storage_config for system settings", "error", attErr)
 	}
 	dto.UpdatedAt = latestUpdated
 	return dto, nil

@@ -91,24 +91,30 @@ func (h *Handler) handleGetContent(w http.ResponseWriter, r *http.Request) {
 
 	dispositionType := "attachment"
 	contentType := att.MIMEType
-	if att.Kind == protocol.AttachmentKindImage {
+	lowerCT := strings.ToLower(strings.TrimSpace(contentType))
+	lowerName := strings.ToLower(strings.TrimSpace(att.Filename))
+	isHTMLOrSVG := strings.Contains(lowerCT, "html") || strings.Contains(lowerCT, "svg") ||
+		strings.HasSuffix(lowerName, ".html") || strings.HasSuffix(lowerName, ".htm") ||
+		strings.HasSuffix(lowerName, ".svg")
+
+	if isHTMLOrSVG {
+		// Defense-in-depth: HTML/SVG (even if stored as image or document) is NEVER served inline or as active markup.
+		dispositionType = "attachment"
+		contentType = "text/plain; charset=utf-8"
+	} else if att.Kind == protocol.AttachmentKindImage {
 		dispositionType = "inline"
-	} else {
-		// Defense-in-depth: documents (including .html/.htm) are NEVER served as text/html or inline.
-		lowerCT := strings.ToLower(strings.TrimSpace(contentType))
-		lowerName := strings.ToLower(strings.TrimSpace(att.Filename))
-		if strings.Contains(lowerCT, "html") || strings.Contains(lowerCT, "svg") ||
-			strings.HasSuffix(lowerName, ".html") || strings.HasSuffix(lowerName, ".htm") {
-			contentType = "text/plain; charset=utf-8"
-		}
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", formatContentDisposition(dispositionType, att.Filename))
 	if att.SizeBytes > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(att.SizeBytes, 10))
 	}
+	maxSize := int64(protocol.MaxDocumentAttachmentBytes)
+	if att.Kind == protocol.AttachmentKindImage {
+		maxSize = int64(protocol.MaxImageAttachmentBytes)
+	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, rc)
+	_, _ = io.Copy(w, io.LimitReader(rc, maxSize+1))
 }
 
 func (h *Handler) handleGetThumbnail(w http.ResponseWriter, r *http.Request) {

@@ -51,6 +51,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/admin/settings/web-search", adminOnly(h.handleGetWebSearchConfig))
 	mux.Handle("PUT /v1/admin/settings/web-search", adminOnly(h.handleUpdateWebSearchConfig))
 	mux.Handle("POST /v1/admin/settings/web-search/test", adminOnly(h.handleTestWebSearch))
+	mux.Handle("GET /v1/admin/attachment-storage", adminOnly(h.handleGetAttachmentStorage))
+	mux.Handle("PUT /v1/admin/attachment-storage", adminOnly(h.handleUpdateAttachmentStorage))
+	mux.Handle("POST /v1/admin/attachment-storage/test", adminOnly(h.handleTestAttachmentStorage))
 
 	mux.Handle("GET /v1/admin/usage", adminOnly(h.handleGetUsage))
 }
@@ -275,6 +278,43 @@ func (h *Handler) handleTestWebSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	resp, err := h.svc.TestWebSearch(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleGetAttachmentStorage(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.GetAttachmentStorageConfig(r.Context())
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUpdateAttachmentStorage(w http.ResponseWriter, r *http.Request) {
+	var req protocol.UpdateAttachmentStorageRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpdateAttachmentStorageConfig(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleTestAttachmentStorage(w http.ResponseWriter, r *http.Request) {
+	var req protocol.TestAttachmentStorageRequest
+	if err := httpx.DecodeOptionalJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.TestAttachmentStorageConfig(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
