@@ -159,9 +159,9 @@ func (a *Assembler) buildMultimodalUserMessage(
 		switch att.Kind {
 		case protocol.AttachmentKindImage:
 			if supportsVision && budget != nil && budget.remainingImages > 0 && a.attStorage != nil {
-				if imgPart, ok := a.loadPreparedImagePart(ctx, att.StorageKey, att.MIMEType); ok {
-					budget.remainingImages--
-					imageParts = append(imageParts, imgPart)
+				if parts, _, ok := a.loadPreparedImageParts(ctx, att, budget.remainingImages); ok && len(parts) > 0 {
+					budget.remainingImages -= len(parts)
+					imageParts = append(imageParts, parts...)
 					continue
 				}
 			}
@@ -221,7 +221,7 @@ func (a *Assembler) renderDocumentAttachment(
 		if supportsVision && len(att.ScannedPageKeys) > 0 && budget != nil && budget.remainingImages > 0 && a.attStorage != nil {
 			maxPages := min(len(att.ScannedPageKeys), protocol.MaxScannedPDFPages)
 			for i := 0; i < maxPages && budget.remainingImages > 0; i++ {
-				if part, ok := a.loadRawImagePart(ctx, att.ScannedPageKeys[i], "image/jpeg"); ok {
+				if part, ok := a.loadRawImagePartForAttachment(ctx, att, att.ScannedPageKeys[i], "image/jpeg"); ok {
 					budget.remainingImages--
 					pageParts = append(pageParts, part)
 				}
@@ -450,6 +450,20 @@ func extractQueryKeywords(query string) []string {
 	return out
 }
 
+type attachmentBlobOpener interface {
+	OpenForAttachment(ctx stdctx.Context, att store.Attachment) (io.ReadCloser, error)
+}
+
+func (a *Assembler) openAttachmentBlob(ctx stdctx.Context, att store.Attachment) (io.ReadCloser, error) {
+	if a.attStorage == nil {
+		return nil, fmt.Errorf("attachment storage not configured")
+	}
+	if opener, ok := a.attStorage.(attachmentBlobOpener); ok {
+		return opener.OpenForAttachment(ctx, att)
+	}
+	return a.attStorage.Open(ctx, att.StorageKey)
+}
+
 func (a *Assembler) loadPreparedImagePart(ctx stdctx.Context, storageKey, mimeType string) (llm.ContentPart, bool) {
 	parts, _, ok := a.loadPreparedImageParts(ctx, store.Attachment{
 		StorageKey: storageKey,
@@ -465,7 +479,7 @@ func (a *Assembler) loadPreparedImageParts(ctx stdctx.Context, att store.Attachm
 	if a.attStorage == nil || maxSlices <= 0 {
 		return nil, nil, false
 	}
-	rc, err := a.attStorage.Open(ctx, att.StorageKey)
+	rc, err := a.openAttachmentBlob(ctx, att)
 	if err != nil {
 		return nil, nil, false
 	}
@@ -475,74 +489,76 @@ func (a *Assembler) loadPreparedImageParts(ctx stdctx.Context, att store.Attachm
 		return nil, nil, false
 	}
 
+	var slices []PreparedImage
 	if a.prepareImagesFn != nil {
-		slices, prepErr := a.prepareImagesFn(raw, att.MIMEType)
+		var prepErr error
+		slices, prepErr = a.prepareImagesFn(raw, att.MIMEType)
 		if prepErr != nil || len(slices) == 0 {
 			return nil, nil, false
 		}
-		if len(slices) > maxSlices {
-			slices = slices[:maxSlices]
-		}
-		parts := make([]llm.ContentPart, 0, len(slices))
-		metas := make([]ImagePartMeta, 0, len(slices))
-		for i, sl := range slices {
-			if len(sl.Data) == 0 {
-				continue
-			}
-			mt := strings.TrimSpace(sl.MIMEType)
-			if mt == "" {
-				mt = "image/jpeg"
-			}
-			fname := att.Filename
-			if len(slices) > 1 && fname != "" {
-				fname = fmt.Sprintf("%s#slice%d", fname, i+1)
-			}
-			w, h := sl.Width, sl.Height
-			if w == 0 {
-				w = derefInt(att.Width)
-			}
-			if h == 0 {
-				h = derefInt(att.Height)
-			}
-			parts = append(parts, llm.ContentPart{
-				Type:     llm.ContentPartImage,
-				MIMEType: mt,
-				Data:     sl.Data,
-			})
-			metas = append(metas, ImagePartMeta{
-				AttachmentID: att.ID,
-				Filename:     fname,
-				Width:        w,
-				Height:       h,
-			})
-		}
-		if len(parts) == 0 {
+	} else {
+		llmSlices, prepErr := attachment.PrepareImagesForLLM(raw, att.MIMEType)
+		if prepErr != nil || len(llmSlices) == 0 {
 			return nil, nil, false
 		}
-		return parts, metas, true
+		slices = make([]PreparedImage, 0, len(llmSlices))
+		for _, sl := range llmSlices {
+			slices = append(slices, PreparedImage{
+				Data:     sl.Data,
+				MIMEType: sl.MIMEType,
+				Width:    sl.Width,
+				Height:   sl.Height,
+			})
+		}
 	}
 
-	prepared, outMIME, prepErr := attachment.PrepareImageForLLM(raw, att.MIMEType)
-	if prepErr != nil {
+	if len(slices) > maxSlices {
+		slices = slices[:maxSlices]
+	}
+	parts := make([]llm.ContentPart, 0, len(slices))
+	metas := make([]ImagePartMeta, 0, len(slices))
+	for i, sl := range slices {
+		if len(sl.Data) == 0 {
+			continue
+		}
+		mt := strings.TrimSpace(sl.MIMEType)
+		if mt == "" {
+			mt = "image/jpeg"
+		}
+		fname := att.Filename
+		if len(slices) > 1 && fname != "" {
+			fname = fmt.Sprintf("%s#slice%d", fname, i+1)
+		}
+		w, h := sl.Width, sl.Height
+		if w == 0 {
+			w = derefInt(att.Width)
+		}
+		if h == 0 {
+			h = derefInt(att.Height)
+		}
+		parts = append(parts, llm.ContentPart{
+			Type:     llm.ContentPartImage,
+			MIMEType: mt,
+			Data:     sl.Data,
+		})
+		metas = append(metas, ImagePartMeta{
+			AttachmentID: att.ID,
+			Filename:     fname,
+			Width:        w,
+			Height:       h,
+		})
+	}
+	if len(parts) == 0 {
 		return nil, nil, false
 	}
-	return []llm.ContentPart{{
-			Type:     llm.ContentPartImage,
-			MIMEType: outMIME,
-			Data:     prepared,
-		}}, []ImagePartMeta{{
-			AttachmentID: att.ID,
-			Filename:     att.Filename,
-			Width:        derefInt(att.Width),
-			Height:       derefInt(att.Height),
-		}}, true
+	return parts, metas, true
 }
 
 func (a *Assembler) loadNativePDFPart(ctx stdctx.Context, att store.Attachment) (llm.ContentPart, bool) {
 	if a.attStorage == nil || strings.TrimSpace(att.StorageKey) == "" {
 		return llm.ContentPart{}, false
 	}
-	rc, err := a.attStorage.Open(ctx, att.StorageKey)
+	rc, err := a.openAttachmentBlob(ctx, att)
 	if err != nil {
 		return llm.ContentPart{}, false
 	}
@@ -566,8 +582,10 @@ func (a *Assembler) loadNativePDFPart(ctx stdctx.Context, att store.Attachment) 
 	}, true
 }
 
-func (a *Assembler) loadRawImagePart(ctx stdctx.Context, storageKey, mimeType string) (llm.ContentPart, bool) {
-	rc, err := a.attStorage.Open(ctx, storageKey)
+func (a *Assembler) loadRawImagePartForAttachment(ctx stdctx.Context, att store.Attachment, storageKey, mimeType string) (llm.ContentPart, bool) {
+	pageAtt := att
+	pageAtt.StorageKey = storageKey
+	rc, err := a.openAttachmentBlob(ctx, pageAtt)
 	if err != nil {
 		return llm.ContentPart{}, false
 	}
@@ -581,6 +599,10 @@ func (a *Assembler) loadRawImagePart(ctx stdctx.Context, storageKey, mimeType st
 		MIMEType: mimeType,
 		Data:     raw,
 	}, true
+}
+
+func (a *Assembler) loadRawImagePart(ctx stdctx.Context, storageKey, mimeType string) (llm.ContentPart, bool) {
+	return a.loadRawImagePartForAttachment(ctx, store.Attachment{StorageKey: storageKey}, storageKey, mimeType)
 }
 
 func appendAttachmentPlaceholders(baseText string, atts []store.Attachment) string {
@@ -650,21 +672,16 @@ func (a *Assembler) loadQuotedImagesWithMeta(ctx stdctx.Context, atts []store.At
 			break
 		}
 		if att.Kind == protocol.AttachmentKindImage {
-			if part, ok := a.loadPreparedImagePart(ctx, att.StorageKey, att.MIMEType); ok {
-				out = append(out, part)
-				metas = append(metas, ImagePartMeta{
-					AttachmentID: att.ID,
-					Filename:     att.Filename,
-					Width:        derefInt(att.Width),
-					Height:       derefInt(att.Height),
-				})
+			if parts, imgMetas, ok := a.loadPreparedImageParts(ctx, att, maxCount-len(out)); ok && len(parts) > 0 {
+				out = append(out, parts...)
+				metas = append(metas, imgMetas...)
 			}
 		} else if att.IsScannedPDF && len(att.ScannedPageKeys) > 0 {
 			for pageIdx, pk := range att.ScannedPageKeys {
 				if len(out) >= maxCount {
 					break
 				}
-				if part, ok := a.loadRawImagePart(ctx, pk, "image/jpeg"); ok {
+				if part, ok := a.loadRawImagePartForAttachment(ctx, att, pk, "image/jpeg"); ok {
 					out = append(out, part)
 					metas = append(metas, ImagePartMeta{
 						AttachmentID: att.ID,
@@ -823,7 +840,7 @@ func (a *Assembler) loadUserMessageMediaV210(
 			if includeScannedPDFPages && att.IsScannedPDF && strings.TrimSpace(att.ExtractedText) == "" && deliveryOpts.SupportsVision && a.attStorage != nil && len(att.ScannedPageKeys) > 0 && remainingSlices > 0 {
 				maxPages := min(len(att.ScannedPageKeys), min(protocol.MaxScannedPDFPages, remainingSlices))
 				for i := 0; i < maxPages; i++ {
-					if part, ok := a.loadRawImagePart(ctx, att.ScannedPageKeys[i], "image/jpeg"); ok {
+					if part, ok := a.loadRawImagePartForAttachment(ctx, att, att.ScannedPageKeys[i], "image/jpeg"); ok {
 						remainingSlices--
 						mediaParts = append(mediaParts, part)
 						imgMetas = append(imgMetas, ImagePartMeta{

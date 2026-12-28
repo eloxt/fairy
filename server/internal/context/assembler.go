@@ -93,6 +93,7 @@ type AssembleOutput struct {
 	TriggerTokens             int
 	NextCompactedThroughSeq   int64
 	NeedsAttachmentTools      bool // PM D3: true whenever any Track B attachment or status="offloaded" PDF exists in active segment
+	CurrentTurnHasTrackBDoc   bool // True when current user turn carries a Track B document attachment requiring tools
 	OffloadedPDFCount         int  // Number of native PDFs batch-offloaded in this turn
 }
 
@@ -1495,6 +1496,17 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		recallMetaPtr = &recallMeta
 	}
 
+	currTurnHasTrackBDoc := false
+	for _, att := range currAtts {
+		if att.Kind != protocol.AttachmentKindDocument || strings.TrimSpace(att.ExtractedText) != "" {
+			continue
+		}
+		if ResolveAttachmentDelivery(att, deliveryOpts) != DeliveryDirectPDF || currFailedDirectPDFs[att.ID] {
+			currTurnHasTrackBDoc = true
+			break
+		}
+	}
+
 	return AssembleOutput{
 		SystemPrefix:              sysPrefix,
 		SystemDynamic:             "",
@@ -1516,6 +1528,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		TriggerTokens:             budgets.TriggerTokens,
 		NextCompactedThroughSeq:   nextCompactedThroughSeq,
 		NeedsAttachmentTools:      needsAttachmentTools,
+		CurrentTurnHasTrackBDoc:   currTurnHasTrackBDoc,
 		OffloadedPDFCount:         offloadedPDFCount,
 	}, nil
 }

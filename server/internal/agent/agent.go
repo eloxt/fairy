@@ -512,7 +512,13 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 			return
 		}
-		defs, activeIDs, _ := catalog.EnforceActiveToolsInvariant(loadedTools, usedInTurn, maxActiveTools)
+		var requiredIDs []string
+		for _, id := range BuiltinAttachmentToolIDs() {
+			if loadedSet[id] || usedInTurn[id] {
+				requiredIDs = append(requiredIDs, id)
+			}
+		}
+		defs, activeIDs, _, _ := catalog.EnforceActiveToolsWithPriority(loadedTools, requiredIDs, usedInTurn, maxActiveTools)
 		tools = defs
 		for _, id := range activeIDs {
 			activeToolSet[id] = true
@@ -1170,7 +1176,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			if tc.Name != "read_tool_overflow" && res.Content != "" {
 				if res.Skip3070Truncate {
 					if utf8.RuneCountInString(res.Content) > AbsoluteMaxToolOutputRunes {
-						res.Content = truncateToRunesHardCap(res.Content, AbsoluteMaxToolOutputRunes)
+						res.Content = TruncateToolOutputPreservingFooter(res.Content, maxOutputRunes, true)
 						res.OutputTruncated = true
 					}
 				} else if _, wouldTrunc, _ := TruncateToolOutput3070(res.Content, maxOutputRunes, ""); wouldTrunc {

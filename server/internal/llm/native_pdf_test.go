@@ -411,3 +411,171 @@ func TestRouter_NativePDFDelayedCacheWrite_AndCompatTTL(t *testing.T) {
 		t.Fatal("expected InvalidateCacheCompat to clear ParamNativePDFUnsupported")
 	}
 }
+
+func TestRoleToolMultimodalImages_FourProviders(t *testing.T) {
+	imgBytes := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00}
+	imgB64 := base64.StdEncoding.EncodeToString(imgBytes)
+	baseMsgs := []ChatMessage{
+		{Role: RoleUser, Content: "Read scanned page 1"},
+		{
+			Role: RoleAssistant,
+			ToolCalls: []ToolCall{{
+				ID:        "call_scan_1",
+				Name:      "attachment_read",
+				Arguments: json.RawMessage(`{"attachment_id":"att-1","render_pages":true}`),
+			}},
+		},
+		{
+			Role: RoleTool,
+			ToolResult: &ToolResult{
+				CallID:  "call_scan_1",
+				Name:    "attachment_read",
+				Content: "Rendered page 1 of scan.pdf",
+				Images: []ContentPart{{
+					Type:     ContentPartImage,
+					MIMEType: "image/jpeg",
+					Data:     imgBytes,
+				}},
+			},
+		},
+	}
+
+	// 1. Anthropic: tool_result content array with text + base64 image block.
+	t.Run("anthropic", func(t *testing.T) {
+		var body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"))
+			_, _ = w.Write([]byte("data: {\"type\":\"message_stop\"}\n\n"))
+		}))
+		defer srv.Close()
+
+		p := NewAnthropicProvider(srv.Client())
+		ch, err := p.Stream(context.Background(), StreamRequest{
+			Model: store.Model{
+				Provider:        protocol.ProviderAnthropic,
+				ProviderModelID: "claude-3-7-sonnet",
+				BaseURL:         &srv.URL,
+				SupportsTools:   true,
+				SupportsVision:  true,
+			},
+			Messages: baseMsgs,
+		})
+		if err != nil {
+			t.Fatalf("anthropic Stream: %v", err)
+		}
+		for range ch {
+		}
+		rawJSON, _ := json.Marshal(body)
+		s := string(rawJSON)
+		if !strings.Contains(s, `"type":"tool_result"`) || !strings.Contains(s, `"type":"image"`) || !strings.Contains(s, imgB64) {
+			t.Fatalf("anthropic tool_result missing multimodal image block: %s", s)
+		}
+	})
+
+	// 2. Gemini: functionResponse + inline_data part.
+	t.Run("gemini", func(t *testing.T) {
+		var body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n"))
+		}))
+		defer srv.Close()
+
+		p := NewGeminiProvider(srv.Client())
+		ch, err := p.Stream(context.Background(), StreamRequest{
+			Model: store.Model{
+				Provider:        protocol.ProviderGemini,
+				ProviderModelID: "gemini-2.5-pro",
+				BaseURL:         &srv.URL,
+				SupportsTools:   true,
+				SupportsVision:  true,
+			},
+			Messages: baseMsgs,
+		})
+		if err != nil {
+			t.Fatalf("gemini Stream: %v", err)
+		}
+		for range ch {
+		}
+		rawJSON, _ := json.Marshal(body)
+		s := string(rawJSON)
+		if !strings.Contains(s, `"functionResponse"`) || !strings.Contains(s, `"inline_data"`) || !strings.Contains(s, imgB64) {
+			t.Fatalf("gemini tool result missing functionResponse+inline_data: %s", s)
+		}
+	})
+
+	// 3. OpenAI Chat Completions: role=tool text + follow-up role=user image_url data URI.
+	t.Run("openai_chat_completions", func(t *testing.T) {
+		var body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}))
+		defer srv.Close()
+
+		p := NewOpenAICompatProvider(srv.Client())
+		ch, err := p.Stream(context.Background(), StreamRequest{
+			Model: store.Model{
+				Provider:        protocol.ProviderOpenAICompat,
+				ProviderModelID: "gpt-4o",
+				BaseURL:         &srv.URL,
+				SupportsTools:   true,
+				SupportsVision:  true,
+			},
+			Messages: baseMsgs,
+		})
+		if err != nil {
+			t.Fatalf("openai Stream: %v", err)
+		}
+		for range ch {
+		}
+		rawJSON, _ := json.Marshal(body)
+		s := string(rawJSON)
+		if !strings.Contains(s, `"role":"tool"`) || !strings.Contains(s, `"type":"image_url"`) || !strings.Contains(s, "data:image/jpeg;base64,"+imgB64) {
+			t.Fatalf("openai chat completions missing tool+user image_url payload: %s", s)
+		}
+	})
+
+	// 4. OpenAI Responses API: function_call_output array with input_text + input_image data URI.
+	t.Run("openai_responses", func(t *testing.T) {
+		var body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"))
+			_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"))
+		}))
+		defer srv.Close()
+
+		p := NewOpenAIResponsesProvider(srv.Client())
+		ch, err := p.Stream(context.Background(), StreamRequest{
+			Model: store.Model{
+				Provider:        protocol.ProviderOpenAICompat,
+				ProviderModelID: "gpt-5",
+				BaseURL:         &srv.URL,
+				SupportsTools:   true,
+				SupportsVision:  true,
+			},
+			Messages: baseMsgs,
+		})
+		if err != nil {
+			t.Fatalf("openai responses Stream: %v", err)
+		}
+		for range ch {
+		}
+		rawJSON, _ := json.Marshal(body)
+		s := string(rawJSON)
+		if !strings.Contains(s, `"type":"function_call_output"`) || !strings.Contains(s, `"type":"input_image"`) || !strings.Contains(s, "data:image/jpeg;base64,"+imgB64) {
+			t.Fatalf("openai responses missing function_call_output input_image payload: %s", s)
+		}
+	})
+}

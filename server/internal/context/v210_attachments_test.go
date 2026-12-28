@@ -51,6 +51,8 @@ func (s *stubAttachmentStorage) Exists(_ stdctx.Context, key string) (bool, erro
 
 func (s *stubAttachmentStorage) Driver() string { return "stub" }
 
+func (s *stubAttachmentStorage) Bucket() string { return "" }
+
 func intPtr(v int) *int { return &v }
 
 func TestResolveAttachmentDelivery_Boundaries(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"io/fs"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -103,6 +104,9 @@ func validateOfficeZipEntryHeader(f *zip.File) error {
 		if seg == ".." {
 			return fmt.Errorf("%w: 检测到路径穿越", errDocZipBomb)
 		}
+	}
+	if f.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%w: 检测到非法符号链接条目", errDocZipBomb)
 	}
 	if f.UncompressedSize64 > docZipMaxSingleEntryBytes {
 		return fmt.Errorf("%w: 单条目解压体积超过 8 MiB", errDocZipBomb)
