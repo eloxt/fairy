@@ -763,10 +763,12 @@ func (r *IdleTopicRouter) isCircuitOpen(ctx stdctx.Context, modelKey string, now
 					r.mu.Unlock()
 					return false
 				}
+				open := now.Before(remote.OpenUntil)
+				cp := remote
 				r.mu.Lock()
-				r.putBreakerLocked(modelKey, &remote)
+				r.putBreakerLocked(modelKey, &cp)
 				r.mu.Unlock()
-				return now.Before(remote.OpenUntil)
+				return open
 			}
 		}
 	}

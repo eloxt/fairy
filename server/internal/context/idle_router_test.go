@@ -795,18 +795,46 @@ func TestV29_P1_1_ParentCtxCancelRaceNeverPollutesCircuitBreaker(t *testing.T) {
 	_, extModel := seedRouterModels(t, st, true)
 	_, _ = st.SetSetting(ctx, store.SettingKeyIdleTopicRoutingPolicy, json.RawMessage(`{"enabled":true,"timeout_ms":500,"circuit_failures":3,"circuit_cooldown_minutes":30}`))
 
+	var (
+		cancelMu      sync.Mutex
+		currentCancel stdctx.CancelFunc
+		handlerCalls  atomic.Int32
+	)
 	fp := llm.NewFakeProvider()
-	fp.Handler = func(callCtx stdctx.Context, _ llm.StreamRequest, idx int) llm.FakeStreamStep {
-		switch idx % 3 {
+	fp.Handler = func(_ stdctx.Context, _ llm.StreamRequest, idx int) llm.FakeStreamStep {
+		handlerCalls.Add(1)
+		cancelMu.Lock()
+		cancelFn := currentCancel
+		cancelMu.Unlock()
+
+		switch idx % 4 {
 		case 0:
-			// Immediate empty close racing with parent cancel.
+			// Cancel inside Handler and immediately close empty stream: races select in readLoop & post-readLoop check.
+			if cancelFn != nil {
+				cancelFn()
+			}
 			return llm.FakeStreamStep{Chunks: nil}
 		case 1:
-			// Provider returns context.Canceled error directly.
-			return llm.FakeStreamStep{Err: stdctx.Canceled}
-		default:
-			// Wait on cancel to close stream upon cancellation.
+			// Cancel inside Handler while provider emits chunk error: races readLoop error path + channel drain.
+			if cancelFn != nil {
+				cancelFn()
+			}
+			return llm.FakeStreamStep{Err: errors.New("stream aborted on cancel")}
+		case 2:
+			// Fire cancel asynchronously while readLoop is genuinely blocked in select on WaitOnCancel stream.
+			if cancelFn != nil {
+				go func() {
+					time.Sleep(time.Millisecond)
+					cancelFn()
+				}()
+			}
 			return llm.FakeStreamStep{WaitOnCancel: true}
+		default:
+			// Cancel inside Handler while provider emits a partial chunk and closes: races readLoop delta + post-readLoop check.
+			if cancelFn != nil {
+				cancelFn()
+			}
+			return llm.FakeStreamStep{Chunks: []string{`{"related":`}}
 		}
 	}
 	router := llm.NewRouter(st, nil, nil)
@@ -814,15 +842,17 @@ func TestV29_P1_1_ParentCtxCancelRaceNeverPollutesCircuitBreaker(t *testing.T) {
 	ir := NewIdleTopicRouter(st, router, nil, nil)
 	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
-	for i := 0; i < 60; i++ {
+	const (
+		totalIters       = 60
+		preCanceledIters = 12
+	)
+	for i := 0; i < totalIters; i++ {
 		parentCtx, cancel := stdctx.WithCancel(ctx)
-		if i%2 == 0 {
-			// Pre-canceled before Evaluate enters L2.
-			cancel()
-		} else {
-			// Cancel immediately in parallel to race with FakeProvider stream closing.
-			go cancel()
-			// For immediate-close steps, ensure parentCtx is canceled before stream check finishes.
+		cancelMu.Lock()
+		currentCancel = cancel
+		cancelMu.Unlock()
+		if i < preCanceledIters {
+			// Pre-canceled before Evaluate enters Stream.
 			cancel()
 		}
 		lastAt := t0.Add(-2 * time.Hour)
@@ -834,17 +864,27 @@ func TestV29_P1_1_ParentCtxCancelRaceNeverPollutesCircuitBreaker(t *testing.T) {
 			UserMessage:   store.Message{ID: fmt.Sprintf("u-cancel-%d", i), Seq: 9, Content: "周末去杭州旅游有什么酒店推荐？"},
 			Now:           t0,
 		})
+		cancel()
 		if dec.Switch || dec.Reason != "l2_canceled" {
 			t.Fatalf("iter %d: expected l2_canceled, got %+v", i, dec)
 		}
 	}
 
+	if got := handlerCalls.Load(); got != totalIters-preCanceledIters {
+		t.Fatalf("expected %d in-flight readLoop cancel races via fp.Handler, got %d", totalIters-preCanceledIters, got)
+	}
+
 	// Verify circuit breaker failure count is still strictly 0 and never opened!
 	ir.mu.Lock()
-	stEntry := ir.breakers[extModel.ID]
+	var polluted bool
+	var pollutedSnap idleRouterBreakerState
+	if stEntry := ir.breakers[extModel.ID]; stEntry != nil && (stEntry.Failures != 0 || !stEntry.OpenUntil.IsZero()) {
+		polluted = true
+		pollutedSnap = *stEntry
+	}
 	ir.mu.Unlock()
-	if stEntry != nil && (stEntry.Failures != 0 || !stEntry.OpenUntil.IsZero()) {
-		t.Fatalf("parent cancellation polluted circuit breaker state: %+v", stEntry)
+	if polluted {
+		t.Fatalf("parent cancellation polluted circuit breaker state: %+v", pollutedSnap)
 	}
 }
 
