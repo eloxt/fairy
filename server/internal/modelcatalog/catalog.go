@@ -615,19 +615,19 @@ func matchCatalog(snap *catalogSnapshot, provider protocol.ModelProvider, rawMod
 
 	// Pass 1: exact match in preferred providers
 	if entry := lookupInProviders(preferred, exactCandidates); entry != nil {
-		return entryToMatch(*entry)
+		return entryToMatch(*entry, provider, rawModelID)
 	}
 	// Pass 2: exact match in all remaining providers
 	if entry := lookupInProviders(otherProviders, exactCandidates); entry != nil {
-		return entryToMatch(*entry)
+		return entryToMatch(*entry, provider, rawModelID)
 	}
 	// Pass 3: normalized / date-stripped match in preferred providers
 	if entry := lookupInProviders(preferred, fuzzyCandidates); entry != nil {
-		return entryToMatch(*entry)
+		return entryToMatch(*entry, provider, rawModelID)
 	}
 	// Pass 4: normalized / date-stripped match in all remaining providers
 	if entry := lookupInProviders(otherProviders, fuzzyCandidates); entry != nil {
-		return entryToMatch(*entry)
+		return entryToMatch(*entry, provider, rawModelID)
 	}
 	// Pass 5: reverse date-suffix match (e.g. query "claude-sonnet-4" matching "claude-sonnet-4-20250514")
 	allBases := append([]string{}, exactCandidates...)
@@ -655,7 +655,7 @@ func matchCatalog(snap *catalogSnapshot, provider protocol.ModelProvider, rawMod
 				}
 			}
 			if bestEntry != nil {
-				return entryToMatch(*bestEntry)
+				return entryToMatch(*bestEntry, provider, rawModelID)
 			}
 		}
 	}
@@ -663,7 +663,7 @@ func matchCatalog(snap *catalogSnapshot, provider protocol.ModelProvider, rawMod
 	return nil
 }
 
-func entryToMatch(entry catalogEntry) *protocol.ModelCatalogLookupMatch {
+func entryToMatch(entry catalogEntry, requestedProvider protocol.ModelProvider, rawModelID string) *protocol.ModelCatalogLookupMatch {
 	m := entry.Model
 	displayName := strings.TrimSpace(m.Name)
 	if displayName == "" {
@@ -677,6 +677,14 @@ func entryToMatch(entry catalogEntry) *protocol.ModelCatalogLookupMatch {
 		crMicros = usdPerMillionToMicros(m.Cost.CacheRead)
 		outMicros = usdPerMillionToMicros(m.Cost.Output)
 		supportsCaching = crMicros > 0 || cwMicros > 0
+	}
+	effectiveProvider := requestedProvider
+	if effectiveProvider == "" {
+		effectiveProvider = catalogProviderToModelProvider(entry.ProviderID)
+	}
+	if !supportsCaching {
+		supportsCaching = InferDefaultSupportsCaching(effectiveProvider, rawModelID) ||
+			InferDefaultSupportsCaching(effectiveProvider, entry.ModelID)
 	}
 	return &protocol.ModelCatalogLookupMatch{
 		CatalogProvider:       entry.ProviderID,

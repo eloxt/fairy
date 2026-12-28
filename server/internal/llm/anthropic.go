@@ -44,24 +44,21 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 		}
 	}
 
-	useCaching := req.Model.SupportsCaching && !req.DisableCacheControl
+	sentParams := make(map[CompatParam]bool)
+	useCaching := req.effectiveSupportsCaching() && !req.isParamRefused(ParamCacheControl)
 	const maxAnthropicCacheBreakpoints = 4
-	usedBreakpoints := 0
 
 	var sysBlocks []map[string]any
+	hasStaticSys := false
 	if strings.TrimSpace(req.SystemPrefix) != "" {
-		sysBlock := map[string]any{
+		sysBlocks = append(sysBlocks, map[string]any{
 			"type": "text",
 			"text": req.SystemPrefix,
-		}
-		if useCaching && usedBreakpoints < maxAnthropicCacheBreakpoints {
-			sysBlock["cache_control"] = map[string]string{"type": "ephemeral"}
-			usedBreakpoints++
-		}
-		sysBlocks = append(sysBlocks, sysBlock)
+		})
+		hasStaticSys = true
 	}
 	if strings.TrimSpace(req.SystemDynamic) != "" {
-		// Dynamic block (e.g. [可用能力概览]) stays uncached so block 0 Prompt Cache remains stable.
+		// Dynamic block stays uncached so static system block Prompt Cache remains stable.
 		sysBlocks = append(sysBlocks, map[string]any{
 			"type": "text",
 			"text": req.SystemDynamic,
@@ -69,6 +66,43 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 	}
 
 	anthropicMsgs := buildAnthropicMessages(req.Messages)
+
+	var tools []map[string]any
+	if req.Model.SupportsTools && len(req.Tools) > 0 {
+		tools = make([]map[string]any, 0, len(req.Tools))
+		for _, td := range req.Tools {
+			tools = append(tools, map[string]any{
+				"name":         td.Name,
+				"description":  td.Description,
+				"input_schema": td.InputSchema,
+			})
+		}
+	}
+
+	// Always clear any residual cache_control markers before refreshing the 4-breakpoint budget:
+	// (1) last tool, (2) last static system block, (3-4) last 2 non-system messages' last block.
+	StripAnthropicCacheControl(tools, sysBlocks, anthropicMsgs)
+	if useCaching {
+		usedBreakpoints := 0
+		if len(tools) > 0 && usedBreakpoints < maxAnthropicCacheBreakpoints {
+			tools[len(tools)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
+			usedBreakpoints++
+		}
+		if hasStaticSys && usedBreakpoints < maxAnthropicCacheBreakpoints {
+			sysBlocks[0]["cache_control"] = map[string]string{"type": "ephemeral"}
+			usedBreakpoints++
+		}
+		if usedBreakpoints < maxAnthropicCacheBreakpoints {
+			msgBudget := maxAnthropicCacheBreakpoints - usedBreakpoints
+			if msgBudget > 2 {
+				msgBudget = 2
+			}
+			usedBreakpoints += applyAnthropicMessageCacheBreakpoints(anthropicMsgs, msgBudget)
+		}
+		if usedBreakpoints > 0 {
+			sentParams[ParamCacheControl] = true
+		}
+	}
 
 	payload := map[string]any{
 		"model":      req.Model.ProviderModelID,
@@ -85,30 +119,12 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 	if len(sysBlocks) > 0 {
 		payload["system"] = sysBlocks
 	}
-
-	if req.Model.SupportsTools && len(req.Tools) > 0 {
-		tools := make([]map[string]any, 0, len(req.Tools))
-		for i, td := range req.Tools {
-			item := map[string]any{
-				"name":         td.Name,
-				"description":  td.Description,
-				"input_schema": td.InputSchema,
-			}
-			if useCaching && i == len(req.Tools)-1 && usedBreakpoints < maxAnthropicCacheBreakpoints {
-				item["cache_control"] = map[string]string{"type": "ephemeral"}
-				usedBreakpoints++
-			}
-			tools = append(tools, item)
-		}
+	if len(tools) > 0 {
 		payload["tools"] = tools
-	}
-
-	if useCaching && usedBreakpoints < maxAnthropicCacheBreakpoints {
-		msgBudget := maxAnthropicCacheBreakpoints - usedBreakpoints
-		if msgBudget > 2 {
-			msgBudget = 2
+		if strings.EqualFold(strings.TrimSpace(req.ToolChoice), "none") && !req.isParamRefused(ParamToolChoiceNone) {
+			payload["tool_choice"] = map[string]any{"type": "none"}
+			sentParams[ParamToolChoiceNone] = true
 		}
-		applyAnthropicMessageCacheBreakpoints(anthropicMsgs, msgBudget)
 	}
 
 	bodyBytes, err := json.Marshal(payload)
@@ -141,8 +157,8 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 		if resp.StatusCode == http.StatusTooManyRequests {
 			return nil, ParseRateLimitError("anthropic", resp.StatusCode, resp.Header, detail, time.Now().UTC())
 		}
-		if useCaching && IsCacheControlError(resp.StatusCode, detail) {
-			return nil, &CacheControlUnsupportedError{StatusCode: resp.StatusCode, Detail: detail}
+		if refused := DetectRefusedParams(resp.StatusCode, detail, sentParams); len(refused) > 0 {
+			return nil, &ParamRefusedError{StatusCode: resp.StatusCode, Params: refused, Detail: detail}
 		}
 		return nil, fmt.Errorf("anthropic API error %d: %s", resp.StatusCode, detail)
 	}
@@ -152,14 +168,14 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 		defer close(out)
 		defer resp.Body.Close()
 		defer streamCancel()
-		parseAnthropicSSE(streamCtx, streamCancel, resp.Body, useCaching, out)
+		parseAnthropicSSE(streamCtx, streamCancel, resp.Body, sentParams, out)
 	}()
 	return out, nil
 }
 
-func applyAnthropicMessageCacheBreakpoints(msgs []map[string]any, maxBreakpoints int) {
+func applyAnthropicMessageCacheBreakpoints(msgs []map[string]any, maxBreakpoints int) int {
 	if maxBreakpoints <= 0 || len(msgs) == 0 {
-		return
+		return 0
 	}
 	placed := 0
 	for i := len(msgs) - 1; i >= 0 && placed < maxBreakpoints; i-- {
@@ -192,6 +208,7 @@ func applyAnthropicMessageCacheBreakpoints(msgs []map[string]any, maxBreakpoints
 			}
 		}
 	}
+	return placed
 }
 
 func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
@@ -343,7 +360,7 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 	return out
 }
 
-func parseAnthropicSSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, checkCacheCompat bool, out chan<- StreamChunk) {
+func parseAnthropicSSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, sentParams map[CompatParam]bool, out chan<- StreamChunk) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
@@ -444,10 +461,12 @@ func parseAnthropicSSE(ctx context.Context, cancel context.CancelFunc, r io.Read
 		switch evt.Type {
 		case "message_start":
 			if evt.Message != nil {
-				usage.InputTokens = evt.Message.Usage.InputTokens
-				usage.CacheWriteTokens = evt.Message.Usage.CacheCreationInputTokens
-				usage.CacheReadTokens = evt.Message.Usage.CacheReadInputTokens
-				usage.OutputTokens = evt.Message.Usage.OutputTokens
+				usage = NormalizeAnthropicUsage(
+					evt.Message.Usage.InputTokens,
+					evt.Message.Usage.CacheCreationInputTokens,
+					evt.Message.Usage.CacheReadInputTokens,
+					evt.Message.Usage.OutputTokens,
+				)
 			}
 		case "content_block_start":
 			if evt.ContentBlock != nil && evt.ContentBlock.Type == "tool_use" {
@@ -559,12 +578,21 @@ func parseAnthropicSSE(ctx context.Context, cancel context.CancelFunc, r io.Read
 			if evt.Error != nil && evt.Error.Message != "" {
 				msg = evt.Error.Message
 			}
-			if !emittedAny && checkCacheCompat && IsCacheControlError(200, msg) {
-				if cancel != nil {
-					cancel()
+			if !emittedAny {
+				if refused := DetectRefusedParams(200, data, sentParams); len(refused) > 0 {
+					if cancel != nil {
+						cancel()
+					}
+					sendErr(&ParamRefusedError{StatusCode: 200, Params: refused, Detail: msg})
+					return
 				}
-				sendErr(&CacheControlUnsupportedError{StatusCode: 200, Detail: msg})
-				return
+				if IsRateLimitText(msg) {
+					if cancel != nil {
+						cancel()
+					}
+					sendErr(ParseRateLimitError("anthropic", http.StatusTooManyRequests, nil, msg, time.Now().UTC()))
+					return
+				}
 			}
 			sendErr(fmt.Errorf("%s", msg))
 			return

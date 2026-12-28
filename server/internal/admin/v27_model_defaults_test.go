@@ -72,4 +72,51 @@ func TestV27CreateAndUpdateModel_APIFormatAndSupportsCachingDefaults(t *testing.
 	if updated.APIFormat != string(protocol.ModelAPIFormatOpenAIChat) {
 		t.Fatalf("expected updated api_format=openai_chat, got %q", updated.APIFormat)
 	}
+
+	// 4. Verify default SupportsCaching inference across Anthropic, Gemini, DeepSeek, and unknown models.
+	mAnth, err := svc.CreateModel(ctx, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4-20250514",
+		DisplayName:     "Claude Sonnet 4",
+	})
+	if err != nil || !mAnth.SupportsCaching {
+		t.Fatalf("expected Anthropic Claude Sonnet 4 to default SupportsCaching=true, got %+v err=%v", mAnth, err)
+	}
+
+	mGem, err := svc.CreateModel(ctx, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderGemini,
+		ProviderModelID: "gemini-2.5-pro",
+		DisplayName:     "Gemini 2.5 Pro",
+	})
+	if err != nil || !mGem.SupportsCaching {
+		t.Fatalf("expected Gemini 2.5 Pro to default SupportsCaching=true, got %+v err=%v", mGem, err)
+	}
+
+	mDeepSeek, err := svc.CreateModel(ctx, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderOpenAICompat,
+		ProviderModelID: "deepseek/deepseek-chat",
+		DisplayName:     "DeepSeek Chat",
+	})
+	if err != nil || !mDeepSeek.SupportsCaching {
+		t.Fatalf("expected DeepSeek Chat to default SupportsCaching=true, got %+v err=%v", mDeepSeek, err)
+	}
+
+	mUnknown, err := svc.CreateModel(ctx, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderOpenAICompat,
+		ProviderModelID: "custom-local-llm-7b",
+		DisplayName:     "Custom Local",
+	})
+	if err != nil || mUnknown.SupportsCaching {
+		t.Fatalf("expected unknown model to default SupportsCaching=false, got %+v err=%v", mUnknown, err)
+	}
+
+	mUnknownExplicit, err := svc.CreateModel(ctx, protocol.CreateModelRequest{
+		Provider:        protocol.ProviderOpenAICompat,
+		ProviderModelID: "custom-local-llm-7b-cached",
+		DisplayName:     "Custom Local Cached",
+		SupportsCaching: protocol.BoolPtr(true),
+	})
+	if err != nil || !mUnknownExplicit.SupportsCaching {
+		t.Fatalf("expected explicit SupportsCaching=true override to persist, got %+v err=%v", mUnknownExplicit, err)
+	}
 }
