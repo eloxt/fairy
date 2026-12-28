@@ -13,9 +13,9 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-const attachmentSelectColsFull = `id::text, user_id::text, bot_id::text, message_id::text, sort_order, kind, filename, mime_type, size_bytes, sha256, storage_driver, storage_key, width, height, page_count, thumb_mime_type, thumb_data, extracted_text, extracted_truncated, extracted_token_count, summary_placeholder, is_scanned_pdf, scanned_page_keys, parse_warning, status, expires_at, created_at, updated_at`
+const attachmentSelectColsFull = `id::text, user_id::text, bot_id::text, message_id::text, sort_order, kind, filename, mime_type, size_bytes, sha256, storage_driver, storage_bucket, storage_key, width, height, page_count, is_encrypted, exif_oriented, text_encoding, thumb_mime_type, thumb_data, extracted_text, extracted_truncated, extracted_token_count, summary_placeholder, is_scanned_pdf, scanned_page_keys, parse_warning, status, expires_at, created_at, updated_at`
 
-const attachmentSelectColsLite = `id::text, user_id::text, bot_id::text, message_id::text, sort_order, kind, filename, mime_type, size_bytes, sha256, storage_driver, storage_key, width, height, page_count, thumb_mime_type, NULL::bytea, extracted_text, extracted_truncated, extracted_token_count, summary_placeholder, is_scanned_pdf, scanned_page_keys, parse_warning, status, expires_at, created_at, updated_at`
+const attachmentSelectColsLite = `id::text, user_id::text, bot_id::text, message_id::text, sort_order, kind, filename, mime_type, size_bytes, sha256, storage_driver, storage_bucket, storage_key, width, height, page_count, is_encrypted, exif_oriented, text_encoding, thumb_mime_type, NULL::bytea, extracted_text, extracted_truncated, extracted_token_count, summary_placeholder, is_scanned_pdf, scanned_page_keys, parse_warning, status, expires_at, created_at, updated_at`
 
 func scanAttachment(row pgx.Row) (Attachment, error) {
 	var (
@@ -27,7 +27,8 @@ func scanAttachment(row pgx.Row) (Attachment, error) {
 	err := row.Scan(
 		&a.ID, &a.UserID, &a.BotID, &a.MessageID, &a.SortOrder,
 		&kind, &a.Filename, &a.MIMEType, &a.SizeBytes, &a.SHA256,
-		&a.StorageDriver, &a.StorageKey, &a.Width, &a.Height, &a.PageCount,
+		&a.StorageDriver, &a.StorageBucket, &a.StorageKey, &a.Width, &a.Height, &a.PageCount,
+		&a.IsEncrypted, &a.EXIFOriented, &a.TextEncoding,
 		&a.ThumbMIMEType, &a.ThumbData, &a.ExtractedText, &a.ExtractedTruncated, &a.ExtractedTokenCount,
 		&a.SummaryPlaceholder, &a.IsScannedPDF, &scannedRaw, &a.ParseWarning,
 		&status, &a.ExpiresAt, &a.CreatedAt, &a.UpdatedAt,
@@ -65,7 +66,8 @@ func (s *PostgresStore) CreateAttachment(ctx context.Context, att Attachment) (A
 		INSERT INTO attachments (
 			id, user_id, bot_id, message_id, sort_order,
 			kind, filename, mime_type, size_bytes, sha256,
-			storage_driver, storage_key, width, height, page_count,
+			storage_driver, storage_bucket, storage_key, width, height, page_count,
+			is_encrypted, exif_oriented, text_encoding,
 			thumb_mime_type, thumb_data, extracted_text, extracted_truncated, extracted_token_count,
 			summary_placeholder, is_scanned_pdf, scanned_page_keys, parse_warning,
 			status, expires_at
@@ -73,15 +75,17 @@ func (s *PostgresStore) CreateAttachment(ctx context.Context, att Attachment) (A
 		VALUES (
 			$1::uuid, $2::uuid, $3::uuid, $4::uuid, $5,
 			$6, $7, $8, $9, $10,
-			$11, $12, $13, $14, $15,
-			$16, $17, $18, $19, $20,
-			$21, $22, $23::jsonb, $24,
-			$25, $26
+			$11, $12, $13, $14, $15, $16,
+			$17, $18, $19,
+			$20, $21, $22, $23, $24,
+			$25, $26, $27::jsonb, $28,
+			$29, $30
 		)
 		RETURNING `+attachmentSelectColsFull,
 		att.ID, att.UserID, att.BotID, att.MessageID, att.SortOrder,
 		string(att.Kind), att.Filename, att.MIMEType, att.SizeBytes, att.SHA256,
-		att.StorageDriver, att.StorageKey, att.Width, att.Height, att.PageCount,
+		att.StorageDriver, att.StorageBucket, att.StorageKey, att.Width, att.Height, att.PageCount,
+		att.IsEncrypted, att.EXIFOriented, att.TextEncoding,
 		att.ThumbMIMEType, att.ThumbData, att.ExtractedText, att.ExtractedTruncated, att.ExtractedTokenCount,
 		att.SummaryPlaceholder, att.IsScannedPDF, string(scannedJSON), att.ParseWarning,
 		string(att.Status), att.ExpiresAt,
@@ -309,6 +313,7 @@ func (s *PostgresStore) DeletePendingAttachment(ctx context.Context, userID, att
 		for _, key := range att.AllStorageKeys() {
 			gcItems = append(gcItems, AttachmentBlobGC{
 				StorageDriver: att.StorageDriver,
+				StorageBucket: att.StorageBucket,
 				StorageKey:    key,
 				DeleteAfter:   now,
 			})
@@ -330,7 +335,7 @@ func (s *PostgresStore) DeletePendingAttachment(ctx context.Context, userID, att
 
 func (s *PostgresStore) enqueueAndDeleteBotAttachments(ctx context.Context, userID, botID string) error {
 	rows, err := s.db.Query(ctx, `
-		SELECT storage_driver, storage_key, scanned_page_keys
+		SELECT storage_driver, storage_bucket, storage_key, scanned_page_keys
 		FROM attachments
 		WHERE user_id = $1::uuid AND bot_id = $2::uuid`,
 		userID, botID,
@@ -343,16 +348,18 @@ func (s *PostgresStore) enqueueAndDeleteBotAttachments(ctx context.Context, user
 	for rows.Next() {
 		var (
 			driver     string
+			bucket     string
 			key        string
 			scannedRaw []byte
 		)
-		if scanErr := rows.Scan(&driver, &key, &scannedRaw); scanErr != nil {
+		if scanErr := rows.Scan(&driver, &bucket, &key, &scannedRaw); scanErr != nil {
 			rows.Close()
 			return scanErr
 		}
 		if strings.TrimSpace(key) != "" {
 			gcItems = append(gcItems, AttachmentBlobGC{
 				StorageDriver: driver,
+				StorageBucket: bucket,
 				StorageKey:    key,
 				DeleteAfter:   now,
 			})
@@ -365,6 +372,7 @@ func (s *PostgresStore) enqueueAndDeleteBotAttachments(ctx context.Context, user
 			if strings.TrimSpace(pk) != "" {
 				gcItems = append(gcItems, AttachmentBlobGC{
 					StorageDriver: driver,
+					StorageBucket: bucket,
 					StorageKey:    pk,
 					DeleteAfter:   now,
 				})
@@ -399,7 +407,7 @@ func (s *PostgresStore) SweepExpiredPendingAttachments(ctx context.Context, now 
 	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
 		ptx := tx.(*PostgresStore)
 		rows, err := ptx.db.Query(ctx, `
-			SELECT id::text, storage_driver, storage_key, scanned_page_keys
+			SELECT id::text, storage_driver, storage_bucket, storage_key, scanned_page_keys
 			FROM attachments
 			WHERE status IN ('pending', 'deleting')
 			  AND expires_at IS NOT NULL
@@ -420,10 +428,11 @@ func (s *PostgresStore) SweepExpiredPendingAttachments(ctx context.Context, now 
 			var (
 				id         string
 				driver     string
+				bucket     string
 				key        string
 				scannedRaw []byte
 			)
-			if scanErr := rows.Scan(&id, &driver, &key, &scannedRaw); scanErr != nil {
+			if scanErr := rows.Scan(&id, &driver, &bucket, &key, &scannedRaw); scanErr != nil {
 				rows.Close()
 				return scanErr
 			}
@@ -431,6 +440,7 @@ func (s *PostgresStore) SweepExpiredPendingAttachments(ctx context.Context, now 
 			if strings.TrimSpace(key) != "" {
 				gcItems = append(gcItems, AttachmentBlobGC{
 					StorageDriver: driver,
+					StorageBucket: bucket,
 					StorageKey:    key,
 					DeleteAfter:   now,
 				})
@@ -443,6 +453,7 @@ func (s *PostgresStore) SweepExpiredPendingAttachments(ctx context.Context, now 
 				if strings.TrimSpace(pk) != "" {
 					gcItems = append(gcItems, AttachmentBlobGC{
 						StorageDriver: driver,
+						StorageBucket: bucket,
 						StorageKey:    pk,
 						DeleteAfter:   now,
 					})
@@ -490,9 +501,9 @@ func (s *PostgresStore) EnqueueAttachmentBlobGC(ctx context.Context, items []Att
 			deleteAfter = now
 		}
 		if _, err := s.db.Exec(ctx, `
-			INSERT INTO attachment_blob_gc (id, storage_driver, storage_key, delete_after, attempts)
-			VALUES ($1::uuid, $2, $3, $4, $5)`,
-			id, driver, it.StorageKey, deleteAfter.UTC(), it.Attempts,
+			INSERT INTO attachment_blob_gc (id, storage_driver, storage_bucket, storage_key, delete_after, attempts)
+			VALUES ($1::uuid, $2, $3, $4, $5, $6)`,
+			id, driver, it.StorageBucket, it.StorageKey, deleteAfter.UTC(), it.Attempts,
 		); err != nil {
 			return err
 		}
@@ -510,7 +521,7 @@ func (s *PostgresStore) ListDueAttachmentBlobGC(ctx context.Context, now time.Ti
 		limit = 100
 	}
 	rows, err := s.db.Query(ctx, `
-		SELECT id::text, storage_driver, storage_key, delete_after, attempts, created_at
+		SELECT id::text, storage_driver, storage_bucket, storage_key, delete_after, attempts, created_at
 		FROM attachment_blob_gc
 		WHERE delete_after <= $1
 		ORDER BY delete_after ASC, id ASC
@@ -526,7 +537,7 @@ func (s *PostgresStore) ListDueAttachmentBlobGC(ctx context.Context, now time.Ti
 	var out []AttachmentBlobGC
 	for rows.Next() {
 		var it AttachmentBlobGC
-		if err := rows.Scan(&it.ID, &it.StorageDriver, &it.StorageKey, &it.DeleteAfter, &it.Attempts, &it.CreatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.StorageDriver, &it.StorageBucket, &it.StorageKey, &it.DeleteAfter, &it.Attempts, &it.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, it)

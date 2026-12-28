@@ -292,8 +292,8 @@ func TestV21_UploadDownloadThumbnailSecurityAndPermissions(t *testing.T) {
 		t.Fatalf("upload scanned/unreadable PDF failed: %d %s", resp.StatusCode, string(raw))
 	}
 	attScan := decodeEnvelope[protocol.AttachmentDTO](t, raw).Data
-	if !attScan.IsScannedPDF || attScan.ParseWarning != protocol.ScannedPDFUnreadableWarning {
-		t.Fatalf("expected fixed friendly scanned PDF warning, got %+v", attScan)
+	if attScan.Kind != protocol.AttachmentKindDocument || attScan.MIMEType != protocol.AttachmentMIMEPDF {
+		t.Fatalf("expected PDF document DTO, got %+v", attScan)
 	}
 	for _, jargon := range []string{"JBIG2", "DCTDecode", "FlateDecode"} {
 		if strings.Contains(strings.ToUpper(attScan.ParseWarning), strings.ToUpper(jargon)) {
@@ -584,10 +584,31 @@ func TestV21_MultimodalChatLifecycle_AttachmentOnly_Retry_DeletePending_AndSSE(t
 }
 
 func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t *testing.T) {
+	var t1DocID string
+	var readToolSawSecret bool
 	fp := llm.NewFakeProvider()
-	fp.Handler = func(_ context.Context, _ llm.StreamRequest, callIdx int) llm.FakeStreamStep {
-		// Turns 1..5 are chat turns; subsequent background memory_extract call expects JSON.
-		if callIdx >= 5 {
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, callIdx int) llm.FakeStreamStep {
+		// Step 0 (Turn 1 step 1): invoke Track B attachment_read on alpha.md.
+		if callIdx == 0 && t1DocID != "" {
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "call_v21_read_alpha",
+					Name:      "attachment_read",
+					Arguments: json.RawMessage(fmt.Sprintf(`{"attachment_id":%q,"mode":"full"}`, t1DocID)),
+				}},
+			}
+		}
+		// Step 1 (Turn 1 step 2): confirm attachment_read returned the secret token cleanly.
+		if callIdx == 1 {
+			for _, m := range req.Messages {
+				if m.Role == llm.RoleTool && m.ToolResult != nil && strings.Contains(m.ToolResult.Content, "ALPHA_SECRET_DOC_TOKEN_9876") {
+					readToolSawSecret = true
+				}
+			}
+			return llm.FakeStreamStep{Chunks: []string{"Acknowledged."}}
+		}
+		// Turns 2..5 (callIdx 2..5) are chat turns; subsequent background memory_extract call expects JSON.
+		if callIdx >= 6 {
 			return llm.FakeStreamStep{Chunks: []string{`{"memories":[]}`}}
 		}
 		return llm.FakeStreamStep{Chunks: []string{"Acknowledged."}}
@@ -597,7 +618,7 @@ func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t 
 	pngBytes := makeSizedPNG(t, 32, 32, color.RGBA{R: 255, G: 100, B: 0, A: 255})
 
 	// Turn 1: PNG + Markdown doc with >220 chars intro before unique body marker ALPHA_SECRET_DOC_TOKEN_9876
-	// so summary_placeholder (<=160 runes) does not contain the body marker, proving full-body vs summary decay.
+	// so summary_placeholder (<=160 runes) does not contain the body marker, proving Track B on-demand read + memory_extract isolation.
 	alphaBody := "# Alpha Architecture Specification\n" +
 		strings.Repeat("Background context overview for the Fairy multimodal attachment pipeline design and testing. ", 3) +
 		"\n\n## Deep Detail\nContains ALPHA_SECRET_DOC_TOKEN_9876 for verification."
@@ -605,6 +626,7 @@ func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t 
 	t1Img := decodeEnvelope[protocol.AttachmentDTO](t, raw).Data
 	_, raw = uploadAttachment(t, env.server.URL, fairyBot.ID, token, "alpha.md", "text/markdown", []byte(alphaBody))
 	t1Doc := decodeEnvelope[protocol.AttachmentDTO](t, raw).Data
+	t1DocID = t1Doc.ID
 
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+fairyBot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content:       "Check alpha doc and chart",
@@ -617,14 +639,22 @@ func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t 
 	waitForAssistantReady(t, env, fairyBot.ID, token, 1)
 
 	reqs := fp.CapturedRequests()
+	if len(reqs) < 2 {
+		t.Fatalf("expected >=2 LLM calls in Turn 1 (tool call + final answer), got %d", len(reqs))
+	}
 	sysPrefixTurn1 := reqs[0].SystemPrefix
 	turn1Last := reqs[0].Messages[len(reqs[0].Messages)-1]
-	if !turn1Last.HasImageParts() || !strings.Contains(turn1Last.CombinedText(), "ALPHA_SECRET_DOC_TOKEN_9876") || !strings.Contains(turn1Last.CombinedText(), "<user_attachment") {
-		t.Fatalf("turn 1 missing full multimodal fidelity: %+v", turn1Last)
+	if !turn1Last.HasImageParts() || !strings.Contains(turn1Last.CombinedText(), "<attached_file ") || !strings.Contains(turn1Last.CombinedText(), t1Doc.ID) {
+		t.Fatalf("turn 1 missing Track A image or V2.10 Track B attached_file handle: %+v", turn1Last)
+	}
+	if strings.Contains(turn1Last.CombinedText(), "ALPHA_SECRET_DOC_TOKEN_9876") {
+		t.Fatalf("V2.10 Track B must NOT pre-stuff full document body into user message: %q", turn1Last.CombinedText())
+	}
+	if !readToolSawSecret {
+		t.Fatalf("expected attachment_read tool to return ALPHA_SECRET_DOC_TOKEN_9876 on demand")
 	}
 
-	// Turns 2, 3, 4: three short follow-up attachment-bearing turns in the SAME active topic segment
-	// so Turn 1 stays in the active segment but falls outside the 3-turn multimodal fidelity window.
+	// Turns 2, 3, 4: three short follow-up attachment-bearing turns in the SAME active topic segment.
 	for i := 2; i <= 4; i++ {
 		_, raw = uploadAttachment(t, env.server.URL, fairyBot.ID, token, fmt.Sprintf("doc%d.md", i), "text/markdown", []byte(fmt.Sprintf("Document %d payload.", i)))
 		att := decodeEnvelope[protocol.AttachmentDTO](t, raw).Data
@@ -639,16 +669,15 @@ func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t 
 	}
 
 	reqs = fp.CapturedRequests()
-	if len(reqs) < 4 {
-		t.Fatalf("expected >=4 LLM requests, got %d", len(reqs))
+	if len(reqs) < 5 {
+		t.Fatalf("expected >=5 LLM requests, got %d", len(reqs))
 	}
-	req4 := reqs[3]
+	req4 := reqs[len(reqs)-1]
 	// Prompt Caching: Segment 1 SystemPrefix must remain byte-for-byte identical across multimodal turns!
 	if req4.SystemPrefix != sysPrefixTurn1 {
 		t.Fatalf("Segment 1 SystemPrefix mutated between Turn 1 and Turn 4 (breaks Prompt Caching)!\nTurn 1: %q\nTurn 4: %q", sysPrefixTurn1, req4.SystemPrefix)
 	}
-	// V2.7: Turn 1 in req4 retains its frozen document excerpt (message_turn_contexts.attachment_block)
-	// and image part (total images=4 < batch offload threshold=8) for zero KV cache prefix mutation!
+	// V2.7/V2.10: Turn 1 in req4 retains its frozen <attached_file> handle and image part for zero KV cache prefix mutation!
 	foundTurn1 := false
 	for _, m := range req4.Messages {
 		if m.Role == llm.RoleUser && strings.Contains(m.CombinedText(), "Check alpha doc and chart") {
@@ -656,8 +685,8 @@ func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t 
 			if !m.HasImageParts() {
 				t.Fatalf("V2.7: Turn 1 image should remain intact while total active images (4) < offload threshold (8)")
 			}
-			if !strings.Contains(m.CombinedText(), "<user_attachment") || !strings.Contains(m.CombinedText(), "ALPHA_SECRET_DOC_TOKEN_9876") {
-				t.Fatalf("V2.7: Turn 1 frozen doc excerpt should remain intact until checkpoint compaction: %q", m.CombinedText())
+			if !strings.Contains(m.CombinedText(), "<attached_file ") || !strings.Contains(m.CombinedText(), t1Doc.ID) {
+				t.Fatalf("V2.10: Turn 1 frozen Track B handle should remain intact until checkpoint compaction: %q", m.CombinedText())
 			}
 		}
 	}
@@ -665,7 +694,7 @@ func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t 
 		t.Fatalf("Turn 1 message not found in req4.Messages: %+v", req4.Messages)
 	}
 
-	// Turn 5: Quote Turn 1 -> re-anchors Turn 1's doc excerpt AND image into current turn!
+	// Turn 5: Quote Turn 1 -> re-anchors Turn 1's Track B handle AND image into current turn!
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+fairyBot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content:          "Look back at that quoted message and tell me the token and image color",
 		ReplyToMessageID: &turn1UserMsgID,
@@ -681,8 +710,8 @@ func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t 
 	if !req5Last.HasImageParts() {
 		t.Fatalf("quoted Turn 1 image was not re-anchored into Turn 5: %+v", req5Last)
 	}
-	if !strings.Contains(req5Last.CombinedText(), "ALPHA_SECRET_DOC_TOKEN_9876") {
-		t.Fatalf("quoted Turn 1 doc excerpt was not re-anchored into Turn 5: %q", req5Last.CombinedText())
+	if !strings.Contains(req5Last.CombinedText(), t1Doc.ID) {
+		t.Fatalf("quoted Turn 1 Track B doc handle was not re-anchored into Turn 5: %q", req5Last.CombinedText())
 	}
 
 	// Memory extraction background job must receive ONLY summary_placeholder, never full doc text or images.
@@ -716,7 +745,7 @@ func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t 
 	if strings.Contains(memPrompt, "ALPHA_SECRET_DOC_TOKEN_9876") {
 		t.Fatalf("memory_extract must NOT include full document body, got: %q", memPrompt)
 	}
-	if !strings.Contains(memPrompt, "[曾发送图片：") && !strings.Contains(memPrompt, "[曾发送文档：") {
+	if !strings.Contains(memPrompt, "[图片: chart1.png") && !strings.Contains(memPrompt, "[文本: alpha.md") {
 		t.Fatalf("memory_extract should include summary_placeholder for attached messages, got: %q", memPrompt)
 	}
 	for _, m := range memReq.Messages {

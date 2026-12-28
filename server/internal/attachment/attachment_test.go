@@ -443,12 +443,26 @@ func TestParseUpload_DocxExtractionAndZipBombDefenses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseUpload valid docx: %v", err)
 	}
-	if parsed.Kind != protocol.AttachmentKindDocument {
-		t.Fatalf("kind = %s, want document", parsed.Kind)
+	if parsed.Kind != protocol.AttachmentKindDocument || parsed.MIMEType != protocol.AttachmentMIMEDOCX {
+		t.Fatalf("kind/mime = %s / %s, want document / docx", parsed.Kind, parsed.MIMEType)
+	}
+	// V2.10 lightweight upload: zero synchronous body extraction; light metadata summary only.
+	if parsed.ExtractedText != "" || parsed.ExtractedTruncated || parsed.ExtractedTokenCount != 0 {
+		t.Fatalf("expected lightweight docx upload with empty ExtractedText, got len=%d trunc=%v tok=%d",
+			len(parsed.ExtractedText), parsed.ExtractedTruncated, parsed.ExtractedTokenCount)
+	}
+	if !strings.Contains(parsed.SummaryPlaceholder, "spec.docx") || strings.Contains(parsed.SummaryPlaceholder, "Architecture Plan") {
+		t.Fatalf("expected lightweight metadata-only SummaryPlaceholder without body excerpt, got %q", parsed.SummaryPlaceholder)
+	}
+
+	// Verify reusable Word XML extractor still parses headings/tables cleanly for WS-C.
+	extractedXML, err := extractWordXMLText([]byte(docXML))
+	if err != nil {
+		t.Fatalf("extractWordXMLText: %v", err)
 	}
 	for _, want := range []string{"# Architecture Plan", "Fairy V2.1 supports multimodal documents.", "Tier", "20MiB"} {
-		if !strings.Contains(parsed.ExtractedText, want) {
-			t.Fatalf("docx extracted text missing %q; got:\n%s", want, parsed.ExtractedText)
+		if !strings.Contains(extractedXML, want) {
+			t.Fatalf("extractWordXMLText missing %q; got:\n%s", want, extractedXML)
 		}
 	}
 
@@ -487,44 +501,55 @@ func TestParseUpload_DocxExtractionAndZipBombDefenses(t *testing.T) {
 func TestParseUpload_PDFTextScannedBitmapAndFriendlyWarning(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Text PDF extracts text cleanly and is NOT flagged as scanned.
+	// 1. Text PDF sniffs page count cleanly without synchronous full-text extraction.
 	textPDF := buildMinimalTextPDF("Fairy V2.1 pure Go PDF extraction works cleanly across all platforms without CGO.")
 	parsedText, err := ParseUpload(ctx, "report.pdf", "application/pdf", textPDF)
 	if err != nil {
 		t.Fatalf("ParseUpload text PDF: %v", err)
 	}
-	if parsedText.IsScannedPDF {
-		t.Fatalf("text PDF unexpectedly flagged as scanned: warning=%q text=%q", parsedText.ParseWarning, parsedText.ExtractedText)
+	if parsedText.IsScannedPDF || parsedText.IsEncrypted {
+		t.Fatalf("text PDF unexpectedly flagged scanned=%v encrypted=%v warning=%q", parsedText.IsScannedPDF, parsedText.IsEncrypted, parsedText.ParseWarning)
 	}
-	if !strings.Contains(parsedText.ExtractedText, "Fairy V2.1 pure Go PDF extraction") {
-		t.Fatalf("unexpected extracted PDF text: %q", parsedText.ExtractedText)
+	if parsedText.PageCount == nil || *parsedText.PageCount != 1 {
+		t.Fatalf("expected PageCount=1, got %v", parsedText.PageCount)
+	}
+	if parsedText.ExtractedText != "" || len(parsedText.ScannedPageImages) != 0 {
+		t.Fatalf("V2.10 lightweight upload must not extract PDF text or page bitmaps synchronously")
 	}
 
-	// 2. Scanned PDF with embedded JPEG (DCTDecode) extracts page bitmap for vision models.
+	// 2. Scanned PDF with embedded JPEG uploads cleanly without pre-extracting page bitmaps during upload.
 	pageJPEG := makeTestJPEG(t, 64, 64)
 	scannedJPEG := buildScannedPDFWithJPEG(pageJPEG)
 	parsedScanned, err := ParseUpload(ctx, "scan.pdf", "application/pdf", scannedJPEG)
 	if err != nil {
 		t.Fatalf("ParseUpload scanned JPEG PDF: %v", err)
 	}
-	if !parsedScanned.IsScannedPDF {
-		t.Fatalf("expected IsScannedPDF=true")
+	if parsedScanned.IsScannedPDF || len(parsedScanned.ScannedPageImages) != 0 {
+		t.Fatalf("V2.10 lightweight upload must not pre-extract scanned page bitmaps: scanned=%v imgs=%d",
+			parsedScanned.IsScannedPDF, len(parsedScanned.ScannedPageImages))
 	}
-	if len(parsedScanned.ScannedPageImages) != 1 {
-		t.Fatalf("expected 1 extracted scanned page image, got %d", len(parsedScanned.ScannedPageImages))
+	if parsedScanned.PageCount == nil || *parsedScanned.PageCount != 1 {
+		t.Fatalf("expected scanned PDF PageCount=1, got %v", parsedScanned.PageCount)
+	}
+	// Verify retained extractRawPDFJPEGStreams helper still works for WS-C on-demand use.
+	if imgs := extractRawPDFJPEGStreams(ctx, scannedJPEG, protocol.MaxScannedPDFPages); len(imgs) != 1 {
+		t.Fatalf("extractRawPDFJPEGStreams got %d images, want 1", len(imgs))
 	}
 
-	// 3. Unreadable / corrupted PDF falls back cleanly to fixed friendly warning with ZERO codec jargon.
+	// 3. Encrypted / unreadable PDF flags IsEncrypted and falls back cleanly with ZERO codec jargon.
 	corruptPDF := []byte("%PDF-1.7\n1 0 obj\n<< /Encrypt << /Filter /Standard >> /JBIG2Decode /DCTDecode >>\nendobj\n%%EOF\n")
 	parsedCorrupt, err := ParseUpload(ctx, "encrypted.pdf", "application/pdf", corruptPDF)
 	if err != nil {
-		t.Fatalf("ParseUpload unreadable PDF should fallback gracefully, got err: %v", err)
+		t.Fatalf("ParseUpload encrypted PDF should fallback gracefully, got err: %v", err)
 	}
-	if !parsedCorrupt.IsScannedPDF {
-		t.Fatalf("expected IsScannedPDF=true on unreadable PDF")
+	if !parsedCorrupt.IsEncrypted {
+		t.Fatalf("expected IsEncrypted=true on encrypted PDF")
 	}
-	if parsedCorrupt.ParseWarning != protocol.ScannedPDFUnreadableWarning {
-		t.Fatalf("ParseWarning = %q, want %q", parsedCorrupt.ParseWarning, protocol.ScannedPDFUnreadableWarning)
+	if parsedCorrupt.PageCount != nil {
+		t.Fatalf("expected PageCount=nil on encrypted PDF, got %v", *parsedCorrupt.PageCount)
+	}
+	if parsedCorrupt.ParseWarning == "" {
+		t.Fatalf("expected user-facing ParseWarning on encrypted PDF")
 	}
 	for _, forbidden := range []string{"JBIG2", "DCTDecode", "FlateDecode", "CCITTFax", "JPXDecode"} {
 		if strings.Contains(strings.ToUpper(parsedCorrupt.ParseWarning), strings.ToUpper(forbidden)) ||
@@ -537,26 +562,27 @@ func TestParseUpload_PDFTextScannedBitmapAndFriendlyWarning(t *testing.T) {
 func TestParseUpload_TextMarkdownTruncationAndFilenameSanitization(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Long Markdown (>128 KiB) sets ExtractedTruncated=true and caps stored text.
+	// 1. Long Markdown (>128 KiB) uploads cleanly with lightweight metadata (no upload-time truncation or excerpt).
 	longMD := strings.Repeat("# Section\nThis is a detailed engineering note about Fairy V2.1 multimodal context budgets.\n", 2500)
 	parsed, err := ParseUpload(ctx, "../../notes/my\x00doc\r\n.md", "text/markdown", []byte(longMD))
 	if err != nil {
 		t.Fatalf("ParseUpload long md: %v", err)
 	}
-	if !parsed.ExtractedTruncated {
-		t.Fatalf("expected ExtractedTruncated=true for >128 KiB doc")
+	if parsed.ExtractedText != "" || parsed.ExtractedTruncated || parsed.ExtractedTokenCount != 0 {
+		t.Fatalf("V2.10 lightweight upload must keep ExtractedText empty and ExtractedTruncated=false, got len=%d trunc=%v tok=%d",
+			len(parsed.ExtractedText), parsed.ExtractedTruncated, parsed.ExtractedTokenCount)
+	}
+	if parsed.TextEncoding != "utf-8" {
+		t.Fatalf("TextEncoding = %q, want utf-8", parsed.TextEncoding)
 	}
 	if parsed.ParseWarning != "" {
-		t.Fatalf("truncated readable document must keep ParseWarning empty (use ExtractedTruncated only), got %q", parsed.ParseWarning)
-	}
-	if len(parsed.ExtractedText) > maxExtractedTextBytes {
-		t.Fatalf("ExtractedText exceeded 128 KiB: %d", len(parsed.ExtractedText))
+		t.Fatalf("readable text document must keep ParseWarning empty, got %q", parsed.ParseWarning)
 	}
 	if strings.ContainsAny(parsed.Filename, "/\\\x00\r\n") {
 		t.Fatalf("SanitizeFilename left unsafe chars: %q", parsed.Filename)
 	}
 
-	// 2. Invalid UTF-8 rejected.
+	// 2. Invalid binary / broken UTF-16 BOM rejected.
 	var apiErr *httpx.AppError
 	if _, err := ParseUpload(ctx, "bad.txt", "text/plain", []byte{0xff, 0xfe, 0xfd}); !errors.As(err, &apiErr) || apiErr.HTTPStatus != 400 {
 		t.Fatalf("invalid UTF-8 err = %v, want 400", err)
@@ -640,16 +666,15 @@ func TestParseUpload_ScannedPDFRejectsOversizedPixelJPEG(t *testing.T) {
 	pdfBytes := buildScannedPDFWithJPEG(rawJPEG)
 	parsed, err := ParseUpload(ctx, "huge-scan.pdf", "application/pdf", pdfBytes)
 	if err != nil {
-		t.Fatalf("ParseUpload oversized scanned PDF should degrade cleanly, got err: %v", err)
+		t.Fatalf("ParseUpload oversized scanned PDF should succeed cleanly in lightweight mode, got err: %v", err)
 	}
-	if !parsed.IsScannedPDF {
-		t.Fatalf("expected IsScannedPDF=true")
+	if parsed.IsScannedPDF || len(parsed.ScannedPageImages) != 0 {
+		t.Fatalf("V2.10 lightweight upload must not pre-extract scanned bitmaps: scanned=%v imgs=%d",
+			parsed.IsScannedPDF, len(parsed.ScannedPageImages))
 	}
-	if len(parsed.ScannedPageImages) != 0 {
-		t.Fatalf("expected 8192x8192 embedded JPEG stream to be skipped before decode, got %d images", len(parsed.ScannedPageImages))
-	}
-	if parsed.ParseWarning != protocol.ScannedPDFUnreadableWarning {
-		t.Fatalf("expected fixed unreadable warning, got %q", parsed.ParseWarning)
+	// Directly verify extractRawPDFJPEGStreams still rejects 8192x8192 embedded JPEG streams before jpeg.Decode allocates.
+	if imgs := extractRawPDFJPEGStreams(ctx, pdfBytes, protocol.MaxScannedPDFPages); len(imgs) != 0 {
+		t.Fatalf("expected 8192x8192 embedded JPEG stream to be skipped before decode, got %d images", len(imgs))
 	}
 }
 

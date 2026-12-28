@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/attachment"
 	"github.com/eloxt/fairy/server/internal/config"
 	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
@@ -1244,51 +1245,59 @@ func (s *Service) executeApprovalResumeRun(
 	compactionCeiling := chatctx.ResolveCompactionCeiling(bgCtx, s.store)
 	compactionBudgets := chatctx.ComputeCompactionBudgets(model.ContextWindow, model.MaxOutputTokens, compactionCeiling)
 
+	turnExecCtx := agent.ExecutionContext{
+		UserID:                bot.UserID,
+		BotID:                 bot.ID,
+		RunID:                 rs.runID,
+		SegmentID:             segID,
+		UserMessageID:         cont.UserMessageID,
+		AssistantMessageID:    assistantMsg.ID,
+		Model:                 model,
+		IsScheduled:           source == protocol.ToolApprovalSourceScheduled,
+		Unattended:            source == protocol.ToolApprovalSourceScheduled,
+		AllowClientTools:      source != protocol.ToolApprovalSourceScheduled && bot.AllowClientTools,
+		ClientInstanceID:      resolvedInstanceID,
+		ClientOnline:          clientOnline,
+		ClientPlatform:        clientPlatform,
+		ClientCapabilities:    clientCaps,
+		LoadedTools:           cont.Pending.LoadedTools,
+		FreezeToolExpansion:   cont.Pending.FreezeToolExpansion,
+		LegacyEagerTools:      s.legacyEagerTools,
+		AllowedTurnToolID:     allowedTurnToolID,
+		RememberedApprovalIDs: rememberedApprovalIDs,
+	}
+	execRunCtx := attachment.WithAttachmentToolContext(runCtx, attachment.AttachmentToolContext{
+		UserID:         bot.UserID,
+		BotID:          bot.ID,
+		SupportsVision: model.SupportsVision,
+	})
 	var deferredErrPayload any
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
-	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
-		ExecCtx: agent.ExecutionContext{
-			UserID:                bot.UserID,
-			BotID:                 bot.ID,
-			RunID:                 rs.runID,
-			SegmentID:             segID,
-			UserMessageID:         cont.UserMessageID,
-			AssistantMessageID:    assistantMsg.ID,
-			Model:                 model,
-			IsScheduled:           source == protocol.ToolApprovalSourceScheduled,
-			Unattended:            source == protocol.ToolApprovalSourceScheduled,
-			AllowClientTools:      source != protocol.ToolApprovalSourceScheduled && bot.AllowClientTools,
-			ClientInstanceID:      resolvedInstanceID,
-			ClientOnline:          clientOnline,
-			ClientPlatform:        clientPlatform,
-			ClientCapabilities:    clientCaps,
-			LoadedTools:           cont.Pending.LoadedTools,
-			FreezeToolExpansion:   cont.Pending.FreezeToolExpansion,
-			LegacyEagerTools:      s.legacyEagerTools,
-			AllowedTurnToolID:     allowedTurnToolID,
-			RememberedApprovalIDs: rememberedApprovalIDs,
-		},
-		SystemPrefix:            cont.Pending.SystemPrefix,
-		SystemDynamic:           cont.Pending.SystemDynamic,
-		Messages:                resumedMsgs,
-		MaxSteps:                maxSteps,
-		StartStep:               startStep,
-		InitialContent:          cont.Pending.PrefixContent,
-		PendingToolCalls:        remainingCalls,
-		InitialLoadedTools:      cont.Pending.LoadedTools,
-		FreezeToolExpansion:     cont.Pending.FreezeToolExpansion,
-		CompactionState:         cont.Pending.CompactionState,
-		InitialUIBlocks:         cont.UIBlocks,
-		InitialTodoItems:        cont.TodoItems,
-		OverflowManager:         s.overflowMgr,
-		ContextHardBudgetTokens: compactionBudgets.EffectiveWindow,
-		InitialToolWatermark:    cont.Pending.ToolOutputsClearedThrough,
-		InitialToolClearMarks:   cont.Pending.ToolClearMarks,
-		InitialToolSteps:        appendResumedToolResultsToSteps(cont.Pending.ToolSteps, resumedMsgs, len(cont.Pending.Messages), resumedSeqs),
-		MessageSeqs:             resumedSeqs,
-		NextToolSeq:             nextToolSeq,
-		PrefixDiagCache:         s.prefixDiagCache,
-		FoldToolOutputsV27:      s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
+	result, runErr := executor.Execute(execRunCtx, agent.TurnRequest{
+		ExecCtx:                    turnExecCtx,
+		SystemPrefix:               cont.Pending.SystemPrefix,
+		SystemDynamic:              cont.Pending.SystemDynamic,
+		Messages:                   resumedMsgs,
+		MaxSteps:                   maxSteps,
+		StartStep:                  startStep,
+		InitialContent:             cont.Pending.PrefixContent,
+		PendingToolCalls:           remainingCalls,
+		InitialLoadedTools:         cont.Pending.LoadedTools,
+		FreezeToolExpansion:        cont.Pending.FreezeToolExpansion,
+		CompactionState:            cont.Pending.CompactionState,
+		InitialUIBlocks:            cont.UIBlocks,
+		InitialTodoItems:           cont.TodoItems,
+		OverflowManager:            s.overflowMgr,
+		ContextHardBudgetTokens:    compactionBudgets.EffectiveWindow,
+		InitialToolWatermark:       cont.Pending.ToolOutputsClearedThrough,
+		InitialToolClearMarks:      cont.Pending.ToolClearMarks,
+		InitialToolSteps:           appendResumedToolResultsToSteps(cont.Pending.ToolSteps, resumedMsgs, len(cont.Pending.Messages), resumedSeqs),
+		MessageSeqs:                resumedSeqs,
+		NextToolSeq:                nextToolSeq,
+		PrefixDiagCache:            s.prefixDiagCache,
+		FoldToolOutputsV27:         s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
+		OnActivateAttachmentTools:  s.makeActivateAttachmentToolsHook(turnExecCtx),
+		OnMarkNativePDFUnsupported: s.makeMarkNativePDFUnsupportedHook(),
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if segID != "" {
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

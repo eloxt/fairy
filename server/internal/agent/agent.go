@@ -18,9 +18,17 @@ import (
 )
 
 const (
-	DefaultMaxSteps        = 12
-	DefaultToolCallTimeout = 20 * time.Second
+	DefaultMaxSteps                    = 12
+	DefaultToolCallTimeout             = 20 * time.Second
+	AbsoluteMaxToolOutputRunes         = 32000 // Hard safety ceiling even when ToolExecutionResult.Skip3070Truncate is set
+	NativePDFUnsupportedNoToolsMessage = "当前模型暂不支持直接阅读 PDF 文档，请切换支持文档或工具调用的模型"
 )
+
+var nativePDFFallbackToolIDs = []string{"attachment_read", "attachment_search"}
+
+type nativePDFCompatMarker interface {
+	MarkNativePDFUnsupported(ctx context.Context, modelKey string)
+}
 
 // ExecutionContext carries scoped identity, runtime metadata, and live progress emitter for tool providers.
 type ExecutionContext struct {
@@ -71,6 +79,7 @@ type ToolExecutionResult struct {
 	DiffPreview      string
 	OutputPreview    string
 	OutputTruncated  bool
+	Skip3070Truncate bool // Self-budgeted cloud read-only tools (e.g. attachment_read/search) skip 30/70 truncation up to AbsoluteMaxToolOutputRunes
 	RevealPath       string
 	ExitCode         *int
 	DurationMs       int64
@@ -291,10 +300,12 @@ type TurnRequest struct {
 	FoldToolOutputsV27      func(messages []llm.ChatMessage, hardBudgetTokens int, currentWatermark int64, messageSeqs []int64, clearMarks []store.ToolClearMark) (folded []llm.ChatMessage, foldedCount int, newWatermark int64, newMark *store.ToolClearMark)
 	OnToolOutputsCleared    func(ctx context.Context, clearedThrough int64)
 	OnToolClearMark         func(ctx context.Context, mark store.ToolClearMark)
-	OnLoadedToolsChanged    func(ctx context.Context, loadedTools []string)
-	OnUIBlocksChanged       func(ctx context.Context, blocks []protocol.UIBlockDTO)
-	OnTodoItemsChanged      func(ctx context.Context, items []protocol.TodoItemDTO)
-	OnEvent                 func(AgentEvent)
+	OnLoadedToolsChanged       func(ctx context.Context, loadedTools []string)
+	OnUIBlocksChanged          func(ctx context.Context, blocks []protocol.UIBlockDTO)
+	OnTodoItemsChanged         func(ctx context.Context, items []protocol.TodoItemDTO)
+	OnActivateAttachmentTools  func(ctx context.Context) []llm.ToolDefinition
+	OnMarkNativePDFUnsupported func(ctx context.Context, modelKey string)
+	OnEvent                    func(AgentEvent)
 }
 
 type TurnResult struct {
@@ -501,7 +512,13 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 			return
 		}
-		defs, activeIDs, _ := catalog.EnforceActiveToolsInvariant(loadedTools, usedInTurn, maxActiveTools)
+		var requiredIDs []string
+		for _, id := range BuiltinAttachmentToolIDs() {
+			if loadedSet[id] || usedInTurn[id] {
+				requiredIDs = append(requiredIDs, id)
+			}
+		}
+		defs, activeIDs, _, _ := catalog.EnforceActiveToolsWithPriority(loadedTools, requiredIDs, usedInTurn, maxActiveTools)
 		tools = defs
 		for _, id := range activeIDs {
 			activeToolSet[id] = true
@@ -585,11 +602,137 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		runawayRetries           int
 		cutoffRetries            int
 		tokenLimitRetried        bool
+		nativePDFFallbackUsed    bool
+		pendingPDFCompatModelKey string
 		hasVisibleBody           = strings.TrimSpace(req.InitialContent) != ""
 		notificationSummary      string
 		stepSuppressed           bool
 		pendingReanchorReason    = strings.TrimSpace(req.ReanchorReason)
 	)
+
+	markNativePDFUnsupported := func(modelKey string) {
+		key := strings.TrimSpace(modelKey)
+		if key == "" {
+			return
+		}
+		if req.OnMarkNativePDFUnsupported != nil {
+			req.OnMarkNativePDFUnsupported(ctx, key)
+			return
+		}
+		if marker, ok := e.provider.(nativePDFCompatMarker); ok {
+			marker.MarkNativePDFUnsupported(ctx, key)
+		}
+	}
+
+	activateAttachmentToolsForFallback := func() {
+		// Bypass FreezeToolExpansion as an explicit Track A -> Track B fallback exception.
+		for _, id := range nativePDFFallbackToolIDs {
+			usedInTurn[id] = true
+		}
+		if catalog != nil {
+			if appendLoadedUnique(nativePDFFallbackToolIDs) {
+				refreshActiveTools()
+			} else if lazyMode {
+				refreshActiveTools()
+			}
+		}
+		if req.OnActivateAttachmentTools != nil {
+			extraDefs := req.OnActivateAttachmentTools(ctx)
+			if len(extraDefs) > 0 {
+				existing := make(map[string]bool, len(tools))
+				for _, td := range tools {
+					existing[td.Name] = true
+				}
+				var addedIDs []string
+				for _, td := range extraDefs {
+					name := strings.TrimSpace(td.Name)
+					if name == "" {
+						continue
+					}
+					usedInTurn[name] = true
+					if !existing[name] {
+						tools = append(tools, td)
+						existing[name] = true
+						activeToolSet[name] = true
+					}
+					if !loadedSet[name] {
+						loadedSet[name] = true
+						loadedTools = append(loadedTools, name)
+						addedIDs = append(addedIDs, name)
+					}
+				}
+				if len(addedIDs) > 0 {
+					execCtx.LoadedTools = append([]string(nil), loadedTools...)
+					if req.OnLoadedToolsChanged != nil {
+						req.OnLoadedToolsChanged(ctx, append([]string(nil), loadedTools...))
+					}
+				}
+			}
+		}
+	}
+
+	tryNativePDFFallback := func(err error, curStepsRun int, stepEmittedVisible bool, stepToolCallCount int) (handled bool, retry bool, earlyRes *TurnResult) {
+		if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return false, false, nil
+		}
+		var pdfErr *llm.NativePDFUnsupportedError
+		if !errors.As(err, &pdfErr) {
+			return false, false, nil
+		}
+		if nativePDFFallbackUsed || deltaSeq > 0 || hasVisibleBody || stepEmittedVisible || stepToolCallCount > 0 {
+			return false, false, nil
+		}
+		if !execCtx.Model.SupportsTools {
+			// Branch 1: model supports neither native PDF nor tools -> return clear Chinese notice,
+			// NEVER attempt tool fallback and NEVER poison CompatStore.
+			nativePDFFallbackUsed = true
+			fullText.WriteString(NativePDFUnsupportedNoToolsMessage)
+			deltaSeq++
+			emit(protocol.SSEEventDelta, protocol.SSEDeltaPayload{
+				Text: NativePDFUnsupportedNoToolsMessage,
+				Seq:  deltaSeq,
+			})
+			res := TurnResult{
+				Content:                   fullText.String(),
+				Status:                    protocol.MessageStatusCompleted,
+				NotificationSummary:       notificationSummary,
+				MemoryEvents:              memoryEvents,
+				ToolTraces:                toolTraces,
+				ToolSteps:                 toolSteps,
+				Citations:                 citations,
+				UIBlocks:                  uiBlocks,
+				TodoItems:                 todoItems,
+				LoadedTools:               loadedTools,
+				ToolOutputsClearedThrough: currentWatermark,
+				ToolClearMarks:            toolClearMarks,
+				LastPromptInputTokens:     lastPromptInputTokens,
+				LastPromptEstTokens:       lastPromptEstTokens,
+				MessageSeqs:               append([]int64(nil), messageSeqs...),
+				NextToolSeq:               nextToolSeq,
+				TotalUsage:                totalUsage,
+				TotalCost:                 totalCost,
+				Steps:                     curStepsRun,
+			}
+			return true, false, &res
+		}
+		// Branch 2: model supports tools -> replace ContentPartDocument with <attached_file ... />,
+		// monotonically activate attachment_read + attachment_search (bypassing FreezeToolExpansion),
+		// and run a single Track B retry. Persist CompatStore ONLY after the retry succeeds (PM D1).
+		updatedMsgs, replaced := replaceDocumentPartsWithHandles(messages)
+		if replaced == 0 {
+			return false, false, nil
+		}
+		nativePDFFallbackUsed = true
+		messages = updatedMsgs
+		activateAttachmentToolsForFallback()
+		pendingReanchorReason = "native_pdf_fallback"
+		modelKey := strings.TrimSpace(pdfErr.ModelKey)
+		if modelKey == "" {
+			modelKey = llm.CompatModelKey(execCtx.Model)
+		}
+		pendingPDFCompatModelKey = modelKey
+		return true, true, nil
+	}
 	cacheKey := computePromptCacheKey(execCtx.UserID, execCtx.BotID)
 	if req.InitialContent != "" {
 		fullText.WriteString(req.InitialContent)
@@ -1028,8 +1171,15 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			// 30KB UTF-8 rune-safe 30/70 head/tail truncation + OverflowStore persistence
 			// (skip read_tool_overflow itself so reading slices never recursively overflows).
+			// Self-budgeted read-only tools with Skip3070Truncate bypass 30/70 truncation while remaining
+			// bounded by the absolute 32,000-rune safety ceiling; res.Images is never modified.
 			if tc.Name != "read_tool_overflow" && res.Content != "" {
-				if _, wouldTrunc, _ := TruncateToolOutput3070(res.Content, maxOutputRunes, ""); wouldTrunc {
+				if res.Skip3070Truncate {
+					if utf8.RuneCountInString(res.Content) > AbsoluteMaxToolOutputRunes {
+						res.Content = TruncateToolOutputPreservingFooter(res.Content, maxOutputRunes, true)
+						res.OutputTruncated = true
+					}
+				} else if _, wouldTrunc, _ := TruncateToolOutput3070(res.Content, maxOutputRunes, ""); wouldTrunc {
 					refID := ""
 					if overflowMgr != nil && execCtx.UserID != "" {
 						if rid, oErr := overflowMgr.StoreOverflow(ctx, execCtx.UserID, execCtx.BotID, tc.Name, res.Content); oErr == nil {
@@ -1273,7 +1423,20 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		})
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				pendingPDFCompatModelKey = ""
 				return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, citations, uiBlocks, todoItems, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, stepsRun), nil
+			}
+			// PM D1: If Track B retry itself failed, NEVER write ParamNativePDFUnsupported to CompatStore.
+			if pendingPDFCompatModelKey != "" {
+				pendingPDFCompatModelKey = ""
+			} else if handled, retry, earlyRes := tryNativePDFFallback(err, stepsRun, false, 0); handled {
+				if earlyRes != nil {
+					return *earlyRes, nil
+				}
+				if retry {
+					step--
+					continue
+				}
 			}
 			// P2-2: Single emergency token-limit recovery (aggressively fold old tool outputs + drop retrieved_context).
 			if !tokenLimitRetried && llm.IsTokenLimitError(err) && step < maxSteps {
@@ -1372,6 +1535,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		stepSuppressed = statusParser.SuppressedNoOutput()
 
 		if ctx.Err() != nil {
+			pendingPDFCompatModelKey = ""
 			if stepUsage.IsZero() && stepText.Len() > 0 {
 				stepUsage.InputTokens = estimateRequestInputTokens(req.SystemPrefix, messages)
 				stepUsage.OutputTokens = int64(store.EstimateTokens(stepText.String()))
@@ -1482,6 +1646,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 		// P2-2: Single emergency token-limit recovery if stream failed before producing visible output.
 		if streamErr != nil && !tokenLimitRetried && stepText.Len() == 0 && llm.IsTokenLimitError(streamErr) && step < maxSteps {
+			pendingPDFCompatModelKey = ""
 			recordStepUsage(stepUsage)
 			tokenLimitRetried = true
 			trimmedMsgs, newWM, slimmed := emergencySlimMessagesForTokenLimit(ctx, messages, messageSeqs, currentWatermark, overflowMgr, execCtx.UserID, execCtx.BotID)
@@ -1498,6 +1663,19 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		if streamErr != nil {
+			// Same-turn native PDF fallback for HTTP 200 SSE first-frame errors before any visible output.
+			if pendingPDFCompatModelKey != "" {
+				// PM D1: Track B retry failed with a stream error -> do NOT pollute CompatStore.
+				pendingPDFCompatModelKey = ""
+			} else if handled, retry, earlyRes := tryNativePDFFallback(streamErr, stepsRun, stepText.Len() > 0, len(toolCalls)); handled {
+				if earlyRes != nil {
+					return *earlyRes, nil
+				}
+				if retry {
+					step--
+					continue
+				}
+			}
 			recordStepUsage(stepUsage)
 			if measured := stepUsage.InputTokens + stepUsage.CacheWriteTokens + stepUsage.CacheReadTokens; measured > 0 {
 				lastPromptInputTokens = measured
@@ -1521,6 +1699,13 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				TotalCost:             totalCost,
 				Steps:                 stepsRun,
 			}, streamErr
+		}
+
+		// PM D1 delayed negative cache write: Track B fallback retry succeeded with a clean stream,
+		// confirming the earlier 4xx/SSE error was genuinely native PDF rejection (not auth/quota/rate-limit).
+		if pendingPDFCompatModelKey != "" {
+			markNativePDFUnsupported(pendingPDFCompatModelKey)
+			pendingPDFCompatModelKey = ""
 		}
 
 		recordStepUsage(stepUsage)
@@ -1825,6 +2010,10 @@ func estimateRequestInputTokens(systemPrefix string, messages []llm.ChatMessage)
 					if len(p.Data) > 0 {
 						total += AgentTokensPerImage
 					}
+				case llm.ContentPartDocument:
+					if len(p.Data) > 0 {
+						total += int64(llm.EstimatePDFTokens(p.PageCount))
+					}
 				}
 			}
 		} else if m.Content != "" {
@@ -1913,4 +2102,99 @@ func computeToolCallTimeout(toolName string, rawArgs json.RawMessage, base time.
 		}
 	}
 	return base
+}
+
+// replaceDocumentPartsWithHandles returns a copy of messages with every inline ContentPartDocument
+// replaced by a compact Track B `<attached_file ... />` handle using context.FormatAttachedFileHandle.
+func replaceDocumentPartsWithHandles(messages []llm.ChatMessage) ([]llm.ChatMessage, int) {
+	if len(messages) == 0 {
+		return messages, 0
+	}
+	out := append([]llm.ChatMessage(nil), messages...)
+	replaced := 0
+	for mi := range out {
+		m := out[mi]
+		if len(m.Parts) == 0 {
+			continue
+		}
+		changed := false
+		newParts := make([]llm.ContentPart, 0, len(m.Parts))
+		remainingBinary := 0
+		for _, p := range m.Parts {
+			if p.Type == llm.ContentPartDocument && len(p.Data) > 0 {
+				changed = true
+				replaced++
+				var pagePtr *int
+				if p.PageCount > 0 {
+					pc := p.PageCount
+					pagePtr = &pc
+				}
+				sizeBytes := p.SizeBytes
+				if sizeBytes <= 0 {
+					sizeBytes = int64(len(p.Data))
+				}
+				mt := strings.TrimSpace(p.MIMEType)
+				if mt == "" {
+					mt = protocol.AttachmentMIMEPDF
+				}
+				handle := llm.FormatAttachedFileHandle(store.Attachment{
+					ID:        p.AttachmentID,
+					Kind:      protocol.AttachmentKindDocument,
+					Filename:  p.Filename,
+					MIMEType:  mt,
+					SizeBytes: sizeBytes,
+					PageCount: pagePtr,
+				}, false)
+				newParts = append(newParts, llm.ContentPart{
+					Type: llm.ContentPartText,
+					Text: handle,
+				})
+				continue
+			}
+			if (p.Type == llm.ContentPartImage || p.Type == llm.ContentPartDocument) && len(p.Data) > 0 {
+				remainingBinary++
+			}
+			newParts = append(newParts, p)
+		}
+		if changed {
+			var textSegments []string
+			for _, p := range newParts {
+				if p.Type == llm.ContentPartText && strings.TrimSpace(p.Text) != "" {
+					textSegments = append(textSegments, strings.TrimSpace(p.Text))
+				}
+			}
+			joined := strings.Join(textSegments, "\n\n")
+			if remainingBinary == 0 {
+				m.Parts = nil
+				m.Content = joined
+			} else {
+				m.Parts = newParts
+				m.Content = joined
+			}
+			out[mi] = m
+		}
+	}
+	return out, replaced
+}
+
+// truncateToRunesHardCap safely trims s to at most maxRunes Unicode runes without splitting multi-byte UTF-8 sequences.
+func truncateToRunesHardCap(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	const notice = "\n...[已触发 32,000 字符绝对安全上限截断]"
+	noticeRunes := utf8.RuneCountInString(notice)
+	keep := maxRunes - noticeRunes
+	if keep <= 0 {
+		runes := []rune(s)
+		return string(runes[:maxRunes])
+	}
+	count := 0
+	for idx := range s {
+		if count == keep {
+			return s[:idx] + notice
+		}
+		count++
+	}
+	return s
 }

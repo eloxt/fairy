@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"path/filepath"
@@ -39,6 +40,7 @@ type Options struct {
 	LLMRouter           *llm.Router
 	ModelCatalog        *modelcatalog.Service
 	AttachmentStorage   attachment.AttachmentStorage
+	AttachmentS3Options *attachment.S3StorageOptions
 	DiscoveryHTTPClient *http.Client
 	ConnectorOAuthHTTP  *http.Client
 	ConnectorMCPSafety  *connector.MCPSafetyOverride
@@ -59,6 +61,7 @@ type App struct {
 	Router            *llm.Router
 	ModelCatalog      *modelcatalog.Service
 	AttachmentStorage attachment.AttachmentStorage
+	AttachmentRouter  *attachment.StorageRouter
 	AttachmentSvc     *attachment.Service
 	ConnectorSvc      *connector.Service
 	WebToolsSvc       *webtools.Service
@@ -100,25 +103,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		LoginRateLimitWindow: cfg.LoginRateLimitWindow,
 		TrustProxy:           cfg.TrustProxy,
 	})
-	attStorage := opts.AttachmentStorage
-	if attStorage == nil {
-		if dataDir := strings.TrimSpace(cfg.DataDir); dataDir != "" {
-			fsStore, err := attachment.NewLocalFSStorage(filepath.Join(dataDir, "attachments"))
-			if err != nil {
-				return nil, fmt.Errorf("initialize local attachment storage (%s): %w", dataDir, err)
-			}
-			attStorage = fsStore
-		} else {
-			attStorage = attachment.NewMemoryAttachmentStorage()
-		}
-	}
-	attSvc := attachment.NewService(st, attStorage)
-
 	usageSvc := usage.NewService(st)
-	botSvc := bot.NewService(st, bus)
-	botSvc.SetOnAfterDeleteBot(func(ctx context.Context) {
-		_, _ = attSvc.FlushBlobGC(ctx, time.Now().UTC(), 100)
-	})
 	catalogSvc := opts.ModelCatalog
 	if catalogSvc == nil {
 		catalogSvc = modelcatalog.New(modelcatalog.Options{
@@ -135,6 +120,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	adminSvc.SetSecretKey(cfg.JWTSecret)
 	adminSvc.SetStateCache(cache)
 	adminSvc.SetModelCatalog(catalogSvc)
+	adminSvc.SetAttachmentStorageEnvConfig(cfg.AttachmentStorage)
+	if opts.AttachmentS3Options != nil {
+		adminSvc.SetAttachmentStorageS3Options(*opts.AttachmentS3Options)
+	}
 	if opts.DiscoveryHTTPClient != nil {
 		adminSvc.SetDiscoveryHTTPClient(opts.DiscoveryHTTPClient)
 	}
@@ -142,13 +131,86 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	adminSvc.SetOutboundSSRFEnvPreset(envSSRFPolicy)
 	initCtx, cancelInit := context.WithTimeout(context.Background(), 5*time.Second)
 	effectiveSSRF := adminSvc.SyncGlobalOutboundSSRFPolicy(initCtx)
+	effAttStorage, _, effAttErr := adminSvc.LoadEffectiveAttachmentStorageConfig(initCtx)
+	if effAttErr != nil {
+		logger.Warn("failed to load initial attachment storage config; defaulting to local", "error", effAttErr)
+		effAttStorage.Driver = protocol.AttachmentStorageDriverLocal
+	}
 	cancelInit()
 	logger.Info("outbound SSRF policy initialized",
 		"mode", effectiveSSRF.Mode,
 		"fakeip_cidrs", effectiveSSRF.FakeIPCIDRsRaw,
 	)
+
+	var attRouter *attachment.StorageRouter
+	if opts.AttachmentStorage != nil {
+		if existingRouter, ok := opts.AttachmentStorage.(*attachment.StorageRouter); ok {
+			attRouter = existingRouter
+		} else {
+			attRouter = attachment.NewStorageRouterFromStorage(opts.AttachmentStorage)
+		}
+		if opts.AttachmentS3Options != nil {
+			attRouter.SetS3Options(*opts.AttachmentS3Options)
+		}
+		adminSvc.SetStorageRouter(attRouter)
+	} else {
+		var localStore attachment.AttachmentStorage
+		if dataDir := strings.TrimSpace(cfg.DataDir); dataDir != "" {
+			attDir := filepath.Join(dataDir, "attachments")
+			if effAttStorage.Driver == protocol.AttachmentStorageDriverS3 {
+				// Lazy initialization avoids os.MkdirAll on startup for read_only: true containers.
+				fsStore, err := attachment.NewLazyLocalFSStorage(attDir)
+				if err != nil {
+					return nil, fmt.Errorf("initialize lazy local attachment storage (%s): %w", dataDir, err)
+				}
+				localStore = fsStore
+			} else {
+				fsStore, err := attachment.NewLocalFSStorage(attDir)
+				if err != nil {
+					return nil, fmt.Errorf("initialize local attachment storage (%s): %w", dataDir, err)
+				}
+				localStore = fsStore
+			}
+		} else {
+			localStore = attachment.NewMemoryAttachmentStorage()
+		}
+		attRouter = attachment.NewStorageRouter(localStore, nil, string(effAttStorage.Driver))
+		if opts.AttachmentS3Options != nil {
+			attRouter.SetS3Options(*opts.AttachmentS3Options)
+		}
+		adminSvc.SetStorageRouter(attRouter)
+		syncCtx, cancelSync := context.WithTimeout(context.Background(), 5*time.Second)
+		if syncedEff, syncErr := adminSvc.SyncAttachmentStorageRouter(syncCtx); syncErr != nil {
+			logger.Warn("initial attachment storage router sync failed",
+				"driver", syncedEff.Driver,
+				"error", syncErr,
+			)
+		} else {
+			logger.Info("attachment storage router initialized",
+				"driver", syncedEff.Driver,
+				"source", syncedEff.Source,
+				"bucket", syncedEff.S3.Bucket,
+				"config_version", syncedEff.ConfigVersion,
+			)
+		}
+		cancelSync()
+	}
+	var attStorage attachment.AttachmentStorage = attRouter
+	attSvc := attachment.NewServiceWithRouter(st, attRouter)
+	attDocCache := attachment.NewParsedDocCache(
+		attachment.DefaultDocCacheMaxTotalBytes,
+		attachment.DefaultDocCacheMaxEntryBytes,
+		attachment.DefaultDocCacheTTL,
+	)
+
+	botSvc := bot.NewService(st, bus)
+	botSvc.SetOnAfterDeleteBot(func(ctx context.Context) {
+		_, _ = attSvc.FlushBlobGC(ctx, time.Now().UTC(), 100)
+	})
+
 	if opts.ShutdownCtx != nil && bus != nil {
 		startOutboundSSRFSyncListener(opts.ShutdownCtx, bus, adminSvc.SyncGlobalOutboundSSRFPolicy, logger)
+		startAttachmentStorageSyncListener(opts.ShutdownCtx, bus, adminSvc.SyncAttachmentStorageRouter, logger)
 	}
 
 	router := opts.LLMRouter
@@ -224,8 +286,19 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 
 	schedulerSvc := scheduler.NewService(st, bus, chatSvc)
 	schedulerSvc.SetScheduledSendSender(chatSvc)
-	// Register cloud built-in web tools, then schedule tools, then V2.4-B UI & client tools, then external connectors to preserve deterministic prefix order.
+	// Register cloud built-in web tools, attachment tools, then schedule tools, then V2.4-B UI & client tools, then external connectors to preserve deterministic prefix order.
+	attToolProv := attachment.NewAttachmentToolProvider(
+		st,
+		func(oCtx context.Context, att *store.Attachment) (io.ReadCloser, error) {
+			if att == nil {
+				return nil, fmt.Errorf("nil attachment")
+			}
+			return attSvc.OpenContentForAttachment(oCtx, *att)
+		},
+		attDocCache,
+	)
 	chatSvc.RegisterToolProvider(webToolsSvc.NewToolProvider())
+	chatSvc.RegisterToolProvider(attToolProv)
 	chatSvc.RegisterToolProvider(schedulerSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(uiToolProv)
 	chatSvc.RegisterToolProvider(clientToolProv)
@@ -315,6 +388,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		Router:            router,
 		ModelCatalog:      catalogSvc,
 		AttachmentStorage: attStorage,
+		AttachmentRouter:  attRouter,
 		AttachmentSvc:     attSvc,
 		ConnectorSvc:      connectorSvc,
 		WebToolsSvc:       webToolsSvc,
@@ -582,6 +656,175 @@ func startOutboundSSRFSyncListenerWithConfig(ctx context.Context, bus realtime.R
 						"mode", pol.Mode,
 						"fakeip_cidrs", pol.FakeIPCIDRsRaw,
 					)
+				}
+			}
+			if !gotMsg && time.Since(subscribedAt) < cfg.initialBackoff {
+				backoff = nextBackoff(backoff)
+			}
+		}
+	}()
+
+	return done
+}
+
+func startAttachmentStorageSyncListener(
+	ctx context.Context,
+	bus realtime.RealtimeBus,
+	syncStorage func(context.Context) (config.EffectiveAttachmentStorageConfig, error),
+	logger *slog.Logger,
+) <-chan struct{} {
+	done := make(chan struct{})
+	if ctx == nil || bus == nil || syncStorage == nil {
+		close(done)
+		return done
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	cfg := defaultOutboundSSRFSyncConfig()
+
+	reconcileNow := func(reason string) {
+		if ctx.Err() != nil {
+			return
+		}
+		syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		eff, err := syncStorage(syncCtx)
+		cancel()
+		if err != nil {
+			logger.Warn("attachment storage router sync failed",
+				"reason", reason,
+				"error", err,
+			)
+			return
+		}
+		if reason == "bus_event" {
+			logger.Info("hot-reloaded attachment storage router from cluster bus",
+				"driver", eff.Driver,
+				"bucket", eff.S3.Bucket,
+				"config_version", eff.ConfigVersion,
+			)
+		} else {
+			logger.Debug("reconciled attachment storage router from store",
+				"driver", eff.Driver,
+				"bucket", eff.S3.Bucket,
+				"config_version", eff.ConfigVersion,
+			)
+		}
+	}
+
+	var initialSub realtime.Subscription
+	if ctx.Err() == nil {
+		if sub, err := bus.Subscribe(ctx, realtime.AttachmentStorageUpdatedChannel); err == nil {
+			initialSub = sub
+		} else if ctx.Err() == nil {
+			logger.Warn("failed to subscribe attachment storage sync channel; will retry with backoff",
+				"backoff", cfg.initialBackoff,
+				"error", err,
+			)
+		}
+	}
+
+	go func() {
+		defer close(done)
+		reconcileTicker := time.NewTicker(cfg.reconcileInterval)
+		defer reconcileTicker.Stop()
+
+		backoff := cfg.initialBackoff
+		sub := initialSub
+
+		waitBackoff := func(d time.Duration) bool {
+			timer := time.NewTimer(d)
+			defer func() {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			}()
+			for {
+				select {
+				case <-ctx.Done():
+					return false
+				case <-reconcileTicker.C:
+					reconcileNow("periodic")
+				case <-timer.C:
+					return true
+				}
+			}
+		}
+
+		nextBackoff := func(cur time.Duration) time.Duration {
+			n := cur * 2
+			if n > cfg.maxBackoff || n <= 0 {
+				return cfg.maxBackoff
+			}
+			return n
+		}
+
+		for {
+			if ctx.Err() != nil {
+				if sub != nil {
+					_ = sub.Close()
+				}
+				return
+			}
+			if sub == nil {
+				if !waitBackoff(backoff) {
+					return
+				}
+				s, err := bus.Subscribe(ctx, realtime.AttachmentStorageUpdatedChannel)
+				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					logger.Warn("failed to resubscribe attachment storage sync channel; will retry",
+						"backoff", backoff,
+						"error", err,
+					)
+					backoff = nextBackoff(backoff)
+					continue
+				}
+				sub = s
+				reconcileNow("resubscribe")
+			}
+
+			subscribedAt := time.Now()
+			gotMsg := false
+			closed := false
+			for !closed {
+				select {
+				case <-ctx.Done():
+					_ = sub.Close()
+					return
+				case <-reconcileTicker.C:
+					reconcileNow("periodic")
+				case raw, ok := <-sub.Messages():
+					if !ok {
+						_ = sub.Close()
+						sub = nil
+						closed = true
+						if gotMsg || time.Since(subscribedAt) >= cfg.initialBackoff {
+							backoff = cfg.initialBackoff
+						}
+						if ctx.Err() != nil {
+							return
+						}
+						logger.Warn("attachment storage sync subscription closed; reconnecting",
+							"backoff", backoff,
+						)
+						break
+					}
+					gotMsg = true
+					backoff = cfg.initialBackoff
+					var evt realtime.AttachmentStorageUpdatedEvent
+					if len(raw) > 0 {
+						if err := json.Unmarshal(raw, &evt); err != nil {
+							logger.Warn("ignored malformed attachment storage sync event", "error", err)
+							continue
+						}
+					}
+					reconcileNow("bus_event")
 				}
 			}
 			if !gotMsg && time.Since(subscribedAt) < cfg.initialBackoff {

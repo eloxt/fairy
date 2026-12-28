@@ -209,6 +209,7 @@ func (m *MemoryStore) DeletePendingAttachment(_ context.Context, userID, attachm
 		m.state.blobGC[gcID] = AttachmentBlobGC{
 			ID:            gcID,
 			StorageDriver: att.StorageDriver,
+			StorageBucket: att.StorageBucket,
 			StorageKey:    key,
 			DeleteAfter:   now,
 			Attempts:      0,
@@ -252,6 +253,7 @@ func (m *MemoryStore) SweepExpiredPendingAttachments(_ context.Context, now time
 			m.state.blobGC[gcID] = AttachmentBlobGC{
 				ID:            gcID,
 				StorageDriver: att.StorageDriver,
+				StorageBucket: att.StorageBucket,
 				StorageKey:    key,
 				DeleteAfter:   now,
 				Attempts:      0,

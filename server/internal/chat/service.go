@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/attachment"
 	"github.com/eloxt/fairy/server/internal/clienttools"
 	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
@@ -34,6 +35,7 @@ const (
 	memoryExtractDebounce    = 3 * time.Minute
 	memoryExtractTurnTrigger = 6
 	completedRunRetainTTL    = 10 * time.Minute
+	trackBNoToolsUserMessage = "当前对话模型不支持查阅此类文档，请切换支持工具调用的模型后再试"
 )
 
 // bufferedEvent pairs a monotonic numeric sequence with its serialized SSE envelope.
@@ -1347,6 +1349,47 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		}
 	}
 
+	// PM D1: When the active model does not support tool calling and the current user message
+	// carries a Track B document attachment (cannot use Track A native PDF), return a friendly
+	// Chinese prompt without making a doomed LLM call or leaking tool names.
+	approvalTTL := defaultChatApprovalTTL
+	approvalSource := protocol.ToolApprovalSourceChat
+	if unattended {
+		approvalTTL = defaultScheduledApprovalTTL
+		approvalSource = protocol.ToolApprovalSourceScheduled
+	}
+	if !model.SupportsTools && asmOut.CurrentTurnHasTrackBDoc {
+		publishEvent(protocol.SSEEventDelta, protocol.SSEDeltaPayload{
+			Text: trackBNoToolsUserMessage,
+			Seq:  1,
+		})
+		s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, agent.TurnResult{
+			Status:  protocol.MessageStatusCompleted,
+			Content: trackBNoToolsUserMessage,
+		}, nil, asmOut.RecallMeta, preMemoryEvents, asmOut.TopicSwitched, approvalSource, resolvedInstanceID, nil, releaseLock, publishEvent)
+		return
+	}
+
+	// PM D3: Monotonic dynamic activation of attachment_read / attachment_search strictly when
+	// Track B documents or status="offloaded" PDFs exist in the active segment.
+	initialLoadedTools := append([]string(nil), asmOut.LoadedTools...)
+	if asmOut.NeedsAttachmentTools && model.SupportsTools {
+		var added bool
+		initialLoadedTools, added = agent.AppendMonotonicLoadedTools(initialLoadedTools, agent.BuiltinAttachmentToolIDs()...)
+		if added && asmOut.SegmentID != "" {
+			tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if _, uErr := s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, asmOut.SegmentID, initialLoadedTools, nil); uErr != nil {
+				slog.Warn("persist_topic_segment_loaded_tools_failed",
+					"user_id", bot.UserID,
+					"bot_id", bot.ID,
+					"segment_id", asmOut.SegmentID,
+					"err", uErr,
+				)
+			}
+			cancel()
+		}
+	}
+
 	// Step 3: Run stateless Agent TurnExecutor (V2.4-A DefaultMaxSteps=12).
 	usageHook := s.makeUsageHook()
 
@@ -1359,51 +1402,53 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	} else if asmOut.HasPendingApprovals {
 		meta["has_pending_approvals"] = true
 	}
-	approvalTTL := defaultChatApprovalTTL
-	approvalSource := protocol.ToolApprovalSourceChat
-	if unattended {
-		approvalTTL = defaultScheduledApprovalTTL
-		approvalSource = protocol.ToolApprovalSourceScheduled
+	turnExecCtx := agent.ExecutionContext{
+		UserID:             bot.UserID,
+		BotID:              bot.ID,
+		RunID:              rs.runID,
+		SegmentID:          asmOut.SegmentID,
+		UserMessageID:      userMsg.ID,
+		AssistantMessageID: assistantMsg.ID,
+		Model:              model,
+		Unattended:         unattended,
+		ApprovalTTL:        approvalTTL,
+		AllowClientTools:   bot.AllowClientTools && !unattended,
+		ClientInstanceID:   resolvedInstanceID,
+		ClientOnline:       clientOnline,
+		ClientPlatform:     clientPlatform,
+		ClientCapabilities: clientCaps,
+		LoadedTools:        initialLoadedTools,
+		LegacyEagerTools:   s.legacyEagerTools,
+		Metadata:           meta,
 	}
+	execRunCtx := attachment.WithAttachmentToolContext(runCtx, attachment.AttachmentToolContext{
+		UserID:         bot.UserID,
+		BotID:          bot.ID,
+		SupportsVision: model.SupportsVision,
+	})
 	var deferredErrPayload any
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
-	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
-		ExecCtx: agent.ExecutionContext{
-			UserID:             bot.UserID,
-			BotID:              bot.ID,
-			RunID:              rs.runID,
-			SegmentID:          asmOut.SegmentID,
-			UserMessageID:      userMsg.ID,
-			AssistantMessageID: assistantMsg.ID,
-			Model:              model,
-			Unattended:         unattended,
-			ApprovalTTL:        approvalTTL,
-			AllowClientTools:   bot.AllowClientTools && !unattended,
-			ClientInstanceID:   resolvedInstanceID,
-			ClientOnline:       clientOnline,
-			ClientPlatform:     clientPlatform,
-			ClientCapabilities: clientCaps,
-			LoadedTools:        asmOut.LoadedTools,
-			LegacyEagerTools:   s.legacyEagerTools,
-			Metadata:           meta,
-		},
-		SystemPrefix:            asmOut.SystemPrefix,
-		SystemDynamic:           asmOut.SystemDynamic,
-		Messages:                asmOut.Messages,
-		MaxSteps:                agent.DefaultMaxSteps,
-		RecallMeta:              asmOut.RecallMeta,
-		InitialLoadedTools:      asmOut.LoadedTools,
-		FreezeToolExpansion:     asmOut.FreezeToolExpansion,
-		OverflowManager:         s.overflowMgr,
-		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
-		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
-		InitialToolClearMarks:   asmOut.ToolClearMarks,
-		MessageSeqs:             asmOut.MessageSeqs,
-		NextToolSeq:             asmOut.NextToolSeq,
-		PrefixDiagCache:         s.prefixDiagCache,
-		ReanchorReason:          asmOut.ReanchorReason,
-		CompactionState:         asmOut.CompactionState,
-		FoldToolOutputsV27:      s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
+	result, runErr := executor.Execute(execRunCtx, agent.TurnRequest{
+		ExecCtx:                    turnExecCtx,
+		SystemPrefix:               asmOut.SystemPrefix,
+		SystemDynamic:              asmOut.SystemDynamic,
+		Messages:                   asmOut.Messages,
+		MaxSteps:                   agent.DefaultMaxSteps,
+		RecallMeta:                 asmOut.RecallMeta,
+		InitialLoadedTools:         initialLoadedTools,
+		FreezeToolExpansion:        asmOut.FreezeToolExpansion,
+		OverflowManager:            s.overflowMgr,
+		ContextHardBudgetTokens:    asmOut.HardBudgetTokens,
+		InitialToolWatermark:       asmOut.ToolOutputsClearedThrough,
+		InitialToolClearMarks:      asmOut.ToolClearMarks,
+		MessageSeqs:                asmOut.MessageSeqs,
+		NextToolSeq:                asmOut.NextToolSeq,
+		PrefixDiagCache:            s.prefixDiagCache,
+		ReanchorReason:             asmOut.ReanchorReason,
+		CompactionState:            asmOut.CompactionState,
+		FoldToolOutputsV27:         s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
+		OnActivateAttachmentTools:  s.makeActivateAttachmentToolsHook(turnExecCtx),
+		OnMarkNativePDFUnsupported: s.makeMarkNativePDFUnsupportedHook(),
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
 			if asmOut.SegmentID != "" && clearedThrough > 0 {
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1464,6 +1509,34 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	s.recordTurnPromptTelemetry(bot.UserID, asmOut.SegmentID, asmOut.CompactionState, asmOut.TriggerTokens, asmOut.CompactionTriggered, result)
 	allMemEvents := append(preMemoryEvents, result.MemoryEvents...)
 	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, approvalSource, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
+}
+
+func (s *Service) makeActivateAttachmentToolsHook(execCtx agent.ExecutionContext) func(context.Context) []llm.ToolDefinition {
+	return func(ctx context.Context) []llm.ToolDefinition {
+		if s.registry == nil || !execCtx.Model.SupportsTools {
+			return nil
+		}
+		cat := s.registry.BuildCatalog(ctx, execCtx)
+		if cat == nil {
+			return nil
+		}
+		ids := agent.BuiltinAttachmentToolIDs()
+		defs := make([]llm.ToolDefinition, 0, len(ids))
+		for _, id := range ids {
+			if desc, ok := cat.ByID[id]; ok {
+				defs = append(defs, desc.Definition)
+			}
+		}
+		return defs
+	}
+}
+
+func (s *Service) makeMarkNativePDFUnsupportedHook() func(context.Context, string) {
+	return func(ctx context.Context, modelKey string) {
+		if s.router != nil {
+			s.router.MarkNativePDFUnsupported(ctx, modelKey)
+		}
+	}
 }
 
 func (s *Service) makeToolClearMarkRecorder(userID, segmentID string) func(context.Context, store.ToolClearMark) {

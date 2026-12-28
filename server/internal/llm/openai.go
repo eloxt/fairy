@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/eloxt/fairy/server/internal/store"
 )
 
 const defaultOpenAIBaseURL = "https://api.openai.com/v1"
@@ -36,6 +38,7 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 
 	combinedSys := CombineSystemPrompt(req.SystemPrefix, req.SystemDynamic)
 	msgs := buildOpenAIMessages(combinedSys, req.Messages)
+	hasDoc := HasDocumentInput(req.Messages)
 
 	sentParams := make(map[CompatParam]bool)
 	useCaching := req.effectiveSupportsCaching()
@@ -131,6 +134,9 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 		if refused := DetectRefusedParams(resp.StatusCode, detail, sentParams); len(refused) > 0 {
 			return nil, &ParamRefusedError{StatusCode: resp.StatusCode, Params: refused, Detail: detail}
 		}
+		if hasDoc && isNativePDFUnsupportedError(resp.StatusCode, detail) {
+			return nil, newNativePDFUnsupportedError("openai-compat", req.Model, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("openai-compat API error %d: %s", resp.StatusCode, detail)
 	}
 
@@ -139,7 +145,7 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 		defer close(out)
 		defer resp.Body.Close()
 		defer streamCancel()
-		parseOpenAISSE(streamCtx, streamCancel, resp.Body, sentParams, out)
+		parseOpenAISSE(streamCtx, streamCancel, resp.Body, sentParams, hasDoc, req.Model, out)
 	}()
 	return out, nil
 }
@@ -194,7 +200,7 @@ func buildOpenAIMessages(systemPrefix string, reqMsgs []ChatMessage) []map[strin
 		}
 		switch m.Role {
 		case RoleUser:
-			if m.HasImageParts() {
+			if m.HasImageParts() || m.HasDocumentParts() {
 				parts := make([]map[string]any, 0, len(m.Parts))
 				for _, part := range m.Parts {
 					switch part.Type {
@@ -219,6 +225,22 @@ func buildOpenAIMessages(systemPrefix string, reqMsgs []ChatMessage) []map[strin
 							"image_url": map[string]any{
 								"url":    dataURI,
 								"detail": "auto",
+							},
+						})
+					case ContentPartDocument:
+						if len(part.Data) == 0 {
+							continue
+						}
+						mt := strings.TrimSpace(part.MIMEType)
+						if mt == "" {
+							mt = "application/pdf"
+						}
+						dataURI := fmt.Sprintf("data:%s;base64,%s", mt, base64.StdEncoding.EncodeToString(part.Data))
+						parts = append(parts, map[string]any{
+							"type": "file",
+							"file": map[string]any{
+								"filename":  normalizePDFFilename(part.Filename),
+								"file_data": dataURI,
 							},
 						})
 					}
@@ -280,7 +302,7 @@ func isOpenAIReasoningModel(modelID string) bool {
 	return false
 }
 
-func parseOpenAISSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, sentParams map[CompatParam]bool, out chan<- StreamChunk) {
+func parseOpenAISSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, sentParams map[CompatParam]bool, hasDoc bool, model store.Model, out chan<- StreamChunk) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
@@ -424,6 +446,13 @@ func parseOpenAISSE(ctx context.Context, cancel context.CancelFunc, r io.Reader,
 						cancel()
 					}
 					sendErr(&ParamRefusedError{StatusCode: 200, Params: refused, Detail: msg})
+					return
+				}
+				if hasDoc && isNativePDFUnsupportedError(http.StatusOK, data) {
+					if cancel != nil {
+						cancel()
+					}
+					sendErr(newNativePDFUnsupportedError("openai-compat", model, http.StatusOK))
 					return
 				}
 				if IsRateLimitText(msg) {

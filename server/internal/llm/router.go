@@ -70,6 +70,144 @@ func (r *Router) InvalidateCacheCompat(ctx context.Context, model store.Model) {
 	}
 }
 
+// ProviderSupportsNativePDF reports whether the given provider wire adapter supports
+// Track A native PDF pass-through (Anthropic, Gemini, OpenAI Responses, OpenAI Chat/Compat).
+func ProviderSupportsNativePDF(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case string(protocol.ProviderAnthropic),
+		string(protocol.ProviderGemini),
+		string(protocol.ProviderOpenAICompat),
+		"openai",
+		"openai_responses",
+		"openai_chat":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsNativePDFUnsupported reports whether the model's (provider, baseURL, modelID) tuple
+// has a 24h negative cache record indicating native PDF pass-through was rejected.
+func (r *Router) IsNativePDFUnsupported(ctx context.Context, model store.Model) bool {
+	if r == nil || r.cacheCompat == nil {
+		return false
+	}
+	return r.cacheCompat.IsRefused(ctx, model, ParamNativePDFUnsupported)
+}
+
+// MarkNativePDFUnsupported records a 24h negative cache entry for native PDF pass-through.
+// Callers (such as agent.TurnExecutor) MUST only invoke this after a Track B retry succeeds,
+// preventing auth/quota/rate-limit/context-length 4xx errors from poisoning the compat cache.
+func (r *Router) MarkNativePDFUnsupported(ctx context.Context, modelKey string) {
+	if r == nil || r.cacheCompat == nil || strings.TrimSpace(modelKey) == "" {
+		return
+	}
+	r.cacheCompat.MarkRefusedByKey(ctx, modelKey, ParamNativePDFUnsupported)
+}
+
+func newNativePDFUnsupportedError(provider string, model store.Model, statusCode int) *NativePDFUnsupportedError {
+	return &NativePDFUnsupportedError{
+		ModelKey:   CompatModelKey(model),
+		Provider:   provider,
+		StatusCode: statusCode,
+		Detail:     "upstream rejected native PDF document input",
+	}
+}
+
+// isNativePDFUnsupportedError implements PM D1's strict anti-poisoning classifier for candidate
+// native PDF rejections. Callers must already verify the request carried ContentPartDocument.
+//
+// Rules:
+//   - Only HTTP 400, 415, 422, or HTTP 200 SSE first-frame errors are eligible.
+//   - Hard blacklist excludes 401/403/429/5xx, quota/billing/insufficient, rate limits,
+//     context length / token overflow, auth/permission errors, and timeouts.
+//   - Dual whitelist requires BOTH a rejection semantic cue AND a PDF/file content-block cue.
+func isNativePDFUnsupportedError(statusCode int, body string) bool {
+	if statusCode != http.StatusOK &&
+		statusCode != http.StatusBadRequest &&
+		statusCode != http.StatusUnsupportedMediaType &&
+		statusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	if strings.TrimSpace(body) == "" {
+		return false
+	}
+	// Normalize JSON-escaped quotes (\" -> ") and lowercase for consistent matching.
+	lower := strings.ToLower(strings.ReplaceAll(body, `\"`, `"`))
+
+	// Strict blacklist exclusions: never misclassify auth, quota, rate-limit, context overflow, or timeouts.
+	blacklist := []string{
+		"quota",
+		"billing",
+		"insufficient",
+		"rate limit",
+		"rate_limit",
+		"too many requests",
+		"context_length_exceeded",
+		"maximum context length",
+		"too many tokens",
+		"prompt is too long",
+		"input is too long",
+		"input_too_long",
+		"exceeds the context window",
+		"token limit",
+		"unauthorized",
+		"invalid_api_key",
+		"invalid api key",
+		"authentication",
+		"permission denied",
+		"timed out",
+		"timeout",
+		"deadline exceeded",
+		"connection reset",
+	}
+	for _, needle := range blacklist {
+		if strings.Contains(lower, needle) {
+			return false
+		}
+	}
+
+	// Whitelist part 1: rejection semantics.
+	rejectionCues := []string{
+		"unsupported",
+		"not support",
+		"invalid",
+		"unknown",
+		"unrecognized",
+		"does not accept",
+		"cannot process",
+		"not allowed",
+	}
+	hasRejection := false
+	for _, cue := range rejectionCues {
+		if strings.Contains(lower, cue) {
+			hasRejection = true
+			break
+		}
+	}
+	if !hasRejection {
+		return false
+	}
+
+	// Whitelist part 2: PDF / file content-block semantics.
+	pdfBlockCues := []string{
+		"pdf",
+		"application/pdf",
+		"document",
+		"input_file",
+		"file_data",
+		"type 'file'",
+		`type "file"`,
+		"content block",
+	}
+	for _, cue := range pdfBlockCues {
+		if strings.Contains(lower, cue) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Router) RegisterProvider(kind protocol.ModelProvider, p Provider) {
 	if r.providers == nil {
 		r.providers = make(map[protocol.ModelProvider]Provider)
@@ -138,6 +276,19 @@ func (r *Router) Stream(ctx context.Context, req StreamRequest) (<-chan StreamCh
 
 	tryDowngrade := func(err error) bool {
 		if err == nil {
+			return false
+		}
+
+		// Native PDF rejections are NEVER written to CompatStore here (PM D1 delayed cache write);
+		// enrich ModelKey/Provider if missing and surface directly to TurnExecutor for Track B fallback.
+		var pdfErr *NativePDFUnsupportedError
+		if errors.As(err, &pdfErr) {
+			if pdfErr.ModelKey == "" {
+				pdfErr.ModelKey = CompatModelKey(curReq.Model)
+			}
+			if pdfErr.Provider == "" {
+				pdfErr.Provider = string(curReq.Model.Provider)
+			}
 			return false
 		}
 

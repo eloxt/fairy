@@ -1,11 +1,11 @@
 package attachment
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -24,9 +24,9 @@ const (
 
 // Service manages attachment uploads, authorization-isolated downloads, pending deletions, and orphan GC.
 type Service struct {
-	store   store.Store
-	storage AttachmentStorage
-	nowFn   func() time.Time
+	store  store.Store
+	router *StorageRouter
+	nowFn  func() time.Time
 }
 
 func NewService(st store.Store, storage AttachmentStorage) *Service {
@@ -34,10 +34,35 @@ func NewService(st store.Store, storage AttachmentStorage) *Service {
 		storage = NewMemoryAttachmentStorage()
 	}
 	return &Service{
-		store:   st,
-		storage: storage,
-		nowFn:   time.Now,
+		store:  st,
+		router: NewStorageRouterFromStorage(storage),
+		nowFn:  time.Now,
 	}
+}
+
+// NewServiceWithRouter constructs an attachment Service backed by a dual-driver StorageRouter.
+func NewServiceWithRouter(st store.Store, router *StorageRouter) *Service {
+	if router == nil {
+		router = NewStorageRouterFromStorage(NewMemoryAttachmentStorage())
+	}
+	return &Service{
+		store:  st,
+		router: router,
+		nowFn:  time.Now,
+	}
+}
+
+// SetStorageRouter replaces the underlying StorageRouter (must be called during initialization).
+func (s *Service) SetStorageRouter(router *StorageRouter) {
+	if router == nil {
+		return
+	}
+	s.router = router
+}
+
+// Router returns the service's StorageRouter.
+func (s *Service) Router() *StorageRouter {
+	return s.router
 }
 
 func (s *Service) SetNowFunc(fn func() time.Time) {
@@ -45,7 +70,10 @@ func (s *Service) SetNowFunc(fn func() time.Time) {
 }
 
 func (s *Service) Storage() AttachmentStorage {
-	return s.storage
+	if s.router == nil {
+		return nil
+	}
+	return s.router.ActiveStorage()
 }
 
 func (s *Service) now() time.Time {
@@ -71,32 +99,32 @@ func (s *Service) Upload(ctx context.Context, userID, botID, filename, declaredC
 
 	now := s.now()
 	attID := uuid.NewString()
-	storageKey := BuildStorageKey(now, attID)
 
-	writtenKeys := make([]string, 0, 1+len(parsed.ScannedPageImages))
+	writtenRefs := make([]StorageObjectRef, 0, 1+len(parsed.ScannedPageImages))
 	cleanupBlobs := func() {
-		for _, k := range writtenKeys {
-			_ = s.storage.Delete(context.Background(), k)
+		for _, ref := range writtenRefs {
+			_ = s.router.DeleteRef(context.Background(), ref)
 		}
 	}
 
-	if err := s.storage.Put(ctx, storageKey, bytes.NewReader(data), int64(len(data))); err != nil {
+	primaryRef, err := s.router.PutNew(ctx, userID, attID, now, data)
+	if err != nil {
 		return protocol.AttachmentDTO{}, fmt.Errorf("persist attachment blob: %w", err)
 	}
-	writtenKeys = append(writtenKeys, storageKey)
+	writtenRefs = append(writtenRefs, primaryRef)
 
 	var scannedKeys []string
 	for idx, pageJPG := range parsed.ScannedPageImages {
 		if idx >= protocol.MaxScannedPDFPages {
 			break
 		}
-		pageKey := BuildScannedPageKey(now, attID, idx+1)
-		if err := s.storage.Put(ctx, pageKey, bytes.NewReader(pageJPG), int64(len(pageJPG))); err != nil {
+		pageRef, pErr := s.router.PutScannedPage(ctx, primaryRef, userID, attID, idx+1, now, pageJPG)
+		if pErr != nil {
 			cleanupBlobs()
-			return protocol.AttachmentDTO{}, fmt.Errorf("persist scanned pdf page blob: %w", err)
+			return protocol.AttachmentDTO{}, fmt.Errorf("persist scanned pdf page blob: %w", pErr)
 		}
-		writtenKeys = append(writtenKeys, pageKey)
-		scannedKeys = append(scannedKeys, pageKey)
+		writtenRefs = append(writtenRefs, pageRef)
+		scannedKeys = append(scannedKeys, pageRef.Key)
 	}
 
 	expiresAt := now.Add(PendingAttachmentTTL)
@@ -109,8 +137,9 @@ func (s *Service) Upload(ctx context.Context, userID, botID, filename, declaredC
 		MIMEType:            parsed.MIMEType,
 		SizeBytes:           parsed.SizeBytes,
 		SHA256:              parsed.SHA256,
-		StorageDriver:       s.storage.Driver(),
-		StorageKey:          storageKey,
+		StorageDriver:       primaryRef.Driver,
+		StorageBucket:       primaryRef.Bucket,
+		StorageKey:          primaryRef.Key,
 		Width:               parsed.Width,
 		Height:              parsed.Height,
 		PageCount:           parsed.PageCount,
@@ -121,6 +150,9 @@ func (s *Service) Upload(ctx context.Context, userID, botID, filename, declaredC
 		ExtractedTokenCount: parsed.ExtractedTokenCount,
 		SummaryPlaceholder:  parsed.SummaryPlaceholder,
 		IsScannedPDF:        parsed.IsScannedPDF,
+		IsEncrypted:         parsed.IsEncrypted,
+		EXIFOriented:        parsed.EXIFOriented,
+		TextEncoding:        parsed.TextEncoding,
 		ScannedPageKeys:     scannedKeys,
 		ParseWarning:        parsed.ParseWarning,
 		Status:              protocol.AttachmentStatusPending,
@@ -152,12 +184,40 @@ func (s *Service) DeletePending(ctx context.Context, userID, attachmentID string
 	return nil
 }
 
-// OpenContentForAttachment opens the raw blob stream for an already-authorized attachment record.
+// OpenContentForAttachment opens the raw blob stream for an already-authorized attachment record,
+// routing by att.StorageDriver and enforcing strict D4 bucket provenance checking.
 func (s *Service) OpenContentForAttachment(ctx context.Context, att store.Attachment) (io.ReadCloser, error) {
-	rc, err := s.storage.Open(ctx, att.StorageKey)
+	rc, err := s.router.OpenForAttachment(ctx, att)
 	if err != nil {
 		if errors.Is(err, ErrBlobNotFound) {
-			return nil, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "attachment content not found")
+			return nil, &httpx.AppError{
+				HTTPStatus: http.StatusNotFound,
+				Code:       protocol.ErrNotFound,
+				Message:    "attachment content not found",
+				Err:        err,
+			}
+		}
+		if errors.Is(err, ErrStorageBucketMismatch) {
+			slog.Warn("blocked cross-bucket attachment read",
+				"attachment_id", att.ID,
+				"storage_driver", att.StorageDriver,
+				"attachment_bucket", att.StorageBucket,
+				"active_bucket", s.router.ActiveBucket(),
+			)
+			return nil, &httpx.AppError{
+				HTTPStatus: http.StatusNotFound,
+				Code:       protocol.ErrNotFound,
+				Message:    "附件所在存储空间与当前对象存储配置不一致，无法读取旧空间中的文件",
+				Err:        err,
+			}
+		}
+		if errors.Is(err, ErrStorageDriverUnavailable) {
+			return nil, &httpx.AppError{
+				HTTPStatus: http.StatusServiceUnavailable,
+				Code:       protocol.ErrInternal,
+				Message:    "附件存储驱动暂不可用",
+				Err:        err,
+			}
 		}
 		return nil, err
 	}
@@ -240,10 +300,21 @@ func (s *Service) FlushBlobGC(ctx context.Context, now time.Time, limit int) (in
 				return nil
 			}
 			if strings.TrimSpace(it.StorageKey) != "" {
-				if delErr := s.storage.Delete(ctx, it.StorageKey); delErr != nil && !errors.Is(delErr, ErrBlobNotFound) {
-					backoff := time.Minute * time.Duration(1<<min(it.Attempts, 5))
-					if backoff > blobGCMaxBackoff {
+				if delErr := s.router.DeleteForGC(ctx, it); delErr != nil && !errors.Is(delErr, ErrBlobNotFound) {
+					var backoff time.Duration
+					if errors.Is(delErr, ErrStorageBucketMismatch) {
+						slog.Warn("skipped cross-bucket attachment blob gc deletion",
+							"gc_id", it.ID,
+							"storage_driver", it.StorageDriver,
+							"item_bucket", it.StorageBucket,
+							"active_bucket", s.router.ActiveBucket(),
+						)
 						backoff = blobGCMaxBackoff
+					} else {
+						backoff = time.Minute * time.Duration(1<<min(it.Attempts, 5))
+						if backoff > blobGCMaxBackoff {
+							backoff = blobGCMaxBackoff
+						}
 					}
 					_ = tx.MarkAttachmentBlobGCAttempt(ctx, it.ID, now.Add(backoff))
 					if firstErr == nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/attachment"
 	"github.com/eloxt/fairy/server/internal/config"
 	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/realtime"
@@ -235,40 +236,48 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		assistantMsg.TopicSegmentID = &segID
 	}
 
+	turnExecCtx := agent.ExecutionContext{
+		UserID:             in.UserID,
+		BotID:              in.Bot.ID,
+		RunID:              runID,
+		SegmentID:          asmOut.SegmentID,
+		AssistantMessageID: assistantMsg.ID,
+		Model:              model,
+		IsScheduled:        true,
+		Unattended:         true,
+		SilentIfNoChange:   in.Schedule.SilentIfNoChange,
+		ApprovalTTL:        defaultScheduledApprovalTTL,
+		LoadedTools:        asmOut.LoadedTools,
+		LegacyEagerTools:   s.legacyEagerTools,
+		Metadata: map[string]any{
+			"timezone":        in.Schedule.Timezone,
+			"unattended":      true,
+			"schedule_id":     in.Schedule.ID,
+			"schedule_run_id": in.ScheduleRunID,
+		},
+	}
+	execRunCtx := attachment.WithAttachmentToolContext(ctx, attachment.AttachmentToolContext{
+		UserID:         in.UserID,
+		BotID:          in.Bot.ID,
+		SupportsVision: model.SupportsVision,
+	})
 	usageHook := s.makeUsageHook()
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
-	result, runErr := executor.Execute(ctx, agent.TurnRequest{
-		ExecCtx: agent.ExecutionContext{
-			UserID:              in.UserID,
-			BotID:               in.Bot.ID,
-			RunID:               runID,
-			SegmentID:           asmOut.SegmentID,
-			AssistantMessageID:  assistantMsg.ID,
-			Model:               model,
-			IsScheduled:      true,
-			Unattended:       true,
-			SilentIfNoChange: in.Schedule.SilentIfNoChange,
-			ApprovalTTL:      defaultScheduledApprovalTTL,
-			LoadedTools:      asmOut.LoadedTools,
-			LegacyEagerTools: s.legacyEagerTools,
-			Metadata: map[string]any{
-				"timezone":        in.Schedule.Timezone,
-				"unattended":      true,
-				"schedule_id":     in.Schedule.ID,
-				"schedule_run_id": in.ScheduleRunID,
-			},
-		},
-		SystemPrefix:            asmOut.SystemPrefix,
-		SystemDynamic:           asmOut.SystemDynamic,
-		Messages:                asmOut.Messages,
-		MaxSteps:                agent.DefaultMaxSteps,
-		InitialLoadedTools:      asmOut.LoadedTools,
-		OverflowManager:         s.overflowMgr,
-		ContextHardBudgetTokens: asmOut.HardBudgetTokens,
-		InitialToolWatermark:    asmOut.ToolOutputsClearedThrough,
-		InitialToolClearMarks:   asmOut.ToolClearMarks,
-		PrefixDiagCache:         s.prefixDiagCache,
-		FoldToolOutputsV27:      s.makeToolOutputFolderV27(bgCtx, in.UserID, in.Bot.ID),
+	result, runErr := executor.Execute(execRunCtx, agent.TurnRequest{
+		ExecCtx:                    turnExecCtx,
+		SystemPrefix:               asmOut.SystemPrefix,
+		SystemDynamic:              asmOut.SystemDynamic,
+		Messages:                   asmOut.Messages,
+		MaxSteps:                   agent.DefaultMaxSteps,
+		InitialLoadedTools:         asmOut.LoadedTools,
+		OverflowManager:            s.overflowMgr,
+		ContextHardBudgetTokens:    asmOut.HardBudgetTokens,
+		InitialToolWatermark:       asmOut.ToolOutputsClearedThrough,
+		InitialToolClearMarks:      asmOut.ToolClearMarks,
+		PrefixDiagCache:            s.prefixDiagCache,
+		FoldToolOutputsV27:         s.makeToolOutputFolderV27(bgCtx, in.UserID, in.Bot.ID),
+		OnActivateAttachmentTools:  s.makeActivateAttachmentToolsHook(turnExecCtx),
+		OnMarkNativePDFUnsupported: s.makeMarkNativePDFUnsupportedHook(),
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if asmOut.SegmentID != "" {
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

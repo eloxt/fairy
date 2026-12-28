@@ -11,9 +11,39 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/eloxt/fairy/server/internal/store"
 )
 
-const defaultAnthropicBaseURL = "https://api.anthropic.com"
+const (
+	defaultAnthropicBaseURL = "https://api.anthropic.com"
+	anthropicPDFBetaHeader  = "pdfs-2024-09-25"
+)
+
+// mergeAnthropicBetaHeader merges one or more Anthropic beta feature tokens into an existing
+// comma-separated anthropic-beta header value without duplicating or overwriting existing tokens.
+func mergeAnthropicBetaHeader(existing string, tokens ...string) string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(tokens)+2)
+	add := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			tok := strings.TrimSpace(part)
+			if tok == "" {
+				continue
+			}
+			if _, ok := seen[tok]; ok {
+				continue
+			}
+			seen[tok] = struct{}{}
+			out = append(out, tok)
+		}
+	}
+	add(existing)
+	for _, tok := range tokens {
+		add(tok)
+	}
+	return strings.Join(out, ",")
+}
 
 type AnthropicProvider struct {
 	Client *http.Client
@@ -66,6 +96,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 	}
 
 	anthropicMsgs := buildAnthropicMessages(req.Messages)
+	hasDoc := HasDocumentInput(req.Messages)
 
 	var tools []map[string]any
 	if req.Model.SupportsTools && len(req.Tools) > 0 {
@@ -140,6 +171,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("anthropic-version", "2023-06-01")
+	if hasDoc {
+		httpReq.Header.Set("anthropic-beta", mergeAnthropicBetaHeader(httpReq.Header.Get("anthropic-beta"), anthropicPDFBetaHeader))
+	}
 	if apiKey := ResolveAPIKey(req.Model.APIKeyRef); apiKey != "" {
 		httpReq.Header.Set("x-api-key", apiKey)
 	}
@@ -160,6 +194,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 		if refused := DetectRefusedParams(resp.StatusCode, detail, sentParams); len(refused) > 0 {
 			return nil, &ParamRefusedError{StatusCode: resp.StatusCode, Params: refused, Detail: detail}
 		}
+		if hasDoc && isNativePDFUnsupportedError(resp.StatusCode, detail) {
+			return nil, newNativePDFUnsupportedError("anthropic", req.Model, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("anthropic API error %d: %s", resp.StatusCode, detail)
 	}
 
@@ -168,7 +205,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req StreamRequest) (<-ch
 		defer close(out)
 		defer resp.Body.Close()
 		defer streamCancel()
-		parseAnthropicSSE(streamCtx, streamCancel, resp.Body, sentParams, out)
+		parseAnthropicSSE(streamCtx, streamCancel, resp.Body, sentParams, hasDoc, req.Model, out)
 	}()
 	return out, nil
 }
@@ -257,6 +294,22 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 						}
 						blocks = append(blocks, map[string]any{
 							"type": "image",
+							"source": map[string]any{
+								"type":       "base64",
+								"media_type": mt,
+								"data":       base64.StdEncoding.EncodeToString(part.Data),
+							},
+						})
+					case ContentPartDocument:
+						if len(part.Data) == 0 {
+							continue
+						}
+						mt := strings.TrimSpace(part.MIMEType)
+						if mt == "" {
+							mt = "application/pdf"
+						}
+						blocks = append(blocks, map[string]any{
+							"type": "document",
 							"source": map[string]any{
 								"type":       "base64",
 								"media_type": mt,
@@ -360,7 +413,7 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 	return out
 }
 
-func parseAnthropicSSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, sentParams map[CompatParam]bool, out chan<- StreamChunk) {
+func parseAnthropicSSE(ctx context.Context, cancel context.CancelFunc, r io.Reader, sentParams map[CompatParam]bool, hasDoc bool, model store.Model, out chan<- StreamChunk) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
@@ -584,6 +637,13 @@ func parseAnthropicSSE(ctx context.Context, cancel context.CancelFunc, r io.Read
 						cancel()
 					}
 					sendErr(&ParamRefusedError{StatusCode: 200, Params: refused, Detail: msg})
+					return
+				}
+				if hasDoc && isNativePDFUnsupportedError(http.StatusOK, data) {
+					if cancel != nil {
+						cancel()
+					}
+					sendErr(newNativePDFUnsupportedError("anthropic", model, http.StatusOK))
 					return
 				}
 				if IsRateLimitText(msg) {

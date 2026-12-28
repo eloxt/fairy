@@ -444,10 +444,14 @@ type Attachment struct {
 	SizeBytes           int64
 	SHA256              string
 	StorageDriver       string
+	StorageBucket       string
 	StorageKey          string
 	Width               *int
 	Height              *int
 	PageCount           *int
+	IsEncrypted         bool
+	EXIFOriented        bool
+	TextEncoding        string
 	ThumbMIMEType       *string
 	ThumbData           []byte
 	ExtractedText       string
@@ -510,6 +514,7 @@ func (a Attachment) AllStorageKeys() []string {
 type AttachmentBlobGC struct {
 	ID            string
 	StorageDriver string
+	StorageBucket string
 	StorageKey    string
 	DeleteAfter   time.Time
 	Attempts      int
