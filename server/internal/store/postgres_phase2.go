@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/eloxt/fairy/server/internal/searchtok"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -195,18 +196,19 @@ func (s *PostgresStore) CreateMessage(ctx context.Context, msg Message) (Message
 			timeCluesJSON = string(raw)
 		}
 	}
+	searchTokens := messageSearchTokensSQL(msg.Content, msg.Status)
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO messages (
 			id, bot_id, user_id, seq, client_msg_id, role, content, status,
 			reply_to_message_id, parent_user_message_id, topic_segment_id,
-			recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count
+			recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count, search_tsv
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb, $16::jsonb, $17::jsonb, $18, $19::jsonb, $20)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb, $16::jsonb, $17::jsonb, $18, $19::jsonb, $20, to_tsvector('simple', $21::text))
 		RETURNING `+messageSelectCols,
 		msg.ID, msg.BotID, msg.UserID, msg.Seq, msg.ClientMsgID,
 		string(msg.Role), msg.Content, string(msg.Status),
 		msg.ReplyToMessageID, msg.ParentUserMessageID, msg.TopicSegmentID,
-		recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.SentTimezone, timeCluesJSON, msg.TokenCount,
+		recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.SentTimezone, timeCluesJSON, msg.TokenCount, searchTokens,
 	)
 	created, err := scanMessage(row)
 	if err != nil && isUniqueViolation(err) && msg.ClientMsgID != nil && *msg.ClientMsgID != "" {
@@ -270,6 +272,7 @@ func (s *PostgresStore) UpdateMessage(ctx context.Context, msg Message) (Message
 			todoItemsJSON = string(raw)
 		}
 	}
+	searchTokens := messageSearchTokensSQL(msg.Content, msg.Status)
 	return scanMessage(s.db.QueryRow(ctx, `
 		UPDATE messages
 		SET content = $4,
@@ -282,11 +285,12 @@ func (s *PostgresStore) UpdateMessage(ctx context.Context, msg Message) (Message
 		    ui_blocks = $11::jsonb,
 		    todo_items = $12::jsonb,
 		    token_count = $13,
+		    search_tsv = to_tsvector('simple', $14::text),
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid
 		RETURNING `+messageSelectCols,
 		msg.ID, msg.UserID, msg.BotID, msg.Content, string(msg.Status),
-		msg.TopicSegmentID, recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.TokenCount,
+		msg.TopicSegmentID, recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.TokenCount, searchTokens,
 	))
 }
 
@@ -569,28 +573,39 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 	if limit <= 0 {
 		limit = 20
 	}
+	qTokens := searchtok.TokenizeQuery(q)
+	tsq := searchtok.BuildPostgresORQuery(q)
+	scanLimit := pgLexicalScanLimit(limit, qTokens)
 	sqlStr := `
 		SELECT m.id::text, m.bot_id::text, m.user_id::text, m.seq, m.client_msg_id::text,
 		       m.role, m.content, m.status, m.reply_to_message_id::text, m.parent_user_message_id::text,
 		       m.topic_segment_id::text, m.recall_meta, m.memory_events, m.tool_traces, m.citations, m.token_count,
 		       m.created_at, m.updated_at, b.name,
-		       GREATEST(ts_rank(to_tsvector('simple', m.content), plainto_tsquery('simple', $2)), similarity(m.content, $2)) AS score
+		       CASE
+		           WHEN m.search_tsv IS NOT NULL AND $3 <> '' THEN
+		               ts_rank_cd(m.search_tsv, to_tsquery('simple', NULLIF($3, '')), 32)
+		           ELSE
+		               GREATEST(ts_rank(to_tsvector('simple', m.content), plainto_tsquery('simple', $2)), similarity(m.content, $2))
+		       END AS score
 		FROM messages m
 		JOIN bots b ON b.id = m.bot_id AND b.deleted_at IS NULL
 		WHERE m.user_id = $1::uuid
 		  AND m.status NOT IN ('superseded', 'failed')
 		  AND (
-		      to_tsvector('simple', m.content) @@ plainto_tsquery('simple', $2)
-		      OR m.content ILIKE '%' || $2 || '%'
-		      OR m.content % $2
+		      (m.search_tsv IS NOT NULL AND $3 <> '' AND m.search_tsv @@ to_tsquery('simple', NULLIF($3, '')))
+		      OR ((m.search_tsv IS NULL OR $3 = '') AND (
+		          to_tsvector('simple', m.content) @@ plainto_tsquery('simple', $2)
+		          OR m.content ILIKE '%' || $2 || '%'
+		          OR m.content % $2
+		      ))
 		  )`
-	args := []any{userID, q}
+	args := []any{userID, q, tsq}
 	if botID != nil && *botID != "" {
-		sqlStr += ` AND m.bot_id = $3::uuid ORDER BY score DESC, m.created_at DESC LIMIT $4`
-		args = append(args, *botID, limit)
+		sqlStr += ` AND m.bot_id = $4::uuid ORDER BY score DESC, m.created_at DESC LIMIT $5`
+		args = append(args, *botID, scanLimit)
 	} else {
-		sqlStr += ` ORDER BY score DESC, m.created_at DESC LIMIT $3`
-		args = append(args, limit)
+		sqlStr += ` ORDER BY score DESC, m.created_at DESC LIMIT $4`
+		args = append(args, scanLimit)
 	}
 	rows, err := s.db.Query(ctx, sqlStr, args...)
 	if err != nil {
@@ -638,12 +653,18 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 				msg.Citations = cits
 			}
 		}
+		if !pgRowMeetsMinCoverage(q, qTokens, msg.Content, searchtok.DefaultDocMaxRunes) {
+			continue
+		}
 		hits = append(hits, MessageSearchHit{Message: msg, BotName: botName, Score: score})
+		if len(hits) >= limit {
+			break
+		}
 	}
 	return hits, rows.Err()
 }
 
-const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, loaded_tools, tool_outputs_cleared_through, compacted_through_seq, compaction_summary, compaction_state, compaction_count, last_prompt_input_tokens, last_prompt_est_tokens, last_prompt_was_compacted, tool_clear_marks, status, created_at, updated_at`
+const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, loaded_tools, tool_outputs_cleared_through, compacted_through_seq, compaction_summary, compaction_state, compaction_count, last_prompt_input_tokens, last_prompt_est_tokens, last_prompt_was_compacted, tool_clear_marks, procedural_snapshot, status, created_at, updated_at`
 
 func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
 	var seg TopicSegment
@@ -656,7 +677,7 @@ func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
 		&seg.Summary, &seg.KeyEntities, &vecStr, &loadedRaw, &seg.ToolOutputsClearedThrough,
 		&seg.CompactedThroughSeq, &seg.CompactionSummary, &seg.CompactionState, &seg.CompactionCount,
 		&seg.LastPromptInputTokens, &seg.LastPromptEstTokens, &seg.LastPromptWasCompacted, &clearMarksRaw,
-		&status, &seg.CreatedAt, &seg.UpdatedAt,
+		&seg.ProceduralSnapshot, &status, &seg.CreatedAt, &seg.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TopicSegment{}, ErrNotFound
@@ -709,22 +730,23 @@ func (s *PostgresStore) CreateTopicSegment(ctx context.Context, seg TopicSegment
 			marksJSON = string(raw)
 		}
 	}
+	searchTokens := topicSegmentSearchTokensSQL(seg.Summary, seg.KeyEntities)
 	return scanTopicSegment(s.db.QueryRow(ctx, `
 		INSERT INTO topic_segments (
 			id, bot_id, user_id, start_seq, end_seq, summary, key_entities, embedding,
 			loaded_tools, tool_outputs_cleared_through,
 			compacted_through_seq, compaction_summary, compaction_state, compaction_count,
 			last_prompt_input_tokens, last_prompt_est_tokens, last_prompt_was_compacted, tool_clear_marks,
-			status
+			procedural_snapshot, search_tsv, status
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::vector, $9::jsonb, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::vector, $9::jsonb, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19, to_tsvector('simple', $20::text), $21)
 		RETURNING `+segmentSelectCols,
 		seg.ID, seg.BotID, seg.UserID, seg.StartSeq, seg.EndSeq,
 		seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding),
 		loadedJSON, seg.ToolOutputsClearedThrough,
 		seg.CompactedThroughSeq, seg.CompactionSummary, seg.CompactionState, seg.CompactionCount,
 		seg.LastPromptInputTokens, seg.LastPromptEstTokens, seg.LastPromptWasCompacted, marksJSON,
-		string(seg.Status),
+		seg.ProceduralSnapshot, searchTokens, string(seg.Status),
 	))
 }
 
@@ -767,6 +789,7 @@ func (s *PostgresStore) UpdateTopicSegment(ctx context.Context, seg TopicSegment
 			marksJSON = string(raw)
 		}
 	}
+	searchTokens := topicSegmentSearchTokensSQL(seg.Summary, seg.KeyEntities)
 	return scanTopicSegment(s.db.QueryRow(ctx, `
 		UPDATE topic_segments
 		SET end_seq = $3,
@@ -783,7 +806,9 @@ func (s *PostgresStore) UpdateTopicSegment(ctx context.Context, seg TopicSegment
 		    last_prompt_est_tokens = $14,
 		    last_prompt_was_compacted = $15,
 		    tool_clear_marks = $16::jsonb,
-		    status = $17,
+		    procedural_snapshot = $17,
+		    search_tsv = to_tsvector('simple', $18::text),
+		    status = $19,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid
 		RETURNING `+segmentSelectCols,
@@ -791,7 +816,7 @@ func (s *PostgresStore) UpdateTopicSegment(ctx context.Context, seg TopicSegment
 		loadedJSON, seg.ToolOutputsClearedThrough,
 		seg.CompactedThroughSeq, seg.CompactionSummary, seg.CompactionState, seg.CompactionCount,
 		seg.LastPromptInputTokens, seg.LastPromptEstTokens, seg.LastPromptWasCompacted, marksJSON,
-		string(seg.Status),
+		seg.ProceduralSnapshot, searchTokens, string(seg.Status),
 	))
 }
 
@@ -822,8 +847,8 @@ func (s *PostgresStore) SearchTopicSegmentsHybrid(ctx context.Context, userID, b
 	if topK <= 0 {
 		topK = 15
 	}
+	candLimit := candidateLimitForTopK(topK)
 	rrf := make(map[string]ScoredTopicSegment)
-	const k = 60.0
 
 	if vecLit := FormatVectorLiteral(queryVec); vecLit != nil {
 		rows, err := s.db.Query(ctx, `
@@ -832,7 +857,7 @@ func (s *PostgresStore) SearchTopicSegmentsHybrid(ctx context.Context, userID, b
 			  AND summary <> '' AND embedding IS NOT NULL
 			  AND (embedding <=> $3::vector) < 0.8
 			ORDER BY embedding <=> $3::vector ASC
-			LIMIT $4`, userID, botID, *vecLit, topK)
+			LIMIT $4`, userID, botID, *vecLit, candLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -846,19 +871,35 @@ func (s *PostgresStore) SearchTopicSegmentsHybrid(ctx context.Context, userID, b
 			rank++
 			cur := rrf[seg.ID]
 			cur.Segment = seg
-			cur.Score += 1.0 / (k + float64(rank))
+			cur.Score += 1.0 / (rrfConstant + float64(rank))
 			rrf[seg.ID] = cur
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	if q := strings.TrimSpace(query); q != "" {
+		qTokens := searchtok.TokenizeQuery(q)
+		tsq := searchtok.BuildPostgresORQuery(q)
+		scanLimit := pgLexicalScanLimit(candLimit, qTokens)
 		rows, err := s.db.Query(ctx, `
 			SELECT `+segmentSelectCols+` FROM topic_segments
-			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status = 'closed' AND summary <> ''
-			  AND (to_tsvector('simple', summary) @@ plainto_tsquery('simple', $3) OR summary ILIKE '%' || $3 || '%' OR summary % $3)
-			ORDER BY GREATEST(ts_rank(to_tsvector('simple', summary), plainto_tsquery('simple', $3)), similarity(summary, $3)) DESC
-			LIMIT $4`, userID, botID, q, topK)
+			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status = 'closed' AND (summary <> '' OR COALESCE(cardinality(key_entities), 0) > 0)
+			  AND (
+			      (search_tsv IS NOT NULL AND $4 <> '' AND search_tsv @@ to_tsquery('simple', NULLIF($4, '')))
+			      OR ((search_tsv IS NULL OR $4 = '') AND (
+			          to_tsvector('simple', summary) @@ plainto_tsquery('simple', $3)
+			          OR summary ILIKE '%' || $3 || '%'
+			          OR summary % $3
+			      ))
+			  )
+			ORDER BY CASE
+			    WHEN search_tsv IS NOT NULL AND $4 <> '' THEN ts_rank_cd(search_tsv, to_tsquery('simple', NULLIF($4, '')), 32)
+			    ELSE GREATEST(ts_rank(to_tsvector('simple', summary), plainto_tsquery('simple', $3)), similarity(summary, $3))
+			END DESC, updated_at DESC
+			LIMIT $5`, userID, botID, q, tsq, scanLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -869,20 +910,40 @@ func (s *PostgresStore) SearchTopicSegmentsHybrid(ctx context.Context, userID, b
 				rows.Close()
 				return nil, err
 			}
+			docText := strings.TrimSpace(seg.Summary)
+			if len(seg.KeyEntities) > 0 {
+				docText = strings.TrimSpace(docText + " " + strings.Join(seg.KeyEntities, " "))
+			}
+			if !pgRowMeetsMinCoverage(q, qTokens, docText, searchtok.DefaultDocMaxRunes) {
+				continue
+			}
 			rank++
 			cur := rrf[seg.ID]
 			cur.Segment = seg
-			cur.Score += 1.0 / (k + float64(rank))
+			cur.Score += 1.0 / (rrfConstant + float64(rank))
 			rrf[seg.ID] = cur
+			if rank >= candLimit {
+				break
+			}
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
 
+	now := time.Now().UTC()
 	out := make([]ScoredTopicSegment, 0, len(rrf))
 	for _, v := range rrf {
+		v.Score = ComputeTopicSegmentScore(v.Score, v.Segment, now)
 		out = append(out, v)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].Segment.ID < out[j].Segment.ID
+	})
 	if len(out) > topK {
 		out = out[:topK]
 	}
@@ -894,17 +955,19 @@ func (s *PostgresStore) AcquireMemoryScopeLock(ctx context.Context, userID strin
 	return err
 }
 
-const memorySelectCols = `id::text, user_id::text, bot_id::text, tier, status, content, source, source_message_id::text, source_quote, is_pinned, expires_at, version, content_hash, token_estimate, embedding::text, archived_reason, merged_into_id::text, sleep_run_id::text, created_at, updated_at`
+const memorySelectCols = `id::text, user_id::text, bot_id::text, tier, status, content, source, source_message_id::text, source_quote, is_pinned, expires_at, version, content_hash, token_estimate, embedding::text, archived_reason, merged_into_id::text, sleep_run_id::text, memory_kind, access_count, last_accessed_at, valid_from, valid_until, superseded_by::text, fact_group_id::text, created_at, updated_at`
 
 func scanMemory(row pgx.Row) (Memory, error) {
 	var mem Memory
-	var tier, status, source string
+	var tier, status, source, kind string
 	var vecStr *string
 	err := row.Scan(
 		&mem.ID, &mem.UserID, &mem.BotID, &tier, &status, &mem.Content, &source,
 		&mem.SourceMessageID, &mem.SourceQuote, &mem.IsPinned, &mem.ExpiresAt,
 		&mem.Version, &mem.ContentHash, &mem.TokenEstimate, &vecStr,
 		&mem.ArchivedReason, &mem.MergedIntoID, &mem.SleepRunID,
+		&kind, &mem.AccessCount, &mem.LastAccessedAt, &mem.ValidFrom, &mem.ValidUntil,
+		&mem.SupersededBy, &mem.FactGroupID,
 		&mem.CreatedAt, &mem.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -916,7 +979,11 @@ func scanMemory(row pgx.Row) (Memory, error) {
 	mem.Tier = protocol.MemoryTier(tier)
 	mem.Status = protocol.MemoryStatus(status)
 	mem.Source = protocol.MemorySource(source)
+	mem.MemoryKind = NormalizeMemoryKind(MemoryKind(kind), mem.ExpiresAt)
 	mem.Embedding = ParseVectorLiteral(vecStr)
+	if mem.FactGroupID == "" {
+		mem.FactGroupID = mem.ID
+	}
 	return mem, nil
 }
 
@@ -933,19 +1000,46 @@ func (s *PostgresStore) CreateMemory(ctx context.Context, mem Memory) (Memory, e
 	if mem.Status == "" {
 		mem.Status = protocol.MemoryStatusActive
 	}
+	mem.MemoryKind = NormalizeMemoryKind(mem.MemoryKind, mem.ExpiresAt)
+	if mem.ValidFrom.IsZero() {
+		mem.ValidFrom = time.Now().UTC()
+	} else {
+		mem.ValidFrom = mem.ValidFrom.UTC()
+	}
+	if strings.TrimSpace(mem.FactGroupID) == "" {
+		mem.FactGroupID = mem.ID
+	}
+	var searchTokens *string
+	if mem.SearchTokens != "" {
+		v := mem.SearchTokens
+		searchTokens = &v
+	} else {
+		searchTokens = memorySearchTokensSQL(mem.Content)
+	}
 	return scanMemory(s.db.QueryRow(ctx, `
 		INSERT INTO memories (
 			id, user_id, bot_id, tier, status, content, source,
 			source_message_id, source_quote, is_pinned, expires_at,
 			version, content_hash, token_estimate, embedding,
-			archived_reason, merged_into_id, sleep_run_id
+			archived_reason, merged_into_id, sleep_run_id,
+			memory_kind, access_count, last_accessed_at, valid_from, valid_until,
+			superseded_by, fact_group_id, search_tsv
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::uuid, $9, $10, $11, $12, $13, $14, $15::vector, $16, $17::uuid, $18::uuid)
+		VALUES (
+			$1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7,
+			$8::uuid, $9, $10, $11,
+			$12, $13, $14, $15::vector,
+			$16, $17::uuid, $18::uuid,
+			$19, $20, $21, $22, $23,
+			$24::uuid, $25::uuid, to_tsvector('simple', $26::text)
+		)
 		RETURNING `+memorySelectCols,
 		mem.ID, mem.UserID, mem.BotID, string(mem.Tier), string(mem.Status), mem.Content, string(mem.Source),
 		mem.SourceMessageID, mem.SourceQuote, mem.IsPinned, mem.ExpiresAt,
 		mem.Version, mem.ContentHash, mem.TokenEstimate, FormatVectorLiteral(mem.Embedding),
 		mem.ArchivedReason, normalizeOptionalUUIDPtr(mem.MergedIntoID), normalizeOptionalUUIDPtr(mem.SleepRunID),
+		string(mem.MemoryKind), mem.AccessCount, mem.LastAccessedAt, mem.ValidFrom, mem.ValidUntil,
+		normalizeOptionalUUIDPtr(mem.SupersededBy), mem.FactGroupID, searchTokens,
 	))
 }
 
@@ -995,6 +1089,31 @@ func (s *PostgresStore) ListMemories(ctx context.Context, filter MemoryFilter) (
 		args = append(args, sts)
 		idx++
 	}
+	if len(filter.MemoryKinds) > 0 {
+		ks := make([]string, len(filter.MemoryKinds))
+		for i, k := range filter.MemoryKinds {
+			ks[i] = string(k)
+		}
+		clauses = append(clauses, fmt.Sprintf("memory_kind = ANY($%d::text[])", idx))
+		args = append(args, ks)
+		idx++
+	}
+	if len(filter.ExcludeKinds) > 0 {
+		ks := make([]string, len(filter.ExcludeKinds))
+		for i, k := range filter.ExcludeKinds {
+			ks[i] = string(k)
+		}
+		clauses = append(clauses, fmt.Sprintf("NOT (memory_kind = ANY($%d::text[]))", idx))
+		args = append(args, ks)
+		idx++
+	}
+	if !filter.IncludeHistory {
+		if filter.IncludeExpired {
+			clauses = append(clauses, "(valid_until IS NULL OR status = 'expired')")
+		} else {
+			clauses = append(clauses, "valid_until IS NULL")
+		}
+	}
 	if !filter.IncludeExpired {
 		clauses = append(clauses, fmt.Sprintf("(expires_at IS NULL OR expires_at > $%d)", idx))
 		args = append(args, now.UTC())
@@ -1019,19 +1138,24 @@ func (s *PostgresStore) ListMemories(ctx context.Context, filter MemoryFilter) (
 }
 
 func (s *PostgresStore) UpdateMemoryOptimistic(ctx context.Context, mem Memory, expectedVersion int) (Memory, error) {
+	mem.MemoryKind = NormalizeMemoryKind(mem.MemoryKind, mem.ExpiresAt)
+	searchTokens := memorySearchTokensSQL(mem.Content)
 	updated, err := scanMemory(s.db.QueryRow(ctx, `
 		UPDATE memories
 		SET tier = $3, status = $4, content = $5, is_pinned = $6, expires_at = $7,
 		    version = version + 1, content_hash = $8, token_estimate = $9,
 		    embedding = COALESCE($10::vector, embedding),
 		    archived_reason = $11, merged_into_id = $12::uuid, sleep_run_id = $13::uuid,
+		    memory_kind = $14, valid_until = $15, superseded_by = $16::uuid,
+		    search_tsv = to_tsvector('simple', $17::text),
 		    updated_at = now()
-		WHERE id = $1::uuid AND user_id = $2::uuid AND version = $14
+		WHERE user_id = $2::uuid AND id = $1::uuid AND version = $18
 		RETURNING `+memorySelectCols,
 		mem.ID, mem.UserID, string(mem.Tier), string(mem.Status), mem.Content, mem.IsPinned, mem.ExpiresAt,
 		mem.ContentHash, mem.TokenEstimate, FormatVectorLiteral(mem.Embedding),
 		mem.ArchivedReason, normalizeOptionalUUIDPtr(mem.MergedIntoID), normalizeOptionalUUIDPtr(mem.SleepRunID),
-		expectedVersion,
+		string(mem.MemoryKind), mem.ValidUntil, normalizeOptionalUUIDPtr(mem.SupersededBy),
+		searchTokens, expectedVersion,
 	))
 	if errors.Is(err, ErrNotFound) {
 		latest, getErr := s.GetMemoryByID(ctx, mem.UserID, mem.ID)
@@ -1044,110 +1168,43 @@ func (s *PostgresStore) UpdateMemoryOptimistic(ctx context.Context, mem Memory, 
 }
 
 func (s *PostgresStore) UpdateMemoryForce(ctx context.Context, mem Memory) (Memory, error) {
+	mem.MemoryKind = NormalizeMemoryKind(mem.MemoryKind, mem.ExpiresAt)
+	searchTokens := memorySearchTokensSQL(mem.Content)
 	return scanMemory(s.db.QueryRow(ctx, `
 		UPDATE memories
 		SET tier = $3, status = $4, content = $5, is_pinned = $6, expires_at = $7,
 		    version = version + 1, content_hash = $8, token_estimate = $9,
 		    embedding = COALESCE($10::vector, embedding),
 		    archived_reason = $11, merged_into_id = $12::uuid, sleep_run_id = $13::uuid,
+		    memory_kind = $14, valid_until = $15, superseded_by = $16::uuid,
+		    search_tsv = to_tsvector('simple', $17::text),
 		    updated_at = now()
-		WHERE id = $1::uuid AND user_id = $2::uuid
+		WHERE user_id = $2::uuid AND id = $1::uuid
 		RETURNING `+memorySelectCols,
 		mem.ID, mem.UserID, string(mem.Tier), string(mem.Status), mem.Content, mem.IsPinned, mem.ExpiresAt,
 		mem.ContentHash, mem.TokenEstimate, FormatVectorLiteral(mem.Embedding),
 		mem.ArchivedReason, normalizeOptionalUUIDPtr(mem.MergedIntoID), normalizeOptionalUUIDPtr(mem.SleepRunID),
+		string(mem.MemoryKind), mem.ValidUntil, normalizeOptionalUUIDPtr(mem.SupersededBy),
+		searchTokens,
 	))
 }
 
 func (s *PostgresStore) SearchColdMemoriesHybrid(ctx context.Context, userID string, botID *string, query string, queryVec []float32, now time.Time, topK int) ([]ScoredMemory, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	if topK <= 0 {
-		topK = 15
-	}
-	rrf := make(map[string]ScoredMemory)
-	const k = 60.0
-
-	scopeSQL := "bot_id IS NULL"
+	scope := protocol.MemoryScopeGlobal
 	if botID != nil && *botID != "" {
-		scopeSQL = "(bot_id IS NULL OR bot_id = $5::uuid)"
+		scope = protocol.MemoryScopeAll
 	}
-
-	if vecLit := FormatVectorLiteral(queryVec); vecLit != nil {
-		args := []any{userID, now.UTC(), *vecLit, topK}
-		if botID != nil && *botID != "" {
-			args = append(args, *botID)
-		}
-		rows, err := s.db.Query(ctx, `
-			SELECT `+memorySelectCols+` FROM memories
-			WHERE user_id = $1::uuid AND tier = 'cold' AND status = 'active'
-			  AND (expires_at IS NULL OR expires_at > $2)
-			  AND `+scopeSQL+`
-			  AND embedding IS NOT NULL
-			  AND (embedding <=> $3::vector) < 0.8
-			ORDER BY embedding <=> $3::vector ASC
-			LIMIT $4`, args...)
-		if err != nil {
-			return nil, err
-		}
-		rank := 0
-		for rows.Next() {
-			mem, err := scanMemory(rows)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rank++
-			cur := rrf[mem.ID]
-			cur.Memory = mem
-			cur.Score += 1.0 / (k + float64(rank))
-			rrf[mem.ID] = cur
-		}
-		rows.Close()
-	}
-
-	if q := strings.TrimSpace(query); q != "" {
-		args := []any{userID, now.UTC(), q, topK}
-		if botID != nil && *botID != "" {
-			args = append(args, *botID)
-		}
-		rows, err := s.db.Query(ctx, `
-			SELECT `+memorySelectCols+` FROM memories
-			WHERE user_id = $1::uuid AND tier = 'cold' AND status = 'active'
-			  AND (expires_at IS NULL OR expires_at > $2)
-			  AND `+scopeSQL+`
-			  AND (to_tsvector('simple', content) @@ plainto_tsquery('simple', $3) OR content ILIKE '%' || $3 || '%' OR content % $3)
-			ORDER BY GREATEST(ts_rank(to_tsvector('simple', content), plainto_tsquery('simple', $3)), similarity(content, $3)) DESC
-			LIMIT $4`, args...)
-		if err != nil {
-			return nil, err
-		}
-		rank := 0
-		for rows.Next() {
-			mem, err := scanMemory(rows)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rank++
-			cur := rrf[mem.ID]
-			cur.Memory = mem
-			cur.Score += 1.0 / (k + float64(rank))
-			rrf[mem.ID] = cur
-		}
-		rows.Close()
-	}
-
-	out := make([]ScoredMemory, 0, len(rrf))
-	for _, v := range rrf {
-		out = append(out, v)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
-	if len(out) > topK {
-		out = out[:topK]
-	}
-	return out, nil
+	return s.SearchMemoriesHybridV28(ctx, MemorySearchOptions{
+		UserID:         userID,
+		BotID:          botID,
+		Scope:          scope,
+		Tiers:          []protocol.MemoryTier{protocol.MemoryTierCold},
+		Query:          query,
+		QueryVec:       queryVec,
+		IncludeHistory: false,
+		Now:            now,
+		TopK:           topK,
+	})
 }
 
 func (s *PostgresStore) SweepExpiredMemories(ctx context.Context, now time.Time) (int64, error) {
@@ -1470,7 +1527,11 @@ func (s *PostgresStore) EnqueueJob(ctx context.Context, job BGJob) (BGJob, error
 		job.RunAfter = time.Now().UTC()
 	}
 	if job.MaxAttempts <= 0 {
-		job.MaxAttempts = 3
+		if job.Kind == JobKindMemoryExtract {
+			job.MaxAttempts = 5
+		} else {
+			job.MaxAttempts = 3
+		}
 	}
 	payload := job.Payload
 	if len(payload) == 0 {

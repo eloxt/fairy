@@ -69,6 +69,7 @@ type App struct {
 	UsageSvc          *usage.Service
 	MemorySvc         *memory.Service
 	SleepConsolidator *memory.SleepConsolidator
+	ExtractHealth     *memory.ExtractHealthTracker
 	Assembler         *chatctx.Assembler
 	ChatSvc           *chat.Service
 	SchedulerSvc      *scheduler.Service
@@ -132,6 +133,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 
 	adminSvc := admin.NewService(st, authSvc, usageSvc, bus)
 	adminSvc.SetSecretKey(cfg.JWTSecret)
+	adminSvc.SetStateCache(cache)
 	adminSvc.SetModelCatalog(catalogSvc)
 	if opts.DiscoveryHTTPClient != nil {
 		adminSvc.SetDiscoveryHTTPClient(opts.DiscoveryHTTPClient)
@@ -198,6 +200,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	assembler := chatctx.NewAssembler(st, memSvc, router)
 	assembler.SetAttachmentStorage(attStorage)
 	assembler.SetUsageService(usageSvc)
+	assembler.SetStateCache(cache)
 	connectorSvc := connector.NewService(st, bus, cache, connector.ServiceConfig{
 		SecretKey:         cfg.JWTSecret,
 		PublicBaseURL:     cfg.PublicBaseURL,
@@ -238,7 +241,12 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	})
 	adminSvc.SetOnUserDisabled(chatSvc.CancelUserRuns)
 	syncService := syncsvc.NewService(st, bus)
+	extractHealth := memory.NewExtractHealthTracker(st, cache)
+	adminSvc.SetExtractHealthTracker(extractHealth)
+
 	bgWorker := worker.New(st, router, memSvc, usageSvc, opts.Logger)
+	bgWorker.SetStateCache(cache)
+	bgWorker.SetExtractHealthTracker(extractHealth)
 	bgWorker.SetSleepConsolidator(sleepConsolidator)
 	bgWorker.SetAttachmentGC(func(ctx context.Context, now time.Time) error {
 		_, _, err := attSvc.RunGC(ctx, now)
@@ -317,6 +325,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		UsageSvc:          usageSvc,
 		MemorySvc:         memSvc,
 		SleepConsolidator: sleepConsolidator,
+		ExtractHealth:     extractHealth,
 		Assembler:         assembler,
 		ChatSvc:           chatSvc,
 		SchedulerSvc:      schedulerSvc,

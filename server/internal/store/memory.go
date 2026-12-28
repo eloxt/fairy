@@ -114,6 +114,11 @@ func newMemState() *memState {
 				ValueJSON: []byte(`{"enabled":true,"daily_time":"03:00","temporary_grace_days":7,"similarity_merge_threshold":0.95,"llm_merge_low":0.75,"llm_batch_size":20,"max_cluster_size":50,"max_llm_calls_per_user_run":10,"max_users_per_tick":20,"consecutive_fail_backoff":3}`),
 				UpdatedAt: now,
 			},
+			"memory_v3_policy": {
+				Key:       "memory_v3_policy",
+				ValueJSON: []byte(`{"procedural_max_count":15,"procedural_max_tokens":600,"query_rewrite_enabled":true,"query_rewrite_timeout_ms":1500,"query_rewrite_cb_threshold":3,"query_rewrite_cb_cooldown_minutes":30,"query_rewrite_fallback_to_main":false,"backfill_batch_size":200}`),
+				UpdatedAt: now,
+			},
 		},
 		bots:                 make(map[string]Bot),
 		botSections:          make(map[string]BotSection),
@@ -226,8 +231,7 @@ func (s *memState) clone() *memState {
 		cp.botSections[k] = v
 	}
 	for k, v := range s.memories {
-		v.Embedding = append([]float32(nil), v.Embedding...)
-		cp.memories[k] = v
+		cp.memories[k] = cloneMemory(v)
 	}
 	for k, v := range s.memoryRevisions {
 		v.BlocklistIDs = append([]string(nil), v.BlocklistIDs...)

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -271,6 +272,152 @@ func ComputeHotMemoryBlockForTurn(earlierMemoryBlocks []string, globalHot, botHo
 		return "", ""
 	}
 	return "<memory_update>\n" + strings.Join(diffLines, "\n") + "\n</memory_update>", "<memory_update>"
+}
+
+const proceduralOverrideNotice = "Note: The following updated preferences marked (override) supersede any earlier rules with the same [p:xxxx] ID above until the next context refresh."
+
+// ComputeProceduralUpdateBlockForTurn computes the mid-Epoch `<procedural_update>` tail delta
+// against the Epoch-anchored `topic_segments.procedural_snapshot` (in SystemPrefix) and any prior
+// `<procedural_update>` blocks in the active window (D1 Option A + PM override safeguard):
+//   - Unchanged rules emit "" (0 extra tokens, 0 KV cache bust).
+//   - Newly added mid-Epoch rules emit `+ [p:<key>] (<scope>) <content>`.
+//   - Modified rules (already anchored in SystemPrefix or delivered in an earlier turn) emit
+//     `+ [p:<key>] (override) (<scope>) <content>` together with an explicit override directive so
+//     the model unambiguously applies the updated rule instead of the earlier anchored one.
+//   - Mid-Epoch-only removals (rules NOT anchored in SystemPrefix) emit `- [p:<key>] (已移除/归档)`.
+//     (Deletions of anchored rules are handled by Assembler via controlled re-anchor `procedural_deleted`.)
+func ComputeProceduralUpdateBlockForTurn(
+	anchoredSnapshot string,
+	earlierMemoryBlocks []string,
+	globalProc, botProc []store.Memory,
+	maxCountPerScope, maxTokensPerScope int,
+) string {
+	anchoredMap := memory.ParseProceduralSnapshot(anchoredSnapshot)
+	deliveredMap := make(map[string]string, len(anchoredMap))
+	for k, v := range anchoredMap {
+		deliveredMap[k] = v
+	}
+
+	for _, mb := range earlierMemoryBlocks {
+		for _, updBlk := range ExtractTaggedBlocks(mb, "<procedural_update>") {
+			for _, line := range strings.Split(updBlk, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "+ ") {
+					if k, canon := memory.ParseProceduralRuleLine(trimmed); k != "" && canon != "" {
+						deliveredMap[k] = canon
+					}
+				} else if strings.HasPrefix(trimmed, "- ") {
+					if k, _ := memory.ParseProceduralRuleLine(trimmed); k != "" {
+						delete(deliveredMap, k)
+					}
+				}
+			}
+		}
+	}
+
+	currRules := memory.NormalizeProceduralRules(globalProc, botProc, maxCountPerScope, maxTokensPerScope)
+	currByKey := make(map[string]memory.NormalizedProceduralRule, len(currRules))
+	for _, r := range currRules {
+		currByKey[r.Key] = r
+	}
+
+	// P2-6: When >maxCountPerScope procedural rules exist (e.g. +20% soft buffer with pinned rules),
+	// superseding an anchored rule creates a new active version with CreatedAt=now that can sort past
+	// position 15. Always scan ALL active procedural memories for keys already present in anchoredMap
+	// or deliveredMap so evolved anchored rules NEVER miss `[p:xxxx] (override)`.
+	type scopedMem struct {
+		scope string
+		mem   store.Memory
+	}
+	extraByKey := make(map[string]scopedMem)
+	considerExtra := func(scope string, mems []store.Memory) {
+		for _, m := range mems {
+			k := memory.ProceduralRuleKey(m)
+			if k == "" {
+				continue
+			}
+			if _, inTop := currByKey[k]; inTop {
+				continue
+			}
+			_, inAnchored := anchoredMap[k]
+			_, inDelivered := deliveredMap[k]
+			if !inAnchored && !inDelivered {
+				continue
+			}
+			if prev, exists := extraByKey[k]; exists {
+				if m.CreatedAt.Before(prev.mem.CreatedAt) {
+					continue
+				}
+				if m.CreatedAt.Equal(prev.mem.CreatedAt) && m.ID < prev.mem.ID {
+					continue
+				}
+			}
+			extraByKey[k] = scopedMem{scope: scope, mem: m}
+		}
+	}
+	considerExtra("global", globalProc)
+	considerExtra("bot", botProc)
+	if len(extraByKey) > 0 {
+		extraKeys := make([]string, 0, len(extraByKey))
+		for k := range extraByKey {
+			extraKeys = append(extraKeys, k)
+		}
+		sort.Strings(extraKeys)
+		for _, k := range extraKeys {
+			sm := extraByKey[k]
+			if rule, ok := memory.BuildNormalizedProceduralRule(sm.scope, sm.mem); ok {
+				currRules = append(currRules, rule)
+				currByKey[rule.Key] = rule
+			}
+		}
+	}
+
+	var (
+		diffLines   []string
+		hasOverride bool
+	)
+	for _, r := range currRules {
+		prevLine, wasDelivered := deliveredMap[r.Key]
+		if wasDelivered && prevLine == r.Line {
+			continue
+		}
+		_, wasAnchored := anchoredMap[r.Key]
+		if wasAnchored || wasDelivered {
+			hasOverride = true
+			diffLines = append(diffLines, fmt.Sprintf("+ [p:%s] (override) (%s) %s", r.Key, r.Scope, r.Content))
+		} else {
+			diffLines = append(diffLines, "+ "+r.Line)
+		}
+	}
+
+	var removedMidEpoch []string
+	for k := range deliveredMap {
+		if _, inCurr := currByKey[k]; inCurr {
+			continue
+		}
+		if _, inAnchored := anchoredMap[k]; inAnchored {
+			// Anchored rule deletion is handled via controlled re-anchor (procedural_deleted).
+			continue
+		}
+		removedMidEpoch = append(removedMidEpoch, k)
+	}
+	sort.Strings(removedMidEpoch)
+	for _, k := range removedMidEpoch {
+		diffLines = append(diffLines, fmt.Sprintf("- [p:%s] (已移除/归档)", k))
+	}
+
+	if len(diffLines) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("<procedural_update>\n")
+	if hasOverride {
+		sb.WriteString(proceduralOverrideNotice)
+		sb.WriteByte('\n')
+	}
+	sb.WriteString(strings.Join(diffLines, "\n"))
+	sb.WriteString("\n</procedural_update>")
+	return sb.String()
 }
 
 // WrapXMLBlock wraps trimmed body text inside `<tag>\nbody\n</tag>`, returning "" when body is empty.

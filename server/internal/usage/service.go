@@ -67,11 +67,11 @@ func (s *Service) now() time.Time {
 }
 
 func isValidUsageCallType(ct protocol.UsageCallType) bool {
-	return ct.IsValid() || ct == store.CallTypeMemorySleep
+	return ct.IsValid() || ct == store.CallTypeMemorySleep || ct == store.CallTypeMemoryRewrite
 }
 
 func usageCallTypeToGroup(ct protocol.UsageCallType) protocol.UsageCallGroup {
-	if ct == store.CallTypeMemorySleep {
+	if ct == store.CallTypeMemorySleep || ct == store.CallTypeMemoryRewrite {
 		return protocol.CallGroupBackgroundMemory
 	}
 	return protocol.CallTypeToGroup(ct)
@@ -229,7 +229,7 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		case string(protocol.CallGroupChat):
 			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeChatMain}
 		case string(protocol.CallGroupBackgroundMemory):
-			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryExtract, protocol.CallTypeContextCompact, store.CallTypeMemorySleep}
+			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryExtract, protocol.CallTypeContextCompact, store.CallTypeMemorySleep, store.CallTypeMemoryRewrite}
 		case string(protocol.CallGroupEmbedding):
 			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryEmbedding}
 		case string(protocol.CallGroupScheduled):
@@ -269,6 +269,7 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		protocol.CallTypeMemoryExtract:   newSummaryAcc(),
 		protocol.CallTypeContextCompact:  newSummaryAcc(),
 		store.CallTypeMemorySleep:       newSummaryAcc(),
+		store.CallTypeMemoryRewrite:     newSummaryAcc(),
 		protocol.CallTypeMemoryEmbedding: newSummaryAcc(),
 		protocol.CallTypeScheduledRun:    newSummaryAcc(),
 	}
@@ -321,6 +322,7 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		{CallType: protocol.CallTypeMemoryExtract, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeMemoryExtract].build()},
 		{CallType: protocol.CallTypeContextCompact, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeContextCompact].build()},
 		{CallType: store.CallTypeMemorySleep, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[store.CallTypeMemorySleep].build()},
+		{CallType: store.CallTypeMemoryRewrite, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[store.CallTypeMemoryRewrite].build()},
 		{CallType: protocol.CallTypeMemoryEmbedding, Group: protocol.CallGroupEmbedding, Summary: typeAccs[protocol.CallTypeMemoryEmbedding].build()},
 		{CallType: protocol.CallTypeScheduledRun, Group: protocol.CallGroupScheduled, Summary: typeAccs[protocol.CallTypeScheduledRun].build()},
 	}

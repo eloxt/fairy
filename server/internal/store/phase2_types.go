@@ -31,6 +31,7 @@ type Message struct {
 	TodoItems           []protocol.TodoItemDTO
 	SentTimezone        string
 	TimeClues           []TimeClueDTO
+	SearchTokens        string
 	TokenCount          int
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
@@ -178,6 +179,8 @@ type TopicSegment struct {
 	LastPromptEstTokens       int64
 	LastPromptWasCompacted    bool
 	ToolClearMarks            []ToolClearMark
+	ProceduralSnapshot        string
+	SearchTokens              string
 	Status                    TopicSegmentStatus
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time
@@ -207,6 +210,14 @@ type Memory struct {
 	ArchivedReason  string
 	MergedIntoID    *string
 	SleepRunID      *string
+	MemoryKind      MemoryKind
+	AccessCount     int
+	LastAccessedAt  *time.Time
+	ValidFrom       time.Time
+	ValidUntil      *time.Time
+	SupersededBy    *string
+	FactGroupID     string
+	SearchTokens    string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
@@ -246,7 +257,10 @@ type MemoryFilter struct {
 	BotID          *string
 	Tier           *protocol.MemoryTier
 	Statuses       []protocol.MemoryStatus
+	MemoryKinds    []MemoryKind
+	ExcludeKinds   []MemoryKind
 	IncludeExpired bool
+	IncludeHistory bool
 	Now            time.Time
 }
 
@@ -272,26 +286,92 @@ type MemoryRevision struct {
 }
 
 func (r MemoryRevision) ToDTO() protocol.MemoryRevisionDTO {
-	var before, after any
-	if len(r.BeforeSnapshot) > 0 && string(r.BeforeSnapshot) != "null" {
-		_ = json.Unmarshal(r.BeforeSnapshot, &before)
-	}
-	if len(r.AfterSnapshot) > 0 && string(r.AfterSnapshot) != "null" {
-		_ = json.Unmarshal(r.AfterSnapshot, &after)
-	}
 	return protocol.MemoryRevisionDTO{
 		ID:                   r.ID,
 		MemoryID:             r.MemoryID,
 		UserID:               r.UserID,
 		BotID:                r.BotID,
 		Action:               r.Action,
-		BeforeSnapshot:       before,
-		AfterSnapshot:        after,
+		BeforeSnapshot:       sanitizeRevisionSnapshotForDTO(r.BeforeSnapshot),
+		AfterSnapshot:        sanitizeRevisionSnapshotForDTO(r.AfterSnapshot),
 		BlocklistIDs:         r.BlocklistIDs,
 		Actor:                r.Actor,
 		TriggerMessageID:     r.TriggerMessageID,
 		RevertedByRevisionID: r.RevertedByRevisionID,
 		CreatedAt:            r.CreatedAt,
+	}
+}
+
+// allowedRevisionSnapshotKeys is a strict normalized (lowercase, underscore-stripped) allowlist
+// of public fields permitted in MemoryRevisionDTO snapshots returned to ordinary users.
+// All 8 V2.8 internal fields (memory_kind, fact_group_id, superseded_by, valid_from, valid_until,
+// search_tokens, access_count, last_accessed_at) and raw embedding vectors are strictly stripped,
+// while the database memory_revisions snapshots remain lossless for RevertRevision.
+var allowedRevisionSnapshotKeys = map[string]struct{}{
+	"id":                 {},
+	"userid":             {},
+	"botid":              {},
+	"scope":              {},
+	"tier":               {},
+	"status":             {},
+	"content":            {},
+	"source":             {},
+	"sourcemessageid":    {},
+	"sourcequote":        {},
+	"ispinned":           {},
+	"expiresat":          {},
+	"version":            {},
+	"contenthash":        {},
+	"tokenestimate":      {},
+	"archivedreason":     {},
+	"mergedintoid":       {},
+	"sleeprunid":         {},
+	"createdat":          {},
+	"updatedat":          {},
+	"intenttext":         {},
+	"normalizedkeywords": {},
+	"isactive":           {},
+	"summary":            {},
+	"memories":           {},
+	"items":              {},
+	"deleted":            {},
+	"superseded":         {},
+}
+
+func normalizeSnapshotKey(k string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(k), "_", ""))
+}
+
+func sanitizeRevisionSnapshotForDTO(raw json.RawMessage) any {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return nil
+	}
+	return projectPublicSnapshotValue(decoded)
+}
+
+func projectPublicSnapshotValue(v any) any {
+	switch cur := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(cur))
+		for k, val := range cur {
+			if _, ok := allowedRevisionSnapshotKeys[normalizeSnapshotKey(k)]; !ok {
+				continue
+			}
+			out[k] = projectPublicSnapshotValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(cur))
+		for i, elem := range cur {
+			out[i] = projectPublicSnapshotValue(elem)
+		}
+		return out
+	default:
+		return cur
 	}
 }
 

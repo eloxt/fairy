@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -469,13 +470,20 @@ func TestRound1_P1_WorkerActionUpdateAndPersistedCursor(t *testing.T) {
 		t.Fatalf("ProcessOne 1: %v", err)
 	}
 
-	// Verify memory updated in-place and LastExtractedSeq persisted on bot
+	// Verify V2.8 D3 bi-temporal supersede of target_memory_id and LastExtractedSeq persisted on bot
 	updatedMem, err := memStore.GetMemoryByID(ctx, owner.ID, existing.Memory.ID)
 	if err != nil {
 		t.Fatalf("GetMemoryByID: %v", err)
 	}
-	if updatedMem.Content != "User switched from Vim to Neovim" || updatedMem.Version < 2 {
-		t.Fatalf("expected in-place update of target_memory_id, got %+v", updatedMem)
+	if updatedMem.Status != protocol.MemoryStatusSuperseded || updatedMem.ValidUntil == nil || updatedMem.SupersededBy == nil || *updatedMem.SupersededBy == "" {
+		t.Fatalf("expected V2.8 D3 bi-temporal supersede on target_memory_id, got %+v", updatedMem)
+	}
+	newMem, err := memStore.GetMemoryByID(ctx, owner.ID, *updatedMem.SupersededBy)
+	if err != nil {
+		t.Fatalf("GetMemoryByID superseded_by: %v", err)
+	}
+	if newMem.Status != protocol.MemoryStatusActive || newMem.ValidUntil != nil || newMem.Content != "User switched from Vim to Neovim" || newMem.FactGroupID != updatedMem.FactGroupID {
+		t.Fatalf("expected new active superseded version sharing fact_group_id, got %+v (old=%+v)", newMem, updatedMem)
 	}
 	updatedBot, _ := memStore.GetBotByID(ctx, owner.ID, bot.ID)
 	if updatedBot.LastExtractedSeq < 2 {
@@ -1082,8 +1090,9 @@ func TestRound1_PM1_RejectedUserRestoreProvisionsDefaultBot(t *testing.T) {
 }
 
 func TestRound1_PM3_SoftBufferSkipsWorkerLLMCall(t *testing.T) {
+	msgID := uuid.NewString()
 	fp := llm.NewFakeProvider(llm.FakeStreamStep{
-		Chunks: []string{`{"items":[]}`},
+		Chunks: []string{fmt.Sprintf(`[{"scope":"bot","action":"create","memory_kind":"semantic","content":"User likes hiking on weekends","source_message_id":%q,"source_quote":"I also like hiking on weekends."}]`, msgID)},
 	})
 	env, token, bot, _ := newPhase2TestEnv(t, fp, nil)
 	ctx := context.Background()
@@ -1112,7 +1121,7 @@ func TestRound1_PM3_SoftBufferSkipsWorkerLLMCall(t *testing.T) {
 		Content: "Bot slot full",
 	})
 	_, _ = env.store.CreateMessage(ctx, store.Message{
-		ID:      uuid.NewString(),
+		ID:      msgID,
 		BotID:   bot.ID,
 		UserID:  owner.ID,
 		Role:    protocol.MessageRoleUser,
@@ -1131,8 +1140,16 @@ func TestRound1_PM3_SoftBufferSkipsWorkerLLMCall(t *testing.T) {
 	if _, err := env.app.Worker.ProcessOne(ctx, now.Add(time.Second)); err != nil {
 		t.Fatalf("ProcessOne: %v", err)
 	}
-	if len(fp.CapturedRequests()) != 0 {
-		t.Fatalf("expected worker to skip LLM call completely when both scopes are AutoExtractPaused, got %d calls", len(fp.CapturedRequests()))
+	// V2.8 P2-4: regular hot-budget pause no longer short-circuits the entire extraction call
+	// (so decoupled procedural rules and temporary complete/cancel still run), while the
+	// transactional hot-budget guard strictly blocks adding the regular semantic memory.
+	bID := bot.ID
+	botMems, err := env.app.MemorySvc.ListMemories(ctx, owner.ID, protocol.MemoryScopeBot, &bID, nil)
+	if err != nil {
+		t.Fatalf("ListMemories bot: %v", err)
+	}
+	if len(botMems.Memories) != 1 || botMems.Memories[0].Content != "Bot slot full" {
+		t.Fatalf("expected transactional hot-budget guard to block extra regular memory when paused, got %+v", botMems.Memories)
 	}
 }
 

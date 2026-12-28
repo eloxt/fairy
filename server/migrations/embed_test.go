@@ -534,4 +534,71 @@ func TestEmbeddedMigration0015V27ContextKVCache(t *testing.T) {
 	}
 }
 
+func TestEmbeddedMigration0016V28MemoryV3(t *testing.T) {
+	raw, err := Files.ReadFile("0016_v28_memory_v3.sql")
+	if err != nil {
+		t.Fatalf("read 0016_v28_memory_v3.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	if strings.Contains(upper, "CREATE EXTENSION") {
+		t.Errorf("0016_v28_memory_v3.sql must not introduce any CREATE EXTENSION statements")
+	}
+	if strings.Contains(upper, "CONCURRENTLY") {
+		t.Errorf("0016_v28_memory_v3.sql must not use CONCURRENTLY inside migration transaction")
+	}
+	if strings.Contains(sql, "nspname = 'public'") || strings.Contains(sql, "table_schema = 'public'") {
+		t.Errorf("0016_v28_memory_v3.sql must use current_schema(), not hardcoded 'public'")
+	}
+
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS memory_kind",
+		"ADD COLUMN IF NOT EXISTS access_count",
+		"ADD COLUMN IF NOT EXISTS last_accessed_at",
+		"ADD COLUMN IF NOT EXISTS valid_from",
+		"ADD COLUMN IF NOT EXISTS valid_until",
+		"ADD COLUMN IF NOT EXISTS superseded_by",
+		"REFERENCES memories(id) ON DELETE SET NULL",
+		"ADD COLUMN IF NOT EXISTS fact_group_id",
+		"ADD COLUMN IF NOT EXISTS search_tsv",
+		"SET memory_kind = 'episodic'",
+		"SET valid_from = created_at",
+		"SET valid_until = COALESCE(expires_at, updated_at)",
+		"SET fact_group_id = id",
+		"n.nspname = current_schema()",
+		"chk_memories_memory_kind",
+		"CHECK (memory_kind IN ('profile', 'procedural', 'semantic', 'episodic'))",
+		"chk_memories_access_count_nonneg",
+		"CHECK (access_count >= 0)",
+		"memories_archived_reason_check",
+		"'completed', 'canceled', 'superseded'",
+		"idx_memories_fact_group",
+		"idx_memories_active_valid_kind",
+		"WHERE status = 'active' AND valid_until IS NULL",
+		"idx_memories_search_tsv",
+		"USING GIN (search_tsv)",
+		"WHERE search_tsv IS NOT NULL",
+		"idx_memories_backfill_null_tsv",
+		"ADD COLUMN IF NOT EXISTS procedural_snapshot",
+		"idx_topic_segments_search_tsv",
+		"idx_topic_segments_backfill_null_tsv",
+		"idx_messages_search_tsv",
+		"idx_messages_backfill_null_tsv",
+		"memory_revisions_action_check",
+		"'supersede', 'complete', 'cancel'",
+		"usage_ledger_call_type_check",
+		"'memory_rewrite'",
+		"bg_jobs_kind_check",
+		"'search_tokens_backfill'",
+		"'memory_v3_policy'",
+		"ON CONFLICT (key) DO NOTHING",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0016_v28_memory_v3.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+
 

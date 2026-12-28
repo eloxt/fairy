@@ -800,6 +800,10 @@ func reauthBadgeTextColor() s.Color {
 	return s.LightDark(s.Hex("#B45309"), s.Hex("#FBBF24"))
 }
 
+func memoryHealthOKDotColor() s.Color {
+	return s.LightDark(s.Hex("#169A56"), s.Hex("#2AC774"))
+}
+
 func mutedBadgeBgColor() s.Color {
 	return s.LightDark(s.RGBA(15, 23, 42, 0.065), s.RGBA(255, 255, 255, 0.085))
 }

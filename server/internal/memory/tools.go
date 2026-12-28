@@ -39,6 +39,11 @@ func FixedMemoryToolDefinitions() []llm.ToolDefinition {
 						"description": "Maximum number of results to return (default 6, max 15).",
 						"default":     6,
 					},
+					"include_history": map[string]any{
+						"type":        "boolean",
+						"description": "Set true to include historical superseded fact versions and evolution timelines (default false).",
+						"default":     false,
+					},
 				},
 				"required": []string{"query"},
 			},
@@ -57,6 +62,11 @@ func FixedMemoryToolDefinitions() []llm.ToolDefinition {
 					"content": map[string]any{
 						"type":        "string",
 						"description": "Concise factual memory statement (ideally <= 400 characters).",
+					},
+					"kind": map[string]any{
+						"type":        "string",
+						"enum":        []string{"profile", "procedural", "semantic", "episodic"},
+						"description": "Optional cognitive memory category: 'profile' (stable user identity), 'procedural' (persistent reply/workflow preferences), 'semantic' (facts/knowledge), or 'episodic' (temporary events).",
 					},
 					"expires_at": map[string]any{
 						"type":        "string",
@@ -164,14 +174,18 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 	switch call.Name {
 	case "memory_search":
 		var args struct {
-			Query string `json:"query"`
-			Scope string `json:"scope"`
-			Limit int    `json:"limit"`
+			Query          string `json:"query"`
+			Scope          string `json:"scope"`
+			Limit          int    `json:"limit"`
+			IncludeHistory bool   `json:"include_history"`
 		}
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
 			return agent.ToolExecutionResult{Content: "invalid arguments: " + err.Error(), IsError: true}, err
 		}
-		query := strings.TrimSpace(args.Query)
+		query := strings.TrimSpace(ExtractPureUserText(args.Query))
+		if query == "" {
+			query = strings.TrimSpace(args.Query)
+		}
 		if query == "" {
 			return agent.ToolExecutionResult{Content: "query is required", IsError: true}, fmt.Errorf("query is required")
 		}
@@ -182,7 +196,6 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 		if limit > 15 {
 			limit = 15
 		}
-		now := p.svc.now()
 		var botPtr *string
 		if execCtx.BotID != "" && args.Scope != string(protocol.MemoryScopeGlobal) {
 			b := execCtx.BotID
@@ -196,14 +209,16 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 		}
 
 		type hitItem struct {
-			Source  string  `json:"source"`
-			Scope   string  `json:"scope,omitempty"`
-			Content string  `json:"content"`
-			Score   float64 `json:"score,omitempty"`
+			Source         string                `json:"source"`
+			Scope          string                `json:"scope,omitempty"`
+			Content        string                `json:"content"`
+			EvolutionChain []EvolutionChainEntry `json:"evolution_chain,omitempty"`
 		}
 		var hits []hitItem
 		seen := make(map[string]struct{})
-		addHit := func(src, scope, content string, score float64) {
+		seenFactGroups := make(map[string]struct{})
+		touchedMemIDs := make([]string, 0, limit)
+		addHit := func(src, scope, content string, chain []EvolutionChainEntry) {
 			c := strings.TrimSpace(content)
 			if c == "" {
 				return
@@ -213,63 +228,66 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 				return
 			}
 			seen[key] = struct{}{}
-			hits = append(hits, hitItem{Source: src, Scope: scope, Content: c, Score: score})
+			hits = append(hits, hitItem{
+				Source:         src,
+				Scope:          scope,
+				Content:        c,
+				EvolutionChain: chain,
+			})
 		}
 
-		// 1. Search active hot memories matching query tokens.
-		qLower := strings.ToLower(query)
-		qTerms := strings.Fields(qLower)
-		hotTier := protocol.MemoryTierHot
-		if args.Scope != string(protocol.MemoryScopeBot) {
-			if gHot, err := p.svc.store.ListMemories(ctx, store.MemoryFilter{
-				UserID:   execCtx.UserID,
-				Scope:    protocol.MemoryScopeGlobal,
-				Tier:     &hotTier,
-				Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
-				Now:      now,
-			}); err == nil {
-				for _, m := range gHot {
-					if matchesMemoryQuery(m.Content, qLower, qTerms) {
-						addHit("hot_memory", "global", m.Content, 1.0)
+		searchScope := protocol.MemoryScopeAll
+		switch strings.ToLower(strings.TrimSpace(args.Scope)) {
+		case string(protocol.MemoryScopeGlobal):
+			searchScope = protocol.MemoryScopeGlobal
+		case string(protocol.MemoryScopeBot):
+			searchScope = protocol.MemoryScopeBot
+		}
+
+		// 1. V2.8 multi-dimensional cognitive hybrid search across hot + cold memories
+		//    (Mode A: valid_until IS NULL; Mode B when include_history=true: active + superseded + evolution_chain).
+		if v28Res, err := p.svc.SearchMemoriesV28(ctx, SearchV28Input{
+			UserID:         execCtx.UserID,
+			BotID:          botPtr,
+			Scope:          searchScope,
+			Tiers:          []protocol.MemoryTier{protocol.MemoryTierHot, protocol.MemoryTierCold},
+			Query:          query,
+			QueryVec:       queryVec,
+			IncludeHistory: args.IncludeHistory,
+			TopK:           limit,
+			TouchAccess:    false, // touch strictly the final capped memory IDs below
+		}); err == nil {
+			for _, h := range v28Res.Hits {
+				src := "cold_memory"
+				if h.Memory.Tier == protocol.MemoryTierHot {
+					src = "hot_memory"
+				}
+				var chainDTO []EvolutionChainEntry
+				if args.IncludeHistory {
+					gid := strings.TrimSpace(h.Memory.FactGroupID)
+					if gid == "" {
+						gid = h.Memory.ID
+					}
+					if _, dupG := seenFactGroups[gid]; dupG {
+						continue
+					}
+					seenFactGroups[gid] = struct{}{}
+					if rawChain := v28Res.EvolutionChains[gid]; len(rawChain) >= 2 || h.Memory.Status == protocol.MemoryStatusSuperseded {
+						chainDTO = BuildEvolutionChainDTO(rawChain)
 					}
 				}
-			}
-		}
-		if botPtr != nil && args.Scope != string(protocol.MemoryScopeGlobal) {
-			if bHot, err := p.svc.store.ListMemories(ctx, store.MemoryFilter{
-				UserID:   execCtx.UserID,
-				Scope:    protocol.MemoryScopeBot,
-				BotID:    botPtr,
-				Tier:     &hotTier,
-				Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
-				Now:      now,
-			}); err == nil {
-				for _, m := range bHot {
-					if matchesMemoryQuery(m.Content, qLower, qTerms) {
-						addHit("hot_memory", "bot", m.Content, 1.0)
-					}
+				addHit(src, string(h.Memory.Scope()), h.Memory.Content, chainDTO)
+				if len(hits) <= limit {
+					touchedMemIDs = append(touchedMemIDs, h.Memory.ID)
 				}
 			}
 		}
 
-		// 2. Hybrid search across archived cold memories.
-		if coldHits, err := p.svc.store.SearchColdMemoriesHybrid(ctx, execCtx.UserID, botPtr, query, queryVec, now, limit); err == nil {
-			for _, h := range coldHits {
-				if args.Scope == string(protocol.MemoryScopeGlobal) && h.Memory.Scope() != protocol.MemoryScopeGlobal {
-					continue
-				}
-				if args.Scope == string(protocol.MemoryScopeBot) && h.Memory.Scope() != protocol.MemoryScopeBot {
-					continue
-				}
-				addHit("cold_memory", string(h.Memory.Scope()), h.Memory.Content, h.Score)
-			}
-		}
-
-		// 3. Hybrid search across closed topic segments (current bot).
+		// 2. Hybrid search across closed topic segments (current bot).
 		if botPtr != nil && args.Scope != string(protocol.MemoryScopeGlobal) {
 			if segHits, err := p.svc.store.SearchTopicSegmentsHybrid(ctx, execCtx.UserID, *botPtr, query, queryVec, limit); err == nil {
 				for _, h := range segHits {
-					addHit("topic_segment", "bot", h.Segment.Summary, h.Score)
+					addHit("topic_segment", "bot", h.Segment.Summary, nil)
 				}
 			}
 		}
@@ -277,10 +295,15 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 		if len(hits) > limit {
 			hits = hits[:limit]
 		}
+		if len(touchedMemIDs) > 0 {
+			p.svc.TouchMemoryAccessAsync(ctx, execCtx.UserID, touchedMemIDs)
+		}
+
 		payload, _ := json.Marshal(map[string]any{
-			"query":   query,
-			"count":   len(hits),
-			"results": hits,
+			"query":           query,
+			"include_history": args.IncludeHistory,
+			"count":           len(hits),
+			"results":         hits,
 		})
 		return agent.ToolExecutionResult{
 			Content:      string(payload),
@@ -292,10 +315,12 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 
 	case "memory_upsert":
 		var args struct {
-			Scope     protocol.MemoryScope `json:"scope"`
-			Content   string               `json:"content"`
-			ExpiresAt string               `json:"expires_at"`
-			Pin       bool                 `json:"pin"`
+			Scope          protocol.MemoryScope `json:"scope"`
+			Content        string               `json:"content"`
+			Kind           string               `json:"kind"`
+			ExpiresAt      string               `json:"expires_at"`
+			Pin            bool                 `json:"pin"`
+			TargetMemoryID string               `json:"target_memory_id"`
 		}
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
 			return agent.ToolExecutionResult{Content: "invalid arguments: " + err.Error(), IsError: true}, err
@@ -317,17 +342,27 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 			id := execCtx.UserMessageID
 			triggerID = &id
 		}
+		var targetID *string
+		if tid := strings.TrimSpace(args.TargetMemoryID); tid != "" {
+			targetID = &tid
+		}
+		memKind := store.MemoryKind(strings.ToLower(strings.TrimSpace(args.Kind)))
+		if !memKind.IsValid() {
+			memKind = ""
+		}
 		out, err := p.svc.UpsertMemory(ctx, UpsertInput{
 			UserID:           execCtx.UserID,
 			Scope:            args.Scope,
 			BotID:            botID,
 			Content:          args.Content,
+			MemoryKind:       memKind,
 			Source:           protocol.MemorySourceExplicit,
 			Actor:            protocol.MemoryActorAssistantTool,
 			SourceMessageID:  triggerID,
 			TriggerMessageID: triggerID,
 			IsPinned:         args.Pin,
 			ExpiresAt:        expiresAt,
+			TargetMemoryID:   targetID,
 		})
 		if err != nil {
 			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err

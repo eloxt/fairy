@@ -569,4 +569,16 @@ type Store interface {
 	SaveMessageToolSteps(ctx context.Context, userID, botID, assistantMessageID string, steps []MessageToolStep) error
 	ListMessageToolStepsByAssistantIDs(ctx context.Context, userID, botID string, assistantMessageIDs []string) (map[string][]MessageToolStep, error)
 	PruneOldCompactedToolSteps(ctx context.Context, olderThan time.Time, limit int) (int64, error)
+
+	// V2.8: Memory v3 hybrid cognitive search, bi-temporal version chains, ACT-R access reinforcement,
+	// Epoch-pinned procedural snapshots, D3-safe version deletion, and idempotent search_tsv backfill.
+	SearchMemoriesHybridV28(ctx context.Context, opts MemorySearchOptions) ([]ScoredMemory, error)
+	ListMemoryVersionChainsByFactGroups(ctx context.Context, userID string, factGroupIDs []string, maxPerGroup int) (map[string][]Memory, error)
+	TouchMemoryAccess(ctx context.Context, userID string, memoryIDs []string, accessedAt time.Time) error
+	UpdateTopicSegmentProceduralSnapshot(ctx context.Context, userID, segmentID, snapshot string) error
+	SupersedeMemoryTx(ctx context.Context, in SupersedeMemoryInput) (SupersedeMemoryResult, error)
+	SoftDeleteMemoryVersion(ctx context.Context, userID, memoryID string, now time.Time) (Memory, error)
+	BackfillMemorySearchTokensBatch(ctx context.Context, limit int, tokenize func(string) string) (int, error)
+	BackfillTopicSegmentSearchTokensBatch(ctx context.Context, limit int, tokenize func(string) string) (int, error)
+	BackfillMessageSearchTokensBatch(ctx context.Context, limit int, tokenize func(string) string) (int, error)
 }

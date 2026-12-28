@@ -14,6 +14,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/attachment"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/memory"
+	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -90,22 +91,25 @@ type AssembleOutput struct {
 	NextCompactedThroughSeq   int64
 }
 
-// Assembler builds the V2.7 Prompt-Cache-friendly, append-only context window for each turn.
+// Assembler builds the V2.7/V2.8 Prompt-Cache-friendly, append-only context window for each turn.
 type Assembler struct {
 	store      store.Store
 	memSvc     *memory.Service
 	router     *llm.Router
 	usageSvc   *usage.Service
+	stateCache realtime.StateCache
+	rewriter   *memory.QueryRewriter
 	attStorage attachment.AttachmentStorage
 	nowFn      func() time.Time
 }
 
 func NewAssembler(st store.Store, memSvc *memory.Service, router *llm.Router) *Assembler {
 	return &Assembler{
-		store:  st,
-		memSvc: memSvc,
-		router: router,
-		nowFn:  time.Now,
+		store:    st,
+		memSvc:   memSvc,
+		router:   router,
+		rewriter: memory.NewQueryRewriter(st, router, nil, nil),
+		nowFn:    time.Now,
 	}
 }
 
@@ -115,10 +119,34 @@ func (a *Assembler) SetAttachmentStorage(st attachment.AttachmentStorage) {
 
 func (a *Assembler) SetUsageService(svc *usage.Service) {
 	a.usageSvc = svc
+	if a.rewriter != nil {
+		a.rewriter.SetUsageService(svc)
+	}
+}
+
+// SetStateCache wires the shared Redis/in-memory StateCache for the query rewriter circuit breaker.
+func (a *Assembler) SetStateCache(cache realtime.StateCache) {
+	a.stateCache = cache
+	if a.rewriter != nil {
+		a.rewriter.SetStateCache(cache)
+	}
+}
+
+// SetQueryRewriter allows replacing the QueryRewriter (primarily for testing or custom wiring).
+func (a *Assembler) SetQueryRewriter(rw *memory.QueryRewriter) {
+	a.rewriter = rw
+}
+
+// QueryRewriter returns the active QueryRewriter instance.
+func (a *Assembler) QueryRewriter() *memory.QueryRewriter {
+	return a.rewriter
 }
 
 func (a *Assembler) SetNowFunc(fn func() time.Time) {
 	a.nowFn = fn
+	if a.rewriter != nil {
+		a.rewriter.SetNowFunc(fn)
+	}
 }
 
 func (a *Assembler) now(override time.Time) time.Time {
@@ -178,32 +206,63 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	now := a.now(in.Now)
 	activeTZ := a.resolveUserTimezone(ctx, in.UserID, in.Timezone, in.UserMessage.SentTimezone)
 
-	// --- 1. Strictly Static System Prefix (SystemDynamic = "") ---
-	sysPrefix := BuildSystemPrefix(in.Bot, now, activeTZ)
-
+	// --- 1. Load Regular Hot Memories (excluding procedural) & Procedural Short-Slot Memories ---
 	hotTier := protocol.MemoryTierHot
 	globalHot, err := a.store.ListMemories(ctx, store.MemoryFilter{
-		UserID:   in.UserID,
-		Scope:    protocol.MemoryScopeGlobal,
-		Tier:     &hotTier,
-		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
-		Now:      now,
+		UserID:       in.UserID,
+		Scope:        protocol.MemoryScopeGlobal,
+		Tier:         &hotTier,
+		Statuses:     []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		ExcludeKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:          now,
 	})
 	if err != nil {
 		return AssembleOutput{}, fmt.Errorf("load global hot memories: %w", err)
 	}
 	botIDCopy := in.Bot.ID
 	botHot, err := a.store.ListMemories(ctx, store.MemoryFilter{
-		UserID:   in.UserID,
-		Scope:    protocol.MemoryScopeBot,
-		BotID:    &botIDCopy,
-		Tier:     &hotTier,
-		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
-		Now:      now,
+		UserID:       in.UserID,
+		Scope:        protocol.MemoryScopeBot,
+		BotID:        &botIDCopy,
+		Tier:         &hotTier,
+		Statuses:     []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		ExcludeKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:          now,
 	})
 	if err != nil {
 		return AssembleOutput{}, fmt.Errorf("load bot hot memories: %w", err)
 	}
+
+	globalProc, err := a.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:      in.UserID,
+		Scope:       protocol.MemoryScopeGlobal,
+		Tier:        &hotTier,
+		Statuses:    []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		MemoryKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:         now,
+	})
+	if err != nil {
+		return AssembleOutput{}, fmt.Errorf("load global procedural memories: %w", err)
+	}
+	botProc, err := a.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:      in.UserID,
+		Scope:       protocol.MemoryScopeBot,
+		BotID:       &botIDCopy,
+		Tier:        &hotTier,
+		Statuses:    []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		MemoryKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:         now,
+	})
+	if err != nil {
+		return AssembleOutput{}, fmt.Errorf("load bot procedural memories: %w", err)
+	}
+
+	procMaxCount, procMaxTokens := memory.DefaultProceduralMaxCount, memory.DefaultProceduralMaxTokens
+	if a.memSvc != nil {
+		pCfg := a.memSvc.ProceduralBudget(ctx)
+		procMaxCount, procMaxTokens = pCfg.MaxCount, pCfg.MaxTokens
+	}
+	currentProcSnapshot := memory.FormatProceduralSnapshot(globalProc, botProc, procMaxCount, procMaxTokens)
 
 	// --- 2. Resolve Open Topic Segment & Load Full Active History (> compacted_through_seq) ---
 	openSeg, activeHistory, attByMsgID, toolStepsByMsgID, err := a.resolveOpenSegmentAndHistory(ctx, in)
@@ -220,6 +279,19 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 	turnCtxByMsgID, _ := a.store.ListMessageTurnContextsByIDs(ctx, in.UserID, append(histUserIDs, in.UserMessage.ID))
 	currAtts := attByMsgID[in.UserMessage.ID]
+	existingTC, hasExistingTC := turnCtxByMsgID[in.UserMessage.ID]
+
+	// D1 Epoch-Pinned Procedural Snapshot (INV-2 KV Cache Synergy):
+	//   - First turn of Epoch (len(activeHistory) == 0 && !hasExistingTC): anchor currentProcSnapshot into SystemPrefix.
+	//   - Mid-Epoch add/modify: keep openSeg.ProceduralSnapshot byte-identical (0 KV cache bust) and emit <procedural_update>.
+	//   - Mid-Epoch delete/forget of an anchored rule: trigger controlled re-anchor ("procedural_deleted") so forgotten text exits SystemPrefix immediately.
+	isNewEpochTurn := len(activeHistory) == 0 && !hasExistingTC
+	proceduralDeleted := memory.HasDeletedAnchoredProcedural(openSeg.ProceduralSnapshot, globalProc, botProc)
+	anchoredProcSnapshot := openSeg.ProceduralSnapshot
+	if isNewEpochTurn || proceduralDeleted {
+		anchoredProcSnapshot = currentProcSnapshot
+	}
+	sysPrefix := BuildSystemPrefixWithProcedural(in.Bot, now, activeTZ, anchoredProcSnapshot)
 
 	// Render every historical message deterministically (immutable replay, zero retro-mutation).
 	renderedByMsgID := make(map[string][]llm.ChatMessage, len(activeHistory))
@@ -448,6 +520,31 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		}
 	}
 
+	// D1 Controlled Re-Anchor for Procedural Short Slot:
+	// Refresh and persist topic_segments.procedural_snapshot ONLY on new Epoch init,
+	// Checkpoint Compaction, local midnight rollover, or explicit deletion/forgetting of an anchored rule.
+	shouldReanchorProc := isNewEpochTurn || compactionTriggered || reanchorReason == "local_midnight_rollover" || proceduralDeleted
+	if proceduralDeleted && reanchorReason == "" {
+		reanchorReason = "procedural_deleted"
+	}
+	if shouldReanchorProc {
+		anchoredProcSnapshot = currentProcSnapshot
+		if openSeg != nil && openSeg.ProceduralSnapshot != anchoredProcSnapshot {
+			if err := a.store.UpdateTopicSegmentProceduralSnapshot(ctx, in.UserID, openSeg.ID, anchoredProcSnapshot); err != nil {
+				slog.Warn("persist_procedural_snapshot_failed",
+					"user_id", in.UserID,
+					"bot_id", in.Bot.ID,
+					"segment_id", openSeg.ID,
+					"err", err,
+				)
+			} else {
+				openSeg.ProceduralSnapshot = anchoredProcSnapshot
+			}
+		}
+		sysPrefix = BuildSystemPrefixWithProcedural(in.Bot, now, activeTZ, anchoredProcSnapshot)
+		sysTokens = store.EstimateTokens(sysPrefix)
+	}
+
 	// --- 4. Determine 32K Long-Thread Tool Freeze ---
 	freezeToolExpansion := !compactionTriggered &&
 		!openSeg.LastPromptWasCompacted &&
@@ -484,7 +581,6 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		currText = hiddenEphemeralScreenPrompt
 	}
 
-	existingTC, hasExistingTC := turnCtxByMsgID[in.UserMessage.ID]
 	currImgParts, currImgMetas, currFallbackPH := a.loadUserMessageImages(ctx, currAtts, in.Model.SupportsVision, hasExistingTC)
 
 	// Load bot approvals once to determine HasPendingApprovals + terminal <approval_updates>.
@@ -534,8 +630,21 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			}
 		}
 	} else {
-		// 5A. Memory Block: full <hot_memories> on first/post-compaction turn, or <memory_update> delta only.
-		memBlock, _ := ComputeHotMemoryBlockForTurn(earlierMemoryBlocks, globalHot, botHot)
+		// 5A. Memory Block: full <hot_memories> on first/post-compaction turn, or <memory_update> delta only
+		// (regular hot memories only; procedural rules live in Epoch-pinned SystemPrefix + mid-Epoch <procedural_update>).
+		hotMemBlock, _ := ComputeHotMemoryBlockForTurn(earlierMemoryBlocks, globalHot, botHot)
+		procUpdBlock := ""
+		if !shouldReanchorProc {
+			procUpdBlock = ComputeProceduralUpdateBlockForTurn(anchoredProcSnapshot, earlierMemoryBlocks, globalProc, botProc, procMaxCount, procMaxTokens)
+		}
+		var memParts []string
+		if hotMemBlock != "" {
+			memParts = append(memParts, hotMemBlock)
+		}
+		if procUpdBlock != "" {
+			memParts = append(memParts, procUpdBlock)
+		}
+		memBlock := strings.Join(memParts, "\n\n")
 
 		// 5B. Attachment Block: frozen document excerpts computed strictly from U_N.Content.
 		docBlock, scannedImgs, scannedMetas := a.buildDocumentAttachmentBlock(ctx, currAtts, in.UserMessage.Content, in.Model.SupportsVision)
@@ -621,48 +730,210 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			}
 		}
 
-		// Compute query embedding once for hybrid cold-memory / closed-segment recall.
+		// V2.8 Pure User Text Extraction + On-Demand Same-Language Query Rewriting + History Intent Routing.
+		pureUserText := memory.ExtractPureUserText(in.UserMessage.Content)
+		historyIntent := memory.DetectHistoryRecallIntent(pureUserText)
+
+		// Collect up to 2 recent pure turns from raw activeHistory (NEVER renderedByMsgID, preventing PM-720/PM-723).
+		var recentPureTurns []memory.RewriteTurn
+		for i := len(activeHistory) - 1; i >= 0 && len(recentPureTurns) < 2; i-- {
+			m := activeHistory[i]
+			if m.Role != protocol.MessageRoleUser && m.Role != protocol.MessageRoleAssistant {
+				continue
+			}
+			ct := memory.ExtractPureUserText(m.Content)
+			if ct == "" {
+				continue
+			}
+			recentPureTurns = append(recentPureTurns, memory.RewriteTurn{
+				Role:    string(m.Role),
+				Content: ct,
+			})
+		}
+		for i, j := 0, len(recentPureTurns)-1; i < j; i, j = i+1, j-1 {
+			recentPureTurns[i], recentPureTurns[j] = recentPureTurns[j], recentPureTurns[i]
+		}
+
+		rewriteRes := memory.RewriteResult{
+			PureUserText: pureUserText,
+			PrimaryQuery: pureUserText,
+		}
+		if pureUserText != "" {
+			rewriteRes.Subqueries = []string{pureUserText}
+		}
+		if a.rewriter != nil && pureUserText != "" {
+			botIDPtr := in.Bot.ID
+			mainModelCopy := in.Model
+			rewriteRes = a.rewriter.Rewrite(ctx, memory.RewriteInput{
+				UserID:            in.UserID,
+				BotID:             &botIDPtr,
+				RawUserText:       in.UserMessage.Content,
+				RecentTurns:       recentPureTurns,
+				TimeClues:         in.UserMessage.TimeClues,
+				FallbackMainModel: &mainModelCopy,
+			})
+		}
+		searchQueries := rewriteRes.BuildSearchQueries()
+		primarySearchQuery := rewriteRes.PrimaryQuery
+		if strings.TrimSpace(primarySearchQuery) == "" {
+			primarySearchQuery = strings.TrimSpace(pureUserText)
+		}
+
+		// Compute query embedding once on the primary cleaned/rewritten query.
 		var queryVec []float32
-		if a.router != nil && strings.TrimSpace(in.UserMessage.Content) != "" {
+		if a.router != nil && primarySearchQuery != "" {
 			botID := in.Bot.ID
-			if vecs, eErr := a.router.EmbedAndBill(ctx, in.UserID, &botID, nil, []string{in.UserMessage.Content}); eErr == nil && len(vecs) > 0 {
+			if vecs, eErr := a.router.EmbedAndBill(ctx, in.UserID, &botID, nil, []string{primarySearchQuery}); eErr == nil && len(vecs) > 0 {
 				queryVec = vecs[0]
 			}
 		}
 
 		usedRecallTokens := 0
-		if strings.TrimSpace(in.UserMessage.Content) != "" {
+		if primarySearchQuery != "" || len(queryVec) > 0 {
 			botID := in.Bot.ID
-			if coldHits, cErr := a.store.SearchColdMemoriesHybrid(ctx, in.UserID, &botID, in.UserMessage.Content, queryVec, now, 8); cErr == nil {
-				for _, hit := range coldHits {
-					scopeLabel := "bot"
-					if hit.Memory.Scope() == protocol.MemoryScopeGlobal {
-						scopeLabel = "global"
+			searchTiers := []protocol.MemoryTier{protocol.MemoryTierCold}
+			if historyIntent {
+				searchTiers = []protocol.MemoryTier{protocol.MemoryTierHot, protocol.MemoryTierCold}
+			}
+
+			// Execute V2.8 multi-dimensional cognitive hybrid search across primary + rewritten subqueries.
+			if len(searchQueries) == 0 {
+				searchQueries = []string{""}
+			}
+			mergedHits := make(map[string]store.ScoredMemory)
+			for idx, q := range searchQueries {
+				var qVec []float32
+				if idx == 0 {
+					qVec = queryVec
+				}
+				hits, cErr := a.store.SearchMemoriesHybridV28(ctx, store.MemorySearchOptions{
+					UserID:         in.UserID,
+					BotID:          &botID,
+					Scope:          protocol.MemoryScopeAll,
+					Tiers:          searchTiers,
+					Query:          q,
+					QueryVec:       qVec,
+					IncludeHistory: historyIntent,
+					Now:            now,
+					TopK:           8,
+				})
+				if cErr != nil {
+					continue
+				}
+				for _, h := range hits {
+					if existing, ok := mergedHits[h.Memory.ID]; !ok || h.Score > existing.Score {
+						mergedHits[h.Memory.ID] = h
 					}
-					entryText := fmt.Sprintf("[Archived %s Memory] %s", scopeLabel, strings.TrimSpace(hit.Memory.Content))
-					toks := store.EstimateTokens(entryText)
-					if usedRecallTokens+toks > RecallBudgetTokens {
+				}
+			}
+			coldHits := make([]store.ScoredMemory, 0, len(mergedHits))
+			for _, h := range mergedHits {
+				coldHits = append(coldHits, h)
+			}
+			store.SortScoredMemories(coldHits)
+			if len(coldHits) > 8 {
+				coldHits = coldHits[:8]
+			}
+
+			var chainsByGroup map[string][]store.Memory
+			if historyIntent && len(coldHits) > 0 {
+				groupIDs := make([]string, 0, len(coldHits))
+				seenG := make(map[string]struct{}, len(coldHits))
+				for _, h := range coldHits {
+					gid := strings.TrimSpace(h.Memory.FactGroupID)
+					if gid == "" {
+						gid = h.Memory.ID
+					}
+					if _, dup := seenG[gid]; dup {
 						continue
 					}
-					usedRecallTokens += toks
-					created := hit.Memory.CreatedAt
-					recallBlocks = append(recallBlocks, recallBlockEntry{
-						text:   entryText,
-						tokens: toks,
-						kind:   protocol.RecallSourceColdMemory,
-						item: protocol.RecallItemDTO{
-							SourceType: protocol.RecallSourceColdMemory,
-							SourceID:   hit.Memory.ID,
-							Scope:      hit.Memory.Scope(),
-							Snippet:    truncateRunes(hit.Memory.Content, 180),
-							Score:      hit.Score,
-							CreatedAt:  &created,
-						},
-					})
+					seenG[gid] = struct{}{}
+					groupIDs = append(groupIDs, gid)
+				}
+				if cm, err := a.store.ListMemoryVersionChainsByFactGroups(ctx, in.UserID, groupIDs, 5); err == nil {
+					chainsByGroup = cm
 				}
 			}
 
-			if segHits, sErr := a.store.SearchTopicSegmentsHybrid(ctx, in.UserID, in.Bot.ID, in.UserMessage.Content, queryVec, 5); sErr == nil {
+			emittedFactGroups := make(map[string]struct{})
+			for _, hit := range coldHits {
+				gid := strings.TrimSpace(hit.Memory.FactGroupID)
+				if gid == "" {
+					gid = hit.Memory.ID
+				}
+
+				if historyIntent {
+					if _, seen := emittedFactGroups[gid]; seen {
+						continue
+					}
+					chain := chainsByGroup[gid]
+					if len(chain) >= 2 || hit.Memory.Status == protocol.MemoryStatusSuperseded {
+						emittedFactGroups[gid] = struct{}{}
+						entryText := memory.FormatEvolutionChainBlock(hit.Memory.Scope(), chain)
+						if entryText == "" {
+							continue
+						}
+						toks := store.EstimateTokens(entryText)
+						if usedRecallTokens+toks > RecallBudgetTokens {
+							continue
+						}
+						usedRecallTokens += toks
+						created := hit.Memory.CreatedAt
+						touchIDs := make([]string, 0, len(chain))
+						for _, cm := range chain {
+							touchIDs = append(touchIDs, cm.ID)
+						}
+						recallBlocks = append(recallBlocks, recallBlockEntry{
+							text:      entryText,
+							tokens:    toks,
+							kind:      protocol.RecallSourceColdMemory,
+							memoryIDs: touchIDs,
+							item: protocol.RecallItemDTO{
+								SourceType: protocol.RecallSourceColdMemory,
+								SourceID:   hit.Memory.ID,
+								Scope:      hit.Memory.Scope(),
+								Snippet:    truncateRunes(hit.Memory.Content, 180),
+								Score:      hit.Score,
+								CreatedAt:  &created,
+							},
+						})
+						continue
+					}
+					// Single-version active hot memory is already injected in <hot_memories> / SystemPrefix; skip duplicate.
+					if hit.Memory.Tier == protocol.MemoryTierHot && hit.Memory.Status == protocol.MemoryStatusActive {
+						continue
+					}
+					emittedFactGroups[gid] = struct{}{}
+				}
+
+				scopeLabel := "bot"
+				if hit.Memory.Scope() == protocol.MemoryScopeGlobal {
+					scopeLabel = "global"
+				}
+				entryText := fmt.Sprintf("[Archived %s Memory] %s", scopeLabel, strings.TrimSpace(hit.Memory.Content))
+				toks := store.EstimateTokens(entryText)
+				if usedRecallTokens+toks > RecallBudgetTokens {
+					continue
+				}
+				usedRecallTokens += toks
+				created := hit.Memory.CreatedAt
+				recallBlocks = append(recallBlocks, recallBlockEntry{
+					text:      entryText,
+					tokens:    toks,
+					kind:      protocol.RecallSourceColdMemory,
+					memoryIDs: []string{hit.Memory.ID},
+					item: protocol.RecallItemDTO{
+						SourceType: protocol.RecallSourceColdMemory,
+						SourceID:   hit.Memory.ID,
+						Scope:      hit.Memory.Scope(),
+						Snippet:    truncateRunes(hit.Memory.Content, 180),
+						Score:      hit.Score,
+						CreatedAt:  &created,
+					},
+				})
+			}
+
+			if segHits, sErr := a.store.SearchTopicSegmentsHybrid(ctx, in.UserID, in.Bot.ID, primarySearchQuery, queryVec, 5); sErr == nil {
 				for _, hit := range segHits {
 					if _, seen := seenSegmentIDs[hit.Segment.ID]; seen {
 						continue
@@ -694,7 +965,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 				}
 			}
 
-			if msgHits, mErr := a.store.SearchMessages(ctx, in.UserID, &botID, in.UserMessage.Content, 8); mErr == nil {
+			if msgHits, mErr := a.store.SearchMessages(ctx, in.UserID, &botID, primarySearchQuery, 8); mErr == nil {
 				for _, hit := range msgHits {
 					if _, skip := activeIDSet[hit.Message.ID]; skip {
 						continue
@@ -743,7 +1014,11 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			recallTokens -= last.tokens
 		}
 
-		var retrievedParts []string
+		var (
+			retrievedParts  []string
+			touchedMemIDs   []string
+			touchedSeen     = make(map[string]struct{})
+		)
 		if quoteBlock != "" {
 			retrievedParts = append(retrievedParts, quoteBlock)
 		}
@@ -756,6 +1031,19 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 				recallMeta.HistorySegmentCount++
 			}
 			recallMeta.Items = append(recallMeta.Items, rb.item)
+			for _, mid := range rb.memoryIDs {
+				if mid == "" {
+					continue
+				}
+				if _, dup := touchedSeen[mid]; dup {
+					continue
+				}
+				touchedSeen[mid] = struct{}{}
+				touchedMemIDs = append(touchedMemIDs, mid)
+			}
+		}
+		if len(touchedMemIDs) > 0 {
+			a.touchMemoryAccessAsync(ctx, in.UserID, touchedMemIDs, now)
 		}
 		if len(retrievedParts) > 0 {
 			dynamicSections = append(dynamicSections, fmt.Sprintf(
@@ -980,28 +1268,53 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 
 	hotTier := protocol.MemoryTierHot
 	globalHot, err := a.store.ListMemories(ctx, store.MemoryFilter{
-		UserID:   in.UserID,
-		Scope:    protocol.MemoryScopeGlobal,
-		Tier:     &hotTier,
-		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
-		Now:      now,
+		UserID:       in.UserID,
+		Scope:        protocol.MemoryScopeGlobal,
+		Tier:         &hotTier,
+		Statuses:     []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		ExcludeKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:          now,
 	})
 	if err != nil {
 		return AssembleOutput{}, fmt.Errorf("load global hot memories: %w", err)
 	}
 	botIDCopy := in.Bot.ID
 	botHot, err := a.store.ListMemories(ctx, store.MemoryFilter{
-		UserID:   in.UserID,
-		Scope:    protocol.MemoryScopeBot,
-		BotID:    &botIDCopy,
-		Tier:     &hotTier,
-		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
-		Now:      now,
+		UserID:       in.UserID,
+		Scope:        protocol.MemoryScopeBot,
+		BotID:        &botIDCopy,
+		Tier:         &hotTier,
+		Statuses:     []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		ExcludeKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:          now,
 	})
 	if err != nil {
 		return AssembleOutput{}, fmt.Errorf("load bot hot memories: %w", err)
 	}
-	sysPrefix := BuildSystemPrefix(in.Bot, now, activeTZ)
+	globalProc, _ := a.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:      in.UserID,
+		Scope:       protocol.MemoryScopeGlobal,
+		Tier:        &hotTier,
+		Statuses:    []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		MemoryKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:         now,
+	})
+	botProc, _ := a.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:      in.UserID,
+		Scope:       protocol.MemoryScopeBot,
+		BotID:       &botIDCopy,
+		Tier:        &hotTier,
+		Statuses:    []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		MemoryKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:         now,
+	})
+	procMaxCount, procMaxTokens := memory.DefaultProceduralMaxCount, memory.DefaultProceduralMaxTokens
+	if a.memSvc != nil {
+		pCfg := a.memSvc.ProceduralBudget(ctx)
+		procMaxCount, procMaxTokens = pCfg.MaxCount, pCfg.MaxTokens
+	}
+	procSnapshot := memory.FormatProceduralSnapshot(globalProc, botProc, procMaxCount, procMaxTokens)
+	sysPrefix := BuildSystemPrefixWithProcedural(in.Bot, now, activeTZ, procSnapshot)
 
 	var (
 		segID          string
@@ -1104,23 +1417,50 @@ func (a *Assembler) resolveUserTimezone(ctx stdctx.Context, userID string, candi
 }
 
 type recallBlockEntry struct {
-	text   string
-	tokens int
-	kind   protocol.RecallSourceType
-	item   protocol.RecallItemDTO
+	text      string
+	tokens    int
+	kind      protocol.RecallSourceType
+	memoryIDs []string
+	item      protocol.RecallItemDTO
 }
 
-// ComputeHardContextBudget enforces min(model.context_window * 0.75, 24000).
+func (a *Assembler) touchMemoryAccessAsync(ctx stdctx.Context, userID string, memoryIDs []string, accessedAt time.Time) {
+	if len(memoryIDs) == 0 || strings.TrimSpace(userID) == "" {
+		return
+	}
+	if a.memSvc != nil {
+		a.memSvc.TouchMemoryAccessAsync(ctx, userID, memoryIDs)
+		return
+	}
+	if a.store == nil {
+		return
+	}
+	ids := append([]string(nil), memoryIDs...)
+	bgCtx := stdctx.WithoutCancel(ctx)
+	go func() {
+		tctx, cancel := stdctx.WithTimeout(bgCtx, 2*time.Second)
+		defer cancel()
+		_ = a.store.TouchMemoryAccess(tctx, userID, ids, accessedAt)
+	}()
+}
+
 // ComputeHardContextBudget computes the V2.7 effective context window (default 128K ceiling).
 func ComputeHardContextBudget(contextWindow int) int {
 	return ComputeCompactionBudgets(contextWindow, 0, DefaultCompactionCeiling).EffectiveWindow
 }
 
-// BuildSystemPrefix builds the strictly static, cacheable V2.7 Segment 1 system prefix.
-// Contains ONLY platform base instructions, assistant name, and local calendar date
-// (YYYY-MM-DD (Weekday, IANA_TZ)). Hot memories, capability overview, HH:MM:SS, and
-// deprecated bot.SystemPrompt/bot.Bio are NEVER placed in SystemPrefix.
+// BuildSystemPrefix builds the strictly static, cacheable V2.7 Segment 1 system prefix
+// without procedural preferences (kept for backward compatibility).
 func BuildSystemPrefix(bot store.Bot, now time.Time, timezone string) string {
+	return BuildSystemPrefixWithProcedural(bot, now, timezone, "")
+}
+
+// BuildSystemPrefixWithProcedural builds the V2.8 cacheable Segment 1 system prefix:
+//  1. Platform static base instructions
+//  2. Active Assistant name
+//  3. Current Local Date (YYYY-MM-DD (Weekday, IANA_TZ), zero HH:MM:SS)
+//  4. [V2.8, optional] Epoch-pinned Interaction & Workflow Preferences (from topic_segments.procedural_snapshot)
+func BuildSystemPrefixWithProcedural(bot store.Bot, now time.Time, timezone string, proceduralSnapshot string) string {
 	var sb strings.Builder
 	sb.WriteString(fixedFairySystemInstructions)
 	if name := strings.TrimSpace(bot.Name); name != "" {
@@ -1132,6 +1472,11 @@ func BuildSystemPrefix(bot store.Bot, now time.Time, timezone string) string {
 	localNow := now.In(loc)
 	sb.WriteString("\n\n## Current Local Date\n")
 	sb.WriteString(fmt.Sprintf("%s (%s, %s)", localNow.Format("2006-01-02"), localNow.Weekday().String(), tzName))
+
+	if snap := strings.TrimSpace(proceduralSnapshot); snap != "" {
+		sb.WriteString("\n\n## Interaction & Workflow Preferences\n")
+		sb.WriteString(snap)
+	}
 
 	return sb.String()
 }
