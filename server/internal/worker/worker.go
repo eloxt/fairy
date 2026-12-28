@@ -32,7 +32,7 @@ const (
 )
 
 // Worker executes asynchronous PostgreSQL SKIP LOCKED background jobs:
-// memory_extract, topic_compact, memory_embed, ttl_sweep, attachment_gc, approval_expire, overflow_gc,
+// memory_extract, topic_compact, topic_preheat, memory_embed, ttl_sweep, attachment_gc, approval_expire, overflow_gc,
 // memory_sleep_sweep, memory_sleep_user, and search_tokens_backfill.
 type Worker struct {
 	store              store.Store
@@ -295,6 +295,8 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 		execErr = w.handleMemoryExtract(ctx, *job, now)
 	case store.JobKindTopicCompact:
 		execErr = w.handleTopicCompact(ctx, *job, now)
+	case store.JobKindTopicPreheat:
+		execErr = w.handleTopicPreheat(ctx, *job, now)
 	case store.JobKindMemoryEmbed:
 		execErr = w.handleMemoryEmbed(ctx, *job)
 	case store.JobKindTTLSweep:
@@ -753,6 +755,13 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 	if err := json.Unmarshal(job.Payload, &payload); err != nil {
 		return fmt.Errorf("decode topic_compact payload: %w", err)
 	}
+	payload.UserID = strings.TrimSpace(payload.UserID)
+	payload.BotID = strings.TrimSpace(payload.BotID)
+	payload.SegmentID = strings.TrimSpace(payload.SegmentID)
+	if payload.UserID == "" || payload.BotID == "" || payload.SegmentID == "" {
+		return errors.New("topic_compact payload missing user_id, bot_id, or segment_id")
+	}
+
 	seg, err := w.store.GetTopicSegmentByID(ctx, payload.UserID, payload.SegmentID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -760,13 +769,13 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		}
 		return err
 	}
+	if seg.UserID != payload.UserID || seg.BotID != payload.BotID {
+		return nil
+	}
 
 	msgs, err := w.store.ListMessagesBySeqRange(ctx, payload.UserID, payload.BotID, seg.StartSeq, seg.EndSeq)
 	if err != nil {
 		return err
-	}
-	if len(msgs) == 0 {
-		return nil
 	}
 
 	msgIDs := make([]string, 0, len(msgs))
@@ -776,16 +785,25 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		}
 		msgIDs = append(msgIDs, m.ID)
 	}
-	attMap, _ := w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
+	var attMap map[string][]store.Attachment
+	if len(msgIDs) > 0 {
+		attMap, _ = w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
+	}
 
 	var transcript strings.Builder
 	var latestTodos []protocol.TodoItemDTO
+	var maxRegularSeq int64
 	for _, m := range msgs {
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
 		}
-		if len(m.TodoItems) > 0 {
-			latestTodos = m.TodoItems
+		if isRegularInteractiveMessage(m) {
+			if m.Seq > maxRegularSeq {
+				maxRegularSeq = m.Seq
+			}
+			if len(m.TodoItems) > 0 {
+				latestTodos = m.TodoItems
+			}
 		}
 		lineContent := strings.TrimSpace(m.Content)
 		if atts := attMap[m.ID]; len(atts) > 0 {
@@ -808,16 +826,84 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		}
 		transcript.WriteString(fmt.Sprintf("%s: %s\n", m.Role, lineContent))
 	}
-	if strings.TrimSpace(transcript.String()) == "" {
+
+	botID := payload.BotID
+	jobID := job.ID
+	policy := w.loadIdleTopicRoutingPolicy(ctx)
+	identifiers := ExtractIdentifiers(transcript.String())
+
+	// V2.9 zero-cost preheat reuse: when preheated_summary already covers through all regular
+	// interactive messages in the segment (ignoring trailing unattended scheduled broadcasts),
+	// directly reuse it as seg.Summary, enrich key_entities purely in Go, skip LLM summarization,
+	// and only backfill embedding + search_tsv via UpdateTopicSegment.
+	effectiveEndSeq := seg.EndSeq
+	if maxRegularSeq > 0 {
+		effectiveEndSeq = maxRegularSeq
+	}
+	if pre := strings.TrimSpace(seg.PreheatedSummary); pre != "" && seg.EndSeq > 0 && seg.PreheatedThroughSeq >= effectiveEndSeq {
+		seg.Summary = pre
+		seg.KeyEntities = mergeCompactEntities(seg.KeyEntities, ExtractIdentifiers(pre+"\n"+transcript.String()))
+		seg.Status = store.TopicSegmentClosed
+		if w.router != nil && seg.Summary != "" {
+			if vecs, embErr := w.router.EmbedAndBill(ctx, payload.UserID, &botID, &jobID, []string{seg.Summary}); embErr == nil && len(vecs) > 0 {
+				seg.Embedding = vecs[0]
+			}
+		}
+		_, err = w.store.UpdateTopicSegment(ctx, seg)
+		return err
+	}
+
+	persistFallback := func(reason string, cause error) error {
+		if cause != nil {
+			w.logger.Warn("topic_compact using deterministic fallback summary",
+				"user_id", payload.UserID,
+				"bot_id", payload.BotID,
+				"segment_id", seg.ID,
+				"reason", reason,
+				"error", sanitizeWorkerError(cause),
+			)
+		} else {
+			w.logger.Info("topic_compact using deterministic fallback summary",
+				"user_id", payload.UserID,
+				"bot_id", payload.BotID,
+				"segment_id", seg.ID,
+				"reason", reason,
+			)
+		}
+		if strings.TrimSpace(seg.Summary) != "" {
+			return nil
+		}
+		fallback := buildDeterministicCompactSummary(seg, msgs, attMap, latestTodos, identifiers, policy.CarryoverMaxTokens)
+		if fallback == "" {
+			return nil
+		}
+		seg.Summary = fallback
+		seg.KeyEntities = mergeCompactEntities(seg.KeyEntities, ExtractIdentifiers(fallback+"\n"+transcript.String()))
+		seg.Status = store.TopicSegmentClosed
+		if w.router != nil && seg.Summary != "" {
+			if vecs, embErr := w.router.EmbedAndBill(ctx, payload.UserID, &botID, &jobID, []string{seg.Summary}); embErr == nil && len(vecs) > 0 {
+				seg.Embedding = vecs[0]
+			}
+		}
+		_, uErr := w.store.UpdateTopicSegment(ctx, seg)
+		return uErr
+	}
+
+	if len(msgs) == 0 || strings.TrimSpace(transcript.String()) == "" {
+		if strings.TrimSpace(seg.Summary) == "" && (strings.TrimSpace(seg.PreheatedSummary) != "" || strings.TrimSpace(seg.CompactionSummary) != "") {
+			return persistFallback("empty_transcript", nil)
+		}
 		return nil
 	}
 
 	model, err := w.resolveTaskModel(ctx, "context_compact_model_id", "context_compact_model")
 	if err != nil {
-		return err
+		return persistFallback("no_model", err)
+	}
+	if w.router == nil {
+		return persistFallback("no_router", nil)
 	}
 
-	identifiers := ExtractIdentifiers(transcript.String())
 	userPrompt := transcript.String()
 	if todoBlock := FormatActiveTodosBlock(latestTodos); todoBlock != "" {
 		userPrompt = userPrompt + "\n" + todoBlock
@@ -835,43 +921,22 @@ Organize the summary using this compact structure when applicable:
 Preserve all exact opaque identifiers from <identifiers> (URLs, file paths, UUIDs, issue/PR IDs, overflow ref_ids, commit hashes) verbatim when relevant.
 Return strict JSON: {"summary":"concise summary","key_entities":["entity1","entity2"]}.`
 
-	botID := payload.BotID
-	jobID := job.ID
 	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeContextCompact, model, sysPrompt, userPrompt)
 	if err != nil {
-		return err
+		return persistFallback("llm_error", err)
 	}
 
 	summary, entities := parseTopicCompactResponse(rawText)
 	if summary == "" {
 		summary = strings.TrimSpace(rawText)
 	}
+	if summary == "" {
+		return persistFallback("empty_output", nil)
+	}
 	summary = EnsureActiveTodosInSummary(summary, latestTodos)
 	summary = EnsureIdentifiersInSummary(summary, identifiers)
-	if len(identifiers) > 0 {
-		seenEnt := make(map[string]struct{}, len(entities)+len(identifiers))
-		merged := make([]string, 0, len(entities)+len(identifiers))
-		for _, e := range entities {
-			e = strings.TrimSpace(e)
-			if e == "" {
-				continue
-			}
-			if _, dup := seenEnt[e]; !dup {
-				seenEnt[e] = struct{}{}
-				merged = append(merged, e)
-			}
-		}
-		for _, id := range identifiers {
-			if len(merged) >= 40 {
-				break
-			}
-			if _, dup := seenEnt[id]; !dup {
-				seenEnt[id] = struct{}{}
-				merged = append(merged, id)
-			}
-		}
-		entities = merged
-	}
+	entities = mergeCompactEntities(entities, identifiers)
+
 	seg.Summary = summary
 	seg.KeyEntities = entities
 	seg.Status = store.TopicSegmentClosed
@@ -1056,6 +1121,7 @@ func isProviderBackedJobKind(kind store.BGJobKind) bool {
 	switch kind {
 	case store.JobKindMemoryExtract,
 		store.JobKindTopicCompact,
+		store.JobKindTopicPreheat,
 		store.JobKindMemoryEmbed,
 		store.JobKindMemorySleepSweep,
 		store.JobKindMemorySleepUser:

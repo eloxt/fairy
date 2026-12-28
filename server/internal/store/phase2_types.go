@@ -181,6 +181,13 @@ type TopicSegment struct {
 	ToolClearMarks            []ToolClearMark
 	ProceduralSnapshot        string
 	SearchTokens              string
+	EndedAt                   *time.Time
+	LastUserInteractionAt     *time.Time
+	PreheatedSummary          string
+	PreheatedThroughSeq       int64
+	PreheatedAt               *time.Time
+	CarryoverSummary          string
+	RoutingMeta               json.RawMessage
 	Status                    TopicSegmentStatus
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time

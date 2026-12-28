@@ -78,20 +78,22 @@ func TestActiveTodosPreservationInTopicCompact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTopicSegment: %v", err)
 	}
-	_, _ = st.CreateMessage(ctx, store.Message{
+	userMsg, _ := st.CreateMessage(ctx, store.Message{
 		UserID:  u.ID,
 		BotID:   bot.ID,
 		Role:    protocol.MessageRoleUser,
 		Content: "请推进发布准备工作",
 		Status:  protocol.MessageStatusCompleted,
 	})
+	parentUserID := userMsg.ID
 	_, _ = st.CreateMessage(ctx, store.Message{
-		UserID:    u.ID,
-		BotID:     bot.ID,
-		Role:      protocol.MessageRoleAssistant,
-		Content:   "已记录当前进度。",
-		TodoItems: todos,
-		Status:    protocol.MessageStatusCompleted,
+		UserID:              u.ID,
+		BotID:               bot.ID,
+		Role:                protocol.MessageRoleAssistant,
+		Content:             "已记录当前进度。",
+		ParentUserMessageID: &parentUserID,
+		TodoItems:           todos,
+		Status:              protocol.MessageStatusCompleted,
 	})
 
 	fp := llm.NewFakeProvider()

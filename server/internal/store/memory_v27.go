@@ -25,6 +25,21 @@ func cloneTopicSegment(seg TopicSegment) TopicSegment {
 	if len(seg.ToolClearMarks) > 0 {
 		cp.ToolClearMarks = append([]ToolClearMark(nil), seg.ToolClearMarks...)
 	}
+	if seg.EndedAt != nil {
+		t := *seg.EndedAt
+		cp.EndedAt = &t
+	}
+	if seg.LastUserInteractionAt != nil {
+		t := *seg.LastUserInteractionAt
+		cp.LastUserInteractionAt = &t
+	}
+	if seg.PreheatedAt != nil {
+		t := *seg.PreheatedAt
+		cp.PreheatedAt = &t
+	}
+	if len(seg.RoutingMeta) > 0 {
+		cp.RoutingMeta = append(json.RawMessage(nil), seg.RoutingMeta...)
+	}
 	return cp
 }
 

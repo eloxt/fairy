@@ -1,6 +1,7 @@
 package migrations
 
 import (
+	"io/fs"
 	"regexp"
 	"strings"
 	"testing"
@@ -596,6 +597,69 @@ func TestEmbeddedMigration0016V28MemoryV3(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0016_v28_memory_v3.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0017V29IdleTopicRouting(t *testing.T) {
+	entries, err := fs.ReadDir(Files, ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations dir: %v", err)
+	}
+	sqlCount := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			sqlCount++
+		}
+	}
+	if sqlCount != 17 {
+		t.Fatalf("expected exactly 17 embedded SQL migrations, got %d", sqlCount)
+	}
+
+	raw, err := Files.ReadFile("0017_v29_idle_topic_routing.sql")
+	if err != nil {
+		t.Fatalf("read 0017_v29_idle_topic_routing.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	if strings.Contains(upper, "CREATE EXTENSION") {
+		t.Errorf("0017_v29_idle_topic_routing.sql must not introduce any CREATE EXTENSION statements")
+	}
+	if strings.Contains(upper, "CONCURRENTLY") {
+		t.Errorf("0017_v29_idle_topic_routing.sql must not use CONCURRENTLY inside migration transaction")
+	}
+	if strings.Contains(sql, "nspname = 'public'") || strings.Contains(sql, "table_schema = 'public'") {
+		t.Errorf("0017_v29_idle_topic_routing.sql must use current_schema(), not hardcoded 'public'")
+	}
+
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS ended_at",
+		"ADD COLUMN IF NOT EXISTS last_user_interaction_at",
+		"ADD COLUMN IF NOT EXISTS preheated_summary",
+		"ADD COLUMN IF NOT EXISTS preheated_through_seq",
+		"ADD COLUMN IF NOT EXISTS preheated_at",
+		"ADD COLUMN IF NOT EXISTS carryover_summary",
+		"ADD COLUMN IF NOT EXISTS routing_meta",
+		"SET ended_at = updated_at",
+		"WHERE status = 'closed'",
+		"AND ended_at IS NULL",
+		"n.nspname = current_schema()",
+		"chk_topic_segments_preheated_seq_nonneg",
+		"CHECK (preheated_through_seq >= 0)",
+		"usage_ledger_call_type_check",
+		"'topic_routing'",
+		"bg_jobs_kind_check",
+		"'topic_preheat'",
+		"'idle_topic_routing_policy'",
+		`"idle_minutes": 30`,
+		`"long_idle_hours": 24`,
+		`"preheat_idle_minutes": 10`,
+		`"carryover_max_tokens": 300`,
+		"ON CONFLICT (key) DO NOTHING",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0017_v29_idle_topic_routing.sql missing expected fragment: %s", needle)
 		}
 	}
 }
