@@ -6,7 +6,9 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/eloxt/fairy/server/internal/auth"
@@ -15,27 +17,39 @@ import (
 	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/modelcatalog"
 	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/server/internal/ssrfguard"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
 	"github.com/eloxt/fairy/server/internal/webtools"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-const resetCodeTTL = 15 * time.Minute
+const (
+	resetCodeTTL                      = 15 * time.Minute
+	SettingKeyOutboundSSRFMode        = "outbound_ssrf_mode"
+	SettingKeyOutboundSSRFFakeIPCIDRs = "outbound_ssrf_fakeip_cidrs"
+)
+
+type outboundSSRFSyncEvent struct {
+	Mode        protocol.OutboundSSRFMode `json:"mode"`
+	FakeIPCIDRs string                    `json:"fakeip_cidrs"`
+}
 
 type Service struct {
-	store               store.Store
-	authSvc             *auth.Service
-	usageSvc            *usage.Service
-	bus                 realtime.RealtimeBus
-	catalogSvc          *modelcatalog.Service
-	webToolsSvc         *webtools.Service
-	discoveryHTTPClient *http.Client
-	secretKey           string
-	onUserDisabled      func(context.Context, string)
-	onModelUpdated      func(context.Context, store.Model)
-	overflowStatsFn     func(context.Context) (*protocol.ToolOverflowStatsDTO, error)
-	nowFn               func() time.Time
+	store                 store.Store
+	authSvc               *auth.Service
+	usageSvc              *usage.Service
+	bus                   realtime.RealtimeBus
+	catalogSvc            *modelcatalog.Service
+	webToolsSvc           *webtools.Service
+	discoveryHTTPClient   *http.Client
+	secretKey             string
+	outboundSSRFEnvPreset ssrfguard.OutboundPolicy
+	ssrfSyncMu            sync.Mutex
+	onUserDisabled        func(context.Context, string)
+	onModelUpdated        func(context.Context, store.Model)
+	overflowStatsFn       func(context.Context) (*protocol.ToolOverflowStatsDTO, error)
+	nowFn                 func() time.Time
 }
 
 func (s *Service) SetSecretKey(secretKey string) {
@@ -66,14 +80,92 @@ func (s *Service) SetDiscoveryHTTPClient(client *http.Client) {
 	s.discoveryHTTPClient = client
 }
 
+func (s *Service) SetOutboundSSRFEnvPreset(policy ssrfguard.OutboundPolicy) {
+	s.outboundSSRFEnvPreset = policy
+}
+
 func NewService(st store.Store, authSvc *auth.Service, usageSvc *usage.Service, bus realtime.RealtimeBus) *Service {
 	return &Service{
-		store:    st,
-		authSvc:  authSvc,
-		usageSvc: usageSvc,
-		bus:      bus,
-		nowFn:    time.Now,
+		store:                 st,
+		authSvc:               authSvc,
+		usageSvc:              usageSvc,
+		bus:                   bus,
+		outboundSSRFEnvPreset: ssrfguard.DefaultOutboundPolicy(),
+		nowFn:                 time.Now,
 	}
+}
+
+func (s *Service) resolveOutboundSSRFPolicyFromSettings(all map[string]store.SettingRecord) (ssrfguard.OutboundPolicy, *time.Time) {
+	preset := s.outboundSSRFEnvPreset
+	if !preset.Mode.IsValid() || len(preset.FakeIPPrefixes) == 0 {
+		preset = ssrfguard.DefaultOutboundPolicy()
+	}
+	mode := preset.Mode
+	cidrsRaw := preset.FakeIPCIDRsRaw
+	prefixes := append([]netip.Prefix(nil), preset.FakeIPPrefixes...)
+	var latest *time.Time
+	track := func(t time.Time) {
+		if t.IsZero() {
+			return
+		}
+		if latest == nil || t.After(*latest) {
+			cp := t
+			latest = &cp
+		}
+	}
+
+	if rec, ok := all[SettingKeyOutboundSSRFMode]; ok {
+		var rawMode string
+		if json.Unmarshal(rec.ValueJSON, &rawMode) == nil {
+			parsed := protocol.OutboundSSRFMode(strings.ToLower(strings.TrimSpace(rawMode)))
+			if parsed.IsValid() {
+				mode = parsed
+			} else {
+				slog.Warn("invalid outbound_ssrf_mode stored in system_settings; falling back", "value", rawMode, "fallback", mode)
+			}
+		}
+		track(rec.UpdatedAt)
+	}
+	if rec, ok := all[SettingKeyOutboundSSRFFakeIPCIDRs]; ok {
+		var rawCIDRs string
+		if json.Unmarshal(rec.ValueJSON, &rawCIDRs) == nil && strings.TrimSpace(rawCIDRs) != "" {
+			if parsedPrefixes, canonical, err := ssrfguard.ParseAndValidateFakeIPCIDRs(rawCIDRs); err == nil {
+				prefixes = parsedPrefixes
+				cidrsRaw = canonical
+			} else {
+				slog.Warn("invalid outbound_ssrf_fakeip_cidrs stored in system_settings; falling back", "error", err)
+			}
+		}
+		track(rec.UpdatedAt)
+	}
+	return ssrfguard.OutboundPolicy{
+		Mode:           mode,
+		FakeIPCIDRsRaw: cidrsRaw,
+		FakeIPPrefixes: prefixes,
+	}, latest
+}
+
+// LoadEffectiveOutboundSSRFPolicy resolves DB > env preset > default outbound SSRF policy.
+func (s *Service) LoadEffectiveOutboundSSRFPolicy(ctx context.Context) ssrfguard.OutboundPolicy {
+	all, err := s.store.ListSettings(ctx)
+	if err != nil {
+		slog.Warn("failed to load system_settings for outbound_ssrf_policy; using preset", "error", err)
+		if s.outboundSSRFEnvPreset.Mode.IsValid() && len(s.outboundSSRFEnvPreset.FakeIPPrefixes) > 0 {
+			return s.outboundSSRFEnvPreset
+		}
+		return ssrfguard.DefaultOutboundPolicy()
+	}
+	pol, _ := s.resolveOutboundSSRFPolicyFromSettings(all)
+	return pol
+}
+
+// SyncGlobalOutboundSSRFPolicy loads the effective outbound SSRF policy and applies it atomically to ssrfguard.
+func (s *Service) SyncGlobalOutboundSSRFPolicy(ctx context.Context) ssrfguard.OutboundPolicy {
+	s.ssrfSyncMu.Lock()
+	defer s.ssrfSyncMu.Unlock()
+	pol := s.LoadEffectiveOutboundSSRFPolicy(ctx)
+	ssrfguard.SetGlobalPolicy(pol)
+	return pol
 }
 
 func (s *Service) now() time.Time {
@@ -932,11 +1024,35 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 			dto.ToolOverflowStats = stats
 		}
 	}
+	ssrfPol, ssrfUpdatedAt := s.resolveOutboundSSRFPolicyFromSettings(all)
+	dto.OutboundSSRFMode = ssrfPol.Mode
+	dto.OutboundSSRFFakeIPCIDRs = ssrfPol.FakeIPCIDRsRaw
+	if ssrfUpdatedAt != nil {
+		trackTime(*ssrfUpdatedAt)
+	}
 	dto.UpdatedAt = latestUpdated
 	return dto, nil
 }
 
 func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateSystemSettingsRequest) (protocol.SystemSettingsDTO, error) {
+	var (
+		normalizedSSRFMode  *protocol.OutboundSSRFMode
+		canonicalSSRFCodecs *string
+	)
+	if req.OutboundSSRFMode != nil {
+		m := protocol.OutboundSSRFMode(strings.ToLower(strings.TrimSpace(string(*req.OutboundSSRFMode))))
+		if !m.IsValid() {
+			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的出站安全策略，仅支持 strict、transparent_proxy 或 basic")
+		}
+		normalizedSSRFMode = &m
+	}
+	if req.OutboundSSRFFakeIPCIDRs != nil {
+		_, canonical, err := ssrfguard.ParseAndValidateFakeIPCIDRs(*req.OutboundSSRFFakeIPCIDRs)
+		if err != nil {
+			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, err.Error())
+		}
+		canonicalSSRFCodecs = &canonical
+	}
 	if req.MemoryBudget != nil {
 		if req.MemoryBudget.HotMaxTokens <= 0 || req.MemoryBudget.HotMaxCount <= 0 || req.MemoryBudget.SoftBufferRatio < 0 {
 			return protocol.SystemSettingsDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid memory_budget configuration")
@@ -1042,10 +1158,49 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 				return err
 			}
 		}
+		if normalizedSSRFMode != nil {
+			raw, _ := json.Marshal(string(*normalizedSSRFMode))
+			if _, err := tx.SetSetting(ctx, SettingKeyOutboundSSRFMode, raw); err != nil {
+				return err
+			}
+		}
+		if canonicalSSRFCodecs != nil {
+			raw, _ := json.Marshal(*canonicalSSRFCodecs)
+			if _, err := tx.SetSetting(ctx, SettingKeyOutboundSSRFFakeIPCIDRs, raw); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		return protocol.SystemSettingsDTO{}, err
+	}
+	if normalizedSSRFMode != nil || canonicalSSRFCodecs != nil {
+		prev := ssrfguard.GetGlobalPolicy()
+		updated := s.SyncGlobalOutboundSSRFPolicy(ctx)
+		if s.bus != nil {
+			payload, _ := json.Marshal(outboundSSRFSyncEvent{
+				Mode:        updated.Mode,
+				FakeIPCIDRs: updated.FakeIPCIDRsRaw,
+			})
+			if pubErr := s.bus.Publish(ctx, realtime.OutboundSSRFUpdatedChannel(), payload); pubErr != nil {
+				slog.Warn("failed to publish outbound SSRF policy update",
+					"channel", realtime.OutboundSSRFUpdatedChannel(),
+					"mode", updated.Mode,
+					"error", pubErr,
+				)
+			}
+		}
+		actorID := ""
+		if p, ok := auth.PrincipalFromContext(ctx); ok {
+			actorID = p.UserID
+		}
+		slog.Info("admin updated outbound_ssrf_policy",
+			"actor_user_id", actorID,
+			"prev_mode", prev.Mode,
+			"mode", updated.Mode,
+			"fakeip_cidrs", updated.FakeIPCIDRsRaw,
+		)
 	}
 	return s.GetSystemSettings(ctx)
 }

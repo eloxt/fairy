@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -2179,16 +2180,21 @@ func isWebSearchConfigured(cfg *protocol.WebSearchConfigDTO) bool {
 
 func renderAdminSettingsTab(sh *ShellUI) {
 	tabAlive := true
+	var ssrfTabAlive atomic.Bool
+	ssrfTabAlive.Store(true)
 	var saveGen uint64
 	var sleepSaveGen uint64
 	var wsSaveGen uint64
 	var wsTestGen uint64
+	var ssrfSaveGen uint64
 	ui.OnCleanup(func() {
 		tabAlive = false
+		ssrfTabAlive.Store(false)
 		saveGen++
 		sleepSaveGen++
 		wsSaveGen++
 		wsTestGen++
+		ssrfSaveGen++
 	})
 	currentAccountID := func() string {
 		if u := sh.App.CurrentUser.Peek(); u != nil {
@@ -2258,6 +2264,23 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	wsTestNote := ui.NewSignal("")
 	wsErrNote := ui.NewSignal("")
 
+	// Outbound network SSRF protection signals (V2.6.1: 3 tiers + conditional Fake-IP CIDRs)
+	initSSRFMode := protocol.OutboundSSRFModeStrict
+	initSSRFCIDRs := protocol.DefaultOutboundSSRFFakeIPCIDRs
+	if cfg := sh.App.AdminSettings.Peek(); cfg != nil {
+		if cfg.OutboundSSRFMode.IsValid() {
+			initSSRFMode = cfg.OutboundSSRFMode
+		}
+		if strings.TrimSpace(cfg.OutboundSSRFFakeIPCIDRs) != "" {
+			initSSRFCIDRs = strings.TrimSpace(cfg.OutboundSSRFFakeIPCIDRs)
+		}
+	}
+	ssrfModeSig := ui.NewSignal(initSSRFMode)
+	ssrfCIDRsSig := ui.NewSignal(initSSRFCIDRs)
+	ssrfSaving := ui.NewSignal(false)
+	ssrfSavedNote := ui.NewSignal("")
+	ssrfErrNote := ui.NewSignal("")
+
 	applySettings := func(cfg *protocol.SystemSettingsDTO) {
 		if cfg == nil {
 			return
@@ -2273,6 +2296,12 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		}
 		if cfg.SchedulePolicy.MaxActivePerUser > 0 {
 			maxActiveSchedSig.Set(strconv.Itoa(cfg.SchedulePolicy.MaxActivePerUser))
+		}
+		if cfg.OutboundSSRFMode.IsValid() {
+			ssrfModeSig.Set(cfg.OutboundSSRFMode)
+		}
+		if strings.TrimSpace(cfg.OutboundSSRFFakeIPCIDRs) != "" {
+			ssrfCIDRsSig.Set(strings.TrimSpace(cfg.OutboundSSRFFakeIPCIDRs))
 		}
 	}
 
@@ -2374,9 +2403,11 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		saveGen++
 		wsSaveGen++
 		wsTestGen++
+		ssrfSaveGen++
 		saving.Set(false)
 		wsSaving.Set(false)
 		wsTesting.Set(false)
+		ssrfSaving.Set(false)
 		errNote.Set("")
 		savedNote.Set("")
 		wsErrNote.Set("")
@@ -2384,6 +2415,8 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		wsTestNote.Set("")
 		wsAPIKeySig.Set("")
 		wsClearKeySig.Set(false)
+		ssrfErrNote.Set("")
+		ssrfSavedNote.Set("")
 	})
 
 	// Pure system technical parameters ONLY (background models live in Models tab; exchange rate removed)
@@ -2856,6 +2889,206 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							})
 						},
 					)
+				})
+			})
+
+			// --- Outbound Network SSRF Protection (V2.6.1: 3-tier mode + conditional Fake-IP CIDRs) ---
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader("出站网络防护", func() {
+					ui.Dynamic(func() {
+						activeMode := protocol.OutboundSSRFModeStrict
+						if cfg := sh.App.AdminSettings.Get(); cfg != nil && cfg.OutboundSSRFMode.IsValid() {
+							activeMode = cfg.OutboundSSRFMode
+						}
+						switch activeMode {
+						case protocol.OutboundSSRFModeTransparentProxy:
+							statusPill("兼容透明代理（Fake-IP）", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+						case protocol.OutboundSSRFModeBasic:
+							statusPill("基础防护", s.Palette.Warning, warnSoftColor())
+						default:
+							statusPill("严格防护", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+						}
+					})
+				})
+
+				type ssrfModeOption struct {
+					mode  protocol.OutboundSSRFMode
+					title string
+					desc  string
+				}
+				ssrfOptions := []ssrfModeOption{
+					{
+						mode:  protocol.OutboundSSRFModeStrict,
+						title: "严格防护（默认）",
+						desc:  "拦截所有私网、本机回环与云元数据地址，适合公网直连服务器。",
+					},
+					{
+						mode:  protocol.OutboundSSRFModeTransparentProxy,
+						title: "兼容透明代理（Fake-IP）",
+						desc:  "允许外部域名解析到透明代理 Fake-IP 网段（适配 sing-box / Clash / Mihomo），同时继续拦截本机、局域网与云元数据地址。",
+					},
+					{
+						mode:  protocol.OutboundSSRFModeBasic,
+						title: "基础防护",
+						desc:  "仅拦截云元数据、非 HTTP/HTTPS 协议及高危数据库/SSH 端口，适合由代理或防火墙统一管控网络边界的自托管环境。",
+					},
+				}
+
+				insetGroup(func() {
+					for idx, opt := range ssrfOptions {
+						opt := opt
+						if idx > 0 {
+							insetGroupDivider()
+						}
+						ui.ButtonBase().
+							Label("出站网络防护：" + opt.title).
+							Style(
+								s.Width(s.Fill),
+								s.Padding(12, 16),
+								s.Background(s.Transparent),
+								s.Hover(s.Background(insetRowHoverColor())),
+								ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
+							).
+							OnClick(func() {
+								ssrfModeSig.Set(opt.mode)
+								ssrfErrNote.Set("")
+								ssrfSavedNote.Set("")
+							}).
+							Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(12)).Children(func() {
+									ui.Box().Style(
+										s.Size(18),
+										s.MarginTop(2),
+										s.Radius(999),
+										s.Align(s.Center),
+										s.Justify(s.Center),
+										s.NoShrink(true),
+										s.Dynamic(func() s.Attr {
+											if ssrfModeSig.Get() == opt.mode {
+												return s.Of(
+													s.Background(s.Palette.Accent),
+													s.BorderWidth(2),
+													s.BorderColor(s.Palette.Accent),
+												)
+											}
+											return s.Of(
+												s.Background(s.Transparent),
+												s.BorderWidth(1.5),
+												s.BorderColor(s.Palette.BorderStrong),
+											)
+										}),
+									).Children(func() {
+										ui.Show(func() bool { return ssrfModeSig.Get() == opt.mode }, func() {
+											ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Hex("#FFFFFF")))
+										})
+									})
+
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+										ui.Text(opt.title).Style(
+											s.FontSize(13),
+											s.FontWeight(s.Semibold),
+											s.TextColor(s.Palette.Text),
+										)
+										ui.Text(opt.desc).Style(
+											s.FontSize(12),
+											s.TextColor(s.Palette.TextMuted),
+										)
+									})
+								})
+							})
+					}
+
+					ui.Show(func() bool {
+						return ssrfModeSig.Get() == protocol.OutboundSSRFModeTransparentProxy
+					}, func() {
+						insetGroupDivider()
+						ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(6)).Children(func() {
+							ui.Text("代理 Fake-IP 网段（CIDR）").Style(
+								s.FontSize(13),
+								s.FontWeight(s.Medium),
+								s.TextColor(s.Palette.Text),
+							)
+							ui.TextInput(ssrfCIDRsSig).
+								Placeholder(protocol.DefaultOutboundSSRFFakeIPCIDRs).
+								Label("代理 Fake-IP 网段（CIDR）").
+								Style(s.Width(s.Fill))
+							ui.Text("多个网段用英文逗号分隔；默认已覆盖 sing-box / Clash / Mihomo 常用网段").Style(
+								s.FontSize(11),
+								s.TextColor(textTertiaryColor()),
+							)
+						})
+					})
+				})
+
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.PaddingTop(10),
+					s.Gap(12),
+				).Children(func() {
+					ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+						ui.Dynamic(func() {
+							if en := ssrfErrNote.Get(); en != "" {
+								ui.Text(en).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+								return
+							}
+							if sn := ssrfSavedNote.Get(); sn != "" {
+								ui.Text(sn).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+								return
+							}
+							ui.Box()
+						})
+					})
+					primaryActionBtn(sh, "保存", ssrfSaving, func() {
+						if ssrfSaving.Peek() {
+							return
+						}
+						ssrfErrNote.Set("")
+						ssrfSavedNote.Set("")
+
+						mode := ssrfModeSig.Peek()
+						if !mode.IsValid() {
+							ssrfErrNote.Set("请选择有效的出站网络防护模式")
+							return
+						}
+						var cidrsPtr *string
+						if mode == protocol.OutboundSSRFModeTransparentProxy {
+							rawCIDRs := strings.TrimSpace(ssrfCIDRsSig.Peek())
+							if rawCIDRs == "" {
+								ssrfErrNote.Set("代理 Fake-IP 网段不能为空")
+								return
+							}
+							cidrsPtr = &rawCIDRs
+						}
+
+						ssrfSaveGen++
+						gen := ssrfSaveGen
+						startUID := currentAccountID()
+						sessCtx := sh.App.SessionContext()
+						ssrfSaving.Set(true)
+						go func() {
+							updated, err := sh.App.UpdateAdminOutboundSSRF(sessCtx, mode, cidrsPtr)
+							sh.App.RunOnUI(func() {
+								if !ssrfTabAlive.Load() || ssrfSaveGen != gen || currentAccountID() != startUID {
+									return
+								}
+								ssrfSaving.Set(false)
+								if err != nil {
+									ssrfErrNote.Set("保存失败：" + formatAdminAPIError(err))
+									return
+								}
+								if updated.OutboundSSRFMode.IsValid() {
+									ssrfModeSig.Set(updated.OutboundSSRFMode)
+								}
+								if strings.TrimSpace(updated.OutboundSSRFFakeIPCIDRs) != "" {
+									ssrfCIDRsSig.Set(strings.TrimSpace(updated.OutboundSSRFFakeIPCIDRs))
+								}
+								ssrfErrNote.Set("")
+								ssrfSavedNote.Set("已保存并生效")
+							})
+						}()
+					}).Label("保存出站网络防护")
 				})
 			})
 		})

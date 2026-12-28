@@ -3,11 +3,13 @@ package webtools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/ssrfguard"
 )
 
 // ToolProvider exposes cloud built-in web_search (always-loaded when configured, hidden otherwise)
@@ -115,7 +117,7 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 			BlockedDomains: args.BlockedDomains,
 		})
 		if err != nil {
-			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
+			return agent.ToolExecutionResult{Content: sanitizeWebToolError(err), IsError: true}, err
 		}
 		return agent.ToolExecutionResult{
 			Content:      out.Formatted,
@@ -136,7 +138,7 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 		}
 		out, err := p.svc.Fetch(ctx, args.URL, args.Focus, execCtx.Model)
 		if err != nil {
-			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
+			return agent.ToolExecutionResult{Content: sanitizeWebToolError(err), IsError: true}, err
 		}
 		domain := extractDomain(out.FinalURL)
 		label := domain
@@ -155,6 +157,28 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 	default:
 		return agent.ToolExecutionResult{Content: fmt.Sprintf("unsupported tool %q", call.Name), IsError: true}, fmt.Errorf("unsupported tool %q", call.Name)
 	}
+}
+
+func sanitizeWebToolError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, ssrfguard.ErrSSRFBlocked) {
+		msg := ssrfguard.UserMessage(err)
+		switch msg {
+		case "", ssrfguard.MsgPrivateNotAllowed:
+			return ssrfguard.MsgBlockedSecurity
+		default:
+			return msg
+		}
+	}
+	if errors.Is(err, ssrfguard.ErrRedirectDisallowed) {
+		if msg := ssrfguard.UserMessage(err); msg != "" {
+			return msg
+		}
+		return ssrfguard.MsgBlockedSecurity
+	}
+	return err.Error()
 }
 
 func webSearchDef() llm.ToolDefinition {

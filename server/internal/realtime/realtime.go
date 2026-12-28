@@ -102,6 +102,10 @@ func RunCancelChannel(runID string) string {
 	return fmt.Sprintf("fairy:run:%s:cancel", runID)
 }
 
+func OutboundSSRFUpdatedChannel() string {
+	return "fairy:system:outbound_ssrf_updated"
+}
+
 func PublishUserEvent(ctx context.Context, bus RealtimeBus, evt protocol.UserEventEnvelope) error {
 	if bus == nil {
 		return nil

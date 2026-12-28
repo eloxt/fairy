@@ -222,6 +222,16 @@ func formatOutboundError(err error) string {
 	return sanitizeBoundedError(err.Error(), maxStoredErrorRunes)
 }
 
+func formatAdminOutboundError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if msg := ssrfguard.AdminMessage(err); msg != "" {
+		return msg
+	}
+	return sanitizeBoundedError(err.Error(), maxStoredErrorRunes)
+}
+
 func normalizeMCPTransport(t protocol.MCPTransport) (protocol.MCPTransport, error) {
 	trimmed := strings.TrimSpace(string(t))
 	if trimmed == "" {
@@ -644,13 +654,13 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 		}
 		if s.oauthHTTP == nil && (s.mcpSafetyOverride == nil || s.mcpSafetyOverride.HTTPClient == nil) {
 			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, mcpU.Hostname(), mcpU.Scheme, opts); err != nil {
-				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatAdminOutboundError(err)}, nil
 			}
 			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, authU.Hostname(), authU.Scheme, opts); err != nil {
-				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatAdminOutboundError(err)}, nil
 			}
 			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, tokU.Hostname(), tokU.Scheme, opts); err != nil {
-				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatAdminOutboundError(err)}, nil
 			}
 		}
 		return protocol.TestOAuthConnectorAppResponse{
@@ -668,7 +678,7 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 		if errors.Is(err, errMCPNoOAuthRequired) {
 			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: msgMCPNoOAuthRequired}, nil
 		}
-		if msg := ssrfguard.UserMessage(err); msg != "" {
+		if msg := ssrfguard.AdminMessage(err); msg != "" {
 			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: msg}, nil
 		}
 		return protocol.TestOAuthConnectorAppResponse{OK: false, Error: msgOAuthDiscoverFailed}, nil
@@ -2384,15 +2394,19 @@ func countMCPToolClassification(srv store.MCPServer, tools []protocol.MCPToolMet
 }
 
 func (s *Service) runMCPStatelessTest(ctx context.Context, srv store.MCPServer) (protocol.TestMCPServerResponse, error) {
+	errFmt := formatOutboundError
+	if srv.Scope == protocol.MCPScopeGlobal {
+		errFmt = formatAdminOutboundError
+	}
 	client, err := s.newMCPClientForServer(srv)
 	if err != nil {
-		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, errFmt(err))
 	}
 	tools, discErr := client.DiscoverTools(ctx)
 	if discErr != nil {
 		return protocol.TestMCPServerResponse{
 			OK:      false,
-			Message: formatOutboundError(discErr),
+			Message: errFmt(discErr),
 		}, nil
 	}
 	roCount, writeCount := countMCPToolClassification(srv, tools)
@@ -2406,14 +2420,18 @@ func (s *Service) runMCPStatelessTest(ctx context.Context, srv store.MCPServer) 
 }
 
 func (s *Service) runMCPTestAndPersist(ctx context.Context, srv store.MCPServer, includeSecretMask bool) (protocol.TestMCPServerResponse, error) {
+	errFmt := formatOutboundError
+	if srv.Scope == protocol.MCPScopeGlobal {
+		errFmt = formatAdminOutboundError
+	}
 	client, err := s.newMCPClientForServer(srv)
 	if err != nil {
-		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, errFmt(err))
 	}
 	tools, discErr := client.DiscoverTools(ctx)
 	now := s.now()
 	if discErr != nil {
-		boundedErr := formatOutboundError(discErr)
+		boundedErr := errFmt(discErr)
 		srv.LastError = boundedErr
 		srv.UpdatedAt = now
 		saved, _ := s.store.UpdateMCPServer(ctx, srv)
@@ -2445,6 +2463,10 @@ func (s *Service) runMCPTestAndPersist(ctx context.Context, srv store.MCPServer,
 }
 
 func (s *Service) toMCPServerDTO(srv store.MCPServer, includeSecretMask bool) protocol.MCPServerDTO {
+	lastErr := srv.LastError
+	if !includeSecretMask && srv.Scope == protocol.MCPScopeGlobal && strings.TrimSpace(lastErr) != "" {
+		lastErr = "服务暂不可用，请联系管理员"
+	}
 	dto := protocol.MCPServerDTO{
 		ID:             srv.ID,
 		Scope:          srv.Scope,
@@ -2460,7 +2482,7 @@ func (s *Service) toMCPServerDTO(srv store.MCPServer, includeSecretMask bool) pr
 		IsEnabled:      srv.IsEnabled,
 		ToolCount:      srv.ToolCount,
 		LastSyncedAt:   srv.LastSyncedAt,
-		LastError:      srv.LastError,
+		LastError:      lastErr,
 		CreatedAt:      srv.CreatedAt,
 		UpdatedAt:      srv.UpdatedAt,
 	}

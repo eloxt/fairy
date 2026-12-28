@@ -5912,6 +5912,45 @@ func (s *AppState) UpdateAdminMemorySleep(ctx context.Context, cfg MemorySleepPo
 	return meta, nil
 }
 
+// UpdateAdminOutboundSSRF updates the server's V2.6.1 outbound SSRF policy tier and Fake-IP CIDRs,
+// applying changes immediately on the server and refreshing AdminSettings on the UI thread.
+func (s *AppState) UpdateAdminOutboundSSRF(ctx context.Context, mode protocol.OutboundSSRFMode, fakeIPCIDRs *string) (protocol.SystemSettingsDTO, error) {
+	if s.Client == nil {
+		return protocol.SystemSettingsDTO{}, errors.New("未连接到服务器")
+	}
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.SystemSettingsDTO{}, context.Canceled
+	}
+	defer cancelReq()
+
+	m := mode
+	req := protocol.UpdateSystemSettingsRequest{
+		OutboundSSRFMode: &m,
+	}
+	if fakeIPCIDRs != nil {
+		v := strings.TrimSpace(*fakeIPCIDRs)
+		req.OutboundSSRFFakeIPCIDRs = &v
+	}
+	updated, err := s.Client.AdminUpdateSettings(reqCtx, req)
+	if err != nil {
+		return protocol.SystemSettingsDTO{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SystemSettingsDTO{}, context.Canceled
+	}
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
+		st := updated
+		s.AdminSettings.Set(&st)
+	})
+	return updated, nil
+}
+
 func mergeMessagesBySeq(base, incoming []protocol.MessageDTO) []protocol.MessageDTO {
 	byID := make(map[string]protocol.MessageDTO, len(base)+len(incoming))
 	for _, m := range base {

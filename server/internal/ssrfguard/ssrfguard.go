@@ -13,7 +13,11 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
 const (
@@ -22,6 +26,13 @@ const (
 	DefaultTLSHandshakeTimeout   = 5 * time.Second
 	DefaultResponseHeaderTimeout = 15 * time.Second
 	DefaultMaxResponseBytes      = 2 << 20 // 2 MiB
+
+	ModeStrict           = protocol.OutboundSSRFModeStrict
+	ModeTransparentProxy = protocol.OutboundSSRFModeTransparentProxy
+	ModeBasic            = protocol.OutboundSSRFModeBasic
+
+	DefaultFakeIPCIDRs = protocol.DefaultOutboundSSRFFakeIPCIDRs
+	MaxFakeIPCIDRCount = 16
 
 	MsgBlockedSecurity   = "出于安全限制，不允许访问该地址或端口"
 	MsgPrivateNotAllowed = "未勾选「允许访问本地或内网地址」时，仅支持公网 https:// 地址"
@@ -35,9 +46,216 @@ var (
 	ErrRedirectDisallowed = errors.New("redirects are disallowed")
 )
 
+// OutboundPolicy is an immutable snapshot of the runtime outbound SSRF protection tier and Fake-IP CIDRs.
+type OutboundPolicy struct {
+	Mode           protocol.OutboundSSRFMode
+	FakeIPCIDRsRaw string
+	FakeIPPrefixes []netip.Prefix
+}
+
+func (p OutboundPolicy) clone() OutboundPolicy {
+	cp := p
+	if len(p.FakeIPPrefixes) > 0 {
+		cp.FakeIPPrefixes = append([]netip.Prefix(nil), p.FakeIPPrefixes...)
+	}
+	return cp
+}
+
+var (
+	defaultFakeIPPrefixes = mustParsePrefixes("198.18.0.0/15", "fc00::/18")
+	globalPolicy          atomic.Pointer[OutboundPolicy]
+	globalPolicyGen       atomic.Uint64
+)
+
+// DefaultOutboundPolicy returns the default strict outbound SSRF policy with standard Fake-IP CIDRs.
+func DefaultOutboundPolicy() OutboundPolicy {
+	return OutboundPolicy{
+		Mode:           ModeStrict,
+		FakeIPCIDRsRaw: DefaultFakeIPCIDRs,
+		FakeIPPrefixes: append([]netip.Prefix(nil), defaultFakeIPPrefixes...),
+	}
+}
+
+// GetGlobalPolicy atomically reads the active runtime outbound SSRF policy snapshot.
+func GetGlobalPolicy() OutboundPolicy {
+	if p := globalPolicy.Load(); p != nil {
+		return p.clone()
+	}
+	return DefaultOutboundPolicy()
+}
+
+// SetGlobalPolicy atomically replaces the runtime outbound SSRF policy snapshot for all outbound paths
+// and increments the policy generation counter so long-lived HTTP clients rotate idle connection pools.
+func SetGlobalPolicy(p OutboundPolicy) {
+	norm := normalizePolicy(p)
+	globalPolicy.Store(&norm)
+	globalPolicyGen.Add(1)
+}
+
+// NewOutboundPolicy validates mode and rawCIDRs and builds a canonical immutable OutboundPolicy.
+func NewOutboundPolicy(mode protocol.OutboundSSRFMode, rawCIDRs string) (OutboundPolicy, error) {
+	m := protocol.OutboundSSRFMode(strings.ToLower(strings.TrimSpace(string(mode))))
+	if m == "" {
+		m = ModeStrict
+	}
+	if !m.IsValid() {
+		return OutboundPolicy{}, errors.New("无效的出站安全策略，仅支持 strict、transparent_proxy 或 basic")
+	}
+	cidrInput := strings.TrimSpace(rawCIDRs)
+	if cidrInput == "" {
+		cidrInput = DefaultFakeIPCIDRs
+	}
+	prefixes, canonical, err := ParseAndValidateFakeIPCIDRs(cidrInput)
+	if err != nil {
+		return OutboundPolicy{}, err
+	}
+	return OutboundPolicy{
+		Mode:           m,
+		FakeIPCIDRsRaw: canonical,
+		FakeIPPrefixes: prefixes,
+	}, nil
+}
+
+func normalizePolicy(p OutboundPolicy) OutboundPolicy {
+	m := protocol.OutboundSSRFMode(strings.ToLower(strings.TrimSpace(string(p.Mode))))
+	if !m.IsValid() {
+		m = ModeStrict
+	}
+	prefixes := p.FakeIPPrefixes
+	raw := strings.TrimSpace(p.FakeIPCIDRsRaw)
+	if len(prefixes) == 0 {
+		if raw != "" {
+			if parsed, canonical, err := ParseAndValidateFakeIPCIDRs(raw); err == nil && len(parsed) > 0 {
+				prefixes = parsed
+				raw = canonical
+			}
+		}
+		if len(prefixes) == 0 {
+			prefixes = append([]netip.Prefix(nil), defaultFakeIPPrefixes...)
+			raw = DefaultFakeIPCIDRs
+		}
+	} else {
+		prefixes = append([]netip.Prefix(nil), prefixes...)
+		if raw == "" {
+			parts := make([]string, 0, len(prefixes))
+			for _, pf := range prefixes {
+				parts = append(parts, pf.Masked().String())
+			}
+			raw = strings.Join(parts, ", ")
+		}
+	}
+	return OutboundPolicy{
+		Mode:           m,
+		FakeIPCIDRsRaw: raw,
+		FakeIPPrefixes: prefixes,
+	}
+}
+
+func effectivePolicy(opts Options) OutboundPolicy {
+	if opts.Policy != nil {
+		return normalizePolicy(*opts.Policy)
+	}
+	return GetGlobalPolicy()
+}
+
+type forbiddenOverlapRule struct {
+	prefix netip.Prefix
+	label  string
+}
+
+// forbiddenFakeIPOverlapPrefixes lists permanently dangerous ranges that a custom Fake-IP CIDR
+// MUST NEVER intersect with (checked via prefix.Overlaps). Note: 0.0.0.0/0 and ::/0 are explicitly
+// rejected by prefix bit-length validation (Bits() < 8) before overlap checks.
+var forbiddenFakeIPOverlapPrefixes = []forbiddenOverlapRule{
+	{netip.MustParsePrefix("0.0.0.0/8"), "未指定网段 0.0.0.0/8"},
+	{netip.MustParsePrefix("127.0.0.0/8"), "本机回环网段 127.0.0.0/8"},
+	{netip.MustParsePrefix("::1/128"), "IPv6 本机回环地址 ::1/128"},
+	{netip.MustParsePrefix("::/96"), "IPv4 兼容 IPv6 网段 ::/96"},
+	{netip.MustParsePrefix("::ffff:0:0/96"), "IPv4 映射 IPv6 网段 ::ffff:0:0/96"},
+	{netip.MustParsePrefix("169.254.0.0/16"), "云元数据与链路本地网段 169.254.0.0/16"},
+	{netip.MustParsePrefix("100.100.100.200/32"), "阿里云元数据地址 100.100.100.200/32"},
+	{netip.MustParsePrefix("fd00:ec2::254/128"), "AWS IPv6 元数据地址 fd00:ec2::254/128"},
+	{netip.MustParsePrefix("fd20:ce::254/128"), "GCP IPv6 元数据地址 fd20:ce::254/128"},
+	{netip.MustParsePrefix("fe80::/10"), "IPv6 链路本地网段 fe80::/10"},
+	{netip.MustParsePrefix("64:ff9b::/96"), "IPv6 NAT64 过渡网段 64:ff9b::/96"},
+	{netip.MustParsePrefix("64:ff9b:1::/48"), "IPv6 本地 NAT64 过渡网段 64:ff9b:1::/48"},
+	{netip.MustParsePrefix("2002::/16"), "IPv6 6to4 过渡网段 2002::/16"},
+	{netip.MustParsePrefix("2001::/32"), "IPv6 Teredo 过渡网段 2001::/32"},
+	{netip.MustParsePrefix("100::/64"), "IPv6 丢弃网段 100::/64"},
+	{netip.MustParsePrefix("224.0.0.0/4"), "IPv4 组播网段 224.0.0.0/4"},
+	{netip.MustParsePrefix("ff00::/8"), "IPv6 组播网段 ff00::/8"},
+	{netip.MustParsePrefix("240.0.0.0/4"), "IPv4 保留网段 240.0.0.0/4"},
+	{netip.MustParsePrefix("255.255.255.255/32"), "IPv4 广播地址 255.255.255.255/32"},
+}
+
+// ParseAndValidateFakeIPCIDRs parses a comma- or newline-separated CIDR list and enforces strict
+// security boundaries: non-empty, max 16 entries, valid canonical CIDRs, no wildcard/overly-broad
+// masks (< /8), and zero overlap with loopback, link-local, cloud metadata, multicast, or transition ranges.
+func ParseAndValidateFakeIPCIDRs(raw string) ([]netip.Prefix, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, "", errors.New("代理 Fake-IP 网段不能为空")
+	}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\r", "\n")
+	var tokens []string
+	for _, line := range strings.Split(normalized, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		for _, part := range strings.Split(line, ",") {
+			tok := strings.TrimSpace(part)
+			if tok == "" {
+				return nil, "", errors.New("代理 Fake-IP 网段包含空项，请使用英文逗号分隔有效 CIDR")
+			}
+			tokens = append(tokens, tok)
+		}
+	}
+	if len(tokens) == 0 {
+		return nil, "", errors.New("代理 Fake-IP 网段不能为空")
+	}
+	if len(tokens) > MaxFakeIPCIDRCount {
+		return nil, "", fmt.Errorf("最多支持配置 %d 个代理 Fake-IP 网段", MaxFakeIPCIDRCount)
+	}
+
+	prefixes := make([]netip.Prefix, 0, len(tokens))
+	canonical := make([]string, 0, len(tokens))
+	seen := make(map[string]struct{}, len(tokens))
+	for _, tok := range tokens {
+		p, err := netip.ParsePrefix(tok)
+		if err != nil {
+			return nil, "", fmt.Errorf("无效的 CIDR 网段 %q，请填写标准格式（例如 198.18.0.0/15 或 fc00::/18）", tok)
+		}
+		if p.Addr().Is4In6() {
+			return nil, "", fmt.Errorf("不支持 IPv4 映射 IPv6 网段 %q，请直接填写标准 IPv4 CIDR", tok)
+		}
+		p = p.Masked()
+		if p.Bits() == 0 {
+			return nil, "", fmt.Errorf("不允许配置全网通配网段 %q（0.0.0.0/0 或 ::/0）", tok)
+		}
+		if p.Bits() < 8 {
+			return nil, "", fmt.Errorf("网段 %q 掩码过宽（最小允许 /8），存在安全风险", tok)
+		}
+		for _, rule := range forbiddenFakeIPOverlapPrefixes {
+			if p.Overlaps(rule.prefix) {
+				return nil, "", fmt.Errorf("网段 %q 与禁止放行的危险网段存在交集（%s）", tok, rule.label)
+			}
+		}
+		key := p.String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		prefixes = append(prefixes, p)
+		canonical = append(canonical, key)
+	}
+	return prefixes, strings.Join(canonical, ", "), nil
+}
+
 type blockedError struct {
-	userMsg string
-	detail  string
+	userMsg  string
+	adminMsg string
+	detail   string
 }
 
 func (e *blockedError) Error() string {
@@ -53,6 +271,14 @@ func (e *blockedError) Unwrap() error {
 
 func newBlockedError(userMsg, detail string) error {
 	return &blockedError{userMsg: userMsg, detail: detail}
+}
+
+func fakeIPStrictAdminMessage(ip netip.Addr) string {
+	addrHint := "198.18.x.x"
+	if ip.Unmap().Is6() {
+		addrHint = "fc00::/18"
+	}
+	return fmt.Sprintf("目标域名解析到了代理保留地址（%s）。如部署了透明代理（Fake-IP，如 sing-box / Clash / Mihomo），可前往「管理后台 → 系统 → 出站网络防护」切换为「兼容透明代理（Fake-IP）」", addrHint)
 }
 
 // UserMessage returns a sanitized, user-facing Chinese message for an SSRF block error
@@ -72,6 +298,20 @@ func UserMessage(err error) string {
 		return MsgBlockedSecurity
 	}
 	return ""
+}
+
+// AdminMessage returns an admin-facing diagnostic Chinese message for an SSRF block error.
+// When a strict-mode DNS lookup hits a transparent proxy Fake-IP range, this includes explicit
+// guidance to switch to transparent_proxy mode; for all other blocks it falls back to UserMessage.
+func AdminMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	var be *blockedError
+	if errors.As(err, &be) && strings.TrimSpace(be.adminMsg) != "" {
+		return be.adminMsg
+	}
+	return UserMessage(err)
 }
 
 type LookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -99,6 +339,10 @@ type Options struct {
 	// DisableProxy ignores HTTP_PROXY/HTTPS_PROXY and forces direct dialing through DialContext DNS Pinning.
 	DisableProxy bool
 
+	// Policy optionally overrides the process-wide global OutboundPolicy (primarily for isolated tests).
+	// When nil, every validation and dial dynamically reads GetGlobalPolicy() without locking.
+	Policy *OutboundPolicy
+
 	Timeout               time.Duration
 	DialTimeout           time.Duration
 	TLSHandshakeTimeout   time.Duration
@@ -122,6 +366,7 @@ var cloudMetadataPrefixes = mustParsePrefixes(
 	"100.100.100.200/32",  // Alibaba Cloud ECS IMDS (lies inside CGNAT 100.64.0.0/10)
 	"fe80::/10",           // IPv6 link-local
 	"fd00:ec2::254/128",   // AWS IPv6 IMDS
+	"fd20:ce::254/128",    // GCP IPv6 IMDS
 )
 
 var (
@@ -129,12 +374,13 @@ var (
 	ipv6LoopbackAddr     = netip.MustParseAddr("::1")
 )
 
-// alwaysBlockedPrefixes are permanently blocked regardless of AllowPrivate.
+// alwaysBlockedPrefixes are permanently blocked regardless of AllowPrivate or OutboundSSRFMode.
 var alwaysBlockedPrefixes = mustParsePrefixes(
 	"169.254.0.0/16",      // IPv4 link-local & cloud metadata
 	"100.100.100.200/32",  // Alibaba Cloud IMDS
 	"fe80::/10",           // IPv6 link-local
 	"fd00:ec2::254/128",   // AWS IPv6 IMDS
+	"fd20:ce::254/128",    // GCP IPv6 IMDS
 	"0.0.0.0/8",           // IPv4 unspecified / this-network
 	"::/128",              // IPv6 unspecified
 	"::/96",               // IPv4-compatible IPv6 (explicitly excludes ::1 loopback in IsAlwaysBlockedIP)
@@ -279,10 +525,24 @@ func IsBlockedIP(ip netip.Addr) bool {
 	return false
 }
 
+func matchesAnyPrefix(ip netip.Addr, prefixes []netip.Prefix) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	u := ip.Unmap()
+	for _, p := range prefixes {
+		if p.Contains(u) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateAlwaysBlockedHost(host string) error {
 	lower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if lower == "metadata.google.internal" || strings.HasSuffix(lower, ".metadata.google.internal") ||
-		lower == "metadata.goog" || strings.HasSuffix(lower, ".metadata.goog") {
+		lower == "metadata.goog" || strings.HasSuffix(lower, ".metadata.goog") ||
+		lower == "metadata.aws.internal" || lower == "instance-data" || lower == "instance-data.ec2.internal" {
 		slog.Warn("ssrfguard blocked metadata hostname", "host", host)
 		return newBlockedError(MsgBlockedSecurity, "metadata host blocked")
 	}
@@ -299,8 +559,10 @@ func validateAlwaysBlockedHost(host string) error {
 	return nil
 }
 
-// ValidateURL performs static validation of scheme, userinfo, hostname, literal IP, and port.
+// ValidateURL performs static validation of scheme, userinfo, hostname, literal IP, and port
+// under the active OutboundPolicy (strict | transparent_proxy | basic) and per-request opts.
 func ValidateURL(rawURL string, opts Options) (*url.URL, error) {
+	policy := effectivePolicy(opts)
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return nil, newBlockedError(MsgInvalidURL, "empty url")
@@ -314,7 +576,7 @@ func ValidateURL(rawURL string, opts Options) (*url.URL, error) {
 	case "https":
 		// always allowed
 	case "http":
-		if !opts.AllowInsecureHTTP && !(opts.AllowPrivate && opts.AllowHTTPForPrivate) {
+		if policy.Mode != ModeBasic && !opts.AllowInsecureHTTP && !(opts.AllowPrivate && opts.AllowHTTPForPrivate) {
 			return nil, newBlockedError(MsgPrivateNotAllowed, "only https:// endpoints are permitted")
 		}
 	default:
@@ -328,30 +590,32 @@ func ValidateURL(rawURL string, opts Options) (*url.URL, error) {
 		return nil, newBlockedError(MsgInvalidURL, "missing hostname")
 	}
 
-	if err := validatePort(u, scheme, opts); err != nil {
+	if err := validatePort(u, scheme, opts, policy); err != nil {
 		return nil, err
 	}
 	if err := validateAlwaysBlockedHost(host); err != nil {
 		return nil, err
 	}
 
-	if !opts.AllowPrivate {
-		if err := validatePublicHost(host); err != nil {
-			return nil, err
-		}
-	} else if scheme == "http" && !opts.AllowInsecureHTTP {
-		// When AllowPrivate && AllowHTTPForPrivate, reject literal non-private (public) IPs statically.
-		lower := strings.TrimSuffix(strings.ToLower(host), ".")
-		if ip, parseErr := netip.ParseAddr(lower); parseErr == nil {
-			if !IsAllowedPrivateIP(ip) {
-				return nil, newBlockedError(MsgPublicMustHTTPS, "public ip over http")
+	if policy.Mode != ModeBasic {
+		if !opts.AllowPrivate {
+			if err := validatePublicHost(host); err != nil {
+				return nil, err
+			}
+		} else if scheme == "http" && !opts.AllowInsecureHTTP {
+			// When AllowPrivate && AllowHTTPForPrivate, reject literal non-private (public) IPs statically.
+			lower := strings.TrimSuffix(strings.ToLower(host), ".")
+			if ip, parseErr := netip.ParseAddr(lower); parseErr == nil {
+				if !IsAllowedPrivateIP(ip) {
+					return nil, newBlockedError(MsgPublicMustHTTPS, "public ip over http")
+				}
 			}
 		}
 	}
 	return u, nil
 }
 
-func validatePort(u *url.URL, scheme string, opts Options) error {
+func validatePort(u *url.URL, scheme string, opts Options, policy OutboundPolicy) error {
 	rawPort := strings.TrimSpace(u.Port())
 	if rawPort == "" {
 		return nil
@@ -360,19 +624,19 @@ func validatePort(u *url.URL, scheme string, opts Options) error {
 	if err != nil || port < 1 || port > 65535 {
 		return newBlockedError(MsgInvalidURL, fmt.Sprintf("invalid port %q", rawPort))
 	}
-	// Permanently block all 22 high-risk infrastructure ports regardless of AllowPrivate.
+	// Permanently block all 22 high-risk infrastructure ports regardless of AllowPrivate or OutboundSSRFMode.
 	if _, blocked := sensitiveBlockedPorts[port]; blocked {
-		slog.Warn("ssrfguard blocked high-risk infrastructure port", "port", port)
+		slog.Warn("ssrfguard blocked high-risk infrastructure port", "port", port, "mode", policy.Mode)
 		return newBlockedError(MsgBlockedSecurity, fmt.Sprintf("port %d is blocked", port))
 	}
 	if port == 443 {
 		return nil
 	}
-	if port == 80 && (opts.AllowPrivate || (scheme == "http" && opts.AllowInsecureHTTP)) {
+	if port == 80 && (opts.AllowPrivate || policy.Mode == ModeBasic || (scheme == "http" && opts.AllowInsecureHTTP)) {
 		return nil
 	}
 	if port < 1024 {
-		slog.Warn("ssrfguard blocked privileged port", "port", port)
+		slog.Warn("ssrfguard blocked privileged port", "port", port, "mode", policy.Mode)
 		return newBlockedError(MsgBlockedSecurity, fmt.Sprintf("privileged port %d is blocked", port))
 	}
 	return nil
@@ -453,17 +717,36 @@ func validatePublicHost(host string) error {
 	return nil
 }
 
-func checkResolvedIP(rawIP netip.Addr, host, scheme string, isLiteral bool, opts Options) (netip.Addr, error) {
+func checkResolvedIP(rawIP netip.Addr, host, scheme string, isLiteral bool, opts Options, policy OutboundPolicy) (netip.Addr, error) {
 	if IsAlwaysBlockedIP(rawIP) {
-		slog.Warn("ssrfguard blocked permanently denied resolved IP", "host", host, "ip", rawIP.String())
+		slog.Warn("ssrfguard blocked permanently denied resolved IP", "host", host, "ip", rawIP.String(), "mode", policy.Mode)
 		return netip.Addr{}, newBlockedError(MsgBlockedSecurity, "permanently blocked ip")
 	}
 	ip := rawIP.Unmap()
+	if policy.Mode == ModeBasic {
+		return ip, nil
+	}
 	if !opts.AllowPrivate && IsBlockedIP(ip) {
-		if !isLiteral && opts.AllowFakeIPBenchmarkNet && fakeIPBenchmarkPrefix.Contains(ip) {
-			return ip, nil
+		allowedByFakeIP := false
+		if !isLiteral {
+			if policy.Mode == ModeTransparentProxy && matchesAnyPrefix(ip, policy.FakeIPPrefixes) {
+				allowedByFakeIP = true
+			} else if opts.AllowFakeIPBenchmarkNet && fakeIPBenchmarkPrefix.Contains(ip) {
+				allowedByFakeIP = true
+			}
 		}
-		return netip.Addr{}, newBlockedError(MsgPrivateNotAllowed, "private ip blocked")
+		if !allowedByFakeIP {
+			if !isLiteral && policy.Mode == ModeStrict && (matchesAnyPrefix(ip, defaultFakeIPPrefixes) || matchesAnyPrefix(ip, policy.FakeIPPrefixes)) {
+				slog.Warn("ssrfguard blocked DNS-resolved Fake-IP in strict mode; if transparent proxy (sing-box/Clash/Mihomo) is enabled, switch to transparent_proxy in Admin -> System -> Outbound Network Protection",
+					"host", host, "ip", ip.String(), "mode", policy.Mode)
+				return netip.Addr{}, &blockedError{
+					userMsg:  MsgPrivateNotAllowed,
+					adminMsg: fakeIPStrictAdminMessage(ip),
+					detail:   "fake-ip blocked in strict mode",
+				}
+			}
+			return netip.Addr{}, newBlockedError(MsgPrivateNotAllowed, "private ip blocked")
+		}
 	}
 	if strings.EqualFold(scheme, "http") && !opts.AllowInsecureHTTP {
 		if !opts.AllowPrivate || !opts.AllowHTTPForPrivate {
@@ -482,8 +765,9 @@ func ResolveAndCheckHost(ctx context.Context, host string, opts Options) ([]neti
 }
 
 // ResolveAndCheckHostForScheme resolves all IPs for host and verifies every resolved IP against
-// opts and scheme (enforcing AllowHTTPForPrivate strictly across 100% of resolved IPs).
+// opts, scheme, and the active OutboundPolicy (strict | transparent_proxy | basic).
 func ResolveAndCheckHostForScheme(ctx context.Context, host, scheme string, opts Options) ([]netip.Addr, error) {
+	policy := effectivePolicy(opts)
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return nil, newBlockedError(MsgInvalidURL, "empty host")
@@ -492,13 +776,13 @@ func ResolveAndCheckHostForScheme(ctx context.Context, host, scheme string, opts
 		return nil, err
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		checked, checkErr := checkResolvedIP(ip, host, scheme, true, opts)
+		checked, checkErr := checkResolvedIP(ip, host, scheme, true, opts, policy)
 		if checkErr != nil {
 			return nil, checkErr
 		}
 		return []netip.Addr{checked}, nil
 	}
-	if !opts.AllowPrivate {
+	if !opts.AllowPrivate && policy.Mode != ModeBasic {
 		if err := validatePublicHost(host); err != nil {
 			return nil, err
 		}
@@ -516,7 +800,7 @@ func ResolveAndCheckHostForScheme(ctx context.Context, host, scheme string, opts
 	}
 	verified := make([]netip.Addr, 0, len(ips))
 	for _, rawIP := range ips {
-		checked, checkErr := checkResolvedIP(rawIP, host, scheme, false, opts)
+		checked, checkErr := checkResolvedIP(rawIP, host, scheme, false, opts, policy)
 		if checkErr != nil {
 			return nil, checkErr
 		}
@@ -555,54 +839,62 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 		KeepAlive: 30 * time.Second,
 	}
 
-	baseTransport := &http.Transport{
-		Proxy:                 proxyFn,
-		TLSHandshakeTimeout:   opts.TLSHandshakeTimeout,
-		ResponseHeaderTimeout: opts.ResponseHeaderTimeout,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		IdleConnTimeout:       60 * time.Second,
-		TLSClientConfig:       opts.TLSClientConfig,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// When dialing a configured Homelab proxy, the target URL has already been
-			// validated & DNS-checked in safeRoundTripper before delegating to Transport.
-			if allowedProxyAddr, ok := ctx.Value(proxyCtxKey{}).(string); ok && allowedProxyAddr != "" && addr == allowedProxyAddr {
-				return dialer.DialContext(ctx, network, addr)
-			}
-
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, newBlockedError(MsgInvalidURL, fmt.Sprintf("invalid dial address %q", addr))
-			}
-			scheme, _ := ctx.Value(schemeCtxKey{}).(string)
-			if scheme == "" {
-				scheme = "https"
-			}
-			// Single-resolution DNS Pinning: resolve once, validate 100% of IPs against scheme & opts,
-			// and dial the verified IP literal directly (zero TOCTOU window).
-			ips, err := ResolveAndCheckHostForScheme(ctx, host, scheme, opts)
-			if err != nil {
-				return nil, err
-			}
-			var lastErr error
-			for _, ip := range ips {
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				if dialErr == nil {
-					return conn, nil
+	newTransport := func() *http.Transport {
+		var tlsCfg *tls.Config
+		if opts.TLSClientConfig != nil {
+			tlsCfg = opts.TLSClientConfig.Clone()
+		}
+		return &http.Transport{
+			Proxy:                 proxyFn,
+			TLSHandshakeTimeout:   opts.TLSHandshakeTimeout,
+			ResponseHeaderTimeout: opts.ResponseHeaderTimeout,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          32,
+			IdleConnTimeout:       60 * time.Second,
+			TLSClientConfig:       tlsCfg,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				// When dialing a configured Homelab proxy, the target URL has already been
+				// validated & DNS-checked in safeRoundTripper before delegating to Transport.
+				if allowedProxyAddr, ok := ctx.Value(proxyCtxKey{}).(string); ok && allowedProxyAddr != "" && addr == allowedProxyAddr {
+					return dialer.DialContext(ctx, network, addr)
 				}
-				lastErr = dialErr
-			}
-			if lastErr == nil {
-				lastErr = newBlockedError(MsgBlockedSecurity, "no reachable verified IP")
-			}
-			return nil, lastErr
-		},
+
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, newBlockedError(MsgInvalidURL, fmt.Sprintf("invalid dial address %q", addr))
+				}
+				scheme, _ := ctx.Value(schemeCtxKey{}).(string)
+				if scheme == "" {
+					scheme = "https"
+				}
+				// Single-resolution DNS Pinning: resolve once, validate 100% of IPs against scheme & opts,
+				// and dial the verified IP literal directly (zero TOCTOU window).
+				ips, err := ResolveAndCheckHostForScheme(ctx, host, scheme, opts)
+				if err != nil {
+					return nil, err
+				}
+				var lastErr error
+				for _, ip := range ips {
+					conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+					if dialErr == nil {
+						return conn, nil
+					}
+					lastErr = dialErr
+				}
+				if lastErr == nil {
+					lastErr = newBlockedError(MsgBlockedSecurity, "no reachable verified IP")
+				}
+				return nil, lastErr
+			},
+		}
 	}
 
 	rt := &safeRoundTripper{
-		opts:      opts,
-		proxyFn:   proxyFn,
-		transport: baseTransport,
+		opts:         opts,
+		proxyFn:      proxyFn,
+		newTransport: newTransport,
+		transport:    newTransport(),
+		policyGen:    globalPolicyGen.Load(),
 	}
 
 	return &http.Client{
@@ -665,15 +957,60 @@ func effectivePort(u *url.URL) string {
 }
 
 func (rt *safeRoundTripper) CloseIdleConnections() {
-	if rt != nil && rt.transport != nil {
-		rt.transport.CloseIdleConnections()
+	if rt == nil {
+		return
+	}
+	rt.mu.RLock()
+	tr := rt.transport
+	rt.mu.RUnlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
 	}
 }
 
 type safeRoundTripper struct {
-	opts      Options
-	proxyFn   func(*http.Request) (*url.URL, error)
+	opts         Options
+	proxyFn      func(*http.Request) (*url.URL, error)
+	newTransport func() *http.Transport
+
+	mu        sync.RWMutex
 	transport *http.Transport
+	policyGen uint64
+}
+
+func (rt *safeRoundTripper) currentTransport() *http.Transport {
+	if rt.opts.Policy != nil {
+		rt.mu.RLock()
+		tr := rt.transport
+		rt.mu.RUnlock()
+		return tr
+	}
+	curGen := globalPolicyGen.Load()
+	rt.mu.RLock()
+	if rt.policyGen == curGen && rt.transport != nil {
+		tr := rt.transport
+		rt.mu.RUnlock()
+		return tr
+	}
+	rt.mu.RUnlock()
+
+	rt.mu.Lock()
+	curGen = globalPolicyGen.Load()
+	if rt.policyGen == curGen && rt.transport != nil {
+		tr := rt.transport
+		rt.mu.Unlock()
+		return tr
+	}
+	old := rt.transport
+	fresh := rt.newTransport()
+	rt.transport = fresh
+	rt.policyGen = curGen
+	rt.mu.Unlock()
+
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+	return fresh
 }
 
 func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -715,7 +1052,7 @@ func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	// When not using a proxy, DNS resolution happens exactly once inside DialContext
 	// (single-resolution DNS Pinning with zero TOCTOU window).
 
-	return rt.transport.RoundTrip(req.Clone(ctx))
+	return rt.currentTransport().RoundTrip(req.Clone(ctx))
 }
 
 // ReadLimitedBody reads at most maxBytes from r, failing with ErrResponseTooLarge if exceeded.
