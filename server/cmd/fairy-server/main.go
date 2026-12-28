@@ -106,6 +106,11 @@ func main() {
 		slog.Error("bootstrap initial owner failed", "error", err)
 		os.Exit(1)
 	}
+	if cfg.Mode == config.ModeAll || cfg.Mode == config.ModeWorker {
+		if _, err := application.RunStartupRecovery(ctx); err != nil {
+			slog.Warn("startup recovery completed with error", "error", err)
+		}
+	}
 
 	if cfg.Mode == config.ModeWorker {
 		slog.Info("fairy-server started in worker mode")

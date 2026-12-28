@@ -251,6 +251,9 @@ func (s *AppState) patchMessageInBot(botID, messageID string, mutate func(*proto
 		return list, false
 	}
 
+	if s.ledger != nil {
+		_, _ = s.ledger.PatchMessage(botID, messageID, mutate)
+	}
 	s.mu.Lock()
 	if list, ok := s.cachedBotMessages[botID]; ok {
 		if next, changed := patchList(list); changed {

@@ -50,7 +50,7 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
 		return
 	}
-	resp, err := h.svc.Bootstrap(r.Context(), p.UserID)
+	resp, err := h.svc.BootstrapV25(r.Context(), p.UserID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

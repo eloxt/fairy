@@ -60,6 +60,10 @@ func FixedScheduleToolDefinitions() []llm.ToolDefinition {
 						"type":        "string",
 						"description": "Optional IANA timezone (e.g. 'Asia/Shanghai'). Defaults to the user's reported client timezone.",
 					},
+					"silent_if_no_change": map[string]any{
+						"type":        "boolean",
+						"description": "When true, turns this routine into silent monitoring: if nothing noteworthy or abnormal occurred, stay silent without bothering the user.",
+					},
 				},
 				"required": []string{"title", "instruction", "kind"},
 			},
@@ -135,6 +139,10 @@ func FixedScheduleToolDefinitions() []llm.ToolDefinition {
 						"type": "string",
 						"enum": []string{"active", "paused"},
 					},
+					"silent_if_no_change": map[string]any{
+						"type":        "boolean",
+						"description": "Enable or disable silent monitoring (no output when nothing noteworthy happened).",
+					},
 				},
 				"required": []string{"schedule_id"},
 			},
@@ -194,15 +202,16 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 	switch call.Name {
 	case "schedule_create":
 		var args struct {
-			Title          string                `json:"title"`
-			Instruction    string                `json:"instruction"`
-			Kind           protocol.ScheduleKind `json:"kind"`
-			RunAt          string                `json:"run_at"`
-			TimeOfDay      string                `json:"time_of_day"`
-			Weekdays       []int                 `json:"weekdays"`
-			DayOfMonth     *int                  `json:"day_of_month"`
-			LastDayOfMonth bool                  `json:"last_day_of_month"`
-			Timezone       string                `json:"timezone"`
+			Title            string                `json:"title"`
+			Instruction      string                `json:"instruction"`
+			Kind             protocol.ScheduleKind `json:"kind"`
+			RunAt            string                `json:"run_at"`
+			TimeOfDay        string                `json:"time_of_day"`
+			Weekdays         []int                 `json:"weekdays"`
+			DayOfMonth       *int                  `json:"day_of_month"`
+			LastDayOfMonth   bool                  `json:"last_day_of_month"`
+			Timezone         string                `json:"timezone"`
+			SilentIfNoChange *bool                 `json:"silent_if_no_change"`
 		}
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
 			return agent.ToolExecutionResult{Content: "invalid arguments: " + err.Error(), IsError: true}, err
@@ -216,17 +225,20 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 			u := parsed.UTC()
 			runAtPtr = &u
 		}
-		dto, err := p.svc.CreateSchedule(ctx, execCtx.UserID, protocol.CreateScheduleRequest{
-			BotID:          execCtx.BotID,
-			Title:          args.Title,
-			Instruction:    args.Instruction,
-			Kind:           args.Kind,
-			RunAt:          runAtPtr,
-			TimeOfDay:      args.TimeOfDay,
-			Weekdays:       args.Weekdays,
-			DayOfMonth:     args.DayOfMonth,
-			LastDayOfMonth: args.LastDayOfMonth,
-			Timezone:       args.Timezone,
+		dto, err := p.svc.CreateScheduleV25(ctx, execCtx.UserID, CreateScheduleRequestV25{
+			CreateScheduleRequest: protocol.CreateScheduleRequest{
+				BotID:          execCtx.BotID,
+				Title:          args.Title,
+				Instruction:    args.Instruction,
+				Kind:           args.Kind,
+				RunAt:          runAtPtr,
+				TimeOfDay:      args.TimeOfDay,
+				Weekdays:       args.Weekdays,
+				DayOfMonth:     args.DayOfMonth,
+				LastDayOfMonth: args.LastDayOfMonth,
+				Timezone:       args.Timezone,
+			},
+			SilentIfNoChange: args.SilentIfNoChange,
 		}, "chat", defaultTZ)
 		if err != nil {
 			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
@@ -239,17 +251,18 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 
 	case "schedule_update":
 		var args struct {
-			ScheduleID     string                   `json:"schedule_id"`
-			Title          *string                  `json:"title"`
-			Instruction    *string                  `json:"instruction"`
-			Kind           *protocol.ScheduleKind   `json:"kind"`
-			RunAt          *string                  `json:"run_at"`
-			TimeOfDay      *string                  `json:"time_of_day"`
-			Weekdays       *[]int                   `json:"weekdays"`
-			DayOfMonth     *int                     `json:"day_of_month"`
-			LastDayOfMonth *bool                    `json:"last_day_of_month"`
-			Timezone       *string                  `json:"timezone"`
-			Status         *protocol.ScheduleStatus `json:"status"`
+			ScheduleID       string                   `json:"schedule_id"`
+			Title            *string                  `json:"title"`
+			Instruction      *string                  `json:"instruction"`
+			Kind             *protocol.ScheduleKind   `json:"kind"`
+			RunAt            *string                  `json:"run_at"`
+			TimeOfDay        *string                  `json:"time_of_day"`
+			Weekdays         *[]int                   `json:"weekdays"`
+			DayOfMonth       *int                     `json:"day_of_month"`
+			LastDayOfMonth   *bool                    `json:"last_day_of_month"`
+			Timezone         *string                  `json:"timezone"`
+			Status           *protocol.ScheduleStatus `json:"status"`
+			SilentIfNoChange *bool                    `json:"silent_if_no_change"`
 		}
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
 			return agent.ToolExecutionResult{Content: "invalid arguments: " + err.Error(), IsError: true}, err
@@ -267,17 +280,20 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 			u := parsed.UTC()
 			runAtPtr = &u
 		}
-		dto, err := p.svc.UpdateSchedule(ctx, execCtx.UserID, strings.TrimSpace(args.ScheduleID), protocol.UpdateScheduleRequest{
-			Title:          args.Title,
-			Instruction:    args.Instruction,
-			Kind:           args.Kind,
-			RunAt:          runAtPtr,
-			TimeOfDay:      args.TimeOfDay,
-			Weekdays:       args.Weekdays,
-			DayOfMonth:     args.DayOfMonth,
-			LastDayOfMonth: args.LastDayOfMonth,
-			Timezone:       args.Timezone,
-			Status:         args.Status,
+		dto, err := p.svc.UpdateScheduleV25(ctx, execCtx.UserID, strings.TrimSpace(args.ScheduleID), UpdateScheduleRequestV25{
+			UpdateScheduleRequest: protocol.UpdateScheduleRequest{
+				Title:          args.Title,
+				Instruction:    args.Instruction,
+				Kind:           args.Kind,
+				RunAt:          runAtPtr,
+				TimeOfDay:      args.TimeOfDay,
+				Weekdays:       args.Weekdays,
+				DayOfMonth:     args.DayOfMonth,
+				LastDayOfMonth: args.LastDayOfMonth,
+				Timezone:       args.Timezone,
+				Status:         args.Status,
+			},
+			SilentIfNoChange: args.SilentIfNoChange,
 		})
 		if err != nil {
 			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
@@ -320,7 +336,7 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 			b := execCtx.BotID
 			botIDPtr = &b
 		}
-		list, err := p.svc.ListSchedules(ctx, execCtx.UserID, botIDPtr, false)
+		list, err := p.svc.ListSchedulesV25(ctx, execCtx.UserID, botIDPtr, false)
 		if err != nil {
 			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
 		}

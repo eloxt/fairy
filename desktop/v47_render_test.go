@@ -703,12 +703,12 @@ func TestHeadlessV47SettingsAccountAvatarPasswordSessionsAndSlimGeneral(t *testi
 		t.Fatalf("expected password change succeeded with toast, calls=%d texts=%v", changePwdCalls.Load(), tt.Texts())
 	}
 
-	// 4. Switch to Settings -> 通用: verify slimmed-down 2 groups, ZERO server URL, ZERO 切换左栏图标模式
+	// 4. Switch to Settings -> 通用: verify V5.2 groups, ZERO server URL, ZERO 切换左栏图标模式
 	if err := tt.Click("通用"); err != nil {
 		t.Fatalf("click 通用: %v", err)
 	}
 	tt.Frame()
-	for _, want := range []string{"外观与更新", "外观", "自动", "浅色", "深色", "自动检查更新", "快捷键", "全局唤起 Fairy", "重置"} {
+	for _, want := range []string{"外观", "自动", "浅色", "深色", "关于与更新", "自动检查更新", "快捷键", "全局唤起 Fairy", "重置"} {
 		if !tt.HasText(want) {
 			t.Fatalf("Settings -> 通用 missing %q, texts=%v", want, tt.Texts())
 		}

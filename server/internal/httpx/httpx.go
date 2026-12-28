@@ -62,11 +62,18 @@ func WriteError(w http.ResponseWriter, err error) {
 }
 
 func DecodeJSON(r *http.Request, dst any) error {
+	return DecodeJSONWithLimit(r, dst, 2<<20)
+}
+
+func DecodeJSONWithLimit(r *http.Request, dst any, maxBytes int64) error {
 	if r.Body == nil {
 		return NewError(http.StatusBadRequest, protocol.ErrBadRequest, "request body is required")
 	}
+	if maxBytes <= 0 {
+		maxBytes = 2 << 20
+	}
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
+	dec := json.NewDecoder(io.LimitReader(r.Body, maxBytes))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {

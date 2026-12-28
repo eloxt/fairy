@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -18,28 +19,32 @@ import (
 )
 
 const (
-	DefaultPollInterval            = 500 * time.Millisecond
-	DefaultTTLSweepInterval        = 1 * time.Hour
-	DefaultAttachmentGCInterval    = 15 * time.Minute
-	DefaultApprovalExpireInterval  = 60 * time.Second
-	DefaultOverflowGCInterval      = 1 * time.Hour
-	DefaultStaleScheduleRunTimeout = 10 * time.Minute
+	DefaultPollInterval             = 500 * time.Millisecond
+	DefaultTTLSweepInterval         = 1 * time.Hour
+	DefaultAttachmentGCInterval     = 15 * time.Minute
+	DefaultApprovalExpireInterval   = 60 * time.Second
+	DefaultOverflowGCInterval       = 1 * time.Hour
+	DefaultMemorySleepSweepInterval = 5 * time.Minute
+	DefaultMemorySleepStaleTimeout  = 10 * time.Minute
+	DefaultStaleScheduleRunTimeout  = 10 * time.Minute
 )
 
 // Worker executes asynchronous PostgreSQL SKIP LOCKED background jobs:
-// memory_extract, topic_compact, memory_embed, ttl_sweep, attachment_gc, approval_expire, and overflow_gc.
+// memory_extract, topic_compact, memory_embed, ttl_sweep, attachment_gc, approval_expire, overflow_gc,
+// memory_sleep_sweep, and memory_sleep_user.
 type Worker struct {
-	store           store.Store
-	router          *llm.Router
-	memSvc          *memory.Service
-	usageSvc        *usage.Service
-	attachmentGC    func(context.Context, time.Time) error
-	approvalExpire  func(context.Context, time.Time) error
-	scheduleReclaim func(context.Context, time.Time) error
-	schedulerRun    func(context.Context)
-	logger          *slog.Logger
-	pollInterval    time.Duration
-	nowFn           func() time.Time
+	store             store.Store
+	router            *llm.Router
+	memSvc            *memory.Service
+	sleepConsolidator *memory.SleepConsolidator
+	usageSvc          *usage.Service
+	attachmentGC      func(context.Context, time.Time) error
+	approvalExpire    func(context.Context, time.Time) error
+	scheduleReclaim   func(context.Context, time.Time) error
+	schedulerRun      func(context.Context)
+	logger            *slog.Logger
+	pollInterval      time.Duration
+	nowFn             func() time.Time
 
 	overflowGCMu      sync.RWMutex
 	lastOverflowGCAt  *time.Time
@@ -80,6 +85,10 @@ func (w *Worker) SetScheduleReclaim(fn func(context.Context, time.Time) error) {
 
 func (w *Worker) SetScheduler(fn func(context.Context)) {
 	w.schedulerRun = fn
+}
+
+func (w *Worker) SetSleepConsolidator(sc *memory.SleepConsolidator) {
+	w.sleepConsolidator = sc
 }
 
 // OverflowGCStats returns the latest overflow_gc run telemetry for admin status reporting (OPS-4).
@@ -127,6 +136,9 @@ func (w *Worker) Run(ctx context.Context) {
 	overflowGCTicker := time.NewTicker(DefaultOverflowGCInterval)
 	defer overflowGCTicker.Stop()
 
+	memorySleepSweepTicker := time.NewTicker(DefaultMemorySleepSweepInterval)
+	defer memorySleepSweepTicker.Stop()
+
 	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 		Kind:      store.JobKindTTLSweep,
 		DedupeKey: "ttl_sweep",
@@ -148,6 +160,12 @@ func (w *Worker) Run(ctx context.Context) {
 	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 		Kind:      store.JobKindOverflowGC,
 		DedupeKey: "overflow_gc",
+		Payload:   json.RawMessage(`{}`),
+		RunAfter:  w.now(),
+	})
+	_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindMemorySleepSweep,
+		DedupeKey: "memory_sleep_sweep",
 		Payload:   json.RawMessage(`{}`),
 		RunAfter:  w.now(),
 	})
@@ -181,6 +199,13 @@ func (w *Worker) Run(ctx context.Context) {
 			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
 				Kind:      store.JobKindOverflowGC,
 				DedupeKey: "overflow_gc",
+				Payload:   json.RawMessage(`{}`),
+				RunAfter:  w.now(),
+			})
+		case <-memorySleepSweepTicker.C:
+			_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+				Kind:      store.JobKindMemorySleepSweep,
+				DedupeKey: "memory_sleep_sweep",
 				Payload:   json.RawMessage(`{}`),
 				RunAfter:  w.now(),
 			})
@@ -277,6 +302,10 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 				"duration_ms", time.Since(start).Milliseconds(),
 			)
 		}
+	case store.JobKindMemorySleepSweep:
+		execErr = w.handleMemorySleepSweep(ctx, now)
+	case store.JobKindMemorySleepUser:
+		execErr = w.handleMemorySleepUser(ctx, *job, now)
 	default:
 		execErr = fmt.Errorf("unknown bg_job kind: %s", job.Kind)
 	}
@@ -367,6 +396,10 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		msgIDs = append(msgIDs, m.ID)
 	}
 	attMap, _ := w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
+	userTZ := chatctx.DefaultTimeClueTimezone
+	if u, uErr := w.store.GetUserByID(ctx, payload.UserID); uErr == nil {
+		userTZ = chatctx.ResolveTimezone(u.Timezone)
+	}
 
 	hasUserMsg := false
 	var maxSeq int64
@@ -407,6 +440,11 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 				}
 			}
 		}
+		if m.Role == protocol.MessageRoleUser && len(m.TimeClues) > 0 {
+			if clueNote := chatctx.FormatTimeCluesForExtraction(m, userTZ); clueNote != "" {
+				lineContent = lineContent + " " + clueNote
+			}
+		}
 		userPrompt.WriteString(fmt.Sprintf("[id=%s role=%s] %s\n", m.ID, m.Role, lineContent))
 	}
 	if !hasUserMsg {
@@ -429,7 +467,8 @@ Rules:
 - source_message_id MUST refer to a message with role=user.
 - source_quote MUST be a verbatim substring from that user message.
 - If a new statement updates or contradicts an existing active memory listed above, set action="update" and target_memory_id to that memory's id.
-- Never invent numbers, dates, URLs, emails, or file paths not present in the user message.
+- When a user message includes frozen time_clues (e.g. [sent_date=..., time_clues: “下周五”=2026-12-18]), ALWAYS write absolute YYYY-MM-DD dates in content instead of relative words, and for temporary dated plans/trips set expires_at to the end of that absolute end date (RFC3339).
+- Never invent numbers, dates, URLs, emails, or file paths not present in the user message or its frozen time_clues.
 - If there are no durable facts to extract, return [].`
 
 	botID := payload.BotID
@@ -812,4 +851,61 @@ func parseTopicCompactResponse(raw string) (string, []string) {
 		return strings.TrimSpace(parsed.Summary), parsed.KeyEntities
 	}
 	return strings.TrimSpace(cleaned), nil
+}
+
+func (w *Worker) handleMemorySleepSweep(ctx context.Context, now time.Time) error {
+	pol := memory.LoadSleepPolicy(ctx, w.store)
+	if !pol.Enabled {
+		return nil
+	}
+	if now.IsZero() {
+		now = w.now()
+	}
+
+	// Step 1: Heal any stale/interrupted running sleep runs (heartbeat older than 10m).
+	staleBefore := now.Add(-DefaultMemorySleepStaleTimeout)
+	if healed, err := w.store.HealInterruptedSleepRuns(ctx, staleBefore, now); err != nil {
+		w.logger.Warn("heal interrupted memory sleep runs failed", "error", err)
+	} else if healed > 0 {
+		w.logger.Info("healed interrupted memory sleep runs", "count", healed)
+	}
+
+	// Step 2: Fairly select up to max_users_per_tick active users past their local daily_time.
+	dueUsers, err := w.store.ListMemorySleepDueUsers(ctx, now, pol.DailyTime, pol.ConsecutiveFailBackoff, pol.MaxUsersPerTick)
+	if err != nil {
+		return err
+	}
+	for _, u := range dueUsers {
+		tz := chatctx.ResolveTimezone(u.Timezone)
+		loc, lErr := time.LoadLocation(tz)
+		if lErr != nil {
+			loc = time.FixedZone("CST", 8*3600)
+		}
+		runDate := now.In(loc).Format("2006-01-02")
+		payload, _ := json.Marshal(map[string]string{"user_id": u.ID})
+		_, _ = w.store.EnqueueJob(ctx, store.BGJob{
+			Kind:      store.JobKindMemorySleepUser,
+			DedupeKey: fmt.Sprintf("sleep:%s:%s", u.ID, runDate),
+			Payload:   payload,
+			RunAfter:  now,
+		})
+	}
+	return nil
+}
+
+func (w *Worker) handleMemorySleepUser(ctx context.Context, job store.BGJob, now time.Time) error {
+	if w.sleepConsolidator == nil {
+		return nil
+	}
+	var payload struct {
+		UserID string `json:"user_id"`
+	}
+	if err := json.Unmarshal(job.Payload, &payload); err != nil {
+		return fmt.Errorf("decode memory_sleep_user payload: %w", err)
+	}
+	if strings.TrimSpace(payload.UserID) == "" {
+		return errors.New("memory_sleep_user payload missing user_id")
+	}
+	_, err := w.sleepConsolidator.RunForUser(ctx, strings.TrimSpace(payload.UserID), store.MemorySleepTriggerScheduled, now)
+	return err
 }

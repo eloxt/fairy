@@ -2,13 +2,21 @@
   "name": "Fairy",
   "slug": "fairy",
   "identifier": "com.eloxt.fairy",
-  "version": "1.0.0",
+  "version": "2.5.0",
   "copyright": "Copyright © 2026 Fairy",
   "icon": "assets/icon.png",
   "main": ".",
   "out": "dist",
   "macos": {
-    "minimumSystemVersion": "13.0"
+    "minimumSystemVersion": "13.0",
+    "infoPlist": {
+      "CFBundleDevelopmentRegion": "zh_CN",
+      "LSMinimumSystemVersion": "13.0",
+      "NSScreenCaptureUsageDescription": "Fairy 需要屏幕录制权限以便在你明确允许时查看当前屏幕内容。",
+      "NSUserNotificationAlertStyle": "alert"
+    }
   },
-  "windows": {}
+  "windows": {
+    "installDirName": "Fairy"
+  }
 }

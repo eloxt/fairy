@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/eloxt/fairy/desktop/clienttools"
+	"github.com/eloxt/fairy/desktop/quickchat"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -32,15 +33,19 @@ const (
 	DefaultThinkingStatus = "正在思考…"
 )
 
-// StripHiddenProtocolTags defensively removes <fairy_status>...</fairy_status> and
-// <fairy_internal>...</fairy_internal> protocol blocks (including any unclosed trailing prefix)
-// so internal status protocol tags can never leak into assistant chat bubbles.
+// StripHiddenProtocolTags defensively removes <fairy_status>...</fairy_status>,
+// <fairy_internal>...</fairy_internal>, <fairy_notification>...</fairy_notification>,
+// and <fairy_no_output/> protocol blocks (including any unclosed trailing prefix)
+// so internal status/notification/no-output protocol tags can never leak into assistant chat bubbles.
 func StripHiddenProtocolTags(raw string) string {
 	if raw == "" || !strings.Contains(raw, "<fairy_") {
 		return raw
 	}
 	s := raw
-	for _, tag := range []string{"fairy_status", "fairy_internal"} {
+	for _, selfClosing := range []string{"<fairy_no_output/>", "<fairy_no_output />"} {
+		s = strings.ReplaceAll(s, selfClosing, "")
+	}
+	for _, tag := range []string{"fairy_status", "fairy_internal", "fairy_notification"} {
 		openTag := "<" + tag + ">"
 		closeTag := "</" + tag + ">"
 		for {
@@ -55,11 +60,19 @@ func StripHiddenProtocolTags(raw string) string {
 			}
 			s = s[:start] + s[start+len(openTag)+end+len(closeTag):]
 		}
-		// Strip partial opening tag at the tail (e.g. "<fairy_sta").
-		if idx := strings.LastIndex(s, "<"); idx >= 0 {
-			tail := s[idx:]
-			if strings.HasPrefix(openTag, tail) || strings.HasPrefix(closeTag, tail) {
+	}
+	// Strip partial opening or closing protocol tag at the tail (e.g. "<fairy_sta", "<fairy_no_o", "<fairy_noti").
+	if idx := strings.LastIndex(s, "<"); idx >= 0 {
+		tail := s[idx:]
+		for _, candidate := range []string{
+			"<fairy_status>", "</fairy_status>",
+			"<fairy_internal>", "</fairy_internal>",
+			"<fairy_notification>", "</fairy_notification>",
+			"<fairy_no_output/>", "<fairy_no_output />",
+		} {
+			if strings.HasPrefix(candidate, tail) {
 				s = s[:idx]
+				break
 			}
 		}
 	}
@@ -84,12 +97,12 @@ func hasReceiptToolTraces(traces []protocol.ToolTraceDTO) bool {
 // ActiveRunStream holds live reactive signals for one streaming assistant generation.
 // Keyed per bot_id so multiple bots stream concurrently while each bot enforces single-flight.
 type ActiveRunStream struct {
-	mu             sync.RWMutex
-	BotID          string
-	RunID          string
-	UserMsgID      string
-	AssistantMsgID string
-	LastEventID    string
+	mu              sync.RWMutex
+	BotID           string
+	RunID           string
+	UserMsgID       string
+	AssistantMsgID  string
+	LastEventID     string
 	streamedText    string
 	toolStatus      string
 	statusText      string
@@ -252,22 +265,26 @@ type MemoryConflictDraft struct {
 
 // MemoryPanelState holds reactive data for either Global or Bot memory views.
 type MemoryPanelState struct {
-	Memories  *ui.Signal[[]protocol.MemoryDTO]
-	Budget    *ui.Signal[protocol.MemoryBudgetDTO]
-	Revisions *ui.Signal[[]protocol.MemoryRevisionDTO]
-	Blocklist *ui.Signal[[]protocol.MemoryBlocklistDTO]
-	Error     *ui.Signal[string]
-	Warning   *ui.Signal[string]
+	Memories   *ui.Signal[[]protocol.MemoryDTO]
+	MemoryMeta *ui.Signal[map[string]MemoryV25Meta]
+	Budget     *ui.Signal[protocol.MemoryBudgetDTO]
+	Revisions  *ui.Signal[[]protocol.MemoryRevisionDTO]
+	Blocklist  *ui.Signal[[]protocol.MemoryBlocklistDTO]
+	Loading    *ui.Signal[bool]
+	Error      *ui.Signal[string]
+	Warning    *ui.Signal[string]
 }
 
 func newMemoryPanelState() *MemoryPanelState {
 	return &MemoryPanelState{
-		Memories:  ui.NewSignalFunc([]protocol.MemoryDTO(nil), nil),
-		Budget:    ui.NewSignal(protocol.MemoryBudgetDTO{MaxTokens: 2500, MaxCount: 100, SoftMaxTokens: 3000, SoftMaxCount: 120}),
-		Revisions: ui.NewSignalFunc([]protocol.MemoryRevisionDTO(nil), nil),
-		Blocklist: ui.NewSignalFunc([]protocol.MemoryBlocklistDTO(nil), nil),
-		Error:     ui.NewSignal(""),
-		Warning:   ui.NewSignal(""),
+		Memories:   ui.NewSignalFunc([]protocol.MemoryDTO(nil), nil),
+		MemoryMeta: ui.NewSignalFunc(map[string]MemoryV25Meta{}, nil),
+		Budget:     ui.NewSignal(protocol.MemoryBudgetDTO{MaxTokens: 2500, MaxCount: 100, SoftMaxTokens: 3000, SoftMaxCount: 120}),
+		Revisions:  ui.NewSignalFunc([]protocol.MemoryRevisionDTO(nil), nil),
+		Blocklist:  ui.NewSignalFunc([]protocol.MemoryBlocklistDTO(nil), nil),
+		Loading:    ui.NewSignal(false),
+		Error:      ui.NewSignal(""),
+		Warning:    ui.NewSignal(""),
 	}
 }
 
@@ -336,11 +353,13 @@ type AppState struct {
 	cachedGate          AuthGate
 	cachedOfflineMode   bool
 	cachedBots          []protocol.BotDTO
+	botsCacheSynced     bool
 	cachedBotSections   []protocol.BotSectionDTO
 	cachedSelectedBotID string
 	cachedMessagesBotID string
 	cachedMessages      []protocol.MessageDTO
 	cachedBotMessages   map[string][]protocol.MessageDTO
+	ledger              *MessageLedger
 	cachedConflict      *MemoryConflictDraft
 	avatarSeq             uint64
 	avatarCacheKey        string
@@ -365,6 +384,12 @@ type AppState struct {
 	questionInFlight          map[string]bool
 	connCacheGen              uint64
 	cachedSchedules           protocol.ListSchedulesResponse
+	cachedScheduleMeta        map[string]ScheduleV25Meta
+	cachedScheduledSends      map[string]ScheduledSendDTO
+	cachedRateLimitFails      map[string]RateLimitFailureInfo
+	scheduledSendInFlight     map[string]bool
+	memoryRestoreInFlight     map[string]bool
+	memoryRevertInFlight      map[string]bool
 	schedCacheGen             uint64
 	prefs                     LocalPrefs
 	clientInstanceID          string
@@ -383,16 +408,21 @@ type AppState struct {
 	OnUnreadChanged           func(totalUnread int64)
 	OnBotDeleted              func(botID string)
 	HasOpenWindowForBot       func(botID string) bool
+	OnVanishGuarded           func(botID string, preservedIDs []string)
 
 	// --- Reactive Signals ---
 	ServerURL           *ui.Signal[string]
 	GlobalShortcut      *ui.Signal[string]
+	QuickChatShortcut   *ui.Signal[string]
 	AutoUpdate          *ui.Signal[bool]
 	Appearance          *ui.Signal[string]
 	SidebarWidth        *ui.Signal[float32]
 	SidebarCompact      *ui.Signal[bool]
 	InspectorWidth      *ui.Signal[float32]
 	CollapsedSectionIDs *ui.Signal[map[string]bool]
+	QuietHoursEnabled   *ui.Signal[bool]
+	QuietHoursStart     *ui.Signal[int]
+	QuietHoursEnd       *ui.Signal[int]
 
 	Gate        *ui.Signal[AuthGate]
 	CurrentUser *ui.Signal[*protocol.UserDTO]
@@ -417,18 +447,24 @@ type AppState struct {
 	HighlightedApprovalID *ui.Signal[string]
 	QuoteTarget           *ui.Signal[*protocol.MessageDTO]
 	ComposerText          *ui.Signal[string]
-	RetryableMsgIDs       *ui.Signal[map[string]bool] // userMsgIDs eligible for Retry (failed or 0-char stopped)
-	StreamingBotIDs       *ui.Signal[map[string]bool] // botIDs currently generating (drives sidebar Spinner & composer Stop)
+	RetryableMsgIDs       *ui.Signal[map[string]bool]                 // userMsgIDs eligible for Retry (failed or 0-char stopped)
+	RateLimitFailures     *ui.Signal[map[string]RateLimitFailureInfo] // userMsgID -> rate-limit metadata for auto-resume pill
+	StreamingBotIDs       *ui.Signal[map[string]bool]                 // botIDs currently generating (drives sidebar Spinner & composer Stop)
 	ActiveRunVersion      *ui.Signal[int]             // bumped when activeRuns map changes so chat re-reads current bot's stream
 
 	GlobalMemory   *MemoryPanelState
 	BotMemory      *MemoryPanelState
 	MemoryConflict *ui.Signal[*MemoryConflictDraft]
 
-	// Schedules (V2.3)
-	Schedules        *ui.Signal[protocol.ListSchedulesResponse]
-	SchedulesLoading *ui.Signal[bool]
-	SchedulesError   *ui.Signal[string]
+	// Schedules & Scheduled Sends (V2.3 / V2.5-A)
+	Schedules            *ui.Signal[protocol.ListSchedulesResponse]
+	ScheduleMeta         *ui.Signal[map[string]ScheduleV25Meta]
+	BotScheduledSends    *ui.Signal[map[string]ScheduledSendDTO]
+	ScheduledSendBusyIDs *ui.Signal[map[string]bool]
+	MemoryRestoreBusyIDs *ui.Signal[map[string]bool]
+	MemoryRevertBusyIDs  *ui.Signal[map[string]bool]
+	SchedulesLoading     *ui.Signal[bool]
+	SchedulesError       *ui.Signal[string]
 
 	// Usage, Connections & Admin
 	ConnectionsOverview    *ui.Signal[*protocol.ConnectionsOverviewResponse]
@@ -444,6 +480,7 @@ type AppState struct {
 	AdminEmbeddingConfig   *ui.Signal[*AdminEmbeddingConfigDTO]
 	AdminWebSearchConfig   *ui.Signal[*protocol.WebSearchConfigDTO]
 	AdminSettings          *ui.Signal[*protocol.SystemSettingsDTO]
+	AdminMemorySleep       *ui.Signal[*SystemSettingsV25Meta]
 	AdminUsage             *ui.Signal[*protocol.AdminUsageResponse]
 	AdminOAuthApps         *ui.Signal[[]protocol.AdminOAuthAppDTO]
 	AdminMCPServers        *ui.Signal[[]protocol.MCPServerDTO]
@@ -452,13 +489,17 @@ type AppState struct {
 
 func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *AppState {
 	prefs := LocalPrefs{
-		ServerURL:      ResolveServerURL("", os.Getenv(ServerURLEnvVar)),
-		GlobalShortcut: "CommandOrControl+Shift+F",
-		AutoUpdate:     true,
-		Appearance:     "auto",
-		SidebarWidth:   DefaultSidebarWidth,
-		SidebarCompact: false,
-		InspectorWidth: DefaultInspectorWidth,
+		ServerURL:         ResolveServerURL("", os.Getenv(ServerURLEnvVar)),
+		GlobalShortcut:    "CommandOrControl+Shift+F",
+		QuickChatShortcut: quickchat.DefaultShortcutForPlatform(""),
+		AutoUpdate:        true,
+		Appearance:        "auto",
+		SidebarWidth:      DefaultSidebarWidth,
+		SidebarCompact:    false,
+		InspectorWidth:    DefaultInspectorWidth,
+		QuietHoursEnabled: false,
+		QuietHoursStart:   DefaultQuietHoursStart,
+		QuietHoursEnd:     DefaultQuietHoursEnd,
 	}
 	if localStore != nil {
 		if loaded, err := localStore.LoadPrefs(); err == nil {
@@ -505,6 +546,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		deletedBots:               make(map[string]bool),
 		deletedSections:           make(map[string]bool),
 		cachedBotMessages:         make(map[string][]protocol.MessageDTO),
+		ledger:                    NewMessageLedger(),
 		thumbBytes:                make(map[string][]byte),
 		thumbETags:                make(map[string]string),
 		thumbBotIDs:               make(map[string]string),
@@ -517,6 +559,12 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		approvalTerminal:          make(map[string]bool),
 		approvalProgress:          make(map[string]protocol.ApprovalProgressEventData),
 		questionInFlight:          make(map[string]bool),
+		cachedScheduleMeta:        make(map[string]ScheduleV25Meta),
+		cachedScheduledSends:      make(map[string]ScheduledSendDTO),
+		cachedRateLimitFails:      make(map[string]RateLimitFailureInfo),
+		scheduledSendInFlight:     make(map[string]bool),
+		memoryRestoreInFlight:     make(map[string]bool),
+		memoryRevertInFlight:      make(map[string]bool),
 		clientInstanceID:          clientInstanceID,
 		cachedLocalTools:          defaultLocalTools.Clone(),
 		bgCtx:                     bgCtx,
@@ -527,12 +575,16 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		prefs:                     prefs,
 		ServerURL:                 ui.NewSignal(prefs.ServerURL),
 		GlobalShortcut:            ui.NewSignal(prefs.GlobalShortcut),
+		QuickChatShortcut:         ui.NewSignal(prefs.QuickChatShortcut),
 		AutoUpdate:                ui.NewSignal(prefs.AutoUpdate),
 		Appearance:                ui.NewSignal(normalizeAppearance(prefs.Appearance)),
 		SidebarWidth:              ui.NewSignal(prefs.SidebarWidth),
 		SidebarCompact:            ui.NewSignal(prefs.SidebarCompact),
 		InspectorWidth:            ui.NewSignal(prefs.InspectorWidth),
 		CollapsedSectionIDs:       ui.NewSignalFunc(collapsedMap, nil),
+		QuietHoursEnabled:         ui.NewSignal(prefs.QuietHoursEnabled),
+		QuietHoursStart:           ui.NewSignal(NormalizeQuietHour(prefs.QuietHoursStart, DefaultQuietHoursStart)),
+		QuietHoursEnd:             ui.NewSignal(NormalizeQuietHour(prefs.QuietHoursEnd, DefaultQuietHoursEnd)),
 		Gate:                      ui.NewSignal(GateLogin),
 		CurrentUser:               ui.NewSignal[*protocol.UserDTO](nil),
 		UserAvatar:                ui.NewSignalFunc(UserAvatarSnapshot{}, userAvatarSnapshotEqual),
@@ -554,12 +606,18 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		QuoteTarget:           ui.NewSignal[*protocol.MessageDTO](nil),
 		ComposerText:          ui.NewSignal(""),
 		RetryableMsgIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
+		RateLimitFailures:     ui.NewSignalFunc(map[string]RateLimitFailureInfo{}, nil),
 		StreamingBotIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
 		ActiveRunVersion:      ui.NewSignal(0),
 		GlobalMemory:          newMemoryPanelState(),
 		BotMemory:             newMemoryPanelState(),
 		MemoryConflict:        ui.NewSignal[*MemoryConflictDraft](nil),
 		Schedules:             ui.NewSignalFunc(protocol.ListSchedulesResponse{}, nil),
+		ScheduleMeta:          ui.NewSignalFunc(map[string]ScheduleV25Meta{}, nil),
+		BotScheduledSends:     ui.NewSignalFunc(map[string]ScheduledSendDTO{}, nil),
+		ScheduledSendBusyIDs:  ui.NewSignalFunc(map[string]bool{}, nil),
+		MemoryRestoreBusyIDs:  ui.NewSignalFunc(map[string]bool{}, nil),
+		MemoryRevertBusyIDs:   ui.NewSignalFunc(map[string]bool{}, nil),
 		SchedulesLoading:      ui.NewSignal(false),
 		SchedulesError:        ui.NewSignal(""),
 		ConnectionsOverview:    ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
@@ -575,6 +633,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		AdminEmbeddingConfig:   ui.NewSignal[*AdminEmbeddingConfigDTO](nil),
 		AdminWebSearchConfig:   ui.NewSignal[*protocol.WebSearchConfigDTO](nil),
 		AdminSettings:          ui.NewSignal[*protocol.SystemSettingsDTO](nil),
+		AdminMemorySleep:       ui.NewSignal[*SystemSettingsV25Meta](nil),
 		AdminUsage:             ui.NewSignal[*protocol.AdminUsageResponse](nil),
 		AdminOAuthApps:         ui.NewSignalFunc([]protocol.AdminOAuthAppDTO(nil), nil),
 		AdminMCPServers:        ui.NewSignalFunc([]protocol.MCPServerDTO(nil), nil),
@@ -589,7 +648,17 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	client.SetOnAuthRevoked(func(code protocol.ErrorCode, message string) {
 		st.HandleAccountRevoked(code, message)
 	})
+	st.ledger.SetOnVanishGuarded(func(botID string, preservedIDs []string) {
+		if st.OnVanishGuarded != nil {
+			st.OnVanishGuarded(botID, preservedIDs)
+		}
+	})
 	return st
+}
+
+// Ledger returns the desktop MessageLedger enforcing monotonic timeline updates and VanishGuard.
+func (s *AppState) Ledger() *MessageLedger {
+	return s.ledger
 }
 
 // fallbackUIMu serializes headless/test Signal mutations across all AppState instances in the
@@ -784,6 +853,7 @@ func (s *AppState) setCachedBots(list []protocol.BotDTO) {
 	cp := append([]protocol.BotDTO(nil), list...)
 	s.mu.Lock()
 	s.cachedBots = cp
+	s.botsCacheSynced = true
 	s.mu.Unlock()
 }
 
@@ -858,6 +928,7 @@ func (s *AppState) upsertCachedBot(b protocol.BotDTO) {
 	}
 	sortBots(list)
 	s.cachedBots = list
+	s.botsCacheSynced = true
 	s.mu.Unlock()
 }
 
@@ -888,6 +959,9 @@ func (s *AppState) deleteCachedBot(botID string) (nextID string, wasSelected boo
 
 func (s *AppState) setCachedMessages(botID string, msgs []protocol.MessageDTO) {
 	cp := append([]protocol.MessageDTO(nil), msgs...)
+	if s.ledger != nil && botID != "" {
+		cp = s.ledger.SetHydratedCache(botID, cp)
+	}
 	s.mu.Lock()
 	s.cachedMessagesBotID = botID
 	s.cachedMessages = cp
@@ -903,6 +977,9 @@ func (s *AppState) setCachedBotMessages(botID string, msgs []protocol.MessageDTO
 		return
 	}
 	cp := append([]protocol.MessageDTO(nil), msgs...)
+	if s.ledger != nil {
+		s.ledger.ReplaceSnapshot(botID, cp)
+	}
 	s.mu.Lock()
 	if s.cachedBotMessages == nil {
 		s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
@@ -915,11 +992,19 @@ func (s *AppState) mergeCachedBotMessages(botID string, incoming []protocol.Mess
 	if botID == "" {
 		return
 	}
+	var next []protocol.MessageDTO
+	if s.ledger != nil {
+		next = s.ledger.ApplyLiveWrite(botID, incoming...)
+	}
 	s.mu.Lock()
 	if s.cachedBotMessages == nil {
 		s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
 	}
-	s.cachedBotMessages[botID] = mergeMessagesBySeq(s.cachedBotMessages[botID], incoming)
+	if len(next) > 0 {
+		s.cachedBotMessages[botID] = next
+	} else {
+		s.cachedBotMessages[botID] = mergeMessagesBySeq(s.cachedBotMessages[botID], incoming)
+	}
 	s.mu.Unlock()
 }
 
@@ -948,6 +1033,9 @@ func (s *AppState) mergeCachedMessagesIfSelected(botID string, incoming []protoc
 func (s *AppState) removeCachedMessage(botID, msgID string) {
 	if msgID == "" {
 		return
+	}
+	if s.ledger != nil {
+		s.ledger.MarkTombstone(botID, msgID)
 	}
 	s.mu.Lock()
 	if botID == "" || s.cachedMessagesBotID == botID {
@@ -1017,9 +1105,24 @@ func (s *AppState) SelectedBot() *protocol.BotDTO {
 	return nil
 }
 
-// BotByID reads a BotDTO snapshot without subscribing to the Bots slice.
+// BotByID reads a BotDTO snapshot from the mutex-protected bot cache without subscribing to UI signals.
+// Only if the mutex-protected cache has never been populated (e.g. headless unit tests writing
+// Bots.Set directly without SetBots/Bootstrap) does it fall back to Bots.Peek().
 func (s *AppState) BotByID(id string) *protocol.BotDTO {
 	if id == "" {
+		return nil
+	}
+	s.mu.RLock()
+	synced := s.botsCacheSynced
+	for _, b := range s.cachedBots {
+		if b.ID == id {
+			cp := b
+			s.mu.RUnlock()
+			return &cp
+		}
+	}
+	s.mu.RUnlock()
+	if synced {
 		return nil
 	}
 	for _, b := range s.Bots.Peek() {
@@ -1114,6 +1217,9 @@ func (s *AppState) peekBotState(botID string) *BotChatState {
 }
 
 func (s *AppState) deleteBotState(botID string) {
+	if s.ledger != nil {
+		s.ledger.ResetBot(botID)
+	}
 	s.mu.Lock()
 	delete(s.botStates, botID)
 	s.mu.Unlock()
@@ -1163,6 +1269,76 @@ func (s *AppState) UpdateGeneralPrefs(shortcut string, autoUpdate bool) error {
 	return s.UpdatePrefs("", shortcut, autoUpdate)
 }
 
+// AutoUpdateEnabled returns the single-source SQLite-backed AutoUpdate preference safely from any goroutine.
+func (s *AppState) AutoUpdateEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	on := s.prefs.AutoUpdate
+	s.mu.RUnlock()
+	return on
+}
+
+// SkippedUpdateVersion returns the persisted non-mandatory update version skipped by the user.
+func (s *AppState) SkippedUpdateVersion() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	v := s.prefs.SkippedUpdateVersion
+	s.mu.RUnlock()
+	return v
+}
+
+// SetSkippedUpdateVersion persists the skipped update semver in SQLite AppPreferences.
+func (s *AppState) SetSkippedUpdateVersion(ver string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.prefs.SkippedUpdateVersion = strings.TrimPrefix(strings.TrimSpace(ver), "v")
+	p := s.prefs
+	s.mu.Unlock()
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// LastUpdateCheckAt returns the timestamp of the last successful update check (zero if never).
+func (s *AppState) LastUpdateCheckAt() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	s.mu.RLock()
+	ts := s.prefs.LastUpdateCheckAt
+	s.mu.RUnlock()
+	if ts <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(ts, 0).UTC()
+}
+
+// SetLastUpdateCheckAt records the timestamp of the last successful update check in SQLite.
+func (s *AppState) SetLastUpdateCheckAt(at time.Time) error {
+	if s == nil {
+		return nil
+	}
+	ts := int64(0)
+	if !at.IsZero() {
+		ts = at.UTC().Unix()
+	}
+	s.mu.Lock()
+	s.prefs.LastUpdateCheckAt = ts
+	p := s.prefs
+	s.mu.Unlock()
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
 func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) error {
 	s.mu.Lock()
 	if norm, ok := NormalizeServerURL(serverURL); ok {
@@ -1187,6 +1363,55 @@ func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) erro
 	return nil
 }
 
+// UpdateQuickChatShortcut updates and persists the QuickChat global shortcut independently
+// from the main Fairy window global shortcut.
+func (s *AppState) UpdateQuickChatShortcut(shortcut string) error {
+	trimmed := strings.TrimSpace(shortcut)
+	if trimmed == "" {
+		return errors.New("快捷键不能为空")
+	}
+	s.mu.Lock()
+	s.prefs.QuickChatShortcut = trimmed
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.QuickChatShortcut.Set(p.QuickChatShortcut)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// ResolveQuickChatBotID returns rememberedID if it still exists in the user's Bots list,
+// otherwise falls back to the default Fairy bot (IsDefault == true), or the first bot.
+func (s *AppState) ResolveQuickChatBotID(rememberedID string) string {
+	s.mu.RLock()
+	synced := s.botsCacheSynced
+	bots := append([]protocol.BotDTO(nil), s.cachedBots...)
+	s.mu.RUnlock()
+	if !synced && len(bots) == 0 {
+		bots = s.Bots.Peek()
+	}
+	if len(bots) == 0 {
+		return ""
+	}
+	if remembered := strings.TrimSpace(rememberedID); remembered != "" {
+		for _, b := range bots {
+			if b.ID == remembered {
+				return b.ID
+			}
+		}
+	}
+	for _, b := range bots {
+		if b.IsDefault {
+			return b.ID
+		}
+	}
+	return bots[0].ID
+}
+
 func normalizeAppearance(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "light":
@@ -1208,6 +1433,47 @@ func (s *AppState) SetAppearance(mode string) error {
 
 	s.dispatch(func() {
 		s.Appearance.Set(norm)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// QuietHoursPrefs returns the thread-safe local quiet hours configuration.
+func (s *AppState) QuietHoursPrefs() (enabled bool, startHour int, endHour int) {
+	if s == nil {
+		return false, DefaultQuietHoursStart, DefaultQuietHoursEnd
+	}
+	s.mu.RLock()
+	enabled = s.prefs.QuietHoursEnabled
+	startHour = NormalizeQuietHour(s.prefs.QuietHoursStart, DefaultQuietHoursStart)
+	endHour = NormalizeQuietHour(s.prefs.QuietHoursEnd, DefaultQuietHoursEnd)
+	s.mu.RUnlock()
+	return enabled, startHour, endHour
+}
+
+// IsWithinQuietHours checks whether local time now falls inside the user's local quiet hours window.
+func (s *AppState) IsWithinQuietHours(now time.Time) bool {
+	enabled, startHour, endHour := s.QuietHoursPrefs()
+	return IsWithinQuietHours(now, enabled, startHour, endHour)
+}
+
+// SetQuietHours updates and persists the local quiet hours toggle and [startHour:00, endHour:00) range in SQLite.
+func (s *AppState) SetQuietHours(enabled bool, startHour, endHour int) error {
+	start := NormalizeQuietHour(startHour, DefaultQuietHoursStart)
+	end := NormalizeQuietHour(endHour, DefaultQuietHoursEnd)
+	s.mu.Lock()
+	s.prefs.QuietHoursEnabled = enabled
+	s.prefs.QuietHoursStart = start
+	s.prefs.QuietHoursEnd = end
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.QuietHoursEnabled.Set(enabled)
+		s.QuietHoursStart.Set(start)
+		s.QuietHoursEnd.Set(end)
 	})
 	if s.Store != nil {
 		return s.Store.SavePrefs(p)
@@ -1456,17 +1722,21 @@ func (s *AppState) HydrateFromCache() bool {
 	bots, _ := s.Store.ListBots(user.ID)
 	sections, _ := s.Store.ListBotSections(user.ID)
 	models, _ := s.Store.ListModels()
-	globalMems, _ := s.Store.ListMemories(user.ID, protocol.MemoryScopeGlobal, "")
+	globalMems, globalMeta, _ := s.Store.ListMemoriesWithMeta(user.ID, protocol.MemoryScopeGlobal, "")
 	cachedConns, _ := s.Store.LoadConnectionsOverview(user.ID)
-	cachedScheds, _ := s.Store.ListSchedules(user.ID)
+	cachedScheds, cachedSchedMeta, _ := s.Store.ListSchedulesWithMeta(user.ID)
+	cachedSchedSends, _ := s.Store.ListScheduledSends(user.ID)
 
 	var selectedID string
 	var msgs []protocol.MessageDTO
+	var botMems []protocol.MemoryDTO
+	var botMeta map[string]MemoryV25Meta
 	var draft LocalDraft
 	var cachedBotConns []protocol.BotConnectorItemDTO
 	if len(bots) > 0 {
 		selectedID = pickInitialSelectedBotID(bots)
 		msgs, _ = s.Store.ListMessages(user.ID, selectedID, 100)
+		botMems, botMeta, _ = s.Store.ListMemoriesWithMeta(user.ID, protocol.MemoryScopeBot, selectedID)
 		draft, _ = s.Store.LoadDraft(user.ID, selectedID)
 		cachedBotConns, _ = s.Store.LoadBotConnectors(user.ID, selectedID)
 	}
@@ -1487,6 +1757,7 @@ func (s *AppState) HydrateFromCache() bool {
 	s.cachedUserID = user.ID
 	s.cachedGate = gate
 	s.cachedBots = append([]protocol.BotDTO(nil), bots...)
+	s.botsCacheSynced = true
 	s.cachedBotSections = append([]protocol.BotSectionDTO(nil), sections...)
 	s.cachedSelectedBotID = selectedID
 	s.cachedMessagesBotID = selectedID
@@ -1508,6 +1779,12 @@ func (s *AppState) HydrateFromCache() bool {
 		s.cachedConnectionsOverview = &cp
 	}
 	s.cachedSchedules = cloneSchedulesResponse(cachedScheds)
+	s.cachedScheduleMeta = CloneScheduleMetaMap(cachedSchedMeta)
+	s.cachedScheduledSends = CloneScheduledSendMap(cachedSchedSends)
+	s.prefs.QuietHoursEnabled = prefs.QuietHoursEnabled
+	s.prefs.QuietHoursStart = NormalizeQuietHour(prefs.QuietHoursStart, DefaultQuietHoursStart)
+	s.prefs.QuietHoursEnd = NormalizeQuietHour(prefs.QuietHoursEnd, DefaultQuietHoursEnd)
+	qhEn, qhStart, qhEnd := s.prefs.QuietHoursEnabled, s.prefs.QuietHoursStart, s.prefs.QuietHoursEnd
 	s.mu.Unlock()
 
 	s.dispatch(func() {
@@ -1517,7 +1794,17 @@ func (s *AppState) HydrateFromCache() bool {
 		s.BotSections.Set(sections)
 		s.Bots.Set(bots)
 		s.GlobalMemory.Memories.Set(globalMems)
+		s.GlobalMemory.MemoryMeta.Set(globalMeta)
+		if selectedID != "" {
+			s.BotMemory.Memories.Set(botMems)
+			s.BotMemory.MemoryMeta.Set(botMeta)
+		}
 		s.Schedules.Set(cloneSchedulesResponse(cachedScheds))
+		s.ScheduleMeta.Set(CloneScheduleMetaMap(cachedSchedMeta))
+		s.BotScheduledSends.Set(CloneScheduledSendMap(cachedSchedSends))
+		s.QuietHoursEnabled.Set(qhEn)
+		s.QuietHoursStart.Set(qhStart)
+		s.QuietHoursEnd.Set(qhEnd)
 		if cachedConns != nil {
 			cp := cloneConnectionsOverview(*cachedConns)
 			s.ConnectionsOverview.Set(&cp)
@@ -1544,6 +1831,8 @@ func (s *AppState) HydrateFromCache() bool {
 			bs.ComposerText.Set(draft.Content)
 			bs.DraftAttachments.Set(restoredDrafts)
 			bs.Connectors.Set(append([]protocol.BotConnectorItemDTO(nil), cachedBotConns...))
+			bs.Memory.Memories.Set(botMems)
+			bs.Memory.MemoryMeta.Set(botMeta)
 		})
 	}
 	s.hydrateUserAvatarFromStore(*user)
@@ -1585,6 +1874,12 @@ func (s *AppState) isCurrentAuthGen(expectedGen uint64) bool {
 	ok := s.authGen == expectedGen
 	s.mu.RUnlock()
 	return ok
+}
+
+// SessionContext returns the current auth-session-scoped context, which is canceled immediately
+// on Logout, account switch, or Shutdown.
+func (s *AppState) SessionContext() context.Context {
+	return s.sessionContext()
 }
 
 func (s *AppState) sessionContext() context.Context {
@@ -1823,7 +2118,15 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 		s.mu.Lock()
 		s.clearAttachmentCachesLocked()
 		s.clearConnectionsCacheLocked()
+		s.clearSchedulesCacheLocked()
+		s.cachedRateLimitFails = make(map[string]RateLimitFailureInfo)
+		s.scheduledSendInFlight = make(map[string]bool)
+		s.memoryRestoreInFlight = make(map[string]bool)
+		s.memoryRevertInFlight = make(map[string]bool)
 		s.questionInFlight = make(map[string]bool)
+		if s.ledger != nil {
+			s.ledger.ResetAll()
+		}
 		s.mu.Unlock()
 		s.removeAttachmentDiskCache(prevUID, "")
 		s.bumpAttachmentThumbVersion()
@@ -1835,6 +2138,13 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 			s.ApprovalBusyIDs.Set(map[string]bool{})
 			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
 			s.QuestionBusyIDs.Set(map[string]bool{})
+			s.ScheduledSendBusyIDs.Set(map[string]bool{})
+			s.MemoryRestoreBusyIDs.Set(map[string]bool{})
+			s.MemoryRevertBusyIDs.Set(map[string]bool{})
+			s.Schedules.Set(protocol.ListSchedulesResponse{})
+			s.ScheduleMeta.Set(map[string]ScheduleV25Meta{})
+			s.BotScheduledSends.Set(map[string]ScheduledSendDTO{})
+			s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
 			s.AdminOAuthApps.Set(nil)
 			s.AdminMCPServers.Set(nil)
 			s.AdminPersonalMCPPolicy.Set(nil)
@@ -2039,11 +2349,15 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.cachedUserID = ""
 	s.cachedOfflineMode = false
 	s.cachedBots = nil
+	s.botsCacheSynced = true
 	s.cachedBotSections = nil
 	s.cachedSelectedBotID = ""
 	s.cachedMessagesBotID = ""
 	s.cachedMessages = nil
 	s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
+	if s.ledger != nil {
+		s.ledger.ResetAll()
+	}
 	s.cachedConflict = nil
 	s.botUpdateSeq = make(map[string]uint64)
 	s.botLoadSeq = make(map[string]uint64)
@@ -2054,6 +2368,10 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	prevAttUser := s.clearAttachmentCachesLocked()
 	s.clearConnectionsCacheLocked()
 	s.clearSchedulesCacheLocked()
+	s.cachedRateLimitFails = make(map[string]RateLimitFailureInfo)
+	s.scheduledSendInFlight = make(map[string]bool)
+	s.memoryRestoreInFlight = make(map[string]bool)
+	s.memoryRevertInFlight = make(map[string]bool)
 	s.questionInFlight = make(map[string]bool)
 	s.cachedLocalTools = DefaultLocalToolsConfig()
 	avatarResetSeq := s.clearAvatarCacheLocked()
@@ -2101,10 +2419,15 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.ComposerText.Set("")
 		s.StreamingBotIDs.Set(map[string]bool{})
 		s.RetryableMsgIDs.Set(map[string]bool{})
+		s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
 		s.GlobalMemory.Memories.Set(nil)
+		s.GlobalMemory.MemoryMeta.Set(map[string]MemoryV25Meta{})
+		s.GlobalMemory.Loading.Set(false)
 		s.GlobalMemory.Warning.Set("")
 		s.GlobalMemory.Error.Set("")
 		s.BotMemory.Memories.Set(nil)
+		s.BotMemory.MemoryMeta.Set(map[string]MemoryV25Meta{})
+		s.BotMemory.Loading.Set(false)
 		s.BotMemory.Warning.Set("")
 		s.BotMemory.Error.Set("")
 		s.MemoryConflict.Set(nil)
@@ -2122,6 +2445,11 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 			}
 		}
 		s.Schedules.Set(protocol.ListSchedulesResponse{})
+		s.ScheduleMeta.Set(map[string]ScheduleV25Meta{})
+		s.BotScheduledSends.Set(map[string]ScheduledSendDTO{})
+		s.ScheduledSendBusyIDs.Set(map[string]bool{})
+		s.MemoryRestoreBusyIDs.Set(map[string]bool{})
+		s.MemoryRevertBusyIDs.Set(map[string]bool{})
 		s.SchedulesLoading.Set(false)
 		s.SchedulesError.Set("")
 		s.ConnectionsOverview.Set(nil)
@@ -2136,6 +2464,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.AdminEmbeddingConfig.Set(nil)
 		s.AdminWebSearchConfig.Set(nil)
 		s.AdminSettings.Set(nil)
+		s.AdminMemorySleep.Set(nil)
 		s.AdminUsage.Set(nil)
 		s.AdminOAuthApps.Set(nil)
 		s.AdminMCPServers.Set(nil)
@@ -2370,21 +2699,14 @@ func mergeUIBlockSnapshots(serverBlocks, localBlocks []protocol.UIBlockDTO) []pr
 // background refreshes never regress terminal approval/question states or discard live SSE
 // UIBlocks, TodoItems, streaming text, or freshly sent messages belonging to an active run.
 func (s *AppState) reconcileLoadedMessages(botID string, serverMsgs []protocol.MessageDTO) []protocol.MessageDTO {
+	return s.reconcileLoadedMessagesAt(botID, serverMsgs, time.Time{})
+}
+
+func (s *AppState) reconcileLoadedMessagesAt(botID string, serverMsgs []protocol.MessageDTO, fetchStartedAt time.Time) []protocol.MessageDTO {
 	s.mu.RLock()
 	localMsgs := append([]protocol.MessageDTO(nil), s.cachedBotMessages[botID]...)
 	activeRun := s.activeRuns[botID]
 	s.mu.RUnlock()
-
-	if len(localMsgs) == 0 && activeRun == nil {
-		return serverMsgs
-	}
-
-	localByID := make(map[string]protocol.MessageDTO, len(localMsgs))
-	for _, m := range localMsgs {
-		if m.ID != "" {
-			localByID[m.ID] = m
-		}
-	}
 
 	var activeUserID, activeAsstID string
 	var liveStreamText string
@@ -2393,52 +2715,18 @@ func (s *AppState) reconcileLoadedMessages(botID string, serverMsgs []protocol.M
 		liveStreamText = StripHiddenProtocolTags(activeRun.GetText())
 	}
 
-	merged := make([]protocol.MessageDTO, len(serverMsgs))
-	serverHasID := make(map[string]bool, len(serverMsgs))
-	for i, sm := range serverMsgs {
-		if sm.ID != "" {
-			serverHasID[sm.ID] = true
+	if s.ledger != nil {
+		// Seed ledger from cachedBotMessages if populated directly by legacy tests before fetch.
+		if len(localMsgs) > 0 && len(s.ledger.Snapshot(botID)) == 0 {
+			s.ledger.SetHydratedCache(botID, localMsgs)
 		}
-		if lm, ok := localByID[sm.ID]; ok {
-			sm.Approvals = mergeApprovalSnapshots(sm.Approvals, lm.Approvals)
-			sm.Questions = mergeQuestionSnapshots(sm.Questions, lm.Questions)
-			sm.UIBlocks = mergeUIBlockSnapshots(sm.UIBlocks, lm.UIBlocks)
-			if sm.Status == protocol.MessageStatusStreaming || (activeAsstID != "" && sm.ID == activeAsstID) {
-				if len(lm.TodoItems) > len(sm.TodoItems) || (len(sm.TodoItems) == 0 && len(lm.TodoItems) > 0) {
-					sm.TodoItems = append([]protocol.TodoItemDTO(nil), lm.TodoItems...)
-				}
-			}
-			if sm.Status == protocol.MessageStatusStreaming {
-				if len(lm.Content) > len(sm.Content) {
-					sm.Content = lm.Content
-				}
-				if activeAsstID != "" && sm.ID == activeAsstID && len(liveStreamText) > len(sm.Content) {
-					sm.Content = liveStreamText
-				}
-			}
+		if activeAsstID != "" {
+			s.ledger.SetStreamingMessage(botID, activeAsstID)
 		}
-		merged[i] = sm
+		merged, _ := s.ledger.ApplyAuthoritativeFetch(botID, serverMsgs, fetchStartedAt, activeUserID, activeAsstID, liveStreamText)
+		return merged
 	}
-
-	// Preserve freshly sent user/assistant messages for an active run if absent from a stale snapshot.
-	var missingActive []protocol.MessageDTO
-	if activeUserID != "" && !serverHasID[activeUserID] {
-		if lm, ok := localByID[activeUserID]; ok {
-			missingActive = append(missingActive, lm)
-		}
-	}
-	if activeAsstID != "" && !serverHasID[activeAsstID] {
-		if lm, ok := localByID[activeAsstID]; ok {
-			if len(liveStreamText) > len(lm.Content) {
-				lm.Content = liveStreamText
-			}
-			missingActive = append(missingActive, lm)
-		}
-	}
-	if len(missingActive) > 0 {
-		merged = mergeMessagesBySeq(merged, missingActive)
-	}
-	return merged
+	return serverMsgs
 }
 
 // LoadBotConversation hydrates a specific bot's timeline, active run stream, read cursor, and memory panel
@@ -2457,15 +2745,17 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 
 	if s.isOffline() {
 		if uid != "" && s.Store != nil {
-			botMems, _ := s.Store.ListMemories(uid, protocol.MemoryScopeBot, botID)
+			botMems, botMeta, _ := s.Store.ListMemoriesWithMeta(uid, protocol.MemoryScopeBot, botID)
 			cachedBotConns, _ := s.Store.LoadBotConnectors(uid, botID)
 			s.dispatch(func() {
 				if bs != nil {
 					bs.Memory.Memories.Set(botMems)
+					bs.Memory.MemoryMeta.Set(botMeta)
 					bs.Connectors.Set(cachedBotConns)
 				}
 				if s.SelectedBotID.Peek() == botID {
 					s.BotMemory.Memories.Set(botMems)
+					s.BotMemory.MemoryMeta.Set(botMeta)
 				}
 			})
 		}
@@ -2473,6 +2763,7 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 	}
 
 	loadSeq := s.nextBotLoadSeq(botID)
+	fetchStartedAt := time.Now()
 
 	// Fetch latest messages from server.
 	listResp, err := s.Client.ListMessages(ctx, botID, ListMessagesOptions{Limit: 50})
@@ -2484,11 +2775,36 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 		return nil
 	}
 
-	reconciled := s.reconcileLoadedMessages(botID, listResp.Messages)
+	var prevLocal []protocol.MessageDTO
+	s.mu.RLock()
+	prevLocal = append(prevLocal, s.cachedBotMessages[botID]...)
+	s.mu.RUnlock()
+
+	reconciled := s.reconcileLoadedMessagesAt(botID, listResp.Messages, fetchStartedAt)
 	if !s.isLatestBotLoadSeq(botID, loadSeq) {
 		return nil
 	}
 	if uid != "" && s.Store != nil {
+		reconciledIDs := make(map[string]bool, len(reconciled))
+		for _, m := range reconciled {
+			reconciledIDs[m.ID] = true
+		}
+		var minServerSeq int64
+		hasServerSeq := false
+		for _, sm := range listResp.Messages {
+			if sm.Seq > 0 && (!hasServerSeq || sm.Seq < minServerSeq) {
+				minServerSeq = sm.Seq
+				hasServerSeq = true
+			}
+		}
+		for _, pm := range prevLocal {
+			if pm.ID == "" || reconciledIDs[pm.ID] {
+				continue
+			}
+			if !hasServerSeq || pm.Seq >= minServerSeq {
+				_ = s.Store.DeleteMessage(uid, pm.ID)
+			}
+		}
 		_ = s.Store.UpsertMessages(uid, reconciled)
 	}
 	s.setCachedBotMessages(botID, reconciled)
@@ -2588,24 +2904,35 @@ func (s *AppState) findBot(botID string) *protocol.BotDTO {
 
 func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
 	b = normalizeBotDTO(b)
-	s.mu.RLock()
+	s.mu.Lock()
 	if s.deletedBots[b.ID] {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return
 	}
 	if b.SectionID != nil && s.deletedSections[*b.SectionID] {
 		b.SectionID = nil
 	}
-	for _, cur := range s.cachedBots {
-		if cur.ID == b.ID {
-			if !cur.UpdatedAt.IsZero() && !b.UpdatedAt.IsZero() && b.UpdatedAt.Before(cur.UpdatedAt) {
-				s.mu.RUnlock()
+	list := append([]protocol.BotDTO(nil), s.cachedBots...)
+	found := false
+	for i := range list {
+		if list[i].ID == b.ID {
+			if !list[i].UpdatedAt.IsZero() && !b.UpdatedAt.IsZero() && b.UpdatedAt.Before(list[i].UpdatedAt) {
+				s.mu.Unlock()
 				return
 			}
+			list[i] = b
+			found = true
 			break
 		}
 	}
-	s.mu.RUnlock()
+	if !found {
+		list = append(list, b)
+	}
+	sortBots(list)
+	s.cachedBots = list
+	s.botsCacheSynced = true
+	s.mu.Unlock()
+
 	uid := b.UserID
 	if uid == "" {
 		uid = s.currentUserID()
@@ -2613,7 +2940,6 @@ func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
 	if uid != "" && s.Store != nil {
 		_ = s.Store.UpsertBot(uid, b)
 	}
-	s.upsertCachedBot(b)
 	s.dispatch(func() {
 		list := append([]protocol.BotDTO(nil), s.Bots.Peek()...)
 		found := false
@@ -2637,13 +2963,12 @@ func (s *AppState) upsertBotLocal(b protocol.BotDTO) {
 }
 
 func (s *AppState) replaceBotsLocal(bots []protocol.BotDTO) {
-	s.mu.RLock()
+	s.mu.Lock()
 	sanitized := s.filterDeletedBotsLocked(bots)
 	cachedByID := make(map[string]protocol.BotDTO, len(s.cachedBots))
 	for _, cur := range s.cachedBots {
 		cachedByID[cur.ID] = cur
 	}
-	s.mu.RUnlock()
 	norm := make([]protocol.BotDTO, len(sanitized))
 	for i, b := range sanitized {
 		nb := normalizeBotDTO(b)
@@ -2653,11 +2978,14 @@ func (s *AppState) replaceBotsLocal(bots []protocol.BotDTO) {
 		norm[i] = nb
 	}
 	sortBots(norm)
+	s.cachedBots = append([]protocol.BotDTO(nil), norm...)
+	s.botsCacheSynced = true
+	s.mu.Unlock()
+
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
 		_ = s.Store.ReplaceBots(uid, norm)
 	}
-	s.setCachedBots(norm)
 	s.dispatch(func() {
 		curBots := s.Bots.Peek()
 		curByID := make(map[string]protocol.BotDTO, len(curBots))
@@ -3559,6 +3887,8 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 	s.clearBotAttachmentCacheLocked(botID)
 	delete(s.cachedBotConnectors, botID)
 	nextScheds := s.removeBotSchedulesLocked(botID)
+	nextSchedMeta := CloneScheduleMetaMap(s.cachedScheduleMeta)
+	nextSchedSends := CloneScheduledSendMap(s.cachedScheduledSends)
 	s.mu.Unlock()
 	if activeCancel != nil {
 		activeCancel()
@@ -3583,6 +3913,8 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 		}
 		s.Bots.Set(filtered)
 		s.Schedules.Set(nextScheds)
+		s.ScheduleMeta.Set(nextSchedMeta)
+		s.BotScheduledSends.Set(nextSchedSends)
 		s.emitTotalUnread(filtered)
 		if s.SelectedBotID.Peek() == botID && nextID == "" {
 			s.SelectedBotID.Set("")
@@ -3603,19 +3935,33 @@ func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
 			Message:    "默认 Fairy 助手不可删除",
 		}
 	}
-	if err := s.Client.DeleteBot(ctx, botID); err != nil {
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	if err := s.Client.DeleteBot(reqCtx, botID); err != nil {
 		return err
 	}
-	s.removeBotLocal(ctx, botID)
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
+	}
+	s.removeBotLocal(reqCtx, botID)
 	return nil
 }
 
 // --- Messaging, Streaming, Stop, Retry, Pagination & Search ---
 
 func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
 	oldest, ok := s.oldestCachedMessageSeq(botID)
 	if !ok {
-		if uid := s.currentUserID(); uid != "" && s.Store != nil {
+		if uid != "" && s.Store != nil {
 			if cached, err := s.Store.ListMessages(uid, botID, 100); err == nil && len(cached) > 0 {
 				oldest = cached[0].Seq
 				ok = true
@@ -3625,20 +3971,45 @@ func (s *AppState) LoadOlderMessages(ctx context.Context, botID string) error {
 	if !ok {
 		return nil
 	}
-	resp, err := s.Client.ListMessages(ctx, botID, ListMessagesOptions{
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	resp, err := s.Client.ListMessages(reqCtx, botID, ListMessagesOptions{
 		BeforeSeq: &oldest,
 		Limit:     50,
 	})
 	if err != nil {
 		return err
 	}
-	if uid := s.currentUserID(); uid != "" && s.Store != nil {
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
+	}
+	if uid != "" && s.Store != nil {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return context.Canceled
+		}
 		_ = s.Store.UpsertMessages(uid, resp.Messages)
 	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
+	}
 	bs := s.peekBotState(botID)
-	s.mergeCachedBotMessages(botID, resp.Messages)
-	s.mergeCachedMessagesIfSelected(botID, resp.Messages)
+	if s.ledger != nil {
+		olderMerged := s.ledger.ApplyOlderPage(botID, resp.Messages)
+		s.setCachedBotMessages(botID, olderMerged)
+		s.setCachedMessagesIfSelected(botID, olderMerged)
+	} else {
+		s.mergeCachedBotMessages(botID, resp.Messages)
+		s.mergeCachedMessagesIfSelected(botID, resp.Messages)
+	}
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
 		if bs != nil {
 			bs.Messages.Set(mergeMessagesBySeq(resp.Messages, bs.Messages.Peek()))
 			bs.HasMoreBefore.Set(resp.HasMoreBefore)
@@ -3663,28 +4034,56 @@ func (s *AppState) JumpToMessage(ctx context.Context, botID string, seq int64) e
 // JumpToMessageForBot loads messages around seq for botID into its BotChatState
 // (and mirrors to main window signals when SelectedBotID == botID) without switching SelectedBotID.
 func (s *AppState) JumpToMessageForBot(ctx context.Context, botID string, seq int64) error {
-	resp, err := s.Client.ListMessages(ctx, botID, ListMessagesOptions{
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+
+	fetchStartedAt := time.Now()
+	resp, err := s.Client.ListMessages(reqCtx, botID, ListMessagesOptions{
 		AroundSeq: &seq,
 		Limit:     50,
 	})
 	if err != nil {
 		return err
 	}
-	if uid := s.currentUserID(); uid != "" && s.Store != nil {
-		_ = s.Store.UpsertMessages(uid, resp.Messages)
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
+	}
+
+	reconciled := s.reconcileLoadedMessagesAt(botID, resp.Messages, fetchStartedAt)
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
+	}
+	if uid != "" && s.Store != nil {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return context.Canceled
+		}
+		_ = s.Store.UpsertMessages(uid, reconciled)
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return context.Canceled
 	}
 	bs := s.BotState(botID)
-	s.setCachedBotMessages(botID, resp.Messages)
-	s.setCachedMessagesIfSelected(botID, resp.Messages)
+	s.setCachedBotMessages(botID, reconciled)
+	s.setCachedMessagesIfSelected(botID, reconciled)
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
 		if bs != nil {
-			bs.Messages.Set(resp.Messages)
+			bs.Messages.Set(reconciled)
 			bs.HasMoreBefore.Set(resp.HasMoreBefore)
 			bs.HasMoreAfter.Set(resp.HasMoreAfter)
 			bs.HighlightedSeq.Set(seq)
 		}
 		if s.SelectedBotID.Peek() == botID {
-			s.Messages.Set(resp.Messages)
+			s.Messages.Set(reconciled)
 			s.HasMoreBefore.Set(resp.HasMoreBefore)
 			s.HasMoreAfter.Set(resp.HasMoreAfter)
 			s.HighlightedSeq.Set(seq)
@@ -3715,7 +4114,17 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 		}
 	}
 
-	resp, err := s.Client.SendMessage(ctx, botID, protocol.SendMessageRequest{
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+
+	resp, err := s.Client.SendMessage(reqCtx, botID, protocol.SendMessageRequest{
 		ClientMsgID:      uuid.NewString(),
 		Content:          trimmed,
 		ReplyToMessageID: replyToID,
@@ -3725,19 +4134,30 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 	if err != nil {
 		return protocol.SendMessageResponse{}, err
 	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 
 	// Invalidate any earlier in-flight LoadBotConversation snapshot for this bot so it cannot overwrite the newly sent turn.
 	s.nextBotLoadSeq(botID)
 
-	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return protocol.SendMessageResponse{}, context.Canceled
+		}
 		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
 		_ = s.Store.SaveDraft(uid, botID, LocalDraft{})
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
 	}
 	bs := s.peekBotState(botID)
 	s.mergeCachedBotMessages(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
 	s.mergeCachedMessagesIfSelected(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
 		if bs != nil {
 			bs.ComposerText.Set("")
 			bs.QuoteTarget.Set(nil)
@@ -3750,6 +4170,83 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 		}
 	})
 
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
+	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
+	return resp, nil
+}
+
+// SendMessageWithEphemeralContext sends a QuickChat turn carrying optional memory-only
+// desktop context (app/title/URL/selected text/screenshot). Unlike SendMessageWithAttachments,
+// it preserves any unsent draft in the main window composer while seamlessly appending the turn
+// into the bot's continuous timeline and attaching the shared SSE stream.
+func (s *AppState) SendMessageWithEphemeralContext(ctx context.Context, botID, content string, ephemeral *protocol.EphemeralContextDTO) (protocol.SendMessageResponse, error) {
+	trimmed := strings.TrimSpace(content)
+	hasScreenshot := ephemeral != nil && strings.TrimSpace(ephemeral.ScreenshotBase64) != ""
+	if trimmed == "" && !hasScreenshot {
+		return protocol.SendMessageResponse{}, errors.New("消息不能为空")
+	}
+	if s.ActiveRunForBot(botID) != nil {
+		return protocol.SendMessageResponse{}, &APIError{
+			StatusCode: 409,
+			Code:       protocol.ErrBotBusy,
+			Message:    "当前 Bot 正在生成回复，请等待完成或先停止。",
+		}
+	}
+
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+
+	resp, err := s.Client.SendMessage(reqCtx, botID, protocol.SendMessageRequest{
+		ClientMsgID:      uuid.NewString(),
+		Content:          trimmed,
+		ClientInstanceID: s.ClientInstanceID(),
+		EphemeralContext: ephemeral,
+	})
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
+
+	s.nextBotLoadSeq(botID)
+
+	if uid != "" && s.Store != nil {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return protocol.SendMessageResponse{}, context.Canceled
+		}
+		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
+	bs := s.peekBotState(botID)
+	s.mergeCachedBotMessages(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+	s.mergeCachedMessagesIfSelected(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
+		if bs != nil {
+			bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+		}
+		if s.SelectedBotID.Peek() == botID {
+			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+		}
+	})
+
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
 	return resp, nil
 }
@@ -3780,11 +4277,31 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 			Message:    "当前 Bot 正在生成回复，请等待完成或先停止。",
 		}
 	}
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+
+	prevRL, hadRL := s.RateLimitFailureFor(userMsg.ID)
 	s.setRetryable(userMsg.ID, false)
-	resp, err := s.Client.RetryMessage(ctx, botID, userMsg.ID)
+	s.clearRateLimitFailure(userMsg.ID)
+	resp, err := s.Client.RetryMessage(reqCtx, botID, userMsg.ID)
 	if err != nil {
-		s.setRetryable(userMsg.ID, true)
+		if s.isCurrentAuthGen(authGen) && s.currentUserID() == uid {
+			s.setRetryable(userMsg.ID, true)
+			if hadRL {
+				s.setRateLimitFailure(prevRL)
+			}
+		}
 		return protocol.SendMessageResponse{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
 	}
 
 	// Invalidate any earlier in-flight LoadBotConversation snapshot for this bot.
@@ -3792,11 +4309,16 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 
 	// Mark any prior failed assistant reply for this user turn as superseded immediately
 	// in both SQLite cache and the active UI timeline while keeping userMsg's ID/Seq quote anchor intact.
-	uid := s.currentUserID()
 	var storeSuperseded []protocol.MessageDTO
 	if uid != "" && s.Store != nil {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return protocol.SendMessageResponse{}, context.Canceled
+		}
 		if cached, listErr := s.Store.ListMessages(uid, botID, 100); listErr == nil {
 			storeSuperseded = collectFailedAssistantForTurn(cached, userMsg, resp.AssistantMessage.ID)
+		}
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return protocol.SendMessageResponse{}, context.Canceled
 		}
 		storeBatch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+2)
 		storeBatch = append(storeBatch, storeSuperseded...)
@@ -3805,6 +4327,10 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 	}
 	bs := s.peekBotState(botID)
 	s.mu.Lock()
+	if s.authGen != authGen || s.cachedUserID != uid {
+		s.mu.Unlock()
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 	if s.cachedBotMessages == nil {
 		s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
 	}
@@ -3813,6 +4339,15 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 	botBatch = append(botBatch, storeSuperseded...)
 	botBatch = append(botBatch, botSuperseded...)
 	botBatch = append(botBatch, resp.UserMessage, resp.AssistantMessage)
+	if s.ledger != nil {
+		for _, sup := range botSuperseded {
+			s.ledger.MarkPendingReplacement(botID, sup.ID, resp.AssistantMessage.ID)
+		}
+		for _, sup := range storeSuperseded {
+			s.ledger.MarkPendingReplacement(botID, sup.ID, resp.AssistantMessage.ID)
+		}
+		s.ledger.ApplyLiveWrite(botID, botBatch...)
+	}
 	s.cachedBotMessages[botID] = mergeMessagesBySeq(s.cachedBotMessages[botID], botBatch)
 	if s.cachedSelectedBotID == botID {
 		if s.cachedMessagesBotID != botID {
@@ -3828,6 +4363,9 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 	}
 	s.mu.Unlock()
 	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return
+		}
 		if bs != nil {
 			cur := bs.Messages.Peek()
 			uiSup := collectFailedAssistantForTurn(cur, userMsg, resp.AssistantMessage.ID)
@@ -3848,6 +4386,9 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		batch = append(batch, resp.UserMessage, resp.AssistantMessage)
 		s.Messages.Set(mergeMessagesBySeq(cur, batch))
 	})
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return protocol.SendMessageResponse{}, context.Canceled
+	}
 	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
 	return resp, nil
 }
@@ -3867,9 +4408,21 @@ func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunR
 	if run == nil {
 		return protocol.StopRunResponse{}, nil
 	}
-	resp, err := s.Client.StopRun(ctx, run.RunID)
+	authGen := s.currentAuthGen()
+	uid := s.currentUserID()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.StopRunResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	resp, err := s.Client.StopRun(reqCtx, run.RunID)
 	if err != nil {
 		return resp, err
+	}
+	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+		return resp, context.Canceled
 	}
 
 	// Do NOT immediately cancel SSE; wait for server terminal stopped/done event
@@ -3879,6 +4432,9 @@ func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunR
 
 	select {
 	case <-run.finishedCh:
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return resp, context.Canceled
+		}
 		if resp.EmptyCanceled {
 			uID, aID := run.GetMessageIDs()
 			s.handleEmptyCanceled(botID, uID, aID)
@@ -3887,15 +4443,21 @@ func (s *AppState) StopRun(ctx context.Context, botID string) (protocol.StopRunR
 		if run.Cancel != nil {
 			run.Cancel()
 		}
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return resp, context.Canceled
+		}
 		if resp.EmptyCanceled {
 			uID, aID := run.GetMessageIDs()
 			s.handleEmptyCanceled(botID, uID, aID)
 		} else {
 			s.markStreamingAssistantStopped(botID, run)
 		}
-	case <-ctx.Done():
+	case <-reqCtx.Done():
 		if run.Cancel != nil {
 			run.Cancel()
+		}
+		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
+			return resp, context.Canceled
 		}
 		if resp.EmptyCanceled {
 			uID, aID := run.GetMessageIDs()
@@ -4044,6 +4606,9 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 		prevCancel()
 	}
 	s.syncStreamingFlags()
+	if s.ledger != nil && assistantMsgID != "" {
+		s.ledger.SetStreamingMessage(botID, assistantMsgID)
+	}
 
 	go s.consumeRunStream(streamCtx, run)
 	return run
@@ -4095,6 +4660,10 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 		}
 		bg := s.bgCtx
 		s.mu.Unlock()
+		if s.ledger != nil {
+			_, asstID := run.GetMessageIDs()
+			s.ledger.ClearStreamingMessage(run.BotID, asstID)
+		}
 		s.syncStreamingFlags()
 		if run.finishedCh != nil {
 			close(run.finishedCh)
@@ -4199,6 +4768,12 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				if json.Unmarshal(ev.RawData, &d) == nil && d.Text != "" {
 					full := run.AppendText(d.Text)
 					cleanFull := StripHiddenProtocolTags(full)
+					if s.ledger != nil {
+						_, asstID := run.GetMessageIDs()
+						if asstID != "" {
+							s.ledger.ApplyStreamDelta(run.BotID, asstID, cleanFull)
+						}
+					}
 					deltaVisible := HasVisibleBodyText(d.Text)
 					prevVisible := run.HasVisibleBody()
 					nowVisible := prevVisible || HasVisibleBodyText(cleanFull)
@@ -4306,6 +4881,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				run.SetHasServerStatus(false)
 				var p protocol.SSEDonePayload
 				if json.Unmarshal(ev.RawData, &p) == nil && p.Message.ID != "" {
+					p.Message.Content = StripHiddenProtocolTags(p.Message.Content)
 					s.finalizeAssistantMessage(run.BotID, p.Message)
 				}
 			case protocol.SSEEventStopped:
@@ -4328,6 +4904,8 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				run.SetStatusText("")
 				run.SetHasServerStatus(false)
 				var p protocol.SSEErrorPayload
+				var rl SSEErrorRateLimitMeta
+				_ = json.Unmarshal(ev.RawData, &rl)
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					uID, aID := run.GetMessageIDs()
 					if !run.HasVisibleBody() && aID != "" && !s.messageHasPreservedArtifacts(run.BotID, aID) {
@@ -4339,6 +4917,20 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 						if uID != "" {
 							s.setRetryable(uID, true)
 						}
+					}
+					isRateLimited := rl.RateLimited ||
+						strings.EqualFold(strings.TrimSpace(string(p.Code)), "ERR_RATE_LIMITED") ||
+						strings.Contains(strings.ToLower(p.Message), "rate limit") ||
+						strings.Contains(p.Message, "限流") ||
+						strings.Contains(p.Message, "频率")
+					if isRateLimited && uID != "" {
+						s.setRateLimitFailure(RateLimitFailureInfo{
+							BotID:        run.BotID,
+							UserMsgID:    uID,
+							RetryAfterAt: rl.RetryAfterAt,
+							Message:      p.Message,
+							RecordedAt:   time.Now().UTC(),
+						})
 					}
 					s.toast("生成失败", p.Message, "error")
 				}
@@ -4531,6 +5123,65 @@ func (s *AppState) setRetryable(userMsgID string, retryable bool) {
 	})
 }
 
+func (s *AppState) setRateLimitFailure(info RateLimitFailureInfo) {
+	if strings.TrimSpace(info.UserMsgID) == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.cachedRateLimitFails == nil {
+		s.cachedRateLimitFails = make(map[string]RateLimitFailureInfo)
+	}
+	cp := info
+	if info.RetryAfterAt != nil {
+		t := *info.RetryAfterAt
+		cp.RetryAfterAt = &t
+	}
+	s.cachedRateLimitFails[info.UserMsgID] = cp
+	snap := CloneRateLimitFailureMap(s.cachedRateLimitFails)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		s.RateLimitFailures.Set(snap)
+	})
+}
+
+// RateLimitFailureFor returns the thread-safe cached rate-limit metadata for a user message, if any.
+func (s *AppState) RateLimitFailureFor(userMsgID string) (RateLimitFailureInfo, bool) {
+	s.mu.RLock()
+	info, ok := s.cachedRateLimitFails[userMsgID]
+	s.mu.RUnlock()
+	if !ok {
+		return RateLimitFailureInfo{}, false
+	}
+	if info.RetryAfterAt != nil {
+		t := *info.RetryAfterAt
+		info.RetryAfterAt = &t
+	}
+	return info, true
+}
+
+// SetRateLimitFailureForTest records a rate-limit failure for a user message (useful for UI/integration tests).
+func (s *AppState) SetRateLimitFailureForTest(info RateLimitFailureInfo) {
+	s.setRetryable(info.UserMsgID, true)
+	s.setRateLimitFailure(info)
+}
+
+func (s *AppState) clearRateLimitFailure(userMsgID string) {
+	if strings.TrimSpace(userMsgID) == "" {
+		return
+	}
+	s.mu.Lock()
+	if _, ok := s.cachedRateLimitFails[userMsgID]; !ok {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.cachedRateLimitFails, userMsgID)
+	snap := CloneRateLimitFailureMap(s.cachedRateLimitFails)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		s.RateLimitFailures.Set(snap)
+	})
+}
+
 func (s *AppState) syncStreamingFlags() {
 	s.mu.RLock()
 	flags := make(map[string]bool, len(s.activeRuns))
@@ -4586,11 +5237,21 @@ func (s *AppState) resolveMemoryPanelsOnUI(scope protocol.MemoryScope, bID strin
 
 func (s *AppState) LoadMemoryScope(ctx context.Context, scope protocol.MemoryScope, botID *string) error {
 	bID, bs := s.botStateForMemoryScope(scope, botID)
-	resp, err := s.Client.ListMemories(ctx, scope, botID, nil)
+	s.dispatch(func() {
+		for _, panel := range s.resolveMemoryPanelsOnUI(scope, bID, bs) {
+			panel.Loading.Set(true)
+		}
+	})
+	resp, meta, err := s.Client.ListMemoriesV25(ctx, scope, botID, nil)
 	if err != nil {
+		msg := friendlyMemoryError(err)
+		if s.isOffline() {
+			msg = "当前处于离线状态，已展示本地缓存的记忆内容"
+		}
 		s.dispatch(func() {
 			for _, panel := range s.resolveMemoryPanelsOnUI(scope, bID, bs) {
-				panel.Error.Set(err.Error())
+				panel.Loading.Set(false)
+				panel.Error.Set(msg)
 			}
 		})
 		return err
@@ -4599,16 +5260,22 @@ func (s *AppState) LoadMemoryScope(ctx context.Context, scope protocol.MemorySco
 	bl, _ := s.Client.ListMemoryBlocklist(ctx, scope, botID)
 
 	uid := s.currentUserID()
+	metaCopy := make(map[string]MemoryV25Meta, len(meta))
+	for k, v := range meta {
+		metaCopy[k] = CloneMemoryV25Meta(v)
+	}
 	if uid != "" && s.Store != nil {
-		_ = s.Store.ReplaceMemories(uid, scope, bID, resp.Memories)
+		_ = s.Store.ReplaceMemoriesWithMeta(uid, scope, bID, resp.Memories, metaCopy)
 		_ = s.Store.ReplaceBlocklist(uid, scope, bID, bl)
 	}
 	s.dispatch(func() {
 		for _, panel := range s.resolveMemoryPanelsOnUI(scope, bID, bs) {
 			panel.Memories.Set(resp.Memories)
+			panel.MemoryMeta.Set(metaCopy)
 			panel.Budget.Set(resp.Budget)
 			panel.Revisions.Set(revs)
 			panel.Blocklist.Set(bl)
+			panel.Loading.Set(false)
 			panel.Error.Set("")
 		}
 	})
@@ -4799,6 +5466,9 @@ func (s *AppState) ResolveMemoryConflictUseLatest(ctx context.Context) {
 }
 
 func (s *AppState) DeleteMemory(ctx context.Context, mem protocol.MemoryDTO) error {
+	if s.isOffline() {
+		return errors.New("当前处于离线只读模式，暂无法删除记忆")
+	}
 	if err := s.Client.DeleteMemory(ctx, mem.ID); err != nil {
 		return err
 	}
@@ -4807,10 +5477,167 @@ func (s *AppState) DeleteMemory(ctx context.Context, mem protocol.MemoryDTO) err
 	return nil
 }
 
+func (s *AppState) claimMemoryRestoreInFlight(memID string) (string, uint64, bool) {
+	id := strings.TrimSpace(memID)
+	if id == "" {
+		return "", 0, false
+	}
+	s.mu.Lock()
+	uid := s.cachedUserID
+	gen := s.authGen
+	if s.memoryRestoreInFlight == nil {
+		s.memoryRestoreInFlight = make(map[string]bool)
+	}
+	if s.memoryRestoreInFlight[id] {
+		s.mu.Unlock()
+		return "", 0, false
+	}
+	s.memoryRestoreInFlight[id] = true
+	busyCopy := copyBoolMap(s.memoryRestoreInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(gen) || (uid != "" && s.currentUserID() != uid) {
+			return
+		}
+		if s.MemoryRestoreBusyIDs != nil {
+			s.MemoryRestoreBusyIDs.Set(busyCopy)
+		}
+	})
+	return uid, gen, true
+}
+
+func (s *AppState) releaseMemoryRestoreInFlight(uid string, gen uint64, memID string) {
+	id := strings.TrimSpace(memID)
+	s.mu.Lock()
+	if s.authGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.memoryRestoreInFlight, id)
+	busyCopy := copyBoolMap(s.memoryRestoreInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(gen) || (uid != "" && s.currentUserID() != uid) {
+			return
+		}
+		if s.MemoryRestoreBusyIDs != nil {
+			s.MemoryRestoreBusyIDs.Set(busyCopy)
+		}
+	})
+}
+
+func (s *AppState) claimMemoryRevertInFlight(revisionID string) (string, uint64, bool) {
+	id := strings.TrimSpace(revisionID)
+	if id == "" {
+		return "", 0, false
+	}
+	s.mu.Lock()
+	uid := s.cachedUserID
+	gen := s.authGen
+	if s.memoryRevertInFlight == nil {
+		s.memoryRevertInFlight = make(map[string]bool)
+	}
+	if s.memoryRevertInFlight[id] {
+		s.mu.Unlock()
+		return "", 0, false
+	}
+	s.memoryRevertInFlight[id] = true
+	busyCopy := copyBoolMap(s.memoryRevertInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(gen) || (uid != "" && s.currentUserID() != uid) {
+			return
+		}
+		if s.MemoryRevertBusyIDs != nil {
+			s.MemoryRevertBusyIDs.Set(busyCopy)
+		}
+	})
+	return uid, gen, true
+}
+
+func (s *AppState) releaseMemoryRevertInFlight(uid string, gen uint64, revisionID string) {
+	id := strings.TrimSpace(revisionID)
+	s.mu.Lock()
+	if s.authGen != gen || (uid != "" && s.cachedUserID != uid) {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.memoryRevertInFlight, id)
+	busyCopy := copyBoolMap(s.memoryRevertInFlight)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(gen) || (uid != "" && s.currentUserID() != uid) {
+			return
+		}
+		if s.MemoryRevertBusyIDs != nil {
+			s.MemoryRevertBusyIDs.Set(busyCopy)
+		}
+	})
+}
+
+// RestoreMemory promotes an archived cold memory back to active hot memory.
+func (s *AppState) RestoreMemory(ctx context.Context, mem protocol.MemoryDTO) (protocol.MemoryDTO, error) {
+	if s.isOffline() {
+		err := errors.New("当前处于离线只读模式，暂无法恢复记忆")
+		s.toast("无法恢复记忆", err.Error(), "warning")
+		return protocol.MemoryDTO{}, err
+	}
+	uid, authGen, ok := s.claimMemoryRestoreInFlight(mem.ID)
+	if !ok {
+		return protocol.MemoryDTO{}, nil
+	}
+	defer s.releaseMemoryRestoreInFlight(uid, authGen, mem.ID)
+
+	bID, bs := s.botStateForMemoryScope(mem.Scope, mem.BotID)
+	hot := protocol.MemoryTierHot
+	updated, err := s.Client.UpdateMemory(ctx, mem.ID, protocol.UpdateMemoryRequest{
+		Tier:    &hot,
+		Version: mem.Version,
+	})
+	if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
+		return protocol.MemoryDTO{}, nil
+	}
+	if err != nil {
+		msg := friendlyMemoryError(err)
+		s.dispatch(func() {
+			if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
+				return
+			}
+			for _, panel := range s.resolveMemoryPanelsOnUI(mem.Scope, bID, bs) {
+				panel.Error.Set(msg)
+			}
+		})
+		s.toast("恢复记忆失败", msg, "error")
+		return protocol.MemoryDTO{}, err
+	}
+	_ = s.LoadMemoryScope(ctx, mem.Scope, mem.BotID)
+	if s.isCurrentAuthGen(authGen) && (uid == "" || s.currentUserID() == uid) {
+		s.toast("记忆已恢复", updated.Content, "info")
+	}
+	return updated, nil
+}
+
 func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope protocol.MemoryScope, botID *string) error {
-	if _, err := s.Client.RevertMemoryRevision(ctx, revisionID); err != nil {
-		s.toast("撤销失败", err.Error(), "error")
+	if s.isOffline() {
+		err := errors.New("当前处于离线只读模式，暂无法撤销记忆变更")
+		s.toast("撤销失败", err.Error(), "warning")
 		return err
+	}
+	uid, authGen, ok := s.claimMemoryRevertInFlight(revisionID)
+	if !ok {
+		return nil
+	}
+	defer s.releaseMemoryRevertInFlight(uid, authGen, revisionID)
+
+	if _, err := s.Client.RevertMemoryRevision(ctx, revisionID); err != nil {
+		if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
+			return nil
+		}
+		s.toast("撤销失败", FormatMemoryActionError(err), "error")
+		return err
+	}
+	if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
+		return nil
 	}
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeGlobal, nil)
 	if botID != nil && *botID != "" {
@@ -4819,7 +5646,9 @@ func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope 
 		b := curBot
 		_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeBot, &b)
 	}
-	s.toast("已撤销记忆变更", "已恢复到变更前状态", "info")
+	if s.isCurrentAuthGen(authGen) && (uid == "" || s.currentUserID() == uid) {
+		s.toast("已撤销记忆变更", "已恢复到变更前状态", "info")
+	}
 	return nil
 }
 
@@ -4985,7 +5814,7 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	settings, err := s.Client.AdminGetSettings(ctx)
+	settings, sleepMeta, err := s.Client.AdminGetSettingsV25(ctx)
 	if err != nil {
 		return err
 	}
@@ -5018,6 +5847,8 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		s.AdminModels.Set(models)
 		st := settings
 		s.AdminSettings.Set(&st)
+		sm := CloneSystemSettingsV25Meta(sleepMeta)
+		s.AdminMemorySleep.Set(&sm)
 		u := usageResp
 		s.AdminUsage.Set(&u)
 		if embErr == nil {
@@ -5043,6 +5874,25 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		}
 	})
 	return nil
+}
+
+// UpdateAdminMemorySleep updates the server's V2.5-A nightly memory sleep consolidation switch/policy.
+func (s *AppState) UpdateAdminMemorySleep(ctx context.Context, cfg MemorySleepPolicyConfig) (SystemSettingsV25Meta, error) {
+	settings, meta, err := s.Client.AdminUpdateSettingsV25(ctx, protocol.UpdateSystemSettingsRequest{}, &cfg)
+	if err != nil {
+		return SystemSettingsV25Meta{}, err
+	}
+	if meta.MemorySleep == nil {
+		cp := cfg
+		meta.MemorySleep = &cp
+	}
+	s.dispatch(func() {
+		st := settings
+		s.AdminSettings.Set(&st)
+		sm := CloneSystemSettingsV25Meta(meta)
+		s.AdminMemorySleep.Set(&sm)
+	})
+	return meta, nil
 }
 
 func mergeMessagesBySeq(base, incoming []protocol.MessageDTO) []protocol.MessageDTO {

@@ -1160,6 +1160,12 @@ func (s *AppState) UpsertApprovalLocal(botID, messageID string, approval protoco
 		s.mu.Unlock()
 		return
 	}
+	if s.ledger != nil {
+		_, _ = s.ledger.PatchMessage(botID, messageID, func(m *protocol.MessageDTO) bool {
+			m.Approvals = mergeApprovalSnapshots(m.Approvals, []protocol.ToolApprovalDTO{approval})
+			return true
+		})
+	}
 	if list, ok := s.cachedBotMessages[botID]; ok {
 		if next, patched := patchMessageApproval(list, messageID, approval); patched != nil {
 			s.cachedBotMessages[botID] = next

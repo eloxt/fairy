@@ -57,6 +57,26 @@ func renderRootView(sh *ShellUI) {
 			sh.clearTodoCollapsed()
 			sh.clearAttachmentBitmaps()
 			sh.StandaloneWindows.CloseAll()
+			if sh.QuickChat != nil {
+				sh.QuickChat.ResetForLogout()
+			}
+		}
+	})
+
+	// Also reset QuickChat state if the active user ID switches directly between accounts.
+	userWatchInit := false
+	ui.Watch(func() string {
+		if u := sh.App.CurrentUser.Get(); u != nil {
+			return u.ID
+		}
+		return ""
+	}, func(uid, prevUID string) {
+		if !userWatchInit {
+			userWatchInit = true
+			return
+		}
+		if prevUID != "" && uid != prevUID && sh.QuickChat != nil {
+			sh.QuickChat.ResetForLogout()
 		}
 	})
 

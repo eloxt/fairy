@@ -18,6 +18,8 @@ import (
 
 	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/desktop/quickchat"
+	"github.com/eloxt/fairy/desktop/rearview"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -104,6 +106,13 @@ type ShellUI struct {
 	// V4.5 Focused Single-Bot Standalone Window Manager (shared state keyed by botID).
 	StandaloneWindows *StandaloneWindowManager
 
+	// V2.5-B QuickChat Global Instant Floating Panel Manager.
+	QuickChat *QuickChatManager
+
+	// V2.5-C Plan A+ Signed Auto-Updater & Privacy-First Local Rearview Ledger.
+	Updater  *UpdateManager
+	Rearview *rearview.Ledger
+
 	// WindowFocused tracks whether the main desktop window currently has OS focus (P0-2).
 	// Defaults to true so headless UI tests run identically to a focused window.
 	WindowFocused *ui.Signal[bool]
@@ -119,6 +128,7 @@ type ShellUI struct {
 
 	// Optional callbacks wired to OS shell (global shortcut, updater & native file pickers/clipboard).
 	OnShortcutChanged           func(accelerator string) error
+	OnQuickChatShortcutChanged  func(accelerator string) error
 	OnCheckUpdates              func()
 	OnAutoUpdateSet             func(on bool)
 	PickAvatarFile              func() (string, error)
@@ -126,8 +136,11 @@ type ShellUI struct {
 	PickAuthorizedDirs          func() ([]string, error)
 	CheckScreenRecording        func() clienttools.ScreenRecordingStatus
 	OpenScreenRecordingSettings func() error
+	CheckAccessibility          func() quickchat.AccessibilityStatus
+	OpenAccessibilitySettings   func() error
 	SaveAttachmentFile          func(defaultName string) (string, error)
 	SaveCSVFile                 func(defaultName string) (string, error)
+	SaveDiagnosticLogFile       func(defaultName string) (string, error)
 	WriteClipboard              func(text string)
 	OpenLocalFile               func(path string) error
 	RevealLocalPath             func(path string) error
@@ -162,6 +175,58 @@ type ShellUI struct {
 
 	// Thread-safe mirror of ActiveRoute for background notification focus checks.
 	cachedRoute atomic.Value
+
+	// Reference count of view-local blocking modals (e.g. Inspector schedule/memory dialogs)
+	// registered via BindBlockingModal so Chat shortcuts (1..9, Escape) never leak through.
+	blockingModalCount atomic.Int32
+}
+
+// PushBlockingModal increments the active view-local blocking modal counter.
+func (sh *ShellUI) PushBlockingModal() {
+	if sh == nil {
+		return
+	}
+	sh.blockingModalCount.Add(1)
+}
+
+// PopBlockingModal decrements the active view-local blocking modal counter (clamped at 0).
+func (sh *ShellUI) PopBlockingModal() {
+	if sh == nil {
+		return
+	}
+	for {
+		cur := sh.blockingModalCount.Load()
+		if cur <= 0 {
+			return
+		}
+		if sh.blockingModalCount.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
+
+// BindBlockingModal ties a view-local dialog's open signal to ShellUI.HasBlockingModalOpen
+// with automatic cleanup on unmount. Performs no signal writes.
+func (sh *ShellUI) BindBlockingModal(openSig *ui.Signal[bool]) {
+	if sh == nil || openSig == nil {
+		return
+	}
+	pushed := false
+	ui.Watch(openSig.Get, func(open, _ bool) {
+		if open && !pushed {
+			sh.PushBlockingModal()
+			pushed = true
+		} else if !open && pushed {
+			sh.PopBlockingModal()
+			pushed = false
+		}
+	})
+	ui.OnCleanup(func() {
+		if pushed {
+			sh.PopBlockingModal()
+			pushed = false
+		}
+	})
 }
 
 // HasBlockingModalOpen reports whether any top-level modal, dialog, command palette, or
@@ -169,6 +234,9 @@ type ShellUI struct {
 func (sh *ShellUI) HasBlockingModalOpen() bool {
 	if sh == nil {
 		return false
+	}
+	if sh.blockingModalCount.Load() > 0 {
+		return true
 	}
 	if sh.HugeMsgModal != nil && sh.HugeMsgModal.Open != nil && sh.HugeMsgModal.Open.Peek() {
 		return true
@@ -232,6 +300,7 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		OpenScreenRecordingSettings: clienttools.OpenScreenRecordingSettings,
 		SaveAttachmentFile:          defaultSaveAttachmentFile,
 		SaveCSVFile:                 defaultSaveCSVFile,
+		SaveDiagnosticLogFile:       defaultSaveDiagnosticLogFile,
 		WriteClipboard:              mygo.Clipboard.WriteText,
 		OpenLocalFile:               defaultOpenLocalFile,
 		RevealLocalPath:             defaultRevealLocalPath,
@@ -247,11 +316,20 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		draftThumbBotIDs:         make(map[string]string),
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
+	sh.QuickChat = NewQuickChatManager(sh)
+	sh.Rearview = rearview.NewLedger("")
+	sh.Updater = NewUpdateManager(app, sh.Rearview)
+	nativeProber := quickchat.NewNativeProber()
+	sh.CheckAccessibility = nativeProber.CheckAccessibility
+	sh.OpenAccessibilitySettings = nativeProber.OpenAccessibilitySettings
 	sh.cachedRoute.Store(RouteChat)
 	if app != nil {
 		prevDeleted := app.OnBotDeleted
 		app.OnBotDeleted = func(botID string) {
 			sh.StandaloneWindows.CloseForBot(botID)
+			if sh.QuickChat != nil {
+				sh.QuickChat.HandleBotDeleted(botID)
+			}
 			if sh.MainLightbox != nil {
 				app.RunOnUI(func() {
 					sh.MainLightbox.CloseIfBot(botID)
@@ -1483,6 +1561,10 @@ func memoryActionLabel(a protocol.MemoryRevisionAction) string {
 		return "新增"
 	case protocol.MemoryActionUpdate, protocol.MemoryActionArchive:
 		return "修改"
+	case model.MemoryActionSleepArchive:
+		return "自动归档"
+	case model.MemoryActionSleepMerge:
+		return "自动整合"
 	case protocol.MemoryActionDelete, protocol.MemoryActionForget:
 		return "删除"
 	case protocol.MemoryActionRevert:

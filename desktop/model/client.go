@@ -40,6 +40,68 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("http %d: %s", e.StatusCode, e.Message)
 }
 
+// FormatMemoryActionError converts memory mutation/revert API errors into consumer-grade Chinese
+// messages without technical error codes such as "ERR_CONFLICT:".
+func FormatMemoryActionError(err error) string {
+	if err == nil {
+		return ""
+	}
+	stripCodePrefix := func(s string) string {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "ERR_") {
+			if idx := strings.IndexByte(s, ':'); idx > 0 && idx < 48 {
+				return strings.TrimSpace(s[idx+1:])
+			}
+		}
+		return s
+	}
+	mapKnownEnglish := func(msg string, isConflict bool) string {
+		clean := stripCodePrefix(msg)
+		low := strings.ToLower(clean)
+		switch {
+		case strings.Contains(low, "already been reverted") || strings.Contains(low, "already reverted"):
+			return "该整理记录此前已撤销"
+		case strings.Contains(low, "cannot revert") || strings.Contains(low, "not revertible") || strings.Contains(low, "cannot be reverted"):
+			return "该整理记录暂不支持撤销"
+		case strings.Contains(low, "soft buffer") || strings.Contains(low, "memory_budget_exceeded") || strings.Contains(low, "hot memory full") || strings.Contains(low, "token limit"):
+			return "记忆已满，请先清理几条后再添加"
+		case isConflict && clean == "":
+			return "记忆状态已变化，请刷新后重试"
+		case isConflict && !containsCJK(clean) && (strings.Contains(low, "conflict") || strings.Contains(low, "version") || strings.Contains(low, "modified")):
+			return "记忆已被其他端更新，请刷新后重试"
+		default:
+			return clean
+		}
+	}
+
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		lower := strings.ToLower(apiErr.Message + " " + string(apiErr.Code))
+		if apiErr.Code == protocol.ErrMemoryBudgetExceeded ||
+			(apiErr.StatusCode == http.StatusUnprocessableEntity &&
+				(strings.Contains(lower, "budget") || strings.Contains(lower, "buffer") || strings.Contains(lower, "token") || strings.Contains(lower, "full") || strings.Contains(lower, "limit"))) {
+			return "记忆已满，请先清理几条后再添加"
+		}
+		isConflict := apiErr.StatusCode == http.StatusConflict || apiErr.Code == protocol.ErrConflict
+		if mapped := mapKnownEnglish(apiErr.Message, isConflict); mapped != "" {
+			return mapped
+		}
+		if isConflict {
+			return "记忆状态已变化，请刷新后重试"
+		}
+	}
+	return mapKnownEnglish(err.Error(), false)
+}
+
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if r >= 0x4E00 && r <= 0x9FFF {
+			return true
+		}
+	}
+	return false
+}
+
 // MemoryConflictError carries the server's latest memory snapshot on 409 ERR_CONFLICT
 // so the UI preserves the user's draft and offers side-by-side resolution.
 type MemoryConflictError struct {
@@ -1133,6 +1195,11 @@ func (c *Client) StreamRun(ctx context.Context, runID, lastEventID string, onEve
 // --- Memories ---
 
 func (c *Client) ListMemories(ctx context.Context, scope protocol.MemoryScope, botID *string, tier *protocol.MemoryTier) (protocol.ListMemoriesResponse, error) {
+	resp, _, err := c.ListMemoriesV25(ctx, scope, botID, tier)
+	return resp, err
+}
+
+func (c *Client) ListMemoriesV25(ctx context.Context, scope protocol.MemoryScope, botID *string, tier *protocol.MemoryTier) (protocol.ListMemoriesResponse, map[string]MemoryV25Meta, error) {
 	q := url.Values{}
 	q.Set("scope", string(scope))
 	if botID != nil && *botID != "" {
@@ -1141,9 +1208,35 @@ func (c *Client) ListMemories(ctx context.Context, scope protocol.MemoryScope, b
 	if tier != nil && *tier != "" {
 		q.Set("tier", string(*tier))
 	}
+	var raw json.RawMessage
+	err := c.doJSON(ctx, http.MethodGet, "/v1/memories?"+q.Encode(), nil, true, &raw)
+	if err != nil {
+		return protocol.ListMemoriesResponse{}, nil, err
+	}
 	var out protocol.ListMemoriesResponse
-	err := c.doJSON(ctx, http.MethodGet, "/v1/memories?"+q.Encode(), nil, true, &out)
-	return out, err
+	if len(raw) > 0 {
+		if uErr := json.Unmarshal(raw, &out); uErr != nil {
+			return protocol.ListMemoriesResponse{}, nil, fmt.Errorf("decode list memories: %w", uErr)
+		}
+	}
+	meta := make(map[string]MemoryV25Meta, len(out.Memories))
+	var rawList struct {
+		Memories []json.RawMessage `json:"memories"`
+	}
+	if len(raw) > 0 && json.Unmarshal(raw, &rawList) == nil {
+		for _, item := range rawList.Memories {
+			var header struct {
+				ID string `json:"id"`
+			}
+			var m MemoryV25Meta
+			if json.Unmarshal(item, &header) == nil && header.ID != "" && json.Unmarshal(item, &m) == nil {
+				if m.ArchivedReason != "" || m.MergedIntoID != nil || m.SleepRunID != nil {
+					meta[header.ID] = m
+				}
+			}
+		}
+	}
+	return out, meta, nil
 }
 
 func (c *Client) CreateMemory(ctx context.Context, req protocol.CreateMemoryRequest) (CreateMemoryResponse, error) {
@@ -1177,6 +1270,11 @@ func (c *Client) DeleteMemory(ctx context.Context, memoryID string) error {
 }
 
 func (c *Client) ListMemoryRevisions(ctx context.Context, scope protocol.MemoryScope, botID *string, limit int) ([]protocol.MemoryRevisionDTO, error) {
+	revs, _, err := c.ListMemoryRevisionsV25(ctx, scope, botID, limit)
+	return revs, err
+}
+
+func (c *Client) ListMemoryRevisionsV25(ctx context.Context, scope protocol.MemoryScope, botID *string, limit int) ([]protocol.MemoryRevisionDTO, map[string]MemoryRevisionV25Meta, error) {
 	q := url.Values{}
 	if scope != "" {
 		q.Set("scope", string(scope))
@@ -1191,9 +1289,51 @@ func (c *Client) ListMemoryRevisions(ctx context.Context, scope protocol.MemoryS
 	if enc := q.Encode(); enc != "" {
 		path += "?" + enc
 	}
+	var raw json.RawMessage
+	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &raw)
+	if err != nil {
+		return nil, nil, err
+	}
 	var out protocol.ListMemoryRevisionsResponse
+	if len(raw) > 0 {
+		if uErr := json.Unmarshal(raw, &out); uErr != nil {
+			return nil, nil, fmt.Errorf("decode memory revisions: %w", uErr)
+		}
+	}
+	meta := make(map[string]MemoryRevisionV25Meta, len(out.Revisions))
+	var rawWrap struct {
+		Revisions []json.RawMessage `json:"revisions"`
+	}
+	if len(raw) > 0 && json.Unmarshal(raw, &rawWrap) == nil {
+		for _, item := range rawWrap.Revisions {
+			var header struct {
+				ID string `json:"id"`
+			}
+			var m MemoryRevisionV25Meta
+			if json.Unmarshal(item, &header) == nil && header.ID != "" && json.Unmarshal(item, &m) == nil {
+				if m.BatchID != nil && strings.TrimSpace(*m.BatchID) != "" {
+					meta[header.ID] = m
+				}
+			}
+		}
+	}
+	return out.Revisions, meta, nil
+}
+
+func (c *Client) ListMemorySleepRuns(ctx context.Context, limit int) (ListMemorySleepRunsResponse, error) {
+	path := "/v1/memories/sleep/runs"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out ListMemorySleepRunsResponse
 	err := c.doJSON(ctx, http.MethodGet, path, nil, true, &out)
-	return out.Revisions, err
+	return out, err
+}
+
+func (c *Client) TriggerMemorySleepRun(ctx context.Context) (MemorySleepRunDTO, error) {
+	var out MemorySleepRunDTO
+	err := c.doJSON(ctx, http.MethodPost, "/v1/memories/sleep/run", nil, true, &out)
+	return out, err
 }
 
 func (c *Client) RevertMemoryRevision(ctx context.Context, revisionID string) (protocol.RevertMemoryRevisionResponse, error) {
@@ -1226,9 +1366,29 @@ func (c *Client) DeleteMemoryBlocklistItem(ctx context.Context, itemID string) e
 // --- Sync ---
 
 func (c *Client) SyncBootstrap(ctx context.Context) (protocol.SyncBootstrapResponse, error) {
-	var out protocol.SyncBootstrapResponse
-	err := c.doJSON(ctx, http.MethodGet, "/v1/sync/bootstrap", nil, true, &out)
+	out, _, err := c.SyncBootstrapV25(ctx)
 	return out, err
+}
+
+func (c *Client) SyncBootstrapV25(ctx context.Context) (protocol.SyncBootstrapResponse, []ScheduledSendDTO, error) {
+	var raw json.RawMessage
+	err := c.doJSON(ctx, http.MethodGet, "/v1/sync/bootstrap", nil, true, &raw)
+	if err != nil {
+		return protocol.SyncBootstrapResponse{}, nil, err
+	}
+	var out protocol.SyncBootstrapResponse
+	if len(raw) > 0 {
+		if uErr := json.Unmarshal(raw, &out); uErr != nil {
+			return protocol.SyncBootstrapResponse{}, nil, fmt.Errorf("decode sync bootstrap: %w", uErr)
+		}
+	}
+	var extra struct {
+		ScheduledSends []ScheduledSendDTO `json:"scheduled_sends"`
+	}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &extra)
+	}
+	return out, extra.ScheduledSends, nil
 }
 
 func (c *Client) SyncChanges(ctx context.Context, sinceSeq int64, limit int) (protocol.SyncChangesResponse, error) {
@@ -1425,15 +1585,57 @@ func (c *Client) AdminUpdateEmbeddingConfig(ctx context.Context, req UpdateAdmin
 }
 
 func (c *Client) AdminGetSettings(ctx context.Context) (protocol.SystemSettingsDTO, error) {
-	var out protocol.SystemSettingsDTO
-	err := c.doJSON(ctx, http.MethodGet, "/v1/admin/settings", nil, true, &out)
+	out, _, err := c.AdminGetSettingsV25(ctx)
 	return out, err
 }
 
-func (c *Client) AdminUpdateSettings(ctx context.Context, req protocol.UpdateSystemSettingsRequest) (protocol.SystemSettingsDTO, error) {
+func (c *Client) AdminGetSettingsV25(ctx context.Context) (protocol.SystemSettingsDTO, SystemSettingsV25Meta, error) {
+	var raw json.RawMessage
+	err := c.doJSON(ctx, http.MethodGet, "/v1/admin/settings", nil, true, &raw)
+	if err != nil {
+		return protocol.SystemSettingsDTO{}, SystemSettingsV25Meta{}, err
+	}
 	var out protocol.SystemSettingsDTO
-	err := c.doJSON(ctx, http.MethodPatch, "/v1/admin/settings", req, true, &out)
+	var meta SystemSettingsV25Meta
+	if len(raw) > 0 {
+		if uErr := json.Unmarshal(raw, &out); uErr != nil {
+			return protocol.SystemSettingsDTO{}, SystemSettingsV25Meta{}, fmt.Errorf("decode admin settings: %w", uErr)
+		}
+		_ = json.Unmarshal(raw, &meta)
+	}
+	return out, meta, nil
+}
+
+func (c *Client) AdminUpdateSettings(ctx context.Context, req protocol.UpdateSystemSettingsRequest) (protocol.SystemSettingsDTO, error) {
+	out, _, err := c.AdminUpdateSettingsV25(ctx, req, nil)
 	return out, err
+}
+
+func (c *Client) AdminUpdateSettingsV25(ctx context.Context, req protocol.UpdateSystemSettingsRequest, memorySleep *MemorySleepPolicyConfig) (protocol.SystemSettingsDTO, SystemSettingsV25Meta, error) {
+	var payload any = req
+	if memorySleep != nil {
+		merged, mErr := mergeJSONFields(req, map[string]any{
+			"memory_sleep": memorySleep,
+		})
+		if mErr != nil {
+			return protocol.SystemSettingsDTO{}, SystemSettingsV25Meta{}, mErr
+		}
+		payload = merged
+	}
+	var raw json.RawMessage
+	err := c.doJSON(ctx, http.MethodPatch, "/v1/admin/settings", payload, true, &raw)
+	if err != nil {
+		return protocol.SystemSettingsDTO{}, SystemSettingsV25Meta{}, err
+	}
+	var out protocol.SystemSettingsDTO
+	var meta SystemSettingsV25Meta
+	if len(raw) > 0 {
+		if uErr := json.Unmarshal(raw, &out); uErr != nil {
+			return protocol.SystemSettingsDTO{}, SystemSettingsV25Meta{}, fmt.Errorf("decode admin settings update: %w", uErr)
+		}
+		_ = json.Unmarshal(raw, &meta)
+	}
+	return out, meta, nil
 }
 
 func (c *Client) AdminGetWebSearchConfig(ctx context.Context) (protocol.WebSearchConfigDTO, error) {

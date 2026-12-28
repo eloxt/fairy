@@ -1,4 +1,35 @@
-.PHONY: up down ps vet test test-race build run tidy desktop-vet desktop-test desktop-test-race desktop-build desktop-build-win desktop-bundle
+VERSION ?= $(shell tr -d '[:space:]' < VERSION)
+COMMIT_SHA ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+UPDATE_FEED_BASE_URL ?=
+UPDATE_CHANNEL ?=
+UPDATE_ED25519_PUBKEY ?=
+HOST_ARCH ?= $(shell go env GOARCH)
+
+DESKTOP_LDFLAGS = -X github.com/eloxt/fairy/desktop/buildinfo.Version=$(VERSION) \
+	-X github.com/eloxt/fairy/desktop/buildinfo.CommitSHA=$(COMMIT_SHA) \
+	-X github.com/eloxt/fairy/desktop/buildinfo.BuildTime=$(BUILD_TIME) \
+	-X github.com/eloxt/fairy/desktop/buildinfo.UpdateFeedBaseURL=$(UPDATE_FEED_BASE_URL) \
+	-X github.com/eloxt/fairy/desktop/buildinfo.UpdateChannel=$(UPDATE_CHANNEL) \
+	-X github.com/eloxt/fairy/desktop/buildinfo.UpdateEd25519PubKey=$(UPDATE_ED25519_PUBKEY)
+
+DESKTOP_PROD_LDFLAGS = $(DESKTOP_LDFLAGS) \
+	-X github.com/egoist/mygo.production=1 \
+	-X github.com/egoist/mygo.packageName=Fairy \
+	-X github.com/egoist/mygo.packageVersion=$(VERSION) \
+	-X github.com/egoist/mygo.packageIdentifier=com.eloxt.fairy \
+	$(if $(UPDATE_ED25519_PUBKEY),-X github.com/egoist/mygo.packageUpdateKey=$(UPDATE_ED25519_PUBKEY)) \
+	$(if $(and $(UPDATE_FEED_BASE_URL),$(UPDATE_CHANNEL)),-X github.com/egoist/mygo.packageUpdateFeed=$(UPDATE_FEED_BASE_URL)/$(UPDATE_CHANNEL)/update-darwin-$(HOST_ARCH).json -X github.com/egoist/mygo.packageUpdateTarget=darwin-$(HOST_ARCH))
+
+DESKTOP_WIN_PROD_LDFLAGS = -H=windowsgui $(DESKTOP_LDFLAGS) \
+	-X github.com/egoist/mygo.production=1 \
+	-X github.com/egoist/mygo.packageName=Fairy \
+	-X github.com/egoist/mygo.packageVersion=$(VERSION) \
+	-X github.com/egoist/mygo.packageIdentifier=com.eloxt.fairy \
+	$(if $(UPDATE_ED25519_PUBKEY),-X github.com/egoist/mygo.packageUpdateKey=$(UPDATE_ED25519_PUBKEY)) \
+	$(if $(and $(UPDATE_FEED_BASE_URL),$(UPDATE_CHANNEL)),-X github.com/egoist/mygo.packageUpdateFeed=$(UPDATE_FEED_BASE_URL)/$(UPDATE_CHANNEL)/update-windows-amd64.json -X github.com/egoist/mygo.packageUpdateTarget=windows-amd64)
+
+.PHONY: up down ps vet test test-race build run tidy desktop-vet desktop-test desktop-test-race desktop-build desktop-build-win desktop-bundle release-desktop release-desktop-dry-run release-tool-test
 
 up:
 	docker compose up -d
@@ -11,17 +42,20 @@ ps:
 
 vet:
 	go vet ./shared/... ./server/... ./desktop/...
+	cd scripts/release-tool && GOWORK=off go vet ./...
 
 test:
 	go test -count=1 ./shared/... ./server/... ./desktop/...
+	cd scripts/release-tool && GOWORK=off go test -count=1 ./...
 
 test-race:
 	go test -count=1 -race ./shared/... ./server/... ./desktop/...
+	cd scripts/release-tool && GOWORK=off go test -count=1 -race ./...
 
 build:
 	mkdir -p bin
 	CGO_ENABLED=0 go build -o bin/fairy-server ./server/cmd/fairy-server
-	CGO_ENABLED=0 go build -o bin/fairy-desktop ./desktop
+	CGO_ENABLED=0 go build -ldflags "$(DESKTOP_LDFLAGS)" -o bin/fairy-desktop ./desktop
 
 desktop-vet:
 	go vet ./desktop/...
@@ -34,16 +68,16 @@ desktop-test-race:
 
 desktop-build:
 	mkdir -p bin
-	CGO_ENABLED=0 go build -o bin/fairy-desktop ./desktop
+	CGO_ENABLED=0 go build -ldflags "$(DESKTOP_LDFLAGS)" -o bin/fairy-desktop ./desktop
 
 desktop-build-win:
 	mkdir -p bin
-	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags mygo_nowebview -o bin/fairy-desktop.exe ./desktop
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags "mygo_updates,mygo_nowebview" -ldflags "$(DESKTOP_WIN_PROD_LDFLAGS)" -o bin/fairy-desktop.exe ./desktop
 
 desktop-bundle:
 	@rm -rf bin/Fairy.app
 	@mkdir -p bin/Fairy.app/Contents/MacOS bin/Fairy.app/Contents/Resources
-	CGO_ENABLED=0 go build -o bin/Fairy.app/Contents/MacOS/Fairy ./desktop
+	CGO_ENABLED=0 go build -tags mygo_updates -ldflags "$(DESKTOP_PROD_LDFLAGS)" -o bin/Fairy.app/Contents/MacOS/Fairy ./desktop
 	@printf '%s\n' \
 		'<?xml version="1.0" encoding="UTF-8"?>' \
 		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -66,9 +100,9 @@ desktop-bundle:
 		'  <key>CFBundlePackageType</key>' \
 		'  <string>APPL</string>' \
 		'  <key>CFBundleShortVersionString</key>' \
-		'  <string>1.0.0</string>' \
+		'  <string>$(VERSION)</string>' \
 		'  <key>CFBundleVersion</key>' \
-		'  <string>1.0.0</string>' \
+		'  <string>$(VERSION)</string>' \
 		'  <key>LSMinimumSystemVersion</key>' \
 		'  <string>13.0</string>' \
 		'  <key>NSHighResolutionCapable</key>' \
@@ -107,7 +141,16 @@ desktop-bundle:
 		fi; \
 		codesign --verify --deep --strict bin/Fairy.app; \
 	fi
-	@echo "Built macOS bundle: bin/Fairy.app (sign=$${CODESIGN_IDENTITY:--})"
+	@echo "Built macOS bundle: bin/Fairy.app (version=$(VERSION), sign=$${CODESIGN_IDENTITY:--})"
+
+release-desktop:
+	./scripts/release-desktop.sh --version $(VERSION) --channel $${CHANNEL:-beta}
+
+release-desktop-dry-run:
+	./scripts/release-desktop.sh --version $(VERSION) --channel $${CHANNEL:-beta} --dry-run
+
+release-tool-test:
+	cd scripts/release-tool && GOWORK=off go test -count=1 -race ./...
 
 run:
 	cd server && go run ./cmd/fairy-server --mode=$${FAIRY_MODE:-all}

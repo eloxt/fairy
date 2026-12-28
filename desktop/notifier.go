@@ -6,10 +6,12 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 
 	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/desktop/quickchat"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -41,6 +43,7 @@ type DesktopShell struct {
 	tray                   *mygo.Tray
 	sh                     *ShellUI
 	currentShortcut        string
+	quickChatShortcut      string
 	explicitQuit           bool
 	platformOS             string
 	trayAvailable          bool
@@ -49,10 +52,13 @@ type DesktopShell struct {
 	notificationsSupported func() bool
 	sendNativeNotification func(opts mygo.NotificationOptions) error
 	appIsActive            func() bool
+	nowFn                  func() time.Time
+	registerShortcutFn     func(acc string, cb func()) error
+	unregisterShortcutFn   func(acc string)
 }
 
 func NewDesktopShell(sh *ShellUI) *DesktopShell {
-	return &DesktopShell{
+	d := &DesktopShell{
 		sh:         sh,
 		platformOS: runtime.GOOS,
 		onShowApp: func() {
@@ -66,8 +72,43 @@ func NewDesktopShell(sh *ShellUI) *DesktopShell {
 		sendNativeNotification: func(opts mygo.NotificationOptions) error {
 			return mygo.NewNotification(opts).Show()
 		},
-		appIsActive: mygo.App.IsActive,
+		appIsActive:          mygo.App.IsActive,
+		nowFn:                time.Now,
+		registerShortcutFn:   mygo.GlobalShortcut.Register,
+		unregisterShortcutFn: mygo.GlobalShortcut.Unregister,
 	}
+	if sh != nil && sh.QuickChat != nil {
+		sh.QuickChat.SetNavigationHooks(
+			func() { d.ShowAndFocus() },
+			func(botID string) { d.OpenBotInMainWindow(botID) },
+		)
+	}
+	return d
+}
+
+// SetNowFunc overrides the wall clock used for local quiet-hours evaluation (deterministic tests).
+func (d *DesktopShell) SetNowFunc(fn func() time.Time) {
+	d.mu.Lock()
+	if fn == nil {
+		d.nowFn = time.Now
+	} else {
+		d.nowFn = fn
+	}
+	d.mu.Unlock()
+}
+
+func (d *DesktopShell) isWithinQuietHours() bool {
+	if d == nil || d.sh == nil || d.sh.App == nil {
+		return false
+	}
+	d.mu.Lock()
+	fn := d.nowFn
+	d.mu.Unlock()
+	now := time.Now()
+	if fn != nil {
+		now = fn()
+	}
+	return d.sh.App.IsWithinQuietHours(now)
 }
 
 // SetPlatformOS overrides the OS identifier for headless cross-platform lifecycle testing.
@@ -254,8 +295,9 @@ func (d *DesktopShell) ToggleWindow() {
 
 func (d *DesktopShell) InitTrayAndNotifications() {
 	menu := mygo.NewMenu([]*mygo.MenuItem{
+		{Label: "瞬时悬浮问（QuickChat）", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ToggleQuickChat() }},
 		{Label: "显示 Fairy 主窗口", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ShowAndFocus() }},
-		updaterMenuItem(),
+		updaterMenuItem(d.sh),
 		mygo.Separator(),
 		{Label: "退出 Fairy", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.RequestQuit() }},
 	})
@@ -407,6 +449,9 @@ func (d *DesktopShell) NotifyRunFinishedIfUnfocused(botID, botName, preview stri
 	if d.isBotActivelyFocused(botID) {
 		return
 	}
+	if d.isWithinQuietHours() {
+		return
+	}
 	notifID := model.FormatChatNotificationID(botID)
 	if notifID == "" {
 		return
@@ -415,7 +460,8 @@ func (d *DesktopShell) NotifyRunFinishedIfUnfocused(botID, botName, preview stri
 	if title == "" {
 		title = "Fairy"
 	}
-	body := truncateText(preview, 100)
+	cleanPreview := model.SanitizeNotificationSummary(preview, "")
+	body := truncateText(cleanPreview, 100)
 	if body == "" {
 		body = "回复已完成，点击查看"
 	}
@@ -430,6 +476,7 @@ func (d *DesktopShell) NotifyRunFinishedIfUnfocused(botID, botName, preview stri
 // NotifyScheduleTriggered delivers a stateless V2.3 OS notification for a proactive schedule delivery
 // (or an unattended external write confirmation card), degrading gracefully to in-app Toast when
 // native notifications are unsupported or denied.
+// Respects local quiet hours (V2.5-A) without affecting timeline persistence, unread counters, or badges.
 func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEventData) {
 	if strings.TrimSpace(ev.BotID) == "" {
 		return
@@ -437,11 +484,15 @@ func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEven
 	if d.isBotActivelyFocused(ev.BotID) {
 		return
 	}
+	if d.isWithinQuietHours() {
+		return
+	}
 
 	title := strings.TrimSpace(ev.BotName)
 	if title == "" {
 		title = "Fairy"
 	}
+	cleanPreview := model.SanitizeNotificationSummary(ev.Preview, "")
 
 	var notifID, group, body, toastKind string
 	if ev.ApprovalID != nil && strings.TrimSpace(*ev.ApprovalID) != "" {
@@ -451,7 +502,7 @@ func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEven
 		if strings.TrimSpace(ev.ScheduleTitle) != "" {
 			title = title + " · 请求确认"
 		}
-		body = truncateText(ev.Preview, 100)
+		body = truncateText(cleanPreview, 100)
 		if body == "" {
 			body = "定时提醒发起了一项外部写操作，请在 2 小时内确认"
 		}
@@ -459,7 +510,7 @@ func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEven
 		notifID = model.FormatScheduleNotificationID(ev.BotID, ev.ScheduleRunID)
 		group = "fairy-schedule"
 		toastKind = "info"
-		body = truncateText(ev.Preview, 100)
+		body = truncateText(cleanPreview, 100)
 		if body == "" {
 			if strings.TrimSpace(ev.ScheduleTitle) != "" {
 				body = "定时提醒「" + strings.TrimSpace(ev.ScheduleTitle) + "」已送达"
@@ -477,24 +528,120 @@ func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEven
 	}, toastKind)
 }
 
+// SetShortcutHooks overrides OS global shortcut register/unregister (for headless tests).
+func (d *DesktopShell) SetShortcutHooks(reg func(acc string, cb func()) error, unreg func(acc string)) {
+	d.mu.Lock()
+	if reg != nil {
+		d.registerShortcutFn = reg
+	}
+	if unreg != nil {
+		d.unregisterShortcutFn = unreg
+	}
+	d.mu.Unlock()
+}
+
+// ToggleQuickChat summons or hides the QuickChat floating panel on the UI thread.
+func (d *DesktopShell) ToggleQuickChat() {
+	if d == nil || d.sh == nil || d.sh.QuickChat == nil {
+		return
+	}
+	if d.sh.App != nil {
+		d.sh.App.RunOnUI(func() {
+			d.sh.QuickChat.Toggle()
+		})
+		return
+	}
+	d.sh.QuickChat.Toggle()
+}
+
+// OpenBotInMainWindow focuses the main Fairy window, switches to Chat, and selects botID.
+func (d *DesktopShell) OpenBotInMainWindow(botID string) {
+	if d == nil {
+		return
+	}
+	if d.sh != nil && d.sh.App != nil {
+		d.sh.App.RunOnUI(func() {
+			d.sh.ActiveRoute.Set(RouteChat)
+			d.ShowAndFocus()
+		})
+		if strings.TrimSpace(botID) != "" {
+			go func(bid string) {
+				_ = d.sh.App.SelectBot(context.Background(), bid)
+			}(strings.TrimSpace(botID))
+		}
+		return
+	}
+	d.ShowAndFocus()
+}
+
 func (d *DesktopShell) RegisterGlobalShortcut(acc string) error {
 	acc = strings.TrimSpace(acc)
 	if acc == "" {
-		acc = "CommandOrControl+Shift+F"
+		acc = quickchat.DefaultMainShortcut
 	}
 	d.mu.Lock()
 	prev := d.currentShortcut
+	other := d.quickChatShortcut
+	plat := d.platformOS
+	regFn := d.registerShortcutFn
+	unregFn := d.unregisterShortcutFn
 	d.mu.Unlock()
-	if prev != "" && prev != acc {
-		mygo.GlobalShortcut.Unregister(prev)
+
+	if quickchat.ShortcutsConflict(acc, other, plat) {
+		return fmt.Errorf("shortcut conflicts with quickchat shortcut")
 	}
-	if err := mygo.GlobalShortcut.Register(acc, func() {
-		d.ToggleWindow()
-	}); err != nil {
-		return err
+	if prev != "" && !quickchat.ShortcutsConflict(prev, acc, plat) && unregFn != nil {
+		unregFn(prev)
+	}
+	if regFn != nil {
+		if err := regFn(acc, func() {
+			d.ToggleWindow()
+		}); err != nil {
+			if prev != "" && !quickchat.ShortcutsConflict(prev, acc, plat) {
+				_ = regFn(prev, func() { d.ToggleWindow() })
+			}
+			return err
+		}
 	}
 	d.mu.Lock()
 	d.currentShortcut = acc
+	d.mu.Unlock()
+	return nil
+}
+
+// RegisterQuickChatShortcut registers the global QuickChat summon hotkey independently
+// from the main Fairy window hotkey, validating conflicts and rolling back on failure.
+func (d *DesktopShell) RegisterQuickChatShortcut(acc string) error {
+	d.mu.Lock()
+	prev := d.quickChatShortcut
+	other := d.currentShortcut
+	plat := d.platformOS
+	regFn := d.registerShortcutFn
+	unregFn := d.unregisterShortcutFn
+	d.mu.Unlock()
+
+	acc = strings.TrimSpace(acc)
+	if acc == "" {
+		acc = quickchat.DefaultShortcutForPlatform(plat)
+	}
+	if quickchat.ShortcutsConflict(acc, other, plat) {
+		return fmt.Errorf("shortcut conflicts with main window shortcut")
+	}
+	if prev != "" && !quickchat.ShortcutsConflict(prev, acc, plat) && unregFn != nil {
+		unregFn(prev)
+	}
+	if regFn != nil {
+		if err := regFn(acc, func() {
+			d.ToggleQuickChat()
+		}); err != nil {
+			if prev != "" && !quickchat.ShortcutsConflict(prev, acc, plat) {
+				_ = regFn(prev, func() { d.ToggleQuickChat() })
+			}
+			return err
+		}
+	}
+	d.mu.Lock()
+	d.quickChatShortcut = acc
 	d.mu.Unlock()
 	return nil
 }

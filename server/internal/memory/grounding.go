@@ -65,8 +65,25 @@ func VerifyGrounding(cand ExtractionCandidate, batchMessages []store.Message) Gr
 		return GroundingResult{Passed: false, QuoteRatio: ratio, Reason: "source_quote match ratio below 0.85"}
 	}
 
-	// Verify key entities in candidate content trace back to the user's original message.
-	srcLower := strings.ToLower(srcMsg.Content)
+	// Verify key entities in candidate content trace back to the user's original message
+	// or its deterministically frozen time_clues (V2.5-A).
+	var corpusBuilder strings.Builder
+	corpusBuilder.WriteString(strings.ToLower(srcMsg.Content))
+	for _, clue := range srcMsg.TimeClues {
+		if clue.Start != "" {
+			corpusBuilder.WriteByte(' ')
+			corpusBuilder.WriteString(strings.ToLower(clue.Start))
+		}
+		if clue.End != "" && clue.End != clue.Start {
+			corpusBuilder.WriteByte(' ')
+			corpusBuilder.WriteString(strings.ToLower(clue.End))
+		}
+		if clue.Time != "" {
+			corpusBuilder.WriteByte(' ')
+			corpusBuilder.WriteString(strings.ToLower(clue.Time))
+		}
+	}
+	srcLower := corpusBuilder.String()
 	for _, entity := range extractKeyEntities(cand.Content) {
 		if !strings.Contains(srcLower, strings.ToLower(entity)) {
 			return GroundingResult{Passed: false, QuoteRatio: ratio, Reason: "ungrounded key entity: " + entity}

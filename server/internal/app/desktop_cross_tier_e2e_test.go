@@ -28,8 +28,13 @@ import (
 
 	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/server/internal/app"
+	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/connector"
 	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/realtime"
+	"github.com/eloxt/fairy/server/internal/store"
+	"github.com/eloxt/fairy/server/internal/usage"
 	"github.com/eloxt/fairy/shared/filesecurity"
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -3565,5 +3570,489 @@ func TestCrossTier_AlmaAudit_ImageBudget_ShellOverflowSearch_AndCRLFEdit(t *test
 	}
 	if strings.Contains(afterStr, "\r\r\n") {
 		t.Fatalf("CRLF file writeback corrupted with \\r\\r\\n: %q", afterStr)
+	}
+}
+
+// TestCrossTier_V25A_SilentReminder_ScheduledSend_AndMemoryGovernance runs real desktop/model
+// (Client + AppState + LocalStore) against a live server/internal/app HTTP/SSE server to verify
+// full-stack V2.5-A wire contracts end-to-end:
+//  1. Silent-if-no-change reminders (NO_OUTPUT -> 0 messages, 0 unread, silent_no_output run,
+//     last_check_status=normal; alerting run -> clean message, sanitized notification summary, unread++).
+//  2. One-shot scheduled sends + SyncBootstrapV25 + cancel + 429 Retry-After SSE auto-resume flow.
+//  3. Memory sleep consolidation (admin policy update, manual trigger, runs status, batch_id atomic
+//     rollback, and strict multi-tenant user A/B isolation).
+func TestCrossTier_V25A_SilentReminder_ScheduledSend_AndMemoryGovernance(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	t.Cleanup(func() {
+		_ = bus.Close()
+		_ = cache.Close()
+	})
+
+	var stepMu sync.Mutex
+	var stepQueue []llm.FakeStreamStep
+	pushStep := func(step llm.FakeStreamStep) {
+		stepMu.Lock()
+		stepQueue = append(stepQueue, step)
+		stepMu.Unlock()
+	}
+
+	fakeProv := llm.NewFakeProvider()
+	fakeProv.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		stepMu.Lock()
+		defer stepMu.Unlock()
+		if len(stepQueue) > 0 {
+			s := stepQueue[0]
+			stepQueue = stepQueue[1:]
+			return s
+		}
+		return llm.FakeStreamStep{Chunks: []string{"ok"}}
+	}
+	usageSvc := usage.NewService(st)
+	router := llm.NewRouter(st, usageSvc, nil)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, fakeProv)
+	router.SetEmbedder(llm.NewFakeEmbedder(8))
+
+	baseTime := time.Date(2026, 12, 26, 7, 0, 0, 0, time.UTC) // 15:00 Asia/Shanghai
+	clk := newV23Clock(baseTime)
+
+	cfg := config.Config{
+		Addr:                   ":0",
+		Mode:                   config.ModeAll,
+		JWTSecret:              "test-cross-tier-v25a-secret-key-32bytes!",
+		AccessTokenTTL:         15 * time.Minute,
+		RefreshTokenTTL:        30 * 24 * time.Hour,
+		LoginRateLimitMax:      200,
+		LoginRateLimitWindow:   time.Minute,
+		BootstrapAdminEmail:    "owner-v25a@fairy.test",
+		BootstrapAdminPassword: "OwnerPassword123!",
+		BootstrapAdminNickname: "OwnerA",
+		AllowOrigin:            "*",
+	}
+	a, err := app.NewWithOptions(cfg, st, bus, cache, app.Options{LLMRouter: router})
+	if err != nil {
+		t.Fatalf("app.NewWithOptions: %v", err)
+	}
+	if err := a.Bootstrap(ctx); err != nil {
+		t.Fatalf("app.Bootstrap: %v", err)
+	}
+	a.SchedulerSvc.SetClock(clk)
+	a.ChatSvc.SetNowFunc(clk.Now)
+	a.SleepConsolidator.SetNowFunc(clk.Now)
+	a.Worker.SetNowFunc(clk.Now)
+
+	srv := httptest.NewServer(a.Handler())
+	t.Cleanup(srv.Close)
+
+	_, err = st.CreateModel(ctx, store.Model{
+		Provider:        protocol.ProviderOpenAICompat,
+		ProviderModelID: "fake-v25a-cross",
+		DisplayName:     "Fake V2.5-A Cross",
+		SupportsTools:   true,
+		IsDefault:       true,
+		IsEnabled:       true,
+		ContextWindow:   64000,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel: %v", err)
+	}
+
+	// Login Owner A via real desktop/model.AppState
+	owner := newDesktopStateForServer(t, srv.URL, "desktop-v25a-owner")
+	owner.Client.SetTimezone("Asia/Shanghai")
+	if err := owner.Login(ctx, "owner-v25a@fairy.test", "OwnerPassword123!"); err != nil {
+		t.Fatalf("owner.Login: %v", err)
+	}
+	if owner.Gate.Peek() != model.GateReady {
+		t.Fatalf("expected GateReady for owner, got %s", owner.Gate.Peek())
+	}
+	ownerBots := owner.Bots.Peek()
+	if len(ownerBots) == 0 {
+		t.Fatalf("expected default bot for owner")
+	}
+	botID := ownerBots[0].ID
+	ownerUser := owner.CurrentUser.Peek()
+	if ownerUser == nil {
+		t.Fatalf("expected CurrentUser populated")
+	}
+
+	// === Scenario 1: Silent-if-no-change reminder (NO_OUTPUT vs Alerting) ===
+	createdSched, err := owner.CreateScheduleWithSilent(ctx, protocol.CreateScheduleRequest{
+		BotID:       botID,
+		Title:       "服务巡检",
+		Instruction: "巡检线上服务，无异常静默",
+		Kind:        protocol.ScheduleKindDaily,
+		TimeOfDay:   "15:01",
+		Timezone:    "Asia/Shanghai",
+	}, true)
+	if err != nil {
+		t.Fatalf("CreateScheduleWithSilent: %v", err)
+	}
+	if !owner.ScheduleMetaFor(createdSched.ID).SilentIfNoChange {
+		t.Fatalf("expected SilentIfNoChange=true after CreateScheduleWithSilent")
+	}
+
+	// 1a. LLM returns <fairy_no_output/> -> 0 messages, 0 unread, silent_no_output run, last_check_status=normal
+	pushStep(llm.FakeStreamStep{
+		Chunks: []string{"<fairy_status>正在巡检</fairy_status>", "<fairy_no_output/>"},
+	})
+	clk.Advance(70 * time.Second)
+	if err := a.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("SchedulerSvc.Tick(silent): %v", err)
+	}
+
+	msgsAfterSilent, err := owner.Client.ListMessages(ctx, botID, model.ListMessagesOptions{Limit: 20})
+	if err != nil {
+		t.Fatalf("ListMessages after silent: %v", err)
+	}
+	if len(msgsAfterSilent.Messages) != 0 {
+		t.Fatalf("expected 0 messages after NO_OUTPUT silent run, got %+v", msgsAfterSilent.Messages)
+	}
+	bootAfterSilent, _, err := owner.Client.SyncBootstrapV25(ctx)
+	if err != nil {
+		t.Fatalf("SyncBootstrapV25 after silent: %v", err)
+	}
+	for _, b := range bootAfterSilent.Bots {
+		if b.ID == botID && b.UnreadCount != 0 {
+			t.Fatalf("expected unread_count=0 after silent run, got %d", b.UnreadCount)
+		}
+	}
+	runs, err := st.ListScheduleRuns(ctx, createdSched.ID, 5)
+	if err != nil || len(runs) == 0 || runs[0].Status != store.ScheduleRunStatusSilentNoOutput {
+		t.Fatalf("expected schedule_runs[0].status=silent_no_output, got runs=%+v err=%v", runs, err)
+	}
+	_, schedMeta1, err := owner.Client.ListSchedulesV25(ctx, botID, true)
+	if err != nil {
+		t.Fatalf("ListSchedulesV25 after silent: %v", err)
+	}
+	if m := schedMeta1[createdSched.ID]; !m.SilentIfNoChange || m.LastCheckStatus != model.ScheduleCheckStatusNormal || m.LastCheckedAt == nil {
+		t.Fatalf("expected last_check_status=normal after silent run, got %+v", m)
+	}
+
+	// 1b. Next day alerting run -> clean message, sanitized notification summary, unread incremented, last_check_status=alerted
+	var notifMu sync.Mutex
+	var gotTriggeredPreview string
+	owner.OnScheduleTriggeredNotify = func(ev protocol.ScheduleTriggeredEventData) {
+		notifMu.Lock()
+		gotTriggeredPreview = ev.Preview
+		notifMu.Unlock()
+	}
+	rtCtx, cancelRT := context.WithCancel(ctx)
+	defer cancelRT()
+	owner.StartRealtimeLoop(rtCtx)
+	time.Sleep(120 * time.Millisecond)
+
+	pushStep(llm.FakeStreamStep{
+		Chunks: []string{"检测到主节点 CPU 持续 95%，建议扩容。\n<fairy_notification>**告警**：主节点 CPU 达 95%，请及时扩容。</fairy_notification>"},
+	})
+	clk.Advance(24 * time.Hour)
+	if err := a.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("SchedulerSvc.Tick(alert): %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		notifMu.Lock()
+		p := gotTriggeredPreview
+		notifMu.Unlock()
+		if p != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	notifMu.Lock()
+	preview := gotTriggeredPreview
+	notifMu.Unlock()
+	if preview == "" || strings.Contains(preview, "**") || !strings.Contains(preview, "95%") {
+		t.Fatalf("expected sanitized notification summary via real SSE, got %q", preview)
+	}
+
+	msgsAfterAlert, err := owner.Client.ListMessages(ctx, botID, model.ListMessagesOptions{Limit: 20})
+	if err != nil {
+		t.Fatalf("ListMessages after alert: %v", err)
+	}
+	if len(msgsAfterAlert.Messages) != 1 || strings.Contains(msgsAfterAlert.Messages[0].Content, "fairy_notification") {
+		t.Fatalf("expected 1 clean assistant message without protocol tag, got %+v", msgsAfterAlert.Messages)
+	}
+	bootAfterAlert, _, err := owner.Client.SyncBootstrapV25(ctx)
+	if err != nil {
+		t.Fatalf("SyncBootstrapV25 after alert: %v", err)
+	}
+	var unreadAfterAlert int64
+	for _, b := range bootAfterAlert.Bots {
+		if b.ID == botID {
+			unreadAfterAlert = b.UnreadCount
+		}
+	}
+	if unreadAfterAlert < 1 {
+		t.Fatalf("expected unread_count >= 1 after alerting run, got %d", unreadAfterAlert)
+	}
+	_, schedMeta2, err := owner.Client.ListSchedulesV25(ctx, botID, true)
+	if err != nil {
+		t.Fatalf("ListSchedulesV25 after alert: %v", err)
+	}
+	if schedMeta2[createdSched.ID].LastCheckStatus != model.ScheduleCheckStatusAlerted {
+		t.Fatalf("expected last_check_status=alerted, got %+v", schedMeta2[createdSched.ID])
+	}
+
+	// === Scenario 2: One-Shot Scheduled Send + Bootstrap Sync + Cancel + 429 Retry-After Auto-Resume ===
+	dueAt := clk.Now().Add(5 * time.Minute)
+	createdSS, err := owner.UpsertScheduledSend(ctx, botID, model.UpsertScheduledSendRequest{
+		Content: "继续总结会议纪要",
+		SendAt:  dueAt,
+		Source:  "manual",
+	})
+	if err != nil || createdSS.ID == "" {
+		t.Fatalf("UpsertScheduledSend: ss=%+v err=%v", createdSS, err)
+	}
+	gotSS, err := owner.Client.GetScheduledSend(ctx, botID)
+	if err != nil || gotSS == nil || gotSS.Content != "继续总结会议纪要" {
+		t.Fatalf("GetScheduledSend: ss=%+v err=%v", gotSS, err)
+	}
+	_, bootSends, err := owner.Client.SyncBootstrapV25(ctx)
+	if err != nil || len(bootSends) != 1 || bootSends[0].ID != createdSS.ID {
+		t.Fatalf("SyncBootstrapV25 scheduled_sends mismatch: sends=%+v err=%v", bootSends, err)
+	}
+
+	// Cancel scheduled send via desktop client
+	if err := owner.CancelScheduledSend(ctx, botID); err != nil {
+		t.Fatalf("CancelScheduledSend: %v", err)
+	}
+	if afterCancel, err := owner.Client.GetScheduledSend(ctx, botID); err != nil || afterCancel != nil {
+		t.Fatalf("expected nil scheduled_send after cancel, got %+v err=%v", afterCancel, err)
+	}
+	if _, bootSendsAfterCancel, err := owner.Client.SyncBootstrapV25(ctx); err != nil || len(bootSendsAfterCancel) != 0 {
+		t.Fatalf("expected 0 scheduled_sends in bootstrap after cancel, got %+v err=%v", bootSendsAfterCancel, err)
+	}
+
+	// Trigger upstream 429 RateLimitError with RetryAfterAt -> desktop receives SSE rate_limited + retry_after_at
+	retryAt := clk.Now().Add(6 * time.Minute)
+	pushStep(llm.FakeStreamStep{
+		Err: &llm.RateLimitError{
+			Provider:     "openai",
+			StatusCode:   http.StatusTooManyRequests,
+			RetryAfterAt: &retryAt,
+			Detail:       "upstream 429 rate limited",
+		},
+	})
+	rlSendResp, err := owner.SendMessage(ctx, botID, "触发跨层429限流续跑测试", nil)
+	if err != nil {
+		t.Fatalf("SendMessage(429): %v", err)
+	}
+	var rlInfo model.RateLimitFailureInfo
+	var rlFound bool
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, ok := owner.RateLimitFailureFor(rlSendResp.UserMessage.ID); ok && owner.ActiveRunForBot(botID) == nil {
+			rlInfo = info
+			rlFound = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !rlFound || rlInfo.RetryAfterAt == nil {
+		t.Fatalf("expected desktop AppState.RateLimitFailureFor populated with RetryAfterAt from real 429 SSE, found=%v info=%+v", rlFound, rlInfo)
+	}
+	waitBotIdle(t, st, ownerUser.ID, botID)
+
+	// Schedule auto-resume via desktop client and advance clock to verify end-to-end auto-dispatch
+	_, targetResumeAt := model.FormatRateLimitResumeButtonLabel(rlInfo, model.LoadLocationOrLocal("Asia/Shanghai"), clk.Now())
+	if _, err := owner.UpsertScheduledSend(ctx, botID, model.UpsertScheduledSendRequest{
+		Content: "继续",
+		SendAt:  targetResumeAt,
+		Source:  "rate_limit_resume",
+	}); err != nil {
+		t.Fatalf("UpsertScheduledSend(rate_limit_resume): %v", err)
+	}
+	if _, stillExists := owner.RateLimitFailureFor(rlSendResp.UserMessage.ID); stillExists {
+		t.Fatalf("expected RateLimitFailures cleared after scheduling auto-resume")
+	}
+	pushStep(llm.FakeStreamStep{Chunks: []string{"已自动续发并完成分析。"}})
+	clk.Advance(8 * time.Minute)
+	processed, _, err := a.SchedulerSvc.ProcessDueScheduledSends(ctx)
+	if err != nil || processed != 1 {
+		t.Fatalf("ProcessDueScheduledSends: processed=%d err=%v", processed, err)
+	}
+	waitBotIdle(t, st, ownerUser.ID, botID)
+
+	msgsAfterResume, err := owner.Client.ListMessages(ctx, botID, model.ListMessagesOptions{Limit: 20})
+	if err != nil {
+		t.Fatalf("ListMessages after resume: %v", err)
+	}
+	sawAutoReply := false
+	for _, m := range msgsAfterResume.Messages {
+		if m.Role == protocol.MessageRoleAssistant && strings.Contains(m.Content, "已自动续发并完成分析") {
+			sawAutoReply = true
+		}
+	}
+	if !sawAutoReply {
+		t.Fatalf("expected scheduled auto-resume reply persisted, got %+v", msgsAfterResume.Messages)
+	}
+
+	// === Scenario 3: Memory Long-Term Governance (Policy + Manual Trigger + Status + batch_id Atomic Rollback + Multi-Tenant Isolation) ===
+	_, sleepMeta0, err := owner.Client.AdminGetSettingsV25(ctx)
+	if err != nil || sleepMeta0.MemorySleep == nil || !sleepMeta0.MemorySleep.Enabled {
+		t.Fatalf("AdminGetSettingsV25: meta=%+v err=%v", sleepMeta0, err)
+	}
+	pol := *sleepMeta0.MemorySleep
+	pol.DailyTime = "03:30"
+	updatedSleepMeta, err := owner.UpdateAdminMemorySleep(ctx, pol)
+	if err != nil || updatedSleepMeta.MemorySleep == nil || updatedSleepMeta.MemorySleep.DailyTime != "03:30" {
+		t.Fatalf("UpdateAdminMemorySleep: meta=%+v err=%v", updatedSleepMeta, err)
+	}
+
+	// Seed 3 exact-duplicate global memories for Owner A (1 survivor + 2 archived under ONE shared batch_id)
+	m1, err := st.CreateMemory(ctx, store.Memory{UserID: ownerUser.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive, Content: "每周三晚上打羽毛球", Source: protocol.MemorySourceManual, TokenEstimate: 10, Version: 1})
+	if err != nil {
+		t.Fatalf("seed mem 1: %v", err)
+	}
+	m2, err := st.CreateMemory(ctx, store.Memory{UserID: ownerUser.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive, Content: "  每周三晚上打羽毛球  ", Source: protocol.MemorySourceAuto, TokenEstimate: 10, Version: 1})
+	if err != nil {
+		t.Fatalf("seed mem 2: %v", err)
+	}
+	m3, err := st.CreateMemory(ctx, store.Memory{UserID: ownerUser.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive, Content: "每周三晚上打羽毛球 ", Source: protocol.MemorySourceAuto, TokenEstimate: 10, Version: 1})
+	if err != nil {
+		t.Fatalf("seed mem 3: %v", err)
+	}
+
+	// Trigger manual sleep consolidation via desktop/model.Client
+	sleepRun, err := owner.Client.TriggerMemorySleepRun(ctx)
+	if err != nil {
+		t.Fatalf("TriggerMemorySleepRun: %v", err)
+	}
+	if sleepRun.Status != model.MemorySleepStatusCompleted || sleepRun.ArchivedExact != 2 {
+		t.Fatalf("expected completed sleep run with archived_exact=2, got %+v", sleepRun)
+	}
+
+	// Verify run appears in GET /v1/memories/sleep/runs
+	sleepRunsResp, err := owner.Client.ListMemorySleepRuns(ctx, 10)
+	if err != nil || len(sleepRunsResp.Runs) == 0 || sleepRunsResp.Runs[0].ID != sleepRun.ID {
+		t.Fatalf("ListMemorySleepRuns mismatch: resp=%+v err=%v", sleepRunsResp, err)
+	}
+
+	// Verify archived cold memories carry archived_reason="exact_dup" via ListMemoriesV25
+	memResp, memMeta, err := owner.Client.ListMemoriesV25(ctx, protocol.MemoryScopeGlobal, nil, nil)
+	if err != nil {
+		t.Fatalf("ListMemoriesV25: %v", err)
+	}
+	coldExactCount := 0
+	for _, m := range memResp.Memories {
+		if (m.ID == m2.ID || m.ID == m3.ID) && m.Tier == protocol.MemoryTierCold {
+			if memMeta[m.ID].ArchivedReason != "exact_dup" {
+				t.Fatalf("expected archived_reason=exact_dup for %s, got %+v", m.ID, memMeta[m.ID])
+			}
+			if lbl := model.FormatArchivedReasonLabel(memMeta[m.ID].ArchivedReason); lbl != "已去重归档" {
+				t.Fatalf("unexpected natural archive label: %q", lbl)
+			}
+			coldExactCount++
+		}
+	}
+	if coldExactCount != 2 {
+		t.Fatalf("expected 2 cold exact_dup memories (m2=%s m3=%s, survivor m1=%s), got %d (%+v)", m2.ID, m3.ID, m1.ID, coldExactCount, memResp.Memories)
+	}
+
+	// Fetch revisions via ListMemoryRevisionsV25 and locate the sleep_archive revision with non-empty batch_id
+	revs, revMeta, err := owner.Client.ListMemoryRevisionsV25(ctx, protocol.MemoryScopeGlobal, nil, 50)
+	if err != nil {
+		t.Fatalf("ListMemoryRevisionsV25: %v", err)
+	}
+	var batchRevID string
+	var sharedBatchID string
+	batchRevCount := 0
+	for _, r := range revs {
+		if r.Action == model.MemoryActionSleepArchive {
+			if meta, ok := revMeta[r.ID]; ok && meta.BatchID != nil && *meta.BatchID != "" {
+				if sharedBatchID == "" {
+					sharedBatchID = *meta.BatchID
+					batchRevID = r.ID
+				}
+				if *meta.BatchID == sharedBatchID {
+					batchRevCount++
+				}
+			}
+		}
+	}
+	if batchRevID == "" || batchRevCount != 2 {
+		t.Fatalf("expected 2 sleep_archive revisions sharing one batch_id, got revID=%q count=%d revs=%+v meta=%+v", batchRevID, batchRevCount, revs, revMeta)
+	}
+
+	// Multi-tenant isolation: Register, approve, and login User B via desktop client
+	userB := newDesktopStateForServer(t, srv.URL, "desktop-v25a-userb")
+	if _, err := userB.Register(ctx, protocol.RegisterRequest{
+		Email:    "userb-v25a@fairy.test",
+		Password: "UserBPassword123!",
+		Nickname: "UserB",
+	}); err != nil {
+		t.Fatalf("userB.Register: %v", err)
+	}
+	usersList, err := owner.Client.AdminListUsers(ctx, "")
+	if err != nil {
+		t.Fatalf("AdminListUsers: %v", err)
+	}
+	var userBID string
+	for _, u := range usersList {
+		if u.Email == "userb-v25a@fairy.test" {
+			userBID = u.ID
+			break
+		}
+	}
+	if userBID == "" {
+		t.Fatalf("expected userB in admin user list")
+	}
+	if _, err := owner.Client.AdminApproveUser(ctx, userBID); err != nil {
+		t.Fatalf("AdminApproveUser: %v", err)
+	}
+	if err := userB.Login(ctx, "userb-v25a@fairy.test", "UserBPassword123!"); err != nil {
+		t.Fatalf("userB.Login: %v", err)
+	}
+
+	// User B cannot see Owner A's sleep runs, cannot see Owner A's memories, and cannot revert Owner A's batch!
+	userBRuns, err := userB.Client.ListMemorySleepRuns(ctx, 10)
+	if err != nil {
+		t.Fatalf("userB.ListMemorySleepRuns: %v", err)
+	}
+	for _, r := range userBRuns.Runs {
+		if r.ID == sleepRun.ID || r.UserID == ownerUser.ID {
+			t.Fatalf("TENANT LEAK: userB saw ownerA sleep run: %+v", r)
+		}
+	}
+	userBMems, _, err := userB.Client.ListMemoriesV25(ctx, protocol.MemoryScopeGlobal, nil, nil)
+	if err != nil {
+		t.Fatalf("userB.ListMemoriesV25: %v", err)
+	}
+	if len(userBMems.Memories) != 0 {
+		t.Fatalf("TENANT LEAK: userB saw memories: %+v", userBMems.Memories)
+	}
+	if _, err := userB.Client.RevertMemoryRevision(ctx, batchRevID); err == nil {
+		t.Fatalf("TENANT LEAK: userB was allowed to revert ownerA revision batch %s", batchRevID)
+	}
+	// User B triggering sleep run only touches User B (0 examined) and never affects Owner A
+	userBRun, err := userB.Client.TriggerMemorySleepRun(ctx)
+	if err != nil || userBRun.ExaminedCount != 0 || userBRun.UserID != userBID {
+		t.Fatalf("expected isolated userB sleep run with examined=0, got %+v err=%v", userBRun, err)
+	}
+
+	// Atomic batch_id rollback by Owner A: reverting ONE revision in the batch restores BOTH m2 and m3 to hot!
+	revertResp, err := owner.Client.RevertMemoryRevision(ctx, batchRevID)
+	if err != nil {
+		t.Fatalf("owner.RevertMemoryRevision(batch): %v", err)
+	}
+	if len(revertResp.RestoredMemoryIDs) != 2 {
+		t.Fatalf("expected atomic batch_id rollback to restore 2 memories, got %+v", revertResp)
+	}
+	memAfterRevert, _, err := owner.Client.ListMemoriesV25(ctx, protocol.MemoryScopeGlobal, nil, nil)
+	if err != nil {
+		t.Fatalf("ListMemoriesV25 after revert: %v", err)
+	}
+	hotCount := 0
+	for _, m := range memAfterRevert.Memories {
+		if (m.ID == m1.ID || m.ID == m2.ID || m.ID == m3.ID) && m.Tier == protocol.MemoryTierHot {
+			hotCount++
+		}
+	}
+	if hotCount != 3 {
+		t.Fatalf("expected all 3 memories restored to hot after atomic batch_id rollback, got hotCount=%d (%+v)", hotCount, memAfterRevert.Memories)
 	}
 }

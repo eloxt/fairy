@@ -1625,35 +1625,96 @@ func renderSideMessageActions(
 			s.Align(s.Center),
 			s.Gap(4),
 		).Children(func() {
-			// Always-visible Retry button for failed / 0-char stopped user messages
+			// Always-visible Retry button + V2.5-A Rate-Limit Auto-Resume pill for failed user messages
 			if isUser {
 				ui.Show(func() bool { return sh.App.RetryableMsgIDs.Get()[msgID] }, func() {
-					ui.ButtonBase().
-						Label("重试").
-						Tooltip("重新发送").
-						Style(
-							s.Height(26),
-							s.Padding(0, 7),
-							s.Radius(7),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-							s.Hover(s.Background(hoverSurfaceColor())),
-							s.Pressed(s.Scale(0.93)),
-							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
-						).
-						OnClick(func() {
-							snap := msgMemo.Peek()
-							go func() { _, _ = sh.App.RetryUserMessage(context.Background(), bot.ID, snap) }()
-						}).
-						Children(func() {
-							ui.Text("重试").Style(
-								s.FontSize(11.5),
-								s.FontWeight(s.Medium),
-								s.Dynamic(func() s.Attr {
-									return s.TextColor(botAccentColor(sh, bot.ID))
-								}),
-							)
+					ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+						ui.ButtonBase().
+							Label("重试").
+							Tooltip("重新发送").
+							Style(
+								s.Height(26),
+								s.Padding(0, 7),
+								s.Radius(7),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.Hover(s.Background(hoverSurfaceColor())),
+								s.Pressed(s.Scale(0.93)),
+								ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+							).
+							OnClick(func() {
+								snap := msgMemo.Peek()
+								go func() { _, _ = sh.App.RetryUserMessage(sh.App.SessionContext(), bot.ID, snap) }()
+							}).
+							Children(func() {
+								ui.Text("重试").Style(
+									s.FontSize(11.5),
+									s.FontWeight(s.Medium),
+									s.Dynamic(func() s.Attr {
+										return s.TextColor(botAccentColor(sh, bot.ID))
+									}),
+								)
+							})
+
+						ui.Dynamic(func() {
+							rlInfo, ok := sh.App.RateLimitFailures.Get()[msgID]
+							if !ok {
+								return
+							}
+							offline := sh.App.OfflineMode.Get()
+							busy := sh.App.ScheduledSendBusyIDs.Get()[bot.ID]
+							loc := model.LoadLocationOrLocal(sh.App.LocalTimezone())
+							btnLabel, _ := model.FormatRateLimitResumeButtonLabel(rlInfo, loc, time.Now())
+							tip := "到点自动向当前助手发送「继续」"
+							if offline {
+								tip = "离线状态下暂无法设置自动发送计划"
+							} else if busy {
+								tip = "正在设置自动发送计划…"
+							}
+							ui.ButtonBase().
+								Label(btnLabel).
+								Tooltip(tip).
+								Disabled(offline || busy).
+								Style(
+									s.Height(26),
+									s.Padding(0, 10),
+									s.Radius(999),
+									s.Background(emeraldBadgeBgColor()),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.Pressed(s.Scale(0.95)),
+									s.Disabled(s.Opacity(0.45)),
+									ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+								).
+								OnClick(func() {
+									if sh.App.OfflineMode.Peek() || sh.App.ScheduledSendBusyIDs.Peek()[bot.ID] {
+										return
+									}
+									curInfo, exists := sh.App.RateLimitFailureFor(msgID)
+									if !exists {
+										curInfo = rlInfo
+									}
+									clickLoc := model.LoadLocationOrLocal(sh.App.LocalTimezone())
+									_, sendAt := model.FormatRateLimitResumeButtonLabel(curInfo, clickLoc, time.Now())
+									go func(bID string, target time.Time) {
+										_, _ = sh.App.UpsertScheduledSend(sh.App.SessionContext(), bID, model.UpsertScheduledSendRequest{
+											Content: "继续",
+											SendAt:  target,
+											Source:  "rate_limit_resume",
+										})
+									}(bot.ID, sendAt)
+								}).
+								Children(func() {
+									ui.Text(btnLabel).Style(
+										s.FontSize(11.5),
+										s.FontWeight(s.Medium),
+										s.TextColor(emeraldBadgeTextColor()),
+										s.SingleLine(true),
+										tnumAttr(),
+									)
+								})
 						})
+					})
 				})
 			}
 

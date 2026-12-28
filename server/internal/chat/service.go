@@ -305,12 +305,32 @@ func (s *Service) now() time.Time {
 }
 
 func (s *Service) SendMessage(ctx context.Context, userID, botID string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error) {
+	return s.sendMessageWithOptions(ctx, userID, botID, req, false)
+}
+
+// SendScheduledMessage dispatches a due one-shot scheduled send under strict unattended
+// security boundaries: write tools enforce depth-approval (never silently executing non-readonly
+// MCP tools), verbal approval is structurally disabled, schedule mutation tools are blocked,
+// and approval cards receive the 2-hour unattended TTL.
+func (s *Service) SendScheduledMessage(ctx context.Context, userID, botID string, req protocol.SendMessageRequest) (protocol.SendMessageResponse, error) {
+	return s.sendMessageWithOptions(ctx, userID, botID, req, true)
+}
+
+func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID string, req protocol.SendMessageRequest, unattended bool) (protocol.SendMessageResponse, error) {
+	// Unattended / scheduled sends must never accept or forward ephemeral desktop context.
+	if unattended {
+		req.EphemeralContext = nil
+	}
 	content := strings.TrimSpace(req.Content)
 	attIDs, err := normalizeAttachmentIDs(req.AttachmentIDs)
 	if err != nil {
 		return protocol.SendMessageResponse{}, err
 	}
-	if content == "" && len(attIDs) == 0 {
+	ephemeralCtx, err := chatctx.ValidateAndSanitizeEphemeralContext(req.EphemeralContext)
+	if err != nil {
+		return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, err.Error())
+	}
+	if content == "" && len(attIDs) == 0 && !ephemeralCtx.HasScreenshot() {
 		return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "message content or attachments is required")
 	}
 
@@ -416,6 +436,20 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 	}
 
 	now := s.now()
+	headerTZ := strings.TrimSpace(ClientTimezoneFromContext(ctx))
+	userTZ := ""
+	if u, uErr := s.store.GetUserByID(ctx, userID); uErr == nil {
+		userTZ = strings.TrimSpace(u.Timezone)
+		if headerTZ != "" {
+			if _, tzErr := time.LoadLocation(headerTZ); tzErr == nil && headerTZ != userTZ {
+				_ = s.store.UpdateUserTimezone(ctx, userID, headerTZ)
+				userTZ = headerTZ
+			}
+		}
+	}
+	effectiveTZ := chatctx.ResolveTimezone(headerTZ, userTZ)
+	frozenClues := chatctx.ExtractTimeClues(content, now, effectiveTZ)
+
 	var (
 		userMsg                 store.Message
 		assistantPlaceholder    store.Message
@@ -438,6 +472,8 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 			Status:           protocol.MessageStatusCompleted,
 			ReplyToMessageID: replyToID,
 			TokenCount:       store.EstimateTokens(content),
+			SentTimezone:     effectiveTZ,
+			TimeClues:        frozenClues,
 			CreatedAt:        now,
 			UpdatedAt:        now,
 		})
@@ -526,7 +562,11 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 			return txErr
 		}
 		userAt := userMsg.CreatedAt
-		if txErr = tx.UpdateBotLastMessage(ctx, userID, bot.ID, userMsg.Seq, &userAt, buildMessagePreview(userMsg.Content, boundAtts)); txErr != nil {
+		preview := buildMessagePreview(userMsg.Content, boundAtts)
+		if preview == "" && ephemeralCtx.HasScreenshot() {
+			preview = "[当前画面]"
+		}
+		if txErr = tx.UpdateBotLastMessage(ctx, userID, bot.ID, userMsg.Seq, &userAt, preview); txErr != nil {
 			return txErr
 		}
 
@@ -588,7 +628,10 @@ func (s *Service) SendMessage(ctx context.Context, userID, botID string, req pro
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false, ClientTimezoneFromContext(ctx), clientInstanceID, convergedQuestions)
+	if unattended {
+		ephemeralCtx = nil
+	}
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false, ClientTimezoneFromContext(ctx), clientInstanceID, convergedQuestions, ephemeralCtx, unattended)
 
 	return protocol.SendMessageResponse{
 		UserMessage:      userDTO,
@@ -833,7 +876,7 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true, ClientTimezoneFromContext(ctx), ClientInstanceIDFromContext(ctx), nil)
+	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true, ClientTimezoneFromContext(ctx), ClientInstanceIDFromContext(ctx), nil, nil, false)
 
 	return protocol.SendMessageResponse{
 		UserMessage:      s.enrichMessageDTO(ctx, userMsg),
@@ -905,6 +948,24 @@ func (s *Service) StopRun(ctx context.Context, userID, runID string) (protocol.S
 					}
 				}
 			}
+		}
+	}
+
+	// If the run was only discovered via a stale DB active_run_id (not in live memory/cache and never finished),
+	// defensively clear the stale lock and emit a reset-only UserEventRunFinished so clients do not trigger completion side-effects.
+	if !finalMeta.Finished && s.cache != nil {
+		if _, found, _ := s.cache.GetRunMeta(ctx, runID); !found && finalMeta.BotID != "" {
+			_ = s.store.UpdateBotActiveRun(ctx, userID, finalMeta.BotID, nil)
+			_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+				Event:  protocol.UserEventRunFinished,
+				UserID: userID,
+				Data: protocol.RunFinishedEventData{
+					BotID:  finalMeta.BotID,
+					RunID:  runID,
+					Status: protocol.MessageStatusStopped,
+					Reason: protocol.RunFinishedReasonReset,
+				},
+			})
 		}
 	}
 
@@ -1089,7 +1150,7 @@ func (s *Service) releaseSingleFlight(ctx context.Context, userID, botID, runID 
 	}
 }
 
-func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion) {
+func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	rs := newRunState(runID, bot.UserID, bot.ID, assistantMsg.ID, cancel)
 
@@ -1109,7 +1170,7 @@ func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Mess
 		}, completedRunRetainTTL)
 	}
 
-	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry, clientTZ, clientInstanceID, convergedQuestions)
+	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry, clientTZ, clientInstanceID, convergedQuestions, ephemeralCtx, unattended)
 }
 
 func (s *Service) pruneExpiredRunsLocked() {
@@ -1124,7 +1185,7 @@ func (s *Service) pruneExpiredRunsLocked() {
 	}
 }
 
-func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion) {
+func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
 	bgCtx := context.Background()
 	var releaseOnce sync.Once
 	releaseLock := func(finalStatus protocol.MessageStatus, emptyCanceled bool) {
@@ -1203,7 +1264,8 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			UserID:             bot.UserID,
 			BotID:              bot.ID,
 			Model:              model,
-			AllowClientTools:   bot.AllowClientTools,
+			Unattended:         unattended,
+			AllowClientTools:   bot.AllowClientTools && !unattended,
 			ClientInstanceID:   resolvedInstanceID,
 			ClientOnline:       clientOnline,
 			ClientPlatform:     clientPlatform,
@@ -1217,8 +1279,10 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		Bot:                bot,
 		Model:              model,
 		UserMessage:        userMsg,
+		Timezone:           clientTZ,
 		CapabilityOverview: capabilityOverview,
 		ConvergedQuestions: convergedQuestions,
+		EphemeralContext:   ephemeralCtx,
 		Now:                s.now(),
 		IsRetry:            isRetry,
 	})
@@ -1259,10 +1323,18 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	if strings.TrimSpace(clientTZ) != "" {
 		meta["timezone"] = strings.TrimSpace(clientTZ)
 	}
-	if asmOut.HasPendingApprovals {
+	if unattended {
+		meta["unattended"] = true
+	} else if asmOut.HasPendingApprovals {
 		meta["has_pending_approvals"] = true
 	}
-	var deferredErrPayload *protocol.SSEErrorPayload
+	approvalTTL := defaultChatApprovalTTL
+	approvalSource := protocol.ToolApprovalSourceChat
+	if unattended {
+		approvalTTL = defaultScheduledApprovalTTL
+		approvalSource = protocol.ToolApprovalSourceScheduled
+	}
+	var deferredErrPayload any
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
 		ExecCtx: agent.ExecutionContext{
@@ -1273,7 +1345,9 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			UserMessageID:      userMsg.ID,
 			AssistantMessageID: assistantMsg.ID,
 			Model:              model,
-			AllowClientTools:   bot.AllowClientTools,
+			Unattended:         unattended,
+			ApprovalTTL:        approvalTTL,
+			AllowClientTools:   bot.AllowClientTools && !unattended,
 			ClientInstanceID:   resolvedInstanceID,
 			ClientOnline:       clientOnline,
 			ClientPlatform:     clientPlatform,
@@ -1312,9 +1386,17 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		OnEvent: func(evt agent.AgentEvent) {
 			// Defer terminal error SSE event until finalizeFailed releases single-flight lock first.
 			if evt.Type == protocol.SSEEventError {
-				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
+				switch p := evt.Data.(type) {
+				case protocol.SSEErrorPayload:
 					cp := p
-					deferredErrPayload = &cp
+					deferredErrPayload = cp
+				case store.SSEErrorPayloadV25:
+					cp := p
+					deferredErrPayload = cp
+				case *store.SSEErrorPayloadV25:
+					if p != nil {
+						deferredErrPayload = *p
+					}
 				}
 				return
 			}
@@ -1323,7 +1405,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	})
 
 	allMemEvents := append(preMemoryEvents, result.MemoryEvents...)
-	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, protocol.ToolApprovalSourceChat, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
+	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, approvalSource, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
 }
 
 func (s *Service) makeToolOutputFolder(ctx context.Context, userID, botID string) func([]llm.ChatMessage, int, int64, []int64) ([]llm.ChatMessage, int, int64) {
@@ -1425,7 +1507,7 @@ func (s *Service) finishTurnResult(
 	topicSwitched bool,
 	source protocol.ToolApprovalSource,
 	clientInstanceID string,
-	deferredErrPayload *protocol.SSEErrorPayload,
+	deferredErrPayload any,
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
@@ -1500,6 +1582,7 @@ func (s *Service) finishTurnResult(
 				RunID:              rs.runID,
 				AssistantMessageID: assistantMsg.ID,
 				Status:             protocol.MessageStatusStopped,
+				Reason:             protocol.RunFinishedReasonStopped,
 				Preview:            preview,
 			},
 		})
@@ -1551,12 +1634,16 @@ func (s *Service) finishTurnResult(
 			Event:     protocol.UserEventRunFinished,
 			UserID:    bot.UserID,
 			ChangeSeq: seq,
-			Data: protocol.RunFinishedEventData{
-				BotID:              bot.ID,
-				RunID:              rs.runID,
-				AssistantMessageID: assistantMsg.ID,
-				Status:             protocol.MessageStatusCompleted,
-				Preview:            preview,
+			Data: store.RunFinishedEventDataV25{
+				RunFinishedEventData: protocol.RunFinishedEventData{
+					BotID:              bot.ID,
+					RunID:              rs.runID,
+					AssistantMessageID: assistantMsg.ID,
+					Status:             protocol.MessageStatusCompleted,
+					Reason:             protocol.RunFinishedReasonCompleted,
+					Preview:            preview,
+				},
+				NotificationSummary: strings.TrimSpace(result.NotificationSummary),
 			},
 		})
 
@@ -1613,6 +1700,7 @@ func (s *Service) finalizeEmptyCanceled(
 			BotID:  bot.ID,
 			RunID:  rs.runID,
 			Status: protocol.MessageStatusStopped,
+			Reason: protocol.RunFinishedReasonStopped,
 		},
 	})
 }
@@ -1627,7 +1715,7 @@ func (s *Service) finalizeFailed(
 	memEvents []protocol.MemoryEventDTO,
 	toolTraces []protocol.ToolTraceDTO,
 	runErr error,
-	deferredErr *protocol.SSEErrorPayload,
+	deferredErr any,
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
@@ -1672,13 +1760,13 @@ func (s *Service) finalizeFailed(
 			}
 			rs.mu.Unlock()
 			if !hasErrorEvt {
-				payload := protocol.SSEErrorPayload{
+				var payload any = protocol.SSEErrorPayload{
 					Code:      protocol.ErrInternal,
 					Message:   runErr.Error(),
 					Retryable: true,
 				}
 				if deferredErr != nil {
-					payload = *deferredErr
+					payload = deferredErr
 				}
 				publishEvent(protocol.SSEEventError, payload)
 			}
@@ -1692,6 +1780,7 @@ func (s *Service) finalizeFailed(
 					BotID:  bot.ID,
 					RunID:  rs.runID,
 					Status: protocol.MessageStatusFailed,
+					Reason: protocol.RunFinishedReasonFailed,
 				},
 			})
 			return
@@ -1726,13 +1815,13 @@ func (s *Service) finalizeFailed(
 	}
 	rs.mu.Unlock()
 	if !hasErrorEvt {
-		payload := protocol.SSEErrorPayload{
+		var payload any = protocol.SSEErrorPayload{
 			Code:      protocol.ErrInternal,
 			Message:   runErr.Error(),
 			Retryable: true,
 		}
 		if deferredErr != nil {
-			payload = *deferredErr
+			payload = deferredErr
 		}
 		publishEvent(protocol.SSEEventError, payload)
 	}
@@ -1747,6 +1836,7 @@ func (s *Service) finalizeFailed(
 			RunID:              rs.runID,
 			AssistantMessageID: assistantMsg.ID,
 			Status:             protocol.MessageStatusFailed,
+			Reason:             protocol.RunFinishedReasonFailed,
 		},
 	})
 }

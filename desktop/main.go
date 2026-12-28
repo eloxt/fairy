@@ -12,7 +12,9 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/eloxt/fairy/desktop/buildinfo"
 	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/desktop/rearview"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -117,7 +119,7 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 					Accelerator: "CmdOrCtrl+,",
 					Click:       openSettings,
 				},
-				updaterMenuItem(),
+				updaterMenuItem(shellUI),
 				mygo.Separator(),
 				{Role: mygo.RoleHide},
 				{Role: mygo.RoleHideOthers},
@@ -177,8 +179,7 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 
 func main() {
 	mygo.App.SetName("Fairy")
-	mygo.App.SetVersion("1.0.0")
-	initUpdaterPlugin()
+	mygo.App.SetVersion(buildinfo.Version)
 
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
@@ -208,11 +209,26 @@ func main() {
 	appState.HydrateFromCache()
 
 	shellUI := NewShellUI(appState)
+	rvLedger := rearview.NewLedger(filepath.Join(userDataDir, "rearview"))
+	shellUI.Rearview = rvLedger
+	if shellUI.Updater != nil {
+		shellUI.Updater.SetRearview(rvLedger)
+	}
+	appState.OnVanishGuarded = func(_ string, _ []string) {
+		rvLedger.RecordStandalone(rearview.WaypointLedger, rearview.OutcomeError)
+	}
 	desktopShell := NewDesktopShell(shellUI)
 
 	shellUI.OnShortcutChanged = desktopShell.RegisterGlobalShortcut
-	shellUI.OnCheckUpdates = triggerCheckForUpdates
-	shellUI.OnAutoUpdateSet = setAutomaticUpdates
+	shellUI.OnQuickChatShortcutChanged = desktopShell.RegisterQuickChatShortcut
+	shellUI.OnCheckUpdates = func() {
+		if shellUI.Updater != nil {
+			shellUI.Updater.CheckNow(true)
+		}
+	}
+	shellUI.OnAutoUpdateSet = func(_ bool) {
+		// SQLite AppPreferences.AutoUpdate is the single source of truth; UpdateManager reads it dynamically.
+	}
 
 	appState.OnUnreadChanged = func(total int64) {
 		desktopShell.UpdateUnreadBadge(total)
@@ -261,7 +277,13 @@ func main() {
 		desktopShell.MarkExplicitQuit(false)
 	})
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
+		if shellUI.Updater != nil {
+			shellUI.Updater.Stop()
+		}
 		shellUI.StandaloneWindows.CloseAll()
+		if shellUI.QuickChat != nil {
+			shellUI.QuickChat.Close()
+		}
 		mygo.GlobalShortcut.UnregisterAll()
 		appState.Shutdown()
 	})
@@ -271,11 +293,16 @@ func main() {
 
 		desktopShell.InitTrayAndNotifications()
 		_ = desktopShell.RegisterGlobalShortcut(appState.GlobalShortcut.Peek())
+		_ = desktopShell.RegisterQuickChatShortcut(appState.QuickChatShortcut.Peek())
 
 		win := mygo.NewWindow(buildPlatformWindowOptions(shellUI, func(c *ui.Context) {
 			uiCtx = c
 		}))
 		desktopShell.AttachWindow(win)
+
+		if shellUI.Updater != nil {
+			shellUI.Updater.Start(context.Background())
+		}
 
 		// Silent session restore + realtime sync loop + client-tools WS in background
 		go func() {

@@ -198,7 +198,7 @@ func (h *Handler) handleLookupModelMetadata(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	resp, err := h.svc.GetSystemSettings(r.Context())
+	resp, err := h.svc.GetSystemSettingsV25(r.Context())
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -207,12 +207,12 @@ func (h *Handler) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
-	var req protocol.UpdateSystemSettingsRequest
+	var req UpdateSystemSettingsRequestV25
 	if err := httpx.DecodeJSON(r, &req); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	resp, err := h.svc.UpdateSystemSettings(r.Context(), req)
+	resp, err := h.svc.UpdateSystemSettingsV25(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

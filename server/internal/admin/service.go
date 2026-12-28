@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/modelcatalog"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -781,6 +783,63 @@ func (s *Service) LookupModelMetadata(ctx context.Context, req protocol.LookupMo
 		}, nil
 	}
 	return s.catalogSvc.Lookup(ctx, provider, req.ModelID), nil
+}
+
+// UpdateSystemSettingsRequestV25 extends protocol.UpdateSystemSettingsRequest with V2.5-A memory sleep policy.
+type UpdateSystemSettingsRequestV25 struct {
+	protocol.UpdateSystemSettingsRequest
+	MemorySleep *store.MemorySleepPolicyConfig `json:"memory_sleep,omitempty"`
+}
+
+func (s *Service) GetSystemSettingsV25(ctx context.Context) (store.SystemSettingsDTOV25, error) {
+	base, err := s.GetSystemSettings(ctx)
+	if err != nil {
+		return store.SystemSettingsDTOV25{}, err
+	}
+	pol := memory.LoadSleepPolicy(ctx, s.store)
+	var statusPtr *store.MemorySleepOverviewDTO
+	if ov, ovErr := s.store.GetMemorySleepOverview(ctx, time.Now().UTC().Add(-24*time.Hour)); ovErr == nil {
+		statusPtr = &ov
+	}
+	return store.SystemSettingsDTOV25{
+		SystemSettingsDTO: base,
+		MemorySleep:       pol,
+		MemorySleepStatus: statusPtr,
+	}, nil
+}
+
+func (s *Service) UpdateSystemSettingsV25(ctx context.Context, req UpdateSystemSettingsRequestV25) (store.SystemSettingsDTOV25, error) {
+	var mergedSleep *store.MemorySleepPolicyConfig
+	if req.MemorySleep != nil {
+		cur := memory.LoadSleepPolicy(ctx, s.store)
+		validated, err := memory.ValidateAndMergeSleepPolicy(*req.MemorySleep, cur)
+		if err != nil {
+			return store.SystemSettingsDTOV25{}, err
+		}
+		mergedSleep = &validated
+	}
+	if _, err := s.UpdateSystemSettings(ctx, req.UpdateSystemSettingsRequest); err != nil {
+		return store.SystemSettingsDTOV25{}, err
+	}
+	if mergedSleep != nil {
+		raw, _ := json.Marshal(mergedSleep)
+		if _, err := s.store.SetSetting(ctx, "memory_sleep_policy", raw); err != nil {
+			return store.SystemSettingsDTOV25{}, err
+		}
+		slog.Info("admin updated memory_sleep_policy",
+			"enabled", mergedSleep.Enabled,
+			"daily_time", mergedSleep.DailyTime,
+			"temporary_grace_days", mergedSleep.TemporaryGraceDays,
+			"similarity_merge_threshold", mergedSleep.SimilarityMergeThreshold,
+			"llm_merge_low", mergedSleep.LLMMergeLow,
+			"llm_batch_size", mergedSleep.LLMBatchSize,
+			"max_cluster_size", mergedSleep.MaxClusterSize,
+			"max_llm_calls_per_user_run", mergedSleep.MaxLLMCallsPerUserRun,
+			"max_users_per_tick", mergedSleep.MaxUsersPerTick,
+			"consecutive_fail_backoff", mergedSleep.ConsecutiveFailBackoff,
+		)
+	}
+	return s.GetSystemSettingsV25(ctx)
 }
 
 func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSettingsDTO, error) {

@@ -238,6 +238,20 @@ func (c *MemoryStateCache) AcquireBotRunLock(_ context.Context, botID, runID str
 	return true, nil
 }
 
+func (c *MemoryStateCache) GetBotRunLock(_ context.Context, botID string) (string, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	existing, ok := c.locks[botID]
+	if !ok {
+		return "", false, nil
+	}
+	if !c.now().Before(existing.expiresAt) {
+		delete(c.locks, botID)
+		return "", false, nil
+	}
+	return existing.runID, true, nil
+}
+
 func (c *MemoryStateCache) RenewBotRunLock(_ context.Context, botID, runID string, ttl time.Duration) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

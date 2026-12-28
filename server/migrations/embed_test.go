@@ -363,3 +363,51 @@ func TestEmbeddedMigration0012DefaultFairyBot(t *testing.T) {
 		t.Fatalf("0012_default_fairy_bot.sql must drop idx_bots_user_single_default after creating idx_bots_user_default")
 	}
 }
+
+func TestEmbeddedMigration0013V25AMemorySleepAndProactive(t *testing.T) {
+	raw, err := Files.ReadFile("0013_v25a_memory_sleep_and_proactive.sql")
+	if err != nil {
+		t.Fatalf("read 0013_v25a_memory_sleep_and_proactive.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0013_v25a_memory_sleep_and_proactive.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai'",
+		"ADD COLUMN IF NOT EXISTS sent_timezone TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS time_clues JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"ADD COLUMN IF NOT EXISTS archived_reason TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS merged_into_id UUID NULL REFERENCES memories(id) ON DELETE SET NULL",
+		"ADD COLUMN IF NOT EXISTS sleep_run_id UUID NULL",
+		"memories_archived_reason_check",
+		"idx_memories_user_sleep_candidates",
+		"ADD COLUMN IF NOT EXISTS batch_id UUID NULL",
+		"idx_memory_revisions_batch",
+		"'sleep_archive', 'sleep_merge'",
+		"'sleep_consolidator'",
+		"CREATE TABLE IF NOT EXISTS memory_sleep_runs",
+		"uq_memory_sleep_runs_user_running",
+		"idx_memory_sleep_runs_user_date",
+		"idx_memory_sleep_runs_running_heartbeat",
+		"ADD COLUMN IF NOT EXISTS silent_if_no_change BOOLEAN NOT NULL DEFAULT false",
+		"ADD COLUMN IF NOT EXISTS last_check_status TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ NULL",
+		"schedules_last_check_status_check",
+		"'silent_no_output'",
+		"CREATE TABLE IF NOT EXISTS bot_scheduled_sends",
+		"uq_bot_scheduled_sends_active",
+		"idx_bot_scheduled_sends_due",
+		"'memory_sleep_policy'",
+		"ON CONFLICT (key) DO NOTHING",
+		"'memory_sleep'",
+		"'memory_sleep_sweep', 'memory_sleep_user'",
+		"'scheduled_send'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0013_v25a_memory_sleep_and_proactive.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+

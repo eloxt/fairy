@@ -62,7 +62,7 @@ func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	botID := r.PathValue("id")
 	var req protocol.SendMessageRequest
-	if err := httpx.DecodeJSON(r, &req); err != nil {
+	if err := httpx.DecodeJSONWithLimit(r, &req, 4<<20); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}

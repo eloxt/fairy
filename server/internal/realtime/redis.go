@@ -155,6 +155,17 @@ func (c *RedisStateCache) AcquireBotRunLock(ctx context.Context, botID, runID st
 	return c.client.SetNX(ctx, botLockKey(botID), runID, ttl).Result()
 }
 
+func (c *RedisStateCache) GetBotRunLock(ctx context.Context, botID string) (string, bool, error) {
+	val, err := c.client.Get(ctx, botLockKey(botID)).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, val != "", nil
+}
+
 var renewLockScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
 	return redis.call("PEXPIRE", KEYS[1], ARGV[2])

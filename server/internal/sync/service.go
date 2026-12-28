@@ -35,24 +35,32 @@ func (s *Service) now() time.Time {
 }
 
 func (s *Service) Bootstrap(ctx context.Context, userID string) (protocol.SyncBootstrapResponse, error) {
+	v25, err := s.BootstrapV25(ctx, userID)
+	if err != nil {
+		return protocol.SyncBootstrapResponse{}, err
+	}
+	return v25.SyncBootstrapResponse, nil
+}
+
+func (s *Service) BootstrapV25(ctx context.Context, userID string) (store.SyncBootstrapResponseV25, error) {
 	now := s.now()
 	user, err := s.store.GetUserByID(ctx, userID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return protocol.SyncBootstrapResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "user not found")
+			return store.SyncBootstrapResponseV25{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "user not found")
 		}
-		return protocol.SyncBootstrapResponse{}, err
+		return store.SyncBootstrapResponseV25{}, err
 	}
 
 	if user.Status == protocol.UserStatusActive {
 		if err := s.ensureDefaultBot(ctx, userID); err != nil {
-			return protocol.SyncBootstrapResponse{}, err
+			return store.SyncBootstrapResponseV25{}, err
 		}
 	}
 
 	bots, err := s.store.ListBots(ctx, userID, "")
 	if err != nil {
-		return protocol.SyncBootstrapResponse{}, err
+		return store.SyncBootstrapResponseV25{}, err
 	}
 	botDTOs := make([]protocol.BotDTO, 0, len(bots))
 	for _, b := range bots {
@@ -61,7 +69,7 @@ func (s *Service) Bootstrap(ctx context.Context, userID string) (protocol.SyncBo
 
 	sections, err := s.store.ListBotSections(ctx, userID)
 	if err != nil {
-		return protocol.SyncBootstrapResponse{}, err
+		return store.SyncBootstrapResponseV25{}, err
 	}
 	sectionDTOs := make([]protocol.BotSectionDTO, 0, len(sections))
 	for _, sec := range sections {
@@ -70,7 +78,7 @@ func (s *Service) Bootstrap(ctx context.Context, userID string) (protocol.SyncBo
 
 	models, err := s.store.ListModels(ctx, true)
 	if err != nil {
-		return protocol.SyncBootstrapResponse{}, err
+		return store.SyncBootstrapResponseV25{}, err
 	}
 	modelDTOs := make([]protocol.ModelDTO, 0, len(models))
 	for _, m := range models {
@@ -86,26 +94,38 @@ func (s *Service) Bootstrap(ctx context.Context, userID string) (protocol.SyncBo
 		Now:      now,
 	})
 	if err != nil {
-		return protocol.SyncBootstrapResponse{}, err
+		return store.SyncBootstrapResponseV25{}, err
 	}
 	memDTOs := make([]protocol.MemoryDTO, 0, len(globalMems))
 	for _, m := range globalMems {
 		memDTOs = append(memDTOs, m.ToDTO())
 	}
 
-	latestSeq, err := s.store.GetLatestSyncSeq(ctx, userID)
+	activeSends, err := s.store.ListActiveScheduledSendsByUser(ctx, userID)
 	if err != nil {
-		return protocol.SyncBootstrapResponse{}, err
+		return store.SyncBootstrapResponseV25{}, err
+	}
+	sendDTOs := make([]store.ScheduledSendDTO, 0, len(activeSends))
+	for _, ss := range activeSends {
+		sendDTOs = append(sendDTOs, ss.ToDTO())
 	}
 
-	return protocol.SyncBootstrapResponse{
-		User:           user.ToDTO(),
-		Bots:           botDTOs,
-		BotSections:    sectionDTOs,
-		Models:         modelDTOs,
-		GlobalMemories: memDTOs,
-		ChangeSeq:      latestSeq,
-		ServerTime:     now,
+	latestSeq, err := s.store.GetLatestSyncSeq(ctx, userID)
+	if err != nil {
+		return store.SyncBootstrapResponseV25{}, err
+	}
+
+	return store.SyncBootstrapResponseV25{
+		SyncBootstrapResponse: protocol.SyncBootstrapResponse{
+			User:           user.ToDTO(),
+			Bots:           botDTOs,
+			BotSections:    sectionDTOs,
+			Models:         modelDTOs,
+			GlobalMemories: memDTOs,
+			ChangeSeq:      latestSeq,
+			ServerTime:     now,
+		},
+		ScheduledSends: sendDTOs,
 	}, nil
 }
 

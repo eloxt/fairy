@@ -348,6 +348,7 @@ func (s *Service) finalizeAwaitingApproval(
 			RunID:              rs.runID,
 			AssistantMessageID: assistantMsg.ID,
 			Status:             protocol.MessageStatusAwaitingApproval,
+			Reason:             protocol.RunFinishedReasonCompleted,
 			Preview:            preview,
 		},
 	})
@@ -1234,7 +1235,7 @@ func (s *Service) executeApprovalResumeRun(
 		}
 	}
 
-	var deferredErrPayload *protocol.SSEErrorPayload
+	var deferredErrPayload any
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(runCtx, agent.TurnRequest{
 		ExecCtx: agent.ExecutionContext{
@@ -1292,9 +1293,17 @@ func (s *Service) executeApprovalResumeRun(
 		},
 		OnEvent: func(evt agent.AgentEvent) {
 			if evt.Type == protocol.SSEEventError {
-				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
+				switch p := evt.Data.(type) {
+				case protocol.SSEErrorPayload:
 					cp := p
-					deferredErrPayload = &cp
+					deferredErrPayload = cp
+				case store.SSEErrorPayloadV25:
+					cp := p
+					deferredErrPayload = cp
+				case *store.SSEErrorPayloadV25:
+					if p != nil {
+						deferredErrPayload = *p
+					}
 				}
 				return
 			}
