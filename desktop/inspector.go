@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
@@ -858,8 +859,9 @@ func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Si
 	if bs == nil || bs.Connectors == nil {
 		return
 	}
-	alive := true
-	ui.OnCleanup(func() { alive = false })
+	var alive atomic.Bool
+	alive.Store(true)
+	ui.OnCleanup(func() { alive.Store(false) })
 
 	ui.Show(func() bool { return len(bs.Connectors.Get()) > 0 }, func() {
 		ui.Column().Style(
@@ -905,15 +907,16 @@ func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Si
 							if u := sh.App.CurrentUser.Peek(); u != nil {
 								startUID = u.ID
 							}
+							sessCtx := sh.App.SessionContext()
 							go func(srcKey string, next bool) {
-								_, err := sh.App.UpdateBotConnector(context.Background(), botID, srcKey, next)
+								_, err := sh.App.UpdateBotConnector(sessCtx, botID, srcKey, next)
 								if err != nil {
 									sh.App.RunOnUI(func() {
 										curUID := ""
 										if u := sh.App.CurrentUser.Peek(); u != nil {
 											curUID = u.ID
 										}
-										if !alive || curUID != startUID {
+										if !alive.Load() || curUID != startUID {
 											return
 										}
 										swReverting = true
@@ -935,7 +938,7 @@ func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Si
 							s.Gap(8),
 						).Children(func() {
 							ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
-								renderConnectorServiceIcon(conn.SourceKey, 22)
+								renderConnectorServiceIcon(conn.Icon, conn.Color, 22)
 								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 									ui.Text(conn.DisplayName).Style(
 										s.FontSize(12.5),

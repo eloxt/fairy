@@ -84,6 +84,7 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 			s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
 			s.SchedulesError.Set("")
 			s.AdminOAuthApps.Set(nil)
+			s.AdminOAuthCallbackURL.Set("")
 			s.AdminMCPServers.Set(nil)
 			s.AdminPersonalMCPPolicy.Set(nil)
 			s.AdminMemorySleep.Set(nil)
@@ -347,11 +348,9 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 		}
 
 	case protocol.SyncEntityConnection:
-		s.mu.RLock()
-		bgCtx := s.bgCtx
-		s.mu.RUnlock()
+		sessCtx := s.sessionContext()
 		go func() {
-			_, _ = s.LoadConnectionsOverview(bgCtx)
+			_, _ = s.LoadConnectionsOverview(sessCtx)
 			s.refreshOpenBotConnectorsAsync()
 		}()
 
@@ -656,15 +655,13 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		}
 
 	case protocol.UserEventConnectionUpdated:
-		var data protocol.ConnectionUpdatedEventData
+		var data ConnectionUpdatedV26EventData
 		_ = json.Unmarshal(rawData, &data)
-		s.mu.RLock()
-		bgCtx := s.bgCtx
-		s.mu.RUnlock()
+		sessCtx := s.sessionContext()
 		go func() {
-			_, _ = s.LoadConnectionsOverview(bgCtx)
+			_, _ = s.LoadConnectionsOverview(sessCtx)
 			if data.BotID != "" {
-				_, _ = s.LoadBotConnectors(bgCtx, data.BotID)
+				_, _ = s.LoadBotConnectors(sessCtx, data.BotID)
 			} else {
 				s.refreshOpenBotConnectorsAsync()
 			}

@@ -301,7 +301,7 @@ type BotChatState struct {
 	ComposerText          *ui.Signal[string]
 	DraftAttachments      *ui.Signal[[]DraftAttachment]
 	AttachmentNotice      *ui.Signal[string]
-	Connectors            *ui.Signal[[]protocol.BotConnectorItemDTO]
+	Connectors            *ui.Signal[[]BotConnectorItemDTO]
 	Memory                *MemoryPanelState
 }
 
@@ -317,7 +317,7 @@ func newBotChatState(botID string) *BotChatState {
 		ComposerText:          ui.NewSignal(""),
 		DraftAttachments:      ui.NewSignalFunc([]DraftAttachment(nil), nil),
 		AttachmentNotice:      ui.NewSignal(""),
-		Connectors:            ui.NewSignalFunc([]protocol.BotConnectorItemDTO(nil), nil),
+		Connectors:            ui.NewSignalFunc([]BotConnectorItemDTO(nil), nil),
 		Memory:                newMemoryPanelState(),
 	}
 }
@@ -375,8 +375,8 @@ type AppState struct {
 	attCacheGen           uint64
 	draftAttachments          map[string][]DraftAttachment
 	draftGen                  map[string]uint64
-	cachedConnectionsOverview *protocol.ConnectionsOverviewResponse
-	cachedBotConnectors       map[string][]protocol.BotConnectorItemDTO
+	cachedConnectionsOverview *ConnectionsOverviewResponse
+	cachedBotConnectors       map[string][]BotConnectorItemDTO
 	approvalInFlight          map[string]bool
 	approvalStopInFlight      map[string]bool
 	approvalTerminal          map[string]bool
@@ -467,7 +467,7 @@ type AppState struct {
 	SchedulesError       *ui.Signal[string]
 
 	// Usage, Connections & Admin
-	ConnectionsOverview    *ui.Signal[*protocol.ConnectionsOverviewResponse]
+	ConnectionsOverview    *ui.Signal[*ConnectionsOverviewResponse]
 	ApprovalBusyIDs        *ui.Signal[map[string]bool]
 	ApprovalStopBusyIDs    *ui.Signal[map[string]bool]
 	ApprovalProgress       *ui.Signal[map[string]protocol.ApprovalProgressEventData]
@@ -482,8 +482,9 @@ type AppState struct {
 	AdminSettings          *ui.Signal[*protocol.SystemSettingsDTO]
 	AdminMemorySleep       *ui.Signal[*SystemSettingsV25Meta]
 	AdminUsage             *ui.Signal[*protocol.AdminUsageResponse]
-	AdminOAuthApps         *ui.Signal[[]protocol.AdminOAuthAppDTO]
-	AdminMCPServers        *ui.Signal[[]protocol.MCPServerDTO]
+	AdminOAuthApps         *ui.Signal[[]AdminOAuthConnectorAppDTO]
+	AdminOAuthCallbackURL  *ui.Signal[string]
+	AdminMCPServers        *ui.Signal[[]MCPServerDTO]
 	AdminPersonalMCPPolicy *ui.Signal[*protocol.PersonalMCPPolicyDTO]
 }
 
@@ -553,7 +554,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		thumbInFlight:             make(map[string]bool),
 		draftAttachments:          make(map[string][]DraftAttachment),
 		draftGen:                  make(map[string]uint64),
-		cachedBotConnectors:       make(map[string][]protocol.BotConnectorItemDTO),
+		cachedBotConnectors:       make(map[string][]BotConnectorItemDTO),
 		approvalInFlight:          make(map[string]bool),
 		approvalStopInFlight:      make(map[string]bool),
 		approvalTerminal:          make(map[string]bool),
@@ -620,7 +621,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		MemoryRevertBusyIDs:   ui.NewSignalFunc(map[string]bool{}, nil),
 		SchedulesLoading:      ui.NewSignal(false),
 		SchedulesError:        ui.NewSignal(""),
-		ConnectionsOverview:    ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
+		ConnectionsOverview:    ui.NewSignal[*ConnectionsOverviewResponse](nil),
 		ApprovalBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
 		ApprovalStopBusyIDs:    ui.NewSignalFunc(map[string]bool{}, nil),
 		ApprovalProgress:       ui.NewSignalFunc(map[string]protocol.ApprovalProgressEventData{}, nil),
@@ -635,8 +636,9 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		AdminSettings:          ui.NewSignal[*protocol.SystemSettingsDTO](nil),
 		AdminMemorySleep:       ui.NewSignal[*SystemSettingsV25Meta](nil),
 		AdminUsage:             ui.NewSignal[*protocol.AdminUsageResponse](nil),
-		AdminOAuthApps:         ui.NewSignalFunc([]protocol.AdminOAuthAppDTO(nil), nil),
-		AdminMCPServers:        ui.NewSignalFunc([]protocol.MCPServerDTO(nil), nil),
+		AdminOAuthApps:         ui.NewSignalFunc([]AdminOAuthConnectorAppDTO(nil), nil),
+		AdminOAuthCallbackURL:  ui.NewSignal(""),
+		AdminMCPServers:        ui.NewSignalFunc([]MCPServerDTO(nil), nil),
 		AdminPersonalMCPPolicy: ui.NewSignal[*protocol.PersonalMCPPolicyDTO](nil),
 	}
 
@@ -1732,7 +1734,7 @@ func (s *AppState) HydrateFromCache() bool {
 	var botMems []protocol.MemoryDTO
 	var botMeta map[string]MemoryV25Meta
 	var draft LocalDraft
-	var cachedBotConns []protocol.BotConnectorItemDTO
+	var cachedBotConns []BotConnectorItemDTO
 	if len(bots) > 0 {
 		selectedID = pickInitialSelectedBotID(bots)
 		msgs, _ = s.Store.ListMessages(user.ID, selectedID, 100)
@@ -1768,10 +1770,10 @@ func (s *AppState) HydrateFromCache() bool {
 	if selectedID != "" {
 		s.cachedBotMessages[selectedID] = append([]protocol.MessageDTO(nil), msgs...)
 		if s.cachedBotConnectors == nil {
-			s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
+			s.cachedBotConnectors = make(map[string][]BotConnectorItemDTO)
 		}
 		if len(cachedBotConns) > 0 {
-			s.cachedBotConnectors[selectedID] = append([]protocol.BotConnectorItemDTO(nil), cachedBotConns...)
+			s.cachedBotConnectors[selectedID] = append([]BotConnectorItemDTO(nil), cachedBotConns...)
 		}
 	}
 	if cachedConns != nil {
@@ -1830,7 +1832,7 @@ func (s *AppState) HydrateFromCache() bool {
 			bs.Messages.Set(msgs)
 			bs.ComposerText.Set(draft.Content)
 			bs.DraftAttachments.Set(restoredDrafts)
-			bs.Connectors.Set(append([]protocol.BotConnectorItemDTO(nil), cachedBotConns...))
+			bs.Connectors.Set(append([]BotConnectorItemDTO(nil), cachedBotConns...))
 			bs.Memory.Memories.Set(botMems)
 			bs.Memory.MemoryMeta.Set(botMeta)
 		})
@@ -2146,6 +2148,7 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 			s.BotScheduledSends.Set(map[string]ScheduledSendDTO{})
 			s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
 			s.AdminOAuthApps.Set(nil)
+			s.AdminOAuthCallbackURL.Set("")
 			s.AdminMCPServers.Set(nil)
 			s.AdminPersonalMCPPolicy.Set(nil)
 			s.AdminWebSearchConfig.Set(nil)
@@ -2467,6 +2470,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.AdminMemorySleep.Set(nil)
 		s.AdminUsage.Set(nil)
 		s.AdminOAuthApps.Set(nil)
+		s.AdminOAuthCallbackURL.Set("")
 		s.AdminMCPServers.Set(nil)
 		s.AdminPersonalMCPPolicy.Set(nil)
 	})
@@ -5863,10 +5867,15 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 			s.AdminWebSearchConfig.Set(&wc)
 		}
 		if oauthErr == nil {
-			s.AdminOAuthApps.Set(append([]protocol.AdminOAuthAppDTO(nil), oauthApps...))
+			cbURL := strings.TrimSpace(oauthApps.CallbackURL)
+			if cbURL == "" && s.Client != nil {
+				cbURL = DefaultOAuthCallbackURL(s.Client.BaseURL())
+			}
+			s.AdminOAuthCallbackURL.Set(cbURL)
+			s.AdminOAuthApps.Set(append([]AdminOAuthConnectorAppDTO(nil), oauthApps.Apps...))
 		}
 		if mcpErr == nil {
-			s.AdminMCPServers.Set(append([]protocol.MCPServerDTO(nil), mcpServers...))
+			s.AdminMCPServers.Set(append([]MCPServerDTO(nil), mcpServers...))
 		}
 		if policyErr == nil {
 			p := mcpPolicy

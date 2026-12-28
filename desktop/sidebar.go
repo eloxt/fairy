@@ -77,9 +77,10 @@ func renderSidebar(sh *ShellUI) {
 	openSettings := func() {
 		sh.ActiveRoute.Set(RouteSettings)
 		go func() {
-			_ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil)
-			_, _ = sh.App.LoadConnectionsOverview(context.Background())
-			_ = sh.App.LoadMyUsage(context.Background())
+			sessCtx := sh.App.SessionContext()
+			_ = sh.App.LoadMemoryScope(sessCtx, protocol.MemoryScopeGlobal, nil)
+			_, _ = sh.App.LoadConnectionsOverview(sessCtx)
+			_ = sh.App.LoadMyUsage(sessCtx)
 		}()
 	}
 

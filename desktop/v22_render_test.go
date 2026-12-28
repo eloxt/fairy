@@ -35,63 +35,68 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 	var openedURLs []string
 	var createCalls atomic.Int32
 	var statelessTestCalls atomic.Int32
-	personalServers := []protocol.MCPServerDTO{}
+	personalServers := []model.MCPServerDTO{}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/connections/oauth/google_calendar/start":
-			writeJSON(w, http.StatusOK, protocol.OK(protocol.StartOAuthResponse{
-				AuthorizeURL: "https://accounts.google.com/o/oauth2/v2/auth?client_id=g-1&state=ok",
-				Provider:     protocol.OAuthProviderGoogle,
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/connectors/oauth/app-cal/start":
+			writeJSON(w, http.StatusOK, protocol.OK(model.StartOAuthResponse{
+				AppID:        "app-cal",
+				AuthorizeURL: "https://accounts.example.com/oauth/authorize?client_id=g-1&state=ok",
 			}))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/me/mcp-servers/test":
 			statelessTestCalls.Add(1)
-			writeJSON(w, http.StatusOK, protocol.OK(protocol.TestMCPServerResponse{
+			writeJSON(w, http.StatusOK, protocol.OK(model.TestMCPServerResponse{
 				OK:            true,
 				ToolCount:     2,
 				ReadOnlyCount: 1,
 				WriteCount:    1,
-				Message:       "已发现 2 项工具：1 项只读 · 1 项写操作",
+				Message:       "已发现 2 项能力：1 项只读 · 1 项写操作",
 			}))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/connections/mcp-servers":
 			createCalls.Add(1)
-			var req protocol.CreateMCPServerRequest
+			var req model.CreateMCPServerRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			created := protocol.MCPServerDTO{
-				ID:          "pmcp-1",
-				Scope:       protocol.MCPScopeUser,
-				Name:        req.Name,
-				EndpointURL: req.EndpointURL,
-				Transport:   req.Transport,
-				AuthType:    req.AuthType,
-				IsEnabled:   true,
-				ToolCount:   2,
+			created := model.MCPServerDTO{
+				ID:             "pmcp-1",
+				Scope:          protocol.MCPScopeUser,
+				Name:           req.Name,
+				EndpointURL:    req.EndpointURL,
+				Transport:      req.Transport,
+				AllowPrivateIP: req.AllowPrivateIP,
+				AuthType:       req.AuthType,
+				IsEnabled:      true,
+				ToolCount:      2,
 			}
 			mu.Lock()
 			personalServers = append(personalServers, created)
 			mu.Unlock()
 			writeJSON(w, http.StatusCreated, protocol.OK(created))
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/connections":
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
 			mu.Lock()
-			ps := append([]protocol.MCPServerDTO(nil), personalServers...)
+			ps := append([]model.MCPServerDTO(nil), personalServers...)
 			mu.Unlock()
-			writeJSON(w, http.StatusOK, protocol.OK(protocol.ConnectionsOverviewResponse{
-				OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
+			writeJSON(w, http.StatusOK, protocol.OK(model.ConnectionsOverviewResponse{
+				OAuthConnectors: []model.UserOAuthConnectorItemDTO{
 					{
-						ConnectorKey: protocol.ConnectorGoogleCalendar,
-						Provider:     protocol.OAuthProviderGoogle,
-						SourceKey:    "oauth:google_calendar",
-						DisplayName:  "Google 日历",
-						Status:       protocol.OAuthStatusDisconnected,
+						AppID:       "app-cal",
+						SourceKey:   "oauth:app-cal",
+						Name:        "企业日历",
+						Description: "查看日程与空闲时间",
+						Icon:        "calendar",
+						Color:       "sky",
+						Status:      model.OAuthStatusNotConnected,
 					},
 					{
-						ConnectorKey: protocol.ConnectorGoogleGmail,
-						Provider:     protocol.OAuthProviderGoogle,
-						SourceKey:    "oauth:google_gmail",
-						DisplayName:  "Gmail",
+						AppID:        "app-mail",
+						SourceKey:    "oauth:app-mail",
+						Name:         "企业邮箱",
+						Description:  "查找与阅读邮件",
+						Icon:         "feather",
+						Color:        "coral",
 						Status:       protocol.OAuthStatusNeedsReauth,
-						AccountLabel: "zane@gmail.com",
+						AccountLabel: "zane@example.com",
 					},
 				},
 				PersonalMCPServers: ps,
@@ -126,11 +131,11 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 	app.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true}})
 	app.SetSelectedBotID("bot-1")
 
-	// Start with empty OAuth + no shared MCP + policy disabled (EVEN WITH existing personal MCP servers!) -> verify gentle guidance & Group 3 hidden (P0-1)!
-	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+	// Start with empty OAuth + no shared MCP + policy disabled (EVEN WITH existing personal MCP servers!) -> verify single-line empty state & all 3 groups hidden!
+	app.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
 		OAuthConnectors:  nil,
 		SharedMCPServers: nil,
-		PersonalMCPServers: []protocol.MCPServerDTO{
+		PersonalMCPServers: []model.MCPServerDTO{
 			{ID: "legacy-p1", Scope: protocol.MCPScopeUser, Name: "旧个人服务", IsEnabled: true},
 		},
 		PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: false, MaxPerUser: 10},
@@ -155,9 +160,12 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 			t.Fatalf("expected settings nav item %q, texts=%v", nav, tt.Texts())
 		}
 	}
-	// 2. Empty OAuth shows gentle guidance with zero dead buttons; Shared & Personal groups hidden
-	if !tt.HasText("管理员暂未开启常用外部服务") {
-		t.Fatalf("expected gentle empty guidance when no OAuth apps enabled, texts=%v", tt.Texts())
+	// 2. All 3 groups unavailable -> single-line gentle guidance; 常用服务 / 平台共享能力 / 自定义连接 all hidden
+	if !tt.HasText("暂未开启任何外部连接服务，如需接入常用外部应用请联系管理员") {
+		t.Fatalf("expected single-line gentle empty state when all 3 groups unavailable, texts=%v", tt.Texts())
+	}
+	if tt.HasText("常用服务") {
+		t.Fatalf("常用服务 must be hidden when 0 OAuth apps are enabled")
 	}
 	if tt.HasText("平台共享能力") {
 		t.Fatalf("平台共享能力 must be hidden when no shared MCP servers exist")
@@ -166,36 +174,42 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 		t.Fatalf("自定义连接 must be hidden when personal policy is disabled and count is 0")
 	}
 
-	// 3. Populate curated OAuth (with CanConnectGoogleAll + needs_reauth), Shared MCP, and Personal policy
+	// 3. Populate dynamic OAuth connectors, Shared MCP, and Personal policy
 	enabledTrue := true
-	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
-		CanConnectGoogleAll: true,
-		OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
+	app.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
+		OAuthConnectors: []model.UserOAuthConnectorItemDTO{
 			{
-				ConnectorKey: protocol.ConnectorGoogleCalendar,
-				Provider:     protocol.OAuthProviderGoogle,
-				SourceKey:    "oauth:google_calendar",
-				DisplayName:  "Google 日历",
-				Status:       protocol.OAuthStatusDisconnected,
+				AppID:       "app-cal",
+				SourceKey:   "oauth:app-cal",
+				Name:        "企业日历",
+				Description: "查看日程与空闲时间",
+				Icon:        "calendar",
+				Color:       "sky",
+				Status:      model.OAuthStatusNotConnected,
 			},
 			{
-				ConnectorKey: protocol.ConnectorGoogleGmail,
-				Provider:     protocol.OAuthProviderGoogle,
-				SourceKey:    "oauth:google_gmail",
-				DisplayName:  "Gmail",
+				AppID:        "app-mail",
+				SourceKey:    "oauth:app-mail",
+				Name:         "企业邮箱",
+				Description:  "查找与阅读邮件",
+				Icon:         "feather",
+				Color:        "coral",
 				Status:       protocol.OAuthStatusNeedsReauth,
-				AccountLabel: "zane@gmail.com",
+				AccountLabel: "zane@example.com",
 			},
 			{
-				ConnectorKey: protocol.ConnectorNotion,
-				Provider:     protocol.OAuthProviderNotion,
-				SourceKey:    "oauth:notion",
-				DisplayName:  "Notion",
+				AppID:        "app-notion",
+				SourceKey:    "oauth:app-notion",
+				Name:         "Notion",
+				Description:  "搜索与阅读页面",
+				Icon:         "book",
+				Color:        "graphite",
 				Status:       protocol.OAuthStatusConnected,
 				AccountLabel: "Acme Workspace",
+				ToolCount:    12,
 			},
 		},
-		SharedMCPServers: []protocol.MCPServerDTO{
+		SharedMCPServers: []model.MCPServerDTO{
 			{
 				ID:            "smcp-1",
 				Scope:         protocol.MCPScopeGlobal,
@@ -212,12 +226,12 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 
 	for _, want := range []string{
 		"常用服务",
-		"一键同时连接 Google",
-		"Google 日历",
-		"Gmail",
+		"企业日历",
+		"企业邮箱",
 		"需要重新连接",
 		"Notion",
 		"Acme Workspace",
+		"刷新",
 		"断开",
 		"平台共享能力",
 		"公司知识库",
@@ -229,13 +243,14 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 			t.Fatalf("expected %q on Settings -> Connections page, texts=%v", want, tt.Texts())
 		}
 	}
+	if tt.HasText("一键同时连接 Google") {
+		t.Fatalf("V2.6 must remove hardcoded 一键同时连接 Google button")
+	}
 
 	// 4. Clicking "连接" launches system browser via sh.OpenExternalURL with validated HTTPS URL
 	if err := tt.Click("连接"); err != nil {
-		// Disambiguate if nav "连接" matched first: click the button via Find or directly verify!
 		t.Fatalf("click 连接: %v", err)
 	}
-	// Check if nav tab "连接" was hit instead of the row button; if openedURLs empty, click second match via AccessAll
 	deadline := time.Now().Add(800 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		tt.Frame()
@@ -245,7 +260,6 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 		if n > 0 {
 			break
 		}
-		// Click the button role "连接" specifically if first click hit sidebar nav item
 		for _, ai := range tt.AccessAll() {
 			if ai.Name == "连接" && ai.Role == ui.RoleButton {
 				tt.ClickAt(ui.Point{X: ai.Bounds.X + ai.Bounds.W/2, Y: ai.Bounds.Y + ai.Bounds.H/2})
@@ -256,11 +270,11 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 	mu.Lock()
 	gotURLs := append([]string(nil), openedURLs...)
 	mu.Unlock()
-	if len(gotURLs) == 0 || !strings.HasPrefix(gotURLs[0], "https://accounts.google.com/") {
-		t.Fatalf("expected system browser opened with Google OAuth URL, got %v", gotURLs)
+	if len(gotURLs) == 0 || !strings.HasPrefix(gotURLs[0], "https://accounts.example.com/") {
+		t.Fatalf("expected system browser opened with dynamic OAuth URL, got %v", gotURLs)
 	}
 
-	// 5. Open "+ 添加连接" modal -> verify clean form with ZERO JSON Schema text
+	// 5. Open "+ 添加连接" modal -> verify clean form with ZERO JSON Schema or SSE text
 	if err := tt.Click("+ 添加连接"); err != nil {
 		t.Fatalf("click + 添加连接: %v", err)
 	}
@@ -269,7 +283,7 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 		t.Fatalf("expected custom MCP modal open, texts=%v", tt.Texts())
 	}
 	joined := strings.Join(tt.Texts(), " ")
-	for _, forbidden := range []string{"inputSchema", "JSON Schema", "jsonrpc", "tools/call", "MCP OAuth"} {
+	for _, forbidden := range []string{"inputSchema", "JSON Schema", "jsonrpc", "tools/call", "MCP OAuth", "Streamable HTTP", "SSE"} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("user-facing custom MCP modal must NEVER expose %q", forbidden)
 		}
@@ -291,12 +305,12 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("已发现 2 项工具：1 项只读 · 1 项写操作") {
+		if tt.HasText("已发现 2 项能力：1 项只读 · 1 项写操作") {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !tt.HasText("已发现 2 项工具：1 项只读 · 1 项写操作") {
+	if !tt.HasText("已发现 2 项能力：1 项只读 · 1 项写操作") {
 		t.Fatalf("expected custom MCP test read-only/write breakdown summary, texts=%v", tt.Texts())
 	}
 	if statelessTestCalls.Load() != 1 || createCalls.Load() != 0 {
@@ -322,7 +336,7 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/mcp-servers/test":
 			adminStatelessTestCalls.Add(1)
-			writeJSON(w, http.StatusOK, protocol.OK(protocol.TestMCPServerResponse{
+			writeJSON(w, http.StatusOK, protocol.OK(model.TestMCPServerResponse{
 				OK:            true,
 				ToolCount:     3,
 				ReadOnlyCount: 2,
@@ -331,7 +345,7 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 			}))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/connections/mcp-servers":
 			adminCreateCalls.Add(1)
-			writeJSON(w, http.StatusCreated, protocol.OK(protocol.MCPServerDTO{ID: "unexpected"}))
+			writeJSON(w, http.StatusCreated, protocol.OK(model.MCPServerDTO{ID: "unexpected"}))
 		default:
 			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
 		}
@@ -359,35 +373,40 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 		Status:   protocol.UserStatusActive,
 	})
 	sh.App.SetGate(model.GateReady)
-	sh.App.AdminOAuthApps.Set([]protocol.AdminOAuthAppDTO{
+	sh.App.AdminOAuthCallbackURL.Set("https://fairy.example.com/v1/oauth/callback")
+	sh.App.AdminOAuthApps.Set([]model.AdminOAuthConnectorAppDTO{
 		{
-			Provider:        protocol.OAuthProviderGoogle,
-			DisplayName:     "Google（日历 + Gmail）",
-			ClientID:        "google-client-id-123",
-			HasClientSecret: true,
-			CallbackURL:     "https://fairy.example.com/v1/oauth/callback/google",
-			IsEnabled:       true,
+			ID:                 "app-notion",
+			Name:               "Notion",
+			Description:        "搜索与阅读团队文档",
+			Icon:               "book",
+			Color:              "graphite",
+			MCPEndpointURL:     "https://mcp.notion.com/mcp",
+			ConfigMode:         model.OAuthConfigModeAuto,
+			CallbackURL:        "https://fairy.example.com/v1/oauth/callback",
+			IsEnabled:          true,
+			ConnectedUserCount: 3,
 		},
 		{
-			Provider:        protocol.OAuthProviderNotion,
-			DisplayName:     "Notion",
-			CallbackURL:     "https://fairy.example.com/v1/oauth/callback/notion",
-			IsEnabled:       false,
-		},
-		{
-			Provider:        protocol.OAuthProviderGitHub,
-			DisplayName:     "GitHub",
-			CallbackURL:     "https://fairy.example.com/v1/oauth/callback/github",
-			IsEnabled:       false,
+			ID:             "app-jira",
+			Name:           "内部 Jira",
+			Description:    "查询和更新研发工单",
+			Icon:           "briefcase",
+			Color:          "sky",
+			MCPEndpointURL: "http://10.0.0.12:8080/mcp",
+			AllowPrivateIP: true,
+			ConfigMode:     model.OAuthConfigModeManual,
+			CallbackURL:    "https://fairy.example.com/v1/oauth/callback",
+			IsEnabled:      false,
 		},
 	})
-	sh.App.AdminMCPServers.Set([]protocol.MCPServerDTO{
+	sh.App.AdminMCPServers.Set([]model.MCPServerDTO{
 		{
 			ID:            "smcp-1",
 			Scope:         protocol.MCPScopeGlobal,
 			Name:          "研发工单系统",
 			Description:   "查询与创建内部工单",
-			EndpointURL:   "https://mcp.corp.local/mcp",
+			EndpointURL:   "https://mcp.corp.example.com/mcp",
 			Transport:     protocol.MCPTransportStreamableHTTP,
 			AuthType:      protocol.MCPAuthBearer,
 			HasAuthSecret: true,
@@ -424,10 +443,12 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 	}
 	// 2. All 3 Inset Groups rendered cleanly
 	for _, want := range []string{
-		"精选连接器应用（OAuth App）",
-		"Google（日历 + Gmail）",
+		"连接器应用（用户 OAuth）",
+		"+ 添加连接器应用",
 		"Notion",
-		"GitHub",
+		"内部 Jira",
+		"内网",
+		"已停用",
 		"全站共享远端 MCP",
 		"+ 添加共享服务",
 		"研发工单系统",
@@ -442,17 +463,18 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 		}
 	}
 
-	// 3. Open OAuth App config modal -> shows callback URL, 一键复制, Client ID, Client Secret
-	if err := tt.Click("配置…"); err != nil {
-		t.Fatalf("click 配置…: %v", err)
+	// 3. Open Add OAuth App modal -> shows unified callback URL, 一键复制, 自动发现（推荐） / 手动配置, 测试配置
+	if err := tt.Click("+ 添加连接器应用"); err != nil {
+		t.Fatalf("click + 添加连接器应用: %v", err)
 	}
 	tt.Frame()
 	for _, want := range []string{
-		"配置 Google（日历 + Gmail）",
-		"https://fairy.example.com/v1/oauth/callback/google",
+		"添加连接器应用",
+		"https://fairy.example.com/v1/oauth/callback",
 		"一键复制",
-		"Client ID",
-		"Client Secret",
+		"自动发现（推荐）",
+		"手动配置",
+		"测试配置",
 		"全站启用此连接器",
 	} {
 		if !tt.HasText(want) {
@@ -464,13 +486,14 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 	}
 	tt.Frame()
 
-	// 4. Open Shared Remote MCP modal -> shows 将此服务标记为仅只读（免确认） and 测试连接并刷新工具列表
+	// 4. Open Shared Remote MCP modal -> shows 将此服务标记为仅只读（免确认） and 测试连接并刷新工具列表 (ZERO SSE!)
 	if err := tt.Click("+ 添加共享服务"); err != nil {
 		t.Fatalf("click + 添加共享服务: %v", err)
 	}
 	tt.Frame()
 	for _, want := range []string{
 		"添加全站共享远端 MCP",
+		"允许访问本地或内网地址",
 		"将此服务标记为仅只读（免确认）",
 		"测试连接并刷新工具列表",
 	} {
@@ -487,7 +510,7 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 	if err := tt.Click("共享服务地址"); err != nil {
 		t.Fatalf("focus 共享服务地址: %v", err)
 	}
-	tt.Type("https://mcp.company.internal/mcp")
+	tt.Type("https://mcp.company.example.com/mcp")
 	tt.Frame()
 	if err := tt.Click("测试连接并刷新工具列表"); err != nil {
 		t.Fatalf("click 测试连接并刷新工具列表: %v", err)
@@ -539,15 +562,15 @@ func TestHeadlessV22_InspectorExternalConnectionsExceptionOnlyAndNewBotUnchanged
 		t.Fatalf("Inspector must hide 外部连接 when user has 0 available connections")
 	}
 
-	// 2. When user has >=1 connection, "外部连接" appears with independent source-level toggles (Google 日历 vs Gmail)
-	bs.Connectors.Set([]protocol.BotConnectorItemDTO{
-		{SourceKey: "oauth:google_calendar", Kind: protocol.BotConnectorKindOAuth, DisplayName: "Google 日历", AccountLabel: "zane@gmail.com", IsEnabled: true},
-		{SourceKey: "oauth:google_gmail", Kind: protocol.BotConnectorKindOAuth, DisplayName: "Gmail", AccountLabel: "zane@gmail.com", IsEnabled: false},
+	// 2. When user has >=1 connection, "外部连接" appears with independent source-level toggles
+	bs.Connectors.Set([]model.BotConnectorItemDTO{
+		{SourceKey: "oauth:app-cal", Kind: protocol.BotConnectorKindOAuth, DisplayName: "企业日历", AccountLabel: "zane@example.com", Icon: "calendar", Color: "sky", IsEnabled: true},
+		{SourceKey: "oauth:app-mail", Kind: protocol.BotConnectorKindOAuth, DisplayName: "企业邮箱", AccountLabel: "zane@example.com", Icon: "feather", Color: "coral", IsEnabled: false},
 		{SourceKey: "mcp:smcp-1", Kind: protocol.BotConnectorKindMCPGlobal, DisplayName: "公司知识库", IsEnabled: true},
 	})
 	tt.Frame()
 
-	for _, want := range []string{"外部连接", "Google 日历", "Gmail", "公司知识库"} {
+	for _, want := range []string{"外部连接", "企业日历", "企业邮箱", "公司知识库"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected %q in Inspector 外部连接 group, texts=%v", want, tt.Texts())
 		}
@@ -895,8 +918,8 @@ func TestHeadlessV22_RowToggleRevertSingleRequestAndAccountSwitchReset(t *testin
 	app.SetSelectedBotID("bot-1")
 
 	enabledTrue := true
-	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
-		SharedMCPServers: []protocol.MCPServerDTO{
+	app.ConnectionsOverview.Set(&model.ConnectionsOverviewResponse{
+		SharedMCPServers: []model.MCPServerDTO{
 			{
 				ID:          "smcp-1",
 				Scope:       protocol.MCPScopeGlobal,

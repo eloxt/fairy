@@ -81,7 +81,7 @@ func renderSettingsView(sh *ShellUI) {
 					})
 					renderNavSidebarItem(sh, "连接", active == SettingsTabConnections, 0, func() {
 						sh.SettingsTab.Set(SettingsTabConnections)
-						go func() { _, _ = sh.App.LoadConnectionsOverview(context.Background()) }()
+						go func() { _, _ = sh.App.LoadConnectionsOverview(sh.App.SessionContext()) }()
 					})
 					renderNavSidebarItem(sh, "本机工具", active == SettingsTabLocalTools, 0, func() {
 						sh.SettingsTab.Set(SettingsTabLocalTools)

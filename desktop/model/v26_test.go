@@ -1,0 +1,395 @@
+package model
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func TestV26_ValidateOAuthAuthorizeURL_PrivateIPAndMetadataGuard(t *testing.T) {
+	const prodServer = "https://fairy.eloxt.cn"
+	cases := []struct {
+		name           string
+		authURL        string
+		serverURL      string
+		allowPrivateIP bool
+		wantErr        bool
+	}{
+		// Public HTTPS
+		{name: "public https allowPrivate=false", authURL: "https://oauth.example.com/authorize?state=1", serverURL: prodServer, allowPrivateIP: false, wantErr: false},
+		{name: "public https allowPrivate=true", authURL: "https://oauth.example.com/authorize?state=1", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		// Public plaintext HTTP always rejected
+		{name: "public http domain rejected allowPrivate=false", authURL: "http://oauth.example.com/authorize", serverURL: prodServer, allowPrivateIP: false, wantErr: true},
+		{name: "public http domain rejected allowPrivate=true", authURL: "http://oauth.example.com/authorize", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "public http ip rejected allowPrivate=true", authURL: "http://8.8.8.8:8080/authorize", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		// Private / LAN / Docker HTTP gated on allowPrivateIP
+		{name: "http 127.0.0.1 rejected allowPrivate=false on https prod", authURL: "http://127.0.0.1:8080/auth", serverURL: prodServer, allowPrivateIP: false, wantErr: true},
+		{name: "http 127.0.0.1 allowed allowPrivate=true", authURL: "http://127.0.0.1:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http ipv6 loopback allowed allowPrivate=true", authURL: "http://[::1]:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http rfc1918 10.x allowed allowPrivate=true", authURL: "http://10.0.0.5:8080/realms/team/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http rfc1918 172.16.x allowed allowPrivate=true", authURL: "http://172.16.1.20:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http rfc1918 192.168.x allowed allowPrivate=true", authURL: "http://192.168.1.20:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http rfc1918 192.168.x rejected allowPrivate=false", authURL: "http://192.168.1.20:8080/auth", serverURL: prodServer, allowPrivateIP: false, wantErr: true},
+		{name: "http cgnat 100.64.x allowed allowPrivate=true", authURL: "http://100.64.0.5:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http ula fd12::1 allowed allowPrivate=true", authURL: "http://[fd12:3456::1]:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http localhost allowed allowPrivate=true", authURL: "http://localhost:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http sub.localhost allowed allowPrivate=true", authURL: "http://dex.localhost:5556/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http .local allowed allowPrivate=true", authURL: "http://keycloak.local:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http host.docker.internal allowed allowPrivate=true", authURL: "http://host.docker.internal:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		{name: "http single-label docker host allowed allowPrivate=true", authURL: "http://keycloak:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: false},
+		// Always-blocked cloud metadata / link-local / unspecified / multicast / reserved (even allowPrivateIP=true & even https!)
+		{name: "aws/gcp metadata 169.254.169.254 http blocked", authURL: "http://169.254.169.254/latest/meta-data/", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "aws/gcp metadata 169.254.169.254 https blocked", authURL: "https://169.254.169.254/latest/meta-data/", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "ipv6 link-local fe80::1 blocked", authURL: "http://[fe80::1]/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "alibaba metadata 100.100.100.200 http blocked", authURL: "http://100.100.100.200/latest/meta-data/", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "alibaba metadata 100.100.100.200 https blocked", authURL: "https://100.100.100.200/latest/meta-data/", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "aws imdsv2 ipv6 fd00:ec2::254 blocked", authURL: "http://[fd00:ec2::254]/latest/meta-data/", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "gcp metadata.google.internal blocked", authURL: "http://metadata.google.internal/computeMetadata/v1/", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "gcp metadata.google.internal https blocked", authURL: "https://metadata.google.internal/computeMetadata/v1/", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "unspecified 0.0.0.0 blocked", authURL: "http://0.0.0.0:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "unspecified :: blocked", authURL: "http://[::]:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "multicast 224.0.0.1 blocked", authURL: "http://224.0.0.1/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "reserved 240.0.0.1 blocked", authURL: "http://240.0.0.1/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		// Dangerous schemes & userinfo
+		{name: "javascript blocked even allowPrivate=true", authURL: "javascript:alert(1)", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "file blocked even allowPrivate=true", authURL: "file:///etc/passwd", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "data blocked even allowPrivate=true", authURL: "data:text/html,hi", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+		{name: "embedded userinfo blocked", authURL: "http://admin:secret@127.0.0.1:8080/auth", serverURL: prodServer, allowPrivateIP: true, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateOAuthAuthorizeURL(tc.authURL, tc.serverURL, tc.allowPrivateIP)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for url=%q allowPrivateIP=%v, got nil", tc.authURL, tc.allowPrivateIP)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("expected nil error for url=%q allowPrivateIP=%v, got %v", tc.authURL, tc.allowPrivateIP, err)
+			}
+		})
+	}
+}
+
+func TestV26_ValidateMCPEndpointInput(t *testing.T) {
+	if msg := ValidateMCPEndpointInput("https://mcp.notion.com/mcp", false); msg != "" {
+		t.Fatalf("expected public https valid, got %q", msg)
+	}
+	if msg := ValidateMCPEndpointInput("http://127.0.0.1:8080/mcp", false); msg == "" {
+		t.Fatalf("expected loopback http rejected when allowPrivateIP=false")
+	}
+	if msg := ValidateMCPEndpointInput("http://127.0.0.1:8080/mcp", true); msg != "" {
+		t.Fatalf("expected loopback http valid when allowPrivateIP=true, got %q", msg)
+	}
+	if msg := ValidateMCPEndpointInput("http://mcp-jira:8080/mcp", true); msg != "" {
+		t.Fatalf("expected single-label docker http valid when allowPrivateIP=true, got %q", msg)
+	}
+	if msg := ValidateMCPEndpointInput("http://mcp.example.com/mcp", true); msg != "公网地址请使用 https://" {
+		t.Fatalf("expected public http message '公网地址请使用 https://', got %q", msg)
+	}
+	for _, blocked := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.100.100.200/latest/meta-data/",
+		"http://[fd00:ec2::254]/mcp",
+		"http://metadata.google.internal/mcp",
+	} {
+		msg := ValidateMCPEndpointInput(blocked, true)
+		if msg == "" {
+			t.Fatalf("expected always-blocked %q rejected even with allowPrivateIP=true", blocked)
+		}
+		for _, jargon := range []string{"SSRF", "RFC1918", "169.254", "CIDR"} {
+			if strings.Contains(strings.ToUpper(msg), strings.ToUpper(jargon)) {
+				t.Fatalf("validation message must not leak jargon %q: %q", jargon, msg)
+			}
+		}
+	}
+}
+
+func TestV26_FormatUserOAuthStatusMeta(t *testing.T) {
+	cases := []struct {
+		name string
+		item UserOAuthConnectorItemDTO
+		want string
+	}{
+		{
+			name: "connected with label not truncated",
+			item: UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, AccountLabel: "zane@acme.com", ToolCount: 12},
+			want: "zane@acme.com",
+		},
+		{
+			name: "connected with label and truncated",
+			item: UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, AccountLabel: "zane@acme.com", ToolCount: 64, ToolsTruncated: true},
+			want: "zane@acme.com · 已加载前 64 项能力",
+		},
+		{
+			name: "connected without label not truncated",
+			item: UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, ToolCount: 8},
+			want: "已连接 · 8 项能力",
+		},
+		{
+			name: "connected without label and truncated",
+			item: UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusConnected, ToolCount: 64, ToolsTruncated: true},
+			want: "已连接 · 已加载前 64 项能力",
+		},
+		{
+			name: "needs_reauth with label",
+			item: UserOAuthConnectorItemDTO{Status: protocol.OAuthStatusNeedsReauth, AccountLabel: "zane@acme.com"},
+			want: "zane@acme.com",
+		},
+		{
+			name: "not_connected empty",
+			item: UserOAuthConnectorItemDTO{Status: OAuthStatusNotConnected, AccountLabel: "ignored"},
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatUserOAuthStatusMeta(tc.item); got != tc.want {
+				t.Fatalf("FormatUserOAuthStatusMeta = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestV26_DynamicOAuthAdminCRUDAndUserSyncLifecycle(t *testing.T) {
+	var mu sync.Mutex
+	apps := []AdminOAuthConnectorAppDTO{}
+	toolCount := 5
+	startAuthURL := "http://192.168.1.20:8080/realms/team/auth?state=lan1"
+	startAllowPriv := true
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/oauth-apps":
+			mu.Lock()
+			cp := append([]AdminOAuthConnectorAppDTO(nil), apps...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": AdminOAuthConnectorAppsResponse{
+				CallbackURL: "https://fairy.example.com/v1/oauth/callback",
+				Apps:        cp,
+			}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/oauth-apps/test":
+			var req UpsertAdminOAuthConnectorAppRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": TestOAuthConnectorAppResponse{
+				OK:          true,
+				AuthMode:    "auto_dcr",
+				SupportsDCR: true,
+				Message:     "配置检测通过，已自动发现授权地址",
+			}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/oauth-apps":
+			var req UpsertAdminOAuthConnectorAppRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			dto := AdminOAuthConnectorAppDTO{
+				ID:             "app-lan-1",
+				Name:           req.Name,
+				Description:    req.Description,
+				Icon:           req.Icon,
+				Color:          req.Color,
+				MCPEndpointURL: req.MCPEndpointURL,
+				AllowPrivateIP: req.AllowPrivateIP,
+				ConfigMode:     req.ConfigMode,
+				CallbackURL:    "https://fairy.example.com/v1/oauth/callback",
+				ForceReadOnly:  req.ForceReadOnly,
+				IsEnabled:      req.IsEnabled == nil || *req.IsEnabled,
+			}
+			mu.Lock()
+			apps = append(apps, dto)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": dto})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/oauth-apps/app-lan-1":
+			var req UpsertAdminOAuthConnectorAppRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			for i := range apps {
+				if apps[i].ID == "app-lan-1" {
+					apps[i].Name = req.Name
+					apps[i].ForceReadOnly = req.ForceReadOnly
+					if req.IsEnabled != nil {
+						apps[i].IsEnabled = *req.IsEnabled
+					}
+				}
+			}
+			updated := apps[0]
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": updated})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/oauth-apps/app-lan-1/test":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": TestOAuthConnectorAppResponse{
+				OK:      true,
+				Message: "已保存配置检测通过",
+			}})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/admin/oauth-apps/app-lan-1":
+			mu.Lock()
+			apps = nil
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]bool{"ok": true}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/connections/mcp-servers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": ListMCPServersResponse{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/connections/policy":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/connectors":
+			mu.Lock()
+			tc := toolCount
+			hasApp := len(apps) > 0
+			mu.Unlock()
+			var items []UserOAuthConnectorItemDTO
+			if hasApp {
+				items = []UserOAuthConnectorItemDTO{{
+					AppID:          "app-lan-1",
+					SourceKey:      OAuthAppSourceKey("app-lan-1"),
+					Name:           "内网工单",
+					Description:    "查询和更新工单",
+					Icon:           "briefcase",
+					Color:          "sky",
+					AllowPrivateIP: true,
+					Status:         protocol.OAuthStatusConnected,
+					ToolCount:      tc,
+				}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": ConnectionsOverviewResponse{
+				OAuthConnectors: items,
+				PersonalPolicy:  protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
+			}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/connectors/oauth/app-lan-1/start":
+			mu.Lock()
+			u, priv := startAuthURL, startAllowPriv
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": StartOAuthResponse{
+				AppID:          "app-lan-1",
+				AuthorizeURL:   u,
+				AllowPrivateIP: priv,
+				ExpiresAt:      time.Now().Add(15 * time.Minute),
+			}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/connectors/oauth/app-lan-1/sync":
+			mu.Lock()
+			toolCount = 14
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": UserOAuthConnectorItemDTO{
+				AppID:     "app-lan-1",
+				SourceKey: OAuthAppSourceKey("app-lan-1"),
+				Name:      "内网工单",
+				Status:    protocol.OAuthStatusConnected,
+				ToolCount: 14,
+			}})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/connectors/oauth/app-lan-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]bool{"ok": true}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/logout":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]bool{"ok": true}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
+		}
+	}))
+	defer srv.Close()
+
+	store, err := OpenLocalStore(filepath.Join(t.TempDir(), "v26-model.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer store.Close()
+
+	secrets := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-v26", secrets, srv.Client())
+	_ = client.SetTokens("tok-admin", time.Now().Add(time.Hour), "ref-admin")
+	st := NewAppState(store, client, secrets)
+	defer st.Shutdown()
+
+	ctx := context.Background()
+	st.SetCurrentUser(&protocol.UserDTO{ID: "admin-1", Email: "admin@fairy.test", Role: protocol.RoleAdmin, Status: protocol.UserStatusActive})
+	st.SetGate(GateReady)
+
+	// 1. LoadAdminConnections populates unified callback URL + empty apps
+	if err := st.LoadAdminConnections(ctx); err != nil {
+		t.Fatalf("LoadAdminConnections: %v", err)
+	}
+	if got := st.AdminOAuthCallbackURL.Peek(); got != "https://fairy.example.com/v1/oauth/callback" {
+		t.Fatalf("AdminOAuthCallbackURL = %q", got)
+	}
+
+	// 2. Test draft + Create + Test saved + Update
+	en := true
+	draftReq := UpsertAdminOAuthConnectorAppRequest{
+		Name:           "内网工单",
+		Description:    "查询和更新工单",
+		Icon:           "briefcase",
+		Color:          "sky",
+		MCPEndpointURL: "http://192.168.1.20:8080/mcp",
+		AllowPrivateIP: true,
+		ConfigMode:     OAuthConfigModeAuto,
+		IsEnabled:      &en,
+	}
+	testDraftResp, err := st.AdminTestOAuthAppDraft(ctx, draftReq)
+	if err != nil || !testDraftResp.OK || !testDraftResp.SupportsDCR {
+		t.Fatalf("AdminTestOAuthAppDraft: resp=%+v err=%v", testDraftResp, err)
+	}
+	created, err := st.AdminCreateOAuthApp(ctx, draftReq)
+	if err != nil || created.ID != "app-lan-1" {
+		t.Fatalf("AdminCreateOAuthApp: dto=%+v err=%v", created, err)
+	}
+	if len(st.AdminOAuthApps.Peek()) != 1 {
+		t.Fatalf("expected 1 admin oauth app after create, got %d", len(st.AdminOAuthApps.Peek()))
+	}
+	savedTestResp, err := st.AdminTestOAuthApp(ctx, created.ID)
+	if err != nil || !savedTestResp.OK {
+		t.Fatalf("AdminTestOAuthApp: resp=%+v err=%v", savedTestResp, err)
+	}
+	draftReq.ForceReadOnly = true
+	if _, err := st.AdminUpdateOAuthApp(ctx, created.ID, draftReq); err != nil {
+		t.Fatalf("AdminUpdateOAuthApp: %v", err)
+	}
+
+	// 3. StartOAuthConnection honors allow_private_ip=true for private LAN http://, rejects when false, always blocks 169.254.169.254
+	if resp, err := st.StartOAuthConnection(ctx, created.ID); err != nil || !resp.AllowPrivateIP {
+		t.Fatalf("expected private LAN http authorize URL allowed when allow_private_ip=true, resp=%+v err=%v", resp, err)
+	}
+	mu.Lock()
+	startAllowPriv = false
+	mu.Unlock()
+	if _, err := st.StartOAuthConnection(ctx, created.ID); err == nil {
+		t.Fatalf("expected private LAN http authorize URL rejected when allow_private_ip=false")
+	}
+	mu.Lock()
+	startAuthURL = "http://169.254.169.254/latest/meta-data/"
+	startAllowPriv = true
+	mu.Unlock()
+	if _, err := st.StartOAuthConnection(ctx, created.ID); err == nil {
+		t.Fatalf("expected cloud metadata URL always rejected even when allow_private_ip=true")
+	}
+
+	// 4. SyncOAuthConnection refreshes tools count and reloads overview
+	synced, err := st.SyncOAuthConnection(ctx, created.ID)
+	if err != nil || synced.ToolCount != 14 {
+		t.Fatalf("SyncOAuthConnection: item=%+v err=%v", synced, err)
+	}
+	if ov := st.CachedConnectionsOverview(); ov == nil || len(ov.OAuthConnectors) != 1 || ov.OAuthConnectors[0].ToolCount != 14 {
+		t.Fatalf("expected refreshed overview tool count 14, got %+v", ov)
+	}
+
+	// 5. Disconnect & Delete
+	if err := st.DisconnectOAuthConnection(ctx, created.ID); err != nil {
+		t.Fatalf("DisconnectOAuthConnection: %v", err)
+	}
+	if err := st.AdminDeleteOAuthApp(ctx, created.ID); err != nil {
+		t.Fatalf("AdminDeleteOAuthApp: %v", err)
+	}
+	if len(st.AdminOAuthApps.Peek()) != 0 {
+		t.Fatalf("expected 0 admin oauth apps after delete")
+	}
+
+	// 6. Logout wipes AdminOAuthCallbackURL & caches
+	st.Logout(ctx, false)
+	if st.AdminOAuthCallbackURL.Peek() != "" {
+		t.Fatalf("expected AdminOAuthCallbackURL cleared on Logout, got %q", st.AdminOAuthCallbackURL.Peek())
+	}
+	if st.CachedConnectionsOverview() != nil {
+		t.Fatalf("expected CachedConnectionsOverview cleared on Logout")
+	}
+}
