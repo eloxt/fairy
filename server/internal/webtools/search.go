@@ -219,11 +219,15 @@ func (s *Service) TestSearch(ctx context.Context, req protocol.TestWebSearchRequ
 	out, searchErr := s.executeSearchWithConfig(ctx, cfg, apiKey, query, SearchOptions{Count: 3})
 	latency := time.Since(start).Milliseconds()
 	if searchErr != nil {
+		msg := searchErr.Error()
+		if adminMsg := ssrfguard.AdminMessage(searchErr); adminMsg != "" {
+			msg = adminMsg
+		}
 		return protocol.TestWebSearchResponse{
 			OK:        false,
 			Provider:  string(cfg.Provider),
 			LatencyMs: latency,
-			Message:   searchErr.Error(),
+			Message:   msg,
 		}, nil
 	}
 	return protocol.TestWebSearchResponse{

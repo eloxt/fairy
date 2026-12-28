@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -24,6 +25,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/modelcatalog"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/scheduler"
+	"github.com/eloxt/fairy/server/internal/ssrfguard"
 	"github.com/eloxt/fairy/server/internal/store"
 	syncsvc "github.com/eloxt/fairy/server/internal/sync"
 	"github.com/eloxt/fairy/server/internal/usage"
@@ -123,11 +125,28 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 			CacheFilePath: cfg.ModelsDevCachePath,
 		})
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	adminSvc := admin.NewService(st, authSvc, usageSvc, bus)
 	adminSvc.SetSecretKey(cfg.JWTSecret)
 	adminSvc.SetModelCatalog(catalogSvc)
 	if opts.DiscoveryHTTPClient != nil {
 		adminSvc.SetDiscoveryHTTPClient(opts.DiscoveryHTTPClient)
+	}
+	envSSRFPolicy := ResolveOutboundSSRFEnvPreset(cfg, logger)
+	adminSvc.SetOutboundSSRFEnvPreset(envSSRFPolicy)
+	initCtx, cancelInit := context.WithTimeout(context.Background(), 5*time.Second)
+	effectiveSSRF := adminSvc.SyncGlobalOutboundSSRFPolicy(initCtx)
+	cancelInit()
+	logger.Info("outbound SSRF policy initialized",
+		"mode", effectiveSSRF.Mode,
+		"fakeip_cidrs", effectiveSSRF.FakeIPCIDRsRaw,
+	)
+	if opts.ShutdownCtx != nil && bus != nil {
+		startOutboundSSRFSyncListener(opts.ShutdownCtx, bus, logger)
 	}
 
 	router := opts.LLMRouter
@@ -138,7 +157,6 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	router.SetStateCache(cache)
 
 	webToolsOpts := []webtools.ServiceOption{
-		webtools.WithSSRFAllowFakeIPBenchmarkNet(cfg.SSRFAllowFakeIPBenchmarkNet),
 		webtools.WithWebFetchUseProxy(cfg.WebFetchUseProxy),
 		webtools.WithFocusExtractor(func(fCtx context.Context, model store.Model, focus, pageText string) (string, error) {
 			if model.ID == "" {
@@ -280,11 +298,6 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 
 	handler := httpx.Recover(httpx.CORS(cfg.AllowOrigin, mux))
 
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-
 	return &App{
 		Config:            cfg,
 		Store:             st,
@@ -339,4 +352,85 @@ func (a *App) RunStartupRecovery(ctx context.Context) (StartupRecoveryReport, er
 // RunStartupRecoveryAt executes bounded startup recovery using an explicit reference clock.
 func (a *App) RunStartupRecoveryAt(ctx context.Context, now time.Time) (StartupRecoveryReport, error) {
 	return RunStartupRecovery(ctx, a.Store, a.Bus, a.Cache, a.SchedulerSvc, now, a.logger)
+}
+
+// ResolveOutboundSSRFEnvPreset builds the startup outbound SSRF preset from environment variables.
+// Backward compatibility: if FAIRY_SSRF_MODE is unset and legacy FAIRY_SSRF_ALLOW_FAKEIP_BENCHMARK_NET=true,
+// the startup preset maps cleanly to transparent_proxy with default Fake-IP CIDRs.
+// Invalid env values log a warning and fall back safely to strict / default CIDRs.
+func ResolveOutboundSSRFEnvPreset(cfg config.Config, logger *slog.Logger) ssrfguard.OutboundPolicy {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	def := ssrfguard.DefaultOutboundPolicy()
+	mode := def.Mode
+	if rawMode := strings.ToLower(strings.TrimSpace(cfg.SSRFMode)); rawMode != "" {
+		parsed := protocol.OutboundSSRFMode(rawMode)
+		if parsed.IsValid() {
+			mode = parsed
+		} else {
+			logger.Warn("invalid FAIRY_SSRF_MODE; falling back to strict", "value", cfg.SSRFMode)
+		}
+	} else if cfg.SSRFAllowFakeIPBenchmarkNet {
+		mode = ssrfguard.ModeTransparentProxy
+		logger.Info("legacy FAIRY_SSRF_ALLOW_FAKEIP_BENCHMARK_NET=true mapped to transparent_proxy startup preset")
+	}
+
+	cidrsRaw := def.FakeIPCIDRsRaw
+	prefixes := def.FakeIPPrefixes
+	if rawCIDRs := strings.TrimSpace(cfg.SSRFFakeIPCIDRs); rawCIDRs != "" {
+		if parsedPrefixes, canonical, err := ssrfguard.ParseAndValidateFakeIPCIDRs(rawCIDRs); err == nil {
+			prefixes = parsedPrefixes
+			cidrsRaw = canonical
+		} else {
+			logger.Warn("invalid FAIRY_SSRF_FAKEIP_CIDRS; falling back to default Fake-IP CIDRs", "error", err)
+		}
+	}
+
+	return ssrfguard.OutboundPolicy{
+		Mode:           mode,
+		FakeIPCIDRsRaw: cidrsRaw,
+		FakeIPPrefixes: prefixes,
+	}
+}
+
+type outboundSSRFSyncPayload struct {
+	Mode        protocol.OutboundSSRFMode `json:"mode"`
+	FakeIPCIDRs string                    `json:"fakeip_cidrs"`
+}
+
+func startOutboundSSRFSyncListener(ctx context.Context, bus realtime.RealtimeBus, logger *slog.Logger) {
+	sub, err := bus.Subscribe(ctx, realtime.OutboundSSRFUpdatedChannel())
+	if err != nil {
+		logger.Warn("failed to subscribe outbound SSRF sync channel", "error", err)
+		return
+	}
+	go func() {
+		defer sub.Close()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case raw, ok := <-sub.Messages():
+				if !ok {
+					return
+				}
+				var evt outboundSSRFSyncPayload
+				if err := json.Unmarshal(raw, &evt); err != nil {
+					logger.Warn("ignored malformed outbound SSRF sync event", "error", err)
+					continue
+				}
+				pol, err := ssrfguard.NewOutboundPolicy(evt.Mode, evt.FakeIPCIDRs)
+				if err != nil {
+					logger.Warn("ignored invalid outbound SSRF sync event", "error", err)
+					continue
+				}
+				ssrfguard.SetGlobalPolicy(pol)
+				logger.Info("hot-reloaded outbound SSRF policy from cluster bus",
+					"mode", pol.Mode,
+					"fakeip_cidrs", pol.FakeIPCIDRsRaw,
+				)
+			}
+		}
+	}()
 }

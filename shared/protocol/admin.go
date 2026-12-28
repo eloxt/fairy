@@ -281,6 +281,25 @@ type TestWebSearchResponse struct {
 	Citations []CitationDTO `json:"citations,omitempty"`
 }
 
+type OutboundSSRFMode string
+
+const (
+	OutboundSSRFModeStrict           OutboundSSRFMode = "strict"
+	OutboundSSRFModeTransparentProxy OutboundSSRFMode = "transparent_proxy"
+	OutboundSSRFModeBasic            OutboundSSRFMode = "basic"
+
+	DefaultOutboundSSRFFakeIPCIDRs = "198.18.0.0/15, fc00::/18"
+)
+
+func (m OutboundSSRFMode) IsValid() bool {
+	switch m {
+	case OutboundSSRFModeStrict, OutboundSSRFModeTransparentProxy, OutboundSSRFModeBasic:
+		return true
+	default:
+		return false
+	}
+}
+
 type ToolOverflowStatsDTO struct {
 	BlobCount       int64      `json:"blob_count"`
 	TotalBytes      int64      `json:"total_bytes"`
@@ -290,21 +309,25 @@ type ToolOverflowStatsDTO struct {
 }
 
 type SystemSettingsDTO struct {
-	DefaultChatModelID    *string               `json:"default_chat_model_id,omitempty"`
-	ExtractModelID        *string               `json:"extract_model_id,omitempty"`
-	ContextCompactModelID *string               `json:"context_compact_model_id,omitempty"`
-	EmbeddingModel        *EmbeddingModelConfig `json:"embedding_model,omitempty"`
-	MemoryBudget          MemoryBudgetConfig    `json:"memory_budget"`
-	SchedulePolicy        SchedulePolicyConfig  `json:"schedule_policy"`
-	WebSearch             *WebSearchConfigDTO   `json:"web_search,omitempty"`
-	ToolOverflowStats     *ToolOverflowStatsDTO `json:"tool_overflow_stats,omitempty"`
-	UpdatedAt             *time.Time            `json:"updated_at,omitempty"`
+	DefaultChatModelID      *string               `json:"default_chat_model_id,omitempty"`
+	ExtractModelID          *string               `json:"extract_model_id,omitempty"`
+	ContextCompactModelID   *string               `json:"context_compact_model_id,omitempty"`
+	EmbeddingModel          *EmbeddingModelConfig `json:"embedding_model,omitempty"`
+	MemoryBudget            MemoryBudgetConfig    `json:"memory_budget"`
+	SchedulePolicy          SchedulePolicyConfig  `json:"schedule_policy"`
+	WebSearch               *WebSearchConfigDTO   `json:"web_search,omitempty"`
+	ToolOverflowStats       *ToolOverflowStatsDTO `json:"tool_overflow_stats,omitempty"`
+	OutboundSSRFMode        OutboundSSRFMode      `json:"outbound_ssrf_mode"`
+	OutboundSSRFFakeIPCIDRs string                `json:"outbound_ssrf_fakeip_cidrs"`
+	UpdatedAt               *time.Time            `json:"updated_at,omitempty"`
 }
 
 type UpdateSystemSettingsRequest struct {
-	ExtractModelID        *string               `json:"extract_model_id,omitempty"`
-	ContextCompactModelID *string               `json:"context_compact_model_id,omitempty"`
-	EmbeddingModel        *EmbeddingModelConfig `json:"embedding_model,omitempty"`
-	MemoryBudget          *MemoryBudgetConfig   `json:"memory_budget,omitempty"`
-	SchedulePolicy        *SchedulePolicyConfig `json:"schedule_policy,omitempty"`
+	ExtractModelID          *string               `json:"extract_model_id,omitempty"`
+	ContextCompactModelID   *string               `json:"context_compact_model_id,omitempty"`
+	EmbeddingModel          *EmbeddingModelConfig `json:"embedding_model,omitempty"`
+	MemoryBudget            *MemoryBudgetConfig   `json:"memory_budget,omitempty"`
+	SchedulePolicy          *SchedulePolicyConfig `json:"schedule_policy,omitempty"`
+	OutboundSSRFMode        *OutboundSSRFMode     `json:"outbound_ssrf_mode,omitempty"`
+	OutboundSSRFFakeIPCIDRs *string               `json:"outbound_ssrf_fakeip_cidrs,omitempty"`
 }
