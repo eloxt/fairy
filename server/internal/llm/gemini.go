@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -17,6 +19,66 @@ import (
 )
 
 const defaultGeminiBaseURL = "https://generativelanguage.googleapis.com"
+
+var geminiSensitiveQueryRe = regexp.MustCompile(`(?i)([?&](?:key|api_key|apikey|token|access_token|secret)=)[^&\s"'<>]+`)
+
+func sanitizeGeminiURL(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
+			return rawURL[:idx] + "?[REDACTED]"
+		}
+		return redactGeminiKeyInText(rawURL)
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			lower := strings.ToLower(k)
+			if lower == "key" || strings.Contains(lower, "key") || strings.Contains(lower, "token") || strings.Contains(lower, "secret") {
+				q.Del(k)
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
+}
+
+func redactGeminiKeyInText(s string) string {
+	if s == "" {
+		return ""
+	}
+	return geminiSensitiveQueryRe.ReplaceAllString(s, "${1}[REDACTED]")
+}
+
+func sanitizeGeminiTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		inner := ue.Err
+		if inner != nil {
+			var nestedUE *url.Error
+			if errors.As(inner, &nestedUE) {
+				inner = sanitizeGeminiTransportError(inner)
+			} else if geminiSensitiveQueryRe.MatchString(inner.Error()) {
+				inner = errors.New(redactGeminiKeyInText(inner.Error()))
+			}
+		}
+		return &url.Error{
+			Op:  ue.Op,
+			URL: sanitizeGeminiURL(ue.URL),
+			Err: inner,
+		}
+	}
+	if geminiSensitiveQueryRe.MatchString(err.Error()) {
+		return errors.New(redactGeminiKeyInText(err.Error()))
+	}
+	return err
+}
 
 type GeminiProvider struct {
 	Client *http.Client
@@ -99,18 +161,18 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, err
+		return nil, sanitizeGeminiTransportError(err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	resp, err := p.Client.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeGeminiTransportError(err)
 	}
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		detail := strings.TrimSpace(string(errBody))
+		detail := redactGeminiKeyInText(strings.TrimSpace(string(errBody)))
 		if resp.StatusCode == http.StatusTooManyRequests {
 			return nil, ParseRateLimitError("gemini", resp.StatusCode, resp.Header, detail, time.Now().UTC())
 		}
@@ -282,18 +344,18 @@ func (e *GeminiEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResp
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return EmbedResponse{}, err
+		return EmbedResponse{}, sanitizeGeminiTransportError(err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	resp, err := e.Client.Do(httpReq)
 	if err != nil {
-		return EmbedResponse{}, err
+		return EmbedResponse{}, sanitizeGeminiTransportError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return EmbedResponse{}, fmt.Errorf("gemini embedding API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return EmbedResponse{}, fmt.Errorf("gemini embedding API error %d: %s", resp.StatusCode, redactGeminiKeyInText(strings.TrimSpace(string(errBody))))
 	}
 
 	var parsed struct {

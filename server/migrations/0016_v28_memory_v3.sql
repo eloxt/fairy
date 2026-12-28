@@ -112,7 +112,7 @@ CREATE INDEX IF NOT EXISTS idx_topic_segments_search_tsv
 
 CREATE INDEX IF NOT EXISTS idx_topic_segments_backfill_null_tsv
     ON topic_segments (created_at DESC, id)
-    WHERE search_tsv IS NULL AND summary <> '';
+    WHERE search_tsv IS NULL AND (summary <> '' OR COALESCE(cardinality(key_entities), 0) > 0);
 
 -- -----------------------------------------------------------------------------
 -- Part 3: Extend messages (hybrid search_tsv + partial GIN index)

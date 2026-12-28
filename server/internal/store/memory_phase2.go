@@ -96,7 +96,7 @@ func (m *MemoryStore) CreateMessage(_ context.Context, msg Message) (Message, er
 		msg.UpdatedAt = now
 	}
 	if msg.SearchTokens == "" {
-		msg.SearchTokens = messageSearchTokens(msg.Content, msg.Status)
+		msg.SearchTokens = messageSearchTokensForMemoryStore(msg.Content, msg.Status)
 	}
 	m.state.messages[msg.ID] = msg
 	return msg, nil
@@ -140,7 +140,7 @@ func (m *MemoryStore) UpdateMessage(_ context.Context, msg Message) (Message, er
 	if !ok || existing.UserID != msg.UserID || existing.BotID != msg.BotID {
 		return Message{}, ErrNotFound
 	}
-	msg.SearchTokens = messageSearchTokens(msg.Content, msg.Status)
+	msg.SearchTokens = messageSearchTokensForMemoryStore(msg.Content, msg.Status)
 	msg.UpdatedAt = time.Now().UTC()
 	m.state.messages[msg.ID] = msg
 	return msg, nil
@@ -425,7 +425,7 @@ func (m *MemoryStore) CreateTopicSegment(_ context.Context, seg TopicSegment) (T
 		seg.CreatedAt = now
 	}
 	if seg.SearchTokens == "" {
-		seg.SearchTokens = topicSegmentSearchTokens(seg.Summary, seg.KeyEntities)
+		seg.SearchTokens = topicSegmentSearchTokensForMemoryStore(seg.Summary, seg.KeyEntities)
 	}
 	seg.UpdatedAt = now
 	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
@@ -467,7 +467,7 @@ func (m *MemoryStore) UpdateTopicSegment(_ context.Context, seg TopicSegment) (T
 	if seg.CompactionState == "" {
 		seg.CompactionState = CompactionStateNormal
 	}
-	seg.SearchTokens = topicSegmentSearchTokens(seg.Summary, seg.KeyEntities)
+	seg.SearchTokens = topicSegmentSearchTokensForMemoryStore(seg.Summary, seg.KeyEntities)
 	seg.UpdatedAt = time.Now().UTC()
 	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
 	return cloneTopicSegment(seg), nil
@@ -510,7 +510,7 @@ func (m *MemoryStore) SearchTopicSegmentsHybrid(_ context.Context, userID, botID
 	var docs []map[string]float64
 	docFreqByID := make(map[string]map[string]float64)
 	for _, seg := range m.state.topicSegments {
-		if seg.UserID != userID || seg.BotID != botID || seg.Status != TopicSegmentClosed || strings.TrimSpace(seg.Summary) == "" {
+		if seg.UserID != userID || seg.BotID != botID || seg.Status != TopicSegmentClosed || (strings.TrimSpace(seg.Summary) == "" && len(seg.KeyEntities) == 0) {
 			continue
 		}
 		cands = append(cands, seg)
@@ -620,7 +620,7 @@ func (m *MemoryStore) CreateMemory(_ context.Context, mem Memory) (Memory, error
 		mem.FactGroupID = mem.ID
 	}
 	if mem.SearchTokens == "" {
-		mem.SearchTokens = memorySearchTokens(mem.Content)
+		mem.SearchTokens = memorySearchTokensForMemoryStore(mem.Content)
 	}
 	stored := cloneMemory(mem)
 	m.state.memories[mem.ID] = stored
@@ -742,7 +742,7 @@ func (m *MemoryStore) UpdateMemoryOptimistic(_ context.Context, mem Memory, expe
 	if len(mem.Embedding) == 0 && len(existing.Embedding) > 0 {
 		mem.Embedding = existing.Embedding
 	}
-	mem.SearchTokens = memorySearchTokens(mem.Content)
+	mem.SearchTokens = memorySearchTokensForMemoryStore(mem.Content)
 	mem.Version = existing.Version + 1
 	mem.UpdatedAt = time.Now().UTC()
 	stored := cloneMemory(mem)
@@ -769,7 +769,7 @@ func (m *MemoryStore) UpdateMemoryForce(_ context.Context, mem Memory) (Memory, 
 	if len(mem.Embedding) == 0 && len(existing.Embedding) > 0 {
 		mem.Embedding = existing.Embedding
 	}
-	mem.SearchTokens = memorySearchTokens(mem.Content)
+	mem.SearchTokens = memorySearchTokensForMemoryStore(mem.Content)
 	if mem.Version <= existing.Version {
 		mem.Version = existing.Version + 1
 	}
@@ -1037,7 +1037,11 @@ func (m *MemoryStore) EnqueueJob(_ context.Context, job BGJob) (BGJob, error) {
 		job.RunAfter = now
 	}
 	if job.MaxAttempts <= 0 {
-		job.MaxAttempts = 3
+		if job.Kind == JobKindMemoryExtract {
+			job.MaxAttempts = 5
+		} else {
+			job.MaxAttempts = 3
+		}
 	}
 	// Dedupe / debounce active jobs sharing dedupe_key.
 	for id, existing := range m.state.jobs {

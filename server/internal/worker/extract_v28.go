@@ -51,11 +51,12 @@ func (w *Worker) healthTracker() *memory.ExtractHealthTracker {
 	return w.extractHealth
 }
 
-// recordExtractParseAttempt tracks consecutive deterministic JSON parse failures for the exact
-// (bot_id, from_seq, to_seq) batch using StateCache (fairy:mem_extract_poison:<bot_id>, TTL 24h)
-// with an in-memory mirror for nil-cache deployments.
-func (w *Worker) recordExtractParseAttempt(ctx context.Context, botID string, fromSeq, toSeq int64) int {
-	batchKey := fmt.Sprintf("%s:%d:%d", botID, fromSeq, toSeq)
+// recordExtractParseAttempt tracks consecutive deterministic JSON parse failures anchored at the
+// stalled watermark (bot_id, from_seq) using StateCache (fairy:mem_extract_poison:<bot_id>, TTL 24h)
+// with an in-memory mirror for nil-cache deployments. Anchoring on from_seq prevents newly arriving
+// messages (which advance to_seq) from resetting the poison counter before reaching threshold 5.
+func (w *Worker) recordExtractParseAttempt(ctx context.Context, botID string, fromSeq int64) int {
+	batchKey := fmt.Sprintf("%s:%d", botID, fromSeq)
 	cacheKey := extractPoisonCacheKey(botID)
 
 	w.poisonMu.Lock()

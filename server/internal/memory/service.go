@@ -31,7 +31,10 @@ const (
 	SingleItemHardRunes    = 1000
 )
 
-var errAutoExtractPaused = errors.New("auto extract paused in soft buffer")
+// ErrAutoExtractPaused is returned internally when background auto extraction is paused by hot/procedural budget limits.
+var ErrAutoExtractPaused = errors.New("auto extract paused in soft buffer")
+
+var errAutoExtractPaused = ErrAutoExtractPaused
 
 type Service struct {
 	store             store.Store
@@ -1204,6 +1207,20 @@ func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req
 		}
 		return protocol.MemoryDTO{}, err
 	}
+	if pre.Status == protocol.MemoryStatusDeleted {
+		return protocol.MemoryDTO{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "memory not found")
+	}
+	if pre.Status != protocol.MemoryStatusActive || pre.ValidUntil != nil {
+		return protocol.MemoryDTO{}, httpx.NewErrorWithDetails(
+			http.StatusConflict,
+			protocol.ErrConflict,
+			"only active memories can be edited",
+			protocol.MemoryConflictDetails{
+				ExpectedVersion: req.Version,
+				Latest:          pre.ToDTO(),
+			},
+		)
+	}
 	if pre.Version != req.Version {
 		return protocol.MemoryDTO{}, httpx.NewErrorWithDetails(
 			http.StatusConflict,
@@ -1260,13 +1277,27 @@ func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req
 			return err
 		}
 
-		// Re-read inside the scope lock before validating version to avoid TOCTOU races.
+		// Re-read inside the scope lock before validating status and version to avoid TOCTOU races.
 		cur, err = tx.GetMemoryByID(ctx, userID, memoryID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "memory not found")
 			}
 			return err
+		}
+		if cur.Status == protocol.MemoryStatusDeleted {
+			return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "memory not found")
+		}
+		if cur.Status != protocol.MemoryStatusActive || cur.ValidUntil != nil {
+			return httpx.NewErrorWithDetails(
+				http.StatusConflict,
+				protocol.ErrConflict,
+				"only active memories can be edited",
+				protocol.MemoryConflictDetails{
+					ExpectedVersion: req.Version,
+					Latest:          cur.ToDTO(),
+				},
+			)
 		}
 		if cur.Version != req.Version {
 			return httpx.NewErrorWithDetails(
@@ -1836,20 +1867,36 @@ func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string)
 		case protocol.MemoryActionCreate:
 			if rev.MemoryID != nil {
 				cur, gErr := tx.GetMemoryByID(ctx, userID, *rev.MemoryID)
-				if gErr == nil {
-					cur.Status = protocol.MemoryStatusDeleted
-					if _, err := tx.UpdateMemoryForce(ctx, cur); err != nil {
-						return err
-					}
-					payload, _ := json.Marshal(map[string]any{"id": cur.ID, "deleted": true})
-					changeSeq, _ = tx.AppendSyncEvent(ctx, store.SyncEvent{
-						UserID:     userID,
-						EntityType: protocol.SyncEntityMemory,
-						EntityID:   cur.ID,
-						Op:         protocol.SyncOpDelete,
-						Payload:    payload,
-					})
+				if errors.Is(gErr, store.ErrNotFound) {
+					return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该记忆已被删除或不存在，无法撤销")
 				}
+				if gErr != nil {
+					return gErr
+				}
+				if cur.Status != protocol.MemoryStatusActive || cur.ValidUntil != nil {
+					return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该记忆已被修改、演进或删除，为避免覆盖变更，已取消自动撤销")
+				}
+				if len(rev.AfterSnapshot) > 0 {
+					var afterSnap store.Memory
+					if uErr := json.Unmarshal(rev.AfterSnapshot, &afterSnap); uErr == nil && afterSnap.ID != "" {
+						if (afterSnap.Version > 0 && cur.Version != afterSnap.Version) ||
+							cur.Content != afterSnap.Content ||
+							cur.IsPinned != afterSnap.IsPinned {
+							return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该记忆已被手动编辑、置顶或变更，为避免覆盖你的修改，已取消自动撤销")
+						}
+					}
+				}
+				if _, err := tx.SoftDeleteMemoryVersion(ctx, userID, cur.ID, s.now()); err != nil {
+					return err
+				}
+				payload, _ := json.Marshal(map[string]any{"id": cur.ID, "deleted": true})
+				changeSeq, _ = tx.AppendSyncEvent(ctx, store.SyncEvent{
+					UserID:     userID,
+					EntityType: protocol.SyncEntityMemory,
+					EntityID:   cur.ID,
+					Op:         protocol.SyncOpDelete,
+					Payload:    payload,
+				})
 			}
 
 		case protocol.MemoryActionUpdate, protocol.MemoryActionDelete, protocol.MemoryActionArchive, protocol.MemoryActionRestore, store.MemoryActionComplete, store.MemoryActionCancel:

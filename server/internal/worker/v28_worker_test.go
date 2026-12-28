@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
+	"github.com/eloxt/fairy/server/internal/usage"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -507,5 +511,389 @@ func TestWorker_SearchTokensBackfill_IdempotentMultiBatchLeaseAndCancel(t *testi
 	more, cErr := w.handleSearchTokensBackfill(cancelCtx, now)
 	if more || !errors.Is(cErr, context.Canceled) {
 		t.Fatalf("expected context.Canceled on canceled ctx, got more=%v err=%v", more, cErr)
+	}
+}
+
+func TestWorker_ExtractPoisonBatchGuard_SingleJobFiveRetriesWithGrowingToSeq(t *testing.T) {
+	ctx := context.Background()
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		return llm.FakeStreamStep{Chunks: []string{`not valid json`}}
+	}
+
+	w, st, _, bot := setupWorkerTest(t, fp)
+	var logBuf bytes.Buffer
+	w.logger = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cache := realtime.NewMemoryStateCache()
+	tracker := memory.NewExtractHealthTracker(st, cache)
+	w.SetStateCache(cache)
+	w.SetExtractHealthTracker(tracker)
+
+	const secretMsg = "ULTRA_PRIVATE_CONVERSATION_TEXT_888"
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID: "msg-grow-1", BotID: bot.ID, UserID: "user-1", Seq: 1,
+		Role: protocol.MessageRoleUser, Content: secretMsg, Status: protocol.MessageStatusCompleted,
+	})
+
+	// Enqueue a SINGLE job with MaxAttempts=0 -> store MUST default MaxAttempts to 5 for memory_extract!
+	now := time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
+	payload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID})
+	job, err := st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindMemoryExtract,
+		DedupeKey: "memory_extract:single-poison-grow",
+		Payload:   payload,
+		RunAfter:  now,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueJob: %v", err)
+	}
+	if job.MaxAttempts != 5 {
+		t.Fatalf("expected default MaxAttempts=5 for JobKindMemoryExtract, got %d", job.MaxAttempts)
+	}
+
+	// Drive 5 retries of the SAME single enqueued job, advancing now past exponential backoff,
+	// and inserting new user messages mid-retry so toSeq grows from 1 -> 2 -> 3!
+	curTime := now
+	for attempt := 1; attempt <= 4; attempt++ {
+		if attempt == 2 {
+			_, _ = st.CreateMessage(ctx, store.Message{
+				ID: "msg-grow-2", BotID: bot.ID, UserID: "user-1", Seq: 2,
+				Role: protocol.MessageRoleUser, Content: "new message arriving mid-retry", Status: protocol.MessageStatusCompleted,
+			})
+		}
+		if attempt == 4 {
+			_, _ = st.CreateMessage(ctx, store.Message{
+				ID: "msg-grow-3", BotID: bot.ID, UserID: "user-1", Seq: 3,
+				Role: protocol.MessageRoleUser, Content: "another new message arriving", Status: protocol.MessageStatusCompleted,
+			})
+		}
+		processed, pErr := w.ProcessOne(ctx, curTime)
+		if !processed || !errors.Is(pErr, memory.ErrExtractParse) {
+			t.Fatalf("attempt %d: expected ErrExtractParse on same job, got processed=%v err=%v", attempt, processed, pErr)
+		}
+		gotBot, _ := st.GetBotByID(ctx, "user-1", bot.ID)
+		if gotBot.LastExtractedSeq != 0 {
+			t.Fatalf("attempt %d: watermark must stay 0 before 5th failure, got %d", attempt, gotBot.LastExtractedSeq)
+		}
+		curTime = curTime.Add(2 * time.Hour)
+	}
+
+	// Attempt 5 on the same job MUST trigger poison-batch dead-letter skip and advance watermark to seq=3!
+	processed, pErr := w.ProcessOne(ctx, curTime)
+	if !processed || pErr != nil {
+		t.Fatalf("attempt 5: expected clean poison skip, got processed=%v err=%v", processed, pErr)
+	}
+	gotBot, _ := st.GetBotByID(ctx, "user-1", bot.ID)
+	if gotBot.LastExtractedSeq != 3 {
+		t.Fatalf("expected watermark advanced to growing toSeq=3 on attempt 5, got %d", gotBot.LastExtractedSeq)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "memory_extract_poison_batch_skipped") {
+		t.Fatalf("expected dead-letter log event, got:\n%s", logs)
+	}
+	if strings.Contains(logs, secretMsg) {
+		t.Fatalf("dead-letter log leaked conversation plaintext:\n%s", logs)
+	}
+}
+
+type failingExtractStore struct {
+	store.Store
+	failCreateMemory bool
+	failUpdateCursor bool
+}
+
+func (s *failingExtractStore) InTx(ctx context.Context, fn func(context.Context, store.Store) error) error {
+	return s.Store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
+		return fn(txCtx, &failingExtractStore{
+			Store:            tx,
+			failCreateMemory: s.failCreateMemory,
+			failUpdateCursor: s.failUpdateCursor,
+		})
+	})
+}
+
+func (s *failingExtractStore) CreateMemory(ctx context.Context, mem store.Memory) (store.Memory, error) {
+	if s.failCreateMemory {
+		return store.Memory{}, errors.New("transient postgres connection reset")
+	}
+	return s.Store.CreateMemory(ctx, mem)
+}
+
+func (s *failingExtractStore) UpdateBotExtractCursor(ctx context.Context, userID, botID string, lastExtractedSeq int64) error {
+	if s.failUpdateCursor {
+		return errors.New("transient postgres cursor write timeout")
+	}
+	return s.Store.UpdateBotExtractCursor(ctx, userID, botID, lastExtractedSeq)
+}
+
+func TestWorker_ExtractTransientDBError_PreservesCursorAndSkipsRecordSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		failCreateMemory bool
+		failUpdateCursor bool
+	}{
+		{name: "transient_memory_write_error", failCreateMemory: true},
+		{name: "transient_cursor_update_error", failUpdateCursor: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fp := llm.NewFakeProvider(llm.FakeStreamStep{
+				Chunks: []string{`[{"scope":"global","action":"create","memory_kind":"profile","content":"用户在杭州做系统开发","source_message_id":"msg-db-1","source_quote":"我在杭州做系统开发"}]`},
+			})
+			w, baseSt, _, bot := setupWorkerTest(t, fp)
+			wrapped := &failingExtractStore{
+				Store:            baseSt,
+				failCreateMemory: tc.failCreateMemory,
+				failUpdateCursor: tc.failUpdateCursor,
+			}
+			w.store = wrapped
+			w.memSvc = memory.NewService(wrapped, realtime.NewMemoryBus(), nil)
+			tracker := memory.NewExtractHealthTracker(baseSt, nil)
+			// Pre-seed degraded failure so we can verify RecordSuccess is NOT called.
+			_, _ = tracker.RecordFailure(ctx, errors.New("api error 503"))
+			w.SetExtractHealthTracker(tracker)
+
+			_, _ = baseSt.CreateMessage(ctx, store.Message{
+				ID: "msg-db-1", BotID: bot.ID, UserID: "user-1", Seq: 1,
+				Role: protocol.MessageRoleUser, Content: "我在杭州做系统开发", Status: protocol.MessageStatusCompleted,
+			})
+			now := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+			payload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID})
+			_, _ = baseSt.EnqueueJob(ctx, store.BGJob{
+				Kind:      store.JobKindMemoryExtract,
+				DedupeKey: "memory_extract:transient-" + tc.name,
+				Payload:   payload,
+				RunAfter:  now,
+			})
+
+			processed, err := w.ProcessOne(ctx, now)
+			if !processed || err == nil {
+				t.Fatalf("expected transient DB failure to return error, got processed=%v err=%v", processed, err)
+			}
+			gotBot, _ := baseSt.GetBotByID(ctx, "user-1", bot.ID)
+			if gotBot.LastExtractedSeq != 0 {
+				t.Fatalf("cursor MUST NOT advance on transient DB error, got %d", gotBot.LastExtractedSeq)
+			}
+			dto, err := tracker.GetDTO(ctx)
+			if err != nil {
+				t.Fatalf("tracker.GetDTO: %v", err)
+			}
+			if dto.ConsecutiveFailures == 0 || dto.LastSuccessAt != nil {
+				t.Fatalf("RecordSuccess MUST NOT be called on transient DB error, got health=%+v", dto)
+			}
+		})
+	}
+}
+
+type workerRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f workerRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestWorker_GeminiURLErrorNeverLeaksSecretToJobLogsOrHealth(t *testing.T) {
+	ctx := context.Background()
+	const secretKey = "AIzaSySECRET_LEAK_TEST_999"
+
+	st := store.NewMemoryStore()
+	memSvc := memory.NewService(st, realtime.NewMemoryBus(), nil)
+	usageSvc := usage.NewService(st)
+	router := llm.NewRouter(st, usageSvc, nil)
+	geminiClient := &http.Client{
+		Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, &url.Error{
+				Op:  r.Method,
+				URL: r.URL.String(),
+				Err: errors.New("dial tcp 127.0.0.1:443: connect: connection refused"),
+			}
+		}),
+	}
+	router.RegisterProvider(protocol.ProviderGemini, llm.NewGeminiProvider(geminiClient))
+
+	gemMod, _ := st.CreateModel(ctx, store.Model{
+		ID:              "mod-gem-1",
+		Provider:        protocol.ProviderGemini,
+		ProviderModelID: "gemini-2.5-flash",
+		DisplayName:     "Gemini Flash",
+		APIKeyRef:       secretKey,
+		IsEnabled:       true,
+		IsDefault:       true,
+	})
+	rawMod, _ := json.Marshal(gemMod.ID)
+	_, _ = st.SetSetting(ctx, "extract_model_id", rawMod)
+
+	bot, _ := st.CreateBot(ctx, store.Bot{ID: "bot-gem-1", UserID: "user-1", Name: "GemBot"})
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID: "msg-gem-1", BotID: bot.ID, UserID: "user-1", Seq: 1,
+		Role: protocol.MessageRoleUser, Content: "我喜欢去海边看日出", Status: protocol.MessageStatusCompleted,
+	})
+
+	var logBuf bytes.Buffer
+	w := New(st, router, memSvc, usageSvc, slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	tracker := memory.NewExtractHealthTracker(st, nil)
+	w.SetExtractHealthTracker(tracker)
+
+	now := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
+	payload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID})
+	enq, _ := st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindMemoryExtract,
+		DedupeKey: "memory_extract:gem-secret",
+		Payload:   payload,
+		RunAfter:  now,
+	})
+
+	processed, err := w.ProcessOne(ctx, now)
+	if !processed || err == nil {
+		t.Fatalf("expected Gemini transport error, got processed=%v err=%v", processed, err)
+	}
+	// Simulate Run() logging too.
+	w.logger.Warn("worker job execution failed", "error", sanitizeWorkerError(err))
+
+	if strings.Contains(err.Error(), secretKey) || strings.Contains(err.Error(), "key=") {
+		t.Fatalf("ProcessOne error leaked Gemini API key: %q", err.Error())
+	}
+	if strings.Contains(logBuf.String(), secretKey) || strings.Contains(logBuf.String(), "key=") {
+		t.Fatalf("slog output leaked Gemini API key: %q", logBuf.String())
+	}
+	healthDTO, err := tracker.GetDTO(ctx)
+	if err != nil {
+		t.Fatalf("tracker.GetDTO: %v", err)
+	}
+	if strings.Contains(healthDTO.LastErrorSummary, secretKey) || strings.Contains(healthDTO.LastErrorSummary, "key=") {
+		t.Fatalf("ExtractHealth leaked Gemini API key: %q", healthDTO.LastErrorSummary)
+	}
+	// Verify bg_jobs.last_error stored in MemoryStore has zero secret key.
+	_ = enq
+	// Re-claim after backoff is impossible if we inspect via FailJob result indirectly; check via another job list or sanitized helper:
+	sanitized := sanitizeWorkerJobError(store.JobKindMemoryExtract, &url.Error{
+		Op:  "Post",
+		URL: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=" + secretKey,
+		Err: errors.New("connection refused"),
+	})
+	if strings.Contains(sanitized, secretKey) || strings.Contains(sanitized, "key=") {
+		t.Fatalf("bg_jobs.last_error sanitizer leaked Gemini API key: %q", sanitized)
+	}
+}
+
+func TestWorker_RegularHotPauseAllowsProceduralAndTempCooldown(t *testing.T) {
+	ctx := context.Background()
+	fp := llm.NewFakeProvider()
+	w, st, memSvc, bot := setupWorkerTest(t, fp)
+	now := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+
+	// Set tiny regular hot limit = 1 and fill BOTH global and bot regular hot budgets to 100% (paused!).
+	budgetRaw, _ := json.Marshal(protocol.MemoryBudgetConfig{HotMaxTokens: 2000, HotMaxCount: 1, SoftBufferRatio: 0.2})
+	_, _ = st.SetSetting(ctx, "memory_budget", budgetRaw)
+	_, err := memSvc.UpsertMemory(ctx, memory.UpsertInput{
+		UserID: "user-1", Scope: protocol.MemoryScopeGlobal, Content: "全局常规占位记忆",
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser, IsPinned: true,
+	})
+	if err != nil {
+		t.Fatalf("seed global regular: %v", err)
+	}
+	bID := bot.ID
+	exp := now.Add(48 * time.Hour)
+	tempMem, err := memSvc.UpsertMemory(ctx, memory.UpsertInput{
+		UserID: "user-1", Scope: protocol.MemoryScopeBot, BotID: &bID, Content: "明天要去机场接朋友",
+		MemoryKind: store.MemoryKindEpisodic, ExpiresAt: &exp,
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser, IsPinned: false,
+	})
+	if err != nil {
+		t.Fatalf("seed bot temporary memory: %v", err)
+	}
+
+	// Verify both regular scopes report AutoExtractPaused=true.
+	gList, _ := memSvc.ListMemories(ctx, "user-1", protocol.MemoryScopeGlobal, nil, nil)
+	bList, _ := memSvc.ListMemories(ctx, "user-1", protocol.MemoryScopeBot, &bID, nil)
+	if !gList.Budget.AutoExtractPaused || !bList.Budget.AutoExtractPaused {
+		t.Fatalf("expected both regular scopes paused, got global=%v bot=%v", gList.Budget.AutoExtractPaused, bList.Budget.AutoExtractPaused)
+	}
+
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID: "msg-p24-1", BotID: bot.ID, UserID: "user-1", Seq: 1,
+		Role: protocol.MessageRoleUser,
+		Content: "已经接到朋友了；另外以后回复请先给结论；还有我最近喜欢爬山。",
+		Status: protocol.MessageStatusCompleted,
+	})
+	extractResp := fmt.Sprintf(`[
+		{"scope":"bot","action":"complete","memory_kind":"episodic","target_memory_id":%q,"content":"","source_message_id":"msg-p24-1","source_quote":"已经接到朋友了"},
+		{"scope":"global","action":"create","memory_kind":"procedural","content":"以后回复请先给结论","source_message_id":"msg-p24-1","source_quote":"以后回复请先给结论"},
+		{"scope":"global","action":"create","memory_kind":"semantic","content":"用户最近喜欢爬山","source_message_id":"msg-p24-1","source_quote":"我最近喜欢爬山"}
+	]`, tempMem.Memory.ID)
+	fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		return llm.FakeStreamStep{Chunks: []string{extractResp}}
+	}
+
+	payload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID})
+	_, _ = st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindMemoryExtract,
+		DedupeKey: "memory_extract:p24-test",
+		Payload:   payload,
+		RunAfter:  now,
+	})
+	if processed, err := w.ProcessOne(ctx, now); !processed || err != nil {
+		t.Fatalf("ProcessOne: processed=%v err=%v", processed, err)
+	}
+
+	// 1. Temporary memory MUST have been cooled down via complete!
+	gotTemp, _ := st.GetMemoryByID(ctx, "user-1", tempMem.Memory.ID)
+	if gotTemp.Status != protocol.MemoryStatusExpired || gotTemp.ArchivedReason != store.MemoryArchivedReasonCompleted {
+		t.Fatalf("expected temporary memory completed under regular hot pause, got %+v", gotTemp)
+	}
+
+	// 2. Procedural rule MUST have been created under its independent short slot!
+	procList, _ := memSvc.ListProceduralHotMemories(ctx, "user-1", protocol.MemoryScopeGlobal, nil)
+	if len(procList) != 1 || !strings.Contains(procList[0].Content, "以后回复请先给结论") {
+		t.Fatalf("expected independent procedural memory created under regular hot pause, got %+v", procList)
+	}
+
+	// 3. Regular semantic memory MUST have been blocked by transactional hot-budget guard!
+	hotReg, _ := memSvc.GetHotMemoriesForPrompt(ctx, "user-1", protocol.MemoryScopeGlobal, nil)
+	if len(hotReg) != 1 || hotReg[0].Content != "全局常规占位记忆" {
+		t.Fatalf("expected regular semantic memory blocked by transactional budget guard, got %+v", hotReg)
+	}
+}
+
+func TestWorker_EmptyExtractionResponseCountsAsParseError(t *testing.T) {
+	ctx := context.Background()
+	if _, err := parseExtractionCandidates(""); !errors.Is(err, memory.ErrExtractParse) {
+		t.Fatalf("expected ErrExtractParse for empty string, got %v", err)
+	}
+	if _, err := parseExtractionCandidates("   \n\t  "); !errors.Is(err, memory.ErrExtractParse) {
+		t.Fatalf("expected ErrExtractParse for whitespace-only string, got %v", err)
+	}
+
+	fp := llm.NewFakeProvider(llm.FakeStreamStep{Chunks: []string{""}})
+	w, st, _, bot := setupWorkerTest(t, fp)
+	tracker := memory.NewExtractHealthTracker(st, nil)
+	w.SetExtractHealthTracker(tracker)
+
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID: "msg-empty-1", BotID: bot.ID, UserID: "user-1", Seq: 1,
+		Role: protocol.MessageRoleUser, Content: "我在北京上班", Status: protocol.MessageStatusCompleted,
+	})
+	now := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	payload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID})
+	_, _ = st.EnqueueJob(ctx, store.BGJob{
+		Kind:      store.JobKindMemoryExtract,
+		DedupeKey: "memory_extract:empty-resp",
+		Payload:   payload,
+		RunAfter:  now,
+	})
+
+	processed, err := w.ProcessOne(ctx, now)
+	if !processed || !errors.Is(err, memory.ErrExtractParse) {
+		t.Fatalf("expected empty LLM response to fail with ErrExtractParse, got processed=%v err=%v", processed, err)
+	}
+	gotBot, _ := st.GetBotByID(ctx, "user-1", bot.ID)
+	if gotBot.LastExtractedSeq != 0 {
+		t.Fatalf("empty response must NOT advance watermark, got %d", gotBot.LastExtractedSeq)
+	}
+	healthDTO, err := tracker.GetDTO(ctx)
+	if err != nil {
+		t.Fatalf("tracker.GetDTO: %v", err)
+	}
+	if healthDTO.ConsecutiveFailures != 1 || healthDTO.LastFailureAt == nil || healthDTO.LastSuccessAt != nil {
+		t.Fatalf("expected 1 recorded failure in extract health after empty response, got %+v", healthDTO)
 	}
 }

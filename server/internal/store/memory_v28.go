@@ -367,7 +367,7 @@ func (m *MemoryStore) SupersedeMemoryTx(ctx context.Context, in SupersedeMemoryI
 		}
 		newMem.FactGroupID = factGroupID
 		if newMem.SearchTokens == "" {
-			newMem.SearchTokens = memorySearchTokens(newMem.Content)
+			newMem.SearchTokens = memorySearchTokensForMemoryStore(newMem.Content)
 		}
 
 		createdNew, err := tx.CreateMemory(ctx, newMem)
@@ -500,7 +500,7 @@ func (m *MemoryStore) BackfillTopicSegmentSearchTokensBatch(_ context.Context, l
 	}
 	var pending []TopicSegment
 	for _, seg := range m.state.topicSegments {
-		if seg.SearchTokens == "" && seg.Summary != "" {
+		if seg.SearchTokens == "" && (seg.Summary != "" || len(seg.KeyEntities) > 0) {
 			pending = append(pending, seg)
 		}
 	}

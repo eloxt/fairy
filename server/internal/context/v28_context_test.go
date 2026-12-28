@@ -364,3 +364,48 @@ func TestV28_ContextRecall_DualModeEvolutionChainAndAsyncTouch(t *testing.T) {
 		t.Fatalf("Mode B expected full evolution chain in <retrieved_context>:\n%s", wire2)
 	}
 }
+
+func TestV28_ProceduralSoftBufferOver15_EvolvedAnchoredRuleEmitsOverride(t *testing.T) {
+	base := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	globalProc := make([]store.Memory, 0, 16)
+	for i := 1; i <= 16; i++ {
+		id := fmt.Sprintf("proc%04d-0000-0000-0000-000000000001", i)
+		globalProc = append(globalProc, store.Memory{
+			ID:          id,
+			FactGroupID: id,
+			MemoryKind:  store.MemoryKindProcedural,
+			Content:     fmt.Sprintf("固定协作规则编号 %d", i),
+			IsPinned:    true,
+			CreatedAt:   base.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	// Anchor Top-15 rules in Epoch SystemPrefix (rules 1..15).
+	anchored := memory.FormatProceduralSnapshot(globalProc, nil, 15, 600)
+	rule1Key := memory.ProceduralRuleKey(globalProc[0])
+	if !strings.Contains(anchored, "[p:"+rule1Key+"]") {
+		t.Fatalf("expected rule #1 anchored in snapshot, got:\n%s", anchored)
+	}
+
+	// Simulate D3 supersede of rule #1: new active version shares FactGroupID of rule #1
+	// but has CreatedAt = now (strictly newer than rule #16, pushing it to position #16 outside Top-15!).
+	evolvedProc := make([]store.Memory, 0, 16)
+	evolvedProc = append(evolvedProc, globalProc[1:]...)
+	evolvedProc = append(evolvedProc, store.Memory{
+		ID:          "proc9999-0000-0000-0000-000000000001",
+		FactGroupID: globalProc[0].FactGroupID,
+		MemoryKind:  store.MemoryKindProcedural,
+		Content:     "演进后的固定协作规则编号 1：回复先给表格",
+		IsPinned:    true,
+		CreatedAt:   base.Add(24 * time.Hour),
+	})
+
+	if memory.HasDeletedAnchoredProcedural(anchored, evolvedProc, nil) {
+		t.Fatal("evolved anchored procedural rule must NOT trigger procedural_deleted re-anchor")
+	}
+
+	upd := ComputeProceduralUpdateBlockForTurn(anchored, nil, evolvedProc, nil, 15, 600)
+	wantOverride := fmt.Sprintf("+ [p:%s] (override) (global) 演进后的固定协作规则编号 1：回复先给表格", rule1Key)
+	if !strings.Contains(upd, wantOverride) {
+		t.Fatalf("expected evolved anchored rule past Top-15 to emit override %q, got:\n%s", wantOverride, upd)
+	}
+}

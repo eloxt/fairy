@@ -741,26 +741,141 @@ func TestV28_E2E_D3_BiTemporalChainDualModeForgetAndRevert(t *testing.T) {
 	if _, err := env.app.MemorySvc.RevertRevision(ctx, env.ownerID, cancelRes.Revision.ID); err != nil {
 		t.Fatalf("RevertRevision(cancel): %v", err)
 	}
+
+	// P1-4 HTTP E2E guard: PATCH /v1/memories/{id} returns 404 for deleted and 409 for superseded/completed/canceled,
+	// with zero SyncOpUpsert events emitted.
+	delTarget, err := env.app.MemorySvc.UpsertMemory(ctx, memory.UpsertInput{
+		UserID: env.ownerID, Scope: protocol.MemoryScopeGlobal, Content: "待删除的 HTTP PATCH 测试记忆",
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser,
+	})
+	if err != nil || delTarget.Memory.ID == "" {
+		t.Fatalf("seed delTarget: out=%+v err=%v", delTarget, err)
+	}
+	if _, err := env.app.MemorySvc.DeleteMemory(ctx, env.ownerID, delTarget.Memory.ID); err != nil {
+		t.Fatalf("DeleteMemory: %v", err)
+	}
+	supOld, err := env.app.MemorySvc.UpsertMemory(ctx, memory.UpsertInput{
+		UserID: env.ownerID, Scope: protocol.MemoryScopeGlobal, Content: "将被取代的 HTTP PATCH 测试记忆",
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser,
+	})
+	if err != nil || supOld.Memory.ID == "" {
+		t.Fatalf("seed supOld: out=%+v err=%v", supOld, err)
+	}
+	if _, err := env.app.MemorySvc.SupersedeExtractedMemory(ctx, memory.ExtractSupersedeInput{
+		UserID: env.ownerID, Scope: protocol.MemoryScopeGlobal, TargetMemoryID: supOld.Memory.ID,
+		Content: "新版本记忆", Source: protocol.MemorySourceAuto, Actor: protocol.MemoryActorAsyncWorker,
+	}); err != nil {
+		t.Fatalf("SupersedeExtractedMemory: %v", err)
+	}
+	compExp := time.Now().UTC().Add(48 * time.Hour)
+	compTarget, err := env.app.MemorySvc.UpsertMemory(ctx, memory.UpsertInput{
+		UserID: env.ownerID, Scope: protocol.MemoryScopeGlobal, Content: "周三要去火车站取纸质发票",
+		MemoryKind: store.MemoryKindEpisodic, ExpiresAt: &compExp,
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser,
+	})
+	if err != nil || compTarget.Memory.ID == "" {
+		t.Fatalf("seed compTarget: out=%+v err=%v", compTarget, err)
+	}
+	if _, err := env.app.MemorySvc.CompleteOrCancelMemory(ctx, memory.CompleteOrCancelInput{
+		UserID: env.ownerID, TargetMemoryID: compTarget.Memory.ID, Action: store.MemoryActionComplete,
+	}); err != nil {
+		t.Fatalf("CompleteOrCancelMemory(complete): %v", err)
+	}
+	cancTarget, err := env.app.MemorySvc.UpsertMemory(ctx, memory.UpsertInput{
+		UserID: env.ownerID, Scope: protocol.MemoryScopeGlobal, Content: "周五要去牙科诊所洗牙",
+		MemoryKind: store.MemoryKindEpisodic, ExpiresAt: &compExp,
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser,
+	})
+	if err != nil || cancTarget.Memory.ID == "" {
+		t.Fatalf("seed cancTarget: out=%+v err=%v", cancTarget, err)
+	}
+	if _, err := env.app.MemorySvc.CompleteOrCancelMemory(ctx, memory.CompleteOrCancelInput{
+		UserID: env.ownerID, TargetMemoryID: cancTarget.Memory.ID, Action: store.MemoryActionCancel,
+	}); err != nil {
+		t.Fatalf("CompleteOrCancelMemory(cancel): %v", err)
+	}
+
+	evtsBefore, _, _ := env.store.ListSyncEvents(ctx, env.ownerID, 0, 500)
+	attemptEdit := "非法修改非活跃版本"
+	for _, tc := range []struct {
+		name       string
+		id         string
+		wantStatus int
+	}{
+		{"deleted", delTarget.Memory.ID, http.StatusNotFound},
+		{"superseded", supOld.Memory.ID, http.StatusConflict},
+		{"completed", compTarget.Memory.ID, http.StatusConflict},
+		{"canceled", cancTarget.Memory.ID, http.StatusConflict},
+	} {
+		curRow, _ := env.store.GetMemoryByID(ctx, env.ownerID, tc.id)
+		resp, raw := env.doJSON(t, http.MethodPatch, "/v1/memories/"+tc.id, env.ownerToken, protocol.UpdateMemoryRequest{
+			Content: &attemptEdit,
+			Version: curRow.Version,
+		})
+		if resp.StatusCode != tc.wantStatus {
+			t.Fatalf("PATCH %s memory: expected HTTP %d, got %d body=%s", tc.name, tc.wantStatus, resp.StatusCode, string(raw))
+		}
+	}
+	evtsAfter, _, _ := env.store.ListSyncEvents(ctx, env.ownerID, 0, 500)
+	if len(evtsAfter) != len(evtsBefore) {
+		t.Fatalf("rejected PATCH requests must not produce SyncOpUpsert events: before=%d after=%d", len(evtsBefore), len(evtsAfter))
+	}
 }
 
 // 5. D4 User Panel Conservative Heuristic, Zero Technical Exposure on HTTP JSON, and TouchMemoryAccess Invariant.
 func TestV28_E2E_D4_UserPanelZeroTechExposureAndTouchAccess(t *testing.T) {
 	ctx := context.Background()
-	env := newV28E2EEnv(t, nil, nil)
+	env := newV28E2EEnv(t, nil, map[string][]float32{
+		"以后回复请先给结论再展开": {0.25, 0.5, 0.75, 0.1},
+	})
+	embCfgRaw, _ := json.Marshal(config.StoredEmbeddingConfig{
+		Provider:        string(protocol.ProviderOpenAICompat),
+		ProviderModelID: "fake-emb",
+		DisplayName:     "Fake Emb",
+		Dimensions:      16,
+		Enabled:         true,
+	})
+	if _, err := env.store.SetSetting(ctx, "embedding_config", embCfgRaw); err != nil {
+		t.Fatalf("SetSetting embedding_config: %v", err)
+	}
 	userAuth := env.registerAndApproveUser(t, "normaluser@fairy.test", "NormalPass123!", "NormalUser")
 
-	forbiddenFields := []string{
-		"memory_kind", "fact_group_id", "superseded_by", "valid_from", "valid_until",
-		"access_count", "last_accessed_at", "search_tokens", "memory_extract_health",
+	forbiddenNormKeys := map[string]bool{
+		"memorykind":          true,
+		"factgroupid":         true,
+		"supersededby":        true,
+		"validfrom":           true,
+		"validuntil":          true,
+		"accesscount":         true,
+		"lastaccessedat":      true,
+		"searchtokens":        true,
+		"embedding":           true,
+		"memoryextracthealth": true,
 	}
 	assertNoTechLeak := func(label string, body []byte) {
 		t.Helper()
-		s := string(body)
-		for _, f := range forbiddenFields {
-			if strings.Contains(s, `"`+f+`"`) {
-				t.Fatalf("%s leaked internal V2.8 field %q in HTTP JSON: %s", label, f, s)
+		var parsed any
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			t.Fatalf("%s invalid JSON response: %v body=%s", label, err, string(body))
+		}
+		var walk func(v any, path string)
+		walk = func(v any, path string) {
+			switch cur := v.(type) {
+			case map[string]any:
+				for k, val := range cur {
+					norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(k), "_", ""))
+					if forbiddenNormKeys[norm] {
+						t.Fatalf("%s leaked internal V2.8/embedding key %q at %s.%s in HTTP JSON: %s", label, k, path, k, string(body))
+					}
+					walk(val, path+"."+k)
+				}
+			case []any:
+				for idx, elem := range cur {
+					walk(elem, fmt.Sprintf("%s[%d]", path, idx))
+				}
 			}
 		}
+		walk(parsed, "$")
 	}
 
 	// 1. expires_at != nil -> episodic
@@ -835,6 +950,35 @@ func TestV28_E2E_D4_UserPanelZeroTechExposureAndTouchAccess(t *testing.T) {
 		t.Fatalf("PATCH /v1/memories status=%d body=%s", respPatch.StatusCode, string(rawPatch))
 	}
 	assertNoTechLeak("PATCH /v1/memories", rawPatch)
+
+	// 4b. DELETE /v1/memories/{id}, GET /v1/memories/revisions, and POST /v1/memories/revisions/{id}/revert
+	// MUST ALL leak zero internal V2.8 fields and zero raw Embedding vectors, while revert stays 100% lossless!
+	respDel, rawDel := env.doJSON(t, http.MethodDelete, "/v1/memories/"+procDTO.ID, userAuth.AccessToken, nil)
+	if respDel.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /v1/memories status=%d body=%s", respDel.StatusCode, string(rawDel))
+	}
+	assertNoTechLeak("DELETE /v1/memories", rawDel)
+	delRev := decodeEnvelope[struct {
+		Deleted  bool                       `json:"deleted"`
+		Revision protocol.MemoryRevisionDTO `json:"revision"`
+	}](t, rawDel).Data.Revision
+
+	respRevs, rawRevs := env.doJSON(t, http.MethodGet, "/v1/memories/revisions?scope=global", userAuth.AccessToken, nil)
+	if respRevs.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/memories/revisions status=%d body=%s", respRevs.StatusCode, string(rawRevs))
+	}
+	assertNoTechLeak("GET /v1/memories/revisions", rawRevs)
+
+	respRev, rawRev := env.doJSON(t, http.MethodPost, "/v1/memories/revisions/"+delRev.ID+"/revert", userAuth.AccessToken, nil)
+	if respRev.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/memories/revisions/{id}/revert status=%d body=%s", respRev.StatusCode, string(rawRev))
+	}
+	assertNoTechLeak("POST /v1/memories/revisions/{id}/revert", rawRev)
+
+	restoredProc, err := env.store.GetMemoryByID(ctx, userAuth.User.ID, procDTO.ID)
+	if err != nil || restoredProc.Status != protocol.MemoryStatusActive || restoredProc.MemoryKind != store.MemoryKindProcedural || len(restoredProc.Embedding) == 0 {
+		t.Fatalf("expected lossless DB restore after delete revert, got %+v err=%v", restoredProc, err)
+	}
 
 	// 5. TouchMemoryAccess increments access_count without mutating updated_at or version.
 	beforeTouch, _ := env.store.GetMemoryByID(ctx, userAuth.User.ID, semDTO.ID)

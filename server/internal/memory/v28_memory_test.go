@@ -744,3 +744,228 @@ func TestV28_ProceduralSnapshot_DeterministicFormat(t *testing.T) {
 		t.Fatalf("unexpected deterministic procedural snapshot:\nwant:\n%s\ngot:\n%s", want, snap)
 	}
 }
+
+func TestV28_SupersedeExtractedMemory_RespectsHotAndProceduralBudgets(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	svc := NewService(st, realtime.NewMemoryBus(), nil)
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	svc.nowFn = func() time.Time { return now }
+
+	// 1. Regular hot budget paused (+20% red-light state) -> SupersedeExtractedMemory on regular hot
+	//    memory MUST abort transaction, leave old version active & intact, and return SkippedByBudget=true.
+	budgetRaw, _ := json.Marshal(protocol.MemoryBudgetConfig{
+		HotMaxTokens:    2000,
+		HotMaxCount:     1,
+		SoftBufferRatio: 0.2,
+	})
+	_, _ = st.SetSetting(ctx, "memory_budget", budgetRaw)
+
+	// Seed 2 pinned regular memories (occupying hard cap + soft buffer -> red-light pause even after excluding target).
+	m1, err := svc.UpsertMemory(ctx, UpsertInput{
+		UserID: "u-bud", Scope: protocol.MemoryScopeGlobal, Content: "老常驻事实：住在杭州",
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser, IsPinned: true,
+	})
+	if err != nil {
+		t.Fatalf("seed m1: %v", err)
+	}
+	// Manually seed a second pinned regular hot memory directly in store so excluding m1 still leaves count == 1 == HotMaxCount.
+	_, err = st.CreateMemory(ctx, store.Memory{
+		ID: "m-pin-blocker", UserID: "u-bud", Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+		MemoryKind: store.MemoryKindSemantic, Content: "第二个置顶事实", Source: protocol.MemorySourceManual,
+		IsPinned: true, TokenEstimate: 20, Version: 1,
+	})
+	if err != nil {
+		t.Fatalf("seed pinned blocker: %v", err)
+	}
+
+	supRes, err := svc.SupersedeExtractedMemory(ctx, ExtractSupersedeInput{
+		UserID:         "u-bud",
+		Scope:          protocol.MemoryScopeGlobal,
+		TargetMemoryID: m1.Memory.ID,
+		Content:        "演进事实：搬到上海",
+		MemoryKind:     store.MemoryKindSemantic,
+		Source:         protocol.MemorySourceAuto,
+		Actor:          protocol.MemoryActorAsyncWorker,
+	})
+	if err != nil {
+		t.Fatalf("SupersedeExtractedMemory under red-light pause must not error, got: %v", err)
+	}
+	if !supRes.SkippedByBudget {
+		t.Fatalf("expected SkippedByBudget=true under red-light pause, got %+v", supRes)
+	}
+	gotM1, _ := st.GetMemoryByID(ctx, "u-bud", m1.Memory.ID)
+	if gotM1.Status != protocol.MemoryStatusActive || gotM1.ValidUntil != nil || gotM1.Content != "老常驻事实：住在杭州" {
+		t.Fatalf("old memory must remain 100%% active & intact when supersede is budget-blocked, got %+v", gotM1)
+	}
+
+	// 2. Procedural short slot full (15 pinned rules) -> evolving a hot semantic memory into procedural
+	//    MUST be blocked with SkippedByBudget=true, keeping the original semantic memory intact.
+	// Raise regular hot budget so only procedural short-slot cap triggers.
+	wideBudget, _ := json.Marshal(protocol.MemoryBudgetConfig{HotMaxTokens: 10000, HotMaxCount: 100, SoftBufferRatio: 0.2})
+	_, _ = st.SetSetting(ctx, "memory_budget", wideBudget)
+
+	for i := 1; i <= DefaultProceduralMaxCount; i++ {
+		_, err := st.CreateMemory(ctx, store.Memory{
+			ID:            fmt.Sprintf("proc-pin-%02d", i),
+			UserID:        "u-bud",
+			Tier:          protocol.MemoryTierHot,
+			Status:        protocol.MemoryStatusActive,
+			MemoryKind:    store.MemoryKindProcedural,
+			Content:       fmt.Sprintf("固定置顶规则 %d", i),
+			Source:        protocol.MemorySourceManual,
+			IsPinned:      true,
+			TokenEstimate: 10,
+			Version:       1,
+		})
+		if err != nil {
+			t.Fatalf("seed pinned procedural %d: %v", i, err)
+		}
+	}
+
+	semMem, err := svc.UpsertMemory(ctx, UpsertInput{
+		UserID: "u-bud", Scope: protocol.MemoryScopeGlobal, Content: "平时喜欢写 Go 代码",
+		MemoryKind: store.MemoryKindSemantic, Source: protocol.MemorySourceAuto, Actor: protocol.MemoryActorAsyncWorker,
+	})
+	if err != nil {
+		t.Fatalf("seed semMem: %v", err)
+	}
+
+	reclassRes, err := svc.SupersedeExtractedMemory(ctx, ExtractSupersedeInput{
+		UserID:         "u-bud",
+		Scope:          protocol.MemoryScopeGlobal,
+		TargetMemoryID: semMem.Memory.ID,
+		Content:        "以后写代码默认用 Go",
+		MemoryKind:     store.MemoryKindProcedural,
+		Source:         protocol.MemorySourceAuto,
+		Actor:          protocol.MemoryActorAsyncWorker,
+	})
+	if err != nil {
+		t.Fatalf("SupersedeExtractedMemory(semantic->procedural at cap) must not error, got: %v", err)
+	}
+	if !reclassRes.SkippedByBudget {
+		t.Fatalf("expected SkippedByBudget=true when procedural short slot is full, got %+v", reclassRes)
+	}
+	gotSem, _ := st.GetMemoryByID(ctx, "u-bud", semMem.Memory.ID)
+	if gotSem.Status != protocol.MemoryStatusActive || gotSem.ValidUntil != nil || gotSem.MemoryKind != store.MemoryKindSemantic {
+		t.Fatalf("original semantic memory must stay intact on procedural cap rejection, got %+v", gotSem)
+	}
+}
+
+func TestV28_UpdateMemory_BlocksDeletedSupersededCompletedCanceled(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	svc := NewService(st, realtime.NewMemoryBus(), nil)
+
+	// 1. Deleted memory -> 404 Not Found.
+	mDel, _ := svc.UpsertMemory(ctx, UpsertInput{
+		UserID: "u-patch", Scope: protocol.MemoryScopeGlobal, Content: "待删除记忆",
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser,
+	})
+	if _, err := svc.DeleteMemory(ctx, "u-patch", mDel.Memory.ID); err != nil {
+		t.Fatalf("DeleteMemory: %v", err)
+	}
+
+	// 2. Superseded memory -> 409 Conflict.
+	mSupOld, _ := svc.UpsertMemory(ctx, UpsertInput{
+		UserID: "u-patch", Scope: protocol.MemoryScopeGlobal, Content: "旧版本：住在北京",
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser,
+	})
+	if _, err := svc.SupersedeExtractedMemory(ctx, ExtractSupersedeInput{
+		UserID: "u-patch", Scope: protocol.MemoryScopeGlobal, TargetMemoryID: mSupOld.Memory.ID,
+		Content: "新版本：住在上海", Source: protocol.MemorySourceAuto, Actor: protocol.MemoryActorAsyncWorker,
+	}); err != nil {
+		t.Fatalf("SupersedeExtractedMemory: %v", err)
+	}
+
+	// 3. Completed & Canceled temporary memories -> 409 Conflict.
+	mComp, _ := svc.UpsertMemory(ctx, UpsertInput{
+		UserID: "u-patch", Scope: protocol.MemoryScopeGlobal, Content: "明早交周报",
+		MemoryKind: store.MemoryKindEpisodic, Source: protocol.MemorySourceAuto, Actor: protocol.MemoryActorAsyncWorker,
+	})
+	if _, err := svc.CompleteOrCancelMemory(ctx, CompleteOrCancelInput{
+		UserID: "u-patch", TargetMemoryID: mComp.Memory.ID, Action: store.MemoryActionComplete,
+	}); err != nil {
+		t.Fatalf("CompleteOrCancelMemory(complete): %v", err)
+	}
+	mCanc, _ := svc.UpsertMemory(ctx, UpsertInput{
+		UserID: "u-patch", Scope: protocol.MemoryScopeGlobal, Content: "周六去露营",
+		MemoryKind: store.MemoryKindEpisodic, Source: protocol.MemorySourceAuto, Actor: protocol.MemoryActorAsyncWorker,
+	})
+	if _, err := svc.CompleteOrCancelMemory(ctx, CompleteOrCancelInput{
+		UserID: "u-patch", TargetMemoryID: mCanc.Memory.ID, Action: store.MemoryActionCancel,
+	}); err != nil {
+		t.Fatalf("CompleteOrCancelMemory(cancel): %v", err)
+	}
+
+	evtsBefore, _, _ := st.ListSyncEvents(ctx, "u-patch", 0, 500)
+	edited := "试图篡改非现行版本"
+	assertStatus := func(label string, memID string, wantStatus int) {
+		t.Helper()
+		cur, _ := st.GetMemoryByID(ctx, "u-patch", memID)
+		_, err := svc.UpdateMemory(ctx, "u-patch", memID, protocol.UpdateMemoryRequest{
+			Content: &edited,
+			Version: cur.Version,
+		})
+		var appErr *httpx.AppError
+		if !errors.As(err, &appErr) || appErr.HTTPStatus != wantStatus {
+			t.Fatalf("%s: expected HTTP %d, got err=%v", label, wantStatus, err)
+		}
+	}
+	assertStatus("deleted", mDel.Memory.ID, http.StatusNotFound)
+	assertStatus("superseded", mSupOld.Memory.ID, http.StatusConflict)
+	assertStatus("completed", mComp.Memory.ID, http.StatusConflict)
+	assertStatus("canceled", mCanc.Memory.ID, http.StatusConflict)
+
+	evtsAfter, _, _ := st.ListSyncEvents(ctx, "u-patch", 0, 500)
+	if len(evtsAfter) != len(evtsBefore) {
+		t.Fatalf("rejected PATCH must not emit SyncOpUpsert events: before=%d after=%d", len(evtsBefore), len(evtsAfter))
+	}
+}
+
+func TestV28_RevertCreateRevision_ConflictCheckAndSoftDelete(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	svc := NewService(st, realtime.NewMemoryBus(), nil)
+
+	// 1. Clean create -> RevertRevision soft-deletes via SoftDeleteMemoryVersion (valid_until != nil, is_pinned = false).
+	c1, err := svc.UpsertMemory(ctx, UpsertInput{
+		UserID: "u-rev", Scope: protocol.MemoryScopeGlobal, Content: "干净新增记忆",
+		Source: protocol.MemorySourceManual, Actor: protocol.MemoryActorUser, IsPinned: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory c1: %v", err)
+	}
+	if _, err := svc.RevertRevision(ctx, "u-rev", c1.Revision.ID); err != nil {
+		t.Fatalf("RevertRevision clean create: %v", err)
+	}
+	gotC1, _ := st.GetMemoryByID(ctx, "u-rev", c1.Memory.ID)
+	if gotC1.Status != protocol.MemoryStatusDeleted || gotC1.ValidUntil == nil || gotC1.IsPinned {
+		t.Fatalf("expected SoftDeleteMemoryVersion fields (deleted, valid_until!=nil, is_pinned=false), got %+v", gotC1)
+	}
+
+	// 2. Create then manually edit -> RevertRevision on original create revision MUST fail with 409 Conflict!
+	c2, err := svc.UpsertMemory(ctx, UpsertInput{
+		UserID: "u-rev", Scope: protocol.MemoryScopeGlobal, Content: "初始内容",
+		Source: protocol.MemorySourceAuto, Actor: protocol.MemoryActorAsyncWorker,
+	})
+	if err != nil {
+		t.Fatalf("UpsertMemory c2: %v", err)
+	}
+	newContent := "用户手动修改后的内容"
+	if _, err := svc.UpdateMemory(ctx, "u-rev", c2.Memory.ID, protocol.UpdateMemoryRequest{
+		Content: &newContent,
+		Version: c2.Memory.Version,
+	}); err != nil {
+		t.Fatalf("UpdateMemory c2: %v", err)
+	}
+	_, err = svc.RevertRevision(ctx, "u-rev", c2.Revision.ID)
+	var appErr *httpx.AppError
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when reverting create revision after manual edit, got %v", err)
+	}
+	gotC2, _ := st.GetMemoryByID(ctx, "u-rev", c2.Memory.ID)
+	if gotC2.Status != protocol.MemoryStatusActive || gotC2.Content != newContent {
+		t.Fatalf("edited memory must remain active and untouched after conflict, got %+v", gotC2)
+	}
+}

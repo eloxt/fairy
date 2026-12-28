@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"os"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/eloxt/fairy/server/internal/searchtok"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -716,5 +718,195 @@ func TestV28Store_ProceduralSnapshotAndIdempotentBackfill(t *testing.T) {
 	msgN2, err := st.BackfillMessageSearchTokensBatch(ctx, 10, nil)
 	if err != nil || msgN2 != 0 {
 		t.Fatalf("BackfillMessageSearchTokensBatch converge = (%d, %v), want (0, nil)", msgN2, err)
+	}
+}
+
+func TestV28_MemoryRevisionToDTO_StripsInternalFieldsAndEmbedding(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	supBy := "mem-new-1"
+	mem := Memory{
+		ID:             "mem-1",
+		UserID:         "u-1",
+		Tier:           protocol.MemoryTierHot,
+		Status:         protocol.MemoryStatusActive,
+		Content:        "喜欢乌龙茶",
+		Source:         protocol.MemorySourceManual,
+		Version:        2,
+		Embedding:      []float32{0.1, 0.2, 0.3},
+		MemoryKind:     MemoryKindSemantic,
+		AccessCount:    7,
+		LastAccessedAt: &now,
+		ValidFrom:      now,
+		ValidUntil:     &now,
+		SupersededBy:   &supBy,
+		FactGroupID:    "fg-1",
+		SearchTokens:   "乌龙 乌龙茶",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	singleRaw, _ := json.Marshal(mem)
+	sliceRaw, _ := json.Marshal([]map[string]any{
+		{
+			"id":               "mem-2",
+			"content":          "snake_case snapshot",
+			"memory_kind":      "procedural",
+			"fact_group_id":    "fg-2",
+			"superseded_by":    "mem-3",
+			"valid_from":       now.Format(time.RFC3339),
+			"valid_until":      now.Format(time.RFC3339),
+			"search_tokens":    "tok",
+			"access_count":     5,
+			"last_accessed_at": now.Format(time.RFC3339),
+			"embedding":        []float32{0.5, 0.5},
+		},
+	})
+
+	rev := MemoryRevision{
+		ID:             "rev-1",
+		UserID:         "u-1",
+		Action:         protocol.MemoryActionUpdate,
+		BeforeSnapshot: singleRaw,
+		AfterSnapshot:  sliceRaw,
+		CreatedAt:      now,
+	}
+	dto := rev.ToDTO()
+	wire, err := json.Marshal(dto)
+	if err != nil {
+		t.Fatalf("marshal MemoryRevisionDTO: %v", err)
+	}
+	var decoded any
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatalf("unmarshal DTO wire: %v", err)
+	}
+	forbidden := map[string]bool{
+		"memorykind":     true,
+		"factgroupid":    true,
+		"supersededby":   true,
+		"validfrom":      true,
+		"validuntil":     true,
+		"searchtokens":   true,
+		"accesscount":    true,
+		"lastaccessedat": true,
+		"embedding":      true,
+	}
+	var walk func(v any)
+	walk = func(v any) {
+		switch cur := v.(type) {
+		case map[string]any:
+			for k, val := range cur {
+				norm := strings.ToLower(strings.ReplaceAll(k, "_", ""))
+				if forbidden[norm] {
+					t.Fatalf("MemoryRevision.ToDTO leaked internal key %q in JSON: %s", k, string(wire))
+				}
+				walk(val)
+			}
+		case []any:
+			for _, elem := range cur {
+				walk(elem)
+			}
+		}
+	}
+	walk(decoded)
+
+	// Public fields needed by desktop revision summary MUST remain intact.
+	beforeMap, ok := dto.BeforeSnapshot.(map[string]any)
+	if !ok || beforeMap["Content"] != "喜欢乌龙茶" || beforeMap["ID"] != "mem-1" {
+		t.Fatalf("expected public fields preserved in BeforeSnapshot, got %#v", dto.BeforeSnapshot)
+	}
+	// Raw DB snapshots remain untouched for lossless RevertRevision.
+	var roundTrip Memory
+	if err := json.Unmarshal(rev.BeforeSnapshot, &roundTrip); err != nil || roundTrip.MemoryKind != MemoryKindSemantic || len(roundTrip.Embedding) != 3 {
+		t.Fatalf("DB BeforeSnapshot must remain lossless, got %+v err=%v", roundTrip, err)
+	}
+}
+
+func TestV28_PostgresMinCoverageGuardSymmetry(t *testing.T) {
+	longQuery := "去年冬天在杭州西湖边喝龙井茶的茶馆名字"
+	qTokens := searchtok.TokenizeQuery(longQuery)
+	if len(qTokens) < 4 {
+		t.Fatalf("expected >=4 query tokens for long query, got %v", qTokens)
+	}
+	if scanLim := pgLexicalScanLimit(15, qTokens); scanLim < 200 {
+		t.Fatalf("expected expanded PG lexical scan limit >=200 for long query, got %d", scanLim)
+	}
+	if scanLim := pgLexicalScanLimit(15, searchtok.TokenizeQuery("杭州")); scanLim != 15 {
+		t.Fatalf("expected short query scan limit unchanged (15), got %d", scanLim)
+	}
+
+	// Single-token noise ("去年" only) MUST be rejected on >=4 token query.
+	if pgRowMeetsMinCoverage(longQuery, qTokens, "去年买了一件外套", searchtok.MemoryDocMaxRunes) {
+		t.Fatal("expected single low-specificity token match to be rejected by MinCoverageGuard")
+	}
+	// Multi-token match ("杭州" + "龙井茶") MUST pass.
+	if !pgRowMeetsMinCoverage(longQuery, qTokens, "在杭州喝了很棒的龙井茶", searchtok.MemoryDocMaxRunes) {
+		t.Fatal("expected multi-token match to satisfy MinCoverageGuard")
+	}
+	// High-specificity ASCII identifier (>=6 chars) satisfies guard even with 1 hit.
+	codeQ := "排查一下这个服务里的 PostgreSQL 连接池超限问题"
+	if !pgRowMeetsMinCoverage(codeQ, searchtok.TokenizeQuery(codeQ), "升级 postgresql 配置", searchtok.DefaultDocMaxRunes) {
+		t.Fatal("expected high-specificity ASCII token to satisfy MinCoverageGuard")
+	}
+}
+
+func TestV28_SearchTokensSymmetryAndTopicKeyEntitiesBackfill(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. SQL helper returns non-nil empty string for punctuation-only non-empty text (writes non-NULL empty tsvector),
+	//    and nil for truly empty text (writes NULL).
+	if p := memorySearchTokensSQL("!!!"); p == nil || *p != "" {
+		t.Fatalf("expected non-nil empty token string for punctuation-only memory, got %v", p)
+	}
+	if p := memorySearchTokensSQL(""); p != nil {
+		t.Fatalf("expected nil for empty memory content, got %q", *p)
+	}
+	if p := topicSegmentSearchTokensSQL("", []string{"Kubernetes", "杭州"}); p == nil || !strings.Contains(*p, "杭州") {
+		t.Fatalf("expected topic segment with empty summary + key_entities to tokenize, got %v", p)
+	}
+	if p := topicSegmentSearchTokensSQL("", nil); p != nil {
+		t.Fatalf("expected nil for empty summary and empty key_entities, got %q", *p)
+	}
+
+	// 2. MemoryStore write-path symmetry: punctuation-only content writes sentinel " " so backfill returns 0 immediately.
+	st := NewMemoryStore()
+	u1, bot1 := "u-sym", "bot-sym"
+	_, _ = st.CreateMemory(ctx, Memory{UserID: u1, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive, Content: "!!!???"})
+	_, _ = st.CreateMessage(ctx, Message{UserID: u1, BotID: bot1, Role: protocol.MessageRoleUser, Content: "。。。", Status: protocol.MessageStatusCompleted})
+	if n, err := st.BackfillMemorySearchTokensBatch(ctx, 10, nil); err != nil || n != 0 {
+		t.Fatalf("expected freshly written punctuation-only memory NOT to be rescanned by backfill, got (%d, %v)", n, err)
+	}
+	if n, err := st.BackfillMessageSearchTokensBatch(ctx, 10, nil); err != nil || n != 0 {
+		t.Fatalf("expected freshly written punctuation-only message NOT to be rescanned by backfill, got (%d, %v)", n, err)
+	}
+
+	// 3. TopicSegment with empty summary + non-empty key_entities is covered by backfill AND hybrid search.
+	seg, err := st.CreateTopicSegment(ctx, TopicSegment{
+		UserID:      u1,
+		BotID:       bot1,
+		StartSeq:    1,
+		EndSeq:      4,
+		Summary:     "",
+		KeyEntities: []string{"Kubernetes", "杭州机房"},
+		Status:      TopicSegmentClosed,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+	st.mu.Lock()
+	curSeg := st.state.topicSegments[seg.ID]
+	curSeg.SearchTokens = ""
+	st.state.topicSegments[seg.ID] = curSeg
+	st.mu.Unlock()
+
+	segN, err := st.BackfillTopicSegmentSearchTokensBatch(ctx, 10, nil)
+	if err != nil || segN != 1 {
+		t.Fatalf("expected BackfillTopicSegmentSearchTokensBatch to backfill empty-summary+key_entities row, got (%d, %v)", segN, err)
+	}
+	segN2, err := st.BackfillTopicSegmentSearchTokensBatch(ctx, 10, nil)
+	if err != nil || segN2 != 0 {
+		t.Fatalf("expected second backfill pass to converge to 0, got (%d, %v)", segN2, err)
+	}
+	hits, err := st.SearchTopicSegmentsHybrid(ctx, u1, bot1, "杭州机房", nil, 5)
+	if err != nil || len(hits) != 1 || hits[0].Segment.ID != seg.ID {
+		t.Fatalf("expected topic segment with key_entities only to be searchable, got %+v err=%v", hits, err)
 	}
 }

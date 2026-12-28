@@ -240,6 +240,8 @@ func (s *Service) SupersedeExtractedMemory(ctx context.Context, in ExtractSupers
 		}
 	}
 
+	cfg := s.BudgetConfig(ctx)
+	procCfg := s.ProceduralBudget(ctx)
 	now := s.now()
 	actor := in.Actor
 	if actor == "" {
@@ -290,6 +292,27 @@ func (s *Service) SupersedeExtractedMemory(ctx context.Context, in ExtractSupers
 			}
 		}
 
+		tokEst := store.EstimateTokens(content)
+		targetTier := cur.Tier
+		if targetTier == "" {
+			targetTier = protocol.MemoryTierHot
+		}
+		if targetTier == protocol.MemoryTierHot {
+			if kind == store.MemoryKindProcedural {
+				t, bErr := s.enforceProceduralBudgetInTx(txCtx, tx, userID, cur.BotID, tokEst, source, procCfg, now, cur.ID)
+				if bErr != nil {
+					return bErr
+				}
+				targetTier = t
+			} else {
+				t, bErr := s.enforceHotBudgetInTx(txCtx, tx, userID, cur.BotID, tokEst, source, cfg, now, cur.ID)
+				if bErr != nil {
+					return bErr
+				}
+				targetTier = t
+			}
+		}
+
 		supRes, supErr := tx.SupersedeMemoryTx(txCtx, store.SupersedeMemoryInput{
 			UserID:          userID,
 			TargetMemoryID:  targetID,
@@ -298,7 +321,7 @@ func (s *Service) SupersedeExtractedMemory(ctx context.Context, in ExtractSupers
 			NewMemory: store.Memory{
 				UserID:          userID,
 				BotID:           cur.BotID,
-				Tier:            cur.Tier,
+				Tier:            targetTier,
 				Status:          protocol.MemoryStatusActive,
 				Content:         content,
 				Source:          source,
@@ -308,7 +331,7 @@ func (s *Service) SupersedeExtractedMemory(ctx context.Context, in ExtractSupers
 				ExpiresAt:       in.ExpiresAt,
 				Version:         1,
 				ContentHash:     computeContentHash(content),
-				TokenEstimate:   store.EstimateTokens(content),
+				TokenEstimate:   tokEst,
 				Embedding:       vec,
 				MemoryKind:      kind,
 				SearchTokens:    searchtok.TokenizeDocument(content, searchtok.MemoryDocMaxRunes),
@@ -389,6 +412,17 @@ func (s *Service) SupersedeExtractedMemory(ctx context.Context, in ExtractSupers
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, errAutoExtractPaused) {
+			result.BlockedByGate = true
+			result.SkippedByBudget = true
+			return result, nil
+		}
+		var apiErr *httpx.AppError
+		if errors.As(err, &apiErr) && apiErr.Code == protocol.ErrMemoryBudgetExceeded {
+			result.BlockedByGate = true
+			result.SkippedByBudget = true
+			return result, nil
+		}
 		return UpsertOutput{}, err
 	}
 

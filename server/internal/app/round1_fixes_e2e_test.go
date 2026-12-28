@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1089,8 +1090,9 @@ func TestRound1_PM1_RejectedUserRestoreProvisionsDefaultBot(t *testing.T) {
 }
 
 func TestRound1_PM3_SoftBufferSkipsWorkerLLMCall(t *testing.T) {
+	msgID := uuid.NewString()
 	fp := llm.NewFakeProvider(llm.FakeStreamStep{
-		Chunks: []string{`{"items":[]}`},
+		Chunks: []string{fmt.Sprintf(`[{"scope":"bot","action":"create","memory_kind":"semantic","content":"User likes hiking on weekends","source_message_id":%q,"source_quote":"I also like hiking on weekends."}]`, msgID)},
 	})
 	env, token, bot, _ := newPhase2TestEnv(t, fp, nil)
 	ctx := context.Background()
@@ -1119,7 +1121,7 @@ func TestRound1_PM3_SoftBufferSkipsWorkerLLMCall(t *testing.T) {
 		Content: "Bot slot full",
 	})
 	_, _ = env.store.CreateMessage(ctx, store.Message{
-		ID:      uuid.NewString(),
+		ID:      msgID,
 		BotID:   bot.ID,
 		UserID:  owner.ID,
 		Role:    protocol.MessageRoleUser,
@@ -1138,8 +1140,16 @@ func TestRound1_PM3_SoftBufferSkipsWorkerLLMCall(t *testing.T) {
 	if _, err := env.app.Worker.ProcessOne(ctx, now.Add(time.Second)); err != nil {
 		t.Fatalf("ProcessOne: %v", err)
 	}
-	if len(fp.CapturedRequests()) != 0 {
-		t.Fatalf("expected worker to skip LLM call completely when both scopes are AutoExtractPaused, got %d calls", len(fp.CapturedRequests()))
+	// V2.8 P2-4: regular hot-budget pause no longer short-circuits the entire extraction call
+	// (so decoupled procedural rules and temporary complete/cancel still run), while the
+	// transactional hot-budget guard strictly blocks adding the regular semantic memory.
+	bID := bot.ID
+	botMems, err := env.app.MemorySvc.ListMemories(ctx, owner.ID, protocol.MemoryScopeBot, &bID, nil)
+	if err != nil {
+		t.Fatalf("ListMemories bot: %v", err)
+	}
+	if len(botMems.Memories) != 1 || botMems.Memories[0].Content != "Bot slot full" {
+		t.Fatalf("expected transactional hot-budget guard to block extra regular memory when paused, got %+v", botMems.Memories)
 	}
 }
 

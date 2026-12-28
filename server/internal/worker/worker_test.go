@@ -257,7 +257,9 @@ func TestWorker_MemoryExtractAlwaysEnabled_LegacyFalseAndSoftBufferPause(t *test
 		t.Fatalf("expected 1 auto-extracted bot memory even when legacy AutoMemoryEnabled=false, got %+v err=%v", bList.Memories, err)
 	}
 
-	// Now fill BOTH global and bot hot budgets to 100% -> soft-buffer pause redline MUST skip LLM completely!
+	// Now fill BOTH global and bot hot budgets to 100% -> V2.8 P2-4 allows extraction to run
+	// (so decoupled procedural rules and temporary complete/cancel are never starved), while
+	// transactional hot-budget guards block adding any new regular hot memory.
 	budgetJSON, _ := json.Marshal(protocol.MemoryBudgetConfig{
 		HotMaxTokens:    1000,
 		HotMaxCount:     1,
@@ -294,9 +296,9 @@ func TestWorker_MemoryExtractAlwaysEnabled_LegacyFalseAndSoftBufferPause(t *test
 		t.Fatalf("ProcessOne soft buffer pause: processed=%v err=%v", processed, err)
 	}
 
-	entries, _ := st.ListUsageEntries(ctx, store.UsageQueryFilter{CallTypes: []protocol.UsageCallType{protocol.CallTypeMemoryExtract}})
-	if len(entries) != 1 {
-		t.Fatalf("expected soft-buffer pause to skip second LLM extraction call, got %d ledger entries", len(entries))
+	bListAfter, err := memSvc.ListMemories(ctx, "user-1", protocol.MemoryScopeBot, &bID, nil)
+	if err != nil || len(bListAfter.Memories) != 1 {
+		t.Fatalf("expected transactional hot-budget guard to block extra regular memory when paused, got %+v err=%v", bListAfter.Memories, err)
 	}
 }
 

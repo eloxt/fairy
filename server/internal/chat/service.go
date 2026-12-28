@@ -2063,10 +2063,11 @@ func (s *Service) scheduleMemoryExtract(ctx context.Context, userID, botID strin
 		"bot_id":  botID,
 	})
 	_, _ = s.store.EnqueueJob(ctx, store.BGJob{
-		Kind:      store.JobKindMemoryExtract,
-		DedupeKey: fmt.Sprintf("memory_extract:%s:%s", userID, botID),
-		Payload:   payload,
-		RunAfter:  runAfter,
+		Kind:        store.JobKindMemoryExtract,
+		DedupeKey:   fmt.Sprintf("memory_extract:%s:%s", userID, botID),
+		Payload:     payload,
+		RunAfter:    runAfter,
+		MaxAttempts: 5,
 	})
 }
 

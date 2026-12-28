@@ -19,6 +19,29 @@ func memorySearchTokens(content string) string {
 	return searchtok.TokenizeDocument(content, searchtok.MemoryDocMaxRunes)
 }
 
+func memoryHasSearchSource(content string) bool {
+	return content != ""
+}
+
+func memorySearchTokensSQL(content string) *string {
+	if !memoryHasSearchSource(content) {
+		return nil
+	}
+	toks := memorySearchTokens(content)
+	return &toks
+}
+
+func memorySearchTokensForMemoryStore(content string) string {
+	if !memoryHasSearchSource(content) {
+		return ""
+	}
+	toks := memorySearchTokens(content)
+	if toks == "" {
+		return " "
+	}
+	return toks
+}
+
 func topicSegmentSearchTokens(summary string, keyEntities []string) string {
 	raw := strings.TrimSpace(summary)
 	if len(keyEntities) > 0 {
@@ -30,6 +53,29 @@ func topicSegmentSearchTokens(summary string, keyEntities []string) string {
 	return searchtok.TokenizeDocument(raw, searchtok.DefaultDocMaxRunes)
 }
 
+func topicSegmentHasSearchSource(summary string, keyEntities []string) bool {
+	return summary != "" || len(keyEntities) > 0
+}
+
+func topicSegmentSearchTokensSQL(summary string, keyEntities []string) *string {
+	if !topicSegmentHasSearchSource(summary, keyEntities) {
+		return nil
+	}
+	toks := topicSegmentSearchTokens(summary, keyEntities)
+	return &toks
+}
+
+func topicSegmentSearchTokensForMemoryStore(summary string, keyEntities []string) string {
+	if !topicSegmentHasSearchSource(summary, keyEntities) {
+		return ""
+	}
+	toks := topicSegmentSearchTokens(summary, keyEntities)
+	if toks == "" {
+		return " "
+	}
+	return toks
+}
+
 func messageSearchTokens(content string, status protocol.MessageStatus) string {
 	if status == protocol.MessageStatusSuperseded || status == protocol.MessageStatusFailed {
 		return ""
@@ -38,6 +84,75 @@ func messageSearchTokens(content string, status protocol.MessageStatus) string {
 		return ""
 	}
 	return searchtok.TokenizeDocument(content, searchtok.DefaultDocMaxRunes)
+}
+
+func messageHasSearchSource(content string, status protocol.MessageStatus) bool {
+	if status == protocol.MessageStatusSuperseded || status == protocol.MessageStatusFailed {
+		return false
+	}
+	return content != ""
+}
+
+func messageSearchTokensSQL(content string, status protocol.MessageStatus) *string {
+	if !messageHasSearchSource(content, status) {
+		return nil
+	}
+	toks := messageSearchTokens(content, status)
+	return &toks
+}
+
+func messageSearchTokensForMemoryStore(content string, status protocol.MessageStatus) string {
+	if !messageHasSearchSource(content, status) {
+		return ""
+	}
+	toks := messageSearchTokens(content, status)
+	if toks == "" {
+		return " "
+	}
+	return toks
+}
+
+// pgLexicalScanLimit expands the SQL scan limit when queryTokens triggers MinCoverageGuard (>= 4 tokens)
+// so rows filtered out for insufficient token coverage do not starve genuine multi-token matches.
+func pgLexicalScanLimit(targetLimit int, queryTokens []string) int {
+	if targetLimit <= 0 {
+		targetLimit = 20
+	}
+	if searchtok.MinCoverageHits(len(queryTokens)) <= 1 {
+		return targetLimit
+	}
+	expanded := targetLimit * 4
+	if expanded < 200 {
+		expanded = 200
+	}
+	if expanded > 500 {
+		expanded = 500
+	}
+	return expanded
+}
+
+// pgRowMeetsMinCoverage enforces MinCoverageGuard symmetrically with MemoryStore for PostgreSQL
+// OR to_tsquery recall on long queries (>= 4 query tokens), while preserving exact substring matches.
+func pgRowMeetsMinCoverage(rawQuery string, queryTokens []string, docText string, docMaxRunes int) bool {
+	if searchtok.MinCoverageHits(len(queryTokens)) <= 1 {
+		return true
+	}
+	rawTrim := strings.TrimSpace(rawQuery)
+	if rawTrim != "" && strings.Contains(strings.ToLower(docText), strings.ToLower(rawTrim)) {
+		return true
+	}
+	docTokens := searchtok.TokenizeDocument(docText, docMaxRunes)
+	if docTokens == "" {
+		return false
+	}
+	freq := searchtok.BuildTokenFreq(docTokens)
+	matched := make([]string, 0, len(queryTokens))
+	for _, tok := range queryTokens {
+		if freq[tok] > 0 {
+			matched = append(matched, tok)
+		}
+	}
+	return searchtok.MeetsMinCoverage(queryTokens, matched)
 }
 
 func normalizeSearchTiers(tiers []protocol.MemoryTier) []string {
@@ -165,7 +280,9 @@ func (s *PostgresStore) SearchMemoriesHybridV28(ctx context.Context, opts Memory
 
 	// Branch 2: Zero-extension pure-Go tokenized search_tsv GIN + unbackfilled fallback.
 	if rawQ := strings.TrimSpace(opts.Query); rawQ != "" {
+		qTokens := searchtok.TokenizeQuery(rawQ)
 		tsq := searchtok.BuildPostgresORQuery(rawQ)
+		scanLimit := pgLexicalScanLimit(candLimit, qTokens)
 		lexClauses := append([]string(nil), baseClauses...)
 		lexArgs := append([]any(nil), baseArgs...)
 		rawParam := nextIdx
@@ -179,7 +296,7 @@ func (s *PostgresStore) SearchMemoriesHybridV28(ctx context.Context, opts Memory
 				OR content %% $%d
 			))
 		)`, tsqParam, tsqParam, tsqParam, rawParam, rawParam, rawParam))
-		lexArgs = append(lexArgs, rawQ, tsq, candLimit)
+		lexArgs = append(lexArgs, rawQ, tsq, scanLimit)
 
 		q := `SELECT ` + memorySelectCols + ` FROM memories WHERE ` + strings.Join(lexClauses, " AND ") +
 			fmt.Sprintf(` ORDER BY CASE
@@ -197,11 +314,17 @@ func (s *PostgresStore) SearchMemoriesHybridV28(ctx context.Context, opts Memory
 				rows.Close()
 				return nil, scanErr
 			}
+			if !pgRowMeetsMinCoverage(rawQ, qTokens, mem.Content, searchtok.MemoryDocMaxRunes) {
+				continue
+			}
 			rank++
 			cur := rrf[mem.ID]
 			cur.Memory = mem
 			cur.Score += 1.0 / (rrfConstant + float64(rank))
 			rrf[mem.ID] = cur
+			if rank >= candLimit {
+				break
+			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -569,7 +692,7 @@ func (s *PostgresStore) BackfillTopicSegmentSearchTokensBatch(ctx context.Contex
 	rows, err := s.db.Query(ctx, `
 		SELECT id::text, summary, key_entities
 		FROM topic_segments
-		WHERE search_tsv IS NULL AND summary <> ''
+		WHERE search_tsv IS NULL AND (summary <> '' OR COALESCE(cardinality(key_entities), 0) > 0)
 		ORDER BY created_at DESC, id
 		LIMIT $1`, limit)
 	if err != nil {

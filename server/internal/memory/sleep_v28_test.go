@@ -1,8 +1,12 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -242,5 +246,43 @@ func TestSleepConsolidator_V28ProceduralBucketIsolationAndSupersededSkip(t *test
 	}
 	if gotSup.Status != protocol.MemoryStatusSuperseded || gotSup.Tier != protocol.MemoryTierHot {
 		t.Fatalf("superseded memory must be skipped untouched, got %+v", gotSup)
+	}
+}
+
+func TestSleepConsolidator_V28ProviderErrorNeverLeaksGeminiSecretToLogs(t *testing.T) {
+	ctx := context.Background()
+	const secretKey = "AIzaSySECRET_LEAK_TEST_999"
+	geminiURL := "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=" + secretKey
+
+	fp := llm.NewFakeProvider(llm.FakeStreamStep{
+		Err: &url.Error{
+			Op:  "Post",
+			URL: geminiURL,
+			Err: errors.New("dial tcp 127.0.0.1:443: connection refused"),
+		},
+	})
+	st, _, sc, _, u, _ := setupSleepTestEnv(t, fp)
+	var logBuf bytes.Buffer
+	sc.logger = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	now := time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)
+
+	_, _ = st.CreateMemory(ctx, store.Memory{
+		ID: "m-sec-1", UserID: u.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+		Content: "用户平时喜欢用 Go 写服务端", Embedding: []float32{1, 0, 0, 0, 0, 0, 0, 0}, TokenEstimate: 10, Version: 1,
+	})
+	_, _ = st.CreateMemory(ctx, store.Memory{
+		ID: "m-sec-2", UserID: u.ID, Tier: protocol.MemoryTierHot, Status: protocol.MemoryStatusActive,
+		Content: "用户主力后端语言是 Golang", Embedding: []float32{0.85, 0.526, 0, 0, 0, 0, 0, 0}, TokenEstimate: 10, Version: 1,
+	})
+
+	if _, err := sc.RunForUser(ctx, u.ID, store.MemorySleepTriggerManual, now); err != nil {
+		t.Fatalf("RunForUser: %v", err)
+	}
+	logs := logBuf.String()
+	if strings.Contains(logs, secretKey) || strings.Contains(logs, "key=") {
+		t.Fatalf("sleep L3 logs leaked Gemini API key: %s", logs)
+	}
+	if !strings.Contains(logs, "error_kind=provider_error") {
+		t.Fatalf("expected sanitized error_kind=provider_error in sleep logs, got: %s", logs)
 	}
 }

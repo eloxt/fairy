@@ -155,6 +155,29 @@ type NormalizedProceduralRule struct {
 	Tokens    int
 }
 
+// BuildNormalizedProceduralRule formats a single active procedural memory into its canonical
+// `[p:<key>] (<scope>) <single_line_content>` representation.
+func BuildNormalizedProceduralRule(scope string, m store.Memory) (NormalizedProceduralRule, bool) {
+	singleLine := strings.TrimSpace(strings.Join(strings.Fields(m.Content), " "))
+	if singleLine == "" {
+		return NormalizedProceduralRule{}, false
+	}
+	toks := m.TokenEstimate
+	if toks <= 0 {
+		toks = store.EstimateTokens(singleLine)
+	}
+	key := ProceduralRuleKey(m)
+	return NormalizedProceduralRule{
+		Key:       key,
+		Scope:     scope,
+		ID:        m.ID,
+		Content:   singleLine,
+		Line:      fmt.Sprintf("[p:%s] (%s) %s", key, scope, singleLine),
+		CreatedAt: m.CreatedAt,
+		Tokens:    toks,
+	}, true
+}
+
 // NormalizeProceduralRules deterministically orders and caps global + bot procedural memories:
 //   - Each scope (global, bot) is independently capped at maxCountPerScope items and maxTokensPerScope tokens.
 //   - Strictly ordered (scope_rank ASC [global=0, bot=1], created_at ASC, id ASC).
@@ -181,33 +204,19 @@ func NormalizeProceduralRules(globalProc, botProc []store.Memory, maxCountPerSco
 			if len(out) >= maxCountPerScope {
 				break
 			}
-			singleLine := strings.TrimSpace(strings.Join(strings.Fields(m.Content), " "))
-			if singleLine == "" {
+			rule, ok := BuildNormalizedProceduralRule(scope, m)
+			if !ok {
 				continue
 			}
-			toks := m.TokenEstimate
-			if toks <= 0 {
-				toks = store.EstimateTokens(singleLine)
-			}
-			if len(out) > 0 && usedTokens+toks > maxTokensPerScope {
+			if len(out) > 0 && usedTokens+rule.Tokens > maxTokensPerScope {
 				continue
 			}
-			if len(out) == 0 && toks > maxTokensPerScope {
+			if len(out) == 0 && rule.Tokens > maxTokensPerScope {
 				// Still skip if a single pathological rule exceeds the entire scope cap.
 				continue
 			}
-			key := ProceduralRuleKey(m)
-			line := fmt.Sprintf("[p:%s] (%s) %s", key, scope, singleLine)
-			out = append(out, NormalizedProceduralRule{
-				Key:       key,
-				Scope:     scope,
-				ID:        m.ID,
-				Content:   singleLine,
-				Line:      line,
-				CreatedAt: m.CreatedAt,
-				Tokens:    toks,
-			})
-			usedTokens += toks
+			out = append(out, rule)
+			usedTokens += rule.Tokens
 		}
 		return out
 	}

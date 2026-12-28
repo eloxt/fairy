@@ -1218,7 +1218,13 @@ func (c *SleepConsolidator) runLayer3ClusterSynthesis(
 		DisableThinking: true,
 	})
 	if err != nil {
-		c.logger.Warn("memory sleep L3 stream failed; preserving cluster intact", "user_id", run.UserID, "error", err)
+		errKind, errCat, errSummary := ClassifyExtractError(err)
+		c.logger.Warn("memory sleep L3 stream failed; preserving cluster intact",
+			"user_id", run.UserID,
+			"error_kind", string(errKind),
+			"error_category", errCat,
+			"reason", errSummary,
+		)
 		return false, 0
 	}
 
@@ -1228,7 +1234,13 @@ func (c *SleepConsolidator) runLayer3ClusterSynthesis(
 	)
 	for chunk := range ch {
 		if chunk.Err != nil {
-			c.logger.Warn("memory sleep L3 chunk failed; preserving cluster intact", "user_id", run.UserID, "error", chunk.Err)
+			errKind, errCat, errSummary := ClassifyExtractError(chunk.Err)
+			c.logger.Warn("memory sleep L3 chunk failed; preserving cluster intact",
+				"user_id", run.UserID,
+				"error_kind", string(errKind),
+				"error_category", errCat,
+				"reason", errSummary,
+			)
 			return false, 0
 		}
 		rawText.WriteString(chunk.Delta)
@@ -1270,7 +1282,10 @@ func (c *SleepConsolidator) runLayer3ClusterSynthesis(
 	parsed, err := parseSleepLLMResponse(rawText.String())
 	if err != nil || len(parsed.Actions) == 0 {
 		// Safe fallback: malformed/injected output loses zero original memories.
-		c.logger.Warn("memory sleep L3 JSON parse failed; preserving cluster intact", "user_id", run.UserID, "error", err)
+		c.logger.Warn("memory sleep L3 JSON parse failed; preserving cluster intact",
+			"user_id", run.UserID,
+			"error_kind", string(ExtractErrorKindParse),
+		)
 		return false, 0
 	}
 
@@ -1318,9 +1333,12 @@ func (c *SleepConsolidator) runLayer3ClusterSynthesis(
 				vecs, eErr := c.router.EmbedAndBill(ctx, run.UserID, bucket.botID, nil, []string{content})
 				if eErr != nil || len(vecs) != 1 || len(vecs[0]) == 0 {
 					if hasAnyEmbedding(sources) {
+						errKind, errCat, errSummary := ClassifyExtractError(eErr)
 						c.logger.Warn("memory sleep L3 embedding failed; preserving sources intact",
 							"user_id", run.UserID,
-							"error", eErr,
+							"error_kind", string(errKind),
+							"error_category", errCat,
+							"reason", errSummary,
 						)
 						continue
 					}
@@ -1377,9 +1395,12 @@ func (c *SleepConsolidator) runLayer3ClusterSynthesis(
 				vecs, eErr := c.router.EmbedAndBill(ctx, run.UserID, bucket.botID, nil, []string{content})
 				if eErr != nil || len(vecs) != 1 || len(vecs[0]) == 0 {
 					if hasAnyEmbedding(sources) {
+						errKind, errCat, errSummary := ClassifyExtractError(eErr)
 						c.logger.Warn("memory sleep L3 supersede embedding failed; preserving sources intact",
 							"user_id", run.UserID,
-							"error", eErr,
+							"error_kind", string(errKind),
+							"error_category", errCat,
+							"reason", errSummary,
 						)
 						continue
 					}
