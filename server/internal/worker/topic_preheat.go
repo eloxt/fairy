@@ -259,16 +259,27 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 	if strings.TrimSpace(seg.CompactionSummary) != "" {
 		estTokens += int64(store.EstimateTokens(seg.CompactionSummary))
 	}
-	if seg.LastPromptInputTokens > estTokens {
-		estTokens = seg.LastPromptInputTokens
-	}
 
 	// Pre-condition guardrail 4: watermark idempotency.
 	if latestRegularSeq == 0 || latestRegularSeq <= seg.PreheatedThroughSeq {
 		return nil
 	}
 
+	msgIDs := make([]string, 0, len(regularMsgs))
+	for _, m := range regularMsgs {
+		msgIDs = append(msgIDs, m.ID)
+	}
+	attMap, _ := w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
+	for _, m := range regularMsgs {
+		for _, att := range attMap[m.ID] {
+			if ph := strings.TrimSpace(att.SummaryPlaceholder); ph != "" {
+				estTokens += int64(store.EstimateTokens(ph))
+			}
+		}
+	}
+
 	// Pre-condition guardrail 5: volume threshold (bypassed when compacted_through_seq > 0).
+	// Intentionally excludes seg.LastPromptInputTokens (which includes static SystemPrefix + tools[] baseline).
 	if seg.CompactedThroughSeq == 0 && turns < policy.MinTurns && estTokens < int64(policy.MinTokens) {
 		return nil
 	}
@@ -297,12 +308,6 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 		)
 		return nil
 	}
-
-	msgIDs := make([]string, 0, len(regularMsgs))
-	for _, m := range regularMsgs {
-		msgIDs = append(msgIDs, m.ID)
-	}
-	attMap, _ := w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
 
 	var (
 		latestTodos []protocol.TodoItemDTO

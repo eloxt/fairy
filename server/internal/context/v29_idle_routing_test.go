@@ -433,3 +433,243 @@ func TestV29_Assembler_UnattendedNeverSplitsOrResetsIdleClock(t *testing.T) {
 		t.Fatalf("expected P5 idle switch after preserved 49h idle clock, got switched=%v reason=%q", outUser.TopicSwitched, outUser.ReanchorReason)
 	}
 }
+
+func TestV29_P1_3_ConcurrentManualCloseDuringRoutingDoesNotReviveOldSegment(t *testing.T) {
+	ctx := stdctx.Background()
+	t0 := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	tManualClose := t0.Add(2*time.Hour + 14*time.Minute)
+
+	var (
+		st          *store.MemoryStore
+		bot         store.Bot
+		oldSegID    string
+		l2Related   atomic.Bool
+		closeInHook atomic.Bool
+	)
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(hCtx stdctx.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if strings.Contains(req.SystemPrefix, "topic-continuity classifier") {
+			if closeInHook.Load() {
+				seg, err := st.GetTopicSegmentByID(hCtx, bot.UserID, oldSegID)
+				if err == nil {
+					seg.Status = store.TopicSegmentClosed
+					seg.EndedAt = &tManualClose
+					_, _ = st.UpdateTopicSegment(hCtx, seg)
+				}
+			}
+			if l2Related.Load() {
+				return llm.FakeStreamStep{Chunks: []string{`{"related":true}`}}
+			}
+			return llm.FakeStreamStep{Chunks: []string{`{"related":false}`}}
+		}
+		return llm.FakeStreamStep{Chunks: []string{`{"subqueries":[]}`}}
+	}
+
+	var asm *Assembler
+	var mainModel store.Model
+	st, asm, bot, mainModel, _ = setupV29AssemblerEnv(t, fp, true)
+
+	// Subcase A: Concurrent manual close during L2 SWITCH -> old seg stays closed with EndedAt,
+	// fresh open segment is created, U_N is bound to new segment, ZERO old messages leak!
+	oldSegID = "seg-concurrent-manual-switch"
+	lastAt := t0
+	_, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID:                    oldSegID,
+		UserID:                bot.UserID,
+		BotID:                 bot.ID,
+		StartSeq:              1,
+		EndSeq:                8,
+		LastUserInteractionAt: &lastAt,
+		Status:                store.TopicSegmentOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+	for _, m := range makeRegularHistory(oldSegID, t0.Add(-10*time.Minute), 4) {
+		m.UserID = bot.UserID
+		m.BotID = bot.ID
+		_, _ = st.CreateMessage(ctx, m)
+	}
+
+	closeInHook.Store(true)
+	l2Related.Store(false)
+	switchTime := t0.Add(2*time.Hour + 15*time.Minute)
+	uNew, err := st.CreateMessage(ctx, store.Message{
+		ID:        "u-after-manual-close",
+		UserID:    bot.UserID,
+		BotID:     bot.ID,
+		Seq:       9,
+		Role:      protocol.MessageRoleUser,
+		Content:   "周末去京都旅游有什么推荐？",
+		Status:    protocol.MessageStatusCompleted,
+		CreatedAt: switchTime,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage uNew: %v", err)
+	}
+
+	out, err := asm.Assemble(ctx, AssembleInput{
+		UserID:      bot.UserID,
+		Bot:         bot,
+		Model:       mainModel,
+		UserMessage: uNew,
+		Timezone:    "UTC",
+		Now:         switchTime,
+	})
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	if !out.TopicSwitched || out.SegmentID == "" || out.SegmentID == oldSegID {
+		t.Fatalf("expected new segment switched after concurrent manual close, got switched=%v seg=%q", out.TopicSwitched, out.SegmentID)
+	}
+	if len(out.Messages) != 1 {
+		t.Fatalf("expected 1 message (zero old-segment leakage), got %d", len(out.Messages))
+	}
+	reloadedOld, err := st.GetTopicSegmentByID(ctx, bot.UserID, oldSegID)
+	if err != nil || reloadedOld.Status != store.TopicSegmentClosed || reloadedOld.EndedAt == nil || !reloadedOld.EndedAt.Equal(tManualClose) {
+		t.Fatalf("old segment must remain closed with original EndedAt=%v, got %+v err=%v", tManualClose, reloadedOld, err)
+	}
+	reloadedMsg, err := st.GetMessageByID(ctx, bot.UserID, bot.ID, uNew.ID)
+	if err != nil || reloadedMsg.TopicSegmentID == nil || *reloadedMsg.TopicSegmentID != out.SegmentID {
+		t.Fatalf("expected uNew bound to new segment %q, got %+v err=%v", out.SegmentID, reloadedMsg, err)
+	}
+}
+
+func TestV29_P2_1_PrevTopicSummaryRespectsPolicyCarryoverMaxTokens(t *testing.T) {
+	ctx := stdctx.Background()
+	t0 := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+
+	extractPrevBody := func(t *testing.T, msgText string) string {
+		t.Helper()
+		const openTag = "<prev_topic_summary>\n"
+		const closeTag = "\n</prev_topic_summary>"
+		start := strings.Index(msgText, openTag)
+		if start < 0 {
+			t.Fatalf("missing <prev_topic_summary> block in:\n%s", msgText)
+		}
+		rest := msgText[start+len(openTag):]
+		end := strings.Index(rest, closeTag)
+		if end < 0 {
+			t.Fatalf("missing closing </prev_topic_summary> in:\n%s", msgText)
+		}
+		block := rest[:end]
+		// Strip the leading header line "[Previous Topic Summary ...]\n".
+		if nl := strings.IndexByte(block, '\n'); nl >= 0 {
+			return block[nl+1:]
+		}
+		return block
+	}
+
+	// ~550 tokens preheated summary.
+	longSummary := strings.Repeat("星火项目数据库按月分区方案与灰度回滚流程要点整理，包含索引裁剪与冷热分层策略。", 16)
+	if store.EstimateTokens(longSummary) < 500 {
+		t.Fatalf("test fixture too short: %d tokens", store.EstimateTokens(longSummary))
+	}
+
+	for _, tc := range []struct {
+		name      string
+		maxTokens int
+		minTokens int
+	}{
+		{"custom_small_150", 150, 100},
+		{"custom_large_450", 450, 340},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := llm.NewFakeProvider()
+			fp.Handler = func(_ stdctx.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+				if strings.Contains(req.SystemPrefix, "topic-continuity classifier") {
+					return llm.FakeStreamStep{Chunks: []string{`{"related":false}`}}
+				}
+				return llm.FakeStreamStep{Chunks: []string{`{"subqueries":[]}`}}
+			}
+			st, asm, bot, mainModel, _ := setupV29AssemblerEnv(t, fp, true)
+			rawPolicy := fmt.Sprintf(`{"enabled":true,"carryover_max_tokens":%d}`, tc.maxTokens)
+			if _, err := st.SetSetting(ctx, store.SettingKeyIdleTopicRoutingPolicy, json.RawMessage(rawPolicy)); err != nil {
+				t.Fatalf("SetSetting policy: %v", err)
+			}
+
+			segID := "seg-budget-" + tc.name
+			lastAt := t0
+			preAt := t0.Add(15 * time.Minute)
+			_, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+				ID:                    segID,
+				UserID:                bot.UserID,
+				BotID:                 bot.ID,
+				StartSeq:              1,
+				EndSeq:                8,
+				PreheatedSummary:      longSummary,
+				PreheatedThroughSeq:   8,
+				PreheatedAt:           &preAt,
+				LastUserInteractionAt: &lastAt,
+				Status:                store.TopicSegmentOpen,
+			})
+			if err != nil {
+				t.Fatalf("CreateTopicSegment: %v", err)
+			}
+			for _, m := range makeRegularHistory(segID, t0.Add(-10*time.Minute), 4) {
+				m.UserID = bot.UserID
+				m.BotID = bot.ID
+				_, _ = st.CreateMessage(ctx, m)
+			}
+
+			uNew, err := st.CreateMessage(ctx, store.Message{
+				ID:        "u-budget-" + tc.name,
+				UserID:    bot.UserID,
+				BotID:     bot.ID,
+				Seq:       9,
+				Role:      protocol.MessageRoleUser,
+				Content:   "帮我规划周末去杭州的两日游路线",
+				Status:    protocol.MessageStatusCompleted,
+				CreatedAt: t0.Add(3 * time.Hour),
+			})
+			if err != nil {
+				t.Fatalf("CreateMessage: %v", err)
+			}
+			out, err := asm.Assemble(ctx, AssembleInput{
+				UserID:      bot.UserID,
+				Bot:         bot,
+				Model:       mainModel,
+				UserMessage: uNew,
+				Timezone:    "UTC",
+				Now:         t0.Add(3 * time.Hour),
+			})
+			if err != nil {
+				t.Fatalf("Assemble: %v", err)
+			}
+			if !out.TopicSwitched {
+				t.Fatalf("expected TopicSwitched=true")
+			}
+			body := extractPrevBody(t, out.Messages[0].CombinedText())
+			est := store.EstimateTokens(body)
+			if est > tc.maxTokens {
+				t.Fatalf("carryover summary exceeded policy budget %d: got %d tokens", tc.maxTokens, est)
+			}
+			if est < tc.minTokens {
+				t.Fatalf("carryover summary appears over-truncated (policy=%d): got only %d tokens (want >= %d)", tc.maxTokens, est, tc.minTokens)
+			}
+		})
+	}
+}
+
+func TestV29_P2_2_TruncateToTokensNeverExceedsMaxTokens(t *testing.T) {
+	inputs := []struct {
+		name string
+		text string
+	}{
+		{"pure_chinese", strings.Repeat("数据库分区架构升级与缓存前缀稳定方案", 40)},
+		{"pure_english_4n", strings.Repeat("abcd", 400)},
+		{"pure_english_4n_plus_1", "x" + strings.Repeat("abcd", 400)},
+		{"pure_english_4n_plus_2", "xy" + strings.Repeat("abcd", 400)},
+		{"pure_english_4n_plus_3", "xyz" + strings.Repeat("abcd", 400)},
+		{"english_words", strings.Repeat("postgres partition query budget test ", 120)},
+		{"mixed_cjk_ascii", strings.Repeat("PG分区-12345 方案abc ", 100)},
+	}
+	for _, maxTok := range []int{1, 10, 100, 150, 300, 450} {
+		for _, in := range inputs {
+			out := truncateToTokens(in.text, maxTok)
+			if got := store.EstimateTokens(out); got > maxTok {
+				t.Fatalf("truncateToTokens(%s, %d) exceeded budget: got %d tokens (%q)", in.name, maxTok, got, out)
+			}
+		}
+	}
+}

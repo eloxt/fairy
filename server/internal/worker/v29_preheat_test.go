@@ -1002,3 +1002,125 @@ func TestV29_TopicPreheat_MultiTenantIsolation(t *testing.T) {
 		t.Fatalf("expected 0 LLM calls on cross-tenant segment attempt, got %d", len(fp.CapturedRequests()))
 	}
 }
+
+func TestV29_P2_5_TopicCompactIgnoresScheduledBroadcastTodos(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	st := store.NewMemoryStore()
+	bot, _ := st.CreateBot(ctx, store.Bot{ID: "bot-compact-todo", UserID: "user-1", Name: "Fairy"})
+	w := New(st, nil, nil, nil, nil)
+
+	segID := "seg-compact-sched-todo"
+	u1, _ := st.CreateMessage(ctx, store.Message{
+		BotID:          bot.ID,
+		UserID:         "user-1",
+		Role:           protocol.MessageRoleUser,
+		Content:        "请推进星火项目分区改造",
+		Status:         protocol.MessageStatusCompleted,
+		TopicSegmentID: &segID,
+	})
+	u1ID := u1.ID
+	_, _ = st.CreateMessage(ctx, store.Message{
+		BotID:               bot.ID,
+		UserID:              "user-1",
+		Role:                protocol.MessageRoleAssistant,
+		Content:             "已拆解分区改造待办。",
+		ParentUserMessageID: &u1ID,
+		TopicSegmentID:      &segID,
+		TodoItems: []protocol.TodoItemDTO{
+			{ID: "t-user", Title: "用户真实待办项", Status: protocol.TodoStatusPending},
+		},
+		Status: protocol.MessageStatusCompleted,
+	})
+	// Trailing unattended scheduled broadcast carrying its own TodoItems (ParentUserMessageID == nil).
+	schedMsg, _ := st.CreateMessage(ctx, store.Message{
+		BotID:          bot.ID,
+		UserID:         "user-1",
+		Role:           protocol.MessageRoleAssistant,
+		Content:        "每日定时播报：监控指标正常。",
+		TopicSegmentID: &segID,
+		TodoItems: []protocol.TodoItemDTO{
+			{ID: "t-sched", Title: "定时播报待办不可污染", Status: protocol.TodoStatusPending},
+		},
+		Status: protocol.MessageStatusCompleted,
+	})
+	_, _ = st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID:       segID,
+		UserID:   "user-1",
+		BotID:    bot.ID,
+		StartSeq: u1.Seq,
+		EndSeq:   schedMsg.Seq,
+		Status:   store.TopicSegmentClosed,
+	})
+
+	payload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID, "segment_id": segID})
+	_, _ = st.EnqueueJob(ctx, store.BGJob{Kind: store.JobKindTopicCompact, DedupeKey: "tc:" + segID, Payload: payload, RunAfter: now})
+	if processed, err := w.ProcessOne(ctx, now); !processed || err != nil {
+		t.Fatalf("ProcessOne: processed=%v err=%v", processed, err)
+	}
+	got, err := st.GetTopicSegmentByID(ctx, "user-1", segID)
+	if err != nil {
+		t.Fatalf("GetTopicSegmentByID: %v", err)
+	}
+	if !strings.Contains(got.Summary, "用户真实待办项") {
+		t.Fatalf("expected regular interactive todo preserved in summary, got:\n%s", got.Summary)
+	}
+	if strings.Contains(got.Summary, "定时播报待办不可污染") {
+		t.Fatalf("scheduled broadcast todo polluted topic_compact summary:\n%s", got.Summary)
+	}
+}
+
+func TestV29_P2_6_TopicPreheatIgnoresSystemPrefixPromptTokens(t *testing.T) {
+	ctx := context.Background()
+	fp := llm.NewFakeProvider(llm.FakeStreamStep{
+		Chunks: []string{"Should NOT preheat short 1-turn chat"},
+		Usage:  llm.TokenUsage{InputTokens: 50, OutputTokens: 10},
+	})
+	w, st, bot, _, _ := setupV29PreheatTest(t, fp)
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	lastInter := now.Add(-15 * time.Minute)
+	segID := "seg-short-high-prompt"
+
+	u1, _ := st.CreateMessage(ctx, store.Message{
+		BotID:          bot.ID,
+		UserID:         "user-1",
+		Role:           protocol.MessageRoleUser,
+		Content:        "你好",
+		TokenCount:     4,
+		Status:         protocol.MessageStatusCompleted,
+		TopicSegmentID: &segID,
+		CreatedAt:      now.Add(-16 * time.Minute),
+	})
+	u1ID := u1.ID
+	a1, _ := st.CreateMessage(ctx, store.Message{
+		BotID:               bot.ID,
+		UserID:              "user-1",
+		Role:                protocol.MessageRoleAssistant,
+		Content:             "你好！有什么可以帮您？",
+		TokenCount:          12,
+		ParentUserMessageID: &u1ID,
+		Status:              protocol.MessageStatusCompleted,
+		TopicSegmentID:      &segID,
+		CreatedAt:           lastInter,
+	})
+	_, _ = st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID:                    segID,
+		UserID:                "user-1",
+		BotID:                 bot.ID,
+		StartSeq:              u1.Seq,
+		EndSeq:                a1.Seq,
+		LastPromptInputTokens: 5000, // Static SystemPrefix + tools[] baseline, NOT conversation volume!
+		CompactedThroughSeq:   0,
+		LastUserInteractionAt: &lastInter,
+		Status:                store.TopicSegmentOpen,
+	})
+
+	enqueueTopicPreheat(t, st, "user-1", bot.ID, segID, now)
+	if processed, err := w.ProcessOne(ctx, now); !processed || err != nil {
+		t.Fatalf("ProcessOne: processed=%v err=%v", processed, err)
+	}
+	if len(fp.CapturedRequests()) != 0 {
+		t.Fatalf("expected 0 preheat LLM calls for 1-turn short chat despite LastPromptInputTokens=5000, got %d", len(fp.CapturedRequests()))
+	}
+}

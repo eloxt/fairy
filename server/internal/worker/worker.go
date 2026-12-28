@@ -797,11 +797,13 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
 		}
-		if isRegularInteractiveMessage(m) && m.Seq > maxRegularSeq {
-			maxRegularSeq = m.Seq
-		}
-		if len(m.TodoItems) > 0 {
-			latestTodos = m.TodoItems
+		if isRegularInteractiveMessage(m) {
+			if m.Seq > maxRegularSeq {
+				maxRegularSeq = m.Seq
+			}
+			if len(m.TodoItems) > 0 {
+				latestTodos = m.TodoItems
+			}
 		}
 		lineContent := strings.TrimSpace(m.Content)
 		if atts := attMap[m.ID]; len(atts) > 0 {

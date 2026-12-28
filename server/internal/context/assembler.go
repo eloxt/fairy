@@ -325,6 +325,8 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	prevCarryoverSegID := ""
 	prevCarryoverStartSeq := int64(0)
 	prevCarryoverEndSeq := int64(0)
+	carryoverMaxTokens := PrevSummaryMaxTokens
+	policyLoaded := false
 
 	if a.idleRouter != nil && !hasExistingTC && openSeg != nil && len(activeHistory) > 0 {
 		decision, policy := a.idleRouter.Evaluate(ctx, IdleRouteInput{
@@ -342,6 +344,10 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			Unattended:             in.Unattended,
 			Now:                    now,
 		})
+		policyLoaded = true
+		if policy.CarryoverMaxTokens > 0 {
+			carryoverMaxTokens = policy.CarryoverMaxTokens
+		}
 		if decision.Switch {
 			carryoverSummary, summarySource := ResolveCarryoverSummary(openSeg, activeHistory, attByMsgID, policy.CarryoverMaxTokens)
 			closedEndSeq := int64(0)
@@ -437,14 +443,14 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 
 	// When staying on the current open segment, advance end_seq and (for interactive turns)
 	// the authoritative last_user_interaction_at clock AFTER routing confirms KEEP.
-	if !topicSwitched && openSeg != nil {
+	if !topicSwitched && openSeg != nil && openSeg.Status == store.TopicSegmentOpen {
 		if in.UserMessage.Seq > openSeg.EndSeq {
 			openSeg.EndSeq = in.UserMessage.Seq
 			if updated, uErr := a.store.UpdateTopicSegment(ctx, *openSeg); uErr == nil {
 				openSeg = &updated
 			}
 		}
-		if !in.Unattended && !in.IsRetry {
+		if !in.Unattended && !in.IsRetry && openSeg.Status == store.TopicSegmentOpen {
 			if err := a.store.UpdateTopicSegmentLastUserInteraction(ctx, in.UserID, in.Bot.ID, openSeg.ID, now); err == nil {
 				if openSeg.LastUserInteractionAt == nil || openSeg.LastUserInteractionAt.Before(now) {
 					t := now
@@ -827,6 +833,12 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		// async topic_compact updates oldSeg.Summary) and never block V2.8 cross-segment recall.
 		seenSegmentIDs := make(map[string]struct{})
 		if isNewEpochTurn && openSeg != nil && openSeg.CompactedThroughSeq == 0 {
+			if !policyLoaded && a.idleRouter != nil {
+				if p := a.idleRouter.LoadPolicy(ctx); p.CarryoverMaxTokens > 0 {
+					carryoverMaxTokens = p.CarryoverMaxTokens
+				}
+				policyLoaded = true
+			}
 			carryoverText := strings.TrimSpace(openSeg.CarryoverSummary)
 			prevStartSeq := prevCarryoverStartSeq
 			prevEndSeq := prevCarryoverEndSeq
@@ -850,7 +862,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 						}
 						if carryoverText == "" {
 							if prevMsgs, msgErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, prev.ID, 6); msgErr == nil && len(prevMsgs) > 0 {
-								carryoverText = buildFallbackSegmentSummary(prevMsgs, PrevSummaryMaxTokens)
+								carryoverText = buildFallbackSegmentSummary(prevMsgs, carryoverMaxTokens)
 							}
 						}
 					}
@@ -858,7 +870,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			}
 
 			if carryoverText != "" {
-				summary := truncateToTokens(carryoverText, PrevSummaryMaxTokens)
+				summary := truncateToTokens(carryoverText, carryoverMaxTokens)
 				var prevBody string
 				if prevStartSeq > 0 || prevEndSeq > 0 {
 					prevBody = fmt.Sprintf("[Previous Topic Summary (seq %d-%d)]\n%s", prevStartSeq, prevEndSeq, summary)
@@ -2133,11 +2145,12 @@ func truncateToTokens(s string, maxTokens int) string {
 		return s
 	}
 	runes := []rune(s)
-	// Binary search largest prefix within maxTokens.
+	// Binary search largest prefix whose trimmed text + "..." fits within maxTokens.
 	lo, hi := 0, len(runes)
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if store.EstimateTokens(string(runes[:mid])) <= maxTokens {
+		candidate := strings.TrimSpace(string(runes[:mid])) + "..."
+		if store.EstimateTokens(candidate) <= maxTokens {
 			lo = mid
 		} else {
 			hi = mid - 1
@@ -2146,7 +2159,11 @@ func truncateToTokens(s string, maxTokens int) string {
 	if lo <= 0 {
 		return ""
 	}
-	return strings.TrimSpace(string(runes[:lo])) + "..."
+	prefix := strings.TrimSpace(string(runes[:lo]))
+	if prefix == "" {
+		return ""
+	}
+	return prefix + "..."
 }
 
 func truncateHeadTailToTokens(s string, maxTokens int) string {

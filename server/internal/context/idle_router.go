@@ -207,8 +207,7 @@ func resolveLastInteractiveAt(openSeg *store.TopicSegment, activeHistory []store
 	return time.Time{}, false
 }
 
-func computeActiveVolume(openSeg *store.TopicSegment, activeHistory []store.Message) (regularTurns int, effectiveEstTokens int64) {
-	var regularTokens int64
+func computeActiveVolume(openSeg *store.TopicSegment, activeHistory []store.Message, attByMsgID map[string][]store.Attachment) (regularTurns int, regularEstTokens int64) {
 	for _, m := range activeHistory {
 		if !isRegularInteractiveMessage(m) {
 			continue
@@ -220,16 +219,17 @@ func computeActiveVolume(openSeg *store.TopicSegment, activeHistory []store.Mess
 		if tok <= 0 {
 			tok = store.EstimateTokens(m.Content)
 		}
-		regularTokens += int64(tok)
+		regularEstTokens += int64(tok)
+		for _, att := range attByMsgID[m.ID] {
+			if ph := strings.TrimSpace(att.SummaryPlaceholder); ph != "" {
+				regularEstTokens += int64(store.EstimateTokens(ph))
+			}
+		}
 	}
 	if openSeg != nil && strings.TrimSpace(openSeg.CompactionSummary) != "" {
-		regularTokens += int64(store.EstimateTokens(openSeg.CompactionSummary))
+		regularEstTokens += int64(store.EstimateTokens(openSeg.CompactionSummary))
 	}
-	effectiveEstTokens = regularTokens
-	if openSeg != nil && openSeg.LastPromptInputTokens > effectiveEstTokens {
-		effectiveEstTokens = openSeg.LastPromptInputTokens
-	}
-	return regularTurns, effectiveEstTokens
+	return regularTurns, regularEstTokens
 }
 
 // Evaluate runs the three-layer L0 -> L1 -> L2 idle topic routing decision.
@@ -258,7 +258,7 @@ func (r *IdleTopicRouter) Evaluate(ctx stdctx.Context, in IdleRouteInput) (IdleR
 		idleDuration = 0
 	}
 
-	regularTurns, effectiveEstTokens := computeActiveVolume(in.OpenSegment, in.ActiveHistory)
+	regularTurns, effectiveEstTokens := computeActiveVolume(in.OpenSegment, in.ActiveHistory, in.AttachmentsByMsgID)
 	volumeQualified := in.OpenSegment.CompactedThroughSeq > 0 ||
 		regularTurns >= policy.MinTurns ||
 		effectiveEstTokens >= int64(policy.MinTokens)
@@ -412,6 +412,12 @@ func (r *IdleTopicRouter) evaluateL2(
 		cooldown = 30 * time.Minute
 	}
 
+	if ctx.Err() != nil {
+		base.Switch = false
+		base.Reason = "l2_canceled"
+		return base
+	}
+
 	userPrompt := buildIdleRouterUserPrompt(in.OpenSegment, in.ActiveHistory, in.AttachmentsByMsgID, pureText, in.CurrentAttachments, in.HasEphemeralScreenshot)
 	zeroTemp := 0.0
 	startAt := time.Now()
@@ -472,6 +478,10 @@ readLoop:
 			}
 			if chunk.Err != nil {
 				base.LatencyMs = time.Since(startAt).Milliseconds()
+				go func(ch <-chan llm.StreamChunk) {
+					for range ch {
+					}
+				}(stream)
 				if ctx.Err() != nil {
 					base.Switch = false
 					base.Reason = "l2_canceled"
@@ -496,12 +506,14 @@ readLoop:
 	}
 
 	base.LatencyMs = time.Since(startAt).Milliseconds()
+	// Prioritize parent context cancellation over stream-close/parse-fallback/timeout so
+	// select races on canceled requests never pollute the 30m circuit breaker.
+	if ctx.Err() != nil {
+		base.Switch = false
+		base.Reason = "l2_canceled"
+		return base
+	}
 	if callCtx.Err() == stdctx.DeadlineExceeded {
-		if ctx.Err() != nil {
-			base.Switch = false
-			base.Reason = "l2_canceled"
-			return base
-		}
 		r.recordOutcome(ctx, modelKey, true, now, threshold, cooldown)
 		base.Switch = false
 		base.Reason = "l2_timeout"
@@ -722,8 +734,14 @@ func (r *IdleTopicRouter) isCircuitOpen(ctx stdctx.Context, modelKey string, now
 	cache := r.cache
 	local := r.breakers[modelKey]
 	var localOpen bool
-	if local != nil && now.Before(local.OpenUntil) {
-		localOpen = true
+	if local != nil {
+		if !local.OpenUntil.IsZero() && !now.Before(local.OpenUntil) {
+			// Cooldown expired: clear stale failure streak so post-cooldown recovery
+			// requires a full threshold of consecutive failures (parity with Redis TTL).
+			delete(r.breakers, modelKey)
+		} else if now.Before(local.OpenUntil) {
+			localOpen = true
+		}
 	}
 	r.mu.Unlock()
 
@@ -739,6 +757,12 @@ func (r *IdleTopicRouter) isCircuitOpen(ctx stdctx.Context, modelKey string, now
 			}
 			var remote idleRouterBreakerState
 			if json.Unmarshal(raw, &remote) == nil {
+				if !remote.OpenUntil.IsZero() && !now.Before(remote.OpenUntil) {
+					r.mu.Lock()
+					delete(r.breakers, modelKey)
+					r.mu.Unlock()
+					return false
+				}
 				r.mu.Lock()
 				r.putBreakerLocked(modelKey, &remote)
 				r.mu.Unlock()
@@ -762,6 +786,11 @@ func (r *IdleTopicRouter) recordOutcome(ctx stdctx.Context, modelKey string, fai
 	}
 
 	st := r.breakers[modelKey]
+	if st != nil && !st.OpenUntil.IsZero() && !now.Before(st.OpenUntil) {
+		// Previous cooldown has expired; start a fresh failure streak from 0.
+		st.Failures = 0
+		st.OpenUntil = time.Time{}
+	}
 	if st == nil {
 		st = &idleRouterBreakerState{}
 		r.putBreakerLocked(modelKey, st)
@@ -1171,9 +1200,13 @@ func buildDeterministicCarryoverSummary(
 	}
 	body := strings.TrimSpace(strings.Join(bodyLines, "\n"))
 
-	// Collect latest unfinished todos across the segment history.
+	// Collect latest unfinished todos across regular interactive messages in segment history
+	// (ignoring unattended scheduled/system broadcasts).
 	var latestTodos []summaryutil.TodoItem
 	for i := len(history) - 1; i >= 0; i-- {
+		if !isRegularInteractiveMessage(history[i]) {
+			continue
+		}
 		if len(history[i].TodoItems) > 0 {
 			latestTodos = make([]summaryutil.TodoItem, len(history[i].TodoItems))
 			for j, td := range history[i].TodoItems {

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -24,6 +25,12 @@ func (m *MemoryStore) SwitchTopicSegmentAtomic(
 	if userID == "" || botID == "" || expectedID == "" {
 		return nil, TopicSegment{}, false, ErrNotFound
 	}
+	if in.NewStartSeq <= 0 {
+		return nil, TopicSegment{}, false, fmt.Errorf("invalid new_start_seq %d: must be > 0", in.NewStartSeq)
+	}
+	if in.ClosedEndSeq < 0 || (in.ClosedEndSeq > 0 && in.ClosedEndSeq >= in.NewStartSeq) {
+		return nil, TopicSegment{}, false, fmt.Errorf("invalid closed_end_seq %d for new_start_seq %d", in.ClosedEndSeq, in.NewStartSeq)
+	}
 
 	cur, ok := m.state.topicSegments[expectedID]
 	if !ok || cur.UserID != userID || cur.BotID != botID {
@@ -31,7 +38,6 @@ func (m *MemoryStore) SwitchTopicSegmentAtomic(
 	}
 
 	if cur.Status != TopicSegmentOpen {
-		closedCopy := cloneTopicSegment(cur)
 		var latestOpen *TopicSegment
 		for _, seg := range m.state.topicSegments {
 			if seg.UserID == userID && seg.BotID == botID && seg.Status == TopicSegmentOpen {
@@ -43,9 +49,11 @@ func (m *MemoryStore) SwitchTopicSegmentAtomic(
 			}
 		}
 		if latestOpen != nil {
+			closedCopy := cloneTopicSegment(cur)
 			return &closedCopy, *latestOpen, false, nil
 		}
-		return &closedCopy, TopicSegment{}, false, nil
+		// cur was already closed (e.g. concurrent manual CloseTopicSegment) and no open
+		// segment exists: fall through to create a fresh open segment without mutating cur.
 	}
 
 	userMsgID := strings.TrimSpace(in.UserMessageID)
@@ -65,16 +73,21 @@ func (m *MemoryStore) SwitchTopicSegmentAtomic(
 		newSegID = uuid.NewString()
 	}
 
-	closedEndSeq := in.ClosedEndSeq
-	if closedEndSeq <= 0 {
-		closedEndSeq = cur.EndSeq
+	if cur.Status == TopicSegmentOpen {
+		closedEndSeq := in.ClosedEndSeq
+		if closedEndSeq <= 0 {
+			closedEndSeq = cur.EndSeq
+			if closedEndSeq >= in.NewStartSeq {
+				closedEndSeq = in.NewStartSeq - 1
+			}
+		}
+		endedAt := now
+		cur.Status = TopicSegmentClosed
+		cur.EndSeq = closedEndSeq
+		cur.EndedAt = &endedAt
+		cur.UpdatedAt = now
+		m.state.topicSegments[cur.ID] = cloneTopicSegment(cur)
 	}
-	endedAt := now
-	cur.Status = TopicSegmentClosed
-	cur.EndSeq = closedEndSeq
-	cur.EndedAt = &endedAt
-	cur.UpdatedAt = now
-	m.state.topicSegments[cur.ID] = cloneTopicSegment(cur)
 
 	lastInter := now
 	newSeg := TopicSegment{

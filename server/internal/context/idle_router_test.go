@@ -788,3 +788,230 @@ func TestIdleTopicRouter_ConcurrencyRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestV29_P1_1_ParentCtxCancelRaceNeverPollutesCircuitBreaker(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	_, extModel := seedRouterModels(t, st, true)
+	_, _ = st.SetSetting(ctx, store.SettingKeyIdleTopicRoutingPolicy, json.RawMessage(`{"enabled":true,"timeout_ms":500,"circuit_failures":3,"circuit_cooldown_minutes":30}`))
+
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(callCtx stdctx.Context, _ llm.StreamRequest, idx int) llm.FakeStreamStep {
+		switch idx % 3 {
+		case 0:
+			// Immediate empty close racing with parent cancel.
+			return llm.FakeStreamStep{Chunks: nil}
+		case 1:
+			// Provider returns context.Canceled error directly.
+			return llm.FakeStreamStep{Err: stdctx.Canceled}
+		default:
+			// Wait on cancel to close stream upon cancellation.
+			return llm.FakeStreamStep{WaitOnCancel: true}
+		}
+	}
+	router := llm.NewRouter(st, nil, nil)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
+	ir := NewIdleTopicRouter(st, router, nil, nil)
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 60; i++ {
+		parentCtx, cancel := stdctx.WithCancel(ctx)
+		if i%2 == 0 {
+			// Pre-canceled before Evaluate enters L2.
+			cancel()
+		} else {
+			// Cancel immediately in parallel to race with FakeProvider stream closing.
+			go cancel()
+			// For immediate-close steps, ensure parentCtx is canceled before stream check finishes.
+			cancel()
+		}
+		lastAt := t0.Add(-2 * time.Hour)
+		dec, _ := ir.Evaluate(parentCtx, IdleRouteInput{
+			UserID:        "user-1",
+			BotID:         "bot-1",
+			OpenSegment:   &store.TopicSegment{ID: "seg-1", Status: store.TopicSegmentOpen, StartSeq: 1, EndSeq: 8, LastUserInteractionAt: &lastAt},
+			ActiveHistory: makeRegularHistory("seg-1", t0.Add(-3*time.Hour), 4),
+			UserMessage:   store.Message{ID: fmt.Sprintf("u-cancel-%d", i), Seq: 9, Content: "周末去杭州旅游有什么酒店推荐？"},
+			Now:           t0,
+		})
+		if dec.Switch || dec.Reason != "l2_canceled" {
+			t.Fatalf("iter %d: expected l2_canceled, got %+v", i, dec)
+		}
+	}
+
+	// Verify circuit breaker failure count is still strictly 0 and never opened!
+	ir.mu.Lock()
+	stEntry := ir.breakers[extModel.ID]
+	ir.mu.Unlock()
+	if stEntry != nil && (stEntry.Failures != 0 || !stEntry.OpenUntil.IsZero()) {
+		t.Fatalf("parent cancellation polluted circuit breaker state: %+v", stEntry)
+	}
+}
+
+func TestV29_P2_3_CircuitCooldownExpiryResetsFailureStreak(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	_, _ = seedRouterModels(t, st, true)
+	_, _ = st.SetSetting(ctx, store.SettingKeyIdleTopicRoutingPolicy, json.RawMessage(`{"enabled":true,"timeout_ms":500,"circuit_failures":3,"circuit_cooldown_minutes":30}`))
+
+	var failMode atomic.Bool
+	failMode.Store(true)
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ stdctx.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if failMode.Load() {
+			return llm.FakeStreamStep{Err: errors.New("upstream 503")}
+		}
+		return llm.FakeStreamStep{Chunks: []string{`{"related":true}`}}
+	}
+	router := llm.NewRouter(st, nil, nil)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
+
+	// No Redis StateCache -> exercises in-memory breaker recovery directly.
+	ir := NewIdleTopicRouter(st, router, nil, nil)
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	evalAt := func(now time.Time) IdleRouteDecision {
+		lastAt := now.Add(-2 * time.Hour)
+		dec, _ := ir.Evaluate(ctx, IdleRouteInput{
+			UserID:        "user-1",
+			BotID:         "bot-1",
+			OpenSegment:   &store.TopicSegment{ID: "seg-1", Status: store.TopicSegmentOpen, StartSeq: 1, EndSeq: 8, LastUserInteractionAt: &lastAt},
+			ActiveHistory: makeRegularHistory("seg-1", lastAt.Add(-10*time.Minute), 4),
+			UserMessage:   store.Message{ID: "u-9", Seq: 9, Content: "周末去杭州旅游有什么酒店推荐？"},
+			Now:           now,
+		})
+		return dec
+	}
+
+	// 3 consecutive failures open the circuit breaker.
+	for i := 0; i < 3; i++ {
+		if d := evalAt(t0.Add(time.Duration(i) * time.Second)); d.Reason != "l2_error" {
+			t.Fatalf("fail %d: expected l2_error, got %+v", i+1, d)
+		}
+	}
+	if d := evalAt(t0.Add(5 * time.Minute)); d.Reason != "l2_circuit_open" {
+		t.Fatalf("expected l2_circuit_open within cooldown, got %+v", d)
+	}
+
+	// Advance past 30m cooldown -> 1 single failure must NOT immediately re-open the breaker!
+	tAfterCooldown := t0.Add(31 * time.Minute)
+	if d := evalAt(tAfterCooldown); d.Reason != "l2_error" {
+		t.Fatalf("first failure after cooldown expected l2_error, got %+v", d)
+	}
+	failMode.Store(false)
+	if d := evalAt(tAfterCooldown.Add(10 * time.Second)); d.Reason != "l2_related" {
+		t.Fatalf("single post-cooldown failure must NOT re-open circuit; expected l2_related, got %+v", d)
+	}
+}
+
+func TestV29_P2_5_DeterministicCarryoverIgnoresScheduledTodos(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	hist := makeRegularHistory("seg-1", t0, 2)
+	hist[len(hist)-1].TodoItems = []protocol.TodoItemDTO{
+		{ID: "t-user", Title: "完成 PostgreSQL 分区迁移", Status: protocol.TodoStatusInProgress},
+	}
+	sid := "seg-1"
+	hist = append(hist, store.Message{
+		ID:                  "sched-todo-msg",
+		UserID:              "user-1",
+		BotID:               "bot-1",
+		Seq:                 99,
+		Role:                protocol.MessageRoleAssistant,
+		Content:             "Morning scheduled broadcast",
+		Status:              protocol.MessageStatusCompleted,
+		ParentUserMessageID: nil,
+		TopicSegmentID:      &sid,
+		TodoItems: []protocol.TodoItemDTO{
+			{ID: "t-sched", Title: "定时任务内部待办不可泄漏", Status: protocol.TodoStatusPending},
+		},
+		CreatedAt: t0.Add(30 * time.Minute),
+	})
+
+	summary, src := ResolveCarryoverSummary(&store.TopicSegment{ID: "seg-1"}, hist, nil, 300)
+	if src != "deterministic_fallback" {
+		t.Fatalf("expected deterministic_fallback, got %q", src)
+	}
+	if !strings.Contains(summary, "完成 PostgreSQL 分区迁移") {
+		t.Fatalf("expected user interactive todo preserved in carryover:\n%s", summary)
+	}
+	if strings.Contains(summary, "定时任务内部待办不可泄漏") {
+		t.Fatalf("scheduled broadcast todo leaked into deterministic carryover:\n%s", summary)
+	}
+}
+
+func TestV29_P2_6_ShortChatWithHighLastPromptInputTokensProtectedByL0(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	_, _ = seedRouterModels(t, st, true)
+
+	var l2Calls atomic.Int32
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ stdctx.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		l2Calls.Add(1)
+		return llm.FakeStreamStep{Chunks: []string{`{"related":false}`}}
+	}
+	router := llm.NewRouter(st, nil, nil)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
+	ir := NewIdleTopicRouter(st, router, nil, nil)
+
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	lastAt := t0
+	sid := "seg-short-chat"
+	parentID := "u-hi"
+	shortHist := []store.Message{
+		{
+			ID:             "u-hi",
+			UserID:         "user-1",
+			BotID:          "bot-1",
+			Seq:            1,
+			Role:           protocol.MessageRoleUser,
+			Content:        "你好",
+			Status:         protocol.MessageStatusCompleted,
+			TopicSegmentID: &sid,
+			TokenCount:     4,
+			CreatedAt:      t0.Add(-1 * time.Minute),
+		},
+		{
+			ID:                  "a-hi",
+			UserID:              "user-1",
+			BotID:               "bot-1",
+			Seq:                 2,
+			Role:                protocol.MessageRoleAssistant,
+			Content:             "你好！有什么可以帮您？",
+			Status:              protocol.MessageStatusCompleted,
+			ParentUserMessageID: &parentID,
+			TopicSegmentID:      &sid,
+			TokenCount:          12,
+			CreatedAt:           t0,
+		},
+	}
+
+	// LastPromptInputTokens=5000 reflects SystemPrefix + tools[] baseline, NOT conversation volume!
+	seg := &store.TopicSegment{
+		ID:                    sid,
+		Status:                store.TopicSegmentOpen,
+		StartSeq:              1,
+		EndSeq:                2,
+		LastPromptInputTokens: 5000,
+		CompactedThroughSeq:   0,
+		LastUserInteractionAt: &lastAt,
+	}
+
+	dec, _ := ir.Evaluate(ctx, IdleRouteInput{
+		UserID:        "user-1",
+		BotID:         "bot-1",
+		OpenSegment:   seg,
+		ActiveHistory: shortHist,
+		UserMessage:   store.Message{ID: "u-2", Seq: 3, Content: "周末去杭州旅游有什么酒店推荐？"},
+		Now:           t0.Add(40 * time.Minute),
+	})
+	if dec.Switch || dec.Reason != "l0_below_threshold" {
+		t.Fatalf("expected 1-turn short chat with LastPromptInputTokens=5000 protected by L0, got %+v", dec)
+	}
+	if l2Calls.Load() != 0 {
+		t.Fatalf("expected 0 L2 calls, got %d", l2Calls.Load())
+	}
+	if dec.ActiveEstTokens >= 2000 {
+		t.Fatalf("expected ActiveEstTokens to exclude SystemPrefix baseline, got %d", dec.ActiveEstTokens)
+	}
+}

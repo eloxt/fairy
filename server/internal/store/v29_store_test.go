@@ -205,7 +205,7 @@ func TestV29_SwitchTopicSegmentAtomic_NormalAndIsolation(t *testing.T) {
 	}
 
 	u1Msg, err := st.CreateMessage(ctx, Message{
-		UserID: u1, BotID: b1, Role: protocol.MessageRoleUser, Content: "new topic", Status: protocol.MessageStatusCompleted,
+		UserID: u1, BotID: b1, Seq: 9, Role: protocol.MessageRoleUser, Content: "new topic", Status: protocol.MessageStatusCompleted,
 	})
 	if err != nil {
 		t.Fatalf("CreateMessage u1: %v", err)
@@ -587,5 +587,265 @@ func TestV29_EnqueueJob_TopicPreheatDebounceAndRunningGuard(t *testing.T) {
 	}
 	if len(jobs) != 1 {
 		t.Fatalf("expected exactly 1 job in queue, got %d", len(jobs))
+	}
+}
+
+func TestV29_P1_2_UpdateTopicSegmentPreservesPreheatTripletAndMonotonicClock(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+
+	u1 := uuid.NewString()
+	b1 := uuid.NewString()
+	t10 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	t12 := t10.Add(20 * time.Minute)
+	t14 := t12.Add(20 * time.Minute)
+	tClose := t14.Add(10 * time.Minute)
+
+	seg, err := st.CreateTopicSegment(ctx, TopicSegment{
+		UserID:                u1,
+		BotID:                 b1,
+		StartSeq:              1,
+		EndSeq:                12,
+		LastUserInteractionAt: &t12,
+		PreheatedSummary:      "Summary@12",
+		PreheatedThroughSeq:   12,
+		PreheatedAt:           &t12,
+		Status:                TopicSegmentOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+
+	// 1. Stale snapshot (older preheat summary/seq/at + older LastUserInteractionAt) must NOT tear triplet or regress clock.
+	stale := seg
+	stale.EndSeq = 13
+	stale.PreheatedSummary = "Summary@10"
+	stale.PreheatedThroughSeq = 10
+	stale.PreheatedAt = &t10
+	stale.LastUserInteractionAt = &t10
+	got, err := st.UpdateTopicSegment(ctx, stale)
+	if err != nil {
+		t.Fatalf("UpdateTopicSegment stale: %v", err)
+	}
+	if got.EndSeq != 13 {
+		t.Fatalf("expected EndSeq updated to 13, got %d", got.EndSeq)
+	}
+	if got.PreheatedSummary != "Summary@12" || got.PreheatedThroughSeq != 12 || got.PreheatedAt == nil || !got.PreheatedAt.Equal(t12) {
+		t.Fatalf("stale write tore preheat triplet: %+v", got)
+	}
+	if got.LastUserInteractionAt == nil || !got.LastUserInteractionAt.Equal(t12) {
+		t.Fatalf("stale write regressed LastUserInteractionAt: got %v want %v", got.LastUserInteractionAt, t12)
+	}
+
+	// 2. Empty PreheatedSummary with higher seq must NOT wipe existing summary or tear watermark.
+	emptyPreheat := got
+	emptyPreheat.PreheatedSummary = ""
+	emptyPreheat.PreheatedThroughSeq = 15
+	emptyPreheat.PreheatedAt = nil
+	got, err = st.UpdateTopicSegment(ctx, emptyPreheat)
+	if err != nil {
+		t.Fatalf("UpdateTopicSegment empty preheat: %v", err)
+	}
+	if got.PreheatedSummary != "Summary@12" || got.PreheatedThroughSeq != 12 || got.PreheatedAt == nil || !got.PreheatedAt.Equal(t12) {
+		t.Fatalf("empty preheat write tore triplet: %+v", got)
+	}
+
+	// 3. Valid strictly newer preheat triplet updates all three atomically + advances LastUserInteractionAt.
+	newer := got
+	newer.PreheatedSummary = "Summary@14"
+	newer.PreheatedThroughSeq = 14
+	newer.PreheatedAt = &t14
+	newer.LastUserInteractionAt = &t14
+	got, err = st.UpdateTopicSegment(ctx, newer)
+	if err != nil {
+		t.Fatalf("UpdateTopicSegment newer: %v", err)
+	}
+	if got.PreheatedSummary != "Summary@14" || got.PreheatedThroughSeq != 14 || got.PreheatedAt == nil || !got.PreheatedAt.Equal(t14) {
+		t.Fatalf("newer preheat triplet not applied: %+v", got)
+	}
+	if got.LastUserInteractionAt == nil || !got.LastUserInteractionAt.Equal(t14) {
+		t.Fatalf("newer LastUserInteractionAt not applied: got %v want %v", got.LastUserInteractionAt, t14)
+	}
+
+	// 4. Closing segment protects against stale status='open' resurrection.
+	closing := got
+	closing.Status = TopicSegmentClosed
+	closing.EndedAt = &tClose
+	closed, err := st.UpdateTopicSegment(ctx, closing)
+	if err != nil {
+		t.Fatalf("UpdateTopicSegment close: %v", err)
+	}
+	if closed.Status != TopicSegmentClosed || closed.EndedAt == nil || !closed.EndedAt.Equal(tClose) {
+		t.Fatalf("unexpected closed state: %+v", closed)
+	}
+	reviveAttempt := newer // stale snapshot still carrying Status=TopicSegmentOpen, EndedAt=nil
+	reviveAttempt.EndSeq = 16
+	afterRevive, err := st.UpdateTopicSegment(ctx, reviveAttempt)
+	if err != nil {
+		t.Fatalf("UpdateTopicSegment revive attempt: %v", err)
+	}
+	if afterRevive.Status != TopicSegmentClosed || afterRevive.EndedAt == nil || !afterRevive.EndedAt.Equal(tClose) {
+		t.Fatalf("stale open snapshot resurrected closed segment: %+v", afterRevive)
+	}
+
+	// 5. Assert PostgresStore SQL mirrors atomic preheat triplet, monotonic clock, closed-status guard, and GetOpenTopicSegment ordering.
+	rawP2, err := os.ReadFile("postgres_phase2.go")
+	if err != nil {
+		t.Fatalf("read postgres_phase2.go: %v", err)
+	}
+	srcP2 := string(rawP2)
+	for _, needle := range []string{
+		"ORDER BY start_seq DESC, created_at DESC LIMIT 1",
+		"WHEN status = 'closed' AND $19 = 'open' THEN status",
+		"WHEN status = 'closed' AND $19 = 'open' THEN ended_at",
+		"$21::timestamptz > last_user_interaction_at",
+		"WHEN $22 <> '' AND ($23 > preheated_through_seq OR (preheated_summary = '' AND $23 >= preheated_through_seq))",
+	} {
+		if !strings.Contains(srcP2, needle) {
+			t.Fatalf("postgres_phase2.go missing P1-2/P2-4 SQL guard %q", needle)
+		}
+	}
+}
+
+func TestV29_P1_3_SwitchTopicSegmentAtomicAfterConcurrentManualClose(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+
+	u1 := uuid.NewString()
+	b1 := uuid.NewString()
+	tManual := time.Date(2026, 12, 28, 10, 30, 0, 0, time.UTC)
+	tSwitch := tManual.Add(5 * time.Second)
+
+	seg0, err := st.CreateTopicSegment(ctx, TopicSegment{
+		UserID:   u1,
+		BotID:    b1,
+		StartSeq: 1,
+		EndSeq:   8,
+		Status:   TopicSegmentOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+	// Simulate concurrent manual CloseTopicSegment: seg0 is closed and NO other open segment exists.
+	seg0.Status = TopicSegmentClosed
+	seg0.EndedAt = &tManual
+	if _, err := st.UpdateTopicSegment(ctx, seg0); err != nil {
+		t.Fatalf("manual close seg0: %v", err)
+	}
+
+	u9, err := st.CreateMessage(ctx, Message{
+		UserID: u1, BotID: b1, Seq: 9, Role: protocol.MessageRoleUser, Content: "fresh topic", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage u9: %v", err)
+	}
+
+	newSegID := uuid.NewString()
+	closedOld, activeNew, switched, err := st.SwitchTopicSegmentAtomic(ctx, SwitchTopicSegmentInput{
+		UserID:            u1,
+		BotID:             b1,
+		ExpectedOpenSegID: seg0.ID,
+		ClosedEndSeq:      8,
+		NewSegmentID:      newSegID,
+		NewStartSeq:       u9.Seq,
+		UserMessageID:     u9.ID,
+		CarryoverSummary:  "carryover after manual close",
+		Now:               tSwitch,
+	})
+	if err != nil {
+		t.Fatalf("SwitchTopicSegmentAtomic: %v", err)
+	}
+	if !switched {
+		t.Fatalf("expected switched=true when no open segment exists after manual close")
+	}
+	if closedOld == nil || closedOld.ID != seg0.ID || closedOld.Status != TopicSegmentClosed || closedOld.EndedAt == nil || !closedOld.EndedAt.Equal(tManual) {
+		t.Fatalf("expected original closed seg0 preserved with EndedAt=%v, got %+v", tManual, closedOld)
+	}
+	if activeNew.ID != newSegID || activeNew.Status != TopicSegmentOpen || activeNew.StartSeq != u9.Seq {
+		t.Fatalf("expected fresh open segment created, got %+v", activeNew)
+	}
+	reloadedMsg, err := st.GetMessageByID(ctx, u1, b1, u9.ID)
+	if err != nil || reloadedMsg.TopicSegmentID == nil || *reloadedMsg.TopicSegmentID != newSegID {
+		t.Fatalf("expected u9 bound to newSegID %s, got %+v err=%v", newSegID, reloadedMsg, err)
+	}
+	openNow, err := st.GetOpenTopicSegment(ctx, u1, b1)
+	if err != nil || openNow == nil || openNow.ID != newSegID {
+		t.Fatalf("expected GetOpenTopicSegment to return %s, got %+v err=%v", newSegID, openNow, err)
+	}
+}
+
+func TestV29_P2_4_SwitchTopicSegmentAtomicValidatesSeqBounds(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+
+	u1 := uuid.NewString()
+	b1 := uuid.NewString()
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	seg, err := st.CreateTopicSegment(ctx, TopicSegment{
+		UserID: u1, BotID: b1, StartSeq: 1, EndSeq: 10, Status: TopicSegmentOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+
+	invalidCases := []struct {
+		name         string
+		closedEndSeq int64
+		newStartSeq  int64
+	}{
+		{"zero_new_start_seq", 8, 0},
+		{"negative_new_start_seq", 8, -3},
+		{"negative_closed_end_seq", -1, 11},
+		{"closed_end_eq_new_start", 11, 11},
+		{"closed_end_gt_new_start", 12, 11},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, err := st.SwitchTopicSegmentAtomic(ctx, SwitchTopicSegmentInput{
+				UserID:            u1,
+				BotID:             b1,
+				ExpectedOpenSegID: seg.ID,
+				ClosedEndSeq:      tc.closedEndSeq,
+				NewStartSeq:       tc.newStartSeq,
+				Now:               t0,
+			}); err == nil {
+				t.Fatalf("expected validation error for %s (closedEnd=%d, newStart=%d)", tc.name, tc.closedEndSeq, tc.newStartSeq)
+			}
+		})
+	}
+
+	// Ensure seg remained open after rejected calls.
+	stillOpen, err := st.GetTopicSegmentByID(ctx, u1, seg.ID)
+	if err != nil || stillOpen.Status != TopicSegmentOpen {
+		t.Fatalf("seg must remain open after validation rejections: %+v err=%v", stillOpen, err)
+	}
+
+	// Verify ClosedEndSeq == 0 clamps cur.EndSeq (10) below NewStartSeq (10 -> 9).
+	closedOld, activeNew, switched, err := st.SwitchTopicSegmentAtomic(ctx, SwitchTopicSegmentInput{
+		UserID:            u1,
+		BotID:             b1,
+		ExpectedOpenSegID: seg.ID,
+		ClosedEndSeq:      0,
+		NewStartSeq:       10,
+		Now:               t0,
+	})
+	if err != nil || !switched || closedOld == nil || closedOld.EndSeq >= activeNew.StartSeq {
+		t.Fatalf("expected clamped closedEndSeq < newStartSeq, got closed=%+v new=%+v switched=%v err=%v", closedOld, activeNew, switched, err)
+	}
+
+	// Verify postgres_v29.go enforces the same seq bounds.
+	rawV29, err := os.ReadFile("postgres_v29.go")
+	if err != nil {
+		t.Fatalf("read postgres_v29.go: %v", err)
+	}
+	srcV29 := string(rawV29)
+	for _, needle := range []string{
+		"if in.NewStartSeq <= 0",
+		"if in.ClosedEndSeq < 0 || (in.ClosedEndSeq > 0 && in.ClosedEndSeq >= in.NewStartSeq)",
+	} {
+		if !strings.Contains(srcV29, needle) {
+			t.Fatalf("postgres_v29.go missing seq bound check %q", needle)
+		}
 	}
 }

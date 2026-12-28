@@ -473,7 +473,11 @@ func (m *MemoryStore) UpdateTopicSegment(_ context.Context, seg TopicSegment) (T
 	if seg.CompactionState == "" {
 		seg.CompactionState = CompactionStateNormal
 	}
-	if seg.EndedAt == nil {
+	// Protect closed segments from being resurrected by stale open-segment snapshots.
+	if existing.Status == TopicSegmentClosed && seg.Status == TopicSegmentOpen {
+		seg.Status = TopicSegmentClosed
+		seg.EndedAt = existing.EndedAt
+	} else if seg.EndedAt == nil {
 		if seg.Status == TopicSegmentClosed {
 			if existing.EndedAt != nil {
 				t := *existing.EndedAt
@@ -486,16 +490,21 @@ func (m *MemoryStore) UpdateTopicSegment(_ context.Context, seg TopicSegment) (T
 			seg.EndedAt = existing.EndedAt
 		}
 	}
-	if seg.LastUserInteractionAt == nil {
+	// Monotonic last_user_interaction_at: never regress to nil or an older timestamp.
+	if seg.LastUserInteractionAt == nil || (existing.LastUserInteractionAt != nil && !seg.LastUserInteractionAt.After(*existing.LastUserInteractionAt)) {
 		seg.LastUserInteractionAt = existing.LastUserInteractionAt
 	}
-	if seg.PreheatedSummary == "" {
+	// Atomic watermark-guarded preheat triplet: never tear summary/seq/at on stale snapshot writes.
+	shouldUpdatePreheat := seg.PreheatedSummary != "" &&
+		(seg.PreheatedThroughSeq > existing.PreheatedThroughSeq ||
+			(existing.PreheatedSummary == "" && seg.PreheatedThroughSeq >= existing.PreheatedThroughSeq))
+	if shouldUpdatePreheat {
+		if seg.PreheatedAt == nil {
+			seg.PreheatedAt = existing.PreheatedAt
+		}
+	} else {
 		seg.PreheatedSummary = existing.PreheatedSummary
-	}
-	if seg.PreheatedThroughSeq < existing.PreheatedThroughSeq {
 		seg.PreheatedThroughSeq = existing.PreheatedThroughSeq
-	}
-	if seg.PreheatedAt == nil {
 		seg.PreheatedAt = existing.PreheatedAt
 	}
 	if seg.CarryoverSummary == "" {

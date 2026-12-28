@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -25,6 +26,12 @@ func (s *PostgresStore) SwitchTopicSegmentAtomic(
 	expectedID := strings.TrimSpace(in.ExpectedOpenSegID)
 	if userID == "" || botID == "" || expectedID == "" {
 		return nil, TopicSegment{}, false, ErrNotFound
+	}
+	if in.NewStartSeq <= 0 {
+		return nil, TopicSegment{}, false, fmt.Errorf("invalid new_start_seq %d: must be > 0", in.NewStartSeq)
+	}
+	if in.ClosedEndSeq < 0 || (in.ClosedEndSeq > 0 && in.ClosedEndSeq >= in.NewStartSeq) {
+		return nil, TopicSegment{}, false, fmt.Errorf("invalid closed_end_seq %d for new_start_seq %d", in.ClosedEndSeq, in.NewStartSeq)
 	}
 	now := in.Now.UTC()
 	if in.Now.IsZero() {
@@ -62,9 +69,8 @@ func (s *PostgresStore) SwitchTopicSegmentAtomic(
 			return err
 		}
 
+		var closedSeg TopicSegment
 		if cur.Status != TopicSegmentOpen {
-			closedCopy := cur
-			closedOld = &closedCopy
 			latestOpen, openErr := scanTopicSegment(ptx.db.QueryRow(txCtx, `
 				SELECT `+segmentSelectCols+`
 				FROM topic_segments
@@ -75,29 +81,39 @@ func (s *PostgresStore) SwitchTopicSegmentAtomic(
 				return openErr
 			}
 			if openErr == nil {
+				closedCopy := cur
+				closedOld = &closedCopy
 				activeNew = latestOpen
+				switched = false
+				return nil
 			}
-			switched = false
-			return nil
-		}
+			// cur was already closed (e.g. concurrent manual CloseTopicSegment) and no open
+			// segment exists: keep cur closed with its original ended_at and create a fresh
+			// open segment directly under the same advisory lock.
+			closedSeg = cur
+		} else {
+			closedEndSeq := in.ClosedEndSeq
+			if closedEndSeq <= 0 {
+				closedEndSeq = cur.EndSeq
+				if closedEndSeq >= in.NewStartSeq {
+					closedEndSeq = in.NewStartSeq - 1
+				}
+			}
 
-		closedEndSeq := in.ClosedEndSeq
-		if closedEndSeq <= 0 {
-			closedEndSeq = cur.EndSeq
-		}
-
-		closedSeg, err := scanTopicSegment(ptx.db.QueryRow(txCtx, `
-			UPDATE topic_segments
-			SET status = 'closed',
-			    end_seq = $4,
-			    ended_at = $5,
-			    updated_at = $5
-			WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid
-			RETURNING `+segmentSelectCols,
-			expectedID, userID, botID, closedEndSeq, now,
-		))
-		if err != nil {
-			return err
+			var closeErr error
+			closedSeg, closeErr = scanTopicSegment(ptx.db.QueryRow(txCtx, `
+				UPDATE topic_segments
+				SET status = 'closed',
+				    end_seq = $4,
+				    ended_at = $5,
+				    updated_at = $5
+				WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid
+				RETURNING `+segmentSelectCols,
+				expectedID, userID, botID, closedEndSeq, now,
+			))
+			if closeErr != nil {
+				return closeErr
+			}
 		}
 
 		insertedNew, err := scanTopicSegment(ptx.db.QueryRow(txCtx, `

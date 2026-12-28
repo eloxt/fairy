@@ -777,7 +777,7 @@ func (s *PostgresStore) GetOpenTopicSegment(ctx context.Context, userID, botID s
 	seg, err := scanTopicSegment(s.db.QueryRow(ctx, `
 		SELECT `+segmentSelectCols+` FROM topic_segments
 		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status = 'open'
-		ORDER BY start_seq DESC LIMIT 1`, userID, botID))
+		ORDER BY start_seq DESC, created_at DESC LIMIT 1`, userID, botID))
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -832,16 +832,36 @@ func (s *PostgresStore) UpdateTopicSegment(ctx context.Context, seg TopicSegment
 		    tool_clear_marks = $16::jsonb,
 		    procedural_snapshot = $17,
 		    search_tsv = to_tsvector('simple', $18::text),
-		    status = $19,
+		    status = CASE
+		        WHEN status = 'closed' AND $19 = 'open' THEN status
+		        ELSE $19
+		    END,
 		    ended_at = CASE
+		        WHEN status = 'closed' AND $19 = 'open' THEN ended_at
 		        WHEN $20::timestamptz IS NOT NULL THEN $20::timestamptz
 		        WHEN $19 = 'closed' THEN COALESCE(ended_at, now())
 		        ELSE ended_at
 		    END,
-		    last_user_interaction_at = COALESCE($21::timestamptz, last_user_interaction_at),
-		    preheated_summary = CASE WHEN $22 <> '' THEN $22 ELSE preheated_summary END,
-		    preheated_through_seq = GREATEST(preheated_through_seq, $23),
-		    preheated_at = COALESCE($24::timestamptz, preheated_at),
+		    last_user_interaction_at = CASE
+		        WHEN $21::timestamptz IS NOT NULL AND (last_user_interaction_at IS NULL OR $21::timestamptz > last_user_interaction_at)
+		        THEN $21::timestamptz
+		        ELSE last_user_interaction_at
+		    END,
+		    preheated_summary = CASE
+		        WHEN $22 <> '' AND ($23 > preheated_through_seq OR (preheated_summary = '' AND $23 >= preheated_through_seq))
+		        THEN $22
+		        ELSE preheated_summary
+		    END,
+		    preheated_through_seq = CASE
+		        WHEN $22 <> '' AND ($23 > preheated_through_seq OR (preheated_summary = '' AND $23 >= preheated_through_seq))
+		        THEN $23
+		        ELSE preheated_through_seq
+		    END,
+		    preheated_at = CASE
+		        WHEN $22 <> '' AND ($23 > preheated_through_seq OR (preheated_summary = '' AND $23 >= preheated_through_seq))
+		        THEN COALESCE($24::timestamptz, preheated_at)
+		        ELSE preheated_at
+		    END,
 		    carryover_summary = CASE WHEN $25 <> '' THEN $25 ELSE carryover_summary END,
 		    routing_meta = CASE WHEN $26::jsonb <> '{}'::jsonb THEN $26::jsonb ELSE routing_meta END,
 		    updated_at = now()
