@@ -5829,10 +5829,10 @@ func (s *AppState) ActivateAdminModel(ctx context.Context, modelID string) (prot
 		}
 		s.Models.Set(enabledModels)
 		if settingsErr == nil {
-			st := settings
+			st := CloneSystemSettingsDTO(settings)
 			s.AdminSettings.Set(&st)
 		} else if cur := s.AdminSettings.Peek(); cur != nil && activeID != "" {
-			cp := *cur
+			cp := CloneSystemSettingsDTO(*cur)
 			id := activeID
 			cp.DefaultChatModelID = &id
 			s.AdminSettings.Set(&cp)
@@ -5890,7 +5890,7 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		}
 		s.AdminUsers.Set(users)
 		s.AdminModels.Set(models)
-		st := settings
+		st := CloneSystemSettingsDTO(settings)
 		s.AdminSettings.Set(&st)
 		sm := CloneSystemSettingsV25Meta(sleepMeta)
 		s.AdminMemorySleep.Set(&sm)
@@ -5937,7 +5937,7 @@ func (s *AppState) UpdateAdminMemorySleep(ctx context.Context, cfg MemorySleepPo
 		meta.MemorySleep = &cp
 	}
 	s.dispatch(func() {
-		st := settings
+		st := CloneSystemSettingsDTO(settings)
 		s.AdminSettings.Set(&st)
 		sm := CloneSystemSettingsV25Meta(meta)
 		s.AdminMemorySleep.Set(&sm)
@@ -5978,7 +5978,7 @@ func (s *AppState) UpdateAdminOutboundSSRF(ctx context.Context, mode protocol.Ou
 		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 			return
 		}
-		st := updated
+		st := CloneSystemSettingsDTO(updated)
 		s.AdminSettings.Set(&st)
 	})
 	return updated, nil

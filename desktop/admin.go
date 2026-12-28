@@ -94,7 +94,11 @@ func renderAdminViewBody(sh *ShellUI) {
 					renderNavSidebarItem(sh, "系统", active == AdminTabSystem, 0, func() {
 						sh.AdminTab.Set(AdminTabSystem)
 						if sh.App != nil && sh.App.Client != nil {
-							go func() { _, _ = sh.App.LoadAdminWebSearchConfig(context.Background()) }()
+							go func() {
+								ctx := sh.App.SessionContext()
+								_, _, _ = sh.App.LoadAdminSystemSettings(ctx)
+								_, _ = sh.App.LoadAdminWebSearchConfig(ctx)
+							}()
 						}
 					})
 					renderNavSidebarItem(sh, "全站用量", active == AdminTabUsage, 0, func() {
@@ -673,18 +677,27 @@ func renderAdminModelsTab(sh *ShellUI) {
 			ContextCompactModelID: &cm,
 		}
 		go func(r protocol.UpdateSystemSettingsRequest, seq uint64, uid string, reqCtx context.Context) {
-			updated, err := sh.App.Client.AdminUpdateSettings(reqCtx, r)
+			updated, sleepMeta, err := sh.App.Client.AdminUpdateSettingsWithHealthRefresh(reqCtx, r, nil)
 			sh.App.RunOnUI(func() {
-				if !tabAlive.Load() || bgSaveSeq != seq || currentAccountID() != uid {
+				if bgSaveSeq != seq || currentAccountID() != uid {
 					return
 				}
 				if err != nil {
-					bgErrNote.Set("保存失败：" + formatAdminAPIError(err))
+					if tabAlive.Load() {
+						bgErrNote.Set("保存失败：" + formatAdminAPIError(err))
+					}
 					return
 				}
-				sh.App.AdminSettings.Set(&updated)
-				bgErrNote.Set("")
-				bgSavedNote.Set("已保存")
+				st := model.CloneSystemSettingsDTO(updated)
+				sh.App.AdminSettings.Set(&st)
+				if sleepMeta.MemorySleep != nil || sleepMeta.MemorySleepStatus != nil {
+					sm := model.CloneSystemSettingsV25Meta(sleepMeta)
+					sh.App.AdminMemorySleep.Set(&sm)
+				}
+				if tabAlive.Load() {
+					bgErrNote.Set("")
+					bgSavedNote.Set("已保存")
+				}
 			})
 		}(req, mySeq, startUID, sessCtx)
 	}
@@ -2975,7 +2988,8 @@ func renderAdminSettingsTab(sh *ShellUI) {
 								errNote.Set("保存失败：" + formatAdminAPIError(err))
 								return
 							}
-							sh.App.AdminSettings.Set(&updated)
+							st := model.CloneSystemSettingsDTO(updated)
+							sh.App.AdminSettings.Set(&st)
 							if sleepMeta.MemorySleep == nil {
 								cp := sleepCfg
 								sleepMeta.MemorySleep = &cp
@@ -3017,6 +3031,8 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							})
 						},
 					)
+					insetGroupDivider()
+					renderMemoryExtractHealthRow(sh)
 				})
 			})
 
@@ -3259,6 +3275,88 @@ func parseAdminUsageDateRange(fromStr, toStr string) (*time.Time, *time.Time, er
 
 func totalTokensFromSummary(sum protocol.TokenUsageSummary) int64 {
 	return sum.InputTokens + sum.OutputTokens + sum.CacheReadTokens + sum.CacheWriteTokens
+}
+
+// renderMemoryExtractHealthRow renders the D6 single-row "记忆提炼运行状态" indicator
+// inside the Admin -> 系统 -> 记忆长期治理 insetGroup (strictly admin-only).
+func renderMemoryExtractHealthRow(sh *ShellUI) {
+	healthMemo := ui.NewMemo(func() model.MemoryExtractHealthPresentation {
+		var health *protocol.MemoryExtractHealthDTO
+		if sh != nil && sh.App != nil && sh.App.AdminSettings != nil {
+			if cfg := sh.App.AdminSettings.Get(); cfg != nil {
+				health = cfg.MemoryExtractHealth
+			}
+		}
+		loc := time.Local
+		if sh != nil && sh.App != nil {
+			loc = model.LoadLocationOrLocal(sh.App.LocalTimezone())
+		}
+		return model.FormatMemoryExtractHealth(health, loc, time.Now())
+	})
+
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.MinHeight(48),
+		s.Padding(11, 16),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.Gap(14),
+	).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+			ui.Text("记忆提炼运行状态").Style(
+				s.FontSize(13.5),
+				s.FontWeight(s.Medium),
+				s.TextColor(s.Palette.Text),
+			)
+			ui.Show(func() bool {
+				p := healthMemo.Get()
+				return p.State == model.MemoryExtractHealthStateDegraded && p.Reason != ""
+			}, func() {
+				ui.Box().
+					Label("记忆提炼失败原因").
+					Tooltip(func() string {
+						return healthMemo.Get().Reason
+					}).
+					Style(s.Width(s.Fill), s.MinWidth(0)).
+					Children(func() {
+						ui.Text(func() string {
+							return healthMemo.Get().Reason
+						}).Style(
+							s.FontSize(12),
+							s.TextColor(reauthBadgeTextColor()),
+							s.LineHeight(1.4),
+							s.MaxLines(2),
+						)
+					})
+			})
+		})
+
+		ui.Row().Style(s.Align(s.Center), s.Justify(s.End), s.Gap(7), s.NoShrink(true)).Children(func() {
+			statusDot(textTertiaryColor()).Style(s.Dynamic(func() s.Attr {
+				switch healthMemo.Get().State {
+				case model.MemoryExtractHealthStateOK:
+					return s.Background(memoryHealthOKDotColor())
+				case model.MemoryExtractHealthStateDegraded:
+					return s.Background(s.Palette.Warning)
+				default:
+					return s.Background(textTertiaryColor())
+				}
+			}))
+			ui.Text(func() string {
+				return healthMemo.Get().StatusText
+			}).Style(
+				s.FontSize(12),
+				s.SingleLine(true),
+				tnumAttr(),
+				s.Dynamic(func() s.Attr {
+					if healthMemo.Get().State == model.MemoryExtractHealthStateDegraded {
+						return s.Of(s.FontWeight(s.Medium), s.TextColor(reauthBadgeTextColor()))
+					}
+					return s.TextColor(s.Palette.TextMuted)
+				}),
+			)
+		})
+	})
 }
 
 func renderAdminUsageTab(sh *ShellUI) {
