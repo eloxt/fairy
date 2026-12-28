@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -524,27 +523,8 @@ func TestV23_E2E_UnattendedExecution_ReadAuto_WriteForces2hApproval_AndUsageBill
 		t.Fatalf("update model pricing: %v", err)
 	}
 
-	// Connect Google OAuth (Calendar + Gmail) via admin settings + OAuth start/callback.
-	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
-		ClientID:     "google-client-id-v23",
-		ClientSecret: "google-client-secret-v23",
-		IsEnabled:    true,
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("config google oauth app: status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	resp, raw = env.doJSON(t, http.MethodPost, "/v1/connectors/oauth/google_all/start", token, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("start google oauth: status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	authURLStr := decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL
-	parsedURL, _ := url.Parse(authURLStr)
-	state := parsedURL.Query().Get("state")
-	cbResp, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=v23-code&state=" + url.QueryEscape(state))
-	if err != nil || cbResp.StatusCode != http.StatusOK {
-		t.Fatalf("oauth callback failed: err=%v resp=%v", err, cbResp)
-	}
-	cbResp.Body.Close()
+	// Connect dynamic MCP OAuth apps (Calendar + Mail).
+	apps := connectMockOAuthApps(t, env, token, up)
 
 	// Subscribe to /v1/sync/events for schedule_triggered verification.
 	userEvents, cancelEvents := startUserEventsStream(t, env.server.URL, token)
@@ -554,7 +534,7 @@ func TestV23_E2E_UnattendedExecution_ReadAuto_WriteForces2hApproval_AndUsageBill
 	env.app.SchedulerSvc.SetClock(clk)
 
 	// Create a daily 08:00 UTC schedule.
-	resp, raw = env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
 		BotID:       bot.ID,
 		Title:       "每日日程同步",
 		Instruction: "查看今天的 Google 日历并把摘要发给团队邮箱",
@@ -568,8 +548,8 @@ func TestV23_E2E_UnattendedExecution_ReadAuto_WriteForces2hApproval_AndUsageBill
 	sc := decodeEnvelope[protocol.ScheduleDTO](t, raw).Data
 
 	// Script unattended turn:
-	// Step 0: read-only google_calendar_list_events (MUST auto-execute!).
-	// Step 1: write gmail_send_message (MUST NOT execute silently; MUST produce 2-hour approval card!).
+	// Step 0: read-only calendar list (MUST auto-execute!).
+	// Step 1: write mail send (MUST NOT execute silently; MUST produce 2-hour approval card!).
 	// Step 2: after user approves -> final summary.
 	fp.Handler = func(_ context.Context, _ llm.StreamRequest, callIdx int) llm.FakeStreamStep {
 		switch callIdx {
@@ -577,7 +557,7 @@ func TestV23_E2E_UnattendedExecution_ReadAuto_WriteForces2hApproval_AndUsageBill
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "sched_cal_read",
-					Name:      "google_calendar_list_events",
+					Name:      apps.CalListTool,
 					Arguments: json.RawMessage(`{"max_results":5}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 1000, OutputTokens: 200},
@@ -587,7 +567,7 @@ func TestV23_E2E_UnattendedExecution_ReadAuto_WriteForces2hApproval_AndUsageBill
 				Chunks: []string{"已查看今日日历（含产品周会），请确认是否发送以下邮件摘要："},
 				ToolCalls: []llm.ToolCall{{
 					ID:        "sched_gmail_send",
-					Name:      "gmail_send_message",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"team@example.com","subject":"今日日程摘要","body":"10:00 产品周会"}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 1200, OutputTokens: 300},
@@ -985,11 +965,12 @@ func TestV23_E2E_V22R2_UnattendedMCPForceReadOnlyBoundary(t *testing.T) {
 		AllowPrivateForTests: true,
 	})
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/connections/mcp-servers", token, protocol.CreateMCPServerRequest{
-		Name:          "Shared Strict MCP",
-		EndpointURL:   mcpSrv.URL,
-		Transport:     protocol.MCPTransportStreamableHTTP,
-		AuthType:      protocol.MCPAuthNone,
-		ForceReadOnly: true,
+		Name:           "Shared Strict MCP",
+		EndpointURL:    mcpSrv.URL,
+		Transport:      protocol.MCPTransportStreamableHTTP,
+		AuthType:       protocol.MCPAuthNone,
+		AllowPrivateIP: true,
+		ForceReadOnly:  true,
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create shared mcp: status=%d body=%s", resp.StatusCode, string(raw))
@@ -1132,23 +1113,8 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 	fp := llm.NewFakeProvider()
 	env, token, bot := newV22TestEnv(t, fp, up, nil)
 
-	// Connect Google Gmail OAuth.
-	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
-		ClientID: "g-v23-r2", ClientSecret: "g-sec-v23-r2", IsEnabled: true,
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("upsert google oauth: status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	resp, raw = env.doJSON(t, http.MethodPost, "/v1/connectors/oauth/google_gmail/start", token, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("start gmail oauth: status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
-	cb, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c-r2&state=" + url.QueryEscape(u.Query().Get("state")))
-	if err != nil || cb.StatusCode != http.StatusOK {
-		t.Fatalf("oauth callback: err=%v resp=%v", err, cb)
-	}
-	cb.Body.Close()
+	// Connect dynamic MCP OAuth apps.
+	apps := connectMockOAuthApps(t, env, token, up)
 
 	userEvents, cancelEvents := startUserEventsStream(t, env.server.URL, token)
 	defer cancelEvents()
@@ -1163,7 +1129,7 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 				Chunks: []string{"请确认发送这封定时邮件："},
 				ToolCalls: []llm.ToolCall{{
 					ID:        "tc_sched_gmail",
-					Name:      "gmail_send_message",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"boss@example.com","subject":"日报","body":"今日进度正常"}`),
 				}},
 			}
@@ -1174,7 +1140,7 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 
 	// --- Part A (P0-1): Disable bot connector override AFTER scheduled 2h approval card is issued ---
 	runAt1 := clk.Now().Add(5 * time.Minute)
-	resp, raw = env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
 		BotID:       bot.ID,
 		Title:       "定时发日报 1",
 		Instruction: "发日报给老板",
@@ -1202,12 +1168,12 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 	_ = json.Unmarshal(bTrig1, &td1)
 	app1ID := *td1.ApprovalID
 
-	// Disable google_gmail override on this bot BEFORE approving the scheduled card!
-	resp, raw = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/oauth:google_gmail", token, protocol.UpdateBotConnectorRequest{
+	// Disable mail OAuth override on this bot BEFORE approving the scheduled card!
+	resp, raw = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/"+apps.MailSourceKey, token, protocol.UpdateBotConnectorRequest{
 		IsEnabled: false,
 	})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("disable bot gmail override: status=%d body=%s", resp.StatusCode, string(raw))
+		t.Fatalf("disable bot mail override: status=%d body=%s", resp.StatusCode, string(raw))
 	}
 
 	// Clicking approve MUST fail cleanly at ExecuteApprovedTool policy re-check with ZERO upstream sends!
@@ -1223,11 +1189,11 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 		t.Fatalf("P0-1: expected scheduled approval failed after bot connector disabled, got %+v", dec1.Approval)
 	}
 	if up.gmailSendCount.Load() != 0 {
-		t.Fatalf("P0-1: expected 0 upstream Gmail sends after bot connector disabled, got %d", up.gmailSendCount.Load())
+		t.Fatalf("P0-1: expected 0 upstream Mail sends after bot connector disabled, got %d", up.gmailSendCount.Load())
 	}
 
 	// --- Part B (P1-3): Disconnect OAuth cascade-cancels pending scheduled 2h card & finalizes message ---
-	resp, raw = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/oauth:google_gmail", token, protocol.UpdateBotConnectorRequest{
+	resp, raw = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/"+apps.MailSourceKey, token, protocol.UpdateBotConnectorRequest{
 		IsEnabled: true,
 	})
 	if resp.StatusCode != http.StatusOK {
@@ -1272,8 +1238,8 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 		t.Fatalf("GetToolApprovalByID app2: %v", err)
 	}
 
-	// Disconnect Gmail OAuth -> MUST cascade-cancel app2, broadcast approval.updated, and finalize assistant message!
-	resp, raw = env.doJSON(t, http.MethodDelete, "/v1/connectors/oauth/google_gmail", token, nil)
+	// Disconnect Mail OAuth -> MUST cascade-cancel app2, broadcast approval.updated, and finalize assistant message!
+	resp, raw = env.doJSON(t, http.MethodDelete, "/v1/connectors/oauth/"+apps.MailApp.ID, token, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("disconnect gmail: status=%d body=%s", resp.StatusCode, string(raw))
 	}
@@ -1300,7 +1266,7 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 	})
 	staleExecApp, _ := env.store.CreateToolApproval(ctx, store.ToolApproval{
 		UserID: owner.ID, BotID: bot.ID, MessageID: staleMsg.ID, Source: protocol.ToolApprovalSourceScheduled,
-		SourceKey: protocol.ConnectorGoogleGmail.SourceKey(), ToolCallID: "tc_stale_sched", ToolName: "gmail_send_message",
+		SourceKey: apps.MailSourceKey, ToolCallID: "tc_stale_sched", ToolName: apps.MailSendTool,
 		HumanTitle: "发送定时邮件", Status: protocol.ToolApprovalExecuting,
 		ExpiresAt: now.Add(114 * time.Minute), // 2h TTL still far in the future!
 		CreatedAt: now.Add(-6 * time.Minute), UpdatedAt: now.Add(-6 * time.Minute),
@@ -1312,7 +1278,7 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 	})
 	freshPendingApp, _ := env.store.CreateToolApproval(ctx, store.ToolApproval{
 		UserID: owner.ID, BotID: bot.ID, MessageID: freshPendingMsg.ID, Source: protocol.ToolApprovalSourceScheduled,
-		SourceKey: protocol.ConnectorGoogleGmail.SourceKey(), ToolCallID: "tc_pending_sched", ToolName: "gmail_send_message",
+		SourceKey: apps.MailSourceKey, ToolCallID: "tc_pending_sched", ToolName: apps.MailSendTool,
 		HumanTitle: "发送定时邮件2", Status: protocol.ToolApprovalPending,
 		ExpiresAt: now.Add(110 * time.Minute), // 1h50m remaining of 2h TTL!
 		CreatedAt: now.Add(-10 * time.Minute), UpdatedAt: now.Add(-10 * time.Minute),
@@ -1342,23 +1308,8 @@ func TestV23_E2E_Round1Fixes_UnattendedWriteBlock_DeleteCascade_AndWorkerReclaim
 	fp := llm.NewFakeProvider()
 	env, token, bot := newV22TestEnv(t, fp, up, nil)
 
-	// Connect Google Gmail OAuth so scheduled turn can trigger a 2-hour approval card.
-	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
-		ClientID: "g-r1-fix", ClientSecret: "g-r1-sec", IsEnabled: true,
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("upsert google oauth: status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	resp, raw = env.doJSON(t, http.MethodPost, "/v1/connectors/oauth/google_gmail/start", token, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("start gmail oauth: status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
-	cb, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c-r1&state=" + url.QueryEscape(u.Query().Get("state")))
-	if err != nil || cb.StatusCode != http.StatusOK {
-		t.Fatalf("oauth callback: err=%v resp=%v", err, cb)
-	}
-	cb.Body.Close()
+	// Connect dynamic MCP OAuth apps so scheduled turn can trigger a 2-hour approval card.
+	apps := connectMockOAuthApps(t, env, token, up)
 
 	userEvents, cancelEvents := startUserEventsStream(t, env.server.URL, token)
 	defer cancelEvents()
@@ -1368,7 +1319,7 @@ func TestV23_E2E_Round1Fixes_UnattendedWriteBlock_DeleteCascade_AndWorkerReclaim
 
 	// Unattended turn attempts BOTH:
 	// Step 0: prompt-injected schedule_create (P1-2: MUST be blocked with IsError and 0 new schedules!)
-	// Step 1: gmail_send_message (MUST create a 2h scheduled approval card!)
+	// Step 1: mail send (MUST create a 2h scheduled approval card!)
 	var sawScheduleCreateError atomic.Bool
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, callIdx int) llm.FakeStreamStep {
 		switch callIdx {
@@ -1390,7 +1341,7 @@ func TestV23_E2E_Round1Fixes_UnattendedWriteBlock_DeleteCascade_AndWorkerReclaim
 				Chunks: []string{"已生成定时邮件草稿，请确认："},
 				ToolCalls: []llm.ToolCall{{
 					ID:        "tc_gmail_del_cascade",
-					Name:      "gmail_send_message",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"ops@example.com","subject":"日报","body":"内容"}`),
 				}},
 			}
@@ -1399,7 +1350,7 @@ func TestV23_E2E_Round1Fixes_UnattendedWriteBlock_DeleteCascade_AndWorkerReclaim
 		}
 	}
 
-	resp, raw = env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
 		BotID:       bot.ID,
 		Title:       "每日安全巡检",
 		Instruction: "汇总今日安全巡检并发送邮件",

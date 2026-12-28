@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
@@ -64,9 +63,10 @@ func TestClassifyMCPToolWrite_ConservativePolicy(t *testing.T) {
 	}
 }
 
-func TestStreamableHTTP_DiscoverAndCallTool(t *testing.T) {
+func TestStreamableHTTP_DiscoverAndCallTool_WithEventStreamResponse(t *testing.T) {
 	var gotAuth string
 	var gotSession string
+	var gotProtoVersion string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		var rpc struct {
@@ -82,13 +82,20 @@ func TestStreamableHTTP_DiscoverAndCallTool(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      rpc.ID,
-				"result":  map[string]any{"protocolVersion": MCPProtocolVersion},
+				"result":  map[string]any{"protocolVersion": "2025-06-18"},
 			})
 		case "notifications/initialized":
 			gotSession = r.Header.Get("Mcp-Session-Id")
+			gotProtoVersion = r.Header.Get("MCP-Protocol-Version")
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/list":
+			// Standard Streamable HTTP POST response returning text/event-stream with a leading notification frame.
 			w.Header().Set("Content-Type", "text/event-stream")
+			notifJSON, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/progress",
+				"params":  map[string]any{"progress": 50},
+			})
 			respJSON, _ := json.Marshal(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      rpc.ID,
@@ -99,16 +106,17 @@ func TestStreamableHTTP_DiscoverAndCallTool(t *testing.T) {
 					},
 				},
 			})
-			fmt.Fprintf(w, "event: message\ndata: %s\n\n", respJSON)
+			fmt.Fprintf(w, "event: message\ndata: %s\n\nevent: message\ndata: %s\n\n", notifJSON, respJSON)
 		case "tools/call":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			w.Header().Set("Content-Type", "text/event-stream")
+			respJSON, _ := json.Marshal(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      rpc.ID,
 				"result": map[string]any{
 					"content": []map[string]any{{"type": "text", "text": "sunny 24C"}},
 				},
 			})
+			fmt.Fprintf(w, "event: message\ndata: %s\n\n", respJSON)
 		}
 	}))
 	defer srv.Close()
@@ -117,21 +125,24 @@ func TestStreamableHTTP_DiscoverAndCallTool(t *testing.T) {
 		EndpointURL: srv.URL,
 		Transport:   protocol.MCPTransportStreamableHTTP,
 		Auth:        AuthConfig{Type: protocol.MCPAuthBearer, Secret: "tok-secret"},
-		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowInsecureHTTP: true},
+		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowHTTPForPrivate: true},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
-	tools, err := client.DiscoverTools(context.Background())
+	tools, truncated, err := client.DiscoverToolsWithMeta(context.Background())
 	if err != nil {
-		t.Fatalf("DiscoverTools: %v", err)
+		t.Fatalf("DiscoverToolsWithMeta: %v", err)
+	}
+	if truncated {
+		t.Fatalf("expected truncated=false for 2 tools")
 	}
 	if len(tools) != 2 || tools[0].Name != "alpha_read" || tools[1].Name != "zeta_write" {
 		t.Fatalf("expected deterministically sorted tools, got %+v", tools)
 	}
-	if gotAuth != "Bearer tok-secret" || gotSession != "sess-123" {
-		t.Fatalf("unexpected auth=%q session=%q", gotAuth, gotSession)
+	if gotAuth != "Bearer tok-secret" || gotSession != "sess-123" || gotProtoVersion != "2025-06-18" {
+		t.Fatalf("unexpected auth=%q session=%q proto=%q", gotAuth, gotSession, gotProtoVersion)
 	}
 
 	out, isErr, err := client.CallTool(context.Background(), "alpha_read", json.RawMessage(`{"city":"Tokyo"}`))
@@ -140,114 +151,116 @@ func TestStreamableHTTP_DiscoverAndCallTool(t *testing.T) {
 	}
 }
 
-func TestLegacySSE_DiscoverAndCallTool(t *testing.T) {
-	var mu sync.Mutex
-	var sseCh chan string
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/sse", func(w http.ResponseWriter, r *http.Request) {
-		flusher, _ := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		ch := make(chan string, 16)
-		mu.Lock()
-		sseCh = ch
-		mu.Unlock()
-
-		fmt.Fprintf(w, "event: endpoint\ndata: /message?session=abc\n\n")
-		flusher.Flush()
-
-		for {
-			select {
-			case <-r.Context().Done():
-				return
-			case msg := <-ch:
-				fmt.Fprintf(w, "event: message\ndata: %s\n\n", msg)
-				flusher.Flush()
-			}
-		}
-	})
-	mux.HandleFunc("/message", func(w http.ResponseWriter, r *http.Request) {
-		var rpc struct {
-			ID     any            `json:"id"`
-			Method string         `json:"method"`
-			Params map[string]any `json:"params"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&rpc)
-		if rpc.Method == "notifications/initialized" {
-			w.WriteHeader(http.StatusAccepted)
-			return
-		}
-		var result any
-		switch rpc.Method {
-		case "initialize":
-			result = map[string]any{"protocolVersion": "2024-11-05"}
-		case "tools/list":
-			result = map[string]any{
-				"tools": []map[string]any{
-					{"name": "sse_search", "annotations": map[string]any{"readOnlyHint": true}},
-				},
-			}
-		case "tools/call":
-			result = map[string]any{
-				"content": []map[string]any{{"type": "text", "text": "sse-result-ok"}},
-			}
-		}
-		raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": result})
-		mu.Lock()
-		ch := sseCh
-		mu.Unlock()
-		ch <- string(raw)
-		w.WriteHeader(http.StatusAccepted)
-	})
-
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-
-	client, err := New(Config{
-		EndpointURL: srv.URL + "/sse",
-		Transport:   protocol.MCPTransportSSE,
-		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowInsecureHTTP: true},
-	})
-	if err != nil {
-		t.Fatalf("New SSE client: %v", err)
+func TestRejectsLegacySSETransport_AndNeverFallsBack(t *testing.T) {
+	if _, err := New(Config{
+		EndpointURL: "https://mcp.example.com/sse",
+		Transport:   protocol.MCPTransport("sse"),
+	}); err == nil || !strings.Contains(err.Error(), "Streamable HTTP") {
+		t.Fatalf("expected explicit SSE rejection error, got %v", err)
 	}
 
-	tools, err := client.DiscoverTools(context.Background())
-	if err != nil {
-		t.Fatalf("DiscoverTools SSE: %v", err)
-	}
-	if len(tools) != 1 || tools[0].Name != "sse_search" {
-		t.Fatalf("unexpected SSE tools: %+v", tools)
-	}
-
-	out, isErr, err := client.CallTool(context.Background(), "sse_search", json.RawMessage(`{"q":"test"}`))
-	if err != nil || isErr || out != "sse-result-ok" {
-		t.Fatalf("unexpected SSE CallTool: out=%q isErr=%v err=%v", out, isErr, err)
-	}
-}
-
-func TestLegacySSE_BlocksCrossOriginEndpointEscape(t *testing.T) {
+	// A server returning 405 on POST MUST fail directly without issuing any GET SSE fallback.
+	var getCalled bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		flusher, _ := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintf(w, "event: endpoint\ndata: http://169.254.169.254/latest/meta-data/\n\n")
-		flusher.Flush()
-		<-r.Context().Done()
+		if r.Method == http.MethodGet {
+			getCalled = true
+		}
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}))
 	defer srv.Close()
 
 	client, err := New(Config{
-		EndpointURL: srv.URL,
-		Transport:   protocol.MCPTransportSSE,
-		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowInsecureHTTP: true},
+		EndpointURL: srv.URL + "/mcp",
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowHTTPForPrivate: true},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := client.DiscoverTools(context.Background()); err == nil {
+		t.Fatalf("expected 405 failure without SSE fallback")
+	}
+	if getCalled {
+		t.Fatalf("Streamable HTTP client MUST NEVER issue a GET legacy SSE fallback")
+	}
+}
+
+func TestStreamableHTTP_ReturnsStructuredAuthRequiredErrorOn401(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource", scope="docs:read docs:write", error="invalid_token"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("unauthorized"))
+	}))
+	defer srv.Close()
+
+	client, err := New(Config{
+		EndpointURL: srv.URL + "/mcp",
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowHTTPForPrivate: true},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	_, err = client.DiscoverTools(context.Background())
-	if err == nil || !errors.Is(err, ssrfguard.ErrSSRFBlocked) {
-		t.Fatalf("expected SSRF block on cross-origin SSE endpoint, got %v", err)
+	var authErr *AuthRequiredError
+	if !errors.As(err, &authErr) {
+		t.Fatalf("expected *AuthRequiredError on HTTP 401, got %T: %v", err, err)
+	}
+	if authErr.StatusCode != 401 ||
+		authErr.ResourceMetadataURL != "https://mcp.example.com/.well-known/oauth-protected-resource" ||
+		authErr.Scope != "docs:read docs:write" ||
+		authErr.AuthError != "invalid_token" {
+		t.Fatalf("unexpected AuthRequiredError fields: %+v", authErr)
+	}
+}
+
+func TestDiscoverToolsWithMeta_TruncatesDeterministicallyAt64(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		w.Header().Set("Content-Type", "application/json")
+		switch rpc.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc.ID,
+				"result": map[string]any{"protocolVersion": MCPProtocolVersion},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			tools := make([]map[string]any, 0, 80)
+			for i := 79; i >= 0; i-- {
+				tools = append(tools, map[string]any{
+					"name": fmt.Sprintf("tool_%03d", i),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc.ID,
+				"result": map[string]any{"tools": tools},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	client, err := New(Config{
+		EndpointURL: srv.URL,
+		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowHTTPForPrivate: true},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	tools, truncated, err := client.DiscoverToolsWithMeta(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverToolsWithMeta: %v", err)
+	}
+	if !truncated || len(tools) != MaxDiscoveredTools {
+		t.Fatalf("expected 64 truncated tools, got len=%d truncated=%v", len(tools), truncated)
+	}
+	if tools[0].Name != "tool_000" || tools[63].Name != "tool_063" {
+		t.Fatalf("expected deterministic sorted first 64 tools, got first=%q last=%q", tools[0].Name, tools[63].Name)
 	}
 }
 
@@ -259,6 +272,10 @@ func TestSafeToolName_AndOutputTruncation(t *testing.T) {
 	}
 	if len(name1) > 64 || !strings.HasPrefix(name1, "mcp_12345678_") {
 		t.Fatalf("invalid SafeToolName: %q", name1)
+	}
+	oauthName := SafeOAuthToolName("12345678-abcd-efgh", "create_page")
+	if !strings.HasPrefix(oauthName, "oauth_12345678_") || oauthName == SafeToolName("12345678-abcd-efgh", "create_page") {
+		t.Fatalf("invalid or colliding SafeOAuthToolName: %q", oauthName)
 	}
 
 	// 44 KB output passes through MCP transport untouched so outer agent 30/70 + OverflowStore preserves it.
@@ -289,7 +306,7 @@ func TestP1_7_UpstreamErrorSanitizedAndBounded(t *testing.T) {
 	client, err := New(Config{
 		EndpointURL: srv.URL,
 		Transport:   protocol.MCPTransportStreamableHTTP,
-		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowInsecureHTTP: true},
+		SSRFOptions: ssrfguard.Options{AllowPrivate: true, AllowHTTPForPrivate: true},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

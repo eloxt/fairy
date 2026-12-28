@@ -25,11 +25,12 @@ func TestP1_3_ScheduledTurnCanExpandDeferredToolsViaToolSearch(t *testing.T) {
 		sawPrefixCap atomic.Bool
 	)
 
+	var oauthApps mockOAuthApps
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		// Auxiliary tool_search LLM router call
 		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "fast tool router") {
 			return llm.FakeStreamStep{
-				Chunks: []string{`{"tool_ids":["google_calendar_list_events"]}`},
+				Chunks: []string{`{"tool_ids":["` + oauthApps.CalListTool + `"]}`},
 				Usage:  llm.TokenUsage{InputTokens: 60, OutputTokens: 10},
 			}
 		}
@@ -53,7 +54,7 @@ func TestP1_3_ScheduledTurnCanExpandDeferredToolsViaToolSearch(t *testing.T) {
 			}
 		case 2:
 			for _, td := range req.Tools {
-				if td.Name == "google_calendar_list_events" {
+				if td.Name == oauthApps.CalListTool {
 					sawCalendar.Store(true)
 				}
 			}
@@ -70,7 +71,7 @@ func TestP1_3_ScheduledTurnCanExpandDeferredToolsViaToolSearch(t *testing.T) {
 	}
 
 	env, token, bot := newV24ATestEnv(t, fp, up, nil, nil)
-	connectV24AGoogle(t, env, token)
+	oauthApps = connectV24AOAuthApps(t, env, token, up)
 
 	// Seed an open topic segment so scheduled turn persists expanded LoadedTools back to topic_segments.
 	if _, err := env.store.CreateTopicSegment(context.Background(), store.TopicSegment{
@@ -98,7 +99,7 @@ func TestP1_3_ScheduledTurnCanExpandDeferredToolsViaToolSearch(t *testing.T) {
 		t.Fatalf("ExecuteScheduledTurn failed: res=%+v err=%v", res, err)
 	}
 	if !sawCalendar.Load() {
-		t.Fatalf("P1-3: expected scheduled turn to dynamically expand deferred connector tool google_calendar_list_events via tool_search")
+		t.Fatalf("P1-3: expected scheduled turn to dynamically expand deferred connector tool %s via tool_search", oauthApps.CalListTool)
 	}
 	if !sawSysDyn.Load() || sawPrefixCap.Load() {
 		t.Fatalf("expected CapabilityOverview in SystemDynamic (not SystemPrefix) for scheduled turn, dyn=%v prefixHasCap=%v", sawSysDyn.Load(), sawPrefixCap.Load())
@@ -110,7 +111,7 @@ func TestP1_3_ScheduledTurnCanExpandDeferredToolsViaToolSearch(t *testing.T) {
 	}
 	foundPersisted := false
 	for _, id := range openSeg.LoadedTools {
-		if id == "google_calendar_list_events" {
+		if id == oauthApps.CalListTool {
 			foundPersisted = true
 			break
 		}

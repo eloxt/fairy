@@ -2,62 +2,25 @@ package protocol
 
 import "time"
 
-// OAuthProvider enumerates admin-configured OAuth applications.
-type OAuthProvider string
-
-const (
-	OAuthProviderGoogle OAuthProvider = "google"
-	OAuthProviderNotion OAuthProvider = "notion"
-	OAuthProviderGitHub OAuthProvider = "github"
-)
-
-func (p OAuthProvider) IsValid() bool {
-	return p == OAuthProviderGoogle || p == OAuthProviderNotion || p == OAuthProviderGitHub
+// OAuthAppSourceKey returns the canonical bot/approval source key for a dynamic OAuth connector app.
+func OAuthAppSourceKey(appID string) string {
+	return "oauth:" + appID
 }
 
-// OAuthConnectorKey enumerates user-level curated OAuth connector rows.
-type OAuthConnectorKey string
-
-const (
-	ConnectorGoogleCalendar OAuthConnectorKey = "google_calendar"
-	ConnectorGoogleGmail    OAuthConnectorKey = "google_gmail"
-	ConnectorGoogleAll      OAuthConnectorKey = "google_all" // start-only shortcut authorizing both calendar & gmail
-	ConnectorNotion         OAuthConnectorKey = "notion"
-	ConnectorGitHub         OAuthConnectorKey = "github"
-)
-
-func (k OAuthConnectorKey) IsStoredConnector() bool {
-	switch k {
-	case ConnectorGoogleCalendar, ConnectorGoogleGmail, ConnectorNotion, ConnectorGitHub:
-		return true
-	default:
-		return false
-	}
-}
-
-func (k OAuthConnectorKey) Provider() OAuthProvider {
-	switch k {
-	case ConnectorGoogleCalendar, ConnectorGoogleGmail, ConnectorGoogleAll:
-		return OAuthProviderGoogle
-	case ConnectorNotion:
-		return OAuthProviderNotion
-	case ConnectorGitHub:
-		return OAuthProviderGitHub
-	default:
-		return ""
-	}
-}
-
-func (k OAuthConnectorKey) SourceKey() string {
-	return "oauth:" + string(k)
-}
-
+// OAuthConnectionStatus enumerates per-user OAuth connector lifecycle states.
 type OAuthConnectionStatus string
 
 const (
+	OAuthStatusNotConnected OAuthConnectionStatus = "not_connected"
 	OAuthStatusConnected    OAuthConnectionStatus = "connected"
 	OAuthStatusNeedsReauth  OAuthConnectionStatus = "needs_reauth"
-	OAuthStatusDisconnected OAuthConnectionStatus = "disconnected"
+	OAuthStatusError        OAuthConnectionStatus = "error"
+)
+
+// OAuthConfigMode enumerates admin configuration modes for a dynamic OAuth connector app.
+const (
+	OAuthConfigModeAuto   = "auto"
+	OAuthConfigModeManual = "manual"
 )
 
 type MCPScope string
@@ -71,11 +34,10 @@ type MCPTransport string
 
 const (
 	MCPTransportStreamableHTTP MCPTransport = "streamable_http"
-	MCPTransportSSE            MCPTransport = "sse"
 )
 
 func (t MCPTransport) IsValid() bool {
-	return t == MCPTransportStreamableHTTP || t == MCPTransportSSE
+	return t == MCPTransportStreamableHTTP
 }
 
 type MCPAuthType string
@@ -117,25 +79,88 @@ type MCPToolMeta struct {
 	Annotations *MCPToolAnnotations `json:"annotations,omitempty"`
 }
 
-type AdminOAuthAppDTO struct {
-	Provider           OAuthProvider `json:"provider"`
-	DisplayName        string        `json:"display_name"`
-	ClientID           string        `json:"client_id"`
-	HasClientSecret    bool          `json:"has_client_secret"`
-	ClientSecretMasked string        `json:"client_secret_masked,omitempty"`
-	CallbackURL        string        `json:"callback_url"`
-	IsEnabled          bool          `json:"is_enabled"`
-	UpdatedAt          *time.Time    `json:"updated_at,omitempty"`
+// AdminOAuthConnectorAppDTO represents an admin-managed dynamic OAuth 2.1 Streamable HTTP MCP connector app.
+type AdminOAuthConnectorAppDTO struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Description    string `json:"description"`
+	Icon           string `json:"icon"`  // 16 scene symbols (default "spark")
+	Color          string `json:"color"` // 11 preset colors (default "emerald")
+	MCPEndpointURL string `json:"mcp_endpoint_url"`
+	AllowPrivateIP bool   `json:"allow_private_ip"`
+	ConfigMode     string `json:"config_mode"`  // "auto" | "manual"
+	CallbackURL    string `json:"callback_url"` // fixed unified callback {PUBLIC_BASE_URL}/v1/oauth/callback
+
+	// Manual / pre-registered client credentials (secrets are never returned in plaintext)
+	ManualClientID        string   `json:"manual_client_id,omitempty"`
+	HasManualClientSecret bool     `json:"has_manual_client_secret"`
+	ManualAuthEndpoint    string   `json:"manual_auth_endpoint,omitempty"`
+	ManualTokenEndpoint   string   `json:"manual_token_endpoint,omitempty"`
+	ManualScopes          []string `json:"manual_scopes,omitempty"`
+
+	// Discovery & DCR summary (read-only for admin UI)
+	AuthMode              string `json:"auth_mode"` // "auto_dcr" | "manual" | "hybrid"
+	HasDCRClient          bool   `json:"has_dcr_client"`
+	ResolvedAuthEndpoint  string `json:"resolved_auth_endpoint,omitempty"`
+	ResolvedTokenEndpoint string `json:"resolved_token_endpoint,omitempty"`
+	ResolvedSupportsDCR   bool   `json:"resolved_supports_dcr"`
+
+	ForceReadOnly      bool       `json:"force_read_only"`
+	IsEnabled          bool       `json:"is_enabled"`
+	SortOrder          int        `json:"sort_order"`
+	ConnectedUserCount int        `json:"connected_user_count"`
+	LastTestStatus     string     `json:"last_test_status,omitempty"` // "" | "ok" | "failed"
+	LastTestError      string     `json:"last_test_error,omitempty"`
+	LastTestedAt       *time.Time `json:"last_tested_at,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
+
+// AdminOAuthAppDTO is an alias aligned with UI/UX V5.3 DTO naming.
+type AdminOAuthAppDTO = AdminOAuthConnectorAppDTO
 
 type AdminOAuthAppsResponse struct {
-	Apps []AdminOAuthAppDTO `json:"apps"`
+	CallbackURL string                      `json:"callback_url"`
+	Apps        []AdminOAuthConnectorAppDTO `json:"apps"`
 }
 
-type UpsertOAuthAppRequest struct {
-	ClientID     string `json:"client_id"`
-	ClientSecret string `json:"client_secret,omitempty"`
-	IsEnabled    bool   `json:"is_enabled"`
+type UpsertAdminOAuthConnectorAppRequest struct {
+	Name                string   `json:"name"`                          // required, 1-40 runes
+	Description         string   `json:"description,omitempty"`         // optional, <= 80 runes
+	Icon                string   `json:"icon,omitempty"`                // ValidBotAvatarIcons, default "spark"
+	Color               string   `json:"color,omitempty"`               // ValidBotAvatarColors, default "emerald"
+	MCPEndpointURL      string   `json:"mcp_endpoint_url"`              // required Streamable HTTP MCP URL
+	AllowPrivateIP      bool     `json:"allow_private_ip"`              // default false
+	ConfigMode          string   `json:"config_mode,omitempty"`         // "auto" (default) | "manual"
+	ManualClientID      string   `json:"manual_client_id,omitempty"`    // optional in auto, required in manual
+	ManualClientSecret  string   `json:"manual_client_secret,omitempty"` // empty on edit preserves stored secret
+	ClearManualSecret   bool     `json:"clear_manual_secret,omitempty"`  // explicitly clears stored secret
+	ManualAuthEndpoint  string   `json:"manual_auth_endpoint,omitempty"`
+	ManualTokenEndpoint string   `json:"manual_token_endpoint,omitempty"`
+	ManualScopes        []string `json:"manual_scopes,omitempty"`
+	ForceReadOnly       bool     `json:"force_read_only"`
+	IsEnabled           *bool    `json:"is_enabled,omitempty"`
+	SortOrder           *int     `json:"sort_order,omitempty"`
+}
+
+// UpsertOAuthAppRequest is a compatibility alias for UpsertAdminOAuthConnectorAppRequest.
+type UpsertOAuthAppRequest = UpsertAdminOAuthConnectorAppRequest
+
+// Compatibility type aliases retained with zero hardcoded provider/key constants so unmodified
+// sibling packages compiling in the shared workspace remain buildable while desktop V2.6 lands.
+type OAuthProvider = string
+type OAuthConnectorKey = string
+
+type TestOAuthConnectorAppResponse struct {
+	OK                    bool     `json:"ok"`
+	AuthMode              string   `json:"auth_mode,omitempty"` // "auto_dcr" | "manual" | "hybrid"
+	AuthorizationEndpoint string   `json:"authorization_endpoint,omitempty"`
+	TokenEndpoint         string   `json:"token_endpoint,omitempty"`
+	SupportsDCR           bool     `json:"supports_dcr"`
+	RequiresManualClient  bool     `json:"requires_manual_client,omitempty"`
+	DiscoveredScopes      []string `json:"discovered_scopes,omitempty"`
+	Message               string   `json:"message,omitempty"`
+	Error                 string   `json:"error,omitempty"`
 }
 
 type PersonalMCPPolicyDTO struct {
@@ -150,6 +175,7 @@ type MCPServerDTO struct {
 	Description      string       `json:"description"`
 	EndpointURL      string       `json:"endpoint_url"`
 	Transport        MCPTransport `json:"transport"`
+	AllowPrivateIP   bool         `json:"allow_private_ip"`
 	AuthType         MCPAuthType  `json:"auth_type"`
 	AuthHeaderName   string       `json:"auth_header_name,omitempty"`
 	HasAuthSecret    bool         `json:"has_auth_secret"`
@@ -173,6 +199,7 @@ type CreateMCPServerRequest struct {
 	Description    string            `json:"description,omitempty"`
 	EndpointURL    string            `json:"endpoint_url"`
 	Transport      MCPTransport      `json:"transport,omitempty"`
+	AllowPrivateIP bool              `json:"allow_private_ip,omitempty"`
 	AuthType       MCPAuthType       `json:"auth_type,omitempty"`
 	AuthHeaderName string            `json:"auth_header_name,omitempty"`
 	AuthSecret     string            `json:"auth_secret,omitempty"`
@@ -186,6 +213,7 @@ type UpdateMCPServerRequest struct {
 	Description    *string           `json:"description,omitempty"`
 	EndpointURL    *string           `json:"endpoint_url,omitempty"`
 	Transport      *MCPTransport     `json:"transport,omitempty"`
+	AllowPrivateIP *bool             `json:"allow_private_ip,omitempty"`
 	AuthType       *MCPAuthType      `json:"auth_type,omitempty"`
 	AuthHeaderName *string           `json:"auth_header_name,omitempty"`
 	AuthSecret     *string           `json:"auth_secret,omitempty"`
@@ -199,6 +227,7 @@ type TestMCPServerRequest struct {
 	Name           string            `json:"name,omitempty"`
 	EndpointURL    string            `json:"endpoint_url"`
 	Transport      MCPTransport      `json:"transport,omitempty"`
+	AllowPrivateIP bool              `json:"allow_private_ip,omitempty"`
 	AuthType       MCPAuthType       `json:"auth_type,omitempty"`
 	AuthHeaderName string            `json:"auth_header_name,omitempty"`
 	AuthSecret     string            `json:"auth_secret,omitempty"`
@@ -220,30 +249,43 @@ type UpdateSharedMCPPreferenceRequest struct {
 }
 
 type UserOAuthConnectorItemDTO struct {
-	ConnectorKey OAuthConnectorKey     `json:"connector_key"`
-	Provider     OAuthProvider         `json:"provider"`
-	SourceKey    string                `json:"source_key"`
-	DisplayName  string                `json:"display_name"`
-	Description  string                `json:"description"`
-	Status       OAuthConnectionStatus `json:"status"`
-	AccountLabel string                `json:"account_label,omitempty"`
-	LastError    string                `json:"last_error,omitempty"`
-	UpdatedAt    *time.Time            `json:"updated_at,omitempty"`
+	AppID          string                `json:"app_id"`
+	SourceKey      string                `json:"source_key"` // "oauth:<app_id>"
+	Name           string                `json:"name"`
+	Description    string                `json:"description"`
+	Icon           string                `json:"icon"`
+	Color          string                `json:"color"`
+	AllowPrivateIP bool                  `json:"allow_private_ip"`
+	ForceReadOnly  bool                  `json:"force_read_only"`
+	Status         OAuthConnectionStatus `json:"status"` // "not_connected" | "connected" | "needs_reauth" | "error"
+	AccountLabel   string                `json:"account_label,omitempty"`
+	ToolCount      int                   `json:"tool_count"`
+	ToolsTruncated bool                  `json:"tools_truncated,omitempty"`
+	LastSyncedAt   *time.Time            `json:"last_synced_at,omitempty"`
+	LastError      string                `json:"last_error,omitempty"`
+	UpdatedAt      *time.Time            `json:"updated_at,omitempty"`
+}
+
+type SyncOAuthConnectorToolsResponse struct {
+	OK             bool                      `json:"ok"`
+	ToolCount      int                       `json:"tool_count"`
+	ToolsTruncated bool                      `json:"tools_truncated,omitempty"`
+	Message        string                    `json:"message,omitempty"`
+	Connector      UserOAuthConnectorItemDTO `json:"connector"`
 }
 
 type ConnectionsOverviewResponse struct {
-	OAuthConnectors     []UserOAuthConnectorItemDTO `json:"oauth_connectors"`
-	CanConnectGoogleAll bool                        `json:"can_connect_google_all"`
-	SharedMCPServers    []MCPServerDTO              `json:"shared_mcp_servers"`
-	PersonalMCPServers  []MCPServerDTO              `json:"personal_mcp_servers"`
-	PersonalPolicy      PersonalMCPPolicyDTO        `json:"personal_policy"`
+	OAuthConnectors    []UserOAuthConnectorItemDTO `json:"oauth_connectors"`
+	SharedMCPServers   []MCPServerDTO              `json:"shared_mcp_servers"`
+	PersonalMCPServers []MCPServerDTO              `json:"personal_mcp_servers"`
+	PersonalPolicy     PersonalMCPPolicyDTO        `json:"personal_policy"`
 }
 
 type StartOAuthResponse struct {
-	AuthorizeURL  string              `json:"authorize_url"`
-	Provider      OAuthProvider       `json:"provider"`
-	ConnectorKeys []OAuthConnectorKey `json:"connector_keys"`
-	ExpiresAt     time.Time           `json:"expires_at"`
+	AppID          string    `json:"app_id"`
+	AuthorizeURL   string    `json:"authorize_url"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	AllowPrivateIP bool      `json:"allow_private_ip"`
 }
 
 type BotConnectorKind string
@@ -255,12 +297,15 @@ const (
 )
 
 type BotConnectorItemDTO struct {
-	SourceKey    string           `json:"source_key"`
-	Kind         BotConnectorKind `json:"kind"`
-	DisplayName  string           `json:"display_name"`
-	Description  string           `json:"description,omitempty"`
-	AccountLabel string           `json:"account_label,omitempty"`
-	IsEnabled    bool             `json:"is_enabled"`
+	SourceKey      string           `json:"source_key"`
+	Kind           BotConnectorKind `json:"kind"`
+	DisplayName    string           `json:"display_name"`
+	Description    string           `json:"description,omitempty"`
+	Icon           string           `json:"icon,omitempty"`
+	Color          string           `json:"color,omitempty"`
+	AccountLabel   string           `json:"account_label,omitempty"`
+	AllowPrivateIP bool             `json:"allow_private_ip,omitempty"`
+	IsEnabled      bool             `json:"is_enabled"`
 }
 
 type BotConnectorsResponse struct {
@@ -319,6 +364,8 @@ type ToolApprovalDTO struct {
 	Source               ToolApprovalSource     `json:"source"`
 	SourceKey            string                 `json:"source_key"`
 	ServiceLabel         string                 `json:"service_label"`
+	Icon                 string                 `json:"icon,omitempty"`
+	Color                string                 `json:"color,omitempty"`
 	ToolCallID           string                 `json:"tool_call_id"`
 	ToolName             string                 `json:"tool_name"`
 	HumanTitle           string                 `json:"human_title"`

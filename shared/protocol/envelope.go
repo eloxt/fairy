@@ -23,6 +23,7 @@ const (
 	ErrBotBusy              ErrorCode = "ERR_BOT_BUSY"
 	ErrDefaultBotProtected  ErrorCode = "ERR_DEFAULT_BOT_PROTECTED"
 	ErrMemoryBudgetExceeded ErrorCode = "ERR_MEMORY_BUDGET_EXCEEDED"
+	ErrOAuthConfigRequired  ErrorCode = "ERR_OAUTH_CONFIG_REQUIRED"
 )
 
 // APIError is the structured error payload returned in APIResponse.

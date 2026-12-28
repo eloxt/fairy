@@ -411,3 +411,45 @@ func TestEmbeddedMigration0013V25AMemorySleepAndProactive(t *testing.T) {
 	}
 }
 
+func TestEmbeddedMigration0014V26MCPStreamableOAuthSSRF(t *testing.T) {
+	raw, err := Files.ReadFile("0014_v26_mcp_streamable_oauth_ssrf.sql")
+	if err != nil {
+		t.Fatalf("read 0014_v26_mcp_streamable_oauth_ssrf.sql: %v", err)
+	}
+	sql := string(raw)
+	if strings.Contains(strings.ToUpper(sql), "CREATE EXTENSION") {
+		t.Errorf("0014_v26_mcp_streamable_oauth_ssrf.sql must not introduce any CREATE EXTENSION statements")
+	}
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS allow_private_ip BOOLEAN NOT NULL DEFAULT FALSE",
+		"WHERE transport = 'sse'",
+		"已移除 SSE 连接方式，请确认服务端支持 Streamable HTTP 后重新测试并启用",
+		"mcp_servers_transport_check",
+		"CHECK (transport = 'streamable_http')",
+		"column_name = 'connector_key'",
+		"DROP TABLE IF EXISTS oauth_apps CASCADE",
+		"DELETE FROM bot_connector_overrides",
+		"'oauth:google_calendar'",
+		"'oauth:google_all'",
+		"UPDATE tool_approvals",
+		"CREATE TABLE IF NOT EXISTS oauth_connector_apps",
+		"icon                           TEXT        NOT NULL DEFAULT 'spark'",
+		"color                          TEXT        NOT NULL DEFAULT 'emerald'",
+		"CHECK (config_mode IN ('auto', 'manual'))",
+		"CREATE TABLE IF NOT EXISTS user_oauth_connections",
+		"discovered_tools_json",
+		"tools_truncated",
+		"UNIQUE (user_id, app_id)",
+		"CREATE TABLE IF NOT EXISTS oauth_states",
+		"nonce              TEXT        NOT NULL DEFAULT ''",
+		"code_verifier_enc",
+		"idx_oauth_states_expires_at",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0014_v26_mcp_streamable_oauth_ssrf.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+

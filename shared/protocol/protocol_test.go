@@ -417,14 +417,67 @@ func TestV18UserAvatarChangePasswordAndUserUpdatedSerialization(t *testing.T) {
 }
 
 func TestV22ConnectorsMCPAndApprovalsSerialization(t *testing.T) {
-	if !OAuthProviderGoogle.IsValid() || !OAuthProviderNotion.IsValid() || !OAuthProviderGitHub.IsValid() || OAuthProvider("slack").IsValid() {
-		t.Fatal("unexpected OAuthProvider validation")
+	if !MCPTransportStreamableHTTP.IsValid() || MCPTransport("sse").IsValid() {
+		t.Fatal("unexpected MCPTransport validation: only streamable_http must be valid")
 	}
-	if ConnectorGoogleCalendar.SourceKey() != "oauth:google_calendar" || ConnectorGoogleGmail.SourceKey() != "oauth:google_gmail" {
-		t.Fatal("unexpected google source keys")
+	if OAuthConfigModeAuto != "auto" || OAuthConfigModeManual != "manual" {
+		t.Fatal("unexpected OAuthConfigMode constants")
+	}
+	appID := "app-uuid-1"
+	if OAuthAppSourceKey(appID) != "oauth:app-uuid-1" {
+		t.Fatalf("unexpected OAuthAppSourceKey: %s", OAuthAppSourceKey(appID))
 	}
 	if MCPSourceKey("srv-1") != "mcp:srv-1" {
 		t.Fatal("unexpected MCP source key")
+	}
+	if ErrOAuthConfigRequired != "ERR_OAUTH_CONFIG_REQUIRED" {
+		t.Fatalf("unexpected ErrOAuthConfigRequired: %s", ErrOAuthConfigRequired)
+	}
+
+	adminApp := AdminOAuthConnectorAppDTO{
+		ID:             appID,
+		Name:           "团队文档",
+		Description:    "访问团队知识库",
+		Icon:           "book",
+		Color:          "sky",
+		MCPEndpointURL: "https://mcp.example.com/mcp",
+		AllowPrivateIP: true,
+		ConfigMode:     OAuthConfigModeAuto,
+		CallbackURL:    "https://fairy.example.com/v1/oauth/callback",
+		AuthMode:       "auto_dcr",
+		IsEnabled:      true,
+	}
+	rawApp, err := json.Marshal(adminApp)
+	if err != nil {
+		t.Fatalf("marshal AdminOAuthConnectorAppDTO: %v", err)
+	}
+	var decodedApp AdminOAuthConnectorAppDTO
+	if err := json.Unmarshal(rawApp, &decodedApp); err != nil {
+		t.Fatalf("unmarshal AdminOAuthConnectorAppDTO: %v", err)
+	}
+	if decodedApp.Icon != "book" || decodedApp.Color != "sky" || !decodedApp.AllowPrivateIP || decodedApp.ConfigMode != OAuthConfigModeAuto {
+		t.Fatalf("unexpected decoded AdminOAuthConnectorAppDTO: %+v", decodedApp)
+	}
+
+	botConn := BotConnectorItemDTO{
+		SourceKey:      OAuthAppSourceKey(appID),
+		Kind:           BotConnectorKindOAuth,
+		DisplayName:    "团队文档",
+		Icon:           "book",
+		Color:          "sky",
+		IsEnabled:      true,
+		AllowPrivateIP: true,
+	}
+	rawBotConn, err := json.Marshal(botConn)
+	if err != nil {
+		t.Fatalf("marshal BotConnectorItemDTO: %v", err)
+	}
+	var decodedBotConn BotConnectorItemDTO
+	if err := json.Unmarshal(rawBotConn, &decodedBotConn); err != nil {
+		t.Fatalf("unmarshal BotConnectorItemDTO: %v", err)
+	}
+	if decodedBotConn.Icon != "book" || decodedBotConn.Color != "sky" || !decodedBotConn.AllowPrivateIP {
+		t.Fatalf("unexpected decoded BotConnectorItemDTO: %+v", decodedBotConn)
 	}
 
 	approval := ToolApprovalDTO{
@@ -433,14 +486,15 @@ func TestV22ConnectorsMCPAndApprovalsSerialization(t *testing.T) {
 		BotID:        "bot-1",
 		MessageID:    "msg-1",
 		Source:       ToolApprovalSourceChat,
-		SourceKey:    ConnectorGoogleCalendar.SourceKey(),
-		ServiceLabel: "Google 日历",
+		SourceKey:    OAuthAppSourceKey(appID),
+		ServiceLabel: "团队文档",
+		Icon:         "book",
+		Color:        "sky",
 		ToolCallID:   "call-1",
-		ToolName:     "google_calendar_create_event",
-		HumanTitle:   "在 Google 日历创建日程",
+		ToolName:     "oauth_appuuid1_create_page",
+		HumanTitle:   "在团队文档中创建页面",
 		HumanFields: []ToolApprovalFieldDTO{
-			{Label: "日程标题", Value: "产品评审"},
-			{Label: "时间", Value: "明天 10:00–11:00"},
+			{Label: "标题", Value: "产品评审"},
 		},
 		RiskLevel: ToolApprovalRiskWrite,
 		Status:    ToolApprovalPending,
@@ -458,8 +512,31 @@ func TestV22ConnectorsMCPAndApprovalsSerialization(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("unmarshal MessageDTO with approvals: %v", err)
 	}
-	if decoded.Status != MessageStatusAwaitingApproval || len(decoded.Approvals) != 1 || decoded.Approvals[0].HumanTitle != "在 Google 日历创建日程" {
+	if decoded.Status != MessageStatusAwaitingApproval || len(decoded.Approvals) != 1 || decoded.Approvals[0].Icon != "book" || decoded.Approvals[0].Color != "sky" {
 		t.Fatalf("unexpected decoded message: %+v", decoded)
+	}
+
+	connEvt := UserEventEnvelope{
+		Event:  UserEventConnectionUpdated,
+		UserID: "u-1",
+		Data: ConnectionUpdatedEventData{
+			Kind:      "oauth",
+			AppID:     appID,
+			SourceKey: OAuthAppSourceKey(appID),
+			Status:    string(OAuthStatusConnected),
+		},
+	}
+	rawConnEvt, err := json.Marshal(connEvt)
+	if err != nil {
+		t.Fatalf("marshal connection_updated event: %v", err)
+	}
+	var connEvtMap map[string]any
+	if err := json.Unmarshal(rawConnEvt, &connEvtMap); err != nil {
+		t.Fatalf("unmarshal connection_updated event: %v", err)
+	}
+	dataMap := connEvtMap["data"].(map[string]any)
+	if dataMap["app_id"] != appID {
+		t.Fatalf("expected app_id %q in connection_updated event, got %+v", appID, dataMap)
 	}
 
 	evt := UserEventEnvelope{
