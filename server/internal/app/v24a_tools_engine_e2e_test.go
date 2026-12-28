@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,7 +13,6 @@ import (
 	"github.com/eloxt/fairy/server/internal/app"
 	"github.com/eloxt/fairy/server/internal/chat"
 	"github.com/eloxt/fairy/server/internal/config"
-	"github.com/eloxt/fairy/server/internal/connector"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -36,7 +34,6 @@ func newV24ATestEnv(
 		Mode:                   config.ModeAll,
 		JWTSecret:              "v24a-e2e-test-secret-key-32bytes!",
 		PublicBaseURL:          "https://fairy.test.local",
-		AllowPrivateSharedMCP:  true,
 		AccessTokenTTL:         15 * time.Minute,
 		RefreshTokenTTL:        30 * 24 * time.Hour,
 		LoginRateLimitMax:      200,
@@ -59,16 +56,9 @@ func newV24ATestEnv(
 	router.RegisterProvider(protocol.ProviderGemini, fp)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
-	var endpoints connector.Endpoints
-	if up != nil {
-		endpoints = up.endpoints
-	} else {
-		endpoints = connector.DefaultEndpoints()
-	}
-
+	_ = up
 	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
 		LLMRouter:           router,
-		ConnectorEndpoints:  endpoints,
 		WebSearchHTTPClient: searchClient,
 		WebFetchHTTPClient:  fetchClient,
 		LegacyEagerTools:    false, // Production V2.4-A lazy mode
@@ -120,34 +110,9 @@ func newV24ATestEnv(
 	return env, token, bots[0]
 }
 
-func connectV24AGoogle(t *testing.T, env *testEnv, token string) {
+func connectV24AOAuthApps(t *testing.T, env *testEnv, token string, up *v22MockUpstream) mockOAuthApps {
 	t.Helper()
-	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
-		ClientID:     "mock-google-client-id",
-		ClientSecret: "mock-google-client-secret",
-		IsEnabled:    true,
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("upsert google oauth app status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	resp, raw = env.doJSON(t, http.MethodPost, "/v1/connectors/oauth/google_all/start", token, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("start google oauth status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	startResp := decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data
-	u, err := url.Parse(startResp.AuthorizeURL)
-	if err != nil {
-		t.Fatalf("parse authorize url: %v", err)
-	}
-	state := u.Query().Get("state")
-	cbResp, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=fake-code&state=" + url.QueryEscape(state))
-	if err != nil {
-		t.Fatalf("oauth callback: %v", err)
-	}
-	cbResp.Body.Close()
-	if cbResp.StatusCode != http.StatusOK {
-		t.Fatalf("oauth callback status=%d", cbResp.StatusCode)
-	}
+	return connectMockOAuthApps(t, env, token, up)
 }
 
 func toolNames(defs []llm.ToolDefinition) map[string]bool {
@@ -173,12 +138,13 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	)
 
 	var mainStep atomic.Int32
+	var oauthApps mockOAuthApps
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		// Auxiliary tool_search LLM ranking call (DisableThinking=true, no tools)
 		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "fast tool router") {
 			toolSearchLLMUsed.Store(true)
 			return llm.FakeStreamStep{
-				Chunks: []string{`{"tool_ids":["google_calendar_list_events"]}`},
+				Chunks: []string{`{"tool_ids":["` + oauthApps.CalListTool + `"]}`},
 				Usage:  llm.TokenUsage{InputTokens: 80, OutputTokens: 12},
 			}
 		}
@@ -229,7 +195,7 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	}
 
 	env, token, bot := newV24ATestEnv(t, fp, up, nil, nil)
-	connectV24AGoogle(t, env, token)
+	oauthApps = connectV24AOAuthApps(t, env, token, up)
 
 	// Turn 1
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
@@ -241,7 +207,7 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
 
-	// 1. Minimal core set: web_search unconfigured -> strictly 5 core tools (no schedule_*, no google_calendar_*, no web_search).
+	// 1. Minimal core set: web_search unconfigured -> strictly 5 core tools (no schedule_*, no calendar/mail OAuth tools, no web_search).
 	if len(turn1Step0Tools) != 5 {
 		t.Fatalf("expected 5 always-loaded core tools when web_search unconfigured, got %d: %v", len(turn1Step0Tools), turn1Step0Tools)
 	}
@@ -250,7 +216,7 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 			t.Fatalf("expected core tool %q in step 0, got %v", want, turn1Step0Tools)
 		}
 	}
-	for _, forbid := range []string{"web_search", "web_fetch", "schedule_list", "google_calendar_list_events", "gmail_send_message", "approval_decide"} {
+	for _, forbid := range []string{"web_search", "web_fetch", "schedule_list", oauthApps.CalListTool, oauthApps.MailSendTool, "approval_decide"} {
 		if turn1Step0Tools[forbid] {
 			t.Fatalf("did not expect deferred/hidden tool %q in step 0, got %v", forbid, turn1Step0Tools)
 		}
@@ -266,8 +232,8 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	if !sawSelfHealMsg.Load() {
 		t.Fatalf("expected silent self-heal response for deferred schedule_list call")
 	}
-	if !turn1Step1Tools["google_calendar_list_events"] {
-		t.Fatalf("expected google_calendar_list_events loaded after tool_search, got %v", turn1Step1Tools)
+	if !turn1Step1Tools[oauthApps.CalListTool] {
+		t.Fatalf("expected %s loaded after tool_search, got %v", oauthApps.CalListTool, turn1Step1Tools)
 	}
 	if !turn1Step1Tools["schedule_list"] {
 		t.Fatalf("expected schedule_list loaded via silent self-heal, got %v", turn1Step1Tools)
@@ -359,7 +325,7 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	send2 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	_ = readRunSSEEvents(t, env.server.URL, token, send2.RunID)
 
-	if !turn2Step0Tools["google_calendar_list_events"] || !turn2Step0Tools["schedule_list"] {
+	if !turn2Step0Tools[oauthApps.CalListTool] || !turn2Step0Tools["schedule_list"] {
 		t.Fatalf("expected turn 2 to inherit persisted loaded_tools monotonically, got %v", turn2Step0Tools)
 	}
 }
@@ -681,10 +647,11 @@ func TestV24A_E2E_RememberForTurn_L2Receipt_AndL3AlwaysRequiresApproval(t *testi
 	up := newV22MockUpstream(t)
 	fp := llm.NewFakeProvider()
 	var step atomic.Int32
+	var oauthApps mockOAuthApps
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "fast tool router") {
 			return llm.FakeStreamStep{
-				Chunks: []string{`{"tool_ids":["gmail_send_message","google_calendar_delete_event"]}`},
+				Chunks: []string{`{"tool_ids":["` + oauthApps.MailSendTool + `","` + oauthApps.CalDeleteTool + `"]}`},
 				Usage:  llm.TokenUsage{InputTokens: 50, OutputTokens: 10},
 			}
 		}
@@ -693,7 +660,7 @@ func TestV24A_E2E_RememberForTurn_L2Receipt_AndL3AlwaysRequiresApproval(t *testi
 			// Load deferred write tools via tool_search first.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
-					{ID: "ts-1", Name: "tool_search", Arguments: json.RawMessage(`{"query":"gmail send calendar delete"}`)},
+					{ID: "ts-1", Name: "tool_search", Arguments: json.RawMessage(`{"query":"mail send calendar delete"}`)},
 				},
 				Usage: llm.TokenUsage{InputTokens: 100, OutputTokens: 20},
 			}
@@ -701,18 +668,18 @@ func TestV24A_E2E_RememberForTurn_L2Receipt_AndL3AlwaysRequiresApproval(t *testi
 			// First L2 write -> triggers confirmation card.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
-					{ID: "gm-1", Name: "gmail_send_message", Arguments: json.RawMessage(`{"to":"a@example.com","subject":"One","body":"Body 1"}`)},
+					{ID: "gm-1", Name: oauthApps.MailSendTool, Arguments: json.RawMessage(`{"to":"a@example.com","subject":"One","body":"Body 1"}`)},
 				},
 				Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 30},
 			}
 		case 3:
 			// After approve with remember_for_turn_scope="same_tool":
-			// 1) Second gmail_send_message should auto-execute with capsule_mode="receipt" (PM-6)!
-			// 2) Subsequent destructive google_calendar_delete_event MUST STILL pause for confirmation!
+			// 1) Second mail send should auto-execute with capsule_mode="receipt" (PM-6)!
+			// 2) Subsequent destructive calendar delete MUST STILL pause for confirmation!
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
-					{ID: "gm-2", Name: "gmail_send_message", Arguments: json.RawMessage(`{"to":"b@example.com","subject":"Two","body":"Body 2"}`)},
-					{ID: "cal-del-1", Name: "google_calendar_delete_event", Arguments: json.RawMessage(`{"calendar_id":"primary","event_id":"ev-1"}`)},
+					{ID: "gm-2", Name: oauthApps.MailSendTool, Arguments: json.RawMessage(`{"to":"b@example.com","subject":"Two","body":"Body 2"}`)},
+					{ID: "cal-del-1", Name: oauthApps.CalDeleteTool, Arguments: json.RawMessage(`{"calendar_id":"primary","event_id":"ev-1"}`)},
 				},
 				Usage: llm.TokenUsage{InputTokens: 180, OutputTokens: 40},
 			}
@@ -720,7 +687,7 @@ func TestV24A_E2E_RememberForTurn_L2Receipt_AndL3AlwaysRequiresApproval(t *testi
 			// Even if L3 approval request tried remember_for_turn_scope="same_tool", a second destructive delete MUST STILL pause!
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
-					{ID: "cal-del-2", Name: "google_calendar_delete_event", Arguments: json.RawMessage(`{"calendar_id":"primary","event_id":"ev-2"}`)},
+					{ID: "cal-del-2", Name: oauthApps.CalDeleteTool, Arguments: json.RawMessage(`{"calendar_id":"primary","event_id":"ev-2"}`)},
 				},
 				Usage: llm.TokenUsage{InputTokens: 200, OutputTokens: 30},
 			}
@@ -733,7 +700,7 @@ func TestV24A_E2E_RememberForTurn_L2Receipt_AndL3AlwaysRequiresApproval(t *testi
 	}
 
 	env, token, bot := newV24ATestEnv(t, fp, up, nil, nil)
-	connectV24AGoogle(t, env, token)
+	oauthApps = connectV24AOAuthApps(t, env, token, up)
 
 	// Turn 1 -> pauses for gmail_send_message #1.
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
@@ -783,7 +750,7 @@ func TestV24A_E2E_RememberForTurn_L2Receipt_AndL3AlwaysRequiresApproval(t *testi
 			b, _ := json.Marshal(ev.Data)
 			var p protocol.SSEToolEndPayload
 			_ = json.Unmarshal(b, &p)
-			if p.ToolName == "gmail_send_message" && p.CapsuleMode == "receipt" {
+			if p.ToolName == oauthApps.MailSendTool && p.CapsuleMode == "receipt" {
 				sawReceiptForSecondGmail = true
 			}
 		}
@@ -844,10 +811,11 @@ func TestV24A_E2E_VerbalApproval_Approve_Cancel_Edit_AndPM2HighRiskRefusal(t *te
 		sawApprovalTool    atomic.Bool
 		sawPM2RefusalInRes atomic.Bool
 	)
+	var oauthApps mockOAuthApps
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "fast tool router") {
 			return llm.FakeStreamStep{
-				Chunks: []string{`{"tool_ids":["gmail_send_message","google_calendar_delete_event"]}`},
+				Chunks: []string{`{"tool_ids":["` + oauthApps.MailSendTool + `","` + oauthApps.CalDeleteTool + `"]}`},
 				Usage:  llm.TokenUsage{InputTokens: 50, OutputTokens: 10},
 			}
 		}
@@ -874,7 +842,7 @@ func TestV24A_E2E_VerbalApproval_Approve_Cancel_Edit_AndPM2HighRiskRefusal(t *te
 				return llm.FakeStreamStep{Chunks: []string{"已取消发送。"}, Usage: llm.TokenUsage{InputTokens: 150, OutputTokens: 20}}
 			case "ve-1":
 				return llm.FakeStreamStep{
-					ToolCalls: []llm.ToolCall{{ID: "g3-rev", Name: "gmail_send_message", Arguments: json.RawMessage(`{"to":"new@example.com","subject":"Revised","body":"Updated"}`)}},
+					ToolCalls: []llm.ToolCall{{ID: "g3-rev", Name: oauthApps.MailSendTool, Arguments: json.RawMessage(`{"to":"new@example.com","subject":"Revised","body":"Updated"}`)}},
 					Usage:     llm.TokenUsage{InputTokens: 180, OutputTokens: 20},
 				}
 			case "vd-1":
@@ -903,7 +871,7 @@ func TestV24A_E2E_VerbalApproval_Approve_Cancel_Edit_AndPM2HighRiskRefusal(t *te
 		switch {
 		case strings.Contains(lastUser, "发邮件给 v@example.com"):
 			return llm.FakeStreamStep{
-				ToolCalls: []llm.ToolCall{{ID: "g1", Name: "gmail_send_message", Arguments: json.RawMessage(`{"to":"v@example.com","subject":"Hi","body":"Verbal"}`)}},
+				ToolCalls: []llm.ToolCall{{ID: "g1", Name: oauthApps.MailSendTool, Arguments: json.RawMessage(`{"to":"v@example.com","subject":"Hi","body":"Verbal"}`)}},
 				Usage:     llm.TokenUsage{InputTokens: 100, OutputTokens: 20},
 			}
 		case strings.Contains(lastUser, "发吧"):
@@ -914,7 +882,7 @@ func TestV24A_E2E_VerbalApproval_Approve_Cancel_Edit_AndPM2HighRiskRefusal(t *te
 			}
 		case strings.Contains(lastUser, "再发一封"):
 			return llm.FakeStreamStep{
-				ToolCalls: []llm.ToolCall{{ID: "g2", Name: "gmail_send_message", Arguments: json.RawMessage(`{"to":"c@example.com","subject":"CancelMe","body":"Nope"}`)}},
+				ToolCalls: []llm.ToolCall{{ID: "g2", Name: oauthApps.MailSendTool, Arguments: json.RawMessage(`{"to":"c@example.com","subject":"CancelMe","body":"Nope"}`)}},
 				Usage:     llm.TokenUsage{InputTokens: 100, OutputTokens: 20},
 			}
 		case strings.Contains(lastUser, "算了别发了"):
@@ -925,7 +893,7 @@ func TestV24A_E2E_VerbalApproval_Approve_Cancel_Edit_AndPM2HighRiskRefusal(t *te
 			}
 		case strings.Contains(lastUser, "发给 old@example.com"):
 			return llm.FakeStreamStep{
-				ToolCalls: []llm.ToolCall{{ID: "g3", Name: "gmail_send_message", Arguments: json.RawMessage(`{"to":"old@example.com","subject":"Draft","body":"Old"}`)}},
+				ToolCalls: []llm.ToolCall{{ID: "g3", Name: oauthApps.MailSendTool, Arguments: json.RawMessage(`{"to":"old@example.com","subject":"Draft","body":"Old"}`)}},
 				Usage:     llm.TokenUsage{InputTokens: 100, OutputTokens: 20},
 			}
 		case strings.Contains(lastUser, "改发给 new@example.com"):
@@ -936,7 +904,7 @@ func TestV24A_E2E_VerbalApproval_Approve_Cancel_Edit_AndPM2HighRiskRefusal(t *te
 			}
 		case strings.Contains(lastUser, "删除日历事件 ev-99"):
 			return llm.FakeStreamStep{
-				ToolCalls: []llm.ToolCall{{ID: "d1", Name: "google_calendar_delete_event", Arguments: json.RawMessage(`{"calendar_id":"primary","event_id":"ev-99"}`)}},
+				ToolCalls: []llm.ToolCall{{ID: "d1", Name: oauthApps.CalDeleteTool, Arguments: json.RawMessage(`{"calendar_id":"primary","event_id":"ev-99"}`)}},
 				Usage:     llm.TokenUsage{InputTokens: 100, OutputTokens: 20},
 			}
 		case strings.Contains(lastUser, "确认删掉吧"):
@@ -951,7 +919,7 @@ func TestV24A_E2E_VerbalApproval_Approve_Cancel_Edit_AndPM2HighRiskRefusal(t *te
 	}
 
 	env, token, bot := newV24ATestEnv(t, fp, up, nil, nil)
-	connectV24AGoogle(t, env, token)
+	oauthApps = connectV24AOAuthApps(t, env, token, up)
 
 	extractApprovalID := func(evts []protocol.SSEEnvelope) string {
 		for _, ev := range evts {
@@ -1081,7 +1049,7 @@ func TestV24A_E2E_P1_3_ScheduledRejectsRememberForTurn(t *testing.T) {
 	up := newV22MockUpstream(t)
 	fp := llm.NewFakeProvider()
 	env, token, bot := newV24ATestEnv(t, fp, up, nil, nil)
-	connectV24AGoogle(t, env, token)
+	oauthApps := connectV24AOAuthApps(t, env, token, up)
 
 	clk := newV23Clock(time.Date(2026, 9, 2, 7, 50, 0, 0, time.UTC))
 	env.app.SchedulerSvc.SetClock(clk)
@@ -1101,7 +1069,7 @@ func TestV24A_E2E_P1_3_ScheduledRejectsRememberForTurn(t *testing.T) {
 	var sentCount atomic.Int32
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		if req.DisableThinking && len(req.Tools) == 0 {
-			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["gmail_send_message"]}`}}
+			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["` + oauthApps.MailSendTool + `"]}`}}
 		}
 		last := req.Messages[len(req.Messages)-1]
 		if last.ToolResult != nil && strings.Contains(last.ToolResult.Content, `"self_healed":true`) {
@@ -1109,18 +1077,18 @@ func TestV24A_E2E_P1_3_ScheduledRejectsRememberForTurn(t *testing.T) {
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "sc-g1-real",
-					Name:      "gmail_send_message",
+					Name:      oauthApps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"a@example.com","subject":"Scheduled 1","body":"First"}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 220, OutputTokens: 30},
 			}
 		}
 		if last.ToolResult != nil && (last.ToolResult.CallID == "sc-g1" || last.ToolResult.CallID == "sc-g1-real") {
-			// Resumed after user approved the 1st scheduled email -> attempt a 2nd gmail_send_message!
+			// Resumed after user approved the 1st scheduled email -> attempt a 2nd mail send!
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "sc-g2",
-					Name:      "gmail_send_message",
+					Name:      oauthApps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"b@example.com","subject":"Scheduled 2","body":"Second"}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 250, OutputTokens: 30},
@@ -1130,7 +1098,7 @@ func TestV24A_E2E_P1_3_ScheduledRejectsRememberForTurn(t *testing.T) {
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "sc-g1",
-					Name:      "gmail_send_message",
+					Name:      oauthApps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"a@example.com","subject":"Scheduled 1","body":"First"}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 200, OutputTokens: 30},

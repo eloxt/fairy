@@ -12,26 +12,46 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-func cloneOAuthApp(a OAuthApp) OAuthApp {
-	if a.UpdatedBy != nil {
-		v := *a.UpdatedBy
-		a.UpdatedBy = &v
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
 	}
+	v := *t
+	return &v
+}
+
+func cloneStrPtr(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	v := *s
+	return &v
+}
+
+func cloneOAuthConnectorApp(a OAuthConnectorApp) OAuthConnectorApp {
+	if a.ManualScopes != nil {
+		a.ManualScopes = append([]string(nil), a.ManualScopes...)
+	}
+	if a.ResolvedScopes != nil {
+		a.ResolvedScopes = append([]string(nil), a.ResolvedScopes...)
+	}
+	if a.ResolvedAuthMethods != nil {
+		a.ResolvedAuthMethods = append([]string(nil), a.ResolvedAuthMethods...)
+	}
+	a.DCRRegisteredAt = cloneTimePtr(a.DCRRegisteredAt)
+	a.DCRSecretExpiresAt = cloneTimePtr(a.DCRSecretExpiresAt)
+	a.MetadataRefreshedAt = cloneTimePtr(a.MetadataRefreshedAt)
+	a.LastTestedAt = cloneTimePtr(a.LastTestedAt)
+	a.CreatedBy = cloneStrPtr(a.CreatedBy)
+	a.UpdatedBy = cloneStrPtr(a.UpdatedBy)
 	return a
 }
 
 func cloneOAuthState(s OAuthState) OAuthState {
-	if s.ConnectorKeys != nil {
-		s.ConnectorKeys = append([]string(nil), s.ConnectorKeys...)
+	if s.Scopes != nil {
+		s.Scopes = append([]string(nil), s.Scopes...)
 	}
-	if s.MCPServerID != nil {
-		v := *s.MCPServerID
-		s.MCPServerID = &v
-	}
-	if s.ConsumedAt != nil {
-		t := *s.ConsumedAt
-		s.ConsumedAt = &t
-	}
+	s.ConsumedAt = cloneTimePtr(s.ConsumedAt)
 	return s
 }
 
@@ -39,22 +59,20 @@ func cloneUserOAuthConn(c UserOAuthConnection) UserOAuthConnection {
 	if c.Scopes != nil {
 		c.Scopes = append([]string(nil), c.Scopes...)
 	}
-	if c.TokenExpiresAt != nil {
-		t := *c.TokenExpiresAt
-		c.TokenExpiresAt = &t
+	c.TokenExpiresAt = cloneTimePtr(c.TokenExpiresAt)
+	c.LastSyncedAt = cloneTimePtr(c.LastSyncedAt)
+	if c.DiscoveredTools != nil {
+		raw, _ := json.Marshal(c.DiscoveredTools)
+		var cp []protocol.MCPToolMeta
+		_ = json.Unmarshal(raw, &cp)
+		c.DiscoveredTools = cp
 	}
 	return c
 }
 
 func cloneMCPServer(s MCPServer) MCPServer {
-	if s.OwnerUserID != nil {
-		v := *s.OwnerUserID
-		s.OwnerUserID = &v
-	}
-	if s.LastSyncedAt != nil {
-		t := *s.LastSyncedAt
-		s.LastSyncedAt = &t
-	}
+	s.OwnerUserID = cloneStrPtr(s.OwnerUserID)
+	s.LastSyncedAt = cloneTimePtr(s.LastSyncedAt)
 	if s.DiscoveredTools != nil {
 		raw, _ := json.Marshal(s.DiscoveredTools)
 		var cp []protocol.MCPToolMeta
@@ -65,22 +83,10 @@ func cloneMCPServer(s MCPServer) MCPServer {
 }
 
 func cloneToolApproval(a ToolApproval) ToolApproval {
-	if a.RunID != nil {
-		v := *a.RunID
-		a.RunID = &v
-	}
-	if a.DecidedBySessionID != nil {
-		v := *a.DecidedBySessionID
-		a.DecidedBySessionID = &v
-	}
-	if a.DecidedByMessageID != nil {
-		v := *a.DecidedByMessageID
-		a.DecidedByMessageID = &v
-	}
-	if a.DecidedAt != nil {
-		t := *a.DecidedAt
-		a.DecidedAt = &t
-	}
+	a.RunID = cloneStrPtr(a.RunID)
+	a.DecidedBySessionID = cloneStrPtr(a.DecidedBySessionID)
+	a.DecidedByMessageID = cloneStrPtr(a.DecidedByMessageID)
+	a.DecidedAt = cloneTimePtr(a.DecidedAt)
 	if a.HumanFields != nil {
 		a.HumanFields = append([]protocol.ToolApprovalFieldDTO(nil), a.HumanFields...)
 	}
@@ -93,8 +99,8 @@ func cloneToolApproval(a ToolApproval) ToolApproval {
 	return a
 }
 
-func userOAuthKey(userID string, connectorKey protocol.OAuthConnectorKey) string {
-	return userID + ":" + string(connectorKey)
+func userOAuthKey(userID, appID string) string {
+	return userID + ":" + appID
 }
 
 func userMCPPrefKey(userID, mcpServerID string) string {
@@ -105,42 +111,202 @@ func botConnectorOverrideKey(botID, sourceKey string) string {
 	return botID + ":" + sourceKey
 }
 
-func (m *MemoryStore) UpsertOAuthApp(_ context.Context, app OAuthApp) (OAuthApp, error) {
+func (m *MemoryStore) CreateOAuthConnectorApp(_ context.Context, app OAuthConnectorApp) (OAuthConnectorApp, error) {
 	unlock := m.lock()
 	defer unlock()
 	now := time.Now().UTC()
-	existing, ok := m.state.oauthApps[app.Provider]
-	if ok {
-		app.CreatedAt = existing.CreatedAt
-	} else if app.CreatedAt.IsZero() {
+	if strings.TrimSpace(app.ID) == "" {
+		app.ID = uuid.NewString()
+	}
+	if strings.TrimSpace(app.Icon) == "" {
+		app.Icon = protocol.DefaultBotAvatarIcon
+	}
+	if strings.TrimSpace(app.Color) == "" {
+		app.Color = protocol.DefaultBotAvatarColor
+	}
+	if strings.TrimSpace(app.ConfigMode) == "" {
+		app.ConfigMode = protocol.OAuthConfigModeAuto
+	}
+	if app.CreatedAt.IsZero() {
 		app.CreatedAt = now
 	}
 	app.UpdatedAt = now
-	saved := cloneOAuthApp(app)
-	m.state.oauthApps[app.Provider] = saved
-	return cloneOAuthApp(saved), nil
+	saved := cloneOAuthConnectorApp(app)
+	m.state.oauthApps[saved.ID] = saved
+	return cloneOAuthConnectorApp(saved), nil
 }
 
-func (m *MemoryStore) GetOAuthApp(_ context.Context, provider protocol.OAuthProvider) (OAuthApp, error) {
+func (m *MemoryStore) GetOAuthConnectorAppByID(_ context.Context, appID string) (OAuthConnectorApp, error) {
 	unlock := m.lock()
 	defer unlock()
-	app, ok := m.state.oauthApps[provider]
+	app, ok := m.state.oauthApps[strings.TrimSpace(appID)]
 	if !ok {
-		return OAuthApp{}, ErrNotFound
+		return OAuthConnectorApp{}, ErrNotFound
 	}
-	return cloneOAuthApp(app), nil
+	return cloneOAuthConnectorApp(app), nil
 }
 
-func (m *MemoryStore) ListOAuthApps(_ context.Context) ([]OAuthApp, error) {
+func (m *MemoryStore) ListOAuthConnectorApps(_ context.Context, enabledOnly bool) ([]OAuthConnectorApp, error) {
 	unlock := m.lock()
 	defer unlock()
-	out := make([]OAuthApp, 0, len(m.state.oauthApps))
+	out := make([]OAuthConnectorApp, 0, len(m.state.oauthApps))
 	for _, app := range m.state.oauthApps {
-		out = append(out, cloneOAuthApp(app))
+		if enabledOnly && !app.IsEnabled {
+			continue
+		}
+		out = append(out, cloneOAuthConnectorApp(app))
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].Provider < out[j].Provider
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
 	})
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateOAuthConnectorApp(_ context.Context, app OAuthConnectorApp) (OAuthConnectorApp, error) {
+	unlock := m.lock()
+	defer unlock()
+	existing, ok := m.state.oauthApps[strings.TrimSpace(app.ID)]
+	if !ok {
+		return OAuthConnectorApp{}, ErrNotFound
+	}
+	app.CreatedAt = existing.CreatedAt
+	if app.CreatedBy == nil {
+		app.CreatedBy = cloneStrPtr(existing.CreatedBy)
+	}
+	if strings.TrimSpace(app.Icon) == "" {
+		app.Icon = protocol.DefaultBotAvatarIcon
+	}
+	if strings.TrimSpace(app.Color) == "" {
+		app.Color = protocol.DefaultBotAvatarColor
+	}
+	if strings.TrimSpace(app.ConfigMode) == "" {
+		app.ConfigMode = protocol.OAuthConfigModeAuto
+	}
+	app.UpdatedAt = time.Now().UTC()
+	saved := cloneOAuthConnectorApp(app)
+	m.state.oauthApps[saved.ID] = saved
+	return cloneOAuthConnectorApp(saved), nil
+}
+
+func (m *MemoryStore) UpdateOAuthConnectorAppDiscovery(_ context.Context, appID string, disc OAuthConnectorAppDiscovery) (OAuthConnectorApp, error) {
+	unlock := m.lock()
+	defer unlock()
+	app, ok := m.state.oauthApps[strings.TrimSpace(appID)]
+	if !ok {
+		return OAuthConnectorApp{}, ErrNotFound
+	}
+	app.ResolvedResourceURL = disc.ResolvedResourceURL
+	app.ResolvedAuthEndpoint = disc.ResolvedAuthEndpoint
+	app.ResolvedTokenEndpoint = disc.ResolvedTokenEndpoint
+	app.ResolvedRegistrationEndpoint = disc.ResolvedRegistrationEndpoint
+	app.ResolvedScopes = append([]string(nil), disc.ResolvedScopes...)
+	app.ResolvedAuthMethods = append([]string(nil), disc.ResolvedAuthMethods...)
+	if disc.MetadataRefreshedAt != nil {
+		app.MetadataRefreshedAt = cloneTimePtr(disc.MetadataRefreshedAt)
+	}
+	if disc.LastTestStatus != nil {
+		app.LastTestStatus = *disc.LastTestStatus
+	}
+	if disc.LastTestError != nil {
+		app.LastTestError = *disc.LastTestError
+	}
+	if disc.LastTestedAt != nil {
+		app.LastTestedAt = cloneTimePtr(disc.LastTestedAt)
+	}
+	app.UpdatedAt = time.Now().UTC()
+	saved := cloneOAuthConnectorApp(app)
+	m.state.oauthApps[saved.ID] = saved
+	return cloneOAuthConnectorApp(saved), nil
+}
+
+func (m *MemoryStore) UpdateOAuthConnectorAppDCR(_ context.Context, appID string, dcr OAuthConnectorAppDCR) (OAuthConnectorApp, error) {
+	unlock := m.lock()
+	defer unlock()
+	app, ok := m.state.oauthApps[strings.TrimSpace(appID)]
+	if !ok {
+		return OAuthConnectorApp{}, ErrNotFound
+	}
+	app.DCRClientID = dcr.DCRClientID
+	app.DCRClientSecretEnc = dcr.DCRClientSecretEnc
+	app.DCRClientAuthMethod = dcr.DCRClientAuthMethod
+	app.DCRRedirectURI = dcr.DCRRedirectURI
+	app.DCRRegisteredAt = cloneTimePtr(dcr.DCRRegisteredAt)
+	app.DCRSecretExpiresAt = cloneTimePtr(dcr.DCRSecretExpiresAt)
+	app.UpdatedAt = time.Now().UTC()
+	saved := cloneOAuthConnectorApp(app)
+	m.state.oauthApps[saved.ID] = saved
+	return cloneOAuthConnectorApp(saved), nil
+}
+
+func (m *MemoryStore) DeleteOAuthConnectorApp(_ context.Context, appID string) ([]string, error) {
+	unlock := m.lock()
+	defer unlock()
+	appID = strings.TrimSpace(appID)
+	if _, ok := m.state.oauthApps[appID]; !ok {
+		return nil, ErrNotFound
+	}
+	affectedMap := make(map[string]struct{})
+	for key, conn := range m.state.userOAuthConns {
+		if conn.AppID == appID {
+			affectedMap[conn.UserID] = struct{}{}
+			delete(m.state.userOAuthConns, key)
+		}
+	}
+	for hash, st := range m.state.oauthStates {
+		if st.AppID == appID {
+			delete(m.state.oauthStates, hash)
+		}
+	}
+	sourceKey := protocol.OAuthAppSourceKey(appID)
+	for key, ov := range m.state.botConnectorOverride {
+		if ov.SourceKey == sourceKey {
+			affectedMap[ov.UserID] = struct{}{}
+			delete(m.state.botConnectorOverride, key)
+		}
+	}
+	delete(m.state.oauthApps, appID)
+
+	affected := make([]string, 0, len(affectedMap))
+	for uid := range affectedMap {
+		affected = append(affected, uid)
+	}
+	sort.Strings(affected)
+	return affected, nil
+}
+
+func (m *MemoryStore) CountUserOAuthConnectionsByApp(_ context.Context) (map[string]int, error) {
+	unlock := m.lock()
+	defer unlock()
+	counts := make(map[string]int)
+	for _, conn := range m.state.userOAuthConns {
+		if conn.Status == protocol.OAuthStatusConnected {
+			counts[conn.AppID]++
+		}
+	}
+	return counts, nil
+}
+
+func (m *MemoryStore) ListUserIDsByOAuthApp(_ context.Context, appID string) ([]string, error) {
+	unlock := m.lock()
+	defer unlock()
+	appID = strings.TrimSpace(appID)
+	seen := make(map[string]struct{})
+	for _, conn := range m.state.userOAuthConns {
+		if conn.AppID == appID {
+			seen[conn.UserID] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for uid := range seen {
+		out = append(out, uid)
+	}
+	sort.Strings(out)
 	return out, nil
 }
 
@@ -195,10 +361,16 @@ func (m *MemoryStore) UpsertUserOAuthConnection(_ context.Context, conn UserOAut
 	unlock := m.lock()
 	defer unlock()
 	now := time.Now().UTC()
-	key := userOAuthKey(conn.UserID, conn.ConnectorKey)
+	key := userOAuthKey(conn.UserID, conn.AppID)
 	if existing, ok := m.state.userOAuthConns[key]; ok {
 		conn.ID = existing.ID
 		conn.CreatedAt = existing.CreatedAt
+		if conn.DiscoveredTools == nil && existing.DiscoveredTools != nil {
+			conn.DiscoveredTools = existing.DiscoveredTools
+			conn.ToolCount = existing.ToolCount
+			conn.ToolsTruncated = existing.ToolsTruncated
+			conn.LastSyncedAt = cloneTimePtr(existing.LastSyncedAt)
+		}
 	} else {
 		if conn.ID == "" {
 			conn.ID = uuid.NewString()
@@ -210,16 +382,19 @@ func (m *MemoryStore) UpsertUserOAuthConnection(_ context.Context, conn UserOAut
 	if conn.Status == "" {
 		conn.Status = protocol.OAuthStatusConnected
 	}
+	if strings.TrimSpace(conn.TokenType) == "" {
+		conn.TokenType = "Bearer"
+	}
 	conn.UpdatedAt = now
 	saved := cloneUserOAuthConn(conn)
 	m.state.userOAuthConns[key] = saved
 	return cloneUserOAuthConn(saved), nil
 }
 
-func (m *MemoryStore) GetUserOAuthConnection(_ context.Context, userID string, connectorKey protocol.OAuthConnectorKey) (UserOAuthConnection, error) {
+func (m *MemoryStore) GetUserOAuthConnection(_ context.Context, userID, appID string) (UserOAuthConnection, error) {
 	unlock := m.lock()
 	defer unlock()
-	conn, ok := m.state.userOAuthConns[userOAuthKey(userID, connectorKey)]
+	conn, ok := m.state.userOAuthConns[userOAuthKey(userID, appID)]
 	if !ok {
 		return UserOAuthConnection{}, ErrNotFound
 	}
@@ -236,15 +411,18 @@ func (m *MemoryStore) ListUserOAuthConnections(_ context.Context, userID string)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].ConnectorKey < out[j].ConnectorKey
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].AppID < out[j].AppID
 	})
 	return out, nil
 }
 
-func (m *MemoryStore) UpdateUserOAuthConnectionStatus(_ context.Context, userID string, connectorKey protocol.OAuthConnectorKey, status protocol.OAuthConnectionStatus, lastError string) (UserOAuthConnection, error) {
+func (m *MemoryStore) UpdateUserOAuthConnectionStatus(_ context.Context, userID, appID string, status protocol.OAuthConnectionStatus, lastError string) (UserOAuthConnection, error) {
 	unlock := m.lock()
 	defer unlock()
-	key := userOAuthKey(userID, connectorKey)
+	key := userOAuthKey(userID, appID)
 	conn, ok := m.state.userOAuthConns[key]
 	if !ok {
 		return UserOAuthConnection{}, ErrNotFound
@@ -256,15 +434,40 @@ func (m *MemoryStore) UpdateUserOAuthConnectionStatus(_ context.Context, userID 
 	return cloneUserOAuthConn(conn), nil
 }
 
-func (m *MemoryStore) DeleteUserOAuthConnection(_ context.Context, userID string, connectorKey protocol.OAuthConnectorKey) error {
+func (m *MemoryStore) UpdateUserOAuthConnectionTools(_ context.Context, userID, appID string, tools []protocol.MCPToolMeta, truncated bool, syncedAt time.Time, lastError string) (UserOAuthConnection, error) {
 	unlock := m.lock()
 	defer unlock()
-	key := userOAuthKey(userID, connectorKey)
+	key := userOAuthKey(userID, appID)
+	conn, ok := m.state.userOAuthConns[key]
+	if !ok {
+		return UserOAuthConnection{}, ErrNotFound
+	}
+	if syncedAt.IsZero() {
+		syncedAt = time.Now().UTC()
+	} else {
+		syncedAt = syncedAt.UTC()
+	}
+	conn.DiscoveredTools = tools
+	conn.ToolCount = len(tools)
+	conn.ToolsTruncated = truncated
+	t := syncedAt
+	conn.LastSyncedAt = &t
+	conn.LastError = lastError
+	conn.UpdatedAt = time.Now().UTC()
+	saved := cloneUserOAuthConn(conn)
+	m.state.userOAuthConns[key] = saved
+	return cloneUserOAuthConn(saved), nil
+}
+
+func (m *MemoryStore) DeleteUserOAuthConnection(_ context.Context, userID, appID string) error {
+	unlock := m.lock()
+	defer unlock()
+	key := userOAuthKey(userID, appID)
 	if _, ok := m.state.userOAuthConns[key]; !ok {
 		return ErrNotFound
 	}
 	delete(m.state.userOAuthConns, key)
-	sourceKey := connectorKey.SourceKey()
+	sourceKey := protocol.OAuthAppSourceKey(appID)
 	for ovKey, ov := range m.state.botConnectorOverride {
 		if ov.UserID == userID && ov.SourceKey == sourceKey {
 			delete(m.state.botConnectorOverride, ovKey)

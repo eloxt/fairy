@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -21,32 +22,90 @@ const (
 	DefaultTLSHandshakeTimeout   = 5 * time.Second
 	DefaultResponseHeaderTimeout = 15 * time.Second
 	DefaultMaxResponseBytes      = 2 << 20 // 2 MiB
+
+	MsgBlockedSecurity   = "出于安全限制，不允许访问该地址或端口"
+	MsgPrivateNotAllowed = "未勾选「允许访问本地或内网地址」时，仅支持公网 https:// 地址"
+	MsgPublicMustHTTPS   = "公网地址请使用 https://"
+	MsgInvalidURL        = "连接地址格式无效，请检查后重试"
 )
 
 var (
-	ErrSSRFBlocked       = errors.New("outbound request blocked by SSRF protection")
-	ErrResponseTooLarge  = errors.New("remote response exceeded size limit")
+	ErrSSRFBlocked        = errors.New("outbound request blocked by SSRF protection")
+	ErrResponseTooLarge   = errors.New("remote response exceeded size limit")
 	ErrRedirectDisallowed = errors.New("redirects are disallowed")
 )
+
+type blockedError struct {
+	userMsg string
+	detail  string
+}
+
+func (e *blockedError) Error() string {
+	if e.detail != "" {
+		return fmt.Sprintf("%s: %s (%s)", ErrSSRFBlocked.Error(), e.userMsg, e.detail)
+	}
+	return fmt.Sprintf("%s: %s", ErrSSRFBlocked.Error(), e.userMsg)
+}
+
+func (e *blockedError) Unwrap() error {
+	return ErrSSRFBlocked
+}
+
+func newBlockedError(userMsg, detail string) error {
+	return &blockedError{userMsg: userMsg, detail: detail}
+}
+
+// UserMessage returns a sanitized, user-facing Chinese message for an SSRF block error
+// without exposing internal IPs, ports, or technical jargon such as "SSRF"/"RFC1918"/"169.254".
+func UserMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	var be *blockedError
+	if errors.As(err, &be) && strings.TrimSpace(be.userMsg) != "" {
+		return be.userMsg
+	}
+	if errors.Is(err, ErrRedirectDisallowed) {
+		return "出于安全限制，不允许跟随地址重定向"
+	}
+	if errors.Is(err, ErrSSRFBlocked) {
+		return MsgBlockedSecurity
+	}
+	return ""
+}
 
 type LookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
 
 // Options controls outbound SSRF enforcement.
-// Personal remote MCP servers MUST ALWAYS run with AllowPrivate=false.
 type Options struct {
-	AllowPrivate          bool
-	AllowInsecureHTTP     bool
+	// AllowPrivate permits accessing allowed private/local IP ranges (loopback, RFC1918, ULA, CGNAT).
+	// Even when true, IsAlwaysBlockedIP (cloud metadata, link-local, unspecified, multicast, reserved)
+	// and all 22 sensitive infrastructure ports remain permanently blocked.
+	AllowPrivate bool
+
+	// AllowHTTPForPrivate permits plaintext http:// ONLY when AllowPrivate is also true AND
+	// 100% of resolved IPs (len > 0) belong to IsAllowedPrivateIP. Public IPs under http://
+	// are rejected with MsgPublicMustHTTPS.
+	AllowHTTPForPrivate bool
+
+	// AllowInsecureHTTP permits plaintext http:// for any allowed target (including public hosts).
+	// Reserved for web_fetch (public web pages) and admin SearXNG; MCP/OAuth MUST keep this false.
+	AllowInsecureHTTP bool
+
 	// AllowFakeIPBenchmarkNet (OPS-3) allows DNS-resolved 198.18.0.0/15 Fake-IP gateway addresses
 	// while STILL strictly rejecting literal 198.18.x.x hostnames and all RFC1918/loopback/CGNAT/metadata IPs.
 	AllowFakeIPBenchmarkNet bool
-	DisableProxy            bool
-	Timeout                 time.Duration
-	DialTimeout             time.Duration
-	TLSHandshakeTimeout     time.Duration
-	ResponseHeaderTimeout   time.Duration
-	Resolver                LookupNetIPFunc
-	ProxyFunc               func(*http.Request) (*url.URL, error)
-	TLSClientConfig         *tls.Config
+
+	// DisableProxy ignores HTTP_PROXY/HTTPS_PROXY and forces direct dialing through DialContext DNS Pinning.
+	DisableProxy bool
+
+	Timeout               time.Duration
+	DialTimeout           time.Duration
+	TLSHandshakeTimeout   time.Duration
+	ResponseHeaderTimeout time.Duration
+	Resolver              LookupNetIPFunc
+	ProxyFunc             func(*http.Request) (*url.URL, error)
+	TLSClientConfig       *tls.Config
 }
 
 // RedirectSafeOptions configures NewRedirectSafeHTTPClient (used by web_fetch).
@@ -57,15 +116,43 @@ type RedirectSafeOptions struct {
 
 var fakeIPBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
 
+// cloudMetadataPrefixes are cloud instance metadata and link-local ranges permanently blocked.
 var cloudMetadataPrefixes = mustParsePrefixes(
-	"169.254.0.0/16",
-	"fe80::/10",
-	"fd00:ec2::254/128",
+	"169.254.0.0/16",      // IPv4 link-local & AWS/GCP/Azure IMDS
+	"100.100.100.200/32",  // Alibaba Cloud ECS IMDS (lies inside CGNAT 100.64.0.0/10)
+	"fe80::/10",           // IPv6 link-local
+	"fd00:ec2::254/128",   // AWS IPv6 IMDS
+)
+
+// alwaysBlockedPrefixes are permanently blocked regardless of AllowPrivate.
+var alwaysBlockedPrefixes = mustParsePrefixes(
+	"169.254.0.0/16",      // IPv4 link-local & cloud metadata
+	"100.100.100.200/32",  // Alibaba Cloud IMDS
+	"fe80::/10",           // IPv6 link-local
+	"fd00:ec2::254/128",   // AWS IPv6 IMDS
+	"0.0.0.0/8",           // IPv4 unspecified / this-network
+	"::/128",              // IPv6 unspecified
+	"224.0.0.0/4",         // IPv4 multicast
+	"ff00::/8",            // IPv6 multicast
+	"240.0.0.0/4",         // IPv4 reserved
+	"255.255.255.255/32",  // IPv4 broadcast
+)
+
+// allowedPrivatePrefixes are private/local ranges permitted ONLY when AllowPrivate == true
+// (after IsAlwaysBlockedIP has already excluded 100.100.100.200/32 and fd00:ec2::254/128).
+var allowedPrivatePrefixes = mustParsePrefixes(
+	"127.0.0.0/8",   // IPv4 loopback
+	"::1/128",       // IPv6 loopback
+	"10.0.0.0/8",    // RFC 1918
+	"172.16.0.0/12", // RFC 1918
+	"192.168.0.0/16", // RFC 1918
+	"fc00::/7",      // IPv6 ULA (fd00:ec2::254 excluded by IsAlwaysBlockedIP)
+	"100.64.0.0/10", // CGNAT / Tailscale (100.100.100.200 excluded by IsAlwaysBlockedIP)
 )
 
 // IsCloudMetadataIP reports whether ip targets a cloud instance metadata or link-local endpoint
-// (IPv4 link-local 169.254.0.0/16, IPv6 link-local fe80::/10, or AWS IPv6 IMDS fd00:ec2::254),
-// which MUST remain blocked even when AllowPrivate is enabled (e.g. admin-configured SearXNG).
+// (IPv4 link-local 169.254.0.0/16, Alibaba Cloud IMDS 100.100.100.200/32, IPv6 link-local fe80::/10,
+// or AWS IPv6 IMDS fd00:ec2::254), which MUST remain blocked even when AllowPrivate is enabled.
 func IsCloudMetadataIP(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return true
@@ -79,17 +166,38 @@ func IsCloudMetadataIP(ip netip.Addr) bool {
 	return false
 }
 
-func validateCloudMetadataHost(host string) error {
-	lower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if lower == "metadata.google.internal" {
-		return fmt.Errorf("%w: cloud metadata host %q is blocked", ErrSSRFBlocked, host)
+// IsAlwaysBlockedIP reports whether ip is permanently blocked regardless of AllowPrivate.
+// This covers invalid/zoned IPs, cloud metadata (including Alibaba Cloud 100.100.100.200/32),
+// link-local, unspecified, multicast, reserved, and broadcast ranges (including IPv4-mapped IPv6).
+func IsAlwaysBlockedIP(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return true
 	}
-	if ip, err := netip.ParseAddr(lower); err == nil {
-		if IsCloudMetadataIP(ip) {
-			return fmt.Errorf("%w: cloud metadata ip %s is blocked", ErrSSRFBlocked, ip.Unmap().String())
+	ip = ip.Unmap()
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, p := range alwaysBlockedPrefixes {
+		if p.Contains(ip) {
+			return true
 		}
 	}
-	return nil
+	return false
+}
+
+// IsAllowedPrivateIP reports whether ip falls into the explicitly allowed private/local ranges
+// when AllowPrivate is enabled, strictly excluding all permanently blocked ranges.
+func IsAllowedPrivateIP(ip netip.Addr) bool {
+	if IsAlwaysBlockedIP(ip) {
+		return false
+	}
+	ip = ip.Unmap()
+	for _, p := range allowedPrivatePrefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 var blockedPrefixes = mustParsePrefixes(
@@ -124,9 +232,11 @@ var blockedPrefixes = mustParsePrefixes(
 	"ff00::/8",
 )
 
+// sensitiveBlockedPorts are 22 high-risk infrastructure ports permanently blocked
+// regardless of AllowPrivate (21 V2.2 ports + 2379 etcd).
 var sensitiveBlockedPorts = map[int]struct{}{
 	22: {}, 23: {}, 25: {}, 53: {}, 110: {}, 135: {}, 139: {}, 143: {}, 445: {},
-	1433: {}, 1521: {}, 2375: {}, 2376: {}, 3306: {}, 3389: {}, 5432: {}, 6379: {},
+	1433: {}, 1521: {}, 2375: {}, 2376: {}, 2379: {}, 3306: {}, 3389: {}, 5432: {}, 6379: {},
 	9200: {}, 9300: {}, 11211: {}, 27017: {},
 }
 
@@ -140,11 +250,11 @@ func mustParsePrefixes(cidrs ...string) []netip.Prefix {
 
 // IsBlockedIP reports whether ip (after Unmap of IPv4-mapped IPv6) falls into any non-public or sensitive range.
 func IsBlockedIP(ip netip.Addr) bool {
-	if !ip.IsValid() || ip.Zone() != "" {
+	if IsAlwaysBlockedIP(ip) {
 		return true
 	}
 	ip = ip.Unmap()
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+	if ip.IsLoopback() || ip.IsPrivate() {
 		return true
 	}
 	for _, p := range blockedPrefixes {
@@ -155,45 +265,72 @@ func IsBlockedIP(ip netip.Addr) bool {
 	return false
 }
 
+func validateAlwaysBlockedHost(host string) error {
+	lower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if lower == "metadata.google.internal" || strings.HasSuffix(lower, ".metadata.google.internal") {
+		slog.Warn("ssrfguard blocked metadata hostname", "host", host)
+		return newBlockedError(MsgBlockedSecurity, "metadata host blocked")
+	}
+	if isNonCanonicalIPv4Host(lower) {
+		slog.Warn("ssrfguard blocked non-canonical IPv4 host", "host", host)
+		return newBlockedError(MsgBlockedSecurity, "non-canonical IPv4 host blocked")
+	}
+	if ip, err := netip.ParseAddr(lower); err == nil {
+		if IsAlwaysBlockedIP(ip) {
+			slog.Warn("ssrfguard blocked permanent-deny IP", "ip", ip.String())
+			return newBlockedError(MsgBlockedSecurity, "permanently blocked ip")
+		}
+	}
+	return nil
+}
+
 // ValidateURL performs static validation of scheme, userinfo, hostname, literal IP, and port.
 func ValidateURL(rawURL string, opts Options) (*url.URL, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
-		return nil, fmt.Errorf("%w: empty url", ErrSSRFBlocked)
+		return nil, newBlockedError(MsgInvalidURL, "empty url")
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid url: %v", ErrSSRFBlocked, err)
+		return nil, newBlockedError(MsgInvalidURL, "invalid url")
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	switch scheme {
 	case "https":
 		// always allowed
 	case "http":
-		if !opts.AllowInsecureHTTP {
-			return nil, fmt.Errorf("%w: only https:// endpoints are permitted", ErrSSRFBlocked)
+		if !opts.AllowInsecureHTTP && !(opts.AllowPrivate && opts.AllowHTTPForPrivate) {
+			return nil, newBlockedError(MsgPrivateNotAllowed, "only https:// endpoints are permitted")
 		}
 	default:
-		return nil, fmt.Errorf("%w: unsupported scheme %q", ErrSSRFBlocked, u.Scheme)
+		return nil, newBlockedError(MsgInvalidURL, fmt.Sprintf("unsupported scheme %q", u.Scheme))
 	}
 	if u.User != nil {
-		return nil, fmt.Errorf("%w: embedded URL credentials are forbidden", ErrSSRFBlocked)
+		return nil, newBlockedError(MsgBlockedSecurity, "embedded URL credentials are forbidden")
 	}
 	host := strings.TrimSpace(u.Hostname())
 	if host == "" {
-		return nil, fmt.Errorf("%w: missing hostname", ErrSSRFBlocked)
+		return nil, newBlockedError(MsgInvalidURL, "missing hostname")
 	}
 
 	if err := validatePort(u, scheme, opts); err != nil {
 		return nil, err
 	}
-
-	if err := validateCloudMetadataHost(host); err != nil {
+	if err := validateAlwaysBlockedHost(host); err != nil {
 		return nil, err
 	}
+
 	if !opts.AllowPrivate {
 		if err := validatePublicHost(host); err != nil {
 			return nil, err
+		}
+	} else if scheme == "http" && !opts.AllowInsecureHTTP {
+		// When AllowPrivate && AllowHTTPForPrivate, reject literal non-private (public) IPs statically.
+		lower := strings.TrimSuffix(strings.ToLower(host), ".")
+		if ip, parseErr := netip.ParseAddr(lower); parseErr == nil {
+			if !IsAllowedPrivateIP(ip) {
+				return nil, newBlockedError(MsgPublicMustHTTPS, "public ip over http")
+			}
 		}
 	}
 	return u, nil
@@ -206,19 +343,22 @@ func validatePort(u *url.URL, scheme string, opts Options) error {
 	}
 	port, err := strconv.Atoi(rawPort)
 	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("%w: invalid port %q", ErrSSRFBlocked, rawPort)
+		return newBlockedError(MsgInvalidURL, fmt.Sprintf("invalid port %q", rawPort))
+	}
+	// Permanently block all 22 high-risk infrastructure ports regardless of AllowPrivate.
+	if _, blocked := sensitiveBlockedPorts[port]; blocked {
+		slog.Warn("ssrfguard blocked high-risk infrastructure port", "port", port)
+		return newBlockedError(MsgBlockedSecurity, fmt.Sprintf("port %d is blocked", port))
 	}
 	if opts.AllowPrivate {
 		return nil
-	}
-	if _, blocked := sensitiveBlockedPorts[port]; blocked {
-		return fmt.Errorf("%w: port %d is blocked", ErrSSRFBlocked, port)
 	}
 	if port == 443 || (scheme == "http" && opts.AllowInsecureHTTP && port == 80) {
 		return nil
 	}
 	if port < 1024 {
-		return fmt.Errorf("%w: privileged port %d is blocked", ErrSSRFBlocked, port)
+		slog.Warn("ssrfguard blocked privileged port", "port", port)
+		return newBlockedError(MsgBlockedSecurity, fmt.Sprintf("privileged port %d is blocked", port))
 	}
 	return nil
 }
@@ -281,44 +421,67 @@ func validatePublicHost(host string) error {
 		lower == "localhost" ||
 		lower == "ip6-localhost" ||
 		lower == "ip6-loopback" ||
-		lower == "metadata.google.internal" ||
 		strings.HasSuffix(lower, ".localhost") ||
 		strings.HasSuffix(lower, ".local") ||
 		strings.HasSuffix(lower, ".internal") {
-		return fmt.Errorf("%w: host %q is not allowed", ErrSSRFBlocked, host)
-	}
-	if isNonCanonicalIPv4Host(lower) {
-		return fmt.Errorf("%w: non-canonical IPv4 host %q is not allowed", ErrSSRFBlocked, host)
+		return newBlockedError(MsgPrivateNotAllowed, fmt.Sprintf("host %q is not allowed", host))
 	}
 	if ip, err := netip.ParseAddr(lower); err == nil {
+		if IsAlwaysBlockedIP(ip) {
+			slog.Warn("ssrfguard blocked permanent-deny IP", "ip", ip.String())
+			return newBlockedError(MsgBlockedSecurity, "permanently blocked ip")
+		}
 		if IsBlockedIP(ip) {
-			return fmt.Errorf("%w: ip %s is blocked", ErrSSRFBlocked, ip.Unmap().String())
+			return newBlockedError(MsgPrivateNotAllowed, "private ip blocked")
 		}
 	}
 	return nil
 }
 
-// ResolveAndCheckHost resolves all IPs for host and verifies none are blocked (unless opts.AllowPrivate is true).
+func checkResolvedIP(rawIP netip.Addr, host, scheme string, isLiteral bool, opts Options) (netip.Addr, error) {
+	if IsAlwaysBlockedIP(rawIP) {
+		slog.Warn("ssrfguard blocked permanently denied resolved IP", "host", host, "ip", rawIP.String())
+		return netip.Addr{}, newBlockedError(MsgBlockedSecurity, "permanently blocked ip")
+	}
+	ip := rawIP.Unmap()
+	if !opts.AllowPrivate && IsBlockedIP(ip) {
+		if !isLiteral && opts.AllowFakeIPBenchmarkNet && fakeIPBenchmarkPrefix.Contains(ip) {
+			return ip, nil
+		}
+		return netip.Addr{}, newBlockedError(MsgPrivateNotAllowed, "private ip blocked")
+	}
+	if strings.EqualFold(scheme, "http") && !opts.AllowInsecureHTTP {
+		if !opts.AllowPrivate || !opts.AllowHTTPForPrivate {
+			return netip.Addr{}, newBlockedError(MsgPrivateNotAllowed, "http not allowed")
+		}
+		if !IsAllowedPrivateIP(ip) {
+			return netip.Addr{}, newBlockedError(MsgPublicMustHTTPS, "http only allowed for private ip")
+		}
+	}
+	return ip, nil
+}
+
+// ResolveAndCheckHost resolves all IPs for host and verifies none violate opts (assuming https scheme).
 func ResolveAndCheckHost(ctx context.Context, host string, opts Options) ([]netip.Addr, error) {
+	return ResolveAndCheckHostForScheme(ctx, host, "https", opts)
+}
+
+// ResolveAndCheckHostForScheme resolves all IPs for host and verifies every resolved IP against
+// opts and scheme (enforcing AllowHTTPForPrivate strictly across 100% of resolved IPs).
+func ResolveAndCheckHostForScheme(ctx context.Context, host, scheme string, opts Options) ([]netip.Addr, error) {
 	host = strings.TrimSpace(host)
 	if host == "" {
-		return nil, fmt.Errorf("%w: empty host", ErrSSRFBlocked)
+		return nil, newBlockedError(MsgInvalidURL, "empty host")
+	}
+	if err := validateAlwaysBlockedHost(host); err != nil {
+		return nil, err
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if !opts.AllowPrivate && ip.Zone() != "" {
-			return nil, fmt.Errorf("%w: zoned ip %s is blocked", ErrSSRFBlocked, ip.String())
+		checked, checkErr := checkResolvedIP(ip, host, scheme, true, opts)
+		if checkErr != nil {
+			return nil, checkErr
 		}
-		unmapped := ip.Unmap()
-		if IsCloudMetadataIP(unmapped) {
-			return nil, fmt.Errorf("%w: cloud metadata ip %s is blocked", ErrSSRFBlocked, unmapped.String())
-		}
-		if !opts.AllowPrivate && IsBlockedIP(unmapped) {
-			return nil, fmt.Errorf("%w: ip %s is blocked", ErrSSRFBlocked, unmapped.String())
-		}
-		return []netip.Addr{unmapped}, nil
-	}
-	if err := validateCloudMetadataHost(host); err != nil {
-		return nil, err
+		return []netip.Addr{checked}, nil
 	}
 	if !opts.AllowPrivate {
 		if err := validatePublicHost(host); err != nil {
@@ -334,30 +497,21 @@ func ResolveAndCheckHost(ctx context.Context, host string, opts Options) ([]neti
 		return nil, fmt.Errorf("resolve host %q: %w", host, err)
 	}
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("%w: host %q resolved to no IP addresses", ErrSSRFBlocked, host)
+		return nil, newBlockedError(MsgInvalidURL, "resolved to no IP addresses")
 	}
 	verified := make([]netip.Addr, 0, len(ips))
 	for _, rawIP := range ips {
-		if !opts.AllowPrivate && rawIP.Zone() != "" {
-			return nil, fmt.Errorf("%w: host %q resolved to zoned ip %s", ErrSSRFBlocked, host, rawIP.String())
+		checked, checkErr := checkResolvedIP(rawIP, host, scheme, false, opts)
+		if checkErr != nil {
+			return nil, checkErr
 		}
-		ip := rawIP.Unmap()
-		if IsCloudMetadataIP(ip) {
-			return nil, fmt.Errorf("%w: host %q resolved to cloud metadata ip %s", ErrSSRFBlocked, host, ip.String())
-		}
-		if !opts.AllowPrivate && IsBlockedIP(ip) {
-			if opts.AllowFakeIPBenchmarkNet && fakeIPBenchmarkPrefix.Contains(ip) {
-				verified = append(verified, ip)
-				continue
-			}
-			return nil, fmt.Errorf("%w: host %q resolved to blocked ip %s", ErrSSRFBlocked, host, ip.String())
-		}
-		verified = append(verified, ip)
+		verified = append(verified, checked)
 	}
 	return verified, nil
 }
 
 type proxyCtxKey struct{}
+type schemeCtxKey struct{}
 
 // NewSafeHTTPClient constructs an *http.Client hardened against SSRF, DNS rebinding, redirect header leakage, and slowloris.
 func NewSafeHTTPClient(opts Options) *http.Client {
@@ -403,9 +557,15 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
-				return nil, fmt.Errorf("%w: invalid dial address %q", ErrSSRFBlocked, addr)
+				return nil, newBlockedError(MsgInvalidURL, fmt.Sprintf("invalid dial address %q", addr))
 			}
-			ips, err := ResolveAndCheckHost(ctx, host, opts)
+			scheme, _ := ctx.Value(schemeCtxKey{}).(string)
+			if scheme == "" {
+				scheme = "https"
+			}
+			// Single-resolution DNS Pinning: resolve once, validate 100% of IPs against scheme & opts,
+			// and dial the verified IP literal directly (zero TOCTOU window).
+			ips, err := ResolveAndCheckHostForScheme(ctx, host, scheme, opts)
 			if err != nil {
 				return nil, err
 			}
@@ -418,7 +578,7 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 				lastErr = dialErr
 			}
 			if lastErr == nil {
-				lastErr = fmt.Errorf("%w: no reachable verified IP for %q", ErrSSRFBlocked, host)
+				lastErr = newBlockedError(MsgBlockedSecurity, "no reachable verified IP")
 			}
 			return nil, lastErr
 		},
@@ -440,7 +600,7 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 }
 
 // NewRedirectSafeHTTPClient constructs an SSRF-hardened *http.Client that follows up to
-// MaxRedirects (default 5) redirects while re-running ValidateURL + ResolveAndCheckHost on
+// MaxRedirects (default 5) redirects while re-running ValidateURL + ResolveAndCheckHostForScheme on
 // every hop and stripping Authorization/Cookie/Proxy-Authorization headers on cross-origin hops.
 func NewRedirectSafeHTTPClient(opts RedirectSafeOptions) *http.Client {
 	maxRedirects := opts.MaxRedirects
@@ -456,7 +616,7 @@ func NewRedirectSafeHTTPClient(opts RedirectSafeOptions) *http.Client {
 			return err
 		}
 		if !opts.AllowPrivate || !opts.DisableProxy {
-			if _, err := ResolveAndCheckHost(req.Context(), req.URL.Hostname(), opts.Options); err != nil {
+			if _, err := ResolveAndCheckHostForScheme(req.Context(), req.URL.Hostname(), req.URL.Scheme, opts.Options); err != nil {
 				return err
 			}
 		}
@@ -503,48 +663,44 @@ type safeRoundTripper struct {
 
 func (rt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
-		return nil, fmt.Errorf("%w: nil request", ErrSSRFBlocked)
+		return nil, newBlockedError(MsgInvalidURL, "nil request")
 	}
 	if _, err := ValidateURL(req.URL.String(), rt.opts); err != nil {
 		return nil, err
 	}
 
-	// Pre-flight DNS verification runs BEFORE any proxy is contacted, so even with HTTP_PROXY/HTTPS_PROXY
-	// set in a Homelab environment, personal MCP requests can NEVER probe internal/private assets via proxy.
-	if !rt.opts.AllowPrivate {
-		if _, err := ResolveAndCheckHost(req.Context(), req.URL.Hostname(), rt.opts); err != nil {
-			return nil, err
-		}
-	}
+	ctx := context.WithValue(req.Context(), schemeCtxKey{}, strings.ToLower(req.URL.Scheme))
 
 	// Determine if the request will route through a configured outbound proxy.
+	var proxyURL *url.URL
 	if rt.proxyFn != nil {
-		proxyURL, err := rt.proxyFn(req)
+		var err error
+		proxyURL, err = rt.proxyFn(req)
 		if err != nil {
 			return nil, err
 		}
-		if proxyURL != nil {
-			// When AllowPrivate=true and a proxy is used, DialContext dials the proxy rather than
-			// the target host directly; precheck the target host here so DNS-resolved cloud metadata
-			// endpoints (169.254.0.0/16, fe80::/10, fd00:ec2::254) can never be reached via proxy.
-			if rt.opts.AllowPrivate {
-				if _, err := ResolveAndCheckHost(req.Context(), req.URL.Hostname(), rt.opts); err != nil {
-					return nil, err
-				}
-			}
-			proxyHostPort := proxyURL.Host
-			if _, _, splitErr := net.SplitHostPort(proxyHostPort); splitErr != nil {
-				defaultPort := "80"
-				if strings.EqualFold(proxyURL.Scheme, "https") {
-					defaultPort = "443"
-				}
-				proxyHostPort = net.JoinHostPort(proxyURL.Hostname(), defaultPort)
-			}
-			req = req.Clone(context.WithValue(req.Context(), proxyCtxKey{}, proxyHostPort))
-		}
 	}
 
-	return rt.transport.RoundTrip(req)
+	if proxyURL != nil {
+		// When using a proxy, DialContext dials the proxy rather than the target host directly;
+		// pre-flight DNS verification runs here BEFORE contacting the proxy.
+		if _, err := ResolveAndCheckHostForScheme(ctx, req.URL.Hostname(), req.URL.Scheme, rt.opts); err != nil {
+			return nil, err
+		}
+		proxyHostPort := proxyURL.Host
+		if _, _, splitErr := net.SplitHostPort(proxyHostPort); splitErr != nil {
+			defaultPort := "80"
+			if strings.EqualFold(proxyURL.Scheme, "https") {
+				defaultPort = "443"
+			}
+			proxyHostPort = net.JoinHostPort(proxyURL.Hostname(), defaultPort)
+		}
+		ctx = context.WithValue(ctx, proxyCtxKey{}, proxyHostPort)
+	}
+	// When not using a proxy, DNS resolution happens exactly once inside DialContext
+	// (single-resolution DNS Pinning with zero TOCTOU window).
+
+	return rt.transport.RoundTrip(req.Clone(ctx))
 }
 
 // ReadLimitedBody reads at most maxBytes from r, failing with ErrResponseTooLarge if exceeded.

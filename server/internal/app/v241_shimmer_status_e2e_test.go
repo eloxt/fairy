@@ -93,12 +93,13 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 		<-ch
 	}
 
+	var oauthApps mockOAuthApps
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "memory extractor") {
 			return llm.FakeStreamStep{Chunks: []string{`[]`}}
 		}
 		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "fast tool router") {
-			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["schedule_create","gmail_send_message"]}`}}
+			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["schedule_create","` + oauthApps.MailSendTool + `"]}`}}
 		}
 		if strings.Contains(req.SystemPrefix, "[实时状态提示协议]") && strings.Contains(req.SystemPrefix, "<fairy_status>") {
 			sawStatusPrompt.Store(true)
@@ -167,23 +168,23 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 				Usage:  llm.TokenUsage{InputTokens: 280, OutputTokens: 20},
 			}
 		case 6:
-			// Turn 3 Step 1: emit <fairy_status> + call gmail_send_message.
-			// If topic switched, gmail_send_message may self-heal first; handle cleanly in case 7.
+			// Turn 3 Step 1: emit <fairy_status> + call mail send tool.
+			// If topic switched, mail send tool may self-heal first; handle cleanly in case 7.
 			waitGate()
 			return llm.FakeStreamStep{
 				Chunks: []string{"<fairy_status>正在准备发邮件</fairy_status>"},
 				ToolCalls: []llm.ToolCall{
-					{ID: "gm-ap", Name: "gmail_send_message", Arguments: json.RawMessage(`{"to":"bob@example.com","subject":"天气","body":"今天晴"}`)},
+					{ID: "gm-ap", Name: oauthApps.MailSendTool, Arguments: json.RawMessage(`{"to":"bob@example.com","subject":"天气","body":"今天晴"}`)},
 				},
 				Usage: llm.TokenUsage{InputTokens: 200, OutputTokens: 30},
 			}
 		case 7:
-			// If case 6 self-healed gmail_send_message due to topic switch, re-invoke gmail_send_message now.
+			// If case 6 self-healed mail send tool due to topic switch, re-invoke it now.
 			if len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].ToolResult != nil &&
 				strings.Contains(req.Messages[len(req.Messages)-1].ToolResult.Content, `"self_healed":true`) {
 				return llm.FakeStreamStep{
 					ToolCalls: []llm.ToolCall{
-						{ID: "gm-ap-2", Name: "gmail_send_message", Arguments: json.RawMessage(`{"to":"bob@example.com","subject":"天气","body":"今天晴"}`)},
+						{ID: "gm-ap-2", Name: oauthApps.MailSendTool, Arguments: json.RawMessage(`{"to":"bob@example.com","subject":"天气","body":"今天晴"}`)},
 					},
 					Usage: llm.TokenUsage{InputTokens: 210, OutputTokens: 25},
 				}
@@ -225,7 +226,7 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 	}
 
 	env, token, bot := newV24ATestEnv(t, fp, up, mockWeb.Client(), mockWeb.Client())
-	connectV24AGoogle(t, env, token)
+	oauthApps = connectV24AOAuthApps(t, env, token, up)
 
 	// Configure Tavily web_search pointing to mock server.
 	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/settings/web-search", token, protocol.UpdateWebSearchConfigRequest{

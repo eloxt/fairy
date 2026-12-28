@@ -3,7 +3,9 @@ package app_test
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +19,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/connector"
 	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/mcpclient"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
@@ -24,13 +27,21 @@ import (
 )
 
 type v22MockUpstream struct {
-	server           *httptest.Server
-	gmailSendCount   atomic.Int32
-	calDeleteCount   atomic.Int32
-	calListCount     atomic.Int32
-	mcpWriteCount    atomic.Int32
-	lastIdempotency  atomic.Value
-	endpoints        connector.Endpoints
+	server         *httptest.Server
+	gmailSendCount atomic.Int32
+	calDeleteCount atomic.Int32
+	calListCount   atomic.Int32
+	mcpWriteCount  atomic.Int32
+
+	// Optional hooks for slow/failing mail_send_message scenarios in E2E tests.
+	mailSendHook func(w http.ResponseWriter, r *http.Request) bool
+}
+
+func makeFakeIDToken(email string) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	bodyRaw, _ := json.Marshal(map[string]any{"sub": "mock-sub", "email": email})
+	body := base64.RawURLEncoding.EncodeToString(bodyRaw)
+	return hdr + "." + body + ".sig"
 }
 
 func newV22MockUpstream(t *testing.T) *v22MockUpstream {
@@ -39,104 +50,309 @@ func newV22MockUpstream(t *testing.T) *v22MockUpstream {
 	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.URL.Path == "/oauth/google/token":
+		case r.URL.Path == "/.well-known/oauth-protected-resource/mcp/calendar":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token":  "mock-google-access-token",
-				"refresh_token": "mock-google-refresh-token",
+				"resource":              m.server.URL + "/mcp/calendar",
+				"authorization_servers": []string{m.server.URL},
+				"scopes_supported":      []string{"calendar:read", "calendar:write"},
+			})
+		case r.URL.Path == "/.well-known/oauth-protected-resource/mcp/mail":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resource":              m.server.URL + "/mcp/mail",
+				"authorization_servers": []string{m.server.URL},
+				"scopes_supported":      []string{"mail:send"},
+			})
+		case r.URL.Path == "/.well-known/oauth-authorization-server":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                                m.server.URL,
+				"authorization_endpoint":                m.server.URL + "/oauth/authorize",
+				"token_endpoint":                        m.server.URL + "/oauth/token",
+				"registration_endpoint":                 m.server.URL + "/oauth/register",
+				"response_types_supported":              []string{"code"},
+				"code_challenge_methods_supported":      []string{"S256"},
+				"token_endpoint_auth_methods_supported": []string{"client_secret_post", "none"},
+			})
+		case r.URL.Path == "/oauth/register":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"client_id":                  "mock-dcr-cid",
+				"client_secret":              "mock-dcr-secret",
+				"token_endpoint_auth_method": "client_secret_post",
+			})
+		case r.URL.Path == "/oauth/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "mock-oauth-access-token",
+				"refresh_token": "mock-oauth-refresh-token",
+				"token_type":    "Bearer",
 				"expires_in":    3600,
+				"id_token":      makeFakeIDToken("owner@example.com"),
 			})
-		case r.URL.Path == "/oauth/google/userinfo":
-			_ = json.NewEncoder(w).Encode(map[string]any{"email": "owner@example.com"})
-		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/calendar/v3/calendars/") && strings.HasSuffix(r.URL.Path, "/events"):
-			m.calListCount.Add(1)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"items": []map[string]any{
-					{"id": "ev-1", "summary": "产品周会", "start": map[string]string{"dateTime": "2026-12-25T10:00:00Z"}},
-				},
-			})
-		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/calendar/v3/calendars/"):
-			m.calDeleteCount.Add(1)
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodPost && r.URL.Path == "/gmail/v1/users/me/messages/send":
-			m.gmailSendCount.Add(1)
-			if k := r.Header.Get("X-Idempotency-Key"); k != "" {
-				m.lastIdempotency.Store(k)
+		case r.URL.Path == "/mcp/calendar":
+			if r.Header.Get("Authorization") != "Bearer mock-oauth-access-token" {
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp/calendar"`, m.server.URL))
+				w.WriteHeader(http.StatusUnauthorized)
+				return
 			}
-			// Slight delay to maximize concurrent double-click race surface.
-			time.Sleep(20 * time.Millisecond)
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": "sent-msg-101"})
+			m.handleCalendarMCP(w, r)
+		case r.URL.Path == "/mcp/mail":
+			if r.Header.Get("Authorization") != "Bearer mock-oauth-access-token" {
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp/mail"`, m.server.URL))
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			m.handleMailMCP(w, r)
 		case r.URL.Path == "/mcp":
-			var rpc struct {
-				JSONRPC string         `json:"jsonrpc"`
-				ID      any            `json:"id"`
-				Method  string         `json:"method"`
-				Params  map[string]any `json:"params"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&rpc)
-			switch rpc.Method {
-			case "initialize":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      rpc.ID,
-					"result": map[string]any{
-						"protocolVersion": "2025-03-26",
-						"capabilities":    map[string]any{"tools": map[string]any{}},
-						"serverInfo":      map[string]any{"name": "mock-mcp", "version": "1.0"},
-					},
-				})
-			case "notifications/initialized":
-				w.WriteHeader(http.StatusAccepted)
-			case "tools/list":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      rpc.ID,
-					"result": map[string]any{
-						"tools": []map[string]any{
-							{
-								"name":        "kb_search",
-								"title":       "搜索知识库",
-								"description": "Read-only KB search",
-								"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}},
-								"annotations": map[string]any{"readOnlyHint": true},
-							},
-							{
-								"name":        "kb_publish",
-								"title":       "发布文档",
-								"description": "Unannotated write tool",
-								"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"title": map[string]any{"type": "string"}}},
-							},
-						},
-					},
-				})
-			case "tools/call":
-				name, _ := rpc.Params["name"].(string)
-				if name == "kb_publish" {
-					m.mcpWriteCount.Add(1)
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      rpc.ID,
-					"result": map[string]any{
-						"content": []map[string]any{{"type": "text", "text": "MCP result for " + name}},
-					},
-				})
-			default:
-				http.Error(w, "unknown rpc method", http.StatusBadRequest)
-			}
+			m.handleSharedMCP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	t.Cleanup(m.server.Close)
-
-	eps := connector.DefaultEndpoints()
-	eps.GoogleAuthURL = m.server.URL + "/oauth/google/auth"
-	eps.GoogleTokenURL = m.server.URL + "/oauth/google/token"
-	eps.GoogleUserInfoURL = m.server.URL + "/oauth/google/userinfo"
-	eps.GoogleCalendarBaseURL = m.server.URL + "/calendar/v3"
-	eps.GoogleGmailBaseURL = m.server.URL + "/gmail/v1"
-	m.endpoints = eps
 	return m
+}
+
+func (m *v22MockUpstream) handleCalendarMCP(w http.ResponseWriter, r *http.Request) {
+	var rpc struct {
+		ID     any            `json:"id"`
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&rpc)
+	switch rpc.Method {
+	case "initialize":
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": rpc.ID,
+			"result": map[string]any{
+				"protocolVersion": "2025-03-26",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "calendar-mcp", "version": "1.0"},
+			},
+		})
+	case "notifications/initialized":
+		w.WriteHeader(http.StatusAccepted)
+	case "tools/list":
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": rpc.ID,
+			"result": map[string]any{
+				"tools": []map[string]any{
+					{
+						"name":        "calendar_list_events",
+						"title":       "查看日程",
+						"description": "List calendar events",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"max_results": map[string]any{"type": "integer"}}},
+						"annotations": map[string]any{"readOnlyHint": true},
+					},
+					{
+						"name":        "calendar_delete_event",
+						"title":       "删除日程",
+						"description": "Delete a calendar event",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"event_id": map[string]any{"type": "string"}, "summary": map[string]any{"type": "string"}}},
+						"annotations": map[string]any{"destructiveHint": true},
+					},
+				},
+			},
+		})
+	case "tools/call":
+		name, _ := rpc.Params["name"].(string)
+		switch name {
+		case "calendar_list_events":
+			m.calListCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": `{"items":[{"id":"ev-1","summary":"产品周会","start":"2026-12-25T10:00:00Z"}]}`}},
+				},
+			})
+		case "calendar_delete_event":
+			m.calDeleteCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "已删除日程"}},
+				},
+			})
+		default:
+			http.Error(w, "unknown tool", http.StatusBadRequest)
+		}
+	default:
+		http.Error(w, "unknown rpc method", http.StatusBadRequest)
+	}
+}
+
+func (m *v22MockUpstream) handleMailMCP(w http.ResponseWriter, r *http.Request) {
+	var rpc struct {
+		ID     any            `json:"id"`
+		Method string         `json:"method"`
+		Params map[string]any `json:"params"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&rpc)
+	switch rpc.Method {
+	case "initialize":
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": rpc.ID,
+			"result": map[string]any{
+				"protocolVersion": "2025-03-26",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "mail-mcp", "version": "1.0"},
+			},
+		})
+	case "notifications/initialized":
+		w.WriteHeader(http.StatusAccepted)
+	case "tools/list":
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": rpc.ID,
+			"result": map[string]any{
+				"tools": []map[string]any{
+					{
+						"name":        "mail_send_message",
+						"title":       "发送邮件",
+						"description": "Send an email message",
+						"inputSchema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"to":      map[string]any{"type": "string"},
+								"subject": map[string]any{"type": "string"},
+								"body":    map[string]any{"type": "string"},
+							},
+						},
+					},
+				},
+			},
+		})
+	case "tools/call":
+		if m.mailSendHook != nil && m.mailSendHook(w, r) {
+			return
+		}
+		m.gmailSendCount.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		args, _ := rpc.Params["arguments"].(map[string]any)
+		to, _ := args["to"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": rpc.ID,
+			"result": map[string]any{
+				"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("已发送邮件给 %s (id=sent-msg-101)", to)}},
+			},
+		})
+	default:
+		http.Error(w, "unknown rpc method", http.StatusBadRequest)
+	}
+}
+
+func (m *v22MockUpstream) handleSharedMCP(w http.ResponseWriter, r *http.Request) {
+	var rpc struct {
+		JSONRPC string         `json:"jsonrpc"`
+		ID      any            `json:"id"`
+		Method  string         `json:"method"`
+		Params  map[string]any `json:"params"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&rpc)
+	switch rpc.Method {
+	case "initialize":
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": rpc.ID,
+			"result": map[string]any{
+				"protocolVersion": "2025-03-26",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "mock-mcp", "version": "1.0"},
+			},
+		})
+	case "notifications/initialized":
+		w.WriteHeader(http.StatusAccepted)
+	case "tools/list":
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": rpc.ID,
+			"result": map[string]any{
+				"tools": []map[string]any{
+					{
+						"name":        "kb_search",
+						"title":       "搜索知识库",
+						"description": "Read-only KB search",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}},
+						"annotations": map[string]any{"readOnlyHint": true},
+					},
+					{
+						"name":        "kb_publish",
+						"title":       "发布文档",
+						"description": "Unannotated write tool",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"title": map[string]any{"type": "string"}}},
+					},
+				},
+			},
+		})
+	case "tools/call":
+		name, _ := rpc.Params["name"].(string)
+		if name == "kb_publish" {
+			m.mcpWriteCount.Add(1)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": rpc.ID,
+			"result": map[string]any{
+				"content": []map[string]any{{"type": "text", "text": "MCP result for " + name}},
+			},
+		})
+	default:
+		http.Error(w, "unknown rpc method", http.StatusBadRequest)
+	}
+}
+
+type mockOAuthApps struct {
+	CalApp        protocol.AdminOAuthConnectorAppDTO
+	MailApp       protocol.AdminOAuthConnectorAppDTO
+	CalSourceKey  string
+	MailSourceKey string
+	CalListTool   string
+	CalDeleteTool string
+	MailSendTool  string
+}
+
+func connectMockOAuthApps(t *testing.T, env *testEnv, token string, up *v22MockUpstream) mockOAuthApps {
+	t.Helper()
+	createAndConnect := func(name, desc, icon, color, path string) protocol.AdminOAuthConnectorAppDTO {
+		resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/oauth-apps", token, protocol.UpsertAdminOAuthConnectorAppRequest{
+			Name:           name,
+			Description:    desc,
+			Icon:           icon,
+			Color:          color,
+			MCPEndpointURL: up.server.URL + path,
+			AllowPrivateIP: true,
+			ConfigMode:     protocol.OAuthConfigModeAuto,
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create oauth app %s status=%d body=%s", name, resp.StatusCode, string(raw))
+		}
+		appDTO := decodeEnvelope[protocol.AdminOAuthConnectorAppDTO](t, raw).Data
+
+		resp, raw = env.doJSON(t, http.MethodPost, "/v1/connectors/oauth/"+appDTO.ID+"/start", token, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("start oauth %s status=%d body=%s", name, resp.StatusCode, string(raw))
+		}
+		startResp := decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data
+		u, err := url.Parse(startResp.AuthorizeURL)
+		if err != nil {
+			t.Fatalf("parse authorize url: %v", err)
+		}
+		cbResp, err := http.Get(env.server.URL + "/v1/oauth/callback?code=mock-code&state=" + url.QueryEscape(u.Query().Get("state")))
+		if err != nil {
+			t.Fatalf("oauth callback %s: %v", name, err)
+		}
+		cbResp.Body.Close()
+		if cbResp.StatusCode != http.StatusOK {
+			t.Fatalf("oauth callback %s status=%d", name, cbResp.StatusCode)
+		}
+		return appDTO
+	}
+
+	calApp := createAndConnect("团队日历", "日程查询与管理", "calendar", "sky", "/mcp/calendar")
+	mailApp := createAndConnect("团队邮件", "邮件收发助手", "feather", "coral", "/mcp/mail")
+	return mockOAuthApps{
+		CalApp:        calApp,
+		MailApp:       mailApp,
+		CalSourceKey:  protocol.OAuthAppSourceKey(calApp.ID),
+		MailSourceKey: protocol.OAuthAppSourceKey(mailApp.ID),
+		CalListTool:   mcpclient.SafeOAuthToolName(calApp.ID, "calendar_list_events"),
+		CalDeleteTool: mcpclient.SafeOAuthToolName(calApp.ID, "calendar_delete_event"),
+		MailSendTool:  mcpclient.SafeOAuthToolName(mailApp.ID, "mail_send_message"),
+	}
 }
 
 func newV22TestEnv(t *testing.T, fp *llm.FakeProvider, up *v22MockUpstream, mcpOverride *connector.MCPSafetyOverride) (*testEnv, string, protocol.BotDTO) {
@@ -146,7 +362,6 @@ func newV22TestEnv(t *testing.T, fp *llm.FakeProvider, up *v22MockUpstream, mcpO
 		Mode:                   config.ModeAll,
 		JWTSecret:              "v22-e2e-test-secret-key-32-bytes!",
 		PublicBaseURL:          "https://fairy.test.local",
-		AllowPrivateSharedMCP:  true,
 		AccessTokenTTL:         15 * time.Minute,
 		RefreshTokenTTL:        30 * 24 * time.Hour,
 		LoginRateLimitMax:      200,
@@ -171,7 +386,6 @@ func newV22TestEnv(t *testing.T, fp *llm.FakeProvider, up *v22MockUpstream, mcpO
 
 	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
 		LLMRouter:          router,
-		ConnectorEndpoints: up.endpoints,
 		ConnectorMCPSafety: mcpOverride,
 		LegacyEagerTools:   true,
 	})
@@ -255,14 +469,9 @@ func readRunSSEEvents(t *testing.T, baseURL, token, runID string) []protocol.SSE
 
 func TestV22_PendingUserGuard_SharedMCP_PersonalSSRF_AndQuota(t *testing.T) {
 	up := newV22MockUpstream(t)
-	// Allow global shared MCP to hit local httptest, while STILL strictly enforcing SSRF private-IP block on personal MCP!
-	env, adminToken, _ := newV22TestEnv(t, nil, up, &connector.MCPSafetyOverride{
-		AllowInsecureHTTP:         true,
-		AllowPrivateForTests:      true,
-		ForceBlockPrivatePersonal: true,
-	})
+	env, adminToken, _ := newV22TestEnv(t, nil, up, nil)
 
-	// 1. Register a pending user, log in to obtain a pending access token, and verify all V2.2 user endpoints reject pending users with 403.
+	// 1. Pending users must be rejected with 403 on all connector & approval endpoints.
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/auth/register", "", protocol.RegisterRequest{
 		Email:    "pending@fairy.test",
 		Password: "PendingPass123!",
@@ -288,7 +497,8 @@ func TestV22_PendingUserGuard_SharedMCP_PersonalSSRF_AndQuota(t *testing.T) {
 		body   any
 	}{
 		{http.MethodGet, "/v1/connections", nil},
-		{http.MethodPost, "/v1/connections/oauth/google_calendar/start", nil},
+		{http.MethodGet, "/v1/connectors", nil},
+		{http.MethodPost, "/v1/connectors/oauth/00000000-0000-0000-0000-000000000001/start", nil},
 		{http.MethodPost, "/v1/connections/mcp-servers", protocol.CreateMCPServerRequest{Name: "X", EndpointURL: "https://example.com/mcp"}},
 		{http.MethodPost, "/v1/approvals/00000000-0000-0000-0000-000000000001/approve", nil},
 	} {
@@ -298,22 +508,23 @@ func TestV22_PendingUserGuard_SharedMCP_PersonalSSRF_AndQuota(t *testing.T) {
 		}
 	}
 
-	// 2. Admin configures shared MCP server & tests tool discovery.
+	// 2. Admin configures shared MCP server with per-connection allow_private_ip=true & tests discovery.
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/connections/mcp-servers", adminToken, protocol.CreateMCPServerRequest{
-		Name:          "公司知识库",
-		Description:   "内部文档检索",
-		EndpointURL:   up.server.URL + "/mcp",
-		Transport:     protocol.MCPTransportStreamableHTTP,
-		AuthType:      protocol.MCPAuthBearer,
-		AuthSecret:    "shared-secret-token-xyz",
-		ForceReadOnly: false,
+		Name:           "公司知识库",
+		Description:    "内部文档检索",
+		EndpointURL:    up.server.URL + "/mcp",
+		Transport:      protocol.MCPTransportStreamableHTTP,
+		AllowPrivateIP: true,
+		AuthType:       protocol.MCPAuthBearer,
+		AuthSecret:     "shared-secret-token-xyz",
+		ForceReadOnly:  false,
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create shared mcp status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	sharedSrv := decodeEnvelope[protocol.MCPServerDTO](t, raw).Data
-	if !sharedSrv.HasAuthSecret || strings.Contains(sharedSrv.AuthSecretMasked, "shared-secret") {
-		t.Fatalf("shared MCP secret leaked: %+v", sharedSrv)
+	if !sharedSrv.HasAuthSecret || !sharedSrv.AllowPrivateIP || strings.Contains(sharedSrv.AuthSecretMasked, "shared-secret") {
+		t.Fatalf("shared MCP DTO invalid or secret leaked: %+v", sharedSrv)
 	}
 
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/connections/mcp-servers/"+sharedSrv.ID+"/test", adminToken, nil)
@@ -325,7 +536,7 @@ func TestV22_PendingUserGuard_SharedMCP_PersonalSSRF_AndQuota(t *testing.T) {
 		t.Fatalf("expected OK with 2 discovered tools, got %+v", testRes)
 	}
 
-	// 3. Personal MCP MUST still reject private/loopback/metadata IPs even when shared MCP allows private.
+	// 3. Personal MCP with default allow_private_ip=false rejects private/loopback/metadata IPs.
 	for _, badURL := range []string{"https://10.1.1.10/mcp", "https://127.0.0.1/mcp", "https://169.254.169.254/mcp"} {
 		resp, _ = env.doJSON(t, http.MethodPost, "/v1/connections/mcp-servers", adminToken, protocol.CreateMCPServerRequest{
 			Name:        "SSRF Attempt",
@@ -351,7 +562,6 @@ func TestV22_PendingUserGuard_SharedMCP_PersonalSSRF_AndQuota(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create personal MCP 1 status=%d body=%s", resp.StatusCode, string(raw))
 	}
-	// 2nd personal MCP must hit max_per_user=1 quota.
 	resp, _ = env.doJSON(t, http.MethodPost, "/v1/connections/mcp-servers", adminToken, protocol.CreateMCPServerRequest{
 		Name:        "Personal MCP 2",
 		EndpointURL: "https://mcp2.example.com/v1",
@@ -359,7 +569,6 @@ func TestV22_PendingUserGuard_SharedMCP_PersonalSSRF_AndQuota(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 quota exceeded, got %d", resp.StatusCode)
 	}
-	// Disable allow_personal_mcp -> 403.
 	resp, _ = env.doJSON(t, http.MethodPut, "/v1/admin/connections/policy", adminToken, protocol.PersonalMCPPolicyDTO{
 		AllowPersonalMCP: false,
 		MaxPerUser:       5,
@@ -381,107 +590,75 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 	fp := llm.NewFakeProvider()
 	env, token, bot := newV22TestEnv(t, fp, up, nil)
 
-	// Configure Google OAuth app.
-	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
-		ClientID:     "google-cid",
-		ClientSecret: "google-csec-secret",
-		IsEnabled:    true,
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("upsert google app status=%d body=%s", resp.StatusCode, string(raw))
-	}
+	apps := connectMockOAuthApps(t, env, token, up)
 
-	// Start OAuth using /v1/connectors/oauth/google_all/start alias.
-	resp, raw = env.doJSON(t, http.MethodPost, "/v1/connectors/oauth/google_all/start", token, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("start google_all status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	startResp := decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data
-	u, _ := url.Parse(startResp.AuthorizeURL)
-	state := u.Query().Get("state")
-
-	// Complete callback.
-	cbResp, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=mock-code&state=" + url.QueryEscape(state))
-	if err != nil {
-		t.Fatalf("callback get: %v", err)
-	}
-	cbResp.Body.Close()
-	if cbResp.StatusCode != http.StatusOK {
-		t.Fatalf("callback status=%d", cbResp.StatusCode)
-	}
-
-	// Verify bot connectors list exposes google_calendar and google_gmail separately.
-	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/connectors", token, nil)
+	// Verify bot connectors list exposes both dynamic OAuth apps with icon/color/allow_private_ip.
+	resp, raw := env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/connectors", token, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("list bot connectors status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	botConns := decodeEnvelope[protocol.BotConnectorsResponse](t, raw).Data
 	if len(botConns.Connectors) != 2 {
-		t.Fatalf("expected 2 independent Google bot connectors, got %+v", botConns.Connectors)
+		t.Fatalf("expected 2 independent OAuth bot connectors, got %+v", botConns.Connectors)
 	}
 
-	// Disable ONLY oauth:google_gmail on this bot; oauth:google_calendar remains enabled.
-	resp, raw = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/oauth:google_gmail", token, protocol.UpdateBotConnectorRequest{
+	// Disable ONLY Mail app on this bot; Calendar remains enabled.
+	resp, raw = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/"+apps.MailSourceKey, token, protocol.UpdateBotConnectorRequest{
 		IsEnabled: false,
 	})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("disable gmail for bot status=%d body=%s", resp.StatusCode, string(raw))
+		t.Fatalf("disable mail app for bot status=%d body=%s", resp.StatusCode, string(raw))
 	}
 
-	// Turn 1: Silent read tool (google_calendar_list_events) executes without approval, emitting human display_status.
 	var sawOnlyCalendarTools bool
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, callIdx int) llm.FakeStreamStep {
 		switch callIdx {
 		case 0:
-			hasCal, hasGmail := false, false
+			hasCal, hasMail := false, false
 			for _, td := range req.Tools {
-				if strings.HasPrefix(td.Name, "google_calendar_") {
+				if td.Name == apps.CalListTool {
 					hasCal = true
 				}
-				if strings.HasPrefix(td.Name, "gmail_") {
-					hasGmail = true
+				if td.Name == apps.MailSendTool {
+					hasMail = true
 				}
 			}
-			sawOnlyCalendarTools = hasCal && !hasGmail
+			sawOnlyCalendarTools = hasCal && !hasMail
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "call_cal_read",
-					Name:      "google_calendar_list_events",
+					Name:      apps.CalListTool,
 					Arguments: json.RawMessage(`{"max_results":5}`),
 				}},
 			}
 		case 1:
 			return llm.FakeStreamStep{Chunks: []string{"今天有 1 个「产品周会」日程。"}}
 		case 2:
-			// Turn 2: Write tool (gmail_send_message) triggers approval card.
 			return llm.FakeStreamStep{
 				Chunks: []string{"准备为你发送邮件："},
 				ToolCalls: []llm.ToolCall{{
-					ID:        "call_gmail_send",
-					Name:      "gmail_send_message",
+					ID:        "call_mail_send",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"bob@example.com","subject":"周报","body":"一切顺利"}`),
 				}},
 			}
 		case 3:
-			// Resume after approval succeeds.
 			return llm.FakeStreamStep{Chunks: []string{"邮件已成功发出！"}}
 		case 4:
-			// Turn 3: Destructive calendar delete -> user cancels.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "call_cal_del",
-					Name:      "google_calendar_delete_event",
+					Name:      apps.CalDeleteTool,
 					Arguments: json.RawMessage(`{"event_id":"ev-1","summary":"产品周会"}`),
 				}},
 			}
 		case 5:
 			return llm.FakeStreamStep{Chunks: []string{"好的，已取消删除该日程。"}}
 		case 6:
-			// Turn 4: Write tool that will expire after 15m.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "call_exp",
-					Name:      "gmail_send_message",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"late@example.com","subject":"迟到","body":"测试过期"}`),
 				}},
 			}
@@ -500,7 +677,7 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
 
 	if !sawOnlyCalendarTools {
-		t.Fatal("expected Calendar tools enabled and Gmail tools disabled on this bot")
+		t.Fatal("expected Calendar tools enabled and Mail tools disabled on this bot")
 	}
 	if up.calListCount.Load() != 1 {
 		t.Fatalf("expected 1 silent calendar read call, got %d", up.calListCount.Load())
@@ -511,7 +688,7 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 			b, _ := json.Marshal(ev.Data)
 			var p protocol.SSEToolStartPayload
 			_ = json.Unmarshal(b, &p)
-			if p.DisplayStatus == "正在查看 Google 日历…" && p.SourceKey == "oauth:google_calendar" {
+			if p.DisplayStatus == "正在使用 团队日历…" && p.SourceKey == apps.CalSourceKey {
 				sawDisplayStatus = true
 			}
 		}
@@ -520,15 +697,15 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 		t.Fatalf("expected tool_start with human display_status, got events: %+v", evts1)
 	}
 
-	// Re-enable Gmail on this bot for Turn 2 write approval test.
-	resp, _ = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/oauth:google_gmail", token, protocol.UpdateBotConnectorRequest{
+	// Re-enable Mail on this bot for Turn 2 write approval test.
+	resp, _ = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/"+apps.MailSourceKey, token, protocol.UpdateBotConnectorRequest{
 		IsEnabled: true,
 	})
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("re-enable gmail status=%d", resp.StatusCode)
+		t.Fatalf("re-enable mail status=%d", resp.StatusCode)
 	}
 
-	// Turn 2: Write tool emits approval_required & releases single-flight lock.
+	// Turn 2: Write tool emits approval_required with dynamic Icon & Color passthrough!
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content: "给 Bob 发周报邮件",
 	})
@@ -550,14 +727,14 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 	if approvalDTO == nil {
 		t.Fatalf("expected approval_required SSE event, got %+v", evts2)
 	}
-	if approvalDTO.HumanTitle != "通过 Gmail 发送邮件" || approvalDTO.Status != protocol.ToolApprovalPending || len(approvalDTO.HumanFields) != 3 {
-		t.Fatalf("unexpected approval card: %+v", approvalDTO)
+	if approvalDTO.Status != protocol.ToolApprovalPending || len(approvalDTO.HumanFields) != 3 || approvalDTO.Icon != "feather" || approvalDTO.Color != "coral" {
+		t.Fatalf("unexpected approval card (check icon/color passthrough): %+v", approvalDTO)
 	}
 	if up.gmailSendCount.Load() != 0 {
 		t.Fatalf("write tool executed before approval! count=%d", up.gmailSendCount.Load())
 	}
 
-	// Fire 8 concurrent approve requests -> strictly 1 succeeds, 7 get 409 Conflict, Gmail send called ONCE!
+	// Fire 8 concurrent approve requests -> strictly 1 succeeds, 7 get 409 Conflict, mail send called ONCE!
 	const concurrency = 8
 	var wg sync.WaitGroup
 	var okCount, conflictCount atomic.Int32
@@ -591,16 +768,12 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 		t.Fatalf("CAS race failure: ok=%d conflict=%d", okCount.Load(), conflictCount.Load())
 	}
 	if up.gmailSendCount.Load() != 1 {
-		t.Fatalf("expected external Gmail send executed strictly ONCE, got %d", up.gmailSendCount.Load())
-	}
-	if opID, _ := up.lastIdempotency.Load().(string); opID != approvalDTO.OperationID {
-		t.Fatalf("expected X-Idempotency-Key=%q, got %q", approvalDTO.OperationID, opID)
+		t.Fatalf("expected external mail send executed strictly ONCE, got %d", up.gmailSendCount.Load())
 	}
 	if resumedRunID == "" {
 		t.Fatal("expected non-empty resumed run_id when latest turn & bot idle")
 	}
 
-	// Stream resumed run to completion.
 	resumedEvts := readRunSSEEvents(t, env.server.URL, token, resumedRunID)
 	sawDone := false
 	for _, ev := range resumedEvts {
@@ -612,19 +785,19 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 		t.Fatalf("expected done event on resumed run, got %+v", resumedEvts)
 	}
 
-	// Verify GET /v1/bots/{id}/messages returns MessageDTO.Approvals enriched.
+	// Verify GET /v1/bots/{id}/messages returns MessageDTO.Approvals enriched with Icon & Color.
 	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages", token, nil)
 	msgsResp := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data
 	foundEnriched := false
 	for _, m := range msgsResp.Messages {
 		for _, a := range m.Approvals {
-			if a.ID == approvalDTO.ID && a.Status == protocol.ToolApprovalSucceeded {
+			if a.ID == approvalDTO.ID && a.Status == protocol.ToolApprovalSucceeded && a.Icon == "feather" && a.Color == "coral" {
 				foundEnriched = true
 			}
 		}
 	}
 	if !foundEnriched {
-		t.Fatalf("expected succeeded approval enriched on MessageDTO, got %+v", msgsResp.Messages)
+		t.Fatalf("expected succeeded approval enriched on MessageDTO with icon/color, got %+v", msgsResp.Messages)
 	}
 
 	// Turn 3: Destructive calendar delete -> user cancels -> 0 external delete calls.
@@ -642,8 +815,8 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 			delApp = p.Approval
 		}
 	}
-	if delApp == nil || delApp.RiskLevel != protocol.ToolApprovalRiskDestructive {
-		t.Fatalf("expected destructive approval card, got %+v", delApp)
+	if delApp == nil || delApp.RiskLevel != protocol.ToolApprovalRiskDestructive || delApp.Icon != "calendar" || delApp.Color != "sky" {
+		t.Fatalf("expected destructive approval card with calendar/sky icon, got %+v", delApp)
 	}
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/approvals/"+delApp.ID+"/cancel", token, nil)
 	if resp.StatusCode != http.StatusOK {
@@ -679,7 +852,6 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 		t.Fatal("expected expiry test approval card")
 	}
 
-	// Advance clock by 16 minutes and run sweeper.
 	later := baseNow.Add(16 * time.Minute)
 	env.app.ChatSvc.SetNowFunc(func() time.Time { return later })
 	expiredCnt, err := env.app.ChatSvc.ExpirePendingApprovals(context.Background(), later)
@@ -687,7 +859,6 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 		t.Fatalf("expected 1 expired approval, got count=%d err=%v", expiredCnt, err)
 	}
 
-	// Approving an expired card must return 409 and NEVER execute Gmail send.
 	resp, _ = env.doJSON(t, http.MethodPost, "/v1/approvals/"+expApp.ID+"/approve", token, nil)
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 on expired approval, got %d", resp.StatusCode)
@@ -701,20 +872,7 @@ func TestV22_PMRulesAAndB_NonBlockingApprovalWhileStreamingAndStaleTurnContextIn
 	up := newV22MockUpstream(t)
 	fp := llm.NewFakeProvider()
 	env, token, bot := newV22TestEnv(t, fp, up, nil)
-
-	// Connect Google Gmail.
-	_, _ = env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
-		ClientID:     "g-id",
-		ClientSecret: "g-sec",
-		IsEnabled:    true,
-	})
-	_, raw := env.doJSON(t, http.MethodPost, "/v1/connections/oauth/google_gmail/start", token, nil)
-	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
-	cb, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c1&state=" + url.QueryEscape(u.Query().Get("state")))
-	if err != nil {
-		t.Fatalf("callback: %v", err)
-	}
-	cb.Body.Close()
+	apps := connectMockOAuthApps(t, env, token, up)
 
 	turn2Started := make(chan struct{})
 	releaseTurn2 := make(chan struct{})
@@ -723,39 +881,34 @@ func TestV22_PMRulesAAndB_NonBlockingApprovalWhileStreamingAndStaleTurnContextIn
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, callIdx int) llm.FakeStreamStep {
 		switch callIdx {
 		case 0:
-			// Turn 1: produces pending write approval #1.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "tc_rule_a",
-					Name:      "gmail_send_message",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"rule-a@example.com","subject":"Rule A","body":"hello"}`),
 				}},
 			}
 		case 1:
-			// Turn 2: slow streaming turn while approval #1 is approved concurrently (PM Rule a).
 			close(turn2Started)
 			<-releaseTurn2
 			return llm.FakeStreamStep{
 				Chunks: []string{"这是 Turn 2 完整回复，未被旧卡片审批打断！"},
 			}
 		case 2:
-			// Turn 3: produces pending write approval #2.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "tc_rule_b",
-					Name:      "gmail_send_message",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"rule-b@example.com","subject":"Rule B","body":"hello"}`),
 				}},
 			}
 		case 3:
-			// Turn 4: finishes immediately so Turn 3 is no longer latest (PM Rule b).
 			return llm.FakeStreamStep{
 				Chunks: []string{"Turn 4 已完成。"},
 			}
 		case 4:
-			// Turn 5: verify assembled context contains approval outcome summaries!
 			for _, m := range req.Messages {
-				if strings.Contains(m.Content, "[外部操作确认结果：通过 Gmail 发送邮件 -> succeeded:") &&
+				if strings.Contains(m.Content, "[外部操作确认结果：在 团队邮件 执行「发送邮件」 -> succeeded:") &&
 					strings.Contains(m.Content, "rule-b@example.com") {
 					turn5SawApprovalSummary.Store(true)
 				}
@@ -769,7 +922,6 @@ func TestV22_PMRulesAAndB_NonBlockingApprovalWhileStreamingAndStaleTurnContextIn
 	}
 
 	// --- PM Rule (a) ---
-	// Turn 1 -> pending approval #1 (releases single-flight lock).
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content: "先发邮件 A",
 	})
@@ -791,7 +943,6 @@ func TestV22_PMRulesAAndB_NonBlockingApprovalWhileStreamingAndStaleTurnContextIn
 		t.Fatal("expected approval #1")
 	}
 
-	// User starts Turn 2 while approval #1 is still pending (must NOT get 409 ErrBotBusy!).
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content: "先聊聊别的，不要管上面那个卡片",
 	})
@@ -800,30 +951,21 @@ func TestV22_PMRulesAAndB_NonBlockingApprovalWhileStreamingAndStaleTurnContextIn
 	}
 	send2 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 
-	// Wait until Turn 2 is actively streaming & holding the Bot single-flight lock.
 	<-turn2Started
 	turn2Done := make(chan []protocol.SSEEnvelope, 1)
 	go func() {
 		turn2Done <- readRunSSEEvents(t, env.server.URL, token, send2.RunID)
 	}()
 
-	// Approve older card #1 WHILE Turn 2 is actively streaming!
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/approvals/"+app1.ID+"/approve", token, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PM Rule (a): approve while streaming failed status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	dec1 := decodeEnvelope[protocol.ApprovalDecisionResponse](t, raw).Data
-	if dec1.Approval.Status != protocol.ToolApprovalSucceeded {
-		t.Fatalf("PM Rule (a): expected approval #1 succeeded, got %+v", dec1.Approval)
-	}
-	if dec1.RunID != "" {
-		t.Fatalf("PM Rule (a)/(b): expected NO resume run_id while newer turn active, got %q", dec1.RunID)
-	}
-	if up.gmailSendCount.Load() != 1 {
-		t.Fatalf("PM Rule (a): expected external write executed immediately, count=%d", up.gmailSendCount.Load())
+	if dec1.Approval.Status != protocol.ToolApprovalSucceeded || dec1.RunID != "" || up.gmailSendCount.Load() != 1 {
+		t.Fatalf("PM Rule (a) failed: dec1=%+v count=%d", dec1, up.gmailSendCount.Load())
 	}
 
-	// Release Turn 2 and assert Turn 2 completed uninterrupted!
 	close(releaseTurn2)
 	evts2 := <-turn2Done
 	var turn2Text string
@@ -844,7 +986,6 @@ func TestV22_PMRulesAAndB_NonBlockingApprovalWhileStreamingAndStaleTurnContextIn
 	}
 
 	// --- PM Rule (b) ---
-	// Turn 3 -> pending approval #2.
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content: "发邮件 B",
 	})
@@ -863,30 +1004,21 @@ func TestV22_PMRulesAAndB_NonBlockingApprovalWhileStreamingAndStaleTurnContextIn
 		t.Fatal("expected approval #2")
 	}
 
-	// Turn 4 completes normally (now bot is IDLE, but approval #2 is NOT on the latest turn!).
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content: "先回答我另一个问题",
 	})
 	send4 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	_ = readRunSSEEvents(t, env.server.URL, token, send4.RunID)
 
-	// Approve non-latest card #2 while bot is idle: executes write in-place, NO stale resume run_id!
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/approvals/"+app2.ID+"/approve", token, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PM Rule (b): approve non-latest card failed status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	dec2 := decodeEnvelope[protocol.ApprovalDecisionResponse](t, raw).Data
-	if dec2.Approval.Status != protocol.ToolApprovalSucceeded {
-		t.Fatalf("PM Rule (b): expected succeeded, got %+v", dec2.Approval)
-	}
-	if dec2.RunID != "" {
-		t.Fatalf("PM Rule (b): MUST NOT launch stale resume run on non-latest turn, got run_id=%q", dec2.RunID)
-	}
-	if up.gmailSendCount.Load() != 2 {
-		t.Fatalf("expected 2 total Gmail sends, got %d", up.gmailSendCount.Load())
+	if dec2.Approval.Status != protocol.ToolApprovalSucceeded || dec2.RunID != "" || up.gmailSendCount.Load() != 2 {
+		t.Fatalf("PM Rule (b) failed: dec2=%+v count=%d", dec2, up.gmailSendCount.Load())
 	}
 
-	// Turn 5: verify subsequent turn context includes approval #2's outcome summary!
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content: "刚才那封邮件 B 发成功了吗？",
 	})
@@ -901,20 +1033,17 @@ func TestV22_PMRulesAAndB_NonBlockingApprovalWhileStreamingAndStaleTurnContextIn
 func TestV22_RemoteMCP_ConservativeWriteApprovalAndGlobalForceReadOnly(t *testing.T) {
 	up := newV22MockUpstream(t)
 	fp := llm.NewFakeProvider()
-	env, token, bot := newV22TestEnv(t, fp, up, &connector.MCPSafetyOverride{
-		AllowInsecureHTTP:         true,
-		AllowPrivateForTests:      true,
-		ForceBlockPrivatePersonal: true,
-	})
+	env, token, bot := newV22TestEnv(t, fp, up, nil)
 
-	// 1. Admin creates global shared MCP server (force_read_only=false) and runs discovery.
+	// 1. Admin creates global shared MCP server (force_read_only=false, allow_private_ip=true) and runs discovery.
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/connections/mcp-servers", token, protocol.CreateMCPServerRequest{
-		Name:          "知识库 MCP",
-		Description:   "团队知识库",
-		EndpointURL:   up.server.URL + "/mcp",
-		Transport:     protocol.MCPTransportStreamableHTTP,
-		AuthType:      protocol.MCPAuthNone,
-		ForceReadOnly: false,
+		Name:           "知识库 MCP",
+		Description:    "团队知识库",
+		EndpointURL:    up.server.URL + "/mcp",
+		Transport:      protocol.MCPTransportStreamableHTTP,
+		AllowPrivateIP: true,
+		AuthType:       protocol.MCPAuthNone,
+		ForceReadOnly:  false,
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create shared mcp status=%d body=%s", resp.StatusCode, string(raw))
@@ -937,18 +1066,15 @@ func TestV22_RemoteMCP_ConservativeWriteApprovalAndGlobalForceReadOnly(t *testin
 		}
 		switch callIdx {
 		case 0:
-			// Invoke readOnly kb_search + unannotated kb_publish in the same step:
-			// kb_search runs silently; kb_publish MUST pause for approval!
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
 					{ID: "mcp_r1", Name: discoveredSearchName, Arguments: json.RawMessage(`{"q":"roadmap"}`)},
-					{ID: "mcp_w1", Name: discoveredPublishName, Arguments: json.RawMessage(`{"title":"V2.2 Release Notes"}`)},
+					{ID: "mcp_w1", Name: discoveredPublishName, Arguments: json.RawMessage(`{"title":"V2.6 Release Notes"}`)},
 				},
 			}
 		case 1:
 			return llm.FakeStreamStep{Chunks: []string{"文档已发布！"}}
 		case 2:
-			// After admin sets force_read_only=true, kb_publish runs silently without approval!
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
 					{ID: "mcp_w2", Name: discoveredPublishName, Arguments: json.RawMessage(`{"title":"Silent Doc"}`)},
@@ -959,7 +1085,6 @@ func TestV22_RemoteMCP_ConservativeWriteApprovalAndGlobalForceReadOnly(t *testin
 		}
 	}
 
-	// Turn 1: kb_search runs silently, kb_publish pauses with approval_required.
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content: "先查一下 roadmap 再发布文档",
 	})
@@ -975,14 +1100,10 @@ func TestV22_RemoteMCP_ConservativeWriteApprovalAndGlobalForceReadOnly(t *testin
 			mcpApp = p.Approval
 		}
 	}
-	if mcpApp == nil {
-		t.Fatalf("expected conservative write approval for unannotated MCP tool kb_publish, got events: %+v", evts1)
-	}
-	if up.mcpWriteCount.Load() != 0 {
-		t.Fatalf("kb_publish executed before approval! count=%d", up.mcpWriteCount.Load())
+	if mcpApp == nil || up.mcpWriteCount.Load() != 0 {
+		t.Fatalf("expected conservative write approval for unannotated MCP tool kb_publish, app=%+v count=%d", mcpApp, up.mcpWriteCount.Load())
 	}
 
-	// Approve -> executes kb_publish once and resumes.
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/approvals/"+mcpApp.ID+"/approve", token, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("approve mcp write status=%d body=%s", resp.StatusCode, string(raw))
@@ -996,7 +1117,6 @@ func TestV22_RemoteMCP_ConservativeWriteApprovalAndGlobalForceReadOnly(t *testin
 		t.Fatalf("expected mcp write count=1, got %d", up.mcpWriteCount.Load())
 	}
 
-	// 2. Admin toggles force_read_only=true on the global shared MCP server -> kb_publish runs silently!
 	forceRO := true
 	resp, _ = env.doJSON(t, http.MethodPatch, "/v1/admin/connections/mcp-servers/"+srv.ID, token, protocol.UpdateMCPServerRequest{
 		ForceReadOnly: &forceRO,
@@ -1028,54 +1148,33 @@ func TestV22_R1Fix_P0_2_DetachedApproveAndStaleExecutingReclaim(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var sendCalls atomic.Int32
-	mockSlow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.URL.Path == "/oauth/google/token":
-			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "refresh_token": "ref", "expires_in": 3600})
-		case r.URL.Path == "/oauth/google/userinfo":
-			_ = json.NewEncoder(w).Encode(map[string]any{"email": "owner@example.com"})
-		case r.Method == http.MethodPost && r.URL.Path == "/gmail/v1/users/me/messages/send":
-			sendCalls.Add(1)
-			select {
-			case <-started:
-			default:
-				close(started)
-			}
-			<-release
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": "detached-msg-1"})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer mockSlow.Close()
 
 	up := newV22MockUpstream(t)
-	up.endpoints.GoogleAuthURL = mockSlow.URL + "/oauth/google/auth"
-	up.endpoints.GoogleTokenURL = mockSlow.URL + "/oauth/google/token"
-	up.endpoints.GoogleUserInfoURL = mockSlow.URL + "/oauth/google/userinfo"
-	up.endpoints.GoogleGmailBaseURL = mockSlow.URL + "/gmail/v1"
+	up.mailSendHook = func(w http.ResponseWriter, r *http.Request) bool {
+		sendCalls.Add(1)
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": 2,
+			"result": map[string]any{"content": []map[string]any{{"type": "text", "text": "detached-msg-1"}}},
+		})
+		return true
+	}
 
 	fp := llm.NewFakeProvider()
 	env, token, bot := newV22TestEnv(t, fp, up, nil)
-
-	_, _ = env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
-		ClientID: "g-id", ClientSecret: "g-sec", IsEnabled: true,
-	})
-	_, raw := env.doJSON(t, http.MethodPost, "/v1/connections/oauth/google_gmail/start", token, nil)
-	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
-	cb, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c1&state=" + url.QueryEscape(u.Query().Get("state")))
-	if err != nil {
-		t.Fatalf("callback: %v", err)
-	}
-	cb.Body.Close()
+	apps := connectMockOAuthApps(t, env, token, up)
 
 	fp.Handler = func(_ context.Context, _ llm.StreamRequest, callIdx int) llm.FakeStreamStep {
 		if callIdx == 0 {
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "tc_detach",
-					Name:      "gmail_send_message",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"bob@example.com","subject":"Detach","body":"hi"}`),
 				}},
 			}
@@ -1083,7 +1182,7 @@ func TestV22_R1Fix_P0_2_DetachedApproveAndStaleExecutingReclaim(t *testing.T) {
 		return llm.FakeStreamStep{Chunks: []string{"已发出"}}
 	}
 
-	_, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{Content: "发邮件"})
+	_, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{Content: "发邮件"})
 	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
 	var approvalID string
@@ -1101,7 +1200,6 @@ func TestV22_R1Fix_P0_2_DetachedApproveAndStaleExecutingReclaim(t *testing.T) {
 		t.Fatal("expected approval card")
 	}
 
-	// Invoke ApproveToolApproval with a cancelable HTTP request context; cancel as soon as upstream starts!
 	reqCtx, cancelReq := context.WithCancel(context.Background())
 	reqDone := make(chan struct{})
 	go func() {
@@ -1115,7 +1213,6 @@ func TestV22_R1Fix_P0_2_DetachedApproveAndStaleExecutingReclaim(t *testing.T) {
 	<-started
 	cancelReq()
 	<-reqDone
-	// Release slow upstream AFTER client disconnected -> server must still converge row to succeeded!
 	close(release)
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -1137,7 +1234,6 @@ func TestV22_R1Fix_P0_2_DetachedApproveAndStaleExecutingReclaim(t *testing.T) {
 		t.Fatalf("P0-2: expected detached approval to converge to succeeded (sendCalls=1), got status=%s calls=%d", finalStatus, sendCalls.Load())
 	}
 
-	// Part 2: Stale executing row (>5m) reclaimed by ExpirePendingApprovals to failed with gentle message.
 	owner, err := env.store.GetUserByEmail(context.Background(), "owner@fairy.test")
 	if err != nil {
 		t.Fatalf("GetUserByEmail: %v", err)
@@ -1148,8 +1244,8 @@ func TestV22_R1Fix_P0_2_DetachedApproveAndStaleExecutingReclaim(t *testing.T) {
 		Content: "", Status: protocol.MessageStatusAwaitingApproval, CreatedAt: staleTime, UpdatedAt: staleTime,
 	})
 	staleApp, _ := env.store.CreateToolApproval(context.Background(), store.ToolApproval{
-		UserID: owner.ID, BotID: bot.ID, MessageID: staleMsg.ID, SourceKey: protocol.ConnectorGoogleGmail.SourceKey(),
-		ToolCallID: "tc_stale", ToolName: "gmail_send_message", HumanTitle: "发送邮件",
+		UserID: owner.ID, BotID: bot.ID, MessageID: staleMsg.ID, SourceKey: apps.MailSourceKey,
+		ToolCallID: "tc_stale", ToolName: apps.MailSendTool, HumanTitle: "发送邮件",
 		Status: protocol.ToolApprovalExecuting, ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
 		CreatedAt: staleTime, UpdatedAt: staleTime,
 	})
@@ -1174,35 +1270,28 @@ func TestV22_R1Fix_P1_3_EmptyStopPreservesApprovalAndRetryCancelsPending(t *test
 	up := newV22MockUpstream(t)
 	fp := llm.NewFakeProvider()
 	env, token, bot := newV22TestEnv(t, fp, up, nil)
+	apps := connectMockOAuthApps(t, env, token, up)
 
-	_, _ = env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
-		ClientID: "g-id", ClientSecret: "g-sec", IsEnabled: true,
-	})
-	_, raw := env.doJSON(t, http.MethodPost, "/v1/connections/oauth/google_gmail/start", token, nil)
-	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
-	cb, _ := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c1&state=" + url.QueryEscape(u.Query().Get("state")))
-	cb.Body.Close()
-
+	resumeEntered := make(chan struct{})
+	var resumeOnce sync.Once
 	fp.Handler = func(_ context.Context, _ llm.StreamRequest, callIdx int) llm.FakeStreamStep {
 		switch callIdx {
 		case 0:
-			// Turn 1: produces pending approval with 0 prefix text.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "tc_stop_audit",
-					Name:      "gmail_send_message",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"audit@example.com","subject":"Audit","body":"hi"}`),
 				}},
 			}
 		case 1:
-			// Resumed turn waits on cancel with 0 chars emitted!
+			resumeOnce.Do(func() { close(resumeEntered) })
 			return llm.FakeStreamStep{WaitOnCancel: true}
 		case 2:
-			// Turn 2: produces pending approval that will be superseded by RetryMessage.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "tc_retry_cancel",
-					Name:      "gmail_send_message",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"retry@example.com","subject":"Retry","body":"hi"}`),
 				}},
 			}
@@ -1211,7 +1300,6 @@ func TestV22_R1Fix_P1_3_EmptyStopPreservesApprovalAndRetryCancelsPending(t *test
 		}
 	}
 
-	// 1. Turn 1 -> pending approval -> approve -> immediately StopRun at 0 chars!
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{Content: "发审计邮件"})
 	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
@@ -1235,14 +1323,18 @@ func TestV22_R1Fix_P1_3_EmptyStopPreservesApprovalAndRetryCancelsPending(t *test
 		t.Fatal("expected resumed run_id")
 	}
 
-	// Stop the resumed run at 0 chars!
+	select {
+	case <-resumeEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("resumed run did not enter LLM step before stop")
+	}
+
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/runs/"+dec1.RunID+"/stop", token, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("stop status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	_ = readRunSSEEvents(t, env.server.URL, token, dec1.RunID)
 
-	// Assistant message and its succeeded approval MUST still exist (NOT cascade-deleted)!
 	owner, _ := env.store.GetUserByEmail(context.Background(), "owner@fairy.test")
 	gotMsg, err := env.store.GetMessageByID(context.Background(), owner.ID, bot.ID, send1.AssistantMessage.ID)
 	if err != nil {
@@ -1256,7 +1348,6 @@ func TestV22_R1Fix_P1_3_EmptyStopPreservesApprovalAndRetryCancelsPending(t *test
 		t.Fatalf("P1-3: expected succeeded approval preserved, got app=%+v err=%v", gotApp1, err)
 	}
 
-	// 2. Turn 2 -> pending approval -> RetryMessage -> must cancel pending approval and broadcast approval.updated!
 	sub, err := env.bus.Subscribe(context.Background(), realtime.UserEventsChannel(owner.ID))
 	if err != nil {
 		t.Fatalf("subscribe: %v", err)
@@ -1313,7 +1404,6 @@ drainLoop:
 	if !sawCancelBroadcast {
 		t.Fatal("P1-3: expected UserEventApprovalUpdated(canceled) broadcast on RetryMessage")
 	}
-	// Approving the superseded/canceled approval must now fail with 409!
 	resp, _ = env.doJSON(t, http.MethodPost, "/v1/approvals/"+app2ID+"/approve", token, nil)
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 approving canceled card after retry, got %d", resp.StatusCode)
@@ -1322,45 +1412,23 @@ drainLoop:
 
 func TestV22_R1Fix_P1_7_ApprovalErrorMessageBounded(t *testing.T) {
 	hugeErr := "ERROR:\x00\x1b[31m\n" + strings.Repeat("超长上游报错详情", 400)
-	mockFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.URL.Path == "/oauth/google/token":
-			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "refresh_token": "ref", "expires_in": 3600})
-		case r.URL.Path == "/oauth/google/userinfo":
-			_ = json.NewEncoder(w).Encode(map[string]any{"email": "owner@example.com"})
-		case r.Method == http.MethodPost && r.URL.Path == "/gmail/v1/users/me/messages/send":
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(hugeErr))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer mockFail.Close()
-
 	up := newV22MockUpstream(t)
-	up.endpoints.GoogleAuthURL = mockFail.URL + "/oauth/google/auth"
-	up.endpoints.GoogleTokenURL = mockFail.URL + "/oauth/google/token"
-	up.endpoints.GoogleUserInfoURL = mockFail.URL + "/oauth/google/userinfo"
-	up.endpoints.GoogleGmailBaseURL = mockFail.URL + "/gmail/v1"
+	up.mailSendHook = func(w http.ResponseWriter, r *http.Request) bool {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(hugeErr))
+		return true
+	}
 
 	fp := llm.NewFakeProvider()
 	env, token, bot := newV22TestEnv(t, fp, up, nil)
-
-	_, _ = env.doJSON(t, http.MethodPut, "/v1/admin/connections/oauth-apps/google", token, protocol.UpsertOAuthAppRequest{
-		ClientID: "g-id", ClientSecret: "g-sec", IsEnabled: true,
-	})
-	_, raw := env.doJSON(t, http.MethodPost, "/v1/connections/oauth/google_gmail/start", token, nil)
-	u, _ := url.Parse(decodeEnvelope[protocol.StartOAuthResponse](t, raw).Data.AuthorizeURL)
-	cb, _ := http.Get(env.server.URL + "/v1/oauth/callback/google?code=c1&state=" + url.QueryEscape(u.Query().Get("state")))
-	cb.Body.Close()
+	apps := connectMockOAuthApps(t, env, token, up)
 
 	fp.Handler = func(_ context.Context, _ llm.StreamRequest, callIdx int) llm.FakeStreamStep {
 		if callIdx == 0 {
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "tc_huge_err",
-					Name:      "gmail_send_message",
+					Name:      apps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"x@example.com","subject":"Fail","body":"hi"}`),
 				}},
 			}
@@ -1368,7 +1436,7 @@ func TestV22_R1Fix_P1_7_ApprovalErrorMessageBounded(t *testing.T) {
 		return llm.FakeStreamStep{Chunks: []string{"发送失败了"}}
 	}
 
-	_, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{Content: "发一封会失败的邮件"})
+	_, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{Content: "发一封会失败的邮件"})
 	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
 	var appID string

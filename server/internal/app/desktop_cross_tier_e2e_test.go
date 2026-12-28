@@ -1046,14 +1046,18 @@ func TestCrossTierV21_MultimodalAttachmentsE2E(t *testing.T) {
 func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T) {
 	up := newV22MockUpstream(t)
 	fp := llm.NewFakeProvider()
-	env, _, defaultBot := newV22TestEnv(t, fp, up, &connector.MCPSafetyOverride{
+	env, adminToken, defaultBot := newV22TestEnv(t, fp, up, &connector.MCPSafetyOverride{
 		AllowInsecureHTTP:         true,
 		AllowPrivateForTests:      true,
 		ForceBlockPrivatePersonal: true,
 	})
 	ctx := context.Background()
 
-	var sawCalDisabledGmailEnabled atomic.Bool
+	var (
+		sawCalDisabledGmailEnabled atomic.Bool
+		calListTool                string
+		mailSendTool               string
+	)
 	turn2Streaming := make(chan struct{})
 	releaseTurn2 := make(chan struct{})
 	var turn2Once sync.Once
@@ -1063,10 +1067,10 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 		case 0:
 			hasCal, hasGmail, hasKBSearch := false, false, false
 			for _, td := range req.Tools {
-				if strings.HasPrefix(td.Name, "google_calendar_") {
+				if td.Name == calListTool {
 					hasCal = true
 				}
-				if strings.HasPrefix(td.Name, "gmail_") {
+				if td.Name == mailSendTool {
 					hasGmail = true
 				}
 				if strings.HasSuffix(td.Name, "_kb_search") {
@@ -1092,12 +1096,12 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 				}},
 			}
 		case 1:
-			// After silent read-only tool, trigger Gmail write tool requiring approval.
+			// After silent read-only tool, trigger Mail write tool requiring approval.
 			return llm.FakeStreamStep{
 				Chunks: []string{"已查阅知识库，准备为你发送邮件："},
 				ToolCalls: []llm.ToolCall{{
 					ID:        "call_gmail_write",
-					Name:      "gmail_send_message",
+					Name:      mailSendTool,
 					Arguments: json.RawMessage(`{"to":"lead@example.com","subject":"Q4 进展","body":"一切正常推进中"}`),
 				}},
 			}
@@ -1145,21 +1149,48 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 		t.Fatalf("secondClient.SelectBot: %v", err)
 	}
 
-	// 1. Admin configures Google OAuth App + Shared Remote MCP and tests discovery
-	if _, err := owner.AdminUpsertOAuthApp(ctx, protocol.OAuthProviderGoogle, protocol.UpsertOAuthAppRequest{
-		ClientID:     "google-e2e-cid",
-		ClientSecret: "google-e2e-secret",
-		IsEnabled:    true,
-	}); err != nil {
-		t.Fatalf("AdminUpsertOAuthApp: %v", err)
+	// 1. Admin configures Dynamic OAuth Apps (Calendar + Mail) + Shared Remote MCP and tests discovery
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/admin/oauth-apps", adminToken, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:           "团队日历",
+		Description:    "日程管理",
+		Icon:           "calendar",
+		Color:          "sky",
+		MCPEndpointURL: up.server.URL + "/mcp/calendar",
+		AllowPrivateIP: true,
+		ConfigMode:     protocol.OAuthConfigModeAuto,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create cal oauth app: status=%d body=%s", resp.StatusCode, string(raw))
 	}
+	calApp := decodeEnvelope[protocol.AdminOAuthConnectorAppDTO](t, raw).Data
+
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/oauth-apps", adminToken, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:           "团队邮件",
+		Description:    "邮件收发",
+		Icon:           "feather",
+		Color:          "coral",
+		MCPEndpointURL: up.server.URL + "/mcp/mail",
+		AllowPrivateIP: true,
+		ConfigMode:     protocol.OAuthConfigModeAuto,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create mail oauth app: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	mailApp := decodeEnvelope[protocol.AdminOAuthConnectorAppDTO](t, raw).Data
+
+	calSourceKey := protocol.OAuthAppSourceKey(calApp.ID)
+	mailSourceKey := protocol.OAuthAppSourceKey(mailApp.ID)
+	calListTool = "oauth_" + strings.ReplaceAll(calApp.ID, "-", "")[:8] + "_calendar_list_events"
+	mailSendTool = "oauth_" + strings.ReplaceAll(mailApp.ID, "-", "")[:8] + "_mail_send_message"
+
 	sharedSrv, err := owner.AdminCreateMCPServer(ctx, protocol.CreateMCPServerRequest{
-		Name:          "公司知识库",
-		Description:   "检索内部文档",
-		EndpointURL:   up.server.URL + "/mcp",
-		Transport:     protocol.MCPTransportStreamableHTTP,
-		AuthType:      protocol.MCPAuthNone,
-		ForceReadOnly: false,
+		Name:           "公司知识库",
+		Description:    "检索内部文档",
+		EndpointURL:    up.server.URL + "/mcp",
+		Transport:      protocol.MCPTransportStreamableHTTP,
+		AuthType:       protocol.MCPAuthNone,
+		AllowPrivateIP: true,
+		ForceReadOnly:  false,
 	})
 	if err != nil {
 		t.Fatalf("AdminCreateMCPServer: %v", err)
@@ -1170,21 +1201,23 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 	}
 
 	// 2. Start OAuth (validates authorize URL) & complete cloud callback -> SSE refreshes both clients
-	startResp, err := owner.StartOAuthConnection(ctx, protocol.ConnectorGoogleAll)
-	if err != nil {
-		t.Fatalf("StartOAuthConnection(google_all): %v", err)
-	}
-	authU, err := url.Parse(startResp.AuthorizeURL)
-	if err != nil || authU.Query().Get("state") == "" {
-		t.Fatalf("unexpected authorize URL: %q err=%v", startResp.AuthorizeURL, err)
-	}
-	cbResp, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=e2e-code&state=" + url.QueryEscape(authU.Query().Get("state")))
-	if err != nil {
-		t.Fatalf("oauth callback get: %v", err)
-	}
-	_ = cbResp.Body.Close()
-	if cbResp.StatusCode != http.StatusOK {
-		t.Fatalf("oauth callback status=%d", cbResp.StatusCode)
+	for _, appID := range []string{calApp.ID, mailApp.ID} {
+		startResp, err := owner.StartOAuthConnection(ctx, appID)
+		if err != nil {
+			t.Fatalf("StartOAuthConnection(%s): %v", appID, err)
+		}
+		authU, err := url.Parse(startResp.AuthorizeURL)
+		if err != nil || authU.Query().Get("state") == "" {
+			t.Fatalf("unexpected authorize URL: %q err=%v", startResp.AuthorizeURL, err)
+		}
+		cbResp, err := http.Get(env.server.URL + "/v1/oauth/callback?code=e2e-code&state=" + url.QueryEscape(authU.Query().Get("state")))
+		if err != nil {
+			t.Fatalf("oauth callback get: %v", err)
+		}
+		_ = cbResp.Body.Close()
+		if cbResp.StatusCode != http.StatusOK {
+			t.Fatalf("oauth callback status=%d", cbResp.StatusCode)
+		}
 	}
 
 	// Wait for SSE connection_updated refresh on both owner and secondClient
@@ -1195,10 +1228,10 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 			if ov != nil {
 				calOK, gmailOK := false, false
 				for _, c := range ov.OAuthConnectors {
-					if c.ConnectorKey == protocol.ConnectorGoogleCalendar && c.Status == protocol.OAuthStatusConnected {
+					if c.AppID == calApp.ID && c.Status == protocol.OAuthStatusConnected {
 						calOK = true
 					}
-					if c.ConnectorKey == protocol.ConnectorGoogleGmail && c.Status == protocol.OAuthStatusConnected {
+					if c.AppID == mailApp.ID && c.Status == protocol.OAuthStatusConnected {
 						gmailOK = true
 					}
 				}
@@ -1213,21 +1246,21 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 	waitConnected(owner, "owner")
 	waitConnected(secondClient, "secondClient")
 
-	// 3. Per-bot source-level toggle: disable ONLY Google Calendar, keep Gmail & Shared MCP enabled
+	// 3. Per-bot source-level toggle: disable ONLY Calendar, keep Mail & Shared MCP enabled
 	botConns, err := owner.LoadBotConnectors(ctx, defaultBot.ID)
 	if err != nil || len(botConns) != 3 {
-		t.Fatalf("expected 3 independent bot connectors (Calendar, Gmail, Shared MCP), got %+v err=%v", botConns, err)
+		t.Fatalf("expected 3 independent bot connectors (Calendar, Mail, Shared MCP), got %+v err=%v", botConns, err)
 	}
-	updatedConns, err := owner.UpdateBotConnector(ctx, defaultBot.ID, "oauth:google_calendar", false)
+	updatedConns, err := owner.UpdateBotConnector(ctx, defaultBot.ID, calSourceKey, false)
 	if err != nil {
 		t.Fatalf("UpdateBotConnector disable calendar: %v", err)
 	}
 	for _, c := range updatedConns {
-		if c.SourceKey == "oauth:google_calendar" && c.IsEnabled {
-			t.Fatalf("expected google_calendar disabled")
+		if c.SourceKey == calSourceKey && c.IsEnabled {
+			t.Fatalf("expected calendar disabled")
 		}
-		if c.SourceKey == "oauth:google_gmail" && !c.IsEnabled {
-			t.Fatalf("expected google_gmail to stay independently enabled")
+		if c.SourceKey == mailSourceKey && !c.IsEnabled {
+			t.Fatalf("expected mail to stay independently enabled")
 		}
 	}
 
@@ -1355,12 +1388,13 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 func TestCrossTierV23_SchedulesNotificationsApprovalsAndUsageE2E(t *testing.T) {
 	up := newV22MockUpstream(t)
 	fp := llm.NewFakeProvider()
-	env, _, defaultBot := newV22TestEnv(t, fp, up, nil)
+	env, adminToken, defaultBot := newV22TestEnv(t, fp, up, nil)
 	ctx := context.Background()
 
 	clk := newV23Clock(time.Date(2026, 10, 1, 0, 50, 0, 0, time.UTC)) // 08:50 Asia/Shanghai
 	env.app.SchedulerSvc.SetClock(clk)
 
+	var oauthApps mockOAuthApps
 	var llmStep atomic.Int32
 	fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
 		switch llmStep.Add(1) {
@@ -1369,7 +1403,7 @@ func TestCrossTierV23_SchedulesNotificationsApprovalsAndUsageE2E(t *testing.T) {
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "v23_cal_read",
-					Name:      "google_calendar_list_events",
+					Name:      oauthApps.CalListTool,
 					Arguments: json.RawMessage(`{"max_results":3}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 600, OutputTokens: 100},
@@ -1385,7 +1419,7 @@ func TestCrossTierV23_SchedulesNotificationsApprovalsAndUsageE2E(t *testing.T) {
 				Chunks: []string{"已整理今日周报，请确认是否发送邮件："},
 				ToolCalls: []llm.ToolCall{{
 					ID:        "v23_gmail_write",
-					Name:      "gmail_send_message",
+					Name:      oauthApps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"lead@example.com","subject":"每日进度","body":"V2.3 联调完成"}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 900, OutputTokens: 150},
@@ -1421,24 +1455,8 @@ func TestCrossTierV23_SchedulesNotificationsApprovalsAndUsageE2E(t *testing.T) {
 	owner.StartRealtimeLoopIfReady()
 	secondClient.StartRealtimeLoopIfReady()
 
-	// Configure Google OAuth + connect so scheduled runs can read Calendar and propose Gmail write
-	if _, err := owner.AdminUpsertOAuthApp(ctx, protocol.OAuthProviderGoogle, protocol.UpsertOAuthAppRequest{
-		ClientID:     "google-v23-cid",
-		ClientSecret: "google-v23-secret",
-		IsEnabled:    true,
-	}); err != nil {
-		t.Fatalf("AdminUpsertOAuthApp: %v", err)
-	}
-	startResp, err := owner.StartOAuthConnection(ctx, protocol.ConnectorGoogleAll)
-	if err != nil {
-		t.Fatalf("StartOAuthConnection: %v", err)
-	}
-	authU, _ := url.Parse(startResp.AuthorizeURL)
-	cbResp, err := http.Get(env.server.URL + "/v1/oauth/callback/google?code=v23-code&state=" + url.QueryEscape(authU.Query().Get("state")))
-	if err != nil {
-		t.Fatalf("oauth callback: %v", err)
-	}
-	_ = cbResp.Body.Close()
+	// Configure dynamic MCP OAuth apps + connect so scheduled runs can read Calendar and propose Mail write
+	oauthApps = connectMockOAuthApps(t, env, adminToken, up)
 
 	// Create a second bot ("工作助手"), keep owner focused on defaultBot so workBot is unselected!
 	workBot, err := owner.CreateBot(ctx, protocol.CreateBotRequest{Name: "工作助手", AvatarIcon: "briefcase", AvatarColor: "sky"})
@@ -1675,6 +1693,7 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 		mu              sync.Mutex
 		pendingEditID   string
 		searchTurnCalls atomic.Int32
+		oauthApps       mockOAuthApps
 	)
 
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
@@ -1682,7 +1701,7 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 			return llm.FakeStreamStep{Chunks: []string{`[]`}}
 		}
 		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "fast tool router") {
-			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["gmail_send_message"]}`}}
+			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["` + oauthApps.MailSendTool + `"]}`}}
 		}
 
 		// Handle tool_result continuations first
@@ -1706,7 +1725,7 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 				return llm.FakeStreamStep{
 					ToolCalls: []llm.ToolCall{{
 						ID:        "g-revised",
-						Name:      "gmail_send_message",
+						Name:      oauthApps.MailSendTool,
 						Arguments: json.RawMessage(`{"to":"new@example.com","subject":"Revised","body":"Updated content"}`),
 					}},
 					Usage: llm.TokenUsage{InputTokens: 140, OutputTokens: 20},
@@ -1749,7 +1768,7 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "g-rem-1",
-					Name:      "gmail_send_message",
+					Name:      oauthApps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"rem@example.com","subject":"V2.4","body":"Remember test"}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 20},
@@ -1758,7 +1777,7 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "g-old-1",
-					Name:      "gmail_send_message",
+					Name:      oauthApps.MailSendTool,
 					Arguments: json.RawMessage(`{"to":"old@example.com","subject":"Draft","body":"Old body"}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 20},
@@ -1782,7 +1801,7 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 	}
 
 	env, token, bot := newV24ATestEnv(t, fp, up, mockWeb.Client(), mockWeb.Client())
-	connectV24AGoogle(t, env, token)
+	oauthApps = connectV24AOAuthApps(t, env, token, up)
 	ctx := context.Background()
 
 	owner := newDesktopStateForServer(t, env.server.URL, "desktop-v24a-owner")
@@ -1866,14 +1885,14 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 	var l2Card *protocol.ToolApprovalDTO
 	for _, m := range owner.Messages.Peek() {
 		for i := range m.Approvals {
-			if m.Approvals[i].Status == protocol.ToolApprovalPending && m.Approvals[i].ToolName == "gmail_send_message" {
+			if m.Approvals[i].Status == protocol.ToolApprovalPending && m.Approvals[i].ToolName == oauthApps.MailSendTool {
 				cp := m.Approvals[i]
 				l2Card = &cp
 			}
 		}
 	}
 	if l2Card == nil || !l2Card.AllowRememberForTurn {
-		t.Fatalf("expected pending L2 gmail_send_message card with AllowRememberForTurn=true, got %+v", l2Card)
+		t.Fatalf("expected pending L2 mail send card with AllowRememberForTurn=true, got %+v", l2Card)
 	}
 	apResp, err := owner.ApproveToolApprovalWithRemember(ctx, *l2Card, true)
 	if err != nil || apResp.Approval.Status != protocol.ToolApprovalSucceeded {
@@ -1881,7 +1900,7 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 	}
 	waitRunIdle("L2 approval resume")
 	if up.gmailSendCount.Load() != 1 {
-		t.Fatalf("expected gmail_send_message executed once, got %d", up.gmailSendCount.Load())
+		t.Fatalf("expected mail send executed once, got %d", up.gmailSendCount.Load())
 	}
 
 	// --- 4. Verbal edit supersedes prior pending card with cancel_reason="superseded_by_verbal_edit" ---
@@ -1895,7 +1914,7 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 	var oldCardID string
 	for _, m := range owner.Messages.Peek() {
 		for _, a := range m.Approvals {
-			if a.Status == protocol.ToolApprovalPending && a.ToolName == "gmail_send_message" {
+			if a.Status == protocol.ToolApprovalPending && a.ToolName == oauthApps.MailSendTool {
 				oldCardID = a.ID
 			}
 		}
@@ -1921,7 +1940,7 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 			if a.ID == oldCardID && a.Status == protocol.ToolApprovalCanceled && a.CancelReason == "superseded_by_verbal_edit" {
 				sawSuperseded = true
 			}
-			if a.ID != oldCardID && a.Status == protocol.ToolApprovalPending && a.ToolName == "gmail_send_message" {
+			if a.ID != oldCardID && a.Status == protocol.ToolApprovalPending && a.ToolName == oauthApps.MailSendTool {
 				sawFreshPending = true
 			}
 		}

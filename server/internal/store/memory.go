@@ -62,9 +62,9 @@ type memState struct {
 	jobs                 map[string]BGJob
 	attachments          map[string]Attachment
 	blobGC               map[string]AttachmentBlobGC
-	oauthApps            map[protocol.OAuthProvider]OAuthApp
+	oauthApps            map[string]OAuthConnectorApp
 	oauthStates          map[string]OAuthState
-	userOAuthConns       map[string]UserOAuthConnection // key: userID + ":" + connectorKey
+	userOAuthConns       map[string]UserOAuthConnection // key: userID + ":" + appID
 	mcpServers           map[string]MCPServer
 	userMCPPrefs         map[string]UserMCPPreference    // key: userID + ":" + mcpServerID
 	botConnectorOverride map[string]BotConnectorOverride // key: botID + ":" + sourceKey
@@ -127,7 +127,7 @@ func newMemState() *memState {
 		jobs:                 make(map[string]BGJob),
 		attachments:          make(map[string]Attachment),
 		blobGC:               make(map[string]AttachmentBlobGC),
-		oauthApps:            make(map[protocol.OAuthProvider]OAuthApp),
+		oauthApps:            make(map[string]OAuthConnectorApp),
 		oauthStates:          make(map[string]OAuthState),
 		userOAuthConns:       make(map[string]UserOAuthConnection),
 		mcpServers:           make(map[string]MCPServer),
@@ -166,7 +166,7 @@ func (s *memState) clone() *memState {
 		jobs:                 make(map[string]BGJob, len(s.jobs)),
 		attachments:          make(map[string]Attachment, len(s.attachments)),
 		blobGC:               make(map[string]AttachmentBlobGC, len(s.blobGC)),
-		oauthApps:            make(map[protocol.OAuthProvider]OAuthApp, len(s.oauthApps)),
+		oauthApps:            make(map[string]OAuthConnectorApp, len(s.oauthApps)),
 		oauthStates:          make(map[string]OAuthState, len(s.oauthStates)),
 		userOAuthConns:       make(map[string]UserOAuthConnection, len(s.userOAuthConns)),
 		mcpServers:           make(map[string]MCPServer, len(s.mcpServers)),
@@ -269,7 +269,7 @@ func (s *memState) clone() *memState {
 		cp.blobGC[k] = v
 	}
 	for k, v := range s.oauthApps {
-		cp.oauthApps[k] = cloneOAuthApp(v)
+		cp.oauthApps[k] = cloneOAuthConnectorApp(v)
 	}
 	for k, v := range s.oauthStates {
 		cp.oauthStates[k] = cloneOAuthState(v)
