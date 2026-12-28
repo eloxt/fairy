@@ -253,6 +253,9 @@ func NewService(
 		runs:            make(map[string]*runState),
 		unextractedTurn: make(map[string]int),
 	}
+	if assembler != nil && cache != nil {
+		assembler.SetStateCache(cache)
+	}
 	registry.Register(newVerbalApprovalToolProvider(svc))
 	return svc
 }

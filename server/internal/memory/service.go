@@ -39,6 +39,7 @@ type Service struct {
 	embedder          *llm.Router
 	sleepConsolidator *SleepConsolidator
 	nowFn             func() time.Time
+	touchSem          chan struct{}
 }
 
 func NewService(st store.Store, bus realtime.RealtimeBus, embedder *llm.Router) *Service {
@@ -47,6 +48,7 @@ func NewService(st store.Store, bus realtime.RealtimeBus, embedder *llm.Router) 
 		bus:      bus,
 		embedder: embedder,
 		nowFn:    time.Now,
+		touchSem: make(chan struct{}, 16),
 	}
 }
 
@@ -90,6 +92,70 @@ func (s *Service) BudgetConfig(ctx context.Context) protocol.MemoryBudgetConfig 
 		}
 	}
 	return cfg
+}
+
+// ProceduralBudget loads the independent procedural short-slot budget per scope
+// (default 15 items / 600 tokens / +20% soft buffer), completely decoupled from regular hot memory budget.
+func (s *Service) ProceduralBudget(ctx context.Context) ProceduralBudgetConfig {
+	cfg := DefaultProceduralBudgetConfig()
+	if s == nil || s.store == nil {
+		return cfg
+	}
+	if rec, ok, err := s.store.GetSetting(ctx, "memory_v3_policy"); err == nil && ok && len(rec.ValueJSON) > 0 {
+		var policy store.MemoryV3PolicyConfig
+		if json.Unmarshal(rec.ValueJSON, &policy) == nil {
+			if policy.ProceduralMaxCount > 0 {
+				cfg.MaxCount = policy.ProceduralMaxCount
+			}
+			if policy.ProceduralMaxTokens > 0 {
+				cfg.MaxTokens = policy.ProceduralMaxTokens
+			}
+		}
+	}
+	if rec, ok, err := s.store.GetSetting(ctx, "memory_budget"); err == nil && ok && len(rec.ValueJSON) > 0 {
+		var override struct {
+			ProceduralMaxCount  int `json:"procedural_max_count"`
+			ProceduralMaxTokens int `json:"procedural_max_tokens"`
+		}
+		if json.Unmarshal(rec.ValueJSON, &override) == nil {
+			if override.ProceduralMaxCount > 0 {
+				cfg.MaxCount = override.ProceduralMaxCount
+			}
+			if override.ProceduralMaxTokens > 0 {
+				cfg.MaxTokens = override.ProceduralMaxTokens
+			}
+		}
+	}
+	return cfg
+}
+
+// TouchMemoryAccessAsync increments access_count and last_accessed_at in a bounded background
+// goroutine (context.WithoutCancel + 2s timeout), strictly without modifying updated_at or version.
+func (s *Service) TouchMemoryAccessAsync(ctx context.Context, userID string, memoryIDs []string) {
+	if s == nil || s.store == nil || strings.TrimSpace(userID) == "" || len(memoryIDs) == 0 {
+		return
+	}
+	ids := append([]string(nil), memoryIDs...)
+	accessedAt := s.now()
+	bgCtx := context.WithoutCancel(ctx)
+	run := func() {
+		tctx, cancel := context.WithTimeout(bgCtx, 2*time.Second)
+		defer cancel()
+		_ = s.store.TouchMemoryAccess(tctx, userID, ids, accessedAt)
+	}
+	if s.touchSem == nil {
+		go run()
+		return
+	}
+	select {
+	case s.touchSem <- struct{}{}:
+		go func() {
+			defer func() { <-s.touchSem }()
+			run()
+		}()
+	default:
+		// Best-effort telemetry: drop rather than spawning unbounded goroutines under extreme load.
+	}
 }
 
 func computeBudgetDTO(hotMemories []store.Memory, cfg protocol.MemoryBudgetConfig) protocol.MemoryBudgetDTO {
@@ -184,13 +250,15 @@ func (s *Service) ListMemoriesV25(ctx context.Context, userID string, scope prot
 	}
 
 	hotTier := protocol.MemoryTierHot
+	// Regular hot budget excludes procedural memories (which own an independent 15-item / 600-token short slot).
 	hotMems, err := s.store.ListMemories(ctx, store.MemoryFilter{
-		UserID:   userID,
-		Scope:    scope,
-		BotID:    botID,
-		Tier:     &hotTier,
-		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
-		Now:      now,
+		UserID:       userID,
+		Scope:        scope,
+		BotID:        botID,
+		Tier:         &hotTier,
+		Statuses:     []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		ExcludeKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:          now,
 	})
 	if err != nil {
 		return ListMemoriesResponseV25{}, err
@@ -208,17 +276,159 @@ func (s *Service) ListMemoriesV25(ctx context.Context, userID string, scope prot
 	}, nil
 }
 
-// GetHotMemoriesForPrompt returns deterministically ordered (created_at ASC, id ASC) active non-expired hot memories.
+// GetHotMemoriesForPrompt returns deterministically ordered (created_at ASC, id ASC) active non-expired
+// regular hot memories (excluding procedural rules, which are anchored in SystemPrefix / <procedural_update>).
 func (s *Service) GetHotMemoriesForPrompt(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string) ([]store.Memory, error) {
 	hot := protocol.MemoryTierHot
 	return s.store.ListMemories(ctx, store.MemoryFilter{
-		UserID:   userID,
-		Scope:    scope,
-		BotID:    botID,
-		Tier:     &hot,
-		Statuses: []protocol.MemoryStatus{protocol.MemoryStatusActive},
-		Now:      s.now(),
+		UserID:       userID,
+		Scope:        scope,
+		BotID:        botID,
+		Tier:         &hot,
+		Statuses:     []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		ExcludeKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:          s.now(),
 	})
+}
+
+// ListProceduralHotMemories returns deterministically ordered (created_at ASC, id ASC) active hot procedural memories.
+func (s *Service) ListProceduralHotMemories(ctx context.Context, userID string, scope protocol.MemoryScope, botID *string) ([]store.Memory, error) {
+	hot := protocol.MemoryTierHot
+	return s.store.ListMemories(ctx, store.MemoryFilter{
+		UserID:      userID,
+		Scope:       scope,
+		BotID:       botID,
+		Tier:        &hot,
+		Statuses:    []protocol.MemoryStatus{protocol.MemoryStatusActive},
+		MemoryKinds: []store.MemoryKind{store.MemoryKindProcedural},
+		Now:         s.now(),
+	})
+}
+
+type SearchV28Input struct {
+	UserID         string
+	BotID          *string
+	Scope          protocol.MemoryScope
+	Tiers          []protocol.MemoryTier
+	Query          string
+	Subqueries     []string
+	QueryVec       []float32
+	IncludeHistory bool
+	TopK           int
+	TouchAccess    bool
+}
+
+type SearchV28Output struct {
+	Hits            []store.ScoredMemory
+	EvolutionChains map[string][]store.Memory
+	HistoricalMode  bool
+}
+
+// SearchMemoriesV28 executes V2.8 multi-dimensional cognitive hybrid search (Mode A active-only or
+// Mode B active+superseded with fact_group evolution chains) and optionally fires bounded async
+// TouchMemoryAccess without mutating updated_at or version.
+func (s *Service) SearchMemoriesV28(ctx context.Context, in SearchV28Input) (SearchV28Output, error) {
+	now := s.now()
+	topK := in.TopK
+	if topK <= 0 {
+		topK = 8
+	}
+	queries := make([]string, 0, len(in.Subqueries)+1)
+	seenQ := make(map[string]struct{})
+	addQ := func(q string) {
+		q = strings.TrimSpace(q)
+		if q == "" {
+			return
+		}
+		if _, ok := seenQ[q]; ok {
+			return
+		}
+		seenQ[q] = struct{}{}
+		queries = append(queries, q)
+	}
+	addQ(in.Query)
+	for _, sq := range in.Subqueries {
+		if len(queries) >= rewriteMaxSubqueries {
+			break
+		}
+		addQ(sq)
+	}
+	if len(queries) == 0 && len(in.QueryVec) == 0 {
+		return SearchV28Output{HistoricalMode: in.IncludeHistory}, nil
+	}
+	if len(queries) == 0 {
+		queries = []string{""}
+	}
+
+	merged := make(map[string]store.ScoredMemory)
+	for i, q := range queries {
+		var vec []float32
+		if i == 0 {
+			vec = in.QueryVec
+		}
+		hits, err := s.store.SearchMemoriesHybridV28(ctx, store.MemorySearchOptions{
+			UserID:         in.UserID,
+			BotID:          in.BotID,
+			Scope:          in.Scope,
+			Tiers:          in.Tiers,
+			Query:          q,
+			QueryVec:       vec,
+			IncludeHistory: in.IncludeHistory,
+			Now:            now,
+			TopK:           topK,
+		})
+		if err != nil {
+			return SearchV28Output{}, err
+		}
+		for _, h := range hits {
+			if existing, ok := merged[h.Memory.ID]; !ok || h.Score > existing.Score {
+				merged[h.Memory.ID] = h
+			}
+		}
+	}
+
+	hits := make([]store.ScoredMemory, 0, len(merged))
+	for _, h := range merged {
+		hits = append(hits, h)
+	}
+	store.SortScoredMemories(hits)
+	if len(hits) > topK {
+		hits = hits[:topK]
+	}
+
+	var chains map[string][]store.Memory
+	if in.IncludeHistory && len(hits) > 0 {
+		groupIDs := make([]string, 0, len(hits))
+		seenG := make(map[string]struct{}, len(hits))
+		for _, h := range hits {
+			gid := strings.TrimSpace(h.Memory.FactGroupID)
+			if gid == "" {
+				gid = h.Memory.ID
+			}
+			if _, dup := seenG[gid]; dup {
+				continue
+			}
+			seenG[gid] = struct{}{}
+			groupIDs = append(groupIDs, gid)
+		}
+		if cMap, err := s.store.ListMemoryVersionChainsByFactGroups(ctx, in.UserID, groupIDs, 5); err == nil {
+			chains = cMap
+		}
+	}
+
+	if in.TouchAccess && len(hits) > 0 {
+		ids := make([]string, 0, len(hits))
+		for _, h := range hits {
+			ids = append(ids, h.Memory.ID)
+		}
+		s.TouchMemoryAccessAsync(ctx, in.UserID, ids)
+	}
+
+	return SearchV28Output{
+		Hits:            hits,
+		EvolutionChains: chains,
+		HistoricalMode:  in.IncludeHistory,
+	}, nil
 }
 
 type UpsertInput struct {
@@ -226,6 +436,7 @@ type UpsertInput struct {
 	Scope            protocol.MemoryScope
 	BotID            *string
 	Content          string
+	MemoryKind       store.MemoryKind
 	Source           protocol.MemorySource
 	Actor            protocol.MemoryRevisionActor
 	SourceMessageID  *string
@@ -314,9 +525,18 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 	}
 
 	cfg := s.BudgetConfig(ctx)
+	procCfg := s.ProceduralBudget(ctx)
 	now := s.now()
 	tokEst := store.EstimateTokens(content)
 	contentHash := computeContentHash(content)
+
+	// Four-kind cognitive stratification + D4 ultra-conservative manual heuristic.
+	resolvedKind := store.NormalizeMemoryKind("", in.ExpiresAt)
+	if in.MemoryKind.IsValid() {
+		resolvedKind = in.MemoryKind
+	} else if in.Source == protocol.MemorySourceManual {
+		resolvedKind = InferManualMemoryKind(content, in.ExpiresAt)
+	}
 
 	var (
 		result    UpsertOutput
@@ -339,7 +559,7 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 			}
 			candKey := semanticKey(content)
 			for _, pr := range prevRevs {
-				if pr.Action != protocol.MemoryActionCreate && pr.Action != protocol.MemoryActionUpdate {
+				if pr.Action != protocol.MemoryActionCreate && pr.Action != protocol.MemoryActionUpdate && pr.Action != store.MemoryActionSupersede {
 					continue
 				}
 				if !sameBotScope(pr.BotID, scopeBotID) {
@@ -354,7 +574,7 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 							return nil
 						}
 						if pr.MemoryID != nil {
-							if cur, gErr := tx.GetMemoryByID(ctx, in.UserID, *pr.MemoryID); gErr == nil {
+							if cur, gErr := tx.GetMemoryByID(ctx, in.UserID, *pr.MemoryID); gErr == nil && cur.Status == protocol.MemoryStatusActive {
 								idempotentTarget = &cur
 							}
 						}
@@ -363,9 +583,14 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 			}
 		}
 
+		// Conflict fact evolution target (when TargetMemoryID is explicitly specified and NOT a same-turn retry).
+		var supersedeTarget *store.Memory
 		if idempotentTarget == nil && in.TargetMemoryID != nil && *in.TargetMemoryID != "" {
-			if cur, gErr := tx.GetMemoryByID(ctx, in.UserID, *in.TargetMemoryID); gErr == nil && cur.Status == protocol.MemoryStatusActive && sameBotScope(cur.BotID, scopeBotID) {
-				idempotentTarget = &cur
+			if cur, gErr := tx.GetMemoryByID(ctx, in.UserID, *in.TargetMemoryID); gErr == nil &&
+				cur.Status == protocol.MemoryStatusActive &&
+				cur.ValidUntil == nil &&
+				sameBotScope(cur.BotID, scopeBotID) {
+				supersedeTarget = &cur
 			}
 		}
 
@@ -385,10 +610,23 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 			}
 		}
 
-		// Update existing memory in-place (retry idempotent overwrite or explicit update target).
+		enforceBudgetForKind := func(kind store.MemoryKind, excludeID string) (protocol.MemoryTier, error) {
+			if kind == store.MemoryKindProcedural {
+				return s.enforceProceduralBudgetInTx(ctx, tx, in.UserID, scopeBotID, tokEst, in.Source, procCfg, now, excludeID)
+			}
+			return s.enforceHotBudgetInTx(ctx, tx, in.UserID, scopeBotID, tokEst, in.Source, cfg, now, excludeID)
+		}
+
+		// Path 1: Same-turn retry idempotent in-place update (never creates a supersede chain).
 		if idempotentTarget != nil {
+			targetKind := idempotentTarget.MemoryKind
+			if in.MemoryKind.IsValid() {
+				targetKind = in.MemoryKind
+			} else if !targetKind.IsValid() {
+				targetKind = resolvedKind
+			}
 			if idempotentTarget.Tier == protocol.MemoryTierHot {
-				if _, err := s.enforceHotBudgetInTx(ctx, tx, in.UserID, scopeBotID, tokEst, in.Source, cfg, now, idempotentTarget.ID); err != nil {
+				if _, err := enforceBudgetForKind(targetKind, idempotentTarget.ID); err != nil {
 					if errors.Is(err, errAutoExtractPaused) {
 						result.BlockedByGate = true
 						result.SkippedByBudget = true
@@ -403,6 +641,7 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 			updated.ContentHash = contentHash
 			updated.TokenEstimate = tokEst
 			updated.ExpiresAt = in.ExpiresAt
+			updated.MemoryKind = targetKind
 			if in.IsPinned {
 				updated.IsPinned = true
 			}
@@ -462,8 +701,125 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 			return nil
 		}
 
-		// Enforce dual-constraint hard budget + zero-overflow auto-archive + +20% soft buffer.
-		targetTier, err := s.enforceHotBudgetInTx(ctx, tx, in.UserID, scopeBotID, tokEst, in.Source, cfg, now, "")
+		// Path 2 (D3): Bi-temporal fact evolution via atomic SupersedeMemoryTx.
+		// Budget check runs BEFORE superseding oldMem so auto-extract soft-buffer pause leaves oldMem untouched.
+		if supersedeTarget != nil {
+			finalKind := resolvedKind
+			if !in.MemoryKind.IsValid() && supersedeTarget.MemoryKind.IsValid() {
+				finalKind = supersedeTarget.MemoryKind
+			}
+			targetTier, err := enforceBudgetForKind(finalKind, supersedeTarget.ID)
+			if err != nil {
+				if errors.Is(err, errAutoExtractPaused) {
+					result.BlockedByGate = true
+					result.SkippedByBudget = true
+					return nil
+				}
+				return err
+			}
+			if targetTier == protocol.MemoryTierCold {
+				result.ArchivedToCold = true
+			}
+
+			supRes, err := tx.SupersedeMemoryTx(ctx, store.SupersedeMemoryInput{
+				UserID:          in.UserID,
+				TargetMemoryID:  supersedeTarget.ID,
+				ExpectedVersion: supersedeTarget.Version,
+				EffectiveAt:     now,
+				NewMemory: store.Memory{
+					UserID:          in.UserID,
+					BotID:           scopeBotID,
+					Tier:            targetTier,
+					Status:          protocol.MemoryStatusActive,
+					MemoryKind:      finalKind,
+					Content:         content,
+					Source:          in.Source,
+					SourceMessageID: in.SourceMessageID,
+					SourceQuote:     in.SourceQuote,
+					IsPinned:        supersedeTarget.IsPinned || in.IsPinned,
+					ExpiresAt:       in.ExpiresAt,
+					Version:         1,
+					ContentHash:     contentHash,
+					TokenEstimate:   tokEst,
+					Embedding:       vec,
+				},
+			})
+			if err != nil {
+				if errors.Is(err, store.ErrConflict) {
+					return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "memory was modified concurrently")
+				}
+				return err
+			}
+
+			batchID := uuid.NewString()
+			oldBeforeRaw, _ := json.Marshal(supRes.OldBefore)
+			oldAfterRaw, _ := json.Marshal(supRes.OldAfter)
+			newAfterRaw, _ := json.Marshal(supRes.NewMemory)
+
+			if _, err := tx.CreateMemoryRevision(ctx, store.MemoryRevision{
+				MemoryID:         &supRes.OldAfter.ID,
+				UserID:           in.UserID,
+				BotID:            scopeBotID,
+				Action:           store.MemoryActionSupersede,
+				BeforeSnapshot:   oldBeforeRaw,
+				AfterSnapshot:    oldAfterRaw,
+				Actor:            in.Actor,
+				TriggerMessageID: in.TriggerMessageID,
+				BatchID:          &batchID,
+			}); err != nil {
+				return err
+			}
+			revNew, err := tx.CreateMemoryRevision(ctx, store.MemoryRevision{
+				MemoryID:         &supRes.NewMemory.ID,
+				UserID:           in.UserID,
+				BotID:            scopeBotID,
+				Action:           store.MemoryActionSupersede,
+				AfterSnapshot:    newAfterRaw,
+				Actor:            in.Actor,
+				TriggerMessageID: in.TriggerMessageID,
+				BatchID:          &batchID,
+			})
+			if err != nil {
+				return err
+			}
+
+			delPayload, _ := json.Marshal(map[string]any{"id": supRes.OldAfter.ID, "deleted": true})
+			if _, err := tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     in.UserID,
+				EntityType: protocol.SyncEntityMemory,
+				EntityID:   supRes.OldAfter.ID,
+				Op:         protocol.SyncOpDelete,
+				Payload:    delPayload,
+			}); err != nil {
+				return err
+			}
+			upsertPayload, _ := json.Marshal(supRes.NewMemory.ToDTO())
+			changeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     in.UserID,
+				EntityType: protocol.SyncEntityMemory,
+				EntityID:   supRes.NewMemory.ID,
+				Op:         protocol.SyncOpUpsert,
+				Payload:    upsertPayload,
+			})
+			if err != nil {
+				return err
+			}
+
+			result.Memory = supRes.NewMemory
+			result.Revision = revNew
+			result.Event = protocol.MemoryEventDTO{
+				Action:     store.MemoryActionSupersede,
+				Scope:      in.Scope,
+				MemoryID:   &supRes.NewMemory.ID,
+				RevisionID: revNew.ID,
+				Summary:    "已更新 1 条记忆",
+				CanRevert:  true,
+			}
+			return nil
+		}
+
+		// Path 3: Create brand-new memory under its decoupled hot budget (procedural vs regular).
+		targetTier, err := enforceBudgetForKind(resolvedKind, "")
 		if err != nil {
 			if errors.Is(err, errAutoExtractPaused) {
 				result.BlockedByGate = true
@@ -481,6 +837,8 @@ func (s *Service) UpsertMemory(ctx context.Context, in UpsertInput) (UpsertOutpu
 			BotID:           scopeBotID,
 			Tier:            targetTier,
 			Status:          protocol.MemoryStatusActive,
+			MemoryKind:      resolvedKind,
+			ValidFrom:       now,
 			Content:         content,
 			Source:          in.Source,
 			SourceMessageID: in.SourceMessageID,
@@ -583,14 +941,16 @@ func (s *Service) enforceHotBudgetInTx(
 		scope = protocol.MemoryScopeBot
 	}
 	hotTier := protocol.MemoryTierHot
-	// Fetch ALL hot entries including expired/superseded so we can archive them first.
+	// Fetch ALL regular hot entries (excluding procedural, which has its own independent short slot).
 	allHot, err := tx.ListMemories(ctx, store.MemoryFilter{
 		UserID:         userID,
 		Scope:          scope,
 		BotID:          scopeBotID,
 		Tier:           &hotTier,
 		Statuses:       []protocol.MemoryStatus{protocol.MemoryStatusActive, protocol.MemoryStatusSuperseded, protocol.MemoryStatusExpired},
+		ExcludeKinds:   []store.MemoryKind{store.MemoryKindProcedural},
 		IncludeExpired: true,
+		IncludeHistory: true,
 		Now:            now,
 	})
 	if err != nil {
@@ -630,7 +990,8 @@ func (s *Service) enforceHotBudgetInTx(
 
 	usedTokens, usedCount := calcUsage(remaining)
 
-	// Step 2: If adding incoming item exceeds hard budget, evict oldest unprotected auto memories to cold.
+	// Step 2: If adding incoming item exceeds hard budget, evict unprotected auto memories to cold
+	// in four-kind cognitive priority order: episodic (0) -> semantic (1) -> profile (2), then oldest first.
 	if usedTokens+incomingTokens > cfg.HotMaxTokens || usedCount+1 > cfg.HotMaxCount {
 		evictable := make([]store.Memory, 0)
 		protected := make([]store.Memory, 0)
@@ -641,11 +1002,30 @@ func (s *Service) enforceHotBudgetInTx(
 				protected = append(protected, m)
 			}
 		}
+		kindEvictPriority := func(m store.Memory) int {
+			switch store.NormalizeMemoryKind(m.MemoryKind, m.ExpiresAt) {
+			case store.MemoryKindEpisodic:
+				return 0
+			case store.MemoryKindSemantic:
+				return 1
+			case store.MemoryKindProfile:
+				return 2
+			default:
+				return 1
+			}
+		}
 		sort.Slice(evictable, func(i, j int) bool {
+			pi, pj := kindEvictPriority(evictable[i]), kindEvictPriority(evictable[j])
+			if pi != pj {
+				return pi < pj
+			}
 			if !evictable[i].UpdatedAt.Equal(evictable[j].UpdatedAt) {
 				return evictable[i].UpdatedAt.Before(evictable[j].UpdatedAt)
 			}
-			return evictable[i].CreatedAt.Before(evictable[j].CreatedAt)
+			if !evictable[i].CreatedAt.Equal(evictable[j].CreatedAt) {
+				return evictable[i].CreatedAt.Before(evictable[j].CreatedAt)
+			}
+			return evictable[i].ID < evictable[j].ID
 		})
 
 		kept := append([]store.Memory(nil), protected...)
@@ -656,6 +1036,7 @@ func (s *Service) enforceHotBudgetInTx(
 				break
 			}
 			cand.Tier = protocol.MemoryTierCold
+			cand.ArchivedReason = store.MemoryArchivedReasonBudgetEvict
 			if _, err := tx.UpdateMemoryForce(ctx, cand); err != nil {
 				return protocol.MemoryTierHot, err
 			}
@@ -685,6 +1066,127 @@ func (s *Service) enforceHotBudgetInTx(
 		http.StatusUnprocessableEntity,
 		protocol.ErrMemoryBudgetExceeded,
 		"hot memory soft buffer (+20%) is full; please trim or unpin existing memories before adding more",
+	)
+}
+
+// enforceProceduralBudgetInTx enforces the independent procedural short-slot budget (default 15 items / 600 tokens per scope).
+// Overflow demotes the oldest non-pinned procedural rule to tier='cold' with archived_reason='budget_evict' (never hard-deletes).
+func (s *Service) enforceProceduralBudgetInTx(
+	ctx context.Context,
+	tx store.Store,
+	userID string,
+	scopeBotID *string,
+	incomingTokens int,
+	incomingSource protocol.MemorySource,
+	cfg ProceduralBudgetConfig,
+	now time.Time,
+	excludeMemoryID string,
+) (protocol.MemoryTier, error) {
+	scope := protocol.MemoryScopeGlobal
+	if scopeBotID != nil {
+		scope = protocol.MemoryScopeBot
+	}
+	hotTier := protocol.MemoryTierHot
+	allProc, err := tx.ListMemories(ctx, store.MemoryFilter{
+		UserID:         userID,
+		Scope:          scope,
+		BotID:          scopeBotID,
+		Tier:           &hotTier,
+		Statuses:       []protocol.MemoryStatus{protocol.MemoryStatusActive, protocol.MemoryStatusSuperseded, protocol.MemoryStatusExpired},
+		MemoryKinds:    []store.MemoryKind{store.MemoryKindProcedural},
+		IncludeExpired: true,
+		IncludeHistory: true,
+		Now:            now,
+	})
+	if err != nil {
+		return protocol.MemoryTierHot, err
+	}
+
+	var remaining []store.Memory
+	for _, m := range allProc {
+		if excludeMemoryID != "" && m.ID == excludeMemoryID {
+			continue
+		}
+		if m.Status == protocol.MemoryStatusSuperseded {
+			m.Tier = protocol.MemoryTierCold
+			if _, err := tx.UpdateMemoryForce(ctx, m); err != nil {
+				return protocol.MemoryTierHot, err
+			}
+			continue
+		}
+		if m.Status == protocol.MemoryStatusExpired || (m.ExpiresAt != nil && !m.ExpiresAt.After(now)) {
+			m.Status = protocol.MemoryStatusExpired
+			m.Tier = protocol.MemoryTierCold
+			if _, err := tx.UpdateMemoryForce(ctx, m); err != nil {
+				return protocol.MemoryTierHot, err
+			}
+			continue
+		}
+		remaining = append(remaining, m)
+	}
+
+	calcUsage := func(list []store.Memory) (tokens, count int) {
+		for _, m := range list {
+			tokens += m.TokenEstimate
+		}
+		return tokens, len(list)
+	}
+	usedTokens, usedCount := calcUsage(remaining)
+
+	if usedTokens+incomingTokens > cfg.MaxTokens || usedCount+1 > cfg.MaxCount {
+		evictable := make([]store.Memory, 0)
+		protected := make([]store.Memory, 0)
+		for _, m := range remaining {
+			if !m.IsPinned {
+				evictable = append(evictable, m)
+			} else {
+				protected = append(protected, m)
+			}
+		}
+		sort.Slice(evictable, func(i, j int) bool {
+			if !evictable[i].UpdatedAt.Equal(evictable[j].UpdatedAt) {
+				return evictable[i].UpdatedAt.Before(evictable[j].UpdatedAt)
+			}
+			if !evictable[i].CreatedAt.Equal(evictable[j].CreatedAt) {
+				return evictable[i].CreatedAt.Before(evictable[j].CreatedAt)
+			}
+			return evictable[i].ID < evictable[j].ID
+		})
+
+		kept := append([]store.Memory(nil), protected...)
+		evictedCount := 0
+		for _, cand := range evictable {
+			curTok, curCnt := calcUsage(append(kept, evictable[evictedCount:]...))
+			if curTok+incomingTokens <= cfg.MaxTokens && curCnt+1 <= cfg.MaxCount {
+				break
+			}
+			cand.Tier = protocol.MemoryTierCold
+			cand.ArchivedReason = store.MemoryArchivedReasonBudgetEvict
+			if _, err := tx.UpdateMemoryForce(ctx, cand); err != nil {
+				return protocol.MemoryTierHot, err
+			}
+			evictedCount++
+		}
+		remaining = append(kept, evictable[evictedCount:]...)
+		usedTokens, usedCount = calcUsage(remaining)
+	}
+
+	if usedTokens+incomingTokens <= cfg.MaxTokens && usedCount+1 <= cfg.MaxCount {
+		return protocol.MemoryTierHot, nil
+	}
+	if incomingSource == protocol.MemorySourceAuto {
+		return "", errAutoExtractPaused
+	}
+
+	softMaxTokens := int(math.Round(float64(cfg.MaxTokens) * (1.0 + cfg.SoftBufferRatio)))
+	softMaxCount := int(math.Round(float64(cfg.MaxCount) * (1.0 + cfg.SoftBufferRatio)))
+	if usedTokens+incomingTokens <= softMaxTokens && usedCount+1 <= softMaxCount {
+		return protocol.MemoryTierHot, nil
+	}
+	return "", httpx.NewError(
+		http.StatusUnprocessableEntity,
+		protocol.ErrMemoryBudgetExceeded,
+		"procedural preference short slot soft buffer (+20%) is full; please trim or unpin existing rules before adding more",
 	)
 }
 
@@ -736,6 +1238,7 @@ func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req
 	}
 
 	cfg := s.BudgetConfig(ctx)
+	procCfg := s.ProceduralBudget(ctx)
 	now := s.now()
 
 	var (
@@ -801,8 +1304,14 @@ func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req
 		}
 
 		if next.Tier == protocol.MemoryTierHot && next.Status == protocol.MemoryStatusActive {
-			if _, err := s.enforceHotBudgetInTx(ctx, tx, userID, cur.BotID, next.TokenEstimate, protocol.MemorySourceManual, cfg, now, cur.ID); err != nil {
-				return err
+			if next.MemoryKind == store.MemoryKindProcedural {
+				if _, err := s.enforceProceduralBudgetInTx(ctx, tx, userID, cur.BotID, next.TokenEstimate, protocol.MemorySourceManual, procCfg, now, cur.ID); err != nil {
+					return err
+				}
+			} else {
+				if _, err := s.enforceHotBudgetInTx(ctx, tx, userID, cur.BotID, next.TokenEstimate, protocol.MemorySourceManual, cfg, now, cur.ID); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -866,13 +1375,15 @@ func (s *Service) UpdateMemory(ctx context.Context, userID, memoryID string, req
 	return updated.ToDTO(), nil
 }
 
-// DeleteMemory soft-deletes a memory, records a revision for one-click undo, and emits sync events.
+// DeleteMemory soft-deletes a memory version (D3-safe: clears incoming superseded_by, never resurrects older versions),
+// records a revision for one-click undo, and emits sync events.
 func (s *Service) DeleteMemory(ctx context.Context, userID, memoryID string) (protocol.MemoryRevisionDTO, error) {
 	var (
 		rev       store.MemoryRevision
 		target    store.Memory
 		changeSeq int64
 	)
+	now := s.now()
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		cur, err := tx.GetMemoryByID(ctx, userID, memoryID)
 		if err != nil {
@@ -882,8 +1393,7 @@ func (s *Service) DeleteMemory(ctx context.Context, userID, memoryID string) (pr
 			return err
 		}
 		beforeRaw, _ := json.Marshal(cur)
-		cur.Status = protocol.MemoryStatusDeleted
-		saved, err := tx.UpdateMemoryForce(ctx, cur)
+		saved, err := tx.SoftDeleteMemoryVersion(ctx, userID, memoryID, now)
 		if err != nil {
 			return err
 		}
@@ -928,6 +1438,121 @@ func (s *Service) DeleteMemory(ctx context.Context, userID, memoryID string) (pr
 		},
 	})
 	return rev.ToDTO(), nil
+}
+
+type CompleteInput struct {
+	UserID           string
+	MemoryID         string
+	Action           protocol.MemoryRevisionAction // store.MemoryActionComplete or store.MemoryActionCancel
+	Actor            protocol.MemoryRevisionActor
+	TriggerMessageID *string
+}
+
+type CompleteOutput struct {
+	Memory   store.Memory
+	Revision store.MemoryRevision
+	Skipped  bool
+}
+
+// CompleteMemory atomically demotes a completed or canceled non-pinned active temporary memory
+// to tier='cold', status='expired', valid_until=now, with a revertible revision snapshot.
+func (s *Service) CompleteMemory(ctx context.Context, in CompleteInput) (CompleteOutput, error) {
+	action := in.Action
+	archivedReason := store.MemoryArchivedReasonCompleted
+	if action == store.MemoryActionCancel {
+		archivedReason = store.MemoryArchivedReasonCanceled
+	} else {
+		action = store.MemoryActionComplete
+	}
+	now := s.now()
+	var (
+		out       CompleteOutput
+		changeSeq int64
+	)
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		cur, err := tx.GetMemoryByID(ctx, in.UserID, in.MemoryID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				out.Skipped = true
+				return nil
+			}
+			return err
+		}
+		if err := tx.AcquireMemoryScopeLock(ctx, in.UserID, cur.BotID); err != nil {
+			return err
+		}
+		cur, err = tx.GetMemoryByID(ctx, in.UserID, in.MemoryID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				out.Skipped = true
+				return nil
+			}
+			return err
+		}
+		// Pinned or already non-active/superseded memories are strictly protected.
+		if cur.IsPinned || cur.Status != protocol.MemoryStatusActive || cur.ValidUntil != nil {
+			out.Skipped = true
+			return nil
+		}
+		beforeRaw, _ := json.Marshal(cur)
+		next := cur
+		next.Tier = protocol.MemoryTierCold
+		next.Status = protocol.MemoryStatusExpired
+		vu := now
+		next.ValidUntil = &vu
+		next.ArchivedReason = archivedReason
+		saved, err := tx.UpdateMemoryOptimistic(ctx, next, cur.Version)
+		if err != nil {
+			return err
+		}
+		afterRaw, _ := json.Marshal(saved)
+		rev, err := tx.CreateMemoryRevision(ctx, store.MemoryRevision{
+			MemoryID:         &saved.ID,
+			UserID:           in.UserID,
+			BotID:            saved.BotID,
+			Action:           action,
+			BeforeSnapshot:   beforeRaw,
+			AfterSnapshot:    afterRaw,
+			Actor:            in.Actor,
+			TriggerMessageID: in.TriggerMessageID,
+		})
+		if err != nil {
+			return err
+		}
+		payload, _ := json.Marshal(saved.ToDTO())
+		changeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     in.UserID,
+			EntityType: protocol.SyncEntityMemory,
+			EntityID:   saved.ID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    payload,
+		})
+		if err != nil {
+			return err
+		}
+		out.Memory = saved
+		out.Revision = rev
+		return nil
+	})
+	if err != nil {
+		return CompleteOutput{}, err
+	}
+	if out.Skipped {
+		return out, nil
+	}
+	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+		Event:     protocol.UserEventMemoryChanged,
+		UserID:    in.UserID,
+		ChangeSeq: changeSeq,
+		Data: protocol.MemoryChangedEventData{
+			Scope:      out.Memory.Scope(),
+			BotID:      out.Memory.BotID,
+			Action:     action,
+			MemoryID:   &out.Memory.ID,
+			RevisionID: out.Revision.ID,
+		},
+	})
+	return out, nil
 }
 
 type ForgetInput struct {
@@ -1022,13 +1647,18 @@ func (s *Service) ForgetMemories(ctx context.Context, in ForgetInput) (ForgetOut
 			}
 		}
 
+		now := s.now()
+		// D3 precision forget: scan active + superseded versions (including expired), match per-version,
+		// and soft-delete matched versions via SoftDeleteMemoryVersion (never resurrects older versions,
+		// safely clears incoming superseded_by pointers).
 		candidates, err := tx.ListMemories(ctx, store.MemoryFilter{
 			UserID:         in.UserID,
 			Scope:          in.Scope,
 			BotID:          in.BotID,
-			Statuses:       []protocol.MemoryStatus{protocol.MemoryStatusActive},
+			Statuses:       []protocol.MemoryStatus{protocol.MemoryStatusActive, protocol.MemoryStatusSuperseded},
 			IncludeExpired: true,
-			Now:            s.now(),
+			IncludeHistory: true,
+			Now:            now,
 		})
 		if err != nil {
 			return err
@@ -1064,8 +1694,7 @@ func (s *Service) ForgetMemories(ctx context.Context, in ForgetInput) (ForgetOut
 		for _, m := range candidates {
 			if matched, _ := MatchesBlocklist(blItem, m.Content, m.Embedding); matched {
 				removedSnapshots = append(removedSnapshots, m)
-				m.Status = protocol.MemoryStatusDeleted
-				if _, err := tx.UpdateMemoryForce(ctx, m); err != nil {
+				if _, err := tx.SoftDeleteMemoryVersion(ctx, in.UserID, m.ID, now); err != nil {
 					return err
 				}
 				delPayload, _ := json.Marshal(map[string]any{"id": m.ID, "deleted": true})
@@ -1223,10 +1852,15 @@ func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string)
 				}
 			}
 
-		case protocol.MemoryActionUpdate, protocol.MemoryActionDelete, protocol.MemoryActionArchive, protocol.MemoryActionRestore:
+		case protocol.MemoryActionUpdate, protocol.MemoryActionDelete, protocol.MemoryActionArchive, protocol.MemoryActionRestore, store.MemoryActionComplete, store.MemoryActionCancel:
 			if len(rev.BeforeSnapshot) > 0 {
 				var prev store.Memory
 				if err := json.Unmarshal(rev.BeforeSnapshot, &prev); err == nil && prev.ID != "" {
+					if rev.Action == store.MemoryActionComplete || rev.Action == store.MemoryActionCancel {
+						if cur, gErr := tx.GetMemoryByID(ctx, userID, prev.ID); gErr == nil && cur.Status == protocol.MemoryStatusDeleted {
+							return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该记忆已被遗忘或删除，为避免复活已遗忘记忆，已取消自动撤销")
+						}
+					}
 					saved, err := tx.UpdateMemoryForce(ctx, prev)
 					if err != nil {
 						return err
@@ -1240,6 +1874,102 @@ func (s *Service) RevertRevision(ctx context.Context, userID, revisionID string)
 						Op:         protocol.SyncOpUpsert,
 						Payload:    payload,
 					})
+				}
+			}
+
+		case store.MemoryActionSupersede:
+			// V2.8 D3 atomic batch supersede revert:
+			// Pre-validate that the new version was not manually edited/pinned/deleted AND the old version
+			// was not forgotten/deleted, then atomically soft-delete the new version and restore the old version.
+			batchRevs := []store.MemoryRevision{rev}
+			if rev.BatchID != nil && strings.TrimSpace(*rev.BatchID) != "" {
+				if listed, bErr := tx.ListMemoryRevisionsByBatch(ctx, userID, strings.TrimSpace(*rev.BatchID)); bErr == nil && len(listed) > 0 {
+					batchRevs = listed
+				}
+			}
+			pendingRevs := make([]store.MemoryRevision, 0, len(batchRevs))
+			for _, br := range batchRevs {
+				if br.RevertedByRevisionID != nil || br.Action != store.MemoryActionSupersede {
+					continue
+				}
+				pendingRevs = append(pendingRevs, br)
+			}
+			if len(pendingRevs) == 0 {
+				return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该演进记录已被撤销")
+			}
+
+			for _, br := range pendingRevs {
+				if len(br.BeforeSnapshot) == 0 && len(br.AfterSnapshot) > 0 {
+					var afterSnap store.Memory
+					if uErr := json.Unmarshal(br.AfterSnapshot, &afterSnap); uErr == nil && afterSnap.ID != "" {
+						cur, gErr := tx.GetMemoryByID(ctx, userID, afterSnap.ID)
+						if errors.Is(gErr, store.ErrNotFound) {
+							return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "新版本记忆已被删除或变更，无法安全撤销")
+						}
+						if gErr != nil {
+							return gErr
+						}
+						if cur.Version != afterSnap.Version ||
+							cur.Status != afterSnap.Status ||
+							cur.IsPinned != afterSnap.IsPinned ||
+							cur.Content != afterSnap.Content {
+							return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "新版本记忆已被手动编辑、置顶或删除，为避免覆盖你的修改，已取消自动撤销")
+						}
+					}
+				} else if len(br.BeforeSnapshot) > 0 {
+					var prev store.Memory
+					if uErr := json.Unmarshal(br.BeforeSnapshot, &prev); uErr == nil && prev.ID != "" {
+						cur, gErr := tx.GetMemoryByID(ctx, userID, prev.ID)
+						if errors.Is(gErr, store.ErrNotFound) || (gErr == nil && cur.Status == protocol.MemoryStatusDeleted) {
+							return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "原版本记忆已被遗忘或删除，为避免复活已遗忘记忆，已取消自动撤销")
+						}
+						if gErr != nil {
+							return gErr
+						}
+					}
+				}
+			}
+
+			revisionsToMark = make([]string, 0, len(pendingRevs))
+			now := s.now()
+			for _, br := range pendingRevs {
+				revisionsToMark = append(revisionsToMark, br.ID)
+				if len(br.BeforeSnapshot) == 0 && br.MemoryID != nil {
+					if _, sErr := tx.SoftDeleteMemoryVersion(ctx, userID, *br.MemoryID, now); sErr != nil && !errors.Is(sErr, store.ErrNotFound) {
+						return sErr
+					}
+					delPayload, _ := json.Marshal(map[string]any{"id": *br.MemoryID, "deleted": true})
+					if seq, seqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+						UserID:     userID,
+						EntityType: protocol.SyncEntityMemory,
+						EntityID:   *br.MemoryID,
+						Op:         protocol.SyncOpDelete,
+						Payload:    delPayload,
+					}); seqErr == nil {
+						changeSeq = seq
+					}
+				}
+			}
+			for _, br := range pendingRevs {
+				if len(br.BeforeSnapshot) > 0 {
+					var prev store.Memory
+					if uErr := json.Unmarshal(br.BeforeSnapshot, &prev); uErr == nil && prev.ID != "" {
+						saved, sErr := tx.UpdateMemoryForce(ctx, prev)
+						if sErr != nil {
+							return sErr
+						}
+						restoredIDs = append(restoredIDs, saved.ID)
+						payload, _ := json.Marshal(saved.ToDTO())
+						if seq, seqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+							UserID:     userID,
+							EntityType: protocol.SyncEntityMemory,
+							EntityID:   saved.ID,
+							Op:         protocol.SyncOpUpsert,
+							Payload:    payload,
+						}); seqErr == nil {
+							changeSeq = seq
+						}
+					}
 				}
 			}
 
