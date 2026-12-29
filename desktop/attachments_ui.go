@@ -717,31 +717,69 @@ func openAttachmentInDefaultApp(sh *ShellUI, att protocol.AttachmentDTO) {
 // --- Document Badge & Helpers ---
 
 func attachmentFileBadge(filename string) (badge string, accent s.Color) {
+	return attachmentFileBadgeForSurface(filename, false)
+}
+
+// attachmentFileBadgeOnWhiteSurface returns a single static high-contrast dark foreground
+// color for document extension badges rendered on the near-white RGBA(255,255,255,0.92)
+// badge background inside user message bubbles (both Light and Dark themes, >= WCAG AA 4.5:1
+// across all 11 calibrated user bubble colors).
+func attachmentFileBadgeOnWhiteSurface(filename string) (badge string, accent s.Color) {
+	return attachmentFileBadgeForSurface(filename, true)
+}
+
+func attachmentFileBadgeForSurface(filename string, onWhiteSurface bool) (badge string, accent s.Color) {
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))
 	switch ext {
 	case "pdf":
+		if onWhiteSurface {
+			return "PDF", s.Hex("#B91C1C")
+		}
 		return "PDF", s.LightDark(s.Hex("#DC2626"), s.Hex("#F87171"))
-	case "docx":
-		return "DOCX", s.LightDark(s.Hex("#2563EB"), s.Hex("#60A5FA"))
-	case "xlsx":
-		return "XLSX", s.LightDark(s.Hex("#059669"), s.Hex("#34D399"))
-	case "pptx":
-		return "PPTX", s.LightDark(s.Hex("#EA580C"), s.Hex("#FB923C"))
+	case "docx", "doc", "rtf":
+		if onWhiteSurface {
+			return strings.ToUpper(ext), s.Hex("#1D4ED8")
+		}
+		return strings.ToUpper(ext), s.LightDark(s.Hex("#2563EB"), s.Hex("#60A5FA"))
+	case "xlsx", "xls", "csv":
+		if onWhiteSurface {
+			return strings.ToUpper(ext), s.Hex("#047857")
+		}
+		return strings.ToUpper(ext), s.LightDark(s.Hex("#059669"), s.Hex("#34D399"))
+	case "pptx", "ppt":
+		if onWhiteSurface {
+			return strings.ToUpper(ext), s.Hex("#9A3412")
+		}
+		return strings.ToUpper(ext), s.LightDark(s.Hex("#EA580C"), s.Hex("#FB923C"))
 	case "md", "markdown":
+		if onWhiteSurface {
+			return "MD", s.Hex("#6D28D9")
+		}
 		return "MD", s.LightDark(s.Hex("#7C3AED"), s.Hex("#A78BFA"))
-	case "csv":
-		return "CSV", s.LightDark(s.Hex("#059669"), s.Hex("#34D399"))
 	case "json", "yaml", "yml", "xml", "toml":
+		if onWhiteSurface {
+			return strings.ToUpper(ext), s.Hex("#92400E")
+		}
 		return strings.ToUpper(ext), s.LightDark(s.Hex("#D97706"), s.Hex("#FBBF24"))
 	case "go", "py", "ts", "tsx", "js", "jsx", "rs", "java", "c", "cpp", "sh", "sql":
+		if onWhiteSurface {
+			return strings.ToUpper(ext), s.Hex("#0F766E")
+		}
 		return strings.ToUpper(ext), s.LightDark(s.Hex("#0F766E"), s.Hex("#2DD4BF"))
 	case "txt", "log":
+		if onWhiteSurface {
+			return "TXT", s.Hex("#404040")
+		}
 		return "TXT", s.LightDark(s.Hex("#555555"), s.Hex("#9E9E9E"))
 	default:
+		lbl := "FILE"
 		if ext != "" && len(ext) <= 4 {
-			return strings.ToUpper(ext), s.LightDark(s.Hex("#555555"), s.Hex("#9E9E9E"))
+			lbl = strings.ToUpper(ext)
 		}
-		return "FILE", s.LightDark(s.Hex("#555555"), s.Hex("#9E9E9E"))
+		if onWhiteSurface {
+			return lbl, s.Hex("#404040")
+		}
+		return lbl, s.LightDark(s.Hex("#555555"), s.Hex("#9E9E9E"))
 	}
 }
 
@@ -1068,6 +1106,9 @@ func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.Attach
 
 func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentBubble bool) {
 	badge, badgeCol := attachmentFileBadge(doc.Filename)
+	if onAccentBubble {
+		badge, badgeCol = attachmentFileBadgeOnWhiteSurface(doc.Filename)
+	}
 
 	cardBg := elevatedSurfaceColor()
 	cardBorder := elevatedBorderColor()

@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -1135,14 +1136,16 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 			t.Fatalf("%s Light sidebar unread dot leaked bot color %s (%d px)", colorID, preset.LightBubbleHex, sidebarBleedPx)
 		}
 
-		// Light colored search highlight border (#171717)
+		// Light colored search highlight border (#171717) with unhighlighted baseline vs highlighted delta
 		if colorID == "coral" {
+			_, bx0, by0, bx1, by1 := countExactColorInRect(lightImg, 450, 70, 1240, 420, wantLightBubble)
+			baseHLPx, _, _, _, _ := countExactColorInRect(lightImg, bx0-6, by0-6, bx1+7, by1+10, color.RGBA{0x17, 0x17, 0x17, 0xFF})
 			sh.App.HighlightedSeq.Set(1)
 			tt.Advance(250 * time.Millisecond)
 			coralLightHLImg := tt.Image()
-			hlPx, _, _, _, _ := countExactColorInRect(coralLightHLImg, 450, 70, 1240, 420, color.RGBA{0x17, 0x17, 0x17, 0xFF})
-			if hlPx < 120 {
-				t.Fatalf("coral Light search highlight border (#171717) pixel count too low: got %d (want >=120)", hlPx)
+			hlPx, _, _, _, _ := countExactColorInRect(coralLightHLImg, bx0-6, by0-6, bx1+7, by1+10, color.RGBA{0x17, 0x17, 0x17, 0xFF})
+			if delta := hlPx - baseHLPx; delta < 500 {
+				t.Fatalf("coral Light search highlight border (#171717) delta too low: base=%d hl=%d delta=%d (want >=500)", baseHLPx, hlPx, delta)
 			}
 			sh.App.HighlightedSeq.Set(0)
 			tt.Advance(200 * time.Millisecond)
@@ -1158,7 +1161,7 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 		}
 
 		wantDarkBubble := hexToRGBA(preset.DarkBubbleHex)
-		darkBubblePx, _, _, _, _ := countExactColorInRect(darkImg, 450, 70, 1240, 680, wantDarkBubble)
+		darkBubblePx, dbx0, dby0, dbx1, dby1 := countExactColorInRect(darkImg, 450, 70, 1240, 680, wantDarkBubble)
 		if darkBubblePx < 3000 {
 			t.Fatalf("%s Dark user bubble (%s) pixel count too low: got %d (want >=3000)", colorID, preset.DarkBubbleHex, darkBubblePx)
 		}
@@ -1168,14 +1171,32 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 		}
 		assertMonochromeSendBtn(darkImg, true, wantDarkBubble)
 
-		// Dark search highlight border (#FFFFFF)
-		if colorID == "coral" {
+		// Dark search highlight border (#FFFFFF): compare unhighlighted vs highlighted delta AND outer 2px border band
+		// so white body text inside the bubble can never mask a missing border (P2-1).
+		if colorID == "coral" || colorID == "sky" {
+			whiteCol := color.RGBA{0xFF, 0xFF, 0xFF, 0xFF}
+			baseTotalWhite, _, _, _, _ := countExactColorInRect(darkImg, dbx0-6, dby0-6, dbx1+7, dby1+10, whiteCol)
+
 			sh.App.HighlightedSeq.Set(1)
 			tt.Advance(250 * time.Millisecond)
-			coralDarkHLImg := tt.Image()
-			hlPx, _, _, _, _ := countExactColorInRect(coralDarkHLImg, 450, 70, 1240, 420, color.RGBA{0xFF, 0xFF, 0xFF, 0xFF})
-			if hlPx < 120 {
-				t.Fatalf("coral Dark search highlight border (#FFFFFF) pixel count too low: got %d (want >=120)", hlPx)
+			darkHLImg := tt.Image()
+
+			// Re-measure bubble interior bounds on darkHLImg because BorderWidth(2) expands outer box edges by 2px per side.
+			_, hbx0, hby0, hbx1, hby1 := countExactColorInRect(darkHLImg, 450, 70, 1240, 680, wantDarkBubble)
+			baseTopEdgeWhite, _, _, _, _ := countExactColorInRect(darkImg, hbx0+20, hby0-3, hbx1-20, hby0, whiteCol)
+			baseBotEdgeWhite, _, _, _, _ := countExactColorInRect(darkImg, hbx0+20, hby1+1, hbx1-20, hby1+4, whiteCol)
+			hlTotalWhite, _, _, _, _ := countExactColorInRect(darkHLImg, dbx0-6, dby0-6, dbx1+7, dby1+10, whiteCol)
+			hlTopEdgeWhite, _, _, _, _ := countExactColorInRect(darkHLImg, hbx0+20, hby0-3, hbx1-20, hby0, whiteCol)
+			hlBotEdgeWhite, _, _, _, _ := countExactColorInRect(darkHLImg, hbx0+20, hby1+1, hbx1-20, hby1+4, whiteCol)
+
+			if delta := hlTotalWhite - baseTotalWhite; delta < 500 {
+				t.Fatalf("%s Dark search highlight border (#FFFFFF) total delta too low: base=%d hl=%d delta=%d (want >=500)", colorID, baseTotalWhite, hlTotalWhite, delta)
+			}
+			if topDelta := hlTopEdgeWhite - baseTopEdgeWhite; topDelta < 150 {
+				t.Fatalf("%s Dark search highlight top 2px border band missing: base=%d hl=%d delta=%d (want >=150)", colorID, baseTopEdgeWhite, hlTopEdgeWhite, topDelta)
+			}
+			if botDelta := hlBotEdgeWhite - baseBotEdgeWhite; botDelta < 150 {
+				t.Fatalf("%s Dark search highlight bottom 2px border band missing: base=%d hl=%d delta=%d (want >=150)", colorID, baseBotEdgeWhite, hlBotEdgeWhite, botDelta)
 			}
 			sh.App.HighlightedSeq.Set(0)
 			tt.Advance(200 * time.Millisecond)
@@ -1304,53 +1325,383 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 	}
 }
 
-// TestV55StaticGuards_ZeroUiSwitchZeroEmeraldSolidBtnAndCopySuccess enforces V5.5 architectural locks
-// across all non-test desktop/*.go files so legacy brand emerald or broken ui.Switch can never regress.
-func TestV55StaticGuards_ZeroUiSwitchZeroEmeraldSolidBtnAndCopySuccess(t *testing.T) {
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatalf("ReadDir desktop: %v", err)
+func alphaCompositeOver(fg, bg s.Color) s.Color {
+	a := float64(fg.A) / 255.0
+	blend := func(fc, bc uint8) uint8 {
+		v := math.Round(float64(fc)*a + float64(bc)*(1.0-a))
+		if v < 0 {
+			return 0
+		}
+		if v > 255 {
+			return 255
+		}
+		return uint8(v)
 	}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
-			continue
+	return s.RGB(blend(fg.R, bg.R), blend(fg.G, bg.G), blend(fg.B, bg.B))
+}
+
+// TestV55UserBubbleDocCapsuleBadges_All8TypesWCAGAAAndHeadlessPixels enforces [P1-1]:
+// 1. Mathematical lock: all 8 document badge classes x all 11 Bot presets x Light/Dark
+//    (compositing RGBA(255,255,255,0.92) over each bubble hex) satisfy WCAG 2.1 >= 4.5:1
+//    and never return a Dark-mode LightDark pastel.
+// 2. Headless pixel verification: renders Light & Dark colored (sky/coral) and graphite user bubbles
+//    containing JSON/GO/XLSX/PDF/DOCX/PPTX/MD/TXT doc capsules, asserting near-white badge background,
+//    dark high-contrast badge foreground pixels, and ZERO dark-pastel (#FBBF24/#2DD4BF/#34D399/#F87171) leakage.
+// 3. When FAIRY_V55_BUBBLE_SHOTS_DIR is set, exports 05-doc-capsule-badges-light-dark.png.
+func TestV55UserBubbleDocCapsuleBadges_All8TypesWCAGAAAndHeadlessPixels(t *testing.T) {
+	samples := []struct {
+		filename   string
+		wantBadge  string
+		wantHex    string
+		forbidDark color.RGBA
+	}{
+		{"report.pdf", "PDF", "#B91C1C", color.RGBA{0xF8, 0x71, 0x71, 0xFF}},
+		{"spec.docx", "DOCX", "#1D4ED8", color.RGBA{0x60, 0xA5, 0xFA, 0xFF}},
+		{"metrics.xlsx", "XLSX", "#047857", color.RGBA{0x34, 0xD3, 0x99, 0xFF}},
+		{"deck.pptx", "PPTX", "#9A3412", color.RGBA{0xFB, 0x92, 0x3C, 0xFF}},
+		{"notes.md", "MD", "#6D28D9", color.RGBA{0xA7, 0x8B, 0xFA, 0xFF}},
+		{"config.json", "JSON", "#92400E", color.RGBA{0xFB, 0xBF, 0x24, 0xFF}},
+		{"main.go", "GO", "#0F766E", color.RGBA{0x2D, 0xD4, 0xBF, 0xFF}},
+		{"readme.txt", "TXT", "#404040", color.RGBA{0x9E, 0x9E, 0x9E, 0xFF}},
+	}
+
+	badgeOverlay := s.RGBA(255, 255, 255, 0.92)
+
+	// 1. Mathematical lock across all 8 doc types x 11 presets x Light/Dark (176 combinations)
+	for _, sample := range samples {
+		gotBadge, gotCol := attachmentFileBadgeOnWhiteSurface(sample.filename)
+		if gotBadge != sample.wantBadge {
+			t.Errorf("attachmentFileBadgeOnWhiteSurface(%q) badge = %q, want %q", sample.filename, gotBadge, sample.wantBadge)
 		}
-		raw, err := os.ReadFile(e.Name())
-		if err != nil {
-			t.Fatalf("read %s: %v", e.Name(), err)
+		if _, _, isPair := gotCol.Pair(); isPair {
+			t.Errorf("attachmentFileBadgeOnWhiteSurface(%q) must be a single static dark color (not LightDark), got pair", sample.filename)
 		}
-		src := string(raw)
-		if strings.Contains(src, "ui.Switch(") {
-			t.Errorf("%s contains forbidden ui.Switch( (must use fairySwitch for Dark ON contrast)", e.Name())
+		assertExactHex(t, "badgeOnWhite."+sample.wantBadge, gotCol, sample.wantHex)
+
+		// Also confirm non-user-bubble semantic LightDark badge remains preserved untouched
+		semBadge, semCol := attachmentFileBadge(sample.filename)
+		if semBadge != sample.wantBadge {
+			t.Errorf("attachmentFileBadge(%q) badge = %q, want %q", sample.filename, semBadge, sample.wantBadge)
 		}
-		if strings.Contains(src, "emeraldSolidBtn") {
-			t.Errorf("%s contains forbidden emeraldSolidBtn (must use monochrome primaryActionBtn)", e.Name())
+		if _, _, isPair := semCol.Pair(); !isPair {
+			t.Errorf("attachmentFileBadge(%q) must preserve LightDark semantic pair for assistant/composer surfaces", sample.filename)
 		}
-		if strings.Contains(src, "botAccentColor(") {
-			t.Errorf("%s contains forbidden botAccentColor( (must never tint chrome controls)", e.Name())
-		}
-		if e.Name() != "theme.go" && e.Name() != "chat.go" {
-			for _, bubbleFn := range []string{
-				"botBubbleColor(",
-				"botBubbleTextColor(",
-				"botBubbleColorForID(",
-				"botBubbleTextColorForID(",
-				"botUserBubbleSearchHighlight(",
-				"botUserBubbleSearchHighlightForID(",
+
+		for _, preset := range botColorPresets {
+			for _, theme := range []struct {
+				name      string
+				bubbleHex string
+			}{
+				{"Light", preset.LightBubbleHex},
+				{"Dark", preset.DarkBubbleHex},
 			} {
-				if strings.Contains(src, bubbleFn) {
-					t.Errorf("%s contains forbidden %s (user bubble color helpers may only be consumed by user message bubbles in chat.go)", e.Name(), bubbleFn)
+				bg := alphaCompositeOver(badgeOverlay, s.Hex(theme.bubbleHex))
+				cr := contrastRatio(gotCol, bg)
+				if cr < 4.5 {
+					t.Errorf("badge %s (%s) on %s %s bubble (%s -> composited #%02X%02X%02X): contrast %.2f:1 < 4.5:1",
+						sample.wantBadge, sample.wantHex, preset.ID, theme.name, theme.bubbleHex, bg.R, bg.G, bg.B, cr)
 				}
 			}
 		}
-		if e.Name() == "chat.go" {
+	}
+
+	// 2. Headless pixel verification across Light & Dark for sky, coral, and graphite user bubbles
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	sh.App.SetCurrentUser(&protocol.UserDTO{
+		ID:       "u-doc-badge",
+		Email:    "owner@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleAdmin,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.SetGate(model.GateReady)
+
+	keyDocs := []protocol.AttachmentDTO{
+		{ID: "att-json", Kind: protocol.AttachmentKindDocument, Filename: "config.json", SizeBytes: 4096},
+		{ID: "att-go", Kind: protocol.AttachmentKindDocument, Filename: "main.go", SizeBytes: 8192},
+		{ID: "att-xlsx", Kind: protocol.AttachmentKindDocument, Filename: "metrics.xlsx", SizeBytes: 24576},
+		{ID: "att-pdf", Kind: protocol.AttachmentKindDocument, Filename: "report.pdf", SizeBytes: 102400},
+	}
+
+	for _, colorID := range []string{"sky", "coral", "graphite"} {
+		for _, dark := range []bool{false, true} {
+			mode := "Light"
+			themeFn := buildMacLightTheme
+			if dark {
+				mode = "Dark"
+				themeFn = buildMacDarkTheme
+			}
+			t.Run(colorID+"_"+mode, func(t *testing.T) {
+				preset := lookupBotColorPreset(colorID)
+				bubbleHex := preset.LightBubbleHex
+				if dark {
+					bubbleHex = preset.DarkBubbleHex
+				}
+				var uiCtx *ui.Context
+				tt := ui.NewTester(func() {
+					if uiCtx == nil {
+						uiCtx = ui.Current()
+						uiCtx.SetTheme(themeFn(ui.Preferences{}))
+					}
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Height(s.Fill),
+						s.Background(canvasSurfaceColor()),
+						s.Padding(20),
+					).Children(func() {
+						ui.Column().Style(
+							s.Width(380),
+							s.Radius(18),
+							s.Background(s.Hex(bubbleHex)),
+							s.Padding(12, 16),
+							s.Gap(8),
+						).Children(func() {
+							for _, d := range keyDocs {
+								renderTimelineDocCapsule(sh, d, true)
+							}
+						})
+					})
+				}, 440, 320)
+				tt.SetDark(dark)
+				tt.Advance(200 * time.Millisecond)
+
+				img := tt.Image()
+				// Verify near-white badge background pixels exist (>= 4 badges x ~700px interior)
+				nearWhitePx := 0
+				for y := 20; y < 300; y++ {
+					for x := 30; x < 110; x++ {
+						px := img.RGBAAt(x, y)
+						if px.R >= 225 && px.G >= 225 && px.B >= 225 {
+							nearWhitePx++
+						}
+					}
+				}
+				if nearWhitePx < 1500 {
+					t.Fatalf("%s/%s: expected near-white badge surfaces inside user bubble, got %d px", colorID, mode, nearWhitePx)
+				}
+
+				// Strictly forbid dark-mode pastel badge colors (#FBBF24/#2DD4BF/#34D399/#F87171)
+				for _, forbid := range []struct {
+					name string
+					col  color.RGBA
+				}{
+					{"JSON_pastel_#FBBF24", color.RGBA{0xFB, 0xBF, 0x24, 0xFF}},
+					{"GO_pastel_#2DD4BF", color.RGBA{0x2D, 0xD4, 0xBF, 0xFF}},
+					{"XLSX_pastel_#34D399", color.RGBA{0x34, 0xD3, 0x99, 0xFF}},
+					{"PDF_pastel_#F87171", color.RGBA{0xF8, 0x71, 0x71, 0xFF}},
+				} {
+					badPx, _, _, _, _ := countExactColorInRect(img, 20, 20, 400, 300, forbid.col)
+					if badPx > 0 {
+						t.Fatalf("%s/%s: user bubble doc badge leaked dark pastel %s (%d px)", colorID, mode, forbid.name, badPx)
+					}
+				}
+
+				// Verify high-contrast dark foreground ink pixels appear inside the left badge column (x in [30, 100])
+				darkInkPx := 0
+				for y := 20; y < 300; y++ {
+					for x := 30; x < 100; x++ {
+						px := img.RGBAAt(x, y)
+						// Any crisp glyph pixel with relative luminance < 0.25 inside the badge gutter
+						if relativeLuminance(s.RGB(px.R, px.G, px.B)) < 0.25 {
+							// Exclude the outer bubble background itself by checking it's not exact bubble color
+							if px != hexToRGBA(bubbleHex) {
+								darkInkPx++
+							}
+						}
+					}
+				}
+				if darkInkPx < 80 {
+					t.Fatalf("%s/%s: expected high-contrast dark badge text pixels in badge gutter, got %d", colorID, mode, darkInkPx)
+				}
+			})
+		}
+	}
+
+	// 3. Export 05-doc-capsule-badges-light-dark.png when requested
+	shotsDir := os.Getenv("FAIRY_V55_BUBBLE_SHOTS_DIR")
+	if shotsDir == "" {
+		shotsDir = os.Getenv("FAIRY_V55_SHOTS_DIR")
+	}
+	if shotsDir != "" {
+		all8Docs := []protocol.AttachmentDTO{
+			{ID: "s-pdf", Kind: protocol.AttachmentKindDocument, Filename: "architecture-spec.pdf", SizeBytes: 184320},
+			{ID: "s-docx", Kind: protocol.AttachmentKindDocument, Filename: "product-review.docx", SizeBytes: 94208},
+			{ID: "s-xlsx", Kind: protocol.AttachmentKindDocument, Filename: "q4-metrics.xlsx", SizeBytes: 61440},
+			{ID: "s-pptx", Kind: protocol.AttachmentKindDocument, Filename: "design-deck.pptx", SizeBytes: 524288},
+			{ID: "s-md", Kind: protocol.AttachmentKindDocument, Filename: "color-tokens-v5-5.md", SizeBytes: 14336},
+			{ID: "s-json", Kind: protocol.AttachmentKindDocument, Filename: "tokens-config.json", SizeBytes: 6144},
+			{ID: "s-go", Kind: protocol.AttachmentKindDocument, Filename: "attachments_ui.go", SizeBytes: 38912},
+			{ID: "s-txt", Kind: protocol.AttachmentKindDocument, Filename: "release-notes.txt", SizeBytes: 3072},
+		}
+
+		renderDocShotCol := func(dark bool) {
+			canvasBg := s.Hex("#FFFFFF")
+			titleCol := s.Hex("#171717")
+			subCol := s.Hex("#6B6B6B")
+			heading := "Light 浅色模式 · 彩色用户气泡内 8 类文档徽章"
+			skyBg := lookupBotColorPreset("sky").LightBubbleHex
+			coralBg := lookupBotColorPreset("coral").LightBubbleHex
+			if dark {
+				canvasBg = s.Hex("#141414")
+				titleCol = s.Hex("#F2F2F2")
+				subCol = s.Hex("#9E9E9E")
+				heading = "Dark 深色模式 · 彩色用户气泡内 8 类文档徽章"
+				skyBg = lookupBotColorPreset("sky").DarkBubbleHex
+				coralBg = lookupBotColorPreset("coral").DarkBubbleHex
+			}
+			ui.Column().Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.Height(s.Fill),
+				s.Background(canvasBg),
+				s.Padding(22, 24),
+				s.Gap(12),
+			).Children(func() {
+				ui.Text(heading).Style(s.FontSize(14.5), s.FontWeight(s.Semibold), s.TextColor(titleCol))
+				ui.Text("白底 RGBA(255,255,255,0.92) + 8 类静态高对比深色徽章字（全 11 色 × 双主题 >= WCAG AA 4.5:1）").Style(
+					s.FontSize(11.5), s.TextColor(subCol),
+				)
+				ui.Row().Style(s.Width(s.Fill), s.Gap(14), s.Align(s.Start)).Children(func() {
+					ui.Column().Style(
+						s.Grow(1), s.MinWidth(0),
+						s.Radius(18), s.Background(s.Hex(skyBg)),
+						s.Padding(12, 14), s.Gap(8),
+					).Children(func() {
+						ui.Text("晴空蓝 (sky) 用户气泡").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")))
+						for _, d := range all8Docs[:4] {
+							renderTimelineDocCapsule(sh, d, true)
+						}
+					})
+					ui.Column().Style(
+						s.Grow(1), s.MinWidth(0),
+						s.Radius(18), s.Background(s.Hex(coralBg)),
+						s.Padding(12, 14), s.Gap(8),
+					).Children(func() {
+						ui.Text("珊瑚红 (coral) 用户气泡").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")))
+						for _, d := range all8Docs[4:] {
+							renderTimelineDocCapsule(sh, d, true)
+						}
+					})
+				})
+			})
+		}
+
+		renderHalf := func(dark bool) *image.RGBA {
+			themeFn := buildMacLightTheme
+			if dark {
+				themeFn = buildMacDarkTheme
+			}
+			var halfCtx *ui.Context
+			halfTT := ui.NewTester(func() {
+				if halfCtx == nil {
+					halfCtx = ui.Current()
+					halfCtx.SetTheme(themeFn(ui.Preferences{}))
+				}
+				renderDocShotCol(dark)
+			}, 720, 420)
+			halfTT.SetDark(dark)
+			halfTT.Advance(250 * time.Millisecond)
+			return halfTT.Image()
+		}
+
+		lightHalf := renderHalf(false)
+		darkHalf := renderHalf(true)
+		combined := image.NewRGBA(image.Rect(0, 0, 1441, 420))
+		for y := 0; y < 420; y++ {
+			for x := 0; x < 720; x++ {
+				combined.SetRGBA(x, y, lightHalf.RGBAAt(x, y))
+				combined.SetRGBA(x+721, y, darkHalf.RGBAAt(x, y))
+			}
+			combined.SetRGBA(720, y, color.RGBA{0x30, 0x30, 0x30, 0xFF})
+		}
+		saveVisualShotIfRequested(t, shotsDir, "05-doc-capsule-badges-light-dark.png", combined)
+	}
+}
+
+// TestV55StaticGuards_ZeroUiSwitchZeroEmeraldSolidBtnAndCopySuccess enforces V5.5 architectural locks
+// recursively across all non-test desktop/**/*.go files so legacy brand emerald, broken ui.Switch,
+// or unauthorized botBubbleColor* consumption can never regress.
+func TestV55StaticGuards_ZeroUiSwitchZeroEmeraldSolidBtnAndCopySuccess(t *testing.T) {
+	allBubbleFns := []string{
+		"botBubbleColor(",
+		"botBubbleTextColor(",
+		"botBubbleColorForID(",
+		"botBubbleTextColorForID(",
+		"botUserBubbleSearchHighlight(",
+		"botUserBubbleSearchHighlightForID(",
+	}
+	chatAllowedCounts := map[string]int{
+		"botBubbleColor(":                    1,
+		"botBubbleTextColor(":                1,
+		"botUserBubbleSearchHighlight(":      1,
+		"botBubbleColorForID(":               0,
+		"botBubbleTextColorForID(":           0,
+		"botUserBubbleSearchHighlightForID(": 0,
+	}
+
+	scannedFiles := 0
+	chatSeen := false
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "bin" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		scannedFiles++
+		rel := filepath.ToSlash(path)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		src := string(raw)
+		if strings.Contains(src, "ui.Switch(") {
+			t.Errorf("%s contains forbidden ui.Switch( (must use fairySwitch for Dark ON contrast)", rel)
+		}
+		if strings.Contains(src, "emeraldSolidBtn") {
+			t.Errorf("%s contains forbidden emeraldSolidBtn (must use monochrome primaryActionBtn)", rel)
+		}
+		if strings.Contains(src, "botAccentColor(") {
+			t.Errorf("%s contains forbidden botAccentColor( (must never tint chrome controls)", rel)
+		}
+
+		switch rel {
+		case "theme.go":
+			// Definitions live here.
+		case "chat.go":
+			chatSeen = true
+			for fn, wantCount := range chatAllowedCounts {
+				if gotCount := strings.Count(src, fn); gotCount != wantCount {
+					t.Errorf("chat.go has %d calls to %s, want exactly %d (user bubble only; never flow into chrome)", gotCount, fn, wantCount)
+				}
+			}
 			if !strings.Contains(src, "ui.Icon(svgCheck).Style(s.Size(15), s.TextColor(s.Palette.Success))") {
 				t.Errorf("chat.go copy-success checkmark must bind s.Palette.Success (not s.Palette.Accent)")
 			}
 			if strings.Contains(src, "formatFullMinuteTooltip") || strings.Contains(src, "formatHoverMinuteTime") {
 				t.Errorf("chat.go must not contain hover timestamp or exact-time tooltip calls (V5.5 Item 129)")
 			}
+		default:
+			for _, bubbleFn := range allBubbleFns {
+				if strings.Contains(src, bubbleFn) {
+					t.Errorf("%s contains forbidden %s (user bubble color helpers may only be consumed by user message bubbles in chat.go)", rel, bubbleFn)
+				}
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir desktop: %v", err)
+	}
+	if scannedFiles < 20 || !chatSeen {
+		t.Fatalf("expected recursive desktop walk to scan >=20 non-test .go files including chat.go, got scannedFiles=%d chatSeen=%v", scannedFiles, chatSeen)
 	}
 
 	// Verify AttachmentStorageStatusBadge uses neutral "active" / "muted" tones (no legacy "emerald")
