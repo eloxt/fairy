@@ -101,7 +101,7 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "fast tool router") {
 			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["schedule_create","` + oauthApps.MailSendTool + `"]}`}}
 		}
-		if strings.Contains(req.SystemPrefix, "[实时状态提示协议]") && strings.Contains(req.SystemPrefix, "<fairy_status>") {
+		if strings.Contains(req.SystemPrefix, "[实时状态提示协议") && strings.Contains(req.SystemPrefix, "<fairy_status>") {
 			sawStatusPrompt.Store(true)
 		}
 
@@ -249,8 +249,8 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 		t.Fatalf("send turn 1 status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
-	if send1.UserMessage.CreatedAt.IsZero() || send1.AssistantMessage.CreatedAt.IsZero() {
-		t.Fatalf("expected non-zero RFC3339 CreatedAt on SendMessageResponse messages")
+	if send1.UserMessage.CreatedAt.IsZero() {
+		t.Fatalf("expected non-zero RFC3339 CreatedAt on SendMessageResponse user message")
 	}
 	evts1Ch := openLiveSSE(t, env.server.URL, token, send1.RunID)
 	close(g1)
@@ -262,7 +262,7 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 
 	var (
 		t1Statuses []protocol.SSEStatusPayload
-		t1Deltas   []string
+		t1Visible  []string
 		t1DoneMsg  *protocol.MessageDTO
 	)
 	for _, ev := range evts1 {
@@ -273,14 +273,18 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 			if err := json.Unmarshal(b, &p); err != nil {
 				t.Fatalf("unmarshal status payload: %v", err)
 			}
-			if p.BotID != bot.ID || p.MessageID != send1.AssistantMessage.ID {
+			if p.BotID != bot.ID {
 				t.Fatalf("unexpected status ids: %+v", p)
 			}
 			t1Statuses = append(t1Statuses, p)
 		case protocol.SSEEventDelta:
 			var p protocol.SSEDeltaPayload
 			_ = json.Unmarshal(b, &p)
-			t1Deltas = append(t1Deltas, p.Text)
+			t1Visible = append(t1Visible, p.Text)
+		case protocol.SSEEventMessageBubble:
+			var p protocol.SSEMessageBubblePayload
+			_ = json.Unmarshal(b, &p)
+			t1Visible = append(t1Visible, p.Message.Content)
 		case protocol.SSEEventDone:
 			var p protocol.SSEDonePayload
 			_ = json.Unmarshal(b, &p)
@@ -291,11 +295,11 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 	if len(t1Statuses) != 2 || t1Statuses[0].Text != "正在查询上海天气" || t1Statuses[1].Text != "正在整理结果" {
 		t.Fatalf("expected 2 LLM status events [正在查询上海天气, 正在整理结果], got %+v", t1Statuses)
 	}
-	if len(t1Deltas) == 0 || strings.TrimSpace(t1Deltas[0]) == "" {
-		t.Fatalf("expected first delta to be real visible body (no empty bubble), got %#v", t1Deltas)
+	if len(t1Visible) == 0 || strings.TrimSpace(t1Visible[0]) == "" {
+		t.Fatalf("expected first bubble/delta to be real visible body (no empty bubble), got %#v", t1Visible)
 	}
-	if joined := strings.Join(t1Deltas, ""); joined != "今天上海晴，25°C。" {
-		t.Fatalf("expected clean delta body without <fairy_status> or leading blanks, got %q", joined)
+	if joined := strings.Join(t1Visible, ""); joined != "今天上海晴，25°C。" {
+		t.Fatalf("expected clean visible body without <fairy_status> or leading blanks, got %q", joined)
 	}
 	if t1DoneMsg == nil || t1DoneMsg.Content != "今天上海晴，25°C。" || t1DoneMsg.CreatedAt.IsZero() {
 		t.Fatalf("unexpected done message: %+v", t1DoneMsg)
@@ -350,14 +354,9 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 			}
 		}
 	}
-	wantStatuses := []string{"正在搜索「上海天气」", "正在搜索网页", "正在回忆相关记录", "正在准备所需工具", "正在更新定时提醒"}
-	if len(t2StatusTexts) != len(wantStatuses) {
-		t.Fatalf("expected fallback statuses %v (and PM-1 silence for memory_upsert/forget), got %v", wantStatuses, t2StatusTexts)
-	}
-	for i, w := range wantStatuses {
-		if t2StatusTexts[i] != w {
-			t.Fatalf("status[%d] = %q, want %q (all=%v)", i, t2StatusTexts[i], w, t2StatusTexts)
-		}
+	// V2.11 AC #10: Backend emits ZERO hardcoded fallback statuses when LLM omits <fairy_status>.
+	if len(t2StatusTexts) != 0 {
+		t.Fatalf("V2.11 AC #10: expected 0 hardcoded fallback statuses when LLM omits <fairy_status>, got %v", t2StatusTexts)
 	}
 
 	// Verify DB message: ONLY write receipt (schedule_create) persisted in tool_traces; ZERO read-only rows; citations kept!
@@ -365,7 +364,7 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
 	var msg2 *protocol.MessageDTO
 	for i := range msgs {
-		if msgs[i].ID == send2.AssistantMessage.ID {
+		if msgs[i].Role == protocol.MessageRoleAssistant && msgs[i].ParentUserMessageID != nil && *msgs[i].ParentUserMessageID == send2.UserMessage.ID {
 			msg2 = &msgs[i]
 			break
 		}
@@ -430,19 +429,23 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 	close(g3Resume)
 	evts3Res := <-evts3ResCh
 
-	sawResumeStatus := false
+	// V2.11 AC #10: Resume SSE stream MUST NOT emit hardcoded "正在执行…" status; it completes cleanly.
+	sawDone3Res := false
 	for _, ev := range evts3Res {
 		if ev.Event == protocol.SSEEventStatus {
 			b, _ := json.Marshal(ev.Data)
 			var p protocol.SSEStatusPayload
 			_ = json.Unmarshal(b, &p)
 			if p.Text == "正在执行…" {
-				sawResumeStatus = true
+				t.Fatalf("V2.11 AC #10: resume SSE stream must not emit hardcoded 正在执行… status, got %+v", evts3Res)
 			}
 		}
+		if ev.Event == protocol.SSEEventDone {
+			sawDone3Res = true
+		}
 	}
-	if !sawResumeStatus {
-		t.Fatalf("expected resume SSE stream to emit 正在执行… status, got %+v", evts3Res)
+	if !sawDone3Res {
+		t.Fatalf("expected resume SSE stream to complete with done, got %+v", evts3Res)
 	}
 
 	// --- Turn 4: 0-body failure after <fairy_status> leaves zero delta and zero content pollution ---
@@ -476,8 +479,8 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 	msgs = decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
 	foundUser4 := false
 	for _, m := range msgs {
-		if m.ID == send4.AssistantMessage.ID {
-			t.Fatalf("P1-6: expected 0-body failed assistant placeholder %s to be deleted on reload, got status=%s content=%q", m.ID, m.Status, m.Content)
+		if m.Role == protocol.MessageRoleAssistant && m.ParentUserMessageID != nil && *m.ParentUserMessageID == send4.UserMessage.ID {
+			t.Fatalf("P1-6: expected 0 assistant rows for 0-body failed turn %s on reload, got %+v", send4.UserMessage.ID, m)
 		}
 		if m.ID == send4.UserMessage.ID {
 			foundUser4 = true

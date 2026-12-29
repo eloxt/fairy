@@ -289,9 +289,10 @@ func TestV27_E2E_15Turn_KVCachePrefixInvariants(t *testing.T) {
 	memCache := realtime.NewMemoryStateCache()
 	usageSvc := usage.NewService(memStore)
 	router := llm.NewRouter(memStore, usageSvc, nil)
-	router.RegisterProvider(protocol.ProviderAnthropic, fp)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
-	router.RegisterProvider(protocol.ProviderGemini, fp)
+	wrappedFP := wrapLegacySendMessageProvider(fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, wrappedFP)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrappedFP)
+	router.RegisterProvider(protocol.ProviderGemini, wrappedFP)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
 	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
@@ -879,8 +880,8 @@ func TestV27_E2E_15Turn_KVCachePrefixInvariants(t *testing.T) {
 	if t9Final.ToolsHash != t9Step1.ToolsHash {
 		t.Fatalf("T9 forceFinalStep: ToolsHash MUST remain 100%% byte-identical (step1=%s final=%s)", t9Step1.ToolsHash[:16], t9Final.ToolsHash[:16])
 	}
-	if t9Final.Req.ToolChoice != "none" {
-		t.Fatalf("T9 forceFinalStep: expected ToolChoice==\"none\", got %q", t9Final.Req.ToolChoice)
+	if t9Final.Req.ToolChoice != "" {
+		t.Fatalf("V2.11 T9 forceFinalStep in SendMessageMode: expected ToolChoice==\"\" (sendMessage stays callable), got %q", t9Final.Req.ToolChoice)
 	}
 
 	// =========================================================================
@@ -1264,9 +1265,16 @@ func TestV27_E2E_OpenAIResponses_WireFormat_ReasoningPassthrough_AndUsageLedger(
 			writeSSE("response.completed", `{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":7500},"output_tokens":120}}}`)
 			return
 		}
-		// Step 2: emit final text + completed usage.
-		writeSSE("response.output_text.delta", `{"type":"response.output_text.delta","delta":"Responses API 多步推理完成。"}`)
-		writeSSE("response.completed", `{"type":"response.completed","response":{"id":"resp_2","status":"completed","usage":{"input_tokens":12000,"input_tokens_details":{"cached_tokens":9600},"output_tokens":200}}}`)
+		if step == 2 {
+			// Step 2: deliver final reply via sendMessage function_call + completed usage.
+			writeSSE("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_send_1","call_id":"call_send_1","name":"sendMessage","arguments":""}}`)
+			writeSSE("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_send_1","delta":"{\"content\":\"Responses API 多步推理完成。\"}"}`)
+			writeSSE("response.function_call_arguments.done", `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_send_1","arguments":"{\"content\":\"Responses API 多步推理完成。\"}"}`)
+			writeSSE("response.completed", `{"type":"response.completed","response":{"id":"resp_2","status":"completed","usage":{"input_tokens":12000,"input_tokens_details":{"cached_tokens":9600},"output_tokens":200}}}`)
+			return
+		}
+		// Step 3: post-sendMessage turn termination with 0 usage.
+		writeSSE("response.completed", `{"type":"response.completed","response":{"id":"resp_3","status":"completed","usage":{"input_tokens":0,"output_tokens":0}}}`)
 	}))
 	t.Cleanup(mockOpenAI.Close)
 
@@ -1304,8 +1312,8 @@ func TestV27_E2E_OpenAIResponses_WireFormat_ReasoningPassthrough_AndUsageLedger(
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(paths) != 2 || paths[0] != "/responses" || paths[1] != "/responses" {
-		t.Fatalf("expected 2 POST /responses calls, got paths=%v", paths)
+	if len(paths) != 3 || paths[0] != "/responses" || paths[1] != "/responses" || paths[2] != "/responses" {
+		t.Fatalf("expected 3 POST /responses calls (memory_search -> sendMessage -> end_turn), got paths=%v", paths)
 	}
 	// Verify Step 1 wire fields
 	b1 := bodies[0]

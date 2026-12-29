@@ -380,7 +380,7 @@ func TestRound1_P1_WorkerActionUpdateAndPersistedCursor(t *testing.T) {
 
 	fp := llm.NewFakeProvider()
 	router := llm.NewRouter(memStore, usageSvc, nil)
-	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, wrapLegacySendMessageProvider(fp))
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
 	cfg := config.Config{
@@ -539,7 +539,7 @@ func TestRound1_P1_CrossInstanceStreamAndStop(t *testing.T) {
 	})
 	usageA := usage.NewService(sharedStore)
 	routerA := llm.NewRouter(sharedStore, usageA, nil)
-	routerA.RegisterProvider(protocol.ProviderAnthropic, fpA)
+	routerA.RegisterProvider(protocol.ProviderAnthropic, wrapLegacySendMessageProvider(fpA))
 	routerA.SetEmbedder(llm.NewFakeEmbedder(16))
 
 	appA, err := app.NewWithOptions(cfg, sharedStore, sharedBus, sharedCache, app.Options{LLMRouter: routerA})
@@ -586,7 +586,7 @@ func TestRound1_P1_CrossInstanceStreamAndStop(t *testing.T) {
 		Provider:        protocol.ProviderAnthropic,
 		ProviderModelID: "claude-sonnet-4",
 		DisplayName:     "Claude",
-		SupportsTools:   true,
+		SupportsTools:   false,
 		ContextWindow:   200000,
 		MaxOutputTokens: 4096,
 		IsDefault:       true,
@@ -729,8 +729,8 @@ func TestRound1_P1_RetryMessageWithoutDuplicateUser(t *testing.T) {
 	if retryResp.UserMessage.ID != sendResp.UserMessage.ID {
 		t.Fatalf("retry must reuse original user message ID %s, got %s", sendResp.UserMessage.ID, retryResp.UserMessage.ID)
 	}
-	if retryResp.AssistantMessage.ID == sendResp.AssistantMessage.ID {
-		t.Fatalf("retry must create a new assistant message")
+	if retryResp.RunID == sendResp.RunID {
+		t.Fatalf("retry must create a new run")
 	}
 	if _, err := uuid.Parse(retryResp.RunID); err != nil {
 		t.Fatalf("retry run_id must be valid UUID, got %q", retryResp.RunID)
@@ -1297,10 +1297,14 @@ func TestRound1_PM5_GlobalEmbeddingConfigAndBilling(t *testing.T) {
 }
 
 func TestV42_RegenerateRouteReturns404AndRetryBroadcastsSuperseded(t *testing.T) {
+	partialArgs, _ := json.Marshal(map[string]any{"content": "Partial output before upstream failure"})
 	fp := llm.NewFakeProvider(
 		llm.FakeStreamStep{
-			Chunks: []string{"Partial output before upstream failure"},
-			Err:    errors.New("upstream 502"),
+			ToolCalls: []llm.ToolCall{{ID: "tc-v42-b1", Name: "sendMessage", Arguments: partialArgs}},
+			Usage:     llm.TokenUsage{InputTokens: 15, OutputTokens: 6},
+		},
+		llm.FakeStreamStep{
+			Err: errors.New("upstream 502"),
 		},
 		llm.FakeStreamStep{
 			Chunks: []string{"Recovered on retry!"},
@@ -1315,7 +1319,7 @@ func TestV42_RegenerateRouteReturns404AndRetryBroadcastsSuperseded(t *testing.T)
 		t.Fatalf("expected HTTP 404 for removed regenerate route, got %d %s", resp404.StatusCode, raw404)
 	}
 
-	// 2. P2-4: Send a message whose first assistant stream fails, then retry and verify realtime bus broadcasts the superseded failed assistant message
+	// 2. P2-4: Send a message whose first assistant stream fails after a bubble, then retry and verify realtime bus broadcasts the superseded assistant message
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		ClientMsgID: uuid.NewString(),
 		Content:     "Trigger failure then retry",
@@ -1325,6 +1329,20 @@ func TestV42_RegenerateRouteReturns404AndRetryBroadcastsSuperseded(t *testing.T)
 	}
 	firstSend := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	_ = readAllSSE(t, env.server.URL+"/v1/runs/"+firstSend.RunID+"/stream", token, "")
+
+	listResp1, listRaw1 := env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages", token, nil)
+	if listResp1.StatusCode != http.StatusOK {
+		t.Fatalf("list messages failed: %d %s", listResp1.StatusCode, listRaw1)
+	}
+	var firstAsstID string
+	for _, m := range decodeEnvelope[protocol.ListMessagesResponse](t, listRaw1).Data.Messages {
+		if m.Role == protocol.MessageRoleAssistant {
+			firstAsstID = m.ID
+		}
+	}
+	if firstAsstID == "" {
+		t.Fatalf("expected persisted partial bubble before retry")
+	}
 
 	// Subscribe to owner's user realtime events channel before calling /retry
 	owner, err := env.store.GetUserByEmail(context.Background(), "owner@fairy.test")
@@ -1367,11 +1385,11 @@ func TestV42_RegenerateRouteReturns404AndRetryBroadcastsSuperseded(t *testing.T)
 			if json.Unmarshal(rawData, &msgData) != nil {
 				continue
 			}
-			if msgData.Message.ID == firstSend.AssistantMessage.ID && msgData.Message.Status == protocol.MessageStatusSuperseded {
+			if msgData.Message.ID == firstAsstID && msgData.Message.Status == protocol.MessageStatusSuperseded {
 				sawSuperseded = true
 			}
 		case <-deadline:
-			t.Fatalf("timed out waiting for realtime superseded broadcast for failed assistant message %s", firstSend.AssistantMessage.ID)
+			t.Fatalf("timed out waiting for realtime superseded broadcast for failed assistant message %s", firstAsstID)
 		}
 	}
 }

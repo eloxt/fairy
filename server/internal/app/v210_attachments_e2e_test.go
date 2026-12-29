@@ -768,7 +768,7 @@ func TestV210_RedTeam_04_DebugLogAndDTOLeakAudit(t *testing.T) {
 	memCache := realtime.NewMemoryStateCache()
 	usageSvc := usage.NewService(memStore)
 	router := llm.NewRouter(memStore, usageSvc, nil)
-	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, wrapLegacySendMessageProvider(fp))
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
 	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
@@ -1513,7 +1513,7 @@ func TestV210_RedTeam_10_ReadOnlyContainer_MockS3FullLifecycle_Fallback_Switch_A
 	memCache := realtime.NewMemoryStateCache()
 	usageSvc := usage.NewService(memStore)
 	router := llm.NewRouter(memStore, usageSvc, nil)
-	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, wrapLegacySendMessageProvider(fp))
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
 	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
@@ -1940,13 +1940,13 @@ func TestV210_R1_P01_NonToolModelTrackB_CompletedSSEAndBotPreview(t *testing.T) 
 	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
 	var foundAsst *protocol.MessageDTO
 	for i := range msgs {
-		if msgs[i].ID == sendData.AssistantMessage.ID {
+		if msgs[i].Role == protocol.MessageRoleAssistant && msgs[i].ParentUserMessageID != nil && *msgs[i].ParentUserMessageID == sendData.UserMessage.ID {
 			foundAsst = &msgs[i]
 			break
 		}
 	}
 	if foundAsst == nil {
-		t.Fatalf("assistant message %s not found in DB", sendData.AssistantMessage.ID)
+		t.Fatalf("assistant message for user message %s not found in DB", sendData.UserMessage.ID)
 	}
 	if foundAsst.Status != protocol.MessageStatusCompleted {
 		t.Fatalf("P0-1: expected assistant message status=%q, got %q", protocol.MessageStatusCompleted, foundAsst.Status)

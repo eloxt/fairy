@@ -51,9 +51,10 @@ func newV24ATestEnv(
 	if fp == nil {
 		fp = llm.NewFakeProvider()
 	}
-	router.RegisterProvider(protocol.ProviderAnthropic, fp)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
-	router.RegisterProvider(protocol.ProviderGemini, fp)
+	wrappedFP := wrapLegacySendMessageProvider(fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, wrappedFP)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrappedFP)
+	router.RegisterProvider(protocol.ProviderGemini, wrappedFP)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
 	_ = up
@@ -207,12 +208,12 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
 
-	// 1. V2.7 minimal core set: web_search unconfigured -> strictly 8 core tools
-	// (tool_search, read_tool_overflow, memory_*, ask_user_question, todo_write, approval_decide).
-	if len(turn1Step0Tools) != 8 {
-		t.Fatalf("expected 8 always-loaded core tools when web_search unconfigured, got %d: %v", len(turn1Step0Tools), turn1Step0Tools)
+	// 1. V2.11 minimal core set: web_search unconfigured -> strictly 9 core tools
+	// (sendMessage, tool_search, read_tool_overflow, memory_*, ask_user_question, todo_write, approval_decide).
+	if len(turn1Step0Tools) != 9 {
+		t.Fatalf("expected 9 always-loaded core tools when web_search unconfigured, got %d: %v", len(turn1Step0Tools), turn1Step0Tools)
 	}
-	for _, want := range []string{"tool_search", "read_tool_overflow", "memory_search", "memory_upsert", "memory_forget", "ask_user_question", "todo_write", "approval_decide"} {
+	for _, want := range []string{"sendMessage", "tool_search", "read_tool_overflow", "memory_search", "memory_upsert", "memory_forget", "ask_user_question", "todo_write", "approval_decide"} {
 		if !turn1Step0Tools[want] {
 			t.Fatalf("expected core tool %q in step 0, got %v", want, turn1Step0Tools)
 		}
@@ -304,7 +305,7 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
 	var asstMsg *protocol.MessageDTO
 	for i := range msgs {
-		if msgs[i].ID == send1.AssistantMessage.ID {
+		if msgs[i].Role == protocol.MessageRoleAssistant && msgs[i].ParentUserMessageID != nil && *msgs[i].ParentUserMessageID == send1.UserMessage.ID {
 			asstMsg = &msgs[i]
 			break
 		}
@@ -444,8 +445,8 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SearXNGInternal_Citations_A
 	sendResp := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts := readRunSSEEvents(t, env.server.URL, token, sendResp.RunID)
 
-	if len(step0Tools) != 9 || !step0Tools["web_search"] {
-		t.Fatalf("V2.7: expected exactly 9 core tools including web_search, got %d: %v", len(step0Tools), step0Tools)
+	if len(step0Tools) != 10 || !step0Tools["web_search"] || !step0Tools["sendMessage"] {
+		t.Fatalf("V2.11: expected exactly 10 core tools including sendMessage & web_search, got %d: %v", len(step0Tools), step0Tools)
 	}
 	sawCitationsSSE := false
 	for _, ev := range evts {
@@ -467,8 +468,8 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SearXNGInternal_Citations_A
 	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
 	var foundCitations int
 	for _, m := range msgs {
-		if m.ID == sendResp.AssistantMessage.ID {
-			foundCitations = len(m.Citations)
+		if m.Role == protocol.MessageRoleAssistant && m.ParentUserMessageID != nil && *m.ParentUserMessageID == sendResp.UserMessage.ID {
+			foundCitations += len(m.Citations)
 		}
 	}
 	if foundCitations != 1 {

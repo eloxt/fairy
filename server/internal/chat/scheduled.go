@@ -156,31 +156,21 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 	}
 	defer releaseLock()
 
-	now := s.now()
-	var assistantMsg store.Message
-	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-		var txErr error
-		assistantMsg, txErr = tx.CreateMessage(ctx, store.Message{
-			ID:        uuid.NewString(),
-			BotID:     in.Bot.ID,
-			UserID:    in.UserID,
-			Role:      protocol.MessageRoleAssistant,
-			Content:   "",
-			Status:    protocol.MessageStatusStreaming,
-			CreatedAt: now,
-			UpdatedAt: now,
-		})
-		if txErr != nil {
-			return txErr
-		}
-		return tx.UpdateBotActiveRun(ctx, in.UserID, in.Bot.ID, &runID)
-	})
-	if err != nil {
+	if err := s.store.UpdateBotActiveRun(ctx, in.UserID, in.Bot.ID, &runID); err != nil {
 		return scheduler.ScheduledTurnResult{
 			Status:       protocol.MessageStatusFailed,
 			ErrorMessage: err.Error(),
 		}, err
 	}
+
+	tracker := newTurnBubbleTracker(s, turnBubbleTrackerConfig{
+		UserID:          in.UserID,
+		BotID:           in.Bot.ID,
+		RunID:           runID,
+		SentTimezone:    in.Schedule.Timezone,
+		IsScheduled:     true,
+		SendMessageMode: model.SupportsTools,
+	})
 
 	// Keep the single-flight lock renewed while the scheduled turn is running.
 	renewCtx, cancelRenew := context.WithCancel(ctx)
@@ -225,15 +215,13 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		Now:                s.now(),
 	})
 	if err != nil {
-		_ = s.store.DeleteMessage(bgCtx, in.UserID, in.Bot.ID, assistantMsg.ID)
 		return scheduler.ScheduledTurnResult{
 			Status:       protocol.MessageStatusFailed,
 			ErrorMessage: err.Error(),
 		}, err
 	}
 	if asmOut.SegmentID != "" {
-		segID := asmOut.SegmentID
-		assistantMsg.TopicSegmentID = &segID
+		tracker.setTopicSegmentID(asmOut.SegmentID)
 	}
 
 	turnExecCtx := agent.ExecutionContext{
@@ -241,7 +229,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		BotID:              in.Bot.ID,
 		RunID:              runID,
 		SegmentID:          asmOut.SegmentID,
-		AssistantMessageID: assistantMsg.ID,
+		AssistantMessageID: "",
 		Model:              model,
 		IsScheduled:        true,
 		Unattended:         true,
@@ -261,6 +249,10 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		BotID:          in.Bot.ID,
 		SupportsVision: model.SupportsVision,
 	})
+	var onSendMessage func(context.Context, agent.SendMessageBubbleInput) (agent.SendMessageBubbleOutput, error)
+	if model.SupportsTools {
+		onSendMessage = tracker.makeOnSendMessage(bgCtx, nil)
+	}
 	usageHook := s.makeUsageHook()
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(execRunCtx, agent.TurnRequest{
@@ -278,6 +270,18 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		FoldToolOutputsV27:         s.makeToolOutputFolderV27(bgCtx, in.UserID, in.Bot.ID),
 		OnActivateAttachmentTools:  s.makeActivateAttachmentToolsHook(turnExecCtx),
 		OnMarkNativePDFUnsupported: s.makeMarkNativePDFUnsupportedHook(),
+		SendMessageMode:            model.SupportsTools,
+		OnSendMessage:              onSendMessage,
+		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
+			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
+				_, _ = s.store.AppendMessageUIBlocks(bgCtx, in.UserID, in.Bot.ID, anchor.ID, blocks)
+			}
+		},
+		OnTodoItemsChanged: func(_ context.Context, items []protocol.TodoItemDTO) {
+			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
+				_, _ = s.store.SetMessageTodoItems(bgCtx, in.UserID, in.Bot.ID, anchor.ID, items)
+			}
+		},
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if asmOut.SegmentID != "" {
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -313,14 +317,21 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 
 	switch result.Status {
 	case protocol.MessageStatusAwaitingApproval:
-		s.persistMessageToolSteps(in.UserID, in.Bot.ID, assistantMsg.ID, result.ToolSteps)
-		return s.finalizeScheduledAwaitingApproval(bgCtx, runID, in.Bot, assistantMsg, result, releaseLock)
+		anchorMsg, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusAwaitingApproval)
+		if aErr != nil {
+			return scheduler.ScheduledTurnResult{
+				Status:       protocol.MessageStatusFailed,
+				ErrorMessage: aErr.Error(),
+			}, aErr
+		}
+		s.persistMessageToolSteps(in.UserID, in.Bot.ID, anchorMsg.ID, result.ToolSteps)
+		return s.finalizeScheduledAwaitingApproval(bgCtx, runID, in.Bot, tracker, anchorMsg, result, releaseLock)
 
 	case protocol.MessageStatusCompleted:
-		if result.SuppressedNoOutput {
-			// Silent monitoring check found nothing to report: delete placeholder message,
+		if result.SuppressedNoOutput && tracker.totalBubbleCount() == 0 {
+			// Silent monitoring check found nothing to report: zero messages persisted,
 			// do NOT advance bot last_message_seq / preview / unread, and emit NO message event.
-			_ = s.store.DeleteMessage(bgCtx, in.UserID, in.Bot.ID, assistantMsg.ID)
+			_, _ = tracker.cleanupEmptyCarrier(bgCtx)
 			releaseLock()
 			return scheduler.ScheduledTurnResult{
 				Status:             protocol.MessageStatusCompleted,
@@ -329,6 +340,62 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		}
 
 		finNow := s.now()
+		if tracker.sendMessageMode {
+			lastBubble, lErr := tracker.resolveLastBubbleForFinalize(bgCtx)
+			if lErr != nil || lastBubble == nil {
+				tracker.finalizeDanglingCarrier(bgCtx, nil)
+				errOut := runErr
+				if errOut == nil {
+					errOut = agent.ErrNoVisibleReplyDelivered
+				}
+				return scheduler.ScheduledTurnResult{
+					Status:       protocol.MessageStatusFailed,
+					ErrorMessage: errOut.Error(),
+				}, errOut
+			}
+			tracker.finalizeDanglingCarrier(bgCtx, lastBubble)
+			lastBubble.Status = protocol.MessageStatusCompleted
+			lastBubble.MemoryEvents = result.MemoryEvents
+			lastBubble.ToolTraces = mergeToolTraces(lastBubble.ToolTraces, result.ToolTraces)
+			lastBubble.Citations = mergeCitations(lastBubble.Citations, result.Citations)
+			if tracker.carrierMsg == nil {
+				if len(lastBubble.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
+					lastBubble.UIBlocks = result.UIBlocks
+				}
+				if len(lastBubble.TodoItems) == 0 && len(result.TodoItems) > 0 {
+					lastBubble.TodoItems = result.TodoItems
+				}
+			}
+			lastBubble.UpdatedAt = finNow
+			if updated, uErr := s.store.UpdateMessage(bgCtx, *lastBubble); uErr == nil {
+				*lastBubble = updated
+			}
+			s.persistMessageToolSteps(in.UserID, in.Bot.ID, lastBubble.ID, result.ToolSteps)
+			preview := previewSnippet(lastBubble.Content)
+			at := lastBubble.UpdatedAt
+			_ = s.store.UpdateBotLastMessage(bgCtx, in.UserID, in.Bot.ID, lastBubble.Seq, &at, preview)
+
+			notifyPreview := resolveTurnNotificationSummary(tracker.effectiveLastNotifSummary(result), result.NotificationSummary, lastBubble.Content)
+			if notifyPreview == "" {
+				notifyPreview = preview
+			}
+			releaseLock()
+			return scheduler.ScheduledTurnResult{
+				Status:             protocol.MessageStatusCompleted,
+				AssistantMessageID: lastBubble.ID,
+				Preview:            notifyPreview,
+				SuppressedNoOutput: false,
+			}, nil
+		}
+
+		// Non-FC downgrade (!SendMessageMode): lazily create single completed assistant message.
+		assistantMsg, cErr := tracker.createSingleMessage(bgCtx, result.Content, protocol.MessageStatusCompleted)
+		if cErr != nil {
+			return scheduler.ScheduledTurnResult{
+				Status:       protocol.MessageStatusFailed,
+				ErrorMessage: cErr.Error(),
+			}, cErr
+		}
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusCompleted
 		assistantMsg.MemoryEvents = result.MemoryEvents
@@ -367,7 +434,6 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 			return txErr
 		})
 		if err != nil {
-			_ = s.store.DeleteMessage(bgCtx, in.UserID, in.Bot.ID, assistantMsg.ID)
 			return scheduler.ScheduledTurnResult{
 				Status:       protocol.MessageStatusFailed,
 				ErrorMessage: err.Error(),
@@ -385,7 +451,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 				Message: dto,
 			},
 		})
-		notifyPreview := strings.TrimSpace(result.NotificationSummary)
+		notifyPreview := resolveTurnNotificationSummary("", result.NotificationSummary, assistantMsg.Content)
 		if notifyPreview == "" {
 			notifyPreview = preview
 		}
@@ -396,8 +462,8 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		}, nil
 
 	default:
-		// Remove empty failed placeholder so retries don't clutter the user's timeline.
-		_ = s.store.DeleteMessage(bgCtx, in.UserID, in.Bot.ID, assistantMsg.ID)
+		// Remove unused empty carrier so retries don't clutter the user's timeline; preserve any delivered bubbles.
+		_, _ = tracker.cleanupEmptyCarrier(bgCtx)
 		if runErr == nil {
 			runErr = errors.New("scheduled turn execution failed")
 		}
@@ -412,13 +478,19 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 	ctx context.Context,
 	runID string,
 	bot store.Bot,
+	tracker *turnBubbleTracker,
 	assistantMsg store.Message,
 	result agent.TurnResult,
 	releaseLock func(),
 ) (scheduler.ScheduledTurnResult, error) {
+	cleanupOnErr := func() {
+		if assistantMsg.IsCarrier && strings.TrimSpace(assistantMsg.Content) == "" {
+			_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
+		}
+	}
 	pending := result.PendingApproval
 	if pending == nil {
-		_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
+		cleanupOnErr()
 		err := errors.New("missing pending approval snapshot")
 		return scheduler.ScheduledTurnResult{Status: protocol.MessageStatusFailed, ErrorMessage: err.Error()}, err
 	}
@@ -429,23 +501,47 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 	}
 	argsEnc, err := config.EncryptSecret(s.secretKey, argsPlain)
 	if err != nil {
-		_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
+		cleanupOnErr()
 		return scheduler.ScheduledTurnResult{Status: protocol.MessageStatusFailed, ErrorMessage: err.Error()}, err
 	}
 
+	sentBubbleCount := pending.SentBubbleCount
+	lastBubbleID := strings.TrimSpace(pending.LastBubbleMessageID)
+	lastNotifSummary := strings.TrimSpace(pending.LastNotificationSummary)
+	sendMessageMode := false
+	if tracker != nil {
+		if tc := tracker.totalBubbleCount(); tc > sentBubbleCount {
+			sentBubbleCount = tc
+		}
+		if id := tracker.lastBubbleID(); id != "" {
+			lastBubbleID = id
+		}
+		if ns := tracker.effectiveLastNotifSummary(result); ns != "" {
+			lastNotifSummary = ns
+		}
+		sendMessageMode = tracker.sendMessageMode
+	}
+
 	contBytes, err := json.Marshal(approvalContinuation{
-		Pending:      *pending,
-		MemoryEvents: result.MemoryEvents,
-		ToolTraces:   result.ToolTraces,
-		Citations:    result.Citations,
+		Pending:                 *pending,
+		MemoryEvents:            result.MemoryEvents,
+		ToolTraces:              result.ToolTraces,
+		Citations:               result.Citations,
+		UIBlocks:                result.UIBlocks,
+		TodoItems:               result.TodoItems,
+		SentBubbleCount:         sentBubbleCount,
+		LastBubbleMessageID:     lastBubbleID,
+		LastNotificationSummary: lastNotifSummary,
+		SendMessageMode:         sendMessageMode,
+		AnchorIsCarrier:         assistantMsg.IsCarrier,
 	})
 	if err != nil {
-		_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
+		cleanupOnErr()
 		return scheduler.ScheduledTurnResult{Status: protocol.MessageStatusFailed, ErrorMessage: err.Error()}, err
 	}
 	contEnc, err := config.EncryptSecret(s.secretKey, string(contBytes))
 	if err != nil {
-		_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
+		cleanupOnErr()
 		return scheduler.ScheduledTurnResult{Status: protocol.MessageStatusFailed, ErrorMessage: err.Error()}, err
 	}
 
@@ -492,14 +588,20 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 			return txErr
 		}
 
-		assistantMsg.Content = result.Content
+		if !sendMessageMode {
+			assistantMsg.Content = result.Content
+			assistantMsg.TokenCount = store.EstimateTokens(result.Content)
+		}
 		assistantMsg.Status = protocol.MessageStatusAwaitingApproval
 		assistantMsg.MemoryEvents = result.MemoryEvents
-		assistantMsg.ToolTraces = result.ToolTraces
-		assistantMsg.Citations = result.Citations
-		assistantMsg.UIBlocks = result.UIBlocks
-		assistantMsg.TodoItems = result.TodoItems
-		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
+		assistantMsg.ToolTraces = mergeToolTraces(assistantMsg.ToolTraces, result.ToolTraces)
+		assistantMsg.Citations = mergeCitations(assistantMsg.Citations, result.Citations)
+		if len(assistantMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
+			assistantMsg.UIBlocks = result.UIBlocks
+		}
+		if len(assistantMsg.TodoItems) == 0 && len(result.TodoItems) > 0 {
+			assistantMsg.TodoItems = result.TodoItems
+		}
 		assistantMsg.UpdatedAt = now
 		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)
 		if txErr != nil {
@@ -542,7 +644,7 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		return txErr
 	})
 	if err != nil {
-		_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
+		cleanupOnErr()
 		return scheduler.ScheduledTurnResult{Status: protocol.MessageStatusFailed, ErrorMessage: err.Error()}, err
 	}
 

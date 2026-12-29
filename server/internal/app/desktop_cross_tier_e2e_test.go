@@ -3631,7 +3631,7 @@ func TestCrossTier_V25A_SilentReminder_ScheduledSend_AndMemoryGovernance(t *test
 	}
 	usageSvc := usage.NewService(st)
 	router := llm.NewRouter(st, usageSvc, nil)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fakeProv)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrapLegacySendMessageProvider(fakeProv))
 	router.SetEmbedder(llm.NewFakeEmbedder(8))
 
 	baseTime := time.Date(2026, 12, 26, 7, 0, 0, 0, time.UTC) // 15:00 Asia/Shanghai

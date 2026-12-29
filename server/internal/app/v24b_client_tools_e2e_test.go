@@ -233,12 +233,12 @@ func TestV24B_E2E_AlwaysLoadedCore8_AskUserQuestion_CAS_AndFreeTextConvergence(t
 
 	events := <-openLiveSSE(t, env.server.URL, token, sendResp.RunID)
 
-	// Verify always-loaded core set <= 8 and contains ask_user_question + todo_write (while client tools are deferred).
+	// Verify always-loaded core set <= 9 (V2.11 adds sendMessage) and contains ask_user_question + todo_write (while client tools are deferred).
 	stepMu.Lock()
 	toolsCopy := append([]string(nil), firstTurnTools...)
 	stepMu.Unlock()
-	if len(toolsCopy) > 8 {
-		t.Fatalf("always-loaded core set must be <= 8, got %d: %v", len(toolsCopy), toolsCopy)
+	if len(toolsCopy) > 9 {
+		t.Fatalf("always-loaded core set must be <= 9, got %d: %v", len(toolsCopy), toolsCopy)
 	}
 	hasAsk, hasTodo := false, false
 	for _, name := range toolsCopy {
@@ -532,7 +532,7 @@ func TestV24B_E2E_TodoWrite_UIChart_UIWidget_Persistence_AndSSE(t *testing.T) {
 	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
 	var asst *protocol.MessageDTO
 	for i := range msgs {
-		if msgs[i].ID == sendResp.AssistantMessage.ID {
+		if msgs[i].Role == protocol.MessageRoleAssistant && msgs[i].ParentUserMessageID != nil && *msgs[i].ParentUserMessageID == sendResp.UserMessage.ID {
 			asst = &msgs[i]
 			break
 		}
@@ -1255,7 +1255,7 @@ func TestV24B_E2E_ConcurrentDuplicateQuestionAnswerCAS_AndZeroBodyFailedArtifact
 	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, listRaw).Data.Messages
 	foundChartMsg := false
 	for _, m := range msgs {
-		if m.ID == send2.AssistantMessage.ID {
+		if m.Role == protocol.MessageRoleAssistant && m.ParentUserMessageID != nil && *m.ParentUserMessageID == send2.UserMessage.ID {
 			foundChartMsg = true
 			if m.Status != protocol.MessageStatusFailed {
 				t.Fatalf("expected failed status for turn 2 assistant message, got %s", m.Status)
@@ -1518,7 +1518,7 @@ func TestV24B_E2E_Round1Regressions_PM6RememberApprovalID_LiveToggleGating_AndAp
 	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, listRaw).Data.Messages
 	foundReceipt := false
 	for _, m := range msgs {
-		if m.ID == send1.AssistantMessage.ID {
+		if m.Role == protocol.MessageRoleAssistant && m.ParentUserMessageID != nil && *m.ParentUserMessageID == send1.UserMessage.ID {
 			for _, tr := range m.ToolTraces {
 				if tr.ToolName == "clipboard_write" && tr.CapsuleMode == "receipt" && tr.Succeeded {
 					foundReceipt = true
