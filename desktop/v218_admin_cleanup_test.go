@@ -145,7 +145,7 @@ func TestHeadlessV218_AdminModelsEmbeddingAndDecisionLifecycle(t *testing.T) {
 			}
 
 			// 1. Keyless AllowPrivateIP decision model is configured; unconfigured embedding shows only 未配置 + 配置…
-			for _, want := range []string{"决策模型", "qwen2.5-3b-local", "OpenAI 决策", "向量模型", "未配置", "配置…"} {
+			for _, want := range []string{"决策模型", "qwen2.5-3b-local", "OpenAI Decisions", "向量模型", "未配置", "配置…"} {
 				if !tt.HasText(want) {
 					t.Fatalf("theme=%s missing %q, texts=%v", themeMode, want, tt.Texts())
 				}
@@ -937,5 +937,268 @@ func TestHeadlessV218_Export16VisualVerificationShots(t *testing.T) {
 		if err != nil || info.Size() == 0 {
 			t.Fatalf("missing or empty visual verification shot %s: err=%v", name, err)
 		}
+	}
+}
+
+func TestV218_DecisionProtocolShortLabels(t *testing.T) {
+	if got := decisionProtocolShortLabel(protocol.DecisionProtocolOpenAI); got != "OpenAI Decisions" {
+		t.Fatalf("OpenAI short label = %q, want %q", got, "OpenAI Decisions")
+	}
+	if got := decisionProtocolShortLabel(protocol.DecisionProtocolGemini); got != "Gemini Decisions" {
+		t.Fatalf("Gemini short label = %q, want %q", got, "Gemini Decisions")
+	}
+	if got := decisionProtocolShortLabel(protocol.DecisionProtocolSystemOne); got != "System One" {
+		t.Fatalf("System One short label = %q, want %q", got, "System One")
+	}
+}
+
+func TestHeadlessV218_DirectSwitchesIgnorePassiveHydrationWhileInFlight(t *testing.T) {
+	var (
+		decStarted = make(chan struct{}, 1)
+		decRelease = make(chan struct{})
+		decPuts    atomic.Int32
+
+		embStarted = make(chan struct{}, 1)
+		embRelease = make(chan struct{})
+		embPuts    atomic.Int32
+
+		wsStarted = make(chan struct{}, 1)
+		wsRelease = make(chan struct{})
+		wsPuts    atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/decision-config":
+			decPuts.Add(1)
+			var req protocol.UpdateDecisionConfigRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			select {
+			case decStarted <- struct{}{}:
+			default:
+			}
+			<-decRelease
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.DecisionConfigDTO{
+				Enabled:        req.Enabled,
+				Protocol:       req.Protocol,
+				BaseURL:        req.BaseURL,
+				ModelID:        req.ModelID,
+				AllowPrivateIP: req.AllowPrivateIP,
+				HasAPIKey:      true,
+				APIKeyMasked:   "sk-****1111",
+			}))
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/embedding-config":
+			embPuts.Add(1)
+			var req model.UpdateAdminEmbeddingConfigRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			select {
+			case embStarted <- struct{}{}:
+			default:
+			}
+			<-embRelease
+			_ = json.NewEncoder(w).Encode(protocol.OK(model.AdminEmbeddingConfigDTO{
+				Provider:        req.Provider,
+				BaseURL:         req.BaseURL,
+				ProviderModelID: req.ProviderModelID,
+				Dimensions:      req.Dimensions,
+				Enabled:         req.Enabled,
+				HasAPIKey:       true,
+				APIKeyMasked:    "sk-****2222",
+			}))
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/settings/web-search":
+			wsPuts.Add(1)
+			var req protocol.UpdateWebSearchConfigRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			select {
+			case wsStarted <- struct{}{}:
+			default:
+			}
+			<-wsRelease
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.WebSearchConfigDTO{
+				Enabled:        req.Enabled,
+				Provider:       protocol.WebSearchProviderExa,
+				HasAPIKey:      true,
+				APIKeyMasked:   "exa-****3333",
+				SearchType:     protocol.ExaSearchTypeAuto,
+				ContentMode:    protocol.ExaContentModeHighlights,
+				NumResults:     5,
+				MaxCharacters:  2000,
+				MaxAgeHours:    -1,
+				TimeoutSeconds: 15,
+			}))
+		default:
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	sh.App.Client = model.NewClient(srv.URL, "dev-v218-busy", model.NewMemorySecretStore(), srv.Client())
+	sh.App.Client.SetTokens("admin-tok", time.Now().Add(time.Hour), "")
+	sh.App.SetCurrentUser(&protocol.UserDTO{
+		ID: "u-owner", Email: "owner@fairy.test", Nickname: "Owner",
+		Role: protocol.RoleOwner, Status: protocol.UserStatusActive,
+	})
+	sh.App.SetGate(model.GateReady)
+
+	initDec := protocol.DecisionConfigDTO{
+		Enabled:      true,
+		Protocol:     protocol.DecisionProtocolOpenAI,
+		ModelID:      "gpt-6-luna",
+		HasAPIKey:    true,
+		APIKeyMasked: "sk-****1111",
+	}
+	initEmb := model.AdminEmbeddingConfigDTO{
+		Provider:        string(protocol.ProviderOpenAICompat),
+		ProviderModelID: "text-embedding-3-small",
+		Dimensions:      1536,
+		Enabled:         true,
+		HasAPIKey:       true,
+		APIKeyMasked:    "sk-****2222",
+	}
+	initWS := protocol.WebSearchConfigDTO{
+		Enabled:        true,
+		Provider:       protocol.WebSearchProviderExa,
+		HasAPIKey:      true,
+		APIKeyMasked:   "exa-****3333",
+		SearchType:     protocol.ExaSearchTypeAuto,
+		ContentMode:    protocol.ExaContentModeHighlights,
+		NumResults:     5,
+		MaxCharacters:  2000,
+		MaxAgeHours:    -1,
+		TimeoutSeconds: 15,
+	}
+	sh.App.AdminDecisionConfig.Set(&initDec)
+	sh.App.AdminEmbeddingConfig.Set(&initEmb)
+	sh.App.AdminWebSearchConfig.Set(&initWS)
+	sh.App.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		WebSearch: &initWS,
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 1400)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Frame()
+
+	switchChecked := func(name string) bool {
+		for _, ai := range tt.AccessAll() {
+			if ai.Name == name {
+				return ai.Value == "true" || strings.Contains(strings.ToLower(ai.Value), "on")
+			}
+		}
+		t.Fatalf("switch %q not found in accessibility tree", name)
+		return false
+	}
+
+	// 1. Decision switch: click OFF -> while PUT is in-flight, passive stale Enabled=true hydration MUST NOT flip switch back or trigger extra PUT!
+	if err := tt.Click("启用决策模型"); err != nil {
+		t.Fatalf("click 启用决策模型: %v", err)
+	}
+	select {
+	case <-decStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for decision PUT to start")
+	}
+	tt.Frame()
+	if switchChecked("启用决策模型") {
+		t.Fatal("decision switch should be optimistically OFF while PUT is in-flight")
+	}
+	staleDec := initDec
+	staleDec.Enabled = true
+	sh.App.AdminDecisionConfig.Set(&staleDec)
+	tt.Frame()
+	if switchChecked("启用决策模型") {
+		t.Fatal("passive stale AdminDecisionConfig hydration flickered decision switch back ON while PUT was in-flight")
+	}
+	close(decRelease)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cfg := sh.App.AdminDecisionConfig.Peek(); cfg != nil && !cfg.Enabled {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if decPuts.Load() != 1 || switchChecked("启用决策模型") {
+		t.Fatalf("expected exactly 1 decision PUT and final OFF, puts=%d checked=%v", decPuts.Load(), switchChecked("启用决策模型"))
+	}
+
+	// 2. Embedding switch: click OFF -> stale Enabled=true hydration during in-flight PUT MUST be ignored!
+	if err := tt.Click("启用向量模型"); err != nil {
+		t.Fatalf("click 启用向量模型: %v", err)
+	}
+	select {
+	case <-embStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for embedding PUT to start")
+	}
+	tt.Frame()
+	if switchChecked("启用向量模型") {
+		t.Fatal("embedding switch should be optimistically OFF while PUT is in-flight")
+	}
+	staleEmb := initEmb
+	staleEmb.Enabled = true
+	sh.App.AdminEmbeddingConfig.Set(&staleEmb)
+	tt.Frame()
+	if switchChecked("启用向量模型") {
+		t.Fatal("passive stale AdminEmbeddingConfig hydration flickered embedding switch back ON while PUT was in-flight")
+	}
+	close(embRelease)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cfg := sh.App.AdminEmbeddingConfig.Peek(); cfg != nil && !cfg.Enabled {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if embPuts.Load() != 1 || switchChecked("启用向量模型") {
+		t.Fatalf("expected exactly 1 embedding PUT and final OFF, puts=%d checked=%v", embPuts.Load(), switchChecked("启用向量模型"))
+	}
+
+	// 3. Web Search switch: click OFF -> stale AdminWebSearchConfig AND AdminSettings hydration during in-flight PUT MUST be ignored!
+	sh.AdminTab.Set(AdminTabSystem)
+	tt.Frame()
+	if err := tt.Click("启用联网搜索"); err != nil {
+		t.Fatalf("click 启用联网搜索: %v", err)
+	}
+	select {
+	case <-wsStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for web-search PUT to start")
+	}
+	tt.Frame()
+	if switchChecked("启用联网搜索") {
+		t.Fatal("web search switch should be optimistically OFF while PUT is in-flight")
+	}
+	staleWS := initWS
+	staleWS.Enabled = true
+	sh.App.AdminWebSearchConfig.Set(&staleWS)
+	sh.App.AdminSettings.Set(&protocol.SystemSettingsDTO{WebSearch: &staleWS})
+	tt.Frame()
+	if switchChecked("启用联网搜索") {
+		t.Fatal("passive stale web-search hydration flickered switch back ON while PUT was in-flight")
+	}
+	close(wsRelease)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cfg := sh.App.AdminWebSearchConfig.Peek(); cfg != nil && !cfg.Enabled {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if wsPuts.Load() != 1 || switchChecked("启用联网搜索") {
+		t.Fatalf("expected exactly 1 web-search PUT and final OFF, puts=%d checked=%v", wsPuts.Load(), switchChecked("启用联网搜索"))
 	}
 }

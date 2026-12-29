@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eloxt/fairy/server/internal/ssrfguard"
 	"github.com/eloxt/fairy/server/internal/store"
 )
 
@@ -345,7 +346,7 @@ func (e *GeminiEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResp
 	if !strings.HasPrefix(modelResource, "models/") {
 		modelResource = "models/" + modelResource
 	}
-	apiKey := ResolveAPIKey(req.Config.APIKeyRef)
+	apiKey := req.effectiveAPIKey()
 	endpoint := fmt.Sprintf("%s/v1beta/models/%s:batchEmbedContents", baseURL, url.PathEscape(strings.TrimPrefix(modelResource, "models/")))
 	if apiKey != "" {
 		endpoint += "?key=" + url.QueryEscape(apiKey)
@@ -382,9 +383,17 @@ func (e *GeminiEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResp
 		return EmbedResponse{}, sanitizeGeminiTransportError(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return EmbedResponse{}, fmt.Errorf("%w: HTTP %d", ssrfguard.ErrRedirectDisallowed, resp.StatusCode)
+	}
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return EmbedResponse{}, fmt.Errorf("gemini embedding API error %d: %s", resp.StatusCode, redactGeminiKeyInText(strings.TrimSpace(string(errBody))))
+	}
+
+	respBody, err := ssrfguard.ReadLimitedBody(resp.Body, maxEmbedRespBytes)
+	if err != nil {
+		return EmbedResponse{}, err
 	}
 
 	var parsed struct {
@@ -392,7 +401,7 @@ func (e *GeminiEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResp
 			Values []float32 `json:"values"`
 		} `json:"embeddings"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
 		return EmbedResponse{}, err
 	}
 	vecs := make([][]float32, len(parsed.Embeddings))

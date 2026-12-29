@@ -1146,6 +1146,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 	// Sync summary row switch with passive server hydration.
 	ui.Watch(func() *protocol.DecisionConfigDTO { return sh.App.AdminDecisionConfig.Get() }, func(cfg, _ *protocol.DecisionConfigDTO) {
+		if decToggleBusy.Peek() {
+			return
+		}
 		nextEnabled := cfg != nil && cfg.Enabled
 		if nextEnabled != lastSyncedDecEnabled {
 			lastSyncedDecEnabled = nextEnabled
@@ -1383,6 +1386,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 	})
 
 	ui.Watch(func() *model.AdminEmbeddingConfigDTO { return sh.App.AdminEmbeddingConfig.Get() }, func(cfg, _ *model.AdminEmbeddingConfigDTO) {
+		if embToggleBusy.Peek() {
+			return
+		}
 		nextEnabled := cfg != nil && cfg.Enabled
 		if nextEnabled != lastSyncedEmbEnabled {
 			lastSyncedEmbEnabled = nextEnabled
@@ -3606,6 +3612,9 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	}
 
 	syncWebSearchToggle := func(cfg *protocol.WebSearchConfigDTO) {
+		if wsToggleBusy.Peek() {
+			return
+		}
 		nextEnabled := cfg != nil && cfg.Enabled
 		if nextEnabled != lastSyncedWSEnabled {
 			lastSyncedWSEnabled = nextEnabled
@@ -3658,7 +3667,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		}
 		return sh.App.AdminWebSearchConfig.Get()
 	}, func(cfg, _ *protocol.WebSearchConfigDTO) {
-		if cfg == nil {
+		if wsToggleBusy.Peek() || cfg == nil {
 			return
 		}
 		syncWebSearchToggle(cfg)
@@ -5524,9 +5533,9 @@ func decisionProtocolShortLabel(p protocol.DecisionProtocol) string {
 	case protocol.DecisionProtocolSystemOne:
 		return "System One"
 	case protocol.DecisionProtocolGemini:
-		return "Gemini 决策"
+		return "Gemini Decisions"
 	default:
-		return "OpenAI 决策"
+		return "OpenAI Decisions"
 	}
 }
 

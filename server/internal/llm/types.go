@@ -542,9 +542,19 @@ type Provider interface {
 	Stream(ctx context.Context, req StreamRequest) (<-chan StreamChunk, error)
 }
 
+const maxEmbedRespBytes int64 = 4 << 20 // 4 MiB safety cap for embedding HTTP responses
+
 type EmbedRequest struct {
-	Texts  []string
-	Config protocol.EmbeddingModelConfig
+	Texts         []string
+	Config        protocol.EmbeddingModelConfig
+	LiteralAPIKey bool // When true, treat Config.APIKeyRef as a literal key and NEVER resolve "ENV:" prefixes.
+}
+
+func (r EmbedRequest) effectiveAPIKey() string {
+	if r.LiteralAPIKey {
+		return strings.TrimSpace(r.Config.APIKeyRef)
+	}
+	return ResolveAPIKey(r.Config.APIKeyRef)
 }
 
 type EmbedResponse struct {

@@ -582,6 +582,7 @@ func (r *Router) EmbedAndBill(ctx context.Context, userID string, botID *string,
 		cfg         protocol.EmbeddingModelConfig
 		displayName string
 		configured  bool
+		literalKey  bool
 	)
 	if r.store != nil {
 		if rec, ok, err := r.store.GetSetting(ctx, "embedding_config"); err == nil && ok {
@@ -604,6 +605,7 @@ func (r *Router) EmbedAndBill(ctx context.Context, userID string, botID *string,
 				}
 				displayName = strings.TrimSpace(stored.DisplayName)
 				configured = true
+				literalKey = true
 			}
 		} else if rec, ok, err := r.store.GetSetting(ctx, "embedding_model"); err == nil && ok {
 			if json.Unmarshal(rec.ValueJSON, &cfg) == nil && strings.TrimSpace(cfg.ProviderModelID) != "" {
@@ -617,7 +619,7 @@ func (r *Router) EmbedAndBill(ctx context.Context, userID string, botID *string,
 		return nil, nil
 	}
 
-	resp, err := r.Embed(ctx, EmbedRequest{Texts: texts, Config: cfg})
+	resp, err := r.Embed(ctx, EmbedRequest{Texts: texts, Config: cfg, LiteralAPIKey: literalKey})
 	if err != nil {
 		return nil, err
 	}

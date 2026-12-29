@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eloxt/fairy/server/internal/ssrfguard"
 	"github.com/eloxt/fairy/server/internal/store"
 )
 
@@ -566,7 +567,7 @@ func (e *OpenAIEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResp
 		return EmbedResponse{}, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if apiKey := ResolveAPIKey(req.Config.APIKeyRef); apiKey != "" {
+	if apiKey := req.effectiveAPIKey(); apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
@@ -575,9 +576,17 @@ func (e *OpenAIEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResp
 		return EmbedResponse{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return EmbedResponse{}, fmt.Errorf("%w: HTTP %d", ssrfguard.ErrRedirectDisallowed, resp.StatusCode)
+	}
 	if resp.StatusCode >= 400 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return EmbedResponse{}, fmt.Errorf("embedding API error %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	respBody, err := ssrfguard.ReadLimitedBody(resp.Body, maxEmbedRespBytes)
+	if err != nil {
+		return EmbedResponse{}, err
 	}
 
 	var parsed struct {
@@ -590,7 +599,7 @@ func (e *OpenAIEmbedder) Embed(ctx context.Context, req EmbedRequest) (EmbedResp
 			TotalTokens  int64 `json:"total_tokens"`
 		} `json:"usage"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
 		return EmbedResponse{}, err
 	}
 	sort.Slice(parsed.Data, func(i, j int) bool { return parsed.Data[i].Index < parsed.Data[j].Index })

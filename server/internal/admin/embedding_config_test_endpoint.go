@@ -37,14 +37,56 @@ func effectiveEmbeddingBaseURL(provider protocol.ModelProvider, rawBaseURL strin
 	return defaultEmbeddingOpenAIBaseURL
 }
 
+func hasASCIIControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateEmbeddingBaseURLInput(raw string) error {
+	if hasASCIIControlChar(raw) {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含控制字符")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含空白字符")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 必须为合法的 http:// 或 https:// 地址")
+	}
+	if u.User != nil {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含内嵌凭据")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(trimmed, "#") {
+		return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含查询参数或片段标识")
+	}
+	return nil
+}
+
 func normalizeEmbeddingTarget(provider protocol.ModelProvider, rawBaseURL string) (string, error) {
+	if hasASCIIControlChar(rawBaseURL) {
+		return "", errors.New("control characters not allowed")
+	}
 	eff := effectiveEmbeddingBaseURL(provider, rawBaseURL)
+	if strings.ContainsAny(eff, " \t\r\n") {
+		return "", errors.New("whitespace not allowed")
+	}
 	u, err := url.Parse(eff)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", errors.New("invalid base_url")
 	}
 	if u.User != nil {
 		return "", errors.New("embedded credentials not allowed")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(eff, "#") {
+		return "", errors.New("query or fragment not allowed")
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
@@ -89,9 +131,15 @@ func sanitizeEmbeddingTestError(err error, secret string) string {
 		}
 		return ssrfguard.MsgBlockedSecurity
 	}
+	if errors.Is(err, ssrfguard.ErrResponseTooLarge) {
+		return "连接失败：上游响应体超过安全上限（4 MB）"
+	}
 	raw := err.Error()
-	if strings.TrimSpace(secret) != "" {
-		raw = strings.ReplaceAll(raw, strings.TrimSpace(secret), "[REDACTED]")
+	if trimmedSecret := strings.TrimSpace(secret); trimmedSecret != "" {
+		raw = strings.ReplaceAll(raw, trimmedSecret, "[REDACTED]")
+		if escaped := url.QueryEscape(trimmedSecret); escaped != "" && escaped != trimmedSecret {
+			raw = strings.ReplaceAll(raw, escaped, "[REDACTED]")
+		}
 	}
 	raw = embeddingSensitiveQueryRe.ReplaceAllString(raw, "${1}[REDACTED]")
 	lower := strings.ToLower(raw)
@@ -145,6 +193,9 @@ func (s *Service) TestEmbeddingConfig(ctx context.Context, req protocol.TestEmbe
 		if !hasPrev || strings.TrimSpace(prev.ProviderModelID) == "" {
 			return protocol.TestEmbeddingConfigResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "尚未配置向量模型，请先填写配置后再测试连接")
 		}
+		if err := validateEmbeddingBaseURLInput(prev.BaseURL); err != nil {
+			return protocol.TestEmbeddingConfigResponse{}, err
+		}
 		provider = protocol.ModelProvider(strings.TrimSpace(prev.Provider))
 		if provider == "" {
 			provider = protocol.ProviderOpenAICompat
@@ -172,6 +223,9 @@ func (s *Service) TestEmbeddingConfig(ctx context.Context, req protocol.TestEmbe
 		}
 		if !provider.IsEmbeddingProvider() {
 			return protocol.TestEmbeddingConfigResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "向量模型服务商仅支持 openai_compat 或 gemini")
+		}
+		if err := validateEmbeddingBaseURLInput(req.BaseURL); err != nil {
+			return protocol.TestEmbeddingConfigResponse{}, err
 		}
 
 		baseURL = strings.TrimSpace(req.BaseURL)
@@ -246,7 +300,8 @@ func (s *Service) TestEmbeddingConfig(ctx context.Context, req protocol.TestEmbe
 
 	started := time.Now()
 	res, embedErr := embedder.Embed(probeCtx, llm.EmbedRequest{
-		Texts: []string{"ping"},
+		Texts:         []string{"ping"},
+		LiteralAPIKey: true,
 		Config: protocol.EmbeddingModelConfig{
 			Provider:        provider,
 			ProviderModelID: modelID,
@@ -261,7 +316,7 @@ func (s *Service) TestEmbeddingConfig(ctx context.Context, req protocol.TestEmbe
 	}
 
 	if embedErr != nil {
-		if errors.Is(embedErr, ssrfguard.ErrSSRFBlocked) {
+		if errors.Is(embedErr, ssrfguard.ErrSSRFBlocked) || errors.Is(embedErr, ssrfguard.ErrRedirectDisallowed) {
 			msg := ssrfguard.AdminMessage(embedErr)
 			if msg == "" {
 				msg = ssrfguard.MsgBlockedSecurity

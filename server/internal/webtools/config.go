@@ -140,12 +140,27 @@ func normalizeProvider(p protocol.WebSearchProvider) protocol.WebSearchProvider 
 	return p
 }
 
+func hasASCIIControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // normalizeExaTarget extracts a canonical scheme://host[:port]/basePath key for same-origin
 // credential reuse comparison. Empty raw URL maps to DefaultExaBaseURL.
 func normalizeExaTarget(raw string) (string, error) {
+	if hasASCIIControlChar(raw) {
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含控制字符")
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		trimmed = DefaultExaBaseURL
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含空白字符")
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" || !strings.EqualFold(u.Scheme, "https") {
@@ -153,6 +168,9 @@ func normalizeExaTarget(raw string) (string, error) {
 	}
 	if u.User != nil {
 		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含内嵌凭据")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(trimmed, "#") {
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含查询参数或片段标识")
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	port := strings.TrimSpace(u.Port())
@@ -180,6 +198,9 @@ func sameSavedExaOrigin(savedBaseURL, draftBaseURL string) bool {
 }
 
 func validateExaBaseURL(raw string, allowFakeIP bool) (string, error) {
+	if hasASCIIControlChar(raw) {
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含控制字符")
+	}
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
 		return "", nil
@@ -196,6 +217,9 @@ func validateExaBaseURL(raw string, allowFakeIP bool) (string, error) {
 	}
 	if u.User != nil {
 		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含内嵌凭据")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(trimmed, "#") {
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "base_url 不能包含查询参数或片段标识")
 	}
 	if _, err := ssrfguard.ValidateURL(trimmed, ssrfguard.Options{
 		AllowPrivate:            false,

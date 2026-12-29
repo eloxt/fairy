@@ -1448,6 +1448,9 @@ func (s *Service) UpdateEmbeddingConfig(ctx context.Context, req protocol.Update
 	if !req.Provider.IsEmbeddingProvider() {
 		return protocol.EmbeddingConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "embedding provider must be openai_compat or gemini")
 	}
+	if err := validateEmbeddingBaseURLInput(req.BaseURL); err != nil {
+		return protocol.EmbeddingConfigDTO{}, err
+	}
 	if req.PriceInputMicros < 0 {
 		return protocol.EmbeddingConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_input_micros must be non-negative")
 	}

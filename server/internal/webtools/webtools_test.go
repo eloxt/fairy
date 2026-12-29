@@ -345,20 +345,33 @@ func TestV218_Exa_SecurityGuards_LegacyFallback_SameOrigin_SSRF_AndRedirectBlock
 		t.Fatal("expected error for max_age_hours=-2")
 	}
 
-	// 4. SSRF & plaintext HTTP base_url blocked.
+	// 4. SSRF, plaintext HTTP, query, fragment, and ASCII control-char base_url blocked (HTTP 400).
 	for _, badURL := range []string{
 		"http://api.exa.ai",
 		"https://127.0.0.1/search",
 		"https://10.0.0.1/search",
 		"https://169.254.169.254/latest",
 		"https://user:pass@api.exa.ai",
+		"https://api.exa.ai?foo=bar",
+		"https://api.exa.ai#frag",
+		"https://api.exa.ai?",
+		"https://api.exa.ai#",
+		"https://api.exa.ai\r\nX-Injected: 1",
+		"https://api.exa.ai/\x00",
+		"https://api.exa.ai/\x7f",
 	} {
 		if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
 			Enabled: true,
 			BaseURL: badURL,
 			APIKey:  "exa-key",
 		}); err == nil {
-			t.Fatalf("expected SSRF/HTTPS validation to block %q", badURL)
+			t.Fatalf("expected UpdateConfig validation to block %q", badURL)
+		}
+		if _, err := svc.TestSearch(ctx, protocol.TestWebSearchRequest{
+			BaseURL: badURL,
+			APIKey:  "exa-key",
+		}); err == nil {
+			t.Fatalf("expected TestSearch validation to block %q", badURL)
 		}
 	}
 
