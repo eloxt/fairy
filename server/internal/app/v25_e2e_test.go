@@ -42,7 +42,7 @@ func TestV25_FullStackE2E_RunFinishedReason_Recovery_QuickChat_AndTenantIsolatio
 	}
 	usageSvc := usage.NewService(st)
 	router := llm.NewRouter(st, usageSvc, nil)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fakeProv)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrapLegacySendMessageProvider(fakeProv))
 	router.SetEmbedder(llm.NewFakeEmbedder(8))
 
 	cfg := config.Config{

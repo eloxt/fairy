@@ -66,13 +66,23 @@ func botSyncedAvatarIcon(sh *ShellUI, botID, fallback string) string {
 	return protocol.NormalizeBotAvatarIcon(fallback)
 }
 
-// renderBotShimmerStatusRow renders the V2.4.1 borderless Bot-avatar + Kage Shimmer status row
-// (28px height, 9px gap, 22x22 radius-6 theme-colored Bot badge with 13px white scene symbol,
+// renderBotShimmerStatusRow renders the V2.4.1 / V2.11 borderless Bot-avatar + Kage Shimmer status row
+// (28px height, 9px gap, 22x22 radius-6 softly tinted Bot badge with 13px scene symbol,
 // plus 13.5px native MyGo Kage Shimmer status text with 30 FPS throttling, ReduceMotion fallback,
 // window-focus gating so unfocused/hidden windows emit 0 animation frames, and automatic cleanup).
 func renderBotShimmerStatusRow(sh *ShellUI, bot protocol.BotDTO, text string, windowFocused ...*ui.Signal[bool]) {
 	txt := strings.TrimSpace(text)
 	if txt == "" {
+		return
+	}
+	renderBotShimmerStatusRowDynamic(sh, bot, func() string { return txt }, windowFocused...)
+}
+
+// renderBotShimmerStatusRowDynamic renders the persistent Run-level Shimmer row whose status copy
+// switches smoothly in-place (e.g. "思考中…" -> "<fairy_status>") without remounting the row
+// or resetting the Kage highlight sweep phase.
+func renderBotShimmerStatusRowDynamic(sh *ShellUI, bot protocol.BotDTO, textFn func() string, windowFocused ...*ui.Signal[bool]) {
+	if textFn == nil {
 		return
 	}
 	botID := bot.ID
@@ -89,6 +99,7 @@ func renderBotShimmerStatusRow(sh *ShellUI, bot protocol.BotDTO, text string, wi
 	var (
 		startTime    time.Time
 		hasStart     bool
+		cachedText   string
 		cachedLayout *ui.TextLayout
 		cachedWidth  float32 = -1
 	)
@@ -129,27 +140,33 @@ func renderBotShimmerStatusRow(sh *ShellUI, bot protocol.BotDTO, text string, wi
 				)
 			})
 
-			// Right: 13.5px native Kage shader Shimmer text (Label exposes text for a11y & Headless Tester.HasText)
+			// Right: 13.5px native Kage shader Shimmer text (reactive Label exposes text for a11y & Headless Tester.HasText)
 			shimmerBox := ui.Box().
-				Label(txt).
+				Label(func() string { return strings.TrimSpace(textFn()) }).
 				Style(
 					s.Grow(1),
 					s.MinWidth(0),
 					s.Height(22),
 				)
-			if focusSig != nil {
-				ui.Effect(func() {
+			ui.Effect(func() {
+				_ = textFn()
+				if focusSig != nil {
 					_ = focusSig.Get()
-					shimmerBox.Repaint()
-				})
-			}
+				}
+				shimmerBox.Repaint()
+			})
 			shimmerBox.Draw(func(p *ui.Painter, r ui.Rect) {
 				if r.W <= 0 || r.H <= 0 {
 					return
 				}
-				if cachedLayout == nil || cachedWidth != r.W {
+				txt := strings.TrimSpace(textFn())
+				if txt == "" {
+					return
+				}
+				if cachedLayout == nil || cachedWidth != r.W || cachedText != txt {
 					cachedLayout = p.ShapeText(txt, shimmerTextStyle, r.W)
 					cachedWidth = r.W
+					cachedText = txt
 				}
 				if cachedLayout == nil {
 					return

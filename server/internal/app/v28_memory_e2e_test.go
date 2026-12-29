@@ -71,8 +71,9 @@ func newV28E2EEnv(t *testing.T, handler func(ctx context.Context, req llm.Stream
 	}
 	usageSvc := usage.NewService(memStore)
 	router := llm.NewRouter(memStore, usageSvc, nil)
-	router.RegisterProvider(protocol.ProviderAnthropic, fp)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
+	wrappedFP := wrapLegacySendMessageProvider(fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, wrappedFP)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrappedFP)
 	router.SetEmbedder(emb)
 
 	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{

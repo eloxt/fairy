@@ -601,11 +601,14 @@ func TestHeadlessV22_InspectorExternalConnectionsExceptionOnlyAndNewBotUnchanged
 
 func TestHeadlessV22_ChatReadOnlyStatusAndSixStateApprovalsMainAndStandalone(t *testing.T) {
 	releaseStream := make(chan struct{})
+	var closeReleaseOnce sync.Once
+	closeRelease := func() { closeReleaseOnce.Do(func() { close(releaseStream) }) }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/runs/run-live/stream" {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fl, _ := w.(http.Flusher)
-			_, _ = w.Write([]byte("id: 1\nevent: tool_start\ndata: {\"event\":\"tool_start\",\"data\":{\"call_id\":\"c1\",\"tool_name\":\"google_calendar_list_events\",\"display_status\":\"正在查看 Google 日历…\"}}\n\n"))
+			_, _ = w.Write([]byte("id: 1\nevent: status\ndata: {\"event\":\"status\",\"data\":{\"text\":\"正在查看 Google 日历…\"}}\n\n"))
+			_, _ = w.Write([]byte("id: 2\nevent: tool_start\ndata: {\"event\":\"tool_start\",\"data\":{\"call_id\":\"c1\",\"tool_name\":\"google_calendar_list_events\",\"display_status\":\"正在查看 Google 日历…\"}}\n\n"))
 			if fl != nil {
 				fl.Flush()
 			}
@@ -614,9 +617,9 @@ func TestHeadlessV22_ChatReadOnlyStatusAndSixStateApprovalsMainAndStandalone(t *
 			case <-r.Context().Done():
 				return
 			}
-			_, _ = w.Write([]byte("id: 2\nevent: tool_end\ndata: {\"event\":\"tool_end\",\"data\":{\"call_id\":\"c1\",\"tool_name\":\"google_calendar_list_events\",\"succeeded\":true}}\n\n"))
-			_, _ = w.Write([]byte("id: 3\nevent: delta\ndata: {\"event\":\"delta\",\"data\":{\"delta\":\"明天上午 10:00 有一场产品周会。\"}}\n\n"))
-			_, _ = w.Write([]byte("id: 4\nevent: done\ndata: {\"event\":\"done\",\"data\":{\"message\":{\"id\":\"m-stream\",\"bot_id\":\"bot-1\",\"seq\":3,\"role\":\"assistant\",\"content\":\"明天上午 10:00 有一场产品周会。\",\"status\":\"completed\"}}}\n\n"))
+			_, _ = w.Write([]byte("id: 3\nevent: tool_end\ndata: {\"event\":\"tool_end\",\"data\":{\"call_id\":\"c1\",\"tool_name\":\"google_calendar_list_events\",\"succeeded\":true}}\n\n"))
+			_, _ = w.Write([]byte("id: 4\nevent: delta\ndata: {\"event\":\"delta\",\"data\":{\"delta\":\"明天上午 10:00 有一场产品周会。\"}}\n\n"))
+			_, _ = w.Write([]byte("id: 5\nevent: done\ndata: {\"event\":\"done\",\"data\":{\"message\":{\"id\":\"m-stream\",\"bot_id\":\"bot-1\",\"seq\":3,\"role\":\"assistant\",\"content\":\"明天上午 10:00 有一场产品周会。\",\"status\":\"completed\"}}}\n\n"))
 			if fl != nil {
 				fl.Flush()
 			}
@@ -626,6 +629,7 @@ func TestHeadlessV22_ChatReadOnlyStatusAndSixStateApprovalsMainAndStandalone(t *
 		writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
 	}))
 	defer srv.Close()
+	defer closeRelease()
 
 	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v22_approvals_ui.db"))
 	if err != nil {
@@ -825,7 +829,7 @@ func TestHeadlessV22_ChatReadOnlyStatusAndSixStateApprovalsMainAndStandalone(t *
 	}
 
 	// Release stream: read-only live status collapses completely when done, leaving 0 JSON/tool logs
-	close(releaseStream)
+	closeRelease()
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Advance(40 * time.Millisecond)

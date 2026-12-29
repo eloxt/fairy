@@ -104,12 +104,15 @@ func TestPostgresV214_SQLInvariants(t *testing.T) {
 		"pending_compaction_summary",
 		"pending_compacted_through_seq",
 		"pending_compaction_created_at",
+		"system_prompt_version",
+		"system_prompt_snapshot",
+		"system_prompt_hash",
 		"WHEN status = 'closed' OR $19 = 'closed' THEN ''",
 		"ELSE pending_compaction_summary",
 		"JobKindContextPrecompact",
 	} {
 		if !strings.Contains(srcP2, fragment) {
-			t.Fatalf("postgres_phase2.go missing V2.14 fragment %q", fragment)
+			t.Fatalf("postgres_phase2.go missing V2.11/V2.14 fragment %q", fragment)
 		}
 	}
 
@@ -435,4 +438,102 @@ func TestV214_PendingCompactionConcurrencyRace(t *testing.T) {
 		t.Fatalf("invariant violated: pending_seq=%d <= compacted_seq=%d", finalSeg.PendingCompactedThroughSeq, finalSeg.CompactedThroughSeq)
 	}
 	_ = protocol.MessageRoleUser
+}
+
+func TestV214_V211TopicSegmentSixColumnsCoexistence(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	t0 := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	userID := uuid.NewString()
+	bot, err := st.CreateBot(ctx, Bot{ID: uuid.NewString(), UserID: userID, Name: "Coexist Bot"})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	createdAt := t0
+	seg, err := st.CreateTopicSegment(ctx, TopicSegment{
+		ID:                         uuid.NewString(),
+		UserID:                     userID,
+		BotID:                      bot.ID,
+		StartSeq:                   1,
+		EndSeq:                     20,
+		Status:                     TopicSegmentOpen,
+		SystemPromptVersion:        3,
+		SystemPromptSnapshot:       "Pinned V2.11 Prompt v3",
+		SystemPromptHash:           "deadbeef01234567",
+		PendingCompactionSummary:   "initial pending",
+		PendingCompactedThroughSeq: 8,
+		PendingCompactionCreatedAt: &createdAt,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+	if seg.SystemPromptVersion != 3 || seg.SystemPromptSnapshot != "Pinned V2.11 Prompt v3" || seg.SystemPromptHash != "deadbeef01234567" ||
+		seg.PendingCompactionSummary != "initial pending" || seg.PendingCompactedThroughSeq != 8 || seg.PendingCompactionCreatedAt == nil {
+		t.Fatalf("CreateTopicSegment failed to preserve all 3+3 V2.11/V2.14 columns: %+v", seg)
+	}
+
+	// UpdateTopicSegmentPendingCompaction MUST preserve V2.11 SystemPrompt* columns.
+	ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userID, bot.ID, seg.ID, 0, 12, "pending v2", t0.Add(time.Minute))
+	if err != nil || !ok {
+		t.Fatalf("UpdateTopicSegmentPendingCompaction: ok=%v err=%v", ok, err)
+	}
+	got, _ := st.GetTopicSegmentByID(ctx, userID, seg.ID)
+	if got.SystemPromptVersion != 3 || got.SystemPromptSnapshot != "Pinned V2.11 Prompt v3" || got.SystemPromptHash != "deadbeef01234567" {
+		t.Fatalf("UpdateTopicSegmentPendingCompaction clobbered V2.11 system_prompt_*: %+v", got)
+	}
+
+	// UpdateTopicSegmentSystemPrompt MUST preserve V2.14 PendingCompaction* columns.
+	if err := st.UpdateTopicSegmentSystemPrompt(ctx, userID, seg.ID, 4, "Pinned V2.11 Prompt v4", "cafebabe89abcdef"); err != nil {
+		t.Fatalf("UpdateTopicSegmentSystemPrompt: %v", err)
+	}
+	got, _ = st.GetTopicSegmentByID(ctx, userID, seg.ID)
+	if got.PendingCompactionSummary != "pending v2" || got.PendingCompactedThroughSeq != 12 || got.SystemPromptVersion != 4 {
+		t.Fatalf("UpdateTopicSegmentSystemPrompt clobbered V2.14 pending_*: %+v", got)
+	}
+
+	// Stale UpdateTopicSegment(open) omitting both 3+3 groups MUST preserve all 6 columns.
+	staleOpen := got
+	staleOpen.EndSeq = 24
+	staleOpen.SystemPromptVersion = 0
+	staleOpen.SystemPromptSnapshot = ""
+	staleOpen.SystemPromptHash = ""
+	staleOpen.PendingCompactionSummary = ""
+	staleOpen.PendingCompactedThroughSeq = 0
+	staleOpen.PendingCompactionCreatedAt = nil
+	if _, err := st.UpdateTopicSegment(ctx, staleOpen); err != nil {
+		t.Fatalf("UpdateTopicSegment(open): %v", err)
+	}
+	got, _ = st.GetTopicSegmentByID(ctx, userID, seg.ID)
+	if got.SystemPromptVersion != 4 || got.SystemPromptSnapshot != "Pinned V2.11 Prompt v4" || got.SystemPromptHash != "cafebabe89abcdef" ||
+		got.PendingCompactionSummary != "pending v2" || got.PendingCompactedThroughSeq != 12 {
+		t.Fatalf("UpdateTopicSegment(open) failed to preserve 3+3 columns: %+v", got)
+	}
+
+	// PromotePendingCompactionAtomic MUST promote pending_* while preserving V2.11 system_prompt_*.
+	promoted, ok, err := st.PromotePendingCompactionAtomic(ctx, userID, bot.ID, seg.ID, 12, CompactionStateVerify)
+	if err != nil || !ok {
+		t.Fatalf("PromotePendingCompactionAtomic: ok=%v err=%v", ok, err)
+	}
+	if promoted.CompactionSummary != "pending v2" || promoted.CompactedThroughSeq != 12 || promoted.PendingCompactedThroughSeq != 0 ||
+		promoted.SystemPromptVersion != 4 || promoted.SystemPromptSnapshot != "Pinned V2.11 Prompt v4" || promoted.SystemPromptHash != "cafebabe89abcdef" {
+		t.Fatalf("PromotePendingCompactionAtomic broke 3+3 coexistence: %+v", promoted)
+	}
+
+	// Reset compaction_state -> normal, re-populate pending_*, then close segment:
+	// closing MUST clear pending_* while preserving V2.11 system_prompt_*.
+	_ = st.UpdateTopicSegmentPromptTelemetry(ctx, userID, seg.ID, 1000, 1000, false, CompactionStateNormal)
+	_, _ = st.UpdateTopicSegmentPendingCompaction(ctx, userID, bot.ID, seg.ID, 12, 18, "pending before close", t0.Add(2*time.Minute))
+	closing, _ := st.GetTopicSegmentByID(ctx, userID, seg.ID)
+	closing.Status = TopicSegmentClosed
+	closed, err := st.UpdateTopicSegment(ctx, closing)
+	if err != nil {
+		t.Fatalf("UpdateTopicSegment(closed): %v", err)
+	}
+	if closed.PendingCompactionSummary != "" || closed.PendingCompactedThroughSeq != 0 || closed.PendingCompactionCreatedAt != nil {
+		t.Fatalf("UpdateTopicSegment(closed) must clear pending_*: %+v", closed)
+	}
+	if closed.SystemPromptVersion != 4 || closed.SystemPromptSnapshot != "Pinned V2.11 Prompt v4" || closed.SystemPromptHash != "cafebabe89abcdef" {
+		t.Fatalf("UpdateTopicSegment(closed) must preserve V2.11 system_prompt_*: %+v", closed)
+	}
 }

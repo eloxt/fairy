@@ -588,6 +588,23 @@ type Store interface {
 	UpdateTopicSegmentLastUserInteraction(ctx context.Context, userID, botID, segmentID string, at time.Time) error
 	UpdateTopicSegmentPreheat(ctx context.Context, userID, botID, segmentID, summary string, throughSeq int64, at time.Time) (updated bool, err error)
 
+	// V2.13: Active conversation search tool (cross-bot, date-bounded, multi-tenant isolated)
+	SearchConversationMessages(ctx context.Context, filter ConversationMessageSearchFilter) ([]MessageSearchHit, error)
+	SearchConversationTopicSegments(ctx context.Context, filter ConversationSegmentSearchFilter) ([]ConversationTopicSegmentHit, error)
+	GetActiveMessageForConversationSearch(ctx context.Context, userID, msgID string, excl ConversationMessageExclusion) (Message, string, error)
+	GetClosedTopicSegmentForConversationSearch(ctx context.Context, userID, segmentID string) (TopicSegment, string, error)
+	ListAdjacentConversationMessages(ctx context.Context, req AdjacentConversationMessagesRequest) (before []Message, after []Message, err error)
+	ListConversationSegmentSampleMessages(ctx context.Context, userID, botID string, startSeq, endSeq int64, headLimit, tailLimit int, excl ConversationMessageExclusion) ([]Message, error)
+
+	// V2.11: Admin editable system prompt config, send_message multi-bubble / lazy carrier persistence,
+	// turn-group supersede, and Epoch-pinned system prompt snapshot writeback.
+	GetAdminSystemPromptConfig(ctx context.Context) (*AdminSystemPromptConfig, error)
+	SaveAdminSystemPromptConfig(ctx context.Context, update AdminSystemPromptUpdate) (*AdminSystemPromptConfig, error)
+	CreateAssistantBubbleMessage(ctx context.Context, params CreateBubbleParams) (*Message, error)
+	SupersedeTurnAssistantMessages(ctx context.Context, userID, botID, parentUserMsgID string) ([]string, error)
+	ListTurnAssistantMessages(ctx context.Context, userID, botID, parentUserMsgID string) ([]Message, error)
+	UpdateTopicSegmentSystemPrompt(ctx context.Context, userID, segmentID string, version int64, snapshot, hash string) error
+
 	// V2.14: 70% asynchronous pre-compaction, 80% 0ms atomic promotion, and transactional pending invalidation.
 	UpdateTopicSegmentPendingCompaction(ctx context.Context, userID, botID, segmentID string, expectedCompactedThroughSeq, pendingThroughSeq int64, pendingSummary string, createdAt time.Time) (updated bool, err error)
 	PromotePendingCompactionAtomic(ctx context.Context, userID, botID, segmentID string, expectedPendingThroughSeq int64, newState string) (seg TopicSegment, promoted bool, err error)

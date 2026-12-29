@@ -249,6 +249,7 @@ func applyAnthropicMessageCacheBreakpoints(msgs []map[string]any, maxBreakpoints
 }
 
 func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
+	msgs = SanitizeChatMessages(msgs, SanitizeProfileAnthropic)
 	out := make([]map[string]any, 0, len(msgs))
 	appendUserBlock := func(block map[string]any) {
 		if len(out) > 0 && out[len(out)-1]["role"] == "user" {
@@ -344,15 +345,24 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 				})
 			}
 		case RoleAssistant:
-			if len(m.ToolCalls) == 0 {
+			if len(m.ToolCalls) == 0 && len(m.Parts) == 0 {
+				if strings.TrimSpace(m.Content) == "" {
+					continue
+				}
 				out = append(out, map[string]any{
 					"role":    "assistant",
 					"content": m.Content,
 				})
 				continue
 			}
-			blocks := make([]map[string]any, 0, len(m.ToolCalls)+1)
-			if m.Content != "" {
+			blocks := make([]map[string]any, 0, len(m.Parts)+len(m.ToolCalls)+1)
+			if len(m.Parts) > 0 {
+				for _, part := range m.Parts {
+					if part.Type == ContentPartText && strings.TrimSpace(part.Text) != "" {
+						blocks = append(blocks, map[string]any{"type": "text", "text": part.Text})
+					}
+				}
+			} else if strings.TrimSpace(m.Content) != "" {
 				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
 			}
 			for _, tc := range m.ToolCalls {
@@ -366,6 +376,9 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 					"name":  tc.Name,
 					"input": inputObj,
 				})
+			}
+			if len(blocks) == 0 {
+				continue
 			}
 			out = append(out, map[string]any{
 				"role":    "assistant",

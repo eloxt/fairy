@@ -100,7 +100,8 @@ func TestReviewFix_B_P2_6_AssemblerCountsSysDynamicTokens(t *testing.T) {
 	}
 
 	asm := NewAssembler(st, nil, nil)
-	model := store.Model{ContextWindow: 4000} // HardBudget = 3000 tokens
+	// ContextWindow=5000 => EffectiveWindow=4000, Trigger=3200 tokens (accommodating V2.11+V2.13+V2.14 default template).
+	model := store.Model{ContextWindow: 5000}
 	userMsg := store.Message{Content: "latest question", Seq: 13}
 
 	outSmallDyn, err := asm.Assemble(ctx, AssembleInput{

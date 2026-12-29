@@ -243,6 +243,10 @@ func (s *memState) clone() *memState {
 		cp.memoryRevisions[k] = v
 	}
 	for k, v := range s.messages {
+		if v.RunID != nil {
+			r := *v.RunID
+			v.RunID = &r
+		}
 		if len(v.ToolTraces) > 0 {
 			v.ToolTraces = append([]protocol.ToolTraceDTO(nil), v.ToolTraces...)
 		}

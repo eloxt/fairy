@@ -263,6 +263,21 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	assembler.SetAttachmentStorage(attStorage)
 	assembler.SetUsageService(usageSvc)
 	assembler.SetStateCache(cache)
+	adminSvc.SetSystemPromptInvalidator(assembler.AdminSystemPromptProvider())
+	if cp, ok := assembler.AdminSystemPromptProvider().(*chatctx.CachedAdminSystemPromptProvider); ok && bus != nil {
+		subCtx := opts.ShutdownCtx
+		if subCtx == nil {
+			subCtx = context.Background()
+		}
+		if sub, err := cp.StartInvalidationSubscriber(subCtx, bus); err != nil {
+			logger.Warn("failed to subscribe admin system prompt invalidation channel", "error", err)
+		} else if sub != nil && opts.ShutdownCtx != nil {
+			go func() {
+				<-opts.ShutdownCtx.Done()
+				_ = sub.Close()
+			}()
+		}
+	}
 	connectorSvc := connector.NewService(st, bus, cache, connector.ServiceConfig{
 		SecretKey:         cfg.JWTSecret,
 		PublicBaseURL:     cfg.PublicBaseURL,

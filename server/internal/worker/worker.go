@@ -802,9 +802,6 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
 		}
-		if m.ID != "" {
-			allowedMsgIDs[m.ID] = struct{}{}
-		}
 		if isRegularInteractiveMessage(m) {
 			if m.Seq > maxRegularSeq {
 				maxRegularSeq = m.Seq
@@ -812,6 +809,12 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 			if len(m.TodoItems) > 0 {
 				latestTodos = m.TodoItems
 			}
+		}
+		if chatctx.IsEmptyCarrierMessage(m) {
+			continue
+		}
+		if m.ID != "" {
+			allowedMsgIDs[m.ID] = struct{}{}
 		}
 		pureContent := strings.TrimSpace(memory.ExtractPureUserText(m.Content))
 		lineContent := pureContent

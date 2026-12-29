@@ -71,7 +71,7 @@ func (s *PostgresStore) UpdateBotExtractCursor(ctx context.Context, userID, botI
 	return nil
 }
 
-const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count, created_at, updated_at`
+const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, run_id::text, bubble_index, is_carrier, turn_outcome, recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count, created_at, updated_at`
 
 func scanMessage(row pgx.Row) (Message, error) {
 	var msg Message
@@ -81,6 +81,7 @@ func scanMessage(row pgx.Row) (Message, error) {
 		&msg.ID, &msg.BotID, &msg.UserID, &msg.Seq, &msg.ClientMsgID,
 		&role, &msg.Content, &status,
 		&msg.ReplyToMessageID, &msg.ParentUserMessageID, &msg.TopicSegmentID,
+		&msg.RunID, &msg.BubbleIndex, &msg.IsCarrier, &msg.TurnOutcome,
 		&recallRaw, &memEventsRaw, &toolTracesRaw, &citationsRaw, &uiBlocksRaw, &todoItemsRaw, &msg.SentTimezone, &timeCluesRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -196,18 +197,23 @@ func (s *PostgresStore) CreateMessage(ctx context.Context, msg Message) (Message
 			timeCluesJSON = string(raw)
 		}
 	}
+	if msg.BubbleIndex < 0 {
+		msg.BubbleIndex = 0
+	}
 	searchTokens := messageSearchTokensSQL(msg.Content, msg.Status)
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO messages (
 			id, bot_id, user_id, seq, client_msg_id, role, content, status,
 			reply_to_message_id, parent_user_message_id, topic_segment_id,
+			run_id, bubble_index, is_carrier, turn_outcome,
 			recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count, search_tsv
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb, $16::jsonb, $17::jsonb, $18, $19::jsonb, $20, to_tsvector('simple', $21::text))
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::uuid, $13, $14, $15, $16::jsonb, $17::jsonb, $18::jsonb, $19::jsonb, $20::jsonb, $21::jsonb, $22, $23::jsonb, $24, to_tsvector('simple', $25::text))
 		RETURNING `+messageSelectCols,
 		msg.ID, msg.BotID, msg.UserID, msg.Seq, msg.ClientMsgID,
 		string(msg.Role), msg.Content, string(msg.Status),
 		msg.ReplyToMessageID, msg.ParentUserMessageID, msg.TopicSegmentID,
+		msg.RunID, msg.BubbleIndex, msg.IsCarrier, msg.TurnOutcome,
 		recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.SentTimezone, timeCluesJSON, msg.TokenCount, searchTokens,
 	)
 	created, err := scanMessage(row)
@@ -286,11 +292,12 @@ func (s *PostgresStore) UpdateMessage(ctx context.Context, msg Message) (Message
 		    todo_items = $12::jsonb,
 		    token_count = $13,
 		    search_tsv = to_tsvector('simple', $14::text),
+		    turn_outcome = $15,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid
 		RETURNING `+messageSelectCols,
 		msg.ID, msg.UserID, msg.BotID, msg.Content, string(msg.Status),
-		msg.TopicSegmentID, recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.TokenCount, searchTokens,
+		msg.TopicSegmentID, recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.TokenCount, searchTokens, msg.TurnOutcome,
 	))
 }
 
@@ -579,7 +586,8 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 	sqlStr := `
 		SELECT m.id::text, m.bot_id::text, m.user_id::text, m.seq, m.client_msg_id::text,
 		       m.role, m.content, m.status, m.reply_to_message_id::text, m.parent_user_message_id::text,
-		       m.topic_segment_id::text, m.recall_meta, m.memory_events, m.tool_traces, m.citations, m.token_count,
+		       m.topic_segment_id::text, m.run_id::text, m.bubble_index, m.is_carrier, m.turn_outcome,
+		       m.recall_meta, m.memory_events, m.tool_traces, m.citations, m.token_count,
 		       m.created_at, m.updated_at, b.name,
 		       CASE
 		           WHEN m.search_tsv IS NOT NULL AND $3 <> '' THEN
@@ -622,6 +630,7 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 			&msg.ID, &msg.BotID, &msg.UserID, &msg.Seq, &msg.ClientMsgID,
 			&role, &msg.Content, &status,
 			&msg.ReplyToMessageID, &msg.ParentUserMessageID, &msg.TopicSegmentID,
+			&msg.RunID, &msg.BubbleIndex, &msg.IsCarrier, &msg.TurnOutcome,
 			&recallRaw, &memEventsRaw, &toolTracesRaw, &citationsRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
 			&botName, &score,
 		); err != nil {
@@ -664,7 +673,7 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 	return hits, rows.Err()
 }
 
-const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, loaded_tools, tool_outputs_cleared_through, compacted_through_seq, compaction_summary, compaction_state, compaction_count, pending_compaction_summary, pending_compacted_through_seq, pending_compaction_created_at, last_prompt_input_tokens, last_prompt_est_tokens, last_prompt_was_compacted, tool_clear_marks, procedural_snapshot, ended_at, last_user_interaction_at, preheated_summary, preheated_through_seq, preheated_at, carryover_summary, routing_meta, status, created_at, updated_at`
+const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, loaded_tools, tool_outputs_cleared_through, compacted_through_seq, compaction_summary, compaction_state, compaction_count, pending_compaction_summary, pending_compacted_through_seq, pending_compaction_created_at, last_prompt_input_tokens, last_prompt_est_tokens, last_prompt_was_compacted, tool_clear_marks, procedural_snapshot, ended_at, last_user_interaction_at, preheated_summary, preheated_through_seq, preheated_at, carryover_summary, routing_meta, system_prompt_version, system_prompt_snapshot, system_prompt_hash, status, created_at, updated_at`
 
 func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
 	var seg TopicSegment
@@ -681,7 +690,9 @@ func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
 		&seg.LastPromptInputTokens, &seg.LastPromptEstTokens, &seg.LastPromptWasCompacted, &clearMarksRaw,
 		&seg.ProceduralSnapshot, &seg.EndedAt, &seg.LastUserInteractionAt,
 		&seg.PreheatedSummary, &seg.PreheatedThroughSeq, &seg.PreheatedAt,
-		&seg.CarryoverSummary, &routingMetaRaw, &status, &seg.CreatedAt, &seg.UpdatedAt,
+		&seg.CarryoverSummary, &routingMetaRaw,
+		&seg.SystemPromptVersion, &seg.SystemPromptSnapshot, &seg.SystemPromptHash,
+		&status, &seg.CreatedAt, &seg.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TopicSegment{}, ErrNotFound
@@ -741,6 +752,12 @@ func (s *PostgresStore) CreateTopicSegment(ctx context.Context, seg TopicSegment
 			marksJSON = string(raw)
 		}
 	}
+	if seg.SystemPromptVersion < 0 {
+		seg.SystemPromptVersion = 0
+	}
+	if seg.PendingCompactedThroughSeq < 0 {
+		seg.PendingCompactedThroughSeq = 0
+	}
 	routingMetaJSON := string(normalizeRoutingMetaJSON(seg.RoutingMeta))
 	searchTokens := topicSegmentSearchTokensSQL(seg.Summary, seg.KeyEntities)
 	return scanTopicSegment(s.db.QueryRow(ctx, `
@@ -748,29 +765,35 @@ func (s *PostgresStore) CreateTopicSegment(ctx context.Context, seg TopicSegment
 			id, bot_id, user_id, start_seq, end_seq, summary, key_entities, embedding,
 			loaded_tools, tool_outputs_cleared_through,
 			compacted_through_seq, compaction_summary, compaction_state, compaction_count,
+			pending_compaction_summary, pending_compacted_through_seq, pending_compaction_created_at,
 			last_prompt_input_tokens, last_prompt_est_tokens, last_prompt_was_compacted, tool_clear_marks,
 			procedural_snapshot, search_tsv,
 			ended_at, last_user_interaction_at, preheated_summary, preheated_through_seq, preheated_at,
-			carryover_summary, routing_meta, status
+			carryover_summary, routing_meta,
+			system_prompt_version, system_prompt_snapshot, system_prompt_hash, status
 		)
 		VALUES (
 			$1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::vector,
 			$9::jsonb, $10,
 			$11, $12, $13, $14,
-			$15, $16, $17, $18::jsonb,
-			$19, to_tsvector('simple', $20::text),
-			$21, $22, $23, $24, $25,
-			$26, $27::jsonb, $28
+			$15, $16, $17,
+			$18, $19, $20, $21::jsonb,
+			$22, to_tsvector('simple', $23::text),
+			$24, $25, $26, $27, $28,
+			$29, $30::jsonb,
+			$31, $32, $33, $34
 		)
 		RETURNING `+segmentSelectCols,
 		seg.ID, seg.BotID, seg.UserID, seg.StartSeq, seg.EndSeq,
 		seg.Summary, seg.KeyEntities, FormatVectorLiteral(seg.Embedding),
 		loadedJSON, seg.ToolOutputsClearedThrough,
 		seg.CompactedThroughSeq, seg.CompactionSummary, seg.CompactionState, seg.CompactionCount,
+		seg.PendingCompactionSummary, seg.PendingCompactedThroughSeq, seg.PendingCompactionCreatedAt,
 		seg.LastPromptInputTokens, seg.LastPromptEstTokens, seg.LastPromptWasCompacted, marksJSON,
 		seg.ProceduralSnapshot, searchTokens,
 		seg.EndedAt, seg.LastUserInteractionAt, seg.PreheatedSummary, seg.PreheatedThroughSeq, seg.PreheatedAt,
-		seg.CarryoverSummary, routingMetaJSON, string(seg.Status),
+		seg.CarryoverSummary, routingMetaJSON,
+		seg.SystemPromptVersion, seg.SystemPromptSnapshot, seg.SystemPromptHash, string(seg.Status),
 	))
 }
 
@@ -877,6 +900,9 @@ func (s *PostgresStore) UpdateTopicSegment(ctx context.Context, seg TopicSegment
 		        WHEN status = 'closed' OR $19 = 'closed' THEN NULL
 		        ELSE pending_compaction_created_at
 		    END,
+		    system_prompt_version = CASE WHEN $27 > 0 OR $28 <> '' THEN $27 ELSE system_prompt_version END,
+		    system_prompt_snapshot = CASE WHEN $27 > 0 OR $28 <> '' THEN $28 ELSE system_prompt_snapshot END,
+		    system_prompt_hash = CASE WHEN $27 > 0 OR $28 <> '' THEN $29 ELSE system_prompt_hash END,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid
 		RETURNING `+segmentSelectCols,
@@ -887,6 +913,7 @@ func (s *PostgresStore) UpdateTopicSegment(ctx context.Context, seg TopicSegment
 		seg.ProceduralSnapshot, searchTokens, string(seg.Status),
 		seg.EndedAt, seg.LastUserInteractionAt, seg.PreheatedSummary, seg.PreheatedThroughSeq, seg.PreheatedAt,
 		seg.CarryoverSummary, routingMetaJSON,
+		seg.SystemPromptVersion, seg.SystemPromptSnapshot, seg.SystemPromptHash,
 	))
 }
 

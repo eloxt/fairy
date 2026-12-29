@@ -23,6 +23,10 @@ type Message struct {
 	ReplyToMessageID    *string
 	ParentUserMessageID *string
 	TopicSegmentID      *string
+	RunID               *string
+	BubbleIndex         int
+	IsCarrier           bool
+	TurnOutcome         string
 	RecallMeta          *protocol.RecallMetaDTO
 	MemoryEvents        []protocol.MemoryEventDTO
 	ToolTraces          []protocol.ToolTraceDTO
@@ -54,6 +58,11 @@ func (m Message) ToDTO() protocol.MessageDTO {
 	if len(m.TodoItems) > 0 {
 		todoItems = append([]protocol.TodoItemDTO(nil), m.TodoItems...)
 	}
+	var runID *string
+	if m.RunID != nil && *m.RunID != "" {
+		v := *m.RunID
+		runID = &v
+	}
 	return protocol.MessageDTO{
 		ID:                  m.ID,
 		BotID:               m.BotID,
@@ -66,6 +75,9 @@ func (m Message) ToDTO() protocol.MessageDTO {
 		ReplyToMessageID:    m.ReplyToMessageID,
 		ParentUserMessageID: m.ParentUserMessageID,
 		TopicSegmentID:      m.TopicSegmentID,
+		RunID:               runID,
+		BubbleIndex:         m.BubbleIndex,
+		IsCarrier:           m.IsCarrier,
 		RecallMeta:          m.RecallMeta,
 		MemoryEvents:        m.MemoryEvents,
 		ToolTraces:          traces,
@@ -191,6 +203,9 @@ type TopicSegment struct {
 	PreheatedAt               *time.Time
 	CarryoverSummary          string
 	RoutingMeta               json.RawMessage
+	SystemPromptVersion       int64
+	SystemPromptSnapshot      string
+	SystemPromptHash          string
 	Status                    TopicSegmentStatus
 	CreatedAt                 time.Time
 	UpdatedAt                 time.Time

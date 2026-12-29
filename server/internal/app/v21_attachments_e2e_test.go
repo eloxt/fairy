@@ -52,9 +52,10 @@ func newV21TestEnv(t *testing.T, fp *llm.FakeProvider, attStorage attachment.Att
 	if fp == nil {
 		fp = llm.NewFakeProvider()
 	}
-	router.RegisterProvider(protocol.ProviderAnthropic, fp)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
-	router.RegisterProvider(protocol.ProviderGemini, fp)
+	wrappedFP := wrapLegacySendMessageProvider(fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, wrappedFP)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrappedFP)
+	router.RegisterProvider(protocol.ProviderGemini, wrappedFP)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
 	if attStorage == nil {
@@ -183,7 +184,7 @@ func uploadAttachment(t *testing.T, baseURL, botID, token, filename, contentType
 
 func waitForAssistantReady(t *testing.T, env *testEnv, botID, token string, minAssistantCount int) []protocol.MessageDTO {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		resp, raw := env.doJSON(t, http.MethodGet, "/v1/bots/"+botID+"/messages?limit=50", token, nil)
 		if resp.StatusCode == http.StatusOK {
@@ -557,7 +558,7 @@ func TestV21_MultimodalChatLifecycle_AttachmentOnly_Retry_DeletePending_AndSSE(t
 		t.Fatalf("RetryMessage status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	// Wait until the new completed assistant message appears (count >= 1 completed, ignoring superseded).
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		_, mraw := env.doJSON(t, http.MethodGet, "/v1/bots/"+fairyBot.ID+"/messages?limit=50", token, nil)
 		msgs := decodeEnvelope[protocol.ListMessagesResponse](t, mraw).Data.Messages

@@ -151,6 +151,7 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 }
 
 func buildOpenAIMessages(systemPrefix string, reqMsgs []ChatMessage) []map[string]any {
+	reqMsgs = SanitizeChatMessages(reqMsgs, SanitizeProfileOpenAIChat)
 	msgs := make([]map[string]any, 0, len(reqMsgs)+1)
 	if strings.TrimSpace(systemPrefix) != "" {
 		msgs = append(msgs, map[string]any{
@@ -250,7 +251,7 @@ func buildOpenAIMessages(systemPrefix string, reqMsgs []ChatMessage) []map[strin
 				msgs = append(msgs, map[string]any{"role": "user", "content": m.CombinedText()})
 			}
 		case RoleAssistant:
-			item := map[string]any{"role": "assistant", "content": m.Content}
+			item := map[string]any{"role": "assistant", "content": m.CombinedText()}
 			if len(m.ToolCalls) > 0 {
 				tcs := make([]map[string]any, 0, len(m.ToolCalls))
 				for _, tc := range m.ToolCalls {

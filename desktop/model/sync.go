@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/eloxt/fairy/shared/protocol"
@@ -552,7 +553,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 			}
 			// If user is currently viewing this bot (in main or standalone window) and another device started a run, attach live SSE!
 			if s.isBotViewed(data.BotID) && s.ActiveRunForBot(data.BotID) == nil {
-				s.AttachRunStream(data.BotID, data.RunID, "", data.AssistantMessageID)
+				s.AttachRunStream(data.BotID, data.RunID, data.UserMessageID, data.AssistantMessageID)
 			}
 		}
 
@@ -566,6 +567,9 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 				}
 				s.handleEmptyCanceled(data.BotID, parentID, data.Message.ID)
 				return
+			}
+			if data.Message.Role == protocol.MessageRoleAssistant {
+				data.Message.Content = StripHiddenProtocolTags(data.Message.Content)
 			}
 			if uid != "" && s.Store != nil {
 				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{data.Message})
@@ -581,13 +585,15 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 					s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{data.Message}))
 				}
 			})
-			if data.Message.Status != protocol.MessageStatusSuperseded {
+			if data.Message.Status != protocol.MessageStatusSuperseded && !IsEmptyLazyCarrier(data.Message) {
 				if b := s.findBot(data.BotID); b != nil {
-					b.LastMessageSeq = data.Message.Seq
+					if data.Message.Seq > b.LastMessageSeq {
+						b.LastMessageSeq = data.Message.Seq
+					}
 					at := data.Message.CreatedAt
 					b.LastMessageAt = &at
 					b.LastMessagePreview = BuildAttachmentPreview(data.Message.Content, data.Message.Attachments)
-					if !s.isBotViewed(data.BotID) && data.Message.Role == protocol.MessageRoleAssistant {
+					if !s.isBotViewed(data.BotID) && data.Message.Role == protocol.MessageRoleAssistant && HasVisibleBodyText(data.Message.Content) {
 						b.UnreadCount++
 					}
 					s.upsertBotLocal(*b)
@@ -606,7 +612,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 				botName = b.Name
 				// Always clear ActiveRunID even on defensive reset so bot lock unblocks cleanly.
 				b.ActiveRunID = nil
-				if isTurnTransition && data.Preview != "" {
+				if isTurnTransition && !data.SuppressedNoOutput && data.Preview != "" {
 					b.LastMessagePreview = StripHiddenProtocolTags(data.Preview)
 				}
 				s.upsertBotLocal(*b)
@@ -621,8 +627,14 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 						}
 					}
 				}
-				if data.Status == protocol.MessageStatusCompleted && s.OnRunFinishedNotify != nil {
-					summary := SanitizeNotificationSummary(v25.NotificationSummary, data.Preview)
+				// V2.11: OS notification fires strictly once per turn on UserEventRunFinished
+				// (suppressed when SuppressedNoOutput is true), preferring NotificationSummary.
+				if data.Status == protocol.MessageStatusCompleted && !data.SuppressedNoOutput && s.OnRunFinishedNotify != nil {
+					rawSummary := strings.TrimSpace(data.NotificationSummary)
+					if rawSummary == "" {
+						rawSummary = strings.TrimSpace(v25.NotificationSummary)
+					}
+					summary := SanitizeNotificationSummary(rawSummary, data.Preview)
 					s.OnRunFinishedNotify(data.BotID, botName, summary)
 				}
 			}

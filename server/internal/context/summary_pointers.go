@@ -293,6 +293,13 @@ type StructuredCompactionInput struct {
 	Identifiers   []string
 }
 
+// IsEmptyCarrierMessage returns true for V2.11 lazy artifact carrier rows that carry no visible
+// text content. Such hollow carriers must never enter [msg:<id>] pointer allowlists or prose transcripts,
+// while their seq / todos / tool steps remain accounted for on the enclosing turn.
+func IsEmptyCarrierMessage(m store.Message) bool {
+	return m.IsCarrier && strings.TrimSpace(m.Content) == ""
+}
+
 // BuildStructuredCompactionTranscript builds the shared prompt payload for both 70% async
 // pre-compaction and 80% sync checkpoint compaction, injecting real [msg:...] and [att:...]
 // tags while stripping system headers/XML (PM-720/PM-737) and omitting raw binary/full doc text.
@@ -325,11 +332,14 @@ func BuildStructuredCompactionTranscript(
 			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 				continue
 			}
-			if m.ID != "" {
-				allowedMsgIDs[m.ID] = struct{}{}
-			}
 			if len(m.TodoItems) > 0 {
 				latestTodos = m.TodoItems
+			}
+			if IsEmptyCarrierMessage(m) {
+				continue
+			}
+			if m.ID != "" {
+				allowedMsgIDs[m.ID] = struct{}{}
 			}
 
 			msgPtr := FormatMessagePointer(m.ID, m.CreatedAt, loc)
@@ -488,7 +498,7 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 	}
 	for _, trn := range dropped {
 		for _, m := range trn.Messages {
-			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
 				continue
 			}
 			txt := strings.TrimSpace(memory.ExtractPureUserText(m.Content))
@@ -568,7 +578,7 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 
 	for _, trn := range dropped {
 		for _, m := range trn.Messages {
-			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
 				continue
 			}
 			pure := strings.TrimSpace(memory.ExtractPureUserText(m.Content))
@@ -678,7 +688,7 @@ func BuildDeterministicFourLineSummary(
 	)
 
 	for _, m := range msgs {
-		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
 			continue
 		}
 		pure := strings.TrimSpace(memory.ExtractPureUserText(m.Content))

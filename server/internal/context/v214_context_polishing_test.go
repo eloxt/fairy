@@ -51,7 +51,7 @@ func TestV214_Assembler_70To80ZeroKVBust_And80ZeroMsAtomicPromotion(t *testing.T
 		ID:              "m-v214",
 		Provider:        protocol.ProviderAnthropic,
 		ProviderModelID: "claude-sonnet-4",
-		ContextWindow:   8000, // EffectiveWindow = 6400, 70% = 4480, 80% = 5120, 55% = 3520
+		ContextWindow:   10000, // EffectiveWindow = 8000, 70% = 5600, 80% = 6400, 55% = 4400
 		MaxOutputTokens: 512,
 		IsEnabled:       true,
 		IsDefault:       true,
@@ -159,7 +159,7 @@ func TestV214_Assembler_70To80ZeroKVBust_And80ZeroMsAtomicPromotion(t *testing.T
 		UserID:         "user-v214",
 		TopicSegmentID: &seg.ID,
 		Role:           protocol.MessageRoleUser,
-		Content:        "第7轮触发80%：" + strings.Repeat("这是一段较长的本轮用户输入，用于将上下文总 Token 推过 80% 检查点压缩水位。", 25),
+		Content:        "第7轮触发80%：" + strings.Repeat("这是一段较长的本轮用户输入，用于将上下文总 Token 推过 80% 检查点压缩水位。", 32),
 		Status:         protocol.MessageStatusCompleted,
 		CreatedAt:      t0.Add(17 * time.Minute),
 	})
@@ -534,5 +534,70 @@ func TestV214_Assembler_LegacyFreeTextSummaryCompatibility(t *testing.T) {
 	}
 	if len(out.Messages) == 0 || !strings.Contains(out.Messages[0].Content, "这是一段 V2.13 旧版自由文本压缩摘要") {
 		t.Fatalf("expected legacy CompactionSummary rendered cleanly:\n%+v", out.Messages)
+	}
+}
+
+func TestV214_AdminCustomSystemPromptPreservedOverDefaultUpdate(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	asm := NewAssembler(st, nil, nil)
+	t0 := time.Date(2026, 12, 29, 13, 30, 0, 0, time.UTC)
+	asm.SetNowFunc(func() time.Time { return t0 })
+
+	mod, _ := st.CreateModel(ctx, store.Model{
+		ID: "m-ac7", Provider: protocol.ProviderAnthropic, SupportsTools: true,
+		ContextWindow: 32000, MaxOutputTokens: 1024, IsEnabled: true, IsDefault: true,
+	})
+	botDefault, _ := st.CreateBot(ctx, store.Bot{ID: "bot-ac7-def", UserID: "u-ac7", Name: "FairyDefault", ModelID: &mod.ID})
+
+	// 1. Default template (no custom admin prompt saved) includes V2.14 [压缩摘要指针回溯].
+	outDefault, err := asm.Assemble(ctx, AssembleInput{
+		UserID:      "u-ac7",
+		Bot:         botDefault,
+		Model:       mod,
+		UserMessage: store.Message{ID: "u-ac7-1", BotID: botDefault.ID, UserID: "u-ac7", Role: protocol.MessageRoleUser, Content: "你好"},
+		Now:         t0,
+	})
+	if err != nil {
+		t.Fatalf("Assemble default: %v", err)
+	}
+	for _, needle := range []string{"[压缩摘要指针回溯]", "search_conversations(expand_id=", "attachment_read(attachment_id="} {
+		if !strings.Contains(outDefault.SystemPrefix, needle) {
+			t.Fatalf("default SystemPrefix missing V2.14 pointer guidance %q", needle)
+		}
+	}
+
+	// 2. When admin has saved a custom system prompt template, V2.14 built-in update MUST NOT overwrite it.
+	customTmpl := "Custom Enterprise Persona for {{bot_name}} on {{local_date}} ({{timezone}}) {{procedural_preferences}}"
+	if _, err := st.SaveAdminSystemPromptConfig(ctx, store.AdminSystemPromptUpdate{
+		Template:         customTmpl,
+		IsDefault:        false,
+		ApplyImmediately: true,
+		UpdatedBy:        "admin-1",
+		UpdatedByName:    "Admin",
+		Now:              t0,
+	}); err != nil {
+		t.Fatalf("SaveAdminSystemPromptConfig: %v", err)
+	}
+	if cp, ok := asm.AdminSystemPromptProvider().(*CachedAdminSystemPromptProvider); ok {
+		cp.Invalidate()
+	}
+
+	botCustom, _ := st.CreateBot(ctx, store.Bot{ID: "bot-ac7-cust", UserID: "u-ac7", Name: "FairyCustom", ModelID: &mod.ID})
+	outCustom, err := asm.Assemble(ctx, AssembleInput{
+		UserID:      "u-ac7",
+		Bot:         botCustom,
+		Model:       mod,
+		UserMessage: store.Message{ID: "u-ac7-2", BotID: botCustom.ID, UserID: "u-ac7", Role: protocol.MessageRoleUser, Content: "你好"},
+		Now:         t0.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Assemble custom: %v", err)
+	}
+	if !strings.Contains(outCustom.SystemPrefix, "Custom Enterprise Persona for FairyCustom") {
+		t.Fatalf("expected custom admin template preserved, got:\n%s", outCustom.SystemPrefix)
+	}
+	if strings.Contains(outCustom.SystemPrefix, "[压缩摘要指针回溯]") {
+		t.Fatalf("V2.14 default template MUST NOT overwrite admin custom template:\n%s", outCustom.SystemPrefix)
 	}
 }

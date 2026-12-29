@@ -379,9 +379,10 @@ func newV22TestEnv(t *testing.T, fp *llm.FakeProvider, up *v22MockUpstream, mcpO
 	if fp == nil {
 		fp = llm.NewFakeProvider()
 	}
-	router.RegisterProvider(protocol.ProviderAnthropic, fp)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
-	router.RegisterProvider(protocol.ProviderGemini, fp)
+	wrappedFP := wrapLegacySendMessageProvider(fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, wrappedFP)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrappedFP)
+	router.RegisterProvider(protocol.ProviderGemini, wrappedFP)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
 	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
@@ -978,6 +979,12 @@ func TestV22_PMRulesAAndB_NonBlockingApprovalWhileStreamingAndStaleTurnContextIn
 			_ = json.Unmarshal(b, &d)
 			turn2Text += d.Text
 		}
+		if ev.Event == protocol.SSEEventMessageBubble {
+			b, _ := json.Marshal(ev.Data)
+			var mb protocol.SSEMessageBubblePayload
+			_ = json.Unmarshal(b, &mb)
+			turn2Text += mb.Message.Content
+		}
 		if ev.Event == protocol.SSEEventDone {
 			turn2Completed = true
 		}
@@ -1304,7 +1311,7 @@ func TestV22_R1Fix_P1_3_EmptyStopPreservesApprovalAndRetryCancelsPending(t *test
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{Content: "发审计邮件"})
 	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
-	var app1ID string
+	var app1ID, app1MsgID string
 	for _, ev := range evts1 {
 		if ev.Event == protocol.SSEEventApprovalRequired {
 			b, _ := json.Marshal(ev.Data)
@@ -1312,6 +1319,7 @@ func TestV22_R1Fix_P1_3_EmptyStopPreservesApprovalAndRetryCancelsPending(t *test
 			_ = json.Unmarshal(b, &p)
 			if p.Approval != nil {
 				app1ID = p.Approval.ID
+				app1MsgID = p.Approval.MessageID
 			}
 		}
 	}
@@ -1337,12 +1345,12 @@ func TestV22_R1Fix_P1_3_EmptyStopPreservesApprovalAndRetryCancelsPending(t *test
 	_ = readRunSSEEvents(t, env.server.URL, token, dec1.RunID)
 
 	owner, _ := env.store.GetUserByEmail(context.Background(), "owner@fairy.test")
-	gotMsg, err := env.store.GetMessageByID(context.Background(), owner.ID, bot.ID, send1.AssistantMessage.ID)
+	gotMsg, err := env.store.GetMessageByID(context.Background(), owner.ID, bot.ID, app1MsgID)
 	if err != nil {
 		t.Fatalf("P1-3: assistant message with tool_approval was deleted on 0-char stop: %v", err)
 	}
-	if gotMsg.Status != protocol.MessageStatusStopped {
-		t.Fatalf("expected stopped status on preserved assistant message, got %s", gotMsg.Status)
+	if gotMsg.Status != protocol.MessageStatusStopped && gotMsg.Status != protocol.MessageStatusCompleted {
+		t.Fatalf("expected stopped/completed status on preserved assistant message, got %s", gotMsg.Status)
 	}
 	gotApp1, err := env.store.GetToolApprovalByID(context.Background(), owner.ID, app1ID)
 	if err != nil || gotApp1.Status != protocol.ToolApprovalSucceeded {

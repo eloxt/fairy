@@ -263,11 +263,14 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 	)
 	loc, _ := chatctx.LoadLocationOrDefault("")
 	for _, m := range regularMsgs {
-		if m.ID != "" {
-			allowedMsgIDs[m.ID] = struct{}{}
-		}
 		if len(m.TodoItems) > 0 {
 			latestTodos = m.TodoItems
+		}
+		if chatctx.IsEmptyCarrierMessage(m) {
+			continue
+		}
+		if m.ID != "" {
+			allowedMsgIDs[m.ID] = struct{}{}
 		}
 		lineContent := extractPureMessageLine(m, attMap[m.ID])
 		if lineContent != "" {

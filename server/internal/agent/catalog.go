@@ -29,9 +29,16 @@ const (
 	ExecutionTargetClient ExecutionTarget = "client"
 )
 
+type ToolCategory string
+
+const (
+	ToolCategoryCore ToolCategory = "core"
+)
+
 type ToolRiskLevel string
 
 const (
+	RiskL0Safe  ToolRiskLevel = "L0_SAFE"
 	RiskL0UI    ToolRiskLevel = "L0_UI"
 	RiskL1Read  ToolRiskLevel = "L1_READ"
 	RiskL2Write ToolRiskLevel = "L2_WRITE"
@@ -45,13 +52,17 @@ const (
 	CapsuleModeApproval  = "approval"
 
 	DefaultMaxActiveTools       = 32
-	MaxAlwaysLoadedCore         = 9
+	MaxAlwaysLoadedCore         = 11
 	MaxAutoExpandMCPServerTools = 12
 
 	// V2.10 Track B cloud read-only attachment tools.
 	ToolNameAttachmentRead     = "attachment_read"
 	ToolNameAttachmentSearch   = "attachment_search"
 	SourceKeyBuiltinAttachment = "builtin:attachment"
+
+	// V2.13 always-loaded hidden read-only conversation search tool.
+	ToolNameSearchConversations        = "search_conversations"
+	SourceKeyBuiltinConversationSearch = "builtin:conversation_search"
 )
 
 // BuiltinAttachmentToolIDs returns the fixed monotonic activation order for Track B attachment tools.
@@ -94,23 +105,26 @@ func AppendMonotonicLoadedTools(existing []string, toAdd ...string) ([]string, b
 // ToolDescriptor is the unified V2.4-A metadata model for every tool across cloud built-ins,
 // OAuth connectors, remote MCP servers, and (Phase 3) client-side tools.
 type ToolDescriptor struct {
-	ID             string
-	Source         ToolSource
-	SourceKey      string
-	Target         ExecutionTarget
-	RiskLevel      ToolRiskLevel
-	AlwaysLoaded   bool
-	DynamicTail    bool // Mounted at tail only when active (e.g. approval_decide) so prefix stays cacheable
-	CompanionTools []string
-	DisplayLabel   string
-	RunningLabel   string
-	ActionLabel    string
-	CapsuleMode    string // read_group | receipt | hidden | approval
-	DomainGroup    string
-	SearchKeywords []string
-	RawMCPName     string
-	Definition     llm.ToolDefinition
-	ProviderName   string
+	ID               string
+	Source           ToolSource
+	SourceKey        string
+	Target           ExecutionTarget
+	Category         ToolCategory
+	RiskLevel        ToolRiskLevel
+	AlwaysLoaded     bool
+	DynamicTail      bool // Mounted at tail only when active (e.g. approval_decide) so prefix stays cacheable
+	RequiresApproval bool
+	SilentStatus     bool
+	CompanionTools   []string
+	DisplayLabel     string
+	RunningLabel     string
+	ActionLabel      string
+	CapsuleMode      string // read_group | receipt | hidden | approval
+	DomainGroup      string
+	SearchKeywords   []string
+	RawMCPName       string
+	Definition       llm.ToolDefinition
+	ProviderName     string
 }
 
 // ToolCatalogProvider is an optional interface implemented by ToolProviders to supply rich V2.4-A metadata.
@@ -120,15 +134,17 @@ type ToolCatalogProvider interface {
 
 // canonicalCoreOrder defines the deterministic Prompt-Cache-friendly order of always-loaded core tools.
 var canonicalCoreOrder = map[string]int{
-	"tool_search":        1,
-	"read_tool_overflow": 2,
-	"web_search":         3,
-	"memory_search":      4,
-	"memory_upsert":      5,
-	"memory_forget":      6,
-	"ask_user_question":  7,
-	"todo_write":         8,
-	"approval_decide":    9,
+	ToolNameSendMessage:         0,
+	"tool_search":               1,
+	"read_tool_overflow":        2,
+	"web_search":                3,
+	"memory_search":             4,
+	"memory_upsert":             5,
+	"memory_forget":             6,
+	"ask_user_question":         7,
+	"todo_write":                8,
+	"approval_decide":           9,
+	ToolNameSearchConversations: 10,
 }
 
 // builtInCompanions guarantees strong companion bindings even if a provider omits CompanionTools.
@@ -667,7 +683,7 @@ func inferToolSource(providerName, sourceKey string) ToolSource {
 
 func inferCapsuleMode(toolID string, risk ToolRiskLevel) string {
 	switch toolID {
-	case "tool_search", "memory_upsert", "memory_forget", "approval_decide":
+	case ToolNameSendMessage, "tool_search", "memory_upsert", "memory_forget", "approval_decide", ToolNameSearchConversations:
 		return CapsuleModeHidden
 	}
 	switch risk {
@@ -689,6 +705,17 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 		ProviderName: providerName,
 	}
 	switch def.Name {
+	case ToolNameSendMessage:
+		d.AlwaysLoaded = true
+		d.Category = ToolCategoryCore
+		d.RiskLevel = RiskL0Safe
+		d.RequiresApproval = false
+		d.SilentStatus = true
+		d.CapsuleMode = CapsuleModeHidden
+		d.Source = ToolSourceBuiltinServer
+		d.SourceKey = SourceKeyBuiltinSendMessage
+		d.DomainGroup = "核心工具"
+		d.DisplayLabel = "发送回复"
 	case "tool_search":
 		d.AlwaysLoaded = true
 		d.CapsuleMode = CapsuleModeHidden
@@ -729,6 +756,13 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 		d.CapsuleMode = CapsuleModeHidden // PM-1: strictly silent!
 		d.DomainGroup = "记忆"
 		d.DisplayLabel = def.Name
+	case ToolNameSearchConversations:
+		d.AlwaysLoaded = true
+		d.SourceKey = SourceKeyBuiltinConversationSearch
+		d.RiskLevel = RiskL1Read
+		d.CapsuleMode = CapsuleModeHidden
+		d.DomainGroup = "历史会话"
+		d.DisplayLabel = "检索历史会话"
 	case ToolNameAttachmentRead:
 		d.AlwaysLoaded = false
 		d.SourceKey = SourceKeyBuiltinAttachment

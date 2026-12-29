@@ -328,3 +328,109 @@ func TestV214_ContextPrecompact_V212ModelGuardrail_NoFallbackWrite_AndClosedRace
 		t.Fatalf("closed segment MUST reject pending write: %+v", closedSeg)
 	}
 }
+
+func TestV214_ContextPrecompact_MultiBubbleAndEmptyCarrierFiltering(t *testing.T) {
+	ctx := context.Background()
+	var carrierID, bubble1ID, bubble2ID string
+
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		// Deliberately try to emit a pointer to the empty is_carrier shell alongside real visible bubbles!
+		body := fmt.Sprintf(`## 核心目标与当前进展
+- 多气泡回复归档验证，误引空壳 [msg:%s | 2026-12-29 10:02] 与真实气泡 [msg:%s | 2026-12-29 10:02]。
+
+## 已敲定结论与约束
+- 第二条气泡内容 [msg:%s | 2026-12-29 10:02] 完整保留。
+
+## 待办与下一步
+- 继续验证。
+
+## 关键实体与原文指针
+- [msg:%s | 2026-12-29 10:02]`, carrierID, bubble1ID, bubble2ID, bubble1ID)
+		return llm.FakeStreamStep{
+			Chunks: []string{body},
+			Usage:  llm.TokenUsage{InputTokens: 900, OutputTokens: 160},
+		}
+	}
+
+	w, st, bot, _, _ := setupV29PreheatTest(t, fp)
+	smallMain, _ := st.CreateModel(ctx, store.Model{
+		ID:              "m-main-mb",
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4",
+		ContextWindow:   10000, // Effective=8000, 70%=5600
+		MaxOutputTokens: 512,
+		IsEnabled:       true,
+	})
+	bot.ModelID = &smallMain.ID
+	_, _ = st.UpdateBot(ctx, bot)
+
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	seg, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID:       "seg-multibubble",
+		UserID:   "user-1",
+		BotID:    bot.ID,
+		StartSeq: 1,
+		EndSeq:   24,
+		Status:   store.TopicSegmentOpen,
+	})
+
+	turnEndSeqs := make(map[int64]bool)
+	for i := 1; i <= 6; i++ {
+		uMsg, _ := st.CreateMessage(ctx, store.Message{
+			BotID: bot.ID, UserID: "user-1", TopicSegmentID: &seg.ID, Role: protocol.MessageRoleUser,
+			Content:   fmt.Sprintf("第%d轮多气泡提问：%s", i, strings.Repeat("验证多气泡轮次不拆分及空壳过滤。", 14)),
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: t0.Add(time.Duration(i*3-2) * time.Minute),
+		})
+		parentID := uMsg.ID
+		// V2.11 empty is_carrier row (BubbleIndex=0) + 2 visible bubbles (BubbleIndex=1, 2).
+		carrier, _ := st.CreateMessage(ctx, store.Message{
+			BotID: bot.ID, UserID: "user-1", TopicSegmentID: &seg.ID, Role: protocol.MessageRoleAssistant,
+			ParentUserMessageID: &parentID, IsCarrier: true, BubbleIndex: 0, Content: "",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: t0.Add(time.Duration(i*3-1) * time.Minute),
+		})
+		b1, _ := st.CreateMessage(ctx, store.Message{
+			BotID: bot.ID, UserID: "user-1", TopicSegmentID: &seg.ID, Role: protocol.MessageRoleAssistant,
+			ParentUserMessageID: &parentID, IsCarrier: false, BubbleIndex: 1,
+			Content:   fmt.Sprintf("第%d轮气泡1：%s", i, strings.Repeat("前置诊断与工具执行摘要。", 8)),
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: t0.Add(time.Duration(i*3-1)*time.Minute + 10*time.Second),
+		})
+		b2, _ := st.CreateMessage(ctx, store.Message{
+			BotID: bot.ID, UserID: "user-1", TopicSegmentID: &seg.ID, Role: protocol.MessageRoleAssistant,
+			ParentUserMessageID: &parentID, IsCarrier: false, BubbleIndex: 2,
+			Content:   fmt.Sprintf("第%d轮气泡2：%s", i, strings.Repeat("最终建议与收尾确认。", 8)),
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: t0.Add(time.Duration(i*3) * time.Minute),
+		})
+		turnEndSeqs[b2.Seq] = true
+		if i == 1 {
+			carrierID = carrier.ID
+			bubble1ID = b1.ID
+			bubble2ID = b2.ID
+		}
+	}
+	if err := st.UpdateTopicSegmentPromptTelemetry(ctx, "user-1", seg.ID, 5800, 5800, false, store.CompactionStateNormal); err != nil {
+		t.Fatalf("UpdateTopicSegmentPromptTelemetry: %v", err)
+	}
+
+	job := enqueueContextPrecompact(t, st, "user-1", bot.ID, seg.ID, t0.Add(30*time.Minute))
+	if err := w.handleContextPrecompact(ctx, job, t0.Add(30*time.Minute)); err != nil {
+		t.Fatalf("handleContextPrecompact multi-bubble: %v", err)
+	}
+	got, _ := st.GetTopicSegmentByID(ctx, "user-1", seg.ID)
+	if got.PendingCompactedThroughSeq <= 0 || !turnEndSeqs[got.PendingCompactedThroughSeq] {
+		t.Fatalf("pending_compacted_through_seq=%d must land strictly on a full multi-bubble turn boundary (%v)",
+			got.PendingCompactedThroughSeq, turnEndSeqs)
+	}
+	if strings.Contains(got.PendingCompactionSummary, carrierID) {
+		t.Fatalf("empty is_carrier pointer %q leaked into pending summary:\n%s", carrierID, got.PendingCompactionSummary)
+	}
+	for _, wantID := range []string{bubble1ID, bubble2ID} {
+		if !strings.Contains(got.PendingCompactionSummary, "[msg:"+wantID+" |") {
+			t.Fatalf("visible multi-bubble pointer %q missing from pending summary:\n%s", wantID, got.PendingCompactionSummary)
+		}
+	}
+}

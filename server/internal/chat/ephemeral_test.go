@@ -35,10 +35,13 @@ func TestSendMessageEphemeralContextInjectedAndNeverPersisted(t *testing.T) {
 
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if lastMsgIsSendMessageResult(req) {
+			return llm.FakeStreamStep{}
+		}
 		mu.Lock()
 		capturedReqs = append(capturedReqs, req)
 		mu.Unlock()
-		return llm.FakeStreamStep{Chunks: []string{"这是基于当前页面的简明解释。"}}
+		return sendMsgStep("tc-eph-1", "这是基于当前页面的简明解释。", llm.TokenUsage{InputTokens: 20, OutputTokens: 10})
 	}
 
 	svc, st, _, _, bot1, _, mod := setupChatTest(t, fp)
@@ -113,7 +116,11 @@ func TestSendMessageEphemeralContextInjectedAndNeverPersisted(t *testing.T) {
 			t.Fatalf("ephemeral context leaked into persisted message %s: %q", m.ID, m.Content)
 		}
 	}
-	atts, err := st.ListAttachmentsByMessageIDs(context.Background(), "user-1", []string{resp.UserMessage.ID, resp.AssistantMessage.ID})
+	msgIDs := []string{resp.UserMessage.ID}
+	for _, m := range msgs {
+		msgIDs = append(msgIDs, m.ID)
+	}
+	atts, err := st.ListAttachmentsByMessageIDs(context.Background(), "user-1", msgIDs)
 	if err != nil {
 		t.Fatalf("ListAttachmentsByMessageIDs: %v", err)
 	}
@@ -170,10 +177,13 @@ func TestSendScheduledMessageUnattendedStripsEphemeralContext(t *testing.T) {
 
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if lastMsgIsSendMessageResult(req) {
+			return llm.FakeStreamStep{}
+		}
 		mu.Lock()
 		capturedReqs = append(capturedReqs, req)
 		mu.Unlock()
-		return llm.FakeStreamStep{Chunks: []string{"已处理定时消息。"}}
+		return sendMsgStep("tc-eph-2", "已处理定时消息。", llm.TokenUsage{InputTokens: 20, OutputTokens: 10})
 	}
 
 	svc, st, _, _, bot1, _, mod := setupChatTest(t, fp)

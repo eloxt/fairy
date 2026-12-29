@@ -712,6 +712,7 @@ func TestHeadlessV25AMemoryGovernanceAdminAndDualTheme(t *testing.T) {
 
 	// 2. Toggle 夜间记忆自动整理 switch -> PATCH /v1/admin/settings
 	uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+	tt.Resize(1280, 3200)
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()
@@ -742,14 +743,25 @@ func TestHeadlessV25AMemoryGovernanceAdminAndDualTheme(t *testing.T) {
 	if err := tt.Click("恢复"); err != nil {
 		t.Fatalf("click 恢复 on cold memory: %v", err)
 	}
+	memRestoredHot := func() bool {
+		for _, m := range app.GlobalMemory.Memories.Peek() {
+			if m.ID == "mem-old-1" && m.Tier == protocol.MemoryTierHot {
+				return true
+			}
+		}
+		return false
+	}
 	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && (!restoreCalled.Load() || app.MemoryRestoreBusyIDs.Peek()["mem-old-1"] || app.GlobalMemory.Loading.Peek()) {
+	for time.Now().Before(deadline) && (!restoreCalled.Load() || app.MemoryRestoreBusyIDs.Peek()["mem-old-1"] || app.GlobalMemory.Loading.Peek() || !memRestoredHot()) {
 		tt.Frame()
 		time.Sleep(15 * time.Millisecond)
 	}
 	tt.Frame()
 	if !restoreCalled.Load() {
 		t.Fatalf("expected PATCH /v1/memories/mem-old-1 on 恢复 click")
+	}
+	if !memRestoredHot() {
+		t.Fatalf("expected mem-old-1 to reload as hot tier after restore")
 	}
 
 	// 4. Verify loading state indicator renders cleanly when Loading=true and Memories empty

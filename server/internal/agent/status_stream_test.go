@@ -1,10 +1,15 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/store"
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
 func runParserWithChunks(initialBody bool, chunks []string) (body string, deltas []string, statuses []string, hasVisible bool) {
@@ -183,65 +188,141 @@ func TestStatusTagParser_UnclosedTagsAndSafetyThreshold(t *testing.T) {
 	}
 }
 
-func TestSynthesizeToolStatus_SemanticFallbacksSanitizationAndSilence(t *testing.T) {
-	// PM-1 & internal silence.
-	for _, silent := range []string{"memory_upsert", "memory_forget", "approval_decide"} {
-		if got := SynthesizeToolStatus(silent, json.RawMessage(`{"content":"secret"}`), ToolDescriptor{}, ToolCallInspection{}); got != "" {
-			t.Fatalf("expected %s to remain completely silent, got %q", silent, got)
-		}
+func TestToolBatchNeverSynthesizesToolStatus(t *testing.T) {
+	toolProv := &catalogStubProvider{
+		name: "search_prov",
+		descs: []ToolDescriptor{{
+			ID:           "web_search",
+			AlwaysLoaded: true,
+			RunningLabel: "正在联网搜索…",
+			DomainGroup:  "联网搜索",
+			Definition: llm.ToolDefinition{
+				Name:        "web_search",
+				InputSchema: map[string]any{"type": "object"},
+			},
+		}},
+	}
+	reg := NewToolRegistry(toolProv)
+
+	// Case 1: Model invokes web_search WITHOUT emitting <fairy_status> -> server MUST emit zero SSEEventStatus.
+	var statusesNoTag []string
+	llmNoTag := newStepLLM(
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			return []llm.StreamChunk{
+				{ToolCall: &llm.ToolCall{
+					ID:        "tc_ws_1",
+					Name:      "web_search",
+					Arguments: json.RawMessage(`{"query":"上海天气"}`),
+				}},
+				{Done: true},
+			}
+		},
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			return []llm.StreamChunk{
+				{Delta: "上海今天晴。"},
+				{Done: true},
+			}
+		},
+	)
+	exec := NewTurnExecutor(llmNoTag, reg, nil)
+	res, err := exec.Execute(context.Background(), TurnRequest{
+		ExecCtx: ExecutionContext{
+			UserID: "u1",
+			BotID:  "b1",
+			Model:  store.Model{SupportsTools: true},
+		},
+		Messages: []llm.ChatMessage{{Role: llm.RoleUser, Content: "上海天气怎么样"}},
+		OnEvent: func(evt AgentEvent) {
+			if evt.Type == protocol.SSEEventStatus {
+				if p, ok := evt.Data.(protocol.SSEStatusPayload); ok && p.Text != "" {
+					statusesNoTag = append(statusesNoTag, p.Text)
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Content != "上海今天晴。" {
+		t.Fatalf("unexpected content: %q", res.Content)
+	}
+	if len(statusesNoTag) != 0 {
+		t.Fatalf("expected zero synthesized SSEEventStatus when model emits no <fairy_status>, got %#v", statusesNoTag)
 	}
 
-	// web_search short query, long query truncation, sensitive query redaction.
-	if got := SynthesizeToolStatus("web_search", json.RawMessage(`{"query":"上海天气"}`), ToolDescriptor{}, ToolCallInspection{}); got != "正在搜索「上海天气」" {
-		t.Fatalf("web_search short: got %q", got)
+	// Case 2: Model explicitly emits <fairy_status> -> forwarded verbatim after sanitization.
+	var statusesWithTag []string
+	llmWithTag := newStepLLM(
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			return []llm.StreamChunk{
+				{Delta: "<fairy_status>正在查上海今天的天气</fairy_status>"},
+				{ToolCall: &llm.ToolCall{
+					ID:        "tc_ws_2",
+					Name:      "web_search",
+					Arguments: json.RawMessage(`{"query":"上海天气"}`),
+				}},
+				{Done: true},
+			}
+		},
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			return []llm.StreamChunk{
+				{Delta: "上海今天晴，24°C。"},
+				{Done: true},
+			}
+		},
+	)
+	exec2 := NewTurnExecutor(llmWithTag, reg, nil)
+	if _, err := exec2.Execute(context.Background(), TurnRequest{
+		ExecCtx: ExecutionContext{
+			UserID: "u1",
+			BotID:  "b1",
+			Model:  store.Model{SupportsTools: true},
+		},
+		Messages: []llm.ChatMessage{{Role: llm.RoleUser, Content: "上海天气怎么样"}},
+		OnEvent: func(evt AgentEvent) {
+			if evt.Type == protocol.SSEEventStatus {
+				if p, ok := evt.Data.(protocol.SSEStatusPayload); ok && p.Text != "" {
+					statusesWithTag = append(statusesWithTag, p.Text)
+				}
+			}
+		},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	longGot := SynthesizeToolStatus("web_search", json.RawMessage(`{"query":"这是一段非常非常非常长的中文搜索查询语句"}`), ToolDescriptor{}, ToolCallInspection{})
-	if !strings.HasPrefix(longGot, "正在搜索「") || !strings.HasSuffix(longGot, "…」") {
-		t.Fatalf("web_search long truncation: got %q", longGot)
+	if len(statusesWithTag) != 1 || statusesWithTag[0] != "正在查上海今天的天气" {
+		t.Fatalf("expected exactly 1 model-emitted status, got %#v", statusesWithTag)
 	}
-	inner := strings.TrimSuffix(strings.TrimPrefix(longGot, "正在搜索「"), "」")
-	if utf8.RuneCountInString(inner) > MaxStatusParamRunes {
-		t.Fatalf("expected truncated param <= %d runes, got %d (%q)", MaxStatusParamRunes, utf8.RuneCountInString(inner), inner)
+}
+
+func TestStatusTagParserSanitizesAndDropsMalformed(t *testing.T) {
+	if !IsSilentStatusTool(ToolNameSendMessage) {
+		t.Fatalf("expected send_message to be silent status tool")
 	}
-	for _, sensitiveQ := range []string{
-		`{"query":"Bearer sk-abcdef1234567890"}`,
-		`{"query":"https://secret.example.com/path?token=abc"}`,
-		`{"query":"api_key=123456"}`,
-		`{"query":"abcdefghijklmnopqrstuvwxyz1234"}`,
+
+	// Sensitive tokens, URLs, and raw snake_case tool IDs must be dropped by SanitizeStatusText.
+	for _, bad := range []string{
+		"https://secret.example.com/path?token=abc",
+		"Bearer sk-abcdef1234567890",
+		"api_key=123456",
+		"web_search",
+		"gmail_list_messages",
+		`{"raw":"json"}`,
 	} {
-		if got := SynthesizeToolStatus("web_search", json.RawMessage(sensitiveQ), ToolDescriptor{}, ToolCallInspection{}); got != "正在搜索网页" {
-			t.Fatalf("expected sensitive query %s degraded to 正在搜索网页, got %q", sensitiveQ, got)
+		if got := SanitizeStatusText(bad); got != "" {
+			t.Fatalf("expected SanitizeStatusText(%q) to drop sensitive/raw text, got %q", bad, got)
 		}
 	}
 
-	// Built-ins.
-	if got := SynthesizeToolStatus("web_fetch", json.RawMessage(`{"url":"https://example.com/secret?key=1"}`), ToolDescriptor{}, ToolCallInspection{}); got != "正在查阅网页资料" {
-		t.Fatalf("web_fetch: got %q", got)
-	}
-	if got := SynthesizeToolStatus("memory_search", json.RawMessage(`{"query":"coffee"}`), ToolDescriptor{}, ToolCallInspection{}); got != "正在回忆相关记录" {
-		t.Fatalf("memory_search: got %q", got)
-	}
-	if got := SynthesizeToolStatus("tool_search", json.RawMessage(`{"query":"calendar"}`), ToolDescriptor{}, ToolCallInspection{}); got != "正在准备所需工具" {
-		t.Fatalf("tool_search: got %q", got)
-	}
-	if got := SynthesizeToolStatus("file_read", json.RawMessage(`{"path":"/Users/alice/private/docs/方案.md"}`), ToolDescriptor{}, ToolCallInspection{}); got != "正在查看「方案.md」" {
-		t.Fatalf("file_read basename only: got %q", got)
-	}
-	if got := SynthesizeToolStatus("screen_capture", json.RawMessage(`{}`), ToolDescriptor{}, ToolCallInspection{}); got != "正在查看当前屏幕" {
-		t.Fatalf("screen_capture: got %q", got)
+	// Overlong valid Chinese status is bounded to <= MaxStatusDisplayRunes (24).
+	longStatus := "正在仔细核对并整理你上周发送的多份项目季度财务数据报表"
+	got := SanitizeStatusText(longStatus)
+	if got == "" || utf8.RuneCountInString(got) > MaxStatusDisplayRunes {
+		t.Fatalf("expected bounded status <= %d runes, got %q (%d)", MaxStatusDisplayRunes, got, utf8.RuneCountInString(got))
 	}
 
-	// External connector uses human label, never raw English tool_id.
-	if got := SynthesizeToolStatus("google_calendar_list_events", json.RawMessage(`{}`), ToolDescriptor{}, ToolCallInspection{
-		DisplayStatus: "正在查看 Google 日历…",
-		ServiceLabel:  "Google 日历",
-	}); got != "正在查看 Google 日历" {
-		t.Fatalf("connector status: got %q", got)
-	}
-	if got := SynthesizeToolStatus("mcp_custom_raw_tool_id", json.RawMessage(`{}`), ToolDescriptor{
-		ID:          "mcp_custom_raw_tool_id",
-		DomainGroup: "扩展工具",
-	}, ToolCallInspection{}); got != "正在处理请求" {
-		t.Fatalf("unknown raw tool should degrade to generic Chinese phrase, got %q", got)
+	// Malformed unclosed status tag is dropped silently without leaking tag text.
+	body, _, statuses, _ := runParserWithChunks(false, splitEveryByte("<fairy_status>未闭合状态"))
+	if body != "" || len(statuses) != 0 {
+		t.Fatalf("expected malformed unclosed tag dropped silently, got body=%q statuses=%#v", body, statuses)
 	}
 }

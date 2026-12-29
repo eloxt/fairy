@@ -194,16 +194,16 @@ func TestV27_R1_P2_3_ApprovalAndQuestionResumePreserveCeilingFreezeAndCompaction
 
 	t.Run("approval_resume_uses_configured_ceiling_and_restores_state", func(t *testing.T) {
 		fp := llm.NewFakeProvider()
-		fp.Handler = func(_ context.Context, _ llm.StreamRequest, callNum int) llm.FakeStreamStep {
+		fp.Handler = func(_ context.Context, req llm.StreamRequest, callNum int) llm.FakeStreamStep {
 			if callNum == 0 {
 				return llm.FakeStreamStep{
 					ToolCalls: []llm.ToolCall{{ID: "tc-a1", Name: "p23_write", Arguments: json.RawMessage(`{}`)}},
 				}
 			}
-			return llm.FakeStreamStep{
-				Chunks: []string{"resumed-ok"},
-				Usage:  llm.TokenUsage{InputTokens: 1000, OutputTokens: 50},
+			if lastMsgIsSendMessageResult(req) {
+				return llm.FakeStreamStep{}
 			}
+			return sendMsgStep("tc-resumed-ok", "resumed-ok", llm.TokenUsage{InputTokens: 1000, OutputTokens: 50})
 		}
 		svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
 		// Configure a custom compaction ceiling in system_settings.
@@ -256,13 +256,17 @@ func TestV27_R1_P2_3_ApprovalAndQuestionResumePreserveCeilingFreezeAndCompaction
 		}
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			msg, mErr := st.GetMessageByID(ctx, "user-1", bot1.ID, res.AssistantMessage.ID)
-			if mErr == nil && msg.Status == protocol.MessageStatusCompleted && msg.Content == "resumed-ok" {
-				return
+			msgs, mErr := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, res.UserMessage.ID)
+			if mErr == nil {
+				for _, msg := range msgs {
+					if msg.Status == protocol.MessageStatusCompleted && msg.Content == "resumed-ok" {
+						return
+					}
+				}
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		msg, _ := st.GetMessageByID(ctx, "user-1", bot1.ID, res.AssistantMessage.ID)
-		t.Fatalf("expected resumed assistant message completed with resumed-ok, got status=%s content=%q", msg.Status, msg.Content)
+		msgs, _ := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, res.UserMessage.ID)
+		t.Fatalf("expected resumed assistant bubble completed with resumed-ok, got %+v", msgs)
 	})
 }

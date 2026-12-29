@@ -51,7 +51,7 @@ func TestV25A_EndToEnd_SilentMonitor_TimeClues_ScheduledSend_429_And_MemorySleep
 	}
 	usageSvc := usage.NewService(st)
 	router := llm.NewRouter(st, usageSvc, nil)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fakeProv)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrapLegacySendMessageProvider(fakeProv))
 	router.SetEmbedder(llm.NewFakeEmbedder(8))
 
 	baseTime := time.Date(2026, 12, 26, 7, 0, 0, 0, time.UTC) // 15:00 Asia/Shanghai
@@ -445,7 +445,7 @@ func TestV25A_ScheduledSendUnattendedAndSilentUnreadE2E(t *testing.T) {
 	}
 	usageSvc := usage.NewService(st)
 	router := llm.NewRouter(st, usageSvc, nil)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fakeProv)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrapLegacySendMessageProvider(fakeProv))
 	router.SetEmbedder(llm.NewFakeEmbedder(8))
 
 	baseTime := time.Date(2026, 12, 26, 7, 0, 0, 0, time.UTC) // 15:00 Asia/Shanghai

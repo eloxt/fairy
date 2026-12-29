@@ -55,6 +55,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("PUT /v1/admin/attachment-storage", adminOnly(h.handleUpdateAttachmentStorage))
 	mux.Handle("POST /v1/admin/attachment-storage/test", adminOnly(h.handleTestAttachmentStorage))
 
+	mux.Handle("GET /v1/admin/system-prompt", adminOnly(h.HandleGetSystemPrompt))
+	mux.Handle("PUT /v1/admin/system-prompt", adminOnly(h.HandleUpdateSystemPrompt))
+	mux.Handle("POST /v1/admin/system-prompt/reset", adminOnly(h.HandleResetSystemPrompt))
+	mux.Handle("POST /v1/admin/system-prompt/preview", adminOnly(h.HandlePreviewSystemPrompt))
+
 	mux.Handle("GET /v1/admin/usage", adminOnly(h.handleGetUsage))
 }
 
@@ -315,6 +320,59 @@ func (h *Handler) handleTestAttachmentStorage(w http.ResponseWriter, r *http.Req
 		return
 	}
 	resp, err := h.svc.TestAttachmentStorageConfig(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) HandleGetSystemPrompt(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.GetSystemPrompt(r.Context())
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) HandleUpdateSystemPrompt(w http.ResponseWriter, r *http.Request) {
+	var req protocol.UpdateAdminSystemPromptRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	p, _ := auth.PrincipalFromContext(r.Context())
+	resp, err := h.svc.UpdateSystemPrompt(r.Context(), p.UserID, "", req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) HandleResetSystemPrompt(w http.ResponseWriter, r *http.Request) {
+	var req protocol.ResetAdminSystemPromptRequest
+	if err := httpx.DecodeOptionalJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	p, _ := auth.PrincipalFromContext(r.Context())
+	resp, err := h.svc.ResetSystemPrompt(r.Context(), p.UserID, "", req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) HandlePreviewSystemPrompt(w http.ResponseWriter, r *http.Request) {
+	var req protocol.PreviewAdminSystemPromptRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.PreviewSystemPrompt(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

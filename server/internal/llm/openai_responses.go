@@ -202,6 +202,7 @@ func isResponsesUnsupportedMessage(detail string) bool {
 }
 
 func buildOpenAIResponsesInput(reqMsgs []ChatMessage) []map[string]any {
+	reqMsgs = SanitizeChatMessages(reqMsgs, SanitizeProfileOpenAIResponses)
 	items := make([]map[string]any, 0, len(reqMsgs))
 	for _, m := range reqMsgs {
 		switch m.Role {
@@ -274,13 +275,13 @@ func buildOpenAIResponsesInput(reqMsgs []ChatMessage) []map[string]any {
 				}
 				items = append(items, rItem)
 			}
-			if m.Content != "" || len(m.ToolCalls) == 0 {
+			if text := m.CombinedText(); strings.TrimSpace(text) != "" {
 				items = append(items, map[string]any{
 					"type": "message",
 					"role": "assistant",
 					"content": []map[string]any{{
 						"type": "output_text",
-						"text": m.Content,
+						"text": text,
 					}},
 				})
 			}

@@ -98,7 +98,7 @@ func (r *runState) publish(evtType protocol.SSEEventType, data any) bufferedEven
 			r.latestStatus = &cp
 		}
 	} else {
-		if evtType == protocol.SSEEventDelta || isTerminalSSEEvent(evtType) {
+		if evtType == protocol.SSEEventDelta || evtType == protocol.SSEEventMessageBubble || isTerminalSSEEvent(evtType) {
 			r.latestStatus = nil
 		}
 		r.events = append(r.events, be)
@@ -234,9 +234,11 @@ func NewService(
 ) *Service {
 	overflowMgr := agent.NewOverflowManager(st)
 	registry := agent.NewToolRegistry(
+		agent.NewSendMessageProvider(),
 		agent.NewToolSearchProvider(st, router, cache, usageSvc),
 		agent.NewOverflowToolProvider(overflowMgr),
 		memory.NewInternalToolProvider(memSvc),
+		agent.NewConversationSearchProvider(st, router),
 	)
 	svc := &Service{
 		store:           st,
@@ -260,6 +262,11 @@ func NewService(
 	}
 	registry.Register(newVerbalApprovalToolProvider(svc))
 	return svc
+}
+
+// ToolRegistry exposes the service's registered tool registry for read-only catalog inspection.
+func (s *Service) ToolRegistry() *agent.ToolRegistry {
+	return s.registry
 }
 
 // SetClientToolsHub attaches the WebSocket client tools hub for live presence & cancellation.
@@ -371,10 +378,10 @@ func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID stri
 			resp := protocol.SendMessageResponse{
 				UserMessage: s.enrichMessageDTO(ctx, existingUser),
 			}
-			// Find paired assistant message if present.
-			if around, err := s.store.ListMessagesBySeqRange(ctx, userID, botID, existingUser.Seq, existingUser.Seq+5); err == nil {
-				for _, m := range around {
-					if m.ParentUserMessageID != nil && *m.ParentUserMessageID == existingUser.ID && m.Status != protocol.MessageStatusSuperseded {
+			// Find paired visible assistant bubble if already delivered.
+			if turnMsgs, err := s.store.ListTurnAssistantMessages(ctx, userID, botID, existingUser.ID); err == nil {
+				for _, m := range turnMsgs {
+					if m.Status != protocol.MessageStatusSuperseded && !m.IsCarrier {
 						resp.AssistantMessage = s.enrichMessageDTO(ctx, m)
 						break
 					}
@@ -471,9 +478,7 @@ func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID stri
 
 	var (
 		userMsg                 store.Message
-		assistantPlaceholder    store.Message
 		userDTO                 protocol.MessageDTO
-		asstDTO                 protocol.MessageDTO
 		seq                     int64
 		convergedQuestions      []store.ToolQuestion
 		convergedQuestionEvents []convergedQuestionEvent
@@ -561,22 +566,6 @@ func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID stri
 			}
 		}
 
-		parentID := userMsg.ID
-		assistantPlaceholder, txErr = tx.CreateMessage(ctx, store.Message{
-			ID:                  uuid.NewString(),
-			BotID:               bot.ID,
-			UserID:              userID,
-			Role:                protocol.MessageRoleAssistant,
-			Content:             "",
-			Status:              protocol.MessageStatusStreaming,
-			ParentUserMessageID: &parentID,
-			CreatedAt:           now,
-			UpdatedAt:           now,
-		})
-		if txErr != nil {
-			return txErr
-		}
-
 		if txErr = tx.UpdateBotActiveRun(ctx, userID, bot.ID, &runID); txErr != nil {
 			return txErr
 		}
@@ -590,7 +579,6 @@ func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID stri
 		}
 
 		userDTO = s.enrichMessageDTOWithStore(ctx, tx, userMsg)
-		asstDTO = s.enrichMessageDTOWithStore(ctx, tx, assistantPlaceholder)
 		rawUser, _ := json.Marshal(userDTO)
 		seq, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
 			UserID:     userID,
@@ -643,26 +631,56 @@ func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID stri
 		Data: protocol.RunStartedEventData{
 			BotID:              bot.ID,
 			RunID:              runID,
-			AssistantMessageID: assistantPlaceholder.ID,
+			UserMessageID:      userMsg.ID,
+			AssistantMessageID: "",
 		},
 	})
 
 	if unattended {
 		ephemeralCtx = nil
 	}
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, false, ClientTimezoneFromContext(ctx), clientInstanceID, convergedQuestions, ephemeralCtx, unattended)
+	s.launchRun(bot, model, userMsg, runID, false, effectiveTZ, ClientTimezoneFromContext(ctx), clientInstanceID, convergedQuestions, ephemeralCtx, unattended)
 
 	return protocol.SendMessageResponse{
-		UserMessage:      userDTO,
-		AssistantMessage: asstDTO,
-		RunID:            runID,
+		UserMessage: userDTO,
+		RunID:       runID,
 	}, nil
 }
 
-// RetryMessage retries generating an assistant reply for the bot's latest user message
-// when that user message has no completed assistant reply (e.g., 0-char cancel or failed/stopped run),
-// without inserting a duplicate user message.
-func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID string) (protocol.SendMessageResponse, error) {
+func (s *Service) isRunInterruptedOrFailed(ctx context.Context, runID string) bool {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return false
+	}
+	s.runsMu.RLock()
+	rs, ok := s.runs[runID]
+	s.runsMu.RUnlock()
+	if ok {
+		rs.mu.Lock()
+		st := rs.finalStatus
+		rs.mu.Unlock()
+		return st == protocol.MessageStatusStopped || st == protocol.MessageStatusFailed
+	}
+	if s.cache != nil {
+		if meta, found, err := s.cache.GetRunMeta(ctx, runID); err == nil && found && meta != nil {
+			return meta.FinalStatus == protocol.MessageStatusStopped || meta.FinalStatus == protocol.MessageStatusFailed
+		}
+	}
+	return false
+}
+
+func (s *Service) isMessageTurnInterruptedOrFailed(ctx context.Context, msg store.Message) bool {
+	switch strings.TrimSpace(msg.TurnOutcome) {
+	case string(protocol.MessageStatusStopped), string(protocol.MessageStatusFailed):
+		return true
+	}
+	return s.isRunInterruptedOrFailed(ctx, derefString(msg.RunID))
+}
+
+// RetryMessage retries generating an assistant reply for the bot's latest user turn
+// (accepting either the user message ID or any assistant bubble/carrier ID belonging to that turn),
+// atomically superseding all prior assistant bubbles/carriers of that turn without inserting a duplicate user message.
+func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID string) (protocol.SendMessageResponse, error) {
 	bot, err := s.store.GetBotByID(ctx, userID, botID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -671,43 +689,35 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		return protocol.SendMessageResponse{}, err
 	}
 
-	userMsg, err := s.store.GetMessageByID(ctx, userID, botID, userMsgID)
+	targetMsg, err := s.store.GetMessageByID(ctx, userID, botID, targetMsgID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "message not found")
 		}
 		return protocol.SendMessageResponse{}, err
 	}
-	if userMsg.Role != protocol.MessageRoleUser {
+
+	var userMsg store.Message
+	switch targetMsg.Role {
+	case protocol.MessageRoleUser:
+		userMsg = targetMsg
+	case protocol.MessageRoleAssistant:
+		if targetMsg.ParentUserMessageID == nil || strings.TrimSpace(*targetMsg.ParentUserMessageID) == "" {
+			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "assistant message has no parent user message to retry")
+		}
+		parentMsg, pErr := s.store.GetMessageByID(ctx, userID, botID, strings.TrimSpace(*targetMsg.ParentUserMessageID))
+		if pErr != nil {
+			if errors.Is(pErr, store.ErrNotFound) {
+				return protocol.SendMessageResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "parent user message not found")
+			}
+			return protocol.SendMessageResponse{}, pErr
+		}
+		if parentMsg.Role != protocol.MessageRoleUser {
+			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only user messages can be retried")
+		}
+		userMsg = parentMsg
+	default:
 		return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only user messages can be retried")
-	}
-
-	afterSeq := userMsg.Seq
-	subsequent, _, _, err := s.store.ListMessages(ctx, store.MessageListFilter{
-		UserID:          userID,
-		BotID:           botID,
-		AfterSeq:        &afterSeq,
-		Limit:           50,
-		ExcludeStatuses: []protocol.MessageStatus{protocol.MessageStatusSuperseded},
-	})
-	if err != nil {
-		return protocol.SendMessageResponse{}, err
-	}
-
-	var priorAssistant []store.Message
-	for _, m := range subsequent {
-		if m.Role == protocol.MessageRoleUser {
-			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only the latest user message can be retried")
-		}
-		if m.Role == protocol.MessageRoleAssistant {
-			if m.Status == protocol.MessageStatusCompleted {
-				return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "user message already has a completed assistant reply")
-			}
-			if m.Status == protocol.MessageStatusStreaming {
-				return protocol.SendMessageResponse{}, httpx.NewError(http.StatusConflict, protocol.ErrBotBusy, "this bot already has an active run in progress")
-			}
-			priorAssistant = append(priorAssistant, m)
-		}
 	}
 
 	model, err := s.resolveBotModel(ctx, bot)
@@ -724,8 +734,54 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		return protocol.SendMessageResponse{}, err
 	}
 
+	// P1-4: Acquire bot single-flight lock BEFORE checking subsequent messages & retry eligibility
+	// to eliminate TOCTOU races with concurrent SendMessage calls.
 	runID := uuid.NewString()
 	if err := s.acquireSingleFlight(ctx, bot, runID); err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+	releaseLockOnErr := true
+	defer func() {
+		if releaseLockOnErr {
+			s.releaseSingleFlight(context.Background(), userID, botID, runID)
+		}
+	}()
+
+	validateSubsequent := func(subsequent []store.Message) ([]store.Message, error) {
+		var prior []store.Message
+		for _, m := range subsequent {
+			if m.Role == protocol.MessageRoleUser {
+				return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only the latest user message can be retried")
+			}
+			if m.Role == protocol.MessageRoleAssistant {
+				if m.Status == protocol.MessageStatusStreaming {
+					return nil, httpx.NewError(http.StatusConflict, protocol.ErrBotBusy, "this bot already has an active run in progress")
+				}
+				prior = append(prior, m)
+			}
+		}
+		if targetMsg.Role == protocol.MessageRoleUser &&
+			len(prior) == 1 &&
+			prior[0].Status == protocol.MessageStatusCompleted &&
+			!prior[0].IsCarrier &&
+			!s.isMessageTurnInterruptedOrFailed(ctx, prior[0]) {
+			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "user message already has a completed assistant reply")
+		}
+		return prior, nil
+	}
+
+	afterSeq := userMsg.Seq
+	subsequent, _, _, err := s.store.ListMessages(ctx, store.MessageListFilter{
+		UserID:          userID,
+		BotID:           botID,
+		AfterSeq:        &afterSeq,
+		Limit:           50,
+		ExcludeStatuses: []protocol.MessageStatus{protocol.MessageStatusSuperseded},
+	})
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+	if _, err := validateSubsequent(subsequent); err != nil {
 		return protocol.SendMessageResponse{}, err
 	}
 
@@ -748,10 +804,26 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 	var supersededEvents []supersededEvent
 	var canceledApprovalEvents []canceledApprovalEvent
 	var canceledQuestionEvents []canceledQuestionEvent
+	var supersededIDs []string
 
 	now := s.now()
-	var assistantPlaceholder store.Message
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		// Re-verify inside the transaction that no newer user or streaming assistant message appeared.
+		txSubsequent, _, _, txErr := tx.ListMessages(ctx, store.MessageListFilter{
+			UserID:          userID,
+			BotID:           botID,
+			AfterSeq:        &afterSeq,
+			Limit:           50,
+			ExcludeStatuses: []protocol.MessageStatus{protocol.MessageStatusSuperseded},
+		})
+		if txErr != nil {
+			return txErr
+		}
+		priorAssistant, txErr := validateSubsequent(txSubsequent)
+		if txErr != nil {
+			return txErr
+		}
+
 		for _, prev := range priorAssistant {
 			canceledApps, txErr := tx.CancelPendingToolApprovalsByMessage(ctx, userID, bot.ID, prev.ID, now)
 			if txErr != nil {
@@ -803,26 +875,58 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 					}
 				}
 			}
+		}
 
+		beforeSupSeq, _ := tx.GetLatestSyncSeq(ctx, userID)
+		supersededIDs, txErr = tx.SupersedeTurnAssistantMessages(ctx, userID, bot.ID, userMsg.ID)
+		if txErr != nil {
+			return txErr
+		}
+		seqByMsgID := make(map[string]int64, len(supersededIDs))
+		if len(supersededIDs) > 0 {
+			if evts, _, lErr := tx.ListSyncEvents(ctx, userID, beforeSupSeq, len(supersededIDs)+10); lErr == nil {
+				for _, evt := range evts {
+					if evt.EntityType == protocol.SyncEntityMessage && evt.Op == protocol.SyncOpUpsert {
+						seqByMsgID[evt.EntityID] = evt.ChangeSeq
+					}
+				}
+			}
+		}
+		supSet := make(map[string]struct{}, len(supersededIDs))
+		for _, id := range supersededIDs {
+			supSet[id] = struct{}{}
+			if supMsg, gErr := tx.GetMessageByID(ctx, userID, bot.ID, id); gErr == nil {
+				supersededEvents = append(supersededEvents, supersededEvent{
+					seq: seqByMsgID[id],
+					dto: s.enrichMessageDTOWithStore(ctx, tx, supMsg),
+				})
+			}
+		}
+		// Defensive fallback for any subsequent assistant message whose parent_user_message_id was unset.
+		for _, prev := range priorAssistant {
+			if _, already := supSet[prev.ID]; already {
+				continue
+			}
 			prev.Status = protocol.MessageStatusSuperseded
 			prev.UpdatedAt = now
-			updatedPrev, txErr := tx.UpdateMessage(ctx, prev)
-			if txErr != nil {
-				return txErr
+			updatedPrev, uErr := tx.UpdateMessage(ctx, prev)
+			if uErr != nil {
+				return uErr
 			}
 			supDTO := s.enrichMessageDTOWithStore(ctx, tx, updatedPrev)
 			rawSup, _ := json.Marshal(supDTO)
-			seq, txErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+			supSeq, sErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
 				UserID:     userID,
 				EntityType: protocol.SyncEntityMessage,
 				EntityID:   updatedPrev.ID,
 				Op:         protocol.SyncOpUpsert,
 				Payload:    rawSup,
 			})
-			if txErr != nil {
-				return txErr
+			if sErr != nil {
+				return sErr
 			}
-			supersededEvents = append(supersededEvents, supersededEvent{seq: seq, dto: supDTO})
+			supersededIDs = append(supersededIDs, updatedPrev.ID)
+			supersededEvents = append(supersededEvents, supersededEvent{seq: supSeq, dto: supDTO})
 		}
 
 		// V2.14 AC-5: Invalidate any pending pre-compaction snapshot overlapping the retried turn
@@ -839,27 +943,9 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 			}
 		}
 
-		parentID := userMsg.ID
-		var txErr error
-		assistantPlaceholder, txErr = tx.CreateMessage(ctx, store.Message{
-			ID:                  uuid.NewString(),
-			BotID:               bot.ID,
-			UserID:              userID,
-			Role:                protocol.MessageRoleAssistant,
-			Content:             "",
-			Status:              protocol.MessageStatusStreaming,
-			ParentUserMessageID: &parentID,
-			TopicSegmentID:      userMsg.TopicSegmentID,
-			CreatedAt:           now,
-			UpdatedAt:           now,
-		})
-		if txErr != nil {
-			return txErr
-		}
 		return tx.UpdateBotActiveRun(ctx, userID, bot.ID, &runID)
 	})
 	if err != nil {
-		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
 		return protocol.SendMessageResponse{}, err
 	}
 
@@ -905,16 +991,22 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 		Data: protocol.RunStartedEventData{
 			BotID:              bot.ID,
 			RunID:              runID,
-			AssistantMessageID: assistantPlaceholder.ID,
+			UserMessageID:      userMsg.ID,
+			AssistantMessageID: "",
 		},
 	})
 
-	s.launchRun(bot, model, userMsg, assistantPlaceholder, runID, true, ClientTimezoneFromContext(ctx), ClientInstanceIDFromContext(ctx), nil, nil, false)
+	effectiveTZ := strings.TrimSpace(userMsg.SentTimezone)
+	if effectiveTZ == "" {
+		effectiveTZ = ClientTimezoneFromContext(ctx)
+	}
+	releaseLockOnErr = false
+	s.launchRun(bot, model, userMsg, runID, true, effectiveTZ, ClientTimezoneFromContext(ctx), ClientInstanceIDFromContext(ctx), nil, nil, false)
 
 	return protocol.SendMessageResponse{
-		UserMessage:      s.enrichMessageDTO(ctx, userMsg),
-		AssistantMessage: s.enrichMessageDTO(ctx, assistantPlaceholder),
-		RunID:            runID,
+		UserMessage:          s.enrichMessageDTO(ctx, userMsg),
+		RunID:                runID,
+		SupersededMessageIDs: supersededIDs,
 	}, nil
 }
 
@@ -1183,9 +1275,9 @@ func (s *Service) releaseSingleFlight(ctx context.Context, userID, botID, runID 
 	}
 }
 
-func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, runID string, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
+func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, runID string, isRetry bool, effectiveTZ string, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
 	runCtx, cancel := context.WithCancel(context.Background())
-	rs := newRunState(runID, bot.UserID, bot.ID, assistantMsg.ID, cancel)
+	rs := newRunState(runID, bot.UserID, bot.ID, "", cancel)
 
 	s.runsMu.Lock()
 	s.pruneExpiredRunsLocked()
@@ -1198,12 +1290,12 @@ func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Mess
 			UserID:             bot.UserID,
 			BotID:              bot.ID,
 			UserMessageID:      userMsg.ID,
-			AssistantMessageID: assistantMsg.ID,
+			AssistantMessageID: "",
 			Finished:           false,
 		}, completedRunRetainTTL)
 	}
 
-	go s.executeRun(runCtx, rs, bot, model, userMsg, assistantMsg, isRetry, clientTZ, clientInstanceID, convergedQuestions, ephemeralCtx, unattended)
+	go s.executeRun(runCtx, rs, bot, model, userMsg, isRetry, effectiveTZ, clientTZ, clientInstanceID, convergedQuestions, ephemeralCtx, unattended)
 }
 
 func (s *Service) pruneExpiredRunsLocked() {
@@ -1218,8 +1310,18 @@ func (s *Service) pruneExpiredRunsLocked() {
 	}
 }
 
-func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, assistantMsg store.Message, isRetry bool, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
+func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, isRetry bool, effectiveTZ string, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
 	bgCtx := context.Background()
+	tracker := newTurnBubbleTracker(s, turnBubbleTrackerConfig{
+		UserID:              bot.UserID,
+		BotID:               bot.ID,
+		RunID:               rs.runID,
+		ParentUserMessageID: userMsg.ID,
+		TopicSegmentID:      userMsg.TopicSegmentID,
+		SentTimezone:        effectiveTZ,
+		IsScheduled:         false,
+		SendMessageMode:     model.SupportsTools,
+	})
 	var releaseOnce sync.Once
 	releaseLock := func(finalStatus protocol.MessageStatus, emptyCanceled bool) {
 		releaseOnce.Do(func() {
@@ -1229,7 +1331,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 					UserID:             bot.UserID,
 					BotID:              bot.ID,
 					UserMessageID:      userMsg.ID,
-					AssistantMessageID: assistantMsg.ID,
+					AssistantMessageID: tracker.currentAnchorID(),
 					Finished:           true,
 					FinalStatus:        finalStatus,
 					EmptyCanceled:      emptyCanceled,
@@ -1322,7 +1424,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		OnStatus: func(text string) {
 			publishEvent(protocol.SSEEventStatus, protocol.SSEStatusPayload{
 				BotID:     bot.ID,
-				MessageID: assistantMsg.ID,
+				MessageID: "",
 				Text:      text,
 			})
 		},
@@ -1332,14 +1434,14 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	})
 	if err != nil {
 		if runCtx.Err() != nil {
-			s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, releaseLock, publishEvent)
+			s.finalizeEmptyCanceled(bgCtx, rs, bot, tracker, releaseLock, publishEvent)
 			return
 		}
-		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, "", nil, nil, nil, err, nil, releaseLock, publishEvent)
+		s.finalizeFailed(bgCtx, rs, bot, tracker, agent.TurnResult{}, nil, nil, err, nil, releaseLock, publishEvent)
 		return
 	}
 
-	// Persist segment association onto user & assistant messages.
+	// Persist segment association onto user message and bubble tracker.
 	// When TopicSwitched is true, SwitchTopicSegmentAtomic already persisted userMsg.TopicSegmentID.
 	if asmOut.SegmentID != "" {
 		segID := asmOut.SegmentID
@@ -1349,7 +1451,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		} else {
 			userMsg.TopicSegmentID = &segID
 		}
-		assistantMsg.TopicSegmentID = &segID
+		tracker.setTopicSegmentID(segID)
 	}
 
 	// Step 2: Explicit memory command fallback for models with supports_tools=false.
@@ -1377,7 +1479,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			Text: trackBNoToolsUserMessage,
 			Seq:  1,
 		})
-		s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, agent.TurnResult{
+		s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, tracker, agent.TurnResult{
 			Status:  protocol.MessageStatusCompleted,
 			Content: trackBNoToolsUserMessage,
 		}, nil, asmOut.RecallMeta, preMemoryEvents, asmOut.TopicSwitched, approvalSource, resolvedInstanceID, nil, releaseLock, publishEvent)
@@ -1404,7 +1506,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		}
 	}
 
-	// Step 3: Run stateless Agent TurnExecutor (V2.4-A DefaultMaxSteps=12).
+	// Step 3: Run stateless Agent TurnExecutor (V2.4-A DefaultMaxSteps=18, V2.11 SendMessageMode).
 	usageHook := s.makeUsageHook()
 
 	meta := make(map[string]any)
@@ -1416,13 +1518,15 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	} else if asmOut.HasPendingApprovals {
 		meta["has_pending_approvals"] = true
 	}
+	resolvedTZ := resolveResumeTimezone(bgCtx, s.store, bot.UserID, asmOut.ActiveTimezone, clientTZ, userMsg.SentTimezone)
 	turnExecCtx := agent.ExecutionContext{
 		UserID:             bot.UserID,
 		BotID:              bot.ID,
 		RunID:              rs.runID,
 		SegmentID:          asmOut.SegmentID,
 		UserMessageID:      userMsg.ID,
-		AssistantMessageID: assistantMsg.ID,
+		AssistantMessageID: "",
+		Timezone:           resolvedTZ,
 		Model:              model,
 		Unattended:         unattended,
 		ApprovalTTL:        approvalTTL,
@@ -1441,6 +1545,10 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		SupportsVision: model.SupportsVision,
 	})
 	var deferredErrPayload any
+	var onSendMessage func(context.Context, agent.SendMessageBubbleInput) (agent.SendMessageBubbleOutput, error)
+	if model.SupportsTools {
+		onSendMessage = tracker.makeOnSendMessage(bgCtx, publishEvent)
+	}
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(execRunCtx, agent.TurnRequest{
 		ExecCtx:                    turnExecCtx,
@@ -1463,6 +1571,8 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		FoldToolOutputsV27:         s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
 		OnActivateAttachmentTools:  s.makeActivateAttachmentToolsHook(turnExecCtx),
 		OnMarkNativePDFUnsupported: s.makeMarkNativePDFUnsupportedHook(),
+		SendMessageMode:            model.SupportsTools,
+		OnSendMessage:              onSendMessage,
 		OnToolOutputsCleared: func(_ context.Context, clearedThrough int64) {
 			if asmOut.SegmentID != "" && clearedThrough > 0 {
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1494,12 +1604,17 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			}
 		},
 		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
-			_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, blocks)
+			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
+				_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, anchor.ID, blocks)
+			}
 		},
 		OnTodoItemsChanged: func(_ context.Context, items []protocol.TodoItemDTO) {
-			_, _ = s.store.SetMessageTodoItems(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, items)
+			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
+				_, _ = s.store.SetMessageTodoItems(bgCtx, bot.UserID, bot.ID, anchor.ID, items)
+			}
 		},
 		OnEvent: func(evt agent.AgentEvent) {
+			evt = tracker.patchAgentEvent(evt)
 			// Defer terminal error SSE event until finalizeFailed releases single-flight lock first.
 			if evt.Type == protocol.SSEEventError {
 				switch p := evt.Data.(type) {
@@ -1522,7 +1637,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 
 	s.recordTurnPromptTelemetry(bot.UserID, asmOut.SegmentID, asmOut.CompactionState, asmOut.TriggerTokens, asmOut.CompactionTriggered, result)
 	allMemEvents := append(preMemoryEvents, result.MemoryEvents...)
-	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, assistantMsg, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, approvalSource, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
+	s.finishTurnResult(bgCtx, rs, bot, userMsg.ID, tracker, result, runErr, asmOut.RecallMeta, allMemEvents, asmOut.TopicSwitched, approvalSource, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
 }
 
 func (s *Service) makeActivateAttachmentToolsHook(execCtx agent.ExecutionContext) func(context.Context) []llm.ToolDefinition {
@@ -1592,17 +1707,18 @@ func (s *Service) recordTurnPromptTelemetry(userID, segmentID, prevCompactionSta
 }
 
 func (s *Service) persistMessageToolSteps(userID, botID, assistantMsgID string, steps []store.MessageToolStep) {
-	if len(steps) == 0 || assistantMsgID == "" {
+	filtered := filterSendMessageToolSteps(steps)
+	if len(filtered) == 0 || assistantMsgID == "" {
 		return
 	}
 	tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := s.store.SaveMessageToolSteps(tCtx, userID, botID, assistantMsgID, steps); err != nil {
+	if err := s.store.SaveMessageToolSteps(tCtx, userID, botID, assistantMsgID, filtered); err != nil {
 		slog.Warn("persist_message_tool_steps_failed",
 			"user_id", userID,
 			"bot_id", botID,
 			"assistant_message_id", assistantMsgID,
-			"step_count", len(steps),
+			"step_count", len(filtered),
 			"err", err,
 		)
 	}
@@ -1750,7 +1866,10 @@ func (s *Service) makeUsageHook() agent.UsageHook {
 			return 0, nil
 		}
 		bID := execCtx.BotID
-		mID := execCtx.AssistantMessageID
+		var msgIDPtr *string
+		if trimmed := strings.TrimSpace(execCtx.AssistantMessageID); trimmed != "" {
+			msgIDPtr = &trimmed
+		}
 		modID := execCtx.Model.ID
 		callType := protocol.CallTypeChatMain
 		if execCtx.IsScheduled {
@@ -1759,7 +1878,7 @@ func (s *Service) makeUsageHook() agent.UsageHook {
 		entry, err := s.usageSvc.RecordUsage(uCtx, usage.RecordInput{
 			UserID:           execCtx.UserID,
 			BotID:            &bID,
-			MessageID:        &mID,
+			MessageID:        msgIDPtr,
 			CallType:         callType,
 			ModelID:          &modID,
 			Provider:         string(execCtx.Model.Provider),
@@ -1787,7 +1906,7 @@ func (s *Service) finishTurnResult(
 	rs *runState,
 	bot store.Bot,
 	userMsgID string,
-	assistantMsg store.Message,
+	tracker *turnBubbleTracker,
 	result agent.TurnResult,
 	runErr error,
 	recallMeta *protocol.RecallMetaDTO,
@@ -1799,32 +1918,207 @@ func (s *Service) finishTurnResult(
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
-	// Step 4: Finalize message, release single-flight lock FIRST, then broadcast terminal SSE events.
+	// Step 4: Finalize message(s), release single-flight lock FIRST, then broadcast terminal SSE events.
 	switch result.Status {
 	case protocol.MessageStatusAwaitingApproval:
-		s.persistMessageToolSteps(bot.UserID, bot.ID, assistantMsg.ID, result.ToolSteps)
+		anchorMsg, err := tracker.ensureAnchor(bgCtx, protocol.MessageStatusAwaitingApproval)
+		if err != nil {
+			s.finalizeFailed(bgCtx, rs, bot, tracker, result, recallMeta, allMemEvents, err, deferredErrPayload, releaseLock, publishEvent)
+			return
+		}
+		if tracker.sendMessageMode && !anchorMsg.IsCarrier {
+			tracker.finalizeDanglingCarrier(bgCtx, &anchorMsg)
+		}
+		s.persistMessageToolSteps(bot.UserID, bot.ID, anchorMsg.ID, result.ToolSteps)
 		ttl := defaultChatApprovalTTL
 		if source == protocol.ToolApprovalSourceScheduled {
 			ttl = defaultScheduledApprovalTTL
 		}
-		s.finalizeAwaitingApproval(bgCtx, rs, bot, userMsgID, assistantMsg, result, recallMeta, allMemEvents, topicSwitched, source, ttl, clientInstanceID, releaseLock, publishEvent)
+		s.finalizeAwaitingApproval(bgCtx, rs, bot, userMsgID, tracker, anchorMsg, result, recallMeta, allMemEvents, topicSwitched, source, ttl, clientInstanceID, releaseLock, publishEvent)
 
 	case protocol.MessageStatusAwaitingQuestion:
-		s.persistMessageToolSteps(bot.UserID, bot.ID, assistantMsg.ID, result.ToolSteps)
-		s.finalizeAwaitingQuestion(bgCtx, rs, bot, userMsgID, assistantMsg, result, recallMeta, allMemEvents, topicSwitched, clientInstanceID, releaseLock, publishEvent)
+		anchorMsg, err := tracker.ensureAnchor(bgCtx, protocol.MessageStatusAwaitingQuestion)
+		if err != nil {
+			s.finalizeFailed(bgCtx, rs, bot, tracker, result, recallMeta, allMemEvents, err, deferredErrPayload, releaseLock, publishEvent)
+			return
+		}
+		if tracker.sendMessageMode && !anchorMsg.IsCarrier {
+			tracker.finalizeDanglingCarrier(bgCtx, &anchorMsg)
+		}
+		s.persistMessageToolSteps(bot.UserID, bot.ID, anchorMsg.ID, result.ToolSteps)
+		s.finalizeAwaitingQuestion(bgCtx, rs, bot, userMsgID, tracker, anchorMsg, result, recallMeta, allMemEvents, topicSwitched, clientInstanceID, releaseLock, publishEvent)
 
 	case protocol.MessageStatusStopped:
-		if result.EmptyCanceled && !hasReceiptToolTraces(result.ToolTraces) && len(result.ToolSteps) == 0 {
-			// Preserve assistant messages that own tool_approval / tool_question audit records or UI blocks / todos
-			// so ON DELETE CASCADE never wipes them when a resumed turn is stopped at 0 chars.
-			appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{assistantMsg.ID})
-			qMap, qErr := s.store.ListToolQuestionsByMessageIDs(bgCtx, bot.UserID, []string{assistantMsg.ID})
-			if appErr == nil && len(appMap[assistantMsg.ID]) == 0 &&
-				qErr == nil && len(qMap[assistantMsg.ID]) == 0 &&
-				len(result.UIBlocks) == 0 && len(result.TodoItems) == 0 {
-				s.finalizeEmptyCanceled(bgCtx, rs, bot, assistantMsg, releaseLock, publishEvent)
+		if tracker.sendMessageMode {
+			totalBubbles := tracker.totalBubbleCount()
+			if totalBubbles == 0 {
+				// Stopped before any send_message bubble was emitted.
+				hasRetained := hasReceiptToolTraces(result.ToolTraces) || len(result.UIBlocks) > 0 || len(result.TodoItems) > 0
+				if !hasRetained {
+					if anchorID := tracker.currentAnchorID(); anchorID != "" {
+						appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
+						qMap, qErr := s.store.ListToolQuestionsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
+						if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) {
+							hasRetained = true
+						}
+					}
+				}
+				if !hasRetained {
+					s.finalizeEmptyCanceled(bgCtx, rs, bot, tracker, releaseLock, publishEvent)
+					return
+				}
+				anchorMsg, err := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStopped)
+				if err != nil {
+					s.finalizeEmptyCanceled(bgCtx, rs, bot, tracker, releaseLock, publishEvent)
+					return
+				}
+				if anchorMsg.Status == protocol.MessageStatusStreaming || anchorMsg.Status == "" {
+					anchorMsg.Status = protocol.MessageStatusStopped
+				}
+				anchorMsg.RecallMeta = recallMeta
+				anchorMsg.MemoryEvents = allMemEvents
+				anchorMsg.ToolTraces = mergeToolTraces(anchorMsg.ToolTraces, result.ToolTraces)
+				anchorMsg.Citations = mergeCitations(anchorMsg.Citations, result.Citations)
+				if len(anchorMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
+					anchorMsg.UIBlocks = result.UIBlocks
+				}
+				if len(anchorMsg.TodoItems) == 0 && len(result.TodoItems) > 0 {
+					anchorMsg.TodoItems = result.TodoItems
+				}
+				finNow := s.now()
+				anchorMsg.UpdatedAt = finNow
+				if updated, uErr := s.store.UpdateMessage(bgCtx, anchorMsg); uErr == nil {
+					anchorMsg = updated
+				}
+				s.persistMessageToolSteps(bot.UserID, bot.ID, anchorMsg.ID, result.ToolSteps)
+				dto := s.enrichMessageDTO(bgCtx, anchorMsg)
+				seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, anchorMsg.ID, protocol.SyncOpUpsert, dto)
+				releaseLock(protocol.MessageStatusStopped, false)
+				publishEvent(protocol.SSEEventStopped, protocol.SSEStoppedPayload{
+					Message:       &dto,
+					EmptyCanceled: false,
+					BubbleCount:   0,
+				})
+				rs.markFinished(protocol.MessageStatusStopped, false)
+				_ = realtime.PublishUserEvent(bgCtx, s.bus, protocol.UserEventEnvelope{
+					Event:     protocol.UserEventMessageCreated,
+					UserID:    bot.UserID,
+					ChangeSeq: seq,
+					Data: protocol.MessageCreatedEventData{
+						BotID:   bot.ID,
+						Message: dto,
+					},
+				})
+				_ = realtime.PublishUserEvent(bgCtx, s.bus, protocol.UserEventEnvelope{
+					Event:     protocol.UserEventRunFinished,
+					UserID:    bot.UserID,
+					ChangeSeq: seq,
+					Data: protocol.RunFinishedEventData{
+						BotID:              bot.ID,
+						RunID:              rs.runID,
+						AssistantMessageID: anchorMsg.ID,
+						Status:             protocol.MessageStatusStopped,
+						Reason:             protocol.RunFinishedReasonStopped,
+						BubbleCount:        0,
+					},
+				})
 				return
 			}
+
+			// >= 1 bubbles were already delivered via send_message: keep all bubbles completed & intact!
+			lastBubble, _ := tracker.resolveLastBubbleForFinalize(bgCtx)
+			tracker.finalizeDanglingCarrier(bgCtx, lastBubble)
+			var lastDTO *protocol.MessageDTO
+			var lastID, preview string
+			var seq int64
+			finNow := s.now()
+			if lastBubble != nil {
+				lastBubble.RecallMeta = recallMeta
+				lastBubble.MemoryEvents = allMemEvents
+				lastBubble.ToolTraces = mergeToolTraces(lastBubble.ToolTraces, result.ToolTraces)
+				lastBubble.Citations = mergeCitations(lastBubble.Citations, result.Citations)
+				if tracker.carrierMsg == nil {
+					if len(lastBubble.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
+						lastBubble.UIBlocks = result.UIBlocks
+					}
+					if len(lastBubble.TodoItems) == 0 && len(result.TodoItems) > 0 {
+						lastBubble.TodoItems = result.TodoItems
+					}
+				}
+				lastBubble.Status = protocol.MessageStatusCompleted
+				lastBubble.TurnOutcome = string(protocol.MessageStatusStopped)
+				lastBubble.UpdatedAt = finNow
+				if updated, uErr := s.store.UpdateMessage(bgCtx, *lastBubble); uErr == nil {
+					*lastBubble = updated
+				}
+				s.persistMessageToolSteps(bot.UserID, bot.ID, lastBubble.ID, result.ToolSteps)
+				preview = previewSnippet(lastBubble.Content)
+				at := lastBubble.UpdatedAt
+				_ = s.store.UpdateBotLastMessage(bgCtx, bot.UserID, bot.ID, lastBubble.Seq, &at, preview)
+				if source != protocol.ToolApprovalSourceScheduled && lastBubble.TopicSegmentID != nil && strings.TrimSpace(*lastBubble.TopicSegmentID) != "" {
+					_ = s.store.UpdateTopicSegmentLastUserInteraction(bgCtx, bot.UserID, bot.ID, strings.TrimSpace(*lastBubble.TopicSegmentID), finNow)
+				}
+				dto := s.enrichMessageDTO(bgCtx, *lastBubble)
+				lastDTO = &dto
+				lastID = lastBubble.ID
+				seq = s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, lastBubble.ID, protocol.SyncOpUpsert, dto)
+			}
+
+			releaseLock(protocol.MessageStatusStopped, false)
+			publishEvent(protocol.SSEEventStopped, protocol.SSEStoppedPayload{
+				Message:       lastDTO,
+				EmptyCanceled: false,
+				BubbleCount:   totalBubbles,
+			})
+			rs.markFinished(protocol.MessageStatusStopped, false)
+
+			if lastDTO != nil {
+				_ = realtime.PublishUserEvent(bgCtx, s.bus, protocol.UserEventEnvelope{
+					Event:     protocol.UserEventMessageCreated,
+					UserID:    bot.UserID,
+					ChangeSeq: seq,
+					Data: protocol.MessageCreatedEventData{
+						BotID:   bot.ID,
+						Message: *lastDTO,
+					},
+				})
+			}
+			_ = realtime.PublishUserEvent(bgCtx, s.bus, protocol.UserEventEnvelope{
+				Event:     protocol.UserEventRunFinished,
+				UserID:    bot.UserID,
+				ChangeSeq: seq,
+				Data: protocol.RunFinishedEventData{
+					BotID:              bot.ID,
+					RunID:              rs.runID,
+					AssistantMessageID: lastID,
+					Status:             protocol.MessageStatusStopped,
+					Reason:             protocol.RunFinishedReasonStopped,
+					Preview:            preview,
+					BubbleCount:        totalBubbles,
+				},
+			})
+			return
+		}
+
+		// Non-FC downgrade (!SendMessageMode) stop handling without pre-created placeholders.
+		if result.EmptyCanceled && !hasReceiptToolTraces(result.ToolTraces) && len(result.ToolSteps) == 0 && len(result.UIBlocks) == 0 && len(result.TodoItems) == 0 {
+			hasCards := false
+			if anchorID := tracker.currentAnchorID(); anchorID != "" {
+				appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
+				qMap, qErr := s.store.ListToolQuestionsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
+				if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) {
+					hasCards = true
+				}
+			}
+			if !hasCards {
+				s.finalizeEmptyCanceled(bgCtx, rs, bot, tracker, releaseLock, publishEvent)
+				return
+			}
+		}
+		assistantMsg, err := tracker.createSingleMessage(bgCtx, result.Content, protocol.MessageStatusStopped)
+		if err != nil {
+			s.finalizeEmptyCanceled(bgCtx, rs, bot, tracker, releaseLock, publishEvent)
+			return
 		}
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusStopped
@@ -1837,8 +2131,7 @@ func (s *Service) finishTurnResult(
 		finNow := s.now()
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = finNow
-		updated, err := s.store.UpdateMessage(bgCtx, assistantMsg)
-		if err == nil {
+		if updated, uErr := s.store.UpdateMessage(bgCtx, assistantMsg); uErr == nil {
 			assistantMsg = updated
 		}
 		s.persistMessageToolSteps(bot.UserID, bot.ID, assistantMsg.ID, result.ToolSteps)
@@ -1851,11 +2144,11 @@ func (s *Service) finishTurnResult(
 
 		dto := s.enrichMessageDTO(bgCtx, assistantMsg)
 		seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
-		// Release PG active_run_id, Redis single-flight lock, and persist RunMeta.Finished BEFORE SSE stopped!
 		releaseLock(protocol.MessageStatusStopped, false)
 		publishEvent(protocol.SSEEventStopped, protocol.SSEStoppedPayload{
 			Message:       &dto,
 			EmptyCanceled: false,
+			BubbleCount:   1,
 		})
 		rs.markFinished(protocol.MessageStatusStopped, false)
 
@@ -1879,10 +2172,137 @@ func (s *Service) finishTurnResult(
 				Status:             protocol.MessageStatusStopped,
 				Reason:             protocol.RunFinishedReasonStopped,
 				Preview:            preview,
+				BubbleCount:        1,
 			},
 		})
 
 	case protocol.MessageStatusCompleted:
+		if result.SuppressedNoOutput && tracker.totalBubbleCount() == 0 && (tracker.sendMessageMode || strings.TrimSpace(result.Content) == "") {
+			if deletedID, deleted := tracker.cleanupEmptyCarrier(bgCtx); deleted {
+				_ = s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, deletedID, protocol.SyncOpDelete, map[string]string{"id": deletedID, "bot_id": bot.ID})
+			}
+			releaseLock(protocol.MessageStatusCompleted, false)
+			publishEvent(protocol.SSEEventDone, protocol.SSEDonePayload{
+				BubbleCount:        0,
+				SuppressedNoOutput: true,
+			})
+			rs.markFinished(protocol.MessageStatusCompleted, false)
+			_ = realtime.PublishUserEvent(bgCtx, s.bus, protocol.UserEventEnvelope{
+				Event:  protocol.UserEventRunFinished,
+				UserID: bot.UserID,
+				Data: protocol.RunFinishedEventData{
+					BotID:              bot.ID,
+					RunID:              rs.runID,
+					Status:             protocol.MessageStatusCompleted,
+					Reason:             protocol.RunFinishedReasonCompleted,
+					BubbleCount:        0,
+					SuppressedNoOutput: true,
+				},
+			})
+			return
+		}
+
+		finNow := s.now()
+		if tracker.sendMessageMode {
+			lastBubble, err := tracker.resolveLastBubbleForFinalize(bgCtx)
+			if err != nil || lastBubble == nil {
+				tracker.finalizeDanglingCarrier(bgCtx, nil)
+				fallbackErr := runErr
+				if fallbackErr == nil {
+					fallbackErr = agent.ErrNoVisibleReplyDelivered
+				}
+				s.finalizeFailed(bgCtx, rs, bot, tracker, result, recallMeta, allMemEvents, fallbackErr, deferredErrPayload, releaseLock, publishEvent)
+				return
+			}
+			tracker.finalizeDanglingCarrier(bgCtx, lastBubble)
+
+			lastBubble.Status = protocol.MessageStatusCompleted
+			lastBubble.TurnOutcome = string(protocol.MessageStatusCompleted)
+			lastBubble.RecallMeta = recallMeta
+			lastBubble.MemoryEvents = allMemEvents
+			lastBubble.ToolTraces = mergeToolTraces(lastBubble.ToolTraces, result.ToolTraces)
+			lastBubble.Citations = mergeCitations(lastBubble.Citations, result.Citations)
+			if tracker.carrierMsg == nil {
+				if len(lastBubble.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
+					lastBubble.UIBlocks = result.UIBlocks
+				}
+				if len(lastBubble.TodoItems) == 0 && len(result.TodoItems) > 0 {
+					lastBubble.TodoItems = result.TodoItems
+				}
+			}
+			lastBubble.UpdatedAt = finNow
+			if updated, uErr := s.store.UpdateMessage(bgCtx, *lastBubble); uErr == nil {
+				*lastBubble = updated
+			}
+			s.persistMessageToolSteps(bot.UserID, bot.ID, lastBubble.ID, result.ToolSteps)
+
+			at := lastBubble.UpdatedAt
+			preview := previewSnippet(lastBubble.Content)
+			_ = s.store.UpdateBotLastMessage(bgCtx, bot.UserID, bot.ID, lastBubble.Seq, &at, preview)
+
+			if source != protocol.ToolApprovalSourceScheduled && lastBubble.TopicSegmentID != nil && strings.TrimSpace(*lastBubble.TopicSegmentID) != "" {
+				segID := strings.TrimSpace(*lastBubble.TopicSegmentID)
+				_ = s.store.UpdateTopicSegmentLastUserInteraction(bgCtx, bot.UserID, bot.ID, segID, finNow)
+				s.scheduleTopicPreheat(bgCtx, bot.UserID, bot.ID, segID)
+				s.scheduleContextPrecompact(bgCtx, bot, segID)
+			}
+			s.scheduleMemoryExtract(bgCtx, bot.UserID, bot.ID, topicSwitched)
+
+			dto := s.enrichMessageDTO(bgCtx, *lastBubble)
+			allDTOs := tracker.collectTurnBubbleDTOs(bgCtx)
+			totalBubbles := tracker.totalBubbleCount()
+			if len(allDTOs) > totalBubbles {
+				totalBubbles = len(allDTOs)
+			}
+			if totalBubbles <= 0 {
+				totalBubbles = 1
+			}
+			notifSummary := resolveTurnNotificationSummary(tracker.effectiveLastNotifSummary(result), result.NotificationSummary, lastBubble.Content)
+
+			seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, lastBubble.ID, protocol.SyncOpUpsert, dto)
+			releaseLock(protocol.MessageStatusCompleted, false)
+			publishEvent(protocol.SSEEventDone, protocol.SSEDonePayload{
+				Message:            dto,
+				Messages:           allDTOs,
+				BubbleCount:        totalBubbles,
+				SuppressedNoOutput: false,
+			})
+			rs.markFinished(protocol.MessageStatusCompleted, false)
+
+			_ = realtime.PublishUserEvent(bgCtx, s.bus, protocol.UserEventEnvelope{
+				Event:     protocol.UserEventMessageCreated,
+				UserID:    bot.UserID,
+				ChangeSeq: seq,
+				Data: protocol.MessageCreatedEventData{
+					BotID:   bot.ID,
+					Message: dto,
+				},
+			})
+			_ = realtime.PublishUserEvent(bgCtx, s.bus, protocol.UserEventEnvelope{
+				Event:     protocol.UserEventRunFinished,
+				UserID:    bot.UserID,
+				ChangeSeq: seq,
+				Data: protocol.RunFinishedEventData{
+					BotID:               bot.ID,
+					RunID:               rs.runID,
+					AssistantMessageID:  lastBubble.ID,
+					Status:              protocol.MessageStatusCompleted,
+					Reason:              protocol.RunFinishedReasonCompleted,
+					Preview:             preview,
+					BubbleCount:         totalBubbles,
+					NotificationSummary: notifSummary,
+					SuppressedNoOutput:  false,
+				},
+			})
+			return
+		}
+
+		// Non-FC downgrade (!SendMessageMode): lazily persist single completed assistant reply.
+		assistantMsg, err := tracker.createSingleMessage(bgCtx, result.Content, protocol.MessageStatusCompleted)
+		if err != nil {
+			s.finalizeFailed(bgCtx, rs, bot, tracker, result, recallMeta, allMemEvents, err, deferredErrPayload, releaseLock, publishEvent)
+			return
+		}
 		assistantMsg.Content = result.Content
 		assistantMsg.Status = protocol.MessageStatusCompleted
 		assistantMsg.RecallMeta = recallMeta
@@ -1891,11 +2311,9 @@ func (s *Service) finishTurnResult(
 		assistantMsg.Citations = result.Citations
 		assistantMsg.UIBlocks = result.UIBlocks
 		assistantMsg.TodoItems = result.TodoItems
-		finNow := s.now()
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = finNow
-		updated, err := s.store.UpdateMessage(bgCtx, assistantMsg)
-		if err == nil {
+		if updated, uErr := s.store.UpdateMessage(bgCtx, assistantMsg); uErr == nil {
 			assistantMsg = updated
 		}
 		s.persistMessageToolSteps(bot.UserID, bot.ID, assistantMsg.ID, result.ToolSteps)
@@ -1912,19 +2330,17 @@ func (s *Service) finishTurnResult(
 			s.scheduleTopicPreheat(bgCtx, bot.UserID, bot.ID, segID)
 			s.scheduleContextPrecompact(bgCtx, bot, segID)
 		}
-
-		// Schedule asynchronous memory_extract job BEFORE publishing done / marking finished
-		// so downstream consumers & tests observe the queued job immediately after SSE done without races.
-		// PRD v1.5 / V4.4: background auto memory extraction is always enabled for all bots
-		// (the worker still enforces the +20% soft buffer pause guard).
 		s.scheduleMemoryExtract(bgCtx, bot.UserID, bot.ID, topicSwitched)
 
 		dto := s.enrichMessageDTO(bgCtx, assistantMsg)
+		notifSummary := resolveTurnNotificationSummary("", result.NotificationSummary, assistantMsg.Content)
 		seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
-		// Release PG active_run_id, Redis single-flight lock, and persist RunMeta.Finished BEFORE SSE done!
 		releaseLock(protocol.MessageStatusCompleted, false)
 		publishEvent(protocol.SSEEventDone, protocol.SSEDonePayload{
-			Message: dto,
+			Message:            dto,
+			Messages:           []protocol.MessageDTO{dto},
+			BubbleCount:        1,
+			SuppressedNoOutput: false,
 		})
 		rs.markFinished(protocol.MessageStatusCompleted, false)
 
@@ -1941,16 +2357,16 @@ func (s *Service) finishTurnResult(
 			Event:     protocol.UserEventRunFinished,
 			UserID:    bot.UserID,
 			ChangeSeq: seq,
-			Data: store.RunFinishedEventDataV25{
-				RunFinishedEventData: protocol.RunFinishedEventData{
-					BotID:              bot.ID,
-					RunID:              rs.runID,
-					AssistantMessageID: assistantMsg.ID,
-					Status:             protocol.MessageStatusCompleted,
-					Reason:             protocol.RunFinishedReasonCompleted,
-					Preview:            preview,
-				},
-				NotificationSummary: strings.TrimSpace(result.NotificationSummary),
+			Data: protocol.RunFinishedEventData{
+				BotID:               bot.ID,
+				RunID:               rs.runID,
+				AssistantMessageID:  assistantMsg.ID,
+				Status:              protocol.MessageStatusCompleted,
+				Reason:              protocol.RunFinishedReasonCompleted,
+				Preview:             preview,
+				BubbleCount:         1,
+				NotificationSummary: notifSummary,
+				SuppressedNoOutput:  false,
 			},
 		})
 
@@ -1958,13 +2374,7 @@ func (s *Service) finishTurnResult(
 		if runErr == nil {
 			runErr = errors.New("chat execution failed")
 		}
-		if len(result.UIBlocks) > 0 {
-			assistantMsg.UIBlocks = result.UIBlocks
-		}
-		if len(result.TodoItems) > 0 {
-			assistantMsg.TodoItems = result.TodoItems
-		}
-		s.finalizeFailed(bgCtx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, runErr, deferredErrPayload, releaseLock, publishEvent)
+		s.finalizeFailed(bgCtx, rs, bot, tracker, result, recallMeta, allMemEvents, runErr, deferredErrPayload, releaseLock, publishEvent)
 	}
 }
 
@@ -1981,13 +2391,16 @@ func (s *Service) finalizeEmptyCanceled(
 	ctx context.Context,
 	rs *runState,
 	bot store.Bot,
-	assistantMsg store.Message,
+	tracker *turnBubbleTracker,
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
-	// 0-char cancel: delete streaming placeholder so no empty AI bubble remains; user message stays intact.
-	_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
-	seq := s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpDelete, map[string]string{"id": assistantMsg.ID, "bot_id": bot.ID})
+	var seq int64
+	if tracker != nil {
+		if deletedID, deleted := tracker.cleanupEmptyCarrier(ctx); deleted {
+			seq = s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, deletedID, protocol.SyncOpDelete, map[string]string{"id": deletedID, "bot_id": bot.ID})
+		}
+	}
 
 	// Release single-flight lock & persist FinalStatus/EmptyCanceled BEFORE publishing terminal SSE stopped!
 	if releaseLock != nil {
@@ -1996,6 +2409,7 @@ func (s *Service) finalizeEmptyCanceled(
 	publishEvent(protocol.SSEEventStopped, protocol.SSEStoppedPayload{
 		Message:       nil,
 		EmptyCanceled: true,
+		BubbleCount:   0,
 	})
 	rs.markFinished(protocol.MessageStatusStopped, true)
 
@@ -2004,10 +2418,11 @@ func (s *Service) finalizeEmptyCanceled(
 		UserID:    bot.UserID,
 		ChangeSeq: seq,
 		Data: protocol.RunFinishedEventData{
-			BotID:  bot.ID,
-			RunID:  rs.runID,
-			Status: protocol.MessageStatusStopped,
-			Reason: protocol.RunFinishedReasonStopped,
+			BotID:       bot.ID,
+			RunID:       rs.runID,
+			Status:      protocol.MessageStatusStopped,
+			Reason:      protocol.RunFinishedReasonStopped,
+			BubbleCount: 0,
 		},
 	})
 }
@@ -2016,67 +2431,116 @@ func (s *Service) finalizeFailed(
 	ctx context.Context,
 	rs *runState,
 	bot store.Bot,
-	assistantMsg store.Message,
-	partialContent string,
+	tracker *turnBubbleTracker,
+	result agent.TurnResult,
 	recallMeta *protocol.RecallMetaDTO,
 	memEvents []protocol.MemoryEventDTO,
-	toolTraces []protocol.ToolTraceDTO,
 	runErr error,
 	deferredErr any,
 	releaseLock func(protocol.MessageStatus, bool),
 	publishEvent func(protocol.SSEEventType, any),
 ) {
-	// Hydrate any mid-run persisted UIBlocks/TodoItems so UpdateMessage never wipes them
-	// and zero-body cleanup never deletes a message that already owns V2.4-B artifacts.
-	if len(assistantMsg.UIBlocks) == 0 || len(assistantMsg.TodoItems) == 0 {
-		if storedMsg, mErr := s.store.GetMessageByID(ctx, bot.UserID, bot.ID, assistantMsg.ID); mErr == nil {
-			if len(assistantMsg.UIBlocks) == 0 && len(storedMsg.UIBlocks) > 0 {
-				assistantMsg.UIBlocks = storedMsg.UIBlocks
-			}
-			if len(assistantMsg.TodoItems) == 0 && len(storedMsg.TodoItems) > 0 {
-				assistantMsg.TodoItems = storedMsg.TodoItems
-			}
+	if runErr == nil {
+		runErr = errors.New("chat execution failed")
+	}
+
+	buildErrPayload := func(preserved int) any {
+		if deferredErr != nil {
+			return enrichErrorPayloadWithPreservedCount(deferredErr, preserved)
+		}
+		errMsg := runErr.Error()
+		if errors.Is(runErr, agent.ErrNoVisibleReplyDelivered) {
+			errMsg = "助手未能发出回复，请点击重试"
+		}
+		return protocol.SSEErrorPayload{
+			Code:                 protocol.ErrInternal,
+			Message:              errMsg,
+			Retryable:            true,
+			PreservedBubbleCount: preserved,
 		}
 	}
 
-	// P1-6: When a turn fails before any visible body text is produced and owns neither
-	// tool_approvals, tool_questions, UIBlocks, TodoItems, nor receipt tool_traces, delete
-	// the empty streaming placeholder so no ghost "生成失败" bubble is persisted or resurrected.
-	isZeroBody := strings.TrimSpace(partialContent) == "" &&
-		!hasReceiptToolTraces(toolTraces) &&
-		len(assistantMsg.UIBlocks) == 0 &&
-		len(assistantMsg.TodoItems) == 0
-	if isZeroBody {
-		appMap, appErr := s.store.ListToolApprovalsByMessageIDs(ctx, bot.UserID, []string{assistantMsg.ID})
-		qMap, qErr := s.store.ListToolQuestionsByMessageIDs(ctx, bot.UserID, []string{assistantMsg.ID})
-		if appErr == nil && len(appMap[assistantMsg.ID]) == 0 && qErr == nil && len(qMap[assistantMsg.ID]) == 0 {
-			_ = s.store.DeleteMessage(ctx, bot.UserID, bot.ID, assistantMsg.ID)
-			seq := s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpDelete, map[string]string{"id": assistantMsg.ID, "bot_id": bot.ID})
+	emitErrorOnce := func(preserved int) {
+		rs.mu.Lock()
+		hasErrorEvt := false
+		for _, ev := range rs.events {
+			if ev.envelope.Event == protocol.SSEEventError {
+				hasErrorEvt = true
+				break
+			}
+		}
+		rs.mu.Unlock()
+		if !hasErrorEvt {
+			publishEvent(protocol.SSEEventError, buildErrPayload(preserved))
+		}
+	}
 
+	if tracker != nil && tracker.sendMessageMode {
+		totalBubbles := tracker.totalBubbleCount()
+		if totalBubbles > 0 {
+			// Preserve all already-delivered bubbles in DB as completed!
+			lastBubble, _ := tracker.resolveLastBubbleForFinalize(ctx)
+			tracker.finalizeDanglingCarrier(ctx, lastBubble)
+			var lastID string
+			var seq int64
+			if lastBubble != nil {
+				lastBubble.RecallMeta = recallMeta
+				lastBubble.MemoryEvents = memEvents
+				lastBubble.ToolTraces = mergeToolTraces(lastBubble.ToolTraces, result.ToolTraces)
+				lastBubble.Citations = mergeCitations(lastBubble.Citations, result.Citations)
+				lastBubble.Status = protocol.MessageStatusCompleted
+				lastBubble.TurnOutcome = string(protocol.MessageStatusFailed)
+				lastBubble.UpdatedAt = s.now()
+				if updated, uErr := s.store.UpdateMessage(ctx, *lastBubble); uErr == nil {
+					*lastBubble = updated
+				}
+				s.persistMessageToolSteps(bot.UserID, bot.ID, lastBubble.ID, result.ToolSteps)
+				dto := s.enrichMessageDTO(ctx, *lastBubble)
+				seq = s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, lastBubble.ID, protocol.SyncOpUpsert, dto)
+				lastID = lastBubble.ID
+			}
+			if releaseLock != nil {
+				releaseLock(protocol.MessageStatusFailed, false)
+			}
+			emitErrorOnce(totalBubbles)
+			rs.markFinished(protocol.MessageStatusFailed, false)
+
+			_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+				Event:     protocol.UserEventRunFinished,
+				UserID:    bot.UserID,
+				ChangeSeq: seq,
+				Data: protocol.RunFinishedEventData{
+					BotID:              bot.ID,
+					RunID:              rs.runID,
+					AssistantMessageID: lastID,
+					Status:             protocol.MessageStatusFailed,
+					Reason:             protocol.RunFinishedReasonFailed,
+					BubbleCount:        totalBubbles,
+				},
+			})
+			return
+		}
+
+		// 0 bubbles delivered: retain carrier only if it holds UIBlocks/TodoItems/approvals/questions/receipts.
+		hasRetained := hasReceiptToolTraces(result.ToolTraces) || len(result.UIBlocks) > 0 || len(result.TodoItems) > 0
+		if !hasRetained {
+			if anchorID := tracker.currentAnchorID(); anchorID != "" {
+				appMap, appErr := s.store.ListToolApprovalsByMessageIDs(ctx, bot.UserID, []string{anchorID})
+				qMap, qErr := s.store.ListToolQuestionsByMessageIDs(ctx, bot.UserID, []string{anchorID})
+				if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) {
+					hasRetained = true
+				}
+			}
+		}
+		if !hasRetained {
+			var seq int64
+			if deletedID, deleted := tracker.cleanupEmptyCarrier(ctx); deleted {
+				seq = s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, deletedID, protocol.SyncOpDelete, map[string]string{"id": deletedID, "bot_id": bot.ID})
+			}
 			if releaseLock != nil {
 				releaseLock(protocol.MessageStatusFailed, true)
 			}
-
-			rs.mu.Lock()
-			hasErrorEvt := false
-			for _, ev := range rs.events {
-				if ev.envelope.Event == protocol.SSEEventError {
-					hasErrorEvt = true
-					break
-				}
-			}
-			rs.mu.Unlock()
-			if !hasErrorEvt {
-				var payload any = protocol.SSEErrorPayload{
-					Code:      protocol.ErrInternal,
-					Message:   runErr.Error(),
-					Retryable: true,
-				}
-				if deferredErr != nil {
-					payload = deferredErr
-				}
-				publishEvent(protocol.SSEEventError, payload)
-			}
+			emitErrorOnce(0)
 			rs.markFinished(protocol.MessageStatusFailed, true)
 
 			_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
@@ -2084,54 +2548,139 @@ func (s *Service) finalizeFailed(
 				UserID:    bot.UserID,
 				ChangeSeq: seq,
 				Data: protocol.RunFinishedEventData{
-					BotID:  bot.ID,
-					RunID:  rs.runID,
-					Status: protocol.MessageStatusFailed,
-					Reason: protocol.RunFinishedReasonFailed,
+					BotID:       bot.ID,
+					RunID:       rs.runID,
+					Status:      protocol.MessageStatusFailed,
+					Reason:      protocol.RunFinishedReasonFailed,
+					BubbleCount: 0,
+				},
+			})
+			return
+		}
+
+		anchorMsg, aErr := tracker.ensureAnchor(ctx, protocol.MessageStatusFailed)
+		var seq int64
+		var anchorID string
+		if aErr == nil {
+			if anchorMsg.Status == protocol.MessageStatusStreaming || anchorMsg.Status == "" {
+				anchorMsg.Status = protocol.MessageStatusFailed
+			}
+			anchorMsg.RecallMeta = recallMeta
+			anchorMsg.MemoryEvents = memEvents
+			anchorMsg.ToolTraces = mergeToolTraces(anchorMsg.ToolTraces, result.ToolTraces)
+			if len(anchorMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
+				anchorMsg.UIBlocks = result.UIBlocks
+			}
+			if len(anchorMsg.TodoItems) == 0 && len(result.TodoItems) > 0 {
+				anchorMsg.TodoItems = result.TodoItems
+			}
+			anchorMsg.UpdatedAt = s.now()
+			if updated, uErr := s.store.UpdateMessage(ctx, anchorMsg); uErr == nil {
+				anchorMsg = updated
+			}
+			dto := s.enrichMessageDTO(ctx, anchorMsg)
+			seq = s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, anchorMsg.ID, protocol.SyncOpUpsert, dto)
+			anchorID = anchorMsg.ID
+		}
+		if releaseLock != nil {
+			releaseLock(protocol.MessageStatusFailed, false)
+		}
+		emitErrorOnce(0)
+		rs.markFinished(protocol.MessageStatusFailed, false)
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventRunFinished,
+			UserID:    bot.UserID,
+			ChangeSeq: seq,
+			Data: protocol.RunFinishedEventData{
+				BotID:              bot.ID,
+				RunID:              rs.runID,
+				AssistantMessageID: anchorID,
+				Status:             protocol.MessageStatusFailed,
+				Reason:             protocol.RunFinishedReasonFailed,
+				BubbleCount:        0,
+			},
+		})
+		return
+	}
+
+	// Non-FC downgrade (!SendMessageMode): lazily persist only when partial content or artifacts exist.
+	partialContent := result.Content
+	isZeroBody := strings.TrimSpace(partialContent) == "" &&
+		!hasReceiptToolTraces(result.ToolTraces) &&
+		len(result.UIBlocks) == 0 &&
+		len(result.TodoItems) == 0
+	if isZeroBody {
+		hasCards := false
+		if tracker != nil {
+			if anchorID := tracker.currentAnchorID(); anchorID != "" {
+				appMap, appErr := s.store.ListToolApprovalsByMessageIDs(ctx, bot.UserID, []string{anchorID})
+				qMap, qErr := s.store.ListToolQuestionsByMessageIDs(ctx, bot.UserID, []string{anchorID})
+				if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) {
+					hasCards = true
+				}
+			}
+		}
+		if !hasCards {
+			var seq int64
+			if tracker != nil {
+				if deletedID, deleted := tracker.cleanupEmptyCarrier(ctx); deleted {
+					seq = s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, deletedID, protocol.SyncOpDelete, map[string]string{"id": deletedID, "bot_id": bot.ID})
+				}
+			}
+			if releaseLock != nil {
+				releaseLock(protocol.MessageStatusFailed, true)
+			}
+			emitErrorOnce(0)
+			rs.markFinished(protocol.MessageStatusFailed, true)
+
+			_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+				Event:     protocol.UserEventRunFinished,
+				UserID:    bot.UserID,
+				ChangeSeq: seq,
+				Data: protocol.RunFinishedEventData{
+					BotID:       bot.ID,
+					RunID:       rs.runID,
+					Status:      protocol.MessageStatusFailed,
+					Reason:      protocol.RunFinishedReasonFailed,
+					BubbleCount: 0,
 				},
 			})
 			return
 		}
 	}
 
-	assistantMsg.Content = partialContent
-	assistantMsg.Status = protocol.MessageStatusFailed
-	assistantMsg.RecallMeta = recallMeta
-	assistantMsg.MemoryEvents = memEvents
-	assistantMsg.ToolTraces = toolTraces
-	assistantMsg.UpdatedAt = s.now()
-	if updated, err := s.store.UpdateMessage(ctx, assistantMsg); err == nil {
-		assistantMsg = updated
+	var assistantMsg store.Message
+	var cErr error
+	if tracker != nil {
+		assistantMsg, cErr = tracker.createSingleMessage(ctx, partialContent, protocol.MessageStatusFailed)
 	}
-	dto := s.enrichMessageDTO(ctx, assistantMsg)
-	seq := s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
+	var seq int64
+	var msgID string
+	if cErr == nil && assistantMsg.ID != "" {
+		assistantMsg.Content = partialContent
+		assistantMsg.Status = protocol.MessageStatusFailed
+		assistantMsg.RecallMeta = recallMeta
+		assistantMsg.MemoryEvents = memEvents
+		assistantMsg.ToolTraces = result.ToolTraces
+		if len(assistantMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
+			assistantMsg.UIBlocks = result.UIBlocks
+		}
+		if len(assistantMsg.TodoItems) == 0 && len(result.TodoItems) > 0 {
+			assistantMsg.TodoItems = result.TodoItems
+		}
+		assistantMsg.UpdatedAt = s.now()
+		if updated, err := s.store.UpdateMessage(ctx, assistantMsg); err == nil {
+			assistantMsg = updated
+		}
+		dto := s.enrichMessageDTO(ctx, assistantMsg)
+		seq = s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
+		msgID = assistantMsg.ID
+	}
 
-	// Release single-flight lock & persist FinalStatus BEFORE publishing terminal SSE error!
 	if releaseLock != nil {
 		releaseLock(protocol.MessageStatusFailed, false)
 	}
-
-	// Ensure at least one terminal error event is published on the SSE stream.
-	rs.mu.Lock()
-	hasErrorEvt := false
-	for _, ev := range rs.events {
-		if ev.envelope.Event == protocol.SSEEventError {
-			hasErrorEvt = true
-			break
-		}
-	}
-	rs.mu.Unlock()
-	if !hasErrorEvt {
-		var payload any = protocol.SSEErrorPayload{
-			Code:      protocol.ErrInternal,
-			Message:   runErr.Error(),
-			Retryable: true,
-		}
-		if deferredErr != nil {
-			payload = deferredErr
-		}
-		publishEvent(protocol.SSEEventError, payload)
-	}
+	emitErrorOnce(0)
 	rs.markFinished(protocol.MessageStatusFailed, false)
 
 	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
@@ -2141,7 +2690,7 @@ func (s *Service) finalizeFailed(
 		Data: protocol.RunFinishedEventData{
 			BotID:              bot.ID,
 			RunID:              rs.runID,
-			AssistantMessageID: assistantMsg.ID,
+			AssistantMessageID: msgID,
 			Status:             protocol.MessageStatusFailed,
 			Reason:             protocol.RunFinishedReasonFailed,
 		},
@@ -2441,4 +2990,26 @@ func previewSnippet(content string) string {
 	}
 	runes := []rune(s)
 	return string(runes[:120]) + "..."
+}
+
+func resolveResumeTimezone(ctx context.Context, st store.Store, userID string, candidates ...string) string {
+	for _, c := range candidates {
+		tz := strings.TrimSpace(c)
+		if tz == "" {
+			continue
+		}
+		if _, err := time.LoadLocation(tz); err == nil {
+			return tz
+		}
+	}
+	if st != nil && strings.TrimSpace(userID) != "" {
+		if u, err := st.GetUserByID(ctx, userID); err == nil {
+			if tz := strings.TrimSpace(u.Timezone); tz != "" {
+				if _, lErr := time.LoadLocation(tz); lErr == nil {
+					return tz
+				}
+			}
+		}
+	}
+	return chatctx.DefaultTimeClueTimezone
 }

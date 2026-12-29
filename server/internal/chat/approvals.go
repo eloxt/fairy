@@ -82,16 +82,25 @@ func sanitizeApprovalText(raw string, maxRunes int) string {
 }
 
 type approvalContinuation struct {
-	Pending          agent.PendingApproval     `json:"pending"`
-	RecallMeta       *protocol.RecallMetaDTO   `json:"recall_meta,omitempty"`
-	MemoryEvents     []protocol.MemoryEventDTO `json:"memory_events,omitempty"`
-	ToolTraces       []protocol.ToolTraceDTO   `json:"tool_traces,omitempty"`
-	Citations        []protocol.CitationDTO    `json:"citations,omitempty"`
-	UIBlocks         []protocol.UIBlockDTO     `json:"ui_blocks,omitempty"`
-	TodoItems        []protocol.TodoItemDTO    `json:"todo_items,omitempty"`
-	UserMessageID    string                    `json:"user_message_id,omitempty"`
-	TopicSwitched    bool                      `json:"topic_switched,omitempty"`
-	ClientInstanceID string                    `json:"client_instance_id,omitempty"`
+	Pending                 agent.PendingApproval     `json:"pending"`
+	RecallMeta              *protocol.RecallMetaDTO   `json:"recall_meta,omitempty"`
+	MemoryEvents            []protocol.MemoryEventDTO `json:"memory_events,omitempty"`
+	ToolTraces              []protocol.ToolTraceDTO   `json:"tool_traces,omitempty"`
+	Citations               []protocol.CitationDTO    `json:"citations,omitempty"`
+	UIBlocks                []protocol.UIBlockDTO     `json:"ui_blocks,omitempty"`
+	TodoItems               []protocol.TodoItemDTO    `json:"todo_items,omitempty"`
+	UserMessageID           string                    `json:"user_message_id,omitempty"`
+	TopicSwitched           bool                      `json:"topic_switched,omitempty"`
+	ClientInstanceID        string                    `json:"client_instance_id,omitempty"`
+	SentBubbleCount         int                       `json:"sent_bubble_count,omitempty"`
+	LastBubbleMessageID     string                    `json:"last_bubble_message_id,omitempty"`
+	LastNotificationSummary string                    `json:"last_notification_summary,omitempty"`
+	SendMessageMode         bool                      `json:"send_message_mode,omitempty"`
+	AnchorIsCarrier         bool                      `json:"anchor_is_carrier,omitempty"`
+	PersistedToolTraceCount int                       `json:"persisted_tool_trace_count,omitempty"`
+	PersistedCitationCount  int                       `json:"persisted_citation_count,omitempty"`
+	PersistedUIBlockCount   int                       `json:"persisted_ui_block_count,omitempty"`
+	PersistedTodoItemCount  int                       `json:"persisted_todo_item_count,omitempty"`
 }
 
 // ApproveOptions configures audit metadata, PM-6 same-tool remember-for-turn scope, and resume control.
@@ -129,6 +138,7 @@ func (s *Service) finalizeAwaitingApproval(
 	rs *runState,
 	bot store.Bot,
 	userMsgID string,
+	tracker *turnBubbleTracker,
 	assistantMsg store.Message,
 	result agent.TurnResult,
 	recallMeta *protocol.RecallMetaDTO,
@@ -142,7 +152,7 @@ func (s *Service) finalizeAwaitingApproval(
 ) {
 	pending := result.PendingApproval
 	if pending == nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, errors.New("missing pending approval snapshot"), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, tracker, result, recallMeta, allMemEvents, errors.New("missing pending approval snapshot"), nil, releaseLock, publishEvent)
 		return
 	}
 	if source == "" {
@@ -162,7 +172,7 @@ func (s *Service) finalizeAwaitingApproval(
 	}
 	argsEnc, err := config.EncryptSecret(s.secretKey, argsPlain)
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("encrypt approval arguments: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, tracker, result, recallMeta, allMemEvents, fmt.Errorf("encrypt approval arguments: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -179,25 +189,51 @@ func (s *Service) finalizeAwaitingApproval(
 		}
 	}
 
+	sentBubbleCount := pending.SentBubbleCount
+	lastBubbleID := strings.TrimSpace(pending.LastBubbleMessageID)
+	lastNotifSummary := strings.TrimSpace(pending.LastNotificationSummary)
+	sendMessageMode := false
+	if tracker != nil {
+		if tc := tracker.totalBubbleCount(); tc > sentBubbleCount {
+			sentBubbleCount = tc
+		}
+		if id := tracker.lastBubbleID(); id != "" {
+			lastBubbleID = id
+		}
+		if ns := tracker.effectiveLastNotifSummary(result); ns != "" {
+			lastNotifSummary = ns
+		}
+		sendMessageMode = tracker.sendMessageMode
+	}
+
 	contBytes, err := json.Marshal(approvalContinuation{
-		Pending:          *pending,
-		RecallMeta:       recallMeta,
-		MemoryEvents:     allMemEvents,
-		ToolTraces:       result.ToolTraces,
-		Citations:        result.Citations,
-		UIBlocks:         result.UIBlocks,
-		TodoItems:        result.TodoItems,
-		UserMessageID:    userMsgID,
-		TopicSwitched:    topicSwitched,
-		ClientInstanceID: effectiveInstanceID,
+		Pending:                 *pending,
+		RecallMeta:              recallMeta,
+		MemoryEvents:            allMemEvents,
+		ToolTraces:              result.ToolTraces,
+		Citations:               result.Citations,
+		UIBlocks:                result.UIBlocks,
+		TodoItems:               result.TodoItems,
+		UserMessageID:           userMsgID,
+		TopicSwitched:           topicSwitched,
+		ClientInstanceID:        effectiveInstanceID,
+		SentBubbleCount:         sentBubbleCount,
+		LastBubbleMessageID:     lastBubbleID,
+		LastNotificationSummary: lastNotifSummary,
+		SendMessageMode:         sendMessageMode,
+		AnchorIsCarrier:         assistantMsg.IsCarrier,
+		PersistedToolTraceCount: len(result.ToolTraces),
+		PersistedCitationCount:  len(result.Citations),
+		PersistedUIBlockCount:   len(result.UIBlocks),
+		PersistedTodoItemCount:  len(result.TodoItems),
 	})
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("marshal approval continuation: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, tracker, result, recallMeta, allMemEvents, fmt.Errorf("marshal approval continuation: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 	contEnc, err := config.EncryptSecret(s.secretKey, string(contBytes))
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, fmt.Errorf("encrypt approval continuation: %w", err), nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, tracker, result, recallMeta, allMemEvents, fmt.Errorf("encrypt approval continuation: %w", err), nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -250,15 +286,21 @@ func (s *Service) finalizeAwaitingApproval(
 			return txErr
 		}
 
-		assistantMsg.Content = result.Content
+		if !sendMessageMode {
+			assistantMsg.Content = result.Content
+			assistantMsg.TokenCount = store.EstimateTokens(result.Content)
+		}
 		assistantMsg.Status = protocol.MessageStatusAwaitingApproval
 		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
-		assistantMsg.ToolTraces = result.ToolTraces
-		assistantMsg.Citations = result.Citations
-		assistantMsg.UIBlocks = result.UIBlocks
-		assistantMsg.TodoItems = result.TodoItems
-		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
+		assistantMsg.ToolTraces = mergeToolTraces(assistantMsg.ToolTraces, result.ToolTraces)
+		assistantMsg.Citations = mergeCitations(assistantMsg.Citations, result.Citations)
+		if len(assistantMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
+			assistantMsg.UIBlocks = result.UIBlocks
+		}
+		if len(assistantMsg.TodoItems) == 0 && len(result.TodoItems) > 0 {
+			assistantMsg.TodoItems = result.TodoItems
+		}
 		assistantMsg.UpdatedAt = now
 		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)
 		if txErr != nil {
@@ -301,7 +343,7 @@ func (s *Service) finalizeAwaitingApproval(
 		return txErr
 	})
 	if err != nil {
-		s.finalizeFailed(ctx, rs, bot, assistantMsg, result.Content, recallMeta, allMemEvents, result.ToolTraces, err, nil, releaseLock, publishEvent)
+		s.finalizeFailed(ctx, rs, bot, tracker, result, recallMeta, allMemEvents, err, nil, releaseLock, publishEvent)
 		return
 	}
 
@@ -1026,10 +1068,32 @@ func (s *Service) maybeLaunchApprovalResume(
 		bot = latestBot
 	}
 
-	assistantMsg.Status = protocol.MessageStatusStreaming
-	assistantMsg.UpdatedAt = s.now()
-	if updated, uErr := s.store.UpdateMessage(ctx, assistantMsg); uErr == nil {
-		assistantMsg = updated
+	useSendMessageMode := model.SupportsTools
+	if useSendMessageMode {
+		// V2.11: restore the pre-approval bubble or carrier back to completed immediately;
+		// resumed send_message calls will create brand-new bubbles without mutating pre-approval bubbles.
+		assistantMsg.Status = protocol.MessageStatusCompleted
+		assistantMsg.UpdatedAt = s.now()
+		if updated, uErr := s.store.UpdateMessage(ctx, assistantMsg); uErr == nil {
+			assistantMsg = updated
+		}
+		restoredDTO := s.enrichMessageDTO(ctx, assistantMsg)
+		restoredSeq := s.appendSyncEvent(ctx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, restoredDTO)
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventMessageCreated,
+			UserID:    bot.UserID,
+			ChangeSeq: restoredSeq,
+			Data: protocol.MessageCreatedEventData{
+				BotID:   bot.ID,
+				Message: restoredDTO,
+			},
+		})
+	} else {
+		assistantMsg.Status = protocol.MessageStatusStreaming
+		assistantMsg.UpdatedAt = s.now()
+		if updated, uErr := s.store.UpdateMessage(ctx, assistantMsg); uErr == nil {
+			assistantMsg = updated
+		}
 	}
 	if err := s.store.UpdateBotActiveRun(ctx, bot.UserID, bot.ID, &resumeRunID); err != nil {
 		s.releaseSingleFlight(context.Background(), approval.UserID, approval.BotID, resumeRunID)
@@ -1037,13 +1101,18 @@ func (s *Service) maybeLaunchApprovalResume(
 		return ""
 	}
 
+	runStartedAsstID := ""
+	if !useSendMessageMode {
+		runStartedAsstID = assistantMsg.ID
+	}
 	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
 		Event:  protocol.UserEventRunStarted,
 		UserID: bot.UserID,
 		Data: protocol.RunStartedEventData{
 			BotID:              bot.ID,
 			RunID:              resumeRunID,
-			AssistantMessageID: assistantMsg.ID,
+			UserMessageID:      cont.UserMessageID,
+			AssistantMessageID: runStartedAsstID,
 		},
 	})
 
@@ -1065,6 +1134,20 @@ func (s *Service) maybeLaunchApprovalResume(
 		// If user canceled and there were additional tool calls in the same assistant step,
 		// append canceled tool_result entries so strict provider schemas (Anthropic/OpenAI) stay valid.
 		for _, rem := range cont.Pending.RemainingToolCalls {
+			if pre, ok := cont.Pending.PreExecutedResults[rem.ID]; ok {
+				preCopy := pre
+				if strings.TrimSpace(preCopy.CallID) == "" {
+					preCopy.CallID = rem.ID
+				}
+				if strings.TrimSpace(preCopy.Name) == "" {
+					preCopy.Name = rem.Name
+				}
+				resumedMsgs = append(resumedMsgs, llm.ChatMessage{
+					Role:       llm.RoleTool,
+					ToolResult: &preCopy,
+				})
+				continue
+			}
 			resumedMsgs = append(resumedMsgs, llm.ChatMessage{
 				Role: llm.RoleTool,
 				ToolResult: &llm.ToolResult{
@@ -1078,7 +1161,7 @@ func (s *Service) maybeLaunchApprovalResume(
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	rs := newRunState(resumeRunID, bot.UserID, bot.ID, assistantMsg.ID, cancel)
+	rs := newRunState(resumeRunID, bot.UserID, bot.ID, runStartedAsstID, cancel)
 	s.runsMu.Lock()
 	s.pruneExpiredRunsLocked()
 	s.runs[resumeRunID] = rs
@@ -1090,19 +1173,9 @@ func (s *Service) maybeLaunchApprovalResume(
 			UserID:             bot.UserID,
 			BotID:              bot.ID,
 			UserMessageID:      cont.UserMessageID,
-			AssistantMessageID: assistantMsg.ID,
+			AssistantMessageID: runStartedAsstID,
 			Finished:           false,
 		}, completedRunRetainTTL)
-	}
-
-	if !dropRemainingCalls {
-		// Restore Shimmer status immediately upon approval so SSE subscribers see it right away
-		// without adding latency before TurnExecutor.Execute starts.
-		s.makeRunPublisher(context.Background(), rs)(protocol.SSEEventStatus, protocol.SSEStatusPayload{
-			BotID:     bot.ID,
-			MessageID: assistantMsg.ID,
-			Text:      "正在执行…",
-		})
 	}
 
 	go s.executeApprovalResumeRun(runCtx, rs, bot, model, assistantMsg, cont, resumedMsgs, remaining, approval.Source, allowedTurnToolID, rememberedApprovalIDs)
@@ -1123,6 +1196,32 @@ func (s *Service) executeApprovalResumeRun(
 	rememberedApprovalIDs map[string]string,
 ) {
 	bgCtx := context.Background()
+	priorBubbleCount := cont.SentBubbleCount
+	if priorBubbleCount == 0 && cont.Pending.SentBubbleCount > 0 {
+		priorBubbleCount = cont.Pending.SentBubbleCount
+	}
+	priorLastBubbleID := strings.TrimSpace(cont.LastBubbleMessageID)
+	if priorLastBubbleID == "" {
+		priorLastBubbleID = strings.TrimSpace(cont.Pending.LastBubbleMessageID)
+	}
+	priorLastNotif := strings.TrimSpace(cont.LastNotificationSummary)
+	if priorLastNotif == "" {
+		priorLastNotif = strings.TrimSpace(cont.Pending.LastNotificationSummary)
+	}
+	tracker := newTurnBubbleTracker(s, turnBubbleTrackerConfig{
+		UserID:                bot.UserID,
+		BotID:                 bot.ID,
+		RunID:                 rs.runID,
+		ParentUserMessageID:   cont.UserMessageID,
+		TopicSegmentID:        assistantMsg.TopicSegmentID,
+		SentTimezone:          assistantMsg.SentTimezone,
+		IsScheduled:           source == protocol.ToolApprovalSourceScheduled,
+		SendMessageMode:       model.SupportsTools,
+		PriorBubbleCount:      priorBubbleCount,
+		PriorLastBubbleID:     priorLastBubbleID,
+		PriorLastNotifSummary: priorLastNotif,
+		ResumeAnchorMsg:       &assistantMsg,
+	})
 	var releaseOnce sync.Once
 	releaseLock := func(finalStatus protocol.MessageStatus, emptyCanceled bool) {
 		releaseOnce.Do(func() {
@@ -1132,7 +1231,7 @@ func (s *Service) executeApprovalResumeRun(
 					UserID:             bot.UserID,
 					BotID:              bot.ID,
 					UserMessageID:      cont.UserMessageID,
-					AssistantMessageID: assistantMsg.ID,
+					AssistantMessageID: tracker.currentAnchorID(),
 					Finished:           true,
 					FinalStatus:        finalStatus,
 					EmptyCanceled:      emptyCanceled,
@@ -1245,13 +1344,18 @@ func (s *Service) executeApprovalResumeRun(
 	compactionCeiling := chatctx.ResolveCompactionCeiling(bgCtx, s.store)
 	compactionBudgets := chatctx.ComputeCompactionBudgets(model.ContextWindow, model.MaxOutputTokens, compactionCeiling)
 
+	execAsstID := ""
+	if !tracker.sendMessageMode {
+		execAsstID = assistantMsg.ID
+	}
 	turnExecCtx := agent.ExecutionContext{
 		UserID:                bot.UserID,
 		BotID:                 bot.ID,
 		RunID:                 rs.runID,
 		SegmentID:             segID,
 		UserMessageID:         cont.UserMessageID,
-		AssistantMessageID:    assistantMsg.ID,
+		AssistantMessageID:    execAsstID,
+		Timezone:              resolveResumeTimezone(bgCtx, s.store, bot.UserID, cont.Pending.Timezone),
 		Model:                 model,
 		IsScheduled:           source == protocol.ToolApprovalSourceScheduled,
 		Unattended:            source == protocol.ToolApprovalSourceScheduled,
@@ -1272,6 +1376,15 @@ func (s *Service) executeApprovalResumeRun(
 		SupportsVision: model.SupportsVision,
 	})
 	var deferredErrPayload any
+	var onSendMessage func(context.Context, agent.SendMessageBubbleInput) (agent.SendMessageBubbleOutput, error)
+	if tracker.sendMessageMode {
+		onSendMessage = tracker.makeOnSendMessage(bgCtx, publishEvent)
+	}
+	persistedUIBlockWatermark := cont.PersistedUIBlockCount
+	if !tracker.sendMessageMode {
+		persistedUIBlockWatermark = 0
+	}
+	todoChangedAfterResume := false
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(execRunCtx, agent.TurnRequest{
 		ExecCtx:                    turnExecCtx,
@@ -1282,6 +1395,7 @@ func (s *Service) executeApprovalResumeRun(
 		StartStep:                  startStep,
 		InitialContent:             cont.Pending.PrefixContent,
 		PendingToolCalls:           remainingCalls,
+		PreExecutedResults:         cont.Pending.PreExecutedResults,
 		InitialLoadedTools:         cont.Pending.LoadedTools,
 		FreezeToolExpansion:        cont.Pending.FreezeToolExpansion,
 		CompactionState:            cont.Pending.CompactionState,
@@ -1298,6 +1412,9 @@ func (s *Service) executeApprovalResumeRun(
 		FoldToolOutputsV27:         s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
 		OnActivateAttachmentTools:  s.makeActivateAttachmentToolsHook(turnExecCtx),
 		OnMarkNativePDFUnsupported: s.makeMarkNativePDFUnsupportedHook(),
+		SendMessageMode:            tracker.sendMessageMode,
+		InitialSentBubbleCount:     priorBubbleCount,
+		OnSendMessage:              onSendMessage,
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if segID != "" {
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1329,12 +1446,25 @@ func (s *Service) executeApprovalResumeRun(
 		},
 		OnToolClearMark: s.makeToolClearMarkRecorder(bot.UserID, segID),
 		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
-			_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, blocks)
+			toPersist := blocks
+			if tracker.sendMessageMode && persistedUIBlockWatermark > 0 {
+				if persistedUIBlockWatermark >= len(blocks) {
+					return
+				}
+				toPersist = blocks[persistedUIBlockWatermark:]
+			}
+			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
+				_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, anchor.ID, toPersist)
+			}
 		},
 		OnTodoItemsChanged: func(_ context.Context, items []protocol.TodoItemDTO) {
-			_, _ = s.store.SetMessageTodoItems(bgCtx, bot.UserID, bot.ID, assistantMsg.ID, items)
+			todoChangedAfterResume = true
+			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
+				_, _ = s.store.SetMessageTodoItems(bgCtx, bot.UserID, bot.ID, anchor.ID, items)
+			}
 		},
 		OnEvent: func(evt agent.AgentEvent) {
+			evt = tracker.patchAgentEvent(evt)
 			if evt.Type == protocol.SSEEventError {
 				switch p := evt.Data.(type) {
 				case protocol.SSEErrorPayload:
@@ -1364,14 +1494,34 @@ func (s *Service) executeApprovalResumeRun(
 		}
 		s.recordTurnPromptTelemetry(bot.UserID, segID, prevState, compactionBudgets.TriggerTokens, false, result)
 	}
-	if len(cont.ToolTraces) > 0 {
-		result.ToolTraces = mergeToolTraces(cont.ToolTraces, result.ToolTraces)
-	}
-	if len(cont.Citations) > 0 {
-		result.Citations = mergeCitations(cont.Citations, result.Citations)
+	if tracker.sendMessageMode {
+		// V2.11 P2-5: Pre-pause ToolTraces/Citations/UIBlocks/TodoItems are already persisted on the
+		// pre-pause anchor/bubble; keep only incremental post-resume artifacts (including any
+		// post-approval receipt trace appended after PersistedToolTraceCount) so Bubble #2 does not duplicate them.
+		if cont.PersistedToolTraceCount < len(cont.ToolTraces) {
+			postPauseTraces := cont.ToolTraces[cont.PersistedToolTraceCount:]
+			result.ToolTraces = mergeToolTraces(postPauseTraces, result.ToolTraces)
+		}
+		if persistedUIBlockWatermark > 0 {
+			if persistedUIBlockWatermark >= len(result.UIBlocks) {
+				result.UIBlocks = nil
+			} else {
+				result.UIBlocks = append([]protocol.UIBlockDTO(nil), result.UIBlocks[persistedUIBlockWatermark:]...)
+			}
+		}
+		if !todoChangedAfterResume && cont.PersistedTodoItemCount > 0 {
+			result.TodoItems = nil
+		}
+	} else {
+		if len(cont.ToolTraces) > 0 {
+			result.ToolTraces = mergeToolTraces(cont.ToolTraces, result.ToolTraces)
+		}
+		if len(cont.Citations) > 0 {
+			result.Citations = mergeCitations(cont.Citations, result.Citations)
+		}
 	}
 	allMemEvents := append(append([]protocol.MemoryEventDTO(nil), cont.MemoryEvents...), result.MemoryEvents...)
-	s.finishTurnResult(bgCtx, rs, bot, cont.UserMessageID, assistantMsg, result, runErr, cont.RecallMeta, allMemEvents, cont.TopicSwitched, source, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
+	s.finishTurnResult(bgCtx, rs, bot, cont.UserMessageID, tracker, result, runErr, cont.RecallMeta, allMemEvents, cont.TopicSwitched, source, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
 }
 
 func mergeCitations(prev, next []protocol.CitationDTO) []protocol.CitationDTO {

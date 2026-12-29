@@ -455,12 +455,13 @@ func TestV22_ApprovalSixStatesConcurrentDedupeAndNonBlockingStream(t *testing.T)
 	}
 
 	// 3. SSE tool_start -> tool_end -> approval_required lands pending card and unlocks StreamingBotIDs
+	// V2.11 AC #13 + P2-9: SSEEventToolStart/End NEVER write to ToolStatus or StatusText.
 	run := st.AttachRunStream("bot-1", "run-tool", "", "msg-sse")
-	sawReadStatus := false
+	sawToolStatus := false
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if run.GetToolStatus() == "正在查看 Google 日历…" {
-			sawReadStatus = true
+		if run.GetToolStatus() != "" {
+			sawToolStatus = true
 		}
 		var stillStreaming bool
 		st.RunOnUI(func() {
@@ -471,8 +472,8 @@ func TestV22_ApprovalSixStatesConcurrentDedupeAndNonBlockingStream(t *testing.T)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !sawReadStatus {
-		t.Fatalf("expected to observe external read-only tool DisplayStatus during stream")
+	if sawToolStatus {
+		t.Fatalf("P2-9: SSEEventToolStart/End must NEVER write to ToolStatus")
 	}
 	var isStreaming bool
 	var finalMsgs []protocol.MessageDTO

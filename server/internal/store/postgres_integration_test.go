@@ -627,3 +627,209 @@ func TestRedisRealtime_Integration(t *testing.T) {
 		t.Fatalf("ListRunEvents(afterID=1) mismatch: %+v err=%v", replayed, err)
 	}
 }
+
+func TestPostgres_V213_ConversationSearchLexicalAndHybrid(t *testing.T) {
+	dsn := os.Getenv("FAIRY_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("FAIRY_TEST_DATABASE_URL not set; skipping real PostgreSQL V2.13 integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	if err := migrations.Run(ctx, pool); err != nil {
+		t.Fatalf("migrations.Run: %v", err)
+	}
+	st := store.NewPostgresStore(pool)
+
+	userA, err := st.CreateUser(ctx, store.User{
+		Email: "pgv213-a-" + uuid.NewString() + "@fairy.test", PasswordHash: "x", Nickname: "UserA",
+		Role: protocol.RoleUser, Status: protocol.UserStatusActive, TokenVersion: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser A: %v", err)
+	}
+	userB, err := st.CreateUser(ctx, store.User{
+		Email: "pgv213-b-" + uuid.NewString() + "@fairy.test", PasswordHash: "x", Nickname: "UserB",
+		Role: protocol.RoleUser, Status: protocol.UserStatusActive, TokenVersion: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser B: %v", err)
+	}
+
+	botFairy, err := st.CreateBot(ctx, store.Bot{UserID: userA.ID, Name: "Fairy"})
+	if err != nil {
+		t.Fatalf("CreateBot Fairy: %v", err)
+	}
+	botCoder, err := st.CreateBot(ctx, store.Bot{UserID: userA.ID, Name: "编程助手"})
+	if err != nil {
+		t.Fatalf("CreateBot Coder: %v", err)
+	}
+	botOther, err := st.CreateBot(ctx, store.Bot{UserID: userB.ID, Name: "Fairy"})
+	if err != nil {
+		t.Fatalf("CreateBot UserB: %v", err)
+	}
+
+	mFairy, err := st.CreateMessage(ctx, store.Message{
+		BotID: botFairy.ID, UserID: userA.ID, Role: protocol.MessageRoleUser,
+		Content: "我们在 Fairy 讨论了 Redis 连接池参数", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mFairy: %v", err)
+	}
+	mCoder, err := st.CreateMessage(ctx, store.Message{
+		BotID: botCoder.ID, UserID: userA.ID, Role: protocol.MessageRoleAssistant,
+		Content: "order-gateway 报错 ERR_CONN_RESET 与 Redis 连接池配置有关", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mCoder: %v", err)
+	}
+	mUserB, err := st.CreateMessage(ctx, store.Message{
+		BotID: botOther.ID, UserID: userB.ID, Role: protocol.MessageRoleUser,
+		Content: "用户 B 的私有 Redis 连接池与 ERR_CONN_RESET 记录", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mUserB: %v", err)
+	}
+
+	now := time.Now().UTC()
+	segCoder, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID: botCoder.ID, UserID: userA.ID, StartSeq: 1, EndSeq: 1,
+		Summary:     "排查 order-gateway ERR_CONN_RESET 连接池问题",
+		KeyEntities: []string{"ERR_CONN_RESET", "Redis"},
+		Embedding:   makeUnitVector(1536, 1.0),
+		Status:      store.TopicSegmentClosed,
+		EndedAt:     &now,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment segCoder: %v", err)
+	}
+
+	// 1. Default bot-scoped search returns only Fairy.
+	scoped, err := st.SearchConversationMessages(ctx, store.ConversationMessageSearchFilter{
+		UserID: userA.ID, BotID: &botFairy.ID, Query: "Redis 连接池", Limit: 7,
+	})
+	if err != nil || len(scoped) != 1 || scoped[0].Message.ID != mFairy.ID {
+		t.Fatalf("expected only mFairy in bot-scoped PG search, got %+v err=%v", scoped, err)
+	}
+
+	// 2. Cross-bot search returns Fairy + Coder and zero UserB rows.
+	allHits, err := st.SearchConversationMessages(ctx, store.ConversationMessageSearchFilter{
+		UserID: userA.ID, BotID: nil, Query: "Redis 连接池", Limit: 7,
+	})
+	if err != nil || len(allHits) != 2 {
+		t.Fatalf("expected 2 cross-bot PG hits for UserA, got %+v err=%v", allHits, err)
+	}
+	for _, h := range allHits {
+		if h.Message.UserID != userA.ID || h.Message.ID == mUserB.ID {
+			t.Fatalf("PG cross-tenant leak detected: %+v", h)
+		}
+	}
+
+	// 3. Hybrid topic segment recall finds segCoder with BotName="编程助手".
+	segHits, err := st.SearchConversationTopicSegments(ctx, store.ConversationSegmentSearchFilter{
+		UserID: userA.ID, BotID: nil, Query: "ERR_CONN_RESET", QueryVec: makeUnitVector(1536, 1.0), TopK: 5,
+	})
+	if err != nil || len(segHits) != 1 || segHits[0].Segment.ID != segCoder.ID || segHits[0].BotName != "编程助手" {
+		t.Fatalf("expected segCoder from PG hybrid search, got %+v err=%v", segHits, err)
+	}
+
+	// 4. Cross-tenant GetActiveMessageForConversationSearch must return ErrNotFound.
+	if _, _, err := st.GetActiveMessageForConversationSearch(ctx, userA.ID, mUserB.ID, store.ConversationMessageExclusion{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for UserB message, got %v", err)
+	}
+
+	// 5. Same-tenant GetActiveMessageForConversationSearch succeeds for mCoder.
+	gotMsg, gotBotName, err := st.GetActiveMessageForConversationSearch(ctx, userA.ID, mCoder.ID, store.ConversationMessageExclusion{})
+	if err != nil || gotMsg.ID != mCoder.ID || gotBotName != "编程助手" {
+		t.Fatalf("expected mCoder with BotName=编程助手, got msg=%+v bot=%q err=%v", gotMsg, gotBotName, err)
+	}
+
+	// 6. R1 [P1-1][P2-9]: Wildcard queries ("%", "_", "5%", "\") must NOT match arbitrary rows (0 false hits)
+	// and must match literal occurrences accurately.
+	mWildcard, err := st.CreateMessage(ctx, store.Message{
+		BotID: botFairy.ID, UserID: userA.ID, Role: protocol.MessageRoleUser,
+		Content: `折扣 5% 且路径 C:\logs\app_prod`, Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mWildcard: %v", err)
+	}
+	mPlainFive, err := st.CreateMessage(ctx, store.Message{
+		BotID: botFairy.ID, UserID: userA.ID, Role: protocol.MessageRoleAssistant,
+		Content: "第 5 天任务全部完成，没有任何符号", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mPlainFive: %v", err)
+	}
+	for _, wq := range []string{"%", "_", "5%", `\`} {
+		wHits, err := st.SearchConversationMessages(ctx, store.ConversationMessageSearchFilter{
+			UserID: userA.ID, BotID: &botFairy.ID, Query: wq, Limit: 10,
+		})
+		if err != nil {
+			t.Fatalf("PG wildcard search(%q): %v", wq, err)
+		}
+		if len(wHits) != 1 || wHits[0].Message.ID != mWildcard.ID {
+			t.Fatalf("PG wildcard %q expected only mWildcard (0 false hits), got %+v", wq, wHits)
+		}
+	}
+
+	// 7. Date range filtering on PG messages and topic segments.
+	futureFrom := time.Now().UTC().Add(2 * time.Hour)
+	futureMsgs, err := st.SearchConversationMessages(ctx, store.ConversationMessageSearchFilter{
+		UserID: userA.ID, Query: "Redis", From: &futureFrom, Limit: 10,
+	})
+	if err != nil || len(futureMsgs) != 0 {
+		t.Fatalf("expected 0 messages after futureFrom, got %+v err=%v", futureMsgs, err)
+	}
+	futureSegs, err := st.SearchConversationTopicSegments(ctx, store.ConversationSegmentSearchFilter{
+		UserID: userA.ID, Query: "ERR_CONN_RESET", From: &futureFrom, TopK: 5,
+	})
+	if err != nil || len(futureSegs) != 0 {
+		t.Fatalf("expected 0 segments after futureFrom, got %+v err=%v", futureSegs, err)
+	}
+
+	// 8. Adjacent messages & segment sample messages (head/tail + startSeq > endSeq short-circuit).
+	before, after, err := st.ListAdjacentConversationMessages(ctx, store.AdjacentConversationMessagesRequest{
+		UserID: userA.ID, BotID: botFairy.ID, AnchorSeq: mWildcard.Seq, BeforeCount: 2, AfterCount: 2,
+	})
+	if err != nil || len(before) != 1 || before[0].ID != mFairy.ID || len(after) != 1 || after[0].ID != mPlainFive.ID {
+		t.Fatalf("PG adjacent mismatch: before=%+v after=%+v err=%v", before, after, err)
+	}
+	samples, err := st.ListConversationSegmentSampleMessages(ctx, userA.ID, botFairy.ID, mFairy.Seq, mPlainFive.Seq, 1, 1, store.ConversationMessageExclusion{})
+	if err != nil || len(samples) != 2 || samples[0].ID != mFairy.ID || samples[1].ID != mPlainFive.ID {
+		t.Fatalf("PG segment samples mismatch: %+v err=%v", samples, err)
+	}
+	emptySamples, err := st.ListConversationSegmentSampleMessages(ctx, userA.ID, botFairy.ID, 10, 5, 3, 3, store.ConversationMessageExclusion{})
+	if err != nil || len(emptySamples) != 0 {
+		t.Fatalf("PG sample short-circuit expected empty, got %+v err=%v", emptySamples, err)
+	}
+
+	// 9. Soft-deleted bot isolation: deleted bot's messages and closed segments must vanish from search and expand.
+	if _, err := pool.Exec(ctx, `UPDATE bots SET deleted_at = NOW() WHERE id = $1::uuid`, botCoder.ID); err != nil {
+		t.Fatalf("soft-delete botCoder: %v", err)
+	}
+	afterDelMsgs, err := st.SearchConversationMessages(ctx, store.ConversationMessageSearchFilter{
+		UserID: userA.ID, Query: "ERR_CONN_RESET", Limit: 10,
+	})
+	if err != nil || len(afterDelMsgs) != 0 {
+		t.Fatalf("deleted bot messages leaked in PG search: %+v err=%v", afterDelMsgs, err)
+	}
+	afterDelSegs, err := st.SearchConversationTopicSegments(ctx, store.ConversationSegmentSearchFilter{
+		UserID: userA.ID, Query: "ERR_CONN_RESET", QueryVec: makeUnitVector(1536, 1.0), TopK: 5,
+	})
+	if err != nil || len(afterDelSegs) != 0 {
+		t.Fatalf("deleted bot segments leaked in PG search: %+v err=%v", afterDelSegs, err)
+	}
+	if _, _, err := st.GetActiveMessageForConversationSearch(ctx, userA.ID, mCoder.ID, store.ConversationMessageExclusion{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for deleted bot message expand, got %v", err)
+	}
+	if _, _, err := st.GetClosedTopicSegmentForConversationSearch(ctx, userA.ID, segCoder.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for deleted bot segment expand, got %v", err)
+	}
+}

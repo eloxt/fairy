@@ -173,3 +173,85 @@ func TestV214_DeterministicCheckpointAndFourLineAndLegacyCompat(t *testing.T) {
 		t.Fatalf("legacy free-text summary should pass through cleanly: got %q want %q", got, legacy)
 	}
 }
+
+func TestV214_EmptyCarrierFilteredAndMultiBubblePreserved(t *testing.T) {
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	u1 := store.Message{
+		ID: "msg-u1", Role: protocol.MessageRoleUser, Seq: 1,
+		Content: "帮我查一下 Redis 配置并分两段回复", CreatedAt: t0,
+	}
+	a1Carrier := store.Message{
+		ID: "msg-a1-carrier", Role: protocol.MessageRoleAssistant, Seq: 2,
+		IsCarrier: true, BubbleIndex: 0, Content: "   ",
+		TodoItems: []protocol.TodoItemDTO{
+			{ID: "td-carrier", Title: "核对 Valkey noeviction 参数", Status: protocol.TodoStatusInProgress},
+		},
+		CreatedAt: t0.Add(10 * time.Second),
+	}
+	a1Bubble1 := store.Message{
+		ID: "msg-a1-b1", Role: protocol.MessageRoleAssistant, Seq: 3,
+		IsCarrier: false, BubbleIndex: 1, Content: "第一条气泡：已确认 Valkey 使用 noeviction。",
+		CreatedAt: t0.Add(20 * time.Second),
+	}
+	a1Bubble2 := store.Message{
+		ID: "msg-a1-b2", Role: protocol.MessageRoleAssistant, Seq: 4,
+		IsCarrier: false, BubbleIndex: 2, Content: "第二条气泡：所有临时键均带 TTL=2m。",
+		CreatedAt: t0.Add(30 * time.Second),
+	}
+
+	if !IsEmptyCarrierMessage(a1Carrier) {
+		t.Fatalf("expected IsEmptyCarrierMessage(a1Carrier) == true")
+	}
+	if IsEmptyCarrierMessage(a1Bubble1) || IsEmptyCarrierMessage(u1) {
+		t.Fatalf("non-carrier messages must not be treated as empty carrier")
+	}
+
+	rendered := map[string][]llm.ChatMessage{
+		u1.ID:        {{Role: llm.RoleUser, Content: u1.Content}},
+		a1Bubble1.ID: {{Role: llm.RoleAssistant, Content: a1Bubble1.Content}},
+		a1Bubble2.ID: {{Role: llm.RoleAssistant, Content: a1Bubble2.Content}},
+	}
+	turns := GroupHistoryTurns([]store.Message{u1, a1Carrier, a1Bubble1, a1Bubble2}, rendered)
+	if len(turns) != 1 {
+		t.Fatalf("expected multi-bubble turn grouped as 1 turn, got %d", len(turns))
+	}
+	if turns[0].MinSeq != 1 || turns[0].MaxSeq != 4 {
+		t.Fatalf("expected turn seq range [1..4], got [%d..%d]", turns[0].MinSeq, turns[0].MaxSeq)
+	}
+
+	built := BuildStructuredCompactionTranscript("", turns, nil, "Asia/Shanghai")
+	if _, forbidden := built.AllowedMsgIDs[a1Carrier.ID]; forbidden {
+		t.Fatalf("empty is_carrier ID MUST NOT enter AllowedMsgIDs")
+	}
+	for _, wantID := range []string{u1.ID, a1Bubble1.ID, a1Bubble2.ID} {
+		if _, ok := built.AllowedMsgIDs[wantID]; !ok {
+			t.Fatalf("expected real message ID %q in AllowedMsgIDs", wantID)
+		}
+	}
+	if strings.Contains(built.Transcript, a1Carrier.ID) {
+		t.Fatalf("empty is_carrier ID leaked into compaction transcript:\n%s", built.Transcript)
+	}
+	if !strings.Contains(built.Transcript, "第一条气泡") || !strings.Contains(built.Transcript, "第二条气泡") {
+		t.Fatalf("expected all visible multi-bubble replies in transcript:\n%s", built.Transcript)
+	}
+	if len(built.ActiveTodos) != 1 || built.ActiveTodos[0].Title != "核对 Valkey noeviction 参数" {
+		t.Fatalf("expected TodoItems on carrier preserved, got %+v", built.ActiveTodos)
+	}
+
+	// Sanitizer must strip hallucinated pointer to empty carrier while keeping visible bubble pointers.
+	raw := "结论：[msg:msg-a1-carrier | 2026-12-29 18:00] 与 [msg:msg-a1-b1 | 2026-12-29 18:00] 及 [msg:msg-a1-b2 | 2026-12-29 18:00]。"
+	sanitized, stats := ValidateAndSanitizeSummaryPointers(raw, built.AllowedMsgIDs, built.AllowedAttIDs, MaxCheckpointSummaryPointers)
+	if stats.StrippedHallucinated != 1 || stats.Kept != 2 || strings.Contains(sanitized, "msg-a1-carrier") {
+		t.Fatalf("expected empty carrier pointer stripped and both bubble pointers kept: stats=%+v out=%q", stats, sanitized)
+	}
+
+	// Deterministic checkpoint & 4-line summaries must also never point to empty carrier rows.
+	cp := BuildDeterministicCheckpointSummaryWithMeta("", turns, nil, "Asia/Shanghai", built.ActiveTodos, 600)
+	if strings.Contains(cp, a1Carrier.ID) {
+		t.Fatalf("deterministic checkpoint summary pointed to empty carrier:\n%s", cp)
+	}
+	four := BuildDeterministicFourLineSummary([]store.Message{u1, a1Carrier, a1Bubble1, a1Bubble2}, nil, "Asia/Shanghai", built.ActiveTodos, nil, 300)
+	if strings.Contains(four, a1Carrier.ID) {
+		t.Fatalf("deterministic 4-line summary pointed to empty carrier:\n%s", four)
+	}
+}

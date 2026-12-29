@@ -240,9 +240,10 @@ func TestCrossTier_V26_DynamicOAuthConnector_SSRFPrivateIP_AndNoSSE(t *testing.T
 	memCache := realtime.NewMemoryStateCache()
 	usageSvc := usage.NewService(memStore)
 	router := llm.NewRouter(memStore, usageSvc, nil)
-	router.RegisterProvider(protocol.ProviderAnthropic, fp)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
-	router.RegisterProvider(protocol.ProviderGemini, fp)
+	wrappedFP := wrapLegacySendMessageProvider(fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, wrappedFP)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrappedFP)
+	router.RegisterProvider(protocol.ProviderGemini, wrappedFP)
 	router.SetEmbedder(llm.NewFakeEmbedder(16))
 
 	// IMPORTANT: ConnectorMCPSafety is nil so REAL ssrfguard runs on every outbound request!

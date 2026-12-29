@@ -493,8 +493,13 @@ func buildPrecompactRenderedMap(
 					}
 				}
 			}
-			if strings.TrimSpace(remaining) != "" || len(expanded) == 0 {
+			if strings.TrimSpace(remaining) != "" {
 				expanded = append(expanded, llm.ChatMessage{Role: llm.RoleAssistant, Content: remaining})
+			}
+			if len(expanded) == 0 {
+				// PM-316 / V2.11: Never emit a hollow assistant message for empty is_carrier rows
+				// or abandoned unpaired tool steps.
+				continue
 			}
 			if len(clearMarks) > 0 && len(expanded) > 0 {
 				expanded, _ = chatctx.ReplayToolClearMarks(expanded, clearMarks, refIDByCallID)
