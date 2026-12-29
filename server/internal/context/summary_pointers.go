@@ -558,7 +558,7 @@ func BuildStructuredCompactionTranscript(
 	sb.WriteString("<dropped_turns>\n")
 	for _, trn := range dropped {
 		for _, m := range trn.Messages {
-			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+			if m.Role == protocol.MessageRoleSystemEvent || m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 				continue
 			}
 			if len(m.TodoItems) > 0 {
@@ -728,7 +728,7 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 	}
 	for _, trn := range dropped {
 		for _, m := range trn.Messages {
-			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
+			if m.Role == protocol.MessageRoleSystemEvent || m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
 				continue
 			}
 			txt := strings.TrimSpace(StripAllSummaryPointers(memory.ExtractPureUserText(m.Content)))
@@ -808,7 +808,7 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 
 	for _, trn := range dropped {
 		for _, m := range trn.Messages {
-			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
+			if m.Role == protocol.MessageRoleSystemEvent || m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
 				continue
 			}
 			if m.ID != "" {
@@ -930,7 +930,7 @@ func BuildDeterministicFourLineSummary(
 	)
 
 	for _, m := range msgs {
-		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
+		if m.Role == protocol.MessageRoleSystemEvent || m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
 			continue
 		}
 		if m.ID != "" {

@@ -1243,6 +1243,11 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 			delete(m.state.botConnectorOverride, key)
 		}
 	}
+	for id, srv := range m.state.mcpServers {
+		if srv.Scope == protocol.MCPScopeBot && srv.OwnerUserID != nil && *srv.OwnerUserID == userID && srv.BotID != nil && *srv.BotID == botID {
+			delete(m.state.mcpServers, id)
+		}
+	}
 	for id, ap := range m.state.toolApprovals {
 		if ap.UserID == userID && ap.BotID == botID {
 			delete(m.state.toolApprovals, id)

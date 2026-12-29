@@ -72,6 +72,7 @@ func cloneUserOAuthConn(c UserOAuthConnection) UserOAuthConnection {
 
 func cloneMCPServer(s MCPServer) MCPServer {
 	s.OwnerUserID = cloneStrPtr(s.OwnerUserID)
+	s.BotID = cloneStrPtr(s.BotID)
 	s.LastSyncedAt = cloneTimePtr(s.LastSyncedAt)
 	if s.DiscoveredTools != nil {
 		raw, _ := json.Marshal(s.DiscoveredTools)
@@ -484,7 +485,7 @@ func (m *MemoryStore) CreateMCPServer(_ context.Context, srv MCPServer) (MCPServ
 	if srv.ID == "" {
 		srv.ID = uuid.NewString()
 	}
-	if srv.Scope == protocol.MCPScopeUser {
+	if srv.Scope == protocol.MCPScopeUser || srv.Scope == protocol.MCPScopeBot {
 		srv.ForceReadOnly = false
 	}
 	if srv.Transport == "" {
@@ -538,12 +539,37 @@ func (m *MemoryStore) ListMCPServers(_ context.Context, scope protocol.MCPScope,
 	return out, nil
 }
 
+func (m *MemoryStore) ListBotMCPServers(_ context.Context, userID, botID string) ([]MCPServer, error) {
+	unlock := m.lock()
+	defer unlock()
+	out := make([]MCPServer, 0)
+	for _, srv := range m.state.mcpServers {
+		if srv.Scope != protocol.MCPScopeBot {
+			continue
+		}
+		if srv.OwnerUserID == nil || *srv.OwnerUserID != userID {
+			continue
+		}
+		if srv.BotID == nil || *srv.BotID != botID {
+			continue
+		}
+		out = append(out, cloneMCPServer(srv))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
 func (m *MemoryStore) CountUserMCPServers(_ context.Context, userID string) (int, error) {
 	unlock := m.lock()
 	defer unlock()
 	count := 0
 	for _, srv := range m.state.mcpServers {
-		if srv.Scope == protocol.MCPScopeUser && srv.OwnerUserID != nil && *srv.OwnerUserID == userID {
+		if (srv.Scope == protocol.MCPScopeUser || srv.Scope == protocol.MCPScopeBot) && srv.OwnerUserID != nil && *srv.OwnerUserID == userID {
 			count++
 		}
 	}
@@ -557,7 +583,7 @@ func (m *MemoryStore) UpdateMCPServer(_ context.Context, srv MCPServer) (MCPServ
 	if !ok {
 		return MCPServer{}, ErrNotFound
 	}
-	if srv.Scope == protocol.MCPScopeUser {
+	if srv.Scope == protocol.MCPScopeUser || srv.Scope == protocol.MCPScopeBot {
 		srv.ForceReadOnly = false
 	}
 	srv.CreatedAt = existing.CreatedAt

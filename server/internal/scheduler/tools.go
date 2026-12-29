@@ -315,13 +315,15 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 			err := fmt.Errorf("schedule_id is required")
 			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
 		}
-		if err := p.svc.DeleteSchedule(ctx, execCtx.UserID, strings.TrimSpace(args.ScheduleID)); err != nil {
+		deleted, err := p.svc.DeleteScheduleReturning(ctx, execCtx.UserID, strings.TrimSpace(args.ScheduleID))
+		if err != nil {
 			return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
 		}
-		raw, _ := json.Marshal(map[string]any{"ok": true, "deleted_id": strings.TrimSpace(args.ScheduleID)})
+		title := effectiveScheduleEventTitle(deleted.Title, deleted.Instruction)
+		raw, _ := json.Marshal(map[string]any{"ok": true, "deleted_id": deleted.ID, "title": title})
 		return agent.ToolExecutionResult{
 			Content: string(raw),
-			Summary: "已删除定时提醒",
+			Summary: fmt.Sprintf("已删除提醒「%s」", title),
 		}, nil
 
 	case "schedule_list":

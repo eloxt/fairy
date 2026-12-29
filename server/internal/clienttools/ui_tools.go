@@ -60,10 +60,9 @@ func serverInteractiveUIAllowed(execCtx agent.ExecutionContext) bool {
 }
 
 func richClientUIAllowed(execCtx agent.ExecutionContext) bool {
-	// V2.7: Expose rich UI tools strictly by persisted bot.AllowClientTools (and interactive mode),
-	// never by transient live ClientCapabilities.UIRich, so tools[] stays byte-identical across
-	// partial-capability / offline / reconnect transitions.
-	return !execCtx.IsScheduled && !execCtx.Unattended && execCtx.AllowClientTools
+	// V2.16: Rich UI tools are always exposed in interactive turns (!IsScheduled && !Unattended),
+	// independent of transient live ClientCapabilities.UIRich or legacy AllowClientTools flags.
+	return !execCtx.IsScheduled && !execCtx.Unattended
 }
 
 func (p *UIToolProvider) Definitions(ctx context.Context, execCtx agent.ExecutionContext) []llm.ToolDefinition {

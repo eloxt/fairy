@@ -8,9 +8,31 @@ import (
 type MessageRole string
 
 const (
-	MessageRoleUser      MessageRole = "user"
-	MessageRoleAssistant MessageRole = "assistant"
+	MessageRoleUser        MessageRole = "user"
+	MessageRoleAssistant   MessageRole = "assistant"
+	MessageRoleSystemEvent MessageRole = "system_event"
 )
+
+type SystemEventType string
+
+const (
+	SystemEventScheduleChanged SystemEventType = "schedule_changed"
+)
+
+type ScheduleEventAction string
+
+const (
+	ScheduleEventCreated ScheduleEventAction = "created"
+	ScheduleEventUpdated ScheduleEventAction = "updated"
+	ScheduleEventDeleted ScheduleEventAction = "deleted"
+)
+
+type SystemEventDTO struct {
+	Type       SystemEventType     `json:"type"`
+	Action     ScheduleEventAction `json:"action,omitempty"`
+	ScheduleID string              `json:"schedule_id,omitempty"`
+	Title      string              `json:"title,omitempty"`
+}
 
 type MessageStatus string
 
@@ -123,6 +145,7 @@ type MessageDTO struct {
 	Attachments         []AttachmentDTO       `json:"attachments,omitempty"`
 	Approvals           []ToolApprovalDTO     `json:"approvals,omitempty"`
 	Questions           []ToolQuestionDTO     `json:"questions,omitempty"`
+	SystemEvent         *SystemEventDTO       `json:"system_event,omitempty"`
 	TokenCount          int                   `json:"token_count"`
 	CreatedAt           time.Time             `json:"created_at"`
 	UpdatedAt           time.Time             `json:"updated_at"`

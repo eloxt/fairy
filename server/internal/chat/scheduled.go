@@ -125,6 +125,77 @@ func (s *Service) PostSystemAssistantMessage(ctx context.Context, userID, botID,
 	return dto, nil
 }
 
+// PostScheduleSystemEvent inserts a centered borderless system_event timeline entry
+// (e.g. schedule created/updated/deleted) without updating bots.last_message_* or unread_count,
+// and strictly excluded from all LLM context assembly, search, compaction, and memory pipelines.
+func (s *Service) PostScheduleSystemEvent(ctx context.Context, userID, botID string, evt protocol.SystemEventDTO) (protocol.MessageDTO, error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(botID) == "" {
+		return protocol.MessageDTO{}, nil
+	}
+	now := s.now()
+	evtCopy := evt
+	var (
+		savedMsg store.Message
+		dto      protocol.MessageDTO
+		seq      int64
+	)
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if _, err := tx.GetBotByID(ctx, userID, botID); err != nil {
+			return err
+		}
+		var txErr error
+		savedMsg, txErr = tx.CreateMessage(ctx, store.Message{
+			ID:                  uuid.NewString(),
+			BotID:               botID,
+			UserID:              userID,
+			Role:                protocol.MessageRoleSystemEvent,
+			Content:             "",
+			Status:              protocol.MessageStatusCompleted,
+			ParentUserMessageID: nil,
+			TopicSegmentID:      nil,
+			RunID:               nil,
+			BubbleIndex:         0,
+			IsCarrier:           false,
+			SystemEvent:         &evtCopy,
+			TokenCount:          0,
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		})
+		if txErr != nil {
+			return txErr
+		}
+
+		// Intentionally do NOT call UpdateBotLastMessage so sidebar preview, sort order,
+		// and unread badge count remain completely undisturbed.
+		dto = savedMsg.ToDTO()
+		raw, _ := json.Marshal(dto)
+		seq, txErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+			UserID:     userID,
+			EntityType: protocol.SyncEntityMessage,
+			EntityID:   savedMsg.ID,
+			Op:         protocol.SyncOpUpsert,
+			Payload:    raw,
+		})
+		return txErr
+	})
+	if err != nil {
+		return protocol.MessageDTO{}, err
+	}
+
+	if s.bus != nil {
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventMessageCreated,
+			UserID:    userID,
+			ChangeSeq: seq,
+			Data: protocol.MessageCreatedEventData{
+				BotID:   botID,
+				Message: dto,
+			},
+		})
+	}
+	return dto, nil
+}
+
 // ExecuteScheduledTurn runs a proactive unattended scheduled routine for a bot.
 // It acquires the bot's single-flight lock (returning ErrBotBusy immediately if busy),
 // bills all LLM calls under call_type="scheduled_run", allows read-only external tools,

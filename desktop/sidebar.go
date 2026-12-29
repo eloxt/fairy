@@ -224,20 +224,20 @@ func renderSidebar(sh *ShellUI) {
 		ui.OnCleanup(func() { dnd.setScrollContainer(ui.Element{}, nil) })
 		sv.Children(func() {
 			ui.Show(compactMemo, func() {
-				// 88px Icon-Only Compact Rail: optional 0-pinned dropzone + centered 48x48 capsules + 36px/30px hairlines
+				// 92px Icon-Only Compact Rail: optional 0-pinned dropzone + centered 54x54 capsules + 36px/30px hairlines
 				ui.Column().Style(
 					s.Width(s.Fill),
 					s.Padding(4, 0, 10, 0),
-					s.Gap(4),
+					s.Gap(8),
 					s.Align(s.Center),
 				).Children(func() {
-					// P2-1: 0-pinned dropzone in 88px compact rail when user drags a bot
+					// P2-1: 0-pinned dropzone in 92px compact rail when user drags a bot
 					ui.Show(func() bool {
 						return len(layoutMemo.Get().PinnedIDs) == 0 && dnd.State.Get().Active
 					}, func() {
 						dz := ui.Box().Label("置顶落区").Tooltip("拖到此处置顶").Style(
-							s.Size(52, 44),
-							s.Radius(14),
+							s.Size(56, 48),
+							s.Radius(16),
 							s.BorderWidth(1.5),
 							s.BorderStyle(s.Dashed),
 							s.Align(s.Center),
@@ -279,7 +279,7 @@ func renderSidebar(sh *ShellUI) {
 							ui.Box().Style(
 								s.Width(e.DividerWidth),
 								s.Height(1),
-								s.Margin(4, 0),
+								s.Margin(6, 0),
 								s.Background(compactRailHairlineColor()),
 								s.AlignSelf(s.Center),
 								s.NoShrink(true),
@@ -295,14 +295,14 @@ func renderSidebar(sh *ShellUI) {
 			})
 		})
 
-		// Bottom Footer — ZERO top divider border in both expanded & 88px compact rail modes!
+		// Bottom Footer — ZERO top divider border in both expanded & 92px compact rail modes!
 		ui.Show(compactMemo, func() {
-			// Compact 88px rail footer: vertical minimalist borderless stack: + -> 🔍 -> ⊞ (Admin/Owner only) -> 32px user avatar
+			// Compact 92px rail footer: vertical minimalist borderless stack: + -> 🔍 -> ⊞ (Admin/Owner only) -> 32px user avatar
 			ui.Column().Style(
 				s.Width(s.Fill),
 				s.Padding(6, 0, 14, 0),
 				s.Align(s.Center),
-				s.Gap(4),
+				s.Gap(6),
 				s.NoShrink(true),
 			).Children(func() {
 				renderRailIconBtn(sh, "新建助手", "新建助手 ("+sh.ShortcutLabel("⌘N", "Ctrl+N")+")", "plus", svgPlus, 17, func() {
@@ -517,7 +517,7 @@ func renderExpandedSidebarBody(
 	).Children(func() {
 		// Search Filter Mode: flatten all matching bots (ignoring collapse state)
 		ui.Show(func() bool { return layoutMemo.Get().Searching }, func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 8), s.Gap(2)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 10), s.Gap(4)).Children(func() {
 				ui.For(searchMatchIDsMemo, func(id string) string { return id }, func(botID string) {
 					renderSidebarBotRow(sh, botID, botMapMemo, dnd, compactMemo)
 				})
@@ -532,13 +532,13 @@ func renderExpandedSidebarBody(
 				})
 			})
 		}, func() {
-			// 1. Empty Pin Dropzone: slides in smoothly (58px dashed) when 0 pinned bots exist and user drags a bot
+			// 1. Empty Pin Dropzone: slides in smoothly (64px dashed) when 0 pinned bots exist and user drags a bot
 			ui.Show(func() bool {
 				return len(pinnedIDsMemo.Get()) == 0 && dnd.State.Get().Active
 			}, func() {
 				dzWrap := ui.Box().Style(
 					s.Width(s.Fill),
-					s.Padding(0, 10, 10, 10),
+					s.Padding(2, 12, 14, 12),
 					ui.Animate(&ui.Transition{Opacity: true, Animation: animDropzone160}),
 					s.Enter(s.Collapse(true), s.Opacity(0)),
 					s.Exit(s.Collapse(true), s.Opacity(0)),
@@ -546,8 +546,8 @@ func renderExpandedSidebarBody(
 				dzWrap.Children(func() {
 					dz := ui.Box().Label("置顶落区").Style(
 						s.Width(s.Fill),
-						s.Height(58),
-						s.Radius(14),
+						s.Height(64),
+						s.Radius(15),
 						s.BorderWidth(1.5),
 						s.BorderStyle(s.Dashed),
 						s.Align(s.Center),
@@ -583,7 +583,7 @@ func renderExpandedSidebarBody(
 				})
 			})
 
-			// 2. Top Independent Pinned Large-Icon Grid (ZERO title, ZERO bottom divider, 10px bottom gap)
+			// 2. Top Independent Pinned Large-Icon Grid (ZERO title, ZERO bottom divider, 14px bottom gap)
 			ui.Show(func() bool { return len(pinnedIDsMemo.Get()) > 0 }, func() {
 				renderPinnedIconGrid(sh, pinnedIDsMemo, botMapMemo, dnd, compactMemo, effectiveWidth)
 			})
@@ -612,7 +612,7 @@ func renderExpandedSidebarBody(
 				}, func() {
 					ui.Box().Style(
 						s.Width(s.Fill),
-						s.Padding(10, 12, 6, 12),
+						s.Padding(12, 14, 8, 14),
 					).Children(func() {
 						ui.Box().Style(
 							s.Width(s.Fill),
@@ -623,8 +623,8 @@ func renderExpandedSidebarBody(
 				})
 				ui.Column().Style(
 					s.Width(s.Fill),
-					s.Padding(0, 8),
-					s.Gap(2),
+					s.Padding(0, 10),
+					s.Gap(4),
 					s.Dynamic(func() s.Attr {
 						if len(ungroupedIDsMemo.Get()) == 0 && dnd.State.Get().Active {
 							return s.MinHeight(36)
@@ -670,8 +670,8 @@ func renderPinnedIconGrid(
 
 	ui.Box().Label("置顶助手网格").Style(
 		s.Width(s.Fill),
-		s.Padding(0, pinnedGridHorizontalPadPx, 10, pinnedGridHorizontalPadPx),
-		s.Radius(14),
+		s.Padding(2, pinnedGridHorizontalPadPx, 14, pinnedGridHorizontalPadPx),
+		s.Radius(15),
 		s.Dynamic(func() s.Attr {
 			if dnd.State.Get().Active && dnd.State.Get().Target.Kind == dropZonePinned {
 				return s.Of(s.BorderWidth(pinnedGridBorderPx), s.BorderColor(dragAccentBlueColor()))
@@ -730,11 +730,11 @@ func renderPinnedBotTile(
 		Label(func() string { return "置顶助手 " + metaMemo.Get().Name }).
 		Style(
 			s.NoShrink(true),
-			s.Radius(14),
-			s.Padding(10, 6, 8, 6),
+			s.Radius(15),
+			s.Padding(11, 6, 9, 6),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Gap(6),
+			s.Gap(7),
 			s.BorderWidth(1),
 			s.Pressed(s.Scale(0.97)),
 			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
@@ -787,7 +787,11 @@ func renderPinnedBotTile(
 			})
 		})
 
-		// Large scene-symbol icon (46px in 2-col, 40-44px in 3-col) + top-right 8px status dot with 2px cutout ring
+		// Large scene-symbol avatar (52px in 2-col [SVG 44], 48px in 3-col [SVG 40]) via unified renderBotAvatarView
+		isThreeColMemo := ui.NewMemo(func() bool {
+			cols, _ := pinnedGridLayout(effectiveWidth.Get(), len(pinnedIDsMemo.Get()))
+			return cols >= 3
+		})
 		ui.Box().Style(
 			s.Align(s.Center),
 			s.Justify(s.Center),
@@ -795,22 +799,29 @@ func renderPinnedBotTile(
 			s.GroupHover(s.Scale(1.05)),
 			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
 			s.Dynamic(func() s.Attr {
-				_, sz := pinnedGridLayout(effectiveWidth.Get(), len(pinnedIDsMemo.Get()))
-				return s.Size(sz)
+				if isThreeColMemo.Get() {
+					return s.Size(48)
+				}
+				return s.Size(52)
 			}),
 		).Children(func() {
-			ui.Icon(func() *ui.SVG {
-				return botAvatarSVG(metaMemo.Get().AvatarIcon)
-			}).Style(
-				s.NoShrink(true),
-				s.Dynamic(func() s.Attr {
-					_, sz := pinnedGridLayout(effectiveWidth.Get(), len(pinnedIDsMemo.Get()))
-					return s.Of(
-						s.Size(sz-4),
-						s.TextColor(botIconColorForID(metaMemo.Get().AvatarColor)),
-					)
-				}),
-			)
+			ui.Show(isThreeColMemo, func() {
+				renderBotAvatarView(BotAvatarProps{
+					Scene:         AvatarSceneSidebarPinned,
+					ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
+					ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
+					BoxSize:       48,
+					IconSize:      40,
+				})
+			}, func() {
+				renderBotAvatarView(BotAvatarProps{
+					Scene:         AvatarSceneSidebarPinned,
+					ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
+					ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
+					BoxSize:       52,
+					IconSize:      44,
+				})
+			})
 			// Top-right badge: streaming takes priority over unread; cutout border dynamically tracks card fill
 			ui.Show(streamingMemo, func() {
 				ui.Box().Label("生成中").Tooltip("生成中").Style(
@@ -902,7 +913,7 @@ func renderSidebarSectionGroup(
 
 	secContainer := ui.Column().Style(
 		s.Width(s.Fill),
-		s.MarginTop(8),
+		s.MarginTop(14),
 		s.Radius(10),
 		s.Dynamic(func() s.Attr {
 			st := dnd.State.Get()
@@ -916,13 +927,13 @@ func renderSidebarSectionGroup(
 	ui.OnCleanup(func() { dnd.unregisterSectionBoxEl(secID) })
 
 	secContainer.Children(func() {
-		// Minimalist Section Header (26px height, 12px h-pad, 10px chevron + 6px gap + 11.5px Medium name, NO count/+/edit buttons)
+		// Minimalist Section Header (30px height, 14px h-pad, 10px chevron + 6px gap + 12px Medium name, NO count/+/edit buttons)
 		hdr := ui.Row().Group().
 			Label(func() string { return "分组 " + secMemo.Get().Name }).
 			Style(
 				s.Width(s.Fill),
-				s.Height(26),
-				s.Padding(0, 12),
+				s.Height(30),
+				s.Padding(0, 14),
 				s.Align(s.Center),
 				s.Gap(6),
 				s.Radius(8),
@@ -954,7 +965,7 @@ func renderSidebarSectionGroup(
 				s.GroupHover(s.TextColor(sectionHeaderHoverColor())),
 			)
 			ui.Text(func() string { return secMemo.Get().Name }).Style(
-				s.FontSize(11.5),
+				s.FontSize(12),
 				s.FontWeight(s.Medium),
 				s.TextColor(sectionHeaderTextColor()),
 				s.GroupHover(s.TextColor(sectionHeaderHoverColor())),
@@ -967,8 +978,8 @@ func renderSidebarSectionGroup(
 		ui.Show(func() bool { return !collapsedMemo.Get() }, func() {
 			ui.Column().Style(
 				s.Width(s.Fill),
-				s.Padding(2, 8, 2, 8),
-				s.Gap(2),
+				s.Padding(2, 10, 2, 10),
+				s.Gap(4),
 			).Children(func() {
 				ui.For(memberIDsMemo, func(id string) string { return id }, func(botID string) {
 					renderSidebarBotRow(sh, botID, botMapMemo, dnd, compactMemo)
@@ -997,9 +1008,9 @@ func renderSidebarBotRow(
 	row := ui.Row().Group().
 		Style(
 			s.Width(s.Fill),
-			s.Padding(8, 10),
-			s.Gap(10),
-			s.Radius(12),
+			s.Padding(10, 12),
+			s.Gap(12),
+			s.Radius(13),
 			s.Align(s.Center),
 			s.Justify(s.Start),
 			s.BorderWidth(1),
@@ -1057,7 +1068,7 @@ func renderSidebarBotRow(
 				s.Position(s.Absolute),
 				s.Left(2),
 				s.Width(3),
-				s.Height(18),
+				s.Height(22),
 				s.Radius(99),
 				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
@@ -1069,32 +1080,30 @@ func renderSidebarBotRow(
 			).PassThrough(true)
 		}
 
-		// 32x32 avatar container with 24x24 scene-symbol icon
+		// 40x40 avatar container (28x28 scene-symbol icon) via unified renderBotAvatarView
 		ui.Box().Style(
-			s.Size(32),
+			s.Size(40),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.NoShrink(true),
 			s.GroupHover(s.Scale(1.05)),
 			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
 		).Children(func() {
-			ui.Icon(func() *ui.SVG {
-				return botAvatarSVG(metaMemo.Get().AvatarIcon)
-			}).Style(
-				s.Size(24),
-				s.NoShrink(true),
-				s.Dynamic(func() s.Attr {
-					return s.TextColor(botIconColorForID(metaMemo.Get().AvatarColor))
-				}),
-			)
+			renderBotAvatarView(BotAvatarProps{
+				Scene:         AvatarSceneSidebarRow,
+				ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
+				ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
+				BoxSize:       40,
+				IconSize:      28,
+			})
 		})
 
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
 				ui.Text(func() string {
 					return metaMemo.Get().Name
 				}).Style(
-					s.FontSize(13.5),
+					s.FontSize(14),
 					s.FontWeight(s.Semibold),
 					s.TextColor(s.Palette.Text),
 					s.SingleLine(true),
@@ -1123,7 +1132,7 @@ func renderSidebarBotRow(
 				ui.Text(func() string {
 					return truncateText(metaMemo.Get().LastMessagePreview, 24)
 				}).Style(
-					s.FontSize(11.8),
+					s.FontSize(12),
 					s.TextColor(s.Palette.TextMuted),
 					s.SingleLine(true),
 					s.Width(s.Fill),
@@ -1162,8 +1171,8 @@ func renderCompactRailBotItem(
 			return m.Name
 		}).
 		Style(
-			s.Size(48),
-			s.Radius(14),
+			s.Size(54),
+			s.Radius(16),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.BorderWidth(1),
@@ -1219,7 +1228,7 @@ func renderCompactRailBotItem(
 				s.Position(s.Absolute),
 				s.Left(2),
 				s.Width(3),
-				s.Height(18),
+				s.Height(22),
 				s.Radius(99),
 				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
@@ -1232,22 +1241,20 @@ func renderCompactRailBotItem(
 		}
 
 		ui.Box().Style(
-			s.Size(36),
+			s.Size(42),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.NoShrink(true),
 			s.GroupHover(s.Scale(1.05)),
 			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
 		).Children(func() {
-			ui.Icon(func() *ui.SVG {
-				return botAvatarSVG(metaMemo.Get().AvatarIcon)
-			}).Style(
-				s.Size(34),
-				s.NoShrink(true),
-				s.Dynamic(func() s.Attr {
-					return s.TextColor(botIconColorForID(metaMemo.Get().AvatarColor))
-				}),
-			)
+			renderBotAvatarView(BotAvatarProps{
+				Scene:         AvatarSceneSidebarCompact,
+				ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
+				ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
+				BoxSize:       42,
+				IconSize:      34,
+			})
 			ui.Show(func() bool {
 				return streamingMemo.Get() || metaMemo.Get().UnreadCount > 0
 			}, func() {
@@ -1408,7 +1415,7 @@ func renderSidebarResizer(sh *ShellUI) {
 		// 8px centered invisible hit area (-3.5px left, +3.5px right of the 1px hairline)
 		grip := ui.Box().
 			Label("调整侧边栏宽度").
-			Tooltip("拖拽调整宽度（<148px 切仅图标 · 双击复位 240px）").
+			Tooltip("拖拽调整宽度（<156px 切仅图标 · 双击复位 260px）").
 			Style(
 				s.Position(s.Absolute),
 				s.Top(0),
@@ -1713,7 +1720,7 @@ func renderSidebarDeleteBotDialog(sh *ShellUI) {
 			}
 			return "删除助手？"
 		},
-		"删除该助手将同时永久清空其所有聊天记录与该助手专属记忆（不影响您的全局个人画像与其他助手）。此操作不可撤销。",
+		"删除该助手将同时永久清空其所有聊天记录、该助手专属记忆与该助手专属外部连接（不影响您的全局个人画像、通用外部连接与其他助手）。此操作不可撤销。",
 		ui.AlertButton{Label: "取消"},
 		ui.AlertButton{
 			Label:       "确认删除",

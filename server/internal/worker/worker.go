@@ -526,6 +526,9 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 	}
 	userPrompt.WriteString("## Conversation Transcript\n")
 	for _, m := range msgs {
+		if m.Role == protocol.MessageRoleSystemEvent {
+			continue
+		}
 		if m.Seq > maxSeq {
 			maxSeq = m.Seq
 		}
@@ -782,7 +785,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 
 	msgIDs := make([]string, 0, len(msgs))
 	for _, m := range msgs {
-		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+		if m.Role == protocol.MessageRoleSystemEvent || m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
 		}
 		msgIDs = append(msgIDs, m.ID)
@@ -832,7 +835,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 	allowedMsgIDs, allowedAttIDs := chatctx.ExtractValidatedPointerIDs(sanitizedCompaction)
 	loc, _ := chatctx.LoadLocationOrDefault(activeTZ)
 	for _, m := range msgs {
-		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+		if m.Role == protocol.MessageRoleSystemEvent || m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
 		}
 		if isRegularInteractiveMessage(m) {

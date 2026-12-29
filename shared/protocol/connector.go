@@ -28,6 +28,7 @@ type MCPScope string
 const (
 	MCPScopeGlobal MCPScope = "global"
 	MCPScopeUser   MCPScope = "user"
+	MCPScopeBot    MCPScope = "bot"
 )
 
 type MCPTransport string
@@ -166,6 +167,7 @@ type PersonalMCPPolicyDTO struct {
 type MCPServerDTO struct {
 	ID               string       `json:"id"`
 	Scope            MCPScope     `json:"scope"`
+	BotID            *string      `json:"bot_id,omitempty"`
 	Name             string       `json:"name"`
 	Description      string       `json:"description"`
 	EndpointURL      string       `json:"endpoint_url"`
@@ -187,6 +189,13 @@ type MCPServerDTO struct {
 
 type ListMCPServersResponse struct {
 	Servers []MCPServerDTO `json:"servers"`
+}
+
+type BotMCPServersResponse struct {
+	BotID              string               `json:"bot_id"`
+	PersonalPolicy     PersonalMCPPolicyDTO `json:"personal_policy"`
+	TotalPersonalCount int                  `json:"total_personal_count"`
+	Servers            []MCPServerDTO       `json:"servers"`
 }
 
 type CreateMCPServerRequest struct {
@@ -270,10 +279,11 @@ type SyncOAuthConnectorToolsResponse struct {
 }
 
 type ConnectionsOverviewResponse struct {
-	OAuthConnectors    []UserOAuthConnectorItemDTO `json:"oauth_connectors"`
-	SharedMCPServers   []MCPServerDTO              `json:"shared_mcp_servers"`
-	PersonalMCPServers []MCPServerDTO              `json:"personal_mcp_servers"`
-	PersonalPolicy     PersonalMCPPolicyDTO        `json:"personal_policy"`
+	OAuthConnectors       []UserOAuthConnectorItemDTO `json:"oauth_connectors"`
+	SharedMCPServers      []MCPServerDTO              `json:"shared_mcp_servers"`
+	PersonalMCPServers    []MCPServerDTO              `json:"personal_mcp_servers"`
+	PersonalPolicy        PersonalMCPPolicyDTO        `json:"personal_policy"`
+	TotalPersonalMCPCount int                         `json:"total_personal_mcp_count,omitempty"`
 }
 
 type StartOAuthResponse struct {

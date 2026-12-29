@@ -80,9 +80,15 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/me/mcp-servers/test", activeUser(h.handleUserTestMCPServerConfig))
 	mux.Handle("POST /v1/connections/mcp-servers/test", activeUser(h.handleUserTestMCPServerConfig))
 
-	// Per-Bot External Connector Overrides
+	// Per-Bot External Connector Overrides (rolling-upgrade compatibility) & Bot-Exclusive MCP Servers (V2.16)
 	mux.Handle("GET /v1/bots/{id}/connectors", activeUser(h.handleListBotConnectors))
 	mux.Handle("PUT /v1/bots/{id}/connectors/{source_key}", activeUser(h.handleUpdateBotConnector))
+	mux.Handle("GET /v1/bots/{id}/mcp-servers", activeUser(h.handleBotListMCPServers))
+	mux.Handle("POST /v1/bots/{id}/mcp-servers", activeUser(h.handleBotCreateMCPServer))
+	mux.Handle("PATCH /v1/bots/{id}/mcp-servers/{server_id}", activeUser(h.handleBotUpdateMCPServer))
+	mux.Handle("DELETE /v1/bots/{id}/mcp-servers/{server_id}", activeUser(h.handleBotDeleteMCPServer))
+	mux.Handle("POST /v1/bots/{id}/mcp-servers/{server_id}/test", activeUser(h.handleBotTestMCPServer))
+	mux.Handle("POST /v1/bots/{id}/mcp-servers/test", activeUser(h.handleBotTestMCPServerConfig))
 }
 
 func (h *Handler) handleAdminListOAuthApps(w http.ResponseWriter, r *http.Request) {
@@ -411,6 +417,80 @@ func (h *Handler) handleUpdateBotConnector(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	resp, err := h.svc.SetBotConnectorEnabled(r.Context(), p.UserID, r.PathValue("id"), r.PathValue("source_key"), req.IsEnabled)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleBotListMCPServers(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	resp, err := h.svc.ListBotMCPServers(r.Context(), p.UserID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleBotCreateMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.CreateMCPServerRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.CreateBotMCPServer(r.Context(), p.UserID, r.PathValue("id"), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusCreated, resp)
+}
+
+func (h *Handler) handleBotUpdateMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.UpdateMCPServerRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpdateBotMCPServer(r.Context(), p.UserID, r.PathValue("id"), r.PathValue("server_id"), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleBotDeleteMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	if err := h.svc.DeleteBotMCPServer(r.Context(), p.UserID, r.PathValue("id"), r.PathValue("server_id")); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleBotTestMCPServer(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	resp, err := h.svc.TestBotMCPServer(r.Context(), p.UserID, r.PathValue("id"), r.PathValue("server_id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleBotTestMCPServerConfig(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.TestMCPServerRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.TestBotMCPServerConfig(r.Context(), p.UserID, r.PathValue("id"), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

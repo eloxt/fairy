@@ -185,8 +185,10 @@ func TestV25A_EndToEnd_SilentMonitor_TimeClues_ScheduledSend_429_And_MemorySleep
 		Data protocol.ListMessagesResponse `json:"data"`
 	}
 	_ = json.Unmarshal(msgsBody, &msgList)
-	if len(msgList.Data.Messages) != 0 {
-		t.Fatalf("expected ZERO messages persisted after silent NO_OUTPUT run, got %+v", msgList.Data.Messages)
+	for _, m := range msgList.Data.Messages {
+		if m.Role != protocol.MessageRoleSystemEvent {
+			t.Fatalf("expected ZERO non-system_event messages persisted after silent NO_OUTPUT run, got %+v", msgList.Data.Messages)
+		}
 	}
 
 	listSchedResp, listSchedBody := doJSONWithHeaders(t, srv.URL, http.MethodGet, "/v1/schedules?bot_id="+botID, adminToken, nil, nil)
@@ -233,10 +235,16 @@ func TestV25A_EndToEnd_SilentMonitor_TimeClues_ScheduledSend_429_And_MemorySleep
 		t.Fatalf("expected sanitized notification summary in schedule_triggered preview, got %q", triggeredPreview)
 	}
 
-	// Verify persisted assistant message does NOT contain <fairy_notification>.
+	// Verify persisted assistant message does NOT contain <fairy_notification> (V2.16 also persists schedule_changed system_event).
 	_, msgsBody2 := doJSONWithHeaders(t, srv.URL, http.MethodGet, "/v1/bots/"+botID+"/messages", adminToken, nil, nil)
 	_ = json.Unmarshal(msgsBody2, &msgList)
-	if len(msgList.Data.Messages) != 1 || strings.Contains(msgList.Data.Messages[0].Content, "fairy_notification") {
+	var assistantMsgs []protocol.MessageDTO
+	for _, m := range msgList.Data.Messages {
+		if m.Role == protocol.MessageRoleAssistant {
+			assistantMsgs = append(assistantMsgs, m)
+		}
+	}
+	if len(assistantMsgs) != 1 || strings.Contains(assistantMsgs[0].Content, "fairy_notification") {
 		t.Fatalf("expected clean assistant message without notification tag, got %+v", msgList.Data.Messages)
 	}
 

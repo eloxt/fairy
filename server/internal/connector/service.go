@@ -859,12 +859,17 @@ func (s *Service) GetUserConnectionsOverview(ctx context.Context, userID string)
 	if err != nil {
 		return protocol.ConnectionsOverviewResponse{}, err
 	}
+	totalPersonalCount, err := s.store.CountUserMCPServers(ctx, userID)
+	if err != nil {
+		return protocol.ConnectionsOverviewResponse{}, err
+	}
 
 	return protocol.ConnectionsOverviewResponse{
-		OAuthConnectors:    oauthItems,
-		SharedMCPServers:   sharedDTOs,
-		PersonalMCPServers: personalDTOs,
-		PersonalPolicy:     policy,
+		OAuthConnectors:       oauthItems,
+		SharedMCPServers:      sharedDTOs,
+		PersonalMCPServers:    personalDTOs,
+		PersonalPolicy:        policy,
+		TotalPersonalMCPCount: totalPersonalCount,
 	}, nil
 }
 
@@ -1759,14 +1764,18 @@ func (s *Service) callUserOAuthMCPTool(ctx context.Context, userID string, app s
 	return text, summary, isErr, nil
 }
 
-// --- Remote MCP Management (Admin Global & User Personal) ---
+// --- Remote MCP Management (Admin Global, User Personal & Bot-Exclusive) ---
+
+func isUserOwnedMCPScope(scope protocol.MCPScope) bool {
+	return scope == protocol.MCPScopeUser || scope == protocol.MCPScopeBot
+}
 
 func (s *Service) mcpSSRFOptions(scope protocol.MCPScope, allowPrivateIP bool) ssrfguard.Options {
 	opts := ssrfguard.Options{
 		AllowPrivate:        allowPrivateIP,
 		AllowHTTPForPrivate: allowPrivateIP,
 		AllowInsecureHTTP:   false,
-		DisableProxy:        scope == protocol.MCPScopeUser || allowPrivateIP,
+		DisableProxy:        isUserOwnedMCPScope(scope) || allowPrivateIP,
 		Timeout:             mcpclient.DefaultCallTimeout,
 	}
 	if s.mcpSafetyOverride != nil {
@@ -1784,8 +1793,8 @@ func (s *Service) mcpSSRFOptions(scope protocol.MCPScope, allowPrivateIP bool) s
 			}
 		}
 	}
-	// Personal MCP never routes through HTTP_PROXY.
-	if scope == protocol.MCPScopeUser {
+	// Personal & bot-exclusive MCP never route through HTTP_PROXY.
+	if isUserOwnedMCPScope(scope) {
 		opts.DisableProxy = true
 	}
 	return opts
@@ -1825,7 +1834,7 @@ func (s *Service) ListAdminMCPServers(ctx context.Context) (protocol.ListMCPServ
 }
 
 func (s *Service) CreateAdminMCPServer(ctx context.Context, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
-	srv, err := s.buildNewMCPServer(protocol.MCPScopeGlobal, nil, req)
+	srv, err := s.buildNewMCPServer(protocol.MCPScopeGlobal, nil, nil, req)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
@@ -1904,7 +1913,7 @@ func (s *Service) TestAdminMCPServer(ctx context.Context, id string) (protocol.T
 }
 
 func (s *Service) TestAdminMCPServerConfig(ctx context.Context, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
-	srv, err := s.buildEphemeralTestMCPServer(ctx, protocol.MCPScopeGlobal, "", req)
+	srv, err := s.buildEphemeralTestMCPServer(ctx, protocol.MCPScopeGlobal, "", "", req)
 	if err != nil {
 		return protocol.TestMCPServerResponse{}, err
 	}
@@ -1954,7 +1963,7 @@ func (s *Service) CreateUserMCPServer(ctx context.Context, userID string, req pr
 	}
 	req.ForceReadOnly = false // personal MCP can never bypass write confirmation via force_read_only
 	uid := userID
-	srv, err := s.buildNewMCPServer(protocol.MCPScopeUser, &uid, req)
+	srv, err := s.buildNewMCPServer(protocol.MCPScopeUser, &uid, nil, req)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
@@ -2045,7 +2054,188 @@ func (s *Service) TestUserMCPServerConfig(ctx context.Context, userID string, re
 		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
 	}
 	req.ForceReadOnly = false
-	srv, err := s.buildEphemeralTestMCPServer(ctx, protocol.MCPScopeUser, userID, req)
+	srv, err := s.buildEphemeralTestMCPServer(ctx, protocol.MCPScopeUser, userID, "", req)
+	if err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	return s.runMCPStatelessTest(ctx, srv)
+}
+
+// --- Bot-Exclusive Remote MCP Management (V2.16) ---
+
+func (s *Service) getOwnedBotMCPServer(ctx context.Context, userID, botID, serverID string) (store.MCPServer, error) {
+	if _, err := s.store.GetBotByID(ctx, userID, botID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.MCPServer{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
+		}
+		return store.MCPServer{}, err
+	}
+	srv, err := s.store.GetMCPServerByID(ctx, serverID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.MCPServer{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "mcp server not found")
+		}
+		return store.MCPServer{}, err
+	}
+	if srv.Scope != protocol.MCPScopeBot || srv.OwnerUserID == nil || *srv.OwnerUserID != userID || srv.BotID == nil || *srv.BotID != botID {
+		return store.MCPServer{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "mcp server not found")
+	}
+	return srv, nil
+}
+
+func (s *Service) ListBotMCPServers(ctx context.Context, userID, botID string) (protocol.BotMCPServersResponse, error) {
+	if _, err := s.store.GetBotByID(ctx, userID, botID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.BotMCPServersResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
+		}
+		return protocol.BotMCPServersResponse{}, err
+	}
+	rows, err := s.store.ListBotMCPServers(ctx, userID, botID)
+	if err != nil {
+		return protocol.BotMCPServersResponse{}, err
+	}
+	policy, err := s.GetPersonalMCPPolicy(ctx)
+	if err != nil {
+		return protocol.BotMCPServersResponse{}, err
+	}
+	totalCount, err := s.store.CountUserMCPServers(ctx, userID)
+	if err != nil {
+		return protocol.BotMCPServersResponse{}, err
+	}
+	out := make([]protocol.MCPServerDTO, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, s.toMCPServerDTO(r, true))
+	}
+	return protocol.BotMCPServersResponse{
+		BotID:              botID,
+		Servers:            out,
+		PersonalPolicy:     policy,
+		TotalPersonalCount: totalCount,
+	}, nil
+}
+
+func (s *Service) CreateBotMCPServer(ctx context.Context, userID, botID string, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	if _, err := s.store.GetBotByID(ctx, userID, botID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.MCPServerDTO{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
+		}
+		return protocol.MCPServerDTO{}, err
+	}
+	policy, err := s.GetPersonalMCPPolicy(ctx)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	if !policy.AllowPersonalMCP {
+		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
+	}
+	count, err := s.store.CountUserMCPServers(ctx, userID)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	if count >= policy.MaxPerUser {
+		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("外部连接数量已达上限（最多 %d 个）", policy.MaxPerUser))
+	}
+	req.ForceReadOnly = false // bot-exclusive MCP can never bypass write confirmation via force_read_only
+	uid := userID
+	bid := botID
+	srv, err := s.buildNewMCPServer(protocol.MCPScopeBot, &uid, &bid, req)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	saved, err := s.store.CreateMCPServer(ctx, srv)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	s.publishConnectionEvent(ctx, userID, protocol.MCPSourceKey(saved.ID), protocol.SyncOpUpsert, "mcp_bot", "")
+	return s.toMCPServerDTO(saved, true), nil
+}
+
+func (s *Service) UpdateBotMCPServer(ctx context.Context, userID, botID, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	policy, err := s.GetPersonalMCPPolicy(ctx)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	if !policy.AllowPersonalMCP {
+		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
+	}
+	existing, err := s.getOwnedBotMCPServer(ctx, userID, botID, serverID)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	req.ForceReadOnly = nil // bot-exclusive MCP can never set force_read_only
+	updated, err := s.applyMCPServerUpdate(existing, req)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	saved, err := s.store.UpdateMCPServer(ctx, updated)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	s.publishConnectionEvent(ctx, userID, protocol.MCPSourceKey(saved.ID), protocol.SyncOpUpsert, "mcp_bot", "")
+	return s.toMCPServerDTO(saved, true), nil
+}
+
+func (s *Service) DeleteBotMCPServer(ctx context.Context, userID, botID, serverID string) error {
+	if _, err := s.getOwnedBotMCPServer(ctx, userID, botID, serverID); err != nil {
+		return err
+	}
+	sk := protocol.MCPSourceKey(serverID)
+	var canceledApprovals []store.ToolApproval
+	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if delErr := tx.DeleteMCPServer(ctx, serverID); delErr != nil {
+			return delErr
+		}
+		uid := userID
+		rows, cancelErr := tx.CancelPendingToolApprovalsBySourceKey(ctx, &uid, sk, s.now())
+		if cancelErr != nil {
+			return cancelErr
+		}
+		canceledApprovals = rows
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.broadcastCanceledApprovals(ctx, canceledApprovals)
+	s.publishConnectionEvent(ctx, userID, sk, protocol.SyncOpDelete, "mcp_bot", "")
+	return nil
+}
+
+func (s *Service) TestBotMCPServer(ctx context.Context, userID, botID, serverID string) (protocol.TestMCPServerResponse, error) {
+	policy, err := s.GetPersonalMCPPolicy(ctx)
+	if err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	if !policy.AllowPersonalMCP {
+		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
+	}
+	existing, err := s.getOwnedBotMCPServer(ctx, userID, botID, serverID)
+	if err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	resp, err := s.runMCPTestAndPersist(ctx, existing, true)
+	if err == nil {
+		s.publishConnectionEvent(ctx, userID, protocol.MCPSourceKey(serverID), protocol.SyncOpUpsert, "mcp_bot", "")
+	}
+	return resp, err
+}
+
+func (s *Service) TestBotMCPServerConfig(ctx context.Context, userID, botID string, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	if _, err := s.store.GetBotByID(ctx, userID, botID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
+		}
+		return protocol.TestMCPServerResponse{}, err
+	}
+	policy, err := s.GetPersonalMCPPolicy(ctx)
+	if err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	if !policy.AllowPersonalMCP {
+		return protocol.TestMCPServerResponse{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
+	}
+	req.ForceReadOnly = false
+	srv, err := s.buildEphemeralTestMCPServer(ctx, protocol.MCPScopeBot, userID, botID, req)
 	if err != nil {
 		return protocol.TestMCPServerResponse{}, err
 	}
@@ -2076,7 +2266,7 @@ func sameURLOrigin(a, b string) bool {
 	return portOf(ua) == portOf(ub)
 }
 
-func (s *Service) buildEphemeralTestMCPServer(ctx context.Context, scope protocol.MCPScope, userID string, req protocol.TestMCPServerRequest) (store.MCPServer, error) {
+func (s *Service) buildEphemeralTestMCPServer(ctx context.Context, scope protocol.MCPScope, userID, botID string, req protocol.TestMCPServerRequest) (store.MCPServer, error) {
 	transport, err := normalizeMCPTransport(req.Transport)
 	if err != nil {
 		return store.MCPServer{}, err
@@ -2112,9 +2302,12 @@ func (s *Service) buildEphemeralTestMCPServer(ctx context.Context, scope protoco
 		if secretEnc == "" && strings.TrimSpace(req.ServerID) != "" {
 			var existing store.MCPServer
 			var loadErr error
-			if scope == protocol.MCPScopeUser {
+			switch scope {
+			case protocol.MCPScopeUser:
 				existing, loadErr = s.getOwnedUserMCPServer(ctx, userID, req.ServerID)
-			} else {
+			case protocol.MCPScopeBot:
+				existing, loadErr = s.getOwnedBotMCPServer(ctx, userID, botID, req.ServerID)
+			default:
 				existing, loadErr = s.store.GetMCPServerByID(ctx, req.ServerID)
 				if loadErr == nil && existing.Scope != protocol.MCPScopeGlobal {
 					loadErr = store.ErrNotFound
@@ -2143,14 +2336,20 @@ func (s *Service) buildEphemeralTestMCPServer(ctx context.Context, scope protoco
 		forceRO = req.ForceReadOnly
 	}
 	var ownerPtr *string
-	if scope == protocol.MCPScopeUser && userID != "" {
+	if isUserOwnedMCPScope(scope) && userID != "" {
 		u := userID
 		ownerPtr = &u
+	}
+	var botPtr *string
+	if scope == protocol.MCPScopeBot && botID != "" {
+		b := botID
+		botPtr = &b
 	}
 	return store.MCPServer{
 		ID:             strings.TrimSpace(req.ServerID),
 		Scope:          scope,
 		OwnerUserID:    ownerPtr,
+		BotID:          botPtr,
 		Name:           strings.TrimSpace(req.Name),
 		EndpointURL:    endpointURL,
 		Transport:      transport,
@@ -2177,7 +2376,7 @@ func (s *Service) getOwnedUserMCPServer(ctx context.Context, userID, id string) 
 	return srv, nil
 }
 
-func (s *Service) buildNewMCPServer(scope protocol.MCPScope, ownerUserID *string, req protocol.CreateMCPServerRequest) (store.MCPServer, error) {
+func (s *Service) buildNewMCPServer(scope protocol.MCPScope, ownerUserID *string, botID *string, req protocol.CreateMCPServerRequest) (store.MCPServer, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "name is required")
@@ -2223,6 +2422,7 @@ func (s *Service) buildNewMCPServer(scope protocol.MCPScope, ownerUserID *string
 		ID:              uuid.NewString(),
 		Scope:           scope,
 		OwnerUserID:     ownerUserID,
+		BotID:           botID,
 		Name:            name,
 		Description:     strings.TrimSpace(req.Description),
 		EndpointURL:     endpointURL,
@@ -2470,6 +2670,7 @@ func (s *Service) toMCPServerDTO(srv store.MCPServer, includeSecretMask bool) pr
 	dto := protocol.MCPServerDTO{
 		ID:             srv.ID,
 		Scope:          srv.Scope,
+		BotID:          srv.BotID,
 		Name:           srv.Name,
 		Description:    srv.Description,
 		EndpointURL:    srv.EndpointURL,
@@ -2498,7 +2699,7 @@ func (s *Service) toMCPServerDTO(srv store.MCPServer, includeSecretMask bool) pr
 	return dto
 }
 
-// --- Per-Bot Connector Overrides ---
+// --- Per-Bot Connector Overrides (V2.16: global connectors always enabled on all bots) ---
 
 func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (protocol.BotConnectorsResponse, error) {
 	if _, err := s.store.GetBotByID(ctx, userID, botID); err != nil {
@@ -2506,21 +2707,6 @@ func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (
 			return protocol.BotConnectorsResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
 		}
 		return protocol.BotConnectorsResponse{}, err
-	}
-
-	overrides, err := s.store.ListBotConnectorOverrides(ctx, userID, botID)
-	if err != nil {
-		return protocol.BotConnectorsResponse{}, err
-	}
-	overrideMap := make(map[string]bool, len(overrides))
-	for _, ov := range overrides {
-		overrideMap[ov.SourceKey] = ov.IsEnabled
-	}
-	isEnabledForBot := func(sourceKey string) bool {
-		if v, ok := overrideMap[sourceKey]; ok {
-			return v
-		}
-		return true // sparse override: connected sources are enabled on all bots by default
 	}
 
 	items := make([]protocol.BotConnectorItemDTO, 0)
@@ -2552,7 +2738,7 @@ func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (
 				Color:          protocol.NormalizeBotAvatarColor(app.Color),
 				AccountLabel:   c.AccountLabel,
 				AllowPrivateIP: app.AllowPrivateIP,
-				IsEnabled:      isEnabledForBot(sk),
+				IsEnabled:      true,
 			})
 		}
 	}
@@ -2590,7 +2776,7 @@ func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (
 			DisplayName:    srv.Name,
 			Description:    srv.Description,
 			AllowPrivateIP: srv.AllowPrivateIP,
-			IsEnabled:      isEnabledForBot(sk),
+			IsEnabled:      true,
 		})
 	}
 
@@ -2618,7 +2804,7 @@ func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (
 				DisplayName:    srv.Name,
 				Description:    srv.Description,
 				AllowPrivateIP: srv.AllowPrivateIP,
-				IsEnabled:      isEnabledForBot(sk),
+				IsEnabled:      true,
 			})
 		}
 	}
@@ -2688,17 +2874,8 @@ func (s *Service) SetBotConnectorEnabled(ctx context.Context, userID, botID, sou
 		}
 	}
 
-	_, err := s.store.UpsertBotConnectorOverride(ctx, store.BotConnectorOverride{
-		BotID:     botID,
-		UserID:    userID,
-		SourceKey: sourceKey,
-		IsEnabled: isEnabled,
-		UpdatedAt: s.now(),
-	})
-	if err != nil {
-		return protocol.BotConnectorsResponse{}, err
-	}
-	s.publishConnectionEvent(ctx, userID, sourceKey, protocol.SyncOpUpsert, "bot_override_updated", "")
+	// V2.16: Global connectors are always enabled on all bots; keep endpoint no-op for rolling-upgrade compatibility.
+	_ = isEnabled
 	return s.ListBotConnectors(ctx, userID, botID)
 }
 

@@ -706,7 +706,7 @@ func buildDeterministicCompactSummary(
 	}
 	if len(candidates) == 0 {
 		for _, m := range msgs {
-			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+			if m.Role == protocol.MessageRoleSystemEvent || m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 				continue
 			}
 			candidates = append(candidates, m)

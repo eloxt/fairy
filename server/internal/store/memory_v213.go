@@ -20,7 +20,7 @@ func isValidConversationMessage(msg Message, bots map[string]Bot, userID string,
 	if !exists || b.UserID != userID || b.DeletedAt != nil {
 		return "", false
 	}
-	if msg.IsCarrier {
+	if msg.IsCarrier || msg.Role == protocol.MessageRoleSystemEvent {
 		return "", false
 	}
 	if msg.Status == protocol.MessageStatusSuperseded ||

@@ -73,10 +73,11 @@ type scheduleUpdatedEventDataV25 struct {
 	Schedule   *store.ScheduleDTOV25 `json:"schedule,omitempty"`
 }
 
-// TurnRunner executes proactive scheduled turns and posts system assistant notices into bot timelines.
+// TurnRunner executes proactive scheduled turns and posts system notices/events into bot timelines.
 type TurnRunner interface {
 	ExecuteScheduledTurn(ctx context.Context, in ScheduledTurnInput) (ScheduledTurnResult, error)
 	PostSystemAssistantMessage(ctx context.Context, userID, botID, content string) (protocol.MessageDTO, error)
+	PostScheduleSystemEvent(ctx context.Context, userID, botID string, evt protocol.SystemEventDTO) (protocol.MessageDTO, error)
 }
 
 type Service struct {
@@ -314,7 +315,7 @@ func (s *Service) CreateScheduleV25(ctx context.Context, userID string, req Crea
 	title := strings.TrimSpace(req.Title)
 	instruction := strings.TrimSpace(req.Instruction)
 	if title == "" && instruction != "" {
-		title = truncateTitle(instruction, 48)
+		title = deriveScheduleTitle(instruction)
 	}
 	if instruction == "" && title != "" {
 		instruction = title
@@ -435,6 +436,7 @@ func (s *Service) CreateScheduleV25(ctx context.Context, userID string, req Crea
 	}
 
 	s.publishScheduleUpdatedV25(ctx, userID, saved.BotID, saved.ID, &dto, false, changeSeq)
+	s.emitScheduleSystemEvent(ctx, userID, saved.BotID, protocol.ScheduleEventCreated, saved.ID, effectiveScheduleEventTitle(saved.Title, saved.Instruction))
 	return dto, nil
 }
 
@@ -449,9 +451,10 @@ func (s *Service) UpdateSchedule(ctx context.Context, userID, scheduleID string,
 func (s *Service) UpdateScheduleV25(ctx context.Context, userID, scheduleID string, req UpdateScheduleRequestV25) (store.ScheduleDTOV25, error) {
 	now := s.now()
 	var (
-		updated   store.Schedule
-		dto       store.ScheduleDTOV25
-		changeSeq int64
+		updated              store.Schedule
+		dto                  store.ScheduleDTOV25
+		changeSeq            int64
+		contentOrSpecChanged bool
 	)
 
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
@@ -468,6 +471,17 @@ func (s *Service) UpdateScheduleV25(ctx context.Context, userID, scheduleID stri
 
 		wasActive := existing.Status == protocol.ScheduleStatusActive
 		targetStatus := existing.Status
+		prevTitle := existing.Title
+		prevInstruction := existing.Instruction
+		prevSpec := RecurrenceSpec{
+			Kind:           existing.Kind,
+			RunAt:          existing.RunAt,
+			TimeOfDay:      existing.TimeOfDay,
+			Weekdays:       append([]int(nil), existing.Weekdays...),
+			DayOfMonth:     existing.DayOfMonth,
+			LastDayOfMonth: existing.LastDayOfMonth,
+			Timezone:       existing.Timezone,
+		}
 
 		if req.Title != nil {
 			t := strings.TrimSpace(*req.Title)
@@ -482,6 +496,9 @@ func (s *Service) UpdateScheduleV25(ctx context.Context, userID, scheduleID stri
 				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "instruction must be between 1 and 2000 characters")
 			}
 			existing.Instruction = ins
+			if req.Title == nil {
+				existing.Title = deriveScheduleTitle(ins)
+			}
 		}
 		if req.Kind != nil {
 			existing.Kind = *req.Kind
@@ -547,6 +564,9 @@ func (s *Service) UpdateScheduleV25(ctx context.Context, userID, scheduleID stri
 		existing.LastDayOfMonth = normSpec.LastDayOfMonth
 		existing.Timezone = normSpec.Timezone
 
+		specChanged := !recurrenceSpecsEqual(prevSpec, normSpec)
+		contentOrSpecChanged = existing.Title != prevTitle || existing.Instruction != prevInstruction || specChanged
+
 		if targetStatus == protocol.ScheduleStatusActive {
 			if !wasActive {
 				policy := LoadSchedulePolicy(ctx, tx)
@@ -566,11 +586,14 @@ func (s *Service) UpdateScheduleV25(ctx context.Context, userID, scheduleID stri
 				existing.PauseReason = ""
 				existing.LastError = ""
 			}
-			nextRun, calcErr := ComputeNextRun(normSpec, now)
-			if calcErr != nil {
-				return calcErr
+			// V2.16 AC-03: Preserve existing.NextRunAt untouched when only instruction/title changed on an active schedule.
+			if !wasActive || specChanged || existing.NextRunAt == nil {
+				nextRun, calcErr := ComputeNextRun(normSpec, now)
+				if calcErr != nil {
+					return calcErr
+				}
+				existing.NextRunAt = &nextRun
 			}
-			existing.NextRunAt = &nextRun
 			existing.Status = protocol.ScheduleStatusActive
 		} else if targetStatus == protocol.ScheduleStatusPaused {
 			existing.Status = protocol.ScheduleStatusPaused
@@ -610,10 +633,18 @@ func (s *Service) UpdateScheduleV25(ctx context.Context, userID, scheduleID stri
 	}
 
 	s.publishScheduleUpdatedV25(ctx, userID, updated.BotID, updated.ID, &dto, false, changeSeq)
+	if contentOrSpecChanged {
+		s.emitScheduleSystemEvent(ctx, userID, updated.BotID, protocol.ScheduleEventUpdated, updated.ID, effectiveScheduleEventTitle(updated.Title, updated.Instruction))
+	}
 	return dto, nil
 }
 
 func (s *Service) DeleteSchedule(ctx context.Context, userID, scheduleID string) error {
+	_, err := s.DeleteScheduleReturning(ctx, userID, scheduleID)
+	return err
+}
+
+func (s *Service) DeleteScheduleReturning(ctx context.Context, userID, scheduleID string) (store.Schedule, error) {
 	now := s.now()
 	type canceledApprovalEvent struct {
 		row       store.ToolApproval
@@ -672,9 +703,10 @@ func (s *Service) DeleteSchedule(ctx context.Context, userID, scheduleID string)
 		return nil
 	})
 	if err != nil {
-		return err
+		return store.Schedule{}, err
 	}
 	s.publishScheduleUpdated(ctx, userID, deleted.BotID, deleted.ID, nil, true, changeSeq)
+	s.emitScheduleSystemEvent(ctx, userID, deleted.BotID, protocol.ScheduleEventDeleted, deleted.ID, effectiveScheduleEventTitle(deleted.Title, deleted.Instruction))
 	onCanceled := s.getOnApprovalCanceled()
 	for _, ev := range canceledEvents {
 		if s.bus != nil {
@@ -693,7 +725,69 @@ func (s *Service) DeleteSchedule(ctx context.Context, userID, scheduleID string)
 			onCanceled(ctx, ev.row)
 		}
 	}
-	return nil
+	return deleted, nil
+}
+
+func (s *Service) emitScheduleSystemEvent(ctx context.Context, userID, botID string, action protocol.ScheduleEventAction, scheduleID, title string) {
+	runner := s.getTurnRunner()
+	if runner == nil {
+		return
+	}
+	_, _ = runner.PostScheduleSystemEvent(ctx, userID, botID, protocol.SystemEventDTO{
+		Type:       protocol.SystemEventScheduleChanged,
+		Action:     action,
+		ScheduleID: scheduleID,
+		Title:      title,
+	})
+}
+
+func deriveScheduleTitle(instruction string) string {
+	firstLine := strings.TrimSpace(instruction)
+	if idx := strings.IndexAny(firstLine, "\r\n"); idx >= 0 {
+		firstLine = strings.TrimSpace(firstLine[:idx])
+	}
+	if firstLine == "" {
+		return "定时提醒"
+	}
+	r := []rune(firstLine)
+	if len(r) <= 24 {
+		return firstLine
+	}
+	return string(r[:24]) + "…"
+}
+
+func effectiveScheduleEventTitle(title, instruction string) string {
+	if t := strings.TrimSpace(title); t != "" {
+		return t
+	}
+	return deriveScheduleTitle(instruction)
+}
+
+func recurrenceSpecsEqual(a, b RecurrenceSpec) bool {
+	if a.Kind != b.Kind || a.TimeOfDay != b.TimeOfDay || a.LastDayOfMonth != b.LastDayOfMonth || a.Timezone != b.Timezone {
+		return false
+	}
+	if (a.RunAt == nil) != (b.RunAt == nil) {
+		return false
+	}
+	if a.RunAt != nil && !a.RunAt.UTC().Equal(b.RunAt.UTC()) {
+		return false
+	}
+	if (a.DayOfMonth == nil) != (b.DayOfMonth == nil) {
+		return false
+	}
+	if a.DayOfMonth != nil && *a.DayOfMonth != *b.DayOfMonth {
+		return false
+	}
+	if len(a.Weekdays) != len(b.Weekdays) {
+		return false
+	}
+	for i := range a.Weekdays {
+		if a.Weekdays[i] != b.Weekdays[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) publishScheduleUpdatedV25(ctx context.Context, userID, botID, scheduleID string, dto *store.ScheduleDTOV25, deleted bool, changeSeq int64) {

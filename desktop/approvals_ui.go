@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/eloxt/fairy/desktop/clienttools"
+	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -169,8 +170,19 @@ func renderDiffLines(lines []string, desaturated bool) {
 	}
 }
 
+// isVisibleWriteReceiptTrace reports whether a ToolTraceDTO should render as a compact
+// write-tool receipt card in the chat timeline.
+// V2.16: Schedule mutation tools (schedule_create/update/delete) are superseded by centered
+// timeline system_event rows, so both new and historical schedule receipt traces are suppressed.
+func isVisibleWriteReceiptTrace(tr protocol.ToolTraceDTO) bool {
+	if model.IsScheduleMutationToolName(tr.ToolName) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt")
+}
+
 // renderWriteToolReceiptsList renders compact single-line collapsible receipts strictly for
-// write/edit/exec tool traces with capsule_mode == "receipt". Read-only / hidden traces are never rendered.
+// write/edit/exec tool traces with capsule_mode == "receipt". Read-only / hidden / schedule traces are never rendered.
 func renderWriteToolReceiptsList(sh *ShellUI, tracesMemo *ui.Memo[[]protocol.ToolTraceDTO]) {
 	ui.Dynamic(func() {
 		items := tracesMemo.Get()
@@ -179,7 +191,7 @@ func renderWriteToolReceiptsList(sh *ShellUI, tracesMemo *ui.Memo[[]protocol.Too
 		}
 		ui.Column().Style(s.Width(s.Fill), s.MaxWidth(520), s.Gap(6)).Children(func() {
 			for _, tr := range items {
-				if !strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
+				if !isVisibleWriteReceiptTrace(tr) {
 					continue
 				}
 				renderWriteToolReceiptRow(sh, tr)

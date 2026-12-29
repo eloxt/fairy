@@ -451,6 +451,7 @@ type Store interface {
 	CreateMCPServer(ctx context.Context, srv MCPServer) (MCPServer, error)
 	GetMCPServerByID(ctx context.Context, id string) (MCPServer, error)
 	ListMCPServers(ctx context.Context, scope protocol.MCPScope, ownerUserID *string) ([]MCPServer, error)
+	ListBotMCPServers(ctx context.Context, userID, botID string) ([]MCPServer, error)
 	CountUserMCPServers(ctx context.Context, userID string) (int, error)
 	UpdateMCPServer(ctx context.Context, srv MCPServer) (MCPServer, error)
 	DeleteMCPServer(ctx context.Context, id string) error

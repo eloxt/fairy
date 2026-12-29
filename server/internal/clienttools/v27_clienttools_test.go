@@ -42,9 +42,10 @@ func TestV27_ServerUITools_OfflineAndDisabledAllowClientTools(t *testing.T) {
 			t.Fatalf("expected %q Source=builtin_server AlwaysLoaded=true, got source=%q always=%v", id, d.Source, d.AlwaysLoaded)
 		}
 	}
+	// V2.16: Rich UI tools (ui_chart, ui_widget) are always available in interactive turns regardless of legacy AllowClientTools.
 	for _, id := range []string{"ui_chart", "ui_widget"} {
-		if _, ok := byID[id]; ok {
-			t.Fatalf("expected %q hidden when AllowClientTools=false", id)
+		if _, ok := byID[id]; !ok {
+			t.Fatalf("V2.16: expected %q exposed in interactive turn even with legacy AllowClientTools=false", id)
 		}
 	}
 

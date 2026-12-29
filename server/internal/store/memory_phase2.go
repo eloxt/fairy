@@ -95,8 +95,14 @@ func (m *MemoryStore) CreateMessage(_ context.Context, msg Message) (Message, er
 	if msg.UpdatedAt.IsZero() {
 		msg.UpdatedAt = now
 	}
-	if msg.SearchTokens == "" {
+	if msg.Role == protocol.MessageRoleSystemEvent {
+		msg.SearchTokens = ""
+	} else if msg.SearchTokens == "" {
 		msg.SearchTokens = messageSearchTokensForMemoryStore(msg.Content, msg.Status)
+	}
+	if msg.SystemEvent != nil {
+		cp := *msg.SystemEvent
+		msg.SystemEvent = &cp
 	}
 	if msg.BubbleIndex < 0 {
 		msg.BubbleIndex = 0
@@ -106,6 +112,12 @@ func (m *MemoryStore) CreateMessage(_ context.Context, msg Message) (Message, er
 		msg.RunID = &r
 	}
 	m.state.messages[msg.ID] = msg
+	if msg.Role == protocol.MessageRoleSystemEvent {
+		if b, ok := m.state.bots[msg.BotID]; ok && b.UserID == msg.UserID && b.DeletedAt == nil && b.LastReadSeq >= b.LastMessageSeq && msg.Seq > b.LastReadSeq {
+			b.LastReadSeq = msg.Seq
+			m.state.bots[msg.BotID] = b
+		}
+	}
 	return msg, nil
 }
 
@@ -310,6 +322,9 @@ func (m *MemoryStore) ListMessagesBySeqRange(_ context.Context, userID, botID st
 		if msg.UserID != userID || msg.BotID != botID {
 			continue
 		}
+		if msg.Role == protocol.MessageRoleSystemEvent {
+			continue
+		}
 		if msg.Status == protocol.MessageStatusSuperseded || msg.Status == protocol.MessageStatusFailed {
 			continue
 		}
@@ -330,6 +345,9 @@ func (m *MemoryStore) ListRecentMessagesInSegment(_ context.Context, userID, bot
 	out := make([]Message, 0)
 	for _, msg := range m.state.messages {
 		if msg.UserID != userID || msg.BotID != botID {
+			continue
+		}
+		if msg.Role == protocol.MessageRoleSystemEvent {
 			continue
 		}
 		if msg.Status == protocol.MessageStatusSuperseded || msg.Status == protocol.MessageStatusFailed {
@@ -370,6 +388,9 @@ func (m *MemoryStore) SearchMessages(_ context.Context, userID string, botID *st
 			continue
 		}
 		if botID != nil && *botID != "" && msg.BotID != *botID {
+			continue
+		}
+		if msg.Role == protocol.MessageRoleSystemEvent {
 			continue
 		}
 		if msg.Status == protocol.MessageStatusSuperseded || msg.Status == protocol.MessageStatusFailed {

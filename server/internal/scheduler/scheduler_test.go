@@ -54,6 +54,8 @@ type stubTurnRunner struct {
 	execCalls   int
 	notices     []string
 	noticeBotID []string
+	sysEvents   []protocol.SystemEventDTO
+	sysBotIDs   []string
 }
 
 func (r *stubTurnRunner) ExecuteScheduledTurn(ctx context.Context, in ScheduledTurnInput) (ScheduledTurnResult, error) {
@@ -82,6 +84,21 @@ func (r *stubTurnRunner) PostSystemAssistantMessage(_ context.Context, _, botID,
 		Role:    protocol.MessageRoleAssistant,
 		Content: content,
 		Status:  protocol.MessageStatusCompleted,
+	}, nil
+}
+
+func (r *stubTurnRunner) PostScheduleSystemEvent(_ context.Context, _, botID string, evt protocol.SystemEventDTO) (protocol.MessageDTO, error) {
+	r.mu.Lock()
+	r.sysEvents = append(r.sysEvents, evt)
+	r.sysBotIDs = append(r.sysBotIDs, botID)
+	r.mu.Unlock()
+	cp := evt
+	return protocol.MessageDTO{
+		ID:          uuid.NewString(),
+		BotID:       botID,
+		Role:        protocol.MessageRoleSystemEvent,
+		Status:      protocol.MessageStatusCompleted,
+		SystemEvent: &cp,
 	}, nil
 }
 

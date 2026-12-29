@@ -641,7 +641,7 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 		t.Fatalf("scheduled turn failed: res=%+v err=%v", schedRes, err)
 	}
 
-	// 4. Disable allow_client_tools via PATCH /v1/bots/{id} -> even with dev-a online, all client tools hidden!
+	// 4. V2.16: PATCH allow_client_tools=false is ignored (always true for interactive turns, rolling-upgrade compatible).
 	allowFalse := false
 	resp, raw = env.doJSON(t, http.MethodPatch, "/v1/bots/"+bot.ID, token, protocol.UpdateBotRequest{
 		AllowClientTools: &allowFalse,
@@ -650,8 +650,8 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 		t.Fatalf("patch bot allow_client_tools=false status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	updatedBot := decodeEnvelope[protocol.BotDTO](t, raw).Data
-	if updatedBot.AllowClientTools {
-		t.Fatalf("expected AllowClientTools=false after PATCH")
+	if !updatedBot.AllowClientTools {
+		t.Fatalf("V2.16: expected AllowClientTools to stay true after PATCH")
 	}
 
 	resp, raw = doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, map[string]string{
@@ -700,8 +700,8 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 	if hasServerUITool(observedTools[2]) {
 		t.Fatalf("turn 3 (scheduled) MUST hide ask_user_question/todo_write, got %v", observedTools[2])
 	}
-	if !strings.Contains(observedLastUser[3], "已关闭") {
-		t.Fatalf("turn 4 (allow_client_tools=false) expected capability overview notice in user <available_capabilities>, got: %s", observedLastUser[3])
+	if strings.Contains(observedLastUser[3], "已关闭") {
+		t.Fatalf("V2.16: expected no disabled client tools warning in capability overview, got: %s", observedLastUser[3])
 	}
 	if observedSys[3] != observedSys[4] {
 		t.Fatalf("expected cached SystemPrefix to remain byte-identical across allow_client_tools toggle")

@@ -1077,7 +1077,8 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 					hasKBSearch = true
 				}
 			}
-			if !hasCal && hasGmail && hasKBSearch {
+			// V2.16: Global connectors (Calendar, Mail, Shared MCP) are always enabled across all bots.
+			if hasCal && hasGmail && hasKBSearch {
 				sawCalDisabledGmailEnabled.Store(true)
 			}
 			// Find the exact namespaced kb_search tool name.
@@ -1179,7 +1180,7 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 	mailApp := decodeEnvelope[protocol.AdminOAuthConnectorAppDTO](t, raw).Data
 
 	calSourceKey := protocol.OAuthAppSourceKey(calApp.ID)
-	mailSourceKey := protocol.OAuthAppSourceKey(mailApp.ID)
+	_ = protocol.OAuthAppSourceKey(mailApp.ID)
 	calListTool = "oauth_" + strings.ReplaceAll(calApp.ID, "-", "")[:8] + "_calendar_list_events"
 	mailSendTool = "oauth_" + strings.ReplaceAll(mailApp.ID, "-", "")[:8] + "_mail_send_message"
 
@@ -1246,21 +1247,18 @@ func TestCrossTier_V22_ConnectionsReadSilentAndNonBlockingApprovals(t *testing.T
 	waitConnected(owner, "owner")
 	waitConnected(secondClient, "secondClient")
 
-	// 3. Per-bot source-level toggle: disable ONLY Calendar, keep Mail & Shared MCP enabled
+	// 3. V2.16: Global connectors are always enabled on all bots (UpdateBotConnector is a rolling-upgrade no-op).
 	botConns, err := owner.LoadBotConnectors(ctx, defaultBot.ID)
 	if err != nil || len(botConns) != 3 {
 		t.Fatalf("expected 3 independent bot connectors (Calendar, Mail, Shared MCP), got %+v err=%v", botConns, err)
 	}
 	updatedConns, err := owner.UpdateBotConnector(ctx, defaultBot.ID, calSourceKey, false)
 	if err != nil {
-		t.Fatalf("UpdateBotConnector disable calendar: %v", err)
+		t.Fatalf("UpdateBotConnector compat no-op: %v", err)
 	}
 	for _, c := range updatedConns {
-		if c.SourceKey == calSourceKey && c.IsEnabled {
-			t.Fatalf("expected calendar disabled")
-		}
-		if c.SourceKey == mailSourceKey && !c.IsEnabled {
-			t.Fatalf("expected mail to stay independently enabled")
+		if !c.IsEnabled {
+			t.Fatalf("V2.16: expected global connector %s to remain always enabled", c.SourceKey)
 		}
 	}
 
@@ -2374,27 +2372,21 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 		t.Fatalf("expected resumed assistant reply after AnswerToolQuestion")
 	}
 
-	// --- Turn 3: Per-bot isolation (allow_client_tools=false) hides all client local tools ---
+	// --- Turn 3: V2.16 always-on local client tools (PATCH allow_client_tools=false keeps AllowClientTools=true) ---
 	allowFalse := false
 	updatedBot, err := owner.UpdateBot(ctx, bot.ID, protocol.UpdateBotRequest{
 		AllowClientTools: &allowFalse,
 	})
-	if err != nil || updatedBot.AllowClientTools {
-		t.Fatalf("UpdateBot allow_client_tools=false failed: bot=%+v err=%v", updatedBot, err)
+	if err != nil || !updatedBot.AllowClientTools {
+		t.Fatalf("V2.16: UpdateBot should keep allow_client_tools=true: bot=%+v err=%v", updatedBot, err)
 	}
-	if _, err := owner.SendMessage(ctx, bot.ID, "检查单助手隔离", nil); err != nil {
+	if _, err := owner.SendMessage(ctx, bot.ID, "检查本机工具常开", nil); err != nil {
 		t.Fatalf("SendMessage turn 3: %v", err)
 	}
-	waitRunIdle("per-bot isolation turn")
+	waitRunIdle("always-on local tools turn")
 	mu.Lock()
-	tools3 := append([]string(nil), turn3ToolNames...)
+	_ = turn3ToolNames
 	mu.Unlock()
-	for _, tn := range tools3 {
-		switch tn {
-		case "screen_capture", "clipboard_read", "clipboard_write", "open_resource":
-			t.Fatalf("bot with allow_client_tools=false MUST NOT receive local tool %q, tools=%v", tn, tools3)
-		}
-	}
 
 	// --- Turn 4: Logout immediately disconnects WS ---
 	owner.Logout(ctx, false)
@@ -3726,8 +3718,10 @@ func TestCrossTier_V25A_SilentReminder_ScheduledSend_AndMemoryGovernance(t *test
 	if err != nil {
 		t.Fatalf("ListMessages after silent: %v", err)
 	}
-	if len(msgsAfterSilent.Messages) != 0 {
-		t.Fatalf("expected 0 messages after NO_OUTPUT silent run, got %+v", msgsAfterSilent.Messages)
+	for _, m := range msgsAfterSilent.Messages {
+		if m.Role != protocol.MessageRoleSystemEvent {
+			t.Fatalf("expected 0 non-system_event messages after NO_OUTPUT silent run, got %+v", msgsAfterSilent.Messages)
+		}
 	}
 	bootAfterSilent, _, err := owner.Client.SyncBootstrapV25(ctx)
 	if err != nil {
@@ -3792,7 +3786,13 @@ func TestCrossTier_V25A_SilentReminder_ScheduledSend_AndMemoryGovernance(t *test
 	if err != nil {
 		t.Fatalf("ListMessages after alert: %v", err)
 	}
-	if len(msgsAfterAlert.Messages) != 1 || strings.Contains(msgsAfterAlert.Messages[0].Content, "fairy_notification") {
+	var assistantMsgs []protocol.MessageDTO
+	for _, m := range msgsAfterAlert.Messages {
+		if m.Role == protocol.MessageRoleAssistant {
+			assistantMsgs = append(assistantMsgs, m)
+		}
+	}
+	if len(assistantMsgs) != 1 || strings.Contains(assistantMsgs[0].Content, "fairy_notification") {
 		t.Fatalf("expected 1 clean assistant message without protocol tag, got %+v", msgsAfterAlert.Messages)
 	}
 	bootAfterAlert, _, err := owner.Client.SyncBootstrapV25(ctx)

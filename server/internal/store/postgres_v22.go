@@ -578,7 +578,7 @@ func (s *PostgresStore) DeleteUserOAuthConnection(ctx context.Context, userID, a
 	return nil
 }
 
-const mcpServerCols = `id::text, scope, owner_user_id::text, name, description, endpoint_url, transport, allow_private_ip, auth_type, auth_header_name, auth_secret_enc, force_read_only, is_enabled, discovered_tools_json, tool_count, last_synced_at, last_error, created_at, updated_at`
+const mcpServerCols = `id::text, scope, owner_user_id::text, bot_id::text, name, description, endpoint_url, transport, allow_private_ip, auth_type, auth_header_name, auth_secret_enc, force_read_only, is_enabled, discovered_tools_json, tool_count, last_synced_at, last_error, created_at, updated_at`
 
 func scanMCPServer(row pgx.Row) (MCPServer, error) {
 	var (
@@ -589,7 +589,7 @@ func scanMCPServer(row pgx.Row) (MCPServer, error) {
 		toolsRaw  []byte
 	)
 	err := row.Scan(
-		&srv.ID, &scope, &srv.OwnerUserID, &srv.Name, &srv.Description, &srv.EndpointURL,
+		&srv.ID, &scope, &srv.OwnerUserID, &srv.BotID, &srv.Name, &srv.Description, &srv.EndpointURL,
 		&transport, &srv.AllowPrivateIP, &authType, &srv.AuthHeaderName, &srv.AuthSecretEnc,
 		&srv.ForceReadOnly, &srv.IsEnabled, &toolsRaw, &srv.ToolCount,
 		&srv.LastSyncedAt, &srv.LastError, &srv.CreatedAt, &srv.UpdatedAt,
@@ -613,7 +613,7 @@ func (s *PostgresStore) CreateMCPServer(ctx context.Context, srv MCPServer) (MCP
 	if srv.ID == "" {
 		srv.ID = uuid.NewString()
 	}
-	if srv.Scope == protocol.MCPScopeUser {
+	if srv.Scope == protocol.MCPScopeUser || srv.Scope == protocol.MCPScopeBot {
 		srv.ForceReadOnly = false
 	}
 	if srv.Transport == "" {
@@ -628,19 +628,19 @@ func (s *PostgresStore) CreateMCPServer(ctx context.Context, srv MCPServer) (MCP
 	}
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO mcp_servers (
-			id, scope, owner_user_id, name, description, endpoint_url,
+			id, scope, owner_user_id, bot_id, name, description, endpoint_url,
 			transport, allow_private_ip, auth_type, auth_header_name, auth_secret_enc,
 			force_read_only, is_enabled, discovered_tools_json, tool_count,
 			last_synced_at, last_error
 		)
 		VALUES (
-			$1::uuid, $2, $3::uuid, $4, $5, $6,
-			$7, $8, $9, $10, $11,
-			$12, $13, $14::jsonb, $15,
-			$16, $17
+			$1::uuid, $2, $3::uuid, $4::uuid, $5, $6, $7,
+			$8, $9, $10, $11, $12,
+			$13, $14, $15::jsonb, $16,
+			$17, $18
 		)
 		RETURNING `+mcpServerCols,
-		srv.ID, string(srv.Scope), srv.OwnerUserID, srv.Name, srv.Description, srv.EndpointURL,
+		srv.ID, string(srv.Scope), srv.OwnerUserID, srv.BotID, srv.Name, srv.Description, srv.EndpointURL,
 		string(srv.Transport), srv.AllowPrivateIP, string(srv.AuthType), srv.AuthHeaderName, srv.AuthSecretEnc,
 		srv.ForceReadOnly, srv.IsEnabled, string(toolsJSON), srv.ToolCount,
 		srv.LastSyncedAt, srv.LastError,
@@ -700,12 +700,38 @@ func (s *PostgresStore) ListMCPServers(ctx context.Context, scope protocol.MCPSc
 	return out, rows.Err()
 }
 
+func (s *PostgresStore) ListBotMCPServers(ctx context.Context, userID, botID string) ([]MCPServer, error) {
+	if _, err := uuid.Parse(strings.TrimSpace(botID)); err != nil {
+		return []MCPServer{}, nil
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT `+mcpServerCols+`
+		FROM mcp_servers
+		WHERE scope = 'bot' AND owner_user_id = $1::uuid AND bot_id = $2::uuid
+		ORDER BY created_at ASC, id ASC`,
+		userID, botID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]MCPServer, 0)
+	for rows.Next() {
+		srv, err := scanMCPServer(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, srv)
+	}
+	return out, rows.Err()
+}
+
 func (s *PostgresStore) CountUserMCPServers(ctx context.Context, userID string) (int, error) {
 	var count int
 	err := s.db.QueryRow(ctx, `
 		SELECT COUNT(*)
 		FROM mcp_servers
-		WHERE scope = 'user' AND owner_user_id = $1::uuid`,
+		WHERE scope IN ('user', 'bot') AND owner_user_id = $1::uuid`,
 		userID,
 	).Scan(&count)
 	return count, err
@@ -715,7 +741,7 @@ func (s *PostgresStore) UpdateMCPServer(ctx context.Context, srv MCPServer) (MCP
 	if _, err := uuid.Parse(strings.TrimSpace(srv.ID)); err != nil {
 		return MCPServer{}, ErrNotFound
 	}
-	if srv.Scope == protocol.MCPScopeUser {
+	if srv.Scope == protocol.MCPScopeUser || srv.Scope == protocol.MCPScopeBot {
 		srv.ForceReadOnly = false
 	}
 	toolsJSON, _ := json.Marshal(srv.DiscoveredTools)

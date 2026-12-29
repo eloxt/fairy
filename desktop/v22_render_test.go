@@ -170,7 +170,7 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 	if tt.HasText("平台共享能力") {
 		t.Fatalf("平台共享能力 must be hidden when no shared MCP servers exist")
 	}
-	if tt.HasText("自定义连接（远端 MCP）") {
+	if tt.HasText("自定义连接") {
 		t.Fatalf("自定义连接 must be hidden when personal policy is disabled and count is 0")
 	}
 
@@ -236,7 +236,7 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 		"平台共享能力",
 		"公司知识库",
 		"仅只读",
-		"自定义连接（远端 MCP）",
+		"自定义连接",
 		"+ 添加连接",
 	} {
 		if !tt.HasText(want) {
@@ -557,22 +557,22 @@ func TestHeadlessV22_InspectorExternalConnectionsExceptionOnlyAndNewBotUnchanged
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Advance(240 * time.Millisecond)
 
-	// 1. Exception-only: when user has 0 connections, "外部连接" MUST be completely hidden
-	if tt.HasText("外部连接") {
-		t.Fatalf("Inspector must hide 外部连接 when user has 0 available connections")
+	// 1. V2.16: Inspector Settings shows "专属外部连接" (bot-scoped, policy off -> gentle notice, never global connector override toggles).
+	if !tt.HasText("专属外部连接") || !tt.HasText("管理员暂未开启自定义外部连接功能") {
+		t.Fatalf("V2.16: expected 专属外部连接 policy-off state in Inspector Settings, texts=%v", tt.Texts())
 	}
 
-	// 2. When user has >=1 connection, "外部连接" appears with independent source-level toggles
-	bs.Connectors.Set([]protocol.BotConnectorItemDTO{
-		{SourceKey: "oauth:app-cal", Kind: protocol.BotConnectorKindOAuth, DisplayName: "企业日历", AccountLabel: "zane@example.com", Icon: "calendar", Color: "sky", IsEnabled: true},
-		{SourceKey: "oauth:app-mail", Kind: protocol.BotConnectorKindOAuth, DisplayName: "企业邮箱", AccountLabel: "zane@example.com", Icon: "feather", Color: "coral", IsEnabled: false},
-		{SourceKey: "mcp:smcp-1", Kind: protocol.BotConnectorKindMCPGlobal, DisplayName: "公司知识库", IsEnabled: true},
+	// 2. When personal policy is enabled and bot has exclusive servers, show them with zero function-level tool names.
+	botID := "bot-1"
+	bs.BotMCPPolicy.Set(&protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10})
+	bs.BotMCPServers.Set([]protocol.MCPServerDTO{
+		{ID: "bmcp-1", Scope: protocol.MCPScopeBot, BotID: &botID, Name: "专属知识库", IsEnabled: true, ToolCount: 4},
 	})
 	tt.Frame()
 
-	for _, want := range []string{"外部连接", "企业日历", "企业邮箱", "公司知识库"} {
+	for _, want := range []string{"专属外部连接", "+ 添加连接", "专属知识库", "已启用 · 4 项能力"} {
 		if !tt.HasText(want) {
-			t.Fatalf("expected %q in Inspector 外部连接 group, texts=%v", want, tt.Texts())
+			t.Fatalf("expected %q in Inspector 专属外部连接 group, texts=%v", want, tt.Texts())
 		}
 	}
 	// Never expose function-level tool names

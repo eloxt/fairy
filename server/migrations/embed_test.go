@@ -836,8 +836,8 @@ func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 22 {
-		t.Fatalf("expected exactly 22 continuous embedded SQL migrations (0001..0022), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 23 {
+		t.Fatalf("expected exactly 23 continuous embedded SQL migrations (0001..0023), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0021_v214_context_polishing.sql")
@@ -909,6 +909,42 @@ func TestEmbeddedMigration0022V215DecisionAPI(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0022_v215_decision_api.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0023V216SidebarInspectorRefinement(t *testing.T) {
+	raw, err := Files.ReadFile("0023_v216_sidebar_inspector_refinement.sql")
+	if err != nil {
+		t.Fatalf("read 0023_v216_sidebar_inspector_refinement.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	for _, forbidden := range []string{"CREATE EXTENSION", "CONCURRENTLY"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("0023_v216_sidebar_inspector_refinement.sql must not contain %q", forbidden)
+		}
+	}
+	if strings.Contains(sql, "nspname = 'public'") || strings.Contains(sql, "table_schema = 'public'") {
+		t.Errorf("0023_v216_sidebar_inspector_refinement.sql must use current_schema(), not hardcoded 'public'")
+	}
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS system_event JSONB NULL",
+		"current_schema()::regnamespace",
+		"messages_role_check",
+		"CHECK (role IN ('user', 'assistant', 'system_event'))",
+		"ADD COLUMN IF NOT EXISTS bot_id UUID NULL REFERENCES bots(id) ON DELETE CASCADE",
+		"mcp_servers_scope_check",
+		"CHECK (scope IN ('global', 'user', 'bot'))",
+		"chk_mcp_scope_owner",
+		"idx_mcp_servers_bot_scope",
+		"UPDATE bots",
+		"SET allow_client_tools = true",
+		"DELETE FROM bot_connector_overrides",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0023_v216_sidebar_inspector_refinement.sql missing expected fragment: %s", needle)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -14,25 +15,23 @@ import (
 )
 
 type inspectorHeroMeta struct {
-	ID               string
-	Name             string
-	AvatarIcon       string
-	AvatarColor      string
-	IsPinned         bool
-	AllowClientTools bool
-	IsDefault        bool
+	ID          string
+	Name        string
+	AvatarIcon  string
+	AvatarColor string
+	IsDefault   bool
 }
 
-type inspectorBotFormState struct {
-	nameSig             *ui.Signal[string]
-	iconSig             *ui.Signal[string]
-	colorSig            *ui.Signal[string]
-	pinnedSig           *ui.Signal[bool]
-	allowClientToolsSig *ui.Signal[bool]
-	saveErr             *ui.Signal[string]
-	lastSaved           protocol.BotDTO
-	nameFocused         bool
-	inFlightCount       int
+type inspectorHeroEditState struct {
+	nameSig       *ui.Signal[string]
+	editingName   *ui.Signal[bool]
+	pickerOpen    *ui.Signal[bool]
+	iconSig       *ui.Signal[string]
+	colorSig      *ui.Signal[string]
+	heroErr       *ui.Signal[string]
+	lastSaved     protocol.BotDTO
+	nameFocused   bool
+	inFlightCount int
 }
 
 // renderInspectorResizer renders the V4.5 right-edge 1px hairline divider between Chat Canvas and
@@ -159,7 +158,7 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 
 func renderInspector(sh *ShellUI, animateEnter bool, widthMemo *ui.Memo[float32], inspectorDragging *ui.Signal[bool]) {
 	// Subscribe only to active bot ID presence so background unread refreshes on Bots
-	// never tear down active form edits or open memory dialogs.
+	// never tear down active form edits or open dialogs.
 	activeBotID := ui.NewMemo(func() string {
 		id := sh.App.SelectedBotID.Get()
 		if id == "" {
@@ -185,6 +184,7 @@ func renderInspectorForBot(
 	inspectorDragging *ui.Signal[bool],
 ) {
 	deleteConfirmOpen := ui.NewSignal(false)
+	sh.BindBlockingModal(deleteConfirmOpen)
 	if inspectorDragging == nil {
 		inspectorDragging = ui.NewSignal(false)
 	}
@@ -259,112 +259,444 @@ func renderInspectorForBot(
 					return
 				}
 				b := *bot
-
-				// Local form signals bound once per activeBotID (unaffected by background unread refreshes).
 				b.AvatarIcon = protocol.NormalizeBotAvatarIcon(b.AvatarIcon)
 				b.AvatarColor = protocol.NormalizeBotAvatarColor(b.AvatarColor)
-				form := &inspectorBotFormState{
-					nameSig:             ui.NewSignal(b.Name),
-					iconSig:             ui.NewSignal(b.AvatarIcon),
-					colorSig:            ui.NewSignal(b.AvatarColor),
-					pinnedSig:           ui.NewSignal(b.IsPinned),
-					allowClientToolsSig: ui.NewSignal(b.AllowClientTools),
-					saveErr:             ui.NewSignal(""),
-					lastSaved:           b,
-				}
 
-				// Fine-grained reactive Hero memo: updates 56px Hero icon, title, pinned state, and delete dialog title
-				// on rename/icon/color/pin change without tearing down Settings tab form signals on unread refreshes.
+				ctx := ui.Current()
+				var alive atomic.Bool
+				alive.Store(true)
+				var nameInput *ui.TextInputElement
+
+				hero := &inspectorHeroEditState{
+					nameSig:     ui.NewSignal(b.Name),
+					editingName: ui.NewSignal(false),
+					pickerOpen:  ui.NewSignal(false),
+					iconSig:     ui.NewSignal(b.AvatarIcon),
+					colorSig:    ui.NewSignal(b.AvatarColor),
+					heroErr:     ui.NewSignal(""),
+					lastSaved:   b,
+				}
+				sh.BindBlockingModal(hero.pickerOpen)
+
+				// Fine-grained reactive Hero memo: updates Hero avatar, title, and delete dialog title
+				// without tearing down Inspector sub-views on background unread refreshes.
 				heroMeta := ui.NewMemo(func() inspectorHeroMeta {
 					for _, item := range sh.App.Bots.Get() {
 						if item.ID == b.ID {
 							return inspectorHeroMeta{
-								ID:               item.ID,
-								Name:             item.Name,
-								AvatarIcon:       protocol.NormalizeBotAvatarIcon(item.AvatarIcon),
-								AvatarColor:      protocol.NormalizeBotAvatarColor(item.AvatarColor),
-								IsPinned:         item.IsPinned,
-								AllowClientTools: item.AllowClientTools,
-								IsDefault:        item.IsDefault,
+								ID:          item.ID,
+								Name:        item.Name,
+								AvatarIcon:  protocol.NormalizeBotAvatarIcon(item.AvatarIcon),
+								AvatarColor: protocol.NormalizeBotAvatarColor(item.AvatarColor),
+								IsDefault:   item.IsDefault,
 							}
 						}
 					}
 					return inspectorHeroMeta{
-						ID:               b.ID,
-						Name:             b.Name,
-						AvatarIcon:       protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
-						AvatarColor:      protocol.NormalizeBotAvatarColor(b.AvatarColor),
-						IsPinned:         b.IsPinned,
-						AllowClientTools: b.AllowClientTools,
-						IsDefault:        b.IsDefault,
+						ID:          b.ID,
+						Name:        b.Name,
+						AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
+						AvatarColor: protocol.NormalizeBotAvatarColor(b.AvatarColor),
+						IsDefault:   b.IsDefault,
 					}
 				})
 
-				// P2-4: Sync external Bot updates (sidebar right-click pin, SSE bot_updated, standalone window)
-				// into open Inspector form signals. Never clobber in-flight local PATCHes or an actively focused Name input.
+				buildRollbackSnapshot := func() protocol.BotDTO {
+					snap := hero.lastSaved
+					if cur := sh.App.BotByID(b.ID); cur != nil {
+						merged := *cur
+						merged.Name = hero.lastSaved.Name
+						merged.AvatarIcon = protocol.NormalizeBotAvatarIcon(hero.lastSaved.AvatarIcon)
+						merged.AvatarColor = protocol.NormalizeBotAvatarColor(hero.lastSaved.AvatarColor)
+						snap = merged
+					}
+					return snap
+				}
+
+				rollbackHeroToLastSaved := func(resetName bool) {
+					snap := buildRollbackSnapshot()
+					hero.iconSig.Set(protocol.NormalizeBotAvatarIcon(snap.AvatarIcon))
+					hero.colorSig.Set(protocol.NormalizeBotAvatarColor(snap.AvatarColor))
+					if resetName {
+						hero.nameSig.Set(snap.Name)
+					}
+					sh.App.RestoreBotLocalSnapshot(snap)
+				}
+
+				submitHeroPatch := func(req protocol.UpdateBotRequest, optimisticMutate func(*protocol.BotDTO)) {
+					if sh.App.OfflineMode.Peek() {
+						hero.heroErr.Set("当前处于离线只读模式")
+						rollbackHeroToLastSaved(false)
+						return
+					}
+					if optimisticMutate != nil {
+						sh.App.ApplyBotLocalPreview(b.ID, optimisticMutate)
+					}
+					hero.heroErr.Set("")
+					hero.inFlightCount++
+					sh.App.EnqueueUpdateBot(context.Background(), b.ID, req, func(seq uint64, saved protocol.BotDTO, latest bool, err error) {
+						sh.App.RunOnUI(func() {
+							if !alive.Load() {
+								return
+							}
+							if hero.inFlightCount > 0 {
+								hero.inFlightCount--
+							}
+							if err == nil {
+								saved.AvatarIcon = protocol.NormalizeBotAvatarIcon(saved.AvatarIcon)
+								saved.AvatarColor = protocol.NormalizeBotAvatarColor(saved.AvatarColor)
+								hero.lastSaved = saved
+							}
+							if !latest || !sh.App.IsLatestBotUpdate(b.ID, seq) {
+								return
+							}
+							if err != nil {
+								hero.heroErr.Set("保存失败：" + err.Error())
+								rollbackHeroToLastSaved(true)
+								return
+							}
+							hero.heroErr.Set("")
+							if hero.iconSig.Peek() != saved.AvatarIcon {
+								hero.iconSig.Set(saved.AvatarIcon)
+							}
+							if hero.colorSig.Peek() != saved.AvatarColor {
+								hero.colorSig.Set(saved.AvatarColor)
+							}
+							if !hero.editingName.Peek() && hero.nameSig.Peek() != saved.Name {
+								hero.nameSig.Set(saved.Name)
+							}
+						})
+					})
+				}
+
+				commitAvatarFields := func() {
+					ic := protocol.NormalizeBotAvatarIcon(hero.iconSig.Peek())
+					col := protocol.NormalizeBotAvatarColor(hero.colorSig.Peek())
+					submitHeroPatch(
+						protocol.UpdateBotRequest{
+							AvatarIcon:  &ic,
+							AvatarColor: &col,
+						},
+						func(item *protocol.BotDTO) {
+							item.AvatarIcon = ic
+							item.AvatarColor = col
+						},
+					)
+				}
+
+				cancelInlineName := func() {
+					hero.heroErr.Set("")
+					hero.nameSig.Set(hero.lastSaved.Name)
+					sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
+						item.Name = hero.lastSaved.Name
+					})
+					hero.editingName.Set(false)
+				}
+
+				commitInlineName := func() {
+					if !hero.editingName.Peek() {
+						return
+					}
+					trimmed := strings.TrimSpace(hero.nameSig.Peek())
+					if trimmed == "" {
+						cancelInlineName()
+						return
+					}
+					if utf8.RuneCountInString(trimmed) > 50 {
+						hero.heroErr.Set("助手名称不能超过 50 个字符")
+						sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
+							item.Name = hero.lastSaved.Name
+						})
+						return
+					}
+					if trimmed == strings.TrimSpace(hero.lastSaved.Name) {
+						hero.heroErr.Set("")
+						hero.nameSig.Set(hero.lastSaved.Name)
+						hero.editingName.Set(false)
+						return
+					}
+					hero.editingName.Set(false)
+					n := trimmed
+					submitHeroPatch(
+						protocol.UpdateBotRequest{Name: &n},
+						func(item *protocol.BotDTO) {
+							item.Name = n
+						},
+					)
+				}
+
+				// Sync external Bot updates (SSE bot_updated, standalone window) without boolean sync flags.
 				extInit := false
 				ui.Watch(heroMeta.Get, func(cur, _ inspectorHeroMeta) {
 					if !extInit {
 						extInit = true
 						return
 					}
-					if form.inFlightCount > 0 {
+					if hero.inFlightCount > 0 {
 						return
 					}
-					if cur.AvatarIcon != form.iconSig.Peek() && cur.AvatarIcon != protocol.NormalizeBotAvatarIcon(form.lastSaved.AvatarIcon) {
-						form.lastSaved.AvatarIcon = cur.AvatarIcon
-						form.iconSig.Set(cur.AvatarIcon)
+					if cur.AvatarIcon != hero.iconSig.Peek() && cur.AvatarIcon != protocol.NormalizeBotAvatarIcon(hero.lastSaved.AvatarIcon) {
+						hero.lastSaved.AvatarIcon = cur.AvatarIcon
+						hero.iconSig.Set(cur.AvatarIcon)
 					}
-					if cur.AvatarColor != form.colorSig.Peek() && cur.AvatarColor != protocol.NormalizeBotAvatarColor(form.lastSaved.AvatarColor) {
-						form.lastSaved.AvatarColor = cur.AvatarColor
-						form.colorSig.Set(cur.AvatarColor)
+					if cur.AvatarColor != hero.colorSig.Peek() && cur.AvatarColor != protocol.NormalizeBotAvatarColor(hero.lastSaved.AvatarColor) {
+						hero.lastSaved.AvatarColor = cur.AvatarColor
+						hero.colorSig.Set(cur.AvatarColor)
 					}
-					if cur.IsPinned != form.pinnedSig.Peek() && cur.IsPinned != form.lastSaved.IsPinned {
-						form.lastSaved.IsPinned = cur.IsPinned
-						form.pinnedSig.Set(cur.IsPinned)
-					}
-					if cur.AllowClientTools != form.allowClientToolsSig.Peek() && cur.AllowClientTools != form.lastSaved.AllowClientTools {
-						form.lastSaved.AllowClientTools = cur.AllowClientTools
-						form.allowClientToolsSig.Set(cur.AllowClientTools)
-					}
-					if !form.nameFocused &&
-						cur.Name != form.nameSig.Peek() &&
-						strings.TrimSpace(form.nameSig.Peek()) == strings.TrimSpace(form.lastSaved.Name) &&
-						cur.Name != form.lastSaved.Name {
-						form.lastSaved.Name = cur.Name
-						form.nameSig.Set(cur.Name)
+					if !hero.editingName.Peek() && !hero.nameFocused && cur.Name != hero.lastSaved.Name {
+						hero.lastSaved.Name = cur.Name
+						if hero.nameSig.Peek() != cur.Name {
+							hero.nameSig.Set(cur.Name)
+						}
 					}
 				})
 
-				// Centered Hero: 56px Style B scene-symbol avatar (micro-pop on bot switch) + bold 17px Bot Name.
+				// Live preview while editing Hero Name inline (memory-only preview; never writes SQLite).
+				nameWatchInit := false
+				ui.Watch(hero.nameSig.Get, func(val, _ string) {
+					if !nameWatchInit {
+						nameWatchInit = true
+						return
+					}
+					if !hero.editingName.Peek() {
+						return
+					}
+					trimmed := strings.TrimSpace(val)
+					if trimmed == strings.TrimSpace(hero.lastSaved.Name) {
+						hero.heroErr.Set("")
+						if cur := sh.App.BotByID(b.ID); cur != nil && cur.Name != hero.lastSaved.Name {
+							sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
+								item.Name = hero.lastSaved.Name
+							})
+						}
+						return
+					}
+					if trimmed == "" {
+						hero.heroErr.Set("")
+						return
+					}
+					if utf8.RuneCountInString(trimmed) > 50 {
+						hero.heroErr.Set("助手名称不能超过 50 个字符")
+						return
+					}
+					hero.heroErr.Set("")
+					sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
+						item.Name = trimmed
+					})
+				})
+
+				ui.OnCleanup(func() {
+					alive.Store(false)
+					hero.nameFocused = false
+					if !hero.editingName.Peek() {
+						return
+					}
+					trimmed := strings.TrimSpace(hero.nameSig.Peek())
+					if trimmed == strings.TrimSpace(hero.lastSaved.Name) {
+						return
+					}
+					if !sh.App.OfflineMode.Peek() && trimmed != "" && utf8.RuneCountInString(trimmed) <= 50 && hero.inFlightCount == 0 && hero.heroErr.Peek() == "" {
+						n := trimmed
+						sh.App.EnqueueUpdateBot(context.Background(), b.ID, protocol.UpdateBotRequest{Name: &n}, nil)
+						return
+					}
+					if hero.inFlightCount == 0 {
+						rollbackHeroToLastSaved(true)
+					}
+				})
+
+				// V5.9 §4.1 Persistent Centered Hero (across Memory | Schedules | Settings, including default Fairy):
+				// - Clickable 64x64 avatar slot -> 268px Popover (11 colors 6+5 + 4x4 16 icons)
+				// - Clickable centered 17px Semibold name -> inline 208x32 TextInput (Enter/blur submit, Esc/empty revert)
 				ui.Column().Style(
 					s.Width(s.Fill),
 					s.Align(s.Center),
 					s.Padding(4, 16, 14, 16),
 					s.Gap(8),
 				).Children(func() {
-					ui.Box().Style(
-						s.Size(56),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPop220}),
-						s.Enter(s.Opacity(0.35), s.Scale(0.86), s.Rotate(-6)),
-					).Children(func() {
-						renderBotAvatarDynamic(
-							func() string { return heroMeta.Get().AvatarIcon },
-							func() string { return heroMeta.Get().AvatarColor },
-							56,
-							52,
+					avatarBtn := ui.ButtonBase().
+						Label("更换头像与颜色").
+						Tooltip("点击更换头像与颜色").
+						Style(
+							s.Size(64),
+							s.Radius(16),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.Background(s.Transparent),
+							s.BorderWidth(1),
+							s.BorderColor(s.Transparent),
+							s.Cursor(s.CursorPointer),
+							s.Hover(s.Of(
+								s.Background(insetRowHoverColor()),
+								s.BorderColor(insetGroupBorderColor()),
+							)),
+							s.Pressed(s.Scale(0.96)),
+							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPop220}),
+							s.Enter(s.Opacity(0.35), s.Scale(0.86), s.Rotate(-6)),
+						).
+						OnClick(func() {
+							if sh.App.OfflineMode.Peek() {
+								hero.heroErr.Set("当前处于离线只读模式")
+								return
+							}
+							hero.heroErr.Set("")
+							hero.pickerOpen.Set(!hero.pickerOpen.Peek())
+						}).
+						Children(func() {
+							renderBotAvatarView(BotAvatarProps{
+								Scene:         AvatarSceneInspectorHero,
+								ReactiveIcon:  func() string { return heroMeta.Get().AvatarIcon },
+								ReactiveColor: func() string { return heroMeta.Get().AvatarColor },
+								BoxSize:       56,
+								IconSize:      52,
+							})
+						})
+
+					ui.Popover(avatarBtn, hero.pickerOpen, func(panel ui.Element) {
+						panel.Label("选择头像与颜色").Style(
+							s.Width(268),
+							s.Padding(14),
+							s.Gap(12),
+							s.Radius(16),
+							s.Background(elevatedSurfaceColor()),
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.Border),
+							s.Shadow(s.BoxShadow{
+								Y:     12,
+								Blur:  32,
+								Color: s.LightDark(s.RGBA(0, 0, 0, 0.14), s.RGBA(0, 0, 0, 0.48)),
+							}),
+						)
+						ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+							ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+								ui.Text("颜色").Style(
+									s.FontSize(11.5),
+									s.FontWeight(s.Medium),
+									s.TextColor(s.Palette.TextMuted),
+								)
+								renderBotColorSwatches(
+									hero.colorSig,
+									20,
+									8,
+									[][]botColorPreset{botColorPresets[:6], botColorPresets[6:]},
+									elevatedSurfaceColor(),
+									func(_ string) { commitAvatarFields() },
+								)
+							})
+							ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+								ui.Text("头像").Style(
+									s.FontSize(11.5),
+									s.FontWeight(s.Medium),
+									s.TextColor(s.Palette.TextMuted),
+								)
+								renderBotAvatarGrid(
+									hero.iconSig,
+									hero.colorSig,
+									4,
+									0,
+									42,
+									24,
+									6,
+									func(_ string) { commitAvatarFields() },
+								)
+							})
+						})
+					}, ui.Placement{
+						Side:       ui.SideBottom,
+						Align:      s.Center,
+						Offset:     8,
+						EdgeMargin: 12,
+					})
+
+					// Inline Rename: view button <-> centered compact TextInput
+					ui.Show(hero.editingName, func() {
+						inp := ui.TextInput(hero.nameSig).
+							Placeholder("输入助手名称").
+							OnSubmit(commitInlineName).
+							OnTextKey(func(k ui.TextKey) bool {
+								if k.Key == ui.KeyEscape {
+									cancelInlineName()
+									return true
+								}
+								return false
+							})
+						inp.Label("编辑助手名称输入框").
+							Style(
+								s.Width(208),
+								s.Height(32),
+								s.FontSize(15.5),
+								s.FontWeight(s.Semibold),
+								s.TextAlign(s.Center),
+								s.Radius(8),
+								s.Padding(0, 8),
+								s.Background(elevatedSurfaceColor()),
+								s.BorderWidth(1),
+								s.BorderColor(s.Palette.Accent),
+							).
+							OnFocus(func(focused bool) {
+								hero.nameFocused = focused
+								if !focused && hero.editingName.Peek() {
+									commitInlineName()
+								}
+							})
+						nameInput = inp
+						if ctx != nil {
+							ctx.Post(func() {
+								if nameInput != nil && nameInput.Valid() {
+									nameInput.Focus()
+									if n := utf8.RuneCountInString(hero.nameSig.Peek()); n > 0 {
+										nameInput.SetTextSelection(0, n)
+									}
+								}
+							})
+						}
+					}, func() {
+						ui.ButtonBase().
+							Label("编辑助手名称").
+							Tooltip("点击修改名称").
+							Style(
+								s.MaxWidth(220),
+								s.Padding(3, 10),
+								s.Radius(8),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.Background(s.Transparent),
+								s.Hover(s.Background(insetRowHoverColor())),
+								s.Cursor(s.CursorText),
+								ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
+							).
+							OnClick(func() {
+								if sh.App.OfflineMode.Peek() {
+									hero.heroErr.Set("当前处于离线只读模式")
+									return
+								}
+								hero.heroErr.Set("")
+								curName := heroMeta.Peek().Name
+								hero.lastSaved.Name = curName
+								hero.nameSig.Set(curName)
+								hero.editingName.Set(true)
+							}).
+							Children(func() {
+								ui.Text(func() string {
+									return heroMeta.Get().Name
+								}).Style(
+									s.FontSize(17),
+									s.FontWeight(s.Semibold),
+									s.TextColor(s.Palette.Text),
+									s.SingleLine(true),
+								)
+							})
+					})
+
+					ui.Show(func() bool { return hero.heroErr.Get() != "" }, func() {
+						ui.Text(func() string { return hero.heroErr.Get() }).Style(
+							s.FontSize(11.5),
+							s.TextColor(s.Palette.Danger),
+							s.TextAlign(s.Center),
+							s.MaxWidth(232),
+							s.LineHeight(1.35),
 						)
 					})
-					ui.Text(func() string {
-						return heroMeta.Get().Name
-					}).Style(
-						s.FontSize(17),
-						s.FontWeight(s.Semibold),
-						s.TextColor(s.Palette.Text),
-						s.SingleLine(true),
-					)
 				})
 
 				// Borderless Sliding White Pill Tabs (记忆 | 提醒 | 设置) — ZERO outer track!
@@ -401,7 +733,15 @@ func renderInspectorForBot(
 									go func() { _, _ = sh.App.LoadSchedules(context.Background()) }()
 								}
 							})
-							renderInspectorTabBtn(bindings.InspectorTab, "设置", InspectorTabConfig, nil)
+							renderInspectorTabBtn(bindings.InspectorTab, "设置", InspectorTabConfig, func() {
+								if sh.App != nil && !sh.App.OfflineMode.Peek() {
+									bs := sh.App.BotState(b.ID)
+									if bs == nil || bs.BotMCPLoading == nil || !bs.BotMCPLoading.Peek() {
+										sessCtx := sh.App.SessionContext()
+										go func() { _, _ = sh.App.LoadBotMCPServers(sessCtx, b.ID) }()
+									}
+								}
+							})
 						})
 					})
 				})
@@ -416,7 +756,7 @@ func renderInspectorForBot(
 								ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
 								s.Enter(s.Opacity(0), s.X(6)),
 							).Children(func() {
-								renderInspectorConfigTab(sh, b, widthMemo, form, deleteConfirmOpen)
+								renderInspectorConfigTab(sh, b, heroMeta, deleteConfirmOpen)
 							})
 						case InspectorTabSchedules:
 							ui.Box().Style(
@@ -439,12 +779,12 @@ func renderInspectorForBot(
 					})
 				})
 
-				// Delete custom Bot AlertDialog with exact isolation warning (reactively tracks heroMeta.Name)
+				// Delete custom Bot AlertDialog with exact V2.16 isolation warning (includes bot-exclusive connections)
 				platformAlertDialog(
 					sh,
 					deleteConfirmOpen,
 					func() string { return "删除助手“" + heroMeta.Get().Name + "”？" },
-					"删除该助手将同时永久清空其所有聊天记录与该助手专属记忆（不影响您的全局个人画像与其他助手）。此操作不可撤销。",
+					"删除该助手将同时永久清空其所有聊天记录、该助手专属记忆与该助手专属外部连接（不影响您的全局个人画像、通用外部连接与其他助手）。此操作不可撤销。",
 					ui.AlertButton{Label: "取消"},
 					ui.AlertButton{
 						Label:       "确认删除",
@@ -491,481 +831,311 @@ func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int, onA
 		})
 }
 
-// renderInspectorConfigTab implements V4.4/V4.5 ultra-minimal Bot settings:
-// Strictly ONLY Name, adaptive 11-Color Swatches (6+5 < 320px / 11 single row >= 320px),
-// 4x4 16-Icon Grid, Pin Switch (atomic organize preserving section_id), and Delete button (hidden for default Fairy).
+// renderInspectorConfigTab implements V5.9 §4.2 ultra-minimal Bot Settings tab:
+// Strictly ONLY "专属外部连接" (3-state insetGroup + shared 440x580 modal with edit-mode delete)
+// and bottom "删除助手" (hidden for default Fairy).
 func renderInspectorConfigTab(
 	sh *ShellUI,
 	b protocol.BotDTO,
-	widthMemo *ui.Memo[float32],
-	form *inspectorBotFormState,
+	heroMeta *ui.Memo[inspectorHeroMeta],
 	deleteConfirmOpen *ui.Signal[bool],
 ) {
-	// Capture latest authoritative non-name snapshot from App.Bots so rollback never overwrites newer unread/preview metadata.
-	buildRollbackSnapshot := func() protocol.BotDTO {
-		snap := form.lastSaved
-		if cur := sh.App.BotByID(b.ID); cur != nil {
-			merged := *cur
-			merged.Name = form.lastSaved.Name
-			merged.AvatarIcon = protocol.NormalizeBotAvatarIcon(form.lastSaved.AvatarIcon)
-			merged.AvatarColor = protocol.NormalizeBotAvatarColor(form.lastSaved.AvatarColor)
-			merged.IsPinned = form.lastSaved.IsPinned
-			merged.AllowClientTools = form.lastSaved.AllowClientTools
-			snap = merged
+	bs := sh.App.BotState(b.ID)
+	tabErr := ui.NewSignal("")
+	tabNotice := ui.NewSignal("")
+	var alive atomic.Bool
+	alive.Store(true)
+	ui.OnCleanup(func() { alive.Store(false) })
+
+	currentAccountID := func() string {
+		if u := sh.App.CurrentUser.Peek(); u != nil {
+			return u.ID
 		}
-		return snap
+		return ""
 	}
 
-	rollbackToLastSaved := func(resetName bool) {
-		snap := buildRollbackSnapshot()
-		form.iconSig.Set(protocol.NormalizeBotAvatarIcon(snap.AvatarIcon))
-		form.colorSig.Set(protocol.NormalizeBotAvatarColor(snap.AvatarColor))
-		form.pinnedSig.Set(snap.IsPinned)
-		form.allowClientToolsSig.Set(snap.AllowClientTools)
-		if resetName {
-			form.nameSig.Set(snap.Name)
-		}
-		sh.App.RestoreBotLocalSnapshot(snap)
-	}
-
-	// R2-P1-1 + P1-1: Synchronously enqueue PATCH into AppState's per-bot strictly FIFO queue
-	// using a single authoritative monotonic sequence, preserving rollback and retry semantics.
-	submitPatch := func(req protocol.UpdateBotRequest, optimisticMutate func(*protocol.BotDTO)) {
-		if sh.App.OfflineMode.Peek() {
-			form.saveErr.Set("当前处于离线只读模式")
-			rollbackToLastSaved(false)
-			return
-		}
-		if optimisticMutate != nil {
-			sh.App.ApplyBotLocalPreview(b.ID, optimisticMutate)
-		}
-		form.saveErr.Set("")
-		form.inFlightCount++
-
-		sh.App.EnqueueUpdateBot(context.Background(), b.ID, req, func(seq uint64, saved protocol.BotDTO, latest bool, err error) {
-			sh.App.RunOnUI(func() {
-				if form.inFlightCount > 0 {
-					form.inFlightCount--
-				}
-				if err == nil {
-					saved.AvatarIcon = protocol.NormalizeBotAvatarIcon(saved.AvatarIcon)
-					saved.AvatarColor = protocol.NormalizeBotAvatarColor(saved.AvatarColor)
-					form.lastSaved = saved
-				}
-				// Discard stale error/control sync if a newer edit has already been enqueued.
-				if !latest || !sh.App.IsLatestBotUpdate(b.ID, seq) {
-					return
-				}
-				if err != nil {
-					form.saveErr.Set("保存失败：" + err.Error())
-					rollbackToLastSaved(false)
-					return
-				}
-				form.saveErr.Set("")
-				if form.iconSig.Peek() != saved.AvatarIcon {
-					form.iconSig.Set(saved.AvatarIcon)
-				}
-				if form.colorSig.Peek() != saved.AvatarColor {
-					form.colorSig.Set(saved.AvatarColor)
-				}
-				if form.pinnedSig.Peek() != saved.IsPinned {
-					form.pinnedSig.Set(saved.IsPinned)
-				}
-				if form.allowClientToolsSig.Peek() != saved.AllowClientTools {
-					form.allowClientToolsSig.Set(saved.AllowClientTools)
-				}
-			})
-		})
-	}
-
-	// Commit instant toggle/picker fields together so rapid out-of-order clicks
-	// always converge to the latest complete selection without clobbering each other.
-	commitInstantFields := func() {
-		ic := protocol.NormalizeBotAvatarIcon(form.iconSig.Peek())
-		col := protocol.NormalizeBotAvatarColor(form.colorSig.Peek())
-		pin := form.pinnedSig.Peek()
-		allowLocal := form.allowClientToolsSig.Peek()
-		submitPatch(
-			protocol.UpdateBotRequest{
-				AvatarIcon:       &ic,
-				AvatarColor:      &col,
-				IsPinned:         &pin,
-				AllowClientTools: &allowLocal,
-			},
-			func(item *protocol.BotDTO) {
-				item.AvatarIcon = ic
-				item.AvatarColor = col
-				item.IsPinned = pin
-				item.AllowClientTools = allowLocal
-			},
-		)
-	}
-
-	persistName := func() {
-		trimmed := strings.TrimSpace(form.nameSig.Peek())
-		if trimmed == "" {
-			form.saveErr.Set("助手名称不能为空")
-			rollbackToLastSaved(false)
-			return
-		}
-		if utf8.RuneCountInString(trimmed) > 50 {
-			form.saveErr.Set("助手名称不能超过 50 个字符")
-			rollbackToLastSaved(false)
-			return
-		}
-		if trimmed == strings.TrimSpace(form.lastSaved.Name) {
-			form.saveErr.Set("")
-			return
-		}
-		// P1-1: Never update form.lastSaved.Name before PATCH succeeds, so retry with the same name always works!
-		n := trimmed
-		ic := protocol.NormalizeBotAvatarIcon(form.iconSig.Peek())
-		col := protocol.NormalizeBotAvatarColor(form.colorSig.Peek())
-		pin := form.pinnedSig.Peek()
-		submitPatch(
-			protocol.UpdateBotRequest{
-				Name:        &n,
-				AvatarIcon:  &ic,
-				AvatarColor: &col,
-				IsPinned:    &pin,
-			},
-			func(item *protocol.BotDTO) {
-				item.Name = n
-				item.AvatarIcon = ic
-				item.AvatarColor = col
-				item.IsPinned = pin
-			},
-		)
-	}
-
-	// Live preview as user edits Name (memory-only preview; never writes SQLite).
-	nameInit := false
-	ui.Watch(form.nameSig.Get, func(val, _ string) {
-		if !nameInit {
-			nameInit = true
-			return
-		}
-		trimmed := strings.TrimSpace(val)
-		if trimmed == strings.TrimSpace(form.lastSaved.Name) {
-			form.saveErr.Set("")
-			if cur := sh.App.BotByID(b.ID); cur != nil && cur.Name != form.lastSaved.Name {
-				sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
-					item.Name = form.lastSaved.Name
+	// Ensure bot-exclusive connections are loaded when entering Settings tab (deferred out of render pass).
+	if sh.App != nil && !sh.App.OfflineMode.Peek() && bs != nil && bs.BotMCPLoading != nil && !bs.BotMCPLoading.Peek() {
+		if _, cached := sh.App.CachedBotMCPServers(b.ID); !cached {
+			if uiCtx := ui.Current(); uiCtx != nil {
+				uiCtx.Post(func() {
+					if !alive.Load() || sh.App.OfflineMode.Peek() || bs.BotMCPLoading.Peek() {
+						return
+					}
+					if _, cachedNow := sh.App.CachedBotMCPServers(b.ID); cachedNow {
+						return
+					}
+					sessCtx := sh.App.SessionContext()
+					go func() { _, _ = sh.App.LoadBotMCPServers(sessCtx, b.ID) }()
 				})
 			}
-			return
 		}
-		if trimmed == "" {
-			return
-		}
-		if utf8.RuneCountInString(trimmed) > 50 {
-			form.saveErr.Set("助手名称不能超过 50 个字符")
-			return
-		}
-		form.saveErr.Set("")
-		sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
-			item.Name = trimmed
+	}
+
+	mcpModal := mountSharedMCPModal(sh, mcpModalConfig{
+		Scope: mcpModalScopeBot,
+		BotID: b.ID,
+		OnSaved: func(notice, testWarn string) {
+			tabNotice.Set(notice)
+			tabErr.Set(testWarn)
+		},
+		OnDeleted: func(serverName string) {
+			tabErr.Set("")
+			if serverName != "" {
+				tabNotice.Set("已删除专属外部连接「" + serverName + "」")
+			} else {
+				tabNotice.Set("已删除专属外部连接")
+			}
+		},
+		OnPageErr: func(errMsg string) {
+			tabErr.Set(errMsg)
+		},
+	})
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
+		ui.Show(func() bool { return tabErr.Get() != "" }, func() {
+			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), tabErr)
 		})
-	})
+		ui.Show(func() bool { return tabNotice.Get() != "" }, func() {
+			flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), tabNotice)
+		})
 
-	// Immediate sync when toggling Pin switch (skip if value already matches lastSaved from rollback or external P2-4 sync).
-	pinInit := false
-	ui.Watch(form.pinnedSig.Get, func(pinned, prev bool) {
-		if !pinInit {
-			pinInit = true
-			return
-		}
-		if pinned == prev || pinned == form.lastSaved.IsPinned {
-			return
-		}
-		commitInstantFields()
-	})
+		// Block 1: 专属外部连接
+		ui.Dynamic(func() {
+			var servers []protocol.MCPServerDTO
+			var policy protocol.PersonalMCPPolicyDTO
+			var hasPolicy bool
+			var totalPersonal int
+			if bs != nil {
+				if bs.BotMCPServers != nil {
+					servers = bs.BotMCPServers.Get()
+				}
+				if bs.BotMCPPolicy != nil {
+					if p := bs.BotMCPPolicy.Get(); p != nil {
+						policy = *p
+						hasPolicy = true
+					}
+				}
+				if bs.BotMCPTotalPersonalCount != nil {
+					totalPersonal = bs.BotMCPTotalPersonalCount.Get()
+				}
+			}
+			// Fallback to global ConnectionsOverview policy before the first BotMCP load resolves.
+			if !hasPolicy {
+				if ov := sh.App.ConnectionsOverview.Get(); ov != nil {
+					policy = ov.PersonalPolicy
+					if totalPersonal == 0 {
+						totalPersonal = ov.TotalPersonalMCPCount
+					}
+				}
+			}
+			maxCount := policy.MaxPerUser
+			if maxCount <= 0 {
+				maxCount = 10
+			}
+			atLimit := totalPersonal >= maxCount
 
-	allowLocalInit := false
-	ui.Watch(form.allowClientToolsSig.Get, func(allow, prev bool) {
-		if !allowLocalInit {
-			allowLocalInit = true
-			return
-		}
-		if allow == prev || allow == form.lastSaved.AllowClientTools {
-			return
-		}
-		commitInstantFields()
-	})
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				var addBtn func()
+				if policy.AllowPersonalMCP {
+					addBtn = func() {
+						btn := ui.ButtonBase().
+							Label("添加专属外部连接").
+							Style(
+								s.Padding(4, 10),
+								s.Radius(999),
+								s.Background(elevatedSurfaceColor()),
+								s.BorderWidth(1),
+								s.BorderColor(btnBorderColor()),
+								s.Hover(s.Background(hoverSurfaceColor())),
+								s.Pressed(s.Scale(0.96)),
+								s.Disabled(s.Opacity(0.45)),
+								s.NoShrink(true),
+								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+							).
+							Disabled(func() bool {
+								return sh.App.OfflineMode.Get() || atLimit
+							}).
+							OnClick(func() {
+								tabErr.Set("")
+								tabNotice.Set("")
+								mcpModal.OpenCreate()
+							}).
+							Children(func() {
+								ui.Text("+ 添加连接").Style(
+									s.FontSize(11.5),
+									s.FontWeight(s.Medium),
+									s.TextColor(s.Palette.Text),
+								)
+							})
+						if sh.App.OfflineMode.Get() {
+							btn.Tooltip("离线状态下暂无法添加")
+						} else if atLimit {
+							btn.Tooltip(fmt.Sprintf("已达个人连接上限（%d 个）", maxCount))
+						}
+					}
+				}
+				sectionHeader("专属外部连接", addBtn)
 
-	// P1-1: When leaving Settings tab or closing Inspector, submit valid uncommitted Name if online;
-	// otherwise cleanly roll back any dirty in-memory preview to lastSaved.
-	ui.OnCleanup(func() {
-		form.nameFocused = false
-		trimmed := strings.TrimSpace(form.nameSig.Peek())
-		if trimmed == strings.TrimSpace(form.lastSaved.Name) {
-			return
-		}
-		if !sh.App.OfflineMode.Peek() && trimmed != "" && utf8.RuneCountInString(trimmed) <= 50 && form.inFlightCount == 0 && form.saveErr.Peek() == "" {
-			persistName()
-			return
-		}
-		if form.inFlightCount == 0 {
-			rollbackToLastSaved(true)
-		}
-	})
+				ui.Text("仅对当前助手生效；全局配置的外部连接已默认开启。").Style(
+					s.FontSize(11.5),
+					s.TextColor(s.Palette.TextMuted),
+					s.Padding(0, 6),
+					s.MarginBottom(6),
+					s.LineHeight(1.4),
+				)
 
-	wideSwatchMemo := ui.NewMemo(func() bool {
-		return widthMemo != nil && widthMemo.Get() >= 320
-	})
+				insetGroup(func() {
+					if !policy.AllowPersonalMCP {
+						ui.Box().Style(s.Width(s.Fill), s.Padding(18, 14), s.Align(s.Center)).Children(func() {
+							ui.Text("管理员暂未开启自定义外部连接功能").Style(
+								s.FontSize(12),
+								s.TextColor(s.Palette.TextMuted),
+								s.TextAlign(s.Center),
+								s.LineHeight(1.45),
+							)
+						})
+						return
+					}
+					if len(servers) == 0 {
+						ui.Box().Style(s.Width(s.Fill), s.Padding(20, 14), s.Align(s.Center)).Children(func() {
+							ui.Text("暂无当前助手专属连接").Style(
+								s.FontSize(12),
+								s.TextColor(textTertiaryColor()),
+								s.TextAlign(s.Center),
+							)
+						})
+						return
+					}
+					for i, item := range servers {
+						if i > 0 {
+							insetGroupDivider()
+						}
+						srv := item
+						rowToggle := ui.NewSignal(srv.IsEnabled)
+						lastConfirmed := srv.IsEnabled
+						swInFlight := false
+						ui.Watch(rowToggle.Get, func(on, prev bool) {
+							if on == prev || on == lastConfirmed {
+								return
+							}
+							if swInFlight {
+								rowToggle.Set(lastConfirmed)
+								return
+							}
+							if sh.App.OfflineMode.Peek() {
+								rowToggle.Set(lastConfirmed)
+								tabErr.Set("当前处于离线只读模式")
+								return
+							}
+							swInFlight = true
+							startUID := currentAccountID()
+							sessCtx := sh.App.SessionContext()
+							go func(serverID string, next bool) {
+								_, err := sh.App.UpdateBotMCPServer(sessCtx, b.ID, serverID, protocol.UpdateMCPServerRequest{
+									IsEnabled: &next,
+								})
+								sh.App.RunOnUI(func() {
+									if !alive.Load() || currentAccountID() != startUID {
+										return
+									}
+									swInFlight = false
+									if err != nil {
+										rowToggle.Set(lastConfirmed)
+										tabErr.Set(formatAdminAPIError(err))
+										return
+									}
+									lastConfirmed = next
+									tabErr.Set("")
+								})
+							}(srv.ID, on)
+						})
 
-	ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-		// 1. Name
-		ui.Field("名称", func() {
-			inp := ui.TextInput(form.nameSig).
-				Placeholder("例如：代码助手").
-				OnSubmit(persistName)
-			inp.Label("名称").
-				Style(s.Width(s.Fill)).
-				OnFocus(func(focused bool) {
-					form.nameFocused = focused
-					if !focused {
-						persistName()
+						dotCol := s.Palette.Success
+						statusText := fmt.Sprintf("已启用 · %d 项能力", srv.ToolCount)
+						if !srv.IsEnabled {
+							dotCol = textTertiaryColor()
+							statusText = "已停用"
+						} else if strings.TrimSpace(srv.LastError) != "" {
+							dotCol = s.Palette.Warning
+							statusText = "连接异常"
+						} else if srv.ToolCount == 0 {
+							statusText = "已添加 · 待测试"
+						}
+
+						// Strictly isolated left clickable detail button + right fairySwitch hotzone.
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Align(s.Center),
+						).Children(func() {
+							ui.ButtonBase().
+								Label("编辑专属外部连接 " + srv.Name).
+								Style(
+									s.Grow(1),
+									s.MinWidth(0),
+									s.Padding(10, 8, 10, 12),
+									s.Align(s.Start),
+									s.Justify(s.Center),
+									s.Cursor(s.CursorPointer),
+									s.Hover(s.Background(insetRowHoverColor())),
+									ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
+								).
+								OnClick(func() {
+									tabErr.Set("")
+									tabNotice.Set("")
+									mcpModal.OpenEdit(srv)
+								}).
+								Children(func() {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+											statusDot(dotCol)
+											ui.Text(srv.Name).Style(
+												s.FontSize(13),
+												s.FontWeight(s.Medium),
+												s.TextColor(s.Palette.Text),
+												s.SingleLine(true),
+												s.Shrink(1),
+												s.MinWidth(0),
+											)
+											if srv.AllowPrivateIP {
+												statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
+											}
+										})
+										ui.Text(statusText).Style(
+											s.FontSize(11.5),
+											s.TextColor(s.Palette.TextMuted),
+											s.SingleLine(true),
+											tnumAttr(),
+										)
+									})
+								})
+
+							ui.Box().Style(
+								s.Padding(0, 12, 0, 4),
+								s.NoShrink(true),
+							).Children(func() {
+								fairySwitch(rowToggle, "").Label("启用 " + srv.Name)
+							})
+						})
 					}
 				})
-		})
-
-		// 2. 11-Color Dual-Mode Swatches (6+5 rows < 320px; single 11-color row >= 320px)
-		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-			ui.Text("颜色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-			onSelectColor := func(_ string) {
-				commitInstantFields()
-			}
-			ui.Show(wideSwatchMemo, func() {
-				renderBotColorSwatches(
-					form.colorSig,
-					20,
-					6,
-					[][]botColorPreset{botColorPresets},
-					inspectorSurfaceColor(),
-					onSelectColor,
-				)
-			}, func() {
-				renderBotColorSwatches(
-					form.colorSig,
-					20,
-					8,
-					[][]botColorPreset{botColorPresets[:6], botColorPresets[6:]},
-					inspectorSurfaceColor(),
-					onSelectColor,
-				)
 			})
 		})
 
-		// 3. 4x4 Grid of 16 Style B Scene-Symbol Icons (live tinted with selected color; equal-width cells, max height 46)
-		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-			ui.Text("头像").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-			renderBotAvatarGrid(
-				form.iconSig,
-				form.colorSig,
-				4,
-				0,
-				42,
-				26,
-				6,
-				func(_ string) {
-					commitInstantFields()
-				},
-			)
-		})
-
-		// 4. Pin Switch
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.Padding(11, 0),
-			s.BorderWidth(1, 0, 0, 0),
-			s.BorderColor(s.Palette.Border),
-		).Children(func() {
-			ui.Text("侧栏置顶").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-			fairySwitch(form.pinnedSig, "").Label("侧栏置顶")
-		})
-
-		// 4.5 V2.2 External Connections (Exception-Only Visibility: hidden when user has 0 available connectors;
-		// strictly source-level granularity with Google Calendar & Gmail independent, never function-level tools)
-		renderInspectorExternalConnections(sh, b.ID, form.saveErr)
-
-		// 4.6 V2.4-B Per-bot local tools isolation toggle (below External Connections, above Delete Bot)
-		ui.Column().Style(
-			s.Width(s.Fill),
-			s.Gap(8),
-			s.PaddingTop(10),
-			s.BorderWidth(1, 0, 0, 0),
-			s.BorderColor(s.Palette.Border),
-		).Children(func() {
-			insetGroup(func() {
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.MinHeight(44),
-					s.Padding(9, 12),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-					s.Gap(8),
-				).Children(func() {
-					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-						ui.Text("允许本助手使用本机工具").Style(
-							s.FontSize(12.5),
-							s.FontWeight(s.Medium),
-							s.TextColor(s.Palette.Text),
-						)
-						ui.Text("关闭后该助手将无法使用任何本机能力").Style(
-							s.FontSize(11),
-							s.TextColor(s.Palette.TextMuted),
-							s.LineHeight(1.35),
-						)
-					})
-					fairySwitch(form.allowClientToolsSig, "").Label("允许本助手使用本机工具")
-				})
-			})
-		})
-
-		ui.Show(func() bool { return form.saveErr.Get() != "" }, func() {
-			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), form.saveErr)
-		})
-
-		// 5. Delete custom Bot (strictly hidden for default Fairy, reactive to live bot updates)
+		// Block 2: Delete custom Bot (strictly hidden for default Fairy, reactive to live bot updates)
 		ui.Show(func() bool {
-			for _, it := range sh.App.Bots.Get() {
-				if it.ID == b.ID {
-					return !it.IsDefault
-				}
-			}
-			return !b.IsDefault
+			return !heroMeta.Get().IsDefault
 		}, func() {
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Align(s.Center),
 				s.Justify(s.Start),
-				s.Padding(11, 0, 2, 0),
+				s.Padding(12, 2, 2, 2),
 				s.BorderWidth(1, 0, 0, 0),
 				s.BorderColor(s.Palette.Border),
 			).Children(func() {
 				textLinkBtn("删除助手", s.Palette.Danger, func() {
 					deleteConfirmOpen.Set(true)
-				})
-			})
-		})
-	})
-}
-
-func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Signal[string]) {
-	bs := sh.App.BotState(botID)
-	if bs == nil || bs.Connectors == nil {
-		return
-	}
-	var alive atomic.Bool
-	alive.Store(true)
-	ui.OnCleanup(func() { alive.Store(false) })
-
-	ui.Show(func() bool { return len(bs.Connectors.Get()) > 0 }, func() {
-		ui.Column().Style(
-			s.Width(s.Fill),
-			s.Gap(8),
-			s.PaddingTop(10),
-			s.BorderWidth(1, 0, 0, 0),
-			s.BorderColor(s.Palette.Border),
-		).Children(func() {
-			ui.Text("外部连接").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-			insetGroup(func() {
-				ui.Dynamic(func() {
-					items := bs.Connectors.Get()
-					for i, item := range items {
-						if i > 0 {
-							insetGroupDivider()
-						}
-						conn := item
-						rowSig := ui.NewSignal(conn.IsEnabled)
-						swInit := false
-						swReverting := false
-						swInFlight := false
-						ui.Watch(rowSig.Get, func(on, prev bool) {
-							if !swInit {
-								swInit = true
-								return
-							}
-							if swReverting {
-								swReverting = false
-								return
-							}
-							if on == prev {
-								return
-							}
-							if swInFlight {
-								swReverting = true
-								rowSig.Set(prev)
-								return
-							}
-							if sh.App.OfflineMode.Peek() {
-								swReverting = true
-								rowSig.Set(!on)
-								if errSig != nil {
-									errSig.Set("当前处于离线只读模式")
-								}
-								return
-							}
-							swInFlight = true
-							startUID := ""
-							if u := sh.App.CurrentUser.Peek(); u != nil {
-								startUID = u.ID
-							}
-							sessCtx := sh.App.SessionContext()
-							go func(srcKey string, next bool) {
-								_, err := sh.App.UpdateBotConnector(sessCtx, botID, srcKey, next)
-								sh.App.RunOnUI(func() {
-									curUID := ""
-									if u := sh.App.CurrentUser.Peek(); u != nil {
-										curUID = u.ID
-									}
-									if !alive.Load() || curUID != startUID {
-										return
-									}
-									swInFlight = false
-									if err != nil {
-										swReverting = true
-										rowSig.Set(!next)
-										if errSig != nil {
-											errSig.Set("更新外部连接失败：" + formatAdminAPIError(err))
-										}
-									}
-								})
-							}(conn.SourceKey, on)
-						})
-
-						ui.Row().Style(
-							s.Width(s.Fill),
-							s.MinHeight(42),
-							s.Padding(8, 12),
-							s.Align(s.Center),
-							s.Justify(s.SpaceBetween),
-							s.Gap(8),
-						).Children(func() {
-							ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
-								renderConnectorServiceIcon(conn.Icon, conn.Color, 22)
-								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-									ui.Text(conn.DisplayName).Style(
-										s.FontSize(12.5),
-										s.FontWeight(s.Medium),
-										s.TextColor(s.Palette.Text),
-										s.SingleLine(true),
-									)
-									if strings.TrimSpace(conn.AccountLabel) != "" {
-										ui.Text(conn.AccountLabel).Style(
-											s.FontSize(11),
-											s.TextColor(s.Palette.TextMuted),
-											s.SingleLine(true),
-										)
-									}
-								})
-							})
-							fairySwitch(rowSig, "").Label("允许此助手使用 " + conn.DisplayName)
-						})
-					}
 				})
 			})
 		})

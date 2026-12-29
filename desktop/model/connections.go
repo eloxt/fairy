@@ -564,6 +564,56 @@ func (c *Client) TestUserMCPServerConfig(ctx context.Context, req protocol.TestM
 	return resp, nil
 }
 
+func (c *Client) ListBotMCPServers(ctx context.Context, botID string) (protocol.BotMCPServersResponse, error) {
+	var resp protocol.BotMCPServersResponse
+	path := "/v1/bots/" + url.PathEscape(botID) + "/mcp-servers"
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, true, &resp); err != nil {
+		return protocol.BotMCPServersResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) CreateBotMCPServer(ctx context.Context, botID string, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
+	path := "/v1/bots/" + url.PathEscape(botID) + "/mcp-servers"
+	if err := c.doJSON(ctx, http.MethodPost, path, req, true, &resp); err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) UpdateBotMCPServer(ctx context.Context, botID, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	var resp protocol.MCPServerDTO
+	path := "/v1/bots/" + url.PathEscape(botID) + "/mcp-servers/" + url.PathEscape(serverID)
+	if err := c.doJSON(ctx, http.MethodPatch, path, req, true, &resp); err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) DeleteBotMCPServer(ctx context.Context, botID, serverID string) error {
+	path := "/v1/bots/" + url.PathEscape(botID) + "/mcp-servers/" + url.PathEscape(serverID)
+	return c.doJSON(ctx, http.MethodDelete, path, nil, true, nil)
+}
+
+func (c *Client) TestBotMCPServer(ctx context.Context, botID, serverID string) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
+	path := "/v1/bots/" + url.PathEscape(botID) + "/mcp-servers/" + url.PathEscape(serverID) + "/test"
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, true, &resp); err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) TestBotMCPServerConfig(ctx context.Context, botID string, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	var resp protocol.TestMCPServerResponse
+	path := "/v1/bots/" + url.PathEscape(botID) + "/mcp-servers/test"
+	if err := c.doJSON(ctx, http.MethodPost, path, req, true, &resp); err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	return resp, nil
+}
+
 func (c *Client) ListBotConnectors(ctx context.Context, botID string) (protocol.BotConnectorsResponse, error) {
 	var resp protocol.BotConnectorsResponse
 	path := "/v1/bots/" + url.PathEscape(botID) + "/connectors"
@@ -656,6 +706,7 @@ func (s *AppState) clearConnectionsCacheLocked() {
 	s.connCacheGen++
 	s.cachedConnectionsOverview = nil
 	s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
+	s.cachedBotMCPServers = make(map[string]protocol.BotMCPServersResponse)
 	s.approvalInFlight = make(map[string]bool)
 	s.approvalStopInFlight = make(map[string]bool)
 	s.approvalTerminal = make(map[string]bool)
@@ -865,6 +916,7 @@ func (s *AppState) CreateUserMCPServer(ctx context.Context, req protocol.CreateM
 	}
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
+	s.refreshOpenBotMCPServersAsync()
 	return srv, nil
 }
 
@@ -886,6 +938,7 @@ func (s *AppState) UpdateUserMCPServer(ctx context.Context, serverID string, req
 	}
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
+	s.refreshOpenBotMCPServersAsync()
 	return srv, nil
 }
 
@@ -906,6 +959,7 @@ func (s *AppState) DeleteUserMCPServer(ctx context.Context, serverID string) err
 	}
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
+	s.refreshOpenBotMCPServersAsync()
 	return nil
 }
 
@@ -940,6 +994,218 @@ func (s *AppState) TestUserMCPServerConfig(ctx context.Context, req protocol.Tes
 		defer cancelReq()
 	}
 	return s.Client.TestUserMCPServerConfig(reqCtx, req)
+}
+
+// --- V2.16 Bot-Exclusive MCP Server AppState Methods ---
+
+func cloneBotMCPServersResp(resp protocol.BotMCPServersResponse) protocol.BotMCPServersResponse {
+	cp := resp
+	cp.Servers = append([]protocol.MCPServerDTO(nil), resp.Servers...)
+	return cp
+}
+
+// CachedBotMCPServers returns a thread-safe copy of the cached exclusive MCP list for botID.
+func (s *AppState) CachedBotMCPServers(botID string) (protocol.BotMCPServersResponse, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	resp, ok := s.cachedBotMCPServers[botID]
+	if !ok {
+		return protocol.BotMCPServersResponse{}, false
+	}
+	return cloneBotMCPServersResp(resp), true
+}
+
+func (s *AppState) applyBotMCPServers(uid string, gen uint64, botID string, bs *BotChatState, resp protocol.BotMCPServersResponse) {
+	cp := cloneBotMCPServersResp(resp)
+	s.mu.Lock()
+	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) || s.deletedBots[botID] {
+		s.mu.Unlock()
+		return
+	}
+	if s.cachedBotMCPServers == nil {
+		s.cachedBotMCPServers = make(map[string]protocol.BotMCPServersResponse)
+	}
+	s.cachedBotMCPServers[botID] = cp
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		if !s.isConnGenCurrent(uid, gen) || bs == nil {
+			return
+		}
+		if bs.BotMCPServers != nil {
+			bs.BotMCPServers.Set(append([]protocol.MCPServerDTO(nil), cp.Servers...))
+		}
+		if bs.BotMCPPolicy != nil {
+			pol := cp.PersonalPolicy
+			bs.BotMCPPolicy.Set(&pol)
+		}
+		if bs.BotMCPTotalPersonalCount != nil {
+			bs.BotMCPTotalPersonalCount.Set(cp.TotalPersonalCount)
+		}
+	})
+}
+
+func (s *AppState) LoadBotMCPServers(ctx context.Context, botID string) (protocol.BotMCPServersResponse, error) {
+	if strings.TrimSpace(botID) == "" {
+		return protocol.BotMCPServersResponse{}, nil
+	}
+	authGen := s.currentAuthGen()
+	uid, gen := s.currentConnGen()
+	bs := s.BotState(botID)
+
+	if s.isOffline() {
+		if cached, ok := s.CachedBotMCPServers(botID); ok {
+			s.applyBotMCPServers(uid, gen, botID, bs, cached)
+			return cached, nil
+		}
+		return protocol.BotMCPServersResponse{}, nil
+	}
+
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.BotMCPServersResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+
+	resp, err := s.Client.ListBotMCPServers(reqCtx, botID)
+	if err != nil {
+		return protocol.BotMCPServersResponse{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, gen) {
+		return resp, nil
+	}
+	s.applyBotMCPServers(uid, gen, botID, bs, resp)
+	return resp, nil
+}
+
+func (s *AppState) CreateBotMCPServer(ctx context.Context, botID string, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.MCPServerDTO{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	srv, err := s.Client.CreateBotMCPServer(reqCtx, botID, req)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) {
+		return srv, nil
+	}
+	_, _ = s.LoadBotMCPServers(reqCtx, botID)
+	_, _ = s.LoadConnectionsOverview(reqCtx)
+	return srv, nil
+}
+
+func (s *AppState) UpdateBotMCPServer(ctx context.Context, botID, serverID string, req protocol.UpdateMCPServerRequest) (protocol.MCPServerDTO, error) {
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.MCPServerDTO{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	srv, err := s.Client.UpdateBotMCPServer(reqCtx, botID, serverID, req)
+	if err != nil {
+		return protocol.MCPServerDTO{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) {
+		return srv, nil
+	}
+	_, _ = s.LoadBotMCPServers(reqCtx, botID)
+	_, _ = s.LoadConnectionsOverview(reqCtx)
+	return srv, nil
+}
+
+func (s *AppState) DeleteBotMCPServer(ctx context.Context, botID, serverID string) error {
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	if err := s.Client.DeleteBotMCPServer(reqCtx, botID, serverID); err != nil {
+		return err
+	}
+	if !s.isCurrentAuthGen(authGen) {
+		return nil
+	}
+	_, _ = s.LoadBotMCPServers(reqCtx, botID)
+	_, _ = s.LoadConnectionsOverview(reqCtx)
+	return nil
+}
+
+func (s *AppState) TestBotMCPServer(ctx context.Context, botID, serverID string) (protocol.TestMCPServerResponse, error) {
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.TestMCPServerResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	resp, err := s.Client.TestBotMCPServer(reqCtx, botID, serverID)
+	if err != nil {
+		return protocol.TestMCPServerResponse{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) {
+		return resp, nil
+	}
+	_, _ = s.LoadBotMCPServers(reqCtx, botID)
+	return resp, nil
+}
+
+func (s *AppState) TestBotMCPServerConfig(ctx context.Context, botID string, req protocol.TestMCPServerRequest) (protocol.TestMCPServerResponse, error) {
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.TestMCPServerResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	return s.Client.TestBotMCPServerConfig(reqCtx, botID, req)
+}
+
+func (s *AppState) refreshOpenBotMCPServersAsync() {
+	s.mu.RLock()
+	sessCtx := s.sessionCtx
+	if sessCtx == nil {
+		sessCtx = s.bgCtx
+	}
+	authGen := s.authGen
+	selectedID := s.cachedSelectedBotID
+	ids := make([]string, 0, len(s.botStates)+1)
+	seen := make(map[string]bool)
+	if selectedID != "" {
+		ids = append(ids, selectedID)
+		seen[selectedID] = true
+	}
+	for id := range s.botStates {
+		if !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	s.mu.RUnlock()
+	if len(ids) == 0 || sessCtx == nil {
+		return
+	}
+	go func() {
+		for _, id := range ids {
+			if sessCtx.Err() != nil || !s.isCurrentAuthGen(authGen) {
+				return
+			}
+			_, _ = s.LoadBotMCPServers(sessCtx, id)
+		}
+	}()
 }
 
 func (s *AppState) LoadBotConnectors(ctx context.Context, botID string) ([]protocol.BotConnectorItemDTO, error) {
@@ -1331,6 +1597,7 @@ func (s *AppState) AdminUpdatePersonalMCPPolicy(ctx context.Context, req protoco
 		s.AdminPersonalMCPPolicy.Set(&p)
 	})
 	_, _ = s.LoadConnectionsOverview(reqCtx)
+	s.refreshOpenBotMCPServersAsync()
 	return policy, nil
 }
 

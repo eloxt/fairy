@@ -116,7 +116,7 @@ func (p *ClientToolProvider) Name() string {
 }
 
 func clientLocalConfigAllowed(execCtx agent.ExecutionContext) bool {
-	return !execCtx.IsScheduled && !execCtx.Unattended && execCtx.AllowClientTools
+	return !execCtx.IsScheduled && !execCtx.Unattended
 }
 
 func defaultStableClientCaps() *protocol.ClientCapabilitiesDTO {
@@ -543,17 +543,13 @@ func (p *ClientToolProvider) InspectTool(ctx context.Context, execCtx agent.Exec
 	}
 }
 
-// verifyBotAllowsClientTools performs a mandatory store double-check before every client tool execution.
+// verifyBotAllowsClientTools verifies the bot exists and belongs to the user before client tool execution.
 func (p *ClientToolProvider) verifyBotAllowsClientTools(ctx context.Context, userID, botID string) error {
 	if p.store == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(botID) == "" {
 		return nil
 	}
-	b, err := p.store.GetBotByID(ctx, userID, botID)
-	if err != nil {
+	if _, err := p.store.GetBotByID(ctx, userID, botID); err != nil {
 		return fmt.Errorf("无法校验助手本机工具权限：%w", err)
-	}
-	if !b.AllowClientTools {
-		return fmt.Errorf("当前助手已关闭「允许本机工具」开关，已拦截本次客户端工具调用。")
 	}
 	return nil
 }

@@ -85,8 +85,22 @@ func HasVisibleBodyText(raw string) bool {
 	return strings.TrimSpace(StripHiddenProtocolTags(raw)) != ""
 }
 
+// IsScheduleMutationToolName reports whether name is one of the 3 schedule mutation tools
+// whose legacy receipt traces are superseded by V2.16 centered timeline system_event rows.
+func IsScheduleMutationToolName(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "schedule_create", "schedule_update", "schedule_delete":
+		return true
+	default:
+		return false
+	}
+}
+
 func hasReceiptToolTraces(traces []protocol.ToolTraceDTO) bool {
 	for _, tr := range traces {
+		if IsScheduleMutationToolName(tr.ToolName) {
+			continue
+		}
 		if strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
 			return true
 		}
@@ -525,26 +539,34 @@ type BotChatState struct {
 	HighlightedApprovalID *ui.Signal[string]
 	QuoteTarget           *ui.Signal[*protocol.MessageDTO]
 	ComposerText          *ui.Signal[string]
-	DraftAttachments      *ui.Signal[[]DraftAttachment]
-	AttachmentNotice      *ui.Signal[string]
-	Connectors            *ui.Signal[[]protocol.BotConnectorItemDTO]
-	Memory                *MemoryPanelState
+	DraftAttachments         *ui.Signal[[]DraftAttachment]
+	AttachmentNotice         *ui.Signal[string]
+	Connectors               *ui.Signal[[]protocol.BotConnectorItemDTO]
+	BotMCPServers            *ui.Signal[[]protocol.MCPServerDTO]
+	BotMCPLoading            *ui.Signal[bool]
+	BotMCPPolicy             *ui.Signal[*protocol.PersonalMCPPolicyDTO]
+	BotMCPTotalPersonalCount *ui.Signal[int]
+	Memory                   *MemoryPanelState
 }
 
 func newBotChatState(botID string) *BotChatState {
 	return &BotChatState{
-		BotID:                 botID,
-		Messages:              ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
-		HasMoreBefore:         ui.NewSignal(false),
-		HasMoreAfter:          ui.NewSignal(false),
-		HighlightedSeq:        ui.NewSignal[int64](0),
-		HighlightedApprovalID: ui.NewSignal(""),
-		QuoteTarget:           ui.NewSignal[*protocol.MessageDTO](nil),
-		ComposerText:          ui.NewSignal(""),
-		DraftAttachments:      ui.NewSignalFunc([]DraftAttachment(nil), nil),
-		AttachmentNotice:      ui.NewSignal(""),
-		Connectors:            ui.NewSignalFunc([]protocol.BotConnectorItemDTO(nil), nil),
-		Memory:                newMemoryPanelState(),
+		BotID:                    botID,
+		Messages:                 ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
+		HasMoreBefore:            ui.NewSignal(false),
+		HasMoreAfter:             ui.NewSignal(false),
+		HighlightedSeq:           ui.NewSignal[int64](0),
+		HighlightedApprovalID:    ui.NewSignal(""),
+		QuoteTarget:              ui.NewSignal[*protocol.MessageDTO](nil),
+		ComposerText:             ui.NewSignal(""),
+		DraftAttachments:         ui.NewSignalFunc([]DraftAttachment(nil), nil),
+		AttachmentNotice:         ui.NewSignal(""),
+		Connectors:               ui.NewSignalFunc([]protocol.BotConnectorItemDTO(nil), nil),
+		BotMCPServers:            ui.NewSignalFunc([]protocol.MCPServerDTO(nil), nil),
+		BotMCPLoading:            ui.NewSignal(false),
+		BotMCPPolicy:             ui.NewSignalFunc[*protocol.PersonalMCPPolicyDTO](nil, nil),
+		BotMCPTotalPersonalCount: ui.NewSignal(0),
+		Memory:                   newMemoryPanelState(),
 	}
 }
 
@@ -603,6 +625,7 @@ type AppState struct {
 	draftGen                  map[string]uint64
 	cachedConnectionsOverview *protocol.ConnectionsOverviewResponse
 	cachedBotConnectors       map[string][]protocol.BotConnectorItemDTO
+	cachedBotMCPServers       map[string]protocol.BotMCPServersResponse
 	approvalInFlight          map[string]bool
 	approvalStopInFlight      map[string]bool
 	approvalTerminal          map[string]bool
@@ -787,6 +810,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		draftAttachments:          make(map[string][]DraftAttachment),
 		draftGen:                  make(map[string]uint64),
 		cachedBotConnectors:       make(map[string][]protocol.BotConnectorItemDTO),
+		cachedBotMCPServers:       make(map[string]protocol.BotMCPServersResponse),
 		approvalInFlight:          make(map[string]bool),
 		approvalStopInFlight:      make(map[string]bool),
 		approvalTerminal:          make(map[string]bool),
@@ -3147,7 +3171,7 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 	}
 
 	_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeBot, &botID)
-	_, _ = s.LoadBotConnectors(ctx, botID)
+	_, _ = s.LoadBotMCPServers(ctx, botID)
 	return nil
 }
 

@@ -307,12 +307,6 @@ func (c *ToolCatalog) RenderCapabilityOverview() string {
 			sb.WriteString(fmt.Sprintf("- %s（%d 项，如：%s）\n", b.name, len(b.tools), strings.Join(examples, "、")))
 		}
 	}
-	if !c.IsUnattended && !c.AllowClientTools {
-		if sb.Len() == 0 {
-			sb.WriteString("[可用能力概览]\n")
-		}
-		sb.WriteString("- 本机电脑：当前助手已关闭本机客户端工具权限（如需使用截屏、剪贴板或本地操作，请提醒用户在当前助手设置中开启「允许本机工具」）\n")
-	}
 	return strings.TrimSpace(sb.String())
 }
 
@@ -597,9 +591,9 @@ func (r *ToolRegistry) BuildCatalog(ctx context.Context, execCtx ExecutionContex
 			if d.Source == "" {
 				d.Source = inferToolSource(p.Name(), d.SourceKey)
 			}
-			// Defense-in-depth V2.7 gate: bind builtin_client schema visibility strictly to persisted
-			// bot configuration (!IsScheduled && !Unattended && AllowClientTools), NEVER transient ClientOnline.
-			if d.Source == ToolSourceBuiltinClient && (execCtx.IsScheduled || execCtx.Unattended || !execCtx.AllowClientTools) {
+			// Defense-in-depth V2.16 gate: builtin_client tools are always available in interactive turns
+			// (!IsScheduled && !Unattended) and strictly hidden in scheduled/unattended runs.
+			if d.Source == ToolSourceBuiltinClient && (execCtx.IsScheduled || execCtx.Unattended) {
 				continue
 			}
 			if d.RiskLevel == "" {
@@ -799,17 +793,17 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 			d.DisplayLabel = "创建定时提醒"
 			d.RunningLabel = "正在创建定时提醒…"
 			d.ActionLabel = "创建了定时提醒"
-			d.CapsuleMode = CapsuleModeReceipt
+			d.CapsuleMode = CapsuleModeHidden
 		case "schedule_update":
 			d.DisplayLabel = "更新定时提醒"
 			d.RunningLabel = "正在更新定时提醒…"
 			d.ActionLabel = "更新了定时提醒"
-			d.CapsuleMode = CapsuleModeReceipt
+			d.CapsuleMode = CapsuleModeHidden
 		case "schedule_delete":
 			d.DisplayLabel = "删除定时提醒"
 			d.RunningLabel = "正在删除定时提醒…"
 			d.ActionLabel = "删除了定时提醒"
-			d.CapsuleMode = CapsuleModeReceipt
+			d.CapsuleMode = CapsuleModeHidden
 		}
 	default:
 		d.AlwaysLoaded = false

@@ -352,7 +352,7 @@ func (s *AppState) applySyncEvent(ctx context.Context, evt protocol.SyncEventDTO
 		sessCtx := s.sessionContext()
 		go func() {
 			_, _ = s.LoadConnectionsOverview(sessCtx)
-			s.refreshOpenBotConnectorsAsync()
+			s.refreshOpenBotMCPServersAsync()
 		}()
 
 	case protocol.SyncEntityApproval:
@@ -585,7 +585,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 					s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{data.Message}))
 				}
 			})
-			if data.Message.Status != protocol.MessageStatusSuperseded && !IsEmptyLazyCarrier(data.Message) {
+			if data.Message.Role != protocol.MessageRoleSystemEvent && data.Message.Status != protocol.MessageStatusSuperseded && !IsEmptyLazyCarrier(data.Message) {
 				if b := s.findBot(data.BotID); b != nil {
 					if data.Message.Seq > b.LastMessageSeq {
 						b.LastMessageSeq = data.Message.Seq
@@ -673,9 +673,9 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		go func() {
 			_, _ = s.LoadConnectionsOverview(sessCtx)
 			if data.BotID != "" {
-				_, _ = s.LoadBotConnectors(sessCtx, data.BotID)
+				_, _ = s.LoadBotMCPServers(sessCtx, data.BotID)
 			} else {
-				s.refreshOpenBotConnectorsAsync()
+				s.refreshOpenBotMCPServersAsync()
 			}
 		}()
 

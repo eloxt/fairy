@@ -173,7 +173,9 @@ func TestHeadlessV45_PinnedGridSectionsCompactRailAndContextMenu(t *testing.T) {
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Frame()
 
-	// 1. Pinned grid: 3 pinned bots at 240px (>=224px) -> 3 columns on the same row, NO "置顶" title, NO preview text!
+	// 1. Pinned grid: 3 pinned bots at 260px (>=248px) -> 3 columns on the same row, NO "置顶" title, NO preview text!
+	app.SidebarWidth.Set(model.DefaultSidebarWidth)
+	tt.Frame()
 	for _, txt := range tt.Texts() {
 		if txt == "置顶" || txt == "未分组" {
 			t.Fatalf("V4.5 sidebar must NOT show redundant 置顶 or 未分组 section titles, texts=%v", tt.Texts())
@@ -189,18 +191,18 @@ func TestHeadlessV45_PinnedGridSectionsCompactRailAndContextMenu(t *testing.T) {
 		t.Fatalf("expected all 3 pinned bot cards visible")
 	}
 	if absF(r1.Y-r2.Y) > 2 || absF(r2.Y-r3.Y) > 2 {
-		t.Fatalf("expected 3 pinned bots on single 3-column row at 240px width, got Ys=%.1f, %.1f, %.1f", r1.Y, r2.Y, r3.Y)
+		t.Fatalf("expected 3 pinned bots on single 3-column row at 260px width, got Ys=%.1f, %.1f, %.1f", r1.Y, r2.Y, r3.Y)
 	}
 
-	// Narrowing sidebar to 200px (<224px) switches pinned grid to 2 columns (3rd card wraps to next row).
-	app.SidebarWidth.Set(200)
+	// Narrowing sidebar to 220px (<248px) switches pinned grid to 2 columns (3rd card wraps to next row).
+	app.SidebarWidth.Set(220)
 	tt.Frame()
 	r1n, _ := tt.Find("Fairy")
 	r3n, _ := tt.Find("写作助手")
 	if r3n.Y <= r1n.Y+20 {
-		t.Fatalf("expected 2-column wrap when sidebar width 200 < 224px, got r1.Y=%.1f r3.Y=%.1f", r1n.Y, r3n.Y)
+		t.Fatalf("expected 2-column wrap when sidebar width 220 < 248px, got r1.Y=%.1f r3.Y=%.1f", r1n.Y, r3n.Y)
 	}
-	app.SidebarWidth.Set(240)
+	app.SidebarWidth.Set(model.DefaultSidebarWidth)
 	tt.Frame()
 
 	// 2. Section collapse/expand & flattened search through collapsed section!
@@ -645,18 +647,24 @@ func TestHeadlessV45_InspectorDragResizeCenterClampAndAdaptiveSwatches(t *testin
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Frame()
 
-	// 1. Default Inspector width is 282px; 11-color swatches are 2 rows (6 + 5) at 282px (<320px).
+	// 1. Default Inspector width is 282px; V5.9 moved color/avatar picker into the 268px Hero Popover (6 + 5 rows).
 	inspRect, ok := tt.Find("右侧详情栏")
 	if !ok || absF(inspRect.W-282) > 2 {
 		t.Fatalf("expected default Inspector width 282px, got ok=%v rect=%+v", ok, inspRect)
 	}
+	if err := tt.Click("更换头像与颜色"); err != nil {
+		t.Fatalf("open Hero avatar popover: %v", err)
+	}
+	tt.Frame()
 	c1, ok1 := tt.Find("颜色 石墨黑")
 	c7, ok7 := tt.Find("颜色 青碧")
 	if !ok1 || !ok7 || c7.Y <= c1.Y+10 {
-		t.Fatalf("expected 6+5 two-row swatches at 282px width, got c1=%+v c7=%+v", c1, c7)
+		t.Fatalf("expected 6+5 two-row swatches in 268px Hero Popover, got c1=%+v c7=%+v", c1, c7)
 	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 
-	// 2. Drag right Inspector resizer left by 100px -> widens to ~382px (>=320px) -> 11 swatches flow onto SINGLE row!
+	// 2. Drag right Inspector resizer left by 100px -> widens to ~382px!
 	resizer, ok := tt.Find("调整右侧栏宽度")
 	if !ok {
 		t.Fatalf("expected Inspector resizer handle")
@@ -684,12 +692,6 @@ func TestHeadlessV45_InspectorDragResizeCenterClampAndAdaptiveSwatches(t *testin
 	prefs, err := sh.App.Store.LoadPrefs()
 	if err != nil || absF(prefs.InspectorWidth-382) > 4 {
 		t.Fatalf("expected InspectorWidth persisted to LocalPrefs (~382), got %+v err=%v", prefs, err)
-	}
-	// Verify all 11 swatches now lie on a single horizontal row!
-	c1w, _ := tt.Find("颜色 石墨黑")
-	c11w, ok11 := tt.Find("颜色 中性灰")
-	if !ok11 || absF(c11w.Y-c1w.Y) > 2 {
-		t.Fatalf("expected single-row 11-color swatches at width >= 320px, got c1=%+v c11=%+v", c1w, c11w)
 	}
 
 	// 3. Dynamic center canvas protection (>= 420px):

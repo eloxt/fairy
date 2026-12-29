@@ -70,12 +70,12 @@ type LocalDraft struct {
 }
 
 const (
-	DefaultSidebarWidth             float32 = 240
-	MinSidebarWidth                 float32 = 180
-	MaxSidebarWidth                 float32 = 340
-	CompactSidebarWidth             float32 = 88
-	SidebarCompactCollapseThreshold float32 = 148
-	SidebarCompactExpandThreshold   float32 = 132
+	DefaultSidebarWidth             float32 = 260
+	MinSidebarWidth                 float32 = 200
+	MaxSidebarWidth                 float32 = 360
+	CompactSidebarWidth             float32 = 92
+	SidebarCompactCollapseThreshold float32 = 156
+	SidebarCompactExpandThreshold   float32 = 138
 
 	DefaultInspectorWidth float32 = 282
 	MinInspectorWidth     float32 = 248
@@ -83,8 +83,8 @@ const (
 	MinChatCanvasWidth    float32 = 420
 )
 
-// ClampSidebarWidth normalizes a persisted or dragged expanded sidebar width into [180, 340].
-// Non-positive or NaN values fall back to DefaultSidebarWidth (240).
+// ClampSidebarWidth normalizes a persisted or dragged expanded sidebar width into [200, 360].
+// Non-positive or NaN values fall back to DefaultSidebarWidth (260).
 func ClampSidebarWidth(w float32) float32 {
 	if math.IsNaN(float64(w)) || math.IsInf(float64(w), 0) || w <= 0 {
 		return DefaultSidebarWidth

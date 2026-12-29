@@ -154,8 +154,8 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 						Arguments: json.RawMessage(`{
 							"title":"每天提醒看天气",
 							"instruction":"查上海天气",
-							"schedule_type":"recurring",
-							"cron_expr":"0 8 * * *",
+							"kind":"daily",
+							"time_of_day":"08:00",
 							"timezone":"Asia/Shanghai"
 						}`),
 					},
@@ -372,8 +372,18 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 	if msg2 == nil {
 		t.Fatal("turn 2 assistant message not found")
 	}
-	if len(msg2.ToolTraces) != 1 || msg2.ToolTraces[0].ToolName != "schedule_create" || msg2.ToolTraces[0].CapsuleMode != "receipt" {
-		t.Fatalf("expected ONLY receipt trace for schedule_create in messages.tool_traces, got %+v", msg2.ToolTraces)
+	// V2.16: schedule_create is CapsuleModeHidden (0 receipt traces); instead a centered system_event row is persisted.
+	if len(msg2.ToolTraces) != 0 {
+		t.Fatalf("V2.16: expected 0 receipt traces for schedule_create in messages.tool_traces, got %+v", msg2.ToolTraces)
+	}
+	var sawScheduleCreatedEvent bool
+	for _, m := range msgs {
+		if m.Role == protocol.MessageRoleSystemEvent && m.SystemEvent != nil && m.SystemEvent.Type == protocol.SystemEventScheduleChanged && m.SystemEvent.Action == protocol.ScheduleEventCreated {
+			sawScheduleCreatedEvent = true
+		}
+	}
+	if !sawScheduleCreatedEvent {
+		t.Fatalf("V2.16: expected persisted schedule_changed created system_event message, got %+v", msgs)
 	}
 	if len(msg2.Citations) != 1 {
 		t.Fatalf("expected web_search citation preserved in turn 2, got %+v", msg2.Citations)

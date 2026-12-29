@@ -58,6 +58,11 @@ func (r *stubSilentTurnRunner) PostSystemAssistantMessage(_ context.Context, _, 
 	return protocol.MessageDTO{ID: uuid.NewString(), Content: content}, nil
 }
 
+func (r *stubSilentTurnRunner) PostScheduleSystemEvent(_ context.Context, _, botID string, evt protocol.SystemEventDTO) (protocol.MessageDTO, error) {
+	cp := evt
+	return protocol.MessageDTO{ID: uuid.NewString(), BotID: botID, Role: protocol.MessageRoleSystemEvent, SystemEvent: &cp}, nil
+}
+
 func TestScheduledSend_UpsertReplaceValidationAndCancel(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewMemoryStore()

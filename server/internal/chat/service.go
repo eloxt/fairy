@@ -293,7 +293,7 @@ func (s *Service) SetClientApprovedToolExecutor(exec ClientApprovedToolExecutor)
 
 func (s *Service) resolveClientPresence(ctx context.Context, bot store.Bot, clientInstanceID string) (string, bool, string, *protocol.ClientCapabilitiesDTO) {
 	instID := strings.TrimSpace(clientInstanceID)
-	if !bot.AllowClientTools || instID == "" || s.clientToolsHub == nil {
+	if instID == "" || s.clientToolsHub == nil {
 		return instID, false, "", nil
 	}
 	rec, err := s.clientToolsHub.GetPresence(ctx, bot.UserID, instID)
@@ -1401,7 +1401,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			BotID:              bot.ID,
 			Model:              model,
 			Unattended:         unattended,
-			AllowClientTools:   bot.AllowClientTools && !unattended,
+			AllowClientTools:   !unattended,
 			ClientInstanceID:   resolvedInstanceID,
 			ClientOnline:       clientOnline,
 			ClientPlatform:     clientPlatform,
@@ -1530,7 +1530,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		Model:              model,
 		Unattended:         unattended,
 		ApprovalTTL:        approvalTTL,
-		AllowClientTools:   bot.AllowClientTools && !unattended,
+		AllowClientTools:   !unattended,
 		ClientInstanceID:   resolvedInstanceID,
 		ClientOnline:       clientOnline,
 		ClientPlatform:     clientPlatform,

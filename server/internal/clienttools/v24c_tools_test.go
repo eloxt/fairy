@@ -125,10 +125,17 @@ func TestV24C_CapabilityGatingAndCompanions(t *testing.T) {
 	if len(prov.Descriptors(context.Background(), schedCtx)) != 0 {
 		t.Fatal("expected 0 descriptors when IsScheduled=true")
 	}
-	botOffCtx := baseExec(&protocol.ClientCapabilitiesDTO{FileRead: true, FileWrite: true, ShellExec: true, AuthorizedDirCount: 1})
-	botOffCtx.AllowClientTools = false
-	if len(prov.Descriptors(context.Background(), botOffCtx)) != 0 {
-		t.Fatal("expected 0 descriptors when AllowClientTools=false")
+	// V2.16: Local client tools are always enabled in interactive turns (legacy AllowClientTools=false is ignored),
+	// and strictly hidden when IsScheduled=true or Unattended=true.
+	botLegacyOffCtx := baseExec(&protocol.ClientCapabilitiesDTO{FileRead: true, FileWrite: true, ShellExec: true, AuthorizedDirCount: 1})
+	botLegacyOffCtx.AllowClientTools = false
+	if len(prov.Descriptors(context.Background(), botLegacyOffCtx)) == 0 {
+		t.Fatal("V2.16: expected local client descriptors always available in interactive turns even if legacy AllowClientTools=false")
+	}
+	unattendedCtx := baseExec(&protocol.ClientCapabilitiesDTO{FileRead: true, FileWrite: true, ShellExec: true, AuthorizedDirCount: 1})
+	unattendedCtx.Unattended = true
+	if len(prov.Descriptors(context.Background(), unattendedCtx)) != 0 {
+		t.Fatal("expected 0 descriptors when Unattended=true")
 	}
 }
 
