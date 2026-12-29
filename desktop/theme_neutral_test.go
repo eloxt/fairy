@@ -22,19 +22,35 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-func assertZeroChromaColor(t *testing.T, name string, c s.Color) {
+func assertAppleNeutralColor(t *testing.T, name string, c s.Color) {
 	t.Helper()
 	if !c.IsSet() {
 		t.Fatalf("neutral color %s is unset", name)
 	}
 	if light, dark, ok := c.Pair(); ok {
-		assertZeroChromaColor(t, name+".Light", light)
-		assertZeroChromaColor(t, name+".Dark", dark)
+		assertAppleNeutralColor(t, name+".Light", light)
+		assertAppleNeutralColor(t, name+".Dark", dark)
 		return
 	}
-	if c.R != c.G || c.G != c.B {
-		t.Errorf("neutral color %s has non-zero chroma: RGBA(%d,%d,%d,%d) (#%02X%02X%02X)", name, c.R, c.G, c.B, c.A, c.R, c.G, c.B)
+	diffGR := int(c.G) - int(c.R)
+	if diffGR < 0 {
+		diffGR = -diffGR
 	}
+	diffBR := int(c.B) - int(c.R)
+	if diffGR > 1 || diffBR < 0 || diffBR > 3 {
+		t.Errorf("neutral color %s exceeds Apple cool-neutral budget (|G-R|<=1, 0<=B-R<=3): RGBA(%d,%d,%d,%d) (#%02X%02X%02X)",
+			name, c.R, c.G, c.B, c.A, c.R, c.G, c.B)
+	}
+}
+
+func assertLightDarkRGBA(t *testing.T, name string, c s.Color, wantLight, wantDark s.Color) {
+	t.Helper()
+	l, d, ok := c.Pair()
+	if !ok {
+		t.Fatalf("color %s is not a LightDark pair", name)
+	}
+	assertExactRGBA(t, name+".Light", l, wantLight)
+	assertExactRGBA(t, name+".Dark", d, wantDark)
 }
 
 func assertExactHex(t *testing.T, name string, c s.Color, wantHex string) {
@@ -72,7 +88,7 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			l, d := tc.light, tc.dark
 
-			// All neutral slots must satisfy R == G == B (zero chroma)
+			// All neutral slots must satisfy calibrated Apple cool-neutral budget (|G-R| <= 1, 0 <= B-R <= 3)
 			neutralSlots := map[string]s.Color{
 				"Light.Background":     l.Background,
 				"Light.Surface":        l.Surface,
@@ -98,26 +114,26 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 				"Dark.Focus":           d.Focus,
 			}
 			for name, col := range neutralSlots {
-				assertZeroChromaColor(t, name, col)
+				assertAppleNeutralColor(t, name, col)
 			}
 
-			// Exact locked values
+			// Exact V6.0 locked values
 			assertExactHex(t, "Light.Background", l.Background, "#FFFFFF")
-			assertExactHex(t, "Light.Surface", l.Surface, "#F4F4F4")
-			assertExactHex(t, "Light.SurfaceHover", l.SurfaceHover, "#EBEBEB")
-			assertExactHex(t, "Light.SurfacePressed", l.SurfacePressed, "#E5E5E5")
-			assertExactHex(t, "Light.Border", l.Border, "#E5E5E5")
-			assertExactHex(t, "Light.BorderStrong", l.BorderStrong, "#DCDCDC")
+			assertExactHex(t, "Light.Surface", l.Surface, "#F3F3F5")
+			assertExactRGBA(t, "Light.SurfaceHover", l.SurfaceHover, s.RGBA(0, 0, 0, 0.055))
+			assertExactRGBA(t, "Light.SurfacePressed", l.SurfacePressed, s.RGBA(0, 0, 0, 0.14))
+			assertExactRGBA(t, "Light.Border", l.Border, s.RGBA(0, 0, 0, 0.07))
+			assertExactRGBA(t, "Light.BorderStrong", l.BorderStrong, s.RGBA(0, 0, 0, 0.11))
 			assertExactHex(t, "Light.Text", l.Text, "#171717")
 			assertExactHex(t, "Light.TextMuted", l.TextMuted, "#6B6B6B")
 			assertExactHex(t, "Light.InactiveAccent", l.InactiveAccent, "#8E8E8E")
 
 			assertExactHex(t, "Dark.Background", d.Background, "#141414")
-			assertExactHex(t, "Dark.Surface", d.Surface, "#1C1C1C")
-			assertExactHex(t, "Dark.SurfaceHover", d.SurfaceHover, "#242424")
-			assertExactHex(t, "Dark.SurfacePressed", d.SurfacePressed, "#2C2C2C")
-			assertExactHex(t, "Dark.Border", d.Border, "#2B2B2B")
-			assertExactHex(t, "Dark.BorderStrong", d.BorderStrong, "#363636")
+			assertExactHex(t, "Dark.Surface", d.Surface, "#0F0F10")
+			assertExactRGBA(t, "Dark.SurfaceHover", d.SurfaceHover, s.RGBA(255, 255, 255, 0.065))
+			assertExactRGBA(t, "Dark.SurfacePressed", d.SurfacePressed, s.RGBA(255, 255, 255, 0.16))
+			assertExactRGBA(t, "Dark.Border", d.Border, s.RGBA(255, 255, 255, 0.07))
+			assertExactRGBA(t, "Dark.BorderStrong", d.BorderStrong, s.RGBA(255, 255, 255, 0.11))
 			assertExactHex(t, "Dark.Text", d.Text, "#F2F2F2")
 			assertExactHex(t, "Dark.TextMuted", d.TextMuted, "#9E9E9E")
 			assertExactHex(t, "Dark.InactiveAccent", d.InactiveAccent, "#737373")
@@ -149,7 +165,7 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 				"Dark.AccentPressed":  d.AccentPressed,
 				"Dark.AccentText":     d.AccentText,
 			} {
-				assertZeroChromaColor(t, aname, acol)
+				assertAppleNeutralColor(t, aname, acol)
 			}
 		})
 	}
@@ -224,11 +240,17 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 		"promptChipBg":              promptChipBgColor(),
 		"promptChipBorder":          promptChipBorderColor(),
 		"promptChipHoverBg":         promptChipHoverBgColor(),
-		"promptRangeValidBg":        promptRangeValidBgColor(),
-		"promptRangeValidText":      promptRangeValidTextColor(),
+		"promptRangeValidBg":            promptRangeValidBgColor(),
+		"promptRangeValidText":          promptRangeValidTextColor(),
+		"hairlineSubtleColor":           hairlineSubtleColor(),
+		"hairlineDefaultColor":          hairlineDefaultColor(),
+		"hairlineStrongColor":           hairlineStrongColor(),
+		"pressedSurfaceColor":           pressedSurfaceColor(),
+		"inspectorSegmentedTrackBg":     inspectorSegmentedTrackBgColor(),
+		"inspectorSegmentedThumbBg":     inspectorSegmentedThumbBgColor(),
 	}
 	for name, col := range allNeutralPairs {
-		assertZeroChromaColor(t, name, col)
+		assertAppleNeutralColor(t, name, col)
 	}
 	assertLightDarkHex(t, "promptEditorBg", promptEditorBgColor(), "#FFFFFF", "#1B1B1B")
 	assertLightDarkHex(t, "promptEditorBorder", promptEditorBorderColor(), "#E5E5E5", "#2E2E2E")
@@ -241,36 +263,39 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 	// Shimmer palette
 	lBase, lShine := shimmerPaletteColors(false)
 	dBase, dShine := shimmerPaletteColors(true)
-	assertZeroChromaColor(t, "shimmer.LightBase", lBase)
-	assertZeroChromaColor(t, "shimmer.LightShine", lShine)
-	assertZeroChromaColor(t, "shimmer.DarkBase", dBase)
-	assertZeroChromaColor(t, "shimmer.DarkShine", dShine)
+	assertAppleNeutralColor(t, "shimmer.LightBase", lBase)
+	assertAppleNeutralColor(t, "shimmer.LightShine", lShine)
+	assertAppleNeutralColor(t, "shimmer.DarkBase", dBase)
+	assertAppleNeutralColor(t, "shimmer.DarkShine", dShine)
 	assertExactHex(t, "shimmer.LightBase", lBase, "#999999")
 	assertExactHex(t, "shimmer.LightShine", lShine, "#404040")
 	assertExactHex(t, "shimmer.DarkBase", dBase, "#737373")
 	assertExactHex(t, "shimmer.DarkShine", dShine, "#E5E5E5")
 
-	// 3. Exact hex pair locks (especially exact #F4F4F4 for Light sidebar & assistant bubble)
-	assertLightDarkHex(t, "sidebarSurfaceColor", sidebarSurfaceColor(), "#F4F4F4", "#1C1C1C")
-	assertLightDarkHex(t, "assistantBubbleColor", assistantBubbleColor(), "#F4F4F4", "#222222")
+	// 3. Exact V6.0 Apple cool-neutral surface & translucent ink locks
+	assertLightDarkHex(t, "sidebarSurfaceColor", sidebarSurfaceColor(), "#F3F3F5", "#0F0F10")
+	assertLightDarkHex(t, "assistantBubbleColor", assistantBubbleColor(), "#F3F3F5", "#202023")
 	assertLightDarkHex(t, "userBubbleBgColor", userBubbleBgColor(), "#171717", "#303030")
 	assertLightDarkHex(t, "userBubbleTextColor", userBubbleTextColor(), "#FFFFFF", "#F2F2F2")
 	assertLightDarkHex(t, "idleSendIconColor", idleSendIconColor(), "#8E8E8E", "#666666")
 	assertLightDarkHex(t, "activeNeutralBadgeText", activeNeutralBadgeTextColor(), "#171717", "#F2F2F2")
 	assertLightDarkHex(t, "dragAccentBlueColor", dragAccentBlueColor(), "#171717", "#F2F2F2")
-	assertLightDarkHex(t, "resizerDragBlueColor", resizerDragBlueColor(), "#171717", "#F2F2F2")
+	assertLightDarkRGBA(t, "resizerDragBlueColor", resizerDragBlueColor(), s.RGBA(0, 0, 0, 0.34), s.RGBA(255, 255, 255, 0.38))
 	assertLightDarkHex(t, "md.Link", assistantMarkdownTheme.Link, "#171717", "#F2F2F2")
 	assertLightDarkHex(t, "md.Checkbox", assistantMarkdownTheme.Checkbox, "#171717", "#525252")
 	if !assistantMarkdownTheme.LinkUnderline {
 		t.Errorf("assistantMarkdownTheme.LinkUnderline must be true so monochrome links stand out from body text")
 	}
-	assertLightDarkHex(t, "inspectorSurfaceColor", inspectorSurfaceColor(), "#F7F7F7", "#1A1A1A")
+	assertLightDarkHex(t, "inspectorSurfaceColor", inspectorSurfaceColor(), "#F5F5F7", "#161617")
 	assertLightDarkHex(t, "canvasSurfaceColor", canvasSurfaceColor(), "#FFFFFF", "#141414")
-	assertLightDarkHex(t, "elevatedSurfaceColor", elevatedSurfaceColor(), "#FFFFFF", "#1F1F1F")
-	assertLightDarkHex(t, "elevatedBorderColor", elevatedBorderColor(), "#E5E5E5", "#303030")
-	assertLightDarkHex(t, "btnBorderColor", btnBorderColor(), "#DCDCDC", "#363636")
-	assertLightDarkHex(t, "hoverSurfaceColor", hoverSurfaceColor(), "#EBEBEB", "#262626")
-	assertLightDarkHex(t, "sidebarSelectedBg", sidebarSelectedBg(), "#FFFFFF", "#2B2B2B")
+	assertLightDarkHex(t, "elevatedSurfaceColor", elevatedSurfaceColor(), "#FFFFFF", "#1F1F21")
+	assertLightDarkHex(t, "inspectorSegmentedThumbBgColor", inspectorSegmentedThumbBgColor(), "#FFFFFF", "#2C2C2F")
+	assertLightDarkRGBA(t, "inspectorSegmentedTrackBgColor", inspectorSegmentedTrackBgColor(), s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.07))
+	assertLightDarkRGBA(t, "hairlineSubtleColor", hairlineSubtleColor(), s.RGBA(0, 0, 0, 0.07), s.RGBA(255, 255, 255, 0.07))
+	assertLightDarkRGBA(t, "elevatedBorderColor", elevatedBorderColor(), s.RGBA(0, 0, 0, 0.11), s.RGBA(255, 255, 255, 0.11))
+	assertLightDarkRGBA(t, "btnBorderColor", btnBorderColor(), s.RGBA(0, 0, 0, 0.11), s.RGBA(255, 255, 255, 0.11))
+	assertLightDarkRGBA(t, "hoverSurfaceColor", hoverSurfaceColor(), s.RGBA(0, 0, 0, 0.055), s.RGBA(255, 255, 255, 0.065))
+	assertLightDarkRGBA(t, "sidebarSelectedBg", sidebarSelectedBg(), s.RGBA(0, 0, 0, 0.075), s.RGBA(255, 255, 255, 0.095))
 	assertLightDarkHex(t, "inlineCodeBgColor", inlineCodeBgColor(), "#E6E6E6", "#2E2E2E")
 	assertLightDarkHex(t, "codeBlockBgColor", codeBlockBgColor(), "#FAFAFA", "#1B1B1B")
 	assertLightDarkHex(t, "codeBlockBorderColor", codeBlockBorderColor(), "#E5E5E5", "#2E2E2E")
@@ -282,13 +307,13 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 	assertLightDarkHex(t, "sectionHeaderTextColor", sectionHeaderTextColor(), "#666666", "#8F8F8F")
 	assertLightDarkHex(t, "sectionHeaderHoverColor", sectionHeaderHoverColor(), "#333333", "#D4D4D4")
 	assertLightDarkHex(t, "dragDashedBorderColor", dragDashedBorderColor(), "#C8C8C8", "#424242")
-	assertLightDarkHex(t, "resizerHoverColor", resizerHoverColor(), "#C8C8C8", "#4A4A4A")
+	assertLightDarkRGBA(t, "resizerHoverColor", resizerHoverColor(), s.RGBA(0, 0, 0, 0.20), s.RGBA(255, 255, 255, 0.22))
 	assertLightDarkHex(t, "messageSideIconColor", messageSideIconColor(), "#8E8E8E", "#808080")
 	assertLightDarkHex(t, "diffCommentColor", syntaxTokenColor(syntax.TokenComment, s.Color{}), "#737373", "#9E9E9E")
-	assertLightDarkHex(t, "insetGroupBgColor", insetGroupBgColor(), "#F6F6F6", "#242424")
-	assertLightDarkHex(t, "insetSelectedBgColor", insetSelectedBgColor(), "#FFFFFF", "#323232")
+	assertLightDarkHex(t, "insetGroupBgColor", insetGroupBgColor(), "#FFFFFF", "#1F1F21")
+	assertLightDarkRGBA(t, "insetSelectedBgColor", insetSelectedBgColor(), s.RGBA(0, 0, 0, 0.075), s.RGBA(255, 255, 255, 0.095))
 	assertLightDarkHex(t, "mutedBadgeTextColor", mutedBadgeTextColor(), "#555555", "#A8A8A8")
-	assertLightDarkHex(t, "quickChatCardBg", quickChatCardBg(), "#FFFFFF", "#1F1F1F")
+	assertLightDarkHex(t, "quickChatCardBg", quickChatCardBg(), "#FFFFFF", "#1F1F21")
 	assertLightDarkHex(t, "quickChatChipBg", quickChatChipBg(), "#F4F4F4", "#282828")
 	assertLightDarkHex(t, "quickChatChipHoverBg", quickChatChipHoverBg(), "#E8E8E8", "#323232")
 	assertLightDarkHex(t, "quickChatPreviewBg", quickChatPreviewBg(), "#FAFAFA", "#242424")
@@ -333,8 +358,8 @@ func TestDesktopNeutralTheme_IgnoresSystemAccentPreservesAccessibilityPrefs(t *t
 			assertExactHex(t, "Light.AccentHover", l.AccentHover, "#2E2E2E")
 			assertExactHex(t, "Light.AccentPressed", l.AccentPressed, "#0A0A0A")
 			assertExactHex(t, "Light.AccentText", l.AccentText, "#FFFFFF")
-			assertZeroChromaColor(t, "Light.Selection", l.Selection)
-			assertZeroChromaColor(t, "Light.Focus", l.Focus)
+			assertAppleNeutralColor(t, "Light.Selection", l.Selection)
+			assertAppleNeutralColor(t, "Light.Focus", l.Focus)
 
 			assertExactRGBA(t, "Dark.Selection", d.Selection, s.RGBA(255, 255, 255, 0.18))
 			assertExactRGBA(t, "Dark.Focus", d.Focus, s.RGBA(255, 255, 255, 0.28))
@@ -342,8 +367,8 @@ func TestDesktopNeutralTheme_IgnoresSystemAccentPreservesAccessibilityPrefs(t *t
 			assertExactHex(t, "Dark.AccentHover", d.AccentHover, "#FFFFFF")
 			assertExactHex(t, "Dark.AccentPressed", d.AccentPressed, "#D9D9D9")
 			assertExactHex(t, "Dark.AccentText", d.AccentText, "#141414")
-			assertZeroChromaColor(t, "Dark.Selection", d.Selection)
-			assertZeroChromaColor(t, "Dark.Focus", d.Focus)
+			assertAppleNeutralColor(t, "Dark.Selection", d.Selection)
+			assertAppleNeutralColor(t, "Dark.Focus", d.Focus)
 
 			// TextScale accessibility preference MUST still apply cleanly.
 			wantFont := tc.baseFontSize * 1.1
@@ -366,8 +391,8 @@ func TestDesktopNeutralTheme_IgnoresSystemAccentPreservesAccessibilityPrefs(t *t
 			assertExactHex(t, "LightHC.AccentText", lHC.AccentText, "#FFFFFF")
 			assertExactHex(t, "DarkHC.Accent", dHC.Accent, "#F2F2F2")
 			assertExactHex(t, "DarkHC.AccentText", dHC.AccentText, "#141414")
-			assertZeroChromaColor(t, "LightHC.Selection", lHC.Selection)
-			assertZeroChromaColor(t, "DarkHC.Selection", dHC.Selection)
+			assertAppleNeutralColor(t, "LightHC.Selection", lHC.Selection)
+			assertAppleNeutralColor(t, "DarkHC.Selection", dHC.Selection)
 		})
 	}
 }
@@ -413,12 +438,12 @@ func TestHeadlessQuickChatPanel_MountsV54NeutralTheme(t *testing.T) {
 	}
 	assertExactHex(t, "QuickChat.Light.Accent", lt.Accent, "#171717")
 	assertExactHex(t, "QuickChat.Light.AccentText", lt.AccentText, "#FFFFFF")
-	assertExactHex(t, "QuickChat.Light.Surface", lt.Surface, "#F4F4F4")
+	assertExactHex(t, "QuickChat.Light.Surface", lt.Surface, "#F3F3F5")
 	assertExactHex(t, "QuickChat.Light.Background", lt.Background, "#FFFFFF")
 	assertExactRGBA(t, "QuickChat.Light.Selection", lt.Selection, s.RGBA(0, 0, 0, 0.12))
 	assertExactRGBA(t, "QuickChat.Light.Focus", lt.Focus, s.RGBA(0, 0, 0, 0.22))
-	assertZeroChromaColor(t, "QuickChat.Light.Selection", lt.Selection)
-	assertZeroChromaColor(t, "QuickChat.Light.Focus", lt.Focus)
+	assertAppleNeutralColor(t, "QuickChat.Light.Selection", lt.Selection)
+	assertAppleNeutralColor(t, "QuickChat.Light.Focus", lt.Focus)
 
 	// 2. Dark mode via sh.App.Appearance signal
 	_ = sh.App.SetAppearance("dark")
@@ -431,12 +456,12 @@ func TestHeadlessQuickChatPanel_MountsV54NeutralTheme(t *testing.T) {
 	}
 	assertExactHex(t, "QuickChat.Dark.Accent", dt.Accent, "#F2F2F2")
 	assertExactHex(t, "QuickChat.Dark.AccentText", dt.AccentText, "#141414")
-	assertExactHex(t, "QuickChat.Dark.Surface", dt.Surface, "#1C1C1C")
+	assertExactHex(t, "QuickChat.Dark.Surface", dt.Surface, "#0F0F10")
 	assertExactHex(t, "QuickChat.Dark.Background", dt.Background, "#141414")
 	assertExactRGBA(t, "QuickChat.Dark.Selection", dt.Selection, s.RGBA(255, 255, 255, 0.18))
 	assertExactRGBA(t, "QuickChat.Dark.Focus", dt.Focus, s.RGBA(255, 255, 255, 0.28))
-	assertZeroChromaColor(t, "QuickChat.Dark.Selection", dt.Selection)
-	assertZeroChromaColor(t, "QuickChat.Dark.Focus", dt.Focus)
+	assertAppleNeutralColor(t, "QuickChat.Dark.Selection", dt.Selection)
+	assertAppleNeutralColor(t, "QuickChat.Dark.Focus", dt.Focus)
 
 	// 3. Auto mode follows system dark/light toggle
 	_ = sh.App.SetAppearance("auto")
@@ -445,14 +470,14 @@ func TestHeadlessQuickChatPanel_MountsV54NeutralTheme(t *testing.T) {
 	if uiCtx.Theme().Dark {
 		t.Fatalf("expected Auto+Light to resolve Light theme")
 	}
-	assertExactHex(t, "QuickChat.AutoLight.Surface", uiCtx.Theme().Surface, "#F4F4F4")
+	assertExactHex(t, "QuickChat.AutoLight.Surface", uiCtx.Theme().Surface, "#F3F3F5")
 
 	tt.SetDark(true)
 	tt.Frame()
 	if !uiCtx.Theme().Dark {
 		t.Fatalf("expected Auto+Dark to resolve Dark theme")
 	}
-	assertExactHex(t, "QuickChat.AutoDark.Surface", uiCtx.Theme().Surface, "#1C1C1C")
+	assertExactHex(t, "QuickChat.AutoDark.Surface", uiCtx.Theme().Surface, "#0F0F10")
 
 	// 4. Reactive hygiene: zero OwnedWrites / Untracked / StaticEffects
 	if ow := tt.OwnedWrites(); len(ow) > 0 {
@@ -660,11 +685,11 @@ func TestHeadlessDesktopNeutralPalette_LightAndDarkPixelVerification(t *testing.
 	chatLightImg := tt.Image()
 	saveVisualShotIfRequested(t, shotsDir, "chat-light.png", chatLightImg)
 
-	lightSidebarCol := color.RGBA{0xF4, 0xF4, 0xF4, 0xFF}
+	lightSidebarCol := color.RGBA{0xF3, 0xF3, 0xF5, 0xFF}
 	lightCanvasCol := color.RGBA{0xFF, 0xFF, 0xFF, 0xFF}
-	lightBubbleCol := color.RGBA{0xF4, 0xF4, 0xF4, 0xFF}
+	lightBubbleCol := color.RGBA{0xF3, 0xF3, 0xF5, 0xFF}
 	lightCodeBlockCol := color.RGBA{0xFA, 0xFA, 0xFA, 0xFF}
-	lightInspectorCol := color.RGBA{0xF7, 0xF7, 0xF7, 0xFF}
+	lightInspectorCol := color.RGBA{0xF5, 0xF5, 0xF7, 0xFF}
 
 	assertPixelRGBA(t, "Light chat left sidebar", chatLightImg, 20, 420, lightSidebarCol)
 	assertPixelRGBA(t, "Light chat center canvas", chatLightImg, 275, 420, lightCanvasCol)
@@ -672,14 +697,14 @@ func TestHeadlessDesktopNeutralPalette_LightAndDarkPixelVerification(t *testing.
 
 	bubblePxCount, bx0, by0, bx1, by1 := countExactColorInRect(chatLightImg, 270, 70, 960, 730, lightBubbleCol)
 	if bubblePxCount < 2000 {
-		t.Fatalf("Light chat assistant bubble (#F4F4F4) pixel count too low: got %d (want >=2000)", bubblePxCount)
+		t.Fatalf("Light chat assistant bubble (#F3F3F5) pixel count too low: got %d (want >=2000)", bubblePxCount)
 	}
 	codePxCount, _, _, _, _ := countExactColorInRect(chatLightImg, bx0, by0, bx1+1, by1+1, lightCodeBlockCol)
 	if codePxCount < 1000 {
 		t.Fatalf("Light chat fenced code block (#FAFAFA) inside assistant bubble [%d,%d..%d,%d] pixel count too low: got %d (want >=1000)",
 			bx0, by0, bx1, by1, codePxCount)
 	}
-	t.Logf("Light chat verified: bubble(#F4F4F4)=%dpx in [%d,%d..%d,%d], codeBlock(#FAFAFA)=%dpx",
+	t.Logf("Light chat verified: bubble(#F3F3F5)=%dpx in [%d,%d..%d,%d], codeBlock(#FAFAFA)=%dpx",
 		bubblePxCount, bx0, by0, bx1, by1, codePxCount)
 
 	// --- 2. Dark Chat ---
@@ -690,11 +715,11 @@ func TestHeadlessDesktopNeutralPalette_LightAndDarkPixelVerification(t *testing.
 	chatDarkImg := tt.Image()
 	saveVisualShotIfRequested(t, shotsDir, "chat-dark.png", chatDarkImg)
 
-	darkSidebarCol := color.RGBA{0x1C, 0x1C, 0x1C, 0xFF}
+	darkSidebarCol := color.RGBA{0x0F, 0x0F, 0x10, 0xFF}
 	darkCanvasCol := color.RGBA{0x14, 0x14, 0x14, 0xFF}
-	darkBubbleCol := color.RGBA{0x22, 0x22, 0x22, 0xFF}
+	darkBubbleCol := color.RGBA{0x20, 0x20, 0x23, 0xFF}
 	darkCodeBlockCol := color.RGBA{0x1B, 0x1B, 0x1B, 0xFF}
-	darkInspectorCol := color.RGBA{0x1A, 0x1A, 0x1A, 0xFF}
+	darkInspectorCol := color.RGBA{0x16, 0x16, 0x17, 0xFF}
 
 	assertPixelRGBA(t, "Dark chat left sidebar", chatDarkImg, 20, 420, darkSidebarCol)
 	assertPixelRGBA(t, "Dark chat center canvas", chatDarkImg, 275, 420, darkCanvasCol)
@@ -702,14 +727,14 @@ func TestHeadlessDesktopNeutralPalette_LightAndDarkPixelVerification(t *testing.
 
 	darkBubbleCount, dbx0, dby0, dbx1, dby1 := countExactColorInRect(chatDarkImg, 270, 70, 960, 730, darkBubbleCol)
 	if darkBubbleCount < 2000 {
-		t.Fatalf("Dark chat assistant bubble (#222222) pixel count too low: got %d (want >=2000)", darkBubbleCount)
+		t.Fatalf("Dark chat assistant bubble (#202023) pixel count too low: got %d (want >=2000)", darkBubbleCount)
 	}
 	darkCodeCount, _, _, _, _ := countExactColorInRect(chatDarkImg, dbx0, dby0, dbx1+1, dby1+1, darkCodeBlockCol)
 	if darkCodeCount < 1000 {
 		t.Fatalf("Dark chat fenced code block (#1B1B1B) inside assistant bubble [%d,%d..%d,%d] pixel count too low: got %d (want >=1000)",
 			dbx0, dby0, dbx1, dby1, darkCodeCount)
 	}
-	t.Logf("Dark chat verified: bubble(#222222)=%dpx in [%d,%d..%d,%d], codeBlock(#1B1B1B)=%dpx",
+	t.Logf("Dark chat verified: bubble(#202023)=%dpx in [%d,%d..%d,%d], codeBlock(#1B1B1B)=%dpx",
 		darkBubbleCount, dbx0, dby0, dbx1, dby1, darkCodeCount)
 
 	// --- 3. Light Admin ---
@@ -723,10 +748,10 @@ func TestHeadlessDesktopNeutralPalette_LightAndDarkPixelVerification(t *testing.
 	saveVisualShotIfRequested(t, shotsDir, "admin-light.png", adminLightImg)
 
 	assertPixelRGBA(t, "Light admin left sidebar", adminLightImg, 20, 420, lightSidebarCol)
-	assertPixelRGBA(t, "Light admin main canvas", adminLightImg, 1240, 420, lightCanvasCol)
-	lightInsetCount, _, _, _, _ := countExactColorInRect(adminLightImg, 250, 80, 1220, 780, color.RGBA{0xF6, 0xF6, 0xF6, 0xFF})
+	assertPixelRGBA(t, "Light admin main canvas", adminLightImg, 1240, 420, lightInspectorCol)
+	lightInsetCount, _, _, _, _ := countExactColorInRect(adminLightImg, 250, 80, 1220, 780, color.RGBA{0xFF, 0xFF, 0xFF, 0xFF})
 	if lightInsetCount < 1000 {
-		t.Fatalf("Light admin insetGroup (#F6F6F6) pixel count too low: got %d (want >=1000)", lightInsetCount)
+		t.Fatalf("Light admin insetGroup (#FFFFFF) pixel count too low: got %d (want >=1000)", lightInsetCount)
 	}
 
 	// --- 4. Dark Admin ---
@@ -738,10 +763,10 @@ func TestHeadlessDesktopNeutralPalette_LightAndDarkPixelVerification(t *testing.
 	saveVisualShotIfRequested(t, shotsDir, "admin-dark.png", adminDarkImg)
 
 	assertPixelRGBA(t, "Dark admin left sidebar", adminDarkImg, 20, 420, darkSidebarCol)
-	assertPixelRGBA(t, "Dark admin main canvas", adminDarkImg, 1240, 420, darkCanvasCol)
-	darkInsetCount, _, _, _, _ := countExactColorInRect(adminDarkImg, 250, 80, 1220, 780, color.RGBA{0x24, 0x24, 0x24, 0xFF})
+	assertPixelRGBA(t, "Dark admin main canvas", adminDarkImg, 1240, 420, darkInspectorCol)
+	darkInsetCount, _, _, _, _ := countExactColorInRect(adminDarkImg, 250, 80, 1220, 780, color.RGBA{0x1F, 0x1F, 0x21, 0xFF})
 	if darkInsetCount < 1000 {
-		t.Fatalf("Dark admin insetGroup (#242424) pixel count too low: got %d (want >=1000)", darkInsetCount)
+		t.Fatalf("Dark admin insetGroup (#1F1F21) pixel count too low: got %d (want >=1000)", darkInsetCount)
 	}
 
 	// --- 5. Reactive hygiene metrics ---
@@ -1082,9 +1107,9 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 	if fairyLightBubblePx < 3000 {
 		t.Fatalf("Fairy (graphite) Light user bubble (#171717) pixel count too low: got %d (want >=3000)", fairyLightBubblePx)
 	}
-	fairyLightAsstPx, _, _, _, _ := countExactColorInRect(fairyLightImg, 270, 140, 1100, 680, color.RGBA{0xF4, 0xF4, 0xF4, 0xFF})
+	fairyLightAsstPx, _, _, _, _ := countExactColorInRect(fairyLightImg, 270, 140, 1100, 680, color.RGBA{0xF3, 0xF3, 0xF5, 0xFF})
 	if fairyLightAsstPx < 3000 {
-		t.Fatalf("Fairy Light assistant bubble (#F4F4F4) pixel count too low: got %d (want >=3000)", fairyLightAsstPx)
+		t.Fatalf("Fairy Light assistant bubble (#F3F3F5) pixel count too low: got %d (want >=3000)", fairyLightAsstPx)
 	}
 	assertMonochromeSendBtn(fairyLightImg, false, color.RGBA{})
 
@@ -1107,9 +1132,9 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 	if fairyDarkBubblePx < 3000 {
 		t.Fatalf("Fairy (graphite) Dark user bubble (#303030) pixel count too low: got %d (want >=3000)", fairyDarkBubblePx)
 	}
-	fairyDarkAsstPx, _, _, _, _ := countExactColorInRect(fairyDarkImg, 270, 140, 1100, 680, color.RGBA{0x22, 0x22, 0x22, 0xFF})
+	fairyDarkAsstPx, _, _, _, _ := countExactColorInRect(fairyDarkImg, 270, 140, 1100, 680, color.RGBA{0x20, 0x20, 0x23, 0xFF})
 	if fairyDarkAsstPx < 3000 {
-		t.Fatalf("Fairy Dark assistant bubble (#222222) pixel count too low: got %d (want >=3000)", fairyDarkAsstPx)
+		t.Fatalf("Fairy Dark assistant bubble (#202023) pixel count too low: got %d (want >=3000)", fairyDarkAsstPx)
 	}
 	assertMonochromeSendBtn(fairyDarkImg, true, color.RGBA{})
 
@@ -1135,9 +1160,9 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 		if lightBubblePx < 3000 {
 			t.Fatalf("%s Light user bubble (%s) pixel count too low: got %d (want >=3000)", colorID, preset.LightBubbleHex, lightBubblePx)
 		}
-		lightAsstPx, _, _, _, _ := countExactColorInRect(lightImg, 270, 140, 1100, 680, color.RGBA{0xF4, 0xF4, 0xF4, 0xFF})
+		lightAsstPx, _, _, _, _ := countExactColorInRect(lightImg, 270, 140, 1100, 680, color.RGBA{0xF3, 0xF3, 0xF5, 0xFF})
 		if lightAsstPx < 3000 {
-			t.Fatalf("%s Light assistant bubble (#F4F4F4) pixel count too low: got %d (want >=3000)", colorID, lightAsstPx)
+			t.Fatalf("%s Light assistant bubble (#F3F3F5) pixel count too low: got %d (want >=3000)", colorID, lightAsstPx)
 		}
 		assertMonochromeSendBtn(lightImg, false, wantLightBubble)
 
@@ -1180,9 +1205,9 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 		if darkBubblePx < 3000 {
 			t.Fatalf("%s Dark user bubble (%s) pixel count too low: got %d (want >=3000)", colorID, preset.DarkBubbleHex, darkBubblePx)
 		}
-		darkAsstPx, _, _, _, _ := countExactColorInRect(darkImg, 270, 140, 1100, 680, color.RGBA{0x22, 0x22, 0x22, 0xFF})
+		darkAsstPx, _, _, _, _ := countExactColorInRect(darkImg, 270, 140, 1100, 680, color.RGBA{0x20, 0x20, 0x23, 0xFF})
 		if darkAsstPx < 3000 {
-			t.Fatalf("%s Dark assistant bubble (#222222) pixel count too low: got %d (want >=3000)", colorID, darkAsstPx)
+			t.Fatalf("%s Dark assistant bubble (#202023) pixel count too low: got %d (want >=3000)", colorID, darkAsstPx)
 		}
 		assertMonochromeSendBtn(darkImg, true, wantDarkBubble)
 

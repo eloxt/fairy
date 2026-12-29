@@ -518,14 +518,14 @@ func TestHeadlessV25BQuickChatDualThemeRenderAndZeroReactiveDiag(t *testing.T) {
 				},
 			})
 			tt.Frame()
-			if !tt.HasText("复制回答") || !tt.HasText("继续追问") || !tt.HasText("在主窗口打开") || !tt.HasText("转主窗口处理 ↗") {
+			if !tt.HasText("复制回答") || !tt.HasText("继续追问") || !tt.HasText("在主窗口打开") || !tt.HasText("转主窗口处理") {
 				t.Fatalf("expected 3 bottom actions + approval escape link, texts=%v", tt.Texts())
 			}
 
 			mgr.CopyLastReply()
 			tt.Frame()
-			if !tt.HasText("✓ 已复制") {
-				t.Fatalf("expected ✓ 已复制 feedback after copy, texts=%v", tt.Texts())
+			if !tt.HasText("已复制") {
+				t.Fatalf("expected 已复制 feedback after copy, texts=%v", tt.Texts())
 			}
 			if got, _ := copiedText.Load().(string); got != "这是**清晰**的总结结果。" {
 				t.Fatalf("unexpected copied text: %q", got)

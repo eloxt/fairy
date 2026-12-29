@@ -17,6 +17,7 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 }
 
 func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindings) {
+	ctx := ui.Current()
 	sendErr := ui.NewSignal("")
 	botState := sh.App.BotState(bot.ID)
 
@@ -209,10 +210,11 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 				Style(
 					s.Width(s.Fill),
 					s.Height(32),
-					s.Radius(10),
+					s.Radius(9),
 					s.Background(insetGroupBgColor()),
-					s.BorderWidth(1),
-					s.BorderColor(insetGroupBorderColor()),
+					s.BorderWidth(0.5),
+					s.BorderColor(hairlineDefaultColor()),
+					elevation1Shadow(),
 					s.Padding(0, 12),
 					s.Align(s.Center),
 					s.Justify(s.SpaceBetween),
@@ -264,15 +266,41 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 				})
 		})
 
-		// V4.2 / V5.0 Pure-White Floating Capsule Composer: static neutral 1px border in all focus states (no focus highlight ring)
+		// V6.0 Optical Floating Composer Dock (r16, 0.5dip hairline, Elevation 2 + restrained FocusWithin neutral halo)
 		ui.Column().Label("消息输入框容器").Style(
 			s.Width(s.Fill),
-			s.Radius(24),
+			s.Radius(16),
 			s.Background(elevatedSurfaceColor()),
-			s.BorderWidth(1),
-			s.BorderColor(btnBorderColor()),
-			composerPillShadow(),
+			s.BorderWidth(0.5),
+			s.BorderColor(hairlineDefaultColor()),
+			elevation2Shadow(),
+			s.FocusWithin(
+				s.BorderColor(hairlineStrongColor()),
+				s.Shadow(
+					s.BoxShadow{
+						Spread: 3,
+						Color:  s.LightDark(s.RGBA(0, 0, 0, 0.045), s.RGBA(255, 255, 255, 0.05)),
+					},
+					s.BoxShadow{
+						Y:     10,
+						Blur:  24,
+						Color: s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(0, 0, 0, 0.46)),
+					},
+					s.BoxShadow{
+						Y:     2,
+						Blur:  6,
+						Color: s.LightDark(s.RGBA(0, 0, 0, 0.05), s.RGBA(0, 0, 0, 0.28)),
+					},
+					s.BoxShadow{
+						Y:     0.5,
+						Blur:  0,
+						Color: s.LightDark(s.RGBA(255, 255, 255, 0.85), s.RGBA(255, 255, 255, 0.07)),
+						Inset: true,
+					},
+				),
+			),
 			s.Overflow(s.Clip),
+			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Animation: animHover150}),
 		).Children(func() {
 			// Single-item Quote Preview Strip (#8: smooth 180ms vertical collapse/expand)
 			ui.Show(func() bool { return bindings.QuoteTarget.Get() != nil }, func() {
@@ -321,14 +349,14 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 			// V2.1 Pending Attachment Queue (horizontal, up to 5 items above input)
 			renderComposerAttachmentQueue(sh, bot.ID, botState)
 
-			// Input row: Left compact '+' attachment button + TextAreaBase + Right circular Send/Stop button
+			// Input row: Left compact '+' borderless button (28x28 r7) + TextAreaBase + Right circular Send/Stop button (28x28)
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Align(s.End),
 				s.Gap(8),
 				s.Padding(6, 7, 6, 8),
 			).Children(func() {
-				// V2.1 Left compact '+' Add Attachment button (30x30)
+				// V6.0 Left compact '+' Add Attachment button (28x28 r7 borderless)
 				ui.ButtonBase().
 					Label("添加附件").
 					Tooltip("添加图片或文档").
@@ -339,15 +367,16 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						return botState != nil && len(botState.DraftAttachments.Get()) >= protocol.MaxAttachmentsPerMessage
 					}).
 					Style(
-						s.Size(30),
-						s.Radius(999),
+						s.Size(28),
+						s.Radius(7),
 						s.Background(s.Transparent),
 						s.Hover(s.Background(hoverSurfaceColor())),
-						s.Pressed(s.Scale(0.92)),
+						pressScaleAttr(ctx),
 						s.Disabled(s.Opacity(0.4)),
 						s.Align(s.Center),
 						s.Justify(s.Center),
 						s.NoShrink(true),
+						s.HitSlop(3),
 						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 					).
 					OnClick(doPickAttachments).
@@ -454,7 +483,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 				ta.Style(
 					s.Grow(1),
 					s.MinHeight(0),
-					s.Padding(5, 2, 7, 2),
+					s.Padding(4, 2, 4, 2),
 					s.FontSize(13.5),
 					s.LineHeight(20.0/13.5),
 					s.TextColor(s.Palette.Text),
@@ -462,26 +491,28 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 					s.BorderWidth(0),
 				)
 
-				// Send / Stop circular button: V5.5 unified pure monochrome across all bots
+				// Send / Stop circular button (28x28): V5.5 unified pure monochrome across all bots
 				ui.Show(func() bool { return sh.App.StreamingBotIDs.Get()[bot.ID] }, func() {
 					ui.ButtonBase().
 						Label("停止生成").
 						Tooltip("停止生成").
 						Style(
-							s.Size(32),
+							s.Size(28),
 							s.Radius(999),
 							s.Background(s.Palette.Accent),
 							s.Hover(s.Background(s.Palette.AccentHover)),
-							s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.92)),
+							s.Pressed(s.Background(s.Palette.AccentPressed)),
+							pressScaleAttr(ctx),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.NoShrink(true),
+							s.HitSlop(3),
 							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPop200}),
 							s.Enter(s.Opacity(0.5), s.Scale(0.85)),
 						).
 						OnClick(doStop).
 						Children(func() {
-							renderIcon(sh, "stop.fill", svgStopSquare, 11.5, s.Palette.AccentText)
+							renderIcon(sh, "stop.fill", svgStopSquare, 11, s.Palette.AccentText)
 						})
 				}, func() {
 					ui.ButtonBase().
@@ -489,21 +520,23 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						Tooltip("发送").
 						Disabled(func() bool { return !canSend(true) }).
 						Style(
-							s.Size(32),
+							s.Size(28),
 							s.Radius(999),
 							s.Dynamic(func() s.Attr {
 								if canSend(true) {
 									return s.Of(
 										s.Background(s.Palette.Accent),
 										s.Hover(s.Background(s.Palette.AccentHover)),
-										s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.92)),
+										s.Pressed(s.Background(s.Palette.AccentPressed)),
 									)
 								}
 								return s.Background(idleSendBgColor())
 							}),
+							pressScaleAttr(ctx),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.NoShrink(true),
+							s.HitSlop(3),
 							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPop200}),
 							s.Enter(s.Opacity(0.5), s.Scale(0.85)),
 						).
@@ -514,7 +547,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 								if canSend(true) {
 									col = s.Palette.AccentText
 								}
-								renderIcon(sh, "arrow.up", svgArrowUp, 14.5, col)
+								renderIcon(sh, "arrow.up", svgArrowUp, 14, col)
 							})
 						})
 				})

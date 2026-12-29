@@ -7,6 +7,7 @@ import (
 	"image"
 	_ "image/jpeg"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -181,6 +182,17 @@ func defaultQuickChatScreenCapture(ctx context.Context, windowID uint64) ([]byte
 	return clienttools.ResizeImageToJPEG(img, clienttools.MaxCapturedImageWidth, clienttools.DefaultJPEGQuality)
 }
 
+func platformQuickChatVibrancy(goos string) mygo.Vibrancy {
+	switch goos {
+	case "darwin":
+		return mygo.VibrancyPopover
+	case "windows":
+		return mygo.VibrancyAcrylic
+	default:
+		return mygo.VibrancyNone
+	}
+}
+
 func (m *QuickChatManager) createNativePanelWindow() QuickChatWindowHandle {
 	w := mygo.NewWindow(mygo.WindowOptions{
 		Title:             "Fairy QuickChat",
@@ -194,9 +206,10 @@ func (m *QuickChatManager) createNativePanelWindow() QuickChatWindowHandle {
 		DisableMinimize:   true,
 		DisableMaximize:   true,
 		DisableFullScreen: true,
-		CornerRadius:      18,
+		CornerRadius:      14,
+		Vibrancy:          platformQuickChatVibrancy(runtime.GOOS),
 		Hidden:            true,
-		BackgroundColor:   "light-dark(#ffffff, #1f1f1f)",
+		BackgroundColor:   "light-dark(#ffffff, #1f1f21)",
 		Content: ui.View(func() {
 			renderQuickChatPanel(m.sh, m)
 		}),
@@ -992,7 +1005,16 @@ func (m *QuickChatManager) screenshotThumbnail(raw []byte) *ui.Bitmap {
 }
 
 func quickChatCardBg() s.Color {
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1F1F1F"))
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1F1F21"))
+}
+
+func quickChatSurfaceAttr(ctx *ui.Context) s.Attr {
+	return s.Background(func() s.Color {
+		if ctx != nil && ctx.Vibrancy().Get() && !ctx.Preferences().ReduceTransparency {
+			return s.LightDark(s.RGBA(255, 255, 255, 0.82), s.RGBA(31, 31, 33, 0.82))
+		}
+		return quickChatCardBg()
+	})
 }
 
 func quickChatChipBg() s.Color {
@@ -1148,10 +1170,12 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 	ui.Box().Label("QuickChat 瞬时悬浮问").Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
-		s.Background(quickChatCardBg()),
-		s.BorderWidth(1),
-		s.BorderColor(quickChatBorderColor()),
-		s.Radius(18),
+		quickChatSurfaceAttr(ctx),
+		s.BorderWidth(0.5),
+		s.BorderColor(hairlineStrongColor()),
+		s.Radius(14),
+		elevation3Shadow(),
+		s.Overflow(s.Clip),
 	).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			// --- Top Bar (42px): Bot Switcher Pill + Pin + Open Main Window + Esc Hint ---
@@ -1230,8 +1254,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 					})
 
 					ui.Box().Label("在主窗口打开").Style(
-						s.Height(24),
-						s.Padding(0, 6),
+						s.Size(24),
 						s.Radius(6),
 						s.Hover(s.Background(quickChatChipBg())),
 						s.Align(s.Center),
@@ -1240,7 +1263,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 					).OnClick(func() {
 						m.OpenInMainWindow()
 					}).Children(func() {
-						ui.Text("↗").Style(s.FontSize(13), s.TextColor(textTertiaryColor()))
+						renderIcon(sh, "arrow.up.right.square", svgExternalLink, 13, textTertiaryColor())
 					})
 
 					ui.Box().Style(
@@ -1680,6 +1703,7 @@ func renderQuickChatAttachScreenBtn(sh *ShellUI, m *QuickChatManager) {
 }
 
 func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo *ui.Memo[protocol.BotDTO]) {
+	ctx := ui.Current()
 	turnMessagesMemo := ui.NewMemoFunc(func() []protocol.MessageDTO {
 		botID := m.BotID.Get()
 		if botID == "" {
@@ -1915,7 +1939,7 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 					}
 				})
 
-				// Inline approval & clarification cards + "转主窗口处理 ↗" escape hatch
+				// Inline approval & clarification cards + "转主窗口处理" escape hatch
 				ui.Dynamic(func() {
 					bot := activeBotMemo.Get()
 					hasA := len(approvalsMemo.Get()) > 0
@@ -1931,45 +1955,111 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 							renderToolApprovalsList(sh, approvalsMemo, highlightedApprovalSig)
 						}
 						ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
-							textLinkBtn("转主窗口处理 ↗", s.Palette.Accent, func() {
-								m.OpenInMainWindow()
-							})
+							ui.ButtonBase().
+								Label("转主窗口处理").
+								Style(
+									s.Height(26),
+									s.Padding(0, 8),
+									s.Radius(6),
+									s.Align(s.Center),
+									s.Gap(4),
+									s.Hover(s.Background(hoverSurfaceColor())),
+									pressScaleAttr(ctx),
+									ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+								).
+								OnClick(func() {
+									m.OpenInMainWindow()
+								}).
+								Children(func() {
+									ui.Text("转主窗口处理").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
+									renderIcon(sh, "arrow.up.right.square", svgExternalLink, 12, s.Palette.Accent)
+								})
 						})
 					})
 				})
 			})
 		})
 
-		// Fixed 40px Bottom Action Bar (复制回答 / 继续追问 / 在主窗口打开)
-		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(elevatedBorderColor()))
+		// Fixed 38px Native Bottom Action Bar (复制回答 / 继续追问 / 在主窗口打开)
+		hairlineDivider()
 		ui.Row().Style(
 			s.Width(s.Fill),
-			s.Height(40),
-			s.Padding(0, 14),
+			s.Height(38),
+			s.Padding(0, 12),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Gap(8),
 		).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 				ui.Dynamic(func() {
 					copied := m.CopiedFeedback.Get()
 					label := "复制回答"
 					col := s.Palette.TextMuted
+					icon := svgCopy
 					if copied {
-						label = "✓ 已复制"
+						label = "已复制"
 						col = emeraldBadgeTextColor()
+						icon = svgCheck
 					}
-					textLinkBtn(label, col, func() {
-						m.CopyLastReply()
+					ui.ButtonBase().
+						Label(label).
+						Style(
+							s.Height(26),
+							s.Padding(0, 8),
+							s.Radius(6),
+							s.Align(s.Center),
+							s.Gap(5),
+							s.Hover(s.Background(hoverSurfaceColor())),
+							pressScaleAttr(ctx),
+							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+						).
+						OnClick(func() {
+							m.CopyLastReply()
+						}).
+						Children(func() {
+							renderIcon(sh, "doc.on.doc", icon, 12.5, col)
+							ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(col))
+						})
+				})
+				ui.ButtonBase().
+					Label("继续追问").
+					Style(
+						s.Height(26),
+						s.Padding(0, 8),
+						s.Radius(6),
+						s.Align(s.Center),
+						s.Gap(5),
+						s.Hover(s.Background(hoverSurfaceColor())),
+						pressScaleAttr(ctx),
+						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+					).
+					OnClick(func() {
+						m.FocusFollowUp()
+					}).
+					Children(func() {
+						renderIcon(sh, "arrowshape.turn.up.left", svgReply, 12.5, s.Palette.TextMuted)
+						ui.Text("继续追问").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 					})
-				})
-				textLinkBtn("继续追问", s.Palette.TextMuted, func() {
-					m.FocusFollowUp()
-				})
 			})
-			textLinkBtn("在主窗口打开", s.Palette.Accent, func() {
-				m.OpenInMainWindow()
-			})
+			ui.ButtonBase().
+				Label("在主窗口打开").
+				Style(
+					s.Height(26),
+					s.Padding(0, 8),
+					s.Radius(6),
+					s.Align(s.Center),
+					s.Gap(5),
+					s.Hover(s.Background(hoverSurfaceColor())),
+					pressScaleAttr(ctx),
+					ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+				).
+				OnClick(func() {
+					m.OpenInMainWindow()
+				}).
+				Children(func() {
+					ui.Text("在主窗口打开").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+					renderIcon(sh, "arrow.up.right.square", svgExternalLink, 12.5, s.Palette.TextMuted)
+				})
 		})
 	})
 }

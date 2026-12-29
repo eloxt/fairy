@@ -37,6 +37,17 @@ func parseServerFlag(args []string) string {
 	return ""
 }
 
+func platformMainWindowVibrancy(goos string) mygo.Vibrancy {
+	switch goos {
+	case "darwin":
+		return mygo.VibrancySidebar
+	case "windows":
+		return mygo.VibrancyMica
+	default:
+		return mygo.VibrancyNone
+	}
+}
+
 func buildPlatformWindowOptions(shellUI *ShellUI, onCtx func(*ui.Context)) mygo.WindowOptions {
 	opts := mygo.WindowOptions{
 		Title:           "Fairy",
@@ -45,7 +56,7 @@ func buildPlatformWindowOptions(shellUI *ShellUI, onCtx func(*ui.Context)) mygo.
 		MinWidth:        920,
 		MinHeight:       620,
 		StateKey:        "fairy-main",
-		Vibrancy:        mygo.VibrancyNone,
+		Vibrancy:        platformMainWindowVibrancy(runtime.GOOS),
 		BackgroundColor: "light-dark(#ffffff, #141414)",
 		Content: ui.View(func() {
 			if onCtx != nil {

@@ -257,12 +257,12 @@ func renderAdminViewBody(sh *ShellUI) {
 	isMac := sh.IsMacOS()
 
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		// Left 208px Gray Admin Navigation Rail (hides Bot list)
+		// Left 208px Admin Navigation Rail (vibrancy-aware with opaque fallback)
 		ui.Column().Style(
 			s.Width(208),
 			s.NoShrink(true),
 			s.Height(s.Fill),
-			s.Background(sidebarSurfaceColor()),
+			sidebarSurfaceAttr(ctx),
 		).Children(func() {
 			if isMac {
 				ui.Row().Style(s.Dynamic(func() s.Attr {
@@ -282,10 +282,10 @@ func renderAdminViewBody(sh *ShellUI) {
 				s.Align(s.Center),
 				s.Gap(10),
 			).Children(func() {
-				renderCircleIconBtn(sh, "返回", "返回对话", "chevron.left", svgChevronLeft, 14, false, false, func() {
+				renderBorderlessIconBtn(sh, "返回", "返回对话", "arrow.left", svgArrowLeft, 26, 7, 14, false, func() {
 					sh.ActiveRoute.Set(RouteChat)
 				})
-				ui.Text("管理后台").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				ui.Text("管理后台").Style(typoSubheadline(), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			})
 
 			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 10), s.Gap(3)).Children(func() {
@@ -3294,6 +3294,7 @@ func fingerprintAttachmentStorage(cfg *protocol.AttachmentStorageConfigDTO) attS
 }
 
 func renderAdminSettingsTab(sh *ShellUI) {
+	ctx := ui.Current()
 	tabAlive := true
 	var settingsTabAlive atomic.Bool
 	settingsTabAlive.Store(true)
@@ -4526,13 +4527,17 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							testBtn := ui.ButtonBase().
 								Label("测试连接").
 								Style(
-									s.Padding(6, 13),
-									s.Radius(sh.PillRadius()),
+									s.MinHeight(28),
+									s.Padding(5, 12),
+									s.Radius(7),
+									s.Align(s.Center),
+									s.Justify(s.Center),
 									s.Background(elevatedSurfaceColor()),
-									s.BorderWidth(1),
+									s.BorderWidth(0.5),
 									s.BorderColor(btnBorderColor()),
+									elevation1Shadow(),
 									s.Hover(s.Background(hoverSurfaceColor())),
-									s.Pressed(s.Scale(0.96)),
+									pressScaleAttr(ctx),
 									s.Disabled(s.Opacity(0.45)),
 									ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 								).
@@ -4553,11 +4558,16 @@ func renderAdminSettingsTab(sh *ShellUI) {
 						saveBtn := ui.ButtonBase().
 							Label("保存配置").
 							Style(
-								s.Padding(6.5, 15),
-								s.Radius(sh.PillRadius()),
+								s.MinHeight(28),
+								s.Padding(5, 13),
+								s.Radius(7),
+								s.Align(s.Center),
+								s.Justify(s.Center),
 								s.Background(s.Palette.Accent),
+								elevation1Shadow(),
 								s.Hover(s.Background(s.Palette.AccentHover)),
-								s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.96)),
+								s.Pressed(s.Background(s.Palette.AccentPressed)),
+								pressScaleAttr(ctx),
 								s.Disabled(s.Opacity(0.35)),
 								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 							).

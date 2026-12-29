@@ -360,8 +360,8 @@ func TestHeadlessV211_QuickChatMultiBubbleZeroResizeAndCopyLastReply(t *testing.
 	if got, _ := copiedText.Load().(string); got != "明天上海晴，15~22°C，微风。" {
 		t.Fatalf("CopyLastReply copied %q, want last visible bubble", got)
 	}
-	if !tt.HasText("✓ 已复制") {
-		t.Fatalf("expected ✓ 已复制 feedback in QuickChat")
+	if !tt.HasText("已复制") {
+		t.Fatalf("expected 已复制 feedback in QuickChat")
 	}
 	assertReactiveClean(t, tt, "V211QuickChat")
 }

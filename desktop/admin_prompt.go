@@ -142,6 +142,7 @@ func formatPromptMetaSummary(dto *protocol.AdminSystemPromptDTO) string {
 }
 
 func renderAdminSystemPromptSection(sh *ShellUI) {
+	ctx := ui.Current()
 	var sectionAlive atomic.Bool
 	sectionAlive.Store(true)
 	var loadGen uint64
@@ -643,13 +644,17 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					resetBtn := ui.ButtonBase().
 						Label("恢复默认").
 						Style(
-							s.Padding(6, 13),
-							s.Radius(sh.PillRadius()),
+							s.MinHeight(28),
+							s.Padding(5, 12),
+							s.Radius(7),
+							s.Align(s.Center),
+							s.Justify(s.Center),
 							s.Background(elevatedSurfaceColor()),
-							s.BorderWidth(1),
+							s.BorderWidth(0.5),
 							s.BorderColor(btnBorderColor()),
+							elevation1Shadow(),
 							s.Hover(s.Background(hoverSurfaceColor())),
-							s.Pressed(s.Scale(0.96)),
+							pressScaleAttr(ctx),
 							s.Disabled(s.Opacity(0.35)),
 							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 						).
@@ -692,7 +697,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 								s.BorderWidth(1),
 								s.BorderColor(promptChipBorderColor()),
 								s.Hover(s.Background(promptChipHoverBgColor())),
-								s.Pressed(s.Scale(0.97)),
+								pressScaleAttr(ctx),
 								ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 							).
 							OnHover(func(in bool) {
@@ -941,11 +946,16 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			saveBtn := ui.ButtonBase().
 				Label("保存系统提示词").
 				Style(
-					s.Padding(6.5, 15),
-					s.Radius(sh.PillRadius()),
+					s.MinHeight(28),
+					s.Padding(5, 13),
+					s.Radius(7),
+					s.Align(s.Center),
+					s.Justify(s.Center),
 					s.Background(s.Palette.Accent),
+					elevation1Shadow(),
 					s.Hover(s.Background(s.Palette.AccentHover)),
-					s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.96)),
+					s.Pressed(s.Background(s.Palette.AccentPressed)),
+					pressScaleAttr(ctx),
 					s.Disabled(s.Opacity(0.35)),
 					ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 				).
@@ -1040,13 +1050,17 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				ui.ButtonBase().
 					Label("复制预览文本").
 					Style(
-						s.Padding(6, 13),
-						s.Radius(sh.PillRadius()),
+						s.MinHeight(28),
+						s.Padding(5, 12),
+						s.Radius(7),
+						s.Align(s.Center),
+						s.Justify(s.Center),
 						s.Background(elevatedSurfaceColor()),
-						s.BorderWidth(1),
+						s.BorderWidth(0.5),
 						s.BorderColor(btnBorderColor()),
+						elevation1Shadow(),
 						s.Hover(s.Background(hoverSurfaceColor())),
-						s.Pressed(s.Scale(0.96)),
+						pressScaleAttr(ctx),
 						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 					).
 					OnClick(func() {

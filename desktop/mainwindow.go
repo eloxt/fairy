@@ -151,9 +151,13 @@ func renderRootView(sh *ShellUI) {
 	// Global modal overlays mounted once at root.
 	renderHugeMessageModal(sh)
 
-	// V4.1: Pure opaque solid canvas root (zero macOS Vibrancy/Glass, zero black corner bleed).
+	// V6.0: Root reveals OS-native sidebar vibrancy (macOS VibrancySidebar / Win11 VibrancyMica)
+	// when active and ReduceTransparency is off; seamlessly falls back to calibrated solid surface
+	// (#F3F3F5 / #0F0F10) otherwise. Chat canvas, Inspector, Settings/Admin, and Auth stay 100% opaque.
 	if ctx != nil {
-		ctx.Root().Style(s.Background(canvasSurfaceColor()))
+		ctx.Root().Style(s.Dynamic(func() s.Attr {
+			return sidebarSurfaceAttr(ctx)
+		}))
 	}
 
 	winWidthMemo := ui.NewMemo(func() float32 {
@@ -180,7 +184,9 @@ func renderRootView(sh *ShellUI) {
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
-		s.Background(canvasSurfaceColor()),
+		s.Dynamic(func() s.Attr {
+			return sidebarSurfaceAttr(ctx)
+		}),
 	).Children(func() {
 		// Windows 11 integrated draggable title bar (reserves native caption controls on right).
 		if !sh.IsMacOS() {
@@ -259,15 +265,15 @@ func renderWindowsTitleBar(sh *ShellUI, ctx *ui.Context) {
 			s.Width(s.Fill),
 			s.Height(h),
 			s.NoShrink(true),
-			s.Background(sidebarSurfaceColor()),
-			s.BorderWidth(0, 0, 1, 0),
-			s.BorderColor(s.Palette.Border),
+			sidebarSurfaceAttr(ctx),
+			s.BorderWidth(0, 0, 0.5, 0),
+			s.BorderColor(hairlineSubtleColor()),
 			s.Padding(0, padRight, 0, 14),
 			s.Align(s.Center),
 			s.Gap(8),
 		)
 	})).DragWindow().Children(func() {
-		renderBrandBadge(sh, 18)
-		ui.Text("Fairy").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		renderObsidianCloverMark(20)
+		ui.Text("Fairy").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.LetterSpacing(-0.05), s.TextColor(s.Palette.Text))
 	})
 }

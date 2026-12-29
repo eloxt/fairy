@@ -284,8 +284,8 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 			s.Padding(0, 4),
 			s.Radius(5),
 			s.Background(mutedBadgeBgColor()),
-			s.BorderWidth(1),
-			s.BorderColor(insetGroupBorderColor()),
+			s.BorderWidth(0.5),
+			s.BorderColor(hairlineDefaultColor()),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.NoShrink(true),
@@ -333,22 +333,22 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 							Label(o.Label).
 							Style(
 								s.Width(s.Fill),
-								s.Radius(10),
-								s.Padding(10, 12),
+								s.Radius(8),
+								s.Padding(9, 12),
 								s.Align(s.Start),
 								s.Gap(10),
 								s.Dynamic(func() s.Attr {
 									if d.selectedIDs.Get()[o.ID] {
 										return s.Of(
-											s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.06))),
-											s.BorderWidth(1.5),
+											s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.045), s.RGBA(255, 255, 255, 0.065))),
+											s.BorderWidth(1),
 											s.BorderColor(s.Palette.Accent),
 										)
 									}
 									return s.Of(
-										s.Background(canvasSurfaceColor()),
-										s.BorderWidth(1),
-										s.BorderColor(insetGroupBorderColor()),
+										s.Background(subtleFillColor()),
+										s.BorderWidth(0.5),
+										s.BorderColor(hairlineSubtleColor()),
 									)
 								}),
 								s.Hover(s.BorderColor(s.Palette.Accent)),
@@ -388,21 +388,21 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 					// Always-present "其他（自定义输入）" option with AutoFocus + IME-safe Enter (P1-5)
 					ui.Column().Style(
 						s.Width(s.Fill),
-						s.Radius(10),
-						s.Padding(10, 12),
+						s.Radius(8),
+						s.Padding(9, 12),
 						s.Gap(8),
 						s.Dynamic(func() s.Attr {
 							if d.otherSelected.Get() {
 								return s.Of(
-									s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.06))),
-									s.BorderWidth(1.5),
+									s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.045), s.RGBA(255, 255, 255, 0.065))),
+									s.BorderWidth(1),
 									s.BorderColor(s.Palette.Accent),
 								)
 							}
 							return s.Of(
-								s.Background(canvasSurfaceColor()),
-								s.BorderWidth(1),
-								s.BorderColor(insetGroupBorderColor()),
+								s.Background(subtleFillColor()),
+								s.BorderWidth(0.5),
+								s.BorderColor(hairlineSubtleColor()),
 							)
 						}),
 					).Children(func() {
@@ -461,8 +461,9 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 					s.MaxWidth(480),
 					s.Radius(12),
 					s.Background(insetGroupBgColor()),
-					s.BorderWidth(1),
-					s.BorderColor(insetGroupBorderColor()),
+					s.BorderWidth(0.5),
+					s.BorderColor(hairlineDefaultColor()),
+					elevation1Shadow(),
 					s.Hover(s.Background(insetRowHoverColor())),
 					s.Padding(9, 14),
 					s.Align(s.Center),
@@ -505,10 +506,11 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 			Style(
 				s.Width(s.Fill),
 				s.MaxWidth(480),
-				s.Radius(14),
+				s.Radius(12),
 				s.Background(insetGroupBgColor()),
-				s.BorderWidth(1),
-				s.BorderColor(insetGroupBorderColor()),
+				s.BorderWidth(0.5),
+				s.BorderColor(hairlineDefaultColor()),
+				elevation1Shadow(),
 				s.Padding(16),
 				s.Gap(12),
 			).
@@ -619,11 +621,15 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 								ui.ButtonBase().
 									Label("跳至下一未答题").
 									Style(
-										s.Padding(5.5, 11),
-										s.Radius(sh.PillRadius()),
+										s.MinHeight(28),
+										s.Padding(5, 11),
+										s.Radius(7),
+										s.Align(s.Center),
+										s.Justify(s.Center),
 										s.Background(elevatedSurfaceColor()),
-										s.BorderWidth(1),
+										s.BorderWidth(0.5),
 										s.BorderColor(btnBorderColor()),
+										elevation1Shadow(),
 										s.Hover(s.Background(hoverSurfaceColor())),
 										s.NoShrink(true),
 									).
@@ -710,10 +716,11 @@ func renderToolQuestionSummaryCard(q protocol.ToolQuestionDTO) {
 		Style(
 			s.Width(s.Fill),
 			s.MaxWidth(480),
-			s.Radius(14),
+			s.Radius(12),
 			s.Background(insetGroupBgColor()),
-			s.BorderWidth(1),
-			s.BorderColor(insetGroupBorderColor()),
+			s.BorderWidth(0.5),
+			s.BorderColor(hairlineDefaultColor()),
+			elevation1Shadow(),
 			s.Padding(12, 14),
 			s.Gap(6),
 		)

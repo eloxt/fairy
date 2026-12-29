@@ -297,6 +297,7 @@ func renderHugeMessageTruncatedBar(sh *ShellUI, fullContent string, omittedBytes
 }
 
 func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModalState, fullContent string, omittedBytes int, onDarkBubble bool) {
+	ctx := ui.Current()
 	if modal == nil && sh != nil {
 		modal = sh.HugeMsgModal
 	}
@@ -341,13 +342,18 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 			ui.ButtonBase().
 				Label("查看全文").
 				Style(
+					s.MinHeight(26),
 					s.Padding(4, 10),
-					s.Radius(sh.PillRadius()),
+					s.Radius(7),
+					s.Align(s.Center),
+					s.Justify(s.Center),
 					s.Background(btnBg),
-					s.BorderWidth(1),
+					s.BorderWidth(0.5),
 					s.BorderColor(btnBorder),
 					s.Hover(s.Background(btnHover)),
+					pressScaleAttr(ctx),
 					s.NoShrink(true),
+					ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 				).
 				OnClick(func() {
 					if modal != nil {
@@ -416,8 +422,7 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 		).Children(func() {
 			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Text(m.Title).Style(
-					s.FontSize(15),
-					s.FontWeight(s.Semibold),
+					typoHeadline(),
 					s.TextColor(s.Palette.Text),
 				)
 				ui.Text(func() string {
@@ -434,12 +439,18 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 				ui.ButtonBase().
 					Label("复制全文").
 					Style(
-						s.Padding(5, 11),
-						s.Radius(sh.PillRadius()),
+						s.MinHeight(28),
+						s.Padding(5, 12),
+						s.Radius(7),
+						s.Align(s.Center),
+						s.Justify(s.Center),
 						s.Background(elevatedSurfaceColor()),
-						s.BorderWidth(1),
+						s.BorderWidth(0.5),
 						s.BorderColor(btnBorderColor()),
+						elevation1Shadow(),
 						s.Hover(s.Background(hoverSurfaceColor())),
+						pressScaleAttr(ctx),
+						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 					).
 					OnClick(func() {
 						full := m.FullText.Peek()

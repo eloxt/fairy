@@ -2,9 +2,11 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 func TestChangelogSingleSourceExtraction(t *testing.T) {
@@ -68,6 +71,10 @@ func TestWindowsNSISScriptTargetsPerUserLocalAppData(t *testing.T) {
 		"RequestExecutionLevel user",
 		`InstallDir "$LOCALAPPDATA\Programs\Fairy"`,
 		`HKCU "Software\Fairy"`,
+		`Icon "icon.ico"`,
+		`UninstallIcon "icon.ico"`,
+		`File "icon.ico"`,
+		`"$INSTDIR\Fairy.exe" "" "$INSTDIR\Fairy.exe" 0`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("NSIS script missing %q:\n%s", want, script)
@@ -75,6 +82,40 @@ func TestWindowsNSISScriptTargetsPerUserLocalAppData(t *testing.T) {
 	}
 	if strings.Contains(script, "RequestExecutionLevel admin") || strings.Contains(script, "$PROGRAMFILES") {
 		t.Fatalf("NSIS script must not target admin/ProgramFiles:\n%s", script)
+	}
+}
+
+func TestPopulateMacAppIconProducesValidICNSOnDarwinAndNonDarwin(t *testing.T) {
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pure-Go non-darwin path must emit a valid Apple ICNS container (magic "icns").
+	resNonDarwin := t.TempDir()
+	origDarwin := isDarwinHost
+	isDarwinHost = func() bool { return false }
+	err = populateMacAppIconChecked(repoRoot, resNonDarwin)
+	isDarwinHost = origDarwin
+	if err != nil {
+		t.Fatalf("non-darwin populateMacAppIconChecked failed: %v", err)
+	}
+	icnsBytes, err := os.ReadFile(filepath.Join(resNonDarwin, "AppIcon.icns"))
+	if err != nil {
+		t.Fatalf("read AppIcon.icns: %v", err)
+	}
+	if len(icnsBytes) < 1024 || string(icnsBytes[:4]) != "icns" {
+		t.Fatalf("expected valid icns container, got len=%d magic=%q", len(icnsBytes), string(icnsBytes[:min(4, len(icnsBytes))]))
+	}
+	// Host darwin path (if running on macOS with iconutil).
+	if origDarwin() {
+		resDarwin := t.TempDir()
+		if err := populateMacAppIconChecked(repoRoot, resDarwin); err != nil {
+			t.Fatalf("darwin populateMacAppIconChecked failed: %v", err)
+		}
+		darwinICNS, err := os.ReadFile(filepath.Join(resDarwin, "AppIcon.icns"))
+		if err != nil || len(darwinICNS) < 1024 || string(darwinICNS[:4]) != "icns" {
+			t.Fatalf("darwin AppIcon.icns invalid: err=%v len=%d", err, len(darwinICNS))
+		}
 	}
 }
 
@@ -363,5 +404,106 @@ func TestQiniuPublishOrderInsertOnlyUCQueryFusionRefreshAndRollback(t *testing.T
 	mu.Unlock()
 	if len(rbKeys) != 4 || rbKeys[2] != "fairy/releases/beta/latest.json" || rbKeys[3] != "fairy/releases/beta/latest.json.sig" {
 		t.Fatalf("unexpected rollback upload order: %v", rbKeys)
+	}
+}
+
+func TestSyncWindowsSysoDynamicVersionAndAtomicRestore(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	icoSrc := filepath.Join(repoRoot, "desktop", "assets", "icon.ico")
+	icoBytes, err := os.ReadFile(icoSrc)
+	if err != nil {
+		t.Fatalf("read %s: %v", icoSrc, err)
+	}
+	verBytes, err := os.ReadFile(filepath.Join(repoRoot, "VERSION"))
+	if err != nil {
+		t.Fatalf("read VERSION: %v", err)
+	}
+	repoVersion := strings.TrimSpace(string(verBytes))
+
+	// 1. Byte-for-byte parity with committed scripts/gen-icons output for both arches.
+	for _, goarch := range []string{"amd64", "arm64"} {
+		committedPath := filepath.Join(repoRoot, "desktop", "rsrc_windows_"+goarch+".syso")
+		committed, err := os.ReadFile(committedPath)
+		if err != nil {
+			t.Fatalf("read committed %s: %v", committedPath, err)
+		}
+		got, err := buildWinResSyso(goarch, repoVersion, icoBytes)
+		if err != nil {
+			t.Fatalf("buildWinResSyso(%s, %s): %v", goarch, repoVersion, err)
+		}
+		if !bytes.Equal(got, committed) {
+			t.Fatalf("buildWinResSyso(%s, %s) drifted from committed %s (got %d bytes, want %d bytes)", goarch, repoVersion, committedPath, len(got), len(committed))
+		}
+	}
+
+	// 2. Dynamic version injection + atomic backup/restore in an isolated temp repo.
+	tmpRepo := t.TempDir()
+	tmpAssets := filepath.Join(tmpRepo, "desktop", "assets")
+	if err := os.MkdirAll(tmpAssets, 0o755); err != nil {
+		t.Fatalf("mkdir temp assets: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpAssets, "icon.ico"), icoBytes, 0o644); err != nil {
+		t.Fatalf("write temp icon.ico: %v", err)
+	}
+	origSyso := []byte("ORIGINAL-SYSO-SENTINEL")
+	sysoPath := filepath.Join(tmpRepo, "desktop", "rsrc_windows_amd64.syso")
+	if err := os.WriteFile(sysoPath, origSyso, 0o644); err != nil {
+		t.Fatalf("write sentinel syso: %v", err)
+	}
+
+	restore, err := syncWindowsSysoForBuild(tmpRepo, "amd64", "2.9.9")
+	if err != nil {
+		t.Fatalf("syncWindowsSysoForBuild: %v", err)
+	}
+
+	synced, err := os.ReadFile(sysoPath)
+	if err != nil {
+		t.Fatalf("read synced syso: %v", err)
+	}
+	if gotMachine := binary.LittleEndian.Uint16(synced[0:2]); gotMachine != 0x8664 {
+		t.Fatalf("synced COFF machine = 0x%04x, want 0x8664", gotMachine)
+	}
+	if !bytes.Contains(synced, []byte(`version="2.9.9.0"`)) {
+		t.Fatalf("synced .syso manifest missing dynamic version=\"2.9.9.0\"")
+	}
+	var utf16Ver []byte
+	for _, u := range utf16.Encode([]rune("2.9.9\x00")) {
+		utf16Ver = binary.LittleEndian.AppendUint16(utf16Ver, u)
+	}
+	if !bytes.Contains(synced, utf16Ver) {
+		t.Fatalf("synced .syso VS_VERSIONINFO missing UTF-16LE version 2.9.9")
+	}
+
+	if err := restore(); err != nil {
+		t.Fatalf("restore syso: %v", err)
+	}
+	if err := restore(); err != nil {
+		t.Fatalf("second idempotent restore syso: %v", err)
+	}
+	after, err := os.ReadFile(sysoPath)
+	if err != nil {
+		t.Fatalf("read restored syso: %v", err)
+	}
+	if !bytes.Equal(after, origSyso) {
+		t.Fatalf("restored syso mismatch: got %q want %q", string(after), string(origSyso))
+	}
+
+	// 3. When no original .syso existed, restore removes the generated file cleanly.
+	arm64Path := filepath.Join(tmpRepo, "desktop", "rsrc_windows_arm64.syso")
+	restoreArm64, err := syncWindowsSysoForBuild(tmpRepo, "arm64", "2.9.9")
+	if err != nil {
+		t.Fatalf("syncWindowsSysoForBuild arm64: %v", err)
+	}
+	if _, err := os.Stat(arm64Path); err != nil {
+		t.Fatalf("expected arm64 syso to exist before restore: %v", err)
+	}
+	if err := restoreArm64(); err != nil {
+		t.Fatalf("restoreArm64: %v", err)
+	}
+	if _, err := os.Stat(arm64Path); !os.IsNotExist(err) {
+		t.Fatalf("expected arm64 syso to be removed after restore, stat err=%v", err)
 	}
 }

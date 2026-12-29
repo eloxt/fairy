@@ -2,12 +2,19 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
+	"debug/pe"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -251,12 +258,15 @@ func BuildDesktopLDFlags(version, commitSHA, buildTime, baseURL, channel, pubKey
 }
 
 // GenerateWindowsNSISScript produces the per-user NSIS installer script targeting %LOCALAPPDATA%\Programs\Fairy
-// (zero admin UAC prompt, aligned with mygo auto-updater writable install directory).
+// (zero admin UAC prompt, aligned with mygo auto-updater writable install directory) with Scheme A icon.ico wired
+// into the installer, uninstaller, and Start Menu shortcut.
 func GenerateWindowsNSISScript(version, arch, exeFilename, outInstallerFilename string) string {
 	return fmt.Sprintf(`Unicode true
 RequestExecutionLevel user
 Name "Fairy %s"
 OutFile "%s"
+Icon "icon.ico"
+UninstallIcon "icon.ico"
 InstallDir "$LOCALAPPDATA\Programs\Fairy"
 InstallDirRegKey HKCU "Software\Fairy" "InstallDir"
 
@@ -266,23 +276,25 @@ Page instfiles
 Section "Fairy"
   SetOutPath "$INSTDIR"
   File "%s"
+  File "icon.ico"
   WriteRegStr HKCU "Software\Fairy" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Fairy" "Version" "%s"
   WriteRegStr HKCU "Software\Fairy" "Arch" "%s"
   CreateDirectory "$SMPROGRAMS\Fairy"
-  CreateShortcut "$SMPROGRAMS\Fairy\Fairy.lnk" "$INSTDIR\%s"
+  CreateShortcut "$SMPROGRAMS\Fairy\Fairy.lnk" "$INSTDIR\%s" "" "$INSTDIR\%s" 0
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 SectionEnd
 
 Section "Uninstall"
   Delete "$INSTDIR\%s"
+  Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\Uninstall.exe"
   Delete "$SMPROGRAMS\Fairy\Fairy.lnk"
   RMDir "$SMPROGRAMS\Fairy"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "Software\Fairy"
 SectionEnd
-`, version, outInstallerFilename, exeFilename, version, arch, exeFilename, exeFilename)
+`, version, outInstallerFilename, exeFilename, version, arch, exeFilename, exeFilename, exeFilename)
 }
 
 // BuildTargetArtifacts compiles and packages one target (darwin-arm64, darwin-amd64, windows-amd64, windows-arm64).
@@ -326,9 +338,27 @@ func BuildTargetArtifacts(
 				return TargetArtifact{}, err
 			}
 		} else {
+			restoreSyso, err := syncWindowsSysoForBuild(repoRoot, goarch, version)
+			if err != nil {
+				return TargetArtifact{}, fmt.Errorf("sync windows .syso %s: %w", target, err)
+			}
+			defer func() { _ = restoreSyso() }()
 			if err := runGoBuild(repoRoot, goos, goarch, tags, ldflags, exePath); err != nil {
 				return TargetArtifact{}, err
 			}
+			if err := restoreSyso(); err != nil {
+				return TargetArtifact{}, fmt.Errorf("restore windows .syso %s: %w", target, err)
+			}
+			if err := verifyWindowsPEHasRsrc(exePath); err != nil {
+				return TargetArtifact{}, fmt.Errorf("verify windows icon resources %s: %w", target, err)
+			}
+		}
+		if icoBytes, icoErr := os.ReadFile(filepath.Join(repoRoot, "desktop", "assets", "icon.ico")); icoErr == nil && len(icoBytes) > 0 {
+			if err := os.WriteFile(filepath.Join(stageDir, "icon.ico"), icoBytes, 0o644); err != nil {
+				return TargetArtifact{}, fmt.Errorf("stage icon.ico: %w", err)
+			}
+		} else if !skipBuild {
+			return TargetArtifact{}, fmt.Errorf("missing desktop/assets/icon.ico for Windows packaging: %w", icoErr)
 		}
 		if err := WriteTarGzArchive(archivePath, stageDir, []string{exeName}, exeName); err != nil {
 			return TargetArtifact{}, fmt.Errorf("pack %s: %w", archiveName, err)
@@ -381,9 +411,10 @@ func BuildTargetArtifacts(
 			return TargetArtifact{}, err
 		}
 
-		// Populate macOS app icon from desktop/assets/icon.png (generating AppIcon.icns on macOS)
-		// or fallback to pre-built desktop/icon.icns if present.
-		populateMacAppIcon(repoRoot, resDir)
+		// Populate macOS app icon from desktop/assets/icon.png (lossless 1024px -> AppIcon.icns).
+		if err := populateMacAppIconChecked(repoRoot, resDir); err != nil && !skipBuild {
+			return TargetArtifact{}, fmt.Errorf("populate macOS AppIcon.icns: %w", err)
+		}
 
 		if isDarwinHost() && !skipBuild {
 			if err := codesignMacApp(appDir, signIdentity, notaryProfile); err != nil {
@@ -519,37 +550,159 @@ func renderMacInfoPlist(version string) string {
 }
 
 func populateMacAppIcon(repoRoot, resDir string) {
+	_ = populateMacAppIconChecked(repoRoot, resDir)
+}
+
+func populateMacAppIconChecked(repoRoot, resDir string) error {
 	pngSrc := filepath.Join(repoRoot, "desktop", "assets", "icon.png")
-	if data, err := os.ReadFile(pngSrc); err == nil {
-		_ = os.WriteFile(filepath.Join(resDir, "AppIcon.png"), data, 0o644)
-		if isDarwinHost() {
-			if _, err1 := exec.LookPath("sips"); err1 == nil {
-				if _, err2 := exec.LookPath("iconutil"); err2 == nil {
-					tmpDir, err := os.MkdirTemp("", "fairy-iconset-*")
-					if err == nil {
-						defer os.RemoveAll(tmpDir)
-						iconsetDir := filepath.Join(tmpDir, "AppIcon.iconset")
-						if os.MkdirAll(iconsetDir, 0o755) == nil {
-							for _, sz := range []int{16, 32, 128, 256, 512} {
-								szStr := fmt.Sprintf("%d", sz)
-								sz2Str := fmt.Sprintf("%d", sz*2)
-								_, _ = runExternalCmd("sips", "-z", szStr, szStr, pngSrc, "--out", filepath.Join(iconsetDir, fmt.Sprintf("icon_%dx%d.png", sz, sz)))
-								_, _ = runExternalCmd("sips", "-z", sz2Str, sz2Str, pngSrc, "--out", filepath.Join(iconsetDir, fmt.Sprintf("icon_%dx%d@2x.png", sz, sz)))
-							}
-							_, _ = runExternalCmd("iconutil", "-c", "icns", iconsetDir, "-o", filepath.Join(resDir, "AppIcon.icns"))
-						}
+	icnsDst := filepath.Join(resDir, "AppIcon.icns")
+	data, err := os.ReadFile(pngSrc)
+	if err != nil {
+		iconSrc := filepath.Join(repoRoot, "desktop", "icon.icns")
+		if prebuilt, preErr := os.ReadFile(iconSrc); preErr == nil && bytes.HasPrefix(prebuilt, []byte("icns")) {
+			return os.WriteFile(icnsDst, prebuilt, 0o644)
+		}
+		return fmt.Errorf("read %s: %w", pngSrc, err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, "AppIcon.png"), data, 0o644); err != nil {
+		return fmt.Errorf("write AppIcon.png: %w", err)
+	}
+	if isDarwinHost() {
+		if _, err1 := exec.LookPath("sips"); err1 == nil {
+			if _, err2 := exec.LookPath("iconutil"); err2 == nil {
+				tmpDir, err := os.MkdirTemp("", "fairy-iconset-*")
+				if err != nil {
+					return err
+				}
+				defer os.RemoveAll(tmpDir)
+				iconsetDir := filepath.Join(tmpDir, "AppIcon.iconset")
+				if err := os.MkdirAll(iconsetDir, 0o755); err != nil {
+					return err
+				}
+				for _, sz := range []int{16, 32, 128, 256, 512} {
+					szStr := fmt.Sprintf("%d", sz)
+					sz2Str := fmt.Sprintf("%d", sz*2)
+					if out, err := runExternalCmd("sips", "-z", szStr, szStr, pngSrc, "--out", filepath.Join(iconsetDir, fmt.Sprintf("icon_%dx%d.png", sz, sz))); err != nil {
+						return fmt.Errorf("sips %dx%d failed: %w\n%s", sz, sz, err, string(out))
+					}
+					if out, err := runExternalCmd("sips", "-z", sz2Str, sz2Str, pngSrc, "--out", filepath.Join(iconsetDir, fmt.Sprintf("icon_%dx%d@2x.png", sz, sz))); err != nil {
+						return fmt.Errorf("sips %dx%d@2x failed: %w\n%s", sz, sz, err, string(out))
 					}
 				}
+				if out, err := runExternalCmd("iconutil", "-c", "icns", iconsetDir, "-o", icnsDst); err != nil {
+					return fmt.Errorf("iconutil failed: %w\n%s", err, string(out))
+				}
+				icnsBytes, err := os.ReadFile(icnsDst)
+				if err != nil || !bytes.HasPrefix(icnsBytes, []byte("icns")) {
+					return fmt.Errorf("generated AppIcon.icns is invalid (missing icns magic)")
+				}
+				return nil
 			}
 		}
-		if _, err := os.Stat(filepath.Join(resDir, "AppIcon.icns")); err == nil {
-			return
+	}
+	// Pure-Go .icns fallback for non-macOS CI hosts (real Apple ICNS container with PNG chunks).
+	icnsBytes, err := pngToICNS(data)
+	if err != nil {
+		return fmt.Errorf("pure-Go pngToICNS failed: %w", err)
+	}
+	return os.WriteFile(icnsDst, icnsBytes, 0o644)
+}
+
+func verifyWindowsPEHasRsrc(exePath string) error {
+	f, err := pe.Open(exePath)
+	if err != nil {
+		return fmt.Errorf("open PE %s: %w", exePath, err)
+	}
+	defer f.Close()
+	sec := f.Section(".rsrc")
+	if sec == nil || sec.Size == 0 {
+		return fmt.Errorf("PE %s missing non-empty .rsrc section (Windows icon resources not embedded)", exePath)
+	}
+	return nil
+}
+
+// pngToICNS assembles a valid Apple .icns container with PNG payloads
+// (matching github.com/egoist/mygo/cmd/mygo/icon.go).
+func pngToICNS(src []byte) ([]byte, error) {
+	img, err := png.Decode(bytes.NewReader(src))
+	if err != nil {
+		return nil, err
+	}
+	entries := []struct {
+		kind string
+		size int
+	}{
+		{"ic11", 32}, {"ic12", 64}, {"ic07", 128}, {"ic13", 256}, {"ic08", 256},
+		{"ic14", 512}, {"ic09", 512}, {"ic10", 1024},
+	}
+	var body bytes.Buffer
+	for _, e := range entries {
+		var p bytes.Buffer
+		if err := png.Encode(&p, resizeIconSquare(img, e.size)); err != nil {
+			return nil, err
+		}
+		body.WriteString(e.kind)
+		_ = binary.Write(&body, binary.BigEndian, uint32(p.Len()+8))
+		body.Write(p.Bytes())
+	}
+	var out bytes.Buffer
+	out.WriteString("icns")
+	_ = binary.Write(&out, binary.BigEndian, uint32(body.Len()+8))
+	out.Write(body.Bytes())
+	return out.Bytes(), nil
+}
+
+func resizeIconSquare(img image.Image, size int) *image.NRGBA {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, size, size))
+	if w == 0 || h == 0 {
+		return dst
+	}
+	sx, sy := float64(w)/float64(size), float64(h)/float64(size)
+	at := func(x, y int) (float64, float64, float64, float64) {
+		cx := min(max(x, 0), w-1)
+		cy := min(max(y, 0), h-1)
+		c := color.NRGBAModel.Convert(img.At(b.Min.X+cx, b.Min.Y+cy)).(color.NRGBA)
+		a := float64(c.A)
+		return float64(c.R) * a, float64(c.G) * a, float64(c.B) * a, a
+	}
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			var r, g, bl, a, n float64
+			if sx >= 1 {
+				x0, x1 := int(float64(x)*sx), max(int(float64(x+1)*sx), int(float64(x)*sx)+1)
+				y0, y1 := int(float64(y)*sy), max(int(float64(y+1)*sy), int(float64(y)*sy)+1)
+				for yy := y0; yy < y1; yy++ {
+					for xx := x0; xx < x1; xx++ {
+						cr, cg, cb, ca := at(xx, yy)
+						r, g, bl, a, n = r+cr, g+cg, bl+cb, a+ca, n+1
+					}
+				}
+			} else {
+				fx, fy := (float64(x)+0.5)*sx-0.5, (float64(y)+0.5)*sy-0.5
+				x0, y0 := int(math.Floor(fx)), int(math.Floor(fy))
+				dx, dy := fx-float64(x0), fy-float64(y0)
+				for _, pt := range [4]struct {
+					x, y int
+					wt   float64
+				}{{x0, y0, (1 - dx) * (1 - dy)}, {x0 + 1, y0, dx * (1 - dy)}, {x0, y0 + 1, (1 - dx) * dy}, {x0 + 1, y0 + 1, dx * dy}} {
+					cr, cg, cb, ca := at(pt.x, pt.y)
+					r, g, bl, a, n = r+cr*pt.wt, g+cg*pt.wt, bl+cb*pt.wt, a+ca*pt.wt, n+pt.wt
+				}
+			}
+			if a == 0 {
+				continue
+			}
+			dst.SetNRGBA(x, y, color.NRGBA{
+				R: uint8(r/a + 0.5),
+				G: uint8(g/a + 0.5),
+				B: uint8(bl/a + 0.5),
+				A: uint8(a/n + 0.5),
+			})
 		}
 	}
-	iconSrc := filepath.Join(repoRoot, "desktop", "icon.icns")
-	if data, err := os.ReadFile(iconSrc); err == nil {
-		_ = os.WriteFile(filepath.Join(resDir, "AppIcon.icns"), data, 0o644)
-	}
+	return dst
 }
 
 func codesignMacApp(appDir, signIdentity, notaryProfile string) error {

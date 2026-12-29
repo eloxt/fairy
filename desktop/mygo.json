@@ -17,6 +17,7 @@
     }
   },
   "windows": {
+    "icon": "assets/icon.ico",
     "installDirName": "Fairy"
   }
 }
