@@ -364,39 +364,14 @@ func (r *QueryRewriter) now() time.Time {
 
 // LoadPolicy loads system_settings['memory_v3_policy'] with safe defaults.
 func (r *QueryRewriter) LoadPolicy(ctx context.Context) store.MemoryV3PolicyConfig {
-	cfg := store.DefaultMemoryV3Policy()
 	if r == nil || r.store == nil {
-		return cfg
+		return store.DefaultMemoryV3Policy()
 	}
 	rec, ok, err := r.store.GetSetting(ctx, "memory_v3_policy")
 	if err != nil || !ok || len(rec.ValueJSON) == 0 {
-		return cfg
+		return store.DefaultMemoryV3Policy()
 	}
-	var parsed store.MemoryV3PolicyConfig
-	if err := json.Unmarshal(rec.ValueJSON, &parsed); err != nil {
-		return cfg
-	}
-	if parsed.ProceduralMaxCount > 0 {
-		cfg.ProceduralMaxCount = parsed.ProceduralMaxCount
-	}
-	if parsed.ProceduralMaxTokens > 0 {
-		cfg.ProceduralMaxTokens = parsed.ProceduralMaxTokens
-	}
-	cfg.QueryRewriteEnabled = parsed.QueryRewriteEnabled
-	if parsed.QueryRewriteTimeoutMs > 0 {
-		cfg.QueryRewriteTimeoutMs = parsed.QueryRewriteTimeoutMs
-	}
-	if parsed.QueryRewriteCBThreshold > 0 {
-		cfg.QueryRewriteCBThreshold = parsed.QueryRewriteCBThreshold
-	}
-	if parsed.QueryRewriteCBCooldownMins > 0 {
-		cfg.QueryRewriteCBCooldownMins = parsed.QueryRewriteCBCooldownMins
-	}
-	cfg.QueryRewriteFallbackToMain = parsed.QueryRewriteFallbackToMain
-	if parsed.BackfillBatchSize > 0 {
-		cfg.BackfillBatchSize = parsed.BackfillBatchSize
-	}
-	return cfg
+	return store.ParseMemoryV3Policy(rec.ValueJSON)
 }
 
 // Rewrite executes the gated, same-language query rewrite pipeline.

@@ -1144,12 +1144,12 @@ func ResolveCarryoverSummary(
 		return base, "preheated"
 	}
 
-	// Priority 2: Existing V2.7 Checkpoint Compaction summary.
+	// Priority 2: Existing V2.7/V2.14 Checkpoint Compaction summary (compressed to compact 4-line if structured).
 	if oldSeg != nil && strings.TrimSpace(oldSeg.CompactionSummary) != "" {
-		return truncateToTokens(strings.TrimSpace(oldSeg.CompactionSummary), maxTokens), "checkpoint_compaction"
+		return CompressCheckpointToCompactFourLines(oldSeg.CompactionSummary, maxTokens), "checkpoint_compaction"
 	}
 
-	// Priority 3: Pure-Go deterministic fallback from recent regular turns + todos + identifiers.
+	// Priority 3: Pure-Go deterministic compact 4-line fallback with real [msg:...]/[att:...] pointers.
 	return buildDeterministicCarryoverSummary(activeHistory, attByMsgID, maxTokens), "deterministic_fallback"
 }
 
@@ -1166,69 +1166,24 @@ func buildDeterministicCarryoverSummary(
 		return ""
 	}
 
-	var rawCorpus strings.Builder
-	var bodyLines []string
-	for _, m := range recent {
-		line := formatSanitizedMessageForRouter(m, attByMsgID[m.ID], 160)
-		if line == "" {
-			continue
-		}
-		if rawCorpus.Len() > 0 {
-			rawCorpus.WriteByte('\n')
-		}
-		rawCorpus.WriteString(line)
-		bodyLines = append(bodyLines, string(m.Role)+": "+line)
-	}
-	body := strings.TrimSpace(strings.Join(bodyLines, "\n"))
-
-	// Collect latest unfinished todos across regular interactive messages in segment history
-	// (ignoring unattended scheduled/system broadcasts).
-	var latestTodos []summaryutil.TodoItem
+	var latestTodos []protocol.TodoItemDTO
 	for i := len(history) - 1; i >= 0; i-- {
 		if !isRegularInteractiveMessage(history[i]) {
 			continue
 		}
 		if len(history[i].TodoItems) > 0 {
-			latestTodos = make([]summaryutil.TodoItem, len(history[i].TodoItems))
-			for j, td := range history[i].TodoItems {
-				latestTodos[j] = summaryutil.TodoItem{
-					Status: string(td.Status),
-					Title:  td.Title,
-				}
-			}
+			latestTodos = history[i].TodoItems
 			break
 		}
 	}
 
+	var rawCorpus strings.Builder
+	for _, m := range recent {
+		if line := formatSanitizedMessageForRouter(m, attByMsgID[m.ID], 160); line != "" {
+			rawCorpus.WriteString(line)
+			rawCorpus.WriteByte('\n')
+		}
+	}
 	ids := summaryutil.ExtractIdentifiers(rawCorpus.String())
-
-	// Build anchor tails first so budget trimming never silently discards unfinished todos or critical handles.
-	todoTail := summaryutil.EnsureActiveTodosInSummary("", latestTodos)
-	idTail := summaryutil.EnsureIdentifiersInSummary(todoTail, ids)
-	anchorTail := strings.TrimSpace(idTail)
-
-	if anchorTail == "" {
-		return truncateToTokens(body, maxTokens)
-	}
-
-	// Filter out todos/identifiers already present in body when combining.
-	combined := summaryutil.EnsureActiveTodosInSummary(body, latestTodos)
-	combined = summaryutil.EnsureIdentifiersInSummary(combined, ids)
-	if store.EstimateTokens(combined) <= maxTokens {
-		return combined
-	}
-
-	// Trim body while preserving active_todos & identifiers within maxTokens.
-	tailTokens := store.EstimateTokens(anchorTail)
-	if tailTokens >= maxTokens {
-		return truncateToTokens(anchorTail, maxTokens)
-	}
-	bodyBudget := maxTokens - tailTokens - 2
-	if bodyBudget < 20 {
-		return truncateToTokens(anchorTail, maxTokens)
-	}
-	trimmedBody := truncateToTokens(body, bodyBudget)
-	out := summaryutil.EnsureActiveTodosInSummary(trimmedBody, latestTodos)
-	out = summaryutil.EnsureIdentifiersInSummary(out, ids)
-	return truncateToTokens(out, maxTokens)
+	return BuildDeterministicFourLineSummary(recent, attByMsgID, "", latestTodos, ids, maxTokens)
 }

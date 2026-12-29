@@ -19,6 +19,7 @@ var (
 		"最早是怎么", "过去", "早先", "最初", "历次", "变更历史",
 		"改过", "换过", "搬过", "以前住", "之前住", "以前在", "之前在",
 		"原来在", "原先在", "历史版本",
+		"上次", "上回", "前几天", "那次", "记不记得", "还记得吗", "还记得",
 	}
 
 	reENHistoryIntentSignals = []*regexp.Regexp{
@@ -29,6 +30,7 @@ var (
 		regexp.MustCompile(`(?i)\bbefore we\b`),
 		regexp.MustCompile(`(?i)\bbefore i changed\b`),
 		regexp.MustCompile(`(?i)\blast year\b`),
+		regexp.MustCompile(`(?i)\blast time\b`),
 		regexp.MustCompile(`(?i)\bin the past\b`),
 		regexp.MustCompile(`(?i)\bhistory of\b`),
 		regexp.MustCompile(`(?i)\bhow did .{1,40} change\b`),
@@ -37,6 +39,10 @@ var (
 		regexp.MustCompile(`(?i)\bearlier version\b`),
 		regexp.MustCompile(`(?i)\bevolution of\b`),
 		regexp.MustCompile(`(?i)\bwhat changed\b`),
+		regexp.MustCompile(`(?i)\bdo you remember\b`),
+		regexp.MustCompile(`(?i)\bremember when\b`),
+		regexp.MustCompile(`(?i)\bearlier today\b`),
+		regexp.MustCompile(`(?i)\bthe other day\b`),
 	}
 )
 

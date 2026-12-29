@@ -664,7 +664,7 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 	return hits, rows.Err()
 }
 
-const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, loaded_tools, tool_outputs_cleared_through, compacted_through_seq, compaction_summary, compaction_state, compaction_count, last_prompt_input_tokens, last_prompt_est_tokens, last_prompt_was_compacted, tool_clear_marks, procedural_snapshot, ended_at, last_user_interaction_at, preheated_summary, preheated_through_seq, preheated_at, carryover_summary, routing_meta, status, created_at, updated_at`
+const segmentSelectCols = `id::text, bot_id::text, user_id::text, start_seq, end_seq, summary, key_entities, embedding::text, loaded_tools, tool_outputs_cleared_through, compacted_through_seq, compaction_summary, compaction_state, compaction_count, pending_compaction_summary, pending_compacted_through_seq, pending_compaction_created_at, last_prompt_input_tokens, last_prompt_est_tokens, last_prompt_was_compacted, tool_clear_marks, procedural_snapshot, ended_at, last_user_interaction_at, preheated_summary, preheated_through_seq, preheated_at, carryover_summary, routing_meta, status, created_at, updated_at`
 
 func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
 	var seg TopicSegment
@@ -677,6 +677,7 @@ func scanTopicSegment(row pgx.Row) (TopicSegment, error) {
 		&seg.ID, &seg.BotID, &seg.UserID, &seg.StartSeq, &seg.EndSeq,
 		&seg.Summary, &seg.KeyEntities, &vecStr, &loadedRaw, &seg.ToolOutputsClearedThrough,
 		&seg.CompactedThroughSeq, &seg.CompactionSummary, &seg.CompactionState, &seg.CompactionCount,
+		&seg.PendingCompactionSummary, &seg.PendingCompactedThroughSeq, &seg.PendingCompactionCreatedAt,
 		&seg.LastPromptInputTokens, &seg.LastPromptEstTokens, &seg.LastPromptWasCompacted, &clearMarksRaw,
 		&seg.ProceduralSnapshot, &seg.EndedAt, &seg.LastUserInteractionAt,
 		&seg.PreheatedSummary, &seg.PreheatedThroughSeq, &seg.PreheatedAt,
@@ -864,6 +865,18 @@ func (s *PostgresStore) UpdateTopicSegment(ctx context.Context, seg TopicSegment
 		    END,
 		    carryover_summary = CASE WHEN $25 <> '' THEN $25 ELSE carryover_summary END,
 		    routing_meta = CASE WHEN $26::jsonb <> '{}'::jsonb THEN $26::jsonb ELSE routing_meta END,
+		    pending_compaction_summary = CASE
+		        WHEN status = 'closed' OR $19 = 'closed' THEN ''
+		        ELSE pending_compaction_summary
+		    END,
+		    pending_compacted_through_seq = CASE
+		        WHEN status = 'closed' OR $19 = 'closed' THEN 0
+		        ELSE pending_compacted_through_seq
+		    END,
+		    pending_compaction_created_at = CASE
+		        WHEN status = 'closed' OR $19 = 'closed' THEN NULL
+		        ELSE pending_compaction_created_at
+		    END,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid
 		RETURNING `+segmentSelectCols,
@@ -1587,7 +1600,7 @@ func (s *PostgresStore) EnqueueJob(ctx context.Context, job BGJob) (BGJob, error
 		switch job.Kind {
 		case JobKindMemoryExtract:
 			job.MaxAttempts = 5
-		case JobKindTopicPreheat:
+		case JobKindTopicPreheat, JobKindContextPrecompact:
 			job.MaxAttempts = 2
 		default:
 			job.MaxAttempts = 3

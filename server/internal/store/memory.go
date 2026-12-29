@@ -116,7 +116,7 @@ func newMemState() *memState {
 			},
 			"memory_v3_policy": {
 				Key:       "memory_v3_policy",
-				ValueJSON: []byte(`{"procedural_max_count":15,"procedural_max_tokens":600,"query_rewrite_enabled":true,"query_rewrite_timeout_ms":1500,"query_rewrite_cb_threshold":3,"query_rewrite_cb_cooldown_minutes":30,"query_rewrite_fallback_to_main":false,"backfill_batch_size":200}`),
+				ValueJSON: []byte(`{"procedural_max_count":15,"procedural_max_tokens":600,"query_rewrite_enabled":true,"query_rewrite_timeout_ms":1500,"query_rewrite_cb_threshold":3,"query_rewrite_cb_cooldown_minutes":30,"query_rewrite_fallback_to_main":false,"backfill_batch_size":200,"recall_light_gate_enabled":true}`),
 				UpdatedAt: now,
 			},
 			SettingKeyIdleTopicRoutingPolicy: {

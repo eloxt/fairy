@@ -85,6 +85,9 @@ func (m *MemoryStore) SwitchTopicSegmentAtomic(
 		cur.Status = TopicSegmentClosed
 		cur.EndSeq = closedEndSeq
 		cur.EndedAt = &endedAt
+		cur.PendingCompactionSummary = ""
+		cur.PendingCompactedThroughSeq = 0
+		cur.PendingCompactionCreatedAt = nil
 		cur.UpdatedAt = now
 		m.state.topicSegments[cur.ID] = cloneTopicSegment(cur)
 	}

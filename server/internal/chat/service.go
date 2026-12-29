@@ -825,6 +825,20 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, userMsgID str
 			supersededEvents = append(supersededEvents, supersededEvent{seq: seq, dto: supDTO})
 		}
 
+		// V2.14 AC-5: Invalidate any pending pre-compaction snapshot overlapping the retried turn
+		// (userMsg.Seq or any superseded assistant reply with seq > userMsg.Seq) atomically inside InTx.
+		targetSegID := ""
+		if userMsg.TopicSegmentID != nil && strings.TrimSpace(*userMsg.TopicSegmentID) != "" {
+			targetSegID = strings.TrimSpace(*userMsg.TopicSegmentID)
+		} else if openSeg, segErr := tx.GetOpenTopicSegment(ctx, userID, bot.ID); segErr == nil && openSeg != nil {
+			targetSegID = openSeg.ID
+		}
+		if targetSegID != "" {
+			if txErr := tx.ClearPendingCompaction(ctx, userID, bot.ID, targetSegID, userMsg.Seq); txErr != nil {
+				return txErr
+			}
+		}
+
 		parentID := userMsg.ID
 		var txErr error
 		assistantPlaceholder, txErr = tx.CreateMessage(ctx, store.Message{
@@ -1891,10 +1905,12 @@ func (s *Service) finishTurnResult(
 
 		// V2.9: advance authoritative interactive clock and enqueue debounced background topic_preheat
 		// (strictly skipped for unattended/scheduled runs).
+		// V2.14: evaluate 70% waterline post-turn and enqueue asynchronous context_precompact.
 		if source != protocol.ToolApprovalSourceScheduled && assistantMsg.TopicSegmentID != nil && strings.TrimSpace(*assistantMsg.TopicSegmentID) != "" {
 			segID := strings.TrimSpace(*assistantMsg.TopicSegmentID)
 			_ = s.store.UpdateTopicSegmentLastUserInteraction(bgCtx, bot.UserID, bot.ID, segID, finNow)
 			s.scheduleTopicPreheat(bgCtx, bot.UserID, bot.ID, segID)
+			s.scheduleContextPrecompact(bgCtx, bot, segID)
 		}
 
 		// Schedule asynchronous memory_extract job BEFORE publishing done / marking finished
@@ -2187,6 +2203,90 @@ func (s *Service) scheduleTopicPreheat(ctx context.Context, userID, botID, segme
 		DedupeKey:   "topic_preheat:" + segmentID,
 		Payload:     payload,
 		RunAfter:    runAfter,
+		MaxAttempts: 2,
+	})
+}
+
+func (s *Service) scheduleContextPrecompact(ctx context.Context, bot store.Bot, segmentID string) {
+	userID := strings.TrimSpace(bot.UserID)
+	botID := strings.TrimSpace(bot.ID)
+	segmentID = strings.TrimSpace(segmentID)
+	if userID == "" || botID == "" || segmentID == "" {
+		return
+	}
+
+	seg, err := s.store.GetTopicSegmentByID(ctx, userID, segmentID)
+	if err != nil {
+		return
+	}
+	state := strings.TrimSpace(seg.CompactionState)
+	if state == "" {
+		state = store.CompactionStateNormal
+	}
+	if seg.Status != store.TopicSegmentOpen || state != store.CompactionStateNormal || seg.LastPromptWasCompacted {
+		return
+	}
+
+	// V2.12 cost red line short-circuit: never enqueue background pre-compaction when no auxiliary model exists.
+	if _, ok := store.ResolveBackgroundSummaryModel(ctx, s.store); !ok {
+		return
+	}
+
+	model, err := s.resolveBotModel(ctx, bot)
+	if err != nil {
+		return
+	}
+	ceiling := chatctx.ResolveCompactionCeiling(ctx, s.store)
+	budgets := chatctx.ComputeCompactionBudgets(model.ContextWindow, model.MaxOutputTokens, ceiling)
+
+	wireRatio := chatctx.ComputeWireToEstimateRatio(seg.LastPromptInputTokens, seg.LastPromptEstTokens)
+	calibratedEst := int(float64(seg.LastPromptEstTokens) * wireRatio)
+	if seg.LastPromptInputTokens < int64(budgets.PrecompactTriggerTokens) && calibratedEst < budgets.PrecompactTriggerTokens {
+		return
+	}
+
+	// Anti-token-burn debounce: if a valid pending snapshot already exists, only re-enqueue when
+	// enough new turns or tokens accumulated since pending_compacted_through_seq.
+	if seg.PendingCompactedThroughSeq > seg.CompactedThroughSeq && strings.TrimSpace(seg.PendingCompactionSummary) != "" {
+		newerMsgs, mErr := s.store.ListMessagesBySeqRange(ctx, userID, botID, seg.PendingCompactedThroughSeq+1, 0)
+		if mErr != nil {
+			return
+		}
+		deltaTurns := 0
+		deltaTokens := 0
+		for _, m := range newerMsgs {
+			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+				continue
+			}
+			if m.TopicSegmentID != nil && strings.TrimSpace(*m.TopicSegmentID) != "" && *m.TopicSegmentID != seg.ID {
+				continue
+			}
+			if m.Role == protocol.MessageRoleUser {
+				deltaTurns++
+			}
+			tok := m.TokenCount
+			if tok <= 0 {
+				tok = store.EstimateTokens(m.Content)
+			}
+			deltaTokens += tok
+		}
+		if deltaTurns < chatctx.PrecompactRefreshMinDeltaTurns && deltaTokens < chatctx.PrecompactRefreshMinDeltaTokens {
+			return
+		}
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"user_id":           userID,
+		"bot_id":            botID,
+		"segment_id":        segmentID,
+		"context_window":    model.ContextWindow,
+		"max_output_tokens": model.MaxOutputTokens,
+	})
+	_, _ = s.store.EnqueueJob(ctx, store.BGJob{
+		Kind:        store.JobKindContextPrecompact,
+		DedupeKey:   "context_precompact:" + segmentID,
+		Payload:     payload,
+		RunAfter:    s.now(),
 		MaxAttempts: 2,
 	})
 }

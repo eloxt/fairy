@@ -516,6 +516,17 @@ func (m *MemoryStore) UpdateTopicSegment(_ context.Context, seg TopicSegment) (T
 	} else {
 		seg.RoutingMeta = normalizedMeta
 	}
+	if seg.Status == TopicSegmentClosed {
+		seg.PendingCompactionSummary = ""
+		seg.PendingCompactedThroughSeq = 0
+		seg.PendingCompactionCreatedAt = nil
+	} else {
+		// Protect asynchronously written pending_compaction_* from stale open-segment snapshot writes
+		// (e.g. routine end_seq advancement in Assembler.Assemble).
+		seg.PendingCompactionSummary = existing.PendingCompactionSummary
+		seg.PendingCompactedThroughSeq = existing.PendingCompactedThroughSeq
+		seg.PendingCompactionCreatedAt = existing.PendingCompactionCreatedAt
+	}
 	seg.SearchTokens = topicSegmentSearchTokensForMemoryStore(seg.Summary, seg.KeyEntities)
 	seg.UpdatedAt = now
 	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
@@ -1091,7 +1102,7 @@ func (m *MemoryStore) EnqueueJob(_ context.Context, job BGJob) (BGJob, error) {
 		switch job.Kind {
 		case JobKindMemoryExtract:
 			job.MaxAttempts = 5
-		case JobKindTopicPreheat:
+		case JobKindTopicPreheat, JobKindContextPrecompact:
 			job.MaxAttempts = 2
 		default:
 			job.MaxAttempts = 3

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -55,16 +56,18 @@ const (
 	JobKindSearchTokensBackfill BGJobKind = "search_tokens_backfill"
 )
 
-// MemoryV3PolicyConfig mirrors system_settings['memory_v3_policy'] seeded in migration 0016.
+// MemoryV3PolicyConfig mirrors system_settings['memory_v3_policy'] seeded in migration 0016
+// and extended with recall_light_gate_enabled in migration 0021 (V2.14).
 type MemoryV3PolicyConfig struct {
-	ProceduralMaxCount          int  `json:"procedural_max_count"`
-	ProceduralMaxTokens         int  `json:"procedural_max_tokens"`
-	QueryRewriteEnabled         bool `json:"query_rewrite_enabled"`
-	QueryRewriteTimeoutMs       int  `json:"query_rewrite_timeout_ms"`
-	QueryRewriteCBThreshold     int  `json:"query_rewrite_cb_threshold"`
-	QueryRewriteCBCooldownMins  int  `json:"query_rewrite_cb_cooldown_minutes"`
-	QueryRewriteFallbackToMain  bool `json:"query_rewrite_fallback_to_main"`
-	BackfillBatchSize           int  `json:"backfill_batch_size"`
+	ProceduralMaxCount         int  `json:"procedural_max_count"`
+	ProceduralMaxTokens        int  `json:"procedural_max_tokens"`
+	QueryRewriteEnabled        bool `json:"query_rewrite_enabled"`
+	QueryRewriteTimeoutMs      int  `json:"query_rewrite_timeout_ms"`
+	QueryRewriteCBThreshold    int  `json:"query_rewrite_cb_threshold"`
+	QueryRewriteCBCooldownMins int  `json:"query_rewrite_cb_cooldown_minutes"`
+	QueryRewriteFallbackToMain bool `json:"query_rewrite_fallback_to_main"`
+	BackfillBatchSize          int  `json:"backfill_batch_size"`
+	RecallLightGateEnabled     bool `json:"recall_light_gate_enabled"`
 }
 
 func DefaultMemoryV3Policy() MemoryV3PolicyConfig {
@@ -77,7 +80,40 @@ func DefaultMemoryV3Policy() MemoryV3PolicyConfig {
 		QueryRewriteCBCooldownMins: 30,
 		QueryRewriteFallbackToMain: false,
 		BackfillBatchSize:          200,
+		RecallLightGateEnabled:     true,
 	}
+}
+
+// ParseMemoryV3Policy unmarshals raw JSON onto DefaultMemoryV3Policy() so that omitted
+// boolean keys (such as recall_light_gate_enabled on legacy rows) preserve their safe
+// default (true), while an explicit JSON false override is honored faithfully.
+func ParseMemoryV3Policy(raw []byte) MemoryV3PolicyConfig {
+	cfg := DefaultMemoryV3Policy()
+	if len(raw) == 0 {
+		return cfg
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return DefaultMemoryV3Policy()
+	}
+	if cfg.ProceduralMaxCount <= 0 {
+		cfg.ProceduralMaxCount = 15
+	}
+	if cfg.ProceduralMaxTokens <= 0 {
+		cfg.ProceduralMaxTokens = 600
+	}
+	if cfg.QueryRewriteTimeoutMs <= 0 {
+		cfg.QueryRewriteTimeoutMs = 1500
+	}
+	if cfg.QueryRewriteCBThreshold <= 0 {
+		cfg.QueryRewriteCBThreshold = 3
+	}
+	if cfg.QueryRewriteCBCooldownMins <= 0 {
+		cfg.QueryRewriteCBCooldownMins = 30
+	}
+	if cfg.BackfillBatchSize <= 0 {
+		cfg.BackfillBatchSize = 200
+	}
+	return cfg
 }
 
 // MemoryExtractHealthRecord is persisted in system_settings['memory_extract_health']

@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -42,15 +43,7 @@ const (
 	topicCompactFallbackLineMaxRunes = 160
 )
 
-const topicPreheatSystemPrompt = `You are Fairy's lightweight background conversation summarizer.
-Summarize the active conversation segment into a concise handover brief (<= 250 tokens) in the same language as the conversation so a future fresh topic segment can retain essential context without loading full history.
-Organize concisely when applicable:
-- 当前诉求 / Goal
-- 已完成 / Completed
-- 未完成与下一步 / Pending & Next Steps (must retain all unfinished items from <active_todos>)
-- 关键事实 / Key Facts & Decisions
-Preserve all exact opaque identifiers from <identifiers> (URLs, file paths, UUIDs, issue/PR IDs, overflow ref_ids, commit hashes) verbatim when relevant.
-Output ONLY the concise summary text (no markdown fences, no preamble).`
+const topicPreheatSystemPrompt = chatctx.CompactFourLineSystemPrompt
 
 // TopicPreheatLockKey returns the canonical StateCache lock key for segmentID.
 func TopicPreheatLockKey(segmentID string) string {
@@ -263,18 +256,47 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 	}
 
 	var (
-		latestTodos []protocol.TodoItemDTO
-		lines       = make([]string, 0, len(regularMsgs))
+		latestTodos                  []protocol.TodoItemDTO
+		lines                        = make([]string, 0, len(regularMsgs))
+		pureLines                    = make([]string, 0, len(regularMsgs))
+		allowedMsgIDs, allowedAttIDs = chatctx.ExtractValidatedPointerIDs(seg.CompactionSummary)
 	)
+	loc, _ := chatctx.LoadLocationOrDefault("")
 	for _, m := range regularMsgs {
+		if m.ID != "" {
+			allowedMsgIDs[m.ID] = struct{}{}
+		}
 		if len(m.TodoItems) > 0 {
 			latestTodos = m.TodoItems
 		}
 		lineContent := extractPureMessageLine(m, attMap[m.ID])
-		if lineContent == "" {
+		if lineContent != "" {
+			pureLines = append(pureLines, lineContent)
+		}
+		var attPtrParts []string
+		for _, att := range attMap[m.ID] {
+			if att.ID != "" {
+				allowedAttIDs[att.ID] = struct{}{}
+				attPtrParts = append(attPtrParts, chatctx.FormatAttachmentPointer(att.ID, att.Filename))
+			}
+		}
+		if lineContent == "" && len(attPtrParts) == 0 {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("%s: %s", m.Role, lineContent))
+		msgPtr := chatctx.FormatMessagePointer(m.ID, m.CreatedAt, loc)
+		var line strings.Builder
+		if msgPtr != "" {
+			line.WriteString(msgPtr)
+			line.WriteByte(' ')
+		}
+		line.WriteString(string(m.Role))
+		line.WriteString(": ")
+		line.WriteString(lineContent)
+		if len(attPtrParts) > 0 {
+			line.WriteByte(' ')
+			line.WriteString(strings.Join(attPtrParts, " "))
+		}
+		lines = append(lines, strings.TrimSpace(line.String()))
 	}
 	transcriptText := joinRecentLinesWithinTokens(lines, topicPreheatTranscriptMaxTokens)
 	earlierSummary := truncateToTokens(strings.TrimSpace(seg.CompactionSummary), topicPreheatEarlierSummaryMaxTokens)
@@ -294,7 +316,9 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 	if transcriptText != "" {
 		promptBuilder.WriteString(transcriptText)
 		promptBuilder.WriteByte('\n')
-		anchorSource.WriteString(transcriptText)
+	}
+	if len(pureLines) > 0 {
+		anchorSource.WriteString(strings.Join(pureLines, "\n"))
 	}
 
 	identifiers := summaryutil.ExtractIdentifiers(anchorSource.String())
@@ -320,9 +344,9 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 		return errors.New(sanitized)
 	}
 
-	parsedSummary, _ := parseTopicCompactResponse(rawText)
+	parsedSummary, _ := parseTopicCompactResponse(chatctx.StripReasoningScratchpad(rawText))
 	if strings.TrimSpace(parsedSummary) == "" {
-		parsedSummary = strings.TrimSpace(stripCodeFence(rawText))
+		parsedSummary = strings.TrimSpace(chatctx.StripReasoningScratchpad(rawText))
 	}
 	if strings.TrimSpace(parsedSummary) == "" {
 		parseErr := fmt.Errorf("%w: empty topic_preheat output", memory.ErrExtractParse)
@@ -335,6 +359,17 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 			"error", sanitized,
 		)
 		return errors.New(sanitized)
+	}
+	parsedSummary, ptrStats := chatctx.ValidateAndSanitizeSummaryPointers(parsedSummary, allowedMsgIDs, allowedAttIDs, chatctx.MaxCompactSummaryPointers)
+	if ptrStats.StrippedHallucinated > 0 {
+		w.logger.Warn("summary_pointers_sanitized",
+			"user_id", payload.UserID,
+			"bot_id", payload.BotID,
+			"segment_id", payload.SegmentID,
+			"source", "topic_preheat",
+			"kept", ptrStats.Kept,
+			"stripped_hallucinated", ptrStats.StrippedHallucinated,
+		)
 	}
 
 	finalSummary := fitSummaryWithinTokenBudget(parsedSummary, latestTodos, identifiers, policy.CarryoverMaxTokens)
@@ -678,7 +713,8 @@ func buildDeterministicCompactSummary(
 		return fitSummaryWithinTokenBudget(pre, latestTodos, identifiers, maxTokens)
 	}
 	if comp := strings.TrimSpace(seg.CompactionSummary); comp != "" {
-		return fitSummaryWithinTokenBudget(comp, latestTodos, identifiers, maxTokens)
+		compact := chatctx.CompressCheckpointToCompactFourLines(comp, maxTokens)
+		return fitSummaryWithinTokenBudget(compact, latestTodos, identifiers, maxTokens)
 	}
 
 	candidates := make([]store.Message, 0, len(msgs))
@@ -695,27 +731,8 @@ func buildDeterministicCompactSummary(
 			candidates = append(candidates, m)
 		}
 	}
-	if len(candidates) > 4 {
-		candidates = candidates[len(candidates)-4:]
+	if len(candidates) > 6 {
+		candidates = candidates[len(candidates)-6:]
 	}
-
-	lines := make([]string, 0, len(candidates))
-	var pureBuf strings.Builder
-	for _, m := range candidates {
-		line := extractPureMessageLine(m, attMap[m.ID])
-		if line == "" {
-			continue
-		}
-		pureBuf.WriteString(line)
-		pureBuf.WriteByte('\n')
-		lines = append(lines, fmt.Sprintf("%s: %s", m.Role, truncateRunes(line, topicCompactFallbackLineMaxRunes)))
-	}
-	if len(lines) == 0 && len(latestTodos) == 0 && len(identifiers) == 0 {
-		return ""
-	}
-	mergedIDs := identifiers
-	if len(mergedIDs) == 0 {
-		mergedIDs = summaryutil.ExtractIdentifiers(pureBuf.String())
-	}
-	return fitSummaryWithinTokenBudget(strings.Join(lines, "\n"), latestTodos, mergedIDs, maxTokens)
+	return chatctx.BuildDeterministicFourLineSummary(candidates, attMap, "", latestTodos, identifiers, maxTokens)
 }

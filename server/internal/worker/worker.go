@@ -297,6 +297,8 @@ func (w *Worker) ProcessOne(ctx context.Context, now time.Time) (bool, error) {
 		execErr = w.handleTopicCompact(ctx, *job, now)
 	case store.JobKindTopicPreheat:
 		execErr = w.handleTopicPreheat(ctx, *job, now)
+	case store.JobKindContextPrecompact:
+		execErr = w.handleContextPrecompact(ctx, *job, now)
 	case store.JobKindMemoryEmbed:
 		execErr = w.handleMemoryEmbed(ctx, *job)
 	case store.JobKindTTLSweep:
@@ -791,11 +793,17 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 	}
 
 	var transcript strings.Builder
+	var pureCorpus strings.Builder
 	var latestTodos []protocol.TodoItemDTO
 	var maxRegularSeq int64
+	allowedMsgIDs, allowedAttIDs := chatctx.ExtractValidatedPointerIDs(seg.CompactionSummary)
+	loc, _ := chatctx.LoadLocationOrDefault("")
 	for _, m := range msgs {
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
+		}
+		if m.ID != "" {
+			allowedMsgIDs[m.ID] = struct{}{}
 		}
 		if isRegularInteractiveMessage(m) {
 			if m.Seq > maxRegularSeq {
@@ -805,11 +813,30 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 				latestTodos = m.TodoItems
 			}
 		}
-		lineContent := strings.TrimSpace(m.Content)
+		pureContent := strings.TrimSpace(memory.ExtractPureUserText(m.Content))
+		lineContent := pureContent
+		if pureContent != "" {
+			pureCorpus.WriteString(pureContent)
+			pureCorpus.WriteByte('\n')
+		}
 		if atts := attMap[m.ID]; len(atts) > 0 {
 			placeholders := make([]string, 0, len(atts))
 			for _, att := range atts {
-				if ph := strings.TrimSpace(att.SummaryPlaceholder); ph != "" {
+				if att.ID != "" {
+					allowedAttIDs[att.ID] = struct{}{}
+				}
+				attPtr := chatctx.FormatAttachmentPointer(att.ID, att.Filename)
+				ph := strings.TrimSpace(att.SummaryPlaceholder)
+				if ph != "" {
+					pureCorpus.WriteString(ph)
+					pureCorpus.WriteByte('\n')
+				}
+				switch {
+				case attPtr != "" && ph != "":
+					placeholders = append(placeholders, attPtr+" "+ph)
+				case attPtr != "":
+					placeholders = append(placeholders, attPtr)
+				case ph != "":
 					placeholders = append(placeholders, ph)
 				}
 			}
@@ -824,13 +851,18 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		if lineContent == "" {
 			continue
 		}
-		transcript.WriteString(fmt.Sprintf("%s: %s\n", m.Role, lineContent))
+		msgPtr := chatctx.FormatMessagePointer(m.ID, m.CreatedAt, loc)
+		if msgPtr != "" {
+			transcript.WriteString(fmt.Sprintf("%s %s: %s\n", msgPtr, m.Role, lineContent))
+		} else {
+			transcript.WriteString(fmt.Sprintf("%s: %s\n", m.Role, lineContent))
+		}
 	}
 
 	botID := payload.BotID
 	jobID := job.ID
 	policy := w.loadIdleTopicRoutingPolicy(ctx)
-	identifiers := ExtractIdentifiers(transcript.String())
+	identifiers := ExtractIdentifiers(pureCorpus.String())
 
 	// V2.9 zero-cost preheat reuse: when preheated_summary already covers through all regular
 	// interactive messages in the segment (ignoring trailing unattended scheduled broadcasts),
@@ -842,7 +874,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 	}
 	if pre := strings.TrimSpace(seg.PreheatedSummary); pre != "" && seg.EndSeq > 0 && seg.PreheatedThroughSeq >= effectiveEndSeq {
 		seg.Summary = pre
-		seg.KeyEntities = mergeCompactEntities(seg.KeyEntities, ExtractIdentifiers(pre+"\n"+transcript.String()))
+		seg.KeyEntities = mergeCompactEntities(seg.KeyEntities, ExtractIdentifiers(pre+"\n"+pureCorpus.String()))
 		seg.Status = store.TopicSegmentClosed
 		if w.router != nil && seg.Summary != "" {
 			if vecs, embErr := w.router.EmbedAndBill(ctx, payload.UserID, &botID, &jobID, []string{seg.Summary}); embErr == nil && len(vecs) > 0 {
@@ -878,7 +910,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 			return nil
 		}
 		seg.Summary = fallback
-		seg.KeyEntities = mergeCompactEntities(seg.KeyEntities, ExtractIdentifiers(fallback+"\n"+transcript.String()))
+		seg.KeyEntities = mergeCompactEntities(seg.KeyEntities, ExtractIdentifiers(fallback+"\n"+pureCorpus.String()))
 		seg.Status = store.TopicSegmentClosed
 		if w.router != nil && seg.Summary != "" {
 			if vecs, embErr := w.router.EmbedAndBill(ctx, payload.UserID, &botID, &jobID, []string{seg.Summary}); embErr == nil && len(vecs) > 0 {
@@ -913,29 +945,40 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		userPrompt = userPrompt + "\n" + idBlock
 	}
 
-	sysPrompt := `Summarize this closed conversation segment concisely (<= 250 tokens) for future context recall.
-Organize the summary using this compact structure when applicable:
-- 当前诉求 / Goal
-- 已完成 / Completed
-- 未完成与下一步 / Pending & Next Steps (must retain all unfinished items from <active_todos>)
-- 关键事实 / Key Facts & Decisions
-Preserve all exact opaque identifiers from <identifiers> (URLs, file paths, UUIDs, issue/PR IDs, overflow ref_ids, commit hashes) verbatim when relevant.
-Return strict JSON: {"summary":"concise summary","key_entities":["entity1","entity2"]}.`
+	sysPrompt := `Summarize this closed conversation segment concisely (<= 300 tokens) in the same primary language as the conversation for future context recall.
+Format the summary value using this exact compact 4-line structure:
+目标：<当前诉求与核心任务 (core goal and task)>
+结论：<key confirmed decisions, hard constraints, or completed deliverables>
+待办：<unfinished items and next steps (must retain all unfinished items from <active_todos>)>
+关键指针：<key opaque identifiers from <identifiers> plus 2 to 4 verbatim pointers copied from [msg:<id> | YYYY-MM-DD HH:MM] or [att:<id> | filename] in the transcript>
+NEVER fabricate or alter any message_id or attachment_id.
+Return strict JSON: {"summary":"目标：...\n结论：...\n待办：...\n关键指针：...","key_entities":["entity1","entity2"]}.`
 
 	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeContextCompact, model, sysPrompt, userPrompt)
 	if err != nil {
 		return persistFallback("llm_error", err)
 	}
 
-	summary, entities := parseTopicCompactResponse(rawText)
+	cleanedRaw := chatctx.StripReasoningScratchpad(rawText)
+	summary, entities := parseTopicCompactResponse(cleanedRaw)
 	if summary == "" {
-		summary = strings.TrimSpace(rawText)
+		summary = strings.TrimSpace(cleanedRaw)
 	}
 	if summary == "" {
 		return persistFallback("empty_output", nil)
 	}
-	summary = EnsureActiveTodosInSummary(summary, latestTodos)
-	summary = EnsureIdentifiersInSummary(summary, identifiers)
+	summary, ptrStats := chatctx.ValidateAndSanitizeSummaryPointers(summary, allowedMsgIDs, allowedAttIDs, chatctx.MaxCompactSummaryPointers)
+	if ptrStats.StrippedHallucinated > 0 {
+		w.logger.Warn("summary_pointers_sanitized",
+			"user_id", payload.UserID,
+			"bot_id", payload.BotID,
+			"segment_id", seg.ID,
+			"source", "topic_compact",
+			"kept", ptrStats.Kept,
+			"stripped_hallucinated", ptrStats.StrippedHallucinated,
+		)
+	}
+	summary = fitSummaryWithinTokenBudget(summary, latestTodos, identifiers, policy.CarryoverMaxTokens)
 	entities = mergeCompactEntities(entities, identifiers)
 
 	seg.Summary = summary
@@ -1089,6 +1132,7 @@ func isProviderBackedJobKind(kind store.BGJobKind) bool {
 	case store.JobKindMemoryExtract,
 		store.JobKindTopicCompact,
 		store.JobKindTopicPreheat,
+		store.JobKindContextPrecompact,
 		store.JobKindMemoryEmbed,
 		store.JobKindMemorySleepSweep,
 		store.JobKindMemorySleepUser:

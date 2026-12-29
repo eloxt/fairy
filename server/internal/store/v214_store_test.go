@@ -1,0 +1,438 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func TestPostgresV214_SQLInvariants(t *testing.T) {
+	rawV214, err := os.ReadFile("postgres_v214.go")
+	if err != nil {
+		t.Fatalf("read postgres_v214.go: %v", err)
+	}
+	srcV214 := string(rawV214)
+	if strings.Contains(srcV214, "_, _ =") {
+		t.Fatalf("postgres_v214.go must never swallow Exec/Query errors")
+	}
+
+	extractFunc := func(src, sig string) string {
+		idx := strings.Index(src, sig)
+		if idx < 0 {
+			t.Fatalf("%s not found", sig)
+		}
+		end := strings.Index(src[idx+len(sig):], "\nfunc (s *PostgresStore)")
+		if end < 0 {
+			return src[idx:]
+		}
+		return src[idx : idx+len(sig)+end]
+	}
+
+	updPending := extractFunc(srcV214, "func (s *PostgresStore) UpdateTopicSegmentPendingCompaction(")
+	for _, needle := range []string{
+		"pending_compaction_summary = $6",
+		"pending_compacted_through_seq = $5",
+		"pending_compaction_created_at = $7",
+		"WHERE id = $1::uuid",
+		"AND user_id = $2::uuid",
+		"AND bot_id = $3::uuid",
+		"AND status = 'open'",
+		"AND compaction_state = 'normal'",
+		"AND compacted_through_seq = $4",
+		"AND compacted_through_seq < $5",
+		"AND pending_compacted_through_seq < $5",
+		"tag.RowsAffected() > 0",
+	} {
+		if !strings.Contains(updPending, needle) {
+			t.Fatalf("UpdateTopicSegmentPendingCompaction missing %q:\n%s", needle, updPending)
+		}
+	}
+
+	promote := extractFunc(srcV214, "func (s *PostgresStore) PromotePendingCompactionAtomic(")
+	for _, needle := range []string{
+		"compaction_summary = pending_compaction_summary",
+		"compacted_through_seq = pending_compacted_through_seq",
+		"compaction_state = $5",
+		"compaction_count = compaction_count + 1",
+		"pending_compaction_summary = ''",
+		"pending_compacted_through_seq = 0",
+		"pending_compaction_created_at = NULL",
+		"WHERE id = $1::uuid",
+		"AND user_id = $2::uuid",
+		"AND bot_id = $3::uuid",
+		"AND status = 'open'",
+		"AND compaction_state = 'normal'",
+		"AND pending_compacted_through_seq = $4",
+		"AND pending_compacted_through_seq > compacted_through_seq",
+		"AND pending_compaction_summary <> ''",
+		"RETURNING",
+	} {
+		if !strings.Contains(promote, needle) {
+			t.Fatalf("PromotePendingCompactionAtomic missing %q:\n%s", needle, promote)
+		}
+	}
+
+	clearPending := extractFunc(srcV214, "func (s *PostgresStore) ClearPendingCompaction(")
+	for _, needle := range []string{
+		"pending_compaction_summary = ''",
+		"pending_compacted_through_seq = 0",
+		"pending_compaction_created_at = NULL",
+		"WHERE id = $1::uuid",
+		"AND user_id = $2::uuid",
+		"AND bot_id = $3::uuid",
+		"pending_compacted_through_seq >= $4",
+	} {
+		if !strings.Contains(clearPending, needle) {
+			t.Fatalf("ClearPendingCompaction missing %q:\n%s", needle, clearPending)
+		}
+	}
+
+	rawP2, err := os.ReadFile("postgres_phase2.go")
+	if err != nil {
+		t.Fatalf("read postgres_phase2.go: %v", err)
+	}
+	srcP2 := string(rawP2)
+	for _, fragment := range []string{
+		"pending_compaction_summary",
+		"pending_compacted_through_seq",
+		"pending_compaction_created_at",
+		"WHEN status = 'closed' OR $19 = 'closed' THEN ''",
+		"ELSE pending_compaction_summary",
+		"JobKindContextPrecompact",
+	} {
+		if !strings.Contains(srcP2, fragment) {
+			t.Fatalf("postgres_phase2.go missing V2.14 fragment %q", fragment)
+		}
+	}
+
+	rawV27, err := os.ReadFile("postgres_v27.go")
+	if err != nil {
+		t.Fatalf("read postgres_v27.go: %v", err)
+	}
+	for _, fragment := range []string{
+		"pending_compaction_summary = ''",
+		"pending_compacted_through_seq = 0",
+		"pending_compaction_created_at = NULL",
+	} {
+		if !strings.Contains(string(rawV27), fragment) {
+			t.Fatalf("postgres_v27.go UpdateTopicSegmentCompaction missing %q", fragment)
+		}
+	}
+
+	rawV29, err := os.ReadFile("postgres_v29.go")
+	if err != nil {
+		t.Fatalf("read postgres_v29.go: %v", err)
+	}
+	for _, fragment := range []string{
+		"pending_compaction_summary = ''",
+		"pending_compacted_through_seq = 0",
+		"pending_compaction_created_at = NULL",
+	} {
+		if !strings.Contains(string(rawV29), fragment) {
+			t.Fatalf("postgres_v29.go SwitchTopicSegmentAtomic missing %q", fragment)
+		}
+	}
+}
+
+func TestV214_MemoryV3PolicyParsingAndDefaults(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+
+	rec, ok, err := st.GetSetting(ctx, "memory_v3_policy")
+	if err != nil || !ok {
+		t.Fatalf("expected seeded memory_v3_policy: ok=%v err=%v", ok, err)
+	}
+	seeded := ParseMemoryV3Policy(rec.ValueJSON)
+	if !seeded.RecallLightGateEnabled {
+		t.Fatalf("expected seeded memory_v3_policy.recall_light_gate_enabled == true")
+	}
+
+	// Legacy JSON missing recall_light_gate_enabled MUST default to true.
+	legacy := ParseMemoryV3Policy(json.RawMessage(`{"procedural_max_count":12,"query_rewrite_timeout_ms":900}`))
+	if !legacy.RecallLightGateEnabled {
+		t.Fatalf("expected missing recall_light_gate_enabled to default to true")
+	}
+	if legacy.ProceduralMaxCount != 12 || legacy.QueryRewriteTimeoutMs != 900 {
+		t.Fatalf("expected other fields parsed cleanly: %+v", legacy)
+	}
+
+	// Explicit false MUST disable the light gate while preserving other defaults.
+	disabled := ParseMemoryV3Policy(json.RawMessage(`{"recall_light_gate_enabled":false}`))
+	if disabled.RecallLightGateEnabled {
+		t.Fatalf("expected explicit recall_light_gate_enabled=false to be honored")
+	}
+	if disabled.ProceduralMaxCount != DefaultMemoryV3Policy().ProceduralMaxCount {
+		t.Fatalf("expected default procedural_max_count preserved, got %d", disabled.ProceduralMaxCount)
+	}
+}
+
+func TestV214_PendingCompactionLifecycleAndMultiTenantCAS(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+
+	userA := uuid.NewString()
+	userB := uuid.NewString()
+	botA, err := st.CreateBot(ctx, Bot{ID: uuid.NewString(), UserID: userA, Name: "Fairy A"})
+	if err != nil {
+		t.Fatalf("CreateBot A: %v", err)
+	}
+	botOther, err := st.CreateBot(ctx, Bot{ID: uuid.NewString(), UserID: userA, Name: "Fairy Other"})
+	if err != nil {
+		t.Fatalf("CreateBot Other: %v", err)
+	}
+	seg, err := st.CreateTopicSegment(ctx, TopicSegment{
+		ID:       uuid.NewString(),
+		UserID:   userA,
+		BotID:    botA.ID,
+		StartSeq: 1,
+		EndSeq:   20,
+		Status:   TopicSegmentOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+
+	// 1. UpdateTopicSegmentPendingCompaction rejects empty summary, non-positive seq, wrong user, wrong bot, wrong expectedCompactedThroughSeq.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 0, 10, "   ", t0); err != nil || ok {
+		t.Fatalf("expected blank summary rejected: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 0, 0, "valid", t0); err != nil || ok {
+		t.Fatalf("expected zero seq rejected: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 5, 10, "valid", t0); err != nil || ok {
+		t.Fatalf("expected mismatched expectedCompactedThroughSeq rejected: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userB, botA.ID, seg.ID, 0, 10, "valid", t0); err != nil || ok {
+		t.Fatalf("expected cross-user write rejected: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botOther.ID, seg.ID, 0, 10, "valid", t0); err != nil || ok {
+		t.Fatalf("expected cross-bot write rejected: ok=%v err=%v", ok, err)
+	}
+
+	// 2. Valid pending write succeeds without touching hot compaction_summary / compacted_through_seq.
+	ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 0, 10, "pending summary v1", t0)
+	if err != nil || !ok {
+		t.Fatalf("UpdateTopicSegmentPendingCompaction v1: ok=%v err=%v", ok, err)
+	}
+	got, _ := st.GetTopicSegmentByID(ctx, userA, seg.ID)
+	if got.CompactionSummary != "" || got.CompactedThroughSeq != 0 {
+		t.Fatalf("pending write polluted hot columns: %+v", got)
+	}
+	if got.PendingCompactionSummary != "pending summary v1" || got.PendingCompactedThroughSeq != 10 || got.PendingCompactionCreatedAt == nil {
+		t.Fatalf("unexpected pending state: %+v", got)
+	}
+
+	// 3. Monotonic CAS rejects equal or older throughSeq, accepts strictly newer throughSeq.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 0, 10, "stale", t0.Add(time.Minute)); err != nil || ok {
+		t.Fatalf("expected equal throughSeq rejected: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 0, 8, "older", t0.Add(time.Minute)); err != nil || ok {
+		t.Fatalf("expected older throughSeq rejected: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 0, 14, "pending summary v2", t0.Add(2*time.Minute)); err != nil || !ok {
+		t.Fatalf("expected newer throughSeq accepted: ok=%v err=%v", ok, err)
+	}
+
+	// 4. UpdateTopicSegment while still open preserves pending_* fields.
+	got, _ = st.GetTopicSegmentByID(ctx, userA, seg.ID)
+	got.EndSeq = 22
+	got.PendingCompactionSummary = "" // simulate stale caller struct without pending populated
+	got.PendingCompactedThroughSeq = 0
+	if _, err := st.UpdateTopicSegment(ctx, got); err != nil {
+		t.Fatalf("UpdateTopicSegment open: %v", err)
+	}
+	got, _ = st.GetTopicSegmentByID(ctx, userA, seg.ID)
+	if got.PendingCompactionSummary != "pending summary v2" || got.PendingCompactedThroughSeq != 14 {
+		t.Fatalf("UpdateTopicSegment(open) unexpectedly wiped pending_*: %+v", got)
+	}
+
+	// 5. ClearPendingCompaction with minAffectedSeq > pending_compacted_through_seq is a no-op;
+	// with minAffectedSeq <= pending_compacted_through_seq clears pending_*.
+	if err := st.ClearPendingCompaction(ctx, userB, botA.ID, seg.ID, 1); err != nil {
+		t.Fatalf("ClearPendingCompaction wrong tenant: %v", err)
+	}
+	got, _ = st.GetTopicSegmentByID(ctx, userA, seg.ID)
+	if got.PendingCompactedThroughSeq != 14 {
+		t.Fatalf("wrong tenant cleared pending_*: %+v", got)
+	}
+	if err := st.ClearPendingCompaction(ctx, userA, botA.ID, seg.ID, 15); err != nil {
+		t.Fatalf("ClearPendingCompaction non-overlapping: %v", err)
+	}
+	got, _ = st.GetTopicSegmentByID(ctx, userA, seg.ID)
+	if got.PendingCompactedThroughSeq != 14 {
+		t.Fatalf("non-overlapping ClearPendingCompaction(15) should preserve seq 14: %+v", got)
+	}
+	if err := st.ClearPendingCompaction(ctx, userA, botA.ID, seg.ID, 14); err != nil {
+		t.Fatalf("ClearPendingCompaction overlapping: %v", err)
+	}
+	got, _ = st.GetTopicSegmentByID(ctx, userA, seg.ID)
+	if got.PendingCompactionSummary != "" || got.PendingCompactedThroughSeq != 0 || got.PendingCompactionCreatedAt != nil {
+		t.Fatalf("overlapping ClearPendingCompaction(14) failed to clear: %+v", got)
+	}
+
+	// 6. Re-populate and test PromotePendingCompactionAtomic CAS + multi-tenant isolation.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 0, 16, "ready to promote", t0.Add(3*time.Minute)); err != nil || !ok {
+		t.Fatalf("re-populate pending: ok=%v err=%v", ok, err)
+	}
+	if _, promoted, err := st.PromotePendingCompactionAtomic(ctx, userB, botA.ID, seg.ID, 16, CompactionStateVerify); err != nil || promoted {
+		t.Fatalf("cross-tenant promote must fail: promoted=%v err=%v", promoted, err)
+	}
+	if _, promoted, err := st.PromotePendingCompactionAtomic(ctx, userA, botA.ID, seg.ID, 14, CompactionStateVerify); err != nil || promoted {
+		t.Fatalf("mismatched expectedPendingSeq promote must fail: promoted=%v err=%v", promoted, err)
+	}
+	promotedSeg, promoted, err := st.PromotePendingCompactionAtomic(ctx, userA, botA.ID, seg.ID, 16, CompactionStateVerify)
+	if err != nil || !promoted {
+		t.Fatalf("PromotePendingCompactionAtomic: promoted=%v err=%v", promoted, err)
+	}
+	if promotedSeg.CompactionSummary != "ready to promote" || promotedSeg.CompactedThroughSeq != 16 || promotedSeg.CompactionState != CompactionStateVerify || promotedSeg.CompactionCount != 1 {
+		t.Fatalf("unexpected promoted hot fields: %+v", promotedSeg)
+	}
+	if promotedSeg.PendingCompactionSummary != "" || promotedSeg.PendingCompactedThroughSeq != 0 || promotedSeg.PendingCompactionCreatedAt != nil {
+		t.Fatalf("promote failed to clear pending fields: %+v", promotedSeg)
+	}
+	// Second promote on same seq must be rejected by CAS.
+	if _, promotedAgain, err := st.PromotePendingCompactionAtomic(ctx, userA, botA.ID, seg.ID, 16, CompactionStateVerify); err != nil || promotedAgain {
+		t.Fatalf("duplicate promote must fail: promoted=%v err=%v", promotedAgain, err)
+	}
+	// While compaction_state == 'verify', pending write must be rejected.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 16, 18, "during verify", t0.Add(4*time.Minute)); err != nil || ok {
+		t.Fatalf("pending write during compaction_state=verify must fail: ok=%v err=%v", ok, err)
+	}
+	// Reset compaction_state -> normal so further tests proceed.
+	if err := st.UpdateTopicSegmentPromptTelemetry(ctx, userA, seg.ID, 1000, 1000, false, CompactionStateNormal); err != nil {
+		t.Fatalf("UpdateTopicSegmentPromptTelemetry: %v", err)
+	}
+	// Stale pending write <= compacted_through_seq (16) must be rejected.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 16, 16, "stale after promote", t0.Add(4*time.Minute)); err != nil || ok {
+		t.Fatalf("pending write <= compacted_through_seq must fail: ok=%v err=%v", ok, err)
+	}
+
+	// 7. UpdateTopicSegmentCompaction clears pending_*.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 16, 18, "pending before sync", t0.Add(5*time.Minute)); err != nil || !ok {
+		t.Fatalf("pending before sync: ok=%v err=%v", ok, err)
+	}
+	if _, err := st.UpdateTopicSegmentCompaction(ctx, userA, seg.ID, TopicSegmentCompactionPatch{
+		CompactionSummary:   "sync summary",
+		CompactedThroughSeq: 19,
+		CompactionState:     CompactionStateNormal,
+	}); err != nil {
+		t.Fatalf("UpdateTopicSegmentCompaction: %v", err)
+	}
+	got, _ = st.GetTopicSegmentByID(ctx, userA, seg.ID)
+	if got.PendingCompactionSummary != "" || got.PendingCompactedThroughSeq != 0 {
+		t.Fatalf("UpdateTopicSegmentCompaction must clear pending_*: %+v", got)
+	}
+
+	// 8. SwitchTopicSegmentAtomic clears old segment's pending_*.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 19, 21, "pending before switch", t0.Add(6*time.Minute)); err != nil || !ok {
+		t.Fatalf("pending before switch: ok=%v err=%v", ok, err)
+	}
+	closedOld, newSeg, switched, err := st.SwitchTopicSegmentAtomic(ctx, SwitchTopicSegmentInput{
+		UserID:            userA,
+		BotID:             botA.ID,
+		ExpectedOpenSegID: seg.ID,
+		ClosedEndSeq:      22,
+		NewSegmentID:      uuid.NewString(),
+		NewStartSeq:       23,
+		Now:               t0.Add(7 * time.Minute),
+	})
+	if err != nil || !switched || closedOld == nil {
+		t.Fatalf("SwitchTopicSegmentAtomic: switched=%v err=%v", switched, err)
+	}
+	closedOldRow, _ := st.GetTopicSegmentByID(ctx, userA, seg.ID)
+	if closedOldRow.Status != TopicSegmentClosed || closedOldRow.PendingCompactionSummary != "" || closedOldRow.PendingCompactedThroughSeq != 0 {
+		t.Fatalf("SwitchTopicSegmentAtomic must close and clear pending_*: %+v", closedOldRow)
+	}
+	// Closed segment rejects subsequent pending writes.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, seg.ID, 19, 25, "late write", t0.Add(8*time.Minute)); err != nil || ok {
+		t.Fatalf("closed segment must reject pending write: ok=%v err=%v", ok, err)
+	}
+
+	// 9. EnqueueJob defaults MaxAttempts=2 for JobKindContextPrecompact and deduplicates by dedupe_key.
+	j1, err := st.EnqueueJob(ctx, BGJob{
+		Kind:      JobKindContextPrecompact,
+		DedupeKey: "context_precompact:" + newSeg.ID,
+		Payload:   json.RawMessage(`{"segment_id":"` + newSeg.ID + `"}`),
+		RunAfter:  t0,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueJob context_precompact: %v", err)
+	}
+	if j1.MaxAttempts != 2 {
+		t.Fatalf("expected JobKindContextPrecompact MaxAttempts=2, got %d", j1.MaxAttempts)
+	}
+	j2, err := st.EnqueueJob(ctx, BGJob{
+		Kind:      JobKindContextPrecompact,
+		DedupeKey: "context_precompact:" + newSeg.ID,
+		Payload:   json.RawMessage(`{"segment_id":"` + newSeg.ID + `"}`),
+		RunAfter:  t0.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("EnqueueJob dedupe: %v", err)
+	}
+	if j2.ID != j1.ID {
+		t.Fatalf("expected deduplicated job ID %s, got %s", j1.ID, j2.ID)
+	}
+
+	// 10. UpdateTopicSegment closing an open segment clears its pending_*.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA, botA.ID, newSeg.ID, 0, 24, "pending before close", t0.Add(9*time.Minute)); err != nil || !ok {
+		t.Fatalf("pending on newSeg: ok=%v err=%v", ok, err)
+	}
+	closedNew, _ := st.GetTopicSegmentByID(ctx, userA, newSeg.ID)
+	closedNew.Status = TopicSegmentClosed
+	if _, err := st.UpdateTopicSegment(ctx, closedNew); err != nil {
+		t.Fatalf("UpdateTopicSegment close: %v", err)
+	}
+	closedNew, _ = st.GetTopicSegmentByID(ctx, userA, newSeg.ID)
+	if closedNew.PendingCompactionSummary != "" || closedNew.PendingCompactedThroughSeq != 0 {
+		t.Fatalf("UpdateTopicSegment(closed) must clear pending_*: %+v", closedNew)
+	}
+}
+
+func TestV214_PendingCompactionConcurrencyRace(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	userID := uuid.NewString()
+	bot, _ := st.CreateBot(ctx, Bot{ID: uuid.NewString(), UserID: userID, Name: "Race Bot"})
+	seg, _ := st.CreateTopicSegment(ctx, TopicSegment{
+		ID:       uuid.NewString(),
+		UserID:   userID,
+		BotID:    bot.ID,
+		StartSeq: 1,
+		EndSeq:   100,
+		Status:   TopicSegmentOpen,
+	})
+
+	var wg sync.WaitGroup
+	for i := 1; i <= 24; i++ {
+		seq := int64(i * 2)
+		wg.Add(1)
+		go func(s int64) {
+			defer wg.Done()
+			_, _ = st.UpdateTopicSegmentPendingCompaction(ctx, userID, bot.ID, seg.ID, 0, s, "summary", time.Now().UTC())
+			_, _, _ = st.PromotePendingCompactionAtomic(ctx, userID, bot.ID, seg.ID, s, CompactionStateVerify)
+			if s%6 == 0 {
+				_ = st.ClearPendingCompaction(ctx, userID, bot.ID, seg.ID, s)
+			}
+		}(seq)
+	}
+	wg.Wait()
+
+	finalSeg, err := st.GetTopicSegmentByID(ctx, userID, seg.ID)
+	if err != nil {
+		t.Fatalf("GetTopicSegmentByID: %v", err)
+	}
+	if finalSeg.PendingCompactedThroughSeq > 0 && finalSeg.PendingCompactedThroughSeq <= finalSeg.CompactedThroughSeq {
+		t.Fatalf("invariant violated: pending_seq=%d <= compacted_seq=%d", finalSeg.PendingCompactedThroughSeq, finalSeg.CompactedThroughSeq)
+	}
+	_ = protocol.MessageRoleUser
+}

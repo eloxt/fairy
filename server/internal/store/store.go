@@ -587,4 +587,9 @@ type Store interface {
 	SwitchTopicSegmentAtomic(ctx context.Context, in SwitchTopicSegmentInput) (closedOld *TopicSegment, activeNew TopicSegment, switched bool, err error)
 	UpdateTopicSegmentLastUserInteraction(ctx context.Context, userID, botID, segmentID string, at time.Time) error
 	UpdateTopicSegmentPreheat(ctx context.Context, userID, botID, segmentID, summary string, throughSeq int64, at time.Time) (updated bool, err error)
+
+	// V2.14: 70% asynchronous pre-compaction, 80% 0ms atomic promotion, and transactional pending invalidation.
+	UpdateTopicSegmentPendingCompaction(ctx context.Context, userID, botID, segmentID string, expectedCompactedThroughSeq, pendingThroughSeq int64, pendingSummary string, createdAt time.Time) (updated bool, err error)
+	PromotePendingCompactionAtomic(ctx context.Context, userID, botID, segmentID string, expectedPendingThroughSeq int64, newState string) (seg TopicSegment, promoted bool, err error)
+	ClearPendingCompaction(ctx context.Context, userID, botID, segmentID string, minAffectedSeq int64) error
 }
