@@ -74,10 +74,10 @@ type idleRouterBreakerState struct {
 	OpenUntil time.Time `json:"open_until,omitempty"`
 }
 
-// IdleTopicRouter implements the V2.9 three-layer idle topic routing state machine:
+// IdleTopicRouter implements the V2.9/V2.12 three-layer idle topic routing state machine:
 //   - L0: 0ms time + volume gate (zero extra DB queries)
 //   - L1: 0ms deterministic rule short-circuit matrix (PM-720/PM-737 pure text)
-//   - L2: lightweight extract_model_id boolean classifier with thinking:disabled,
+//   - L2: lightweight decision_model_id (compat: extract_model_id) boolean classifier with thinking:disabled,
 //     temperature=0, 1000ms hard timeout, 3-failure/30m circuit breaker, and
 //     strict never-fallback-to-main-model protection.
 type IdleTopicRouter struct {
@@ -326,7 +326,7 @@ func (r *IdleTopicRouter) Evaluate(ctx stdctx.Context, in IdleRouteInput) (IdleR
 	}
 
 	// P5: >= long_idle_hours (default 24h) without P1-P4 signals -> 0ms deterministic soft switch
-	// (works even when extract_model_id is not configured).
+	// (works even when decision_model_id and extract_model_id are both unconfigured).
 	if isLongIdle {
 		base.Switch = true
 		base.Reason = "l1_long_idle_switch"
@@ -385,7 +385,7 @@ func (r *IdleTopicRouter) evaluateL2(
 	model, ok := r.resolveRoutingModel(ctx)
 	if !ok {
 		base.Switch = false
-		base.Reason = "l2_no_extract_model"
+		base.Reason = "l2_no_decision_model"
 		return base
 	}
 
@@ -704,29 +704,8 @@ func (r *IdleTopicRouter) resolveRoutingModel(ctx stdctx.Context) (store.Model, 
 	if r == nil || r.store == nil {
 		return store.Model{}, false
 	}
-	for _, key := range []string{"extract_model_id", "memory_extract_model"} {
-		rec, ok, err := r.store.GetSetting(ctx, key)
-		if err != nil || !ok || len(rec.ValueJSON) == 0 {
-			continue
-		}
-		var modelID string
-		if json.Unmarshal(rec.ValueJSON, &modelID) == nil && strings.TrimSpace(modelID) != "" {
-			if mod, mErr := r.store.GetModelByID(ctx, strings.TrimSpace(modelID)); mErr == nil && mod.Provider.IsChatProvider() {
-				return mod, true
-			}
-			continue
-		}
-		var obj struct {
-			ModelID string `json:"model_id"`
-		}
-		if json.Unmarshal(rec.ValueJSON, &obj) == nil && strings.TrimSpace(obj.ModelID) != "" {
-			if mod, mErr := r.store.GetModelByID(ctx, strings.TrimSpace(obj.ModelID)); mErr == nil && mod.Provider.IsChatProvider() {
-				return mod, true
-			}
-		}
-	}
-	// Strict D2 red line: NEVER fall back to default/main chat model.
-	return store.Model{}, false
+	// V2.12 strict red line: decision_model_id -> extract_model_id(compat) -> 0ms skip, NEVER main model.
+	return store.ResolveDecisionModel(ctx, r.store)
 }
 
 func (r *IdleTopicRouter) isCircuitOpen(ctx stdctx.Context, modelKey string, now time.Time) bool {

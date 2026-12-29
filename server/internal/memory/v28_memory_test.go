@@ -103,20 +103,20 @@ func TestV28_QueryRewriter_D2SkipWhenExtractModelUnset(t *testing.T) {
 
 	rewriter := NewQueryRewriter(st, router, nil, realtime.NewMemoryStateCache())
 
-	// D2 default: extract_model_id is NOT set and query_rewrite_fallback_to_main == false -> skip at 0ms, 0 LLM calls.
+	// V2.12 strict red line: when decision_model_id and extract_model_id are unset, skip at 0ms, 0 LLM calls.
 	res := rewriter.Rewrite(ctx, RewriteInput{
 		UserID:            "u1",
 		RawUserText:       "那个方案后来怎么样了",
 		FallbackMainModel: &mainModel,
 	})
-	if res.Rewritten || res.SkippedReason != "no_extract_model" {
-		t.Fatalf("expected D2 skip with no_extract_model, got %+v", res)
+	if res.Rewritten || res.SkippedReason != "no_decision_model" {
+		t.Fatalf("expected skip with no_decision_model, got %+v", res)
 	}
 	if llmCalls.Load() != 0 {
-		t.Fatalf("expected 0 LLM calls when extract_model_id unset, got %d", llmCalls.Load())
+		t.Fatalf("expected 0 LLM calls when decision/extract models unset, got %d", llmCalls.Load())
 	}
 
-	// Enabling query_rewrite_fallback_to_main=true allows FallbackMainModel.
+	// Even if legacy query_rewrite_fallback_to_main=true is present in DB, V2.12 NEVER falls back to main model.
 	pol := store.DefaultMemoryV3Policy()
 	pol.QueryRewriteFallbackToMain = true
 	rawPol, _ := json.Marshal(pol)
@@ -127,8 +127,8 @@ func TestV28_QueryRewriter_D2SkipWhenExtractModelUnset(t *testing.T) {
 		RawUserText:       "那个方案后来怎么样了",
 		FallbackMainModel: &mainModel,
 	})
-	if !res2.Rewritten || llmCalls.Load() != 1 {
-		t.Fatalf("expected fallback main model rewrite to succeed, got res=%+v calls=%d", res2, llmCalls.Load())
+	if res2.Rewritten || res2.SkippedReason != "no_decision_model" || llmCalls.Load() != 0 {
+		t.Fatalf("V2.12 red line: must NEVER fallback to main model, got res=%+v calls=%d", res2, llmCalls.Load())
 	}
 }
 
@@ -265,7 +265,7 @@ func TestV28_QueryRewriter_TimeoutAndCircuitBreaker30mRecovery(t *testing.T) {
 	}
 
 	// Verify Redis/StateCache key is written with fairy:mem_rewrite_cb: prefix.
-	cbKey := rewriteRedisKey(rewriteModelKey(extractModel))
+	cbKey := RewriteCircuitKey(rewriteModelKey(extractModel))
 	if !strings.HasPrefix(cbKey, "fairy:mem_rewrite_cb:") {
 		t.Fatalf("expected fairy:mem_rewrite_cb: prefix, got %q", cbKey)
 	}

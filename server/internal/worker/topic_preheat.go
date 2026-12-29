@@ -84,48 +84,6 @@ func isRegularInteractiveMessage(m store.Message) bool {
 	return false
 }
 
-// resolveAuxiliaryModelNoDefault resolves an explicitly configured auxiliary chat model
-// across settingKeys in priority order and NEVER falls back to the active default main model.
-// Note: in Fairy's single-active-main-model design, saved auxiliary models typically have
-// IsEnabled=false while still being valid chat providers bound to extract_model_id or
-// context_compact_model_id; we verify existence and IsChatProvider() consistently with
-// memory.QueryRewriter, worker.resolveTaskModel, and admin.UpdateSystemSettings.
-func (w *Worker) resolveAuxiliaryModelNoDefault(ctx context.Context, settingKeys ...string) (store.Model, bool) {
-	if w.store == nil {
-		return store.Model{}, false
-	}
-	for _, settingKey := range settingKeys {
-		rec, ok, err := w.store.GetSetting(ctx, settingKey)
-		if err != nil || !ok || len(rec.ValueJSON) == 0 {
-			continue
-		}
-		var modelID string
-		var rawStr string
-		if json.Unmarshal(rec.ValueJSON, &rawStr) == nil && strings.TrimSpace(rawStr) != "" {
-			modelID = strings.TrimSpace(rawStr)
-		} else {
-			var cfg struct {
-				ModelID string `json:"model_id"`
-			}
-			if json.Unmarshal(rec.ValueJSON, &cfg) == nil && strings.TrimSpace(cfg.ModelID) != "" {
-				modelID = strings.TrimSpace(cfg.ModelID)
-			}
-		}
-		if modelID == "" {
-			continue
-		}
-		mod, err := w.store.GetModelByID(ctx, modelID)
-		if err != nil {
-			continue
-		}
-		if !mod.Provider.IsChatProvider() {
-			continue
-		}
-		return mod, true
-	}
-	return store.Model{}, false
-}
-
 // handleTopicPreheat executes the V2.9 background idle preheat job for an open topic segment.
 // It is strictly idempotent, multi-tenant isolated by (user_id, bot_id), excludes scheduled
 // broadcasts, never falls back to the main chat model, and atomically writes preheated_summary
@@ -284,14 +242,9 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 		return nil
 	}
 
-	// Auxiliary model resolution: NEVER fall back to default/main chat model.
-	model, ok := w.resolveAuxiliaryModelNoDefault(
-		ctx,
-		"extract_model_id",
-		"memory_extract_model",
-		"context_compact_model_id",
-		"context_compact_model",
-	)
+	// V2.12 auxiliary summary resolution: context_compact_model_id -> extract_model_id -> 0 LLM skip.
+	// NEVER falls back to default/main chat model.
+	model, ok := store.ResolveBackgroundSummaryModel(ctx, w.store)
 	if !ok {
 		w.logger.Info("topic_preheat skipped: no auxiliary model configured",
 			"user_id", payload.UserID,

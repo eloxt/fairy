@@ -628,55 +628,66 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}(m.ID, startUID, sessCtx)
 	}
 
-	// --- Group 2: Background Task Models (migrated from System page) ---
+	// --- Group 2: Auxiliary Models (Decision / Memory Extract / Context Compact) ---
+	initDecision := ""
 	initExtract := ""
 	initCompact := ""
 	if cfg := sh.App.AdminSettings.Peek(); cfg != nil {
+		if cfg.DecisionModelID != nil {
+			initDecision = strings.TrimSpace(*cfg.DecisionModelID)
+		}
 		if cfg.ExtractModelID != nil {
-			initExtract = *cfg.ExtractModelID
+			initExtract = strings.TrimSpace(*cfg.ExtractModelID)
 		}
 		if cfg.ContextCompactModelID != nil {
-			initCompact = *cfg.ContextCompactModelID
+			initCompact = strings.TrimSpace(*cfg.ContextCompactModelID)
 		}
 	}
+	decisionModelID := ui.NewSignal(initDecision)
 	extractModelID := ui.NewSignal(initExtract)
 	compactModelID := ui.NewSignal(initCompact)
+	syncedDecisionID := strings.TrimSpace(decisionModelID.Peek())
+	syncedExtractID := strings.TrimSpace(extractModelID.Peek())
+	syncedCompactID := strings.TrimSpace(compactModelID.Peek())
 	bgSavedNote := ui.NewSignal("")
 	bgErrNote := ui.NewSignal("")
-	suppressBgWatch := false
 	var bgSaveSeq uint64
 
 	ui.Watch(func() *protocol.SystemSettingsDTO { return sh.App.AdminSettings.Get() }, func(cfg, _ *protocol.SystemSettingsDTO) {
 		if cfg == nil {
 			return
 		}
-		suppressBgWatch = true
+		dec := ""
+		if cfg.DecisionModelID != nil {
+			dec = strings.TrimSpace(*cfg.DecisionModelID)
+		}
+		ext := ""
 		if cfg.ExtractModelID != nil {
-			extractModelID.Set(*cfg.ExtractModelID)
-		} else {
-			extractModelID.Set("")
+			ext = strings.TrimSpace(*cfg.ExtractModelID)
 		}
+		cmp := ""
 		if cfg.ContextCompactModelID != nil {
-			compactModelID.Set(*cfg.ContextCompactModelID)
-		} else {
-			compactModelID.Set("")
+			cmp = strings.TrimSpace(*cfg.ContextCompactModelID)
 		}
-		suppressBgWatch = false
+		// Record expected values before calling .Set(...) so deferred inner ui.Watch
+		// flushes recognize passive hydration and never emit redundant PATCH requests.
+		syncedDecisionID = dec
+		syncedExtractID = ext
+		syncedCompactID = cmp
+		decisionModelID.Set(dec)
+		extractModelID.Set(ext)
+		compactModelID.Set(cmp)
 	})
 
-	persistBgTaskModels := func() {
-		em := strings.TrimSpace(extractModelID.Peek())
-		cm := strings.TrimSpace(compactModelID.Peek())
+	// Sparse PATCH: only send the changed slot pointer so updating decision_model_id
+	// never touches extract_model_id or resets memory_extract_health.
+	persistAuxModelSlot := func(req protocol.UpdateSystemSettingsRequest) {
 		bgSaveSeq++
 		mySeq := bgSaveSeq
 		startUID := currentAccountID()
 		sessCtx := sh.App.SessionContext()
 		bgErrNote.Set("")
 		bgSavedNote.Set("")
-		req := protocol.UpdateSystemSettingsRequest{
-			ExtractModelID:        &em,
-			ContextCompactModelID: &cm,
-		}
 		go func(r protocol.UpdateSystemSettingsRequest, seq uint64, uid string, reqCtx context.Context) {
 			updated, sleepMeta, err := sh.App.Client.AdminUpdateSettingsWithHealthRefresh(reqCtx, r, nil)
 			sh.App.RunOnUI(func() {
@@ -703,52 +714,114 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}(req, mySeq, startUID, sessCtx)
 	}
 
+	decisionWatchInit := false
+	ui.Watch(decisionModelID.Get, func(val, _ string) {
+		if !decisionWatchInit {
+			decisionWatchInit = true
+			return
+		}
+		dm := strings.TrimSpace(val)
+		if dm == syncedDecisionID {
+			return
+		}
+		syncedDecisionID = dm
+		persistAuxModelSlot(protocol.UpdateSystemSettingsRequest{DecisionModelID: &dm})
+	})
 	extractWatchInit := false
-	ui.Watch(extractModelID.Get, func(val, prev string) {
+	ui.Watch(extractModelID.Get, func(val, _ string) {
 		if !extractWatchInit {
 			extractWatchInit = true
 			return
 		}
-		if suppressBgWatch || val == prev {
+		em := strings.TrimSpace(val)
+		if em == syncedExtractID {
 			return
 		}
-		persistBgTaskModels()
+		syncedExtractID = em
+		persistAuxModelSlot(protocol.UpdateSystemSettingsRequest{ExtractModelID: &em})
 	})
 	compactWatchInit := false
-	ui.Watch(compactModelID.Get, func(val, prev string) {
+	ui.Watch(compactModelID.Get, func(val, _ string) {
 		if !compactWatchInit {
 			compactWatchInit = true
 			return
 		}
-		if suppressBgWatch || val == prev {
+		cm := strings.TrimSpace(val)
+		if cm == syncedCompactID {
 			return
 		}
-		persistBgTaskModels()
+		syncedCompactID = cm
+		persistAuxModelSlot(protocol.UpdateSystemSettingsRequest{ContextCompactModelID: &cm})
 	})
 
-	// Build background task model select without reading sig.Get() inside Dynamic (MyGo reactive hygiene)
-	// and deduplicate unknown-ID fallback via Memo so saving one select never rebuilds the sibling Select popup.
-	buildBgModelSelect := func(sig *ui.Signal[string], label string) {
+	invalidAuxSlotsMemo := ui.NewMemo(func() string {
+		cfg := sh.App.AdminSettings.Get()
+		if cfg == nil {
+			return ""
+		}
+		adminModels := sh.App.AdminModels.Get()
+		// Wait until the full admin model list (including inactive backup models) has loaded
+		// before flagging dirty references, avoiding false positives when only user Models loaded.
+		if len(adminModels) == 0 {
+			return ""
+		}
+		existsChatModel := func(id string) bool {
+			for _, m := range adminModels {
+				if m.Provider != protocol.ProviderEmbedding && m.ID == id {
+					return true
+				}
+			}
+			return false
+		}
+		type slotRef struct {
+			label string
+			ptr   *string
+		}
+		refs := []slotRef{
+			{label: "决策模型", ptr: cfg.DecisionModelID},
+			{label: "记忆提取模型", ptr: cfg.ExtractModelID},
+			{label: "上下文压缩模型", ptr: cfg.ContextCompactModelID},
+		}
+		var invalid []string
+		for _, r := range refs {
+			if r.ptr == nil {
+				continue
+			}
+			id := strings.TrimSpace(*r.ptr)
+			if id != "" && !existsChatModel(id) {
+				invalid = append(invalid, r.label)
+			}
+		}
+		if len(invalid) == 0 {
+			return ""
+		}
+		return fmt.Sprintf("当前「%s」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。", strings.Join(invalid, "、"))
+	})
+
+	// Build auxiliary model select without reading sig.Get() inside Dynamic (MyGo reactive hygiene)
+	// and deduplicate unknown-ID fallback via Memo so saving one select never rebuilds sibling Select popups.
+	buildBgModelSelect := func(sig *ui.Signal[string], label string, emptyLabelFn func(activeMainName string) string) {
 		unknownIDMemo := ui.NewMemo(func() string {
 			cfg := sh.App.AdminSettings.Get()
 			if cfg == nil {
 				return ""
 			}
+			adminModels := sh.App.AdminModels.Get()
+			if len(adminModels) == 0 {
+				return ""
+			}
 			var target string
-			if sig == extractModelID && cfg.ExtractModelID != nil {
-				target = *cfg.ExtractModelID
+			if sig == decisionModelID && cfg.DecisionModelID != nil {
+				target = strings.TrimSpace(*cfg.DecisionModelID)
+			} else if sig == extractModelID && cfg.ExtractModelID != nil {
+				target = strings.TrimSpace(*cfg.ExtractModelID)
 			} else if sig == compactModelID && cfg.ContextCompactModelID != nil {
-				target = *cfg.ContextCompactModelID
+				target = strings.TrimSpace(*cfg.ContextCompactModelID)
 			}
 			if target == "" {
 				return ""
 			}
-			for _, m := range sh.App.AdminModels.Get() {
-				if m.Provider != protocol.ProviderEmbedding && m.ID == target {
-					return ""
-				}
-			}
-			for _, m := range sh.App.Models.Get() {
+			for _, m := range adminModels {
 				if m.Provider != protocol.ProviderEmbedding && m.ID == target {
 					return ""
 				}
@@ -765,13 +838,10 @@ func renderAdminModelsTab(sh *ShellUI) {
 					break
 				}
 			}
-			followLabel := "跟随当前主对话模型"
-			if activeName != "" {
-				followLabel = fmt.Sprintf("跟随当前主对话模型（%s）", activeName)
-			}
+			emptyLabel := emptyLabelFn(activeName)
 
 			ids := []string{""}
-			idToName := map[string]string{"": followLabel}
+			idToName := map[string]string{"": emptyLabel}
 			seen := map[string]bool{"": true}
 			for _, m := range adminModels {
 				if m.Provider == protocol.ProviderEmbedding || seen[m.ID] {
@@ -791,23 +861,25 @@ func renderAdminModelsTab(sh *ShellUI) {
 					}
 				}
 			}
-			appendUnknown := func(id string) {
-				if id == "" || seen[id] {
-					return
+			if len(adminModels) > 0 {
+				appendUnknown := func(id string) {
+					if id == "" || seen[id] {
+						return
+					}
+					ids = append(ids, id)
+					seen[id] = true
+					idToName[id] = "已移除模型"
 				}
-				ids = append(ids, id)
-				seen[id] = true
-				idToName[id] = "已移除模型"
+				appendUnknown(unknownIDMemo.Get())
+				appendUnknown(sig.Peek())
 			}
-			appendUnknown(unknownIDMemo.Get())
-			appendUnknown(sig.Peek())
 
 			ui.SelectNamed(sig, ids, func(v string) string {
 				if name, ok := idToName[v]; ok {
 					return name
 				}
-				return followLabel
-			}).Label(label).Style(s.Width(280))
+				return emptyLabel
+			}).Label(label).Style(s.Width(384))
 		})
 	}
 
@@ -1140,9 +1212,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 			})
 		})
 
-		// ===== Group 2: Background Task Models (0 internal dividers) =====
+		// ===== Group 2: Auxiliary Models (3 slots, 0 internal dividers) =====
 		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-			sectionHeader("后台任务模型", func() {
+			sectionHeader("辅助模型", func() {
 				ui.Show(func() bool { return bgSavedNote.Get() != "" }, func() {
 					ui.Text(bgSavedNote).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Success))
 				})
@@ -1152,12 +1224,32 @@ func renderAdminModelsTab(sh *ShellUI) {
 				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), bgErrNote)
 			})
 
-			insetGroup(func() {
-				insetRow("记忆提取模型", "可选用独立低成本备用模型，或跟随当前主对话模型", false, func() {
-					buildBgModelSelect(extractModelID, "记忆提取模型")
+			ui.Show(func() bool { return invalidAuxSlotsMemo.Get() != "" }, func() {
+				ui.Dynamic(func() {
+					if msg := invalidAuxSlotsMemo.Get(); msg != "" {
+						flatInlineNotice(reauthBadgeTextColor(), warnSoftColor(), msg)
+					}
 				})
-				insetRow("上下文压缩模型", "用于长对话历史摘要压缩，支持选用已保存的备用模型", false, func() {
-					buildBgModelSelect(compactModelID, "上下文压缩模型")
+			})
+
+			insetGroup(func() {
+				insetRow("决策模型", "用于话题切段判断、搜索改写等主链路快速决策（未单独指定时优先借用记忆提取模型，均未指定则跳过）", false, func() {
+					buildBgModelSelect(decisionModelID, "决策模型", func(string) string {
+						return "未单独指定（借用记忆提取模型 / 未配则跳过）"
+					})
+				})
+				insetRow("记忆提取模型", "用于后台自动提炼记忆与睡眠整理", false, func() {
+					buildBgModelSelect(extractModelID, "记忆提取模型", func(activeName string) string {
+						if activeName != "" {
+							return fmt.Sprintf("跟随当前主对话模型（%s）", activeName)
+						}
+						return "跟随当前主对话模型"
+					})
+				})
+				insetRow("上下文压缩模型", "用于长对话上下文压缩、空闲话题摘要预热与归档总结", false, func() {
+					buildBgModelSelect(compactModelID, "上下文压缩模型", func(string) string {
+						return "未单独指定（压缩跟随主模型 / 后台摘要不回退主模型）"
+					})
 				})
 			})
 		})
@@ -1231,9 +1323,18 @@ func renderAdminModelsTab(sh *ShellUI) {
 			return "当前模型正在作为全站主对话模型使用。请先启用其他对话模型后再删除当前主模型（继续提交将触发服务端 409 冲突保护）。"
 		}
 		if cfg := sh.App.AdminSettings.Get(); cfg != nil {
-			if (cfg.ExtractModelID != nil && *cfg.ExtractModelID == m.ID) ||
-				(cfg.ContextCompactModelID != nil && *cfg.ContextCompactModelID == m.ID) {
-				return "该模型正被「后台任务模型」引用，请先将记忆提取或上下文压缩模型切换为其他模型后再删除（直接删除将被服务端拦截）。"
+			var hits []string
+			if cfg.DecisionModelID != nil && strings.TrimSpace(*cfg.DecisionModelID) == m.ID {
+				hits = append(hits, "决策模型")
+			}
+			if cfg.ExtractModelID != nil && strings.TrimSpace(*cfg.ExtractModelID) == m.ID {
+				hits = append(hits, "记忆提取模型")
+			}
+			if cfg.ContextCompactModelID != nil && strings.TrimSpace(*cfg.ContextCompactModelID) == m.ID {
+				hits = append(hits, "上下文压缩模型")
+			}
+			if len(hits) > 0 {
+				return fmt.Sprintf("该模型正被「辅助模型」中的%s引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。", strings.Join(hits, "、"))
 			}
 		}
 		return fmt.Sprintf("确认删除模型「%s」？删除后无法恢复。", m.DisplayName)
@@ -4279,7 +4380,9 @@ func renderAdminUsageTab(sh *ShellUI) {
 									}
 									col := chartToneColor("cobalt", 1)
 									switch ct.CallType {
-									case protocol.CallTypeMemoryExtract:
+									case protocol.CallTypeTopicRouting, protocol.CallTypeMemoryRewrite:
+										col = chartToneColor("cyan", 4)
+									case protocol.CallTypeMemoryExtract, protocol.CallTypeMemorySleep:
 										col = s.Palette.Warning
 									case protocol.CallTypeContextCompact:
 										col = s.LightDark(s.Hex("#7B5CE8"), s.Hex("#9E82FF"))

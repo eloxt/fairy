@@ -70,7 +70,8 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req StreamRequest)
 	}
 	if req.DisableThinking && isOpenAIReasoningModel(req.Model.ProviderModelID) {
 		effort := "low"
-		if strings.HasPrefix(bareModelName(req.Model.ProviderModelID), "gpt-5") {
+		bare := bareModelName(req.Model.ProviderModelID)
+		if strings.HasPrefix(bare, "gpt-5") || strings.HasPrefix(bare, "gpt-6") {
 			effort = "minimal"
 		}
 		payload["reasoning"] = map[string]any{"effort": effort}

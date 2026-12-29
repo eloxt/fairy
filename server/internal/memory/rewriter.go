@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	rewriteCircuitRedisPrefix = "fairy:mem_rewrite_cb:"
+	RewriteCircuitRedisPrefix = "fairy:mem_rewrite_cb:"
 	rewriteBreakerMaxEntries  = 256
 	rewriteMaxOutputTokens    = 192
 	rewriteMaxSubqueries      = 3
@@ -279,7 +279,7 @@ type RewriteInput struct {
 	RawUserText       string
 	RecentTurns       []RewriteTurn // Raw recent turns; always cleaned via ExtractPureUserText.
 	TimeClues         []store.TimeClueDTO
-	FallbackMainModel *store.Model // Used ONLY if memory_v3_policy.query_rewrite_fallback_to_main == true (D2 default: false).
+	FallbackMainModel *store.Model // Deprecated (V2.12): retained as a no-op field; QueryRewriter NEVER falls back to the main chat model.
 }
 
 // RewriteResult holds the sanitized primary query, 1-3 same-language subqueries, and 0-5 keywords.
@@ -298,7 +298,7 @@ type rewriteBreakerState struct {
 }
 
 // QueryRewriter performs on-demand same-language query rewriting with:
-//   - strict D2 routing (extract_model_id unset -> skip at 0ms unless fallback enabled),
+//   - strict V2.12 routing (decision_model_id -> extract_model_id compat -> 0ms skip; NEVER falls back to main chat model),
 //   - pure user text extraction (PM-720/PM-723),
 //   - same-language & proper-noun/code preservation guard (PM-694),
 //   - 1500ms hard timeout,
@@ -445,11 +445,11 @@ func (r *QueryRewriter) Rewrite(ctx context.Context, in RewriteInput) RewriteRes
 		return base
 	}
 
-	// Gate 2 (D2): Resolve dedicated lightweight extract_model_id.
-	// If unset and query_rewrite_fallback_to_main == false (default), skip at 0ms.
-	model, ok := r.resolveRewriteModel(ctx, policy, in.FallbackMainModel)
+	// Gate 2 (V2.12): Resolve decision_model_id -> extract_model_id(compat).
+	// If neither is configured, skip at 0ms — NEVER fall back to the main chat model.
+	model, ok := r.resolveRewriteModel(ctx)
 	if !ok {
-		base.SkippedReason = "no_extract_model"
+		base.SkippedReason = "no_decision_model"
 		return base
 	}
 
@@ -534,6 +534,10 @@ readLoop:
 		}
 	}
 
+	if ctx.Err() != nil {
+		base.SkippedReason = "canceled"
+		return base
+	}
 	if callCtx.Err() == context.DeadlineExceeded {
 		if ctx.Err() == nil {
 			r.recordOutcome(ctx, modelKey, true, r.now(), threshold, cooldown)
@@ -649,34 +653,12 @@ func buildRewriteUserPrompt(pureQuery string, recentTurns []RewriteTurn, clues [
 	return sb.String()
 }
 
-func (r *QueryRewriter) resolveRewriteModel(ctx context.Context, policy store.MemoryV3PolicyConfig, fallbackMain *store.Model) (store.Model, bool) {
-	if r.store != nil {
-		for _, key := range []string{"extract_model_id", "memory_extract_model"} {
-			rec, ok, err := r.store.GetSetting(ctx, key)
-			if err != nil || !ok || len(rec.ValueJSON) == 0 {
-				continue
-			}
-			var modelID string
-			if json.Unmarshal(rec.ValueJSON, &modelID) == nil && strings.TrimSpace(modelID) != "" {
-				if mod, mErr := r.store.GetModelByID(ctx, strings.TrimSpace(modelID)); mErr == nil && mod.Provider.IsChatProvider() {
-					return mod, true
-				}
-			} else {
-				var obj struct {
-					ModelID string `json:"model_id"`
-				}
-				if json.Unmarshal(rec.ValueJSON, &obj) == nil && strings.TrimSpace(obj.ModelID) != "" {
-					if mod, mErr := r.store.GetModelByID(ctx, strings.TrimSpace(obj.ModelID)); mErr == nil && mod.Provider.IsChatProvider() {
-						return mod, true
-					}
-				}
-			}
-		}
+func (r *QueryRewriter) resolveRewriteModel(ctx context.Context) (store.Model, bool) {
+	if r == nil || r.store == nil {
+		return store.Model{}, false
 	}
-	if policy.QueryRewriteFallbackToMain && fallbackMain != nil && fallbackMain.Provider.IsChatProvider() {
-		return *fallbackMain, true
-	}
-	return store.Model{}, false
+	// V2.12 strict red line: decision_model_id -> extract_model_id(compat) -> 0ms skip, NEVER main model.
+	return store.ResolveDecisionModel(ctx, r.store)
 }
 
 func rewriteModelKey(m store.Model) string {
@@ -686,7 +668,8 @@ func rewriteModelKey(m store.Model) string {
 	return strings.TrimSpace(string(m.Provider)) + ":" + strings.TrimSpace(m.ProviderModelID)
 }
 
-func rewriteRedisKey(modelKey string) string {
+// RewriteCircuitKey returns the shared StateCache key for a query-rewrite model circuit breaker.
+func RewriteCircuitKey(modelKey string) string {
 	clean := strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == ':' || r == '.' {
 			return r
@@ -696,34 +679,53 @@ func rewriteRedisKey(modelKey string) string {
 	if clean == "" {
 		clean = "default"
 	}
-	return rewriteCircuitRedisPrefix + clean
+	return RewriteCircuitRedisPrefix + clean
 }
 
 func (r *QueryRewriter) isCircuitOpen(ctx context.Context, modelKey string, now time.Time) bool {
 	r.mu.Lock()
-	st := r.breakers[modelKey]
 	cache := r.cache
-	if st != nil && now.Before(st.OpenUntil) {
-		r.mu.Unlock()
-		return true
+	local := r.breakers[modelKey]
+	var localOpen bool
+	if local != nil {
+		if !local.OpenUntil.IsZero() && !now.Before(local.OpenUntil) {
+			// Cooldown expired: clear stale failure streak so post-cooldown recovery
+			// requires a full threshold of consecutive failures (parity with Redis TTL).
+			delete(r.breakers, modelKey)
+		} else if now.Before(local.OpenUntil) {
+			localOpen = true
+		}
 	}
 	r.mu.Unlock()
 
-	if cache == nil {
-		return false
+	if cache != nil {
+		raw, ok, err := cache.GetKV(ctx, RewriteCircuitKey(modelKey))
+		if err == nil {
+			if !ok || len(raw) == 0 {
+				// Absent/expired/admin-cleared in shared StateCache -> clear local mirror.
+				r.mu.Lock()
+				delete(r.breakers, modelKey)
+				r.mu.Unlock()
+				return false
+			}
+			var remote rewriteBreakerState
+			if json.Unmarshal(raw, &remote) == nil {
+				if !remote.OpenUntil.IsZero() && !now.Before(remote.OpenUntil) {
+					r.mu.Lock()
+					delete(r.breakers, modelKey)
+					r.mu.Unlock()
+					return false
+				}
+				open := now.Before(remote.OpenUntil)
+				cp := remote
+				r.mu.Lock()
+				r.putBreakerLocked(modelKey, &cp)
+				r.mu.Unlock()
+				return open
+			}
+		}
 	}
-	raw, ok, err := cache.GetKV(ctx, rewriteRedisKey(modelKey))
-	if err != nil || !ok || len(raw) == 0 {
-		return false
-	}
-	var remote rewriteBreakerState
-	if json.Unmarshal(raw, &remote) != nil {
-		return false
-	}
-	r.mu.Lock()
-	r.putBreakerLocked(modelKey, &remote)
-	r.mu.Unlock()
-	return now.Before(remote.OpenUntil)
+	return localOpen
 }
 
 func (r *QueryRewriter) recordOutcome(ctx context.Context, modelKey string, failed bool, now time.Time, threshold int, cooldown time.Duration) {
@@ -733,12 +735,17 @@ func (r *QueryRewriter) recordOutcome(ctx context.Context, modelKey string, fail
 		delete(r.breakers, modelKey)
 		r.mu.Unlock()
 		if cache != nil {
-			_ = cache.DeleteKV(context.WithoutCancel(ctx), rewriteRedisKey(modelKey))
+			_ = cache.DeleteKV(context.WithoutCancel(ctx), RewriteCircuitKey(modelKey))
 		}
 		return
 	}
 
 	st := r.breakers[modelKey]
+	if st != nil && !st.OpenUntil.IsZero() && !now.Before(st.OpenUntil) {
+		// Previous cooldown has expired; start a fresh failure streak from 0.
+		st.Overruns = 0
+		st.OpenUntil = time.Time{}
+	}
 	if st == nil {
 		st = &rewriteBreakerState{}
 		r.putBreakerLocked(modelKey, st)
@@ -754,7 +761,7 @@ func (r *QueryRewriter) recordOutcome(ctx context.Context, modelKey string, fail
 
 	if cache != nil {
 		if raw, err := json.Marshal(snap); err == nil {
-			_ = cache.SetKV(context.WithoutCancel(ctx), rewriteRedisKey(modelKey), raw, cooldown)
+			_ = cache.SetKV(context.WithoutCancel(ctx), RewriteCircuitKey(modelKey), raw, cooldown)
 		}
 	}
 	if openedNow {

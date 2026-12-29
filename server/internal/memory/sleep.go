@@ -1649,26 +1649,7 @@ func (c *SleepConsolidator) archiveDroppedClusterItems(ctx context.Context, run 
 }
 
 func (c *SleepConsolidator) resolveExtractModel(ctx context.Context) (store.Model, error) {
-	for _, key := range []string{"extract_model_id", "memory_extract_model"} {
-		rec, ok, err := c.store.GetSetting(ctx, key)
-		if err != nil || !ok {
-			continue
-		}
-		var modelID string
-		if err := json.Unmarshal(rec.ValueJSON, &modelID); err == nil && strings.TrimSpace(modelID) != "" {
-			if m, mErr := c.store.GetModelByID(ctx, strings.TrimSpace(modelID)); mErr == nil && m.Provider.IsChatProvider() {
-				return m, nil
-			}
-		}
-	}
-	def, err := c.store.GetDefaultModel(ctx)
-	if err != nil {
-		return store.Model{}, err
-	}
-	if def == nil {
-		return store.Model{}, errors.New("no chat model configured for memory sleep consolidation")
-	}
-	return *def, nil
+	return store.ResolveExtractModel(ctx, c.store)
 }
 
 func validateClusterSourceIDs(rawIDs []string, minCount int, clusterByID map[string]store.Memory, consumed map[string]bool) ([]store.Memory, bool) {

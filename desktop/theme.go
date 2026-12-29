@@ -1790,8 +1790,14 @@ func callTypeLabel(c protocol.UsageCallType) string {
 	switch c {
 	case protocol.CallTypeChatMain:
 		return "主对话"
+	case protocol.CallTypeTopicRouting:
+		return "话题路由决策"
+	case protocol.CallTypeMemoryRewrite:
+		return "检索查询改写"
 	case protocol.CallTypeMemoryExtract:
 		return "记忆提取"
+	case protocol.CallTypeMemorySleep:
+		return "记忆睡眠整理"
 	case protocol.CallTypeContextCompact:
 		return "上下文压缩"
 	case protocol.CallTypeMemoryEmbedding:
