@@ -634,44 +634,49 @@ func renderAdminModelsTab(sh *ShellUI) {
 	initCompact := ""
 	if cfg := sh.App.AdminSettings.Peek(); cfg != nil {
 		if cfg.DecisionModelID != nil {
-			initDecision = *cfg.DecisionModelID
+			initDecision = strings.TrimSpace(*cfg.DecisionModelID)
 		}
 		if cfg.ExtractModelID != nil {
-			initExtract = *cfg.ExtractModelID
+			initExtract = strings.TrimSpace(*cfg.ExtractModelID)
 		}
 		if cfg.ContextCompactModelID != nil {
-			initCompact = *cfg.ContextCompactModelID
+			initCompact = strings.TrimSpace(*cfg.ContextCompactModelID)
 		}
 	}
 	decisionModelID := ui.NewSignal(initDecision)
 	extractModelID := ui.NewSignal(initExtract)
 	compactModelID := ui.NewSignal(initCompact)
+	syncedDecisionID := strings.TrimSpace(decisionModelID.Peek())
+	syncedExtractID := strings.TrimSpace(extractModelID.Peek())
+	syncedCompactID := strings.TrimSpace(compactModelID.Peek())
 	bgSavedNote := ui.NewSignal("")
 	bgErrNote := ui.NewSignal("")
-	suppressBgWatch := false
 	var bgSaveSeq uint64
 
 	ui.Watch(func() *protocol.SystemSettingsDTO { return sh.App.AdminSettings.Get() }, func(cfg, _ *protocol.SystemSettingsDTO) {
 		if cfg == nil {
 			return
 		}
-		suppressBgWatch = true
+		dec := ""
 		if cfg.DecisionModelID != nil {
-			decisionModelID.Set(*cfg.DecisionModelID)
-		} else {
-			decisionModelID.Set("")
+			dec = strings.TrimSpace(*cfg.DecisionModelID)
 		}
+		ext := ""
 		if cfg.ExtractModelID != nil {
-			extractModelID.Set(*cfg.ExtractModelID)
-		} else {
-			extractModelID.Set("")
+			ext = strings.TrimSpace(*cfg.ExtractModelID)
 		}
+		cmp := ""
 		if cfg.ContextCompactModelID != nil {
-			compactModelID.Set(*cfg.ContextCompactModelID)
-		} else {
-			compactModelID.Set("")
+			cmp = strings.TrimSpace(*cfg.ContextCompactModelID)
 		}
-		suppressBgWatch = false
+		// Record expected values before calling .Set(...) so deferred inner ui.Watch
+		// flushes recognize passive hydration and never emit redundant PATCH requests.
+		syncedDecisionID = dec
+		syncedExtractID = ext
+		syncedCompactID = cmp
+		decisionModelID.Set(dec)
+		extractModelID.Set(ext)
+		compactModelID.Set(cmp)
 	})
 
 	// Sparse PATCH: only send the changed slot pointer so updating decision_model_id
@@ -710,39 +715,42 @@ func renderAdminModelsTab(sh *ShellUI) {
 	}
 
 	decisionWatchInit := false
-	ui.Watch(decisionModelID.Get, func(val, prev string) {
+	ui.Watch(decisionModelID.Get, func(val, _ string) {
 		if !decisionWatchInit {
 			decisionWatchInit = true
 			return
 		}
-		if suppressBgWatch || val == prev {
+		dm := strings.TrimSpace(val)
+		if dm == syncedDecisionID {
 			return
 		}
-		dm := strings.TrimSpace(val)
+		syncedDecisionID = dm
 		persistAuxModelSlot(protocol.UpdateSystemSettingsRequest{DecisionModelID: &dm})
 	})
 	extractWatchInit := false
-	ui.Watch(extractModelID.Get, func(val, prev string) {
+	ui.Watch(extractModelID.Get, func(val, _ string) {
 		if !extractWatchInit {
 			extractWatchInit = true
 			return
 		}
-		if suppressBgWatch || val == prev {
+		em := strings.TrimSpace(val)
+		if em == syncedExtractID {
 			return
 		}
-		em := strings.TrimSpace(val)
+		syncedExtractID = em
 		persistAuxModelSlot(protocol.UpdateSystemSettingsRequest{ExtractModelID: &em})
 	})
 	compactWatchInit := false
-	ui.Watch(compactModelID.Get, func(val, prev string) {
+	ui.Watch(compactModelID.Get, func(val, _ string) {
 		if !compactWatchInit {
 			compactWatchInit = true
 			return
 		}
-		if suppressBgWatch || val == prev {
+		cm := strings.TrimSpace(val)
+		if cm == syncedCompactID {
 			return
 		}
-		cm := strings.TrimSpace(val)
+		syncedCompactID = cm
 		persistAuxModelSlot(protocol.UpdateSystemSettingsRequest{ContextCompactModelID: &cm})
 	})
 

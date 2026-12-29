@@ -350,9 +350,21 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 		ExtractModelID:     strPtr("m-ext"),
 		MemoryBudget:       protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
 	})
-	tt.Frame()
+	for i := 0; i < 6; i++ {
+		tt.Frame()
+		time.Sleep(15 * time.Millisecond)
+	}
 	if tt.HasText(wantAmber) {
 		t.Fatalf("amber notice must disappear once dirty reference is resolved")
+	}
+	if tt.HasText("保存失败") {
+		t.Fatalf("passive AdminSettings updates must NOT trigger save failure notice, texts=%v", tt.Texts())
+	}
+	mu.Lock()
+	totalPatches := len(patchReqs)
+	mu.Unlock()
+	if totalPatches != 1 {
+		t.Fatalf("expected strictly 1 PATCH across entire flow (only Step 3 user click), got %d", totalPatches)
 	}
 
 	// Reactive hygiene check
@@ -459,5 +471,171 @@ func TestHeadlessV57_PendingAdminModelsDoesNotFlashDirtyRef(t *testing.T) {
 	}
 	if tt.HasText("已移除模型") || tt.HasText("指向的模型已不存在或不可用") {
 		t.Fatalf("valid inactive backup model must NOT trigger dirty-ref warning, texts=%v", tt.Texts())
+	}
+}
+
+func TestHeadlessV57_PassiveHydrationEmitsZeroPatchRequests(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		patchReqs []protocol.UpdateSystemSettingsRequest
+	)
+
+	hydratedDTO := protocol.SystemSettingsDTO{
+		DefaultChatModelID:    strPtr("m-main"),
+		DecisionModelID:       strPtr("deleted-uuid-404"),
+		ExtractModelID:        strPtr("m-ext"),
+		ContextCompactModelID: strPtr("m-cmp"),
+		MemoryBudget:          protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/admin/settings":
+			var req protocol.UpdateSystemSettingsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			patchReqs = append(patchReqs, req)
+			mu.Unlock()
+			isDirty := (req.DecisionModelID != nil && strings.TrimSpace(*req.DecisionModelID) == "deleted-uuid-404") ||
+				(req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) == "deleted-uuid-404") ||
+				(req.ContextCompactModelID != nil && strings.TrimSpace(*req.ContextCompactModelID) == "deleted-uuid-404")
+			if isDirty {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrNotFound, "decision_model_id references nonexistent model", nil))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.OK(hydratedDTO))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/settings":
+			_ = json.NewEncoder(w).Encode(protocol.OK(hydratedDTO))
+		default:
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v57_passive_hydration.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v57-hydration", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "admin-1",
+		Email:    "owner@fairy.test",
+		Nickname: "Owner",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	app.Gate.Set(model.GateReady)
+	app.AdminModels.Set([]protocol.AdminModelDTO{
+		{
+			ModelDTO: protocol.ModelDTO{
+				ID:              "m-main",
+				Provider:        protocol.ProviderAnthropic,
+				ProviderModelID: "claude-sonnet-4",
+				DisplayName:     "Claude Sonnet 4",
+				IsEnabled:       true,
+				IsDefault:       true,
+			},
+		},
+		{
+			ModelDTO: protocol.ModelDTO{
+				ID:              "m-ext",
+				Provider:        protocol.ProviderOpenAICompat,
+				ProviderModelID: "gpt-4o-mini",
+				DisplayName:     "GPT-4o mini",
+				IsEnabled:       false,
+			},
+		},
+		{
+			ModelDTO: protocol.ModelDTO{
+				ID:              "m-cmp",
+				Provider:        protocol.ProviderOpenAICompat,
+				ProviderModelID: "gpt-4.1-mini",
+				DisplayName:     "GPT-4.1 mini",
+				IsEnabled:       false,
+			},
+		},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 960)
+	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+	tt.SetDark(true)
+
+	// Open Admin Models tab before AdminSettings arrives (zero user clicks).
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Frame()
+
+	// Asynchronously hydrate AdminSettings with a dirty DecisionModelID plus valid Extract/Compact slots.
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		app.RunOnUI(func() {
+			cp := model.CloneSystemSettingsDTO(hydratedDTO)
+			app.AdminSettings.Set(&cp)
+		})
+	}()
+
+	wantAmber := "当前「决策模型」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。"
+	deadline := time.Now().Add(2 * time.Second)
+	hydrated := false
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("已移除模型") && tt.HasText(wantAmber) {
+			hydrated = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !hydrated {
+		t.Fatalf("timed out waiting for passive AdminSettings hydration to render dirty-ref UI, texts=%v", tt.Texts())
+	}
+
+	// Pump extra frames and wait briefly to ensure no deferred/async PATCH fires.
+	for i := 0; i < 8; i++ {
+		tt.Frame()
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	mu.Lock()
+	gotPatches := len(patchReqs)
+	mu.Unlock()
+	if gotPatches != 0 {
+		t.Fatalf("passive AdminSettings hydration must emit 0 PATCH requests, got %d: %+v", gotPatches, patchReqs)
+	}
+	if tt.HasText("保存失败") {
+		t.Fatalf("passive hydration must NOT render 保存失败 banner, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("已移除模型") || !tt.HasText(wantAmber) {
+		t.Fatalf("expected 已移除模型 and amber banner %q, texts=%v", wantAmber, tt.Texts())
+	}
+	if !tt.HasText("GPT-4o mini · OpenAI 兼容") || !tt.HasText("GPT-4.1 mini · OpenAI 兼容") {
+		t.Fatalf("expected hydrated extract and compact slot labels, texts=%v", tt.Texts())
+	}
+	if tt.HasText("deleted-uuid-404") {
+		t.Fatalf("must NEVER leak raw UUID in UI")
+	}
+
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites (%d): %v", len(ow), ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked (%d): %v", len(ut), ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects (%d): %v", len(se), se)
 	}
 }

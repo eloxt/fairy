@@ -1310,6 +1310,8 @@ func TestHeadlessV3P1_ReactiveMessageRowRetryHighlightAndStreaming(t *testing.T)
 func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T) {
 	var mu sync.Mutex
 	var patchReqs []protocol.UpdateSystemSettingsRequest
+	curExt := "uuid-deleted-model-999"
+	curCmp := "m-pro"
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1318,10 +1320,20 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
 			patchReqs = append(patchReqs, req)
+			if req.ExtractModelID != nil {
+				curExt = strings.TrimSpace(*req.ExtractModelID)
+			}
+			if req.ContextCompactModelID != nil {
+				curCmp = strings.TrimSpace(*req.ContextCompactModelID)
+			}
+			e, c := curExt, curCmp
 			mu.Unlock()
-			resp := protocol.SystemSettingsDTO{
-				ExtractModelID:        req.ExtractModelID,
-				ContextCompactModelID: req.ContextCompactModelID,
+			resp := protocol.SystemSettingsDTO{}
+			if e != "" {
+				resp.ExtractModelID = &e
+			}
+			if c != "" {
+				resp.ContextCompactModelID = &c
 			}
 			if req.MemoryBudget != nil {
 				resp.MemoryBudget = *req.MemoryBudget
