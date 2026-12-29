@@ -3,6 +3,8 @@ package protocol
 import (
 	"strings"
 	"time"
+
+	"github.com/eloxt/fairy/shared/prompttmpl"
 )
 
 type ModelProvider string
@@ -527,4 +529,45 @@ type UpdateSystemSettingsRequest struct {
 	SchedulePolicy          *SchedulePolicyConfig `json:"schedule_policy,omitempty"`
 	OutboundSSRFMode        *OutboundSSRFMode     `json:"outbound_ssrf_mode,omitempty"`
 	OutboundSSRFFakeIPCIDRs *string               `json:"outbound_ssrf_fakeip_cidrs,omitempty"`
+}
+
+// V2.11: Admin-editable global system prompt template contracts.
+
+type AdminSystemPromptDTO struct {
+	Template              string                       `json:"template"`
+	DefaultTemplate       string                       `json:"default_template"`
+	IsDefault             bool                         `json:"is_default"`
+	Version               int64                        `json:"version"`
+	ForceEffectiveVersion int64                        `json:"force_effective_version"`
+	UpdatedBy             string                       `json:"updated_by,omitempty"`
+	UpdatedByName         string                       `json:"updated_by_name,omitempty"`
+	UpdatedAt             *time.Time                   `json:"updated_at,omitempty"`
+	SHA256Prefix          string                       `json:"sha256_prefix"`
+	Placeholders          []prompttmpl.PlaceholderSpec `json:"placeholders"`
+	Validation            prompttmpl.ValidationResult  `json:"validation"`
+}
+
+type UpdateAdminSystemPromptRequest struct {
+	Template         string `json:"template"`
+	ApplyImmediately bool   `json:"apply_immediately"`
+	ExpectedVersion  *int64 `json:"expected_version,omitempty"`
+}
+
+type ResetAdminSystemPromptRequest struct {
+	ApplyImmediately bool `json:"apply_immediately"`
+}
+
+type PreviewAdminSystemPromptRequest struct {
+	Template        string `json:"template"`
+	BotName         string `json:"bot_name,omitempty"`
+	Timezone        string `json:"timezone,omitempty"`
+	EmptyProcedural bool   `json:"empty_procedural,omitempty"`
+}
+
+type PreviewAdminSystemPromptResponse struct {
+	Rendered   string                      `json:"rendered"`
+	RuneCount  int                         `json:"rune_count"`
+	EstTokens  int                         `json:"est_tokens"`
+	SampleVars prompttmpl.RenderVars       `json:"sample_vars"`
+	Validation prompttmpl.ValidationResult `json:"validation"`
 }

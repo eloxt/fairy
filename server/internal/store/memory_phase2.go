@@ -98,6 +98,13 @@ func (m *MemoryStore) CreateMessage(_ context.Context, msg Message) (Message, er
 	if msg.SearchTokens == "" {
 		msg.SearchTokens = messageSearchTokensForMemoryStore(msg.Content, msg.Status)
 	}
+	if msg.BubbleIndex < 0 {
+		msg.BubbleIndex = 0
+	}
+	if msg.RunID != nil {
+		r := *msg.RunID
+		msg.RunID = &r
+	}
 	m.state.messages[msg.ID] = msg
 	return msg, nil
 }
@@ -142,6 +149,13 @@ func (m *MemoryStore) UpdateMessage(_ context.Context, msg Message) (Message, er
 	}
 	msg.SearchTokens = messageSearchTokensForMemoryStore(msg.Content, msg.Status)
 	msg.UpdatedAt = time.Now().UTC()
+	if msg.BubbleIndex < 0 {
+		msg.BubbleIndex = 0
+	}
+	if msg.RunID != nil {
+		r := *msg.RunID
+		msg.RunID = &r
+	}
 	m.state.messages[msg.ID] = msg
 	return msg, nil
 }
@@ -432,6 +446,9 @@ func (m *MemoryStore) CreateTopicSegment(_ context.Context, seg TopicSegment) (T
 	if seg.SearchTokens == "" {
 		seg.SearchTokens = topicSegmentSearchTokensForMemoryStore(seg.Summary, seg.KeyEntities)
 	}
+	if seg.SystemPromptVersion < 0 {
+		seg.SystemPromptVersion = 0
+	}
 	seg.UpdatedAt = now
 	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
 	return cloneTopicSegment(seg), nil
@@ -515,6 +532,11 @@ func (m *MemoryStore) UpdateTopicSegment(_ context.Context, seg TopicSegment) (T
 		seg.RoutingMeta = existing.RoutingMeta
 	} else {
 		seg.RoutingMeta = normalizedMeta
+	}
+	if seg.SystemPromptVersion <= 0 && seg.SystemPromptSnapshot == "" {
+		seg.SystemPromptVersion = existing.SystemPromptVersion
+		seg.SystemPromptSnapshot = existing.SystemPromptSnapshot
+		seg.SystemPromptHash = existing.SystemPromptHash
 	}
 	seg.SearchTokens = topicSegmentSearchTokensForMemoryStore(seg.Summary, seg.KeyEntities)
 	seg.UpdatedAt = now

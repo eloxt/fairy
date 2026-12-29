@@ -587,4 +587,13 @@ type Store interface {
 	SwitchTopicSegmentAtomic(ctx context.Context, in SwitchTopicSegmentInput) (closedOld *TopicSegment, activeNew TopicSegment, switched bool, err error)
 	UpdateTopicSegmentLastUserInteraction(ctx context.Context, userID, botID, segmentID string, at time.Time) error
 	UpdateTopicSegmentPreheat(ctx context.Context, userID, botID, segmentID, summary string, throughSeq int64, at time.Time) (updated bool, err error)
+
+	// V2.11: Admin editable system prompt config, sendMessage multi-bubble / lazy carrier persistence,
+	// turn-group supersede, and Epoch-pinned system prompt snapshot writeback.
+	GetAdminSystemPromptConfig(ctx context.Context) (*AdminSystemPromptConfig, error)
+	SaveAdminSystemPromptConfig(ctx context.Context, update AdminSystemPromptUpdate) (*AdminSystemPromptConfig, error)
+	CreateAssistantBubbleMessage(ctx context.Context, params CreateBubbleParams) (*Message, error)
+	SupersedeTurnAssistantMessages(ctx context.Context, userID, botID, parentUserMsgID string) ([]string, error)
+	ListTurnAssistantMessages(ctx context.Context, userID, botID, parentUserMsgID string) ([]Message, error)
+	UpdateTopicSegmentSystemPrompt(ctx context.Context, segmentID string, version int64, snapshot, hash string) error
 }

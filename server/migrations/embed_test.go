@@ -675,8 +675,8 @@ func TestEmbeddedMigration0018V210Attachments(t *testing.T) {
 			sqlCount++
 		}
 	}
-	if sqlCount != 18 {
-		t.Fatalf("expected exactly 18 embedded SQL migrations, got %d", sqlCount)
+	if sqlCount < 18 {
+		t.Fatalf("expected at least 18 embedded SQL migrations, got %d", sqlCount)
 	}
 
 	raw, err := Files.ReadFile("0018_v210_attachments.sql")
@@ -712,6 +712,63 @@ func TestEmbeddedMigration0018V210Attachments(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0018_v210_attachments.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0020V211SendMessageAdminPrompt(t *testing.T) {
+	entries, err := fs.ReadDir(Files, ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations dir: %v", err)
+	}
+	sqlCount := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			sqlCount++
+		}
+	}
+	if sqlCount < 19 {
+		t.Fatalf("expected at least 19 embedded SQL migrations, got %d", sqlCount)
+	}
+
+	raw, err := Files.ReadFile("0020_v211_sendmessage_admin_prompt.sql")
+	if err != nil {
+		t.Fatalf("read 0020_v211_sendmessage_admin_prompt.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	if strings.Contains(upper, "CREATE EXTENSION") {
+		t.Errorf("0020_v211_sendmessage_admin_prompt.sql must not introduce any CREATE EXTENSION statements")
+	}
+	if strings.Contains(upper, "CONCURRENTLY") {
+		t.Errorf("0020_v211_sendmessage_admin_prompt.sql must not use CONCURRENTLY inside migration transaction")
+	}
+	if strings.Contains(sql, "nspname = 'public'") || strings.Contains(sql, "table_schema = 'public'") {
+		t.Errorf("0020_v211_sendmessage_admin_prompt.sql must use current_schema(), not hardcoded 'public'")
+	}
+
+	required := []string{
+		"ALTER TABLE messages",
+		"ADD COLUMN IF NOT EXISTS run_id",
+		"ADD COLUMN IF NOT EXISTS bubble_index",
+		"ADD COLUMN IF NOT EXISTS is_carrier",
+		"n.nspname = current_schema()",
+		"chk_messages_bubble_index_nonneg",
+		"CHECK (bubble_index >= 0)",
+		"CREATE INDEX IF NOT EXISTS idx_messages_bot_parent_user",
+		"ON messages (user_id, bot_id, parent_user_message_id, seq ASC)",
+		"CREATE INDEX IF NOT EXISTS idx_messages_bot_run",
+		"ON messages (user_id, bot_id, run_id, seq ASC)",
+		"ALTER TABLE topic_segments",
+		"ADD COLUMN IF NOT EXISTS system_prompt_version",
+		"ADD COLUMN IF NOT EXISTS system_prompt_snapshot",
+		"ADD COLUMN IF NOT EXISTS system_prompt_hash",
+		"chk_topic_segments_sysprompt_ver_nonneg",
+		"CHECK (system_prompt_version >= 0)",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0020_v211_sendmessage_admin_prompt.sql missing expected fragment: %s", needle)
 		}
 	}
 }

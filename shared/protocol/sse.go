@@ -7,10 +7,11 @@ type SSEEventType string
 
 const (
 	// V1 core run streaming events
-	SSEEventRecallMeta  SSEEventType = "recall_meta"
-	SSEEventStatus      SSEEventType = "status"
-	SSEEventDelta       SSEEventType = "delta"
-	SSEEventMemoryEvent SSEEventType = "memory_event"
+	SSEEventRecallMeta    SSEEventType = "recall_meta"
+	SSEEventStatus        SSEEventType = "status"
+	SSEEventDelta         SSEEventType = "delta"
+	SSEEventMessageBubble SSEEventType = "message_bubble"
+	SSEEventMemoryEvent   SSEEventType = "memory_event"
 	SSEEventUsage       SSEEventType = "usage"
 	SSEEventDone        SSEEventType = "done"
 	SSEEventStopped     SSEEventType = "stopped"
@@ -39,6 +40,15 @@ type SSEDeltaPayload struct {
 	Seq  int64  `json:"seq,omitempty"`
 }
 
+// SSEMessageBubblePayload carries a completed assistant bubble delivered via the V2.11 sendMessage tool.
+type SSEMessageBubblePayload struct {
+	Message             MessageDTO `json:"message"`
+	RunID               string     `json:"run_id"`
+	ParentUserMessageID string     `json:"parent_user_message_id,omitempty"`
+	BubbleIndex         int        `json:"bubble_index"`
+	HasMoreToolWork     bool       `json:"has_more_tool_work,omitempty"`
+}
+
 // SSEStatusPayload carries a transient natural-language status line for the Bot avatar Shimmer row (V2.4.1).
 // An empty Text ("") instructs the client to clear any active Shimmer status immediately.
 type SSEStatusPayload struct {
@@ -60,18 +70,23 @@ type SSEUsagePayload struct {
 }
 
 type SSEDonePayload struct {
-	Message MessageDTO `json:"message"`
+	Message            MessageDTO   `json:"message"`
+	Messages           []MessageDTO `json:"messages,omitempty"`
+	BubbleCount        int          `json:"bubble_count,omitempty"`
+	SuppressedNoOutput bool         `json:"suppressed_no_output,omitempty"`
 }
 
 type SSEStoppedPayload struct {
 	Message       *MessageDTO `json:"message,omitempty"`
 	EmptyCanceled bool        `json:"empty_canceled"`
+	BubbleCount   int         `json:"bubble_count,omitempty"`
 }
 
 type SSEErrorPayload struct {
-	Code      ErrorCode `json:"code"`
-	Message   string    `json:"message"`
-	Retryable bool      `json:"retryable"`
+	Code                 ErrorCode `json:"code"`
+	Message              string    `json:"message"`
+	Retryable            bool      `json:"retryable"`
+	PreservedBubbleCount int       `json:"preserved_bubble_count,omitempty"`
 }
 
 // Reserved V2 / V3+ tool & sandbox approval payloads.

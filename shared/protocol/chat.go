@@ -1,6 +1,9 @@
 package protocol
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type MessageRole string
 
@@ -108,6 +111,9 @@ type MessageDTO struct {
 	ReplyToPreview      *QuoteReplyPreviewDTO `json:"reply_to_preview,omitempty"`
 	ParentUserMessageID *string               `json:"parent_user_message_id,omitempty"`
 	TopicSegmentID      *string               `json:"topic_segment_id,omitempty"`
+	RunID               *string               `json:"run_id,omitempty"`
+	BubbleIndex         int                   `json:"bubble_index,omitempty"`
+	IsCarrier           bool                  `json:"is_carrier,omitempty"`
 	RecallMeta          *RecallMetaDTO        `json:"recall_meta,omitempty"`
 	MemoryEvents        []MemoryEventDTO      `json:"memory_events,omitempty"`
 	ToolTraces          []ToolTraceDTO        `json:"tool_traces,omitempty"`
@@ -152,9 +158,22 @@ type SendMessageRequest struct {
 }
 
 type SendMessageResponse struct {
-	UserMessage      MessageDTO `json:"user_message"`
-	AssistantMessage MessageDTO `json:"assistant_message"`
-	RunID            string     `json:"run_id"`
+	UserMessage          MessageDTO `json:"user_message"`
+	AssistantMessage     MessageDTO `json:"assistant_message,omitzero"`
+	RunID                string     `json:"run_id"`
+	SupersededMessageIDs []string   `json:"superseded_message_ids,omitempty"`
+}
+
+// HasAssistantMessage reports whether AssistantMessage carries a real persisted message.
+// In V2.11 sendMessage mode, SendMessage no longer pre-creates an empty placeholder so
+// AssistantMessage is zero-valued (omitted on the wire via omitzero).
+func (r SendMessageResponse) HasAssistantMessage() bool {
+	return strings.TrimSpace(r.AssistantMessage.ID) != ""
+}
+
+// AssistantMessageID returns the trimmed AssistantMessage ID or empty string when omitted.
+func (r SendMessageResponse) AssistantMessageID() string {
+	return strings.TrimSpace(r.AssistantMessage.ID)
 }
 
 type ListMessagesResponse struct {

@@ -98,7 +98,8 @@ type BotSectionUpdatedEventData struct {
 type RunStartedEventData struct {
 	BotID              string `json:"bot_id"`
 	RunID              string `json:"run_id"`
-	AssistantMessageID string `json:"assistant_message_id"`
+	UserMessageID      string `json:"user_message_id,omitempty"`
+	AssistantMessageID string `json:"assistant_message_id,omitempty"`
 }
 
 // RunFinishedReason distinguishes genuine turn completion from defensive state resets.
@@ -112,12 +113,15 @@ const (
 )
 
 type RunFinishedEventData struct {
-	BotID              string            `json:"bot_id"`
-	RunID              string            `json:"run_id"`
-	AssistantMessageID string            `json:"assistant_message_id,omitempty"`
-	Status             MessageStatus     `json:"status"`
-	Reason             RunFinishedReason `json:"reason,omitempty"`
-	Preview            string            `json:"preview,omitempty"`
+	BotID               string            `json:"bot_id"`
+	RunID               string            `json:"run_id"`
+	AssistantMessageID  string            `json:"assistant_message_id,omitempty"`
+	Status              MessageStatus     `json:"status"`
+	Reason              RunFinishedReason `json:"reason,omitempty"`
+	Preview             string            `json:"preview,omitempty"`
+	BubbleCount         int               `json:"bubble_count,omitempty"`
+	NotificationSummary string            `json:"notification_summary,omitempty"`
+	SuppressedNoOutput  bool              `json:"suppressed_no_output,omitempty"`
 }
 
 type MessageCreatedEventData struct {
