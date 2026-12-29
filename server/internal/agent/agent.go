@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	DefaultMaxSteps                    = 12
+	DefaultMaxSteps                    = 18
 	DefaultToolCallTimeout             = 20 * time.Second
 	AbsoluteMaxToolOutputRunes         = 32000 // Hard safety ceiling even when ToolExecutionResult.Skip3070Truncate is set
 	NativePDFUnsupportedNoToolsMessage = "当前模型暂不支持直接阅读 PDF 文档，请切换支持文档或工具调用的模型"
@@ -149,6 +149,9 @@ type PendingApproval struct {
 	NextToolSeq               int64                           `json:"next_tool_seq,omitempty"`
 	FreezeToolExpansion       bool                            `json:"freeze_tool_expansion,omitempty"`
 	CompactionState           string                          `json:"compaction_state,omitempty"`
+	SentBubbleCount           int                             `json:"sent_bubble_count,omitempty"`
+	LastBubbleMessageID       string                          `json:"last_bubble_message_id,omitempty"`
+	LastNotificationSummary   string                          `json:"last_notification_summary,omitempty"`
 }
 
 // PendingQuestion captures the stateless pause/resume snapshot when TurnExecutor
@@ -172,6 +175,9 @@ type PendingQuestion struct {
 	NextToolSeq               int64                          `json:"next_tool_seq,omitempty"`
 	FreezeToolExpansion       bool                           `json:"freeze_tool_expansion,omitempty"`
 	CompactionState           string                         `json:"compaction_state,omitempty"`
+	SentBubbleCount           int                            `json:"sent_bubble_count,omitempty"`
+	LastBubbleMessageID       string                         `json:"last_bubble_message_id,omitempty"`
+	LastNotificationSummary   string                         `json:"last_notification_summary,omitempty"`
 }
 
 type ToolRegistry struct {
@@ -306,6 +312,9 @@ type TurnRequest struct {
 	OnActivateAttachmentTools  func(ctx context.Context) []llm.ToolDefinition
 	OnMarkNativePDFUnsupported func(ctx context.Context, modelKey string)
 	OnEvent                    func(AgentEvent)
+	SendMessageMode            bool
+	InitialSentBubbleCount     int
+	OnSendMessage              func(ctx context.Context, req SendMessageBubbleInput) (SendMessageBubbleOutput, error)
 }
 
 type TurnResult struct {
@@ -314,6 +323,10 @@ type TurnResult struct {
 	EmptyCanceled             bool
 	SuppressedNoOutput        bool
 	NotificationSummary       string
+	SentBubbleCount           int
+	LastBubbleMessageID       string
+	LastNotificationSummary   string
+	CutoffAfterBubbles        bool
 	MemoryEvents              []protocol.MemoryEventDTO
 	ToolTraces                []protocol.ToolTraceDTO
 	ToolSteps                 []store.MessageToolStep
@@ -457,6 +470,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 	}
 
 	// Build unified catalog and determine whether lazy tool loading is active.
+	sendMessageMode := req.SendMessageMode && execCtx.Model.SupportsTools
 	var (
 		catalog         *ToolCatalog
 		lazyMode        bool
@@ -501,12 +515,36 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 	refreshActiveTools := func() {
 		activeToolSet = make(map[string]bool)
-		if !execCtx.Model.SupportsTools || e.registry == nil {
+		if !execCtx.Model.SupportsTools {
 			tools = nil
 			return
 		}
+		if e.registry == nil {
+			if sendMessageMode {
+				tools = []llm.ToolDefinition{SendMessageToolDefinition()}
+				activeToolSet[ToolNameSendMessage] = true
+			} else {
+				tools = nil
+			}
+			return
+		}
 		if !lazyMode {
-			tools = e.registry.Definitions(ctx, execCtx)
+			rawDefs := e.registry.Definitions(ctx, execCtx)
+			filtered := make([]llm.ToolDefinition, 0, len(rawDefs)+1)
+			hasSendMsg := false
+			for _, td := range rawDefs {
+				if td.Name == ToolNameSendMessage {
+					if !sendMessageMode {
+						continue
+					}
+					hasSendMsg = true
+				}
+				filtered = append(filtered, td)
+			}
+			if sendMessageMode && !hasSendMsg {
+				filtered = append([]llm.ToolDefinition{SendMessageToolDefinition()}, filtered...)
+			}
+			tools = filtered
 			for _, td := range tools {
 				activeToolSet[td.Name] = true
 			}
@@ -519,24 +557,53 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 		}
 		defs, activeIDs, _, _ := catalog.EnforceActiveToolsWithPriority(loadedTools, requiredIDs, usedInTurn, maxActiveTools)
+		if !sendMessageMode {
+			filteredDefs := make([]llm.ToolDefinition, 0, len(defs))
+			filteredIDs := make([]string, 0, len(activeIDs))
+			for i, id := range activeIDs {
+				if id == ToolNameSendMessage {
+					continue
+				}
+				filteredDefs = append(filteredDefs, defs[i])
+				filteredIDs = append(filteredIDs, id)
+			}
+			defs = filteredDefs
+			activeIDs = filteredIDs
+		}
 		tools = defs
 		for _, id := range activeIDs {
 			activeToolSet[id] = true
 		}
 	}
 
-	if execCtx.Model.SupportsTools && e.registry != nil {
-		catalog = e.registry.BuildCatalog(ctx, execCtx)
-		execCtx.ActiveCatalog = catalog
-		_, hasToolSearch := catalog.ByID["tool_search"]
-		lazyMode = hasToolSearch && !execCtx.LegacyEagerTools
-		for _, id := range seedLoaded {
-			if _, ok := catalog.ByID[id]; ok && !loadedSet[id] {
-				loadedSet[id] = true
-				loadedTools = append(loadedTools, id)
+	if execCtx.Model.SupportsTools {
+		if e.registry != nil {
+			catalog = e.registry.BuildCatalog(ctx, execCtx)
+			if sendMessageMode {
+				if _, exists := catalog.ByID[ToolNameSendMessage]; !exists {
+					desc := SendMessageToolDescriptor()
+					catalog.All = append([]ToolDescriptor{desc}, catalog.All...)
+					catalog.ByID[ToolNameSendMessage] = desc
+					catalog.OriginalIDMap[ToolNameSendMessage] = ToolNameSendMessage
+					catalog.CoreIDs = append([]string{ToolNameSendMessage}, catalog.CoreIDs...)
+					if len(catalog.CoreIDs) > MaxAlwaysLoadedCore {
+						overflow := catalog.CoreIDs[MaxAlwaysLoadedCore:]
+						catalog.CoreIDs = catalog.CoreIDs[:MaxAlwaysLoadedCore]
+						catalog.DeferredIDs = append(catalog.DeferredIDs, overflow...)
+					}
+				}
 			}
+			execCtx.ActiveCatalog = catalog
+			_, hasToolSearch := catalog.ByID["tool_search"]
+			lazyMode = hasToolSearch && !execCtx.LegacyEagerTools
+			for _, id := range seedLoaded {
+				if _, ok := catalog.ByID[id]; ok && !loadedSet[id] {
+					loadedSet[id] = true
+					loadedTools = append(loadedTools, id)
+				}
+			}
+			execCtx.LoadedTools = append([]string(nil), loadedTools...)
 		}
-		execCtx.LoadedTools = append([]string(nil), loadedTools...)
 		refreshActiveTools()
 	}
 
@@ -604,11 +671,51 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		tokenLimitRetried        bool
 		nativePDFFallbackUsed    bool
 		pendingPDFCompatModelKey string
-		hasVisibleBody           = strings.TrimSpace(req.InitialContent) != ""
-		notificationSummary      string
-		stepSuppressed           bool
-		pendingReanchorReason    = strings.TrimSpace(req.ReanchorReason)
+		hasVisibleBody              = !sendMessageMode && strings.TrimSpace(req.InitialContent) != ""
+		notificationSummary         string
+		stepSuppressed              bool
+		pendingReanchorReason       = strings.TrimSpace(req.ReanchorReason)
+		sentBubbleCount             = req.InitialSentBubbleCount
+		sentInCurrentSegment        int
+		lastBubbleMessageID         string
+		lastSendNotificationSummary string
+		nudgedMissingSendMessage    bool
 	)
+
+	resolvedNotificationSummary := func() string {
+		if lastSendNotificationSummary != "" {
+			return lastSendNotificationSummary
+		}
+		return notificationSummary
+	}
+
+	attachPreservedBubbleCount := func(payload any) any {
+		if !sendMessageMode || sentBubbleCount <= 0 {
+			return payload
+		}
+		switch p := payload.(type) {
+		case protocol.SSEErrorPayload:
+			p.PreservedBubbleCount = sentBubbleCount
+			return p
+		case store.SSEErrorPayloadV25:
+			p.PreservedBubbleCount = sentBubbleCount
+			return p
+		default:
+			return payload
+		}
+	}
+
+	stoppedResult := func(steps int) TurnResult {
+		res := buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, citations, uiBlocks, todoItems, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, steps)
+		res.SentBubbleCount = sentBubbleCount
+		res.LastBubbleMessageID = lastBubbleMessageID
+		res.LastNotificationSummary = lastSendNotificationSummary
+		res.NotificationSummary = resolvedNotificationSummary()
+		if sendMessageMode {
+			res.EmptyCanceled = sentBubbleCount == 0 && strings.TrimSpace(res.Content) == ""
+		}
+		return res
+	}
 
 	markNativePDFUnsupported := func(modelKey string) {
 		key := strings.TrimSpace(modelKey)
@@ -679,7 +786,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		if !errors.As(err, &pdfErr) {
 			return false, false, nil
 		}
-		if nativePDFFallbackUsed || deltaSeq > 0 || hasVisibleBody || stepEmittedVisible || stepToolCallCount > 0 {
+		if nativePDFFallbackUsed || deltaSeq > 0 || hasVisibleBody || sentBubbleCount > 0 || stepEmittedVisible || stepToolCallCount > 0 {
 			return false, false, nil
 		}
 		if !execCtx.Model.SupportsTools {
@@ -793,13 +900,16 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 	// executeToolBatch runs a sequence of tool calls; if any call requires approval or user question,
 	// it stops immediately and returns a non-nil PendingApproval or PendingQuestion snapshot.
-	executeToolBatch := func(stepNum int, assistantText string, calls []llm.ToolCall, stepEmittedLLMStatus bool, appendToLastStep bool) (*PendingApproval, *PendingQuestion, bool) {
+	// In V2.11 SendMessageMode, sendMessage calls execute synchronously first (zero-latency bubble
+	// delivery) before business tools, while RoleTool messages are appended in strict original order.
+	executeToolBatch := func(stepNum int, assistantText string, calls []llm.ToolCall, appendToLastStep bool, rejectNonSendMessage bool) (*PendingApproval, *PendingQuestion, bool) {
+		normCalls := append([]llm.ToolCall(nil), calls...)
 		var stepRec *store.MessageToolStep
 		if appendToLastStep && len(toolSteps) > 0 {
 			stepRec = &toolSteps[len(toolSteps)-1]
 		} else {
-			pCalls := make([]store.PersistedToolCall, 0, len(calls))
-			for _, c := range calls {
+			pCalls := make([]store.PersistedToolCall, 0, len(normCalls))
+			for _, c := range normCalls {
 				pCalls = append(pCalls, store.PersistedToolCall{
 					ID:        c.ID,
 					Name:      c.Name,
@@ -836,21 +946,17 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			})
 		}
 
-		for idx, tc := range calls {
-			if ctx.Err() != nil {
-				return nil, nil, true
-			}
-
-			// Step 0 (P0-6): Normalize provider-prefixed, cased, or aliased tool names before self-heal/repair.
-			if catalog != nil {
-				if resolvedName, nameChanged := ResolveToolName(tc.Name, catalog); nameChanged {
-					tc.Name = resolvedName
-					// Keep the preceding assistant message's ToolCall.Name consistent with ToolResult.Name.
+		// Step 0 (P0-6): Normalize provider-prefixed, cased, or aliased tool names upfront so
+		// sendMessage partitioning and assistant/tool call-name matching stay consistent.
+		if catalog != nil {
+			for i := range normCalls {
+				if resolvedName, nameChanged := ResolveToolName(normCalls[i].Name, catalog); nameChanged {
+					normCalls[i].Name = resolvedName
 					for mi := len(messages) - 1; mi >= 0; mi-- {
 						if messages[mi].Role == llm.RoleAssistant && len(messages[mi].ToolCalls) > 0 {
 							updatedCalls := append([]llm.ToolCall(nil), messages[mi].ToolCalls...)
 							for ci := range updatedCalls {
-								if updatedCalls[ci].ID == tc.ID {
+								if updatedCalls[ci].ID == normCalls[i].ID {
 									updatedCalls[ci].Name = resolvedName
 								}
 							}
@@ -859,11 +965,166 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						}
 					}
 					for ci := range stepRec.ToolCalls {
-						if stepRec.ToolCalls[ci].ID == tc.ID {
+						if stepRec.ToolCalls[ci].ID == normCalls[i].ID {
 							stepRec.ToolCalls[ci].Name = resolvedName
 						}
 					}
 				}
+			}
+		}
+
+		type batchOutcome struct {
+			ready   bool
+			flushed bool
+			callID  string
+			name    string
+			content string
+			isError bool
+			images  []llm.ContentPart
+		}
+		outcomes := make([]batchOutcome, len(normCalls))
+		setOutcome := func(idx int, callID, name, content string, isError bool, images []llm.ContentPart) {
+			outcomes[idx] = batchOutcome{
+				ready:   true,
+				callID:  callID,
+				name:    name,
+				content: content,
+				isError: isError,
+				images:  images,
+			}
+		}
+		flushReadyOutcomes := func() {
+			for i := range outcomes {
+				if !outcomes[i].ready || outcomes[i].flushed {
+					continue
+				}
+				outcomes[i].flushed = true
+				appendMessage(llm.ChatMessage{
+					Role: llm.RoleTool,
+					ToolResult: &llm.ToolResult{
+						CallID:  outcomes[i].callID,
+						Name:    outcomes[i].name,
+						Content: outcomes[i].content,
+						IsError: outcomes[i].isError,
+						Images:  outcomes[i].images,
+					},
+				})
+				recordPersistedResult(outcomes[i].callID, outcomes[i].name, outcomes[i].content, outcomes[i].isError, len(outcomes[i].images), nextToolSeq)
+			}
+		}
+
+		var sendIndices, otherIndices []int
+		for i, tc := range normCalls {
+			if sendMessageMode && tc.Name == ToolNameSendMessage {
+				sendIndices = append(sendIndices, i)
+			} else {
+				otherIndices = append(otherIndices, i)
+			}
+		}
+		hasMoreToolWork := len(otherIndices) > 0 && !rejectNonSendMessage
+
+		// Phase 1 (V2.11): Execute all sendMessage calls synchronously first (zero-latency delivery,
+		// 100% invisible to tool SSE/ToolTraces/status/approval).
+		sendSchema := SendMessageToolDefinition().InputSchema
+		for _, idx := range sendIndices {
+			if ctx.Err() != nil {
+				flushReadyOutcomes()
+				return nil, nil, true
+			}
+			tc := normCalls[idx]
+			usedInTurn[ToolNameSendMessage] = true
+
+			repaired, _, repErr := RepairToolCallArguments(tc.Arguments, sendSchema)
+			if repErr != nil {
+				errPayload, _ := json.Marshal(map[string]any{
+					"ok":      false,
+					"error":   "invalid_arguments",
+					"message": fmt.Sprintf("sendMessage 参数不是合法的 JSON 对象（%v）。请传入包含 content 字符串的合法 JSON 对象。", repErr),
+				})
+				setOutcome(idx, tc.ID, tc.Name, string(errPayload), true, nil)
+				continue
+			}
+			tc.Arguments = repaired
+
+			var args SendMessageArgs
+			if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+				setOutcome(idx, tc.ID, tc.Name, `{"ok":false,"error":"invalid_arguments","message":"sendMessage 参数必须是包含 content 字符串的合法 JSON 对象。"}`, true, nil)
+				continue
+			}
+
+			cleanedContent := StripHiddenProtocolTags(args.Content)
+			if strings.TrimSpace(cleanedContent) == "" {
+				setOutcome(idx, tc.ID, tc.Name, `{"ok":false,"error":"empty_content","message":"content 不能为空，请传入要展示给用户的正文。"}`, true, nil)
+				continue
+			}
+
+			if sentBubbleCount >= MaxSendMessagesPerTurn {
+				setOutcome(idx, tc.ID, tc.Name, `{"ok":false,"error":"send_message_limit_reached","message":"本轮已达到最多 8 条气泡上限，请停止继续发送。"}`, true, nil)
+				continue
+			}
+
+			notifSummary := SanitizeSendMessageNotificationSummary(args.NotificationSummary)
+			bubbleIdx := sentBubbleCount
+			out := SendMessageBubbleOutput{BubbleIndex: bubbleIdx}
+			if req.OnSendMessage != nil {
+				delivered, sendErr := req.OnSendMessage(ctx, SendMessageBubbleInput{
+					CallID:              tc.ID,
+					Content:             cleanedContent,
+					NotificationSummary: notifSummary,
+					BubbleIndex:         bubbleIdx,
+					HasMoreToolWork:     hasMoreToolWork,
+				})
+				if sendErr != nil {
+					if ctx.Err() != nil {
+						flushReadyOutcomes()
+						return nil, nil, true
+					}
+					errPayload, _ := json.Marshal(map[string]any{
+						"ok":      false,
+						"error":   "delivery_failed",
+						"message": sendErr.Error(),
+					})
+					setOutcome(idx, tc.ID, tc.Name, string(errPayload), true, nil)
+					continue
+				}
+				out = delivered
+			}
+
+			sentBubbleCount++
+			sentInCurrentSegment++
+			if strings.TrimSpace(out.MessageID) != "" {
+				lastBubbleMessageID = strings.TrimSpace(out.MessageID)
+			}
+			if notifSummary != "" {
+				lastSendNotificationSummary = notifSummary
+			}
+
+			okPayload, _ := json.Marshal(map[string]any{
+				"ok":           true,
+				"delivered":    true,
+				"bubble_index": out.BubbleIndex,
+				"message_id":   out.MessageID,
+			})
+			setOutcome(idx, tc.ID, tc.Name, string(okPayload), false, nil)
+		}
+
+		// Phase 2: Execute remaining business tools in original relative order.
+		for pos, idx := range otherIndices {
+			if ctx.Err() != nil {
+				flushReadyOutcomes()
+				return nil, nil, true
+			}
+			tc := normCalls[idx]
+
+			if rejectNonSendMessage {
+				usedInTurn[tc.Name] = true
+				setOutcome(idx, tc.ID, tc.Name, `{"ok":false,"error":"tool_budget_exhausted","message":"已达到本轮工具调用上限，禁止再调用业务工具。请仅调用 sendMessage 发送最终结论。"}`, true, nil)
+				continue
+			}
+
+			if e.registry == nil {
+				setOutcome(idx, tc.ID, tc.Name, fmt.Sprintf("unknown tool %q", tc.Name), true, nil)
+				continue
 			}
 
 			// Self-Healing Deferred Call: if lazyMode is active and NOT frozen (Owner Option A #5:
@@ -874,16 +1135,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					if execCtx.FreezeToolExpansion {
 						usedInTurn[tc.Name] = true
 						frozenContent := fmt.Sprintf(`{"error":"tool_not_loaded","tool":%q,"instruction":"当前长对话已冻结自动工具展开以保护缓存。如需使用工具 %s，请先显式调用 tool_search 加载它。"}`, tc.Name, tc.Name)
-						appendMessage(llm.ChatMessage{
-							Role: llm.RoleTool,
-							ToolResult: &llm.ToolResult{
-								CallID:  tc.ID,
-								Name:    tc.Name,
-								Content: frozenContent,
-								IsError: true,
-							},
-						})
-						recordPersistedResult(tc.ID, tc.Name, frozenContent, true, 0, nextToolSeq)
+						setOutcome(idx, tc.ID, tc.Name, frozenContent, true, nil)
 						continue
 					}
 					if !selfHealedTools[tc.Name] {
@@ -892,16 +1144,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						appendLoadedUnique(expanded)
 						refreshActiveTools()
 						healContent := fmt.Sprintf(`{"self_healed":true,"loaded_tools":%s,"instruction":"工具 %s 的完整参数 Schema 已自动加载完毕，请根据已加载的 Schema 重新调用它。"}`, mustMarshalStrings(expanded), tc.Name)
-						appendMessage(llm.ChatMessage{
-							Role: llm.RoleTool,
-							ToolResult: &llm.ToolResult{
-								CallID:  tc.ID,
-								Name:    tc.Name,
-								Content: healContent,
-								IsError: false,
-							},
-						})
-						recordPersistedResult(tc.ID, tc.Name, healContent, false, 0, nextToolSeq)
+						setOutcome(idx, tc.ID, tc.Name, healContent, false, nil)
 						continue
 					}
 				}
@@ -923,18 +1166,13 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				errContent := fmt.Sprintf("工具 %s 的参数不是合法的 JSON 对象（%v）。请严格按照该工具的参数 Schema 重新生成合法 JSON 参数后再调用。", tc.Name, repErr)
 				if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, errContent, true); tripped {
 					forceFinalStep = true
-					errContent = errContent + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+					if sendMessageMode {
+						errContent = errContent + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 sendMessage 基于现有信息向用户作答或说明卡点。]"
+					} else {
+						errContent = errContent + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+					}
 				}
-				appendMessage(llm.ChatMessage{
-					Role: llm.RoleTool,
-					ToolResult: &llm.ToolResult{
-						CallID:  tc.ID,
-						Name:    tc.Name,
-						Content: errContent,
-						IsError: true,
-					},
-				})
-				recordPersistedResult(tc.ID, tc.Name, errContent, true, 0, nextToolSeq)
+				setOutcome(idx, tc.ID, tc.Name, errContent, true, nil)
 				continue
 			}
 			tc.Arguments = repaired
@@ -948,18 +1186,13 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				precheckMsg := strings.TrimSpace(insp.PrecheckError)
 				if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, precheckMsg, true); tripped {
 					forceFinalStep = true
-					precheckMsg = precheckMsg + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+					if sendMessageMode {
+						precheckMsg = precheckMsg + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 sendMessage 基于现有信息向用户作答或说明卡点。]"
+					} else {
+						precheckMsg = precheckMsg + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+					}
 				}
-				appendMessage(llm.ChatMessage{
-					Role: llm.RoleTool,
-					ToolResult: &llm.ToolResult{
-						CallID:  tc.ID,
-						Name:    tc.Name,
-						Content: precheckMsg,
-						IsError: true,
-					},
-				})
-				recordPersistedResult(tc.ID, tc.Name, precheckMsg, true, 0, nextToolSeq)
+				setOutcome(idx, tc.ID, tc.Name, precheckMsg, true, nil)
 				continue
 			}
 
@@ -971,13 +1204,14 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if !isDestructive && !execCtx.Unattended && !execCtx.IsScheduled && tc.Name != "shell_exec" && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == tc.Name {
 					l2Remembered = true
 				} else {
+					flushReadyOutcomes()
 					risk := insp.RiskLevel
 					if risk == "" {
 						risk = protocol.ToolApprovalRiskWrite
 					}
 					var remaining []llm.ToolCall
-					if idx+1 < len(calls) {
-						remaining = append([]llm.ToolCall(nil), calls[idx+1:]...)
+					for _, rIdx := range otherIndices[pos+1:] {
+						remaining = append(remaining, normCalls[rIdx])
 					}
 					// Clear any active Shimmer status right before handing off to confirmation card.
 					emitStatus("")
@@ -1020,6 +1254,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						NextToolSeq:               nextToolSeq,
 						FreezeToolExpansion:       execCtx.FreezeToolExpansion,
 						CompactionState:           req.CompactionState,
+						SentBubbleCount:           sentBubbleCount,
+						LastBubbleMessageID:       lastBubbleMessageID,
+						LastNotificationSummary:   lastSendNotificationSummary,
 					}, nil, false
 				}
 			}
@@ -1057,15 +1294,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				sourceKey = desc.SourceKey
 			}
 
-			// V2.4.1 fallback status: if the model did not emit <fairy_status> in this step,
-			// synthesize a natural, sanitized Chinese status line (keeping PM-1 memory_upsert/forget silent).
-			if !stepEmittedLLMStatus && !IsSilentStatusTool(tc.Name) {
-				if fallbackStatus := SynthesizeToolStatus(tc.Name, tc.Arguments, desc, insp); fallbackStatus != "" {
-					emitStatus(fallbackStatus)
-				}
-			}
-
-			suppressToolSSE := tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide" || tc.Name == "ask_user_question" || tc.Name == "todo_write" || tc.Name == "ui_chart" || tc.Name == "ui_widget"
+			// V2.11: Server NEVER synthesizes tool-type Shimmer statuses; only model-emitted <fairy_status> drives SSEEventStatus.
+			suppressToolSSE := tc.Name == ToolNameSendMessage || tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide" || tc.Name == "ask_user_question" || tc.Name == "todo_write" || tc.Name == "ui_chart" || tc.Name == "ui_widget"
 			if !suppressToolSSE {
 				stepCounter++
 				var inputMap map[string]any
@@ -1106,9 +1336,10 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 
 			if len(res.PendingQuestions) > 0 && !res.IsError && execErr == nil {
+				flushReadyOutcomes()
 				var remaining []llm.ToolCall
-				if idx+1 < len(calls) {
-					remaining = append([]llm.ToolCall(nil), calls[idx+1:]...)
+				for _, rIdx := range otherIndices[pos+1:] {
+					remaining = append(remaining, normCalls[rIdx])
 				}
 				emitStatus("")
 				return nil, &PendingQuestion{
@@ -1130,6 +1361,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					NextToolSeq:               nextToolSeq,
 					FreezeToolExpansion:       execCtx.FreezeToolExpansion,
 					CompactionState:           req.CompactionState,
+					SentBubbleCount:           sentBubbleCount,
+					LastBubbleMessageID:       lastBubbleMessageID,
+					LastNotificationSummary:   lastSendNotificationSummary,
 				}, false
 			}
 
@@ -1262,36 +1496,37 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			// 3-consecutive-repeat loop circuit breaker (hashes full pre-truncation result).
 			if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, rawResultContent, res.IsError); tripped {
 				forceFinalStep = true
-				res.Content = res.Content + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+				if sendMessageMode {
+					res.Content = res.Content + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 sendMessage 基于现有信息向用户作答或说明卡点。]"
+				} else {
+					res.Content = res.Content + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+				}
 			}
 
-			appendMessage(llm.ChatMessage{
-				Role: llm.RoleTool,
-				ToolResult: &llm.ToolResult{
-					CallID:  tc.ID,
-					Name:    tc.Name,
-					Content: res.Content,
-					IsError: res.IsError,
-					Images:  res.Images,
-				},
-			})
-			recordPersistedResult(tc.ID, tc.Name, res.Content, res.IsError, len(res.Images), nextToolSeq)
+			setOutcome(idx, tc.ID, tc.Name, res.Content, res.IsError, res.Images)
 		}
+
+		// Phase 3: Append all RoleTool messages in strict original assistant.ToolCalls order.
+		flushReadyOutcomes()
 		return nil, nil, false
 	}
 
 	stepsRun := startStep - 1
 
 	// If resuming from a paused approval/question step that had trailing tool calls, drain them first.
-	if len(req.PendingToolCalls) > 0 && e.registry != nil {
-		pending, pendingQ, canceled := executeToolBatch(stepsRun, "", req.PendingToolCalls, false, true)
+	if len(req.PendingToolCalls) > 0 && (e.registry != nil || sendMessageMode) {
+		pending, pendingQ, canceled := executeToolBatch(stepsRun, "", req.PendingToolCalls, true, false)
 		if canceled {
-			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, citations, uiBlocks, todoItems, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, stepsRun), nil
+			return stoppedResult(stepsRun), nil
 		}
 		if pending != nil {
 			return TurnResult{
 				Content:                   fullText.String(),
 				Status:                    protocol.MessageStatusAwaitingApproval,
+				NotificationSummary:       resolvedNotificationSummary(),
+				SentBubbleCount:           sentBubbleCount,
+				LastBubbleMessageID:       lastBubbleMessageID,
+				LastNotificationSummary:   lastSendNotificationSummary,
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
@@ -1315,6 +1550,10 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			return TurnResult{
 				Content:                   fullText.String(),
 				Status:                    protocol.MessageStatusAwaitingQuestion,
+				NotificationSummary:       resolvedNotificationSummary(),
+				SentBubbleCount:           sentBubbleCount,
+				LastBubbleMessageID:       lastBubbleMessageID,
+				LastNotificationSummary:   lastSendNotificationSummary,
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
@@ -1338,7 +1577,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 	for step := startStep; step <= maxSteps; step++ {
 		if ctx.Err() != nil {
-			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, citations, uiBlocks, todoItems, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, stepsRun), nil
+			return stoppedResult(stepsRun), nil
 		}
 		stepsRun = step
 
@@ -1383,19 +1622,36 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 		}
 
-		// V2.7 Section 3.2.5: NEVER clear stepTools during forceFinalStep (clearing tools busts the
-		// entire KV prefix). Instead keep tools[] byte-identical, pass ToolChoice="none", append a
-		// one-shot convergence hint, and ignore any tool calls returned.
+		// V2.11: When a multi-step SendMessageMode turn reaches its final step budget, activate
+		// forceFinalStep automatically so the model converges via sendMessage without calling more tools.
+		if sendMessageMode && step == maxSteps && step > startStep && !forceFinalStep {
+			forceFinalStep = true
+		}
+
+		// V2.7 Section 3.2.5 & V2.11: NEVER clear stepTools during forceFinalStep (clearing tools busts
+		// the entire KV prefix). In legacy mode, pass ToolChoice="none" and ignore tool calls.
+		// In V2.11 SendMessageMode, keep ToolChoice="" so sendMessage remains callable while rejecting
+		// all non-sendMessage business tools inside executeToolBatch.
 		stepTools := tools
 		toolChoice := ""
 		if forceFinalStep {
-			toolChoice = "none"
-			if !forceFinalNoticeAppended {
-				forceFinalNoticeAppended = true
-				appendMessage(llm.ChatMessage{
-					Role:    llm.RoleUser,
-					Content: "[系统提示：已达到本轮工具调用上限，请基于已有信息直接用文字回答用户，不要再调用任何工具。]",
-				})
+			if sendMessageMode {
+				if !forceFinalNoticeAppended {
+					forceFinalNoticeAppended = true
+					appendMessage(llm.ChatMessage{
+						Role:    llm.RoleUser,
+						Content: "[系统提示：已达到本轮工具调用上限，请停止调用其他业务工具，仅基于已有信息立即调用 sendMessage 工具向用户发送最终结论。]",
+					})
+				}
+			} else {
+				toolChoice = "none"
+				if !forceFinalNoticeAppended {
+					forceFinalNoticeAppended = true
+					appendMessage(llm.ChatMessage{
+						Role:    llm.RoleUser,
+						Content: "[系统提示：已达到本轮工具调用上限，请基于已有信息直接用文字回答用户，不要再调用任何工具。]",
+					})
+				}
 			}
 		}
 
@@ -1424,7 +1680,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				pendingPDFCompatModelKey = ""
-				return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, citations, uiBlocks, todoItems, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, stepsRun), nil
+				return stoppedResult(stepsRun), nil
 			}
 			// PM D1: If Track B retry itself failed, NEVER write ParamNativePDFUnsupported to CompatStore.
 			if pendingPDFCompatModelKey != "" {
@@ -1454,23 +1710,27 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					continue
 				}
 			}
-			emit(protocol.SSEEventError, buildSSEErrorPayload(err))
+			emit(protocol.SSEEventError, attachPreservedBubbleCount(buildSSEErrorPayload(err)))
 			return TurnResult{
-				Content:               fullText.String(),
-				Status:                protocol.MessageStatusFailed,
-				MemoryEvents:          memoryEvents,
-				ToolTraces:            toolTraces,
-				ToolSteps:             toolSteps,
-				Citations:             citations,
-				UIBlocks:              uiBlocks,
-				TodoItems:             todoItems,
-				LoadedTools:           loadedTools,
-				ToolClearMarks:        toolClearMarks,
-				LastPromptInputTokens: lastPromptInputTokens,
-				LastPromptEstTokens:   lastPromptEstTokens,
-				TotalUsage:            totalUsage,
-				TotalCost:             totalCost,
-				Steps:                 stepsRun,
+				Content:                 fullText.String(),
+				Status:                  protocol.MessageStatusFailed,
+				NotificationSummary:     resolvedNotificationSummary(),
+				SentBubbleCount:         sentBubbleCount,
+				LastBubbleMessageID:     lastBubbleMessageID,
+				LastNotificationSummary: lastSendNotificationSummary,
+				MemoryEvents:            memoryEvents,
+				ToolTraces:              toolTraces,
+				ToolSteps:               toolSteps,
+				Citations:               citations,
+				UIBlocks:                uiBlocks,
+				TodoItems:               todoItems,
+				LoadedTools:             loadedTools,
+				ToolClearMarks:          toolClearMarks,
+				LastPromptInputTokens:   lastPromptInputTokens,
+				LastPromptEstTokens:     lastPromptEstTokens,
+				TotalUsage:              totalUsage,
+				TotalCost:               totalCost,
+				Steps:                   stepsRun,
 			}, err
 		}
 
@@ -1480,16 +1740,25 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			stepReasoningItems []llm.ReasoningItem
 			stepUsage          llm.TokenUsage
 			streamErr          error
-			emittedLLMStatus   bool
 		)
 
+		parserInitialVisible := hasVisibleBody
+		if sendMessageMode {
+			// In V2.11 SendMessageMode, plain assistant text is never user-visible, so every step
+			// parses leading <fairy_status>, <fairy_notification>, and <fairy_no_output/> cleanly.
+			parserInitialVisible = false
+		}
 		statusParser := NewStatusTagParser(
-			hasVisibleBody,
+			parserInitialVisible,
 			func(delta string) {
 				if delta == "" {
 					return
 				}
 				stepText.WriteString(delta)
+				if sendMessageMode {
+					// V2.11: Hide plain assistant text completely (zero SSEEventDelta, never appended to fullText).
+					return
+				}
 				fullText.WriteString(delta)
 				deltaSeq++
 				emit(protocol.SSEEventDelta, protocol.SSEDeltaPayload{
@@ -1498,7 +1767,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				})
 			},
 			func(statusText string) {
-				emittedLLMStatus = true
 				emitStatus(statusText)
 			},
 		)
@@ -1528,11 +1796,17 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 		}
 		statusParser.Flush()
-		hasVisibleBody = statusParser.HasVisibleBody()
+		if sendMessageMode {
+			// PM-632: Evaluate no-output sentinel independently per step on stepHiddenText.
+			stepSuppressed = statusParser.SuppressedNoOutput() ||
+				(execCtx.SilentIfNoChange && IsWholeNoOutputSentinel(stepText.String()))
+		} else {
+			hasVisibleBody = statusParser.HasVisibleBody()
+			stepSuppressed = statusParser.SuppressedNoOutput()
+		}
 		if s := statusParser.NotificationSummary(); s != "" {
 			notificationSummary = s
 		}
-		stepSuppressed = statusParser.SuppressedNoOutput()
 
 		if ctx.Err() != nil {
 			pendingPDFCompatModelKey = ""
@@ -1548,7 +1822,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			if req.PrefixDiagCache != nil {
 				req.PrefixDiagCache.Set(execCtx.UserID, execCtx.BotID, stepFP)
 			}
-			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, citations, uiBlocks, todoItems, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, stepsRun), nil
+			return stoppedResult(stepsRun), nil
 		}
 
 		// Handle streaming runaway tool arguments: 1 silent retry, 2nd triggers circuit break -> direct final answer.
@@ -1572,7 +1846,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					Role:    llm.RoleAssistant,
 					Content: partial,
 				})
-				noRepeatHint = "不要重复前文已输出的内容，直接"
+				if !sendMessageMode {
+					noRepeatHint = "不要重复前文已输出的内容，直接"
+				}
+			}
+			if sendMessageMode && sentBubbleCount > 0 {
+				noRepeatHint = "不要重复已通过 sendMessage 发送给用户的内容，直接"
 			}
 			if runawayRetries == 1 && step < maxSteps {
 				appendMessage(llm.ChatMessage{
@@ -1583,27 +1862,43 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 			if step < maxSteps && !forceFinalStep {
 				forceFinalStep = true
-				appendMessage(llm.ChatMessage{
-					Role:    llm.RoleUser,
-					Content: fmt.Sprintf("[系统熔断提示：工具调用参数%s多次复读异常已熔断。请停止调用工具，%s用简洁清晰的文字回复用户。]", toolHint, noRepeatHint),
-				})
+				if sendMessageMode {
+					appendMessage(llm.ChatMessage{
+						Role:    llm.RoleUser,
+						Content: fmt.Sprintf("[系统熔断提示：工具调用参数%s多次复读异常已熔断。请停止调用其他业务工具，%s仅调用一次简洁清晰的 sendMessage 回复用户。]", toolHint, noRepeatHint),
+					})
+				} else {
+					appendMessage(llm.ChatMessage{
+						Role:    llm.RoleUser,
+						Content: fmt.Sprintf("[系统熔断提示：工具调用参数%s多次复读异常已熔断。请停止调用工具，%s用简洁清晰的文字回复用户。]", toolHint, noRepeatHint),
+					})
+				}
 				continue
 			}
 			emit(protocol.SSEEventError, protocol.SSEErrorPayload{
-				Code:      protocol.ErrInternal,
-				Message:   "工具调用参数生成异常已中止，请重试或精简请求。",
-				Retryable: true,
+				Code:                 protocol.ErrInternal,
+				Message:              "工具调用参数生成异常已中止，请重试或精简请求。",
+				Retryable:            true,
+				PreservedBubbleCount: sentBubbleCount,
 			})
 			return TurnResult{
 				Content:                   fullText.String(),
 				Status:                    protocol.MessageStatusFailed,
+				NotificationSummary:       resolvedNotificationSummary(),
+				SentBubbleCount:           sentBubbleCount,
+				LastBubbleMessageID:       lastBubbleMessageID,
+				LastNotificationSummary:   lastSendNotificationSummary,
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
+				ToolSteps:                 toolSteps,
 				Citations:                 citations,
 				UIBlocks:                  uiBlocks,
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
+				ToolClearMarks:            toolClearMarks,
+				LastPromptInputTokens:     lastPromptInputTokens,
+				LastPromptEstTokens:       lastPromptEstTokens,
 				TotalUsage:                totalUsage,
 				TotalCost:                 totalCost,
 				Steps:                     stepsRun,
@@ -1625,7 +1920,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					Role:    llm.RoleAssistant,
 					Content: partial,
 				})
-				noRepeatHint = "不要重复前文已输出内容，直接"
+				if !sendMessageMode {
+					noRepeatHint = "不要重复前文已输出内容，直接"
+				}
+			}
+			if sendMessageMode && sentBubbleCount > 0 {
+				noRepeatHint = "不要重复已通过 sendMessage 发送给用户的内容，直接"
 			}
 			if cutoffRetries == 1 && step < maxSteps {
 				appendMessage(llm.ChatMessage{
@@ -1636,16 +1936,23 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 			if step < maxSteps && !forceFinalStep {
 				forceFinalStep = true
-				appendMessage(llm.ChatMessage{
-					Role:    llm.RoleUser,
-					Content: fmt.Sprintf("[系统提示：工具调用%s连续被截断。请%s基于当前已有信息向用户作答，不要再发起工具调用。]", toolHint, noRepeatHint),
-				})
+				if sendMessageMode {
+					appendMessage(llm.ChatMessage{
+						Role:    llm.RoleUser,
+						Content: fmt.Sprintf("[系统提示：工具调用%s连续被截断。请停止调用其他业务工具，%s仅基于当前已有信息调用简短的 sendMessage 向用户作答。]", toolHint, noRepeatHint),
+					})
+				} else {
+					appendMessage(llm.ChatMessage{
+						Role:    llm.RoleUser,
+						Content: fmt.Sprintf("[系统提示：工具调用%s连续被截断。请%s基于当前已有信息向用户作答，不要再发起工具调用。]", toolHint, noRepeatHint),
+					})
+				}
 				continue
 			}
 		}
 
 		// P2-2: Single emergency token-limit recovery if stream failed before producing visible output.
-		if streamErr != nil && !tokenLimitRetried && stepText.Len() == 0 && llm.IsTokenLimitError(streamErr) && step < maxSteps {
+		if streamErr != nil && !tokenLimitRetried && stepText.Len() == 0 && sentBubbleCount == 0 && llm.IsTokenLimitError(streamErr) && step < maxSteps {
 			pendingPDFCompatModelKey = ""
 			recordStepUsage(stepUsage)
 			tokenLimitRetried = true
@@ -1667,7 +1974,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			if pendingPDFCompatModelKey != "" {
 				// PM D1: Track B retry failed with a stream error -> do NOT pollute CompatStore.
 				pendingPDFCompatModelKey = ""
-			} else if handled, retry, earlyRes := tryNativePDFFallback(streamErr, stepsRun, stepText.Len() > 0, len(toolCalls)); handled {
+			} else if handled, retry, earlyRes := tryNativePDFFallback(streamErr, stepsRun, !sendMessageMode && stepText.Len() > 0, len(toolCalls)); handled {
 				if earlyRes != nil {
 					return *earlyRes, nil
 				}
@@ -1681,23 +1988,40 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				lastPromptInputTokens = measured
 			}
 			LogStepKVCacheMetrics(execCtx.UserID, execCtx.BotID, execCtx.RunID, step, execCtx.Model, stepUsage, stepFP, divergedAt, stepReanchor, req.CompactionState, execCtx.FreezeToolExpansion)
-			emit(protocol.SSEEventError, buildSSEErrorPayload(streamErr))
+
+			cutoffAfterBubbles := sendMessageMode && sentBubbleCount > 0 && errors.Is(streamErr, llm.ErrCutoffToolCall)
+			if cutoffAfterBubbles {
+				emit(protocol.SSEEventError, protocol.SSEErrorPayload{
+					Code:                 protocol.ErrInternal,
+					Message:              "回复因长度上限中断，以上内容已保留",
+					Retryable:            true,
+					PreservedBubbleCount: sentBubbleCount,
+				})
+			} else {
+				emit(protocol.SSEEventError, attachPreservedBubbleCount(buildSSEErrorPayload(streamErr)))
+			}
 			return TurnResult{
-				Content:               fullText.String(),
-				Status:                protocol.MessageStatusFailed,
-				MemoryEvents:          memoryEvents,
-				ToolTraces:            toolTraces,
-				ToolSteps:             toolSteps,
-				Citations:             citations,
-				UIBlocks:              uiBlocks,
-				TodoItems:             todoItems,
-				LoadedTools:           loadedTools,
-				ToolClearMarks:        toolClearMarks,
-				LastPromptInputTokens: lastPromptInputTokens,
-				LastPromptEstTokens:   lastPromptEstTokens,
-				TotalUsage:            totalUsage,
-				TotalCost:             totalCost,
-				Steps:                 stepsRun,
+				Content:                   fullText.String(),
+				Status:                    protocol.MessageStatusFailed,
+				NotificationSummary:       resolvedNotificationSummary(),
+				SentBubbleCount:           sentBubbleCount,
+				LastBubbleMessageID:       lastBubbleMessageID,
+				LastNotificationSummary:   lastSendNotificationSummary,
+				CutoffAfterBubbles:        cutoffAfterBubbles,
+				MemoryEvents:              memoryEvents,
+				ToolTraces:                toolTraces,
+				ToolSteps:                 toolSteps,
+				Citations:                 citations,
+				UIBlocks:                  uiBlocks,
+				TodoItems:                 todoItems,
+				LoadedTools:               loadedTools,
+				ToolOutputsClearedThrough: currentWatermark,
+				ToolClearMarks:            toolClearMarks,
+				LastPromptInputTokens:     lastPromptInputTokens,
+				LastPromptEstTokens:       lastPromptEstTokens,
+				TotalUsage:                totalUsage,
+				TotalCost:                 totalCost,
+				Steps:                     stepsRun,
 			}, streamErr
 		}
 
@@ -1717,7 +2041,107 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			req.PrefixDiagCache.Set(execCtx.UserID, execCtx.BotID, stepFP)
 		}
 
-		// Finish if no tool calls or step budget exhausted or forceFinalStep.
+		if sendMessageMode {
+			if len(toolCalls) == 0 {
+				// Silent scheduled check matched a no-output sentinel with 0 bubbles delivered: skip nudge.
+				if execCtx.SilentIfNoChange && sentBubbleCount == 0 && stepSuppressed {
+					break
+				}
+				// Missing-sendMessage 1-time automatic nudge recovery (PM-316 safe: never append empty assistant).
+				if sentInCurrentSegment == 0 && !nudgedMissingSendMessage && step < maxSteps {
+					nudgedMissingSendMessage = true
+					if hidden := strings.TrimSpace(stepText.String()); hidden != "" {
+						appendMessage(llm.ChatMessage{
+							Role:    llm.RoleAssistant,
+							Content: hidden,
+						})
+					}
+					nudgeText := "[系统提示：你刚才没有调用 sendMessage 工具，用户看不到普通文本区域的内容。请立即调用 sendMessage 工具把给用户的完整回复发送出去。]"
+					if execCtx.SilentIfNoChange {
+						nudgeText = "[系统提示：你刚才没有调用 sendMessage 工具，用户看不到任何内容。如果需要向用户汇报，请立即调用 sendMessage 工具发送回复；如果本次巡检确无任何变化需要告知用户，请直接输出 <fairy_no_output/>。]"
+					}
+					appendMessage(llm.ChatMessage{
+						Role:    llm.RoleUser,
+						Content: nudgeText,
+					})
+					continue
+				}
+				break
+			}
+
+			appendMessage(llm.ChatMessage{
+				Role:           llm.RoleAssistant,
+				Content:        stepText.String(),
+				ToolCalls:      toolCalls,
+				ReasoningItems: stepReasoningItems,
+			})
+
+			rejectOthers := forceFinalStep || step == maxSteps
+			pending, pendingQ, canceled := executeToolBatch(step, stepText.String(), toolCalls, false, rejectOthers)
+			if canceled {
+				return stoppedResult(stepsRun), nil
+			}
+			if pending != nil {
+				return TurnResult{
+					Content:                   fullText.String(),
+					Status:                    protocol.MessageStatusAwaitingApproval,
+					NotificationSummary:       resolvedNotificationSummary(),
+					SentBubbleCount:           sentBubbleCount,
+					LastBubbleMessageID:       lastBubbleMessageID,
+					LastNotificationSummary:   lastSendNotificationSummary,
+					MemoryEvents:              memoryEvents,
+					ToolTraces:                toolTraces,
+					ToolSteps:                 toolSteps,
+					Citations:                 citations,
+					UIBlocks:                  uiBlocks,
+					TodoItems:                 todoItems,
+					LoadedTools:               loadedTools,
+					ToolOutputsClearedThrough: currentWatermark,
+					ToolClearMarks:            toolClearMarks,
+					LastPromptInputTokens:     lastPromptInputTokens,
+					LastPromptEstTokens:       lastPromptEstTokens,
+					MessageSeqs:               append([]int64(nil), messageSeqs...),
+					NextToolSeq:               nextToolSeq,
+					TotalUsage:                totalUsage,
+					TotalCost:                 totalCost,
+					Steps:                     stepsRun,
+					PendingApproval:           pending,
+				}, nil
+			}
+			if pendingQ != nil {
+				return TurnResult{
+					Content:                   fullText.String(),
+					Status:                    protocol.MessageStatusAwaitingQuestion,
+					NotificationSummary:       resolvedNotificationSummary(),
+					SentBubbleCount:           sentBubbleCount,
+					LastBubbleMessageID:       lastBubbleMessageID,
+					LastNotificationSummary:   lastSendNotificationSummary,
+					MemoryEvents:              memoryEvents,
+					ToolTraces:                toolTraces,
+					ToolSteps:                 toolSteps,
+					Citations:                 citations,
+					UIBlocks:                  uiBlocks,
+					TodoItems:                 todoItems,
+					LoadedTools:               loadedTools,
+					ToolOutputsClearedThrough: currentWatermark,
+					ToolClearMarks:            toolClearMarks,
+					LastPromptInputTokens:     lastPromptInputTokens,
+					LastPromptEstTokens:       lastPromptEstTokens,
+					MessageSeqs:               append([]int64(nil), messageSeqs...),
+					NextToolSeq:               nextToolSeq,
+					TotalUsage:                totalUsage,
+					TotalCost:                 totalCost,
+					Steps:                     stepsRun,
+					PendingQuestion:           pendingQ,
+				}, nil
+			}
+			if step == maxSteps || (forceFinalStep && sentInCurrentSegment > 0) {
+				break
+			}
+			continue
+		}
+
+		// Legacy (non-SendMessageMode) finish check: no tool calls, step budget exhausted, or forceFinalStep.
 		if len(toolCalls) == 0 || step == maxSteps || e.registry == nil || forceFinalStep {
 			break
 		}
@@ -1729,14 +2153,18 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			ReasoningItems: stepReasoningItems,
 		})
 
-		pending, pendingQ, canceled := executeToolBatch(step, stepText.String(), toolCalls, emittedLLMStatus, false)
+		pending, pendingQ, canceled := executeToolBatch(step, stepText.String(), toolCalls, false, false)
 		if canceled {
-			return buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, citations, uiBlocks, todoItems, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, stepsRun), nil
+			return stoppedResult(stepsRun), nil
 		}
 		if pending != nil {
 			return TurnResult{
 				Content:                   fullText.String(),
 				Status:                    protocol.MessageStatusAwaitingApproval,
+				NotificationSummary:       resolvedNotificationSummary(),
+				SentBubbleCount:           sentBubbleCount,
+				LastBubbleMessageID:       lastBubbleMessageID,
+				LastNotificationSummary:   lastSendNotificationSummary,
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
@@ -1760,6 +2188,10 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			return TurnResult{
 				Content:                   fullText.String(),
 				Status:                    protocol.MessageStatusAwaitingQuestion,
+				NotificationSummary:       resolvedNotificationSummary(),
+				SentBubbleCount:           sentBubbleCount,
+				LastBubbleMessageID:       lastBubbleMessageID,
+				LastNotificationSummary:   lastSendNotificationSummary,
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
@@ -1788,18 +2220,64 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			break
 		}
 	}
-	suppressedNoOutput := execCtx.SilentIfNoChange &&
-		!hasVisibleBody &&
-		strings.TrimSpace(fullText.String()) == "" &&
-		len(uiBlocks) == 0 &&
-		!hasReceiptTrace &&
-		stepSuppressed
+	var suppressedNoOutput bool
+	if sendMessageMode {
+		suppressedNoOutput = execCtx.SilentIfNoChange &&
+			sentBubbleCount == 0 &&
+			len(uiBlocks) == 0 &&
+			!hasReceiptTrace &&
+			stepSuppressed
+	} else {
+		suppressedNoOutput = execCtx.SilentIfNoChange &&
+			!hasVisibleBody &&
+			strings.TrimSpace(fullText.String()) == "" &&
+			len(uiBlocks) == 0 &&
+			!hasReceiptTrace &&
+			stepSuppressed
+	}
+
+	if sendMessageMode && sentInCurrentSegment == 0 && !suppressedNoOutput {
+		emit(protocol.SSEEventError, protocol.SSEErrorPayload{
+			Code:                 protocol.ErrInternal,
+			Message:              "助手未能发出回复，请点击重试",
+			Retryable:            true,
+			PreservedBubbleCount: sentBubbleCount,
+		})
+		return TurnResult{
+			Content:                   fullText.String(),
+			Status:                    protocol.MessageStatusFailed,
+			SuppressedNoOutput:        false,
+			NotificationSummary:       resolvedNotificationSummary(),
+			SentBubbleCount:           sentBubbleCount,
+			LastBubbleMessageID:       lastBubbleMessageID,
+			LastNotificationSummary:   lastSendNotificationSummary,
+			MemoryEvents:              memoryEvents,
+			ToolTraces:                toolTraces,
+			ToolSteps:                 toolSteps,
+			Citations:                 citations,
+			UIBlocks:                  uiBlocks,
+			TodoItems:                 todoItems,
+			LoadedTools:               loadedTools,
+			ToolOutputsClearedThrough: currentWatermark,
+			ToolClearMarks:            toolClearMarks,
+			LastPromptInputTokens:     lastPromptInputTokens,
+			LastPromptEstTokens:       lastPromptEstTokens,
+			MessageSeqs:               append([]int64(nil), messageSeqs...),
+			NextToolSeq:               nextToolSeq,
+			TotalUsage:                totalUsage,
+			TotalCost:                 totalCost,
+			Steps:                     stepsRun,
+		}, ErrNoVisibleReplyDelivered
+	}
 
 	return TurnResult{
 		Content:                   fullText.String(),
 		Status:                    protocol.MessageStatusCompleted,
 		SuppressedNoOutput:        suppressedNoOutput,
-		NotificationSummary:       notificationSummary,
+		NotificationSummary:       resolvedNotificationSummary(),
+		SentBubbleCount:           sentBubbleCount,
+		LastBubbleMessageID:       lastBubbleMessageID,
+		LastNotificationSummary:   lastSendNotificationSummary,
 		MemoryEvents:              memoryEvents,
 		ToolTraces:                toolTraces,
 		ToolSteps:                 toolSteps,
