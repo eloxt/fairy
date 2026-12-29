@@ -724,7 +724,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 							s.Dynamic(func() s.Attr {
 								if kindIdx.Get() == i {
 									return s.Of(
-										s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F5"))),
+										s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
 										s.BorderColor(s.Transparent),
 									)
 								}
@@ -746,7 +746,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 									return s.Of(
 										s.FontSize(12),
 										s.FontWeight(s.Medium),
-										s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))),
+										s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))),
 									)
 								}
 								return s.Of(

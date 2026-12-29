@@ -1678,27 +1678,27 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 		t.Fatalf("macOS GateLogin V4.7 zero-card backdrop must be solid #FFFFFF, got RGBA=%v", px)
 	}
 
-	// 2. Main Ready Shell (Light): distinct 3-column solid surfaces (#F3F4F6 | #FFFFFF | #F7F7F9)
+	// 2. Main Ready Shell (Light): distinct 3-column solid surfaces (#F4F4F4 | #FFFFFF | #F7F7F7)
 	sh.InspectorOpen.Set(true)
 	sh.App.Gate.Set(model.GateReady)
 	tt.Advance(300 * time.Millisecond)
 
 	img := tt.Image()
-	// Top-left corner must be opaque #F3F4F6 (zero black corner bleed)
+	// Top-left corner must be opaque #F4F4F4 (zero black corner bleed)
 	if px := img.RGBAAt(2, 2); px.A != 255 {
 		t.Fatalf("macOS V4.1 root top-left corner must be opaque (A=255), got RGBA=%v", px)
 	}
 	sidebarPx := img.RGBAAt(20, 420)
-	if sidebarPx.A != 255 || sidebarPx.R != 0xF3 || sidebarPx.G != 0xF4 || sidebarPx.B != 0xF6 {
-		t.Fatalf("Light left sidebar must be #F3F4F6, got RGBA=%v", sidebarPx)
+	if sidebarPx.A != 255 || sidebarPx.R != 0xF4 || sidebarPx.G != 0xF4 || sidebarPx.B != 0xF4 {
+		t.Fatalf("Light left sidebar must be #F4F4F4, got RGBA=%v", sidebarPx)
 	}
 	canvasPx := img.RGBAAt(620, 360)
 	if canvasPx.A != 255 || canvasPx.R != 0xFF || canvasPx.G != 0xFF || canvasPx.B != 0xFF {
 		t.Fatalf("Light center chat canvas must be pure #FFFFFF, got RGBA=%v", canvasPx)
 	}
 	inspectorPx := img.RGBAAt(1260, 760)
-	if inspectorPx.A != 255 || inspectorPx.R != 0xF7 || inspectorPx.G != 0xF7 || inspectorPx.B != 0xF9 {
-		t.Fatalf("Light right Inspector must be #F7F7F9, got RGBA=%v", inspectorPx)
+	if inspectorPx.A != 255 || inspectorPx.R != 0xF7 || inspectorPx.G != 0xF7 || inspectorPx.B != 0xF7 {
+		t.Fatalf("Light right Inspector must be #F7F7F7, got RGBA=%v", inspectorPx)
 	}
 
 	// 3. All 16 embedded Style B scene-symbol Bot SVGs parse with zero unsupported features
@@ -1743,19 +1743,19 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 		t.Fatalf("empty floating composer textarea should start compact (<60px), got H=%.1f", composerBounds.H)
 	}
 
-	// 6. Dark theme: distinct 3-column solid surfaces (#1D1D21 | #131316 | #1A1A1E)
+	// 6. Dark theme: distinct 3-column solid surfaces (#1C1C1C | #141414 | #1A1A1A)
 	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
 	tt.SetDark(true)
 	tt.Advance(300 * time.Millisecond)
 	darkImg := tt.Image()
-	if px := darkImg.RGBAAt(20, 420); px.A != 255 || px.R != 0x1D || px.G != 0x1D || px.B != 0x21 {
-		t.Fatalf("Dark left sidebar must be #1D1D21, got RGBA=%v", px)
+	if px := darkImg.RGBAAt(20, 420); px.A != 255 || px.R != 0x1C || px.G != 0x1C || px.B != 0x1C {
+		t.Fatalf("Dark left sidebar must be #1C1C1C, got RGBA=%v", px)
 	}
-	if px := darkImg.RGBAAt(620, 360); px.A != 255 || px.R != 0x13 || px.G != 0x13 || px.B != 0x16 {
-		t.Fatalf("Dark center chat canvas must be #131316, got RGBA=%v", px)
+	if px := darkImg.RGBAAt(620, 360); px.A != 255 || px.R != 0x14 || px.G != 0x14 || px.B != 0x14 {
+		t.Fatalf("Dark center chat canvas must be #141414, got RGBA=%v", px)
 	}
-	if px := darkImg.RGBAAt(1260, 760); px.A != 255 || px.R != 0x1A || px.G != 0x1A || px.B != 0x1E {
-		t.Fatalf("Dark right Inspector must be #1A1A1E, got RGBA=%v", px)
+	if px := darkImg.RGBAAt(1260, 760); px.A != 255 || px.R != 0x1A || px.G != 0x1A || px.B != 0x1A {
+		t.Fatalf("Dark right Inspector must be #1A1A1A, got RGBA=%v", px)
 	}
 
 	// 7. Verify zero owned-write / untracked / static-effect warnings across Ready + Settings + Admin
@@ -2237,10 +2237,10 @@ func TestHeadlessV41P1_SidebarBotListZeroRebuildOnBotSwitch(t *testing.T) {
 	if px2.R != 0xFF || px2.G != 0xFF || px2.B != 0xFF {
 		t.Fatalf("expected selected bot-2 capsule background #FFFFFF in Light theme, got RGBA=%v", px2)
 	}
-	// Unselected bot-1 row should sit on sidebar #F3F4F6
+	// Unselected bot-1 row should sit on sidebar #F4F4F4
 	px1 := img.RGBAAt(14, int(bot1Rect.Y+bot1Rect.H/2))
-	if px1.R != 0xF3 || px1.G != 0xF4 || px1.B != 0xF6 {
-		t.Fatalf("expected unselected bot-1 row background #F3F4F6 in Light theme, got RGBA=%v", px1)
+	if px1.R != 0xF4 || px1.G != 0xF4 || px1.B != 0xF4 {
+		t.Fatalf("expected unselected bot-1 row background #F4F4F4 in Light theme, got RGBA=%v", px1)
 	}
 
 	// Updating unread count & preview on bot-3 must also update text with ZERO sidebar row rebuilds
@@ -2572,13 +2572,13 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	}
 	imgExp := tt.Image()
 	// Scan 20px band directly above footer container (footer has 8px top padding above button)
-	// Every pixel along x=120 above the footer must be sidebar bg (#F3F4F6), never border gray (#E4E6EB).
+	// Every pixel along x=120 above the footer must be sidebar bg (#F4F4F4), never border gray (#E5E5E5).
 	for y := int(settingsBtnRect.Y) - 16; y <= int(settingsBtnRect.Y)-6; y++ {
 		if y <= 0 {
 			continue
 		}
 		px := imgExp.RGBAAt(120, y)
-		if px.R == 0xE4 && px.G == 0xE6 && px.B == 0xEB {
+		if px.R == 0xE5 && px.G == 0xE5 && px.B == 0xE5 {
 			t.Fatalf("unexpected 1px sidebar footer divider border detected at (120,%d) in expanded mode: RGBA=%v", y, px)
 		}
 	}
@@ -2692,7 +2692,7 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	imgRail := tt.Image()
 	for y := int(plusRect.Y) - 14; y <= int(plusRect.Y)-3; y++ {
 		px := imgRail.RGBAAt(44, y)
-		if px.R == 0xE4 && px.G == 0xE6 && px.B == 0xEB {
+		if px.R == 0xE5 && px.G == 0xE5 && px.B == 0xE5 {
 			t.Fatalf("unexpected footer divider border at (44,%d) in 88px compact rail: RGBA=%v", y, px)
 		}
 	}
@@ -2773,7 +2773,7 @@ func TestHeadlessV42_ComposerNoFocusRingAndVerticalCentering(t *testing.T) {
 		bgR, bgG, bgB uint8
 	}{
 		{"Light", buildMacLightTheme(ui.Preferences{}), 0xFF, 0xFF, 0xFF},
-		{"Dark", buildMacDarkTheme(ui.Preferences{}), 0x1A, 0x1A, 0x1F},
+		{"Dark", buildMacDarkTheme(ui.Preferences{}), 0x1F, 0x1F, 0x1F},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sh := newTestShell(t)

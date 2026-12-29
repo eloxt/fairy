@@ -72,7 +72,7 @@ func authInputStyle() s.Attr {
 		s.FontSize(13.5),
 		s.Background(elevatedSurfaceColor()),
 		s.BorderWidth(1),
-		s.BorderColor(s.LightDark(s.Hex("#DCDFE6"), s.Hex("#363642"))),
+		s.BorderColor(s.LightDark(s.Hex("#DCDCDC"), s.Hex("#363636"))),
 	)
 }
 

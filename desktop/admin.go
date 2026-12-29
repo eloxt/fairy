@@ -3723,7 +3723,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							Style(
 								s.Padding(6.5, 15),
 								s.Radius(sh.PillRadius()),
-								s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F5"))),
+								s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
 								s.Hover(s.Opacity(0.88)),
 								s.Pressed(s.Scale(0.96)),
 								s.Disabled(s.Opacity(0.35)),
@@ -3757,7 +3757,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 								}).Style(
 									s.FontSize(12.5),
 									s.FontWeight(s.Medium),
-									s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))),
+									s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))),
 								)
 							})
 						saveBtn.Disabled(func() bool { return attSaving.Get() || attTesting.Get() })

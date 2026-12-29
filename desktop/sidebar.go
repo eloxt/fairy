@@ -862,7 +862,7 @@ func renderPinnedBotTile(
 		}).Style(
 			s.FontSize(12),
 			s.FontWeight(s.Medium),
-			s.TextColor(s.LightDark(s.Hex("#1D1D1F"), s.Hex("#F2F2F7"))),
+			s.TextColor(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
 			s.SingleLine(true),
 			s.TextAlign(s.Center),
 			s.Width(s.Fill),
