@@ -133,12 +133,18 @@ func TestNormalizeBotAvatarIconAndColor(t *testing.T) {
 		{"#7356E8", "violet"},
 		{"#12A164", "teal"},
 		{"#DC3B4B", "coral"},
+		// V5.5 pure neutral & legacy V4.4 hex aliases
+		{"#171717", "graphite"},
+		{"#E5E5E5", "graphite"},
+		{"#1C1C1E", "graphite"},
+		{"#737373", "slate"},
+		{"#6B7280", "slate"},
 		// Case-insensitive and nearest hex fallback
 		{"#1d84ff", "sky"},
 		{"#1E80FA", "sky"},
 		{"#FF0022", "coral"},
 		{"#111111", "graphite"},
-		// Unknown strings fall back to emerald
+		// Unknown strings fall back to DefaultBotAvatarColor (graphite)
 		{"not-a-color", DefaultBotAvatarColor},
 		{"#ZZZZZZ", DefaultBotAvatarColor},
 	}
@@ -167,7 +173,7 @@ func TestBotDTOSerialization_MinimalV15Contract(t *testing.T) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatalf("unmarshal BotDTO: %v", err)
 	}
-	if m["avatar_icon"] != "spark" || m["avatar_color"] != "emerald" {
+	if m["avatar_icon"] != "spark" || m["avatar_color"] != "graphite" {
 		t.Fatalf("unexpected avatar fields: %+v", m)
 	}
 	for _, removed := range []string{"avatar", "bio", "system_prompt", "model_id", "auto_memory_enabled"} {

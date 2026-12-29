@@ -77,7 +77,7 @@ func TestE2E_ColdStartFirstLoginLoadsBotsAndSelectsDefaultFairyWithoutRestart(t 
 	if len(bots) != 1 {
 		t.Fatalf("expected 1 default Fairy bot immediately after first login (no restart), got %d: %+v", len(bots), bots)
 	}
-	if !bots[0].IsDefault || bots[0].Name != "Fairy" || bots[0].AvatarIcon != "spark" || bots[0].AvatarColor != "emerald" {
+	if !bots[0].IsDefault || bots[0].Name != "Fairy" || bots[0].AvatarIcon != "spark" || bots[0].AvatarColor != protocol.DefaultBotAvatarColor {
 		t.Fatalf("unexpected default Fairy bot after first login: %+v", bots[0])
 	}
 	if desktop.SelectedBotID.Peek() != bots[0].ID {

@@ -716,7 +716,7 @@ func TestEmbeddedMigration0018V210Attachments(t *testing.T) {
 	}
 }
 
-func TestEmbeddedMigration0020V211SendMessageAdminPrompt(t *testing.T) {
+func TestEmbeddedMigration0019V55DefaultFairyGraphite(t *testing.T) {
 	entries, err := fs.ReadDir(Files, ".")
 	if err != nil {
 		t.Fatalf("read embedded migrations dir: %v", err)
@@ -729,6 +729,55 @@ func TestEmbeddedMigration0020V211SendMessageAdminPrompt(t *testing.T) {
 	}
 	if sqlCount < 19 {
 		t.Fatalf("expected at least 19 embedded SQL migrations, got %d", sqlCount)
+	}
+
+	raw, err := Files.ReadFile("0019_v55_default_fairy_graphite.sql")
+	if err != nil {
+		t.Fatalf("read 0019_v55_default_fairy_graphite.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	if strings.Contains(upper, "CREATE EXTENSION") {
+		t.Errorf("0019_v55_default_fairy_graphite.sql must not introduce any CREATE EXTENSION statements")
+	}
+	if strings.Contains(upper, "CONCURRENTLY") {
+		t.Errorf("0019_v55_default_fairy_graphite.sql must not use CONCURRENTLY inside migration transaction")
+	}
+	if strings.Contains(sql, "nspname = 'public'") || strings.Contains(sql, "table_schema = 'public'") {
+		t.Errorf("0019_v55_default_fairy_graphite.sql must use current_schema(), not hardcoded 'public'")
+	}
+
+	required := []string{
+		"ALTER TABLE bots",
+		"ALTER COLUMN avatar_color SET DEFAULT 'graphite'",
+		"ALTER TABLE oauth_connector_apps",
+		"ALTER COLUMN color SET DEFAULT 'graphite'",
+		"UPDATE bots",
+		"SET avatar_color = 'graphite'",
+		"WHERE is_default = TRUE",
+		"AND deleted_at IS NULL",
+		"AND avatar_color = 'emerald'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0019_v55_default_fairy_graphite.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0020V211SendMessageAdminPrompt(t *testing.T) {
+	entries, err := fs.ReadDir(Files, ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations dir: %v", err)
+	}
+	sqlCount := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			sqlCount++
+		}
+	}
+	if sqlCount < 20 {
+		t.Fatalf("expected at least 20 embedded SQL migrations, got %d", sqlCount)
 	}
 
 	raw, err := Files.ReadFile("0020_v211_sendmessage_admin_prompt.sql")

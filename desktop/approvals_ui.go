@@ -53,33 +53,6 @@ func highRiskShellBorderColor() s.Color {
 	return s.LightDark(s.RGBA(220, 38, 38, 0.32), s.RGBA(255, 105, 97, 0.36))
 }
 
-func emeraldSolidBtn(sh *ShellUI, label string, disabled func() bool, onClick func()) ui.Element {
-	btn := ui.ButtonBase().
-		Label(label).
-		Style(
-			s.Padding(6.5, 15),
-			s.Radius(sh.PillRadius()),
-			s.Background(s.LightDark(s.Hex("#15803D"), s.Hex("#16A34A"))),
-			s.Hover(s.Opacity(0.88)),
-			s.Pressed(s.Scale(0.96)),
-			s.Disabled(s.Opacity(0.35)),
-			s.NoShrink(true),
-			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
-		).
-		OnClick(onClick).
-		Children(func() {
-			ui.Text(label).Style(
-				s.FontSize(12.5),
-				s.FontWeight(s.Medium),
-				s.TextColor(s.Hex("#FFFFFF")),
-			)
-		})
-	if disabled != nil {
-		btn.Disabled(disabled)
-	}
-	return btn
-}
-
 func revealActionLabel(sh *ShellUI) string {
 	if sh != nil && sh.IsMacOS() {
 		return "在访达中查看"
@@ -1052,7 +1025,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 							dangerSolidBtn(sh, "确认执行", actionDisabled, onApprove)
 							return
 						}
-						emeraldSolidBtn(sh, "允许执行", actionDisabled, onApprove)
+						primaryActionBtn(sh, "允许执行", actionDisabled, onApprove)
 					}
 					renderCancel := func() {
 						btn := ghostActionBtn(sh, "取消", onCancel)

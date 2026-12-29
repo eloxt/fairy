@@ -8,11 +8,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/syntax"
 
 	"github.com/eloxt/fairy/desktop/model"
@@ -115,65 +117,102 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 			assertExactHex(t, "Dark.TextMuted", d.TextMuted, "#9E9E9E")
 			assertExactHex(t, "Dark.InactiveAccent", d.InactiveAccent, "#737373")
 
-			// Brand accent preserved
-			assertExactHex(t, "Light.Accent", l.Accent, "#169A56")
-			assertExactHex(t, "Dark.Accent", d.Accent, "#169A56")
+			// V5.5 pure monochrome Accent +反色前景 (100% R==G==B) & preserved semantic status colors
+			assertExactHex(t, "Light.Accent", l.Accent, "#171717")
+			assertExactHex(t, "Light.AccentHover", l.AccentHover, "#2E2E2E")
+			assertExactHex(t, "Light.AccentPressed", l.AccentPressed, "#0A0A0A")
+			assertExactHex(t, "Light.AccentText", l.AccentText, "#FFFFFF")
+			assertExactHex(t, "Light.Success", l.Success, "#169A56")
+			assertExactHex(t, "Light.Warning", l.Warning, "#D97706")
+			assertExactHex(t, "Light.Danger", l.Danger, "#DC2626")
+
+			assertExactHex(t, "Dark.Accent", d.Accent, "#F2F2F2")
+			assertExactHex(t, "Dark.AccentHover", d.AccentHover, "#FFFFFF")
+			assertExactHex(t, "Dark.AccentPressed", d.AccentPressed, "#D9D9D9")
+			assertExactHex(t, "Dark.AccentText", d.AccentText, "#141414")
+			assertExactHex(t, "Dark.Success", d.Success, "#34D399")
+			assertExactHex(t, "Dark.Warning", d.Warning, "#FBBF24")
+			assertExactHex(t, "Dark.Danger", d.Danger, "#FF6961")
+
+			for aname, acol := range map[string]s.Color{
+				"Light.Accent":        l.Accent,
+				"Light.AccentHover":   l.AccentHover,
+				"Light.AccentPressed": l.AccentPressed,
+				"Light.AccentText":    l.AccentText,
+				"Dark.Accent":         d.Accent,
+				"Dark.AccentHover":    d.AccentHover,
+				"Dark.AccentPressed":  d.AccentPressed,
+				"Dark.AccentText":     d.AccentText,
+			} {
+				assertZeroChromaColor(t, aname, acol)
+			}
 		})
 	}
 
 	// 2. Validate every LightDark neutral helper token across theme.go, chat.go, quickchat_panel.go, shimmer.go
 	allNeutralPairs := map[string]s.Color{
-		"sidebarSurfaceColor":     sidebarSurfaceColor(),
-		"inspectorSurfaceColor":   inspectorSurfaceColor(),
-		"canvasSurfaceColor":      canvasSurfaceColor(),
-		"elevatedSurfaceColor":    elevatedSurfaceColor(),
-		"elevatedBorderColor":     elevatedBorderColor(),
-		"btnBorderColor":          btnBorderColor(),
-		"hoverSurfaceColor":       hoverSurfaceColor(),
-		"sidebarHoverColor":       sidebarHoverColor(),
-		"sidebarSelectedBg":       sidebarSelectedBg(),
-		"assistantBubbleColor":    assistantBubbleColor(),
-		"inlineCodeBgColor":       inlineCodeBgColor(),
-		"codeBlockBgColor":        codeBlockBgColor(),
-		"codeBlockBorderColor":    codeBlockBorderColor(),
-		"quoteBarColor":           quoteBarColor(),
-		"tableBorderColor":        tableBorderColor(),
-		"tableHeaderBgColor":      tableHeaderBgColor(),
-		"markdownRuleColor":       markdownRuleColor(),
-		"idleSendBgColor":         idleSendBgColor(),
-		"subtleFillColor":         subtleFillColor(),
-		"textTertiaryColor":       textTertiaryColor(),
-		"sectionHeaderTextColor":  sectionHeaderTextColor(),
-		"sectionHeaderHoverColor": sectionHeaderHoverColor(),
-		"compactRailHairline":     compactRailHairlineColor(),
-		"ungroupedHairline":       ungroupedHairlineColor(),
-		"dragDashedBorderColor":   dragDashedBorderColor(),
-		"resizerHoverColor":       resizerHoverColor(),
-		"messageSideIconColor":    messageSideIconColor(),
-		"diffCommentColor":        syntaxTokenColor(syntax.TokenComment, s.Color{}),
-		"insetGroupBgColor":       insetGroupBgColor(),
-		"insetGroupBorderColor":   insetGroupBorderColor(),
-		"insetRowHoverColor":      insetRowHoverColor(),
-		"insetDividerColor":       insetDividerColor(),
-		"insetSelectedBgColor":    insetSelectedBgColor(),
-		"mutedBadgeBgColor":       mutedBadgeBgColor(),
-		"mutedBadgeTextColor":     mutedBadgeTextColor(),
-		"quickChatCardBg":         quickChatCardBg(),
-		"quickChatChipBg":         quickChatChipBg(),
-		"quickChatChipHoverBg":    quickChatChipHoverBg(),
-		"quickChatBorderColor":    quickChatBorderColor(),
-		"quickChatPreviewBg":      quickChatPreviewBg(),
-		"chatTopFade.From":        chatTopFadeGradient.From,
-		"chatTopFade.To":          chatTopFadeGradient.To,
-		"chatBottomFade.From":     chatBottomFadeGradient.From,
-		"chatBottomFade.To":       chatBottomFadeGradient.To,
-		"md.CodeBackground":       assistantMarkdownTheme.CodeBackground,
-		"md.CodeBlockBackground":  assistantMarkdownTheme.CodeBlockBackground,
-		"md.CodeBlockBorder":      assistantMarkdownTheme.CodeBlockBorder,
-		"md.QuoteBar":             assistantMarkdownTheme.QuoteBar,
-		"md.TableBorder":          assistantMarkdownTheme.TableBorder,
-		"md.TableHeader":          assistantMarkdownTheme.TableHeader,
-		"md.Rule":                 assistantMarkdownTheme.Rule,
+		"sidebarSurfaceColor":       sidebarSurfaceColor(),
+		"inspectorSurfaceColor":     inspectorSurfaceColor(),
+		"canvasSurfaceColor":        canvasSurfaceColor(),
+		"elevatedSurfaceColor":      elevatedSurfaceColor(),
+		"elevatedBorderColor":       elevatedBorderColor(),
+		"btnBorderColor":            btnBorderColor(),
+		"hoverSurfaceColor":         hoverSurfaceColor(),
+		"sidebarHoverColor":         sidebarHoverColor(),
+		"sidebarSelectedBg":         sidebarSelectedBg(),
+		"assistantBubbleColor":      assistantBubbleColor(),
+		"userBubbleBgColor":         userBubbleBgColor(),
+		"userBubbleTextColor":       userBubbleTextColor(),
+		"inlineCodeBgColor":         inlineCodeBgColor(),
+		"codeBlockBgColor":          codeBlockBgColor(),
+		"codeBlockBorderColor":      codeBlockBorderColor(),
+		"quoteBarColor":             quoteBarColor(),
+		"tableBorderColor":          tableBorderColor(),
+		"tableHeaderBgColor":        tableHeaderBgColor(),
+		"markdownRuleColor":         markdownRuleColor(),
+		"idleSendBgColor":           idleSendBgColor(),
+		"idleSendIconColor":         idleSendIconColor(),
+		"subtleFillColor":           subtleFillColor(),
+		"textTertiaryColor":         textTertiaryColor(),
+		"sectionHeaderTextColor":    sectionHeaderTextColor(),
+		"sectionHeaderHoverColor":   sectionHeaderHoverColor(),
+		"compactRailHairline":       compactRailHairlineColor(),
+		"ungroupedHairline":         ungroupedHairlineColor(),
+		"dragAccentBlueColor":       dragAccentBlueColor(),
+		"dragDropTintColor":         dragDropTintColor(),
+		"dragSectionTintColor":      dragSectionTintColor(),
+		"dragDashedBorderColor":     dragDashedBorderColor(),
+		"resizerHoverColor":         resizerHoverColor(),
+		"resizerDragBlueColor":      resizerDragBlueColor(),
+		"messageSideIconColor":      messageSideIconColor(),
+		"diffCommentColor":          syntaxTokenColor(syntax.TokenComment, s.Color{}),
+		"insetGroupBgColor":         insetGroupBgColor(),
+		"insetGroupBorderColor":     insetGroupBorderColor(),
+		"insetRowHoverColor":        insetRowHoverColor(),
+		"insetDividerColor":         insetDividerColor(),
+		"insetSelectedBgColor":      insetSelectedBgColor(),
+		"activeNeutralBadgeBg":      activeNeutralBadgeBgColor(),
+		"activeNeutralBadgeText":    activeNeutralBadgeTextColor(),
+		"mutedBadgeBgColor":         mutedBadgeBgColor(),
+		"mutedBadgeTextColor":       mutedBadgeTextColor(),
+		"quickChatCardBg":           quickChatCardBg(),
+		"quickChatChipBg":           quickChatChipBg(),
+		"quickChatChipHoverBg":      quickChatChipHoverBg(),
+		"quickChatBorderColor":      quickChatBorderColor(),
+		"quickChatPreviewBg":        quickChatPreviewBg(),
+		"chatTopFade.From":          chatTopFadeGradient.From,
+		"chatTopFade.To":            chatTopFadeGradient.To,
+		"chatBottomFade.From":       chatBottomFadeGradient.From,
+		"chatBottomFade.To":         chatBottomFadeGradient.To,
+		"md.Link":                   assistantMarkdownTheme.Link,
+		"md.Checkbox":               assistantMarkdownTheme.Checkbox,
+		"md.CodeBackground":         assistantMarkdownTheme.CodeBackground,
+		"md.CodeBlockBackground":    assistantMarkdownTheme.CodeBlockBackground,
+		"md.CodeBlockBorder":        assistantMarkdownTheme.CodeBlockBorder,
+		"md.QuoteBar":               assistantMarkdownTheme.QuoteBar,
+		"md.TableBorder":            assistantMarkdownTheme.TableBorder,
+		"md.TableHeader":            assistantMarkdownTheme.TableHeader,
+		"md.Rule":                   assistantMarkdownTheme.Rule,
 	}
 	for name, col := range allNeutralPairs {
 		assertZeroChromaColor(t, name, col)
@@ -194,6 +233,17 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 	// 3. Exact hex pair locks (especially exact #F4F4F4 for Light sidebar & assistant bubble)
 	assertLightDarkHex(t, "sidebarSurfaceColor", sidebarSurfaceColor(), "#F4F4F4", "#1C1C1C")
 	assertLightDarkHex(t, "assistantBubbleColor", assistantBubbleColor(), "#F4F4F4", "#222222")
+	assertLightDarkHex(t, "userBubbleBgColor", userBubbleBgColor(), "#171717", "#303030")
+	assertLightDarkHex(t, "userBubbleTextColor", userBubbleTextColor(), "#FFFFFF", "#F2F2F2")
+	assertLightDarkHex(t, "idleSendIconColor", idleSendIconColor(), "#8E8E8E", "#666666")
+	assertLightDarkHex(t, "activeNeutralBadgeText", activeNeutralBadgeTextColor(), "#171717", "#F2F2F2")
+	assertLightDarkHex(t, "dragAccentBlueColor", dragAccentBlueColor(), "#171717", "#F2F2F2")
+	assertLightDarkHex(t, "resizerDragBlueColor", resizerDragBlueColor(), "#171717", "#F2F2F2")
+	assertLightDarkHex(t, "md.Link", assistantMarkdownTheme.Link, "#171717", "#F2F2F2")
+	assertLightDarkHex(t, "md.Checkbox", assistantMarkdownTheme.Checkbox, "#171717", "#525252")
+	if !assistantMarkdownTheme.LinkUnderline {
+		t.Errorf("assistantMarkdownTheme.LinkUnderline must be true so monochrome links stand out from body text")
+	}
 	assertLightDarkHex(t, "inspectorSurfaceColor", inspectorSurfaceColor(), "#F7F7F7", "#1A1A1A")
 	assertLightDarkHex(t, "canvasSurfaceColor", canvasSurfaceColor(), "#FFFFFF", "#141414")
 	assertLightDarkHex(t, "elevatedSurfaceColor", elevatedSurfaceColor(), "#FFFFFF", "#1F1F1F")
@@ -256,20 +306,22 @@ func TestDesktopNeutralTheme_IgnoresSystemAccentPreservesAccessibilityPrefs(t *t
 			l := tc.buildLight(prefs)
 			d := tc.buildDark(prefs)
 
-			// OS Accent (#007AFF) MUST NOT override brand emerald Accent or pure neutral Selection/Focus.
+			// OS Accent (#007AFF) MUST NOT override V5.5 monochrome Accent or pure neutral Selection/Focus.
 			assertExactRGBA(t, "Light.Selection", l.Selection, s.RGBA(0, 0, 0, 0.12))
 			assertExactRGBA(t, "Light.Focus", l.Focus, s.RGBA(0, 0, 0, 0.22))
-			assertExactHex(t, "Light.Accent", l.Accent, "#169A56")
-			assertExactHex(t, "Light.AccentHover", l.AccentHover, "#13874B")
-			assertExactHex(t, "Light.AccentPressed", l.AccentPressed, "#0F7440")
+			assertExactHex(t, "Light.Accent", l.Accent, "#171717")
+			assertExactHex(t, "Light.AccentHover", l.AccentHover, "#2E2E2E")
+			assertExactHex(t, "Light.AccentPressed", l.AccentPressed, "#0A0A0A")
+			assertExactHex(t, "Light.AccentText", l.AccentText, "#FFFFFF")
 			assertZeroChromaColor(t, "Light.Selection", l.Selection)
 			assertZeroChromaColor(t, "Light.Focus", l.Focus)
 
 			assertExactRGBA(t, "Dark.Selection", d.Selection, s.RGBA(255, 255, 255, 0.18))
 			assertExactRGBA(t, "Dark.Focus", d.Focus, s.RGBA(255, 255, 255, 0.28))
-			assertExactHex(t, "Dark.Accent", d.Accent, "#169A56")
-			assertExactHex(t, "Dark.AccentHover", d.AccentHover, "#1CB265")
-			assertExactHex(t, "Dark.AccentPressed", d.AccentPressed, "#128449")
+			assertExactHex(t, "Dark.Accent", d.Accent, "#F2F2F2")
+			assertExactHex(t, "Dark.AccentHover", d.AccentHover, "#FFFFFF")
+			assertExactHex(t, "Dark.AccentPressed", d.AccentPressed, "#D9D9D9")
+			assertExactHex(t, "Dark.AccentText", d.AccentText, "#141414")
 			assertZeroChromaColor(t, "Dark.Selection", d.Selection)
 			assertZeroChromaColor(t, "Dark.Focus", d.Focus)
 
@@ -290,8 +342,10 @@ func TestDesktopNeutralTheme_IgnoresSystemAccentPreservesAccessibilityPrefs(t *t
 			}
 			lHC := tc.buildLight(hcPrefs)
 			dHC := tc.buildDark(hcPrefs)
-			assertExactHex(t, "LightHC.Accent", lHC.Accent, "#169A56")
-			assertExactHex(t, "DarkHC.Accent", dHC.Accent, "#169A56")
+			assertExactHex(t, "LightHC.Accent", lHC.Accent, "#171717")
+			assertExactHex(t, "LightHC.AccentText", lHC.AccentText, "#FFFFFF")
+			assertExactHex(t, "DarkHC.Accent", dHC.Accent, "#F2F2F2")
+			assertExactHex(t, "DarkHC.AccentText", dHC.AccentText, "#141414")
 			assertZeroChromaColor(t, "LightHC.Selection", lHC.Selection)
 			assertZeroChromaColor(t, "DarkHC.Selection", dHC.Selection)
 		})
@@ -337,7 +391,8 @@ func TestHeadlessQuickChatPanel_MountsV54NeutralTheme(t *testing.T) {
 	if lt.Dark {
 		t.Fatalf("expected Light theme on Appearance=light")
 	}
-	assertExactHex(t, "QuickChat.Light.Accent", lt.Accent, "#169A56")
+	assertExactHex(t, "QuickChat.Light.Accent", lt.Accent, "#171717")
+	assertExactHex(t, "QuickChat.Light.AccentText", lt.AccentText, "#FFFFFF")
 	assertExactHex(t, "QuickChat.Light.Surface", lt.Surface, "#F4F4F4")
 	assertExactHex(t, "QuickChat.Light.Background", lt.Background, "#FFFFFF")
 	assertExactRGBA(t, "QuickChat.Light.Selection", lt.Selection, s.RGBA(0, 0, 0, 0.12))
@@ -354,7 +409,8 @@ func TestHeadlessQuickChatPanel_MountsV54NeutralTheme(t *testing.T) {
 	if !dt.Dark {
 		t.Fatalf("expected Dark theme on Appearance=dark")
 	}
-	assertExactHex(t, "QuickChat.Dark.Accent", dt.Accent, "#169A56")
+	assertExactHex(t, "QuickChat.Dark.Accent", dt.Accent, "#F2F2F2")
+	assertExactHex(t, "QuickChat.Dark.AccentText", dt.AccentText, "#141414")
 	assertExactHex(t, "QuickChat.Dark.Surface", dt.Surface, "#1C1C1C")
 	assertExactHex(t, "QuickChat.Dark.Background", dt.Background, "#141414")
 	assertExactRGBA(t, "QuickChat.Dark.Selection", dt.Selection, s.RGBA(255, 255, 255, 0.18))
@@ -677,5 +733,456 @@ func TestHeadlessDesktopNeutralPalette_LightAndDarkPixelVerification(t *testing.
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected StaticEffects (%d): %s", len(se), fmt.Sprint(se))
+	}
+}
+
+func relativeLuminance(c s.Color) float64 {
+	lin := func(ch uint8) float64 {
+		v := float64(ch) / 255.0
+		if v <= 0.03928 {
+			return v / 12.92
+		}
+		return math.Pow((v+0.055)/1.055, 2.4)
+	}
+	return 0.2126*lin(c.R) + 0.7152*lin(c.G) + 0.0722*lin(c.B)
+}
+
+func contrastRatio(a, b s.Color) float64 {
+	la, lb := relativeLuminance(a), relativeLuminance(b)
+	if la < lb {
+		la, lb = lb, la
+	}
+	return (la + 0.05) / (lb + 0.05)
+}
+
+// TestV55MonochromeSwitch_LightDarkContrastAndPixels locks the fairySwitch custom monochrome switch:
+// Light: OFF #D4D4D4/#FFFFFF, ON #171717/#FFFFFF (>17:1)
+// Dark:  OFF #3A3A3A/#D4D4D4, ON #F2F2F2/#141414 (>16:1 — solving mygo ui.Switch white-on-white bug).
+func TestV55MonochromeSwitch_LightDarkContrastAndPixels(t *testing.T) {
+	lOffTrack, lOffKnob := fairySwitchColors(false, false)
+	lOnTrack, lOnKnob := fairySwitchColors(false, true)
+	dOffTrack, dOffKnob := fairySwitchColors(true, false)
+	dOnTrack, dOnKnob := fairySwitchColors(true, true)
+
+	assertExactHex(t, "switch.LightOffTrack", lOffTrack, "#D4D4D4")
+	assertExactHex(t, "switch.LightOffKnob", lOffKnob, "#FFFFFF")
+	assertExactHex(t, "switch.LightOnTrack", lOnTrack, "#171717")
+	assertExactHex(t, "switch.LightOnKnob", lOnKnob, "#FFFFFF")
+	assertExactHex(t, "switch.DarkOffTrack", dOffTrack, "#3A3A3A")
+	assertExactHex(t, "switch.DarkOffKnob", dOffKnob, "#D4D4D4")
+	assertExactHex(t, "switch.DarkOnTrack", dOnTrack, "#F2F2F2")
+	assertExactHex(t, "switch.DarkOnKnob", dOnKnob, "#141414")
+
+	if cr := contrastRatio(lOnTrack, lOnKnob); cr < 15.0 {
+		t.Fatalf("Light ON switch track/knob contrast too low: %.2f (want >=15:1)", cr)
+	}
+	if cr := contrastRatio(dOnTrack, dOnKnob); cr < 15.0 {
+		t.Fatalf("Dark ON switch track/knob contrast too low: %.2f (want >=15:1)", cr)
+	}
+
+	// Render ON & OFF switches headlessly in Dark mode and verify actual #F2F2F2 track + #141414 knob pixels
+	onSig := ui.NewSignal(true)
+	offSig := ui.NewSignal(false)
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+		}
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Background(s.Hex("#1C1C1C")),
+			s.Padding(20),
+			s.Gap(24),
+			s.Align(s.Center),
+		).Children(func() {
+			fairySwitch(onSig, "").Label("测试开启开关")
+			fairySwitch(offSig, "").Label("测试关闭开关")
+		})
+	}, 200, 80)
+	tt.SetDark(true)
+	tt.Advance(250 * time.Millisecond)
+
+	img := tt.Image()
+	onTrackPx, _, _, _, _ := countExactColorInRect(img, 16, 16, 68, 64, color.RGBA{0xF2, 0xF2, 0xF2, 0xFF})
+	onKnobPx, _, _, _, _ := countExactColorInRect(img, 16, 16, 68, 64, color.RGBA{0x14, 0x14, 0x14, 0xFF})
+	if onTrackPx < 40 || onKnobPx < 40 {
+		t.Fatalf("Dark ON fairySwitch must render #F2F2F2 track and #141414 dark knob, got trackPx=%d knobPx=%d", onTrackPx, onKnobPx)
+	}
+	offTrackPx, _, _, _, _ := countExactColorInRect(img, 70, 16, 130, 64, color.RGBA{0x3A, 0x3A, 0x3A, 0xFF})
+	offKnobPx, _, _, _, _ := countExactColorInRect(img, 70, 16, 130, 64, color.RGBA{0xD4, 0xD4, 0xD4, 0xFF})
+	if offTrackPx < 40 || offKnobPx < 40 {
+		t.Fatalf("Dark OFF fairySwitch must render #3A3A3A track and #D4D4D4 knob, got trackPx=%d knobPx=%d", offTrackPx, offKnobPx)
+	}
+}
+
+// TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor verifies:
+// 1. Even when chatting with a coral/emerald custom Bot, user bubbles and send buttons stay pure monochrome
+//    (Light #171717/#FFFFFF, Dark #303030/#F2F2F2 user bubble & #F2F2F2/#141414 send button).
+// 2. When FAIRY_V55_SHOTS_DIR is set, exports all 4 high-resolution V5.5 verification screenshots:
+//    01-chat-light.png, 02-chat-dark.png, 03-chat-hover-no-time.png, 04-controls-dark.png.
+func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	nowLocal := time.Now().In(time.Local)
+	tBase := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 10, 15, 0, 0, time.Local).UTC()
+	tPlus12m := tBase.Add(12 * time.Minute)
+
+	sh.App.SetCurrentUser(&protocol.UserDTO{
+		ID:       "u-v55",
+		Email:    "owner@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleAdmin,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{
+		{
+			ID:                 "bot-fairy",
+			UserID:             "u-v55",
+			Name:               "Fairy",
+			AvatarIcon:         protocol.DefaultBotAvatarIcon,
+			AvatarColor:        protocol.DefaultBotAvatarColor, // graphite
+			IsDefault:          true,
+			IsPinned:           true,
+			LastMessagePreview: "已完成 V5.5 黑白灰视觉升级检查",
+			LastMessageAt:      &tPlus12m,
+		},
+		{
+			ID:                 "bot-coral",
+			UserID:             "u-v55",
+			Name:               "设计评审助手",
+			AvatarIcon:         "feather",
+			AvatarColor:        "coral",
+			LastMessagePreview: "用户气泡与发送钮应保持黑白灰",
+			LastMessageAt:      &tPlus12m,
+		},
+		{
+			ID:                 "bot-emerald",
+			UserID:             "u-v55",
+			Name:               "运维巡检助手",
+			AvatarIcon:         "terminal",
+			AvatarColor:        "emerald",
+			LastMessagePreview: "服务健康状态正常",
+			LastMessageAt:      &tBase,
+		},
+	})
+	sh.App.SetSelectedBotID("bot-coral")
+	sh.App.Messages.Set([]protocol.MessageDTO{
+		{
+			ID:        "v55-u1",
+			BotID:     "bot-coral",
+			Seq:       1,
+			Role:      protocol.MessageRoleUser,
+			Content:   "切换到珊瑚红头像的自建助手后，用户消息气泡和发送按钮是否仍为纯黑白灰？",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: tBase,
+		},
+		{
+			ID:        "v55-a1",
+			BotID:     "bot-coral",
+			Seq:       2,
+			Role:      protocol.MessageRoleAssistant,
+			Content:   "是的，**V5.5 黑白灰规范** 已将用户气泡与发送钮彻底解耦 Bot `color_id`，仅保留头像可选色；点击 [查看设计规范](https://example.com) 验证带下划线的黑白灰链接。",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: tPlus12m,
+		},
+	})
+	sh.App.ComposerText.Set("继续验证黑白灰发送按钮")
+	sh.InspectorOpen.Set(false)
+	sh.ActiveRoute.Set(RouteChat)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+
+	shotsDir := os.Getenv("FAIRY_V55_SHOTS_DIR")
+
+	// 1. Light mode with coral custom bot: user bubble MUST be #171717 (ZERO coral #E53945 bleed!)
+	uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+	tt.SetDark(false)
+	tt.Advance(350 * time.Millisecond)
+
+	lightImg := tt.Image()
+	saveVisualShotIfRequested(t, shotsDir, "01-chat-light.png", lightImg)
+
+	lightUserBubblePx, _, _, _, _ := countExactColorInRect(lightImg, 450, 70, 1240, 680, color.RGBA{0x17, 0x17, 0x17, 0xFF})
+	if lightUserBubblePx < 3000 {
+		t.Fatalf("Light user bubble (#171717) pixel count too low on coral bot: got %d (want >=3000)", lightUserBubblePx)
+	}
+	coralBleedPx, _, _, _, _ := countExactColorInRect(lightImg, 450, 70, 1240, 790, color.RGBA{0xE5, 0x39, 0x45, 0xFF})
+	if coralBleedPx > 0 {
+		t.Fatalf("Light chat canvas/user-bubble/send-button leaked coral (#E53945) pixels: got %d", coralBleedPx)
+	}
+	emeraldBleedPx, _, _, _, _ := countExactColorInRect(lightImg, 450, 70, 1240, 790, color.RGBA{0x16, 0x9A, 0x56, 0xFF})
+	if emeraldBleedPx > 0 {
+		t.Fatalf("Light chat canvas leaked legacy brand emerald (#169A56) pixels: got %d", emeraldBleedPx)
+	}
+
+	// Verify active monochrome send button pixel (#171717) in composer area
+	if sendRect, ok := tt.Find("发送"); ok {
+		sendPx, _, _, _, _ := countExactColorInRect(lightImg, int(sendRect.X), int(sendRect.Y), int(sendRect.X+sendRect.W), int(sendRect.Y+sendRect.H), color.RGBA{0x17, 0x17, 0x17, 0xFF})
+		if sendPx < 200 {
+			t.Fatalf("Light active send button must be monochrome #171717, got %d px", sendPx)
+		}
+	} else {
+		t.Fatalf("expected active 发送 button in Light chat")
+	}
+
+	// 2. Hover state screenshot + assertion (Part B: zero hover timestamp / zero exact tooltip)
+	userMsgText := "切换到珊瑚红头像的自建助手后，用户消息气泡和发送按钮是否仍为纯黑白灰？"
+	msgRect, ok := tt.Find(userMsgText)
+	if !ok {
+		t.Fatalf("expected user message bubble %q to be findable in Light chat, texts=%v", userMsgText, tt.Texts())
+	}
+	tt.MoveTo(ui.Point{X: msgRect.X + msgRect.W/2, Y: msgRect.Y + msgRect.H/2})
+	tt.Advance(900 * time.Millisecond)
+	hoverImg := tt.Image()
+	saveVisualShotIfRequested(t, shotsDir, "03-chat-hover-no-time.png", hoverImg)
+	exactYear := fmt.Sprintf("%d年", nowLocal.Year())
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, exactYear) {
+			t.Fatalf("hovered message unexpectedly rendered exact-time tooltip: %q", txt)
+		}
+		if txt == "10:15" || txt == "10:27" {
+			t.Fatalf("hovered message unexpectedly rendered side hover timestamp: %q", txt)
+		}
+	}
+	// Move cursor away before Dark mode screenshot
+	tt.MoveTo(ui.Point{X: 10, Y: 10})
+	tt.Advance(100 * time.Millisecond)
+
+	// 3. Dark mode with coral custom bot: user bubble MUST be #303030, assistant #222222, send btn #F2F2F2
+	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+	tt.SetDark(true)
+	tt.Advance(350 * time.Millisecond)
+
+	darkImg := tt.Image()
+	saveVisualShotIfRequested(t, shotsDir, "02-chat-dark.png", darkImg)
+
+	darkUserBubblePx, _, _, _, _ := countExactColorInRect(darkImg, 450, 70, 1240, 680, color.RGBA{0x30, 0x30, 0x30, 0xFF})
+	if darkUserBubblePx < 3000 {
+		t.Fatalf("Dark user bubble (#303030) pixel count too low on coral bot: got %d (want >=3000)", darkUserBubblePx)
+	}
+	darkCoralBleedPx, _, _, _, _ := countExactColorInRect(darkImg, 450, 70, 1240, 790, color.RGBA{0xD1, 0x32, 0x3E, 0xFF})
+	if darkCoralBleedPx > 0 {
+		t.Fatalf("Dark chat canvas/user-bubble/send-button leaked coral (#D1323E) pixels: got %d", darkCoralBleedPx)
+	}
+	if sendRect, ok := tt.Find("发送"); ok {
+		sendPx, _, _, _, _ := countExactColorInRect(darkImg, int(sendRect.X), int(sendRect.Y), int(sendRect.X+sendRect.W), int(sendRect.Y+sendRect.H), color.RGBA{0xF2, 0xF2, 0xF2, 0xFF})
+		if sendPx < 200 {
+			t.Fatalf("Dark active send button must be monochrome #F2F2F2, got %d px", sendPx)
+		}
+	}
+
+	// 4. Optional Dark Controls Overview screenshot (fairySwitch ON/OFF, radio/checkbox, primary 允许执行 btn,
+	//    activeNeutralBadge, restrained semantic green online dot & copy-success checkmark)
+	if shotsDir != "" {
+		swOn := ui.NewSignal(true)
+		swOff := ui.NewSignal(false)
+		chkOn := ui.NewSignal(true)
+		var ctrlCtx *ui.Context
+		ctrlTT := ui.NewTester(func() {
+			if ctrlCtx == nil {
+				ctrlCtx = ui.Current()
+				ctrlCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+			}
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Height(s.Fill),
+				s.Background(canvasSurfaceColor()),
+				s.Padding(28),
+				s.Gap(18),
+			).Children(func() {
+				ui.Text("Fairy V5.5 深色模式黑白灰控件总览").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				insetGroup(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Padding(14, 16), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("开关开启态（#F2F2F2 亮轨 + #141414 深炭圆钮）").Style(s.FontSize(13), s.TextColor(s.Palette.Text))
+						fairySwitch(swOn, "").Label("开启开关")
+					})
+					insetGroupDivider()
+					ui.Row().Style(s.Width(s.Fill), s.Padding(14, 16), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("开关关闭态（#3A3A3A 暗轨 + #D4D4D4 浅灰圆钮）").Style(s.FontSize(13), s.TextColor(s.Palette.Text))
+						fairySwitch(swOff, "").Label("关闭开关")
+					})
+					insetGroupDivider()
+					ui.Row().Style(s.Width(s.Fill), s.Padding(14, 16), s.Align(s.Center), s.Gap(16)).Children(func() {
+						ui.Checkbox(chkOn, "本轮同类不再询问（#F2F2F2 底 + #141414 勾）")
+						ui.Box().Style(
+							s.Size(16), s.Radius(999), s.Background(s.Palette.Accent),
+							s.Align(s.Center), s.Justify(s.Center),
+						).Children(func() {
+							ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Palette.AccentText))
+						})
+						ui.Text("单选选中态").Style(s.FontSize(13), s.TextColor(s.Palette.Text))
+					})
+				})
+				ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+					primaryActionBtn(sh, "允许执行", false, func() {})
+					ghostActionBtn(sh, "拒绝", func() {})
+					dangerSolidBtn(sh, "删除助手", false, func() {})
+					statusPill("使用中", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
+					statusPill("已启用", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
+					statusPill("仅只读", mutedBadgeTextColor(), mutedBadgeBgColor())
+				})
+				ui.Row().Style(s.Align(s.Center), s.Gap(14)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+						statusDot(s.Palette.Success)
+						ui.Text("在线状态绿点（语义白名单）").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+					})
+					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Icon(svgCheck).Style(s.Size(14), s.TextColor(s.Palette.Success))
+						ui.Text("复制成功绿勾（绑定 Success）").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+					})
+				})
+			})
+		}, 760, 380)
+		ctrlTT.SetDark(true)
+		ctrlTT.Advance(250 * time.Millisecond)
+		saveVisualShotIfRequested(t, shotsDir, "04-controls-dark.png", ctrlTT.Image())
+	}
+}
+
+// TestV55StaticGuards_ZeroUiSwitchZeroEmeraldSolidBtnAndCopySuccess enforces V5.5 architectural locks
+// across all non-test desktop/*.go files so legacy brand emerald or broken ui.Switch can never regress.
+func TestV55StaticGuards_ZeroUiSwitchZeroEmeraldSolidBtnAndCopySuccess(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir desktop: %v", err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(e.Name())
+		if err != nil {
+			t.Fatalf("read %s: %v", e.Name(), err)
+		}
+		src := string(raw)
+		if strings.Contains(src, "ui.Switch(") {
+			t.Errorf("%s contains forbidden ui.Switch( (must use fairySwitch for Dark ON contrast)", e.Name())
+		}
+		if strings.Contains(src, "emeraldSolidBtn") {
+			t.Errorf("%s contains forbidden emeraldSolidBtn (must use monochrome primaryActionBtn)", e.Name())
+		}
+		for _, legacyFn := range []string{"botBubbleColor(", "botBubbleTextColor(", "botAccentColor("} {
+			if strings.Contains(src, legacyFn) {
+				t.Errorf("%s contains forbidden %s (bot color_id must only apply to avatars)", e.Name(), legacyFn)
+			}
+		}
+		if e.Name() == "chat.go" {
+			if !strings.Contains(src, "ui.Icon(svgCheck).Style(s.Size(15), s.TextColor(s.Palette.Success))") {
+				t.Errorf("chat.go copy-success checkmark must bind s.Palette.Success (not s.Palette.Accent)")
+			}
+			if strings.Contains(src, "formatFullMinuteTooltip") || strings.Contains(src, "formatHoverMinuteTime") {
+				t.Errorf("chat.go must not contain hover timestamp or exact-time tooltip calls (V5.5 Item 129)")
+			}
+		}
+	}
+
+	// Verify AttachmentStorageStatusBadge uses neutral "active" / "muted" tones (no legacy "emerald")
+	if lbl, tone := model.AttachmentStorageStatusBadge(&protocol.AttachmentStorageConfigDTO{Driver: protocol.AttachmentStorageDriverLocal}); lbl != "使用中 · 本地磁盘" || tone != "active" {
+		t.Errorf("local attachment badge = (%q, %q), want (使用中 · 本地磁盘, active)", lbl, tone)
+	}
+	if lbl, tone := model.AttachmentStorageStatusBadge(&protocol.AttachmentStorageConfigDTO{Driver: protocol.AttachmentStorageDriverS3}); lbl != "使用中 · 对象存储" || tone != "active" {
+		t.Errorf("s3 attachment badge = (%q, %q), want (使用中 · 对象存储, active)", lbl, tone)
+	}
+	if lbl, tone := model.AttachmentStorageStatusBadge(&protocol.AttachmentStorageConfigDTO{Source: protocol.AttachmentStorageSourceEnvDefault}); lbl != "环境变量默认" || tone != "muted" {
+		t.Errorf("env default attachment badge = (%q, %q), want (环境变量默认, muted)", lbl, tone)
+	}
+}
+
+// TestV55MarkdownTaskListCheckbox_DarkModeContrastAndPixels prevents the Dark-mode GFM task list
+// regression where MyGo's default Checkbox=Palette.Accent (#F2F2F2) renders a hardcoded #FFFFFF
+// checkmark nearly invisible (1.12:1). With assistantMarkdownTheme.Checkbox = LightDark(#171717, #525252),
+// the checked box renders #525252 in Dark (#171717 in Light) with a high-contrast bright white checkmark.
+func TestV55MarkdownTaskListCheckbox_DarkModeContrastAndPixels(t *testing.T) {
+	const gfmTask = "- [x] 已完成任务\n- [ ] 待办任务"
+
+	for _, tc := range []struct {
+		name      string
+		dark      bool
+		themeFn   func(ui.Preferences) *ui.Theme
+		boxColor  color.RGBA
+		forbidBg  color.RGBA
+	}{
+		{
+			name:     "Dark",
+			dark:     true,
+			themeFn:  buildMacDarkTheme,
+			boxColor: color.RGBA{0x52, 0x52, 0x52, 0xFF},
+			forbidBg: color.RGBA{0xF2, 0xF2, 0xF2, 0xFF},
+		},
+		{
+			name:     "Light",
+			dark:     false,
+			themeFn:  buildMacLightTheme,
+			boxColor: color.RGBA{0x17, 0x17, 0x17, 0xFF},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var uiCtx *ui.Context
+			tt := ui.NewTester(func() {
+				if uiCtx == nil {
+					uiCtx = ui.Current()
+					uiCtx.SetTheme(tc.themeFn(ui.Preferences{}))
+				}
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Height(s.Fill),
+					s.Background(canvasSurfaceColor()),
+					s.Padding(20),
+				).Children(func() {
+					ui.Box().Style(
+						s.Width(320),
+						s.Background(assistantBubbleColor()),
+						s.Radius(14),
+						s.Padding(12, 16),
+					).Children(func() {
+						markdown.View(gfmTask, &markdown.Options{Theme: assistantMarkdownTheme})
+					})
+				})
+			}, 400, 180)
+			tt.SetDark(tc.dark)
+			tt.Advance(150 * time.Millisecond)
+
+			img := tt.Image()
+			// Locate the checked checkbox rectangle in the left gutter of the assistant bubble (x in [20, 80]).
+			boxPx, minX, minY, maxX, maxY := countExactColorInRect(img, 20, 20, 80, 120, tc.boxColor)
+			if boxPx < 60 {
+				t.Fatalf("%s GFM checked checkbox (%02X%02X%02X) pixel count too low: got %d (want >=60)",
+					tc.name, tc.boxColor.R, tc.boxColor.G, tc.boxColor.B, boxPx)
+			}
+
+			// Verify crisp bright white checkmark pixels exist INSIDE the checked box bounding rect
+			whiteCheckPx := 0
+			for y := minY; y <= maxY; y++ {
+				for x := minX; x <= maxX; x++ {
+					px := img.RGBAAt(x, y)
+					if px.R >= 235 && px.G >= 235 && px.B >= 235 && px.R == px.G && px.G == px.B {
+						whiteCheckPx++
+					}
+				}
+			}
+			if whiteCheckPx < 8 {
+				t.Fatalf("%s GFM checked checkbox (%d,%d)-(%d,%d) missing high-contrast white checkmark pixels: got %d (want >=8)",
+					tc.name, minX, minY, maxX, maxY, whiteCheckPx)
+			}
+
+			// In Dark mode, strictly forbid #F2F2F2 checkbox background regression in the checkbox gutter
+			if tc.forbidBg.A != 0 {
+				badPx, _, _, _, _ := countExactColorInRect(img, minX, minY, maxX+1, maxY+1, tc.forbidBg)
+				if badPx > 20 {
+					t.Fatalf("Dark GFM checkbox regressed to #F2F2F2 Accent background (%d px inside box)", badPx)
+				}
+			}
+		})
 	}
 }

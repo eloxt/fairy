@@ -210,7 +210,7 @@ func TestV26_AdminOAuthApp_CRUD_Validation_SecretPreserve_AndCascade(t *testing.
 	if err != nil {
 		t.Fatalf("CreateAdminOAuthApp: %v", err)
 	}
-	if created.Icon != "spark" || created.Color != "emerald" || !created.HasManualClientSecret || created.AuthMode != "manual" {
+	if created.Icon != "spark" || created.Color != protocol.DefaultBotAvatarColor || !created.HasManualClientSecret || created.AuthMode != "manual" {
 		t.Fatalf("unexpected created app DTO: %+v", created)
 	}
 	rawJSON, _ := json.Marshal(created)

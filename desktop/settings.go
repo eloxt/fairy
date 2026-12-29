@@ -914,7 +914,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 					"开启后在设定时段内仍会执行提醒与接收回复，但暂停弹出桌面通知和提示音",
 					false,
 					func() {
-						ui.Switch(quietEnabled, "").Label("通知安静时段")
+						fairySwitch(quietEnabled, "").Label("通知安静时段")
 					},
 				)
 				ui.Show(quietEnabled, func() {
@@ -1216,7 +1216,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 						})
 					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 						ui.Text("自动更新").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-						ui.Switch(autoUpdate, "").Label("自动检查更新")
+						fairySwitch(autoUpdate, "").Label("自动检查更新")
 					})
 				})
 			})

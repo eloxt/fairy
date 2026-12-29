@@ -44,6 +44,9 @@ var (
 	assistantMarkdownTheme = &markdown.Theme{
 		FontSize:            13.5,
 		LineHeight:          1.60,
+		Link:                s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2")),
+		LinkUnderline:       true,
+		Checkbox:            s.LightDark(s.Hex("#171717"), s.Hex("#525252")),
 		CodeBackground:      inlineCodeBgColor(),
 		InlineCodePadding:   0.25,
 		CodeBlockBackground: codeBlockBgColor(),
@@ -450,9 +453,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 						s.Size(6.5),
 						s.Radius(999),
 						s.NoShrink(true),
-						s.Dynamic(func() s.Attr {
-							return s.Background(botIconColorForID(headerMeta.Get().AvatarColor))
-						}),
+						s.Background(s.Palette.Accent),
 					).Tooltip("生成中")
 				})
 			})
@@ -801,7 +802,6 @@ func renderMessageRow(
 	contentMemo := ui.NewMemo(func() string { return msgMemo.Get().Content })
 	statusMemo := ui.NewMemo(func() protocol.MessageStatus { return msgMemo.Get().Status })
 	seqMemo := ui.NewMemo(func() int64 { return msgMemo.Get().Seq })
-	createdAtMemo := ui.NewMemo(func() time.Time { return msgMemo.Get().CreatedAt })
 	attachmentsMemo := ui.NewMemoFunc(func() []protocol.AttachmentDTO {
 		return msgMemo.Get().Attachments
 	}, func(a, b []protocol.AttachmentDTO) bool {
@@ -924,19 +924,18 @@ func renderMessageRow(
 			})
 		}).Children(func() {
 			if isUser {
-				// V2.4.1 User message row: outer left-bottom side actions + hover minute timestamp + user bubble
+				// User message row: outer left-bottom side actions + unified V5.5 monochrome user bubble
 				ui.Row().Style(
 					s.Width(s.Fill),
 					s.Align(s.End),
 					s.Justify(s.End),
 					s.Gap(8),
 				).Children(func() {
-					renderSideMessageActions(sh, bot, msgID, msgMemo, createdAtMemo, peekLiveRun, true, bindings)
+					renderSideMessageActions(sh, bot, msgID, msgMemo, peekLiveRun, true, bindings)
 
-					// V4.4 User Bubble: Follows BotDTO.AvatarColor dual-mode bubble palette, 18px radius (#3 color transition)
+					// V5.5 Unified Monochrome User Bubble (decoupled from BotDTO.AvatarColor), 18px radius
 					// Reserves 76px side safety zone via Shrink(1)+MinWidth(0) alongside NoShrink side actions.
 					ui.Column().
-						Tooltip(formatFullMinuteTooltip(msgMemo.Peek().CreatedAt)).
 						Style(
 							s.MaxWidth(480),
 							s.Shrink(1),
@@ -945,16 +944,21 @@ func renderMessageRow(
 							s.Padding(10, 16),
 							s.Gap(6),
 							s.Dynamic(func() s.Attr {
-								bubbleBg := botBubbleColor(sh, bot.ID)
+								bubbleBg := userBubbleBgColor()
 								seq := seqMemo.Get()
 								if bindings.HighlightedSeq.Get() == seq && seq > 0 {
 									return s.Of(
 										s.Background(bubbleBg),
 										s.BorderWidth(2),
-										s.BorderColor(s.LightDark(s.Hex("#171717"), s.Hex("#FFFFFF"))),
+										s.BorderColor(s.LightDark(s.Hex("#8E8E8E"), s.Hex("#FFFFFF"))),
+										s.Shadow(s.BoxShadow{
+											Blur:   6,
+											Spread: 1,
+											Color:  s.LightDark(s.RGBA(0, 0, 0, 0.22), s.RGBA(255, 255, 255, 0.22)),
+										}),
 									)
 								}
-								return s.Of(s.Background(bubbleBg), s.BorderWidth(0))
+								return s.Of(s.Background(bubbleBg), s.BorderWidth(0), s.Shadow(s.BoxShadow{}))
 							}),
 							ui.Animate(&ui.Transition{Colors: true, Animation: animBotSwitch180}),
 						).Children(func() {
@@ -975,12 +979,10 @@ func renderMessageRow(
 								ui.Text(displayText).Selectable().Style(
 									s.FontSize(13.5),
 									s.LineHeight(1.55),
-									s.Dynamic(func() s.Attr {
-										return s.TextColor(botBubbleTextColor(sh, bot.ID))
-									}),
+									s.TextColor(userBubbleTextColor()),
 								)
 								if isHuge {
-									renderHugeMessageTruncatedBarWithModal(sh, bindings.HugeMsgModal, rawText, omitted)
+									renderHugeMessageTruncatedBarWithModal(sh, bindings.HugeMsgModal, rawText, omitted, true)
 								}
 							})
 						})
@@ -997,7 +999,7 @@ func renderMessageRow(
 
 			// V2.4-A / V2.4.1 Assistant Message:
 			// - Zero empty bubbles before first visible character (native Kage Bot-avatar Shimmer instead)
-			// - Outer right-bottom side actions (Quote + Copy icons) + hover minute timestamp
+			// - Outer right-bottom side actions (Quote + Copy icons; timestamps stay on centered timeline dividers)
 			// - Bottom horizontal web_search citation pills + write-only collapsible receipts + 6-state approval cards
 			shimmerStatusMemo := ui.NewMemo(func() string {
 				liveRun := liveRunForMsg()
@@ -1092,7 +1094,6 @@ func renderMessageRow(
 					).Children(func() {
 						bubbleEl := ui.Column().
 							Label("助手消息气泡").
-							Tooltip(formatFullMinuteTooltip(msgMemo.Peek().CreatedAt)).
 							Style(
 								s.MaxWidth(560),
 								s.Shrink(1),
@@ -1105,7 +1106,7 @@ func renderMessageRow(
 									seq := seqMemo.Get()
 									borderAttr := s.BorderWidth(0)
 									if bindings.HighlightedSeq.Get() == seq && seq > 0 {
-										borderAttr = s.Of(s.BorderWidth(1.5), s.BorderColor(botAccentColor(sh, bot.ID)))
+										borderAttr = s.Of(s.BorderWidth(2), s.BorderColor(s.Palette.Accent))
 									}
 									if fh := liveFloorHeight.Get(); fh > 0 {
 										return s.Of(borderAttr, s.MinHeight(fh))
@@ -1180,7 +1181,7 @@ func renderMessageRow(
 								},
 								LinkColor: func(dest string) (s.Color, bool) {
 									if strings.HasPrefix(dest, "citation:") {
-										return botAccentColor(sh, bot.ID), true
+										return mutedBadgeTextColor(), true
 									}
 									return s.Color{}, false
 								},
@@ -1220,7 +1221,7 @@ func renderMessageRow(
 									}
 									markdown.View(displayBody, mdOpts)
 									if isHuge {
-										renderHugeMessageTruncatedBarWithModal(sh, bindings.HugeMsgModal, rawBody, omitted)
+										renderHugeMessageTruncatedBarWithModal(sh, bindings.HugeMsgModal, rawBody, omitted, false)
 									}
 								}
 							})
@@ -1236,7 +1237,7 @@ func renderMessageRow(
 							})
 						})
 
-						renderSideMessageActions(sh, bot, msgID, msgMemo, createdAtMemo, peekLiveRun, false, bindings)
+						renderSideMessageActions(sh, bot, msgID, msgMemo, peekLiveRun, false, bindings)
 					})
 				})
 
@@ -1540,9 +1541,7 @@ func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.Quot
 	if onDarkAccent {
 		row.Style(s.BorderColor(s.RGBA(255, 255, 255, 0.72)))
 	} else {
-		row.Style(s.Dynamic(func() s.Attr {
-			return s.BorderColor(botAccentColor(sh, bot.ID))
-		}))
+		row.Style(s.BorderColor(s.LightDark(s.Hex("#737373"), s.Hex("#8E8E8E"))))
 	}
 	snippet := truncateText(qp.Snippet, 64)
 	row.OnClick(func() {
@@ -1568,16 +1567,16 @@ func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.Quot
 	})
 }
 
-// renderSideMessageActions renders the V2.4.1 outer bottom-edge lightweight action icons
+// renderSideMessageActions renders the outer bottom-edge lightweight action icons
 // (Quote + Copy, 15x15px icons inside 26x26px radius-7 hit areas, 4px gap, 4px bottom inset)
-// plus the fixed-height hover minute timestamp directly above them, and keeps Retry always visible
-// on failed / 0-char canceled user messages.
+// and keeps Retry always visible on failed / 0-char canceled user messages.
+// Hover timestamps and exact-time tooltips are intentionally omitted (V5.5 Item 129);
+// only centered timeline dividers (>=5m / cross-day) display timestamps.
 func renderSideMessageActions(
 	sh *ShellUI,
 	bot protocol.BotDTO,
 	msgID string,
 	msgMemo *ui.Memo[protocol.MessageDTO],
-	createdAtMemo *ui.Memo[time.Time],
 	peekLiveRun func() *model.ActiveRunStream,
 	isUser bool,
 	bindings chatViewBindings,
@@ -1605,27 +1604,8 @@ func renderSideMessageActions(
 	ui.Column().Style(
 		s.NoShrink(true),
 		s.PaddingBottom(4),
-		s.Gap(2),
 		s.Align(sideAlign),
 	).Children(func() {
-		// Hover-only minute-accurate timestamp directly above side actions (fixed height -> zero jitter)
-		ui.Box().Style(
-			s.Height(15),
-			s.Align(s.Center),
-			s.Opacity(0),
-			s.GroupHover(s.Opacity(1)),
-			ui.Animate(&ui.Transition{Opacity: true, Animation: animHover140}),
-		).Children(func() {
-			ui.Text(func() string {
-				return formatHoverMinuteTime(createdAtMemo.Get())
-			}).Style(
-				s.FontSize(11),
-				s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true),
-				tnumAttr(),
-			)
-		})
-
 		// Bottom-edge side actions row
 		ui.Row().Style(
 			s.Align(s.Center),
@@ -1656,9 +1636,7 @@ func renderSideMessageActions(
 								ui.Text("重试").Style(
 									s.FontSize(11.5),
 									s.FontWeight(s.Medium),
-									s.Dynamic(func() s.Attr {
-										return s.TextColor(botAccentColor(sh, bot.ID))
-									}),
+									s.TextColor(s.Palette.Accent),
 								)
 							})
 
@@ -1685,7 +1663,7 @@ func renderSideMessageActions(
 									s.Height(26),
 									s.Padding(0, 10),
 									s.Radius(999),
-									s.Background(emeraldBadgeBgColor()),
+									s.Background(mutedBadgeBgColor()),
 									s.Align(s.Center),
 									s.Justify(s.Center),
 									s.Pressed(s.Scale(0.95)),
@@ -1714,7 +1692,7 @@ func renderSideMessageActions(
 									ui.Text(btnLabel).Style(
 										s.FontSize(11.5),
 										s.FontWeight(s.Medium),
-										s.TextColor(emeraldBadgeTextColor()),
+										s.TextColor(mutedBadgeTextColor()),
 										s.SingleLine(true),
 										tnumAttr(),
 									)
@@ -1755,7 +1733,7 @@ func renderSideMessageActions(
 						ui.Icon(svgReply).Style(s.Size(15), s.TextColor(iconDefaultCol))
 					})
 
-				// Copy icon button (switches to brand-green checkmark for 1.2s on click)
+				// Copy icon button (switches to semantic green checkmark for 1.2s on click)
 				ui.ButtonBase().
 					Label("复制").
 					Tooltip("复制").
@@ -1791,7 +1769,7 @@ func renderSideMessageActions(
 					Children(func() {
 						ui.Dynamic(func() {
 							if copied.Get() {
-								ui.Icon(svgCheck).Style(s.Size(15), s.TextColor(s.Palette.Accent))
+								ui.Icon(svgCheck).Style(s.Size(15), s.TextColor(s.Palette.Success))
 								return
 							}
 							ui.Icon(svgCopy).Style(s.Size(15), s.TextColor(iconDefaultCol))

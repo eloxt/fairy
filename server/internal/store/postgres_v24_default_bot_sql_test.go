@@ -78,6 +78,23 @@ func TestPostgresDefaultFairyBotSQLInvariants(t *testing.T) {
 			t.Errorf("postgres.go missing required default-bot SQL invariant: %s", needle)
 		}
 	}
+
+	rawMig0019, err := os.ReadFile(filepath.Join("..", "..", "migrations", "0019_v55_default_fairy_graphite.sql"))
+	if err != nil {
+		t.Fatalf("read 0019_v55_default_fairy_graphite.sql: %v", err)
+	}
+	mig0019SQL := string(rawMig0019)
+	for _, needle := range []string{
+		"ALTER COLUMN avatar_color SET DEFAULT 'graphite'",
+		"SET avatar_color = 'graphite'",
+		"WHERE is_default = TRUE",
+		"AND deleted_at IS NULL",
+		"AND avatar_color = 'emerald'",
+	} {
+		if !strings.Contains(mig0019SQL, needle) {
+			t.Errorf("0019_v55_default_fairy_graphite.sql missing required invariant: %s", needle)
+		}
+	}
 }
 
 // TestMemoryStoreDefaultFairyBotIdempotencyPromotionAndProtection verifies:

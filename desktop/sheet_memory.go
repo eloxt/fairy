@@ -324,9 +324,6 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 					s.Dynamic(func() s.Attr {
 						bv := budgetMemo.Get()
 						barCol := s.Palette.Accent
-						if scope == protocol.MemoryScopeBot && botID != nil && *botID != "" {
-							barCol = botAccentColor(sh, *botID)
-						}
 						if bv.IsFull {
 							barCol = memoryDangerColor()
 						} else if bv.IsWarn {
@@ -774,7 +771,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				})
 
 				kvRow("置顶记忆", func() {
-					ui.Switch(createPinned, "")
+					fairySwitch(createPinned, "")
 				})
 				ui.Field("有效期（天）", func() {
 					ui.TextInput(createTTLDays).Placeholder("留空表示长期有效").Style(s.Width(s.Fill))
@@ -858,13 +855,13 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				})
 
 				kvRow("置顶记忆", func() {
-					ui.Switch(editPinned, "")
+					fairySwitch(editPinned, "")
 				})
 				ui.Field("更新有效期（天）", func() {
 					ui.TextInput(editTTLDays).Placeholder("留空保持原有效期").Style(s.Width(s.Fill))
 				})
 				kvRow("清除过期时间", func() {
-					ui.Switch(editClearExpiry, "")
+					fairySwitch(editClearExpiry, "")
 				})
 			})
 		})

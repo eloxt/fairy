@@ -524,9 +524,9 @@ func buildV4LightTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 	t.BorderStrong = s.Hex("#DCDCDC")
 	t.Text = s.Hex("#171717")
 	t.TextMuted = s.Hex("#6B6B6B")
-	t.Accent = s.Hex("#169A56")
-	t.AccentHover = s.Hex("#13874B")
-	t.AccentPressed = s.Hex("#0F7440")
+	t.Accent = s.Hex("#171717")
+	t.AccentHover = s.Hex("#2E2E2E")
+	t.AccentPressed = s.Hex("#0A0A0A")
 	t.AccentText = s.Hex("#FFFFFF")
 	t.InactiveAccent = s.Hex("#8E8E8E")
 	t.Warning = s.Hex("#D97706")
@@ -542,7 +542,7 @@ func buildV4LightTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 		t.FontSize = 13.5
 	}
 	// Preserve accessibility preferences (HighContrast, TextScale, etc.) while preventing
-	// OS system accent colors from overwriting Fairy's brand emerald Accent & pure neutral Selection/Focus.
+	// OS system accent colors from overwriting Fairy's V5.5 pure monochrome Accent & neutral Selection/Focus.
 	prefs.Accent = s.Color{}
 	return t.WithPreferences(prefs)
 }
@@ -558,10 +558,10 @@ func buildV4DarkTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 	t.BorderStrong = s.Hex("#363636")
 	t.Text = s.Hex("#F2F2F2")
 	t.TextMuted = s.Hex("#9E9E9E")
-	t.Accent = s.Hex("#169A56")
-	t.AccentHover = s.Hex("#1CB265")
-	t.AccentPressed = s.Hex("#128449")
-	t.AccentText = s.Hex("#FFFFFF")
+	t.Accent = s.Hex("#F2F2F2")
+	t.AccentHover = s.Hex("#FFFFFF")
+	t.AccentPressed = s.Hex("#D9D9D9")
+	t.AccentText = s.Hex("#141414")
 	t.InactiveAccent = s.Hex("#737373")
 	t.Warning = s.Hex("#FBBF24")
 	t.Danger = s.Hex("#FF6961")
@@ -681,6 +681,17 @@ func assistantBubbleColor() s.Color {
 	return s.LightDark(s.Hex("#F4F4F4"), s.Hex("#222222"))
 }
 
+// userBubbleBgColor returns the unified V5.5 pure monochrome user message bubble background
+// (decoupled from BotDTO.AvatarColor across all bots).
+func userBubbleBgColor() s.Color {
+	return s.LightDark(s.Hex("#171717"), s.Hex("#303030"))
+}
+
+// userBubbleTextColor returns the unified V5.5 high-contrast text color inside user message bubbles.
+func userBubbleTextColor() s.Color {
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#F2F2F2"))
+}
+
 func memoryWarnColor() s.Color {
 	return s.LightDark(s.Hex("#D97706"), s.Hex("#F59E0B"))
 }
@@ -721,6 +732,10 @@ func idleSendBgColor() s.Color {
 	return s.LightDark(s.Hex("#E5E5E5"), s.Hex("#2C2C2C"))
 }
 
+func idleSendIconColor() s.Color {
+	return s.LightDark(s.Hex("#8E8E8E"), s.Hex("#666666"))
+}
+
 func subtleFillColor() s.Color {
 	return s.LightDark(s.RGBA(0, 0, 0, 0.055), s.RGBA(255, 255, 255, 0.07))
 }
@@ -747,15 +762,15 @@ func ungroupedHairlineColor() s.Color {
 }
 
 func dragAccentBlueColor() s.Color {
-	return s.LightDark(s.Hex("#1D84FF"), s.Hex("#4DA3FF"))
+	return s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))
 }
 
 func dragDropTintColor() s.Color {
-	return s.LightDark(s.RGBA(29, 132, 255, 0.06), s.RGBA(77, 163, 255, 0.12))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.045), s.RGBA(255, 255, 255, 0.07))
 }
 
 func dragSectionTintColor() s.Color {
-	return s.LightDark(s.RGBA(29, 132, 255, 0.05), s.RGBA(77, 163, 255, 0.09))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.045), s.RGBA(255, 255, 255, 0.07))
 }
 
 func dragDashedBorderColor() s.Color {
@@ -771,7 +786,7 @@ func messageSideIconColor() s.Color {
 }
 
 func resizerDragBlueColor() s.Color {
-	return s.LightDark(s.Hex("#1D84FF"), s.Hex("#4DA3FF"))
+	return s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))
 }
 
 func dangerSoftColor() s.Color {
@@ -816,12 +831,30 @@ func insetSelectedStyle() s.Attr {
 	)
 }
 
+func successBadgeBgColor() s.Color {
+	return s.LightDark(s.RGBA(22, 154, 86, 0.10), s.RGBA(52, 211, 153, 0.14))
+}
+
+func successBadgeTextColor() s.Color {
+	return s.LightDark(s.Hex("#15803D"), s.Hex("#34D399"))
+}
+
+// emeraldBadgeBgColor / emeraldBadgeTextColor are retained strictly as semantic-green aliases
+// (V5.5 whitelist only: connection/save success, copy success, approval completed, diff +/new).
 func emeraldBadgeBgColor() s.Color {
-	return s.LightDark(s.RGBA(22, 154, 86, 0.12), s.RGBA(42, 199, 116, 0.16))
+	return successBadgeBgColor()
 }
 
 func emeraldBadgeTextColor() s.Color {
-	return s.LightDark(s.Hex("#15803D"), s.Hex("#34D399"))
+	return successBadgeTextColor()
+}
+
+func activeNeutralBadgeBgColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.12))
+}
+
+func activeNeutralBadgeTextColor() s.Color {
+	return s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))
 }
 
 func reauthBadgeBgColor() s.Color {
@@ -837,7 +870,7 @@ func memoryHealthOKDotColor() s.Color {
 }
 
 func mutedBadgeBgColor() s.Color {
-	return s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.085))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.055), s.RGBA(255, 255, 255, 0.08))
 }
 
 func mutedBadgeTextColor() s.Color {
@@ -875,14 +908,14 @@ func modalPanelStyle(width, maxHeight float32) s.Attr {
 type botColorPreset struct {
 	ID            string
 	Name          string
-	LightHex      string // Light mode icon & user bubble
-	DarkIconHex   string // Dark mode icon & accent
-	DarkBubbleHex string // Dark mode user bubble & send button
-	DarkBubbleFg  string // Dark mode user bubble text (#F5F5F7 for graphite, #FFFFFF for others)
+	LightHex      string // Light mode bot avatar icon
+	DarkIconHex   string // Dark mode bot avatar icon
+	DarkBubbleHex string // Dark mode calibrated solid fill for swatch/avatar preview
+	DarkBubbleFg  string // Dark mode foreground over DarkBubbleHex (#F2F2F2 for graphite, #FFFFFF for others)
 }
 
 var botColorPresets = []botColorPreset{
-	{ID: "graphite", Name: "石墨黑", LightHex: "#1C1C1E", DarkIconHex: "#E5E5EA", DarkBubbleHex: "#3A3A42", DarkBubbleFg: "#F5F5F7"},
+	{ID: "graphite", Name: "石墨黑", LightHex: "#171717", DarkIconHex: "#E5E5E5", DarkBubbleHex: "#303030", DarkBubbleFg: "#F2F2F2"},
 	{ID: "caramel", Name: "焦糖棕", LightHex: "#9A6537", DarkIconHex: "#C88B57", DarkBubbleHex: "#8F5D32", DarkBubbleFg: "#FFFFFF"},
 	{ID: "coral", Name: "珊瑚红", LightHex: "#E53945", DarkIconHex: "#FF5C66", DarkBubbleHex: "#D1323E", DarkBubbleFg: "#FFFFFF"},
 	{ID: "orange", Name: "暖橙", LightHex: "#E86412", DarkIconHex: "#FF8438", DarkBubbleHex: "#CC5710", DarkBubbleFg: "#FFFFFF"},
@@ -892,7 +925,7 @@ var botColorPresets = []botColorPreset{
 	{ID: "sky", Name: "晴空蓝", LightHex: "#1D84FF", DarkIconHex: "#4DA3FF", DarkBubbleHex: "#1973E0", DarkBubbleFg: "#FFFFFF"},
 	{ID: "violet", Name: "星云紫", LightHex: "#7B5CE8", DarkIconHex: "#9E82FF", DarkBubbleHex: "#6D4ED9", DarkBubbleFg: "#FFFFFF"},
 	{ID: "rose", Name: "玫粉", LightHex: "#DF2E88", DarkIconHex: "#FF5CA8", DarkBubbleHex: "#C82678", DarkBubbleFg: "#FFFFFF"},
-	{ID: "slate", Name: "中性灰", LightHex: "#6B7280", DarkIconHex: "#A1A6B3", DarkBubbleHex: "#4B515C", DarkBubbleFg: "#FFFFFF"},
+	{ID: "slate", Name: "中性灰", LightHex: "#737373", DarkIconHex: "#A3A3A3", DarkBubbleHex: "#525252", DarkBubbleFg: "#FFFFFF"},
 }
 
 var botColorPresetMap = func() map[string]botColorPreset {
@@ -911,22 +944,10 @@ func lookupBotColorPreset(colorID string) botColorPreset {
 	return botColorPresetMap[protocol.DefaultBotAvatarColor]
 }
 
-// botIconColorForID returns the Light/Dark dual-mode calibrated icon & accent color for a color ID.
+// botIconColorForID returns the Light/Dark dual-mode calibrated icon color for a Bot avatar or OAuth connector color ID.
 func botIconColorForID(colorID string) s.Color {
 	p := lookupBotColorPreset(colorID)
 	return s.LightDark(s.Hex(p.LightHex), s.Hex(p.DarkIconHex))
-}
-
-// botBubbleColorForID returns the Light/Dark dual-mode calibrated user bubble & send button background color.
-func botBubbleColorForID(colorID string) s.Color {
-	p := lookupBotColorPreset(colorID)
-	return s.LightDark(s.Hex(p.LightHex), s.Hex(p.DarkBubbleHex))
-}
-
-// botBubbleTextColorForID returns the Light/Dark dual-mode calibrated foreground color inside user bubbles & send button.
-func botBubbleTextColorForID(colorID string) s.Color {
-	p := lookupBotColorPreset(colorID)
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex(p.DarkBubbleFg))
 }
 
 // botSyncedColorID reads the server-synced AvatarColor for botID (subscribing to App.Bots).
@@ -954,21 +975,6 @@ func botSyncedName(sh *ShellUI, botID, fallback string) string {
 		}
 	}
 	return fallback
-}
-
-// botAccentColor returns the Light/Dark icon & accent color synced from BotDTO.AvatarColor.
-func botAccentColor(sh *ShellUI, botID string) s.Color {
-	return botIconColorForID(botSyncedColorID(sh, botID))
-}
-
-// botBubbleColor returns the Light/Dark user bubble & send button background synced from BotDTO.AvatarColor.
-func botBubbleColor(sh *ShellUI, botID string) s.Color {
-	return botBubbleColorForID(botSyncedColorID(sh, botID))
-}
-
-// botBubbleTextColor returns the Light/Dark text/icon color inside user bubbles & send button.
-func botBubbleTextColor(sh *ShellUI, botID string) s.Color {
-	return botBubbleTextColorForID(botSyncedColorID(sh, botID))
 }
 
 // --- Shared Native UI Primitives (V4.1 Pure Flat Hairline Design) ---
@@ -1180,9 +1186,9 @@ func primaryActionBtn(sh *ShellUI, label string, disabled any, onClick func()) u
 		Style(
 			s.Padding(6.5, 15),
 			s.Radius(sh.PillRadius()),
-			s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
-			s.Hover(s.Opacity(0.88)),
-			s.Pressed(s.Scale(0.96)),
+			s.Background(s.Palette.Accent),
+			s.Hover(s.Background(s.Palette.AccentHover)),
+			s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.96)),
 			s.Disabled(s.Opacity(0.35)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
@@ -1191,7 +1197,7 @@ func primaryActionBtn(sh *ShellUI, label string, disabled any, onClick func()) u
 			ui.Text(label).Style(
 				s.FontSize(12.5),
 				s.FontWeight(s.Medium),
-				s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))),
+				s.TextColor(s.Palette.AccentText),
 			)
 		})
 	switch d := disabled.(type) {
@@ -1211,6 +1217,117 @@ func primaryActionBtn(sh *ShellUI, label string, disabled any, onClick func()) u
 		btn.Disabled(d)
 	}
 	return btn
+}
+
+// fairySwitchColors returns the V5.5 calibrated pure monochrome (track, knob) colors
+// so Dark ON switches invert the knob to #141414 on the bright #F2F2F2 track (>10:1 contrast),
+// avoiding mygo's built-in ui.Switch hardcoded white knob pitfall.
+func fairySwitchColors(dark, on bool) (track, knob s.Color) {
+	if dark {
+		if on {
+			return s.Hex("#F2F2F2"), s.Hex("#141414")
+		}
+		return s.Hex("#3A3A3A"), s.Hex("#D4D4D4")
+	}
+	if on {
+		return s.Hex("#171717"), s.Hex("#FFFFFF")
+	}
+	return s.Hex("#D4D4D4"), s.Hex("#FFFFFF")
+}
+
+type fairySwitchTween struct {
+	from, to, shown float32
+	start           time.Time
+	turned          bool
+}
+
+func newFairySwitchTween(v float32) *fairySwitchTween {
+	return &fairySwitchTween{from: v, to: v, shown: v}
+}
+
+func (k *fairySwitchTween) set(to float32) {
+	if to == k.to {
+		return
+	}
+	k.from = k.shown
+	k.to = to
+	k.turned = true
+}
+
+func (k *fairySwitchTween) at(p *ui.Painter, d time.Duration) float32 {
+	if k.turned {
+		k.start = p.Now()
+		k.turned = false
+	}
+	if k.shown == k.to {
+		return k.to
+	}
+	if p.ReduceMotion() || d <= 0 {
+		k.shown = k.to
+		return k.to
+	}
+	t := float32(p.Now().Sub(k.start)) / float32(d)
+	if t >= 1 {
+		k.shown = k.to
+		return k.to
+	}
+	if t < 0 {
+		t = 0
+	}
+	// Smooth ease-out cubic
+	u := 1 - t
+	e := 1 - u*u*u
+	k.shown = k.from + (k.to-k.from)*e
+	p.AnimationFrame()
+	return k.shown
+}
+
+// fairySwitch renders a V5.5 pure monochrome switch backed by ui.SwitchBase.
+// Light: OFF #D4D4D4/#FFFFFF, ON #171717/#FFFFFF.
+// Dark:  OFF #3A3A3A/#D4D4D4, ON #F2F2F2/#141414 (smoothly interpolated over 140ms).
+func fairySwitch(on *ui.Signal[bool], label string) ui.Element {
+	st := s.Of(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.NoShrink(true))
+	if label == "" {
+		st = s.Of(st, s.Width(36), s.Height(20))
+	}
+	el := ui.SwitchBase(on).Style(st).Label(label).FocusRing(false)
+	el.Children(func() {
+		track := ui.Box().Style(s.Width(36), s.Height(20), s.NoShrink(true))
+		initial := float32(0)
+		if on.Peek() {
+			initial = 1
+		}
+		tw := newFairySwitchTween(initial)
+		track.Draw(func(p *ui.Painter, r ui.Rect) {
+			dark := p.Theme().Dark
+			pos := tw.at(p, 140*time.Millisecond)
+			offTrack, offKnob := fairySwitchColors(dark, false)
+			onTrack, onKnob := fairySwitchColors(dark, true)
+			p.Fill(r, offTrack.Mix(onTrack, pos), r.H/2)
+
+			const in = 2
+			d := r.H - 2*in
+			knob := ui.Rect{X: r.X + in + pos*(r.W-r.H), Y: r.Y + in, W: d, H: d}
+			p.Shadow(knob, d/2, 0, 1, 2.5, 0, s.RGBA(0, 0, 0, 0.25))
+			p.Fill(knob, offKnob.Mix(onKnob, pos), d/2)
+			if el.FocusVisible() {
+				p.FocusRing(r, r.H/2)
+			}
+		})
+		ui.Effect(func() {
+			if on.Get() {
+				tw.set(1)
+			} else {
+				tw.set(0)
+			}
+			el.FocusVisible()
+			track.Repaint()
+		})
+		if label != "" {
+			ui.Text(label)
+		}
+	})
+	return el
 }
 
 func dangerSoftBtn(sh *ShellUI, label string, onClick func()) ui.Element {
@@ -1862,40 +1979,6 @@ func formatTimeSeparatorAt(t, now time.Time) string {
 		return fmt.Sprintf("%d月%d日 %s", int(local.Month()), local.Day(), hm)
 	}
 	return fmt.Sprintf("%d年%d月%d日 %s", local.Year(), int(local.Month()), local.Day(), hm)
-}
-
-// formatHoverMinuteTime renders the compact minute-accurate hover timestamp above side actions:
-// Today: "11:42", Yesterday: "昨天 18:52", Same year: "12月23日 18:52", Cross year: "2025年12月23日 18:52".
-func formatHoverMinuteTime(t time.Time) string {
-	return formatHoverMinuteTimeAt(t, time.Now())
-}
-
-func formatHoverMinuteTimeAt(t, now time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	local := t.Local()
-	nowLocal := now.Local()
-	hm := local.Format("15:04")
-	if local.Year() == nowLocal.Year() && local.YearDay() == nowLocal.YearDay() {
-		return hm
-	}
-	yesterday := nowLocal.AddDate(0, 0, -1)
-	if local.Year() == yesterday.Year() && local.YearDay() == yesterday.YearDay() {
-		return "昨天 " + hm
-	}
-	if local.Year() == nowLocal.Year() {
-		return fmt.Sprintf("%d月%d日 %s", int(local.Month()), local.Day(), hm)
-	}
-	return fmt.Sprintf("%d年%d月%d日 %s", local.Year(), int(local.Month()), local.Day(), hm)
-}
-
-func formatFullMinuteTooltip(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	local := t.Local()
-	return fmt.Sprintf("%d年%d月%d日 %s", local.Year(), int(local.Month()), local.Day(), local.Format("15:04"))
 }
 
 func sameLocalDate(a, b time.Time) bool {

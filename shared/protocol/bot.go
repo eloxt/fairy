@@ -8,7 +8,7 @@ import (
 
 const (
 	DefaultBotAvatarIcon   = "spark"
-	DefaultBotAvatarColor  = "emerald"
+	DefaultBotAvatarColor  = "graphite"
 	MaxBotNameRunes        = 50
 	MaxBotSectionNameRunes = 30
 )
@@ -74,7 +74,10 @@ var exactHexColorMap = map[string]string{
 	"#12a164": "teal",
 	"#dc3b4b": "coral",
 
-	// V4.4 Light, Dark icon, and Dark bubble hex codes
+	// V5.5 pure neutral & legacy V4.4 Light, Dark icon, and Dark bubble hex codes
+	"#171717": "graphite",
+	"#e5e5e5": "graphite",
+	"#303030": "graphite",
 	"#1c1c1e": "graphite",
 	"#e5e5ea": "graphite",
 	"#3a3a42": "graphite",
@@ -114,6 +117,9 @@ var exactHexColorMap = map[string]string{
 	"#ff5ca8": "rose",
 	"#c82678": "rose",
 
+	"#737373": "slate",
+	"#a3a3a3": "slate",
+	"#525252": "slate",
 	"#6b7280": "slate",
 	"#a1a6b3": "slate",
 	"#4b515c": "slate",
@@ -125,7 +131,7 @@ type rgbPreset struct {
 }
 
 var botAvatarColorReferenceRGB = []rgbPreset{
-	{id: "graphite", r: 0x1C, g: 0x1C, b: 0x1E},
+	{id: "graphite", r: 0x17, g: 0x17, b: 0x17},
 	{id: "caramel", r: 0x9A, g: 0x65, b: 0x37},
 	{id: "coral", r: 0xE5, g: 0x39, b: 0x45},
 	{id: "orange", r: 0xE8, g: 0x64, b: 0x12},
@@ -135,7 +141,7 @@ var botAvatarColorReferenceRGB = []rgbPreset{
 	{id: "sky", r: 0x1D, g: 0x84, b: 0xFF},
 	{id: "violet", r: 0x7B, g: 0x5C, b: 0xE8},
 	{id: "rose", r: 0xDF, g: 0x2E, b: 0x88},
-	{id: "slate", r: 0x6B, g: 0x72, b: 0x80},
+	{id: "slate", r: 0x73, g: 0x73, b: 0x73},
 }
 
 // IsValidBotAvatarIcon reports whether v strictly matches one of the 16 preset icon IDs.
