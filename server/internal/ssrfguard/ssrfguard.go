@@ -329,7 +329,7 @@ type Options struct {
 	AllowHTTPForPrivate bool
 
 	// AllowInsecureHTTP permits plaintext http:// for any allowed target (including public hosts).
-	// Reserved for web_fetch (public web pages) and admin SearXNG; MCP/OAuth MUST keep this false.
+	// Reserved for web_fetch (public web pages); web_search (Exa), MCP, and OAuth MUST keep this false.
 	AllowInsecureHTTP bool
 
 	// AllowFakeIPBenchmarkNet (OPS-3) allows DNS-resolved 198.18.0.0/15 Fake-IP gateway addresses

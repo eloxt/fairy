@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -12,31 +13,52 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
+type rewriteRoundTripper struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (rt rewriteRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = rt.target.Scheme
+	clone.URL.Host = rt.target.Host
+	clone.Host = rt.target.Host
+	return rt.base.RoundTrip(clone)
+}
+
+func newMockExaClient(srv *httptest.Server) *http.Client {
+	u, _ := url.Parse(srv.URL)
+	return &http.Client{
+		Transport: rewriteRoundTripper{
+			target: u,
+			base:   srv.Client().Transport,
+		},
+	}
+}
+
 func TestWebSearch_AllowedAndBlockedDomains(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Tavily native include_domains / exclude_domains + deterministic post-filtering.
-	var tavilyBody map[string]any
-	tavilySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&tavilyBody)
+	var exaBody map[string]any
+	exaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&exaBody)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"results": [
-				{"title":"Go Docs","url":"https://pkg.go.dev/net/http","content":"http package"},
-				{"title":"Spam Mirror","url":"https://spam.example.com/go","content":"spam"},
-				{"title":"Blocked Subdomain","url":"https://ads.go.dev/promo","content":"promo"}
+				{"title":"Go Docs","url":"https://pkg.go.dev/net/http","highlights":["http package documentation"]},
+				{"title":"Blocked Subdomain","url":"https://ads.go.dev/promo","highlights":["promo"]},
+				{"title":"Blocked Path","url":"https://docs.example.com/private/secret","highlights":["secret"]}
 			]
 		}`))
 	}))
-	defer tavilySrv.Close()
+	defer exaSrv.Close()
 
 	st := store.NewMemoryStore()
-	svc := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(tavilySrv.Client()))
+	svc := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(newMockExaClient(exaSrv)))
 	_, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
 		Enabled:  true,
-		Provider: protocol.WebSearchProviderTavily,
-		BaseURL:  tavilySrv.URL,
-		APIKey:   "tvly-test",
+		Provider: protocol.WebSearchProviderExa,
+		APIKey:   "exa-test-domain-key-1234",
 	})
 	if err != nil {
 		t.Fatalf("update config: %v", err)
@@ -44,61 +66,22 @@ func TestWebSearch_AllowedAndBlockedDomains(t *testing.T) {
 
 	out, err := svc.SearchWithOptions(ctx, "golang http", SearchOptions{
 		Count:          5,
-		AllowedDomains: []string{"https://www.go.dev/docs"},
-		BlockedDomains: []string{"ads.go.dev"},
+		AllowedDomains: []string{"https://go.dev/doc", "*.golang.org"},
+		BlockedDomains: []string{"ads.go.dev", "docs.example.com/private"},
 	})
 	if err != nil {
-		t.Fatalf("search tavily: %v", err)
+		t.Fatalf("search exa: %v", err)
 	}
-	inc, _ := tavilyBody["include_domains"].([]any)
-	exc, _ := tavilyBody["exclude_domains"].([]any)
-	if len(inc) != 1 || inc[0] != "go.dev" || len(exc) != 1 || exc[0] != "ads.go.dev" {
-		t.Fatalf("expected normalized Tavily domain params, got inc=%#v exc=%#v", inc, exc)
+	inc, _ := exaBody["includeDomains"].([]any)
+	exc, _ := exaBody["excludeDomains"].([]any)
+	if len(inc) != 2 || inc[0] != "go.dev/doc" || inc[1] != "*.golang.org" {
+		t.Fatalf("expected Exa includeDomains preserving path prefix & wildcard subdomain, got %#v", inc)
+	}
+	if len(exc) != 2 || exc[0] != "ads.go.dev" || exc[1] != "docs.example.com/private" {
+		t.Fatalf("expected Exa excludeDomains preserving path prefix, got %#v", exc)
 	}
 	if len(out.Results) != 1 || out.Results[0].URL != "https://pkg.go.dev/net/http" {
-		t.Fatalf("expected deterministic subdomain allow + blocked exclusion, got %+v", out.Results)
-	}
-
-	// 2. Brave query operators + deterministic post-filtering.
-	var braveQuery string
-	braveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		braveQuery = r.URL.Query().Get("q")
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"web": {
-				"results": [
-					{"title":"GitHub Repo","url":"https://github.com/golang/go","description":"go repo"},
-					{"title":"Other Site","url":"https://other.org/go","description":"other"}
-				]
-			}
-		}`))
-	}))
-	defer braveSrv.Close()
-
-	svcBrave := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(braveSrv.Client()))
-	_, err = svcBrave.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-		Enabled:  true,
-		Provider: protocol.WebSearchProviderBrave,
-		BaseURL:  braveSrv.URL,
-		APIKey:   "brave-test",
-	})
-	if err != nil {
-		t.Fatalf("update brave config: %v", err)
-	}
-
-	outBrave, err := svcBrave.SearchWithOptions(ctx, "golang", SearchOptions{
-		Count:          5,
-		AllowedDomains: []string{"github.com"},
-		BlockedDomains: []string{"other.org"},
-	})
-	if err != nil {
-		t.Fatalf("search brave: %v", err)
-	}
-	if !strings.Contains(braveQuery, "site:github.com") || !strings.Contains(braveQuery, "-site:other.org") {
-		t.Fatalf("expected site:/-site: operators in Brave query, got %q", braveQuery)
-	}
-	if len(outBrave.Results) != 1 || outBrave.Results[0].Domain != "github.com" {
-		t.Fatalf("expected only github.com after deterministic filter, got %+v", outBrave.Results)
+		t.Fatalf("expected blocked subdomain & blocked path filtered out, got %+v", out.Results)
 	}
 }
 

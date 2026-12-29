@@ -1271,6 +1271,47 @@ func ghostActionBtn(sh *ShellUI, label string, onClick func()) ui.Element {
 		})
 }
 
+func ghostActionBtnDisabled(sh *ShellUI, label string, labelFn func() string, disabled any, onClick func()) ui.Element {
+	btn := ui.ButtonBase().
+		Label(label).
+		Style(
+			s.Padding(6, 13),
+			s.Radius(sh.PillRadius()),
+			s.Background(elevatedSurfaceColor()),
+			s.BorderWidth(1),
+			s.BorderColor(btnBorderColor()),
+			s.Hover(s.Background(hoverSurfaceColor())),
+			s.Pressed(s.Scale(0.96)),
+			s.Disabled(s.Opacity(0.55)),
+			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+		).
+		OnClick(onClick).
+		Children(func() {
+			if labelFn != nil {
+				ui.Text(labelFn).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+			} else {
+				ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+			}
+		})
+	switch d := disabled.(type) {
+	case *ui.Signal[bool]:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case *ui.Memo[bool]:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case func() bool:
+		if d != nil {
+			btn.Disabled(d)
+		}
+	case bool:
+		btn.Disabled(d)
+	}
+	return btn
+}
+
 func primaryActionBtn(sh *ShellUI, label string, disabled any, onClick func()) ui.Element {
 	btn := ui.ButtonBase().
 		Label(label).

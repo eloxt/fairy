@@ -1584,6 +1584,12 @@ func (c *Client) AdminUpdateEmbeddingConfig(ctx context.Context, req UpdateAdmin
 	return out, err
 }
 
+func (c *Client) AdminTestEmbeddingConfig(ctx context.Context, req protocol.TestEmbeddingConfigRequest) (protocol.TestEmbeddingConfigResponse, error) {
+	var out protocol.TestEmbeddingConfigResponse
+	err := c.doJSON(ctx, http.MethodPost, "/v1/admin/embedding-config/test", req, true, &out)
+	return out, err
+}
+
 func (c *Client) AdminGetSettings(ctx context.Context) (protocol.SystemSettingsDTO, error) {
 	out, _, err := c.AdminGetSettingsV25(ctx)
 	return out, err

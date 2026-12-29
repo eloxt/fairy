@@ -307,7 +307,7 @@ func TestHeadlessV27_AdminModelModalAPIFormatAndSupportsCaching(t *testing.T) {
 					mu.Lock()
 					n := len(createReqs)
 					mu.Unlock()
-					if n >= want && !tt.HasText("添加对话模型") {
+					if n >= want && !sh.HasBlockingModalOpen() {
 						break
 					}
 					time.Sleep(15 * time.Millisecond)
@@ -327,7 +327,7 @@ func TestHeadlessV27_AdminModelModalAPIFormatAndSupportsCaching(t *testing.T) {
 					mu.Lock()
 					n := len(patchReqs[id])
 					mu.Unlock()
-					if n >= want && !tt.HasText("编辑对话模型") {
+					if n >= want && !sh.HasBlockingModalOpen() {
 						break
 					}
 					time.Sleep(15 * time.Millisecond)
@@ -776,7 +776,7 @@ func TestHeadlessV27_R1_P2_9_AutoLookupDoesNotOverwriteManualSupportsCachingTogg
 				mu.Lock()
 				n := len(createReqs)
 				mu.Unlock()
-				if n >= 1 && !tt.HasText("添加对话模型") {
+				if n >= 1 && !sh.HasBlockingModalOpen() {
 					break
 				}
 				time.Sleep(15 * time.Millisecond)

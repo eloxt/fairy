@@ -48,6 +48,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("PATCH /v1/admin/system-settings", adminOnly(h.handleUpdateSettings))
 	mux.Handle("GET /v1/admin/embedding-config", adminOnly(h.handleGetEmbeddingConfig))
 	mux.Handle("PUT /v1/admin/embedding-config", adminOnly(h.handleUpdateEmbeddingConfig))
+	mux.Handle("POST /v1/admin/embedding-config/test", adminOnly(h.handleTestEmbeddingConfig))
 	mux.Handle("GET /v1/admin/decision-config", adminOnly(h.handleGetDecisionConfig))
 	mux.Handle("PUT /v1/admin/decision-config", adminOnly(h.handleUpdateDecisionConfig))
 	mux.Handle("POST /v1/admin/decision-config/test", adminOnly(h.handleTestDecisionConfig))
@@ -279,11 +280,9 @@ func (h *Handler) handleUpdateWebSearchConfig(w http.ResponseWriter, r *http.Req
 
 func (h *Handler) handleTestWebSearch(w http.ResponseWriter, r *http.Request) {
 	var req protocol.TestWebSearchRequest
-	if r.Body != nil && r.ContentLength != 0 {
-		if err := httpx.DecodeJSON(r, &req); err != nil {
-			httpx.WriteError(w, err)
-			return
-		}
+	if err := httpx.DecodeOptionalJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
 	}
 	resp, err := h.svc.TestWebSearch(r.Context(), req)
 	if err != nil {
@@ -413,6 +412,20 @@ func (h *Handler) handleTestDecisionConfig(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	resp, err := h.svc.TestDecisionConfig(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleTestEmbeddingConfig(w http.ResponseWriter, r *http.Request) {
+	var req protocol.TestEmbeddingConfigRequest
+	if err := httpx.DecodeOptionalJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.TestEmbeddingConfig(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

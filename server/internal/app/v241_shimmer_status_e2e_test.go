@@ -60,9 +60,9 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"results": []map[string]any{
 				{
-					"title":   "上海天气预报",
-					"url":     "https://weather.example.test/shanghai",
-					"content": "上海今日晴，气温 18~25°C。",
+					"title":      "上海天气预报",
+					"url":        "https://weather.example.test/shanghai",
+					"highlights": []string{"上海今日晴，气温 18~25°C。"},
 				},
 			},
 		})
@@ -225,16 +225,15 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 		}
 	}
 
-	env, token, bot := newV24ATestEnv(t, fp, up, mockWeb.Client(), mockWeb.Client())
+	env, token, bot := newV24ATestEnv(t, fp, up, newMockExaHTTPClient(mockWeb), mockWeb.Client())
 	oauthApps = connectV24AOAuthApps(t, env, token, up)
 
-	// Configure Tavily web_search pointing to mock server.
+	// Configure Exa web_search pointing to mock server via rewrite client.
 	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/settings/web-search", token, protocol.UpdateWebSearchConfigRequest{
 		Enabled:        true,
-		Provider:       protocol.WebSearchProviderTavily,
-		BaseURL:        mockWeb.URL + "/search",
-		APIKey:         "tvly-test-key-1234",
-		TimeoutSeconds: 10,
+		Provider:       protocol.WebSearchProviderExa,
+		APIKey:         "exa-test-key-1234",
+		TimeoutSeconds: 15,
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT web-search status=%d body=%s", resp.StatusCode, string(raw))

@@ -593,19 +593,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 	var promptEditorEl *ui.TextAreaElement
 
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
-		sectionHeader("系统提示词", func() {
-			ui.Dynamic(func() {
-				var dto *protocol.AdminSystemPromptDTO
-				if sh != nil && sh.App != nil && sh.App.AdminSystemPrompt != nil {
-					dto = sh.App.AdminSystemPrompt.Get()
-				}
-				if dto != nil && !dto.IsDefault {
-					statusPill("已自定义", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
-					return
-				}
-				statusPill("默认模板", mutedBadgeTextColor(), mutedBadgeBgColor())
-			})
-		})
+		sectionHeader("系统提示词", nil)
 
 		insetGroup(func() {
 			// Section A: Meta info + dirty dot + Preview / Reset buttons
@@ -690,7 +678,6 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(10, 16), s.Gap(7)).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 					ui.Text("可用占位符").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-					ui.Text("点击插入到编辑器光标位置").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
 				})
 
 				ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
@@ -734,24 +721,17 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					}
 				})
 
-				ui.Box().Style(s.Width(s.Fill), s.MinHeight(17)).Children(func() {
-					ui.Dynamic(func() {
-						if key := hoveredPlaceholderKey.Get(); key != "" {
-							if sp, ok := specMap[key]; ok {
-								ui.Text(fmt.Sprintf("%s · %s：%s", sp.Token, sp.Label, sp.Description)).Style(
-									s.FontSize(11.5),
-									s.TextColor(s.Palette.TextMuted),
-									s.LineHeight(1.4),
-								)
-								return
-							}
+				ui.Dynamic(func() {
+					if key := hoveredPlaceholderKey.Get(); key != "" {
+						if sp, ok := specMap[key]; ok {
+							ui.Text(fmt.Sprintf("%s · %s：%s", sp.Token, sp.Label, sp.Description)).Style(
+								s.FontSize(11.5),
+								s.TextColor(s.Palette.TextMuted),
+								s.LineHeight(1.4),
+							)
+							return
 						}
-						ui.Text("仅允许以上 6 个低频或 Epoch 锚定占位符，以保护全站 Prompt KV Cache 命中率。").Style(
-							s.FontSize(11.5),
-							s.TextColor(textTertiaryColor()),
-							s.LineHeight(1.4),
-						)
-					})
+					}
 				})
 			})
 
@@ -844,22 +824,13 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 
 			// Section D: Rollout Strategy Switch (strictly fairySwitch, ZERO ui.Switch)
 			insetRow(
-				"保存后立即对所有活跃会话生效",
-				"默认仅对新话题或下一次受控重锚定生效，避免击穿全站活跃会话的 Prompt KV Cache",
+				"立即对活跃会话生效",
+				"",
 				false,
 				func() {
-					fairySwitch(applyNowSig, "").Label("保存后立即对所有活跃会话生效")
+					fairySwitch(applyNowSig, "").Label("立即对活跃会话生效")
 				},
 			)
-			ui.Show(applyNowSig.Get, func() {
-				ui.Box().Style(s.Width(s.Fill), s.Padding(0, 16, 12, 16)).Children(func() {
-					flatInlineNotice(
-						reauthBadgeTextColor(),
-						warnSoftColor(),
-						"开启后，所有活跃会话将在下一轮强制重锚定系统提示词并重建 Prompt Cache，适合实时调试或紧急修复。",
-					)
-				})
-			})
 		})
 
 		// External 409 Conflict Banner

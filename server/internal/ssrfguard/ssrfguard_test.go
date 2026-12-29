@@ -442,7 +442,7 @@ func TestP2_2_AllowPrivateStillBlocksCloudMetadataIMDS(t *testing.T) {
 		opts.Resolver = func(context.Context, string, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr(resolvedIP)}, nil
 		}
-		if _, err := ResolveAndCheckHost(ctx, "searxng.internal", opts); !errors.Is(err, ErrSSRFBlocked) {
+		if _, err := ResolveAndCheckHost(ctx, "internal-svc.local", opts); !errors.Is(err, ErrSSRFBlocked) {
 			t.Fatalf("P2-2: expected ResolveAndCheckHost resolving to %s blocked with ErrSSRFBlocked even with AllowPrivate=true, got %v", resolvedIP, err)
 		}
 	}

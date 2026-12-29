@@ -232,7 +232,7 @@ func TestHeadlessV46_SettingsAndAdminInsetGroupedPureUSDDualMode(t *testing.T) {
 		sh.ActiveRoute.Set(RouteAdmin)
 		sh.AdminTab.Set(AdminTabModels)
 		tt.Frame()
-		for _, want := range []string{"模型", "对话模型", "+ 添加模型", "Claude Sonnet 4", "使用中", "GPT-4o mini", "启用", "辅助模型", "决策模型", "记忆提取模型", "上下文压缩模型", "全局向量检索模型（Embedding）", "OpenAI Embedding 3 Small", "编辑配置…"} {
+		for _, want := range []string{"模型", "对话模型", "+ 添加模型", "Claude Sonnet 4", "使用中", "GPT-4o mini", "启用", "辅助模型", "决策模型", "记忆提取", "上下文压缩", "向量模型", "OpenAI Embedding 3 Small", "编辑"} {
 			if !tt.HasText(want) {
 				t.Fatalf("[%s] Admin Models missing %q, texts=%v", mode, want, tt.Texts())
 			}
@@ -252,7 +252,7 @@ func TestHeadlessV46_SettingsAndAdminInsetGroupedPureUSDDualMode(t *testing.T) {
 		// 6. Admin -> System (pure memory budget, NO bg models, NO exchange rate)
 		sh.AdminTab.Set(AdminTabSystem)
 		tt.Frame()
-		for _, want := range []string{"系统", "热记忆预算与容量", "热记忆 Token 上限", "热记忆条数上限", "软缓冲比例", "保存系统设置"} {
+		for _, want := range []string{"系统", "记忆容量", "Token 上限", "条数上限", "弹性缓冲比例", "保存系统设置"} {
 			if !tt.HasText(want) {
 				t.Fatalf("[%s] Admin System missing %q, texts=%v", mode, want, tt.Texts())
 			}
@@ -595,9 +595,9 @@ func TestHeadlessV46_AdminUnifiedModelCenterDiscoverLookupActivateAnd409(t *test
 		t.Fatalf("expected 409 Chinese conflict banner, texts=%v", tt.Texts())
 	}
 
-	// 3. Background Task Models: pick inactive saved model (Claude Sonnet 4) for 记忆提取模型
-	if err := tt.Click("记忆提取模型"); err != nil {
-		t.Fatalf("open 记忆提取模型 select: %v", err)
+	// 3. Background Task Models: pick inactive saved model (Claude Sonnet 4) for 记忆提取
+	if err := tt.Click("记忆提取"); err != nil {
+		t.Fatalf("open 记忆提取 select: %v", err)
 	}
 	if err := tt.Click("Claude Sonnet 4 · Anthropic"); err != nil {
 		t.Fatalf("select inactive backup model for memory extract: %v", err)
@@ -706,7 +706,7 @@ func TestHeadlessV46_AdminUnifiedModelCenterDiscoverLookupActivateAnd409(t *test
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if createCalled.Load() && !tt.HasText("添加对话模型") {
+		if createCalled.Load() && !sh.HasBlockingModalOpen() {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -723,8 +723,8 @@ func TestHeadlessV46_AdminUnifiedModelCenterDiscoverLookupActivateAnd409(t *test
 		t.Fatalf("click 编辑 Claude Sonnet 4: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("编辑对话模型") || !tt.HasText("sk-ant-****1234") {
-		t.Fatalf("expected edit modal with masked API key hint, texts=%v", tt.Texts())
+	if !tt.HasText("编辑模型") {
+		t.Fatalf("expected edit modal title 编辑模型, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("拉取模型"); err != nil {
 		t.Fatalf("click 拉取模型 in edit modal: %v", err)
@@ -891,6 +891,8 @@ func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
 		Provider:        string(protocol.ProviderOpenAICompat),
 		ProviderModelID: "text-embedding-3-small",
 		DisplayName:     "OpenAI Embedding 3 Small",
+		HasAPIKey:       true,
+		APIKeyMasked:    "sk-****9999",
 		Dimensions:      1536,
 		Enabled:         true,
 	})
@@ -962,7 +964,7 @@ func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
 		tt.Frame()
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("添加对话模型") {
+	if !sh.HasBlockingModalOpen() || !tt.HasText("添加模型") {
 		t.Fatalf("stale model save callback unexpectedly closed reopened modal")
 	}
 	if tt.HasText("STALE-MODEL-SAVE-ERROR") {
@@ -974,12 +976,12 @@ func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
 	tt.Frame()
 
 	// 3. Embedding modal commitEmbeddingSave generation guard: closing & reopening while save is in flight must discard stale error
-	if err := tt.Click("编辑配置…"); err != nil {
-		t.Fatalf("click 编辑配置…: %v", err)
+	if err := tt.Click("编辑向量模型"); err != nil {
+		t.Fatalf("click 编辑向量模型: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("保存向量模型配置"); err != nil {
-		t.Fatalf("click 保存向量模型配置: %v", err)
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存: %v", err)
 	}
 	select {
 	case <-slowEmbHit:
@@ -990,8 +992,8 @@ func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
 		t.Fatalf("click 取消 during in-flight embedding save: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("编辑配置…"); err != nil {
-		t.Fatalf("reopen 编辑配置…: %v", err)
+	if err := tt.Click("编辑向量模型"); err != nil {
+		t.Fatalf("reopen 编辑向量模型: %v", err)
 	}
 	tt.Frame()
 	close(releaseEmbGate)
@@ -999,7 +1001,7 @@ func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
 		tt.Frame()
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("配置全局向量检索模型（Embedding）") {
+	if !sh.HasBlockingModalOpen() || !tt.HasText("编辑向量模型") {
 		t.Fatalf("stale embedding save callback unexpectedly closed reopened modal")
 	}
 	if tt.HasText("STALE-EMB-SAVE-ERROR") {

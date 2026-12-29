@@ -510,11 +510,14 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 			tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 			tt.Frame()
 
-			// 1. Default badge + meta summary + 6 placeholder chips + disabled Save/Reset when untouched default.
-			for _, want := range []string{"系统提示词", "默认模板", "v1（已恢复默认）", "{{bot_name}}", "{{local_date}}", "{{date}}", "{{weekday}}", "{{timezone}}", "{{procedural_preferences}}"} {
+			// 1. Decluttered header (no status pill) + meta summary + 6 placeholder chips + disabled Save/Reset when untouched default.
+			for _, want := range []string{"系统提示词", "v1（已恢复默认）", "{{bot_name}}", "{{local_date}}", "{{date}}", "{{weekday}}", "{{timezone}}", "{{procedural_preferences}}"} {
 				if !tt.HasText(want) {
 					t.Fatalf("theme=%s missing %q, texts=%v", themeMode, want, tt.Texts())
 				}
+			}
+			if tt.HasText("默认模板") || tt.HasText("已自定义") {
+				t.Fatalf("theme=%s V2.18 must NOT render removed prompt status pill, texts=%v", themeMode, tt.Texts())
 			}
 			// P2-11: Save and Reset buttons MUST be disabled when default & clean & applyNow=false.
 			_ = tt.Click("保存系统提示词")
@@ -573,13 +576,13 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 				t.Fatalf("theme=%s expected dirty indicator after chip insert", themeMode)
 			}
 
-			// 4. Rollout switch (fairySwitch) -> toggles amber Prompt Cache rebuild notice.
-			if err := tt.Click("保存后立即对所有活跃会话生效"); err != nil {
+			// 4. Rollout switch (fairySwitch) toggles applyNow without inline amber banner (V2.18 declutter).
+			if err := tt.Click("立即对活跃会话生效"); err != nil {
 				t.Fatalf("click applyNow fairySwitch: %v", err)
 			}
 			tt.Frame()
-			if !tt.HasText("重建 Prompt Cache") {
-				t.Fatalf("theme=%s expected amber Prompt Cache notice when switch is ON", themeMode)
+			if tt.HasText("重建 Prompt Cache") {
+				t.Fatalf("theme=%s V2.18 must NOT render inline amber Prompt Cache notice when switch is ON", themeMode)
 			}
 
 			// 5. Save triggers 409 conflict banner while preserving draft; "加载最新版本" refreshes version & preserves draft.
@@ -631,8 +634,8 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 			if !tt.HasText("已保存（v3），所有活跃会话将在下一轮生效") {
 				t.Fatalf("theme=%s expected immediate-rollout saved note to persist after flush, texts=%v", themeMode, tt.Texts())
 			}
-			if !tt.HasText("已自定义") {
-				t.Fatalf("theme=%s expected 已自定义 status pill after save", themeMode)
+			if tt.HasText("已自定义") {
+				t.Fatalf("theme=%s V2.18 must NOT render removed 已自定义 status pill after save", themeMode)
 			}
 			mu.Lock()
 			gotApplyNow := lastSaveReq.ApplyImmediately
@@ -643,7 +646,7 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 
 			// 7. Reset modal: when applyNow is ON, shows amber Prompt Cache notice; "填入编辑区预览" performs 0 API calls;
 			// "恢复并立即保存" calls reset endpoint and keeps success note + （已恢复默认） meta.
-			if err := tt.Click("保存后立即对所有活跃会话生效"); err != nil {
+			if err := tt.Click("立即对活跃会话生效"); err != nil {
 				t.Fatalf("re-enable applyNow before reset modal: %v", err)
 			}
 			tt.Frame()
@@ -687,8 +690,8 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 			if !tt.HasText("已恢复默认（v4）") || !tt.HasText("v4（已恢复默认）") {
 				t.Fatalf("theme=%s expected reset saved note and （已恢复默认） meta to persist, texts=%v", themeMode, tt.Texts())
 			}
-			if !tt.HasText("默认模板") {
-				t.Fatalf("theme=%s expected 默认模板 pill after reset", themeMode)
+			if tt.HasText("默认模板") {
+				t.Fatalf("theme=%s V2.18 must NOT render removed 默认模板 pill after reset", themeMode)
 			}
 
 			// 8. Pure highlight mapping check (valid placeholder + syntax error + CRLF offset mapping).
@@ -935,7 +938,7 @@ func TestHeadlessV211_ZeroClickAsyncHydrationWatchFlushGuards(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("v2 ·") && tt.HasText("已自定义") {
+		if tt.HasText("v2 ·") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -1167,7 +1170,7 @@ func TestHeadlessV211_ExportVisualScreenshots(t *testing.T) {
 		tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 		tt.Frame()
 		if tc.toggleOn {
-			_ = tt.Click("保存后立即对所有活跃会话生效")
+			_ = tt.Click("立即对活跃会话生效")
 			tt.Frame()
 		}
 		tt.Advance(250 * time.Millisecond)

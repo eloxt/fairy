@@ -519,12 +519,12 @@ func TestHeadlessV23AdminSchedulePolicyAndScheduledRunUsage(t *testing.T) {
 		renderRootView(sh)
 	}, 1360, 860)
 
-	// 1. Admin System tab: verify "每人最多活跃定时提醒数" default 20 & save
+	// 1. Admin System tab: verify "定时提醒" / "单用户活跃上限" default 20 & save
 	tt.Resize(1360, 3200)
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()
-	if !tt.HasText("每人最多活跃定时提醒数") {
+	if !tt.HasText("定时提醒") || !tt.HasText("单用户活跃上限") {
 		t.Fatalf("expected schedule limit setting in Admin System tab, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("保存系统设置"); err != nil {

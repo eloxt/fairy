@@ -442,6 +442,67 @@ func TestRouterEmbedAndBill_UnconfiguredShortCircuitsZeroOutboundHTTP(t *testing
 			t.Fatalf("expected nil,nil and 0 HTTP calls when provider_model_id empty; got vecs=%v err=%v calls=%d", vecs, err, rt.calls.Load())
 		}
 	})
+
+	t.Run("embedding_config_db_key_literal_never_resolves_host_env", func(t *testing.T) {
+		const (
+			envName    = "FAIRY_TEST_HOST_SECRET"
+			hostSecret = "top-secret-host-token-999"
+			literalRef = "ENV:FAIRY_TEST_HOST_SECRET"
+		)
+		t.Setenv(envName, hostSecret)
+		secretKey := "test-router-secret-32-bytes-min!"
+		enc, err := config.EncryptSecret(secretKey, literalRef)
+		if err != nil {
+			t.Fatalf("encrypt secret: %v", err)
+		}
+
+		for _, prov := range []protocol.ModelProvider{protocol.ProviderOpenAICompat, protocol.ProviderGemini} {
+			var gotAuth, gotQueryKey string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAuth = r.Header.Get("Authorization")
+				gotQueryKey = r.URL.Query().Get("key")
+				w.Header().Set("Content-Type", "application/json")
+				if prov == protocol.ProviderGemini {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"embeddings": []map[string]any{{"values": []float32{0.5, 0.5}}},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data":  []map[string]any{{"index": 0, "embedding": []float32{0.5, 0.5}}},
+					"usage": map[string]any{"prompt_tokens": 1},
+				})
+			}))
+			st := store.NewMemoryStore()
+			raw, _ := json.Marshal(config.StoredEmbeddingConfig{
+				Provider:         string(prov),
+				BaseURL:          srv.URL,
+				ProviderModelID:  "embed-model",
+				APIKeyCiphertext: enc,
+				Dimensions:       2,
+				Enabled:          true,
+			})
+			_, _ = st.SetSetting(ctx, "embedding_config", raw)
+			router := NewRouter(st, nil, srv.Client())
+			router.SetSecretKey(secretKey)
+
+			vecs, err := router.EmbedAndBill(ctx, "u1", nil, nil, []string{"hello"})
+			srv.Close()
+			if err != nil || len(vecs) != 1 {
+				t.Fatalf("provider=%s EmbedAndBill failed: vecs=%v err=%v", prov, vecs, err)
+			}
+			if strings.Contains(gotAuth, hostSecret) || strings.Contains(gotQueryKey, hostSecret) {
+				t.Fatalf("provider=%s leaked host env secret! auth=%q key=%q", prov, gotAuth, gotQueryKey)
+			}
+			if prov == protocol.ProviderGemini {
+				if gotQueryKey != literalRef {
+					t.Fatalf("gemini expected literal query key %q, got %q", literalRef, gotQueryKey)
+				}
+			} else if gotAuth != "Bearer "+literalRef {
+				t.Fatalf("openai expected literal auth %q, got %q", "Bearer "+literalRef, gotAuth)
+			}
+		}
+	})
 }
 
 func TestAnthropicProvider_ConsecutiveEmptyUserSkipped(t *testing.T) {

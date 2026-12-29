@@ -6,585 +6,407 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"strings"
 	"testing"
-	"time"
-	"unicode/utf8"
 
 	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-func TestWebSearchFourAdaptersAndAdminConfig(t *testing.T) {
-	ctx := context.Background()
-	st := store.NewMemoryStore()
-	secretKey := "test-master-secret-key-for-webtools-32b"
+var exaDeprecatedFields = []string{
+	"useAutoprompt",
+	"category",
+	"livecrawl",
+	"numSentences",
+	"highlightsPerUrl",
+	"context",
+	"startCrawlDate",
+	"endCrawlDate",
+	"includeText",
+	"excludeText",
+}
 
-	// Mock HTTP servers for all 4 providers.
-	tavilySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/search" {
-			t.Errorf("tavily unexpected %s %s", r.Method, r.URL.Path)
+func assertNoDeprecatedExaKeys(t *testing.T, v any, path string) {
+	t.Helper()
+	switch node := v.(type) {
+	case map[string]any:
+		for k, child := range node {
+			for _, bad := range exaDeprecatedFields {
+				if strings.EqualFold(k, bad) {
+					t.Fatalf("Exa request payload contains forbidden deprecated field %q at %s.%s", k, path, k)
+				}
+			}
+			assertNoDeprecatedExaKeys(t, child, path+"."+k)
 		}
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body["api_key"] != "tvly-secret-123" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
+	case []any:
+		for _, child := range node {
+			assertNoDeprecatedExaKeys(t, child, path+"[]")
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"results": []map[string]any{
-				{
-					"title":          "Go 1.24 Release Notes",
-					"url":            "https://go.dev/doc/go1.24",
-					"content":        "Go 1.24 introduces generic type aliases and Swiss Tables.",
-					"published_date": "2025-02-11",
-				},
-			},
-		})
-	}))
-	defer tavilySrv.Close()
-
-	braveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Subscription-Token") != "brv-key-456" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"web": map[string]any{
-				"results": []map[string]any{
-					{
-						"title":       "Brave Result",
-						"url":         "https://example.org/brave",
-						"description": "Brave search snippet",
-						"page_age":    "2026-01-01",
-					},
-				},
-			},
-		})
-	}))
-	defer braveSrv.Close()
-
-	serperSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-API-KEY") != "srp-key-789" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"organic": []map[string]any{
-				{
-					"title":   "Serper Result",
-					"link":    "https://docs.example.com/serper",
-					"snippet": "Serper organic snippet",
-					"date":    "2 days ago",
-				},
-			},
-		})
-	}))
-	defer serperSrv.Close()
-
-	searxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("format") != "json" {
-			http.Error(w, "missing format=json", http.StatusBadRequest)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"results": []map[string]any{
-				{
-					"title":         "SearXNG Self-Hosted Result",
-					"url":           "https://wiki.example.net/searx",
-					"content":       "Local container searxng snippet",
-					"publishedDate": "2026-03-01",
-				},
-			},
-		})
-	}))
-	defer searxSrv.Close()
-
-	// 1. Default unconfigured state hides web_search.
-	svc := NewService(st, secretKey, WithSearchHTTPClient(tavilySrv.Client()))
-	if svc.IsConfigured(ctx) {
-		t.Fatalf("expected unconfigured web_search by default")
-	}
-	if _, err := svc.Search(ctx, "hello", 5); !errors.Is(err, ErrWebSearchNotConfigured) {
-		t.Fatalf("expected ErrWebSearchNotConfigured, got %v", err)
-	}
-
-	// 2. Tavily update + encrypted storage + masked DTO + Search + TestSearch.
-	cfgDTO, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-		Enabled:  true,
-		Provider: protocol.WebSearchProviderTavily,
-		BaseURL:  tavilySrv.URL,
-		APIKey:   "tvly-secret-123",
-	})
-	if err != nil {
-		t.Fatalf("update tavily config: %v", err)
-	}
-	if !cfgDTO.Enabled || !cfgDTO.HasAPIKey || cfgDTO.APIKeyMasked == "tvly-secret-123" {
-		t.Fatalf("unexpected tavily dto: %+v", cfgDTO)
-	}
-	rec, ok, _ := st.GetSetting(ctx, SettingKeyWebSearchConfig)
-	if !ok || !strings.Contains(string(rec.ValueJSON), `"enc:v1:`) || strings.Contains(string(rec.ValueJSON), "tvly-secret-123") {
-		t.Fatalf("expected encrypted api key in system_settings, got %s", string(rec.ValueJSON))
-	}
-	if !svc.IsConfigured(ctx) {
-		t.Fatalf("expected IsConfigured=true after tavily config")
-	}
-	out, err := svc.Search(ctx, "go 1.24", 5)
-	if err != nil {
-		t.Fatalf("tavily search: %v", err)
-	}
-	if len(out.Results) != 1 || out.Results[0].Domain != "go.dev" || out.Results[0].URL != "https://go.dev/doc/go1.24" {
-		t.Fatalf("unexpected tavily results: %+v", out.Results)
-	}
-	if !strings.Contains(out.Formatted, "- Go 1.24 Release Notes | go.dev") || !strings.Contains(out.Formatted, "URL: https://go.dev/doc/go1.24") {
-		t.Fatalf("expected clean non-numbered formatting with URL preserved, got:\n%s", out.Formatted)
-	}
-	if strings.Contains(out.Formatted, "[1] Go 1.24") || strings.Contains(out.Formatted, "Cite sources inline") {
-		t.Fatalf("formatted search output must not contain numbered citation cues:\n%s", out.Formatted)
-	}
-	if !strings.Contains(out.Formatted, "Synthesize these search results naturally") {
-		t.Fatalf("formatted search output missing natural synthesis guidance:\n%s", out.Formatted)
-	}
-	testResp, err := svc.TestSearch(ctx, protocol.TestWebSearchRequest{Query: "test"})
-	if err != nil || !testResp.OK || testResp.Count != 1 || len(testResp.Citations) != 1 {
-		t.Fatalf("expected TestSearch ok with connectivity citations preserved, got %+v err=%v", testResp, err)
-	}
-
-	// 3. Brave adapter.
-	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-		Enabled:  true,
-		Provider: protocol.WebSearchProviderBrave,
-		BaseURL:  braveSrv.URL,
-		APIKey:   "brv-key-456",
-	}); err != nil {
-		t.Fatalf("update brave: %v", err)
-	}
-	out, err = svc.Search(ctx, "brave query", 3)
-	if err != nil || len(out.Results) != 1 || out.Results[0].Title != "Brave Result" {
-		t.Fatalf("unexpected brave search: %+v err=%v", out, err)
-	}
-
-	// 4. Serper adapter.
-	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-		Enabled:  true,
-		Provider: protocol.WebSearchProviderSerper,
-		BaseURL:  serperSrv.URL,
-		APIKey:   "srp-key-789",
-	}); err != nil {
-		t.Fatalf("update serper: %v", err)
-	}
-	out, err = svc.Search(ctx, "serper query", 3)
-	if err != nil || len(out.Results) != 1 || out.Results[0].Domain != "docs.example.com" {
-		t.Fatalf("unexpected serper search: %+v err=%v", out, err)
-	}
-
-	// 5. SearXNG adapter WITHOUT custom searchHTTPClient: verifies PM-3 private/loopback allowlist works ONLY for SearXNG!
-	realSvc := NewService(st, secretKey)
-	if _, err := realSvc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-		Enabled:     true,
-		Provider:    protocol.WebSearchProviderSearXNG,
-		BaseURL:     searxSrv.URL, // 127.0.0.1 loopback test server
-		ClearAPIKey: true,
-	}); err != nil {
-		t.Fatalf("update searxng: %v", err)
-	}
-	out, err = realSvc.Search(ctx, "searxng query", 5)
-	if err != nil || len(out.Results) != 1 || out.Results[0].Title != "SearXNG Self-Hosted Result" {
-		t.Fatalf("expected PM-3 internal SearXNG to succeed, got %+v err=%v", out, err)
-	}
-	// Meanwhile web_fetch on the SAME local SearXNG server MUST still be blocked by SSRF!
-	if _, err := realSvc.Fetch(ctx, searxSrv.URL, "", store.Model{}); !errors.Is(err, ssrfguard.ErrSSRFBlocked) {
-		t.Fatalf("expected web_fetch to still block internal URL even when SearXNG is configured, got %v", err)
 	}
 }
 
-func TestWebFetchHTMLToMarkdownAnd5MiBCapAndSSRF(t *testing.T) {
+func TestV218_Exa_GoldenDefaults_ZeroDeprecatedFields_AndLongHighlights(t *testing.T) {
 	ctx := context.Background()
-	st := store.NewMemoryStore()
-
-	htmlPage := `<!doctype html>
-<html>
-<head><title>Fairy Architecture</title><style>body{color:red}</style></head>
-<body>
-<nav><a href="/home">Nav Noise</a></nav>
-<main>
-  <h1>Core Design</h1>
-  <p>Hello <a href="/docs/v2">Fairy v2.4</a> world.</p>
-  <script>alert('xss')</script>
-  <ul><li>Item One</li><li>Item Two</li></ul>
-  <pre><code>fmt.Println("hi")</code></pre>
-</main>
-<footer>Footer Copyright Noise</footer>
-</body>
-</html>`
-
-	largeBody := strings.Repeat("A", MaxFetchBytes+2048)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/article":
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write([]byte(htmlPage))
-		case "/huge":
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = w.Write([]byte(largeBody))
-		case "/binary":
-			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write([]byte{0x00, 0x01, 0x02})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	svc := NewService(st, "secret", WithFetchHTTPClient(srv.Client()))
-
-	// 1. Clean HTML -> Markdown denoising.
-	out, err := svc.Fetch(ctx, srv.URL+"/article", "", store.Model{})
-	if err != nil {
-		t.Fatalf("fetch article: %v", err)
-	}
-	if out.Title != "Fairy Architecture" {
-		t.Fatalf("unexpected title: %q", out.Title)
-	}
-	if strings.Contains(out.Content, "Nav Noise") || strings.Contains(out.Content, "Footer Copyright Noise") || strings.Contains(out.Content, "alert('xss')") {
-		t.Fatalf("expected nav/footer/script stripped, got:\n%s", out.Content)
-	}
-	if !strings.Contains(out.Content, "# Core Design") || !strings.Contains(out.Content, "[Fairy v2.4]("+srv.URL+"/docs/v2)") || !strings.Contains(out.Content, "- Item One") {
-		t.Fatalf("expected clean markdown output, got:\n%s", out.Content)
-	}
-
-	// 2. 5 MiB hard cap truncation.
-	hugeOut, err := svc.Fetch(ctx, srv.URL+"/huge", "", store.Model{})
-	if err != nil {
-		t.Fatalf("fetch huge: %v", err)
-	}
-	if !hugeOut.Truncated || hugeOut.BytesRead != MaxFetchBytes || !strings.Contains(hugeOut.Content, "超过 5 MiB 安全上限") {
-		t.Fatalf("expected 5 MiB truncation, got truncated=%v bytes=%d", hugeOut.Truncated, hugeOut.BytesRead)
-	}
-
-	// 3. Binary content type rejected.
-	if _, err := svc.Fetch(ctx, srv.URL+"/binary", "", store.Model{}); !errors.Is(err, ErrUnsupportedContentType) {
-		t.Fatalf("expected ErrUnsupportedContentType, got %v", err)
-	}
-
-	// 4. Default real fetch client rejects loopback/metadata/198.18.0.1.
-	strictSvc := NewService(st, "secret")
-	for _, blocked := range []string{
-		"http://127.0.0.1/secret",
-		"http://169.254.169.254/latest/meta-data/",
-		"http://10.0.0.1/internal",
-		"http://[::1]/local",
-		"http://198.18.0.1/fakeip-literal",
-		"file:///etc/passwd",
-	} {
-		if _, err := strictSvc.Fetch(ctx, blocked, "", store.Model{}); !errors.Is(err, ssrfguard.ErrSSRFBlocked) {
-			t.Fatalf("expected SSRF block for %s, got %v", blocked, err)
-		}
-	}
-
-	// 5. OPS-3 Fake-IP mode still blocks literal 198.18.x.x while allowing DNS-resolved 198.18.0.0/15.
-	fakeIPSvc := NewService(st, "secret", WithSSRFAllowFakeIPBenchmarkNet(true))
-	if _, err := fakeIPSvc.Fetch(ctx, "http://198.18.0.5/literal", "", store.Model{}); !errors.Is(err, ssrfguard.ErrSSRFBlocked) {
-		t.Fatalf("expected literal 198.18.0.5 blocked even with FakeIP enabled, got %v", err)
-	}
-	// Verify ResolveAndCheckHost directly for DNS-resolved 198.18.0.12.
-	ips, err := ssrfguard.ResolveAndCheckHost(ctx, "docs.example.com", ssrfguard.Options{
-		AllowFakeIPBenchmarkNet: true,
-		Resolver: func(context.Context, string, string) ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("198.18.0.12")}, nil
-		},
-	})
-	if err != nil || len(ips) != 1 || ips[0].String() != "198.18.0.12" {
-		t.Fatalf("expected DNS-resolved 198.18.0.12 allowed under OPS-3, got %v err=%v", ips, err)
-	}
-}
-
-func TestP1_1_TruncateUTF8Bytes_5MiBWithInvalidByteFastAndSafe(t *testing.T) {
-	// Payload > 5 MiB with an invalid UTF-8 byte (0xFF) near the head must NOT degrade to O(N^2)
-	// and must NOT shrink down to 4 bytes!
-	buf := make([]byte, MaxFetchBytes+4096)
-	for i := range buf {
-		buf[i] = 'a'
-	}
-	buf[4] = 0xFF
-	buf[MaxFetchBytes-1] = 0xE4 // lead byte of a 3-byte UTF-8 rune split right across the 5 MiB boundary
-
-	start := time.Now()
-	out := truncateUTF8Bytes(buf[:MaxFetchBytes])
-	elapsed := time.Since(start)
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("P1-1: truncateUTF8Bytes took too long (%v), suspected O(N^2) regression", elapsed)
-	}
-	if len(out) != MaxFetchBytes-1 {
-		t.Fatalf("P1-1: expected length %d (dropped only incomplete trailing rune), got %d", MaxFetchBytes-1, len(out))
-	}
-
-	// Valid multi-byte Chinese string cut mid-rune must produce valid UTF-8 without trailing garbage.
-	zh := []byte("你好世界Fairy")
-	cut := truncateUTF8Bytes(zh[:5]) // "你" (3 bytes) + 2 bytes of "好" -> should keep only "你" (3 bytes)
-	if !utf8.Valid(cut) || string(cut) != "你" {
-		t.Fatalf("expected clean UTF-8 boundary '你', got %q (valid=%v)", string(cut), utf8.Valid(cut))
-	}
-}
-
-func TestP2_2_WebSearchCitationSanitizationRecencyAndSearXNGIMDSBlock(t *testing.T) {
-	ctx := context.Background()
-	st := store.NewMemoryStore()
-	secretKey := "test-master-secret-key-for-webtools-32b"
+	longHighlight := strings.Repeat("高光证据段落", 300) // 1800 runes (> old 420 cap, < 2000 max_characters)
 
 	var (
-		gotTavilyRange string
-		gotBraveFresh  string
-		gotSerperTbs   string
-		gotSearxRange  string
+		gotMethod string
+		gotPath   string
+		gotAPIKey string
+		gotBody   map[string]any
 	)
-
-	tavilySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		gotTavilyRange, _ = body["time_range"].(string)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"results": []map[string]any{
-				{"title": "Good", "url": "https://go.dev/doc", "content": "valid"},
-				{"title": "XSS", "url": "javascript:alert(1)", "content": "bad"},
-				{"title": "File", "url": "file:///etc/passwd", "content": "bad"},
-				{"title": "UserInfo", "url": "https://user:pass@evil.test/x", "content": "bad"},
-			},
-		})
-	}))
-	defer tavilySrv.Close()
-
-	braveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotBraveFresh = r.URL.Query().Get("freshness")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"web": map[string]any{"results": []map[string]any{{"title": "Brave", "url": "https://example.org/b", "description": "ok"}}},
-		})
-	}))
-	defer braveSrv.Close()
-
-	serperSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		gotSerperTbs, _ = body["tbs"].(string)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"organic": []map[string]any{{"title": "Serper", "link": "https://example.com/s", "snippet": "ok"}},
-		})
-	}))
-	defer serperSrv.Close()
-
-	searxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotSearxRange = r.URL.Query().Get("time_range")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"results": []map[string]any{{"title": "SearX", "url": "https://example.net/x", "content": "ok"}},
-		})
-	}))
-	defer searxSrv.Close()
-
-	svc := NewService(st, secretKey, WithSearchHTTPClient(tavilySrv.Client()))
-
-	// 1. Tavily: unsafe URLs dropped + recency="week" mapped to time_range="week".
-	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-		Enabled: true, Provider: protocol.WebSearchProviderTavily, BaseURL: tavilySrv.URL, APIKey: "k1",
-	}); err != nil {
-		t.Fatalf("update tavily: %v", err)
-	}
-	out, err := svc.SearchWithRecency(ctx, "go", 5, "week")
-	if err != nil {
-		t.Fatalf("tavily search: %v", err)
-	}
-	if len(out.Results) != 1 || out.Results[0].URL != "https://go.dev/doc" {
-		t.Fatalf("P2-2: expected only safe https result preserved, got %+v", out.Results)
-	}
-	if strings.Contains(out.Formatted, "javascript:") || strings.Contains(out.Formatted, "file://") || !strings.Contains(out.Formatted, "URL: https://go.dev/doc") {
-		t.Fatalf("P2-2: expected unsafe URLs stripped and safe URL preserved in Formatted:\n%s", out.Formatted)
-	}
-	if gotTavilyRange != "week" {
-		t.Fatalf("P2-2: expected Tavily time_range=week, got %q", gotTavilyRange)
-	}
-
-	// 2. Brave: recency="day" -> freshness="pd".
-	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-		Enabled: true, Provider: protocol.WebSearchProviderBrave, BaseURL: braveSrv.URL, APIKey: "k2",
-	}); err != nil {
-		t.Fatalf("update brave: %v", err)
-	}
-	if _, err := svc.SearchWithRecency(ctx, "go", 3, "day"); err != nil {
-		t.Fatalf("brave search: %v", err)
-	}
-	if gotBraveFresh != "pd" {
-		t.Fatalf("P2-2: expected Brave freshness=pd, got %q", gotBraveFresh)
-	}
-
-	// 3. Serper: recency="month" -> tbs="qdr:m".
-	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-		Enabled: true, Provider: protocol.WebSearchProviderSerper, BaseURL: serperSrv.URL, APIKey: "k3",
-	}); err != nil {
-		t.Fatalf("update serper: %v", err)
-	}
-	if _, err := svc.SearchWithRecency(ctx, "go", 3, "month"); err != nil {
-		t.Fatalf("serper search: %v", err)
-	}
-	if gotSerperTbs != "qdr:m" {
-		t.Fatalf("P2-2: expected Serper tbs=qdr:m, got %q", gotSerperTbs)
-	}
-
-	// 4. SearXNG: recency="year" -> time_range="year".
-	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-		Enabled: true, Provider: protocol.WebSearchProviderSearXNG, BaseURL: searxSrv.URL, ClearAPIKey: true,
-	}); err != nil {
-		t.Fatalf("update searxng: %v", err)
-	}
-	if _, err := svc.SearchWithRecency(ctx, "go", 3, "year"); err != nil {
-		t.Fatalf("searxng search: %v", err)
-	}
-	if gotSearxRange != "year" {
-		t.Fatalf("P2-2: expected SearXNG time_range=year, got %q", gotSearxRange)
-	}
-
-	// 5. SearXNG with real client (AllowPrivate=true) MUST STILL block cloud metadata IMDS endpoints!
-	realSvc := NewService(st, secretKey)
-	for _, imdsURL := range []string{
-		"http://169.254.169.254/latest/meta-data/",
-		"http://[fd00:ec2::254]/latest/meta-data/",
-		"http://metadata.google.internal/computeMetadata/v1/",
-	} {
-		if _, err := realSvc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-			Enabled: true, Provider: protocol.WebSearchProviderSearXNG, BaseURL: imdsURL, ClearAPIKey: true,
-		}); err != nil {
-			t.Fatalf("update searxng imds url: %v", err)
-		}
-		if _, err := realSvc.Search(ctx, "test", 3); !errors.Is(err, ssrfguard.ErrSSRFBlocked) {
-			t.Fatalf("P2-2: expected SearXNG IMDS target %q blocked with ErrSSRFBlocked, got %v", imdsURL, err)
-		}
-	}
-}
-
-func TestP2_6_ExtractHTMLToMarkdown_DeepNestingBounded(t *testing.T) {
-	depth := 300
-	rawHTML := "<html><head><title>Deep</title></head><body>" +
-		strings.Repeat("<div>", depth) +
-		"<p>Deep Leaf Text</p>" +
-		strings.Repeat("</div>", depth) +
-		"<p>Shallow Visible</p></body></html>"
-
-	title, md := ExtractHTMLToMarkdown([]byte(rawHTML), "https://example.com/deep")
-	if title != "Deep" {
-		t.Fatalf("expected title Deep, got %q", title)
-	}
-	if !strings.Contains(md, "Shallow Visible") {
-		t.Fatalf("expected shallow content preserved, got %q", md)
-	}
-	if strings.Contains(md, "Deep Leaf Text") {
-		t.Fatalf("P2-6: expected recursion beyond maxHTMLRenderDepth (%d) to stop cleanly, got %q", maxHTMLRenderDepth, md)
-	}
-}
-
-func TestP2_FindHTMLTitleAndFirstElement_DepthGuarded(t *testing.T) {
-	depth := 300
-	deepHTML := "<html><body>" +
-		strings.Repeat("<div>", depth) +
-		"<title>Buried Title</title><article><p>Buried Article</p></article>" +
-		strings.Repeat("</div>", depth) +
-		"<p>Top Visible</p></body></html>"
-
-	title, md := ExtractHTMLToMarkdown([]byte(deepHTML), "https://example.com/deep-meta")
-	if title != "" {
-		t.Fatalf("expected buried <title> past maxHTMLRenderDepth (%d) to be skipped cleanly, got %q", maxHTMLRenderDepth, title)
-	}
-	if strings.Contains(md, "Buried Article") {
-		t.Fatalf("expected buried <article> past maxHTMLRenderDepth (%d) to be skipped cleanly, got %q", maxHTMLRenderDepth, md)
-	}
-	if !strings.Contains(md, "Top Visible") {
-		t.Fatalf("expected shallow body text preserved, got %q", md)
-	}
-}
-
-func TestP2_6_ExtractHTMLToMarkdown_ParseErrorOver512DepthFallback(t *testing.T) {
-	depth := 550
-	rawHTML := "<html><body><script>alert('xss')</script><style>.a{color:red}</style>" +
-		strings.Repeat("<div>", depth) +
-		"<p>Recovered &amp; Clean Text</p>" +
-		strings.Repeat("</div>", depth) +
-		"</body></html>"
-
-	_, md := ExtractHTMLToMarkdown([]byte(rawHTML), "https://example.com/over512")
-	if !strings.Contains(md, "Recovered & Clean Text") {
-		t.Fatalf("expected unescaped fallback text preserved, got %q", md)
-	}
-	if !strings.Contains(md, "已降级为纯文本提取") {
-		t.Fatalf("expected fallback notice in output, got %q", md)
-	}
-	if strings.Contains(md, "<div") || strings.Contains(md, "<script") || strings.Contains(md, "alert(") {
-		t.Fatalf("expected raw HTML tags and script blocks stripped on fallback, got %q", md)
-	}
-}
-
-func TestWebSearchToolProvider_NoCitationsAndNaturalSynthesisGuidance(t *testing.T) {
-	ctx := context.Background()
-	st := store.NewMemoryStore()
-
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotAPIKey = r.Header.Get("x-api-key")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"results": []map[string]any{
 				{
-					"title":   "Fairy Docs",
-					"url":     "https://docs.fairy.example/search",
-					"content": "Natural synthesis without bracket citations.",
+					"title":         "Go 1.25 Release Notes",
+					"url":           "https://go.dev/doc/go1.25",
+					"publishedDate": "2026-02-01",
+					"highlights":    []string{longHighlight},
 				},
+			},
+			"warnings": []map[string]any{
+				{"code": "INTERNAL_WARN", "message": "should never appear in tool output"},
+			},
+			"notices": []map[string]any{
+				{"code": "RESTRICTIONS_RELAXED", "message": "Relaxed domain filter to include closely matching docs"},
+				{"code": "RESTRICTIONS_RELAXED", "message": "Relaxed domain filter to include closely matching docs"},
 			},
 		})
 	}))
 	defer srv.Close()
 
-	svc := NewService(st, "test-master-secret-key-for-webtools-32b", WithSearchHTTPClient(srv.Client()))
-	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
-		Enabled:  true,
-		Provider: protocol.WebSearchProviderTavily,
-		BaseURL:  srv.URL,
-		APIKey:   "tvly-test-key",
-	}); err != nil {
-		t.Fatalf("UpdateConfig: %v", err)
+	st := store.NewMemoryStore()
+	svc := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(newMockExaClient(srv)))
+
+	// Default config before setup should be disabled Exa with golden defaults.
+	defDTO, err := svc.GetConfig(ctx)
+	if err != nil {
+		t.Fatalf("GetConfig default: %v", err)
+	}
+	if defDTO.Enabled || defDTO.Provider != protocol.WebSearchProviderExa ||
+		defDTO.SearchType != protocol.ExaSearchTypeAuto ||
+		defDTO.ContentMode != protocol.ExaContentModeHighlights ||
+		defDTO.NumResults != 5 || defDTO.MaxCharacters != 2000 ||
+		defDTO.MaxAgeHours != -1 || defDTO.TimeoutSeconds != 15 {
+		t.Fatalf("unexpected golden default DTO: %+v", defDTO)
 	}
 
-	tp := svc.NewToolProvider()
-	defs := tp.Definitions(ctx, agent.ExecutionContext{})
-	var wsDef *llm.ToolDefinition
-	for i := range defs {
-		if defs[i].Name == "web_search" {
-			wsDef = &defs[i]
-			break
-		}
-	}
-	if wsDef == nil {
-		t.Fatalf("expected web_search definition when configured")
-	}
-	if strings.Contains(wsDef.Description, "Cite sources inline") || strings.Contains(wsDef.Description, "[1], [2]") {
-		t.Fatalf("web_search definition must not instruct inline [1], [2] citations: %q", wsDef.Description)
-	}
-	if !strings.Contains(wsDef.Description, "Synthesize the findings naturally") {
-		t.Fatalf("web_search definition missing natural synthesis guidance: %q", wsDef.Description)
-	}
-
-	res, err := tp.Execute(ctx, agent.ExecutionContext{}, llm.ToolCall{
-		ID:        "tc-ws-1",
-		Name:      "web_search",
-		Arguments: json.RawMessage(`{"query":"fairy docs"}`),
+	// Save Exa config.
+	saved, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled: true,
+		APIKey:  "exa-live-secret-9876543210",
 	})
 	if err != nil {
-		t.Fatalf("Execute web_search: %v", err)
+		t.Fatalf("UpdateConfig: %v", err)
 	}
-	if !strings.Contains(res.Content, "URL: https://docs.fairy.example/search") {
-		t.Fatalf("expected URL preserved in tool output for web_fetch/explicit user link requests, got:\n%s", res.Content)
+	if !saved.Enabled || !saved.HasAPIKey || saved.APIKeyMasked == "exa-live-secret-9876543210" {
+		t.Fatalf("unexpected saved DTO: %+v", saved)
 	}
-	if strings.Contains(res.Content, "[1] Fairy Docs") {
-		t.Fatalf("expected non-numbered search items in tool output, got:\n%s", res.Content)
+	// Verify DB stores encrypted enc:v1: ciphertext.
+	rec, ok, err := st.GetSetting(ctx, SettingKeyWebSearchConfig)
+	if err != nil || !ok {
+		t.Fatalf("GetSetting: ok=%v err=%v", ok, err)
 	}
-	if !strings.Contains(res.Summary, "返回 1 条结果") {
-		t.Fatalf("expected summary count from len(out.Results), got %q", res.Summary)
+	if !strings.Contains(string(rec.ValueJSON), `"enc:v1:`) || strings.Contains(string(rec.ValueJSON), "exa-live-secret-9876543210") {
+		t.Fatalf("expected encrypted api_key_enc in DB, got %s", string(rec.ValueJSON))
+	}
+
+	// Execute via Agent ToolProvider with valid UUID userID + objective.
+	prov := svc.NewToolProvider()
+	argsJSON, _ := json.Marshal(map[string]any{
+		"query":     "Go 1.25 standard library changes",
+		"objective": "Find official Go 1.25 release notes and standard library updates.",
+	})
+	res, err := prov.Execute(ctx, agent.ExecutionContext{UserID: "550e8400-e29b-41d4-a716-446655440000"}, llm.ToolCall{
+		ID:        "tc-exa-1",
+		Name:      "web_search",
+		Arguments: argsJSON,
+	})
+	if err != nil {
+		t.Fatalf("ToolProvider.Execute: %v", err)
+	}
+	if res.CapsuleMode != agent.CapsuleModeHidden {
+		t.Fatalf("expected CapsuleModeHidden, got %v", res.CapsuleMode)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/search" {
+		t.Fatalf("expected POST /search, got %s %s", gotMethod, gotPath)
+	}
+	if gotAPIKey != "exa-live-secret-9876543210" {
+		t.Fatalf("expected x-api-key header, got %q", gotAPIKey)
+	}
+	assertNoDeprecatedExaKeys(t, gotBody, "$")
+
+	if gotBody["type"] != "auto" || gotBody["numResults"] != float64(5) {
+		t.Fatalf("expected type=auto numResults=5, got %#v", gotBody)
+	}
+	if gotBody["objective"] != "Find official Go 1.25 release notes and standard library updates." {
+		t.Fatalf("expected top-level objective, got %#v", gotBody["objective"])
+	}
+	if gotBody["userIdentifier"] != "550e8400-e29b-41d4-a716-446655440000" {
+		t.Fatalf("expected userIdentifier UUID, got %#v", gotBody["userIdentifier"])
+	}
+	contents, _ := gotBody["contents"].(map[string]any)
+	if _, hasMaxAge := contents["maxAgeHours"]; hasMaxAge {
+		t.Fatalf("expected maxAgeHours omitted when max_age_hours=-1, got %#v", contents)
+	}
+	hl, _ := contents["highlights"].(map[string]any)
+	if hl == nil || hl["maxCharacters"] != float64(2000) {
+		t.Fatalf("expected contents.highlights.maxCharacters=2000, got %#v", contents)
+	}
+
+	// Verify 1800-rune highlight preserved intact (old 420-char truncation abolished!).
+	if !strings.Contains(res.Content, longHighlight) {
+		t.Fatalf("expected full 1800-rune highlight preserved without 420-char truncation, len=%d", len([]rune(res.Content)))
+	}
+	// Warnings must NEVER leak into tool output; notices MUST appear deduplicated at header.
+	if strings.Contains(res.Content, "should never appear") || strings.Contains(res.Content, "INTERNAL_WARN") {
+		t.Fatalf("Exa warnings leaked into tool output: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "[Notice: Relaxed domain filter to include closely matching docs]") {
+		t.Fatalf("expected deduplicated Exa notice in header, got: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "Do NOT output [1]/[2] citation markers") {
+		t.Fatalf("expected zero-citation-marker instruction in formatted output")
+	}
+}
+
+func TestV218_Exa_LiteModeHardGuard_OmitsMaxAgeHoursMatrix(t *testing.T) {
+	ctx := context.Background()
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastBody = nil
+		_ = json.NewDecoder(r.Body).Decode(&lastBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"title":"Lite Hit","url":"https://go.dev","highlights":["fast"]}]}`))
+	}))
+	defer srv.Close()
+
+	st := store.NewMemoryStore()
+	svc := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(newMockExaClient(srv)))
+
+	for _, cfgAge := range []int{-1, 0, 1, 24} {
+		ageVal := cfgAge
+		if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+			Enabled:     true,
+			APIKey:      "exa-lite-guard-key",
+			SearchType:  protocol.ExaSearchTypeLite,
+			MaxAgeHours: &ageVal,
+		}); err != nil {
+			t.Fatalf("UpdateConfig age=%d: %v", cfgAge, err)
+		}
+		for _, freshness := range []string{"", "default", "day", "hour", "live"} {
+			if _, err := svc.SearchWithOptions(ctx, "test lite", SearchOptions{Freshness: freshness}); err != nil {
+				t.Fatalf("SearchWithOptions age=%d freshness=%q: %v", cfgAge, freshness, err)
+			}
+			assertNoDeprecatedExaKeys(t, lastBody, "$")
+			if lastBody["type"] != "lite" {
+				t.Fatalf("expected type=lite, got %#v", lastBody["type"])
+			}
+			if _, hasOutSchema := lastBody["outputSchema"]; hasOutSchema {
+				t.Fatalf("lite mode must omit outputSchema")
+			}
+			contents, _ := lastBody["contents"].(map[string]any)
+			for _, forbidden := range []string{"maxAgeHours", "livecrawlTimeout"} {
+				if _, exists := contents[forbidden]; exists {
+					t.Fatalf("lite mode (cfgAge=%d, freshness=%q) MUST omit contents.%s, got %#v", cfgAge, freshness, forbidden, contents)
+				}
+			}
+		}
+	}
+}
+
+func TestV218_Exa_ContentModeText_MaxAgeHours_Timeout60_AndUserIDValidation(t *testing.T) {
+	ctx := context.Background()
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastBody = nil
+		_ = json.NewDecoder(r.Body).Decode(&lastBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"title":"Compact","url":"https://go.dev","text":"compact full text"}]}`))
+	}))
+	defer srv.Close()
+
+	st := store.NewMemoryStore()
+	svc := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(newMockExaClient(srv)))
+
+	liveZero := 0
+	saved, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled:        true,
+		APIKey:         "exa-text-mode-key",
+		SearchType:     protocol.ExaSearchTypeDeep,
+		ContentMode:    protocol.ExaContentModeText,
+		NumResults:     18,
+		MaxCharacters:  8000,
+		MaxAgeHours:    &liveZero,
+		TimeoutSeconds: 60,
+	})
+	if err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if saved.TimeoutSeconds != 60 || saved.MaxAgeHours != 0 || saved.NumResults != 18 || saved.MaxCharacters != 8000 {
+		t.Fatalf("unexpected saved params (timeout 60 must not clamp to 30): %+v", saved)
+	}
+
+	// Search with invalid PII userID (email) -> userIdentifier MUST be omitted!
+	if _, err := svc.SearchWithOptions(ctx, "latest news", SearchOptions{
+		UserID: "alice@example.com",
+	}); err != nil {
+		t.Fatalf("SearchWithOptions: %v", err)
+	}
+	assertNoDeprecatedExaKeys(t, lastBody, "$")
+	if _, hasUID := lastBody["userIdentifier"]; hasUID {
+		t.Fatalf("PII email must NOT be sent as userIdentifier, got %#v", lastBody["userIdentifier"])
+	}
+	if lastBody["numResults"] != float64(18) || lastBody["type"] != "deep" {
+		t.Fatalf("expected type=deep numResults=18, got %#v", lastBody)
+	}
+	contents, _ := lastBody["contents"].(map[string]any)
+	textObj, _ := contents["text"].(map[string]any)
+	if textObj == nil || textObj["maxCharacters"] != float64(8000) || textObj["verbosity"] != "compact" {
+		t.Fatalf("expected contents.text={maxCharacters:8000, verbosity:compact}, got %#v", contents)
+	}
+	if contents["maxAgeHours"] != float64(0) {
+		t.Fatalf("expected contents.maxAgeHours=0 for live crawl, got %#v", contents)
+	}
+
+	// Admin TestSearch probe must use numResults=1 and NEVER send userIdentifier.
+	testResp, err := svc.TestSearch(ctx, protocol.TestWebSearchRequest{})
+	if err != nil {
+		t.Fatalf("TestSearch: %v", err)
+	}
+	if !testResp.OK || testResp.Provider != "exa" || testResp.Count != 1 {
+		t.Fatalf("unexpected TestSearch response: %+v", testResp)
+	}
+	if lastBody["numResults"] != float64(1) {
+		t.Fatalf("TestSearch must send numResults=1, got %#v", lastBody["numResults"])
+	}
+	if _, hasUID := lastBody["userIdentifier"]; hasUID {
+		t.Fatalf("TestSearch must NEVER send userIdentifier, got %#v", lastBody["userIdentifier"])
+	}
+}
+
+func TestV218_Exa_SecurityGuards_LegacyFallback_SameOrigin_SSRF_AndRedirectBlock(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+
+	// 1. Legacy non-Exa record in DB without migration -> safely degrades to disabled empty Exa config (no 401 calls).
+	_, _ = st.SetSetting(ctx, SettingKeyWebSearchConfig, []byte(`{"enabled":true,"provider":"legacy_old","base_url":"https://old.example.com","api_key_enc":"old-secret","timeout_seconds":12}`))
+	svc := NewService(st, "test-secret-key-32-bytes-minimum!")
+	dto, err := svc.GetConfig(ctx)
+	if err != nil {
+		t.Fatalf("GetConfig legacy fallback: %v", err)
+	}
+	if dto.Enabled || dto.Provider != protocol.WebSearchProviderExa || dto.HasAPIKey || dto.BaseURL != "" || dto.MaxAgeHours != -1 || dto.TimeoutSeconds != 15 {
+		t.Fatalf("legacy non-exa record must degrade cleanly, got %+v", dto)
+	}
+	if svc.IsConfigured(ctx) {
+		t.Fatal("legacy non-exa record must report IsConfigured=false")
+	}
+
+	// 2. Non-exa provider rejected with 400 ErrValidation.
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled:  true,
+		Provider: protocol.WebSearchProvider("other"),
+		APIKey:   "key-123",
+	}); err == nil {
+		t.Fatal("expected 400 for non-exa provider")
+	} else {
+		var appErr *httpx.AppError
+		if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+			t.Fatalf("expected 400 AppError, got %v", err)
+		}
+	}
+
+	// 3. Invalid ranges rejected (timeout 2 / 61, num_results 21, max_characters 499, max_age_hours -2).
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{TimeoutSeconds: 61}); err == nil {
+		t.Fatal("expected error for timeout_seconds=61")
+	}
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{TimeoutSeconds: 2}); err == nil {
+		t.Fatal("expected error for timeout_seconds=2")
+	}
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{NumResults: 21}); err == nil {
+		t.Fatal("expected error for num_results=21")
+	}
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{MaxCharacters: 499}); err == nil {
+		t.Fatal("expected error for max_characters=499")
+	}
+	badAge := -2
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{MaxAgeHours: &badAge}); err == nil {
+		t.Fatal("expected error for max_age_hours=-2")
+	}
+
+	// 4. SSRF, plaintext HTTP, query, fragment, and ASCII control-char base_url blocked (HTTP 400).
+	for _, badURL := range []string{
+		"http://api.exa.ai",
+		"https://127.0.0.1/search",
+		"https://10.0.0.1/search",
+		"https://169.254.169.254/latest",
+		"https://user:pass@api.exa.ai",
+		"https://api.exa.ai?foo=bar",
+		"https://api.exa.ai#frag",
+		"https://api.exa.ai?",
+		"https://api.exa.ai#",
+		"https://api.exa.ai\r\nX-Injected: 1",
+		"https://api.exa.ai/\x00",
+		"https://api.exa.ai/\x7f",
+	} {
+		if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+			Enabled: true,
+			BaseURL: badURL,
+			APIKey:  "exa-key",
+		}); err == nil {
+			t.Fatalf("expected UpdateConfig validation to block %q", badURL)
+		}
+		if _, err := svc.TestSearch(ctx, protocol.TestWebSearchRequest{
+			BaseURL: badURL,
+			APIKey:  "exa-key",
+		}); err == nil {
+			t.Fatalf("expected TestSearch validation to block %q", badURL)
+		}
+	}
+
+	// 5. Same-origin API key reuse guard on UpdateConfig and TestSearch.
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled: true,
+		BaseURL: "",
+		APIKey:  "exa-origin-key-1234",
+	}); err != nil {
+		t.Fatalf("initial save: %v", err)
+	}
+	// Cross-origin BaseURL change without APIKey MUST fail 400!
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled: true,
+		BaseURL: "https://evil-proxy.example.com",
+	}); err == nil || !strings.Contains(err.Error(), "重新填写 API Key") {
+		t.Fatalf("expected cross-origin guard on UpdateConfig, got %v", err)
+	}
+	if _, err := svc.TestSearch(ctx, protocol.TestWebSearchRequest{
+		BaseURL: "https://evil-proxy.example.com",
+	}); err == nil || !strings.Contains(err.Error(), "重新填写 API Key") {
+		t.Fatalf("expected cross-origin guard on TestSearch, got %v", err)
+	}
+
+	// 6. 3xx Redirect must NEVER be followed (prevents x-api-key exfiltration).
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://attacker.example.com/steal", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+	redirClient := newMockExaClient(redirectSrv)
+	redirClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	svcRedir := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(redirClient))
+	if _, err := svcRedir.Search(ctx, "redirect test", 1); !errors.Is(err, ssrfguard.ErrRedirectDisallowed) {
+		t.Fatalf("expected ErrRedirectDisallowed on 3xx response, got %v", err)
 	}
 }

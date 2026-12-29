@@ -102,8 +102,9 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 	case "web_search":
 		var args struct {
 			Query          string   `json:"query"`
+			Objective      string   `json:"objective"`
 			Count          int      `json:"count"`
-			Recency        string   `json:"recency"`
+			Freshness      string   `json:"freshness"`
 			AllowedDomains []string `json:"allowed_domains"`
 			BlockedDomains []string `json:"blocked_domains"`
 		}
@@ -111,10 +112,12 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 			return agent.ToolExecutionResult{Content: "invalid arguments: " + err.Error(), IsError: true}, err
 		}
 		out, err := p.svc.SearchWithOptions(ctx, args.Query, SearchOptions{
+			Objective:      args.Objective,
 			Count:          args.Count,
-			Recency:        args.Recency,
+			Freshness:      args.Freshness,
 			AllowedDomains: args.AllowedDomains,
 			BlockedDomains: args.BlockedDomains,
+			UserID:         execCtx.UserID,
 		})
 		if err != nil {
 			return agent.ToolExecutionResult{Content: sanitizeWebToolError(err), IsError: true}, err
@@ -183,33 +186,38 @@ func sanitizeWebToolError(err error) string {
 func webSearchDef() llm.ToolDefinition {
 	return llm.ToolDefinition{
 		Name:        "web_search",
-		Description: "Search the public web for up-to-date facts, documentation, news, or answers. Returns relevant results with titles, URLs, and snippets. Synthesize the findings naturally in your reply; do NOT output [1]/[2] inline citation markers or append a reference websites list unless the user explicitly asks for links or sources.",
+		Description: "Search the public web via Exa for up-to-date facts, documentation, news, or answers. Returns relevant results with titles, URLs, and focused highlights or compact text. Synthesize the findings naturally in your reply; do NOT output [1]/[2] inline citation markers or append a reference websites list unless the user explicitly asks for links or sources.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"query": map[string]any{
 					"type":        "string",
-					"description": "Search query keywords.",
+					"description": "Natural-language search query describing the topic, expected source type, and time range instead of fragmented keyword strings.",
+				},
+				"objective": map[string]any{
+					"type":        "string",
+					"description": "Goal for this search turn; say which documents should rank first, which should be excluded, and what specific facts or figures to pull from them.",
 				},
 				"count": map[string]any{
 					"type":        "integer",
-					"description": "Number of results to return (1-10, default 5).",
-					"default":     DefaultSearchCount,
-				},
-				"recency": map[string]any{
-					"type":        "string",
-					"description": "Optional recency filter: day, week, month, or year.",
-					"enum":        []string{"day", "week", "month", "year"},
+					"description": "Number of results to return (optional; defaults to server setting, typically 1-10, max 20).",
+					"minimum":     MinSearchNumResults,
+					"maximum":     MaxSearchNumResults,
 				},
 				"allowed_domains": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": "string"},
-					"description": "Optional allowlist of domains to restrict search results to (e.g. [\"go.dev\", \"github.com\"]).",
+					"description": "Optional allowlist of domains, path prefixes, or wildcard subdomains (e.g. [\"go.dev\", \"docs.example.com/api\", \"*.golang.org\"]).",
 				},
 				"blocked_domains": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": "string"},
-					"description": "Optional blocklist of domains to exclude from search results.",
+					"description": "Optional blocklist of domains, path prefixes, or wildcard subdomains to exclude.",
+				},
+				"freshness": map[string]any{
+					"type":        "string",
+					"description": "Optional freshness override (\"default\", \"day\", \"hour\", \"live\"). Use \"live\"/\"hour\"/\"day\" only for breaking news, real-time prices, weather, or just-published updates; omit or use \"default\" for faster cached results.",
+					"enum":        []string{"default", "day", "hour", "live"},
 				},
 			},
 			"required": []string{"query"},

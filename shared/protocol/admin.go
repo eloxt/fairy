@@ -323,18 +323,61 @@ type UpdateEmbeddingConfigRequest struct {
 	Enabled          bool          `json:"enabled"`
 }
 
+type TestEmbeddingConfigRequest struct {
+	Provider        ModelProvider `json:"provider"`
+	BaseURL         string        `json:"base_url,omitempty"`
+	ProviderModelID string        `json:"provider_model_id"`
+	APIKey          string        `json:"api_key,omitempty"`
+	Dimensions      int           `json:"dimensions,omitempty"`
+}
+
+type TestEmbeddingConfigResponse struct {
+	OK         bool          `json:"ok"`
+	Provider   ModelProvider `json:"provider"`
+	ModelID    string        `json:"model_id"`
+	Dimensions int           `json:"dimensions"`
+	LatencyMs  int64         `json:"latency_ms"`
+	Message    string        `json:"message,omitempty"`
+}
+
 type WebSearchProvider string
 
 const (
-	WebSearchProviderTavily  WebSearchProvider = "tavily"
-	WebSearchProviderBrave   WebSearchProvider = "brave"
-	WebSearchProviderSerper  WebSearchProvider = "serper"
-	WebSearchProviderSearXNG WebSearchProvider = "searxng"
+	WebSearchProviderExa WebSearchProvider = "exa"
 )
 
 func (p WebSearchProvider) IsValid() bool {
-	switch p {
-	case WebSearchProviderTavily, WebSearchProviderBrave, WebSearchProviderSerper, WebSearchProviderSearXNG:
+	return p == WebSearchProviderExa
+}
+
+type ExaSearchType string
+
+const (
+	ExaSearchTypeAuto     ExaSearchType = "auto"
+	ExaSearchTypeLite     ExaSearchType = "lite"
+	ExaSearchTypeDeepLite ExaSearchType = "deep-lite"
+	ExaSearchTypeDeep     ExaSearchType = "deep"
+)
+
+func (t ExaSearchType) IsValid() bool {
+	switch t {
+	case ExaSearchTypeAuto, ExaSearchTypeLite, ExaSearchTypeDeepLite, ExaSearchTypeDeep:
+		return true
+	default:
+		return false
+	}
+}
+
+type ExaContentMode string
+
+const (
+	ExaContentModeHighlights ExaContentMode = "highlights"
+	ExaContentModeText       ExaContentMode = "text"
+)
+
+func (m ExaContentMode) IsValid() bool {
+	switch m {
+	case ExaContentModeHighlights, ExaContentModeText:
 		return true
 	default:
 		return false
@@ -347,34 +390,45 @@ type WebSearchConfigDTO struct {
 	BaseURL        string            `json:"base_url,omitempty"`
 	HasAPIKey      bool              `json:"has_api_key"`
 	APIKeyMasked   string            `json:"api_key_masked,omitempty"`
+	SearchType     ExaSearchType     `json:"search_type"`
+	ContentMode    ExaContentMode    `json:"content_mode"`
+	NumResults     int               `json:"num_results"`
+	MaxCharacters  int               `json:"max_characters"`
+	MaxAgeHours    int               `json:"max_age_hours"`
 	TimeoutSeconds int               `json:"timeout_seconds"`
 	UpdatedAt      *time.Time        `json:"updated_at,omitempty"`
 }
 
 type UpdateWebSearchConfigRequest struct {
 	Enabled        bool              `json:"enabled"`
-	Provider       WebSearchProvider `json:"provider"`
+	Provider       WebSearchProvider `json:"provider,omitempty"`
 	BaseURL        string            `json:"base_url,omitempty"`
 	APIKey         string            `json:"api_key,omitempty"`
 	ClearAPIKey    bool              `json:"clear_api_key,omitempty"`
+	SearchType     ExaSearchType     `json:"search_type,omitempty"`
+	ContentMode    ExaContentMode    `json:"content_mode,omitempty"`
+	NumResults     int               `json:"num_results,omitempty"`
+	MaxCharacters  int               `json:"max_characters,omitempty"`
+	MaxAgeHours    *int              `json:"max_age_hours,omitempty"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
 }
 
 type TestWebSearchRequest struct {
-	Query          string            `json:"query,omitempty"`
-	Provider       WebSearchProvider `json:"provider,omitempty"`
-	BaseURL        string            `json:"base_url,omitempty"`
-	APIKey         string            `json:"api_key,omitempty"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+	BaseURL        string         `json:"base_url,omitempty"`
+	APIKey         string         `json:"api_key,omitempty"`
+	SearchType     ExaSearchType  `json:"search_type,omitempty"`
+	ContentMode    ExaContentMode `json:"content_mode,omitempty"`
+	MaxCharacters  int            `json:"max_characters,omitempty"`
+	MaxAgeHours    *int           `json:"max_age_hours,omitempty"`
+	TimeoutSeconds int            `json:"timeout_seconds,omitempty"`
 }
 
 type TestWebSearchResponse struct {
-	OK        bool          `json:"ok"`
-	Provider  string        `json:"provider"`
-	LatencyMs int64         `json:"latency_ms"`
-	Count     int           `json:"count"`
-	Message   string        `json:"message,omitempty"`
-	Citations []CitationDTO `json:"citations,omitempty"`
+	OK        bool   `json:"ok"`
+	Provider  string `json:"provider"`
+	LatencyMs int64  `json:"latency_ms"`
+	Count     int    `json:"count"`
+	Message   string `json:"message,omitempty"`
 }
 
 type OutboundSSRFMode string

@@ -21,8 +21,8 @@ func TestToolNamingGuard_AllProductionBuiltinProviders(t *testing.T) {
 	// Activate web_search so web_search + web_fetch are both included in the production catalog.
 	if _, err := env.app.AdminSvc.UpdateWebSearchConfig(ctx, protocol.UpdateWebSearchConfigRequest{
 		Enabled:        true,
-		Provider:       protocol.WebSearchProviderTavily,
-		APIKey:         "tvly-guard-test-key",
+		Provider:       protocol.WebSearchProviderExa,
+		APIKey:         "exa-guard-test-key",
 		TimeoutSeconds: 8,
 	}); err != nil {
 		t.Fatalf("UpdateWebSearchConfig: %v", err)

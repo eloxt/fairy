@@ -49,6 +49,7 @@ type Service struct {
 	catalogSvc            *modelcatalog.Service
 	webToolsSvc           *webtools.Service
 	discoveryHTTPClient   *http.Client
+	embeddingTestClient   *http.Client
 	decisionClient        llm.DecisionClient
 	secretKey             string
 	outboundSSRFEnvPreset      ssrfguard.OutboundPolicy
@@ -92,6 +93,10 @@ func (s *Service) SetModelCatalog(cat *modelcatalog.Service) {
 
 func (s *Service) SetDiscoveryHTTPClient(client *http.Client) {
 	s.discoveryHTTPClient = client
+}
+
+func (s *Service) SetEmbeddingTestHTTPClient(client *http.Client) {
+	s.embeddingTestClient = client
 }
 
 func (s *Service) SetDecisionClient(client llm.DecisionClient) {
@@ -1443,6 +1448,9 @@ func (s *Service) UpdateEmbeddingConfig(ctx context.Context, req protocol.Update
 	if !req.Provider.IsEmbeddingProvider() {
 		return protocol.EmbeddingConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "embedding provider must be openai_compat or gemini")
 	}
+	if err := validateEmbeddingBaseURLInput(req.BaseURL); err != nil {
+		return protocol.EmbeddingConfigDTO{}, err
+	}
 	if req.PriceInputMicros < 0 {
 		return protocol.EmbeddingConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "price_input_micros must be non-negative")
 	}
@@ -1462,22 +1470,32 @@ func (s *Service) UpdateEmbeddingConfig(ctx context.Context, req protocol.Update
 		displayName = modelID
 	}
 
-	// Preserve existing ciphertext when api_key is omitted or empty.
-	var existingCipher string
+	// Preserve existing ciphertext when api_key is omitted or empty,
+	// guarded by same-origin + same-provider target comparison to prevent credential exfiltration.
+	var prev config.StoredEmbeddingConfig
+	var hasPrev bool
 	if rec, ok, err := s.store.GetSetting(ctx, "embedding_config"); err == nil && ok {
-		var prev config.StoredEmbeddingConfig
 		if json.Unmarshal(rec.ValueJSON, &prev) == nil {
-			existingCipher = prev.APIKeyCiphertext
+			hasPrev = true
 		}
 	}
 
-	cipherText := existingCipher
+	cipherText := ""
 	if strings.TrimSpace(req.APIKey) != "" {
 		enc, err := config.EncryptSecret(s.secretKey, strings.TrimSpace(req.APIKey))
 		if err != nil {
 			return protocol.EmbeddingConfigDTO{}, err
 		}
 		cipherText = enc
+	} else if hasPrev && strings.TrimSpace(prev.APIKeyCiphertext) != "" {
+		if !sameSavedEmbeddingTarget(prev, req.Provider, req.BaseURL) {
+			return protocol.EmbeddingConfigDTO{}, httpx.NewError(
+				http.StatusBadRequest,
+				protocol.ErrValidation,
+				"修改服务商或 Base URL 后，出于安全原因请重新填写 API Key",
+			)
+		}
+		cipherText = prev.APIKeyCiphertext
 	}
 
 	stored := config.StoredEmbeddingConfig{
