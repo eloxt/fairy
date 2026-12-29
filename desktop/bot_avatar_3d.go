@@ -71,12 +71,12 @@ func lookupBot3DShape(iconID string) bot3DShapePreset {
 	return bot3DShapePresetMap[protocol.DefaultBotAvatarIcon]
 }
 
-// bot3DMaterialColors holds the V5.10 §二.1 four-channel calibrated soft-clay colors for one theme mode.
+// bot3DMaterialColors holds the V5.10 (V2.17.1) flat solid fill + crisp eye colors for one theme mode.
 type bot3DMaterialColors struct {
-	Front     s.Color
-	Highlight s.Color
-	Rim       s.Color
-	Eye       s.Color
+	Front    s.Color
+	FrontHex string
+	Eye      s.Color
+	EyeHex   string
 }
 
 type bot3DPaletteEntry struct {
@@ -85,63 +85,66 @@ type bot3DPaletteEntry struct {
 	Dark  bot3DMaterialColors
 }
 
-// bot3DPalette implements the finalized V5.10 §二.1 11-color Light/Dark dual-mode 3D palette.
-// Graphite explicitly flips to high-contrast silver-white body + #181818 dark pill eyes in Dark mode.
+// bot3DPalette is the single source of truth for BOTH 3D Bot avatar flat solid body fills
+// and the 11 color picker swatch dots (1:1 exact match per V2.17.1 PRD §3.2 & V5.10 §一.4).
+// Graphite flips cleanly from pure #000000 (white eyes) in Light to pure #FFFFFF (#181818 eyes) in Dark.
+// All other 10 vivid hues use pure #FFFFFF eyes in both Light and Dark themes.
+// User chat bubbles (desktop/theme.go) remain on their independent V5.5 WCAG AA channel.
 var bot3DPalette = map[string]bot3DPaletteEntry{
 	"graphite": {
 		ID:    "graphite",
-		Light: bot3DMaterialColors{Front: s.Hex("#1F1F1F"), Highlight: s.Hex("#383838"), Rim: s.Hex("#0D0D0D"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#E6E6E6"), Highlight: s.Hex("#F7F7F7"), Rim: s.Hex("#B8B8B8"), Eye: s.Hex("#181818")},
+		Light: bot3DMaterialColors{Front: s.Hex("#000000"), FrontHex: "#000000", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#FFFFFF"), FrontHex: "#FFFFFF", Eye: s.Hex("#181818"), EyeHex: "#181818"},
 	},
 	"caramel": {
 		ID:    "caramel",
-		Light: bot3DMaterialColors{Front: s.Hex("#9A6537"), Highlight: s.Hex("#B47C4B"), Rim: s.Hex("#794D27"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#C88B57"), Highlight: s.Hex("#DDA473"), Rim: s.Hex("#9E693C"), Eye: s.Hex("#F5F5F5")},
+		Light: bot3DMaterialColors{Front: s.Hex("#A06B39"), FrontHex: "#A06B39", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#A16B39"), FrontHex: "#A16B39", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
 	},
 	"coral": {
 		ID:    "coral",
-		Light: bot3DMaterialColors{Front: s.Hex("#E53945"), Highlight: s.Hex("#F55B66"), Rim: s.Hex("#B82530"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#FF5C66"), Highlight: s.Hex("#FF8088"), Rim: s.Hex("#CC3B45"), Eye: s.Hex("#F5F5F5")},
+		Light: bot3DMaterialColors{Front: s.Hex("#FB2B3E"), FrontHex: "#FB2B3E", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#FC2C3E"), FrontHex: "#FC2C3E", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
 	},
 	"orange": {
 		ID:    "orange",
-		Light: bot3DMaterialColors{Front: s.Hex("#E86412"), Highlight: s.Hex("#F88339"), Rim: s.Hex("#B94B0A"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#FF8438"), Highlight: s.Hex("#FFA166"), Rim: s.Hex("#CC601E"), Eye: s.Hex("#F5F5F5")},
+		Light: bot3DMaterialColors{Front: s.Hex("#FD690F"), FrontHex: "#FD690F", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#F9670E"), FrontHex: "#F9670E", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
 	},
 	"amber": {
 		ID:    "amber",
-		Light: bot3DMaterialColors{Front: s.Hex("#D9840B"), Highlight: s.Hex("#ECA02F"), Rim: s.Hex("#AC6506"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#F5AD31"), Highlight: s.Hex("#F9C462"), Rim: s.Hex("#C48418"), Eye: s.Hex("#231A0E")},
+		Light: bot3DMaterialColors{Front: s.Hex("#F59312"), FrontHex: "#F59312", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#F69412"), FrontHex: "#F69412", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
 	},
 	"emerald": {
 		ID:    "emerald",
-		Light: bot3DMaterialColors{Front: s.Hex("#169A56"), Highlight: s.Hex("#34B572"), Rim: s.Hex("#0E7841"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#2AC774"), Highlight: s.Hex("#52DA92"), Rim: s.Hex("#1B9B57"), Eye: s.Hex("#F5F5F5")},
+		Light: bot3DMaterialColors{Front: s.Hex("#14C16F"), FrontHex: "#14C16F", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#14C370"), FrontHex: "#14C370", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
 	},
 	"teal": {
 		ID:    "teal",
-		Light: bot3DMaterialColors{Front: s.Hex("#0F9B8E"), Highlight: s.Hex("#2EB5A8"), Rim: s.Hex("#0A786E"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#25C4B5"), Highlight: s.Hex("#4FD8CB"), Rim: s.Hex("#17998C"), Eye: s.Hex("#F5F5F5")},
+		Light: bot3DMaterialColors{Front: s.Hex("#13B7A2"), FrontHex: "#13B7A2", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#13B8A3"), FrontHex: "#13B8A3", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
 	},
 	"sky": {
 		ID:    "sky",
-		Light: bot3DMaterialColors{Front: s.Hex("#1D84FF"), Highlight: s.Hex("#4CA0FF"), Rim: s.Hex("#1264CC"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#4DA3FF"), Highlight: s.Hex("#78BBFF"), Rim: s.Hex("#2A7BD4"), Eye: s.Hex("#F5F5F5")},
+		Light: bot3DMaterialColors{Front: s.Hex("#1E86FC"), FrontHex: "#1E86FC", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#1884FC"), FrontHex: "#1884FC", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
 	},
 	"violet": {
 		ID:    "violet",
-		Light: bot3DMaterialColors{Front: s.Hex("#7B5CE8"), Highlight: s.Hex("#997FF2"), Rim: s.Hex("#5C3FC0"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#9E82FF"), Highlight: s.Hex("#B8A3FF"), Rim: s.Hex("#775AD4"), Eye: s.Hex("#F5F5F5")},
+		Light: bot3DMaterialColors{Front: s.Hex("#8F59F9"), FrontHex: "#8F59F9", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#905AFB"), FrontHex: "#905AFB", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
 	},
 	"rose": {
 		ID:    "rose",
-		Light: bot3DMaterialColors{Front: s.Hex("#DF2E88"), Highlight: s.Hex("#F055A4"), Rim: s.Hex("#B21E69"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#FF5CA8"), Highlight: s.Hex("#FF85BE"), Rim: s.Hex("#CC3B7F"), Eye: s.Hex("#F5F5F5")},
+		Light: bot3DMaterialColors{Front: s.Hex("#F93498"), FrontHex: "#F93498", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#FB3499"), FrontHex: "#FB3499", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
 	},
 	"slate": {
 		ID:    "slate",
-		Light: bot3DMaterialColors{Front: s.Hex("#737373"), Highlight: s.Hex("#8E8E8E"), Rim: s.Hex("#565656"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#A3A3A3"), Highlight: s.Hex("#BEBEBE"), Rim: s.Hex("#7D7D7D"), Eye: s.Hex("#F5F5F5")},
+		Light: bot3DMaterialColors{Front: s.Hex("#959595"), FrontHex: "#959595", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#959595"), FrontHex: "#959595", Eye: s.Hex("#FFFFFF"), EyeHex: "#FFFFFF"},
 	},
 }
 
@@ -157,11 +160,23 @@ func lookupBot3DMaterial(colorID string, dark bool) bot3DMaterialColors {
 	return entry.Light
 }
 
-// botAvatar3DKage renders all 14 volumetric soft-clay 3D Bot shapes with:
-// - Fixed top-left key light L = normalize(-0.38, -0.52, 0.76)
-// - Velvety Half-Lambert front cushion (no glossy plastic highlights)
-// - True Z-axis swept 3D extruded bevel/rim with subtle crease AO and zero dirty drop shadow
-// - Upright dual vertical pill eyes with curved 3D gaze lead, perspective foreshortening,
+// bot3DBodyColorForID returns the Light/Dark dual-mode 3D avatar flat solid color directly from bot3DPalette
+// so 3D appearance picker swatch dots match the 3D avatar body 1:1 with zero drift.
+func bot3DBodyColorForID(colorID string) s.Color {
+	norm := protocol.NormalizeBotAvatarColor(colorID)
+	entry, ok := bot3DPalette[norm]
+	if !ok {
+		entry = bot3DPalette[protocol.DefaultBotAvatarColor]
+	}
+	return s.LightDark(entry.Light.Front, entry.Dark.Front)
+}
+
+// botAvatar3DKage renders all 14 V2.17.1 / V5.10 flat-solid 3D Bot shapes with:
+// - 100% uniform flat FrontCol fill inside the body (zero Half-Lambert lighting, zero highlights,
+//   zero darkened side walls, zero crease AO, zero static resting offset)
+// - True 3D pinhole perspective foreshortening (near-larger / far-smaller trapezoidal warp, k_persp = 0.26)
+// - Same-color Z-axis rounded volume envelope union (5-tap sweep along (-sin(yaw), sin(pitch)), 0 at rest)
+// - Convex front-surface dual vertical pill eyes with curved 3D gaze lead, X/Y perspective foreshortening,
 //   <=24px legibility guard, and 5-state expression modes (neutral/blink, ^ ^ smile, half-lid)
 // - Optional SDF-following outer contour ring for picker hover/selected states
 // Output is premultiplied RGBA as required by MyGo Kage shaders.
@@ -175,8 +190,6 @@ var EyeAnchor vec4  // x: offsetX(frac D), y: offsetY(frac D), z: gazeX(-1..1), 
 var EyeParams vec4  // x: eyeOpen(0..1.2), y: eyeScaleW, z: eyeScaleH, w: eyeMode(0=pill,1=smile,2=halflid)
 var RingParams vec4 // x: ringAlpha, y: ringGapUV, z: ringStrokeUV, w: canvasDip
 var FrontCol vec4
-var HighCol vec4
-var RimCol vec4
 var EyeCol vec4
 var RingCol vec4
 
@@ -252,8 +265,9 @@ func sdRhombus(p, b vec2) float {
 }
 
 func sdHeartUnit(p vec2) float {
-	// Plump marshmallow heart (screen y-down -> IQ heart space y-up)
-	u := vec2(abs(p.x)*0.84, 0.50-p.y*0.86)
+	// Plump marshmallow heart (screen y-down -> IQ heart space y-up), calibrated to rotated bbox center
+	r := p + vec2(-0.032, -0.034)
+	u := vec2(abs(r.x)*0.84, 0.555-r.y*0.86)
 	if u.y+u.x > 1.0 {
 		return (sqrt(dot(u-vec2(0.25, 0.75), u-vec2(0.25, 0.75))) - 0.3535534) / 0.85 - 0.085
 	}
@@ -265,18 +279,15 @@ func sdHeartUnit(p vec2) float {
 }
 
 func sdHouseUnit(p vec2) float {
-	q := vec2(abs(p.x), p.y)
-	// Symmetric pentagon: peak (0,-0.70), eave (0.72,-0.08), bottom (0.62,0.66)
+	// Symmetric pentagon calibrated to exact rotated (0,0) bbox center
+	r := p + vec2(-0.010, 0.036)
+	q := vec2(abs(r.x), r.y)
 	e1 := sdSegment(q, vec2(0.0, -0.70), vec2(0.72, -0.08))
 	e2 := sdSegment(q, vec2(0.72, -0.08), vec2(0.62, 0.66))
 	e3 := sdSegment(q, vec2(0.62, 0.66), vec2(0.0, 0.66))
 	d := min(min(e1, e2), e3)
-	// Signed interior check via 3 outward half-planes
-	// Roof normal pointing up-right: normalize(0.62, -0.72) = (0.6527, -0.7576)
 	h1 := dot(q-vec2(0.0, -0.70), vec2(0.6527, -0.7576))
-	// Wall normal pointing right-down: normalize(0.74, 0.10) = (0.9910, 0.1339)
 	h2 := dot(q-vec2(0.72, -0.08), vec2(0.9910, 0.1339))
-	// Bottom normal pointing down: (0, 1)
 	h3 := q.y - 0.66
 	inside := max(max(h1, h2), h3)
 	if inside < 0.0 {
@@ -287,18 +298,17 @@ func sdHouseUnit(p vec2) float {
 
 func evalShapeSDF(p vec2, idx int) float {
 	if idx == 0 {
-		// 0: blob (playful organic jelly-pebble with gentle cheek asymmetry)
-		d1 := sdCircle(p-vec2(-0.24, -0.14), 0.57)
-		d2 := sdCircle(p-vec2(0.24, 0.08), 0.62)
-		d3 := sdCircle(p-vec2(-0.14, 0.24), 0.50)
-		return smin(smin(d1, d2, 0.34), d3, 0.32)
+		// 0: blob (plump 92x88 organic oval sphere, exact (0,0) centered origin)
+		q := vec2(p.x/0.87, p.y/0.83)
+		return (length(q) - 1.0) * 0.85
 	}
 	if idx == 1 {
-		// 1: cloud (fluffy soft cloud)
-		dTop := sdCircle(p-vec2(0.0, -0.18), 0.50)
-		dL := sdCircle(p-vec2(-0.46, 0.14), 0.40)
-		dR := sdCircle(p-vec2(0.46, 0.14), 0.40)
-		dBot := sdBox(p-vec2(0.0, 0.28), vec2(0.45, 0.14), 0.14)
+		// 1: cloud (fluffy soft cloud, calibrated to exact rotated bbox center)
+		q := p + vec2(0.008, -0.041)
+		dTop := sdCircle(q-vec2(0.0, -0.18), 0.50)
+		dL := sdCircle(q-vec2(-0.46, 0.14), 0.40)
+		dR := sdCircle(q-vec2(0.46, 0.14), 0.40)
+		dBot := sdBox(q-vec2(0.0, 0.28), vec2(0.45, 0.14), 0.14)
 		return smin(smin(dTop, smin(dL, dR, 0.16), 0.16), dBot, 0.12)
 	}
 	if idx == 2 {
@@ -320,11 +330,11 @@ func evalShapeSDF(p vec2, idx int) float {
 		return smin(dLobe, dCenter, 0.14)
 	}
 	if idx == 5 {
-		// 5: heart (plump rounded heart)
+		// 5: heart (plump rounded heart, bbox centered)
 		return sdHeartUnit(p)
 	}
 	if idx == 6 {
-		// 6: flower (6-petal plump blossom around full center disk per V5.10 §一.3)
+		// 6: flower (6-petal plump blossom around full center disk)
 		ang := atan2(p.y, p.x) + 1.5707963
 		sector := 1.0471976 // 2*pi/6
 		a := mod(ang+sector*0.5, sector) - sector*0.5
@@ -335,20 +345,21 @@ func evalShapeSDF(p vec2, idx int) float {
 		return smin(dPetal, dCenter, 0.12)
 	}
 	if idx == 7 {
-		// 7: teardrop (plump soft raindrop, tip at top, cozy belly at bottom)
-		// sdUnevenCapsule expects base at (0,0) and tip at (0, +h), so flip y
-		return sdUnevenCapsule(vec2(p.x, 0.22-p.y), 0.67, 0.17, 0.86)
+		// 7: teardrop (plump soft raindrop, tip at top, cozy belly at bottom, calibrated to rotated bbox center)
+		q := p + vec2(0.043, 0.021)
+		return sdUnevenCapsule(vec2(q.x, 0.18-q.y), 0.67, 0.17, 0.86)
 	}
 	if idx == 8 {
 		// 8: tablet (~1.48:1 horizontal rounded pill)
 		return sdBox(p, vec2(0.28, 0.0), 0.58)
 	}
 	if idx == 9 {
-		// 9: wedge (plump onigiri rounded triangle, apex up)
-		return sdEqTriangle(vec2(p.x, -p.y+0.12), 0.62) - 0.24
+		// 9: wedge (plump onigiri rounded triangle, apex up, calibrated to rotated bbox center)
+		q := p + vec2(-0.085, 0.063)
+		return sdEqTriangle(vec2(q.x, -q.y+0.18), 0.62) - 0.24
 	}
 	if idx == 10 {
-		// 10: house (cozy pitched-roof house)
+		// 10: house (cozy pitched-roof house, bbox centered)
 		return sdHouseUnit(p)
 	}
 	if idx == 11 {
@@ -365,18 +376,21 @@ func evalShapeSDF(p vec2, idx int) float {
 	return sdRhombus(p, vec2(0.66, 0.76)) - 0.16
 }
 
-func shapeField(p vec2, idx int, totalRoll, scale, sx, sy, cosYaw, cosPitch float) float {
-	q := p
-	// Undo 3D foreshortening
-	q.x /= max(cosYaw, 0.68)
-	q.y /= max(cosPitch, 0.68)
-	// Undo breathing squash/stretch
+// shapeFieldPersp evaluates the 2D shape SDF under true 3D pinhole perspective projection:
+// depth z(p) = p.x*sin(yaw) - p.y*sin(pitch), denom = clamp(1 - k_persp*z, 0.72, 1.32),
+// creating genuine near-larger / far-smaller trapezoidal foreshortening on rotation.
+func shapeFieldPersp(p vec2, idx int, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch float) float {
+	const kPersp = 0.26
+	z := p.x*sinYaw - p.y*sinPitch
+	denom := clamp(1.0-kPersp*z, 0.72, 1.32)
+	q := p / denom
+	q.x /= max(cosYaw, 0.78)
+	q.y /= max(cosPitch, 0.78)
 	q.x /= max(sx, 0.5)
 	q.y /= max(sy, 0.5)
-	// Apply shape roll
 	q = rot2(q, -totalRoll)
 	invScale := 1.0 / max(scale, 0.01)
-	return evalShapeSDF(q*invScale, idx) * scale
+	return evalShapeSDF(q*invScale, idx) * scale * denom
 }
 
 func evalOneEye(p vec2, halfW, halfH, mode, side float) float {
@@ -427,80 +441,33 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	dipSize := BodyXform.w
 	totalRoll := RestRoll + dynRoll
 
+	sinYaw := sin(yaw)
 	cosYaw := cos(yaw)
+	sinPitch := sin(pitch)
 	cosPitch := cos(pitch)
 
-	// True 3D Z-axis extrusion vector: resting subtle down-right depth opposite upper-left key light
-	// plus dynamic perspective shift as head rotates by (yaw, pitch).
-	smallGuard := 1.0
-	if dipSize <= 24.5 {
-		smallGuard = 0.82
-	}
-	extrude := (vec2(0.038, 0.084) + vec2(-sin(yaw), sin(pitch))*0.24) * scale * smallGuard
+	// Front face under true 3D perspective projection (exact 0 offset at rest)
+	dFront := shapeFieldPersp(uv, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch)
 
-	// Front face SDF
-	dFront := shapeField(uv, idx, totalRoll, scale, sx, sy, cosYaw, cosPitch)
-
-	// Swept 5-tap solid 3D extruded side wall SDF
-	dSide := dFront
-	for i := 1; i <= 5; i++ {
-		t := float(i) * 0.2
-		dt := shapeField(uv-extrude*t, idx, totalRoll, scale, sx, sy, cosYaw, cosPitch)
-		if dt < dSide {
-			dSide = dt
+	// Same-color Z-axis rounded volume envelope union (V5.10 §一.2):
+	// Zero offset at yaw=0, pitch=0; smoothly rounds out back volume on head rotation.
+	extrude := vec2(-sinYaw, sinPitch) * (0.18 * scale)
+	dOuter := dFront
+	if dot(extrude, extrude) > 0.000001 {
+		for i := 1; i <= 5; i++ {
+			t := float(i) * 0.2
+			// Gentle 2.5% rounded rear bevel taper along Z depth
+			bevelInset := (0.025 * scale) * t * t
+			dt := shapeFieldPersp(uv-extrude*t, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + bevelInset
+			if dt < dOuter {
+				dOuter = dt
+			}
 		}
 	}
 
-	dOuter := min(dFront, dSide)
-	outerAlpha := smoothstep(aa*1.15, -aa*1.15, dOuter)
-	frontAlpha := smoothstep(aa*1.05, -aa*1.05, dFront)
+	outerAlpha := smoothstep(aa*1.10, -aa*1.10, dOuter)
 
-	// Soft-clay rim color (softened ~25% contrast at <=24px per V5.10 §三.3)
-	rimBase := RimCol.rgb
-	if dipSize <= 24.5 {
-		rimBase = mix(rimBase, FrontCol.rgb, 0.25)
-	}
-
-	// Fixed top-left key light L = normalize(-0.38, -0.52, 0.76) (V5.10 §一.4)
-	L := normalize(vec3(-0.38, -0.52, 0.76))
-
-	// Front face pillow normal via central differences
-	eps := max(aa*1.5, 0.012*scale)
-	gx := shapeField(uv+vec2(eps, 0.0), idx, totalRoll, scale, sx, sy, cosYaw, cosPitch) -
-		shapeField(uv-vec2(eps, 0.0), idx, totalRoll, scale, sx, sy, cosYaw, cosPitch)
-	gy := shapeField(uv+vec2(0.0, eps), idx, totalRoll, scale, sx, sy, cosYaw, cosPitch) -
-		shapeField(uv-vec2(0.0, eps), idx, totalRoll, scale, sx, sy, cosYaw, cosPitch)
-	grad := vec2(gx, gy)
-	gLen := length(grad)
-	if gLen > 0.0001 {
-		grad /= gLen
-	}
-
-	// Velvety soft-clay cushion bevel + gentle global dome
-	bevelW := 0.28 * scale
-	edge := clamp(-dFront/max(bevelW, 0.01), 0.0, 1.0)
-	bevelSlope := (1.0 - edge) * (1.0 - edge) * 0.68
-	nxy := grad*bevelSlope + (uv/max(scale, 0.01))*0.24 + vec2(sin(yaw), -sin(pitch))*0.30
-	nz := sqrt(max(0.12, 1.0-min(dot(nxy, nxy), 0.88)))
-	N := normalize(vec3(nxy, nz))
-
-	// Half-Lambert soft-clay shading (10-14% soft highlight lift, 6-8% bevel AO, zero plastic specular)
-	hl := dot(N, L)*0.5 + 0.5
-	hiFactor := smoothstep(0.46, 0.96, hl) * 0.78
-	shadeFactor := smoothstep(0.52, 0.12, hl) * (0.14 + (1.0-edge)*0.12)
-	frontRGB := mix(FrontCol.rgb, HighCol.rgb, hiFactor)
-	frontRGB = mix(frontRGB, rimBase, shadeFactor)
-
-	// Side-wall 3D rim shading with subtle bevel AO right below front edge
-	sideShade := clamp(dot(normalize(vec3(grad, 0.25)), L)*0.5+0.5, 0.0, 1.0)
-	sideRGB := mix(rimBase*0.90, mix(rimBase, FrontCol.rgb, 0.24), sideShade)
-	creaseAO := 1.0 - 0.08*smoothstep(0.08*scale, 0.0, max(dFront, 0.0))
-	sideRGB *= creaseAO
-
-	bodyRGB := mix(sideRGB, frontRGB, frontAlpha)
-
-	// --- Dual upright vertical pill eyes (V5.10 §一.5) ---
-	// Visual diameter D_uv ~= 1.84 * scale
+	// --- Dual upright vertical pill eyes on convex 3D front surface (V5.10 §一.2) ---
 	dUV := 1.84 * scale
 	canvasDip := max(RingParams.w, max(dipSize, 1.0))
 
@@ -514,22 +481,36 @@ func Fragment(dst vec4, pos vec2) vec4 {
 
 	gazeX := EyeAnchor.z
 	gazeY := EyeAnchor.w
-	// Curved 3D eye lead up to 13% of D/2
+	// Curved 3D front-surface spherical lead up to 13% of D/2
 	eyeLead := vec2(gazeX, gazeY) * (0.13 * 0.5 * dUV)
 	// Anchor offset (in upright space, gently scaled with body squash)
 	anchor := vec2(EyeAnchor.x*sx, EyeAnchor.y*sy) * dUV
 	// Eyes stay UPRIGHT (not tilted by static RestRoll), only follow dynamic mood/hover roll!
 	ePos := rot2(uv-anchor-eyeLead, -dynRoll)
 
-	halfGap := 0.5 * eyeGap * max(cosYaw, 0.72)
-	absG := abs(gazeX)
-	nearScaleX := max(0.86, cosYaw)
-	farScaleX := max(0.78, cosYaw*(1.0-0.12*absG))
+	halfGap := 0.5 * eyeGap * max(0.78, cosYaw)
+	absGX := abs(gazeX)
+	absGY := abs(gazeY)
+
+	// X-axis near/far perspective foreshortening (near eye opens slightly, far eye compresses toward cheek)
+	nearScaleX := max(0.90, cosYaw*(1.0+0.06*absGX))
+	farScaleX := max(0.78, cosYaw*(1.0-0.14*absGX))
 	leftScaleX := nearScaleX
 	rightScaleX := farScaleX
 	if gazeX < 0.0 {
 		leftScaleX = farScaleX
 		rightScaleX = nearScaleX
+	}
+
+	// Y-axis pitch perspective compression + subtle near/far vertical taper
+	pitchScaleY := max(0.84, cosPitch*(1.0-0.08*absGY))
+	nearScaleY := pitchScaleY * (1.0 + 0.03*absGX)
+	farScaleY := pitchScaleY * (1.0 - 0.04*absGX)
+	leftScaleY := nearScaleY
+	rightScaleY := farScaleY
+	if gazeX < 0.0 {
+		leftScaleY = farScaleY
+		rightScaleY = nearScaleY
 	}
 
 	eyeOpen := max(EyeParams.x, 0.05)
@@ -539,17 +520,19 @@ func Fragment(dst vec4, pos vec2) vec4 {
 
 	leftHalfW := 0.5 * eyeW * eScaleW * leftScaleX
 	rightHalfW := 0.5 * eyeW * eScaleW * rightScaleX
-	eyeHalfH := 0.5 * eyeH * eScaleH * eyeOpen
+	leftHalfH := 0.5 * eyeH * eScaleH * eyeOpen * leftScaleY
+	rightHalfH := 0.5 * eyeH * eScaleH * eyeOpen * rightScaleY
 
-	dEyeL := evalOneEye(ePos-vec2(-halfGap, 0.0), leftHalfW, eyeHalfH, eMode, -1.0)
-	dEyeR := evalOneEye(ePos-vec2(halfGap, 0.0), rightHalfW, eyeHalfH, eMode, 1.0)
+	dEyeL := evalOneEye(ePos-vec2(-halfGap, 0.0), leftHalfW, leftHalfH, eMode, -1.0)
+	dEyeR := evalOneEye(ePos-vec2(halfGap, 0.0), rightHalfW, rightHalfH, eMode, 1.0)
 	dEyes := min(dEyeL, dEyeR)
-	eyeAlpha := smoothstep(aa*1.05, -aa*1.05, dEyes) * frontAlpha
+	eyeAlpha := smoothstep(aa*1.05, -aa*1.05, dEyes) * outerAlpha
 
-	finalRGB := mix(bodyRGB, EyeCol.rgb, eyeAlpha)
+	// 100% pure uniform flat FrontCol fill + pure EyeCol eyes (zero lighting/gradient/dark rim)
+	finalRGB := mix(FrontCol.rgb, EyeCol.rgb, eyeAlpha)
 	finalAlpha := outerAlpha
 
-	// Optional SDF-following outer contour ring for picker hover/selected state (V5.10 §六.1)
+	// Optional SDF-following outer contour ring for picker hover/selected state (V5.10 §五.1)
 	if RingParams.x > 0.001 {
 		ringGap := RingParams.y
 		halfStroke := RingParams.z * 0.5
@@ -579,8 +562,6 @@ var (
 	uBot3DEyeParams  = botAvatar3DShader.Uniform("EyeParams")
 	uBot3DRingParams = botAvatar3DShader.Uniform("RingParams")
 	uBot3DFrontCol   = botAvatar3DShader.Uniform("FrontCol")
-	uBot3DHighCol    = botAvatar3DShader.Uniform("HighCol")
-	uBot3DRimCol     = botAvatar3DShader.Uniform("RimCol")
 	uBot3DEyeCol     = botAvatar3DShader.Uniform("EyeCol")
 	uBot3DRingCol    = botAvatar3DShader.Uniform("RingCol")
 )
@@ -734,8 +715,6 @@ func fillBot3DUniforms(vals *shader.Values, pose bot3DPose) {
 		Vec4(uBot3DEyeParams, eyeOpen, eyeW, eyeH, pose.EyeMode).
 		Vec4(uBot3DRingParams, ringAlpha, ringGapUV, ringStrokeUV, canvasDip).
 		Color(uBot3DFrontCol, mat.Front).
-		Color(uBot3DHighCol, mat.Highlight).
-		Color(uBot3DRimCol, mat.Rim).
 		Color(uBot3DEyeCol, mat.Eye).
 		Color(uBot3DRingCol, ringCol)
 }
@@ -787,6 +766,8 @@ func ResetBotAvatar3DCache() {
 	bot3DCacheHits.Store(0)
 	bot3DCacheMisses.Store(0)
 	bot3DLiveShaderDraws.Store(0)
+	bot3DIdleTimersScheduled.Store(0)
+	bot3DLastAnimFPS.Store(0)
 }
 
 func (c *bot3DCanvasLRU) getOrDraw(p *ui.Painter, pose bot3DPose, mood BotAvatarMood, canvasPx int) *ui.Bitmap {
@@ -1176,7 +1157,7 @@ func renderBot3DAppearancePicker(
 										s.MaxWidth(s.Fill),
 										s.MaxHeight(s.Fill),
 										s.Radius(999),
-										s.Background(botIconColorForID(sw.ID)),
+										s.Background(bot3DBodyColorForID(sw.ID)),
 										s.BorderWidth(1),
 										s.BorderColor(s.LightDark(s.RGBA(0, 0, 0, 0.12), s.RGBA(255, 255, 255, 0.16))),
 									)
@@ -1199,18 +1180,9 @@ func renderBot3DAppearancePicker(
 	})
 }
 
-// bot3DSwatchColorHex returns the calibrated Front color hex for a color ID (used in tests).
+// bot3DSwatchColorHex returns the calibrated Front color hex directly from bot3DPalette (single source of truth).
 func bot3DSwatchColorHex(colorID string, dark bool) string {
 	norm := strings.ToLower(strings.TrimSpace(colorID))
-	p := lookupBotColorPreset(norm)
-	if dark {
-		if p.ID == "graphite" {
-			return "#E6E6E6"
-		}
-		return p.DarkIconHex
-	}
-	if p.ID == "graphite" {
-		return "#1F1F1F"
-	}
-	return p.LightHex
+	mat := lookupBot3DMaterial(norm, dark)
+	return mat.FrontHex
 }

@@ -86,6 +86,7 @@ func (volumetric3DBotAvatarRenderer) Render(props BotAvatarProps) ui.Element {
 		return renderBotAvatarLive(botAvatarLiveOpts{
 			Shell:         props.Shell,
 			BotID:         props.BotID,
+			Scene:         props.Scene,
 			GetIcon:       getIcon,
 			GetColor:      getColor,
 			DipSize:       boxSize,

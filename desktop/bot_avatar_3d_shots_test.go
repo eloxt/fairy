@@ -8,6 +8,9 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
 func saveTesterPNG(t *testing.T, tt *ui.Tester, dir, name string) {
@@ -88,8 +91,8 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 
 		tt := ui.NewTester(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(18), s.Gap(16), s.Background(s.Hex("#ECECEC"))).Children(func() {
-				renderPanel(false, "Fairy V2.17 — 14 3D Bot Shapes (Light Theme · 68px @2x)")
-				renderPanel(true, "Fairy V2.17 — 14 3D Bot Shapes (Dark Theme · 68px @2x · Graphite Flip on Clover)")
+				renderPanel(false, "Fairy V2.17.1 — 14 Flat Solid 3D Bot Shapes (Light · 68px @2x)")
+				renderPanel(true, "Fairy V2.17.1 — 14 Flat Solid 3D Bot Shapes (Dark · 68px @2x · Pure White Graphite Flip)")
 			})
 		}, 820, 620)
 		tt.SetScale(2)
@@ -134,8 +137,8 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 
 		tt := ui.NewTester(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(18), s.Gap(16), s.Background(s.Hex("#ECECEC"))).Children(func() {
-				renderColorPanel(false, "Fairy V2.17 — 11-Color V5.10 Palette (Light Theme · Soft Clay + White Pill Eyes)")
-				renderColorPanel(true, "Fairy V2.17 — 11-Color V5.10 Palette (Dark Theme · Graphite Silver Body + #181818 Eyes)")
+				renderColorPanel(false, "Fairy V2.17.1 — 11 Vivid Solid Colors (Light · Pure Flat Fill + White Pill Eyes)")
+				renderColorPanel(true, "Fairy V2.17.1 — 11 Vivid Solid Colors (Dark · Graphite #FFFFFF + #181818 Eyes)")
 			})
 		}, 880, 520)
 		tt.SetScale(2)
@@ -205,7 +208,7 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 
 				// Bottom: 5 Hover 3D Gaze Directions
 				ui.Column().Style(s.Width(s.Fill), s.Padding(16, 20), s.Gap(12), s.Radius(16), s.Background(s.Hex("#FFFFFF"))).Children(func() {
-					ui.Text("3D Hover Gaze Tracking (±20° Yaw/Pitch · Curved Eye Lead · Perspective Foreshortening · Dynamic Rim)").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#171717")))
+					ui.Text("True 3D Perspective Morphing (±20° Yaw/Pitch · Flat Solid Fill · Z-Volume Envelope · X/Y Eye Foreshortening)").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#171717")))
 					ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween)).Children(func() {
 						for _, gd := range gazeDefs {
 							item := gd
@@ -259,7 +262,7 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(18), s.Gap(16), s.Background(s.Hex("#ECECEC"))).Children(func() {
 				// Top: Size ladder (16px..96px)
 				ui.Column().Style(s.Width(s.Fill), s.Padding(16, 20), s.Gap(12), s.Radius(16), s.Background(s.Hex("#FFFFFF"))).Children(func() {
-					ui.Text("Size Ladder (16px–96px · <=24px Eye Legibility Guard & Softened Rim · Rim-Free)").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#171717")))
+					ui.Text("Size Ladder (16px–96px · <=24px Eye Legibility Guard · Flat Solid Fill · Rim-Free)").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#171717")))
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.End), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 						for _, sz := range sizes {
 							item := sz
@@ -327,7 +330,7 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 											s.MaxWidth(s.Fill),
 											s.MaxHeight(s.Fill),
 											s.Radius(999),
-											s.Background(s.Hex(sw.DarkIconHex)),
+											s.Background(lookupBot3DMaterial(sw.ID, true).Front),
 											s.BorderWidth(1),
 											s.BorderColor(s.RGBA(255, 255, 255, 0.16)),
 										)
@@ -345,5 +348,171 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 		_ = tt.Hover("头像 闪星")
 		tt.Frame()
 		saveTesterPNG(t, tt, outDir, "04_size_ladder_and_picker.png")
+	})
+
+	// 5. 05_perspective_3x3_morphing.png: Single-shape 3x3 (center + 8 directions at ±20°) true 3D perspective morphing
+	t.Run("05_perspective_3x3_morphing", func(t *testing.T) {
+		ResetBotAvatar3DCache()
+		dirs := [3][3]struct {
+			label  string
+			gx, gy float32
+		}{
+			{{"↖ Up-Left", -0.85, -0.85}, {"↑ Up", 0, -1.0}, {"↗ Up-Right", 0.85, -0.85}},
+			{{"← Left", -1.0, 0}, {"• Center (0°,0°)", 0, 0}, {"→ Right", 1.0, 0}},
+			{{"↙ Down-Left", -0.85, 0.85}, {"↓ Down", 0, 1.0}, {"↘ Down-Right", 0.85, 0.85}},
+		}
+		renderGrid := func(title, shapeID, colorID string, dark bool) {
+			bg := s.Hex("#FFFFFF")
+			fg := s.Hex("#171717")
+			sub := s.Hex("#737373")
+			if dark {
+				bg = s.Hex("#141414")
+				fg = s.Hex("#F2F2F2")
+				sub = s.Hex("#999999")
+			}
+			ui.Column().Style(s.Width(390), s.Padding(16, 18), s.Gap(10), s.Radius(16), s.Background(bg)).Children(func() {
+				ui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(fg))
+				for r := 0; r < 3; r++ {
+					row := r
+					ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+						for c := 0; c < 3; c++ {
+							cell := dirs[row][c]
+							ui.Column().Style(s.Width(108), s.Align(s.Center), s.Gap(4)).Children(func() {
+								box := ui.Box().Style(s.Size(88))
+								box.Draw(func(p *ui.Painter, rect ui.Rect) {
+									pose := defaultBot3DPose(shapeID, colorID, dark, 84, 88)
+									pose.GazeX = cell.gx
+									pose.GazeY = cell.gy
+									pose.YawDeg = cell.gx * 20.0
+									pose.PitchDeg = -cell.gy * 20.0
+									pose.DynRollDeg = cell.gx * 4.0
+									vals := botAvatar3DShader.NewValues()
+									drawBot3DLive(p, rect, vals, pose)
+								})
+								ui.Text(cell.label).Style(s.FontSize(10.5), s.TextColor(sub), s.SingleLine(true))
+							})
+						}
+					})
+				}
+			})
+		}
+
+		tt := ui.NewTester(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(18), s.Gap(16), s.Background(s.Hex("#ECECEC"))).Children(func() {
+				renderGrid("3×3 True 3D Perspective (square · sky · Light)", "square", "sky", false)
+				renderGrid("3×3 True 3D Perspective (clover · graphite · Dark)", "clover", "graphite", true)
+			})
+		}, 832, 420)
+		tt.SetScale(2)
+		tt.Frame()
+		saveTesterPNG(t, tt, outDir, "05_perspective_3x3_morphing.png")
+	})
+
+	// 6. 06_workspace_centering_light_dark.png: Real Sidebar + Chat Empty 64px Hero + Inspector 64px Hero + 332px Popover
+	for _, theme := range []struct {
+		name string
+		dark bool
+		file string
+	}{
+		{"light", false, "06_workspace_centering_light.png"},
+		{"dark", true, "07_workspace_centering_dark.png"},
+	} {
+		tc := theme
+		t.Run(tc.name, func(t *testing.T) {
+			ResetBotAvatar3DCache()
+			app := model.NewAppState(nil, nil, nil)
+			app.SetDispatch(func(fn func()) { fn() })
+			bots := []protocol.BotDTO{
+				{ID: "b-fairy", Name: "Fairy", AvatarIcon: "clover", AvatarColor: "graphite", IsPinned: true, PinnedOrder: 0},
+				{ID: "b-code", Name: "代码助手", AvatarIcon: "square", AvatarColor: "sky", IsPinned: true, PinnedOrder: 1},
+				{ID: "b-write", Name: "灵感写作", AvatarIcon: "flower", AvatarColor: "rose", IsPinned: true, PinnedOrder: 2},
+				{ID: "b-read", Name: "深度阅读", AvatarIcon: "teardrop", AvatarColor: "emerald", LastMessagePreview: "已完成 PDF 摘要整理"},
+				{ID: "b-data", Name: "数据分析", AvatarIcon: "hex", AvatarColor: "violet", LastMessagePreview: "图表已生成，点击查看"},
+				{ID: "b-plan", Name: "行程管家", AvatarIcon: "cloud", AvatarColor: "amber", LastMessagePreview: "明天 09:30 有项目评审"},
+			}
+			app.Bots.Set(bots)
+			app.SelectedBotID.Set("b-fairy")
+			sh := NewShellUI(app)
+			sh.App.SidebarWidth.Set(260)
+			bindings := mainWindowChatBindings(sh)
+			bindings.InspectorOpen.Set(true)
+			bindings.InspectorTab.Set(InspectorTabMemory)
+			botIDMemo := ui.NewMemo(func() string { return "b-fairy" })
+			inspW := ui.NewMemo(func() float32 { return 340 })
+
+			tt := ui.NewTester(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					renderSidebar(sh)
+					ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+						renderChatTimeline(sh, bots[0], bindings)
+					})
+					renderInspectorForBot(sh, botIDMemo, bindings, inspW, false, false, ui.NewSignal(false))
+				})
+			}, 1100, 680)
+			tt.SetScale(2)
+			tt.SetDark(tc.dark)
+			tt.SetReduceMotion(true)
+			tt.Frame()
+			// Hover the Inspector Hero button so its 66x66 rounded selection border is visible around the centered 64x64 avatar!
+			_ = tt.Hover("更换头像与颜色")
+			tt.Frame()
+			saveTesterPNG(t, tt, outDir, tc.file)
+		})
+	}
+
+	// 7. 08_inspector_popover_and_new_bot_dialog.png: Real Inspector 332px Popover + New Bot 96px Dialog
+	t.Run("08_inspector_popover_light", func(t *testing.T) {
+		ResetBotAvatar3DCache()
+		app := model.NewAppState(nil, nil, nil)
+		app.SetDispatch(func(fn func()) { fn() })
+		bot := protocol.BotDTO{ID: "b-pop", Name: "代码助手", AvatarIcon: "square", AvatarColor: "sky"}
+		app.Bots.Set([]protocol.BotDTO{bot})
+		sh := NewShellUI(app)
+		bindings := mainWindowChatBindings(sh)
+		bindings.InspectorOpen.Set(true)
+		bindings.InspectorTab.Set(InspectorTabMemory)
+		botIDMemo := ui.NewMemo(func() string { return bot.ID })
+		inspW := ui.NewMemo(func() float32 { return 340 })
+
+		tt := ui.NewTester(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Justify(s.End)).Children(func() {
+				renderInspectorForBot(sh, botIDMemo, bindings, inspW, false, false, ui.NewSignal(false))
+			})
+		}, 420, 460)
+		tt.SetScale(2)
+		tt.SetReduceMotion(true)
+		tt.Frame()
+		_ = tt.Click("更换头像与颜色")
+		tt.Frame()
+		saveTesterPNG(t, tt, outDir, "08_inspector_popover_light.png")
+	})
+
+	t.Run("09_new_bot_dialog_light_dark", func(t *testing.T) {
+		for _, tc := range []struct {
+			dark bool
+			file string
+		}{
+			{false, "09_new_bot_dialog_light.png"},
+			{true, "10_new_bot_dialog_dark.png"},
+		} {
+			ResetBotAvatar3DCache()
+			app := model.NewAppState(nil, nil, nil)
+			app.SetDispatch(func(fn func()) { fn() })
+			sh := NewShellUI(app)
+			sh.NewBotDialogOpen.Set(true)
+			tt := ui.NewTester(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					renderNewBotDialog(sh)
+				})
+			}, 540, 620)
+			tt.SetScale(2)
+			tt.SetDark(tc.dark)
+			tt.SetReduceMotion(true)
+			tt.Frame()
+			_ = tt.Click("头像 四叶草")
+			_ = tt.Click("颜色 晴空蓝")
+			tt.Frame()
+			saveTesterPNG(t, tt, outDir, tc.file)
+		}
 	})
 }
