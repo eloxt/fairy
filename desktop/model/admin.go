@@ -454,3 +454,125 @@ func (s *AppState) PreviewAdminSystemPrompt(ctx context.Context, req protocol.Pr
 	}
 	return s.Client.AdminPreviewSystemPrompt(reqCtx, req)
 }
+
+// --- V2.15: Dedicated Decision API Configuration ---
+
+// CloneDecisionConfigDTO returns a deep copy of src (or nil when src is nil).
+func CloneDecisionConfigDTO(src *protocol.DecisionConfigDTO) *protocol.DecisionConfigDTO {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.UpdatedAt != nil {
+		t := *src.UpdatedAt
+		cp.UpdatedAt = &t
+	}
+	return &cp
+}
+
+// AdminGetDecisionConfig fetches GET /v1/admin/decision-config.
+func (c *Client) AdminGetDecisionConfig(ctx context.Context) (protocol.DecisionConfigDTO, error) {
+	var out protocol.DecisionConfigDTO
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/admin/decision-config", nil, true, &out); err != nil {
+		return protocol.DecisionConfigDTO{}, err
+	}
+	return *CloneDecisionConfigDTO(&out), nil
+}
+
+// AdminUpdateDecisionConfig saves PUT /v1/admin/decision-config.
+func (c *Client) AdminUpdateDecisionConfig(ctx context.Context, req protocol.UpdateDecisionConfigRequest) (protocol.DecisionConfigDTO, error) {
+	var out protocol.DecisionConfigDTO
+	if err := c.doJSON(ctx, http.MethodPut, "/v1/admin/decision-config", req, true, &out); err != nil {
+		return protocol.DecisionConfigDTO{}, err
+	}
+	return *CloneDecisionConfigDTO(&out), nil
+}
+
+// AdminTestDecisionConfig sends POST /v1/admin/decision-config/test (does not persist or bill).
+func (c *Client) AdminTestDecisionConfig(ctx context.Context, req protocol.TestDecisionConfigRequest) (protocol.TestDecisionConfigResponse, error) {
+	var out protocol.TestDecisionConfigResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/admin/decision-config/test", req, true, &out); err != nil {
+		return protocol.TestDecisionConfigResponse{}, err
+	}
+	return out, nil
+}
+
+// LoadAdminDecisionConfig fetches GET /v1/admin/decision-config and updates AppState.AdminDecisionConfig on the UI thread.
+func (s *AppState) LoadAdminDecisionConfig(ctx context.Context) (protocol.DecisionConfigDTO, error) {
+	if s.Client == nil {
+		return protocol.DecisionConfigDTO{}, errors.New("未连接到服务器")
+	}
+	authGen := s.currentAuthGen()
+	uid, connGen := s.currentConnGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.DecisionConfigDTO{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	dto, err := s.Client.AdminGetDecisionConfig(reqCtx)
+	if err != nil {
+		return protocol.DecisionConfigDTO{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
+		return dto, nil
+	}
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
+			return
+		}
+		if s.AdminDecisionConfig != nil {
+			s.AdminDecisionConfig.Set(CloneDecisionConfigDTO(&dto))
+		}
+	})
+	return dto, nil
+}
+
+// SaveAdminDecisionConfig saves PUT /v1/admin/decision-config and updates AppState.AdminDecisionConfig on the UI thread.
+func (s *AppState) SaveAdminDecisionConfig(ctx context.Context, req protocol.UpdateDecisionConfigRequest) (protocol.DecisionConfigDTO, error) {
+	if s.Client == nil {
+		return protocol.DecisionConfigDTO{}, errors.New("未连接到服务器")
+	}
+	authGen := s.currentAuthGen()
+	uid, connGen := s.currentConnGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.DecisionConfigDTO{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	updated, err := s.Client.AdminUpdateDecisionConfig(reqCtx, req)
+	if err != nil {
+		return protocol.DecisionConfigDTO{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
+		return updated, nil
+	}
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
+			return
+		}
+		if s.AdminDecisionConfig != nil {
+			s.AdminDecisionConfig.Set(CloneDecisionConfigDTO(&updated))
+		}
+	})
+	return updated, nil
+}
+
+// TestAdminDecisionConfig sends POST /v1/admin/decision-config/test without mutating AppState.AdminDecisionConfig.
+func (s *AppState) TestAdminDecisionConfig(ctx context.Context, req protocol.TestDecisionConfigRequest) (protocol.TestDecisionConfigResponse, error) {
+	if s.Client == nil {
+		return protocol.TestDecisionConfigResponse{}, errors.New("未连接到服务器")
+	}
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.TestDecisionConfigResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	return s.Client.AdminTestDecisionConfig(reqCtx, req)
+}

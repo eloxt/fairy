@@ -224,7 +224,7 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 		}
 	}
 
-	// 2. Admin Models tab: verify V5.7 Group 2 title, 3 slots, subtitles, differentiated empty labels (AC-1)
+	// 2. Admin Models tab: verify V5.8 Group 2 clean 2 slots + subtitles
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabModels)
 	tt.Advance(250 * time.Millisecond)
@@ -232,33 +232,35 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 	if tt.HasText("后台任务模型") {
 		t.Fatalf("Group 2 must be renamed from 后台任务模型 to 辅助模型")
 	}
+	if tt.HasText("未单独指定（借用记忆提取模型 / 未配则跳过）") {
+		t.Fatalf("V5.8 Group 2 must NOT render retired 决策模型 dropdown empty label")
+	}
 	for _, want := range []string{
 		"辅助模型",
-		"决策模型",
-		"用于话题切段判断、搜索改写等主链路快速决策（未单独指定时优先借用记忆提取模型，均未指定则跳过）",
-		"未单独指定（借用记忆提取模型 / 未配则跳过）",
 		"记忆提取模型",
-		"用于后台自动提炼记忆与睡眠整理",
+		"用于后台自动提炼记忆、睡眠整理，以及跨段检索查询改写（未启用独立决策模型时兼任空闲话题路由；查询改写与话题路由仅在显式指定模型时生效）",
 		"GPT-4o mini · OpenAI 兼容",
 		"上下文压缩模型",
 		"用于长对话上下文压缩、空闲话题摘要预热与归档总结",
 		"未单独指定（压缩跟随主模型 / 后台摘要不回退主模型）",
+		"决策模型",
+		"启用独立决策模型",
 	} {
 		if !tt.HasText(want) {
-			t.Fatalf("Admin Models missing V5.7 text %q, texts=%v", want, tt.Texts())
+			t.Fatalf("Admin Models missing V5.8 text %q, texts=%v", want, tt.Texts())
 		}
 	}
 	if tt.HasText("已停用") || tt.HasText("指向的模型已不存在或不可用") {
 		t.Fatalf("inactive backup chat model must NOT trigger disabled/invalid warning, texts=%v", tt.Texts())
 	}
 
-	// Optional Light theme screenshot export (3 slots normal state)
+	// Optional Light theme screenshot export
 	shotsDir := os.Getenv("FAIRY_V212_SHOTS_DIR")
-	saveVisualShotIfRequested(t, shotsDir, "01-admin-models-3slots-light.png", tt.Image())
+	saveVisualShotIfRequested(t, shotsDir, "01-admin-models-2slots-light.png", tt.Image())
 
-	// 3. Select inactive backup model for Decision slot -> verifies sparse PATCH (AC-2)
-	if err := tt.Click("决策模型"); err != nil {
-		t.Fatalf("open 决策模型 select: %v", err)
+	// 3. Select inactive backup model for Context Compact slot -> verifies sparse PATCH
+	if err := tt.Click("上下文压缩模型"); err != nil {
+		t.Fatalf("open 上下文压缩模型 select: %v", err)
 	}
 	if err := tt.Click("GPT-6 Luna Decision · OpenAI 兼容"); err != nil {
 		t.Fatalf("pick GPT-6 Luna Decision: %v", err)
@@ -273,76 +275,76 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 		cfg := app.AdminSettings.Peek()
 		if n >= 1 &&
 			tt.HasText("已保存") &&
-			cfg != nil && cfg.DecisionModelID != nil && *cfg.DecisionModelID == "m-dec" {
+			cfg != nil && cfg.ContextCompactModelID != nil && *cfg.ContextCompactModelID == "m-dec" {
 			synced = true
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !synced {
-		t.Fatalf("timed out waiting for RunOnUI to persist AdminSettings(m-dec) and 已保存")
+		t.Fatalf("timed out waiting for RunOnUI to persist AdminSettings(compact=m-dec) and 已保存")
 	}
 	mu.Lock()
 	if len(patchReqs) != 1 {
 		mu.Unlock()
-		t.Fatalf("expected 1 sparse PATCH after changing decision slot, got %d", len(patchReqs))
+		t.Fatalf("expected 1 sparse PATCH after changing compact slot, got %d", len(patchReqs))
 	}
 	p0 := patchReqs[0]
 	mu.Unlock()
-	if p0.DecisionModelID == nil || *p0.DecisionModelID != "m-dec" || p0.ExtractModelID != nil || p0.ContextCompactModelID != nil {
-		t.Fatalf("expected sparse PATCH with ONLY DecisionModelID=m-dec, got %+v", p0)
+	if p0.ContextCompactModelID == nil || *p0.ContextCompactModelID != "m-dec" || p0.ExtractModelID != nil || p0.DecisionModelID != nil {
+		t.Fatalf("expected sparse PATCH with ONLY ContextCompactModelID=m-dec, got %+v", p0)
 	}
 
-	// 4. Delete confirmation dialog for single-slot & multi-slot references (AC-9)
+	// 4. Delete confirmation dialog for single-slot & 2-slot references (AC-11)
 	if err := tt.Click("删除 GPT-6 Luna Decision"); err != nil {
 		t.Fatalf("click delete on m-dec: %v", err)
 	}
 	tt.Frame()
-	wantSingleDel := "该模型正被「辅助模型」中的决策模型引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
+	wantSingleDel := "该模型正被「辅助模型」中的上下文压缩模型引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
 	if !tt.HasText(wantSingleDel) {
 		t.Fatalf("expected single-slot delete warning %q, texts=%v", wantSingleDel, tt.Texts())
 	}
 	_ = tt.Click("取消")
 	tt.Frame()
 
-	// Bind m-dec to BOTH 决策模型 and 记忆提取模型 -> check multi-slot concatenation order
+	// Bind m-dec to BOTH 记忆提取模型 and 上下文压缩模型 (plus residual legacy DecisionModelID which must be ignored)
 	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
-		DefaultChatModelID: strPtr("m-main"),
-		DecisionModelID:    strPtr("m-dec"),
-		ExtractModelID:     strPtr("m-dec"),
-		MemoryBudget:       protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+		DefaultChatModelID:    strPtr("m-main"),
+		DecisionModelID:       strPtr("m-dec"),
+		ExtractModelID:        strPtr("m-dec"),
+		ContextCompactModelID: strPtr("m-dec"),
+		MemoryBudget:          protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
 	})
 	tt.Frame()
 	if err := tt.Click("删除 GPT-6 Luna Decision"); err != nil {
-		t.Fatalf("click delete on m-dec (multi-slot): %v", err)
+		t.Fatalf("click delete on m-dec (2-slot): %v", err)
 	}
 	tt.Frame()
-	wantMultiDel := "该模型正被「辅助模型」中的决策模型、记忆提取模型引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
+	wantMultiDel := "该模型正被「辅助模型」中的记忆提取模型、上下文压缩模型引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
 	if !tt.HasText(wantMultiDel) {
-		t.Fatalf("expected multi-slot delete warning %q, texts=%v", wantMultiDel, tt.Texts())
+		t.Fatalf("expected 2-slot delete warning %q, texts=%v", wantMultiDel, tt.Texts())
 	}
 	_ = tt.Click("取消")
 	tt.Frame()
 
-	// 5. Dirty reference state in Dark mode: shows 已移除模型 + amber inline notice (AC-9)
+	// 5. Dirty reference state in Dark mode: shows 已移除模型 + amber inline notice for 记忆提取模型
 	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
 		DefaultChatModelID: strPtr("m-main"),
-		DecisionModelID:    strPtr("deleted-decision-uuid-404"),
-		ExtractModelID:     strPtr("m-ext"),
+		ExtractModelID:     strPtr("deleted-extract-uuid-404"),
 		MemoryBudget:       protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
 	})
 	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
 	tt.SetDark(true)
 	tt.Advance(250 * time.Millisecond)
 
-	wantAmber := "当前「决策模型」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。"
+	wantAmber := "当前「记忆提取模型」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。"
 	if !tt.HasText("已移除模型") || !tt.HasText(wantAmber) {
 		t.Fatalf("expected 已移除模型 and amber notice %q, texts=%v", wantAmber, tt.Texts())
 	}
-	if tt.HasText("deleted-decision-uuid-404") {
+	if tt.HasText("deleted-extract-uuid-404") {
 		t.Fatalf("must NEVER leak raw UUID in UI")
 	}
-	saveVisualShotIfRequested(t, shotsDir, "02-admin-models-3slots-dark-invalid.png", tt.Image())
+	saveVisualShotIfRequested(t, shotsDir, "02-admin-models-2slots-dark-invalid.png", tt.Image())
 
 	// Clearing dirty ref removes amber notice immediately
 	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
@@ -482,8 +484,7 @@ func TestHeadlessV57_PassiveHydrationEmitsZeroPatchRequests(t *testing.T) {
 
 	hydratedDTO := protocol.SystemSettingsDTO{
 		DefaultChatModelID:    strPtr("m-main"),
-		DecisionModelID:       strPtr("deleted-uuid-404"),
-		ExtractModelID:        strPtr("m-ext"),
+		ExtractModelID:        strPtr("deleted-uuid-404"),
 		ContextCompactModelID: strPtr("m-cmp"),
 		MemoryBudget:          protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
 	}
@@ -589,7 +590,7 @@ func TestHeadlessV57_PassiveHydrationEmitsZeroPatchRequests(t *testing.T) {
 		})
 	}()
 
-	wantAmber := "当前「决策模型」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。"
+	wantAmber := "当前「记忆提取模型」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。"
 	deadline := time.Now().Add(2 * time.Second)
 	hydrated := false
 	for time.Now().Before(deadline) {
@@ -622,8 +623,8 @@ func TestHeadlessV57_PassiveHydrationEmitsZeroPatchRequests(t *testing.T) {
 	if !tt.HasText("已移除模型") || !tt.HasText(wantAmber) {
 		t.Fatalf("expected 已移除模型 and amber banner %q, texts=%v", wantAmber, tt.Texts())
 	}
-	if !tt.HasText("GPT-4o mini · OpenAI 兼容") || !tt.HasText("GPT-4.1 mini · OpenAI 兼容") {
-		t.Fatalf("expected hydrated extract and compact slot labels, texts=%v", tt.Texts())
+	if !tt.HasText("GPT-4.1 mini · OpenAI 兼容") {
+		t.Fatalf("expected hydrated compact slot label, texts=%v", tt.Texts())
 	}
 	if tt.HasText("deleted-uuid-404") {
 		t.Fatalf("must NEVER leak raw UUID in UI")

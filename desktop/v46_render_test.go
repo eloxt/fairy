@@ -553,7 +553,7 @@ func TestHeadlessV46_AdminUnifiedModelCenterDiscoverLookupActivateAnd409(t *test
 			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
 		}
 		renderRootView(sh)
-	}, 1360, 920)
+	}, 1360, 1680)
 
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabModels)
@@ -902,7 +902,7 @@ func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
 			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
 		}
 		renderRootView(sh)
-	}, 1360, 920)
+	}, 1360, 1680)
 
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabModels)

@@ -141,6 +141,29 @@ func (s *Service) RecordUsage(ctx context.Context, in RecordInput) (store.UsageE
 				}
 			}
 		}
+	} else if in.CallType == store.CallTypeTopicRouting {
+		if rec, ok, err := s.store.GetSetting(ctx, config.SettingKeyDecisionConfig); err == nil && ok {
+			var decCfg config.StoredDecisionConfig
+			if json.Unmarshal(rec.ValueJSON, &decCfg) == nil {
+				p := decCfg.PriceInputMicros
+				if p < 0 {
+					p = 0
+				}
+				prices.InputMicros = p
+				prices.CacheReadMicros = p
+				prices.OutputMicros = 0
+				if provider == "" {
+					provider = strings.TrimSpace(decCfg.Protocol)
+				}
+				if modelName == "" {
+					if strings.TrimSpace(decCfg.DisplayName) != "" {
+						modelName = strings.TrimSpace(decCfg.DisplayName)
+					} else {
+						modelName = strings.TrimSpace(decCfg.ModelID)
+					}
+				}
+			}
+		}
 	}
 
 	costUSDMicros := protocol.CalculateCostUSDMicros(

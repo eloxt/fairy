@@ -655,8 +655,9 @@ func (r *QueryRewriter) resolveRewriteModel(ctx context.Context) (store.Model, b
 	if r == nil || r.store == nil {
 		return store.Model{}, false
 	}
-	// V2.12 strict red line: decision_model_id -> extract_model_id(compat) -> 0ms skip, NEVER main model.
-	return store.ResolveDecisionModel(ctx, r.store)
+	// V2.15 strict red line: explicit extract_model_id (compat: memory_extract_model) -> 0ms skip;
+	// NEVER calls dedicated decision_config and NEVER falls back to the main chat model.
+	return store.ResolveExplicitExtractModel(ctx, r.store)
 }
 
 func rewriteModelKey(m store.Model) string {

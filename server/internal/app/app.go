@@ -46,6 +46,7 @@ type Options struct {
 	ConnectorMCPSafety  *connector.MCPSafetyOverride
 	WebSearchHTTPClient *http.Client
 	WebFetchHTTPClient  *http.Client
+	DecisionClient      llm.DecisionClient
 	ClientToolsHubOpts  *clienttools.HubOptions
 	LegacyEagerTools    bool
 	Logger              *slog.Logger
@@ -126,6 +127,9 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	}
 	if opts.DiscoveryHTTPClient != nil {
 		adminSvc.SetDiscoveryHTTPClient(opts.DiscoveryHTTPClient)
+	}
+	if opts.DecisionClient != nil {
+		adminSvc.SetDecisionClient(opts.DecisionClient)
 	}
 	envSSRFPolicy := ResolveOutboundSSRFEnvPreset(cfg, logger)
 	adminSvc.SetOutboundSSRFEnvPreset(envSSRFPolicy)
@@ -216,6 +220,9 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	router := opts.LLMRouter
 	if router == nil {
 		router = llm.NewRouter(st, usageSvc, nil)
+	}
+	if opts.DecisionClient != nil {
+		router.SetDecisionClient(opts.DecisionClient)
 	}
 	router.SetSecretKey(cfg.JWTSecret)
 	router.SetStateCache(cache)

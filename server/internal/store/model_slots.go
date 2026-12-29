@@ -109,16 +109,14 @@ func resolveExplicitSlotModel(ctx context.Context, st Store, slot, canonicalKey,
 	return mod, true
 }
 
-// ResolveDecisionModel resolves the main-path fast decision model (idle topic routing, query rewrite):
-//  1. decision_model_id
-//  2. extract_model_id (compat: memory_extract_model)
-//  3. (Model{}, false) — 0ms skip; NEVER falls back to the active/default main chat model.
-func ResolveDecisionModel(ctx context.Context, st Store) (Model, bool) {
+// ResolveExplicitExtractModel resolves the explicitly configured auxiliary extraction model
+// (used by V2.8 memory_rewrite and as the V2.15 fallback for idle topic routing when dedicated
+// decision_config is disabled):
+//  1. extract_model_id (compat: memory_extract_model)
+//  2. (Model{}, false) — 0ms skip; NEVER reads deprecated decision_model_id and NEVER falls back to the main chat model.
+func ResolveExplicitExtractModel(ctx context.Context, st Store) (Model, bool) {
 	if st == nil {
 		return Model{}, false
-	}
-	if mod, ok := resolveExplicitSlotModel(ctx, st, SettingKeyDecisionModelID, SettingKeyDecisionModelID, ""); ok {
-		return mod, true
 	}
 	if mod, ok := resolveExplicitSlotModel(ctx, st, SettingKeyExtractModelID, SettingKeyExtractModelID, SettingKeyLegacyExtractModel); ok {
 		return mod, true

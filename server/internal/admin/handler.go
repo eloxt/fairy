@@ -48,6 +48,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("PATCH /v1/admin/system-settings", adminOnly(h.handleUpdateSettings))
 	mux.Handle("GET /v1/admin/embedding-config", adminOnly(h.handleGetEmbeddingConfig))
 	mux.Handle("PUT /v1/admin/embedding-config", adminOnly(h.handleUpdateEmbeddingConfig))
+	mux.Handle("GET /v1/admin/decision-config", adminOnly(h.handleGetDecisionConfig))
+	mux.Handle("PUT /v1/admin/decision-config", adminOnly(h.handleUpdateDecisionConfig))
+	mux.Handle("POST /v1/admin/decision-config/test", adminOnly(h.handleTestDecisionConfig))
 	mux.Handle("GET /v1/admin/settings/web-search", adminOnly(h.handleGetWebSearchConfig))
 	mux.Handle("PUT /v1/admin/settings/web-search", adminOnly(h.handleUpdateWebSearchConfig))
 	mux.Handle("POST /v1/admin/settings/web-search/test", adminOnly(h.handleTestWebSearch))
@@ -373,6 +376,43 @@ func (h *Handler) HandlePreviewSystemPrompt(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	resp, err := h.svc.PreviewSystemPrompt(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleGetDecisionConfig(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.GetDecisionConfig(r.Context())
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleUpdateDecisionConfig(w http.ResponseWriter, r *http.Request) {
+	var req protocol.UpdateDecisionConfigRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpdateDecisionConfig(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleTestDecisionConfig(w http.ResponseWriter, r *http.Request) {
+	var req protocol.TestDecisionConfigRequest
+	if err := httpx.DecodeOptionalJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.TestDecisionConfig(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

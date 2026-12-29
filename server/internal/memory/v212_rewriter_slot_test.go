@@ -57,17 +57,25 @@ func TestV212_QueryRewriter_DecisionSlotBillingCrossReplicaClearAndIsolation(t *
 		raw, _ := json.Marshal(v)
 		_, _ = st.SetSetting(ctx, k, raw)
 	}
+	// V2.15 AC-7: QueryRewriter uses explicit extract_model_id, ignoring deprecated decision_model_id
+	// and NEVER calling dedicated decision_config or main chat model.
 	setSlot(store.SettingKeyDecisionModelID, mDec1.ID)
 	setSlot(store.SettingKeyExtractModelID, mExt.ID)
+	// Also enable dedicated decision_config in store to prove QueryRewriter never touches it.
+	_, _ = st.SetSetting(ctx, "decision_config", json.RawMessage(`{"enabled":true,"protocol":"openai_decisions","model_id":"gpt-6-luna"}`))
 
-	var failDec1 atomic.Bool
+	var failExt atomic.Bool
 	var lastModelID atomic.Value
 	var lastDisableThinking atomic.Bool
+	var mainCalls atomic.Int32
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if req.Model.ID == "m-main" {
+			mainCalls.Add(1)
+		}
 		lastModelID.Store(req.Model.ID)
 		lastDisableThinking.Store(req.DisableThinking)
-		if req.Model.ID == mDec1.ID && failDec1.Load() {
+		if req.Model.ID == mExt.ID && failExt.Load() {
 			return llm.FakeStreamStep{Err: errors.New("upstream 503")}
 		}
 		return llm.FakeStreamStep{
@@ -75,20 +83,29 @@ func TestV212_QueryRewriter_DecisionSlotBillingCrossReplicaClearAndIsolation(t *
 			Usage:  llm.TokenUsage{InputTokens: 120, OutputTokens: 30},
 		}
 	}
+	var decisionAPICalls atomic.Int32
 	router := llm.NewRouter(st, nil, nil)
 	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.SetDecisionClient(fakeDecisionClientFunc(func(_ context.Context, _ llm.DecisionRequest) (llm.DecisionResponse, error) {
+		decisionAPICalls.Add(1)
+		return llm.DecisionResponse{}, errors.New("rewriter must never call decision API")
+	}))
 
 	curTime := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 	rw := NewQueryRewriter(st, router, usageSvc, cache)
 	rw.SetNowFunc(func() time.Time { return curTime })
 
-	// 1. AC-3: hits mDec1, DisableThinking=true, bills memory_rewrite to mDec1.
+	// 1. AC-7: hits mExt with DisableThinking=true, bills memory_rewrite to mExt, 0 calls to decision API.
 	res := rw.Rewrite(ctx, RewriteInput{
 		UserID:      "u1",
 		RawUserText: "上次那个方案后来怎么样了",
 	})
-	if !res.Rewritten || lastModelID.Load() != mDec1.ID || !lastDisableThinking.Load() {
-		t.Fatalf("expected rewrite via mDec1 with DisableThinking=true, got res=%+v model=%v dt=%v", res, lastModelID.Load(), lastDisableThinking.Load())
+	if !res.Rewritten || lastModelID.Load() != mExt.ID || !lastDisableThinking.Load() {
+		t.Fatalf("expected rewrite via mExt with DisableThinking=true, got res=%+v model=%v dt=%v", res, lastModelID.Load(), lastDisableThinking.Load())
+	}
+	if decisionAPICalls.Load() != 0 {
+		t.Fatalf("QueryRewriter must NEVER call dedicated Decision API, got %d calls", decisionAPICalls.Load())
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	var entries []store.UsageEntry
@@ -99,12 +116,12 @@ func TestV212_QueryRewriter_DecisionSlotBillingCrossReplicaClearAndIsolation(t *
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if len(entries) != 1 || entries[0].ModelID == nil || *entries[0].ModelID != mDec1.ID {
-		t.Fatalf("expected 1 memory_rewrite usage entry attributed to mDec1, got %+v", entries)
+	if len(entries) != 1 || entries[0].ModelID == nil || *entries[0].ModelID != mExt.ID {
+		t.Fatalf("expected 1 memory_rewrite usage entry attributed to mExt, got %+v", entries)
 	}
 
-	// 2. AC-8: Trip circuit breaker on mDec1 -> local mirror & StateCache both open.
-	failDec1.Store(true)
+	// 2. Trip circuit breaker on mExt -> local mirror & StateCache both open.
+	failExt.Store(true)
 	for i := 0; i < 3; i++ {
 		r := rw.Rewrite(ctx, RewriteInput{UserID: "u1", RawUserText: "上次那个方案后来怎么样了"})
 		if r.Rewritten {
@@ -113,31 +130,40 @@ func TestV212_QueryRewriter_DecisionSlotBillingCrossReplicaClearAndIsolation(t *
 	}
 	rOpen := rw.Rewrite(ctx, RewriteInput{UserID: "u1", RawUserText: "上次那个方案后来怎么样了"})
 	if rOpen.SkippedReason != "circuit_open" {
-		t.Fatalf("expected circuit_open on mDec1, got %+v", rOpen)
+		t.Fatalf("expected circuit_open on mExt, got %+v", rOpen)
 	}
 
-	// Switch decision_model_id -> mDec2 immediately works (circuit isolated per resolved model key).
-	setSlot(store.SettingKeyDecisionModelID, mDec2.ID)
+	// Switch extract_model_id -> mDec2 immediately works (circuit isolated per resolved model key).
+	setSlot(store.SettingKeyExtractModelID, mDec2.ID)
 	rDec2 := rw.Rewrite(ctx, RewriteInput{UserID: "u1", RawUserText: "上次那个方案后来怎么样了"})
 	if !rDec2.Rewritten || lastModelID.Load() != mDec2.ID {
-		t.Fatalf("switching to mDec2 must bypass mDec1 circuit immediately, got res=%+v model=%v", rDec2, lastModelID.Load())
+		t.Fatalf("switching extract_model_id to mDec2 must bypass mExt circuit immediately, got res=%+v model=%v", rDec2, lastModelID.Load())
 	}
 
-	// Switch back to mDec1 (still open) -> simulate Admin clearing StateCache key (cross-replica clear!)
-	setSlot(store.SettingKeyDecisionModelID, mDec1.ID)
-	failDec1.Store(false)
-	if err := cache.DeleteKV(ctx, RewriteCircuitKey(mDec1.ID)); err != nil {
+	// Switch back to mExt (still open) -> simulate Admin clearing StateCache key (cross-replica clear!)
+	setSlot(store.SettingKeyExtractModelID, mExt.ID)
+	failExt.Store(false)
+	if err := cache.DeleteKV(ctx, RewriteCircuitKey(mExt.ID)); err != nil {
 		t.Fatalf("DeleteKV: %v", err)
 	}
 	rRecovered := rw.Rewrite(ctx, RewriteInput{UserID: "u1", RawUserText: "上次那个方案后来怎么样了"})
-	if !rRecovered.Rewritten || lastModelID.Load() != mDec1.ID {
+	if !rRecovered.Rewritten || lastModelID.Load() != mExt.ID {
 		t.Fatalf("Admin StateCache DeleteKV must immediately clear local QueryRewriter mirror, got %+v", rRecovered)
 	}
 
-	// 3. AC-9: Dirty ref in decision_model_id degrades to mExt cleanly.
-	setSlot(store.SettingKeyDecisionModelID, "deleted-decision-id")
-	rDirty := rw.Rewrite(ctx, RewriteInput{UserID: "u1", RawUserText: "上次那个方案后来怎么样了"})
-	if !rDirty.Rewritten || lastModelID.Load() != mExt.ID {
-		t.Fatalf("dirty decision_model_id must degrade to mExt, got res=%+v model=%v", rDirty, lastModelID.Load())
+	// 3. AC-7: Cleared or dirty extract_model_id skips 0ms; 0 calls to decision API and 0 calls to main model.
+	setSlot(store.SettingKeyExtractModelID, "")
+	rSkip := rw.Rewrite(ctx, RewriteInput{UserID: "u1", RawUserText: "上次那个方案后来怎么样了"})
+	if rSkip.Rewritten || rSkip.SkippedReason != "no_decision_model" {
+		t.Fatalf("cleared extract_model_id must 0ms skip, got %+v", rSkip)
 	}
+	if decisionAPICalls.Load() != 0 || mainCalls.Load() != 0 {
+		t.Fatalf("expected 0 decision API calls and 0 main model calls, got dec=%d main=%d", decisionAPICalls.Load(), mainCalls.Load())
+	}
+}
+
+type fakeDecisionClientFunc func(context.Context, llm.DecisionRequest) (llm.DecisionResponse, error)
+
+func (f fakeDecisionClientFunc) Decide(ctx context.Context, req llm.DecisionRequest) (llm.DecisionResponse, error) {
+	return f(ctx, req)
 }

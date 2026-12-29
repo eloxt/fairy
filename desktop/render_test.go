@@ -769,7 +769,7 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
 		}
 		renderRootView(sh)
-	}, 1360, 960)
+	}, 1360, 1680)
 	if !tt.HasText("注册申请未通过") || !tt.HasText("如需开通请联系管理员处理") {
 		t.Fatalf("expected clear GateRejected copy, texts=%v", tt.Texts())
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/modelcatalog"
 	"github.com/eloxt/fairy/server/internal/realtime"
@@ -48,6 +49,7 @@ type Service struct {
 	catalogSvc            *modelcatalog.Service
 	webToolsSvc           *webtools.Service
 	discoveryHTTPClient   *http.Client
+	decisionClient        llm.DecisionClient
 	secretKey             string
 	outboundSSRFEnvPreset      ssrfguard.OutboundPolicy
 	ssrfSyncMu                 sync.Mutex
@@ -92,6 +94,10 @@ func (s *Service) SetDiscoveryHTTPClient(client *http.Client) {
 	s.discoveryHTTPClient = client
 }
 
+func (s *Service) SetDecisionClient(client llm.DecisionClient) {
+	s.decisionClient = client
+}
+
 func (s *Service) SetOutboundSSRFEnvPreset(policy ssrfguard.OutboundPolicy) {
 	s.outboundSSRFEnvPreset = policy
 }
@@ -104,11 +110,6 @@ func (s *Service) SetStateCache(cache realtime.StateCache) {
 // SetExtractHealthTracker injects a shared ExtractHealthTracker (e.g. shared with background Worker).
 func (s *Service) SetExtractHealthTracker(tracker *memory.ExtractHealthTracker) {
 	s.extractHealth = tracker
-}
-
-func (s *Service) configuredDecisionModelID(ctx context.Context) string {
-	id, _ := store.ReadSlotModelID(ctx, s.store, store.SettingKeyDecisionModelID, "")
-	return id
 }
 
 func (s *Service) configuredExtractModelID(ctx context.Context) string {
@@ -895,12 +896,11 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 	if req.Provider != nil || req.ProviderModelID != nil || req.APIFormat != nil ||
 		req.BaseURL != nil || req.APIKey != nil || req.APIKeyRef != nil ||
 		req.IsEnabled != nil || req.IsDefault != nil {
-		decID := s.configuredDecisionModelID(ctx)
 		extID := s.configuredExtractModelID(ctx)
 		if updated.ID == extID || (extID == "" && updated.IsDefault) {
 			s.resetExtractHealth(ctx)
 		}
-		if (decID != "" && updated.ID == decID) || (extID != "" && updated.ID == extID) {
+		if extID != "" && updated.ID == extID {
 			s.clearDecisionCircuits(ctx,
 				updated.ID,
 				string(prevProvider)+":"+prevProviderModelID,
@@ -981,7 +981,6 @@ func (s *Service) DeleteModel(ctx context.Context, modelID string) error {
 			legacyKey    string
 		}
 		auxSlots := []auxSlotCheck{
-			{label: "决策模型", canonicalKey: store.SettingKeyDecisionModelID},
 			{label: "记忆提取模型", canonicalKey: store.SettingKeyExtractModelID, legacyKey: store.SettingKeyLegacyExtractModel},
 			{label: "上下文压缩模型", canonicalKey: store.SettingKeyCompactModelID, legacyKey: store.SettingKeyLegacyCompactModel},
 		}
@@ -1118,13 +1117,6 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 		}
 		trackTime(rec.UpdatedAt)
 	}
-	if mid, updatedAt, present := store.ReadSlotModelIDFromMap(all, store.SettingKeyDecisionModelID, ""); present {
-		if mid != "" {
-			v := mid
-			dto.DecisionModelID = &v
-		}
-		trackTime(updatedAt)
-	}
 	if mid, updatedAt, present := store.ReadSlotModelIDFromMap(all, store.SettingKeyExtractModelID, store.SettingKeyLegacyExtractModel); present {
 		if mid != "" {
 			v := mid
@@ -1252,23 +1244,10 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 		}
 	}
 
-	prevDecID := s.configuredDecisionModelID(ctx)
-	prevDecKeys := s.modelCircuitKeysForID(ctx, prevDecID)
 	prevExtID := s.configuredExtractModelID(ctx)
 	prevExtKeys := s.modelCircuitKeysForID(ctx, prevExtID)
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
-		if req.DecisionModelID != nil && strings.TrimSpace(*req.DecisionModelID) != "" {
-			m, err := tx.GetModelByID(ctx, strings.TrimSpace(*req.DecisionModelID))
-			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					return httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "decision_model_id not found")
-				}
-				return err
-			}
-			if !m.Provider.IsChatProvider() {
-				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "decision_model_id must be a chat model")
-			}
-		}
+		// Deprecated V2.12 req.DecisionModelID is silently ignored for rolling-upgrade compatibility.
 		if req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) != "" {
 			m, err := tx.GetModelByID(ctx, strings.TrimSpace(*req.ExtractModelID))
 			if err != nil {
@@ -1294,12 +1273,6 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 			}
 		}
 
-		if req.DecisionModelID != nil {
-			raw, _ := json.Marshal(strings.TrimSpace(*req.DecisionModelID))
-			if _, err := tx.SetSetting(ctx, store.SettingKeyDecisionModelID, raw); err != nil {
-				return err
-			}
-		}
 		if req.ExtractModelID != nil {
 			raw, _ := json.Marshal(strings.TrimSpace(*req.ExtractModelID))
 			if _, err := tx.SetSetting(ctx, store.SettingKeyExtractModelID, raw); err != nil {
@@ -1387,18 +1360,11 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 	if err != nil {
 		return protocol.SystemSettingsDTO{}, err
 	}
-	decChanged := req.DecisionModelID != nil && strings.TrimSpace(*req.DecisionModelID) != prevDecID
 	extChanged := req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) != prevExtID
 	if extChanged {
 		s.resetExtractHealth(ctx)
-	}
-	if decChanged || extChanged {
 		var keys []string
-		keys = append(keys, prevDecKeys...)
 		keys = append(keys, prevExtKeys...)
-		if req.DecisionModelID != nil {
-			keys = append(keys, s.modelCircuitKeysForID(ctx, *req.DecisionModelID)...)
-		}
 		if req.ExtractModelID != nil {
 			keys = append(keys, s.modelCircuitKeysForID(ctx, *req.ExtractModelID)...)
 		}
