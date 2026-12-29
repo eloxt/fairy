@@ -68,20 +68,20 @@ func seedV212AdminTestEnv(t *testing.T) (*Service, *store.MemoryStore, realtime.
 
 func TestV212_AdminSettingsDecisionSlotValidationHealthGuardAndLegacyCleanup(t *testing.T) {
 	ctx := context.Background()
-	svc, st, cache, _, mDec, mExt, _, mEmb := seedV212AdminTestEnv(t)
+	svc, st, cache, _, mDec, mExt, mCmp, mEmb := seedV212AdminTestEnv(t)
 
-	// 1. Validation: missing ID -> 400 ERR_NOT_FOUND; embedding model -> 400 ERR_VALIDATION.
+	// 1. Validation on active 2 slots: missing ID -> 400 ERR_NOT_FOUND; embedding model -> 400 ERR_VALIDATION.
 	missingID := "non-existent-id"
-	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{DecisionModelID: &missingID}); err == nil {
-		t.Fatalf("expected error for missing decision_model_id")
+	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{ExtractModelID: &missingID}); err == nil {
+		t.Fatalf("expected error for missing extract_model_id")
 	} else {
 		var apiErr *httpx.AppError
 		if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusBadRequest || apiErr.Code != protocol.ErrNotFound {
 			t.Fatalf("expected 400 ERR_NOT_FOUND, got %+v", err)
 		}
 	}
-	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{DecisionModelID: &mEmb.ID}); err == nil {
-		t.Fatalf("expected error for embedding decision_model_id")
+	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{ExtractModelID: &mEmb.ID}); err == nil {
+		t.Fatalf("expected error for embedding extract_model_id")
 	} else {
 		var apiErr *httpx.AppError
 		if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusBadRequest || apiErr.Code != protocol.ErrValidation {
@@ -89,7 +89,7 @@ func TestV212_AdminSettingsDecisionSlotValidationHealthGuardAndLegacyCleanup(t *
 		}
 	}
 
-	// 2. Bind inactive backup chat model to decision_model_id & extract_model_id -> succeeds and hot-reloads.
+	// 2. V2.15 compatibility: deprecated decision_model_id on PATCH is silently ignored and never returned by GET.
 	dto, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{
 		DecisionModelID: &mDec.ID,
 		ExtractModelID:  &mExt.ID,
@@ -97,11 +97,14 @@ func TestV212_AdminSettingsDecisionSlotValidationHealthGuardAndLegacyCleanup(t *
 	if err != nil {
 		t.Fatalf("UpdateSystemSettings bind failed: %v", err)
 	}
-	if dto.DecisionModelID == nil || *dto.DecisionModelID != mDec.ID {
-		t.Fatalf("expected decision_model_id=%s, got %v", mDec.ID, dto.DecisionModelID)
+	if dto.DecisionModelID != nil {
+		t.Fatalf("V2.15 GetSystemSettings must NOT expose deprecated decision_model_id, got %v", *dto.DecisionModelID)
+	}
+	if dto.ExtractModelID == nil || *dto.ExtractModelID != mExt.ID {
+		t.Fatalf("expected extract_model_id=%s, got %v", mExt.ID, dto.ExtractModelID)
 	}
 
-	// 3. Health reset guard (AC-6): seed memory_extract_health failure; updating decision_model_id
+	// 3. Health reset guard: seed memory_extract_health failure; updating context_compact_model_id
 	// or re-submitting unchanged extract_model_id MUST NOT reset memory_extract_health!
 	tracker := memory.NewExtractHealthTracker(st, cache)
 	svc.SetExtractHealthTracker(tracker)
@@ -113,19 +116,17 @@ func TestV212_AdminSettingsDecisionSlotValidationHealthGuardAndLegacyCleanup(t *
 		t.Fatalf("expected non-zero extract health failure count before test")
 	}
 
-	empty := ""
-	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{DecisionModelID: &empty}); err != nil {
-		t.Fatalf("clear decision_model_id: %v", err)
+	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{ContextCompactModelID: &mCmp.ID}); err != nil {
+		t.Fatalf("update compact_model_id: %v", err)
 	}
-	afterDecHealth, _ := tracker.GetDTO(ctx)
-	if afterDecHealth.ConsecutiveFailures != beforeHealth.ConsecutiveFailures {
-		t.Fatalf("modifying decision_model_id MUST NOT reset memory_extract_health: before=%+v after=%+v", beforeHealth, afterDecHealth)
+	afterCmpHealth, _ := tracker.GetDTO(ctx)
+	if afterCmpHealth.ConsecutiveFailures != beforeHealth.ConsecutiveFailures {
+		t.Fatalf("modifying context_compact_model_id MUST NOT reset memory_extract_health: before=%+v after=%+v", beforeHealth, afterCmpHealth)
 	}
 
 	// Re-submitting unchanged extract_model_id also MUST NOT reset memory_extract_health.
 	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{
-		DecisionModelID: &mDec.ID,
-		ExtractModelID:  &mExt.ID,
+		ExtractModelID: &mExt.ID,
 	}); err != nil {
 		t.Fatalf("update unchanged extract_model_id: %v", err)
 	}
@@ -135,6 +136,7 @@ func TestV212_AdminSettingsDecisionSlotValidationHealthGuardAndLegacyCleanup(t *
 	}
 
 	// Actually changing extract_model_id -> MUST reset memory_extract_health AND clear stale legacy key.
+	empty := ""
 	_, _ = st.SetSetting(ctx, store.SettingKeyLegacyExtractModel, json.RawMessage(`"`+mExt.ID+`"`))
 	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{ExtractModelID: &empty}); err != nil {
 		t.Fatalf("clear extract_model_id: %v", err)
@@ -151,11 +153,10 @@ func TestV212_AdminSettingsDecisionSlotValidationHealthGuardAndLegacyCleanup(t *
 
 func TestV212_AdminDualCircuitBreakerClearing(t *testing.T) {
 	ctx := context.Background()
-	svc, _, cache, mMain, mDec, mExt, _, _ := seedV212AdminTestEnv(t)
+	svc, _, cache, mMain, _, mExt, _, _ := seedV212AdminTestEnv(t)
 
 	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{
-		DecisionModelID: &mDec.ID,
-		ExtractModelID:  &mExt.ID,
+		ExtractModelID: &mExt.ID,
 	}); err != nil {
 		t.Fatalf("seed slots: %v", err)
 	}
@@ -168,39 +169,38 @@ func TestV212_AdminDualCircuitBreakerClearing(t *testing.T) {
 		return idleKey, rewriteKey
 	}
 
-	// 1. UpdateModel on unrelated main model MUST NOT clear mDec's circuit keys.
-	decIdleKey, decRewriteKey := seedBothCB(mDec.ID)
+	// 1. UpdateModel on unrelated main model MUST NOT clear mExt's circuit keys.
+	extIdleKey, extRewriteKey := seedBothCB(mExt.ID)
 	newKey := "sk-main-updated"
 	if _, err := svc.UpdateModel(ctx, mMain.ID, protocol.UpdateModelRequest{APIKey: &newKey}); err != nil {
 		t.Fatalf("UpdateModel main: %v", err)
 	}
-	if _, ok, _ := cache.GetKV(ctx, decIdleKey); !ok {
-		t.Fatalf("updating unrelated main model must NOT clear decision idle circuit")
+	if _, ok, _ := cache.GetKV(ctx, extIdleKey); !ok {
+		t.Fatalf("updating unrelated main model must NOT clear extract idle circuit")
 	}
-	if _, ok, _ := cache.GetKV(ctx, decRewriteKey); !ok {
-		t.Fatalf("updating unrelated main model must NOT clear decision rewrite circuit")
-	}
-
-	// 2. UpdateModel on mDec MUST clear BOTH idle_topic_router_cb and mem_rewrite_cb!
-	decKey := "sk-dec-fixed"
-	if _, err := svc.UpdateModel(ctx, mDec.ID, protocol.UpdateModelRequest{APIKey: &decKey}); err != nil {
-		t.Fatalf("UpdateModel dec: %v", err)
-	}
-	if _, ok, _ := cache.GetKV(ctx, decIdleKey); ok {
-		t.Fatalf("expected UpdateModel(mDec) to clear idle_topic_router_cb")
-	}
-	if _, ok, _ := cache.GetKV(ctx, decRewriteKey); ok {
-		t.Fatalf("expected UpdateModel(mDec) to clear mem_rewrite_cb")
+	if _, ok, _ := cache.GetKV(ctx, extRewriteKey); !ok {
+		t.Fatalf("updating unrelated main model must NOT clear extract rewrite circuit")
 	}
 
-	// 3. UpdateSystemSettings changing decision_model_id clears BOTH circuit keys for old & new models.
-	decIdleKey, decRewriteKey = seedBothCB(mDec.ID)
-	extIdleKey, extRewriteKey := seedBothCB(mExt.ID)
+	// 2. UpdateModel on mExt MUST clear BOTH idle_topic_router_cb and mem_rewrite_cb!
+	extKey := "sk-ext-fixed"
+	if _, err := svc.UpdateModel(ctx, mExt.ID, protocol.UpdateModelRequest{APIKey: &extKey}); err != nil {
+		t.Fatalf("UpdateModel ext: %v", err)
+	}
+	if _, ok, _ := cache.GetKV(ctx, extIdleKey); ok {
+		t.Fatalf("expected UpdateModel(mExt) to clear idle_topic_router_cb")
+	}
+	if _, ok, _ := cache.GetKV(ctx, extRewriteKey); ok {
+		t.Fatalf("expected UpdateModel(mExt) to clear mem_rewrite_cb")
+	}
+
+	// 3. UpdateSystemSettings changing extract_model_id clears BOTH circuit keys.
+	extIdleKey, extRewriteKey = seedBothCB(mExt.ID)
 	empty := ""
-	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{DecisionModelID: &empty}); err != nil {
-		t.Fatalf("clear decision_model_id: %v", err)
+	if _, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{ExtractModelID: &empty}); err != nil {
+		t.Fatalf("clear extract_model_id: %v", err)
 	}
-	for _, k := range []string{decIdleKey, decRewriteKey, extIdleKey, extRewriteKey} {
+	for _, k := range []string{extIdleKey, extRewriteKey} {
 		if _, ok, _ := cache.GetKV(ctx, k); ok {
 			t.Fatalf("expected UpdateSystemSettings change to clear circuit key %s", k)
 		}
@@ -209,57 +209,61 @@ func TestV212_AdminDualCircuitBreakerClearing(t *testing.T) {
 
 func TestV212_AdminDeleteModel409ProtectionAllThreeSlots(t *testing.T) {
 	ctx := context.Background()
-	svc, st, _, _, mDec, _, _, _ := seedV212AdminTestEnv(t)
+	svc, st, _, _, mDec, mExt, _, _ := seedV212AdminTestEnv(t)
 
-	// 1. Single slot (决策模型)
-	_, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{DecisionModelID: &mDec.ID})
-	if err != nil {
-		t.Fatalf("bind decision: %v", err)
+	// 1. V2.15 AC-11: Residual legacy decision_model_id in DB MUST NOT block DeleteModel!
+	_, _ = st.SetSetting(ctx, store.SettingKeyDecisionModelID, json.RawMessage(`"`+mDec.ID+`"`))
+	if err := svc.DeleteModel(ctx, mDec.ID); err != nil {
+		t.Fatalf("residual decision_model_id must NOT trigger 409 on DeleteModel, got %v", err)
 	}
-	err = svc.DeleteModel(ctx, mDec.ID)
+
+	// 2. Single slot (记忆提取模型) -> 409
+	_, err := svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{ExtractModelID: &mExt.ID})
+	if err != nil {
+		t.Fatalf("bind extract: %v", err)
+	}
+	err = svc.DeleteModel(ctx, mExt.ID)
 	var apiErr *httpx.AppError
 	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusConflict || apiErr.Code != protocol.ErrConflict {
 		t.Fatalf("expected 409 ERR_CONFLICT, got %v", err)
 	}
-	wantSingle := "该模型正被辅助模型（决策模型）引用，请先在模型页调整后再删除"
+	wantSingle := "该模型正被辅助模型（记忆提取模型）引用，请先在模型页调整后再删除"
 	if apiErr.Message != wantSingle {
 		t.Fatalf("409 message mismatch:\nwant: %q\ngot:  %q", wantSingle, apiErr.Message)
 	}
 
-	// 2. All 3 slots simultaneously (fixed order: 决策模型、记忆提取模型、上下文压缩模型)
+	// 3. Both remaining slots simultaneously (fixed order: 记忆提取模型、上下文压缩模型)
 	_, err = svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{
-		DecisionModelID:       &mDec.ID,
-		ExtractModelID:        &mDec.ID,
-		ContextCompactModelID: &mDec.ID,
+		ExtractModelID:        &mExt.ID,
+		ContextCompactModelID: &mExt.ID,
 	})
 	if err != nil {
-		t.Fatalf("bind all 3: %v", err)
+		t.Fatalf("bind both: %v", err)
 	}
-	err = svc.DeleteModel(ctx, mDec.ID)
+	err = svc.DeleteModel(ctx, mExt.ID)
 	apiErr = nil
 	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusConflict {
-		t.Fatalf("expected 409 for 3-slot ref, got %v", err)
+		t.Fatalf("expected 409 for 2-slot ref, got %v", err)
 	}
-	wantAll := "该模型正被辅助模型（决策模型、记忆提取模型、上下文压缩模型）引用，请先在模型页调整后再删除"
+	wantAll := "该模型正被辅助模型（记忆提取模型、上下文压缩模型）引用，请先在模型页调整后再删除"
 	if apiErr.Message != wantAll {
-		t.Fatalf("3-slot 409 message mismatch:\nwant: %q\ngot:  %q", wantAll, apiErr.Message)
+		t.Fatalf("2-slot 409 message mismatch:\nwant: %q\ngot:  %q", wantAll, apiErr.Message)
 	}
 
-	// 3. Unbind all 3 slots -> delete succeeds!
+	// 4. Unbind both slots -> delete succeeds!
 	empty := ""
 	_, err = svc.UpdateSystemSettings(ctx, protocol.UpdateSystemSettingsRequest{
-		DecisionModelID:       &empty,
 		ExtractModelID:        &empty,
 		ContextCompactModelID: &empty,
 	})
 	if err != nil {
-		t.Fatalf("unbind all 3: %v", err)
+		t.Fatalf("unbind both: %v", err)
 	}
-	if err := svc.DeleteModel(ctx, mDec.ID); err != nil {
+	if err := svc.DeleteModel(ctx, mExt.ID); err != nil {
 		t.Fatalf("expected DeleteModel to succeed after unbinding, got %v", err)
 	}
 
-	// 4. Legacy key only (no canonical extract_model_id in fresh store) -> still blocked with 409!
+	// 5. Legacy key only (no canonical extract_model_id in fresh store) -> still blocked with 409!
 	st2 := store.NewMemoryStore()
 	svc2 := NewService(st2, nil, nil, nil)
 	legMod, _ := st2.CreateModel(ctx, store.Model{
@@ -279,5 +283,4 @@ func TestV212_AdminDeleteModel409ProtectionAllThreeSlots(t *testing.T) {
 	if apiErr.Message != wantLeg {
 		t.Fatalf("legacy 409 message mismatch:\nwant: %q\ngot:  %q", wantLeg, apiErr.Message)
 	}
-	_ = st
 }

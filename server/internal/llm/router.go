@@ -26,6 +26,7 @@ type Router struct {
 	openaiEmbedder  Embedder
 	geminiEmbedder  Embedder
 	customEmbedder  Embedder
+	decisionClient  DecisionClient
 	secretKey       string
 	store           store.Store
 	usageSvc        *usage.Service
@@ -43,10 +44,87 @@ func NewRouter(st store.Store, usageSvc *usage.Service, httpClient *http.Client)
 		openaiResponses: NewOpenAIResponsesProvider(httpClient),
 		openaiEmbedder:  NewOpenAIEmbedder(httpClient),
 		geminiEmbedder:  NewGeminiEmbedder(httpClient),
+		decisionClient:  NewHTTPDecisionClient(),
 		store:           st,
 		usageSvc:        usageSvc,
 		cacheCompat:     NewProviderCompatStore(nil),
 	}
+}
+
+func (r *Router) SetDecisionClient(dc DecisionClient) {
+	if r == nil {
+		return
+	}
+	if dc == nil {
+		r.decisionClient = NewHTTPDecisionClient()
+		return
+	}
+	r.decisionClient = dc
+}
+
+// LoadDecisionConfig reads and decrypts system_settings["decision_config"].
+// Returns (cfg, true, nil) when dedicated decision routing is enabled and complete.
+// Returns (cfg, true, err) when dedicated decision routing is enabled and complete in DB
+// but decrypting its API key failed (callers must NOT silently fall back to a chat model).
+// Returns (DecisionRuntimeConfig{}, false, nil) when disabled or incomplete.
+func (r *Router) LoadDecisionConfig(ctx context.Context) (DecisionRuntimeConfig, bool, error) {
+	if r == nil || r.store == nil {
+		return DecisionRuntimeConfig{}, false, nil
+	}
+	rec, ok, err := r.store.GetSetting(ctx, config.SettingKeyDecisionConfig)
+	if err != nil || !ok {
+		return DecisionRuntimeConfig{}, false, nil
+	}
+	var stored config.StoredDecisionConfig
+	if err := json.Unmarshal(rec.ValueJSON, &stored); err != nil {
+		return DecisionRuntimeConfig{}, false, nil
+	}
+	proto := protocol.DecisionProtocol(strings.TrimSpace(stored.Protocol))
+	modelID := strings.TrimSpace(stored.ModelID)
+	if !stored.Enabled || !proto.IsValid() || modelID == "" {
+		return DecisionRuntimeConfig{}, false, nil
+	}
+	displayName := strings.TrimSpace(stored.DisplayName)
+	if displayName == "" {
+		displayName = modelID
+	}
+	price := stored.PriceInputMicros
+	if price < 0 {
+		price = 0
+	}
+	cfg := DecisionRuntimeConfig{
+		Protocol:         proto,
+		BaseURL:          strings.TrimSpace(stored.BaseURL),
+		ModelID:          modelID,
+		DisplayName:      displayName,
+		PriceInputMicros: price,
+		AllowPrivateIP:   stored.AllowPrivateIP,
+		Enabled:          true,
+	}
+	if strings.TrimSpace(stored.APIKeyCiphertext) != "" {
+		plain, decErr := config.DecryptSecret(r.secretKey, stored.APIKeyCiphertext)
+		if decErr != nil {
+			return cfg, true, fmt.Errorf("decrypt decision api key: %w", decErr)
+		}
+		cfg.APIKey = plain
+	}
+	return cfg, true, nil
+}
+
+// Decide dispatches a structured decision request through the configured DecisionClient.
+func (r *Router) Decide(ctx context.Context, req DecisionRequest) (DecisionResponse, error) {
+	if r == nil {
+		return DecisionResponse{}, &DecisionError{
+			Kind:       DecisionErrValidation,
+			SafeDetail: "router is nil",
+			AdminMsg:   "决策路由未初始化",
+		}
+	}
+	dc := r.decisionClient
+	if dc == nil {
+		dc = NewHTTPDecisionClient()
+	}
+	return dc.Decide(ctx, req)
 }
 
 func (r *Router) SetSecretKey(secretKey string) {

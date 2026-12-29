@@ -1765,6 +1765,12 @@ func providerLabel(p protocol.ModelProvider) string {
 		return "Gemini"
 	case protocol.ProviderEmbedding:
 		return "向量检索"
+	case protocol.ModelProvider(protocol.DecisionProtocolOpenAI):
+		return "OpenAI 决策"
+	case protocol.ModelProvider(protocol.DecisionProtocolSystemOne):
+		return "System One"
+	case protocol.ModelProvider(protocol.DecisionProtocolGemini):
+		return "Gemini 决策"
 	default:
 		if strings.TrimSpace(string(p)) == "" {
 			return "未配置"

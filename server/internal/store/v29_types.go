@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"time"
 
 	"github.com/eloxt/fairy/shared/protocol"
@@ -18,33 +19,35 @@ const (
 )
 
 // IdleTopicRoutingPolicyConfig mirrors system_settings['idle_topic_routing_policy']
-// seeded in migration 0017_v29_idle_topic_routing.sql.
+// seeded in migration 0017_v29_idle_topic_routing.sql and extended in 0022_v215_decision_api.sql.
 type IdleTopicRoutingPolicyConfig struct {
-	Enabled                bool `json:"enabled"`
-	IdleMinutes            int  `json:"idle_minutes"`
-	LongIdleHours          int  `json:"long_idle_hours"`
-	MinTurns               int  `json:"min_turns"`
-	MinTokens              int  `json:"min_tokens"`
-	TimeoutMs              int  `json:"timeout_ms"`
-	CircuitFailures        int  `json:"circuit_failures"`
-	CircuitCooldownMinutes int  `json:"circuit_cooldown_minutes"`
-	PreheatIdleMinutes     int  `json:"preheat_idle_minutes"`
-	CarryoverMaxTokens     int  `json:"carryover_max_tokens"`
+	Enabled                  bool    `json:"enabled"`
+	IdleMinutes              int     `json:"idle_minutes"`
+	LongIdleHours            int     `json:"long_idle_hours"`
+	MinTurns                 int     `json:"min_turns"`
+	MinTokens                int     `json:"min_tokens"`
+	TimeoutMs                int     `json:"timeout_ms"`
+	CircuitFailures          int     `json:"circuit_failures"`
+	CircuitCooldownMinutes   int     `json:"circuit_cooldown_minutes"`
+	PreheatIdleMinutes       int     `json:"preheat_idle_minutes"`
+	CarryoverMaxTokens       int     `json:"carryover_max_tokens"`
+	DecisionRelatedThreshold float64 `json:"decision_related_threshold"`
 }
 
-// DefaultIdleTopicRoutingPolicy returns the canonical V2.9 default policy.
+// DefaultIdleTopicRoutingPolicy returns the canonical V2.9/V2.15 default policy.
 func DefaultIdleTopicRoutingPolicy() IdleTopicRoutingPolicyConfig {
 	return IdleTopicRoutingPolicyConfig{
-		Enabled:                true,
-		IdleMinutes:            30,
-		LongIdleHours:          24,
-		MinTurns:               4,
-		MinTokens:              2000,
-		TimeoutMs:              1000,
-		CircuitFailures:        3,
-		CircuitCooldownMinutes: 30,
-		PreheatIdleMinutes:     10,
-		CarryoverMaxTokens:     300,
+		Enabled:                  true,
+		IdleMinutes:              30,
+		LongIdleHours:            24,
+		MinTurns:                 4,
+		MinTokens:                2000,
+		TimeoutMs:                1000,
+		CircuitFailures:          3,
+		CircuitCooldownMinutes:   30,
+		PreheatIdleMinutes:       10,
+		CarryoverMaxTokens:       300,
+		DecisionRelatedThreshold: 0.50,
 	}
 }
 
@@ -87,10 +90,25 @@ func NormalizeIdleTopicRoutingPolicy(cfg IdleTopicRoutingPolicyConfig) IdleTopic
 	}
 
 	cfg.CarryoverMaxTokens = clampInt(cfg.CarryoverMaxTokens, 100, 600)
+	if math.IsNaN(cfg.DecisionRelatedThreshold) || math.IsInf(cfg.DecisionRelatedThreshold, 0) || cfg.DecisionRelatedThreshold <= 0 {
+		cfg.DecisionRelatedThreshold = 0.50
+	} else {
+		cfg.DecisionRelatedThreshold = clampFloat64(cfg.DecisionRelatedThreshold, 0.10, 0.90)
+	}
 	return cfg
 }
 
 func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func clampFloat64(v, lo, hi float64) float64 {
 	if v < lo {
 		return lo
 	}
