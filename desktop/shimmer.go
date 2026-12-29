@@ -35,10 +35,10 @@ var (
 	shimmerUniformBase  = statusShimmerShader.Uniform("Base")
 	shimmerUniformShine = statusShimmerShader.Uniform("Shine")
 
-	shimmerLightBase  = s.Hex("#9A9FA9")
-	shimmerLightShine = s.Hex("#3F434D")
-	shimmerDarkBase   = s.Hex("#6E7382")
-	shimmerDarkShine  = s.Hex("#E5E7EB")
+	shimmerLightBase  = s.Hex("#999999")
+	shimmerLightShine = s.Hex("#404040")
+	shimmerDarkBase   = s.Hex("#737373")
+	shimmerDarkShine  = s.Hex("#E5E5E5")
 	shimmerMaskWhite  = s.Hex("#FFFFFF")
 
 	shimmerTextStyle = s.Of(

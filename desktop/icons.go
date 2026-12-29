@@ -377,14 +377,14 @@ func renderBrandBadge(_ *ShellUI, boxSize float32) {
 	ui.Box().Style(
 		s.Size(boxSize),
 		s.Radius(999),
-		s.Background(s.LightDark(s.Hex("#141416"), s.Hex("#F2F2F5"))),
+		s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.NoShrink(true),
 	).Children(func() {
 		ui.Icon(svgBrandStar).Style(
 			s.Size(iconSize),
-			s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))),
+			s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))),
 		)
 	})
 }

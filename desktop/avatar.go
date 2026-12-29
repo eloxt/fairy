@@ -105,7 +105,7 @@ func (sh *ShellUI) decodedAvatarBitmap(snap model.UserAvatarSnapshot) *ui.Bitmap
 // local uploads, removals, and multi-device UserEventUserUpdated SSE updates without blocking UI render.
 func renderUserAvatarCircle(sh *ShellUI, size float32, fontSize float32, label string) {
 	borderCol := s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.09))
-	fallbackBg := s.LightDark(s.Hex("#475569"), s.Hex("#3A3E4A"))
+	fallbackBg := s.LightDark(s.Hex("#525252"), s.Hex("#3D3D3D"))
 
 	ui.Dynamic(func() {
 		u := sh.App.CurrentUser.Get()

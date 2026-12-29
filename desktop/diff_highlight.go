@@ -310,7 +310,7 @@ func syntaxTokenColor(kind syntax.TokenKind, fallback s.Color) s.Color {
 	case syntax.TokenNumber, syntax.TokenConstant:
 		return s.LightDark(s.Hex("#B45309"), s.Hex("#FCD34D"))
 	case syntax.TokenComment:
-		return s.LightDark(s.Hex("#6B7280"), s.Hex("#9CA3AF"))
+		return s.LightDark(s.Hex("#737373"), s.Hex("#9E9E9E"))
 	case syntax.TokenAttribute, syntax.TokenProperty:
 		return s.LightDark(s.Hex("#0369A1"), s.Hex("#7DD3FC"))
 	default:

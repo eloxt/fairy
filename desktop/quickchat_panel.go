@@ -196,7 +196,7 @@ func (m *QuickChatManager) createNativePanelWindow() QuickChatWindowHandle {
 		DisableFullScreen: true,
 		CornerRadius:      18,
 		Hidden:            true,
-		BackgroundColor:   "light-dark(#ffffff, #1e1e24)",
+		BackgroundColor:   "light-dark(#ffffff, #1f1f1f)",
 		Content: ui.View(func() {
 			renderQuickChatPanel(m.sh, m)
 		}),
@@ -985,15 +985,15 @@ func (m *QuickChatManager) screenshotThumbnail(raw []byte) *ui.Bitmap {
 }
 
 func quickChatCardBg() s.Color {
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1E1E24"))
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1F1F1F"))
 }
 
 func quickChatChipBg() s.Color {
-	return s.LightDark(s.Hex("#F3F4F6"), s.Hex("#28282F"))
+	return s.LightDark(s.Hex("#F4F4F4"), s.Hex("#282828"))
 }
 
 func quickChatChipHoverBg() s.Color {
-	return s.LightDark(s.Hex("#E7E9EE"), s.Hex("#32323B"))
+	return s.LightDark(s.Hex("#E8E8E8"), s.Hex("#323232"))
 }
 
 func quickChatBorderColor() s.Color {
@@ -1001,7 +1001,7 @@ func quickChatBorderColor() s.Color {
 }
 
 func quickChatPreviewBg() s.Color {
-	return s.LightDark(s.Hex("#FAFAFB"), s.Hex("#25252D"))
+	return s.LightDark(s.Hex("#FAFAFA"), s.Hex("#242424"))
 }
 
 func quickChatSortedBots(bots []protocol.BotDTO) []protocol.BotDTO {
@@ -1054,8 +1054,15 @@ func truncateQuickChatRunes(str string, maxRunes int) string {
 }
 
 // renderQuickChatPanel renders the complete V2.5-B QuickChat floating panel UI
-// strictly adhering to V5.2 Light/Dark tokens and MyGo reactive safety (0 render writes).
+// strictly adhering to V5.4 Light/Dark tokens and MyGo reactive safety (0 render writes).
 func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
+	ctx := ui.Current()
+	ui.Effect(func() {
+		if ctx != nil {
+			applyAppearanceTheme(ctx, sh)
+		}
+	})
+
 	// Sync explicit height when composer line count changes (never inside render closures).
 	linesMemo := ui.NewMemo(func() int {
 		return quickchat.EstimateInputLines(m.InputText.Get())
@@ -1191,7 +1198,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 						bg := s.Color{}
 						if pinned {
 							col = s.Palette.Accent
-							bg = s.LightDark(s.RGBA(16, 185, 129, 0.12), s.RGBA(52, 211, 153, 0.16))
+							bg = emeraldBadgeBgColor()
 						}
 						ui.Box().Label("固定浮窗").Style(
 							s.Size(24),

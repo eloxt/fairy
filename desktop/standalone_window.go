@@ -323,7 +323,7 @@ func buildStandaloneWindowOptions(
 		MinWidth:        standaloneMinWidth,
 		MinHeight:       standaloneMinHeight,
 		Vibrancy:        mygo.VibrancyNone,
-		BackgroundColor: "light-dark(#ffffff, #131316)",
+		BackgroundColor: "light-dark(#ffffff, #141414)",
 		Content: ui.View(func() {
 			renderStandaloneBotViewWithFocus(sh, botID, inspectorOpen, inspectorTab, chatSearchOpen, windowFocused, lightbox, onTitleChange)
 		}),

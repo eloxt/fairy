@@ -736,12 +736,12 @@ func attachmentFileBadge(filename string) (badge string, accent s.Color) {
 	case "go", "py", "ts", "tsx", "js", "jsx", "rs", "java", "c", "cpp", "sh", "sql":
 		return strings.ToUpper(ext), s.LightDark(s.Hex("#0F766E"), s.Hex("#2DD4BF"))
 	case "txt", "log":
-		return "TXT", s.LightDark(s.Hex("#4B5563"), s.Hex("#9CA3AF"))
+		return "TXT", s.LightDark(s.Hex("#555555"), s.Hex("#9E9E9E"))
 	default:
 		if ext != "" && len(ext) <= 4 {
-			return strings.ToUpper(ext), s.LightDark(s.Hex("#4B5563"), s.Hex("#9CA3AF"))
+			return strings.ToUpper(ext), s.LightDark(s.Hex("#555555"), s.Hex("#9E9E9E"))
 		}
-		return "FILE", s.LightDark(s.Hex("#4B5563"), s.Hex("#9CA3AF"))
+		return "FILE", s.LightDark(s.Hex("#555555"), s.Hex("#9E9E9E"))
 	}
 }
 
@@ -1197,7 +1197,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 					s.Position(s.Absolute),
 					s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
 					s.ZIndex(90),
-					s.Background(s.RGBA(12, 12, 16, 0.88)),
+					s.Background(s.RGBA(12, 12, 12, 0.88)),
 					s.Align(s.Center),
 					s.Justify(s.Center),
 					ui.Animate(&ui.Transition{Opacity: true, Animation: animModal200}),
@@ -1399,7 +1399,7 @@ func renderFileDropzoneOverlay(sh *ShellUI, dragOver *ui.Signal[bool]) {
 			s.Top(12), s.Left(12), s.Right(12), s.Bottom(12),
 			s.ZIndex(40),
 			s.Radius(18),
-			s.Background(s.LightDark(s.RGBA(255, 255, 255, 0.90), s.RGBA(19, 19, 22, 0.88))),
+			s.Background(s.LightDark(s.RGBA(255, 255, 255, 0.90), s.RGBA(20, 20, 20, 0.88))),
 			s.BorderWidth(2),
 			s.BorderColor(dragDashedBorderColor()),
 			s.Align(s.Center),

@@ -28,24 +28,30 @@ var (
 // Package-level vertical fade gradients for floating top Bot pill & bottom Composer capsule.
 var (
 	chatTopFadeGradient = ui.LinearGradient{
-		From:  s.LightDark(s.RGBA(255, 255, 255, 0.96), s.RGBA(19, 19, 22, 0.96)),
-		To:    s.LightDark(s.RGBA(255, 255, 255, 0), s.RGBA(19, 19, 22, 0)),
+		From:  s.LightDark(s.RGBA(255, 255, 255, 0.96), s.RGBA(20, 20, 20, 0.96)),
+		To:    s.LightDark(s.RGBA(255, 255, 255, 0), s.RGBA(20, 20, 20, 0)),
 		Angle: 180,
 		Start: 0.44,
 		End:   1.0,
 	}
 	chatBottomFadeGradient = ui.LinearGradient{
-		From:  s.LightDark(s.RGBA(255, 255, 255, 0.98), s.RGBA(19, 19, 22, 0.98)),
-		To:    s.LightDark(s.RGBA(255, 255, 255, 0), s.RGBA(19, 19, 22, 0)),
+		From:  s.LightDark(s.RGBA(255, 255, 255, 0.98), s.RGBA(20, 20, 20, 0.98)),
+		To:    s.LightDark(s.RGBA(255, 255, 255, 0), s.RGBA(20, 20, 20, 0)),
 		Angle: 0,
 		Start: 0.56,
 		End:   1.0,
 	}
 	assistantMarkdownTheme = &markdown.Theme{
-		FontSize:          13.5,
-		LineHeight:        1.60,
-		CodeBackground:    inlineCodeBgColor(),
-		InlineCodePadding: 0.25,
+		FontSize:            13.5,
+		LineHeight:          1.60,
+		CodeBackground:      inlineCodeBgColor(),
+		InlineCodePadding:   0.25,
+		CodeBlockBackground: codeBlockBgColor(),
+		CodeBlockBorder:     codeBlockBorderColor(),
+		QuoteBar:            quoteBarColor(),
+		TableBorder:         tableBorderColor(),
+		TableHeader:         tableHeaderBgColor(),
+		Rule:                markdownRuleColor(),
 	}
 )
 
@@ -1594,7 +1600,7 @@ func renderSideMessageActions(
 	if isUser {
 		sideAlign = s.End
 	}
-	iconDefaultCol := s.LightDark(s.Hex("#8E929E"), s.Hex("#7B8090"))
+	iconDefaultCol := messageSideIconColor()
 
 	ui.Column().Style(
 		s.NoShrink(true),

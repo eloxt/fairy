@@ -517,23 +517,23 @@ func buildV4LightTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 	t := *ui.LightTheme()
 	t.Dark = false
 	t.Background = s.Hex("#FFFFFF")
-	t.Surface = s.Hex("#F3F4F6")
-	t.SurfaceHover = s.Hex("#F2F3F6")
-	t.SurfacePressed = s.Hex("#E7E9EE")
-	t.Border = s.Hex("#E5E7EB")
-	t.BorderStrong = s.Hex("#DFE1E6")
+	t.Surface = s.Hex("#F4F4F4")
+	t.SurfaceHover = s.Hex("#EBEBEB")
+	t.SurfacePressed = s.Hex("#E5E5E5")
+	t.Border = s.Hex("#E5E5E5")
+	t.BorderStrong = s.Hex("#DCDCDC")
 	t.Text = s.Hex("#171717")
-	t.TextMuted = s.Hex("#686B73")
+	t.TextMuted = s.Hex("#6B6B6B")
 	t.Accent = s.Hex("#169A56")
 	t.AccentHover = s.Hex("#13874B")
 	t.AccentPressed = s.Hex("#0F7440")
 	t.AccentText = s.Hex("#FFFFFF")
-	t.InactiveAccent = s.Hex("#969AA3")
+	t.InactiveAccent = s.Hex("#8E8E8E")
 	t.Warning = s.Hex("#D97706")
 	t.Danger = s.Hex("#DC2626")
 	t.Success = s.Hex("#169A56")
-	t.Selection = s.RGBA(22, 154, 86, 0.12)
-	t.Focus = s.RGBA(22, 154, 86, 0.35)
+	t.Selection = s.RGBA(0, 0, 0, 0.12)
+	t.Focus = s.RGBA(0, 0, 0, 0.22)
 	if isMac {
 		t.Radius = 9
 		t.FontSize = 13
@@ -541,30 +541,33 @@ func buildV4LightTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 		t.Radius = 8
 		t.FontSize = 13.5
 	}
+	// Preserve accessibility preferences (HighContrast, TextScale, etc.) while preventing
+	// OS system accent colors from overwriting Fairy's brand emerald Accent & pure neutral Selection/Focus.
+	prefs.Accent = s.Color{}
 	return t.WithPreferences(prefs)
 }
 
 func buildV4DarkTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 	t := *ui.DarkTheme()
 	t.Dark = true
-	t.Background = s.Hex("#131316")
-	t.Surface = s.Hex("#1D1D21")
-	t.SurfaceHover = s.Hex("#222228")
-	t.SurfacePressed = s.Hex("#2C2C34")
-	t.Border = s.Hex("#2B2B31")
-	t.BorderStrong = s.Hex("#34343D")
-	t.Text = s.Hex("#F2F2F5")
-	t.TextMuted = s.Hex("#9B9CA6")
+	t.Background = s.Hex("#141414")
+	t.Surface = s.Hex("#1C1C1C")
+	t.SurfaceHover = s.Hex("#242424")
+	t.SurfacePressed = s.Hex("#2C2C2C")
+	t.Border = s.Hex("#2B2B2B")
+	t.BorderStrong = s.Hex("#363636")
+	t.Text = s.Hex("#F2F2F2")
+	t.TextMuted = s.Hex("#9E9E9E")
 	t.Accent = s.Hex("#169A56")
 	t.AccentHover = s.Hex("#1CB265")
 	t.AccentPressed = s.Hex("#128449")
 	t.AccentText = s.Hex("#FFFFFF")
-	t.InactiveAccent = s.Hex("#6C6E78")
+	t.InactiveAccent = s.Hex("#737373")
 	t.Warning = s.Hex("#FBBF24")
 	t.Danger = s.Hex("#FF6961")
 	t.Success = s.Hex("#34D399")
-	t.Selection = s.RGBA(22, 154, 86, 0.22)
-	t.Focus = s.RGBA(22, 154, 86, 0.45)
+	t.Selection = s.RGBA(255, 255, 255, 0.18)
+	t.Focus = s.RGBA(255, 255, 255, 0.28)
 	if isMac {
 		t.Radius = 9
 		t.FontSize = 13
@@ -572,6 +575,7 @@ func buildV4DarkTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 		t.Radius = 8
 		t.FontSize = 13.5
 	}
+	prefs.Accent = s.Color{}
 	return t.WithPreferences(prefs)
 }
 
@@ -604,36 +608,36 @@ func applyAppearanceTheme(c *ui.Context, sh *ShellUI) {
 
 // --- V4.1 Three-Column Solid Surface Tokens ---
 
-// sidebarSurfaceColor returns the distinct neutral gray Left Sidebar & Sub-Nav surface.
+// sidebarSurfaceColor returns the pure neutral gray Left Sidebar & Sub-Nav surface.
 func sidebarSurfaceColor() s.Color {
-	return s.LightDark(s.Hex("#F3F4F6"), s.Hex("#1D1D21"))
+	return s.LightDark(s.Hex("#F4F4F4"), s.Hex("#1C1C1C"))
 }
 
-// inspectorSurfaceColor returns the soft tinted gray Right Inspector surface.
+// inspectorSurfaceColor returns the pure neutral Right Inspector surface.
 func inspectorSurfaceColor() s.Color {
-	return s.LightDark(s.Hex("#F7F7F9"), s.Hex("#1A1A1E"))
+	return s.LightDark(s.Hex("#F7F7F7"), s.Hex("#1A1A1A"))
 }
 
 // canvasSurfaceColor returns the pure focus Center Canvas surface.
 func canvasSurfaceColor() s.Color {
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))
 }
 
 // elevatedSurfaceColor returns the floating capsule / button / modal surface.
 func elevatedSurfaceColor() s.Color {
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1E1E23"))
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1F1F1F"))
 }
 
 func elevatedBorderColor() s.Color {
-	return s.LightDark(s.Hex("#E6E7EB"), s.Hex("#303038"))
+	return s.LightDark(s.Hex("#E5E5E5"), s.Hex("#303030"))
 }
 
 func btnBorderColor() s.Color {
-	return s.LightDark(s.Hex("#DFE1E6"), s.Hex("#34343D"))
+	return s.LightDark(s.Hex("#DCDCDC"), s.Hex("#363636"))
 }
 
 func hoverSurfaceColor() s.Color {
-	return s.LightDark(s.Hex("#F2F3F6"), s.Hex("#25252C"))
+	return s.LightDark(s.Hex("#EBEBEB"), s.Hex("#262626"))
 }
 
 func sidebarHoverColor() s.Color {
@@ -641,7 +645,7 @@ func sidebarHoverColor() s.Color {
 }
 
 func sidebarSelectedBg() s.Color {
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#2B2B32"))
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#2B2B2B"))
 }
 
 func sidebarSelectedStyle() s.Attr {
@@ -674,7 +678,7 @@ func composerPillShadow() s.Attr {
 }
 
 func assistantBubbleColor() s.Color {
-	return s.LightDark(s.Hex("#F3F4F6"), s.Hex("#212126"))
+	return s.LightDark(s.Hex("#F4F4F4"), s.Hex("#222222"))
 }
 
 func memoryWarnColor() s.Color {
@@ -686,11 +690,35 @@ func memoryDangerColor() s.Color {
 }
 
 func inlineCodeBgColor() s.Color {
-	return s.LightDark(s.Hex("#E5E7EB"), s.Hex("#2E2E35"))
+	return s.LightDark(s.Hex("#E6E6E6"), s.Hex("#2E2E2E"))
+}
+
+func codeBlockBgColor() s.Color {
+	return s.LightDark(s.Hex("#FAFAFA"), s.Hex("#1B1B1B"))
+}
+
+func codeBlockBorderColor() s.Color {
+	return s.LightDark(s.Hex("#E5E5E5"), s.Hex("#2E2E2E"))
+}
+
+func quoteBarColor() s.Color {
+	return s.LightDark(s.Hex("#D4D4D4"), s.Hex("#3E3E3E"))
+}
+
+func tableBorderColor() s.Color {
+	return s.LightDark(s.Hex("#E4E4E4"), s.Hex("#2E2E2E"))
+}
+
+func tableHeaderBgColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.04))
+}
+
+func markdownRuleColor() s.Color {
+	return s.LightDark(s.Hex("#E5E5E5"), s.Hex("#2E2E2E"))
 }
 
 func idleSendBgColor() s.Color {
-	return s.LightDark(s.Hex("#E7E9EE"), s.Hex("#2C2C34"))
+	return s.LightDark(s.Hex("#E5E5E5"), s.Hex("#2C2C2C"))
 }
 
 func subtleFillColor() s.Color {
@@ -698,16 +726,16 @@ func subtleFillColor() s.Color {
 }
 
 func textTertiaryColor() s.Color {
-	return s.LightDark(s.Hex("#969AA3"), s.Hex("#6C6E78"))
+	return s.LightDark(s.Hex("#8E8E8E"), s.Hex("#737373"))
 }
 
 // V4.5 Sidebar Section, Drag-and-Drop, and Resizer Tokens
 func sectionHeaderTextColor() s.Color {
-	return s.LightDark(s.Hex("#6E7380"), s.Hex("#8E93A0"))
+	return s.LightDark(s.Hex("#666666"), s.Hex("#8F8F8F"))
 }
 
 func sectionHeaderHoverColor() s.Color {
-	return s.LightDark(s.Hex("#374151"), s.Hex("#D1D5DB"))
+	return s.LightDark(s.Hex("#333333"), s.Hex("#D4D4D4"))
 }
 
 func compactRailHairlineColor() s.Color {
@@ -731,11 +759,15 @@ func dragSectionTintColor() s.Color {
 }
 
 func dragDashedBorderColor() s.Color {
-	return s.LightDark(s.Hex("#C5CBD4"), s.Hex("#3D404D"))
+	return s.LightDark(s.Hex("#C8C8C8"), s.Hex("#424242"))
 }
 
 func resizerHoverColor() s.Color {
-	return s.LightDark(s.Hex("#C4C9D4"), s.Hex("#444754"))
+	return s.LightDark(s.Hex("#C8C8C8"), s.Hex("#4A4A4A"))
+}
+
+func messageSideIconColor() s.Color {
+	return s.LightDark(s.Hex("#8E8E8E"), s.Hex("#808080"))
 }
 
 func resizerDragBlueColor() s.Color {
@@ -753,23 +785,23 @@ func warnSoftColor() s.Color {
 // --- V4.6 macOS Inset Grouped Surface Tokens (Pure Flat Opaque Canvas, Zero Glass) ---
 
 func insetGroupBgColor() s.Color {
-	return s.LightDark(s.Hex("#F6F7F9"), s.Hex("#25252D"))
+	return s.LightDark(s.Hex("#F6F6F6"), s.Hex("#242424"))
 }
 
 func insetGroupBorderColor() s.Color {
-	return s.LightDark(s.RGBA(15, 23, 42, 0.055), s.RGBA(255, 255, 255, 0.07))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.07))
 }
 
 func insetRowHoverColor() s.Color {
-	return s.LightDark(s.RGBA(15, 23, 42, 0.036), s.RGBA(255, 255, 255, 0.048))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.048))
 }
 
 func insetDividerColor() s.Color {
-	return s.LightDark(s.RGBA(15, 23, 42, 0.055), s.RGBA(255, 255, 255, 0.06))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.06))
 }
 
 func insetSelectedBgColor() s.Color {
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#32323C"))
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#323232"))
 }
 
 func insetSelectedStyle() s.Attr {
@@ -805,11 +837,11 @@ func memoryHealthOKDotColor() s.Color {
 }
 
 func mutedBadgeBgColor() s.Color {
-	return s.LightDark(s.RGBA(15, 23, 42, 0.065), s.RGBA(255, 255, 255, 0.085))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.085))
 }
 
 func mutedBadgeTextColor() s.Color {
-	return s.LightDark(s.Hex("#525660"), s.Hex("#A5A7B4"))
+	return s.LightDark(s.Hex("#555555"), s.Hex("#A8A8A8"))
 }
 
 func tnumAttr() s.Attr {
@@ -1148,7 +1180,7 @@ func primaryActionBtn(sh *ShellUI, label string, disabled any, onClick func()) u
 		Style(
 			s.Padding(6.5, 15),
 			s.Radius(sh.PillRadius()),
-			s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F5"))),
+			s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
 			s.Hover(s.Opacity(0.88)),
 			s.Pressed(s.Scale(0.96)),
 			s.Disabled(s.Opacity(0.35)),
@@ -1159,7 +1191,7 @@ func primaryActionBtn(sh *ShellUI, label string, disabled any, onClick func()) u
 			ui.Text(label).Style(
 				s.FontSize(12.5),
 				s.FontWeight(s.Medium),
-				s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#131316"))),
+				s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))),
 			)
 		})
 	switch d := disabled.(type) {
@@ -1269,7 +1301,7 @@ func platformAlertDialog[T, M ui.StringValue](sh *ShellUI, open *ui.Signal[bool]
 	ui.AlertDialog(open, title, msg, cancel, primary)
 }
 
-// renderMainSurface wraps the pure-white (Dark #131316) primary content surface for Settings & Admin.
+// renderMainSurface wraps the pure-white (Dark #141414) primary content surface for Settings & Admin.
 func renderMainSurface(_ *ShellUI, children func()) {
 	ui.Row().Style(
 		s.Grow(1),
@@ -1283,7 +1315,7 @@ func renderMainSurface(_ *ShellUI, children func()) {
 }
 
 // renderNavSidebarItem renders a V4.1 Settings / Admin left nav item over the gray rail.
-// Active items elevate as a crisp pure-white (Dark #2B2B32) capsule.
+// Active items elevate as a crisp pure-white (Dark #2B2B2B) capsule.
 func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount int, onClick func()) {
 	fg := s.Palette.TextMuted
 	weight := s.Medium

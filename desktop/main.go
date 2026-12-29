@@ -46,7 +46,7 @@ func buildPlatformWindowOptions(shellUI *ShellUI, onCtx func(*ui.Context)) mygo.
 		MinHeight:       620,
 		StateKey:        "fairy-main",
 		Vibrancy:        mygo.VibrancyNone,
-		BackgroundColor: "light-dark(#ffffff, #131316)",
+		BackgroundColor: "light-dark(#ffffff, #141414)",
 		Content: ui.View(func() {
 			if onCtx != nil {
 				onCtx(ui.Current())
