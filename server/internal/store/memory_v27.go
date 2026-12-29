@@ -37,6 +37,10 @@ func cloneTopicSegment(seg TopicSegment) TopicSegment {
 		t := *seg.PreheatedAt
 		cp.PreheatedAt = &t
 	}
+	if seg.PendingCompactionCreatedAt != nil {
+		t := *seg.PendingCompactionCreatedAt
+		cp.PendingCompactionCreatedAt = &t
+	}
 	if len(seg.RoutingMeta) > 0 {
 		cp.RoutingMeta = append(json.RawMessage(nil), seg.RoutingMeta...)
 	}
@@ -161,6 +165,9 @@ func (m *MemoryStore) UpdateTopicSegmentCompaction(_ context.Context, userID, se
 	if patch.IncrementCount {
 		seg.CompactionCount++
 	}
+	seg.PendingCompactionSummary = ""
+	seg.PendingCompactedThroughSeq = 0
+	seg.PendingCompactionCreatedAt = nil
 	seg.UpdatedAt = time.Now().UTC()
 	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
 	return cloneTopicSegment(seg), nil

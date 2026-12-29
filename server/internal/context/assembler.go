@@ -212,6 +212,17 @@ func (a *Assembler) now(override time.Time) time.Time {
 	return time.Now().UTC()
 }
 
+func (a *Assembler) loadMemoryV3Policy(ctx stdctx.Context) store.MemoryV3PolicyConfig {
+	if a == nil || a.store == nil {
+		return store.DefaultMemoryV3Policy()
+	}
+	rec, ok, err := a.store.GetSetting(ctx, "memory_v3_policy")
+	if err != nil || !ok || len(rec.ValueJSON) == 0 {
+		return store.DefaultMemoryV3Policy()
+	}
+	return store.ParseMemoryV3Policy(rec.ValueJSON)
+}
+
 // CloseTopicSegment explicitly closes the current open topic segment (manual New Topic / Clear)
 // and enqueues background topic compaction so the summary becomes available to the next segment.
 func (a *Assembler) CloseTopicSegment(ctx stdctx.Context, userID, botID string, now time.Time) (*store.TopicSegment, error) {
@@ -381,7 +392,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			carryoverMaxTokens = policy.CarryoverMaxTokens
 		}
 		if decision.Switch {
-			carryoverSummary, summarySource := ResolveCarryoverSummary(openSeg, activeHistory, attByMsgID, policy.CarryoverMaxTokens)
+			carryoverSummary, summarySource := ResolveCarryoverSummaryWithTimezone(openSeg, activeHistory, attByMsgID, activeTZ, policy.CarryoverMaxTokens)
 			closedEndSeq := int64(0)
 			for _, m := range activeHistory {
 				if in.UserMessage.Seq > 0 && m.Seq >= in.UserMessage.Seq {
@@ -734,39 +745,131 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	nextCompactedThroughSeq := openSeg.CompactedThroughSeq
 
 	if shouldCompact {
-		dropped, kept, newSeq := SelectCompactionSplit(turns, budgets.KeptBudgetTokens, MinKeepCompactionTurns)
-		if len(dropped) > 0 && newSeq > openSeg.CompactedThroughSeq {
-			newSummary := a.runCheckpointCompaction(ctx, in, openSeg.CompactionSummary, dropped)
-			updatedSeg, pErr := a.store.UpdateTopicSegmentCompaction(ctx, in.UserID, openSeg.ID, store.TopicSegmentCompactionPatch{
-				CompactedThroughSeq: newSeq,
-				CompactionSummary:   newSummary,
-				CompactionState:     store.CompactionStateVerify,
-				IncrementCount:      true,
-			})
-			if pErr != nil {
-				slog.Warn("checkpoint_compaction_persist_failed",
+		promoted := false
+		pendingSum := strings.TrimSpace(openSeg.PendingCompactionSummary)
+		pendingSeq := openSeg.PendingCompactedThroughSeq
+
+		// V2.14 Fast Path: 0ms atomic promotion of pre-compacted pending_* snapshot.
+		if pendingSum != "" && pendingSeq > openSeg.CompactedThroughSeq && (in.UserMessage.Seq <= 0 || pendingSeq < in.UserMessage.Seq) {
+			droppedCount := 0
+			keptMsgs := make([]store.Message, 0, len(activeHistory))
+			for _, m := range activeHistory {
+				if m.Seq <= pendingSeq {
+					droppedCount++
+				} else {
+					keptMsgs = append(keptMsgs, m)
+				}
+			}
+			// PM-678 turn-boundary integrity: surviving tail must start on a user turn (or be empty).
+			validBoundary := droppedCount > 0 && (len(keptMsgs) == 0 || keptMsgs[0].Role == protocol.MessageRoleUser)
+			if validBoundary {
+				candSummaryMsgs := FormatCompactionSummaryMessages(pendingSum)
+				candHistoryFlat, _, _ := flattenHistory(keptMsgs)
+				postPromoteRawEst := sysTokens + estimateSliceTokens(candSummaryMsgs) + estimateSliceTokens(candHistoryFlat) + currRoughEst
+				postPromoteCalibratedEst := int(float64(postPromoteRawEst) * wireRatio)
+				safetyLimit := int(float64(budgets.TriggerTokens) * PendingPromotionSafetyRatio)
+				if safetyLimit <= 0 {
+					safetyLimit = budgets.TriggerTokens
+				}
+				if postPromoteRawEst < rawEst && postPromoteCalibratedEst < safetyLimit {
+					promotedSeg, ok, pErr := a.store.PromotePendingCompactionAtomic(ctx, in.UserID, in.Bot.ID, openSeg.ID, pendingSeq, store.CompactionStateVerify)
+					if pErr != nil {
+						slog.Warn("checkpoint_compaction_promote_pending_failed",
+							"user_id", in.UserID,
+							"bot_id", in.Bot.ID,
+							"segment_id", openSeg.ID,
+							"err", pErr,
+						)
+					} else if ok {
+						openSeg = &promotedSeg
+						compactionTriggered = true
+						compactionState = store.CompactionStateVerify
+						reanchorReason = "checkpoint_compaction"
+						nextCompactedThroughSeq = promotedSeg.CompactedThroughSeq
+						activeHistory = keptMsgs
+						summaryMsgs = FormatCompactionSummaryMessages(openSeg.CompactionSummary)
+						historyFlat, historySeqs, historyImgMetas = flattenHistory(activeHistory)
+						promoted = true
+						slog.Info("checkpoint_compaction_promoted_pending",
+							"user_id", in.UserID,
+							"bot_id", in.Bot.ID,
+							"segment_id", openSeg.ID,
+							"promoted_through_seq", promotedSeg.CompactedThroughSeq,
+							"pre_est", calibratedEst,
+							"post_est", postPromoteCalibratedEst,
+							"kept_msgs", len(keptMsgs),
+						)
+					}
+				} else {
+					slog.Info("checkpoint_compaction_pending_fallback",
+						"user_id", in.UserID,
+						"bot_id", in.Bot.ID,
+						"segment_id", openSeg.ID,
+						"reason", "stale_insufficient_reduction",
+						"pre_est", calibratedEst,
+						"post_est", postPromoteCalibratedEst,
+						"safety_limit", safetyLimit,
+					)
+				}
+			} else {
+				slog.Info("checkpoint_compaction_pending_fallback",
 					"user_id", in.UserID,
 					"bot_id", in.Bot.ID,
 					"segment_id", openSeg.ID,
-					"err", pErr,
+					"reason", "invalid_turn_boundary",
+					"pending_through_seq", pendingSeq,
 				)
-			} else {
-				openSeg = &updatedSeg
-				compactionTriggered = true
-				compactionState = store.CompactionStateVerify
-				reanchorReason = "checkpoint_compaction"
-				nextCompactedThroughSeq = newSeq
-
-				// Keep only messages belonging to kept turns.
-				var keptMsgs []store.Message
-				for _, trn := range kept {
-					keptMsgs = append(keptMsgs, trn.Messages...)
-				}
-				activeHistory = keptMsgs
-				summaryMsgs = FormatCompactionSummaryMessages(openSeg.CompactionSummary)
-				historyFlat, historySeqs, historyImgMetas = flattenHistory(activeHistory)
 			}
 		}
+
+		// V2.14 Slow Path: clear stale/unusable pending snapshot and seamlessly fall back to sync compaction.
+		if !promoted {
+			if pendingSeq > 0 || pendingSum != "" {
+				_ = a.store.ClearPendingCompaction(ctx, in.UserID, in.Bot.ID, openSeg.ID, 0)
+				openSeg.PendingCompactionSummary = ""
+				openSeg.PendingCompactedThroughSeq = 0
+				openSeg.PendingCompactionCreatedAt = nil
+			}
+			dropped, kept, newSeq := SelectCompactionSplit(turns, budgets.KeptBudgetTokens, MinKeepCompactionTurns)
+			if len(dropped) > 0 && newSeq > openSeg.CompactedThroughSeq {
+				newSummary := a.runCheckpointCompaction(ctx, in, openSeg.CompactionSummary, dropped, attByMsgID, activeTZ)
+				updatedSeg, pErr := a.store.UpdateTopicSegmentCompaction(ctx, in.UserID, openSeg.ID, store.TopicSegmentCompactionPatch{
+					CompactedThroughSeq: newSeq,
+					CompactionSummary:   newSummary,
+					CompactionState:     store.CompactionStateVerify,
+					IncrementCount:      true,
+				})
+				if pErr != nil {
+					slog.Warn("checkpoint_compaction_persist_failed",
+						"user_id", in.UserID,
+						"bot_id", in.Bot.ID,
+						"segment_id", openSeg.ID,
+						"err", pErr,
+					)
+				} else {
+					openSeg = &updatedSeg
+					compactionTriggered = true
+					compactionState = store.CompactionStateVerify
+					reanchorReason = "checkpoint_compaction"
+					nextCompactedThroughSeq = newSeq
+
+					// Keep only messages belonging to kept turns.
+					var keptMsgs []store.Message
+					for _, trn := range kept {
+						keptMsgs = append(keptMsgs, trn.Messages...)
+					}
+					activeHistory = keptMsgs
+					summaryMsgs = FormatCompactionSummaryMessages(openSeg.CompactionSummary)
+					historyFlat, historySeqs, historyImgMetas = flattenHistory(activeHistory)
+				}
+			}
+		}
+	}
+
+	// V2.14 AC-8: Keep attachment_read/attachment_search tools activated when compacted summary
+	// carries verified [att:<id> | filename] pointers to older compacted attachment turns.
+	if openSeg != nil && ContainsAttachmentPointer(openSeg.CompactionSummary) {
+		needsAttachmentTools = true
 	}
 
 	// Annotate planned local midnight rollover so cache_diag logs Info rather than false-positive Warn
@@ -878,16 +981,22 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			}
 			if strings.TrimSpace(tc.DynamicBlock) != "" {
 				earlierDynamicBlocks = append(earlierDynamicBlocks, tc.DynamicBlock)
+				if ContainsAttachmentPointer(tc.DynamicBlock) {
+					needsAttachmentTools = true
+				}
 			}
 			if cms := renderedByMsgID[m.ID]; len(cms) > 0 {
 				earlierRenderedUsers = append(earlierRenderedUsers, cms[0].CombinedText())
 			}
 		}
 	}
+	if openSeg != nil && openSeg.CompactedThroughSeq == 0 && ContainsAttachmentPointer(openSeg.CarryoverSummary) {
+		needsAttachmentTools = true
+	}
 
 	// --- 5. Build Current User Message U_N (First-Send-Wins message_turn_contexts) ---
 	currMediaParts, currImgMetas, currFallbackPH, currFailedDirectPDFs, currHasTrackB := a.loadUserMessageMediaV210(ctx, currAtts, deliveryOpts, hasExistingTC, existingTC.AttachmentBlock)
-	if currHasTrackB || strings.Contains(existingTC.AttachmentBlock, "<attached_file ") {
+	if currHasTrackB || strings.Contains(existingTC.AttachmentBlock, "<attached_file ") || (hasExistingTC && ContainsAttachmentPointer(existingTC.DynamicBlock)) {
 		needsAttachmentTools = true
 	}
 
@@ -1011,10 +1120,22 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 						}
 						if carryoverText == "" {
 							carryoverText = strings.TrimSpace(prev.CompactionSummary)
+							if carryoverText != "" {
+								carryoverText = CompressCheckpointToCompactFourLines(carryoverText, carryoverMaxTokens)
+							}
 						}
 						if carryoverText == "" {
 							if prevMsgs, msgErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, prev.ID, 6); msgErr == nil && len(prevMsgs) > 0 {
-								carryoverText = buildFallbackSegmentSummary(prevMsgs, carryoverMaxTokens)
+								prevMsgIDs := make([]string, 0, len(prevMsgs))
+								var latestTodos []protocol.TodoItemDTO
+								for _, pm := range prevMsgs {
+									prevMsgIDs = append(prevMsgIDs, pm.ID)
+									if len(pm.TodoItems) > 0 {
+										latestTodos = pm.TodoItems
+									}
+								}
+								prevAttByMsgID, _ := a.store.ListAttachmentsByMessageIDs(ctx, in.UserID, prevMsgIDs)
+								carryoverText = BuildDeterministicFourLineSummary(prevMsgs, prevAttByMsgID, activeTZ, latestTodos, nil, carryoverMaxTokens)
 							}
 						}
 					}
@@ -1023,11 +1144,18 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 
 			if carryoverText != "" {
 				summary := truncateToTokens(carryoverText, carryoverMaxTokens)
+				if ContainsAttachmentPointer(summary) {
+					needsAttachmentTools = true
+				}
+				pointerNote := ""
+				if ContainsAnySummaryPointer(summary) {
+					pointerNote = "\n[其中 msg:<id> / att:<id> 为内部回溯指针，可调用 search_conversations(expand_id) 或 attachment_read(attachment_id) 回查，严禁向用户输出任何 msg:/att: 标签或 UUID]"
+				}
 				var prevBody string
 				if prevStartSeq > 0 || prevEndSeq > 0 {
-					prevBody = fmt.Sprintf("[Previous Topic Summary (seq %d-%d)]\n%s", prevStartSeq, prevEndSeq, summary)
+					prevBody = fmt.Sprintf("[Previous Topic Summary (seq %d-%d)]%s\n%s", prevStartSeq, prevEndSeq, pointerNote, summary)
 				} else {
-					prevBody = fmt.Sprintf("[Previous Topic Summary]\n%s", summary)
+					prevBody = fmt.Sprintf("[Previous Topic Summary]%s\n%s", pointerNote, summary)
 				}
 				if prevBlk := WrapXMLBlock("prev_topic_summary", prevBody); prevBlk != "" {
 					onceCandidates = append(onceCandidates, prevBlk)
@@ -1095,66 +1223,101 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			}
 		}
 
-		// V2.8 Pure User Text Extraction + On-Demand Same-Language Query Rewriting + History Intent Routing.
+		// V2.8 Pure User Text Extraction + V2.14 0ms Lightweight Push-Recall Gate + Query Rewriting + History Intent Routing.
 		pureUserText := memory.ExtractPureUserText(in.UserMessage.Content)
+		rawUserTextKeepCode := memory.ExtractPureUserTextKeepCodeBlocks(in.UserMessage.Content)
 		historyIntent := memory.DetectHistoryRecallIntent(pureUserText)
+		hasReplyTo := in.UserMessage.ReplyToMessageID != nil && strings.TrimSpace(*in.UserMessage.ReplyToMessageID) != ""
 
-		// Collect up to 2 recent pure turns from raw activeHistory (NEVER renderedByMsgID, preventing PM-720/PM-723).
-		var recentPureTurns []memory.RewriteTurn
-		for i := len(activeHistory) - 1; i >= 0 && len(recentPureTurns) < 2; i-- {
-			m := activeHistory[i]
-			if m.Role != protocol.MessageRoleUser && m.Role != protocol.MessageRoleAssistant {
-				continue
-			}
-			ct := memory.ExtractPureUserText(m.Content)
-			if ct == "" {
-				continue
-			}
-			recentPureTurns = append(recentPureTurns, memory.RewriteTurn{
-				Role:    string(m.Role),
-				Content: ct,
+		recallPolicy := a.loadMemoryV3Policy(ctx)
+		gateDecision := RecallGateDecision{Skip: false, PureTextRunes: utf8.RuneCountInString(strings.TrimSpace(pureUserText))}
+		if recallPolicy.RecallLightGateEnabled {
+			gateDecision = EvaluateAutoRecallGate(RecallGateInput{
+				PureUserText:        pureUserText,
+				RawUserText:         rawUserTextKeepCode,
+				HasReplyTo:          hasReplyTo,
+				HasPendingApprovals: len(pendingApps) > 0,
+				HasConvergedQs:      len(in.ConvergedQuestions) > 0,
+				HistoryIntent:       historyIntent,
 			})
 		}
-		for i, j := 0, len(recentPureTurns)-1; i < j; i, j = i+1, j-1 {
-			recentPureTurns[i], recentPureTurns[j] = recentPureTurns[j], recentPureTurns[i]
-		}
 
-		rewriteRes := memory.RewriteResult{
-			PureUserText: pureUserText,
-			PrimaryQuery: pureUserText,
-		}
-		if pureUserText != "" {
-			rewriteRes.Subqueries = []string{pureUserText}
-		}
-		if a.rewriter != nil && pureUserText != "" {
-			botIDPtr := in.Bot.ID
-			mainModelCopy := in.Model
-			rewriteRes = a.rewriter.Rewrite(ctx, memory.RewriteInput{
-				UserID:            in.UserID,
-				BotID:             &botIDPtr,
-				RawUserText:       in.UserMessage.Content,
-				RecentTurns:       recentPureTurns,
-				TimeClues:         in.UserMessage.TimeClues,
-				FallbackMainModel: &mainModelCopy,
-			})
-		}
-		searchQueries := rewriteRes.BuildSearchQueries()
-		primarySearchQuery := rewriteRes.PrimaryQuery
-		if strings.TrimSpace(primarySearchQuery) == "" {
-			primarySearchQuery = strings.TrimSpace(pureUserText)
-		}
+		var (
+			searchQueries      []string
+			primarySearchQuery string
+			queryVec           []float32
+		)
+		if gateDecision.Skip {
+			segID := ""
+			if openSeg != nil {
+				segID = openSeg.ID
+			}
+			slog.Info("auto_recall_gate_skipped",
+				"user_id", in.UserID,
+				"bot_id", in.Bot.ID,
+				"segment_id", segID,
+				"message_id", in.UserMessage.ID,
+				"recall_gate_skipped", true,
+				"reason", string(gateDecision.Reason),
+				"pure_text_runes", gateDecision.PureTextRunes,
+			)
+		} else {
+			// Collect up to 2 recent pure turns from raw activeHistory (NEVER renderedByMsgID, preventing PM-720/PM-723).
+			var recentPureTurns []memory.RewriteTurn
+			for i := len(activeHistory) - 1; i >= 0 && len(recentPureTurns) < 2; i-- {
+				m := activeHistory[i]
+				if m.Role != protocol.MessageRoleUser && m.Role != protocol.MessageRoleAssistant {
+					continue
+				}
+				ct := memory.ExtractPureUserText(m.Content)
+				if ct == "" {
+					continue
+				}
+				recentPureTurns = append(recentPureTurns, memory.RewriteTurn{
+					Role:    string(m.Role),
+					Content: ct,
+				})
+			}
+			for i, j := 0, len(recentPureTurns)-1; i < j; i, j = i+1, j-1 {
+				recentPureTurns[i], recentPureTurns[j] = recentPureTurns[j], recentPureTurns[i]
+			}
 
-		// Compute query embedding once on the primary cleaned/rewritten query.
-		var queryVec []float32
-		if a.router != nil && primarySearchQuery != "" {
-			botID := in.Bot.ID
-			if vecs, eErr := a.router.EmbedAndBill(ctx, in.UserID, &botID, nil, []string{primarySearchQuery}); eErr == nil && len(vecs) > 0 {
-				queryVec = vecs[0]
+			rewriteRes := memory.RewriteResult{
+				PureUserText: pureUserText,
+				PrimaryQuery: pureUserText,
+			}
+			if pureUserText != "" {
+				rewriteRes.Subqueries = []string{pureUserText}
+			}
+			if a.rewriter != nil && pureUserText != "" {
+				botIDPtr := in.Bot.ID
+				mainModelCopy := in.Model
+				rewriteRes = a.rewriter.Rewrite(ctx, memory.RewriteInput{
+					UserID:            in.UserID,
+					BotID:             &botIDPtr,
+					RawUserText:       in.UserMessage.Content,
+					RecentTurns:       recentPureTurns,
+					TimeClues:         in.UserMessage.TimeClues,
+					FallbackMainModel: &mainModelCopy,
+				})
+			}
+			searchQueries = rewriteRes.BuildSearchQueries()
+			primarySearchQuery = rewriteRes.PrimaryQuery
+			if strings.TrimSpace(primarySearchQuery) == "" {
+				primarySearchQuery = strings.TrimSpace(pureUserText)
+			}
+
+			// Compute query embedding once on the primary cleaned/rewritten query.
+			if a.router != nil && primarySearchQuery != "" {
+				botID := in.Bot.ID
+				if vecs, eErr := a.router.EmbedAndBill(ctx, in.UserID, &botID, nil, []string{primarySearchQuery}); eErr == nil && len(vecs) > 0 {
+					queryVec = vecs[0]
+				}
 			}
 		}
 
 		usedRecallTokens := 0
-		if primarySearchQuery != "" || len(queryVec) > 0 {
+		if !gateDecision.Skip && (primarySearchQuery != "" || len(queryVec) > 0) {
 			botID := in.Bot.ID
 			searchTiers := []protocol.MemoryTier{protocol.MemoryTierCold}
 			if historyIntent {
@@ -2317,30 +2480,6 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 	return strings.TrimSpace(sb.String()), quotedImgs, quotedMetas, quotedPDFs, quoteNeedsTools, items, len(neighbors) > 0, nil
 }
 
-func buildFallbackSegmentSummary(msgs []store.Message, maxTokens int) string {
-	if len(msgs) == 0 || maxTokens <= 0 {
-		return ""
-	}
-	tail := msgs
-	if len(tail) > 6 {
-		tail = tail[len(tail)-6:]
-	}
-	var sb strings.Builder
-	for _, m := range tail {
-		content := strings.TrimSpace(m.Content)
-		if content == "" {
-			continue
-		}
-		if sb.Len() > 0 {
-			sb.WriteByte('\n')
-		}
-		sb.WriteString(string(m.Role))
-		sb.WriteString(": ")
-		sb.WriteString(truncateRunes(content, 160))
-	}
-	return truncateToTokens(strings.TrimSpace(sb.String()), maxTokens)
-}
-
 var shortFollowUpSet = map[string]struct{}{
 	"继续":        {},
 	"展开":        {},
@@ -2415,7 +2554,11 @@ func truncateRunes(s string, maxRunes int) string {
 		return s
 	}
 	runes := []rune(s)
-	return string(runes[:maxRunes]) + "..."
+	prefix := clipPrefixBeforePartialPointer(s, len(string(runes[:maxRunes])))
+	if prefix == "" {
+		return ""
+	}
+	return prefix + "..."
 }
 
 func truncateToTokens(s string, maxTokens int) string {
@@ -2437,7 +2580,7 @@ func truncateToTokens(s string, maxTokens int) string {
 	if lo <= 0 {
 		return ""
 	}
-	prefix := strings.TrimSpace(string(runes[:lo]))
+	prefix := clipPrefixBeforePartialPointer(s, len(string(runes[:lo])))
 	if prefix == "" {
 		return ""
 	}

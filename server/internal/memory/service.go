@@ -105,14 +105,12 @@ func (s *Service) ProceduralBudget(ctx context.Context) ProceduralBudgetConfig {
 		return cfg
 	}
 	if rec, ok, err := s.store.GetSetting(ctx, "memory_v3_policy"); err == nil && ok && len(rec.ValueJSON) > 0 {
-		var policy store.MemoryV3PolicyConfig
-		if json.Unmarshal(rec.ValueJSON, &policy) == nil {
-			if policy.ProceduralMaxCount > 0 {
-				cfg.MaxCount = policy.ProceduralMaxCount
-			}
-			if policy.ProceduralMaxTokens > 0 {
-				cfg.MaxTokens = policy.ProceduralMaxTokens
-			}
+		policy := store.ParseMemoryV3Policy(rec.ValueJSON)
+		if policy.ProceduralMaxCount > 0 {
+			cfg.MaxCount = policy.ProceduralMaxCount
+		}
+		if policy.ProceduralMaxTokens > 0 {
+			cfg.MaxTokens = policy.ProceduralMaxTokens
 		}
 	}
 	if rec, ok, err := s.store.GetSetting(ctx, "memory_budget"); err == nil && ok && len(rec.ValueJSON) > 0 {

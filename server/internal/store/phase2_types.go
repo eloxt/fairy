@@ -183,10 +183,13 @@ type TopicSegment struct {
 	Embedding                 []float32
 	LoadedTools               []string
 	ToolOutputsClearedThrough int64
-	CompactedThroughSeq       int64
-	CompactionSummary         string
-	CompactionState           string
-	CompactionCount           int
+	CompactedThroughSeq        int64
+	CompactionSummary          string
+	CompactionState            string
+	CompactionCount            int
+	PendingCompactionSummary   string
+	PendingCompactedThroughSeq int64
+	PendingCompactionCreatedAt *time.Time
 	LastPromptInputTokens     int64
 	LastPromptEstTokens       int64
 	LastPromptWasCompacted    bool

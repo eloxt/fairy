@@ -449,6 +449,9 @@ func (m *MemoryStore) CreateTopicSegment(_ context.Context, seg TopicSegment) (T
 	if seg.SystemPromptVersion < 0 {
 		seg.SystemPromptVersion = 0
 	}
+	if seg.PendingCompactedThroughSeq < 0 {
+		seg.PendingCompactedThroughSeq = 0
+	}
 	seg.UpdatedAt = now
 	m.state.topicSegments[seg.ID] = cloneTopicSegment(seg)
 	return cloneTopicSegment(seg), nil
@@ -532,6 +535,17 @@ func (m *MemoryStore) UpdateTopicSegment(_ context.Context, seg TopicSegment) (T
 		seg.RoutingMeta = existing.RoutingMeta
 	} else {
 		seg.RoutingMeta = normalizedMeta
+	}
+	if seg.Status == TopicSegmentClosed {
+		seg.PendingCompactionSummary = ""
+		seg.PendingCompactedThroughSeq = 0
+		seg.PendingCompactionCreatedAt = nil
+	} else {
+		// Protect asynchronously written pending_compaction_* from stale open-segment snapshot writes
+		// (e.g. routine end_seq advancement in Assembler.Assemble).
+		seg.PendingCompactionSummary = existing.PendingCompactionSummary
+		seg.PendingCompactedThroughSeq = existing.PendingCompactedThroughSeq
+		seg.PendingCompactionCreatedAt = existing.PendingCompactionCreatedAt
 	}
 	if seg.SystemPromptVersion <= 0 && seg.SystemPromptSnapshot == "" {
 		seg.SystemPromptVersion = existing.SystemPromptVersion
@@ -1113,7 +1127,7 @@ func (m *MemoryStore) EnqueueJob(_ context.Context, job BGJob) (BGJob, error) {
 		switch job.Kind {
 		case JobKindMemoryExtract:
 			job.MaxAttempts = 5
-		case JobKindTopicPreheat:
+		case JobKindTopicPreheat, JobKindContextPrecompact:
 			job.MaxAttempts = 2
 		default:
 			job.MaxAttempts = 3

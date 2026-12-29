@@ -43,10 +43,7 @@ func (w *Worker) loadBackfillBatchSize(ctx context.Context) int {
 	if err != nil || !ok || len(rec.ValueJSON) == 0 {
 		return size
 	}
-	var cfg store.MemoryV3PolicyConfig
-	if json.Unmarshal(rec.ValueJSON, &cfg) != nil {
-		return size
-	}
+	cfg := store.ParseMemoryV3Policy(rec.ValueJSON)
 	if cfg.BackfillBatchSize >= 10 && cfg.BackfillBatchSize <= 2000 {
 		return cfg.BackfillBatchSize
 	}

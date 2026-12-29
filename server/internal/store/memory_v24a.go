@@ -56,10 +56,8 @@ func (m *MemoryStore) UpdateTopicSegmentToolState(_ context.Context, userID, seg
 		seg.ToolOutputsClearedThrough = *clearedThrough
 	}
 	seg.UpdatedAt = time.Now().UTC()
-	m.state.topicSegments[segmentID] = seg
-	cp := seg
-	cp.LoadedTools = append([]string(nil), seg.LoadedTools...)
-	return cp, nil
+	m.state.topicSegments[segmentID] = cloneTopicSegment(seg)
+	return cloneTopicSegment(seg), nil
 }
 
 func (m *MemoryStore) AppendMessageToolTraces(_ context.Context, userID, botID, msgID string, traces []protocol.ToolTraceDTO, citations []protocol.CitationDTO) (Message, error) {

@@ -248,6 +248,9 @@ func (s *PostgresStore) UpdateTopicSegmentCompaction(ctx context.Context, userID
 		    compaction_summary = $4,
 		    compaction_state = CASE WHEN $5 <> '' THEN $5 ELSE compaction_state END,
 		    compaction_count = compaction_count + $6,
+		    pending_compaction_summary = '',
+		    pending_compacted_through_seq = 0,
+		    pending_compaction_created_at = NULL,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid
 		RETURNING `+segmentSelectCols,

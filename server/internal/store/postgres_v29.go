@@ -106,6 +106,9 @@ func (s *PostgresStore) SwitchTopicSegmentAtomic(
 				SET status = 'closed',
 				    end_seq = $4,
 				    ended_at = $5,
+				    pending_compaction_summary = '',
+				    pending_compacted_through_seq = 0,
+				    pending_compaction_created_at = NULL,
 				    updated_at = $5
 				WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid
 				RETURNING `+segmentSelectCols,

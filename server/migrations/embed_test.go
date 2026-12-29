@@ -776,8 +776,8 @@ func TestEmbeddedMigration0020V211SendMessageAdminPrompt(t *testing.T) {
 			sqlCount++
 		}
 	}
-	if sqlCount != 20 {
-		t.Fatalf("expected exactly 20 embedded SQL migrations, got %d", sqlCount)
+	if sqlCount < 20 {
+		t.Fatalf("expected at least 20 embedded SQL migrations, got %d", sqlCount)
 	}
 
 	raw, err := Files.ReadFile("0020_v211_sendmessage_admin_prompt.sql")
@@ -821,6 +821,68 @@ func TestEmbeddedMigration0020V211SendMessageAdminPrompt(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0020_v211_sendmessage_admin_prompt.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
+	entries, err := fs.ReadDir(Files, ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations dir: %v", err)
+	}
+	sqlFiles := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			sqlFiles = append(sqlFiles, e.Name())
+		}
+	}
+	if len(sqlFiles) != 21 {
+		t.Fatalf("expected exactly 21 continuous embedded SQL migrations (0001..0021), got %d: %v", len(sqlFiles), sqlFiles)
+	}
+
+	raw, err := Files.ReadFile("0021_v214_context_polishing.sql")
+	if err != nil {
+		t.Fatalf("read 0021_v214_context_polishing.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	if strings.Contains(upper, "CREATE EXTENSION") {
+		t.Errorf("0021_v214_context_polishing.sql must not introduce any CREATE EXTENSION statements")
+	}
+	if strings.Contains(upper, "CONCURRENTLY") {
+		t.Errorf("0021_v214_context_polishing.sql must not use CONCURRENTLY inside migration transaction")
+	}
+	if strings.Contains(sql, "nspname = 'public'") || strings.Contains(sql, "table_schema = 'public'") {
+		t.Errorf("0021_v214_context_polishing.sql must use current_schema(), not hardcoded 'public'")
+	}
+
+	required := []string{
+		"ADD COLUMN IF NOT EXISTS pending_compaction_summary",
+		"ADD COLUMN IF NOT EXISTS pending_compacted_through_seq",
+		"ADD COLUMN IF NOT EXISTS pending_compaction_created_at",
+		"current_schema()::regnamespace",
+		"chk_topic_segments_pending_compacted_seq_nonneg",
+		"CHECK (pending_compacted_through_seq >= 0)",
+		"bg_jobs_kind_check",
+		"'memory_extract'",
+		"'topic_compact'",
+		"'memory_embed'",
+		"'ttl_sweep'",
+		"'attachment_gc'",
+		"'approval_expire'",
+		"'overflow_gc'",
+		"'memory_sleep_sweep'",
+		"'memory_sleep_user'",
+		"'search_tokens_backfill'",
+		"'topic_preheat'",
+		"'context_precompact'",
+		"memory_v3_policy",
+		`"recall_light_gate_enabled": true`,
+		"NOT (value_json ? 'recall_light_gate_enabled')",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0021_v214_context_polishing.sql missing expected fragment: %s", needle)
 		}
 	}
 }
