@@ -568,8 +568,8 @@ func TestCrossTier_V26_DynamicOAuthConnector_SSRFPrivateIP_AndNoSSE(t *testing.T
 		t.Fatalf("expected bot1 connector enabled with icon=book/color=violet, got %+v err=%v", bot1Conns, err)
 	}
 	bot2Conns, err := aliceDesktop.LoadBotConnectors(ctx, aliceBot2.ID)
-	if err != nil || len(bot2Conns) != 1 || bot2Conns[0].IsEnabled {
-		t.Fatalf("expected bot2 connector disabled independently, got %+v err=%v", bot2Conns, err)
+	if err != nil || len(bot2Conns) != 1 || !bot2Conns[0].IsEnabled {
+		t.Fatalf("V2.16: expected global OAuth connector always enabled on bot2, got %+v err=%v", bot2Conns, err)
 	}
 
 	// Bob MUST NOT see Alice's OAuth connection or tools!

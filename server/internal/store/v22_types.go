@@ -124,6 +124,7 @@ type MCPServer struct {
 	ID              string
 	Scope           protocol.MCPScope
 	OwnerUserID     *string
+	BotID           *string
 	Name            string
 	Description     string
 	EndpointURL     string

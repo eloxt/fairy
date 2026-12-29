@@ -196,8 +196,47 @@ func (p *ExternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 	return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, err
 }
 
+// isMCPServerAllowedForBot verifies tenant ownership, bot-scope isolation, global preference,
+// and personal MCP policy for a single MCP server before exposing tools or executing approved writes.
+func isMCPServerAllowedForBot(
+	srv store.MCPServer,
+	userID string,
+	botID string,
+	policy protocol.PersonalMCPPolicyDTO,
+	sharedPrefs map[string]bool,
+) error {
+	if !srv.IsEnabled {
+		return errors.New("该远端 MCP 服务已被停用")
+	}
+	switch srv.Scope {
+	case protocol.MCPScopeGlobal:
+		if pref, ok := sharedPrefs[srv.ID]; ok && !pref {
+			return errors.New("您已关闭此共享服务，无法执行写入操作")
+		}
+		return nil
+	case protocol.MCPScopeUser:
+		if srv.OwnerUserID == nil || *srv.OwnerUserID != userID {
+			return errors.New("无权访问该远端 MCP 服务")
+		}
+		if !policy.AllowPersonalMCP {
+			return errors.New("管理员已关闭个人远端 MCP 连接功能，无法执行写入操作")
+		}
+		return nil
+	case protocol.MCPScopeBot:
+		if srv.OwnerUserID == nil || *srv.OwnerUserID != userID || srv.BotID == nil || *srv.BotID != botID {
+			return errors.New("无权访问该助手专属外部连接")
+		}
+		if !policy.AllowPersonalMCP {
+			return errors.New("管理员已关闭个人远端 MCP 连接功能，无法执行写入操作")
+		}
+		return nil
+	default:
+		return errors.New("不支持的服务作用域")
+	}
+}
+
 // ExecuteApprovedTool executes a previously paused write tool after DB CAS approval succeeds.
-// It re-verifies all runtime policy, override, and enablement gates before touching upstream services.
+// It re-verifies all runtime policy, scope isolation, and enablement gates before touching upstream services.
 // It returns (llmToolOutput, humanResultSummary, isError, err).
 func (s *Service) ExecuteApprovedTool(
 	ctx context.Context,
@@ -208,19 +247,6 @@ func (s *Service) ExecuteApprovedTool(
 	rawArgs json.RawMessage,
 	operationID string,
 ) (string, string, bool, error) {
-	// Re-verify per-bot override right before upstream execution.
-	if strings.TrimSpace(botID) != "" {
-		overrides, err := s.store.ListBotConnectorOverrides(ctx, userID, botID)
-		if err != nil {
-			return "", "", true, fmt.Errorf("检查助手连接权限失败: %w", err)
-		}
-		for _, ov := range overrides {
-			if ov.SourceKey == sourceKey && !ov.IsEnabled {
-				return "", "", true, errors.New("该助手已关闭此外部连接，无法执行写入操作")
-			}
-		}
-	}
-
 	if strings.HasPrefix(sourceKey, "oauth:") {
 		appID := strings.TrimSpace(strings.TrimPrefix(sourceKey, "oauth:"))
 		app, err := s.store.GetOAuthConnectorAppByID(ctx, appID)
@@ -252,27 +278,28 @@ func (s *Service) ExecuteApprovedTool(
 		if err != nil {
 			return "", "", true, fmt.Errorf("remote MCP server not found: %w", err)
 		}
-		if !srv.IsEnabled {
-			return "", "", true, errors.New("该远端 MCP 服务已被停用")
-		}
-		if srv.Scope == protocol.MCPScopeUser {
-			if srv.OwnerUserID == nil || *srv.OwnerUserID != userID {
-				return "", "", true, errors.New("无权访问该远端 MCP 服务")
-			}
-			policy, pErr := s.GetPersonalMCPPolicy(ctx)
-			if pErr != nil || !policy.AllowPersonalMCP {
+		var (
+			policy      protocol.PersonalMCPPolicyDTO
+			sharedPrefs map[string]bool
+		)
+		if srv.Scope == protocol.MCPScopeUser || srv.Scope == protocol.MCPScopeBot {
+			p, pErr := s.GetPersonalMCPPolicy(ctx)
+			if pErr != nil {
 				return "", "", true, errors.New("管理员已关闭个人远端 MCP 连接功能，无法执行写入操作")
 			}
+			policy = p
 		} else if srv.Scope == protocol.MCPScopeGlobal {
 			prefs, pErr := s.store.ListUserMCPPreferences(ctx, userID)
 			if pErr != nil {
 				return "", "", true, fmt.Errorf("检查共享服务偏好失败: %w", pErr)
 			}
+			sharedPrefs = make(map[string]bool, len(prefs))
 			for _, p := range prefs {
-				if p.MCPServerID == srv.ID && !p.IsEnabled {
-					return "", "", true, errors.New("您已关闭此共享服务，无法执行写入操作")
-				}
+				sharedPrefs[p.MCPServerID] = p.IsEnabled
 			}
+		}
+		if err := isMCPServerAllowedForBot(srv, userID, botID, policy, sharedPrefs); err != nil {
+			return "", "", true, err
 		}
 		var targetTool *protocol.MCPToolMeta
 		for i := range srv.DiscoveredTools {
@@ -320,24 +347,10 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 	if userID == "" || botID == "" {
 		return nil
 	}
-	overrides, err := s.store.ListBotConnectorOverrides(ctx, userID, botID)
-	if err != nil {
-		return nil
-	}
-	overrideMap := make(map[string]bool, len(overrides))
-	for _, ov := range overrides {
-		overrideMap[ov.SourceKey] = ov.IsEnabled
-	}
-	botAllows := func(sourceKey string) bool {
-		if v, ok := overrideMap[sourceKey]; ok {
-			return v
-		}
-		return true
-	}
 
 	var out []resolvedTool
 
-	// 1. Dynamic OAuth 2.1 MCP apps (admin enabled + user connected + per-user tools discovered + bot allows).
+	// 1. Dynamic OAuth 2.1 MCP apps (admin enabled + user connected + per-user tools discovered; always on for all bots).
 	if apps, err := s.store.ListOAuthConnectorApps(ctx, true); err == nil && len(apps) > 0 {
 		if conns, cErr := s.store.ListUserOAuthConnections(ctx, userID); cErr == nil && len(conns) > 0 {
 			connByApp := make(map[string]store.UserOAuthConnection, len(conns))
@@ -352,15 +365,12 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 					continue
 				}
 				sk := protocol.OAuthAppSourceKey(app.ID)
-				if !botAllows(sk) {
-					continue
-				}
 				out = append(out, buildResolvedOAuthMCPTools(app, conn.DiscoveredTools, sk)...)
 			}
 		}
 	}
 
-	// 2. Global shared MCP servers (admin enabled + user preference not false + bot override not false).
+	// 2. Global shared MCP servers (admin enabled + user preference not false; always on for all bots).
 	prefs, _ := s.store.ListUserMCPPreferences(ctx, userID)
 	prefMap := make(map[string]bool, len(prefs))
 	for _, p := range prefs {
@@ -368,32 +378,41 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 	}
 	if globalServers, err := s.store.ListMCPServers(ctx, protocol.MCPScopeGlobal, nil); err == nil {
 		for _, srv := range globalServers {
-			if !srv.IsEnabled || len(srv.DiscoveredTools) == 0 {
+			if len(srv.DiscoveredTools) == 0 {
 				continue
 			}
-			if pref, ok := prefMap[srv.ID]; ok && !pref {
+			if isMCPServerAllowedForBot(srv, userID, botID, protocol.PersonalMCPPolicyDTO{}, prefMap) != nil {
 				continue
 			}
 			sk := protocol.MCPSourceKey(srv.ID)
-			if !botAllows(sk) {
-				continue
-			}
 			out = append(out, buildResolvedMCPTools(srv, sk)...)
 		}
 	}
 
-	// 3. Personal MCP servers owned by userID (only when admin personal MCP policy is enabled).
+	// 3 & 4. Personal (scope='user') and Bot-exclusive (scope='bot') MCP servers when admin policy allows.
 	if policy, pErr := s.GetPersonalMCPPolicy(ctx); pErr == nil && policy.AllowPersonalMCP {
 		uid := userID
 		if personalServers, err := s.store.ListMCPServers(ctx, protocol.MCPScopeUser, &uid); err == nil {
 			for _, srv := range personalServers {
-				if !srv.IsEnabled || len(srv.DiscoveredTools) == 0 {
+				if len(srv.DiscoveredTools) == 0 {
+					continue
+				}
+				if isMCPServerAllowedForBot(srv, userID, botID, policy, nil) != nil {
 					continue
 				}
 				sk := protocol.MCPSourceKey(srv.ID)
-				if !botAllows(sk) {
+				out = append(out, buildResolvedMCPTools(srv, sk)...)
+			}
+		}
+		if botServers, err := s.store.ListBotMCPServers(ctx, userID, botID); err == nil {
+			for _, srv := range botServers {
+				if len(srv.DiscoveredTools) == 0 {
 					continue
 				}
+				if isMCPServerAllowedForBot(srv, userID, botID, policy, nil) != nil {
+					continue
+				}
+				sk := protocol.MCPSourceKey(srv.ID)
 				out = append(out, buildResolvedMCPTools(srv, sk)...)
 			}
 		}

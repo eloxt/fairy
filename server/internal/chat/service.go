@@ -293,7 +293,7 @@ func (s *Service) SetClientApprovedToolExecutor(exec ClientApprovedToolExecutor)
 
 func (s *Service) resolveClientPresence(ctx context.Context, bot store.Bot, clientInstanceID string) (string, bool, string, *protocol.ClientCapabilitiesDTO) {
 	instID := strings.TrimSpace(clientInstanceID)
-	if !bot.AllowClientTools || instID == "" || s.clientToolsHub == nil {
+	if instID == "" || s.clientToolsHub == nil {
 		return instID, false, "", nil
 	}
 	rec, err := s.clientToolsHub.GetPresence(ctx, bot.UserID, instID)
@@ -394,15 +394,19 @@ func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID stri
 		}
 	}
 
-	// Validate optional reply_to_message_id belongs to this user & bot.
+	// Validate optional reply_to_message_id belongs to this user & bot and is not a system_event.
 	var replyToID *string
 	if req.ReplyToMessageID != nil && strings.TrimSpace(*req.ReplyToMessageID) != "" {
 		rid := strings.TrimSpace(*req.ReplyToMessageID)
-		if _, err := s.store.GetMessageByID(ctx, userID, botID, rid); err != nil {
+		quoted, err := s.store.GetMessageByID(ctx, userID, botID, rid)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "reply_to_message_id not found in this bot")
 			}
 			return protocol.SendMessageResponse{}, err
+		}
+		if quoted.Role == protocol.MessageRoleSystemEvent {
+			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "system_event messages cannot be quoted")
 		}
 		replyToID = &rid
 	}
@@ -1401,7 +1405,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 			BotID:              bot.ID,
 			Model:              model,
 			Unattended:         unattended,
-			AllowClientTools:   bot.AllowClientTools && !unattended,
+			AllowClientTools:   !unattended,
 			ClientInstanceID:   resolvedInstanceID,
 			ClientOnline:       clientOnline,
 			ClientPlatform:     clientPlatform,
@@ -1530,7 +1534,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		Model:              model,
 		Unattended:         unattended,
 		ApprovalTTL:        approvalTTL,
-		AllowClientTools:   bot.AllowClientTools && !unattended,
+		AllowClientTools:   !unattended,
 		ClientInstanceID:   resolvedInstanceID,
 		ClientOnline:       clientOnline,
 		ClientPlatform:     clientPlatform,

@@ -1185,7 +1185,14 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 						m.SyncWindowSize()
 					}).Children(func() {
 						ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-							renderBotAvatar(bot.AvatarIcon, bot.AvatarColor, 20, 11)
+							renderBotAvatarView(BotAvatarProps{
+								BotID:    bot.ID,
+								IconID:   bot.AvatarIcon,
+								ColorID:  bot.AvatarColor,
+								BoxSize:  20,
+								IconSize: 11,
+								Scene:    AvatarSceneQuickChat,
+							})
 							ui.Text(bot.Name).Style(
 								s.FontSize(13),
 								s.FontWeight(s.Medium),
@@ -1294,7 +1301,14 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 										}).Children(func() {
 											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
-													renderBotAvatar(bot.AvatarIcon, bot.AvatarColor, 20, 11)
+													renderBotAvatarView(BotAvatarProps{
+								BotID:    bot.ID,
+								IconID:   bot.AvatarIcon,
+								ColorID:  bot.AvatarColor,
+								BoxSize:  20,
+								IconSize: 11,
+								Scene:    AvatarSceneQuickChat,
+							})
 													ui.Text(bot.Name).Style(
 														s.FontSize(13),
 														s.FontWeight(s.Medium),

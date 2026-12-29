@@ -544,6 +544,9 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	effectiveHistTC := make(map[string]store.MessageTurnContext, len(histUserIDs))
 	refIDByCallID := make(map[string]string)
 	for _, m := range activeHistory {
+		if m.Role == protocol.MessageRoleSystemEvent {
+			continue
+		}
 		switch m.Role {
 		case protocol.MessageRoleUser:
 			atts := attByMsgID[m.ID]
@@ -1937,6 +1940,9 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 		}
 		if recentMsgs, mErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, openSeg.ID, 8); mErr == nil && len(recentMsgs) > 0 {
 			for _, m := range recentMsgs {
+				if m.Role == protocol.MessageRoleSystemEvent {
+					continue
+				}
 				if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 					continue
 				}
@@ -2208,6 +2214,9 @@ func (a *Assembler) loadActiveSegmentMessages(ctx stdctx.Context, userID, botID 
 		if m.ID == excludeMsgID {
 			continue
 		}
+		if m.Role == protocol.MessageRoleSystemEvent {
+			continue
+		}
 		if beforeSeq > 0 && m.Seq >= beforeSeq {
 			continue
 		}
@@ -2238,6 +2247,9 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 	quoted, err := a.store.GetMessageByID(ctx, userID, botID, replyToID)
 	if err != nil {
 		return "", nil, nil, nil, false, nil, false, err
+	}
+	if quoted.Role == protocol.MessageRoleSystemEvent {
+		return "", nil, nil, nil, false, nil, false, nil
 	}
 
 	quotedAttMap, _ := a.store.ListAttachmentsByMessageIDs(ctx, userID, []string{quoted.ID})
@@ -2368,7 +2380,7 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 			var beforeCandidate, afterCandidate *store.Message
 			for i := range around {
 				m := around[i]
-				if m.ID == quoted.ID || m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+				if m.ID == quoted.ID || m.Role == protocol.MessageRoleSystemEvent || m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 					continue
 				}
 				if strings.TrimSpace(m.Content) == "" {

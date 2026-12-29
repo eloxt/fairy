@@ -249,9 +249,8 @@ func (s *Service) UpdateBot(ctx context.Context, userID, botID string, req proto
 		if req.PinnedOrder != nil {
 			existing.PinnedOrder = *req.PinnedOrder
 		}
-		if req.AllowClientTools != nil {
-			existing.AllowClientTools = *req.AllowClientTools
-		}
+		// V2.16: local client tools are always enabled for all interactive bots; ignore legacy false payloads.
+		existing.AllowClientTools = true
 
 		// PRD v1.5 / V4.4: deprecated per-bot columns are always normalized to safe platform defaults on write.
 		existing.Bio = ""
@@ -526,7 +525,11 @@ func (s *Service) OrganizeBot(ctx context.Context, userID, botID string, req pro
 // bot memories, and bot blocklist entries. Global personal profile memories (bot_id IS NULL) are strictly untouched.
 // The default Fairy assistant cannot be deleted.
 func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
-	var changeSeq int64
+	var (
+		changeSeq     int64
+		hadBotMCP     bool
+		connChangeSeq int64
+	)
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		existing, err := tx.GetBotByID(ctx, userID, botID)
 		if err != nil {
@@ -538,6 +541,11 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 		if existing.IsDefault {
 			return httpx.NewError(http.StatusForbidden, protocol.ErrDefaultBotProtected, "默认 Fairy 助手不可删除")
 		}
+		botMCPs, mcpErr := tx.ListBotMCPServers(ctx, userID, botID)
+		if mcpErr != nil {
+			return mcpErr
+		}
+		hadBotMCP = len(botMCPs) > 0
 		if err := tx.DeleteBotIsolated(ctx, userID, botID); err != nil {
 			if errors.Is(err, store.ErrDefaultBotProtected) {
 				return httpx.NewError(http.StatusForbidden, protocol.ErrDefaultBotProtected, "默认 Fairy 助手不可删除")
@@ -556,7 +564,28 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 			Op:         protocol.SyncOpDelete,
 			Payload:    payload,
 		})
-		return seqErr
+		if seqErr != nil {
+			return seqErr
+		}
+		if hadBotMCP {
+			connData := protocol.ConnectionUpdatedEventData{
+				Kind:      "mcp_bot",
+				SourceKey: "bot:" + botID,
+				BotID:     botID,
+			}
+			connPayload, _ := json.Marshal(connData)
+			connChangeSeq, seqErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     userID,
+				EntityType: protocol.SyncEntityConnection,
+				EntityID:   connData.SourceKey,
+				Op:         protocol.SyncOpDelete,
+				Payload:    connPayload,
+			})
+			if seqErr != nil {
+				return seqErr
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -575,6 +604,18 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 			Deleted: true,
 		},
 	})
+	if hadBotMCP {
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventConnectionUpdated,
+			UserID:    userID,
+			ChangeSeq: connChangeSeq,
+			Data: protocol.ConnectionUpdatedEventData{
+				Kind:      "mcp_bot",
+				SourceKey: "bot:" + botID,
+				BotID:     botID,
+			},
+		})
+	}
 	return nil
 }
 

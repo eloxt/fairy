@@ -253,31 +253,16 @@ func TestHeadlessV24B_InspectorPerBotAllowClientToolsToggle(t *testing.T) {
 	}, 1360, 1000)
 	tt.Advance(80 * time.Millisecond)
 
-	if !tt.HasText("允许本助手使用本机工具") || !tt.HasText("关闭后该助手将无法使用任何本机能力") {
-		t.Fatalf("expected per-bot isolation switch in Inspector settings tab, texts=%v", tt.Texts())
+	// V2.16 removed per-bot AllowClientTools toggle from Inspector Settings (local tools are always-on for interactive turns).
+	if tt.HasText("允许本助手使用本机工具") || tt.HasText("关闭后该助手将无法使用任何本机能力") {
+		t.Fatalf("V2.16: Inspector settings must NOT show removed AllowClientTools toggle, texts=%v", tt.Texts())
 	}
-
-	if err := tt.Click("允许本助手使用本机工具"); err != nil {
-		t.Fatalf("click 允许本助手使用本机工具 switch: %v", err)
+	if !tt.HasText("专属外部连接") {
+		t.Fatalf("V2.16: expected 专属外部连接 in Inspector settings tab, texts=%v", tt.Texts())
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		tt.Advance(30 * time.Millisecond)
-		if patchCallCount.Load() >= 1 {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	mu.Lock()
-	got := patchedAllow
-	mu.Unlock()
-	if patchCallCount.Load() < 1 || got == nil || *got {
-		t.Fatalf("expected PATCH /v1/bots/bot-iso with allow_client_tools=false, calls=%d got=%v", patchCallCount.Load(), got)
-	}
-	botAfter := sh.App.BotByID("bot-iso")
-	if botAfter == nil || botAfter.AllowClientTools {
-		t.Fatalf("expected bot AllowClientTools=false after PATCH, got %+v", botAfter)
-	}
+	_ = patchedAllow
+	_ = &patchCallCount
+	_ = &mu
 
 	assertV24BZeroReactiveDiag(t, tt, "InspectorPerBotIsolation")
 }

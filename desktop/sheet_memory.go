@@ -265,95 +265,6 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		}
 	})
 
-	// Minimalist 3px Capacity Bar memo (shared by compact Inspector and V4.6 Inset Grouped Global Profile)
-	type memoryBudgetView struct {
-		FillPercent float32
-		IsFull      bool
-		IsWarn      bool
-	}
-	budgetMemo := ui.NewMemo(func() memoryBudgetView {
-		b := panel.Budget.Get()
-		maxTok := b.MaxTokens
-		if maxTok <= 0 {
-			maxTok = 2500
-		}
-		maxCnt := b.MaxCount
-		if maxCnt <= 0 {
-			maxCnt = 100
-		}
-		ratio := float64(b.UsedTokens) / float64(maxTok)
-		if cntRatio := float64(b.UsedCount) / float64(maxCnt); cntRatio > ratio {
-			ratio = cntRatio
-		}
-		if b.UsageRatio > ratio {
-			ratio = b.UsageRatio
-		}
-		fillPct := ratio
-		if fillPct < 0 {
-			fillPct = 0
-		}
-		if fillPct > 1.0 {
-			fillPct = 1.0
-		}
-		isFull := b.InSoftBuffer || ratio >= 1.0
-		isWarn := !isFull && (b.Warning || ratio >= 0.8)
-		return memoryBudgetView{
-			FillPercent: float32(fillPct * 100),
-			IsFull:      isFull,
-			IsWarn:      isWarn,
-		}
-	})
-
-	renderCapacityBar := func() {
-		ui.Column().Style(
-			s.Width(s.Fill),
-			s.Gap(6),
-		).Children(func() {
-			// Crisp 3px rounded progress bar (never rebuilt on budget change so animCapBar240 interpolates smoothly)
-			ui.Box().Label("记忆容量").Style(
-				s.Width(s.Fill),
-				s.Height(3),
-				s.Radius(99),
-				s.Background(subtleFillColor()),
-				s.Overflow(s.Clip),
-			).Children(func() {
-				ui.Box().Label("记忆容量进度").Style(
-					s.Height(s.Fill),
-					s.Radius(99),
-					ui.Animate(&ui.Transition{Width: true, Colors: true, Animation: animCapBar240}),
-					s.Dynamic(func() s.Attr {
-						bv := budgetMemo.Get()
-						barCol := s.Palette.Accent
-						if bv.IsFull {
-							barCol = memoryDangerColor()
-						} else if bv.IsWarn {
-							barCol = memoryWarnColor()
-						}
-						return s.Of(
-							s.Width(s.Percent(bv.FillPercent)),
-							s.Background(barCol),
-						)
-					}),
-				)
-			})
-
-			ui.Show(func() bool { return budgetMemo.Get().IsFull }, func() {
-				ui.Text("记忆已满 · 已暂停自动记录，请删除或取消置顶部分记忆").Style(
-					s.FontSize(11.5),
-					s.TextColor(memoryDangerColor()),
-					s.LineHeight(1.45),
-				)
-			})
-			ui.Show(func() bool { return budgetMemo.Get().IsWarn }, func() {
-				ui.Text("记忆快满了").Style(
-					s.FontSize(11.5),
-					s.TextColor(memoryWarnColor()),
-					s.LineHeight(1.45),
-				)
-			})
-		})
-	}
-
 	openEditDialog := func(mem protocol.MemoryDTO) {
 		cp := mem
 		editingMem.Set(&cp)
@@ -516,12 +427,8 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 			renderPanelNotices()
 
-			// Primary Inset Group: capacity bar + hot memories separated by 16px-indented dividers
+			// Primary Inset Group: hot memories separated by 16px-indented dividers
 			insetGroup(func() {
-				ui.Box().Style(s.Width(s.Fill), s.Padding(14, 16, 12, 16)).Children(func() {
-					renderCapacityBar()
-				})
-
 				ui.Dynamic(func() {
 					mems := panel.Memories.Get()
 					var pinnedHot, normalHot []protocol.MemoryDTO
@@ -543,7 +450,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						if loading {
 							hint = "正在加载记忆…"
 						}
-						ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(24, 16, 32, 16)).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(28, 16)).Children(func() {
 							ui.Text(hint).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()), s.TextAlign(s.Center))
 						})
 						return
@@ -631,9 +538,8 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			})
 		})
 	} else {
-		// Compact 272px Bot Inspector memory panel
+		// Compact Bot Inspector memory panel
 		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-			renderCapacityBar()
 			renderPanelNotices()
 
 			// Compact Toolbar Row: left "N 条记忆" (hidden when N==0), right 3 borderless icon buttons

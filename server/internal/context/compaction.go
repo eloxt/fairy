@@ -193,6 +193,9 @@ type CompactionTurn struct {
 func GroupHistoryTurns(historyMsgs []store.Message, renderedByMsgID map[string][]llm.ChatMessage) []CompactionTurn {
 	var turns []CompactionTurn
 	for _, m := range historyMsgs {
+		if m.Role == protocol.MessageRoleSystemEvent {
+			continue
+		}
 		chatMsgs := renderedByMsgID[m.ID]
 		toks := 0
 		for _, cm := range chatMsgs {

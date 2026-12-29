@@ -65,13 +65,16 @@ func TestHeadlessV23InspectorThreeTabsAndDefaults(t *testing.T) {
 		}
 	}
 
-	// 3. Click "提醒" tab: shows empty state, "当前助手" / "全部助手" toggle, and "+ 新建提醒".
+	// 3. V2.16: Click "提醒" tab: fixed to current bot (no scope toggle, no "+ 新建提醒"), shows V5.9 empty state.
 	if err := tt.Click("助手提醒"); err != nil {
 		t.Fatalf("click 助手提醒 tab: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("当前助手") || !tt.HasText("全部助手") || !tt.HasText("+ 新建提醒") || !tt.HasText("暂无提醒") {
-		t.Fatalf("expected Schedules tab empty state and toolbar, texts=%v", tt.Texts())
+	if !tt.HasText("暂无提醒 · 在聊天里直接告诉我「每天早上 8 点提醒我…」即可创建") {
+		t.Fatalf("expected V5.9 Schedules tab empty state, texts=%v", tt.Texts())
+	}
+	if tt.HasText("当前助手") || tt.HasText("全部助手") || tt.HasText("+ 新建提醒") {
+		t.Fatalf("V2.16: Schedules tab must NOT show scope switcher or + 新建提醒, texts=%v", tt.Texts())
 	}
 
 	assertV23ZeroReactiveDiag(t, tt, "InspectorThreeTabsAndDefaults")
@@ -227,13 +230,16 @@ func TestHeadlessV23SchedulesScopeJumpAutoPausedAndCompleted(t *testing.T) {
 		t.Fatalf("expected completed section collapsed by default, texts=%v", tt.Texts())
 	}
 
-	// 2. Expand completed section -> shows completed one-off reminder and "再次创建"
+	// 2. V2.16: Expand completed section -> shows clickable completed card (NO "再次创建" button).
 	if err := tt.Click("切换已完成提醒"); err != nil {
 		t.Fatalf("click expand completed: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("▾ 已完成提醒（1 条）") || !tt.HasText("提醒我交水电费") || !tt.HasText("再次创建") {
+	if !tt.HasText("▾ 已完成提醒（1 条）") || !tt.HasText("提醒我交水电费") {
 		t.Fatalf("expected expanded completed schedule card, texts=%v", tt.Texts())
+	}
+	if tt.HasText("再次创建") {
+		t.Fatalf("V2.16: completed schedule card must NOT show 再次创建 button, texts=%v", tt.Texts())
 	}
 
 	// 3. Toggle active schedule switch -> PATCH /v1/schedules/sc-active (status=paused)
@@ -261,27 +267,11 @@ func TestHeadlessV23SchedulesScopeJumpAutoPausedAndCompleted(t *testing.T) {
 		t.Fatalf("expected toggle switch to PATCH status=paused, called=%v status=%q", patchCalled.Load(), gotStatus)
 	}
 
-	// 4. Switch to "全部助手": shows 工作助手 card + 3-failure amber auto-paused notice; clicking jumps to bot-work!
-	if err := tt.Click("提醒范围全部助手"); err != nil {
-		t.Fatalf("click 全部助手: %v", err)
-	}
+	// 4. V2.16: Switching active bot to bot-work displays bot-work's 3-failure auto-paused card directly (fixed to current bot).
+	app.SetSelectedBotID("bot-work")
 	tt.Frame()
 	if !tt.HasText("汇总本周 GitHub PR 并起草周报") || !tt.HasText("连续 3 次失败已自动暂停") {
-		t.Fatalf("expected 工作助手 3-failure auto-paused card in 全部助手 view, texts=%v", tt.Texts())
-	}
-	if err := tt.Click("跳转助手 工作助手"); err != nil {
-		t.Fatalf("click 跳转助手 工作助手: %v", err)
-	}
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		tt.Frame()
-		if app.SelectedBotID.Peek() == "bot-work" {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if app.SelectedBotID.Peek() != "bot-work" {
-		t.Fatalf("expected clicking bot attribution in 全部助手 to jump to bot-work, got %q", app.SelectedBotID.Peek())
+		t.Fatalf("expected 工作助手 3-failure auto-paused card after switching to bot-work, texts=%v", tt.Texts())
 	}
 
 	assertV23ZeroReactiveDiag(t, tt, "SchedulesScopeJumpAutoPausedAndCompleted")
@@ -289,21 +279,21 @@ func TestHeadlessV23SchedulesScopeJumpAutoPausedAndCompleted(t *testing.T) {
 
 func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 	var (
-		mu             sync.Mutex
-		createCount    atomic.Int32
-		lastCreateReq  protocol.CreateScheduleRequest
-		releaseFirst   = make(chan struct{})
-		firstInFlight  = make(chan struct{})
+		mu            sync.Mutex
+		patchCount    atomic.Int32
+		lastPatchBody map[string]any
+		releaseFirst  = make(chan struct{})
+		firstInFlight = make(chan struct{})
 	)
 	now := time.Now().UTC()
 	nextRun := now.Add(4 * time.Hour)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodPost && r.URL.Path == "/v1/schedules" {
-			n := createCount.Add(1)
-			var req protocol.CreateScheduleRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
+		if r.Method == http.MethodPatch && r.URL.Path == "/v1/schedules/sc-edit-1" {
+			n := patchCount.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
 			if n == 1 {
 				// Simulate slow first request that fails AFTER user closes & reopens modal (tests schedModalGen guard)
 				close(firstInFlight)
@@ -313,19 +303,19 @@ func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 				return
 			}
 			mu.Lock()
-			lastCreateReq = req
+			lastPatchBody = body
 			mu.Unlock()
-			w.WriteHeader(http.StatusCreated)
+			instr, _ := body["instruction"].(string)
+			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ScheduleDTO{
-				ID:          "sc-new-1",
+				ID:          "sc-edit-1",
 				UserID:      "u1",
-				BotID:       req.BotID,
-				Title:       req.Title,
-				Instruction: req.Instruction,
-				Kind:        req.Kind,
-				TimeOfDay:   req.TimeOfDay,
-				Weekdays:    req.Weekdays,
-				Timezone:    req.Timezone,
+				BotID:       "bot-1",
+				Title:       instr,
+				Instruction: instr,
+				Kind:        protocol.ScheduleKindDaily,
+				TimeOfDay:   "09:00",
+				Timezone:    "Asia/Shanghai",
 				Status:      protocol.ScheduleStatusActive,
 				NextRunAt:   &nextRun,
 				CreatedAt:   now,
@@ -353,6 +343,24 @@ func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 	app.SetGate(model.GateReady)
 	app.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
 	app.SetSelectedBotID("bot-1")
+	app.SetSchedules(protocol.ListSchedulesResponse{
+		Active: []protocol.ScheduleDTO{
+			{
+				ID:          "sc-edit-1",
+				UserID:      "u1",
+				BotID:       "bot-1",
+				Title:       "旧提醒指令",
+				Instruction: "旧提醒指令",
+				Kind:        protocol.ScheduleKindDaily,
+				TimeOfDay:   "09:00",
+				Timezone:    "Asia/Shanghai",
+				Status:      protocol.ScheduleStatusActive,
+				NextRunAt:   &nextRun,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			},
+		},
+	})
 
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -368,9 +376,9 @@ func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
 
-	// 1. Open "+ 新建提醒" modal -> verify zero Cron expressions & all 5 zero-Cron frequency options
-	if err := tt.Click("新建提醒"); err != nil {
-		t.Fatalf("click 新建提醒: %v", err)
+	// 1. V2.16: Click schedule card to open minimal 400x440 "提醒详情" modal -> zero Cron jargon, shows 指令/运行时间/下次运行时间.
+	if err := tt.Click("查看提醒详情 旧提醒指令"); err != nil {
+		t.Fatalf("click schedule card: %v", err)
 	}
 	tt.Frame()
 	for _, txt := range tt.Texts() {
@@ -379,45 +387,18 @@ func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 			t.Fatalf("ZERO CRON VIOLATION in modal text: %q", txt)
 		}
 	}
-	for _, freq := range []string{"一次性", "每天", "工作日", "每周", "每月"} {
-		if !tt.HasText(freq) {
-			t.Fatalf("expected frequency option %q in modal, texts=%v", freq, tt.Texts())
+	for _, want := range []string{"提醒详情", "指令", "运行时间", "下次运行时间", "删除", "取消", "保存"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q in V5.9 提醒详情 modal, texts=%v", want, tt.Texts())
 		}
 	}
-	if !tt.HasText("按本地时间（Asia/Shanghai）执行") {
-		t.Fatalf("expected local timezone preview in modal, texts=%v", tt.Texts())
-	}
 
-	// 2. Empty instruction submit -> inline error without HTTP call
-	if err := tt.Click("保存"); err != nil {
-		t.Fatalf("click 保存 on empty: %v", err)
-	}
-	tt.Frame()
-	if !tt.HasText("请输入提醒内容或指令") {
-		t.Fatalf("expected empty instruction validation error, texts=%v", tt.Texts())
-	}
-	if createCount.Load() != 0 {
-		t.Fatalf("expected no HTTP call on validation failure")
-	}
-
-	// 3. Test switching through all 5 frequencies
-	for _, label := range []string{"周期一次性", "周期工作日", "周期每月", "周期每周"} {
-		if err := tt.Click(label); err != nil {
-			t.Fatalf("click %s: %v", label, err)
-		}
-		tt.Frame()
-	}
-	// Multi-select Wednesday in Weekly mode
-	if err := tt.Click("周三"); err != nil {
-		t.Fatalf("click 周三: %v", err)
-	}
-	tt.Frame()
-
-	// Helper to type into the instruction textarea
-	focusAndType := func(accName, text string) {
+	focusAndReplace := func(accName, text string) {
 		for _, ai := range tt.AccessAll() {
 			if ai.Focusable && ai.Name == accName {
 				tt.ClickAt(ui.Point{X: ai.Bounds.X + ai.Bounds.W/2, Y: ai.Bounds.Y + ai.Bounds.H/2})
+				tt.Key(ui.Cmd, ui.KeyA)
+				tt.Key(0, ui.KeyBackspace)
 				tt.Type(text)
 				tt.Frame()
 				return
@@ -426,8 +407,8 @@ func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 		t.Fatalf("focusable field %q not found", accName)
 	}
 
-	// 4. schedModalGen race guard: submit slow failing request #1, close & reopen modal before response returns
-	focusAndType("提醒内容", "第一次提交测试竞态守卫")
+	// 2. schedModalGen race guard: submit slow failing PATCH #1, close & reopen modal before response returns.
+	focusAndReplace("指令", "第一次提交测试竞态守卫")
 	if err := tt.Click("保存"); err != nil {
 		t.Fatalf("click 保存 #1: %v", err)
 	}
@@ -436,16 +417,14 @@ func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for slow request #1")
 	}
-	// Close modal and immediately reopen before request #1 completes
 	if err := tt.Click("取消"); err != nil {
 		t.Fatalf("click 取消 to abort modal #1: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("新建提醒"); err != nil {
-		t.Fatalf("reopen 新建提醒: %v", err)
+	if err := tt.Click("查看提醒详情 旧提醒指令"); err != nil {
+		t.Fatalf("reopen 提醒详情: %v", err)
 	}
 	tt.Frame()
-	// Release request #1's 500 error -> MUST be discarded by schedModalGen!
 	close(releaseFirst)
 	time.Sleep(60 * time.Millisecond)
 	tt.Frame()
@@ -453,33 +432,24 @@ func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 		t.Fatalf("schedModalGen guard FAILED: stale error leaked into reopened modal!")
 	}
 
-	// 5. Submit valid request #2 (Weekly Monday + Wednesday) -> succeeds & adds card to Inspector!
-	if err := tt.Click("周期每周"); err != nil {
-		t.Fatalf("click 周期每周: %v", err)
-	}
-	if err := tt.Click("周三"); err != nil {
-		t.Fatalf("click 周三: %v", err)
-	}
-	focusAndType("提醒内容", "每周一和周三汇总产品进度")
+	// 3. Submit valid instruction-only PATCH #2 -> payload strictly contains ONLY {"instruction": "..."}.
+	focusAndReplace("指令", "每周一和周三汇总产品进度")
 	if err := tt.Click("保存"); err != nil {
 		t.Fatalf("click 保存 #2: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if len(app.CachedSchedules().Active) == 1 && tt.HasText("每周一和周三汇总产品进度") {
+		if tt.HasText("每周一和周三汇总产品进度") && !sh.HasBlockingModalOpen() {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	mu.Lock()
-	gotReq := lastCreateReq
+	gotBody := lastPatchBody
 	mu.Unlock()
-	if gotReq.Kind != protocol.ScheduleKindWeekly || gotReq.Timezone != "Asia/Shanghai" || len(gotReq.Weekdays) != 2 {
-		t.Fatalf("expected Weekly schedule with 2 weekdays and Asia/Shanghai tz, got %+v", gotReq)
-	}
-	if !tt.HasText("每周一和周三汇总产品进度") {
-		t.Fatalf("expected newly created schedule rendered in Inspector, texts=%v", tt.Texts())
+	if len(gotBody) != 1 || gotBody["instruction"] != "每周一和周三汇总产品进度" {
+		t.Fatalf("V2.16: expected instruction-only PATCH payload, got %+v", gotBody)
 	}
 
 	assertV23ZeroReactiveDiag(t, tt, "ZeroCronCreateEditModalAndGenGuard")

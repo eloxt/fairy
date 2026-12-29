@@ -1101,6 +1101,23 @@ func (m *MemoryStore) EnsureDefaultBot(_ context.Context, userID string, _ *stri
 	return b, true, nil
 }
 
+func (m *MemoryStore) withBotUnreadLocked(b Bot) Bot {
+	if b.LastMessageSeq <= b.LastReadSeq {
+		b.UnreadSystemEventCount = 0
+		return b
+	}
+	var count int64
+	for _, msg := range m.state.messages {
+		if msg.UserID == b.UserID && msg.BotID == b.ID &&
+			msg.Role == protocol.MessageRoleSystemEvent &&
+			msg.Seq > b.LastReadSeq && msg.Seq <= b.LastMessageSeq {
+			count++
+		}
+	}
+	b.UnreadSystemEventCount = count
+	return b
+}
+
 func (m *MemoryStore) GetBotByID(_ context.Context, userID, botID string) (Bot, error) {
 	unlock := m.lock()
 	defer unlock()
@@ -1108,7 +1125,7 @@ func (m *MemoryStore) GetBotByID(_ context.Context, userID, botID string) (Bot, 
 	if !ok || b.UserID != userID || b.DeletedAt != nil {
 		return Bot{}, ErrNotFound
 	}
-	return b, nil
+	return m.withBotUnreadLocked(b), nil
 }
 
 func (m *MemoryStore) GetBotByIDAnyStatus(_ context.Context, userID, botID string) (Bot, error) {
@@ -1118,7 +1135,7 @@ func (m *MemoryStore) GetBotByIDAnyStatus(_ context.Context, userID, botID strin
 	if !ok || b.UserID != userID {
 		return Bot{}, ErrNotFound
 	}
-	return b, nil
+	return m.withBotUnreadLocked(b), nil
 }
 
 func (m *MemoryStore) ListBots(_ context.Context, userID, searchQuery string) ([]Bot, error) {
@@ -1133,7 +1150,7 @@ func (m *MemoryStore) ListBots(_ context.Context, userID, searchQuery string) ([
 		if q != "" && !strings.Contains(strings.ToLower(b.Name), q) {
 			continue
 		}
-		out = append(out, b)
+		out = append(out, m.withBotUnreadLocked(b))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].IsPinned != out[j].IsPinned {
@@ -1165,7 +1182,7 @@ func (m *MemoryStore) UpdateBot(_ context.Context, b Bot) (Bot, error) {
 	b.IsDefault = existing.IsDefault
 	b.UpdatedAt = time.Now().UTC()
 	m.state.bots[b.ID] = b
-	return b, nil
+	return m.withBotUnreadLocked(b), nil
 }
 
 func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string) error {
@@ -1243,6 +1260,11 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 			delete(m.state.botConnectorOverride, key)
 		}
 	}
+	for id, srv := range m.state.mcpServers {
+		if srv.Scope == protocol.MCPScopeBot && srv.OwnerUserID != nil && *srv.OwnerUserID == userID && srv.BotID != nil && *srv.BotID == botID {
+			delete(m.state.mcpServers, id)
+		}
+	}
 	for id, ap := range m.state.toolApprovals {
 		if ap.UserID == userID && ap.BotID == botID {
 			delete(m.state.toolApprovals, id)
@@ -1281,7 +1303,7 @@ func (m *MemoryStore) MarkBotRead(_ context.Context, userID, botID string, lastR
 	}
 	b.UpdatedAt = time.Now().UTC()
 	m.state.bots[botID] = b
-	return b, nil
+	return m.withBotUnreadLocked(b), nil
 }
 
 func (m *MemoryStore) CreateBotSection(_ context.Context, sec BotSection) (BotSection, error) {
@@ -1385,7 +1407,7 @@ func (m *MemoryStore) DeleteBotSection(_ context.Context, userID, sectionID stri
 		}
 		b.UpdatedAt = now
 		m.state.bots[b.ID] = b
-		updatedBots = append(updatedBots, b)
+		updatedBots = append(updatedBots, m.withBotUnreadLocked(b))
 	}
 	// Mirror DB ON DELETE SET NULL on soft-deleted bots as well.
 	for id, b := range m.state.bots {

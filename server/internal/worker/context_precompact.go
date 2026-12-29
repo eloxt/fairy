@@ -155,6 +155,9 @@ func (w *Worker) handleContextPrecompact(ctx context.Context, job store.BGJob, n
 		if m.TopicSegmentID != nil && strings.TrimSpace(*m.TopicSegmentID) != "" && *m.TopicSegmentID != seg.ID {
 			continue
 		}
+		if m.Role == protocol.MessageRoleSystemEvent {
+			continue
+		}
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || m.Status == protocol.MessageStatusStreaming {
 			continue
 		}

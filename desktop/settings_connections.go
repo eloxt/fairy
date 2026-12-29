@@ -84,10 +84,10 @@ func cloneStringBoolMap(src map[string]bool) map[string]bool {
 	return out
 }
 
-// renderConnectionsSettingsTab implements V2.6 / V5.3 "设置 → 连接" (3 macOS Inset Groups, centered 720px):
+// renderConnectionsSettingsTab implements V2.6 / V5.3 / V5.9 "设置 → 连接" (3 macOS Inset Groups, centered 720px):
 //   - Group 1: 常用服务（动态 OAuth 连接器；0 启用应用时整组隐藏）
 //   - Group 2: 平台共享能力（0 共享服务时整组隐藏）
-//   - Group 3: 自定义连接（远端 MCP，Streamable HTTP only + per-record allow_private_ip）
+//   - Group 3: 自定义连接（个人全局连接，受统一个人连接配额限制，复用共享 440×580 弹窗）
 //   - All 3 unavailable: single-line gentle empty state
 func renderConnectionsSettingsTab(sh *ShellUI) {
 	pageNotice := ui.NewSignal("")
@@ -102,33 +102,11 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 	deleteMCPOpen := ui.NewSignal(false)
 	deleteMCPTarget := ui.NewSignalFunc[*protocol.MCPServerDTO](nil, nil)
 
-	// Custom Remote MCP Add/Edit Modal state (guarded by connModalGen, Streamable HTTP only).
-	modalOpen := ui.NewSignal(false)
-	modalMode := ui.NewSignal("create") // "create" | "edit"
-	editingID := ui.NewSignal("")
-	editHasSecret := ui.NewSignal(false)
-
-	nameSig := ui.NewSignal("")
-	endpointSig := ui.NewSignal("")
-	allowPrivSig := ui.NewSignal(false)
-	authTypeSig := ui.NewSignal(string(protocol.MCPAuthNone))
-	authHeaderSig := ui.NewSignal("X-API-Key")
-	authSecretSig := ui.NewSignal("")
-	customHeadersSig := ui.NewSignal("")
-
-	modalSaving := ui.NewSignal(false)
-	modalTesting := ui.NewSignal(false)
-	modalErr := ui.NewSignal("")
-	modalTestOK := ui.NewSignal("")
-
 	sh.BindBlockingModal(disconnectOpen)
 	sh.BindBlockingModal(deleteMCPOpen)
-	sh.BindBlockingModal(modalOpen)
 
-	var connModalGen uint64
 	var oauthGen atomic.Uint64
 	var oauthStartCancel context.CancelFunc
-	var mcpEditBaseline *protocol.MCPServerDTO
 	var tabAlive atomic.Bool
 	tabAlive.Store(true)
 
@@ -169,7 +147,6 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 
 	ui.OnCleanup(func() {
 		tabAlive.Store(false)
-		connModalGen++
 		cancelPendingOAuth()
 	})
 
@@ -180,21 +157,12 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 			userWatchInit = true
 			return
 		}
-		connModalGen++
 		cancelPendingOAuth()
-		mcpEditBaseline = nil
 		pendingOAuthAppID.Set("")
 		syncingOAuthApps.Set(map[string]bool{})
 		testingPersonalMCPs.Set(map[string]bool{})
 		disconnectOpen.Set(false)
 		deleteMCPOpen.Set(false)
-		modalOpen.Set(false)
-		modalSaving.Set(false)
-		modalTesting.Set(false)
-		modalErr.Set("")
-		modalTestOK.Set("")
-		authSecretSig.Set("")
-		customHeadersSig.Set("")
 		pageErr.Set("")
 		pageNotice.Set("")
 	})
@@ -229,72 +197,18 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		}
 	})
 
-	// Bump connModalGen on close so any in-flight save/test callback is discarded.
-	modalWatchInit := false
-	ui.Watch(modalOpen.Get, func(open, prev bool) {
-		if !modalWatchInit {
-			modalWatchInit = true
-			return
-		}
-		if !open && prev {
-			connModalGen++
-			modalSaving.Set(false)
-			modalTesting.Set(false)
-			modalErr.Set("")
-			modalTestOK.Set("")
-			authSecretSig.Set("")
-			customHeadersSig.Set("")
-		}
+	mcpModal := mountSharedMCPModal(sh, mcpModalConfig{
+		Scope: mcpModalScopeUser,
+		OnSaved: func(notice, testWarn string) {
+			pageNotice.Set(notice)
+			pageErr.Set(testWarn)
+		},
+		OnPageErr: func(errMsg string) {
+			pageErr.Set(errMsg)
+		},
 	})
-
-	openCreateModal := func() {
-		connModalGen++
-		mcpEditBaseline = nil
-		modalMode.Set("create")
-		editingID.Set("")
-		editHasSecret.Set(false)
-		nameSig.Set("")
-		endpointSig.Set("")
-		allowPrivSig.Set(false)
-		authTypeSig.Set(string(protocol.MCPAuthNone))
-		authHeaderSig.Set("X-API-Key")
-		authSecretSig.Set("")
-		customHeadersSig.Set("")
-		modalSaving.Set(false)
-		modalTesting.Set(false)
-		modalErr.Set("")
-		modalTestOK.Set("")
-		modalOpen.Set(true)
-	}
-
-	openEditModal := func(srv protocol.MCPServerDTO) {
-		connModalGen++
-		cp := srv
-		mcpEditBaseline = &cp
-		modalMode.Set("edit")
-		editingID.Set(srv.ID)
-		editHasSecret.Set(srv.HasAuthSecret)
-		nameSig.Set(srv.Name)
-		endpointSig.Set(srv.EndpointURL)
-		allowPrivSig.Set(srv.AllowPrivateIP)
-		if srv.AuthType.IsValid() && srv.AuthType != protocol.MCPAuthOAuth {
-			authTypeSig.Set(string(srv.AuthType))
-		} else {
-			authTypeSig.Set(string(protocol.MCPAuthNone))
-		}
-		if strings.TrimSpace(srv.AuthHeaderName) != "" {
-			authHeaderSig.Set(srv.AuthHeaderName)
-		} else {
-			authHeaderSig.Set("X-API-Key")
-		}
-		authSecretSig.Set("")
-		customHeadersSig.Set("")
-		modalSaving.Set(false)
-		modalTesting.Set(false)
-		modalErr.Set("")
-		modalTestOK.Set("")
-		modalOpen.Set(true)
-	}
+	openCreateModal := mcpModal.OpenCreate
+	openEditModal := mcpModal.OpenEdit
 
 	startOAuth := func(conn protocol.UserOAuthConnectorItemDTO) {
 		if sh.App.OfflineMode.Peek() {
@@ -376,101 +290,6 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		}(conn.AppID, conn.Name)
 	}
 
-	buildMCPFormPayload := func() (
-		name string,
-		endpoint string,
-		allowPrivateIP bool,
-		authType protocol.MCPAuthType,
-		headerName string,
-		secret string,
-		headers map[string]string,
-		errMsg string,
-	) {
-		name = strings.TrimSpace(nameSig.Peek())
-		endpoint = strings.TrimSpace(endpointSig.Peek())
-		allowPrivateIP = allowPrivSig.Peek()
-		if name == "" {
-			return "", "", false, "", "", "", nil, "请输入连接名称"
-		}
-		if vErr := model.ValidateMCPEndpointInput(endpoint, allowPrivateIP); vErr != "" {
-			return "", "", false, "", "", "", nil, vErr
-		}
-		authType = protocol.MCPAuthType(strings.TrimSpace(authTypeSig.Peek()))
-		if !authType.IsValid() {
-			authType = protocol.MCPAuthNone
-		}
-		headerName = strings.TrimSpace(authHeaderSig.Peek())
-		secret = strings.TrimSpace(authSecretSig.Peek())
-		if authType == protocol.MCPAuthCustomHeaders {
-			parsed, pErr := parseCustomHeadersInput(customHeadersSig.Peek())
-			if pErr != nil {
-				return "", "", false, "", "", "", nil, pErr.Error()
-			}
-			headers = parsed
-		}
-		return name, endpoint, allowPrivateIP, authType, headerName, secret, headers, ""
-	}
-
-	saveOrUpdateUserMCP := func(ctx context.Context, isEdit bool, targetID string, name, endpoint string, allowPrivateIP bool, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string) (protocol.MCPServerDTO, error) {
-		transport := protocol.MCPTransportStreamableHTTP
-		if !isEdit || targetID == "" {
-			return sh.App.CreateUserMCPServer(ctx, protocol.CreateMCPServerRequest{
-				Name:           name,
-				EndpointURL:    endpoint,
-				Transport:      transport,
-				AllowPrivateIP: allowPrivateIP,
-				AuthType:       authType,
-				AuthHeaderName: headerName,
-				AuthSecret:     secret,
-				CustomHeaders:  headers,
-			})
-		}
-		req := protocol.UpdateMCPServerRequest{
-			Name:           &name,
-			EndpointURL:    &endpoint,
-			Transport:      &transport,
-			AllowPrivateIP: &allowPrivateIP,
-			AuthType:       &authType,
-		}
-		if authType == protocol.MCPAuthAPIKey && headerName != "" {
-			req.AuthHeaderName = &headerName
-		}
-		if secret != "" {
-			req.AuthSecret = &secret
-		}
-		if len(headers) > 0 {
-			req.CustomHeaders = headers
-		}
-		return sh.App.UpdateUserMCPServer(ctx, targetID, req)
-	}
-
-	isPersonalMCPEditUnchanged := func(endpoint string, allowPrivateIP bool, authType protocol.MCPAuthType, headerName, secret string, headers map[string]string) bool {
-		if mcpEditBaseline == nil {
-			return false
-		}
-		b := mcpEditBaseline
-		baseAuth := b.AuthType
-		if baseAuth == "" {
-			baseAuth = protocol.MCPAuthNone
-		}
-		if strings.TrimSpace(b.EndpointURL) != endpoint || b.AllowPrivateIP != allowPrivateIP || baseAuth != authType {
-			return false
-		}
-		if secret != "" || len(headers) > 0 {
-			return false
-		}
-		if authType == protocol.MCPAuthAPIKey {
-			baseHdr := strings.TrimSpace(b.AuthHeaderName)
-			if baseHdr == "" {
-				baseHdr = "X-API-Key"
-			}
-			if baseHdr != headerName {
-				return false
-			}
-		}
-		return true
-	}
-
 	testSavedPersonalMCP := func(srv protocol.MCPServerDTO) {
 		if sh.App.OfflineMode.Peek() || testingPersonalMCPs.Peek()[srv.ID] {
 			return
@@ -504,129 +323,6 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 				pageNotice.Set(fmt.Sprintf("「%s」测试通过，已发现 %d 项能力", serverName, resp.ToolCount))
 			})
 		}(srv.ID, srv.Name)
-	}
-
-	submitUserMCP := func() {
-		if modalSaving.Peek() || modalTesting.Peek() {
-			return
-		}
-		name, endpoint, allowPriv, authType, headerName, secret, headers, valErr := buildMCPFormPayload()
-		if valErr != "" {
-			modalErr.Set(valErr)
-			return
-		}
-		isEdit := modalMode.Peek() == "edit" && editingID.Peek() != ""
-		targetID := editingID.Peek()
-		connModalGen++
-		gen := connModalGen
-		startUID := currentAccountID()
-		sessCtx := sh.App.SessionContext()
-		modalErr.Set("")
-		modalSaving.Set(true)
-		go func() {
-			saved, err := saveOrUpdateUserMCP(sessCtx, isEdit, targetID, name, endpoint, allowPriv, authType, headerName, secret, headers)
-			var (
-				testResp protocol.TestMCPServerResponse
-				testErr  error
-			)
-			if err == nil && saved.ID != "" {
-				// Run persistent server test so discovered tools are stored and stale last_error (e.g. legacy SSE migration notice) is cleared.
-				testResp, testErr = sh.App.TestUserMCPServer(sessCtx, saved.ID)
-			}
-			sh.App.RunOnUI(func() {
-				if !tabAlive.Load() || connModalGen != gen || currentAccountID() != startUID {
-					return
-				}
-				modalSaving.Set(false)
-				if err != nil {
-					modalErr.Set(formatAdminAPIError(err))
-					return
-				}
-				modalOpen.Set(false)
-				if testErr != nil {
-					pageNotice.Set("自定义连接已保存")
-					pageErr.Set("连接测试未完成：" + formatAdminAPIError(testErr))
-					return
-				}
-				if !testResp.OK {
-					pageNotice.Set("自定义连接已保存")
-					msg := strings.TrimSpace(testResp.Message)
-					if msg == "" {
-						msg = "连接测试未通过，请检查服务地址与凭据"
-					}
-					pageErr.Set(msg)
-					return
-				}
-				pageErr.Set("")
-				pageNotice.Set(fmt.Sprintf("自定义连接已保存，已发现 %d 项能力", testResp.ToolCount))
-			})
-		}()
-	}
-
-	testUserMCP := func() {
-		if modalSaving.Peek() || modalTesting.Peek() {
-			return
-		}
-		name, endpoint, allowPriv, authType, headerName, secret, headers, valErr := buildMCPFormPayload()
-		if valErr != "" {
-			modalErr.Set(valErr)
-			return
-		}
-		isEdit := modalMode.Peek() == "edit" && editingID.Peek() != ""
-		targetID := ""
-		if isEdit {
-			targetID = editingID.Peek()
-		}
-		useSavedTest := isEdit && isPersonalMCPEditUnchanged(endpoint, allowPriv, authType, headerName, secret, headers)
-		req := protocol.TestMCPServerRequest{
-			ServerID:       targetID,
-			Name:           name,
-			EndpointURL:    endpoint,
-			Transport:      protocol.MCPTransportStreamableHTTP,
-			AllowPrivateIP: allowPriv,
-			AuthType:       authType,
-			AuthHeaderName: headerName,
-			AuthSecret:     secret,
-			CustomHeaders:  headers,
-		}
-		connModalGen++
-		gen := connModalGen
-		startUID := currentAccountID()
-		sessCtx := sh.App.SessionContext()
-		modalErr.Set("")
-		modalTestOK.Set("")
-		modalTesting.Set(true)
-		go func() {
-			var (
-				testResp protocol.TestMCPServerResponse
-				testErr  error
-			)
-			if useSavedTest {
-				testResp, testErr = sh.App.TestUserMCPServer(sessCtx, targetID)
-			} else {
-				testResp, testErr = sh.App.TestUserMCPServerConfig(sessCtx, req)
-			}
-			sh.App.RunOnUI(func() {
-				if !tabAlive.Load() || connModalGen != gen || currentAccountID() != startUID {
-					return
-				}
-				modalTesting.Set(false)
-				if testErr != nil {
-					modalErr.Set(formatAdminAPIError(testErr))
-					return
-				}
-				if !testResp.OK {
-					msg := strings.TrimSpace(testResp.Message)
-					if msg == "" {
-						msg = "无法连接到该地址，请检查服务地址与凭据"
-					}
-					modalErr.Set(msg)
-					return
-				}
-				modalErr.Set("")
-				modalTestOK.Set(fmt.Sprintf("已发现 %d 项能力：%d 项只读 · %d 项写操作", testResp.ToolCount, testResp.ReadOnlyCount, testResp.WriteCount))
-			})
-		}()
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
@@ -792,24 +488,14 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 									enabledInit = *srv.UserEnabled
 								}
 								rowToggle := ui.NewSignal(enabledInit)
-								swInit := false
-								swReverting := false
+								lastConfirmed := enabledInit
 								swInFlight := false
 								ui.Watch(rowToggle.Get, func(on, prev bool) {
-									if !swInit {
-										swInit = true
-										return
-									}
-									if swReverting {
-										swReverting = false
-										return
-									}
-									if on == prev {
+									if on == prev || on == lastConfirmed {
 										return
 									}
 									if swInFlight {
-										swReverting = true
-										rowToggle.Set(prev)
+										rowToggle.Set(lastConfirmed)
 										return
 									}
 									swInFlight = true
@@ -823,10 +509,11 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 											}
 											swInFlight = false
 											if err != nil {
-												swReverting = true
-												rowToggle.Set(!next)
+												rowToggle.Set(lastConfirmed)
 												pageErr.Set(formatAdminAPIError(err))
+												return
 											}
+											lastConfirmed = next
 										})
 									}(srv.ID, on)
 								})
@@ -870,17 +557,20 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 					})
 				}
 
-				// Group 3: 自定义连接（远端 MCP）（受管理员个人连接策略控制）
+				// Group 3: 自定义连接（个人全局外部连接；受管理员个人连接策略与统一配额控制）
 				if ov.PersonalPolicy.AllowPersonalMCP {
 					maxCount := ov.PersonalPolicy.MaxPerUser
 					if maxCount <= 0 {
 						maxCount = 10
 					}
-					curCount := len(ov.PersonalMCPServers)
+					curCount := ov.TotalPersonalMCPCount
+					if curCount == 0 && len(ov.PersonalMCPServers) > 0 {
+						curCount = len(ov.PersonalMCPServers)
+					}
 					atLimit := curCount >= maxCount
-					headerTitle := "自定义连接（远端 MCP）"
+					headerTitle := "自定义连接"
 					if curCount > 0 {
-						headerTitle = fmt.Sprintf("自定义连接（远端 MCP） %d / %d", curCount, maxCount)
+						headerTitle = fmt.Sprintf("自定义连接 %d / %d", curCount, maxCount)
 					}
 					ui.Column().Style(s.Width(s.Fill)).Children(func() {
 						trailing := func() {
@@ -895,7 +585,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 						insetGroup(func() {
 							if len(ov.PersonalMCPServers) == 0 {
 								ui.Box().Style(s.Width(s.Fill), s.Padding(20, 16), s.Align(s.Center)).Children(func() {
-									ui.Text("可添加支持远端 MCP 协议的外部服务").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+									ui.Text("可添加通用外部服务连接，对所有助手生效").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
 								})
 								return
 							}
@@ -905,24 +595,14 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 								}
 								srv := item
 								rowToggle := ui.NewSignal(srv.IsEnabled)
-								swInit := false
-								swReverting := false
+								lastConfirmed := srv.IsEnabled
 								swInFlight := false
 								ui.Watch(rowToggle.Get, func(on, prev bool) {
-									if !swInit {
-										swInit = true
-										return
-									}
-									if swReverting {
-										swReverting = false
-										return
-									}
-									if on == prev {
+									if on == prev || on == lastConfirmed {
 										return
 									}
 									if swInFlight {
-										swReverting = true
-										rowToggle.Set(prev)
+										rowToggle.Set(lastConfirmed)
 										return
 									}
 									swInFlight = true
@@ -938,10 +618,11 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 											}
 											swInFlight = false
 											if err != nil {
-												swReverting = true
-												rowToggle.Set(!next)
+												rowToggle.Set(lastConfirmed)
 												pageErr.Set(formatAdminAPIError(err))
+												return
 											}
+											lastConfirmed = next
 										})
 									}(srv.ID, on)
 								})
@@ -1108,95 +789,4 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 			},
 		},
 	)
-
-	// Add / Edit Custom Remote MCP Modal (440px, Streamable HTTP only + allow_private_ip, connModalGen guarded)
-	ui.Dialog(modalOpen, func(panel ui.Element) {
-		panel.Label("自定义连接").Style(modalPanelStyle(440, 580))
-		ui.Text(func() string {
-			if modalMode.Get() == "edit" {
-				return "编辑自定义连接"
-			}
-			return "添加自定义连接"
-		}).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(410)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(2, 0)).Children(func() {
-				ui.Field("连接名称", func() {
-					ui.TextInput(nameSig).Placeholder("例如：公司知识库").Label("连接名称").Style(s.Width(s.Fill))
-				})
-
-				renderEndpointWithPrivateIPField(
-					endpointSig,
-					allowPrivSig,
-					"服务地址",
-					"允许自定义连接访问本地或内网地址",
-				)
-
-				ui.Field("认证方式", func() {
-					ui.SelectNamed(authTypeSig, []string{
-						string(protocol.MCPAuthNone),
-						string(protocol.MCPAuthBearer),
-						string(protocol.MCPAuthAPIKey),
-						string(protocol.MCPAuthCustomHeaders),
-					}, func(v string) string {
-						return mcpAuthTypeLabel(protocol.MCPAuthType(v))
-					}).Label("认证方式").Style(s.Width(s.Fill))
-				})
-
-				ui.Dynamic(func() {
-					at := protocol.MCPAuthType(authTypeSig.Get())
-					hasSec := editHasSecret.Get()
-					secPlaceholder := "输入访问令牌或密钥"
-					if hasSec {
-						secPlaceholder = "已加密保存（留空保持不变）"
-					}
-					switch at {
-					case protocol.MCPAuthBearer:
-						ui.Field("Bearer Token", func() {
-							ui.TextInput(authSecretSig).Password(true).Placeholder(secPlaceholder).Label("Bearer Token").Style(s.Width(s.Fill))
-						})
-					case protocol.MCPAuthAPIKey:
-						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-							ui.Field("Header 名称", func() {
-								ui.TextInput(authHeaderSig).Placeholder("X-API-Key").Label("Header 名称").Style(s.Width(s.Fill))
-							})
-							ui.Field("API Key", func() {
-								ui.TextInput(authSecretSig).Password(true).Placeholder(secPlaceholder).Label("API Key").Style(s.Width(s.Fill))
-							})
-						})
-					case protocol.MCPAuthCustomHeaders:
-						ui.Field("自定义请求头（每行 Header: Value）", func() {
-							ph := "X-Workspace-ID: team-1"
-							if hasSec {
-								ph = "已加密保存（留空保持不变）"
-							}
-							ui.TextArea(customHeadersSig).Placeholder(ph).Label("自定义请求头").Style(s.Width(s.Fill), s.Height(76))
-						})
-					}
-				})
-
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-					ghostActionBtn(sh, "测试连接", testUserMCP)
-					ui.Show(func() bool { return modalTesting.Get() }, func() {
-						ui.Text("正在测试连接…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-					})
-				})
-
-				ui.Show(func() bool { return modalTestOK.Get() != "" }, func() {
-					flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), modalTestOK)
-				})
-				ui.Show(func() bool { return modalErr.Get() != "" }, func() {
-					flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), modalErr)
-				})
-			})
-		})
-
-		dialogFooter(sh, func() {
-			ghostActionBtn(sh, "取消", func() { modalOpen.Set(false) })
-		}, func() {
-			primaryActionBtn(sh, "保存", func() bool {
-				return modalSaving.Get() || modalTesting.Get()
-			}, submitUserMCP)
-		})
-	})
 }

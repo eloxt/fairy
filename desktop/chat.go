@@ -65,6 +65,7 @@ type timelineRow struct {
 	Role          protocol.MessageRole
 	IsDate        bool
 	DateLabel     string
+	AfterDate     bool
 	IsRunShimmer  bool
 	RunID         string
 	IsTurnError   bool
@@ -435,12 +436,15 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 				bindings.InspectorOpen.Set(!bindings.InspectorOpen.Peek())
 			}).
 			Children(func() {
-				renderBotAvatarDynamic(
-					func() string { return headerMeta.Get().AvatarIcon },
-					func() string { return headerMeta.Get().AvatarColor },
-					20,
-					20,
-				)
+				renderBotAvatarView(BotAvatarProps{
+					BotID:         botID,
+					Scene:         AvatarSceneChatHeader,
+					ReactiveIcon:  func() string { return headerMeta.Get().AvatarIcon },
+					ReactiveColor: func() string { return headerMeta.Get().AvatarColor },
+					IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
+					BoxSize:       20,
+					IconSize:      20,
+				})
 				ui.Text(func() string {
 					return headerMeta.Get().Name
 				}).Style(
@@ -561,7 +565,7 @@ func messageHasAttachedTrailingBlocks(m protocol.MessageDTO) bool {
 		return true
 	}
 	for _, tr := range m.ToolTraces {
-		if strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
+		if isVisibleWriteReceiptTrace(tr) {
 			return true
 		}
 	}
@@ -652,6 +656,12 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 
 			var topGap float32 = 14
 			switch {
+			case m.Role == protocol.MessageRoleSystemEvent:
+				topGap = 0
+			case !insertedDate && prevMsg != nil && prevMsg.Role == protocol.MessageRoleSystemEvent:
+				// V5.9 §3.2: system_event row already carries 10px bottom padding; set TopGap=0 for symmetric 10px rhythm
+				// only when no time/date separator sits between the system_event and this message.
+				topGap = 0
 			case insertedDate || prevMsg == nil:
 				topGap = 6
 			case sameTurnAsPrevAsst && !messageHasAttachedTrailingBlocks(*prevMsg):
@@ -663,10 +673,11 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 			}
 
 			rows = append(rows, timelineRow{
-				Key:    "msg:" + m.ID,
-				MsgID:  m.ID,
-				Role:   m.Role,
-				TopGap: topGap,
+				Key:       "msg:" + m.ID,
+				MsgID:     m.ID,
+				Role:      m.Role,
+				AfterDate: insertedDate,
+				TopGap:    topGap,
 			})
 
 			if m.Role == protocol.MessageRoleAssistant && m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" {
@@ -732,12 +743,14 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 				s.Gap(10),
 				s.Padding(topPad, 24, botPad, 24),
 			).Children(func() {
-				renderBotAvatarDynamic(
-					func() string { return emptyMeta.Get().AvatarIcon },
-					func() string { return emptyMeta.Get().AvatarColor },
-					56,
-					52,
-				)
+				renderBotAvatarView(BotAvatarProps{
+					BotID:         bot.ID,
+					Scene:         AvatarSceneChatEmpty,
+					ReactiveIcon:  func() string { return emptyMeta.Get().AvatarIcon },
+					ReactiveColor: func() string { return emptyMeta.Get().AvatarColor },
+					BoxSize:       56,
+					IconSize:      52,
+				})
 				ui.Text(func() string {
 					return emptyMeta.Get().Name
 				}).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
@@ -772,6 +785,10 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 						}
 						if r.IsTurnError {
 							renderTurnFailureBar(sh, bot, r.TurnUserMsgID, r.TopGap, msgMapMemo)
+							return
+						}
+						if r.Role == protocol.MessageRoleSystemEvent {
+							renderSystemEventTimelineRow(r.MsgID, r.AfterDate, msgMapMemo)
 							return
 						}
 						renderMessageRow(sh, bot, r.MsgID, r.Role, r.TopGap, msgMapMemo, bindings)
@@ -837,6 +854,109 @@ func equalUIBlockSlices(a, b []protocol.UIBlockDTO) bool {
 		}
 	}
 	return true
+}
+
+func formatSystemEventActionLabel(action protocol.ScheduleEventAction) string {
+	switch action {
+	case protocol.ScheduleEventCreated:
+		return "已创建提醒"
+	case protocol.ScheduleEventDeleted:
+		return "已删除提醒"
+	case protocol.ScheduleEventUpdated:
+		return "已更新提醒"
+	default:
+		return "已更新提醒"
+	}
+}
+
+// renderSystemEventTimelineRow renders V5.9 §3 centered borderless timeline event cues
+// (e.g. "已创建提醒  🕒 提醒标题") at top-level ui.List hierarchy with zero card chrome.
+func renderSystemEventTimelineRow(msgID string, afterDate bool, msgMapMemo *ui.Memo[map[string]protocol.MessageDTO]) {
+	evMemo := ui.NewMemo(func() struct {
+		Action string
+		Title  string
+	} {
+		m, ok := msgMapMemo.Get()[msgID]
+		if !ok {
+			return struct {
+				Action string
+				Title  string
+			}{}
+		}
+		if m.SystemEvent != nil {
+			title := strings.TrimSpace(m.SystemEvent.Title)
+			if title == "" {
+				title = strings.TrimSpace(m.Content)
+			}
+			return struct {
+				Action string
+				Title  string
+			}{
+				Action: formatSystemEventActionLabel(m.SystemEvent.Action),
+				Title:  title,
+			}
+		}
+		return struct {
+			Action string
+			Title  string
+		}{
+			Action: "已更新提醒",
+			Title:  strings.TrimSpace(m.Content),
+		}
+	})
+
+	padTop := float32(10)
+	if afterDate {
+		padTop = 4
+	}
+
+	ui.Row().
+		Label("系统事件提示").
+		Style(
+			s.Width(s.Fill),
+			s.MaxWidth(680),
+			s.AlignSelf(s.Center),
+			s.Justify(s.Center),
+			s.Align(s.Center),
+			s.Padding(padTop, 16, 10, 16),
+		).
+		Children(func() {
+			ui.Row().
+				Style(
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.MaxWidth(520),
+				).
+				Children(func() {
+					ui.Text(func() string {
+						return evMemo.Get().Action
+					}).Style(
+						s.FontSize(11.5),
+						s.FontWeight(s.Regular),
+						s.TextColor(s.Palette.TextMuted),
+						s.NoShrink(true),
+					)
+					ui.Box().Style(s.Width(6), s.NoShrink(true))
+					ui.Icon(svgClock).Style(
+						s.Size(12),
+						s.TextColor(s.Palette.TextMuted),
+						s.NoShrink(true),
+					)
+					ui.Box().Style(s.Width(4), s.NoShrink(true))
+					ui.Text(func() string {
+						return evMemo.Get().Title
+					}).Tooltip(func() string {
+						return evMemo.Get().Title
+					}).Style(
+						s.FontSize(11.5),
+						s.FontWeight(s.Regular),
+						s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true),
+						s.Shrink(1),
+						s.MinWidth(0),
+					)
+				})
+		})
 }
 
 // renderSafeTimelineRow wraps each ui.List row builder with a panic recovery boundary (P1-4)
@@ -1153,7 +1273,7 @@ func renderMessageRow(
 		raw := msgMemo.Get().ToolTraces
 		var out []protocol.ToolTraceDTO
 		for _, tr := range raw {
-			if strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
+			if isVisibleWriteReceiptTrace(tr) {
 				out = append(out, tr)
 			}
 		}
@@ -1964,7 +2084,7 @@ func shouldSkipEmptyAssistantTimelineRow(
 		return false
 	}
 	for _, tr := range m.ToolTraces {
-		if strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
+		if isVisibleWriteReceiptTrace(tr) {
 			return false
 		}
 	}

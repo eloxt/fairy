@@ -783,7 +783,7 @@ func TestHeadlessV26_UserSettingsConnectionsDynamicCopyRefreshAndPrivateIP(t *te
 			}
 
 			// Enable allow_private_ip -> verify reactive label, public http still rejected, metadata blocked without jargon
-			if err := tt.Click("允许自定义连接访问本地或内网地址"); err != nil {
+			if err := tt.Click("允许访问本地或内网地址"); err != nil {
 				t.Fatalf("toggle allow_private_ip: %v", err)
 			}
 			tt.Frame()
@@ -975,7 +975,7 @@ func TestHeadlessV26_InspectorAndApprovalDynamicIcons(t *testing.T) {
 			tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 			tt.Advance(240 * time.Millisecond)
 
-			for _, want := range []string{"外部连接", "企业文档", "全站知识库", "在企业文档新建页面", "在团队看板移动卡片"} {
+			for _, want := range []string{"专属外部连接", "在企业文档新建页面", "在团队看板移动卡片"} {
 				if !tt.HasText(want) {
 					t.Fatalf("expected %q in main window, texts=%v", want, tt.Texts())
 				}

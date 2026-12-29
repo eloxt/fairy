@@ -118,26 +118,26 @@ func renderBotShimmerStatusRowDynamic(sh *ShellUI, bot protocol.BotDTO, textFn f
 			s.Exit(s.Opacity(0)),
 		).
 		Children(func() {
-			// Left: 22x22 rounded-square (radius 6px) softly tinted Bot avatar badge (V5.5)
+			// Left: 22x22 Bot avatar slot (V2.17-ready decoupled renderer)
 			ui.Box().Style(
 				s.Size(22),
-				s.Radius(6),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.NoShrink(true),
-				s.Dynamic(func() s.Attr {
-					return s.Background(connectorSoftBgForColorID(botSyncedColorID(sh, botID)))
-				}),
 			).Children(func() {
-				ui.Icon(func() *ui.SVG {
-					return botAvatarSVG(botSyncedAvatarIcon(sh, botID, fallbackIcon))
-				}).Style(
-					s.Size(13),
-					s.NoShrink(true),
-					s.Dynamic(func() s.Attr {
-						return s.TextColor(botIconColorForID(botSyncedColorID(sh, botID)))
-					}),
-				)
+				renderBotAvatarView(BotAvatarProps{
+					BotID:    botID,
+					BoxSize:  22,
+					IconSize: 15,
+					Scene:    AvatarSceneChatShimmer,
+					ReactiveIcon: func() string {
+						return botSyncedAvatarIcon(sh, botID, fallbackIcon)
+					},
+					ReactiveColor: func() string {
+						return botSyncedColorID(sh, botID)
+					},
+					IsWorking: func() bool { return true },
+				})
 			})
 
 			// Right: 13.5px native Kage shader Shimmer text (reactive Label exposes text for a11y & Headless Tester.HasText)

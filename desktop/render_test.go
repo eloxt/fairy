@@ -251,12 +251,9 @@ func TestHeadlessMemoryPanelBudgetSoftBufferAnd409Conflict(t *testing.T) {
 	sh.InspectorOpen.Set(true)
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
 
-	// V4.3 De-technified full-capacity red banner + memory item rendered in Inspector (ZERO tokens text)
-	if !tt.HasText("记忆已满 · 已暂停自动记录，请删除或取消置顶部分记忆") {
-		t.Fatalf("expected de-technified full capacity warning in Bot Inspector, texts=%v", tt.Texts())
-	}
-	if tt.HasText("tokens") || tt.HasText("2750 / 2500") || tt.HasText("软缓冲") {
-		t.Fatalf("V4.3 must NOT expose tokens or 软缓冲 in Bot Inspector, texts=%v", tt.Texts())
+	// V2.16: Memory capacity bar & capacity warning banners are completely removed; memory item & 已置顶 remain.
+	if tt.HasText("记忆已满") || tt.HasText("记忆快满了") || tt.HasText("记忆容量") || tt.HasText("tokens") || tt.HasText("2750 / 2500") || tt.HasText("软缓冲") {
+		t.Fatalf("V2.16 must NOT show capacity bar/warning/tokens in Bot Inspector, texts=%v", tt.Texts())
 	}
 	if !tt.HasText("偏好使用简洁的 Go 代码风格") || !tt.HasText("已置顶") {
 		t.Fatalf("expected bot memory item & 已置顶 rendered in Inspector, texts=%v", tt.Texts())
@@ -418,7 +415,7 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 	sh.App.SelectedBotID.Set("bot-fairy")
 	tt.Frame()
 
-	if !tt.HasText("Fairy") || !tt.HasText("记忆容量") || !tt.HasText("新增记忆") {
+	if !tt.HasText("Fairy") || !tt.HasText("新增记忆") {
 		t.Fatalf("expected Fairy chat & inspector auto-mounted after first login, texts=%v", tt.Texts())
 	}
 
@@ -1854,7 +1851,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Frame()
 
-	// 1. Drag sidebar resizer handle from 240px -> 300px, verify clamped update & persistence
+	// 1. Drag sidebar resizer handle from 260px -> 320px, verify clamped update & persistence
 	resizerRect, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle 调整左侧栏宽度")
@@ -1863,11 +1860,11 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	tt.Drag(startPt, ui.Point{X: startPt.X + 60, Y: 300})
 	tt.Frame()
 
-	if w := sh.App.SidebarWidth.Peek(); w < 295 || w > 305 {
-		t.Fatalf("expected SidebarWidth ~300 after +60px drag, got %.1f", w)
+	if w := sh.App.SidebarWidth.Peek(); w < 315 || w > 325 {
+		t.Fatalf("expected SidebarWidth ~320 after +60px drag, got %.1f", w)
 	}
 
-	// Double-click resizer smoothly resets width back to 240px
+	// Double-click resizer smoothly resets width back to 260px
 	resizerRect2, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle after drag")
@@ -1880,7 +1877,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 		t.Fatalf("expected SidebarWidth reset to %.1f after double-click, got %.1f", model.DefaultSidebarWidth, w)
 	}
 
-	// 2. V4.2: No collapse/expand-sidebar buttons; drag <148px snaps to 88px icon-only rail, drag >120px restores expanded, Cmd+\ toggles rail
+	// 2. V5.9: No collapse/expand-sidebar buttons; drag <156px snaps to 92px icon-only rail, drag >138px restores expanded, Cmd+\ toggles rail
 	if _, ok := tt.Find("收起左侧栏"); ok {
 		t.Fatalf("V4.2 must NOT render 收起左侧栏 button")
 	}
@@ -1888,7 +1885,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 		t.Fatalf("V4.2 must NOT render floating 展开左侧栏 button")
 	}
 
-	// Drag left below 148px threshold -> snaps to 88px compact rail
+	// Drag left below 156px threshold -> snaps to 92px compact rail
 	resizerRect3, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle before compact drag")
@@ -1897,13 +1894,13 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	tt.Drag(dragCompactStart, ui.Point{X: 110, Y: 300})
 	tt.Advance(300 * time.Millisecond)
 	if !sh.App.SidebarCompact.Peek() {
-		t.Fatalf("expected SidebarCompact=true after dragging left past <148px threshold")
+		t.Fatalf("expected SidebarCompact=true after dragging left past <156px threshold")
 	}
-	if sidebarRect, ok := tt.Find("左侧边栏"); !ok || sidebarRect.W < 86 || sidebarRect.W > 90 {
-		t.Fatalf("expected 88px compact rail width, got ok=%v rect=%+v", ok, sidebarRect)
+	if sidebarRect, ok := tt.Find("左侧边栏"); !ok || sidebarRect.W < 90 || sidebarRect.W > 94 {
+		t.Fatalf("expected 92px compact rail width, got ok=%v rect=%+v", ok, sidebarRect)
 	}
 
-	// Drag right past >120px threshold -> restores expanded sidebar
+	// Drag right past >138px threshold -> restores expanded sidebar
 	resizerRect4, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle in compact rail mode")
@@ -1912,14 +1909,14 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	tt.Drag(dragExpandStart, ui.Point{X: 210, Y: 300})
 	tt.Advance(300 * time.Millisecond)
 	if sh.App.SidebarCompact.Peek() {
-		t.Fatalf("expected SidebarCompact=false after dragging right past >120px threshold")
+		t.Fatalf("expected SidebarCompact=false after dragging right past >138px threshold")
 	}
 
 	// Cmd+\ shortcut toggles left sidebar compact rail and back
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(300 * time.Millisecond)
 	if !sh.App.SidebarCompact.Peek() {
-		t.Fatalf("expected Cmd+\\ to enter 88px compact rail")
+		t.Fatalf("expected Cmd+\\ to enter 92px compact rail")
 	}
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Advance(300 * time.Millisecond)
@@ -1946,7 +1943,7 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 		t.Fatalf("expected Escape to close sidebar search and clear query")
 	}
 
-	// 4. Inspector borderless sliding pill tabs (记忆 | 设置) & V4.4 11-color synced bot accent swatch picker
+	// 4. Inspector borderless sliding pill tabs & V5.9 Hero Avatar Popover 11-color picker
 	sh.InspectorOpen.Set(true)
 	tt.Advance(260 * time.Millisecond)
 	if err := tt.Click("助手设置"); err != nil {
@@ -1956,6 +1953,10 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	if sh.InspectorTab.Peek() != InspectorTabConfig {
 		t.Fatalf("expected InspectorTabConfig after clicking 助手设置")
 	}
+	if err := tt.Click("更换头像与颜色"); err != nil {
+		t.Fatalf("click 更换头像与颜色: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("颜色 星云紫"); err != nil {
 		t.Fatalf("click 颜色 星云紫: %v", err)
 	}
@@ -1969,6 +1970,8 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 	if gotColor != "violet" {
 		t.Fatalf("expected bot-1 synced AvatarColor='violet', got %q", gotColor)
 	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 	if err := tt.Click("助手记忆"); err != nil {
 		t.Fatalf("click 助手记忆 tab: %v", err)
 	}
@@ -2136,31 +2139,33 @@ func TestHeadlessV41P1_InspectorHeroReactiveUpdatePreservesSettingsForm(t *testi
 	}, 1280, 820)
 	tt.Advance(300 * time.Millisecond)
 
-	// Type into 名称 in Inspector Settings tab -> live preview updates Hero & keeps form alive
-	if err := tt.Click("名称"); err != nil {
-		t.Fatalf("click 名称: %v", err)
+	// V5.9: Click Hero name to enter inline rename -> live preview updates sidebar/chat & keeps draft alive
+	if err := tt.Click("编辑助手名称"); err != nil {
+		t.Fatalf("click 编辑助手名称: %v", err)
 	}
+	tt.Frame()
+	tt.Key(0, ui.KeyRight)
 	tt.Type("-草稿中")
 	tt.Frame()
 	if !tt.HasText("旧助手名-草稿中") {
-		t.Fatalf("expected live preview draft in 名称 & Hero, texts=%v", tt.Texts())
+		t.Fatalf("expected live preview draft in Hero inline rename, texts=%v", tt.Texts())
 	}
 
-	// Simulate background unread update on App.Bots -> Hero updates reactively AND Settings input draft stays preserved
+	// Simulate background unread update on App.Bots -> sidebar updates reactively AND Hero inline draft stays preserved
 	sh.App.Bots.Set([]protocol.BotDTO{
 		{ID: "bot-c1", UserID: "u-p12", Name: "新助手名", AvatarIcon: "compass", AvatarColor: "sky", UnreadCount: 4, IsDefault: false, LastMessageAt: &now},
 	})
 	tt.Frame()
 
 	if !tt.HasText("新助手名") {
-		t.Fatalf("expected Inspector Hero to reactively display 新助手名, texts=%v", tt.Texts())
+		t.Fatalf("expected sidebar/chat to reactively display 新助手名, texts=%v", tt.Texts())
 	}
 	if !tt.HasText("旧助手名-草稿中") {
-		t.Fatalf("expected Settings Name input draft preserved across background unread update, texts=%v", tt.Texts())
+		t.Fatalf("expected Hero inline rename draft preserved across background unread update, texts=%v", tt.Texts())
 	}
 
-	// Open delete confirmation dialog: clicking blurs 名称, PATCH fails against offline test URL,
-	// so P1-1 rolls back Hero/delete dialog to lastSaved "旧助手名" while keeping the draft "旧助手名-草稿中" in input!
+	// Open delete confirmation dialog: clicking blurs Hero inline input, PATCH fails against offline test URL,
+	// so rollback restores lastSaved "旧助手名" in Hero & delete dialog!
 	if err := tt.Click("删除助手"); err != nil {
 		t.Fatalf("click 删除助手: %v", err)
 	}
@@ -2175,15 +2180,12 @@ func TestHeadlessV41P1_InspectorHeroReactiveUpdatePreservesSettingsForm(t *testi
 	if !tt.HasText("删除助手“旧助手名”？") {
 		t.Fatalf("expected delete dialog title rolled back to 旧助手名 after failed PATCH, texts=%v", tt.Texts())
 	}
-	if !tt.HasText("旧助手名-草稿中") {
-		t.Fatalf("expected user draft 旧助手名-草稿中 retained in input for retry, texts=%v", tt.Texts())
-	}
 	if err := tt.Click("取消"); err != nil {
 		t.Fatalf("click 取消: %v", err)
 	}
 	tt.Frame()
 
-	// Now with 名称 unfocused, simulate remote rename -> delete dialog reactively reflects 新助手名
+	// Now with inline rename closed, simulate remote rename -> delete dialog reactively reflects 新助手名
 	sh.App.Bots.Set([]protocol.BotDTO{
 		{ID: "bot-c1", UserID: "u-p12", Name: "新助手名", AvatarIcon: "compass", AvatarColor: "sky", UnreadCount: 5, IsDefault: false, LastMessageAt: &now},
 	})
@@ -2313,16 +2315,15 @@ func TestHeadlessV41P1_MemoryCapacityBarZeroRebuildAndReactiveText(t *testing.T)
 	}, 1280, 820)
 	tt.Advance(300 * time.Millisecond)
 
-	// <80% normal state: ZERO capacity text, ZERO tokens; persistent fill bar exists
-	if tt.HasText("tokens") || tt.HasText("500 / 2500") || tt.HasText("记忆快满了") || tt.HasText("记忆已满") {
-		t.Fatalf("expected silent normal capacity bar below 80%%, texts=%v", tt.Texts())
+	// V2.16: Memory capacity progress bar & warning banners are completely removed across all budget states with ZERO remakes.
+	if tt.HasText("tokens") || tt.HasText("500 / 2500") || tt.HasText("记忆快满了") || tt.HasText("记忆已满") || tt.HasText("记忆容量") {
+		t.Fatalf("V2.16 must NOT render memory capacity UI below 80%%, texts=%v", tt.Texts())
 	}
-	fillRect1, ok := tt.Find("记忆容量进度")
-	if !ok {
-		t.Fatalf("expected persistent capacity bar fill node 记忆容量进度")
+	if _, ok := tt.Find("记忆容量进度"); ok {
+		t.Fatalf("V2.16 must NOT render capacity bar fill node 记忆容量进度")
 	}
 
-	// Update budget -> 84% warning; capacity bar & text MUST update with ZERO remakes in sheet_memory.go!
+	// Update budget -> 84% -> still ZERO capacity bar/warning text & ZERO remakes in sheet_memory.go!
 	beforeWarn := len(tt.Remakes())
 	sh.App.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{
 		UsedTokens: 2100,
@@ -2334,20 +2335,19 @@ func TestHeadlessV41P1_MemoryCapacityBarZeroRebuildAndReactiveText(t *testing.T)
 	})
 	tt.Advance(300 * time.Millisecond)
 
-	if !tt.HasText("记忆快满了") || tt.HasText("tokens") || tt.HasText("80%") {
-		t.Fatalf("expected de-technified 80-99%% warning text 记忆快满了, texts=%v", tt.Texts())
+	if tt.HasText("记忆快满了") || tt.HasText("tokens") || tt.HasText("80%") {
+		t.Fatalf("V2.16 must NOT render 80-99%% warning text, texts=%v", tt.Texts())
 	}
-	fillRect2, ok := tt.Find("记忆容量进度")
-	if !ok || fillRect2.W <= fillRect1.W {
-		t.Fatalf("expected capacity fill bar width to grow from %.1f, got %.1f (ok=%v)", fillRect1.W, fillRect2.W, ok)
+	if _, ok := tt.Find("记忆容量进度"); ok {
+		t.Fatalf("V2.16 must NOT render 记忆容量进度 at 84%%")
 	}
 	for _, r := range tt.Remakes()[beforeWarn:] {
 		if r.Remade() && strings.Contains(r.At, "sheet_memory.go") {
-			t.Fatalf("memory capacity bar rebuilt on Budget update (breaks 240ms animation): %+v", r)
+			t.Fatalf("memory panel rebuilt on Budget update: %+v", r)
 		}
 	}
 
-	// Update budget -> 106% full; red banner appears & bar reaches full track width with ZERO remakes!
+	// Update budget -> 106% -> still ZERO capacity bar/warning text & ZERO remakes!
 	beforeFull := len(tt.Remakes())
 	sh.App.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{
 		UsedTokens:   2650,
@@ -2359,12 +2359,12 @@ func TestHeadlessV41P1_MemoryCapacityBarZeroRebuildAndReactiveText(t *testing.T)
 	})
 	tt.Advance(300 * time.Millisecond)
 
-	if !tt.HasText("记忆已满 · 已暂停自动记录，请删除或取消置顶部分记忆") || tt.HasText("tokens") {
-		t.Fatalf("expected de-technified full capacity banner, texts=%v", tt.Texts())
+	if tt.HasText("记忆已满") || tt.HasText("tokens") {
+		t.Fatalf("V2.16 must NOT render full capacity banner, texts=%v", tt.Texts())
 	}
 	for _, r := range tt.Remakes()[beforeFull:] {
 		if r.Remade() && strings.Contains(r.At, "sheet_memory.go") {
-			t.Fatalf("memory capacity bar rebuilt on soft-buffer transition: %+v", r)
+			t.Fatalf("memory panel rebuilt on soft-buffer transition: %+v", r)
 		}
 	}
 }
@@ -2425,8 +2425,8 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 	if err != nil {
 		t.Fatalf("LoadPrefs after mid-drag toggle: %v", err)
 	}
-	if prefs.SidebarWidth < 285 || prefs.SidebarWidth > 295 {
-		t.Fatalf("expected mid-drag clamped width (~290) persisted on toggle, got %.1f", prefs.SidebarWidth)
+	if prefs.SidebarWidth < 305 || prefs.SidebarWidth > 315 {
+		t.Fatalf("expected mid-drag clamped width (~310) persisted on toggle, got %.1f", prefs.SidebarWidth)
 	}
 	tt.ReleaseButton(ui.Point{X: startPt.X + 50, Y: 300}, 0)
 
@@ -2486,8 +2486,8 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 		t.Fatalf("expected palette action:toggle_sidebar to toggle compact rail in RouteChat")
 	}
 
-	// --- P2-2: 920px narrow window + 340px sidebar + open Inspector -> Bot pill stays cleanly inside chat column ---
-	_ = sh.App.SetSidebarState(model.MaxSidebarWidth, false) // 340px expanded
+	// --- P2-2: 920px narrow window + 360px sidebar + open Inspector -> Bot pill stays cleanly inside chat column ---
+	_ = sh.App.SetSidebarState(model.MaxSidebarWidth, false) // 360px expanded
 	tt.Resize(920, 760)
 	sh.InspectorOpen.Set(true)
 	tt.Advance(300 * time.Millisecond)
@@ -2503,19 +2503,24 @@ func TestHeadlessV41P2_ResizerCleanupNarrowHeaderNoOverlapAndPaletteGuard(t *tes
 	if _, ok := tt.Find("展开右侧栏"); ok {
 		t.Fatalf("V4.2 must NOT render top-right floating 展开右侧栏 button")
 	}
-	if pillRect.X < 340 || pillRect.X+pillRect.W > 920-272+0.5 {
-		t.Fatalf("narrow header overflow: bot pill %+v exceeds center chat bounds [340, %d]", pillRect, 920-272)
+	inspRect, okInsp := tt.Find("右侧详情栏")
+	if !okInsp {
+		t.Fatalf("expected 右侧详情栏 rect at 920px")
+	}
+	if pillRect.X < model.MaxSidebarWidth || pillRect.X+pillRect.W > inspRect.X+0.5 {
+		t.Fatalf("narrow header overflow: bot pill %+v exceeds center chat bounds [%.0f, %.0f]", pillRect, model.MaxSidebarWidth, inspRect.X)
 	}
 
-	// Also verify compact rail (88px) at 920px keeps Bot pill cleanly inside [88, 920-272]
+	// Also verify compact rail (92px) at 920px keeps Bot pill cleanly inside [92, inspRect2.X]
 	_ = sh.App.SetSidebarCompact(true)
 	tt.Advance(300 * time.Millisecond)
 	pillRect2, okPill2 := tt.Find("切换右侧详情")
-	if !okPill2 {
-		t.Fatalf("expected bot pill at 920px compact rail")
+	inspRect2, okInsp2 := tt.Find("右侧详情栏")
+	if !okPill2 || !okInsp2 {
+		t.Fatalf("expected bot pill & inspector at 920px compact rail")
 	}
-	if pillRect2.X < 88 || pillRect2.X+pillRect2.W > 920-272+0.5 {
-		t.Fatalf("narrow compact header overflow: bot pill %+v exceeds center chat bounds [88, %d]", pillRect2, 920-272)
+	if pillRect2.X < model.CompactSidebarWidth || pillRect2.X+pillRect2.W > inspRect2.X+0.5 {
+		t.Fatalf("narrow compact header overflow: bot pill %+v exceeds center chat bounds [%.0f, %.0f]", pillRect2, model.CompactSidebarWidth, inspRect2.X)
 	}
 
 	if ow := tt.OwnedWrites(); len(ow) > 0 {
@@ -2677,8 +2682,8 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	tt.Advance(300 * time.Millisecond)
 
 	railRect, ok := tt.Find("左侧边栏")
-	if !ok || railRect.W < 86 || railRect.W > 90 {
-		t.Fatalf("expected 88px compact rail width, got ok=%v rect=%+v", ok, railRect)
+	if !ok || railRect.W < 90 || railRect.W > 94 {
+		t.Fatalf("expected 92px compact rail width, got ok=%v rect=%+v", ok, railRect)
 	}
 	plusRect, okPlus := tt.Find("新建助手")
 	searchRect, okSearch := tt.Find("搜索助手")
@@ -2688,28 +2693,28 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		t.Fatalf("expected compact rail footer buttons (+, 🔍, ⊞, avatar), got plus=%v search=%v admin=%v avatar=%v",
 			okPlus, okSearch, okAdmin, okAvatar)
 	}
-	// Top of 88px rail must NOT contain + or 🔍 (both moved to bottom footer!)
+	// Top of 92px rail must NOT contain + or 🔍 (both moved to bottom footer!)
 	if plusRect.Y < 500 || searchRect.Y < 500 {
-		t.Fatalf("expected + and 🔍 at bottom footer of 88px rail (Y>=500), got plus=%+v search=%+v", plusRect, searchRect)
+		t.Fatalf("expected + and 🔍 at bottom footer of 92px rail (Y>=500), got plus=%+v search=%+v", plusRect, searchRect)
 	}
 	// Exact vertical order in bottom footer: + < 🔍 < ⊞ < user avatar
 	if !(plusRect.Y < searchRect.Y && searchRect.Y < adminRect.Y && adminRect.Y < avatarRect.Y) {
 		t.Fatalf("expected exact compact rail footer vertical order (+ < 🔍 < ⊞ < avatar), got Y=%.1f, %.1f, %.1f, %.1f",
 			plusRect.Y, searchRect.Y, adminRect.Y, avatarRect.Y)
 	}
-	// Centered horizontally inside 88px rail (center ≈ 44px)
+	// Centered horizontally inside 92px rail (center ≈ 46px)
 	for name, r := range map[string]ui.Rect{"+": plusRect, "🔍": searchRect, "⊞": adminRect, "avatar": avatarRect} {
 		cx := r.X + r.W/2
-		if cx < 40 || cx > 48 {
-			t.Fatalf("expected compact rail button %s centered near x=44, got cx=%.1f (%+v)", name, cx, r)
+		if cx < 42 || cx > 50 {
+			t.Fatalf("expected compact rail button %s centered near x=46, got cx=%.1f (%+v)", name, cx, r)
 		}
 	}
 	// No 1px footer top border in compact rail mode either
 	imgRail := tt.Image()
 	for y := int(plusRect.Y) - 14; y <= int(plusRect.Y)-3; y++ {
-		px := imgRail.RGBAAt(44, y)
+		px := imgRail.RGBAAt(46, y)
 		if px.R == 0xE5 && px.G == 0xE5 && px.B == 0xE5 {
-			t.Fatalf("unexpected footer divider border at (44,%d) in 88px compact rail: RGBA=%v", y, px)
+			t.Fatalf("unexpected footer divider border at (46,%d) in 92px compact rail: RGBA=%v", y, px)
 		}
 	}
 
@@ -2981,14 +2986,14 @@ func TestHeadlessV42_P1_SidebarDragNoOscillationAcrossHysteresisBand(t *testing.
 
 	prevCompact := sh.App.SidebarCompact.Peek()
 	transitions := 0
-	for targetW := 160; targetW >= 115; targetW-- {
+	for targetW := 165; targetW >= 115; targetW-- {
 		x := startX + (float32(targetW) - model.DefaultSidebarWidth)
 		tt.MoveTo(ui.Point{X: x, Y: 300})
 		tt.Frame()
 		cur := sh.App.SidebarCompact.Peek()
 		if cur != prevCompact {
 			transitions++
-			if targetW != 147 || !cur {
+			if targetW != 155 || !cur {
 				t.Fatalf("unexpected collapse transition at targetW=%d: prev=%v cur=%v transitions=%d", targetW, prevCompact, cur, transitions)
 			}
 			prevCompact = cur
@@ -3001,7 +3006,7 @@ func TestHeadlessV42_P1_SidebarDragNoOscillationAcrossHysteresisBand(t *testing.
 		t.Fatalf("expected exactly 1 collapse transition and final SidebarCompact=true, got transitions=%d compact=%v", transitions, sh.App.SidebarCompact.Peek())
 	}
 
-	// Direction 2: Start from 88px compact rail, drag smoothly right pixel-by-pixel across 115..190 -> MUST flip ONCE at 133px (V4.5 >132px threshold) with ZERO rebounds!
+	// Direction 2: Start from 92px compact rail, drag smoothly right pixel-by-pixel across 115..210 -> MUST flip ONCE at 139px (V5.9 >138px threshold) with ZERO rebounds!
 	resizerRect2, ok := tt.Find("调整侧边栏宽度")
 	if !ok {
 		t.Fatalf("expected sidebar resizer handle in compact rail")
@@ -3011,27 +3016,27 @@ func TestHeadlessV42_P1_SidebarDragNoOscillationAcrossHysteresisBand(t *testing.
 
 	prevCompact = sh.App.SidebarCompact.Peek()
 	transitions = 0
-	for targetW := 115; targetW <= 190; targetW++ {
+	for targetW := 115; targetW <= 210; targetW++ {
 		x := startX2 + (float32(targetW) - model.CompactSidebarWidth)
 		tt.MoveTo(ui.Point{X: x, Y: 300})
 		tt.Frame()
 		cur := sh.App.SidebarCompact.Peek()
 		if cur != prevCompact {
 			transitions++
-			if targetW != 133 || cur {
+			if targetW != 139 || cur {
 				t.Fatalf("unexpected expand transition at targetW=%d: prev=%v cur=%v transitions=%d", targetW, prevCompact, cur, transitions)
 			}
 			prevCompact = cur
 		}
 	}
-	tt.ReleaseButton(ui.Point{X: startX2 + (190 - model.CompactSidebarWidth), Y: 300}, 0)
+	tt.ReleaseButton(ui.Point{X: startX2 + (210 - model.CompactSidebarWidth), Y: 300}, 0)
 	tt.Advance(300 * time.Millisecond)
 
 	if transitions != 1 || sh.App.SidebarCompact.Peek() {
 		t.Fatalf("expected exactly 1 expand transition and final SidebarCompact=false, got transitions=%d compact=%v", transitions, sh.App.SidebarCompact.Peek())
 	}
-	if w := sh.App.SidebarWidth.Peek(); w < 185 || w > 195 {
-		t.Fatalf("expected final restored width ~190px, got %.1f", w)
+	if w := sh.App.SidebarWidth.Peek(); w < 205 || w > 215 {
+		t.Fatalf("expected final restored width ~210px, got %.1f", w)
 	}
 }
 
@@ -3354,18 +3359,17 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 		t.Fatalf("pinning older memory must promote to hot tier, got tier=%v pin=%v", gotTier, gotPin)
 	}
 
-	// Capacity 80–99% (via count ratio: 85/100 even when tokens low) -> "记忆快满了"
+	// V2.16: Ordinary-user capacity bar & warning copy are completely removed across 85% and 100% budgets.
 	app.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{UsedTokens: 300, MaxTokens: 2500, UsedCount: 85, MaxCount: 100})
 	tt.Frame()
-	if !tt.HasText("记忆快满了") || tt.HasText("记忆已满") {
-		t.Fatalf("expected 记忆快满了 at 85%% count ratio, texts=%v", tt.Texts())
+	if tt.HasText("记忆快满了") || tt.HasText("记忆已满") || tt.HasText("记忆容量") {
+		t.Fatalf("V2.16 must NOT show capacity copy at 85%% ratio, texts=%v", tt.Texts())
 	}
 
-	// Capacity >=100% -> "记忆已满 · 已暂停自动记录，请删除或取消置顶部分记忆"
 	app.BotMemory.Budget.Set(protocol.MemoryBudgetDTO{UsedTokens: 2550, MaxTokens: 2500, UsedCount: 100, MaxCount: 100, InSoftBuffer: true})
 	tt.Frame()
-	if !tt.HasText("记忆已满 · 已暂停自动记录，请删除或取消置顶部分记忆") {
-		t.Fatalf("expected full capacity copy at >=100%%, texts=%v", tt.Texts())
+	if tt.HasText("记忆已满") || tt.HasText("记忆快满了") {
+		t.Fatalf("V2.16 must NOT show full capacity copy at >=100%%, texts=%v", tt.Texts())
 	}
 
 	// Restore mock revisions & blocklist after LoadMemoryScope refreshed them
@@ -3516,15 +3520,15 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 		t.Fatalf("expected de-technified 422 error with zero English tech jargon, texts=%v", tt.Texts())
 	}
 
-	// 6. V4.4 Ultra-minimal Bot Settings tab: Name, Color, Avatar, Pin ONLY (ZERO legacy tech fields)
+	// 6. V5.9 Ultra-minimal Bot Settings tab: strictly 专属外部连接 only (ZERO legacy tech fields or 侧栏置顶)
 	sh.InspectorTab.Set(InspectorTabConfig)
 	tt.Frame()
-	if !tt.HasText("侧栏置顶") || !tt.HasText("颜色") || !tt.HasText("头像") {
-		t.Fatalf("expected V4.4 minimal Bot settings controls, texts=%v", tt.Texts())
+	if !tt.HasText("专属外部连接") {
+		t.Fatalf("expected V5.9 minimal Bot settings 专属外部连接, texts=%v", tt.Texts())
 	}
-	for _, forbidden := range []string{"自动记住重要信息", "自动记忆", "系统提示词", "System Prompt", "简介", "对话模型"} {
+	for _, forbidden := range []string{"侧栏置顶", "自动记住重要信息", "自动记忆", "系统提示词", "System Prompt", "简介", "对话模型"} {
 		if tt.HasText(forbidden) {
-			t.Fatalf("V4.4 Bot settings must NOT render legacy field %q, texts=%v", forbidden, tt.Texts())
+			t.Fatalf("V5.9 Bot settings must NOT render legacy field %q, texts=%v", forbidden, tt.Texts())
 		}
 	}
 
@@ -3992,8 +3996,8 @@ func TestHeadlessSidebarDragNoBlackPill(t *testing.T) {
 	if !sh.SidebarDragging.Peek() || !sh.App.SidebarCompact.Peek() {
 		t.Fatalf("expected SidebarDragging=true and SidebarCompact=true after left snap")
 	}
-	if railRect, ok := tt.Find("左侧边栏"); !ok || railRect.W < 86 || railRect.W > 90 {
-		t.Fatalf("expected 88px compact rail width during snap drag, got ok=%v rect=%+v", ok, railRect)
+	if railRect, ok := tt.Find("左侧边栏"); !ok || railRect.W < 90 || railRect.W > 94 {
+		t.Fatalf("expected 92px compact rail width during snap drag, got ok=%v rect=%+v", ok, railRect)
 	}
 	assertNoDarkPillRightOfResizer("compact-rail-drag")
 
@@ -4259,34 +4263,35 @@ func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing
 		}
 	}
 
-	// 6. Custom Bot Inspector Settings: shows 删除助手, live-updates color/icon/pin and PATCHes server
+	// 6. Custom Bot Inspector Settings: shows 删除助手; Hero Avatar Popover live-updates color/icon and PATCHes server
 	sh.InspectorTab.Set(InspectorTabConfig)
 	tt.Frame()
 	if !tt.HasText("删除助手") {
 		t.Fatalf("custom bot MUST display 删除助手 in Inspector Settings, texts=%v", tt.Texts())
 	}
+	if err := tt.Click("更换头像与颜色"); err != nil {
+		t.Fatalf("click Inspector 更换头像与颜色: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("颜色 珊瑚红"); err != nil {
 		t.Fatalf("click Inspector 颜色 珊瑚红: %v", err)
 	}
 	if err := tt.Click("图标 探索"); err != nil {
 		t.Fatalf("click Inspector 图标 探索: %v", err)
 	}
-	if err := tt.Click("侧栏置顶"); err != nil {
-		t.Fatalf("click Inspector 侧栏置顶: %v", err)
-	}
 	tt.Frame()
 
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if patchCalls.Load() >= 3 {
+		if patchCalls.Load() >= 2 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 		tt.Frame()
 	}
 	tt.Frame()
-	if patchCalls.Load() < 3 {
-		t.Fatalf("expected >=3 PATCH /v1/bots/bot-created calls (color, icon, pin), got %d", patchCalls.Load())
+	if patchCalls.Load() < 2 {
+		t.Fatalf("expected >=2 PATCH /v1/bots/bot-created calls (color, icon), got %d", patchCalls.Load())
 	}
 	var updatedBot protocol.BotDTO
 	for _, b := range app.Bots.Peek() {
@@ -4294,9 +4299,11 @@ func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing
 			updatedBot = b
 		}
 	}
-	if updatedBot.AvatarColor != "coral" || updatedBot.AvatarIcon != "compass" || !updatedBot.IsPinned {
-		t.Fatalf("expected live-synced coral/compass/pinned custom bot, got %+v", updatedBot)
+	if updatedBot.AvatarColor != "coral" || updatedBot.AvatarIcon != "compass" {
+		t.Fatalf("expected live-synced coral/compass custom bot, got %+v", updatedBot)
 	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 
 	// 7. Command Palette (Cmd+K) displays bot items with V4.4 custom rows and switches cleanly
 	tt.Key(ui.Cmd, ui.KeyK)
@@ -4419,18 +4426,18 @@ func TestHeadlessV44Round2_InspectorP1RollbackRetryAndCleanup(t *testing.T) {
 		return list[0]
 	}
 
-	// 1. Offline mode: clicking color/icon/pin rolls back immediately & NEVER pollutes SQLite or sends HTTP
+	// 1. Offline mode: clicking Hero avatar shows offline notice & NEVER pollutes SQLite or sends HTTP
 	app.SetOfflineMode(true)
 	tt.Frame()
-	if err := tt.Click("颜色 珊瑚红"); err != nil {
-		t.Fatalf("offline click color: %v", err)
+	if err := tt.Click("更换头像与颜色"); err != nil {
+		t.Fatalf("offline click avatar: %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("当前处于离线只读模式") {
 		t.Fatalf("expected offline error notice, texts=%v", tt.Texts())
 	}
 	if b := getBot(); b.AvatarColor != "emerald" {
-		t.Fatalf("offline edit must roll back App.Bots color to emerald, got %q", b.AvatarColor)
+		t.Fatalf("offline edit must keep App.Bots color emerald, got %q", b.AvatarColor)
 	}
 	if db := getDBBot(); db.AvatarColor != "emerald" {
 		t.Fatalf("offline edit must NEVER pollute SQLite cached_bots, got %q", db.AvatarColor)
@@ -4439,11 +4446,15 @@ func TestHeadlessV44Round2_InspectorP1RollbackRetryAndCleanup(t *testing.T) {
 		t.Fatalf("offline edit must NOT call PATCH, got %d calls", patchCalls.Load())
 	}
 
-	// 2. Online + Server 500: edit Name & submit -> SQLite untouched, App.Bots rolled back, retry NOT locked!
+	// 2. Online + Server 500: edit Color & Name -> SQLite untouched, App.Bots rolled back, retry NOT locked!
 	app.SetOfflineMode(false)
 	failServer.Store(true)
 	tt.Frame()
 
+	if err := tt.Click("更换头像与颜色"); err != nil {
+		t.Fatalf("open avatar popover: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("颜色 晴空蓝"); err != nil {
 		t.Fatalf("500 click color: %v", err)
 	}
@@ -4462,11 +4473,15 @@ func TestHeadlessV44Round2_InspectorP1RollbackRetryAndCleanup(t *testing.T) {
 	if db := getDBBot(); db.AvatarColor != "emerald" {
 		t.Fatalf("500 PATCH must leave SQLite untouched (emerald), got %q", db.AvatarColor)
 	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 
-	// Edit Name to "初始助手-新名" and press Enter while server returns 500
-	if err := tt.Click("名称"); err != nil {
-		t.Fatalf("focus 名称: %v", err)
+	// Edit Name to "初始助手-新名" via Hero inline rename and press Enter while server returns 500
+	if err := tt.Click("编辑助手名称"); err != nil {
+		t.Fatalf("focus 编辑助手名称: %v", err)
 	}
+	tt.Frame()
+	tt.Key(0, ui.KeyRight)
 	tt.Type("-新名")
 	tt.Frame()
 	// Live preview does NOT pollute SQLite!
@@ -4491,9 +4506,15 @@ func TestHeadlessV44Round2_InspectorP1RollbackRetryAndCleanup(t *testing.T) {
 		t.Fatalf("500 name PATCH must keep SQLite 初始助手, got %q", db.Name)
 	}
 
-	// 3. Server recovers to 200 -> pressing Enter with the EXACT SAME name MUST retry & succeed!
+	// 3. Server recovers to 200 -> editing to the EXACT SAME name MUST retry & succeed!
 	failServer.Store(false)
 	callsBeforeRetry := patchCalls.Load()
+	if err := tt.Click("编辑助手名称"); err != nil {
+		t.Fatalf("reopen 编辑助手名称 for retry: %v", err)
+	}
+	tt.Frame()
+	tt.Type("初始助手-新名")
+	tt.Frame()
 	tt.Key(0, ui.KeyEnter)
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -4514,8 +4535,13 @@ func TestHeadlessV44Round2_InspectorP1RollbackRetryAndCleanup(t *testing.T) {
 		t.Fatalf("expected retried name 初始助手-新名 persisted to SQLite, got %q", db.Name)
 	}
 
-	// 4. OnCleanup: uncommitted Name while offline rolls back cleanly when switching to Memory tab;
+	// 4. OnCleanup: uncommitted Name while offline rolls back cleanly when closing Inspector;
 	//    uncommitted valid Name while online auto-commits when closing Inspector.
+	if err := tt.Click("编辑助手名称"); err != nil {
+		t.Fatalf("open inline rename before offline cleanup: %v", err)
+	}
+	tt.Frame()
+	tt.Key(0, ui.KeyRight)
 	app.SetOfflineMode(true)
 	tt.Frame()
 	tt.Type("-离线脏草稿")
@@ -4523,19 +4549,21 @@ func TestHeadlessV44Round2_InspectorP1RollbackRetryAndCleanup(t *testing.T) {
 	if getBot().Name != "初始助手-新名-离线脏草稿" {
 		t.Fatalf("expected live preview before cleanup, got %q", getBot().Name)
 	}
-	sh.InspectorTab.Set(InspectorTabMemory)
-	tt.Frame()
+	sh.InspectorOpen.Set(false)
+	tt.Advance(240 * time.Millisecond)
 	if getBot().Name != "初始助手-新名" {
 		t.Fatalf("OnCleanup while offline must roll back dirty preview to 初始助手-新名, got %q", getBot().Name)
 	}
 
-	// Return to Settings online, type "-自动保存", and close Inspector -> OnCleanup auto-submits PATCH!
+	// Reopen Inspector online, type "-自动保存", and close Inspector -> OnCleanup auto-submits PATCH!
 	app.SetOfflineMode(false)
-	sh.InspectorTab.Set(InspectorTabConfig)
-	tt.Frame()
-	if err := tt.Click("名称"); err != nil {
-		t.Fatalf("refocus 名称: %v", err)
+	sh.InspectorOpen.Set(true)
+	tt.Advance(240 * time.Millisecond)
+	if err := tt.Click("编辑助手名称"); err != nil {
+		t.Fatalf("refocus 编辑助手名称: %v", err)
 	}
+	tt.Frame()
+	tt.Key(0, ui.KeyRight)
 	tt.Type("-自动保存")
 	tt.Frame()
 	callsBeforeClose := patchCalls.Load()
@@ -4723,8 +4751,12 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 
-	// --- P2-2 + R2-P1-1: Rapid color + icon clicks serialize strictly FIFO (never concurrent on wire) ---
+	// --- P2-2 + R2-P1-1: Rapid color + icon clicks in Hero Popover serialize strictly FIFO (never concurrent on wire) ---
 	sh.InspectorTab.Set(InspectorTabConfig)
+	tt.Frame()
+	if err := tt.Click("更换头像与颜色"); err != nil {
+		t.Fatalf("open Hero avatar popover: %v", err)
+	}
 	tt.Frame()
 	if err := tt.Click("颜色 晴空蓝"); err != nil {
 		t.Fatalf("click color sky: %v", err)
@@ -4753,6 +4785,8 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 		time.Sleep(15 * time.Millisecond)
 	}
 	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 
 	if maxInFlight.Load() != 1 {
 		t.Fatalf("R2-P1-1: expected max concurrent in-flight PATCHes = 1, got %d", maxInFlight.Load())
@@ -4778,10 +4812,12 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 		t.Fatalf("P2-2: serialized PATCH did not converge SQLite state: %+v", dbList)
 	}
 
-	// --- P2-3: Renaming bot reactively updates composer placeholder, composer quote strip, and inline quote preview ---
-	if err := tt.Click("名称"); err != nil {
-		t.Fatalf("focus Inspector 名称: %v", err)
+	// --- P2-3: Renaming bot via Hero inline rename reactively updates composer placeholder, quote strip, and inline quote preview ---
+	if err := tt.Click("编辑助手名称"); err != nil {
+		t.Fatalf("focus Inspector 编辑助手名称: %v", err)
 	}
+	tt.Frame()
+	tt.Key(0, ui.KeyRight)
 	tt.Type("-改名后")
 	tt.Frame()
 	tt.Key(0, ui.KeyEnter)
@@ -4954,10 +4990,12 @@ func TestHeadlessV44Round3_FIFOSerializationErrorRecoveryAndNameBackspaceRestore
 		return protocol.BotDTO{}
 	}
 
-	// 1. R2-P2-3: Type live preview into 名称, then backspace back to lastSaved.Name -> Hero/sidebar MUST restore immediately!
-	if err := tt.Click("名称"); err != nil {
-		t.Fatalf("focus 名称: %v", err)
+	// 1. R2-P2-3: Type live preview into Hero inline rename, then backspace back to lastSaved.Name -> Hero/sidebar MUST restore immediately!
+	if err := tt.Click("编辑助手名称"); err != nil {
+		t.Fatalf("focus 编辑助手名称: %v", err)
 	}
+	tt.Frame()
+	tt.Key(0, ui.KeyRight)
 	tt.Type("-预览")
 	tt.Frame()
 	if got := getBot().Name; got != "原名-预览" {
@@ -4991,8 +5029,14 @@ func TestHeadlessV44Round3_FIFOSerializationErrorRecoveryAndNameBackspaceRestore
 	if got := getBot().Name; got != "原名" {
 		t.Fatalf("R2-P2-3: backspacing from >50 chars back to lastSaved.Name must restore 原名, got %q", got)
 	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
 
 	// 2. R2-P1-1: Earlier queued PATCH fails 500 while newer PATCH is queued -> newer PATCH runs serially & succeeds without rollback!
+	if err := tt.Click("更换头像与颜色"); err != nil {
+		t.Fatalf("open Hero avatar popover: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("颜色 珊瑚红"); err != nil {
 		t.Fatalf("click color coral: %v", err)
 	}

@@ -1168,12 +1168,9 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 	_ = json.Unmarshal(bTrig1, &td1)
 	app1ID := *td1.ApprovalID
 
-	// Disable mail OAuth override on this bot BEFORE approving the scheduled card!
-	resp, raw = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/"+apps.MailSourceKey, token, protocol.UpdateBotConnectorRequest{
-		IsEnabled: false,
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("disable bot mail override: status=%d body=%s", resp.StatusCode, string(raw))
+	// Revoke mail OAuth authorization (needs_reauth) BEFORE approving the scheduled card!
+	if _, err := env.app.Store.UpdateUserOAuthConnectionStatus(ctx, bot.UserID, apps.MailApp.ID, protocol.OAuthStatusNeedsReauth, "token revoked"); err != nil {
+		t.Fatalf("mark mail oauth needs_reauth: %v", err)
 	}
 
 	// Clicking approve MUST fail cleanly at ExecuteApprovedTool policy re-check with ZERO upstream sends!
@@ -1193,11 +1190,8 @@ func TestV23_E2E_V22R2_ScheduledApprovalRevocationCascadeAndStaleReclaim(t *test
 	}
 
 	// --- Part B (P1-3): Disconnect OAuth cascade-cancels pending scheduled 2h card & finalizes message ---
-	resp, raw = env.doJSON(t, http.MethodPut, "/v1/bots/"+bot.ID+"/connectors/"+apps.MailSourceKey, token, protocol.UpdateBotConnectorRequest{
-		IsEnabled: true,
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("re-enable bot gmail override: status=%d body=%s", resp.StatusCode, string(raw))
+	if _, err := env.app.Store.UpdateUserOAuthConnectionStatus(ctx, bot.UserID, apps.MailApp.ID, protocol.OAuthStatusConnected, ""); err != nil {
+		t.Fatalf("restore mail oauth connected: %v", err)
 	}
 
 	runAt2 := clk.Now().Add(5 * time.Minute)

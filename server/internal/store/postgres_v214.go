@@ -207,6 +207,7 @@ func (s *PostgresStore) FilterOwnedMessageIDs(
 		WHERE user_id = $1::uuid
 		  AND bot_id = $2::uuid
 		  AND id = ANY($3::uuid[])
+		  AND role <> 'system_event'
 		  AND status NOT IN ('superseded', 'failed')
 		  AND NOT (is_carrier AND btrim(content) = '')`,
 		userID, botID, validIDs,

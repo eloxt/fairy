@@ -49,6 +49,7 @@ func filterValidUUIDs(raw []string) []string {
 // including V2.11 carrier-shell exclusion (`NOT m.is_carrier`) and scheduled-turn run_id exclusion.
 func buildValidConversationMessageClauses(startIdx int, excl ConversationMessageExclusion) ([]string, []any, int) {
 	clauses := []string{
+		"m.role <> 'system_event'",
 		"m.status NOT IN ('superseded', 'failed', 'streaming')",
 		"btrim(m.content) <> ''",
 		"NOT m.is_carrier",

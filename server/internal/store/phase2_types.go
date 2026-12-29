@@ -33,6 +33,7 @@ type Message struct {
 	Citations           []protocol.CitationDTO
 	UIBlocks            []protocol.UIBlockDTO
 	TodoItems           []protocol.TodoItemDTO
+	SystemEvent         *protocol.SystemEventDTO
 	SentTimezone        string
 	TimeClues           []TimeClueDTO
 	SearchTokens        string
@@ -63,6 +64,11 @@ func (m Message) ToDTO() protocol.MessageDTO {
 		v := *m.RunID
 		runID = &v
 	}
+	var sysEvt *protocol.SystemEventDTO
+	if m.SystemEvent != nil {
+		cp := *m.SystemEvent
+		sysEvt = &cp
+	}
 	return protocol.MessageDTO{
 		ID:                  m.ID,
 		BotID:               m.BotID,
@@ -84,6 +90,7 @@ func (m Message) ToDTO() protocol.MessageDTO {
 		Citations:           citations,
 		UIBlocks:            uiBlocks,
 		TodoItems:           todoItems,
+		SystemEvent:         sysEvt,
 		TokenCount:          m.TokenCount,
 		CreatedAt:           m.CreatedAt,
 		UpdatedAt:           m.UpdatedAt,
@@ -98,6 +105,7 @@ type MessageListFilter struct {
 	AroundSeq       *int64
 	Limit           int
 	ExcludeStatuses []protocol.MessageStatus
+	ExcludeRoles    []protocol.MessageRole
 }
 
 type MessageSearchHit struct {

@@ -1356,7 +1356,7 @@ func (s *Service) executeApprovalResumeRun(
 		Model:                 model,
 		IsScheduled:           source == protocol.ToolApprovalSourceScheduled,
 		Unattended:            source == protocol.ToolApprovalSourceScheduled,
-		AllowClientTools:      source != protocol.ToolApprovalSourceScheduled && bot.AllowClientTools,
+		AllowClientTools:      source != protocol.ToolApprovalSourceScheduled,
 		ClientInstanceID:      resolvedInstanceID,
 		ClientOnline:          clientOnline,
 		ClientPlatform:        clientPlatform,

@@ -624,7 +624,7 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 					hasMail = true
 				}
 			}
-			sawOnlyCalendarTools = hasCal && !hasMail
+			sawOnlyCalendarTools = hasCal && hasMail
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{{
 					ID:        "call_cal_read",
@@ -678,7 +678,7 @@ func TestV22_GoogleAllOAuth_IndependentBotSwitches_ReadSilentAndWriteApprovalCAS
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
 
 	if !sawOnlyCalendarTools {
-		t.Fatal("expected Calendar tools enabled and Mail tools disabled on this bot")
+		t.Fatal("V2.16: expected both global Calendar and Mail tools enabled on this bot")
 	}
 	if up.calListCount.Load() != 1 {
 		t.Fatalf("expected 1 silent calendar read call, got %d", up.calListCount.Load())

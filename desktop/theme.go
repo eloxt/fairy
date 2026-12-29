@@ -1567,43 +1567,7 @@ func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount 
 	})
 }
 
-// --- V4.4 Scene-Symbol Bot Avatar & Picker Helpers ---
-
-// renderBotAvatar renders a pure-path Style B scene-symbol SVG avatar tinted with the bot's dual-mode preset color.
-func renderBotAvatar(iconID, colorID string, boxSize, iconSize float32) ui.Element {
-	return ui.Box().Style(
-		s.Size(boxSize),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.NoShrink(true),
-	).Children(func() {
-		ui.Icon(botAvatarSVG(iconID)).Style(
-			s.Size(iconSize),
-			s.TextColor(botIconColorForID(colorID)),
-			s.NoShrink(true),
-		)
-	})
-}
-
-// renderBotAvatarDynamic reactively updates a Bot's scene-symbol SVG and dual-mode tint in place with zero rebuilds.
-func renderBotAvatarDynamic(getIcon func() string, getColor func() string, boxSize, iconSize float32) ui.Element {
-	return ui.Box().Style(
-		s.Size(boxSize),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.NoShrink(true),
-	).Children(func() {
-		ui.Icon(func() *ui.SVG {
-			return botAvatarSVG(getIcon())
-		}).Style(
-			s.Size(iconSize),
-			s.NoShrink(true),
-			s.Dynamic(func() s.Attr {
-				return s.TextColor(botIconColorForID(getColor()))
-			}),
-		)
-	})
-}
+// --- V4.4 Scene-Symbol Bot Avatar Picker Helpers (rendering decoupled in bot_avatar.go) ---
 
 // renderBotColorSwatches renders the 11-color dual-mode preset swatch row(s) with crisp selected ring feedback.
 func renderBotColorSwatches(

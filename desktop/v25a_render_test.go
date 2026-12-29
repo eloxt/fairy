@@ -357,50 +357,13 @@ func TestHeadlessV25AScheduleSilentCheckboxAndLastCheckCard(t *testing.T) {
 		t.Fatalf("expected silent card to show last check status line, texts=%v", tt.Texts())
 	}
 
-	// 2. Open "+ 新建提醒" modal, check "无异常或无新内容时静默不打扰", verify sub-hint & POST payload
-	if err := tt.Click("+ 新建提醒"); err != nil {
-		t.Fatalf("click + 新建提醒: %v", err)
+	// 2. V2.16 removed "+ 新建提醒" button & silent checkbox from Inspector modal (created via chat only).
+	if tt.HasText("+ 新建提醒") || tt.HasText("无异常或无新内容时静默不打扰") {
+		t.Fatalf("V2.16: expected + 新建提醒 and silent checkbox removed from Inspector Schedules, texts=%v", tt.Texts())
 	}
-	tt.Frame()
-	if !tt.HasText("无异常或无新内容时静默不打扰") {
-		t.Fatalf("expected silent checkbox in schedule modal, texts=%v", tt.Texts())
-	}
-	if tt.HasText("例行检查无变化时仅记录巡检时间，不发消息也不弹通知") {
-		t.Fatalf("expected silent sub-hint hidden while checkbox is unchecked by default")
-	}
-
-	if err := tt.Click("无异常或无新内容时静默不打扰"); err != nil {
-		t.Fatalf("click silent checkbox: %v", err)
-	}
-	tt.Frame()
-	if !tt.HasText("例行检查无变化时仅记录巡检时间，不发消息也不弹通知") {
-		t.Fatalf("expected silent sub-hint visible after checking silent box, texts=%v", tt.Texts())
-	}
-
-	if err := tt.Click("提醒内容"); err != nil {
-		t.Fatalf("focus 提醒内容: %v", err)
-	}
-	tt.Type("每天巡检线上日志，有异常再提醒")
-	tt.Frame()
-	if err := tt.Click("保存"); err != nil {
-		t.Fatalf("click 保存: %v", err)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && !postDone.Load() {
-		tt.Frame()
-		time.Sleep(15 * time.Millisecond)
-	}
-	tt.Frame()
-	if !postDone.Load() {
-		t.Fatalf("expected POST /v1/schedules to be called")
-	}
-	mu.Lock()
-	if got, _ := postBody["silent_if_no_change"].(bool); !got {
-		mu.Unlock()
-		t.Fatalf("expected silent_if_no_change=true in POST payload, got %+v", postBody)
-	}
-	mu.Unlock()
+	_ = &postDone
+	_ = postBody
+	_ = &mu
 
 	assertNoTechnicalJargon(t, tt.Texts(), "ScheduleSilentModalAndCard")
 	assertV25AZeroReactiveDiag(t, tt, "ScheduleSilentModalAndCard")

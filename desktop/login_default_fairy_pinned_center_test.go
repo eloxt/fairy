@@ -375,7 +375,7 @@ func TestHeadless_PinnedBotsGridHorizontallyCenteredAndUniformSlotWidth(t *testi
 	sh.App.SetGate(model.GateReady)
 	sh.App.SetBots(makePinnedBots(1))
 	sh.App.SetSelectedBotID("bot-p-Fairy")
-	sh.App.SidebarWidth.Set(240)
+	sh.App.SidebarWidth.Set(model.DefaultSidebarWidth)
 
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -427,27 +427,27 @@ func TestHeadless_PinnedBotsGridHorizontallyCenteredAndUniformSlotWidth(t *testi
 		return rects
 	}
 
-	// Case 1: 1 pinned bot @ 240px -> cols=2, fixed 104px tile centered horizontally (NOT stretched).
-	sh.App.SidebarWidth.Set(240)
+	// Case 1: 1 pinned bot @ 260px -> cols=2, fixed tile centered horizontally (NOT stretched).
+	sh.App.SidebarWidth.Set(model.DefaultSidebarWidth)
 	sh.App.SetBots(makePinnedBots(1))
 	tt.Frame()
-	assertCenteredRow("1-pinned@240px", 240, 1, []string{"置顶助手 Fairy"})
+	assertCenteredRow("1-pinned@260px", 260, 1, []string{"置顶助手 Fairy"})
 
-	// Case 2: 2 pinned bots @ 240px -> cols=2, both 104px, centered horizontally.
+	// Case 2: 2 pinned bots @ 260px -> cols=2, both centered horizontally.
 	sh.App.SetBots(makePinnedBots(2))
 	tt.Frame()
-	assertCenteredRow("2-pinned@240px", 240, 2, []string{"置顶助手 Fairy", "置顶助手 研发"})
+	assertCenteredRow("2-pinned@260px", 260, 2, []string{"置顶助手 Fairy", "置顶助手 研发"})
 
-	// Case 3: 3 pinned bots @ 240px -> full 3-col row, equal slot width, centered.
+	// Case 3: 3 pinned bots @ 260px (>=248px) -> full 3-col row, equal slot width, centered.
 	sh.App.SetBots(makePinnedBots(3))
 	tt.Frame()
-	assertCenteredRow("3-pinned@240px", 240, 3, []string{"置顶助手 Fairy", "置顶助手 研发", "置顶助手 写作"})
+	assertCenteredRow("3-pinned@260px", 260, 3, []string{"置顶助手 Fairy", "置顶助手 研发", "置顶助手 写作"})
 
-	// Case 4: 4 pinned bots @ 240px -> row 1 (3 tiles) + partial row 2 (1 tile) centered & identical width.
+	// Case 4: 4 pinned bots @ 260px -> row 1 (3 tiles) + partial row 2 (1 tile) centered & identical width.
 	sh.App.SetBots(makePinnedBots(4))
 	tt.Frame()
-	r4Row1 := assertCenteredRow("4-pinned-row1@240px", 240, 4, []string{"置顶助手 Fairy", "置顶助手 研发", "置顶助手 写作"})
-	r4Row2 := assertCenteredRow("4-pinned-row2@240px", 240, 4, []string{"置顶助手 翻译"})
+	r4Row1 := assertCenteredRow("4-pinned-row1@260px", 260, 4, []string{"置顶助手 Fairy", "置顶助手 研发", "置顶助手 写作"})
+	r4Row2 := assertCenteredRow("4-pinned-row2@260px", 260, 4, []string{"置顶助手 翻译"})
 	if r4Row2[0].Y <= r4Row1[0].Y+20 {
 		t.Fatalf("4-pinned row 2 expected below row 1: row1.Y=%.1f row2.Y=%.1f", r4Row1[0].Y, r4Row2[0].Y)
 	}
@@ -455,37 +455,37 @@ func TestHeadless_PinnedBotsGridHorizontallyCenteredAndUniformSlotWidth(t *testi
 		t.Fatalf("partial row 2 tile must match row 1 width: row1=%.1f row2=%.1f", r4Row1[0].W, r4Row2[0].W)
 	}
 
-	// Case 5: 5 pinned bots @ 240px -> row 1 (3 tiles) + partial row 2 (2 tiles) centered & identical width.
+	// Case 5: 5 pinned bots @ 260px -> row 1 (3 tiles) + partial row 2 (2 tiles) centered & identical width.
 	sh.App.SetBots(makePinnedBots(5))
 	tt.Frame()
-	r5Row1 := assertCenteredRow("5-pinned-row1@240px", 240, 5, []string{"置顶助手 Fairy", "置顶助手 研发", "置顶助手 写作"})
-	r5Row2 := assertCenteredRow("5-pinned-row2@240px", 240, 5, []string{"置顶助手 翻译", "置顶助手 数据"})
+	r5Row1 := assertCenteredRow("5-pinned-row1@260px", 260, 5, []string{"置顶助手 Fairy", "置顶助手 研发", "置顶助手 写作"})
+	r5Row2 := assertCenteredRow("5-pinned-row2@260px", 260, 5, []string{"置顶助手 翻译", "置顶助手 数据"})
 	if r5Row2[0].Y <= r5Row1[0].Y+20 {
 		t.Fatalf("5-pinned row 2 expected below row 1: row1.Y=%.1f row2.Y=%.1f", r5Row1[0].Y, r5Row2[0].Y)
 	}
 
-	// Case 6: 3 pinned bots @ 200px (<224px -> cols=2) -> row 1 (2 tiles) + partial row 2 (1 tile) centered.
-	sh.App.SidebarWidth.Set(200)
+	// Case 6: 3 pinned bots @ 220px (<248px -> cols=2) -> row 1 (2 tiles) + partial row 2 (1 tile) centered.
+	sh.App.SidebarWidth.Set(220)
 	sh.App.SetBots(makePinnedBots(3))
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
-	rNarrow1 := assertCenteredRow("3-pinned-row1@200px", 200, 3, []string{"置顶助手 Fairy", "置顶助手 研发"})
-	rNarrow2 := assertCenteredRow("3-pinned-row2@200px", 200, 3, []string{"置顶助手 写作"})
+	rNarrow1 := assertCenteredRow("3-pinned-row1@220px", 220, 3, []string{"置顶助手 Fairy", "置顶助手 研发"})
+	rNarrow2 := assertCenteredRow("3-pinned-row2@220px", 220, 3, []string{"置顶助手 写作"})
 	if rNarrow2[0].Y <= rNarrow1[0].Y+20 {
-		t.Fatalf("3-pinned@200px row 2 expected below row 1: row1.Y=%.1f row2.Y=%.1f", rNarrow1[0].Y, rNarrow2[0].Y)
+		t.Fatalf("3-pinned@220px row 2 expected below row 1: row1.Y=%.1f row2.Y=%.1f", rNarrow1[0].Y, rNarrow2[0].Y)
 	}
 
-	// Case 7: 3 pinned bots @ 340px (wide sidebar -> cols=3, capped at 88px) -> centered without stretching.
-	sh.App.SidebarWidth.Set(340)
+	// Case 7: 3 pinned bots @ 360px (wide sidebar -> cols=3, capped at 92px) -> centered without stretching.
+	sh.App.SidebarWidth.Set(model.MaxSidebarWidth)
 	sh.App.SetBots(makePinnedBots(3))
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
-	rWide := assertCenteredRow("3-pinned@340px", 340, 3, []string{"置顶助手 Fairy", "置顶助手 研发", "置顶助手 写作"})
-	if absF(rWide[0].W-88) > 1.0 {
-		t.Fatalf("expected 3-col tile width capped at 88px at 340px sidebar, got %.1f", rWide[0].W)
+	rWide := assertCenteredRow("3-pinned@360px", 360, 3, []string{"置顶助手 Fairy", "置顶助手 研发", "置顶助手 写作"})
+	if absF(rWide[0].W-92) > 1.0 {
+		t.Fatalf("expected 3-col tile width capped at 92px at 360px sidebar, got %.1f", rWide[0].W)
 	}
 
-	// Case 8: 88px compact icon-only rail -> 48x48px capsules centered horizontally along 88px rail.
+	// Case 8: 92px compact icon-only rail -> 54x54px capsules centered horizontally along 92px rail.
 	sh.App.SetSidebarCompact(true)
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
@@ -493,12 +493,12 @@ func TestHeadless_PinnedBotsGridHorizontallyCenteredAndUniformSlotWidth(t *testi
 	if !ok {
 		t.Fatalf("compact rail item Fairy not found")
 	}
-	if absF(railItem.W-48) > 1.5 || absF(railItem.H-48) > 1.5 {
-		t.Fatalf("expected 48x48 compact rail capsule, got %.1fx%.1f", railItem.W, railItem.H)
+	if absF(railItem.W-54) > 1.5 || absF(railItem.H-54) > 1.5 {
+		t.Fatalf("expected 54x54 compact rail capsule, got %.1fx%.1f", railItem.W, railItem.H)
 	}
 	railCenterX := railItem.X + railItem.W/2
 	if absF(railCenterX-model.CompactSidebarWidth/2) > 2.0 {
-		t.Fatalf("expected 88px compact rail capsule centered around X=44, got center=%.1f (rect=%+v)", railCenterX, railItem)
+		t.Fatalf("expected 92px compact rail capsule centered around X=46, got center=%.1f (rect=%+v)", railCenterX, railItem)
 	}
 
 	assertNoReactiveDiagnostics(t, tt)
@@ -525,7 +525,7 @@ func TestHeadless_PinnedGridMultiRowCenteredWhitespaceHitTest(t *testing.T) {
 	sh.App.SetGate(model.GateReady)
 	sh.App.SetBots(bots)
 	sh.App.SetSelectedBotID("bot-p0")
-	sh.App.SidebarWidth.Set(240)
+	sh.App.SidebarWidth.Set(model.DefaultSidebarWidth)
 	sh.App.SidebarCompact.Set(false)
 
 	var uiCtx *ui.Context
@@ -613,7 +613,7 @@ func TestHeadless_PinnedGridMultiRowCenteredWhitespaceHitTest(t *testing.T) {
 		subSh.App.SetGate(model.GateReady)
 		subSh.App.SetBots(bots)
 		subSh.App.SetSelectedBotID("bot-p0")
-		subSh.App.SidebarWidth.Set(240)
+		subSh.App.SidebarWidth.Set(model.DefaultSidebarWidth)
 		subSh.App.SidebarCompact.Set(false)
 
 		var subCtx *ui.Context

@@ -758,14 +758,14 @@ func (s *PostgresStore) ListSettings(ctx context.Context) (map[string]SettingRec
 	return out, rows.Err()
 }
 
-const botSelectCols = `id::text, user_id::text, name, avatar, avatar_color, bio, system_prompt, model_id::text, auto_memory_enabled, allow_client_tools, section_id::text, sort_order, pinned_order, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, last_extracted_seq, active_run_id::text, deleted_at, created_at, updated_at`
+const botSelectCols = `id::text, user_id::text, name, avatar, avatar_color, bio, system_prompt, model_id::text, auto_memory_enabled, allow_client_tools, section_id::text, sort_order, pinned_order, is_pinned, is_default, last_message_seq, last_message_at, last_message_preview, last_read_seq, CASE WHEN bots.last_message_seq > bots.last_read_seq THEN (SELECT COUNT(*) FROM messages m WHERE m.user_id = bots.user_id AND m.bot_id = bots.id AND m.role = 'system_event' AND m.seq > bots.last_read_seq AND m.seq <= bots.last_message_seq) ELSE 0 END, last_extracted_seq, active_run_id::text, deleted_at, created_at, updated_at`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
 	err := row.Scan(
 		&b.ID, &b.UserID, &b.Name, &b.Avatar, &b.AvatarColor, &b.Bio, &b.SystemPrompt, &b.ModelID,
 		&b.AutoMemoryEnabled, &b.AllowClientTools, &b.SectionID, &b.SortOrder, &b.PinnedOrder, &b.IsPinned, &b.IsDefault,
-		&b.LastMessageSeq, &b.LastMessageAt, &b.LastMessagePreview, &b.LastReadSeq,
+		&b.LastMessageSeq, &b.LastMessageAt, &b.LastMessagePreview, &b.LastReadSeq, &b.UnreadSystemEventCount,
 		&b.LastExtractedSeq, &b.ActiveRunID, &b.DeletedAt, &b.CreatedAt, &b.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1007,6 +1007,9 @@ func (s *PostgresStore) DeleteBotIsolated(ctx context.Context, userID, botID str
 			return err
 		}
 		if _, err := ptx.db.Exec(ctx, `DELETE FROM bot_connector_overrides WHERE user_id = $1::uuid AND bot_id = $2::uuid`, userID, botID); err != nil {
+			return err
+		}
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM mcp_servers WHERE owner_user_id = $1::uuid AND bot_id = $2::uuid AND scope = 'bot'`, userID, botID); err != nil {
 			return err
 		}
 		if _, err := ptx.db.Exec(ctx, `DELETE FROM schedule_runs WHERE user_id = $1::uuid AND bot_id = $2::uuid`, userID, botID); err != nil {

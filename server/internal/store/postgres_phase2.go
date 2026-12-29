@@ -71,18 +71,18 @@ func (s *PostgresStore) UpdateBotExtractCursor(ctx context.Context, userID, botI
 	return nil
 }
 
-const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, run_id::text, bubble_index, is_carrier, turn_outcome, recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count, created_at, updated_at`
+const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, run_id::text, bubble_index, is_carrier, turn_outcome, recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, system_event, sent_timezone, time_clues, token_count, created_at, updated_at`
 
 func scanMessage(row pgx.Row) (Message, error) {
 	var msg Message
 	var role, status string
-	var recallRaw, memEventsRaw, toolTracesRaw, citationsRaw, uiBlocksRaw, todoItemsRaw, timeCluesRaw []byte
+	var recallRaw, memEventsRaw, toolTracesRaw, citationsRaw, uiBlocksRaw, todoItemsRaw, sysEvtRaw, timeCluesRaw []byte
 	err := row.Scan(
 		&msg.ID, &msg.BotID, &msg.UserID, &msg.Seq, &msg.ClientMsgID,
 		&role, &msg.Content, &status,
 		&msg.ReplyToMessageID, &msg.ParentUserMessageID, &msg.TopicSegmentID,
 		&msg.RunID, &msg.BubbleIndex, &msg.IsCarrier, &msg.TurnOutcome,
-		&recallRaw, &memEventsRaw, &toolTracesRaw, &citationsRaw, &uiBlocksRaw, &todoItemsRaw, &msg.SentTimezone, &timeCluesRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
+		&recallRaw, &memEventsRaw, &toolTracesRaw, &citationsRaw, &uiBlocksRaw, &todoItemsRaw, &sysEvtRaw, &msg.SentTimezone, &timeCluesRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Message{}, ErrNotFound
@@ -126,6 +126,12 @@ func scanMessage(row pgx.Row) (Message, error) {
 		var todos []protocol.TodoItemDTO
 		if json.Unmarshal(todoItemsRaw, &todos) == nil && len(todos) > 0 {
 			msg.TodoItems = todos
+		}
+	}
+	if len(sysEvtRaw) > 0 && string(sysEvtRaw) != "null" {
+		var se protocol.SystemEventDTO
+		if json.Unmarshal(sysEvtRaw, &se) == nil && se.Type != "" {
+			msg.SystemEvent = &se
 		}
 	}
 	if len(timeCluesRaw) > 0 && string(timeCluesRaw) != "null" {
@@ -197,24 +203,33 @@ func (s *PostgresStore) CreateMessage(ctx context.Context, msg Message) (Message
 			timeCluesJSON = string(raw)
 		}
 	}
+	var sysEvtJSON any
+	if msg.SystemEvent != nil {
+		if raw, err := json.Marshal(msg.SystemEvent); err == nil {
+			sysEvtJSON = string(raw)
+		}
+	}
 	if msg.BubbleIndex < 0 {
 		msg.BubbleIndex = 0
 	}
-	searchTokens := messageSearchTokensSQL(msg.Content, msg.Status)
+	var searchTokens *string
+	if msg.Role != protocol.MessageRoleSystemEvent {
+		searchTokens = messageSearchTokensSQL(msg.Content, msg.Status)
+	}
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO messages (
 			id, bot_id, user_id, seq, client_msg_id, role, content, status,
 			reply_to_message_id, parent_user_message_id, topic_segment_id,
 			run_id, bubble_index, is_carrier, turn_outcome,
-			recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count, search_tsv
+			recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, system_event, sent_timezone, time_clues, token_count, search_tsv
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::uuid, $13, $14, $15, $16::jsonb, $17::jsonb, $18::jsonb, $19::jsonb, $20::jsonb, $21::jsonb, $22, $23::jsonb, $24, to_tsvector('simple', $25::text))
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::uuid, $13, $14, $15, $16::jsonb, $17::jsonb, $18::jsonb, $19::jsonb, $20::jsonb, $21::jsonb, $22::jsonb, $23, $24::jsonb, $25, to_tsvector('simple', $26::text))
 		RETURNING `+messageSelectCols,
 		msg.ID, msg.BotID, msg.UserID, msg.Seq, msg.ClientMsgID,
 		string(msg.Role), msg.Content, string(msg.Status),
 		msg.ReplyToMessageID, msg.ParentUserMessageID, msg.TopicSegmentID,
 		msg.RunID, msg.BubbleIndex, msg.IsCarrier, msg.TurnOutcome,
-		recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.SentTimezone, timeCluesJSON, msg.TokenCount, searchTokens,
+		recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, sysEvtJSON, msg.SentTimezone, timeCluesJSON, msg.TokenCount, searchTokens,
 	)
 	created, err := scanMessage(row)
 	if err != nil && isUniqueViolation(err) && msg.ClientMsgID != nil && *msg.ClientMsgID != "" {
@@ -278,7 +293,10 @@ func (s *PostgresStore) UpdateMessage(ctx context.Context, msg Message) (Message
 			todoItemsJSON = string(raw)
 		}
 	}
-	searchTokens := messageSearchTokensSQL(msg.Content, msg.Status)
+	var searchTokens *string
+	if msg.Role != protocol.MessageRoleSystemEvent {
+		searchTokens = messageSearchTokensSQL(msg.Content, msg.Status)
+	}
 	return scanMessage(s.db.QueryRow(ctx, `
 		UPDATE messages
 		SET content = $4,
@@ -315,7 +333,7 @@ func (s *PostgresStore) DeleteMessage(ctx context.Context, userID, botID, msgID 
 func (s *PostgresStore) GetLatestMessage(ctx context.Context, userID, botID string) (Message, error) {
 	return scanMessage(s.db.QueryRow(ctx, `
 		SELECT `+messageSelectCols+` FROM messages
-		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status <> 'superseded'
+		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status <> 'superseded' AND role <> 'system_event'
 		ORDER BY seq DESC LIMIT 1`, userID, botID))
 }
 
@@ -331,9 +349,20 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 	for i, st := range filter.ExcludeStatuses {
 		excl[i] = string(st)
 	}
-	exclClause := ""
-	if len(excl) > 0 {
-		exclClause = " AND NOT (status = ANY($4::text[]))"
+	exclRoles := make([]string, len(filter.ExcludeRoles))
+	for i, r := range filter.ExcludeRoles {
+		exclRoles[i] = string(r)
+	}
+	appendFilters := func(q string, args []any) (string, []any) {
+		if len(excl) > 0 {
+			args = append(args, excl)
+			q += fmt.Sprintf(" AND NOT (status = ANY($%d::text[]))", len(args))
+		}
+		if len(exclRoles) > 0 {
+			args = append(args, exclRoles)
+			q += fmt.Sprintf(" AND NOT (role = ANY($%d::text[]))", len(args))
+		}
+		return q, args
 	}
 
 	readRows := func(rows pgx.Rows) ([]Message, error) {
@@ -353,10 +382,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 		half := limit / 2
 		argsBefore := []any{filter.UserID, filter.BotID, *filter.AroundSeq}
 		qBefore := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq <= $3`
-		if len(excl) > 0 {
-			qBefore += exclClause
-			argsBefore = append(argsBefore, excl)
-		}
+		qBefore, argsBefore = appendFilters(qBefore, argsBefore)
 		qBefore += fmt.Sprintf(` ORDER BY seq DESC LIMIT %d`, half+2)
 		rowsB, err := s.db.Query(ctx, qBefore, argsBefore...)
 		if err != nil {
@@ -380,10 +406,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 		}
 		argsAfter := []any{filter.UserID, filter.BotID, *filter.AroundSeq}
 		qAfter := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq > $3`
-		if len(excl) > 0 {
-			qAfter += exclClause
-			argsAfter = append(argsAfter, excl)
-		}
+		qAfter, argsAfter = appendFilters(qAfter, argsAfter)
 		qAfter += fmt.Sprintf(` ORDER BY seq ASC LIMIT %d`, remain+1)
 		rowsA, err := s.db.Query(ctx, qAfter, argsAfter...)
 		if err != nil {
@@ -403,10 +426,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 	if filter.AfterSeq != nil {
 		args := []any{filter.UserID, filter.BotID, *filter.AfterSeq}
 		q := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq > $3`
-		if len(excl) > 0 {
-			q += exclClause
-			args = append(args, excl)
-		}
+		q, args = appendFilters(q, args)
 		q += fmt.Sprintf(` ORDER BY seq ASC LIMIT %d`, limit+1)
 		rows, err := s.db.Query(ctx, q, args...)
 		if err != nil {
@@ -424,10 +444,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 		if len(out) > 0 {
 			beforeArgs := []any{filter.UserID, filter.BotID, out[0].Seq}
 			beforeQ := `SELECT EXISTS (SELECT 1 FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq < $3`
-			if len(excl) > 0 {
-				beforeQ += exclClause
-				beforeArgs = append(beforeArgs, excl)
-			}
+			beforeQ, beforeArgs = appendFilters(beforeQ, beforeArgs)
 			beforeQ += `)`
 			if err := s.db.QueryRow(ctx, beforeQ, beforeArgs...).Scan(&hasMoreBefore); err != nil {
 				return nil, false, false, err
@@ -439,10 +456,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 	if filter.BeforeSeq != nil {
 		args := []any{filter.UserID, filter.BotID, *filter.BeforeSeq}
 		q := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq < $3`
-		if len(excl) > 0 {
-			q += exclClause
-			args = append(args, excl)
-		}
+		q, args = appendFilters(q, args)
 		q += fmt.Sprintf(` ORDER BY seq DESC LIMIT %d`, limit+1)
 		rows, err := s.db.Query(ctx, q, args...)
 		if err != nil {
@@ -463,10 +477,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 		if len(out) > 0 {
 			afterArgs := []any{filter.UserID, filter.BotID, out[len(out)-1].Seq}
 			afterQ := `SELECT EXISTS (SELECT 1 FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq > $3`
-			if len(excl) > 0 {
-				afterQ += exclClause
-				afterArgs = append(afterArgs, excl)
-			}
+			afterQ, afterArgs = appendFilters(afterQ, afterArgs)
 			afterQ += `)`
 			if err := s.db.QueryRow(ctx, afterQ, afterArgs...).Scan(&hasMoreAfter); err != nil {
 				return nil, false, false, err
@@ -477,10 +488,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 
 	args := []any{filter.UserID, filter.BotID}
 	q := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid`
-	if len(excl) > 0 {
-		q += ` AND NOT (status = ANY($3::text[]))`
-		args = append(args, excl)
-	}
+	q, args = appendFilters(q, args)
 	q += fmt.Sprintf(` ORDER BY seq DESC LIMIT %d`, limit+1)
 	rows, err := s.db.Query(ctx, q, args...)
 	if err != nil {
@@ -509,12 +517,14 @@ func (s *PostgresStore) ListMessagesBySeqRange(ctx context.Context, userID, botI
 		rows, err = s.db.Query(ctx, `
 			SELECT `+messageSelectCols+` FROM messages
 			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq >= $3 AND seq <= $4
+			  AND role <> 'system_event'
 			  AND status NOT IN ('superseded', 'failed')
 			ORDER BY seq ASC`, userID, botID, startSeq, endSeq)
 	} else {
 		rows, err = s.db.Query(ctx, `
 			SELECT `+messageSelectCols+` FROM messages
 			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq >= $3
+			  AND role <> 'system_event'
 			  AND status NOT IN ('superseded', 'failed')
 			ORDER BY seq ASC`, userID, botID, startSeq)
 	}
@@ -545,12 +555,14 @@ func (s *PostgresStore) ListRecentMessagesInSegment(ctx context.Context, userID,
 		rows, err = s.db.Query(ctx, `
 			SELECT `+messageSelectCols+` FROM messages
 			WHERE user_id = $1::uuid AND bot_id = $2::uuid AND topic_segment_id = $3::uuid
+			  AND role <> 'system_event'
 			  AND status NOT IN ('superseded', 'failed')
 			ORDER BY seq DESC LIMIT $4`, userID, botID, segmentID, limit)
 	} else {
 		rows, err = s.db.Query(ctx, `
 			SELECT `+messageSelectCols+` FROM messages
 			WHERE user_id = $1::uuid AND bot_id = $2::uuid
+			  AND role <> 'system_event'
 			  AND status NOT IN ('superseded', 'failed')
 			ORDER BY seq DESC LIMIT $3`, userID, botID, limit)
 	}
@@ -598,6 +610,7 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 		FROM messages m
 		JOIN bots b ON b.id = m.bot_id AND b.deleted_at IS NULL
 		WHERE m.user_id = $1::uuid
+		  AND m.role <> 'system_event'
 		  AND m.status NOT IN ('superseded', 'failed')
 		  AND (
 		      (m.search_tsv IS NOT NULL AND $3 <> '' AND m.search_tsv @@ to_tsquery('simple', NULLIF($3, '')))

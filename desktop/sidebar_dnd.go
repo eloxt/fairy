@@ -19,31 +19,27 @@ const (
 	sidebarDragAutoScrollTick           = 16 * time.Millisecond
 	sidebarDragAutoScrollMaxPx  float32 = 12
 	sectionHoverExpandDelay             = 450 * time.Millisecond
-	pinnedGridThreeColMinW      float32 = 224
-	pinnedGridLargeIconMinW     float32 = 280
-	pinnedGridHorizontalPadPx   float32 = 10
+	pinnedGridThreeColMinW      float32 = 248
+	pinnedGridHorizontalPadPx   float32 = 12
 	pinnedGridBorderPx          float32 = 1
-	pinnedGridGapPx             float32 = 6
-	pinnedGridTwoColMaxTileW    float32 = 104
-	pinnedGridThreeColMaxTileW  float32 = 88
+	pinnedGridGapPx             float32 = 8
+	pinnedGridTwoColMaxTileW    float32 = 114
+	pinnedGridThreeColMaxTileW  float32 = 92
 	pinnedGridMinTileW          float32 = 48
 )
 
-// pinnedGridLayout computes the V4.5 adaptive pinned grid column count (2 or 3)
-// and icon size (46px in 2-col, 40px in 3-col, 44px in wide 3-col >=280px).
-func pinnedGridLayout(sidebarWidth float32, pinnedCount int) (cols int, iconSize float32) {
+// pinnedGridLayout computes the V5.9 adaptive pinned grid column count (2 or 3)
+// and avatar container box size (52px in 2-col, 48px in 3-col when sidebar >= 248px).
+func pinnedGridLayout(sidebarWidth float32, pinnedCount int) (cols int, boxSize float32) {
 	if sidebarWidth < pinnedGridThreeColMinW || pinnedCount <= 2 {
-		return 2, 46
+		return 2, 52
 	}
-	if sidebarWidth >= pinnedGridLargeIconMinW {
-		return 3, 44
-	}
-	return 3, 40
+	return 3, 48
 }
 
 // pinnedGridTileWidth computes the fixed uniform slot width for each pinned Bot tile
 // so single-bot rows and partial trailing rows stay horizontally centered without stretching.
-// Formula: floor((sidebarInnerWidth - (cols - 1) * gap) / cols), capped at 104px (2-col) / 88px (3-col).
+// Formula: floor((sidebarInnerWidth - (cols - 1) * gap) / cols), capped at 114px (2-col) / 92px (3-col).
 func pinnedGridTileWidth(sidebarWidth float32, cols int) float32 {
 	if cols < 2 {
 		cols = 2
@@ -1102,12 +1098,13 @@ func renderSidebarDragGhost(dnd *sidebarDragTracker) {
 			}),
 		).PassThrough(true).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				renderBotAvatarDynamic(
-					func() string { return dnd.State.Get().BotIcon },
-					func() string { return dnd.State.Get().BotColor },
-					22,
-					20,
-				)
+				renderBotAvatarView(BotAvatarProps{
+					Scene:         AvatarSceneDragGhost,
+					ReactiveIcon:  func() string { return dnd.State.Get().BotIcon },
+					ReactiveColor: func() string { return dnd.State.Get().BotColor },
+					BoxSize:       22,
+					IconSize:      20,
+				})
 				ui.Text(func() string { return dnd.State.Get().BotName }).Style(
 					s.FontSize(12.5),
 					s.FontWeight(s.Medium),
