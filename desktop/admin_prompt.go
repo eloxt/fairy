@@ -142,6 +142,7 @@ func formatPromptMetaSummary(dto *protocol.AdminSystemPromptDTO) string {
 }
 
 func renderAdminSystemPromptSection(sh *ShellUI) {
+	ctx := ui.Current()
 	var sectionAlive atomic.Bool
 	sectionAlive.Store(true)
 	var loadGen uint64
@@ -653,7 +654,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 							s.BorderColor(btnBorderColor()),
 							elevation1Shadow(),
 							s.Hover(s.Background(hoverSurfaceColor())),
-							s.Pressed(s.Scale(0.98)),
+							pressScaleAttr(ctx),
 							s.Disabled(s.Opacity(0.35)),
 							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 						).
@@ -696,7 +697,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 								s.BorderWidth(1),
 								s.BorderColor(promptChipBorderColor()),
 								s.Hover(s.Background(promptChipHoverBgColor())),
-								s.Pressed(s.Scale(0.97)),
+								pressScaleAttr(ctx),
 								ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 							).
 							OnHover(func(in bool) {
@@ -953,7 +954,8 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					s.Background(s.Palette.Accent),
 					elevation1Shadow(),
 					s.Hover(s.Background(s.Palette.AccentHover)),
-					s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.98)),
+					s.Pressed(s.Background(s.Palette.AccentPressed)),
+					pressScaleAttr(ctx),
 					s.Disabled(s.Opacity(0.35)),
 					ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 				).
@@ -1058,7 +1060,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						s.BorderColor(btnBorderColor()),
 						elevation1Shadow(),
 						s.Hover(s.Background(hoverSurfaceColor())),
-						s.Pressed(s.Scale(0.98)),
+						pressScaleAttr(ctx),
 						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 					).
 					OnClick(func() {

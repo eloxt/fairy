@@ -522,10 +522,6 @@ func renderInspectorForBot(
 				//   -> 332px Popover carrying unified renderBot3DAppearancePicker (2x7 14 3D shapes + 1px divider + 11 colors)
 				// - Clickable centered 17px Semibold name -> inline 208x32 TextInput (Enter/blur submit, Esc/empty revert)
 				heroGaze := newBotAvatarGazeHandle(100)
-				heroHoverScale := s.Hover(s.Scale(1.05))
-				if ui.Untrack(func() bool { return ctx != nil && ctx.Preferences().ReduceMotion }) {
-					heroHoverScale = s.Hover(s.Scale(1.0))
-				}
 				heroCol := ui.Column().Style(
 					s.Width(s.Fill),
 					s.Align(s.Center),
@@ -547,7 +543,7 @@ func renderInspectorForBot(
 							s.Background(s.Transparent),
 							s.BorderWidth(0),
 							s.Cursor(s.CursorPointer),
-							heroHoverScale,
+							heroHoverScaleAttr(ctx),
 							pressScaleAttr(ctx),
 							ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPop220}),
 							s.Enter(s.Opacity(0.35), s.Scale(0.86), s.Rotate(-6)),
@@ -692,8 +688,7 @@ func renderInspectorForBot(
 								ui.Text(func() string {
 									return heroMeta.Get().Name
 								}).Style(
-									s.FontSize(17),
-									s.FontWeight(s.Semibold),
+									typoTitle(),
 									s.TextColor(s.Palette.Text),
 									s.SingleLine(true),
 								)

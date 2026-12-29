@@ -285,7 +285,7 @@ func renderAdminViewBody(sh *ShellUI) {
 				renderBorderlessIconBtn(sh, "返回", "返回对话", "arrow.left", svgArrowLeft, 26, 7, 14, false, func() {
 					sh.ActiveRoute.Set(RouteChat)
 				})
-				ui.Text("管理后台").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				ui.Text("管理后台").Style(typoSubheadline(), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			})
 
 			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 10), s.Gap(3)).Children(func() {
@@ -3294,6 +3294,7 @@ func fingerprintAttachmentStorage(cfg *protocol.AttachmentStorageConfigDTO) attS
 }
 
 func renderAdminSettingsTab(sh *ShellUI) {
+	ctx := ui.Current()
 	tabAlive := true
 	var settingsTabAlive atomic.Bool
 	settingsTabAlive.Store(true)
@@ -4536,7 +4537,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 									s.BorderColor(btnBorderColor()),
 									elevation1Shadow(),
 									s.Hover(s.Background(hoverSurfaceColor())),
-									s.Pressed(s.Scale(0.98)),
+									pressScaleAttr(ctx),
 									s.Disabled(s.Opacity(0.45)),
 									ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 								).
@@ -4565,7 +4566,8 @@ func renderAdminSettingsTab(sh *ShellUI) {
 								s.Background(s.Palette.Accent),
 								elevation1Shadow(),
 								s.Hover(s.Background(s.Palette.AccentHover)),
-								s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.98)),
+								s.Pressed(s.Background(s.Palette.AccentPressed)),
+								pressScaleAttr(ctx),
 								s.Disabled(s.Opacity(0.35)),
 								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 							).

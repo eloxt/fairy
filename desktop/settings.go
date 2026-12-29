@@ -70,7 +70,7 @@ func renderSettingsView(sh *ShellUI) {
 				renderBorderlessIconBtn(sh, "返回", "返回对话", "arrow.left", svgArrowLeft, 26, 7, 14, false, func() {
 					sh.ActiveRoute.Set(RouteChat)
 				})
-				ui.Text("设置").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				ui.Text("设置").Style(typoSubheadline(), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			})
 
 			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 10), s.Gap(3)).Children(func() {
@@ -447,8 +447,7 @@ func renderAccountTab(sh *ShellUI) {
 							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 									ui.Text(nick).Style(
-										s.FontSize(15),
-										s.FontWeight(s.Semibold),
+										typoHeadline(),
 										s.TextColor(s.Palette.Text),
 										s.SingleLine(true),
 									)
@@ -480,13 +479,17 @@ func renderAccountTab(sh *ShellUI) {
 							}).
 							Disabled(avatarBusy).
 							Style(
-								s.Padding(6, 13),
-								s.Radius(sh.ControlRadius()),
+								s.MinHeight(28),
+								s.Padding(5, 12),
+								s.Radius(7),
+								s.Align(s.Center),
+								s.Justify(s.Center),
 								s.Background(elevatedSurfaceColor()),
-								s.BorderWidth(1),
+								s.BorderWidth(0.5),
 								s.BorderColor(btnBorderColor()),
+								elevation1Shadow(),
 								s.Hover(s.Background(hoverSurfaceColor())),
-								s.Pressed(s.Scale(0.96)),
+								pressScaleAttr(ctx),
 								s.Disabled(s.Opacity(0.45)),
 								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 							).
@@ -511,7 +514,7 @@ func renderAccountTab(sh *ShellUI) {
 									s.Padding(5, 9),
 									s.Radius(7),
 									s.Hover(s.Background(hoverSurfaceColor())),
-									s.Pressed(s.Scale(0.95)),
+									pressScaleAttr(ctx),
 									s.Disabled(s.Opacity(0.45)),
 									ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 								).
@@ -643,6 +646,7 @@ func formatQuietHourOptionStr(raw string) string {
 // 4. 关于与更新 (V2.5-C 方案 A+ 内嵌更新卡片)
 // Plus a subtle bottom row for privacy-first local diagnostic log export.
 func renderPersonalPrefsTab(sh *ShellUI) {
+	ctx := ui.Current()
 	appearanceIdx := ui.NewSignal(appearanceModeToIndex(sh.App.Appearance.Peek()))
 	autoUpdate := ui.NewSignal(sh.App.AutoUpdate.Peek())
 	initQHEnabled, initQHStart, initQHEnd := sh.App.QuietHoursPrefs()
@@ -900,7 +904,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			sectionHeader("外观", nil)
 			insetGroup(func() {
 				insetRow("外观", "", false, func() {
-					ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观").Style(s.Width(210))
+					ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观")
 				})
 			})
 		})
@@ -991,13 +995,17 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 							}).
 							Disabled(diagExportBusy).
 							Style(
-								s.Padding(6, 13),
-								s.Radius(sh.ControlRadius()),
+								s.MinHeight(28),
+								s.Padding(5, 12),
+								s.Radius(7),
+								s.Align(s.Center),
+								s.Justify(s.Center),
 								s.Background(elevatedSurfaceColor()),
-								s.BorderWidth(1),
+								s.BorderWidth(0.5),
 								s.BorderColor(btnBorderColor()),
+								elevation1Shadow(),
 								s.Hover(s.Background(hoverSurfaceColor())),
-								s.Pressed(s.Scale(0.96)),
+								pressScaleAttr(ctx),
 								s.Disabled(s.Opacity(0.45)),
 								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 							).

@@ -72,6 +72,7 @@ func renderEndpointWithPrivateIPField(
 //   - Group 2: 全站共享远端 MCP — Streamable HTTP only + per-record allow_private_ip + legacy SSE notice
 //   - Group 3: 个人连接策略
 func renderAdminConnectionsTab(sh *ShellUI) {
+	ctx := ui.Current()
 	pageErr := ui.NewSignal("")
 	pageNotice := ui.NewSignal("")
 	testingAdminMCPs := ui.NewSignalFunc(map[string]bool{}, nil)
@@ -1162,7 +1163,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 										s.Radius(7),
 										s.Background(s.Transparent),
 										s.Hover(s.Background(insetRowHoverColor())),
-										s.Pressed(s.Scale(0.98)),
+										pressScaleAttr(ctx),
 										s.Disabled(s.Opacity(0.4)),
 										s.NoShrink(true),
 										ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),

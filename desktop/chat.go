@@ -229,6 +229,7 @@ func renderChatCanvas(sh *ShellUI, activeBotID *ui.Memo[string], bindings chatVi
 			fileDragOver := ui.NewSignal(false)
 
 			ui.Box().
+				Label("聊天主画布").
 				Style(s.Width(s.Fill), s.Height(s.Fill)).
 				OnFileDragOver(func(over bool) {
 					fileDragOver.Set(over)
@@ -493,61 +494,111 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 
 	// Floating Single-Layer Optical In-Chat Search Capsule (V6.0 AC-04: zero double border / zero duplicate magnifier)
 	ui.Show(bindings.ChatSearchOpen, func() {
-		ui.Column().Style(
+		ui.Row().PassThrough(true).Style(
 			s.Position(s.Absolute),
-			s.Top(54), s.Left(20), s.Right(20),
-			s.MaxWidth(540),
-			s.AlignSelf(s.Center),
+			s.Top(52), s.Left(20), s.Right(20),
+			s.Justify(s.Center),
 			s.ZIndex(17),
-			s.Gap(6),
 			ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animSearch200}),
 			s.Enter(s.Opacity(0), s.Y(-6)),
 			s.Exit(s.Opacity(0), s.Y(-6)),
 		).Children(func() {
-			ui.Row().Label("聊天搜索胶囊").Style(
+			ui.Column().Style(
 				s.Width(s.Fill),
-				s.Height(34),
-				s.Padding(0, 8, 0, 10),
-				s.Radius(999),
-				s.Background(elevatedSurfaceColor()),
-				s.BorderWidth(0.5),
-				s.BorderColor(hairlineDefaultColor()),
-				s.FocusWithin(s.BorderColor(hairlineStrongColor())),
-				elevation2Shadow(),
-				s.Align(s.Center),
+				s.MaxWidth(540),
 				s.Gap(6),
-				ui.Animate(&ui.Transition{Colors: true, Animation: animHover140}),
 			).Children(func() {
-				// Single leading magnifying glass + borderless ui.SearchField (for native clear button)
-				// inside the single 34px optical capsule — zero double border, zero duplicate magnifier.
-				renderIcon(sh, "magnifyingglass", svgSearch, 13.5, textTertiaryColor())
-				sf := ui.SearchField(searchQuery).Placeholder("查找消息…").OnSubmit(runLocalSearch)
-				sf.FocusRing(false)
-				sf.Label("查找消息").Style(
-					s.Grow(1),
-					s.MinWidth(0),
-					s.Height(s.Fill),
-					s.Background(s.Transparent),
-					s.BorderWidth(0),
-					s.Radius(0),
-					s.Padding(0, 2),
-					s.FontSize(12.5),
-					s.Hover(s.Background(s.Transparent)),
-					s.Focused(s.BorderWidth(0), s.Background(s.Transparent)),
-				)
-				chatSearchInputEl = sf.Element
-				ui.Dynamic(func() {
-					if n := len(searchHits.Get()); n > 0 {
-						ui.Textf("%d 条", n).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr(), s.NoShrink(true))
-					}
+				ui.Row().Label("聊天搜索胶囊").Style(
+					s.Width(s.Fill),
+					s.Height(34),
+					s.Padding(0, 8, 0, 12),
+					s.Radius(999),
+					s.Background(elevatedSurfaceColor()),
+					s.BorderWidth(0.5),
+					s.BorderColor(hairlineDefaultColor()),
+					s.FocusWithin(s.BorderColor(hairlineStrongColor())),
+					elevation2Shadow(),
+					s.Align(s.Center),
+					s.Gap(6),
+					ui.Animate(&ui.Transition{Colors: true, Animation: animHover140}),
+				).Children(func() {
+					// Single leading 1.6-stroke magnifying glass + borderless ui.TextInput + conditional 20x20 clear button
+					// inside the single 34px optical capsule — zero double border, zero duplicate magnifier.
+					ui.Box().Label("搜索放大镜").Style(
+						s.Size(16),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.NoShrink(true),
+					).Children(func() {
+						renderIcon(sh, "magnifyingglass", svgSearch, 13.5, textTertiaryColor())
+					})
+					ti := ui.TextInput(searchQuery).Placeholder("查找消息…").OnSubmit(runLocalSearch).OnTextKey(func(ev ui.TextKey) bool {
+						if ev.Key == ui.KeyEscape {
+							if searchQuery.Peek() != "" {
+								searchQuery.Set("")
+								searchHits.Set(nil)
+							} else {
+								bindings.ChatSearchOpen.Set(false)
+								searchHits.Set(nil)
+							}
+							return true
+						}
+						return false
+					})
+					ti.FocusRing(false)
+					ti.Label("查找消息").Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.Height(s.Fill),
+						s.Background(s.Transparent),
+						s.BorderWidth(0),
+						s.Radius(0),
+						s.Padding(0, 4),
+						s.FontSize(12.5),
+						s.SingleLine(true),
+						s.Hover(s.Background(s.Transparent)),
+						s.Focused(s.BorderWidth(0), s.Background(s.Transparent)),
+					)
+					chatSearchInputEl = ti.Element
+					ui.Show(func() bool { return searchQuery.Get() != "" }, func() {
+						ui.ButtonBase().
+							Label("清空搜索").
+							Tooltip("清空搜索").
+							Style(
+								s.Size(20),
+								s.Radius(999),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.NoShrink(true),
+								s.Background(subtleFillColor()),
+								s.Hover(s.Background(hoverSurfaceColor())),
+								pressScaleAttr(ctx),
+								ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+							).
+							OnClick(func() {
+								searchQuery.Set("")
+								searchHits.Set(nil)
+								if chatSearchInputEl.Valid() {
+									chatSearchInputEl.Focus()
+								}
+							}).
+							Children(func() {
+								renderIcon(sh, "xmark", svgClose, 10, textTertiaryColor())
+							})
+					})
+					ui.Dynamic(func() {
+						if n := len(searchHits.Get()); n > 0 {
+							ui.Textf("%d 条", n).Style(typoMicro(), s.TextColor(textTertiaryColor()), s.NoShrink(true))
+						}
+					})
+					textLinkBtn("查找", s.Palette.Accent, runLocalSearch)
+					renderBorderlessIconBtn(sh, "关闭查找", "关闭", "xmark", svgClose, 24, 6, 12, false, func() {
+						bindings.ChatSearchOpen.Set(false)
+						searchHits.Set(nil)
+					})
 				})
-				textLinkBtn("查找", s.Palette.Accent, runLocalSearch)
-				renderBorderlessIconBtn(sh, "关闭查找", "关闭", "xmark", svgClose, 24, 6, 12, false, func() {
-					bindings.ChatSearchOpen.Set(false)
-					searchHits.Set(nil)
-				})
+				renderSearchHitsOverlay(sh, searchHits, bindings)
 			})
-			renderSearchHitsOverlay(sh, searchHits, bindings)
 		})
 	})
 }
@@ -817,14 +868,24 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 				})
 				ui.Text(func() string {
 					return emptyMeta.Get().Name
-				}).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				}).Style(typoTitle(), s.TextColor(s.Palette.Text))
 			})
 		}, func() {
 			var listRef *ui.ListElement[timelineRow, string]
 
 			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
 				ui.Show(bindings.HasMoreBefore, func() {
-					ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(topPad, 0, 4, 0)).Children(func() {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Justify(s.Center),
+						s.Dynamic(func() s.Attr {
+							pad := topPad
+							if bindings.ChatSearchOpen.Get() {
+								pad += 36
+							}
+							return s.Padding(pad, 0, 4, 0)
+						}),
+					).Children(func() {
 						textLinkBtn("加载更早消息", s.Palette.TextMuted, func() {
 							go func() { _ = sh.App.LoadOlderMessages(context.Background(), bot.ID) }()
 						})
@@ -834,7 +895,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 				listRef = ui.List(rowsMemo, func(r timelineRow) string { return r.Key }, func(r timelineRow, _ ui.ListRow) {
 					renderSafeTimelineRow(sh, r, msgMapMemo, func() {
 						if r.IsDate {
-							ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(10, 0, 4, 0)).Children(func() {
+							ui.Row().Label("消息日期分隔").Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(10, 0, 4, 0)).Children(func() {
 								ui.Text(r.DateLabel).Style(
 									s.FontSize(11.5),
 									s.TextColor(s.Palette.TextMuted),
@@ -875,6 +936,8 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 						padT := topPad
 						if bindings.HasMoreBefore.Get() {
 							padT = 8
+						} else if bindings.ChatSearchOpen.Get() {
+							padT = topPad + 36
 						}
 						return s.Padding(padT, 24, botPad, 24)
 					}),

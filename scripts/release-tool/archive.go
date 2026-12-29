@@ -338,8 +338,16 @@ func BuildTargetArtifacts(
 				return TargetArtifact{}, err
 			}
 		} else {
+			restoreSyso, err := syncWindowsSysoForBuild(repoRoot, goarch, version)
+			if err != nil {
+				return TargetArtifact{}, fmt.Errorf("sync windows .syso %s: %w", target, err)
+			}
+			defer func() { _ = restoreSyso() }()
 			if err := runGoBuild(repoRoot, goos, goarch, tags, ldflags, exePath); err != nil {
 				return TargetArtifact{}, err
+			}
+			if err := restoreSyso(); err != nil {
+				return TargetArtifact{}, fmt.Errorf("restore windows .syso %s: %w", target, err)
 			}
 			if err := verifyWindowsPEHasRsrc(exePath); err != nil {
 				return TargetArtifact{}, fmt.Errorf("verify windows icon resources %s: %w", target, err)

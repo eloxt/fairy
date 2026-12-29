@@ -779,15 +779,37 @@ func elevation3Shadow() s.Attr {
 	)
 }
 
-// pressScaleAttr applies V6.0 unified Scale(0.98) press feedback, disabled under ReduceMotion.
+var (
+	pressScaleNormalAttr  = s.Pressed(s.Scale(0.98))
+	pressScaleReducedAttr = s.Pressed(s.Scale(1.0))
+	heroHoverNormalAttr   = s.Hover(s.Scale(1.05))
+	heroHoverReducedAttr  = s.Hover(s.Scale(1.0))
+)
+
+// pressScaleAttr applies V6.0 unified Scale(0.98) press feedback and reacts live to ReduceMotion changes.
 func pressScaleAttr(ctx *ui.Context) s.Attr {
-	reduceMotion := ui.Untrack(func() bool {
-		return ctx != nil && ctx.Preferences().ReduceMotion
-	})
-	if reduceMotion {
-		return s.Pressed(s.Scale(1.0))
+	if ctx == nil {
+		ctx = ui.Current()
 	}
-	return s.Pressed(s.Scale(0.98))
+	return s.Dynamic(func() s.Attr {
+		if ctx != nil && ctx.Preferences().ReduceMotion {
+			return pressScaleReducedAttr
+		}
+		return pressScaleNormalAttr
+	})
+}
+
+// heroHoverScaleAttr applies the 1.05x Inspector Hero hover lift and reacts live to ReduceMotion changes.
+func heroHoverScaleAttr(ctx *ui.Context) s.Attr {
+	if ctx == nil {
+		ctx = ui.Current()
+	}
+	return s.Dynamic(func() s.Attr {
+		if ctx != nil && ctx.Preferences().ReduceMotion {
+			return heroHoverReducedAttr
+		}
+		return heroHoverNormalAttr
+	})
 }
 
 // 7-step V6.0 optical typography primitives.
@@ -1096,7 +1118,7 @@ func modalPanelStyle(width, maxHeight float32) s.Attr {
 		elevation3Shadow(),
 		ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animModal200}),
 		s.Enter(s.Opacity(0), s.Scale(0.95), s.Y(6)),
-		s.Exit(s.Opacity(0), s.Scale(0.96), s.Y(4)),
+		s.Exit(s.Opacity(0), s.Scale(0.95), s.Y(4)),
 	)
 }
 
@@ -1337,7 +1359,7 @@ func insetRow(label, sub string, hoverable bool, control func()) ui.Element {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 			if strings.TrimSpace(sub) != "" {
-				ui.Text(sub).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
+				ui.Text(sub).Style(typoCaption(), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
 			}
 		})
 		if control != nil {
@@ -1355,7 +1377,7 @@ func statusPill(label string, fg, bg s.Color) ui.Element {
 		s.Justify(s.Center),
 		s.NoShrink(true),
 	).Children(func() {
-		ui.Text(label).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(fg), tnumAttr())
+		ui.Text(label).Style(typoMicro(), s.FontWeight(s.Semibold), s.TextColor(fg))
 	})
 }
 

@@ -286,7 +286,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			archiveReasonLabel = model.FormatArchivedReasonLabel(meta.ArchivedReason)
 		}
 		ui.Text(mem.Content).Style(
-			s.FontSize(13),
+			typoBody(sh.IsMacOS()),
 			s.LineHeight(1.52),
 			s.TextColor(textCol),
 		)

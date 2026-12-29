@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -271,6 +272,21 @@ func TestV60_SourceGuardrails_BrandMarksCobaltUnicodeSwitch(t *testing.T) {
 		if strings.Contains(txt, "ui.Switch(") {
 			t.Errorf("%s contains forbidden ui.Switch( (must use fairySwitch)", name)
 		}
+		if name == "chat.go" && strings.Contains(txt, "ui.SearchField(") {
+			t.Errorf("chat.go must not use ui.SearchField( (causes duplicate magnifier overlap inside custom capsule)")
+		}
+		// Enforce zero hardcoded s.Scale(0.98) / s.Scale(0.96) bypasses outside pressScaleNormalAttr in theme.go.
+		for lineNo, line := range strings.Split(txt, "\n") {
+			if strings.Contains(line, "s.Scale(0.98)") {
+				if name == "theme.go" && strings.Contains(line, "pressScaleNormalAttr") {
+					continue
+				}
+				t.Errorf("%s:%d contains hardcoded s.Scale(0.98) bypassing ReduceMotion-aware pressScaleAttr", name, lineNo+1)
+			}
+			if strings.Contains(line, "s.Scale(0.96)") {
+				t.Errorf("%s:%d contains hardcoded s.Scale(0.96) bypassing ReduceMotion-aware pressScaleAttr", name, lineNo+1)
+			}
+		}
 		if strings.Contains(txt, "renderObsidianCloverMark(") {
 			brandFiles[name] = true
 		}
@@ -445,18 +461,215 @@ func TestHeadlessV60_InChatSearchSingleCapsuleAndSidebarAdaptivePreview(t *testi
 	// Open in-chat search capsule
 	sh.ChatSearchOpen.Set(true)
 	tt.Frame()
+	tt.Advance(220 * time.Millisecond)
+
+	// Clear button must be hidden while search query is empty
+	if _, ok := tt.Find("清空搜索"); ok {
+		t.Fatalf("expected 清空搜索 clear button to be hidden when search query is empty")
+	}
+
 	_ = tt.Focus("查找消息")
 	tt.Type("材质")
 	tt.Frame()
-	tt.Advance(200 * time.Millisecond)
+	tt.Advance(220 * time.Millisecond)
 
-	if _, ok := tt.Find("聊天搜索胶囊"); !ok {
+	canvasRect, ok := tt.Find("聊天主画布")
+	if !ok {
+		t.Fatalf("expected 聊天主画布 container")
+	}
+	capRect, ok := tt.Find("聊天搜索胶囊")
+	if !ok {
 		t.Fatalf("expected 聊天搜索胶囊 container")
+	}
+	// Capsule must be horizontally centered inside the chat canvas (<= 1.0 dip delta)
+	canvasCenterX := canvasRect.X + canvasRect.W/2
+	capCenterX := capRect.X + capRect.W/2
+	if math.Abs(float64(capCenterX-canvasCenterX)) > 1.0 {
+		t.Fatalf("search capsule not horizontally centered in chat canvas: capsuleCenter=%.2f canvasCenter=%.2f (cap=%+v canvas=%+v)", capCenterX, canvasCenterX, capRect, canvasRect)
+	}
+
+	// Single leading magnifier icon, borderless input strictly to its right, clear button strictly right of input
+	iconRect, ok := tt.Find("搜索放大镜")
+	if !ok {
+		t.Fatalf("expected single leading 搜索放大镜 icon inside capsule")
+	}
+	inputRect, ok := tt.Find("查找消息")
+	if !ok {
+		t.Fatalf("expected borderless 查找消息 input inside capsule")
+	}
+	clearRect, ok := tt.Find("清空搜索")
+	if !ok {
+		t.Fatalf("expected 清空搜索 clear button when search query is non-empty")
+	}
+	if inputRect.X < iconRect.X+iconRect.W-0.5 {
+		t.Fatalf("search input overlaps leading magnifier icon: icon=%+v input=%+v", iconRect, inputRect)
+	}
+	if clearRect.X < inputRect.X+inputRect.W-0.5 {
+		t.Fatalf("clear button overlaps search input: input=%+v clear=%+v", inputRect, clearRect)
 	}
 	if _, ok := tt.Find("关闭查找"); !ok {
 		t.Fatalf("expected in-chat search close button inside single optical capsule")
 	}
+
+	// First date separator must sit strictly below the search capsule (zero vertical occlusion)
+	if dateRect, ok := tt.Find("消息日期分隔"); ok {
+		if dateRect.Y < capRect.Y+capRect.H-0.5 {
+			t.Fatalf("search capsule occludes first date separator: capsule=%+v date=%+v", capRect, dateRect)
+		}
+	}
+
+	// First Esc clears text while keeping search capsule open; second Esc closes search capsule
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !sh.ChatSearchOpen.Peek() {
+		t.Fatalf("first Esc on non-empty search should clear query and keep capsule open")
+	}
+	if _, ok := tt.Find("清空搜索"); ok {
+		t.Fatalf("expected 清空搜索 to hide after first Esc cleared query")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if sh.ChatSearchOpen.Peek() {
+		t.Fatalf("second Esc on empty search should close search capsule")
+	}
 	assertReactiveClean(t, tt, "V60SearchCapsule")
+}
+
+func TestHeadlessV60_ReduceMotionLiveToggle(t *testing.T) {
+	// Measure painted ink bounding box inside a clipped region of an RGBA frame.
+	inkBBox := func(img *image.RGBA, clip ui.Rect, bg color.RGBA) (minX, minY, maxX, maxY int) {
+		minX, minY = 1<<30, 1<<30
+		maxX, maxY = -1, -1
+		x0 := max(0, int(math.Floor(float64(clip.X))))
+		y0 := max(0, int(math.Floor(float64(clip.Y))))
+		x1 := min(img.Bounds().Dx(), int(math.Ceil(float64(clip.X+clip.W))))
+		y1 := min(img.Bounds().Dy(), int(math.Ceil(float64(clip.Y+clip.H))))
+		for y := y0; y < y1; y++ {
+			for x := x0; x < x1; x++ {
+				px := img.RGBAAt(x, y)
+				if absDiffU8(px.R, bg.R) > 6 || absDiffU8(px.G, bg.G) > 6 || absDiffU8(px.B, bg.B) > 6 {
+					if x < minX {
+						minX = x
+					}
+					if y < minY {
+						minY = y
+					}
+					if x > maxX {
+						maxX = x
+					}
+					if y > maxY {
+						maxY = y
+					}
+				}
+			}
+		}
+		return
+	}
+
+	// 1. Live ReduceMotion toggle on pressScaleAttr + heroHoverScaleAttr without remounting.
+	tt := ui.NewTester(func() {
+		ctx := ui.Current()
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Background(s.Hex("#FFFFFF")),
+			s.Align(s.Center),
+			s.Justify(s.SpaceEvenly),
+		).Children(func() {
+			ui.ButtonBase().
+				Label("动效测试按钮").
+				Style(
+					s.Width(120),
+					s.Height(40),
+					s.Radius(8),
+					s.Background(s.Hex("#171717")),
+					pressScaleAttr(ctx),
+				)
+			ui.ButtonBase().
+				Label("动效测试头像").
+				Style(
+					s.Width(80),
+					s.Height(80),
+					s.Radius(16),
+					s.Background(s.Hex("#171717")),
+					heroHoverScaleAttr(ctx),
+				)
+		})
+	}, 420, 220)
+	defer tt.Close()
+	tt.SetScale(2)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false})
+	tt.Frame()
+
+	btnRect, ok := tt.Find("动效测试按钮")
+	if !ok {
+		t.Fatalf("missing 动效测试按钮")
+	}
+	heroRect, ok := tt.Find("动效测试头像")
+	if !ok {
+		t.Fatalf("missing 动效测试头像")
+	}
+	btnClip := ui.Rect{X: (btnRect.X - 16) * 2, Y: (btnRect.Y - 16) * 2, W: (btnRect.W + 32) * 2, H: (btnRect.H + 32) * 2}
+	heroClip := ui.Rect{X: (heroRect.X - 20) * 2, Y: (heroRect.Y - 20) * 2, W: (heroRect.W + 40) * 2, H: (heroRect.H + 40) * 2}
+	white := color.RGBA{255, 255, 255, 255}
+
+	restImg := tt.Image()
+	bMinX0, _, bMaxX0, _ := inkBBox(restImg, btnClip, white)
+	hMinX0, _, hMaxX0, _ := inkBBox(restImg, heroClip, white)
+	btnRestW := bMaxX0 - bMinX0 + 1
+	heroRestW := hMaxX0 - hMinX0 + 1
+
+	measureBtnPressedW := func() int {
+		pt := ui.Point{X: btnRect.X + btnRect.W/2, Y: btnRect.Y + btnRect.H/2}
+		tt.Press(pt, 0)
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		minX, _, maxX, _ := inkBBox(tt.Image(), btnClip, white)
+		tt.Release(pt)
+		tt.MoveTo(ui.Point{X: 2, Y: 2})
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		return maxX - minX + 1
+	}
+	measureHeroHoveredW := func() int {
+		_ = tt.Hover("动效测试头像")
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		minX, _, maxX, _ := inkBBox(tt.Image(), heroClip, white)
+		tt.MoveTo(ui.Point{X: 2, Y: 2})
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		return maxX - minX + 1
+	}
+
+	// Phase A: ReduceMotion=false -> press shrinks (0.98x), hero hover grows (1.05x)
+	if gotW := measureBtnPressedW(); gotW >= btnRestW-1 {
+		t.Fatalf("ReduceMotion=false: expected pressed button width < rest width (%d), got %d", btnRestW, gotW)
+	}
+	if gotW := measureHeroHoveredW(); gotW <= heroRestW+2 {
+		t.Fatalf("ReduceMotion=false: expected hovered hero width > rest width (%d), got %d", heroRestW, gotW)
+	}
+
+	// Phase B: Toggle ReduceMotion=true LIVE without remount -> BOTH scales freeze at 1.0x
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Frame()
+	if gotW := measureBtnPressedW(); gotW != btnRestW {
+		t.Fatalf("ReduceMotion=true (live toggle): expected pressed button width == rest width (%d), got %d", btnRestW, gotW)
+	}
+	if gotW := measureHeroHoveredW(); gotW != heroRestW {
+		t.Fatalf("ReduceMotion=true (live toggle): expected hovered hero width == rest width (%d), got %d", heroRestW, gotW)
+	}
+
+	// Phase C: Toggle ReduceMotion=false LIVE -> scales resume immediately
+	tt.SetPreferences(ui.Preferences{ReduceMotion: false})
+	tt.Frame()
+	if gotW := measureBtnPressedW(); gotW >= btnRestW-1 {
+		t.Fatalf("ReduceMotion=false (restored live): expected pressed button width < rest width (%d), got %d", btnRestW, gotW)
+	}
+	if gotW := measureHeroHoveredW(); gotW <= heroRestW+2 {
+		t.Fatalf("ReduceMotion=false (restored live): expected hovered hero width > rest width (%d), got %d", heroRestW, gotW)
+	}
+	assertReactiveClean(t, tt, "V60ReduceMotionLiveToggle")
 }
 
 func TestHeadlessV60_InspectorHeroHoverSegmentedAndMemoryCards(t *testing.T) {

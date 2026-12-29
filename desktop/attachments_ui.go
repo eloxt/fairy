@@ -1042,6 +1042,7 @@ func renderMessageAttachments(
 }
 
 func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.AttachmentDTO, bindings chatViewBindings) {
+	ctx := ui.Current()
 	n := len(images)
 	var tileW, tileH, radius float32
 	switch {
@@ -1073,7 +1074,7 @@ func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.Attach
 					s.Background(s.RGBA(0, 0, 0, 0.14)),
 					s.Overflow(s.Clip),
 					s.Hover(s.Opacity(0.92)),
-					s.Pressed(s.Scale(0.98)),
+					pressScaleAttr(ctx),
 					ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPress120}),
 				).
 				OnClick(func() {

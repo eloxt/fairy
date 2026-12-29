@@ -1072,12 +1072,18 @@ func attachSidebarDragPointer(
 // renderSidebarDragGhost renders the subtle floating preview following the pointer while dragging.
 // Strictly NO black badges or opaque dark pills (V4.5 anti-noise rule).
 func renderSidebarDragGhost(dnd *sidebarDragTracker) {
+	ctx := ui.Current()
 	ui.Show(func() bool { return dnd.State.Get().Active }, func() {
 		ui.Box().Style(
 			s.Position(s.Absolute),
 			s.ZIndex(60),
 			s.Opacity(0.92),
-			s.Scale(0.98),
+			s.Dynamic(func() s.Attr {
+				if ctx != nil && ctx.Preferences().ReduceMotion {
+					return s.Scale(1.0)
+				}
+				return s.Scale(0.97)
+			}),
 			s.Radius(12),
 			s.Padding(6, 12, 6, 8),
 			s.Background(elevatedSurfaceColor()),
