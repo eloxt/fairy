@@ -722,6 +722,10 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 
 	releaseLock()
 
+	if s.pushDispatcher != nil {
+		s.pushDispatcher.NotifyApprovalRequired(bot.UserID, bot.ID, bot.Name, approvalDTO)
+	}
+
 	_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
 		Event:     protocol.UserEventMessageCreated,
 		UserID:    bot.UserID,

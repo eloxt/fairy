@@ -90,6 +90,9 @@ func (h *Handler) handleRegisterPushToken(w http.ResponseWriter, r *http.Request
 	tz := strings.TrimSpace(req.Timezone)
 	if tz == "" {
 		tz = "UTC"
+	} else if len(tz) > 64 || strings.EqualFold(tz, "Local") {
+		httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid IANA timezone"))
+		return
 	} else if _, err := time.LoadLocation(tz); err != nil {
 		httpx.WriteError(w, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid IANA timezone"))
 		return
@@ -124,6 +127,10 @@ func (h *Handler) handleRegisterPushToken(w http.ResponseWriter, r *http.Request
 		Timezone:          tz,
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "session not found"))
+			return
+		}
 		httpx.WriteError(w, err)
 		return
 	}

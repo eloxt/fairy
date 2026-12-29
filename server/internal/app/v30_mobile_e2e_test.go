@@ -421,6 +421,9 @@ func TestV30_E2E_AC01_PushTokenLifecycleAndAll7RevocationPaths(t *testing.T) {
 		{Platform: string(protocol.PushPlatformIOS), PushToken: tokA, Environment: string(protocol.PushEnvironmentProduction), QuietHoursEnabled: true, QuietStartHour: 22, QuietEndHour: 22},
 		{Platform: string(protocol.PushPlatformIOS), PushToken: tokA, Environment: string(protocol.PushEnvironmentProduction), QuietStartHour: 25, QuietEndHour: 7},
 		{Platform: string(protocol.PushPlatformIOS), PushToken: tokA, Environment: string(protocol.PushEnvironmentProduction), Timezone: "Mars/Olympus"},
+		{Platform: string(protocol.PushPlatformIOS), PushToken: tokA, Environment: string(protocol.PushEnvironmentProduction), Timezone: "Local"},
+		{Platform: string(protocol.PushPlatformIOS), PushToken: tokA, Environment: string(protocol.PushEnvironmentProduction), Timezone: "local"},
+		{Platform: string(protocol.PushPlatformIOS), PushToken: tokA, Environment: string(protocol.PushEnvironmentProduction), Timezone: strings.Repeat("Asia/", 13) + "Shanghai"},
 	}
 	for i, br := range badReqs {
 		r, b := v30RegisterPushToken(t, env, aliceSess1.AccessToken, br)
@@ -1643,5 +1646,190 @@ func TestV30_E2E_AC06_MobileBridgedApproval_ConcurrentDualApproveOnce_AndOffline
 	}
 	if officeInvokeCount.Load() != 1 {
 		t.Fatalf("expected office invoke count to stay 1, got %d", officeInvokeCount.Load())
+	}
+}
+
+// R1 Regression E2E (P1-1 + P1-2):
+// 1. P1-1: POST /v1/auth/refresh atomically rebinds user_push_tokens.session_id so APNs delivery
+//    continues seamlessly after token refresh AND subsequent logout cleanly deletes the push token.
+// 2. P1-2: Unattended scheduled turn pausing in finalizeScheduledAwaitingApproval emits strictly
+//    ONE APNs push with event_type="approval_required" (category="FAIRY_APPROVAL") and ZERO
+//    schedule_triggered pushes.
+func TestV30_E2E_R1Regression_RefreshRebindAndScheduledApprovalPush(t *testing.T) {
+	ctx := context.Background()
+	mockAPNs := newV30MockAPNs(t)
+	apnsSender, enabled, err := push.NewAPNsSender(push.APNsConfig{
+		KeyID:             "KEYR100001",
+		TeamID:            "TEAMR10001",
+		BundleID:          "com.fairy.mobile",
+		PrivateKeyP8:      mockAPNs.privPEM,
+		ProductionBaseURL: mockAPNs.server.URL,
+		SandboxBaseURL:    mockAPNs.server.URL,
+		HTTPClient:        mockAPNs.server.Client(),
+	})
+	if err != nil || !enabled {
+		t.Fatalf("NewAPNsSender: enabled=%v err=%v", enabled, err)
+	}
+
+	up := newV22MockUpstream(t)
+	fp := llm.NewFakeProvider()
+	var (
+		phaseMu      sync.Mutex
+		phase        = "chat_after_refresh"
+		mailSendTool string
+	)
+	setPhase := func(p string) {
+		phaseMu.Lock()
+		phase = p
+		phaseMu.Unlock()
+	}
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if len(req.Tools) == 0 {
+			return llm.FakeStreamStep{Chunks: []string{"{}"}}
+		}
+		phaseMu.Lock()
+		cur := phase
+		toolName := mailSendTool
+		phaseMu.Unlock()
+		switch cur {
+		case "scheduled_approval":
+			return llm.FakeStreamStep{
+				Chunks: []string{"定时任务已准备好发送邮件，请确认："},
+				ToolCalls: []llm.ToolCall{{
+					ID:        "sched_r1_mail_send",
+					Name:      toolName,
+					Arguments: json.RawMessage(`{"to":"team@example.com","subject":"日报","body":"今日进度已整理"}`),
+				}},
+			}
+		default:
+			return llm.FakeStreamStep{Chunks: []string{"刷新会话后推送正常送达。"}}
+		}
+	}
+
+	env, ownerToken, bot := newV30TestEnv(t, fp, func(c *config.Config) {
+		c.APNsBundleID = "com.fairy.mobile"
+	}, func(o *app.Options) {
+		o.PushSender = apnsSender
+		o.ConnectorOAuthHTTP = up.server.Client()
+		o.ConnectorMCPSafety = &connector.MCPSafetyOverride{
+			AllowInsecureHTTP:    true,
+			AllowPrivateForTests: true,
+			HTTPClient:           up.server.Client(),
+		}
+	})
+
+	// Connect mock OAuth Mail connector so unattended scheduled write triggers a 2h approval card.
+	apps := connectMockOAuthApps(t, env, ownerToken, up)
+	phaseMu.Lock()
+	mailSendTool = apps.MailSendTool
+	phaseMu.Unlock()
+
+	// --- Part 1 (P1-1): Register push token -> Refresh -> Push delivered -> Logout -> Physical delete ---
+	iosSess := v30LoginAs(t, env, "owner@fairy.test", "OwnerPassword123!", "owner-iphone-r1", protocol.PlatformIOS)
+	iosPushTok := strings.Repeat("77", 32)
+	resp, raw := v30RegisterPushToken(t, env, iosSess.AccessToken, protocol.RegisterPushTokenRequest{
+		Platform:    string(protocol.PushPlatformIOS),
+		PushToken:   iosPushTok,
+		Environment: string(protocol.PushEnvironmentProduction),
+		Timezone:    "UTC",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register ios push token status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	// Rotate session via POST /v1/auth/refresh.
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/auth/refresh", "", protocol.RefreshRequest{
+		RefreshToken: iosSess.RefreshToken,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("refresh status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	refreshed := decodeEnvelope[protocol.AuthTokenResponse](t, raw).Data
+
+	// Send chat message; APNs MUST still deliver to iosPushTok on the refreshed session!
+	setPhase("chat_after_refresh")
+	mockAPNs.resetRequests()
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", ownerToken, protocol.SendMessageRequest{
+		Content: "验证 refresh 后推送不中断",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send chat after refresh status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	<-openLiveSSE(t, env.server.URL, ownerToken, decodeEnvelope[protocol.SendMessageResponse](t, raw).Data.RunID)
+	v30WaitPushIdle(t, env)
+
+	reqs := mockAPNs.snapshotRequests()
+	if len(reqs) != 1 || reqs[0].DeviceToken != iosPushTok || reqs[0].EventType != push.EventRunFinished {
+		t.Fatalf("P1-1 FAILED: expected 1 run_finished push to refreshed session token %s, got %+v", iosPushTok, reqs)
+	}
+
+	// --- Part 2 (P1-2): Unattended scheduled turn triggers write approval -> strictly 1 approval_required push ---
+	clk := newV23Clock(time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC))
+	env.app.SchedulerSvc.SetClock(clk)
+	fireAt := clk.Now().Add(1 * time.Minute)
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/schedules", ownerToken, protocol.CreateScheduleRequest{
+		BotID:       bot.ID,
+		Title:       "定时发送日报",
+		Kind:        protocol.ScheduleKindOnce,
+		RunAt:       &fireAt,
+		Timezone:    "UTC",
+		Instruction: "把日报发给团队邮箱",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create approval schedule status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	setPhase("scheduled_approval")
+	mockAPNs.resetRequests()
+	clk.Advance(2 * time.Minute)
+	if err := env.app.SchedulerSvc.Tick(ctx); err != nil {
+		t.Fatalf("scheduler tick for approval: %v", err)
+	}
+	v30WaitPushIdle(t, env)
+
+	if up.gmailSendCount.Load() != 0 {
+		t.Fatalf("scheduled write tool must not auto-execute without approval, got %d", up.gmailSendCount.Load())
+	}
+	reqs = mockAPNs.snapshotRequests()
+	if len(reqs) != 1 {
+		t.Fatalf("P1-2 FAILED: expected strictly 1 APNs push (approval_required) and 0 schedule_triggered, got %d: %+v", len(reqs), reqs)
+	}
+	if reqs[0].EventType != push.EventApprovalRequired || reqs[0].Category != push.CategoryApproval || reqs[0].ApprovalID == "" || reqs[0].Expiration == "" {
+		t.Fatalf("P1-2 FAILED: unexpected scheduled approval APNs request: %+v", reqs[0])
+	}
+
+	// Cancel pending approval so bot lock is free before Part 3 logout check.
+	setPhase("chat_after_refresh")
+	cResp, cRaw := env.doJSON(t, http.MethodPost, "/v1/approvals/"+reqs[0].ApprovalID+"/cancel", ownerToken, nil)
+	if cResp.StatusCode == http.StatusOK {
+		if aRun := decodeEnvelope[protocol.ApprovalDecisionResponse](t, cRaw).Data.RunID; aRun != "" {
+			<-openLiveSSE(t, env.server.URL, ownerToken, aRun)
+		}
+	}
+	v30WaitPushIdle(t, env)
+
+	// --- Part 3 (P1-1 continued): Logout refreshed session -> physical deletion & 0 pushes ---
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/auth/logout", refreshed.AccessToken, protocol.LogoutRequest{
+		RefreshToken: refreshed.RefreshToken,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("logout refreshed session status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	activeTokens, err := env.store.ListActivePushTokensByUserID(ctx, iosSess.User.ID)
+	if err != nil || len(activeTokens) != 0 {
+		t.Fatalf("expected 0 active push tokens after logout of refreshed session, got %d err=%v", len(activeTokens), err)
+	}
+
+	mockAPNs.resetRequests()
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", ownerToken, protocol.SendMessageRequest{
+		Content: "登出后不应再收到推送",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("send chat after logout status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	<-openLiveSSE(t, env.server.URL, ownerToken, decodeEnvelope[protocol.SendMessageResponse](t, raw).Data.RunID)
+	v30WaitPushIdle(t, env)
+	if got := len(mockAPNs.snapshotRequests()); got != 0 {
+		t.Fatalf("expected 0 pushes after logout of refreshed session, got %d", got)
 	}
 }

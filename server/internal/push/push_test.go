@@ -1,6 +1,7 @@
 package push
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -19,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -328,6 +330,145 @@ func TestSanitizePushBodyAndQuietHours(t *testing.T) {
 	// 00:05 UTC == 08:05 Asia/Shanghai -> NOT quiet
 	if IsQuietHour(tok, time.Date(2026, 12, 29, 0, 5, 0, 0, time.UTC)) {
 		t.Fatal("expected 08:05 Asia/Shanghai not to be quiet")
+	}
+
+	// P2-1: "Local" timezone must fall back deterministically to UTC rather than host OS timezone.
+	for _, localTZ := range []string{"Local", "local", "LOCAL", strings.Repeat("A", 65)} {
+		tokLocal := store.UserPushToken{
+			QuietHoursEnabled: true,
+			QuietStartHour:    2,
+			QuietEndHour:      5,
+			Timezone:          localTZ,
+		}
+		if !IsQuietHour(tokLocal, time.Date(2026, 12, 29, 3, 0, 0, 0, time.UTC)) {
+			t.Fatalf("expected 03:00 UTC to be quiet when timezone=%q falls back to UTC", localTZ)
+		}
+		if IsQuietHour(tokLocal, time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)) {
+			t.Fatalf("expected 12:00 UTC not to be quiet when timezone=%q falls back to UTC", localTZ)
+		}
+	}
+}
+
+func TestSanitizePushBody_AdversarialRedactionsAndApprovalTitle(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		forbidden []string
+	}{
+		{
+			name:      "POSIX absolute paths",
+			raw:       "已读取 /Users/zane/.ssh/id_rsa 和 /etc/passwd 以及修改了/var/log/app.log 还有 ~/.aws/credentials 和 file:///tmp/secret.txt",
+			forbidden: []string{"/Users/zane", "id_rsa", "/etc/passwd", "/var/log/app.log", "credentials", "secret.txt"},
+		},
+		{
+			name:      "Windows drive and UNC paths",
+			raw:       `修改 C:\Users\zane\secret.env 和 \\fileserver\share\prod.env 完成`,
+			forbidden: []string{`C:\Users`, "secret.env", `\\fileserver`, "prod.env"},
+		},
+		{
+			name:      "Unified diff hunk",
+			raw:       "补丁片段 @@ -12,4 +12,9 @@ 已生成",
+			forbidden: []string{"@@ -12,4 +12,9 @@", "-12,4"},
+		},
+		{
+			name:      "RFC 4122 UUID",
+			raw:       "操作 550e8400-e29b-41d4-a716-446655440000 完成",
+			forbidden: []string{"550e8400-e29b-41d4-a716-446655440000", "550e8400"},
+		},
+		{
+			name:      "Encrypted ciphertext enc:v1",
+			raw:       "密文 enc:v1:YWJjZGVmMTIzNDU2+/== 不可泄露",
+			forbidden: []string{"enc:v1:", "YWJjZGVmMTIzNDU2"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clean := SanitizePushBody(tc.raw, 200)
+			for _, f := range tc.forbidden {
+				if strings.Contains(clean, f) {
+					t.Fatalf("SanitizePushBody leaked %q in %q", f, clean)
+				}
+			}
+			if !strings.Contains(clean, "[已隐藏]") {
+				t.Fatalf("expected redaction marker in %q", clean)
+			}
+			short := SanitizePushBody(tc.raw, MaxPushBodyRunes)
+			if utf8.RuneCountInString(short) > MaxPushBodyRunes {
+				t.Fatalf("exceeded %d runes: %q", MaxPushBodyRunes, short)
+			}
+			for _, f := range tc.forbidden {
+				if strings.Contains(short, f) {
+					t.Fatalf("truncated body leaked %q in %q", f, short)
+				}
+			}
+		})
+	}
+
+	// Non-sensitive fractions and CJK slashes must not be corrupted.
+	safe := SanitizePushBody("24/7 值守，已完成 3/5 项 A/B 测试，周一/周二/周三汇报", 100)
+	for _, keep := range []string{"24/7", "3/5", "A/B", "周一/周二/周三"} {
+		if !strings.Contains(safe, keep) {
+			t.Fatalf("expected non-sensitive text %q to be preserved in %q", keep, safe)
+		}
+	}
+
+	// FormatApprovalPushBody must sanitize adversarial HumanTitle and respect <= 40 runes.
+	adversarialApproval := FormatApprovalPushBody(protocol.ToolApprovalDTO{
+		TargetDeviceName: "MacBook Pro",
+		HumanTitle:       "修改 /Users/zane/.ssh/id_rsa @@ -1,2 +1,3 @@ 550e8400-e29b-41d4-a716-446655440000 enc:v1:abcDEF==",
+	})
+	if utf8.RuneCountInString(adversarialApproval) > MaxPushBodyRunes {
+		t.Fatalf("approval body exceeded 40 runes (%d): %q", utf8.RuneCountInString(adversarialApproval), adversarialApproval)
+	}
+	for _, bad := range []string{"/Users/zane", "id_rsa", "@@", "550e8400", "enc:v1:"} {
+		if strings.Contains(adversarialApproval, bad) {
+			t.Fatalf("FormatApprovalPushBody leaked %q in %q", bad, adversarialApproval)
+		}
+	}
+}
+
+func TestHandler_RejectsLocalAndOversizedTimezone(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	cache := realtime.NewMemoryStateCache()
+	bus := realtime.NewMemoryBus()
+	authSvc := auth.NewService(st, cache, bus, auth.ServiceConfig{
+		JWTSecret:       "push-handler-test-secret-32-bytes!",
+		AccessTokenTTL:  time.Hour,
+		RefreshTokenTTL: 24 * time.Hour,
+	})
+	u, _ := st.CreateUser(ctx, store.User{Email: "tz@example.com", PasswordHash: "x", Role: protocol.RoleUser, Status: protocol.UserStatusActive, TokenVersion: 1})
+	sess, _ := st.CreateSession(ctx, store.UserSession{UserID: u.ID, RefreshTokenHash: "h-tz", DeviceID: "iphone-1", Platform: protocol.PlatformIOS, ExpiresAt: time.Now().UTC().Add(time.Hour)})
+	jwtTok, _, err := authSvc.Signer().SignAccessTokenWithSession(u.ID, u.Role, u.TokenVersion, sess.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("sign jwt: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	NewHandler(st, authSvc, "com.fairy.app").RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	badTimezones := []string{"Local", "local", "LOCAL", strings.Repeat("Asia/", 13) + "Shanghai"}
+	for _, tz := range badTimezones {
+		body, _ := json.Marshal(protocol.RegisterPushTokenRequest{
+			Platform:    "ios",
+			PushToken:   strings.Repeat("a", 64),
+			Environment: "production",
+			Timezone:    tz,
+		})
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/devices/push-token", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+jwtTok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST push-token (%q): %v", tz, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("timezone %q: got status %d, want 400", tz, resp.StatusCode)
+		}
 	}
 }
 

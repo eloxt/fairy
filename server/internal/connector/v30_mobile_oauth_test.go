@@ -244,6 +244,45 @@ func TestV30_MobileOAuth_ReturnSchemeWhitelistAnd302Callbacks(t *testing.T) {
 		t.Fatalf("replayed cancel state status = %d, want 400 static HTML", cbReplay.StatusCode)
 	}
 
+	// 3b. Missing code with valid mobile state -> consumes state and 302 redirects with fixed error_code=state_invalid.
+	respMissing, rawMissing := startOAuth(protocol.StartOAuthRequest{
+		ClientPlatform: "ios",
+		ReturnScheme:   "fairy://oauth/callback",
+	})
+	if respMissing.StatusCode != http.StatusOK {
+		t.Fatalf("missing-code mobile start: status=%d body=%s", respMissing.StatusCode, string(rawMissing))
+	}
+	var startEnvMissing protocol.APIResponse[protocol.StartOAuthResponse]
+	_ = json.Unmarshal(rawMissing, &startEnvMissing)
+	authURLMissing, _ := url.Parse(startEnvMissing.Data.AuthorizeURL)
+	stateMissing := authURLMissing.Query().Get("state")
+
+	cbMissing, err := noRedirectClient.Get(srv.URL + "/v1/oauth/callback?state=" + url.QueryEscape(stateMissing))
+	if err != nil {
+		t.Fatalf("missing-code callback get: %v", err)
+	}
+	cbMissing.Body.Close()
+	if cbMissing.StatusCode != http.StatusFound {
+		t.Fatalf("missing-code mobile callback status = %d, want 302", cbMissing.StatusCode)
+	}
+	missingLoc := cbMissing.Header.Get("Location")
+	missingURL, _ := url.Parse(missingLoc)
+	if !strings.HasPrefix(missingLoc, "fairy://oauth/callback?") ||
+		missingURL.Query().Get("status") != "error" ||
+		missingURL.Query().Get("error_code") != "state_invalid" ||
+		missingURL.Query().Get("app_id") != appRow.ID {
+		t.Fatalf("unexpected missing-code redirect Location: %q", missingLoc)
+	}
+	// Replay of consumed missing-code state MUST be rejected (400 static HTML).
+	cbMissingReplay, err := noRedirectClient.Get(srv.URL + "/v1/oauth/callback?code=late-code&state=" + url.QueryEscape(stateMissing))
+	if err != nil {
+		t.Fatalf("missing-code replay get: %v", err)
+	}
+	cbMissingReplay.Body.Close()
+	if cbMissingReplay.StatusCode != http.StatusBadRequest {
+		t.Fatalf("replayed missing-code state status = %d, want 400 static HTML", cbMissingReplay.StatusCode)
+	}
+
 	// 4. Desktop start (empty body) -> preserves existing static HTML 200 callback.
 	resp3, raw3 := startOAuth(nil)
 	if resp3.StatusCode != http.StatusOK {

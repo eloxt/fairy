@@ -618,6 +618,7 @@ type Store interface {
 
 	// V3.0 M1: Mobile push token registry and aggregate unread badge calculation.
 	UpsertPushToken(ctx context.Context, tok UserPushToken) (UserPushToken, error)
+	RebindPushTokensSession(ctx context.Context, oldSessionID, newSessionID string) error
 	ListActivePushTokensByUserID(ctx context.Context, userID string) ([]UserPushToken, error)
 	DeletePushTokenForUser(ctx context.Context, userID, platform, pushToken string) (int64, error)
 	DeletePushTokenByValue(ctx context.Context, platform, pushToken string) (int64, error)

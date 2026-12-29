@@ -59,6 +59,25 @@ func (m *MemoryStore) UpsertPushToken(_ context.Context, tok UserPushToken) (Use
 	return tok, nil
 }
 
+func (m *MemoryStore) RebindPushTokensSession(_ context.Context, oldSessionID, newSessionID string) error {
+	unlock := m.lock()
+	defer unlock()
+	oldID := strings.TrimSpace(oldSessionID)
+	newID := strings.TrimSpace(newSessionID)
+	if oldID == "" || newID == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	for id, tok := range m.state.pushTokens {
+		if tok.SessionID == oldID {
+			tok.SessionID = newID
+			tok.UpdatedAt = now
+			m.state.pushTokens[id] = tok
+		}
+	}
+	return nil
+}
+
 func (m *MemoryStore) ListActivePushTokensByUserID(_ context.Context, userID string) ([]UserPushToken, error) {
 	unlock := m.lock()
 	defer unlock()

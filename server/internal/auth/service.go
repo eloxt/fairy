@@ -276,10 +276,16 @@ func (s *Service) Refresh(ctx context.Context, req protocol.RefreshRequest) (pro
 		if platform == "" {
 			platform = sess.Platform
 		}
-		var issueErr error
-		resp, issueErr = s.issueTokenPairWithStore(ctx, tx, u, deviceID, platform)
+		var (
+			newSessID string
+			issueErr  error
+		)
+		resp, newSessID, issueErr = s.issueTokenPairWithStore(ctx, tx, u, deviceID, platform)
 		if issueErr != nil {
 			return issueErr
+		}
+		if rebindErr := tx.RebindPushTokensSession(ctx, sess.ID, newSessID); rebindErr != nil {
+			return rebindErr
 		}
 		user = u
 		return nil
@@ -701,7 +707,7 @@ func (s *Service) SyncAuthStateCache(ctx context.Context, u store.User) error {
 }
 
 func (s *Service) issueTokenPair(ctx context.Context, u store.User, deviceID string, platform protocol.DevicePlatform) (protocol.AuthTokenResponse, error) {
-	resp, err := s.issueTokenPairWithStore(ctx, s.store, u, deviceID, platform)
+	resp, _, err := s.issueTokenPairWithStore(ctx, s.store, u, deviceID, platform)
 	if err != nil {
 		return protocol.AuthTokenResponse{}, err
 	}
@@ -709,10 +715,10 @@ func (s *Service) issueTokenPair(ctx context.Context, u store.User, deviceID str
 	return resp, nil
 }
 
-func (s *Service) issueTokenPairWithStore(ctx context.Context, st store.Store, u store.User, deviceID string, platform protocol.DevicePlatform) (protocol.AuthTokenResponse, error) {
+func (s *Service) issueTokenPairWithStore(ctx context.Context, st store.Store, u store.User, deviceID string, platform protocol.DevicePlatform) (protocol.AuthTokenResponse, string, error) {
 	rawRefresh, err := GenerateOpaqueToken()
 	if err != nil {
-		return protocol.AuthTokenResponse{}, err
+		return protocol.AuthTokenResponse{}, "", err
 	}
 	refreshExp := s.now().Add(s.cfg.RefreshTokenTTL)
 	sess, err := st.CreateSession(ctx, store.UserSession{
@@ -723,11 +729,11 @@ func (s *Service) issueTokenPairWithStore(ctx context.Context, st store.Store, u
 		ExpiresAt:        refreshExp,
 	})
 	if err != nil {
-		return protocol.AuthTokenResponse{}, err
+		return protocol.AuthTokenResponse{}, "", err
 	}
 	accessToken, accessExp, err := s.signer.SignAccessTokenWithSession(u.ID, u.Role, u.TokenVersion, sess.ID, s.cfg.AccessTokenTTL)
 	if err != nil {
-		return protocol.AuthTokenResponse{}, err
+		return protocol.AuthTokenResponse{}, "", err
 	}
 	return protocol.AuthTokenResponse{
 		AccessToken:      accessToken,
@@ -735,7 +741,7 @@ func (s *Service) issueTokenPairWithStore(ctx context.Context, st store.Store, u
 		RefreshToken:     rawRefresh,
 		RefreshExpiresAt: refreshExp,
 		User:             u.ToDTO(),
-	}, nil
+	}, sess.ID, nil
 }
 
 func checkLoginStatus(status protocol.UserStatus) error {

@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -141,6 +143,78 @@ func TestMemoryStore_V30PushTokensLifecycleAndIsolation(t *testing.T) {
 	}
 }
 
+func TestMemoryStore_V30PushTokenRebindAndConcurrentRotation(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+
+	user, err := st.CreateUser(ctx, User{Email: "rebind@example.com", PasswordHash: "x", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	exp := time.Now().UTC().Add(24 * time.Hour)
+	sessOld, _ := st.CreateSession(ctx, UserSession{UserID: user.ID, RefreshTokenHash: "h-old", DeviceID: "iphone-1", Platform: protocol.PlatformIOS, ExpiresAt: exp})
+	sessNew, _ := st.CreateSession(ctx, UserSession{UserID: user.ID, RefreshTokenHash: "h-new", DeviceID: "iphone-1", Platform: protocol.PlatformIOS, ExpiresAt: exp})
+	tok := strings.Repeat("e", 64)
+	if _, err := st.UpsertPushToken(ctx, UserPushToken{
+		UserID: user.ID, SessionID: sessOld.ID, DeviceID: sessOld.DeviceID,
+		Platform: "ios", Environment: "production", PushToken: tok, BundleID: "com.fairy.app", Timezone: "UTC",
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	// Rollback inside InTx leaves session_id unchanged.
+	_ = st.InTx(ctx, func(ctx context.Context, tx Store) error {
+		if err := tx.RebindPushTokensSession(ctx, sessOld.ID, sessNew.ID); err != nil {
+			return err
+		}
+		return errors.New("force rollback")
+	})
+	got, _ := st.ListActivePushTokensByUserID(ctx, user.ID)
+	if len(got) != 1 || got[0].SessionID != sessOld.ID {
+		t.Fatalf("expected rollback to keep old session %s, got %+v", sessOld.ID, got)
+	}
+
+	// Commit inside InTx atomically rebinds push token to new session and survives old session revocation.
+	if err := st.InTx(ctx, func(ctx context.Context, tx Store) error {
+		if err := tx.RevokeSessionByID(ctx, sessOld.ID); err != nil {
+			return err
+		}
+		return tx.RebindPushTokensSession(ctx, sessOld.ID, sessNew.ID)
+	}); err != nil {
+		t.Fatalf("commit rebind: %v", err)
+	}
+	got, _ = st.ListActivePushTokensByUserID(ctx, user.ID)
+	if len(got) != 1 || got[0].SessionID != sessNew.ID || got[0].PushToken != tok {
+		t.Fatalf("expected token rebound to %s, got %+v", sessNew.ID, got)
+	}
+
+	// Concurrent same-session token rotations must retain strictly 1 row for the session.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			rotTok := strings.Repeat(string(rune('a'+idx)), 64)
+			if _, upErr := st.UpsertPushToken(ctx, UserPushToken{
+				UserID: user.ID, SessionID: sessNew.ID, DeviceID: sessNew.DeviceID,
+				Platform: "ios", Environment: "production", PushToken: rotTok, BundleID: "com.fairy.app", Timezone: "UTC",
+			}); upErr != nil {
+				t.Errorf("concurrent upsert %d: %v", idx, upErr)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	got, _ = st.ListActivePushTokensByUserID(ctx, user.ID)
+	if len(got) != 1 || got[0].SessionID != sessNew.ID {
+		t.Fatalf("expected strictly 1 push token row after concurrent same-session rotation, got %d: %+v", len(got), got)
+	}
+}
+
 func TestPostgresV30SQLContracts(t *testing.T) {
 	raw, err := os.ReadFile("postgres_v30.go")
 	if err != nil {
@@ -148,6 +222,9 @@ func TestPostgresV30SQLContracts(t *testing.T) {
 	}
 	src := string(raw)
 	required := []string{
+		"SELECT 1 FROM user_sessions WHERE id = $1::uuid FOR UPDATE",
+		"UPDATE user_push_tokens",
+		"SET session_id = $2::uuid",
 		"ON CONFLICT (platform, push_token) DO UPDATE SET",
 		"INNER JOIN user_sessions s ON s.id = t.session_id",
 		"INNER JOIN users u ON u.id = t.user_id",

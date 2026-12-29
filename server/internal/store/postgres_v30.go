@@ -27,8 +27,9 @@ func scanUserPushToken(row pgx.Row) (UserPushToken, error) {
 	return t, nil
 }
 
-// UpsertPushToken atomically cleans any stale token bound to the same session and upserts
-// (platform, push_token), reassigning ownership cleanly if the physical device switched accounts.
+// UpsertPushToken atomically serializes per-session token rotation via FOR UPDATE on user_sessions,
+// cleans any stale token bound to the same session, and upserts (platform, push_token),
+// reassigning ownership cleanly if the physical device switched accounts.
 func (s *PostgresStore) UpsertPushToken(ctx context.Context, tok UserPushToken) (UserPushToken, error) {
 	if strings.TrimSpace(tok.ID) == "" {
 		tok.ID = uuid.NewString()
@@ -39,38 +40,76 @@ func (s *PostgresStore) UpsertPushToken(ctx context.Context, tok UserPushToken) 
 	if strings.TrimSpace(tok.Timezone) == "" {
 		tok.Timezone = "UTC"
 	}
-	row := s.db.QueryRow(ctx, `
-		WITH cleared AS (
+	var saved UserPushToken
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		pgTx := tx.(*PostgresStore)
+		var locked int
+		if lockErr := pgTx.db.QueryRow(ctx, `SELECT 1 FROM user_sessions WHERE id = $1::uuid FOR UPDATE`, tok.SessionID).Scan(&locked); lockErr != nil {
+			if errors.Is(lockErr, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return lockErr
+		}
+		if _, delErr := pgTx.db.Exec(ctx, `
 			DELETE FROM user_push_tokens
-			WHERE session_id = $3::uuid
-			  AND NOT (platform = $5 AND push_token = $7)
+			WHERE session_id = $1::uuid
+			  AND NOT (platform = $2 AND push_token = $3)`,
+			tok.SessionID, tok.Platform, tok.PushToken,
+		); delErr != nil {
+			return delErr
+		}
+		row := pgTx.db.QueryRow(ctx, `
+			INSERT INTO user_push_tokens (
+				id, user_id, session_id, device_id, platform, environment,
+				push_token, bundle_id, quiet_hours_enabled, quiet_start_hour,
+				quiet_end_hour, timezone
+			)
+			VALUES (
+				$1::uuid, $2::uuid, $3::uuid, $4, $5, $6,
+				$7, $8, $9, $10, $11, $12
+			)
+			ON CONFLICT (platform, push_token) DO UPDATE SET
+				user_id = EXCLUDED.user_id,
+				session_id = EXCLUDED.session_id,
+				device_id = EXCLUDED.device_id,
+				environment = EXCLUDED.environment,
+				bundle_id = EXCLUDED.bundle_id,
+				quiet_hours_enabled = EXCLUDED.quiet_hours_enabled,
+				quiet_start_hour = EXCLUDED.quiet_start_hour,
+				quiet_end_hour = EXCLUDED.quiet_end_hour,
+				timezone = EXCLUDED.timezone,
+				updated_at = now()
+			RETURNING `+userPushTokenCols,
+			tok.ID, tok.UserID, tok.SessionID, tok.DeviceID, tok.Platform, tok.Environment,
+			tok.PushToken, tok.BundleID, tok.QuietHoursEnabled, tok.QuietStartHour,
+			tok.QuietEndHour, tok.Timezone,
 		)
-		INSERT INTO user_push_tokens (
-			id, user_id, session_id, device_id, platform, environment,
-			push_token, bundle_id, quiet_hours_enabled, quiet_start_hour,
-			quiet_end_hour, timezone
-		)
-		VALUES (
-			$1::uuid, $2::uuid, $3::uuid, $4, $5, $6,
-			$7, $8, $9, $10, $11, $12
-		)
-		ON CONFLICT (platform, push_token) DO UPDATE SET
-			user_id = EXCLUDED.user_id,
-			session_id = EXCLUDED.session_id,
-			device_id = EXCLUDED.device_id,
-			environment = EXCLUDED.environment,
-			bundle_id = EXCLUDED.bundle_id,
-			quiet_hours_enabled = EXCLUDED.quiet_hours_enabled,
-			quiet_start_hour = EXCLUDED.quiet_start_hour,
-			quiet_end_hour = EXCLUDED.quiet_end_hour,
-			timezone = EXCLUDED.timezone,
-			updated_at = now()
-		RETURNING `+userPushTokenCols,
-		tok.ID, tok.UserID, tok.SessionID, tok.DeviceID, tok.Platform, tok.Environment,
-		tok.PushToken, tok.BundleID, tok.QuietHoursEnabled, tok.QuietStartHour,
-		tok.QuietEndHour, tok.Timezone,
+		var scanErr error
+		saved, scanErr = scanUserPushToken(row)
+		return scanErr
+	})
+	if err != nil {
+		return UserPushToken{}, err
+	}
+	return saved, nil
+}
+
+// RebindPushTokensSession atomically transfers push token session ownership during refresh token rotation.
+func (s *PostgresStore) RebindPushTokensSession(ctx context.Context, oldSessionID, newSessionID string) error {
+	if _, err := uuid.Parse(strings.TrimSpace(oldSessionID)); err != nil {
+		return nil
+	}
+	if _, err := uuid.Parse(strings.TrimSpace(newSessionID)); err != nil {
+		return nil
+	}
+	_, err := s.db.Exec(ctx, `
+		UPDATE user_push_tokens
+		SET session_id = $2::uuid,
+		    updated_at = now()
+		WHERE session_id = $1::uuid`,
+		oldSessionID, newSessionID,
 	)
-	return scanUserPushToken(row)
+	return err
 }
 
 // ListActivePushTokensByUserID enforces defense-in-depth at the SQL layer by joining user_sessions

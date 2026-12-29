@@ -1191,6 +1191,15 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 	if code == "" || stateRaw == "" {
 		res.ErrorCode = "state_invalid"
 		res.Message = "缺少授权参数，请返回 Fairy 重新发起连接。"
+		if stateRaw != "" {
+			if st, err := s.store.ConsumeOAuthState(ctx, sha256Hex(stateRaw), s.now()); err == nil {
+				res.AppID = st.AppID
+				res.MobileRedirectURI = st.MobileRedirectURI
+				if app, appErr := s.store.GetOAuthConnectorAppByID(ctx, st.AppID); appErr == nil {
+					res.AppName = app.Name
+				}
+			}
+		}
 		return res
 	}
 

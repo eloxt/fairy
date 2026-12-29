@@ -19,11 +19,20 @@ var (
 	reMarkdownLink   = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
 	reSecretPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`),
-		regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b`),
+		regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`),
 		regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{10,}\b`),
 		regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)?\b`),
+		regexp.MustCompile(`(?i)\benc:v1:[A-Za-z0-9+/=_-]+`),
+		regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`),
+		regexp.MustCompile(`@@\s*-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@`),
+		regexp.MustCompile(`(?i)\bfile:///[^\s"'` + "`" + `<>|)\]，。；：、！？（）【】《》]+`),
+		regexp.MustCompile(`(?i)\b[A-Z]:\\[^\s"'` + "`" + `<>|)\]，。；：、！？（）【】《》]+`),
+		regexp.MustCompile(`\\\\[A-Za-z0-9._-]+\\[^\s"'` + "`" + `<>|)\]，。；：、！？（）【】《》]+`),
 	}
-	reWhitespace = regexp.MustCompile(`\s+`)
+	rePOSIXPathDelimited = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[{（【：:=,，。；])(?:~)?/(?:[^\s/"'` + "`" + `<>|)\]，。；：、！？（）【】《》]+/)+[^\s/"'` + "`" + `<>|)\]，。；：、！？（）【】《》]*`)
+	rePOSIXPathAfterHan  = regexp.MustCompile(`(\p{Han})/(?:Users|home|etc|var|tmp|opt|usr|private|System|Library|Volumes|root|proc|srv|mnt|dev|bin|sbin|lib|run)/[^\s"'` + "`" + `<>|)\]，。；：、！？（）【】《》]*`)
+	reHomePathDelimited  = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[{（【：:=,，。；])~/[^\s"'` + "`" + `<>|)\]，。；：、！？（）【】《》]+`)
+	reWhitespace         = regexp.MustCompile(`\s+`)
 )
 
 // SanitizePushBody removes internal XML tags, Markdown syntax, and suspected secret tokens,
@@ -39,6 +48,9 @@ func SanitizePushBody(raw string, maxRunes int) string {
 	for _, pat := range reSecretPatterns {
 		s = pat.ReplaceAllString(s, "[已隐藏]")
 	}
+	s = rePOSIXPathDelimited.ReplaceAllString(s, "${1}[已隐藏]")
+	s = rePOSIXPathAfterHan.ReplaceAllString(s, "${1}[已隐藏]")
+	s = reHomePathDelimited.ReplaceAllString(s, "${1}[已隐藏]")
 
 	// Strip common Markdown syntax characters without altering normal punctuation.
 	var b strings.Builder
@@ -106,7 +118,7 @@ func IsQuietHour(tok store.UserPushToken, now time.Time) bool {
 		return false
 	}
 	tz := strings.TrimSpace(tok.Timezone)
-	if tz == "" {
+	if tz == "" || len(tz) > 64 || strings.EqualFold(tz, "Local") {
 		tz = "UTC"
 	}
 	loc, err := time.LoadLocation(tz)

@@ -388,12 +388,12 @@ func sanitizeDeviceNameRaw(raw string) string {
 	if s == "" {
 		return ""
 	}
-	if strings.ContainsAny(s, `/\`) || strings.Contains(s, "..") || strings.HasPrefix(s, "~") {
+	if strings.ContainsAny(s, `/\<>`) || strings.Contains(s, "..") || strings.HasPrefix(s, "~") {
 		return ""
 	}
 	var b strings.Builder
 	for _, r := range s {
-		if r < 32 || r == 127 {
+		if r < 32 || r == 127 || r == '\u2028' || r == '\u2029' {
 			continue
 		}
 		b.WriteRune(r)
