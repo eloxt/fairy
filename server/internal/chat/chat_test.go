@@ -95,13 +95,36 @@ func waitRunDone(t *testing.T, svc *Service, runID string) {
 	}
 }
 
+func sendMsgStep(id, content string, usage llm.TokenUsage) llm.FakeStreamStep {
+	raw, _ := json.Marshal(map[string]any{"content": content})
+	return llm.FakeStreamStep{
+		ToolCalls: []llm.ToolCall{{
+			ID:        id,
+			Name:      agent.ToolNameSendMessage,
+			Arguments: raw,
+		}},
+		Usage: usage,
+	}
+}
+
+func lastMsgIsSendMessageResult(req llm.StreamRequest) bool {
+	if len(req.Messages) == 0 {
+		return false
+	}
+	last := req.Messages[len(req.Messages)-1]
+	return last.Role == llm.RoleTool && last.ToolResult != nil && last.ToolResult.Name == agent.ToolNameSendMessage
+}
+
 func TestSingleFlightPerBotAndCrossBotConcurrency(t *testing.T) {
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if lastMsgIsSendMessageResult(req) {
+			return llm.FakeStreamStep{}
+		}
 		if len(req.Messages) > 0 && strings.Contains(req.Messages[len(req.Messages)-1].Content, "Hold bot 1") {
 			return llm.FakeStreamStep{WaitOnCancel: true}
 		}
-		return llm.FakeStreamStep{Chunks: []string{"Bot 2 reply"}, Usage: llm.TokenUsage{InputTokens: 50, OutputTokens: 10}}
+		return sendMsgStep("tc-bot2", "Bot 2 reply", llm.TokenUsage{InputTokens: 50, OutputTokens: 10})
 	}
 	svc, _, _, _, bot1, bot2, _ := setupChatTest(t, fp)
 	ctx := context.Background()
@@ -159,8 +182,13 @@ func TestStopPartialOutput_SavesStoppedAndBills(t *testing.T) {
 		Chunks:     []string{"Part one ", "Part two ", "Part three"},
 		ChunkDelay: 40 * time.Millisecond,
 	})
-	svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+	svc, st, _, _, bot1, _, mod := setupChatTest(t, fp)
 	ctx := context.Background()
+	// Exercise non-FC downgrade partial text stop path (V2.11 FC multi-bubble stop is tested in v211_e2e_test.go).
+	mod.SupportsTools = false
+	if _, err := st.UpdateModel(ctx, mod); err != nil {
+		t.Fatalf("UpdateModel: %v", err)
+	}
 
 	resp, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
 		ClientMsgID: uuid.NewString(),
@@ -178,10 +206,11 @@ func TestStopPartialOutput_SavesStoppedAndBills(t *testing.T) {
 	if stopResp.EmptyCanceled {
 		t.Fatalf("expected partial stop EmptyCanceled=false, got %+v", stopResp)
 	}
-	msg, err := st.GetMessageByID(ctx, "user-1", bot1.ID, resp.AssistantMessage.ID)
-	if err != nil {
-		t.Fatalf("GetMessageByID: %v", err)
+	turnMsgs, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, resp.UserMessage.ID)
+	if err != nil || len(turnMsgs) != 1 {
+		t.Fatalf("ListTurnAssistantMessages: got %d err=%v", len(turnMsgs), err)
 	}
+	msg := turnMsgs[0]
 	if msg.Status != protocol.MessageStatusStopped || msg.Content == "" {
 		t.Fatalf("expected saved partial stopped message, got status=%s content=%q", msg.Status, msg.Content)
 	}
@@ -202,6 +231,9 @@ func TestRetry_FailedAndZeroCharPreservesQuoteAndMemoryIdempotency(t *testing.T)
 
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if lastMsgIsSendMessageResult(req) {
+			return llm.FakeStreamStep{}
+		}
 		last := ""
 		for i := len(req.Messages) - 1; i >= 0; i-- {
 			if req.Messages[i].Role == "user" && req.Messages[i].Content != "" {
@@ -218,7 +250,7 @@ func TestRetry_FailedAndZeroCharPreservesQuoteAndMemoryIdempotency(t *testing.T)
 				}
 				return llm.FakeStreamStep{WaitOnCancel: true}
 			}
-			return llm.FakeStreamStep{Chunks: []string{"Recovered after 0-char stop"}, Usage: llm.TokenUsage{InputTokens: 40, OutputTokens: 12}}
+			return sendMsgStep("tc-t3", "Recovered after 0-char stop", llm.TokenUsage{InputTokens: 40, OutputTokens: 12})
 		case strings.Contains(last, "Remember I love black coffee"):
 			switch turn2Calls.Add(1) {
 			case 1:
@@ -234,15 +266,15 @@ func TestRetry_FailedAndZeroCharPreservesQuoteAndMemoryIdempotency(t *testing.T)
 					Usage:     llm.TokenUsage{InputTokens: 60, OutputTokens: 15},
 				}
 			default:
-				return llm.FakeStreamStep{Chunks: []string{"Noted your coffee preference after retry"}, Usage: llm.TokenUsage{InputTokens: 80, OutputTokens: 20}}
+				return sendMsgStep("tc-t2", "Noted your coffee preference after retry", llm.TokenUsage{InputTokens: 80, OutputTokens: 20})
 			}
 		case strings.Contains(last, "Hello Fairy"):
-			return llm.FakeStreamStep{Chunks: []string{"First answer"}, Usage: llm.TokenUsage{InputTokens: 50, OutputTokens: 10}}
+			return sendMsgStep("tc-t1", "First answer", llm.TokenUsage{InputTokens: 50, OutputTokens: 10})
 		default:
-			return llm.FakeStreamStep{Chunks: []string{"fallback"}, Usage: llm.TokenUsage{InputTokens: 10, OutputTokens: 5}}
+			return sendMsgStep("tc-fb", "fallback", llm.TokenUsage{InputTokens: 10, OutputTokens: 5})
 		}
 	}
-	svc, _, memSvc, _, bot1, _, _ := setupChatTest(t, fp)
+	svc, st, memSvc, _, bot1, _, _ := setupChatTest(t, fp)
 	ctx := context.Background()
 
 	// Turn 1
@@ -256,7 +288,11 @@ func TestRetry_FailedAndZeroCharPreservesQuoteAndMemoryIdempotency(t *testing.T)
 	waitRunDone(t, svc, r1.RunID)
 
 	// Turn 2 quoting Turn 1's assistant reply (fails after tool call)
-	qID := r1.AssistantMessage.ID
+	t1Assistants, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, r1.UserMessage.ID)
+	if err != nil || len(t1Assistants) != 1 {
+		t.Fatalf("ListTurnAssistantMessages t1: got %d err=%v", len(t1Assistants), err)
+	}
+	qID := t1Assistants[0].ID
 	r2, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
 		ClientMsgID:      uuid.NewString(),
 		Content:          "Remember I love black coffee",
@@ -366,7 +402,7 @@ func TestTerminalSSE_ReleasesSingleFlightBeforeEvent_ZeroBotBusy(t *testing.T) {
 	var currentCase atomic.Value
 	currentCase.Store("")
 	fp := llm.NewFakeProvider()
-	fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		mode, _ := currentCase.Load().(string)
 		switch mode {
 		case "case-error":
@@ -374,9 +410,15 @@ func TestTerminalSSE_ReleasesSingleFlightBeforeEvent_ZeroBotBusy(t *testing.T) {
 		case "case-stop-empty":
 			return llm.FakeStreamStep{WaitOnCancel: true}
 		case "case-stop-partial":
-			return llm.FakeStreamStep{Chunks: []string{"partial-1 ", "partial-2 ", "partial-3 ", "partial-4 ", "partial-5 "}, ChunkDelay: 40 * time.Millisecond}
+			if lastMsgIsSendMessageResult(req) {
+				return llm.FakeStreamStep{WaitOnCancel: true}
+			}
+			return sendMsgStep("tc-partial", "partial-1", llm.TokenUsage{InputTokens: 10, OutputTokens: 5})
 		default:
-			return llm.FakeStreamStep{Chunks: []string{"ok"}, Usage: llm.TokenUsage{InputTokens: 10, OutputTokens: 5}}
+			if lastMsgIsSendMessageResult(req) {
+				return llm.FakeStreamStep{}
+			}
+			return sendMsgStep("tc-ok", "ok", llm.TokenUsage{InputTokens: 10, OutputTokens: 5})
 		}
 	}
 
@@ -477,7 +519,7 @@ func TestTerminalSSE_ReleasesSingleFlightBeforeEvent_ZeroBotBusy(t *testing.T) {
 						unsub()
 						t.Fatalf("round %d (%s): SSE channel closed before terminal event", i, tc.prompt)
 					}
-					if tc.trigger == "stop-after-delta" && !stopTriggered && ev.envelope.Event == protocol.SSEEventDelta {
+					if tc.trigger == "stop-after-delta" && !stopTriggered && (ev.envelope.Event == protocol.SSEEventDelta || ev.envelope.Event == protocol.SSEEventMessageBubble) {
 						stopTriggered = true
 						go func(runID string) {
 							_, _ = svc.StopRun(context.Background(), "user-1", runID)
@@ -566,11 +608,11 @@ func TestChat_AlwaysUsesPlatformDefaultModel_AndAlwaysSchedulesAutoMemory(t *tes
 	var seenModels []string
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
-		seenModels = append(seenModels, req.Model.ProviderModelID)
-		return llm.FakeStreamStep{
-			Chunks: []string{"Reply from " + req.Model.ProviderModelID},
-			Usage:  llm.TokenUsage{InputTokens: 20, OutputTokens: 10},
+		if lastMsgIsSendMessageResult(req) {
+			return llm.FakeStreamStep{}
 		}
+		seenModels = append(seenModels, req.Model.ProviderModelID)
+		return sendMsgStep("tc-model", "Reply from "+req.Model.ProviderModelID, llm.TokenUsage{InputTokens: 20, OutputTokens: 10})
 	}
 
 	svc, st, _, _, _, _, modelA := setupChatTest(t, fp)

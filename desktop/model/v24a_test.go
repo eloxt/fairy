@@ -551,9 +551,10 @@ func TestP1_2_ToolStartDoesNotOverwriteExplicitServerStatus(t *testing.T) {
 			fl, _ := w.(http.Flusher)
 			// 1. Explicit SSEEventStatus arrives first
 			_, _ = w.Write([]byte("id: 1\nevent: status\ndata: {\"event\":\"status\",\"data\":{\"bot_id\":\"bot-1\",\"message_id\":\"a-1\",\"text\":\"正在搜索「上海天气」\"}}\n\n"))
-			// 2. Generic SSEEventToolStart arrives next -> MUST NOT overwrite explicit status!
+			// 2. Generic SSEEventToolStart arrives next -> MUST NOT overwrite explicit status or ToolStatus!
 			_, _ = w.Write([]byte("id: 2\nevent: tool_start\ndata: {\"event\":\"tool_start\",\"data\":{\"call_id\":\"c1\",\"tool_name\":\"web_search\",\"display_status\":\"正在联网搜索…\",\"running_label\":\"正在联网搜索…\"}}\n\n"))
 			fl.Flush()
+			step.Store(1)
 			<-gate1
 			// 3. Visible body delta arrives -> clears StatusText and resets hasServerStatus
 			_, _ = w.Write([]byte("id: 3\nevent: delta\ndata: {\"event\":\"delta\",\"data\":{\"text\":\"上海今天晴，\",\"seq\":1}}\n\n"))
@@ -566,10 +567,10 @@ func TestP1_2_ToolStartDoesNotOverwriteExplicitServerStatus(t *testing.T) {
 		if r.URL.Path == "/v1/runs/run-p12-2/stream" {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fl, _ := w.(http.Flusher)
-			// Without prior SSEEventStatus, SSEEventToolStart DOES populate fallback StatusText!
+			// Without prior SSEEventStatus, SSEEventToolStart MUST NOT populate StatusText or ToolStatus.
 			_, _ = w.Write([]byte("id: 1\nevent: tool_start\ndata: {\"event\":\"tool_start\",\"data\":{\"call_id\":\"c2\",\"tool_name\":\"web_fetch\",\"display_status\":\"正在查看网页…\"}}\n\n"))
 			fl.Flush()
-			step.Store(1)
+			step.Store(2)
 			<-gate2
 			_, _ = w.Write([]byte("id: 2\nevent: done\ndata: {\"event\":\"done\",\"data\":{\"message\":{\"id\":\"a-2\",\"bot_id\":\"bot-1\",\"seq\":4,\"role\":\"assistant\",\"content\":\"完成\",\"status\":\"completed\"}}}\n\n"))
 			fl.Flush()
@@ -595,17 +596,18 @@ func TestP1_2_ToolStartDoesNotOverwriteExplicitServerStatus(t *testing.T) {
 	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy"}})
 	app.SelectedBotID.Set("bot-1")
 
-	// Scenario 1: SSEEventStatus followed by SSEEventToolStart preserves specific SSEEventStatus.
+	// Scenario 1: SSEEventStatus followed by SSEEventToolStart preserves specific SSEEventStatus and leaves ToolStatus empty.
 	run1 := app.AttachRunStream("bot-1", "run-p12-1", "u-1", "a-1")
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if run1.GetToolStatus() == "正在联网搜索…" {
+		if run1.GetStatusText() == "正在搜索「上海天气」" && step.Load() >= 1 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if run1.GetToolStatus() != "正在联网搜索…" {
-		t.Fatalf("expected ToolStatus populated by tool_start, got %q", run1.GetToolStatus())
+	time.Sleep(25 * time.Millisecond)
+	if run1.GetToolStatus() != "" {
+		t.Fatalf("P2-9: SSEEventToolStart must NOT populate ToolStatus, got %q", run1.GetToolStatus())
 	}
 	if got := run1.GetStatusText(); got != "正在搜索「上海天气」" {
 		t.Fatalf("P1-2: SSEEventToolStart MUST NOT overwrite explicit SSEEventStatus! got %q", got)
@@ -626,17 +628,22 @@ func TestP1_2_ToolStartDoesNotOverwriteExplicitServerStatus(t *testing.T) {
 		t.Fatalf("P1-2: expected visible delta to clear StatusText and reset hasServerStatus, status=%q hasSrv=%v", run1.GetStatusText(), run1.HasServerStatus())
 	}
 
-	// Scenario 2: Without SSEEventStatus, SSEEventToolStart still falls back to StatusText.
+	// Scenario 2 (V2.11 AC #13 + P2-9): Without SSEEventStatus, SSEEventToolStart MUST NOT populate StatusText or ToolStatus;
+	// Shimmer stays on neutral DefaultThinkingStatus ("思考中…").
 	run2 := app.AttachRunStream("bot-1", "run-p12-2", "u-2", "a-2")
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if run2.GetStatusText() == "正在查看网页…" {
+		if step.Load() >= 2 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := run2.GetStatusText(); got != "正在查看网页…" {
-		t.Fatalf("P1-2: expected fallback StatusText from tool_start when no SSEEventStatus sent, got %q", got)
+	time.Sleep(25 * time.Millisecond)
+	if run2.GetToolStatus() != "" {
+		t.Fatalf("P2-9: tool_start must NOT populate ToolStatus, got %q", run2.GetToolStatus())
+	}
+	if got := run2.GetStatusText(); got != DefaultThinkingStatus {
+		t.Fatalf("V2.11 AC #13: tool_start must NOT populate fallback StatusText; want %q, got %q", DefaultThinkingStatus, got)
 	}
 	close(gate2)
 	<-run2.finishedCh

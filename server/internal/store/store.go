@@ -595,4 +595,13 @@ type Store interface {
 	GetClosedTopicSegmentForConversationSearch(ctx context.Context, userID, segmentID string) (TopicSegment, string, error)
 	ListAdjacentConversationMessages(ctx context.Context, req AdjacentConversationMessagesRequest) (before []Message, after []Message, err error)
 	ListConversationSegmentSampleMessages(ctx context.Context, userID, botID string, startSeq, endSeq int64, headLimit, tailLimit int, excl ConversationMessageExclusion) ([]Message, error)
+
+	// V2.11: Admin editable system prompt config, send_message multi-bubble / lazy carrier persistence,
+	// turn-group supersede, and Epoch-pinned system prompt snapshot writeback.
+	GetAdminSystemPromptConfig(ctx context.Context) (*AdminSystemPromptConfig, error)
+	SaveAdminSystemPromptConfig(ctx context.Context, update AdminSystemPromptUpdate) (*AdminSystemPromptConfig, error)
+	CreateAssistantBubbleMessage(ctx context.Context, params CreateBubbleParams) (*Message, error)
+	SupersedeTurnAssistantMessages(ctx context.Context, userID, botID, parentUserMsgID string) ([]string, error)
+	ListTurnAssistantMessages(ctx context.Context, userID, botID, parentUserMsgID string) ([]Message, error)
+	UpdateTopicSegmentSystemPrompt(ctx context.Context, userID, segmentID string, version int64, snapshot, hash string) error
 }

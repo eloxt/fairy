@@ -515,30 +515,34 @@ func (m *QuickChatManager) hasPendingConfirmation() bool {
 		return false
 	}
 	botID := m.BotID.Peek()
-	asstID := m.LastAssistantMsgID.Peek()
-	if botID == "" || asstID == "" {
+	if botID == "" {
 		return false
 	}
 	bs := m.sh.App.BotState(botID)
 	if bs == nil {
 		return false
 	}
-	for _, msg := range bs.Messages.Peek() {
-		if msg.ID != asstID {
-			continue
-		}
+	msgs := bs.Messages.Peek()
+	userID := m.LastUserMsgID.Peek()
+	runID := m.LastRunID.Peek()
+	asstID := m.LastAssistantMsgID.Peek()
+	if userID == "" && runID == "" && asstID == "" {
+		return false
+	}
+	for _, msg := range model.QuickChatTurnMessages(msgs, userID, runID, asstID) {
 		if msg.Status == protocol.MessageStatusAwaitingApproval || msg.Status == protocol.MessageStatusAwaitingQuestion {
 			return true
 		}
-		for _, a := range msg.Approvals {
-			if a.Status == protocol.ToolApprovalPending {
-				return true
-			}
+	}
+	approvals, questions := model.QuickChatTurnCards(msgs, userID, runID, asstID)
+	for _, a := range approvals {
+		if a.Status == protocol.ToolApprovalPending {
+			return true
 		}
-		for _, q := range msg.Questions {
-			if q.Status == protocol.ToolQuestionPending {
-				return true
-			}
+	}
+	for _, q := range questions {
+		if q.Status == protocol.ToolQuestionPending {
+			return true
 		}
 	}
 	return false
@@ -805,7 +809,7 @@ func (m *QuickChatManager) Send() {
 
 			m.LastQuestionText.Set(questionLabel)
 			m.LastUserMsgID.Set(resp.UserMessage.ID)
-			m.LastAssistantMsgID.Set(resp.AssistantMessage.ID)
+			m.LastAssistantMsgID.Set(resp.AssistantMessageID())
 			m.LastRunID.Set(resp.RunID)
 			m.CopiedFeedback.Set(false)
 			m.Expanded.Set(true)
@@ -895,20 +899,23 @@ func (m *QuickChatManager) currentAssistantBody() string {
 		return ""
 	}
 	botID := m.BotID.Peek()
-	asstID := m.LastAssistantMsgID.Peek()
 	if botID == "" {
 		return ""
 	}
-	if live := m.sh.App.ActiveRunForBot(botID); live != nil && (asstID == "" || live.AssistantMsgID == asstID) {
-		if txt := live.GetText(); txt != "" {
-			return txt
+	userID := m.LastUserMsgID.Peek()
+	runID := m.LastRunID.Peek()
+	asstID := m.LastAssistantMsgID.Peek()
+
+	// V2.11: prefer the last visible assistant bubble of the current turn.
+	if bs := m.sh.App.BotState(botID); bs != nil {
+		bubbles := model.QuickChatTurnBubbles(bs.Messages.Peek(), userID, runID, asstID)
+		if latest := model.LatestVisibleBubbleContent(bubbles); latest != "" {
+			return latest
 		}
 	}
-	if bs := m.sh.App.BotState(botID); bs != nil {
-		for _, msg := range bs.Messages.Peek() {
-			if msg.ID == asstID {
-				return msg.Content
-			}
+	if live := m.sh.App.ActiveRunForBot(botID); live != nil && (runID == "" || live.RunID == runID) {
+		if txt := strings.TrimSpace(live.GetText()); txt != "" {
+			return txt
 		}
 	}
 	return ""
@@ -1659,60 +1666,119 @@ func renderQuickChatAttachScreenBtn(sh *ShellUI, m *QuickChatManager) {
 }
 
 func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo *ui.Memo[protocol.BotDTO]) {
-	msgMemo := ui.NewMemoFunc(func() *protocol.MessageDTO {
+	turnMessagesMemo := ui.NewMemoFunc(func() []protocol.MessageDTO {
 		botID := m.BotID.Get()
+		if botID == "" {
+			return nil
+		}
+		userID := m.LastUserMsgID.Get()
+		runID := m.LastRunID.Get()
 		asstID := m.LastAssistantMsgID.Get()
-		if botID == "" || asstID == "" {
+		if userID == "" && runID == "" && asstID == "" {
 			return nil
 		}
 		bs := sh.App.BotState(botID)
 		if bs == nil {
 			return nil
 		}
-		for _, msg := range bs.Messages.Get() {
-			if msg.ID == asstID {
-				cp := msg
-				return &cp
-			}
+		return model.QuickChatTurnMessages(bs.Messages.Get(), userID, runID, asstID)
+	}, func(a, b []protocol.MessageDTO) bool {
+		return reflect.DeepEqual(a, b)
+	})
+
+	turnBubblesMemo := ui.NewMemoFunc(func() []protocol.MessageDTO {
+		all := turnMessagesMemo.Get()
+		if len(all) == 0 {
+			return nil
 		}
-		return nil
-	}, func(a, b *protocol.MessageDTO) bool {
+		out := make([]protocol.MessageDTO, 0, len(all))
+		for _, msg := range all {
+			if model.IsEmptyLazyCarrier(msg) {
+				continue
+			}
+			if !model.HasVisibleBodyText(msg.Content) {
+				continue
+			}
+			out = append(out, msg)
+		}
+		return out
+	}, func(a, b []protocol.MessageDTO) bool {
 		return reflect.DeepEqual(a, b)
 	})
 
 	approvalsMemo := ui.NewMemoFunc(func() []protocol.ToolApprovalDTO {
-		msg := msgMemo.Get()
-		if msg == nil {
+		all := turnMessagesMemo.Get()
+		if len(all) == 0 {
 			return nil
 		}
-		return msg.Approvals
+		var out []protocol.ToolApprovalDTO
+		seen := make(map[string]bool)
+		for _, msg := range all {
+			for _, a := range msg.Approvals {
+				if a.ID != "" && !seen[a.ID] {
+					seen[a.ID] = true
+					out = append(out, a)
+				}
+			}
+		}
+		return out
 	}, func(a, b []protocol.ToolApprovalDTO) bool {
 		return reflect.DeepEqual(a, b)
 	})
 
 	questionsMemo := ui.NewMemoFunc(func() []protocol.ToolQuestionDTO {
-		msg := msgMemo.Get()
-		if msg == nil {
+		all := turnMessagesMemo.Get()
+		if len(all) == 0 {
 			return nil
 		}
-		return msg.Questions
+		var out []protocol.ToolQuestionDTO
+		seen := make(map[string]bool)
+		for _, msg := range all {
+			for _, q := range msg.Questions {
+				if q.ID != "" && !seen[q.ID] {
+					seen[q.ID] = true
+					out = append(out, q)
+				}
+			}
+		}
+		return out
 	}, func(a, b []protocol.ToolQuestionDTO) bool {
 		return reflect.DeepEqual(a, b)
 	})
 
 	highlightedApprovalSig := ui.NewSignal("")
 
+	var mdOpts *markdown.Options
+	mdOpts = &markdown.Options{
+		Theme:              assistantMarkdownTheme,
+		PreserveLineBreaks: true,
+		Block: func(d *parser.Document, i int) bool {
+			return renderMarkdownTableOverlayBlock(sh, d, i, mdOpts)
+		},
+		OnLink: func(dest string) bool {
+			if err := model.ValidateExternalCitationURL(dest); err != nil {
+				return true
+			}
+			opener := defaultOpenExternalURL
+			if sh != nil && sh.OpenExternalURL != nil {
+				opener = sh.OpenExternalURL
+			}
+			_ = opener(dest)
+			return true
+		},
+	}
+
 	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 		// Hairline divider separating composer and reply area
 		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(elevatedBorderColor()))
 
-		// Middle scrollable reply content
+		// Middle scrollable reply content (0 SetSize calls during multi-bubble arrival)
 		ui.ScrollView().Label("QuickChat 回复区").Style(
 			s.Width(s.Fill),
 			s.Grow(1),
 			s.MinHeight(0),
 		).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(10)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(8)).Children(func() {
 				// Compact user question summary
 				ui.Show(func() bool { return m.LastQuestionText.Get() != "" }, func() {
 					ui.Text(m.LastQuestionText).Style(
@@ -1723,78 +1789,114 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 					)
 				})
 
-				// Assistant stream / Shimmer / Markdown
+				// V2.11 Multi-Bubble Compact Light-Bubble Column (Radius 14, Padding 10/14, Gap 8, zero side avatar/hover icons)
 				ui.Dynamic(func() {
 					_ = sh.App.ActiveRunVersion.Get()
 					bot := activeBotMemo.Get()
-					msg := msgMemo.Get()
-					asstID := m.LastAssistantMsgID.Get()
+					bubbles := turnBubblesMemo.Get()
+					allTurnMsgs := turnMessagesMemo.Get()
+					userID := m.LastUserMsgID.Get()
+					runID := m.LastRunID.Get()
 
 					var liveRun *model.ActiveRunStream
-					if r := sh.App.ActiveRunForBot(bot.ID); r != nil && (asstID == "" || r.AssistantMsgID == asstID) {
+					if r := sh.App.ActiveRunForBot(bot.ID); r != nil && (runID == "" || r.RunID == runID) {
 						liveRun = r
 					}
 
-					hasVisible := false
-					if liveRun != nil {
-						hasVisible = liveRun.HasVisibleBody() || strings.TrimSpace(liveRun.GetText()) != ""
-					} else if msg != nil {
-						hasVisible = strings.TrimSpace(msg.Content) != ""
+					// 1. Render all visible assistant bubbles in order with unified compact light-bubble styling.
+					if len(bubbles) > 0 {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+							for _, bMsg := range bubbles {
+								msg := bMsg
+								ui.Column().
+									Label("QuickChat 助手气泡").
+									Style(
+										s.Width(s.Fill),
+										s.Background(assistantBubbleColor()),
+										s.Radius(14),
+										s.Padding(10, 14),
+										s.Gap(4),
+									).
+									Children(func() {
+										markdown.View(msg.Content, mdOpts)
+										if msg.Status == protocol.MessageStatusStopped {
+											ui.Text("已停止").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
+										} else if msg.Status == protocol.MessageStatusFailed {
+											ui.Text("生成失败").Style(s.FontSize(11.5), s.TextColor(s.Palette.Danger))
+										}
+									})
+							}
+						})
+					} else if liveRun != nil && (liveRun.HasVisibleBody() || strings.TrimSpace(liveRun.GetText()) != "") {
+						// Legacy single-message delta fallback wrapped in identical compact light bubble.
+						ui.Column().
+							Label("QuickChat 助手气泡").
+							Style(
+								s.Width(s.Fill),
+								s.Background(assistantBubbleColor()),
+								s.Radius(14),
+								s.Padding(10, 14),
+								s.Gap(4),
+							).
+							Children(func() {
+								markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
+							})
 					}
 
-					if !hasVisible {
-						statusTxt := "正在思考…"
-						if liveRun != nil {
-							if st := strings.TrimSpace(liveRun.GetStatusText()); st != "" {
-								statusTxt = st
-							} else if ts := strings.TrimSpace(liveRun.GetToolStatus()); ts != "" {
-								statusTxt = ts
+					// 2. Trailing Run-level Shimmer (8px below last bubble or alone before first bubble).
+					// Strictly reads liveRun.StatusText ("思考中…" or <fairy_status>); NEVER falls back to ToolStatus.
+					if liveRun != nil {
+						statusFn := func() string {
+							if liveRun.StatusText != nil {
+								return strings.TrimSpace(liveRun.StatusText.Get())
 							}
-						} else if msg != nil && msg.Status == protocol.MessageStatusFailed {
+							return ""
+						}
+						ui.Show(func() bool { return statusFn() != "" }, func() {
+							renderBotShimmerStatusRowDynamic(sh, bot, statusFn, m.WindowFocused)
+						})
+					} else if len(bubbles) == 0 {
+						// Check terminal error/stopped states or optimistic pre-stream wait
+						hasFailed := false
+						hasStopped := false
+						for _, tm := range allTurnMsgs {
+							if tm.Status == protocol.MessageStatusFailed {
+								hasFailed = true
+							} else if tm.Status == protocol.MessageStatusStopped {
+								hasStopped = true
+							}
+						}
+						if hasFailed {
 							ui.Text("生成失败，请重试或在主窗口查看").Style(
 								s.FontSize(13),
 								s.TextColor(s.Palette.Danger),
 							)
-							return
-						} else if msg != nil && msg.Status == protocol.MessageStatusStopped {
+						} else if hasStopped {
 							ui.Text("已停止").Style(
 								s.FontSize(12.5),
 								s.TextColor(textTertiaryColor()),
 							)
-							return
+						} else if len(approvalsMemo.Get()) == 0 && len(questionsMemo.Get()) == 0 {
+							renderBotShimmerStatusRow(sh, bot, model.DefaultThinkingStatus, m.WindowFocused)
 						}
-						renderBotShimmerStatusRow(sh, bot, statusTxt, m.WindowFocused)
-						return
 					}
 
-					var mdOpts *markdown.Options
-					mdOpts = &markdown.Options{
-						Theme:              assistantMarkdownTheme,
-						PreserveLineBreaks: true,
-						Block: func(d *parser.Document, i int) bool {
-							return renderMarkdownTableOverlayBlock(sh, d, i, mdOpts)
-						},
-						OnLink: func(dest string) bool {
-							if err := model.ValidateExternalCitationURL(dest); err != nil {
-								return true
+					// 3. Single group-level TurnFailure notice if a multi-bubble turn stopped/failed mid-way
+					if userID != "" && sh.App.TurnFailures != nil {
+						if tf, hasTF := sh.App.TurnFailures.Get()[userID]; hasTF {
+							msgTxt := strings.TrimSpace(tf.Message)
+							if msgTxt == "" {
+								if tf.Kind == model.TurnFailureStopped {
+									msgTxt = "已停止生成"
+								} else {
+									msgTxt = "后续回复生成中断，请在主窗口重试"
+								}
 							}
-							opener := defaultOpenExternalURL
-							if sh != nil && sh.OpenExternalURL != nil {
-								opener = sh.OpenExternalURL
+							if tf.Kind == model.TurnFailureStopped {
+								flatInlineNotice(s.Palette.TextMuted, insetGroupBgColor(), msgTxt)
+							} else {
+								flatInlineNotice(s.Palette.Danger, dangerSoftColor(), msgTxt)
 							}
-							_ = opener(dest)
-							return true
-						},
-					}
-
-					if liveRun != nil {
-						markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
-					} else if msg != nil {
-						markdown.View(msg.Content, mdOpts)
-						if msg.Status == protocol.MessageStatusStopped {
-							ui.Text("已停止").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
-						} else if msg.Status == protocol.MessageStatusFailed {
-							ui.Text("生成失败").Style(s.FontSize(11.5), s.TextColor(s.Palette.Danger))
 						}
 					}
 				})

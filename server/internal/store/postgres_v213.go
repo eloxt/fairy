@@ -45,15 +45,13 @@ func filterValidUUIDs(raw []string) []string {
 }
 
 // buildValidConversationMessageClauses constructs the shared SQL validity predicates for all
-// V2.13 conversation message queries (search, get-by-id, adjacent window, and segment sampling).
-//
-// Post-V2.11 hook (after migration 0020 adds messages.is_carrier and messages.run_id):
-//   - Append `NOT m.is_carrier`
-//   - When excl.ExcludeRunID is a valid UUID, append `(m.run_id IS NULL OR m.run_id <> $k::uuid)`
+// V2.13 conversation message queries (search, get-by-id, adjacent window, and segment sampling),
+// including V2.11 carrier-shell exclusion (`NOT m.is_carrier`) and scheduled-turn run_id exclusion.
 func buildValidConversationMessageClauses(startIdx int, excl ConversationMessageExclusion) ([]string, []any, int) {
 	clauses := []string{
 		"m.status NOT IN ('superseded', 'failed', 'streaming')",
 		"btrim(m.content) <> ''",
+		"NOT m.is_carrier",
 	}
 	var args []any
 	idx := startIdx
@@ -67,6 +65,13 @@ func buildValidConversationMessageClauses(startIdx int, excl ConversationMessage
 		if _, err := uuid.Parse(parentID); err == nil {
 			clauses = append(clauses, fmt.Sprintf("(m.parent_user_message_id IS NULL OR m.parent_user_message_id <> $%d::uuid)", idx))
 			args = append(args, parentID)
+			idx++
+		}
+	}
+	if runID := strings.TrimSpace(excl.ExcludeRunID); runID != "" {
+		if _, err := uuid.Parse(runID); err == nil {
+			clauses = append(clauses, fmt.Sprintf("(m.run_id IS NULL OR m.run_id <> $%d::uuid)", idx))
+			args = append(args, runID)
 			idx++
 		}
 	}

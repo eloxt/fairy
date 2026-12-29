@@ -196,6 +196,7 @@ func (p *GeminiProvider) Stream(ctx context.Context, req StreamRequest) (<-chan 
 }
 
 func buildGeminiContents(msgs []ChatMessage) []map[string]any {
+	msgs = SanitizeChatMessages(msgs, SanitizeProfileGemini)
 	out := make([]map[string]any, 0, len(msgs))
 	appendUserPart := func(part map[string]any) {
 		if len(out) > 0 && out[len(out)-1]["role"] == "user" {
@@ -260,8 +261,14 @@ func buildGeminiContents(msgs []ChatMessage) []map[string]any {
 			}
 			appendUserPart(map[string]any{"text": m.Content})
 		case RoleAssistant:
-			parts := make([]map[string]any, 0, len(m.ToolCalls)+1)
-			if m.Content != "" {
+			parts := make([]map[string]any, 0, len(m.Parts)+len(m.ToolCalls)+1)
+			if len(m.Parts) > 0 {
+				for _, part := range m.Parts {
+					if part.Type == ContentPartText && part.Text != "" {
+						parts = append(parts, map[string]any{"text": part.Text})
+					}
+				}
+			} else if m.Content != "" {
 				parts = append(parts, map[string]any{"text": m.Content})
 			}
 			for _, tc := range m.ToolCalls {
@@ -275,6 +282,9 @@ func buildGeminiContents(msgs []ChatMessage) []map[string]any {
 						"args": argsObj,
 					},
 				})
+			}
+			if len(parts) == 0 {
+				continue
 			}
 			out = append(out, map[string]any{"role": "model", "parts": parts})
 		case RoleTool:

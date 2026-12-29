@@ -10,17 +10,17 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-// isValidConversationMessage mirrors buildValidConversationMessageClauses symmetrically for MemoryStore.
-//
-// Post-V2.11 hook (after messages.is_carrier and messages.run_id land):
-//   - Reject msg.IsCarrier
-//   - Reject when excl.ExcludeRunID != "" && msg.RunID != nil && *msg.RunID == excl.ExcludeRunID
+// isValidConversationMessage mirrors buildValidConversationMessageClauses symmetrically for MemoryStore,
+// including V2.11 carrier-shell exclusion (`!msg.IsCarrier`) and scheduled-turn run_id exclusion.
 func isValidConversationMessage(msg Message, bots map[string]Bot, userID string, excl ConversationMessageExclusion) (string, bool) {
 	if msg.UserID != userID {
 		return "", false
 	}
 	b, exists := bots[msg.BotID]
 	if !exists || b.UserID != userID || b.DeletedAt != nil {
+		return "", false
+	}
+	if msg.IsCarrier {
 		return "", false
 	}
 	if msg.Status == protocol.MessageStatusSuperseded ||
@@ -38,6 +38,11 @@ func isValidConversationMessage(msg Message, bots map[string]Bot, userID string,
 	}
 	if parentID := strings.TrimSpace(excl.ExcludeParentUserMessageID); parentID != "" {
 		if msg.ParentUserMessageID != nil && *msg.ParentUserMessageID == parentID {
+			return "", false
+		}
+	}
+	if runID := strings.TrimSpace(excl.ExcludeRunID); runID != "" {
+		if msg.RunID != nil && *msg.RunID == runID {
 			return "", false
 		}
 	}

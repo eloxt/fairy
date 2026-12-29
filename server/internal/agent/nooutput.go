@@ -208,8 +208,9 @@ var (
 	reNotifFillerPrefix = regexp.MustCompile(`^(?:好的|好呀|没问题|当然|明白|收到)?[，,、。！!\s]*(?:我来看一下|我来帮你看一下|我来帮你|我帮你|以下是|为你整理如下|为你汇报)[：:，,、。\s]*`)
 )
 
-// SanitizeNotificationSummary strips Markdown, collapses whitespace, drops generic filler
-// openings, rejects leaked secrets/URLs, and bounds the desktop notification briefing to <= 60 runes.
+// SanitizeNotificationSummary strips Markdown and bare HTTP(S) URLs, collapses whitespace,
+// drops generic filler openings, rejects leaked secrets/query fragments, and bounds the
+// desktop notification briefing to <= 60 runes.
 func SanitizeNotificationSummary(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -219,6 +220,7 @@ func SanitizeNotificationSummary(raw string) string {
 		return ""
 	}
 	s = reNotifMarkdownLink.ReplaceAllString(s, "$1")
+	s = reStatusURL.ReplaceAllString(s, "")
 	s = reNotifMarkdownCode.ReplaceAllString(s, "")
 	s = reNotifMarkdownSym.ReplaceAllString(s, "")
 	s = normalizeStatusWhitespace(s)
@@ -226,7 +228,7 @@ func SanitizeNotificationSummary(raw string) string {
 	if s == "" {
 		return ""
 	}
-	if reStatusURL.MatchString(s) || reStatusQueryURL.MatchString(s) || reStatusSensitive.MatchString(s) {
+	if reStatusQueryURL.MatchString(s) || reStatusSensitive.MatchString(s) {
 		return ""
 	}
 	return truncateStatusRunes(s, MaxNotifSummaryRunes)

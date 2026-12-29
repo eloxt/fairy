@@ -18,11 +18,11 @@ import (
 func TestV29_ChatService_InteractiveClockAndDebouncedPreheat_Vs_UnattendedIsolation(t *testing.T) {
 	ctx := context.Background()
 	fp := llm.NewFakeProvider()
-	fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
-		return llm.FakeStreamStep{
-			Chunks: []string{"好的，已处理。"},
-			Usage:  llm.TokenUsage{InputTokens: 50, OutputTokens: 12},
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if lastMsgIsSendMessageResult(req) {
+			return llm.FakeStreamStep{}
 		}
+		return sendMsgStep("tc-v29", "好的，已处理。", llm.TokenUsage{InputTokens: 50, OutputTokens: 12})
 	}
 
 	svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)

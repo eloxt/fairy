@@ -306,6 +306,18 @@ func TestV213_ExcludesInvalidStatusesBlankCurrentTurnAndDeletedBots(t *testing.T
 		BotID: activeBot.ID, UserID: u1, Role: protocol.MessageRoleAssistant,
 		Content: "   \n\t  ", Status: protocol.MessageStatusCompleted,
 	})
+	// V2.11 lazy carrier shell (must be excluded even if non-empty content exists) and scheduled in-flight run bubble
+	mCarrier, _ := st.CreateMessage(ctx, Message{
+		BotID: activeBot.ID, UserID: u1, Role: protocol.MessageRoleAssistant,
+		Content: "量子缓存 carrier 壳子", Status: protocol.MessageStatusCompleted,
+		IsCarrier: true,
+	})
+	inflightRunID := uuid.NewString()
+	mScheduledInflight, _ := st.CreateMessage(ctx, Message{
+		BotID: activeBot.ID, UserID: u1, Role: protocol.MessageRoleAssistant,
+		Content: "量子缓存 定时任务当前轮气泡", Status: protocol.MessageStatusCompleted,
+		RunID: &inflightRunID,
+	})
 	// Current in-flight turn: current user message + V2.11 multi-bubble child + assistant placeholder
 	mCurrUser, _ := st.CreateMessage(ctx, Message{
 		BotID: activeBot.ID, UserID: u1, Role: protocol.MessageRoleUser,
@@ -334,6 +346,7 @@ func TestV213_ExcludesInvalidStatusesBlankCurrentTurnAndDeletedBots(t *testing.T
 	excl := ConversationMessageExclusion{
 		ExcludeMessageIDs:          []string{mCurrUser.ID},
 		ExcludeParentUserMessageID: mCurrUser.ID,
+		ExcludeRunID:               inflightRunID,
 	}
 
 	hits, err := st.SearchConversationMessages(ctx, ConversationMessageSearchFilter{
@@ -360,13 +373,15 @@ func TestV213_ExcludesInvalidStatusesBlankCurrentTurnAndDeletedBots(t *testing.T
 
 	// GetActiveMessageForConversationSearch must return ErrNotFound for every excluded category.
 	for name, id := range map[string]string{
-		"superseded":   mSuperseded.ID,
-		"failed":       mFailed.ID,
-		"streaming":    mStreaming.ID,
-		"blank":        mBlank.ID,
-		"curr_user":    mCurrUser.ID,
-		"curr_bubble":  mCurrBubble.ID,
-		"deleted_bot":  mDeletedBot.ID,
+		"superseded":         mSuperseded.ID,
+		"failed":             mFailed.ID,
+		"streaming":          mStreaming.ID,
+		"blank":              mBlank.ID,
+		"carrier":            mCarrier.ID,
+		"scheduled_inflight": mScheduledInflight.ID,
+		"curr_user":          mCurrUser.ID,
+		"curr_bubble":        mCurrBubble.ID,
+		"deleted_bot":        mDeletedBot.ID,
 	} {
 		if _, _, gErr := st.GetActiveMessageForConversationSearch(ctx, u1, id, excl); !errors.Is(gErr, ErrNotFound) {
 			t.Fatalf("expected ErrNotFound for %s (%s), got %v", name, id, gErr)

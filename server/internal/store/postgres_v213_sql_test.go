@@ -29,6 +29,7 @@ func TestPostgresV213SQL_UserIDAlwaysFirstPredicate(t *testing.T) {
 	excl := ConversationMessageExclusion{
 		ExcludeMessageIDs:          []string{exclUser},
 		ExcludeParentUserMessageID: exclUser,
+		ExcludeRunID:               uuid.NewString(),
 	}
 
 	queries := map[string]struct {
@@ -179,6 +180,7 @@ func TestPostgresV213SQL_EnforcesTenantDeletedBotAndStatusGuards(t *testing.T) {
 	excl := ConversationMessageExclusion{
 		ExcludeMessageIDs:          []string{exclUser},
 		ExcludeParentUserMessageID: exclUser,
+		ExcludeRunID:               uuid.NewString(),
 	}
 
 	msgQueries := map[string]string{}
@@ -196,8 +198,10 @@ func TestPostgresV213SQL_EnforcesTenantDeletedBotAndStatusGuards(t *testing.T) {
 			"JOIN bots b ON b.id = m.bot_id AND b.user_id = $1::uuid AND b.deleted_at IS NULL",
 			"m.status NOT IN ('superseded', 'failed', 'streaming')",
 			"btrim(m.content) <> ''",
+			"NOT m.is_carrier",
 			"NOT (m.id = ANY(",
 			"m.parent_user_message_id IS NULL OR m.parent_user_message_id <>",
+			"m.run_id IS NULL OR m.run_id <>",
 		} {
 			if !strings.Contains(sqlStr, mustContain) {
 				t.Fatalf("message SQL %q missing required security/validity guard %q\nSQL: %s", name, mustContain, sqlStr)

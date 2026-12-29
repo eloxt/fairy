@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"github.com/eloxt/fairy/server/internal/llm"
@@ -16,7 +17,30 @@ import (
 const (
 	DefaultPrefixDiagCacheCapacity = 2048
 	AgentTokensPerImage            = 1600 // PM-212: fixed 1600 tokens/image
+
+	// V2.11 planned KV cache re-anchor reasons (logged at Info, never anomalous Warn).
+	ReanchorReasonAdminSystemPromptForced = "admin_system_prompt_forced"
+	ReanchorReasonV211InitialPin          = "v211_initial_pin"
 )
+
+// IsPlannedReanchorReason reports whether reason is a recognized planned KV cache re-anchor
+// (such as V2.11 admin_system_prompt_forced or v211_initial_pin) that must log at Info level.
+func IsPlannedReanchorReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case ReanchorReasonAdminSystemPromptForced,
+		ReanchorReasonV211InitialPin,
+		"watermark_fold",
+		"token_limit_recovery",
+		"native_pdf_fallback",
+		"checkpoint_compaction",
+		"idle_topic_switch",
+		"local_midnight_rollover",
+		"procedural_deleted":
+		return true
+	default:
+		return false
+	}
+}
 
 // PrefixFingerprint captures deterministic SHA-256[:16] hashes of the exact LLM wire prefix
 // (tools, system_prefix, and every message in messages[]) without storing any plaintext or secrets.
@@ -260,6 +284,7 @@ func LogStepKVCacheMetrics(
 	if divergedAt == "" {
 		divergedAt = "none"
 	}
+	reanchorReason = strings.TrimSpace(reanchorReason)
 	attrs := []any{
 		"user_id", userID,
 		"bot_id", botID,
@@ -282,7 +307,7 @@ func LogStepKVCacheMetrics(
 		"compaction_state", compactionState,
 		"tool_frozen", toolFrozen,
 	}
-	if divergedAt != "none" && reanchorReason == "" {
+	if divergedAt != "none" && reanchorReason == "" && !IsPlannedReanchorReason(reanchorReason) {
 		slog.Warn("turn_step_kv_cache_metrics", attrs...)
 		return
 	}

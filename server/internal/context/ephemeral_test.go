@@ -285,10 +285,10 @@ func TestRound1Fixes_ServerEphemeralRedactionTagEscapeAndTokenBudget(t *testing.
 			t.Fatalf("CreateMessage %d: %v", i, err)
 		}
 	}
-	// ContextWindow=7000 => EffectiveWindow=5600, Trigger=4480 tokens.
-	// Without EphemeralContext stays below trigger; large EphemeralContext (~2400 tokens)
-	// pushes total above trigger and triggers V2.7 Checkpoint Compaction.
-	smallMod := store.Model{ID: "m-small", ContextWindow: 7000, MaxOutputTokens: 512}
+	// ContextWindow=8400 => EffectiveWindow=6720, Trigger=5376 tokens.
+	// Without EphemeralContext (with V2.11 + V2.13 default SystemPrefix) stays below trigger;
+	// large EphemeralContext (~2400 tokens) pushes total above trigger and triggers V2.7 Checkpoint Compaction.
+	smallMod := store.Model{ID: "m-small", ContextWindow: 8400, MaxOutputTokens: 512, SupportsTools: true}
 	currMsg := store.Message{ID: "u-curr", BotID: bot.ID, UserID: "u-budget", Role: protocol.MessageRoleUser, Content: "请总结"}
 
 	outWithout, err := asm.Assemble(ctx, AssembleInput{

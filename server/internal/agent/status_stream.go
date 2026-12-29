@@ -1,10 +1,7 @@
 package agent
 
 import (
-	"encoding/json"
-	"fmt"
 	"log/slog"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode"
@@ -443,7 +440,8 @@ var (
 	reStatusQueryURL  = regexp.MustCompile(`(?i)[?&][a-z0-9_.-]+=`)
 	reStatusSensitive = regexp.MustCompile(`(?i)(bearer\s+\S+|sk-[a-z0-9_-]{8,}|tvly-[a-z0-9_-]{8,}|ghp_[a-z0-9]{8,}|xox[baprs]-[a-z0-9-]+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)\s*[:=]\s*\S+)`)
 	reStatusLongToken = regexp.MustCompile(`[A-Za-z0-9_/-]{20,}`)
-	reRawEnglishID    = regexp.MustCompile(`^[a-z][a-z0-9_.-]{2,}$`)
+	reRawEnglishID        = regexp.MustCompile(`^[a-z][a-z0-9_.-]{2,}$`)
+	reEmbeddedSnakeToolID = regexp.MustCompile(`\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b`)
 )
 
 func containsSensitiveStatusPattern(s string) bool {
@@ -503,8 +501,12 @@ func SanitizeStatusText(raw string) string {
 	if cleaned == "" || containsSensitiveStatusPattern(cleaned) {
 		return ""
 	}
-	// Never display raw tool IDs (e.g. "web_search", "gmail_list_messages").
+	// Never display raw tool IDs (e.g. "web_search", "gmail_list_messages"),
+	// whether standalone or embedded inside natural-language text (e.g. "正在调用 web_search 查询").
 	if reRawEnglishID.MatchString(cleaned) && strings.Contains(cleaned, "_") {
+		return ""
+	}
+	if reEmbeddedSnakeToolID.MatchString(cleaned) {
 		return ""
 	}
 	return truncateStatusRunes(cleaned, MaxStatusDisplayRunes)
@@ -523,121 +525,12 @@ func SanitizeStatusParam(raw string, maxRunes int) string {
 }
 
 // IsSilentStatusTool returns true for internal/memory tools that must remain 100% silent
-// (PM-1: memory_upsert/memory_forget never emit status or visible hints; approval_decide is internal).
+// (PM-1: memory_upsert/memory_forget never emit status or visible hints; send_message and approval_decide are internal).
 func IsSilentStatusTool(toolID string) bool {
 	switch toolID {
-	case "memory_upsert", "memory_forget", "approval_decide", "todo_write", "ask_user_question", "ui_chart", "ui_widget", ToolNameSearchConversations:
+	case ToolNameSendMessage, "memory_upsert", "memory_forget", "approval_decide", "todo_write", "ask_user_question", "ui_chart", "ui_widget", ToolNameSearchConversations:
 		return true
 	default:
 		return false
 	}
-}
-
-// SynthesizeToolStatus generates a natural, sanitized Chinese fallback status line when the model
-// invokes a tool without first emitting a <fairy_status> tag. Returns "" for silent tools.
-func SynthesizeToolStatus(toolID string, rawArgs json.RawMessage, desc ToolDescriptor, insp ToolCallInspection) string {
-	if IsSilentStatusTool(toolID) {
-		return ""
-	}
-
-	var args map[string]any
-	if len(rawArgs) > 0 {
-		_ = json.Unmarshal(rawArgs, &args)
-	}
-	argString := func(keys ...string) string {
-		for _, k := range keys {
-			if v, ok := args[k]; ok {
-				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-					return strings.TrimSpace(s)
-				}
-			}
-		}
-		return ""
-	}
-
-	switch toolID {
-	case "web_search":
-		if q := SanitizeStatusParam(argString("query", "q"), MaxStatusParamRunes); q != "" {
-			return fmt.Sprintf("正在搜索「%s」", q)
-		}
-		return "正在搜索网页"
-	case "web_fetch":
-		return "正在查阅网页资料"
-	case "memory_search":
-		return "正在回忆相关记录"
-	case "tool_search":
-		return "正在准备所需工具"
-	case "read_tool_overflow":
-		return "正在整理完整资料"
-	case "file_read", "file_glob", "file_grep":
-		rawPath := argString("path", "file_path", "filename")
-		if rawPath != "" {
-			base := filepath.Base(strings.ReplaceAll(rawPath, "\\", "/"))
-			if base != "." && base != "/" && base != "" {
-				if safe := SanitizeStatusParam(base, MaxStatusParamRunes); safe != "" {
-					return fmt.Sprintf("正在查看「%s」", safe)
-				}
-			}
-		}
-		return "正在查看本地文件"
-	case "file_write", "file_edit":
-		rawPath := argString("path", "file_path", "filename")
-		if rawPath != "" {
-			base := filepath.Base(strings.ReplaceAll(rawPath, "\\", "/"))
-			if base != "." && base != "/" && base != "" {
-				if safe := SanitizeStatusParam(base, MaxStatusParamRunes); safe != "" {
-					return fmt.Sprintf("正在整理「%s」", safe)
-				}
-			}
-		}
-		return "正在修改本地文件"
-	case "shell_exec":
-		return "正在执行本机命令"
-	case "shell_output":
-		return "正在查看命令输出"
-	case "shell_kill":
-		return "正在停止本机命令"
-	case "screen_capture":
-		return "正在查看当前屏幕"
-	case "clipboard_read":
-		return "正在读取剪贴板"
-	case "schedule_list":
-		return "正在查看定时提醒"
-	case "schedule_create", "schedule_update", "schedule_delete":
-		return "正在更新定时提醒"
-	}
-
-	// Prefer human-friendly labels from inspector / catalog descriptor; never leak raw English tool_id.
-	candidates := []string{
-		insp.RunningLabel,
-		insp.DisplayStatus,
-		desc.RunningLabel,
-	}
-	for _, cand := range candidates {
-		cleaned := strings.TrimRight(normalizeStatusWhitespace(cand), ".…")
-		if cleaned != "" && !looksLikeRawToolID(cleaned) {
-			if safe := SanitizeStatusText(cleaned); safe != "" {
-				return safe
-			}
-		}
-	}
-
-	if lbl := normalizeStatusWhitespace(insp.ServiceLabel); lbl != "" && !looksLikeRawToolID(lbl) {
-		if safe := SanitizeStatusText("正在查看 " + lbl); safe != "" {
-			return safe
-		}
-	}
-	if dg := normalizeStatusWhitespace(desc.DomainGroup); dg != "" && dg != "扩展工具" && !looksLikeRawToolID(dg) {
-		if safe := SanitizeStatusText("正在查看 " + dg); safe != "" {
-			return safe
-		}
-	}
-	return "正在处理请求"
-}
-
-func looksLikeRawToolID(s string) bool {
-	if s == "" {
-		return true
-	}
-	return reRawEnglishID.MatchString(s) && (strings.Contains(s, "_") || strings.Contains(s, "."))
 }

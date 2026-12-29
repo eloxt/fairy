@@ -1168,6 +1168,7 @@ func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T)
 		t.Fatalf("expected Admin Models tab hydrated with decision/extract/compact model selects, texts=%v", tt.Texts())
 	}
 
+	tt.Resize(1280, 2600)
 	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()
 	if err := tt.Click("保存系统设置"); err != nil {
@@ -1444,6 +1445,7 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 	}
 
 	// Switch to System tab: Invalid hot memory token input shows explicit Chinese error and does NOT send PATCH
+	tt.Resize(1280, 2600)
 	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()
 	var tokBounds ui.Rect

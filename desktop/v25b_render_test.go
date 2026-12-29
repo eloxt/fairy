@@ -499,7 +499,7 @@ func TestHeadlessV25BQuickChatDualThemeRenderAndZeroReactiveDiag(t *testing.T) {
 			mgr.LastAssistantMsgID.Set("a-qc-render")
 			mgr.Expanded.Set(true)
 			tt.Frame()
-			if !tt.HasText("正在思考…") {
+			if !tt.HasText(model.DefaultThinkingStatus) {
 				t.Fatalf("expected Shimmer thinking status before first visible token, texts=%v", tt.Texts())
 			}
 

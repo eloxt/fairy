@@ -137,7 +137,7 @@ func TestSystemPrefix_ByteIdenticalAcrossTurnsSameDay(t *testing.T) {
 	if out1.SystemPrefix != out2.SystemPrefix {
 		t.Fatalf("expected byte-identical SystemPrefix across same-day turns!\n---1---\n%s\n---2---\n%s", out1.SystemPrefix, out2.SystemPrefix)
 	}
-	if !strings.Contains(out1.SystemPrefix, "[实时状态提示协议]") || !strings.Contains(out1.SystemPrefix, "<fairy_status>") {
+	if !strings.Contains(out1.SystemPrefix, "实时状态提示协议") || !strings.Contains(out1.SystemPrefix, "<fairy_status>") {
 		t.Fatalf("expected static <fairy_status> guidance in SystemPrefix")
 	}
 	if !strings.Contains(out1.SystemPrefix, "2026-05-10") {

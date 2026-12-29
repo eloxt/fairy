@@ -152,3 +152,51 @@ func TestStateCache_KVFiniteTTLEnforced(t *testing.T) {
 		t.Fatalf("expected KV entry deleted")
 	}
 }
+
+func TestAdminSystemPromptUpdatedChannel_PubSubAndNilBus(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Single-node nil bus must succeed with zero errors.
+	if err := PublishAdminSystemPromptUpdated(ctx, nil, AdminSystemPromptUpdatedEvent{Version: 1}); err != nil {
+		t.Fatalf("publish nil bus: %v", err)
+	}
+	nilSub, err := SubscribeAdminSystemPromptUpdated(ctx, nil, func(AdminSystemPromptUpdatedEvent) {})
+	if err != nil || nilSub != nil {
+		t.Fatalf("subscribe nil bus = (%v, %v), want (nil, nil)", nilSub, err)
+	}
+
+	bus := NewMemoryBus()
+	defer bus.Close()
+
+	received := make(chan AdminSystemPromptUpdatedEvent, 2)
+	sub, err := SubscribeAdminSystemPromptUpdated(ctx, bus, func(evt AdminSystemPromptUpdatedEvent) {
+		received <- evt
+	})
+	if err != nil || sub == nil {
+		t.Fatalf("subscribe: sub=%v err=%v", sub, err)
+	}
+	defer sub.Close()
+
+	want := AdminSystemPromptUpdatedEvent{
+		Version:               5,
+		ForceEffectiveVersion: 5,
+		IsDefault:             false,
+		SHA256Prefix:          "0123456789abcdef",
+	}
+	if err := PublishAdminSystemPromptUpdated(ctx, bus, want); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	select {
+	case got := <-received:
+		if got.Version != want.Version || got.ForceEffectiveVersion != want.ForceEffectiveVersion || got.SHA256Prefix != want.SHA256Prefix {
+			t.Fatalf("unexpected event: got %+v want %+v", got, want)
+		}
+		if got.UpdatedAt.IsZero() {
+			t.Fatalf("expected UpdatedAt to be populated")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for admin system prompt invalidation event")
+	}
+}

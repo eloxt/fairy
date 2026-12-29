@@ -56,6 +56,8 @@ type Service struct {
 	attachmentStorageS3Opts    attachment.S3StorageOptions
 	onAttachmentStorageUpdated func(context.Context, config.EffectiveAttachmentStorageConfig)
 	attachmentStorageMu        sync.Mutex
+	systemPromptInvalidator    SystemPromptCacheInvalidator
+	systemPromptMu             sync.Mutex
 	onUserDisabled             func(context.Context, string)
 	onModelUpdated        func(context.Context, store.Model)
 	overflowStatsFn       func(context.Context) (*protocol.ToolOverflowStatsDTO, error)

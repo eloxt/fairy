@@ -335,9 +335,8 @@ func TestV24C_E2E_FileTools_DryRunDiffPrecheck_AndPM6SameToolRememberForTurn(t *
 	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, msgRaw).Data.Messages
 	var assistantMsg *protocol.MessageDTO
 	for i := range msgs {
-		if msgs[i].ID == send1.AssistantMessage.ID {
+		if msgs[i].Role == protocol.MessageRoleAssistant && msgs[i].ParentUserMessageID != nil && *msgs[i].ParentUserMessageID == send1.UserMessage.ID {
 			assistantMsg = &msgs[i]
-			break
 		}
 	}
 	if assistantMsg == nil {

@@ -259,6 +259,8 @@ func (s *LocalStore) migrate() error {
 			message_id TEXT NOT NULL,
 			seq INTEGER NOT NULL,
 			status TEXT NOT NULL,
+			parent_user_message_id TEXT NOT NULL DEFAULT '',
+			run_id TEXT NOT NULL DEFAULT '',
 			payload TEXT NOT NULL,
 			PRIMARY KEY (user_id, message_id)
 		);`,
@@ -358,6 +360,51 @@ func (s *LocalStore) migrate() error {
 	}
 	if err := s.ensureCachedMemoriesV25Columns(); err != nil {
 		return err
+	}
+	if err := s.ensureCachedMessagesV211Columns(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureCachedMessagesV211Columns idempotently migrates pre-V2.11 local SQLite databases
+// by adding parent_user_message_id and run_id columns plus a composite turn-lookup index.
+func (s *LocalStore) ensureCachedMessagesV211Columns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(cached_messages)`)
+	if err != nil {
+		return fmt.Errorf("sqlite pragma table_info(cached_messages): %w", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("sqlite scan table_info(cached_messages): %w", scanErr)
+		}
+		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("sqlite table_info(cached_messages) rows: %w", err)
+	}
+	_ = rows.Close()
+
+	if !cols["parent_user_message_id"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_messages ADD COLUMN parent_user_message_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("sqlite add cached_messages.parent_user_message_id: %w", err)
+		}
+	}
+	if !cols["run_id"] {
+		if _, err := s.db.Exec(`ALTER TABLE cached_messages ADD COLUMN run_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("sqlite add cached_messages.run_id: %w", err)
+		}
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_cached_messages_parent ON cached_messages (user_id, bot_id, parent_user_message_id, seq)`); err != nil {
+		return fmt.Errorf("sqlite create idx_cached_messages_parent: %w", err)
 	}
 	return nil
 }
@@ -1246,10 +1293,18 @@ func (s *LocalStore) UpsertMessages(userID string, msgs []protocol.MessageDTO) e
 		if err != nil {
 			return err
 		}
+		parentID := ""
+		if m.ParentUserMessageID != nil {
+			parentID = strings.TrimSpace(*m.ParentUserMessageID)
+		}
+		runID := ""
+		if m.RunID != nil {
+			runID = strings.TrimSpace(*m.RunID)
+		}
 		if _, err := tx.Exec(
-			`INSERT INTO cached_messages(user_id, bot_id, message_id, seq, status, payload) VALUES(?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(user_id, message_id) DO UPDATE SET seq=excluded.seq, status=excluded.status, payload=excluded.payload`,
-			userID, m.BotID, m.ID, m.Seq, string(m.Status), string(raw),
+			`INSERT INTO cached_messages(user_id, bot_id, message_id, seq, status, parent_user_message_id, run_id, payload) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(user_id, message_id) DO UPDATE SET seq=excluded.seq, status=excluded.status, parent_user_message_id=excluded.parent_user_message_id, run_id=excluded.run_id, payload=excluded.payload`,
+			userID, m.BotID, m.ID, m.Seq, string(m.Status), parentID, runID, string(raw),
 		); err != nil {
 			return err
 		}
@@ -1260,6 +1315,27 @@ func (s *LocalStore) UpsertMessages(userID string, msgs []protocol.MessageDTO) e
 func (s *LocalStore) DeleteMessage(userID, msgID string) error {
 	_, err := s.db.Exec(`DELETE FROM cached_messages WHERE user_id = ? AND message_id = ?`, userID, msgID)
 	return err
+}
+
+// DeleteMessages deletes multiple cached messages atomically (used for V2.11 multi-bubble retry supersede).
+func (s *LocalStore) DeleteMessages(userID string, msgIDs []string) error {
+	if len(msgIDs) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range msgIDs {
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		if _, err := tx.Exec(`DELETE FROM cached_messages WHERE user_id = ? AND message_id = ?`, userID, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *LocalStore) ListMessages(userID, botID string, limit int) ([]protocol.MessageDTO, error) {

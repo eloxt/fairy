@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,9 +55,10 @@ func newPhase2TestEnv(t *testing.T, fp *llm.FakeProvider, fe *llm.FakeEmbedder) 
 	if fe == nil {
 		fe = llm.NewFakeEmbedder(16)
 	}
-	router.RegisterProvider(protocol.ProviderAnthropic, fp)
-	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
-	router.RegisterProvider(protocol.ProviderGemini, fp)
+	wrappedFP := wrapLegacySendMessageProvider(fp)
+	router.RegisterProvider(protocol.ProviderAnthropic, wrappedFP)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, wrappedFP)
+	router.RegisterProvider(protocol.ProviderGemini, wrappedFP)
 	router.SetEmbedder(fe)
 
 	application, err := app.NewWithOptions(cfg, memStore, memBus, memCache, app.Options{
@@ -211,19 +213,28 @@ func TestPhase2_ChatSSE_PromptCache_QuoteReply_Pagination_AndSearch(t *testing.T
 
 	// Consume full SSE stream for Turn 1
 	frames1 := readAllSSE(t, env.server.URL+"/v1/runs/"+send1.RunID+"/stream", token, "")
-	var hasDelta, hasUsage, hasDone bool
+	var hasBubbleOrDelta, hasUsage, hasDone bool
+	var turn1AsstID string
 	for _, f := range frames1 {
 		switch protocol.SSEEventType(f.Event) {
-		case protocol.SSEEventDelta:
-			hasDelta = true
+		case protocol.SSEEventDelta, protocol.SSEEventMessageBubble:
+			hasBubbleOrDelta = true
 		case protocol.SSEEventUsage:
 			hasUsage = true
 		case protocol.SSEEventDone:
 			hasDone = true
+			var envFrame protocol.SSEEnvelope
+			if json.Unmarshal([]byte(f.Data), &envFrame) == nil {
+				rawData, _ := json.Marshal(envFrame.Data)
+				var dp protocol.SSEDonePayload
+				if json.Unmarshal(rawData, &dp) == nil {
+					turn1AsstID = dp.Message.ID
+				}
+			}
 		}
 	}
-	if !hasDelta || !hasUsage || !hasDone {
-		t.Fatalf("expected delta+usage+done SSE events, got %+v", frames1)
+	if !hasBubbleOrDelta || !hasUsage || !hasDone {
+		t.Fatalf("expected message_bubble/delta+usage+done SSE events, got %+v", frames1)
 	}
 
 	// Verify Last-Event-ID reconnect replays ONLY events after ID 1!
@@ -237,7 +248,7 @@ func TestPhase2_ChatSSE_PromptCache_QuoteReply_Pagination_AndSearch(t *testing.T
 
 	// Turn 2 later the same day quoting Turn 1's assistant reply
 	env.app.ChatSvc.SetNowFunc(func() time.Time { return dayEvening })
-	quoteID := send1.AssistantMessage.ID
+	quoteID := turn1AsstID
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		ClientMsgID:      uuid.NewString(),
 		Content:          "Can you elaborate on that?",
@@ -646,16 +657,30 @@ doneWaitSSE:
 }
 
 func TestPhase2_HTTP_SingleFlight_Stop_AndRetry(t *testing.T) {
+	var partialAttempts atomic.Int32
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, callIdx int) llm.FakeStreamStep {
-		last := req.Messages[len(req.Messages)-1].Content
-		if strings.Contains(last, "BLOCK_ZERO") {
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == llm.RoleTool && last.ToolResult != nil && last.ToolResult.Name == "send_message" {
+			if partialAttempts.Load() == 1 {
+				return llm.FakeStreamStep{WaitOnCancel: true}
+			}
+			return llm.FakeStreamStep{}
+		}
+		if strings.Contains(last.Content, "BLOCK_ZERO") {
 			return llm.FakeStreamStep{WaitOnCancel: true}
 		}
-		if strings.Contains(last, "SLOW_PARTIAL") {
+		if strings.Contains(last.Content, "SLOW_PARTIAL") {
+			if partialAttempts.Add(1) == 1 {
+				args, _ := json.Marshal(map[string]any{"content": "ChunkA "})
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{ID: "tc-partial-b1", Name: "send_message", Arguments: args}},
+					Usage:     llm.TokenUsage{InputTokens: 60, OutputTokens: 12},
+				}
+			}
 			return llm.FakeStreamStep{
-				Chunks:     []string{"ChunkA ", "ChunkB ", "ChunkC"},
-				ChunkDelay: 45 * time.Millisecond,
+				Chunks: []string{"Recovered after partial stop"},
+				Usage:  llm.TokenUsage{InputTokens: 60, OutputTokens: 12},
 			}
 		}
 		return llm.FakeStreamStep{

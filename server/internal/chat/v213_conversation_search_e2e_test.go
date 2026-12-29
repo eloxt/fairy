@@ -39,9 +39,16 @@ func TestV213_E2E_CrossBotRecallAndNaturalAttribution(t *testing.T) {
 				capturedToolOutput = m.ToolResult.Content
 			}
 		}
-		return llm.FakeStreamStep{
-			Chunks: []string{"你之前在「Coder」里提到过，把 IdleConnTimeout 调到 60s 后 ERR_CONN_RESET 就恢复了。"},
+		if callNum == 1 {
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{{
+					ID:        "tc-send-cross-1",
+					Name:      agent.ToolNameSendMessage,
+					Arguments: json.RawMessage(`{"text":"你之前在「Coder」里提到过，把 IdleConnTimeout 调到 60s 后 ERR_CONN_RESET 就恢复了。"}`),
+				}},
+			}
 		}
+		return llm.FakeStreamStep{}
 	}
 
 	svc, st, _, _, botFairy, botCoder, _ := setupChatTest(t, fp)
@@ -63,11 +70,12 @@ func TestV213_E2E_CrossBotRecallAndNaturalAttribution(t *testing.T) {
 		t.Fatalf("expected search_conversations tool result from Coder, got %q", capturedToolOutput)
 	}
 
-	// Verify persisted assistant message has natural attribution and ZERO tool_traces.
-	msg, err := st.GetMessageByID(ctx, "user-1", botFairy.ID, res.AssistantMessage.ID)
-	if err != nil {
-		t.Fatalf("GetMessageByID: %v", err)
+	// Verify persisted assistant bubble has natural attribution and ZERO tool_traces.
+	asstMsgs, err := st.ListTurnAssistantMessages(ctx, "user-1", botFairy.ID, res.UserMessage.ID)
+	if err != nil || len(asstMsgs) == 0 {
+		t.Fatalf("ListTurnAssistantMessages: len=%d err=%v", len(asstMsgs), err)
 	}
+	msg := asstMsgs[len(asstMsgs)-1]
 	if !strings.Contains(msg.Content, "Coder") || strings.Contains(msg.Content, "search_conversations") {
 		t.Fatalf("expected natural attribution without leaking tool name, got %q", msg.Content)
 	}
@@ -124,7 +132,16 @@ func TestV213_TimezonePropagatedAcrossTurnAndApprovalResume(t *testing.T) {
 					mu.Unlock()
 				}
 			}
-			return llm.FakeStreamStep{Chunks: []string{"resumed-tz-ok"}}
+			if callNum == 2 {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "tc-send-tz-ok",
+						Name:      agent.ToolNameSendMessage,
+						Arguments: json.RawMessage(`{"text":"resumed-tz-ok"}`),
+					}},
+				}
+			}
+			return llm.FakeStreamStep{}
 		}
 	}
 
@@ -169,9 +186,18 @@ func TestV213_TimezonePropagatedAcrossTurnAndApprovalResume(t *testing.T) {
 
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		msg, mErr := st.GetMessageByID(ctx, "user-1", bot1.ID, res.AssistantMessage.ID)
-		if mErr == nil && msg.Status == protocol.MessageStatusCompleted && msg.Content == "resumed-tz-ok" {
-			break
+		msgs, mErr := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, res.UserMessage.ID)
+		if mErr == nil {
+			found := false
+			for _, msg := range msgs {
+				if msg.Status == protocol.MessageStatusCompleted && msg.Content == "resumed-tz-ok" {
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -469,8 +495,8 @@ func TestV213_NonFCModelGracefulFallback(t *testing.T) {
 	if len(capturedReq.Tools) != 0 {
 		t.Fatalf("expected 0 tools exposed when SupportsTools=false, got %d", len(capturedReq.Tools))
 	}
-	msg, err := st.GetMessageByID(ctx, "user-1", bot1.ID, res.AssistantMessage.ID)
-	if err != nil || msg.Status != protocol.MessageStatusCompleted {
-		t.Fatalf("expected clean completion for non-FC model, got msg=%+v err=%v", msg, err)
+	asstMsgs, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, res.UserMessage.ID)
+	if err != nil || len(asstMsgs) == 0 || asstMsgs[len(asstMsgs)-1].Status != protocol.MessageStatusCompleted {
+		t.Fatalf("expected clean completion for non-FC model, got msgs=%+v err=%v", asstMsgs, err)
 	}
 }

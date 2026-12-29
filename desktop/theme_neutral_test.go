@@ -218,10 +218,25 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 		"md.TableBorder":            assistantMarkdownTheme.TableBorder,
 		"md.TableHeader":            assistantMarkdownTheme.TableHeader,
 		"md.Rule":                   assistantMarkdownTheme.Rule,
+		"promptEditorBg":            promptEditorBgColor(),
+		"promptEditorBorder":        promptEditorBorderColor(),
+		"promptEditorFocusBorder":   promptEditorFocusBorderColor(),
+		"promptChipBg":              promptChipBgColor(),
+		"promptChipBorder":          promptChipBorderColor(),
+		"promptChipHoverBg":         promptChipHoverBgColor(),
+		"promptRangeValidBg":        promptRangeValidBgColor(),
+		"promptRangeValidText":      promptRangeValidTextColor(),
 	}
 	for name, col := range allNeutralPairs {
 		assertZeroChromaColor(t, name, col)
 	}
+	assertLightDarkHex(t, "promptEditorBg", promptEditorBgColor(), "#FFFFFF", "#1B1B1B")
+	assertLightDarkHex(t, "promptEditorBorder", promptEditorBorderColor(), "#E5E5E5", "#2E2E2E")
+	assertLightDarkHex(t, "promptEditorFocusBorder", promptEditorFocusBorderColor(), "#171717", "#F2F2F2")
+	assertLightDarkHex(t, "promptChipBg", promptChipBgColor(), "#FFFFFF", "#2C2C2C")
+	assertLightDarkHex(t, "promptChipHoverBg", promptChipHoverBgColor(), "#EBEBEB", "#363636")
+	assertLightDarkHex(t, "promptRangeValidText", promptRangeValidTextColor(), "#171717", "#F2F2F2")
+	assertLightDarkHex(t, "promptRangeErrorText", promptRangeErrorTextColor(), "#DC2626", "#FF6961")
 
 	// Shimmer palette
 	lBase, lShine := shimmerPaletteColors(false)
