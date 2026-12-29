@@ -356,11 +356,15 @@ func TestV211UpdateTopicSegmentSystemPromptAndPreservation(t *testing.T) {
 		t.Fatalf("CreateTopicSegment: %v", err)
 	}
 
-	if err := st.UpdateTopicSegmentSystemPrompt(ctx, "missing-seg", 1, "snap", "hash"); !errors.Is(err, ErrNotFound) {
+	if err := st.UpdateTopicSegmentSystemPrompt(ctx, userID, "missing-seg", 1, "snap", "hash"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing segment, got %v", err)
 	}
+	otherUserID := uuid.NewString()
+	if err := st.UpdateTopicSegmentSystemPrompt(ctx, otherUserID, seg.ID, 9, "hijacked", "deadbeef"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-user segment update, got %v", err)
+	}
 
-	if err := st.UpdateTopicSegmentSystemPrompt(ctx, seg.ID, 4, "pinned template v4", "abcdef0123456789"); err != nil {
+	if err := st.UpdateTopicSegmentSystemPrompt(ctx, userID, seg.ID, 4, "pinned template v4", "abcdef0123456789"); err != nil {
 		t.Fatalf("UpdateTopicSegmentSystemPrompt: %v", err)
 	}
 

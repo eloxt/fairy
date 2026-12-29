@@ -440,7 +440,8 @@ var (
 	reStatusQueryURL  = regexp.MustCompile(`(?i)[?&][a-z0-9_.-]+=`)
 	reStatusSensitive = regexp.MustCompile(`(?i)(bearer\s+\S+|sk-[a-z0-9_-]{8,}|tvly-[a-z0-9_-]{8,}|ghp_[a-z0-9]{8,}|xox[baprs]-[a-z0-9-]+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)\s*[:=]\s*\S+)`)
 	reStatusLongToken = regexp.MustCompile(`[A-Za-z0-9_/-]{20,}`)
-	reRawEnglishID    = regexp.MustCompile(`^[a-z][a-z0-9_.-]{2,}$`)
+	reRawEnglishID        = regexp.MustCompile(`^[a-z][a-z0-9_.-]{2,}$`)
+	reEmbeddedSnakeToolID = regexp.MustCompile(`\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b`)
 )
 
 func containsSensitiveStatusPattern(s string) bool {
@@ -500,8 +501,12 @@ func SanitizeStatusText(raw string) string {
 	if cleaned == "" || containsSensitiveStatusPattern(cleaned) {
 		return ""
 	}
-	// Never display raw tool IDs (e.g. "web_search", "gmail_list_messages").
+	// Never display raw tool IDs (e.g. "web_search", "gmail_list_messages"),
+	// whether standalone or embedded inside natural-language text (e.g. "正在调用 web_search 查询").
 	if reRawEnglishID.MatchString(cleaned) && strings.Contains(cleaned, "_") {
+		return ""
+	}
+	if reEmbeddedSnakeToolID.MatchString(cleaned) {
 		return ""
 	}
 	return truncateStatusRunes(cleaned, MaxStatusDisplayRunes)

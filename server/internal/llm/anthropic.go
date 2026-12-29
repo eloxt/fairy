@@ -346,6 +346,9 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 			}
 		case RoleAssistant:
 			if len(m.ToolCalls) == 0 && len(m.Parts) == 0 {
+				if strings.TrimSpace(m.Content) == "" {
+					continue
+				}
 				out = append(out, map[string]any{
 					"role":    "assistant",
 					"content": m.Content,
@@ -355,11 +358,11 @@ func buildAnthropicMessages(msgs []ChatMessage) []map[string]any {
 			blocks := make([]map[string]any, 0, len(m.Parts)+len(m.ToolCalls)+1)
 			if len(m.Parts) > 0 {
 				for _, part := range m.Parts {
-					if part.Type == ContentPartText && part.Text != "" {
+					if part.Type == ContentPartText && strings.TrimSpace(part.Text) != "" {
 						blocks = append(blocks, map[string]any{"type": "text", "text": part.Text})
 					}
 				}
-			} else if m.Content != "" {
+			} else if strings.TrimSpace(m.Content) != "" {
 				blocks = append(blocks, map[string]any{"type": "text", "text": m.Content})
 			}
 			for _, tc := range m.ToolCalls {

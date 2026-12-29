@@ -93,9 +93,40 @@ func SanitizeChatMessages(msgs []ChatMessage, profile SanitizeProfile) []ChatMes
 		return nil
 	}
 
-	// Pass 1: Remove hollow assistant messages and orphan RoleTool messages.
+	// Pass 1: Remove hollow assistant messages, orphan RoleTool messages, and back-prune
+	// dangling assistant tool_calls that have no matching RoleTool result in the immediate tool block.
 	cleaned := make([]ChatMessage, 0, len(msgs))
 	var openToolCallIDs map[string]bool
+	var matchedToolCallIDs map[string]bool
+	openAssistantIdx := -1
+
+	finalizeOpenAssistant := func() {
+		if openAssistantIdx < 0 || openAssistantIdx >= len(cleaned) {
+			openAssistantIdx = -1
+			openToolCallIDs = nil
+			matchedToolCallIDs = nil
+			return
+		}
+		asst := &cleaned[openAssistantIdx]
+		if len(asst.ToolCalls) > 0 && (len(openToolCallIDs) > 0 || len(matchedToolCallIDs) != len(asst.ToolCalls)) {
+			kept := make([]ToolCall, 0, len(asst.ToolCalls))
+			seenKept := make(map[string]bool, len(matchedToolCallIDs))
+			for _, tc := range asst.ToolCalls {
+				id := strings.TrimSpace(tc.ID)
+				if id != "" && matchedToolCallIDs[id] && !seenKept[id] {
+					seenKept[id] = true
+					kept = append(kept, tc)
+				}
+			}
+			asst.ToolCalls = kept
+			if isHollowAssistantMessage(*asst, profile) {
+				cleaned = append(cleaned[:openAssistantIdx], cleaned[openAssistantIdx+1:]...)
+			}
+		}
+		openAssistantIdx = -1
+		openToolCallIDs = nil
+		matchedToolCallIDs = nil
+	}
 
 	for _, raw := range msgs {
 		switch raw.Role {
@@ -103,16 +134,17 @@ func SanitizeChatMessages(msgs []ChatMessage, profile SanitizeProfile) []ChatMes
 			if isHollowAssistantMessage(raw, profile) {
 				continue
 			}
+			finalizeOpenAssistant()
 			m := cloneChatMessage(raw)
 			if len(m.ToolCalls) > 0 {
 				openToolCallIDs = make(map[string]bool, len(m.ToolCalls))
+				matchedToolCallIDs = make(map[string]bool, len(m.ToolCalls))
 				for _, tc := range m.ToolCalls {
 					if id := strings.TrimSpace(tc.ID); id != "" {
 						openToolCallIDs[id] = true
 					}
 				}
-			} else {
-				openToolCallIDs = nil
+				openAssistantIdx = len(cleaned)
 			}
 			cleaned = append(cleaned, m)
 
@@ -125,13 +157,18 @@ func SanitizeChatMessages(msgs []ChatMessage, profile SanitizeProfile) []ChatMes
 				continue
 			}
 			delete(openToolCallIDs, callID)
+			if matchedToolCallIDs == nil {
+				matchedToolCallIDs = make(map[string]bool)
+			}
+			matchedToolCallIDs[callID] = true
 			cleaned = append(cleaned, cloneChatMessage(raw))
 
 		default:
-			openToolCallIDs = nil
+			finalizeOpenAssistant()
 			cleaned = append(cleaned, cloneChatMessage(raw))
 		}
 	}
+	finalizeOpenAssistant()
 
 	if profile == SanitizeProfileOpenAIResponses || len(cleaned) <= 1 {
 		return cleaned

@@ -71,7 +71,7 @@ func (s *PostgresStore) UpdateBotExtractCursor(ctx context.Context, userID, botI
 	return nil
 }
 
-const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, run_id::text, bubble_index, is_carrier, recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count, created_at, updated_at`
+const messageSelectCols = `id::text, bot_id::text, user_id::text, seq, client_msg_id::text, role, content, status, reply_to_message_id::text, parent_user_message_id::text, topic_segment_id::text, run_id::text, bubble_index, is_carrier, turn_outcome, recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count, created_at, updated_at`
 
 func scanMessage(row pgx.Row) (Message, error) {
 	var msg Message
@@ -81,7 +81,7 @@ func scanMessage(row pgx.Row) (Message, error) {
 		&msg.ID, &msg.BotID, &msg.UserID, &msg.Seq, &msg.ClientMsgID,
 		&role, &msg.Content, &status,
 		&msg.ReplyToMessageID, &msg.ParentUserMessageID, &msg.TopicSegmentID,
-		&msg.RunID, &msg.BubbleIndex, &msg.IsCarrier,
+		&msg.RunID, &msg.BubbleIndex, &msg.IsCarrier, &msg.TurnOutcome,
 		&recallRaw, &memEventsRaw, &toolTracesRaw, &citationsRaw, &uiBlocksRaw, &todoItemsRaw, &msg.SentTimezone, &timeCluesRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -205,15 +205,15 @@ func (s *PostgresStore) CreateMessage(ctx context.Context, msg Message) (Message
 		INSERT INTO messages (
 			id, bot_id, user_id, seq, client_msg_id, role, content, status,
 			reply_to_message_id, parent_user_message_id, topic_segment_id,
-			run_id, bubble_index, is_carrier,
+			run_id, bubble_index, is_carrier, turn_outcome,
 			recall_meta, memory_events, tool_traces, citations, ui_blocks, todo_items, sent_timezone, time_clues, token_count, search_tsv
 		)
-		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::uuid, $13, $14, $15::jsonb, $16::jsonb, $17::jsonb, $18::jsonb, $19::jsonb, $20::jsonb, $21, $22::jsonb, $23, to_tsvector('simple', $24::text))
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5::uuid, $6, $7, $8, $9::uuid, $10::uuid, $11::uuid, $12::uuid, $13, $14, $15, $16::jsonb, $17::jsonb, $18::jsonb, $19::jsonb, $20::jsonb, $21::jsonb, $22, $23::jsonb, $24, to_tsvector('simple', $25::text))
 		RETURNING `+messageSelectCols,
 		msg.ID, msg.BotID, msg.UserID, msg.Seq, msg.ClientMsgID,
 		string(msg.Role), msg.Content, string(msg.Status),
 		msg.ReplyToMessageID, msg.ParentUserMessageID, msg.TopicSegmentID,
-		msg.RunID, msg.BubbleIndex, msg.IsCarrier,
+		msg.RunID, msg.BubbleIndex, msg.IsCarrier, msg.TurnOutcome,
 		recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.SentTimezone, timeCluesJSON, msg.TokenCount, searchTokens,
 	)
 	created, err := scanMessage(row)
@@ -292,11 +292,12 @@ func (s *PostgresStore) UpdateMessage(ctx context.Context, msg Message) (Message
 		    todo_items = $12::jsonb,
 		    token_count = $13,
 		    search_tsv = to_tsvector('simple', $14::text),
+		    turn_outcome = $15,
 		    updated_at = now()
 		WHERE id = $1::uuid AND user_id = $2::uuid AND bot_id = $3::uuid
 		RETURNING `+messageSelectCols,
 		msg.ID, msg.UserID, msg.BotID, msg.Content, string(msg.Status),
-		msg.TopicSegmentID, recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.TokenCount, searchTokens,
+		msg.TopicSegmentID, recallJSON, memEventsJSON, toolTracesJSON, citationsJSON, uiBlocksJSON, todoItemsJSON, msg.TokenCount, searchTokens, msg.TurnOutcome,
 	))
 }
 
@@ -585,7 +586,7 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 	sqlStr := `
 		SELECT m.id::text, m.bot_id::text, m.user_id::text, m.seq, m.client_msg_id::text,
 		       m.role, m.content, m.status, m.reply_to_message_id::text, m.parent_user_message_id::text,
-		       m.topic_segment_id::text, m.run_id::text, m.bubble_index, m.is_carrier,
+		       m.topic_segment_id::text, m.run_id::text, m.bubble_index, m.is_carrier, m.turn_outcome,
 		       m.recall_meta, m.memory_events, m.tool_traces, m.citations, m.token_count,
 		       m.created_at, m.updated_at, b.name,
 		       CASE
@@ -629,7 +630,7 @@ func (s *PostgresStore) SearchMessages(ctx context.Context, userID string, botID
 			&msg.ID, &msg.BotID, &msg.UserID, &msg.Seq, &msg.ClientMsgID,
 			&role, &msg.Content, &status,
 			&msg.ReplyToMessageID, &msg.ParentUserMessageID, &msg.TopicSegmentID,
-			&msg.RunID, &msg.BubbleIndex, &msg.IsCarrier,
+			&msg.RunID, &msg.BubbleIndex, &msg.IsCarrier, &msg.TurnOutcome,
 			&recallRaw, &memEventsRaw, &toolTracesRaw, &citationsRaw, &msg.TokenCount, &msg.CreatedAt, &msg.UpdatedAt,
 			&botName, &score,
 		); err != nil {

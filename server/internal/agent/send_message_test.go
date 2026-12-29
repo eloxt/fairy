@@ -658,3 +658,451 @@ func TestCacheDiag_V211PlannedReanchorReasonsLogInfoNotWarn(t *testing.T) {
 		t.Fatalf("expected unplanned divergence logged at Warn, got %v", handler.records[2].Level)
 	}
 }
+
+type mockApprovalInspectProvider struct {
+	name      string
+	toolName  string
+	execCount int
+}
+
+func (m *mockApprovalInspectProvider) Name() string { return m.name }
+func (m *mockApprovalInspectProvider) Definitions(_ context.Context, _ ExecutionContext) []llm.ToolDefinition {
+	return []llm.ToolDefinition{{
+		Name:        m.toolName,
+		Description: "mock write tool requiring approval",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}}
+}
+func (m *mockApprovalInspectProvider) InspectTool(_ context.Context, _ ExecutionContext, call llm.ToolCall) ToolCallInspection {
+	if call.Name != m.toolName {
+		return ToolCallInspection{}
+	}
+	return ToolCallInspection{
+		Found:            true,
+		RequiresApproval: true,
+		SourceKey:        "mock_write",
+		ServiceLabel:     "MockWrite",
+		HumanTitle:       "执行写入操作",
+		RiskLevel:        protocol.ToolApprovalRiskWrite,
+	}
+}
+func (m *mockApprovalInspectProvider) Execute(_ context.Context, _ ExecutionContext, _ llm.ToolCall) (ToolExecutionResult, error) {
+	m.execCount++
+	return ToolExecutionResult{Content: `{"ok":true}`}, nil
+}
+
+type mockQuestionToolProvider struct{}
+
+func (m *mockQuestionToolProvider) Name() string { return "mock_question" }
+func (m *mockQuestionToolProvider) Definitions(_ context.Context, _ ExecutionContext) []llm.ToolDefinition {
+	return []llm.ToolDefinition{{
+		Name:        "ask_user_question",
+		Description: "mock ask_user_question",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}}
+}
+func (m *mockQuestionToolProvider) Execute(_ context.Context, _ ExecutionContext, _ llm.ToolCall) (ToolExecutionResult, error) {
+	return ToolExecutionResult{
+		Content: "waiting for user answer",
+		PendingQuestions: []protocol.ToolQuestionItemDTO{{
+			ID:     "q1",
+			Prompt: "确认继续吗？",
+			Options: []protocol.ToolQuestionOptionDTO{
+				{ID: "yes", Label: "是"},
+				{ID: "no", Label: "否"},
+			},
+		}},
+	}, nil
+}
+
+func TestSendMessageMode_ParallelApprovalAndSendMessageOrderingAndNoDoubleSend(t *testing.T) {
+	approvalProv := &mockApprovalInspectProvider{name: "write_prov", toolName: "calendar_create"}
+	var delivered []string
+	var resumedReqMessages []llm.ChatMessage
+
+	provider := newStepLLM(
+		// Step 1: parallel [approval_tool(idx=0), send_message(idx=1)]
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			return []llm.StreamChunk{
+				{ToolCall: &llm.ToolCall{ID: "tc_0_app", Name: "calendar_create", Arguments: json.RawMessage(`{"title":"sync"}`)}},
+				{ToolCall: &llm.ToolCall{ID: "tc_1_sm", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"请确认创建日程"}`)}},
+				{Done: true},
+			}
+		},
+		// Step 2 (after resume): inspect exact message sequence and send wrap-up bubble
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			resumedReqMessages = append([]llm.ChatMessage(nil), req.Messages...)
+			return []llm.StreamChunk{
+				{ToolCall: &llm.ToolCall{ID: "tc_2_sm", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"日程已创建完毕"}`)}},
+				{Done: true},
+			}
+		},
+	)
+
+	exec := NewTurnExecutor(provider, NewToolRegistry(NewSendMessageProvider(), approvalProv), nil)
+	onSend := func(_ context.Context, in SendMessageBubbleInput) (SendMessageBubbleOutput, error) {
+		delivered = append(delivered, in.Content)
+		return SendMessageBubbleOutput{MessageID: fmt.Sprintf("msg_%d", len(delivered)), BubbleIndex: in.BubbleIndex}, nil
+	}
+
+	pauseRes, err := exec.Execute(context.Background(), TurnRequest{
+		ExecCtx:         ExecutionContext{UserID: "u1", BotID: "b1", Model: store.Model{SupportsTools: true}},
+		SendMessageMode: true,
+		MaxSteps:        6,
+		Messages:        []llm.ChatMessage{{Role: llm.RoleUser, Content: "帮我建个日程"}},
+		OnSendMessage:   onSend,
+	})
+	if err != nil {
+		t.Fatalf("Execute pause: %v", err)
+	}
+	if pauseRes.Status != protocol.MessageStatusAwaitingApproval || pauseRes.PendingApproval == nil {
+		t.Fatalf("expected awaiting_approval, got status=%s pending=%v", pauseRes.Status, pauseRes.PendingApproval)
+	}
+	// Pause snapshot must NOT contain out-of-order RoleTool(tc_1_sm) before tc_0_app!
+	for _, m := range pauseRes.PendingApproval.Messages {
+		if m.Role == llm.RoleTool && m.ToolResult != nil && m.ToolResult.CallID == "tc_1_sm" {
+			t.Fatalf("P1-1 regression: pause snapshot leaked out-of-order RoleTool(tc_1_sm): %#v", pauseRes.PendingApproval.Messages)
+		}
+	}
+	if len(pauseRes.PendingApproval.RemainingToolCalls) != 1 || pauseRes.PendingApproval.RemainingToolCalls[0].ID != "tc_1_sm" {
+		t.Fatalf("expected RemainingToolCalls=[tc_1_sm], got %#v", pauseRes.PendingApproval.RemainingToolCalls)
+	}
+	if _, ok := pauseRes.PendingApproval.PreExecutedResults["tc_1_sm"]; !ok {
+		t.Fatalf("expected PreExecutedResults to capture tc_1_sm, got %#v", pauseRes.PendingApproval.PreExecutedResults)
+	}
+	if len(delivered) != 1 || delivered[0] != "请确认创建日程" {
+		t.Fatalf("expected send_message delivered once before pause, got %v", delivered)
+	}
+
+	// Resume with approved tc_0_app result + PendingToolCalls + PreExecutedResults.
+	resumedMsgs := append([]llm.ChatMessage(nil), pauseRes.PendingApproval.Messages...)
+	resumedMsgs = append(resumedMsgs, llm.ChatMessage{
+		Role:       llm.RoleTool,
+		ToolResult: &llm.ToolResult{CallID: "tc_0_app", Name: "calendar_create", Content: `{"event_id":"ev1"}`},
+	})
+	resumeRes, err := exec.Execute(context.Background(), TurnRequest{
+		ExecCtx:                ExecutionContext{UserID: "u1", BotID: "b1", Model: store.Model{SupportsTools: true}},
+		SendMessageMode:        true,
+		MaxSteps:               6,
+		StartStep:              pauseRes.PendingApproval.StepsUsed + 1,
+		Messages:               resumedMsgs,
+		PendingToolCalls:       pauseRes.PendingApproval.RemainingToolCalls,
+		PreExecutedResults:     pauseRes.PendingApproval.PreExecutedResults,
+		InitialSentBubbleCount: pauseRes.PendingApproval.SentBubbleCount,
+		OnSendMessage:          onSend,
+	})
+	if err != nil {
+		t.Fatalf("Execute resume: %v", err)
+	}
+	if resumeRes.Status != protocol.MessageStatusCompleted {
+		t.Fatalf("expected completed after resume, got %s", resumeRes.Status)
+	}
+	// Verify strict [user, assistant(tc_0_app, tc_1_sm), tool(tc_0_app), tool(tc_1_sm)] order!
+	if len(resumedReqMessages) != 4 {
+		t.Fatalf("expected 4 messages before step 2 LLM call, got %d: %#v", len(resumedReqMessages), resumedReqMessages)
+	}
+	if resumedReqMessages[1].Role != llm.RoleAssistant || len(resumedReqMessages[1].ToolCalls) != 2 ||
+		resumedReqMessages[1].ToolCalls[0].ID != "tc_0_app" || resumedReqMessages[1].ToolCalls[1].ID != "tc_1_sm" {
+		t.Fatalf("unexpected assistant tool_calls at idx 1: %#v", resumedReqMessages[1])
+	}
+	if resumedReqMessages[2].Role != llm.RoleTool || resumedReqMessages[2].ToolResult.CallID != "tc_0_app" {
+		t.Fatalf("expected tool(tc_0_app) at idx 2, got %#v", resumedReqMessages[2])
+	}
+	if resumedReqMessages[3].Role != llm.RoleTool || resumedReqMessages[3].ToolResult.CallID != "tc_1_sm" {
+		t.Fatalf("expected tool(tc_1_sm) at idx 3, got %#v", resumedReqMessages[3])
+	}
+	// Verify OnSendMessage was NOT double-called for tc_1_sm!
+	if len(delivered) != 2 || delivered[0] != "请确认创建日程" || delivered[1] != "日程已创建完毕" {
+		t.Fatalf("P1-1 regression: send_message double-delivered on resume, got %v", delivered)
+	}
+}
+
+func TestSendMessageMode_ParallelQuestionAndSendMessageOrderingAndNoDoubleSend(t *testing.T) {
+	var delivered []string
+	var resumedReqMessages []llm.ChatMessage
+
+	provider := newStepLLM(
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			return []llm.StreamChunk{
+				{ToolCall: &llm.ToolCall{ID: "tc_0_q", Name: "ask_user_question", Arguments: json.RawMessage(`{}`)}},
+				{ToolCall: &llm.ToolCall{ID: "tc_1_sm", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"请先回答一下这个问题"}`)}},
+				{Done: true},
+			}
+		},
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			resumedReqMessages = append([]llm.ChatMessage(nil), req.Messages...)
+			return []llm.StreamChunk{
+				{ToolCall: &llm.ToolCall{ID: "tc_2_sm", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"收到，已按你的选择处理"}`)}},
+				{Done: true},
+			}
+		},
+	)
+
+	exec := NewTurnExecutor(provider, NewToolRegistry(NewSendMessageProvider(), &mockQuestionToolProvider{}), nil)
+	onSend := func(_ context.Context, in SendMessageBubbleInput) (SendMessageBubbleOutput, error) {
+		delivered = append(delivered, in.Content)
+		return SendMessageBubbleOutput{MessageID: fmt.Sprintf("qmsg_%d", len(delivered)), BubbleIndex: in.BubbleIndex}, nil
+	}
+
+	pauseRes, err := exec.Execute(context.Background(), TurnRequest{
+		ExecCtx:         ExecutionContext{UserID: "u1", BotID: "b1", Model: store.Model{SupportsTools: true}},
+		SendMessageMode: true,
+		MaxSteps:        6,
+		Messages:        []llm.ChatMessage{{Role: llm.RoleUser, Content: "处理一下"}},
+		OnSendMessage:   onSend,
+	})
+	if err != nil {
+		t.Fatalf("Execute pause: %v", err)
+	}
+	if pauseRes.Status != protocol.MessageStatusAwaitingQuestion || pauseRes.PendingQuestion == nil {
+		t.Fatalf("expected awaiting_question, got status=%s pending=%v", pauseRes.Status, pauseRes.PendingQuestion)
+	}
+	for _, m := range pauseRes.PendingQuestion.Messages {
+		if m.Role == llm.RoleTool && m.ToolResult != nil && m.ToolResult.CallID == "tc_1_sm" {
+			t.Fatalf("P1-1 regression: question pause snapshot leaked out-of-order RoleTool(tc_1_sm)")
+		}
+	}
+	if len(pauseRes.PendingQuestion.RemainingToolCalls) != 1 || pauseRes.PendingQuestion.RemainingToolCalls[0].ID != "tc_1_sm" {
+		t.Fatalf("expected RemainingToolCalls=[tc_1_sm], got %#v", pauseRes.PendingQuestion.RemainingToolCalls)
+	}
+	if _, ok := pauseRes.PendingQuestion.PreExecutedResults["tc_1_sm"]; !ok {
+		t.Fatalf("expected PreExecutedResults to capture tc_1_sm")
+	}
+
+	resumedMsgs := append([]llm.ChatMessage(nil), pauseRes.PendingQuestion.Messages...)
+	resumedMsgs = append(resumedMsgs, llm.ChatMessage{
+		Role:       llm.RoleTool,
+		ToolResult: &llm.ToolResult{CallID: "tc_0_q", Name: "ask_user_question", Content: "用户选择了：是"},
+	})
+	resumeRes, err := exec.Execute(context.Background(), TurnRequest{
+		ExecCtx:                ExecutionContext{UserID: "u1", BotID: "b1", Model: store.Model{SupportsTools: true}},
+		SendMessageMode:        true,
+		MaxSteps:               6,
+		StartStep:              pauseRes.PendingQuestion.StepsUsed + 1,
+		Messages:               resumedMsgs,
+		PendingToolCalls:       pauseRes.PendingQuestion.RemainingToolCalls,
+		PreExecutedResults:     pauseRes.PendingQuestion.PreExecutedResults,
+		InitialSentBubbleCount: pauseRes.PendingQuestion.SentBubbleCount,
+		OnSendMessage:          onSend,
+	})
+	if err != nil {
+		t.Fatalf("Execute resume: %v", err)
+	}
+	if resumeRes.Status != protocol.MessageStatusCompleted {
+		t.Fatalf("expected completed after question resume, got %s", resumeRes.Status)
+	}
+	if len(resumedReqMessages) != 4 ||
+		resumedReqMessages[2].Role != llm.RoleTool || resumedReqMessages[2].ToolResult.CallID != "tc_0_q" ||
+		resumedReqMessages[3].Role != llm.RoleTool || resumedReqMessages[3].ToolResult.CallID != "tc_1_sm" {
+		t.Fatalf("unexpected resumed message ordering: %#v", resumedReqMessages)
+	}
+	if len(delivered) != 2 || delivered[0] != "请先回答一下这个问题" || delivered[1] != "收到，已按你的选择处理" {
+		t.Fatalf("P1-1 regression: send_message double-delivered on question resume, got %v", delivered)
+	}
+}
+
+type mockArtifactToolProvider struct{}
+
+func (m *mockArtifactToolProvider) Name() string { return "mock_artifacts" }
+func (m *mockArtifactToolProvider) Definitions(_ context.Context, _ ExecutionContext) []llm.ToolDefinition {
+	return []llm.ToolDefinition{
+		{Name: "ui_chart", Description: "mock chart", InputSchema: map[string]any{"type": "object"}},
+		{Name: "todo_write", Description: "mock todo", InputSchema: map[string]any{"type": "object"}},
+	}
+}
+func (m *mockArtifactToolProvider) Execute(_ context.Context, _ ExecutionContext, call llm.ToolCall) (ToolExecutionResult, error) {
+	if call.Name == "ui_chart" {
+		return ToolExecutionResult{
+			Content: `{"ok":true}`,
+			UIBlocks: []protocol.UIBlockDTO{{
+				BlockID: "blk_1",
+				Type:    "chart",
+				Title:   "趋势图",
+			}},
+		}, nil
+	}
+	return ToolExecutionResult{
+		Content:       `{"ok":true}`,
+		HasTodoUpdate: true,
+		TodoItems: []protocol.TodoItemDTO{{
+			ID:     "t1",
+			Title:  "第一步",
+			Status: protocol.TodoStatusInProgress,
+		}},
+	}, nil
+}
+
+func TestSendMessageMode_UIBlockAndTodoCallbacksFireBeforeSSEEmit(t *testing.T) {
+	var order []string
+	provider := newStepLLM(
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			return []llm.StreamChunk{
+				{ToolCall: &llm.ToolCall{ID: "tc_ui", Name: "ui_chart", Arguments: json.RawMessage(`{}`)}},
+				{ToolCall: &llm.ToolCall{ID: "tc_todo", Name: "todo_write", Arguments: json.RawMessage(`{}`)}},
+				{Done: true},
+			}
+		},
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			return []llm.StreamChunk{
+				{ToolCall: &llm.ToolCall{ID: "tc_sm", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"图表和任务已更新"}`)}},
+				{Done: true},
+			}
+		},
+	)
+	exec := NewTurnExecutor(provider, NewToolRegistry(NewSendMessageProvider(), &mockArtifactToolProvider{}), nil)
+	_, err := exec.Execute(context.Background(), TurnRequest{
+		ExecCtx:         ExecutionContext{UserID: "u1", BotID: "b1", Model: store.Model{SupportsTools: true}},
+		SendMessageMode: true,
+		MaxSteps:        5,
+		Messages:        []llm.ChatMessage{{Role: llm.RoleUser, Content: "画图并列待办"}},
+		OnSendMessage: func(_ context.Context, in SendMessageBubbleInput) (SendMessageBubbleOutput, error) {
+			return SendMessageBubbleOutput{MessageID: "b1", BubbleIndex: in.BubbleIndex}, nil
+		},
+		OnUIBlocksChanged: func(_ context.Context, _ []protocol.UIBlockDTO) {
+			order = append(order, "callback:ui_blocks")
+		},
+		OnTodoItemsChanged: func(_ context.Context, _ []protocol.TodoItemDTO) {
+			order = append(order, "callback:todo_items")
+		},
+		OnEvent: func(evt AgentEvent) {
+			switch evt.Type {
+			case protocol.SSEEventUIBlockAdded:
+				order = append(order, "sse:ui_block_added")
+			case protocol.SSEEventTodoUpdated:
+				order = append(order, "sse:todo_updated")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	want := []string{"callback:ui_blocks", "sse:ui_block_added", "callback:todo_items", "sse:todo_updated"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("P1-2 regression: expected callbacks before SSE events %v, got %v", want, order)
+	}
+}
+
+func TestSanitizeNotificationSummary_StripsBareURLWithoutDroppingText(t *testing.T) {
+	got := SanitizeSendMessageNotificationSummary("部署已完成，详情见 https://example.com/deploy/status?id=42 请查看")
+	if got == "" {
+		t.Fatalf("P2-6 regression: expected bare URL stripped while retaining notification text, got empty string")
+	}
+	if strings.Contains(got, "http://") || strings.Contains(got, "https://") || strings.Contains(got, "example.com") {
+		t.Fatalf("expected bare URL stripped from summary, got %q", got)
+	}
+	if !strings.Contains(got, "部署已完成") {
+		t.Fatalf("expected summary content preserved, got %q", got)
+	}
+	if len([]rune(got)) > MaxSendMessageNotificationRunes {
+		t.Fatalf("expected <= %d runes, got %d (%q)", MaxSendMessageNotificationRunes, len([]rune(got)), got)
+	}
+
+	// Pure URL input still returns empty string.
+	if onlyURL := SanitizeSendMessageNotificationSummary("https://example.com/only-url"); onlyURL != "" {
+		t.Fatalf("expected pure URL summary to become empty, got %q", onlyURL)
+	}
+	// Secret-bearing summary must still be rejected completely.
+	if secret := SanitizeSendMessageNotificationSummary("令牌 sk-1234567890abcdef 请查收"); secret != "" {
+		t.Fatalf("expected secret-bearing summary rejected, got %q", secret)
+	}
+}
+
+func TestSanitizeStatusText_BlocksEmbeddedSnakeCaseToolID(t *testing.T) {
+	blocked := []string{
+		"正在调用 web_search 查询",
+		"正在调用web_search查询",
+		"准备通过 send_message 发送回复",
+		"调用 gmail_list_messages 获取邮件",
+		"web_search",
+	}
+	for _, raw := range blocked {
+		if got := SanitizeStatusText(raw); got != "" {
+			t.Fatalf("P2-7 regression: expected embedded snake_case tool ID %q to be blocked, got %q", raw, got)
+		}
+	}
+
+	allowed := []string{
+		"正在搜索最新天气",
+		"正在查看 GitHub PR 状态",
+		"正在整理今日日程",
+	}
+	for _, raw := range allowed {
+		if got := SanitizeStatusText(raw); got == "" {
+			t.Fatalf("expected natural status %q to be allowed, got empty", raw)
+		}
+	}
+}
+
+func TestSendMessageMode_LoopBreakerForceFinalEarlyExitWhenAlreadySentBubble(t *testing.T) {
+	var bizExecCount int
+	bizProv := &orderedToolProvider{
+		name:  "biz",
+		descs: []ToolDescriptor{{ID: "echo_tool", AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "echo_tool"}}},
+		onExec: func(_ llm.ToolCall) ToolExecutionResult {
+			bizExecCount++
+			return ToolExecutionResult{Content: `{"same":"result"}`}
+		},
+	}
+
+	llmCalls := 0
+	provider := newStepLLM(
+		// Steps 1..3 repeat identical echo_tool call -> step 3 trips loopBreaker (forceFinalStep=true).
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			llmCalls++
+			return []llm.StreamChunk{{ToolCall: &llm.ToolCall{ID: "tc_1", Name: "echo_tool", Arguments: json.RawMessage(`{"k":"v"}`)}}, {Done: true}}
+		},
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			llmCalls++
+			return []llm.StreamChunk{{ToolCall: &llm.ToolCall{ID: "tc_2", Name: "echo_tool", Arguments: json.RawMessage(`{"k":"v"}`)}}, {Done: true}}
+		},
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			llmCalls++
+			return []llm.StreamChunk{{ToolCall: &llm.ToolCall{ID: "tc_3", Name: "echo_tool", Arguments: json.RawMessage(`{"k":"v"}`)}}, {Done: true}}
+		},
+		// Step 4 (forceFinalStep=true): model STILL mis-calls only non-send_message echo_tool!
+		// Because a bubble was already delivered earlier (InitialSentBubbleCount=1), must exit immediately at step 4.
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			llmCalls++
+			return []llm.StreamChunk{{ToolCall: &llm.ToolCall{ID: "tc_4", Name: "echo_tool", Arguments: json.RawMessage(`{"k":"v"}`)}}, {Done: true}}
+		},
+		// Step 5 MUST NEVER be reached!
+		func(req llm.StreamRequest) []llm.StreamChunk {
+			llmCalls++
+			t.Errorf("P2-8 regression: loop continued to step 5 after forceFinalStep mis-call with already delivered bubble")
+			return []llm.StreamChunk{{Done: true}}
+		},
+	)
+
+	var errPayload *protocol.SSEErrorPayload
+	exec := NewTurnExecutor(provider, NewToolRegistry(NewSendMessageProvider(), bizProv), nil)
+	res, err := exec.Execute(context.Background(), TurnRequest{
+		ExecCtx:                ExecutionContext{UserID: "u1", BotID: "b1", Model: store.Model{SupportsTools: true}},
+		SendMessageMode:        true,
+		MaxSteps:               8,
+		InitialSentBubbleCount: 1,
+		Messages:               []llm.ChatMessage{{Role: llm.RoleUser, Content: "继续检查"}},
+		OnEvent: func(evt AgentEvent) {
+			if evt.Type == protocol.SSEEventError {
+				if p, ok := evt.Data.(protocol.SSEErrorPayload); ok {
+					cp := p
+					errPayload = &cp
+				}
+			}
+		},
+	})
+	if !errors.Is(err, ErrNoVisibleReplyDelivered) {
+		t.Fatalf("expected ErrNoVisibleReplyDelivered after resumed segment mis-call early exit, got %v", err)
+	}
+	if llmCalls != 4 {
+		t.Fatalf("expected early exit right after step 4 forceFinalStep mis-call, got %d LLM calls", llmCalls)
+	}
+	if bizExecCount != 3 {
+		t.Fatalf("expected echo_tool executed only 3 times (rejected on step 4), got %d", bizExecCount)
+	}
+	if res.SentBubbleCount != 1 {
+		t.Fatalf("expected SentBubbleCount=1 preserved, got %d", res.SentBubbleCount)
+	}
+	if errPayload == nil || errPayload.PreservedBubbleCount != 1 || !errPayload.Retryable {
+		t.Fatalf("expected retryable SSEErrorPayload with PreservedBubbleCount=1, got %+v", errPayload)
+	}
+}

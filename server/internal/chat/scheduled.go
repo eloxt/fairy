@@ -258,6 +258,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 	result, runErr := executor.Execute(execRunCtx, agent.TurnRequest{
 		ExecCtx:                    turnExecCtx,
 		SystemPrefix:               asmOut.SystemPrefix,
+		ReanchorReason:             asmOut.ReanchorReason,
 		SystemDynamic:              asmOut.SystemDynamic,
 		Messages:                   asmOut.Messages,
 		MaxSteps:                   agent.DefaultMaxSteps,
@@ -534,6 +535,10 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		LastNotificationSummary: lastNotifSummary,
 		SendMessageMode:         sendMessageMode,
 		AnchorIsCarrier:         assistantMsg.IsCarrier,
+		PersistedToolTraceCount: len(result.ToolTraces),
+		PersistedCitationCount:  len(result.Citations),
+		PersistedUIBlockCount:   len(result.UIBlocks),
+		PersistedTodoItemCount:  len(result.TodoItems),
 	})
 	if err != nil {
 		cleanupOnErr()

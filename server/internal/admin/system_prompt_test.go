@@ -492,3 +492,27 @@ func TestSystemPromptAuditLogContainsNoPlaintext(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateConflictAtInitialVersionZeroReturnsCurrentVersionDetails(t *testing.T) {
+	env := setupAdminSystemPromptTest(t)
+
+	wrongVer := int64(5)
+	rr := env.doJSON(t, http.MethodPut, "/v1/admin/system-prompt", env.adminToken, protocol.UpdateAdminSystemPromptRequest{
+		Template:        "You are {{bot_name}}. send_message <fairy_status> <retrieved_context> {{procedural_preferences}}",
+		ExpectedVersion: &wrongVer,
+	})
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict at initial version 0, got %d body=%s", rr.Code, rr.Body.String())
+	}
+	conflictEnv, _ := decodeAPIEnvelope[any](t, rr)
+	if conflictEnv.Error == nil || conflictEnv.Error.Code != protocol.ErrConflict {
+		t.Fatalf("expected ERR_CONFLICT, got %+v", conflictEnv.Error)
+	}
+	details, ok := conflictEnv.Error.Details.(map[string]any)
+	if !ok {
+		t.Fatalf("expected 409 details map even when current_version=0, got %#v", conflictEnv.Error.Details)
+	}
+	if details["current_version"] != float64(0) {
+		t.Fatalf("expected details.current_version=0, got %#v", details["current_version"])
+	}
+}

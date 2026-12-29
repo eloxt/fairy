@@ -274,13 +274,13 @@ func buildOpenAIResponsesInput(reqMsgs []ChatMessage) []map[string]any {
 				}
 				items = append(items, rItem)
 			}
-			if strings.TrimSpace(m.Content) != "" {
+			if text := m.CombinedText(); strings.TrimSpace(text) != "" {
 				items = append(items, map[string]any{
 					"type": "message",
 					"role": "assistant",
 					"content": []map[string]any{{
 						"type": "output_text",
-						"text": m.Content,
+						"text": text,
 					}},
 				})
 			}

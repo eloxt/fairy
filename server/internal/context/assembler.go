@@ -819,6 +819,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			openSeg.SystemPromptHash != latestPromptCfg.SHA256Prefix) {
 			if err := a.store.UpdateTopicSegmentSystemPrompt(
 				ctx,
+				in.UserID,
 				openSeg.ID,
 				latestPromptCfg.Version,
 				latestPromptCfg.Template,
@@ -1731,6 +1732,7 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 
 	var (
 		segID          string
+		reanchorReason string
 		loadedTools    []string
 		clearedThrough int64
 		clearMarks     []store.ToolClearMark
@@ -1744,8 +1746,14 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 		if strings.TrimSpace(openSeg.SystemPromptSnapshot) != "" && openSeg.SystemPromptVersion >= latestPromptCfg.ForceEffectiveVersion {
 			promptTemplate = openSeg.SystemPromptSnapshot
 		} else {
+			if strings.TrimSpace(openSeg.SystemPromptSnapshot) == "" {
+				reanchorReason = "v211_initial_pin"
+			} else {
+				reanchorReason = "admin_system_prompt_forced"
+			}
 			if uErr := a.store.UpdateTopicSegmentSystemPrompt(
 				ctx,
+				in.UserID,
 				openSeg.ID,
 				latestPromptCfg.Version,
 				latestPromptCfg.Template,
@@ -1824,6 +1832,7 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 		SystemDynamic:             "",
 		Messages:                  messages,
 		SegmentID:                 segID,
+		ReanchorReason:            reanchorReason,
 		LoadedTools:               loadedTools,
 		ToolOutputsClearedThrough: clearedThrough,
 		ToolClearMarks:            clearMarks,

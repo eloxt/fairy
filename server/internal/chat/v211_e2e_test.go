@@ -842,3 +842,493 @@ func TestV211_NotificationSummaryPriority(t *testing.T) {
 		t.Fatalf("expected stripped <=40 rune body fallback, got %q (runes=%d)", got, utf8.RuneCountInString(got))
 	}
 }
+
+type p12ArtifactToolProvider struct {
+	seq atomic.Int32
+}
+
+func (p *p12ArtifactToolProvider) Name() string { return "p12_artifacts" }
+func (p *p12ArtifactToolProvider) Descriptors(_ context.Context, _ agent.ExecutionContext) []agent.ToolDescriptor {
+	return []agent.ToolDescriptor{
+		{
+			ID:           "ui_chart",
+			Source:       agent.ToolSourceBuiltinServer,
+			SourceKey:    "p12_artifacts",
+			Target:       agent.ExecutionTargetServer,
+			RiskLevel:    agent.RiskL1Read,
+			AlwaysLoaded: true,
+			Definition:   llm.ToolDefinition{Name: "ui_chart", Description: "mock chart", InputSchema: map[string]any{"type": "object"}},
+		},
+		{
+			ID:           "todo_write",
+			Source:       agent.ToolSourceBuiltinServer,
+			SourceKey:    "p12_artifacts",
+			Target:       agent.ExecutionTargetServer,
+			RiskLevel:    agent.RiskL1Read,
+			AlwaysLoaded: true,
+			Definition:   llm.ToolDefinition{Name: "todo_write", Description: "mock todo", InputSchema: map[string]any{"type": "object"}},
+		},
+	}
+}
+func (p *p12ArtifactToolProvider) Definitions(ctx context.Context, execCtx agent.ExecutionContext) []llm.ToolDefinition {
+	descs := p.Descriptors(ctx, execCtx)
+	out := make([]llm.ToolDefinition, len(descs))
+	for i, d := range descs {
+		out[i] = d.Definition
+	}
+	return out
+}
+func (p *p12ArtifactToolProvider) Execute(_ context.Context, _ agent.ExecutionContext, call llm.ToolCall) (agent.ToolExecutionResult, error) {
+	n := p.seq.Add(1)
+	switch call.Name {
+	case "ui_chart":
+		var args struct {
+			Tag string `json:"tag"`
+		}
+		_ = json.Unmarshal(call.Arguments, &args)
+		res := agent.ToolExecutionResult{
+			Content: `{"ok":true}`,
+			UIBlocks: []protocol.UIBlockDTO{{
+				BlockID: uuid.NewString(),
+				Type:    "chart",
+				Title:   "图表-" + string(rune('0'+n)),
+			}},
+		}
+		if args.Tag != "" {
+			res.Citations = []protocol.CitationDTO{{
+				Title: "Source-" + args.Tag,
+				URL:   "https://example.com/" + args.Tag,
+			}}
+		}
+		return res, nil
+	default:
+		return agent.ToolExecutionResult{
+			Content:       `{"ok":true}`,
+			HasTodoUpdate: true,
+			TodoItems: []protocol.TodoItemDTO{{
+				ID:     "todo-1",
+				Title:  "执行步骤一",
+				Status: protocol.TodoStatusInProgress,
+			}},
+		}, nil
+	}
+}
+
+func TestV211_P1_2_ZeroBubbleUIBlockAndTodoSSECarryPersistedCarrierMessageID(t *testing.T) {
+	var step atomic.Int32
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if step.Add(1) == 1 {
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					{ID: "tc-ui", Name: "ui_chart", Arguments: json.RawMessage(`{}`)},
+					{ID: "tc-todo", Name: "todo_write", Arguments: json.RawMessage(`{}`)},
+				},
+				Usage: llm.TokenUsage{InputTokens: 30, OutputTokens: 10},
+			}
+		}
+		// Fail before any send_message bubble so the lazily created carrier stays persisted.
+		return llm.FakeStreamStep{Err: errors.New("upstream aborted after artifacts")}
+	}
+
+	svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+	ctx := context.Background()
+	svc.RegisterToolProvider(&p12ArtifactToolProvider{})
+
+	resp, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "先画图表并更新待办",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	events := collectRunSSE(t, svc, resp.RunID)
+	waitRunDone(t, svc, resp.RunID)
+
+	msgs, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, resp.UserMessage.ID)
+	if err != nil || len(msgs) != 1 || !msgs[0].IsCarrier {
+		t.Fatalf("expected 1 persisted is_carrier=true carrier row, got %+v err=%v", msgs, err)
+	}
+	carrierID := msgs[0].ID
+
+	var uiMsgID, todoMsgID string
+	for _, ev := range events {
+		switch ev.Event {
+		case protocol.SSEEventUIBlockAdded:
+			raw, _ := json.Marshal(ev.Data)
+			var p protocol.SSEUIBlockAddedPayload
+			_ = json.Unmarshal(raw, &p)
+			uiMsgID = p.MessageID
+		case protocol.SSEEventTodoUpdated:
+			raw, _ := json.Marshal(ev.Data)
+			var p protocol.SSETodoUpdatedPayload
+			_ = json.Unmarshal(raw, &p)
+			todoMsgID = p.MessageID
+		}
+	}
+	if uiMsgID == "" || uiMsgID != carrierID {
+		t.Fatalf("P1-2 regression: SSE ui_block_added message_id=%q, want persisted carrier %q", uiMsgID, carrierID)
+	}
+	if todoMsgID == "" || todoMsgID != carrierID {
+		t.Fatalf("P1-2 regression: SSE todo_updated message_id=%q, want persisted carrier %q", todoMsgID, carrierID)
+	}
+}
+
+func TestV211_P1_4_RetryMessageSingleBubbleStoppedAndFailedSurviveCacheClearAndEmitChangeSeq(t *testing.T) {
+	t.Run("single_bubble_stopped_survives_restart_and_normal_completed_stays_400", func(t *testing.T) {
+		step2Started := make(chan struct{}, 1)
+		var callNum atomic.Int32
+		fp := llm.NewFakeProvider()
+		fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+			if lastMsgIsSendMessageResult(req) && callNum.Load() >= 3 {
+				return llm.FakeStreamStep{}
+			}
+			switch callNum.Add(1) {
+			case 1:
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{sendMsgCall("sm-1", "第一条气泡已发出", "")},
+					Usage:     llm.TokenUsage{InputTokens: 30, OutputTokens: 10},
+				}
+			case 2:
+				select {
+				case step2Started <- struct{}{}:
+				default:
+				}
+				return llm.FakeStreamStep{WaitOnCancel: true}
+			default:
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{sendMsgCall("sm-retry", "重试后的完整回复", "")},
+					Usage:     llm.TokenUsage{InputTokens: 40, OutputTokens: 15},
+				}
+			}
+		}
+
+		svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+		ctx := context.Background()
+
+		r1, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+			ClientMsgID: uuid.NewString(),
+			Content:     "中断后重启重试",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+		select {
+		case <-step2Started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for step 2")
+		}
+		if _, err := svc.StopRun(ctx, "user-1", r1.RunID); err != nil {
+			t.Fatalf("StopRun: %v", err)
+		}
+		waitRunDone(t, svc, r1.RunID)
+
+		// Verify DB bubble is completed visually yet durably records TurnOutcome="stopped".
+		preBubbles, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, r1.UserMessage.ID)
+		if err != nil || len(preBubbles) != 1 || preBubbles[0].Status != protocol.MessageStatusCompleted || preBubbles[0].TurnOutcome != string(protocol.MessageStatusStopped) {
+			t.Fatalf("expected 1 completed bubble with TurnOutcome=stopped, got %+v err=%v", preBubbles, err)
+		}
+
+		// Simulate server restart / Redis TTL expiry by clearing in-memory runs & replacing cache.
+		svc.runsMu.Lock()
+		svc.runs = make(map[string]*runState)
+		svc.runsMu.Unlock()
+		svc.cache = realtime.NewMemoryStateCache()
+
+		sub, err := svc.bus.Subscribe(ctx, realtime.UserEventsChannel("user-1"))
+		if err != nil {
+			t.Fatalf("Subscribe user events: %v", err)
+		}
+		defer sub.Close()
+
+		// Retry by userMsgID MUST succeed even after restart/TTL clear!
+		retryResp, err := svc.RetryMessage(ctx, "user-1", bot1.ID, r1.UserMessage.ID)
+		if err != nil {
+			t.Fatalf("P1-4 regression: RetryMessage(userMsgID) failed after cache/run clear: %v", err)
+		}
+		if len(retryResp.SupersededMessageIDs) != 1 || retryResp.SupersededMessageIDs[0] != preBubbles[0].ID {
+			t.Fatalf("expected bubble %s superseded, got %v", preBubbles[0].ID, retryResp.SupersededMessageIDs)
+		}
+		waitRunDone(t, svc, retryResp.RunID)
+
+		// P2-8: Verify superseded UserEventMessageCreated carried ChangeSeq > 0!
+		sawSupersededWithSeq := false
+		deadline := time.After(2 * time.Second)
+		for !sawSupersededWithSeq {
+			select {
+			case raw := <-sub.Messages():
+				var env protocol.UserEventEnvelope
+				if err := json.Unmarshal(raw, &env); err != nil {
+					continue
+				}
+				if env.Event == protocol.UserEventMessageCreated {
+					b, _ := json.Marshal(env.Data)
+					var d protocol.MessageCreatedEventData
+					_ = json.Unmarshal(b, &d)
+					if d.Message.ID == preBubbles[0].ID && d.Message.Status == protocol.MessageStatusSuperseded {
+						if env.ChangeSeq <= 0 {
+							t.Fatalf("P2-8 regression: superseded UserEventMessageCreated missing ChangeSeq, got %d", env.ChangeSeq)
+						}
+						sawSupersededWithSeq = true
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for superseded UserEventMessageCreated with ChangeSeq")
+			}
+		}
+
+		// Now that the retry completed normally (TurnOutcome="completed"), retrying by userMsgID MUST still return 400!
+		if _, err := svc.RetryMessage(ctx, "user-1", bot1.ID, r1.UserMessage.ID); err == nil {
+			t.Fatalf("expected 400 rejecting retry of normally completed 1-bubble turn by userMsgID")
+		}
+	})
+
+	t.Run("single_bubble_failed_survives_restart_cache_clear", func(t *testing.T) {
+		var callNum atomic.Int32
+		fp := llm.NewFakeProvider()
+		fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+			if lastMsgIsSendMessageResult(req) && callNum.Load() >= 3 {
+				return llm.FakeStreamStep{}
+			}
+			switch callNum.Add(1) {
+			case 1:
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{sendMsgCall("sm-fail-1", "半途失败前的气泡", "")},
+					Usage:     llm.TokenUsage{InputTokens: 30, OutputTokens: 10},
+				}
+			case 2:
+				return llm.FakeStreamStep{Err: errors.New("upstream 502 mid-turn")}
+			default:
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{sendMsgCall("sm-fail-retry", "失败重启后重试成功", "")},
+					Usage:     llm.TokenUsage{InputTokens: 40, OutputTokens: 10},
+				}
+			}
+		}
+
+		svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+		ctx := context.Background()
+
+		r1, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+			ClientMsgID: uuid.NewString(),
+			Content:     "半途失败后重启重试",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+		waitRunDone(t, svc, r1.RunID)
+
+		preBubbles, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, r1.UserMessage.ID)
+		if err != nil || len(preBubbles) != 1 || preBubbles[0].TurnOutcome != string(protocol.MessageStatusFailed) {
+			t.Fatalf("expected 1 bubble with TurnOutcome=failed, got %+v err=%v", preBubbles, err)
+		}
+
+		// Simulate restart / TTL clear.
+		svc.runsMu.Lock()
+		svc.runs = make(map[string]*runState)
+		svc.runsMu.Unlock()
+		svc.cache = realtime.NewMemoryStateCache()
+
+		retryResp, err := svc.RetryMessage(ctx, "user-1", bot1.ID, r1.UserMessage.ID)
+		if err != nil {
+			t.Fatalf("P1-4 regression: RetryMessage(userMsgID) on failed 1-bubble turn failed after cache clear: %v", err)
+		}
+		waitRunDone(t, svc, retryResp.RunID)
+
+		list, err := svc.ListMessages(ctx, "user-1", bot1.ID, nil, nil, nil, 20)
+		if err != nil || len(list.Messages) != 2 || list.Messages[1].Content != "失败重启后重试成功" {
+			t.Fatalf("expected clean retried reply, got %+v err=%v", list.Messages, err)
+		}
+	})
+}
+
+func TestV211_P1_4_RetryMessageConcurrentWithSendMessageRace(t *testing.T) {
+	for iter := 0; iter < 5; iter++ {
+		var callNum atomic.Int32
+		fp := llm.NewFakeProvider()
+		fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+			if lastMsgIsSendMessageResult(req) {
+				return llm.FakeStreamStep{}
+			}
+			if callNum.Add(1) == 1 {
+				return llm.FakeStreamStep{Err: errors.New("initial failure")}
+			}
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{sendMsgCall("sm-ok", "并发胜出回复", "")},
+				Usage:     llm.TokenUsage{InputTokens: 20, OutputTokens: 10},
+			}
+		}
+
+		svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+		ctx := context.Background()
+
+		r1, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+			ClientMsgID: uuid.NewString(),
+			Content:     "首条失败消息",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage initial: %v", err)
+		}
+		waitRunDone(t, svc, r1.RunID)
+
+		start := make(chan struct{})
+		var (
+			wg        sync.WaitGroup
+			retryResp protocol.SendMessageResponse
+			retryErr  error
+			sendResp  protocol.SendMessageResponse
+			sendErr   error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			retryResp, retryErr = svc.RetryMessage(ctx, "user-1", bot1.ID, r1.UserMessage.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			sendResp, sendErr = svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+				ClientMsgID: uuid.NewString(),
+				Content:     "并发新消息",
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		if retryErr == nil && sendErr == nil {
+			t.Fatalf("P1-4 TOCTOU regression (iter %d): BOTH RetryMessage and SendMessage succeeded concurrently!", iter)
+		}
+		if retryErr != nil && sendErr != nil {
+			t.Fatalf("expected exactly one of RetryMessage/SendMessage to win, got retryErr=%v sendErr=%v", retryErr, sendErr)
+		}
+		if retryErr == nil {
+			waitRunDone(t, svc, retryResp.RunID)
+		}
+		if sendErr == nil {
+			waitRunDone(t, svc, sendResp.RunID)
+			// Verify no older message was wrongly superseded after the newer user message arrived.
+			msgs, _, _, err := st.ListMessages(ctx, store.MessageListFilter{UserID: "user-1", BotID: bot1.ID, Limit: 20})
+			if err != nil || len(msgs) < 2 {
+				t.Fatalf("unexpected messages after SendMessage win: %+v err=%v", msgs, err)
+			}
+		}
+	}
+}
+
+func TestV211_P2_5_ApprovalResumeIncrementalArtifactsNoDuplication(t *testing.T) {
+	var calls atomic.Int32
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if lastMsgIsSendMessageResult(req) && calls.Load() >= 4 {
+			return llm.FakeStreamStep{}
+		}
+		switch calls.Add(1) {
+		case 1:
+			// Pre-pause artifacts: ui_chart(pre -> citation+chart), todo_write(pre), and Bubble #1.
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					{ID: "tc-cite-pre", Name: "ui_chart", Arguments: json.RawMessage(`{"tag":"pre"}`)},
+					{ID: "tc-todo-pre", Name: "todo_write", Arguments: json.RawMessage(`{}`)},
+					sendMsgCall("sm-b1", "已收集初步信息，请确认写入。", ""),
+				},
+				Usage: llm.TokenUsage{InputTokens: 50, OutputTokens: 20},
+			}
+		case 2:
+			// Trigger approval pause on Bubble #1.
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					{ID: "tc-write", Name: "p23_write", Arguments: json.RawMessage(`{}`)},
+				},
+				Usage: llm.TokenUsage{InputTokens: 60, OutputTokens: 15},
+			}
+		case 3:
+			// Post-resume incremental artifacts: ui_chart(post -> citation+chart).
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					{ID: "tc-cite-post", Name: "ui_chart", Arguments: json.RawMessage(`{"tag":"post"}`)},
+				},
+				Usage: llm.TokenUsage{InputTokens: 70, OutputTokens: 20},
+			}
+		default:
+			// Deliver Bubble #2.
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					sendMsgCall("sm-b2", "写入及后续检查全部完成！", ""),
+				},
+				Usage: llm.TokenUsage{InputTokens: 80, OutputTokens: 15},
+			}
+		}
+	}
+
+	svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+	ctx := context.Background()
+	execCh := make(chan string, 1)
+	svc.RegisterToolProvider(&p12ArtifactToolProvider{})
+	svc.RegisterToolProvider(&p23ApprovalToolProvider{executed: execCh})
+	svc.SetApprovedToolExecutor(&p23ApprovedExecutor{executed: execCh})
+
+	r1, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+		ClientMsgID: uuid.NewString(),
+		Content:     "检查并执行写入",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	waitRunDone(t, svc, r1.RunID)
+
+	pending := protocol.ToolApprovalPending
+	approvals, err := st.ListToolApprovalsByBot(ctx, "user-1", bot1.ID, &pending)
+	if err != nil || len(approvals) != 1 {
+		t.Fatalf("expected 1 pending approval, got %d err=%v", len(approvals), err)
+	}
+	if _, err := svc.ApproveToolApproval(ctx, "user-1", "sess-1", approvals[0].ID); err != nil {
+		t.Fatalf("ApproveToolApproval: %v", err)
+	}
+	select {
+	case <-execCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for approved tool execution")
+	}
+
+	var bubbles []store.Message
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bubbles, _ = st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, r1.UserMessage.ID)
+		if len(bubbles) == 2 && bubbles[1].Status == protocol.MessageStatusCompleted && len(bubbles[1].Citations) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(bubbles) != 2 {
+		t.Fatalf("expected 2 bubbles after resume, got %d", len(bubbles))
+	}
+	b1, b2 := bubbles[0], bubbles[1]
+
+	// Bubble #1 retains ONLY pre-pause artifacts.
+	if len(b1.Citations) != 1 || b1.Citations[0].URL != "https://example.com/pre" {
+		t.Fatalf("expected Bubble #1 to retain pre-pause citation only, got %+v", b1.Citations)
+	}
+	if len(b1.UIBlocks) != 1 {
+		t.Fatalf("expected Bubble #1 to retain 1 pre-pause UIBlock, got %d (%+v)", len(b1.UIBlocks), b1.UIBlocks)
+	}
+	if len(b1.TodoItems) != 1 {
+		t.Fatalf("expected Bubble #1 to retain pre-pause TodoItems, got %+v", b1.TodoItems)
+	}
+
+	// Bubble #2 MUST contain ONLY post-resume incremental artifacts (zero duplication of Bubble #1)!
+	if len(b2.Citations) != 1 || b2.Citations[0].URL != "https://example.com/post" {
+		t.Fatalf("P2-5 regression: Bubble #2 duplicated pre-pause citations: %+v", b2.Citations)
+	}
+	for _, tr := range b2.ToolTraces {
+		if tr.CallID == "tc-cite-pre" {
+			t.Fatalf("P2-5 regression: Bubble #2 duplicated pre-pause ToolTrace tc-cite-pre: %+v", b2.ToolTraces)
+		}
+	}
+	if len(b2.UIBlocks) != 1 || b2.UIBlocks[0].BlockID == b1.UIBlocks[0].BlockID {
+		t.Fatalf("P2-5 regression: Bubble #2 must contain only 1 new UIBlock distinct from Bubble #1, got b1=%+v b2=%+v", b1.UIBlocks, b2.UIBlocks)
+	}
+	if len(b2.TodoItems) != 0 {
+		t.Fatalf("P2-5 regression: Bubble #2 duplicated unchanged pre-pause TodoItems: %+v", b2.TodoItems)
+	}
+}

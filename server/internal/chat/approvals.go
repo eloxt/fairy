@@ -97,6 +97,10 @@ type approvalContinuation struct {
 	LastNotificationSummary string                    `json:"last_notification_summary,omitempty"`
 	SendMessageMode         bool                      `json:"send_message_mode,omitempty"`
 	AnchorIsCarrier         bool                      `json:"anchor_is_carrier,omitempty"`
+	PersistedToolTraceCount int                       `json:"persisted_tool_trace_count,omitempty"`
+	PersistedCitationCount  int                       `json:"persisted_citation_count,omitempty"`
+	PersistedUIBlockCount   int                       `json:"persisted_ui_block_count,omitempty"`
+	PersistedTodoItemCount  int                       `json:"persisted_todo_item_count,omitempty"`
 }
 
 // ApproveOptions configures audit metadata, PM-6 same-tool remember-for-turn scope, and resume control.
@@ -218,6 +222,10 @@ func (s *Service) finalizeAwaitingApproval(
 		LastNotificationSummary: lastNotifSummary,
 		SendMessageMode:         sendMessageMode,
 		AnchorIsCarrier:         assistantMsg.IsCarrier,
+		PersistedToolTraceCount: len(result.ToolTraces),
+		PersistedCitationCount:  len(result.Citations),
+		PersistedUIBlockCount:   len(result.UIBlocks),
+		PersistedTodoItemCount:  len(result.TodoItems),
 	})
 	if err != nil {
 		s.finalizeFailed(ctx, rs, bot, tracker, result, recallMeta, allMemEvents, fmt.Errorf("marshal approval continuation: %w", err), nil, releaseLock, publishEvent)
@@ -1126,6 +1134,20 @@ func (s *Service) maybeLaunchApprovalResume(
 		// If user canceled and there were additional tool calls in the same assistant step,
 		// append canceled tool_result entries so strict provider schemas (Anthropic/OpenAI) stay valid.
 		for _, rem := range cont.Pending.RemainingToolCalls {
+			if pre, ok := cont.Pending.PreExecutedResults[rem.ID]; ok {
+				preCopy := pre
+				if strings.TrimSpace(preCopy.CallID) == "" {
+					preCopy.CallID = rem.ID
+				}
+				if strings.TrimSpace(preCopy.Name) == "" {
+					preCopy.Name = rem.Name
+				}
+				resumedMsgs = append(resumedMsgs, llm.ChatMessage{
+					Role:       llm.RoleTool,
+					ToolResult: &preCopy,
+				})
+				continue
+			}
 			resumedMsgs = append(resumedMsgs, llm.ChatMessage{
 				Role: llm.RoleTool,
 				ToolResult: &llm.ToolResult{
@@ -1357,6 +1379,11 @@ func (s *Service) executeApprovalResumeRun(
 	if tracker.sendMessageMode {
 		onSendMessage = tracker.makeOnSendMessage(bgCtx, publishEvent)
 	}
+	persistedUIBlockWatermark := cont.PersistedUIBlockCount
+	if !tracker.sendMessageMode {
+		persistedUIBlockWatermark = 0
+	}
+	todoChangedAfterResume := false
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(execRunCtx, agent.TurnRequest{
 		ExecCtx:                    turnExecCtx,
@@ -1367,6 +1394,7 @@ func (s *Service) executeApprovalResumeRun(
 		StartStep:                  startStep,
 		InitialContent:             cont.Pending.PrefixContent,
 		PendingToolCalls:           remainingCalls,
+		PreExecutedResults:         cont.Pending.PreExecutedResults,
 		InitialLoadedTools:         cont.Pending.LoadedTools,
 		FreezeToolExpansion:        cont.Pending.FreezeToolExpansion,
 		CompactionState:            cont.Pending.CompactionState,
@@ -1417,11 +1445,19 @@ func (s *Service) executeApprovalResumeRun(
 		},
 		OnToolClearMark: s.makeToolClearMarkRecorder(bot.UserID, segID),
 		OnUIBlocksChanged: func(_ context.Context, blocks []protocol.UIBlockDTO) {
+			toPersist := blocks
+			if tracker.sendMessageMode && persistedUIBlockWatermark > 0 {
+				if persistedUIBlockWatermark >= len(blocks) {
+					return
+				}
+				toPersist = blocks[persistedUIBlockWatermark:]
+			}
 			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
-				_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, anchor.ID, blocks)
+				_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, anchor.ID, toPersist)
 			}
 		},
 		OnTodoItemsChanged: func(_ context.Context, items []protocol.TodoItemDTO) {
+			todoChangedAfterResume = true
 			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
 				_, _ = s.store.SetMessageTodoItems(bgCtx, bot.UserID, bot.ID, anchor.ID, items)
 			}
@@ -1457,11 +1493,31 @@ func (s *Service) executeApprovalResumeRun(
 		}
 		s.recordTurnPromptTelemetry(bot.UserID, segID, prevState, compactionBudgets.TriggerTokens, false, result)
 	}
-	if len(cont.ToolTraces) > 0 {
-		result.ToolTraces = mergeToolTraces(cont.ToolTraces, result.ToolTraces)
-	}
-	if len(cont.Citations) > 0 {
-		result.Citations = mergeCitations(cont.Citations, result.Citations)
+	if tracker.sendMessageMode {
+		// V2.11 P2-5: Pre-pause ToolTraces/Citations/UIBlocks/TodoItems are already persisted on the
+		// pre-pause anchor/bubble; keep only incremental post-resume artifacts (including any
+		// post-approval receipt trace appended after PersistedToolTraceCount) so Bubble #2 does not duplicate them.
+		if cont.PersistedToolTraceCount < len(cont.ToolTraces) {
+			postPauseTraces := cont.ToolTraces[cont.PersistedToolTraceCount:]
+			result.ToolTraces = mergeToolTraces(postPauseTraces, result.ToolTraces)
+		}
+		if persistedUIBlockWatermark > 0 {
+			if persistedUIBlockWatermark >= len(result.UIBlocks) {
+				result.UIBlocks = nil
+			} else {
+				result.UIBlocks = append([]protocol.UIBlockDTO(nil), result.UIBlocks[persistedUIBlockWatermark:]...)
+			}
+		}
+		if !todoChangedAfterResume && cont.PersistedTodoItemCount > 0 {
+			result.TodoItems = nil
+		}
+	} else {
+		if len(cont.ToolTraces) > 0 {
+			result.ToolTraces = mergeToolTraces(cont.ToolTraces, result.ToolTraces)
+		}
+		if len(cont.Citations) > 0 {
+			result.Citations = mergeCitations(cont.Citations, result.Citations)
+		}
 	}
 	allMemEvents := append(append([]protocol.MemoryEventDTO(nil), cont.MemoryEvents...), result.MemoryEvents...)
 	s.finishTurnResult(bgCtx, rs, bot, cont.UserMessageID, tracker, result, runErr, cont.RecallMeta, allMemEvents, cont.TopicSwitched, source, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)

@@ -299,13 +299,14 @@ func (m *MemoryStore) ListTurnAssistantMessages(_ context.Context, userID, botID
 	return out, nil
 }
 
-func (m *MemoryStore) UpdateTopicSegmentSystemPrompt(_ context.Context, segmentID string, version int64, snapshot, hash string) error {
+func (m *MemoryStore) UpdateTopicSegmentSystemPrompt(_ context.Context, userID, segmentID string, version int64, snapshot, hash string) error {
 	unlock := m.lock()
 	defer unlock()
 
+	userID = strings.TrimSpace(userID)
 	segmentID = strings.TrimSpace(segmentID)
 	seg, ok := m.state.topicSegments[segmentID]
-	if !ok {
+	if !ok || seg.UserID != userID {
 		return ErrNotFound
 	}
 	if version < 0 {

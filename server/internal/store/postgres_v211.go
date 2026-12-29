@@ -412,8 +412,12 @@ func (s *PostgresStore) ListTurnAssistantMessages(ctx context.Context, userID, b
 }
 
 // UpdateTopicSegmentSystemPrompt pins or refreshes the Epoch-scoped system prompt snapshot on a topic segment.
-func (s *PostgresStore) UpdateTopicSegmentSystemPrompt(ctx context.Context, segmentID string, version int64, snapshot, hash string) error {
+func (s *PostgresStore) UpdateTopicSegmentSystemPrompt(ctx context.Context, userID, segmentID string, version int64, snapshot, hash string) error {
+	userID = strings.TrimSpace(userID)
 	segmentID = strings.TrimSpace(segmentID)
+	if _, err := uuid.Parse(userID); err != nil {
+		return ErrNotFound
+	}
 	if _, err := uuid.Parse(segmentID); err != nil {
 		return ErrNotFound
 	}
@@ -422,12 +426,12 @@ func (s *PostgresStore) UpdateTopicSegmentSystemPrompt(ctx context.Context, segm
 	}
 	tag, err := s.db.Exec(ctx, `
 		UPDATE topic_segments
-		SET system_prompt_version = $2,
-		    system_prompt_snapshot = $3,
-		    system_prompt_hash = $4,
+		SET system_prompt_version = $3,
+		    system_prompt_snapshot = $4,
+		    system_prompt_hash = $5,
 		    updated_at = now()
-		WHERE id = $1::uuid`,
-		segmentID, version, snapshot, strings.TrimSpace(hash),
+		WHERE id = $1::uuid AND user_id = $2::uuid`,
+		segmentID, userID, version, snapshot, strings.TrimSpace(hash),
 	)
 	if err != nil {
 		return err

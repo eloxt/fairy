@@ -124,8 +124,9 @@ type ToolInspector interface {
 type PendingApproval struct {
 	SourceKey          string                          `json:"source_key"`
 	ServiceLabel       string                          `json:"service_label"`
-	ToolCall           llm.ToolCall                    `json:"tool_call"`
-	RemainingToolCalls []llm.ToolCall                  `json:"remaining_tool_calls,omitempty"`
+	ToolCall                  llm.ToolCall                    `json:"tool_call"`
+	RemainingToolCalls        []llm.ToolCall                  `json:"remaining_tool_calls,omitempty"`
+	PreExecutedResults        map[string]llm.ToolResult       `json:"pre_executed_results,omitempty"`
 	HumanTitle         string                          `json:"human_title"`
 	HumanFields        []protocol.ToolApprovalFieldDTO `json:"human_fields"`
 	RiskLevel          protocol.ToolApprovalRiskLevel  `json:"risk_level"`
@@ -159,6 +160,7 @@ type PendingApproval struct {
 type PendingQuestion struct {
 	ToolCall                  llm.ToolCall                   `json:"tool_call"`
 	RemainingToolCalls        []llm.ToolCall                 `json:"remaining_tool_calls,omitempty"`
+	PreExecutedResults        map[string]llm.ToolResult      `json:"pre_executed_results,omitempty"`
 	Questions                 []protocol.ToolQuestionItemDTO `json:"questions"`
 	SystemPrefix              string                         `json:"system_prefix"`
 	SystemDynamic             string                         `json:"system_dynamic,omitempty"`
@@ -284,6 +286,7 @@ type TurnRequest struct {
 	StartStep            int
 	InitialContent       string
 	PendingToolCalls     []llm.ToolCall
+	PreExecutedResults   map[string]llm.ToolResult
 	ToolTimeout          time.Duration
 	RecallMeta           *protocol.RecallMetaDTO
 	InitialLoadedTools   []string
@@ -993,8 +996,11 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				images:  images,
 			}
 		}
-		flushReadyOutcomes := func() {
-			for i := range outcomes {
+		flushReadyOutcomesBefore := func(stopIdx int) {
+			if stopIdx > len(outcomes) {
+				stopIdx = len(outcomes)
+			}
+			for i := 0; i < stopIdx; i++ {
 				if !outcomes[i].ready || outcomes[i].flushed {
 					continue
 				}
@@ -1012,9 +1018,45 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				recordPersistedResult(outcomes[i].callID, outcomes[i].name, outcomes[i].content, outcomes[i].isError, len(outcomes[i].images), nextToolSeq)
 			}
 		}
+		flushReadyOutcomes := func() {
+			flushReadyOutcomesBefore(len(outcomes))
+		}
+		collectPreExecutedAfter := func(pauseIdx int) map[string]llm.ToolResult {
+			var pre map[string]llm.ToolResult
+			for i := pauseIdx + 1; i < len(outcomes); i++ {
+				if !outcomes[i].ready || outcomes[i].flushed {
+					continue
+				}
+				if pre == nil {
+					pre = make(map[string]llm.ToolResult)
+				}
+				pre[outcomes[i].callID] = llm.ToolResult{
+					CallID:  outcomes[i].callID,
+					Name:    outcomes[i].name,
+					Content: outcomes[i].content,
+					IsError: outcomes[i].isError,
+					Images:  outcomes[i].images,
+				}
+			}
+			return pre
+		}
 
 		var sendIndices, otherIndices []int
 		for i, tc := range normCalls {
+			if appendToLastStep && len(req.PreExecutedResults) > 0 {
+				if preRes, ok := req.PreExecutedResults[tc.ID]; ok {
+					callID := strings.TrimSpace(preRes.CallID)
+					if callID == "" {
+						callID = tc.ID
+					}
+					name := strings.TrimSpace(preRes.Name)
+					if name == "" {
+						name = tc.Name
+					}
+					setOutcome(i, callID, name, preRes.Content, preRes.IsError, preRes.Images)
+					continue
+				}
+			}
 			if sendMessageMode && tc.Name == ToolNameSendMessage {
 				sendIndices = append(sendIndices, i)
 			} else {
@@ -1109,9 +1151,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		// Phase 2: Execute remaining business tools in original relative order.
-		for pos, idx := range otherIndices {
+		for _, idx := range otherIndices {
 			if ctx.Err() != nil {
-				flushReadyOutcomes()
+				flushReadyOutcomesBefore(idx)
 				return nil, nil, true
 			}
 			tc := normCalls[idx]
@@ -1204,15 +1246,13 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if !isDestructive && !execCtx.Unattended && !execCtx.IsScheduled && tc.Name != "shell_exec" && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == tc.Name {
 					l2Remembered = true
 				} else {
-					flushReadyOutcomes()
+					flushReadyOutcomesBefore(idx)
 					risk := insp.RiskLevel
 					if risk == "" {
 						risk = protocol.ToolApprovalRiskWrite
 					}
-					var remaining []llm.ToolCall
-					for _, rIdx := range otherIndices[pos+1:] {
-						remaining = append(remaining, normCalls[rIdx])
-					}
+					remaining := append([]llm.ToolCall(nil), normCalls[idx+1:]...)
+					preExecuted := collectPreExecutedAfter(idx)
 					// Clear any active Shimmer status right before handing off to confirmation card.
 					emitStatus("")
 					execTarget := insp.ExecutionTarget
@@ -1231,6 +1271,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						ServiceLabel:              insp.ServiceLabel,
 						ToolCall:                  tc,
 						RemainingToolCalls:        remaining,
+						PreExecutedResults:        preExecuted,
 						HumanTitle:                insp.HumanTitle,
 						HumanFields:               insp.HumanFields,
 						RiskLevel:                 risk,
@@ -1336,15 +1377,14 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 
 			if len(res.PendingQuestions) > 0 && !res.IsError && execErr == nil {
-				flushReadyOutcomes()
-				var remaining []llm.ToolCall
-				for _, rIdx := range otherIndices[pos+1:] {
-					remaining = append(remaining, normCalls[rIdx])
-				}
+				flushReadyOutcomesBefore(idx)
+				remaining := append([]llm.ToolCall(nil), normCalls[idx+1:]...)
+				preExecuted := collectPreExecutedAfter(idx)
 				emitStatus("")
 				return nil, &PendingQuestion{
 					ToolCall:                  tc,
 					RemainingToolCalls:        remaining,
+					PreExecutedResults:        preExecuted,
 					Questions:                 res.PendingQuestions,
 					SystemPrefix:              req.SystemPrefix,
 					SystemDynamic:             req.SystemDynamic,
@@ -1369,26 +1409,26 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			if len(res.UIBlocks) > 0 {
 				uiBlocks = append(uiBlocks, res.UIBlocks...)
+				if req.OnUIBlocksChanged != nil {
+					req.OnUIBlocksChanged(ctx, append([]protocol.UIBlockDTO(nil), uiBlocks...))
+				}
 				for _, blk := range res.UIBlocks {
 					emit(protocol.SSEEventUIBlockAdded, protocol.SSEUIBlockAddedPayload{
 						MessageID: execCtx.AssistantMessageID,
 						Block:     blk,
 					})
 				}
-				if req.OnUIBlocksChanged != nil {
-					req.OnUIBlocksChanged(ctx, append([]protocol.UIBlockDTO(nil), uiBlocks...))
-				}
 			}
 
 			if res.HasTodoUpdate {
 				todoItems = append([]protocol.TodoItemDTO(nil), res.TodoItems...)
+				if req.OnTodoItemsChanged != nil {
+					req.OnTodoItemsChanged(ctx, append([]protocol.TodoItemDTO(nil), todoItems...))
+				}
 				emit(protocol.SSEEventTodoUpdated, protocol.SSETodoUpdatedPayload{
 					MessageID: execCtx.AssistantMessageID,
 					Items:     todoItems,
 				})
-				if req.OnTodoItemsChanged != nil {
-					req.OnTodoItemsChanged(ctx, append([]protocol.TodoItemDTO(nil), todoItems...))
-				}
 			}
 
 			// Owner Option A #5: Explicit tool_search activations are ALWAYS allowed to tail-append
@@ -2076,6 +2116,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ReasoningItems: stepReasoningItems,
 			})
 
+			wasForceFinal := forceFinalStep
 			rejectOthers := forceFinalStep || step == maxSteps
 			pending, pendingQ, canceled := executeToolBatch(step, stepText.String(), toolCalls, false, rejectOthers)
 			if canceled {
@@ -2135,7 +2176,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					PendingQuestion:           pendingQ,
 				}, nil
 			}
-			if step == maxSteps || (forceFinalStep && sentInCurrentSegment > 0) {
+			if step == maxSteps || (forceFinalStep && (sentInCurrentSegment > 0 || (wasForceFinal && sentBubbleCount > 0))) {
 				break
 			}
 			continue

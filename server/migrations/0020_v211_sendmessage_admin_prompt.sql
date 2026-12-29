@@ -9,7 +9,8 @@
 ALTER TABLE messages
     ADD COLUMN IF NOT EXISTS run_id       UUID    NULL,
     ADD COLUMN IF NOT EXISTS bubble_index INT     NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS is_carrier   BOOLEAN NOT NULL DEFAULT false;
+    ADD COLUMN IF NOT EXISTS is_carrier   BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS turn_outcome TEXT    NOT NULL DEFAULT '';
 
 DO $$
 BEGIN
@@ -25,6 +26,20 @@ BEGIN
         ALTER TABLE messages
             ADD CONSTRAINT chk_messages_bubble_index_nonneg
             CHECK (bubble_index >= 0);
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = current_schema()
+          AND t.relname = 'messages'
+          AND c.conname = 'chk_messages_turn_outcome'
+    ) THEN
+        ALTER TABLE messages
+            ADD CONSTRAINT chk_messages_turn_outcome
+            CHECK (turn_outcome IN ('', 'completed', 'stopped', 'failed'));
     END IF;
 END $$;
 

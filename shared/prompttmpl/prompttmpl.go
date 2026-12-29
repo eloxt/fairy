@@ -631,17 +631,26 @@ func isMarkdownHeadingLine(line string) bool {
 func foldEmptyProceduralSection(normalized string) string {
 	lines := strings.Split(normalized, "\n")
 	removed := make([]bool, len(lines))
+	placeholderLines := make([]int, 0, 2)
 	placeholderToken := "{{" + PlaceholderProceduralPreferences + "}}"
 
+	// Pass 1: mark every standalone empty {{procedural_preferences}} placeholder line removed
+	// first so consecutive duplicate placeholder lines under the same heading collapse cleanly.
 	for i, line := range lines {
-		if strings.TrimSpace(line) != placeholderToken {
-			continue
+		if strings.TrimSpace(line) == placeholderToken {
+			removed[i] = true
+			placeholderLines = append(placeholderLines, i)
 		}
-		removed[i] = true
+	}
 
-		// Check if there is any non-blank content after this placeholder before the next heading/EOF.
+	// Pass 2: for each removed placeholder line, if its section now has no remaining content
+	// after it and only a Markdown heading immediately before it, collapse that empty heading too.
+	for _, i := range placeholderLines {
 		hasFollowingContentInSection := false
 		for k := i + 1; k < len(lines); k++ {
+			if removed[k] {
+				continue
+			}
 			t := strings.TrimSpace(lines[k])
 			if t == "" {
 				continue
@@ -656,9 +665,9 @@ func foldEmptyProceduralSection(normalized string) string {
 			continue
 		}
 
-		// Look upward for an immediately preceding Markdown heading with no content in between.
+		// Look upward for an immediately preceding Markdown heading with no remaining content in between.
 		prevNonBlank := i - 1
-		for prevNonBlank >= 0 && strings.TrimSpace(lines[prevNonBlank]) == "" {
+		for prevNonBlank >= 0 && (removed[prevNonBlank] || strings.TrimSpace(lines[prevNonBlank]) == "") {
 			prevNonBlank--
 		}
 		if prevNonBlank >= 0 && isMarkdownHeadingLine(lines[prevNonBlank]) {

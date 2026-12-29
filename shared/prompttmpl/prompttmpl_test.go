@@ -288,6 +288,38 @@ func TestRenderTemplate_EmptyProceduralFoldsHeadingAndBlankLines(t *testing.T) {
 	}
 }
 
+func TestRenderTemplate_ConsecutiveDuplicateEmptyProceduralPlaceholdersFoldHeading(t *testing.T) {
+	tmpl := "# Core\nYou are {{bot_name}}.\n\n## Preferences\n{{procedural_preferences}}\n{{procedural_preferences}}\n\n## Date\n{{local_date}}"
+	vars := RenderVars{
+		BotName:               "Fairy",
+		LocalDate:             "2026-12-29",
+		ProceduralPreferences: "",
+	}
+	rendered, err := RenderTemplate(tmpl, vars)
+	if err != nil {
+		t.Fatalf("RenderTemplate duplicate empty placeholders: %v", err)
+	}
+	if strings.Contains(rendered, "## Preferences") {
+		t.Fatalf("heading above consecutive duplicate empty procedural placeholders must fold away:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "{{procedural_preferences}}") {
+		t.Fatalf("placeholders should not remain:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "## Date\n2026-12-29") {
+		t.Fatalf("subsequent section must be preserved:\n%s", rendered)
+	}
+
+	// Heading MUST be preserved when real content still follows duplicate empty placeholders.
+	tmplWithTrailing := "## Preferences\n{{procedural_preferences}}\n{{procedural_preferences}}\nAlways be concise."
+	renderedKeep, err := RenderTemplate(tmplWithTrailing, vars)
+	if err != nil {
+		t.Fatalf("RenderTemplate with trailing content: %v", err)
+	}
+	if !strings.Contains(renderedKeep, "## Preferences") || !strings.Contains(renderedKeep, "Always be concise.") {
+		t.Fatalf("heading with remaining body content must be preserved:\n%s", renderedKeep)
+	}
+}
+
 func TestSupportedPlaceholdersAndEstimateTokens(t *testing.T) {
 	specs := SupportedPlaceholders()
 	if len(specs) != 6 {

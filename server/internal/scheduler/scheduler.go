@@ -623,6 +623,8 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 		runStatus := protocol.ScheduleRunStatusSucceeded
 		checkStatus := store.ScheduleLastCheckAlerted
 		if res.SuppressedNoOutput {
+			// schedule_runs records granular "silent_no_output"; schedules.last_check_status intentionally
+			// stays "normal" per 0013 CHECK (last_check_status IN ('', 'normal', 'alerted', 'failed')).
 			runStatus = store.ScheduleRunStatusSilentNoOutput
 			checkStatus = store.ScheduleLastCheckNormal
 		} else if res.Status == protocol.MessageStatusAwaitingApproval {

@@ -642,3 +642,70 @@ func TestV211_AssemblerLogsContainZeroPromptPlaintext(t *testing.T) {
 		t.Fatalf("expected metadata-only pin log with sha256_prefix & reanchor_reason, got:\n%s", logged)
 	}
 }
+
+func TestV211_AssembleScheduledSetsReanchorReason(t *testing.T) {
+	st, _, asm, bot, model := setupContextEnv(t, nil)
+	ctx := stdctx.Background()
+	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+
+	// 1. Legacy unpinned open segment -> AssembleScheduled pins it and returns ReanchorReason="v211_initial_pin".
+	seg, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID: "sched-seg-1", BotID: bot.ID, UserID: "user-1", StartSeq: 1, EndSeq: 1, Status: store.TopicSegmentOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+	out1, err := asm.AssembleScheduled(ctx, AssembleScheduledInput{
+		UserID: "user-1", Bot: bot, Model: model, Title: "晨报", Instruction: "检查状态",
+		Timezone: "Asia/Shanghai", ScheduledFor: now, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("AssembleScheduled #1: %v", err)
+	}
+	if out1.ReanchorReason != "v211_initial_pin" {
+		t.Fatalf("expected ReanchorReason=v211_initial_pin on legacy segment, got %q", out1.ReanchorReason)
+	}
+
+	// 2. Steady-state pinned segment -> ReanchorReason must be empty.
+	out2, err := asm.AssembleScheduled(ctx, AssembleScheduledInput{
+		UserID: "user-1", Bot: bot, Model: model, Title: "晨报", Instruction: "检查状态",
+		Timezone: "Asia/Shanghai", ScheduledFor: now.Add(time.Hour), Now: now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("AssembleScheduled #2: %v", err)
+	}
+	if out2.ReanchorReason != "" {
+		t.Fatalf("expected empty ReanchorReason on already-pinned segment, got %q", out2.ReanchorReason)
+	}
+
+	// 3. Force-effective admin update -> AssembleScheduled re-anchors and returns ReanchorReason="admin_system_prompt_forced".
+	forcedTmpl := "You are {{bot_name}} forced-v2. send_message <fairy_status> <retrieved_context> {{procedural_preferences}}"
+	if _, err := st.SaveAdminSystemPromptConfig(ctx, store.AdminSystemPromptUpdate{
+		Template:         forcedTmpl,
+		IsDefault:        false,
+		ApplyImmediately: true,
+		SHA256Prefix:     prompttmpl.SHA256Prefix(forcedTmpl),
+		Now:              now.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveAdminSystemPromptConfig: %v", err)
+	}
+	asm.AdminSystemPromptProvider().Invalidate()
+
+	out3, err := asm.AssembleScheduled(ctx, AssembleScheduledInput{
+		UserID: "user-1", Bot: bot, Model: model, Title: "晨报", Instruction: "检查状态",
+		Timezone: "Asia/Shanghai", ScheduledFor: now.Add(2 * time.Hour), Now: now.Add(2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("AssembleScheduled #3: %v", err)
+	}
+	if out3.ReanchorReason != "admin_system_prompt_forced" {
+		t.Fatalf("expected ReanchorReason=admin_system_prompt_forced, got %q", out3.ReanchorReason)
+	}
+	if !strings.Contains(out3.SystemPrefix, "forced-v2") {
+		t.Fatalf("expected forced prompt in scheduled SystemPrefix, got:\n%s", out3.SystemPrefix)
+	}
+	reloadedSeg, err := st.GetTopicSegmentByID(ctx, "user-1", seg.ID)
+	if err != nil || reloadedSeg.SystemPromptVersion != 1 {
+		t.Fatalf("expected segment pinned to v1, got %+v err=%v", reloadedSeg, err)
+	}
+}

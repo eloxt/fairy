@@ -668,6 +668,14 @@ func (s *Service) isRunInterruptedOrFailed(ctx context.Context, runID string) bo
 	return false
 }
 
+func (s *Service) isMessageTurnInterruptedOrFailed(ctx context.Context, msg store.Message) bool {
+	switch strings.TrimSpace(msg.TurnOutcome) {
+	case string(protocol.MessageStatusStopped), string(protocol.MessageStatusFailed):
+		return true
+	}
+	return s.isRunInterruptedOrFailed(ctx, derefString(msg.RunID))
+}
+
 // RetryMessage retries generating an assistant reply for the bot's latest user turn
 // (accepting either the user message ID or any assistant bubble/carrier ID belonging to that turn),
 // atomically superseding all prior assistant bubbles/carriers of that turn without inserting a duplicate user message.
@@ -711,39 +719,6 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 		return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only user messages can be retried")
 	}
 
-	afterSeq := userMsg.Seq
-	subsequent, _, _, err := s.store.ListMessages(ctx, store.MessageListFilter{
-		UserID:          userID,
-		BotID:           botID,
-		AfterSeq:        &afterSeq,
-		Limit:           50,
-		ExcludeStatuses: []protocol.MessageStatus{protocol.MessageStatusSuperseded},
-	})
-	if err != nil {
-		return protocol.SendMessageResponse{}, err
-	}
-
-	var priorAssistant []store.Message
-	for _, m := range subsequent {
-		if m.Role == protocol.MessageRoleUser {
-			return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only the latest user message can be retried")
-		}
-		if m.Role == protocol.MessageRoleAssistant {
-			if m.Status == protocol.MessageStatusStreaming {
-				return protocol.SendMessageResponse{}, httpx.NewError(http.StatusConflict, protocol.ErrBotBusy, "this bot already has an active run in progress")
-			}
-			priorAssistant = append(priorAssistant, m)
-		}
-	}
-
-	if targetMsg.Role == protocol.MessageRoleUser &&
-		len(priorAssistant) == 1 &&
-		priorAssistant[0].Status == protocol.MessageStatusCompleted &&
-		!priorAssistant[0].IsCarrier &&
-		!s.isRunInterruptedOrFailed(ctx, derefString(priorAssistant[0].RunID)) {
-		return protocol.SendMessageResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "user message already has a completed assistant reply")
-	}
-
 	model, err := s.resolveBotModel(ctx, bot)
 	if err != nil {
 		return protocol.SendMessageResponse{}, err
@@ -758,12 +733,59 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 		return protocol.SendMessageResponse{}, err
 	}
 
+	// P1-4: Acquire bot single-flight lock BEFORE checking subsequent messages & retry eligibility
+	// to eliminate TOCTOU races with concurrent SendMessage calls.
 	runID := uuid.NewString()
 	if err := s.acquireSingleFlight(ctx, bot, runID); err != nil {
 		return protocol.SendMessageResponse{}, err
 	}
+	releaseLockOnErr := true
+	defer func() {
+		if releaseLockOnErr {
+			s.releaseSingleFlight(context.Background(), userID, botID, runID)
+		}
+	}()
+
+	validateSubsequent := func(subsequent []store.Message) ([]store.Message, error) {
+		var prior []store.Message
+		for _, m := range subsequent {
+			if m.Role == protocol.MessageRoleUser {
+				return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only the latest user message can be retried")
+			}
+			if m.Role == protocol.MessageRoleAssistant {
+				if m.Status == protocol.MessageStatusStreaming {
+					return nil, httpx.NewError(http.StatusConflict, protocol.ErrBotBusy, "this bot already has an active run in progress")
+				}
+				prior = append(prior, m)
+			}
+		}
+		if targetMsg.Role == protocol.MessageRoleUser &&
+			len(prior) == 1 &&
+			prior[0].Status == protocol.MessageStatusCompleted &&
+			!prior[0].IsCarrier &&
+			!s.isMessageTurnInterruptedOrFailed(ctx, prior[0]) {
+			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "user message already has a completed assistant reply")
+		}
+		return prior, nil
+	}
+
+	afterSeq := userMsg.Seq
+	subsequent, _, _, err := s.store.ListMessages(ctx, store.MessageListFilter{
+		UserID:          userID,
+		BotID:           botID,
+		AfterSeq:        &afterSeq,
+		Limit:           50,
+		ExcludeStatuses: []protocol.MessageStatus{protocol.MessageStatusSuperseded},
+	})
+	if err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
+	if _, err := validateSubsequent(subsequent); err != nil {
+		return protocol.SendMessageResponse{}, err
+	}
 
 	type supersededEvent struct {
+		seq int64
 		dto protocol.MessageDTO
 	}
 	type canceledApprovalEvent struct {
@@ -785,6 +807,22 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 
 	now := s.now()
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		// Re-verify inside the transaction that no newer user or streaming assistant message appeared.
+		txSubsequent, _, _, txErr := tx.ListMessages(ctx, store.MessageListFilter{
+			UserID:          userID,
+			BotID:           botID,
+			AfterSeq:        &afterSeq,
+			Limit:           50,
+			ExcludeStatuses: []protocol.MessageStatus{protocol.MessageStatusSuperseded},
+		})
+		if txErr != nil {
+			return txErr
+		}
+		priorAssistant, txErr := validateSubsequent(txSubsequent)
+		if txErr != nil {
+			return txErr
+		}
+
 		for _, prev := range priorAssistant {
 			canceledApps, txErr := tx.CancelPendingToolApprovalsByMessage(ctx, userID, bot.ID, prev.ID, now)
 			if txErr != nil {
@@ -838,16 +876,27 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 			}
 		}
 
-		var txErr error
+		beforeSupSeq, _ := tx.GetLatestSyncSeq(ctx, userID)
 		supersededIDs, txErr = tx.SupersedeTurnAssistantMessages(ctx, userID, bot.ID, userMsg.ID)
 		if txErr != nil {
 			return txErr
+		}
+		seqByMsgID := make(map[string]int64, len(supersededIDs))
+		if len(supersededIDs) > 0 {
+			if evts, _, lErr := tx.ListSyncEvents(ctx, userID, beforeSupSeq, len(supersededIDs)+10); lErr == nil {
+				for _, evt := range evts {
+					if evt.EntityType == protocol.SyncEntityMessage && evt.Op == protocol.SyncOpUpsert {
+						seqByMsgID[evt.EntityID] = evt.ChangeSeq
+					}
+				}
+			}
 		}
 		supSet := make(map[string]struct{}, len(supersededIDs))
 		for _, id := range supersededIDs {
 			supSet[id] = struct{}{}
 			if supMsg, gErr := tx.GetMessageByID(ctx, userID, bot.ID, id); gErr == nil {
 				supersededEvents = append(supersededEvents, supersededEvent{
+					seq: seqByMsgID[id],
 					dto: s.enrichMessageDTOWithStore(ctx, tx, supMsg),
 				})
 			}
@@ -865,23 +914,23 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 			}
 			supDTO := s.enrichMessageDTOWithStore(ctx, tx, updatedPrev)
 			rawSup, _ := json.Marshal(supDTO)
-			if _, sErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+			supSeq, sErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
 				UserID:     userID,
 				EntityType: protocol.SyncEntityMessage,
 				EntityID:   updatedPrev.ID,
 				Op:         protocol.SyncOpUpsert,
 				Payload:    rawSup,
-			}); sErr != nil {
+			})
+			if sErr != nil {
 				return sErr
 			}
 			supersededIDs = append(supersededIDs, updatedPrev.ID)
-			supersededEvents = append(supersededEvents, supersededEvent{dto: supDTO})
+			supersededEvents = append(supersededEvents, supersededEvent{seq: supSeq, dto: supDTO})
 		}
 
 		return tx.UpdateBotActiveRun(ctx, userID, bot.ID, &runID)
 	})
 	if err != nil {
-		s.releaseSingleFlight(context.Background(), userID, bot.ID, runID)
 		return protocol.SendMessageResponse{}, err
 	}
 
@@ -911,8 +960,9 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 	}
 	for _, ev := range supersededEvents {
 		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
-			Event:  protocol.UserEventMessageCreated,
-			UserID: userID,
+			Event:     protocol.UserEventMessageCreated,
+			UserID:    userID,
+			ChangeSeq: ev.seq,
 			Data: protocol.MessageCreatedEventData{
 				BotID:   bot.ID,
 				Message: ev.dto,
@@ -935,6 +985,7 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 	if effectiveTZ == "" {
 		effectiveTZ = ClientTimezoneFromContext(ctx)
 	}
+	releaseLockOnErr = false
 	s.launchRun(bot, model, userMsg, runID, true, effectiveTZ, ClientTimezoneFromContext(ctx), ClientInstanceIDFromContext(ctx), nil, nil, false)
 
 	return protocol.SendMessageResponse{
@@ -1858,6 +1909,9 @@ func (s *Service) finishTurnResult(
 			s.finalizeFailed(bgCtx, rs, bot, tracker, result, recallMeta, allMemEvents, err, deferredErrPayload, releaseLock, publishEvent)
 			return
 		}
+		if tracker.sendMessageMode && !anchorMsg.IsCarrier {
+			tracker.finalizeDanglingCarrier(bgCtx, &anchorMsg)
+		}
 		s.persistMessageToolSteps(bot.UserID, bot.ID, anchorMsg.ID, result.ToolSteps)
 		ttl := defaultChatApprovalTTL
 		if source == protocol.ToolApprovalSourceScheduled {
@@ -1870,6 +1924,9 @@ func (s *Service) finishTurnResult(
 		if err != nil {
 			s.finalizeFailed(bgCtx, rs, bot, tracker, result, recallMeta, allMemEvents, err, deferredErrPayload, releaseLock, publishEvent)
 			return
+		}
+		if tracker.sendMessageMode && !anchorMsg.IsCarrier {
+			tracker.finalizeDanglingCarrier(bgCtx, &anchorMsg)
 		}
 		s.persistMessageToolSteps(bot.UserID, bot.ID, anchorMsg.ID, result.ToolSteps)
 		s.finalizeAwaitingQuestion(bgCtx, rs, bot, userMsgID, tracker, anchorMsg, result, recallMeta, allMemEvents, topicSwitched, clientInstanceID, releaseLock, publishEvent)
@@ -1972,6 +2029,7 @@ func (s *Service) finishTurnResult(
 					}
 				}
 				lastBubble.Status = protocol.MessageStatusCompleted
+				lastBubble.TurnOutcome = string(protocol.MessageStatusStopped)
 				lastBubble.UpdatedAt = finNow
 				if updated, uErr := s.store.UpdateMessage(bgCtx, *lastBubble); uErr == nil {
 					*lastBubble = updated
@@ -2142,6 +2200,7 @@ func (s *Service) finishTurnResult(
 			tracker.finalizeDanglingCarrier(bgCtx, lastBubble)
 
 			lastBubble.Status = protocol.MessageStatusCompleted
+			lastBubble.TurnOutcome = string(protocol.MessageStatusCompleted)
 			lastBubble.RecallMeta = recallMeta
 			lastBubble.MemoryEvents = allMemEvents
 			lastBubble.ToolTraces = mergeToolTraces(lastBubble.ToolTraces, result.ToolTraces)
@@ -2408,6 +2467,7 @@ func (s *Service) finalizeFailed(
 				lastBubble.ToolTraces = mergeToolTraces(lastBubble.ToolTraces, result.ToolTraces)
 				lastBubble.Citations = mergeCitations(lastBubble.Citations, result.Citations)
 				lastBubble.Status = protocol.MessageStatusCompleted
+				lastBubble.TurnOutcome = string(protocol.MessageStatusFailed)
 				lastBubble.UpdatedAt = s.now()
 				if updated, uErr := s.store.UpdateMessage(ctx, *lastBubble); uErr == nil {
 					*lastBubble = updated

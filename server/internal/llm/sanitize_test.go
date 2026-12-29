@@ -172,3 +172,125 @@ func TestSanitizeChatMessages_DoesNotMutateInput(t *testing.T) {
 		t.Fatalf("input slice was mutated: %#v", in)
 	}
 }
+
+func TestSanitizeChatMessages_BackPrunesDanglingToolCallsAllProfiles(t *testing.T) {
+	raw := []ChatMessage{
+		{Role: RoleUser, Content: "执行操作"},
+		// Half-matched: tc_matched has RoleTool result, tc_dangling does not.
+		{
+			Role: RoleAssistant,
+			ToolCalls: []ToolCall{
+				{ID: "tc_matched", Name: "web_search", Arguments: json.RawMessage(`{"q":"ok"}`)},
+				{ID: "tc_dangling", Name: "write_file", Arguments: json.RawMessage(`{"path":"/tmp/x"}`)},
+			},
+		},
+		{Role: RoleTool, ToolResult: &ToolResult{CallID: "tc_matched", Name: "web_search", Content: `{"ok":true}`}},
+		// Completely unmatched hollow assistant tool call -> must be dropped entirely.
+		{
+			Role: RoleAssistant,
+			ToolCalls: []ToolCall{
+				{ID: "tc_orphan_only", Name: "write_file", Arguments: json.RawMessage(`{"path":"/tmp/y"}`)},
+			},
+		},
+		// Unmatched tool call with text -> tool call pruned, text kept.
+		{
+			Role:    RoleAssistant,
+			Content: "我再换个思路。",
+			ToolCalls: []ToolCall{
+				{ID: "tc_unmatched_with_text", Name: "web_search", Arguments: json.RawMessage(`{}`)},
+			},
+		},
+		{Role: RoleUser, Content: "继续"},
+		// Trailing dangling tool call at end of history -> dropped.
+		{
+			Role: RoleAssistant,
+			ToolCalls: []ToolCall{
+				{ID: "tc_trailing", Name: "web_search", Arguments: json.RawMessage(`{}`)},
+			},
+		},
+	}
+
+	profiles := []SanitizeProfile{
+		SanitizeProfileAnthropic,
+		SanitizeProfileOpenAIChat,
+		SanitizeProfileOpenAIResponses,
+		SanitizeProfileGemini,
+	}
+	for _, prof := range profiles {
+		t.Run(string(prof), func(t *testing.T) {
+			got := SanitizeChatMessages(raw, prof)
+			// Expected: user, assistant(only tc_matched), tool(tc_matched), assistant("我再换个思路。"), user("继续")
+			if len(got) != 5 {
+				t.Fatalf("profile %s: expected 5 messages, got %d: %#v", prof, len(got), got)
+			}
+			if len(got[1].ToolCalls) != 1 || got[1].ToolCalls[0].ID != "tc_matched" {
+				t.Fatalf("profile %s: expected dangling tc_dangling pruned, got %#v", prof, got[1].ToolCalls)
+			}
+			if got[2].Role != RoleTool || got[2].ToolResult.CallID != "tc_matched" {
+				t.Fatalf("profile %s: expected tool(tc_matched) at idx 2, got %#v", prof, got[2])
+			}
+			if got[3].Role != RoleAssistant || got[3].CombinedText() != "我再换个思路。" || len(got[3].ToolCalls) != 0 {
+				t.Fatalf("profile %s: expected text-only assistant at idx 3 with pruned tool calls, got %#v", prof, got[3])
+			}
+			if got[4].Role != RoleUser || got[4].Content != "继续" {
+				t.Fatalf("profile %s: expected trailing user message, got %#v", prof, got[4])
+			}
+		})
+	}
+}
+
+func TestProviderAdapters_AssistantCombinedTextAndWhitespaceTrim(t *testing.T) {
+	partsOnly := []ChatMessage{
+		{Role: RoleUser, Content: "hi"},
+		{
+			Role: RoleAssistant,
+			Parts: []ContentPart{
+				{Type: ContentPartText, Text: "来自 Parts 的第一段"},
+				{Type: ContentPartText, Text: "来自 Parts 的第二段"},
+			},
+		},
+	}
+
+	// OpenAI Chat must serialize Parts via CombinedText() instead of empty m.Content.
+	oai := buildOpenAIMessages("sys", partsOnly)
+	if len(oai) != 3 || oai[2]["content"] != "来自 Parts 的第一段\n\n来自 Parts 的第二段" {
+		t.Fatalf("openai chat must serialize assistant Parts via CombinedText(), got %#v", oai)
+	}
+
+	// OpenAI Responses must serialize Parts via CombinedText() into output_text.
+	resp := buildOpenAIResponsesInput(partsOnly)
+	foundText := ""
+	for _, item := range resp {
+		if item["type"] == "message" && item["role"] == "assistant" {
+			parts := item["content"].([]map[string]any)
+			if len(parts) > 0 {
+				foundText, _ = parts[0]["text"].(string)
+			}
+		}
+	}
+	if foundText != "来自 Parts 的第一段\n\n来自 Parts 的第二段" {
+		t.Fatalf("openai responses must serialize assistant Parts via CombinedText(), got %q (%#v)", foundText, resp)
+	}
+
+	// Anthropic must not emit whitespace-only text blocks alongside tool_use.
+	anth := buildAnthropicMessages([]ChatMessage{
+		{Role: RoleUser, Content: "go"},
+		{
+			Role:    RoleAssistant,
+			Content: "   \n\t  ",
+			ToolCalls: []ToolCall{{
+				ID:        "tc_1",
+				Name:      "web_search",
+				Arguments: json.RawMessage(`{"q":"a"}`),
+			}},
+		},
+		{Role: RoleTool, ToolResult: &ToolResult{CallID: "tc_1", Name: "web_search", Content: `{"ok":true}`}},
+	})
+	if len(anth) != 3 {
+		t.Fatalf("expected 3 anthropic turns, got %d: %#v", len(anth), anth)
+	}
+	blocks := anth[1]["content"].([]map[string]any)
+	if len(blocks) != 1 || blocks[0]["type"] != "tool_use" {
+		t.Fatalf("anthropic must omit whitespace-only text block before tool_use, got %#v", blocks)
+	}
+}

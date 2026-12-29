@@ -595,5 +595,5 @@ type Store interface {
 	CreateAssistantBubbleMessage(ctx context.Context, params CreateBubbleParams) (*Message, error)
 	SupersedeTurnAssistantMessages(ctx context.Context, userID, botID, parentUserMsgID string) ([]string, error)
 	ListTurnAssistantMessages(ctx context.Context, userID, botID, parentUserMsgID string) ([]Message, error)
-	UpdateTopicSegmentSystemPrompt(ctx context.Context, segmentID string, version int64, snapshot, hash string) error
+	UpdateTopicSegmentSystemPrompt(ctx context.Context, userID, segmentID string, version int64, snapshot, hash string) error
 }

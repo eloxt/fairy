@@ -26,6 +26,7 @@ type Message struct {
 	RunID               *string
 	BubbleIndex         int
 	IsCarrier           bool
+	TurnOutcome         string
 	RecallMeta          *protocol.RecallMetaDTO
 	MemoryEvents        []protocol.MemoryEventDTO
 	ToolTraces          []protocol.ToolTraceDTO

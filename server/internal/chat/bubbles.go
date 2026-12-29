@@ -304,7 +304,10 @@ func (t *turnBubbleTracker) ensureAnchor(ctx context.Context, carrierStatus prot
 		}
 		return fallback, nil
 	}
-	if t.resumeAnchorMsg != nil {
+	// In V2.11 SendMessageMode, never mutate a pre-pause bubble or carrier as a scratch anchor
+	// for post-resume artifacts; allocate a fresh carrier row that finalizeDanglingCarrier will
+	// migrate onto the next delivered bubble (or retain if the resumed segment ends with 0 bubbles).
+	if !t.sendMessageMode && t.resumeAnchorMsg != nil {
 		id := t.resumeAnchorMsg.ID
 		fallback := *t.resumeAnchorMsg
 		t.mu.Unlock()
