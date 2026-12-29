@@ -30,8 +30,9 @@ const (
 	conversationSearchAdjacentMaxRunes        = 160
 	conversationSearchExpandMaxRunes          = 2000
 	conversationSearchMinAdjacentBudget       = 40
-	conversationSearchAttachmentNameMaxRunes  = 80
-	conversationSearchExpandBeforeAfterCount  = 3
+	conversationSearchAttachmentNameMaxRunes = 80
+	conversationSearchMaxHitAttachments      = 5
+	conversationSearchExpandBeforeAfterCount = 3
 	conversationSearchEmbedTimeout            = 2 * time.Second
 	conversationSearchTruncatedSuffix         = "[已截断]"
 	conversationSearchDefaultTimezone         = "Asia/Shanghai"
@@ -274,52 +275,69 @@ func resolveExecTimezone(ctx context.Context, st store.Store, execCtx ExecutionC
 	return time.FixedZone("CST", 8*3600), conversationSearchDefaultTimezone
 }
 
-func parseStrictLocalDate(raw string, loc *time.Location) (time.Time, error) {
+func parseStrictCalendarDate(raw string) (time.Time, error) {
 	s := strings.TrimSpace(raw)
 	if len(s) != 10 {
 		return time.Time{}, fmt.Errorf("invalid date %q: expected strict YYYY-MM-DD format", raw)
 	}
-	t, err := time.ParseInLocation("2006-01-02", s, loc)
+	t, err := time.Parse("2006-01-02", s)
 	if err != nil || t.Format("2006-01-02") != s {
 		return time.Time{}, fmt.Errorf("invalid date %q: expected strict YYYY-MM-DD format", raw)
 	}
-	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc), nil
+	return t, nil
+}
+
+// startOfLocalDay returns the exact first existing instant of the calendar date (year, month, day)
+// in loc. On midnight spring-forward DST days (e.g. America/Havana where 00:00 jumps to 01:00),
+// Go's time.Date normalizes nonexistent 00:00 backward into the previous local day; stepping
+// forward by 1 minute lands on the exact first instant of the target local day (handling both
+// 60m and fractional DST transitions) while normal days take 0 iterations.
+func startOfLocalDay(year int, month time.Month, day int, loc *time.Location) time.Time {
+	norm := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+	y, m, d := norm.Date()
+	target := norm.Format("2006-01-02")
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	for t.Format("2006-01-02") < target {
+		t = t.Add(time.Minute)
+	}
+	return t
 }
 
 func parseLocalDateRange(fromRaw, toRaw string, loc *time.Location) (*time.Time, *time.Time, error) {
 	var (
-		fromLocal time.Time
-		toLocal   time.Time
-		hasFrom   bool
-		hasTo     bool
+		fromDate time.Time
+		toDate   time.Time
+		hasFrom  bool
+		hasTo    bool
 	)
 	if strings.TrimSpace(fromRaw) != "" {
-		t, err := parseStrictLocalDate(fromRaw, loc)
+		t, err := parseStrictCalendarDate(fromRaw)
 		if err != nil {
 			return nil, nil, fmt.Errorf("invalid 'from' date: %w", err)
 		}
-		fromLocal = t
+		fromDate = t
 		hasFrom = true
 	}
 	if strings.TrimSpace(toRaw) != "" {
-		t, err := parseStrictLocalDate(toRaw, loc)
+		t, err := parseStrictCalendarDate(toRaw)
 		if err != nil {
 			return nil, nil, fmt.Errorf("invalid 'to' date: %w", err)
 		}
-		toLocal = t
+		toDate = t
 		hasTo = true
 	}
-	if hasFrom && hasTo && fromLocal.After(toLocal) {
+	if hasFrom && hasTo && fromDate.After(toDate) {
 		return nil, nil, errors.New("invalid date range: 'from' must not be later than 'to'")
 	}
 	var fromUTC, toExclusiveUTC *time.Time
 	if hasFrom {
-		u := fromLocal.UTC()
+		u := startOfLocalDay(fromDate.Year(), fromDate.Month(), fromDate.Day(), loc).UTC()
 		fromUTC = &u
 	}
 	if hasTo {
-		// Half-open [fromLocal 00:00:00, toLocal+1d 00:00:00) handles DST transitions cleanly.
-		u := toLocal.AddDate(0, 0, 1).UTC()
+		// Half-open [startOfLocalDay(from), startOfLocalDay(to+1)) handles midnight spring-forward
+		// DST transitions (e.g. America/Havana 00:00->01:00) cleanly without shifting +1h into next day.
+		u := startOfLocalDay(toDate.Year(), toDate.Month(), toDate.Day()+1, loc).UTC()
 		toExclusiveUTC = &u
 	}
 	return fromUTC, toExclusiveUTC, nil
@@ -502,13 +520,14 @@ func (p *ConversationSearchProvider) executeSearch(
 		targetBotID = &bid
 		searchedScope = fmt.Sprintf("bot:%s", res.MatchedBot.Name)
 	} else if scope == "current_bot" {
-		if strings.TrimSpace(execCtx.BotID) != "" {
-			bid := strings.TrimSpace(execCtx.BotID)
-			targetBotID = &bid
+		bid := strings.TrimSpace(execCtx.BotID)
+		if bid == "" {
+			return conversationSearchErrorResult("missing current assistant context (bot_id) for scope='current_bot'; pass bot_name or scope='all_bots' explicitly"), nil
 		}
+		targetBotID = &bid
 		currentName := "current_bot"
 		for _, b := range userBots {
-			if b.ID == execCtx.BotID {
+			if b.ID == bid {
 				currentName = b.Name
 				break
 			}
@@ -662,7 +681,7 @@ func (p *ConversationSearchProvider) executeSearch(
 				Timestamp:   msg.CreatedAt.In(loc).Format("2006-01-02 15:04"),
 				Role:        string(msg.Role),
 				Snippet:     snippet,
-				Attachments: formatAttachmentPlaceholders(attMap[msg.ID]),
+				Attachments: formatMode1AttachmentPlaceholders(attMap[msg.ID]),
 			}
 			if pair, ok := adjByHitID[msg.ID]; ok {
 				if pair.before != nil {
@@ -857,14 +876,14 @@ func (p *ConversationSearchProvider) buildExpandedMessageResult(
 		}
 	}
 
-	for _, nm := range neighbors {
-		if rem < conversationSearchMinAdjacentBudget {
-			truncated = true
-			break
-		}
+	for idx, nm := range neighbors {
 		rawText := cleanConversationText(nm.Content)
 		if rawText == "" {
 			continue
+		}
+		if rem < conversationSearchMinAdjacentBudget {
+			truncated = true
+			break
 		}
 		rawAtts := formatAttachmentPlaceholders(attMap[nm.ID])
 		maxAttBudget := rem - conversationSearchMinAdjacentBudget/2
@@ -897,6 +916,9 @@ func (p *ConversationSearchProvider) buildExpandedMessageResult(
 			},
 		})
 		if nTextTrunc || rem == 0 {
+			if rem == 0 && hasRemainingNonEmptyMessages(neighbors, idx) {
+				truncated = true
+			}
 			break
 		}
 	}
@@ -1006,14 +1028,14 @@ func (p *ConversationSearchProvider) buildExpandedSegmentResult(
 				right--
 			}
 
-			for _, sm := range ordered {
-				if rem < conversationSearchMinAdjacentBudget {
-					truncated = true
-					break
-				}
+			for idx, sm := range ordered {
 				rawText := cleanConversationText(sm.Content)
 				if rawText == "" {
 					continue
+				}
+				if rem < conversationSearchMinAdjacentBudget {
+					truncated = true
+					break
 				}
 				rawAtts := formatAttachmentPlaceholders(attMap[sm.ID])
 				maxAttBudget := rem - conversationSearchMinAdjacentBudget/2
@@ -1045,6 +1067,27 @@ func (p *ConversationSearchProvider) buildExpandedSegmentResult(
 					},
 				})
 				if sTextTrunc || rem == 0 {
+					if rem == 0 && hasRemainingNonEmptyMessages(ordered, idx) {
+						truncated = true
+					}
+					break
+				}
+			}
+		}
+	} else if !truncated && (seg.EndSeq == 0 || seg.EndSeq >= seg.StartSeq) {
+		if probe, err := p.store.ListConversationSegmentSampleMessages(
+			ctx,
+			execCtx.UserID,
+			seg.BotID,
+			seg.StartSeq,
+			seg.EndSeq,
+			1,
+			0,
+			excl,
+		); err == nil {
+			for _, pm := range probe {
+				if cleanConversationText(pm.Content) != "" {
+					truncated = true
 					break
 				}
 			}
@@ -1273,7 +1316,7 @@ func formatAdjacentPreview(msg store.Message, atts []store.Attachment, maxRunes 
 	if cleaned == "" {
 		return ""
 	}
-	if placeholders := formatAttachmentPlaceholders(atts); len(placeholders) > 0 {
+	if placeholders := formatMode1AttachmentPlaceholders(atts); len(placeholders) > 0 {
 		cleaned = cleaned + " " + strings.Join(placeholders, " ")
 	}
 	full := string(msg.Role) + ": " + cleaned
@@ -1285,6 +1328,26 @@ func formatAdjacentPreview(msg store.Message, atts []store.Attachment, maxRunes 
 		return string(runes[:maxRunes])
 	}
 	return string(runes[:maxRunes-1]) + "…"
+}
+
+func hasRemainingNonEmptyMessages(msgs []store.Message, afterIdx int) bool {
+	for j := afterIdx + 1; j < len(msgs); j++ {
+		if cleanConversationText(msgs[j].Content) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func formatMode1AttachmentPlaceholders(atts []store.Attachment) []string {
+	all := formatAttachmentPlaceholders(atts)
+	if len(all) <= conversationSearchMaxHitAttachments {
+		return all
+	}
+	capped := make([]string, 0, conversationSearchMaxHitAttachments+1)
+	capped = append(capped, all[:conversationSearchMaxHitAttachments]...)
+	capped = append(capped, fmt.Sprintf("+%d 个附件", len(all)-conversationSearchMaxHitAttachments))
+	return capped
 }
 
 func formatAttachmentPlaceholders(atts []store.Attachment) []string {

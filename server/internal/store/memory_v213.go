@@ -49,7 +49,8 @@ func (m *MemoryStore) SearchConversationMessages(_ context.Context, filter Conve
 	defer unlock()
 
 	q := strings.TrimSpace(filter.Query)
-	if q == "" || strings.TrimSpace(filter.UserID) == "" {
+	userID := strings.TrimSpace(filter.UserID)
+	if q == "" || userID == "" {
 		return nil, nil
 	}
 	limit := filter.Limit
@@ -61,6 +62,7 @@ func (m *MemoryStore) SearchConversationMessages(_ context.Context, filter Conve
 		targetBotID = strings.TrimSpace(*filter.BotID)
 	}
 	qTokens := searchtok.TokenizeQuery(q)
+	qLower := strings.ToLower(q)
 
 	type cand struct {
 		msg     Message
@@ -70,7 +72,7 @@ func (m *MemoryStore) SearchConversationMessages(_ context.Context, filter Conve
 	cands := make([]cand, 0)
 	docs := make([]map[string]float64, 0)
 	for _, msg := range m.state.messages {
-		botName, ok := isValidConversationMessage(msg, m.state.bots, filter.UserID, filter.Exclude)
+		botName, ok := isValidConversationMessage(msg, m.state.bots, userID, filter.Exclude)
 		if !ok {
 			continue
 		}
@@ -97,15 +99,16 @@ func (m *MemoryStore) SearchConversationMessages(_ context.Context, filter Conve
 	hits := make([]MessageSearchHit, 0)
 	for _, c := range cands {
 		var score float64
-		if len(c.docFreq) > 0 && len(qTokens) > 0 {
+		if len(qTokens) == 0 {
+			// Pure symbol / wildcard / single-char query: match exact literal substring only
+			// (mirrors escaped Postgres `ILIKE $ilike ESCAPE '\'`).
+			if strings.Contains(strings.ToLower(c.msg.Content), qLower) {
+				score = 1.0
+			}
+		} else if len(c.docFreq) > 0 {
 			score = searchtok.ScoreLexicalMemoryStore(qTokens, c.docFreq, idf)
 		} else {
 			score = lexicalScore(c.msg.Content, q)
-		}
-		// Fallback to exact case-insensitive substring when tokenization yields no tokens
-		// (e.g. single-char symbol or unbackfilled message), matching Postgres ILIKE fallback.
-		if score <= 0 && len(qTokens) == 0 && strings.Contains(strings.ToLower(c.msg.Content), strings.ToLower(q)) {
-			score = 0.25
 		}
 		if score <= 0 {
 			continue
@@ -136,7 +139,8 @@ func (m *MemoryStore) SearchConversationTopicSegments(_ context.Context, filter 
 	unlock := m.lock()
 	defer unlock()
 
-	if strings.TrimSpace(filter.UserID) == "" {
+	userID := strings.TrimSpace(filter.UserID)
+	if userID == "" {
 		return nil, nil
 	}
 	topK := filter.TopK
@@ -150,6 +154,7 @@ func (m *MemoryStore) SearchConversationTopicSegments(_ context.Context, filter 
 	}
 	q := strings.TrimSpace(filter.Query)
 	qTokens := searchtok.TokenizeQuery(q)
+	qLower := strings.ToLower(q)
 
 	type segCand struct {
 		seg     TopicSegment
@@ -159,14 +164,14 @@ func (m *MemoryStore) SearchConversationTopicSegments(_ context.Context, filter 
 	cands := make([]segCand, 0)
 	docs := make([]map[string]float64, 0)
 	for _, seg := range m.state.topicSegments {
-		if seg.UserID != filter.UserID || seg.Status != TopicSegmentClosed {
+		if seg.UserID != userID || seg.Status != TopicSegmentClosed {
 			continue
 		}
 		if strings.TrimSpace(seg.Summary) == "" && len(seg.KeyEntities) == 0 {
 			continue
 		}
 		b, exists := m.state.bots[seg.BotID]
-		if !exists || b.UserID != filter.UserID || b.DeletedAt != nil {
+		if !exists || b.UserID != userID || b.DeletedAt != nil {
 			continue
 		}
 		if targetBotID != "" && seg.BotID != targetBotID {
@@ -207,16 +212,15 @@ func (m *MemoryStore) SearchConversationTopicSegments(_ context.Context, filter 
 		}
 		if q != "" {
 			var ls float64
-			if len(c.docFreq) > 0 && len(qTokens) > 0 {
+			if len(qTokens) == 0 {
+				combined := strings.ToLower(c.seg.Summary + " " + strings.Join(c.seg.KeyEntities, " "))
+				if strings.Contains(combined, qLower) {
+					ls = 1.0
+				}
+			} else if len(c.docFreq) > 0 {
 				ls = searchtok.ScoreLexicalMemoryStore(qTokens, c.docFreq, idf)
 			} else {
 				ls = lexicalScore(c.seg.Summary+" "+strings.Join(c.seg.KeyEntities, " "), q)
-			}
-			if ls <= 0 && len(qTokens) == 0 {
-				combined := strings.ToLower(c.seg.Summary + " " + strings.Join(c.seg.KeyEntities, " "))
-				if strings.Contains(combined, strings.ToLower(q)) {
-					ls = 0.25
-				}
 			}
 			if ls > 0 {
 				lexRank = append(lexRank, ranked{seg: c.seg, botName: c.botName, score: ls})
@@ -359,7 +363,7 @@ func (m *MemoryStore) ListConversationSegmentSampleMessages(_ context.Context, u
 
 	userID = strings.TrimSpace(userID)
 	botID = strings.TrimSpace(botID)
-	if userID == "" || botID == "" || (headLimit <= 0 && tailLimit <= 0) {
+	if userID == "" || botID == "" || (headLimit <= 0 && tailLimit <= 0) || (endSeq > 0 && startSeq > endSeq) {
 		return nil, nil
 	}
 

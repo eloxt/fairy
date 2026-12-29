@@ -147,6 +147,15 @@ func scanConversationTopicSegment(row pgx.Row) (TopicSegment, string, error) {
 	return seg, botName, nil
 }
 
+// escapePGILikePattern escapes backslash, percent, and underscore in strict order
+// so PostgreSQL `ILIKE $k ESCAPE '\'` matches the raw query literally without wildcard injection.
+func escapePGILikePattern(raw string) string {
+	escaped := strings.ReplaceAll(raw, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `%`, `\%`)
+	escaped = strings.ReplaceAll(escaped, `_`, `\_`)
+	return "%" + escaped + "%"
+}
+
 func buildSearchConversationMessagesSQL(filter ConversationMessageSearchFilter, rawQ, tsq string, scanLimit int) (string, []any, bool) {
 	userID := strings.TrimSpace(filter.UserID)
 	if _, err := uuid.Parse(userID); err != nil {
@@ -162,8 +171,8 @@ func buildSearchConversationMessagesSQL(filter ConversationMessageSearchFilter, 
 
 	// Security invariant: m.user_id = $1::uuid is ALWAYS the first WHERE predicate.
 	clauses := []string{"m.user_id = $1::uuid"}
-	args := []any{userID, rawQ, tsq}
-	idx := 4
+	args := []any{userID}
+	idx := 2
 
 	validClauses, validArgs, nextIdx := buildValidConversationMessageClauses(idx, filter.Exclude)
 	clauses = append(clauses, validClauses...)
@@ -186,28 +195,50 @@ func buildSearchConversationMessagesSQL(filter ConversationMessageSearchFilter, 
 		idx++
 	}
 
-	clauses = append(clauses, `(
-		(m.search_tsv IS NOT NULL AND $3 <> '' AND m.search_tsv @@ to_tsquery('simple', NULLIF($3, '')))
-		OR ((m.search_tsv IS NULL OR $3 = '') AND (
-			to_tsvector('simple', m.content) @@ plainto_tsquery('simple', $2)
-			OR m.content ILIKE '%' || $2 || '%'
-			OR m.content % $2
-		))
-	)`)
-
-	limitParam := idx
-	args = append(args, scanLimit)
-
-	sqlStr := `SELECT ` + conversationMessageSelectCols + `, b.name,
-		CASE
-			WHEN m.search_tsv IS NOT NULL AND $3 <> '' THEN
-				ts_rank_cd(m.search_tsv, to_tsquery('simple', NULLIF($3, '')), 32)
+	rawParam := idx
+	ilikeParam := idx + 1
+	ilikeEsc := escapePGILikePattern(rawQ)
+	var (
+		scoreExpr  string
+		limitParam int
+	)
+	if tsq != "" {
+		tsqParam := idx + 2
+		limitParam = idx + 3
+		args = append(args, rawQ, ilikeEsc, tsq, scanLimit)
+		clauses = append(clauses, fmt.Sprintf(`(
+			(m.search_tsv IS NOT NULL AND m.search_tsv @@ to_tsquery('simple', $%d))
+			OR (m.search_tsv IS NULL AND (
+				to_tsvector('simple', m.content) @@ plainto_tsquery('simple', $%d)
+				OR m.content ILIKE $%d ESCAPE '\'
+				OR m.content %% $%d
+			))
+		)`, tsqParam, rawParam, ilikeParam, rawParam))
+		scoreExpr = fmt.Sprintf(`CASE
+			WHEN m.search_tsv IS NOT NULL THEN
+				ts_rank_cd(m.search_tsv, to_tsquery('simple', $%d), 32)
 			ELSE
 				GREATEST(
-					ts_rank(to_tsvector('simple', m.content), plainto_tsquery('simple', $2)),
-					similarity(m.content, $2)
+					ts_rank(to_tsvector('simple', m.content), plainto_tsquery('simple', $%d)),
+					similarity(m.content, $%d)
 				)
-		END AS score
+		END AS score`, tsqParam, rawParam, rawParam)
+	} else {
+		limitParam = idx + 2
+		args = append(args, rawQ, ilikeEsc, scanLimit)
+		clauses = append(clauses, fmt.Sprintf(`(
+			to_tsvector('simple', m.content) @@ plainto_tsquery('simple', $%d)
+			OR m.content ILIKE $%d ESCAPE '\'
+			OR m.content %% $%d
+		)`, rawParam, ilikeParam, rawParam))
+		scoreExpr = fmt.Sprintf(`GREATEST(
+			ts_rank(to_tsvector('simple', m.content), plainto_tsquery('simple', $%d)),
+			similarity(m.content, $%d)
+		) AS score`, rawParam, rawParam)
+	}
+
+	sqlStr := `SELECT ` + conversationMessageSelectCols + `, b.name,
+		` + scoreExpr + `
 	FROM messages m
 	JOIN bots b ON b.id = m.bot_id AND b.user_id = $1::uuid AND b.deleted_at IS NULL
 	WHERE ` + strings.Join(clauses, " AND ") +
@@ -241,6 +272,7 @@ func (s *PostgresStore) SearchConversationMessages(ctx context.Context, filter C
 	defer rows.Close()
 
 	var hits []MessageSearchHit
+	qLower := strings.ToLower(q)
 	for rows.Next() {
 		var botName string
 		var score float64
@@ -248,7 +280,14 @@ func (s *PostgresStore) SearchConversationMessages(ctx context.Context, filter C
 		if scanErr != nil {
 			return nil, scanErr
 		}
-		if !pgRowMeetsMinCoverage(q, qTokens, msg.Content, searchtok.DefaultDocMaxRunes) {
+		if tsq == "" {
+			// When query yields no search tokens (pure symbols, wildcards like "%", "_", "5%", "\"),
+			// enforce exact literal substring match symmetrically with MemoryStore so plainto_tsquery
+			// stripping symbols (e.g. "5%" -> '5') never causes false positives.
+			if !strings.Contains(strings.ToLower(msg.Content), qLower) {
+				continue
+			}
+		} else if !pgRowMeetsMinCoverage(q, qTokens, msg.Content, searchtok.DefaultDocMaxRunes) {
 			continue
 		}
 		hits = append(hits, MessageSearchHit{
@@ -335,29 +374,55 @@ func buildSearchConversationTopicSegmentsLexicalSQL(filter ConversationSegmentSe
 	clauses := append([]string(nil), baseClauses...)
 	args := append([]any(nil), baseArgs...)
 	rawParam := nextIdx
-	tsqParam := nextIdx + 1
-	limitParam := nextIdx + 2
-	clauses = append(clauses,
-		"(ts.summary <> '' OR COALESCE(cardinality(ts.key_entities), 0) > 0)",
-		fmt.Sprintf(`(
-			(ts.search_tsv IS NOT NULL AND $%d <> '' AND ts.search_tsv @@ to_tsquery('simple', NULLIF($%d, '')))
-			OR ((ts.search_tsv IS NULL OR $%d = '') AND (
-				to_tsvector('simple', ts.summary) @@ plainto_tsquery('simple', $%d)
-				OR ts.summary ILIKE '%%' || $%d || '%%'
+	ilikeParam := nextIdx + 1
+	ilikeEsc := escapePGILikePattern(rawQ)
+
+	clauses = append(clauses, "(ts.summary <> '' OR COALESCE(cardinality(ts.key_entities), 0) > 0)")
+
+	var (
+		orderScore string
+		limitParam int
+	)
+	if tsq != "" {
+		tsqParam := nextIdx + 2
+		limitParam = nextIdx + 3
+		args = append(args, rawQ, ilikeEsc, tsq, scanLimit)
+		clauses = append(clauses, fmt.Sprintf(`(
+			(ts.search_tsv IS NOT NULL AND ts.search_tsv @@ to_tsquery('simple', $%d))
+			OR (ts.search_tsv IS NULL AND (
+				to_tsvector('simple', ts.summary || ' ' || COALESCE(array_to_string(ts.key_entities, ' '), '')) @@ plainto_tsquery('simple', $%d)
+				OR ts.summary ILIKE $%d ESCAPE '\'
+				OR COALESCE(array_to_string(ts.key_entities, ' '), '') ILIKE $%d ESCAPE '\'
 				OR ts.summary %% $%d
 			))
-		)`, tsqParam, tsqParam, tsqParam, rawParam, rawParam, rawParam),
-	)
-	args = append(args, rawQ, tsq, scanLimit)
+		)`, tsqParam, rawParam, ilikeParam, ilikeParam, rawParam))
+		orderScore = fmt.Sprintf(`CASE
+			WHEN ts.search_tsv IS NOT NULL THEN ts_rank_cd(ts.search_tsv, to_tsquery('simple', $%d), 32)
+			ELSE GREATEST(
+				ts_rank(to_tsvector('simple', ts.summary || ' ' || COALESCE(array_to_string(ts.key_entities, ' '), '')), plainto_tsquery('simple', $%d)),
+				similarity(ts.summary, $%d)
+			)
+		END`, tsqParam, rawParam, rawParam)
+	} else {
+		limitParam = nextIdx + 2
+		args = append(args, rawQ, ilikeEsc, scanLimit)
+		clauses = append(clauses, fmt.Sprintf(`(
+			to_tsvector('simple', ts.summary || ' ' || COALESCE(array_to_string(ts.key_entities, ' '), '')) @@ plainto_tsquery('simple', $%d)
+			OR ts.summary ILIKE $%d ESCAPE '\'
+			OR COALESCE(array_to_string(ts.key_entities, ' '), '') ILIKE $%d ESCAPE '\'
+			OR ts.summary %% $%d
+		)`, rawParam, ilikeParam, ilikeParam, rawParam))
+		orderScore = fmt.Sprintf(`GREATEST(
+			ts_rank(to_tsvector('simple', ts.summary || ' ' || COALESCE(array_to_string(ts.key_entities, ' '), '')), plainto_tsquery('simple', $%d)),
+			similarity(ts.summary, $%d)
+		)`, rawParam, rawParam)
+	}
 
 	sqlStr := `SELECT ` + conversationSegmentSelectCols + `, b.name
 	FROM topic_segments ts
 	JOIN bots b ON b.id = ts.bot_id AND b.user_id = $1::uuid AND b.deleted_at IS NULL
 	WHERE ` + strings.Join(clauses, " AND ") +
-		fmt.Sprintf(` ORDER BY CASE
-			WHEN ts.search_tsv IS NOT NULL AND $%d <> '' THEN ts_rank_cd(ts.search_tsv, to_tsquery('simple', NULLIF($%d, '')), 32)
-			ELSE GREATEST(ts_rank(to_tsvector('simple', ts.summary), plainto_tsquery('simple', $%d)), similarity(ts.summary, $%d))
-		END DESC, ts.updated_at DESC, ts.id ASC LIMIT $%d`, tsqParam, tsqParam, rawParam, rawParam, limitParam)
+		fmt.Sprintf(` ORDER BY %s DESC, ts.updated_at DESC, ts.id ASC LIMIT $%d`, orderScore, limitParam)
 	return sqlStr, args, true
 }
 
@@ -413,6 +478,7 @@ func (s *PostgresStore) SearchConversationTopicSegments(ctx context.Context, fil
 			return nil, err
 		}
 		rank := 0
+		rawQLower := strings.ToLower(rawQ)
 		for rows.Next() {
 			seg, botName, scanErr := scanConversationTopicSegment(rows)
 			if scanErr != nil {
@@ -423,7 +489,11 @@ func (s *PostgresStore) SearchConversationTopicSegments(ctx context.Context, fil
 			if len(seg.KeyEntities) > 0 {
 				docText = strings.TrimSpace(docText + " " + strings.Join(seg.KeyEntities, " "))
 			}
-			if !pgRowMeetsMinCoverage(rawQ, qTokens, docText, searchtok.DefaultDocMaxRunes) {
+			if tsq == "" {
+				if !strings.Contains(strings.ToLower(docText), rawQLower) {
+					continue
+				}
+			} else if !pgRowMeetsMinCoverage(rawQ, qTokens, docText, searchtok.DefaultDocMaxRunes) {
 				continue
 			}
 			rank++
@@ -623,7 +693,7 @@ func buildListConversationSegmentSampleMessagesSQL(userID, botID string, startSe
 	if _, err := uuid.Parse(botID); err != nil {
 		return "", nil, false
 	}
-	if limit <= 0 {
+	if limit <= 0 || (endSeq > 0 && startSeq > endSeq) {
 		return "", nil, false
 	}
 
@@ -658,7 +728,7 @@ func buildListConversationSegmentSampleMessagesSQL(userID, botID string, startSe
 }
 
 func (s *PostgresStore) ListConversationSegmentSampleMessages(ctx context.Context, userID, botID string, startSeq, endSeq int64, headLimit, tailLimit int, excl ConversationMessageExclusion) ([]Message, error) {
-	if headLimit <= 0 && tailLimit <= 0 {
+	if (headLimit <= 0 && tailLimit <= 0) || (endSeq > 0 && startSeq > endSeq) {
 		return nil, nil
 	}
 	queryEnd := func(limit int, fromHead bool) ([]Message, error) {

@@ -410,4 +410,90 @@ func TestV213_ExcludesInvalidStatusesBlankCurrentTurnAndDeletedBots(t *testing.T
 	if len(samples) != 2 || samples[0].ID != m1.ID || samples[1].ID != mValid.ID {
 		t.Fatalf("expected samples=[m1, mValid], got %+v", samples)
 	}
+
+	// Short-circuit when startSeq > endSeq (>0).
+	emptySamples, err := st.ListConversationSegmentSampleMessages(ctx, u1, activeBot.ID, 50, 10, 3, 3, excl)
+	if err != nil || len(emptySamples) != 0 {
+		t.Fatalf("expected empty slice when startSeq > endSeq, got %+v err=%v", emptySamples, err)
+	}
+}
+
+// R1 [P1-1][P2-2][P2-9]: Wildcard literal queries ("%", "_", "5%", "\") zero false positives + UserID whitespace trimming.
+func TestV213_WildcardLiteralMatchingAndUserIDTrimming(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	u1 := uuid.NewString()
+	bot, _ := st.CreateBot(ctx, Bot{ID: uuid.NewString(), UserID: u1, Name: "Fairy"})
+
+	// Non-matching message containing standalone "5" and normal text (must NOT match "%", "_", "5%", or "\").
+	mPlain, _ := st.CreateMessage(ctx, Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleUser,
+		Content: "第 5 天完成全部常规任务，无特殊通配符",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	mPct, _ := st.CreateMessage(ctx, Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleAssistant,
+		Content: "今年目标增长率 5% 已确认",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	mUnder, _ := st.CreateMessage(ctx, Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleUser,
+		Content: "环境变量名 foo_bar 需保持小写",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	mSlash, _ := st.CreateMessage(ctx, Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleUser,
+		Content: `Windows 路径是 C:\temp\logs`,
+		Status:  protocol.MessageStatusCompleted,
+	})
+
+	now := time.Now().UTC()
+	segPlain, _ := st.CreateTopicSegment(ctx, TopicSegment{
+		BotID: bot.ID, UserID: u1, StartSeq: 1, EndSeq: 1,
+		Summary: "第 5 天常规讨论总结", KeyEntities: []string{"日程"},
+		Status: TopicSegmentClosed, EndedAt: &now,
+	})
+	segSpecial, _ := st.CreateTopicSegment(ctx, TopicSegment{
+		BotID: bot.ID, UserID: u1, StartSeq: 2, EndSeq: 4,
+		Summary: "财务增长率 5% 与 Windows 路径记录", KeyEntities: []string{"foo_bar", `C:\temp`},
+		Status: TopicSegmentClosed, EndedAt: &now,
+	})
+	_ = mPlain
+	_ = segPlain
+
+	for _, tc := range []struct {
+		query     string
+		wantMsgID string
+		wantSegID string
+	}{
+		{query: "%", wantMsgID: mPct.ID, wantSegID: segSpecial.ID},
+		{query: "5%", wantMsgID: mPct.ID, wantSegID: segSpecial.ID},
+		{query: "_", wantMsgID: mUnder.ID, wantSegID: segSpecial.ID},
+		{query: `\`, wantMsgID: mSlash.ID, wantSegID: segSpecial.ID},
+	} {
+		// Also pass whitespace-padded UserID to assert [P2-2] trimming symmetry.
+		msgHits, err := st.SearchConversationMessages(ctx, ConversationMessageSearchFilter{
+			UserID: "  " + u1 + "  ",
+			Query:  tc.query,
+			Limit:  10,
+		})
+		if err != nil {
+			t.Fatalf("SearchConversationMessages(%q): %v", tc.query, err)
+		}
+		if len(msgHits) != 1 || msgHits[0].Message.ID != tc.wantMsgID {
+			t.Fatalf("query %q: expected single exact message %s (0 false hits), got %+v", tc.query, tc.wantMsgID, msgHits)
+		}
+
+		segHits, err := st.SearchConversationTopicSegments(ctx, ConversationSegmentSearchFilter{
+			UserID: "  " + u1 + "  ",
+			Query:  tc.query,
+			TopK:   10,
+		})
+		if err != nil {
+			t.Fatalf("SearchConversationTopicSegments(%q): %v", tc.query, err)
+		}
+		if len(segHits) != 1 || segHits[0].Segment.ID != tc.wantSegID {
+			t.Fatalf("query %q: expected single exact segment %s (0 false hits), got %+v", tc.query, tc.wantSegID, segHits)
+		}
+	}
 }

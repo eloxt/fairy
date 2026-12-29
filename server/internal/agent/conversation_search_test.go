@@ -747,3 +747,265 @@ func TestSearchConversations_ZeroHitsHonestResponseAndCrossBotHint(t *testing.T)
 		t.Fatalf("expected no cross-bot hint when already searching all_bots: %s", resAll.Content)
 	}
 }
+
+// R1 [P2-5][P2-8]: Mode 1 single hit caps attachments at 5 + "+N 个附件".
+func TestSearchConversations_Mode1CapsSingleHitAttachments(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	u1 := uuid.NewString()
+	bot, _ := st.CreateBot(ctx, store.Bot{ID: uuid.NewString(), UserID: u1, Name: "Fairy"})
+
+	msg, _ := st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleUser,
+		Content: "批量上传了十个合同附件请帮我归档",
+		Status:  protocol.MessageStatusCompleted,
+	})
+	for i := 1; i <= 10; i++ {
+		if _, err := st.CreateAttachment(ctx, store.Attachment{
+			UserID:    u1,
+			BotID:     bot.ID,
+			MessageID: &msg.ID,
+			Kind:      protocol.AttachmentKindDocument,
+			Filename:  fmt.Sprintf("contract-%02d.pdf", i),
+			MIMEType:  "application/pdf",
+			Status:    protocol.AttachmentStatusAttached,
+		}); err != nil {
+			t.Fatalf("CreateAttachment %d: %v", i, err)
+		}
+	}
+
+	p := NewConversationSearchProvider(st, nil)
+	res := mustExecConvSearch(t, p, ExecutionContext{UserID: u1, BotID: bot.ID}, `{"query":"合同附件"}`)
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", res.Content)
+	}
+	out := decodeJSONMap(t, res.Content)
+	hits := out["hits"].([]any)
+	if len(hits) != 1 {
+		t.Fatalf("expected 1 hit, got %d", len(hits))
+	}
+	atts := hits[0].(map[string]any)["attachments"].([]any)
+	if len(atts) != 6 {
+		t.Fatalf("expected 5 attachments + overflow marker (6 entries), got %d: %v", len(atts), atts)
+	}
+	for i := 0; i < 5; i++ {
+		s := atts[i].(string)
+		if !strings.HasPrefix(s, "[附件: ") || !strings.HasSuffix(s, "]") {
+			t.Fatalf("expected attachment placeholder at idx %d, got %q", i, s)
+		}
+	}
+	if atts[5].(string) != "+5 个附件" {
+		t.Fatalf("expected 6th entry '+5 个附件', got %q", atts[5].(string))
+	}
+}
+
+// R1 [P2-4][P2-8]: Mode 2 exact 2,000-rune boundary with remaining neighbors/samples and 1970-rune segment summary.
+func TestSearchConversations_Mode2ExactBoundaryAndSummarySkipTruncation(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	u1 := uuid.NewString()
+	bot, _ := st.CreateBot(ctx, store.Bot{ID: uuid.NewString(), UserID: u1, Name: "Fairy"})
+
+	// Case 1: Message expand where anchor (1500 runes) + nearest neighbor (500 runes) fills 2,000 runes exactly (rem==0)
+	// while another non-empty neighbor remains -> must set truncated=true.
+	_, _ = st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleUser,
+		Content: strings.Repeat("甲", 120), Status: protocol.MessageStatusCompleted,
+	})
+	_, _ = st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleAssistant,
+		Content: strings.Repeat("乙", 500), Status: protocol.MessageStatusCompleted,
+	})
+	anchor, _ := st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleUser,
+		Content: strings.Repeat("丙", 1500), Status: protocol.MessageStatusCompleted,
+	})
+	_, _ = st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleAssistant,
+		Content: strings.Repeat("丁", 120), Status: protocol.MessageStatusCompleted,
+	})
+
+	p := NewConversationSearchProvider(st, nil)
+	resMsg := mustExecConvSearch(t, p, ExecutionContext{UserID: u1, BotID: bot.ID}, fmt.Sprintf(`{"expand_id":"%s"}`, anchor.ID))
+	outMsg := decodeJSONMap(t, resMsg.Content)
+	if outMsg["truncated"] != true {
+		t.Fatalf("expected truncated=true when rem==0 and remaining non-empty neighbors exist, got %s", resMsg.Content)
+	}
+	totalMsgRunes := 0
+	for _, item := range outMsg["messages"].([]any) {
+		m := item.(map[string]any)
+		totalMsgRunes += utf8.RuneCountInString(m["content"].(string))
+	}
+	if totalMsgRunes > conversationSearchExpandMaxRunes {
+		t.Fatalf("message expand exceeded 2000 runes: %d", totalMsgRunes)
+	}
+
+	// Case 2: Topic segment where summary takes 1970 runes (rem=30 < 40 so samples skipped), with valid messages present -> truncated=true.
+	now := time.Now().UTC()
+	segWithSamples, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID: bot.ID, UserID: u1, StartSeq: 1, EndSeq: 4,
+		Summary: strings.Repeat("摘", 1970),
+		Status:  store.TopicSegmentClosed,
+		EndedAt: &now,
+	})
+	resSegSkip := mustExecConvSearch(t, p, ExecutionContext{UserID: u1, BotID: bot.ID}, fmt.Sprintf(`{"expand_id":"%s"}`, segWithSamples.ID))
+	outSegSkip := decodeJSONMap(t, resSegSkip.Content)
+	if outSegSkip["truncated"] != true {
+		t.Fatalf("expected truncated=true when 1970-rune summary skips existing valid samples, got %s", resSegSkip.Content)
+	}
+	if samples, ok := outSegSkip["sample_messages"]; ok && samples != nil && len(samples.([]any)) != 0 {
+		t.Fatalf("expected no sample_messages included when rem<40, got %v", samples)
+	}
+
+	// Case 2b: Same 1970-rune summary on a segment with NO valid messages -> truncated=false.
+	segNoSamples, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID: bot.ID, UserID: u1, StartSeq: 900, EndSeq: 910,
+		Summary: strings.Repeat("空", 1970),
+		Status:  store.TopicSegmentClosed,
+		EndedAt: &now,
+	})
+	resSegNoSamples := mustExecConvSearch(t, p, ExecutionContext{UserID: u1, BotID: bot.ID}, fmt.Sprintf(`{"expand_id":"%s"}`, segNoSamples.ID))
+	outSegNoSamples := decodeJSONMap(t, resSegNoSamples.Content)
+	if outSegNoSamples["truncated"] != false {
+		t.Fatalf("expected truncated=false when segment has no valid sample messages to skip, got %s", resSegNoSamples.Content)
+	}
+
+	// Case 3: Topic segment where summary (1500) + first sample (500) fills 2,000 runes exactly (rem==0) while more samples exist -> truncated=true.
+	botSeg, _ := st.CreateBot(ctx, store.Bot{ID: uuid.NewString(), UserID: u1, Name: "SegBot"})
+	s1, _ := st.CreateMessage(ctx, store.Message{
+		BotID: botSeg.ID, UserID: u1, Role: protocol.MessageRoleUser,
+		Content: strings.Repeat("首", 500), Status: protocol.MessageStatusCompleted,
+	})
+	s2, _ := st.CreateMessage(ctx, store.Message{
+		BotID: botSeg.ID, UserID: u1, Role: protocol.MessageRoleAssistant,
+		Content: strings.Repeat("尾", 100), Status: protocol.MessageStatusCompleted,
+	})
+	segExact, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		BotID: botSeg.ID, UserID: u1, StartSeq: s1.Seq, EndSeq: s2.Seq,
+		Summary: strings.Repeat("总", 1500),
+		Status:  store.TopicSegmentClosed,
+		EndedAt: &now,
+	})
+	resSegExact := mustExecConvSearch(t, p, ExecutionContext{UserID: u1, BotID: botSeg.ID}, fmt.Sprintf(`{"expand_id":"%s"}`, segExact.ID))
+	outSegExact := decodeJSONMap(t, resSegExact.Content)
+	if outSegExact["truncated"] != true {
+		t.Fatalf("expected truncated=true when segment sample hits rem==0 with remaining samples, got %s", resSegExact.Content)
+	}
+}
+
+// R1 [P2-8]: Mode 2 expand with 20+ long-filename attachments must stay strictly <= 2,000 runes.
+func TestSearchConversations_Mode2ManyLongAttachmentsCappedUnder2000Runes(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	u1 := uuid.NewString()
+	bot, _ := st.CreateBot(ctx, store.Bot{ID: uuid.NewString(), UserID: u1, Name: "Fairy"})
+
+	msg, _ := st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleUser,
+		Content: strings.Repeat("正文内容", 150), // 600 runes
+		Status:  protocol.MessageStatusCompleted,
+	})
+	for i := 0; i < 25; i++ {
+		longName := fmt.Sprintf("attachment_%02d_%s.pdf", i, strings.Repeat("超长文件名片段", 20))
+		if _, err := st.CreateAttachment(ctx, store.Attachment{
+			UserID: u1, BotID: bot.ID, MessageID: &msg.ID,
+			Kind: protocol.AttachmentKindDocument, Filename: longName,
+			MIMEType: "application/pdf", Status: protocol.AttachmentStatusAttached,
+		}); err != nil {
+			t.Fatalf("CreateAttachment %d: %v", i, err)
+		}
+	}
+
+	p := NewConversationSearchProvider(st, nil)
+	res := mustExecConvSearch(t, p, ExecutionContext{UserID: u1, BotID: bot.ID}, fmt.Sprintf(`{"expand_id":"%s"}`, msg.ID))
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", res.Content)
+	}
+	out := decodeJSONMap(t, res.Content)
+	if out["truncated"] != true {
+		t.Fatalf("expected truncated=true for 25 long attachments, got %s", res.Content)
+	}
+	totalRunes := 0
+	for _, item := range out["messages"].([]any) {
+		m := item.(map[string]any)
+		totalRunes += utf8.RuneCountInString(m["content"].(string))
+		if rawAtts, ok := m["attachments"]; ok && rawAtts != nil {
+			for _, a := range rawAtts.([]any) {
+				totalRunes += utf8.RuneCountInString(a.(string))
+			}
+		}
+	}
+	if totalRunes > conversationSearchExpandMaxRunes {
+		t.Fatalf("expected total runes (content+attachments) <= %d, got %d", conversationSearchExpandMaxRunes, totalRunes)
+	}
+}
+
+// R1 [P2-7][P2-8]: scope="current_bot" with empty execCtx.BotID must error instead of silently searching all bots.
+func TestSearchConversations_CurrentBotEmptyBotIDReturnsError(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	u1 := uuid.NewString()
+	bot, _ := st.CreateBot(ctx, store.Bot{ID: uuid.NewString(), UserID: u1, Name: "Fairy"})
+	_, _ = st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: u1, Role: protocol.MessageRoleUser,
+		Content: "机密跨助手防越界测试词", Status: protocol.MessageStatusCompleted,
+	})
+
+	p := NewConversationSearchProvider(st, nil)
+	for _, rawArgs := range []string{
+		`{"query":"机密跨助手防越界测试词"}`,
+		`{"query":"机密跨助手防越界测试词","scope":"current_bot"}`,
+	} {
+		res, err := p.Execute(ctx, ExecutionContext{UserID: u1, BotID: ""}, llm.ToolCall{
+			ID:        "tc-empty-bot",
+			Name:      ToolNameSearchConversations,
+			Arguments: json.RawMessage(rawArgs),
+		})
+		if err != nil {
+			t.Fatalf("Execute(%s) returned transport err: %v", rawArgs, err)
+		}
+		if !res.IsError {
+			t.Fatalf("expected IsError=true when BotID is empty for %s, got %s", rawArgs, res.Content)
+		}
+		if strings.Contains(res.Content, "机密跨助手防越界测试词") {
+			t.Fatalf("empty BotID leaked message content: %s", res.Content)
+		}
+	}
+
+	// Explicitly passing scope="all_bots" or bot_name must still succeed even without execCtx.BotID.
+	resAll := mustExecConvSearch(t, p, ExecutionContext{UserID: u1, BotID: ""}, `{"query":"机密跨助手防越界测试词","scope":"all_bots"}`)
+	if resAll.IsError || decodeJSONMap(t, resAll.Content)["total_returned"].(float64) != 1 {
+		t.Fatalf("expected explicit all_bots to succeed with empty BotID, got %s", resAll.Content)
+	}
+}
+
+// R1 [P2-6][P2-8]: Midnight spring-forward DST (America/Havana 2026-03-08 00:00->01:00) must not shift `to` +1h into 2026-03-09.
+func TestSearchConversations_MidnightDSTUpperBound(t *testing.T) {
+	loc, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Skipf("tzdata missing America/Havana: %v", err)
+	}
+	// On 2026-03-08, America/Havana springs forward at 00:00 CST (-05:00) -> 01:00 CDT (-04:00).
+	// Next day 2026-03-09 00:00:00 CDT is 2026-03-09T04:00:00Z (NOT 05:00:00Z!).
+	fromUTC, toExclusiveUTC, err := parseLocalDateRange("2026-03-08", "2026-03-08", loc)
+	if err != nil {
+		t.Fatalf("parseLocalDateRange: %v", err)
+	}
+	wantFrom := time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC) // 2026-03-08 01:00:00 CDT
+	wantTo := time.Date(2026, 3, 9, 0, 0, 0, 0, loc).UTC()  // 2026-03-09 00:00:00 CDT (04:00:00Z)
+	if fromUTC == nil || toExclusiveUTC == nil {
+		t.Fatalf("expected non-nil bounds, got from=%v to=%v", fromUTC, toExclusiveUTC)
+	}
+	if !fromUTC.Equal(wantFrom) {
+		t.Fatalf("expected fromUTC=%s (2026-03-08 01:00 CDT), got %s", wantFrom.Format(time.RFC3339), fromUTC.Format(time.RFC3339))
+	}
+	if !toExclusiveUTC.Equal(wantTo) {
+		t.Fatalf("expected toExclusiveUTC=%s (2026-03-09 00:00 local), got %s", wantTo.Format(time.RFC3339), toExclusiveUTC.Format(time.RFC3339))
+	}
+	if dur := toExclusiveUTC.Sub(*fromUTC); dur != 23*time.Hour {
+		t.Fatalf("expected 23h spring-forward day in America/Havana, got %v", dur)
+	}
+	if toExclusiveUTC.In(loc).Hour() != 0 || toExclusiveUTC.In(loc).Minute() != 0 {
+		t.Fatalf("expected next-day local midnight 00:00, got %s", toExclusiveUTC.In(loc).Format(time.RFC3339))
+	}
+}

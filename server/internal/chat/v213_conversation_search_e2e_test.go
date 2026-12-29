@@ -270,12 +270,15 @@ func TestV213_MemoryIsolationBoundaryAndMemorySearchNoRegression(t *testing.T) {
 
 	var convResp struct {
 		TotalReturned int               `json:"total_returned"`
-		Results       []json.RawMessage `json:"results"`
+		Hits          []json.RawMessage `json:"hits"`
 	}
 	if err := json.Unmarshal([]byte(convSearchOut), &convResp); err != nil {
 		t.Fatalf("unmarshal search_conversations output: %v (raw=%q)", err, convSearchOut)
 	}
-	if convResp.TotalReturned != 0 || len(convResp.Results) != 0 {
+	if len(convResp.Hits) != convResp.TotalReturned {
+		t.Fatalf("expected len(hits)=%d to match total_returned=%d, got %q", len(convResp.Hits), convResp.TotalReturned, convSearchOut)
+	}
+	if convResp.TotalReturned != 0 || len(convResp.Hits) != 0 {
 		t.Fatalf("search_conversations MUST NEVER read memories table, got %q", convSearchOut)
 	}
 

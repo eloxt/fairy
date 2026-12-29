@@ -750,4 +750,86 @@ func TestPostgres_V213_ConversationSearchLexicalAndHybrid(t *testing.T) {
 	if err != nil || gotMsg.ID != mCoder.ID || gotBotName != "编程助手" {
 		t.Fatalf("expected mCoder with BotName=编程助手, got msg=%+v bot=%q err=%v", gotMsg, gotBotName, err)
 	}
+
+	// 6. R1 [P1-1][P2-9]: Wildcard queries ("%", "_", "5%", "\") must NOT match arbitrary rows (0 false hits)
+	// and must match literal occurrences accurately.
+	mWildcard, err := st.CreateMessage(ctx, store.Message{
+		BotID: botFairy.ID, UserID: userA.ID, Role: protocol.MessageRoleUser,
+		Content: `折扣 5% 且路径 C:\logs\app_prod`, Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mWildcard: %v", err)
+	}
+	mPlainFive, err := st.CreateMessage(ctx, store.Message{
+		BotID: botFairy.ID, UserID: userA.ID, Role: protocol.MessageRoleAssistant,
+		Content: "第 5 天任务全部完成，没有任何符号", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mPlainFive: %v", err)
+	}
+	for _, wq := range []string{"%", "_", "5%", `\`} {
+		wHits, err := st.SearchConversationMessages(ctx, store.ConversationMessageSearchFilter{
+			UserID: userA.ID, BotID: &botFairy.ID, Query: wq, Limit: 10,
+		})
+		if err != nil {
+			t.Fatalf("PG wildcard search(%q): %v", wq, err)
+		}
+		if len(wHits) != 1 || wHits[0].Message.ID != mWildcard.ID {
+			t.Fatalf("PG wildcard %q expected only mWildcard (0 false hits), got %+v", wq, wHits)
+		}
+	}
+
+	// 7. Date range filtering on PG messages and topic segments.
+	futureFrom := time.Now().UTC().Add(2 * time.Hour)
+	futureMsgs, err := st.SearchConversationMessages(ctx, store.ConversationMessageSearchFilter{
+		UserID: userA.ID, Query: "Redis", From: &futureFrom, Limit: 10,
+	})
+	if err != nil || len(futureMsgs) != 0 {
+		t.Fatalf("expected 0 messages after futureFrom, got %+v err=%v", futureMsgs, err)
+	}
+	futureSegs, err := st.SearchConversationTopicSegments(ctx, store.ConversationSegmentSearchFilter{
+		UserID: userA.ID, Query: "ERR_CONN_RESET", From: &futureFrom, TopK: 5,
+	})
+	if err != nil || len(futureSegs) != 0 {
+		t.Fatalf("expected 0 segments after futureFrom, got %+v err=%v", futureSegs, err)
+	}
+
+	// 8. Adjacent messages & segment sample messages (head/tail + startSeq > endSeq short-circuit).
+	before, after, err := st.ListAdjacentConversationMessages(ctx, store.AdjacentConversationMessagesRequest{
+		UserID: userA.ID, BotID: botFairy.ID, AnchorSeq: mWildcard.Seq, BeforeCount: 2, AfterCount: 2,
+	})
+	if err != nil || len(before) != 1 || before[0].ID != mFairy.ID || len(after) != 1 || after[0].ID != mPlainFive.ID {
+		t.Fatalf("PG adjacent mismatch: before=%+v after=%+v err=%v", before, after, err)
+	}
+	samples, err := st.ListConversationSegmentSampleMessages(ctx, userA.ID, botFairy.ID, mFairy.Seq, mPlainFive.Seq, 1, 1, store.ConversationMessageExclusion{})
+	if err != nil || len(samples) != 2 || samples[0].ID != mFairy.ID || samples[1].ID != mPlainFive.ID {
+		t.Fatalf("PG segment samples mismatch: %+v err=%v", samples, err)
+	}
+	emptySamples, err := st.ListConversationSegmentSampleMessages(ctx, userA.ID, botFairy.ID, 10, 5, 3, 3, store.ConversationMessageExclusion{})
+	if err != nil || len(emptySamples) != 0 {
+		t.Fatalf("PG sample short-circuit expected empty, got %+v err=%v", emptySamples, err)
+	}
+
+	// 9. Soft-deleted bot isolation: deleted bot's messages and closed segments must vanish from search and expand.
+	if _, err := pool.Exec(ctx, `UPDATE bots SET deleted_at = NOW() WHERE id = $1::uuid`, botCoder.ID); err != nil {
+		t.Fatalf("soft-delete botCoder: %v", err)
+	}
+	afterDelMsgs, err := st.SearchConversationMessages(ctx, store.ConversationMessageSearchFilter{
+		UserID: userA.ID, Query: "ERR_CONN_RESET", Limit: 10,
+	})
+	if err != nil || len(afterDelMsgs) != 0 {
+		t.Fatalf("deleted bot messages leaked in PG search: %+v err=%v", afterDelMsgs, err)
+	}
+	afterDelSegs, err := st.SearchConversationTopicSegments(ctx, store.ConversationSegmentSearchFilter{
+		UserID: userA.ID, Query: "ERR_CONN_RESET", QueryVec: makeUnitVector(1536, 1.0), TopK: 5,
+	})
+	if err != nil || len(afterDelSegs) != 0 {
+		t.Fatalf("deleted bot segments leaked in PG search: %+v err=%v", afterDelSegs, err)
+	}
+	if _, _, err := st.GetActiveMessageForConversationSearch(ctx, userA.ID, mCoder.ID, store.ConversationMessageExclusion{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for deleted bot message expand, got %v", err)
+	}
+	if _, _, err := st.GetClosedTopicSegmentForConversationSearch(ctx, userA.ID, segCoder.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for deleted bot segment expand, got %v", err)
+	}
 }
