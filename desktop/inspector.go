@@ -354,14 +354,15 @@ func renderInspectorForBot(
 						s.Overflow(s.Visible),
 					).Children(func() {
 						renderBotAvatarLive(botAvatarLiveOpts{
-							Shell:      sh,
-							BotID:      botID,
-							GetIcon:    func() string { return heroMeta.Get().AvatarIcon },
-							GetColor:   func() string { return heroMeta.Get().AvatarColor },
-							DipSize:    64,
-							CanvasSize: 76,
-							Gaze:       heroGaze,
-							MaxFPS:     60,
+							Shell:         sh,
+							BotID:         botID,
+							GetIcon:       func() string { return heroMeta.Get().AvatarIcon },
+							GetColor:      func() string { return heroMeta.Get().AvatarColor },
+							DipSize:       64,
+							CanvasSize:    76,
+							Gaze:          heroGaze,
+							MaxFPS:        60,
+							WindowFocused: bindings.WindowFocused,
 						})
 					})
 					ui.Text(func() string {
@@ -717,8 +718,10 @@ func renderInspectorConfigTab(
 		}
 	})
 
+	// 11 swatches * 24px + 10 * 4px gap = 304px + 46px picker/inspector chrome = 350px minimum for single row.
+	const inspectorSwatchSingleRowMinWidth float32 = 304 + 46
 	wideSwatchMemo := ui.NewMemo(func() bool {
-		return widthMemo != nil && widthMemo.Get() >= 320
+		return widthMemo != nil && widthMemo.Get() >= inspectorSwatchSingleRowMinWidth
 	})
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
@@ -745,7 +748,7 @@ func renderInspectorConfigTab(
 				form.colorSig,
 				true,
 				wideSwatchMemo,
-				inspectorSurfaceColor(),
+				bot3DPickerSurfaceBg(),
 				func(_, _ string) {
 					commitInstantFields()
 				},

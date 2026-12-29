@@ -3,6 +3,7 @@ package main
 import (
 	"hash/fnv"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -115,6 +116,35 @@ func (g *botAvatarGazeHandle) snapshot() (hovered bool, tx, ty float32) {
 	return
 }
 
+// Reset smoothly clears hover gaze target back to center (0, 0) and schedules a repaint
+// (used when starting pinned/sidebar drag or losing focus).
+func (g *botAvatarGazeHandle) Reset() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	changed := g.hovered || g.targetX != 0 || g.targetY != 0
+	g.hovered = false
+	g.targetX = 0
+	g.targetY = 0
+	rep := g.repaint
+	g.mu.Unlock()
+	if changed && rep != nil {
+		rep()
+	}
+}
+
+func (g *botAvatarGazeHandle) resetSilent() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.hovered = false
+	g.targetX = 0
+	g.targetY = 0
+	g.mu.Unlock()
+}
+
 // setDirectTarget is a test/helper hook to drive gaze coordinates deterministically.
 func (g *botAvatarGazeHandle) setDirectTarget(hovered bool, tx, ty float32) {
 	if g == nil {
@@ -160,6 +190,15 @@ func springSettled(pos, vel, target float32) bool {
 	return float32(math.Abs(float64(pos-target))) < 0.002 && float32(math.Abs(float64(vel))) < 0.02
 }
 
+func isActiveApprovalProgressStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "", "running", "executing", "in_progress", "started", "streaming":
+		return true
+	default:
+		return false
+	}
+}
+
 // ResolveBotAvatarMood resolves the 5-state FSM priority for botID:
 // WaitingUser > Working > Thinking > Feedback (Completed/Error) > Idle.
 // When reactive is true, subscribes to signals unconditionally (for ui.Effect);
@@ -175,6 +214,7 @@ func ResolveBotAvatarMood(sh *ShellUI, botID string, now time.Time, reactive boo
 	var waitingMap map[string]bool
 	var streamingMap map[string]bool
 	var feedbackMap map[string]model.BotFeedbackPulse
+	var approvalProgMap map[string]protocol.ApprovalProgressEventData
 	var bots []protocol.BotDTO
 	if reactive {
 		if app.BotWaitingUserIDs != nil {
@@ -185,6 +225,9 @@ func ResolveBotAvatarMood(sh *ShellUI, botID string, now time.Time, reactive boo
 		}
 		if app.BotFeedback != nil {
 			feedbackMap = app.BotFeedback.Get()
+		}
+		if app.ApprovalProgress != nil {
+			approvalProgMap = app.ApprovalProgress.Get()
 		}
 		if app.Bots != nil {
 			bots = app.Bots.Get()
@@ -199,6 +242,9 @@ func ResolveBotAvatarMood(sh *ShellUI, botID string, now time.Time, reactive boo
 		if app.BotFeedback != nil {
 			feedbackMap = app.BotFeedback.Peek()
 		}
+		if app.ApprovalProgress != nil {
+			approvalProgMap = app.ApprovalProgress.Peek()
+		}
 		if app.Bots != nil {
 			bots = app.Bots.Peek()
 		}
@@ -206,22 +252,23 @@ func ResolveBotAvatarMood(sh *ShellUI, botID string, now time.Time, reactive boo
 
 	run := app.ActiveRunForBot(botID)
 	toolCalls := 0
-	approvalProg := ""
 	if run != nil {
 		if reactive {
 			if run.ActiveToolCalls != nil {
 				toolCalls = run.ActiveToolCalls.Get()
 			}
-			if run.ToolStatus != nil {
-				approvalProg = run.ToolStatus.Get()
-			}
 		} else {
 			if run.ActiveToolCalls != nil {
 				toolCalls = run.ActiveToolCalls.Peek()
 			}
-			if run.ToolStatus != nil {
-				approvalProg = run.ToolStatus.Peek()
-			}
+		}
+	}
+
+	hasActiveApprovalProgress := false
+	for _, prog := range approvalProgMap {
+		if prog.BotID == botID && isActiveApprovalProgressStatus(prog.Status) {
+			hasActiveApprovalProgress = true
+			break
 		}
 	}
 
@@ -230,8 +277,8 @@ func ResolveBotAvatarMood(sh *ShellUI, botID string, now time.Time, reactive boo
 		return BotMoodWaitingUser, model.BotFeedbackPulse{}
 	}
 
-	// 2. Working (active tool execution or approval execution progress)
-	if run != nil && (toolCalls > 0 || approvalProg != "") {
+	// 2. Working (active tool execution or live approval execution progress; strictly isolated from V2.11 ToolStatus)
+	if (run != nil && toolCalls > 0) || hasActiveApprovalProgress {
 		return BotMoodWorking, model.BotFeedbackPulse{}
 	}
 
@@ -279,6 +326,10 @@ type bot3DAnimEngine struct {
 	lastMood    BotAvatarMood
 	moodStart   time.Time
 	hasMoodTime bool
+
+	// Transient feedback pulse window tracking (used for ReduceMotion 600ms auto-expiry)
+	fbSeq      uint64
+	fbStartNow time.Time
 
 	// Pop Q-bounce on shape/color change or entrance (260ms, scale 0.88->1.08->1.0)
 	lastShape     string
@@ -408,8 +459,9 @@ type botAvatarLiveOpts struct {
 	BotID         string // optional; empty for New Bot dialog preview
 	GetIcon       func() string
 	GetColor      func() string
-	DipSize       float32 // logical avatar visual size (e.g. 28, 32, 40, 64, 96)
-	CanvasSize    float32 // optional overflow draw size (e.g. 116 for 96px New Bot preview); defaults to DipSize
+	DipSize       float32        // logical avatar visual size (e.g. 28, 32, 40, 64, 96)
+	GetDipSize    func() float32 // optional reactive logical size (e.g. pinned grid 40/44/46px)
+	CanvasSize    float32        // optional overflow draw size (e.g. 116 for 96px New Bot preview); defaults to DipSize
 	Gaze          *botAvatarGazeHandle
 	MaxFPS        float32 // 60 for Hero/Shimmer, 30 for Sidebar
 	EntrancePop   bool    // 260ms elastic entrance (Shimmer row)
@@ -442,7 +494,7 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 	}
 
 	// Tier 3 (<=24px or explicitly static): pure LRU cached bitmap, zero shader loops, zero timers.
-	if opts.StaticOnly || dipSize <= 24.5 {
+	if opts.StaticOnly || (opts.GetDipSize == nil && dipSize <= 24.5) {
 		return renderBot3DStaticCanvas(getIcon, getColor, dipSize)
 	}
 
@@ -459,24 +511,44 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 	vals := botAvatar3DShader.NewValues()
 	curIcon := protocol.DefaultBotAvatarIcon
 	curColor := protocol.DefaultBotAvatarColor
+	curDipSize := dipSize
 
 	box := ui.Box().Style(
-		s.Size(canvasSize),
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.NoShrink(true),
 	)
+	if opts.GetDipSize != nil {
+		box.Style(s.Dynamic(func() s.Attr {
+			sz := opts.GetDipSize()
+			if sz <= 0 {
+				sz = dipSize
+			}
+			return s.Size(sz)
+		}))
+	} else {
+		box.Style(s.Size(canvasSize))
+	}
 
 	if opts.Gaze != nil {
 		opts.Gaze.setAvatarTarget(box, box.Repaint)
 	}
 
-	// Reactive bridge: subscribe unconditionally to icon, color, focus, and FSM mood signals.
+	// Reactive bridge: subscribe unconditionally to icon, color, size, focus, and FSM mood signals.
 	ui.Effect(func() {
 		curIcon = protocol.NormalizeBotAvatarIcon(getIcon())
 		curColor = protocol.NormalizeBotAvatarColor(getColor())
+		if opts.GetDipSize != nil {
+			if sz := opts.GetDipSize(); sz > 0 {
+				curDipSize = sz
+			} else {
+				curDipSize = dipSize
+			}
+		}
 		if focusSig != nil {
-			_ = focusSig.Get()
+			if !focusSig.Get() && opts.Gaze != nil {
+				opts.Gaze.resetSilent()
+			}
 		}
 		if opts.Shell != nil && opts.BotID != "" && opts.ForceMood == nil {
 			_, _ = ResolveBotAvatarMood(opts.Shell, opts.BotID, time.Now(), true)
@@ -490,6 +562,11 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 		}
 		iconID := curIcon
 		colorID := curColor
+		effDipSize := curDipSize
+		effCanvasSize := canvasSize
+		if opts.GetDipSize != nil {
+			effCanvasSize = effDipSize
+		}
 		dark := p.Theme() != nil && p.Theme().Dark
 		now := p.Now()
 
@@ -502,16 +579,67 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			mood, fbPulse = ResolveBotAvatarMood(opts.Shell, opts.BotID, now, false)
 		}
 
-		// Window focus & ReduceMotion gates -> pure static cache, ZERO timers, ZERO frames!
+		// Window focus & ReduceMotion gates -> pure static cache, ZERO continuous AnimationFrame loops!
 		focused := focusSig == nil || focusSig.Peek()
-		if !focused || p.ReduceMotion() {
+		if !focused {
 			eng.hasFrame = false
 			eng.blinkActive = false
 			eng.glanceActive = false
 			eng.popActive = false
+			eng.gazeX, eng.gazeVelX = 0, 0
+			eng.gazeY, eng.gazeVelY = 0, 0
 			eng.lastShape = iconID
 			eng.lastColor = colorID
-			drawBot3DStatic(p, r, iconID, colorID, dipSize, mood, 0)
+			if opts.Gaze != nil {
+				opts.Gaze.resetSilent()
+			}
+			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0)
+			return
+		}
+		if p.ReduceMotion() {
+			eng.hasFrame = false
+			eng.blinkActive = false
+			eng.glanceActive = false
+			eng.popActive = false
+			eng.gazeX, eng.gazeVelX = 0, 0
+			eng.gazeY, eng.gazeVelY = 0, 0
+			eng.lastShape = iconID
+			eng.lastColor = colorID
+			// V5.10 §五: Under ReduceMotion, transient Completed/Error feedback shows static expression
+			// for 600ms via a single RepaintAfter (zero AnimationFrame), then cleanly reverts to Idle.
+			if opts.ForceMood == nil && (mood == BotMoodCompleted || mood == BotMoodError) && fbPulse.Seq != 0 {
+				if eng.fbSeq != fbPulse.Seq {
+					eng.fbSeq = fbPulse.Seq
+					eng.fbStartNow = now
+				}
+				rmDur := model.ReduceMotionFeedbackDuration
+				if !fbPulse.StartedAt.IsZero() && !fbPulse.Until.IsZero() {
+					if pulseDur := fbPulse.Until.Sub(fbPulse.StartedAt); pulseDur > 0 && pulseDur < rmDur {
+						rmDur = pulseDur
+					}
+				}
+				rem := eng.fbStartNow.Add(rmDur).Sub(now)
+				if !fbPulse.StartedAt.IsZero() {
+					wallDelta := now.Sub(fbPulse.StartedAt)
+					if wallDelta >= -time.Minute && wallDelta <= time.Hour {
+						wallUntil := fbPulse.StartedAt.Add(rmDur)
+						if !fbPulse.Until.IsZero() && fbPulse.Until.Before(wallUntil) {
+							wallUntil = fbPulse.Until
+						}
+						if wallRem := wallUntil.Sub(now); wallRem < rem {
+							rem = wallRem
+						}
+					}
+				}
+				if rem <= 0 {
+					mood = BotMoodIdle
+				} else {
+					drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0)
+					p.RepaintAfter(rem + 16*time.Millisecond)
+					return
+				}
+			}
+			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0)
 			return
 		}
 
@@ -567,7 +695,7 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			}
 		}
 
-		pose := defaultBot3DPose(iconID, colorID, dark, dipSize, canvasSize)
+		pose := defaultBot3DPose(iconID, colorID, dark, effDipSize, effCanvasSize)
 		var moodGazeX, moodGazeY float32
 		var moodYaw, moodPitch, moodRoll float32
 		var moodSX, moodSY float32 = 1, 1
@@ -651,6 +779,8 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 				moodSX = b
 				moodSY = b
 				moodPitch = 10.0 * env * osc * motionAmp
+			} else if !fbPulse.Until.IsZero() && now.Before(fbPulse.Until) {
+				repaintAfter = fbPulse.Until.Sub(now) + 16*time.Millisecond
 			}
 
 		case BotMoodError:
@@ -661,6 +791,8 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 				// 2-beat decaying gentle head shake: yaw ±6°
 				env := float32(math.Exp(float64(-2.8 * t)))
 				moodYaw = 7.2 * env * float32(math.Sin(float64(t*4.0*math.Pi))) * motionAmp
+			} else if !fbPulse.Until.IsZero() && now.Before(fbPulse.Until) {
+				repaintAfter = fbPulse.Until.Sub(now) + 16*time.Millisecond
 			}
 
 		default: // BotMoodIdle
@@ -757,7 +889,7 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			springSettled(eng.gazeX, eng.gazeVelX, 0) && springSettled(eng.gazeY, eng.gazeVelY, 0) &&
 			springSettled(eng.tiltDeg, eng.tiltVel, targetTilt) {
 			eng.hasFrame = false
-			drawBot3DStatic(p, r, iconID, colorID, dipSize, mood, 0)
+			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0)
 			if repaintAfter > 0 {
 				p.RepaintAfter(repaintAfter)
 			}

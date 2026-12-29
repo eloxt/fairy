@@ -61,6 +61,8 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 		s.memoryRestoreInFlight = make(map[string]bool)
 		s.memoryRevertInFlight = make(map[string]bool)
 		s.questionInFlight = make(map[string]bool)
+		s.waitingUserBots = make(map[string]bool)
+		s.botFeedbackPulses = make(map[string]BotFeedbackPulse)
 		if s.ledger != nil {
 			s.ledger.ResetAll()
 		}
@@ -75,6 +77,12 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 			s.ApprovalBusyIDs.Set(map[string]bool{})
 			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
 			s.QuestionBusyIDs.Set(map[string]bool{})
+			if s.BotWaitingUserIDs != nil {
+				s.BotWaitingUserIDs.Set(map[string]bool{})
+			}
+			if s.BotFeedback != nil {
+				s.BotFeedback.Set(map[string]BotFeedbackPulse{})
+			}
 			s.ScheduledSendBusyIDs.Set(map[string]bool{})
 			s.MemoryRestoreBusyIDs.Set(map[string]bool{})
 			s.MemoryRevertBusyIDs.Set(map[string]bool{})

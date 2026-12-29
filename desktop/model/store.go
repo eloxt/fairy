@@ -1757,6 +1757,7 @@ func (s *LocalStore) ListSchedulesWithMeta(userID string) (protocol.ListSchedule
 		}
 		var sc protocol.ScheduleDTO
 		if json.Unmarshal([]byte(raw), &sc) == nil && sc.ID != "" {
+			sc.BotAvatarIcon = protocol.NormalizeBotAvatarIcon(sc.BotAvatarIcon)
 			switch sc.Status {
 			case protocol.ScheduleStatusActive:
 				resp.Active = append(resp.Active, sc)

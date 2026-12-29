@@ -1485,6 +1485,7 @@ func (s *AppState) deleteBotState(botID string) {
 	s.mu.Lock()
 	delete(s.botStates, botID)
 	s.mu.Unlock()
+	s.ClearBotAvatarState(botID)
 }
 
 func (s *AppState) isBotViewed(botID string) bool {
@@ -2386,6 +2387,8 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 		s.memoryRestoreInFlight = make(map[string]bool)
 		s.memoryRevertInFlight = make(map[string]bool)
 		s.questionInFlight = make(map[string]bool)
+		s.waitingUserBots = make(map[string]bool)
+		s.botFeedbackPulses = make(map[string]BotFeedbackPulse)
 		if s.ledger != nil {
 			s.ledger.ResetAll()
 		}
@@ -2400,6 +2403,8 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 			s.ApprovalBusyIDs.Set(map[string]bool{})
 			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
 			s.QuestionBusyIDs.Set(map[string]bool{})
+			s.BotWaitingUserIDs.Set(map[string]bool{})
+			s.BotFeedback.Set(map[string]BotFeedbackPulse{})
 			s.ScheduledSendBusyIDs.Set(map[string]bool{})
 			s.MemoryRestoreBusyIDs.Set(map[string]bool{})
 			s.MemoryRevertBusyIDs.Set(map[string]bool{})
@@ -4178,6 +4183,10 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 	}
 	s.clearBotAttachmentCacheLocked(botID)
 	delete(s.cachedBotConnectors, botID)
+	delete(s.waitingUserBots, botID)
+	delete(s.botFeedbackPulses, botID)
+	nextWaiting := copyBoolMap(s.waitingUserBots)
+	nextFeedback := cloneBotFeedbackMap(s.botFeedbackPulses)
 	nextScheds := s.removeBotSchedulesLocked(botID)
 	nextSchedMeta := CloneScheduleMetaMap(s.cachedScheduleMeta)
 	nextSchedSends := CloneScheduledSendMap(s.cachedScheduledSends)
@@ -4204,6 +4213,12 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 			}
 		}
 		s.Bots.Set(filtered)
+		if s.BotWaitingUserIDs != nil {
+			s.BotWaitingUserIDs.Set(nextWaiting)
+		}
+		if s.BotFeedback != nil {
+			s.BotFeedback.Set(nextFeedback)
+		}
 		s.Schedules.Set(nextScheds)
 		s.ScheduleMeta.Set(nextSchedMeta)
 		s.BotScheduledSends.Set(nextSchedSends)

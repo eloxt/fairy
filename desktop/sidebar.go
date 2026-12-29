@@ -722,9 +722,6 @@ func renderPinnedBotTile(
 	selectedMemo := ui.NewMemo(func() bool {
 		return sh.ActiveRoute.Get() == RouteChat && sh.App.SelectedBotID.Get() == botID
 	})
-	streamingMemo := ui.NewMemo(func() bool {
-		return sh.App.StreamingBotIDs.Get()[botID]
-	})
 
 	tile := ui.Column().Group().
 		Label(func() string { return "置顶助手 " + metaMemo.Get().Name }).
@@ -766,8 +763,8 @@ func renderPinnedBotTile(
 
 	dnd.registerPinnedEl(botID, tile)
 	ui.OnCleanup(func() { dnd.unregisterPinnedEl(botID) })
-	attachSidebarDragPointer(tile, sh, dnd, botID, metaMemo.Peek, compactMemo)
 	gaze := newBotAvatarGazeHandle(72)
+	attachSidebarDragPointer(tile, sh, dnd, botID, metaMemo.Peek, compactMemo, gaze)
 	gaze.AttachHotzone(tile)
 
 	tile.OnClick(func() {
@@ -804,12 +801,16 @@ func renderPinnedBotTile(
 				BotID:    botID,
 				GetIcon:  func() string { return metaMemo.Get().AvatarIcon },
 				GetColor: func() string { return metaMemo.Get().AvatarColor },
-				DipSize:  44,
-				Gaze:     gaze,
-				MaxFPS:   30,
+				DipSize:  40,
+				GetDipSize: func() float32 {
+					_, sz := pinnedGridLayout(effectiveWidth.Get(), len(pinnedIDsMemo.Get()))
+					return sz
+				},
+				Gaze:   gaze,
+				MaxFPS: 30,
 			})
 			ui.Show(func() bool {
-				return !streamingMemo.Get() && metaMemo.Get().UnreadCount > 0
+				return metaMemo.Get().UnreadCount > 0
 			}, func() {
 				ui.Box().Label("未读").Style(
 					s.Position(s.Absolute),
@@ -966,9 +967,6 @@ func renderSidebarBotRow(
 	selectedMemo := ui.NewMemo(func() bool {
 		return sh.ActiveRoute.Get() == RouteChat && sh.App.SelectedBotID.Get() == botID
 	})
-	streamingMemo := ui.NewMemo(func() bool {
-		return sh.App.StreamingBotIDs.Get()[botID]
-	})
 
 	row := ui.Row().Group().
 		Style(
@@ -1006,8 +1004,8 @@ func renderSidebarBotRow(
 
 	dnd.registerRowEl(botID, row)
 	ui.OnCleanup(func() { dnd.unregisterRowEl(botID) })
-	attachSidebarDragPointer(row, sh, dnd, botID, metaMemo.Peek, compactMemo)
 	rowGaze := newBotAvatarGazeHandle(140)
+	attachSidebarDragPointer(row, sh, dnd, botID, metaMemo.Peek, compactMemo, rowGaze)
 	rowGaze.AttachHotzone(row)
 
 	row.OnClick(func() {
@@ -1070,7 +1068,7 @@ func renderSidebarBotRow(
 					s.Grow(1),
 				)
 				ui.Show(func() bool {
-					return !streamingMemo.Get() && metaMemo.Get().UnreadCount > 0
+					return metaMemo.Get().UnreadCount > 0
 				}, func() {
 					ui.Box().Style(
 						s.Size(6.5),
@@ -1106,9 +1104,6 @@ func renderCompactRailBotItem(
 	metaMemo := newSidebarBotRowMetaMemo(botID, botMapMemo)
 	selectedMemo := ui.NewMemo(func() bool {
 		return sh.ActiveRoute.Get() == RouteChat && sh.App.SelectedBotID.Get() == botID
-	})
-	streamingMemo := ui.NewMemo(func() bool {
-		return sh.App.StreamingBotIDs.Get()[botID]
 	})
 
 	row := ui.Row().Group().
@@ -1155,8 +1150,8 @@ func renderCompactRailBotItem(
 
 	dnd.registerRowEl(botID, row)
 	ui.OnCleanup(func() { dnd.unregisterRowEl(botID) })
-	attachSidebarDragPointer(row, sh, dnd, botID, metaMemo.Peek, compactMemo)
 	railGaze := newBotAvatarGazeHandle(72)
+	attachSidebarDragPointer(row, sh, dnd, botID, metaMemo.Peek, compactMemo, railGaze)
 	railGaze.AttachHotzone(row)
 
 	row.OnClick(func() {
@@ -1210,7 +1205,7 @@ func renderCompactRailBotItem(
 				MaxFPS:   30,
 			})
 			ui.Show(func() bool {
-				return !streamingMemo.Get() && metaMemo.Get().UnreadCount > 0
+				return metaMemo.Get().UnreadCount > 0
 			}, func() {
 				ui.Box().Label("未读").Style(
 					s.Position(s.Absolute),
@@ -1818,7 +1813,7 @@ func renderNewBotDialog(sh *ShellUI) {
 				avatarColor,
 				false,
 				nil,
-				elevatedSurfaceColor(),
+				bot3DPickerSurfaceBg(),
 				nil,
 			)
 		})

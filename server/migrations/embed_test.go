@@ -928,6 +928,9 @@ func TestEmbeddedMigration0024V2173DBotAvatars(t *testing.T) {
 	required := []string{
 		"table_schema = current_schema()",
 		"ALTER TABLE bots ALTER COLUMN avatar SET DEFAULT 'clover'",
+		"WHEN 'blob'      THEN 'blob'",
+		"WHEN 'clover'    THEN 'clover'",
+		"WHEN 'gem'       THEN 'gem'",
 		"WHEN 'spark'     THEN 'clover'",
 		"WHEN 'sparkles'  THEN 'clover'",
 		"WHEN 'terminal'  THEN 'square'",
@@ -946,6 +949,8 @@ func TestEmbeddedMigration0024V2173DBotAvatars(t *testing.T) {
 		"WHEN 'music'     THEN 'star'",
 		"WHEN 'briefcase' THEN 'gem'",
 		"ELSE 'clover'",
+		"WHERE avatar IS NULL",
+		"OR avatar NOT IN (",
 		"'blob', 'cloud', 'square', 'sparkle', 'clover', 'heart', 'flower'",
 		"'teardrop', 'tablet', 'wedge', 'house', 'star', 'hex', 'gem'",
 	}

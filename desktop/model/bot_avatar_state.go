@@ -22,6 +22,8 @@ const (
 	DefaultFeedbackCompletedDuration = 850 * time.Millisecond
 	// DefaultFeedbackErrorDuration is the V5.10 duration of the gentle half-lid head-shake (1000ms).
 	DefaultFeedbackErrorDuration = 1000 * time.Millisecond
+	// ReduceMotionFeedbackDuration is the V5.10 §五 static feedback display window (600ms) under ReduceMotion.
+	ReduceMotionFeedbackDuration = 600 * time.Millisecond
 )
 
 // BotFeedbackPulse carries a single transient feedback expression pulse for a Bot.
@@ -52,11 +54,10 @@ func (r *ActiveRunStream) RecordToolStart(callID string, dispatch func(func())) 
 		key = "_anon_" + strconv.FormatUint(r.anonToolSeq, 10)
 	}
 	r.activeToolCallIDs[key] = true
-	count := len(r.activeToolCallIDs)
 	r.mu.Unlock()
 	if dispatch != nil && r.ActiveToolCalls != nil {
 		dispatch(func() {
-			r.ActiveToolCalls.Set(count)
+			r.ActiveToolCalls.Set(r.ActiveToolCallCount())
 		})
 	}
 }
@@ -77,11 +78,10 @@ func (r *ActiveRunStream) RecordToolEnd(callID string, dispatch func(func())) {
 			break
 		}
 	}
-	count := len(r.activeToolCallIDs)
 	r.mu.Unlock()
 	if dispatch != nil && r.ActiveToolCalls != nil {
 		dispatch(func() {
-			r.ActiveToolCalls.Set(count)
+			r.ActiveToolCalls.Set(r.ActiveToolCallCount())
 		})
 	}
 }
@@ -99,7 +99,7 @@ func (r *ActiveRunStream) ClearActiveToolCalls(dispatch func(func())) {
 	r.mu.Unlock()
 	if had && dispatch != nil && r.ActiveToolCalls != nil {
 		dispatch(func() {
-			r.ActiveToolCalls.Set(0)
+			r.ActiveToolCalls.Set(r.ActiveToolCallCount())
 		})
 	}
 }
@@ -230,6 +230,41 @@ func (s *AppState) ClearBotFeedback(botID string) {
 			s.BotFeedback.Set(snap)
 		}
 	})
+}
+
+// ClearBotAvatarState removes waiting-user and transient feedback state for a single deleted bot.
+func (s *AppState) ClearBotAvatarState(botID string) {
+	if s == nil || botID == "" {
+		return
+	}
+	s.mu.Lock()
+	_, hadWait := s.waitingUserBots[botID]
+	_, hadFB := s.botFeedbackPulses[botID]
+	if hadWait {
+		delete(s.waitingUserBots, botID)
+	}
+	if hadFB {
+		delete(s.botFeedbackPulses, botID)
+	}
+	var waitSnap map[string]bool
+	var fbSnap map[string]BotFeedbackPulse
+	if hadWait {
+		waitSnap = copyBoolMap(s.waitingUserBots)
+	}
+	if hadFB {
+		fbSnap = cloneBotFeedbackMap(s.botFeedbackPulses)
+	}
+	s.mu.Unlock()
+	if hadWait || hadFB {
+		s.dispatch(func() {
+			if hadWait && s.BotWaitingUserIDs != nil {
+				s.BotWaitingUserIDs.Set(waitSnap)
+			}
+			if hadFB && s.BotFeedback != nil {
+				s.BotFeedback.Set(fbSnap)
+			}
+		})
+	}
 }
 
 // ClearAllBotAvatarStates resets waiting-user and feedback maps on logout / account switch.

@@ -162,7 +162,11 @@ func TestBotAvatar3D_11ColorsDualModeAndGraphiteFlip(t *testing.T) {
 			if darkMat.Front.R < 215 || darkMat.Eye.R > 40 {
 				t.Fatalf("graphite Dark flip colors mismatch: front=%+v eye=%+v", darkMat.Front, darkMat.Eye)
 			}
-		} else if crD < 1.70 {
+		} else if cID == "amber" {
+			if crD < 4.5 {
+				t.Fatalf("P2-5: amber Dark mode Front/Eye contrast must be >= 4.5 (WCAG AA), got %.2f", crD)
+			}
+		} else if crD < 1.95 {
 			t.Fatalf("color %q Dark Front/Eye contrast too low: %.2f", cID, crD)
 		}
 	}
@@ -448,7 +452,9 @@ func TestBotAvatar3D_ReduceMotion5StatesDistinctStaticPoses(t *testing.T) {
 
 func TestBotAvatar3D_RandomNewBotPicker_NoGraphiteNoImmediateRepeat(t *testing.T) {
 	prevShape, prevColor := "", ""
-	for i := 0; i < 30; i++ {
+	shapes := make(map[string]bool)
+	colors := make(map[string]bool)
+	for i := 0; i < 40; i++ {
 		sh, col := pickRandomBot3DAppearance()
 		if !protocol.IsValidBotAvatarIcon(sh) {
 			t.Fatalf("picked invalid 3D shape %q", sh)
@@ -456,9 +462,308 @@ func TestBotAvatar3D_RandomNewBotPicker_NoGraphiteNoImmediateRepeat(t *testing.T
 		if col == "graphite" {
 			t.Fatalf("random New Bot picker must exclude graphite")
 		}
-		if sh == prevShape && col == prevColor {
-			t.Fatalf("random New Bot picker repeated immediately: %s/%s", sh, col)
+		if sh == prevShape {
+			t.Fatalf("random New Bot picker repeated shape immediately: %s", sh)
 		}
+		if col == prevColor {
+			t.Fatalf("random New Bot picker repeated color immediately: %s", col)
+		}
+		shapes[sh] = true
+		colors[col] = true
 		prevShape, prevColor = sh, col
+	}
+	if len(shapes) < 5 || len(colors) < 5 {
+		t.Fatalf("expected diverse random appearances across 40 picks, got %d shapes / %d colors", len(shapes), len(colors))
+	}
+}
+
+func TestBotAvatar3D_P1_1_ReduceMotionTransientFeedbackAutoRevertsAfter600ms(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind model.BotFeedbackKind
+	}{
+		{name: "Completed", kind: model.BotFeedbackCompleted},
+		{name: "Error", kind: model.BotFeedbackError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetBotAvatar3DCache()
+			app := model.NewAppState(nil, nil, nil)
+			app.SetDispatch(func(fn func()) { fn() })
+			sh := NewShellUI(app)
+			botID := "bot-rm-fb"
+
+			tt := ui.NewTester(func() {
+				renderBotAvatarLive(botAvatarLiveOpts{
+					Shell:    sh,
+					BotID:    botID,
+					GetIcon:  func() string { return "clover" },
+					GetColor: func() string { return "sky" },
+					DipSize:  64,
+				})
+			}, 64, 64)
+			tt.SetReduceMotion(true)
+			bot3DLiveShaderDraws.Store(0)
+			tt.Frame()
+			idleImg := tt.Image()
+
+			// Trigger transient feedback pulse under ReduceMotion
+			app.TriggerBotFeedback(botID, tc.kind)
+			tt.Frame()
+			fbImg := tt.Image()
+			if tt.Animating() {
+				t.Fatalf("ReduceMotion %s feedback must NOT run continuous AnimationFrame loop", tc.name)
+			}
+			if live := bot3DLiveShaderDraws.Load(); live != 0 {
+				t.Fatalf("ReduceMotion %s feedback must use static cache (0 live draws), got %d", tc.name, live)
+			}
+			if d := diffPixelCount(idleImg, fbImg); d < 15 {
+				t.Fatalf("ReduceMotion %s feedback must render distinct static pose from Idle (diff=%d)", tc.name, d)
+			}
+
+			// After 650ms (> 600ms V5.10 ReduceMotion feedback window), single RepaintAfter fires and reverts to Idle.
+			tt.Advance(650 * time.Millisecond)
+			tt.Frame()
+			afterImg := tt.Image()
+			if tt.Animating() {
+				t.Fatalf("ReduceMotion %s feedback must remain 0 AnimationFrame after expiry", tc.name)
+			}
+			if live := bot3DLiveShaderDraws.Load(); live != 0 {
+				t.Fatalf("ReduceMotion %s feedback after expiry must have 0 live draws, got %d", tc.name, live)
+			}
+			if d := diffPixelCount(idleImg, afterImg); d > 0 {
+				t.Fatalf("P1-1 regression: ReduceMotion %s feedback did not revert to Idle after 600ms (diff=%d)", tc.name, d)
+			}
+		})
+	}
+}
+
+func TestBotAvatar3D_P1_3_ApprovalProgressTriggersWorkingWithoutToolStatusPollution(t *testing.T) {
+	app := model.NewAppState(nil, nil, nil)
+	app.SetDispatch(func(fn func()) { fn() })
+	sh := NewShellUI(app)
+	botID := "bot-appr-work"
+
+	// Active approval progress must trigger BotMoodWorking even with empty V2.11 ToolStatus.
+	app.SetApprovalProgressLocal(protocol.ApprovalProgressEventData{
+		BotID:      botID,
+		MessageID:  "msg-ap-1",
+		ApprovalID: "ap-exec-1",
+		ToolName:   "shell_exec",
+		Status:     "running",
+	})
+	if m, _ := ResolveBotAvatarMood(sh, botID, time.Now(), false); m != BotMoodWorking {
+		t.Fatalf("P1-3 regression: expected BotMoodWorking during active ApprovalProgress, got %v", m)
+	}
+	// Sibling bot must stay unaffected.
+	if m, _ := ResolveBotAvatarMood(sh, "other-bot", time.Now(), false); m != BotMoodIdle {
+		t.Fatalf("expected sibling bot to stay Idle during approval progress, got %v", m)
+	}
+	// WaitingUser still outranks Working.
+	app.SetBotWaitingUser(botID, true)
+	if m, _ := ResolveBotAvatarMood(sh, botID, time.Now(), false); m != BotMoodWaitingUser {
+		t.Fatalf("expected WaitingUser to outrank ApprovalProgress Working, got %v", m)
+	}
+	app.SetBotWaitingUser(botID, false)
+
+	// Clearing approval progress returns cleanly to Idle.
+	app.ClearApprovalProgressLocal("ap-exec-1")
+	if m, _ := ResolveBotAvatarMood(sh, botID, time.Now(), false); m != BotMoodIdle {
+		t.Fatalf("expected Idle after ClearApprovalProgressLocal, got %v", m)
+	}
+}
+
+func TestBotAvatar3D_P1_4_StandaloneWindowHeroesRespectStandaloneFocusAndResetGaze(t *testing.T) {
+	ResetBotAvatar3DCache()
+	app := model.NewAppState(nil, nil, nil)
+	app.SetDispatch(func(fn func()) { fn() })
+	bot := protocol.BotDTO{ID: "bot-solo", Name: "Solo Bot", AvatarIcon: "clover", AvatarColor: "sky"}
+	app.Bots.Set([]protocol.BotDTO{bot})
+	app.StreamingBotIDs.Set(map[string]bool{bot.ID: true}) // Thinking mood -> wants 60fps when focused
+
+	sh := NewShellUI(app)
+	sh.WindowFocused.Set(true) // Main window focused!
+	soloFocused := ui.NewSignal(false)
+
+	bindings := mainWindowChatBindings(sh)
+	bindings.InspectorOpen = ui.NewSignal(true)
+	bindings.InspectorTab = ui.NewSignal(InspectorTabMemory)
+	bindings.WindowFocused = soloFocused
+	bindings.IsStandalone = true
+	botIDMemo := ui.NewMemo(func() string { return bot.ID })
+	inspWidth := ui.NewMemo(func() float32 { return 360 })
+
+	tt := ui.NewTester(func() {
+		ui.Row().Style(s.Width(900), s.Height(600)).Children(func() {
+			ui.Box().Style(s.Width(540), s.Height(600)).Children(func() {
+				renderChatTimeline(sh, bot, bindings)
+			})
+			renderInspectorForBot(sh, botIDMemo, bindings, inspWidth, false, false, ui.NewSignal(false))
+		})
+	}, 900, 600)
+
+	// 1. Main window focused == true, standalone window focused == false -> ZERO live shader draws!
+	bot3DLiveShaderDraws.Store(0)
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	if live := bot3DLiveShaderDraws.Load(); live != 0 {
+		t.Fatalf("P1-4 regression: unfocused standalone window Heroes emitted %d live shader draws while main window was focused", live)
+	}
+
+	// 2. Flip: main window unfocused, standalone window focused -> standalone Heroes animate cleanly!
+	sh.WindowFocused.Set(false)
+	soloFocused.Set(true)
+	tt.Frame()
+	tt.Advance(120 * time.Millisecond)
+	if live := bot3DLiveShaderDraws.Load(); live == 0 {
+		t.Fatalf("P1-4 regression: focused standalone window Heroes did not animate when main window was unfocused")
+	}
+
+	// 3. P2-4: Gaze handle Reset() and focus loss return gaze target to (0, 0).
+	gz := newBotAvatarGazeHandle(140)
+	gz.setDirectTarget(true, 0.8, -0.6)
+	gz.Reset()
+	if h, tx, ty := gz.snapshot(); h || tx != 0 || ty != 0 {
+		t.Fatalf("P2-4 regression: Reset() failed to clear gaze handle: hovered=%v tx=%.2f ty=%.2f", h, tx, ty)
+	}
+}
+
+func TestBotAvatar3D_P1_5_InspectorSwatchThreshold320To349TwoRows350SingleRow(t *testing.T) {
+	app := model.NewAppState(nil, nil, nil)
+	app.SetDispatch(func(fn func()) { fn() })
+	bot := protocol.BotDTO{ID: "bot-insp-w", Name: "Inspector Bot", AvatarIcon: "clover", AvatarColor: "sky"}
+	app.Bots.Set([]protocol.BotDTO{bot})
+	sh := NewShellUI(app)
+
+	for _, tc := range []struct {
+		width    float32
+		wantRows int
+	}{
+		{width: 320, wantRows: 2},
+		{width: 340, wantRows: 2},
+		{width: 349, wantRows: 2},
+		{width: 350, wantRows: 1},
+	} {
+		w := tc.width
+		wantRows := tc.wantRows
+		t.Run(
+			"w="+string(rune('0'+int(w/100)))+string(rune('0'+int(w/10)%10))+string(rune('0'+int(w)%10)),
+			func(t *testing.T) {
+				widthSig := ui.NewSignal(w)
+				widthMemo := ui.NewMemo(func() float32 { return widthSig.Get() })
+				bindings := mainWindowChatBindings(sh)
+				bindings.InspectorOpen.Set(true)
+				bindings.InspectorTab.Set(InspectorTabConfig)
+				botIDMemo := ui.NewMemo(func() string { return bot.ID })
+
+				tt := ui.NewTester(func() {
+					renderInspectorForBot(sh, botIDMemo, bindings, widthMemo, false, false, ui.NewSignal(false))
+				}, w, 760)
+				tt.Frame()
+
+				ys := make(map[int]int)
+				for _, cp := range botColorPresets {
+					b, ok := tt.Find("颜色 " + cp.Name)
+					if !ok {
+						t.Fatalf("width %.0f: missing color swatch %q", w, cp.Name)
+					}
+					if b.W <= 0 || b.H <= 0 {
+						t.Fatalf("width %.0f: swatch %q has invalid bounds %+v", w, cp.Name, b)
+					}
+					if b.X < 0 || b.X+b.W > w+0.5 {
+						t.Fatalf("P1-5 clipping at width %.0f: swatch %q bounds %+v exceeds inspector width %.0f", w, cp.Name, b, w)
+					}
+					rowKey := int(math.Round(float64(b.Y / 8.0)))
+					ys[rowKey]++
+				}
+				if len(ys) != wantRows {
+					t.Fatalf("P1-5 at width %.0f: expected %d swatch rows, got %d (row counts=%v)", w, wantRows, len(ys), ys)
+				}
+			},
+		)
+	}
+}
+
+func TestBotAvatar3D_P1_6_And_P2_8_Default240pxSidebar3PinnedBotsFitAndUnreadVisibleWhileStreaming(t *testing.T) {
+	ResetBotAvatar3DCache()
+	app := model.NewAppState(nil, nil, nil)
+	app.SetDispatch(func(fn func()) { fn() })
+	bots := []protocol.BotDTO{
+		{ID: "p-1", Name: "Pin One", AvatarIcon: "clover", AvatarColor: "sky", IsPinned: true, PinnedOrder: 0, UnreadCount: 3},
+		{ID: "p-2", Name: "Pin Two", AvatarIcon: "flower", AvatarColor: "emerald", IsPinned: true, PinnedOrder: 1},
+		{ID: "p-3", Name: "Pin Three", AvatarIcon: "gem", AvatarColor: "violet", IsPinned: true, PinnedOrder: 2},
+		{ID: "r-1", Name: "Reg Streaming", AvatarIcon: "heart", AvatarColor: "rose", UnreadCount: 2},
+	}
+	app.Bots.Set(bots)
+	app.SelectedBotID.Set("p-2")
+	// Mark p-1 and r-1 as actively streaming AND having unread messages -> P2-8 must keep unread dots visible!
+	app.StreamingBotIDs.Set(map[string]bool{"p-1": true, "r-1": true})
+
+	sh := NewShellUI(app)
+	sh.App.SidebarWidth.Set(240)
+	tt := ui.NewTester(func() {
+		renderSidebar(sh)
+	}, 240, 720)
+	tt.Frame()
+
+	// Verify pinnedGridLayout at default 240px with 3 pinned bots returns cols=3, iconSize=40.
+	cols, iconSz := pinnedGridLayout(240, 3)
+	if cols != 3 || iconSz != 40 {
+		t.Fatalf("expected pinnedGridLayout(240, 3) = (3, 40), got (%d, %.0f)", cols, iconSz)
+	}
+
+	// Verify pinned tile renders cleanly within 240px sidebar.
+	tb, ok := tt.Find("置顶助手 Pin One")
+	if !ok {
+		t.Fatalf("expected pinned tile '置顶助手 Pin One'")
+	}
+	if tb.W <= 0 || tb.W > 88.5 {
+		t.Fatalf("unexpected pinned tile width at 240px: %+v", tb)
+	}
+
+	// P1-6: Verify reactive GetDipSize binds the 3D avatar box strictly to pinnedGridLayout iconSize (40px at 240px, 44px at 280px).
+	sidebarW := ui.NewSignal(float32(240))
+	var avatarEl ui.Element
+	var containerEl ui.Element
+	ttPin := ui.NewTester(func() {
+		containerEl = ui.Box().Style(
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Dynamic(func() s.Attr {
+				_, sz := pinnedGridLayout(sidebarW.Get(), 3)
+				return s.Size(sz)
+			}),
+		)
+		containerEl.Children(func() {
+			avatarEl = renderBotAvatarLive(botAvatarLiveOpts{
+				Shell:    sh,
+				BotID:    "p-2",
+				GetIcon:  func() string { return "flower" },
+				GetColor: func() string { return "emerald" },
+				DipSize:  40,
+				GetDipSize: func() float32 {
+					_, sz := pinnedGridLayout(sidebarW.Get(), 3)
+					return sz
+				},
+				MaxFPS: 30,
+			})
+		})
+	}, 80, 80)
+	ttPin.Frame()
+	cb := containerEl.Bounds()
+	ab := avatarEl.Bounds()
+	if ab.W > cb.W+0.5 || ab.H > cb.H+0.5 || ab.W > 40.5 || ab.H > 40.5 {
+		t.Fatalf("P1-6 regression at 240px: avatar %.1fx%.1f overflows container %.1fx%.1f", ab.W, ab.H, cb.W, cb.H)
+	}
+	sidebarW.Set(280)
+	ttPin.Frame()
+	cb2 := containerEl.Bounds()
+	ab2 := avatarEl.Bounds()
+	if math.Abs(float64(ab2.W-44)) > 0.5 || ab2.W > cb2.W+0.5 {
+		t.Fatalf("P1-6 regression at 280px: expected 44x44 avatar fitting container %.1fx%.1f, got %.1fx%.1f", cb2.W, cb2.H, ab2.W, ab2.H)
+	}
+
+	// P2-8: Streaming bots with UnreadCount > 0 MUST still display their unread dot ("未读")!
+	if _, ok := tt.Find("未读"); !ok {
+		t.Fatalf("P2-8 regression: expected visible unread dot ('未读') for streaming bot with UnreadCount > 0")
 	}
 }

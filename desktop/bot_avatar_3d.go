@@ -3,6 +3,7 @@ package main
 import (
 	"container/list"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -110,7 +111,7 @@ var bot3DPalette = map[string]bot3DPaletteEntry{
 	"amber": {
 		ID:    "amber",
 		Light: bot3DMaterialColors{Front: s.Hex("#D9840B"), Highlight: s.Hex("#ECA02F"), Rim: s.Hex("#AC6506"), Eye: s.Hex("#FFFFFF")},
-		Dark:  bot3DMaterialColors{Front: s.Hex("#F5AD31"), Highlight: s.Hex("#F9C462"), Rim: s.Hex("#C48418"), Eye: s.Hex("#F5F5F5")},
+		Dark:  bot3DMaterialColors{Front: s.Hex("#F5AD31"), Highlight: s.Hex("#F9C462"), Rim: s.Hex("#C48418"), Eye: s.Hex("#231A0E")},
 	},
 	"emerald": {
 		ID:    "emerald",
@@ -323,15 +324,15 @@ func evalShapeSDF(p vec2, idx int) float {
 		return sdHeartUnit(p)
 	}
 	if idx == 6 {
-		// 6: flower (5-petal plump blossom)
+		// 6: flower (6-petal plump blossom around full center disk per V5.10 §一.3)
 		ang := atan2(p.y, p.x) + 1.5707963
-		sector := 1.2566371 // 2*pi/5
+		sector := 1.0471976 // 2*pi/6
 		a := mod(ang+sector*0.5, sector) - sector*0.5
 		r := length(p)
 		fp := vec2(cos(a), sin(a)) * r
-		dPetal := sdCircle(fp-vec2(0.43, 0.0), 0.44)
+		dPetal := sdCircle(fp-vec2(0.45, 0.0), 0.37)
 		dCenter := sdCircle(p, 0.50)
-		return smin(dPetal, dCenter, 0.14)
+		return smin(dPetal, dCenter, 0.12)
 	}
 	if idx == 7 {
 		// 7: teardrop (plump soft raindrop, tip at top, cozy belly at bottom)
@@ -908,12 +909,11 @@ func drawBot3DLive(p *ui.Painter, r ui.Rect, vals *shader.Values, pose bot3DPose
 }
 
 // pickRandomBot3DAppearance chooses a cheerful random (shape, color) pair from the 14 shapes x 10 vivid colors
-// (excluding graphite, avoiding the immediately previous pick) for the New Bot dialog (V5.10 §六.2).
+// (excluding graphite, avoiding repeating the immediately previous shape or color) for the New Bot dialog (V5.10 §六.2).
 var (
 	lastRandomBot3DMu    sync.Mutex
 	lastRandomBot3DShape string
 	lastRandomBot3DColor string
-	randomBot3DSeq       uint64
 )
 
 func pickRandomBot3DAppearance() (shapeID, colorID string) {
@@ -925,21 +925,26 @@ func pickRandomBot3DAppearance() (shapeID, colorID string) {
 	}
 	lastRandomBot3DMu.Lock()
 	defer lastRandomBot3DMu.Unlock()
-	randomBot3DSeq++
-	// Golden-ratio Weyl step over 14 shapes and 10 vivid colors guarantees variety and avoids immediate repeats.
-	sIdx := int((randomBot3DSeq*5 + 3) % uint64(len(bot3DShapePresets)))
-	cIdx := int((randomBot3DSeq*3 + 1) % uint64(len(vividColors)))
+
+	sIdx := rand.IntN(len(bot3DShapePresets))
+	if bot3DShapePresets[sIdx].ID == lastRandomBot3DShape {
+		sIdx = (sIdx + 1 + rand.IntN(len(bot3DShapePresets)-1)) % len(bot3DShapePresets)
+	}
+	cIdx := rand.IntN(len(vividColors))
+	if vividColors[cIdx] == lastRandomBot3DColor {
+		cIdx = (cIdx + 1 + rand.IntN(len(vividColors)-1)) % len(vividColors)
+	}
 	shapeID = bot3DShapePresets[sIdx].ID
 	colorID = vividColors[cIdx]
-	if shapeID == lastRandomBot3DShape {
-		shapeID = bot3DShapePresets[(sIdx+1)%len(bot3DShapePresets)].ID
-	}
-	if colorID == lastRandomBot3DColor {
-		colorID = vividColors[(cIdx+1)%len(vividColors)]
-	}
 	lastRandomBot3DShape = shapeID
 	lastRandomBot3DColor = colorID
 	return shapeID, colorID
+}
+
+// bot3DPickerSurfaceBg returns the exact container fill color of renderBot3DAppearancePicker so
+// the active color swatch's inner cutout ring blends seamlessly in both Light and Dark themes.
+func bot3DPickerSurfaceBg() s.Color {
+	return s.LightDark(s.Hex("#F5F5F5"), s.Hex("#1A1A1A"))
 }
 
 // renderBot3DStaticFixed renders a static-value rim-free 3D Bot avatar without registering a reactive Effect
@@ -1020,12 +1025,17 @@ func renderBot3DAppearancePicker(
 		padH = 8
 	}
 
+	pickerBg := bot3DPickerSurfaceBg()
+	if innerRingBg == (s.Color{}) {
+		innerRingBg = pickerBg
+	}
+
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Radius(12),
 		s.Padding(padV, padH),
 		s.Gap(10),
-		s.Background(s.LightDark(s.Hex("#F5F5F5"), s.Hex("#1A1A1A"))),
+		s.Background(pickerBg),
 		s.BorderWidth(1),
 		s.BorderColor(s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))),
 	).Children(func() {

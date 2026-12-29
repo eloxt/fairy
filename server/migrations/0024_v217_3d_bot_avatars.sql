@@ -18,10 +18,26 @@ BEGIN
 END $$;
 
 -- 2. Deterministically and surjectively migrate legacy 16 flat icon values (plus 'sparkles'/empty/unknown)
---    on bots.avatar onto the 14 V2.17 3D Bot shapes (PRD §3.3).
---    Rows already holding a valid 14-shape ID (including shared 'heart') are untouched so re-running is a no-op.
+--    and canonicalize any uppercase or whitespace-padded valid 14-shape IDs on bots.avatar (PRD §3.3).
+--    Rows already holding an exact canonical lowercase 14-shape ID are untouched so re-running is a no-op.
 UPDATE bots
 SET avatar = CASE LOWER(BTRIM(COALESCE(avatar, '')))
+        -- Canonical 14 V2.17 3D shapes (normalizes uppercase / leading-trailing whitespace)
+        WHEN 'blob'      THEN 'blob'
+        WHEN 'cloud'     THEN 'cloud'
+        WHEN 'square'    THEN 'square'
+        WHEN 'sparkle'   THEN 'sparkle'
+        WHEN 'clover'    THEN 'clover'
+        WHEN 'heart'     THEN 'heart'
+        WHEN 'flower'    THEN 'flower'
+        WHEN 'teardrop'  THEN 'teardrop'
+        WHEN 'tablet'    THEN 'tablet'
+        WHEN 'wedge'     THEN 'wedge'
+        WHEN 'house'     THEN 'house'
+        WHEN 'star'      THEN 'star'
+        WHEN 'hex'       THEN 'hex'
+        WHEN 'gem'       THEN 'gem'
+        -- Legacy 16 flat icons (plus historical 'sparkles')
         WHEN 'spark'     THEN 'clover'
         WHEN 'sparkles'  THEN 'clover'
         WHEN 'terminal'  THEN 'square'
@@ -36,13 +52,13 @@ SET avatar = CASE LOWER(BTRIM(COALESCE(avatar, '')))
         WHEN 'chart'     THEN 'hex'
         WHEN 'wallet'    THEN 'wedge'
         WHEN 'plane'     THEN 'cloud'
-        WHEN 'heart'     THEN 'heart'
         WHEN 'music'     THEN 'star'
         WHEN 'briefcase' THEN 'gem'
         ELSE 'clover'
     END,
     updated_at = now()
-WHERE LOWER(BTRIM(COALESCE(avatar, ''))) NOT IN (
-    'blob', 'cloud', 'square', 'sparkle', 'clover', 'heart', 'flower',
-    'teardrop', 'tablet', 'wedge', 'house', 'star', 'hex', 'gem'
-);
+WHERE avatar IS NULL
+   OR avatar NOT IN (
+       'blob', 'cloud', 'square', 'sparkle', 'clover', 'heart', 'flower',
+       'teardrop', 'tablet', 'wedge', 'house', 'star', 'hex', 'gem'
+   );

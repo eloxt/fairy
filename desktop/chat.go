@@ -742,14 +742,15 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 					s.Overflow(s.Visible),
 				).Children(func() {
 					renderBotAvatarLive(botAvatarLiveOpts{
-						Shell:      sh,
-						BotID:      bot.ID,
-						GetIcon:    func() string { return emptyMeta.Get().AvatarIcon },
-						GetColor:   func() string { return emptyMeta.Get().AvatarColor },
-						DipSize:    64,
-						CanvasSize: 76,
-						Gaze:       emptyGaze,
-						MaxFPS:     60,
+						Shell:         sh,
+						BotID:         bot.ID,
+						GetIcon:       func() string { return emptyMeta.Get().AvatarIcon },
+						GetColor:      func() string { return emptyMeta.Get().AvatarColor },
+						DipSize:       64,
+						CanvasSize:    76,
+						Gaze:          emptyGaze,
+						MaxFPS:        60,
+						WindowFocused: bindings.WindowFocused,
 					})
 				})
 				ui.Text(func() string {

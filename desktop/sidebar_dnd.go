@@ -965,6 +965,7 @@ func attachSidebarDragPointer(
 	botID string,
 	getMeta func() sidebarBotRowMeta,
 	compactMemo *ui.Memo[bool],
+	gaze *botAvatarGazeHandle,
 ) {
 	ctx := ui.Current()
 	var pressed bool
@@ -1020,6 +1021,9 @@ func attachSidebarDragPointer(
 					return
 				}
 				dragging = true
+				if gaze != nil {
+					gaze.Reset()
+				}
 			}
 			meta := getMeta()
 			target := dnd.hitTest(ctx, sh, ev.Window.X, ev.Window.Y, botID, compactMemo.Peek())
