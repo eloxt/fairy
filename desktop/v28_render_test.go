@@ -221,7 +221,7 @@ func TestHeadlessV28_AdminMemoryExtractHealthRow_LightDark(t *testing.T) {
 			tt.Frame()
 
 			// 1. Empty state
-			if !tt.HasText("记忆长期治理") || !tt.HasText("夜间记忆自动整理") || !tt.HasText("记忆提炼运行状态") {
+			if !tt.HasText("记忆整理") || !tt.HasText("夜间自动整理") || !tt.HasText("提炼状态") {
 				t.Fatalf("theme=%s: missing governance rows, texts=%v", themeMode, tt.Texts())
 			}
 			if !tt.HasText("尚无提炼记录") {
@@ -352,8 +352,8 @@ func TestHeadlessV28_AdminMemoryExtractHealthRow_LightDark(t *testing.T) {
 			// 4. Auto-recovery: edit extract model in Admin -> 模型 -> PATCH resets MemoryExtractHealth -> System tab reflects fresh state
 			sh.AdminTab.Set(AdminTabModels)
 			tt.Frame()
-			if err := tt.Click("记忆提取模型"); err != nil {
-				t.Fatalf("theme=%s: open 记忆提取模型 select: %v", themeMode, err)
+			if err := tt.Click("记忆提取"); err != nil {
+				t.Fatalf("theme=%s: open 记忆提取 select: %v", themeMode, err)
 			}
 			if err := tt.Click("Claude Haiku 4 · Anthropic"); err != nil {
 				t.Fatalf("theme=%s: pick Claude Haiku 4: %v", themeMode, err)
@@ -392,7 +392,7 @@ func TestHeadlessV28_AdminMemoryExtractHealthRow_LightDark(t *testing.T) {
 			sh.ActiveRoute.Set(RouteSettings)
 			sh.SettingsTab.Set(SettingsTabProfile)
 			tt.Frame()
-			if tt.HasText("记忆提炼运行状态") || tt.HasText("尚无提炼记录") || tt.HasText("连续失败") {
+			if tt.HasText("提炼状态") || tt.HasText("记忆提炼运行状态") || tt.HasText("尚无提炼记录") || tt.HasText("连续失败") {
 				t.Fatalf("theme=%s: ordinary user memory panel must not expose extraction health, texts=%v", themeMode, tt.Texts())
 			}
 			assertV28CleanReactive(t, tt, themeMode+"/user-memory-clean")

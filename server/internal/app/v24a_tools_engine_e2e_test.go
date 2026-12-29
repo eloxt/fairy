@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -332,28 +333,40 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	}
 }
 
-func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SearXNGInternal_Citations_AndWebFetch(t *testing.T) {
+type appTestRewriteRT struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (rt appTestRewriteRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = rt.target.Scheme
+	clone.URL.Host = rt.target.Host
+	clone.Host = rt.target.Host
+	return rt.base.RoundTrip(clone)
+}
+
+func newMockExaHTTPClient(srv *httptest.Server) *http.Client {
+	u, _ := url.Parse(srv.URL)
+	return &http.Client{
+		Transport: appTestRewriteRT{
+			target: u,
+			base:   srv.Client().Transport,
+		},
+	}
+}
+
+func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SSRF_AndWebFetch(t *testing.T) {
 	mockWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/tavily/search":
+		case "/search":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"results": []map[string]any{
 					{
-						"title":   "Fairy V2.4 Release Notes",
-						"url":     "https://docs.fairy.test/v24",
-						"content": "Fairy V2.4 introduces Tool Engine v2 and cloud web_search.",
-					},
-				},
-			})
-		case "/searxng/search":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"results": []map[string]any{
-					{
-						"title":   "Internal SearXNG Hit",
-						"url":     "https://internal.example.org/wiki",
-						"content": "SearXNG self-hosted search result.",
+						"title":      "Fairy V2.4 Release Notes",
+						"url":        "https://docs.fairy.test/v24",
+						"highlights": []string{"Fairy V2.4 introduces Tool Engine v2 and cloud web_search."},
 					},
 				},
 			})
@@ -389,27 +402,26 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SearXNGInternal_Citations_A
 			}
 		default:
 			return llm.FakeStreamStep{
-				Chunks: []string{"根据搜索结果 [1]，Fairy V2.4 带来了工具引擎 v2。"},
+				Chunks: []string{"根据搜索结果，Fairy V2.4 带来了工具引擎 v2。"},
 				Usage:  llm.TokenUsage{InputTokens: 320, OutputTokens: 30},
 			}
 		}
 	}
 
-	env, token, bot := newV24ATestEnv(t, fp, nil, mockWeb.Client(), mockWeb.Client())
+	env, token, bot := newV24ATestEnv(t, fp, nil, newMockExaHTTPClient(mockWeb), mockWeb.Client())
 
-	// 1. Configure Tavily via admin REST API.
+	// 1. Configure Exa via admin REST API.
 	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/settings/web-search", token, protocol.UpdateWebSearchConfigRequest{
 		Enabled:        true,
-		Provider:       protocol.WebSearchProviderTavily,
-		BaseURL:        mockWeb.URL + "/tavily/search",
-		APIKey:         "tvly-secret-test-key-9999",
-		TimeoutSeconds: 10,
+		Provider:       protocol.WebSearchProviderExa,
+		APIKey:         "exa-secret-test-key-9999",
+		TimeoutSeconds: 15,
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT web-search config status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	wsCfg := decodeEnvelope[protocol.WebSearchConfigDTO](t, raw).Data
-	if !wsCfg.Enabled || !wsCfg.HasAPIKey || wsCfg.APIKeyMasked == "tvly-secret-test-key-9999" {
+	if !wsCfg.Enabled || !wsCfg.HasAPIKey || wsCfg.APIKeyMasked == "exa-secret-test-key-9999" || wsCfg.Provider != protocol.WebSearchProviderExa {
 		t.Fatalf("unexpected web search config DTO: %+v", wsCfg)
 	}
 
@@ -423,19 +435,17 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SearXNGInternal_Citations_A
 		t.Fatalf("expected web_search and tool_overflow_stats in admin settings, got %+v", sysSettings)
 	}
 
-	// 3. POST /v1/admin/settings/web-search/test executes search and returns citations.
-	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/settings/web-search/test", token, protocol.TestWebSearchRequest{
-		Query: "Fairy V2.4",
-	})
+	// 3. POST /v1/admin/settings/web-search/test executes built-in lightweight Exa probe.
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/admin/settings/web-search/test", token, protocol.TestWebSearchRequest{})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST web-search test status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	testResp := decodeEnvelope[protocol.TestWebSearchResponse](t, raw).Data
-	if !testResp.OK || testResp.Count != 1 || len(testResp.Citations) != 1 {
+	if !testResp.OK || testResp.Count != 1 || testResp.Provider != "exa" {
 		t.Fatalf("unexpected test web search response: %+v", testResp)
 	}
 
-	// 4. Send chat turn -> web_search appears in core set (6 core tools <= 6), citations emitted on SSE & persisted!
+	// 4. Send chat turn -> web_search appears in core set, zero citations emitted on SSE & persisted!
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content: "搜索一下 Fairy V2.4 的特性",
 	})
@@ -479,25 +489,16 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SearXNGInternal_Citations_A
 		t.Fatalf("expected 0 persisted citations on assistant message, got %d", foundCitations)
 	}
 
-	// 5. PM-3: SearXNG configured against loopback/internal container address succeeds WITHOUT custom search client override!
+	// 5. V2.18: Loopback / plaintext HTTP base_url for Exa is strictly blocked by SSRF guard!
 	envInternal, tokenInternal, _ := newV24ATestEnv(t, nil, nil, nil, nil)
 	resp, raw = envInternal.doJSON(t, http.MethodPut, "/v1/admin/settings/web-search", tokenInternal, protocol.UpdateWebSearchConfigRequest{
 		Enabled:  true,
-		Provider: protocol.WebSearchProviderSearXNG,
-		BaseURL:  mockWeb.URL + "/searxng/search",
+		Provider: protocol.WebSearchProviderExa,
+		BaseURL:  mockWeb.URL + "/search",
+		APIKey:   "exa-blocked-key",
 	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT searxng internal config status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	resp, raw = envInternal.doJSON(t, http.MethodPost, "/v1/admin/settings/web-search/test", tokenInternal, protocol.TestWebSearchRequest{
-		Query: "internal docs",
-	})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST searxng internal test status=%d body=%s", resp.StatusCode, string(raw))
-	}
-	sxResp := decodeEnvelope[protocol.TestWebSearchResponse](t, raw).Data
-	if !sxResp.OK || sxResp.Count != 1 {
-		t.Fatalf("expected SearXNG internal allowlist search to succeed, got %+v", sxResp)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 SSRF/HTTP block for loopback Exa base_url, got status=%d body=%s", resp.StatusCode, string(raw))
 	}
 
 	// Meanwhile web_fetch on default SSRF-guarded client MUST block loopback 127.0.0.1!

@@ -106,7 +106,7 @@ func newMemState() *memState {
 			},
 			"web_search_config": {
 				Key:       "web_search_config",
-				ValueJSON: []byte(`{"enabled":false,"provider":"tavily","base_url":"","api_key_enc":"","timeout_seconds":12}`),
+				ValueJSON: []byte(`{"enabled":false,"provider":"exa","base_url":"","api_key_enc":"","search_type":"auto","content_mode":"highlights","num_results":5,"max_characters":2000,"max_age_hours":-1,"timeout_seconds":15}`),
 				UpdatedAt: now,
 			},
 			"memory_sleep_policy": {

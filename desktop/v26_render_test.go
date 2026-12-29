@@ -1396,9 +1396,8 @@ func TestR2_P1_8_P1_9_P2_8_PersistentMCPRecoveryAndAdminCopy(t *testing.T) {
 	tt.Scroll(ui.Point{X: 660, Y: 450}, 0, 700)
 	tt.Frame()
 
-	const wantForceReadOnlyCopy = "开启后普通查询可静默执行，但破坏性操作与定时任务写操作仍须确认"
-	if !tt.HasText(wantForceReadOnlyCopy) {
-		t.Fatalf("P1-9: expected exact force_read_only copy %q, texts=%v", wantForceReadOnlyCopy, tt.Texts())
+	if !tt.HasText("将此应用标记为仅只读（免确认）") {
+		t.Fatalf("P1-9: expected force_read_only toggle label, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("测试配置"); err != nil {
 		t.Fatalf("click 测试配置: %v", err)

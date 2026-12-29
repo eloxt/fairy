@@ -45,9 +45,9 @@ func FormatAttachmentStorageSecretPlaceholder(hasSecret bool, masked string) str
 	}
 	m := strings.TrimSpace(masked)
 	if m != "" {
-		return "已保存（" + m + "），留空保持不变"
+		return "已保存 " + m + "（留空保持不变）"
 	}
-	return "已保存，留空保持不变"
+	return "已保存（留空保持不变）"
 }
 
 // AttachmentStorageStatusBadge returns the right-side section header status pill copy
@@ -575,4 +575,20 @@ func (s *AppState) TestAdminDecisionConfig(ctx context.Context, req protocol.Tes
 		defer cancelReq()
 	}
 	return s.Client.AdminTestDecisionConfig(reqCtx, req)
+}
+
+// TestAdminEmbeddingConfig sends POST /v1/admin/embedding-config/test without mutating AppState.AdminEmbeddingConfig.
+func (s *AppState) TestAdminEmbeddingConfig(ctx context.Context, req protocol.TestEmbeddingConfigRequest) (protocol.TestEmbeddingConfigResponse, error) {
+	if s.Client == nil {
+		return protocol.TestEmbeddingConfigResponse{}, errors.New("未连接到服务器")
+	}
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.TestEmbeddingConfigResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	return s.Client.AdminTestEmbeddingConfig(reqCtx, req)
 }

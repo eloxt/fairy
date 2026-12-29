@@ -68,13 +68,14 @@ func TestV261_ToolProvider_SanitizesSSRFBlockedErrorsForLLM(t *testing.T) {
 		})),
 	)
 
-	// Enable SearXNG pointing at a public domain that resolves to Fake-IP in strict mode.
+	// Enable Exa pointing at a public domain that resolves to Fake-IP in strict mode.
 	if _, err := svc.UpdateConfig(context.Background(), protocol.UpdateWebSearchConfigRequest{
 		Enabled:  true,
-		Provider: protocol.WebSearchProviderSearXNG,
+		Provider: protocol.WebSearchProviderExa,
 		BaseURL:  "https://search.example.com",
+		APIKey:   "exa-fakeip-test-key-1234",
 	}); err != nil {
-		t.Fatalf("UpdateConfig searxng: %v", err)
+		t.Fatalf("UpdateConfig exa: %v", err)
 	}
 
 	prov := svc.NewToolProvider()

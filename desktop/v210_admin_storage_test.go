@@ -138,18 +138,21 @@ func TestHeadlessV210_AdminAttachmentStorage_LightAndDark(t *testing.T) {
 				return false
 			}
 
-			// 1. Local mode: section visible, "使用中 · 本地磁盘" pill shown, "测试连接" button HIDDEN.
-			for _, want := range []string{"附件存储", "使用中 · 本地磁盘", "本地磁盘存储", "对象存储（S3 兼容 / 七牛云）"} {
+			// 1. Local mode: section visible, V2.18 decluttered header (no status pill), "测试连接" button HIDDEN.
+			for _, want := range []string{"附件存储", "本地磁盘", "对象存储（S3 兼容）"} {
 				if !tt.HasText(want) {
 					t.Fatalf("theme=%s missing expected text %q (texts=%v)", themeMode, want, tt.Texts())
 				}
+			}
+			if tt.HasText("使用中 · 本地磁盘") {
+				t.Fatalf("theme=%s: V2.18 must NOT render removed storage header pill", themeMode)
 			}
 			if hasAccessName("测试连接") {
 				t.Fatalf("theme=%s: '测试连接' button MUST be hidden in local mode", themeMode)
 			}
 
 			// 2. Switch to S3 radio -> form expands + "测试连接" & "保存配置" shown side by side.
-			if err := tt.Click("附件存储：对象存储（S3 兼容 / 七牛云）"); err != nil {
+			if err := tt.Click("附件存储：对象存储（S3 兼容）"); err != nil {
 				t.Fatalf("theme=%s click s3 radio: %v", themeMode, err)
 			}
 			tt.Frame()
@@ -219,22 +222,25 @@ func TestHeadlessV210_AdminAttachmentStorage_LightAndDark(t *testing.T) {
 			deadline = time.Now().Add(2 * time.Second)
 			for time.Now().Before(deadline) {
 				tt.Frame()
-				if tt.HasText("使用中 · 对象存储") {
+				if tt.HasText("附件存储配置已保存并生效") {
 					break
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			if !tt.HasText("使用中 · 对象存储") {
-				t.Fatalf("theme=%s expected '使用中 · 对象存储' pill after save, texts=%v", themeMode, tt.Texts())
+			if !tt.HasText("附件存储配置已保存并生效") {
+				t.Fatalf("theme=%s expected saved confirmation after save, texts=%v", themeMode, tt.Texts())
+			}
+			if tt.HasText("使用中 · 对象存储") {
+				t.Fatalf("theme=%s: V2.18 must NOT render removed s3 header pill", themeMode)
 			}
 
-			// 7. Masked secret placeholder shown, plaintext secret NEVER echoed anywhere!
+			// 7. Masked secret placeholder shown once (inside input placeholder, zero duplicate helper text below), plaintext secret NEVER echoed!
 			joinedAfterSave := strings.Join(tt.Texts(), "\n")
 			if strings.Contains(joinedAfterSave, "SK_DEMO_SECRET_8899") {
 				t.Fatalf("theme=%s plaintext secret leaked in UI texts!", themeMode)
 			}
-			if !strings.Contains(joinedAfterSave, "已保存（****8899），留空保持不变") {
-				t.Fatalf("theme=%s expected masked secret placeholder in UI, texts=%v", themeMode, tt.Texts())
+			if strings.Count(joinedAfterSave, "已保存 ****8899（留空保持不变）") > 1 {
+				t.Fatalf("theme=%s duplicate secret placeholder rendered in UI, texts=%v", themeMode, tt.Texts())
 			}
 
 			// 8. Change Bucket while saved driver is s3 -> soft amber bucket-change notice appears!
@@ -244,7 +250,7 @@ func TestHeadlessV210_AdminAttachmentStorage_LightAndDark(t *testing.T) {
 			}
 
 			// 9. Switch s3 -> local -> neutral fallback notice appears and "测试连接" hides again!
-			if err := tt.Click("附件存储：本地磁盘存储"); err != nil {
+			if err := tt.Click("附件存储：本地磁盘"); err != nil {
 				t.Fatalf("theme=%s switch back to local: %v", themeMode, err)
 			}
 			tt.Frame()
@@ -255,7 +261,7 @@ func TestHeadlessV210_AdminAttachmentStorage_LightAndDark(t *testing.T) {
 				t.Fatalf("theme=%s '测试连接' must be hidden after switching to local", themeMode)
 			}
 
-			// 10. Verify env_default source renders exact "环境变量默认" pill!
+			// 10. Verify env_default source does NOT render removed "环境变量默认" header pill (V2.18 declutter)!
 			sh.App.RunOnUI(func() {
 				cur := model.CloneSystemSettingsDTO(*sh.App.AdminSettings.Peek())
 				cur.AttachmentStorage = &protocol.AttachmentStorageConfigDTO{
@@ -265,8 +271,8 @@ func TestHeadlessV210_AdminAttachmentStorage_LightAndDark(t *testing.T) {
 				sh.App.AdminSettings.Set(&cur)
 			})
 			tt.Frame()
-			if !tt.HasText("环境变量默认") {
-				t.Fatalf("theme=%s expected '环境变量默认' pill for env_default source, texts=%v", themeMode, tt.Texts())
+			if tt.HasText("环境变量默认") {
+				t.Fatalf("theme=%s V2.18 must NOT render removed '环境变量默认' header pill, texts=%v", themeMode, tt.Texts())
 			}
 
 			// 11. Reactive health: OwnedWrites=0, Untracked=0, StaticEffects=0!
@@ -308,7 +314,7 @@ func TestHeadlessV210_NormalUserZeroAttachmentStorageExposure(t *testing.T) {
 	tt.Frame()
 
 	joined := strings.Join(tt.Texts(), "\n")
-	for _, forbidden := range []string{"附件存储", "对象存储（S3 兼容 / 七牛云）", "路径风格（Path-Style）", "测试连接"} {
+	for _, forbidden := range []string{"附件存储", "对象存储（S3 兼容）", "路径风格（Path-Style）", "测试连接"} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("normal user view must never expose %q (texts=%v)", forbidden, tt.Texts())
 		}

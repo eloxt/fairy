@@ -836,8 +836,8 @@ func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 24 {
-		t.Fatalf("expected exactly 24 continuous embedded SQL migrations (0001..0024), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 25 {
+		t.Fatalf("expected exactly 25 continuous embedded SQL migrations (0001..0025), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0021_v214_context_polishing.sql")
@@ -993,6 +993,54 @@ func TestEmbeddedMigration0024V2173DBotAvatars(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0024_v217_3d_bot_avatars.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0025V218ExaWebSearch(t *testing.T) {
+	entries, err := fs.ReadDir(Files, ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations dir: %v", err)
+	}
+	sqlFiles := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			sqlFiles = append(sqlFiles, e.Name())
+		}
+	}
+	if len(sqlFiles) != 25 {
+		t.Fatalf("expected exactly 25 continuous embedded SQL migrations (0001..0025), got %d: %v", len(sqlFiles), sqlFiles)
+	}
+
+	raw, err := Files.ReadFile("0025_v218_exa_web_search.sql")
+	if err != nil {
+		t.Fatalf("read 0025_v218_exa_web_search.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	for _, forbidden := range []string{"CREATE EXTENSION", "CONCURRENTLY", "CREATE TABLE", "ALTER TABLE"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("0025_v218_exa_web_search.sql must not contain %q", forbidden)
+		}
+	}
+	required := []string{
+		"INSERT INTO system_settings",
+		"ON CONFLICT (key) DO NOTHING",
+		"'web_search_config'",
+		"'provider', 'exa'",
+		"'search_type', 'auto'",
+		"'content_mode', 'highlights'",
+		"'num_results', 5",
+		"'max_characters', 2000",
+		"'max_age_hours', -1",
+		"'timeout_seconds', 15",
+		"COALESCE(lower(trim(value_json->>'provider')), '') <> 'exa'",
+		"COALESCE(lower(trim(value_json->>'provider')), '') = 'exa'",
+		"|| value_json",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0025_v218_exa_web_search.sql missing expected fragment: %s", needle)
 		}
 	}
 }

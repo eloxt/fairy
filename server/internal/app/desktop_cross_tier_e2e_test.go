@@ -1674,10 +1674,10 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"results": []map[string]any{
 				{
-					"title":          "Fairy V2.4 发布公告",
-					"url":            "https://docs.fairy.example/v24",
-					"content":        "Fairy V2.4 带来联网搜索与原生 Shimmer 状态。",
-					"published_date": "2026-12-24",
+					"title":         "Fairy V2.4 发布公告",
+					"url":           "https://docs.fairy.example/v24",
+					"highlights":    []string{"Fairy V2.4 带来联网搜索与原生 Shimmer 状态。"},
+					"publishedDate": "2026-12-24",
 				},
 			},
 		})
@@ -1798,7 +1798,7 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 		}
 	}
 
-	env, token, bot := newV24ATestEnv(t, fp, up, mockWeb.Client(), mockWeb.Client())
+	env, token, bot := newV24ATestEnv(t, fp, up, newMockExaHTTPClient(mockWeb), mockWeb.Client())
 	oauthApps = connectV24AOAuthApps(t, env, token, up)
 	ctx := context.Background()
 
@@ -1825,16 +1825,15 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 	// --- 1. Admin Web Search config via desktop AppState ---
 	savedWS, err := owner.UpdateAdminWebSearchConfig(ctx, protocol.UpdateWebSearchConfigRequest{
 		Enabled:        true,
-		Provider:       protocol.WebSearchProviderTavily,
-		BaseURL:        mockWeb.URL + "/tavily/search",
-		APIKey:         "tvly-cross-tier-secret-key",
-		TimeoutSeconds: 10,
+		Provider:       protocol.WebSearchProviderExa,
+		APIKey:         "exa-cross-tier-secret-key",
+		TimeoutSeconds: 15,
 	})
-	if err != nil || !savedWS.Enabled || !savedWS.HasAPIKey || savedWS.APIKeyMasked == "tvly-cross-tier-secret-key" {
+	if err != nil || !savedWS.Enabled || !savedWS.HasAPIKey || savedWS.APIKeyMasked == "exa-cross-tier-secret-key" {
 		t.Fatalf("UpdateAdminWebSearchConfig failed: %+v err=%v", savedWS, err)
 	}
-	testWS, err := owner.TestAdminWebSearch(ctx, protocol.TestWebSearchRequest{Query: "Fairy V2.4"})
-	if err != nil || !testWS.OK || testWS.Count != 1 || len(testWS.Citations) != 1 {
+	testWS, err := owner.TestAdminWebSearch(ctx, protocol.TestWebSearchRequest{})
+	if err != nil || !testWS.OK || testWS.Count != 1 || testWS.Provider != "exa" {
 		t.Fatalf("TestAdminWebSearch failed: %+v err=%v", testWS, err)
 	}
 

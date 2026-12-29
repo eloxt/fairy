@@ -649,8 +649,8 @@ func TestHeadlessV25AMemoryGovernanceAdminAndDualTheme(t *testing.T) {
 		sh.ActiveRoute.Set(RouteAdmin)
 		sh.AdminTab.Set(AdminTabSystem)
 		tt.Frame()
-		if !tt.HasText("记忆长期治理") || !tt.HasText("夜间记忆自动整理") {
-			t.Fatalf("theme=%s: expected 记忆长期治理 in Admin→系统, texts=%v", tc.name, tt.Texts())
+		if !tt.HasText("记忆整理") || !tt.HasText("夜间自动整理") {
+			t.Fatalf("theme=%s: expected 记忆整理 in Admin→系统, texts=%v", tc.name, tt.Texts())
 		}
 		assertNoTechnicalJargon(t, tt.Texts(), "AdminMemorySleep-"+tc.name)
 
@@ -679,14 +679,14 @@ func TestHeadlessV25AMemoryGovernanceAdminAndDualTheme(t *testing.T) {
 		assertNoTechnicalJargon(t, tt.Texts(), "ChatInspector-"+tc.name)
 	}
 
-	// 2. Toggle 夜间记忆自动整理 switch -> PATCH /v1/admin/settings
+	// 2. Toggle 夜间自动整理 switch -> PATCH /v1/admin/settings
 	uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
 	tt.Resize(1280, 3200)
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()
-	if err := tt.Click("夜间记忆自动整理"); err != nil {
-		t.Fatalf("click 夜间记忆自动整理: %v", err)
+	if err := tt.Click("夜间自动整理"); err != nil {
+		t.Fatalf("click 夜间自动整理: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && !sleepPatched.Load() {

@@ -441,25 +441,28 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 			t.Fatalf("expected admin nav item %q, texts=%v", nav, tt.Texts())
 		}
 	}
-	// 2. All 3 Inset Groups rendered cleanly
+	// 2. All 3 Inset Groups rendered cleanly (V2.18 decluttered titles & badge whitelist)
 	for _, want := range []string{
-		"连接器应用（用户 OAuth）",
+		"OAuth 连接器",
 		"+ 添加连接器应用",
 		"Notion",
 		"内部 Jira",
 		"内网",
-		"已停用",
-		"全站共享远端 MCP",
+		"共享 MCP",
 		"+ 添加共享服务",
 		"研发工单系统",
-		"写操作需确认",
 		"个人连接策略",
-		"允许普通用户添加自定义远端连接",
-		"每人自定义连接上限",
+		"允许用户添加自定义连接",
+		"单用户数量上限",
 		"保存策略",
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected %q on Admin -> Connections page, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, removed := range []string{"已停用", "写操作需确认"} {
+		if tt.HasText(removed) {
+			t.Fatalf("V2.18 connections page must NOT render removed badge %q, texts=%v", removed, tt.Texts())
 		}
 	}
 

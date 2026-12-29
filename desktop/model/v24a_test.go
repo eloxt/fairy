@@ -429,10 +429,16 @@ func TestV24A_AdminWebSearchConfigLifecycleAndCrossAccountIsolation(t *testing.T
 	var mu sync.Mutex
 	stored := protocol.WebSearchConfigDTO{
 		Enabled:        false,
-		Provider:       protocol.WebSearchProviderTavily,
-		TimeoutSeconds: 12,
+		Provider:       protocol.WebSearchProviderExa,
+		TimeoutSeconds: 15,
+		SearchType:     protocol.ExaSearchTypeAuto,
+		ContentMode:    protocol.ExaContentModeHighlights,
+		NumResults:     5,
+		MaxCharacters:  2000,
+		MaxAgeHours:    -1,
 	}
 	var lastTestReq protocol.TestWebSearchRequest
+	var lastEmbTestReq protocol.TestEmbeddingConfigRequest
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -447,17 +453,32 @@ func TestV24A_AdminWebSearchConfigLifecycleAndCrossAccountIsolation(t *testing.T
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
 			stored.Enabled = req.Enabled
-			stored.Provider = req.Provider
+			stored.Provider = protocol.WebSearchProviderExa
 			stored.BaseURL = req.BaseURL
 			if req.TimeoutSeconds > 0 {
 				stored.TimeoutSeconds = req.TimeoutSeconds
+			}
+			if req.SearchType.IsValid() {
+				stored.SearchType = req.SearchType
+			}
+			if req.ContentMode.IsValid() {
+				stored.ContentMode = req.ContentMode
+			}
+			if req.NumResults > 0 {
+				stored.NumResults = req.NumResults
+			}
+			if req.MaxCharacters > 0 {
+				stored.MaxCharacters = req.MaxCharacters
+			}
+			if req.MaxAgeHours != nil {
+				stored.MaxAgeHours = *req.MaxAgeHours
 			}
 			if req.ClearAPIKey {
 				stored.HasAPIKey = false
 				stored.APIKeyMasked = ""
 			} else if req.APIKey != "" {
 				stored.HasAPIKey = true
-				stored.APIKeyMasked = "tvly-****"
+				stored.APIKeyMasked = "exa-****"
 			}
 			cp := stored
 			mu.Unlock()
@@ -470,10 +491,20 @@ func TestV24A_AdminWebSearchConfigLifecycleAndCrossAccountIsolation(t *testing.T
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.TestWebSearchResponse{
 				OK:        true,
-				Provider:  string(req.Provider),
+				Provider:  string(protocol.WebSearchProviderExa),
 				LatencyMs: 88,
-				Count:     3,
-				Citations: []protocol.CitationDTO{{Index: 1, Title: "Test Hit", URL: "https://example.com", Domain: "example.com"}},
+				Count:     1,
+			}))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/embedding-config/test":
+			var req protocol.TestEmbeddingConfigRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			lastEmbTestReq = req
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.TestEmbeddingConfigResponse{
+				OK:         true,
+				LatencyMs:  64,
+				Dimensions: 1536,
 			}))
 		default:
 			http.NotFound(w, r)
@@ -498,40 +529,66 @@ func TestV24A_AdminWebSearchConfigLifecycleAndCrossAccountIsolation(t *testing.T
 
 	ctx := context.Background()
 	cfg, err := app.LoadAdminWebSearchConfig(ctx)
-	if err != nil || cfg.Provider != protocol.WebSearchProviderTavily {
+	if err != nil || cfg.Provider != protocol.WebSearchProviderExa {
 		t.Fatalf("LoadAdminWebSearchConfig: cfg=%+v err=%v", cfg, err)
 	}
 
+	maxAge := 24
 	updated, err := app.UpdateAdminWebSearchConfig(ctx, protocol.UpdateWebSearchConfigRequest{
 		Enabled:        true,
-		Provider:       protocol.WebSearchProviderSearXNG,
-		BaseURL:        "http://searxng.internal:8080",
-		TimeoutSeconds: 15,
+		Provider:       protocol.WebSearchProviderExa,
+		APIKey:         "exa-live-key",
+		BaseURL:        "https://exa.proxy.example.com",
+		TimeoutSeconds: 18,
+		SearchType:     protocol.ExaSearchTypeDeep,
+		ContentMode:    protocol.ExaContentModeText,
+		NumResults:     8,
+		MaxCharacters:  3000,
+		MaxAgeHours:    &maxAge,
 	})
-	if err != nil || !updated.Enabled || updated.Provider != protocol.WebSearchProviderSearXNG || updated.BaseURL != "http://searxng.internal:8080" {
+	if err != nil || !updated.Enabled || updated.Provider != protocol.WebSearchProviderExa || updated.BaseURL != "https://exa.proxy.example.com" || updated.SearchType != protocol.ExaSearchTypeDeep {
 		t.Fatalf("UpdateAdminWebSearchConfig: updated=%+v err=%v", updated, err)
 	}
-	if app.AdminWebSearchConfig.Peek() == nil || app.AdminWebSearchConfig.Peek().Provider != protocol.WebSearchProviderSearXNG {
+	if app.AdminWebSearchConfig.Peek() == nil || app.AdminWebSearchConfig.Peek().Provider != protocol.WebSearchProviderExa {
 		t.Fatalf("expected AdminWebSearchConfig signal updated")
 	}
-	if app.AdminSettings.Peek().WebSearch == nil || app.AdminSettings.Peek().WebSearch.BaseURL != "http://searxng.internal:8080" {
+	if app.AdminSettings.Peek().WebSearch == nil || app.AdminSettings.Peek().WebSearch.BaseURL != "https://exa.proxy.example.com" {
 		t.Fatalf("expected AdminSettings.WebSearch mirrored")
 	}
 
 	testResp, err := app.TestAdminWebSearch(ctx, protocol.TestWebSearchRequest{
-		Query:    "Fairy AI",
-		Provider: protocol.WebSearchProviderSearXNG,
-		BaseURL:  "http://searxng.internal:8080",
+		BaseURL:        "https://exa.proxy.example.com",
+		SearchType:     protocol.ExaSearchTypeDeep,
+		ContentMode:    protocol.ExaContentModeText,
+		TimeoutSeconds: 18,
 	})
-	if err != nil || !testResp.OK || testResp.Count != 3 || testResp.LatencyMs != 88 {
+	if err != nil || !testResp.OK || testResp.Count != 1 || testResp.LatencyMs != 88 {
 		t.Fatalf("TestAdminWebSearch: resp=%+v err=%v", testResp, err)
 	}
 	mu.Lock()
-	if lastTestReq.Query != "Fairy AI" || lastTestReq.BaseURL != "http://searxng.internal:8080" {
+	if lastTestReq.BaseURL != "https://exa.proxy.example.com" || lastTestReq.SearchType != protocol.ExaSearchTypeDeep {
 		mu.Unlock()
 		t.Fatalf("unexpected test request payload: %+v", lastTestReq)
 	}
 	mu.Unlock()
+
+	embResp, err := app.TestAdminEmbeddingConfig(ctx, protocol.TestEmbeddingConfigRequest{
+		Provider:        protocol.ProviderOpenAICompat,
+		ProviderModelID: "text-embedding-3-small",
+		Dimensions:      1536,
+	})
+	if err != nil || !embResp.OK || embResp.Dimensions != 1536 || embResp.LatencyMs != 64 {
+		t.Fatalf("TestAdminEmbeddingConfig: resp=%+v err=%v", embResp, err)
+	}
+	mu.Lock()
+	if lastEmbTestReq.ProviderModelID != "text-embedding-3-small" {
+		mu.Unlock()
+		t.Fatalf("unexpected embedding test request payload: %+v", lastEmbTestReq)
+	}
+	mu.Unlock()
+	if app.AdminEmbeddingConfig.Peek() != nil {
+		t.Fatalf("TestAdminEmbeddingConfig must not mutate AppState.AdminEmbeddingConfig")
+	}
 
 	// Cross-account / logout isolation clears AdminWebSearchConfig
 	app.Logout(ctx, false)

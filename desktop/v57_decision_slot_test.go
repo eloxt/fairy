@@ -218,7 +218,7 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 	// 1. Verify normal user view has ZERO technical leakage (AC-10)
 	sh.ActiveRoute.Set(RouteChat)
 	tt.Frame()
-	for _, forbidden := range []string{"决策模型", "辅助模型", "上下文压缩模型"} {
+	for _, forbidden := range []string{"决策模型", "辅助模型", "上下文压缩"} {
 		if tt.HasText(forbidden) {
 			t.Fatalf("user chat view must NOT expose %q", forbidden)
 		}
@@ -237,18 +237,20 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 	}
 	for _, want := range []string{
 		"辅助模型",
-		"记忆提取模型",
-		"用于后台自动提炼记忆、睡眠整理，以及跨段检索查询改写（未启用独立决策模型时兼任空闲话题路由；查询改写与话题路由仅在显式指定模型时生效）",
+		"记忆提取",
 		"GPT-4o mini · OpenAI 兼容",
-		"上下文压缩模型",
-		"用于长对话上下文压缩、空闲话题摘要预热与归档总结",
-		"未单独指定（压缩跟随主模型 / 后台摘要不回退主模型）",
+		"上下文压缩",
+		"未单独指定",
 		"决策模型",
-		"启用独立决策模型",
+		"未配置",
+		"配置…",
 	} {
 		if !tt.HasText(want) {
-			t.Fatalf("Admin Models missing V5.8 text %q, texts=%v", want, tt.Texts())
+			t.Fatalf("Admin Models missing V2.18 text %q, texts=%v", want, tt.Texts())
 		}
+	}
+	if tt.HasText("启用独立决策模型") {
+		t.Fatalf("V2.18 unconfigured decision model must collapse to summary card without inline switch")
 	}
 	if tt.HasText("已停用") || tt.HasText("指向的模型已不存在或不可用") {
 		t.Fatalf("inactive backup chat model must NOT trigger disabled/invalid warning, texts=%v", tt.Texts())
@@ -259,8 +261,8 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 	saveVisualShotIfRequested(t, shotsDir, "01-admin-models-2slots-light.png", tt.Image())
 
 	// 3. Select inactive backup model for Context Compact slot -> verifies sparse PATCH
-	if err := tt.Click("上下文压缩模型"); err != nil {
-		t.Fatalf("open 上下文压缩模型 select: %v", err)
+	if err := tt.Click("上下文压缩"); err != nil {
+		t.Fatalf("open 上下文压缩 select: %v", err)
 	}
 	if err := tt.Click("GPT-6 Luna Decision · OpenAI 兼容"); err != nil {
 		t.Fatalf("pick GPT-6 Luna Decision: %v", err)
@@ -300,7 +302,7 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 		t.Fatalf("click delete on m-dec: %v", err)
 	}
 	tt.Frame()
-	wantSingleDel := "该模型正被「辅助模型」中的上下文压缩模型引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
+	wantSingleDel := "该模型正被「辅助模型」中的上下文压缩引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
 	if !tt.HasText(wantSingleDel) {
 		t.Fatalf("expected single-slot delete warning %q, texts=%v", wantSingleDel, tt.Texts())
 	}
@@ -320,7 +322,7 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 		t.Fatalf("click delete on m-dec (2-slot): %v", err)
 	}
 	tt.Frame()
-	wantMultiDel := "该模型正被「辅助模型」中的记忆提取模型、上下文压缩模型引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
+	wantMultiDel := "该模型正被「辅助模型」中的记忆提取、上下文压缩引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
 	if !tt.HasText(wantMultiDel) {
 		t.Fatalf("expected 2-slot delete warning %q, texts=%v", wantMultiDel, tt.Texts())
 	}
@@ -337,7 +339,7 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 	tt.SetDark(true)
 	tt.Advance(250 * time.Millisecond)
 
-	wantAmber := "当前「记忆提取模型」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。"
+	wantAmber := "当前「记忆提取」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。"
 	if !tt.HasText("已移除模型") || !tt.HasText(wantAmber) {
 		t.Fatalf("expected 已移除模型 and amber notice %q, texts=%v", wantAmber, tt.Texts())
 	}
@@ -590,7 +592,7 @@ func TestHeadlessV57_PassiveHydrationEmitsZeroPatchRequests(t *testing.T) {
 		})
 	}()
 
-	wantAmber := "当前「记忆提取模型」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。"
+	wantAmber := "当前「记忆提取」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。"
 	deadline := time.Now().Add(2 * time.Second)
 	hydrated := false
 	for time.Now().Before(deadline) {

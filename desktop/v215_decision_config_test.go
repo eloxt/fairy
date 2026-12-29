@@ -245,7 +245,7 @@ func TestHeadlessV215_AdminDecisionConfigFullFlowAndVisualShots(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Verify 4-group layout & copy.
+	// Verify 4-group layout & copy (V2.18 decluttered titles).
 	texts := tt.Texts()
 	idxOf := func(needle string) int {
 		for i, tx := range texts {
@@ -258,15 +258,24 @@ func TestHeadlessV215_AdminDecisionConfigFullFlowAndVisualShots(t *testing.T) {
 	g1 := idxOf("对话模型")
 	g2 := idxOf("辅助模型")
 	g3 := idxOf("决策模型")
-	g4 := idxOf("全局向量检索模型（Embedding）")
+	g4 := idxOf("向量模型")
 	if g1 < 0 || g2 < 0 || g3 < 0 || g4 < 0 || !(g1 < g2 && g2 < g3 && g3 < g4) {
-		t.Fatalf("expected 4 groups in order (对话模型 < 辅助模型 < 决策模型 < 全局向量检索模型（Embedding）), indices=%d,%d,%d,%d", g1, g2, g3, g4)
+		t.Fatalf("expected 4 groups in order (对话模型 < 辅助模型 < 决策模型 < 向量模型), indices=%d,%d,%d,%d", g1, g2, g3, g4)
 	}
-	if !tt.HasText("决策模型单次前向输出概率，无输出 Token 费用") {
-		t.Fatalf("missing input-only fee helper text")
+	if !tt.HasText("未配置") {
+		t.Fatalf("expected unconfigured decision model summary")
 	}
 
-	// 3. Protocol switching: OpenAI -> System One auto-fills official Base URL & shows DashScope hint!
+	// Open unified 480px Decision Model modal ("配置决策模型")
+	if err := tt.Click("配置决策模型"); err != nil {
+		t.Fatalf("open decision model modal: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("配置决策模型") {
+		t.Fatalf("expected decision modal title 配置决策模型, texts=%v", tt.Texts())
+	}
+
+	// 3. Protocol switching: OpenAI -> System One auto-fills official Base URL
 	if err := tt.Click("决策模型协议格式"); err != nil {
 		t.Fatalf("open protocol select: %v", err)
 	}
@@ -274,9 +283,6 @@ func TestHeadlessV215_AdminDecisionConfigFullFlowAndVisualShots(t *testing.T) {
 		t.Fatalf("pick System One: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("留空使用官方默认地址；阿里云百炼请填写 https://dashscope.aliyuncs.com/compatible-mode/v1") {
-		t.Fatalf("expected System One DashScope hint text, texts=%v", tt.Texts())
-	}
 
 	replaceInput := func(label, text string) {
 		t.Helper()
@@ -315,13 +321,9 @@ func TestHeadlessV215_AdminDecisionConfigFullFlowAndVisualShots(t *testing.T) {
 	}
 	tt.Frame()
 
-	// Fill Model ID, API Key, and toggle Enable switch
+	// Fill Model ID and API Key (first-time save auto-enables without modal enable switch)
 	replaceInput("决策模型 ID", "jev")
 	replaceInput("决策模型 API Key", "sk-live-secret-key-7890")
-	if err := tt.Click("启用独立决策模型"); err != nil {
-		t.Fatalf("toggle enable switch: %v", err)
-	}
-	tt.Frame()
 
 	// 4. Click "测试连接" -> emerald success banner appears!
 	if err := tt.Click("测试连接"); err != nil {
@@ -341,7 +343,14 @@ func TestHeadlessV215_AdminDecisionConfigFullFlowAndVisualShots(t *testing.T) {
 		t.Fatalf("expected emerald test OK banner, texts=%v", tt.Texts())
 	}
 
-	// Save config -> sends PUT /v1/admin/decision-config, clears API Key field, shows 已保存 & status pill 已启用 · System One!
+	// 5. Editing any draft field MUST immediately clear the old test OK banner!
+	replaceInput("决策模型 ID", "jev-2")
+	if tt.HasText("✓ 连接正常（42 ms · 返回概率 0.99）") {
+		t.Fatalf("editing draft field MUST immediately clear stale test OK banner")
+	}
+	replaceInput("决策模型 ID", "jev")
+
+	// Save config -> sends PUT /v1/admin/decision-config (auto-enabled), closes modal, shows 已保存 & summary row (jev / System One)!
 	if err := tt.Click("保存"); err != nil {
 		t.Fatalf("click 保存: %v", err)
 	}
@@ -349,32 +358,30 @@ func TestHeadlessV215_AdminDecisionConfigFullFlowAndVisualShots(t *testing.T) {
 	savedDone := false
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("已保存") && tt.HasText("已启用 · System One") {
+		if tt.HasText("已保存") && tt.HasText("jev") && tt.HasText("System One") {
 			savedDone = true
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !savedDone {
-		t.Fatalf("expected 已保存 and 已启用 · System One pill, texts=%v", tt.Texts())
+		t.Fatalf("expected 已保存 and configured decision summary (jev / System One), texts=%v", tt.Texts())
 	}
 	if tt.HasText("sk-live-secret-key-7890") {
 		t.Fatalf("plaintext API key must be cleared after save")
 	}
 
-	// Export Light HD screenshot showing all 4 groups + Group 3 enabled System One + emerald test OK banner + 已保存.
+	// Export Light HD screenshot if requested
 	shotsDir := os.Getenv("FAIRY_V215_SHOTS_DIR")
 	saveVisualShotIfRequested(t, shotsDir, "01-admin-models-4groups-light-test-ok.png", tt.Image())
 
-	// 5. Editing any draft field MUST immediately clear the old test OK banner!
-	replaceInput("决策模型 ID", "jev-2")
-	if tt.HasText("✓ 连接正常（42 ms · 返回概率 0.99）") {
-		t.Fatalf("editing draft field MUST immediately clear stale test OK banner")
-	}
-
-	// 6. Switch to Dark mode and test connection failure -> renders sanitized red banner with 0 key leak!
+	// 6. Reopen in Dark mode and test connection failure -> renders sanitized red banner with 0 key leak!
 	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
 	tt.SetDark(true)
+	if err := tt.Click("编辑决策模型"); err != nil {
+		t.Fatalf("reopen 编辑决策模型: %v", err)
+	}
+	tt.Frame()
 	mu.Lock()
 	testMode = "fail"
 	mu.Unlock()
@@ -532,14 +539,17 @@ func TestHeadlessV215_CustomBaseURLHydrationPriceValidationAndCrossTargetError(t
 	hydrated := false
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("https://custom.gateway.example/v1") && tt.HasText("已启用 · System One") {
+		if tt.HasText("jev") && tt.HasText("System One") {
 			hydrated = true
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !hydrated {
-		t.Fatalf("expected async hydrated custom Base URL to remain intact, texts=%v", tt.Texts())
+		t.Fatalf("expected async hydrated decision summary (jev / System One), texts=%v", tt.Texts())
+	}
+	if err := tt.Click("编辑决策模型"); err != nil {
+		t.Fatalf("open 编辑决策模型 modal: %v", err)
 	}
 	for i := 0; i < 6; i++ {
 		tt.Frame()
@@ -575,7 +585,7 @@ func TestHeadlessV215_CustomBaseURLHydrationPriceValidationAndCrossTargetError(t
 			t.Fatalf("click 保存 (%s): %v", badPrice, err)
 		}
 		tt.Frame()
-		if !tt.HasText("保存失败：输入单价必须为非负美元数值（$/1M）") {
+		if !tt.HasText("输入单价必须为非负美元数值（$/1M）") {
 			t.Fatalf("expected validation error for price=%q, texts=%v", badPrice, tt.Texts())
 		}
 	}
@@ -609,7 +619,11 @@ func TestHeadlessV215_CustomBaseURLHydrationPriceValidationAndCrossTargetError(t
 	}
 	mu.Unlock()
 
-	// Explicit "0" -> sends *PriceInputMicros == 0!
+	// Reopen modal and submit explicit "0" -> sends *PriceInputMicros == 0!
+	if err := tt.Click("编辑决策模型"); err != nil {
+		t.Fatalf("reopen 编辑决策模型 (0 price): %v", err)
+	}
+	tt.Frame()
 	replaceInput("决策模型输入单价", "0")
 	if err := tt.Click("保存"); err != nil {
 		t.Fatalf("click 保存 (0 price): %v", err)
@@ -633,6 +647,10 @@ func TestHeadlessV215_CustomBaseURLHydrationPriceValidationAndCrossTargetError(t
 	mu.Unlock()
 
 	// 3. Changing Base URL with empty API key triggers 400 inline red notice on both Test and Save.
+	if err := tt.Click("编辑决策模型"); err != nil {
+		t.Fatalf("reopen 编辑决策模型 (cross-target): %v", err)
+	}
+	tt.Frame()
 	replaceInput("决策模型 Base URL", "https://other.gateway.example/v1")
 	if err := tt.Click("测试连接"); err != nil {
 		t.Fatalf("click 测试连接 (cross-target): %v", err)

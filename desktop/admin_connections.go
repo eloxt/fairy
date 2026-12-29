@@ -906,9 +906,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 			flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), pageNotice)
 		})
 
-		// Group 1: 连接器应用（用户 OAuth）
+		// Group 1: OAuth 连接器
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("连接器应用（用户 OAuth）", func() {
+			sectionHeader("OAuth 连接器", func() {
 				primaryActionBtn(sh, "+ 添加连接器应用", nil, openCreateOAuthApp)
 			})
 			insetGroup(func() {
@@ -1020,9 +1020,6 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 										if app.AllowPrivateIP {
 											statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
 										}
-										if !app.IsEnabled {
-											statusPill("已停用", mutedBadgeTextColor(), mutedBadgeBgColor())
-										}
 									})
 									if subText != "" {
 										ui.Text(subText).Style(
@@ -1049,9 +1046,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 			})
 		})
 
-		// Group 2: 全站共享远端 MCP
+		// Group 2: 共享 MCP
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("全站共享远端 MCP", func() {
+			sectionHeader("共享 MCP", func() {
 				primaryActionBtn(sh, "+ 添加共享服务", nil, openCreateSharedMCP)
 			})
 			insetGroup(func() {
@@ -1141,8 +1138,6 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 										ui.Text(srv.Name).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 										if srv.ForceReadOnly {
 											statusPill("仅只读", mutedBadgeTextColor(), mutedBadgeBgColor())
-										} else {
-											statusPill("写操作需确认", mutedBadgeTextColor(), mutedBadgeBgColor())
 										}
 										if srv.AllowPrivateIP {
 											statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
@@ -1203,11 +1198,11 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
 			sectionHeader("个人连接策略", nil)
 			insetGroup(func() {
-				insetRow("允许普通用户添加自定义远端连接", "开启后用户可在「设置 → 连接」中添加自己的远端 MCP 服务", false, func() {
-					fairySwitch(policyAllowSig, "").Label("允许普通用户添加自定义远端连接")
+				insetRow("允许用户添加自定义连接", "", false, func() {
+					fairySwitch(policyAllowSig, "").Label("允许用户添加自定义连接")
 				})
-				insetRow("每人自定义连接上限", "每位普通用户最多可添加的个人远端 MCP 数量（1–50，默认 10）", false, func() {
-					inp := ui.TextInput(policyMaxSig).Label("每人自定义连接上限").Style(s.Width(100), tnumAttr())
+				insetRow("单用户数量上限", "", false, func() {
+					inp := ui.TextInput(policyMaxSig).Placeholder("1–50").Label("单用户数量上限").Style(s.Width(100), tnumAttr())
 					inp.Disabled(func() bool { return !policyAllowSig.Get() })
 				})
 			})
@@ -1391,11 +1386,6 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					if oauthModeIdxSig.Get() == 0 {
 						// Auto discovery mode + collapsible pre-registered Client ID / Secret
 						ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-							ui.Text("自动从目标服务发现授权地址，并在支持时自动完成应用注册。").Style(
-								s.FontSize(11.5),
-								s.TextColor(s.Palette.TextMuted),
-								s.LineHeight(1.45),
-							)
 							ui.ButtonBase().
 								Label("展开预先申请的凭据").
 								Style(
@@ -1484,15 +1474,8 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					})
 				})
 
-				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-					kvRow("将此应用标记为仅只读（免确认）", func() {
-						fairySwitch(oauthForceReadOnlySig, "").Label("将此应用标记为仅只读（免确认）")
-					})
-					ui.Text("开启后普通查询可静默执行，但破坏性操作与定时任务写操作仍须确认").Style(
-						s.FontSize(11.5),
-						s.TextColor(s.Palette.TextMuted),
-						s.LineHeight(1.4),
-					)
+				kvRow("将此应用标记为仅只读（免确认）", func() {
+					fairySwitch(oauthForceReadOnlySig, "").Label("将此应用标记为仅只读（免确认）")
 				})
 
 				kvRow("全站启用此连接器", func() {

@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
-	"strconv"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
@@ -20,13 +22,16 @@ import (
 )
 
 const (
-	DefaultSearchCount = 5
-	MaxSearchCount     = 10
+	DefaultSearchCount = DefaultSearchNumResults
+	MaxSearchCount     = MaxSearchNumResults
 	maxSearchRespBytes = 2 << 20 // 2 MiB
+	exaTestProbeQuery  = "Exa AI search"
 )
 
 var (
 	ErrWebSearchNotConfigured = errors.New("web_search is not configured")
+	validExaUserIDRe          = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	validExaDomainLabelRe     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 )
 
 // FocusExtractorFunc runs an auxiliary non-thinking LLM extraction over long fetched pages when focus is set.
@@ -55,7 +60,7 @@ func WithFocusExtractor(fn FocusExtractorFunc) ServiceOption {
 	return func(s *Service) { s.focusExtractor = fn }
 }
 
-// Service manages admin web_search configuration and executes cloud web_search & web_fetch tools.
+// Service manages admin web_search configuration and executes cloud web_search (Exa) & web_fetch tools.
 type Service struct {
 	store            store.Store
 	secretKey        string
@@ -80,10 +85,12 @@ func NewService(st store.Store, secretKey string, opts ...ServiceOption) *Servic
 }
 
 type SearchOptions struct {
+	Objective      string
 	Count          int
-	Recency        string
+	Freshness      string // "", "default", "day", "hour", "live"
 	AllowedDomains []string
 	BlockedDomains []string
+	UserID         string
 }
 
 type SearchResultItem struct {
@@ -98,6 +105,7 @@ type SearchOutput struct {
 	Query     string             `json:"query"`
 	Provider  string             `json:"provider"`
 	Results   []SearchResultItem `json:"results"`
+	Notices   []string           `json:"notices,omitempty"`
 	Formatted string             `json:"formatted"`
 	LatencyMs int64              `json:"latency_ms"`
 }
@@ -125,28 +133,83 @@ func (s *Service) UpdateConfig(ctx context.Context, req protocol.UpdateWebSearch
 	if s.store == nil {
 		return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusInternalServerError, protocol.ErrInternal, "store unavailable")
 	}
-	cur, _, err := loadStoredConfig(ctx, s.store)
+	prev, _, err := loadStoredConfig(ctx, s.store)
+	if err != nil {
+		return protocol.WebSearchConfigDTO{}, err
+	}
+	cur := prev
+	cur.Enabled = req.Enabled
+
+	if strings.TrimSpace(string(req.Provider)) != "" {
+		p := normalizeProvider(req.Provider)
+		if !p.IsValid() {
+			return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "only exa web search provider is supported")
+		}
+	}
+	cur.Provider = protocol.WebSearchProviderExa
+
+	cleanedBaseURL, err := validateExaBaseURL(req.BaseURL, s.ssrfAllowFakeIP)
 	if err != nil {
 		return protocol.WebSearchConfigDTO{}, err
 	}
 
-	cur.Enabled = req.Enabled
-	if strings.TrimSpace(string(req.Provider)) != "" {
-		p := normalizeProvider(req.Provider)
-		if !p.IsValid() {
-			return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "provider must be one of tavily, brave, serper, searxng")
+	if strings.TrimSpace(string(req.SearchType)) != "" {
+		stType := normalizeSearchType(req.SearchType)
+		if !stType.IsValid() {
+			return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "search_type 必须为 auto、lite、deep-lite 或 deep")
 		}
-		cur.Provider = p
+		cur.SearchType = stType
+	} else if !cur.SearchType.IsValid() {
+		cur.SearchType = protocol.ExaSearchTypeAuto
 	}
-	allowEmpty := cur.Provider != protocol.WebSearchProviderSearXNG || !cur.Enabled
-	cleaned, err := validateBaseURL(req.BaseURL, allowEmpty)
-	if err != nil {
-		return protocol.WebSearchConfigDTO{}, err
+
+	if strings.TrimSpace(string(req.ContentMode)) != "" {
+		cm := normalizeContentMode(req.ContentMode)
+		if !cm.IsValid() {
+			return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "content_mode 必须为 highlights 或 text")
+		}
+		cur.ContentMode = cm
+	} else if !cur.ContentMode.IsValid() {
+		cur.ContentMode = protocol.ExaContentModeHighlights
 	}
-	cur.BaseURL = cleaned
-	if req.TimeoutSeconds > 0 {
-		cur.TimeoutSeconds = clampTimeoutSeconds(req.TimeoutSeconds)
+
+	if req.NumResults != 0 {
+		if req.NumResults < MinSearchNumResults || req.NumResults > MaxSearchNumResults {
+			return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "默认结果条数需为 1 到 20 之间的整数")
+		}
+		cur.NumResults = req.NumResults
+	} else if cur.NumResults <= 0 {
+		cur.NumResults = DefaultSearchNumResults
 	}
+
+	if req.MaxCharacters != 0 {
+		if req.MaxCharacters < MinSearchMaxChars || req.MaxCharacters > MaxSearchMaxChars {
+			return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "单页最大字符需为 500 到 10000 之间的整数")
+		}
+		cur.MaxCharacters = req.MaxCharacters
+	} else if cur.MaxCharacters <= 0 {
+		cur.MaxCharacters = DefaultSearchMaxChars
+	}
+
+	if req.MaxAgeHours != nil {
+		if !isValidMaxAgeHours(*req.MaxAgeHours) {
+			return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "max_age_hours 必须为 -1、0 或 1 到 8760 之间的整数")
+		}
+		cur.MaxAgeHours = *req.MaxAgeHours
+	} else if !isValidMaxAgeHours(cur.MaxAgeHours) {
+		cur.MaxAgeHours = DefaultSearchMaxAgeHours
+	}
+
+	if req.TimeoutSeconds != 0 {
+		if req.TimeoutSeconds < MinSearchTimeoutSec || req.TimeoutSeconds > MaxSearchTimeoutSec {
+			return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "请求超时需为 3 到 60 之间的整数（秒）")
+		}
+		cur.TimeoutSeconds = req.TimeoutSeconds
+	} else if cur.TimeoutSeconds <= 0 {
+		cur.TimeoutSeconds = DefaultSearchTimeoutSec
+	}
+
+	// Same-origin credential reuse guard: changing BaseURL origin without providing a new API key is rejected.
 	if req.ClearAPIKey {
 		cur.APIKeyEnc = ""
 	} else if strings.TrimSpace(req.APIKey) != "" {
@@ -155,19 +218,14 @@ func (s *Service) UpdateConfig(ctx context.Context, req protocol.UpdateWebSearch
 			return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusInternalServerError, protocol.ErrInternal, "failed to encrypt web_search api key")
 		}
 		cur.APIKeyEnc = enc
+	} else if strings.TrimSpace(prev.APIKeyEnc) != "" && !sameSavedExaOrigin(prev.BaseURL, cleanedBaseURL) {
+		return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "修改 Base URL 后，出于安全原因请重新填写 API Key")
 	}
 
-	// Validate completeness if enabled.
-	if cur.Enabled {
-		if cur.Provider == protocol.WebSearchProviderSearXNG {
-			if _, err := validateBaseURL(cur.BaseURL, false); err != nil {
-				return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "searxng requires a valid base_url when enabled")
-			}
-		} else {
-			if cur.decryptAPIKey(s.secretKey) == "" {
-				return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("%s requires an api_key when enabled", cur.Provider))
-			}
-		}
+	cur.BaseURL = cleanedBaseURL
+
+	if cur.Enabled && cur.decryptAPIKey(s.secretKey) == "" {
+		return protocol.WebSearchConfigDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "请先填写 Exa API Key 后再启用联网搜索")
 	}
 
 	raw, err := json.Marshal(cur)
@@ -183,68 +241,107 @@ func (s *Service) UpdateConfig(ctx context.Context, req protocol.UpdateWebSearch
 }
 
 func (s *Service) TestSearch(ctx context.Context, req protocol.TestWebSearchRequest) (protocol.TestWebSearchResponse, error) {
-	cfg, _, err := loadStoredConfig(ctx, s.store)
+	prev, _, err := loadStoredConfig(ctx, s.store)
 	if err != nil {
 		return protocol.TestWebSearchResponse{}, err
 	}
-	if strings.TrimSpace(string(req.Provider)) != "" {
-		p := normalizeProvider(req.Provider)
-		if !p.IsValid() {
-			return protocol.TestWebSearchResponse{OK: false, Message: "invalid provider"}, nil
-		}
-		cfg.Provider = p
-	}
-	if strings.TrimSpace(req.BaseURL) != "" {
-		cleaned, vErr := validateBaseURL(req.BaseURL, true)
+	cfg := prev
+	cfg.Provider = protocol.WebSearchProviderExa
+
+	// Distinguish an empty-body probe (reuse saved BaseURL) from an explicit draft BaseURL.
+	isBlankProbe := strings.TrimSpace(req.BaseURL) == "" &&
+		strings.TrimSpace(req.APIKey) == "" &&
+		strings.TrimSpace(string(req.SearchType)) == "" &&
+		strings.TrimSpace(string(req.ContentMode)) == "" &&
+		req.MaxCharacters == 0 &&
+		req.MaxAgeHours == nil &&
+		req.TimeoutSeconds == 0
+
+	draftBaseURL := prev.BaseURL
+	if !isBlankProbe {
+		cleaned, vErr := validateExaBaseURL(req.BaseURL, s.ssrfAllowFakeIP)
 		if vErr != nil {
-			return protocol.TestWebSearchResponse{OK: false, Provider: string(cfg.Provider), Message: vErr.Error()}, nil
+			return protocol.TestWebSearchResponse{}, vErr
 		}
-		cfg.BaseURL = cleaned
-	}
-	if req.TimeoutSeconds > 0 {
-		cfg.TimeoutSeconds = clampTimeoutSeconds(req.TimeoutSeconds)
-	}
-	apiKey := cfg.decryptAPIKey(s.secretKey)
-	if strings.TrimSpace(req.APIKey) != "" {
-		apiKey = strings.TrimSpace(req.APIKey)
+		draftBaseURL = cleaned
+	} else if draftBaseURL != "" {
+		cleaned, vErr := validateExaBaseURL(draftBaseURL, s.ssrfAllowFakeIP)
+		if vErr != nil {
+			return protocol.TestWebSearchResponse{}, vErr
+		}
+		draftBaseURL = cleaned
 	}
 
-	query := strings.TrimSpace(req.Query)
-	if query == "" {
-		query = "Go programming language"
+	if strings.TrimSpace(string(req.SearchType)) != "" {
+		stType := normalizeSearchType(req.SearchType)
+		if !stType.IsValid() {
+			return protocol.TestWebSearchResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "search_type 必须为 auto、lite、deep-lite 或 deep")
+		}
+		cfg.SearchType = stType
 	}
+	if strings.TrimSpace(string(req.ContentMode)) != "" {
+		cm := normalizeContentMode(req.ContentMode)
+		if !cm.IsValid() {
+			return protocol.TestWebSearchResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "content_mode 必须为 highlights 或 text")
+		}
+		cfg.ContentMode = cm
+	}
+	if req.MaxCharacters != 0 {
+		if req.MaxCharacters < MinSearchMaxChars || req.MaxCharacters > MaxSearchMaxChars {
+			return protocol.TestWebSearchResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "单页最大字符需为 500 到 10000 之间的整数")
+		}
+		cfg.MaxCharacters = req.MaxCharacters
+	}
+	if req.MaxAgeHours != nil {
+		if !isValidMaxAgeHours(*req.MaxAgeHours) {
+			return protocol.TestWebSearchResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "max_age_hours 必须为 -1、0 或 1 到 8760 之间的整数")
+		}
+		cfg.MaxAgeHours = *req.MaxAgeHours
+	}
+	if req.TimeoutSeconds != 0 {
+		if req.TimeoutSeconds < MinSearchTimeoutSec || req.TimeoutSeconds > MaxSearchTimeoutSec {
+			return protocol.TestWebSearchResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "请求超时需为 3 到 60 之间的整数（秒）")
+		}
+		cfg.TimeoutSeconds = req.TimeoutSeconds
+	}
+
+	apiKey := strings.TrimSpace(req.APIKey)
+	if apiKey == "" {
+		if strings.TrimSpace(prev.APIKeyEnc) != "" && !sameSavedExaOrigin(prev.BaseURL, draftBaseURL) {
+			return protocol.TestWebSearchResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "修改 Base URL 后，出于安全原因请重新填写 API Key")
+		}
+		apiKey = prev.decryptAPIKey(s.secretKey)
+	}
+	if apiKey == "" {
+		return protocol.TestWebSearchResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "请先填写 Exa API Key")
+	}
+	cfg.BaseURL = draftBaseURL
 
 	start := time.Now()
-	out, searchErr := s.executeSearchWithConfig(ctx, cfg, apiKey, query, SearchOptions{Count: 3})
+	// Admin probe uses fixed lightweight query, numResults=1, and NEVER sends userIdentifier.
+	out, searchErr := s.executeSearchWithConfig(ctx, cfg, apiKey, exaTestProbeQuery, SearchOptions{Count: 1}, true)
 	latency := time.Since(start).Milliseconds()
 	if searchErr != nil {
-		msg := searchErr.Error()
-		if adminMsg := ssrfguard.AdminMessage(searchErr); adminMsg != "" {
-			msg = adminMsg
+		if errors.Is(searchErr, ssrfguard.ErrSSRFBlocked) {
+			msg := ssrfguard.AdminMessage(searchErr)
+			if msg == "" {
+				msg = ssrfguard.MsgBlockedSecurity
+			}
+			return protocol.TestWebSearchResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, msg)
 		}
 		return protocol.TestWebSearchResponse{
 			OK:        false,
-			Provider:  string(cfg.Provider),
+			Provider:  string(protocol.WebSearchProviderExa),
 			LatencyMs: latency,
-			Message:   msg,
+			Message:   formatExaTestError(searchErr, apiKey),
 		}, nil
-	}
-	testCitations := make([]protocol.CitationDTO, 0, len(out.Results))
-	for i, item := range out.Results {
-		testCitations = append(testCitations, protocol.CitationDTO{
-			Index:       i + 1,
-			Title:       item.Title,
-			URL:         item.URL,
-			Domain:      item.Domain,
-			PublishedAt: item.PublishedAt,
-		})
 	}
 	return protocol.TestWebSearchResponse{
 		OK:        true,
-		Provider:  string(cfg.Provider),
+		Provider:  string(protocol.WebSearchProviderExa),
 		LatencyMs: latency,
 		Count:     len(out.Results),
-		Citations: testCitations,
+		Message:   fmt.Sprintf("连接正常（%d ms）", latency),
 	}, nil
 }
 
@@ -252,22 +349,11 @@ func (s *Service) Search(ctx context.Context, query string, count int) (SearchOu
 	return s.SearchWithOptions(ctx, query, SearchOptions{Count: count})
 }
 
-// SearchWithRecency executes a web search with optional recency filter ("day" | "week" | "month" | "year").
-func (s *Service) SearchWithRecency(ctx context.Context, query string, count int, recency string) (SearchOutput, error) {
-	return s.SearchWithOptions(ctx, query, SearchOptions{Count: count, Recency: recency})
-}
-
-// SearchWithOptions executes a web search with optional recency and domain allow/block filters.
+// SearchWithOptions executes an Exa web search with optional objective, freshness, domain filters, and userIdentifier.
 func (s *Service) SearchWithOptions(ctx context.Context, query string, opts SearchOptions) (SearchOutput, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return SearchOutput{}, errors.New("query is required")
-	}
-	if opts.Count <= 0 {
-		opts.Count = DefaultSearchCount
-	}
-	if opts.Count > MaxSearchCount {
-		opts.Count = MaxSearchCount
 	}
 	cfg, _, err := loadStoredConfig(ctx, s.store)
 	if err != nil {
@@ -276,22 +362,7 @@ func (s *Service) SearchWithOptions(ctx context.Context, query string, opts Sear
 	if !cfg.isReady(s.secretKey) {
 		return SearchOutput{}, ErrWebSearchNotConfigured
 	}
-	return s.executeSearchWithConfig(ctx, cfg, cfg.decryptAPIKey(s.secretKey), query, opts)
-}
-
-func normalizeRecency(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "day", "d", "1d", "24h", "pd":
-		return "day"
-	case "week", "w", "7d", "pw":
-		return "week"
-	case "month", "m", "30d", "pm":
-		return "month"
-	case "year", "y", "365d", "py":
-		return "year"
-	default:
-		return ""
-	}
+	return s.executeSearchWithConfig(ctx, cfg, cfg.decryptAPIKey(s.secretKey), query, opts, false)
 }
 
 func isSafeCitationURL(raw string) bool {
@@ -312,15 +383,6 @@ func (s *Service) clientForSearch(cfg StoredWebSearchConfig) *http.Client {
 		return s.searchHTTPClient
 	}
 	timeout := time.Duration(clampTimeoutSeconds(cfg.TimeoutSeconds)) * time.Second
-	// PM-3: ONLY admin-configured SearXNG base_url is allowed to target private/container networks.
-	if cfg.Provider == protocol.WebSearchProviderSearXNG {
-		return ssrfguard.NewSafeHTTPClient(ssrfguard.Options{
-			AllowPrivate:      true,
-			AllowInsecureHTTP: true,
-			DisableProxy:      false,
-			Timeout:           timeout,
-		})
-	}
 	return ssrfguard.NewSafeHTTPClient(ssrfguard.Options{
 		AllowPrivate:            false,
 		AllowInsecureHTTP:       false,
@@ -330,406 +392,462 @@ func (s *Service) clientForSearch(cfg StoredWebSearchConfig) *http.Client {
 	})
 }
 
-func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSearchConfig, apiKey, query string, opts SearchOptions) (SearchOutput, error) {
+// Exa 2026 OpenAPI wire structs. Intentionally excludes all deprecated fields
+// (useAutoprompt, category, livecrawl, numSentences, highlightsPerUrl, context,
+// startCrawlDate, endCrawlDate, includeText, excludeText, livecrawlTimeout, outputSchema).
+type exaSearchRequest struct {
+	Query          string             `json:"query"`
+	Objective      string             `json:"objective,omitempty"`
+	Type           string             `json:"type"`
+	NumResults     int                `json:"numResults"`
+	IncludeDomains []string           `json:"includeDomains,omitempty"`
+	ExcludeDomains []string           `json:"excludeDomains,omitempty"`
+	UserIdentifier string             `json:"userIdentifier,omitempty"`
+	Contents       exaContentsRequest `json:"contents"`
+}
+
+type exaContentsRequest struct {
+	Highlights  *exaHighlightsRequest `json:"highlights,omitempty"`
+	Text        *exaTextRequest       `json:"text,omitempty"`
+	MaxAgeHours *int                  `json:"maxAgeHours,omitempty"`
+}
+
+type exaHighlightsRequest struct {
+	MaxCharacters int `json:"maxCharacters"`
+}
+
+type exaTextRequest struct {
+	MaxCharacters int    `json:"maxCharacters"`
+	Verbosity     string `json:"verbosity"`
+}
+
+type exaDiagnostic struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (d *exaDiagnostic) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		d.Message = s
+		return nil
+	}
+	type alias exaDiagnostic
+	var obj alias
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return err
+	}
+	d.Code = obj.Code
+	d.Message = obj.Message
+	return nil
+}
+
+type exaSearchResult struct {
+	Title         string   `json:"title"`
+	URL           string   `json:"url"`
+	PublishedDate string   `json:"publishedDate"`
+	Text          string   `json:"text"`
+	Highlights    []string `json:"highlights"`
+}
+
+type exaSearchResponse struct {
+	Results  []exaSearchResult `json:"results"`
+	Warnings []exaDiagnostic   `json:"warnings"`
+	Notices  []exaDiagnostic   `json:"notices"`
+}
+
+func resolveEffectiveMaxAgeHours(configMaxAge int, freshness string) int {
+	switch strings.ToLower(strings.TrimSpace(freshness)) {
+	case "live":
+		return 0
+	case "hour":
+		return 1
+	case "day":
+		return 24
+	case "", "default":
+		return normalizeStoredMaxAgeHours(configMaxAge)
+	default:
+		return normalizeStoredMaxAgeHours(configMaxAge)
+	}
+}
+
+func buildExaSearchPayload(cfg StoredWebSearchConfig, query string, opts SearchOptions, isAdminProbe bool) exaSearchRequest {
+	searchType := normalizeSearchType(cfg.SearchType)
+	if !searchType.IsValid() {
+		searchType = protocol.ExaSearchTypeAuto
+	}
+	contentMode := normalizeContentMode(cfg.ContentMode)
+	if !contentMode.IsValid() {
+		contentMode = protocol.ExaContentModeHighlights
+	}
 	count := opts.Count
 	if count <= 0 {
-		count = DefaultSearchCount
+		count = clampNumResults(cfg.NumResults)
+	} else {
+		count = clampNumResults(count)
 	}
-	if count > MaxSearchCount {
-		count = MaxSearchCount
-	}
-	recency := normalizeRecency(opts.Recency)
-	allowedDomains := normalizeDomainFilterList(opts.AllowedDomains)
-	blockedDomains := normalizeDomainFilterList(opts.BlockedDomains)
+	maxChars := clampMaxCharacters(cfg.MaxCharacters)
 
-	fetchCount := count
-	if len(allowedDomains) > 0 || len(blockedDomains) > 0 {
-		if fetchCount < MaxSearchCount {
-			fetchCount = MaxSearchCount
+	contents := exaContentsRequest{}
+	switch contentMode {
+	case protocol.ExaContentModeText:
+		contents.Text = &exaTextRequest{
+			MaxCharacters: maxChars,
+			Verbosity:     "compact",
 		}
-	}
-
-	client := s.clientForSearch(cfg)
-	start := time.Now()
-
-	var (
-		items []SearchResultItem
-		err   error
-	)
-	switch normalizeProvider(cfg.Provider) {
-	case protocol.WebSearchProviderTavily:
-		if apiKey == "" {
-			return SearchOutput{}, errors.New("tavily api_key is required")
-		}
-		items, err = searchTavily(ctx, client, cfg.BaseURL, apiKey, query, fetchCount, recency, allowedDomains, blockedDomains)
-	case protocol.WebSearchProviderBrave:
-		if apiKey == "" {
-			return SearchOutput{}, errors.New("brave api_key is required")
-		}
-		items, err = searchBrave(ctx, client, cfg.BaseURL, apiKey, applyQueryDomainOperators(query, allowedDomains, blockedDomains), fetchCount, recency)
-	case protocol.WebSearchProviderSerper:
-		if apiKey == "" {
-			return SearchOutput{}, errors.New("serper api_key is required")
-		}
-		items, err = searchSerper(ctx, client, cfg.BaseURL, apiKey, applyQueryDomainOperators(query, allowedDomains, blockedDomains), fetchCount, recency)
-	case protocol.WebSearchProviderSearXNG:
-		if strings.TrimSpace(cfg.BaseURL) == "" {
-			return SearchOutput{}, errors.New("searxng base_url is required")
-		}
-		items, err = searchSearXNG(ctx, client, cfg.BaseURL, apiKey, applyQueryDomainOperators(query, allowedDomains, blockedDomains), fetchCount, recency)
 	default:
-		return SearchOutput{}, fmt.Errorf("unsupported search provider %q", cfg.Provider)
+		contents.Highlights = &exaHighlightsRequest{
+			MaxCharacters: maxChars,
+		}
 	}
+
+	// Hard Guard: Exa returns HTTP 400 if type=="lite" carries contents.maxAgeHours.
+	if searchType != protocol.ExaSearchTypeLite {
+		age := resolveEffectiveMaxAgeHours(cfg.MaxAgeHours, opts.Freshness)
+		if age >= 0 {
+			v := age
+			contents.MaxAgeHours = &v
+		}
+	}
+
+	payload := exaSearchRequest{
+		Query:          strings.TrimSpace(query),
+		Type:           string(searchType),
+		NumResults:     count,
+		IncludeDomains: normalizeExaDomainFilterList(opts.AllowedDomains),
+		ExcludeDomains: normalizeExaDomainFilterList(opts.BlockedDomains),
+		Contents:       contents,
+	}
+
+	if !isAdminProbe {
+		if obj := strings.TrimSpace(opts.Objective); obj != "" {
+			payload.Objective = obj
+		}
+		if uid := strings.TrimSpace(opts.UserID); validExaUserIDRe.MatchString(uid) {
+			payload.UserIdentifier = uid
+		}
+	}
+
+	return payload
+}
+
+type exaHTTPError struct {
+	StatusCode int
+	Detail     string
+}
+
+func (e *exaHTTPError) Error() string {
+	if e.Detail != "" {
+		return fmt.Sprintf("exa search returned HTTP %d: %s", e.StatusCode, e.Detail)
+	}
+	return fmt.Sprintf("exa search returned HTTP %d", e.StatusCode)
+}
+
+func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSearchConfig, apiKey, query string, opts SearchOptions, isAdminProbe bool) (SearchOutput, error) {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return SearchOutput{}, errors.New("exa api key is missing")
+	}
+
+	endpoint := resolveExaSearchEndpoint(cfg.BaseURL)
+	if _, err := ssrfguard.ValidateURL(endpoint, ssrfguard.Options{
+		AllowPrivate:            false,
+		AllowInsecureHTTP:       false,
+		AllowFakeIPBenchmarkNet: s.ssrfAllowFakeIP,
+	}); err != nil {
+		return SearchOutput{}, err
+	}
+
+	payload := buildExaSearchPayload(cfg, query, opts, isAdminProbe)
+	timeout := time.Duration(clampTimeoutSeconds(cfg.TimeoutSeconds)) * time.Second
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	rawReq, err := json.Marshal(payload)
 	if err != nil {
 		return SearchOutput{}, err
 	}
 
-	// Sanitize search result URLs before formatting/returning: allow only http/https without embedded credentials,
-	// and deterministically enforce allowed_domains / blocked_domains across all providers.
-	safeItems := make([]SearchResultItem, 0, len(items))
-	for _, item := range items {
-		item.URL = strings.TrimSpace(item.URL)
-		if !isSafeCitationURL(item.URL) {
+	httpReq, err := http.NewRequestWithContext(runCtx, http.MethodPost, endpoint, bytes.NewReader(rawReq))
+	if err != nil {
+		return SearchOutput{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("x-api-key", apiKey)
+
+	start := time.Now()
+	client := s.clientForSearch(cfg)
+	body, err := doExaRequest(client, httpReq, apiKey)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		return SearchOutput{}, err
+	}
+
+	var parsed exaSearchResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return SearchOutput{}, fmt.Errorf("exa response parse error: %w", err)
+	}
+
+	// Warnings are strictly logged (sanitized) and NEVER surfaced to LLM or end users.
+	for _, w := range parsed.Warnings {
+		code := sanitizeLogText(w.Code, 64)
+		msg := sanitizeLogText(scrubSecret(w.Message, apiKey), 240)
+		if code != "" || msg != "" {
+			slog.Warn("exa web_search upstream warning", "code", code, "message", msg)
+		}
+	}
+
+	// Notices (e.g. RESTRICTIONS_RELAXED) are deduplicated and attached to the <web_search_results> header.
+	notices := extractExaNotices(parsed.Notices, apiKey)
+
+	contentMode := normalizeContentMode(cfg.ContentMode)
+	maxChars := clampMaxCharacters(cfg.MaxCharacters)
+	blockedPatterns := normalizeExaDomainFilterList(opts.BlockedDomains)
+
+	cleanItems := make([]SearchResultItem, 0, len(parsed.Results))
+	for _, r := range parsed.Results {
+		u := strings.TrimSpace(r.URL)
+		if !isSafeCitationURL(u) {
 			continue
 		}
-		dom := extractDomain(item.URL)
-		if len(allowedDomains) > 0 && !domainMatchesAny(dom, allowedDomains) {
+		if len(blockedPatterns) > 0 && exaDomainMatchesAnyURL(u, blockedPatterns) {
 			continue
 		}
-		if len(blockedDomains) > 0 && domainMatchesAny(dom, blockedDomains) {
+		dom := extractDomain(u)
+		if dom == "" {
 			continue
 		}
-		safeItems = append(safeItems, item)
-		if len(safeItems) >= count {
+		title := cleanSingleLine(r.Title)
+		if title == "" {
+			title = dom
+		}
+		content := assembleExaResultContent(r, contentMode, maxChars)
+		cleanItems = append(cleanItems, SearchResultItem{
+			Title:       title,
+			URL:         u,
+			Domain:      dom,
+			Snippet:     content,
+			PublishedAt: strings.TrimSpace(r.PublishedDate),
+		})
+		if len(cleanItems) >= payload.NumResults {
 			break
 		}
 	}
-	items = safeItems
 
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("<web_search_results provider=%q query=%q>\n", cfg.Provider, query))
-	if len(items) == 0 {
-		sb.WriteString("No relevant search results found.\n")
-	} else {
-		sb.WriteString("Synthesize these search results naturally into your reply. Do NOT output [1]/[2] citation markers or append a reference websites list unless the user explicitly asks for links or sources. Use the URLs below only for web_fetch or when the user explicitly requests links.\n\n")
+	formatted := formatExaSearchOutput(query, cleanItems, notices)
+	return SearchOutput{
+		Query:     query,
+		Provider:  string(protocol.WebSearchProviderExa),
+		Results:   cleanItems,
+		Notices:   notices,
+		Formatted: formatted,
+		LatencyMs: latency,
+	}, nil
+}
+
+func doExaRequest(client *http.Client, req *http.Request, apiKey string) ([]byte, error) {
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, ssrfguard.ErrSSRFBlocked) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("exa search request failed: %w", errors.New(scrubSecret(err.Error(), apiKey)))
 	}
-	for i := range items {
-		item := &items[i]
-		item.Title = cleanSingleLine(item.Title)
-		item.URL = strings.TrimSpace(item.URL)
-		item.Snippet = cleanSnippet(item.Snippet, 420)
-		item.PublishedAt = cleanSingleLine(item.PublishedAt)
-		if item.Domain == "" {
-			item.Domain = extractDomain(item.URL)
+	defer resp.Body.Close()
+
+	// Explicitly intercept 3xx redirects (NewSafeHTTPClient disables auto-follow via ErrUseLastResponse)
+	// so x-api-key can never leak to third-party targets.
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		drainAndClose(resp.Body)
+		return nil, fmt.Errorf("%w: upstream returned HTTP %d redirect", ssrfguard.ErrRedirectDisallowed, resp.StatusCode)
+	}
+
+	body, err := ssrfguard.ReadLimitedBody(resp.Body, maxSearchRespBytes)
+	if err != nil {
+		return nil, fmt.Errorf("exa search read body: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		detail := sanitizeLogText(scrubSecret(string(body), apiKey), 240)
+		return nil, &exaHTTPError{StatusCode: resp.StatusCode, Detail: detail}
+	}
+	return body, nil
+}
+
+func formatExaTestError(err error, apiKey string) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timeout") || strings.Contains(strings.ToLower(err.Error()), "deadline exceeded") {
+		return "连接失败：请求超时"
+	}
+	if errors.Is(err, ssrfguard.ErrRedirectDisallowed) {
+		return "出于安全限制，上游重定向请求已被拦截"
+	}
+	var httpErr *exaHTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.StatusCode {
+		case http.StatusUnauthorized:
+			return "连接失败：API Key 鉴权失败（401）"
+		case http.StatusForbidden:
+			return "连接失败：API Key 无访问权限（403）"
+		case http.StatusTooManyRequests:
+			return "连接失败：Exa 请求过于频繁或额度不足（429）"
+		case http.StatusBadRequest:
+			return "连接失败：Exa 请求参数错误（400）"
+		default:
+			return fmt.Sprintf("连接失败：Exa 上游返回 HTTP %d", httpErr.StatusCode)
 		}
-		if item.Title == "" {
-			item.Title = item.Domain
+	}
+	return "连接失败：" + sanitizeLogText(scrubSecret(err.Error(), apiKey), 160)
+}
+
+func formatExaSearchOutput(query string, items []SearchResultItem, notices []string) string {
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("<web_search_results provider=\"exa\" query=%q>\n", query))
+	sb.WriteString("Synthesize these search results naturally into your reply. Do NOT output [1]/[2] citation markers or append a reference websites list unless the user explicitly asks for links or sources. Use the URLs below only for web_fetch or when the user explicitly requests links.\n")
+	if len(notices) > 0 {
+		sb.WriteString("[Notice: " + strings.Join(notices, "; ") + "]\n")
+	}
+	if len(items) == 0 {
+		sb.WriteString("\nNo search results found.\n</web_search_results>")
+		return sb.String()
+	}
+	sb.WriteString("\n")
+	for _, it := range items {
+		sb.WriteString(fmt.Sprintf("- %s | %s", it.Title, it.Domain))
+		if it.PublishedAt != "" {
+			sb.WriteString(" | " + it.PublishedAt)
 		}
-		header := fmt.Sprintf("- %s | %s", item.Title, item.Domain)
-		if item.PublishedAt != "" {
-			header += " | " + item.PublishedAt
-		}
-		sb.WriteString(header + "\n")
-		sb.WriteString("URL: " + item.URL + "\n")
-		if item.Snippet != "" {
-			sb.WriteString("Snippet: " + item.Snippet + "\n")
+		sb.WriteString("\n")
+		sb.WriteString("URL: " + it.URL + "\n")
+		if it.Snippet != "" {
+			sb.WriteString("Content:\n" + it.Snippet + "\n")
 		}
 		sb.WriteString("\n")
 	}
 	sb.WriteString("</web_search_results>")
-
-	return SearchOutput{
-		Query:     query,
-		Provider:  string(cfg.Provider),
-		Results:   items,
-		Formatted: sb.String(),
-		LatencyMs: time.Since(start).Milliseconds(),
-	}, nil
+	return sb.String()
 }
 
-func searchTavily(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int, recency string, allowedDomains, blockedDomains []string) ([]SearchResultItem, error) {
-	endpoint := "https://api.tavily.com/search"
-	if strings.TrimSpace(baseURL) != "" {
-		b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-		if strings.HasSuffix(b, "/search") {
-			endpoint = b
-		} else {
-			endpoint = b + "/search"
+func assembleExaResultContent(item exaSearchResult, mode protocol.ExaContentMode, maxChars int) string {
+	if maxChars <= 0 {
+		maxChars = DefaultSearchMaxChars
+	}
+	if mode == protocol.ExaContentModeHighlights {
+		parts := make([]string, 0, len(item.Highlights))
+		for _, h := range item.Highlights {
+			cleaned := cleanSearchContent(h, maxChars)
+			if cleaned != "" {
+				parts = append(parts, cleaned)
+			}
 		}
+		if len(parts) > 0 {
+			return truncateRunes(strings.Join(parts, "\n...\n"), maxChars)
+		}
+		// Graceful fallback to text when Exa returns empty highlights for a result.
+		return cleanSearchContent(item.Text, maxChars)
 	}
-	bodyMap := map[string]any{
-		"api_key":        apiKey,
-		"query":          query,
-		"max_results":    count,
-		"search_depth":   "basic",
-		"include_answer": false,
-	}
-	if recency != "" {
-		bodyMap["time_range"] = recency
-	}
-	if len(allowedDomains) > 0 {
-		bodyMap["include_domains"] = allowedDomains
-	}
-	if len(blockedDomains) > 0 {
-		bodyMap["exclude_domains"] = blockedDomains
-	}
-	payload, _ := json.Marshal(bodyMap)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	return cleanSearchContent(item.Text, maxChars)
+}
 
-	body, err := doSearchRequest(client, req, "tavily")
-	if err != nil {
-		return nil, err
+func cleanSearchContent(raw string, maxChars int) string {
+	if raw == "" {
+		return ""
 	}
-	var parsed struct {
-		Results []struct {
-			Title         string `json:"title"`
-			URL           string `json:"url"`
-			Content       string `json:"content"`
-			PublishedDate string `json:"published_date"`
-		} `json:"results"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("tavily response parse error: %w", err)
-	}
-	out := make([]SearchResultItem, 0, len(parsed.Results))
-	for _, r := range parsed.Results {
-		if strings.TrimSpace(r.URL) == "" {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	var b strings.Builder
+	b.Grow(len(s))
+	blankRun := 0
+	for _, r := range s {
+		if r == '\n' {
+			blankRun++
+			if blankRun <= 2 {
+				b.WriteRune('\n')
+			}
 			continue
 		}
-		out = append(out, SearchResultItem{
-			Title:       r.Title,
-			URL:         r.URL,
-			Domain:      extractDomain(r.URL),
-			Snippet:     r.Content,
-			PublishedAt: r.PublishedDate,
-		})
-	}
-	return out, nil
-}
-
-func searchBrave(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int, recency string) ([]SearchResultItem, error) {
-	endpoint := "https://api.search.brave.com/res/v1/web/search"
-	if strings.TrimSpace(baseURL) != "" {
-		b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-		if strings.HasSuffix(b, "/web/search") {
-			endpoint = b
-		} else {
-			endpoint = b + "/res/v1/web/search"
-		}
-	}
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return nil, err
-	}
-	q := u.Query()
-	q.Set("q", query)
-	q.Set("count", strconv.Itoa(count))
-	switch recency {
-	case "day":
-		q.Set("freshness", "pd")
-	case "week":
-		q.Set("freshness", "pw")
-	case "month":
-		q.Set("freshness", "pm")
-	case "year":
-		q.Set("freshness", "py")
-	}
-	u.RawQuery = q.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Subscription-Token", apiKey)
-
-	body, err := doSearchRequest(client, req, "brave")
-	if err != nil {
-		return nil, err
-	}
-	var parsed struct {
-		Web struct {
-			Results []struct {
-				Title       string `json:"title"`
-				URL         string `json:"url"`
-				Description string `json:"description"`
-				PageAge     string `json:"page_age"`
-				Age         string `json:"age"`
-			} `json:"results"`
-		} `json:"web"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("brave response parse error: %w", err)
-	}
-	out := make([]SearchResultItem, 0, len(parsed.Web.Results))
-	for _, r := range parsed.Web.Results {
-		if strings.TrimSpace(r.URL) == "" {
+		if r == '\t' {
+			blankRun = 0
+			b.WriteRune(' ')
 			continue
 		}
-		pub := strings.TrimSpace(r.PageAge)
-		if pub == "" {
-			pub = strings.TrimSpace(r.Age)
-		}
-		out = append(out, SearchResultItem{
-			Title:       r.Title,
-			URL:         r.URL,
-			Domain:      extractDomain(r.URL),
-			Snippet:     r.Description,
-			PublishedAt: pub,
-		})
-	}
-	return out, nil
-}
-
-func searchSerper(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int, recency string) ([]SearchResultItem, error) {
-	endpoint := "https://google.serper.dev/search"
-	if strings.TrimSpace(baseURL) != "" {
-		b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-		if strings.HasSuffix(b, "/search") {
-			endpoint = b
-		} else {
-			endpoint = b + "/search"
-		}
-	}
-	bodyMap := map[string]any{
-		"q":   query,
-		"num": count,
-	}
-	switch recency {
-	case "day":
-		bodyMap["tbs"] = "qdr:d"
-	case "week":
-		bodyMap["tbs"] = "qdr:w"
-	case "month":
-		bodyMap["tbs"] = "qdr:m"
-	case "year":
-		bodyMap["tbs"] = "qdr:y"
-	}
-	payload, _ := json.Marshal(bodyMap)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-API-KEY", apiKey)
-
-	body, err := doSearchRequest(client, req, "serper")
-	if err != nil {
-		return nil, err
-	}
-	var parsed struct {
-		Organic []struct {
-			Title   string `json:"title"`
-			Link    string `json:"link"`
-			Snippet string `json:"snippet"`
-			Date    string `json:"date"`
-		} `json:"organic"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("serper response parse error: %w", err)
-	}
-	out := make([]SearchResultItem, 0, len(parsed.Organic))
-	for _, r := range parsed.Organic {
-		if strings.TrimSpace(r.Link) == "" {
+		if unicode.IsControl(r) {
 			continue
 		}
-		out = append(out, SearchResultItem{
-			Title:       r.Title,
-			URL:         r.Link,
-			Domain:      extractDomain(r.Link),
-			Snippet:     r.Snippet,
-			PublishedAt: r.Date,
-		})
+		blankRun = 0
+		b.WriteRune(r)
 	}
-	return out, nil
+	cleaned := strings.TrimSpace(b.String())
+	if maxChars > 0 {
+		return truncateRunes(cleaned, maxChars)
+	}
+	return cleaned
 }
 
-func searchSearXNG(ctx context.Context, client *http.Client, baseURL, apiKey, query string, count int, recency string) ([]SearchResultItem, error) {
-	b := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	endpoint := b + "/search"
-	if strings.HasSuffix(b, "/search") {
-		endpoint = b
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
 	}
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return nil, err
-	}
-	q := u.Query()
-	q.Set("format", "json")
-	q.Set("q", query)
-	if recency != "" {
-		q.Set("time_range", recency)
-	}
-	u.RawQuery = q.Encode()
+	return string(runes[:maxRunes]) + "…"
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, err
+func extractExaNotices(raw []exaDiagnostic, apiKey string) []string {
+	if len(raw) == 0 {
+		return nil
 	}
-	req.Header.Set("Accept", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	body, err := doSearchRequest(client, req, "searxng")
-	if err != nil {
-		return nil, err
-	}
-	var parsed struct {
-		Results []struct {
-			Title         string `json:"title"`
-			URL           string `json:"url"`
-			Content       string `json:"content"`
-			PublishedDate string `json:"publishedDate"`
-		} `json:"results"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("searxng response parse error: %w", err)
-	}
-	out := make([]SearchResultItem, 0, len(parsed.Results))
-	for _, r := range parsed.Results {
-		if strings.TrimSpace(r.URL) == "" {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, n := range raw {
+		msg := sanitizeLogText(scrubSecret(n.Message, apiKey), 200)
+		if msg == "" {
+			msg = sanitizeLogText(n.Code, 64)
+		}
+		if msg == "" {
 			continue
 		}
-		out = append(out, SearchResultItem{
-			Title:       r.Title,
-			URL:         r.URL,
-			Domain:      extractDomain(r.URL),
-			Snippet:     r.Content,
-			PublishedAt: r.PublishedDate,
-		})
-		if len(out) >= count {
-			break
+		if _, dup := seen[msg]; dup {
+			continue
 		}
+		seen[msg] = struct{}{}
+		out = append(out, msg)
 	}
-	return out, nil
+	return out
 }
 
-func doSearchRequest(client *http.Client, req *http.Request, provider string) ([]byte, error) {
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("%s search request failed: %w", provider, err)
+func scrubSecret(text, secret string) string {
+	if text == "" || secret == "" {
+		return text
 	}
-	defer resp.Body.Close()
+	return strings.ReplaceAll(text, secret, "[REDACTED]")
+}
 
-	body, err := ssrfguard.ReadLimitedBody(resp.Body, maxSearchRespBytes)
-	if err != nil {
-		return nil, fmt.Errorf("%s search read body: %w", provider, err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if len(msg) > 240 {
-			msg = msg[:240]
+func sanitizeLogText(raw string, maxRunes int) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if r == '\n' || r == '\r' || r == '\t' {
+			b.WriteRune(' ')
+			continue
 		}
-		return nil, fmt.Errorf("%s search returned HTTP %d: %s", provider, resp.StatusCode, msg)
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
 	}
-	return body, nil
+	cleaned := strings.Join(strings.Fields(b.String()), " ")
+	if maxRunes > 0 {
+		return truncateRunes(cleaned, maxRunes)
+	}
+	return cleaned
 }
 
 func extractDomain(rawURL string) string {
@@ -741,14 +859,14 @@ func extractDomain(rawURL string) string {
 	return strings.TrimPrefix(host, "www.")
 }
 
-func normalizeDomainFilterList(raw []string) []string {
+func normalizeExaDomainFilterList(raw []string) []string {
 	if len(raw) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(raw))
 	out := make([]string, 0, len(raw))
 	for _, entry := range raw {
-		d := normalizeDomainFilterEntry(entry)
+		d := normalizeExaDomainFilterEntry(entry)
 		if d == "" {
 			continue
 		}
@@ -764,72 +882,92 @@ func normalizeDomainFilterList(raw []string) []string {
 	return out
 }
 
-func normalizeDomainFilterEntry(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" {
+// normalizeExaDomainFilterEntry cleans domain filter entries while preserving Exa-native
+// wildcard subdomains ("*.example.com") and path prefixes ("docs.example.com/api").
+func normalizeExaDomainFilterEntry(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n@") {
 		return ""
 	}
-	if strings.Contains(s, "://") {
-		if u, err := url.Parse(s); err == nil && strings.TrimSpace(u.Hostname()) != "" {
-			s = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return ""
 		}
 	}
-	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
-		s = s[:idx]
-	}
-	if idx := strings.IndexByte(s, ':'); idx >= 0 {
-		s = s[:idx]
-	}
-	s = strings.TrimPrefix(s, "*.")
-	s = strings.TrimPrefix(s, ".")
-	s = strings.TrimPrefix(s, "www.")
-	s = strings.TrimSuffix(s, ".")
-	if s == "" || !strings.Contains(s, ".") || strings.ContainsAny(s, " \t\r\n") {
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "https://") {
+		s = s[len("https://"):]
+	} else if strings.HasPrefix(lower, "http://") {
+		s = s[len("http://"):]
+	} else if strings.Contains(s, "://") {
 		return ""
 	}
-	return s
+	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	hostPart := s
+	pathPart := ""
+	if slash := strings.IndexByte(s, '/'); slash >= 0 {
+		hostPart = s[:slash]
+		pathPart = strings.TrimRight(s[slash:], "/")
+	}
+	hostPart = strings.ToLower(strings.TrimSpace(hostPart))
+	if colon := strings.IndexByte(hostPart, ':'); colon >= 0 {
+		hostPart = hostPart[:colon]
+	}
+	wildcard := false
+	if strings.HasPrefix(hostPart, "*.") {
+		wildcard = true
+		hostPart = strings.TrimPrefix(hostPart, "*.")
+	}
+	hostPart = strings.TrimSuffix(hostPart, ".")
+	if !validExaDomainLabelRe.MatchString(hostPart) {
+		return ""
+	}
+	if wildcard {
+		hostPart = "*." + hostPart
+	}
+	if pathPart != "" {
+		return hostPart + pathPart
+	}
+	return hostPart
 }
 
-func domainMatchesAny(domain string, patterns []string) bool {
-	dom := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), "www.")
-	if dom == "" {
+func exaDomainMatchesAnyURL(rawURL string, patterns []string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
 		return false
 	}
-	for _, p := range patterns {
-		if dom == p || strings.HasSuffix(dom, "."+p) {
+	uHost := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	uHostNoWWW := strings.TrimPrefix(uHost, "www.")
+	uPath := strings.TrimRight(u.Path, "/")
+	if uHost == "" {
+		return false
+	}
+	for _, pat := range patterns {
+		hostPat := pat
+		pathPat := ""
+		if slash := strings.IndexByte(pat, '/'); slash >= 0 {
+			hostPat = pat[:slash]
+			pathPat = strings.TrimRight(pat[slash:], "/")
+		}
+		hostMatch := false
+		if strings.HasPrefix(hostPat, "*.") {
+			suffix := hostPat[1:] // ".example.com"
+			base := hostPat[2:]   // "example.com"
+			hostMatch = (strings.HasSuffix(uHost, suffix) && len(uHost) > len(suffix)) || uHostNoWWW == base
+		} else {
+			hp := strings.TrimPrefix(hostPat, "www.")
+			hostMatch = uHost == hostPat || uHostNoWWW == hp || strings.HasSuffix(uHostNoWWW, "."+hp)
+		}
+		if !hostMatch {
+			continue
+		}
+		if pathPat == "" || uPath == pathPat || strings.HasPrefix(uPath, pathPat+"/") {
 			return true
 		}
 	}
 	return false
-}
-
-func applyQueryDomainOperators(query string, allowed, blocked []string) string {
-	q := strings.TrimSpace(query)
-	if len(allowed) > 0 && !strings.Contains(strings.ToLower(q), "site:") {
-		if len(allowed) == 1 {
-			q += " site:" + allowed[0]
-		} else {
-			limit := len(allowed)
-			if limit > 5 {
-				limit = 5
-			}
-			parts := make([]string, 0, limit)
-			for _, d := range allowed[:limit] {
-				parts = append(parts, "site:"+d)
-			}
-			q += " (" + strings.Join(parts, " OR ") + ")"
-		}
-	}
-	if len(blocked) > 0 {
-		limit := len(blocked)
-		if limit > 5 {
-			limit = 5
-		}
-		for _, d := range blocked[:limit] {
-			q += " -site:" + d
-		}
-	}
-	return q
 }
 
 func cleanSingleLine(s string) string {
@@ -837,16 +975,7 @@ func cleanSingleLine(s string) string {
 	return strings.Join(fields, " ")
 }
 
-func cleanSnippet(s string, maxRunes int) string {
-	s = cleanSingleLine(s)
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	return string(runes[:maxRunes]) + "…"
-}
-
-// DrainAndClose is a small helper to discard remaining unread body bytes cleanly.
+// drainAndClose discards remaining unread body bytes cleanly.
 func drainAndClose(rc io.ReadCloser) {
 	if rc == nil {
 		return

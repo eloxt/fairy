@@ -814,30 +814,30 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 		t.Fatalf("expected restore API called for u-rej, got %q", rid)
 	}
 
-	// PM #5 & V5.7 Models tab -> 3 Inset Groups (Chat excludes ProviderEmbedding + has 编辑; Auxiliary models 3 slots; Embedding modal)
+	// PM #5 & V2.18 Models tab -> 4 Inset Groups (Chat excludes ProviderEmbedding + has 编辑; Auxiliary models 2 slots; Decision & Embedding collapsed cards)
 	sh.AdminTab.Set(AdminTabModels)
 	tt.Frame()
-	if !tt.HasText("对话模型") || !tt.HasText("辅助模型") || !tt.HasText("决策模型") || !tt.HasText("全局向量检索模型（Embedding）") {
-		t.Fatalf("expected three distinct sections in Admin Models tab, texts=%v", tt.Texts())
+	if !tt.HasText("对话模型") || !tt.HasText("辅助模型") || !tt.HasText("决策模型") || !tt.HasText("向量模型") {
+		t.Fatalf("expected distinct sections in Admin Models tab, texts=%v", tt.Texts())
 	}
 	if tt.HasText("Legacy Embedding Hidden") {
 		t.Fatalf("chat models list MUST NOT display embedding models")
 	}
-	if !tt.HasText("编辑") || !tt.HasText("sk-****abcd") {
-		t.Fatalf("expected 编辑 button on chat model and masked embedding key, texts=%v", tt.Texts())
+	if !tt.HasText("编辑") || !tt.HasText("text-embedding-3-small") {
+		t.Fatalf("expected 编辑 button on chat model and embedding summary model id, texts=%v", tt.Texts())
 	}
 	// Clicking 编辑 opens Unified Edit Model Dialog
 	if err := tt.Click("编辑"); err != nil {
 		t.Fatalf("click 编辑 model: %v", err)
 	}
-	if !tt.HasText("编辑对话模型") || !tt.HasText("保存") {
+	if !tt.HasText("编辑模型") || !tt.HasText("保存") {
 		t.Fatalf("expected edit chat model dialog, texts=%v", tt.Texts())
 	}
 	_ = tt.Click("取消")
 
 	// Open Embedding edit modal, modify embedding model name -> live switch warning appears + confirmation dialog on save
-	if err := tt.Click("编辑配置…"); err != nil {
-		t.Fatalf("click 编辑配置…: %v", err)
+	if err := tt.Click("编辑向量模型"); err != nil {
+		t.Fatalf("click 编辑向量模型: %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("向量模型名"); err != nil {
@@ -848,8 +848,8 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	if !tt.HasText("切换向量模型可能影响已有历史记忆与对话的向量检索匹配度") {
 		t.Fatalf("expected embedding switch warning banner, texts=%v", tt.Texts())
 	}
-	if err := tt.Click("保存向量模型配置"); err != nil {
-		t.Fatalf("click 保存向量模型配置: %v", err)
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存: %v", err)
 	}
 	if !tt.HasText("确认切换全局向量检索模型？") {
 		t.Fatalf("expected embedding switch confirmation dialog, texts=%v", tt.Texts())
@@ -860,7 +860,7 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if embPutCalled.Load() && tt.HasText("向量检索模型配置已更新") {
+		if embPutCalled.Load() && tt.HasText("已保存") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -1161,7 +1161,7 @@ func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T)
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabModels)
 	tt.Frame()
-	if !tt.HasText("辅助模型") || !tt.HasText("决策模型") || !tt.HasText("记忆提取模型") || !tt.HasText("上下文压缩模型") || !tt.HasText("GPT-4o Mini") || !tt.HasText("Claude Sonnet 4") {
+	if !tt.HasText("辅助模型") || !tt.HasText("决策模型") || !tt.HasText("记忆提取") || !tt.HasText("上下文压缩") || !tt.HasText("GPT-4o Mini") || !tt.HasText("Claude Sonnet 4") {
 		t.Fatalf("expected Admin Models tab hydrated with decision/extract/compact model selects, texts=%v", tt.Texts())
 	}
 
@@ -1389,11 +1389,11 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 		t.Fatalf("expected friendly removed label instead of raw UUID, texts=%v", tt.Texts())
 	}
 
-	// Switch both selects back to "跟随当前主对话模型" via dropdown click (auto-persists immediately)
-	if err := tt.Click("记忆提取模型"); err != nil {
+	// Switch both selects back to defaults via dropdown click (auto-persists immediately)
+	if err := tt.Click("记忆提取"); err != nil {
 		t.Fatalf("open extract model select: %v", err)
 	}
-	if err := tt.Click("跟随当前主对话模型（GPT-4o Mini）"); err != nil {
+	if err := tt.Click("跟随主对话模型"); err != nil {
 		t.Fatalf("pick default extract model: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -1407,10 +1407,10 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if err := tt.Click("上下文压缩模型"); err != nil {
+	if err := tt.Click("上下文压缩"); err != nil {
 		t.Fatalf("open compact model select: %v", err)
 	}
-	if err := tt.Click("未单独指定（压缩跟随主模型 / 后台摘要不回退主模型）"); err != nil {
+	if err := tt.Click("未单独指定"); err != nil {
 		t.Fatalf("pick default compact model: %v", err)
 	}
 
@@ -1448,14 +1448,14 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 	var tokBounds ui.Rect
 	foundTok := false
 	for _, ai := range tt.AccessAll() {
-		if ai.Focusable && ai.Name == "热记忆 Token 上限" {
+		if ai.Focusable && ai.Name == "Token 上限" {
 			tokBounds = ai.Bounds
 			foundTok = true
 			break
 		}
 	}
 	if !foundTok {
-		t.Fatalf("could not find focusable 热记忆 Token 上限 input")
+		t.Fatalf("could not find focusable Token 上限 input")
 	}
 	beforeCount := len(reqs)
 	tt.ClickAt(ui.Point{X: tokBounds.X + tokBounds.W/2, Y: tokBounds.Y + tokBounds.H/2})
@@ -3615,7 +3615,7 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 
 	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()
-	for _, want := range []string{"热记忆 Token 上限", "热记忆条数上限", "软缓冲比例"} {
+	for _, want := range []string{"Token 上限", "条数上限", "弹性缓冲比例"} {
 		if !tt.HasText(want) {
 			t.Fatalf("Admin System tab must retain technical setting %q, texts=%v", want, tt.Texts())
 		}
@@ -3623,7 +3623,7 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 
 	sh.AdminTab.Set(AdminTabModels)
 	tt.Frame()
-	for _, want := range []string{"记忆提取模型", "上下文压缩模型", "全局向量检索模型（Embedding）", "text-embedding-3-small"} {
+	for _, want := range []string{"记忆提取", "上下文压缩", "向量模型", "text-embedding-3-small"} {
 		if !tt.HasText(want) {
 			t.Fatalf("Admin Models tab must retain unified model sections %q, texts=%v", want, tt.Texts())
 		}

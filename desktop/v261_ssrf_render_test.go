@@ -123,7 +123,7 @@ func TestHeadlessV261_AdminOutboundSSRFModes_LightAndDark(t *testing.T) {
 					t.Fatalf("theme=%s missing expected text %q (texts=%v)", themeMode, want, tt.Texts())
 				}
 			}
-			if hasAccessName("代理 Fake-IP 网段（CIDR）") {
+			if hasAccessName("Fake-IP 网段（CIDR）") {
 				t.Fatalf("theme=%s: CIDR input must stay hidden while strict mode is selected", themeMode)
 			}
 
@@ -133,7 +133,7 @@ func TestHeadlessV261_AdminOutboundSSRFModes_LightAndDark(t *testing.T) {
 			}
 			tt.Frame()
 
-			if !hasAccessName("代理 Fake-IP 网段（CIDR）") {
+			if !hasAccessName("Fake-IP 网段（CIDR）") {
 				t.Fatalf("theme=%s: expected CIDR input to expand after selecting transparent_proxy", themeMode)
 			}
 
@@ -174,7 +174,7 @@ func TestHeadlessV261_AdminOutboundSSRFModes_LightAndDark(t *testing.T) {
 				t.Fatalf("theme=%s click basic: %v", themeMode, err)
 			}
 			tt.Frame()
-			if hasAccessName("代理 Fake-IP 网段（CIDR）") {
+			if hasAccessName("Fake-IP 网段（CIDR）") {
 				t.Fatalf("theme=%s: CIDR input must collapse when switching to basic mode", themeMode)
 			}
 

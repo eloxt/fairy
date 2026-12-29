@@ -878,7 +878,7 @@ func TestHeadlessV24A_ApprovalsRememberForTurnVerbalEditAndWriteReceipts(t *test
 	assertV24AZeroReactiveDiag(t, tt, "ApprovalsRememberAndReceipts")
 }
 
-func TestHeadlessV24A_AdminWebSearchConfigFourProvidersAndTestSearch(t *testing.T) {
+func TestHeadlessV24A_AdminWebSearchConfigExaSummaryModalAndTestSearch(t *testing.T) {
 	sh := newTestShell(t)
 	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "admin-1", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
 	sh.App.SetGate(model.GateReady)
@@ -886,10 +886,15 @@ func TestHeadlessV24A_AdminWebSearchConfigFourProvidersAndTestSearch(t *testing.
 	sh.AdminTab.Set(AdminTabSystem)
 	sh.App.AdminWebSearchConfig.Set(&protocol.WebSearchConfigDTO{
 		Enabled:        false,
-		Provider:       protocol.WebSearchProviderTavily,
+		Provider:       protocol.WebSearchProviderExa,
 		HasAPIKey:      true,
-		APIKeyMasked:   "tvly-****99",
-		TimeoutSeconds: 12,
+		APIKeyMasked:   "exa-****99",
+		TimeoutSeconds: 15,
+		SearchType:     protocol.ExaSearchTypeAuto,
+		ContentMode:    protocol.ExaContentModeHighlights,
+		NumResults:     5,
+		MaxCharacters:  2000,
+		MaxAgeHours:    -1,
 	})
 
 	var mu sync.Mutex
@@ -902,10 +907,15 @@ func TestHeadlessV24A_AdminWebSearchConfigFourProvidersAndTestSearch(t *testing.
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/settings/web-search":
 			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.WebSearchConfigDTO{
 				Enabled:        false,
-				Provider:       protocol.WebSearchProviderTavily,
+				Provider:       protocol.WebSearchProviderExa,
 				HasAPIKey:      true,
-				APIKeyMasked:   "tvly-****99",
-				TimeoutSeconds: 12,
+				APIKeyMasked:   "exa-****99",
+				TimeoutSeconds: 15,
+				SearchType:     protocol.ExaSearchTypeAuto,
+				ContentMode:    protocol.ExaContentModeHighlights,
+				NumResults:     5,
+				MaxCharacters:  2000,
+				MaxAgeHours:    -1,
 			}))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/settings/web-search/test":
 			var req protocol.TestWebSearchRequest
@@ -915,9 +925,9 @@ func TestHeadlessV24A_AdminWebSearchConfigFourProvidersAndTestSearch(t *testing.
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.TestWebSearchResponse{
 				OK:        true,
-				Provider:  string(req.Provider),
+				Provider:  string(protocol.WebSearchProviderExa),
 				LatencyMs: 142,
-				Count:     3,
+				Count:     1,
 			}))
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/settings/web-search":
 			var req protocol.UpdateWebSearchConfigRequest
@@ -925,13 +935,22 @@ func TestHeadlessV24A_AdminWebSearchConfigFourProvidersAndTestSearch(t *testing.
 			mu.Lock()
 			savedReq = &req
 			mu.Unlock()
+			maxAge := -1
+			if req.MaxAgeHours != nil {
+				maxAge = *req.MaxAgeHours
+			}
 			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.WebSearchConfigDTO{
 				Enabled:        req.Enabled,
-				Provider:       req.Provider,
+				Provider:       protocol.WebSearchProviderExa,
 				BaseURL:        req.BaseURL,
 				HasAPIKey:      !req.ClearAPIKey,
-				APIKeyMasked:   "tvly-****99",
+				APIKeyMasked:   "exa-****99",
 				TimeoutSeconds: req.TimeoutSeconds,
+				SearchType:     req.SearchType,
+				ContentMode:    req.ContentMode,
+				NumResults:     req.NumResults,
+				MaxCharacters:  req.MaxCharacters,
+				MaxAgeHours:    maxAge,
 			}))
 		default:
 			http.NotFound(w, r)
@@ -951,58 +970,66 @@ func TestHeadlessV24A_AdminWebSearchConfigFourProvidersAndTestSearch(t *testing.
 	}, 1360, 1200)
 	tt.Advance(100 * time.Millisecond)
 
-	// Initial state: shows Web Search section, updated subtitle copy, masked key (never plaintext), disabled status pill
-	for _, want := range []string{"联网搜索", "启用后助手可按需实时检索互联网最新信息", "已停用", "当前密钥：tvly-****99", "测试搜索", "保存联网搜索配置"} {
+	// Initial state: single-instance collapsed Exa summary row (no header statusPill, no legacy subtitles)
+	for _, want := range []string{"联网搜索", "Exa", "auto · highlights · 5 条", "编辑"} {
 		if !tt.HasText(want) {
-			t.Fatalf("expected admin web search UI text %q, texts=%v", want, tt.Texts())
+			t.Fatalf("expected admin web search summary text %q, texts=%v", want, tt.Texts())
+		}
+	}
+	for _, banned := range []string{"已停用", "未配置联网搜索", "当前密钥：exa-****99", "测试查询词"} {
+		if tt.HasText(banned) {
+			t.Fatalf("unexpected decluttered text %q still visible, texts=%v", banned, tt.Texts())
 		}
 	}
 
-	// Click "测试搜索" -> invokes POST /v1/admin/settings/web-search/test and displays latency & hit count
-	if err := tt.Click("测试搜索"); err != nil {
-		t.Fatalf("click 测试搜索: %v", err)
+	// Direct summary switch toggles enabled via PUT immediately without opening modal
+	if err := tt.Click("启用联网搜索"); err != nil {
+		t.Fatalf("click 启用联网搜索 switch: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Advance(30 * time.Millisecond)
-		if tt.HasText("测试成功（Tavily · 142ms · 命中 3 条结果）") {
+		mu.Lock()
+		got := savedReq
+		mu.Unlock()
+		if got != nil {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("测试成功（Tavily · 142ms · 命中 3 条结果）") {
-		t.Fatalf("expected inline test search success message, texts=%v", tt.Texts())
-	}
 	mu.Lock()
-	if testedReq == nil || testedReq.Provider != protocol.WebSearchProviderTavily {
+	if savedReq == nil || !savedReq.Enabled || savedReq.Provider != protocol.WebSearchProviderExa || savedReq.APIKey != "" {
 		mu.Unlock()
-		t.Fatalf("expected test request sent for Tavily, got %+v", testedReq)
+		t.Fatalf("expected direct switch PUT with Enabled=true, Provider=exa, empty APIKey, got %+v", savedReq)
 	}
 	mu.Unlock()
 
-	// Enable switch & click "保存联网搜索配置" -> invokes PUT and flips pill to "已启用 · Tavily"
-	if err := tt.Click("启用联网搜索"); err != nil {
-		t.Fatalf("click 启用联网搜索 switch: %v", err)
+	// Open unified 480px modal and click "测试搜索"
+	if err := tt.Click("编辑联网搜索"); err != nil {
+		t.Fatalf("click 编辑联网搜索: %v", err)
 	}
-	tt.Frame()
-	if err := tt.Click("保存联网搜索配置"); err != nil {
-		t.Fatalf("click 保存联网搜索配置: %v", err)
+	tt.Advance(60 * time.Millisecond)
+	if !tt.HasText("编辑联网搜索") || !tt.HasText("测试搜索") {
+		t.Fatalf("expected Exa edit modal open, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("测试搜索"); err != nil {
+		t.Fatalf("click 测试搜索: %v", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Advance(30 * time.Millisecond)
-		if tt.HasText("已启用 · Tavily") && tt.HasText("联网搜索配置已保存") {
+		if tt.HasText("✓ 连接正常（142 ms）") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("已启用 · Tavily") {
-		t.Fatalf("expected status pill updated to 已启用 · Tavily, texts=%v", tt.Texts())
+	if !tt.HasText("✓ 连接正常（142 ms）") {
+		t.Fatalf("expected inline test search success message, texts=%v", tt.Texts())
 	}
 	mu.Lock()
-	if savedReq == nil || !savedReq.Enabled || savedReq.Provider != protocol.WebSearchProviderTavily || savedReq.APIKey != "" {
+	if testedReq == nil || testedReq.SearchType != protocol.ExaSearchTypeAuto {
 		mu.Unlock()
-		t.Fatalf("expected saved request with Enabled=true and empty APIKey (preserve stored), got %+v", savedReq)
+		t.Fatalf("expected test request sent for Exa auto mode, got %+v", testedReq)
 	}
 	mu.Unlock()
 
