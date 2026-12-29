@@ -531,3 +531,62 @@ func TestUpdateConflictAtInitialVersionZeroReturnsCurrentVersionDetails(t *testi
 		t.Fatalf("expected details.current_version=0, got %#v", details["current_version"])
 	}
 }
+
+func TestAdminSystemPromptUpgrade_LegacyPersistedIsDefaultFalseUntilReset(t *testing.T) {
+	env := setupAdminSystemPromptTest(t)
+	ctx := context.Background()
+
+	// Simulate an existing deployment that previously clicked "恢复默认" on the older Chinese default template,
+	// persisting IsDefault=true alongside the legacy template text.
+	legacyTmpl := "你是 {{bot_name}}，旧版默认系统提示词。send_message <fairy_status> <retrieved_context> {{procedural_preferences}}"
+	if _, err := env.store.SaveAdminSystemPromptConfig(ctx, store.AdminSystemPromptUpdate{
+		Template:         legacyTmpl,
+		IsDefault:        true,
+		ApplyImmediately: false,
+		UpdatedBy:        env.adminID,
+		UpdatedByName:    "ZaneOwner",
+		SHA256Prefix:     prompttmpl.ValidateTemplate(legacyTmpl).SHA256Prefix,
+		Now:              time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed legacy default config: %v", err)
+	}
+
+	// 1. GET after upgrading to the new English default MUST NOT overwrite DB template,
+	//    and MUST compute IsDefault=false so the admin UI enables "恢复默认".
+	rrGet := env.doJSON(t, http.MethodGet, "/v1/admin/system-prompt", env.adminToken, nil)
+	if rrGet.Code != http.StatusOK {
+		t.Fatalf("GET status=%d body=%s", rrGet.Code, rrGet.Body.String())
+	}
+	envGet, _ := decodeAPIEnvelope[protocol.AdminSystemPromptDTO](t, rrGet)
+	if envGet.Data.Template != legacyTmpl {
+		t.Fatalf("upgrade GET must preserve persisted legacy template verbatim, got %q", envGet.Data.Template)
+	}
+	if envGet.Data.DefaultTemplate != prompttmpl.DefaultSystemPromptTemplate {
+		t.Fatalf("expected DefaultTemplate to reflect new English default")
+	}
+	if envGet.Data.IsDefault {
+		t.Fatalf("P1-1 regression: persisted legacy template with IsDefault=true must report IsDefault=false after default upgrade")
+	}
+	if envGet.Data.Version != 1 {
+		t.Fatalf("expected version 1 preserved, got %d", envGet.Data.Version)
+	}
+	storedAfterGet, err := env.store.GetAdminSystemPromptConfig(ctx)
+	if err != nil || storedAfterGet == nil || storedAfterGet.Template != legacyTmpl {
+		t.Fatalf("GET must never mutate persisted DB template, got %+v err=%v", storedAfterGet, err)
+	}
+
+	// 2. Calling ResetSystemPrompt explicitly upgrades to the new English default and flips IsDefault=true.
+	rrReset := env.doJSON(t, http.MethodPost, "/v1/admin/system-prompt/reset", env.adminToken, protocol.ResetAdminSystemPromptRequest{
+		ApplyImmediately: true,
+	})
+	if rrReset.Code != http.StatusOK {
+		t.Fatalf("POST reset status=%d body=%s", rrReset.Code, rrReset.Body.String())
+	}
+	envReset, _ := decodeAPIEnvelope[protocol.AdminSystemPromptDTO](t, rrReset)
+	if envReset.Data.Template != prompttmpl.DefaultSystemPromptTemplate {
+		t.Fatalf("reset must switch template to new English default")
+	}
+	if !envReset.Data.IsDefault || envReset.Data.Version != 2 || envReset.Data.ForceEffectiveVersion != 2 {
+		t.Fatalf("unexpected reset DTO: %+v", envReset.Data)
+	}
+}

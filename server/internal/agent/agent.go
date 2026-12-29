@@ -65,7 +65,6 @@ type ToolExecutionResult struct {
 	IsError          bool
 	Summary          string
 	MemoryEvents     []protocol.MemoryEventDTO
-	Citations        []protocol.CitationDTO
 	Images           []llm.ContentPart
 	UIBlocks         []protocol.UIBlockDTO
 	TodoItems        []protocol.TodoItemDTO
@@ -336,7 +335,6 @@ type TurnResult struct {
 	MemoryEvents              []protocol.MemoryEventDTO
 	ToolTraces                []protocol.ToolTraceDTO
 	ToolSteps                 []store.MessageToolStep
-	Citations                 []protocol.CitationDTO
 	UIBlocks                  []protocol.UIBlockDTO
 	TodoItems                 []protocol.TodoItemDTO
 	LoadedTools               []string

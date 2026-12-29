@@ -917,7 +917,7 @@ func (s *Service) executeQuestionResumeRun(
 		s.recordTurnPromptTelemetry(bot.UserID, segID, prevState, compactionBudgets.TriggerTokens, false, result)
 	}
 	if tracker.sendMessageMode {
-		// V2.11 P2-5: Pre-pause ToolTraces/Citations/UIBlocks/TodoItems are already persisted on the
+		// V2.11 P2-5: Pre-pause ToolTraces/UIBlocks/TodoItems are already persisted on the
 		// pre-pause anchor/bubble; keep only incremental post-resume artifacts so Bubble #2 does not duplicate them.
 		if persistedUIBlockWatermark > 0 {
 			if persistedUIBlockWatermark >= len(result.UIBlocks) {

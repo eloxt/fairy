@@ -1185,3 +1185,35 @@ func TestHeadlessV211_ExportVisualScreenshots(t *testing.T) {
 		}
 	}
 }
+
+func TestHeadlessV211_AdminSystemPromptUpgrade_ResetButtonEnabledWhenTemplateDiffers(t *testing.T) {
+	sh := newTestShell(t)
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "owner-1", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabSystem)
+
+	legacyTmpl := "你是 {{bot_name}}，旧版默认系统提示词。send_message <fairy_status> <retrieved_context> {{procedural_preferences}}"
+	updatedAt := time.Now().UTC().Add(-time.Hour)
+	sh.App.AdminSystemPrompt.Set(&protocol.AdminSystemPromptDTO{
+		Template:        legacyTmpl,
+		DefaultTemplate: prompttmpl.DefaultSystemPromptTemplate,
+		IsDefault:       false, // P1-1: server computes normalized == defTmpl -> false after default upgrade
+		Version:         1,
+		UpdatedByName:   "Owner",
+		UpdatedAt:       &updatedAt,
+		Placeholders:    prompttmpl.SupportedPlaceholders(),
+		Validation:      prompttmpl.ValidateTemplate(legacyTmpl),
+	})
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1280, 960)
+	tt.Frame()
+
+	if err := tt.Click("恢复默认"); err != nil {
+		t.Fatalf("click 恢复默认: %v", err)
+	}
+	tt.Frame()
+	if !sh.HasBlockingModalOpen() || !tt.HasText("恢复默认系统提示词") {
+		t.Fatalf("P1-1: expected 恢复默认 button enabled when IsDefault=false and Template!=DefaultTemplate, modalOpen=%v texts=%v", sh.HasBlockingModalOpen(), tt.Texts())
+	}
+}

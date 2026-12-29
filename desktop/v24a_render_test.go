@@ -506,15 +506,29 @@ func TestHeadlessV24A_WebSearchCitationsRemovedAndRegularLinksPreserved(t *testi
 			Citations: cits,
 		},
 		{
-			// Legacy/empty assistant message carrying ONLY Citations must not render a ghost bubble.
+			// Legacy/empty assistant message carrying ONLY Citations (>5 min later) must be skipped by rowsMemo:
+			// zero ghost bubble AND zero orphaned time divider above it.
 			ID:        "a-cit-only",
 			BotID:     "bot-1",
 			Seq:       3,
 			Role:      protocol.MessageRoleAssistant,
 			Content:   "",
 			Status:    protocol.MessageStatusCompleted,
-			CreatedAt: now.Add(2 * time.Second),
+			CreatedAt: now.Add(20 * time.Minute),
 			Citations: cits,
+		},
+		{
+			// Stopped empty assistant message with only hidden read-only trace must also be skipped without orphan divider.
+			ID:        "a-stopped-empty",
+			BotID:     "bot-1",
+			Seq:       4,
+			Role:      protocol.MessageRoleAssistant,
+			Content:   "   \n  ",
+			Status:    protocol.MessageStatusStopped,
+			CreatedAt: now.Add(40 * time.Minute),
+			ToolTraces: []protocol.ToolTraceDTO{
+				{CallID: "tr-hidden", ToolName: "web_search", CapsuleMode: "hidden", Succeeded: true},
+			},
 		},
 	})
 
@@ -566,9 +580,15 @@ func TestHeadlessV24A_WebSearchCitationsRemovedAndRegularLinksPreserved(t *testi
 			t.Fatalf("[%s] expected zero 来源引用列表 nodes, got %d", tc.name, citeBarCount)
 		}
 
-		// 2. Empty assistant message with only Citations must NOT render a ghost assistant bubble.
+		// 2. Empty assistant messages with only Citations or hidden traces must NOT render ghost bubbles
+		// or orphaned time dividers (P2-2).
 		if assistantBubbleCount != 1 {
-			t.Fatalf("[%s] expected exactly 1 assistant bubble (no ghost bubble for citation-only msg), got %d", tc.name, assistantBubbleCount)
+			t.Fatalf("[%s] expected exactly 1 assistant bubble (no ghost bubble for empty rows), got %d", tc.name, assistantBubbleCount)
+		}
+		for _, orphanTime := range []time.Time{now.Add(20 * time.Minute), now.Add(40 * time.Minute)} {
+			if label := formatTimeSeparator(orphanTime); tt.HasText(label) {
+				t.Fatalf("[%s] P2-2: expected zero orphaned time divider %q for skipped empty assistant row, texts=%v", tc.name, label, tt.Texts())
+			}
 		}
 
 		// 3. Plain [1] stays non-clickable prose; regular underlined Markdown link still opens externally;
@@ -607,6 +627,67 @@ func TestHeadlessV24A_WebSearchCitationsRemovedAndRegularLinksPreserved(t *testi
 	}
 
 	assertV24AZeroReactiveDiag(t, tt, "WebSearchCitationsRemoved")
+}
+
+func TestHeadlessV24A_HugeMessageModal_OnLinkGuard(t *testing.T) {
+	sh := newTestShell(t)
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-1")
+
+	var openedURLs []string
+	sh.OpenExternalURL = func(raw string) error {
+		openedURLs = append(openedURLs, raw)
+		return nil
+	}
+	var toastTitles []string
+	sh.App.OnToast = func(title, body, kind string) {
+		toastTitles = append(toastTitles, title)
+	}
+
+	sh.HugeMsgModal.Show("完整消息", strings.Join([]string{
+		"[安全文档链接](https://go.dev/doc)",
+		"[恶意JS链接](javascript:alert(1))",
+		"[本地文件链接](file:///etc/passwd)",
+		"[Data协议链接](data:text/html,hi)",
+		"[VBScript链接](vbscript:msgbox(1))",
+		"[邮件链接](mailto:test@example.com)",
+		"[带凭证链接](https://user:pass@evil.test/x)",
+	}, "\n\n"))
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1280, 820)
+	tt.Advance(100 * time.Millisecond)
+
+	// 1. Valid https link opens via sh.OpenExternalURL.
+	safeRect, ok := tt.Find("安全文档链接")
+	if !ok {
+		t.Fatalf("missing 安全文档链接 in huge message modal, texts=%v", tt.Texts())
+	}
+	tt.ClickAt(ui.Point{X: safeRect.X + 16, Y: safeRect.Y + safeRect.H/2})
+	tt.Frame()
+	if len(openedURLs) != 1 || openedURLs[0] != "https://go.dev/doc" {
+		t.Fatalf("expected valid https link opened from huge message modal, got %v", openedURLs)
+	}
+
+	// 2. All unsafe / non-http(s) / userinfo links are blocked with warning toast.
+	for _, label := range []string{"恶意JS链接", "本地文件链接", "Data协议链接", "VBScript链接", "邮件链接", "带凭证链接"} {
+		beforeToasts := len(toastTitles)
+		rect, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing unsafe link %q in huge message modal, texts=%v", label, tt.Texts())
+		}
+		tt.ClickAt(ui.Point{X: rect.X + 16, Y: rect.Y + rect.H/2})
+		tt.Frame()
+		if len(openedURLs) != 1 {
+			t.Fatalf("P2-3: unsafe link %q MUST NOT open externally, opened=%v", label, openedURLs)
+		}
+		if len(toastTitles) != beforeToasts+1 || toastTitles[len(toastTitles)-1] != "无法打开链接" {
+			t.Fatalf("P2-3: expected 无法打开链接 warning toast for %q, toasts=%v", label, toastTitles)
+		}
+	}
+
+	assertV24AZeroReactiveDiag(t, tt, "HugeMessageModalOnLinkGuard")
 }
 
 func TestHeadlessV24A_ApprovalsRememberForTurnVerbalEditAndWriteReceipts(t *testing.T) {

@@ -591,9 +591,22 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 			liveRun = sh.App.ActiveRunForBot(bot.ID)
 		}
 
+		var liveAsstID string
+		if liveRun != nil {
+			_, liveAsstID = liveRun.GetMessageIDs()
+		}
+		visionOK := true
+		if sh != nil && sh.App != nil && sh.App.ActiveModelSupportsVision != nil {
+			visionOK = sh.App.ActiveModelSupportsVision.Get()
+		}
+		msgByID := make(map[string]protocol.MessageDTO, len(msgs))
+		for _, m := range msgs {
+			msgByID[m.ID] = m
+		}
+
 		lastAsstIdxByParent := make(map[string]int)
 		for i, m := range msgs {
-			if m.Status == protocol.MessageStatusSuperseded {
+			if m.Status == protocol.MessageStatusSuperseded || shouldSkipEmptyAssistantTimelineRow(m, liveAsstID, msgByID, visionOK) {
 				continue
 			}
 			if m.Role == protocol.MessageRoleAssistant && m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" {
@@ -605,7 +618,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 		var prevTime *time.Time
 		var prevMsg *protocol.MessageDTO
 		for i, m := range msgs {
-			if m.Status == protocol.MessageStatusSuperseded {
+			if m.Status == protocol.MessageStatusSuperseded || shouldSkipEmptyAssistantTimelineRow(m, liveAsstID, msgByID, visionOK) {
 				continue
 			}
 			sameTurnAsPrevAsst := prevMsg != nil &&
@@ -1455,21 +1468,6 @@ func renderMessageRow(
 							})
 
 							// Markdown body (V2.11 complete bubbles render via markdown.View; legacy delta streaming uses markdown.Stream)
-							openExternal := func(rawURL string) {
-								if err := model.ValidateExternalCitationURL(rawURL); err != nil {
-									if sh != nil && sh.App != nil && sh.App.OnToast != nil {
-										sh.App.OnToast("无法打开链接", err.Error(), "warning")
-									}
-									return
-								}
-								opener := defaultOpenExternalURL
-								if sh != nil && sh.OpenExternalURL != nil {
-									opener = sh.OpenExternalURL
-								}
-								if err := opener(rawURL); err != nil && sh != nil && sh.App != nil && sh.App.OnToast != nil {
-									sh.App.OnToast("打开链接失败", err.Error(), "warning")
-								}
-							}
 							var mdOpts *markdown.Options
 							mdOpts = &markdown.Options{
 								Theme:              assistantMarkdownTheme,
@@ -1478,7 +1476,7 @@ func renderMessageRow(
 									return renderMarkdownTableOverlayBlock(sh, d, i, mdOpts)
 								},
 								OnLink: func(dest string) bool {
-									openExternal(dest)
+									openExternalMarkdownLink(sh, dest)
 									return true
 								},
 								Menu: func(menu *ui.Menu, _ string) {
@@ -1926,4 +1924,58 @@ func copyMessageToClipboard(sh *ShellUI, m protocol.MessageDTO, liveRun *model.A
 	if sh.App.OnToast != nil {
 		sh.App.OnToast("已复制", "消息内容已复制到剪贴板", "info")
 	}
+}
+
+func openExternalMarkdownLink(sh *ShellUI, rawURL string) {
+	if err := model.ValidateExternalCitationURL(rawURL); err != nil {
+		if sh != nil && sh.App != nil && sh.App.OnToast != nil {
+			sh.App.OnToast("无法打开链接", err.Error(), "warning")
+		}
+		return
+	}
+	opener := defaultOpenExternalURL
+	if sh != nil && sh.OpenExternalURL != nil {
+		opener = sh.OpenExternalURL
+	}
+	if err := opener(rawURL); err != nil && sh != nil && sh.App != nil && sh.App.OnToast != nil {
+		sh.App.OnToast("打开链接失败", err.Error(), "warning")
+	}
+}
+
+func shouldSkipEmptyAssistantTimelineRow(
+	m protocol.MessageDTO,
+	liveAsstID string,
+	msgByID map[string]protocol.MessageDTO,
+	visionOK bool,
+) bool {
+	if m.Role != protocol.MessageRoleAssistant {
+		return false
+	}
+	if m.Status == protocol.MessageStatusStreaming || (liveAsstID != "" && m.ID == liveAsstID) {
+		return false
+	}
+	if model.HasVisibleBodyText(m.Content) ||
+		m.ReplyToPreview != nil ||
+		len(m.Attachments) > 0 ||
+		len(m.UIBlocks) > 0 ||
+		len(m.TodoItems) > 0 ||
+		len(m.Approvals) > 0 ||
+		len(m.Questions) > 0 {
+		return false
+	}
+	for _, tr := range m.ToolTraces {
+		if strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
+			return false
+		}
+	}
+	if m.BubbleIndex == 0 && !m.IsCarrier && m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" {
+		if parent, ok := msgByID[*m.ParentUserMessageID]; ok {
+			for _, a := range parent.Attachments {
+				if strings.TrimSpace(a.ParseWarning) != "" || (!visionOK && a.IsScannedPDF) || a.ExtractedTruncated {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }

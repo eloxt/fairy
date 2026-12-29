@@ -95,12 +95,11 @@ type SearchResultItem struct {
 }
 
 type SearchOutput struct {
-	Query     string                 `json:"query"`
-	Provider  string                 `json:"provider"`
-	Results   []SearchResultItem     `json:"results"`
-	Citations []protocol.CitationDTO `json:"citations"`
-	Formatted string                 `json:"formatted"`
-	LatencyMs int64                  `json:"latency_ms"`
+	Query     string             `json:"query"`
+	Provider  string             `json:"provider"`
+	Results   []SearchResultItem `json:"results"`
+	Formatted string             `json:"formatted"`
+	LatencyMs int64              `json:"latency_ms"`
 }
 
 func (s *Service) GetConfig(ctx context.Context) (protocol.WebSearchConfigDTO, error) {
@@ -385,7 +384,7 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 		return SearchOutput{}, err
 	}
 
-	// Sanitize citations before returning/persisting: allow only http/https without embedded credentials,
+	// Sanitize search result URLs before formatting/returning: allow only http/https without embedded credentials,
 	// and deterministically enforce allowed_domains / blocked_domains across all providers.
 	safeItems := make([]SearchResultItem, 0, len(items))
 	for _, item := range items {
@@ -443,7 +442,6 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 		Query:     query,
 		Provider:  string(cfg.Provider),
 		Results:   items,
-		Citations: nil,
 		Formatted: sb.String(),
 		LatencyMs: time.Since(start).Milliseconds(),
 	}, nil

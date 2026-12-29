@@ -346,7 +346,7 @@ func isLocalHTTPServer(serverBaseURL string) bool {
 }
 
 // ValidateExternalCitationURL enforces a strict http/https external URL boundary before
-// invoking OS shell open on web_search citation pills (rejecting javascript:, file:, data:, userinfo).
+// invoking OS shell open on external Markdown links (rejecting javascript:, file:, data:, userinfo).
 func ValidateExternalCitationURL(rawURL string) error {
 	raw := strings.TrimSpace(rawURL)
 	if raw == "" {

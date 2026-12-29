@@ -882,10 +882,6 @@ func (p *p12ArtifactToolProvider) Execute(_ context.Context, _ agent.ExecutionCo
 	n := p.seq.Add(1)
 	switch call.Name {
 	case "ui_chart":
-		var args struct {
-			Tag string `json:"tag"`
-		}
-		_ = json.Unmarshal(call.Arguments, &args)
 		res := agent.ToolExecutionResult{
 			Content: `{"ok":true}`,
 			UIBlocks: []protocol.UIBlockDTO{{
@@ -893,12 +889,6 @@ func (p *p12ArtifactToolProvider) Execute(_ context.Context, _ agent.ExecutionCo
 				Type:    "chart",
 				Title:   "图表-" + string(rune('0'+n)),
 			}},
-		}
-		if args.Tag != "" {
-			res.Citations = []protocol.CitationDTO{{
-				Title: "Source-" + args.Tag,
-				URL:   "https://example.com/" + args.Tag,
-			}}
 		}
 		return res, nil
 	default:

@@ -137,9 +137,6 @@ func TestWebSearchFourAdaptersAndAdminConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tavily search: %v", err)
 	}
-	if len(out.Citations) != 0 {
-		t.Fatalf("expected chat web_search SearchOutput.Citations to be empty, got %+v", out.Citations)
-	}
 	if len(out.Results) != 1 || out.Results[0].Domain != "go.dev" || out.Results[0].URL != "https://go.dev/doc/go1.24" {
 		t.Fatalf("unexpected tavily results: %+v", out.Results)
 	}
@@ -167,7 +164,7 @@ func TestWebSearchFourAdaptersAndAdminConfig(t *testing.T) {
 		t.Fatalf("update brave: %v", err)
 	}
 	out, err = svc.Search(ctx, "brave query", 3)
-	if err != nil || len(out.Citations) != 0 || len(out.Results) != 1 || out.Results[0].Title != "Brave Result" {
+	if err != nil || len(out.Results) != 1 || out.Results[0].Title != "Brave Result" {
 		t.Fatalf("unexpected brave search: %+v err=%v", out, err)
 	}
 
@@ -181,7 +178,7 @@ func TestWebSearchFourAdaptersAndAdminConfig(t *testing.T) {
 		t.Fatalf("update serper: %v", err)
 	}
 	out, err = svc.Search(ctx, "serper query", 3)
-	if err != nil || len(out.Citations) != 0 || len(out.Results) != 1 || out.Results[0].Domain != "docs.example.com" {
+	if err != nil || len(out.Results) != 1 || out.Results[0].Domain != "docs.example.com" {
 		t.Fatalf("unexpected serper search: %+v err=%v", out, err)
 	}
 
@@ -196,7 +193,7 @@ func TestWebSearchFourAdaptersAndAdminConfig(t *testing.T) {
 		t.Fatalf("update searxng: %v", err)
 	}
 	out, err = realSvc.Search(ctx, "searxng query", 5)
-	if err != nil || len(out.Citations) != 0 || len(out.Results) != 1 || out.Results[0].Title != "SearXNG Self-Hosted Result" {
+	if err != nil || len(out.Results) != 1 || out.Results[0].Title != "SearXNG Self-Hosted Result" {
 		t.Fatalf("expected PM-3 internal SearXNG to succeed, got %+v err=%v", out, err)
 	}
 	// Meanwhile web_fetch on the SAME local SearXNG server MUST still be blocked by SSRF!
@@ -400,9 +397,6 @@ func TestP2_2_WebSearchCitationSanitizationRecencyAndSearXNGIMDSBlock(t *testing
 	if err != nil {
 		t.Fatalf("tavily search: %v", err)
 	}
-	if len(out.Citations) != 0 {
-		t.Fatalf("P2-2: expected chat web_search Citations empty, got %+v", out.Citations)
-	}
 	if len(out.Results) != 1 || out.Results[0].URL != "https://go.dev/doc" {
 		t.Fatalf("P2-2: expected only safe https result preserved, got %+v", out.Results)
 	}
@@ -583,9 +577,6 @@ func TestWebSearchToolProvider_NoCitationsAndNaturalSynthesisGuidance(t *testing
 	})
 	if err != nil {
 		t.Fatalf("Execute web_search: %v", err)
-	}
-	if len(res.Citations) != 0 {
-		t.Fatalf("expected web_search ToolExecutionResult.Citations to be empty, got %+v", res.Citations)
 	}
 	if !strings.Contains(res.Content, "URL: https://docs.fairy.example/search") {
 		t.Fatalf("expected URL preserved in tool output for web_fetch/explicit user link requests, got:\n%s", res.Content)
