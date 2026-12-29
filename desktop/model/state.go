@@ -5423,7 +5423,7 @@ func (s *AppState) messageHasPreservedArtifacts(botID, msgID string) bool {
 }
 
 // isGhostEmptyFailedAssistant reports whether msg is a zero-body failed assistant placeholder
-// without approvals, questions, UI blocks, todo items, receipt tool traces, or citations
+// without approvals, questions, UI blocks, todo items, or receipt tool traces
 // that must never be persisted or resurrected.
 func isGhostEmptyFailedAssistant(msg protocol.MessageDTO) bool {
 	if msg.Role != protocol.MessageRoleAssistant || msg.Status != protocol.MessageStatusFailed {
@@ -5432,7 +5432,7 @@ func isGhostEmptyFailedAssistant(msg protocol.MessageDTO) bool {
 	if HasVisibleBodyText(msg.Content) {
 		return false
 	}
-	if len(msg.Approvals) > 0 || len(msg.Questions) > 0 || len(msg.UIBlocks) > 0 || len(msg.TodoItems) > 0 || hasReceiptToolTraces(msg.ToolTraces) || len(msg.Citations) > 0 {
+	if len(msg.Approvals) > 0 || len(msg.Questions) > 0 || len(msg.UIBlocks) > 0 || len(msg.TodoItems) > 0 || hasReceiptToolTraces(msg.ToolTraces) {
 		return false
 	}
 	return true

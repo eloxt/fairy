@@ -26,18 +26,21 @@ func TestDefaultSystemPromptTemplate_ZeroBlockersZeroWarnings(t *testing.T) {
 	}
 	// Verify key Appendix A phrases & all 3 default placeholders appear.
 	for _, needle := range []string{
-		"You are {{bot_name}}, a warm, concise, and capable personal AI assistant.",
-		"[消息输出规范（send_message）]",
-		"[实时状态提示协议（<fairy_status>）]",
-		"[历史会话主动检索（search_conversations）]",
-		"[压缩摘要指针回溯]",
+		"You are {{bot_name}}, a warm, sharp, and dependable personal AI assistant.",
+		"## 1. Communication Style & Core Principles",
+		"do NOT include `[1]`/`[2]` citation markers or list reference websites/URLs",
+		"## 2. Visible Output (`send_message`) & Live Status (`<fairy_status>`)",
+		"## 3. Context, Attachments, Conversation Search & Memory",
+		"Proactive Conversation Search (`search_conversations`)",
+		"Lossless Summary Pointer Recall",
 		"search_conversations(expand_id=",
 		"attachment_read(attachment_id=",
+		"## 4. Security, Grounding & Action Boundaries",
 		"## Active Assistant\nName: {{bot_name}}",
 		"## Current Local Date\n{{local_date}}",
 		"## Interaction & Workflow Preferences\n{{procedural_preferences}}",
 		"notification_summary",
-		"<retrieved_context",
+		"<retrieved_context>",
 	} {
 		if !strings.Contains(DefaultSystemPromptTemplate, needle) {
 			t.Fatalf("DefaultSystemPromptTemplate missing Appendix A fragment %q", needle)

@@ -901,7 +901,7 @@ func TestV211_AdminSystemPromptAPIValidationConflictAndLogout(t *testing.T) {
 		Timezone:        "Asia/Shanghai",
 		EmptyProcedural: true,
 	})
-	if err != nil || strings.Contains(prev.Rendered, "{{bot_name}}") || strings.Contains(prev.Rendered, "Interaction & Workflow Preferences") {
+	if err != nil || strings.Contains(prev.Rendered, "{{bot_name}}") || strings.Contains(prev.Rendered, "## Interaction & Workflow Preferences") {
 		t.Fatalf("PreviewAdminSystemPrompt unexpected result: %+v err=%v", prev, err)
 	}
 	resetDTO, err := app.ResetAdminSystemPrompt(ctx, protocol.ResetAdminSystemPromptRequest{ApplyImmediately: false})

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -592,9 +591,22 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 			liveRun = sh.App.ActiveRunForBot(bot.ID)
 		}
 
+		var liveAsstID string
+		if liveRun != nil {
+			_, liveAsstID = liveRun.GetMessageIDs()
+		}
+		visionOK := true
+		if sh != nil && sh.App != nil && sh.App.ActiveModelSupportsVision != nil {
+			visionOK = sh.App.ActiveModelSupportsVision.Get()
+		}
+		msgByID := make(map[string]protocol.MessageDTO, len(msgs))
+		for _, m := range msgs {
+			msgByID[m.ID] = m
+		}
+
 		lastAsstIdxByParent := make(map[string]int)
 		for i, m := range msgs {
-			if m.Status == protocol.MessageStatusSuperseded {
+			if m.Status == protocol.MessageStatusSuperseded || shouldSkipEmptyAssistantTimelineRow(m, liveAsstID, msgByID, visionOK) {
 				continue
 			}
 			if m.Role == protocol.MessageRoleAssistant && m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" {
@@ -606,7 +618,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 		var prevTime *time.Time
 		var prevMsg *protocol.MessageDTO
 		for i, m := range msgs {
-			if m.Status == protocol.MessageStatusSuperseded {
+			if m.Status == protocol.MessageStatusSuperseded || shouldSkipEmptyAssistantTimelineRow(m, liveAsstID, msgByID, visionOK) {
 				continue
 			}
 			sameTurnAsPrevAsst := prevMsg != nil &&
@@ -1122,11 +1134,6 @@ func renderMessageRow(
 	}, func(a, b []protocol.ToolApprovalDTO) bool {
 		return reflect.DeepEqual(a, b)
 	})
-	citationsMemo := ui.NewMemoFunc(func() []protocol.CitationDTO {
-		return msgMemo.Get().Citations
-	}, func(a, b []protocol.CitationDTO) bool {
-		return reflect.DeepEqual(a, b)
-	})
 	uiBlocksMemo := ui.NewMemoFunc(func() []protocol.UIBlockDTO {
 		return msgMemo.Get().UIBlocks
 	}, func(a, b []protocol.UIBlockDTO) bool {
@@ -1340,9 +1347,6 @@ func renderMessageRow(
 		if replyPreviewMemo.Get() != nil || parentAttachmentNoticeMemo.Get() != "" {
 			return true
 		}
-		if len(citationsMemo.Get()) > 0 {
-			return true
-		}
 		return false
 	})
 
@@ -1464,21 +1468,6 @@ func renderMessageRow(
 							})
 
 							// Markdown body (V2.11 complete bubbles render via markdown.View; legacy delta streaming uses markdown.Stream)
-							openExternal := func(rawURL string) {
-								if err := model.ValidateExternalCitationURL(rawURL); err != nil {
-									if sh != nil && sh.App != nil && sh.App.OnToast != nil {
-										sh.App.OnToast("无法打开链接", err.Error(), "warning")
-									}
-									return
-								}
-								opener := defaultOpenExternalURL
-								if sh != nil && sh.OpenExternalURL != nil {
-									opener = sh.OpenExternalURL
-								}
-								if err := opener(rawURL); err != nil && sh != nil && sh.App != nil && sh.App.OnToast != nil {
-									sh.App.OnToast("打开链接失败", err.Error(), "warning")
-								}
-							}
 							var mdOpts *markdown.Options
 							mdOpts = &markdown.Options{
 								Theme:              assistantMarkdownTheme,
@@ -1487,31 +1476,8 @@ func renderMessageRow(
 									return renderMarkdownTableOverlayBlock(sh, d, i, mdOpts)
 								},
 								OnLink: func(dest string) bool {
-									if strings.HasPrefix(dest, "citation:") {
-										idxStr := strings.TrimPrefix(dest, "citation:")
-										idx, err := strconv.Atoi(idxStr)
-										if err == nil && idx > 0 {
-											for i, c := range citationsMemo.Peek() {
-												ci := c.Index
-												if ci <= 0 {
-													ci = i + 1
-												}
-												if ci == idx {
-													openExternal(c.URL)
-													return true
-												}
-											}
-										}
-										return true
-									}
-									openExternal(dest)
+									openExternalMarkdownLink(sh, dest)
 									return true
-								},
-								LinkColor: func(dest string) (s.Color, bool) {
-									if strings.HasPrefix(dest, "citation:") {
-										return mutedBadgeTextColor(), true
-									}
-									return s.Color{}, false
 								},
 								Menu: func(menu *ui.Menu, _ string) {
 									menu.Item("引用").OnClick(func() {
@@ -1544,18 +1510,12 @@ func renderMessageRow(
 								} else {
 									rawBody := contentMemo.Get()
 									displayBody, isHuge, omitted := truncateHugeMessageForTimeline(rawBody, hugeMessageByteThreshold)
-									if cits := citationsMemo.Get(); len(cits) > 0 {
-										displayBody = linkifyInlineCitations(displayBody, cits)
-									}
 									markdown.View(displayBody, mdOpts)
 									if isHuge {
 										renderHugeMessageTruncatedBarWithModal(sh, bindings.HugeMsgModal, rawBody, omitted, false)
 									}
 								}
 							})
-
-							// V2.4-A web_search bottom horizontal citation pills
-							renderMessageCitationsBar(sh, citationsMemo)
 
 							ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
 								ui.Text("已停止").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
@@ -1678,169 +1638,6 @@ func extractReferencedFairyBlockIDs(content string) map[string]bool {
 		}
 	}
 	return res
-}
-
-// linkifyInlineCitations turns standalone inline [N] references matching cits into clickable
-// markdown links ([\[N\]](citation:N)) while skipping fenced code blocks, inline code spans,
-// and existing markdown links.
-func linkifyInlineCitations(content string, cits []protocol.CitationDTO) string {
-	if content == "" || len(cits) == 0 || !strings.Contains(content, "[") {
-		return content
-	}
-	validIdx := make(map[int]bool, len(cits))
-	for i, c := range cits {
-		idx := c.Index
-		if idx <= 0 {
-			idx = i + 1
-		}
-		validIdx[idx] = true
-	}
-
-	var b strings.Builder
-	b.Grow(len(content) + len(cits)*16)
-	lines := strings.Split(content, "\n")
-	inFence := false
-	for li, line := range lines {
-		if li > 0 {
-			b.WriteByte('\n')
-		}
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
-			b.WriteString(line)
-			continue
-		}
-		if inFence || !strings.Contains(line, "[") {
-			b.WriteString(line)
-			continue
-		}
-		inCode := false
-		for i := 0; i < len(line); {
-			ch := line[i]
-			if ch == '`' {
-				inCode = !inCode
-				b.WriteByte(ch)
-				i++
-				continue
-			}
-			if !inCode && ch == '[' {
-				// Avoid rewriting already-escaped \[ or nested link text after !
-				if i > 0 && (line[i-1] == '\\' || line[i-1] == '!') {
-					b.WriteByte(ch)
-					i++
-					continue
-				}
-				j := i + 1
-				for j < len(line) && line[j] >= '0' && line[j] <= '9' {
-					j++
-				}
-				if j > i+1 && j < len(line) && line[j] == ']' {
-					// Skip if already followed by '(' or '[' (existing markdown link/reference)
-					nextCh := byte(0)
-					if j+1 < len(line) {
-						nextCh = line[j+1]
-					}
-					if nextCh != '(' && nextCh != '[' {
-						num, err := strconv.Atoi(line[i+1 : j])
-						if err == nil && validIdx[num] {
-							fmt.Fprintf(&b, `[\[`+"%d"+`\]](citation:%d)`, num, num)
-							i = j + 1
-							continue
-						}
-					}
-				}
-			}
-			b.WriteByte(ch)
-			i++
-		}
-	}
-	return b.String()
-}
-
-func renderMessageCitationsBar(sh *ShellUI, citationsMemo *ui.Memo[[]protocol.CitationDTO]) {
-	ui.Dynamic(func() {
-		cits := citationsMemo.Get()
-		if len(cits) == 0 {
-			return
-		}
-		ui.Row().
-			Label("来源引用列表").
-			Style(
-				s.Width(s.Fill),
-				s.Wrap(true),
-				s.Align(s.Center),
-				s.Gap(6),
-				s.PaddingTop(6),
-				s.BorderWidth(1, 0, 0, 0),
-				s.BorderColor(insetDividerColor()),
-			).
-			Children(func() {
-				for i, item := range cits {
-					c := item
-					idx := c.Index
-					if idx <= 0 {
-						idx = i + 1
-					}
-					shortLabel := strings.TrimSpace(c.Domain)
-					if shortLabel == "" {
-						shortLabel = truncateText(c.Title, 18)
-					}
-					if shortLabel == "" {
-						shortLabel = "网页来源"
-					}
-					pillText := fmt.Sprintf("[%d] %s", idx, shortLabel)
-
-					tipParts := make([]string, 0, 3)
-					if t := strings.TrimSpace(c.Title); t != "" {
-						tipParts = append(tipParts, t)
-					}
-					if pub := strings.TrimSpace(c.PublishedAt); pub != "" {
-						tipParts = append(tipParts, pub)
-					}
-					if dom := strings.TrimSpace(c.Domain); dom != "" && len(tipParts) == 0 {
-						tipParts = append(tipParts, dom)
-					}
-					tip := strings.Join(tipParts, " · ")
-
-					ui.ButtonBase().
-						Label(pillText).
-						Tooltip(tip).
-						Style(
-							s.Padding(3, 9),
-							s.Radius(999),
-							s.Background(elevatedSurfaceColor()),
-							s.BorderWidth(1),
-							s.BorderColor(insetGroupBorderColor()),
-							s.Hover(s.Background(hoverSurfaceColor())),
-							s.Pressed(s.Scale(0.96)),
-							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
-						).
-						OnClick(func() {
-							if err := model.ValidateExternalCitationURL(c.URL); err != nil {
-								if sh != nil && sh.App != nil && sh.App.OnToast != nil {
-									sh.App.OnToast("无法打开链接", err.Error(), "warning")
-								}
-								return
-							}
-							opener := defaultOpenExternalURL
-							if sh != nil && sh.OpenExternalURL != nil {
-								opener = sh.OpenExternalURL
-							}
-							if err := opener(c.URL); err != nil && sh != nil && sh.App != nil && sh.App.OnToast != nil {
-								sh.App.OnToast("打开链接失败", err.Error(), "warning")
-							}
-						}).
-						Children(func() {
-							ui.Text(pillText).Style(
-								s.FontSize(11.5),
-								s.TextColor(s.Palette.TextMuted),
-								s.SingleLine(true),
-								tnumAttr(),
-							)
-						})
-				}
-			})
-	})
 }
 
 func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.QuoteReplyPreviewDTO, onDarkAccent bool, bindings chatViewBindings) {
@@ -2127,4 +1924,58 @@ func copyMessageToClipboard(sh *ShellUI, m protocol.MessageDTO, liveRun *model.A
 	if sh.App.OnToast != nil {
 		sh.App.OnToast("已复制", "消息内容已复制到剪贴板", "info")
 	}
+}
+
+func openExternalMarkdownLink(sh *ShellUI, rawURL string) {
+	if err := model.ValidateExternalCitationURL(rawURL); err != nil {
+		if sh != nil && sh.App != nil && sh.App.OnToast != nil {
+			sh.App.OnToast("无法打开链接", err.Error(), "warning")
+		}
+		return
+	}
+	opener := defaultOpenExternalURL
+	if sh != nil && sh.OpenExternalURL != nil {
+		opener = sh.OpenExternalURL
+	}
+	if err := opener(rawURL); err != nil && sh != nil && sh.App != nil && sh.App.OnToast != nil {
+		sh.App.OnToast("打开链接失败", err.Error(), "warning")
+	}
+}
+
+func shouldSkipEmptyAssistantTimelineRow(
+	m protocol.MessageDTO,
+	liveAsstID string,
+	msgByID map[string]protocol.MessageDTO,
+	visionOK bool,
+) bool {
+	if m.Role != protocol.MessageRoleAssistant {
+		return false
+	}
+	if m.Status == protocol.MessageStatusStreaming || (liveAsstID != "" && m.ID == liveAsstID) {
+		return false
+	}
+	if model.HasVisibleBodyText(m.Content) ||
+		m.ReplyToPreview != nil ||
+		len(m.Attachments) > 0 ||
+		len(m.UIBlocks) > 0 ||
+		len(m.TodoItems) > 0 ||
+		len(m.Approvals) > 0 ||
+		len(m.Questions) > 0 {
+		return false
+	}
+	for _, tr := range m.ToolTraces {
+		if strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
+			return false
+		}
+	}
+	if m.BubbleIndex == 0 && !m.IsCarrier && m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" {
+		if parent, ok := msgByID[*m.ParentUserMessageID]; ok {
+			for _, a := range parent.Attachments {
+				if strings.TrimSpace(a.ParseWarning) != "" || (!visionOK && a.IsScannedPDF) || a.ExtractedTruncated {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }

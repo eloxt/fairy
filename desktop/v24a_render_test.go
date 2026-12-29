@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -461,19 +462,10 @@ func TestHeadlessV24A_TimeDividersAndOuterSideActions(t *testing.T) {
 	assertV24AZeroReactiveDiag(t, tt, "TimeDividersAndOuterSideActions")
 }
 
-func TestHeadlessV24A_WebSearchCitationsInlineAndBottomBar(t *testing.T) {
-	// Unit-check linkifyInlineCitations safety (skips fenced code, inline code, existing links)
+func TestHeadlessV24A_WebSearchCitationsRemovedAndRegularLinksPreserved(t *testing.T) {
 	cits := []protocol.CitationDTO{
-		{Index: 1, Title: "Go 1.25 Release Notes", URL: "https://go.dev/doc/go1.25", Domain: "go.dev", PublishedAt: "2026-08-01"},
-		{Index: 2, Title: "Unsafe Link", URL: "javascript:alert(1)", Domain: "evil.test"},
-	}
-	src := "根据官方公告[1]，代码 `[1]` 与 [已有链接](https://a.test) 不应改写：\n```\n[1]\n```\n详情见[2]。"
-	linked := linkifyInlineCitations(src, cits)
-	if !strings.Contains(linked, `[\[1\]](citation:1)`) || !strings.Contains(linked, `[\[2\]](citation:2)`) {
-		t.Fatalf("expected [1] and [2] linkified, got %q", linked)
-	}
-	if !strings.Contains(linked, "`[1]`") || !strings.Contains(linked, "```\n[1]\n```") {
-		t.Fatalf("expected code spans/blocks untouched, got %q", linked)
+		{Index: 1, Title: "香港新闻", URL: "https://www.hk01.com/article/1", Domain: "hk01.com", PublishedAt: "2026-08-01"},
+		{Index: 2, Title: "Go Docs", URL: "https://go.dev/doc", Domain: "go.dev"},
 	}
 
 	sh := newTestShell(t)
@@ -495,44 +487,207 @@ func TestHeadlessV24A_WebSearchCitationsInlineAndBottomBar(t *testing.T) {
 
 	sh.App.Messages.Set([]protocol.MessageDTO{
 		{
-			ID:        "a-cit",
+			ID:        "u-cit",
 			BotID:     "bot-1",
 			Seq:       1,
-			Role:      protocol.MessageRoleAssistant,
-			Content:   "最新版本已发布[1]，更多对比见[2]。",
+			Role:      protocol.MessageRoleUser,
+			Content:   "帮我查一下最新动态和官方文档",
 			Status:    protocol.MessageStatusCompleted,
 			CreatedAt: now,
+		},
+		{
+			ID:        "a-cit",
+			BotID:     "bot-1",
+			Seq:       2,
+			Role:      protocol.MessageRoleAssistant,
+			Content:   "最新整理结果如下：核心功能已更新[1]，正文仅保留自然叙述。\n\n[官方文档](https://go.dev/doc)\n\n[危险链接](javascript:alert(1))",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: now.Add(time.Second),
 			Citations: cits,
+		},
+		{
+			// Legacy/empty assistant message carrying ONLY Citations (>5 min later) must be skipped by rowsMemo:
+			// zero ghost bubble AND zero orphaned time divider above it.
+			ID:        "a-cit-only",
+			BotID:     "bot-1",
+			Seq:       3,
+			Role:      protocol.MessageRoleAssistant,
+			Content:   "",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: now.Add(20 * time.Minute),
+			Citations: cits,
+		},
+		{
+			// Stopped empty assistant message with only hidden read-only trace must also be skipped without orphan divider.
+			ID:        "a-stopped-empty",
+			BotID:     "bot-1",
+			Seq:       4,
+			Role:      protocol.MessageRoleAssistant,
+			Content:   "   \n  ",
+			Status:    protocol.MessageStatusStopped,
+			CreatedAt: now.Add(40 * time.Minute),
+			ToolTraces: []protocol.ToolTraceDTO{
+				{CallID: "tr-hidden", ToolName: "web_search", CapsuleMode: "hidden", Succeeded: true},
+			},
 		},
 	})
 
-	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 820)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+
+	shotsDir := os.Getenv("FAIRY_WEBSEARCH_NOCITE_SHOTS")
+
+	for _, tc := range []struct {
+		name  string
+		dark  bool
+		theme *ui.Theme
+		shot  string
+	}{
+		{name: "light", dark: false, theme: buildMacLightTheme(ui.Preferences{}), shot: "chat-nocite-light.png"},
+		{name: "dark", dark: true, theme: buildMacDarkTheme(ui.Preferences{}), shot: "chat-nocite-dark.png"},
+	} {
+		openedURLs = nil
+		toastTitles = nil
+		uiCtx.SetTheme(tc.theme)
+		tt.SetDark(tc.dark)
+		tt.Advance(150 * time.Millisecond)
+
+		saveVisualShotIfRequested(t, shotsDir, tc.shot, tt.Image())
+
+		// 1. Legacy stored Citations MUST NOT render bottom website pills or source list container.
+		for _, forbidden := range []string{"[1] hk01.com", "[2] go.dev", "hk01.com", "go.dev"} {
+			if tt.HasText(forbidden) {
+				t.Fatalf("[%s] unexpected legacy citation pill text %q rendered, texts=%v", tc.name, forbidden, tt.Texts())
+			}
+		}
+		var citeBarCount, assistantBubbleCount int
+		for _, ai := range tt.AccessAll() {
+			if ai.Name == "来源引用列表" {
+				citeBarCount++
+			}
+			if ai.Name == "助手消息气泡" && ai.Bounds.W > 0 && ai.Bounds.H > 0 {
+				assistantBubbleCount++
+			}
+		}
+		if citeBarCount != 0 {
+			t.Fatalf("[%s] expected zero 来源引用列表 nodes, got %d", tc.name, citeBarCount)
+		}
+
+		// 2. Empty assistant messages with only Citations or hidden traces must NOT render ghost bubbles
+		// or orphaned time dividers (P2-2).
+		if assistantBubbleCount != 1 {
+			t.Fatalf("[%s] expected exactly 1 assistant bubble (no ghost bubble for empty rows), got %d", tc.name, assistantBubbleCount)
+		}
+		for _, orphanTime := range []time.Time{now.Add(20 * time.Minute), now.Add(40 * time.Minute)} {
+			if label := formatTimeSeparator(orphanTime); tt.HasText(label) {
+				t.Fatalf("[%s] P2-2: expected zero orphaned time divider %q for skipped empty assistant row, texts=%v", tc.name, label, tt.Texts())
+			}
+		}
+
+		// 3. Plain [1] stays non-clickable prose; regular underlined Markdown link still opens externally;
+		// unsafe javascript: link is still blocked with warning toast.
+		if !tt.HasText("核心功能已更新[1]") {
+			t.Fatalf("[%s] expected plain [1] preserved in body text, texts=%v", tc.name, tt.Texts())
+		}
+		if proseRect, ok := tt.Find("核心功能已更新[1]"); ok {
+			tt.ClickAt(ui.Point{X: proseRect.X + proseRect.W/2, Y: proseRect.Y + proseRect.H/2})
+			tt.Frame()
+		}
+		if len(openedURLs) != 0 {
+			t.Fatalf("[%s] clicking plain [1] prose MUST NOT open any citation link, got %v", tc.name, openedURLs)
+		}
+		linkRect, ok := tt.Find("官方文档")
+		if !ok {
+			t.Fatalf("[%s] missing regular markdown link 官方文档, texts=%v", tc.name, tt.Texts())
+		}
+		tt.ClickAt(ui.Point{X: linkRect.X + 16, Y: linkRect.Y + linkRect.H/2})
+		tt.Frame()
+		if len(openedURLs) != 1 || openedURLs[0] != "https://go.dev/doc" {
+			t.Fatalf("[%s] expected regular markdown link opened https://go.dev/doc, got %v", tc.name, openedURLs)
+		}
+		unsafeRect, ok := tt.Find("危险链接")
+		if !ok {
+			t.Fatalf("[%s] missing unsafe markdown link 危险链接, texts=%v", tc.name, tt.Texts())
+		}
+		tt.ClickAt(ui.Point{X: unsafeRect.X + 16, Y: unsafeRect.Y + unsafeRect.H/2})
+		tt.Frame()
+		if len(openedURLs) != 1 {
+			t.Fatalf("[%s] unsafe javascript: link MUST NOT open externally, opened=%v", tc.name, openedURLs)
+		}
+		if len(toastTitles) == 0 || toastTitles[len(toastTitles)-1] != "无法打开链接" {
+			t.Fatalf("[%s] expected warning toast for unsafe link, got %v", tc.name, toastTitles)
+		}
+	}
+
+	assertV24AZeroReactiveDiag(t, tt, "WebSearchCitationsRemoved")
+}
+
+func TestHeadlessV24A_HugeMessageModal_OnLinkGuard(t *testing.T) {
+	sh := newTestShell(t)
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
+	sh.App.SetSelectedBotID("bot-1")
+
+	var openedURLs []string
+	sh.OpenExternalURL = func(raw string) error {
+		openedURLs = append(openedURLs, raw)
+		return nil
+	}
+	var toastTitles []string
+	sh.App.OnToast = func(title, body, kind string) {
+		toastTitles = append(toastTitles, title)
+	}
+
+	sh.HugeMsgModal.Show("完整消息", strings.Join([]string{
+		"[安全文档链接](https://go.dev/doc)",
+		"[恶意JS链接](javascript:alert(1))",
+		"[本地文件链接](file:///etc/passwd)",
+		"[Data协议链接](data:text/html,hi)",
+		"[VBScript链接](vbscript:msgbox(1))",
+		"[邮件链接](mailto:test@example.com)",
+		"[带凭证链接](https://user:pass@evil.test/x)",
+	}, "\n\n"))
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1280, 820)
 	tt.Advance(100 * time.Millisecond)
 
-	if !tt.HasText("[1] go.dev") || !tt.HasText("[2] evil.test") {
-		t.Fatalf("expected bottom citation pills [1] go.dev and [2] evil.test, texts=%v", tt.Texts())
+	// 1. Valid https link opens via sh.OpenExternalURL.
+	safeRect, ok := tt.Find("安全文档链接")
+	if !ok {
+		t.Fatalf("missing 安全文档链接 in huge message modal, texts=%v", tt.Texts())
+	}
+	tt.ClickAt(ui.Point{X: safeRect.X + 16, Y: safeRect.Y + safeRect.H/2})
+	tt.Frame()
+	if len(openedURLs) != 1 || openedURLs[0] != "https://go.dev/doc" {
+		t.Fatalf("expected valid https link opened from huge message modal, got %v", openedURLs)
 	}
 
-	// Click valid citation pill -> opens via sh.OpenExternalURL
-	if err := tt.Click("[1] go.dev"); err != nil {
-		t.Fatalf("click [1] go.dev: %v", err)
-	}
-	if len(openedURLs) != 1 || openedURLs[0] != "https://go.dev/doc/go1.25" {
-		t.Fatalf("expected https citation opened, got %v", openedURLs)
-	}
-
-	// Click unsafe javascript: citation pill -> blocked by ValidateExternalCitationURL + warning toast
-	if err := tt.Click("[2] evil.test"); err != nil {
-		t.Fatalf("click [2] evil.test: %v", err)
-	}
-	if len(openedURLs) != 1 {
-		t.Fatalf("unsafe javascript: citation MUST NOT open externally, opened=%v", openedURLs)
-	}
-	if len(toastTitles) == 0 || toastTitles[len(toastTitles)-1] != "无法打开链接" {
-		t.Fatalf("expected warning toast for unsafe citation URL, got %v", toastTitles)
+	// 2. All unsafe / non-http(s) / userinfo links are blocked with warning toast.
+	for _, label := range []string{"恶意JS链接", "本地文件链接", "Data协议链接", "VBScript链接", "邮件链接", "带凭证链接"} {
+		beforeToasts := len(toastTitles)
+		rect, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing unsafe link %q in huge message modal, texts=%v", label, tt.Texts())
+		}
+		tt.ClickAt(ui.Point{X: rect.X + 16, Y: rect.Y + rect.H/2})
+		tt.Frame()
+		if len(openedURLs) != 1 {
+			t.Fatalf("P2-3: unsafe link %q MUST NOT open externally, opened=%v", label, openedURLs)
+		}
+		if len(toastTitles) != beforeToasts+1 || toastTitles[len(toastTitles)-1] != "无法打开链接" {
+			t.Fatalf("P2-3: expected 无法打开链接 warning toast for %q, toasts=%v", label, toastTitles)
+		}
 	}
 
-	assertV24AZeroReactiveDiag(t, tt, "WebSearchCitations")
+	assertV24AZeroReactiveDiag(t, tt, "HugeMessageModalOnLinkGuard")
 }
 
 func TestHeadlessV24A_ApprovalsRememberForTurnVerbalEditAndWriteReceipts(t *testing.T) {
@@ -796,8 +951,8 @@ func TestHeadlessV24A_AdminWebSearchConfigFourProvidersAndTestSearch(t *testing.
 	}, 1360, 1200)
 	tt.Advance(100 * time.Millisecond)
 
-	// Initial state: shows Web Search section, masked key (never plaintext), disabled status pill
-	for _, want := range []string{"联网搜索", "已停用", "当前密钥：tvly-****99", "测试搜索", "保存联网搜索配置"} {
+	// Initial state: shows Web Search section, updated subtitle copy, masked key (never plaintext), disabled status pill
+	for _, want := range []string{"联网搜索", "启用后助手可按需实时检索互联网最新信息", "已停用", "当前密钥：tvly-****99", "测试搜索", "保存联网搜索配置"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected admin web search UI text %q, texts=%v", want, tt.Texts())
 		}

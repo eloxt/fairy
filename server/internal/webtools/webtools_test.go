@@ -12,6 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -135,12 +137,21 @@ func TestWebSearchFourAdaptersAndAdminConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tavily search: %v", err)
 	}
-	if len(out.Citations) != 1 || out.Citations[0].Domain != "go.dev" || !strings.Contains(out.Formatted, "[1] Go 1.24 Release Notes | go.dev") {
-		t.Fatalf("unexpected tavily output: %+v", out)
+	if len(out.Results) != 1 || out.Results[0].Domain != "go.dev" || out.Results[0].URL != "https://go.dev/doc/go1.24" {
+		t.Fatalf("unexpected tavily results: %+v", out.Results)
+	}
+	if !strings.Contains(out.Formatted, "- Go 1.24 Release Notes | go.dev") || !strings.Contains(out.Formatted, "URL: https://go.dev/doc/go1.24") {
+		t.Fatalf("expected clean non-numbered formatting with URL preserved, got:\n%s", out.Formatted)
+	}
+	if strings.Contains(out.Formatted, "[1] Go 1.24") || strings.Contains(out.Formatted, "Cite sources inline") {
+		t.Fatalf("formatted search output must not contain numbered citation cues:\n%s", out.Formatted)
+	}
+	if !strings.Contains(out.Formatted, "Synthesize these search results naturally") {
+		t.Fatalf("formatted search output missing natural synthesis guidance:\n%s", out.Formatted)
 	}
 	testResp, err := svc.TestSearch(ctx, protocol.TestWebSearchRequest{Query: "test"})
-	if err != nil || !testResp.OK || testResp.Count != 1 {
-		t.Fatalf("expected TestSearch ok, got %+v err=%v", testResp, err)
+	if err != nil || !testResp.OK || testResp.Count != 1 || len(testResp.Citations) != 1 {
+		t.Fatalf("expected TestSearch ok with connectivity citations preserved, got %+v err=%v", testResp, err)
 	}
 
 	// 3. Brave adapter.
@@ -153,7 +164,7 @@ func TestWebSearchFourAdaptersAndAdminConfig(t *testing.T) {
 		t.Fatalf("update brave: %v", err)
 	}
 	out, err = svc.Search(ctx, "brave query", 3)
-	if err != nil || len(out.Citations) != 1 || out.Citations[0].Title != "Brave Result" {
+	if err != nil || len(out.Results) != 1 || out.Results[0].Title != "Brave Result" {
 		t.Fatalf("unexpected brave search: %+v err=%v", out, err)
 	}
 
@@ -167,7 +178,7 @@ func TestWebSearchFourAdaptersAndAdminConfig(t *testing.T) {
 		t.Fatalf("update serper: %v", err)
 	}
 	out, err = svc.Search(ctx, "serper query", 3)
-	if err != nil || len(out.Citations) != 1 || out.Citations[0].Domain != "docs.example.com" {
+	if err != nil || len(out.Results) != 1 || out.Results[0].Domain != "docs.example.com" {
 		t.Fatalf("unexpected serper search: %+v err=%v", out, err)
 	}
 
@@ -182,7 +193,7 @@ func TestWebSearchFourAdaptersAndAdminConfig(t *testing.T) {
 		t.Fatalf("update searxng: %v", err)
 	}
 	out, err = realSvc.Search(ctx, "searxng query", 5)
-	if err != nil || len(out.Citations) != 1 || out.Citations[0].Title != "SearXNG Self-Hosted Result" {
+	if err != nil || len(out.Results) != 1 || out.Results[0].Title != "SearXNG Self-Hosted Result" {
 		t.Fatalf("expected PM-3 internal SearXNG to succeed, got %+v err=%v", out, err)
 	}
 	// Meanwhile web_fetch on the SAME local SearXNG server MUST still be blocked by SSRF!
@@ -386,8 +397,11 @@ func TestP2_2_WebSearchCitationSanitizationRecencyAndSearXNGIMDSBlock(t *testing
 	if err != nil {
 		t.Fatalf("tavily search: %v", err)
 	}
-	if len(out.Citations) != 1 || out.Citations[0].URL != "https://go.dev/doc" {
-		t.Fatalf("P2-2: expected only safe https citation preserved, got %+v", out.Citations)
+	if len(out.Results) != 1 || out.Results[0].URL != "https://go.dev/doc" {
+		t.Fatalf("P2-2: expected only safe https result preserved, got %+v", out.Results)
+	}
+	if strings.Contains(out.Formatted, "javascript:") || strings.Contains(out.Formatted, "file://") || !strings.Contains(out.Formatted, "URL: https://go.dev/doc") {
+		t.Fatalf("P2-2: expected unsafe URLs stripped and safe URL preserved in Formatted:\n%s", out.Formatted)
 	}
 	if gotTavilyRange != "week" {
 		t.Fatalf("P2-2: expected Tavily time_range=week, got %q", gotTavilyRange)
@@ -507,5 +521,70 @@ func TestP2_6_ExtractHTMLToMarkdown_ParseErrorOver512DepthFallback(t *testing.T)
 	}
 	if strings.Contains(md, "<div") || strings.Contains(md, "<script") || strings.Contains(md, "alert(") {
 		t.Fatalf("expected raw HTML tags and script blocks stripped on fallback, got %q", md)
+	}
+}
+
+func TestWebSearchToolProvider_NoCitationsAndNaturalSynthesisGuidance(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{
+					"title":   "Fairy Docs",
+					"url":     "https://docs.fairy.example/search",
+					"content": "Natural synthesis without bracket citations.",
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	svc := NewService(st, "test-master-secret-key-for-webtools-32b", WithSearchHTTPClient(srv.Client()))
+	if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled:  true,
+		Provider: protocol.WebSearchProviderTavily,
+		BaseURL:  srv.URL,
+		APIKey:   "tvly-test-key",
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	tp := svc.NewToolProvider()
+	defs := tp.Definitions(ctx, agent.ExecutionContext{})
+	var wsDef *llm.ToolDefinition
+	for i := range defs {
+		if defs[i].Name == "web_search" {
+			wsDef = &defs[i]
+			break
+		}
+	}
+	if wsDef == nil {
+		t.Fatalf("expected web_search definition when configured")
+	}
+	if strings.Contains(wsDef.Description, "Cite sources inline") || strings.Contains(wsDef.Description, "[1], [2]") {
+		t.Fatalf("web_search definition must not instruct inline [1], [2] citations: %q", wsDef.Description)
+	}
+	if !strings.Contains(wsDef.Description, "Synthesize the findings naturally") {
+		t.Fatalf("web_search definition missing natural synthesis guidance: %q", wsDef.Description)
+	}
+
+	res, err := tp.Execute(ctx, agent.ExecutionContext{}, llm.ToolCall{
+		ID:        "tc-ws-1",
+		Name:      "web_search",
+		Arguments: json.RawMessage(`{"query":"fairy docs"}`),
+	})
+	if err != nil {
+		t.Fatalf("Execute web_search: %v", err)
+	}
+	if !strings.Contains(res.Content, "URL: https://docs.fairy.example/search") {
+		t.Fatalf("expected URL preserved in tool output for web_fetch/explicit user link requests, got:\n%s", res.Content)
+	}
+	if strings.Contains(res.Content, "[1] Fairy Docs") {
+		t.Fatalf("expected non-numbered search items in tool output, got:\n%s", res.Content)
+	}
+	if !strings.Contains(res.Summary, "返回 1 条结果") {
+		t.Fatalf("expected summary count from len(out.Results), got %q", res.Summary)
 	}
 }

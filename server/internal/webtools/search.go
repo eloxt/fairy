@@ -95,12 +95,11 @@ type SearchResultItem struct {
 }
 
 type SearchOutput struct {
-	Query     string                 `json:"query"`
-	Provider  string                 `json:"provider"`
-	Results   []SearchResultItem     `json:"results"`
-	Citations []protocol.CitationDTO `json:"citations"`
-	Formatted string                 `json:"formatted"`
-	LatencyMs int64                  `json:"latency_ms"`
+	Query     string             `json:"query"`
+	Provider  string             `json:"provider"`
+	Results   []SearchResultItem `json:"results"`
+	Formatted string             `json:"formatted"`
+	LatencyMs int64              `json:"latency_ms"`
 }
 
 func (s *Service) GetConfig(ctx context.Context) (protocol.WebSearchConfigDTO, error) {
@@ -230,12 +229,22 @@ func (s *Service) TestSearch(ctx context.Context, req protocol.TestWebSearchRequ
 			Message:   msg,
 		}, nil
 	}
+	testCitations := make([]protocol.CitationDTO, 0, len(out.Results))
+	for i, item := range out.Results {
+		testCitations = append(testCitations, protocol.CitationDTO{
+			Index:       i + 1,
+			Title:       item.Title,
+			URL:         item.URL,
+			Domain:      item.Domain,
+			PublishedAt: item.PublishedAt,
+		})
+	}
 	return protocol.TestWebSearchResponse{
 		OK:        true,
 		Provider:  string(cfg.Provider),
 		LatencyMs: latency,
-		Count:     len(out.Citations),
-		Citations: out.Citations,
+		Count:     len(out.Results),
+		Citations: testCitations,
 	}, nil
 }
 
@@ -375,7 +384,7 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 		return SearchOutput{}, err
 	}
 
-	// Sanitize citations before returning/persisting: allow only http/https without embedded credentials,
+	// Sanitize search result URLs before formatting/returning: allow only http/https without embedded credentials,
 	// and deterministically enforce allowed_domains / blocked_domains across all providers.
 	safeItems := make([]SearchResultItem, 0, len(items))
 	for _, item := range items {
@@ -397,11 +406,12 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 	}
 	items = safeItems
 
-	citations := make([]protocol.CitationDTO, 0, len(items))
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("<web_search_results provider=%q query=%q>\n", cfg.Provider, query))
 	if len(items) == 0 {
-		sb.WriteString("未找到相关搜索结果。\n")
+		sb.WriteString("No relevant search results found.\n")
+	} else {
+		sb.WriteString("Synthesize these search results naturally into your reply. Do NOT output [1]/[2] citation markers or append a reference websites list unless the user explicitly asks for links or sources. Use the URLs below only for web_fetch or when the user explicitly requests links.\n\n")
 	}
 	for i := range items {
 		item := &items[i]
@@ -415,22 +425,14 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 		if item.Title == "" {
 			item.Title = item.Domain
 		}
-		idx := i + 1
-		citations = append(citations, protocol.CitationDTO{
-			Index:       idx,
-			Title:       item.Title,
-			URL:         item.URL,
-			Domain:      item.Domain,
-			PublishedAt: item.PublishedAt,
-		})
-		header := fmt.Sprintf("[%d] %s | %s", idx, item.Title, item.Domain)
+		header := fmt.Sprintf("- %s | %s", item.Title, item.Domain)
 		if item.PublishedAt != "" {
 			header += " | " + item.PublishedAt
 		}
 		sb.WriteString(header + "\n")
 		sb.WriteString("URL: " + item.URL + "\n")
 		if item.Snippet != "" {
-			sb.WriteString("摘要: " + item.Snippet + "\n")
+			sb.WriteString("Snippet: " + item.Snippet + "\n")
 		}
 		sb.WriteString("\n")
 	}
@@ -440,7 +442,6 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 		Query:     query,
 		Provider:  string(cfg.Provider),
 		Results:   items,
-		Citations: citations,
 		Formatted: sb.String(),
 		LatencyMs: time.Since(start).Milliseconds(),
 	}, nil
