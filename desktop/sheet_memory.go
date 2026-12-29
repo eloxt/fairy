@@ -572,11 +572,9 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			renderCompactMemRow := func(mem protocol.MemoryDTO, older bool, meta model.MemoryV25Meta) {
 				ui.Column().Group().Style(
 					s.Width(s.Fill),
-					s.Padding(10, 4),
-					s.Radius(6),
-					s.BorderWidth(1, 0, 0, 0),
-					s.BorderColor(s.Palette.Border),
-					s.Hover(s.Background(s.Palette.SurfaceHover)),
+					s.Padding(10, 12),
+					s.Hover(s.Background(insetRowHoverColor())),
+					ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
 					s.Gap(5),
 				).Children(func() {
 					renderMemRowContent(mem, older, meta)
@@ -609,49 +607,60 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 					if loading {
 						hint = "正在加载记忆…"
 					}
-					ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(24, 8)).Children(func() {
-						ui.Text(hint).Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.TextAlign(s.Center))
+					insetGroup(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(24, 12)).Children(func() {
+							ui.Text(hint).Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.TextAlign(s.Center))
+						})
 					})
 					return
 				}
 
-				ui.Column().Style(s.Width(s.Fill)).Children(func() {
-					for _, item := range hotMems {
-						renderCompactMemRow(item, false, model.MemoryV25Meta{})
+				ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+					if len(hotMems) > 0 {
+						insetGroup(func() {
+							for idx, item := range hotMems {
+								if idx > 0 {
+									insetGroupDivider()
+								}
+								renderCompactMemRow(item, false, model.MemoryV25Meta{})
+							}
+						})
 					}
 
 					if len(coldMems) > 0 {
 						foldLabel := fmt.Sprintf("更多较早记忆（%d 条）", len(coldMems))
-						ui.ButtonBase().
-							Label(foldLabel).
-							Style(
-								s.Width(s.Fill),
-								s.Padding(11, 4),
-								s.BorderWidth(1, 0, 0, 0),
-								s.BorderColor(s.Palette.Border),
-								s.Align(s.Center),
-								s.Justify(s.Start),
-								s.Gap(6),
-								s.Hover(s.Background(s.Palette.SurfaceHover)),
-							).
-							OnClick(func() {
-								olderMemoriesExpanded.Set(!olderMemoriesExpanded.Peek())
-							}).
-							Children(func() {
-								ui.Text(func() string {
-									if olderMemoriesExpanded.Get() {
-										return "▾"
-									}
-									return "▸"
-								}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-								ui.Text(foldLabel).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), tnumAttr())
-							})
+						insetGroup(func() {
+							ui.ButtonBase().
+								Label(foldLabel).
+								Style(
+									s.Width(s.Fill),
+									s.Padding(10, 12),
+									s.Align(s.Center),
+									s.Justify(s.Start),
+									s.Gap(6),
+									s.Hover(s.Background(insetRowHoverColor())),
+									ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
+								).
+								OnClick(func() {
+									olderMemoriesExpanded.Set(!olderMemoriesExpanded.Peek())
+								}).
+								Children(func() {
+									ui.Text(func() string {
+										if olderMemoriesExpanded.Get() {
+											return "▾"
+										}
+										return "▸"
+									}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+									ui.Text(foldLabel).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), tnumAttr())
+								})
 
-						ui.Show(olderMemoriesExpanded, func() {
-							ui.Column().Style(s.Width(s.Fill)).Children(func() {
-								for _, item := range coldMems {
-									renderCompactMemRow(item, true, memMeta[item.ID])
-								}
+							ui.Show(olderMemoriesExpanded, func() {
+								ui.Column().Style(s.Width(s.Fill)).Children(func() {
+									for _, item := range coldMems {
+										insetGroupDivider()
+										renderCompactMemRow(item, true, memMeta[item.ID])
+									}
+								})
 							})
 						})
 					}

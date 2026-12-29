@@ -88,7 +88,7 @@ func renderSidebar(sh *ShellUI) {
 		s.Width(effectiveWidth),
 		s.NoShrink(true),
 		s.Height(s.Fill),
-		s.Background(sidebarSurfaceColor()),
+		sidebarSurfaceAttr(ctx),
 		s.Overflow(s.Clip),
 		// Disable Width transition during pointer drag for 1:1 tracking; keep smooth glide on snap/reset/Cmd+\.
 		s.Dynamic(func() s.Attr {
@@ -177,11 +177,12 @@ func renderSidebar(sh *ShellUI) {
 				inp.Label("搜索助手输入框").
 					Style(
 						s.Width(s.Fill),
-						s.Height(32),
-						s.Radius(10),
+						s.Height(30),
+						s.Radius(8),
 						s.Background(elevatedSurfaceColor()),
-						s.BorderWidth(1),
-						s.BorderColor(btnBorderColor()),
+						s.BorderWidth(0.5),
+						s.BorderColor(hairlineDefaultColor()),
+						elevation1Shadow(),
 						s.Padding(0, 10),
 						s.FontSize(12.5),
 					)
@@ -278,9 +279,10 @@ func renderSidebar(sh *ShellUI) {
 						if e.IsDivider {
 							ui.Box().Style(
 								s.Width(e.DividerWidth),
-								s.Height(1),
+								s.Height(0),
+								s.BorderWidth(0.5, 0, 0, 0),
+								s.BorderColor(compactRailHairlineColor()),
 								s.Margin(6, 0),
-								s.Background(compactRailHairlineColor()),
 								s.AlignSelf(s.Center),
 								s.NoShrink(true),
 							)
@@ -348,7 +350,7 @@ func renderSidebar(sh *ShellUI) {
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.Hover(s.Background(sidebarHoverColor())),
-							s.Pressed(s.Scale(0.93)),
+							pressScaleAttr(ctx),
 							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 						).
 						OnClick(openSettings).
@@ -389,12 +391,13 @@ func renderSidebar(sh *ShellUI) {
 						s.Grow(1),
 						s.MinWidth(0),
 						s.Padding(5, 8, 5, 4),
-						s.Radius(10),
+						s.Radius(8),
 						s.Align(s.Center),
 						s.Justify(s.Start),
 						s.Gap(9),
 						s.Hover(s.Background(sidebarHoverColor())),
-						ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
+						pressScaleAttr(ctx),
+						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 					).
 					OnClick(openSettings).
 					Children(func() {
@@ -616,8 +619,9 @@ func renderExpandedSidebarBody(
 					).Children(func() {
 						ui.Box().Style(
 							s.Width(s.Fill),
-							s.Height(1),
-							s.Background(ungroupedHairlineColor()),
+							s.Height(0),
+							s.BorderWidth(0.5, 0, 0, 0),
+							s.BorderColor(ungroupedHairlineColor()),
 						)
 					})
 				})
@@ -718,6 +722,7 @@ func renderPinnedBotTile(
 	pinnedIDsMemo *ui.Memo[[]string],
 	tileWidthMemo *ui.Memo[float32],
 ) {
+	ctx := ui.Current()
 	metaMemo := newSidebarBotRowMetaMemo(botID, botMapMemo)
 	selectedMemo := ui.NewMemo(func() bool {
 		return sh.ActiveRoute.Get() == RouteChat && sh.App.SelectedBotID.Get() == botID
@@ -727,14 +732,14 @@ func renderPinnedBotTile(
 		Label(func() string { return "置顶助手 " + metaMemo.Get().Name }).
 		Style(
 			s.NoShrink(true),
-			s.Radius(15),
-			s.Padding(11, 6, 9, 6),
+			s.Radius(11),
+			s.Padding(10, 6, 8, 6),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Gap(7),
-			s.BorderWidth(1),
-			s.Pressed(s.Scale(0.97)),
-			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
+			s.Gap(6),
+			s.BorderWidth(0),
+			pressScaleAttr(ctx),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
 			s.Dynamic(func() s.Attr {
 				w := tileWidthMemo.Get()
 				dragSt := dnd.State.Get()
@@ -754,8 +759,6 @@ func renderPinnedBotTile(
 					s.Width(w),
 					s.Opacity(op),
 					s.Background(s.Transparent),
-					s.BorderColor(s.Transparent),
-					s.Shadow(s.BoxShadow{}),
 					s.Hover(s.Background(sidebarHoverColor())),
 				)
 			}),
@@ -972,6 +975,7 @@ func renderSidebarBotRow(
 	dnd *sidebarDragTracker,
 	compactMemo *ui.Memo[bool],
 ) {
+	ctx := ui.Current()
 	isMac := sh.IsMacOS()
 	metaMemo := newSidebarBotRowMetaMemo(botID, botMapMemo)
 	selectedMemo := ui.NewMemo(func() bool {
@@ -981,14 +985,14 @@ func renderSidebarBotRow(
 	row := ui.Row().Group().
 		Style(
 			s.Width(s.Fill),
-			s.Padding(10, 12),
-			s.Gap(12),
-			s.Radius(13),
+			s.Padding(7, 10),
+			s.Gap(10),
+			s.Radius(9),
 			s.Align(s.Center),
 			s.Justify(s.Start),
-			s.BorderWidth(1),
-			s.Pressed(s.Scale(0.985)),
-			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
+			s.BorderWidth(0),
+			pressScaleAttr(ctx),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
 			s.Dynamic(func() s.Attr {
 				dragSt := dnd.State.Get()
 				op := float32(1)
@@ -1005,8 +1009,6 @@ func renderSidebarBotRow(
 				return s.Of(
 					s.Opacity(op),
 					s.Background(s.Transparent),
-					s.BorderColor(s.Transparent),
-					s.Shadow(s.BoxShadow{}),
 					s.Hover(s.Background(sidebarHoverColor())),
 				)
 			}),
@@ -1055,30 +1057,31 @@ func renderSidebarBotRow(
 			).PassThrough(true)
 		}
 
-		// V5.9 40x40 + V2.17 rim-free Live 3D Bot avatar via unified renderBotAvatarView (30 FPS active, outer row gaze)
+		// V6.0 38x38 + V2.17 rim-free Live 3D Bot avatar via unified renderBotAvatarView (30 FPS active, outer row gaze)
 		renderBotAvatarView(BotAvatarProps{
 			BotID:         botID,
 			Scene:         AvatarSceneSidebarRow,
 			ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
 			ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
 			IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
-			BoxSize:       40,
-			IconSize:      40,
+			BoxSize:       38,
+			IconSize:      38,
 			Shell:         sh,
 			Gaze:          rowGaze,
 			MaxFPS:        30,
 		})
 
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
 				ui.Text(func() string {
 					return metaMemo.Get().Name
 				}).Style(
-					s.FontSize(14),
-					s.FontWeight(s.Semibold),
+					s.FontSize(13),
+					s.FontWeight(s.Medium),
 					s.TextColor(s.Palette.Text),
 					s.SingleLine(true),
 					s.Grow(1),
+					s.MinWidth(0),
 				)
 				ui.Show(func() bool {
 					return metaMemo.Get().UnreadCount > 0
@@ -1092,12 +1095,14 @@ func renderSidebarBotRow(
 				})
 			})
 			ui.Show(func() bool { return strings.TrimSpace(metaMemo.Get().LastMessagePreview) != "" }, func() {
+				// V6.0 AC-03: Zero hard rune truncation — let native SingleLine ellipsis adapt to sidebar width.
 				ui.Text(func() string {
-					return truncateText(metaMemo.Get().LastMessagePreview, 24)
+					return strings.Join(strings.Fields(metaMemo.Get().LastMessagePreview), " ")
 				}).Style(
-					s.FontSize(12),
+					s.FontSize(11.5),
 					s.TextColor(s.Palette.TextMuted),
 					s.SingleLine(true),
+					s.MinWidth(0),
 					s.Width(s.Fill),
 				)
 			})
@@ -1113,6 +1118,7 @@ func renderCompactRailBotItem(
 	dnd *sidebarDragTracker,
 	compactMemo *ui.Memo[bool],
 ) {
+	ctx := ui.Current()
 	isMac := sh.IsMacOS()
 	metaMemo := newSidebarBotRowMetaMemo(botID, botMapMemo)
 	selectedMemo := ui.NewMemo(func() bool {
@@ -1132,12 +1138,12 @@ func renderCompactRailBotItem(
 		}).
 		Style(
 			s.Size(54),
-			s.Radius(16),
+			s.Radius(12),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.BorderWidth(1),
-			s.Pressed(s.Scale(0.96)),
-			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
+			s.BorderWidth(0),
+			pressScaleAttr(ctx),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
 			s.Dynamic(func() s.Attr {
 				dragSt := dnd.State.Get()
 				op := float32(1)
@@ -1154,8 +1160,6 @@ func renderCompactRailBotItem(
 				return s.Of(
 					s.Opacity(op),
 					s.Background(s.Transparent),
-					s.BorderColor(s.Transparent),
-					s.Shadow(s.BoxShadow{}),
 					s.Hover(s.Background(sidebarHoverColor())),
 				)
 			}),
@@ -1371,13 +1375,14 @@ func renderSidebarResizer(sh *ShellUI) {
 	})
 
 	ui.Box().Style(
-		s.Width(1),
+		s.Width(0),
+		s.BorderWidth(0, 0, 0, 0.5),
+		s.BorderColor(hairlineSubtleColor()),
 		s.Height(s.Fill),
 		s.NoShrink(true),
-		s.Background(s.Palette.Border),
 		s.ZIndex(25),
 	).Children(func() {
-		// 8px centered invisible hit area (-3.5px left, +3.5px right of the 1px hairline)
+		// 8px centered invisible hit area (-4px left, +4px right of the 0.5dip hairline)
 		grip := ui.Box().
 			Label("调整侧边栏宽度").
 			Tooltip("拖拽调整宽度（<156px 切仅图标 · 双击复位 260px）").
@@ -1385,7 +1390,7 @@ func renderSidebarResizer(sh *ShellUI) {
 				s.Position(s.Absolute),
 				s.Top(0),
 				s.Bottom(0),
-				s.Left(-3.5),
+				s.Left(-4),
 				s.Width(8),
 				s.Cursor(s.CursorResizeColumn),
 			)
@@ -1458,13 +1463,13 @@ func renderSidebarResizer(sh *ShellUI) {
 			}
 		})
 		grip.Children(func() {
-			// Centered 2px highlight indicator line: neutral on hover, theme blue on drag (100% parity with right Inspector resizer)
+			// Centered 1.5px soft translucent highlight line on hover/drag (100% parity with Inspector resizer)
 			ui.Box().Style(
 				s.Position(s.Absolute),
 				s.Top(0),
 				s.Bottom(0),
-				s.Left(3),
-				s.Width(2),
+				s.Left(3.25),
+				s.Width(1.5),
 				s.Dynamic(func() s.Attr {
 					if sh.SidebarDragging.Get() {
 						return s.Background(resizerDragBlueColor())

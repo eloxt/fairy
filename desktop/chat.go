@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -71,6 +72,8 @@ type timelineRow struct {
 	IsTurnError   bool
 	TurnUserMsgID string
 	TopGap        float32
+	PrevSameSide  bool
+	NextSameSide  bool
 }
 
 type chatHeaderMeta struct {
@@ -244,14 +247,13 @@ func renderChatCanvas(sh *ShellUI, activeBotID *ui.Memo[string], bindings chatVi
 					// Full-height timeline with bot-switch upward fade entrance (#3) + floating scroll-to-bottom button (#7)
 					renderChatTimeline(sh, b, bindings)
 
-					// Top soft vertical fade mask (pure flat linear gradient, ZERO blur/glass)
+					// Top soft optical scroll-edge fade beneath floating Bot capsule (V6.0 ScrollEdge)
 					ui.Box().Style(
 						s.Position(s.Absolute),
 						s.Top(0), s.Left(0), s.Right(0),
-						s.Height(68),
+						s.Height(64),
 						s.ZIndex(10),
-						ui.GradientFill(chatTopFadeGradient),
-					).PassThrough(true)
+					).Material(glass.ScrollEdge{Background: canvasSurfaceColor()}).PassThrough(true)
 
 					// Top draggable window strip:
 					// - macOS: 52px hiddenInset title strip (main & standalone)
@@ -365,13 +367,10 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 		}()
 	}
 
-	// V4.2 / V4.5 Floating Pure-White Bot Capsule Header:
-	// Shows ONLY 20px geometric Bot avatar + Bot name (+ optional streaming dot); click toggles Inspector.
+	// V6.0 Optical Floating Bot Capsule Header (34px r999, 0.5dip hairline, Elevation 2, subtle backdrop blur):
+	// Shows ONLY 20px static 3D Bot avatar + Bot name (+ optional streaming dot); click toggles Inspector.
 	// Standalone window respects macOS 76px traffic-light safe area (52px bar) and Win11 138px right caption safe area (44px bar, left-aligned when < 520px).
-	capsuleHeight := float32(36)
-	if bindings.IsStandalone && !isMac {
-		capsuleHeight = 34
-	}
+	capsuleHeight := float32(34)
 	ui.Row().Style(
 		s.Position(s.Absolute),
 		s.Left(0), s.Right(0),
@@ -389,7 +388,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 					}
 				}
 				pad := leftSafe + 16
-				return s.Of(s.Top(8), s.Justify(s.Center), s.Padding(0, pad, 0, pad))
+				return s.Of(s.Top(9), s.Justify(s.Center), s.Padding(0, pad, 0, pad))
 			}
 			// Windows 11 standalone: 44px bar, 138px right caption safe area + 16px margin.
 			rightSafe := float32(138)
@@ -415,20 +414,16 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 			Label("切换右侧详情").
 			Tooltip("点击切换右侧详情栏").
 			Style(
+				s.Position(s.Relative),
 				s.Height(capsuleHeight),
 				s.MaxWidth(s.Fill),
 				s.MinWidth(0),
 				s.Overflow(s.Clip),
-				s.Padding(0, 14, 0, 10),
 				s.Radius(999),
-				s.Background(elevatedSurfaceColor()),
-				s.BorderWidth(1),
-				s.BorderColor(elevatedBorderColor()),
-				floatingPillShadow(),
-				s.Align(s.Center),
-				s.Gap(8),
-				s.Hover(s.Y(-0.5)),
-				s.Pressed(s.Scale(0.97)),
+				s.BorderWidth(0.5),
+				s.BorderColor(hairlineDefaultColor()),
+				elevation2Shadow(),
+				pressScaleAttr(ctx),
 				ui.Animate(&ui.Transition{Opacity: true, Pose: true, Colors: true, Animation: animBotSwitch180}),
 				s.Enter(s.Opacity(0.45), s.Scale(0.95)),
 			).
@@ -436,43 +431,72 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 				bindings.InspectorOpen.Set(!bindings.InspectorOpen.Peek())
 			}).
 			Children(func() {
-				renderBotAvatarView(BotAvatarProps{
-					BotID:         botID,
-					Scene:         AvatarSceneChatHeader,
-					ReactiveIcon:  func() string { return headerMeta.Get().AvatarIcon },
-					ReactiveColor: func() string { return headerMeta.Get().AvatarColor },
-					IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
-					BoxSize:       20,
-					IconSize:      20,
-				})
-				ui.Text(func() string {
-					return headerMeta.Get().Name
-				}).Style(
-					s.FontSize(13.5),
-					s.FontWeight(s.Semibold),
-					s.TextColor(s.Palette.Text),
-					s.SingleLine(true),
-					s.Shrink(1),
-					s.MinWidth(0),
-					s.MaxWidth(220),
-				)
-				ui.Show(func() bool { return sh.App.StreamingBotIDs.Get()[botID] }, func() {
+				// Optical backdrop blur layer (disabled automatically under ReduceTransparency)
+				ui.Show(func() bool {
+					return ctx == nil || !ctx.Preferences().ReduceTransparency
+				}, func() {
 					ui.Box().Style(
-						s.Size(6.5),
+						s.Position(s.Absolute),
+						s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
 						s.Radius(999),
-						s.NoShrink(true),
-						s.Background(s.Palette.Accent),
-					).Tooltip("生成中")
+					).Material(glass.Blur{Radius: 12}).PassThrough(true)
+				})
+				ui.Row().Style(
+					s.Height(s.Fill),
+					s.MaxWidth(s.Fill),
+					s.MinWidth(0),
+					s.Padding(0, 12, 0, 8),
+					s.Radius(999),
+					s.Align(s.Center),
+					s.Gap(7),
+					s.Background(func() s.Color {
+						if ctx != nil && ctx.Preferences().ReduceTransparency {
+							return elevatedSurfaceColor()
+						}
+						return s.LightDark(s.RGBA(255, 255, 255, 0.92), s.RGBA(32, 32, 35, 0.90))
+					}),
+					s.Hover(s.Background(s.LightDark(s.RGBA(246, 246, 248, 0.96), s.RGBA(42, 42, 46, 0.94)))),
+					ui.Animate(&ui.Transition{Colors: true, Animation: animHover140}),
+				).Children(func() {
+					renderBotAvatarView(BotAvatarProps{
+						BotID:         botID,
+						Scene:         AvatarSceneChatHeader,
+						ReactiveIcon:  func() string { return headerMeta.Get().AvatarIcon },
+						ReactiveColor: func() string { return headerMeta.Get().AvatarColor },
+						IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
+						BoxSize:       20,
+						IconSize:      20,
+					})
+					ui.Text(func() string {
+						return headerMeta.Get().Name
+					}).Style(
+						s.FontSize(13.5),
+						s.FontWeight(s.Semibold),
+						s.LetterSpacing(-0.12),
+						s.TextColor(s.Palette.Text),
+						s.SingleLine(true),
+						s.Shrink(1),
+						s.MinWidth(0),
+						s.MaxWidth(220),
+					)
+					ui.Show(func() bool { return sh.App.StreamingBotIDs.Get()[botID] }, func() {
+						ui.Box().Style(
+							s.Size(6.5),
+							s.Radius(999),
+							s.NoShrink(true),
+							s.Background(s.Palette.Accent),
+						).Tooltip("生成中")
+					})
 				})
 			})
 	})
 
-	// Floating Pure-White In-Chat Search Capsule (triggered by ⌘F / Ctrl+F / Menu / Command Palette)
+	// Floating Single-Layer Optical In-Chat Search Capsule (V6.0 AC-04: zero double border / zero duplicate magnifier)
 	ui.Show(bindings.ChatSearchOpen, func() {
 		ui.Column().Style(
 			s.Position(s.Absolute),
-			s.Top(56), s.Left(20), s.Right(20),
-			s.MaxWidth(580),
+			s.Top(54), s.Left(20), s.Right(20),
+			s.MaxWidth(540),
 			s.AlignSelf(s.Center),
 			s.ZIndex(17),
 			s.Gap(6),
@@ -480,28 +504,45 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 			s.Enter(s.Opacity(0), s.Y(-6)),
 			s.Exit(s.Opacity(0), s.Y(-6)),
 		).Children(func() {
-			ui.Row().Style(
+			ui.Row().Label("聊天搜索胶囊").Style(
 				s.Width(s.Fill),
-				s.Padding(6, 12),
+				s.Height(34),
+				s.Padding(0, 8, 0, 10),
 				s.Radius(999),
 				s.Background(elevatedSurfaceColor()),
-				s.BorderWidth(1),
-				s.BorderColor(elevatedBorderColor()),
-				floatingPillShadow(),
+				s.BorderWidth(0.5),
+				s.BorderColor(hairlineDefaultColor()),
+				s.FocusWithin(s.BorderColor(hairlineStrongColor())),
+				elevation2Shadow(),
 				s.Align(s.Center),
-				s.Gap(8),
+				s.Gap(6),
+				ui.Animate(&ui.Transition{Colors: true, Animation: animHover140}),
 			).Children(func() {
+				// Single leading magnifying glass + borderless ui.SearchField (for native clear button)
+				// inside the single 34px optical capsule — zero double border, zero duplicate magnifier.
 				renderIcon(sh, "magnifyingglass", svgSearch, 13.5, textTertiaryColor())
 				sf := ui.SearchField(searchQuery).Placeholder("查找消息…").OnSubmit(runLocalSearch)
-				sf.Style(s.Grow(1))
+				sf.FocusRing(false)
+				sf.Label("查找消息").Style(
+					s.Grow(1),
+					s.MinWidth(0),
+					s.Height(s.Fill),
+					s.Background(s.Transparent),
+					s.BorderWidth(0),
+					s.Radius(0),
+					s.Padding(0, 2),
+					s.FontSize(12.5),
+					s.Hover(s.Background(s.Transparent)),
+					s.Focused(s.BorderWidth(0), s.Background(s.Transparent)),
+				)
 				chatSearchInputEl = sf.Element
 				ui.Dynamic(func() {
 					if n := len(searchHits.Get()); n > 0 {
-						ui.Textf("%d 条", n).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr())
+						ui.Textf("%d 条", n).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), tnumAttr(), s.NoShrink(true))
 					}
 				})
 				textLinkBtn("查找", s.Palette.Accent, runLocalSearch)
-				renderIconButton(sh, "关闭查找", "关闭", "xmark", svgClose, 12, false, func() {
+				renderBorderlessIconBtn(sh, "关闭查找", "关闭", "xmark", svgClose, 24, 6, 12, false, func() {
 					bindings.ChatSearchOpen.Set(false)
 					searchHits.Set(nil)
 				})
@@ -520,12 +561,12 @@ func renderSearchHitsOverlay(sh *ShellUI, searchHits *ui.Signal[[]protocol.Searc
 		ui.ScrollView().Style(
 			s.MaxHeight(160),
 			s.Width(s.Fill),
-			s.Radius(14),
+			s.Radius(12),
 			s.Padding(6),
 			s.Background(elevatedSurfaceColor()),
-			s.BorderWidth(1),
-			s.BorderColor(elevatedBorderColor()),
-			floatingPillShadow(),
+			s.BorderWidth(0.5),
+			s.BorderColor(hairlineDefaultColor()),
+			elevation2Shadow(),
 		).Children(func() {
 			ui.Column().Style(s.Gap(2), s.Width(s.Fill)).Children(func() {
 				for _, h := range hits {
@@ -672,12 +713,21 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 				topGap = 14
 			}
 
+			prevSameSide := false
+			if !insertedDate && prevMsg != nil && prevMsg.Role == m.Role &&
+				(m.Role == protocol.MessageRoleUser || m.Role == protocol.MessageRoleAssistant) &&
+				!messageHasAttachedTrailingBlocks(*prevMsg) && len(rows) > 0 && !rows[len(rows)-1].IsDate && !rows[len(rows)-1].IsTurnError {
+				prevSameSide = true
+				rows[len(rows)-1].NextSameSide = true
+			}
+
 			rows = append(rows, timelineRow{
-				Key:       "msg:" + m.ID,
-				MsgID:     m.ID,
-				Role:      m.Role,
-				AfterDate: insertedDate,
-				TopGap:    topGap,
+				Key:          "msg:" + m.ID,
+				MsgID:        m.ID,
+				Role:         m.Role,
+				AfterDate:    insertedDate,
+				TopGap:       topGap,
+				PrevSameSide: prevSameSide,
 			})
 
 			if m.Role == protocol.MessageRoleAssistant && m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" {
@@ -805,7 +855,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 							renderSystemEventTimelineRow(r.MsgID, r.AfterDate, msgMapMemo)
 							return
 						}
-						renderMessageRow(sh, bot, r.MsgID, r.Role, r.TopGap, msgMapMemo, bindings)
+						renderMessageRow(sh, bot, r.MsgID, r.Role, r.TopGap, r.PrevSameSide, r.NextSameSide, msgMapMemo, bindings)
 					})
 				})
 				// New message row gentle upward entrance (#6); superseded rows fade out over 120ms (V5.6).
@@ -1242,6 +1292,8 @@ func renderMessageRow(
 	msgID string,
 	role protocol.MessageRole,
 	topGap float32,
+	prevSameSide bool,
+	nextSameSide bool,
 	msgMapMemo *ui.Memo[map[string]protocol.MessageDTO],
 	bindings chatViewBindings,
 ) {
@@ -1389,14 +1441,22 @@ func renderMessageRow(
 				).Children(func() {
 					renderSideMessageActions(sh, bot, msgID, msgMemo, peekLiveRun, true, bindings)
 
-					// V5.5 Bot-Colored User Bubble (reactively follows BotDTO.AvatarColor; default Fairy is graphite monochrome), 18px radius
+					// V5.5 Bot-Colored User Bubble + V6.0 grouped corner rhythm (r16 outer, r6 consecutive inner corners)
 					// Reserves 76px side safety zone via Shrink(1)+MinWidth(0) alongside NoShrink side actions.
+					userTR := float32(16)
+					if prevSameSide {
+						userTR = 6
+					}
+					userBR := float32(16)
+					if nextSameSide {
+						userBR = 6
+					}
 					ui.Column().
 						Style(
 							s.MaxWidth(480),
 							s.Shrink(1),
 							s.MinWidth(0),
-							s.Radius(18),
+							s.Radius(16, userTR, userBR, 16),
 							s.Padding(10, 16),
 							s.Gap(6),
 							s.Dynamic(func() s.Attr {
@@ -1558,6 +1618,14 @@ func renderMessageRow(
 						s.Justify(s.Start),
 						s.Gap(8),
 					).Children(func() {
+						asstTL := float32(16)
+						if prevSameSide {
+							asstTL = 6
+						}
+						asstBL := float32(16)
+						if nextSameSide {
+							asstBL = 6
+						}
 						bubbleEl := ui.Column().
 							Label("助手消息气泡").
 							Style(
@@ -1565,12 +1633,16 @@ func renderMessageRow(
 								s.Shrink(1),
 								s.MinWidth(0),
 								s.Background(assistantBubbleColor()),
-								s.Radius(18),
-								s.Padding(13, 16),
+								s.Radius(asstTL, 16, 16, asstBL),
+								s.Padding(12, 16),
 								s.Gap(6),
 								s.Dynamic(func() s.Attr {
 									seq := seqMemo.Get()
-									borderAttr := s.BorderWidth(0)
+									borderAttr := s.Of(
+										s.BorderWidth(0.5),
+										s.BorderColor(hairlineSubtleColor()),
+										assistantBubbleTopHighlightShadow(),
+									)
 									if bindings.HighlightedSeq.Get() == seq && seq > 0 {
 										borderAttr = s.Of(s.BorderWidth(2), s.BorderColor(s.Palette.Accent))
 									}

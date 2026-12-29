@@ -517,11 +517,11 @@ func buildV4LightTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 	t := *ui.LightTheme()
 	t.Dark = false
 	t.Background = s.Hex("#FFFFFF")
-	t.Surface = s.Hex("#F4F4F4")
-	t.SurfaceHover = s.Hex("#EBEBEB")
-	t.SurfacePressed = s.Hex("#E5E5E5")
-	t.Border = s.Hex("#E5E5E5")
-	t.BorderStrong = s.Hex("#DCDCDC")
+	t.Surface = s.Hex("#F3F3F5")
+	t.SurfaceHover = s.RGBA(0, 0, 0, 0.055)
+	t.SurfacePressed = s.RGBA(0, 0, 0, 0.14)
+	t.Border = s.RGBA(0, 0, 0, 0.07)
+	t.BorderStrong = s.RGBA(0, 0, 0, 0.11)
 	t.Text = s.Hex("#171717")
 	t.TextMuted = s.Hex("#6B6B6B")
 	t.Accent = s.Hex("#171717")
@@ -551,11 +551,11 @@ func buildV4DarkTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 	t := *ui.DarkTheme()
 	t.Dark = true
 	t.Background = s.Hex("#141414")
-	t.Surface = s.Hex("#1C1C1C")
-	t.SurfaceHover = s.Hex("#242424")
-	t.SurfacePressed = s.Hex("#2C2C2C")
-	t.Border = s.Hex("#2B2B2B")
-	t.BorderStrong = s.Hex("#363636")
+	t.Surface = s.Hex("#0F0F10")
+	t.SurfaceHover = s.RGBA(255, 255, 255, 0.065)
+	t.SurfacePressed = s.RGBA(255, 255, 255, 0.16)
+	t.Border = s.RGBA(255, 255, 255, 0.07)
+	t.BorderStrong = s.RGBA(255, 255, 255, 0.11)
 	t.Text = s.Hex("#F2F2F2")
 	t.TextMuted = s.Hex("#9E9E9E")
 	t.Accent = s.Hex("#F2F2F2")
@@ -606,79 +606,242 @@ func applyAppearanceTheme(c *ui.Context, sh *ShellUI) {
 	}
 }
 
-// --- V4.1 Three-Column Solid Surface Tokens ---
+// --- V6.0 Four-Layer Native Desktop Depth, Hairlines, Multi-Layer Shadows & Optical Typography ---
 
-// sidebarSurfaceColor returns the pure neutral gray Left Sidebar & Sub-Nav surface.
+// sidebarVibrancyActive reports whether the window is showing an OS-native vibrancy/Mica backdrop
+// AND system ReduceTransparency is off (macOS ShowsMaterial alone does not gate ReduceTransparency).
+func sidebarVibrancyActive(ctx *ui.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	return ctx.Vibrancy().Get() && !ctx.Preferences().ReduceTransparency
+}
+
+// sidebarSurfaceAttr returns a reactive background attribute: Transparent when OS sidebar vibrancy
+// is active and ReduceTransparency is off, or the calibrated V6.0 Layer 1 opaque fallback (#F3F3F5 / #0F0F10).
+func sidebarSurfaceAttr(ctx *ui.Context) s.Attr {
+	return s.Background(func() s.Color {
+		if sidebarVibrancyActive(ctx) {
+			return s.Transparent
+		}
+		return sidebarSurfaceColor()
+	})
+}
+
+// sidebarSurfaceColor returns the calibrated V6.0 Layer 1 opaque fallback surface for the Left Sidebar.
+// Dark #0F0F10 is strictly deeper than the #141414 chat canvas (fixes dark depth inversion).
 func sidebarSurfaceColor() s.Color {
-	return s.LightDark(s.Hex("#F4F4F4"), s.Hex("#1C1C1C"))
+	return s.LightDark(s.Hex("#F3F3F5"), s.Hex("#0F0F10"))
 }
 
-// inspectorSurfaceColor returns the pure neutral Right Inspector surface.
-func inspectorSurfaceColor() s.Color {
-	return s.LightDark(s.Hex("#F7F7F7"), s.Hex("#1A1A1A"))
-}
-
-// canvasSurfaceColor returns the pure focus Center Canvas surface.
+// canvasSurfaceColor returns the V6.0 Layer 2 pure focus Center Chat Canvas surface.
 func canvasSurfaceColor() s.Color {
 	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))
 }
 
-// elevatedSurfaceColor returns the floating capsule / button / modal surface.
+// inspectorSurfaceColor returns the V6.0 Layer 3 backdrop for Right Inspector, Settings, and Admin.
+func inspectorSurfaceColor() s.Color {
+	return s.LightDark(s.Hex("#F5F5F7"), s.Hex("#161617"))
+}
+
+// panelCanvasSurfaceColor aliases Layer 3 (#F5F5F7 / #161617) for Settings, Admin, and Auth canvases.
+func panelCanvasSurfaceColor() s.Color {
+	return inspectorSurfaceColor()
+}
+
+// elevatedSurfaceColor returns the V6.0 Layer 4 elevated card / button / modal / capsule surface.
 func elevatedSurfaceColor() s.Color {
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1F1F1F"))
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1F1F21"))
+}
+
+// hairlineSubtleColor returns the V6.0 subtle 0.5dip hairline (dividers, pane borders, inset rows).
+func hairlineSubtleColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.07), s.RGBA(255, 255, 255, 0.07))
+}
+
+// hairlineDefaultColor returns the V6.0 default 0.5dip hairline (cards, buttons, capsules, modals).
+func hairlineDefaultColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.11), s.RGBA(255, 255, 255, 0.11))
+}
+
+// hairlineStrongColor returns the V6.0 focus/strong 0.5dip hairline.
+func hairlineStrongColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.24), s.RGBA(255, 255, 255, 0.26))
 }
 
 func elevatedBorderColor() s.Color {
-	return s.LightDark(s.Hex("#E5E5E5"), s.Hex("#303030"))
+	return hairlineDefaultColor()
 }
 
 func btnBorderColor() s.Color {
-	return s.LightDark(s.Hex("#DCDCDC"), s.Hex("#363636"))
+	return hairlineDefaultColor()
 }
 
+// Translucent ink ramp (works identically over vibrancy, white canvas, #F5F5F7, and dark charcoal).
 func hoverSurfaceColor() s.Color {
-	return s.LightDark(s.Hex("#EBEBEB"), s.Hex("#262626"))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.055), s.RGBA(255, 255, 255, 0.065))
 }
 
 func sidebarHoverColor() s.Color {
-	return s.LightDark(s.RGBA(0, 0, 0, 0.045), s.RGBA(255, 255, 255, 0.055))
+	return hoverSurfaceColor()
 }
 
 func sidebarSelectedBg() s.Color {
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#2B2B2B"))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.075), s.RGBA(255, 255, 255, 0.095))
 }
 
+func pressedSurfaceColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.14), s.RGBA(255, 255, 255, 0.16))
+}
+
+// sidebarSelectedStyle renders the V6.0 borderless soft-mist selected state (zero white sticker box).
 func sidebarSelectedStyle() s.Attr {
 	return s.Of(
 		s.Background(sidebarSelectedBg()),
-		s.BorderWidth(1),
-		s.BorderColor(s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.07))),
-		s.Shadow(s.BoxShadow{
-			Y:     1,
-			Blur:  3,
-			Color: s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.30)),
-		}),
+		s.BorderWidth(0),
 	)
 }
 
-func floatingPillShadow() s.Attr {
-	return s.Shadow(s.BoxShadow{
-		Y:     2,
-		Blur:  10,
-		Color: s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.36)),
+// inspectorSegmentedTrackBgColor returns the recessed native macOS segmented-control track fill.
+func inspectorSegmentedTrackBgColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.07))
+}
+
+// inspectorSegmentedThumbBgColor returns the elevated active segmented-control thumb fill
+// (UI&UX locked Dark #2C2C2F, B-R = 3 within calibrated Apple cool-neutral budget).
+func inspectorSegmentedThumbBgColor() s.Color {
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#2C2C2F"))
+}
+
+// elevation1Shadow: cards, native buttons, segmented control active thumb (outer contact + top 0.5px inner specular).
+func elevation1Shadow() s.Attr {
+	return s.Shadow(
+		s.BoxShadow{
+			Y:     1,
+			Blur:  2.5,
+			Color: s.LightDark(s.RGBA(0, 0, 0, 0.05), s.RGBA(0, 0, 0, 0.34)),
+		},
+		s.BoxShadow{
+			Y:     0.5,
+			Blur:  1,
+			Color: s.LightDark(s.RGBA(0, 0, 0, 0.04), s.Transparent),
+		},
+		s.BoxShadow{
+			Y:     0.5,
+			Blur:  0,
+			Color: s.LightDark(s.RGBA(255, 255, 255, 0.80), s.RGBA(255, 255, 255, 0.07)),
+			Inset: true,
+		},
+	)
+}
+
+// elevation2Shadow: floating centered Bot capsule, composer dock, popovers.
+func elevation2Shadow() s.Attr {
+	return s.Shadow(
+		s.BoxShadow{
+			Y:     10,
+			Blur:  24,
+			Color: s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(0, 0, 0, 0.46)),
+		},
+		s.BoxShadow{
+			Y:     2,
+			Blur:  6,
+			Color: s.LightDark(s.RGBA(0, 0, 0, 0.05), s.RGBA(0, 0, 0, 0.28)),
+		},
+		s.BoxShadow{
+			Y:     0.5,
+			Blur:  0,
+			Color: s.LightDark(s.RGBA(255, 255, 255, 0.85), s.RGBA(255, 255, 255, 0.07)),
+			Inset: true,
+		},
+	)
+}
+
+// elevation3Shadow: modal dialogs, command palette, QuickChat floating panel.
+func elevation3Shadow() s.Attr {
+	return s.Shadow(
+		s.BoxShadow{
+			Y:     24,
+			Blur:  56,
+			Color: s.LightDark(s.RGBA(0, 0, 0, 0.18), s.RGBA(0, 0, 0, 0.60)),
+		},
+		s.BoxShadow{
+			Y:     4,
+			Blur:  12,
+			Color: s.LightDark(s.RGBA(0, 0, 0, 0.07), s.RGBA(0, 0, 0, 0.35)),
+		},
+		s.BoxShadow{
+			Y:     0.5,
+			Blur:  0,
+			Color: s.LightDark(s.Transparent, s.RGBA(255, 255, 255, 0.08)),
+			Inset: true,
+		},
+	)
+}
+
+// pressScaleAttr applies V6.0 unified Scale(0.98) press feedback, disabled under ReduceMotion.
+func pressScaleAttr(ctx *ui.Context) s.Attr {
+	reduceMotion := ui.Untrack(func() bool {
+		return ctx != nil && ctx.Preferences().ReduceMotion
 	})
+	if reduceMotion {
+		return s.Pressed(s.Scale(1.0))
+	}
+	return s.Pressed(s.Scale(0.98))
+}
+
+// 7-step V6.0 optical typography primitives.
+func typoDisplay() s.Attr {
+	return s.Of(s.FontSize(22), s.FontWeight(s.Semibold), s.LetterSpacing(-0.35))
+}
+
+func typoTitle() s.Attr {
+	return s.Of(s.FontSize(17), s.FontWeight(s.Semibold), s.LetterSpacing(-0.22))
+}
+
+func typoHeadline() s.Attr {
+	return s.Of(s.FontSize(15), s.FontWeight(s.Semibold), s.LetterSpacing(-0.12))
+}
+
+func typoSubheadline() s.Attr {
+	return s.Of(s.FontSize(14), s.FontWeight(s.Medium), s.LetterSpacing(-0.05))
+}
+
+func typoBody(isMac bool) s.Attr {
+	if isMac {
+		return s.Of(s.FontSize(13), s.FontWeight(s.Weight(420)), s.LetterSpacing(0))
+	}
+	return s.Of(s.FontSize(13), s.FontWeight(s.Regular), s.LetterSpacing(0))
+}
+
+func typoCaption() s.Attr {
+	return s.Of(s.FontSize(12), s.LetterSpacing(0.04))
+}
+
+func typoMicro() s.Attr {
+	return s.Of(s.FontSize(11), s.FontWeight(s.Medium), s.LetterSpacing(0.12), tnumAttr())
+}
+
+func floatingPillShadow() s.Attr {
+	return elevation2Shadow()
 }
 
 func composerPillShadow() s.Attr {
-	return s.Shadow(s.BoxShadow{
-		Y:     2,
-		Blur:  14,
-		Color: s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.36)),
-	})
+	return elevation2Shadow()
 }
 
 func assistantBubbleColor() s.Color {
-	return s.LightDark(s.Hex("#F4F4F4"), s.Hex("#222222"))
+	return s.LightDark(s.Hex("#F3F3F5"), s.Hex("#202023"))
+}
+
+// assistantBubbleTopHighlightShadow adds a whisper-subtle 0.5px top inner highlight on assistant bubbles.
+func assistantBubbleTopHighlightShadow() s.Attr {
+	return s.Shadow(s.BoxShadow{
+		Y:     0.5,
+		Blur:  0,
+		Color: s.LightDark(s.RGBA(255, 255, 255, 0.72), s.RGBA(255, 255, 255, 0.06)),
+		Inset: true,
+	})
 }
 
 // userBubbleBgColor returns the default (graphite) V5.5 user message bubble background.
@@ -738,7 +901,7 @@ func idleSendIconColor() s.Color {
 }
 
 func subtleFillColor() s.Color {
-	return s.LightDark(s.RGBA(0, 0, 0, 0.055), s.RGBA(255, 255, 255, 0.07))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.03), s.RGBA(255, 255, 255, 0.035))
 }
 
 func textTertiaryColor() s.Color {
@@ -779,7 +942,7 @@ func dragDashedBorderColor() s.Color {
 }
 
 func resizerHoverColor() s.Color {
-	return s.LightDark(s.Hex("#C8C8C8"), s.Hex("#4A4A4A"))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.20), s.RGBA(255, 255, 255, 0.22))
 }
 
 func messageSideIconColor() s.Color {
@@ -787,7 +950,7 @@ func messageSideIconColor() s.Color {
 }
 
 func resizerDragBlueColor() s.Color {
-	return s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))
+	return s.LightDark(s.RGBA(0, 0, 0, 0.34), s.RGBA(255, 255, 255, 0.38))
 }
 
 func dangerSoftColor() s.Color {
@@ -798,37 +961,32 @@ func warnSoftColor() s.Color {
 	return s.LightDark(s.RGBA(217, 119, 6, 0.09), s.RGBA(251, 191, 36, 0.14))
 }
 
-// --- V4.6 macOS Inset Grouped Surface Tokens (Pure Flat Opaque Canvas, Zero Glass) ---
+// --- V6.0 macOS System Settings Inset Grouped Surface Tokens (#FFFFFF / #1F1F21 on #F5F5F7 / #161617) ---
 
 func insetGroupBgColor() s.Color {
-	return s.LightDark(s.Hex("#F6F6F6"), s.Hex("#242424"))
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1F1F21"))
 }
 
 func insetGroupBorderColor() s.Color {
-	return s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.07))
+	return hairlineDefaultColor()
 }
 
 func insetRowHoverColor() s.Color {
-	return s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.048))
+	return hoverSurfaceColor()
 }
 
 func insetDividerColor() s.Color {
-	return s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.06))
+	return hairlineSubtleColor()
 }
 
 func insetSelectedBgColor() s.Color {
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#323232"))
+	return sidebarSelectedBg()
 }
 
 func insetSelectedStyle() s.Attr {
 	return s.Of(
 		s.Background(insetSelectedBgColor()),
-		s.Radius(9),
-		s.Shadow(s.BoxShadow{
-			Y:     1,
-			Blur:  3,
-			Color: s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.28)),
-		}),
+		s.Radius(8),
 	)
 }
 
@@ -924,22 +1082,18 @@ func tnumAttr() s.Attr {
 	return s.FontFeatures("tnum")
 }
 
-// modalPanelStyle gives every Dialog V4.1 elevated surface styling and smooth fade+scale Enter/Exit (#9).
+// modalPanelStyle gives every Dialog V6.0 elevated surface styling (r14 concentric, 0.5dip hairline, Elevation 3).
 func modalPanelStyle(width, maxHeight float32) s.Attr {
 	return s.Of(
 		s.Width(width),
 		s.MaxHeight(maxHeight),
 		s.Padding(20),
 		s.Gap(12),
-		s.Radius(18),
+		s.Radius(14),
 		s.Background(elevatedSurfaceColor()),
-		s.BorderWidth(1),
-		s.BorderColor(s.Palette.Border),
-		s.Shadow(s.BoxShadow{
-			Y:     20,
-			Blur:  48,
-			Color: s.LightDark(s.RGBA(0, 0, 0, 0.16), s.RGBA(0, 0, 0, 0.52)),
-		}),
+		s.BorderWidth(0.5),
+		s.BorderColor(hairlineDefaultColor()),
+		elevation3Shadow(),
 		ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animModal200}),
 		s.Enter(s.Opacity(0), s.Scale(0.95), s.Y(6)),
 		s.Exit(s.Opacity(0), s.Scale(0.96), s.Y(4)),
@@ -1079,11 +1233,14 @@ func statusDot(col s.Color) ui.Element {
 	)
 }
 
+// hairlineDivider renders a physical 1px (2x Retina) / 1px floor (1x) horizontal divider
+// using BorderWidth(0.5) on a zero-height box so subpixel Height(0.5) never snaps to 0px on 1x screens.
 func hairlineDivider() ui.Element {
 	return ui.Box().Style(
 		s.Width(s.Fill),
-		s.Height(1),
-		s.Background(s.Palette.Border),
+		s.Height(0),
+		s.BorderWidth(0.5, 0, 0, 0),
+		s.BorderColor(hairlineSubtleColor()),
 		s.NoShrink(true),
 	)
 }
@@ -1123,9 +1280,10 @@ func insetGroup(children func()) ui.Element {
 	return ui.Column().Style(
 		s.Width(s.Fill),
 		s.Background(insetGroupBgColor()),
-		s.BorderWidth(1),
+		s.BorderWidth(0.5),
 		s.BorderColor(insetGroupBorderColor()),
-		s.Radius(12),
+		s.Radius(10),
+		elevation1Shadow(),
 		s.Overflow(s.Clip),
 	).Children(children)
 }
@@ -1134,16 +1292,17 @@ func insetSubbox(children func()) ui.Element {
 	return ui.Column().Style(
 		s.Width(s.Fill),
 		s.Background(insetGroupBgColor()),
-		s.BorderWidth(1),
+		s.BorderWidth(0.5),
 		s.BorderColor(insetGroupBorderColor()),
-		s.Radius(11),
+		s.Radius(10),
+		elevation1Shadow(),
 		s.Padding(14),
 		s.Gap(11),
 	).Children(children)
 }
 
-// insetGroupDivider draws an ultra-subtle 16px-indented hairline inside multi-row Inset Groups.
-// Never touches left/right edges of the group container.
+// insetGroupDivider draws an ultra-subtle 16px-indented 0.5dip hairline inside multi-row Inset Groups.
+// Uses Height(0) + BorderWidth(0.5,0,0,0) so 1x displays never snap it away.
 func insetGroupDivider() ui.Element {
 	return ui.Box().Style(
 		s.Width(s.Fill),
@@ -1152,8 +1311,9 @@ func insetGroupDivider() ui.Element {
 	).Children(func() {
 		ui.Box().Style(
 			s.Width(s.Fill),
-			s.Height(1),
-			s.Background(insetDividerColor()),
+			s.Height(0),
+			s.BorderWidth(0.5, 0, 0, 0),
+			s.BorderColor(insetDividerColor()),
 		)
 	})
 }
@@ -1206,8 +1366,8 @@ func kvRow(label string, control func()) {
 		s.Justify(s.SpaceBetween),
 		s.Gap(16),
 		s.Padding(12, 0),
-		s.BorderWidth(0, 0, 1, 0),
-		s.BorderColor(s.Palette.Border),
+		s.BorderWidth(0, 0, 0.5, 0),
+		s.BorderColor(hairlineSubtleColor()),
 	).Children(func() {
 		ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.NoShrink(true))
 		ui.Row().Style(s.Align(s.Center), s.Justify(s.End), s.Gap(8), s.MaxWidth(320), s.Grow(1)).Children(control)
@@ -1237,13 +1397,14 @@ func flatInlineNoticeSig(col, bg s.Color, textSig *ui.Signal[string]) {
 }
 
 func textLinkBtn(label string, col s.Color, onClick func()) ui.Element {
+	ctx := ui.Current()
 	return ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(2, 5),
-			s.Radius(5),
+			s.Padding(3, 6),
+			s.Radius(6),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			s.Pressed(s.Scale(0.95)),
+			pressScaleAttr(ctx),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
@@ -1252,45 +1413,55 @@ func textLinkBtn(label string, col s.Color, onClick func()) ui.Element {
 		})
 }
 
-func ghostActionBtn(sh *ShellUI, label string, onClick func()) ui.Element {
+func ghostActionBtn(_ *ShellUI, label string, onClick func()) ui.Element {
+	ctx := ui.Current()
 	return ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(6, 13),
-			s.Radius(sh.PillRadius()),
+			s.MinHeight(28),
+			s.Padding(5, 12),
+			s.Radius(7),
+			s.Align(s.Center),
+			s.Justify(s.Center),
 			s.Background(elevatedSurfaceColor()),
-			s.BorderWidth(1),
+			s.BorderWidth(0.5),
 			s.BorderColor(btnBorderColor()),
+			elevation1Shadow(),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			s.Pressed(s.Scale(0.96)),
+			pressScaleAttr(ctx),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
-			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+			ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 		})
 }
 
-func ghostActionBtnDisabled(sh *ShellUI, label string, labelFn func() string, disabled any, onClick func()) ui.Element {
+func ghostActionBtnDisabled(_ *ShellUI, label string, labelFn func() string, disabled any, onClick func()) ui.Element {
+	ctx := ui.Current()
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(6, 13),
-			s.Radius(sh.PillRadius()),
+			s.MinHeight(28),
+			s.Padding(5, 12),
+			s.Radius(7),
+			s.Align(s.Center),
+			s.Justify(s.Center),
 			s.Background(elevatedSurfaceColor()),
-			s.BorderWidth(1),
+			s.BorderWidth(0.5),
 			s.BorderColor(btnBorderColor()),
+			elevation1Shadow(),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			s.Pressed(s.Scale(0.96)),
-			s.Disabled(s.Opacity(0.55)),
+			pressScaleAttr(ctx),
+			s.Disabled(s.Opacity(0.5)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
 			if labelFn != nil {
-				ui.Text(labelFn).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+				ui.Text(labelFn).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 			} else {
-				ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+				ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 			}
 		})
 	switch d := disabled.(type) {
@@ -1312,22 +1483,28 @@ func ghostActionBtnDisabled(sh *ShellUI, label string, labelFn func() string, di
 	return btn
 }
 
-func primaryActionBtn(sh *ShellUI, label string, disabled any, onClick func()) ui.Element {
+func primaryActionBtn(_ *ShellUI, label string, disabled any, onClick func()) ui.Element {
+	ctx := ui.Current()
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(6.5, 15),
-			s.Radius(sh.PillRadius()),
+			s.MinHeight(28),
+			s.Padding(5, 13),
+			s.Radius(7),
+			s.Align(s.Center),
+			s.Justify(s.Center),
 			s.Background(s.Palette.Accent),
+			elevation1Shadow(),
 			s.Hover(s.Background(s.Palette.AccentHover)),
-			s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.96)),
-			s.Disabled(s.Opacity(0.35)),
+			s.Pressed(s.Background(s.Palette.AccentPressed)),
+			pressScaleAttr(ctx),
+			s.Disabled(s.Opacity(0.38)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
 			ui.Text(label).Style(
-				s.FontSize(12.5),
+				s.FontSize(13),
 				s.FontWeight(s.Medium),
 				s.TextColor(s.Palette.AccentText),
 			)
@@ -1462,40 +1639,49 @@ func fairySwitch(on *ui.Signal[bool], label string) ui.Element {
 	return el
 }
 
-func dangerSoftBtn(sh *ShellUI, label string, onClick func()) ui.Element {
+func dangerSoftBtn(_ *ShellUI, label string, onClick func()) ui.Element {
+	ctx := ui.Current()
 	return ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(6, 13),
-			s.Radius(sh.PillRadius()),
+			s.MinHeight(28),
+			s.Padding(5, 12),
+			s.Radius(7),
+			s.Align(s.Center),
+			s.Justify(s.Center),
 			s.Background(dangerSoftColor()),
 			s.TextColor(s.Palette.Danger),
 			s.Hover(s.Background(s.Palette.Danger), s.TextColor(s.Hex("#FFFFFF"))),
-			s.Pressed(s.Scale(0.96)),
+			pressScaleAttr(ctx),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
-			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+			ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Medium))
 		})
 }
 
-func dangerSolidBtn(sh *ShellUI, label string, disabled any, onClick func()) ui.Element {
+func dangerSolidBtn(_ *ShellUI, label string, disabled any, onClick func()) ui.Element {
+	ctx := ui.Current()
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(6.5, 15),
-			s.Radius(sh.PillRadius()),
+			s.MinHeight(28),
+			s.Padding(5, 13),
+			s.Radius(7),
+			s.Align(s.Center),
+			s.Justify(s.Center),
 			s.Background(s.LightDark(s.Hex("#E53945"), s.Hex("#DC2626"))),
+			elevation1Shadow(),
 			s.Hover(s.Opacity(0.88)),
-			s.Pressed(s.Scale(0.96)),
-			s.Disabled(s.Opacity(0.35)),
+			pressScaleAttr(ctx),
+			s.Disabled(s.Opacity(0.38)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
 			ui.Text(label).Style(
-				s.FontSize(12.5),
+				s.FontSize(13),
 				s.FontWeight(s.Medium),
 				s.TextColor(s.Hex("#FFFFFF")),
 			)
@@ -1550,22 +1736,24 @@ func platformAlertDialog[T, M ui.StringValue](sh *ShellUI, open *ui.Signal[bool]
 	ui.AlertDialog(open, title, msg, cancel, primary)
 }
 
-// renderMainSurface wraps the pure-white (Dark #141414) primary content surface for Settings & Admin.
+// renderMainSurface wraps the V6.0 Layer 3 (#F5F5F7 / #161617) content backdrop for Settings & Admin
+// so elevated #FFFFFF / #1F1F21 insetGroup cards sit with authentic macOS System Settings depth.
 func renderMainSurface(_ *ShellUI, children func()) {
 	ui.Row().Style(
 		s.Grow(1),
 		s.MinWidth(0),
 		s.Height(s.Fill),
-		s.Background(canvasSurfaceColor()),
-		s.BorderWidth(0, 0, 0, 1),
-		s.BorderColor(s.Palette.Border),
+		s.Background(panelCanvasSurfaceColor()),
+		s.BorderWidth(0, 0, 0, 0.5),
+		s.BorderColor(hairlineSubtleColor()),
 		s.Overflow(s.Clip),
 	).Children(children)
 }
 
-// renderNavSidebarItem renders a V4.1 Settings / Admin left nav item over the gray rail.
-// Active items elevate as a crisp pure-white (Dark #2B2B2B) capsule.
+// renderNavSidebarItem renders a V6.0 Settings / Admin left nav item over the vibrant/fallback rail
+// with a borderless soft-mist selected fill (no white sticker border).
 func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount int, onClick func()) {
+	ctx := ui.Current()
 	fg := s.Palette.TextMuted
 	weight := s.Medium
 	if active {
@@ -1576,16 +1764,16 @@ func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount 
 		Label(label).
 		Style(
 			s.Width(s.Fill),
-			s.Padding(8, 11),
-			s.Radius(10),
+			s.Padding(7, 10),
+			s.Radius(7),
 			s.Background(s.Transparent),
-			s.BorderWidth(1),
-			s.BorderColor(s.Transparent),
+			s.BorderWidth(0),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Gap(8),
 			s.Hover(s.Background(sidebarHoverColor())),
-			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Animation: animPress120}),
+			pressScaleAttr(ctx),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick)
 	if active {

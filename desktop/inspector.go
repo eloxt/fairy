@@ -76,13 +76,14 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 	}
 
 	ui.Box().Style(
-		s.Width(1),
+		s.Width(0),
+		s.BorderWidth(0, 0, 0, 0.5),
+		s.BorderColor(hairlineSubtleColor()),
 		s.Height(s.Fill),
 		s.NoShrink(true),
-		s.Background(s.Palette.Border),
 		s.ZIndex(25),
 	).Children(func() {
-		// 8px centered invisible hit area (-3.5px left, +3.5px right of the 1px hairline)
+		// 8px centered invisible hit area (-4px left, +4px right of the 0.5dip hairline)
 		grip := ui.Box().
 			Label("调整右侧栏宽度").
 			Tooltip("拖拽调整宽度（248–420px · 双击复位 282px）").
@@ -90,7 +91,7 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 				s.Position(s.Absolute),
 				s.Top(0),
 				s.Bottom(0),
-				s.Left(-3.5),
+				s.Left(-4),
 				s.Width(8),
 				s.Cursor(s.CursorResizeColumn),
 			)
@@ -134,13 +135,13 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 			}
 		})
 		grip.Children(func() {
-			// Centered 2px highlight indicator line: neutral on hover, theme blue on drag (ZERO pixel badges / black blocks)
+			// Centered 1.5px soft translucent highlight line on hover/drag (100% parity with left sidebar resizer)
 			ui.Box().Style(
 				s.Position(s.Absolute),
 				s.Top(0),
 				s.Bottom(0),
-				s.Left(3),
-				s.Width(2),
+				s.Left(3.25),
+				s.Width(1.5),
 				s.Dynamic(func() s.Attr {
 					if inspectorDragging.Get() {
 						return s.Background(resizerDragBlueColor())
@@ -212,21 +213,16 @@ func renderInspectorForBot(
 	)
 	if isDrawer {
 		col.Style(
-			s.BorderWidth(0, 0, 0, 1),
-			s.BorderColor(s.Palette.Border),
-			s.Shadow(s.BoxShadow{
-				X:     -8,
-				Y:     0,
-				Blur:  24,
-				Color: s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(0, 0, 0, 0.36)),
-			}),
+			s.BorderWidth(0, 0, 0, 0.5),
+			s.BorderColor(hairlineDefaultColor()),
+			elevation3Shadow(),
 		)
 	}
 	if animateEnter {
 		col.Style(s.Enter(s.Collapse(true), s.Opacity(0)))
 	}
 	col.Children(func() {
-		// Top bar: right-aligned circular × close button only (leaves Win11 caption controls clear if standalone).
+		// Top bar: right-aligned borderless 26x26 r6 × close button only (leaves Win11 caption controls clear if standalone).
 		topBarH := float32(52)
 		if bindings.IsStandalone && !sh.IsMacOS() {
 			topBarH = 44
@@ -243,7 +239,7 @@ func renderInspectorForBot(
 			topBar.DragWindow()
 		}
 		topBar.Children(func() {
-			renderCircleIconBtn(sh, "收起右侧栏", "收起右侧栏 ("+sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")+")", "xmark", svgClose, 13.5, false, false, func() {
+			renderBorderlessIconBtn(sh, "收起右侧栏", "收起右侧栏 ("+sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")+")", "xmark", svgClose, 26, 6, 13.5, false, func() {
 				bindings.InspectorOpen.Set(false)
 			})
 		})
@@ -520,12 +516,16 @@ func renderInspectorForBot(
 					}
 				})
 
-				// V5.9 + V5.10 (V2.17.1) Persistent Centered Hero (across Memory | Schedules | Settings, including default Fairy):
-				// - Clickable 64x64 Live 3D Hero inside 66x66 outer border button (exact 64x64 content box, <=0.5px centering,
-				//   R=100 60fps snappy hover gaze, 5-state FSM, 260ms Q-bounce, zero Idle blink)
+				// V6.0 Persistent Centered Hero (across Memory | Schedules | Settings, including default Fairy):
+				// - Borderless 64x64 Live 3D Hero (exact 64x64 box, <=0.5px centering, zero hover gray box/border)
+				//   with gentle 1.05x hover lift (disabled under ReduceMotion) + 20x20 bottom-right edit pencil badge fading in on hover
 				//   -> 332px Popover carrying unified renderBot3DAppearancePicker (2x7 14 3D shapes + 1px divider + 11 colors)
 				// - Clickable centered 17px Semibold name -> inline 208x32 TextInput (Enter/blur submit, Esc/empty revert)
 				heroGaze := newBotAvatarGazeHandle(100)
+				heroHoverScale := s.Hover(s.Scale(1.05))
+				if ui.Untrack(func() bool { return ctx != nil && ctx.Preferences().ReduceMotion }) {
+					heroHoverScale = s.Hover(s.Scale(1.0))
+				}
 				heroCol := ui.Column().Style(
 					s.Width(s.Fill),
 					s.Align(s.Center),
@@ -534,25 +534,22 @@ func renderInspectorForBot(
 				)
 				heroGaze.AttachHotzone(heroCol)
 				heroCol.Children(func() {
-					avatarBtn := ui.ButtonBase().
+					avatarBtn := ui.ButtonBase().Group().
 						Label("更换头像与颜色").
 						Tooltip("点击更换头像与颜色").
 						Style(
-							s.Size(66),
+							s.Position(s.Relative),
+							s.Size(64),
 							s.Radius(16),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.Overflow(s.Visible),
 							s.Background(s.Transparent),
-							s.BorderWidth(1),
-							s.BorderColor(s.Transparent),
+							s.BorderWidth(0),
 							s.Cursor(s.CursorPointer),
-							s.Hover(s.Of(
-								s.Background(insetRowHoverColor()),
-								s.BorderColor(insetGroupBorderColor()),
-							)),
-							s.Pressed(s.Scale(0.96)),
-							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPop220}),
+							heroHoverScale,
+							pressScaleAttr(ctx),
+							ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPop220}),
 							s.Enter(s.Opacity(0.35), s.Scale(0.86), s.Rotate(-6)),
 						).
 						OnClick(func() {
@@ -576,6 +573,25 @@ func renderInspectorForBot(
 								MaxFPS:        60,
 								WindowFocused: bindings.WindowFocused,
 							})
+							// V6.0 AC-05: 20x20 bottom-right edit pencil badge fades in on hover (Opacity 0 at rest, PassThrough)
+							ui.Box().Label("编辑头像徽标").Style(
+								s.Position(s.Absolute),
+								s.Bottom(-2),
+								s.Right(-2),
+								s.Size(20),
+								s.Radius(999),
+								s.Background(elevatedSurfaceColor()),
+								s.BorderWidth(0.5),
+								s.BorderColor(hairlineDefaultColor()),
+								elevation1Shadow(),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.Opacity(0),
+								s.GroupHover(s.Opacity(1)),
+								ui.Animate(&ui.Transition{Opacity: true, Animation: animHover140}),
+							).PassThrough(true).Children(func() {
+								renderIcon(sh, "pencil", svgPencil, 10.5, s.Palette.TextMuted)
+							})
 						})
 
 					ui.Popover(avatarBtn, hero.pickerOpen, func(panel ui.Element) {
@@ -583,15 +599,11 @@ func renderInspectorForBot(
 							s.Width(332),
 							s.Padding(14),
 							s.Gap(12),
-							s.Radius(16),
+							s.Radius(14),
 							s.Background(elevatedSurfaceColor()),
-							s.BorderWidth(1),
-							s.BorderColor(s.Palette.Border),
-							s.Shadow(s.BoxShadow{
-								Y:     12,
-								Blur:  32,
-								Color: s.LightDark(s.RGBA(0, 0, 0, 0.14), s.RGBA(0, 0, 0, 0.48)),
-							}),
+							s.BorderWidth(0.5),
+							s.BorderColor(hairlineDefaultColor()),
+							elevation2Shadow(),
 						)
 						renderBot3DAppearancePicker(
 							hero.iconSig,
@@ -699,48 +711,61 @@ func renderInspectorForBot(
 					})
 				})
 
-				// Borderless Sliding White Pill Tabs (记忆 | 提醒 | 设置) — ZERO outer track!
+				// V6.0 AC-05 Native macOS Recessed Segmented Control (记忆 | 提醒 | 设置)
+				// Outer 28px r8 recessed track + 2px padding + sliding r6 elevated thumb (#FFFFFF Light / #2C2C2F Dark)
 				ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 10, 14)).Children(func() {
 					ui.Box().Label("右侧栏视图").Style(
 						s.Width(s.Fill),
-						s.Height(32),
+						s.Height(28),
+						s.Radius(8),
+						s.Padding(2),
+						s.Background(inspectorSegmentedTrackBgColor()),
 					).Children(func() {
 						ui.Box().Style(
-							s.Position(s.Absolute),
-							s.Top(0),
-							s.Bottom(0),
-							s.Left(0),
-							s.Width(s.Percent(100.0/3.0)),
-							s.Radius(999),
-							sidebarSelectedStyle(),
-							ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: animTabPill220}),
-							s.Dynamic(func() s.Attr {
-								switch bindings.InspectorTab.Get() {
-								case InspectorTabSchedules:
-									return s.TranslatePercent(100, 0)
-								case InspectorTabConfig:
-									return s.TranslatePercent(200, 0)
-								default:
-									return s.TranslatePercent(0, 0)
-								}
-							}),
-						)
-
-						ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-							renderInspectorTabBtn(bindings.InspectorTab, "记忆", InspectorTabMemory, nil)
-							renderInspectorTabBtn(bindings.InspectorTab, "提醒", InspectorTabSchedules, func() {
-								if sh.App != nil && !sh.App.OfflineMode.Peek() && !sh.App.SchedulesLoading.Peek() {
-									go func() { _, _ = sh.App.LoadSchedules(context.Background()) }()
-								}
-							})
-							renderInspectorTabBtn(bindings.InspectorTab, "设置", InspectorTabConfig, func() {
-								if sh.App != nil && !sh.App.OfflineMode.Peek() {
-									bs := sh.App.BotState(b.ID)
-									if bs == nil || bs.BotMCPLoading == nil || !bs.BotMCPLoading.Peek() {
-										sessCtx := sh.App.SessionContext()
-										go func() { _, _ = sh.App.LoadBotMCPServers(sessCtx, b.ID) }()
+							s.Position(s.Relative),
+							s.Width(s.Fill),
+							s.Height(s.Fill),
+						).Children(func() {
+							ui.Box().Label("分段控件激活滑块").Style(
+								s.Position(s.Absolute),
+								s.Top(0),
+								s.Bottom(0),
+								s.Left(0),
+								s.Width(s.Percent(100.0/3.0)),
+								s.Radius(6),
+								s.Background(inspectorSegmentedThumbBgColor()),
+								s.BorderWidth(0.5),
+								s.BorderColor(hairlineDefaultColor()),
+								elevation1Shadow(),
+								ui.Animate(&ui.Transition{Pose: true, Colors: true, Animation: animTabPill220}),
+								s.Dynamic(func() s.Attr {
+									switch bindings.InspectorTab.Get() {
+									case InspectorTabSchedules:
+										return s.TranslatePercent(100, 0)
+									case InspectorTabConfig:
+										return s.TranslatePercent(200, 0)
+									default:
+										return s.TranslatePercent(0, 0)
 									}
-								}
+								}),
+							)
+
+							ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+								renderInspectorTabBtn(bindings.InspectorTab, "记忆", InspectorTabMemory, nil)
+								renderInspectorTabBtn(bindings.InspectorTab, "提醒", InspectorTabSchedules, func() {
+									if sh.App != nil && !sh.App.OfflineMode.Peek() && !sh.App.SchedulesLoading.Peek() {
+										go func() { _, _ = sh.App.LoadSchedules(context.Background()) }()
+									}
+								})
+								renderInspectorTabBtn(bindings.InspectorTab, "设置", InspectorTabConfig, func() {
+									if sh.App != nil && !sh.App.OfflineMode.Peek() {
+										bs := sh.App.BotState(b.ID)
+										if bs == nil || bs.BotMCPLoading == nil || !bs.BotMCPLoading.Peek() {
+											sessCtx := sh.App.SessionContext()
+											go func() { _, _ = sh.App.LoadBotMCPServers(sessCtx, b.ID) }()
+										}
+									}
+								})
 							})
 						})
 					})
@@ -803,16 +828,17 @@ func renderInspectorForBot(
 }
 
 func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int, onActivate func()) {
+	ctx := ui.Current()
 	ui.ButtonBase().
 		Label("助手"+title).
 		Style(
 			s.Grow(1),
 			s.MinWidth(0),
 			s.Height(s.Fill),
-			s.Radius(999),
+			s.Radius(6),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Pressed(s.Scale(0.97)),
+			pressScaleAttr(ctx),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(func() {
@@ -921,18 +947,23 @@ func renderInspectorConfigTab(
 				var addBtn func()
 				if policy.AllowPersonalMCP {
 					addBtn = func() {
+						ctx := ui.Current()
 						btn := ui.ButtonBase().
 							Label("添加专属外部连接").
 							Style(
-								s.Padding(4, 10),
-								s.Radius(999),
+								s.Height(26),
+								s.Padding(0, 10),
+								s.Radius(7),
 								s.Background(elevatedSurfaceColor()),
-								s.BorderWidth(1),
-								s.BorderColor(btnBorderColor()),
+								s.BorderWidth(0.5),
+								s.BorderColor(hairlineDefaultColor()),
+								elevation1Shadow(),
 								s.Hover(s.Background(hoverSurfaceColor())),
-								s.Pressed(s.Scale(0.96)),
+								pressScaleAttr(ctx),
 								s.Disabled(s.Opacity(0.45)),
 								s.NoShrink(true),
+								s.Align(s.Center),
+								s.Justify(s.Center),
 								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 							).
 							Disabled(func() bool {
@@ -1117,8 +1148,8 @@ func renderInspectorConfigTab(
 				s.Align(s.Center),
 				s.Justify(s.Start),
 				s.Padding(12, 2, 2, 2),
-				s.BorderWidth(1, 0, 0, 0),
-				s.BorderColor(s.Palette.Border),
+				s.BorderWidth(0.5, 0, 0, 0),
+				s.BorderColor(hairlineSubtleColor()),
 			).Children(func() {
 				textLinkBtn("删除助手", s.Palette.Danger, func() {
 					deleteConfirmOpen.Set(true)

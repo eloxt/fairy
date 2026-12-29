@@ -395,7 +395,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 							)
 						})
 
-						ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(insetDividerColor()))
+						ui.Box().Style(s.Width(s.Fill), s.Height(0), s.BorderWidth(0.5, 0, 0, 0), s.BorderColor(insetDividerColor()))
 
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 							ui.Text("下次运行时间").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
@@ -578,8 +578,9 @@ func renderScheduleCard(
 		s.Width(s.Fill),
 		s.Radius(10),
 		s.Background(insetGroupBgColor()),
-		s.BorderWidth(1),
-		s.BorderColor(insetGroupBorderColor()),
+		s.BorderWidth(0.5),
+		s.BorderColor(hairlineDefaultColor()),
+		elevation1Shadow(),
 		s.Overflow(s.Clip),
 	).Children(func() {
 		// Strictly isolated hotzones: left ButtonBase opens detail modal; right sibling Box hosts fairySwitch.
@@ -678,8 +679,9 @@ func renderCompletedScheduleCard(
 			s.Width(s.Fill),
 			s.Radius(10),
 			s.Background(insetGroupBgColor()),
-			s.BorderWidth(1),
-			s.BorderColor(insetGroupBorderColor()),
+			s.BorderWidth(0.5),
+			s.BorderColor(hairlineDefaultColor()),
+			elevation1Shadow(),
 			s.Padding(10, 12),
 			s.Opacity(0.84),
 			s.Align(s.Start),
