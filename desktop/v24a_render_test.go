@@ -345,7 +345,7 @@ func TestHeadlessV24A_TimeDividersAndOuterSideActions(t *testing.T) {
 		{ID: "m1", BotID: "bot-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "昨天的消息", Status: protocol.MessageStatusCompleted, CreatedAt: tYesterday},
 		{ID: "m2", BotID: "bot-1", Seq: 2, Role: protocol.MessageRoleAssistant, Content: "今天九点回复", Status: protocol.MessageStatusCompleted, CreatedAt: tBase},
 		{ID: "m3", BotID: "bot-1", Seq: 3, Role: protocol.MessageRoleUser, Content: "两分钟后追问", Status: protocol.MessageStatusCompleted, CreatedAt: tPlus2m},
-		{ID: "m4", BotID: "bot-1", Seq: 4, Role: protocol.MessageRoleAssistant, Content: "十分钟后的总结", Status: protocol.MessageStatusCompleted, CreatedAt: tPlus10m},
+		{ID: "m4", BotID: "bot-1", Seq: 4, Role: protocol.MessageRoleAssistant, Content: "十分钟后的总结\n\n第二行详细补充\n\n第三行落地结论", Status: protocol.MessageStatusCompleted, CreatedAt: tPlus10m},
 	})
 
 	tt := ui.NewTester(func() { renderRootView(sh) }, 1360, 860)
@@ -399,26 +399,56 @@ func TestHeadlessV24A_TimeDividersAndOuterSideActions(t *testing.T) {
 		}
 	}
 
-	// Verify bottom-edge alignment of Quote + Copy side buttons against their message rows (m2 assistant & m3 user)
-	if m2Rect, ok := tt.Find("今天九点回复"); ok {
-		qBottom := quoteBtns[1].Bounds.Y + quoteBtns[1].Bounds.H
-		cBottom := copyBtns[1].Bounds.Y + copyBtns[1].Bounds.H
+	// Verify bottom-edge alignment of Quote + Copy side buttons against single-line & multi-line bubbles.
+	// Side actions align via s.Align(s.End) + s.PaddingBottom(4), so qBottom must stay tightly near
+	// bubbleBottom ([bubbleBottom-8, bubbleBottom+2]) and never drift to the top of a multi-line bubble.
+	assertBottomAligned := func(label string, textRect ui.Rect, padBottom float32, qBtn, cBtn ui.AccessInfo, requireMultiline bool) {
+		t.Helper()
+		qBottom := qBtn.Bounds.Y + qBtn.Bounds.H
+		cBottom := cBtn.Bounds.Y + cBtn.Bounds.H
 		if math.Abs(float64(qBottom-cBottom)) > 1.5 {
-			t.Fatalf("expected 引用 and 复制 bottom-aligned on assistant row, got qBottom=%.1f cBottom=%.1f", qBottom, cBottom)
+			t.Fatalf("%s: expected 引用 and 复制 bottom-aligned, got qBottom=%.1f cBottom=%.1f", label, qBottom, cBottom)
 		}
-		if qBottom < m2Rect.Y {
-			t.Fatalf("side action buttons shifted above assistant bubble: qBottom=%.1f m2Top=%.1f", qBottom, m2Rect.Y)
+		bubbleBottom := textRect.Y + textRect.H + padBottom
+		if qBottom < bubbleBottom-8 || qBottom > bubbleBottom+2 {
+			t.Fatalf("%s: expected qBottom in [%.1f, %.1f] (bubbleBottom=%.1f), got qBottom=%.1f (textRect=%+v)",
+				label, bubbleBottom-8, bubbleBottom+2, bubbleBottom, qBottom, textRect)
+		}
+		if requireMultiline {
+			midY := textRect.Y + textRect.H/2
+			if qBtn.Bounds.Y < midY {
+				t.Fatalf("%s: multi-line side actions must sit near bubble bottom, got qTop=%.1f midY=%.1f textRect=%+v",
+					label, qBtn.Bounds.Y, midY, textRect)
+			}
 		}
 	}
+	if m2Rect, ok := tt.Find("今天九点回复"); ok {
+		assertBottomAligned("m2(assistant)", m2Rect, 12, quoteBtns[1], copyBtns[1], false)
+	} else {
+		t.Fatalf("expected m2 assistant text rect")
+	}
 	if m3Rect, ok := tt.Find("两分钟后追问"); ok {
-		qBottom := quoteBtns[2].Bounds.Y + quoteBtns[2].Bounds.H
-		cBottom := copyBtns[2].Bounds.Y + copyBtns[2].Bounds.H
-		if math.Abs(float64(qBottom-cBottom)) > 1.5 {
-			t.Fatalf("expected 引用 and 复制 bottom-aligned on user row, got qBottom=%.1f cBottom=%.1f", qBottom, cBottom)
+		assertBottomAligned("m3(user)", m3Rect, 10, quoteBtns[2], copyBtns[2], false)
+	} else {
+		t.Fatalf("expected m3 user text rect")
+	}
+	if m4LastRect, ok := tt.Find("第三行落地结论"); ok {
+		m4TopRect, okTop := tt.Find("十分钟后的总结")
+		if !okTop {
+			t.Fatalf("expected m4 first line rect")
 		}
-		if qBottom < m3Rect.Y {
-			t.Fatalf("side action buttons shifted above user bubble: qBottom=%.1f m3Top=%.1f", qBottom, m3Rect.Y)
+		m4Span := ui.Rect{
+			X: m4TopRect.X,
+			Y: m4TopRect.Y,
+			W: m4TopRect.W,
+			H: (m4LastRect.Y + m4LastRect.H) - m4TopRect.Y,
 		}
+		if m4Span.H < 40 {
+			t.Fatalf("expected m4 multi-line span height >= 40px, got %.1f", m4Span.H)
+		}
+		assertBottomAligned("m4(multi-line assistant)", m4Span, 12, quoteBtns[3], copyBtns[3], true)
+	} else {
+		t.Fatalf("expected m4 multi-line last line rect")
 	}
 
 	// Click 引用 on m2 (assistant) -> populates QuoteTarget

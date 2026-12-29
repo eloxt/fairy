@@ -14,6 +14,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/syntax"
 
 	"github.com/eloxt/fairy/desktop/model"
@@ -204,6 +205,7 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 		"chatBottomFade.From":       chatBottomFadeGradient.From,
 		"chatBottomFade.To":         chatBottomFadeGradient.To,
 		"md.Link":                   assistantMarkdownTheme.Link,
+		"md.Checkbox":               assistantMarkdownTheme.Checkbox,
 		"md.CodeBackground":         assistantMarkdownTheme.CodeBackground,
 		"md.CodeBlockBackground":    assistantMarkdownTheme.CodeBlockBackground,
 		"md.CodeBlockBorder":        assistantMarkdownTheme.CodeBlockBorder,
@@ -238,6 +240,7 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 	assertLightDarkHex(t, "dragAccentBlueColor", dragAccentBlueColor(), "#171717", "#F2F2F2")
 	assertLightDarkHex(t, "resizerDragBlueColor", resizerDragBlueColor(), "#171717", "#F2F2F2")
 	assertLightDarkHex(t, "md.Link", assistantMarkdownTheme.Link, "#171717", "#F2F2F2")
+	assertLightDarkHex(t, "md.Checkbox", assistantMarkdownTheme.Checkbox, "#171717", "#525252")
 	if !assistantMarkdownTheme.LinkUnderline {
 		t.Errorf("assistantMarkdownTheme.LinkUnderline must be true so monochrome links stand out from body text")
 	}
@@ -1082,5 +1085,104 @@ func TestV55StaticGuards_ZeroUiSwitchZeroEmeraldSolidBtnAndCopySuccess(t *testin
 				t.Errorf("chat.go must not contain hover timestamp or exact-time tooltip calls (V5.5 Item 129)")
 			}
 		}
+	}
+
+	// Verify AttachmentStorageStatusBadge uses neutral "active" / "muted" tones (no legacy "emerald")
+	if lbl, tone := model.AttachmentStorageStatusBadge(&protocol.AttachmentStorageConfigDTO{Driver: protocol.AttachmentStorageDriverLocal}); lbl != "使用中 · 本地磁盘" || tone != "active" {
+		t.Errorf("local attachment badge = (%q, %q), want (使用中 · 本地磁盘, active)", lbl, tone)
+	}
+	if lbl, tone := model.AttachmentStorageStatusBadge(&protocol.AttachmentStorageConfigDTO{Driver: protocol.AttachmentStorageDriverS3}); lbl != "使用中 · 对象存储" || tone != "active" {
+		t.Errorf("s3 attachment badge = (%q, %q), want (使用中 · 对象存储, active)", lbl, tone)
+	}
+	if lbl, tone := model.AttachmentStorageStatusBadge(&protocol.AttachmentStorageConfigDTO{Source: protocol.AttachmentStorageSourceEnvDefault}); lbl != "环境变量默认" || tone != "muted" {
+		t.Errorf("env default attachment badge = (%q, %q), want (环境变量默认, muted)", lbl, tone)
+	}
+}
+
+// TestV55MarkdownTaskListCheckbox_DarkModeContrastAndPixels prevents the Dark-mode GFM task list
+// regression where MyGo's default Checkbox=Palette.Accent (#F2F2F2) renders a hardcoded #FFFFFF
+// checkmark nearly invisible (1.12:1). With assistantMarkdownTheme.Checkbox = LightDark(#171717, #525252),
+// the checked box renders #525252 in Dark (#171717 in Light) with a high-contrast bright white checkmark.
+func TestV55MarkdownTaskListCheckbox_DarkModeContrastAndPixels(t *testing.T) {
+	const gfmTask = "- [x] 已完成任务\n- [ ] 待办任务"
+
+	for _, tc := range []struct {
+		name      string
+		dark      bool
+		themeFn   func(ui.Preferences) *ui.Theme
+		boxColor  color.RGBA
+		forbidBg  color.RGBA
+	}{
+		{
+			name:     "Dark",
+			dark:     true,
+			themeFn:  buildMacDarkTheme,
+			boxColor: color.RGBA{0x52, 0x52, 0x52, 0xFF},
+			forbidBg: color.RGBA{0xF2, 0xF2, 0xF2, 0xFF},
+		},
+		{
+			name:     "Light",
+			dark:     false,
+			themeFn:  buildMacLightTheme,
+			boxColor: color.RGBA{0x17, 0x17, 0x17, 0xFF},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var uiCtx *ui.Context
+			tt := ui.NewTester(func() {
+				if uiCtx == nil {
+					uiCtx = ui.Current()
+					uiCtx.SetTheme(tc.themeFn(ui.Preferences{}))
+				}
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Height(s.Fill),
+					s.Background(canvasSurfaceColor()),
+					s.Padding(20),
+				).Children(func() {
+					ui.Box().Style(
+						s.Width(320),
+						s.Background(assistantBubbleColor()),
+						s.Radius(14),
+						s.Padding(12, 16),
+					).Children(func() {
+						markdown.View(gfmTask, &markdown.Options{Theme: assistantMarkdownTheme})
+					})
+				})
+			}, 400, 180)
+			tt.SetDark(tc.dark)
+			tt.Advance(150 * time.Millisecond)
+
+			img := tt.Image()
+			// Locate the checked checkbox rectangle in the left gutter of the assistant bubble (x in [20, 80]).
+			boxPx, minX, minY, maxX, maxY := countExactColorInRect(img, 20, 20, 80, 120, tc.boxColor)
+			if boxPx < 60 {
+				t.Fatalf("%s GFM checked checkbox (%02X%02X%02X) pixel count too low: got %d (want >=60)",
+					tc.name, tc.boxColor.R, tc.boxColor.G, tc.boxColor.B, boxPx)
+			}
+
+			// Verify crisp bright white checkmark pixels exist INSIDE the checked box bounding rect
+			whiteCheckPx := 0
+			for y := minY; y <= maxY; y++ {
+				for x := minX; x <= maxX; x++ {
+					px := img.RGBAAt(x, y)
+					if px.R >= 235 && px.G >= 235 && px.B >= 235 && px.R == px.G && px.G == px.B {
+						whiteCheckPx++
+					}
+				}
+			}
+			if whiteCheckPx < 8 {
+				t.Fatalf("%s GFM checked checkbox (%d,%d)-(%d,%d) missing high-contrast white checkmark pixels: got %d (want >=8)",
+					tc.name, minX, minY, maxX, maxY, whiteCheckPx)
+			}
+
+			// In Dark mode, strictly forbid #F2F2F2 checkbox background regression in the checkbox gutter
+			if tc.forbidBg.A != 0 {
+				badPx, _, _, _, _ := countExactColorInRect(img, minX, minY, maxX+1, maxY+1, tc.forbidBg)
+				if badPx > 20 {
+					t.Fatalf("Dark GFM checkbox regressed to #F2F2F2 Accent background (%d px inside box)", badPx)
+				}
+			}
+		})
 	}
 }

@@ -48,15 +48,15 @@ func FormatAttachmentStorageSecretPlaceholder(hasSecret bool, masked string) str
 }
 
 // AttachmentStorageStatusBadge returns the right-side section header status pill copy
-// and semantic tone ("emerald" or "muted") per V2.10 D5 / UI&UX spec.
+// and semantic tone ("active" or "muted") per V5.5 monochrome palette spec.
 func AttachmentStorageStatusBadge(cfg *protocol.AttachmentStorageConfigDTO) (label string, tone string) {
 	if cfg != nil && cfg.Source == protocol.AttachmentStorageSourceEnvDefault {
 		return "环境变量默认", "muted"
 	}
 	if cfg != nil && cfg.Driver == protocol.AttachmentStorageDriverS3 {
-		return "使用中 · 对象存储", "emerald"
+		return "使用中 · 对象存储", "active"
 	}
-	return "使用中 · 本地磁盘", "emerald"
+	return "使用中 · 本地磁盘", "active"
 }
 
 // AdminGetAttachmentStorage fetches the effective admin attachment storage configuration.

@@ -85,7 +85,7 @@ type AdminOAuthConnectorAppDTO struct {
 	Name           string `json:"name"`
 	Description    string `json:"description"`
 	Icon           string `json:"icon"`  // 16 scene symbols (default "spark")
-	Color          string `json:"color"` // 11 preset colors (default "emerald")
+	Color          string `json:"color"` // 11 preset colors (default "graphite")
 	MCPEndpointURL string `json:"mcp_endpoint_url"`
 	AllowPrivateIP bool   `json:"allow_private_ip"`
 	ConfigMode     string `json:"config_mode"`  // "auto" | "manual"
@@ -128,7 +128,7 @@ type UpsertAdminOAuthConnectorAppRequest struct {
 	Name                string   `json:"name"`                          // required, 1-40 runes
 	Description         string   `json:"description,omitempty"`         // optional, <= 80 runes
 	Icon                string   `json:"icon,omitempty"`                // ValidBotAvatarIcons, default "spark"
-	Color               string   `json:"color,omitempty"`               // ValidBotAvatarColors, default "emerald"
+	Color               string   `json:"color,omitempty"`               // ValidBotAvatarColors, default "graphite"
 	MCPEndpointURL      string   `json:"mcp_endpoint_url"`              // required Streamable HTTP MCP URL
 	AllowPrivateIP      bool     `json:"allow_private_ip"`              // default false
 	ConfigMode          string   `json:"config_mode,omitempty"`         // "auto" (default) | "manual"

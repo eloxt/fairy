@@ -330,7 +330,7 @@ func connectorSoftBgForColorID(colorID string) s.Color {
 }
 
 // renderConnectorServiceIcon renders a unified dynamic vector badge for V2.6 OAuth connector apps
-// (16 scene symbols + 11 dual-mode calibrated colors) and remote MCP services (emerald link badge).
+// (16 scene symbols + 11 dual-mode calibrated colors) and remote MCP services (neutral graphite link badge).
 // Sizes follow V5.3 §1.2: 32px (r9) in Admin & Settings, 22px (r6) in Bot Inspector, 18px (r5) in Approval cards.
 func renderConnectorServiceIcon(icon, colorID string, boxSize float32) ui.Element {
 	svg := svgLink

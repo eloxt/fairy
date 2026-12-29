@@ -908,10 +908,10 @@ func modalPanelStyle(width, maxHeight float32) s.Attr {
 type botColorPreset struct {
 	ID            string
 	Name          string
-	LightHex      string // Light mode icon & user bubble
-	DarkIconHex   string // Dark mode icon & accent
-	DarkBubbleHex string // Dark mode user bubble & send button
-	DarkBubbleFg  string // Dark mode user bubble text (#F5F5F7 for graphite, #FFFFFF for others)
+	LightHex      string // Light mode bot avatar icon
+	DarkIconHex   string // Dark mode bot avatar icon
+	DarkBubbleHex string // Dark mode calibrated solid fill for swatch/avatar preview
+	DarkBubbleFg  string // Dark mode foreground over DarkBubbleHex (#F2F2F2 for graphite, #FFFFFF for others)
 }
 
 var botColorPresets = []botColorPreset{

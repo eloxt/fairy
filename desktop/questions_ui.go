@@ -474,7 +474,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 				}).
 				Children(func() {
 					ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
-						statusPill("待回答", cobaltBadgeTextColor(), cobaltBadgeBgColor())
+						statusPill("待回答", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 						title := strings.TrimSpace(q.Questions[0].Prompt)
 						if title == "" {
 							title = "补充信息确认"

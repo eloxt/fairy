@@ -1036,7 +1036,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 								s.Hover(s.Background(insetRowHoverColor())),
 								ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
 							).Children(func() {
-								// Left: Radio indicator + DisplayName + emerald "使用中" pill + metadata line
+								// Left: Radio indicator + DisplayName + neutral "使用中" pill + metadata line
 								ui.Row().Style(s.Align(s.Center), s.Gap(12), s.Grow(1), s.MinWidth(0)).Children(func() {
 									radioBtn := ui.ButtonBase().
 										Label("切换主对话模型 " + m.DisplayName).
@@ -3723,9 +3723,9 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							Style(
 								s.Padding(6.5, 15),
 								s.Radius(sh.PillRadius()),
-								s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
-								s.Hover(s.Opacity(0.88)),
-								s.Pressed(s.Scale(0.96)),
+								s.Background(s.Palette.Accent),
+								s.Hover(s.Background(s.Palette.AccentHover)),
+								s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.96)),
 								s.Disabled(s.Opacity(0.35)),
 								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 							).
@@ -3757,7 +3757,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 								}).Style(
 									s.FontSize(12.5),
 									s.FontWeight(s.Medium),
-									s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))),
+									s.TextColor(s.Palette.AccentText),
 								)
 							})
 						saveBtn.Disabled(func() bool { return attSaving.Get() || attTesting.Get() })

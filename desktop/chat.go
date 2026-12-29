@@ -46,6 +46,7 @@ var (
 		LineHeight:          1.60,
 		Link:                s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2")),
 		LinkUnderline:       true,
+		Checkbox:            s.LightDark(s.Hex("#171717"), s.Hex("#525252")),
 		CodeBackground:      inlineCodeBgColor(),
 		InlineCodePadding:   0.25,
 		CodeBlockBackground: codeBlockBgColor(),
@@ -998,7 +999,7 @@ func renderMessageRow(
 
 			// V2.4-A / V2.4.1 Assistant Message:
 			// - Zero empty bubbles before first visible character (native Kage Bot-avatar Shimmer instead)
-			// - Outer right-bottom side actions (Quote + Copy icons) + hover minute timestamp
+			// - Outer right-bottom side actions (Quote + Copy icons; timestamps stay on centered timeline dividers)
 			// - Bottom horizontal web_search citation pills + write-only collapsible receipts + 6-state approval cards
 			shimmerStatusMemo := ui.NewMemo(func() string {
 				liveRun := liveRunForMsg()
