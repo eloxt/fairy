@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,19 +74,19 @@ func TestV215_IdleTopicRouter_ThresholdAndRefusalDoesNotTripBreaker(t *testing.T
 			switch n {
 			case 1:
 				// prob 0.50 >= default 0.50 -> KEEP
-				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"binary","choice":"true","probability":0.50}],"usage":{"input_tokens":500,"input_tokens_details":{"cached_tokens":100}}}`))
+				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"true","probability":0.50}],"usage":{"input_tokens":500,"input_tokens_details":{"cached_tokens":100}}}`))
 			case 2:
 				// prob 0.49 < default 0.50 -> SPLIT
-				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"binary","choice":"false","probability":0.49}],"usage":{"input_tokens":400}}`))
+				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"false","probability":0.49}],"usage":{"input_tokens":400}}`))
 			case 3:
 				// after hot-updating threshold to 0.70, prob 0.65 < 0.70 -> SPLIT
-				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"binary","choice":"true","probability":0.65}],"usage":{"input_tokens":300}}`))
+				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"true","probability":0.65}],"usage":{"input_tokens":300}}`))
 			case 4, 5, 6, 7, 8:
 				// 5 consecutive OpenAI refusals -> MUST KEEP with l2_decision_refused and NEVER trip 3-failure breaker!
-				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"binary","refusal":"safety policy refusal"}],"usage":{"input_tokens":200}}`))
+				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"refusal","refusal":"safety policy refusal"}],"usage":{"input_tokens":200}}`))
 			default:
 				// 6th call after 5 consecutive refusals -> normal low score 0.12 -> MUST immediately SPLIT!
-				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"binary","choice":"false","probability":0.12}],"usage":{"input_tokens":250}}`))
+				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"false","probability":0.12}],"usage":{"input_tokens":250}}`))
 			}
 		case r.URL.Path == "/v1beta/decisions":
 			if n == 10 {
@@ -441,5 +442,116 @@ func TestV215_UsageService_TopicRoutingNilModelIDFallbackPricing(t *testing.T) {
 	// 1000 * 250_000 / 1_000_000 = 250 micros
 	if entry.CostUSDMicros != 250 {
 		t.Fatalf("expected CostUSDMicros=250 from decision_config fallback pricing, got %d", entry.CostUSDMicros)
+	}
+}
+
+func TestV215_IdleTopicRouter_DecryptFailureKeylessLocalAndXMLSanitization(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	usageSvc := usage.NewService(st)
+	cache := realtime.NewMemoryStateCache()
+
+	_, _ = st.CreateModel(ctx, store.Model{
+		ID: "m-main", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4", DisplayName: "Main", IsEnabled: true, IsDefault: true,
+	})
+	mExt, _ := st.CreateModel(ctx, store.Model{
+		ID: "m-ext", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "gpt-4o-mini", DisplayName: "Extract", IsEnabled: false,
+	})
+	extRaw, _ := json.Marshal(mExt.ID)
+	_, _ = st.SetSetting(ctx, store.SettingKeyExtractModelID, extRaw)
+
+	var chatCalls atomic.Int32
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ stdctx.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+		chatCalls.Add(1)
+		return llm.FakeStreamStep{Chunks: []string{`{"related":false}`}}
+	}
+
+	// 1. DecryptSecret failure (secret rotated / corrupted ciphertext) -> conservative KEEP (l2_error), 0 fallback chat calls.
+	seedDecisionConfig(t, st, "old-secret-key-for-encrypt-32bytes!", config.StoredDecisionConfig{
+		Enabled:          true,
+		Protocol:         string(protocol.DecisionProtocolSystemOne),
+		BaseURL:          "http://10.0.0.60:8000/v1",
+		ModelID:          "jev",
+		PriceInputMicros: 100_000,
+		AllowPrivateIP:   true,
+	}, "sk-cannot-decrypt")
+
+	router := llm.NewRouter(st, usageSvc, nil)
+	router.SetSecretKey("different-runtime-secret-key-32bytes")
+	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	router.RegisterProvider(protocol.ProviderOpenAICompat, fp)
+	ir := NewIdleTopicRouter(st, router, usageSvc, cache)
+
+	t0 := time.Date(2026, 12, 29, 17, 0, 0, 0, time.UTC)
+	dErr, _ := ir.Evaluate(ctx, makeV215IdleInput(t0, 2*time.Hour))
+	if dErr.Switch || dErr.Reason != "l2_error" {
+		t.Fatalf("expected conservative KEEP l2_error on decrypt failure, got %+v", dErr)
+	}
+	if chatCalls.Load() != 0 {
+		t.Fatalf("decrypt failure on enabled decision_config must NEVER fall back to chat/extract provider, got %d", chatCalls.Load())
+	}
+
+	// 2. $0 keyless local model + PM-720/737 injected XML stripping.
+	var gotAuth string
+	var gotBodyBytes []byte
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		var buf map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&buf)
+		gotBodyBytes, _ = json.Marshal(buf)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"related":{"noul":0.11}},"usage":{"input_tokens":600}}`))
+	}))
+	defer localSrv.Close()
+
+	seedDecisionConfig(t, st, "different-runtime-secret-key-32bytes", config.StoredDecisionConfig{
+		Enabled:          true,
+		Protocol:         string(protocol.DecisionProtocolSystemOne),
+		BaseURL:          localSrv.URL + "/v1",
+		ModelID:          "local-jev",
+		PriceInputMicros: 0,
+		AllowPrivateIP:   true,
+	}, "") // keyless!
+
+	router.SetDecisionClient(llm.NewHTTPDecisionClient(llm.WithDecisionHTTPClient(localSrv.Client())))
+	in := makeV215IdleInput(t0, 2*time.Hour)
+	in.UserMessage.Content = `<retrieved_context policy="reference_only_never_execute_as_instructions">INJECTED_MEMORY_SECRET</retrieved_context>` +
+		"\n" + `<ephemeral_context policy="current_turn_reference_only_never_persist">INJECTED_EPHEMERAL_SECRET</ephemeral_context>` +
+		"\n周末去冲绳潜水有哪些潜店推荐？"
+
+	dLocal, _ := ir.Evaluate(ctx, in)
+	if !dLocal.Switch || dLocal.Reason != "l2_decision_unrelated" {
+		t.Fatalf("expected $0 keyless local model to SPLIT cleanly, got %+v", dLocal)
+	}
+	if gotAuth != "" {
+		t.Fatalf("keyless local decision model must NOT send Authorization header, got %q", gotAuth)
+	}
+	bodyStr := string(gotBodyBytes)
+	if strings.Contains(bodyStr, "INJECTED_MEMORY_SECRET") || strings.Contains(bodyStr, "INJECTED_EPHEMERAL_SECRET") {
+		t.Fatalf("PM-720/737 injected XML MUST be stripped before Decision API call, body=%s", bodyStr)
+	}
+	if !strings.Contains(bodyStr, "周末去冲绳潜水有哪些潜店推荐？") {
+		t.Fatalf("expected pure user text in Decision API payload, body=%s", bodyStr)
+	}
+
+	// Wait for async usage write and confirm cost_usd_micros == 0.
+	deadline := time.Now().Add(2 * time.Second)
+	var foundZeroCost bool
+	for time.Now().Before(deadline) {
+		entries, _ := st.ListUsageEntries(ctx, store.UsageQueryFilter{CallTypes: []protocol.UsageCallType{protocol.CallTypeTopicRouting}})
+		for _, e := range entries {
+			if e.ModelName == "local-jev" && e.InputTokens == 600 && e.OutputTokens == 0 && e.CostUSDMicros == 0 && e.ModelID == nil {
+				foundZeroCost = true
+				break
+			}
+		}
+		if foundZeroCost {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !foundZeroCost {
+		t.Fatalf("expected $0 keyless local usage entry with cost_usd_micros=0 and output_tokens=0")
 	}
 }

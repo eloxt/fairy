@@ -321,7 +321,7 @@ type rewriteBreakerState struct {
 }
 
 // QueryRewriter performs on-demand same-language query rewriting with:
-//   - strict V2.12 routing (decision_model_id -> extract_model_id compat -> 0ms skip; NEVER falls back to main chat model),
+//   - strict V2.15 routing (explicit extract_model_id / legacy memory_extract_model -> 0ms skip; NEVER falls back to main chat model),
 //   - pure user text extraction (PM-720/PM-723),
 //   - same-language & proper-noun/code preservation guard (PM-694),
 //   - 1500ms hard timeout,
@@ -443,8 +443,8 @@ func (r *QueryRewriter) Rewrite(ctx context.Context, in RewriteInput) RewriteRes
 		return base
 	}
 
-	// Gate 2 (V2.12): Resolve decision_model_id -> extract_model_id(compat).
-	// If neither is configured, skip at 0ms — NEVER fall back to the main chat model.
+	// Gate 2 (V2.15): Resolve explicit extract_model_id (compat: memory_extract_model).
+	// If unconfigured, skip at 0ms — NEVER fall back to the main chat model.
 	model, ok := r.resolveRewriteModel(ctx)
 	if !ok {
 		base.SkippedReason = "no_decision_model"

@@ -2,7 +2,6 @@ package llm
 
 import (
 	"encoding/json"
-	"math"
 	"strings"
 )
 
@@ -244,7 +243,23 @@ func decodeGeminiDecisionResponse(req DecisionRequest, body []byte) (DecisionRes
 
 		switch q.Type {
 		case DecisionQuestionBinary:
-			if rawAns.Noul == nil || !isValidDecisionProb(*rawAns.Noul) {
+			if rawAns.Noul == nil {
+				if blockReason != "" {
+					out.Answers[qName] = DecisionAnswer{
+						Name:             qName,
+						Type:             q.Type,
+						RefusedOrBlocked: true,
+						RefusalReason:    "gemini_block_" + sanitizeDecisionReasonCode(blockReason),
+					}
+					continue
+				}
+				return DecisionResponse{}, &DecisionError{
+					Kind:       DecisionErrParse,
+					SafeDetail: "invalid or missing noul probability",
+					AdminMsg:   "连接失败：上游响应缺少有效的 noul 概率值",
+				}
+			}
+			if !isValidDecisionProb(*rawAns.Noul) {
 				return DecisionResponse{}, &DecisionError{
 					Kind:       DecisionErrParse,
 					SafeDetail: "invalid or missing noul probability",
@@ -257,23 +272,34 @@ func decodeGeminiDecisionResponse(req DecisionRequest, body []byte) (DecisionRes
 			if choice == "" {
 				choice = strings.TrimSpace(rawAns.Value)
 			}
-			if choice == "" {
-				return DecisionResponse{}, &DecisionError{
-					Kind:       DecisionErrParse,
-					SafeDetail: "missing choice value",
-					AdminMsg:   "连接失败：上游响应缺少选择题结果",
+			if choice == "" && blockReason != "" {
+				out.Answers[qName] = DecisionAnswer{
+					Name:             qName,
+					Type:             q.Type,
+					RefusedOrBlocked: true,
+					RefusalReason:    "gemini_block_" + sanitizeDecisionReasonCode(blockReason),
 				}
+				continue
+			}
+			if err := validateDecisionChoiceValue(q, choice); err != nil {
+				return DecisionResponse{}, err
 			}
 			ans.Choice = choice
 		case DecisionQuestionScore:
-			if rawAns.Score == nil || math.IsNaN(*rawAns.Score) || math.IsInf(*rawAns.Score, 0) {
-				return DecisionResponse{}, &DecisionError{
-					Kind:       DecisionErrParse,
-					SafeDetail: "invalid or missing score value",
-					AdminMsg:   "连接失败：上游响应缺少有效的评分值",
+			if rawAns.Score == nil && blockReason != "" {
+				out.Answers[qName] = DecisionAnswer{
+					Name:             qName,
+					Type:             q.Type,
+					RefusedOrBlocked: true,
+					RefusalReason:    "gemini_block_" + sanitizeDecisionReasonCode(blockReason),
 				}
+				continue
 			}
-			ans.Score = *rawAns.Score
+			sc, err := validateDecisionScoreValue(q, rawAns.Score)
+			if err != nil {
+				return DecisionResponse{}, err
+			}
+			ans.Score = sc
 		}
 		out.Answers[qName] = ans
 	}

@@ -604,8 +604,16 @@ func classifyDecisionTransportError(ctx context.Context, err error) error {
 			Cause:      err,
 		}
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) {
+		return &DecisionError{
+			Kind:       DecisionErrNetwork,
+			SafeDetail: "transport canceled",
+			AdminMsg:   "连接失败：请求连接被中断",
+			Cause:      err,
+		}
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
@@ -677,6 +685,45 @@ func validateProbMap(m map[string]float64) (map[string]float64, error) {
 		out[k] = v
 	}
 	return out, nil
+}
+
+func validateDecisionChoiceValue(q DecisionQuestion, choice string) error {
+	if choice == "" {
+		return &DecisionError{
+			Kind:       DecisionErrParse,
+			SafeDetail: "missing choice value",
+			AdminMsg:   "连接失败：上游响应缺少选择题结果",
+		}
+	}
+	for _, opt := range q.Choices {
+		if strings.TrimSpace(opt.Value) == choice {
+			return nil
+		}
+	}
+	return &DecisionError{
+		Kind:       DecisionErrParse,
+		SafeDetail: "choice value not in allowed options",
+		AdminMsg:   "连接失败：上游返回的选择题结果不在候选范围内",
+	}
+}
+
+func validateDecisionScoreValue(q DecisionQuestion, score *float64) (float64, error) {
+	if score == nil || math.IsNaN(*score) || math.IsInf(*score, 0) {
+		return 0, &DecisionError{
+			Kind:       DecisionErrParse,
+			SafeDetail: "invalid or missing score value",
+			AdminMsg:   "连接失败：上游响应缺少有效的评分值",
+		}
+	}
+	maxScore := float64(len(q.ScoreLevels))
+	if *score < 0 || *score > maxScore {
+		return 0, &DecisionError{
+			Kind:       DecisionErrParse,
+			SafeDetail: "score value out of allowed scale bounds",
+			AdminMsg:   "连接失败：上游返回的评分超出量表范围",
+		}
+	}
+	return *score, nil
 }
 
 func decisionInputAsString(req DecisionRequest) (string, error) {

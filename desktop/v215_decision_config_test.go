@@ -424,3 +424,253 @@ func TestHeadlessV215_AdminDecisionConfigFullFlowAndVisualShots(t *testing.T) {
 		t.Fatalf("unexpected StaticEffects (%d): %v", len(se), se)
 	}
 }
+
+func TestHeadlessV215_CustomBaseURLHydrationPriceValidationAndCrossTargetError(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		putReqs  []protocol.UpdateDecisionConfigRequest
+		testReqs []protocol.TestDecisionConfigRequest
+		serverCfg = protocol.DecisionConfigDTO{
+			Enabled:          true,
+			Protocol:         protocol.DecisionProtocolSystemOne,
+			BaseURL:          "https://custom.gateway.example/v1",
+			HasAPIKey:        true,
+			APIKeyMasked:     "sk-****4321",
+			ModelID:          "jev",
+			PriceInputMicros: 100_000,
+			AllowPrivateIP:   false,
+		}
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/decision-config":
+			var req protocol.UpdateDecisionConfigRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			putReqs = append(putReqs, req)
+			// Simulate backend same-origin guard rejecting changed target with empty API key.
+			if strings.TrimSpace(req.APIKey) == "" && (req.Protocol != serverCfg.Protocol || strings.TrimSpace(req.BaseURL) != serverCfg.BaseURL || req.AllowPrivateIP != serverCfg.AllowPrivateIP) {
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrValidation, "修改协议、接口地址或内网访问开关后，出于安全原因请重新填写 API Key", nil))
+				return
+			}
+			now := time.Now().UTC()
+			serverCfg.Enabled = req.Enabled
+			serverCfg.Protocol = req.Protocol
+			serverCfg.BaseURL = strings.TrimSpace(req.BaseURL)
+			serverCfg.ModelID = strings.TrimSpace(req.ModelID)
+			if req.PriceInputMicros != nil {
+				serverCfg.PriceInputMicros = *req.PriceInputMicros
+			}
+			serverCfg.AllowPrivateIP = req.AllowPrivateIP
+			serverCfg.UpdatedAt = &now
+			dto := serverCfg
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(protocol.OK(dto))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/decision-config/test":
+			var req protocol.TestDecisionConfigRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			testReqs = append(testReqs, req)
+			mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrValidation, "修改协议、接口地址或内网访问开关后，出于安全原因请重新填写 API Key", nil))
+
+		default:
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v215_p26_ui.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v215-p26", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "admin-1",
+		Email:    "owner@fairy.test",
+		Nickname: "Owner",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	app.Gate.Set(model.GateReady)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 1680)
+	uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Frame()
+
+	// 1. Async hydration of custom Base URL with System One MUST NOT be overwritten by protocol watch (and emits 0 PUTs).
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		app.RunOnUI(func() {
+			cp := model.CloneDecisionConfigDTO(&serverCfg)
+			app.AdminDecisionConfig.Set(cp)
+		})
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	hydrated := false
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("https://custom.gateway.example/v1") && tt.HasText("已启用 · System One") {
+			hydrated = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !hydrated {
+		t.Fatalf("expected async hydrated custom Base URL to remain intact, texts=%v", tt.Texts())
+	}
+	for i := 0; i < 6; i++ {
+		tt.Frame()
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("https://custom.gateway.example/v1") {
+		t.Fatalf("protocol watch overwrote async hydrated custom Base URL! texts=%v", tt.Texts())
+	}
+	mu.Lock()
+	if len(putReqs) != 0 || len(testReqs) != 0 {
+		mu.Unlock()
+		t.Fatalf("passive hydration emitted unexpected writes: put=%d test=%d", len(putReqs), len(testReqs))
+	}
+	mu.Unlock()
+
+	replaceInput := func(label, text string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("focus %q: %v", label, err)
+		}
+		tt.Key(ui.Cmd, ui.KeyA)
+		tt.Key(0, ui.KeyBackspace)
+		if text != "" {
+			tt.Type(text)
+		}
+		tt.Frame()
+	}
+
+	// 2. Price validation: "-1" and "abc" show inline error and emit 0 PUT; "" sends nil; "0" sends &0.
+	for _, badPrice := range []string{"-1", "abc"} {
+		replaceInput("决策模型输入单价", badPrice)
+		if err := tt.Click("保存"); err != nil {
+			t.Fatalf("click 保存 (%s): %v", badPrice, err)
+		}
+		tt.Frame()
+		if !tt.HasText("保存失败：输入单价必须为非负美元数值（$/1M）") {
+			t.Fatalf("expected validation error for price=%q, texts=%v", badPrice, tt.Texts())
+		}
+	}
+	mu.Lock()
+	if len(putReqs) != 0 {
+		mu.Unlock()
+		t.Fatalf("invalid price inputs must not emit PUT, got %d", len(putReqs))
+	}
+	mu.Unlock()
+
+	// Empty price "" -> sends PriceInputMicros == nil!
+	replaceInput("决策模型输入单价", "")
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存 (empty price): %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		n := len(putReqs)
+		mu.Unlock()
+		if n >= 1 && tt.HasText("已保存") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(putReqs) != 1 || putReqs[0].PriceInputMicros != nil {
+		mu.Unlock()
+		t.Fatalf("empty price input must send PriceInputMicros=nil, got %+v", putReqs)
+	}
+	mu.Unlock()
+
+	// Explicit "0" -> sends *PriceInputMicros == 0!
+	replaceInput("决策模型输入单价", "0")
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存 (0 price): %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		n := len(putReqs)
+		mu.Unlock()
+		if n >= 2 && tt.HasText("已保存") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(putReqs) != 2 || putReqs[1].PriceInputMicros == nil || *putReqs[1].PriceInputMicros != 0 {
+		mu.Unlock()
+		t.Fatalf("explicit 0 price input must send *PriceInputMicros=0, got %+v", putReqs)
+	}
+	mu.Unlock()
+
+	// 3. Changing Base URL with empty API key triggers 400 inline red notice on both Test and Save.
+	replaceInput("决策模型 Base URL", "https://other.gateway.example/v1")
+	if err := tt.Click("测试连接"); err != nil {
+		t.Fatalf("click 测试连接 (cross-target): %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("修改协议、接口地址或内网访问开关后，出于安全原因请重新填写 API Key") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("修改协议、接口地址或内网访问开关后，出于安全原因请重新填写 API Key") {
+		t.Fatalf("expected 400 red banner on cross-target test with empty key, texts=%v", tt.Texts())
+	}
+
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存 (cross-target): %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("保存失败：修改协议、接口地址或内网访问开关后，出于安全原因请重新填写 API Key") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("保存失败：修改协议、接口地址或内网访问开关后，出于安全原因请重新填写 API Key") {
+		t.Fatalf("expected 400 inline save failure on cross-target save with empty key, texts=%v", tt.Texts())
+	}
+
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites (%d): %v", len(ow), ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked (%d): %v", len(ut), ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects (%d): %v", len(se), se)
+	}
+}

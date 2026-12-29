@@ -128,9 +128,11 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	if opts.DiscoveryHTTPClient != nil {
 		adminSvc.SetDiscoveryHTTPClient(opts.DiscoveryHTTPClient)
 	}
-	if opts.DecisionClient != nil {
-		adminSvc.SetDecisionClient(opts.DecisionClient)
+	sharedDecisionClient := opts.DecisionClient
+	if sharedDecisionClient == nil {
+		sharedDecisionClient = llm.NewHTTPDecisionClient()
 	}
+	adminSvc.SetDecisionClient(sharedDecisionClient)
 	envSSRFPolicy := ResolveOutboundSSRFEnvPreset(cfg, logger)
 	adminSvc.SetOutboundSSRFEnvPreset(envSSRFPolicy)
 	initCtx, cancelInit := context.WithTimeout(context.Background(), 5*time.Second)
@@ -220,9 +222,9 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	router := opts.LLMRouter
 	if router == nil {
 		router = llm.NewRouter(st, usageSvc, nil)
-	}
-	if opts.DecisionClient != nil {
-		router.SetDecisionClient(opts.DecisionClient)
+		router.SetDecisionClient(sharedDecisionClient)
+	} else if opts.DecisionClient != nil {
+		router.SetDecisionClient(sharedDecisionClient)
 	}
 	router.SetSecretKey(cfg.JWTSecret)
 	router.SetStateCache(cache)

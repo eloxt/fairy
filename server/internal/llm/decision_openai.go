@@ -2,7 +2,6 @@ package llm
 
 import (
 	"encoding/json"
-	"math"
 	"strings"
 )
 
@@ -238,23 +237,16 @@ func decodeOpenAIDecisionResponse(req DecisionRequest, body []byte) (DecisionRes
 			if choice == "" {
 				choice = strings.TrimSpace(rawAns.Value)
 			}
-			if choice == "" {
-				return DecisionResponse{}, &DecisionError{
-					Kind:       DecisionErrParse,
-					SafeDetail: "missing choice value",
-					AdminMsg:   "连接失败：上游响应缺少选择题结果",
-				}
+			if err := validateDecisionChoiceValue(q, choice); err != nil {
+				return DecisionResponse{}, err
 			}
 			ans.Choice = choice
 		case DecisionQuestionScore:
-			if rawAns.Score == nil || math.IsNaN(*rawAns.Score) || math.IsInf(*rawAns.Score, 0) {
-				return DecisionResponse{}, &DecisionError{
-					Kind:       DecisionErrParse,
-					SafeDetail: "invalid or missing score value",
-					AdminMsg:   "连接失败：上游响应缺少有效的评分值",
-				}
+			sc, err := validateDecisionScoreValue(q, rawAns.Score)
+			if err != nil {
+				return DecisionResponse{}, err
 			}
-			ans.Score = *rawAns.Score
+			ans.Score = sc
 		}
 		out.Answers[qName] = ans
 	}

@@ -1237,7 +1237,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}(req, myEmbGen, startUID, sessCtx)
 	}
 
-	// === Main Models Page Layout: 3 Independent Inset Groups (24px spacing, 0 full-width dividers) ===
+	// === Main Models Page Layout: 4 Independent Inset Groups (24px spacing, 0 full-width dividers) ===
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Text("模型").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
@@ -1705,10 +1705,14 @@ func renderAdminModelsTab(sh *ShellUI) {
 								decSaveErrNote.Set("保存失败：请填写模型 ID")
 								return
 							}
-							priceIn, pErr := parseUSDPerMillionToMicros(decPriceUSD.Peek())
-							if pErr != nil || priceIn < 0 {
-								decSaveErrNote.Set("保存失败：输入单价必须为非负美元数值（$/1M）")
-								return
+							var priceInPtr *int64
+							if rawPrice := strings.TrimSpace(decPriceUSD.Peek()); rawPrice != "" {
+								priceIn, pErr := parseUSDPerMillionToMicros(rawPrice)
+								if pErr != nil || priceIn < 0 {
+									decSaveErrNote.Set("保存失败：输入单价必须为非负美元数值（$/1M）")
+									return
+								}
+								priceInPtr = &priceIn
 							}
 							proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Peek()))
 							if !proto.IsValid() {
@@ -1720,7 +1724,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 								BaseURL:          strings.TrimSpace(decBaseURL.Peek()),
 								APIKey:           strings.TrimSpace(decAPIKey.Peek()),
 								ModelID:          modelID,
-								PriceInputMicros: &priceIn,
+								PriceInputMicros: priceInPtr,
 								AllowPrivateIP:   decAllowPrivate.Peek(),
 							}
 							decSaveGen++

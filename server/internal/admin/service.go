@@ -181,6 +181,7 @@ func NewService(st store.Store, authSvc *auth.Service, usageSvc *usage.Service, 
 		authSvc:               authSvc,
 		usageSvc:              usageSvc,
 		bus:                   bus,
+		decisionClient:        llm.NewHTTPDecisionClient(),
 		outboundSSRFEnvPreset: ssrfguard.DefaultOutboundPolicy(),
 		nowFn:                 time.Now,
 	}

@@ -165,6 +165,7 @@ func TestV215_OpenAIDecisions_BatchRefusalAndUsage(t *testing.T) {
 				Instructions: "Rate urgency",
 				ScoreLevels: []DecisionScoreLevel{
 					{Label: "low", Description: "Not urgent"},
+					{Label: "medium", Description: "Soon"},
 					{Label: "high", Description: "Immediate"},
 				},
 			},
@@ -547,5 +548,179 @@ func TestV215_DecisionClient_SSRFAndNoRedirect(t *testing.T) {
 	}
 	if evilHits.Load() != 0 {
 		t.Fatalf("redirect target must receive 0 requests, got %d", evilHits.Load())
+	}
+}
+
+type decisionRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f decisionRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// P1-1 regression: transport returning wrapped context.Canceled while caller ctx is NOT canceled
+// MUST return non-nil *DecisionError (Kind == DecisionErrNetwork), NEVER nil.
+func TestV215_DecisionClient_TransportCanceledWithActiveCtxReturnsNetworkError(t *testing.T) {
+	httpClient := &http.Client{
+		Transport: decisionRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return nil, errors.Join(errors.New("http2 stream reset"), context.Canceled)
+		}),
+	}
+	dc := NewHTTPDecisionClient(WithDecisionHTTPClient(httpClient))
+
+	// Active caller context -> must return non-nil DecisionErrNetwork.
+	_, err := dc.Decide(context.Background(), DecisionRequest{
+		Config: DecisionRuntimeConfig{
+			Protocol:       protocol.DecisionProtocolOpenAI,
+			BaseURL:        "http://127.0.0.1:9999/v1",
+			ModelID:        "gpt-5-decision-mini",
+			AllowPrivateIP: true,
+		},
+		InputText: "hello",
+		Questions: []DecisionQuestion{{Name: "related", Type: DecisionQuestionBinary, Instructions: "check"}},
+	})
+	if err == nil {
+		t.Fatalf("expected non-nil DecisionError when transport cancels with active ctx, got nil")
+	}
+	var decErr *DecisionError
+	if !errors.As(err, &decErr) || decErr.Kind != DecisionErrNetwork {
+		t.Fatalf("expected DecisionErrNetwork, got %T %v", err, err)
+	}
+
+	// Caller-canceled context -> returns context.Canceled.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, errCanceled := dc.Decide(canceledCtx, DecisionRequest{
+		Config: DecisionRuntimeConfig{
+			Protocol:       protocol.DecisionProtocolOpenAI,
+			BaseURL:        "http://127.0.0.1:9999/v1",
+			ModelID:        "gpt-5-decision-mini",
+			AllowPrivateIP: true,
+		},
+		InputText: "hello",
+		Questions: []DecisionQuestion{{Name: "related", Type: DecisionQuestionBinary, Instructions: "check"}},
+	})
+	if !errors.Is(errCanceled, context.Canceled) {
+		t.Fatalf("expected context.Canceled for caller-canceled ctx, got %v", errCanceled)
+	}
+}
+
+// P2-2 regression: Gemini HTTP 200 with prompt_feedback.block_reason AND empty answer object placeholders {}.
+func TestV215_GeminiDecisions_BlockReasonWithEmptyAnswerPlaceholder(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"prompt_feedback":{"block_reason":"SAFETY"},
+			"answers":{"related":{},"category":{},"quality":{}},
+			"usage":{"total_input_tokens":140}
+		}`))
+	}))
+	defer srv.Close()
+
+	dc := NewHTTPDecisionClient(WithDecisionHTTPClient(srv.Client()))
+	resp, err := dc.Decide(context.Background(), DecisionRequest{
+		Config: DecisionRuntimeConfig{
+			Protocol:       protocol.DecisionProtocolGemini,
+			BaseURL:        srv.URL + "/v1beta",
+			APIKey:         "gemini-key",
+			ModelID:        "gemini-decision-1",
+			AllowPrivateIP: true,
+		},
+		InputText: "test",
+		Questions: []DecisionQuestion{
+			{Name: "related", Type: DecisionQuestionBinary, Instructions: "is related"},
+			{Name: "category", Type: DecisionQuestionChoice, Instructions: "pick", Choices: []DecisionChoiceOption{{Value: "a"}, {Value: "b"}}},
+			{Name: "quality", Type: DecisionQuestionScore, Instructions: "rate", ScoreLevels: []DecisionScoreLevel{{Label: "1"}, {Label: "2"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected nil error on Gemini 200 block_reason + empty placeholder answers, got %v", err)
+	}
+	for _, name := range []string{"related", "category", "quality"} {
+		ans, ok := resp.Answers[name]
+		if !ok || !ans.RefusedOrBlocked {
+			t.Fatalf("question %q expected RefusedOrBlocked=true, got %+v (ok=%v)", name, ans, ok)
+		}
+	}
+}
+
+// P2-3 regression: choice whitelist and score scale bounds enforced across all 3 protocols.
+func TestV215_DecisionClient_ChoiceWhitelistAndScoreScaleBounds(t *testing.T) {
+	protocols := []struct {
+		proto      protocol.DecisionProtocol
+		badChoice  string
+		badScoreLo string
+		badScoreHi string
+		goodBody   string
+	}{
+		{
+			proto:      protocol.DecisionProtocolOpenAI,
+			badChoice:  `{"answers":[{"name":"cat","type":"choice","choice":"invented"},{"name":"rate","type":"score","score":2}]}`,
+			badScoreLo: `{"answers":[{"name":"cat","type":"choice","choice":"a"},{"name":"rate","type":"score","score":-0.5}]}`,
+			badScoreHi: `{"answers":[{"name":"cat","type":"choice","choice":"a"},{"name":"rate","type":"score","score":4}]}`,
+			goodBody:   `{"answers":[{"name":"cat","type":"choice","choice":"b"},{"name":"rate","type":"score","score":3}]}`,
+		},
+		{
+			proto:      protocol.DecisionProtocolSystemOne,
+			badChoice:  `{"answers":{"cat":{"choice":"invented"},"rate":{"score":2}}}`,
+			badScoreLo: `{"answers":{"cat":{"choice":"a"},"rate":{"score":-1}}}`,
+			badScoreHi: `{"answers":{"cat":{"choice":"a"},"rate":{"score":3.1}}}`,
+			goodBody:   `{"answers":{"cat":{"choice":"a"},"rate":{"score":0}}}`,
+		},
+		{
+			proto:      protocol.DecisionProtocolGemini,
+			badChoice:  `{"answers":{"cat":{"choice":"invented"},"rate":{"score":2}}}`,
+			badScoreLo: `{"answers":{"cat":{"choice":"a"},"rate":{"score":-0.1}}}`,
+			badScoreHi: `{"answers":{"cat":{"choice":"a"},"rate":{"score":99}}}`,
+			goodBody:   `{"answers":{"cat":{"choice":"b"},"rate":{"score":2.5}}}`,
+		},
+	}
+
+	questions := []DecisionQuestion{
+		{Name: "cat", Type: DecisionQuestionChoice, Instructions: "pick", Choices: []DecisionChoiceOption{{Value: "a"}, {Value: "b"}}},
+		{Name: "rate", Type: DecisionQuestionScore, Instructions: "score", ScoreLevels: []DecisionScoreLevel{{Label: "low"}, {Label: "mid"}, {Label: "high"}}},
+	}
+
+	for _, tc := range protocols {
+		t.Run(string(tc.proto), func(t *testing.T) {
+			var payload string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(payload))
+			}))
+			defer srv.Close()
+
+			dc := NewHTTPDecisionClient(WithDecisionHTTPClient(srv.Client()))
+			call := func(body string) (DecisionResponse, error) {
+				payload = body
+				return dc.Decide(context.Background(), DecisionRequest{
+					Config: DecisionRuntimeConfig{
+						Protocol:       tc.proto,
+						BaseURL:        srv.URL,
+						ModelID:        "test-model",
+						AllowPrivateIP: true,
+					},
+					InputText: "sample",
+					Questions: questions,
+				})
+			}
+
+			for name, bad := range map[string]string{
+				"badChoice":  tc.badChoice,
+				"badScoreLo": tc.badScoreLo,
+				"badScoreHi": tc.badScoreHi,
+			} {
+				_, err := call(bad)
+				var decErr *DecisionError
+				if !errors.As(err, &decErr) || decErr.Kind != DecisionErrParse {
+					t.Fatalf("%s/%s expected DecisionErrParse, got %v", tc.proto, name, err)
+				}
+			}
+
+			resp, err := call(tc.goodBody)
+			if err != nil {
+				t.Fatalf("%s/goodBody unexpected error: %v", tc.proto, err)
+			}
+			if resp.Answers["cat"].Choice != "a" && resp.Answers["cat"].Choice != "b" {
+				t.Fatalf("unexpected choice: %+v", resp.Answers["cat"])
+			}
+		})
 	}
 }

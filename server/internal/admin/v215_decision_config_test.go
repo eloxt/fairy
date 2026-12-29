@@ -446,3 +446,97 @@ func TestV215_Handler_LegacyDecisionModelIDAllowedWithDisallowUnknownFields(t *t
 	var appErr *httpx.AppError
 	_ = appErr
 }
+
+func TestV215_DecisionConfig_RBACSameHostDiffPathEmptyBodyAndRealTimeout(t *testing.T) {
+	ctx := context.Background()
+	env := setupAdminSystemPromptTest(t)
+
+	// 1. Non-admin member MUST receive 403 on GET/PUT /v1/admin/decision-config and POST /test.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/v1/admin/decision-config", ""},
+		{http.MethodPut, "/v1/admin/decision-config", `{"enabled":false,"protocol":"openai_decisions"}`},
+		{http.MethodPost, "/v1/admin/decision-config/test", `{}`},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+env.userToken)
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("non-admin %s %s expected 403, got %d: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Same host, different path (/v1 vs /v2) with empty API key MUST fail 400!
+	var probeHits int
+	var probeMode = "ok"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probeHits++
+		if probeMode == "timeout" {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(5 * time.Second):
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"is_true":{"noul":0.97}},"usage":{"input_tokens":20}}`))
+	}))
+	defer upstream.Close()
+
+	svc, _, _ := newV215AdminSvc(t, llm.NewHTTPDecisionClient(llm.WithDecisionHTTPClient(upstream.Client())))
+	_, err := svc.UpdateDecisionConfig(ctx, protocol.UpdateDecisionConfigRequest{
+		Enabled:        true,
+		Protocol:       protocol.DecisionProtocolSystemOne,
+		BaseURL:        upstream.URL + "/v1",
+		APIKey:         "sk-same-host-path-secret",
+		ModelID:        "jev",
+		AllowPrivateIP: true,
+	})
+	if err != nil {
+		t.Fatalf("seed decision_config: %v", err)
+	}
+	allowTrue := true
+	if _, err := svc.UpdateDecisionConfig(ctx, protocol.UpdateDecisionConfigRequest{
+		Enabled:        true,
+		Protocol:       protocol.DecisionProtocolSystemOne,
+		BaseURL:        upstream.URL + "/v2",
+		APIKey:         "",
+		ModelID:        "jev",
+		AllowPrivateIP: true,
+	}); err == nil {
+		t.Fatalf("PUT with same host but different path + empty API key MUST fail 400")
+	}
+	if _, err := svc.TestDecisionConfig(ctx, protocol.TestDecisionConfigRequest{
+		Protocol:       protocol.DecisionProtocolSystemOne,
+		BaseURL:        upstream.URL + "/v2",
+		APIKey:         "",
+		ModelID:        "jev",
+		AllowPrivateIP: &allowTrue,
+	}); err == nil {
+		t.Fatalf("POST /test with same host but different path + empty API key MUST fail 400")
+	}
+
+	// 3. Empty request body {} probes the saved config cleanly!
+	emptyResp, err := svc.TestDecisionConfig(ctx, protocol.TestDecisionConfigRequest{})
+	if err != nil || !emptyResp.OK || emptyResp.Probability != 0.97 || probeHits != 1 {
+		t.Fatalf("empty {} TestDecisionConfig expected OK prob=0.97 hits=1, got resp=%+v err=%v hits=%d", emptyResp, err, probeHits)
+	}
+
+	// 4. Real upstream timeout returns OK=false with sanitized timeout message.
+	probeMode = "timeout"
+	shortCtx, cancel := context.WithTimeout(ctx, 120*time.Millisecond)
+	defer cancel()
+	timeoutResp, err := svc.TestDecisionConfig(shortCtx, protocol.TestDecisionConfigRequest{})
+	if err != nil {
+		t.Fatalf("expected sanitized 200 OK=false on upstream timeout, got err=%v", err)
+	}
+	if timeoutResp.OK || !strings.Contains(timeoutResp.Message, "超时") {
+		t.Fatalf("expected OK=false with timeout message, got %+v", timeoutResp)
+	}
+}

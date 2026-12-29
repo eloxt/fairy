@@ -43,11 +43,11 @@ func TestV215_DecisionAPI_EndToEndConfigTestRoutingUsageAndDeleteCompat(t *testi
 
 		// Distinguish test probe ("1 + 1 = 2") from idle topic routing ("related")
 		if inputStr, _ := body["input"].(string); strings.Contains(inputStr, "1 + 1 = 2") {
-			_, _ = w.Write([]byte(`{"answers":[{"name":"is_true","type":"binary","choice":"true","probability":0.99}],"usage":{"input_tokens":30}}`))
+			_, _ = w.Write([]byte(`{"answers":[{"name":"is_true","type":"predicate","choice":"true","probability":0.99}],"usage":{"input_tokens":30}}`))
 			return
 		}
 		// Topic routing decision -> unrelated (0.18 < 0.50 -> SPLIT)
-		_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"binary","choice":"false","probability":0.18}],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":200}}}`))
+		_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"false","probability":0.18}],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":200}}}`))
 	}))
 	defer decisionUpstream.Close()
 
@@ -280,5 +280,39 @@ func TestV215_DecisionAPI_EndToEndConfigTestRoutingUsageAndDeleteCompat(t *testi
 	}
 	if !foundTopicRouting {
 		t.Fatalf("expected ByCallType to include topic_routing, got %+v", usageSummary.ByCallType)
+	}
+
+	// 4-way accounting identity: Total == sum(ByCallGroup) == sum(ByCallType) == sum(ByModel).
+	sumSummary := func(items []protocol.TokenUsageSummary) protocol.TokenUsageSummary {
+		var acc protocol.TokenUsageSummary
+		for _, it := range items {
+			acc.RequestCount += it.RequestCount
+			acc.InputTokens += it.InputTokens
+			acc.CacheWriteTokens += it.CacheWriteTokens
+			acc.CacheReadTokens += it.CacheReadTokens
+			acc.OutputTokens += it.OutputTokens
+			acc.CostUSDMicros += it.CostUSDMicros
+		}
+		if denom := acc.InputTokens + acc.CacheReadTokens; denom > 0 {
+			acc.CacheHitRate = float64(acc.CacheReadTokens) / float64(denom)
+		}
+		return acc
+	}
+	var groupSums, typeSums, modelSums []protocol.TokenUsageSummary
+	for _, r := range usageSummary.ByCallGroup {
+		groupSums = append(groupSums, r.Summary)
+	}
+	for _, r := range usageSummary.ByCallType {
+		typeSums = append(typeSums, r.Summary)
+	}
+	for _, r := range usageSummary.ByModel {
+		modelSums = append(modelSums, r.Summary)
+	}
+	sg := sumSummary(groupSums)
+	st := sumSummary(typeSums)
+	sm := sumSummary(modelSums)
+	if usageSummary.Total != sg || usageSummary.Total != st || usageSummary.Total != sm {
+		t.Fatalf("4-way usage aggregation mismatch:\nTotal:       %+v\nByCallGroup: %+v\nByCallType:  %+v\nByModel:     %+v",
+			usageSummary.Total, sg, st, sm)
 	}
 }
