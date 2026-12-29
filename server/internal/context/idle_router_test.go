@@ -436,8 +436,8 @@ func TestIdleTopicRouter_L1P5_WorksWithoutExtractModel_AndNeverFallsBackToMainMo
 		UserMessage:   store.Message{ID: "u-9", Seq: 9, Content: "周末去杭州旅游有什么建议？"},
 		Now:           t0,
 	})
-	if dec2h.Switch || dec2h.Reason != "l2_no_extract_model" || anyLLMCalls.Load() != 0 {
-		t.Fatalf("expected l2_no_extract_model with 0 main model calls, got dec=%+v calls=%d", dec2h, anyLLMCalls.Load())
+	if dec2h.Switch || dec2h.Reason != "l2_no_decision_model" || anyLLMCalls.Load() != 0 {
+		t.Fatalf("expected l2_no_decision_model with 0 main model calls, got dec=%+v calls=%d", dec2h, anyLLMCalls.Load())
 	}
 
 	// 2. 26h idle without extract_model_id -> 0ms deterministic P5 SWITCH, still 0 LLM calls!

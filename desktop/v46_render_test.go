@@ -232,7 +232,7 @@ func TestHeadlessV46_SettingsAndAdminInsetGroupedPureUSDDualMode(t *testing.T) {
 		sh.ActiveRoute.Set(RouteAdmin)
 		sh.AdminTab.Set(AdminTabModels)
 		tt.Frame()
-		for _, want := range []string{"模型", "对话模型", "+ 添加模型", "Claude Sonnet 4", "使用中", "GPT-4o mini", "启用", "后台任务模型", "记忆提取模型", "上下文压缩模型", "全局向量检索模型（Embedding）", "OpenAI Embedding 3 Small", "编辑配置…"} {
+		for _, want := range []string{"模型", "对话模型", "+ 添加模型", "Claude Sonnet 4", "使用中", "GPT-4o mini", "启用", "辅助模型", "决策模型", "记忆提取模型", "上下文压缩模型", "全局向量检索模型（Embedding）", "OpenAI Embedding 3 Small", "编辑配置…"} {
 			if !tt.HasText(want) {
 				t.Fatalf("[%s] Admin Models missing %q, texts=%v", mode, want, tt.Texts())
 			}

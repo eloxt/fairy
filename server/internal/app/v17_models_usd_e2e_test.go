@@ -118,9 +118,9 @@ func TestV17_E2E_Discover_Lookup_SingleActiveModel_BackgroundDecoupling_AndPureU
 			Chunks: []string{`{"summary":"Compact summary via saved inactive Gemini.","key_entities":["Fairy"]}`},
 			Usage:  llm.TokenUsage{InputTokens: 1_000_000, OutputTokens: 100_000},
 		},
-		// Step 3: topic_compact after clearing context_compact_model_id -> follows active main model
+		// Step 3: topic_compact after clearing context_compact_model_id -> borrows configured extract_model_id (V2.12)
 		llm.FakeStreamStep{
-			Chunks: []string{`{"summary":"Compact summary via active main model.","key_entities":["Main"]}`},
+			Chunks: []string{`{"summary":"Compact summary via borrowed extract model.","key_entities":["Extract"]}`},
 			Usage:  llm.TokenUsage{InputTokens: 100_000, OutputTokens: 50_000},
 		},
 	)
@@ -447,7 +447,7 @@ func TestV17_E2E_Discover_Lookup_SingleActiveModel_BackgroundDecoupling_AndPureU
 		t.Fatalf("expected exactly 1 enabled model (%s) in /v1/models, got %+v", extractModel.ID, userModels)
 	}
 
-	// Clear context_compact_model_id -> "" (follow active main model, which is now extractModel)
+	// Clear context_compact_model_id -> "" (V2.12: topic_compact borrows configured extract_model_id = extractModel)
 	empty := ""
 	resp, raw = env.doJSON(t, http.MethodPatch, "/v1/admin/settings", ownerToken, protocol.UpdateSystemSettingsRequest{
 		ContextCompactModelID: &empty,
@@ -462,7 +462,7 @@ func TestV17_E2E_Discover_Lookup_SingleActiveModel_BackgroundDecoupling_AndPureU
 		t.Fatalf("delete unreferenced inactive compactModel status=%d body=%s", resp.StatusCode, raw)
 	}
 
-	// Run a 3rd background topic_compact job -> must follow current active model (gpt-4o-mini)!
+	// Run a 3rd background topic_compact job -> must borrow configured extract_model_id (gpt-4o-mini)!
 	seg2, _ := memStore.CreateTopicSegment(ctx, store.TopicSegment{
 		ID:       uuid.NewString(),
 		BotID:    bot.ID,

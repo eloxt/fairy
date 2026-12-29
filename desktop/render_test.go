@@ -817,10 +817,10 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 		t.Fatalf("expected restore API called for u-rej, got %q", rid)
 	}
 
-	// PM #5 & V4.6 Models tab -> 3 Inset Groups (Chat excludes ProviderEmbedding + has 编辑; Background task models; Embedding modal with switch warning)
+	// PM #5 & V5.7 Models tab -> 3 Inset Groups (Chat excludes ProviderEmbedding + has 编辑; Auxiliary models 3 slots; Embedding modal)
 	sh.AdminTab.Set(AdminTabModels)
 	tt.Frame()
-	if !tt.HasText("对话模型") || !tt.HasText("后台任务模型") || !tt.HasText("全局向量检索模型（Embedding）") {
+	if !tt.HasText("对话模型") || !tt.HasText("辅助模型") || !tt.HasText("决策模型") || !tt.HasText("全局向量检索模型（Embedding）") {
 		t.Fatalf("expected three distinct sections in Admin Models tab, texts=%v", tt.Texts())
 	}
 	if tt.HasText("Legacy Embedding Hidden") {
@@ -1160,12 +1160,12 @@ func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T)
 		t.Fatalf("expected Inspector auto-collapsed when window width < 1080px")
 	}
 
-	// 2. V4.6: Background task models live in Admin Models tab; System Settings submits pure MemoryBudget
+	// 2. V5.7: Auxiliary models (3 slots) live in Admin Models tab; System Settings submits pure MemoryBudget
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabModels)
 	tt.Frame()
-	if !tt.HasText("后台任务模型") || !tt.HasText("记忆提取模型") || !tt.HasText("上下文压缩模型") || !tt.HasText("GPT-4o Mini") || !tt.HasText("Claude Sonnet 4") {
-		t.Fatalf("expected Admin Models tab hydrated with extract/compact model selects, texts=%v", tt.Texts())
+	if !tt.HasText("辅助模型") || !tt.HasText("决策模型") || !tt.HasText("记忆提取模型") || !tt.HasText("上下文压缩模型") || !tt.HasText("GPT-4o Mini") || !tt.HasText("Claude Sonnet 4") {
+		t.Fatalf("expected Admin Models tab hydrated with decision/extract/compact model selects, texts=%v", tt.Texts())
 	}
 
 	sh.AdminTab.Set(AdminTabSystem)
@@ -1400,7 +1400,7 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 	if err := tt.Click("上下文压缩模型"); err != nil {
 		t.Fatalf("open compact model select: %v", err)
 	}
-	if err := tt.Click("跟随当前主对话模型（GPT-4o Mini）"); err != nil {
+	if err := tt.Click("未单独指定（压缩跟随主模型 / 后台摘要不回退主模型）"); err != nil {
 		t.Fatalf("pick default compact model: %v", err)
 	}
 
@@ -1419,14 +1419,16 @@ func TestHeadlessV3P1_AdminSystemResetModelsToDefaultAndValidation(t *testing.T)
 	reqs := append([]protocol.UpdateSystemSettingsRequest(nil), patchReqs...)
 	mu.Unlock()
 	if len(reqs) < 2 {
-		t.Fatalf("expected 2 PATCH /v1/admin/settings requests, got %d", len(reqs))
+		t.Fatalf("expected 2 sparse PATCH /v1/admin/settings requests, got %d", len(reqs))
 	}
-	last := reqs[len(reqs)-1]
-	if last.ExtractModelID == nil || *last.ExtractModelID != "" {
-		t.Fatalf("V3-P1-2: expected non-nil empty ExtractModelID, got %v", last.ExtractModelID)
+	// V5.7 sparse PATCH: 1st PATCH clears ExtractModelID only; 2nd PATCH clears ContextCompactModelID only.
+	first := reqs[0]
+	if first.ExtractModelID == nil || *first.ExtractModelID != "" || first.ContextCompactModelID != nil || first.DecisionModelID != nil {
+		t.Fatalf("V5.7 sparse PATCH #1: expected only empty ExtractModelID, got %+v", first)
 	}
-	if last.ContextCompactModelID == nil || *last.ContextCompactModelID != "" {
-		t.Fatalf("V3-P1-2: expected non-nil empty ContextCompactModelID, got %v", last.ContextCompactModelID)
+	second := reqs[1]
+	if second.ContextCompactModelID == nil || *second.ContextCompactModelID != "" || second.ExtractModelID != nil || second.DecisionModelID != nil {
+		t.Fatalf("V5.7 sparse PATCH #2: expected only empty ContextCompactModelID, got %+v", second)
 	}
 
 	// Switch to System tab: Invalid hot memory token input shows explicit Chinese error and does NOT send PATCH

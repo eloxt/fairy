@@ -294,7 +294,11 @@ func isOpenAIReasoningModel(modelID string) bool {
 	if idx := strings.LastIndex(lower, "/"); idx >= 0 {
 		lower = lower[idx+1:]
 	}
-	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5", "deepseek-reasoner", "qwq"} {
+	// Non-reasoning chat variants must NOT receive reasoning_effort.
+	if strings.HasPrefix(lower, "gpt-5-chat") || strings.HasPrefix(lower, "gpt-6-chat") {
+		return false
+	}
+	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5", "gpt-6", "deepseek-reasoner", "qwq"} {
 		if strings.HasPrefix(lower, prefix) {
 			return true
 		}

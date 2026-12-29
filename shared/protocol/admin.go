@@ -505,6 +505,7 @@ type TestAttachmentStorageResponse struct {
 
 type SystemSettingsDTO struct {
 	DefaultChatModelID      *string                     `json:"default_chat_model_id,omitempty"`
+	DecisionModelID         *string                     `json:"decision_model_id,omitempty"`
 	ExtractModelID          *string                     `json:"extract_model_id,omitempty"`
 	ContextCompactModelID   *string                     `json:"context_compact_model_id,omitempty"`
 	EmbeddingModel          *EmbeddingModelConfig       `json:"embedding_model,omitempty"`
@@ -520,6 +521,7 @@ type SystemSettingsDTO struct {
 }
 
 type UpdateSystemSettingsRequest struct {
+	DecisionModelID         *string               `json:"decision_model_id,omitempty"`
 	ExtractModelID          *string               `json:"extract_model_id,omitempty"`
 	ContextCompactModelID   *string               `json:"context_compact_model_id,omitempty"`
 	EmbeddingModel          *EmbeddingModelConfig `json:"embedding_model,omitempty"`

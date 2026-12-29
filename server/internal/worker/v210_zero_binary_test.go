@@ -152,6 +152,8 @@ func TestV210_BackgroundTasksZeroBinaryIsolation(t *testing.T) {
 			Usage:  llm.TokenUsage{InputTokens: 140, OutputTokens: 30},
 		})
 		w, st, _, bot := setupWorkerTest(t, fp)
+		rawCompactID, _ := json.Marshal("m1")
+		_, _ = st.SetSetting(ctx, store.SettingKeyCompactModelID, rawCompactID)
 		now := time.Now().UTC()
 
 		m1, _ := st.CreateMessage(ctx, store.Message{

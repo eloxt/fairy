@@ -66,7 +66,7 @@ func TestWorkerTopicCompactDisablesThinkingAndPreservesIdentifiers(t *testing.T)
 	if err != nil {
 		t.Fatalf("EnsureDefaultBot: %v", err)
 	}
-	_, err = st.CreateModel(ctx, store.Model{
+	compactMod, err := st.CreateModel(ctx, store.Model{
 		Provider:        protocol.ProviderAnthropic,
 		ProviderModelID: "claude-test",
 		DisplayName:     "Claude Test",
@@ -78,6 +78,8 @@ func TestWorkerTopicCompactDisablesThinkingAndPreservesIdentifiers(t *testing.T)
 	if err != nil {
 		t.Fatalf("CreateModel: %v", err)
 	}
+	rawCompactID, _ := json.Marshal(compactMod.ID)
+	_, _ = st.SetSetting(ctx, store.SettingKeyCompactModelID, rawCompactID)
 	seg, err := st.CreateTopicSegment(ctx, store.TopicSegment{
 		UserID:   u.ID,
 		BotID:    bot.ID,

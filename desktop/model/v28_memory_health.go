@@ -57,6 +57,10 @@ func CloneSystemSettingsDTO(src protocol.SystemSettingsDTO) protocol.SystemSetti
 		v := *src.DefaultChatModelID
 		cp.DefaultChatModelID = &v
 	}
+	if src.DecisionModelID != nil {
+		v := *src.DecisionModelID
+		cp.DecisionModelID = &v
+	}
 	if src.ExtractModelID != nil {
 		v := *src.ExtractModelID
 		cp.ExtractModelID = &v

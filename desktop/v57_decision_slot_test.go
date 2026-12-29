@@ -1,0 +1,360 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+func TestV57_CallTypeLabelsAndCloneDecisionModelID(t *testing.T) {
+	wantLabels := map[protocol.UsageCallType]string{
+		protocol.CallTypeChatMain:        "主对话",
+		protocol.CallTypeTopicRouting:    "话题路由决策",
+		protocol.CallTypeMemoryRewrite:   "检索查询改写",
+		protocol.CallTypeMemoryExtract:   "记忆提取",
+		protocol.CallTypeMemorySleep:     "记忆睡眠整理",
+		protocol.CallTypeContextCompact:  "上下文压缩",
+		protocol.CallTypeMemoryEmbedding: "向量检索",
+		protocol.CallTypeScheduledRun:    "定时任务",
+		protocol.CallTypeToolSearch:      "工具检索",
+	}
+	for ct, want := range wantLabels {
+		if got := callTypeLabel(ct); got != want {
+			t.Errorf("callTypeLabel(%q) = %q, want %q", ct, got, want)
+		}
+	}
+
+	origDec := "m-dec-1"
+	origExt := "m-ext-1"
+	origCmp := "m-cmp-1"
+	src := protocol.SystemSettingsDTO{
+		DecisionModelID:       &origDec,
+		ExtractModelID:        &origExt,
+		ContextCompactModelID: &origCmp,
+	}
+	cloned := model.CloneSystemSettingsDTO(src)
+	if cloned.DecisionModelID == nil || *cloned.DecisionModelID != "m-dec-1" {
+		t.Fatalf("expected cloned DecisionModelID=m-dec-1, got %v", cloned.DecisionModelID)
+	}
+	*cloned.DecisionModelID = "mutated"
+	if *src.DecisionModelID != "m-dec-1" {
+		t.Fatalf("CloneSystemSettingsDTO must deep-copy DecisionModelID")
+	}
+}
+
+func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		patchReqs []protocol.UpdateSystemSettingsRequest
+		curDec    = ""
+		curExt    = "m-ext"
+		curCmp    = ""
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/v1/admin/settings":
+			var req protocol.UpdateSystemSettingsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			patchReqs = append(patchReqs, req)
+			if req.DecisionModelID != nil {
+				curDec = strings.TrimSpace(*req.DecisionModelID)
+			}
+			if req.ExtractModelID != nil {
+				curExt = strings.TrimSpace(*req.ExtractModelID)
+			}
+			if req.ContextCompactModelID != nil {
+				curCmp = strings.TrimSpace(*req.ContextCompactModelID)
+			}
+			d, e, c := curDec, curExt, curCmp
+			mu.Unlock()
+			respDTO := protocol.SystemSettingsDTO{
+				MemoryBudget: protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+			}
+			if d != "" {
+				respDTO.DecisionModelID = &d
+			}
+			if e != "" {
+				respDTO.ExtractModelID = &e
+			}
+			if c != "" {
+				respDTO.ContextCompactModelID = &c
+			}
+			_ = json.NewEncoder(w).Encode(protocol.OK(respDTO))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/settings":
+			mu.Lock()
+			d, e, c := curDec, curExt, curCmp
+			mu.Unlock()
+			respDTO := protocol.SystemSettingsDTO{
+				MemoryBudget: protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+			}
+			if d != "" {
+				respDTO.DecisionModelID = &d
+			}
+			if e != "" {
+				respDTO.ExtractModelID = &e
+			}
+			if c != "" {
+				respDTO.ContextCompactModelID = &c
+			}
+			_ = json.NewEncoder(w).Encode(protocol.OK(respDTO))
+		default:
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v57_decision_slot.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v57-test", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "admin-1",
+		Email:    "owner@fairy.test",
+		Nickname: "Owner",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "admin-1", Name: "Fairy", AvatarIcon: "sparkles", AvatarColor: "emerald", IsDefault: true},
+	})
+	app.SelectedBotID.Set("bot-1")
+
+	app.AdminModels.Set([]protocol.AdminModelDTO{
+		{
+			ModelDTO: protocol.ModelDTO{
+				ID:                "m-main",
+				Provider:          protocol.ProviderAnthropic,
+				ProviderModelID:   "claude-sonnet-4-20250514",
+				DisplayName:       "Claude Sonnet 4",
+				ContextWindow:     200000,
+				MaxOutputTokens:   16384,
+				PriceInputMicros:  3_000_000,
+				PriceOutputMicros: 15_000_000,
+				IsEnabled:         true,
+				IsDefault:         true,
+			},
+			HasAPIKey:    true,
+			APIKeyMasked: "sk-****1111",
+		},
+		{
+			ModelDTO: protocol.ModelDTO{
+				ID:                "m-dec",
+				Provider:          protocol.ProviderOpenAICompat,
+				ProviderModelID:   "gpt-6-luna-decision",
+				DisplayName:       "GPT-6 Luna Decision",
+				ContextWindow:     128000,
+				MaxOutputTokens:   4096,
+				PriceInputMicros:  50_000,
+				PriceOutputMicros: 100_000,
+				IsEnabled:         false,
+			},
+			HasAPIKey:    true,
+			APIKeyMasked: "sk-****2222",
+		},
+		{
+			ModelDTO: protocol.ModelDTO{
+				ID:                "m-ext",
+				Provider:          protocol.ProviderOpenAICompat,
+				ProviderModelID:   "gpt-4o-mini",
+				DisplayName:       "GPT-4o mini",
+				ContextWindow:     128000,
+				MaxOutputTokens:   16384,
+				PriceInputMicros:  150_000,
+				PriceOutputMicros: 600_000,
+				IsEnabled:         false,
+			},
+			HasAPIKey:    true,
+			APIKeyMasked: "sk-****3333",
+		},
+	})
+	app.AdminEmbeddingConfig.Set(&model.AdminEmbeddingConfigDTO{
+		Enabled:          true,
+		Provider:         string(protocol.ProviderOpenAICompat),
+		ProviderModelID:  "text-embedding-3-small",
+		DisplayName:      "OpenAI Embedding 3 Small",
+		Dimensions:       1536,
+		PriceInputMicros: 20_000,
+		HasAPIKey:        true,
+		APIKeyMasked:     "sk-****9999",
+	})
+	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		DefaultChatModelID: strPtr("m-main"),
+		ExtractModelID:     strPtr("m-ext"),
+		MemoryBudget:       protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 960)
+	uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+	tt.SetDark(false)
+
+	// 1. Verify normal user view has ZERO technical leakage (AC-10)
+	sh.ActiveRoute.Set(RouteChat)
+	tt.Frame()
+	for _, forbidden := range []string{"决策模型", "辅助模型", "上下文压缩模型"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("user chat view must NOT expose %q", forbidden)
+		}
+	}
+
+	// 2. Admin Models tab: verify V5.7 Group 2 title, 3 slots, subtitles, differentiated empty labels (AC-1)
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Advance(250 * time.Millisecond)
+
+	if tt.HasText("后台任务模型") {
+		t.Fatalf("Group 2 must be renamed from 后台任务模型 to 辅助模型")
+	}
+	for _, want := range []string{
+		"辅助模型",
+		"决策模型",
+		"用于话题切段判断、搜索改写等主链路快速决策（未单独指定时优先借用记忆提取模型，均未指定则跳过）",
+		"未单独指定（借用记忆提取模型 / 未配则跳过）",
+		"记忆提取模型",
+		"用于后台自动提炼记忆与睡眠整理",
+		"GPT-4o mini · OpenAI 兼容",
+		"上下文压缩模型",
+		"用于长对话上下文压缩、空闲话题摘要预热与归档总结",
+		"未单独指定（压缩跟随主模型 / 后台摘要不回退主模型）",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("Admin Models missing V5.7 text %q, texts=%v", want, tt.Texts())
+		}
+	}
+	if tt.HasText("已停用") || tt.HasText("指向的模型已不存在或不可用") {
+		t.Fatalf("inactive backup chat model must NOT trigger disabled/invalid warning, texts=%v", tt.Texts())
+	}
+
+	// Optional Light theme screenshot export (3 slots normal state)
+	shotsDir := os.Getenv("FAIRY_V212_SHOTS_DIR")
+	saveVisualShotIfRequested(t, shotsDir, "01-admin-models-3slots-light.png", tt.Image())
+
+	// 3. Select inactive backup model for Decision slot -> verifies sparse PATCH (AC-2)
+	if err := tt.Click("决策模型"); err != nil {
+		t.Fatalf("open 决策模型 select: %v", err)
+	}
+	if err := tt.Click("GPT-6 Luna Decision · OpenAI 兼容"); err != nil {
+		t.Fatalf("pick GPT-6 Luna Decision: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		n := len(patchReqs)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(patchReqs) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 sparse PATCH after changing decision slot, got %d", len(patchReqs))
+	}
+	p0 := patchReqs[0]
+	mu.Unlock()
+	if p0.DecisionModelID == nil || *p0.DecisionModelID != "m-dec" || p0.ExtractModelID != nil || p0.ContextCompactModelID != nil {
+		t.Fatalf("expected sparse PATCH with ONLY DecisionModelID=m-dec, got %+v", p0)
+	}
+
+	// 4. Delete confirmation dialog for single-slot & multi-slot references (AC-9)
+	if err := tt.Click("删除 GPT-6 Luna Decision"); err != nil {
+		t.Fatalf("click delete on m-dec: %v", err)
+	}
+	tt.Frame()
+	wantSingleDel := "该模型正被「辅助模型」中的决策模型引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
+	if !tt.HasText(wantSingleDel) {
+		t.Fatalf("expected single-slot delete warning %q, texts=%v", wantSingleDel, tt.Texts())
+	}
+	_ = tt.Click("取消")
+	tt.Frame()
+
+	// Bind m-dec to BOTH 决策模型 and 记忆提取模型 -> check multi-slot concatenation order
+	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		DefaultChatModelID: strPtr("m-main"),
+		DecisionModelID:    strPtr("m-dec"),
+		ExtractModelID:     strPtr("m-dec"),
+		MemoryBudget:       protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+	})
+	tt.Frame()
+	if err := tt.Click("删除 GPT-6 Luna Decision"); err != nil {
+		t.Fatalf("click delete on m-dec (multi-slot): %v", err)
+	}
+	tt.Frame()
+	wantMultiDel := "该模型正被「辅助模型」中的决策模型、记忆提取模型引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
+	if !tt.HasText(wantMultiDel) {
+		t.Fatalf("expected multi-slot delete warning %q, texts=%v", wantMultiDel, tt.Texts())
+	}
+	_ = tt.Click("取消")
+	tt.Frame()
+
+	// 5. Dirty reference state in Dark mode: shows 已移除模型 + amber inline notice (AC-9)
+	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		DefaultChatModelID: strPtr("m-main"),
+		DecisionModelID:    strPtr("deleted-decision-uuid-404"),
+		ExtractModelID:     strPtr("m-ext"),
+		MemoryBudget:       protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+	})
+	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+	tt.SetDark(true)
+	tt.Advance(250 * time.Millisecond)
+
+	wantAmber := "当前「决策模型」指向的模型已不存在或不可用，运行时已自动安全降级；请重新选择有效模型或切回默认。"
+	if !tt.HasText("已移除模型") || !tt.HasText(wantAmber) {
+		t.Fatalf("expected 已移除模型 and amber notice %q, texts=%v", wantAmber, tt.Texts())
+	}
+	if tt.HasText("deleted-decision-uuid-404") {
+		t.Fatalf("must NEVER leak raw UUID in UI")
+	}
+	saveVisualShotIfRequested(t, shotsDir, "02-admin-models-3slots-dark-invalid.png", tt.Image())
+
+	// Clearing dirty ref removes amber notice immediately
+	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		DefaultChatModelID: strPtr("m-main"),
+		ExtractModelID:     strPtr("m-ext"),
+		MemoryBudget:       protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+	})
+	tt.Frame()
+	if tt.HasText(wantAmber) {
+		t.Fatalf("amber notice must disappear once dirty reference is resolved")
+	}
+
+	// Reactive hygiene check
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites (%d): %v", len(ow), ow)
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked (%d): %v", len(ut), ut)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects (%d): %v", len(se), se)
+	}
+}

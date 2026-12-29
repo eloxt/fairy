@@ -560,7 +560,7 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 	}
 
 	health := w.healthTracker()
-	model, err := w.resolveTaskModel(ctx, "extract_model_id", "memory_extract_model")
+	model, err := store.ResolveExtractModel(ctx, w.store)
 	if err != nil {
 		wrapped := fmt.Errorf("%w: %v", memory.ErrExtractNoModel, err)
 		_, _ = health.RecordFailure(ctx, wrapped)
@@ -896,9 +896,10 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		return nil
 	}
 
-	model, err := w.resolveTaskModel(ctx, "context_compact_model_id", "context_compact_model")
-	if err != nil {
-		return persistFallback("no_model", err)
+	// V2.12: context_compact_model_id -> extract_model_id -> deterministic Go fallback (NEVER main model).
+	model, ok := store.ResolveBackgroundSummaryModel(ctx, w.store)
+	if !ok {
+		return persistFallback("no_auxiliary_model", nil)
 	}
 	if w.router == nil {
 		return persistFallback("no_router", nil)
@@ -980,40 +981,6 @@ func (w *Worker) handleMemoryEmbed(ctx context.Context, job store.BGJob) error {
 		return err
 	}
 	return nil
-}
-
-func (w *Worker) resolveTaskModel(ctx context.Context, settingKeys ...string) (store.Model, error) {
-	for _, settingKey := range settingKeys {
-		rec, ok, err := w.store.GetSetting(ctx, settingKey)
-		if err != nil || !ok {
-			continue
-		}
-		var modelID string
-		var rawStr string
-		if json.Unmarshal(rec.ValueJSON, &rawStr) == nil && strings.TrimSpace(rawStr) != "" {
-			modelID = strings.TrimSpace(rawStr)
-		} else {
-			var cfg struct {
-				ModelID string `json:"model_id"`
-			}
-			if json.Unmarshal(rec.ValueJSON, &cfg) == nil && strings.TrimSpace(cfg.ModelID) != "" {
-				modelID = strings.TrimSpace(cfg.ModelID)
-			}
-		}
-		if modelID != "" {
-			if mod, err := w.store.GetModelByID(ctx, modelID); err == nil && mod.Provider.IsChatProvider() {
-				return mod, nil
-			}
-		}
-	}
-	def, err := w.store.GetDefaultModel(ctx)
-	if err != nil {
-		return store.Model{}, err
-	}
-	if def == nil || !def.IsEnabled {
-		return store.Model{}, errors.New("no enabled model configured for background worker")
-	}
-	return *def, nil
 }
 
 func (w *Worker) runLLMAndBill(

@@ -294,30 +294,7 @@ func (a *Assembler) resolveCompactionCeiling(ctx stdctx.Context) int {
 }
 
 func (a *Assembler) resolveCompactionModel(ctx stdctx.Context, activeModel store.Model) store.Model {
-	if a.store != nil {
-		for _, key := range []string{"context_compact_model_id", "context_compact_model"} {
-			rec, ok, err := a.store.GetSetting(ctx, key)
-			if err != nil || !ok {
-				continue
-			}
-			var modelID string
-			if json.Unmarshal(rec.ValueJSON, &modelID) == nil && strings.TrimSpace(modelID) != "" {
-				if mod, mErr := a.store.GetModelByID(ctx, strings.TrimSpace(modelID)); mErr == nil && mod.Provider.IsChatProvider() {
-					return mod
-				}
-			} else {
-				var cfg struct {
-					ModelID string `json:"model_id"`
-				}
-				if json.Unmarshal(rec.ValueJSON, &cfg) == nil && strings.TrimSpace(cfg.ModelID) != "" {
-					if mod, mErr := a.store.GetModelByID(ctx, strings.TrimSpace(cfg.ModelID)); mErr == nil && mod.Provider.IsChatProvider() {
-						return mod
-					}
-				}
-			}
-		}
-	}
-	return activeModel
+	return store.ResolveCompactModel(ctx, a.store, activeModel)
 }
 
 // runCheckpointCompaction executes a rolling checkpoint compaction with strict 25s timeout,

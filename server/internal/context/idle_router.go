@@ -385,7 +385,7 @@ func (r *IdleTopicRouter) evaluateL2(
 	model, ok := r.resolveRoutingModel(ctx)
 	if !ok {
 		base.Switch = false
-		base.Reason = "l2_no_extract_model"
+		base.Reason = "l2_no_decision_model"
 		return base
 	}
 
@@ -704,29 +704,8 @@ func (r *IdleTopicRouter) resolveRoutingModel(ctx stdctx.Context) (store.Model, 
 	if r == nil || r.store == nil {
 		return store.Model{}, false
 	}
-	for _, key := range []string{"extract_model_id", "memory_extract_model"} {
-		rec, ok, err := r.store.GetSetting(ctx, key)
-		if err != nil || !ok || len(rec.ValueJSON) == 0 {
-			continue
-		}
-		var modelID string
-		if json.Unmarshal(rec.ValueJSON, &modelID) == nil && strings.TrimSpace(modelID) != "" {
-			if mod, mErr := r.store.GetModelByID(ctx, strings.TrimSpace(modelID)); mErr == nil && mod.Provider.IsChatProvider() {
-				return mod, true
-			}
-			continue
-		}
-		var obj struct {
-			ModelID string `json:"model_id"`
-		}
-		if json.Unmarshal(rec.ValueJSON, &obj) == nil && strings.TrimSpace(obj.ModelID) != "" {
-			if mod, mErr := r.store.GetModelByID(ctx, strings.TrimSpace(obj.ModelID)); mErr == nil && mod.Provider.IsChatProvider() {
-				return mod, true
-			}
-		}
-	}
-	// Strict D2 red line: NEVER fall back to default/main chat model.
-	return store.Model{}, false
+	// V2.12 strict red line: decision_model_id -> extract_model_id(compat) -> 0ms skip, NEVER main model.
+	return store.ResolveDecisionModel(ctx, r.store)
 }
 
 func (r *IdleTopicRouter) isCircuitOpen(ctx stdctx.Context, modelKey string, now time.Time) bool {

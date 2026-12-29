@@ -132,6 +132,8 @@ func TestWorker_TopicCompactAndTTLSweep(t *testing.T) {
 	})
 	w, st, _, bot := setupWorkerTest(t, fp)
 	ctx := context.Background()
+	rawCompactID, _ := json.Marshal("m1")
+	_, _ = st.SetSetting(ctx, store.SettingKeyCompactModelID, rawCompactID)
 	now := time.Now().UTC()
 
 	m1, _ := st.CreateMessage(ctx, store.Message{BotID: bot.ID, UserID: "user-1", Role: protocol.MessageRoleUser, Content: "How does pgvector HNSW work?", Status: protocol.MessageStatusCompleted})
@@ -381,8 +383,10 @@ func TestWorker_InactiveSavedModelForExtractAndCompactFallback(t *testing.T) {
 	if reqs[0].Model.ID != inactiveMod.ID {
 		t.Fatalf("extract should use inactive saved model %s, got %s", inactiveMod.ID, reqs[0].Model.ID)
 	}
-	if reqs[1].Model.ID != "m1" {
-		t.Fatalf("compact with unset context_compact_model_id should follow active main model m1, got %s", reqs[1].Model.ID)
+	// V2.12 AC-7 Scene B: when context_compact_model_id is unset and extract_model_id is set,
+	// topic_compact borrows extract_model_id (and NEVER falls back to main model m1).
+	if reqs[1].Model.ID != inactiveMod.ID {
+		t.Fatalf("compact with unset context_compact_model_id should borrow extract_model_id %s, got %s", inactiveMod.ID, reqs[1].Model.ID)
 	}
 }
 
@@ -393,6 +397,8 @@ func TestWorker_TopicCompactIncludesAttachmentSummaryPlaceholders(t *testing.T) 
 	})
 	w, st, _, bot := setupWorkerTest(t, fp)
 	ctx := context.Background()
+	rawCompactID, _ := json.Marshal("m1")
+	_, _ = st.SetSetting(ctx, store.SettingKeyCompactModelID, rawCompactID)
 	now := time.Now().UTC()
 
 	// Attachment-only user message (Content == "") followed by assistant reply.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -103,27 +104,30 @@ func (s *Service) SetExtractHealthTracker(tracker *memory.ExtractHealthTracker) 
 	s.extractHealth = tracker
 }
 
+func (s *Service) configuredDecisionModelID(ctx context.Context) string {
+	id, _ := store.ReadSlotModelID(ctx, s.store, store.SettingKeyDecisionModelID, "")
+	return id
+}
+
 func (s *Service) configuredExtractModelID(ctx context.Context) string {
-	if s.store == nil {
-		return ""
+	id, _ := store.ReadSlotModelID(ctx, s.store, store.SettingKeyExtractModelID, store.SettingKeyLegacyExtractModel)
+	return id
+}
+
+func (s *Service) modelCircuitKeysForID(ctx context.Context, modelID string) []string {
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return nil
 	}
-	for _, key := range []string{"extract_model_id", "memory_extract_model"} {
-		rec, ok, err := s.store.GetSetting(ctx, key)
-		if err != nil || !ok || len(rec.ValueJSON) == 0 {
-			continue
-		}
-		var rawStr string
-		if json.Unmarshal(rec.ValueJSON, &rawStr) == nil && strings.TrimSpace(rawStr) != "" {
-			return strings.TrimSpace(rawStr)
-		}
-		var cfg struct {
-			ModelID string `json:"model_id"`
-		}
-		if json.Unmarshal(rec.ValueJSON, &cfg) == nil && strings.TrimSpace(cfg.ModelID) != "" {
-			return strings.TrimSpace(cfg.ModelID)
+	keys := []string{id}
+	if s.store != nil {
+		if mod, err := s.store.GetModelByID(ctx, id); err == nil {
+			if provKey := strings.TrimSpace(string(mod.Provider)) + ":" + strings.TrimSpace(mod.ProviderModelID); provKey != ":" {
+				keys = append(keys, provKey)
+			}
 		}
 	}
-	return ""
+	return keys
 }
 
 func (s *Service) resetExtractHealth(ctx context.Context) {
@@ -147,9 +151,9 @@ func idleTopicRouterCircuitKey(modelKey string) string {
 	return idleTopicRouterCircuitRedisPrefix + clean
 }
 
-// clearIdleTopicRouterCircuit immediately removes the fairy:-prefixed L2 idle topic router
-// circuit-breaker key(s) from the shared StateCache across replicas (local mirrors auto-clear on read).
-func (s *Service) clearIdleTopicRouterCircuit(ctx context.Context, modelKeys ...string) {
+// clearDecisionCircuits immediately removes both L2 idle topic router and memory query-rewrite
+// circuit-breaker keys from the shared StateCache across replicas (local mirrors auto-clear on read).
+func (s *Service) clearDecisionCircuits(ctx context.Context, modelKeys ...string) {
 	if s.cache == nil {
 		return
 	}
@@ -164,6 +168,7 @@ func (s *Service) clearIdleTopicRouterCircuit(ctx context.Context, modelKeys ...
 		}
 		seen[trimmed] = struct{}{}
 		_ = s.cache.DeleteKV(ctx, idleTopicRouterCircuitKey(trimmed))
+		_ = s.cache.DeleteKV(ctx, memory.RewriteCircuitKey(trimmed))
 	}
 }
 
@@ -888,12 +893,13 @@ func (s *Service) UpdateModel(ctx context.Context, modelID string, req protocol.
 	if req.Provider != nil || req.ProviderModelID != nil || req.APIFormat != nil ||
 		req.BaseURL != nil || req.APIKey != nil || req.APIKeyRef != nil ||
 		req.IsEnabled != nil || req.IsDefault != nil {
+		decID := s.configuredDecisionModelID(ctx)
 		extID := s.configuredExtractModelID(ctx)
 		if updated.ID == extID || (extID == "" && updated.IsDefault) {
 			s.resetExtractHealth(ctx)
 		}
-		if extID != "" && updated.ID == extID {
-			s.clearIdleTopicRouterCircuit(ctx,
+		if (decID != "" && updated.ID == decID) || (extID != "" && updated.ID == extID) {
+			s.clearDecisionCircuits(ctx,
 				updated.ID,
 				string(prevProvider)+":"+prevProviderModelID,
 				string(updated.Provider)+":"+updated.ProviderModelID,
@@ -967,13 +973,28 @@ func (s *Service) DeleteModel(ctx context.Context, modelID string) error {
 		if err != nil {
 			return err
 		}
-		for _, key := range []string{"extract_model_id", "memory_extract_model", "context_compact_model_id", "context_compact_model"} {
-			if rec, ok := settings[key]; ok {
-				var refID string
-				if json.Unmarshal(rec.ValueJSON, &refID) == nil && strings.TrimSpace(refID) == modelID {
-					return httpx.NewError(http.StatusConflict, protocol.ErrConflict, "该模型正被记忆提取/上下文压缩使用，请先在模型页调整后再删除")
-				}
+		type auxSlotCheck struct {
+			label        string
+			canonicalKey string
+			legacyKey    string
+		}
+		auxSlots := []auxSlotCheck{
+			{label: "决策模型", canonicalKey: store.SettingKeyDecisionModelID},
+			{label: "记忆提取模型", canonicalKey: store.SettingKeyExtractModelID, legacyKey: store.SettingKeyLegacyExtractModel},
+			{label: "上下文压缩模型", canonicalKey: store.SettingKeyCompactModelID, legacyKey: store.SettingKeyLegacyCompactModel},
+		}
+		var hitSlots []string
+		for _, slot := range auxSlots {
+			if refID, _, _ := store.ReadSlotModelIDFromMap(settings, slot.canonicalKey, slot.legacyKey); refID == modelID {
+				hitSlots = append(hitSlots, slot.label)
 			}
+		}
+		if len(hitSlots) > 0 {
+			return httpx.NewError(
+				http.StatusConflict,
+				protocol.ErrConflict,
+				fmt.Sprintf("该模型正被辅助模型（%s）引用，请先在模型页调整后再删除", strings.Join(hitSlots, "、")),
+			)
 		}
 
 		if err := tx.DeleteModel(ctx, modelID); err != nil {
@@ -1095,19 +1116,26 @@ func (s *Service) GetSystemSettings(ctx context.Context) (protocol.SystemSetting
 		}
 		trackTime(rec.UpdatedAt)
 	}
-	if rec, ok := all["extract_model_id"]; ok {
-		var mid string
-		if json.Unmarshal(rec.ValueJSON, &mid) == nil && strings.TrimSpace(mid) != "" {
-			dto.ExtractModelID = &mid
+	if mid, updatedAt, present := store.ReadSlotModelIDFromMap(all, store.SettingKeyDecisionModelID, ""); present {
+		if mid != "" {
+			v := mid
+			dto.DecisionModelID = &v
 		}
-		trackTime(rec.UpdatedAt)
+		trackTime(updatedAt)
 	}
-	if rec, ok := all["context_compact_model_id"]; ok {
-		var mid string
-		if json.Unmarshal(rec.ValueJSON, &mid) == nil && strings.TrimSpace(mid) != "" {
-			dto.ContextCompactModelID = &mid
+	if mid, updatedAt, present := store.ReadSlotModelIDFromMap(all, store.SettingKeyExtractModelID, store.SettingKeyLegacyExtractModel); present {
+		if mid != "" {
+			v := mid
+			dto.ExtractModelID = &v
 		}
-		trackTime(rec.UpdatedAt)
+		trackTime(updatedAt)
+	}
+	if mid, updatedAt, present := store.ReadSlotModelIDFromMap(all, store.SettingKeyCompactModelID, store.SettingKeyLegacyCompactModel); present {
+		if mid != "" {
+			v := mid
+			dto.ContextCompactModelID = &v
+		}
+		trackTime(updatedAt)
 	}
 	if rec, ok := all["embedding_model"]; ok {
 		var emb protocol.EmbeddingModelConfig
@@ -1222,8 +1250,23 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 		}
 	}
 
+	prevDecID := s.configuredDecisionModelID(ctx)
+	prevDecKeys := s.modelCircuitKeysForID(ctx, prevDecID)
 	prevExtID := s.configuredExtractModelID(ctx)
+	prevExtKeys := s.modelCircuitKeysForID(ctx, prevExtID)
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if req.DecisionModelID != nil && strings.TrimSpace(*req.DecisionModelID) != "" {
+			m, err := tx.GetModelByID(ctx, strings.TrimSpace(*req.DecisionModelID))
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return httpx.NewError(http.StatusBadRequest, protocol.ErrNotFound, "decision_model_id not found")
+				}
+				return err
+			}
+			if !m.Provider.IsChatProvider() {
+				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "decision_model_id must be a chat model")
+			}
+		}
 		if req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) != "" {
 			m, err := tx.GetModelByID(ctx, strings.TrimSpace(*req.ExtractModelID))
 			if err != nil {
@@ -1249,16 +1292,34 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 			}
 		}
 
+		if req.DecisionModelID != nil {
+			raw, _ := json.Marshal(strings.TrimSpace(*req.DecisionModelID))
+			if _, err := tx.SetSetting(ctx, store.SettingKeyDecisionModelID, raw); err != nil {
+				return err
+			}
+		}
 		if req.ExtractModelID != nil {
 			raw, _ := json.Marshal(strings.TrimSpace(*req.ExtractModelID))
-			if _, err := tx.SetSetting(ctx, "extract_model_id", raw); err != nil {
+			if _, err := tx.SetSetting(ctx, store.SettingKeyExtractModelID, raw); err != nil {
 				return err
+			}
+			if _, legacyExists, lErr := tx.GetSetting(ctx, store.SettingKeyLegacyExtractModel); lErr == nil && legacyExists {
+				emptyRaw, _ := json.Marshal("")
+				if _, err := tx.SetSetting(ctx, store.SettingKeyLegacyExtractModel, emptyRaw); err != nil {
+					return err
+				}
 			}
 		}
 		if req.ContextCompactModelID != nil {
 			raw, _ := json.Marshal(strings.TrimSpace(*req.ContextCompactModelID))
-			if _, err := tx.SetSetting(ctx, "context_compact_model_id", raw); err != nil {
+			if _, err := tx.SetSetting(ctx, store.SettingKeyCompactModelID, raw); err != nil {
 				return err
+			}
+			if _, legacyExists, lErr := tx.GetSetting(ctx, store.SettingKeyLegacyCompactModel); lErr == nil && legacyExists {
+				emptyRaw, _ := json.Marshal("")
+				if _, err := tx.SetSetting(ctx, store.SettingKeyLegacyCompactModel, emptyRaw); err != nil {
+					return err
+				}
 			}
 		}
 		if req.EmbeddingModel != nil {
@@ -1324,9 +1385,22 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, req protocol.UpdateS
 	if err != nil {
 		return protocol.SystemSettingsDTO{}, err
 	}
-	if req.ExtractModelID != nil {
+	decChanged := req.DecisionModelID != nil && strings.TrimSpace(*req.DecisionModelID) != prevDecID
+	extChanged := req.ExtractModelID != nil && strings.TrimSpace(*req.ExtractModelID) != prevExtID
+	if extChanged {
 		s.resetExtractHealth(ctx)
-		s.clearIdleTopicRouterCircuit(ctx, prevExtID, strings.TrimSpace(*req.ExtractModelID))
+	}
+	if decChanged || extChanged {
+		var keys []string
+		keys = append(keys, prevDecKeys...)
+		keys = append(keys, prevExtKeys...)
+		if req.DecisionModelID != nil {
+			keys = append(keys, s.modelCircuitKeysForID(ctx, *req.DecisionModelID)...)
+		}
+		if req.ExtractModelID != nil {
+			keys = append(keys, s.modelCircuitKeysForID(ctx, *req.ExtractModelID)...)
+		}
+		s.clearDecisionCircuits(ctx, keys...)
 	}
 	if normalizedSSRFMode != nil || canonicalSSRFCodecs != nil {
 		prev := ssrfguard.GetGlobalPolicy()
