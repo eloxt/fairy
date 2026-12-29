@@ -121,9 +121,13 @@ func formatPromptMetaSummary(dto *protocol.AdminSystemPromptDTO) string {
 	}
 	parts := make([]string, 0, 3)
 	if dto.Version > 0 {
-		parts = append(parts, fmt.Sprintf("v%d", dto.Version))
+		if dto.IsDefault {
+			parts = append(parts, fmt.Sprintf("v%d（已恢复默认）", dto.Version))
+		} else {
+			parts = append(parts, fmt.Sprintf("v%d", dto.Version))
+		}
 	} else {
-		parts = append(parts, "内置默认")
+		parts = append(parts, "内置默认（未自定义）")
 	}
 	if dto.UpdatedAt != nil && !dto.UpdatedAt.IsZero() {
 		parts = append(parts, "更新于 "+dto.UpdatedAt.Local().Format("2006-01-02 15:04"))
@@ -216,18 +220,21 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 	previewCopiedSig := ui.NewSignal(false)
 
 	// Sync initial server DTO arrival into draft when user hasn't edited yet.
+	// P1-6: Compare against lastSyncedTemplate instead of a boolean flag because MyGo
+	// ui.Watch defers downstream flush() until after the outer Watch callback returns.
 	userEditedDraft := false
-	syncingFromServer := false
+	lastSyncedTemplate := initTemplate
 
 	draftInit := false
-	ui.Watch(draftSig.Get, func(_, _ string) {
+	ui.Watch(draftSig.Get, func(cur, _ string) {
 		if !draftInit {
 			draftInit = true
 			return
 		}
-		if syncingFromServer {
+		if cur == lastSyncedTemplate {
 			return
 		}
+		lastSyncedTemplate = cur
 		userEditedDraft = true
 		savedNoteSig.Set("")
 		errNoteSig.Set("")
@@ -256,9 +263,8 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		}
 		savedTemplateSig.Set(tpl)
 		if !userEditedDraft {
-			syncingFromServer = true
+			lastSyncedTemplate = tpl
 			draftSig.Set(tpl)
-			syncingFromServer = false
 		}
 	})
 
@@ -303,6 +309,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		resetModalOpen.Set(false)
 		previewCopiedSig.Set(false)
 		userEditedDraft = false
+		lastSyncedTemplate = draftSig.Peek()
 	})
 
 	validationMemo := ui.NewMemoFunc(func() prompttmpl.ValidationResult {
@@ -326,7 +333,22 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		if len(validationMemo.Get().Blockers) > 0 {
 			return true
 		}
+		if !isDirtyMemo.Get() && !applyNowSig.Get() {
+			return true
+		}
 		return false
+	})
+
+	resetDisabledMemo := ui.NewMemo(func() bool {
+		if savingSig.Get() || resettingSig.Get() {
+			return true
+		}
+		var dto *protocol.AdminSystemPromptDTO
+		if sh != nil && sh.App != nil && sh.App.AdminSystemPrompt != nil {
+			dto = sh.App.AdminSystemPrompt.Get()
+		}
+		isDefault := dto == nil || dto.IsDefault
+		return isDefault && !isDirtyMemo.Get()
 	})
 
 	sampleBotName := func() string {
@@ -468,16 +490,20 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					errNoteSig.Set("保存失败：" + formatAdminAPIError(err))
 					return
 				}
-				syncingFromServer = true
+				wasApplyNow := req.ApplyImmediately
+				lastSyncedTemplate = updated.Template
 				draftSig.Set(updated.Template)
 				savedTemplateSig.Set(updated.Template)
-				syncingFromServer = false
 				userEditedDraft = false
 				applyNowSig.Set(false)
 				conflictMsgSig.Set("")
 				serverBlockersSig.Set(nil)
 				errNoteSig.Set("")
-				savedNoteSig.Set(fmt.Sprintf("已保存（v%d）", updated.Version))
+				if wasApplyNow {
+					savedNoteSig.Set(fmt.Sprintf("已保存（v%d），所有活跃会话将在下一轮生效", updated.Version))
+				} else {
+					savedNoteSig.Set(fmt.Sprintf("已保存（v%d），新话题将自动应用", updated.Version))
+				}
 			})
 		}()
 	}
@@ -514,17 +540,21 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				if strings.TrimSpace(tpl) == "" {
 					tpl = defaultTemplateText()
 				}
-				syncingFromServer = true
+				wasApplyNow := req.ApplyImmediately
+				lastSyncedTemplate = tpl
 				draftSig.Set(tpl)
 				savedTemplateSig.Set(tpl)
-				syncingFromServer = false
 				userEditedDraft = false
 				applyNowSig.Set(false)
 				resetModalOpen.Set(false)
 				conflictMsgSig.Set("")
 				serverBlockersSig.Set(nil)
 				errNoteSig.Set("")
-				savedNoteSig.Set(fmt.Sprintf("已恢复默认（v%d）", resetDTO.Version))
+				if wasApplyNow {
+					savedNoteSig.Set(fmt.Sprintf("已恢复默认（v%d），所有活跃会话将在下一轮生效", resetDTO.Version))
+				} else {
+					savedNoteSig.Set(fmt.Sprintf("已恢复默认（v%d）", resetDTO.Version))
+				}
 			})
 		}()
 	}
@@ -622,9 +652,29 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						previewModalOpen.Set(true)
 						refreshPreview()
 					})
-					ghostActionBtn(sh, "恢复默认", func() {
-						resetModalOpen.Set(true)
-					})
+					resetBtn := ui.ButtonBase().
+						Label("恢复默认").
+						Style(
+							s.Padding(6, 13),
+							s.Radius(sh.PillRadius()),
+							s.Background(elevatedSurfaceColor()),
+							s.BorderWidth(1),
+							s.BorderColor(btnBorderColor()),
+							s.Hover(s.Background(hoverSurfaceColor())),
+							s.Pressed(s.Scale(0.96)),
+							s.Disabled(s.Opacity(0.35)),
+							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+						).
+						OnClick(func() {
+							if resetDisabledMemo.Peek() {
+								return
+							}
+							resetModalOpen.Set(true)
+						}).
+						Children(func() {
+							ui.Text("恢复默认").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+						})
+					resetBtn.Disabled(resetDisabledMemo)
 				})
 			})
 
@@ -721,10 +771,20 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					s.LineHeight(1.55),
 					s.Background(promptEditorBgColor()),
 					s.BorderWidth(1),
-					s.BorderColor(promptEditorBorderColor()),
-					s.Focused(s.BorderColor(promptEditorFocusBorderColor())),
 					s.Radius(8),
 					s.Padding(10, 12),
+					s.Dynamic(func() s.Attr {
+						if len(validationMemo.Get().Blockers) > 0 || len(serverBlockersSig.Get()) > 0 {
+							return s.Of(
+								s.BorderColor(s.Palette.Danger),
+								s.Focused(s.BorderColor(s.Palette.Danger)),
+							)
+						}
+						return s.Of(
+							s.BorderColor(promptEditorBorderColor()),
+							s.Focused(s.BorderColor(promptEditorFocusBorderColor())),
+						)
+					}),
 				)
 
 				ui.Row().Style(
@@ -907,20 +967,44 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				})
 			})
 
-			primaryActionBtn(sh, "保存系统提示词", saveDisabledMemo, func() {
-				if saveDisabledMemo.Peek() {
-					return
-				}
-				val := prompttmpl.ValidateTemplate(draftSig.Peek())
-				if len(val.Blockers) > 0 {
-					return
-				}
-				if len(val.Warnings) > 0 {
-					warningConfirmOpen.Set(true)
-					return
-				}
-				executeSave()
-			})
+			saveBtn := ui.ButtonBase().
+				Label("保存系统提示词").
+				Style(
+					s.Padding(6.5, 15),
+					s.Radius(sh.PillRadius()),
+					s.Background(s.Palette.Accent),
+					s.Hover(s.Background(s.Palette.AccentHover)),
+					s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.96)),
+					s.Disabled(s.Opacity(0.35)),
+					ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+				).
+				OnClick(func() {
+					if saveDisabledMemo.Peek() {
+						return
+					}
+					val := prompttmpl.ValidateTemplate(draftSig.Peek())
+					if len(val.Blockers) > 0 {
+						return
+					}
+					if len(val.Warnings) > 0 {
+						warningConfirmOpen.Set(true)
+						return
+					}
+					executeSave()
+				}).
+				Children(func() {
+					ui.Text(func() string {
+						if savingSig.Get() {
+							return "保存中…"
+						}
+						return "保存系统提示词"
+					}).Style(
+						s.FontSize(12.5),
+						s.FontWeight(s.Medium),
+						s.TextColor(s.Palette.AccentText),
+					)
+				})
+			saveBtn.Disabled(saveDisabledMemo)
 		})
 	})
 
@@ -945,30 +1029,41 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				})
 			})
 
+			ui.Text(func() string {
+				return fmt.Sprintf(
+					"示例上下文：助手「%s」 · 时区 %s · 日期 %s",
+					sampleBotName(),
+					sampleTimezone(),
+					time.Now().Format("2006-01-02"),
+				)
+			}).Style(
+				s.FontSize(11.5),
+				s.TextColor(textTertiaryColor()),
+				tnumAttr(),
+			)
+
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 				ui.Checkbox(previewEmptyProcSig, "模拟无长期偏好")
 				ui.Text("使用示例变量替换全部 6 个白名单占位符").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
 			})
 
-			ui.ScrollView().Style(
+			previewTextArea := ui.TextArea(previewRenderedSig).ReadOnly(true)
+			previewTextArea.Label("渲染预览正文")
+			previewTextArea.Style(
 				s.Width(s.Fill),
 				s.Grow(1),
-				s.MinHeight(280),
-				s.MaxHeight(390),
+				s.MinHeight(260),
+				s.MaxHeight(370),
+				s.Font("monospace"),
+				s.FontSize(12),
+				s.LineHeight(1.55),
+				s.TextColor(s.Palette.Text),
 				s.Background(promptEditorBgColor()),
 				s.BorderWidth(1),
 				s.BorderColor(promptEditorBorderColor()),
 				s.Radius(8),
 				s.Padding(12, 14),
-			).Children(func() {
-				ui.Text(previewRenderedSig).Style(
-					s.Width(s.Fill),
-					s.Font("monospace"),
-					s.FontSize(12),
-					s.LineHeight(1.55),
-					s.TextColor(s.Palette.Text),
-				)
-			})
+			)
 
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 				ui.ButtonBase().
@@ -1014,7 +1109,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						})
 					})
 
-				ghostActionBtn(sh, "关闭", func() {
+				primaryActionBtn(sh, "关闭", false, func() {
 					previewModalOpen.Set(false)
 				})
 			})
@@ -1053,7 +1148,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 
 	// Modal 3: Reset Default Dialog (440px, dual action: fill draft vs reset & save immediately)
 	ui.Dialog(resetModalOpen, func(panel ui.Element) {
-		panel.Style(modalPanelStyle(440, 320))
+		panel.Style(modalPanelStyle(440, 400))
 		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 			ui.Text("恢复默认系统提示词").Style(s.FontSize(15.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			ui.Text("将使用 Fairy V2.11 内置默认模板（包含 send_message 多气泡规范、<fairy_status> 进度引导与防注入护栏）。你可以先填入编辑区预览修改，或直接恢复并立即保存（版本号将递增）。").Style(
@@ -1061,6 +1156,13 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				s.TextColor(s.Palette.TextMuted),
 				s.LineHeight(1.5),
 			)
+			ui.Show(applyNowSig.Get, func() {
+				flatInlineNotice(
+					reauthBadgeTextColor(),
+					warnSoftColor(),
+					"当前已开启「立即对所有活跃会话生效」：恢复并立即保存后，所有活跃会话将在下一轮强制重锚定默认系统提示词并重建 Prompt Cache。",
+				)
+			})
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Align(s.Center),

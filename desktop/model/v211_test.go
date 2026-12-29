@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,11 +14,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"github.com/eloxt/fairy/shared/prompttmpl"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
 func strPtrV211(s string) *string { return &s }
+
+// v211ReactiveMu serializes MyGo's process-global reactive runtime onto a single simulated UI thread across tests.
+var v211ReactiveMu sync.Mutex
 
 func newV211TestApp(t *testing.T, handler http.Handler) (*AppState, *LocalStore, *httptest.Server, *sync.Mutex) {
 	t.Helper()
@@ -32,10 +38,9 @@ func newV211TestApp(t *testing.T, handler http.Handler) (*AppState, *LocalStore,
 	client := NewClient(srv.URL, "dev-v211", secrets, srv.Client())
 	client.SetTokens("tok-v211", time.Now().Add(time.Hour), "")
 	app := NewAppState(st, client, secrets)
-	var uiMu sync.Mutex
 	app.SetDispatch(func(fn func()) {
-		uiMu.Lock()
-		defer uiMu.Unlock()
+		v211ReactiveMu.Lock()
+		defer v211ReactiveMu.Unlock()
 		fn()
 	})
 	app.SetCurrentUser(&protocol.UserDTO{
@@ -53,8 +58,10 @@ func newV211TestApp(t *testing.T, handler http.Handler) (*AppState, *LocalStore,
 		IsDefault: true,
 	}})
 	app.SetSelectedBotID("bot-1")
-	t.Cleanup(app.Shutdown)
-	return app, st, srv, &uiMu
+	t.Cleanup(func() {
+		app.Shutdown()
+	})
+	return app, st, srv, &v211ReactiveMu
 }
 
 func TestV211_SQLiteMigrationAndMultiBubblePersistence(t *testing.T) {
@@ -133,6 +140,7 @@ func TestV211_SQLiteMigrationAndMultiBubblePersistence(t *testing.T) {
 func TestV211_PlaceholderFreeSendMessageAndMultiBubbleShimmerStateMachine(t *testing.T) {
 	now := time.Now().UTC()
 	step1Ch := make(chan struct{})
+	toolStartSentCh := make(chan struct{}, 1)
 	step2Ch := make(chan struct{})
 	step3Ch := make(chan struct{})
 	step4Ch := make(chan struct{})
@@ -187,12 +195,16 @@ func TestV211_PlaceholderFreeSendMessageAndMultiBubbleShimmerStateMachine(t *tes
 			}
 		}
 
-		// 1. tool_start without <fairy_status> MUST NOT overwrite DefaultThinkingStatus (AC #13).
+		// 1. tool_start without <fairy_status> MUST NOT overwrite DefaultThinkingStatus or ToolStatus (AC #13 + P2-9).
 		writeEv("1", string(protocol.SSEEventToolStart), protocol.SSEToolStartPayload{
 			CallID:        "call-1",
 			ToolName:      "web_search",
 			DisplayStatus: "正在搜索网络…",
 		})
+		select {
+		case toolStartSentCh <- struct{}{}:
+		default:
+		}
 		<-step1Ch
 
 		// 2. Explicit <fairy_status> switches immediately; rapid second status respects min dwell.
@@ -287,12 +299,20 @@ func TestV211_PlaceholderFreeSendMessageAndMultiBubbleShimmerStateMachine(t *tes
 		t.Fatalf("expected only user message u-10 without empty assistant placeholder, got %+v", msgs)
 	}
 
-	// Wait for tool_start to arrive; StatusText MUST remain DefaultThinkingStatus ("思考中…")!
+	// Wait for tool_start to be sent; BOTH StatusText and ToolStatus MUST ignore tool_start (AC #13 + P2-9)!
 	run := app.ActiveRunForBot("bot-1")
 	if run == nil {
 		t.Fatalf("expected active run attached")
 	}
-	waitUntil(t, 2*time.Second, func() bool { return run.GetToolStatus() == "正在搜索网络…" })
+	select {
+	case <-toolStartSentCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for tool_start SSE write")
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := run.GetToolStatus(); got != "" {
+		t.Fatalf("P2-9 violated: tool_start wrote ToolStatus=%q, want empty", got)
+	}
 	if got := run.GetStatusText(); got != DefaultThinkingStatus {
 		t.Fatalf("AC #13 violated: tool_start overwrote StatusText to %q, want %q", got, DefaultThinkingStatus)
 	}
@@ -910,4 +930,160 @@ func waitUntil(t *testing.T, timeout time.Duration, pred func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("condition not met within %s", timeout)
+}
+
+func TestV211_ShimmerTimerRaceGhostAndStaleHandle(t *testing.T) {
+	// Subtest 1: Deterministic Unlock-to-dispatch gap — ClearShimmerTerminal / HandleBubbleDelivered
+	// interleaving BEFORE queued dispatch closures run MUST NEVER resurrect a ghost Shimmer.
+	t.Run("no_ghost_shimmer_on_delayed_dispatch", func(t *testing.T) {
+		var qMu sync.Mutex
+		var queue []func()
+		enqueue := func(fn func()) {
+			qMu.Lock()
+			queue = append(queue, fn)
+			qMu.Unlock()
+		}
+		drain := func() {
+			for {
+				qMu.Lock()
+				if len(queue) == 0 {
+					qMu.Unlock()
+					return
+				}
+				batch := queue
+				queue = nil
+				qMu.Unlock()
+				for _, fn := range batch {
+					fn()
+				}
+			}
+		}
+
+		// Case A: dwellTimer fires and queues dispatch, then ClearShimmerTerminal runs before drain.
+		runA := &ActiveRunStream{
+			RunID:              "run-ghost-a",
+			statusText:         DefaultThinkingStatus,
+			StatusText:         ui.NewSignal(DefaultThinkingStatus),
+			ToolStatus:         ui.NewSignal(""),
+			minStatusDwell:     10 * time.Millisecond,
+			postBubbleDebounce: 10 * time.Millisecond,
+		}
+		runA.ApplyServerStatus("第一阶段状态", enqueue)
+		runA.ApplyServerStatus("第二阶段队列状态", enqueue)
+		time.Sleep(25 * time.Millisecond) // dwellTimer has fired and enqueued its dispatch closure
+		runA.ClearShimmerTerminal(enqueue)
+		drain()
+		if got := runA.StatusText.Peek(); got != "" {
+			t.Fatalf("ghost Shimmer resurrected after dwellTimer + ClearShimmerTerminal: got %q", got)
+		}
+
+		// Case B: debounceTimer fires and queues dispatch, then ClearShimmerTerminal runs before drain.
+		runB := &ActiveRunStream{
+			RunID:              "run-ghost-b",
+			statusText:         DefaultThinkingStatus,
+			StatusText:         ui.NewSignal(DefaultThinkingStatus),
+			ToolStatus:         ui.NewSignal(""),
+			minStatusDwell:     10 * time.Millisecond,
+			postBubbleDebounce: 10 * time.Millisecond,
+		}
+		runB.HandleBubbleDelivered(false, enqueue)
+		time.Sleep(25 * time.Millisecond) // debounceTimer has fired and enqueued dispatch
+		runB.ClearShimmerTerminal(enqueue)
+		drain()
+		if got := runB.StatusText.Peek(); got != "" {
+			t.Fatalf("ghost Shimmer resurrected after debounceTimer + ClearShimmerTerminal: got %q", got)
+		}
+
+		// Case C: ApplyServerStatus queues dispatch, then HandleBubbleDelivered(false) runs before drain.
+		runC := &ActiveRunStream{
+			RunID:              "run-ghost-c",
+			statusText:         DefaultThinkingStatus,
+			StatusText:         ui.NewSignal(DefaultThinkingStatus),
+			ToolStatus:         ui.NewSignal(""),
+			minStatusDwell:     10 * time.Millisecond,
+			postBubbleDebounce: 500 * time.Millisecond,
+		}
+		runC.ApplyServerStatus("正在查资料", enqueue)
+		runC.HandleBubbleDelivered(false, enqueue)
+		drain()
+		if got := runC.StatusText.Peek(); got != "" {
+			t.Fatalf("stale ApplyServerStatus dispatch overwrote post-bubble empty state: got %q", got)
+		}
+		runC.StopTimers()
+	})
+
+	// Subtest 2: High-concurrency stress across dwellTimer, debounceTimer, HandleBubbleDelivered,
+	// ClearShimmerTerminal, AttachRunStream replacement, and cancelAllRuns under -race.
+	t.Run("high_concurrency_timer_and_run_replacement", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/runs/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		})
+		app, _, _, uiMu := newV211TestApp(t, mux)
+		app.SetShimmerTimingsForTest(3*time.Millisecond, 3*time.Millisecond)
+
+		dispatch := func(fn func()) {
+			uiMu.Lock()
+			defer uiMu.Unlock()
+			fn()
+		}
+
+		var prevRuns []*ActiveRunStream
+		for round := 0; round < 12; round++ {
+			run := app.AttachRunStream("bot-1", fmt.Sprintf("run-stress-%d", round), "u-1", "")
+			prevRuns = append(prevRuns, run)
+
+			var wg sync.WaitGroup
+			for g := 0; g < 4; g++ {
+				wg.Add(1)
+				go func(worker int) {
+					defer wg.Done()
+					for i := 0; i < 15; i++ {
+						switch (i + worker) % 4 {
+						case 0:
+							run.ApplyServerStatus(fmt.Sprintf("状态-%d-%d", worker, i), dispatch)
+						case 1:
+							run.ApplyServerStatus(fmt.Sprintf("排队状态-%d-%d", worker, i), dispatch)
+						case 2:
+							run.HandleBubbleDelivered(i%2 == 0, dispatch)
+						case 3:
+							time.Sleep(time.Millisecond)
+						}
+					}
+				}(g)
+			}
+			time.Sleep(4 * time.Millisecond)
+			if round%3 == 2 {
+				app.cancelAllRuns()
+			}
+			wg.Wait()
+			run.ClearShimmerTerminal(dispatch)
+		}
+
+		// Cancel remaining streams and wait for every consumeRunStream goroutine to exit cleanly.
+		app.cancelAllRuns()
+		for _, r := range prevRuns {
+			if r.finishedCh != nil {
+				<-r.finishedCh
+			}
+		}
+
+		// Wait beyond timer windows and assert every terminated run stays permanently empty.
+		time.Sleep(20 * time.Millisecond)
+		for _, r := range prevRuns {
+			if got := r.GetStatusText(); got != "" {
+				t.Fatalf("terminated run %s retained statusText=%q", r.RunID, got)
+			}
+			uiMu.Lock()
+			sigVal := r.StatusText.Peek()
+			uiMu.Unlock()
+			if sigVal != "" {
+				t.Fatalf("terminated run %s signal resurrected ghost Shimmer=%q", r.RunID, sigVal)
+			}
+		}
+	})
 }

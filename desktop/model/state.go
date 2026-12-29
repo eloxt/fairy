@@ -199,7 +199,7 @@ func (r *ActiveRunStream) ApplyServerStatus(raw string, dispatch func(func())) {
 		r.statusText = ""
 		r.mu.Unlock()
 		if dispatch != nil && r.StatusText != nil {
-			dispatch(func() { r.StatusText.Set("") })
+			dispatch(func() { r.StatusText.Set(r.GetStatusText()) })
 		}
 		return
 	}
@@ -217,24 +217,27 @@ func (r *ActiveRunStream) ApplyServerStatus(raw string, dispatch func(func())) {
 			if r.dwellTimer == nil {
 				gen := r.shimmerGen
 				wait := minDwell - elapsed
-				r.dwellTimer = time.AfterFunc(wait, func() {
+				var self *time.Timer
+				self = time.AfterFunc(wait, func() {
 					r.mu.Lock()
-					if r.terminal || r.shimmerGen != gen || r.pendingStatusText == "" {
+					if r.dwellTimer == self {
 						r.dwellTimer = nil
+					}
+					if r.terminal || r.shimmerGen != gen || r.pendingStatusText == "" {
 						r.mu.Unlock()
 						return
 					}
 					next := r.pendingStatusText
 					r.pendingStatusText = ""
-					r.dwellTimer = nil
 					r.hasServerStatus = true
 					r.statusText = next
 					r.statusShownAt = time.Now()
 					r.mu.Unlock()
 					if dispatch != nil && r.StatusText != nil {
-						dispatch(func() { r.StatusText.Set(next) })
+						dispatch(func() { r.StatusText.Set(r.GetStatusText()) })
 					}
 				})
+				r.dwellTimer = self
 			}
 			r.mu.Unlock()
 			return
@@ -250,7 +253,7 @@ func (r *ActiveRunStream) ApplyServerStatus(raw string, dispatch func(func())) {
 	r.mu.Unlock()
 
 	if dispatch != nil && r.StatusText != nil {
-		dispatch(func() { r.StatusText.Set(txt) })
+		dispatch(func() { r.StatusText.Set(r.GetStatusText()) })
 	}
 }
 
@@ -277,7 +280,7 @@ func (r *ActiveRunStream) HandleBubbleDelivered(hasMoreToolWork bool, dispatch f
 		r.statusText = DefaultThinkingStatus
 		r.mu.Unlock()
 		if dispatch != nil && r.StatusText != nil {
-			dispatch(func() { r.StatusText.Set(DefaultThinkingStatus) })
+			dispatch(func() { r.StatusText.Set(r.GetStatusText()) })
 		}
 		return
 	}
@@ -287,25 +290,28 @@ func (r *ActiveRunStream) HandleBubbleDelivered(hasMoreToolWork bool, dispatch f
 	if debounce <= 0 {
 		debounce = DefaultPostBubbleDebounce
 	}
-	r.debounceTimer = time.AfterFunc(debounce, func() {
+	var self *time.Timer
+	self = time.AfterFunc(debounce, func() {
 		r.mu.Lock()
-		if r.terminal || r.shimmerGen != gen {
+		if r.debounceTimer == self {
 			r.debounceTimer = nil
+		}
+		if r.terminal || r.shimmerGen != gen {
 			r.mu.Unlock()
 			return
 		}
-		r.debounceTimer = nil
 		r.hasServerStatus = false
 		r.statusText = DefaultThinkingStatus
 		r.mu.Unlock()
 		if dispatch != nil && r.StatusText != nil {
-			dispatch(func() { r.StatusText.Set(DefaultThinkingStatus) })
+			dispatch(func() { r.StatusText.Set(r.GetStatusText()) })
 		}
 	})
+	r.debounceTimer = self
 	r.mu.Unlock()
 
 	if dispatch != nil && r.StatusText != nil {
-		dispatch(func() { r.StatusText.Set("") })
+		dispatch(func() { r.StatusText.Set(r.GetStatusText()) })
 	}
 }
 
@@ -328,10 +334,10 @@ func (r *ActiveRunStream) ClearShimmerTerminal(dispatch func(func())) {
 	if dispatch != nil {
 		dispatch(func() {
 			if r.StatusText != nil {
-				r.StatusText.Set("")
+				r.StatusText.Set(r.GetStatusText())
 			}
 			if r.ToolStatus != nil {
-				r.ToolStatus.Set("")
+				r.ToolStatus.Set(r.GetToolStatus())
 			}
 		})
 	}
@@ -2714,8 +2720,11 @@ func (s *AppState) cancelAllRuns() {
 	s.activeRuns = make(map[string]*ActiveRunStream)
 	s.mu.Unlock()
 	for _, r := range runs {
-		if r.Cancel != nil {
-			r.Cancel()
+		if r != nil {
+			r.StopTimers()
+			if r.Cancel != nil {
+				r.Cancel()
+			}
 		}
 	}
 }
@@ -4939,15 +4948,18 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 		finishedCh:         make(chan struct{}),
 	}
 
-	var prevCancel context.CancelFunc
-	if prev := s.activeRuns[botID]; prev != nil && prev.Cancel != nil {
-		prevCancel = prev.Cancel
+	var prevRun *ActiveRunStream
+	if prev := s.activeRuns[botID]; prev != nil {
+		prevRun = prev
 	}
 	s.activeRuns[botID] = run
 	s.mu.Unlock()
 
-	if prevCancel != nil {
-		prevCancel()
+	if prevRun != nil {
+		prevRun.StopTimers()
+		if prevRun.Cancel != nil {
+			prevRun.Cancel()
+		}
 	}
 	s.syncStreamingFlags()
 	if s.ledger != nil && assistantMsgID != "" {
@@ -5102,23 +5114,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					run.ApplyServerStatus(p.Text, s.dispatch)
 				}
 			case protocol.SSEEventToolStart:
-				// V2.11 AC #13: SSEEventToolStart NEVER writes to run.StatusText / Shimmer UI.
-				// Keep internal ToolStatus updated strictly for non-UI diagnostics/legacy tests.
-				var p protocol.SSEToolStartPayload
-				if json.Unmarshal(ev.RawData, &p) == nil {
-					status := strings.TrimSpace(p.DisplayStatus)
-					if status == "" && !strings.HasPrefix(p.ToolName, "memory_") && p.ToolName != "save_memory" && p.ToolName != "forget_memory" {
-						status = strings.TrimSpace(p.RunningLabel)
-					}
-					if status != "" {
-						run.SetToolStatus(status)
-						s.dispatch(func() {
-							if run.ToolStatus != nil {
-								run.ToolStatus.Set(status)
-							}
-						})
-					}
-				}
+				// V2.11 AC #13 + P2-9: SSEEventToolStart NEVER writes to run.StatusText or run.ToolStatus.
 			case protocol.SSEEventToolProgress:
 				var p protocol.SSEToolProgressPayload
 				if json.Unmarshal(ev.RawData, &p) == nil && strings.TrimSpace(p.ApprovalID) != "" {
@@ -5135,15 +5131,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					})
 				}
 			case protocol.SSEEventToolEnd:
-				// V2.11 AC #13: SSEEventToolEnd NEVER modifies run.StatusText / Shimmer UI.
-				if run.GetToolStatus() != "" {
-					run.SetToolStatus("")
-					s.dispatch(func() {
-						if run.ToolStatus != nil {
-							run.ToolStatus.Set("")
-						}
-					})
-				}
+				// V2.11 AC #13 + P2-9: SSEEventToolEnd NEVER writes to run.StatusText or run.ToolStatus.
 			case protocol.SSEEventMessageBubble:
 				var p protocol.SSEMessageBubblePayload
 				if json.Unmarshal(ev.RawData, &p) == nil && p.Message.ID != "" {
@@ -5221,10 +5209,10 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 							run.HasVisibleText.Set(true)
 						}
 						if hadToolStatus && run.ToolStatus != nil {
-							run.ToolStatus.Set("")
+							run.ToolStatus.Set(run.GetToolStatus())
 						}
 						if hadStatus && run.StatusText != nil {
-							run.StatusText.Set("")
+							run.StatusText.Set(run.GetStatusText())
 						}
 						run.Text.Set(cleanFull)
 					})

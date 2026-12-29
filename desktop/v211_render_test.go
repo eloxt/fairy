@@ -24,11 +24,12 @@ func strPtrRenderV211(s string) *string { return &s }
 
 func TestHeadlessV211_MultiBubbleTimelineShimmerRetryAndDividerExemption(t *testing.T) {
 	// Cross-midnight & >= 5 minutes apart within the SAME turn (u-1 -> b-1 -> b-2)
+	// P2-10: Even when b-1 is >= 5m after its parent user message u-1, NO centered divider is inserted.
 	loc := time.Local
-	tUser := time.Date(2026, 12, 28, 23, 56, 0, 0, loc)
-	tB1 := time.Date(2026, 12, 28, 23, 57, 0, 0, loc)
-	tB2 := time.Date(2026, 12, 29, 0, 4, 0, 0, loc)  // 7m after b-1 & cross-midnight!
-	tU2 := time.Date(2026, 12, 29, 0, 12, 0, 0, loc) // 8m after b-2 -> new turn MUST have divider
+	tUser := time.Date(2026, 12, 28, 23, 50, 0, 0, loc)
+	tB1 := time.Date(2026, 12, 28, 23, 57, 0, 0, loc) // 7m after u-1 (same turn -> exempt!)
+	tB2 := time.Date(2026, 12, 29, 0, 4, 0, 0, loc)   // 7m after b-1 & cross-midnight (same turn -> exempt!)
+	tU2 := time.Date(2026, 12, 29, 0, 12, 0, 0, loc)  // 8m after b-2 -> new turn MUST have divider
 
 	var retryHits atomic.Int32
 	releaseRun := make(chan struct{})
@@ -217,7 +218,11 @@ func TestHeadlessV211_MultiBubbleTimelineShimmerRetryAndDividerExemption(t *test
 		t.Fatalf("expected approval card from lazy carrier c-1 to render")
 	}
 
-	// 2. Intra-turn timestamp divider exemption: NO divider for tB2 (00:04), YES divider for tU2 (00:12).
+	// 2. Intra-turn timestamp divider exemption: NO divider for tB1 (23:57, 7m after parent u-1) OR tB2 (00:04),
+	// YES divider for tU2 (00:12).
+	if tt.HasText(formatTimeSeparator(tB1)) {
+		t.Fatalf("P2-10: first assistant bubble b-1 >= 5m after parent user message u-1 must NOT produce a centered timestamp divider (%q)", formatTimeSeparator(tB1))
+	}
 	if tt.HasText(formatTimeSeparator(tB2)) {
 		t.Fatalf("intra-turn bubble b-2 must NOT produce a centered timestamp divider (%q)", formatTimeSeparator(tB2))
 	}
@@ -505,14 +510,28 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 			tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 			tt.Frame()
 
-			// 1. Default badge + 6 placeholder chips + editor rendered cleanly at top of AdminTabSystem.
-			for _, want := range []string{"系统提示词", "默认模板", "{{bot_name}}", "{{local_date}}", "{{date}}", "{{weekday}}", "{{timezone}}", "{{procedural_preferences}}"} {
+			// 1. Default badge + meta summary + 6 placeholder chips + disabled Save/Reset when untouched default.
+			for _, want := range []string{"系统提示词", "默认模板", "v1（已恢复默认）", "{{bot_name}}", "{{local_date}}", "{{date}}", "{{weekday}}", "{{timezone}}", "{{procedural_preferences}}"} {
 				if !tt.HasText(want) {
 					t.Fatalf("theme=%s missing %q, texts=%v", themeMode, want, tt.Texts())
 				}
 			}
+			// P2-11: Save and Reset buttons MUST be disabled when default & clean & applyNow=false.
+			_ = tt.Click("保存系统提示词")
+			tt.Frame()
+			mu.Lock()
+			sc0 := saveCalls
+			mu.Unlock()
+			if sc0 != 0 {
+				t.Fatalf("theme=%s expected Save disabled when clean & applyNow=false, got saveCalls=%d", themeMode, sc0)
+			}
+			_ = tt.Click("恢复默认")
+			tt.Frame()
+			if sh.HasBlockingModalOpen() {
+				t.Fatalf("theme=%s expected Reset disabled when already default & clean", themeMode)
+			}
 
-			// 2. Preview Modal (640x620) + blocking modal check + empty procedural checkbox folding + copy button.
+			// 2. Preview Modal (640x620) + sample context micro-row + read-only TextArea + primary Close button.
 			if err := tt.Click("预览渲染效果"); err != nil {
 				t.Fatalf("click preview: %v", err)
 			}
@@ -520,8 +539,8 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 			if !sh.HasBlockingModalOpen() {
 				t.Fatalf("theme=%s expected HasBlockingModalOpen()=true while preview modal open", themeMode)
 			}
-			if !tt.HasText("实时渲染预览") || !tt.HasText("模拟无长期偏好") {
-				t.Fatalf("theme=%s preview modal missing expected copy", themeMode)
+			if !tt.HasText("实时渲染预览") || !tt.HasText("模拟无长期偏好") || !tt.HasText("示例上下文：助手「") {
+				t.Fatalf("theme=%s preview modal missing expected copy, texts=%v", themeMode, tt.Texts())
 			}
 			if err := tt.Click("模拟无长期偏好"); err != nil {
 				t.Fatalf("click empty procedural checkbox: %v", err)
@@ -596,17 +615,21 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 				t.Fatalf("theme=%s expected synced latest version notice, texts=%v", themeMode, tt.Texts())
 			}
 
-			// 6. Save succeeds -> pill updates to "已自定义" and version increments.
+			// 6. Save succeeds -> pill updates to "已自定义", version increments, and immediate-rollout success note persists across frames.
 			if err := tt.Click("保存系统提示词"); err != nil {
 				t.Fatalf("click save (success): %v", err)
 			}
 			deadline = time.Now().Add(2 * time.Second)
 			for time.Now().Before(deadline) {
 				tt.Frame()
-				if tt.HasText("已保存（v3）") {
+				if tt.HasText("已保存（v3），所有活跃会话将在下一轮生效") {
 					break
 				}
 				time.Sleep(15 * time.Millisecond)
+			}
+			tt.Frame()
+			if !tt.HasText("已保存（v3），所有活跃会话将在下一轮生效") {
+				t.Fatalf("theme=%s expected immediate-rollout saved note to persist after flush, texts=%v", themeMode, tt.Texts())
 			}
 			if !tt.HasText("已自定义") {
 				t.Fatalf("theme=%s expected 已自定义 status pill after save", themeMode)
@@ -618,13 +641,21 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 				t.Fatalf("theme=%s expected ApplyImmediately=true transmitted on save", themeMode)
 			}
 
-			// 7. Reset modal: "填入编辑区预览" performs 0 API calls; "恢复并立即保存" calls reset endpoint.
+			// 7. Reset modal: when applyNow is ON, shows amber Prompt Cache notice; "填入编辑区预览" performs 0 API calls;
+			// "恢复并立即保存" calls reset endpoint and keeps success note + （已恢复默认） meta.
+			if err := tt.Click("保存后立即对所有活跃会话生效"); err != nil {
+				t.Fatalf("re-enable applyNow before reset modal: %v", err)
+			}
+			tt.Frame()
 			if err := tt.Click("恢复默认"); err != nil {
 				t.Fatalf("click 恢复默认: %v", err)
 			}
 			tt.Frame()
 			if !sh.HasBlockingModalOpen() || !tt.HasText("恢复默认系统提示词") {
 				t.Fatalf("theme=%s expected reset dialog blocking modal", themeMode)
+			}
+			if !tt.HasText("强制重锚定默认系统提示词并重建 Prompt Cache") {
+				t.Fatalf("theme=%s expected amber Prompt Cache notice inside reset modal when applyNow=true, texts=%v", themeMode, tt.Texts())
 			}
 			if err := tt.Click("填入编辑区预览"); err != nil {
 				t.Fatalf("click 填入编辑区预览: %v", err)
@@ -651,6 +682,10 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 					break
 				}
 				time.Sleep(15 * time.Millisecond)
+			}
+			tt.Frame()
+			if !tt.HasText("已恢复默认（v4）") || !tt.HasText("v4（已恢复默认）") {
+				t.Fatalf("theme=%s expected reset saved note and （已恢复默认） meta to persist, texts=%v", themeMode, tt.Texts())
 			}
 			if !tt.HasText("默认模板") {
 				t.Fatalf("theme=%s expected 默认模板 pill after reset", themeMode)
@@ -681,10 +716,20 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 
 func TestHeadlessV211_AdminSystemPrompt_BlockerOver32kAndSoftWarningModal(t *testing.T) {
 	var saveCount atomic.Int32
+	saveStarted := make(chan struct{}, 1)
+	releaseSave := make(chan struct{})
+	var closeSaveOnce sync.Once
+	closeSave := func() { closeSaveOnce.Do(func() { close(releaseSave) }) }
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/v1/admin/system-prompt" && r.Method == http.MethodPut {
 			saveCount.Add(1)
+			select {
+			case saveStarted <- struct{}{}:
+			default:
+			}
+			<-releaseSave
 			var req protocol.UpdateAdminSystemPromptRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminSystemPromptDTO{
@@ -700,6 +745,7 @@ func TestHeadlessV211_AdminSystemPrompt_BlockerOver32kAndSoftWarningModal(t *tes
 		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
 	}))
 	defer srv.Close()
+	defer closeSave()
 
 	sh := newTestShell(t)
 	sh.PlatformOS = "darwin"
@@ -739,7 +785,8 @@ func TestHeadlessV211_AdminSystemPrompt_BlockerOver32kAndSoftWarningModal(t *tes
 		t.Fatalf("expected blocker summary for >32k template, texts=%v", tt.Texts())
 	}
 
-	// Switch to soft-warning-only template (missing <fairy_status> etc.): Save opens warning AlertDialog!
+	// Switch to soft-warning-only template (missing <fairy_status> etc.), edit draft via chip so Save is enabled:
+	// Save opens warning AlertDialog, and while request is in flight button displays "保存中…"!
 	softOnly := "You are {{bot_name}} on {{local_date}}. Use send_message."
 	sh.App.AdminSystemPrompt.Set(&protocol.AdminSystemPromptDTO{
 		Template:        softOnly,
@@ -753,6 +800,10 @@ func TestHeadlessV211_AdminSystemPrompt_BlockerOver32kAndSoftWarningModal(t *tes
 	if !tt.HasText("缺少 <fairy_status>") {
 		t.Fatalf("expected soft warning banner, texts=%v", tt.Texts())
 	}
+	if err := tt.Click("插入占位符 {{timezone}}"); err != nil {
+		t.Fatalf("dirty draft with chip: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("保存系统提示词"); err != nil {
 		t.Fatalf("click save with soft warnings: %v", err)
 	}
@@ -766,6 +817,16 @@ func TestHeadlessV211_AdminSystemPrompt_BlockerOver32kAndSoftWarningModal(t *tes
 	if err := tt.Click("仍然保存"); err != nil {
 		t.Fatalf("click 仍然保存: %v", err)
 	}
+	select {
+	case <-saveStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected save HTTP request to start")
+	}
+	tt.Frame()
+	if !tt.HasText("保存中…") {
+		t.Fatalf("P2-11: expected Save button label to show 保存中… while request in flight, texts=%v", tt.Texts())
+	}
+	closeSave()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
@@ -774,9 +835,210 @@ func TestHeadlessV211_AdminSystemPrompt_BlockerOver32kAndSoftWarningModal(t *tes
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if saveCount.Load() != 1 {
-		t.Fatalf("expected save to execute after soft-warning confirmation")
+	tt.Frame()
+	if saveCount.Load() != 1 || !tt.HasText("已保存（v2）") {
+		t.Fatalf("expected save to execute and preserve saved note after soft-warning confirmation, texts=%v", tt.Texts())
 	}
+}
+
+func TestHeadlessV211_ZeroClickAsyncHydrationWatchFlushGuards(t *testing.T) {
+	// P1-6 regression: MyGo ui.Watch defers downstream flush() until after the outer Watch returns.
+	// Verify zero-click async hydration of AdminSystemPrompt and AdminMemorySleep(Enabled=false)
+	// neither marks draft dirty nor fires spurious PUT/PATCH requests, and subsequent server updates
+	// plus save/reset success notes are preserved intact.
+	var (
+		promptPutCalls atomic.Int32
+		settingsWrites atomic.Int32
+	)
+	now := time.Now().UTC()
+	customV2 := "Custom V2 for {{bot_name}} on {{local_date}}\nUse send_message, <fairy_status>x</fairy_status>, <fairy_notification>y</fairy_notification>, <retrieved_context>z</retrieved_context>, {{procedural_preferences}}."
+	customV3 := "Custom V3 for {{bot_name}} on {{local_date}}\nUse send_message, <fairy_status>x</fairy_status>, <fairy_notification>y</fairy_notification>, <retrieved_context>z</retrieved_context>, {{procedural_preferences}}."
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1/admin/system-prompt" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminSystemPromptDTO{
+				Template:        customV2,
+				DefaultTemplate: prompttmpl.DefaultSystemPromptTemplate,
+				IsDefault:       false,
+				Version:         2,
+				UpdatedByName:   "Owner",
+				UpdatedAt:       &now,
+				Placeholders:    prompttmpl.SupportedPlaceholders(),
+				Validation:      prompttmpl.ValidateTemplate(customV2),
+			}))
+		case r.URL.Path == "/v1/admin/system-prompt" && r.Method == http.MethodPut:
+			promptPutCalls.Add(1)
+			var req protocol.UpdateAdminSystemPromptRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			// Return a normalized/trimmed template that differs slightly from draft to force draftSig.Set()
+			// to schedule a deferred ui.Watch(draftSig.Get) flush after executeSave sets savedNoteSig!
+			normalized := strings.TrimSpace(req.Template) + "\n# server-normalized"
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminSystemPromptDTO{
+				Template:        normalized,
+				DefaultTemplate: prompttmpl.DefaultSystemPromptTemplate,
+				IsDefault:       false,
+				Version:         4,
+				UpdatedByName:   "Owner",
+				UpdatedAt:       &now,
+				Placeholders:    prompttmpl.SupportedPlaceholders(),
+				Validation:      prompttmpl.ValidateTemplate(normalized),
+			}))
+		case r.URL.Path == "/v1/admin/system-prompt/reset" && r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminSystemPromptDTO{
+				Template:        prompttmpl.DefaultSystemPromptTemplate,
+				DefaultTemplate: prompttmpl.DefaultSystemPromptTemplate,
+				IsDefault:       true,
+				Version:         5,
+				UpdatedByName:   "Owner",
+				UpdatedAt:       &now,
+				Placeholders:    prompttmpl.SupportedPlaceholders(),
+				Validation:      prompttmpl.ValidateTemplate(prompttmpl.DefaultSystemPromptTemplate),
+			}))
+		case r.URL.Path == "/v1/admin/settings" && (r.Method == http.MethodPatch || r.Method == http.MethodPut):
+			settingsWrites.Add(1)
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		default:
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	sh.App.Client = model.NewClient(srv.URL, "dev-v211-p16", model.NewMemorySecretStore(), srv.Client())
+	sh.App.Client.SetTokens("admin-tok", time.Now().Add(time.Hour), "")
+	sh.App.SetCurrentUser(&protocol.UserDTO{
+		ID: "u-admin", Email: "admin@fairy.test", Nickname: "Owner",
+		Role: protocol.RoleAdmin, Status: protocol.UserStatusActive,
+	})
+	sh.App.SetGate(model.GateReady)
+	// Start with AdminSystemPrompt == nil and AdminMemorySleep == nil (default switch starts true!).
+	sh.App.AdminSystemPrompt.Set(nil)
+	sh.App.AdminMemorySleep.Set(nil)
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabSystem)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 2600)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	// 1. Wait for zero-click async hydration of customV2 (via lazy mount fetch).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("v2 ·") && tt.HasText("已自定义") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Drain extra frames so any deferred ui.Watch(draftSig.Get) flush has definitely run.
+	for i := 0; i < 4; i++ {
+		tt.Frame()
+	}
+	if tt.HasText("未保存更改") {
+		t.Fatalf("P1-6: zero-click async hydration falsely marked draft dirty (未保存更改), texts=%v", tt.Texts())
+	}
+	if promptPutCalls.Load() != 0 {
+		t.Fatalf("P1-6: zero-click async hydration fired spurious PUT requests: %d", promptPutCalls.Load())
+	}
+
+	// 2. Push a SECOND server update (v3) while user still has zero clicks -> MUST refresh cleanly!
+	sh.App.AdminSystemPrompt.Set(&protocol.AdminSystemPromptDTO{
+		Template:        customV3,
+		DefaultTemplate: prompttmpl.DefaultSystemPromptTemplate,
+		IsDefault:       false,
+		Version:         3,
+		UpdatedByName:   "OtherAdmin",
+		UpdatedAt:       &now,
+		Placeholders:    prompttmpl.SupportedPlaceholders(),
+		Validation:      prompttmpl.ValidateTemplate(customV3),
+	})
+	for i := 0; i < 4; i++ {
+		tt.Frame()
+	}
+	if !tt.HasText("v3 ·") || tt.HasText("未保存更改") {
+		t.Fatalf("P1-6: subsequent server hydration failed or falsely marked dirty, texts=%v", tt.Texts())
+	}
+
+	// 3. Passive hydration of AdminMemorySleep with Enabled == false MUST NOT trigger PATCH /v1/admin/settings!
+	sleepOff := model.DefaultMemorySleepPolicy()
+	sleepOff.Enabled = false
+	sh.App.AdminMemorySleep.Set(&model.SystemSettingsV25Meta{
+		MemorySleep: &sleepOff,
+	})
+	for i := 0; i < 5; i++ {
+		tt.Frame()
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := settingsWrites.Load(); got != 0 {
+		t.Fatalf("P1-6: passive hydration of memory_sleep Enabled=false fired %d spurious PATCH/PUT writes", got)
+	}
+
+	// 4. User edits via chip, saves, server returns normalized template (triggering draftSig.Set) ->
+	// "已保存（v4）" MUST NOT be cleared by deferred ui.Watch(draftSig.Get) flush!
+	if err := tt.Click("插入占位符 {{timezone}}"); err != nil {
+		t.Fatalf("click chip: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("未保存更改") {
+		t.Fatalf("expected dirty indicator after real user edit")
+	}
+	if err := tt.Click("保存系统提示词"); err != nil {
+		t.Fatalf("click save: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("已保存（v4）") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for i := 0; i < 4; i++ {
+		tt.Frame()
+	}
+	if !tt.HasText("已保存（v4）") {
+		t.Fatalf("P1-6: saved feedback was wiped by deferred ui.Watch flush after normalized template sync, texts=%v", tt.Texts())
+	}
+	if tt.HasText("未保存更改") {
+		t.Fatalf("P1-6: draft falsely remained dirty after save sync, texts=%v", tt.Texts())
+	}
+
+	// 5. Reset default -> "已恢复默认（v5）" MUST NOT be cleared by deferred ui.Watch flush!
+	if err := tt.Click("恢复默认"); err != nil {
+		t.Fatalf("click 恢复默认: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("恢复并立即保存"); err != nil {
+		t.Fatalf("click 恢复并立即保存: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("已恢复默认（v5）") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for i := 0; i < 4; i++ {
+		tt.Frame()
+	}
+	if !tt.HasText("已恢复默认（v5）") {
+		t.Fatalf("P1-6: reset feedback was wiped by deferred ui.Watch flush, texts=%v", tt.Texts())
+	}
+	if tt.HasText("未保存更改") {
+		t.Fatalf("P1-6: draft falsely remained dirty after reset sync, texts=%v", tt.Texts())
+	}
+	assertReactiveClean(t, tt, "V211ZeroClickAsyncHydration")
 }
 
 func TestHeadlessV211_ExportVisualScreenshots(t *testing.T) {

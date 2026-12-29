@@ -2445,7 +2445,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	}
 	memorySleepEnabledSig := ui.NewSignal(initSleepEnabled)
 	memorySleepSaving := ui.NewSignal(false)
-	memorySleepSyncing := false
+	lastSyncedMemorySleepEnabled := initSleepEnabled
 	savedNote := ui.NewSignal("")
 	errNote := ui.NewSignal("")
 	saving := ui.NewSignal(false)
@@ -2534,7 +2534,26 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	attSavedNote := ui.NewSignal("")
 	attErrNote := ui.NewSignal("")
 	attConfirmUnverified := ui.NewSignal(false)
-	attSyncingFromServer := false
+	type attS3DraftSnapshot struct {
+		Endpoint     string
+		Region       string
+		Bucket       string
+		AccessKey    string
+		SecretKey    string
+		KeyPrefix    string
+		PathStyle    bool
+		AllowPrivate bool
+	}
+	lastSyncedAttDraft := attS3DraftSnapshot{
+		Endpoint:     initAttEndpoint,
+		Region:       initAttRegion,
+		Bucket:       initAttBucket,
+		AccessKey:    initAttAccessKey,
+		SecretKey:    "",
+		KeyPrefix:    initAttKeyPrefix,
+		PathStyle:    initAttPathStyle,
+		AllowPrivate: initAttAllowPrivate,
+	}
 	lastAppliedAttFP := fingerprintAttachmentStorage(initAttCfg)
 
 	applyAttachmentStorageConfig := func(cfg *protocol.AttachmentStorageConfigDTO, force bool) {
@@ -2546,27 +2565,29 @@ func renderAdminSettingsTab(sh *ShellUI) {
 			return
 		}
 		lastAppliedAttFP = fp
-		attSyncingFromServer = true
-		attDriverSig.Set(model.NormalizeAttachmentStorageDriver(cfg.Driver))
+		nextSnap := attS3DraftSnapshot{}
 		if cfg.S3 != nil {
-			attEndpointSig.Set(cfg.S3.Endpoint)
-			attRegionSig.Set(cfg.S3.Region)
-			attBucketSig.Set(cfg.S3.Bucket)
-			attAccessKeySig.Set(cfg.S3.AccessKeyID)
-			attKeyPrefixSig.Set(cfg.S3.KeyPrefix)
-			attPathStyleSig.Set(cfg.S3.PathStyle)
-			attAllowPrivateSig.Set(cfg.S3.AllowPrivateEndpoint)
-		} else {
-			attEndpointSig.Set("")
-			attRegionSig.Set("")
-			attBucketSig.Set("")
-			attAccessKeySig.Set("")
-			attKeyPrefixSig.Set("")
-			attPathStyleSig.Set(false)
-			attAllowPrivateSig.Set(false)
+			nextSnap = attS3DraftSnapshot{
+				Endpoint:     cfg.S3.Endpoint,
+				Region:       cfg.S3.Region,
+				Bucket:       cfg.S3.Bucket,
+				AccessKey:    cfg.S3.AccessKeyID,
+				SecretKey:    "",
+				KeyPrefix:    cfg.S3.KeyPrefix,
+				PathStyle:    cfg.S3.PathStyle,
+				AllowPrivate: cfg.S3.AllowPrivateEndpoint,
+			}
 		}
-		attSecretKeySig.Set("")
-		attSyncingFromServer = false
+		lastSyncedAttDraft = nextSnap
+		attDriverSig.Set(model.NormalizeAttachmentStorageDriver(cfg.Driver))
+		attEndpointSig.Set(nextSnap.Endpoint)
+		attRegionSig.Set(nextSnap.Region)
+		attBucketSig.Set(nextSnap.Bucket)
+		attAccessKeySig.Set(nextSnap.AccessKey)
+		attKeyPrefixSig.Set(nextSnap.KeyPrefix)
+		attPathStyleSig.Set(nextSnap.PathStyle)
+		attAllowPrivateSig.Set(nextSnap.AllowPrivate)
+		attSecretKeySig.Set(nextSnap.SecretKey)
 	}
 
 	applySettings := func(cfg *protocol.SystemSettingsDTO) {
@@ -2622,16 +2643,6 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		}
 	})
 
-	type attS3DraftSnapshot struct {
-		Endpoint     string
-		Region       string
-		Bucket       string
-		AccessKey    string
-		SecretKey    string
-		KeyPrefix    string
-		PathStyle    bool
-		AllowPrivate bool
-	}
 	attS3DraftWatchInit := false
 	ui.Watch(func() attS3DraftSnapshot {
 		return attS3DraftSnapshot{
@@ -2649,9 +2660,10 @@ func renderAdminSettingsTab(sh *ShellUI) {
 			attS3DraftWatchInit = true
 			return
 		}
-		if attSyncingFromServer || cur == prev {
+		if cur == lastSyncedAttDraft || cur == prev {
 			return
 		}
+		lastSyncedAttDraft = cur
 		attTestPassedSig.Set(false)
 		attTestSuccessMsg.Set("")
 		attTestErrMsg.Set("")
@@ -2676,9 +2688,8 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		return sh.App.AdminMemorySleep.Get()
 	}, func(meta, _ *model.SystemSettingsV25Meta) {
 		if meta != nil && meta.MemorySleep != nil {
-			memorySleepSyncing = true
+			lastSyncedMemorySleepEnabled = meta.MemorySleep.Enabled
 			memorySleepEnabledSig.Set(meta.MemorySleep.Enabled)
-			memorySleepSyncing = false
 		}
 	})
 
@@ -2688,9 +2699,10 @@ func renderAdminSettingsTab(sh *ShellUI) {
 			sleepSwitchInit = true
 			return
 		}
-		if memorySleepSyncing || on == prev {
+		if on == lastSyncedMemorySleepEnabled || on == prev {
 			return
 		}
+		lastSyncedMemorySleepEnabled = on
 		sleepCfg := model.DefaultMemorySleepPolicy()
 		if sh.App.AdminMemorySleep != nil {
 			if cur := sh.App.AdminMemorySleep.Peek(); cur != nil && cur.MemorySleep != nil {
@@ -2712,9 +2724,8 @@ func renderAdminSettingsTab(sh *ShellUI) {
 				}
 				memorySleepSaving.Set(false)
 				if err != nil {
-					memorySleepSyncing = true
+					lastSyncedMemorySleepEnabled = prevVal
 					memorySleepEnabledSig.Set(prevVal)
-					memorySleepSyncing = false
 					errNote.Set("更新夜间记忆自动整理失败：" + formatAdminAPIError(err))
 					return
 				}
