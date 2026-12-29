@@ -183,7 +183,7 @@ func renderComparisonWidget(spec *protocol.UIWidgetSpec, fallbackTitle string) {
 						badge = "推荐"
 					}
 					if badge != "" {
-						statusPill(badge, emeraldBadgeTextColor(), emeraldBadgeBgColor())
+						statusPill(badge, activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 					}
 				})
 			}
@@ -259,14 +259,14 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 			ui.Box().Style(
 				s.Size(32),
 				s.Radius(9),
-				s.Background(emeraldBadgeBgColor()),
+				s.Background(activeNeutralBadgeBgColor()),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.NoShrink(true),
 			).Children(func() {
 				ui.Icon(botAvatarSVG(sc.IconID)).Style(
 					s.Size(18),
-					s.TextColor(emeraldBadgeTextColor()),
+					s.TextColor(activeNeutralBadgeTextColor()),
 				)
 			})
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
@@ -510,7 +510,7 @@ func renderChecklistWidget(sh *ShellUI, bot protocol.BotDTO, msgID, blockID stri
 							}),
 						).Children(func() {
 							ui.Show(func() bool { return checkedMap.Get()[it.ID] }, func() {
-								ui.Icon(svgCheck).Style(s.Size(10.5), s.TextColor(s.Hex("#FFFFFF")))
+								ui.Icon(svgCheck).Style(s.Size(10.5), s.TextColor(s.Palette.AccentText))
 							})
 						})
 

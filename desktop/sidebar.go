@@ -827,7 +827,7 @@ func renderPinnedBotTile(
 						}
 						return s.Of(
 							s.BorderColor(border),
-							s.Background(botIconColorForID(metaMemo.Get().AvatarColor)),
+							s.Background(s.Palette.Accent),
 						)
 					}),
 				).PassThrough(true)
@@ -849,7 +849,7 @@ func renderPinnedBotTile(
 						}
 						return s.Of(
 							s.BorderColor(border),
-							s.Background(botIconColorForID(metaMemo.Get().AvatarColor)),
+							s.Background(s.Palette.Accent),
 						)
 					}),
 				).PassThrough(true)
@@ -1062,7 +1062,7 @@ func renderSidebarBotRow(
 				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
 					if selectedMemo.Get() {
-						return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
+						return s.Background(s.Palette.Accent)
 					}
 					return s.Background(s.Transparent)
 				}),
@@ -1105,9 +1105,7 @@ func renderSidebarBotRow(
 						s.Size(6.5),
 						s.Radius(999),
 						s.NoShrink(true),
-						s.Dynamic(func() s.Attr {
-							return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
-						}),
+						s.Background(s.Palette.Accent),
 					).Tooltip("生成中")
 				})
 				ui.Show(func() bool {
@@ -1117,9 +1115,7 @@ func renderSidebarBotRow(
 						s.Size(6.5),
 						s.Radius(999),
 						s.NoShrink(true),
-						s.Dynamic(func() s.Attr {
-							return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
-						}),
+						s.Background(s.Palette.Accent),
 					).Label("未读")
 				})
 			})
@@ -1228,7 +1224,7 @@ func renderCompactRailBotItem(
 				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
 					if selectedMemo.Get() {
-						return s.Background(botIconColorForID(metaMemo.Get().AvatarColor))
+						return s.Background(s.Palette.Accent)
 					}
 					return s.Background(s.Transparent)
 				}),
@@ -1269,7 +1265,7 @@ func renderCompactRailBotItem(
 						}
 						return s.Of(
 							s.BorderColor(border),
-							s.Background(botIconColorForID(metaMemo.Get().AvatarColor)),
+							s.Background(s.Palette.Accent),
 						)
 					}),
 				).PassThrough(true)

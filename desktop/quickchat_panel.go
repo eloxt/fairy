@@ -1095,7 +1095,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 		if len(bots) > 0 {
 			return bots[0]
 		}
-		return protocol.BotDTO{Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald"}
+		return protocol.BotDTO{Name: "Fairy", AvatarIcon: protocol.DefaultBotAvatarIcon, AvatarColor: protocol.DefaultBotAvatarColor}
 	}, func(a, b protocol.BotDTO) bool {
 		return reflect.DeepEqual(a, b)
 	})
@@ -1198,7 +1198,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 						bg := s.Color{}
 						if pinned {
 							col = s.Palette.Accent
-							bg = emeraldBadgeBgColor()
+							bg = s.LightDark(s.RGBA(0, 0, 0, 0.065), s.RGBA(255, 255, 255, 0.09))
 						}
 						ui.Box().Label("固定浮窗").Style(
 							s.Size(24),
@@ -1530,38 +1530,45 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 					renderQuickChatAttachScreenBtn(sh, m)
 				})
 
-				// Circular 30x30 Send / Stop Button
+				// Circular 30x30 Send / Stop Button (V5.5 unified pure monochrome across all bots)
 				ui.Dynamic(func() {
 					running := isRunningMemo.Get()
 					canSend := canSendMemo.Get()
-					bot := activeBotMemo.Get()
 
 					if running {
 						ui.Box().Label("停止生成").Style(
 							s.Size(30),
 							s.Radius(15),
-							s.Background(botAccentColor(sh, bot.ID)),
+							s.Background(s.Palette.Accent),
+							s.Hover(s.Background(s.Palette.AccentHover)),
+							s.Pressed(s.Background(s.Palette.AccentPressed)),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.Cursor(s.CursorPointer),
 						).OnClick(func() {
 							m.StopActiveRun()
 						}).Children(func() {
-							renderIcon(sh, "stop.fill", svgStopSquare, 10.5, botBubbleTextColor(sh, bot.ID))
+							renderIcon(sh, "stop.fill", svgStopSquare, 10.5, s.Palette.AccentText)
 						})
 						return
 					}
 
-					bg := quickChatChipBg()
-					iconCol := textTertiaryColor()
+					bg := idleSendBgColor()
+					iconCol := idleSendIconColor()
+					hoverAttr := s.Of()
 					if canSend {
-						bg = botAccentColor(sh, bot.ID)
-						iconCol = botBubbleTextColor(sh, bot.ID)
+						bg = s.Palette.Accent
+						iconCol = s.Palette.AccentText
+						hoverAttr = s.Of(
+							s.Hover(s.Background(s.Palette.AccentHover)),
+							s.Pressed(s.Background(s.Palette.AccentPressed)),
+						)
 					}
 					ui.Box().Label("发送提问").Style(
 						s.Size(30),
 						s.Radius(15),
 						s.Background(bg),
+						hoverAttr,
 						s.Align(s.Center),
 						s.Justify(s.Center),
 						s.Cursor(s.CursorPointer),

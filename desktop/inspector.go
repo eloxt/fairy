@@ -784,7 +784,7 @@ func renderInspectorConfigTab(
 			s.BorderColor(s.Palette.Border),
 		).Children(func() {
 			ui.Text("侧栏置顶").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-			ui.Switch(form.pinnedSig, "").Label("侧栏置顶")
+			fairySwitch(form.pinnedSig, "").Label("侧栏置顶")
 		})
 
 		// 4.5 V2.2 External Connections (Exception-Only Visibility: hidden when user has 0 available connectors;
@@ -820,7 +820,7 @@ func renderInspectorConfigTab(
 							s.LineHeight(1.35),
 						)
 					})
-					ui.Switch(form.allowClientToolsSig, "").Label("允许本助手使用本机工具")
+					fairySwitch(form.allowClientToolsSig, "").Label("允许本助手使用本机工具")
 				})
 			})
 		})
@@ -963,7 +963,7 @@ func renderInspectorExternalConnections(sh *ShellUI, botID string, errSig *ui.Si
 									}
 								})
 							})
-							ui.Switch(rowSig, "").Label("允许此助手使用 " + conn.DisplayName)
+							fairySwitch(rowSig, "").Label("允许此助手使用 " + conn.DisplayName)
 						})
 					}
 				})

@@ -1036,7 +1036,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 								s.Hover(s.Background(insetRowHoverColor())),
 								ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
 							).Children(func() {
-								// Left: Radio indicator + DisplayName + emerald "使用中" pill + metadata line
+								// Left: Radio indicator + DisplayName + neutral "使用中" pill + metadata line
 								ui.Row().Style(s.Align(s.Center), s.Gap(12), s.Grow(1), s.MinWidth(0)).Children(func() {
 									radioBtn := ui.ButtonBase().
 										Label("切换主对话模型 " + m.DisplayName).
@@ -1058,7 +1058,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 											s.BorderWidth(2),
 											s.BorderColor(s.Palette.Accent),
 										).Children(func() {
-											ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Hex("#FFFFFF")))
+											ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Palette.AccentText))
 										})
 									} else {
 										radioBtn.Style(
@@ -1078,7 +1078,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 												s.SingleLine(true),
 											)
 											if m.IsEnabled {
-												statusPill("使用中", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+												statusPill("使用中", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 											}
 										})
 										metaParts := []string{
@@ -1207,7 +1207,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 							ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 								ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
 								if enabled {
-									statusPill("已启用", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+									statusPill("已启用", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 								} else {
 									statusPill("未启用", s.Palette.TextMuted, subtleFillColor())
 								}
@@ -1440,7 +1440,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				ui.Show(func() bool { return !lookupLoading.Get() && lookupMatched.Get() }, func() {
 					insetSubbox(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-							ui.Text("模型参数摘要").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(emeraldBadgeTextColor()))
+							ui.Text("模型参数摘要").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 							ui.ButtonBase().
 								Label("切换手动微调参数").
 								Style(s.Padding(2, 6), s.Radius(6), s.Hover(s.Background(insetRowHoverColor()))).
@@ -1559,15 +1559,15 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 							ui.Text("支持工具调用").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
-							ui.Switch(supportsTools, "").Label("支持工具调用")
+							fairySwitch(supportsTools, "").Label("支持工具调用")
 						})
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 							ui.Text("支持图片输入").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
-							ui.Switch(supportsVision, "").Label("支持图片输入")
+							fairySwitch(supportsVision, "").Label("支持图片输入")
 						})
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 							ui.Text("支持提示词缓存").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
-							ui.Switch(supportsCaching, "").Label("支持提示词缓存")
+							fairySwitch(supportsCaching, "").Label("支持提示词缓存")
 						})
 						ui.Field("环境变量 Key 引用（可选）", func() {
 							ui.TextInput(apiKeyRef).Placeholder("例如：ANTHROPIC_API_KEY").Label("API Key Ref").Style(s.Width(s.Fill))
@@ -1804,7 +1804,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				insetSubbox(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 						ui.Text("启用向量检索").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-						ui.Switch(embEnabled, "").Label("启用全局向量检索模型")
+						fairySwitch(embEnabled, "").Label("启用全局向量检索模型")
 					})
 
 					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
@@ -2769,7 +2769,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 					ui.Dynamic(func() {
 						cfg := currentWebSearchConfig(sh, false)
 						if cfg != nil && cfg.Enabled && isWebSearchConfigured(cfg) {
-							statusPill("已启用 · "+webSearchProviderShortLabel(cfg.Provider), emeraldBadgeTextColor(), emeraldBadgeBgColor())
+							statusPill("已启用 · "+webSearchProviderShortLabel(cfg.Provider), activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 							return
 						}
 						if cfg != nil && !cfg.Enabled && isWebSearchConfigured(cfg) {
@@ -2786,7 +2786,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 						"启用后助手可主动检索最新网络资讯并在气泡底部附带来源链接；未配置或停用时对用户静默隐藏",
 						false,
 						func() {
-							ui.Switch(wsEnabledSig, "").Label("启用联网搜索")
+							fairySwitch(wsEnabledSig, "").Label("启用联网搜索")
 						},
 					)
 					insetRow(
@@ -3224,7 +3224,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 									s.SingleLine(true),
 									tnumAttr(),
 								)
-								sw := ui.Switch(memorySleepEnabledSig, "").Label("夜间记忆自动整理")
+								sw := fairySwitch(memorySleepEnabledSig, "").Label("夜间记忆自动整理")
 								sw.Disabled(memorySleepSaving.Get)
 							})
 						},
@@ -3370,7 +3370,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							statusPill(label, mutedBadgeTextColor(), mutedBadgeBgColor())
 							return
 						}
-						statusPill(label, emeraldBadgeTextColor(), emeraldBadgeBgColor())
+						statusPill(label, activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 					})
 				})
 				ui.Text("控制新上传图片与文档的存储位置；切换驱动不影响历史文件读取。").Style(
@@ -3452,7 +3452,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 										}),
 									).Children(func() {
 										ui.Show(func() bool { return attDriverSig.Get() == opt.driver }, func() {
-											ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Hex("#FFFFFF")))
+											ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Palette.AccentText))
 										})
 									})
 
@@ -3556,7 +3556,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							"七牛云 / R2 / AWS 通常保持关闭；自建 MinIO 请开启",
 							false,
 							func() {
-								ui.Switch(attPathStyleSig, "").Label("路径风格（Path-Style）")
+								fairySwitch(attPathStyleSig, "").Label("路径风格（Path-Style）")
 							},
 						)
 						insetGroupDivider()
@@ -3565,7 +3565,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							"仅自建内网 MinIO 或内网对象存储时开启，仍禁止访问云元数据地址",
 							false,
 							func() {
-								ui.Switch(attAllowPrivateSig, "").Label("允许访问本地或内网端点")
+								fairySwitch(attAllowPrivateSig, "").Label("允许访问本地或内网端点")
 							},
 						)
 					})
@@ -3723,9 +3723,9 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							Style(
 								s.Padding(6.5, 15),
 								s.Radius(sh.PillRadius()),
-								s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
-								s.Hover(s.Opacity(0.88)),
-								s.Pressed(s.Scale(0.96)),
+								s.Background(s.Palette.Accent),
+								s.Hover(s.Background(s.Palette.AccentHover)),
+								s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.96)),
 								s.Disabled(s.Opacity(0.35)),
 								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 							).
@@ -3757,7 +3757,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 								}).Style(
 									s.FontSize(12.5),
 									s.FontWeight(s.Medium),
-									s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))),
+									s.TextColor(s.Palette.AccentText),
 								)
 							})
 						saveBtn.Disabled(func() bool { return attSaving.Get() || attTesting.Get() })
@@ -3775,11 +3775,11 @@ func renderAdminSettingsTab(sh *ShellUI) {
 						}
 						switch activeMode {
 						case protocol.OutboundSSRFModeTransparentProxy:
-							statusPill("兼容透明代理（Fake-IP）", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+							statusPill("兼容透明代理（Fake-IP）", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 						case protocol.OutboundSSRFModeBasic:
 							statusPill("基础防护", s.Palette.Warning, warnSoftColor())
 						default:
-							statusPill("严格防护", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+							statusPill("严格防护", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 						}
 					})
 				})
@@ -3852,7 +3852,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 										}),
 									).Children(func() {
 										ui.Show(func() bool { return ssrfModeSig.Get() == opt.mode }, func() {
-											ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Hex("#FFFFFF")))
+											ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Palette.AccentText))
 										})
 									})
 
@@ -4246,8 +4246,8 @@ func renderAdminUsageTab(sh *ShellUI) {
 							Val   int64
 							Col   s.Color
 						}{
-							{"输入", au.Total.InputTokens, s.Palette.Accent},
-							{"输出", au.Total.OutputTokens, s.LightDark(s.Hex("#1D84FF"), s.Hex("#4DA3FF"))},
+							{"输入", au.Total.InputTokens, chartToneColor("violet", 3)},
+							{"输出", au.Total.OutputTokens, chartToneColor("cobalt", 1)},
 							{"缓存读取", au.Total.CacheReadTokens, s.Palette.Success},
 							{"缓存写入", au.Total.CacheWriteTokens, s.Palette.Warning},
 						}
@@ -4277,7 +4277,7 @@ func renderAdminUsageTab(sh *ShellUI) {
 									if totalM > 0 {
 										pct = float32(ct.Summary.CostUSDMicros) * 100 / float32(totalM)
 									}
-									col := s.Palette.Accent
+									col := chartToneColor("cobalt", 1)
 									switch ct.CallType {
 									case protocol.CallTypeMemoryExtract:
 										col = s.Palette.Warning
@@ -4307,7 +4307,7 @@ func renderAdminUsageTab(sh *ShellUI) {
 								if totalM > 0 {
 									pct = float32(g.Summary.CostUSDMicros) * 100 / float32(totalM)
 								}
-								col := s.Palette.Accent
+								col := chartToneColor("cobalt", 1)
 								if g.Group == protocol.CallGroupBackgroundMemory {
 									col = s.Palette.Warning
 								} else if g.Group == protocol.CallGroupEmbedding {

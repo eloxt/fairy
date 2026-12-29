@@ -223,7 +223,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						Tooltip(ss.Content).
 						Style(s.Align(s.Center), s.Gap(7), s.Grow(1), s.MinWidth(0)).
 						Children(func() {
-							renderIcon(sh, "clock", svgClock, 14, botAccentColor(sh, bot.ID))
+							renderIcon(sh, "clock", svgClock, 14, s.Palette.TextMuted)
 							ui.Text(stripText).Style(
 								s.FontSize(12.5),
 								s.TextColor(s.Palette.TextMuted),
@@ -299,9 +299,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 							s.Radius(0, 8, 8, 0),
 							s.Background(hoverSurfaceColor()),
 							s.BorderWidth(0, 0, 0, 2.5),
-							s.Dynamic(func() s.Attr {
-								return s.BorderColor(botAccentColor(sh, bot.ID))
-							}),
+							s.BorderColor(s.LightDark(s.Hex("#737373"), s.Hex("#8E8E8E"))),
 							s.Align(s.Center),
 							s.Justify(s.SpaceBetween),
 							s.Gap(8),
@@ -464,7 +462,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 					s.BorderWidth(0),
 				)
 
-				// Send / Stop circular button following BotDTO.AvatarColor dual-mode bubble palette with smooth icon transition (#6)
+				// Send / Stop circular button: V5.5 unified pure monochrome across all bots
 				ui.Show(func() bool { return sh.App.StreamingBotIDs.Get()[bot.ID] }, func() {
 					ui.ButtonBase().
 						Label("停止生成").
@@ -472,11 +470,9 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						Style(
 							s.Size(32),
 							s.Radius(999),
-							s.Dynamic(func() s.Attr {
-								return s.Background(botBubbleColor(sh, bot.ID))
-							}),
-							s.Hover(s.Opacity(0.9)),
-							s.Pressed(s.Scale(0.92)),
+							s.Background(s.Palette.Accent),
+							s.Hover(s.Background(s.Palette.AccentHover)),
+							s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.92)),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.NoShrink(true),
@@ -485,9 +481,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						).
 						OnClick(doStop).
 						Children(func() {
-							ui.Dynamic(func() {
-								renderIcon(sh, "stop.fill", svgStopSquare, 11.5, botBubbleTextColor(sh, bot.ID))
-							})
+							renderIcon(sh, "stop.fill", svgStopSquare, 11.5, s.Palette.AccentText)
 						})
 				}, func() {
 					ui.ButtonBase().
@@ -499,12 +493,14 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 							s.Radius(999),
 							s.Dynamic(func() s.Attr {
 								if canSend(true) {
-									return s.Background(botBubbleColor(sh, bot.ID))
+									return s.Of(
+										s.Background(s.Palette.Accent),
+										s.Hover(s.Background(s.Palette.AccentHover)),
+										s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.92)),
+									)
 								}
 								return s.Background(idleSendBgColor())
 							}),
-							s.Hover(s.Opacity(0.92)),
-							s.Pressed(s.Scale(0.92)),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.NoShrink(true),
@@ -514,9 +510,9 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						OnClick(doSend).
 						Children(func() {
 							ui.Dynamic(func() {
-								col := textTertiaryColor()
+								col := idleSendIconColor()
 								if canSend(true) {
-									col = botBubbleTextColor(sh, bot.ID)
+									col = s.Palette.AccentText
 								}
 								renderIcon(sh, "arrow.up", svgArrowUp, 14.5, col)
 							})

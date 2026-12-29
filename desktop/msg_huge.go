@@ -293,12 +293,28 @@ func renderHugeMessageTruncatedBar(sh *ShellUI, fullContent string, omittedBytes
 	if sh != nil {
 		modal = sh.HugeMsgModal
 	}
-	renderHugeMessageTruncatedBarWithModal(sh, modal, fullContent, omittedBytes)
+	renderHugeMessageTruncatedBarWithModal(sh, modal, fullContent, omittedBytes, false)
 }
 
-func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModalState, fullContent string, omittedBytes int) {
+func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModalState, fullContent string, omittedBytes int, onDarkBubble bool) {
 	if modal == nil && sh != nil {
 		modal = sh.HugeMsgModal
+	}
+	barBg := insetGroupBgColor()
+	barBorder := insetGroupBorderColor()
+	descCol := s.Palette.TextMuted
+	btnBg := elevatedSurfaceColor()
+	btnBorder := btnBorderColor()
+	btnHover := hoverSurfaceColor()
+	btnTextCol := s.Palette.Accent
+	if onDarkBubble {
+		barBg = s.RGBA(255, 255, 255, 0.12)
+		barBorder = s.RGBA(255, 255, 255, 0.20)
+		descCol = s.RGBA(255, 255, 255, 0.84)
+		btnBg = s.RGBA(255, 255, 255, 0.16)
+		btnBorder = s.RGBA(255, 255, 255, 0.28)
+		btnHover = s.RGBA(255, 255, 255, 0.24)
+		btnTextCol = s.Hex("#FFFFFF")
 	}
 	ui.Row().
 		Label("超长消息折叠提示").
@@ -307,9 +323,9 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 			s.MarginTop(4),
 			s.Padding(7, 10),
 			s.Radius(10),
-			s.Background(insetGroupBgColor()),
+			s.Background(barBg),
 			s.BorderWidth(1),
-			s.BorderColor(insetGroupBorderColor()),
+			s.BorderColor(barBorder),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 			s.Gap(8),
@@ -319,7 +335,7 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 				s.Grow(1),
 				s.MinWidth(0),
 				s.FontSize(12),
-				s.TextColor(s.Palette.TextMuted),
+				s.TextColor(descCol),
 				tnumAttr(),
 			)
 			ui.ButtonBase().
@@ -327,10 +343,10 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 				Style(
 					s.Padding(4, 10),
 					s.Radius(sh.PillRadius()),
-					s.Background(elevatedSurfaceColor()),
+					s.Background(btnBg),
 					s.BorderWidth(1),
-					s.BorderColor(btnBorderColor()),
-					s.Hover(s.Background(hoverSurfaceColor())),
+					s.BorderColor(btnBorder),
+					s.Hover(s.Background(btnHover)),
 					s.NoShrink(true),
 				).
 				OnClick(func() {
@@ -342,7 +358,7 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 					ui.Text("查看全文").Style(
 						s.FontSize(12),
 						s.FontWeight(s.Medium),
-						s.TextColor(s.Palette.Accent),
+						s.TextColor(btnTextCol),
 					)
 				})
 		})

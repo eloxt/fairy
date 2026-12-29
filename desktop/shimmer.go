@@ -107,7 +107,7 @@ func renderBotShimmerStatusRow(sh *ShellUI, bot protocol.BotDTO, text string, wi
 			s.Exit(s.Opacity(0)),
 		).
 		Children(func() {
-			// Left: 22x22 rounded-square (radius 6px) solid Bot theme color + centered 13px white scene symbol
+			// Left: 22x22 rounded-square (radius 6px) softly tinted Bot avatar badge (V5.5)
 			ui.Box().Style(
 				s.Size(22),
 				s.Radius(6),
@@ -115,7 +115,7 @@ func renderBotShimmerStatusRow(sh *ShellUI, bot protocol.BotDTO, text string, wi
 				s.Justify(s.Center),
 				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
-					return s.Background(botBubbleColor(sh, botID))
+					return s.Background(connectorSoftBgForColorID(botSyncedColorID(sh, botID)))
 				}),
 			).Children(func() {
 				ui.Icon(func() *ui.SVG {
@@ -124,7 +124,7 @@ func renderBotShimmerStatusRow(sh *ShellUI, bot protocol.BotDTO, text string, wi
 					s.Size(13),
 					s.NoShrink(true),
 					s.Dynamic(func() s.Attr {
-						return s.TextColor(botBubbleTextColor(sh, botID))
+						return s.TextColor(botIconColorForID(botSyncedColorID(sh, botID)))
 					}),
 				)
 			})
