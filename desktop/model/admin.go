@@ -2,10 +2,13 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/eloxt/fairy/shared/prompttmpl"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -185,4 +188,269 @@ func (s *AppState) TestAdminAttachmentStorage(ctx context.Context, req protocol.
 		defer cancelReq()
 	}
 	return s.Client.AdminTestAttachmentStorage(reqCtx, req)
+}
+
+// --- V2.11 Admin Editable Global System Prompt ---
+
+// AdminSystemPromptValidationError carries structured blockers & warnings from HTTP 400 ERR_VALIDATION.
+type AdminSystemPromptValidationError struct {
+	Message  string
+	Blockers []prompttmpl.ValidationIssue
+	Warnings []prompttmpl.ValidationIssue
+}
+
+func (e *AdminSystemPromptValidationError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if len(e.Blockers) > 0 && strings.TrimSpace(e.Blockers[0].Message) != "" {
+		return strings.TrimSpace(e.Blockers[0].Message)
+	}
+	if strings.TrimSpace(e.Message) != "" {
+		return strings.TrimSpace(e.Message)
+	}
+	return "系统提示词校验未通过"
+}
+
+// AdminSystemPromptConflictError carries optimistic-lock version mismatch details from HTTP 409 ERR_CONFLICT.
+type AdminSystemPromptConflictError struct {
+	ExpectedVersion int64
+	CurrentVersion  int64
+	Message         string
+}
+
+func (e *AdminSystemPromptConflictError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if strings.TrimSpace(e.Message) != "" {
+		return strings.TrimSpace(e.Message)
+	}
+	if e.CurrentVersion > 0 {
+		return fmt.Sprintf("系统提示词已被其他管理员更新为 v%d，请刷新最新内容后再保存", e.CurrentVersion)
+	}
+	return "系统提示词已被其他管理员更新，请刷新最新内容后再保存"
+}
+
+// CloneAdminSystemPromptDTO returns a deep copy of src (or nil when src is nil).
+func CloneAdminSystemPromptDTO(src *protocol.AdminSystemPromptDTO) *protocol.AdminSystemPromptDTO {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.UpdatedAt != nil {
+		t := *src.UpdatedAt
+		cp.UpdatedAt = &t
+	}
+	if len(src.Placeholders) > 0 {
+		cp.Placeholders = append([]prompttmpl.PlaceholderSpec(nil), src.Placeholders...)
+	}
+	if len(src.Validation.Blockers) > 0 {
+		cp.Validation.Blockers = append([]prompttmpl.ValidationIssue(nil), src.Validation.Blockers...)
+	}
+	if len(src.Validation.Warnings) > 0 {
+		cp.Validation.Warnings = append([]prompttmpl.ValidationIssue(nil), src.Validation.Warnings...)
+	}
+	if len(src.Validation.UsedPlaceholders) > 0 {
+		cp.Validation.UsedPlaceholders = append([]string(nil), src.Validation.UsedPlaceholders...)
+	}
+	if len(src.Validation.Highlights) > 0 {
+		cp.Validation.Highlights = append([]prompttmpl.HighlightSpan(nil), src.Validation.Highlights...)
+	}
+	return &cp
+}
+
+func parseAdminSystemPromptError(err error, expectedVersion *int64) error {
+	if err == nil {
+		return nil
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return err
+	}
+	if apiErr.StatusCode == http.StatusConflict || apiErr.Code == protocol.ErrConflict {
+		var details struct {
+			CurrentVersion int64 `json:"current_version"`
+			Version        int64 `json:"version"`
+		}
+		if len(apiErr.RawDetails) > 0 {
+			_ = json.Unmarshal(apiErr.RawDetails, &details)
+		}
+		curVer := details.CurrentVersion
+		if curVer == 0 {
+			curVer = details.Version
+		}
+		var expVer int64
+		if expectedVersion != nil {
+			expVer = *expectedVersion
+		}
+		return &AdminSystemPromptConflictError{
+			ExpectedVersion: expVer,
+			CurrentVersion:  curVer,
+			Message:         apiErr.Message,
+		}
+	}
+	if apiErr.StatusCode == http.StatusBadRequest || apiErr.Code == protocol.ErrValidation {
+		var details struct {
+			Blockers []prompttmpl.ValidationIssue `json:"blockers"`
+			Warnings []prompttmpl.ValidationIssue `json:"warnings"`
+		}
+		if len(apiErr.RawDetails) > 0 && json.Unmarshal(apiErr.RawDetails, &details) == nil && (len(details.Blockers) > 0 || len(details.Warnings) > 0) {
+			return &AdminSystemPromptValidationError{
+				Message:  apiErr.Message,
+				Blockers: details.Blockers,
+				Warnings: details.Warnings,
+			}
+		}
+	}
+	return err
+}
+
+// AdminGetSystemPrompt fetches GET /v1/admin/system-prompt.
+func (c *Client) AdminGetSystemPrompt(ctx context.Context) (protocol.AdminSystemPromptDTO, error) {
+	var out protocol.AdminSystemPromptDTO
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/admin/system-prompt", nil, true, &out); err != nil {
+		return protocol.AdminSystemPromptDTO{}, err
+	}
+	return *CloneAdminSystemPromptDTO(&out), nil
+}
+
+// AdminUpdateSystemPrompt saves PUT /v1/admin/system-prompt, mapping structured 400 validation
+// errors and 409 optimistic-lock conflicts to typed errors.
+func (c *Client) AdminUpdateSystemPrompt(ctx context.Context, req protocol.UpdateAdminSystemPromptRequest) (protocol.AdminSystemPromptDTO, error) {
+	var out protocol.AdminSystemPromptDTO
+	if err := c.doJSON(ctx, http.MethodPut, "/v1/admin/system-prompt", req, true, &out); err != nil {
+		return protocol.AdminSystemPromptDTO{}, parseAdminSystemPromptError(err, req.ExpectedVersion)
+	}
+	return *CloneAdminSystemPromptDTO(&out), nil
+}
+
+// AdminResetSystemPrompt sends POST /v1/admin/system-prompt/reset.
+func (c *Client) AdminResetSystemPrompt(ctx context.Context, req protocol.ResetAdminSystemPromptRequest) (protocol.AdminSystemPromptDTO, error) {
+	var out protocol.AdminSystemPromptDTO
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/admin/system-prompt/reset", req, true, &out); err != nil {
+		return protocol.AdminSystemPromptDTO{}, err
+	}
+	return *CloneAdminSystemPromptDTO(&out), nil
+}
+
+// AdminPreviewSystemPrompt sends POST /v1/admin/system-prompt/preview.
+func (c *Client) AdminPreviewSystemPrompt(ctx context.Context, req protocol.PreviewAdminSystemPromptRequest) (protocol.PreviewAdminSystemPromptResponse, error) {
+	var out protocol.PreviewAdminSystemPromptResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/admin/system-prompt/preview", req, true, &out); err != nil {
+		return protocol.PreviewAdminSystemPromptResponse{}, parseAdminSystemPromptError(err, nil)
+	}
+	return out, nil
+}
+
+// LoadAdminSystemPrompt fetches GET /v1/admin/system-prompt and updates AppState.AdminSystemPrompt on the UI thread.
+func (s *AppState) LoadAdminSystemPrompt(ctx context.Context) (protocol.AdminSystemPromptDTO, error) {
+	if s.Client == nil {
+		return protocol.AdminSystemPromptDTO{}, errors.New("未连接到服务器")
+	}
+	authGen := s.currentAuthGen()
+	uid, connGen := s.currentConnGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.AdminSystemPromptDTO{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	dto, err := s.Client.AdminGetSystemPrompt(reqCtx)
+	if err != nil {
+		return protocol.AdminSystemPromptDTO{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
+		return dto, nil
+	}
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
+			return
+		}
+		if s.AdminSystemPrompt != nil {
+			s.AdminSystemPrompt.Set(CloneAdminSystemPromptDTO(&dto))
+		}
+	})
+	return dto, nil
+}
+
+// UpdateAdminSystemPrompt saves PUT /v1/admin/system-prompt and updates AppState.AdminSystemPrompt on the UI thread.
+func (s *AppState) UpdateAdminSystemPrompt(ctx context.Context, req protocol.UpdateAdminSystemPromptRequest) (protocol.AdminSystemPromptDTO, error) {
+	if s.Client == nil {
+		return protocol.AdminSystemPromptDTO{}, errors.New("未连接到服务器")
+	}
+	authGen := s.currentAuthGen()
+	uid, connGen := s.currentConnGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.AdminSystemPromptDTO{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	updated, err := s.Client.AdminUpdateSystemPrompt(reqCtx, req)
+	if err != nil {
+		return protocol.AdminSystemPromptDTO{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
+		return updated, nil
+	}
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
+			return
+		}
+		if s.AdminSystemPrompt != nil {
+			s.AdminSystemPrompt.Set(CloneAdminSystemPromptDTO(&updated))
+		}
+	})
+	return updated, nil
+}
+
+// ResetAdminSystemPrompt calls POST /v1/admin/system-prompt/reset and updates AppState.AdminSystemPrompt on the UI thread.
+func (s *AppState) ResetAdminSystemPrompt(ctx context.Context, req protocol.ResetAdminSystemPromptRequest) (protocol.AdminSystemPromptDTO, error) {
+	if s.Client == nil {
+		return protocol.AdminSystemPromptDTO{}, errors.New("未连接到服务器")
+	}
+	authGen := s.currentAuthGen()
+	uid, connGen := s.currentConnGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.AdminSystemPromptDTO{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	resetDTO, err := s.Client.AdminResetSystemPrompt(reqCtx, req)
+	if err != nil {
+		return protocol.AdminSystemPromptDTO{}, err
+	}
+	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
+		return resetDTO, nil
+	}
+	s.dispatch(func() {
+		if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, connGen) {
+			return
+		}
+		if s.AdminSystemPrompt != nil {
+			s.AdminSystemPrompt.Set(CloneAdminSystemPromptDTO(&resetDTO))
+		}
+	})
+	return resetDTO, nil
+}
+
+// PreviewAdminSystemPrompt calls POST /v1/admin/system-prompt/preview with session lifecycle cancellation.
+func (s *AppState) PreviewAdminSystemPrompt(ctx context.Context, req protocol.PreviewAdminSystemPromptRequest) (protocol.PreviewAdminSystemPromptResponse, error) {
+	if s.Client == nil {
+		return protocol.PreviewAdminSystemPromptResponse{}, errors.New("未连接到服务器")
+	}
+	authGen := s.currentAuthGen()
+	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
+	if !ok {
+		return protocol.PreviewAdminSystemPromptResponse{}, context.Canceled
+	}
+	if cancelReq != nil {
+		defer cancelReq()
+	}
+	return s.Client.AdminPreviewSystemPrompt(reqCtx, req)
 }

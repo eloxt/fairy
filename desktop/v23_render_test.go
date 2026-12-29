@@ -550,6 +550,7 @@ func TestHeadlessV23AdminSchedulePolicyAndScheduledRunUsage(t *testing.T) {
 	}, 1360, 860)
 
 	// 1. Admin System tab: verify "每人最多活跃定时提醒数" default 20 & save
+	tt.Resize(1360, 3200)
 	sh.ActiveRoute.Set(RouteAdmin)
 	sh.AdminTab.Set(AdminTabSystem)
 	tt.Frame()

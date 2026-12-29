@@ -61,11 +61,16 @@ var (
 // timelineRow holds strictly immutable row identity so ui.List never rebuilds
 // existing message rows (or replays Enter animations) when content finishes streaming or new messages append.
 type timelineRow struct {
-	Key       string
-	MsgID     string
-	Role      protocol.MessageRole
-	IsDate    bool
-	DateLabel string
+	Key           string
+	MsgID         string
+	Role          protocol.MessageRole
+	IsDate        bool
+	DateLabel     string
+	IsRunShimmer  bool
+	RunID         string
+	IsTurnError   bool
+	TurnUserMsgID string
+	TopGap        float32
 }
 
 type chatHeaderMeta struct {
@@ -552,37 +557,125 @@ func renderSearchHitsOverlay(sh *ShellUI, searchHits *ui.Signal[[]protocol.Searc
 	})
 }
 
+func messageHasAttachedTrailingBlocks(m protocol.MessageDTO) bool {
+	if len(m.Approvals) > 0 || len(m.Questions) > 0 || len(m.UIBlocks) > 0 {
+		return true
+	}
+	for _, tr := range m.ToolTraces {
+		if strings.EqualFold(strings.TrimSpace(tr.CapsuleMode), "receipt") {
+			return true
+		}
+	}
+	return false
+}
+
 func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindings) {
 	// Immutable row identity list: streaming completion or content updates keep existing rows identical
-	// so ui.List never remakes them or replays Enter animations (V4.1-P1-1).
-	// V2.4.1: insert centered natural Chinese timestamp before the first message, whenever >= 5 minutes
-	// elapsed since the preceding message, or on cross-day transitions.
+	// so ui.List never remakes them or replays Enter animations (V4.1-P1-1 / V2.11).
+	// V2.4.1 / V2.11:
+	// - Insert centered natural Chinese timestamp before the first message, whenever >= 5 minutes
+	//   elapsed since the preceding message, or on cross-day transitions, EXCEPT between consecutive
+	//   assistant bubbles belonging to the same user turn (same non-empty ParentUserMessageID).
+	// - Spacing: 6px between consecutive same-turn assistant bubbles (no intervening cards),
+	//   8px before attached blocks / trailing Run-level Shimmer / group error bar, 14px across turns.
+	// - Run-level trailing Shimmer row ("run-wait:<runID>") and single group-level error/retry bar
+	//   ("turn-err:<userMsgID>") render independently of message rows.
 	rowsMemo := ui.NewMemoFunc(func() []timelineRow {
 		msgs := bindings.Messages.Get()
-		var rows []timelineRow
-		var prevTime *time.Time
-		for _, m := range msgs {
+		var turnFailures map[string]model.TurnFailureInfo
+		if sh.App != nil && sh.App.TurnFailures != nil {
+			turnFailures = sh.App.TurnFailures.Get()
+		}
+		var liveRun *model.ActiveRunStream
+		if sh.App != nil {
+			_ = sh.App.ActiveRunVersion.Get()
+			liveRun = sh.App.ActiveRunForBot(bot.ID)
+		}
+
+		lastAsstIdxByParent := make(map[string]int)
+		for i, m := range msgs {
 			if m.Status == protocol.MessageStatusSuperseded {
 				continue
 			}
+			if m.Role == protocol.MessageRoleAssistant && m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" {
+				lastAsstIdxByParent[*m.ParentUserMessageID] = i
+			}
+		}
+
+		var rows []timelineRow
+		var prevTime *time.Time
+		var prevMsg *protocol.MessageDTO
+		for i, m := range msgs {
+			if m.Status == protocol.MessageStatusSuperseded {
+				continue
+			}
+			sameTurnAsPrev := prevMsg != nil &&
+				m.Role == protocol.MessageRoleAssistant &&
+				prevMsg.Role == protocol.MessageRoleAssistant &&
+				m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" &&
+				prevMsg.ParentUserMessageID != nil && *prevMsg.ParentUserMessageID == *m.ParentUserMessageID
+
+			insertedDate := false
 			if !m.CreatedAt.IsZero() {
-				needDivider := prevTime == nil ||
-					!sameLocalDate(*prevTime, m.CreatedAt) ||
-					m.CreatedAt.Sub(*prevTime) >= 5*time.Minute
-				if needDivider {
-					rows = append(rows, timelineRow{
-						Key:       "time:" + m.ID,
-						IsDate:    true,
-						DateLabel: formatTimeSeparator(m.CreatedAt),
-					})
+				if !sameTurnAsPrev {
+					needDivider := prevTime == nil ||
+						!sameLocalDate(*prevTime, m.CreatedAt) ||
+						m.CreatedAt.Sub(*prevTime) >= 5*time.Minute
+					if needDivider {
+						rows = append(rows, timelineRow{
+							Key:       "time:" + m.ID,
+							IsDate:    true,
+							DateLabel: formatTimeSeparator(m.CreatedAt),
+						})
+						insertedDate = true
+					}
 				}
 				tCopy := m.CreatedAt
 				prevTime = &tCopy
 			}
+
+			var topGap float32 = 14
+			switch {
+			case insertedDate || prevMsg == nil:
+				topGap = 6
+			case sameTurnAsPrev && !messageHasAttachedTrailingBlocks(*prevMsg):
+				topGap = 6
+			case sameTurnAsPrev:
+				topGap = 8
+			default:
+				topGap = 14
+			}
+
 			rows = append(rows, timelineRow{
-				Key:   "msg:" + m.ID,
-				MsgID: m.ID,
-				Role:  m.Role,
+				Key:    "msg:" + m.ID,
+				MsgID:  m.ID,
+				Role:   m.Role,
+				TopGap: topGap,
+			})
+
+			if m.Role == protocol.MessageRoleAssistant && m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" {
+				pid := *m.ParentUserMessageID
+				if lastAsstIdxByParent[pid] == i {
+					if _, hasErr := turnFailures[pid]; hasErr {
+						rows = append(rows, timelineRow{
+							Key:           "turn-err:" + pid,
+							IsTurnError:   true,
+							TurnUserMsgID: pid,
+							TopGap:        8,
+						})
+					}
+				}
+			}
+			mCopy := m
+			prevMsg = &mCopy
+		}
+
+		if liveRun != nil && liveRun.RunID != "" {
+			rows = append(rows, timelineRow{
+				Key:          "run-wait:" + liveRun.RunID,
+				IsRunShimmer: true,
+				RunID:        liveRun.RunID,
+				TopGap:       8,
 			})
 		}
 		return rows
@@ -653,13 +746,22 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 							})
 							return
 						}
-						renderMessageRow(sh, bot, r.MsgID, r.Role, msgMapMemo, bindings)
+						if r.IsRunShimmer {
+							renderRunShimmerTimelineRow(sh, bot, r.RunID, r.TopGap, bindings)
+							return
+						}
+						if r.IsTurnError {
+							renderTurnFailureBar(sh, bot, r.TurnUserMsgID, r.TopGap, msgMapMemo)
+							return
+						}
+						renderMessageRow(sh, bot, r.MsgID, r.Role, r.TopGap, msgMapMemo, bindings)
 					})
 				})
 				// New message row gentle upward entrance (#6); existing rows stay rock-solid while streaming or appending!
 				listRef.EstimatedRowHeight(200).FollowEnd().RowStyle(s.Of(
 					ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animMessageIn200}),
 					s.Enter(s.Opacity(0), s.Y(10), s.Scale(0.985)),
+					s.Exit(s.Opacity(0)),
 				)).Style(
 					s.Grow(1),
 					s.Width(s.Fill),
@@ -781,11 +883,206 @@ func renderSafeTimelineRow(sh *ShellUI, r timelineRow, msgMapMemo *ui.Memo[map[s
 	})
 }
 
+// renderRunShimmerTimelineRow renders the V2.11 independent Run-level trailing Shimmer row
+// ("run-wait:<runID>"), driven strictly by liveRun.StatusText ("思考中…" or <fairy_status>)
+// with ZERO fallback to liveRun.ToolStatus (AC #13).
+func renderRunShimmerTimelineRow(sh *ShellUI, bot protocol.BotDTO, runID string, topGap float32, bindings chatViewBindings) {
+	statusMemo := ui.NewMemo(func() string {
+		if sh == nil || sh.App == nil {
+			return ""
+		}
+		_ = sh.App.ActiveRunVersion.Get()
+		run := sh.App.ActiveRunForBot(bot.ID)
+		if run == nil || (runID != "" && run.RunID != runID) {
+			return ""
+		}
+		if run.StatusText != nil {
+			return strings.TrimSpace(run.StatusText.Get())
+		}
+		return ""
+	})
+
+	ui.Show(func() bool { return statusMemo.Get() != "" }, func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.MaxWidth(680),
+			s.AlignSelf(s.Center),
+			s.Align(s.Start),
+			s.Padding(topGap, 0, 0, 0),
+		).Children(func() {
+			renderBotShimmerStatusRowDynamic(sh, bot, statusMemo.Get, bindings.WindowFocused)
+		})
+	})
+}
+
+// renderTurnFailureBar renders the V2.11 single group-level error/stopped retry bar
+// 8px below the last delivered assistant bubble of a failed or stopped multi-bubble turn.
+func renderTurnFailureBar(
+	sh *ShellUI,
+	bot protocol.BotDTO,
+	userMsgID string,
+	topGap float32,
+	msgMapMemo *ui.Memo[map[string]protocol.MessageDTO],
+) {
+	ui.Dynamic(func() {
+		if sh == nil || sh.App == nil || sh.App.TurnFailures == nil {
+			return
+		}
+		info, ok := sh.App.TurnFailures.Get()[userMsgID]
+		if !ok {
+			return
+		}
+		isStopped := info.Kind == model.TurnFailureStopped
+		msgText := strings.TrimSpace(info.Message)
+		if msgText == "" {
+			if isStopped {
+				msgText = "已停止生成，可重新生成本轮回复"
+			} else {
+				msgText = "后续回复生成中断，请重试"
+			}
+		}
+
+		barStyle := s.Of(
+			s.Width(s.Fill),
+			s.MaxWidth(560),
+			s.Radius(10),
+			s.Padding(9, 12),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Gap(10),
+		)
+		textCol := s.Palette.Danger
+		if isStopped {
+			barStyle = s.Of(
+				barStyle,
+				s.Background(insetGroupBgColor()),
+				s.BorderWidth(1),
+				s.BorderColor(insetGroupBorderColor()),
+			)
+			textCol = s.Palette.TextMuted
+		} else {
+			barStyle = s.Of(barStyle, s.Background(dangerSoftColor()))
+		}
+
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.MaxWidth(680),
+			s.AlignSelf(s.Center),
+			s.Align(s.Start),
+			s.Padding(topGap, 0, 0, 0),
+		).Children(func() {
+			ui.Row().
+				Label("本轮回复中断提示栏").
+				Style(barStyle).
+				Children(func() {
+					ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(7)).Children(func() {
+						if !isStopped {
+							ui.Icon(svgAlert).Style(s.Size(14), s.TextColor(s.Palette.Danger), s.NoShrink(true))
+						}
+						ui.Text(msgText).Style(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.FontSize(12.5),
+							s.TextColor(textCol),
+							s.LineHeight(1.4),
+						)
+					})
+					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+						ui.Dynamic(func() {
+							rlInfo, hasRL := sh.App.RateLimitFailures.Get()[userMsgID]
+							if !hasRL {
+								return
+							}
+							offline := sh.App.OfflineMode.Get()
+							busy := sh.App.ScheduledSendBusyIDs.Get()[bot.ID]
+							loc := model.LoadLocationOrLocal(sh.App.LocalTimezone())
+							btnLabel, _ := model.FormatRateLimitResumeButtonLabel(rlInfo, loc, time.Now())
+							ui.ButtonBase().
+								Label(btnLabel).
+								Disabled(offline || busy).
+								Style(
+									s.Height(26),
+									s.Padding(0, 10),
+									s.Radius(999),
+									s.Background(mutedBadgeBgColor()),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.Pressed(s.Scale(0.95)),
+									s.Disabled(s.Opacity(0.45)),
+								).
+								OnClick(func() {
+									if sh.App.OfflineMode.Peek() || sh.App.ScheduledSendBusyIDs.Peek()[bot.ID] {
+										return
+									}
+									curInfo, exists := sh.App.RateLimitFailureFor(userMsgID)
+									if !exists {
+										curInfo = rlInfo
+									}
+									clickLoc := model.LoadLocationOrLocal(sh.App.LocalTimezone())
+									_, sendAt := model.FormatRateLimitResumeButtonLabel(curInfo, clickLoc, time.Now())
+									go func(bID string, target time.Time) {
+										_, _ = sh.App.UpsertScheduledSend(sh.App.SessionContext(), bID, model.UpsertScheduledSendRequest{
+											Content: "继续",
+											SendAt:  target,
+											Source:  "rate_limit_resume",
+										})
+									}(bot.ID, sendAt)
+								}).
+								Children(func() {
+									ui.Text(btnLabel).Style(
+										s.FontSize(11.5),
+										s.FontWeight(s.Medium),
+										s.TextColor(mutedBadgeTextColor()),
+										s.SingleLine(true),
+										tnumAttr(),
+									)
+								})
+						})
+
+						if info.Retryable {
+							ui.ButtonBase().
+								Label("重试").
+								Tooltip("重新生成本轮回复").
+								Style(
+									s.Height(26),
+									s.Padding(0, 10),
+									s.Radius(7),
+									s.Background(elevatedSurfaceColor()),
+									s.BorderWidth(1),
+									s.BorderColor(btnBorderColor()),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.Hover(s.Background(hoverSurfaceColor())),
+									s.Pressed(s.Scale(0.95)),
+									ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+								).
+								OnClick(func() {
+									userMsg, exists := msgMapMemo.Peek()[userMsgID]
+									if !exists {
+										userMsg = protocol.MessageDTO{ID: userMsgID, BotID: bot.ID, Role: protocol.MessageRoleUser}
+									}
+									go func() { _, _ = sh.App.RetryUserMessage(sh.App.SessionContext(), bot.ID, userMsg) }()
+								}).
+								Children(func() {
+									ui.Text("重试").Style(
+										s.FontSize(11.5),
+										s.FontWeight(s.Medium),
+										s.TextColor(s.Palette.Text),
+									)
+								})
+						}
+					})
+				})
+		})
+	})
+}
+
 func renderMessageRow(
 	sh *ShellUI,
 	bot protocol.BotDTO,
 	msgID string,
 	role protocol.MessageRole,
+	topGap float32,
 	msgMapMemo *ui.Memo[map[string]protocol.MessageDTO],
 	bindings chatViewBindings,
 ) {
@@ -849,6 +1146,11 @@ func renderMessageRow(
 			return ""
 		}
 		m := msgMemo.Get()
+		// V2.11: deduplicate parent attachment warning/truncation notice strictly to BubbleIndex == 0
+		// and never render on empty lazy carrier rows.
+		if m.BubbleIndex != 0 || m.IsCarrier {
+			return ""
+		}
 		if m.ParentUserMessageID == nil || *m.ParentUserMessageID == "" {
 			return ""
 		}
@@ -901,29 +1203,29 @@ func renderMessageRow(
 		align = s.End
 	}
 
-	// Centered 680px reading column matching V4.1 prototype
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.MaxWidth(680),
-		s.AlignSelf(s.Center),
-		s.Align(align),
-		s.Padding(7, 0),
-	).Children(func() {
-		ui.Column().Group().Style(
+	if isUser {
+		// Centered 680px reading column matching V4.1 / V5.6 prototype
+		ui.Column().Style(
 			s.Width(s.Fill),
+			s.MaxWidth(680),
+			s.AlignSelf(s.Center),
 			s.Align(align),
-			s.Gap(4),
-		).ContextMenu(func(menu *ui.Menu) {
-			snap := msgMemo.Peek()
-			menu.Item("引用").OnClick(func() {
-				cp := snap
-				bindings.QuoteTarget.Set(&cp)
-			})
-			menu.Item("复制").OnClick(func() {
-				copyMessageToClipboard(sh, snap, peekLiveRun())
-			})
-		}).Children(func() {
-			if isUser {
+			s.Padding(topGap, 0, 0, 0),
+		).Children(func() {
+			ui.Column().Group().Style(
+				s.Width(s.Fill),
+				s.Align(align),
+				s.Gap(4),
+			).ContextMenu(func(menu *ui.Menu) {
+				snap := msgMemo.Peek()
+				menu.Item("引用").OnClick(func() {
+					cp := snap
+					bindings.QuoteTarget.Set(&cp)
+				})
+				menu.Item("复制").OnClick(func() {
+					copyMessageToClipboard(sh, snap, peekLiveRun())
+				})
+			}).Children(func() {
 				// User message row: outer left-bottom side actions + unified V5.5 monochrome user bubble
 				ui.Row().Style(
 					s.Width(s.Fill),
@@ -994,91 +1296,101 @@ func renderMessageRow(
 						})
 					})
 				})
-				return
+			})
+		})
+		return
+	}
+
+	// V2.11 Assistant Message / Multi-Bubble / Lazy Carrier:
+	// - Lazy carriers (IsCarrier && empty visible content) render ZERO empty bubble shell; only attached cards/blocks.
+	// - Run-level Shimmer lives on its own trailing timeline row ("run-wait:<runID>") with ZERO ToolStatus fallback.
+	// - Outer right-bottom hover Quote + Copy icons; zero hover timestamp or tooltip.
+	showTextBubble := ui.NewMemo(func() bool {
+		m := msgMemo.Get()
+		if m.IsCarrier && !model.HasVisibleBodyText(m.Content) {
+			return false
+		}
+		if liveRun := liveRunForMsg(); liveRun != nil {
+			if liveRun.HasVisibleText != nil && liveRun.HasVisibleText.Get() {
+				return true
 			}
+			if liveRun.Text != nil && model.HasVisibleBodyText(liveRun.Text.Get()) {
+				return true
+			}
+		}
+		if model.HasVisibleBodyText(m.Content) {
+			return true
+		}
+		if replyPreviewMemo.Get() != nil || parentAttachmentNoticeMemo.Get() != "" {
+			return true
+		}
+		if len(citationsMemo.Get()) > 0 {
+			return true
+		}
+		return false
+	})
 
-			// V2.4-A / V2.4.1 Assistant Message:
-			// - Zero empty bubbles before first visible character (native Kage Bot-avatar Shimmer instead)
-			// - Outer right-bottom side actions (Quote + Copy icons; timestamps stay on centered timeline dividers)
-			// - Bottom horizontal web_search citation pills + write-only collapsible receipts + 6-state approval cards
-			shimmerStatusMemo := ui.NewMemo(func() string {
-				liveRun := liveRunForMsg()
-				if liveRun == nil {
-					return ""
-				}
-				if liveRun.StatusText != nil {
-					if st := strings.TrimSpace(liveRun.StatusText.Get()); st != "" {
-						return st
-					}
-				}
-				if liveRun.ToolStatus != nil {
-					if ts := strings.TrimSpace(liveRun.ToolStatus.Get()); ts != "" {
-						return ts
-					}
-				}
-				return ""
-			})
+	hasAnyAssistantVisual := ui.NewMemo(func() bool {
+		if showTextBubble.Get() {
+			return true
+		}
+		return len(todoItemsMemo.Get()) > 0 ||
+			len(uiBlocksMemo.Get()) > 0 ||
+			len(receiptTracesMemo.Get()) > 0 ||
+			len(questionsMemo.Get()) > 0 ||
+			len(approvalsMemo.Get()) > 0
+	})
 
-			showTextBubble := ui.NewMemo(func() bool {
-				if liveRun := liveRunForMsg(); liveRun != nil {
-					if liveRun.HasVisibleText != nil && liveRun.HasVisibleText.Get() {
-						return true
-					}
-					if liveRun.Text != nil && model.HasVisibleBodyText(liveRun.Text.Get()) {
-						return true
-					}
-				}
-				if model.HasVisibleBodyText(contentMemo.Get()) {
-					return true
-				}
-				if replyPreviewMemo.Get() != nil || parentAttachmentNoticeMemo.Get() != "" {
-					return true
-				}
-				if len(citationsMemo.Get()) > 0 {
-					return true
-				}
-				return false
-			})
+	// P0-1: Memoize non-inlined UIBlocks with custom equality so text updates
+	// trigger 0 rebuilds of the bottom ui_chart / ui_widget container when blocks are unchanged.
+	nonInlinedBlocksMemo := ui.NewMemoFunc(func() []protocol.UIBlockDTO {
+		blocks := uiBlocksMemo.Get()
+		if len(blocks) == 0 {
+			return nil
+		}
+		bodyForInline := contentMemo.Get()
+		if liveRun := liveRunForMsg(); liveRun != nil && liveRun.Text != nil && liveRun.Text.Get() != "" {
+			bodyForInline = liveRun.Text.Get()
+		}
+		inlined := extractReferencedFairyBlockIDs(bodyForInline)
+		var remaining []protocol.UIBlockDTO
+		for _, blk := range blocks {
+			if blk.BlockID != "" && inlined[blk.BlockID] {
+				continue
+			}
+			remaining = append(remaining, blk)
+		}
+		return remaining
+	}, equalUIBlockSlices)
 
-			// P0-1: Memoize non-inlined UIBlocks with custom equality so 100-token text streaming
-			// triggers 0 rebuilds of the bottom ui_chart / ui_widget container when blocks are unchanged.
-			nonInlinedBlocksMemo := ui.NewMemoFunc(func() []protocol.UIBlockDTO {
-				blocks := uiBlocksMemo.Get()
-				if len(blocks) == 0 {
-					return nil
-				}
-				bodyForInline := contentMemo.Get()
-				if liveRun := liveRunForMsg(); liveRun != nil && liveRun.Text != nil {
-					bodyForInline = liveRun.Text.Get()
-				}
-				inlined := extractReferencedFairyBlockIDs(bodyForInline)
-				var remaining []protocol.UIBlockDTO
-				for _, blk := range blocks {
-					if blk.BlockID != "" && inlined[blk.BlockID] {
-						continue
-					}
-					remaining = append(remaining, blk)
-				}
-				return remaining
-			}, equalUIBlockSlices)
-
-			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+	ui.Show(hasAnyAssistantVisual, func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.MaxWidth(680),
+			s.AlignSelf(s.Center),
+			s.Align(align),
+			s.Padding(topGap, 0, 0, 0),
+		).Children(func() {
+			ui.Column().Group().Style(
+				s.Width(s.Fill),
+				s.Align(align),
+				s.Gap(8),
+			).ContextMenu(func(menu *ui.Menu) {
+				snap := msgMemo.Peek()
+				menu.Item("引用").OnClick(func() {
+					cp := snap
+					bindings.QuoteTarget.Set(&cp)
+				})
+				menu.Item("复制").OnClick(func() {
+					copyMessageToClipboard(sh, snap, peekLiveRun())
+				})
+			}).Children(func() {
 				// V2.4-B / P2-3 Anchored top todo_write progress strip (persistent collapse state + scroll)
 				renderTodoProgressCard(sh, msgID, todoItemsMemo)
 
-				// Pre-body native Kage Shimmer row in assistant left slot (zero bubble container)
-				ui.Dynamic(func() {
-					if showTextBubble.Get() {
-						return
-					}
-					if txt := shimmerStatusMemo.Get(); txt != "" {
-						renderBotShimmerStatusRow(sh, bot, txt, bindings.WindowFocused)
-					}
-				})
-
 				// Visible assistant bubble + outer right-bottom side actions
 				ui.Show(showTextBubble, func() {
-					// P2-2: Live Height Floor prevents downward layout jitter while streaming markdown blocks.
+					// P2-2: Live Height Floor prevents downward layout jitter while streaming legacy markdown blocks.
 					liveFloorHeight := ui.NewSignal(float32(0))
 					ui.Watch(func() bool { return liveRunForMsg() != nil }, func(streaming, prev bool) {
 						if !streaming && prev && liveFloorHeight.Peek() > 0 {
@@ -1135,7 +1447,7 @@ func renderMessageRow(
 								)
 							})
 
-							// Markdown body (reactively switches between markdown.Stream and markdown.View on ActiveRunVersion)
+							// Markdown body (V2.11 complete bubbles render via markdown.View; legacy delta streaming uses markdown.Stream)
 							openExternal := func(rawURL string) {
 								if err := model.ValidateExternalCitationURL(rawURL); err != nil {
 									if sh != nil && sh.App != nil && sh.App.OnToast != nil {
@@ -1211,7 +1523,7 @@ func renderMessageRow(
 								},
 							}
 							ui.Dynamic(func() {
-								if liveRun := liveRunForMsg(); liveRun != nil {
+								if liveRun := liveRunForMsg(); liveRun != nil && statusMemo.Get() == protocol.MessageStatusStreaming {
 									markdown.Stream(liveRun.Text, liveRun.Done, mdOpts)
 								} else {
 									rawBody := contentMemo.Get()
@@ -1239,16 +1551,6 @@ func renderMessageRow(
 
 						renderSideMessageActions(sh, bot, msgID, msgMemo, peekLiveRun, false, bindings)
 					})
-				})
-
-				// Post-body Shimmer row (8px below existing assistant bubble when model invokes further tools)
-				ui.Dynamic(func() {
-					if !showTextBubble.Get() {
-						return
-					}
-					if txt := shimmerStatusMemo.Get(); txt != "" {
-						renderBotShimmerStatusRow(sh, bot, txt, bindings.WindowFocused)
-					}
 				})
 
 				// V2.4-B / P0-1 Server-validated native UI blocks (ui_chart / ui_widget) not already mounted inline via fairy-block.
@@ -1611,9 +1913,17 @@ func renderSideMessageActions(
 			s.Align(s.Center),
 			s.Gap(4),
 		).Children(func() {
-			// Always-visible Retry button + V2.5-A Rate-Limit Auto-Resume pill for failed user messages
+			// Always-visible Retry button + V2.5-A Rate-Limit Auto-Resume pill for 0-bubble failed user messages
+			// (hidden when V2.11 group-level TurnFailure bar is already shown below preserved bubbles).
 			if isUser {
-				ui.Show(func() bool { return sh.App.RetryableMsgIDs.Get()[msgID] }, func() {
+				ui.Show(func() bool {
+					if sh.App.TurnFailures != nil {
+						if _, hasGroupErr := sh.App.TurnFailures.Get()[msgID]; hasGroupErr {
+							return false
+						}
+					}
+					return sh.App.RetryableMsgIDs.Get()[msgID]
+				}, func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 						ui.ButtonBase().
 							Label("重试").

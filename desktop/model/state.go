@@ -29,8 +29,8 @@ const (
 	GateReady    AuthGate = "ready"
 
 	// DefaultThinkingStatus is the optimistic TTFT status shown in the Bot avatar Shimmer row
-	// immediately after sending a message or resuming after approval until SSE status/delta arrives.
-	DefaultThinkingStatus = "正在思考…"
+	// immediately after sending a message or resuming after approval until SSE status/bubble arrives.
+	DefaultThinkingStatus = "思考中…"
 )
 
 // StripHiddenProtocolTags defensively removes <fairy_status>...</fairy_status>,
@@ -97,24 +97,244 @@ func hasReceiptToolTraces(traces []protocol.ToolTraceDTO) bool {
 // ActiveRunStream holds live reactive signals for one streaming assistant generation.
 // Keyed per bot_id so multiple bots stream concurrently while each bot enforces single-flight.
 type ActiveRunStream struct {
-	mu              sync.RWMutex
-	BotID           string
-	RunID           string
-	UserMsgID       string
-	AssistantMsgID  string
-	LastEventID     string
-	streamedText    string
-	toolStatus      string
-	statusText      string
-	hasServerStatus bool
-	hasVisibleText  bool
-	Text           *ui.Signal[string]
-	ToolStatus     *ui.Signal[string]
-	StatusText     *ui.Signal[string]
-	HasVisibleText *ui.Signal[bool]
-	Done           *ui.Signal[bool]
-	Cancel         context.CancelFunc
-	finishedCh     chan struct{}
+	mu                 sync.RWMutex
+	BotID              string
+	RunID              string
+	UserMsgID          string
+	AssistantMsgID     string
+	LastEventID        string
+	streamedText       string
+	toolStatus         string
+	statusText         string
+	hasServerStatus    bool
+	hasVisibleText     bool
+	statusShownAt      time.Time
+	pendingStatusText  string
+	dwellTimer         *time.Timer
+	debounceTimer      *time.Timer
+	shimmerGen         uint64
+	terminal           bool
+	deliveredBubbles   map[string]bool
+	postBubbleDebounce time.Duration
+	minStatusDwell     time.Duration
+	Text               *ui.Signal[string]
+	ToolStatus         *ui.Signal[string]
+	StatusText         *ui.Signal[string]
+	HasVisibleText     *ui.Signal[bool]
+	Done               *ui.Signal[bool]
+	Cancel             context.CancelFunc
+	finishedCh         chan struct{}
+}
+
+func (r *ActiveRunStream) stopTimersLocked() {
+	if r.dwellTimer != nil {
+		r.dwellTimer.Stop()
+		r.dwellTimer = nil
+	}
+	if r.debounceTimer != nil {
+		r.debounceTimer.Stop()
+		r.debounceTimer = nil
+	}
+}
+
+// StopTimers cancels any pending V2.11 Shimmer dwell or post-bubble debounce timers.
+func (r *ActiveRunStream) StopTimers() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.shimmerGen++
+	r.stopTimersLocked()
+	r.pendingStatusText = ""
+	r.mu.Unlock()
+}
+
+// RecordDeliveredBubble tracks a delivered V2.11 message_bubble ID and returns the total count.
+func (r *ActiveRunStream) RecordDeliveredBubble(msgID string) int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.deliveredBubbles == nil {
+		r.deliveredBubbles = make(map[string]bool)
+	}
+	if msgID != "" {
+		r.deliveredBubbles[msgID] = true
+	}
+	return len(r.deliveredBubbles)
+}
+
+// DeliveredBubbleCount returns how many message_bubble items have arrived on this run.
+func (r *ActiveRunStream) DeliveredBubbleCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.deliveredBubbles)
+}
+
+// ApplyServerStatus applies an explicit <fairy_status> SSEEventStatus with V2.11 800ms minimum dwell
+// across consecutive explicit statuses, while immediately superseding neutral/debounce states.
+func (r *ActiveRunStream) ApplyServerStatus(raw string, dispatch func(func())) {
+	if r == nil {
+		return
+	}
+	txt := strings.TrimSpace(raw)
+	r.mu.Lock()
+	if r.terminal {
+		r.mu.Unlock()
+		return
+	}
+	if r.debounceTimer != nil {
+		r.debounceTimer.Stop()
+		r.debounceTimer = nil
+	}
+	if txt == "" {
+		r.shimmerGen++
+		r.stopTimersLocked()
+		r.pendingStatusText = ""
+		r.hasServerStatus = false
+		r.statusText = ""
+		r.mu.Unlock()
+		if dispatch != nil && r.StatusText != nil {
+			dispatch(func() { r.StatusText.Set("") })
+		}
+		return
+	}
+
+	minDwell := r.minStatusDwell
+	if minDwell <= 0 {
+		minDwell = DefaultMinStatusDwell
+	}
+	// If an explicit <fairy_status> is already displayed and has not completed its 800ms minimum dwell,
+	// queue the latest incoming status and swap smoothly once the dwell window finishes.
+	if r.hasServerStatus && r.statusText != "" && r.statusText != txt && !r.statusShownAt.IsZero() {
+		elapsed := time.Since(r.statusShownAt)
+		if elapsed < minDwell {
+			r.pendingStatusText = txt
+			if r.dwellTimer == nil {
+				gen := r.shimmerGen
+				wait := minDwell - elapsed
+				r.dwellTimer = time.AfterFunc(wait, func() {
+					r.mu.Lock()
+					if r.terminal || r.shimmerGen != gen || r.pendingStatusText == "" {
+						r.dwellTimer = nil
+						r.mu.Unlock()
+						return
+					}
+					next := r.pendingStatusText
+					r.pendingStatusText = ""
+					r.dwellTimer = nil
+					r.hasServerStatus = true
+					r.statusText = next
+					r.statusShownAt = time.Now()
+					r.mu.Unlock()
+					if dispatch != nil && r.StatusText != nil {
+						dispatch(func() { r.StatusText.Set(next) })
+					}
+				})
+			}
+			r.mu.Unlock()
+			return
+		}
+	}
+
+	r.shimmerGen++
+	r.stopTimersLocked()
+	r.pendingStatusText = ""
+	r.hasServerStatus = true
+	r.statusText = txt
+	r.statusShownAt = time.Now()
+	r.mu.Unlock()
+
+	if dispatch != nil && r.StatusText != nil {
+		dispatch(func() { r.StatusText.Set(txt) })
+	}
+}
+
+// HandleBubbleDelivered atomically clears the active Shimmer status and discards any pending
+// dwell-queued <fairy_status> when a message_bubble lands. If hasMoreToolWork is true it
+// transitions immediately (0ms) to neutral "思考中…"; otherwise it enters the 250ms debounce window.
+func (r *ActiveRunStream) HandleBubbleDelivered(hasMoreToolWork bool, dispatch func(func())) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.terminal {
+		r.mu.Unlock()
+		return
+	}
+	r.shimmerGen++
+	gen := r.shimmerGen
+	r.stopTimersLocked()
+	r.pendingStatusText = ""
+	r.hasServerStatus = false
+	r.statusShownAt = time.Time{}
+
+	if hasMoreToolWork {
+		r.statusText = DefaultThinkingStatus
+		r.mu.Unlock()
+		if dispatch != nil && r.StatusText != nil {
+			dispatch(func() { r.StatusText.Set(DefaultThinkingStatus) })
+		}
+		return
+	}
+
+	r.statusText = ""
+	debounce := r.postBubbleDebounce
+	if debounce <= 0 {
+		debounce = DefaultPostBubbleDebounce
+	}
+	r.debounceTimer = time.AfterFunc(debounce, func() {
+		r.mu.Lock()
+		if r.terminal || r.shimmerGen != gen {
+			r.debounceTimer = nil
+			r.mu.Unlock()
+			return
+		}
+		r.debounceTimer = nil
+		r.hasServerStatus = false
+		r.statusText = DefaultThinkingStatus
+		r.mu.Unlock()
+		if dispatch != nil && r.StatusText != nil {
+			dispatch(func() { r.StatusText.Set(DefaultThinkingStatus) })
+		}
+	})
+	r.mu.Unlock()
+
+	if dispatch != nil && r.StatusText != nil {
+		dispatch(func() { r.StatusText.Set("") })
+	}
+}
+
+// ClearShimmerTerminal marks the run terminal, cancels all Shimmer timers, discards queued status,
+// and hides Shimmer immediately.
+func (r *ActiveRunStream) ClearShimmerTerminal(dispatch func(func())) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.terminal = true
+	r.shimmerGen++
+	r.stopTimersLocked()
+	r.pendingStatusText = ""
+	r.hasServerStatus = false
+	r.statusShownAt = time.Time{}
+	r.statusText = ""
+	r.toolStatus = ""
+	r.mu.Unlock()
+	if dispatch != nil {
+		dispatch(func() {
+			if r.StatusText != nil {
+				r.StatusText.Set("")
+			}
+			if r.ToolStatus != nil {
+				r.ToolStatus.Set("")
+			}
+		})
+	}
 }
 
 // SetToolStatus updates the transient read-only tool status string safely.
@@ -387,6 +607,9 @@ type AppState struct {
 	cachedScheduleMeta        map[string]ScheduleV25Meta
 	cachedScheduledSends      map[string]ScheduledSendDTO
 	cachedRateLimitFails      map[string]RateLimitFailureInfo
+	cachedTurnFailures        map[string]TurnFailureInfo
+	shimmerDebounceOverride   time.Duration
+	shimmerDwellOverride      time.Duration
 	scheduledSendInFlight     map[string]bool
 	memoryRestoreInFlight     map[string]bool
 	memoryRevertInFlight      map[string]bool
@@ -449,6 +672,7 @@ type AppState struct {
 	ComposerText          *ui.Signal[string]
 	RetryableMsgIDs       *ui.Signal[map[string]bool]                 // userMsgIDs eligible for Retry (failed or 0-char stopped)
 	RateLimitFailures     *ui.Signal[map[string]RateLimitFailureInfo] // userMsgID -> rate-limit metadata for auto-resume pill
+	TurnFailures          *ui.Signal[map[string]TurnFailureInfo]      // userMsgID -> V2.11 group-level error/stopped bar metadata (>=1 bubbles preserved)
 	StreamingBotIDs       *ui.Signal[map[string]bool]                 // botIDs currently generating (drives sidebar Spinner & composer Stop)
 	ActiveRunVersion      *ui.Signal[int]             // bumped when activeRuns map changes so chat re-reads current bot's stream
 
@@ -480,6 +704,7 @@ type AppState struct {
 	AdminEmbeddingConfig   *ui.Signal[*AdminEmbeddingConfigDTO]
 	AdminWebSearchConfig   *ui.Signal[*protocol.WebSearchConfigDTO]
 	AdminSettings          *ui.Signal[*protocol.SystemSettingsDTO]
+	AdminSystemPrompt      *ui.Signal[*protocol.AdminSystemPromptDTO]
 	AdminMemorySleep       *ui.Signal[*SystemSettingsV25Meta]
 	AdminUsage             *ui.Signal[*protocol.AdminUsageResponse]
 	AdminOAuthApps         *ui.Signal[[]protocol.AdminOAuthConnectorAppDTO]
@@ -563,6 +788,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		cachedScheduleMeta:        make(map[string]ScheduleV25Meta),
 		cachedScheduledSends:      make(map[string]ScheduledSendDTO),
 		cachedRateLimitFails:      make(map[string]RateLimitFailureInfo),
+		cachedTurnFailures:        make(map[string]TurnFailureInfo),
 		scheduledSendInFlight:     make(map[string]bool),
 		memoryRestoreInFlight:     make(map[string]bool),
 		memoryRevertInFlight:      make(map[string]bool),
@@ -608,6 +834,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		ComposerText:          ui.NewSignal(""),
 		RetryableMsgIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
 		RateLimitFailures:     ui.NewSignalFunc(map[string]RateLimitFailureInfo{}, nil),
+		TurnFailures:          ui.NewSignalFunc(map[string]TurnFailureInfo{}, nil),
 		StreamingBotIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
 		ActiveRunVersion:      ui.NewSignal(0),
 		GlobalMemory:          newMemoryPanelState(),
@@ -634,6 +861,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		AdminEmbeddingConfig:   ui.NewSignal[*AdminEmbeddingConfigDTO](nil),
 		AdminWebSearchConfig:   ui.NewSignal[*protocol.WebSearchConfigDTO](nil),
 		AdminSettings:          ui.NewSignal[*protocol.SystemSettingsDTO](nil),
+		AdminSystemPrompt:      ui.NewSignal[*protocol.AdminSystemPromptDTO](nil),
 		AdminMemorySleep:       ui.NewSignal[*SystemSettingsV25Meta](nil),
 		AdminUsage:             ui.NewSignal[*protocol.AdminUsageResponse](nil),
 		AdminOAuthApps:         ui.NewSignalFunc([]protocol.AdminOAuthConnectorAppDTO(nil), nil),
@@ -2372,6 +2600,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.clearConnectionsCacheLocked()
 	s.clearSchedulesCacheLocked()
 	s.cachedRateLimitFails = make(map[string]RateLimitFailureInfo)
+	s.cachedTurnFailures = make(map[string]TurnFailureInfo)
 	s.scheduledSendInFlight = make(map[string]bool)
 	s.memoryRestoreInFlight = make(map[string]bool)
 	s.memoryRevertInFlight = make(map[string]bool)
@@ -2423,6 +2652,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.StreamingBotIDs.Set(map[string]bool{})
 		s.RetryableMsgIDs.Set(map[string]bool{})
 		s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
+		s.TurnFailures.Set(map[string]TurnFailureInfo{})
 		s.GlobalMemory.Memories.Set(nil)
 		s.GlobalMemory.MemoryMeta.Set(map[string]MemoryV25Meta{})
 		s.GlobalMemory.Loading.Set(false)
@@ -2467,6 +2697,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.AdminEmbeddingConfig.Set(nil)
 		s.AdminWebSearchConfig.Set(nil)
 		s.AdminSettings.Set(nil)
+		s.AdminSystemPrompt.Set(nil)
 		s.AdminMemorySleep.Set(nil)
 		s.AdminUsage.Set(nil)
 		s.AdminOAuthApps.Set(nil)
@@ -2866,22 +3097,39 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 				}
 			}
 		}
-		// Single-flight attach: only attach SSE if the timeline actually has a streaming assistant
-		// message and autoAttachSSE is enabled. Otherwise clear any stale local ActiveRunID so
-		// non-terminal SSE fallback reloads cannot trigger an infinite reconnect storm.
+		// Single-flight attach:
+		// 1. Legacy streaming assistant placeholder exists -> attach.
+		// 2. V2.11 placeholder-free active run: last message is a User turn awaiting first bubble,
+		//    or last assistant message carries the same RunID as b.ActiveRunID -> attach.
+		// 3. Otherwise the timeline is already completed and ActiveRunID is stale -> clear it.
 		if b.ActiveRunID != nil && *b.ActiveRunID != "" && s.ActiveRunForBot(botID) == nil {
-			var asstID string
+			activeRunID := *b.ActiveRunID
+			var asstID, lastUserID string
 			for i := len(reconciled) - 1; i >= 0; i-- {
-				if reconciled[i].Role == protocol.MessageRoleAssistant && reconciled[i].Status == protocol.MessageStatusStreaming {
+				if asstID == "" && reconciled[i].Role == protocol.MessageRoleAssistant && reconciled[i].Status == protocol.MessageStatusStreaming {
 					asstID = reconciled[i].ID
+				}
+				if lastUserID == "" && reconciled[i].Role == protocol.MessageRoleUser {
+					lastUserID = reconciled[i].ID
+				}
+				if asstID != "" && lastUserID != "" {
 					break
 				}
 			}
-			if asstID == "" {
+			v211Active := false
+			if len(reconciled) > 0 {
+				tail := reconciled[len(reconciled)-1]
+				if tail.Role == protocol.MessageRoleUser {
+					v211Active = true
+				} else if tail.Role == protocol.MessageRoleAssistant && tail.RunID != nil && *tail.RunID == activeRunID {
+					v211Active = true
+				}
+			}
+			if asstID == "" && !v211Active {
 				b.ActiveRunID = nil
 				s.upsertBotLocal(*b)
 			} else if autoAttachSSE {
-				s.AttachRunStream(botID, *b.ActiveRunID, "", asstID)
+				s.AttachRunStream(botID, activeRunID, lastUserID, asstID)
 			}
 		}
 	}
@@ -4144,20 +4392,28 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 
 	// Invalidate any earlier in-flight LoadBotConversation snapshot for this bot so it cannot overwrite the newly sent turn.
 	s.nextBotLoadSeq(botID)
+	s.clearTurnFailure(resp.UserMessage.ID)
+	s.setRetryable(resp.UserMessage.ID, false)
+
+	// V2.11 placeholder-free mode: only append AssistantMessage when the server actually returned one.
+	newBatch := []protocol.MessageDTO{resp.UserMessage}
+	if resp.HasAssistantMessage() {
+		newBatch = append(newBatch, resp.AssistantMessage)
+	}
 
 	if uid != "" && s.Store != nil {
 		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 			return protocol.SendMessageResponse{}, context.Canceled
 		}
-		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+		_ = s.Store.UpsertMessages(uid, newBatch)
 		_ = s.Store.SaveDraft(uid, botID, LocalDraft{})
 	}
 	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 		return protocol.SendMessageResponse{}, context.Canceled
 	}
 	bs := s.peekBotState(botID)
-	s.mergeCachedBotMessages(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
-	s.mergeCachedMessagesIfSelected(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+	s.mergeCachedBotMessages(botID, newBatch)
+	s.mergeCachedMessagesIfSelected(botID, newBatch)
 	s.dispatch(func() {
 		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 			return
@@ -4165,19 +4421,19 @@ func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, conten
 		if bs != nil {
 			bs.ComposerText.Set("")
 			bs.QuoteTarget.Set(nil)
-			bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+			bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), newBatch))
 		}
 		if s.SelectedBotID.Peek() == botID {
 			s.ComposerText.Set("")
 			s.QuoteTarget.Set(nil)
-			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), newBatch))
 		}
 	})
 
 	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 		return protocol.SendMessageResponse{}, context.Canceled
 	}
-	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
+	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessageID())
 	return resp, nil
 }
 
@@ -4223,52 +4479,85 @@ func (s *AppState) SendMessageWithEphemeralContext(ctx context.Context, botID, c
 	}
 
 	s.nextBotLoadSeq(botID)
+	s.clearTurnFailure(resp.UserMessage.ID)
+	s.setRetryable(resp.UserMessage.ID, false)
+
+	newBatch := []protocol.MessageDTO{resp.UserMessage}
+	if resp.HasAssistantMessage() {
+		newBatch = append(newBatch, resp.AssistantMessage)
+	}
 
 	if uid != "" && s.Store != nil {
 		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 			return protocol.SendMessageResponse{}, context.Canceled
 		}
-		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+		_ = s.Store.UpsertMessages(uid, newBatch)
 	}
 	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 		return protocol.SendMessageResponse{}, context.Canceled
 	}
 	bs := s.peekBotState(botID)
-	s.mergeCachedBotMessages(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
-	s.mergeCachedMessagesIfSelected(botID, []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage})
+	s.mergeCachedBotMessages(botID, newBatch)
+	s.mergeCachedMessagesIfSelected(botID, newBatch)
 	s.dispatch(func() {
 		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 			return
 		}
 		if bs != nil {
-			bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+			bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), newBatch))
 		}
 		if s.SelectedBotID.Peek() == botID {
-			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{resp.UserMessage, resp.AssistantMessage}))
+			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), newBatch))
 		}
 	})
 
 	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 		return protocol.SendMessageResponse{}, context.Canceled
 	}
-	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
+	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessageID())
 	return resp, nil
 }
 
 func collectFailedAssistantForTurn(list []protocol.MessageDTO, userMsg protocol.MessageDTO, newAsstID string) []protocol.MessageDTO {
 	var out []protocol.MessageDTO
 	for _, m := range list {
-		if m.Role != protocol.MessageRoleAssistant || m.Status != protocol.MessageStatusFailed || m.ID == newAsstID {
+		if m.Role != protocol.MessageRoleAssistant || m.ID == newAsstID {
 			continue
 		}
-		belongsToTurn := (m.ParentUserMessageID != nil && *m.ParentUserMessageID == userMsg.ID) ||
-			(m.ParentUserMessageID == nil && m.Seq >= userMsg.Seq)
+		// V2.11: supersede ALL assistant bubbles/carriers anchored to this userMsg (including completed partial bubbles).
+		// Legacy fallback (ParentUserMessageID == nil): only supersede failed assistant rows after userMsg.Seq.
+		belongsToTurn := false
+		if m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" {
+			belongsToTurn = *m.ParentUserMessageID == userMsg.ID
+		} else if m.Status == protocol.MessageStatusFailed && m.Seq >= userMsg.Seq {
+			belongsToTurn = true
+		}
 		if !belongsToTurn {
 			continue
 		}
 		sup := m
 		sup.Status = protocol.MessageStatusSuperseded
 		out = append(out, sup)
+	}
+	return out
+}
+
+func buildSupersededStubs(botID string, ids []string, excludeID string) []protocol.MessageDTO {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]protocol.MessageDTO, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || id == excludeID {
+			continue
+		}
+		out = append(out, protocol.MessageDTO{
+			ID:     id,
+			BotID:  botID,
+			Role:   protocol.MessageRoleAssistant,
+			Status: protocol.MessageStatusSuperseded,
+		})
 	}
 	return out
 }
@@ -4292,14 +4581,22 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 	}
 
 	prevRL, hadRL := s.RateLimitFailureFor(userMsg.ID)
+	prevTF, hadTF := s.TurnFailureFor(userMsg.ID)
+	prevRetryable := s.RetryableMsgIDs.Peek()[userMsg.ID]
 	s.setRetryable(userMsg.ID, false)
 	s.clearRateLimitFailure(userMsg.ID)
+	s.clearTurnFailure(userMsg.ID)
 	resp, err := s.Client.RetryMessage(reqCtx, botID, userMsg.ID)
 	if err != nil {
 		if s.isCurrentAuthGen(authGen) && s.currentUserID() == uid {
-			s.setRetryable(userMsg.ID, true)
+			if prevRetryable || !hadTF {
+				s.setRetryable(userMsg.ID, true)
+			}
 			if hadRL {
 				s.setRateLimitFailure(prevRL)
+			}
+			if hadTF {
+				s.setTurnFailure(prevTF)
 			}
 		}
 		return protocol.SendMessageResponse{}, err
@@ -4311,23 +4608,49 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 	// Invalidate any earlier in-flight LoadBotConversation snapshot for this bot.
 	s.nextBotLoadSeq(botID)
 
-	// Mark any prior failed assistant reply for this user turn as superseded immediately
-	// in both SQLite cache and the active UI timeline while keeping userMsg's ID/Seq quote anchor intact.
+	newAsstID := resp.AssistantMessageID()
+	serverSuperseded := buildSupersededStubs(botID, resp.SupersededMessageIDs, newAsstID)
+	freshMsgs := []protocol.MessageDTO{resp.UserMessage}
+	if resp.HasAssistantMessage() {
+		freshMsgs = append(freshMsgs, resp.AssistantMessage)
+	}
+
+	collectUniqueIDs := func(lists ...[]protocol.MessageDTO) []string {
+		seen := make(map[string]struct{})
+		var out []string
+		for _, list := range lists {
+			for _, m := range list {
+				if m.ID == "" || m.ID == newAsstID {
+					continue
+				}
+				if _, dup := seen[m.ID]; dup {
+					continue
+				}
+				seen[m.ID] = struct{}{}
+				out = append(out, m.ID)
+			}
+		}
+		return out
+	}
+
+	// Mark all prior assistant bubbles & carriers for this user turn as superseded immediately
+	// in SQLite, MessageLedger, and active UI timelines while keeping userMsg's ID/Seq intact.
 	var storeSuperseded []protocol.MessageDTO
 	if uid != "" && s.Store != nil {
 		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 			return protocol.SendMessageResponse{}, context.Canceled
 		}
-		if cached, listErr := s.Store.ListMessages(uid, botID, 100); listErr == nil {
-			storeSuperseded = collectFailedAssistantForTurn(cached, userMsg, resp.AssistantMessage.ID)
+		if cached, listErr := s.Store.ListMessages(uid, botID, 200); listErr == nil {
+			storeSuperseded = collectFailedAssistantForTurn(cached, userMsg, newAsstID)
 		}
 		if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 			return protocol.SendMessageResponse{}, context.Canceled
 		}
-		storeBatch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+2)
-		storeBatch = append(storeBatch, storeSuperseded...)
-		storeBatch = append(storeBatch, resp.UserMessage, resp.AssistantMessage)
-		_ = s.Store.UpsertMessages(uid, storeBatch)
+		supIDs := collectUniqueIDs(serverSuperseded, storeSuperseded)
+		if len(supIDs) > 0 {
+			_ = s.Store.DeleteMessages(uid, supIDs)
+		}
+		_ = s.Store.UpsertMessages(uid, freshMsgs)
 	}
 	bs := s.peekBotState(botID)
 	s.mu.Lock()
@@ -4338,31 +4661,35 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 	if s.cachedBotMessages == nil {
 		s.cachedBotMessages = make(map[string][]protocol.MessageDTO)
 	}
-	botSuperseded := collectFailedAssistantForTurn(s.cachedBotMessages[botID], userMsg, resp.AssistantMessage.ID)
-	botBatch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+len(botSuperseded)+2)
+	botSuperseded := collectFailedAssistantForTurn(s.cachedBotMessages[botID], userMsg, newAsstID)
+	allSupIDs := collectUniqueIDs(serverSuperseded, storeSuperseded, botSuperseded)
+	if s.ledger != nil {
+		// Write fresh messages first, then record tombstones so ApplyLiveWrite never clears tombstones.
+		s.ledger.ApplyLiveWrite(botID, freshMsgs...)
+		for _, supID := range allSupIDs {
+			if newAsstID != "" {
+				s.ledger.MarkPendingReplacement(botID, supID, newAsstID)
+			}
+			s.ledger.MarkTombstone(botID, supID)
+		}
+	}
+	botBatch := make([]protocol.MessageDTO, 0, len(serverSuperseded)+len(storeSuperseded)+len(botSuperseded)+len(freshMsgs))
+	botBatch = append(botBatch, serverSuperseded...)
 	botBatch = append(botBatch, storeSuperseded...)
 	botBatch = append(botBatch, botSuperseded...)
-	botBatch = append(botBatch, resp.UserMessage, resp.AssistantMessage)
-	if s.ledger != nil {
-		for _, sup := range botSuperseded {
-			s.ledger.MarkPendingReplacement(botID, sup.ID, resp.AssistantMessage.ID)
-		}
-		for _, sup := range storeSuperseded {
-			s.ledger.MarkPendingReplacement(botID, sup.ID, resp.AssistantMessage.ID)
-		}
-		s.ledger.ApplyLiveWrite(botID, botBatch...)
-	}
+	botBatch = append(botBatch, freshMsgs...)
 	s.cachedBotMessages[botID] = mergeMessagesBySeq(s.cachedBotMessages[botID], botBatch)
 	if s.cachedSelectedBotID == botID {
 		if s.cachedMessagesBotID != botID {
 			s.cachedMessagesBotID = botID
 			s.cachedMessages = nil
 		}
-		cachedSuperseded := collectFailedAssistantForTurn(s.cachedMessages, userMsg, resp.AssistantMessage.ID)
-		cachedBatch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+len(cachedSuperseded)+2)
+		cachedSuperseded := collectFailedAssistantForTurn(s.cachedMessages, userMsg, newAsstID)
+		cachedBatch := make([]protocol.MessageDTO, 0, len(serverSuperseded)+len(storeSuperseded)+len(cachedSuperseded)+len(freshMsgs))
+		cachedBatch = append(cachedBatch, serverSuperseded...)
 		cachedBatch = append(cachedBatch, storeSuperseded...)
 		cachedBatch = append(cachedBatch, cachedSuperseded...)
-		cachedBatch = append(cachedBatch, resp.UserMessage, resp.AssistantMessage)
+		cachedBatch = append(cachedBatch, freshMsgs...)
 		s.cachedMessages = mergeMessagesBySeq(s.cachedMessages, cachedBatch)
 	}
 	s.mu.Unlock()
@@ -4372,28 +4699,30 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		}
 		if bs != nil {
 			cur := bs.Messages.Peek()
-			uiSup := collectFailedAssistantForTurn(cur, userMsg, resp.AssistantMessage.ID)
-			batch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+len(uiSup)+2)
+			uiSup := collectFailedAssistantForTurn(cur, userMsg, newAsstID)
+			batch := make([]protocol.MessageDTO, 0, len(serverSuperseded)+len(storeSuperseded)+len(uiSup)+len(freshMsgs))
+			batch = append(batch, serverSuperseded...)
 			batch = append(batch, storeSuperseded...)
 			batch = append(batch, uiSup...)
-			batch = append(batch, resp.UserMessage, resp.AssistantMessage)
+			batch = append(batch, freshMsgs...)
 			bs.Messages.Set(mergeMessagesBySeq(cur, batch))
 		}
 		if s.SelectedBotID.Peek() != botID {
 			return
 		}
 		cur := s.Messages.Peek()
-		uiSuperseded := collectFailedAssistantForTurn(cur, userMsg, resp.AssistantMessage.ID)
-		batch := make([]protocol.MessageDTO, 0, len(storeSuperseded)+len(uiSuperseded)+2)
+		uiSuperseded := collectFailedAssistantForTurn(cur, userMsg, newAsstID)
+		batch := make([]protocol.MessageDTO, 0, len(serverSuperseded)+len(storeSuperseded)+len(uiSuperseded)+len(freshMsgs))
+		batch = append(batch, serverSuperseded...)
 		batch = append(batch, storeSuperseded...)
 		batch = append(batch, uiSuperseded...)
-		batch = append(batch, resp.UserMessage, resp.AssistantMessage)
+		batch = append(batch, freshMsgs...)
 		s.Messages.Set(mergeMessagesBySeq(cur, batch))
 	})
 	if !s.isCurrentAuthGen(authGen) || s.currentUserID() != uid {
 		return protocol.SendMessageResponse{}, context.Canceled
 	}
-	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, resp.AssistantMessage.ID)
+	s.AttachRunStream(botID, resp.RunID, resp.UserMessage.ID, newAsstID)
 	return resp, nil
 }
 
@@ -4582,21 +4911,32 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 	cleanInitial := StripHiddenProtocolTags(initialText)
 	hasVis := HasVisibleBodyText(cleanInitial)
 	initialStatus := DefaultThinkingStatus
+	debounce := s.shimmerDebounceOverride
+	if debounce <= 0 {
+		debounce = DefaultPostBubbleDebounce
+	}
+	minDwell := s.shimmerDwellOverride
+	if minDwell <= 0 {
+		minDwell = DefaultMinStatusDwell
+	}
 	run := &ActiveRunStream{
-		BotID:          botID,
-		RunID:          runID,
-		UserMsgID:      userMsgID,
-		AssistantMsgID: assistantMsgID,
-		streamedText:   cleanInitial,
-		statusText:     initialStatus,
-		hasVisibleText: hasVis,
-		Text:           ui.NewSignal(cleanInitial),
-		ToolStatus:     ui.NewSignal(""),
-		StatusText:     ui.NewSignal(initialStatus),
-		HasVisibleText: ui.NewSignal(hasVis),
-		Done:           ui.NewSignal(false),
-		Cancel:         cancel,
-		finishedCh:     make(chan struct{}),
+		BotID:              botID,
+		RunID:              runID,
+		UserMsgID:          userMsgID,
+		AssistantMsgID:     assistantMsgID,
+		streamedText:       cleanInitial,
+		statusText:         initialStatus,
+		hasVisibleText:     hasVis,
+		deliveredBubbles:   make(map[string]bool),
+		postBubbleDebounce: debounce,
+		minStatusDwell:     minDwell,
+		Text:               ui.NewSignal(cleanInitial),
+		ToolStatus:         ui.NewSignal(""),
+		StatusText:         ui.NewSignal(initialStatus),
+		HasVisibleText:     ui.NewSignal(hasVis),
+		Done:               ui.NewSignal(false),
+		Cancel:             cancel,
+		finishedCh:         make(chan struct{}),
 	}
 
 	var prevCancel context.CancelFunc
@@ -4643,19 +4983,68 @@ func (s *AppState) SetRunStreamRetryDelaysForTest(delays []time.Duration) {
 	s.mu.Unlock()
 }
 
+// SetShimmerTimingsForTest overrides V2.11 post-bubble debounce and consecutive status minimum dwell for tests.
+func (s *AppState) SetShimmerTimingsForTest(debounce, minDwell time.Duration) {
+	s.mu.Lock()
+	s.shimmerDebounceOverride = debounce
+	s.shimmerDwellOverride = minDwell
+	s.mu.Unlock()
+}
+
+func (s *AppState) ensureCarrierMessageIfMissing(botID, msgID string, run *ActiveRunStream, status protocol.MessageStatus) {
+	if botID == "" || msgID == "" {
+		return
+	}
+	s.mu.RLock()
+	exists := false
+	var maxSeq int64
+	for _, m := range s.cachedBotMessages[botID] {
+		if m.ID == msgID {
+			exists = true
+		}
+		if m.Seq > maxSeq {
+			maxSeq = m.Seq
+		}
+	}
+	s.mu.RUnlock()
+	if exists {
+		return
+	}
+	if status == "" {
+		status = protocol.MessageStatusCompleted
+	}
+	uID := ""
+	runID := ""
+	if run != nil {
+		uID, _ = run.GetMessageIDs()
+		runID = run.RunID
+	}
+	carrier := protocol.MessageDTO{
+		ID:        msgID,
+		BotID:     botID,
+		Seq:       maxSeq + 1,
+		Role:      protocol.MessageRoleAssistant,
+		Content:   "",
+		Status:    status,
+		IsCarrier: true,
+		CreatedAt: time.Now().UTC(),
+	}
+	if uID != "" {
+		u := uID
+		carrier.ParentUserMessageID = &u
+	}
+	if runID != "" {
+		r := runID
+		carrier.RunID = &r
+	}
+	s.upsertAssistantMessages(botID, []protocol.MessageDTO{carrier})
+}
+
 func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 	terminal := false
 	defer func() {
-		run.SetToolStatus("")
-		run.SetStatusText("")
-		run.SetHasServerStatus(false)
+		run.ClearShimmerTerminal(s.dispatch)
 		s.dispatch(func() {
-			if run.ToolStatus != nil {
-				run.ToolStatus.Set("")
-			}
-			if run.StatusText != nil {
-				run.StatusText.Set("")
-			}
 			run.Done.Set(true)
 		})
 		s.mu.Lock()
@@ -4710,35 +5099,22 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 			case protocol.SSEEventStatus:
 				var p protocol.SSEStatusPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
-					txt := strings.TrimSpace(p.Text)
-					run.SetHasServerStatus(txt != "")
-					run.SetStatusText(txt)
-					s.dispatch(func() {
-						if run.StatusText != nil {
-							run.StatusText.Set(txt)
-						}
-					})
+					run.ApplyServerStatus(p.Text, s.dispatch)
 				}
 			case protocol.SSEEventToolStart:
+				// V2.11 AC #13: SSEEventToolStart NEVER writes to run.StatusText / Shimmer UI.
+				// Keep internal ToolStatus updated strictly for non-UI diagnostics/legacy tests.
 				var p protocol.SSEToolStartPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
-					// Built-in memory tools leave DisplayStatus empty (V4.3 silent invariant).
 					status := strings.TrimSpace(p.DisplayStatus)
 					if status == "" && !strings.HasPrefix(p.ToolName, "memory_") && p.ToolName != "save_memory" && p.ToolName != "forget_memory" {
 						status = strings.TrimSpace(p.RunningLabel)
 					}
 					if status != "" {
 						run.SetToolStatus(status)
-						useFallback := !run.HasServerStatus()
-						if useFallback {
-							run.SetStatusText(status)
-						}
 						s.dispatch(func() {
 							if run.ToolStatus != nil {
 								run.ToolStatus.Set(status)
-							}
-							if useFallback && run.StatusText != nil {
-								run.StatusText.Set(status)
 							}
 						})
 					}
@@ -4759,6 +5135,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					})
 				}
 			case protocol.SSEEventToolEnd:
+				// V2.11 AC #13: SSEEventToolEnd NEVER modifies run.StatusText / Shimmer UI.
 				if run.GetToolStatus() != "" {
 					run.SetToolStatus("")
 					s.dispatch(func() {
@@ -4766,6 +5143,46 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 							run.ToolStatus.Set("")
 						}
 					})
+				}
+			case protocol.SSEEventMessageBubble:
+				var p protocol.SSEMessageBubblePayload
+				if json.Unmarshal(ev.RawData, &p) == nil && p.Message.ID != "" {
+					msg := p.Message
+					if msg.BotID == "" {
+						msg.BotID = run.BotID
+					}
+					msg.Content = StripHiddenProtocolTags(msg.Content)
+					if msg.RunID == nil {
+						rid := p.RunID
+						if rid == "" {
+							rid = run.RunID
+						}
+						if rid != "" {
+							msg.RunID = &rid
+						}
+					}
+					uID, _ := run.GetMessageIDs()
+					parentID := p.ParentUserMessageID
+					if parentID == "" && msg.ParentUserMessageID != nil {
+						parentID = *msg.ParentUserMessageID
+					}
+					if parentID == "" {
+						parentID = uID
+					}
+					if parentID != "" && msg.ParentUserMessageID == nil {
+						pid := parentID
+						msg.ParentUserMessageID = &pid
+					}
+					if msg.BubbleIndex == 0 && p.BubbleIndex > 0 {
+						msg.BubbleIndex = p.BubbleIndex
+					}
+					if msg.Status == "" {
+						msg.Status = protocol.MessageStatusCompleted
+					}
+					run.UpdateMessageIDs(parentID, msg.ID)
+					run.RecordDeliveredBubble(msg.ID)
+					s.upsertAssistantMessages(run.BotID, []protocol.MessageDTO{msg})
+					run.HandleBubbleDelivered(p.HasMoreToolWork, s.dispatch)
 				}
 			case protocol.SSEEventDelta:
 				var d protocol.SSEDeltaPayload
@@ -4788,6 +5205,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					hadToolStatus := false
 					hadStatus := false
 					if clearStatus {
+						run.StopTimers()
 						run.SetHasServerStatus(false)
 						hadToolStatus = run.GetToolStatus() != ""
 						hadStatus = run.GetStatusText() != ""
@@ -4818,6 +5236,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					if msgID == "" {
 						_, msgID = run.GetMessageIDs()
 					}
+					s.ensureCarrierMessageIfMissing(run.BotID, msgID, run, protocol.MessageStatusCompleted)
 					s.UpsertUIBlockLocal(run.BotID, msgID, p.Block)
 				}
 			case protocol.SSEEventTodoUpdated:
@@ -4827,23 +5246,14 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					if msgID == "" {
 						_, msgID = run.GetMessageIDs()
 					}
+					s.ensureCarrierMessageIfMissing(run.BotID, msgID, run, protocol.MessageStatusCompleted)
 					s.UpdateTodoItemsLocal(run.BotID, msgID, p.Items)
 				}
 			case protocol.SSEEventQuestionRequired:
 				// Terminal run event: releases Bot single-flight lock, immediately hides Shimmer,
-				// and lands the pending ask_user_question card.
+				// and lands the pending ask_user_question card (on existing bubble or lazy carrier).
 				terminal = true
-				run.SetToolStatus("")
-				run.SetStatusText("")
-				run.SetHasServerStatus(false)
-				s.dispatch(func() {
-					if run.ToolStatus != nil {
-						run.ToolStatus.Set("")
-					}
-					if run.StatusText != nil {
-						run.StatusText.Set("")
-					}
-				})
+				run.ClearShimmerTerminal(s.dispatch)
 				var p protocol.SSEQuestionRequiredPayload
 				if json.Unmarshal(ev.RawData, &p) == nil && p.Question != nil && p.Question.ID != "" {
 					msgID := p.MessageID
@@ -4853,66 +5263,124 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					if msgID == "" {
 						_, msgID = run.GetMessageIDs()
 					}
+					s.ensureCarrierMessageIfMissing(run.BotID, msgID, run, protocol.MessageStatusAwaitingQuestion)
 					s.UpsertQuestionLocal(run.BotID, msgID, *p.Question)
 				}
 			case protocol.SSEEventApprovalRequired:
 				// Terminal run event: releases Bot single-flight lock, immediately hides Shimmer,
-				// and lands the pending approval card.
+				// and lands the pending approval card (on existing bubble or lazy carrier).
 				terminal = true
-				run.SetToolStatus("")
-				run.SetStatusText("")
-				run.SetHasServerStatus(false)
-				s.dispatch(func() {
-					if run.ToolStatus != nil {
-						run.ToolStatus.Set("")
-					}
-					if run.StatusText != nil {
-						run.StatusText.Set("")
-					}
-				})
+				run.ClearShimmerTerminal(s.dispatch)
 				var p protocol.SSEApprovalRequiredPayload
 				if json.Unmarshal(ev.RawData, &p) == nil && p.Approval != nil && p.Approval.ID != "" {
 					msgID := p.MessageID
 					if msgID == "" {
 						msgID = p.Approval.MessageID
 					}
+					if msgID == "" {
+						_, msgID = run.GetMessageIDs()
+					}
+					s.ensureCarrierMessageIfMissing(run.BotID, msgID, run, protocol.MessageStatusAwaitingApproval)
 					s.UpsertApprovalLocal(run.BotID, msgID, *p.Approval)
 				}
 			case protocol.SSEEventDone:
 				terminal = true
-				run.SetToolStatus("")
-				run.SetStatusText("")
-				run.SetHasServerStatus(false)
+				run.ClearShimmerTerminal(s.dispatch)
 				var p protocol.SSEDonePayload
-				if json.Unmarshal(ev.RawData, &p) == nil && p.Message.ID != "" {
-					p.Message.Content = StripHiddenProtocolTags(p.Message.Content)
-					s.finalizeAssistantMessage(run.BotID, p.Message)
+				if json.Unmarshal(ev.RawData, &p) == nil {
+					uID, _ := run.GetMessageIDs()
+					if uID != "" {
+						s.setRetryable(uID, false)
+						s.clearTurnFailure(uID)
+						s.clearRateLimitFailure(uID)
+					}
+					var finalMsgs []protocol.MessageDTO
+					if len(p.Messages) > 0 {
+						finalMsgs = make([]protocol.MessageDTO, 0, len(p.Messages))
+						for _, m := range p.Messages {
+							if m.ID == "" {
+								continue
+							}
+							m.Content = StripHiddenProtocolTags(m.Content)
+							finalMsgs = append(finalMsgs, m)
+						}
+					} else if p.Message.ID != "" {
+						p.Message.Content = StripHiddenProtocolTags(p.Message.Content)
+						finalMsgs = []protocol.MessageDTO{p.Message}
+					}
+					if len(finalMsgs) > 0 {
+						s.finalizeAssistantMessages(run.BotID, finalMsgs)
+					}
 				}
 			case protocol.SSEEventStopped:
 				terminal = true
-				run.SetToolStatus("")
-				run.SetStatusText("")
-				run.SetHasServerStatus(false)
+				run.ClearShimmerTerminal(s.dispatch)
 				var p protocol.SSEStoppedPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
-					if p.EmptyCanceled || p.Message == nil || (!HasVisibleBodyText(p.Message.Content) && len(p.Message.Approvals) == 0 && len(p.Message.Questions) == 0 && len(p.Message.UIBlocks) == 0 && len(p.Message.TodoItems) == 0 && !hasReceiptToolTraces(p.Message.ToolTraces)) {
-						uID, aID := run.GetMessageIDs()
+					uID, aID := run.GetMessageIDs()
+					delivered := p.BubbleCount
+					if delivered <= 0 {
+						delivered = run.DeliveredBubbleCount()
+					}
+					hasMsgArtifacts := p.Message != nil && (HasVisibleBodyText(p.Message.Content) || len(p.Message.Approvals) > 0 || len(p.Message.Questions) > 0 || len(p.Message.UIBlocks) > 0 || len(p.Message.TodoItems) > 0 || hasReceiptToolTraces(p.Message.ToolTraces))
+					if p.EmptyCanceled || (delivered == 0 && !hasMsgArtifacts) {
+						s.clearTurnFailure(uID)
 						s.handleEmptyCanceled(run.BotID, uID, aID)
 					} else {
-						s.finalizeAssistantMessage(run.BotID, *p.Message)
+						if p.Message != nil && p.Message.ID != "" {
+							p.Message.Content = StripHiddenProtocolTags(p.Message.Content)
+							s.finalizeAssistantMessage(run.BotID, *p.Message)
+						}
+						// V2.11 PM rule: stopped after >=1 bubbles preserves all bubbles and displays
+						// a single group-level stopped/retry bar 8px below the last bubble.
+						if delivered > 0 && uID != "" {
+							s.setRetryable(uID, false)
+							s.setTurnFailure(TurnFailureInfo{
+								BotID:                run.BotID,
+								UserMsgID:            uID,
+								RunID:                run.RunID,
+								Kind:                 TurnFailureStopped,
+								Message:              "已停止生成，可重新生成本轮回复",
+								PreservedBubbleCount: delivered,
+								Retryable:            true,
+								RecordedAt:           time.Now().UTC(),
+							})
+						}
 					}
 				}
 			case protocol.SSEEventError:
 				terminal = true
-				run.SetToolStatus("")
-				run.SetStatusText("")
-				run.SetHasServerStatus(false)
+				run.ClearShimmerTerminal(s.dispatch)
 				var p protocol.SSEErrorPayload
 				var rl SSEErrorRateLimitMeta
 				_ = json.Unmarshal(ev.RawData, &rl)
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					uID, aID := run.GetMessageIDs()
-					if !run.HasVisibleBody() && aID != "" && !s.messageHasPreservedArtifacts(run.BotID, aID) {
+					preserved := p.PreservedBubbleCount
+					if preserved <= 0 {
+						preserved = run.DeliveredBubbleCount()
+					}
+					if preserved > 0 {
+						// V2.11: preserve all already-delivered bubbles and show ONE group-level error/retry bar.
+						if uID != "" {
+							s.setRetryable(uID, false)
+							errMsg := strings.TrimSpace(p.Message)
+							if errMsg == "" {
+								errMsg = "后续回复生成中断，请重试"
+							}
+							s.setTurnFailure(TurnFailureInfo{
+								BotID:                run.BotID,
+								UserMsgID:            uID,
+								RunID:                run.RunID,
+								Kind:                 TurnFailureError,
+								Message:              errMsg,
+								PreservedBubbleCount: preserved,
+								Retryable:            true,
+								RecordedAt:           time.Now().UTC(),
+							})
+						}
+					} else if !run.HasVisibleBody() && !s.messageHasPreservedArtifacts(run.BotID, aID) {
+						s.clearTurnFailure(uID)
 						s.handleEmptyCanceled(run.BotID, uID, aID)
 					} else {
 						if aID != "" {
@@ -5061,23 +5529,40 @@ func (s *AppState) markStreamingAssistantFailed(botID string, run *ActiveRunStre
 	})
 }
 
-func (s *AppState) finalizeAssistantMessage(botID string, msg protocol.MessageDTO) {
+func (s *AppState) upsertAssistantMessages(botID string, msgs []protocol.MessageDTO) {
+	if len(msgs) == 0 {
+		return
+	}
 	uid := s.currentUserID()
 	if uid != "" && s.Store != nil {
-		_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{msg})
+		_ = s.Store.UpsertMessages(uid, msgs)
 	}
 	bs := s.peekBotState(botID)
-	s.mergeCachedBotMessages(botID, []protocol.MessageDTO{msg})
-	s.mergeCachedMessagesIfSelected(botID, []protocol.MessageDTO{msg})
+	s.mergeCachedBotMessages(botID, msgs)
+	s.mergeCachedMessagesIfSelected(botID, msgs)
 	s.dispatch(func() {
 		if bs != nil {
-			bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), []protocol.MessageDTO{msg}))
+			bs.Messages.Set(mergeMessagesBySeq(bs.Messages.Peek(), msgs))
 		}
 		if s.SelectedBotID.Peek() == botID {
-			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), []protocol.MessageDTO{msg}))
+			s.Messages.Set(mergeMessagesBySeq(s.Messages.Peek(), msgs))
 		}
 	})
-	if len(msg.MemoryEvents) > 0 {
+}
+
+func (s *AppState) finalizeAssistantMessages(botID string, msgs []protocol.MessageDTO) {
+	if len(msgs) == 0 {
+		return
+	}
+	s.upsertAssistantMessages(botID, msgs)
+	hasMemEvents := false
+	for _, m := range msgs {
+		if len(m.MemoryEvents) > 0 {
+			hasMemEvents = true
+			break
+		}
+	}
+	if hasMemEvents {
 		s.mu.RLock()
 		bgCtx := s.bgCtx
 		s.mu.RUnlock()
@@ -5087,6 +5572,10 @@ func (s *AppState) finalizeAssistantMessage(botID string, msg protocol.MessageDT
 			_ = s.LoadMemoryScope(bgCtx, protocol.MemoryScopeBot, &bID)
 		}()
 	}
+}
+
+func (s *AppState) finalizeAssistantMessage(botID string, msg protocol.MessageDTO) {
+	s.finalizeAssistantMessages(botID, []protocol.MessageDTO{msg})
 }
 
 func (s *AppState) handleEmptyCanceled(botID, userMsgID, assistantMsgID string) {
@@ -5183,6 +5672,56 @@ func (s *AppState) clearRateLimitFailure(userMsgID string) {
 	s.mu.Unlock()
 	s.dispatch(func() {
 		s.RateLimitFailures.Set(snap)
+	})
+}
+
+func (s *AppState) setTurnFailure(info TurnFailureInfo) {
+	if strings.TrimSpace(info.UserMsgID) == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.cachedTurnFailures == nil {
+		s.cachedTurnFailures = make(map[string]TurnFailureInfo)
+	}
+	s.cachedTurnFailures[info.UserMsgID] = info
+	snap := CloneTurnFailureMap(s.cachedTurnFailures)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if s.TurnFailures != nil {
+			s.TurnFailures.Set(snap)
+		}
+	})
+}
+
+// TurnFailureFor returns the thread-safe cached turn failure/stopped metadata for a user message, if any.
+func (s *AppState) TurnFailureFor(userMsgID string) (TurnFailureInfo, bool) {
+	s.mu.RLock()
+	info, ok := s.cachedTurnFailures[userMsgID]
+	s.mu.RUnlock()
+	return info, ok
+}
+
+// SetTurnFailureForTest records a V2.11 group-level turn failure/stopped bar for UI/integration tests.
+func (s *AppState) SetTurnFailureForTest(info TurnFailureInfo) {
+	s.setTurnFailure(info)
+}
+
+func (s *AppState) clearTurnFailure(userMsgID string) {
+	if strings.TrimSpace(userMsgID) == "" {
+		return
+	}
+	s.mu.Lock()
+	if _, ok := s.cachedTurnFailures[userMsgID]; !ok {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.cachedTurnFailures, userMsgID)
+	snap := CloneTurnFailureMap(s.cachedTurnFailures)
+	s.mu.Unlock()
+	s.dispatch(func() {
+		if s.TurnFailures != nil {
+			s.TurnFailures.Set(snap)
+		}
 	})
 }
 
@@ -5996,6 +6535,21 @@ func mergeMessagesBySeq(base, incoming []protocol.MessageDTO) []protocol.Message
 			delete(byID, m.ID)
 			continue
 		}
+		if prev, exists := byID[m.ID]; exists {
+			// Preserve cards already attached to a lazy carrier if a concurrent UserEventMessageCreated arrives without them.
+			if len(m.Approvals) == 0 && len(prev.Approvals) > 0 {
+				m.Approvals = prev.Approvals
+			}
+			if len(m.Questions) == 0 && len(prev.Questions) > 0 {
+				m.Questions = prev.Questions
+			}
+			if len(m.UIBlocks) == 0 && len(prev.UIBlocks) > 0 {
+				m.UIBlocks = prev.UIBlocks
+			}
+			if len(m.TodoItems) == 0 && len(prev.TodoItems) > 0 {
+				m.TodoItems = prev.TodoItems
+			}
+		}
 		byID[m.ID] = m
 	}
 	out := make([]protocol.MessageDTO, 0, len(byID))
@@ -6005,6 +6559,9 @@ func mergeMessagesBySeq(base, incoming []protocol.MessageDTO) []protocol.Message
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Seq != out[j].Seq {
 			return out[i].Seq < out[j].Seq
+		}
+		if out[i].BubbleIndex != out[j].BubbleIndex {
+			return out[i].BubbleIndex < out[j].BubbleIndex
 		}
 		return out[i].CreatedAt.Before(out[j].CreatedAt)
 	})

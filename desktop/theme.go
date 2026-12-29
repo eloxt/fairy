@@ -877,6 +877,48 @@ func mutedBadgeTextColor() s.Color {
 	return s.LightDark(s.Hex("#555555"), s.Hex("#A8A8A8"))
 }
 
+// --- V5.6 Admin System Prompt Editor Incremental Micro-Tokens (Pure Neutral R==G==B + Semantic Danger) ---
+
+func promptEditorBgColor() s.Color {
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1B1B1B"))
+}
+
+func promptEditorBorderColor() s.Color {
+	return s.LightDark(s.Hex("#E5E5E5"), s.Hex("#2E2E2E"))
+}
+
+func promptEditorFocusBorderColor() s.Color {
+	return s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))
+}
+
+func promptChipBgColor() s.Color {
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#2C2C2C"))
+}
+
+func promptChipBorderColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(255, 255, 255, 0.12))
+}
+
+func promptChipHoverBgColor() s.Color {
+	return s.LightDark(s.Hex("#EBEBEB"), s.Hex("#363636"))
+}
+
+func promptRangeValidBgColor() s.Color {
+	return s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.10))
+}
+
+func promptRangeValidTextColor() s.Color {
+	return s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))
+}
+
+func promptRangeErrorBgColor() s.Color {
+	return s.LightDark(s.RGBA(220, 38, 38, 0.12), s.RGBA(255, 105, 97, 0.18))
+}
+
+func promptRangeErrorTextColor() s.Color {
+	return s.LightDark(s.Hex("#DC2626"), s.Hex("#FF6961"))
+}
+
 func tnumAttr() s.Attr {
 	return s.FontFeatures("tnum")
 }
