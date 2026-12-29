@@ -42,12 +42,12 @@ func renderSettingsView(sh *ShellUI) {
 	isMac := sh.IsMacOS()
 
 	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		// Left 208px Gray Settings Navigation Rail (V2.4-B: 6 items — 账号 / 连接 / 本机工具 / 通用 / 全局画像 / 用量)
+		// Left 208px Settings Navigation Rail (vibrancy-aware with opaque fallback)
 		ui.Column().Style(
 			s.Width(208),
 			s.NoShrink(true),
 			s.Height(s.Fill),
-			s.Background(sidebarSurfaceColor()),
+			sidebarSurfaceAttr(ctx),
 		).Children(func() {
 			if isMac {
 				ui.Row().Style(s.Dynamic(func() s.Attr {
@@ -67,7 +67,7 @@ func renderSettingsView(sh *ShellUI) {
 				s.Align(s.Center),
 				s.Gap(10),
 			).Children(func() {
-				renderCircleIconBtn(sh, "返回", "返回对话", "chevron.left", svgChevronLeft, 14, false, false, func() {
+				renderBorderlessIconBtn(sh, "返回", "返回对话", "arrow.left", svgArrowLeft, 26, 7, 14, false, func() {
 					sh.ActiveRoute.Set(RouteChat)
 				})
 				ui.Text("设置").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
@@ -1145,6 +1145,7 @@ func shouldShowEmbeddedUpdateCard(st UpdateStatus) bool {
 }
 
 func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
+	ctx := ui.Current()
 	getSnap := func() UpdateSnapshot {
 		if sh.Updater == nil {
 			return UpdateSnapshot{Status: UpdateStatusIdle}
@@ -1168,7 +1169,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
 		sectionHeader("关于与更新", nil)
 		insetGroup(func() {
-			// Primary row: Fairy <version> + dynamic status subtitle | 检查更新 + 自动检查更新 Switch
+			// Primary row: 40px Obsidian Clover brand mark + Fairy <version> + subtitle | 检查更新 + 自动检查更新 Switch
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Padding(13, 16),
@@ -1176,32 +1177,39 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 				s.Justify(s.SpaceBetween),
 				s.Gap(16),
 			).Children(func() {
-				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-					ui.Text("Fairy "+buildinfo.DisplayVersion()).Style(
-						s.FontSize(13.5),
-						s.FontWeight(s.Medium),
-						s.TextColor(s.Palette.Text),
-					)
-					ui.Text(func() string {
-						return updateRowSubtitle(getSnap(), autoUpdate.Get())
-					}).Style(
-						s.FontSize(12),
-						s.TextColor(s.Palette.TextMuted),
-						tnumAttr(),
-					)
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(12)).Children(func() {
+					renderObsidianCloverMark(40)
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+						ui.Text("Fairy "+buildinfo.DisplayVersion()).Style(
+							s.FontSize(13.5),
+							s.FontWeight(s.Semibold),
+							s.TextColor(s.Palette.Text),
+						)
+						ui.Text(func() string {
+							return updateRowSubtitle(getSnap(), autoUpdate.Get())
+						}).Style(
+							s.FontSize(12),
+							s.TextColor(s.Palette.TextMuted),
+							tnumAttr(),
+						)
+					})
 				})
 				ui.Row().Style(s.Align(s.Center), s.Gap(12), s.NoShrink(true)).Children(func() {
 					ui.ButtonBase().
 						Label("检查更新").
 						Disabled(checkBusyMemo).
 						Style(
-							s.Padding(6, 12),
-							s.Radius(sh.ControlRadius()),
+							s.MinHeight(28),
+							s.Padding(5, 12),
+							s.Radius(7),
+							s.Align(s.Center),
+							s.Justify(s.Center),
 							s.Background(elevatedSurfaceColor()),
-							s.BorderWidth(1),
+							s.BorderWidth(0.5),
 							s.BorderColor(btnBorderColor()),
+							elevation1Shadow(),
 							s.Hover(s.Background(hoverSurfaceColor())),
-							s.Pressed(s.Scale(0.96)),
+							pressScaleAttr(ctx),
 							s.Disabled(s.Opacity(0.45)),
 							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 						).

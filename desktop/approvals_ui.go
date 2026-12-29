@@ -42,14 +42,6 @@ func renderShellTerminalOutput(raw string) {
 	})
 }
 
-func cobaltBadgeBgColor() s.Color {
-	return s.LightDark(s.RGBA(37, 99, 235, 0.11), s.RGBA(96, 165, 250, 0.16))
-}
-
-func cobaltBadgeTextColor() s.Color {
-	return s.LightDark(s.Hex("#1D4ED8"), s.Hex("#60A5FA"))
-}
-
 func highRiskShellBorderColor() s.Color {
 	return s.LightDark(s.RGBA(220, 38, 38, 0.32), s.RGBA(255, 105, 97, 0.36))
 }
@@ -137,7 +129,7 @@ func findApprovalFieldValue(fields []protocol.ToolApprovalFieldDTO, labels ...st
 	return ""
 }
 
-// renderDiffLines renders syntax-tinted monospace diff lines (green + / red - / cobalt @@).
+// renderDiffLines renders syntax-tinted monospace diff lines (green + / red - / neutral @@).
 func renderDiffLines(lines []string, desaturated bool) {
 	for _, line := range lines {
 		lineCol := s.Palette.Text
@@ -153,8 +145,8 @@ func renderDiffLines(lines []string, desaturated bool) {
 			lineCol = s.LightDark(s.Hex("#B91C1C"), s.Hex("#FCA5A5"))
 			lineBg = s.LightDark(s.RGBA(220, 38, 38, 0.09), s.RGBA(248, 113, 113, 0.14))
 		case strings.HasPrefix(line, "@@"):
-			lineCol = cobaltBadgeTextColor()
-			lineBg = cobaltBadgeBgColor()
+			lineCol = s.Palette.TextMuted
+			lineBg = subtleFillColor()
 		case strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ "):
 			lineCol = s.Palette.TextMuted
 		}
@@ -230,8 +222,9 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 			s.MaxWidth(520),
 			s.Radius(10),
 			s.Background(insetGroupBgColor()),
-			s.BorderWidth(1),
-			s.BorderColor(insetGroupBorderColor()),
+			s.BorderWidth(0.5),
+			s.BorderColor(hairlineDefaultColor()),
+			elevation1Shadow(),
 			s.Overflow(s.Clip),
 		).
 		Children(func() {
@@ -570,17 +563,18 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 	diffExpanded := ui.NewSignal(false)
 	rememberForTurn := ui.NewSignal(false)
 
-	borderCol := s.LightDark(s.RGBA(0, 0, 0, 0.075), s.RGBA(255, 255, 255, 0.095))
+	borderCol := hairlineDefaultColor()
 	card := ui.Column().Label("本地文件变更确认卡片").Style(
 		s.Width(s.Fill),
 		s.MaxWidth(480),
-		s.Radius(14),
+		s.Radius(12),
 		s.Background(insetGroupBgColor()),
+		elevation1Shadow(),
 		s.Dynamic(func() s.Attr {
 			if highlightedApprovalID != nil && highlightedApprovalID.Get() == ap.ID {
 				return s.Of(s.BorderWidth(2), s.BorderColor(s.Palette.Accent))
 			}
-			return s.Of(s.BorderWidth(1), s.BorderColor(borderCol))
+			return s.Of(s.BorderWidth(0.5), s.BorderColor(borderCol))
 		}),
 		s.Padding(14, 16),
 		s.Gap(10),
@@ -602,12 +596,12 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 				ui.Box().Style(
 					s.Size(22),
 					s.Radius(6),
-					s.Background(cobaltBadgeBgColor()),
+					s.Background(mutedBadgeBgColor()),
 					s.Align(s.Center),
 					s.Justify(s.Center),
 					s.NoShrink(true),
 				).Children(func() {
-					ui.Icon(svgFileDoc).Style(s.Size(13), s.TextColor(cobaltBadgeTextColor()))
+					ui.Icon(svgFileDoc).Style(s.Size(13), s.TextColor(mutedBadgeTextColor()))
 				})
 
 				title := strings.TrimSpace(ap.HumanTitle)
@@ -638,7 +632,7 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 				case "overwrite":
 					statusPill("将覆盖原文件", reauthBadgeTextColor(), reauthBadgeBgColor())
 				default:
-					statusPill("修改", cobaltBadgeTextColor(), cobaltBadgeBgColor())
+					statusPill("修改", mutedBadgeTextColor(), mutedBadgeBgColor())
 				}
 			})
 
@@ -690,10 +684,8 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 			canExpandDiff := len(diffLines) > maxCollapsedDiffLines || diffTotalLines > maxCollapsedDiffLines
 			ui.Column().Style(
 				s.Width(s.Fill),
-				s.Radius(10),
-				s.Background(canvasSurfaceColor()),
-				s.BorderWidth(1),
-				s.BorderColor(insetGroupBorderColor()),
+				s.Radius(8),
+				s.Background(subtleFillColor()),
 				s.Padding(8, 10),
 				s.Gap(2),
 			).Children(func() {
@@ -864,13 +856,14 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 	card := ui.Column().Label("本机命令执行确认卡片").Style(
 		s.Width(s.Fill),
 		s.MaxWidth(480),
-		s.Radius(14),
+		s.Radius(12),
 		s.Background(insetGroupBgColor()),
+		elevation1Shadow(),
 		s.Dynamic(func() s.Attr {
 			if highlightedApprovalID != nil && highlightedApprovalID.Get() == ap.ID {
 				return s.Of(s.BorderWidth(2), s.BorderColor(s.Palette.Accent))
 			}
-			return s.Of(s.BorderWidth(1), s.BorderColor(borderCol))
+			return s.Of(s.BorderWidth(0.5), s.BorderColor(borderCol))
 		}),
 		s.Padding(14, 16),
 		s.Gap(10),
@@ -954,9 +947,11 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 
 		// 3. Full command block (ZERO truncation, wrapped monospace)
 		if command != "" {
-			cmdBorder := insetGroupBorderColor()
+			cmdBorder := s.Transparent
+			var cmdBorderW float32
 			if isHighRisk && ap.Status == protocol.ToolApprovalPending {
 				cmdBorder = highRiskShellBorderColor()
+				cmdBorderW = 0.5
 			}
 			cmdCol := s.Palette.Text
 			if desaturated {
@@ -966,9 +961,9 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 				Label("完整待执行命令").
 				Style(
 					s.Width(s.Fill),
-					s.Radius(10),
-					s.Background(canvasSurfaceColor()),
-					s.BorderWidth(1),
+					s.Radius(8),
+					s.Background(subtleFillColor()),
+					s.BorderWidth(cmdBorderW),
 					s.BorderColor(cmdBorder),
 					s.Padding(10, 12),
 				).
@@ -1069,10 +1064,8 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 				Style(
 					s.Width(s.Fill),
 					s.MaxHeight(140),
-					s.Radius(10),
-					s.Background(canvasSurfaceColor()),
-					s.BorderWidth(1),
-					s.BorderColor(insetGroupBorderColor()),
+					s.Radius(8),
+					s.Background(subtleFillColor()),
 					s.Padding(8, 10),
 				).
 				Children(func() {
@@ -1221,10 +1214,8 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 				ui.Show(outputExpanded, func() {
 					ui.Column().Style(
 						s.Width(s.Fill),
-						s.Radius(10),
-						s.Background(canvasSurfaceColor()),
-						s.BorderWidth(1),
-						s.BorderColor(insetGroupBorderColor()),
+						s.Radius(8),
+						s.Background(subtleFillColor()),
 						s.Padding(8, 10),
 						s.Gap(4),
 					).Children(func() {
@@ -1302,7 +1293,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 	desaturated := ap.Status == protocol.ToolApprovalCanceled || ap.Status == protocol.ToolApprovalExpired || ap.Status == protocol.ToolApprovalStopped
 	isDestructive := ap.RiskLevel == protocol.ToolApprovalRiskDestructive
 
-	borderCol := s.LightDark(s.RGBA(0, 0, 0, 0.075), s.RGBA(255, 255, 255, 0.095))
+	borderCol := hairlineDefaultColor()
 	if ap.Status == protocol.ToolApprovalPending && isDestructive {
 		borderCol = s.LightDark(s.RGBA(229, 57, 69, 0.28), s.RGBA(248, 113, 113, 0.30))
 	}
@@ -1312,13 +1303,14 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 	card := ui.Column().Label("写操作确认卡片").Style(
 		s.Width(s.Fill),
 		s.MaxWidth(440),
-		s.Radius(14),
+		s.Radius(12),
 		s.Background(insetGroupBgColor()),
+		elevation1Shadow(),
 		s.Dynamic(func() s.Attr {
 			if highlightedApprovalID != nil && highlightedApprovalID.Get() == ap.ID {
 				return s.Of(s.BorderWidth(2), s.BorderColor(s.Palette.Accent))
 			}
-			return s.Of(s.BorderWidth(1), s.BorderColor(borderCol))
+			return s.Of(s.BorderWidth(0.5), s.BorderColor(borderCol))
 		}),
 		s.Padding(14, 16),
 		s.Gap(10),
@@ -1372,7 +1364,8 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 					expanded := ui.NewSignal(false)
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(10)).Children(func() {
 						ui.Text(f.Label).Style(
-							s.Width(68),
+							s.MinWidth(68),
+							s.MaxWidth(96),
 							s.NoShrink(true),
 							s.FontSize(12),
 							s.TextColor(s.Palette.TextMuted),
@@ -1492,9 +1485,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 						ui.Box().Style(
 							s.Width(s.Fill),
 							s.Radius(8),
-							s.Background(canvasSurfaceColor()),
-							s.BorderWidth(1),
-							s.BorderColor(insetGroupBorderColor()),
+							s.Background(subtleFillColor()),
 							s.Padding(6, 9),
 						).Children(func() {
 							ui.Text(outputTail).Style(

@@ -66,28 +66,31 @@ func renderAuthCanvas(sh *ShellUI, colWidth float32, content func()) {
 func authInputStyle() s.Attr {
 	return s.Of(
 		s.Width(s.Fill),
-		s.Height(40),
-		s.Radius(10),
-		s.Padding(0, 13),
+		s.Height(36),
+		s.Radius(8),
+		s.Padding(0, 12),
 		s.FontSize(13.5),
 		s.Background(elevatedSurfaceColor()),
-		s.BorderWidth(1),
-		s.BorderColor(s.LightDark(s.Hex("#DCDCDC"), s.Hex("#363636"))),
+		s.BorderWidth(0.5),
+		s.BorderColor(hairlineStrongColor()),
 	)
 }
 
 func authBrandPrimaryBtn[V ui.StringValue](label V, disabled any, onClick func()) ui.Element {
+	ctx := ui.Current()
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
 			s.Width(s.Fill),
-			s.Height(40),
-			s.Radius(10),
+			s.Height(36),
+			s.Radius(8),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.Background(s.Palette.Accent),
+			elevation1Shadow(),
 			s.Hover(s.Background(s.Palette.AccentHover)),
-			s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.985)),
+			s.Pressed(s.Background(s.Palette.AccentPressed)),
+			pressScaleAttr(ctx),
 			s.Disabled(s.Opacity(0.42)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
@@ -107,32 +110,29 @@ func authBrandPrimaryBtn[V ui.StringValue](label V, disabled any, onClick func()
 		}
 	}
 	return btn.Children(func() {
-		ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.AccentText))
+		ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.AccentText))
 	})
 }
 
-func renderFairySparkMark(size float32) {
-	ui.Icon(sceneSymbolSVG(protocol.DefaultSceneIcon)).Style(
-		s.Size(size),
-		s.NoShrink(true),
-		s.TextColor(s.Palette.Text),
-	)
-}
-
-func renderAuthBackLink(onClick func()) {
+func renderAuthBackLink(sh *ShellUI, onClick func()) {
+	ctx := ui.Current()
 	ui.ButtonBase().
 		Label("返回登录").
 		Style(
 			s.AlignSelf(s.Start),
-			s.Padding(2, 0),
-			s.MarginBottom(14),
-			s.Radius(5),
-			s.Hover(s.Opacity(0.75)),
-			ui.Animate(&ui.Transition{Opacity: true, Animation: animPress120}),
+			s.Padding(4, 6),
+			s.MarginBottom(12),
+			s.Radius(6),
+			s.Align(s.Center),
+			s.Gap(5),
+			s.Hover(s.Background(hoverSurfaceColor())),
+			pressScaleAttr(ctx),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
-			ui.Text("← 返回登录").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			renderIcon(sh, "arrow.left", svgArrowLeft, 13.5, s.Palette.TextMuted)
+			ui.Text("返回登录").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 		})
 }
 
@@ -381,10 +381,9 @@ func renderLoginRegisterView(sh *ShellUI) {
 			switch subView.Get() {
 			case authViewRegister:
 				// View B: Standalone Register View (zero card, zero tabs, zero server URL)
-				renderAuthBackLink(func() { switchSubView(authViewLogin) })
+				renderAuthBackLink(sh, func() { switchSubView(authViewLogin) })
 				ui.Text("创建账号").Style(
-					s.FontSize(22),
-					s.FontWeight(s.Semibold),
+					typoDisplay(),
 					s.TextColor(s.Palette.Text),
 					s.MarginBottom(22),
 				)
@@ -418,10 +417,9 @@ func renderLoginRegisterView(sh *ShellUI) {
 
 			case authViewReset:
 				// View C: Standalone Reset Password View (zero card, zero tabs, zero server URL)
-				renderAuthBackLink(func() { switchSubView(authViewLogin) })
+				renderAuthBackLink(sh, func() { switchSubView(authViewLogin) })
 				ui.Text("重置密码").Style(
-					s.FontSize(22),
-					s.FontWeight(s.Semibold),
+					typoDisplay(),
 					s.TextColor(s.Palette.Text),
 					s.MarginBottom(22),
 				)
@@ -451,10 +449,9 @@ func renderLoginRegisterView(sh *ShellUI) {
 			default:
 				// View A: Standalone Login View (default entry; zero card, zero tabs, zero server URL)
 				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12), s.MarginBottom(28)).Children(func() {
-					renderFairySparkMark(44)
+					renderObsidianCloverMark(48)
 					ui.Text("登录 Fairy").Style(
-						s.FontSize(22),
-						s.FontWeight(s.Semibold),
+						typoDisplay(),
 						s.TextColor(s.Palette.Text),
 					)
 				})
@@ -487,7 +484,7 @@ func renderLoginRegisterView(sh *ShellUI) {
 							Style(
 								s.Position(s.Absolute),
 								s.Right(6),
-								s.Top(6),
+								s.Top(4),
 								s.Size(28),
 								s.Radius(7),
 								s.Align(s.Center),
@@ -546,10 +543,9 @@ func renderPendingGateView(sh *ShellUI) {
 
 	renderAuthCanvas(sh, 340, func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-			renderFairySparkMark(44)
+			renderObsidianCloverMark(48)
 			ui.Text("等待管理员审核").Style(
-				s.FontSize(20),
-				s.FontWeight(s.Semibold),
+				typoDisplay(),
 				s.TextColor(s.Palette.Text),
 			)
 			ui.Dynamic(func() {
@@ -611,8 +607,7 @@ func renderBlockedGateView(sh *ShellUI, gate model.AuthGate) {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 			ui.Icon(svgAlert).Style(s.Size(44), s.TextColor(s.Palette.Danger))
 			ui.Text(title).Style(
-				s.FontSize(20),
-				s.FontWeight(s.Semibold),
+				typoDisplay(),
 				s.TextColor(s.Palette.Text),
 			)
 			ui.Text(desc).Style(

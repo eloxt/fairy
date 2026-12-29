@@ -359,8 +359,8 @@ func renderHighlightedDiffLines(filePath string, lines []string, desaturated boo
 				baseTextCol = prefixCol
 			}
 		case diffLineHunk:
-			lineBg = cobaltBadgeBgColor()
-			baseTextCol = cobaltBadgeTextColor()
+			lineBg = subtleFillColor()
+			baseTextCol = s.Palette.TextMuted
 		case diffLineMeta:
 			baseTextCol = s.Palette.TextMuted
 		}

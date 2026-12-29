@@ -7,7 +7,6 @@ import (
 	"image"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -1626,25 +1626,15 @@ func TestHeadlessV3P2_SettingsMountNoCallbackAndGateLeaveResetsOverlays(t *testi
 
 
 func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing.T) {
-	// 0. Guardrail: ensure ZERO plugins/glass or VibrancySidebar/Mica/Glass imports or calls remain in desktop/*.go
-	entries, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatalf("glob desktop *.go: %v", err)
+	// 0. V6.0 OS-native vibrancy mapping check (macOS Sidebar, Windows Mica, Linux None)
+	if got := platformMainWindowVibrancy("darwin"); got != mygo.VibrancySidebar {
+		t.Fatalf("darwin vibrancy = %v, want VibrancySidebar", got)
 	}
-	for _, f := range entries {
-		if strings.HasSuffix(f, "_test.go") {
-			continue
-		}
-		raw, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatalf("read %s: %v", f, err)
-		}
-		content := string(raw)
-		for _, banned := range []string{"plugins/glass", "VibrancySidebar", "VibrancyMica", "VibrancyGlass", "liquidGlass"} {
-			if strings.Contains(content, banned) {
-				t.Fatalf("desktop/%s still contains banned glass/vibrancy token %q", f, banned)
-			}
-		}
+	if got := platformMainWindowVibrancy("windows"); got != mygo.VibrancyMica {
+		t.Fatalf("windows vibrancy = %v, want VibrancyMica", got)
+	}
+	if got := platformMainWindowVibrancy("linux"); got != mygo.VibrancyNone {
+		t.Fatalf("linux vibrancy = %v, want VibrancyNone", got)
 	}
 
 	sh := newTestShell(t)
@@ -1662,15 +1652,15 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 		{ID: "m1", DisplayName: "Claude Sonnet 4", IsDefault: true, IsEnabled: true},
 	})
 	sh.App.Bots.Set([]protocol.BotDTO{
-		{ID: "bot-fairy", UserID: "u-owner", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, LastMessagePreview: "上次聊到了 V4.1 纯净扁平三栏", LastMessageAt: &now},
+		{ID: "bot-fairy", UserID: "u-owner", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, LastMessagePreview: "上次聊到了 V6.0 原生桌面质感升级", LastMessageAt: &now},
 		{ID: "bot-custom", UserID: "u-owner", Name: "Architect", AvatarIcon: "custom.unknown.symbol", AvatarColor: "invalid-color", LastMessageAt: &now},
 	})
 	sh.App.SelectedBotID.Set("bot-fairy")
 	sh.App.Messages.Set([]protocol.MessageDTO{
-		{ID: "m1", BotID: "bot-fairy", Seq: 1, Role: protocol.MessageRoleUser, Content: "测试 V4.1 纯净实色三栏层次", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+		{ID: "m1", BotID: "bot-fairy", Seq: 1, Role: protocol.MessageRoleUser, Content: "测试 V6.0 四层原生深度三栏层次", Status: protocol.MessageStatusCompleted, CreatedAt: now},
 	})
 
-	// 1. Auth Login Gate on macOS: V4.7 zero-card pure white #FFFFFF backdrop (A=255), zero transparency
+	// 1. Auth Login Gate on macOS: opaque #FFFFFF backdrop (A=255), zero transparency bleed
 	sh.App.Gate.Set(model.GateLogin)
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -1688,30 +1678,30 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 
 	loginImg := tt.Image()
 	if px := loginImg.RGBAAt(20, 400); px.A != 255 || px.R != 0xFF || px.G != 0xFF || px.B != 0xFF {
-		t.Fatalf("macOS GateLogin V4.7 zero-card backdrop must be solid #FFFFFF, got RGBA=%v", px)
+		t.Fatalf("macOS GateLogin backdrop must be solid #FFFFFF, got RGBA=%v", px)
 	}
 
-	// 2. Main Ready Shell (Light): distinct 3-column solid surfaces (#F4F4F4 | #FFFFFF | #F7F7F7)
+	// 2. Main Ready Shell (Light, fallback opaque mode): distinct 3-column V6.0 surfaces (#F3F3F5 | #FFFFFF | #F5F5F7)
 	sh.InspectorOpen.Set(true)
 	sh.App.Gate.Set(model.GateReady)
 	tt.Advance(300 * time.Millisecond)
 
 	img := tt.Image()
-	// Top-left corner must be opaque #F4F4F4 (zero black corner bleed)
+	// Top-left corner must be opaque #F3F3F5 when vibrancy is inactive
 	if px := img.RGBAAt(2, 2); px.A != 255 {
-		t.Fatalf("macOS V4.1 root top-left corner must be opaque (A=255), got RGBA=%v", px)
+		t.Fatalf("macOS V6.0 fallback root top-left corner must be opaque (A=255), got RGBA=%v", px)
 	}
 	sidebarPx := img.RGBAAt(20, 420)
-	if sidebarPx.A != 255 || sidebarPx.R != 0xF4 || sidebarPx.G != 0xF4 || sidebarPx.B != 0xF4 {
-		t.Fatalf("Light left sidebar must be #F4F4F4, got RGBA=%v", sidebarPx)
+	if sidebarPx.A != 255 || sidebarPx.R != 0xF3 || sidebarPx.G != 0xF3 || sidebarPx.B != 0xF5 {
+		t.Fatalf("Light left sidebar fallback must be #F3F3F5, got RGBA=%v", sidebarPx)
 	}
 	canvasPx := img.RGBAAt(620, 360)
 	if canvasPx.A != 255 || canvasPx.R != 0xFF || canvasPx.G != 0xFF || canvasPx.B != 0xFF {
 		t.Fatalf("Light center chat canvas must be pure #FFFFFF, got RGBA=%v", canvasPx)
 	}
 	inspectorPx := img.RGBAAt(1260, 760)
-	if inspectorPx.A != 255 || inspectorPx.R != 0xF7 || inspectorPx.G != 0xF7 || inspectorPx.B != 0xF7 {
-		t.Fatalf("Light right Inspector must be #F7F7F7, got RGBA=%v", inspectorPx)
+	if inspectorPx.A != 255 || inspectorPx.R != 0xF5 || inspectorPx.G != 0xF5 || inspectorPx.B != 0xF7 {
+		t.Fatalf("Light right Inspector must be #F5F5F7, got RGBA=%v", inspectorPx)
 	}
 
 	// 3. All 16 embedded flat scene-symbol SVGs parse with zero unsupported features & all 14 3D Bot shapes exist
@@ -1759,19 +1749,19 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 		t.Fatalf("empty floating composer textarea should start compact (<60px), got H=%.1f", composerBounds.H)
 	}
 
-	// 6. Dark theme: distinct 3-column solid surfaces (#1C1C1C | #141414 | #1A1A1A)
+	// 6. Dark theme: distinct 3-column V6.0 surfaces (#0F0F10 | #141414 | #161617)
 	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
 	tt.SetDark(true)
 	tt.Advance(300 * time.Millisecond)
 	darkImg := tt.Image()
-	if px := darkImg.RGBAAt(20, 420); px.A != 255 || px.R != 0x1C || px.G != 0x1C || px.B != 0x1C {
-		t.Fatalf("Dark left sidebar must be #1C1C1C, got RGBA=%v", px)
+	if px := darkImg.RGBAAt(20, 420); px.A != 255 || px.R != 0x0F || px.G != 0x0F || px.B != 0x10 {
+		t.Fatalf("Dark left sidebar fallback must be #0F0F10, got RGBA=%v", px)
 	}
 	if px := darkImg.RGBAAt(620, 360); px.A != 255 || px.R != 0x14 || px.G != 0x14 || px.B != 0x14 {
 		t.Fatalf("Dark center chat canvas must be #141414, got RGBA=%v", px)
 	}
-	if px := darkImg.RGBAAt(1260, 760); px.A != 255 || px.R != 0x1A || px.G != 0x1A || px.B != 0x1A {
-		t.Fatalf("Dark right Inspector must be #1A1A1A, got RGBA=%v", px)
+	if px := darkImg.RGBAAt(1260, 760); px.A != 255 || px.R != 0x16 || px.G != 0x16 || px.B != 0x17 {
+		t.Fatalf("Dark right Inspector must be #161617, got RGBA=%v", px)
 	}
 
 	// 7. Verify zero owned-write / untracked / static-effect warnings across Ready + Settings + Admin
@@ -2246,22 +2236,22 @@ func TestHeadlessV41P1_SidebarBotListZeroRebuildOnBotSwitch(t *testing.T) {
 		}
 	}
 
-	// Verify white floating selected capsule visually moved to bot-2 and left bot-1
+	// Verify V6.0 borderless soft-mist selected highlight visually moved to bot-2 and left bot-1
 	img := tt.Image()
 	bot1Rect, ok1 := tt.Find("Fairy")
 	bot2Rect, ok2 := tt.Find("Architect")
 	if !ok1 || !ok2 {
 		t.Fatalf("expected Fairy and Architect rows in sidebar, ok1=%v ok2=%v", ok1, ok2)
 	}
-	// Sample inside left edge of bot-2's capsule (between x=10..18 where background is pure #FFFFFF)
+	// Sample inside left edge of bot-2's row (#F3F3F5 blended with RGBA(0,0,0,0.075) -> ~{225,225,227})
 	px2 := img.RGBAAt(14, int(bot2Rect.Y+bot2Rect.H/2))
-	if px2.R != 0xFF || px2.G != 0xFF || px2.B != 0xFF {
-		t.Fatalf("expected selected bot-2 capsule background #FFFFFF in Light theme, got RGBA=%v", px2)
+	if absDiffU8(px2.R, 225) > 3 || absDiffU8(px2.G, 225) > 3 || absDiffU8(px2.B, 227) > 3 {
+		t.Fatalf("expected selected bot-2 soft-mist highlight ~{225 225 227} in Light theme, got RGBA=%v", px2)
 	}
-	// Unselected bot-1 row should sit on sidebar #F4F4F4
+	// Unselected bot-1 row should sit on V6.0 sidebar #F3F3F5
 	px1 := img.RGBAAt(14, int(bot1Rect.Y+bot1Rect.H/2))
-	if px1.R != 0xF4 || px1.G != 0xF4 || px1.B != 0xF4 {
-		t.Fatalf("expected unselected bot-1 row background #F4F4F4 in Light theme, got RGBA=%v", px1)
+	if px1.R != 0xF3 || px1.G != 0xF3 || px1.B != 0xF5 {
+		t.Fatalf("expected unselected bot-1 row background #F3F3F5 in Light theme, got RGBA=%v", px1)
 	}
 
 	// Updating unread count & preview on bot-3 must also update text with ZERO sidebar row rebuilds

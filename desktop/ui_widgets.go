@@ -29,10 +29,11 @@ func renderUIWidgetBlock(sh *ShellUI, bot protocol.BotDTO, msgID string, block p
 		Style(
 			s.Width(s.Fill),
 			s.MaxWidth(560),
-			s.Radius(14),
+			s.Radius(12),
 			s.Background(insetGroupBgColor()),
-			s.BorderWidth(1),
-			s.BorderColor(insetGroupBorderColor()),
+			s.BorderWidth(0.5),
+			s.BorderColor(hairlineDefaultColor()),
+			elevation1Shadow(),
 			s.Padding(14, 16),
 			s.Gap(10),
 		).
@@ -195,7 +196,7 @@ func renderComparisonWidget(spec *protocol.UIWidgetSpec, fallbackTitle string) {
 				s.Width(s.Fill),
 				s.Padding(0, 12),
 			).Children(func() {
-				ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(insetDividerColor()))
+				ui.Box().Style(s.Width(s.Fill), s.Height(0), s.BorderWidth(0.5, 0, 0, 0), s.BorderColor(insetDividerColor()))
 			})
 			ui.Row().Style(
 				s.Width(s.Fill),
@@ -341,13 +342,18 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 						ui.ButtonBase().
 							Label(a.Label).
 							Style(
+								s.MinHeight(28),
 								s.Padding(5, 11),
-								s.Radius(sh.PillRadius()),
+								s.Radius(7),
+								s.Align(s.Center),
+								s.Justify(s.Center),
 								s.Background(elevatedSurfaceColor()),
-								s.BorderWidth(1),
+								s.BorderWidth(0.5),
 								s.BorderColor(btnBorderColor()),
+								elevation1Shadow(),
 								s.Hover(s.Background(hoverSurfaceColor())),
-								s.Pressed(s.Scale(0.96)),
+								pressScaleAttr(ctx),
+								ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 							).
 							OnClick(func() {
 								payload := a.Payload

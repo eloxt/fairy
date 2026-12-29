@@ -1159,10 +1159,10 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 									Label("测试 " + srv.Name).
 									Style(
 										s.Padding(5, 8),
-										s.Radius(sh.PillRadius()),
+										s.Radius(7),
 										s.Background(s.Transparent),
 										s.Hover(s.Background(insetRowHoverColor())),
-										s.Pressed(s.Scale(0.96)),
+										s.Pressed(s.Scale(0.98)),
 										s.Disabled(s.Opacity(0.4)),
 										s.NoShrink(true),
 										ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),

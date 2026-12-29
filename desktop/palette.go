@@ -234,17 +234,14 @@ func renderCommandPalette(sh *ShellUI) {
 			s.Width(width),
 			s.MaxWidth(s.Percent(100)),
 			s.MaxHeight(s.Percent(100)),
-			s.Padding(10),
-			s.Gap(8),
+			s.Padding(0),
+			s.Gap(0),
 			s.Radius(14),
 			s.Background(elevatedSurfaceColor()),
-			s.BorderWidth(1),
-			s.BorderColor(s.Palette.Border),
-			s.Shadow(s.BoxShadow{
-				Y:     20,
-				Blur:  48,
-				Color: s.LightDark(s.RGBA(0, 0, 0, 0.16), s.RGBA(0, 0, 0, 0.52)),
-			}),
+			s.BorderWidth(0.5),
+			s.BorderColor(hairlineDefaultColor()),
+			elevation3Shadow(),
+			s.Overflow(s.Clip),
 		)
 
 		selectedID := ui.NewSignal("")
@@ -289,8 +286,19 @@ func renderCommandPalette(sh *ShellUI) {
 			}
 		}
 
-		field := ui.Box()
+		// Spotlight-grade borderless top search header + 0.5dip bottom hairline
+		field := ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(46),
+			s.Padding(0, 14),
+			s.Align(s.Center),
+			s.Gap(10),
+			s.BorderWidth(0, 0, 0.5, 0),
+			s.BorderColor(hairlineSubtleColor()),
+			s.NoShrink(true),
+		)
 		field.Children(func() {
+			renderIcon(sh, "magnifyingglass", svgSearch, 15, textTertiaryColor())
 			in := ui.TextInput(sh.PaletteState.Query).
 				Placeholder(placeholder).
 				OnSubmit(func() {
@@ -298,7 +306,19 @@ func renderCommandPalette(sh *ShellUI) {
 						chooseItem(id)
 					}
 				})
-			in.Label(label).Style(s.Width(s.Fill)).Focus()
+			in.FocusRing(false)
+			in.Label(label).Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.Height(s.Fill),
+				s.Background(s.Transparent),
+				s.BorderWidth(0),
+				s.Radius(0),
+				s.Padding(0),
+				s.FontSize(14),
+				s.Hover(s.Background(s.Transparent)),
+				s.Focused(s.BorderWidth(0), s.Background(s.Transparent)),
+			).Focus()
 		})
 		field.OnKey(func(k ui.KeyEvent) bool {
 			if k.Mods != 0 {
@@ -319,11 +339,15 @@ func renderCommandPalette(sh *ShellUI) {
 			return true
 		})
 
+		isShortcutChip := func(detail string) bool {
+			return strings.Contains(detail, "⌘") || strings.HasPrefix(detail, "Ctrl+")
+		}
+
 		list = ui.List(filteredItems, func(it paletteItem) string { return it.ID }, func(it paletteItem, row ui.ListRow) {
 			row.Element().OnClick(func() { chooseItem(it.ID) }).Style(
 				s.Dynamic(func() s.Attr {
 					if activeIDMemo.Get() == it.ID {
-						return s.Background(hoverSurfaceColor())
+						return s.Background(sidebarSelectedBg())
 					}
 					return s.Background(s.Transparent)
 				}),
@@ -338,37 +362,61 @@ func renderCommandPalette(sh *ShellUI) {
 					Scene:    AvatarScenePalette,
 				})
 			}
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-				ui.Text(it.Title).Style(
-					s.FontSize(13),
-					s.FontWeight(s.Medium),
-					s.TextColor(s.Palette.Text),
-					s.SingleLine(true),
-				)
-				if it.Detail != "" {
+			ui.Text(it.Title).Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.FontSize(13),
+				s.FontWeight(s.Medium),
+				s.TextColor(s.Palette.Text),
+				s.SingleLine(true),
+			)
+			if it.Detail != "" {
+				if isShortcutChip(it.Detail) {
+					ui.Box().Style(
+						s.Height(20),
+						s.Padding(0, 6),
+						s.Radius(5),
+						s.Background(subtleFillColor()),
+						s.BorderWidth(0.5),
+						s.BorderColor(hairlineSubtleColor()),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.NoShrink(true),
+					).Children(func() {
+						ui.Text(it.Detail).Style(
+							s.Font("monospace"),
+							s.FontSize(11),
+							s.FontWeight(s.Medium),
+							s.TextColor(s.Palette.TextMuted),
+							tnumAttr(),
+						)
+					})
+				} else {
 					ui.Text(it.Detail).Style(
 						s.FontSize(11.5),
-						s.TextColor(s.Palette.TextMuted),
+						s.TextColor(textTertiaryColor()),
 						s.SingleLine(true),
+						s.NoShrink(true),
+						tnumAttr(),
 					)
 				}
-			})
+			}
 		}).
-			RowHeight(46).
+			RowHeight(34).
 			RowLabel(func(it paletteItem) string { return it.Title }).
 			RowStyle(s.Of(
 				s.Direction(s.Horizontal),
 				s.Align(s.Center),
-				s.Gap(10),
-				s.Padding(6, 10),
-				s.Radius(8),
+				s.Gap(9),
+				s.Padding(0, 10),
+				s.Radius(7),
 				s.Hover(s.Background(hoverSurfaceColor())),
 			))
 		list.KeepFocus()
-		list.Label(label).Style(s.Width(s.Fill), s.Height(height), s.MinHeight(0), s.Padding(0))
+		list.Label(label).Style(s.Width(s.Fill), s.Height(height), s.MinHeight(0), s.Padding(6))
 
 		ui.Show(func() bool { return len(filteredItems.Get()) == 0 }, func() {
-			ui.Text(emptyText).Role(ui.RoleStatus).Style(s.Padding(12), s.TextColor(s.Palette.TextMuted))
+			ui.Text(emptyText).Role(ui.RoleStatus).Style(s.Padding(14), s.TextColor(s.Palette.TextMuted), s.FontSize(12.5))
 		})
 	})
 }
