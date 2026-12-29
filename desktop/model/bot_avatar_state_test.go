@@ -225,3 +225,195 @@ func TestLocalStore_CachedSchedulesNormalizesLegacyBotAvatarIcon(t *testing.T) {
 		t.Fatalf("expected Completed schedule legacy 'book' normalized to 'teardrop', got %+v", got.Completed)
 	}
 }
+
+func TestBotAvatarState_P1_R2_1_UpsertQuestionLocalPatchesSQLiteAndSyncsWaitingUser(t *testing.T) {
+	// 1. Unopened background bot after restart (cachedBotMessages empty) with Pending question in SQLite:
+	//    verify Answered, Canceled, and Expired each patch SQLite AND clear BotWaitingUserIDs[botID].
+	for _, terminalStatus := range []protocol.ToolQuestionStatus{
+		protocol.ToolQuestionAnswered,
+		protocol.ToolQuestionCanceled,
+		protocol.ToolQuestionExpired,
+	} {
+		t.Run("Single_"+string(terminalStatus), func(t *testing.T) {
+			st, err := OpenLocalStore(filepath.Join(t.TempDir(), "fairy_q_single.db"))
+			if err != nil {
+				t.Fatalf("OpenLocalStore: %v", err)
+			}
+			defer st.Close()
+
+			const uid = "user-sqlite-1"
+			const botID = "bot-bg-1"
+			const msgID = "msg-q-single"
+			const qID = "q-single-1"
+
+			if err := st.UpsertMessages(uid, []protocol.MessageDTO{{
+				ID:      msgID,
+				BotID:   botID,
+				Seq:     1,
+				Role:    protocol.MessageRoleAssistant,
+				Content: "请选择方案",
+				Status:  protocol.MessageStatusAwaitingQuestion,
+				Questions: []protocol.ToolQuestionDTO{{
+					ID:        qID,
+					BotID:     botID,
+					MessageID: msgID,
+					Status:    protocol.ToolQuestionPending,
+				}},
+			}}); err != nil {
+				t.Fatalf("seed SQLite message: %v", err)
+			}
+
+			// Simulate fresh post-restart AppState where cachedBotMessages[botID] is empty.
+			app := NewAppState(st, nil, nil)
+			app.SetDispatch(func(fn func()) { fn() })
+			app.setCachedUserID(uid)
+			app.SetBotWaitingUser(botID, true)
+
+			app.UpsertQuestionLocal(botID, msgID, protocol.ToolQuestionDTO{
+				ID:        qID,
+				BotID:     botID,
+				MessageID: msgID,
+				Status:    terminalStatus,
+			})
+
+			if app.BotWaitingUserIDs.Peek()[botID] {
+				t.Fatalf("P1-R2-1: expected BotWaitingUserIDs[%q]=false after %s, still true", botID, terminalStatus)
+			}
+			persisted, err := st.ListMessages(uid, botID, 20)
+			if err != nil || len(persisted) != 1 || len(persisted[0].Questions) != 1 {
+				t.Fatalf("expected 1 persisted message with 1 question, got msgs=%+v err=%v", persisted, err)
+			}
+			if persisted[0].Questions[0].Status != terminalStatus {
+				t.Fatalf("P1-R2-1: SQLite question status not persisted: got %s, want %s", persisted[0].Questions[0].Status, terminalStatus)
+			}
+		})
+	}
+
+	// 2. Unopened background bot with 2 Pending questions in SQLite:
+	//    resolving #1 keeps WaitingUser=true; resolving #2 clears WaitingUser=false.
+	t.Run("TwoPendingQuestions", func(t *testing.T) {
+		st, err := OpenLocalStore(filepath.Join(t.TempDir(), "fairy_q_two.db"))
+		if err != nil {
+			t.Fatalf("OpenLocalStore: %v", err)
+		}
+		defer st.Close()
+
+		const uid = "user-sqlite-2"
+		const botID = "bot-bg-2"
+		if err := st.UpsertMessages(uid, []protocol.MessageDTO{
+			{
+				ID:      "msg-q1",
+				BotID:   botID,
+				Seq:     1,
+				Role:    protocol.MessageRoleAssistant,
+				Content: "问题一",
+				Status:  protocol.MessageStatusAwaitingQuestion,
+				Questions: []protocol.ToolQuestionDTO{{
+					ID:        "q-1",
+					BotID:     botID,
+					MessageID: "msg-q1",
+					Status:    protocol.ToolQuestionPending,
+				}},
+			},
+			{
+				ID:      "msg-q2",
+				BotID:   botID,
+				Seq:     2,
+				Role:    protocol.MessageRoleAssistant,
+				Content: "问题二",
+				Status:  protocol.MessageStatusAwaitingQuestion,
+				Questions: []protocol.ToolQuestionDTO{{
+					ID:        "q-2",
+					BotID:     botID,
+					MessageID: "msg-q2",
+					Status:    protocol.ToolQuestionPending,
+				}},
+			},
+		}); err != nil {
+			t.Fatalf("seed 2 SQLite messages: %v", err)
+		}
+
+		app := NewAppState(st, nil, nil)
+		app.SetDispatch(func(fn func()) { fn() })
+		app.setCachedUserID(uid)
+		app.SetBotWaitingUser(botID, true)
+
+		// Resolve first question -> second question is still Pending -> must stay true.
+		app.UpsertQuestionLocal(botID, "msg-q1", protocol.ToolQuestionDTO{
+			ID:        "q-1",
+			BotID:     botID,
+			MessageID: "msg-q1",
+			Status:    protocol.ToolQuestionAnswered,
+		})
+		if !app.BotWaitingUserIDs.Peek()[botID] {
+			t.Fatalf("P1-R2-1: expected WaitingUser=true while 2nd SQLite question is still Pending")
+		}
+
+		// Resolve second question -> both terminal in SQLite -> must revert to false.
+		app.UpsertQuestionLocal(botID, "msg-q2", protocol.ToolQuestionDTO{
+			ID:        "q-2",
+			BotID:     botID,
+			MessageID: "msg-q2",
+			Status:    protocol.ToolQuestionCanceled,
+		})
+		if app.BotWaitingUserIDs.Peek()[botID] {
+			t.Fatalf("P1-R2-1: expected WaitingUser=false after both SQLite questions resolved")
+		}
+
+		persisted, err := st.ListMessages(uid, botID, 20)
+		if err != nil || len(persisted) != 2 {
+			t.Fatalf("expected 2 persisted messages, got %+v err=%v", persisted, err)
+		}
+		if HasPendingUserInteraction(persisted) {
+			t.Fatalf("P1-R2-1: SQLite still reports pending interaction after resolving both: %+v", persisted)
+		}
+	})
+
+	// 3. Out-of-order Pending question arriving BEFORE its message is written to SQLite
+	//    (even when SQLite already holds older non-pending messages) MUST preserve WaitingUser=true.
+	t.Run("OutOfOrderPendingNotInSQLiteYet", func(t *testing.T) {
+		st, err := OpenLocalStore(filepath.Join(t.TempDir(), "fairy_q_ooo.db"))
+		if err != nil {
+			t.Fatalf("OpenLocalStore: %v", err)
+		}
+		defer st.Close()
+
+		const uid = "user-sqlite-3"
+		const botID = "bot-bg-3"
+		if err := st.UpsertMessages(uid, []protocol.MessageDTO{{
+			ID:      "msg-old-1",
+			BotID:   botID,
+			Seq:     1,
+			Role:    protocol.MessageRoleAssistant,
+			Content: "旧消息",
+			Status:  protocol.MessageStatusCompleted,
+		}}); err != nil {
+			t.Fatalf("seed old SQLite message: %v", err)
+		}
+
+		app := NewAppState(st, nil, nil)
+		app.SetDispatch(func(fn func()) { fn() })
+		app.setCachedUserID(uid)
+
+		app.UpsertQuestionLocal(botID, "msg-brand-new", protocol.ToolQuestionDTO{
+			ID:        "q-ooo-1",
+			BotID:     botID,
+			MessageID: "msg-brand-new",
+			Status:    protocol.ToolQuestionPending,
+		})
+		if !app.BotWaitingUserIDs.Peek()[botID] {
+			t.Fatalf("P1-R2-1: out-of-order Pending question for uncached SQLite message was clobbered to false")
+		}
+
+		// Terminal event for that uncached message syncs cleanly back to false against SQLite history.
+		app.UpsertQuestionLocal(botID, "msg-brand-new", protocol.ToolQuestionDTO{
+			ID:        "q-ooo-1",
+			BotID:     botID,
+			MessageID: "msg-brand-new",
+			Status:    protocol.ToolQuestionExpired,
+		})
+		if app.BotWaitingUserIDs.Peek()[botID] {
+			t.Fatalf("P1-R2-1: expected WaitingUser=false after out-of-order question expired")
+		}
+	})
+}
