@@ -681,15 +681,16 @@ func assistantBubbleColor() s.Color {
 	return s.LightDark(s.Hex("#F4F4F4"), s.Hex("#222222"))
 }
 
-// userBubbleBgColor returns the unified V5.5 pure monochrome user message bubble background
-// (decoupled from BotDTO.AvatarColor across all bots).
+// userBubbleBgColor returns the default (graphite) V5.5 user message bubble background.
+// User message bubbles dynamically consume botBubbleColor(sh, botID) per BotDTO.AvatarColor.
 func userBubbleBgColor() s.Color {
-	return s.LightDark(s.Hex("#171717"), s.Hex("#303030"))
+	return botBubbleColorForID(protocol.DefaultBotAvatarColor)
 }
 
-// userBubbleTextColor returns the unified V5.5 high-contrast text color inside user message bubbles.
+// userBubbleTextColor returns the default (graphite) V5.5 user message bubble text foreground.
+// User message bubbles dynamically consume botBubbleTextColor(sh, botID) per BotDTO.AvatarColor.
 func userBubbleTextColor() s.Color {
-	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#F2F2F2"))
+	return botBubbleTextColorForID(protocol.DefaultBotAvatarColor)
 }
 
 func memoryWarnColor() s.Color {
@@ -903,29 +904,33 @@ func modalPanelStyle(width, maxHeight float32) s.Attr {
 	)
 }
 
-// --- V4.4 11-Color Dual-Mode Calibrated Bot Palette (Synced via BotDTO.AvatarColor) ---
+// --- V5.5 11-Color Dual-Channel Bot Palette (Synced via BotDTO.AvatarColor) ---
+// Channel 1 (LightHex / DarkIconHex): Bot avatars, color swatches, dynamic OAuth connector icons.
+// Channel 2 (LightBubbleHex / DarkBubbleHex / DarkBubbleFg): User message bubbles ONLY (11/11 >= WCAG AA 4.56:1).
+// Global chrome (send/stop buttons, shimmer, sidebar dots, schedule icons, quote bars, retry links) stays pure monochrome.
 
 type botColorPreset struct {
-	ID            string
-	Name          string
-	LightHex      string // Light mode bot avatar icon
-	DarkIconHex   string // Dark mode bot avatar icon
-	DarkBubbleHex string // Dark mode calibrated solid fill for swatch/avatar preview
-	DarkBubbleFg  string // Dark mode foreground over DarkBubbleHex (#F2F2F2 for graphite, #FFFFFF for others)
+	ID             string
+	Name           string
+	LightHex       string // Light mode bot avatar icon & swatch dot
+	DarkIconHex    string // Dark mode bot avatar icon & swatch dot
+	LightBubbleHex string // Light mode WCAG AA calibrated user message bubble fill (white #FFFFFF text)
+	DarkBubbleHex  string // Dark mode WCAG AA calibrated user message bubble fill
+	DarkBubbleFg   string // Dark mode foreground over DarkBubbleHex (#F2F2F2 for graphite, #FFFFFF for others)
 }
 
 var botColorPresets = []botColorPreset{
-	{ID: "graphite", Name: "石墨黑", LightHex: "#171717", DarkIconHex: "#E5E5E5", DarkBubbleHex: "#303030", DarkBubbleFg: "#F2F2F2"},
-	{ID: "caramel", Name: "焦糖棕", LightHex: "#9A6537", DarkIconHex: "#C88B57", DarkBubbleHex: "#8F5D32", DarkBubbleFg: "#FFFFFF"},
-	{ID: "coral", Name: "珊瑚红", LightHex: "#E53945", DarkIconHex: "#FF5C66", DarkBubbleHex: "#D1323E", DarkBubbleFg: "#FFFFFF"},
-	{ID: "orange", Name: "暖橙", LightHex: "#E86412", DarkIconHex: "#FF8438", DarkBubbleHex: "#CC5710", DarkBubbleFg: "#FFFFFF"},
-	{ID: "amber", Name: "琥珀黄", LightHex: "#D9840B", DarkIconHex: "#F5AD31", DarkBubbleHex: "#B86E08", DarkBubbleFg: "#FFFFFF"},
-	{ID: "emerald", Name: "翠绿", LightHex: "#169A56", DarkIconHex: "#2AC774", DarkBubbleHex: "#158B4E", DarkBubbleFg: "#FFFFFF"},
-	{ID: "teal", Name: "青碧", LightHex: "#0F9B8E", DarkIconHex: "#25C4B5", DarkBubbleHex: "#0E8A7E", DarkBubbleFg: "#FFFFFF"},
-	{ID: "sky", Name: "晴空蓝", LightHex: "#1D84FF", DarkIconHex: "#4DA3FF", DarkBubbleHex: "#1973E0", DarkBubbleFg: "#FFFFFF"},
-	{ID: "violet", Name: "星云紫", LightHex: "#7B5CE8", DarkIconHex: "#9E82FF", DarkBubbleHex: "#6D4ED9", DarkBubbleFg: "#FFFFFF"},
-	{ID: "rose", Name: "玫粉", LightHex: "#DF2E88", DarkIconHex: "#FF5CA8", DarkBubbleHex: "#C82678", DarkBubbleFg: "#FFFFFF"},
-	{ID: "slate", Name: "中性灰", LightHex: "#737373", DarkIconHex: "#A3A3A3", DarkBubbleHex: "#525252", DarkBubbleFg: "#FFFFFF"},
+	{ID: "graphite", Name: "石墨黑", LightHex: "#171717", DarkIconHex: "#E5E5E5", LightBubbleHex: "#171717", DarkBubbleHex: "#303030", DarkBubbleFg: "#F2F2F2"},
+	{ID: "caramel", Name: "焦糖棕", LightHex: "#9A6537", DarkIconHex: "#C88B57", LightBubbleHex: "#9A6537", DarkBubbleHex: "#8F5D32", DarkBubbleFg: "#FFFFFF"},
+	{ID: "coral", Name: "珊瑚红", LightHex: "#E53945", DarkIconHex: "#FF5C66", LightBubbleHex: "#D9303C", DarkBubbleHex: "#C62834", DarkBubbleFg: "#FFFFFF"},
+	{ID: "orange", Name: "暖橙", LightHex: "#E86412", DarkIconHex: "#FF8438", LightBubbleHex: "#C94F08", DarkBubbleHex: "#B84706", DarkBubbleFg: "#FFFFFF"},
+	{ID: "amber", Name: "琥珀黄", LightHex: "#D9840B", DarkIconHex: "#F5AD31", LightBubbleHex: "#A96300", DarkBubbleHex: "#9C5B00", DarkBubbleFg: "#FFFFFF"},
+	{ID: "emerald", Name: "翠绿", LightHex: "#169A56", DarkIconHex: "#2AC774", LightBubbleHex: "#12854A", DarkBubbleHex: "#0F7641", DarkBubbleFg: "#FFFFFF"},
+	{ID: "teal", Name: "青碧", LightHex: "#0F9B8E", DarkIconHex: "#25C4B5", LightBubbleHex: "#0B8277", DarkBubbleHex: "#097268", DarkBubbleFg: "#FFFFFF"},
+	{ID: "sky", Name: "晴空蓝", LightHex: "#1D84FF", DarkIconHex: "#4DA3FF", LightBubbleHex: "#1472E6", DarkBubbleHex: "#1266D0", DarkBubbleFg: "#FFFFFF"},
+	{ID: "violet", Name: "星云紫", LightHex: "#7B5CE8", DarkIconHex: "#9E82FF", LightBubbleHex: "#7B5CE8", DarkBubbleHex: "#6D4ED9", DarkBubbleFg: "#FFFFFF"},
+	{ID: "rose", Name: "玫粉", LightHex: "#DF2E88", DarkIconHex: "#FF5CA8", LightBubbleHex: "#D4267E", DarkBubbleHex: "#BE1F6E", DarkBubbleFg: "#FFFFFF"},
+	{ID: "slate", Name: "中性灰", LightHex: "#737373", DarkIconHex: "#A3A3A3", LightBubbleHex: "#737373", DarkBubbleHex: "#525252", DarkBubbleFg: "#FFFFFF"},
 }
 
 var botColorPresetMap = func() map[string]botColorPreset {
@@ -948,6 +953,50 @@ func lookupBotColorPreset(colorID string) botColorPreset {
 func botIconColorForID(colorID string) s.Color {
 	p := lookupBotColorPreset(colorID)
 	return s.LightDark(s.Hex(p.LightHex), s.Hex(p.DarkIconHex))
+}
+
+// botBubbleColorForID returns the dual-mode WCAG AA calibrated user message bubble background for colorID.
+// STRICTLY for user message bubbles; NEVER use for send/stop buttons, shimmer, sidebar dots, schedule icons, quote bars, or retry links.
+func botBubbleColorForID(colorID string) s.Color {
+	p := lookupBotColorPreset(colorID)
+	return s.LightDark(s.Hex(p.LightBubbleHex), s.Hex(p.DarkBubbleHex))
+}
+
+// botBubbleTextColorForID returns the dual-mode user message bubble text foreground for colorID.
+// STRICTLY for user message bubbles.
+func botBubbleTextColorForID(colorID string) s.Color {
+	p := lookupBotColorPreset(colorID)
+	return s.LightDark(s.Hex("#FFFFFF"), s.Hex(p.DarkBubbleFg))
+}
+
+// botBubbleColor reactively resolves the current Bot's calibrated user message bubble fill (subscribing to App.Bots).
+// STRICTLY for user message bubbles; NEVER flow into composer/sidebar/shimmer/quickchat chrome controls.
+func botBubbleColor(sh *ShellUI, botID string) s.Color {
+	return botBubbleColorForID(botSyncedColorID(sh, botID))
+}
+
+// botBubbleTextColor reactively resolves the current Bot's user message bubble foreground (subscribing to App.Bots).
+// STRICTLY for user message bubbles.
+func botBubbleTextColor(sh *ShellUI, botID string) s.Color {
+	return botBubbleTextColorForID(botSyncedColorID(sh, botID))
+}
+
+// botUserBubbleSearchHighlightForID returns the (2px border, outer halo) colors for a search-highlighted user bubble:
+// Light: graphite uses #8E8E8E + RGBA(0,0,0,0.28) to avoid clashing with #171717; other 10 colors use #171717 + RGBA(0,0,0,0.22).
+// Dark: all 11 colors use #FFFFFF + RGBA(255,255,255,0.28).
+func botUserBubbleSearchHighlightForID(colorID string) (border, halo s.Color) {
+	p := lookupBotColorPreset(colorID)
+	if p.ID == "graphite" {
+		return s.LightDark(s.Hex("#8E8E8E"), s.Hex("#FFFFFF")),
+			s.LightDark(s.RGBA(0, 0, 0, 0.28), s.RGBA(255, 255, 255, 0.28))
+	}
+	return s.LightDark(s.Hex("#171717"), s.Hex("#FFFFFF")),
+		s.LightDark(s.RGBA(0, 0, 0, 0.22), s.RGBA(255, 255, 255, 0.28))
+}
+
+// botUserBubbleSearchHighlight reactively resolves the search-highlight (border, halo) for botID's user bubble.
+func botUserBubbleSearchHighlight(sh *ShellUI, botID string) (border, halo s.Color) {
+	return botUserBubbleSearchHighlightForID(botSyncedColorID(sh, botID))
 }
 
 // botSyncedColorID reads the server-synced AvatarColor for botID (subscribing to App.Bots).
