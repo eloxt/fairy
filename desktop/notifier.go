@@ -41,6 +41,9 @@ type DesktopShell struct {
 	mu                     sync.Mutex
 	win                    MainWindowHandle
 	tray                   *mygo.Tray
+	trayMenu               *mygo.Menu
+	trayShowMainItem       *mygo.MenuItem
+	trayUnreadCount        int64
 	sh                     *ShellUI
 	currentShortcut        string
 	quickChatShortcut      string
@@ -293,22 +296,63 @@ func (d *DesktopShell) ToggleWindow() {
 	d.ShowAndFocus()
 }
 
+// formatTrayShowMainLabel builds the first tray menu item label so unread counts
+// surface cleanly inside the tray menu without crowding the macOS menu bar with text.
+func formatTrayShowMainLabel(total int64) string {
+	if total > 0 {
+		return fmt.Sprintf("显示 Fairy 主窗口（%d 条未读）", total)
+	}
+	return "显示 Fairy 主窗口"
+}
+
+// buildTrayOptionsForOS returns the platform-calibrated MyGo tray options:
+//   - macOS: 32x32 pure-black + alpha hollow-eye clover template icon (IconIsTemplate: true), Title always "".
+//   - Windows / Linux: 32x32 full-color Obsidian Clover icon (IconIsTemplate: false), Title always "".
+func buildTrayOptionsForOS(goos string, menu *mygo.Menu) mygo.TrayOptions {
+	if goos == "darwin" {
+		return mygo.TrayOptions{
+			ID:             "fairy-tray",
+			Title:          "",
+			Icon:           trayTemplatePNG(),
+			IconIsTemplate: true,
+			ToolTip:        "Fairy",
+			Menu:           menu,
+		}
+	}
+	return mygo.TrayOptions{
+		ID:             "fairy-tray",
+		Title:          "",
+		Icon:           trayColorPNG(),
+		IconIsTemplate: false,
+		ToolTip:        "Fairy",
+		Menu:           menu,
+	}
+}
+
 func (d *DesktopShell) InitTrayAndNotifications() {
+	d.mu.Lock()
+	platformOS := d.platformOS
+	unread := d.trayUnreadCount
+	d.mu.Unlock()
+	if platformOS == "" {
+		platformOS = runtime.GOOS
+	}
+
+	showMainItem := &mygo.MenuItem{
+		Label: formatTrayShowMainLabel(unread),
+		Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ShowAndFocus() },
+	}
 	menu := mygo.NewMenu([]*mygo.MenuItem{
+		showMainItem,
 		{Label: "瞬时悬浮问（QuickChat）", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ToggleQuickChat() }},
-		{Label: "显示 Fairy 主窗口", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ShowAndFocus() }},
 		updaterMenuItem(d.sh),
 		mygo.Separator(),
 		{Label: "退出 Fairy", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.RequestQuit() }},
 	})
-	tray, err := mygo.NewTray(mygo.TrayOptions{
-		ID:      "fairy-tray",
-		Title:   "Fairy",
-		Icon:    trayIconPNG(),
-		ToolTip: "Fairy — 云端多 Bot 个人 AI 助手",
-		Menu:    menu,
-	})
+	tray, err := mygo.NewTray(buildTrayOptionsForOS(platformOS, menu))
 	d.mu.Lock()
+	d.trayMenu = menu
+	d.trayShowMainItem = showMainItem
 	if err == nil {
 		d.tray = tray
 		d.trayAvailable = true
@@ -432,15 +476,24 @@ func (d *DesktopShell) deliverNotification(opts mygo.NotificationOptions, toastK
 }
 
 func (d *DesktopShell) UpdateUnreadBadge(total int64) {
+	if total < 0 {
+		total = 0
+	}
 	mygo.App.SetBadgeCount(int(total))
 	d.mu.Lock()
+	d.trayUnreadCount = total
 	tray := d.tray
+	showMainItem := d.trayShowMainItem
+	menu := d.trayMenu
 	d.mu.Unlock()
+	if showMainItem != nil {
+		showMainItem.SetLabel(formatTrayShowMainLabel(total))
+	}
 	if tray != nil {
-		if total > 0 {
-			tray.SetTitle(fmt.Sprintf("Fairy (%d)", total))
-		} else {
-			tray.SetTitle("Fairy")
+		// V6.0 AC-13: keep macOS menu bar strictly icon-only (zero "Fairy" text width).
+		tray.SetTitle("")
+		if menu != nil {
+			tray.SetMenu(menu)
 		}
 	}
 }

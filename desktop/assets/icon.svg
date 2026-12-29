@@ -1,10 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
   <defs>
-    <linearGradient id="fairyBg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#2563eb"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
+    <linearGradient id="obsidian-bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#28282C"/>
+      <stop offset="100%" stop-color="#111113"/>
     </linearGradient>
+    <linearGradient id="obsidian-rim" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F0F5FF" stop-opacity="0.26"/>
+      <stop offset="52%" stop-color="#F0F5FF" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#F0F5FF" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="clover-fill" x1="512" y1="238" x2="512" y2="786" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E7E7EB"/>
+    </linearGradient>
+    <filter id="clover-shadow" x="140" y="160" width="744" height="744" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
   </defs>
-  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#fairyBg)"/>
-  <path d="M128 54 L148 108 L202 128 L148 148 L128 202 L108 148 L54 128 L108 108 Z" fill="#ffffff"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#obsidian-bg)"/>
+  <rect x="102" y="102" width="820" height="820" rx="183" stroke="url(#obsidian-rim)" stroke-width="4"/>
+  <g filter="url(#clover-shadow)">
+    <path d="M699.33 512.00 L710.39 525.00 L719.70 539.34 L727.10 554.79 L732.44 571.07 L735.64 587.92 L736.64 605.05 L735.41 622.17 L731.98 639.00 L726.39 655.25 L718.75 670.64 L709.18 684.92 L697.84 697.84 L684.92 709.18 L670.64 718.75 L655.25 726.39 L639.00 731.98 L622.17 735.41 L605.05 736.64 L587.92 735.64 L571.07 732.44 L554.79 727.10 L539.34 719.70 L525.00 710.39 L512.00 699.33 L499.00 710.39 L484.66 719.70 L469.21 727.10 L452.93 732.44 L436.08 735.64 L418.95 736.64 L401.83 735.41 L385.00 731.98 L368.75 726.39 L353.36 718.75 L339.08 709.18 L326.16 697.84 L314.82 684.92 L305.25 670.64 L297.61 655.25 L292.02 639.00 L288.59 622.17 L287.36 605.05 L288.36 587.92 L291.56 571.07 L296.90 554.79 L304.30 539.34 L313.61 525.00 L324.67 512.00 L313.61 499.00 L304.30 484.66 L296.90 469.21 L291.56 452.93 L288.36 436.08 L287.36 418.95 L288.59 401.83 L292.02 385.00 L297.61 368.75 L305.25 353.36 L314.82 339.08 L326.16 326.16 L339.08 314.82 L353.36 305.25 L368.75 297.61 L385.00 292.02 L401.83 288.59 L418.95 287.36 L436.08 288.36 L452.93 291.56 L469.21 296.90 L484.66 304.30 L499.00 313.61 L512.00 324.67 L525.00 313.61 L539.34 304.30 L554.79 296.90 L571.07 291.56 L587.92 288.36 L605.05 287.36 L622.17 288.59 L639.00 292.02 L655.25 297.61 L670.64 305.25 L684.92 314.82 L697.84 326.16 L709.18 339.08 L718.75 353.36 L726.39 368.75 L731.98 385.00 L735.41 401.83 L736.64 418.95 L735.64 436.08 L732.44 452.93 L727.10 469.21 L719.70 484.66 L710.39 499.00 Z" transform="rotate(12 512 512)" fill="url(#clover-fill)"/>
+  </g>
+  <rect x="424" y="445" width="60" height="134" rx="30" fill="#161618"/>
+  <rect x="540" y="445" width="60" height="134" rx="30" fill="#161618"/>
 </svg>

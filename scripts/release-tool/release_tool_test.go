@@ -68,6 +68,10 @@ func TestWindowsNSISScriptTargetsPerUserLocalAppData(t *testing.T) {
 		"RequestExecutionLevel user",
 		`InstallDir "$LOCALAPPDATA\Programs\Fairy"`,
 		`HKCU "Software\Fairy"`,
+		`Icon "icon.ico"`,
+		`UninstallIcon "icon.ico"`,
+		`File "icon.ico"`,
+		`"$INSTDIR\Fairy.exe" "" "$INSTDIR\Fairy.exe" 0`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("NSIS script missing %q:\n%s", want, script)
@@ -75,6 +79,40 @@ func TestWindowsNSISScriptTargetsPerUserLocalAppData(t *testing.T) {
 	}
 	if strings.Contains(script, "RequestExecutionLevel admin") || strings.Contains(script, "$PROGRAMFILES") {
 		t.Fatalf("NSIS script must not target admin/ProgramFiles:\n%s", script)
+	}
+}
+
+func TestPopulateMacAppIconProducesValidICNSOnDarwinAndNonDarwin(t *testing.T) {
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pure-Go non-darwin path must emit a valid Apple ICNS container (magic "icns").
+	resNonDarwin := t.TempDir()
+	origDarwin := isDarwinHost
+	isDarwinHost = func() bool { return false }
+	err = populateMacAppIconChecked(repoRoot, resNonDarwin)
+	isDarwinHost = origDarwin
+	if err != nil {
+		t.Fatalf("non-darwin populateMacAppIconChecked failed: %v", err)
+	}
+	icnsBytes, err := os.ReadFile(filepath.Join(resNonDarwin, "AppIcon.icns"))
+	if err != nil {
+		t.Fatalf("read AppIcon.icns: %v", err)
+	}
+	if len(icnsBytes) < 1024 || string(icnsBytes[:4]) != "icns" {
+		t.Fatalf("expected valid icns container, got len=%d magic=%q", len(icnsBytes), string(icnsBytes[:min(4, len(icnsBytes))]))
+	}
+	// Host darwin path (if running on macOS with iconutil).
+	if origDarwin() {
+		resDarwin := t.TempDir()
+		if err := populateMacAppIconChecked(repoRoot, resDarwin); err != nil {
+			t.Fatalf("darwin populateMacAppIconChecked failed: %v", err)
+		}
+		darwinICNS, err := os.ReadFile(filepath.Join(resDarwin, "AppIcon.icns"))
+		if err != nil || len(darwinICNS) < 1024 || string(darwinICNS[:4]) != "icns" {
+			t.Fatalf("darwin AppIcon.icns invalid: err=%v len=%d", err, len(darwinICNS))
+		}
 	}
 }
 

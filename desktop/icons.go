@@ -3,89 +3,71 @@ package main
 import (
 	"bytes"
 	"embed"
-	"image"
-	"image/color"
-	"image/png"
-	"strconv"
-	"strings"
 	"sync"
 
-	"github.com/egoist/mygo/plugins/sfsymbols"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-//go:embed assets/icons/*.svg assets/avatars/*.svg assets/icon.svg assets/icon.png
+//go:embed assets/icons/*.svg assets/avatars/*.svg assets/icon.svg assets/icon.png assets/tray-template.png assets/tray-color.png
 var embeddedIconsFS embed.FS
 
 var (
-	trayIconOnce  sync.Once
-	trayIconBytes []byte
+	trayTemplateOnce  sync.Once
+	trayTemplateBytes []byte
+
+	trayColorOnce  sync.Once
+	trayColorBytes []byte
+
+	brandBitmapOnce sync.Once
+	brandBitmap     *ui.Bitmap
 )
 
-// trayIconPNG returns a valid 32x32 RGBA PNG byte slice suitable for system tray icons
-// on macOS, Windows, and Linux (CGO-free pure Go downscaling from embedded assets/icon.png).
+// trayTemplatePNG returns the 32x32 (@2x 16pt) pure-black + alpha hollow-eye
+// Obsidian Clover template icon for macOS NSStatusItem (IconIsTemplate: true).
+func trayTemplatePNG() []byte {
+	trayTemplateOnce.Do(func() {
+		raw, err := embeddedIconsFS.ReadFile("assets/tray-template.png")
+		if err == nil && len(raw) > 0 {
+			trayTemplateBytes = raw
+		}
+	})
+	return append([]byte(nil), trayTemplateBytes...)
+}
+
+// trayColorPNG returns the 32x32 high-contrast multi-color Obsidian Clover PNG
+// for Windows and Linux system trays (IconIsTemplate: false).
+func trayColorPNG() []byte {
+	trayColorOnce.Do(func() {
+		raw, err := embeddedIconsFS.ReadFile("assets/tray-color.png")
+		if err == nil && len(raw) > 0 {
+			trayColorBytes = raw
+		}
+	})
+	return append([]byte(nil), trayColorBytes...)
+}
+
+// trayIconPNG returns the 32x32 color tray icon bytes (retained for compatibility).
 func trayIconPNG() []byte {
-	trayIconOnce.Do(func() {
+	return trayColorPNG()
+}
+
+// appBrandBitmap lazily decodes the embedded 1024x1024 Obsidian Clover PNG into
+// a cached 256px bitmap for crisp in-app brand marks (Login, Windows titlebar, Settings -> About).
+func appBrandBitmap() *ui.Bitmap {
+	brandBitmapOnce.Do(func() {
 		raw, err := embeddedIconsFS.ReadFile("assets/icon.png")
 		if err != nil || len(raw) == 0 {
 			return
 		}
-		src, err := png.Decode(bytes.NewReader(raw))
-		if err != nil {
-			trayIconBytes = raw
-			return
+		bmp, err := ui.DecodeBitmapScaled(raw, 256)
+		if err == nil {
+			brandBitmap = bmp
 		}
-		const targetSize = 32
-		sb := src.Bounds()
-		if sb.Dx() <= 0 || sb.Dy() <= 0 {
-			trayIconBytes = raw
-			return
-		}
-		dst := image.NewRGBA(image.Rect(0, 0, targetSize, targetSize))
-		for dy := 0; dy < targetSize; dy++ {
-			sy0 := sb.Min.Y + (dy*sb.Dy())/targetSize
-			sy1 := sb.Min.Y + ((dy+1)*sb.Dy())/targetSize
-			if sy1 <= sy0 {
-				sy1 = sy0 + 1
-			}
-			for dx := 0; dx < targetSize; dx++ {
-				sx0 := sb.Min.X + (dx*sb.Dx())/targetSize
-				sx1 := sb.Min.X + ((dx+1)*sb.Dx())/targetSize
-				if sx1 <= sx0 {
-					sx1 = sx0 + 1
-				}
-				var rSum, gSum, bSum, aSum, count uint64
-				for sy := sy0; sy < sy1 && sy < sb.Max.Y; sy++ {
-					for sx := sx0; sx < sx1 && sx < sb.Max.X; sx++ {
-						r, g, b, a := src.At(sx, sy).RGBA()
-						rSum += uint64(r)
-						gSum += uint64(g)
-						bSum += uint64(b)
-						aSum += uint64(a)
-						count++
-					}
-				}
-				if count > 0 {
-					dst.SetRGBA(dx, dy, color.RGBA{
-						R: uint8((rSum / count) >> 8),
-						G: uint8((gSum / count) >> 8),
-						B: uint8((bSum / count) >> 8),
-						A: uint8((aSum / count) >> 8),
-					})
-				}
-			}
-		}
-		var out bytes.Buffer
-		if err := png.Encode(&out, dst); err != nil {
-			trayIconBytes = raw
-			return
-		}
-		trayIconBytes = out.Bytes()
 	})
-	return append([]byte(nil), trayIconBytes...)
+	return brandBitmap
 }
 
 func mustLoadEmbeddedSVG(path string) *ui.SVG {
@@ -103,7 +85,6 @@ type sceneSymbolPreset struct {
 }
 
 var (
-	svgBrandLogo    = mustLoadEmbeddedSVG("assets/icon.svg")
 	svgPlus         = mustLoadEmbeddedSVG("assets/icons/plus.svg")
 	svgSearch       = mustLoadEmbeddedSVG("assets/icons/search.svg")
 	svgSettings     = mustLoadEmbeddedSVG("assets/icons/settings.svg")
@@ -111,6 +92,8 @@ var (
 	svgLogout       = mustLoadEmbeddedSVG("assets/icons/logout.svg")
 	svgArrowUp      = mustLoadEmbeddedSVG("assets/icons/arrow-up.svg")
 	svgArrowDown    = mustLoadEmbeddedSVG("assets/icons/arrow-down.svg")
+	svgArrowLeft    = mustLoadEmbeddedSVG("assets/icons/arrow-left.svg")
+	svgExternalLink = mustLoadEmbeddedSVG("assets/icons/external-link.svg")
 	svgStopSquare   = mustLoadEmbeddedSVG("assets/icons/square.svg")
 	svgPin          = mustLoadEmbeddedSVG("assets/icons/pin.svg")
 	svgClock        = mustLoadEmbeddedSVG("assets/icons/clock.svg")
@@ -131,15 +114,14 @@ var (
 	svgLayoutGrid   = mustLoadEmbeddedSVG("assets/icons/layout-grid.svg")
 	svgUser         = mustLoadEmbeddedSVG("assets/icons/user.svg")
 
-	svgBrandStar = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.5c1.1 4.1 4.4 7.4 8.5 8.5-4.1 1.1-7.4 4.4-8.5 8.5-1.1-4.1-4.4-7.4-8.5-8.5 4.1-1.1 7.4-4.4 8.5-8.5Z"/></svg>`))
-	svgEye       = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`))
-	svgEyeOff    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>`))
-	svgImageFile      = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`))
-	svgFileDoc        = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>`))
-	svgFolder    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`))
-	svgLink      = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`))
+	svgEye       = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>`))
+	svgEyeOff    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>`))
+	svgImageFile = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`))
+	svgFileDoc   = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>`))
+	svgFolder    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`))
+	svgLink      = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`))
 
-	// 16 pure-path flat scene-symbol SVGs for non-Bot UI (OAuth connectors, summary_card, approval badges, login brand mark).
+	// 16 pure-path flat scene-symbol SVGs for non-Bot UI (OAuth connectors, summary_card, approval badges).
 	// Strictly decoupled from the 14 V2.17 3D Bot avatar shapes (bot3DShapePresets).
 	sceneSymbolPresets = []sceneSymbolPreset{
 		{ID: "spark", Name: "综合", SVG: mustLoadEmbeddedSVG("assets/avatars/spark.svg")},
@@ -178,99 +160,73 @@ func sceneSymbolSVG(iconID string) *ui.SVG {
 	return sceneSymbolMap[protocol.DefaultSceneIcon]
 }
 
-// renderIcon renders Apple SF Symbols on macOS with automatic embedded Lucide SVG fallback,
-// and directly renders the embedded Lucide SVG on Windows / other platforms.
-func renderIcon(sh *ShellUI, sfName string, fallback *ui.SVG, size float32, color s.Color) ui.Element {
-	if sh != nil && sh.IsMacOS() && sfName != "" {
-		return ui.Untrack(func() ui.Element {
-			return sfsymbols.Symbol(sfName).
-				Size(size).
-				Color(color).
-				Fallback(fallback).Element
-		})
-	}
-	return ui.Icon(fallback).Style(s.Size(size), s.TextColor(color))
+// renderIcon routes all UI chrome icons through the unified V6.0 stroke-width="1.6"
+// embedded SVG system across macOS, Windows, and Linux to eliminate visual weight
+// splitting between SF Symbols and fine-line vector icons.
+func renderIcon(_ *ShellUI, _ string, fallback *ui.SVG, size float32, color s.Color) ui.Element {
+	return ui.Icon(fallback).Style(s.Size(size), s.TextColor(color), s.NoShrink(true))
 }
 
-// renderIconButton creates a compact borderless micro icon button with subtle press feedback.
-func renderIconButton(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, size float32, active bool, onClick func()) ui.Element {
-	radius := float32(6)
-	if sh != nil && sh.IsMacOS() {
-		radius = 999
-	}
+// renderBorderlessIconBtn creates a V6.0 native borderless toolbar icon button
+// (transparent at rest, translucent hover ink wash, Scale(0.98) press, HitSlop(3)).
+func renderBorderlessIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, boxSize, radius, iconSize float32, active bool, onClick func()) ui.Element {
+	ctx := ui.Current()
 	fg := s.Palette.TextMuted
 	bg := s.Transparent
 	if active {
 		fg = s.Palette.Text
-		bg = hoverSurfaceColor()
+		bg = sidebarSelectedBg()
 	}
 	return ui.ButtonBase().
 		Label(label).
 		Tooltip(tooltip).
 		Style(
-			s.Size(26),
+			s.Size(boxSize),
 			s.Radius(radius),
 			s.Background(bg),
+			s.BorderWidth(0),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.NoShrink(true),
+			s.HitSlop(3),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			s.Pressed(s.Scale(0.92)),
+			pressScaleAttr(ctx),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
 		Children(func() {
-			renderIcon(sh, sfName, fallback, size, fg)
+			renderIcon(sh, sfName, fallback, iconSize, fg)
 		})
 }
 
-// renderCircleIconBtn creates a V4.1 32x32 crisp circular white-outlined icon button.
-func renderCircleIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, active bool, floatingShadow bool, onClick func()) ui.Element {
-	borderCol := btnBorderColor()
-	if active {
-		borderCol = textTertiaryColor()
-	}
-	btn := ui.ButtonBase().
-		Label(label).
-		Tooltip(tooltip).
-		Style(
-			s.Size(32),
-			s.Radius(999),
-			s.Background(elevatedSurfaceColor()),
-			s.BorderWidth(1),
-			s.BorderColor(borderCol),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.NoShrink(true),
-			s.Hover(s.Background(hoverSurfaceColor())),
-			s.Pressed(s.Scale(0.93)),
-			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
-		).
-		OnClick(onClick)
-	if floatingShadow {
-		btn.Style(floatingPillShadow())
-	}
-	return btn.Children(func() {
-		renderIcon(sh, sfName, fallback, iconSize, s.Palette.Text)
-	})
+// renderIconButton creates a compact 26x26 r6 borderless micro icon button.
+func renderIconButton(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, size float32, active bool, onClick func()) ui.Element {
+	return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 26, 6, size, active, onClick)
 }
 
-// renderSquareIconBtn creates a V4.1 30x30 rounded-square white-outlined icon button (bottom-right footer).
-func renderSquareIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
+// renderCircleIconBtn creates a V6.0 borderless 28x28 r7 toolbar icon button (or subtle
+// floating optical pill when floatingShadow is requested).
+func renderCircleIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, active bool, floatingShadow bool, onClick func()) ui.Element {
+	if !floatingShadow {
+		return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 28, 7, iconSize, active, onClick)
+	}
+	ctx := ui.Current()
 	return ui.ButtonBase().
 		Label(label).
 		Tooltip(tooltip).
 		Style(
 			s.Size(30),
-			s.Radius(9),
+			s.Radius(999),
 			s.Background(elevatedSurfaceColor()),
-			s.BorderWidth(1),
-			s.BorderColor(btnBorderColor()),
+			s.BorderWidth(0.5),
+			s.BorderColor(hairlineDefaultColor()),
+			elevation2Shadow(),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.NoShrink(true),
+			s.HitSlop(3),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			s.Pressed(s.Scale(0.93)),
+			pressScaleAttr(ctx),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
@@ -279,41 +235,51 @@ func renderSquareIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *u
 		})
 }
 
-// renderRailIconBtn creates a V4.2 borderless 36x36 minimalist icon button for the 88px compact rail footer.
+// renderSquareIconBtn creates a V6.0 borderless 26x26 r7 footer icon button.
+func renderSquareIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
+	return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 26, 7, iconSize, false, onClick)
+}
+
+// renderRailIconBtn creates a V6.0 borderless 34x34 r8 minimalist icon button for the compact rail footer.
 func renderRailIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
-	return ui.ButtonBase().
-		Label(label).
-		Tooltip(tooltip).
-		Style(
-			s.Size(36),
-			s.Radius(10),
-			s.Background(s.Transparent),
-			s.BorderWidth(0),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.NoShrink(true),
-			s.Hover(s.Background(sidebarHoverColor())),
-			s.Pressed(s.Scale(0.93)),
-			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
-		).
-		OnClick(onClick).
-		Children(func() {
-			renderIcon(sh, sfName, fallback, iconSize, s.Palette.TextMuted)
-		})
+	return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 34, 8, iconSize, false, onClick)
 }
 
 func hexToRGBAWithAlpha(hex string, alpha float32) s.Color {
-	h := strings.TrimPrefix(strings.TrimSpace(hex), "#")
+	h := bytes.TrimSpace([]byte(hex))
+	if len(h) > 0 && h[0] == '#' {
+		h = h[1:]
+	}
 	if len(h) != 6 {
 		return s.RGBA(115, 115, 115, alpha)
 	}
-	r, err1 := strconv.ParseUint(h[0:2], 16, 8)
-	g, err2 := strconv.ParseUint(h[2:4], 16, 8)
-	b, err3 := strconv.ParseUint(h[4:6], 16, 8)
-	if err1 != nil || err2 != nil || err3 != nil {
+	parseByte := func(hi, lo byte) (uint8, bool) {
+		nibble := func(b byte) (uint8, bool) {
+			switch {
+			case b >= '0' && b <= '9':
+				return b - '0', true
+			case b >= 'a' && b <= 'f':
+				return b - 'a' + 10, true
+			case b >= 'A' && b <= 'F':
+				return b - 'A' + 10, true
+			default:
+				return 0, false
+			}
+		}
+		a, ok1 := nibble(hi)
+		b, ok2 := nibble(lo)
+		if !ok1 || !ok2 {
+			return 0, false
+		}
+		return a<<4 | b, true
+	}
+	r, ok1 := parseByte(h[0], h[1])
+	g, ok2 := parseByte(h[2], h[3])
+	b, ok3 := parseByte(h[4], h[5])
+	if !ok1 || !ok2 || !ok3 {
 		return s.RGBA(115, 115, 115, alpha)
 	}
-	return s.RGBA(uint8(r), uint8(g), uint8(b), alpha)
+	return s.RGBA(r, g, b, alpha)
 }
 
 func connectorSoftBgForColorID(colorID string) s.Color {
@@ -338,7 +304,7 @@ func renderConnectorServiceIcon(icon, colorID string, boxSize float32) ui.Elemen
 	fg := botIconColorForID(protocol.DefaultBotAvatarColor)
 	bg := connectorSoftBgForColorID(protocol.DefaultBotAvatarColor)
 
-	if strings.TrimSpace(icon) != "" {
+	if len(bytes.TrimSpace([]byte(icon))) > 0 {
 		svg = sceneSymbolSVG(icon)
 		normColor := protocol.NormalizeBotAvatarColor(colorID)
 		fg = botIconColorForID(normColor)
@@ -369,23 +335,40 @@ func renderConnectorServiceIcon(icon, colorID string, boxSize float32) ui.Elemen
 	})
 }
 
-// renderBrandBadge renders the V4.1 crisp circular Fairy 4-point star emblem.
-func renderBrandBadge(_ *ShellUI, boxSize float32) {
-	iconSize := boxSize * 0.50
-	if iconSize < 10 {
-		iconSize = 10
-	}
-	ui.Box().Style(
+// renderObsidianCloverMark renders the unified V6.0 Scheme A "Obsidian Clover"
+// brand mark (pixel-identical to the OS application icon) across Login (48px),
+// Settings -> About & Updates (40px), and Windows custom titlebar (20px).
+func renderObsidianCloverMark(boxSize float32) ui.Element {
+	// The 1024px master includes 9.8% macOS HIG margin; scaling the image slightly
+	// inside an overflow-clipped squircle frame makes small in-app marks (20/40/48px)
+	// align tightly to the exact requested visual boxSize without extra outer dead space.
+	imgSize := boxSize / 0.805
+	radius := boxSize * 0.225
+	bmp := appBrandBitmap()
+	return ui.Box().Label("Fairy 品牌标识").Style(
 		s.Size(boxSize),
-		s.Radius(999),
-		s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
+		s.Radius(radius),
+		s.Overflow(s.Clip),
 		s.Align(s.Center),
 		s.Justify(s.Center),
 		s.NoShrink(true),
 	).Children(func() {
-		ui.Icon(svgBrandStar).Style(
-			s.Size(iconSize),
-			s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))),
+		if bmp != nil {
+			ui.Image(bmp).
+				Fit(ui.Cover).
+				Style(s.Size(imgSize), s.NoShrink(true))
+			return
+		}
+		// Defensive fallback if bitmap decoding is unavailable.
+		ui.Box().Style(
+			s.Size(boxSize),
+			s.Radius(radius),
+			s.Background(s.Hex("#1A1A1D")),
 		)
 	})
+}
+
+// renderBrandBadge renders the unified V6.0 Obsidian Clover brand emblem.
+func renderBrandBadge(_ *ShellUI, boxSize float32) {
+	renderObsidianCloverMark(boxSize)
 }

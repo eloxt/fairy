@@ -29,7 +29,7 @@ DESKTOP_WIN_PROD_LDFLAGS = -H=windowsgui $(DESKTOP_LDFLAGS) \
 	$(if $(UPDATE_ED25519_PUBKEY),-X github.com/egoist/mygo.packageUpdateKey=$(UPDATE_ED25519_PUBKEY)) \
 	$(if $(and $(UPDATE_FEED_BASE_URL),$(UPDATE_CHANNEL)),-X github.com/egoist/mygo.packageUpdateFeed=$(UPDATE_FEED_BASE_URL)/$(UPDATE_CHANNEL)/update-windows-amd64.json -X github.com/egoist/mygo.packageUpdateTarget=windows-amd64)
 
-.PHONY: up down ps vet test test-race build run tidy desktop-vet desktop-test desktop-test-race desktop-build desktop-build-win desktop-bundle release-desktop release-desktop-dry-run release-tool-test
+.PHONY: up down ps vet test test-race build run tidy desktop-icons desktop-vet desktop-test desktop-test-race desktop-build desktop-build-win desktop-bundle release-desktop release-desktop-dry-run release-tool-test
 
 up:
 	docker compose up -d
@@ -56,6 +56,10 @@ build:
 	mkdir -p bin
 	CGO_ENABLED=0 go build -o bin/fairy-server ./server/cmd/fairy-server
 	CGO_ENABLED=0 go build -ldflags "$(DESKTOP_LDFLAGS)" -o bin/fairy-desktop ./desktop
+
+desktop-icons:
+	cd scripts/gen-icons && GOWORK=off go run . --repo ../..
+	cd scripts/gen-icons && GOWORK=off go run . --repo ../.. --verify
 
 desktop-vet:
 	go vet ./desktop/...
@@ -115,19 +119,21 @@ desktop-bundle:
 		'  <string>alert</string>' \
 		'</dict>' \
 		'</plist>' > bin/Fairy.app/Contents/Info.plist
-	@if [ -f desktop/assets/icon.png ]; then \
-		cp desktop/assets/icon.png bin/Fairy.app/Contents/Resources/AppIcon.png; \
-		if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then \
-			ICONSET="$$(mktemp -d)/AppIcon.iconset"; \
-			mkdir -p "$$ICONSET"; \
-			for sz in 16 32 128 256 512; do \
-				sips -z $$sz $$sz desktop/assets/icon.png --out "$$ICONSET/icon_$${sz}x$${sz}.png" >/dev/null 2>&1 || true; \
-				sz2=$$((sz * 2)); \
-				sips -z $$sz2 $$sz2 desktop/assets/icon.png --out "$$ICONSET/icon_$${sz}x$${sz}@2x.png" >/dev/null 2>&1 || true; \
-			done; \
-			iconutil -c icns "$$ICONSET" -o bin/Fairy.app/Contents/Resources/AppIcon.icns >/dev/null 2>&1 || true; \
-			rm -rf "$$(dirname "$$ICONSET")"; \
-		fi; \
+	@test -f desktop/assets/icon.png || { echo "missing desktop/assets/icon.png"; exit 1; }
+	@cp desktop/assets/icon.png bin/Fairy.app/Contents/Resources/AppIcon.png
+	@if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then \
+		set -e; \
+		TMPDIR_ICON="$$(mktemp -d)"; \
+		ICONSET="$$TMPDIR_ICON/AppIcon.iconset"; \
+		mkdir -p "$$ICONSET"; \
+		for sz in 16 32 128 256 512; do \
+			sips -z $$sz $$sz desktop/assets/icon.png --out "$$ICONSET/icon_$${sz}x$${sz}.png" >/dev/null; \
+			sz2=$$((sz * 2)); \
+			sips -z $$sz2 $$sz2 desktop/assets/icon.png --out "$$ICONSET/icon_$${sz}x$${sz}@2x.png" >/dev/null; \
+		done; \
+		iconutil -c icns "$$ICONSET" -o bin/Fairy.app/Contents/Resources/AppIcon.icns; \
+		rm -rf "$$TMPDIR_ICON"; \
+		test -s bin/Fairy.app/Contents/Resources/AppIcon.icns; \
 	fi
 	@if command -v plutil >/dev/null 2>&1; then \
 		plutil -lint bin/Fairy.app/Contents/Info.plist >/dev/null; \
