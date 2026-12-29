@@ -609,15 +609,19 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 			if m.Status == protocol.MessageStatusSuperseded {
 				continue
 			}
-			sameTurnAsPrev := prevMsg != nil &&
+			sameTurnAsPrevAsst := prevMsg != nil &&
 				m.Role == protocol.MessageRoleAssistant &&
 				prevMsg.Role == protocol.MessageRoleAssistant &&
 				m.ParentUserMessageID != nil && *m.ParentUserMessageID != "" &&
 				prevMsg.ParentUserMessageID != nil && *prevMsg.ParentUserMessageID == *m.ParentUserMessageID
+			belongsToPrevUser := prevMsg != nil &&
+				m.Role == protocol.MessageRoleAssistant &&
+				prevMsg.Role == protocol.MessageRoleUser &&
+				m.ParentUserMessageID != nil && *m.ParentUserMessageID == prevMsg.ID
 
 			insertedDate := false
 			if !m.CreatedAt.IsZero() {
-				if !sameTurnAsPrev {
+				if !sameTurnAsPrevAsst && !belongsToPrevUser {
 					needDivider := prevTime == nil ||
 						!sameLocalDate(*prevTime, m.CreatedAt) ||
 						m.CreatedAt.Sub(*prevTime) >= 5*time.Minute
@@ -638,9 +642,9 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 			switch {
 			case insertedDate || prevMsg == nil:
 				topGap = 6
-			case sameTurnAsPrev && !messageHasAttachedTrailingBlocks(*prevMsg):
+			case sameTurnAsPrevAsst && !messageHasAttachedTrailingBlocks(*prevMsg):
 				topGap = 6
-			case sameTurnAsPrev:
+			case sameTurnAsPrevAsst:
 				topGap = 8
 			default:
 				topGap = 14
@@ -671,11 +675,15 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 		}
 
 		if liveRun != nil && liveRun.RunID != "" {
+			shimmerTopGap := float32(8)
+			if prevMsg != nil && prevMsg.Role == protocol.MessageRoleUser {
+				shimmerTopGap = 14
+			}
 			rows = append(rows, timelineRow{
 				Key:          "run-wait:" + liveRun.RunID,
 				IsRunShimmer: true,
 				RunID:        liveRun.RunID,
-				TopGap:       8,
+				TopGap:       shimmerTopGap,
 			})
 		}
 		return rows
@@ -757,9 +765,14 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 						renderMessageRow(sh, bot, r.MsgID, r.Role, r.TopGap, msgMapMemo, bindings)
 					})
 				})
-				// New message row gentle upward entrance (#6); existing rows stay rock-solid while streaming or appending!
+				// New message row gentle upward entrance (#6); superseded rows fade out over 120ms (V5.6).
 				listRef.EstimatedRowHeight(200).FollowEnd().RowStyle(s.Of(
-					ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animMessageIn200}),
+					ui.Animate(&ui.Transition{
+						Opacity:      true,
+						Pose:         true,
+						Animation:    animMessageIn200,
+						ExitDuration: 120 * time.Millisecond,
+					}),
 					s.Enter(s.Opacity(0), s.Y(10), s.Scale(0.985)),
 					s.Exit(s.Opacity(0)),
 				)).Style(
