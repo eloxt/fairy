@@ -286,6 +286,11 @@ type ConnectionsOverviewResponse struct {
 	TotalPersonalMCPCount int                         `json:"total_personal_mcp_count,omitempty"`
 }
 
+type StartOAuthRequest struct {
+	ClientPlatform string `json:"client_platform,omitempty"` // "" | "desktop" | "ios" | "android"
+	ReturnScheme   string `json:"return_scheme,omitempty"`   // strict whitelist: "fairy://oauth/callback" or configured Universal Link
+}
+
 type StartOAuthResponse struct {
 	AppID          string    `json:"app_id"`
 	AuthorizeURL   string    `json:"authorize_url"`
@@ -385,6 +390,7 @@ type ToolApprovalDTO struct {
 	CancelReason         string                 `json:"cancel_reason,omitempty"`
 	ExecutionTarget      string                 `json:"execution_target,omitempty"`
 	ClientInstanceID     string                 `json:"client_instance_id,omitempty"`
+	TargetDeviceName     string                 `json:"target_device_name,omitempty"`
 	DiffPreview          string                 `json:"diff_preview,omitempty"`
 	RevealPath           string                 `json:"reveal_path,omitempty"`
 	UIMeta               map[string]any         `json:"ui_meta,omitempty"`

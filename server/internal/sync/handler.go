@@ -9,19 +9,30 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/push"
+	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/shared/protocol"
 )
+
+const mobileForegroundSSELeaseTTL = 45 * time.Second
 
 type Handler struct {
 	svc         *Service
 	authSvc     *auth.Service
+	cache       realtime.StateCache
 	shutdownCtx context.Context
 }
 
 func NewHandler(svc *Service, authSvc *auth.Service) *Handler {
 	return &Handler{svc: svc, authSvc: authSvc}
+}
+
+func (h *Handler) SetStateCache(cache realtime.StateCache) {
+	h.cache = cache
 }
 
 func (h *Handler) SetShutdownContext(ctx context.Context) {
@@ -104,6 +115,25 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer sub.Close()
 
+	// Track active mobile foreground SSE stream in StateCache so APNs popups are suppressed
+	// for this specific session while the user is actively viewing the app.
+	var (
+		fgKey   string
+		fgToken []byte
+	)
+	clientPlatform := strings.ToLower(strings.TrimSpace(r.Header.Get(protocol.HeaderFairyClientPlatform)))
+	if (clientPlatform == string(protocol.PushPlatformIOS) || clientPlatform == string(protocol.PushPlatformAndroid)) &&
+		strings.TrimSpace(p.SessionID) != "" && h.cache != nil {
+		fgKey = push.MobileForegroundCacheKey(p.UserID, p.SessionID)
+		fgToken = []byte(uuid.NewString())
+		_ = h.cache.SetKV(r.Context(), fgKey, fgToken, mobileForegroundSSELeaseTTL)
+		defer func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, _ = h.cache.CompareAndDeleteKV(cleanCtx, fgKey, fgToken)
+		}()
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -161,6 +191,9 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-ticker.C:
+			if fgKey != "" && h.cache != nil {
+				_ = h.cache.SetKV(r.Context(), fgKey, fgToken, mobileForegroundSSELeaseTTL)
+			}
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return
 			}

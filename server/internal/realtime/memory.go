@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 )
@@ -155,6 +156,11 @@ type kvEntry struct {
 	expiresAt time.Time
 }
 
+type setEntry struct {
+	members   map[string]struct{}
+	expiresAt time.Time
+}
+
 // MemoryStateCache is a zero-dependency concurrency-safe StateCache fallback.
 type MemoryStateCache struct {
 	mu        sync.Mutex
@@ -164,6 +170,7 @@ type MemoryStateCache struct {
 	runMeta   map[string]runMetaEntry
 	runEvents map[string]runEventsEntry
 	kv        map[string]kvEntry
+	sets      map[string]setEntry
 	nowFn     func() time.Time
 }
 
@@ -175,6 +182,7 @@ func NewMemoryStateCache() *MemoryStateCache {
 		runMeta:   make(map[string]runMetaEntry),
 		runEvents: make(map[string]runEventsEntry),
 		kv:        make(map[string]kvEntry),
+		sets:      make(map[string]setEntry),
 		nowFn:     time.Now,
 	}
 }
@@ -431,6 +439,64 @@ func (c *MemoryStateCache) CompareAndDeleteKV(_ context.Context, key string, exp
 	}
 	delete(c.kv, key)
 	return true, nil
+}
+
+func (c *MemoryStateCache) AddSetMemberWithTTL(_ context.Context, key, member string, ttl time.Duration) error {
+	if ttl <= 0 {
+		return ErrFiniteTTLRequired
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	entry, ok := c.sets[key]
+	if !ok || now.After(entry.expiresAt) {
+		entry = setEntry{
+			members: make(map[string]struct{}),
+		}
+	}
+	entry.members[member] = struct{}{}
+	entry.expiresAt = now.Add(ttl)
+	c.sets[key] = entry
+	return nil
+}
+
+func (c *MemoryStateCache) RemoveSetMember(_ context.Context, key, member string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.sets[key]
+	if !ok {
+		return nil
+	}
+	if c.now().After(entry.expiresAt) {
+		delete(c.sets, key)
+		return nil
+	}
+	delete(entry.members, member)
+	if len(entry.members) == 0 {
+		delete(c.sets, key)
+	} else {
+		c.sets[key] = entry
+	}
+	return nil
+}
+
+func (c *MemoryStateCache) ListSetMembers(_ context.Context, key string) ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.sets[key]
+	if !ok {
+		return nil, nil
+	}
+	if c.now().After(entry.expiresAt) {
+		delete(c.sets, key)
+		return nil, nil
+	}
+	out := make([]string, 0, len(entry.members))
+	for m := range entry.members {
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func (c *MemoryStateCache) Close() error {

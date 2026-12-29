@@ -189,6 +189,21 @@ func (s *Service) finalizeAwaitingApproval(
 		}
 	}
 
+	approvalUIMeta := make(map[string]any, len(pending.UIMeta)+1)
+	for k, v := range pending.UIMeta {
+		approvalUIMeta[k] = v
+	}
+	if execTarget == "client" && effectiveInstanceID != "" && s.clientToolsHub != nil {
+		if rec, pErr := s.clientToolsHub.GetPresence(ctx, bot.UserID, effectiveInstanceID); pErr == nil && rec != nil {
+			if devName := strings.TrimSpace(rec.EffectiveDeviceName()); devName != "" {
+				approvalUIMeta["target_device_name"] = devName
+			}
+		}
+	}
+	if len(approvalUIMeta) == 0 {
+		approvalUIMeta = nil
+	}
+
 	sentBubbleCount := pending.SentBubbleCount
 	lastBubbleID := strings.TrimSpace(pending.LastBubbleMessageID)
 	lastNotifSummary := strings.TrimSpace(pending.LastNotificationSummary)
@@ -272,7 +287,7 @@ func (s *Service) finalizeAwaitingApproval(
 			RiskLevel:            risk,
 			DiffPreview:          pending.DiffPreview,
 			RevealPath:           pending.RevealPath,
-			UIMeta:               pending.UIMeta,
+			UIMeta:               approvalUIMeta,
 			ArgumentsEnc:         argsEnc,
 			ContinuationStateEnc: contEnc,
 			Status:               protocol.ToolApprovalPending,
@@ -349,6 +364,7 @@ func (s *Service) finalizeAwaitingApproval(
 	releaseLock(protocol.MessageStatusAwaitingApproval, false)
 
 	expAt := approvalDTO.ExpiresAt
+	s.pushDispatcher.NotifyApprovalRequired(bot.UserID, bot.ID, bot.Name, approvalDTO)
 	publishEvent(protocol.SSEEventApprovalRequired, protocol.SSEApprovalRequiredPayload{
 		ApprovalID: approvalDTO.ID,
 		CallID:     approvalDTO.ToolCallID,

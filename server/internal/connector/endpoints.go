@@ -18,9 +18,10 @@ type MCPSafetyOverride struct {
 }
 
 type ServiceConfig struct {
-	SecretKey         string
-	PublicBaseURL     string
-	OAuthHTTPClient   *http.Client
-	MCPSafetyOverride *MCPSafetyOverride
-	NowFn             func() time.Time
+	SecretKey                   string
+	PublicBaseURL               string
+	MobileUniversalLinkCallback string
+	OAuthHTTPClient             *http.Client
+	MCPSafetyOverride           *MCPSafetyOverride
+	NowFn                       func() time.Time
 }

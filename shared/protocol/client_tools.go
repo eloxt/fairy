@@ -30,6 +30,7 @@ func (m ClientPermissionMode) Normalize() ClientPermissionMode {
 // It strictly omits any absolute filesystem paths; only counts and sanitized top-level aliases are allowed.
 type ClientCapabilitiesDTO struct {
 	InstanceID           string               `json:"instance_id,omitempty"`
+	DeviceName           string               `json:"device_name,omitempty"`
 	Platform             string               `json:"platform,omitempty"` // "macos" | "windows" | "linux"
 	AppVersion           string               `json:"app_version,omitempty"`
 	PermissionMode       ClientPermissionMode `json:"permission_mode,omitempty"`
@@ -48,6 +49,39 @@ type ClientCapabilitiesDTO struct {
 
 	AuthorizedDirCount   int      `json:"authorized_dir_count,omitempty"`
 	AuthorizedDirAliases []string `json:"authorized_dir_aliases,omitempty"`
+}
+
+// ClientDeviceCapabilitiesDTO exposes boolean-only capability flags for an online desktop device.
+// It intentionally contains zero filesystem paths or workspace aliases.
+type ClientDeviceCapabilitiesDTO struct {
+	UIRich          bool `json:"ui_rich,omitempty"`
+	AskUserQuestion bool `json:"ask_user_question,omitempty"`
+	TodoWrite       bool `json:"todo_write,omitempty"`
+	ScreenCapture   bool `json:"screen_capture,omitempty"`
+	ClipboardRead   bool `json:"clipboard_read,omitempty"`
+	ClipboardWrite  bool `json:"clipboard_write,omitempty"`
+	OpenResource    bool `json:"open_resource,omitempty"`
+	FileRead        bool `json:"file_read,omitempty"`
+	FileWrite       bool `json:"file_write,omitempty"`
+	ShellExec       bool `json:"shell_exec,omitempty"`
+}
+
+// ClientDeviceDTO is a sanitized online desktop device descriptor for cross-device discovery.
+type ClientDeviceDTO struct {
+	InstanceID         string                      `json:"instance_id"`
+	DeviceName         string                      `json:"device_name"`
+	Platform           string                      `json:"platform,omitempty"`
+	AppVersion         string                      `json:"app_version,omitempty"`
+	PermissionMode     ClientPermissionMode        `json:"permission_mode,omitempty"`
+	ConnectedAt        time.Time                   `json:"connected_at"`
+	LastSeenAt         time.Time                   `json:"last_seen_at"`
+	AuthorizedDirCount int                         `json:"authorized_dir_count,omitempty"`
+	Capabilities       ClientDeviceCapabilitiesDTO `json:"capabilities"`
+}
+
+// ListClientDevicesResponse is returned by GET /v1/client-tools/devices.
+type ListClientDevicesResponse struct {
+	Devices []ClientDeviceDTO `json:"devices"`
 }
 
 // WSMessageType enumerates application frames over GET /v1/client-tools/ws.

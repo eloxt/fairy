@@ -41,19 +41,22 @@ const (
 	maxPersonalMCPLimit        = 50
 	maxStoredErrorRunes        = 512
 
-	msgSSERemoved        = "已不再支持 SSE 连接方式，请使用 Streamable HTTP 地址"
+	msgSSERemoved                   = "已不再支持 SSE 连接方式，请使用 Streamable HTTP 地址"
 	msgToolsTruncated               = "该服务提供工具较多，已加载前 64 项"
 	msgCallbackSyncRetry            = "授权成功，但同步能力列表超时，可点击「刷新」重试"
 	oauthExpectedIssuerOriginPrefix = "origin:"
+	DefaultMobileOAuthCallbackURI   = "fairy://oauth/callback"
 )
 
 type OAuthCallbackResult struct {
-	Success      bool
-	AppID        string
-	AppName      string
-	AccountLabel string
-	ToolCount    int
-	Message      string
+	Success           bool
+	AppID             string
+	AppName           string
+	AccountLabel      string
+	ToolCount         int
+	Message           string
+	MobileRedirectURI string
+	ErrorCode         string
 }
 
 type recentCallbackEntry struct {
@@ -72,9 +75,10 @@ type Service struct {
 	store              store.Store
 	bus                realtime.RealtimeBus
 	cache              realtime.StateCache
-	secretKey          string
-	publicBaseURL      string
-	oauthHTTP          *http.Client
+	secretKey                   string
+	publicBaseURL               string
+	mobileUniversalLinkCallback string
+	oauthHTTP                   *http.Client
 	safeClientPublic   *http.Client
 	safeClientPrivate  *http.Client
 	mcpSafetyOverride  *MCPSafetyOverride
@@ -116,14 +120,15 @@ func NewService(st store.Store, bus realtime.RealtimeBus, cache realtime.StateCa
 		pubBase = "http://127.0.0.1:8080"
 	}
 	svc := &Service{
-		store:             st,
-		bus:               bus,
-		cache:             cache,
-		secretKey:         cfg.SecretKey,
-		publicBaseURL:     pubBase,
-		oauthHTTP:         cfg.OAuthHTTPClient,
-		mcpSafetyOverride: cfg.MCPSafetyOverride,
-		nowFn:             nowFn,
+		store:                       st,
+		bus:                         bus,
+		cache:                       cache,
+		secretKey:                   cfg.SecretKey,
+		publicBaseURL:               pubBase,
+		mobileUniversalLinkCallback: normalizeAllowedUniversalLink(cfg.MobileUniversalLinkCallback),
+		oauthHTTP:                   cfg.OAuthHTTPClient,
+		mcpSafetyOverride:           cfg.MCPSafetyOverride,
+		nowFn:                       nowFn,
 	}
 	if cfg.OAuthHTTPClient == nil && cfg.MCPSafetyOverride == nil {
 		svc.safeClientPublic = ssrfguard.NewSafeHTTPClient(svc.appSSRFOptions(false))
@@ -148,6 +153,61 @@ func (s *Service) SetOnApprovalCanceled(fn func(ctx context.Context, row store.T
 
 func (s *Service) unifiedCallbackURL() string {
 	return s.publicBaseURL + "/v1/oauth/callback"
+}
+
+func (s *Service) MobileUniversalLinkCallback() string {
+	return s.mobileUniversalLinkCallback
+}
+
+func normalizeAllowedUniversalLink(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || hasForbiddenRedirectChars(s) {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	return s
+}
+
+func hasForbiddenRedirectChars(raw string) bool {
+	if strings.Contains(raw, "..") || strings.ContainsAny(raw, " \t\r\n?#") {
+		return true
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// validateMobileReturnURI enforces strict exact-match whitelisting to prevent Open Redirect and CRLF injection.
+func validateMobileReturnURI(raw string, allowedUniversalLink string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if hasForbiddenRedirectChars(raw) {
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid return_scheme")
+	}
+	if raw == DefaultMobileOAuthCallbackURI {
+		return raw, nil
+	}
+	if allowedUniversalLink != "" && raw == allowedUniversalLink {
+		return raw, nil
+	}
+	return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "return_scheme is not in allowed callback whitelist")
+}
+
+func normalizeOAuthClientPlatform(raw string) (string, error) {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	switch p {
+	case "", "desktop", "ios", "android":
+		return p, nil
+	default:
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid client_platform")
+	}
 }
 
 // WarnIfInsecureOAuthCallback emits a clear startup warning if any dynamic OAuth app is enabled
@@ -902,6 +962,19 @@ func toUserOAuthConnectorItemDTO(app store.OAuthConnectorApp, conn *store.UserOA
 // --- Dynamic MCP OAuth 2.1 User Flow ---
 
 func (s *Service) StartOAuth(ctx context.Context, userID, appID string) (protocol.StartOAuthResponse, error) {
+	return s.StartOAuthWithOptions(ctx, userID, appID, protocol.StartOAuthRequest{})
+}
+
+func (s *Service) StartOAuthWithOptions(ctx context.Context, userID, appID string, req protocol.StartOAuthRequest) (protocol.StartOAuthResponse, error) {
+	clientPlatform, err := normalizeOAuthClientPlatform(req.ClientPlatform)
+	if err != nil {
+		return protocol.StartOAuthResponse{}, err
+	}
+	mobileRedirectURI, err := validateMobileReturnURI(req.ReturnScheme, s.mobileUniversalLinkCallback)
+	if err != nil {
+		return protocol.StartOAuthResponse{}, err
+	}
+
 	app, err := s.store.GetOAuthConnectorAppByID(ctx, strings.TrimSpace(appID))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -1048,21 +1121,23 @@ func (s *Service) StartOAuth(ctx context.Context, userID, appID string) (protoco
 
 	expiresAt := now.Add(oauthStateTTL)
 	_, err = s.store.CreateOAuthState(ctx, store.OAuthState{
-		StateHash:        sha256Hex(stateRaw),
-		UserID:           userID,
-		AppID:            app.ID,
-		RedirectURI:      redirectURI,
-		ResourceURL:      resourceURL,
-		ExpectedIssuer:   expectedIssuer,
-		TokenEndpoint:    tokenEndpoint,
-		ClientID:         clientID,
-		ClientSecretEnc:  clientSecretEnc,
-		ClientAuthMethod: authMethod,
-		CodeVerifierEnc:  verifierEnc,
-		Nonce:            nonce,
-		Scopes:           scopes,
-		ExpiresAt:        expiresAt,
-		CreatedAt:        now,
+		StateHash:         sha256Hex(stateRaw),
+		UserID:            userID,
+		AppID:             app.ID,
+		RedirectURI:       redirectURI,
+		ResourceURL:       resourceURL,
+		ExpectedIssuer:    expectedIssuer,
+		TokenEndpoint:     tokenEndpoint,
+		ClientID:          clientID,
+		ClientSecretEnc:   clientSecretEnc,
+		ClientAuthMethod:  authMethod,
+		CodeVerifierEnc:   verifierEnc,
+		Nonce:             nonce,
+		Scopes:            scopes,
+		ClientPlatform:    clientPlatform,
+		MobileRedirectURI: mobileRedirectURI,
+		ExpiresAt:         expiresAt,
+		CreatedAt:         now,
 	})
 	if err != nil {
 		return protocol.StartOAuthResponse{}, err
@@ -1096,14 +1171,25 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 		callbackIssuer = strings.TrimSpace(iss[0])
 	}
 	var res OAuthCallbackResult
+	stateRaw = strings.TrimSpace(stateRaw)
 	if strings.TrimSpace(oauthErr) != "" {
-		// Never echo untrusted provider error parameters directly into user-facing text.
+		// Never echo untrusted provider error parameters directly into user-facing text or redirect URLs.
+		res.ErrorCode = "oauth_denied"
 		res.Message = "授权未完成或已取消，你可以关闭此页面后在 Fairy 中重试。"
+		if stateRaw != "" {
+			if st, err := s.store.ConsumeOAuthState(ctx, sha256Hex(stateRaw), s.now()); err == nil {
+				res.AppID = st.AppID
+				res.MobileRedirectURI = st.MobileRedirectURI
+				if app, appErr := s.store.GetOAuthConnectorAppByID(ctx, st.AppID); appErr == nil {
+					res.AppName = app.Name
+				}
+			}
+		}
 		return res
 	}
 	code = strings.TrimSpace(code)
-	stateRaw = strings.TrimSpace(stateRaw)
 	if code == "" || stateRaw == "" {
+		res.ErrorCode = "state_invalid"
 		res.Message = "缺少授权参数，请返回 Fairy 重新发起连接。"
 		return res
 	}
@@ -1158,9 +1244,12 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 
 	st, err := s.store.ConsumeOAuthState(ctx, stateHash, now)
 	if err != nil {
+		res.ErrorCode = "state_invalid"
 		res.Message = "授权链接已过期或已使用，请返回 Fairy 重新点击连接。"
 		return res
 	}
+	res.AppID = st.AppID
+	res.MobileRedirectURI = st.MobileRedirectURI
 
 	// RFC 9207: if callback carries `iss`, verify it against the expected issuer snapshotted at StartOAuth.
 	// Auto-discovered RFC 8414 issuers require strict exact matching; manual mode synthesizes an origin-only
@@ -1169,6 +1258,7 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 	if callbackIssuer != "" {
 		normIss, okIss := normalizeOAuthIssuer(callbackIssuer)
 		if !okIss {
+			res.ErrorCode = "state_invalid"
 			res.Message = "授权来源校验失败，请返回 Fairy 重新发起连接。"
 			return res
 		}
@@ -1176,12 +1266,14 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 			expectedOrigin := strings.TrimPrefix(st.ExpectedIssuer, oauthExpectedIssuerOriginPrefix)
 			normExp, okExp := normalizeOAuthIssuer(expectedOrigin)
 			if !okExp || !sameURLOrigin(normIss, normExp) {
+				res.ErrorCode = "state_invalid"
 				res.Message = "授权来源校验失败，请返回 Fairy 重新发起连接。"
 				return res
 			}
 		} else {
 			normExp, okExp := normalizeOAuthIssuer(st.ExpectedIssuer)
 			if !okExp || normIss != normExp {
+				res.ErrorCode = "state_invalid"
 				res.Message = "授权来源校验失败，请返回 Fairy 重新发起连接。"
 				return res
 			}
@@ -1190,12 +1282,14 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 
 	user, userErr := s.store.GetUserByID(ctx, st.UserID)
 	if userErr != nil || user.Status != protocol.UserStatusActive {
+		res.ErrorCode = "account_inactive"
 		res.Message = "账号当前不可用，无法完成授权。"
 		return res
 	}
 
 	app, err := s.store.GetOAuthConnectorAppByID(ctx, st.AppID)
 	if err != nil || !app.IsEnabled {
+		res.ErrorCode = "app_disabled"
 		res.Message = "该连接器应用当前未启用，请联系管理员。"
 		return res
 	}
@@ -1206,6 +1300,7 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 	if st.ClientSecretEnc != "" {
 		plain, decErr := config.DecryptSecret(s.secretKey, st.ClientSecretEnc)
 		if decErr != nil {
+			res.ErrorCode = "internal_error"
 			res.Message = "服务端密钥配置异常，请联系管理员。"
 			return res
 		}
@@ -1213,6 +1308,7 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 	}
 	verifier, err := config.DecryptSecret(s.secretKey, st.CodeVerifierEnc)
 	if err != nil {
+		res.ErrorCode = "internal_error"
 		res.Message = "服务端密钥配置异常，请联系管理员。"
 		return res
 	}
@@ -1234,6 +1330,7 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 		if errors.As(err, &tokErr) && (tokErr.OAuthError == "invalid_client" || tokErr.OAuthError == "unauthorized_client") && strings.TrimSpace(app.ManualClientID) == "" && strings.TrimSpace(app.DCRClientID) != "" {
 			_, _ = s.store.UpdateOAuthConnectorAppDCR(ctx, app.ID, store.OAuthConnectorAppDCR{})
 		}
+		res.ErrorCode = "token_exchange_failed"
 		res.Message = "无法换取授权凭据，请返回 Fairy 重新连接。"
 		return res
 	}
@@ -1241,6 +1338,7 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 	accountLabel := extractAccountLabelFromToken(tokenRes.IDToken, tokenRes.AccessToken)
 	accessEnc, err := config.EncryptSecret(s.secretKey, tokenRes.AccessToken)
 	if err != nil {
+		res.ErrorCode = "internal_error"
 		res.Message = "保存授权凭据失败，请稍后重试。"
 		return res
 	}
@@ -1248,6 +1346,7 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 	if tokenRes.RefreshToken != "" {
 		enc, encErr := config.EncryptSecret(s.secretKey, tokenRes.RefreshToken)
 		if encErr != nil {
+			res.ErrorCode = "internal_error"
 			res.Message = "保存刷新凭据失败，请稍后重试。"
 			return res
 		}
@@ -1300,6 +1399,7 @@ func (s *Service) HandleOAuthCallback(ctx context.Context, code, stateRaw, oauth
 		return txErr
 	})
 	if err != nil {
+		res.ErrorCode = "internal_error"
 		res.Message = "保存授权状态失败，请稍后重试。"
 		return res
 	}

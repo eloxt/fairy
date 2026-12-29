@@ -615,4 +615,14 @@ type Store interface {
 	ClearPendingCompaction(ctx context.Context, userID, botID, segmentID string, minAffectedSeq int64) error
 	FilterOwnedMessageIDs(ctx context.Context, userID, botID string, ids []string) (map[string]struct{}, error)
 	FilterOwnedAttachmentIDs(ctx context.Context, userID, botID string, ids []string) (map[string]struct{}, error)
+
+	// V3.0 M1: Mobile push token registry and aggregate unread badge calculation.
+	UpsertPushToken(ctx context.Context, tok UserPushToken) (UserPushToken, error)
+	ListActivePushTokensByUserID(ctx context.Context, userID string) ([]UserPushToken, error)
+	DeletePushTokenForUser(ctx context.Context, userID, platform, pushToken string) (int64, error)
+	DeletePushTokenByValue(ctx context.Context, platform, pushToken string) (int64, error)
+	DeletePushTokensBySessionID(ctx context.Context, sessionID string) (int64, error)
+	DeletePushTokensByUserID(ctx context.Context, userID string) (int64, error)
+	DeletePushTokensByUserExceptSession(ctx context.Context, userID, keepSessionID string) (int64, error)
+	CountTotalUnreadByUser(ctx context.Context, userID string) (int, error)
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/push"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -88,6 +89,7 @@ type Service struct {
 	cfgMu               sync.RWMutex
 	turnRunner          TurnRunner
 	scheduledSendSender ScheduledSendSender
+	pushDispatcher      *push.Dispatcher
 	onApprovalCanceled  func(context.Context, store.ToolApproval)
 	scanInterval        time.Duration
 	queueInterval       time.Duration

@@ -78,6 +78,7 @@ type memState struct {
 	scheduledSends       map[string]BotScheduledSend
 	messageTurnContexts  map[string]MessageTurnContext // key: message_id
 	messageToolSteps     map[string]MessageToolStep    // key: step id
+	pushTokens           map[string]UserPushToken      // key: id
 }
 
 func newMemState() *memState {
@@ -155,6 +156,7 @@ func newMemState() *memState {
 		scheduledSends:       make(map[string]BotScheduledSend),
 		messageTurnContexts:  make(map[string]MessageTurnContext),
 		messageToolSteps:     make(map[string]MessageToolStep),
+		pushTokens:           make(map[string]UserPushToken),
 	}
 }
 
@@ -196,6 +198,7 @@ func (s *memState) clone() *memState {
 		scheduledSends:       make(map[string]BotScheduledSend, len(s.scheduledSends)),
 		messageTurnContexts:  make(map[string]MessageTurnContext, len(s.messageTurnContexts)),
 		messageToolSteps:     make(map[string]MessageToolStep, len(s.messageToolSteps)),
+		pushTokens:           make(map[string]UserPushToken, len(s.pushTokens)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -331,6 +334,9 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.messageToolSteps {
 		cp.messageToolSteps[k] = cloneMessageToolStep(v)
+	}
+	for k, v := range s.pushTokens {
+		cp.pushTokens[k] = v
 	}
 	return cp
 }

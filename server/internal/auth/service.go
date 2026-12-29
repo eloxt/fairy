@@ -325,6 +325,9 @@ func (s *Service) LogoutWithSession(ctx context.Context, userID, sessionID strin
 				if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
 					return err
 				}
+				if _, delErr := tx.DeletePushTokensBySessionID(ctx, sess.ID); delErr != nil {
+					return delErr
+				}
 				revokedSessionIDs[sess.ID] = struct{}{}
 			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
@@ -335,6 +338,9 @@ func (s *Service) LogoutWithSession(ctx context.Context, userID, sessionID strin
 			if err == nil && (userID == "" || sess.UserID == userID) {
 				if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
 					return err
+				}
+				if _, delErr := tx.DeletePushTokensBySessionID(ctx, sess.ID); delErr != nil {
+					return delErr
 				}
 				revokedSessionIDs[sess.ID] = struct{}{}
 			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -379,6 +385,9 @@ func (s *Service) LogoutAll(ctx context.Context, userID string) error {
 		}
 		if err := tx.RevokeAllUserSessions(ctx, userID); err != nil {
 			return err
+		}
+		if _, delErr := tx.DeletePushTokensByUserID(ctx, userID); delErr != nil {
+			return delErr
 		}
 		payload, _ := json.Marshal(map[string]any{
 			"reason":        "logout_all_devices",
@@ -458,6 +467,9 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID s
 		revokedOther, revErr = tx.RevokeOtherUserSessions(ctx, userID, currentSessionID)
 		if revErr != nil {
 			return revErr
+		}
+		if _, delErr := tx.DeletePushTokensByUserExceptSession(ctx, userID, currentSessionID); delErr != nil {
+			return delErr
 		}
 		payload, _ := json.Marshal(map[string]any{
 			"reason":                 "password_changed",
@@ -615,6 +627,9 @@ func (s *Service) ResetPasswordWithRateKey(ctx context.Context, req protocol.Res
 		}
 		if err := tx.RevokeAllUserSessions(ctx, u.ID); err != nil {
 			return err
+		}
+		if _, delErr := tx.DeletePushTokensByUserID(ctx, u.ID); delErr != nil {
+			return delErr
 		}
 		payload, _ := json.Marshal(map[string]any{
 			"reason":        "password_reset",

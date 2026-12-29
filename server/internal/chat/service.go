@@ -23,6 +23,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/memory"
+	"github.com/eloxt/fairy/server/internal/push"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
@@ -172,6 +173,7 @@ func (r *runState) snapshotAndSubscribe(afterSeq int64) ([]bufferedEvent, <-chan
 // ClientToolsHub resolves live desktop presence and dispatches cancel signals over WS/PubSub.
 type ClientToolsHub interface {
 	GetPresence(ctx context.Context, userID, clientInstanceID string) (*clienttools.PresenceRecord, error)
+	ListUserDevices(ctx context.Context, userID string) ([]protocol.ClientDeviceDTO, error)
 	CancelTool(ctx context.Context, userID, clientInstanceID, callID, approvalID, reason string) error
 }
 
@@ -210,6 +212,7 @@ type Service struct {
 	approvedToolExec   ApprovedToolExecutor
 	clientToolsHub     ClientToolsHub
 	clientApprovedExec ClientApprovedToolExecutor
+	pushDispatcher     *push.Dispatcher
 	legacyEagerTools   bool
 	nowMu              sync.RWMutex
 	nowFn              func() time.Time
@@ -291,6 +294,22 @@ func (s *Service) SetClientApprovedToolExecutor(exec ClientApprovedToolExecutor)
 	s.clientApprovedExec = exec
 }
 
+// SetPushDispatcher attaches the asynchronous mobile push dispatcher.
+func (s *Service) SetPushDispatcher(d *push.Dispatcher) {
+	s.pushDispatcher = d
+}
+
+type resolvedClientRouting struct {
+	InstanceID               string
+	Online                   bool
+	Platform                 string
+	DeviceName               string
+	Capabilities             *protocol.ClientCapabilitiesDTO
+	RoutingNotice            string
+	DesktopSelectionRequired bool
+	OnlineDesktopCount       int
+}
+
 func (s *Service) resolveClientPresence(ctx context.Context, bot store.Bot, clientInstanceID string) (string, bool, string, *protocol.ClientCapabilitiesDTO) {
 	instID := strings.TrimSpace(clientInstanceID)
 	if instID == "" || s.clientToolsHub == nil {
@@ -302,6 +321,103 @@ func (s *Service) resolveClientPresence(ctx context.Context, bot store.Bot, clie
 	}
 	caps := rec.Capabilities
 	return instID, true, caps.Platform, &caps
+}
+
+// resolveClientPresenceForTurn implements the S1-S6 cross-device routing matrix:
+//   - S1: desktop caller with header instance ID -> strict local device lookup (zero behavior change)
+//   - S2: target == "none" -> cloud-only
+//   - S3: explicit target != "" -> strict user-scoped lookup, no silent drift to another device
+//   - S4: mobile caller (empty header & empty target) + 1 online desktop -> auto-bridge
+//   - S5: mobile caller + >=2 online desktops -> refuse blind guess, mount zero local tools, return selection notice
+//   - S6: 0 online desktops -> cloud-only
+func (s *Service) resolveClientPresenceForTurn(ctx context.Context, bot store.Bot, callerHeaderInstID, targetInstID string) resolvedClientRouting {
+	if s.clientToolsHub == nil {
+		return resolvedClientRouting{}
+	}
+	caller := strings.TrimSpace(callerHeaderInstID)
+	target := strings.TrimSpace(targetInstID)
+
+	// S2: explicit cloud-only opt-out.
+	if strings.EqualFold(target, "none") {
+		return resolvedClientRouting{}
+	}
+
+	// S3: explicit target desktop instance ID (strict user-scoped lookup, never drifts).
+	if target != "" {
+		if !clienttools.ValidateInstanceID(target) {
+			return resolvedClientRouting{
+				Online:        false,
+				RoutingNotice: "用户指定的目标桌面电脑标识无效，本轮仅可使用云端能力。",
+			}
+		}
+		rec, err := s.clientToolsHub.GetPresence(ctx, bot.UserID, target)
+		if err != nil || rec == nil {
+			return resolvedClientRouting{
+				Online:        false,
+				RoutingNotice: "用户指定的桌面电脑当前已离线或不可用，本轮未挂载任何电脑本地工具。如用户要求操作该电脑，请直接告知该电脑当前离线。",
+			}
+		}
+		caps := rec.Capabilities
+		return resolvedClientRouting{
+			InstanceID:   target,
+			Online:       true,
+			Platform:     caps.Platform,
+			DeviceName:   rec.EffectiveDeviceName(),
+			Capabilities: &caps,
+		}
+	}
+
+	// S1: desktop caller with local X-Fairy-Client-Instance-ID header.
+	if caller != "" {
+		rec, err := s.clientToolsHub.GetPresence(ctx, bot.UserID, caller)
+		if err != nil || rec == nil {
+			return resolvedClientRouting{InstanceID: caller, Online: false}
+		}
+		caps := rec.Capabilities
+		return resolvedClientRouting{
+			InstanceID:   caller,
+			Online:       true,
+			Platform:     caps.Platform,
+			DeviceName:   rec.EffectiveDeviceName(),
+			Capabilities: &caps,
+		}
+	}
+
+	// S4 / S5 / S6: mobile or remote caller without explicit target.
+	devices, err := s.clientToolsHub.ListUserDevices(ctx, bot.UserID)
+	if err != nil || len(devices) == 0 {
+		return resolvedClientRouting{}
+	}
+	if len(devices) == 1 {
+		rec, getErr := s.clientToolsHub.GetPresence(ctx, bot.UserID, devices[0].InstanceID)
+		if getErr != nil || rec == nil {
+			return resolvedClientRouting{}
+		}
+		caps := rec.Capabilities
+		return resolvedClientRouting{
+			InstanceID:         devices[0].InstanceID,
+			Online:             true,
+			Platform:           caps.Platform,
+			DeviceName:         rec.EffectiveDeviceName(),
+			Capabilities:       &caps,
+			OnlineDesktopCount: 1,
+		}
+	}
+
+	// S5: >= 2 online desktops without explicit selection -> refuse blind guess.
+	names := make([]string, 0, len(devices))
+	for _, dev := range devices {
+		if n := strings.TrimSpace(dev.DeviceName); n != "" {
+			names = append(names, n)
+		}
+	}
+	notice := fmt.Sprintf("用户当前有 %d 台在线电脑（%s），但尚未指定要操作哪一台。出于安全考虑，本轮未挂载任何电脑本地工具。如果用户需要操作电脑上的文件、命令、截屏或剪贴板，请提醒用户在顶栏选择目标电脑后再试。", len(devices), strings.Join(names, "、"))
+	return resolvedClientRouting{
+		Online:                   false,
+		RoutingNotice:            notice,
+		DesktopSelectionRequired: true,
+		OnlineDesktopCount:       len(devices),
+	}
 }
 
 // SetLegacyEagerTools enables pre-V2.4 eager tool exposure ONLY for legacy test suites.
@@ -640,14 +756,19 @@ func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID stri
 		},
 	})
 
+	var routing resolvedClientRouting
 	if unattended {
 		ephemeralCtx = nil
+	} else {
+		routing = s.resolveClientPresenceForTurn(ctx, bot, clientInstanceID, req.TargetClientInstanceID)
 	}
-	s.launchRun(bot, model, userMsg, runID, false, effectiveTZ, ClientTimezoneFromContext(ctx), clientInstanceID, convergedQuestions, ephemeralCtx, unattended)
+	s.launchRun(bot, model, userMsg, runID, false, effectiveTZ, ClientTimezoneFromContext(ctx), routing, convergedQuestions, ephemeralCtx, unattended)
 
 	return protocol.SendMessageResponse{
-		UserMessage: userDTO,
-		RunID:       runID,
+		UserMessage:              userDTO,
+		RunID:                    runID,
+		DesktopSelectionRequired: routing.DesktopSelectionRequired,
+		OnlineDesktopCount:       routing.OnlineDesktopCount,
 	}, nil
 }
 
@@ -1005,12 +1126,15 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 		effectiveTZ = ClientTimezoneFromContext(ctx)
 	}
 	releaseLockOnErr = false
-	s.launchRun(bot, model, userMsg, runID, true, effectiveTZ, ClientTimezoneFromContext(ctx), ClientInstanceIDFromContext(ctx), nil, nil, false)
+	retryRouting := s.resolveClientPresenceForTurn(ctx, bot, ClientInstanceIDFromContext(ctx), "")
+	s.launchRun(bot, model, userMsg, runID, true, effectiveTZ, ClientTimezoneFromContext(ctx), retryRouting, nil, nil, false)
 
 	return protocol.SendMessageResponse{
-		UserMessage:          s.enrichMessageDTO(ctx, userMsg),
-		RunID:                runID,
-		SupersededMessageIDs: supersededIDs,
+		UserMessage:              s.enrichMessageDTO(ctx, userMsg),
+		RunID:                    runID,
+		SupersededMessageIDs:     supersededIDs,
+		DesktopSelectionRequired: retryRouting.DesktopSelectionRequired,
+		OnlineDesktopCount:       retryRouting.OnlineDesktopCount,
 	}, nil
 }
 
@@ -1279,7 +1403,7 @@ func (s *Service) releaseSingleFlight(ctx context.Context, userID, botID, runID 
 	}
 }
 
-func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, runID string, isRetry bool, effectiveTZ string, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
+func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, runID string, isRetry bool, effectiveTZ string, clientTZ string, routing resolvedClientRouting, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	rs := newRunState(runID, bot.UserID, bot.ID, "", cancel)
 
@@ -1299,7 +1423,7 @@ func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Mess
 		}, completedRunRetainTTL)
 	}
 
-	go s.executeRun(runCtx, rs, bot, model, userMsg, isRetry, effectiveTZ, clientTZ, clientInstanceID, convergedQuestions, ephemeralCtx, unattended)
+	go s.executeRun(runCtx, rs, bot, model, userMsg, isRetry, effectiveTZ, clientTZ, routing, convergedQuestions, ephemeralCtx, unattended)
 }
 
 func (s *Service) pruneExpiredRunsLocked() {
@@ -1314,7 +1438,7 @@ func (s *Service) pruneExpiredRunsLocked() {
 	}
 }
 
-func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, isRetry bool, effectiveTZ string, clientTZ string, clientInstanceID string, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
+func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, isRetry bool, effectiveTZ string, clientTZ string, routing resolvedClientRouting, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
 	bgCtx := context.Background()
 	tracker := newTurnBubbleTracker(s, turnBubbleTrackerConfig{
 		UserID:              bot.UserID,
@@ -1395,7 +1519,10 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	publishEvent := s.makeRunPublisher(bgCtx, rs)
 
 	// Step 1: Context Assembly (4-segment Prompt-Cache-friendly window).
-	resolvedInstanceID, clientOnline, clientPlatform, clientCaps := s.resolveClientPresence(runCtx, bot, clientInstanceID)
+	resolvedInstanceID := routing.InstanceID
+	clientOnline := routing.Online
+	clientPlatform := routing.Platform
+	clientCaps := routing.Capabilities
 
 	capabilityOverview := ""
 	var deferredToolNames []string
@@ -1553,11 +1680,21 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	if model.SupportsTools {
 		onSendMessage = tracker.makeOnSendMessage(bgCtx, publishEvent)
 	}
+	systemDynamic := asmOut.SystemDynamic
+	if strings.TrimSpace(routing.RoutingNotice) != "" {
+		noticeBlock := "<desktop_routing_notice>\n" + strings.TrimSpace(routing.RoutingNotice) + "\n</desktop_routing_notice>"
+		if strings.TrimSpace(systemDynamic) != "" {
+			systemDynamic = systemDynamic + "\n\n" + noticeBlock
+		} else {
+			systemDynamic = noticeBlock
+		}
+	}
+
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(execRunCtx, agent.TurnRequest{
 		ExecCtx:                    turnExecCtx,
 		SystemPrefix:               asmOut.SystemPrefix,
-		SystemDynamic:              asmOut.SystemDynamic,
+		SystemDynamic:              systemDynamic,
 		Messages:                   asmOut.Messages,
 		MaxSteps:                   agent.DefaultMaxSteps,
 		RecallMeta:                 asmOut.RecallMeta,
@@ -2261,6 +2398,9 @@ func (s *Service) finishTurnResult(
 
 			seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, lastBubble.ID, protocol.SyncOpUpsert, dto)
 			releaseLock(protocol.MessageStatusCompleted, false)
+			if source != protocol.ToolApprovalSourceScheduled {
+				s.pushDispatcher.NotifyRunFinished(bot.UserID, bot.ID, bot.Name, rs.runID, lastBubble.ID, notifSummary)
+			}
 			publishEvent(protocol.SSEEventDone, protocol.SSEDonePayload{
 				Message:            dto,
 				Messages:           allDTOs,
@@ -2335,6 +2475,9 @@ func (s *Service) finishTurnResult(
 		notifSummary := resolveTurnNotificationSummary("", result.NotificationSummary, assistantMsg.Content)
 		seq := s.appendSyncEvent(bgCtx, bot.UserID, protocol.SyncEntityMessage, assistantMsg.ID, protocol.SyncOpUpsert, dto)
 		releaseLock(protocol.MessageStatusCompleted, false)
+		if source != protocol.ToolApprovalSourceScheduled {
+			s.pushDispatcher.NotifyRunFinished(bot.UserID, bot.ID, bot.Name, rs.runID, assistantMsg.ID, notifSummary)
+		}
 		publishEvent(protocol.SSEEventDone, protocol.SSEDonePayload{
 			Message:            dto,
 			Messages:           []protocol.MessageDTO{dto},

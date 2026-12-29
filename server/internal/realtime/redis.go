@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -309,6 +310,33 @@ func (c *RedisStateCache) CompareAndDeleteKV(ctx context.Context, key string, ex
 		return false, err
 	}
 	return res == 1, nil
+}
+
+func (c *RedisStateCache) AddSetMemberWithTTL(ctx context.Context, key, member string, ttl time.Duration) error {
+	if ttl <= 0 {
+		return ErrFiniteTTLRequired
+	}
+	pipe := c.client.Pipeline()
+	pipe.SAdd(ctx, key, member)
+	pipe.PExpire(ctx, key, ttl)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+func (c *RedisStateCache) RemoveSetMember(ctx context.Context, key, member string) error {
+	return c.client.SRem(ctx, key, member).Err()
+}
+
+func (c *RedisStateCache) ListSetMembers(ctx context.Context, key string) ([]string, error) {
+	members, err := c.client.SMembers(ctx, key).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(members)
+	return members, nil
 }
 
 func (c *RedisStateCache) Close() error {

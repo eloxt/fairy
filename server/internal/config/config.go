@@ -48,6 +48,12 @@ type Config struct {
 	ModelsDevCatalogURL         string
 	ModelsDevCachePath          string
 	AttachmentStorage           AttachmentStorageEnvConfig
+	APNsKeyID                   string
+	APNsTeamID                  string
+	APNsBundleID                string
+	APNsPrivateKeyP8            string
+	APNsPrivateKeyPath          string
+	MobileUniversalLinkCallback string
 }
 
 func LoadFromEnv(modeOverride string) (Config, error) {
@@ -77,6 +83,12 @@ func LoadFromEnv(modeOverride string) (Config, error) {
 		ModelsDevCatalogURL:         strings.TrimSpace(envString("FAIRY_MODELS_DEV_URL", "https://models.dev/api.json")),
 		ModelsDevCachePath:          strings.TrimSpace(os.Getenv("FAIRY_MODELS_DEV_CACHE_PATH")),
 		AttachmentStorage:           loadAttachmentStorageEnvConfig(),
+		APNsKeyID:                   strings.TrimSpace(os.Getenv("FAIRY_APNS_KEY_ID")),
+		APNsTeamID:                  strings.TrimSpace(os.Getenv("FAIRY_APNS_TEAM_ID")),
+		APNsBundleID:                strings.TrimSpace(os.Getenv("FAIRY_APNS_BUNDLE_ID")),
+		APNsPrivateKeyP8:            strings.TrimSpace(os.Getenv("FAIRY_APNS_PRIVATE_KEY_P8")),
+		APNsPrivateKeyPath:          strings.TrimSpace(os.Getenv("FAIRY_APNS_PRIVATE_KEY_PATH")),
+		MobileUniversalLinkCallback: strings.TrimSpace(os.Getenv("FAIRY_MOBILE_UNIVERSAL_LINK_CALLBACK")),
 	}
 
 	if strings.TrimSpace(modeOverride) != "" {

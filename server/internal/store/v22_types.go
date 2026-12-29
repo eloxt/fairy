@@ -82,22 +82,24 @@ type OAuthConnectorAppDCR struct {
 }
 
 type OAuthState struct {
-	StateHash        string
-	UserID           string
-	AppID            string
-	RedirectURI      string
-	ResourceURL      string
-	ExpectedIssuer   string
-	TokenEndpoint    string
-	ClientID         string
-	ClientSecretEnc  string
-	ClientAuthMethod string
-	CodeVerifierEnc  string
-	Nonce            string
-	Scopes           []string
-	ExpiresAt        time.Time
-	ConsumedAt       *time.Time
-	CreatedAt        time.Time
+	StateHash         string
+	UserID            string
+	AppID             string
+	RedirectURI       string
+	ResourceURL       string
+	ExpectedIssuer    string
+	TokenEndpoint     string
+	ClientID          string
+	ClientSecretEnc   string
+	ClientAuthMethod  string
+	CodeVerifierEnc   string
+	Nonce             string
+	Scopes            []string
+	ClientPlatform    string
+	MobileRedirectURI string
+	ExpiresAt         time.Time
+	ConsumedAt        *time.Time
+	CreatedAt         time.Time
 }
 
 type UserOAuthConnection struct {
@@ -211,13 +213,16 @@ func (a ToolApproval) ToDTO() protocol.ToolApprovalDTO {
 		t := a.DecidedAt.UTC()
 		decidedAt = &t
 	}
-	var icon, color string
+	var icon, color, targetDeviceName string
 	if a.UIMeta != nil {
 		if v, ok := a.UIMeta["connector_icon"].(string); ok {
 			icon = v
 		}
 		if v, ok := a.UIMeta["connector_color"].(string); ok {
 			color = v
+		}
+		if v, ok := a.UIMeta["target_device_name"].(string); ok {
+			targetDeviceName = v
 		}
 	}
 	return protocol.ToolApprovalDTO{
@@ -247,6 +252,7 @@ func (a ToolApproval) ToDTO() protocol.ToolApprovalDTO {
 		CancelReason:       a.CancelReason,
 		ExecutionTarget:    a.ExecutionTarget,
 		ClientInstanceID:   a.ClientInstanceID,
+		TargetDeviceName:   targetDeviceName,
 		DiffPreview:        a.DiffPreview,
 		RevealPath:         a.RevealPath,
 		UIMeta:             cloneAnyMap(a.UIMeta),

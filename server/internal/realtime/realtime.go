@@ -83,6 +83,11 @@ type StateCache interface {
 	DeleteKV(ctx context.Context, key string) error
 	CompareAndDeleteKV(ctx context.Context, key string, expectedValue []byte) (bool, error)
 
+	// Generic finite-TTL set cache (Valkey noeviction safe: AddSetMemberWithTTL MUST reject ttl <= 0).
+	AddSetMemberWithTTL(ctx context.Context, key, member string, ttl time.Duration) error
+	RemoveSetMember(ctx context.Context, key, member string) error
+	ListSetMembers(ctx context.Context, key string) ([]string, error)
+
 	Close() error
 }
 

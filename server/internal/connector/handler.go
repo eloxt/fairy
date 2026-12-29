@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"html/template"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/eloxt/fairy/server/internal/auth"
@@ -265,7 +266,12 @@ func (h *Handler) handleUserConnectionsOverview(w http.ResponseWriter, r *http.R
 func (h *Handler) handleUserStartOAuth(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
 	appID := strings.TrimSpace(r.PathValue("app_id"))
-	resp, err := h.svc.StartOAuth(r.Context(), p.UserID, appID)
+	var req protocol.StartOAuthRequest
+	if err := httpx.DecodeOptionalJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.StartOAuthWithOptions(r.Context(), p.UserID, appID, req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -294,6 +300,15 @@ func (h *Handler) handleUserDisconnectOAuth(w http.ResponseWriter, r *http.Reque
 	httpx.WriteOK(w, http.StatusOK, map[string]bool{"disconnected": true})
 }
 
+func safeOAuthErrorCode(code string) string {
+	switch strings.TrimSpace(code) {
+	case "oauth_denied", "state_invalid", "account_inactive", "app_disabled", "token_exchange_failed", "internal_error":
+		return strings.TrimSpace(code)
+	default:
+		return "internal_error"
+	}
+}
+
 func (h *Handler) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	res := h.svc.HandleOAuthCallback(
@@ -305,11 +320,29 @@ func (h *Handler) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		q.Get("iss"),
 	)
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	if res.MobileRedirectURI != "" {
+		if validatedURI, err := validateMobileReturnURI(res.MobileRedirectURI, h.svc.MobileUniversalLinkCallback()); err == nil && validatedURI != "" {
+			params := url.Values{}
+			if res.Success {
+				params.Set("status", "success")
+			} else {
+				params.Set("status", "error")
+				params.Set("error_code", safeOAuthErrorCode(res.ErrorCode))
+			}
+			if strings.TrimSpace(res.AppID) != "" {
+				params.Set("app_id", strings.TrimSpace(res.AppID))
+			}
+			http.Redirect(w, r, validatedURI+"?"+params.Encode(), http.StatusFound)
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 	w.Header().Set("X-Frame-Options", "DENY")
 
 	status := http.StatusOK
