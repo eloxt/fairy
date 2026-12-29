@@ -36,7 +36,7 @@ func TestToolCatalogAlwaysLoadsSendMessageWithoutEvictingCore(t *testing.T) {
 
 	reg := NewToolRegistry(existingCore, NewSendMessageProvider(), deferredProv)
 
-	// 1. FC model: all 10 core tools loaded, sendMessage at slot 0, zero eviction of existing 9 core tools.
+	// 1. FC model: all 10 core tools loaded, send_message at slot 0, zero eviction of existing 9 core tools.
 	cat := reg.BuildCatalog(context.Background(), ExecutionContext{
 		UserID: "u1",
 		BotID:  "b1",
@@ -72,19 +72,19 @@ func TestToolCatalogAlwaysLoadsSendMessageWithoutEvictingCore(t *testing.T) {
 
 	smDesc, ok := cat.ByID[ToolNameSendMessage]
 	if !ok {
-		t.Fatal("sendMessage descriptor missing from catalog.ByID")
+		t.Fatal("send_message descriptor missing from catalog.ByID")
 	}
 	if smDesc.RiskLevel != RiskL0Safe || smDesc.Category != ToolCategoryCore || smDesc.CapsuleMode != CapsuleModeHidden || !smDesc.AlwaysLoaded || !smDesc.SilentStatus || smDesc.RequiresApproval {
-		t.Fatalf("unexpected sendMessage descriptor metadata: %+v", smDesc)
+		t.Fatalf("unexpected send_message descriptor metadata: %+v", smDesc)
 	}
 
-	// 2. Non-FC model: SendMessageProvider MUST NOT expose sendMessage.
+	// 2. Non-FC model: SendMessageProvider MUST NOT expose send_message.
 	catNonFC := reg.BuildCatalog(context.Background(), ExecutionContext{
 		UserID: "u1",
 		BotID:  "b1",
 		Model:  store.Model{SupportsTools: false},
 	})
 	if _, exists := catNonFC.ByID[ToolNameSendMessage]; exists {
-		t.Fatalf("non-FC model must never receive sendMessage in catalog")
+		t.Fatalf("non-FC model must never receive send_message in catalog")
 	}
 }

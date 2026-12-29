@@ -209,11 +209,11 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
 
 	// 1. V2.11 minimal core set: web_search unconfigured -> strictly 9 core tools
-	// (sendMessage, tool_search, read_tool_overflow, memory_*, ask_user_question, todo_write, approval_decide).
+	// (send_message, tool_search, read_tool_overflow, memory_*, ask_user_question, todo_write, approval_decide).
 	if len(turn1Step0Tools) != 9 {
 		t.Fatalf("expected 9 always-loaded core tools when web_search unconfigured, got %d: %v", len(turn1Step0Tools), turn1Step0Tools)
 	}
-	for _, want := range []string{"sendMessage", "tool_search", "read_tool_overflow", "memory_search", "memory_upsert", "memory_forget", "ask_user_question", "todo_write", "approval_decide"} {
+	for _, want := range []string{"send_message", "tool_search", "read_tool_overflow", "memory_search", "memory_upsert", "memory_forget", "ask_user_question", "todo_write", "approval_decide"} {
 		if !turn1Step0Tools[want] {
 			t.Fatalf("expected core tool %q in step 0, got %v", want, turn1Step0Tools)
 		}
@@ -445,8 +445,8 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SearXNGInternal_Citations_A
 	sendResp := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts := readRunSSEEvents(t, env.server.URL, token, sendResp.RunID)
 
-	if len(step0Tools) != 10 || !step0Tools["web_search"] || !step0Tools["sendMessage"] {
-		t.Fatalf("V2.11: expected exactly 10 core tools including sendMessage & web_search, got %d: %v", len(step0Tools), step0Tools)
+	if len(step0Tools) != 10 || !step0Tools["web_search"] || !step0Tools["send_message"] {
+		t.Fatalf("V2.11: expected exactly 10 core tools including send_message & web_search, got %d: %v", len(step0Tools), step0Tools)
 	}
 	sawCitationsSSE := false
 	for _, ev := range evts {

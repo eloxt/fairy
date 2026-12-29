@@ -1063,7 +1063,7 @@ func (s *Service) maybeLaunchApprovalResume(
 	useSendMessageMode := model.SupportsTools
 	if useSendMessageMode {
 		// V2.11: restore the pre-approval bubble or carrier back to completed immediately;
-		// resumed sendMessage calls will create brand-new bubbles without mutating pre-approval bubbles.
+		// resumed send_message calls will create brand-new bubbles without mutating pre-approval bubbles.
 		assistantMsg.Status = protocol.MessageStatusCompleted
 		assistantMsg.UpdatedAt = s.now()
 		if updated, uErr := s.store.UpdateMessage(ctx, assistantMsg); uErr == nil {

@@ -43,7 +43,7 @@ func TestV211_DefaultSavePreservesActiveSegmentCacheAndNewSegmentUsesLatest(t *t
 	if out1.ReanchorReason != "" {
 		t.Fatalf("initial segment should have empty ReanchorReason, got %q", out1.ReanchorReason)
 	}
-	if !strings.Contains(out1.SystemPrefix, "sendMessage") || !strings.Contains(out1.SystemPrefix, "<fairy_status>") {
+	if !strings.Contains(out1.SystemPrefix, "send_message") || !strings.Contains(out1.SystemPrefix, "<fairy_status>") {
 		t.Fatalf("expected V2.11 default template in SystemPrefix:\n%s", out1.SystemPrefix)
 	}
 
@@ -57,7 +57,7 @@ func TestV211_DefaultSavePreservesActiveSegmentCacheAndNewSegmentUsesLatest(t *t
 	})
 
 	// Admin saves v1 in default mode (ApplyImmediately=false => ForceEffectiveVersion stays 0).
-	customV1 := "You are {{bot_name}} CUSTOM_V1_MARKER.\nDate: {{local_date}}\nUse sendMessage and <fairy_status> and <retrieved_context>.\n## Interaction & Workflow Preferences\n{{procedural_preferences}}"
+	customV1 := "You are {{bot_name}} CUSTOM_V1_MARKER.\nDate: {{local_date}}\nUse send_message and <fairy_status> and <retrieved_context>.\n## Interaction & Workflow Preferences\n{{procedural_preferences}}"
 	if _, err := st.SaveAdminSystemPromptConfig(ctx, store.AdminSystemPromptUpdate{
 		Template:         customV1,
 		IsDefault:        false,
@@ -148,7 +148,7 @@ func TestV211_ForceEffectiveReanchorsActiveSegmentWithPlannedReason(t *testing.T
 	})
 
 	// Admin saves v1 WITH ApplyImmediately=true => ForceEffectiveVersion becomes 1.
-	forcedTmpl := "You are {{bot_name}} FORCED_HOT_REANCHOR_V1.\nDate={{date}} TZ={{timezone}} Weekday={{weekday}}.\nUse sendMessage <fairy_status> <retrieved_context>\n## Interaction & Workflow Preferences\n{{procedural_preferences}}"
+	forcedTmpl := "You are {{bot_name}} FORCED_HOT_REANCHOR_V1.\nDate={{date}} TZ={{timezone}} Weekday={{weekday}}.\nUse send_message <fairy_status> <retrieved_context>\n## Interaction & Workflow Preferences\n{{procedural_preferences}}"
 	if _, err := st.SaveAdminSystemPromptConfig(ctx, store.AdminSystemPromptUpdate{
 		Template:         forcedTmpl,
 		IsDefault:        false,
@@ -451,7 +451,7 @@ func TestV211_EmptyCarrierHistoryRowSkippedPM316(t *testing.T) {
 }
 
 func TestV211_GroupHistoryTurns_MultiBubbleAtomicCompaction(t *testing.T) {
-	// 3 turns, each with 1 user message + 3 consecutive assistant bubbles (multi-bubble sendMessage turns).
+	// 3 turns, each with 1 user message + 3 consecutive assistant bubbles (multi-bubble send_message turns).
 	var history []store.Message
 	rendered := make(map[string][]llm.ChatMessage)
 	seq := int64(1)
@@ -550,7 +550,7 @@ func TestV211_CachedAdminSystemPromptProvider_TTLAndRealtimeBusInvalidation(t *t
 	}
 
 	// Update store directly without broadcasting -> still cached within 5s TTL.
-	tmpl1 := "Replica v1 {{bot_name}} sendMessage <fairy_status> <retrieved_context> {{procedural_preferences}}"
+	tmpl1 := "Replica v1 {{bot_name}} send_message <fairy_status> <retrieved_context> {{procedural_preferences}}"
 	if _, err := st.SaveAdminSystemPromptConfig(ctx, store.AdminSystemPromptUpdate{
 		Template: tmpl1, IsDefault: false, SHA256Prefix: prompttmpl.SHA256Prefix(tmpl1), Now: nowFn(),
 	}); err != nil {
@@ -583,7 +583,7 @@ func TestV211_CachedAdminSystemPromptProvider_TTLAndRealtimeBusInvalidation(t *t
 	}
 
 	// Test 5s fallback TTL refresh without bus event.
-	tmpl2 := "Replica v2 {{bot_name}} sendMessage <fairy_status> <retrieved_context> {{procedural_preferences}}"
+	tmpl2 := "Replica v2 {{bot_name}} send_message <fairy_status> <retrieved_context> {{procedural_preferences}}"
 	if _, err := st.SaveAdminSystemPromptConfig(ctx, store.AdminSystemPromptUpdate{
 		Template: tmpl2, IsDefault: false, SHA256Prefix: prompttmpl.SHA256Prefix(tmpl2), Now: nowFn(),
 	}); err != nil {
@@ -607,7 +607,7 @@ func TestV211_AssemblerLogsContainZeroPromptPlaintext(t *testing.T) {
 	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
 
 	secretSentinel := "TOP_SECRET_SYSTEM_PROMPT_PLAINTEXT_DO_NOT_LOG_987654"
-	customTmpl := "You are {{bot_name}}. " + secretSentinel + " sendMessage <fairy_status> <retrieved_context> {{procedural_preferences}}"
+	customTmpl := "You are {{bot_name}}. " + secretSentinel + " send_message <fairy_status> <retrieved_context> {{procedural_preferences}}"
 	if _, err := st.SaveAdminSystemPromptConfig(ctx, store.AdminSystemPromptUpdate{
 		Template:         customTmpl,
 		IsDefault:        false,

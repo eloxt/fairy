@@ -740,7 +740,7 @@ func TestHeadlessV211_AdminSystemPrompt_BlockerOver32kAndSoftWarningModal(t *tes
 	}
 
 	// Switch to soft-warning-only template (missing <fairy_status> etc.): Save opens warning AlertDialog!
-	softOnly := "You are {{bot_name}} on {{local_date}}. Use sendMessage."
+	softOnly := "You are {{bot_name}} on {{local_date}}. Use send_message."
 	sh.App.AdminSystemPrompt.Set(&protocol.AdminSystemPromptDTO{
 		Template:        softOnly,
 		DefaultTemplate: prompttmpl.DefaultSystemPromptTemplate,

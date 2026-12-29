@@ -881,7 +881,7 @@ func TestV27_E2E_15Turn_KVCachePrefixInvariants(t *testing.T) {
 		t.Fatalf("T9 forceFinalStep: ToolsHash MUST remain 100%% byte-identical (step1=%s final=%s)", t9Step1.ToolsHash[:16], t9Final.ToolsHash[:16])
 	}
 	if t9Final.Req.ToolChoice != "" {
-		t.Fatalf("V2.11 T9 forceFinalStep in SendMessageMode: expected ToolChoice==\"\" (sendMessage stays callable), got %q", t9Final.Req.ToolChoice)
+		t.Fatalf("V2.11 T9 forceFinalStep in SendMessageMode: expected ToolChoice==\"\" (send_message stays callable), got %q", t9Final.Req.ToolChoice)
 	}
 
 	// =========================================================================
@@ -1266,14 +1266,14 @@ func TestV27_E2E_OpenAIResponses_WireFormat_ReasoningPassthrough_AndUsageLedger(
 			return
 		}
 		if step == 2 {
-			// Step 2: deliver final reply via sendMessage function_call + completed usage.
-			writeSSE("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_send_1","call_id":"call_send_1","name":"sendMessage","arguments":""}}`)
+			// Step 2: deliver final reply via send_message function_call + completed usage.
+			writeSSE("response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_send_1","call_id":"call_send_1","name":"send_message","arguments":""}}`)
 			writeSSE("response.function_call_arguments.delta", `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_send_1","delta":"{\"content\":\"Responses API 多步推理完成。\"}"}`)
 			writeSSE("response.function_call_arguments.done", `{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_send_1","arguments":"{\"content\":\"Responses API 多步推理完成。\"}"}`)
 			writeSSE("response.completed", `{"type":"response.completed","response":{"id":"resp_2","status":"completed","usage":{"input_tokens":12000,"input_tokens_details":{"cached_tokens":9600},"output_tokens":200}}}`)
 			return
 		}
-		// Step 3: post-sendMessage turn termination with 0 usage.
+		// Step 3: post-send_message turn termination with 0 usage.
 		writeSSE("response.completed", `{"type":"response.completed","response":{"id":"resp_3","status":"completed","usage":{"input_tokens":0,"output_tokens":0}}}`)
 	}))
 	t.Cleanup(mockOpenAI.Close)
@@ -1313,7 +1313,7 @@ func TestV27_E2E_OpenAIResponses_WireFormat_ReasoningPassthrough_AndUsageLedger(
 	mu.Lock()
 	defer mu.Unlock()
 	if len(paths) != 3 || paths[0] != "/responses" || paths[1] != "/responses" || paths[2] != "/responses" {
-		t.Fatalf("expected 3 POST /responses calls (memory_search -> sendMessage -> end_turn), got paths=%v", paths)
+		t.Fatalf("expected 3 POST /responses calls (memory_search -> send_message -> end_turn), got paths=%v", paths)
 	}
 	// Verify Step 1 wire fields
 	b1 := bodies[0]

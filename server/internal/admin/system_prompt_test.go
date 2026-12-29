@@ -199,7 +199,7 @@ func TestAdminSystemPromptCRUDAndMultiReplicaInvalidation(t *testing.T) {
 	}
 
 	// 2. PUT custom template (ApplyImmediately=false, CRLF normalized to LF).
-	customV1 := "You are {{bot_name}}.\r\nDate: {{local_date}}\r\nUse sendMessage, <fairy_status>, <retrieved_context>.\r\n{{procedural_preferences}}"
+	customV1 := "You are {{bot_name}}.\r\nDate: {{local_date}}\r\nUse send_message, <fairy_status>, <retrieved_context>.\r\n{{procedural_preferences}}"
 	v0 := int64(0)
 	rrPut1 := env.doJSON(t, http.MethodPut, "/v1/admin/system-prompt", env.adminToken, protocol.UpdateAdminSystemPromptRequest{
 		Template:         customV1,
@@ -355,7 +355,7 @@ func TestUpdateAllowsSoftWarningsAndReturnsWarningList(t *testing.T) {
 	env := setupAdminSystemPromptTest(t)
 
 	// Valid syntax, but missing all 4 key protocol markers:
-	// sendMessage, <fairy_status>, <retrieved_context>, {{procedural_preferences}}.
+	// send_message, <fairy_status>, <retrieved_context>, {{procedural_preferences}}.
 	minimal := "You are {{bot_name}}. Today is {{date}}."
 	rr := env.doJSON(t, http.MethodPut, "/v1/admin/system-prompt", env.adminToken, protocol.UpdateAdminSystemPromptRequest{
 		Template: minimal,
@@ -447,7 +447,7 @@ func TestSystemPromptAuditLogContainsNoPlaintext(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(origLogger) })
 
 	secretBody := "SUPER_SECRET_ADMIN_PROMPT_BODY_PM083_SENTINEL_777"
-	tmpl := "You are {{bot_name}}. " + secretBody + " sendMessage <fairy_status> <retrieved_context> {{procedural_preferences}}"
+	tmpl := "You are {{bot_name}}. " + secretBody + " send_message <fairy_status> <retrieved_context> {{procedural_preferences}}"
 
 	// Update -> Preview -> Reset
 	rrPut := env.doJSON(t, http.MethodPut, "/v1/admin/system-prompt", env.adminToken, protocol.UpdateAdminSystemPromptRequest{
@@ -474,7 +474,7 @@ func TestSystemPromptAuditLogContainsNoPlaintext(t *testing.T) {
 	if strings.Contains(logged, secretBody) {
 		t.Fatalf("PM-083 violation: admin audit logs leaked custom template plaintext!\n%s", logged)
 	}
-	if strings.Contains(logged, "You are {{bot_name}}") || strings.Contains(logged, "[消息输出规范（sendMessage）]") {
+	if strings.Contains(logged, "You are {{bot_name}}") || strings.Contains(logged, "[消息输出规范（send_message）]") {
 		t.Fatalf("PM-083 violation: admin audit logs leaked default template plaintext!\n%s", logged)
 	}
 	for _, wantField := range []string{

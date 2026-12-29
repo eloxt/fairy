@@ -40,7 +40,7 @@ type SSEDeltaPayload struct {
 	Seq  int64  `json:"seq,omitempty"`
 }
 
-// SSEMessageBubblePayload carries a completed assistant bubble delivered via the V2.11 sendMessage tool.
+// SSEMessageBubblePayload carries a completed assistant bubble delivered via the V2.11 send_message tool.
 type SSEMessageBubblePayload struct {
 	Message             MessageDTO `json:"message"`
 	RunID               string     `json:"run_id"`

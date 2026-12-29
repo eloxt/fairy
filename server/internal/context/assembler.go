@@ -35,7 +35,7 @@ const (
 // NonFCDirectModeNotice is appended statically at the end of rendered SystemPrefix when
 // Model.SupportsTools == false so non-tool models reply directly in plain text while
 // preserving byte-identical prefix stability for that model.
-const NonFCDirectModeNotice = "\n\n[非工具模型直出模式]\n当前模型不支持工具调用（Function Calling），系统已自动切换为直接文本输出模式：请直接向用户输出完整回复正文，不要尝试调用 sendMessage 或其他工具；如需展示等待进度，仍可在正文前使用 <fairy_status> 标签。"
+const NonFCDirectModeNotice = "\n\n[非工具模型直出模式]\n当前模型不支持工具调用（Function Calling），系统已自动切换为直接文本输出模式：请直接向用户输出完整回复正文，不要尝试调用 send_message 或其他工具；如需展示等待进度，仍可在正文前使用 <fairy_status> 标签。"
 
 type AssembleInput struct {
 	UserID                string

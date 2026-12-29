@@ -1056,7 +1056,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		panel.Style(modalPanelStyle(440, 320))
 		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 			ui.Text("恢复默认系统提示词").Style(s.FontSize(15.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			ui.Text("将使用 Fairy V2.11 内置默认模板（包含 sendMessage 多气泡规范、<fairy_status> 进度引导与防注入护栏）。你可以先填入编辑区预览修改，或直接恢复并立即保存（版本号将递增）。").Style(
+			ui.Text("将使用 Fairy V2.11 内置默认模板（包含 send_message 多气泡规范、<fairy_status> 进度引导与防注入护栏）。你可以先填入编辑区预览修改，或直接恢复并立即保存（版本号将递增）。").Style(
 				s.FontSize(12.5),
 				s.TextColor(s.Palette.TextMuted),
 				s.LineHeight(1.5),

@@ -900,7 +900,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 	// executeToolBatch runs a sequence of tool calls; if any call requires approval or user question,
 	// it stops immediately and returns a non-nil PendingApproval or PendingQuestion snapshot.
-	// In V2.11 SendMessageMode, sendMessage calls execute synchronously first (zero-latency bubble
+	// In V2.11 SendMessageMode, send_message calls execute synchronously first (zero-latency bubble
 	// delivery) before business tools, while RoleTool messages are appended in strict original order.
 	executeToolBatch := func(stepNum int, assistantText string, calls []llm.ToolCall, appendToLastStep bool, rejectNonSendMessage bool) (*PendingApproval, *PendingQuestion, bool) {
 		normCalls := append([]llm.ToolCall(nil), calls...)
@@ -947,7 +947,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		// Step 0 (P0-6): Normalize provider-prefixed, cased, or aliased tool names upfront so
-		// sendMessage partitioning and assistant/tool call-name matching stay consistent.
+		// send_message partitioning and assistant/tool call-name matching stay consistent.
 		if catalog != nil {
 			for i := range normCalls {
 				if resolvedName, nameChanged := ResolveToolName(normCalls[i].Name, catalog); nameChanged {
@@ -1023,7 +1023,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 		hasMoreToolWork := len(otherIndices) > 0 && !rejectNonSendMessage
 
-		// Phase 1 (V2.11): Execute all sendMessage calls synchronously first (zero-latency delivery,
+		// Phase 1 (V2.11): Execute all send_message calls synchronously first (zero-latency delivery,
 		// 100% invisible to tool SSE/ToolTraces/status/approval).
 		sendSchema := SendMessageToolDefinition().InputSchema
 		for _, idx := range sendIndices {
@@ -1039,7 +1039,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				errPayload, _ := json.Marshal(map[string]any{
 					"ok":      false,
 					"error":   "invalid_arguments",
-					"message": fmt.Sprintf("sendMessage 参数不是合法的 JSON 对象（%v）。请传入包含 content 字符串的合法 JSON 对象。", repErr),
+					"message": fmt.Sprintf("%s 参数不是合法的 JSON 对象（%v）。请传入包含 content 字符串的合法 JSON 对象。", ToolNameSendMessage, repErr),
 				})
 				setOutcome(idx, tc.ID, tc.Name, string(errPayload), true, nil)
 				continue
@@ -1048,7 +1048,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			var args SendMessageArgs
 			if err := json.Unmarshal(tc.Arguments, &args); err != nil {
-				setOutcome(idx, tc.ID, tc.Name, `{"ok":false,"error":"invalid_arguments","message":"sendMessage 参数必须是包含 content 字符串的合法 JSON 对象。"}`, true, nil)
+				setOutcome(idx, tc.ID, tc.Name, fmt.Sprintf(`{"ok":false,"error":"invalid_arguments","message":"%s 参数必须是包含 content 字符串的合法 JSON 对象。"}`, ToolNameSendMessage), true, nil)
 				continue
 			}
 
@@ -1118,7 +1118,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			if rejectNonSendMessage {
 				usedInTurn[tc.Name] = true
-				setOutcome(idx, tc.ID, tc.Name, `{"ok":false,"error":"tool_budget_exhausted","message":"已达到本轮工具调用上限，禁止再调用业务工具。请仅调用 sendMessage 发送最终结论。"}`, true, nil)
+				setOutcome(idx, tc.ID, tc.Name, fmt.Sprintf(`{"ok":false,"error":"tool_budget_exhausted","message":"已达到本轮工具调用上限，禁止再调用业务工具。请仅调用 %s 发送最终结论。"}`, ToolNameSendMessage), true, nil)
 				continue
 			}
 
@@ -1167,7 +1167,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, errContent, true); tripped {
 					forceFinalStep = true
 					if sendMessageMode {
-						errContent = errContent + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 sendMessage 基于现有信息向用户作答或说明卡点。]"
+						errContent = errContent + fmt.Sprintf("\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 %s 基于现有信息向用户作答或说明卡点。]", ToolNameSendMessage)
 					} else {
 						errContent = errContent + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
 					}
@@ -1187,7 +1187,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, precheckMsg, true); tripped {
 					forceFinalStep = true
 					if sendMessageMode {
-						precheckMsg = precheckMsg + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 sendMessage 基于现有信息向用户作答或说明卡点。]"
+						precheckMsg = precheckMsg + fmt.Sprintf("\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 %s 基于现有信息向用户作答或说明卡点。]", ToolNameSendMessage)
 					} else {
 						precheckMsg = precheckMsg + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
 					}
@@ -1497,7 +1497,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, rawResultContent, res.IsError); tripped {
 				forceFinalStep = true
 				if sendMessageMode {
-					res.Content = res.Content + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 sendMessage 基于现有信息向用户作答或说明卡点。]"
+					res.Content = res.Content + fmt.Sprintf("\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 %s 基于现有信息向用户作答或说明卡点。]", ToolNameSendMessage)
 				} else {
 					res.Content = res.Content + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
 				}
@@ -1623,15 +1623,15 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		// V2.11: When a multi-step SendMessageMode turn reaches its final step budget, activate
-		// forceFinalStep automatically so the model converges via sendMessage without calling more tools.
+		// forceFinalStep automatically so the model converges via send_message without calling more tools.
 		if sendMessageMode && step == maxSteps && step > startStep && !forceFinalStep {
 			forceFinalStep = true
 		}
 
 		// V2.7 Section 3.2.5 & V2.11: NEVER clear stepTools during forceFinalStep (clearing tools busts
 		// the entire KV prefix). In legacy mode, pass ToolChoice="none" and ignore tool calls.
-		// In V2.11 SendMessageMode, keep ToolChoice="" so sendMessage remains callable while rejecting
-		// all non-sendMessage business tools inside executeToolBatch.
+		// In V2.11 SendMessageMode, keep ToolChoice="" so send_message remains callable while rejecting
+		// all non-send_message business tools inside executeToolBatch.
 		stepTools := tools
 		toolChoice := ""
 		if forceFinalStep {
@@ -1640,7 +1640,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					forceFinalNoticeAppended = true
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,
-						Content: "[系统提示：已达到本轮工具调用上限，请停止调用其他业务工具，仅基于已有信息立即调用 sendMessage 工具向用户发送最终结论。]",
+						Content: fmt.Sprintf("[系统提示：已达到本轮工具调用上限，请停止调用其他业务工具，仅基于已有信息立即调用 %s 工具向用户发送最终结论。]", ToolNameSendMessage),
 					})
 				}
 			} else {
@@ -1851,7 +1851,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				}
 			}
 			if sendMessageMode && sentBubbleCount > 0 {
-				noRepeatHint = "不要重复已通过 sendMessage 发送给用户的内容，直接"
+				noRepeatHint = fmt.Sprintf("不要重复已通过 %s 发送给用户的内容，直接", ToolNameSendMessage)
 			}
 			if runawayRetries == 1 && step < maxSteps {
 				appendMessage(llm.ChatMessage{
@@ -1865,7 +1865,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if sendMessageMode {
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,
-						Content: fmt.Sprintf("[系统熔断提示：工具调用参数%s多次复读异常已熔断。请停止调用其他业务工具，%s仅调用一次简洁清晰的 sendMessage 回复用户。]", toolHint, noRepeatHint),
+						Content: fmt.Sprintf("[系统熔断提示：工具调用参数%s多次复读异常已熔断。请停止调用其他业务工具，%s仅调用一次简洁清晰的 %s 回复用户。]", toolHint, noRepeatHint, ToolNameSendMessage),
 					})
 				} else {
 					appendMessage(llm.ChatMessage{
@@ -1925,7 +1925,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				}
 			}
 			if sendMessageMode && sentBubbleCount > 0 {
-				noRepeatHint = "不要重复已通过 sendMessage 发送给用户的内容，直接"
+				noRepeatHint = fmt.Sprintf("不要重复已通过 %s 发送给用户的内容，直接", ToolNameSendMessage)
 			}
 			if cutoffRetries == 1 && step < maxSteps {
 				appendMessage(llm.ChatMessage{
@@ -1939,7 +1939,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if sendMessageMode {
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,
-						Content: fmt.Sprintf("[系统提示：工具调用%s连续被截断。请停止调用其他业务工具，%s仅基于当前已有信息调用简短的 sendMessage 向用户作答。]", toolHint, noRepeatHint),
+						Content: fmt.Sprintf("[系统提示：工具调用%s连续被截断。请停止调用其他业务工具，%s仅基于当前已有信息调用简短的 %s 向用户作答。]", toolHint, noRepeatHint, ToolNameSendMessage),
 					})
 				} else {
 					appendMessage(llm.ChatMessage{
@@ -2047,7 +2047,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if execCtx.SilentIfNoChange && sentBubbleCount == 0 && stepSuppressed {
 					break
 				}
-				// Missing-sendMessage 1-time automatic nudge recovery (PM-316 safe: never append empty assistant).
+				// Missing-send_message 1-time automatic nudge recovery (PM-316 safe: never append empty assistant).
 				if sentInCurrentSegment == 0 && !nudgedMissingSendMessage && step < maxSteps {
 					nudgedMissingSendMessage = true
 					if hidden := strings.TrimSpace(stepText.String()); hidden != "" {
@@ -2056,9 +2056,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 							Content: hidden,
 						})
 					}
-					nudgeText := "[系统提示：你刚才没有调用 sendMessage 工具，用户看不到普通文本区域的内容。请立即调用 sendMessage 工具把给用户的完整回复发送出去。]"
+					nudgeText := fmt.Sprintf("[系统提示：你刚才没有调用 %s 工具，用户看不到普通文本区域的内容。请立即调用 %s 工具把给用户的完整回复发送出去。]", ToolNameSendMessage, ToolNameSendMessage)
 					if execCtx.SilentIfNoChange {
-						nudgeText = "[系统提示：你刚才没有调用 sendMessage 工具，用户看不到任何内容。如果需要向用户汇报，请立即调用 sendMessage 工具发送回复；如果本次巡检确无任何变化需要告知用户，请直接输出 <fairy_no_output/>。]"
+						nudgeText = fmt.Sprintf("[系统提示：你刚才没有调用 %s 工具，用户看不到任何内容。如果需要向用户汇报，请立即调用 %s 工具发送回复；如果本次巡检确无任何变化需要告知用户，请直接输出 <fairy_no_output/>。]", ToolNameSendMessage, ToolNameSendMessage)
 					}
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,

@@ -10,18 +10,18 @@ import (
 )
 
 const (
-	ToolNameSendMessage             = "sendMessage"
+	ToolNameSendMessage             = "send_message"
 	SourceKeyBuiltinSendMessage     = "builtin:send_message"
 	MaxSendMessagesPerTurn          = 8
 	MaxSendMessageNotificationRunes = 40
 )
 
 // ErrNoVisibleReplyDelivered is returned when a TurnExecutor run in SendMessageMode completes
-// (including its single automatic nudge retry) without delivering any visible bubble via sendMessage
+// (including its single automatic nudge retry) without delivering any visible bubble via send_message
 // and without matching a SilentIfNoChange no-output sentinel.
-var ErrNoVisibleReplyDelivered = errors.New("no visible reply delivered via sendMessage")
+var ErrNoVisibleReplyDelivered = errors.New("no visible reply delivered via send_message")
 
-// SendMessageBubbleInput carries a validated, sanitized sendMessage tool invocation to the host
+// SendMessageBubbleInput carries a validated, sanitized send_message tool invocation to the host
 // chat service for atomic DB persistence and SSE message_bubble emission.
 type SendMessageBubbleInput struct {
 	CallID              string
@@ -37,7 +37,7 @@ type SendMessageBubbleOutput struct {
 	BubbleIndex int
 }
 
-// SendMessageArgs is the strict JSON payload accepted by the sendMessage tool.
+// SendMessageArgs is the strict JSON payload accepted by the send_message tool.
 type SendMessageArgs struct {
 	Content             string `json:"content"`
 	NotificationSummary string `json:"notification_summary,omitempty"`
@@ -52,7 +52,7 @@ var (
 )
 
 // StripHiddenProtocolTags defensively strips internal Fairy protocol tags (<fairy_status>,
-// <fairy_notification>, <fairy_no_output/>) from a sendMessage content payload while preserving
+// <fairy_notification>, <fairy_no_output/>) from a send_message content payload while preserving
 // normal Markdown and HTML content.
 func StripHiddenProtocolTags(raw string) string {
 	if raw == "" {
@@ -68,7 +68,7 @@ func StripHiddenProtocolTags(raw string) string {
 }
 
 // SanitizeSendMessageNotificationSummary cleans an optional notification_summary passed to
-// sendMessage and enforces the <= 40 rune bound without Markdown, URLs, secrets, or filler.
+// send_message and enforces the <= 40 rune bound without Markdown, URLs, secrets, or filler.
 func SanitizeSendMessageNotificationSummary(raw string) string {
 	cleaned := SanitizeNotificationSummary(raw)
 	if cleaned == "" {
@@ -77,7 +77,7 @@ func SanitizeSendMessageNotificationSummary(raw string) string {
 	return truncateStatusRunes(cleaned, MaxSendMessageNotificationRunes)
 }
 
-// SendMessageToolDefinition returns the canonical V2.11 sendMessage tool JSON schema.
+// SendMessageToolDefinition returns the canonical V2.11 send_message tool JSON schema.
 func SendMessageToolDefinition() llm.ToolDefinition {
 	return llm.ToolDefinition{
 		Name:        ToolNameSendMessage,
@@ -101,7 +101,7 @@ func SendMessageToolDefinition() llm.ToolDefinition {
 }
 
 // SendMessageToolDescriptor returns the always-loaded, L0_SAFE, hidden-capsule descriptor
-// for sendMessage so it occupies canonical slot 0 without evicting existing core tools.
+// for send_message so it occupies canonical slot 0 without evicting existing core tools.
 func SendMessageToolDescriptor() ToolDescriptor {
 	return ToolDescriptor{
 		ID:               ToolNameSendMessage,
@@ -121,8 +121,8 @@ func SendMessageToolDescriptor() ToolDescriptor {
 	}
 }
 
-// SendMessageProvider registers the V2.11 sendMessage tool for models that support tool calling.
-// Non-FC models (Model.SupportsTools == false) never receive the sendMessage schema.
+// SendMessageProvider registers the V2.11 send_message tool for models that support tool calling.
+// Non-FC models (Model.SupportsTools == false) never receive the send_message schema.
 type SendMessageProvider struct{}
 
 func NewSendMessageProvider() *SendMessageProvider {
@@ -162,7 +162,7 @@ func (p *SendMessageProvider) InspectTool(_ context.Context, _ ExecutionContext,
 
 func (p *SendMessageProvider) Execute(_ context.Context, _ ExecutionContext, _ llm.ToolCall) (ToolExecutionResult, error) {
 	return ToolExecutionResult{
-		Content: `{"ok":false,"error":"send_message_unavailable","message":"当前会话未启用 sendMessage 工具模式。"}`,
+		Content: `{"ok":false,"error":"send_message_unavailable","message":"当前会话未启用 send_message 工具模式。"}`,
 		IsError: true,
 	}, nil
 }

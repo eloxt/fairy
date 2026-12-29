@@ -206,13 +206,13 @@ func TestV211_AdminSystemPrompt_RBAC_Validation_Pinning_ForceEffective_MultiRepl
 
 	// 2. Validation blocker: unknown placeholder -> 400 ERR_VALIDATION.
 	resp, raw = envA.doJSON(t, http.MethodPut, "/v1/admin/system-prompt", ownerToken, protocol.UpdateAdminSystemPromptRequest{
-		Template: "Hello {{bot_name}} with {{unknown_var}} and sendMessage",
+		Template: "Hello {{bot_name}} with {{unknown_var}} and send_message",
 	})
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), string(protocol.ErrValidation)) {
 		t.Fatalf("expected 400 ERR_VALIDATION for unknown placeholder, got %d %s", resp.StatusCode, raw)
 	}
 
-	// 3. Preview endpoint renders sample vars and flags soft warning when sendMessage guidance is omitted.
+	// 3. Preview endpoint renders sample vars and flags soft warning when send_message guidance is omitted.
 	resp, raw = envA.doJSON(t, http.MethodPost, "/v1/admin/system-prompt/preview", ownerToken, protocol.PreviewAdminSystemPromptRequest{
 		Template: "我是 {{bot_name}}，时区 {{timezone}}。",
 		BotName:  "测试小仙",
@@ -226,7 +226,7 @@ func TestV211_AdminSystemPrompt_RBAC_Validation_Pinning_ForceEffective_MultiRepl
 		t.Fatalf("unexpected rendered preview: %q", prev.Rendered)
 	}
 	if len(prev.Validation.Warnings) == 0 {
-		t.Fatalf("expected soft warning when sendMessage guidance is missing in preview")
+		t.Fatalf("expected soft warning when send_message guidance is missing in preview")
 	}
 
 	// 4. Open a conversation on Bot 1 (pins default template on its open topic segment).
@@ -261,7 +261,7 @@ func TestV211_AdminSystemPrompt_RBAC_Validation_Pinning_ForceEffective_MultiRepl
 	secretMarkerV1 := "SECRET_PROMPT_MARKER_V1_NEVER_LOG_IN_AUDIT"
 	expV0 := initial.Version
 	resp, raw = envA.doJSON(t, http.MethodPut, "/v1/admin/system-prompt", ownerToken, protocol.UpdateAdminSystemPromptRequest{
-		Template:         "你是 {{bot_name}}。标记：" + secretMarkerV1 + "。请通过 sendMessage 工具回复用户，并使用 <fairy_status> 汇报状态。",
+		Template:         "你是 {{bot_name}}。标记：" + secretMarkerV1 + "。请通过 send_message 工具回复用户，并使用 <fairy_status> 汇报状态。",
 		ApplyImmediately: false,
 		ExpectedVersion:  &expV0,
 	})
@@ -275,7 +275,7 @@ func TestV211_AdminSystemPrompt_RBAC_Validation_Pinning_ForceEffective_MultiRepl
 
 	// Optimistic lock mismatch (stale expected_version=0) -> 409 ERR_CONFLICT.
 	resp, raw = envA.doJSON(t, http.MethodPut, "/v1/admin/system-prompt", ownerToken, protocol.UpdateAdminSystemPromptRequest{
-		Template:        "stale update with sendMessage",
+		Template:        "stale update with send_message",
 		ExpectedVersion: &expV0,
 	})
 	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(raw), string(protocol.ErrConflict)) {
@@ -312,7 +312,7 @@ func TestV211_AdminSystemPrompt_RBAC_Validation_Pinning_ForceEffective_MultiRepl
 	markerV2 := "FORCE_EFFECTIVE_MARKER_V2"
 	expV1 := savedV1.Version
 	resp, raw = envA.doJSON(t, http.MethodPut, "/v1/admin/system-prompt", ownerToken, protocol.UpdateAdminSystemPromptRequest{
-		Template:         "你是 {{bot_name}}。强制生效：" + markerV2 + "。请调用 sendMessage 回复用户，并用 <fairy_status> 提示进度。",
+		Template:         "你是 {{bot_name}}。强制生效：" + markerV2 + "。请调用 send_message 回复用户，并用 <fairy_status> 提示进度。",
 		ApplyImmediately: true,
 		ExpectedVersion:  &expV1,
 	})

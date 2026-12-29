@@ -1,5 +1,5 @@
 -- =============================================================================
--- Fairy V2.11: sendMessage Multi-Bubble Turns & Admin Editable System Prompt
+-- Fairy V2.11: send_message Multi-Bubble Turns & Admin Editable System Prompt
 -- Idempotent DDL: no extension creation, no concurrent index builds, all constraints scoped to current_schema().
 -- =============================================================================
 

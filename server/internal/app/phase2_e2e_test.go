@@ -661,7 +661,7 @@ func TestPhase2_HTTP_SingleFlight_Stop_AndRetry(t *testing.T) {
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, callIdx int) llm.FakeStreamStep {
 		last := req.Messages[len(req.Messages)-1]
-		if last.Role == llm.RoleTool && last.ToolResult != nil && last.ToolResult.Name == "sendMessage" {
+		if last.Role == llm.RoleTool && last.ToolResult != nil && last.ToolResult.Name == "send_message" {
 			if partialAttempts.Load() == 1 {
 				return llm.FakeStreamStep{WaitOnCancel: true}
 			}
@@ -674,7 +674,7 @@ func TestPhase2_HTTP_SingleFlight_Stop_AndRetry(t *testing.T) {
 			if partialAttempts.Add(1) == 1 {
 				args, _ := json.Marshal(map[string]any{"content": "ChunkA "})
 				return llm.FakeStreamStep{
-					ToolCalls: []llm.ToolCall{{ID: "tc-partial-b1", Name: "sendMessage", Arguments: args}},
+					ToolCalls: []llm.ToolCall{{ID: "tc-partial-b1", Name: "send_message", Arguments: args}},
 					Usage:     llm.TokenUsage{InputTokens: 60, OutputTokens: 12},
 				}
 			}

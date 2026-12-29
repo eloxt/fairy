@@ -296,7 +296,7 @@ func TestToolBatchNeverSynthesizesToolStatus(t *testing.T) {
 
 func TestStatusTagParserSanitizesAndDropsMalformed(t *testing.T) {
 	if !IsSilentStatusTool(ToolNameSendMessage) {
-		t.Fatalf("expected sendMessage to be silent status tool")
+		t.Fatalf("expected send_message to be silent status tool")
 	}
 
 	// Sensitive tokens, URLs, and raw snake_case tool IDs must be dropped by SanitizeStatusText.

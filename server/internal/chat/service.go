@@ -263,6 +263,11 @@ func NewService(
 	return svc
 }
 
+// ToolRegistry exposes the service's registered tool registry for read-only catalog inspection.
+func (s *Service) ToolRegistry() *agent.ToolRegistry {
+	return s.registry
+}
+
 // SetClientToolsHub attaches the WebSocket client tools hub for live presence & cancellation.
 func (s *Service) SetClientToolsHub(hub ClientToolsHub) {
 	s.clientToolsHub = hub
@@ -1873,7 +1878,7 @@ func (s *Service) finishTurnResult(
 		if tracker.sendMessageMode {
 			totalBubbles := tracker.totalBubbleCount()
 			if totalBubbles == 0 {
-				// Stopped before any sendMessage bubble was emitted.
+				// Stopped before any send_message bubble was emitted.
 				hasRetained := hasReceiptToolTraces(result.ToolTraces) || len(result.UIBlocks) > 0 || len(result.TodoItems) > 0
 				if !hasRetained {
 					if anchorID := tracker.currentAnchorID(); anchorID != "" {
@@ -1946,7 +1951,7 @@ func (s *Service) finishTurnResult(
 				return
 			}
 
-			// >= 1 bubbles were already delivered via sendMessage: keep all bubbles completed & intact!
+			// >= 1 bubbles were already delivered via send_message: keep all bubbles completed & intact!
 			lastBubble, _ := tracker.resolveLastBubbleForFinalize(bgCtx)
 			tracker.finalizeDanglingCarrier(bgCtx, lastBubble)
 			var lastDTO *protocol.MessageDTO

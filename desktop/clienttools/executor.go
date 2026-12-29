@@ -166,6 +166,29 @@ func failResult(req protocol.WSToolInvokePayload, code, msg string) protocol.WST
 	}
 }
 
+var supportedToolNames = []string{
+	"screen_capture",
+	"clipboard_read",
+	"clipboard_write",
+	"open_resource",
+	"file_glob",
+	"file_grep",
+	"file_read",
+	"file_write",
+	"file_edit",
+	"shell_exec",
+	"shell_output",
+	"shell_kill",
+}
+
+// SupportedToolNames returns the authoritative read-only list of all local desktop client tool
+// names handled by Executor.Execute.
+func SupportedToolNames() []string {
+	out := make([]string, len(supportedToolNames))
+	copy(out, supportedToolNames)
+	return out
+}
+
 // Execute implements ToolInvokeHandler for WSClient.
 func (e *Executor) Execute(ctx context.Context, req protocol.WSToolInvokePayload, onProgress func(protocol.WSToolProgressPayload)) protocol.WSToolResultPayload {
 	if ctx.Err() != nil {

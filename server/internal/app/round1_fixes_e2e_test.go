@@ -1300,7 +1300,7 @@ func TestV42_RegenerateRouteReturns404AndRetryBroadcastsSuperseded(t *testing.T)
 	partialArgs, _ := json.Marshal(map[string]any{"content": "Partial output before upstream failure"})
 	fp := llm.NewFakeProvider(
 		llm.FakeStreamStep{
-			ToolCalls: []llm.ToolCall{{ID: "tc-v42-b1", Name: "sendMessage", Arguments: partialArgs}},
+			ToolCalls: []llm.ToolCall{{ID: "tc-v42-b1", Name: "send_message", Arguments: partialArgs}},
 			Usage:     llm.TokenUsage{InputTokens: 15, OutputTokens: 6},
 		},
 		llm.FakeStreamStep{

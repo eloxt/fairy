@@ -68,7 +68,7 @@ func TestSendMessageMode_SingleBubbleAndHiddenPlainText(t *testing.T) {
 	provider := newStepLLM(
 		func(req llm.StreamRequest) []llm.StreamChunk {
 			if len(req.Tools) == 0 || req.Tools[0].Name != ToolNameSendMessage {
-				t.Fatalf("expected sendMessage at tools[0], got %#v", req.Tools)
+				t.Fatalf("expected send_message at tools[0], got %#v", req.Tools)
 			}
 			return []llm.StreamChunk{
 				{Delta: "<fairy_status>正在整理回复</fairy_status>这段内部草稿绝对不能泄露给用户"},
@@ -130,13 +130,13 @@ func TestSendMessageMode_SingleBubbleAndHiddenPlainText(t *testing.T) {
 		t.Fatalf("expected 1 model-emitted status, got %#v", statuses)
 	}
 	if len(toolEvents) != 0 || len(res.ToolTraces) != 0 {
-		t.Fatalf("sendMessage must be 100%% invisible, got toolEvents=%v traces=%v", toolEvents, res.ToolTraces)
+		t.Fatalf("send_message must be 100%% invisible, got toolEvents=%v traces=%v", toolEvents, res.ToolTraces)
 	}
 	if len(delivered) != 1 {
 		t.Fatalf("expected 1 delivered bubble, got %d", len(delivered))
 	}
 	if delivered[0].Content != "你好，这是给用户看的正式回答！" {
-		t.Fatalf("expected hidden protocol tags stripped from sendMessage content, got %q", delivered[0].Content)
+		t.Fatalf("expected hidden protocol tags stripped from send_message content, got %q", delivered[0].Content)
 	}
 	if delivered[0].HasMoreToolWork {
 		t.Fatalf("expected HasMoreToolWork=false when no business tools in batch")
@@ -172,8 +172,8 @@ func TestSendMessageMode_ParallelPriorityDeliveryAndOriginalToolOrder(t *testing
 	}
 
 	provider := newStepLLM(
-		// Batch has business tool FIRST, sendMessage SECOND in toolCalls slice:
-		// sendMessage MUST still execute first, while RoleTool backfill MUST preserve [tc_ws, tc_sm] order!
+		// Batch has business tool FIRST, send_message SECOND in toolCalls slice:
+		// send_message MUST still execute first, while RoleTool backfill MUST preserve [tc_ws, tc_sm] order!
 		func(req llm.StreamRequest) []llm.StreamChunk {
 			return []llm.StreamChunk{
 				{ToolCall: &llm.ToolCall{ID: "tc_ws", Name: "web_search", Arguments: json.RawMessage(`{"query":"news"}`)}},
@@ -216,7 +216,7 @@ func TestSendMessageMode_ParallelPriorityDeliveryAndOriginalToolOrder(t *testing
 		t.Fatalf("expected 2 bubbles, got count=%d lastID=%q", res.SentBubbleCount, res.LastBubbleMessageID)
 	}
 	if len(execOrder) < 2 || execOrder[0] != "send:tc_sm" || execOrder[1] != "biz:tc_ws" {
-		t.Fatalf("expected sendMessage executed synchronously BEFORE web_search, got order=%v", execOrder)
+		t.Fatalf("expected send_message executed synchronously BEFORE web_search, got order=%v", execOrder)
 	}
 	if len(hasMoreFlags) != 2 || !hasMoreFlags[0] || hasMoreFlags[1] {
 		t.Fatalf("expected HasMoreToolWork=[true, false], got %v", hasMoreFlags)
@@ -290,10 +290,10 @@ func TestSendMessageMode_MaxEightBubblesCapAndEmptyRejection(t *testing.T) {
 		t.Fatalf("expected exactly %d bubbles delivered, got delivered=%d count=%d", MaxSendMessagesPerTurn, len(delivered), res.SentBubbleCount)
 	}
 	if !strings.Contains(emptyResult, "empty_content") {
-		t.Fatalf("expected empty_content rejection for blank/tag-only sendMessage, got %q", emptyResult)
+		t.Fatalf("expected empty_content rejection for blank/tag-only send_message, got %q", emptyResult)
 	}
 	if !strings.Contains(lastToolResult, "send_message_limit_reached") {
-		t.Fatalf("expected send_message_limit_reached for 9th sendMessage, got %q", lastToolResult)
+		t.Fatalf("expected send_message_limit_reached for 9th send_message, got %q", lastToolResult)
 	}
 }
 
@@ -303,7 +303,7 @@ func TestSendMessageMode_MissingSendMessageNudgeAndFallbackError(t *testing.T) {
 		var step2Msgs []llm.ChatMessage
 		provider := newStepLLM(
 			func(req llm.StreamRequest) []llm.StreamChunk {
-				return []llm.StreamChunk{{Delta: "我忘记调 sendMessage 了，答案是 42。"}, {Done: true}}
+				return []llm.StreamChunk{{Delta: "我忘记调 send_message 了，答案是 42。"}, {Done: true}}
 			},
 			func(req llm.StreamRequest) []llm.StreamChunk {
 				step2Msgs = append([]llm.ChatMessage(nil), req.Messages...)
@@ -330,7 +330,7 @@ func TestSendMessageMode_MissingSendMessageNudgeAndFallbackError(t *testing.T) {
 		if res.SentBubbleCount != 1 || len(delivered) != 1 || delivered[0] != "答案是 42。" {
 			t.Fatalf("unexpected delivered bubbles: %v (count=%d)", delivered, res.SentBubbleCount)
 		}
-		if len(step2Msgs) < 2 || step2Msgs[len(step2Msgs)-1].Role != llm.RoleUser || !strings.Contains(step2Msgs[len(step2Msgs)-1].Content, "sendMessage") {
+		if len(step2Msgs) < 2 || step2Msgs[len(step2Msgs)-1].Role != llm.RoleUser || !strings.Contains(step2Msgs[len(step2Msgs)-1].Content, "send_message") {
 			t.Fatalf("expected nudge user prompt on step 2, got %#v", step2Msgs)
 		}
 	})
@@ -444,7 +444,7 @@ func TestSendMessageMode_SilentNoOutputSkipsNudgeAndSendMessageWins(t *testing.T
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if res.SuppressedNoOutput {
-			t.Fatalf("SuppressedNoOutput must be false when sendMessage already delivered a bubble")
+			t.Fatalf("SuppressedNoOutput must be false when send_message already delivered a bubble")
 		}
 		if res.SentBubbleCount != 1 {
 			t.Fatalf("expected SentBubbleCount=1, got %d", res.SentBubbleCount)
@@ -481,7 +481,7 @@ func TestSendMessageMode_ForceFinalStepAllowsSendMessageWithoutToolChoiceNone(t 
 		func(req llm.StreamRequest) []llm.StreamChunk {
 			return []llm.StreamChunk{{ToolCall: &llm.ToolCall{ID: "tc_3", Name: "echo_tool", Arguments: json.RawMessage(`{"k":"v"}`)}}, {Done: true}}
 		},
-		// Step 4 (forceFinalStep): model calls both echo_tool (must be rejected) and sendMessage (must succeed!).
+		// Step 4 (forceFinalStep): model calls both echo_tool (must be rejected) and send_message (must succeed!).
 		func(req llm.StreamRequest) []llm.StreamChunk {
 			finalReq = req
 			return []llm.StreamChunk{
@@ -517,7 +517,7 @@ func TestSendMessageMode_ForceFinalStepAllowsSendMessageWithoutToolChoiceNone(t 
 		t.Fatalf("expected echo_tool rejected on forceFinalStep (3 executions total), got %d", bizExecCount)
 	}
 	if res.SentBubbleCount != 1 || len(delivered) != 1 || delivered[0] != "最终汇总结论。" {
-		t.Fatalf("expected sendMessage delivered on forceFinalStep, got count=%d delivered=%v", res.SentBubbleCount, delivered)
+		t.Fatalf("expected send_message delivered on forceFinalStep, got count=%d delivered=%v", res.SentBubbleCount, delivered)
 	}
 }
 

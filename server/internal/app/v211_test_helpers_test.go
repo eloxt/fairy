@@ -12,7 +12,7 @@ import (
 )
 
 // legacySendMessageShimProvider adapts pre-V2.11 FakeProvider fixtures (which emit plain assistant
-// text chunks when SupportsTools=true) to the V2.11 sendMessage tool contract, so legacy E2E tests
+// text chunks when SupportsTools=true) to the V2.11 send_message tool contract, so legacy E2E tests
 // exercise the real V2.11 SendMessageMode lifecycle end-to-end without changing their step counts
 // or weakening any assertions. New V2.11 tests register raw llm.FakeProvider directly.
 type legacySendMessageShimProvider struct {

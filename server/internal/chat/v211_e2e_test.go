@@ -243,7 +243,7 @@ func TestV211_MultiBubbleSendMessage_InvisibleToToolsAndSteps(t *testing.T) {
 		case protocol.SSEEventToolStart, protocol.SSEEventToolEnd:
 			raw, _ := json.Marshal(ev.Data)
 			if strings.Contains(string(raw), agent.ToolNameSendMessage) {
-				t.Fatalf("AC #2 violated: sendMessage leaked into tool SSE event %s: %s", ev.Event, string(raw))
+				t.Fatalf("AC #2 violated: send_message leaked into tool SSE event %s: %s", ev.Event, string(raw))
 			}
 		case protocol.SSEEventMessageBubble:
 			raw, _ := json.Marshal(ev.Data)
@@ -313,7 +313,7 @@ func TestV211_MultiBubbleSendMessage_InvisibleToToolsAndSteps(t *testing.T) {
 		}
 		for _, trace := range m.ToolTraces {
 			if trace.ToolName == agent.ToolNameSendMessage {
-				t.Fatalf("sendMessage leaked into ToolTraces of %s", m.ID)
+				t.Fatalf("send_message leaked into ToolTraces of %s", m.ID)
 			}
 		}
 		stepsMap, err := st.ListMessageToolStepsByAssistantIDs(ctx, "user-1", bot1.ID, []string{m.ID})
@@ -325,7 +325,7 @@ func TestV211_MultiBubbleSendMessage_InvisibleToToolsAndSteps(t *testing.T) {
 			resultsRaw, _ := json.Marshal(step.ToolResults)
 			if strings.Contains(string(callsRaw), agent.ToolNameSendMessage) ||
 				strings.Contains(string(resultsRaw), agent.ToolNameSendMessage) {
-				t.Fatalf("AC #2 violated: sendMessage leaked into message_tool_steps of %s: calls=%s results=%s", m.ID, string(callsRaw), string(resultsRaw))
+				t.Fatalf("AC #2 violated: send_message leaked into message_tool_steps of %s: calls=%s results=%s", m.ID, string(callsRaw), string(resultsRaw))
 			}
 		}
 	}
@@ -421,7 +421,7 @@ func TestV211_MissingSendMessage_NudgeRecoveryAndFailure(t *testing.T) {
 		ctx := context.Background()
 		resp, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
 			ClientMsgID: uuid.NewString(),
-			Content:     "一直不调 sendMessage",
+			Content:     "一直不调 send_message",
 		})
 		if err != nil {
 			t.Fatalf("SendMessage: %v", err)
@@ -831,7 +831,7 @@ func TestV211_NonFCDowngrade_StreamsDeltaLazilyWithoutPlaceholder(t *testing.T) 
 
 func TestV211_NotificationSummaryPriority(t *testing.T) {
 	if got := resolveTurnNotificationSummary("明确摘要", "标签摘要", "正文内容"); got != "明确摘要" {
-		t.Fatalf("expected sendMessage summary priority, got %q", got)
+		t.Fatalf("expected send_message summary priority, got %q", got)
 	}
 	if got := resolveTurnNotificationSummary("", "标签摘要", "正文内容"); got != "标签摘要" {
 		t.Fatalf("expected tag summary fallback, got %q", got)

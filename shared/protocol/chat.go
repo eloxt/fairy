@@ -165,7 +165,7 @@ type SendMessageResponse struct {
 }
 
 // HasAssistantMessage reports whether AssistantMessage carries a real persisted message.
-// In V2.11 sendMessage mode, SendMessage no longer pre-creates an empty placeholder so
+// In V2.11 send_message mode, SendMessage no longer pre-creates an empty placeholder so
 // AssistantMessage is zero-valued (omitted on the wire via omitzero).
 func (r SendMessageResponse) HasAssistantMessage() bool {
 	return strings.TrimSpace(r.AssistantMessage.ID) != ""

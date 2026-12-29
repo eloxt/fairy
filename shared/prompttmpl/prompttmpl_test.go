@@ -27,7 +27,7 @@ func TestDefaultSystemPromptTemplate_ZeroBlockersZeroWarnings(t *testing.T) {
 	// Verify key Appendix A phrases & all 3 default placeholders appear.
 	for _, needle := range []string{
 		"You are {{bot_name}}, a warm, concise, and capable personal AI assistant.",
-		"[消息输出规范（sendMessage）]",
+		"[消息输出规范（send_message）]",
 		"[实时状态提示协议（<fairy_status>）]",
 		"## Active Assistant\nName: {{bot_name}}",
 		"## Current Local Date\n{{local_date}}",

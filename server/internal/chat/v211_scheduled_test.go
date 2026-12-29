@@ -137,7 +137,7 @@ func TestV211_ScheduledTurn_MultiBubbleAndNotificationPreview(t *testing.T) {
 		t.Fatalf("unexpected scheduled turn result: %+v", res)
 	}
 	if res.Preview != "早报：晴朗且有2场会议" || utf8.RuneCountInString(res.Preview) > 40 {
-		t.Fatalf("expected Preview from sendMessage notification_summary, got %q", res.Preview)
+		t.Fatalf("expected Preview from send_message notification_summary, got %q", res.Preview)
 	}
 
 	msgs, _, _, err := st.ListMessages(ctx, store.MessageListFilter{

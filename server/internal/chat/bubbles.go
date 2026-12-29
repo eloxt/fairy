@@ -11,7 +11,7 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-// filterSendMessageToolSteps strips V2.11 sendMessage tool calls and their paired tool results
+// filterSendMessageToolSteps strips V2.11 send_message tool calls and their paired tool results
 // before persisting cross-turn trajectories into message_tool_steps. Empty steps are omitted and
 // remaining steps are re-indexed sequentially starting at 1.
 func filterSendMessageToolSteps(steps []store.MessageToolStep) []store.MessageToolStep {
@@ -58,7 +58,7 @@ func filterSendMessageToolSteps(steps []store.MessageToolStep) []store.MessageTo
 }
 
 // resolveTurnNotificationSummary resolves the <=40-rune plain-text notification summary
-// with priority: last sendMessage.notification_summary > <fairy_notification> > last bubble body.
+// with priority: last send_message.notification_summary > <fairy_notification> > last bubble body.
 func resolveTurnNotificationSummary(lastSendSummary, resultNotifSummary, lastBubbleContent string) string {
 	if s := agent.SanitizeSendMessageNotificationSummary(lastSendSummary); s != "" {
 		return s
