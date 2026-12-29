@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/syntax"
 
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -147,6 +149,8 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 		"ungroupedHairline":       ungroupedHairlineColor(),
 		"dragDashedBorderColor":   dragDashedBorderColor(),
 		"resizerHoverColor":       resizerHoverColor(),
+		"messageSideIconColor":    messageSideIconColor(),
+		"diffCommentColor":        syntaxTokenColor(syntax.TokenComment, s.Color{}),
 		"insetGroupBgColor":       insetGroupBgColor(),
 		"insetGroupBorderColor":   insetGroupBorderColor(),
 		"insetRowHoverColor":      insetRowHoverColor(),
@@ -207,8 +211,10 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 	assertLightDarkHex(t, "textTertiaryColor", textTertiaryColor(), "#8E8E8E", "#737373")
 	assertLightDarkHex(t, "sectionHeaderTextColor", sectionHeaderTextColor(), "#666666", "#8F8F8F")
 	assertLightDarkHex(t, "sectionHeaderHoverColor", sectionHeaderHoverColor(), "#333333", "#D4D4D4")
-	assertLightDarkHex(t, "dragDashedBorderColor", dragDashedBorderColor(), "#C8C8C8", "#404040")
-	assertLightDarkHex(t, "resizerHoverColor", resizerHoverColor(), "#C8C8C8", "#454545")
+	assertLightDarkHex(t, "dragDashedBorderColor", dragDashedBorderColor(), "#C8C8C8", "#424242")
+	assertLightDarkHex(t, "resizerHoverColor", resizerHoverColor(), "#C8C8C8", "#4A4A4A")
+	assertLightDarkHex(t, "messageSideIconColor", messageSideIconColor(), "#8E8E8E", "#808080")
+	assertLightDarkHex(t, "diffCommentColor", syntaxTokenColor(syntax.TokenComment, s.Color{}), "#737373", "#9E9E9E")
 	assertLightDarkHex(t, "insetGroupBgColor", insetGroupBgColor(), "#F6F6F6", "#242424")
 	assertLightDarkHex(t, "insetSelectedBgColor", insetSelectedBgColor(), "#FFFFFF", "#323232")
 	assertLightDarkHex(t, "mutedBadgeTextColor", mutedBadgeTextColor(), "#555555", "#A8A8A8")
@@ -220,6 +226,167 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 	// 11-color bot presets preserved untouched
 	if len(botColorPresets) != 11 {
 		t.Fatalf("expected 11 preserved botColorPresets, got %d", len(botColorPresets))
+	}
+}
+
+func assertExactRGBA(t *testing.T, name string, got, want s.Color) {
+	t.Helper()
+	if got.R != want.R || got.G != want.G || got.B != want.B || got.A != want.A {
+		t.Errorf("color %s = RGBA(%d,%d,%d,%d), want RGBA(%d,%d,%d,%d)",
+			name, got.R, got.G, got.B, got.A, want.R, want.G, want.B, want.A)
+	}
+}
+
+func TestDesktopNeutralTheme_IgnoresSystemAccentPreservesAccessibilityPrefs(t *testing.T) {
+	prefs := ui.Preferences{
+		Accent:    s.Hex("#007AFF"),
+		TextScale: 1.1,
+	}
+
+	for _, tc := range []struct {
+		name              string
+		buildLight        func(ui.Preferences) *ui.Theme
+		buildDark         func(ui.Preferences) *ui.Theme
+		baseFontSize      float32
+	}{
+		{"macOS", buildMacLightTheme, buildMacDarkTheme, 13},
+		{"Windows", buildWinLightTheme, buildWinDarkTheme, 13.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := tc.buildLight(prefs)
+			d := tc.buildDark(prefs)
+
+			// OS Accent (#007AFF) MUST NOT override brand emerald Accent or pure neutral Selection/Focus.
+			assertExactRGBA(t, "Light.Selection", l.Selection, s.RGBA(0, 0, 0, 0.12))
+			assertExactRGBA(t, "Light.Focus", l.Focus, s.RGBA(0, 0, 0, 0.22))
+			assertExactHex(t, "Light.Accent", l.Accent, "#169A56")
+			assertExactHex(t, "Light.AccentHover", l.AccentHover, "#13874B")
+			assertExactHex(t, "Light.AccentPressed", l.AccentPressed, "#0F7440")
+			assertZeroChromaColor(t, "Light.Selection", l.Selection)
+			assertZeroChromaColor(t, "Light.Focus", l.Focus)
+
+			assertExactRGBA(t, "Dark.Selection", d.Selection, s.RGBA(255, 255, 255, 0.18))
+			assertExactRGBA(t, "Dark.Focus", d.Focus, s.RGBA(255, 255, 255, 0.28))
+			assertExactHex(t, "Dark.Accent", d.Accent, "#169A56")
+			assertExactHex(t, "Dark.AccentHover", d.AccentHover, "#1CB265")
+			assertExactHex(t, "Dark.AccentPressed", d.AccentPressed, "#128449")
+			assertZeroChromaColor(t, "Dark.Selection", d.Selection)
+			assertZeroChromaColor(t, "Dark.Focus", d.Focus)
+
+			// TextScale accessibility preference MUST still apply cleanly.
+			wantFont := tc.baseFontSize * 1.1
+			if math.Abs(float64(l.FontSize-wantFont)) > 0.05 {
+				t.Errorf("Light.FontSize = %.3f, want %.3f (TextScale=1.1)", l.FontSize, wantFont)
+			}
+			if math.Abs(float64(d.FontSize-wantFont)) > 0.05 {
+				t.Errorf("Dark.FontSize = %.3f, want %.3f (TextScale=1.1)", d.FontSize, wantFont)
+			}
+
+			// HighContrast accessibility preference must still strengthen theme without leaking system accent.
+			hcPrefs := ui.Preferences{
+				Accent:       s.Hex("#007AFF"),
+				HighContrast: true,
+				TextScale:    1.1,
+			}
+			lHC := tc.buildLight(hcPrefs)
+			dHC := tc.buildDark(hcPrefs)
+			assertExactHex(t, "LightHC.Accent", lHC.Accent, "#169A56")
+			assertExactHex(t, "DarkHC.Accent", dHC.Accent, "#169A56")
+			assertZeroChromaColor(t, "LightHC.Selection", lHC.Selection)
+			assertZeroChromaColor(t, "DarkHC.Selection", dHC.Selection)
+		})
+	}
+}
+
+func TestHeadlessQuickChatPanel_MountsV54NeutralTheme(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	now := time.Now().UTC()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "u-qc-theme",
+		Email:    "qc@fairy.test",
+		Nickname: "Zane",
+		Role:     protocol.RoleUser,
+		Status:   protocol.UserStatusActive,
+	})
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-qc-theme", Name: "Fairy", AvatarIcon: "spark", AvatarColor: "emerald", IsDefault: true, LastMessageAt: &now},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+	sh.QuickChat.BotID.Set("bot-1")
+	sh.QuickChat.Pinned.Set(true)
+	_ = sh.App.SetAppearance("light")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderQuickChatPanel(sh, sh.QuickChat)
+	}, 640, 260)
+	tt.Frame()
+
+	if uiCtx == nil || uiCtx.Theme() == nil {
+		t.Fatalf("QuickChat panel failed to mount ui.Theme")
+	}
+
+	// 1. Light mode
+	lt := uiCtx.Theme()
+	if lt.Dark {
+		t.Fatalf("expected Light theme on Appearance=light")
+	}
+	assertExactHex(t, "QuickChat.Light.Accent", lt.Accent, "#169A56")
+	assertExactHex(t, "QuickChat.Light.Surface", lt.Surface, "#F4F4F4")
+	assertExactHex(t, "QuickChat.Light.Background", lt.Background, "#FFFFFF")
+	assertExactRGBA(t, "QuickChat.Light.Selection", lt.Selection, s.RGBA(0, 0, 0, 0.12))
+	assertExactRGBA(t, "QuickChat.Light.Focus", lt.Focus, s.RGBA(0, 0, 0, 0.22))
+	assertZeroChromaColor(t, "QuickChat.Light.Selection", lt.Selection)
+	assertZeroChromaColor(t, "QuickChat.Light.Focus", lt.Focus)
+
+	// 2. Dark mode via sh.App.Appearance signal
+	_ = sh.App.SetAppearance("dark")
+	tt.SetDark(true)
+	tt.Frame()
+
+	dt := uiCtx.Theme()
+	if !dt.Dark {
+		t.Fatalf("expected Dark theme on Appearance=dark")
+	}
+	assertExactHex(t, "QuickChat.Dark.Accent", dt.Accent, "#169A56")
+	assertExactHex(t, "QuickChat.Dark.Surface", dt.Surface, "#1C1C1C")
+	assertExactHex(t, "QuickChat.Dark.Background", dt.Background, "#141414")
+	assertExactRGBA(t, "QuickChat.Dark.Selection", dt.Selection, s.RGBA(255, 255, 255, 0.18))
+	assertExactRGBA(t, "QuickChat.Dark.Focus", dt.Focus, s.RGBA(255, 255, 255, 0.28))
+	assertZeroChromaColor(t, "QuickChat.Dark.Selection", dt.Selection)
+	assertZeroChromaColor(t, "QuickChat.Dark.Focus", dt.Focus)
+
+	// 3. Auto mode follows system dark/light toggle
+	_ = sh.App.SetAppearance("auto")
+	tt.SetDark(false)
+	tt.Frame()
+	if uiCtx.Theme().Dark {
+		t.Fatalf("expected Auto+Light to resolve Light theme")
+	}
+	assertExactHex(t, "QuickChat.AutoLight.Surface", uiCtx.Theme().Surface, "#F4F4F4")
+
+	tt.SetDark(true)
+	tt.Frame()
+	if !uiCtx.Theme().Dark {
+		t.Fatalf("expected Auto+Dark to resolve Dark theme")
+	}
+	assertExactHex(t, "QuickChat.AutoDark.Surface", uiCtx.Theme().Surface, "#1C1C1C")
+
+	// 4. Reactive hygiene: zero OwnedWrites / Untracked / StaticEffects
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("QuickChat panel unexpected OwnedWrites (%d): %s", len(ow), fmt.Sprint(ow))
+	}
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("QuickChat panel unexpected Untracked (%d): %s", len(ut), fmt.Sprint(ut))
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("QuickChat panel unexpected StaticEffects (%d): %s", len(se), fmt.Sprint(se))
 	}
 }
 

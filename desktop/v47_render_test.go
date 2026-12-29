@@ -272,7 +272,7 @@ func TestHeadlessV47AuthZeroCardZeroTabZeroServerURL(t *testing.T) {
 		renderRootView(sh)
 	}, 1200, 800)
 
-	// Verify pure flat Light (#FFFFFF) & Dark (#1E1E24) zero-card canvas (no card container box)
+	// Verify pure flat Light (#FFFFFF) & Dark (#141414) zero-card canvas (no card container box)
 	_ = app.SetAppearance("light")
 	uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
 	tt.Frame()

@@ -1600,7 +1600,7 @@ func renderSideMessageActions(
 	if isUser {
 		sideAlign = s.End
 	}
-	iconDefaultCol := s.LightDark(s.Hex("#8C8C8C"), s.Hex("#7A7A7A"))
+	iconDefaultCol := messageSideIconColor()
 
 	ui.Column().Style(
 		s.NoShrink(true),

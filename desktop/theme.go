@@ -541,6 +541,9 @@ func buildV4LightTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 		t.Radius = 8
 		t.FontSize = 13.5
 	}
+	// Preserve accessibility preferences (HighContrast, TextScale, etc.) while preventing
+	// OS system accent colors from overwriting Fairy's brand emerald Accent & pure neutral Selection/Focus.
+	prefs.Accent = s.Color{}
 	return t.WithPreferences(prefs)
 }
 
@@ -572,6 +575,7 @@ func buildV4DarkTheme(prefs ui.Preferences, isMac bool) *ui.Theme {
 		t.Radius = 8
 		t.FontSize = 13.5
 	}
+	prefs.Accent = s.Color{}
 	return t.WithPreferences(prefs)
 }
 
@@ -755,11 +759,15 @@ func dragSectionTintColor() s.Color {
 }
 
 func dragDashedBorderColor() s.Color {
-	return s.LightDark(s.Hex("#C8C8C8"), s.Hex("#404040"))
+	return s.LightDark(s.Hex("#C8C8C8"), s.Hex("#424242"))
 }
 
 func resizerHoverColor() s.Color {
-	return s.LightDark(s.Hex("#C8C8C8"), s.Hex("#454545"))
+	return s.LightDark(s.Hex("#C8C8C8"), s.Hex("#4A4A4A"))
+}
+
+func messageSideIconColor() s.Color {
+	return s.LightDark(s.Hex("#8E8E8E"), s.Hex("#808080"))
 }
 
 func resizerDragBlueColor() s.Color {

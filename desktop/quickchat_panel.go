@@ -1054,8 +1054,15 @@ func truncateQuickChatRunes(str string, maxRunes int) string {
 }
 
 // renderQuickChatPanel renders the complete V2.5-B QuickChat floating panel UI
-// strictly adhering to V5.2 Light/Dark tokens and MyGo reactive safety (0 render writes).
+// strictly adhering to V5.4 Light/Dark tokens and MyGo reactive safety (0 render writes).
 func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
+	ctx := ui.Current()
+	ui.Effect(func() {
+		if ctx != nil {
+			applyAppearanceTheme(ctx, sh)
+		}
+	})
+
 	// Sync explicit height when composer line count changes (never inside render closures).
 	linesMemo := ui.NewMemo(func() int {
 		return quickchat.EstimateInputLines(m.InputText.Get())
