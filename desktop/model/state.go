@@ -626,6 +626,8 @@ type AppState struct {
 	cachedConnectionsOverview *protocol.ConnectionsOverviewResponse
 	cachedBotConnectors       map[string][]protocol.BotConnectorItemDTO
 	cachedBotMCPServers       map[string]protocol.BotMCPServersResponse
+	botMCPLoadInFlight        map[string]int
+	botMCPLoadSeq             map[string]uint64
 	approvalInFlight          map[string]bool
 	approvalStopInFlight      map[string]bool
 	approvalTerminal          map[string]bool
@@ -811,6 +813,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		draftGen:                  make(map[string]uint64),
 		cachedBotConnectors:       make(map[string][]protocol.BotConnectorItemDTO),
 		cachedBotMCPServers:       make(map[string]protocol.BotMCPServersResponse),
+		botMCPLoadInFlight:        make(map[string]int),
+		botMCPLoadSeq:             make(map[string]uint64),
 		approvalInFlight:          make(map[string]bool),
 		approvalStopInFlight:      make(map[string]bool),
 		approvalTerminal:          make(map[string]bool),
@@ -3153,13 +3157,17 @@ func (s *AppState) loadBotConversation(ctx context.Context, botID string, autoAt
 				}
 			}
 			v211Active := false
-			if len(reconciled) > 0 {
-				tail := reconciled[len(reconciled)-1]
+			for i := len(reconciled) - 1; i >= 0; i-- {
+				tail := reconciled[i]
+				if tail.Role == protocol.MessageRoleSystemEvent {
+					continue
+				}
 				if tail.Role == protocol.MessageRoleUser {
 					v211Active = true
 				} else if tail.Role == protocol.MessageRoleAssistant && tail.RunID != nil && *tail.RunID == activeRunID {
 					v211Active = true
 				}
+				break
 			}
 			if asstID == "" && !v211Active {
 				b.ActiveRunID = nil
@@ -4174,6 +4182,9 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 	}
 	s.clearBotAttachmentCacheLocked(botID)
 	delete(s.cachedBotConnectors, botID)
+	delete(s.cachedBotMCPServers, botID)
+	delete(s.botMCPLoadInFlight, botID)
+	delete(s.botMCPLoadSeq, botID)
 	nextScheds := s.removeBotSchedulesLocked(botID)
 	nextSchedMeta := CloneScheduleMetaMap(s.cachedScheduleMeta)
 	nextSchedSends := CloneScheduledSendMap(s.cachedScheduledSends)

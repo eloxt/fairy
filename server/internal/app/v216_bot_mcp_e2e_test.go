@@ -9,8 +9,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -160,10 +162,34 @@ func TestV216_E2E_BotExclusiveMCP_HTTPRoutesIsolationQuotaAndDeleteCascade(t *te
 		t.Fatalf("defaultBot must NOT see Bot A's exclusive tool bota_secret_lookup, got %s", toolsDefault)
 	}
 
-	// 6. Deleting Bot A cascades deletion of its exclusive MCP & frees unified quota.
+	// 6. Deleting Bot A cascades deletion of its exclusive MCP, frees unified quota,
+	//    and (P2-9) broadcasts UserEventConnectionUpdated with BotID.
+	sub, err := env.bus.Subscribe(context.Background(), realtime.UserEventsChannel(botA.UserID))
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+	evCh := sub.Messages()
+
 	resp, raw = env.doJSON(t, http.MethodDelete, "/v1/bots/"+botA.ID, token, nil)
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
 		t.Fatalf("delete botA: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	gotConnUpdated := false
+	deadline := time.After(time.Second)
+	for !gotConnUpdated {
+		select {
+		case rawEv := <-evCh:
+			var ev struct {
+				Event string                              `json:"event"`
+				Data  protocol.ConnectionUpdatedEventData `json:"data"`
+			}
+			if json.Unmarshal(rawEv, &ev) == nil && ev.Event == string(protocol.UserEventConnectionUpdated) && ev.Data.BotID == botA.ID {
+				gotConnUpdated = true
+			}
+		case <-deadline:
+			t.Fatalf("P2-9: expected UserEventConnectionUpdated with BotID=%s after DeleteBot with exclusive MCP", botA.ID)
+		}
 	}
 	resp, raw = env.doJSON(t, http.MethodGet, "/v1/connectors", token, nil)
 	if resp.StatusCode != http.StatusOK {

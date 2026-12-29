@@ -707,6 +707,8 @@ func (s *AppState) clearConnectionsCacheLocked() {
 	s.cachedConnectionsOverview = nil
 	s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
 	s.cachedBotMCPServers = make(map[string]protocol.BotMCPServersResponse)
+	s.botMCPLoadInFlight = make(map[string]int)
+	s.botMCPLoadSeq = make(map[string]uint64)
 	s.approvalInFlight = make(map[string]bool)
 	s.approvalStopInFlight = make(map[string]bool)
 	s.approvalTerminal = make(map[string]bool)
@@ -1051,6 +1053,9 @@ func (s *AppState) LoadBotMCPServers(ctx context.Context, botID string) (protoco
 	}
 	authGen := s.currentAuthGen()
 	uid, gen := s.currentConnGen()
+	if uid == "" || s.Client == nil {
+		return protocol.BotMCPServersResponse{}, nil
+	}
 	bs := s.BotState(botID)
 
 	if s.isOffline() {
@@ -1069,11 +1074,56 @@ func (s *AppState) LoadBotMCPServers(ctx context.Context, botID string) (protoco
 		defer cancelReq()
 	}
 
+	s.mu.Lock()
+	if s.cachedUserID != uid || s.connCacheGen != gen || s.authGen != authGen {
+		s.mu.Unlock()
+		return protocol.BotMCPServersResponse{}, nil
+	}
+	if s.botMCPLoadInFlight == nil {
+		s.botMCPLoadInFlight = make(map[string]int)
+	}
+	if s.botMCPLoadSeq == nil {
+		s.botMCPLoadSeq = make(map[string]uint64)
+	}
+	s.botMCPLoadInFlight[botID]++
+	loadSeq := s.botMCPLoadSeq[botID] + 1
+	s.botMCPLoadSeq[botID] = loadSeq
+	wasIdle := s.botMCPLoadInFlight[botID] == 1
+	s.mu.Unlock()
+
+	if wasIdle && bs != nil && bs.BotMCPLoading != nil {
+		s.dispatch(func() {
+			if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, gen) {
+				return
+			}
+			bs.BotMCPLoading.Set(true)
+		})
+	}
+	defer func() {
+		s.mu.Lock()
+		if s.botMCPLoadInFlight[botID] > 0 {
+			s.botMCPLoadInFlight[botID]--
+		}
+		stillLoading := s.botMCPLoadInFlight[botID] > 0
+		s.mu.Unlock()
+		if !stillLoading && bs != nil && bs.BotMCPLoading != nil {
+			s.dispatch(func() {
+				if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, gen) {
+					return
+				}
+				bs.BotMCPLoading.Set(false)
+			})
+		}
+	}()
+
 	resp, err := s.Client.ListBotMCPServers(reqCtx, botID)
 	if err != nil {
 		return protocol.BotMCPServersResponse{}, err
 	}
-	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, gen) {
+	s.mu.RLock()
+	latest := s.botMCPLoadSeq[botID] == loadSeq
+	s.mu.RUnlock()
+	if !latest || !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, gen) {
 		return resp, nil
 	}
 	s.applyBotMCPServers(uid, gen, botID, bs, resp)

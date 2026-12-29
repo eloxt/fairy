@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -351,5 +352,161 @@ func TestV216_BotMCPServersCRUDQuotaCrossRefreshAndAccountIsolation(t *testing.T
 	app.Logout(ctx, false)
 	if _, ok := app.CachedBotMCPServers("bot-1"); ok {
 		t.Fatalf("expected CachedBotMCPServers cleared on Logout")
+	}
+}
+
+func TestV216_R1P13_LoadBotHistoryTrailingSystemEventPreservesActiveRunAndAttachesSSE(t *testing.T) {
+	runID := "run-active-p13"
+	botID := "bot-p13"
+	now := time.Now().UTC()
+	var sseAttached atomic.Int32
+	sseDone := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bots/"+botID+"/messages":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ListMessagesResponse{
+				Messages: []protocol.MessageDTO{
+					{ID: "m-u1", BotID: botID, UserID: "u-1", Seq: 1, Role: protocol.MessageRoleUser, Content: "请帮我加一个喝水提醒", Status: protocol.MessageStatusCompleted, CreatedAt: now},
+					{
+						ID: "m-sys1", BotID: botID, UserID: "u-1", Seq: 2, Role: protocol.MessageRoleSystemEvent,
+						Content: "已设置提醒：喝水", Status: protocol.MessageStatusCompleted, CreatedAt: now.Add(time.Second),
+						SystemEvent: &protocol.SystemEventDTO{Type: protocol.SystemEventScheduleChanged, Action: protocol.ScheduleEventCreated, ScheduleID: "sc-1", Title: "喝水"},
+					},
+				},
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runs/"+runID+"/stream":
+			sseAttached.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-sseDone:
+			case <-r.Context().Done():
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/memories":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ListMemoriesResponse{}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bots/"+botID+"/mcp-servers":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.BotMCPServersResponse{}))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer func() {
+		close(sseDone)
+		srv.Close()
+	}()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "v216_p13.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sec := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-p13", sec, srv.Client())
+	app := NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Status: protocol.UserStatusActive})
+	app.SetBots([]protocol.BotDTO{{ID: botID, UserID: "u-1", Name: "Fairy", ActiveRunID: &runID}})
+
+	if err := app.LoadBotConversation(context.Background(), botID); err != nil {
+		t.Fatalf("LoadBotConversation: %v", err)
+	}
+	botAfter := app.BotByID(botID)
+	if botAfter == nil || botAfter.ActiveRunID == nil || *botAfter.ActiveRunID != runID {
+		t.Fatalf("P1-3: ActiveRunID must be preserved when trailing message is system_event, got %+v", botAfter)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sseAttached.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sseAttached.Load() == 0 {
+		t.Fatalf("P1-3: expected AttachRunStream to connect SSE for active run %s", runID)
+	}
+}
+
+func TestV216_R1P16_LoadBotMCPServersLoadingToggleAndRemoveBotCacheCleanup(t *testing.T) {
+	botID := "bot-p16"
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bots/"+botID+"/mcp-servers":
+			entered <- struct{}{}
+			<-release
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.BotMCPServersResponse{
+				Servers: []protocol.MCPServerDTO{
+					{ID: "bm-1", Scope: protocol.MCPScopeBot, BotID: &botID, Name: "专属连接", EndpointURL: "https://bot.example/mcp", IsEnabled: true},
+				},
+				PersonalPolicy:     protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 5},
+				TotalPersonalCount: 1,
+			}))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/bots/"+botID:
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{"deleted": true}))
+		default:
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "v216_p16.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	sec := NewMemorySecretStore()
+	client := NewClient(srv.URL, "dev-p16", sec, srv.Client())
+	app := NewAppState(st, client, sec)
+	t.Cleanup(app.Shutdown)
+
+	ctx := context.Background()
+	app.SetCurrentUser(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Status: protocol.UserStatusActive})
+	app.SetBots([]protocol.BotDTO{
+		{ID: "bot-default", UserID: "u-1", Name: "Fairy", IsDefault: true},
+		{ID: botID, UserID: "u-1", Name: "自定义助手"},
+	})
+	bs := app.BotState(botID)
+	if bs.BotMCPLoading.Peek() {
+		t.Fatalf("expected initial BotMCPLoading=false")
+	}
+
+	// Launch two concurrent loads -> BotMCPLoading must become true while in flight and return false only after both complete.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			defer wg.Done()
+			_, _ = app.LoadBotMCPServers(ctx, botID)
+		}()
+	}
+	<-entered
+	<-entered
+	if !bs.BotMCPLoading.Peek() {
+		t.Fatalf("P1-6: expected BotMCPLoading=true while LoadBotMCPServers is in flight")
+	}
+	close(release)
+	wg.Wait()
+	if bs.BotMCPLoading.Peek() {
+		t.Fatalf("P1-6: expected BotMCPLoading=false after LoadBotMCPServers completes")
+	}
+	if cached, ok := app.CachedBotMCPServers(botID); !ok || len(cached.Servers) != 1 {
+		t.Fatalf("expected CachedBotMCPServers populated, got ok=%v cached=%+v", ok, cached)
+	}
+
+	// Deleting the bot must clear cachedBotMCPServers[botID].
+	if err := app.DeleteBot(ctx, botID); err != nil {
+		t.Fatalf("DeleteBot: %v", err)
+	}
+	if _, ok := app.CachedBotMCPServers(botID); ok {
+		t.Fatalf("P1-6: expected removeBotLocal to delete cachedBotMCPServers[%s]", botID)
 	}
 }

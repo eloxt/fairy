@@ -105,6 +105,7 @@ type MessageListFilter struct {
 	AroundSeq       *int64
 	Limit           int
 	ExcludeStatuses []protocol.MessageStatus
+	ExcludeRoles    []protocol.MessageRole
 }
 
 type MessageSearchHit struct {

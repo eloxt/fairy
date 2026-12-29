@@ -2248,6 +2248,9 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 	if err != nil {
 		return "", nil, nil, nil, false, nil, false, err
 	}
+	if quoted.Role == protocol.MessageRoleSystemEvent {
+		return "", nil, nil, nil, false, nil, false, nil
+	}
 
 	quotedAttMap, _ := a.store.ListAttachmentsByMessageIDs(ctx, userID, []string{quoted.ID})
 	quotedAtts := quotedAttMap[quoted.ID]

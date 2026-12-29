@@ -98,7 +98,11 @@ func (m *MemoryStore) CreateMessage(_ context.Context, msg Message) (Message, er
 	if msg.Role == protocol.MessageRoleSystemEvent {
 		msg.SearchTokens = ""
 	} else if msg.SearchTokens == "" {
+		if msg.Role == protocol.MessageRoleSystemEvent {
+		msg.SearchTokens = ""
+	} else {
 		msg.SearchTokens = messageSearchTokensForMemoryStore(msg.Content, msg.Status)
+	}
 	}
 	if msg.SystemEvent != nil {
 		cp := *msg.SystemEvent
@@ -112,12 +116,6 @@ func (m *MemoryStore) CreateMessage(_ context.Context, msg Message) (Message, er
 		msg.RunID = &r
 	}
 	m.state.messages[msg.ID] = msg
-	if msg.Role == protocol.MessageRoleSystemEvent {
-		if b, ok := m.state.bots[msg.BotID]; ok && b.UserID == msg.UserID && b.DeletedAt == nil && b.LastReadSeq >= b.LastMessageSeq && msg.Seq > b.LastReadSeq {
-			b.LastReadSeq = msg.Seq
-			m.state.bots[msg.BotID] = b
-		}
-	}
 	return msg, nil
 }
 
@@ -159,7 +157,11 @@ func (m *MemoryStore) UpdateMessage(_ context.Context, msg Message) (Message, er
 	if !ok || existing.UserID != msg.UserID || existing.BotID != msg.BotID {
 		return Message{}, ErrNotFound
 	}
-	msg.SearchTokens = messageSearchTokensForMemoryStore(msg.Content, msg.Status)
+	if msg.Role == protocol.MessageRoleSystemEvent {
+		msg.SearchTokens = ""
+	} else {
+		msg.SearchTokens = messageSearchTokensForMemoryStore(msg.Content, msg.Status)
+	}
 	msg.UpdatedAt = time.Now().UTC()
 	if msg.BubbleIndex < 0 {
 		msg.BubbleIndex = 0
@@ -206,7 +208,7 @@ func (m *MemoryStore) GetLatestMessage(_ context.Context, userID, botID string) 
 		if msg.UserID != userID || msg.BotID != botID {
 			continue
 		}
-		if msg.Status == protocol.MessageStatusSuperseded {
+		if msg.Status == protocol.MessageStatusSuperseded || msg.Role == protocol.MessageRoleSystemEvent {
 			continue
 		}
 		if latest == nil || msg.Seq > latest.Seq {
@@ -236,6 +238,10 @@ func (m *MemoryStore) ListMessages(_ context.Context, filter MessageListFilter) 
 	for _, st := range filter.ExcludeStatuses {
 		excluded[st] = struct{}{}
 	}
+	excludedRoles := make(map[protocol.MessageRole]struct{}, len(filter.ExcludeRoles))
+	for _, r := range filter.ExcludeRoles {
+		excludedRoles[r] = struct{}{}
+	}
 
 	all := make([]Message, 0)
 	for _, msg := range m.state.messages {
@@ -243,6 +249,9 @@ func (m *MemoryStore) ListMessages(_ context.Context, filter MessageListFilter) 
 			continue
 		}
 		if _, skip := excluded[msg.Status]; skip {
+			continue
+		}
+		if _, skip := excludedRoles[msg.Role]; skip {
 			continue
 		}
 		all = append(all, msg)

@@ -185,6 +185,9 @@ func (m *MemoryStore) FilterOwnedMessageIDs(
 		if !ok || msg.UserID != userID || msg.BotID != botID {
 			continue
 		}
+		if msg.Role == protocol.MessageRoleSystemEvent {
+			continue
+		}
 		if msg.Status == protocol.MessageStatusSuperseded || msg.Status == protocol.MessageStatusFailed {
 			continue
 		}

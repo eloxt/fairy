@@ -200,8 +200,9 @@ type Bot struct {
 	LastMessageSeq     int64
 	LastMessageAt      *time.Time
 	LastMessagePreview string
-	LastReadSeq        int64
-	LastExtractedSeq   int64
+	LastReadSeq            int64
+	UnreadSystemEventCount int64
+	LastExtractedSeq       int64
 	ActiveRunID        *string
 	DeletedAt          *time.Time
 	CreatedAt          time.Time
@@ -209,7 +210,7 @@ type Bot struct {
 }
 
 func (b Bot) ToDTO() protocol.BotDTO {
-	unread := b.LastMessageSeq - b.LastReadSeq
+	unread := b.LastMessageSeq - b.LastReadSeq - b.UnreadSystemEventCount
 	if unread < 0 {
 		unread = 0
 	}
@@ -452,6 +453,7 @@ type Store interface {
 	GetMCPServerByID(ctx context.Context, id string) (MCPServer, error)
 	ListMCPServers(ctx context.Context, scope protocol.MCPScope, ownerUserID *string) ([]MCPServer, error)
 	ListBotMCPServers(ctx context.Context, userID, botID string) ([]MCPServer, error)
+	AcquireUserMCPLock(ctx context.Context, userID string) error
 	CountUserMCPServers(ctx context.Context, userID string) (int, error)
 	UpdateMCPServer(ctx context.Context, srv MCPServer) (MCPServer, error)
 	DeleteMCPServer(ctx context.Context, id string) error

@@ -515,7 +515,9 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 							}
 							return
 						}
-						modalOpen.Set(false)
+						if schedModalGen == myGen {
+							modalOpen.Set(false)
+						}
 					})
 				}()
 			},

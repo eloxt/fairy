@@ -137,3 +137,73 @@ func TestV216_E2E_ScheduleSystemEvents_NoReceiptTrace_RetryGuard_AndUnreadZero(t
 		t.Fatalf("system_events must not overwrite last_message_preview: before=%q after=%q", previewBefore, botsAfter[0].LastMessagePreview)
 	}
 }
+
+func TestV216_R1P1_ScheduleCustomTitleWhitespaceEditAndRejectQuotingSystemEvent(t *testing.T) {
+	fp := llm.NewFakeProvider(llm.FakeStreamStep{Chunks: []string{"ok"}})
+	env, token, bot := newV22TestEnv(t, fp, nil, nil)
+
+	// 1. Create schedule with explicit custom title.
+	customTitle := "晨间日报提醒"
+	origInstr := "每天汇总项目进度"
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/schedules", token, protocol.CreateScheduleRequest{
+		BotID:       bot.ID,
+		Title:       customTitle,
+		Instruction: origInstr,
+		Kind:        protocol.ScheduleKindDaily,
+		TimeOfDay:   "08:30",
+		Timezone:    "Asia/Shanghai",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create schedule: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	sc := decodeEnvelope[protocol.ScheduleDTO](t, raw).Data
+
+	// Capture initial system_event count & ID.
+	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages?limit=50", token, nil)
+	msgsBefore := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
+	var sysEventID string
+	sysCountBefore := 0
+	for _, m := range msgsBefore {
+		if m.Role == protocol.MessageRoleSystemEvent {
+			sysCountBefore++
+			sysEventID = m.ID
+		}
+	}
+	if sysCountBefore != 1 || sysEventID == "" {
+		t.Fatalf("expected 1 created system_event, got count=%d", sysCountBefore)
+	}
+
+	// P1-1: Patch with whitespace-padded identical instruction and nil Title -> custom title MUST stay intact and emit 0 new system_events.
+	sameInstrWithSpaces := "  " + origInstr + "  \n"
+	resp, raw = env.doJSON(t, http.MethodPatch, "/v1/schedules/"+sc.ID, token, protocol.UpdateScheduleRequest{
+		Instruction: &sameInstrWithSpaces,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch schedule whitespace instruction: status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	scAfter := decodeEnvelope[protocol.ScheduleDTO](t, raw).Data
+	if scAfter.Title != customTitle {
+		t.Fatalf("P1-1: expected custom title %q preserved, got %q", customTitle, scAfter.Title)
+	}
+
+	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages?limit=50", token, nil)
+	msgsAfter := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
+	sysCountAfter := 0
+	for _, m := range msgsAfter {
+		if m.Role == protocol.MessageRoleSystemEvent {
+			sysCountAfter++
+		}
+	}
+	if sysCountAfter != sysCountBefore {
+		t.Fatalf("P1-1: whitespace-only instruction edit must emit 0 new system_events, before=%d after=%d", sysCountBefore, sysCountAfter)
+	}
+
+	// P1-2: SendMessage with reply_to_message_id pointing to a system_event MUST return 400 ErrValidation.
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
+		Content:          "引用这条系统事件",
+		ReplyToMessageID: &sysEventID,
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("P1-2: quoting system_event must return HTTP 400, got %d body=%s", resp.StatusCode, string(raw))
+	}
+}

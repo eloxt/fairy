@@ -235,17 +235,6 @@ func (s *PostgresStore) CreateMessage(ctx context.Context, msg Message) (Message
 	if err != nil && isUniqueViolation(err) && msg.ClientMsgID != nil && *msg.ClientMsgID != "" {
 		return s.GetMessageByClientID(ctx, msg.UserID, msg.BotID, *msg.ClientMsgID)
 	}
-	if err == nil && created.Role == protocol.MessageRoleSystemEvent {
-		// Advance last_read_seq past system_event rows when the bot currently has zero unread
-		// so subsequent real messages never suffer unread_count inflation from the seq gap.
-		_, _ = s.db.Exec(ctx, `
-			UPDATE bots
-			SET last_read_seq = GREATEST(last_read_seq, $3)
-			WHERE id = $1::uuid AND user_id = $2::uuid AND deleted_at IS NULL
-			  AND last_read_seq >= last_message_seq`,
-			created.BotID, created.UserID, created.Seq,
-		)
-	}
 	return created, err
 }
 
@@ -344,7 +333,7 @@ func (s *PostgresStore) DeleteMessage(ctx context.Context, userID, botID, msgID 
 func (s *PostgresStore) GetLatestMessage(ctx context.Context, userID, botID string) (Message, error) {
 	return scanMessage(s.db.QueryRow(ctx, `
 		SELECT `+messageSelectCols+` FROM messages
-		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status <> 'superseded'
+		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status <> 'superseded' AND role <> 'system_event'
 		ORDER BY seq DESC LIMIT 1`, userID, botID))
 }
 
@@ -360,9 +349,20 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 	for i, st := range filter.ExcludeStatuses {
 		excl[i] = string(st)
 	}
-	exclClause := ""
-	if len(excl) > 0 {
-		exclClause = " AND NOT (status = ANY($4::text[]))"
+	exclRoles := make([]string, len(filter.ExcludeRoles))
+	for i, r := range filter.ExcludeRoles {
+		exclRoles[i] = string(r)
+	}
+	appendFilters := func(q string, args []any) (string, []any) {
+		if len(excl) > 0 {
+			args = append(args, excl)
+			q += fmt.Sprintf(" AND NOT (status = ANY($%d::text[]))", len(args))
+		}
+		if len(exclRoles) > 0 {
+			args = append(args, exclRoles)
+			q += fmt.Sprintf(" AND NOT (role = ANY($%d::text[]))", len(args))
+		}
+		return q, args
 	}
 
 	readRows := func(rows pgx.Rows) ([]Message, error) {
@@ -382,10 +382,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 		half := limit / 2
 		argsBefore := []any{filter.UserID, filter.BotID, *filter.AroundSeq}
 		qBefore := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq <= $3`
-		if len(excl) > 0 {
-			qBefore += exclClause
-			argsBefore = append(argsBefore, excl)
-		}
+		qBefore, argsBefore = appendFilters(qBefore, argsBefore)
 		qBefore += fmt.Sprintf(` ORDER BY seq DESC LIMIT %d`, half+2)
 		rowsB, err := s.db.Query(ctx, qBefore, argsBefore...)
 		if err != nil {
@@ -409,10 +406,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 		}
 		argsAfter := []any{filter.UserID, filter.BotID, *filter.AroundSeq}
 		qAfter := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq > $3`
-		if len(excl) > 0 {
-			qAfter += exclClause
-			argsAfter = append(argsAfter, excl)
-		}
+		qAfter, argsAfter = appendFilters(qAfter, argsAfter)
 		qAfter += fmt.Sprintf(` ORDER BY seq ASC LIMIT %d`, remain+1)
 		rowsA, err := s.db.Query(ctx, qAfter, argsAfter...)
 		if err != nil {
@@ -432,10 +426,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 	if filter.AfterSeq != nil {
 		args := []any{filter.UserID, filter.BotID, *filter.AfterSeq}
 		q := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq > $3`
-		if len(excl) > 0 {
-			q += exclClause
-			args = append(args, excl)
-		}
+		q, args = appendFilters(q, args)
 		q += fmt.Sprintf(` ORDER BY seq ASC LIMIT %d`, limit+1)
 		rows, err := s.db.Query(ctx, q, args...)
 		if err != nil {
@@ -453,10 +444,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 		if len(out) > 0 {
 			beforeArgs := []any{filter.UserID, filter.BotID, out[0].Seq}
 			beforeQ := `SELECT EXISTS (SELECT 1 FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq < $3`
-			if len(excl) > 0 {
-				beforeQ += exclClause
-				beforeArgs = append(beforeArgs, excl)
-			}
+			beforeQ, beforeArgs = appendFilters(beforeQ, beforeArgs)
 			beforeQ += `)`
 			if err := s.db.QueryRow(ctx, beforeQ, beforeArgs...).Scan(&hasMoreBefore); err != nil {
 				return nil, false, false, err
@@ -468,10 +456,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 	if filter.BeforeSeq != nil {
 		args := []any{filter.UserID, filter.BotID, *filter.BeforeSeq}
 		q := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq < $3`
-		if len(excl) > 0 {
-			q += exclClause
-			args = append(args, excl)
-		}
+		q, args = appendFilters(q, args)
 		q += fmt.Sprintf(` ORDER BY seq DESC LIMIT %d`, limit+1)
 		rows, err := s.db.Query(ctx, q, args...)
 		if err != nil {
@@ -492,10 +477,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 		if len(out) > 0 {
 			afterArgs := []any{filter.UserID, filter.BotID, out[len(out)-1].Seq}
 			afterQ := `SELECT EXISTS (SELECT 1 FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid AND seq > $3`
-			if len(excl) > 0 {
-				afterQ += exclClause
-				afterArgs = append(afterArgs, excl)
-			}
+			afterQ, afterArgs = appendFilters(afterQ, afterArgs)
 			afterQ += `)`
 			if err := s.db.QueryRow(ctx, afterQ, afterArgs...).Scan(&hasMoreAfter); err != nil {
 				return nil, false, false, err
@@ -506,10 +488,7 @@ func (s *PostgresStore) ListMessages(ctx context.Context, filter MessageListFilt
 
 	args := []any{filter.UserID, filter.BotID}
 	q := `SELECT ` + messageSelectCols + ` FROM messages WHERE user_id = $1::uuid AND bot_id = $2::uuid`
-	if len(excl) > 0 {
-		q += ` AND NOT (status = ANY($3::text[]))`
-		args = append(args, excl)
-	}
+	q, args = appendFilters(q, args)
 	q += fmt.Sprintf(` ORDER BY seq DESC LIMIT %d`, limit+1)
 	rows, err := s.db.Query(ctx, q, args...)
 	if err != nil {

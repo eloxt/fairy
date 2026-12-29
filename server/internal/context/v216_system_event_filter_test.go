@@ -178,4 +178,31 @@ func TestV216_SystemEventExcludedFromContextCompactionSearchAndIdleRouter(t *tes
 	if decision.ActiveTurns != 1 {
 		t.Fatalf("expected ActiveTurns=1 (excluding system_event), got %d (decision=%+v)", decision.ActiveTurns, decision)
 	}
+
+	// 5. P1-2: buildQuoteAnchor & Assemble must skip quoting a system_event target.
+	anchor, qImgs, qMetas, qPDFs, pairAdded, recalls, needsTools, err := asm.buildQuoteAnchor(ctx, "user-1", bot.ID, sysEv.ID, AttachmentDeliveryOptions{}, "quote test")
+	if err != nil {
+		t.Fatalf("buildQuoteAnchor on system_event returned error: %v", err)
+	}
+	if anchor != "" || len(qImgs) != 0 || len(qMetas) != 0 || len(qPDFs) != 0 || pairAdded || len(recalls) != 0 || needsTools {
+		t.Fatalf("P1-2: expected empty quote anchor for system_event, got anchor=%q", anchor)
+	}
+	uQuoteSys := u2
+	uQuoteSys.ReplyToMessageID = &sysEv.ID
+	outQuoted, err := asm.Assemble(ctx, AssembleInput{
+		UserID:      "user-1",
+		Bot:         bot,
+		Model:       model,
+		Timezone:    "UTC",
+		UserMessage: uQuoteSys,
+		Now:         now,
+	})
+	if err != nil {
+		t.Fatalf("Assemble with system_event ReplyToMessageID: %v", err)
+	}
+	for _, msg := range outQuoted.Messages {
+		if strings.Contains(msg.Content, "[Quoted Message Anchor]") || strings.Contains(msg.Content, secretEventTitle) {
+			t.Fatalf("P1-2: Assemble leaked quoted system_event into LLM prompt: %+v", msg)
+		}
+	}
 }

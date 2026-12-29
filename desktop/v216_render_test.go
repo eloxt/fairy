@@ -738,3 +738,186 @@ func TestHeadlessV216_VisualShotsLightAndDark(t *testing.T) {
 		saveVisualShotIfRequested(t, shotsDir, "v216_04_bot_mcp_modal_"+tc.suffix+".png", tt.Image())
 	}
 }
+
+type recordingBotAvatarRenderer struct {
+	mu    sync.Mutex
+	calls []BotAvatarProps
+}
+
+func (r *recordingBotAvatarRenderer) Render(props BotAvatarProps) ui.Element {
+	r.mu.Lock()
+	r.calls = append(r.calls, props)
+	r.mu.Unlock()
+	return svgSceneSymbolAvatarRenderer{}.Render(props)
+}
+
+func (r *recordingBotAvatarRenderer) snapshot() []BotAvatarProps {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]BotAvatarProps, len(r.calls))
+	copy(out, r.calls)
+	return out
+}
+
+func TestHeadlessV216_R1P15_BotAvatarRendererHookCapturesAllScenesAndIsWorking(t *testing.T) {
+	rec := &recordingBotAvatarRenderer{}
+	restore := setBotAvatarRenderer(rec)
+	defer restore()
+
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	sh.App.SetCurrentUser(&protocol.UserDTO{
+		ID: "u1", Email: "u1@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive,
+	})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{
+		{ID: "bot-pin", UserID: "u1", Name: "置顶助手", AvatarIcon: "spark", AvatarColor: "emerald", IsPinned: true, IsDefault: true, UpdatedAt: now},
+		{ID: "bot-row", UserID: "u1", Name: "常规助手", AvatarIcon: "code", AvatarColor: "indigo", UpdatedAt: now},
+	})
+	sh.App.SelectedBotID.Set("bot-pin")
+	sh.App.StreamingBotIDs.Set(map[string]bool{"bot-pin": true})
+	sh.InspectorOpen.Set(true)
+
+	// 1. Render main workspace (expanded sidebar -> SidebarPinned, SidebarRow, ChatHeader, ChatEmpty, InspectorHero)
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 840)
+	tt.Frame()
+
+	// 2. Switch to compact rail -> SidebarCompact
+	_ = sh.App.SetSidebarCompact(true)
+	tt.Frame()
+	_ = sh.App.SetSidebarCompact(false)
+	tt.Frame()
+
+	// 3. Open Command Palette -> Palette
+	sh.PaletteState.Open.Set(true)
+	tt.Frame()
+	sh.PaletteState.Open.Set(false)
+	tt.Frame()
+
+	// 4. Render Shimmer row directly -> ChatShimmer
+	ttShim := ui.NewTester(func() {
+		renderBotShimmerStatusRow(sh, protocol.BotDTO{ID: "bot-pin", AvatarIcon: "spark", AvatarColor: "emerald"}, "正在思考")
+	}, 400, 80)
+	ttShim.Frame()
+
+	// 5. Render QuickChat panel -> QuickChat
+	qcm := NewQuickChatManager(sh)
+	qcm.BotID.Set("bot-pin")
+	qcm.BotMenuOpen.Set(true)
+	ttQC := ui.NewTester(func() {
+		renderQuickChatPanel(sh, qcm)
+	}, 520, 360)
+	ttQC.Frame()
+
+	calls := rec.snapshot()
+	seenScene := make(map[BotAvatarScene]bool)
+	seenWorkingTrue := make(map[BotAvatarScene]bool)
+	for _, c := range calls {
+		seenScene[c.Scene] = true
+		if c.IsWorking != nil && c.IsWorking() {
+			seenWorkingTrue[c.Scene] = true
+		}
+	}
+
+	requiredScenes := []BotAvatarScene{
+		AvatarSceneSidebarPinned,
+		AvatarSceneSidebarRow,
+		AvatarSceneSidebarCompact,
+		AvatarSceneChatHeader,
+		AvatarSceneChatEmpty,
+		AvatarSceneChatShimmer,
+		AvatarSceneInspectorHero,
+		AvatarScenePalette,
+		AvatarSceneQuickChat,
+	}
+	for _, sc := range requiredScenes {
+		if !seenScene[sc] {
+			t.Fatalf("P1-5: expected BotAvatarRenderer to receive scene %d, seen=%+v", sc, seenScene)
+		}
+	}
+	for _, sc := range []BotAvatarScene{AvatarSceneSidebarPinned, AvatarSceneSidebarCompact, AvatarSceneChatHeader, AvatarSceneChatShimmer} {
+		if !seenWorkingTrue[sc] {
+			t.Fatalf("P1-5: expected IsWorking()==true for streaming bot in scene %d, seenWorking=%+v", sc, seenWorkingTrue)
+		}
+	}
+}
+
+func TestHeadlessV216_R1P2_MCPModalSameUserRefreshAndOfflineBotMCPSwitch(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	botID := "bot-p2"
+	sh.App.SetCurrentUser(&protocol.UserDTO{
+		ID: "u1", Email: "u1@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive,
+	})
+	sh.App.SetGate(model.GateReady)
+	sh.App.SetBots([]protocol.BotDTO{
+		{ID: botID, UserID: "u1", Name: "专属助手", AvatarIcon: "code", AvatarColor: "indigo", UpdatedAt: now},
+	})
+	sh.App.SelectedBotID.Set(botID)
+	sh.InspectorOpen.Set(true)
+	sh.InspectorTab.Set(InspectorTabConfig)
+
+	bs := sh.App.BotState(botID)
+	bs.BotMCPPolicy.Set(&protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 5})
+	bs.BotMCPServers.Set([]protocol.MCPServerDTO{
+		{ID: "bm-1", Scope: protocol.MCPScopeBot, BotID: &botID, Name: "研发知识库", EndpointURL: "https://kb.test/mcp", IsEnabled: true, ToolCount: 2},
+	})
+	bs.BotMCPTotalPersonalCount.Set(1)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 840)
+	tt.Frame()
+
+	// P2-13: Open MCP modal, trigger same-user profile refresh -> modal MUST stay open; switch user -> modal MUST close.
+	if err := tt.Click("添加专属外部连接"); err != nil {
+		t.Fatalf("click 添加专属外部连接: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("添加专属外部连接") {
+		t.Fatalf("expected MCP modal open")
+	}
+	sh.App.SetCurrentUser(&protocol.UserDTO{
+		ID: "u1", Email: "u1@fairy.test", Nickname: "Zane Updated", Role: protocol.RoleUser, Status: protocol.UserStatusActive,
+	})
+	tt.Frame()
+	if !tt.HasText("服务地址") {
+		t.Fatalf("P2-13: same-user CurrentUser refresh must NOT close open MCP modal")
+	}
+	sh.App.SetCurrentUser(&protocol.UserDTO{
+		ID: "u2", Email: "u2@fairy.test", Nickname: "Other", Role: protocol.RoleUser, Status: protocol.UserStatusActive,
+	})
+	tt.Frame()
+	if tt.HasText("服务地址") {
+		t.Fatalf("P2-13: cross-user CurrentUser switch MUST close open MCP modal")
+	}
+
+	// P2-15: OfflineMode disables the bot MCP switch.
+	sh.App.SetCurrentUser(&protocol.UserDTO{
+		ID: "u1", Email: "u1@fairy.test", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive,
+	})
+	sh.App.SetOfflineMode(true)
+	tt.Frame()
+	var foundDisabled bool
+	for _, ai := range tt.AccessAll() {
+		if ai.Name == "启用 研发知识库" && ai.Disabled {
+			foundDisabled = true
+			break
+		}
+	}
+	if !foundDisabled {
+		t.Fatalf("P2-15: expected bot MCP switch '启用 研发知识库' to be disabled in OfflineMode")
+	}
+}

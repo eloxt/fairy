@@ -329,7 +329,14 @@ func renderCommandPalette(sh *ShellUI) {
 				}),
 			)
 			if it.IsBot {
-				renderBotAvatar(it.AvatarIcon, it.AvatarColor, 20, 20)
+				renderBotAvatarView(BotAvatarProps{
+					BotID:    strings.TrimPrefix(it.ID, "bot:"),
+					IconID:   it.AvatarIcon,
+					ColorID:  it.AvatarColor,
+					BoxSize:  20,
+					IconSize: 20,
+					Scene:    AvatarScenePalette,
+				})
 			}
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 				ui.Text(it.Title).Style(

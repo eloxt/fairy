@@ -8,12 +8,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -240,5 +243,175 @@ func TestV216_BotExclusiveMCP_IsolationQuotaPolicyAndCascadeDelete(t *testing.T)
 	countAfter, err := st.CountUserMCPServers(ctx, user.ID)
 	if err != nil || countAfter != 1 {
 		t.Fatalf("expected CountUserMCPServers=1 after DeleteBotIsolated, got %d err=%v", countAfter, err)
+	}
+}
+
+func TestV216_R1Hardening_PrivateIPCredentialGuardQuotaTOCTOUOAuthRejectAndDisableCancel(t *testing.T) {
+	ctx := context.Background()
+	svc, st, bus, _ := newTestConnectorService(t, nil)
+	user, botA := seedActiveUserAndBot(t, st, "v216-r1-sec@fairy.test")
+
+	if _, err := svc.UpdatePersonalMCPPolicy(ctx, protocol.PersonalMCPPolicyDTO{
+		AllowPersonalMCP: true,
+		MaxPerUser:       10,
+	}); err != nil {
+		t.Fatalf("UpdatePersonalMCPPolicy: %v", err)
+	}
+
+	// Subscribe to realtime user events to verify P2-9 BotID propagation.
+	sub, err := bus.Subscribe(ctx, realtime.UserEventsChannel(user.ID))
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+	evCh := sub.Messages()
+
+	// P2-8: Static MCP rejects MCPAuthOAuth across Create / Update / TestConfig.
+	var appErr *httpx.AppError
+	if _, err := svc.CreateBotMCPServer(ctx, user.ID, botA.ID, protocol.CreateMCPServerRequest{
+		Name:        "Bad OAuth",
+		EndpointURL: "https://example.com/mcp",
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		AuthType:    protocol.MCPAuthOAuth,
+	}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("P2-8: CreateBotMCPServer with MCPAuthOAuth must return 400, got %v", err)
+	}
+	if _, err := svc.TestBotMCPServerConfig(ctx, user.ID, botA.ID, protocol.TestMCPServerRequest{
+		EndpointURL: "https://example.com/mcp",
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		AuthType:    protocol.MCPAuthOAuth,
+	}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("P2-8: TestBotMCPServerConfig with MCPAuthOAuth must return 400, got %v", err)
+	}
+
+	// Create a public bot MCP with saved Bearer credential (AllowPrivateIP=false).
+	created, err := svc.CreateBotMCPServer(ctx, user.ID, botA.ID, protocol.CreateMCPServerRequest{
+		Name:           "Public Sec MCP",
+		EndpointURL:    "https://example.com/mcp",
+		Transport:      protocol.MCPTransportStreamableHTTP,
+		AllowPrivateIP: false,
+		AuthType:       protocol.MCPAuthBearer,
+		AuthSecret:     "top-secret-token-1",
+	})
+	if err != nil {
+		t.Fatalf("CreateBotMCPServer: %v", err)
+	}
+
+	// P2-9: Verify CreateBotMCPServer published ConnectionUpdatedEventData with BotID == botA.ID.
+	select {
+	case rawEv := <-evCh:
+		var env struct {
+			Event string                              `json:"event"`
+			Data  protocol.ConnectionUpdatedEventData `json:"data"`
+		}
+		if err := json.Unmarshal(rawEv, &env); err != nil {
+			t.Fatalf("unmarshal event: %v", err)
+		}
+		if env.Event != string(protocol.UserEventConnectionUpdated) || env.Data.BotID != botA.ID {
+			t.Fatalf("P2-9: expected connection_updated with BotID=%s, got %+v", botA.ID, env)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("P2-9: timed out waiting for connection_updated event")
+	}
+
+	// P2-8: UpdateBotMCPServer rejects MCPAuthOAuth.
+	oauthType := protocol.MCPAuthOAuth
+	if _, err := svc.UpdateBotMCPServer(ctx, user.ID, botA.ID, created.ID, protocol.UpdateMCPServerRequest{
+		AuthType: &oauthType,
+	}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("P2-8: UpdateBotMCPServer with MCPAuthOAuth must return 400, got %v", err)
+	}
+
+	// P2-6: Escalating allow_private_ip false -> true without supplying new credentials must be rejected
+	// in both UpdateBotMCPServer and TestBotMCPServerConfig.
+	allowPriv := true
+	if _, err := svc.UpdateBotMCPServer(ctx, user.ID, botA.ID, created.ID, protocol.UpdateMCPServerRequest{
+		AllowPrivateIP: &allowPriv,
+	}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("P2-6: UpdateBotMCPServer allow_private_ip false->true without new secret must 400, got %v", err)
+	}
+	if _, err := svc.TestBotMCPServerConfig(ctx, user.ID, botA.ID, protocol.TestMCPServerRequest{
+		ServerID:       created.ID,
+		EndpointURL:    "https://example.com/mcp",
+		Transport:      protocol.MCPTransportStreamableHTTP,
+		AllowPrivateIP: true,
+		AuthType:       protocol.MCPAuthBearer,
+	}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("P2-6: TestBotMCPServerConfig allow_private_ip false->true without new secret must 400, got %v", err)
+	}
+	// Providing a new credential alongside allow_private_ip=true succeeds.
+	newSecret := "top-secret-token-2"
+	if _, err := svc.UpdateBotMCPServer(ctx, user.ID, botA.ID, created.ID, protocol.UpdateMCPServerRequest{
+		AllowPrivateIP: &allowPriv,
+		AuthSecret:     &newSecret,
+	}); err != nil {
+		t.Fatalf("P2-6: UpdateBotMCPServer allow_private_ip false->true WITH new secret must succeed, got %v", err)
+	}
+
+	// P2-10: Disabling MCP via PATCH cancels pending tool approvals for that source_key.
+	pendingAp, err := st.CreateToolApproval(ctx, store.ToolApproval{
+		ID:        "ap-disable-1",
+		UserID:    user.ID,
+		BotID:     botA.ID,
+		MessageID: "msg-ap-1",
+		ToolName:  "ext_write",
+		Source:    protocol.ToolApprovalSourceChat,
+		SourceKey: protocol.MCPSourceKey(created.ID),
+		Status:    protocol.ToolApprovalPending,
+		ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateToolApproval: %v", err)
+	}
+	disabled := false
+	if _, err := svc.UpdateBotMCPServer(ctx, user.ID, botA.ID, created.ID, protocol.UpdateMCPServerRequest{
+		IsEnabled: &disabled,
+	}); err != nil {
+		t.Fatalf("disable bot MCP: %v", err)
+	}
+	gotAp, err := st.GetToolApprovalByID(ctx, user.ID, pendingAp.ID)
+	if err != nil || gotAp.Status != protocol.ToolApprovalCanceled {
+		t.Fatalf("P2-10: expected pending approval canceled on PATCH disable, got status=%s err=%v", gotAp.Status, err)
+	}
+
+	// P2-7: Concurrent CreateUserMCPServer + CreateBotMCPServer respects MaxPerUser quota without TOCTOU overflow.
+	user2, bot2 := seedActiveUserAndBot(t, st, "v216-quota-race@fairy.test")
+	if _, err := svc.UpdatePersonalMCPPolicy(ctx, protocol.PersonalMCPPolicyDTO{
+		AllowPersonalMCP: true,
+		MaxPerUser:       3,
+	}); err != nil {
+		t.Fatalf("set MaxPerUser=3: %v", err)
+	}
+	var wg sync.WaitGroup
+	var okCount atomic.Int32
+	for i := 0; i < 12; i++ {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := protocol.CreateMCPServerRequest{
+				Name:        fmt.Sprintf("Concurrent-%d", idx),
+				EndpointURL: "https://example.com/mcp",
+				Transport:   protocol.MCPTransportStreamableHTTP,
+				AuthType:    protocol.MCPAuthNone,
+			}
+			var cErr error
+			if idx%2 == 0 {
+				_, cErr = svc.CreateBotMCPServer(ctx, user2.ID, bot2.ID, req)
+			} else {
+				_, cErr = svc.CreateUserMCPServer(ctx, user2.ID, req)
+			}
+			if cErr == nil {
+				okCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	finalCount, err := st.CountUserMCPServers(ctx, user2.ID)
+	if err != nil {
+		t.Fatalf("CountUserMCPServers: %v", err)
+	}
+	if okCount.Load() != 3 || finalCount != 3 {
+		t.Fatalf("P2-7: expected exactly 3 creations under MaxPerUser=3, got ok=%d count=%d", okCount.Load(), finalCount)
 	}
 }

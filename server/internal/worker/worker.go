@@ -472,6 +472,7 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		AfterSeq:        afterPtr,
 		Limit:           24,
 		ExcludeStatuses: []protocol.MessageStatus{protocol.MessageStatusSuperseded, protocol.MessageStatusFailed},
+		ExcludeRoles:    []protocol.MessageRole{protocol.MessageRoleSystemEvent},
 	})
 	if err != nil {
 		return err

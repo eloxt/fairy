@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -496,7 +497,7 @@ func (s *Service) UpdateScheduleV25(ctx context.Context, userID, scheduleID stri
 				return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "instruction must be between 1 and 2000 characters")
 			}
 			existing.Instruction = ins
-			if req.Title == nil {
+			if req.Title == nil && ins != strings.TrimSpace(prevInstruction) {
 				existing.Title = deriveScheduleTitle(ins)
 			}
 		}
@@ -565,7 +566,7 @@ func (s *Service) UpdateScheduleV25(ctx context.Context, userID, scheduleID stri
 		existing.Timezone = normSpec.Timezone
 
 		specChanged := !recurrenceSpecsEqual(prevSpec, normSpec)
-		contentOrSpecChanged = existing.Title != prevTitle || existing.Instruction != prevInstruction || specChanged
+		contentOrSpecChanged = existing.Title != prevTitle || strings.TrimSpace(existing.Instruction) != strings.TrimSpace(prevInstruction) || specChanged
 
 		if targetStatus == protocol.ScheduleStatusActive {
 			if !wasActive {
@@ -733,12 +734,20 @@ func (s *Service) emitScheduleSystemEvent(ctx context.Context, userID, botID str
 	if runner == nil {
 		return
 	}
-	_, _ = runner.PostScheduleSystemEvent(ctx, userID, botID, protocol.SystemEventDTO{
+	if _, err := runner.PostScheduleSystemEvent(ctx, userID, botID, protocol.SystemEventDTO{
 		Type:       protocol.SystemEventScheduleChanged,
 		Action:     action,
 		ScheduleID: scheduleID,
 		Title:      title,
-	})
+	}); err != nil {
+		slog.Warn("scheduler: emit schedule system event failed",
+			"user_id", userID,
+			"bot_id", botID,
+			"schedule_id", scheduleID,
+			"action", string(action),
+			"err", err,
+		)
+	}
 }
 
 func deriveScheduleTitle(instruction string) string {

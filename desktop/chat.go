@@ -437,12 +437,15 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 				bindings.InspectorOpen.Set(!bindings.InspectorOpen.Peek())
 			}).
 			Children(func() {
-				renderBotAvatarDynamic(
-					func() string { return headerMeta.Get().AvatarIcon },
-					func() string { return headerMeta.Get().AvatarColor },
-					20,
-					20,
-				)
+				renderBotAvatarView(BotAvatarProps{
+					BotID:         botID,
+					Scene:         AvatarSceneChatHeader,
+					ReactiveIcon:  func() string { return headerMeta.Get().AvatarIcon },
+					ReactiveColor: func() string { return headerMeta.Get().AvatarColor },
+					IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
+					BoxSize:       20,
+					IconSize:      20,
+				})
 				ui.Text(func() string {
 					return headerMeta.Get().Name
 				}).Style(
@@ -643,8 +646,9 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 			switch {
 			case m.Role == protocol.MessageRoleSystemEvent:
 				topGap = 0
-			case prevMsg != nil && prevMsg.Role == protocol.MessageRoleSystemEvent:
-				// V5.9 §3.2: system_event row already carries 10px bottom padding; set TopGap=0 for symmetric 10px rhythm.
+			case !insertedDate && prevMsg != nil && prevMsg.Role == protocol.MessageRoleSystemEvent:
+				// V5.9 §3.2: system_event row already carries 10px bottom padding; set TopGap=0 for symmetric 10px rhythm
+				// only when no time/date separator sits between the system_event and this message.
 				topGap = 0
 			case insertedDate || prevMsg == nil:
 				topGap = 6
@@ -727,12 +731,14 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 				s.Gap(10),
 				s.Padding(topPad, 24, botPad, 24),
 			).Children(func() {
-				renderBotAvatarDynamic(
-					func() string { return emptyMeta.Get().AvatarIcon },
-					func() string { return emptyMeta.Get().AvatarColor },
-					56,
-					52,
-				)
+				renderBotAvatarView(BotAvatarProps{
+					BotID:         bot.ID,
+					Scene:         AvatarSceneChatEmpty,
+					ReactiveIcon:  func() string { return emptyMeta.Get().AvatarIcon },
+					ReactiveColor: func() string { return emptyMeta.Get().AvatarColor },
+					BoxSize:       56,
+					IconSize:      52,
+				})
 				ui.Text(func() string {
 					return emptyMeta.Get().Name
 				}).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))

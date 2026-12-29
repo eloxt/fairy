@@ -323,10 +323,22 @@ func renderInspectorForBot(
 					sh.App.RestoreBotLocalSnapshot(snap)
 				}
 
+				currentAccountID := func() string {
+					if u := sh.App.CurrentUser.Peek(); u != nil {
+						return u.ID
+					}
+					return ""
+				}
+				startUID := currentAccountID()
+
 				submitHeroPatch := func(req protocol.UpdateBotRequest, optimisticMutate func(*protocol.BotDTO)) {
 					if sh.App.OfflineMode.Peek() {
 						hero.heroErr.Set("当前处于离线只读模式")
 						rollbackHeroToLastSaved(false)
+						return
+					}
+					reqUID := currentAccountID()
+					if reqUID != startUID || sh.App.BotByID(b.ID) == nil {
 						return
 					}
 					if optimisticMutate != nil {
@@ -334,9 +346,9 @@ func renderInspectorForBot(
 					}
 					hero.heroErr.Set("")
 					hero.inFlightCount++
-					sh.App.EnqueueUpdateBot(context.Background(), b.ID, req, func(seq uint64, saved protocol.BotDTO, latest bool, err error) {
+					sh.App.EnqueueUpdateBot(sh.App.SessionContext(), b.ID, req, func(seq uint64, saved protocol.BotDTO, latest bool, err error) {
 						sh.App.RunOnUI(func() {
-							if !alive.Load() {
+							if !alive.Load() || currentAccountID() != reqUID || sh.App.BotByID(b.ID) == nil {
 								return
 							}
 							if hero.inFlightCount > 0 {
@@ -491,13 +503,16 @@ func renderInspectorForBot(
 					if !hero.editingName.Peek() {
 						return
 					}
+					if currentAccountID() != startUID || sh.App.BotByID(b.ID) == nil {
+						return
+					}
 					trimmed := strings.TrimSpace(hero.nameSig.Peek())
 					if trimmed == strings.TrimSpace(hero.lastSaved.Name) {
 						return
 					}
 					if !sh.App.OfflineMode.Peek() && trimmed != "" && utf8.RuneCountInString(trimmed) <= 50 && hero.inFlightCount == 0 && hero.heroErr.Peek() == "" {
 						n := trimmed
-						sh.App.EnqueueUpdateBot(context.Background(), b.ID, protocol.UpdateBotRequest{Name: &n}, nil)
+						sh.App.EnqueueUpdateBot(sh.App.SessionContext(), b.ID, protocol.UpdateBotRequest{Name: &n}, nil)
 						return
 					}
 					if hero.inFlightCount == 0 {
@@ -544,6 +559,7 @@ func renderInspectorForBot(
 						}).
 						Children(func() {
 							renderBotAvatarView(BotAvatarProps{
+								BotID:         b.ID,
 								Scene:         AvatarSceneInspectorHero,
 								ReactiveIcon:  func() string { return heroMeta.Get().AvatarIcon },
 								ReactiveColor: func() string { return heroMeta.Get().AvatarColor },
@@ -854,24 +870,6 @@ func renderInspectorConfigTab(
 		return ""
 	}
 
-	// Ensure bot-exclusive connections are loaded when entering Settings tab (deferred out of render pass).
-	if sh.App != nil && !sh.App.OfflineMode.Peek() && bs != nil && bs.BotMCPLoading != nil && !bs.BotMCPLoading.Peek() {
-		if _, cached := sh.App.CachedBotMCPServers(b.ID); !cached {
-			if uiCtx := ui.Current(); uiCtx != nil {
-				uiCtx.Post(func() {
-					if !alive.Load() || sh.App.OfflineMode.Peek() || bs.BotMCPLoading.Peek() {
-						return
-					}
-					if _, cachedNow := sh.App.CachedBotMCPServers(b.ID); cachedNow {
-						return
-					}
-					sessCtx := sh.App.SessionContext()
-					go func() { _, _ = sh.App.LoadBotMCPServers(sessCtx, b.ID) }()
-				})
-			}
-		}
-	}
-
 	mcpModal := mountSharedMCPModal(sh, mcpModalConfig{
 		Scope: mcpModalScopeBot,
 		BotID: b.ID,
@@ -1014,12 +1012,12 @@ func renderInspectorConfigTab(
 						srv := item
 						rowToggle := ui.NewSignal(srv.IsEnabled)
 						lastConfirmed := srv.IsEnabled
-						swInFlight := false
+						swInFlight := ui.NewSignal(false)
 						ui.Watch(rowToggle.Get, func(on, prev bool) {
 							if on == prev || on == lastConfirmed {
 								return
 							}
-							if swInFlight {
+							if swInFlight.Peek() {
 								rowToggle.Set(lastConfirmed)
 								return
 							}
@@ -1028,7 +1026,7 @@ func renderInspectorConfigTab(
 								tabErr.Set("当前处于离线只读模式")
 								return
 							}
-							swInFlight = true
+							swInFlight.Set(true)
 							startUID := currentAccountID()
 							sessCtx := sh.App.SessionContext()
 							go func(serverID string, next bool) {
@@ -1039,7 +1037,7 @@ func renderInspectorConfigTab(
 									if !alive.Load() || currentAccountID() != startUID {
 										return
 									}
-									swInFlight = false
+									swInFlight.Set(false)
 									if err != nil {
 										rowToggle.Set(lastConfirmed)
 										tabErr.Set(formatAdminAPIError(err))
@@ -1114,7 +1112,11 @@ func renderInspectorConfigTab(
 								s.Padding(0, 12, 0, 4),
 								s.NoShrink(true),
 							).Children(func() {
-								fairySwitch(rowToggle, "").Label("启用 " + srv.Name)
+								fairySwitch(rowToggle, "").
+									Label("启用 " + srv.Name).
+									Disabled(func() bool {
+										return sh.App.OfflineMode.Get() || swInFlight.Get()
+									})
 							})
 						})
 					}

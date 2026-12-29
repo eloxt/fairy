@@ -1,6 +1,8 @@
 package main
 
 import (
+	"sync"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -30,6 +32,7 @@ const (
 // and NO forced rounded background so both SVG scene-symbols and future non-circular/transparent
 // custom illustrations render identically without clipping.
 type BotAvatarProps struct {
+	BotID         string
 	IconID        string
 	ColorID       string
 	BoxSize       float32
@@ -37,6 +40,8 @@ type BotAvatarProps struct {
 	Scene         BotAvatarScene
 	ReactiveIcon  func() string
 	ReactiveColor func() string
+	IsWorking     func() bool
+	IsHovered     func() bool
 }
 
 // BotAvatarRenderer renders a Bot avatar into the current MyGo UI tree.
@@ -100,11 +105,34 @@ func (svgSceneSymbolAvatarRenderer) Render(props BotAvatarProps) ui.Element {
 	})
 }
 
-var defaultBotAvatarRenderer BotAvatarRenderer = svgSceneSymbolAvatarRenderer{}
+var (
+	botAvatarRendererMu      sync.RWMutex
+	defaultBotAvatarRenderer BotAvatarRenderer = svgSceneSymbolAvatarRenderer{}
+)
+
+// setBotAvatarRenderer installs a custom BotAvatarRenderer (V2.17 / test injection hook)
+// and returns a race-safe restore callback.
+func setBotAvatarRenderer(r BotAvatarRenderer) (restore func()) {
+	botAvatarRendererMu.Lock()
+	prev := defaultBotAvatarRenderer
+	if r == nil {
+		defaultBotAvatarRenderer = svgSceneSymbolAvatarRenderer{}
+	} else {
+		defaultBotAvatarRenderer = r
+	}
+	botAvatarRendererMu.Unlock()
+	return func() {
+		botAvatarRendererMu.Lock()
+		defaultBotAvatarRenderer = prev
+		botAvatarRendererMu.Unlock()
+	}
+}
 
 // renderBotAvatarView renders a Bot avatar through the active BotAvatarRenderer.
 func renderBotAvatarView(props BotAvatarProps) ui.Element {
+	botAvatarRendererMu.RLock()
 	renderer := defaultBotAvatarRenderer
+	botAvatarRendererMu.RUnlock()
 	if renderer == nil {
 		renderer = svgSceneSymbolAvatarRenderer{}
 	}

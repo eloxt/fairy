@@ -81,8 +81,9 @@ type Service struct {
 	nowFn              func() time.Time
 	onApprovalCanceled func(ctx context.Context, row store.ToolApproval)
 
-	refreshLocks [256]sync.Mutex
-	dcrLocks     [64]sync.Mutex
+	refreshLocks  [256]sync.Mutex
+	dcrLocks      [64]sync.Mutex
+	mcpQuotaLocks [64]sync.Mutex
 
 	callbackMu       sync.Mutex
 	callbackInflight map[string]*oauthCallbackFlight
@@ -1860,9 +1861,31 @@ func (s *Service) UpdateAdminMCPServer(ctx context.Context, id string, req proto
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
-	saved, err := s.store.UpdateMCPServer(ctx, updated)
+	var saved store.MCPServer
+	var canceledApprovals []store.ToolApproval
+	if existing.IsEnabled && !updated.IsEnabled {
+		sk := protocol.MCPSourceKey(id)
+		err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+			var uErr error
+			saved, uErr = tx.UpdateMCPServer(ctx, updated)
+			if uErr != nil {
+				return uErr
+			}
+			rows, cancelErr := tx.CancelPendingToolApprovalsBySourceKey(ctx, nil, sk, s.now())
+			if cancelErr != nil {
+				return cancelErr
+			}
+			canceledApprovals = rows
+			return nil
+		})
+	} else {
+		saved, err = s.store.UpdateMCPServer(ctx, updated)
+	}
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
+	}
+	if len(canceledApprovals) > 0 {
+		s.broadcastCanceledApprovals(ctx, canceledApprovals)
 	}
 	return s.toMCPServerDTO(saved, true), nil
 }
@@ -1946,6 +1969,12 @@ func (s *Service) SetUserSharedMCPPreference(ctx context.Context, userID, server
 	return dto, nil
 }
 
+func (s *Service) mcpQuotaLockFor(userID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(userID))
+	return &s.mcpQuotaLocks[h.Sum32()%uint32(len(s.mcpQuotaLocks))]
+}
+
 func (s *Service) CreateUserMCPServer(ctx context.Context, userID string, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
 	policy, err := s.GetPersonalMCPPolicy(ctx)
 	if err != nil {
@@ -1954,20 +1983,31 @@ func (s *Service) CreateUserMCPServer(ctx context.Context, userID string, req pr
 	if !policy.AllowPersonalMCP {
 		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
 	}
-	count, err := s.store.CountUserMCPServers(ctx, userID)
-	if err != nil {
-		return protocol.MCPServerDTO{}, err
-	}
-	if count >= policy.MaxPerUser {
-		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("个人远端 MCP 数量已达上限（最多 %d 个）", policy.MaxPerUser))
-	}
 	req.ForceReadOnly = false // personal MCP can never bypass write confirmation via force_read_only
 	uid := userID
 	srv, err := s.buildNewMCPServer(protocol.MCPScopeUser, &uid, nil, req)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
-	saved, err := s.store.CreateMCPServer(ctx, srv)
+	mu := s.mcpQuotaLockFor(userID)
+	mu.Lock()
+	var saved store.MCPServer
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if lockErr := tx.AcquireUserMCPLock(ctx, userID); lockErr != nil {
+			return lockErr
+		}
+		count, countErr := tx.CountUserMCPServers(ctx, userID)
+		if countErr != nil {
+			return countErr
+		}
+		if count >= policy.MaxPerUser {
+			return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("个人远端 MCP 数量已达上限（最多 %d 个）", policy.MaxPerUser))
+		}
+		var createErr error
+		saved, createErr = tx.CreateMCPServer(ctx, srv)
+		return createErr
+	})
+	mu.Unlock()
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
@@ -1992,9 +2032,32 @@ func (s *Service) UpdateUserMCPServer(ctx context.Context, userID, id string, re
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
-	saved, err := s.store.UpdateMCPServer(ctx, updated)
+	var saved store.MCPServer
+	var canceledApprovals []store.ToolApproval
+	if existing.IsEnabled && !updated.IsEnabled {
+		sk := protocol.MCPSourceKey(id)
+		err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+			var uErr error
+			saved, uErr = tx.UpdateMCPServer(ctx, updated)
+			if uErr != nil {
+				return uErr
+			}
+			uid := userID
+			rows, cancelErr := tx.CancelPendingToolApprovalsBySourceKey(ctx, &uid, sk, s.now())
+			if cancelErr != nil {
+				return cancelErr
+			}
+			canceledApprovals = rows
+			return nil
+		})
+	} else {
+		saved, err = s.store.UpdateMCPServer(ctx, updated)
+	}
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
+	}
+	if len(canceledApprovals) > 0 {
+		s.broadcastCanceledApprovals(ctx, canceledApprovals)
 	}
 	s.publishConnectionEvent(ctx, userID, protocol.MCPSourceKey(saved.ID), protocol.SyncOpUpsert, "updated", "")
 	return s.toMCPServerDTO(saved, true), nil
@@ -2128,13 +2191,6 @@ func (s *Service) CreateBotMCPServer(ctx context.Context, userID, botID string, 
 	if !policy.AllowPersonalMCP {
 		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
 	}
-	count, err := s.store.CountUserMCPServers(ctx, userID)
-	if err != nil {
-		return protocol.MCPServerDTO{}, err
-	}
-	if count >= policy.MaxPerUser {
-		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("外部连接数量已达上限（最多 %d 个）", policy.MaxPerUser))
-	}
 	req.ForceReadOnly = false // bot-exclusive MCP can never bypass write confirmation via force_read_only
 	uid := userID
 	bid := botID
@@ -2142,11 +2198,35 @@ func (s *Service) CreateBotMCPServer(ctx context.Context, userID, botID string, 
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
-	saved, err := s.store.CreateMCPServer(ctx, srv)
+	mu := s.mcpQuotaLockFor(userID)
+	mu.Lock()
+	var saved store.MCPServer
+	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+		if lockErr := tx.AcquireUserMCPLock(ctx, userID); lockErr != nil {
+			return lockErr
+		}
+		if _, botErr := tx.GetBotByID(ctx, userID, botID); botErr != nil {
+			if errors.Is(botErr, store.ErrNotFound) {
+				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
+			}
+			return botErr
+		}
+		count, countErr := tx.CountUserMCPServers(ctx, userID)
+		if countErr != nil {
+			return countErr
+		}
+		if count >= policy.MaxPerUser {
+			return httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("外部连接数量已达上限（最多 %d 个）", policy.MaxPerUser))
+		}
+		var createErr error
+		saved, createErr = tx.CreateMCPServer(ctx, srv)
+		return createErr
+	})
+	mu.Unlock()
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
-	s.publishConnectionEvent(ctx, userID, protocol.MCPSourceKey(saved.ID), protocol.SyncOpUpsert, "mcp_bot", "")
+	s.publishConnectionEvent(ctx, userID, protocol.MCPSourceKey(saved.ID), protocol.SyncOpUpsert, "mcp_bot", "", botID)
 	return s.toMCPServerDTO(saved, true), nil
 }
 
@@ -2167,11 +2247,34 @@ func (s *Service) UpdateBotMCPServer(ctx context.Context, userID, botID, serverI
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
-	saved, err := s.store.UpdateMCPServer(ctx, updated)
+	var saved store.MCPServer
+	var canceledApprovals []store.ToolApproval
+	if existing.IsEnabled && !updated.IsEnabled {
+		sk := protocol.MCPSourceKey(serverID)
+		err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
+			var uErr error
+			saved, uErr = tx.UpdateMCPServer(ctx, updated)
+			if uErr != nil {
+				return uErr
+			}
+			uid := userID
+			rows, cancelErr := tx.CancelPendingToolApprovalsBySourceKey(ctx, &uid, sk, s.now())
+			if cancelErr != nil {
+				return cancelErr
+			}
+			canceledApprovals = rows
+			return nil
+		})
+	} else {
+		saved, err = s.store.UpdateMCPServer(ctx, updated)
+	}
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
-	s.publishConnectionEvent(ctx, userID, protocol.MCPSourceKey(saved.ID), protocol.SyncOpUpsert, "mcp_bot", "")
+	if len(canceledApprovals) > 0 {
+		s.broadcastCanceledApprovals(ctx, canceledApprovals)
+	}
+	s.publishConnectionEvent(ctx, userID, protocol.MCPSourceKey(saved.ID), protocol.SyncOpUpsert, "mcp_bot", "", botID)
 	return s.toMCPServerDTO(saved, true), nil
 }
 
@@ -2197,7 +2300,7 @@ func (s *Service) DeleteBotMCPServer(ctx context.Context, userID, botID, serverI
 		return err
 	}
 	s.broadcastCanceledApprovals(ctx, canceledApprovals)
-	s.publishConnectionEvent(ctx, userID, sk, protocol.SyncOpDelete, "mcp_bot", "")
+	s.publishConnectionEvent(ctx, userID, sk, protocol.SyncOpDelete, "mcp_bot", "", botID)
 	return nil
 }
 
@@ -2215,7 +2318,7 @@ func (s *Service) TestBotMCPServer(ctx context.Context, userID, botID, serverID 
 	}
 	resp, err := s.runMCPTestAndPersist(ctx, existing, true)
 	if err == nil {
-		s.publishConnectionEvent(ctx, userID, protocol.MCPSourceKey(serverID), protocol.SyncOpUpsert, "mcp_bot", "")
+		s.publishConnectionEvent(ctx, userID, protocol.MCPSourceKey(serverID), protocol.SyncOpUpsert, "mcp_bot", "", botID)
 	}
 	return resp, err
 }
@@ -2279,7 +2382,7 @@ func (s *Service) buildEphemeralTestMCPServer(ctx context.Context, scope protoco
 	if authType == "" {
 		authType = protocol.MCPAuthNone
 	}
-	if !authType.IsValid() {
+	if !authType.IsValid() || authType == protocol.MCPAuthOAuth {
 		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported mcp auth_type")
 	}
 	authHeaderName := ""
@@ -2322,6 +2425,9 @@ func (s *Service) buildEphemeralTestMCPServer(ctx context.Context, scope protoco
 			if existing.AuthSecretEnc != "" && existing.AuthType == authType {
 				if !sameURLOrigin(existing.EndpointURL, endpointURL) {
 					return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "修改服务地址后请重新输入认证凭据，禁止将已保存凭据发送至跨源地址")
+				}
+				if !existing.AllowPrivateIP && req.AllowPrivateIP {
+					return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "开启允许内网访问后请重新输入认证凭据，禁止将已保存凭据直接复用至内网地址")
 				}
 				secretEnc = existing.AuthSecretEnc
 				if authType == protocol.MCPAuthAPIKey && authHeaderName == "" {
@@ -2393,7 +2499,7 @@ func (s *Service) buildNewMCPServer(scope protocol.MCPScope, ownerUserID *string
 	if authType == "" {
 		authType = protocol.MCPAuthNone
 	}
-	if !authType.IsValid() {
+	if !authType.IsValid() || authType == protocol.MCPAuthOAuth {
 		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported mcp auth_type")
 	}
 	authHeaderName := ""
@@ -2470,7 +2576,7 @@ func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.Up
 		out.Transport = tr
 	}
 	if req.AuthType != nil {
-		if !req.AuthType.IsValid() {
+		if !req.AuthType.IsValid() || *req.AuthType == protocol.MCPAuthOAuth {
 			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "unsupported mcp auth_type")
 		}
 		out.AuthType = *req.AuthType
@@ -2492,6 +2598,7 @@ func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.Up
 	} else {
 		authTypeChanged := req.AuthType != nil && *req.AuthType != existing.AuthType
 		endpointOriginChanged := req.EndpointURL != nil && existing.EndpointURL != "" && !sameURLOrigin(existing.EndpointURL, out.EndpointURL)
+		allowPrivateIPEscalated := !existing.AllowPrivateIP && out.AllowPrivateIP
 		newSecretSupplied := false
 		if req.AuthSecret != nil || req.CustomHeaders != nil {
 			var secretVal string
@@ -2513,6 +2620,9 @@ func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.Up
 		}
 		if endpointOriginChanged && !newSecretSupplied && existing.AuthSecretEnc != "" && out.AuthSecretEnc == existing.AuthSecretEnc {
 			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "修改服务地址后请重新输入认证凭据，禁止将已保存凭据发送至跨源地址")
+		}
+		if allowPrivateIPEscalated && !newSecretSupplied && existing.AuthSecretEnc != "" && out.AuthSecretEnc == existing.AuthSecretEnc {
+			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "开启允许内网访问后请重新输入认证凭据，禁止将已保存凭据直接复用至内网地址")
 		}
 	}
 	if req.ForceReadOnly != nil && existing.Scope == protocol.MCPScopeGlobal {
@@ -2879,11 +2989,14 @@ func (s *Service) SetBotConnectorEnabled(ctx context.Context, userID, botID, sou
 	return s.ListBotConnectors(ctx, userID, botID)
 }
 
-func (s *Service) publishConnectionEvent(ctx context.Context, userID, sourceKey string, op protocol.SyncOp, kind, status string) {
+func (s *Service) publishConnectionEvent(ctx context.Context, userID, sourceKey string, op protocol.SyncOp, kind, status string, botID ...string) {
 	data := protocol.ConnectionUpdatedEventData{
 		Kind:      kind,
 		SourceKey: sourceKey,
 		Status:    status,
+	}
+	if len(botID) > 0 && strings.TrimSpace(botID[0]) != "" {
+		data.BotID = strings.TrimSpace(botID[0])
 	}
 	if strings.HasPrefix(sourceKey, "oauth:") {
 		data.AppID = strings.TrimPrefix(sourceKey, "oauth:")

@@ -564,6 +564,10 @@ func (m *MemoryStore) ListBotMCPServers(_ context.Context, userID, botID string)
 	return out, nil
 }
 
+func (m *MemoryStore) AcquireUserMCPLock(_ context.Context, _ string) error {
+	return nil
+}
+
 func (m *MemoryStore) CountUserMCPServers(_ context.Context, userID string) (int, error) {
 	unlock := m.lock()
 	defer unlock()
@@ -582,6 +586,20 @@ func (m *MemoryStore) UpdateMCPServer(_ context.Context, srv MCPServer) (MCPServ
 	existing, ok := m.state.mcpServers[srv.ID]
 	if !ok {
 		return MCPServer{}, ErrNotFound
+	}
+	// Preserve immutable ownership/scope fields, matching PostgresStore.UpdateMCPServer.
+	srv.Scope = existing.Scope
+	if existing.OwnerUserID != nil {
+		u := *existing.OwnerUserID
+		srv.OwnerUserID = &u
+	} else {
+		srv.OwnerUserID = nil
+	}
+	if existing.BotID != nil {
+		b := *existing.BotID
+		srv.BotID = &b
+	} else {
+		srv.BotID = nil
 	}
 	if srv.Scope == protocol.MCPScopeUser || srv.Scope == protocol.MCPScopeBot {
 		srv.ForceReadOnly = false

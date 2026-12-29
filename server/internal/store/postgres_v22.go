@@ -726,6 +726,11 @@ func (s *PostgresStore) ListBotMCPServers(ctx context.Context, userID, botID str
 	return out, rows.Err()
 }
 
+func (s *PostgresStore) AcquireUserMCPLock(ctx context.Context, userID string) error {
+	_, err := s.db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('mcp_quota:' || $1))`, userID)
+	return err
+}
+
 func (s *PostgresStore) CountUserMCPServers(ctx context.Context, userID string) (int, error) {
 	var count int
 	err := s.db.QueryRow(ctx, `

@@ -136,12 +136,16 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		connModalGen++
 	})
 
-	userWatchInit := false
-	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
-		if !userWatchInit {
-			userWatchInit = true
+	lastObservedUserID := currentAccountID()
+	ui.Watch(sh.App.CurrentUser.Get, func(cur, _ *protocol.UserDTO) {
+		uid := ""
+		if cur != nil {
+			uid = cur.ID
+		}
+		if uid == lastObservedUserID {
 			return
 		}
+		lastObservedUserID = uid
 		connModalGen++
 		editBaseline = nil
 		deleteConfirmOpen.Set(false)

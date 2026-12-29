@@ -672,11 +672,10 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		sessCtx := s.sessionContext()
 		go func() {
 			_, _ = s.LoadConnectionsOverview(sessCtx)
-			if data.BotID != "" {
+			if data.BotID != "" && s.findBot(data.BotID) != nil {
 				_, _ = s.LoadBotMCPServers(sessCtx, data.BotID)
-			} else {
-				s.refreshOpenBotMCPServersAsync()
 			}
+			s.refreshOpenBotMCPServersAsync()
 		}()
 
 	case protocol.UserEventApprovalUpdated:

@@ -13,7 +13,7 @@ BEGIN
     FOR c_name IN
         SELECT conname
         FROM pg_constraint
-        WHERE conrelid = (current_schema() || '.messages')::regclass
+        WHERE conrelid = format('%I.%I', current_schema(), 'messages')::regclass
           AND connamespace = current_schema()::regnamespace
           AND contype = 'c'
           AND pg_get_constraintdef(oid) LIKE '%role%'
@@ -37,7 +37,7 @@ BEGIN
     FOR c_name IN
         SELECT conname
         FROM pg_constraint
-        WHERE conrelid = (current_schema() || '.mcp_servers')::regclass
+        WHERE conrelid = format('%I.%I', current_schema(), 'mcp_servers')::regclass
           AND connamespace = current_schema()::regnamespace
           AND contype = 'c'
           AND (

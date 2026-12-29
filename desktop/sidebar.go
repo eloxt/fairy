@@ -807,17 +807,21 @@ func renderPinnedBotTile(
 		).Children(func() {
 			ui.Show(isThreeColMemo, func() {
 				renderBotAvatarView(BotAvatarProps{
+					BotID:         botID,
 					Scene:         AvatarSceneSidebarPinned,
 					ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
 					ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
+					IsWorking:     streamingMemo.Get,
 					BoxSize:       48,
 					IconSize:      40,
 				})
 			}, func() {
 				renderBotAvatarView(BotAvatarProps{
+					BotID:         botID,
 					Scene:         AvatarSceneSidebarPinned,
 					ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
 					ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
+					IsWorking:     streamingMemo.Get,
 					BoxSize:       52,
 					IconSize:      44,
 				})
@@ -1090,9 +1094,11 @@ func renderSidebarBotRow(
 			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
 		).Children(func() {
 			renderBotAvatarView(BotAvatarProps{
+				BotID:         botID,
 				Scene:         AvatarSceneSidebarRow,
 				ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
 				ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
+				IsWorking:     streamingMemo.Get,
 				BoxSize:       40,
 				IconSize:      28,
 			})
@@ -1249,9 +1255,11 @@ func renderCompactRailBotItem(
 			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
 		).Children(func() {
 			renderBotAvatarView(BotAvatarProps{
+				BotID:         botID,
 				Scene:         AvatarSceneSidebarCompact,
 				ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
 				ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
+				IsWorking:     streamingMemo.Get,
 				BoxSize:       42,
 				IconSize:      34,
 			})

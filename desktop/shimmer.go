@@ -126,6 +126,7 @@ func renderBotShimmerStatusRowDynamic(sh *ShellUI, bot protocol.BotDTO, textFn f
 				s.NoShrink(true),
 			).Children(func() {
 				renderBotAvatarView(BotAvatarProps{
+					BotID:    botID,
 					BoxSize:  22,
 					IconSize: 15,
 					Scene:    AvatarSceneChatShimmer,
@@ -135,6 +136,7 @@ func renderBotShimmerStatusRowDynamic(sh *ShellUI, bot protocol.BotDTO, textFn f
 					ReactiveColor: func() string {
 						return botSyncedColorID(sh, botID)
 					},
+					IsWorking: func() bool { return true },
 				})
 			})
 
